@@ -21,14 +21,20 @@ _TPU_MOE_CONVERTERS = qwen35_recipes._TPU_MOE_CONVERTERS + [
 ]
 
 
-def _use_ragged_ep_transport(cfg: TPUTrainerConfig) -> None:
-  """Selects the dropless static-shape `ragged_all_to_all` EP transport.
+def _use_ragged_ep_transport(
+    cfg: TPUTrainerConfig, *, capacity_factor: float | None = None
+) -> None:
+  """Selects the `ragged_all_to_all` EP transport.
 
   torch_tpu's `all_to_all` rejects asymmetric output buffers, which
-  upstream's variable-size EP transport produces. The ragged transport's
-  receive buffer is sized for the worst case (`ep_size * T * top_k` rows per
-  rank), which bounds it to small per-rank token counts until the bounded
-  capacity form exists.
+  upstream's variable-size EP transport produces. With `capacity_factor=None`
+  the ragged transport's receive buffer is sized for the worst case
+  (`ep_size * T * top_k` rows per rank) and no route is dropped, which suits
+  the small debug models. At the full model's EP=64 the worst case is 64x the
+  routed rows, so the 2.4T-A95B proxies pass `capacity_factor=2.0`: a fixed
+  buffer of twice this rank's balanced routed rows, with the routes past it
+  dropped (a numerics change under routing imbalance, unlike the dropless
+  buffer).
   """
   assert cfg.model_spec is not None
   dispatchers = list(
@@ -38,7 +44,7 @@ def _use_ragged_ep_transport(cfg: TPUTrainerConfig) -> None:
     raise ValueError("Expected TpuAllToAllTokenDispatcher (_TPU_MOE_CONVERTERS)")
   for _, dispatcher, _, _ in dispatchers:
     dispatcher.ep_transport = "ragged_all_to_all"
-
+    dispatcher.ep_capacity_factor = capacity_factor
 
 def qwen38_debugmodel() -> TPUTrainerConfig:
   """Debug config for hybrid Qwen3.8 (dense) on TPU (= `qwen35_debugmodel`)."""

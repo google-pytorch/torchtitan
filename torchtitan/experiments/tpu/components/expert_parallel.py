@@ -174,3 +174,36 @@ def use_expert_parallel(
           parent[field_name] = ep_dispatcher
         else:
           setattr(parent, field_name, ep_dispatcher)
+
+
+def use_expert_parallel_from_config(model_config, config) -> None:
+  """Calls `use_expert_parallel` with a job config's EP settings.
+
+  Reads the EP degree from ``config.parallelism.expert_parallel_degree`` and
+  the optional overrides from the ``config.tpu_config.ep_*`` fields (each
+  ``None`` when the config has no ``tpu_config`` or leaves it unset). Meant to
+  be called from a model config's ``update_from_config``, so the EP command-line
+  flags apply to recipes that never set them. A no-op at EP = 1.
+
+  Args:
+    model_config: The model configuration to update in place.
+    config: The job config passed to ``update_from_config``.
+  """
+  tpu_cfg = getattr(config, "tpu_config", None)
+  use_expert_parallel(
+      model_config,
+      ep_degree=config.parallelism.expert_parallel_degree,
+      ep_transport=getattr(tpu_cfg, "ep_transport", None),
+      scale_before_down_proj=getattr(
+          tpu_cfg, "ep_scale_before_down_proj", None
+      ),
+      ep_capacity_factor=getattr(tpu_cfg, "ep_capacity_factor", None),
+      num_token_chunks=getattr(tpu_cfg, "ep_token_chunks", None),
+      max_inflight_chunks=getattr(tpu_cfg, "ep_max_inflight_chunks", None),
+      accumulate_chunk_weight_grads_fp32=getattr(
+          tpu_cfg, "ep_chunk_dw_fp32", None
+      ),
+      paired_grouped_mm=getattr(tpu_cfg, "ep_paired_grouped_mm", None),
+      roe_3d_tokens=getattr(tpu_cfg, "ep_roe_3d_tokens", None),
+      roe_reduce_block_size=getattr(tpu_cfg, "ep_roe_reduce_block_size", None),
+  )

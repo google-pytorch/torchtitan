@@ -523,6 +523,33 @@ class TestLayerStack(unittest.TestCase):
                     scanned(tokens), plain(tokens), rtol=1e-5, atol=1e-6
                 )
 
+    def test_keyword_arguments_reach_every_layer(self):
+        """Qwen3.5 CP hands every layer two extra tensors by keyword.
+
+        Period 4 on 6 layers covers the scan body and the unrolled leftovers.
+        """
+        plain = _build(stacked=False)
+        block_cls = type(plain.layers["0"])
+        block_forward = block_cls.forward
+
+        def forward(self, h, *args, shift):
+            return block_forward(self, h, *args) + shift
+
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+        # Scan refuses an init carry that does not require grad.
+        h = plain.tok_embeddings(tokens).detach().requires_grad_()
+        shift = torch.randn_like(h)
+        with patch.object(block_cls, "forward", forward):
+            want = h
+            for layer in plain.layers.values():
+                want = layer(want, None, None, None, shift=shift)
+            for scan in (False, True):
+                with self.subTest(scan=scan):
+                    torch._dynamo.reset()
+                    model = _build(stacked=True, scan=scan, period=4)
+                    got = model.layers(h, None, None, None, shift=shift)
+                    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
+
     def test_period_must_fit_the_layers(self):
         for period in (0, 7):
             with self.subTest(period=period), self.assertRaises(ValueError):

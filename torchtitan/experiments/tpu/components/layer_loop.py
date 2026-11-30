@@ -84,9 +84,18 @@ def _forward(
     return output
 
 
+def _declares_layer_loop(model_cls: type) -> bool:
+    """A model whose own ``forward`` hands a ``TpuLayerLoop`` its layers.
+
+    For models that do not run the stock ``Decoder.forward`` (Qwen3.5's adds
+    multimodal and CP inputs) and so cannot take ``_forward``.
+    """
+    return getattr(model_cls, "runs_tpu_layer_loop", False)
+
+
 def runs_layer_loop(model: torch.nn.Module) -> bool:
     """Whether ``model`` hands its layers to ``model.layers`` to run."""
-    return type(model).forward is _forward
+    return type(model).forward is _forward or _declares_layer_loop(type(model))
 
 
 def builds_layer_loop(model_config: Decoder.Config) -> bool:
@@ -94,7 +103,8 @@ def builds_layer_loop(model_config: Decoder.Config) -> bool:
 
     Lets a caller check the rewrite landed without building the model.
     """
-    return model_config._owner.forward is _forward
+    owner = model_config._owner
+    return owner.forward is _forward or _declares_layer_loop(owner)
 
 
 def model_subclass(
@@ -138,8 +148,8 @@ def tpu_model_class(config_cls: type) -> type:
     One class per config class, cached.
     """
     model_cls = config_cls._owner
-    if model_cls.forward is _forward:
-        return model_cls  # already rewritten
+    if model_cls.forward is _forward or _declares_layer_loop(model_cls):
+        return model_cls  # already rewritten, or runs the container itself
     if not issubclass(model_cls, Decoder) or model_cls.forward is not Decoder.forward:
         raise TypeError(
             f"{model_cls.__name__} is not a Decoder running the stock forward"

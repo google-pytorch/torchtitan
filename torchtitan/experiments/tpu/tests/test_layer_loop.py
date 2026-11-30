@@ -266,11 +266,10 @@ class Qwen35ForwardTest(absltest.TestCase):
 
   def test_the_tpu_model_is_rewritten(self) -> None:
     # pylint: disable-next=g-import-not-at-top
-    from torchtitan.experiments.tpu.qwen3_5.model import _tpu_layer_loop_forward, TpuQwen35Model
+    from torchtitan.experiments.tpu.qwen3_5.model import TpuQwen35Model
 
-    self.assertIs(
-        tpu_model_class(TpuQwen35Model.Config).forward, _tpu_layer_loop_forward
-    )
+    # Its own forward runs the layer loop, so it is not subclassed again.
+    self.assertIs(tpu_model_class(TpuQwen35Model.Config), TpuQwen35Model)
 
 
 class ConfigRewriteTest(absltest.TestCase):

@@ -95,7 +95,7 @@ def _mangle(name: str) -> str:
     return name.replace(".", "__")
 
 
-def _stack_key(position: int, name: str, period: int) -> str:
+def _stack_key(position: int, name: str, *, period: int) -> str:
     """Stack name for ``name`` at ``position`` in a cycle of ``period`` layers.
 
     With ``period=1`` this is the plain mangled name, so existing checkpoints of
@@ -417,7 +417,7 @@ class LayerStack:
     """
 
     def __init__(
-        self, layers: nn.ModuleDict, holder: LayerStackHolder, period: int = 1
+        self, layers: nn.ModuleDict, holder: LayerStackHolder, *, period: int = 1
     ):
         self.layers = layers
         # The `LayerStackHolder` the stacks are registered on.
@@ -429,8 +429,8 @@ class LayerStack:
         if period < 1 or period > self.n_layers:
             raise ValueError(f"period {period} needs 1 <= period <= {self.n_layers}")
         self.period = period
-        self.n_cycles = self.n_layers // period
-        self.n_stacked = self.n_cycles * period
+        self.num_cycles = self.n_layers // period
+        self.num_stacked_layers = self.num_cycles * period
         # Per position in the cycle: (per-layer FQN, stack key), e.g.
         # ("attention.wq.weight", "attention__wq__weight").
         self.keys: list[list[tuple[str, str]]] = [[] for _ in range(period)]
@@ -459,7 +459,7 @@ class LayerStack:
         and dropping views are inverses of each other, so both walk this.
         Layers past the last whole cycle are not stacked and are skipped.
         """
-        for i in range(self.n_stacked):
+        for i in range(self.num_stacked_layers):
             layer = self.layers[str(i)]
             for name, key in self.keys[i % self.period]:
                 # "attention.wq.weight" splits into path ["attention", "wq"] and
@@ -494,17 +494,17 @@ class LayerStack:
         for pos in range(self.period):
             group = {
                 str(i): self.layers[str(i)]
-                for i in range(pos, self.n_stacked, self.period)
+                for i in range(pos, self.num_stacked_layers, self.period)
             }
             check_layers_are_stackable(group)
             for name, p in group[str(pos)].named_parameters():
-                key = _stack_key(pos, name, self.period)
+                key = _stack_key(pos, name, period=self.period)
                 self.keys[pos].append((name, key))
                 self.holder.register_parameter(
                     key,
                     nn.Parameter(
                         torch.empty(
-                            self.n_cycles, *p.shape, dtype=p.dtype, device=p.device
+                            self.num_cycles, *p.shape, dtype=p.dtype, device=p.device
                         ),
                         requires_grad=p.requires_grad,
                     ),
@@ -664,7 +664,7 @@ class LayerStack:
     # -- running the layers ------------------------------------------------
 
     def _plan_prequantized_gathers(
-        self, template: nn.Module, layer_shapes, position: int = 0
+        self, template: nn.Module, layer_shapes, *, position: int = 0
     ):
         """``(position, buffer prefix, stack keys, spec, quantize)`` per group.
 
@@ -709,7 +709,7 @@ class LayerStack:
         if plan:
             logger.info(
                 "Scan body quantizes and gathers FP8: %s",
-                [p[0] for p in plan],
+                [p[1] for p in plan],
             )
         return plan
 
@@ -797,7 +797,7 @@ class LayerStack:
                 carry = functional_call(template, layer_params, (carry, *args))
             return carry
 
-        # One [n_cycles, *shape] stack per parameter (per position in the
+        # One [num_cycles, *shape] stack per parameter (per position in the
         # cycle), keyed by its stack key. For llama3-70B, unsharded, that is
         #
         #     {"attention__wq__weight":     [80, 8192, 8192],
@@ -856,7 +856,7 @@ class LayerStack:
                 group
                 for pos, template in enumerate(templates)
                 for group in self._plan_prequantized_gathers(
-                    template, layer_shapes, pos
+                    template, layer_shapes, position=pos
                 )
             ]
             if prequant:
@@ -884,11 +884,11 @@ class LayerStack:
                 h, _ = scan(scan_body, h, xs)
         else:
             stacks = {k: getattr(self.holder, k) for k in keys}
-            for c in range(self.n_cycles):
+            for c in range(self.num_cycles):
                 h = body(h, {k: stacks[k][c] for k in keys})
         # Layers past the last whole cycle own their parameters and run as
         # ordinary modules (MaxText does the same with `n_layers % period`).
-        for i in range(self.n_stacked, self.n_layers):
+        for i in range(self.num_stacked_layers, self.n_layers):
             h = self.layers[str(i)](h, *args)
         return h
 
@@ -959,15 +959,15 @@ def _apply_stacked_layers(
 
     holder = LayerStackHolder()
     setattr(model, STACK_ATTR, holder)
-    stack = LayerStack(model.layers, holder, period)
+    stack = LayerStack(model.layers, holder, period=period)
     stack.unregister_and_allocate()
     stack.install(model, use_scan=use_scan)
     logger.info(
         "Stacked %d weights across %d layers (period %d, %d unrolled), run as a %s",
         len(stack.all_keys),
-        stack.n_stacked,
+        stack.num_stacked_layers,
         period,
-        stack.n_layers - stack.n_stacked,
+        stack.n_layers - stack.num_stacked_layers,
         "scan" if use_scan else "loop",
     )
 

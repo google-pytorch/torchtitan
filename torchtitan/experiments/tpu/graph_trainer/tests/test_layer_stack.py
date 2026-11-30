@@ -44,6 +44,7 @@ from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import gather_slice
 from torchtitan.experiments.tpu.components import scan_backward_patch  # noqa: F401  pylint: disable=unused-import,g-bad-import-order
 from torchtitan.experiments.tpu.components.layer_loop import tpu_model_class
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
+import torchtitan.experiments.tpu.qwen3_5 as qwen3_5_tpu
 from torchtitan.models import qwen3 as qwen3_models
 from torchtitan.models.common import CosSinRoPE
 from torchtitan.models.common.config_utils import make_aux_loss_config
@@ -840,6 +841,88 @@ class TestQwen3(unittest.TestCase):
         summary = f"scan error {scan_error}, aux effect {aux_effect}"
         self.assertLess(max(scan_error), 5e-2, summary)
         self.assertGreater(min(aux_effect), 3 * max(scan_error), summary)
+
+
+@patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+class TestQwen35Period(unittest.TestCase):
+    """``period=4`` on Qwen3.5, the model it exists for.
+
+    Its layers repeat three GatedDeltaNet layers then one full attention, so no
+    two positions in a cycle hold the same parameters and ``period=1`` cannot
+    stack it at all. The llama3 period tests above stack identical layers.
+    """
+
+    def setUp(self):
+        torch._dynamo.reset()  # See `TestQwen3.setUp`.
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="gloo",
+                init_method="tcp://localhost:12379",
+                world_size=1,
+                rank=0,
+            )
+
+    def tearDown(self):
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+    def _build(self, **kwargs):
+        """The scan recipe's debug model, at two cycles (8 layers)."""
+        config = qwen3_5_tpu.model_registry("debugmodel_moe", seq_len=TOKENS).model
+        config.vocab_size = 512
+        config.tok_embeddings.num_embeddings = 512
+        config.lm_head.out_features = 512
+        config.layers = config.layers + copy.deepcopy(config.layers)
+        # As in `qwen35_moe_35b_scan_tokamax_benchmark`.
+        apply_overrides(
+            OverrideConfig(imports=[_DISCARDED_TOKEN_COUNTER_OVERRIDE]), config
+        )
+        return _build(config=config, **kwargs)
+
+    def test_mixed_layers_need_a_period(self):
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            self._build(stacked=True)
+
+    def test_stacks_per_position_and_keeps_the_state_dict(self):
+        plain = self._build(stacked=False)
+        stacked = self._build(stacked=True, period=4)
+
+        stacks = dict(getattr(stacked, STACK_ATTR).named_parameters(recurse=False))
+        for pos in range(4):
+            want = {
+                f"p{pos}__{n.replace('.', '__')}"
+                for n, _ in plain.layers[str(pos)].named_parameters()
+            }
+            self.assertEqual({k for k in stacks if k.startswith(f"p{pos}__")}, want)
+        self.assertTrue(all(s.shape[0] == 2 for s in stacks.values()))
+        # GatedDeltaNet and attention name their weights differently.
+        self.assertIn("p0__attn__A_log", stacks)
+        self.assertIn("p3__attn__wq__weight", stacks)
+
+        plain_state, stacked_state = plain.state_dict(), stacked.state_dict()
+        self.assertEqual(set(stacked_state), set(plain_state))
+        for key, want in plain_state.items():
+            torch.testing.assert_close(
+                stacked_state[key].to_local(), want.to_local(), rtol=0, atol=0, msg=key
+            )
+
+    def test_scan_forward_matches_the_loop(self):
+        plain = self._build(stacked=False)
+        # Perturb so a no-op load cannot pass, and so the layers move the
+        # output: at init they barely do. Larger and the GatedDeltaNet decays
+        # leave the range the bf16 experts compare in.
+        with torch.no_grad():
+            for p in plain.parameters():
+                p.add_(0.02 * torch.randn_like(p))
+        scanned = self._build(stacked=True, scan=True, period=4)
+        scanned.load_state_dict(copy.deepcopy(plain.state_dict()))
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+
+        with set_unflatten_seq_len(SEQ_LEN):
+            want, got = plain(tokens), scanned(tokens)
+        # Relative norm, as the experts run in bf16 (see `TestQwen3`). Measured
+        # ~2e-5; scanning the cycles in reverse order gives ~4e-2.
+        self.assertLess(((got - want).norm() / want.norm()).item(), 1e-3)
 
 
 class TestPrequantizedScanBody(unittest.TestCase):

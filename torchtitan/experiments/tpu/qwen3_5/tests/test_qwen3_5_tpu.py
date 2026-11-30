@@ -2380,6 +2380,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
   _DROPLESS_EP_RECIPES = (
       "qwen35_moe_397b_64k_ulysses_cp2",
       "qwen35_moe_397b_64k_allgather_cp2",
+      "qwen35_moe_397b_4k_ep16_benchmark",
   )
 
   def test_ep_recipes_are_dropless(self):

@@ -212,7 +212,7 @@ class TestExpertDims(unittest.TestCase):
         self.assertEqual(_stack({"w1": dense}).expert_parallel_dims(), {})
 
 
-def _config(ep=2, **tpu):
+def _config(ep=2, cp=1, **tpu):
     fields = dict(
         ep_transport=None,
         ep_token_chunks=None,
@@ -221,7 +221,9 @@ def _config(ep=2, **tpu):
     fields.update(tpu)
     model = types.SimpleNamespace(traverse=lambda cls: [])
     return types.SimpleNamespace(
-        parallelism=types.SimpleNamespace(expert_parallel_degree=ep),
+        parallelism=types.SimpleNamespace(
+            expert_parallel_degree=ep, context_parallel_degree=cp
+        ),
         tpu_config=types.SimpleNamespace(**fields),
         model_spec=types.SimpleNamespace(model=model),
     )
@@ -255,6 +257,11 @@ class TestRefusals(unittest.TestCase):
     def test_grow_buffer(self):
         with self.assertRaisesRegex(ValueError, "grow"):
             check_scan_expert_parallel(_config(ep_capacity_overflow="grow"))
+
+    def test_context_parallel(self):
+        with self.assertRaisesRegex(ValueError, "context parallelism"):
+            check_scan_expert_parallel(_config(cp=2))
+        check_scan_expert_parallel(_config(ep=1, cp=2))
 
     def test_more_chunks_than_in_flight(self):
         with self.assertRaisesRegex(ValueError, "EP token chunks"):

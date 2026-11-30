@@ -76,6 +76,11 @@ def check_scan_expert_parallel(config) -> None:
 
     if config.parallelism.expert_parallel_degree <= 1:
         return
+    if getattr(config.parallelism, "context_parallel_degree", 1) > 1:
+        raise ValueError(
+            "--compile.use-scan-layers with EP and context parallelism has "
+            "never been tested. Set --parallelism.context-parallel-degree=1."
+        )
     tpu = getattr(config, "tpu_config", None)
     model = config.model_spec.model
     dispatchers = [c for _, c, _, _ in model.traverse(TpuAllToAllTokenDispatcher.Config)]
@@ -87,7 +92,7 @@ def check_scan_expert_parallel(config) -> None:
         raise ValueError(
             "--compile.use-scan-layers with EP needs a static-shape transport; "
             "ep_transport='all_to_all' reads split sizes on the host. Use "
-            "--tpu_config.ep_transport=auto (or ring_of_experts / ragged_all_to_all)."
+            "--tpu_config.ep_transport=ring_of_experts."
         )
     from torchtitan.models.common.token_dispatcher import (  # pylint: disable=g-import-not-at-top
         LocalTokenDispatcher,

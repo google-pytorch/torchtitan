@@ -44,6 +44,7 @@ from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import gather_slice
 from torchtitan.experiments.tpu.components import scan_backward_patch  # noqa: F401  pylint: disable=unused-import,g-bad-import-order
 from torchtitan.experiments.tpu.components.layer_loop import tpu_model_class
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
+import torchtitan.experiments.tpu.qwen3_5 as qwen3_5_tpu
 from torchtitan.models import qwen3 as qwen3_models
 from torchtitan.models.common import CosSinRoPE
 from torchtitan.models.common.config_utils import make_aux_loss_config
@@ -131,6 +132,7 @@ def _build(
     device: str | torch.device = "cpu",
     world_size: int = 1,
     flatten: bool = False,
+    period: int = 1,
 ):
     """Build a model the way the trainer does: convert, build, parallelize, init.
 
@@ -159,7 +161,9 @@ def _build(
         mixed_precision_param=param_dtype, mixed_precision_reduce="float32"
     )
     if stacked or scan:
-        convert = functools.partial(with_tpu_stacked_layers, use_scan=scan)
+        convert = functools.partial(
+            with_tpu_stacked_layers, use_scan=scan, period=period
+        )
     else:
         convert = _layer_loop
     with torch.device("meta"):
@@ -458,6 +462,99 @@ class TestLayerStack(unittest.TestCase):
         stacked.load_state_dict(checkpoint)
         torch.testing.assert_close(stacked(tokens), plain(tokens), rtol=0, atol=0)
 
+    # The llama3 debug model has 6 layers: period 4 is one cycle plus two
+    # unrolled layers, period 2 is three cycles. Its layers are identical, so
+    # these test the cycle bookkeeping (rows, leftovers, checkpoints) alone;
+    # TestQwen35Period tests mixed layers.
+
+    def test_period_stacks_one_set_per_position(self):
+        model = _build(stacked=True, period=4)
+        holder = getattr(model, STACK_ATTR)
+        plain_layer = dict(_build(stacked=False).layers["0"].named_parameters())
+        stacks = dict(holder.named_parameters(recurse=False))
+        self.assertEqual(
+            set(stacks),
+            {f"p{pos}__{n.replace('.', '__')}" for pos in range(4) for n in plain_layer},
+        )
+        for name, stack in stacks.items():
+            self.assertEqual(stack.shape[0], 1, name)  # 6 // 4 cycles
+        # The two leftover layers keep their own parameters; the stacked ones
+        # keep none.
+        for i in range(6):
+            own = list(model.layers[str(i)].parameters())
+            self.assertEqual(bool(own), i >= 4, f"layer {i}")
+
+    def test_period_state_dict_is_identical(self):
+        """Init writes each layer's row of its own position's stack."""
+        plain = _build(stacked=False).state_dict()
+        stacked = _build(stacked=True, period=4).state_dict()
+
+        self.assertEqual(set(stacked), set(plain))
+        for key, want in plain.items():
+            torch.testing.assert_close(
+                stacked[key].to_local(), want.to_local(), rtol=0, atol=0, msg=key
+            )
+
+    def test_period_loads_an_unrolled_checkpoint_and_matches_it(self):
+        """A row/position mix-up would run the wrong weights with no error."""
+        plain = _build(stacked=False)
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+        with torch.no_grad():
+            for p in plain.parameters():
+                p.add_(torch.randn_like(p))
+        checkpoint = copy.deepcopy(plain.state_dict())
+        for period in (2, 4):
+            with self.subTest(period=period):
+                stacked = _build(stacked=True, period=period)
+                stacked.load_state_dict(checkpoint)
+                torch.testing.assert_close(
+                    stacked(tokens), plain(tokens), rtol=0, atol=0
+                )
+
+    def test_period_scan_forward_matches_the_loop(self):
+        plain = _build(stacked=False)
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+        for period in (2, 4):
+            with self.subTest(period=period):
+                torch._dynamo.reset()
+                scanned = _build(stacked=True, scan=True, period=period)
+                # Same tolerance as `test_scan_forward_matches_the_loop`.
+                torch.testing.assert_close(
+                    scanned(tokens), plain(tokens), rtol=1e-5, atol=1e-6
+                )
+
+    def test_keyword_arguments_reach_every_layer(self):
+        """Qwen3.5 CP hands every layer two extra tensors by keyword.
+
+        Period 4 on 6 layers covers the scan body and the unrolled leftovers.
+        """
+        plain = _build(stacked=False)
+        block_cls = type(plain.layers["0"])
+        block_forward = block_cls.forward
+
+        def forward(self, h, *args, shift):
+            return block_forward(self, h, *args) + shift
+
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+        # Scan refuses an init carry that does not require grad.
+        h = plain.tok_embeddings(tokens).detach().requires_grad_()
+        shift = torch.randn_like(h)
+        with patch.object(block_cls, "forward", forward):
+            want = h
+            for layer in plain.layers.values():
+                want = layer(want, None, None, None, shift=shift)
+            for scan in (False, True):
+                with self.subTest(scan=scan):
+                    torch._dynamo.reset()
+                    model = _build(stacked=True, scan=scan, period=4)
+                    got = model.layers(h, None, None, None, shift=shift)
+                    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
+
+    def test_period_must_fit_the_layers(self):
+        for period in (0, 7):
+            with self.subTest(period=period), self.assertRaises(ValueError):
+                _build(stacked=True, period=period)
+
     def test_refuses_load_state_dict_with_assign(self):
         """``assign=True`` would load into a tensor the stack never sees.
 
@@ -593,6 +690,14 @@ class TestStackable(unittest.TestCase):
             layer.moe.load_balance_coeff = load_balance_coeff
         with torch.device("meta"):
             return config.build()
+
+    def test_a_mismatch_names_the_real_layer_numbers(self):
+        # One position's layers, as `unregister_and_allocate` passes them with
+        # period 4: layer 7 differs from layer 3.
+        layers = {"3": _toy_layer(), "7": _toy_layer(out=6)}
+        with self.assertRaises(ValueError) as caught:
+            check_layers_are_stackable(layers)
+        self.assertIn("layer 7 does not match layer 3", str(caught.exception))
 
     def test_moe_layers_are_refused(self):
         """An MoE's load-balancing buffers are per-layer, and buffers aren't
@@ -767,12 +872,102 @@ class TestQwen3(unittest.TestCase):
         self.assertGreater(min(aux_effect), 3 * max(scan_error), summary)
 
 
+@patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+class TestQwen35Period(unittest.TestCase):
+    """``period=4`` on Qwen3.5, the model it exists for.
+
+    Its layers repeat three GatedDeltaNet layers then one full attention, so no
+    two positions in a cycle hold the same parameters and ``period=1`` cannot
+    stack it at all. The llama3 period tests above use identical layers; this
+    one checks that each position gets stacks of its own layer type.
+
+    The 8-layer test model, as positions -> layers -> one stack set each:
+
+        position 0: {"0", "4"}  GatedDeltaNet  -> p0__...
+        position 1: {"1", "5"}  GatedDeltaNet  -> p1__...
+        position 2: {"2", "6"}  GatedDeltaNet  -> p2__...
+        position 3: {"3", "7"}  full attention -> p3__...
+    """
+
+    def setUp(self):
+        torch._dynamo.reset()  # See `TestQwen3.setUp`.
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="gloo",
+                init_method="tcp://localhost:12379",
+                world_size=1,
+                rank=0,
+            )
+
+    def tearDown(self):
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+    def _build(self, **kwargs):
+        """The scan recipe's debug model, at two cycles (8 layers)."""
+        config = qwen3_5_tpu.model_registry("debugmodel_moe", seq_len=TOKENS).model
+        config.vocab_size = 512
+        config.tok_embeddings.num_embeddings = 512
+        config.lm_head.out_features = 512
+        config.layers = config.layers + copy.deepcopy(config.layers)
+        # As in `qwen35_moe_35b_scan_tokamax_benchmark`.
+        apply_overrides(
+            OverrideConfig(imports=[_DISCARDED_TOKEN_COUNTER_OVERRIDE]), config
+        )
+        return _build(config=config, **kwargs)
+
+    def test_mixed_layers_need_a_period(self):
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            self._build(stacked=True)
+
+    def test_stacks_per_position_and_keeps_the_state_dict(self):
+        plain = self._build(stacked=False)
+        stacked = self._build(stacked=True, period=4)
+
+        stacks = dict(getattr(stacked, STACK_ATTR).named_parameters(recurse=False))
+        for pos in range(4):
+            want = {
+                f"p{pos}__{n.replace('.', '__')}"
+                for n, _ in plain.layers[str(pos)].named_parameters()
+            }
+            self.assertEqual({k for k in stacks if k.startswith(f"p{pos}__")}, want)
+        self.assertTrue(all(s.shape[0] == 2 for s in stacks.values()))
+        # GatedDeltaNet and attention name their weights differently.
+        self.assertIn("p0__attn__A_log", stacks)
+        self.assertIn("p3__attn__wq__weight", stacks)
+
+        plain_state, stacked_state = plain.state_dict(), stacked.state_dict()
+        self.assertEqual(set(stacked_state), set(plain_state))
+        for key, want in plain_state.items():
+            torch.testing.assert_close(
+                stacked_state[key].to_local(), want.to_local(), rtol=0, atol=0, msg=key
+            )
+
+    def test_scan_forward_matches_the_loop(self):
+        plain = self._build(stacked=False)
+        # Perturb so a no-op load cannot pass, and so the layers move the
+        # output: at init they barely do. Larger and the GatedDeltaNet decays
+        # leave the range the bf16 experts compare in.
+        with torch.no_grad():
+            for p in plain.parameters():
+                p.add_(0.02 * torch.randn_like(p))
+        scanned = self._build(stacked=True, scan=True, period=4)
+        scanned.load_state_dict(copy.deepcopy(plain.state_dict()))
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+
+        with set_unflatten_seq_len(SEQ_LEN):
+            want, got = plain(tokens), scanned(tokens)
+        # Relative norm, as the experts run in bf16 (see `TestQwen3`). Measured
+        # ~2e-5; scanning the cycles in reverse order gives ~4e-2.
+        self.assertLess(((got - want).norm() / want.norm()).item(), 1e-3)
+
+
 class TestPrequantizedScanBody(unittest.TestCase):
     """The opt-in FP8 scan body, and that nothing else gets it."""
 
     def _stack(self) -> LayerStack:
-        stack = LayerStack(nn.ModuleDict(), holder=None)
-        stack.names = ["mlp.w1", "mlp.w3"]
+        stack = LayerStack(nn.ModuleDict({"0": nn.Identity()}), holder=None)
+        stack.keys = [[("mlp.w1", "mlp__w1"), ("mlp.w3", "mlp__w3")]]
         return stack
 
     def test_no_opt_in_means_no_prequantized_body(self):
@@ -789,24 +984,25 @@ class TestPrequantizedScanBody(unittest.TestCase):
             seen["shard"] = shard
             return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
 
-        def body(carry, params):
-            seen["params"] = params
+        def body(carry, params, extra):
+            seen["params"], seen["extra"] = params, extra
             return carry + 1
 
-        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize)]
-        scan_body = stack._prequantized_scan_body(body, prequant)
+        keys = ["mlp__w1", "mlp__w3"]
+        prequant = [(0, "mlp.fp8_w13", keys, None, quantize)]
+        scan_body = stack._prequantized_scan_body(body, keys, prequant)
         w1, w3 = torch.randn(2, 3), torch.randn(2, 5)
         out, y = scan_body(torch.zeros(2), {"mlp__w1": w1, "mlp__w3": w3})
 
         torch.testing.assert_close(out, torch.ones(2))
         self.assertEqual(y.shape, ())
         params = seen["params"]
-        self.assertEqual(
-            set(params), {"mlp.w1", "mlp.w3", "mlp.fp8_w13_q", "mlp.fp8_w13_scale"}
-        )
+        # Position 0's layer gets the FP8 weights as well as its own.
+        self.assertEqual(set(seen["extra"]), {0})
+        self.assertEqual(set(seen["extra"][0]), {"mlp.fp8_w13_q", "mlp.fp8_w13_scale"})
         # No FSDP plan: the plain params are the rows as they came in.
-        self.assertIs(params["mlp.w1"], w1)
-        self.assertIs(params["mlp.w3"], w3)
+        self.assertIs(params["mlp__w1"], w1)
+        self.assertIs(params["mlp__w3"], w3)
         # The group's shards are quantized together, concatenated on the last axis.
         torch.testing.assert_close(seen["shard"], torch.cat([w1, w3], dim=-1))
 

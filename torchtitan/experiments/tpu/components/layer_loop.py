@@ -25,6 +25,7 @@ __all__ = [
     "TpuLayerLoop",
     "builds_layer_loop",
     "model_subclass",
+    "register_layer_loop_forward",
     "runs_layer_loop",
     "tpu_model_class",
 ]
@@ -38,13 +39,13 @@ class TpuLayerLoop(ModuleDict):
     unaffected.
     """
 
-    def forward(self, h: torch.Tensor, *args) -> torch.Tensor:
+    def forward(self, h: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         for layer in self.values():
-            h = layer(h, *args)
+            h = layer(h, *args, **kwargs)
         return h
 
 
-def _forward(
+def _decoder_forward(
     self,
     tokens: torch.Tensor,
     positions: torch.Tensor | None = None,
@@ -84,9 +85,44 @@ def _forward(
     return output
 
 
+# Model class -> a copy of its ``forward`` that hands the layers to
+# ``model.layers``. ``Decoder`` is registered below.
+_LAYER_LOOP_FORWARDS: dict[type, object] = {}
+
+
+def register_layer_loop_forward(model_cls: type, forward) -> None:
+    """Lets ``tpu_model_class`` rewrite ``model_cls`` and its subclasses.
+
+    For any model, not only Qwen3.5. ``forward`` must be ``model_cls.forward``
+    with the layer loop replaced by one call to ``self.layers`` when that is a
+    ``TpuLayerLoop``; pass ``model_cls.forward`` itself if it already does that.
+    """
+    _LAYER_LOOP_FORWARDS[model_cls] = forward
+
+
+register_layer_loop_forward(Decoder, _decoder_forward)
+
+
+def _registered_forward(model_cls: type):
+    """The registered copy of ``model_cls.forward``, or None.
+
+    Matched on the ``forward`` function, not the class, so a subclass that
+    keeps the registered model's ``forward`` (a recipe's FLOP-accounting
+    config class, say) is rewritten too.
+    """
+    for cls, forward in _LAYER_LOOP_FORWARDS.items():
+        if model_cls.forward is cls.forward:
+            return forward
+    return None
+
+
+def _is_loop_forward(forward) -> bool:
+    return forward in _LAYER_LOOP_FORWARDS.values()
+
+
 def runs_layer_loop(model: torch.nn.Module) -> bool:
     """Whether ``model`` hands its layers to ``model.layers`` to run."""
-    return type(model).forward is _forward
+    return _is_loop_forward(type(model).forward)
 
 
 def builds_layer_loop(model_config: Decoder.Config) -> bool:
@@ -94,7 +130,7 @@ def builds_layer_loop(model_config: Decoder.Config) -> bool:
 
     Lets a caller check the rewrite landed without building the model.
     """
-    return model_config._owner.forward is _forward
+    return _is_loop_forward(model_config._owner.forward)
 
 
 def model_subclass(
@@ -125,7 +161,10 @@ def model_subclass(
 
 @functools.cache
 def tpu_model_class(config_cls: type) -> type:
-    """Builds the ``Tpu<Model>`` subclass whose ``forward`` is ``_forward``.
+    """Builds the ``Tpu<Model>`` subclass whose ``forward`` runs ``model.layers``.
+
+    The ``forward`` is the copy registered with ``register_layer_loop_forward``
+    (``_decoder_forward`` for a model running ``Decoder.forward``).
 
     ``config_cls`` is a model's nested ``Config``, and ``Config._owner`` the
     model class that declares it.
@@ -138,12 +177,13 @@ def tpu_model_class(config_cls: type) -> type:
     One class per config class, cached.
     """
     model_cls = config_cls._owner
-    if model_cls.forward is _forward:
+    if _is_loop_forward(model_cls.forward):
         return model_cls  # already rewritten
-    if not issubclass(model_cls, Decoder) or model_cls.forward is not Decoder.forward:
+    if (forward := _registered_forward(model_cls)) is None:
         raise TypeError(
-            f"{model_cls.__name__} is not a Decoder running the stock forward"
+            f"{model_cls.__name__}.forward has no layer-loop copy; add one with"
+            " register_layer_loop_forward"
         )
     return model_subclass(
-        model_cls, config_cls, f"Tpu{model_cls.__name__}", forward=_forward
+        model_cls, config_cls, f"Tpu{model_cls.__name__}", forward=forward
     )

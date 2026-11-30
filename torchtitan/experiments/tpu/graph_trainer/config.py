@@ -153,6 +153,11 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # run cannot resume across a flip of this flag.
   # https://github.com/google-pytorch/torchtitan/issues/21
   use_scan_layers: bool = False
+  # With use_scan_layers: how many consecutive layers one scan step runs, for
+  # models whose layer types repeat in a fixed cycle (Qwen3.5: 4, three
+  # GatedDeltaNet then one full attention). Layers after the last whole cycle
+  # (n_layers % period) run unrolled.
+  scan_period: int = 1
   # Make each layer's local parameter gradients a dependency of the next
   # layer's recomputation. This prevents XLA from starting the next layer and
   # retaining both layers' recompute workspaces at once. It can lower peak HBM
@@ -300,6 +305,15 @@ def apply_tpu_graph_trainer_model_transforms(
   compile_config = config.compile
   if compile_config.pass_pipeline != "tpu":
     raise ValueError("TPU GraphTrainer requires compile.pass_pipeline='tpu'")
+  if compile_config.scan_period < 1:
+    raise ValueError(
+        f"compile.scan_period must be >= 1, got {compile_config.scan_period}"
+    )
+  if compile_config.scan_period != 1 and not compile_config.use_scan_layers:
+    # Otherwise the period would be dropped without a word.
+    raise ValueError(
+        "compile.scan_period only applies with --compile.use-scan-layers"
+    )
 
   aot_only_options = []
   if compile_config.use_scan_layers:
@@ -398,7 +412,11 @@ def apply_tpu_graph_trainer_model_transforms(
 
   config.model_spec = dataclasses.replace(
       config.model_spec,
-      model=with_tpu_stacked_layers(config.model_spec.model, use_scan=True),
+      model=with_tpu_stacked_layers(
+          config.model_spec.model,
+          use_scan=True,
+          period=compile_config.scan_period,
+      ),
       parallelize_fn=parallelize_fn_with_shard_dims,
   )
   if not builds_layer_loop(config.model_spec.model):

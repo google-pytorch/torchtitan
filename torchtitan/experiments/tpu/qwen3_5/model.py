@@ -15,6 +15,7 @@ from torchtitan.config import ParallelismConfig
 from torchtitan.distributed.parallel_dims import ParallelDims
 from torchtitan.distributed.spmd_types import annotate_input_spmd_types, set_current_spmd_mesh, spmd_local_context
 from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel
+from torchtitan.experiments.tpu.components.layer_loop import TpuLayerLoop, register_layer_loop_forward
 from torchtitan.models.common.attention import AttentionMasksType, FlexInnerAttention, VarlenInnerAttention
 from torchtitan.models.common.decoder_sharding import CP, decoder_input_sharding, DP, SpmdType, TP
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
@@ -145,6 +146,57 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
     return x_TD
 
 
+def _qwen35_forward(
+    self,
+    tokens: torch.Tensor,
+    *,
+    pixel_values: torch.Tensor | None = None,
+    pixel_values_videos: torch.Tensor | None = None,
+    grid_thw: torch.Tensor | None = None,
+    grid_thw_videos: torch.Tensor | None = None,
+    attention_masks: Qwen35AttentionMaskDict | None = None,
+    positions: torch.Tensor | None = None,
+    special_tokens: dict[str, int] | None = None,
+):
+  """``Qwen35Model.forward``, but ``model.layers`` runs the layers.
+
+  A copy of upstream's forward; only the layer loop differs.
+  ``TpuQwen35Model.forward`` runs it, so layer stacking and scan apply to
+  Qwen3.5.
+  """
+  with spmd_local_context("dp"):
+    if self.tok_embeddings is not None:
+      x = self._prepare_multimodal_embeds(
+          tokens,
+          pixel_values=pixel_values,
+          pixel_values_videos=pixel_values_videos,
+          grid_thw=grid_thw,
+          grid_thw_videos=grid_thw_videos,
+          special_tokens=special_tokens,
+      )
+    else:
+      x = tokens
+
+  if spmd.is_type_checking():
+    spmd.assert_type(
+        x,
+        {"dp": spmd.V, "cp": spmd.V, "tp": spmd.R},
+        spmd.PartitionSpec(("dp", "cp"), None),
+    )
+
+  # The only change from upstream: let the container run the layers.
+  if isinstance(self.layers, TpuLayerLoop):
+    x = self.layers(x, attention_masks, positions)
+  else:
+    for layer in self.layers.values():
+      x = layer(x, attention_masks, positions)
+
+  x = self.norm(x) if self.norm is not None else x
+  if self._skip_lm_head:
+    return x
+  return self.lm_head(x) if self.lm_head is not None else x
+
+
 class TpuQwen35Model(Qwen35Model):
   """``Qwen35Model`` that wires TPU EP execution and CP input sharding.
 
@@ -213,7 +265,8 @@ class TpuQwen35Model(Qwen35Model):
       As upstream.
     """
     if cp_full_positions is None and cp_full_segment_ids is None:
-      return super().forward(
+      return _qwen35_forward(
+          self,
           tokens,
           attention_masks=attention_masks,
           positions=positions,
@@ -240,14 +293,16 @@ class TpuQwen35Model(Qwen35Model):
           {"dp": spmd.V, "cp": spmd.V, "tp": spmd.R},
           spmd.PartitionSpec(("dp", "cp"), None),
       )
-    for layer in self.layers.values():
-      x = layer(
-          x,
-          attention_masks,
-          positions,
-          full_positions=cp_full_positions,
-          full_segment_ids=cp_full_segment_ids,
-      )
+    cp_kwargs = {
+        "full_positions": cp_full_positions,
+        "full_segment_ids": cp_full_segment_ids,
+    }
+    if isinstance(self.layers, TpuLayerLoop):
+      # Layer stacking and scan: the same two tensors reach every layer.
+      x = self.layers(x, attention_masks, positions, **cp_kwargs)
+    else:
+      for layer in self.layers.values():
+        x = layer(x, attention_masks, positions, **cp_kwargs)
     x = self.norm(x) if self.norm is not None else x
     if self._skip_lm_head:
       return x
@@ -326,3 +381,7 @@ class TpuQwen35Model(Qwen35Model):
     inputs = batch.pop("input")
     labels = batch.pop("labels")
     return inputs, labels, batch
+
+
+# Its forward already hands the layers to a TpuLayerLoop.
+register_layer_loop_forward(TpuQwen35Model, TpuQwen35Model.forward)

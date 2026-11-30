@@ -1878,6 +1878,26 @@ class TestGemma4MoEPallasKernels(BaseDeviceTest):
       # w2 is (192, 100): dim 0 already divides, so it keeps the default.
       self.assertFalse(hasattr(ffn.w2, "_fsdp_shard_dim"))
 
+  def test_configure_simple_fsdp_shard_dims_skips_linear_without_weight(self):
+    """A Linear whose weight lives elsewhere (layer stacking) is left to its owner."""
+    from types import SimpleNamespace
+
+    cfg = gemma4_moe_debug_pallas().model_spec.model
+    for layer in cfg.layers:
+      # 100 x 100 over 8 ranks would be rejected if it were looked at.
+      layer.feed_forward.w1.in_features = 100
+      layer.feed_forward.w1.out_features = 100
+
+    with torch.device("meta"):
+      model = cfg.build()
+    for layer in model.layers.values():
+      # What layer stacking does to a stacked layer's Linear.
+      del layer.feed_forward.w1._parameters["weight"]  # pylint: disable=protected-access
+    pdims = SimpleNamespace(dp_shard=8, ep_enabled=False)
+    configure_gemma4_simple_fsdp_shard_dims(model, pdims)
+    for layer in model.layers.values():
+      self.assertFalse(hasattr(layer.feed_forward.w1, "_fsdp_shard_dim"))
+
   def test_configure_simple_fsdp_shard_dims_rejects_linear_no_axis_divides(self):
     """A Linear that neither axis can shard evenly is refused, not left to stall."""
     from types import SimpleNamespace

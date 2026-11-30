@@ -129,9 +129,6 @@ def configure_gemma4_simple_fsdp_shard_dims(
   if fsdp_degree <= 1:
     return
 
-  stack_fqns = [
-      fqn for fqn, m in model.named_modules() if hasattr(m, "plan_shard_dims")
-  ]
   stacks = [m for m in model.modules() if hasattr(m, "plan_shard_dims")]
   for holder in stacks:
     holder._fsdp_shard_dim = holder.plan_shard_dims(fsdp_degree)
@@ -192,18 +189,21 @@ def configure_gemma4_simple_fsdp_shard_dims(
   for module_fqn, module in model.named_modules():
     if not isinstance(module, nn.Linear) or hasattr(module, "_fsdp_shard_dim"):
       continue
-    if any(module_fqn.startswith(f"{stack_fqn}.") for stack_fqn in stack_fqns):
+    # Layer stacking moves a layer's weight into `model.layer_stacks` and
+    # leaves the Linear without one; the stack holder plans that axis above.
+    weight = module._parameters.get("weight")  # pylint: disable=protected-access
+    if weight is None:
       continue
-    weight = module.weight
     # SimpleFSDP replicates a parameter narrower than the mesh, so only a
     # width it would actually shard can be uneven.
     if weight.shape[0] < fsdp_degree or weight.shape[0] % fsdp_degree == 0:
       continue
-    if module.bias is not None or weight.shape[1] % fsdp_degree != 0:
+    has_bias = module._parameters.get("bias") is not None  # pylint: disable=protected-access
+    if has_bias or weight.shape[1] % fsdp_degree != 0:
       raise ValueError(
           f"Cannot FSDP-shard {module_fqn}.weight with shape "
-          f"{tuple(weight.shape)} (bias={module.bias is not None}) evenly "
-          f"over {fsdp_degree} ranks"
+          f"{tuple(weight.shape)} (bias={has_bias}) evenly over "
+          f"{fsdp_degree} ranks"
       )
     setattr(module, "_fsdp_shard_dim", 1)
     hidden_axis_modules.append(module_fqn)

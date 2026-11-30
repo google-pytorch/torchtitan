@@ -377,5 +377,87 @@ class PartitionDonationTest(absltest.TestCase):
 
     self.assertIs(gm._tpu_executable, executable)
 
+
+class InputWritebackTest(absltest.TestCase):
+  """In-place writes to graph inputs survive the functional compiled program."""
+
+  def _compile(self, fn, inputs, functional_fn):
+    """Compiles `fn` with a mock executable that runs `functional_fn`."""
+    gm = make_fx(fn)(*[t.clone() for t in inputs])
+    compiled_outputs = []
+
+    def executable(*flat_inputs):
+      # A functional program: computes outputs, never touches its inputs.
+      outs = functional_fn(*[t.clone() for t in flat_inputs])
+      compiled_outputs.append(len(outs))
+      return outs
+
+    compiler_instance = mock.Mock(return_value=executable)
+    compiler = mock.Mock(return_value=compiler_instance)
+    with mock.patch.object(
+        tpu_backend_pass, "_import_static_compiler", return_value=compiler
+    ):
+      tpu_backend_pass.tpu_backend_compile_pass(gm, tuple(inputs))
+    return gm, compiled_outputs
+
+  def test_writes_back_input_update_missing_from_outputs(self):
+    def fn(counts, x):
+      counts.add_(x)
+      return (x * 2,)
+
+    counts, x = torch.zeros(4), torch.arange(4.0)
+    # The appended output is the final value of `counts`.
+    gm, compiled_outputs = self._compile(
+        fn, (counts, x), lambda c, x: (x * 2, c + x)
+    )
+    outs = gm(counts, x)
+
+    self.assertLen(outs, 1)  # the appended output is dropped again
+    torch.testing.assert_close(outs[0], x * 2)
+    torch.testing.assert_close(counts, x)
+    self.assertEqual(compiled_outputs, [2])
+    gm(counts, x)
+    torch.testing.assert_close(counts, 2 * x)  # accumulates across calls
+
+  def test_writes_back_final_value_of_chained_updates(self):
+    def fn(counts, x):
+      counts.add_(x).mul_(3)
+      return (x + 1,)
+
+    counts, x = torch.ones(4), torch.arange(4.0)
+    gm, _ = self._compile(
+        fn, (counts, x), lambda c, x: (x + 1, (c + x) * 3)
+    )
+    gm(counts, x)
+
+    torch.testing.assert_close(counts, (1 + torch.arange(4.0)) * 3)
+
+  def test_reuses_existing_output_of_input_update(self):
+    # Graph split children already return the update as a side-effect output.
+    def fn(counts, x):
+      return (x * 2, counts.add_(x))
+
+    counts, x = torch.zeros(4), torch.arange(4.0)
+    gm, compiled_outputs = self._compile(
+        fn, (counts, x), lambda c, x: (x * 2, c + x)
+    )
+    outs = gm(counts, x)
+
+    self.assertLen(outs, 2)
+    self.assertEqual(compiled_outputs, [2])
+    torch.testing.assert_close(counts, x)
+
+  def test_leaves_graphs_without_input_updates_alone(self):
+    def fn(x):
+      return (x.sin(),)
+
+    x = torch.randn(4)
+    gm, _ = self._compile(fn, (x,), lambda x: (x.sin(),))
+
+    self.assertIs(gm.forward.__name__, "_compiled_forward")
+    x_before = x.clone()
+    gm(x)
+    torch.testing.assert_close(x, x_before)
+
 if __name__ == "__main__":
   absltest.main()

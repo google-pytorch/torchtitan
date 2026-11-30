@@ -295,6 +295,70 @@ def _annotate_internal_donations(
     )
 
 
+def _written_argument(node: torch.fx.Node) -> Any:
+  """The argument an in-place op writes to, or None for a non-mutating node."""
+  schema = getattr(node.target, "_schema", None)
+  if node.op != "call_function" or schema is None:
+    return None
+  for position, arg in enumerate(schema.arguments):
+    if arg.alias_info is not None and arg.alias_info.is_write:
+      if position < len(node.args):
+        return node.args[position]
+      return node.kwargs.get(arg.name)
+  return None
+
+
+def _plan_input_writebacks(
+    gm: torch.fx.GraphModule,
+) -> tuple[list[tuple[int, int]], int]:
+  """Makes in-place writes to graph inputs visible after compilation.
+
+  A compiled XLA program is functional: an in-place op on a graph input (e.g.
+  `MoE.tokens_per_expert_E.add_(...)`, which upstream's expert-bias balancer
+  reads in an optimizer pre-step hook) computes the new value but never stores
+  it into the caller's tensor. For every input written in place, this keeps
+  its final value among the graph outputs (appending it if needed) so the
+  runtime can copy it back.
+
+  Returns:
+    (input position, output position) pairs for the copy-back, and the number
+    of outputs appended at the end (to drop before returning to the caller).
+  """
+  placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
+  placeholder_index = {node: i for i, node in enumerate(placeholders)}
+  base_of: dict[torch.fx.Node, torch.fx.Node] = {}
+  final_write: dict[torch.fx.Node, torch.fx.Node] = {}
+  for node in gm.graph.nodes:
+    target = _written_argument(node)
+    if not isinstance(target, torch.fx.Node):
+      continue
+    base = target if target in placeholder_index else base_of.get(target)
+    if base is None:
+      continue
+    # An in-place op returns its (written) self: later writes may chain on it.
+    base_of[node] = base
+    final_write[base] = node
+  if not final_write:
+    return [], 0
+  output_node = next(n for n in gm.graph.nodes if n.op == "output")
+  outputs = list(output_node.args[0])
+  writebacks = []
+  num_appended = 0
+  for base, node in final_write.items():
+    if node in outputs:
+      position = outputs.index(node)
+    else:
+      outputs.append(node)
+      position = len(outputs) - 1
+      num_appended += 1
+    writebacks.append((placeholder_index[base], position))
+  if num_appended:
+    output_node.args = (tuple(outputs),)
+    gm.graph.lint()
+    gm.recompile()
+  return writebacks, num_appended
+
+
 def tpu_backend_compile_pass(
     gm: torch.fx.GraphModule,
     example_inputs: tuple,
@@ -358,6 +422,14 @@ def tpu_backend_compile_pass(
         gm.graph.lint()
         gm.recompile()
 
+    writebacks, num_appended_outputs = _plan_input_writebacks(gm)
+    if writebacks:
+      logger.info(
+          f"[tpu_backend_pass] writing back {len(writebacks)} in-place "
+          f"input update(s) after execution: input positions "
+          f"{[i for i, _ in writebacks]}"
+      )
+
     t0 = time.time()
     logger.info("[tpu_backend_pass] StaticCompiler(gm, example_inputs) ...")
     donated_positions = set(donated_input_positions)
@@ -383,9 +455,14 @@ def tpu_backend_compile_pass(
 
     gm._tpu_executable = executable
 
-    if non_tensor_slots:
+    if non_tensor_slots or writebacks:
         def _compiled_forward(*flat_inputs):
             outs = list(executable(*flat_inputs))
+            with torch.no_grad():
+                for input_position, output_position in writebacks:
+                    flat_inputs[input_position].copy_(outs[output_position])
+            if num_appended_outputs:
+                del outs[-num_appended_outputs:]
             for pos, val in non_tensor_slots:
                 outs.insert(pos, val)
             return tuple(outs)

@@ -39,9 +39,9 @@ class TpuLayerLoop(ModuleDict):
     unaffected.
     """
 
-    def forward(self, h: torch.Tensor, *args) -> torch.Tensor:
+    def forward(self, h: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         for layer in self.values():
-            h = layer(h, *args)
+            h = layer(h, *args, **kwargs)
         return h
 
 

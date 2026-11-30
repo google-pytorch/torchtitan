@@ -44,9 +44,11 @@ class ParallelismTest(unittest.TestCase):
     def test_plain_data_parallel_is_allowed(self):
         check_scan_parallelism(_parallelism())
 
+    def test_context_parallel_is_allowed(self):
+        check_scan_parallelism(_parallelism(cp=4))
+
     def test_each_degree_names_its_own_flag(self):
-        for arg, kind, degree in (("tp", "tensor", 2), ("cp", "context", 4),
-                                  ("pp", "pipeline", 2)):
+        for arg, kind, degree in (("tp", "tensor", 2), ("pp", "pipeline", 2)):
             with self.subTest(kind=kind):
                 with self.assertRaises(ValueError) as caught:
                     check_scan_parallelism(_parallelism(**{arg: degree}))
@@ -60,8 +62,9 @@ class ParallelismTest(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             check_scan_parallelism(_parallelism(tp=2, cp=2, pp=2))
         message = str(caught.exception)
-        for flag in ("tensor-parallel", "context-parallel", "pipeline-parallel"):
+        for flag in ("tensor-parallel", "pipeline-parallel"):
             self.assertIn(flag, message)
+        self.assertNotIn("context-parallel", message)
 
 
 class WasAppliedTest(unittest.TestCase):

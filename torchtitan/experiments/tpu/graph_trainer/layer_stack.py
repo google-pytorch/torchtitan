@@ -556,8 +556,8 @@ class StackedLayers(TpuLayerLoop):
         self.stack = stack
         self.use_scan = use_scan
 
-    def forward(self, h: torch.Tensor, *args) -> torch.Tensor:
-        return self.stack.run(h, *args, use_scan=self.use_scan)
+    def forward(self, h: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        return self.stack.run(h, *args, use_scan=self.use_scan, **kwargs)
 
 
 class LayerStack:
@@ -931,7 +931,7 @@ class LayerStack:
 
         return scan_body
 
-    def run(self, h: torch.Tensor, *args, use_scan: bool):
+    def run(self, h: torch.Tensor, *args, use_scan: bool, **kwargs):
         """Run the layers out of the stacks, one at a time or as one ``scan``.
 
         Both paths run the same ``body``. Layers ``0..period-1`` act as the
@@ -988,7 +988,9 @@ class LayerStack:
                 }
                 # The FP8 weights `_prequantized_scan_body` adds, if any.
                 layer_params.update((extra or {}).get(pos, {}))
-                carry = functional_call(template, layer_params, (carry, *args))
+                carry = functional_call(
+                    template, layer_params, (carry, *args), kwargs
+                )
             return carry
 
         # One [num_cycles, *shape] stack per parameter (per position in the
@@ -1090,7 +1092,7 @@ class LayerStack:
         # Layers past the last whole cycle own their parameters and run as
         # ordinary modules (MaxText does the same with `n_layers % period`).
         for i in range(self.num_stacked_layers, self.n_layers):
-            h = self.layers[str(i)](h, *args)
+            h = self.layers[str(i)](h, *args, **kwargs)
         return h
 
 

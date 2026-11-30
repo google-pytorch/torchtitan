@@ -44,7 +44,6 @@ from torchtitan.distributed.context_parallel.api import (
 )
 from torchtitan.distributed.parallel_dims import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
-from torchtitan.experiments.tpu.distributed.headtail import headtail_chunk_order
 from torchtitan.experiments.tpu.components.unflatten_shim import get_unflatten_seq_len
 from torchtitan.models.common.attention import (
     BaseAttention,
@@ -465,11 +464,14 @@ def reorder_sequence(
       + orig_shape[seq_dim + 1 :]
   )
   reshaped = tensor.reshape(new_shape)
-  indices = headtail_chunk_order(cp_size)
+  # headtail_chunk_order(cp_size), computed from arange: a torch.tensor
+  # constant inside a scan body is not passed to torch_tpu's compiled loop.
+  i = torch.arange(2 * cp_size, device=tensor.device)
   if to_contiguous:
     # Inverse permutation: the head-tail index of each contiguous chunk.
-    indices = sorted(range(2 * cp_size), key=indices.__getitem__)
-  idx_tensor = torch.tensor(indices, dtype=torch.long, device=tensor.device)
+    idx_tensor = torch.where(i < cp_size, 2 * i, 4 * cp_size - 1 - 2 * i)
+  else:
+    idx_tensor = torch.where(i % 2 == 0, i // 2, 2 * cp_size - 1 - i // 2)
   reordered = torch.index_select(reshaped, seq_dim, idx_tensor)
   return reordered.reshape(orig_shape)
 

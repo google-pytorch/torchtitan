@@ -20,11 +20,12 @@ __all__ = [
 
 
 def check_scan_parallelism(parallelism: ParallelismConfig) -> None:
-    """Scan is 1-D data parallel only.
+    """Scan runs with data and context parallelism only.
 
     The in-body gather assumes each stacked weight has exactly one shard axis.
-    TP and CP add a second one, and PP splits up the very layer range the scan
-    is looping over.
+    TP adds a second one, and PP splits up the very layer range the scan is
+    looping over. CP shards tokens, not weights: SimpleFSDP shards the weights
+    over the flattened ``(dp_shard, cp)`` axis, still one axis.
 
     This reads the config rather than the resolved ``ParallelDims`` because the
     config is where scan is decided, and that happens before anything is built.
@@ -35,14 +36,14 @@ def check_scan_parallelism(parallelism: ParallelismConfig) -> None:
         f"--parallelism.{kind}-parallel-degree={degree}"
         for kind, degree in (
             ("tensor", parallelism.tensor_parallel_degree),
-            ("context", parallelism.context_parallel_degree),
             ("pipeline", parallelism.pipeline_parallel_degree),
         )
         if degree > 1
     ]
     if conflicts:
         raise ValueError(
-            "--compile.use-scan-layers supports 1-D data parallelism only, "
+            "--compile.use-scan-layers supports data and context "
+            "parallelism only, "
             f"but this run sets {', '.join(conflicts)}. Drop the flag, or set "
             "those degrees to 1."
         )

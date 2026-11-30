@@ -272,11 +272,6 @@ class TpuQwen35Model(Qwen35Model):
           positions=positions,
           **kwargs,
       )
-    if isinstance(self.layers, TpuLayerLoop):
-      # The CP layers take two extra arguments a TpuLayerLoop does not pass.
-      raise NotImplementedError(
-          "Layer stacking and scan do not support Qwen3.5 context parallelism."
-      )
     unsupported = sorted(
         k for k, v in kwargs.items() if v is not None and k != "special_tokens"
     )
@@ -298,14 +293,16 @@ class TpuQwen35Model(Qwen35Model):
           {"dp": spmd.V, "cp": spmd.V, "tp": spmd.R},
           spmd.PartitionSpec(("dp", "cp"), None),
       )
-    for layer in self.layers.values():
-      x = layer(
-          x,
-          attention_masks,
-          positions,
-          full_positions=cp_full_positions,
-          full_segment_ids=cp_full_segment_ids,
-      )
+    cp_kwargs = {
+        "full_positions": cp_full_positions,
+        "full_segment_ids": cp_full_segment_ids,
+    }
+    if isinstance(self.layers, TpuLayerLoop):
+      # Layer stacking and scan: the same two tensors reach every layer.
+      x = self.layers(x, attention_masks, positions, **cp_kwargs)
+    else:
+      for layer in self.layers.values():
+        x = layer(x, attention_masks, positions, **cp_kwargs)
     x = self.norm(x) if self.norm is not None else x
     if self._skip_lm_head:
       return x

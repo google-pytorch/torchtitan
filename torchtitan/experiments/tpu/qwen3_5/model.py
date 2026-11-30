@@ -146,7 +146,7 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
     return x_TD
 
 
-def _layer_loop_forward(
+def _qwen35_forward(
     self,
     tokens: torch.Tensor,
     *,
@@ -160,8 +160,9 @@ def _layer_loop_forward(
 ):
   """``Qwen35Model.forward``, but ``model.layers`` runs the layers.
 
-  A copy of upstream's forward; only the layer loop differs. Lets
-  ``tpu_model_class`` (and so layer stacking and scan) apply to Qwen3.5.
+  A copy of upstream's forward; only the layer loop differs.
+  ``TpuQwen35Model.forward`` runs it, so layer stacking and scan apply to
+  Qwen3.5.
   """
   with spmd_local_context("dp"):
     if self.tok_embeddings is not None:
@@ -194,9 +195,6 @@ def _layer_loop_forward(
   if self._skip_lm_head:
     return x
   return self.lm_head(x) if self.lm_head is not None else x
-
-
-register_layer_loop_forward(Qwen35Model, _layer_loop_forward)
 
 
 class TpuQwen35Model(Qwen35Model):
@@ -267,11 +265,17 @@ class TpuQwen35Model(Qwen35Model):
       As upstream.
     """
     if cp_full_positions is None and cp_full_segment_ids is None:
-      return super().forward(
+      return _qwen35_forward(
+          self,
           tokens,
           attention_masks=attention_masks,
           positions=positions,
           **kwargs,
+      )
+    if isinstance(self.layers, TpuLayerLoop):
+      # The CP layers take two extra arguments a TpuLayerLoop does not pass.
+      raise NotImplementedError(
+          "Layer stacking and scan do not support Qwen3.5 context parallelism."
       )
     unsupported = sorted(
         k for k, v in kwargs.items() if v is not None and k != "special_tokens"
@@ -382,33 +386,5 @@ class TpuQwen35Model(Qwen35Model):
     return inputs, labels, batch
 
 
-def _tpu_layer_loop_forward(
-    self,
-    tokens: torch.Tensor,
-    *,
-    cp_full_positions: torch.Tensor | None = None,
-    cp_full_segment_ids: torch.Tensor | None = None,
-    **kwargs,
-):
-  """``TpuQwen35Model.forward``, but ``model.layers`` runs the layers.
-
-  Without the CP inputs that forward is upstream's, so this runs
-  ``_layer_loop_forward``. With them, the layers take two extra arguments a
-  ``TpuLayerLoop`` does not pass.
-  """
-  if cp_full_positions is None and cp_full_segment_ids is None:
-    return _layer_loop_forward(self, tokens, **kwargs)
-  if isinstance(self.layers, TpuLayerLoop):
-    raise NotImplementedError(
-        "Layer stacking and scan do not support Qwen3.5 context parallelism."
-    )
-  return TpuQwen35Model.forward(
-      self,
-      tokens,
-      cp_full_positions=cp_full_positions,
-      cp_full_segment_ids=cp_full_segment_ids,
-      **kwargs,
-  )
-
-
-register_layer_loop_forward(TpuQwen35Model, _tpu_layer_loop_forward)
+# Its forward already hands the layers to a TpuLayerLoop.
+register_layer_loop_forward(TpuQwen35Model, TpuQwen35Model.forward)

@@ -154,11 +154,10 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # run cannot resume across a flip of this flag.
   # https://github.com/google-pytorch/torchtitan/issues/21
   use_scan_layers: bool = False
-  # With use_scan_layers: layers per scan step, for models whose layer types
-  # repeat (Qwen3.5: 4, three GatedDeltaNet then one full attention). Each
-  # position in the cycle gets its own stacks; n_layers % period run unrolled.
-  # With period > 1 the stacks are named `p{pos}__...`, so optimizer state
-  # cannot resume across a change of this value either.
+  # With use_scan_layers: how many consecutive layers one scan step runs, for
+  # models whose layer types repeat in a fixed cycle (Qwen3.5: 4, three
+  # GatedDeltaNet then one full attention). Layers after the last whole cycle
+  # (n_layers % period) run unrolled.
   scan_period: int = 1
   # Make each layer's local parameter gradients a dependency of the next
   # layer's recomputation. This prevents XLA from starting the next layer and

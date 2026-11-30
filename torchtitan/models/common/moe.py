@@ -949,13 +949,27 @@ class QuantileBalancer(Module):
         counts_before_E = (
             cumulative_counts_EB.gather(-1, target_bin_E1).squeeze(-1) - counts_in_bin_E
         )
+        # Fork divergence from upstream pytorch/torchtitan: upstream divides by
+        # ``counts_in_bin_E`` unguarded. When every token of the step is padding
+        # the histogram is empty, the division is 0 / 0, and the optimizer
+        # pre-hook copies the NaN into ``expert_bias_E`` for good. An expert
+        # with no observations keeps its current bias instead. The clamp only
+        # changes the empty case: the target bin of a non-empty histogram holds
+        # at least one count.
         fraction_E = (
             target_count_E - counts_before_E.float()
-        ) / counts_in_bin_E.float()
+        ) / counts_in_bin_E.float().clamp(min=1)
 
         bin_width = (expert_bias_E.max() - expert_bias_E.min() + 2.0) / self.num_bins
         quantile_position_E = target_bin_E.float() + fraction_E
-        return (quantile_position_E - quantile_position_E.mean()) * bin_width
+        next_expert_bias_E = (
+            quantile_position_E - quantile_position_E.mean()
+        ) * bin_width
+        return torch.where(
+            counts_E > 0,
+            next_expert_bias_E,
+            expert_bias_E.to(next_expert_bias_E.dtype),
+        )
 
     def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
         if buffer_device is None:

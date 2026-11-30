@@ -146,7 +146,7 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
     return x_TD
 
 
-def _layer_loop_forward(
+def _qwen35_layer_loop_forward(
     self,
     tokens: torch.Tensor,
     *,
@@ -196,7 +196,7 @@ def _layer_loop_forward(
   return self.lm_head(x) if self.lm_head is not None else x
 
 
-register_layer_loop_forward(Qwen35Model, _layer_loop_forward)
+register_layer_loop_forward(Qwen35Model, _qwen35_layer_loop_forward)
 
 
 class TpuQwen35Model(Qwen35Model):
@@ -267,7 +267,7 @@ class TpuQwen35Model(Qwen35Model):
       As upstream.
     """
     if cp_full_positions is None and cp_full_segment_ids is None:
-      return _layer_loop_forward(
+      return _qwen35_layer_loop_forward(
           self,
           tokens,
           attention_masks=attention_masks,

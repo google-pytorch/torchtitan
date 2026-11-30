@@ -93,8 +93,9 @@ _LAYER_LOOP_FORWARDS: dict[type, object] = {}
 def register_layer_loop_forward(model_cls: type, forward) -> None:
     """Lets ``tpu_model_class`` rewrite a model whose ``forward`` is its own.
 
-    ``forward`` must be ``model_cls.forward`` with the layer loop replaced by
-    one call to ``self.layers`` when that is a ``TpuLayerLoop``.
+    For any model, not only Qwen3.5. ``forward`` must be ``model_cls.forward``
+    with the layer loop replaced by one call to ``self.layers`` when that is a
+    ``TpuLayerLoop``; pass ``model_cls.forward`` itself if it already does that.
     """
     _LAYER_LOOP_FORWARDS[model_cls] = forward
 

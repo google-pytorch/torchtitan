@@ -190,6 +190,12 @@ def spmd_local_context(
 def set_current_spmd_mesh(mesh: DeviceMesh | None) -> Iterator[None]:
     """Set TorchTitan and spmd_types current mesh state for one runtime region."""
     stack = _spmd_mesh_stack()
+    if mesh is not None and stack and stack[-1] is mesh:
+        # Already current: no state change. A `scan` body (traced by Dynamo)
+        # may not mutate this outer stack, so its caller enters the mesh once
+        # outside the loop and the regions inside become no-ops.
+        yield
+        return
     stack.append(mesh)
     if mesh is None:
         try:

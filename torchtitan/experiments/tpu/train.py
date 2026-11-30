@@ -20,6 +20,7 @@ from torchtitan.experiments.tpu import goodput
 from torchtitan.experiments.tpu.components.grad_norm import CompiledGradNorm
 import torchtitan.experiments.tpu.profiling.profiler_workaround as profiler_workaround
 import torchtitan.experiments.tpu.deepseek_v3   # trigger model registration
+from torchtitan.experiments.tpu.distributed.spmd_utils import check_spmd_safe_shards
 import torchtitan.experiments.tpu.flux  # trigger model registration
 import torchtitan.experiments.tpu.examples.gemma4  # trigger model registration
 from torchtitan.experiments.tpu.graph_trainer.scan_guards import check_scan_was_applied
@@ -376,6 +377,12 @@ def start_trainer(
                 else False
             ),
         )
+        # `spmd_safe` promises every rank the same shapes; an unevenly sharded
+        # parameter breaks that and deadlocks the device instead of raising.
+        # Only the regular trainer is checked: GraphTrainer places its
+        # collectives differently.
+        if not is_graph_trainer:
+          check_spmd_safe_shards(part)
       train_config.maybe_log()
 
       if train_config.checkpoint.create_seed_checkpoint:

@@ -57,16 +57,22 @@ def _shard_layout(
   return tuple(param.shape), shards
 
 
-def find_uneven_spmd_safe_shards(model: torch.nn.Module) -> list[str]:
-  """Lists parameters under `spmd_safe` modules that are sharded unevenly.
+def find_uneven_spmd_safe_shards(
+    model: torch.nn.Module, *, whole_model: bool = False
+) -> list[str]:
+  """Lists unevenly sharded parameters whose collectives are fused.
 
   A parameter sharded on a dimension its mesh axis does not divide has local
   shards of different sizes, so the padding around its all-gather differs by
-  rank. Inside an `spmd_safe` forward the ranks then compile different programs
-  around a fused collective, and the device deadlocks without raising.
+  rank. Where that all-gather is fused into the surrounding program, the ranks
+  then compile different programs around a collective, and the device deadlocks
+  without raising.
 
   Args:
     model: The model, after its parameters have been sharded.
+    whole_model: Check every parameter instead of only those under modules
+      `apply_spmd_safe` wrapped. For GraphTrainer, which compiles the traced
+      step with its collectives inside and never calls `apply_spmd_safe`.
 
   Returns:
     One description per offending parameter, e.g.
@@ -74,7 +80,10 @@ def find_uneven_spmd_safe_shards(model: torch.nn.Module) -> list[str]:
   """
   uneven: dict[str, str] = {}
   for mod_fqn, mod in model.named_modules():
-    if not getattr(mod, _SPMD_SAFE_ATTR, False):
+    if whole_model:
+      if mod is not model:  # The root's named_parameters covers everything.
+        break
+    elif not getattr(mod, _SPMD_SAFE_ATTR, False):
       continue
     for param_name, param in mod.named_parameters():
       layout = _shard_layout(param)
@@ -88,25 +97,34 @@ def find_uneven_spmd_safe_shards(model: torch.nn.Module) -> list[str]:
   return list(uneven.values())
 
 
-def check_spmd_safe_shards(model: torch.nn.Module) -> None:
-  """Raises if an `spmd_safe` module holds an unevenly sharded parameter.
+def check_spmd_safe_shards(
+    model: torch.nn.Module, *, whole_model: bool = False
+) -> None:
+  """Raises if a parameter with fused collectives is sharded unevenly.
 
   Args:
     model: The model, after parallelization.
+    whole_model: See `find_uneven_spmd_safe_shards`; pass True for GraphTrainer.
 
   Raises:
     ValueError: If `find_uneven_spmd_safe_shards` finds any parameter.
   """
-  uneven = find_uneven_spmd_safe_shards(model)
+  uneven = find_uneven_spmd_safe_shards(model, whole_model=whole_model)
   if not uneven:
     return
   shown = "; ".join(uneven[:5])
   more = f" (and {len(uneven) - 5} more)" if len(uneven) > 5 else ""
+  where = "in this GraphTrainer model" if whole_model else "inside spmd_safe modules"
+  remedy = (
+      "GraphTrainer compiles its collectives into the traced step, so the "
+      "only remedy is an even shard axis."
+      if whole_model
+      else "Alternatively, do not apply spmd_safe to the modules that own them."
+  )
   raise ValueError(
-      f"{len(uneven)} parameters inside spmd_safe modules are sharded "
-      f"unevenly: {shown}{more}. Uneven shards give each rank a different "
-      "program around the fused FSDP collectives, which deadlocks on TPU. "
-      "Shard these parameters on a dimension the FSDP degree divides (set "
-      "`_fsdp_shard_dim` on the owning module before apply_simple_fsdp), or do "
-      "not apply spmd_safe to the modules that own them."
+      f"{len(uneven)} parameters {where} are sharded unevenly: {shown}{more}. "
+      "Uneven shards give each rank a different program around the fused FSDP "
+      "collectives, which deadlocks on TPU. Shard these parameters on a "
+      "dimension the FSDP degree divides (set `_fsdp_shard_dim` on the owning "
+      f"module before apply_simple_fsdp). {remedy}"
   )

@@ -377,12 +377,11 @@ def start_trainer(
                 else False
             ),
         )
-        # `spmd_safe` promises every rank the same shapes; an unevenly sharded
-        # parameter breaks that and deadlocks the device instead of raising.
-        # Only the regular trainer is checked: GraphTrainer places its
-        # collectives differently.
-        if not is_graph_trainer:
-          check_spmd_safe_shards(part)
+        # Fused collectives need the same shapes on every rank; an unevenly
+        # sharded parameter breaks that and deadlocks the device instead of
+        # raising. The regular trainer fuses only inside `spmd_safe` modules;
+        # GraphTrainer compiles the whole traced step with its collectives.
+        check_spmd_safe_shards(part, whole_model=is_graph_trainer)
       train_config.maybe_log()
 
       if train_config.checkpoint.create_seed_checkpoint:

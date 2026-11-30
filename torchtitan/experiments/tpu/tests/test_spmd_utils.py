@@ -88,6 +88,30 @@ class SpmdSafeShardCheckTest(parameterized.TestCase):
     with mock.patch.object(spmd_utils, "_shard_layout", _fake_layout(0, 128)):
       self.assertEmpty(spmd_utils.find_uneven_spmd_safe_shards(model))
 
+  def test_whole_model_mode_checks_unmarked_modules(self):
+    """GraphTrainer never calls apply_spmd_safe, yet fuses every collective."""
+    model = _Model(2112, 2816)  # Nothing is marked spmd_safe.
+    with mock.patch.object(spmd_utils, "_shard_layout", _fake_layout(0, 128)):
+      uneven = spmd_utils.find_uneven_spmd_safe_shards(model, whole_model=True)
+    # embed is (2816, 2816) and divides; the two (2112, 2816) w1 weights do not.
+    self.assertLen(uneven, 2)
+    self.assertStartsWith(uneven[0], "layers.0.w1.weight: shape (2112, 2816)")
+
+  def test_whole_model_mode_accepts_even_shards(self):
+    model = _Model(2112, 2816)
+    with mock.patch.object(spmd_utils, "_shard_layout", _fake_layout(1, 128)):
+      self.assertEmpty(
+          spmd_utils.find_uneven_spmd_safe_shards(model, whole_model=True)
+      )
+
+  def test_whole_model_check_raises_with_graph_trainer_remedy(self):
+    model = _Model(2112, 2816)
+    with mock.patch.object(spmd_utils, "_shard_layout", _fake_layout(0, 128)):
+      with self.assertRaisesRegex(ValueError, "GraphTrainer"):
+        spmd_utils.check_spmd_safe_shards(model, whole_model=True)
+      # The same model passes the regular-trainer check: nothing is marked.
+      spmd_utils.check_spmd_safe_shards(model)
+
   def test_ignores_parameters_that_are_not_sharded(self):
     model = _Model(2112, 2816)
     spmd_utils.apply_spmd_safe(model)

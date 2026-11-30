@@ -156,8 +156,7 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # With use_scan_layers: how many consecutive layers one scan step runs, for
   # models whose layer types repeat in a fixed cycle (Qwen3.5: 4, three
   # GatedDeltaNet then one full attention). Layers after the last whole cycle
-  # (n_layers % period) run unrolled. Like use_scan_layers, changing it renames
-  # the stacks, so optimizer state cannot resume across a change.
+  # (n_layers % period) run unrolled.
   scan_period: int = 1
   # Make each layer's local parameter gradients a dependency of the next
   # layer's recomputation. This prevents XLA from starting the next layer and

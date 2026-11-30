@@ -1,5 +1,6 @@
 # Copyright 2026 Google LLC
 
+import logging
 import os
 import tempfile
 
@@ -7,7 +8,7 @@ from absl.testing import absltest
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
-from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import DTensor, Replicate, Shard
 import torch.multiprocessing as mp
 from torchtitan.experiments.graph_trainer.simple_fsdp import data_parallel
@@ -35,8 +36,9 @@ def _assert_states_equal(actual, expected) -> None:
 
 
 def _sharded_fused_and_packed(device: torch.device, mesh: DeviceMesh):
+  mode = "hybrid_shard" if mesh.ndim == 2 else "fully_shard"
   fused, packed = (
-      data_parallel(module.to(device), mesh, mode="fully_shard")
+      data_parallel(module.to(device), mesh, mode=mode)
       for module in _build_fused_and_packed(bias=True)
   )
   return fused, packed
@@ -47,12 +49,30 @@ def _test_simple_fsdp_checkpoint_roundtrip(
     _rank: int,
     world_size: int,
     checkpoint_dir: str,
+    hybrid: bool = False,
 ) -> None:
-  mesh = DeviceMesh(device.type, list(range(world_size)))
+  if hybrid:
+    if world_size < 4 or world_size % 2:
+      logging.warning("skipped: hybrid_shard needs an even mesh of at least 4")
+      return
+    # HSDP: replicate across the first axis, shard within the second.
+    mesh = init_device_mesh(
+        device.type,
+        (2, world_size // 2),
+        mesh_dim_names=("dp_replicate", "dp_shard"),
+    )
+    replicate_axes = (Replicate(),)
+  else:
+    mesh = DeviceMesh(device.type, list(range(world_size)))
+    replicate_axes = ()
+  shard_degree = mesh.size(-1)
   fused, packed = _sharded_fused_and_packed(device, mesh)
-  for module in (fused, packed):
-    torch.manual_seed(1234)
-    module.init_states()
+  if not hybrid:
+    for module in (fused, packed):
+      torch.manual_seed(1234)
+      module.init_states()
+  # Under HSDP the modules keep the values `_build_fused_and_packed` gave them
+  # before sharding, which are the same on every rank.
 
   parameters = dict(packed.named_parameters())
   assert set(parameters) == {
@@ -62,6 +82,8 @@ def _test_simple_fsdp_checkpoint_roundtrip(
       "w2.bias",
   }
   assert all(isinstance(p, DTensor) for p in parameters.values())
+  packed_weight = parameters["w13_packed.weight"]
+  assert tuple(packed_weight.placements) == (*replicate_axes, Shard(0))
 
   # Upstream's logical entries arrive sharded on dim 0; the load hook packs
   # them into the dim-0-sharded parameter.
@@ -73,18 +95,23 @@ def _test_simple_fsdp_checkpoint_roundtrip(
   # The logical w1/w3 entries are what the checkpointer's ModelWrapper caches
   # for the whole run, so a matrix must stay sharded: on dim 1, because w1 and
   # w3 are split along dim 0 of the packed parameter. Each device then holds
-  # every row and about 1 / world_size of the columns.
-  max_local_columns = -(-DIM // world_size)
+  # every row and about 1 / shard_degree of the columns. Only the shard axis
+  # moves to dim 1: an HSDP replicate axis stays replicated.
+  max_local_columns = -(-DIM // shard_degree)
   for name in ("w1", "w3"):
     weight = packed_state[f"{name}.weight"]
     assert isinstance(weight, DTensor)
-    assert tuple(weight.placements) == (Shard(1),), weight.placements
+    assert tuple(weight.placements) == (*replicate_axes, Shard(1)), (
+        weight.placements
+    )
     local = weight.to_local()
     assert local.shape[0] == HIDDEN_DIM, local.shape
     assert local.shape[1] <= max_local_columns, local.shape
     bias = packed_state[f"{name}.bias"]
     assert isinstance(bias, DTensor)
-    assert tuple(bias.placements) == (Replicate(),), bias.placements
+    assert tuple(bias.placements) == (Replicate(),) * mesh.ndim, (
+        bias.placements
+    )
 
   # Save the packed layout, then load it into the packed and into upstream's
   # layout. Both go through the load hook and DCP's resharding.
@@ -133,6 +160,22 @@ class TpuPackedFeedForwardDistributedTest(
           self.accelerator_device_type,
           _test_simple_fsdp_checkpoint_roundtrip,
           checkpoint_dir,
+      )
+
+  def test_simple_hsdp_checkpoint_roundtrip(self) -> None:
+    num_devices = self.num_devices
+    if self.accelerator_device_type == device_type.AcceleratorDeviceType.CPU:
+      num_devices = max(num_devices, 4)
+    if num_devices < 4 or num_devices % 2:
+      self.skipTest("HSDP checkpoint test requires an even mesh of at least 4")
+
+    with tempfile.TemporaryDirectory() as checkpoint_dir:
+      distributed.run_distributed(
+          num_devices,
+          self.accelerator_device_type,
+          _test_simple_fsdp_checkpoint_roundtrip,
+          checkpoint_dir,
+          True,
       )
 
 

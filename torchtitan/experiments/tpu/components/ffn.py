@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 
 import torch
 from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor.placement_types import Placement
 import torch.nn.functional as F
 import torch_remat as remat
 
@@ -45,17 +46,26 @@ def _packed_w13_param_init(
   }
 
 
-def _logical_placements(tensor: DTensor) -> list[Shard | Replicate]:
+def _logical_placements(tensor: DTensor) -> tuple[Placement, ...]:
   """Placements for the logical w1/w3 checkpoint entries.
 
-  w1 and w3 are split along dim 0 of the packed parameter, so a matrix stays
-  sharded on dim 1 and each device keeps holding 1/N of it: the checkpointer's
-  ``ModelWrapper`` caches these entries for the whole run, and replicating
-  them would keep the full unsharded FFN on every device. A bias is 1-D and
-  small, so it is replicated.
+  w1 and w3 are split along dim 0 of the packed parameter, so a matrix is
+  sharded on dim 1 instead and each device keeps holding its share of it: the
+  checkpointer's ``ModelWrapper`` caches these entries for the whole run, and
+  replicating them would keep the full unsharded FFN on every device.
+
+  Only the mesh axis that shards dim 0 moves to dim 1. Every other axis keeps
+  the tensor's own placement, so the replicate axis of an HSDP mesh
+  (``(Replicate(), Shard(0))``) stays replicated rather than also slicing
+  dim 1. A bias is 1-D and small, so it is replicated.
   """
-  placement = Shard(1) if tensor.ndim > 1 else Replicate()
-  return [placement] * tensor.device_mesh.ndim
+  if tensor.ndim < 2:
+    return (Replicate(),) * tensor.device_mesh.ndim
+  return tuple(
+      Shard(1) if isinstance(placement, Shard) and placement.dim == 0
+      else placement
+      for placement in tensor.placements
+  )
 
 
 class TpuPackedFeedForward(FeedForward):

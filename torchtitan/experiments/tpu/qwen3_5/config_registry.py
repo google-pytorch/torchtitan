@@ -847,10 +847,20 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
 
   Matches the TPU7x-4x4x8 (128 chips, 256 ranks) pure-BF16 benchmark setting:
   ``max_context_length = 4096``, ``num_tokens_per_microbatch_per_dp_rank =
-  8192`` (2 sequences per rank), capacity factor 1.05 (zero dropped routes
-  under load-balanced routing ``--debug.moe_force_load_balance``).
+  8192`` (2 sequences per rank).
 
-  Measured progression on tpu7x-4x4x8 (mean of steady-state steps, 0 drops):
+  Dropless: no ``ep_capacity_factor``, so each chunk's Ring-of-Experts buffer
+  has the worst-case ``ep_degree * T * top_k`` rows and no route is dropped.
+  The 8,192 tokens per rank run as eight 1,024-token chunks, which keeps that
+  buffer at 163,840 rows, the size the dropless 64K recipe (EP 4, 4,096-token
+  chunks, `_397b_64k_cp`) fits. The dropless MFU of this recipe is not
+  measured yet.
+
+  The progression below was measured with ``ep_capacity_factor=1.05`` and
+  ``ep_token_chunks=2`` under forced load-balanced routing
+  (``--debug.moe_force_load_balance``), which is why it dropped no routes.
+  With the trained router, that cap drops the routes past it, so pass those
+  flags for benchmarks only (mean of steady-state steps):
 
   - Untuned ``qwen35_moe_397b_split_tokamax_ep_benchmark`` @ 4K: 5.40% MFU
     (13.79 s/step).
@@ -887,8 +897,9 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   cfg.parallelism.expert_parallel_degree = 16
   cfg.parallelism.fsdp_reshard_after_forward = "never"
   cfg.tpu_config.ep_transport = "ring_of_experts"
-  cfg.tpu_config.ep_token_chunks = 2
-  cfg.tpu_config.ep_capacity_factor = 1.05
+  # Dropless (ep_capacity_factor None) with 1,024-token chunks (see above).
+  cfg.tpu_config.ep_token_chunks = 8
+  cfg.tpu_config.ep_capacity_factor = None
   cfg.tpu_config.ep_chunk_dw_fp32 = False
   cfg.tpu_config.ep_roe_window_routing = True
   cfg.tpu_config.ep_roe_save_routing_metadata = True

@@ -20,7 +20,7 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     build_decoder_config_for_backend,
 )
 from torchtitan.experiments.tpu.components.layer_loop import (
-    _forward,
+    _decoder_forward,
     builds_layer_loop,
     runs_layer_loop,
     TpuLayerLoop,
@@ -200,7 +200,7 @@ def _blank_the_loop(fn, is_hole) -> str:
     )
   body[holes[0]] = ast.Pass()
   node.body = body
-  node.name = "forward"  # `Decoder.forward` vs the module-level `_forward`
+  node.name = "forward"  # `Decoder.forward` vs the module-level copy
   node.decorator_list = []
   return ast.dump(ast.fix_missing_locations(node), include_attributes=False)
 
@@ -211,69 +211,62 @@ class ForwardStructureTest(absltest.TestCase):
     diff = "\n".join(
         difflib.unified_diff(
             textwrap.dedent(inspect.getsource(Decoder.forward)).splitlines(),
-            textwrap.dedent(inspect.getsource(_forward)).splitlines(),
+            textwrap.dedent(inspect.getsource(_decoder_forward)).splitlines(),
             "Decoder.forward",
-            "layer_loop._forward",
+            "layer_loop._decoder_forward",
             lineterm="",
         )
     )
     self.assertEqual(
-        _blank_the_loop(_forward, _is_tpu_dispatch),
+        _blank_the_loop(_decoder_forward, _is_tpu_dispatch),
         _blank_the_loop(Decoder.forward, _is_upstream_loop),
         "Decoder.forward changed upstream, or the copy drifted; re-sync "
-        f"layer_loop._forward with models/common/decoder.py.\n{diff}",
+        f"layer_loop._decoder_forward with models/common/decoder.py.\n{diff}",
     )
 
 
 class Qwen35ForwardTest(absltest.TestCase):
-  """The registered Qwen3.5 copy gets the same drift guard as ``_forward``."""
+  """The Qwen3.5 copy gets the same drift guard as ``_decoder_forward``."""
 
   def test_qwen35_forward_is_upstream_forward_modulo_the_loop(self) -> None:
     # pylint: disable-next=g-import-not-at-top
-    from torchtitan.experiments.tpu.qwen3_5.model import _qwen35_layer_loop_forward
+    from torchtitan.experiments.tpu.qwen3_5.model import _qwen35_forward
     from torchtitan.models.qwen3_5.model import Qwen35Model  # pylint: disable=g-import-not-at-top
 
     diff = "\n".join(
         difflib.unified_diff(
             textwrap.dedent(inspect.getsource(Qwen35Model.forward)).splitlines(),
-            textwrap.dedent(
-                inspect.getsource(_qwen35_layer_loop_forward)
-            ).splitlines(),
+            textwrap.dedent(inspect.getsource(_qwen35_forward)).splitlines(),
             "Qwen35Model.forward",
-            "qwen3_5.model._qwen35_layer_loop_forward",
+            "qwen3_5.model._qwen35_forward",
             lineterm="",
         )
     )
     self.assertEqual(
-        _blank_the_loop(_qwen35_layer_loop_forward, _is_tpu_dispatch),
+        _blank_the_loop(_qwen35_forward, _is_tpu_dispatch),
         _blank_the_loop(Qwen35Model.forward, _is_upstream_loop),
         "Qwen35Model.forward changed upstream, or the copy drifted; re-sync "
-        f"experiments/tpu/qwen3_5/model.py:_qwen35_layer_loop_forward.\n{diff}",
+        f"experiments/tpu/qwen3_5/model.py:_qwen35_forward.\n{diff}",
     )
 
-  def test_a_subclass_keeping_the_forward_is_rewritten(self) -> None:
-    # pylint: disable-next=g-import-not-at-top
-    from torchtitan.experiments.tpu.qwen3_5.model import _qwen35_layer_loop_forward
-    from torchtitan.models.qwen3_5.model import Qwen35Model  # pylint: disable=g-import-not-at-top
-
-    class Sub(Qwen35Model):
-
-      @dataclasses.dataclass(kw_only=True, slots=True)
-      class Config(Qwen35Model.Config):
-        pass
-
-    for config_cls in (Qwen35Model.Config, Sub.Config):
-      with self.subTest(config_cls.__qualname__):
-        self.assertIs(
-            tpu_model_class(config_cls).forward, _qwen35_layer_loop_forward
-        )
-
-  def test_the_tpu_model_is_rewritten(self) -> None:
+  def test_the_tpu_model_and_its_subclasses_run_the_loop(self) -> None:
     # pylint: disable-next=g-import-not-at-top
     from torchtitan.experiments.tpu.qwen3_5.model import TpuQwen35Model
+    from torchtitan.models.qwen3_5.model import Qwen35Model  # pylint: disable=g-import-not-at-top
 
-    # Its own forward runs the layer loop, so it is not subclassed again.
-    self.assertIs(tpu_model_class(TpuQwen35Model.Config), TpuQwen35Model)
+    class Sub(TpuQwen35Model):
+
+      @dataclasses.dataclass(kw_only=True, slots=True)
+      class Config(TpuQwen35Model.Config):
+        pass
+
+    # Their own forward runs the layer loop, so they are not subclassed again.
+    for model_cls in (TpuQwen35Model, Sub):
+      with self.subTest(model_cls.__qualname__):
+        self.assertIs(tpu_model_class(model_cls.Config), model_cls)
+    # Every TPU recipe builds TpuQwen35Model; upstream's model is not rewritten.
+    with self.assertRaisesRegex(TypeError, "register_layer_loop_forward"):
+      tpu_model_class(Qwen35Model.Config)
 
 
 class ConfigRewriteTest(absltest.TestCase):
@@ -283,6 +276,7 @@ class ConfigRewriteTest(absltest.TestCase):
     converted = _convert(stock)
 
     self.assertEqual(type(converted)._owner.__name__, "TpuLlama3Model")
+    self.assertIs(type(converted)._owner.forward, _decoder_forward)
     for f in dataclasses.fields(stock):
       self.assertEqual(getattr(converted, f.name), getattr(stock, f.name), f.name)
     # One class per config class, so rewriting twice is a no-op.
@@ -321,7 +315,7 @@ class ConfigRewriteTest(absltest.TestCase):
 
   def test_rewrite_rejects_what_it_cannot_convert(self) -> None:
     """A non-decoder root, and a model whose own `forward` it would shadow."""
-    with self.assertRaisesRegex(TypeError, "stock forward"):
+    with self.assertRaisesRegex(TypeError, "register_layer_loop_forward"):
       _convert(Linear.Config(in_features=4, out_features=4))
 
     class ForwardOwningModel(Llama3Model):
@@ -333,7 +327,7 @@ class ConfigRewriteTest(absltest.TestCase):
       def forward(self, *args, **kwargs):
         raise AssertionError("never called")
 
-    with self.assertRaisesRegex(TypeError, "stock forward"):
+    with self.assertRaisesRegex(TypeError, "register_layer_loop_forward"):
       _convert(_recast(_stock_config(), ForwardOwningModel.Config))
 
 

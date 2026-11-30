@@ -146,7 +146,7 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
     return x_TD
 
 
-def _qwen35_layer_loop_forward(
+def _qwen35_forward(
     self,
     tokens: torch.Tensor,
     *,
@@ -160,8 +160,9 @@ def _qwen35_layer_loop_forward(
 ):
   """``Qwen35Model.forward``, but ``model.layers`` runs the layers.
 
-  A copy of upstream's forward; only the layer loop differs. Lets
-  ``tpu_model_class`` (and so layer stacking and scan) apply to Qwen3.5.
+  A copy of upstream's forward; only the layer loop differs.
+  ``TpuQwen35Model.forward`` runs it, so layer stacking and scan apply to
+  Qwen3.5.
   """
   with spmd_local_context("dp"):
     if self.tok_embeddings is not None:
@@ -194,9 +195,6 @@ def _qwen35_layer_loop_forward(
   if self._skip_lm_head:
     return x
   return self.lm_head(x) if self.lm_head is not None else x
-
-
-register_layer_loop_forward(Qwen35Model, _qwen35_layer_loop_forward)
 
 
 class TpuQwen35Model(Qwen35Model):
@@ -267,7 +265,7 @@ class TpuQwen35Model(Qwen35Model):
       As upstream.
     """
     if cp_full_positions is None and cp_full_segment_ids is None:
-      return _qwen35_layer_loop_forward(
+      return _qwen35_forward(
           self,
           tokens,
           attention_masks=attention_masks,

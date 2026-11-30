@@ -463,7 +463,9 @@ class TestLayerStack(unittest.TestCase):
         torch.testing.assert_close(stacked(tokens), plain(tokens), rtol=0, atol=0)
 
     # The llama3 debug model has 6 layers: period 4 is one cycle plus two
-    # unrolled layers, period 2 is three cycles.
+    # unrolled layers, period 2 is three cycles. Its layers are identical, so
+    # these test the cycle bookkeeping (rows, leftovers, checkpoints) alone;
+    # TestQwen35Period tests mixed layers.
 
     def test_period_stacks_one_set_per_position(self):
         model = _build(stacked=True, period=4)
@@ -849,7 +851,15 @@ class TestQwen35Period(unittest.TestCase):
 
     Its layers repeat three GatedDeltaNet layers then one full attention, so no
     two positions in a cycle hold the same parameters and ``period=1`` cannot
-    stack it at all. The llama3 period tests above stack identical layers.
+    stack it at all. The llama3 period tests above use identical layers; this
+    one checks that each position gets stacks of its own layer type.
+
+    The 8-layer test model, as positions -> layers -> one stack set each:
+
+        position 0: {"0", "4"}  GatedDeltaNet  -> p0__...
+        position 1: {"1", "5"}  GatedDeltaNet  -> p1__...
+        position 2: {"2", "6"}  GatedDeltaNet  -> p2__...
+        position 3: {"3", "7"}  full attention -> p3__...
     """
 
     def setUp(self):

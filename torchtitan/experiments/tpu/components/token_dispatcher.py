@@ -1167,7 +1167,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     with maybe_set_sparse_mesh():
       pg = self.ep_mesh.get_group()
       if metadata.fused_gmm:
-        # The experts already reduced (roe_fused_w2_combine).
+        # forward_roe_fused already ran W2 and the unweighted combine reduce.
         partial_GD = routed_output_RD
       elif metadata.row_scale_applied:
         partial_GD = roe_unsort_reduce(

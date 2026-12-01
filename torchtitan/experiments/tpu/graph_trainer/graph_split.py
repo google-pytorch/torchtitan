@@ -695,20 +695,20 @@ def _mark_deferred_backward_rs(
         node.meta[_BWD_RS_META] = True
 
 
-def _pin_backward_rs_waits(
+def _pin_waits_at_fraction(
     child: torch.fx.GraphModule,
     early: list[torch.fx.Node],
     frac: float,
-    launch_frac: float = 0.0,
 ) -> int:
-  """Joins the hoisted reductions' waits with a compute node at ``frac``.
+  """Joins the waits of the hoisted collectives with a compute node at ``frac``.
 
-  The waits (and everything downstream of them, which only feeds the outputs)
-  move to an optimization barrier with a compute node ``frac`` of the way
-  through ``child``, so XLA must finish the reductions by then. When
-  ``0 < launch_frac < frac``, the reduction launches also move down to
-  ``launch_frac`` (still strictly before ``pivot``) so they issue after earlier
-  in-layer collectives.
+  ``early`` holds collective launches (and their pre-wait chain) hoisted to
+  the start of ``child``. Their waits, and everything downstream of the waits
+  that runs before the pivot (it only feeds outputs), move to an optimization
+  barrier with the first compute node ``frac`` of the way through ``child``,
+  so XLA must finish the collectives by then and therefore overlaps them with
+  the compute before it. Returns the number of pinned waits; 0 when no pivot
+  qualifies or the pivot depends on a wait.
   """
   # pylint: disable=g-import-not-at-top
   import operator
@@ -759,21 +759,6 @@ def _pin_backward_rs_waits(
   if pivot in downstream or ancestors & (downstream | waits_set):
     return 0
   order = {n: i for i, n in enumerate(graph.nodes)}
-  if 0.0 < launch_frac < frac and all(
-      u in early_set or u in waits_set for n in early for u in n.users
-  ):
-    launch_candidates = [
-        n
-        for n in ops
-        if n not in downstream and order[n] <= order[pivot]
-    ]
-    if launch_candidates:
-      target_idx = min(
-          int(launch_frac * len(ops)), len(launch_candidates) - 1
-      )
-      anchor = launch_candidates[target_idx]
-      for node in early:
-        anchor.prepend(node)
   # Only nodes before the pivot move; later ones already follow the barrier.
   moved = sorted(
       (n for n in downstream if order[n] < order[pivot]), key=order.__getitem__
@@ -838,7 +823,7 @@ def _hoist_and_pin_backward_rs(
         first_op = node.next
         continue
       first_op.prepend(node)
-    pinned += _pin_backward_rs_waits(child, early, frac)
+    pinned += _pin_waits_at_fraction(child, early, frac)
     child.graph.lint()
     child.recompile()
     hoisted += len(early)
@@ -865,11 +850,12 @@ def _downstream_of_waits(chain_nodes: set[torch.fx.Node]) -> set[torch.fx.Node]:
 
 def _hoist_prefetched_gathers(
     parent: torch.fx.GraphModule,
-    early_names: set[str],
     pin_fraction: float | None = None,
 ) -> None:
-  """Move prefetched parameter-gather nodes to right after the placeholders."""
-  del early_names
+  """Move prefetched parameter-gather nodes to right after the placeholders.
+
+  With ``pin_fraction``, also pin their waits (``_pin_waits_at_fraction``).
+  """
   hoisted = 0
   pinned = 0
   for call in parent.graph.nodes:
@@ -890,7 +876,7 @@ def _hoist_prefetched_gathers(
         continue
       first_op.prepend(node)
     if pin_fraction is not None:
-      pinned += _pin_prefetched_waits(child, early, frac=pin_fraction)
+      pinned += _pin_waits_at_fraction(child, early, pin_fraction)
     child.graph.lint()
     child.recompile()
     hoisted += len(early)
@@ -899,82 +885,6 @@ def _hoist_prefetched_gathers(
       hoisted,
       pinned,
   )
-
-
-def _pin_prefetched_waits(
-    child: torch.fx.GraphModule,
-    early: list[torch.fx.Node],
-    frac: float = 0.4,
-    only_after_pivot: bool = False,
-) -> int:
-  """Force the hoisted gathers' waits before a compute node early in ``child``.
-
-  An optimization barrier joins the waits with a compute node about ``frac``
-  of the way through the child's compute, so XLA must finish the gathers by
-  then and therefore starts them at the beginning of the executable, where they
-  overlap compute.
-  """
-  # pylint: disable=g-import-not-at-top
-  import operator
-
-  from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
-      _optimization_barrier,
-  )
-  # pylint: enable=g-import-not-at-top
-
-  early_set = set(early)
-  graph = child.graph
-  waits = [
-      n for n in graph.nodes
-      if is_wait_tensor(n) and collective_producer(n) in early_set
-  ]
-  if not waits:
-    return 0
-  ops = [
-      n for n in graph.nodes
-      if n.op == "call_function" and n not in early_set and n not in waits
-  ]
-  candidates = [
-      n for n in ops[int(frac * len(ops)):]
-      if isinstance(n.meta.get("val"), torch.Tensor)
-      and n.users
-      and all(u.op != "output" for u in n.users)
-      and not is_collective(n)
-      and not is_wait_tensor(n)
-  ]
-  if not candidates:
-    return 0
-  pivot = candidates[0]
-  if only_after_pivot:
-    # Waits already before the pivot are early enough; moving them down would
-    # put their users before the barrier.
-    position = {n: i for i, n in enumerate(graph.nodes)}
-    waits = [w for w in waits if position[w] > position[pivot]]
-    if not waits:
-      return 0
-  # Waits read only hoisted launches, so they may move up to the pivot.
-  for wait in waits:
-    pivot.prepend(wait)
-  values = (pivot, *waits)
-  pivot_users = list(pivot.users)
-  wait_users = {w: list(w.users) for w in waits}
-  with graph.inserting_after(pivot):
-    barrier = graph.call_function(_optimization_barrier, args=values)
-  barrier.meta["val"] = tuple(v.meta["val"] for v in values)
-  outputs = []
-  insert_at = barrier
-  for idx, value in enumerate(values):
-    with graph.inserting_after(insert_at):
-      out = graph.call_function(operator.getitem, args=(barrier, idx))
-    out.meta = dict(value.meta)
-    outputs.append(out)
-    insert_at = out
-  for user in pivot_users:
-    user.replace_input_with(pivot, outputs[0])
-  for wait, out in zip(waits, outputs[1:]):
-    for user in wait_users[wait]:
-      user.replace_input_with(wait, out)
-  return len(waits)
 
 
 def split_forward_graph_by_layer(
@@ -1119,7 +1029,7 @@ def split_forward_graph_by_layer(
   )
   if early_names:
     _hoist_prefetched_gathers(
-        chunked.module, early_names, pin_fraction=prefetch_pin_fraction
+        chunked.module, pin_fraction=prefetch_pin_fraction
     )
   target_count = (
       len(layer_ids) + layers_per_executable - 1

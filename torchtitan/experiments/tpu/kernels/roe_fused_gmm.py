@@ -11,18 +11,15 @@ This module removes those copies by doing the relayout inside VMEM, in the
 kernels that already touch the data:
 
 - ``ragged_gather_2d``: the RoE dispatch gather, writing ``(cap, D)``.
-- ``gmm_out3d``: the W2 grouped matmul, writing ``(cap, D / 128, 128)`` for
-  the RoE combine gather-reduce.
 - ``_accumulate_dinput_3d``: the W1/W3 dInput accumulate, writing
   ``(cap, D / 128, 128)`` for the dispatch backward gather-reduce.
 
 The relayout uses the 32-bit sublane-strided load/store trick of
 ``experimental/qwen35_64c/qwen35_jax/gmmv2/relayout.py`` (bf16 only).
 
-The PyTorch entry points ``roe_fused_w13`` and ``roe_fused_w2_combine`` fuse
-the dispatch gather with the W1/W3 grouped matmul and the W2 grouped matmul
-with the combine gather-reduce into one autograd op each, so the layouts of
-the tensors autograd sees never change.
+The PyTorch entry point ``roe_fused_w13`` fuses the dispatch gather with the
+W1/W3 grouped matmul into one autograd op, so the layouts of the tensors
+autograd sees never change.
 """
 
 import jax
@@ -418,111 +415,6 @@ def _fast_store_3d(out_ref, part_fn, n: int, tile_m: int, interpret: bool):
         _store_pair(out_u32, rows_per_tok, t0, nc // LANES + cl, sub, lo, hi)
 
 
-def gmm_out3d(
-    lhs: jax.Array,
-    rhs: jax.Array,
-    group_sizes: jax.Array,
-    *,
-    tile_m: int,
-    transpose_rhs: bool = False,
-    interpret: bool = False,
-) -> jax.Array:
-  """Grouped ``lhs @ rhs[g]`` written as ``[m, N / 128, 128]`` bf16.
-
-  Rows in no group (``>= sum(group_sizes)``) of visited tiles are zero; tiles
-  past ``sum(group_sizes)`` are not written.
-  """
-  m, k = lhs.shape
-  if transpose_rhs:
-    groups, n, rhs_k = rhs.shape
-  else:
-    groups, rhs_k, n = rhs.shape
-  if rhs_k != k or m % tile_m or n % (8 * LANES):
-    raise ValueError(f"Bad gmm_out3d shapes {lhs.shape} {rhs.shape} {tile_m}")
-  group_metadata, num_active_tiles = psm._metadata(  # pylint: disable=protected-access
-      group_sizes, m=m, tile_m=tile_m, groups=groups, visit_empty_groups=False
-  )
-  group_offset = jnp.array([0], dtype=jnp.int32)
-  d0 = n // LANES
-
-  def kernel(group_metadata, group_offset, lhs_ref, rhs_ref, out_ref, acc_ref):
-    del group_offset
-    grid_id = pl.program_id(1)
-    full = _full_tile(group_metadata, grid_id, tile_m)
-
-    def _dot(nc, width):
-      if transpose_rhs:
-        return lax.dot_general(
-            lhs_ref[...],
-            rhs_ref[pl.ds(nc, width), :],
-            (((1,), (1,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        )
-      return lax.dot(
-          lhs_ref[...],
-          rhs_ref[:, pl.ds(nc, width)],
-          preferred_element_type=jnp.float32,
-      )
-
-    @pl.when(full)
-    def _():
-      _fast_store_3d(
-          out_ref,
-          lambda nc, width: _dot(nc, width).astype(jnp.bfloat16),
-          n,
-          tile_m,
-          interpret,
-      )
-
-    @pl.when(jnp.logical_not(full))
-    def _():
-      acc_ref[...] = _dot(0, n)
-      _masked_store_3d(
-          out_ref,
-          acc_ref,
-          lambda t0, c, sub: (None, None),
-          group_metadata,
-          grid_id,
-          tile_m=tile_m,
-          round_acc=False,
-          interpret=interpret,
-      )
-
-  def lhs_indices(n_i, grid_id, k_i, group_metadata, group_offset):
-    del n_i, k_i, group_offset
-    return group_metadata[2][grid_id], 0
-
-  def rhs_indices(n_i, grid_id, k_i, group_metadata, group_offset):
-    del n_i, k_i, group_offset
-    return group_metadata[1][grid_id], 0, 0
-
-  def out_indices(n_i, grid_id, k_i, group_metadata, group_offset):
-    del n_i, k_i, group_offset
-    return group_metadata[2][grid_id], 0, 0
-
-  rhs_block = (None, n, k) if transpose_rhs else (None, k, n)
-  return pl.pallas_call(
-      kernel,
-      out_shape=jax.ShapeDtypeStruct((m, d0, LANES), jnp.bfloat16),
-      grid_spec=pltpu.PrefetchScalarGridSpec(
-          num_scalar_prefetch=2,
-          in_specs=[
-              pl.BlockSpec((tile_m, k), lhs_indices),
-              pl.BlockSpec(rhs_block, rhs_indices),
-          ],
-          out_specs=pl.BlockSpec((tile_m, d0, LANES), out_indices),
-          grid=(1, num_active_tiles, 1),
-          scratch_shapes=[pltpu.VMEM((tile_m, n), jnp.float32)],
-      ),
-      compiler_params=pltpu.CompilerParams(
-          dimension_semantics=("parallel", "arbitrary", "arbitrary"),
-          vmem_limit_bytes=_vmem_limit(interpret),
-      ),
-      interpret=_interp(interpret),
-      name="moe_gmm_w2_fwd_3d",
-  )(group_metadata, group_offset, lhs, rhs)
-
-
 def _accumulate_dinput_3d(
     dout, rhs, existing, group_sizes, *, tile_m: int, interpret: bool = False
 ):
@@ -774,131 +666,6 @@ def w13_bwd_impl(
   return dx_all3d, dw1, dw3
 
 
-def w2_fwd_impl(
-    hidden,
-    w2,
-    group_sizes,
-    src_rows,
-    tokens,
-    blocks,
-    *,
-    num_indices,
-    num_out_tokens,
-    top_k,
-    reduce_block_size,
-    tile_m,
-    transpose_rhs,
-    interpret=False,
-):
-  """W2 grouped matmul (3D output) + unweighted combine gather-reduce."""
-  y3d = gmm_out3d(
-      hidden,
-      w2,
-      group_sizes,
-      tile_m=tile_m,
-      transpose_rhs=transpose_rhs,
-      interpret=interpret,
-  )
-  return _gather_reduce(
-      y3d,
-      src_rows,
-      tokens,
-      blocks,
-      num_indices=num_indices,
-      num_out_tokens=num_out_tokens,
-      top_k=top_k,
-      reduce_block_size=reduce_block_size,
-  )
-
-
-def _tiling(tile_m, tile_k, tile_n, k_dim, n_dim):
-  return (
-      tile_m,
-      tile_k if tile_k > 0 else k_dim,
-      tile_n if tile_n > 0 else n_dim,
-  )
-
-
-def w2_bwd_impl(
-    grad_partial3d,
-    hidden,
-    w2,
-    group_sizes,
-    token_ids_sorted_M,
-    start_count_2,
-    *,
-    cap,
-    gather_block_size,
-    tile_m,
-    tgmm_tile_m,
-    tgmm_tile_k,
-    tgmm_tile_n,
-    transpose_rhs,
-    interpret=False,
-):
-  """Returns (dhidden, dw2); mirrors ``expert_segment_matmul._grouped_mm_bwd``."""
-  dout = ragged_gather_2d(
-      grad_partial3d,
-      token_ids_sorted_M,
-      start_count_2[0],
-      start_count_2[1],
-      cap,
-      block_size=gather_block_size,
-      interpret=interpret,
-  )
-  lhs = hidden
-  if transpose_rhs:
-    _, n_dim, k_dim = w2.shape
-    grad_lhs = call_named(
-        megablox_gmm,
-        "moe_gmm_dgrad",
-        dout,
-        w2,
-        group_sizes=group_sizes,
-        preferred_element_type=dout.dtype,
-        tiling=_tiling(tile_m, 0, 0, n_dim, k_dim),
-        interpret=interpret,
-    )
-    grad_rhs = call_named(
-        megablox_tgmm,
-        "moe_tgmm_wgrad",
-        jnp.swapaxes(dout, 0, 1),
-        lhs,
-        group_sizes=group_sizes,
-        preferred_element_type=w2.dtype,
-        tiling=_tiling(
-            tgmm_tile_m, tgmm_tile_n, tgmm_tile_k, dout.shape[1], lhs.shape[1]
-        ),
-        interpret=interpret,
-    )
-  else:
-    _, k_dim, n_dim = w2.shape
-    grad_lhs = call_named(
-        megablox_gmm,
-        "moe_gmm_dgrad",
-        dout,
-        w2,
-        group_sizes=group_sizes,
-        preferred_element_type=dout.dtype,
-        tiling=_tiling(tile_m, 0, 0, n_dim, k_dim),
-        transpose_rhs=True,
-        interpret=interpret,
-    )
-    grad_rhs = call_named(
-        megablox_tgmm,
-        "moe_tgmm_wgrad",
-        jnp.swapaxes(lhs, 0, 1),
-        dout,
-        group_sizes=group_sizes,
-        preferred_element_type=w2.dtype,
-        tiling=_tiling(
-            tgmm_tile_m, tgmm_tile_k, tgmm_tile_n, lhs.shape[1], dout.shape[1]
-        ),
-        interpret=interpret,
-    )
-  return grad_lhs, grad_rhs
-
-
 # --- PyTorch <-> JAX custom operators ---
 
 
@@ -966,70 +733,6 @@ def _roe_fused_w13_bwd(
   )
 
 
-@pallas.jax_op("tt_moe::roe_fused_w2_fwd")
-def _roe_fused_w2_fwd(
-    hidden: jax.Array,
-    w2: jax.Array,
-    group_sizes: jax.Array,
-    src_rows: jax.Array,
-    tokens: jax.Array,
-    blocks: jax.Array,
-    num_indices: int,
-    num_out_tokens: int,
-    top_k: int,
-    reduce_block_size: int,
-    tile_m: int,
-    transpose_rhs: bool,
-) -> jax.Array:
-  return w2_fwd_impl(
-      hidden,
-      w2,
-      group_sizes,
-      src_rows,
-      tokens,
-      blocks,
-      num_indices=num_indices,
-      num_out_tokens=num_out_tokens,
-      top_k=top_k,
-      reduce_block_size=reduce_block_size,
-      tile_m=tile_m,
-      transpose_rhs=transpose_rhs,
-  )
-
-
-@pallas.jax_op("tt_moe::roe_fused_w2_bwd")
-def _roe_fused_w2_bwd(
-    grad_partial3d: jax.Array,
-    hidden: jax.Array,
-    w2: jax.Array,
-    group_sizes: jax.Array,
-    token_ids_sorted_M: jax.Array,
-    start_count_2: jax.Array,
-    cap: int,
-    gather_block_size: int,
-    tile_m: int,
-    tgmm_tile_m: int,
-    tgmm_tile_k: int,
-    tgmm_tile_n: int,
-    transpose_rhs: bool,
-) -> tuple[jax.Array, jax.Array]:
-  return w2_bwd_impl(
-      grad_partial3d,
-      hidden,
-      w2,
-      group_sizes,
-      token_ids_sorted_M,
-      start_count_2,
-      cap=cap,
-      gather_block_size=gather_block_size,
-      tile_m=tile_m,
-      tgmm_tile_m=tgmm_tile_m,
-      tgmm_tile_k=tgmm_tile_k,
-      tgmm_tile_n=tgmm_tile_n,
-      transpose_rhs=transpose_rhs,
-  )
-
-
 class _RoEFusedW13(torch.autograd.Function):
   """Dispatch gather fused with the paired W1/W3 grouped matmul."""
 
@@ -1094,71 +797,6 @@ class _RoEFusedW13(torch.autograd.Function):
     return (dx, dw1, dw3) + (None,) * 13
 
 
-class _RoEFusedW2Combine(torch.autograd.Function):
-  """W2 grouped matmul fused with the unweighted RoE combine gather-reduce."""
-
-  @staticmethod
-  def forward(
-      ctx,
-      hidden,
-      w2,
-      group_sizes,
-      token_ids_sorted_M,
-      start_count_2,
-      src_rows,
-      tokens,
-      blocks,
-      num_out_tokens,
-      top_k,
-      gather_block_size,
-      reduce_block_size,
-      tile_m,
-      tgmm_tiling,
-      transpose_rhs,
-  ):
-    partial = _roe_fused_w2_fwd(
-        hidden.contiguous(),
-        w2,
-        group_sizes,
-        src_rows,
-        tokens,
-        blocks,
-        token_ids_sorted_M.shape[0],
-        num_out_tokens,
-        top_k,
-        reduce_block_size,
-        tile_m,
-        transpose_rhs,
-    )
-    ctx.save_for_backward(
-        hidden, w2, group_sizes, token_ids_sorted_M, start_count_2
-    )
-    ctx.cfg = (
-        hidden.shape[0],
-        gather_block_size,
-        tile_m,
-        *tgmm_tiling,
-        transpose_rhs,
-    )
-    return partial
-
-  @staticmethod
-  def backward(ctx, grad_partial):
-    hidden, w2, group_sizes, token_ids_sorted_M, start_count_2 = (
-        ctx.saved_tensors
-    )
-    dh, dw2 = _roe_fused_w2_bwd(
-        grad_partial.contiguous(),
-        hidden,
-        w2,
-        group_sizes,
-        token_ids_sorted_M,
-        start_count_2,
-        *ctx.cfg,
-    )
-    return (dh, dw2) + (None,) * 13
-
-
 def roe_fused_w13(
     x_all3d: torch.Tensor,
     w1: torch.Tensor,
@@ -1205,53 +843,7 @@ def roe_fused_w13(
   )
 
 
-def roe_fused_w2_combine(
-    hidden: torch.Tensor,
-    w2: torch.Tensor,
-    group_sizes: torch.Tensor,
-    token_ids_sorted_M: torch.Tensor,
-    start_count_2: torch.Tensor,
-    src_rows: torch.Tensor,
-    tokens: torch.Tensor,
-    blocks: torch.Tensor,
-    *,
-    num_out_tokens: int,
-    top_k: int,
-    gather_block_size: int,
-    reduce_block_size: int,
-    tile_m: int,
-    tgmm_tiling: tuple[int, int, int],
-    transpose_rhs: bool,
-) -> torch.Tensor:
-  """W2 then the unweighted combine reduce, to ``[G, D / 128, 128]``.
-
-  Equivalent to ``segment_matmul_pallas_2d`` followed by
-  ``roe_unsort_reduce``, without the relayout copies.
-  """
-  if group_sizes.dtype != torch.int32:
-    group_sizes = group_sizes.to(torch.int32)
-  return _RoEFusedW2Combine.apply(
-      hidden,
-      w2,
-      group_sizes,
-      token_ids_sorted_M,
-      start_count_2,
-      src_rows,
-      tokens,
-      blocks,
-      num_out_tokens,
-      top_k,
-      gather_block_size,
-      reduce_block_size,
-      tile_m,
-      tuple(tgmm_tiling),
-      transpose_rhs,
-  )
-
-
 __all__ = [
-    "gmm_out3d",
     "ragged_gather_2d",
     "roe_fused_w13",
-    "roe_fused_w2_combine",
 ]

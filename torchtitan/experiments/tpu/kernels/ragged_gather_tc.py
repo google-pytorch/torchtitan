@@ -832,8 +832,6 @@ def _ragged_gather_reduce_tc_impl(
   ring = lookahead + 2
   has_weights = weights is not None
   use_runs = runs is not None
-  bulk_zero = True
-  two_streams = False
   reduce_unroll = _RAGGED_GATHER_REDUCE_TC_REDUCE_UNROLL
   run_stride = _RUN_STRIDE
   run_bits = block_size.bit_length()
@@ -991,19 +989,13 @@ def _ragged_gather_reduce_tc_impl(
       b = blk % num_buffers
       _, _, token_start, num_tokens = _block(blk)
 
-      if bulk_zero:
-        # A few large static-size stores instead of one loop trip per token.
-        def _zero_rows(off, size):
-          vmem_ref[b, pl.ds(off, size), :, :] = jnp.zeros(
-              (size, dim0, dim1), x.dtype
-          )
+      # A few large static-size stores instead of one loop trip per token.
+      def _zero_rows(off, size):
+        vmem_ref[b, pl.ds(off, size), :, :] = jnp.zeros(
+            (size, dim0, dim1), x.dtype
+        )
 
-        _pow2_chunks(num_tokens, _zero_rows)
-      else:
-
-        @pl.loop(0, num_tokens)
-        def _zero_token(t):
-          vmem_ref[b, t, :, :] = jnp.zeros((dim0, dim1), x.dtype)
+      _pow2_chunks(num_tokens, _zero_rows)
 
       base = _slot_base(blk)
 
@@ -1078,45 +1070,6 @@ def _ragged_gather_reduce_tc_impl(
           _in_start_runs(nxt)
 
         _dynamic_fori(0, num_reduce, unroll, _reducer(i), carry)
-      elif two_streams:
-        # Issue the next block's row DMAs first, then reduce this block as two
-        # independent token ranges whose FP32 carry chains interleave.
-        nxt = jnp.minimum(nxt, num_blocks - 1)
-        num_issue = jnp.where(has_nxt, _block(nxt)[1], 0)
-        _dynamic_fori(
-            0,
-            num_issue,
-            _RAGGED_GATHER_REDUCE_TC_ISSUE_UNROLL,
-            _issuer(nxt),
-            (),
-        )
-        reduce = _reducer(i)
-        _, _, token_start, num_tokens = _block(i)
-        base = _slot_base(i)
-        target = num_tokens // 2
-
-        def _bisect(_, lo_hi):
-          lo, hi = lo_hi
-          mid = (lo + hi) // 2
-          active = lo < hi
-          below = tok_smem_ref[base + mid] - token_start < target
-          lo = jnp.where(active & below, mid + 1, lo)
-          hi = jnp.where(active & jnp.logical_not(below), mid, hi)
-          return lo, hi
-
-        split, _ = jax.lax.fori_loop(
-            0, block_size.bit_length() + 1, _bisect, (jnp.int32(0), num_reduce)
-        )
-        both = jnp.minimum(split, num_reduce - split)
-
-        def _two(j, carries):
-          return (reduce(j, carries[0]), reduce(split + j, carries[1]))
-
-        carry_a, carry_b = _dynamic_fori(
-            0, both, max(1, unroll // 2), _two, (carry, carry)
-        )
-        _dynamic_fori(both, split, unroll, reduce, carry_a)
-        _dynamic_fori(split + both, num_reduce, unroll, reduce, carry_b)
       else:
         nxt = jnp.minimum(nxt, num_blocks - 1)
         num_issue = jnp.where(has_nxt, _block(nxt)[1], 0)

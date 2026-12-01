@@ -48,47 +48,6 @@ class RoEFusedGmmInterpretTest(absltest.TestCase):
           err_msg=f"start={start} count={count} block={block}",
       )
 
-  def _check_gmm_out3d(
-      self, transpose_rhs, group_sizes=(0, 100, 37, 0, 200, 50)
-  ):
-    rng = np.random.default_rng(1)
-    tile_m, m, k, n = 128, 512, 256, 1024
-    group_sizes = np.array(group_sizes, dtype=np.int32)
-    offsets, total = _group_rows(group_sizes)
-    lhs = _bf16(rng, (m, k))
-    rhs = _bf16(rng, (len(group_sizes), k, n), 0.05)
-    rhs_in = jnp.swapaxes(rhs, 1, 2) if transpose_rhs else rhs
-    out = rfg.gmm_out3d(
-        lhs,
-        rhs_in,
-        jnp.asarray(group_sizes),
-        tile_m=tile_m,
-        transpose_rhs=transpose_rhs,
-        interpret=True,
-    )
-    self.assertEqual(out.shape, (m, n // 128, 128))
-    out2d = np.asarray(out.reshape(m, n)[:total].astype(jnp.float32))
-    want = np.zeros((total, n), np.float32)
-    for gi in range(len(group_sizes)):
-      lo, hi = offsets[gi], offsets[gi + 1]
-      if hi > lo:
-        want[lo:hi] = np.asarray(
-            jnp.dot(lhs[lo:hi], rhs[gi], preferred_element_type=jnp.float32)
-            .astype(jnp.bfloat16)
-            .astype(jnp.float32)
-        )
-    np.testing.assert_allclose(out2d, want, rtol=1e-2, atol=1e-2)
-
-  def test_gmm_out3d(self):
-    self._check_gmm_out3d(False)
-
-  def test_gmm_out3d_transposed_rhs(self):
-    self._check_gmm_out3d(True)
-
-  def test_gmm_out3d_full_tiles(self):
-    self._check_gmm_out3d(False, (300, 0, 200))
-    self._check_gmm_out3d(True, (300, 0, 200))
-
   def test_accumulate_dinput_3d(self):
     rng = np.random.default_rng(2)
     tile_m, m, k, n = 128, 384, 1024, 256

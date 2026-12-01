@@ -1810,7 +1810,7 @@ def roe_unsort_reduce(
     reduce_block_size: int = 896,
     out_3d: bool = False,
 ) -> torch.Tensor:
-  """Unweighted FP32 gather-reduce of ``routed_output_RD`` to ``[G, D]`` (or 3D)."""
+  """Unweighted FP32 gather-reduce of ``routed_output_RD`` to ``[G, D]``/3D."""
   return _RoEUnsortReduce.apply(
       routed_output_RD,
       token_ids_sorted_M,

@@ -952,8 +952,8 @@ def _validate_backward_partitions(
     partition_map: dict[torch.fx.Node, int],
     collective_chains: dict[torch.fx.Node, set[torch.fx.Node]],
 ) -> None:
-  for producer, chain_nodes in collective_chains.items():
-    partitions = {partition_map[node] for node in chain_nodes}
+  for producer, chain in collective_chains.items():
+    partitions = {partition_map[node] for node in chain}
     if len(partitions) != 1:
       raise ValueError(
           f"Collective {producer.name!r} spans backward partitions "

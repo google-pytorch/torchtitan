@@ -851,7 +851,9 @@ def qwen35_moe_397b_64k_allgather_cp2() -> TpuGraphTrainer.Config:
 
 
 def _configure_397b_tokamax_splash(
-    cfg: TpuGraphTrainer.Config, *, document_aware_block_skipping: bool | None = None
+    cfg: TpuGraphTrainer.Config,
+    *,
+    document_aware_block_skipping: bool | None = None,
 ) -> None:
   """Configure Tokamax Splash with all 16 query heads per KV head stacked."""
   splash = cfg.splash_attention_kernel
@@ -890,7 +892,6 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   # Dropless (ep_capacity_factor None) with 1,024-token chunks (see above).
   cfg.tpu_config.ep_token_chunks = 8
   cfg.tpu_config.ep_capacity_factor = None
-  cfg.tpu_config.ep_chunk_dw_fp32 = False
   # 2 * 896 (14 * 128), matching the TPU7x 64 MiB VMEM ceiling at D=4096 BF16.
   cfg.tpu_config.ep_roe_reduce_block_size = 1792
   cfg.compile.save_regions = ("attention.inner_attention", "moe.roe_routing")

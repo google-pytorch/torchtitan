@@ -882,7 +882,7 @@ class GraphSplitTest(absltest.TestCase):
     self.assertEqual(roles[weight_ag], "ag")
 
   def test_prefetch_hoists_gathers_to_executable_start(self):
-    """prefetch_parameter_gathers hoists prefetched gathers after placeholders."""
+    """prefetch_parameter_gathers hoists prefetched gathers after inputs."""
     split = self._trace_simple_fsdp(n_layers=4)
     chunked = split_forward_graph_by_layer(
         split.forward_graph,

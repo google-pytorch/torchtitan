@@ -136,10 +136,10 @@ class RoeWindowRoutingTest(parameterized.TestCase):
     np.testing.assert_allclose(out, ref, rtol=1e-6, atol=1e-6)
 
   def test_window_zero_count_and_empty(self):
-    """Handles count == 0 (start == M) and m == 0 without out-of-bounds slices."""
+    """Handles count == 0 (start == M) and m == 0 without OOB slices."""
     num_experts, ep_size, top_k, g_tokens = 32, 4, 4, 64
     block_size, cap = 48, 64
-    # All tokens route to expert 0 (rank 0), so rank 3 has start == M, count == 0.
+    # All tokens route to expert 0 (rank 0), so rank 3 has start == M, count 0.
     ids = jnp.zeros((g_tokens * top_k,), dtype=jnp.int32)
     sizes, tok_w, _, sc2, _, _, _ = rg._roe_window_routing_metadata(
         ids,
@@ -154,7 +154,9 @@ class RoeWindowRoutingTest(parameterized.TestCase):
     self.assertEqual(int(sc2[0]), 0)
     self.assertEqual(int(sc2[1]), 0)
     self.assertEqual(tok_w.shape, (cap,))
-    np.testing.assert_array_equal(np.asarray(sizes), np.zeros(8, dtype=np.int32))
+    np.testing.assert_array_equal(
+        np.asarray(sizes), np.zeros(8, dtype=np.int32)
+    )
 
     # Empty input (m == 0).
     sizes_e, tok_e, _, sc2_e, _, _, _ = rg._roe_window_routing_metadata(

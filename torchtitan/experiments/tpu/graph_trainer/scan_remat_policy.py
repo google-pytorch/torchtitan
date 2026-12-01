@@ -12,9 +12,11 @@ op's ``remat_region`` (see ``remat_regions.py``):
 """
 
 import functools
+import warnings
 from collections.abc import Callable, Set
 
 import torch
+from torch._functorch import config as functorch_config
 from torch import fx
 from torch._higher_order_ops.scan import scan
 from torch.utils.checkpoint import (
@@ -79,11 +81,15 @@ def scan_with_remat_policy(
     ``attention.inner_attention`` with SDPA instead of Splash.
     """
     if not _torch_has_scan_sac_fixes():
-        raise RuntimeError(
-            "--compile.use-scan-layers needs PyTorch with pytorch/pytorch#203334 "
-            "and #203534 (nightly >= 2.16.0.dev20261120); on older PyTorch the "
-            "scan body would keep every layer's gathered weights."
+        # The scan SAC fixes (pytorch/pytorch#203334, #203534) are in PyTorch 2.16.
+        # Without them the policy cannot keep the gathered weights out of the
+        # saved set, so recompute everything instead.
+        warnings.warn(
+            "PyTorch without pytorch/pytorch#203334 and #203534 (in 2.16): the "
+            "scan body falls back to full recompute and saves no regions."
         )
+        with functorch_config.patch(activation_memory_budget=0.0):
+            return scan(body, init, xs)
     unknown = set(save_regions) - SCAN_SAVE_REGIONS
     if unknown:
         raise ValueError(f"a scan body cannot save regions {sorted(unknown)}")

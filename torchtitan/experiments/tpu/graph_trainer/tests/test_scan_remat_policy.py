@@ -337,13 +337,18 @@ class TestScanRematPolicy(unittest.TestCase):
             )
         torch.testing.assert_close(got, want, rtol=0, atol=0)
 
-    def test_needs_the_pytorch_fixes(self):
+    def test_old_pytorch_falls_back_to_full_recompute(self):
         self.assertTrue(scan_remat_policy._torch_has_scan_sac_fixes())
+        want, _ = _run(_saving())
         with mock.patch.object(
             scan_remat_policy, "_torch_has_scan_sac_fixes", return_value=False
         ):
-            with self.assertRaisesRegex(RuntimeError, "203534"):
-                _run(_saving())
+            with self.assertWarnsRegex(UserWarning, "full recompute"):
+                got, captured = _run(_saving(ATTENTION_INNER_ATTENTION))
+        self._check_same_grads(got, want)
+        # Budget 0: the partitioner saves nothing it can recompute.
+        self.assertTrue(captured)
+        self.assertTrue(all(budget == 0.0 for budget, _ in captured))
 
 
 if __name__ == "__main__":

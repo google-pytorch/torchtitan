@@ -8,6 +8,8 @@ libtpu flags and run on TPU v6e and TPU7x alike. The `*_tpu7x` proxies and
 ``qwen38_2_4t_a95b``, which target TPU7x, add TPU7x flags (``_TPU7X_FLAGS``).
 """
 
+import dataclasses
+
 from torchtitan.components.optimizer.optimizer import default_adamw
 from torchtitan.config.configs import ParallelismConfig
 from torchtitan.distributed.activation_checkpoint import FullAC
@@ -21,6 +23,7 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
 from torchtitan.experiments.tpu.qwen3_5 import config_registry as qwen35_recipes
 from torchtitan.experiments.tpu.qwen3_8 import model_registry
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
+from torchtitan.models.common.moe import MoE
 
 # The Qwen3.5 TPU MoE converters plus `TpuRoutedExperts`, which binds the
 # EP rank that the ragged EP transport needs (a no-op otherwise, with
@@ -34,6 +37,14 @@ _TPU_MOE_CONVERTERS = qwen35_recipes._TPU_MOE_CONVERTERS + [
 # `qwen35_moe_35b`); the Splash backward at head_dim 256 needs more than the
 # 32 MiB default.
 _TPU7X_FLAGS = tpu_flags.merge_flags({"xla_tpu_scoped_vmem_limit_kib": 65472})
+
+
+# The MoE token counter is unused with the balancer off; send it to a
+# throwaway tensor instead of an in-place buffer update in the traced graph.
+_DISCARDED_TOKEN_COUNTER_OVERRIDE = (
+    "torchtitan.experiments.tpu.overrides.discarded_token_counter"
+    ".tpu_discarded_token_counter"
+)
 
 
 def _use_ragged_ep_transport(
@@ -87,7 +98,7 @@ def qwen38_moe_debugmodel_ep8() -> TPUTrainerConfig:
   """`qwen38_moe_debugmodel` with EP=8 on 8 ranks (FSDP 8)."""
   cfg = qwen38_moe_debugmodel()
   cfg.parallelism.expert_parallel_degree = 8
-  _use_ragged_ep_transport(cfg)
+  _use_ragged_ep_transport(cfg, capacity_factor=2.0)
   return cfg
 
 
@@ -265,3 +276,85 @@ def qwen38_2_4t_a95b() -> TPUTrainerConfig:
       cfg.libtpu_init_flags, _TPU7X_FLAGS
   )
   return cfg
+
+
+def qwen38_2_4t_a95b_scan_tpu7x():
+  """Qwen3.8-2.4T-A95B, all 92 layers, scanned, on a TPU7x 8x8x8 (512 chips).
+
+  The fastest full-model configuration measured so far: 22.66 s/step and
+  9.10% MFU (median of steps 3-10, natural routing, 4K tokens per rank,
+  peak 79.1 GiB of 94.7). TpuGraphTrainer with the layer scan (one scanned
+  period of 3 GatedDeltaNet + 1 attention layer, 23 iterations) and full
+  rematerialization; bf16 parameters and AdamW state; FSDP over all ranks
+  with the topology-aware mesh; EP=16 (32 experts per rank) on the ragged
+  all-to-all transport with a fixed receive buffer of twice the balanced
+  rows ("drop" past it: "grow" cannot be traced) and the tokens split into
+  two chunks so one chunk's all-to-all overlaps the other's expert compute;
+  the TPU7x Pallas grouped-matmul tiles. Measured steps (same slice, 4K
+  tokens, natural routing): 111.3 s (EP=64, 128^3 dWeight tiles) -> 42.06 s
+  (dWeight tiles) -> 34.50 s (EP=16) -> 22.66 s (2 chunks). EP=8 runs at
+  half the speed of EP=16 (64 experts' weights gathered per rank per layer),
+  and 8K tokens per rank does not fit.
+
+  The expert-bias balancer is off: its in-place counter update is not yet
+  carried through the scanned layer body, so it would not move.
+  """
+  # Deferred: the GraphTrainer stack is only needed by this recipe.
+  # pylint: disable=import-outside-toplevel
+  from torchtitan.experiments.tpu.graph_trainer import qwen3_5 as gt_qwen3_5
+  from torchtitan.experiments.tpu.graph_trainer.config import (
+      TpuGraphTrainerCompileConfig,
+  )
+  from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
+      TpuGraphTrainer,
+  )
+
+  # pylint: enable=import-outside-toplevel
+  ep = 16
+  cfg = _real_shape_proxy(
+      num_layers=92,
+      num_experts=512,
+      expert_parallel_degree=ep,
+      seq_len=4096,
+      max_seq_len=8192,
+  )
+  cfg.parallelism.enable_tpu_topo_mesh = True
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags, _TPU7X_FLAGS
+  )
+  _use_tpu7x_expert_tiles(cfg)
+  for _, moe, _, _ in cfg.model_spec.model.traverse(MoE.Config):
+    moe.load_balance_coeff = None
+  for _, dispatcher, _, _ in cfg.model_spec.model.traverse(
+      TpuAllToAllTokenDispatcher.Config
+  ):
+    dispatcher.ep_transport = "ragged_all_to_all"
+    dispatcher.ep_capacity_factor = 2.0
+    dispatcher.ep_capacity_overflow = "drop"
+  spec = cfg.model_spec
+  graph_config = TpuGraphTrainer.Config.from_tpu_trainer_config(
+      cfg,
+      lambda flavor: dataclasses.replace(
+          spec,
+          parallelize_fn=gt_qwen3_5.parallelize_qwen3_5,
+          pipelining_fn=None,
+      ),
+  )
+  graph_config.parallelism.expert_parallel_degree = ep
+  graph_config.parallelism.fsdp_reshard_after_forward = "always"
+  graph_config.compile = TpuGraphTrainerCompileConfig(
+      enable=True,
+      components=["model"],
+      mode="aot_fx_trace",
+      use_scan_layers=True,
+      memory_policy="full",
+      optimizer_compile="eager",
+      compile_grad_norm=False,
+  )
+  graph_config.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)
+  if not graph_config.tpu_config.eager_mode:
+    graph_config.tpu_config.eager_mode = "DEFER_AND_FUSE"
+  graph_config.tpu_config.ep_transport = "ragged_all_to_all"
+  graph_config.tpu_config.ep_token_chunks = 2
+  graph_config.optimizer.implementation = "fused"
+  return graph_config

@@ -154,7 +154,8 @@ def qwen38_2_4t_a95b_proxy() -> TPUTrainerConfig:
 
 
 def _use_tpu7x_expert_tiles(cfg: TPUTrainerConfig) -> None:
-  """Runs the routed experts with the Pallas grouped matmul in 512x2048x1024 tiles.
+  """Runs the routed experts with the Pallas grouped matmul in 512x2048x1024 tiles
+  (512x2048x2048 for the dWeight).
 
   On TPU7x, XLA's lowering of `torch._grouped_mm` for these expert shapes
   (dim 8192, hidden 2048) needs 64.9 MB of scoped VMEM at the 63.9 MB limit
@@ -170,6 +171,15 @@ def _use_tpu7x_expert_tiles(cfg: TPUTrainerConfig) -> None:
     experts.pallas_grouped_mm_tile_m = 512
     experts.pallas_grouped_mm_tile_k = 2048
     experts.pallas_grouped_mm_tile_n = 1024
+    # dWeight (TGMM) tiles for both W1/W3 ([8192, 2048] per expert) and W2
+    # ([2048, 8192]). The default 128x128x128 tiles run at ~8 TFLOP/s: a full
+    # 81920-row EP buffer (4K tokens, top-10, capacity factor 2) took 393 ms
+    # per dWeight on TPU7x, and the step waited on that rank at the next
+    # reduce-scatter. 512x2048x2048 (16 MB FP32 accumulator) is the fastest of
+    # the tilings swept on TPU v6e at the 63.9 MB scoped-VMEM limit, for both
+    # weights and every load (335 -> 6.0 ms for W1/W3, 4.4 ms for W2), with
+    # the same error against an FP32 reference.
+    experts.pallas_grouped_mm_tgmm_tiling = (512, 2048, 2048)
 
 
 def qwen38_2_4t_a95b_proxy_tpu7x() -> TPUTrainerConfig:

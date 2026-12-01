@@ -533,6 +533,8 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     ):
       self.assertTrue(experts.use_pallas_grouped_mm)
       self.assertEqual(experts.pallas_grouped_mm_tile_k, 2048)
+      # The default 128x128x128 dWeight tiles are ~50x slower at these shapes.
+      self.assertEqual(experts.pallas_grouped_mm_tgmm_tiling, (512, 2048, 2048))
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ def use_expert_parallel(
     accumulate_chunk_weight_grads_fp32: bool | None = None,
     paired_grouped_mm: bool | None = None,
     roe_3d_tokens: bool | None = None,
+    roe_expert_gmm: bool | None = None,
 ) -> None:
   """Configures a MoE model config for expert parallelism on TPU.
 
@@ -86,6 +87,10 @@ def use_expert_parallel(
       all-gather and combine reduce-scatter on the 3D ``[T, D // 128, 128]``
       token view (``TpuAllToAllTokenDispatcher.Config.roe_3d_tokens``);
       ``None`` preserves the dispatcher's setting.
+    roe_expert_gmm: Optional override for running the experts and the
+      Ring-of-Experts combine gather-reduce as one op on the 3D token layout
+      (``TpuAllToAllTokenDispatcher.Config.roe_expert_gmm``); ``None``
+      preserves the dispatcher's setting.
   """
   if ep_degree > 1:
     # TpuRoutedExperts binds the EP rank buffer in `parallelize`.
@@ -158,6 +163,8 @@ def use_expert_parallel(
           derive_kwargs["ep_capacity_factor"] = ep_capacity_factor
         if roe_3d_tokens is not None:
           derive_kwargs["roe_3d_tokens"] = roe_3d_tokens
+        if roe_expert_gmm is not None:
+          derive_kwargs["roe_expert_gmm"] = roe_expert_gmm
         ep_dispatcher = torchtitan.config.derive(
             dispatcher,
             TpuAllToAllTokenDispatcher.Config,

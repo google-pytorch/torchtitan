@@ -407,6 +407,9 @@ class TpuRoEDispatchMetadata(TpuEpDispatchMetadata):
   ``token_indices_experts_sorted_N`` holds the global token of each local
   route in expert order, ``scores_flat_M`` the all-gathered routing scores,
   and the remaining tensors the routing tables from ``roe_compute_routing``.
+  With ``roe_expert_gmm``, ``x_all_tokens`` holds the all-gathered
+  ``[G, D // 128, 128]`` tokens and dispatch returns no expert-sorted rows:
+  the experts fetch their rows themselves (``roe_expert_block``).
   """
 
   num_global_tokens: int
@@ -419,6 +422,7 @@ class TpuRoEDispatchMetadata(TpuEpDispatchMetadata):
   gather_block_size: int
   reduce_block_size: int
   zero_pad_tail: bool
+  x_all_tokens: torch.Tensor | None = None
 
 
 def _ring_of_experts_unavailable_message(reason: str) -> str:
@@ -671,6 +675,15 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # again in backward); with the 3D view only the rank-local `[T, D]`
     # tokens are relayouted. Pure layout change: values are identical.
     roe_3d_tokens: bool = False
+    # "ring_of_experts" only: run the experts and the combine gather-reduce
+    # as one op on the all-gathered 3D tokens (`roe_expert_block`): the
+    # grouped matmuls fetch their rows by routing index and write the 3D
+    # layout, so neither direction builds expert-sorted `[rows, D]` copies
+    # of the tokens or of their gradient, and SwiGLU x routing weight runs in
+    # the grouped matmuls' epilogues. Implies `roe_3d_tokens`. Needs
+    # `scale_before_down_proj` and the paired Pallas grouped matmuls (BF16,
+    # silu); TpuRoutedExperts checks. Same values as without it.
+    roe_expert_gmm: bool = False
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -703,6 +716,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_reduce_block_size = config.roe_reduce_block_size
     self.roe_zero_pad_tail = config.roe_zero_pad_tail
     self.roe_3d_tokens = config.roe_3d_tokens
+    self.roe_expert_gmm = config.roe_expert_gmm
     self._scale_before_down_proj = False
     self._ep_rank_holder_ref: weakref.ReferenceType | None = None
     self._ep_local_rank_buf: torch.Tensor | None = None
@@ -1070,29 +1084,34 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         self._record_dropped_count(x_TD, dropped_count)
 
       with annotate_region(MOE_EP_DISPATCH):
-        # With `roe_3d_tokens`, all-gather the `[T, D // 128, 128]` view: the
-        # result is `[G, D // 128, 128]`, the gather kernel's input layout.
+        # With `roe_3d_tokens` (or `roe_expert_gmm`), all-gather the
+        # `[T, D // 128, 128]` view: the result is `[G, D // 128, 128]`, the
+        # gather kernels' input layout.
         x_ep = (
             x_TD.reshape(num_tokens, hidden_dim // 128, 128)
-            if self.roe_3d_tokens
+            if self.roe_3d_tokens or self.roe_expert_gmm
             else x_TD
         )
         x_all_GD = _EpAllGather.apply(x_ep, self.ep_mesh, pg)
         scores_all_GK = _EpAllGather.apply(topk_scores_TK, self.ep_mesh, pg)
 
-      routed_input_RD = roe_sort_gather(
-          x_all_GD,
-          token_ids_sorted_M,
-          start_count_2,
-          src_rows,
-          tokens,
-          blocks,
-          cap=cap,
-          top_k=self.top_k,
-          gather_block_size=gather_block,
-          reduce_block_size=reduce_block,
-          zero_pad_tail=self.roe_zero_pad_tail,
-      )
+      if self.roe_expert_gmm:
+        # The experts fetch their rows from `x_all_GD` themselves.
+        routed_input_RD = None
+      else:
+        routed_input_RD = roe_sort_gather(
+            x_all_GD,
+            token_ids_sorted_M,
+            start_count_2,
+            src_rows,
+            tokens,
+            blocks,
+            cap=cap,
+            top_k=self.top_k,
+            gather_block_size=gather_block,
+            reduce_block_size=reduce_block,
+            zero_pad_tail=self.roe_zero_pad_tail,
+        )
       row_scale_R = None
       if self._scale_before_down_proj:
         row_scale_R = roe_gather_row_scales(
@@ -1115,6 +1134,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           gather_block_size=gather_block,
           reduce_block_size=reduce_block,
           zero_pad_tail=self.roe_zero_pad_tail,
+          x_all_tokens=x_all_GD if self.roe_expert_gmm else None,
       )
       return routed_input_RD, num_global_tokens_per_local_expert_e, metadata
 
@@ -1143,7 +1163,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
 
     with maybe_set_sparse_mesh():
       pg = self.ep_mesh.get_group()
-      if metadata.row_scale_applied:
+      if metadata.x_all_tokens is not None:
+        # `roe_expert_gmm`: the expert block already reduced its rows to
+        # per-token sums (`[G, D // 128, 128]`).
+        partial_GD = routed_output_RD
+      elif metadata.row_scale_applied:
         partial_GD = roe_unsort_reduce(
             routed_output_RD,
             metadata.token_indices_experts_sorted_N,
@@ -1174,8 +1198,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             zero_pad_tail=metadata.zero_pad_tail,
             out_3d=self.roe_3d_tokens,
         )
-      # With `roe_3d_tokens`, `partial_GD` is `[G, D // 128, 128]`: reduce-
-      # scatter it in that layout and reshape only this rank's tokens back.
+      # With `roe_3d_tokens` or `roe_expert_gmm`, `partial_GD` is
+      # `[G, D // 128, 128]`: reduce-scatter it in that layout and reshape
+      # only this rank's tokens back.
       out_TD = _EpReduceScatter.apply(partial_GD, self.ep_mesh, pg)
       return out_TD.reshape(x_TD.shape)
 
@@ -1602,6 +1627,12 @@ class TpuRoutedExperts(RoutedExperts):
       if reason is not None:
         raise ValueError(_ring_of_experts_unavailable_message(reason))
     super().parallelize(parallel_dims)
+    if (
+        ep_mesh is not None
+        and isinstance(dispatcher, TpuAllToAllTokenDispatcher)
+        and dispatcher.roe_expert_gmm
+    ):
+      self._check_roe_expert_gmm(ep_transport)
     if ep_mesh is not None and callable(getattr(ep_mesh, "get_local_rank", None)):
       if ep_transport in ("ragged_all_to_all", "ring_of_experts", "auto"):
         self._ep_mesh = ep_mesh
@@ -1620,6 +1651,30 @@ class TpuRoutedExperts(RoutedExperts):
             self.inner_experts, "use_pallas_grouped_mm", False
         ):
           dispatcher.roe_zero_pad_tail = True
+
+  def _check_roe_expert_gmm(self, ep_transport: str) -> None:
+    """Fails at setup when ``roe_expert_gmm`` is set but cannot run."""
+    if ep_transport not in ("ring_of_experts", "auto"):
+      raise ValueError(
+          "roe_expert_gmm needs ep_transport='ring_of_experts' (or 'auto'),"
+          f" got {ep_transport!r}"
+      )
+    if not self.scale_before_down_proj:
+      raise ValueError(
+          "roe_expert_gmm needs scale_before_down_proj: the expert block"
+          " applies the routing weight before W2"
+      )
+    unsupported = getattr(
+        self.inner_experts, "roe_expert_block_unsupported_reason", None
+    )
+    reason = (
+        f"the experts ({type(self.inner_experts).__name__}) have no"
+        " roe_expert_block"
+        if unsupported is None
+        else unsupported()
+    )
+    if reason is not None:
+      raise ValueError(f"roe_expert_gmm cannot run: {reason}")
 
   @property
   def ep_capacity_bounded(self) -> bool:
@@ -1710,9 +1765,22 @@ class TpuRoutedExperts(RoutedExperts):
         )
       expert_kwargs["row_scale_R"] = metadata.row_scale_R
     with maybe_set_sparse_mesh():
-      routed_output_RD = self.inner_experts(
-          routed_input_RD, num_tokens_per_expert_e, **expert_kwargs
-      )
+      if (
+          isinstance(metadata, TpuRoEDispatchMetadata)
+          and metadata.x_all_tokens is not None
+      ):
+        # `roe_expert_gmm`: the experts and the combine's gather-reduce run
+        # as one op on the all-gathered 3D tokens; combine reduce-scatters.
+        routed_output_RD = self.inner_experts.roe_expert_block(
+            metadata,
+            num_tokens_per_expert_e,
+            top_k=self.token_dispatcher.top_k,
+            pre_unsharded_weights=pre_unsharded_weights,
+        )
+      else:
+        routed_output_RD = self.inner_experts(
+            routed_input_RD, num_tokens_per_expert_e, **expert_kwargs
+        )
     combine_metadata = (
         replace(metadata, row_scale_applied=True)
         if self.scale_before_down_proj

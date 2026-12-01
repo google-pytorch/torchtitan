@@ -823,6 +823,17 @@ class UseExpertParallelTransportTest(parameterized.TestCase):
         assert cfg.routed.token_dispatcher.roe_3d_tokens is expected
         assert cfg.routed.token_dispatcher.build().roe_3d_tokens is expected
 
+    @parameterized.parameters((None, False), (True, True), (False, False))
+    def test_use_expert_parallel_sets_roe_expert_gmm(self, override, expected):
+        cfg = _routed_model_cfg(
+            TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)
+        )
+        use_expert_parallel(cfg, ep_degree=2, roe_expert_gmm=override)
+        assert cfg.routed.token_dispatcher.roe_expert_gmm is expected
+        assert cfg.routed.token_dispatcher.build().roe_expert_gmm is expected
+
+
+
     def test_unset_ep_transport_runs_upstream_all_to_all(self):
         config = TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)
         assert config.ep_transport is None
@@ -844,6 +855,63 @@ class UseExpertParallelTransportTest(parameterized.TestCase):
                 ep_transport="ring_of_experts",
                 ep_capacity_factor=bad_factor,  # type: ignore[arg-type]
             ).build()
+
+
+def _pallas_experts_cfg(**overrides):
+    kwargs = dict(
+        dim=1024,
+        hidden_dim=256,
+        num_experts=4,
+        use_pallas_grouped_mm=True,
+        use_pallas_paired_grouped_mm=True,
+        pallas_grouped_mm_tile_m=256,
+        pallas_grouped_mm_tgmm_tiling=(256, 0, 0),
+    )
+    kwargs.update(overrides)
+    return TpuGroupedExperts.Config(**kwargs)
+
+
+class RoeExpertGmmSetupTest(parameterized.TestCase):
+    """``roe_expert_gmm`` refuses configs it cannot run, at setup."""
+
+    def _routed(self, inner_experts, *, scale_before_down_proj=True):
+        return TpuRoutedExperts.Config(
+            inner_experts=inner_experts,
+            token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+                num_experts=8, top_k=2, roe_expert_gmm=True
+            ),
+            scale_before_down_proj=scale_before_down_proj,
+        ).build()
+
+    def test_supported_config_passes(self):
+        self._routed(_pallas_experts_cfg())._check_roe_expert_gmm("auto")
+
+    @parameterized.named_parameters(
+        ("ragged_transport", dict(), dict(), "ragged_all_to_all",
+         "ep_transport='ring_of_experts'"),
+        ("no_scale_before_w2", dict(), dict(scale_before_down_proj=False),
+         "auto", "needs scale_before_down_proj"),
+        ("unpaired", dict(use_pallas_paired_grouped_mm=False), dict(), "auto",
+         "paired Pallas grouped matmuls"),
+        ("gelu", dict(activation="gelu_tanh"), dict(), "auto", "only the silu"),
+        ("odd_tile", dict(pallas_grouped_mm_tile_m=200), dict(), "auto",
+         "multiples of 128"),
+    )
+    def test_unsupported_config_raises(
+        self, experts_overrides, routed_overrides, transport, message
+    ):
+        routed = self._routed(
+            _pallas_experts_cfg(**experts_overrides), **routed_overrides
+        )
+        with self.assertRaisesRegex(ValueError, message):
+            routed._check_roe_expert_gmm(transport)
+
+    def test_stock_experts_raise(self):
+        routed = self._routed(
+            GroupedExperts.Config(dim=16, hidden_dim=16, num_experts=4)
+        )
+        with self.assertRaisesRegex(ValueError, "have no roe_expert_block"):
+            routed._check_roe_expert_gmm("auto")
 
 
 def _run_ep_capacity_no_overflow(

@@ -62,6 +62,12 @@ class TPUConfig:
   # relayouts only rank-local tokens instead of the all-gathered buffer.
   # None keeps the dispatcher's setting (default: the 2D view).
   ep_roe_3d_tokens: bool | None = None
+  # True runs the experts and the Ring-of-Experts combine gather-reduce as one
+  # op on the 3D token layout: the grouped matmuls fetch their rows by routing
+  # index and write the 3D layout, so no expert-sorted copies of the tokens or
+  # their gradient are made. Needs ep_scale_before_down_proj and the paired
+  # Pallas grouped matmuls. None keeps the dispatcher's setting (off).
+  ep_roe_expert_gmm: bool | None = None
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

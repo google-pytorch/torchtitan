@@ -591,6 +591,99 @@ class TpuGroupedExperts(GroupedExperts):
             transpose_rhs=self._use_transposed_w2_rhs,
         )[:num_rows].type_as(x_RD)
 
+    def roe_expert_block_unsupported_reason(self) -> str | None:
+        """Why ``roe_expert_block`` cannot run with this config, or ``None``."""
+        if not (self.use_pallas_grouped_mm and self.use_pallas_paired_grouped_mm):
+            return (
+                "it needs the paired Pallas grouped matmuls"
+                " (use_pallas_grouped_mm and use_pallas_paired_grouped_mm)"
+            )
+        if self.use_fp8_grouped_mm:
+            return "FP8 grouped matmul is not supported"
+        if self.activation != "silu":
+            return f"only the silu activation is supported, got {self.activation!r}"
+        if self._use_transposed_w2_rhs:
+            return (
+                "the transposed W2 layout (uneven SimpleFSDP expert sharding)"
+                " is not supported"
+            )
+        tiles = (
+            self.pallas_grouped_mm_tile_m,
+            self.pallas_grouped_mm_tgmm_tiling[0],
+            (self.pallas_grouped_mm_w2_tgmm_tiling or self.pallas_grouped_mm_tgmm_tiling)[0],
+        )
+        if any(t <= 0 or t % 128 for t in tiles):
+            return f"its M tiles {tiles} must be positive multiples of 128"
+        return None
+
+    def roe_expert_block(
+        self,
+        metadata,
+        num_tokens_per_expert_E: torch.Tensor,
+        *,
+        top_k: int,
+        pre_unsharded_weights: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None,
+    ) -> torch.Tensor:
+        """The experts plus the combine gather-reduce on the 3D token layout.
+
+        For ``TpuAllToAllTokenDispatcher.Config.roe_expert_gmm``: maps the
+        Ring-of-Experts dispatch metadata (``x_all_tokens``, the routing
+        tables, ``row_scale_R``) to this rank's per-token sums of its expert
+        outputs, ``[G, D // 128, 128]``, ready for the reduce-scatter. Same
+        values as ``forward`` on the dispatched rows followed by the combine's
+        gather-reduce, without the expert-sorted ``[rows, D]`` copies of the
+        tokens and of their gradient.
+        """
+        reason = self.roe_expert_block_unsupported_reason()
+        if reason is not None:
+            raise ValueError(f"roe_expert_gmm cannot run: {reason}")
+        if metadata.row_scale_R is None:
+            raise ValueError("roe_expert_gmm needs scale_before_down_proj")
+        # pylint: disable=g-import-not-at-top
+        from torchtitan.experiments.tpu.kernels.roe_expert_block import (
+            roe_expert_block,
+        )
+
+        # pylint: enable=g-import-not-at-top
+        w1_EKN, w2_EKN, w3_EKN = (
+            pre_unsharded_weights
+            if pre_unsharded_weights is not None
+            else self.unshard_weights()
+        )
+        tgmm_tiling = self.pallas_grouped_mm_tgmm_tiling
+        w2_tgmm_tiling = self.pallas_grouped_mm_w2_tgmm_tiling or tgmm_tiling
+        row_tiles = (self.pallas_grouped_mm_tile_m, tgmm_tiling[0], w2_tgmm_tiling[0])
+        # As in `forward`: the row count must be a multiple of every M tile.
+        # Rows past the routed count are skipped by every kernel.
+        row_scale_R = metadata.row_scale_R
+        cap = row_scale_R.shape[0]
+        pad_rows = -cap % math.lcm(*row_tiles)
+        if pad_rows:
+            row_scale_R = F.pad(row_scale_R, (0, pad_rows))
+        dim, hidden_dim = w1_EKN.shape[1:]
+        return roe_expert_block(
+            metadata.x_all_tokens,
+            metadata.token_indices_experts_sorted_N,
+            metadata.start_count_2,
+            metadata.src_rows,
+            metadata.tokens,
+            metadata.blocks,
+            num_tokens_per_expert_E,
+            w1_EKN.bfloat16(),
+            w2_EKN.bfloat16(),
+            w3_EKN.bfloat16(),
+            row_scale_R,
+            cap=cap + pad_rows,
+            top_k=top_k,
+            reduce_block_size=metadata.reduce_block_size,
+            tile_m=row_tiles[0],
+            w13_tgmm_tile_m=row_tiles[1],
+            w13_tgmm_tile_k=2048 if dim % 2048 == 0 and hidden_dim <= 1024 else 1024,
+            w2_tgmm_tile_m=row_tiles[2],
+        )
+
     def _fp8_experts_forward(
         self,
         x_RD: torch.Tensor,

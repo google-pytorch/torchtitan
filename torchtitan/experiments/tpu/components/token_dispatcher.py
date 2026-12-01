@@ -26,7 +26,6 @@ optionally bounds each rank's expert buffer on both ``ragged_all_to_all`` and
 bounds on each).
 """
 
-import contextlib
 from dataclasses import dataclass, replace
 import math
 from typing import Literal, get_args
@@ -421,9 +420,6 @@ class TpuRoEDispatchMetadata(TpuEpDispatchMetadata):
   gather_block_size: int
   reduce_block_size: int
   zero_pad_tail: bool
-  # roe_fused_w13_gather: dispatch returned the gathered tokens (not the
-  # sorted expert buffer), and the experts return the partial combine.
-  fused_gmm: bool = False
 
 
 def _ring_of_experts_unavailable_message(reason: str) -> str:
@@ -668,13 +664,6 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     roe_gather_block_size: int = 1024
     roe_reduce_block_size: int = 896
     roe_zero_pad_tail: bool = False
-    # Ring-of-Experts routing tables cover only this rank's [cap] window of the
-    # expert-sorted slots.
-    roe_window_routing: bool = False
-    # Put the Ring-of-Experts routing tables in the `moe.roe_routing` save
-    # region so selective rematerialization can keep them for backward.
-    roe_save_routing_metadata: bool = False
-    roe_run_reduce: bool = False
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -706,9 +695,6 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_gather_block_size = config.roe_gather_block_size
     self.roe_reduce_block_size = config.roe_reduce_block_size
     self.roe_zero_pad_tail = config.roe_zero_pad_tail
-    self.roe_window_routing = config.roe_window_routing
-    self.roe_save_routing_metadata = config.roe_save_routing_metadata
-    self.roe_run_reduce = config.roe_run_reduce
     self._scale_before_down_proj = False
     self._ep_rank_holder_ref: weakref.ReferenceType | None = None
     self._ep_local_rank_buf: torch.Tensor | None = None
@@ -1046,15 +1032,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         ids_i32_TK = topk_expert_ids_TK.to(torch.int32).contiguous()
         with annotate_region(MOE_ROUTING):
           ids_all_GK = _ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
-        # With `roe_save_routing_metadata`, the routing tables form the
-        # `moe.roe_routing` save region, so a policy that saves it keeps them
-        # for backward instead of recomputing the id all-gather and expert
-        # sort there.
-        with (
-            annotate_region(MOE_ROE_ROUTING)
-            if self.roe_save_routing_metadata
-            else contextlib.nullcontext()
-        ):
+        # Routing tables form the `moe.roe_routing` save region; inert unless
+        # `compile.save_regions` lists it.
+        with annotate_region(MOE_ROE_ROUTING):
           (
               num_global_tokens_per_local_expert_e,
               token_ids_sorted_M,
@@ -1072,8 +1052,6 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
               num_out_tokens=g_tokens,
               cap=cap,
               reduce_block_size=reduce_block,
-              window_routing=self.roe_window_routing,
-              run_reduce=self.roe_run_reduce,
           )
         valid_count = start_count_2[1]
         if is_capped:
@@ -1097,24 +1075,19 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         )
         scores_all_GK = _EpAllGather.apply(topk_scores_TK, self.ep_mesh, pg)
 
-      fused_gmm = bool(getattr(self, "roe_fused_gmm", False))
-      if fused_gmm:
-        # The experts gather inside their W1/W3 matmul (roe_fused_gmm).
-        routed_input_RD = x_all_GD
-      else:
-        routed_input_RD = roe_sort_gather(
-            x_all_GD,
-            token_ids_sorted_M,
-            start_count_2,
-            src_rows,
-            tokens,
-            blocks,
-            cap=cap,
-            top_k=self.top_k,
-            gather_block_size=gather_block,
-            reduce_block_size=reduce_block,
-            zero_pad_tail=self.roe_zero_pad_tail,
-        )
+      routed_input_RD = roe_sort_gather(
+          x_all_GD,
+          token_ids_sorted_M,
+          start_count_2,
+          src_rows,
+          tokens,
+          blocks,
+          cap=cap,
+          top_k=self.top_k,
+          gather_block_size=gather_block,
+          reduce_block_size=reduce_block,
+          zero_pad_tail=self.roe_zero_pad_tail,
+      )
       row_scale_R = None
       if self._scale_before_down_proj:
         row_scale_R = roe_gather_row_scales(
@@ -1137,7 +1110,6 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           gather_block_size=gather_block,
           reduce_block_size=reduce_block,
           zero_pad_tail=self.roe_zero_pad_tail,
-          fused_gmm=fused_gmm,
       )
       return routed_input_RD, num_global_tokens_per_local_expert_e, metadata
 
@@ -1166,10 +1138,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
 
     with maybe_set_sparse_mesh():
       pg = self.ep_mesh.get_group()
-      if metadata.fused_gmm:
-        # forward_roe_fused already ran W2 and the unweighted combine reduce.
-        partial_GD = routed_output_RD
-      elif metadata.row_scale_applied:
+      if metadata.row_scale_applied:
         partial_GD = roe_unsort_reduce(
             routed_output_RD,
             metadata.token_indices_experts_sorted_N,
@@ -1545,7 +1514,6 @@ class TpuRoutedExperts(RoutedExperts):
     num_token_chunks: int = 1
     max_inflight_chunks: int = 2
     accumulate_chunk_weight_grads_fp32: bool = True
-    roe_fused_w13_gather: bool = False
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -1568,7 +1536,6 @@ class TpuRoutedExperts(RoutedExperts):
     self.accumulate_chunk_weight_grads_fp32 = (
         config.accumulate_chunk_weight_grads_fp32
     )
-    self.roe_fused_w13_gather = config.roe_fused_w13_gather
     self._warned_chunk_snap: set[tuple[int, int]] = set()
     self.scale_before_down_proj = config.scale_before_down_proj
     if not self.scale_before_down_proj:
@@ -1668,23 +1635,6 @@ class TpuRoutedExperts(RoutedExperts):
       total = torch.full_like(dropped, num_tokens * self.token_dispatcher.top_k)
       self._last_ep_drop_stats_2 = torch.stack([dropped, total])
 
-  def _set_roe_fused_gmm(self, allowed: bool) -> None:
-    """Selects the fused-gather RoE W1/W3 experts when configured and usable.
-
-    They need the routing weights applied before W2 and the BF16 paired
-    Pallas grouped matmuls; the dispatcher then skips its sort gather.
-    """
-    if not isinstance(self.token_dispatcher, TpuAllToAllTokenDispatcher):
-      return
-    supports = getattr(self.inner_experts, "supports_roe_fused_gmm", None)
-    self.token_dispatcher.roe_fused_gmm = bool(
-        allowed
-        and self.roe_fused_w13_gather
-        and self.scale_before_down_proj
-        and supports is not None
-        and supports()
-    )
-
   def _ep_num_chunks(self, num_tokens: int, ep_size: int) -> int:
     """Returns the token chunks for a TPU EP forward of ``num_tokens`` tokens.
 
@@ -1756,20 +1706,9 @@ class TpuRoutedExperts(RoutedExperts):
         )
       expert_kwargs["row_scale_R"] = metadata.row_scale_R
     with maybe_set_sparse_mesh():
-      if getattr(metadata, "fused_gmm", False):
-        # RoE fused gather (roe_fused_gmm): the experts gather the dispatched
-        # tokens inside their W1/W3 matmul.
-        routed_output_RD = self.inner_experts.forward_roe_fused(
-            routed_input_RD,
-            num_tokens_per_expert_e,
-            metadata,
-            top_k=self.token_dispatcher.top_k,
-            **expert_kwargs,
-        )
-      else:
-        routed_output_RD = self.inner_experts(
-            routed_input_RD, num_tokens_per_expert_e, **expert_kwargs
-        )
+      routed_output_RD = self.inner_experts(
+          routed_input_RD, num_tokens_per_expert_e, **expert_kwargs
+      )
     combine_metadata = (
         replace(metadata, row_scale_applied=True)
         if self.scale_before_down_proj
@@ -1799,14 +1738,6 @@ class TpuRoutedExperts(RoutedExperts):
     ``insert_ep_chunk_barriers``, counts each chunk's tokens per expert and
     records the dropped routes summed over the chunks.
     """
-    is_roe = (
-        isinstance(self.token_dispatcher, TpuAllToAllTokenDispatcher)
-        and self.token_dispatcher._resolve_ep_transport(ep_size, x_TD)
-        == "ring_of_experts"
-    )
-    # Select the fused RoE experts for every EP forward, including the
-    # one-chunk path below; the flag otherwise keeps the previous call's value.
-    self._set_roe_fused_gmm(is_roe)
     if num_chunks == 1:
       out_TD, _ = self._ep_dispatch_experts_combine(
           x_TD,
@@ -1822,6 +1753,11 @@ class TpuRoutedExperts(RoutedExperts):
           " needs SimpleFSDP (--parallelism.use_simple_fsdp); FSDP2 reshards"
           " them when the unshard call returns. Use num_token_chunks=1."
       )
+    is_roe = (
+        isinstance(self.token_dispatcher, TpuAllToAllTokenDispatcher)
+        and self.token_dispatcher._resolve_ep_transport(ep_size, x_TD)
+        == "ring_of_experts"
+    )
     needs_chunk_counts = not is_roe
 
     unsharded_weights = None
@@ -1942,8 +1878,6 @@ class TpuRoutedExperts(RoutedExperts):
       )
 
     # EP = 1, or upstream's `all_to_all` EP transport.
-    # No Ring-of-Experts dispatch here, so never the fused RoE experts.
-    self._set_roe_fused_gmm(False)
     if not self.scale_before_down_proj:
       return super().forward(
           x_TD, topk_scores_TK, topk_expert_ids_TK, num_local_tokens_per_expert_E

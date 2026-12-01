@@ -35,7 +35,8 @@ MOE_ROUTING = "moe.routing"
 # Ring-of-Experts routing tables (expert sort, window, gather-reduce block
 # tables) computed from the all-gathered top-k ids; small integer tensors.
 MOE_ROE_ROUTING = "moe.roe_routing"
-# Expert-parallel activation all-gather outputs in Ring-of-Experts dispatch.
+# Expert-parallel activation dispatch outputs (Ring-of-Experts all-gather and
+# ragged_all_to_all dispatch).
 MOE_EP_DISPATCH = "moe.ep_dispatch"
 # Each layer's FFN down-projection output (the w2 matmul), which the post-FFN
 # norm backward reads; saving it avoids recomputing that matmul.

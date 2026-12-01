@@ -808,18 +808,10 @@ def _397b_64k_cp(
   cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()
   cfg.training.max_context_length = 65536
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 65536
-  # Tokamax Splash with the 16 query heads that share each KV head (per rank
-  # under CP 2) stacked into one tile: a 128-row Q block becomes a 2,048-row
-  # MXU tile. Tokamax supports only the fused backward, which fits at 64K.
-  splash = cfg.splash_attention_kernel
-  splash.sa_use_document_aware_block_skipping = False
-  splash.use_tokamax_splash_attention_kernel = True
-  splash.use_batch_loop_fwd = True
-  splash.sa_num_stacked_q_heads = 16
-  splash.sa_use_fused_bwd_kernel = True
-  splash.sa_block_q = 128
-  for name in ("kv", "kv_compute", "q_dkv", "kv_dkv", "kv_dkv_compute"):
-    setattr(splash, f"sa_block_{name}", 1024)
+  # Tokamax Splash with all 16 query heads per KV head (32 / 2) stacked into
+  # one tile: a 128-row Q block becomes a 2,048-row MXU tile. Tokamax supports
+  # only the fused backward, which fits at 64K.
+  _configure_397b_tokamax_splash(cfg, document_aware_block_skipping=False)
   cfg.parallelism.expert_parallel_degree = 4
   # Dropless (ep_capacity_factor None): the worst-case expert buffer fits
   # 4,096-token chunks at 64K.
@@ -842,6 +834,22 @@ def qwen35_moe_397b_64k_allgather_cp2() -> TpuGraphTrainer.Config:
   return _397b_64k_cp("all_gather", 2)
 
 
+def _configure_397b_tokamax_splash(
+    cfg: TpuGraphTrainer.Config, *, document_aware_block_skipping: bool | None = None
+) -> None:
+  """Configure Tokamax Splash with all 16 query heads per KV head stacked."""
+  splash = cfg.splash_attention_kernel
+  if document_aware_block_skipping is not None:
+    splash.sa_use_document_aware_block_skipping = document_aware_block_skipping
+  splash.use_tokamax_splash_attention_kernel = True
+  splash.use_batch_loop_fwd = True
+  splash.sa_num_stacked_q_heads = 16
+  splash.sa_use_fused_bwd_kernel = True
+  splash.sa_block_q = 128
+  for name in ("kv", "kv_compute", "q_dkv", "kv_dkv", "kv_dkv_compute"):
+    setattr(splash, f"sa_block_{name}", 1024)
+
+
 def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   """397B-A17B, 4K context, 8K tokens/rank, EP 16 Ring-of-Experts on 4x4x8.
 
@@ -852,48 +860,14 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   Dropless: no ``ep_capacity_factor``, so each chunk's Ring-of-Experts buffer
   has the worst-case ``ep_degree * T * top_k`` rows and no route is dropped.
   The 8,192 tokens per rank run as eight 1,024-token chunks, which keeps that
-  buffer at 163,840 rows, the size the dropless 64K recipe (EP 4, 4,096-token
-  chunks, `_397b_64k_cp`) fits. The dropless MFU of this recipe is not
-  measured yet.
-
-  The progression below was measured with ``ep_capacity_factor=1.05`` and
-  ``ep_token_chunks=2`` under forced load-balanced routing
-  (``--debug.moe_force_load_balance``), which is why it dropped no routes.
-  With the trained router, that cap drops the routes past it, so pass those
-  flags for benchmarks only (mean of steady-state steps):
-
-  - Untuned ``qwen35_moe_397b_split_tokamax_ep_benchmark`` @ 4K: 5.40% MFU
-    (13.79 s/step).
-  - EP 16 ``ragged_all_to_all`` + save ``moe.ep_dispatch`` + 1 layer/exec:
-    11.54% MFU (6.45 s/step).
-  - Explicit ``ep_transport="ring_of_experts"`` at EP 16 (SparseCore token
-    all-gather + combine reduce-scatter instead of TensorCore ragged a2a) +
-    ``ep_token_chunks=2``: 15.31% MFU (4.86 s/step).
-  - 3D ``(T, D // 128, 128)`` Ring-of-Experts token layout across the EP
-    all-gather and combine reduce-scatter + ZeRO-2
-    (``fsdp_reshard_after_forward="never"``, ``pipeline_kinds=("rs",)``) +
-    forward parameter-gather prefetch: 16.52% MFU (4.51 s/step).
-  - Windowed RoE routing metadata saved for backward (``moe.roe_routing``) +
-    bulk VMEM zeroing & unroll-16 in ``ragged_gather_reduce_tc`` + fused 2D
-    dispatch gather in paired W1/W3 grouped matmul: 17.46% MFU (4.26 s/step).
-  - Optimization-barrier pinning of prefetched forward parameter gathers
-    (``forward_prefetch_pin_fraction=0.4``) and dense backward gradient
-    reduce-scatters (``backward_pin_deferred_rs_fraction=0.75``,
-    ``backward_pin_deferred_rs_max_bytes=150_000_000``) +
-    ``xla_latency_hiding_scheduler_rerun=2``: 17.97% MFU (4.15 s/step,
-    207.2 TFLOPS/device, 0 dropped routes over 20 steps).
+  buffer at 163,840 rows (measured dropless on TPU7x-4x4x8: 9.60% MFU,
+  7.75 s/step, 93.82 GiB HBM; recovering full dropless EP 16 throughput
+  requires bounded-capacity overflow chunking).
   """
   cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()
   cfg.training.max_context_length = 4096
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 8192
-  splash = cfg.splash_attention_kernel
-  splash.use_tokamax_splash_attention_kernel = True
-  splash.use_batch_loop_fwd = True
-  splash.sa_num_stacked_q_heads = 16
-  splash.sa_use_fused_bwd_kernel = True
-  splash.sa_block_q = 128
-  for name in ("kv", "kv_compute", "q_dkv", "kv_dkv", "kv_dkv_compute"):
-    setattr(splash, f"sa_block_{name}", 1024)
+  _configure_397b_tokamax_splash(cfg)
   cfg.parallelism.expert_parallel_degree = 16
   cfg.parallelism.fsdp_reshard_after_forward = "never"
   cfg.tpu_config.ep_transport = "ring_of_experts"
@@ -901,10 +875,8 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   cfg.tpu_config.ep_token_chunks = 8
   cfg.tpu_config.ep_capacity_factor = None
   cfg.tpu_config.ep_chunk_dw_fp32 = False
-  cfg.tpu_config.ep_roe_window_routing = True
-  cfg.tpu_config.ep_roe_save_routing_metadata = True
+  # 2 * 896 (14 * 128), matching the TPU7x 64 MiB VMEM ceiling at D=4096 BF16.
   cfg.tpu_config.ep_roe_reduce_block_size = 1792
-  cfg.tpu_config.ep_roe_fused_w13_gather = True
   cfg.compile.save_regions = ("attention.inner_attention", "moe.roe_routing")
   graph_split = cfg.compile.graph_split
   graph_split.forward_layers_per_executable = 1
@@ -912,9 +884,6 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   graph_split.backward_partition_mode = "fsdp_pipeline"
   graph_split.pipeline_kinds = ("rs",)
   graph_split.forward_prefetch_parameter_gathers = True
-  graph_split.forward_prefetch_pin_fraction = 0.4
-  graph_split.backward_pin_deferred_rs_fraction = 0.75
-  graph_split.backward_pin_deferred_rs_max_bytes = 150_000_000
   cfg.libtpu_init_flags = tpu_flags.merge_flags(
       cfg.libtpu_init_flags,
       {"xla_latency_hiding_scheduler_rerun": "2"},

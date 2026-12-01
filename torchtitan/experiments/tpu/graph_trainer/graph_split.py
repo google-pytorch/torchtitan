@@ -285,14 +285,6 @@ class GraphSplitter:
           "forward_prefetch_parameter_gathers requires "
           "forward_layers_per_executable > 0"
       )
-    if split_config.forward_prefetch_pin_fraction is not None:
-      if not split_config.forward_prefetch_parameter_gathers:
-        raise ValueError(
-            "forward_prefetch_pin_fraction requires "
-            "forward_prefetch_parameter_gathers"
-        )
-      if not 0.0 < split_config.forward_prefetch_pin_fraction < 1.0:
-        raise ValueError("forward_prefetch_pin_fraction must be in (0, 1)")
     if split_config.backward_partition_mode not in (
         "none",
         "by_layer",
@@ -301,16 +293,6 @@ class GraphSplitter:
       raise ValueError(
           "backward_partition_mode must be none, by_layer, or fsdp_pipeline"
       )
-    if split_config.backward_pin_deferred_rs_fraction is not None:
-      if split_config.backward_partition_mode != "fsdp_pipeline":
-        raise ValueError(
-            "backward_pin_deferred_rs_fraction requires "
-            "backward_partition_mode='fsdp_pipeline'"
-        )
-      if not 0.0 < split_config.backward_pin_deferred_rs_fraction < 1.0:
-        raise ValueError("backward_pin_deferred_rs_fraction must be in (0, 1)")
-    if split_config.backward_pin_deferred_rs_max_bytes < 0:
-      raise ValueError("backward_pin_deferred_rs_max_bytes must be nonnegative")
     if split_config.backward_layers_per_executable < 1:
       raise ValueError(
           "backward_layers_per_executable must be at least 1"
@@ -384,7 +366,6 @@ class GraphSplitter:
           prefetch_parameter_gathers=(
               self.config.forward_prefetch_parameter_gathers
           ),
-          prefetch_pin_fraction=self.config.forward_prefetch_pin_fraction,
       )
       split.forward_graph = forward.module
       split.module.forward_graph = forward.module
@@ -410,12 +391,6 @@ class GraphSplitter:
           pipeline_kinds=self.config.pipeline_kinds or ("ag", "rs"),
           cpu_offload_prefetch_executables=(
               self.config.cpu_offload_prefetch_executables
-          ),
-          pin_deferred_rs_fraction=(
-              self.config.backward_pin_deferred_rs_fraction
-          ),
-          pin_deferred_rs_max_bytes=(
-              self.config.backward_pin_deferred_rs_max_bytes
           ),
       )
       split.backward_graph = backward.module
@@ -594,246 +569,7 @@ def _preserves_numel(view: torch.fx.Node) -> bool:
   )
 
 
-def _prefetch_forward_parameter_gathers(
-    gm: torch.fx.GraphModule,
-    partition_map: dict[torch.fx.Node, int],
-    layer_nodes: dict[int, set[torch.fx.Node]],
-    *,
-    hoist: bool = False,
-) -> set[str]:
-  """Move each forward parameter gather one executable before its consumer.
-
-  A parameter gather (``classify_fsdp_roles`` role ``"ag"``) reads only graph
-  inputs, so it can run in any earlier executable. Issuing it in the previous
-  executable lets that executable's compute hide it, at the cost of holding
-  one executable's gathered parameters across the boundary. Gathers whose
-  first consumer is in the first executable stay put. Moved nodes leave
-  ``layer_nodes``: they no longer run with their layer's compute.
-  """
-  early_names: set[str] = set()
-  for node in gm.graph.nodes:
-    node.meta.pop(_HOIST_META, None)
-  chains = collect_collective_chains(gm)
-  roles = classify_fsdp_roles(chains)
-  first = min(partition_map.values())
-  moved = Counter()
-  for launch, role in roles.items():
-    if role != "ag":
-      continue
-    chain_nodes = chains[launch]
-    if any(node not in partition_map for node in chain_nodes):
-      continue
-    _, users = chain_boundary(chain_nodes)
-    user_partitions = [
-        partition_map[user] for user in users if user in partition_map
-    ]
-    if not user_partitions:
-      continue
-    target = max(first, min(user_partitions) - 1)
-    current = {partition_map[node] for node in chain_nodes}
-    if current == {target}:
-      continue
-    partition_map.update(dict.fromkeys(chain_nodes, target))
-    for nodes in layer_nodes.values():
-      nodes.difference_update(chain_nodes)
-    moved[min(user_partitions)] += 1
-    if hoist:
-      after_wait = _downstream_of_waits(chain_nodes)
-      early = {
-          node
-          for node in chain_nodes
-          if not is_wait_tensor(node)
-          and not is_getitem(node)
-          and collective_producer(node) is None
-          and node not in after_wait
-      }
-      # split_module renames nodes but copies their meta.
-      for node in early:
-        node.meta[_HOIST_META] = True
-      early_names.update(node.name for node in early)
-  logger.info(
-      "Prefetched %d forward parameter gathers by one executable (per "
-      "consumer executable: %s)",
-      sum(moved.values()),
-      dict(sorted(moved.items())),
-  )
-  return early_names
-
-
 _HOIST_META = "tt_prefetch_hoist"
-_BWD_RS_META = "tt_bwd_rs_pin"
-
-
-def _mark_deferred_backward_rs(
-    collective_chains: dict[torch.fx.Node, set[torch.fx.Node]],
-    owners: dict[torch.fx.Node, tuple[str, int]],
-    *,
-    max_bytes: int = 0,
-) -> None:
-  """Tags the pre-wait nodes of each owned gradient reduction chain."""
-  for node in chain.from_iterable(collective_chains.values()):
-    node.meta.pop(_BWD_RS_META, None)
-  for launch, (kind, _) in owners.items():
-    if kind != "rs":
-      continue
-    if max_bytes > 0 and launch.args:
-      in_val = getattr(launch.args[0], "meta", {}).get("val")
-      if (
-          isinstance(in_val, torch.Tensor)
-          and in_val.numel() * in_val.element_size() > max_bytes
-      ):
-        continue
-    chain_nodes = collective_chains[launch]
-    after_wait = _downstream_of_waits(chain_nodes)
-    for node in chain_nodes:
-      if (
-          not is_wait_tensor(node)
-          and not is_getitem(node)
-          and collective_producer(node) is None
-          and node not in after_wait
-      ):
-        node.meta[_BWD_RS_META] = True
-
-
-def _pin_waits_at_fraction(
-    child: torch.fx.GraphModule,
-    early: list[torch.fx.Node],
-    frac: float,
-) -> int:
-  """Joins the waits of the hoisted collectives with a compute node at ``frac``.
-
-  ``early`` holds collective launches (and their pre-wait chain) hoisted to
-  the start of ``child``. Their waits, and everything downstream of the waits
-  that runs before the pivot (it only feeds outputs), move to an optimization
-  barrier with the first compute node ``frac`` of the way through ``child``,
-  so XLA must finish the collectives by then and therefore overlaps them with
-  the compute before it. Returns the number of pinned waits; 0 when no pivot
-  qualifies or the pivot depends on a wait.
-  """
-  # pylint: disable=g-import-not-at-top
-  import operator
-
-  from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
-      _optimization_barrier,
-  )
-  # pylint: enable=g-import-not-at-top
-
-  early_set = set(early)
-  graph = child.graph
-  waits = [
-      n for n in graph.nodes
-      if is_wait_tensor(n) and collective_producer(n) in early_set
-  ]
-  if not waits:
-    return 0
-  waits_set = set(waits)
-  ops = [
-      n for n in graph.nodes
-      if n.op == "call_function" and n not in early_set and n not in waits_set
-  ]
-  candidates = [
-      n for n in ops[int(frac * len(ops)):]
-      if isinstance(n.meta.get("val"), torch.Tensor)
-      and n.users
-      and all(u.op != "output" for u in n.users)
-      and not is_collective(n)
-      and not is_wait_tensor(n)
-  ]
-  if not candidates:
-    return 0
-  pivot = candidates[0]
-  ancestors: set[torch.fx.Node] = set()
-  stack = [pivot]
-  while stack:
-    for i in stack.pop().all_input_nodes:
-      if i not in ancestors:
-        ancestors.add(i)
-        stack.append(i)
-  downstream: set[torch.fx.Node] = set()
-  stack = list(waits)
-  while stack:
-    for u in stack.pop().users:
-      if u.op != "output" and u not in downstream:
-        downstream.add(u)
-        stack.append(u)
-  if pivot in downstream or ancestors & (downstream | waits_set):
-    return 0
-  order = {n: i for i, n in enumerate(graph.nodes)}
-  # Only nodes before the pivot move; later ones already follow the barrier.
-  moved = sorted(
-      (n for n in downstream if order[n] < order[pivot]), key=order.__getitem__
-  )
-  for wait in waits:
-    pivot.prepend(wait)
-  values = (pivot, *waits)
-  pivot_users = list(pivot.users)
-  wait_users = {w: list(w.users) for w in waits}
-  with graph.inserting_after(pivot):
-    barrier = graph.call_function(_optimization_barrier, args=values)
-  barrier.meta["val"] = tuple(v.meta["val"] for v in values)
-  outputs = []
-  insert_at = barrier
-  for idx, value in enumerate(values):
-    with graph.inserting_after(insert_at):
-      out = graph.call_function(operator.getitem, args=(barrier, idx))
-    out.meta = dict(value.meta)
-    outputs.append(out)
-    insert_at = out
-  for user in pivot_users:
-    user.replace_input_with(pivot, outputs[0])
-  for wait, out in zip(waits, outputs[1:]):
-    for user in wait_users[wait]:
-      user.replace_input_with(wait, out)
-  for node in moved:
-    insert_at.append(node)
-    insert_at = node
-  return len(waits)
-
-
-def _hoist_and_pin_backward_rs(
-    parent: torch.fx.GraphModule, frac: float
-) -> None:
-  """Start deferred gradient reductions early and pin their waits before exit.
-
-  A reduction deferred to this executable reads only its inputs, so its launch
-  moves to right after the placeholders, and an optimization barrier joins its
-  wait to a compute node ``frac`` of the way through the executable: XLA must
-  finish it by then and so cannot leave it as a serial tail at executable exit.
-  """
-  hoisted = pinned = 0
-  for call in parent.graph.nodes:
-    if call.op != "call_module":
-      continue
-    child = parent.get_submodule(call.target)
-    nodes = list(child.graph.nodes)
-    ok: set[torch.fx.Node] = set()
-    for n in nodes:
-      if (
-          n.op == "call_function"
-          and n.meta.get(_BWD_RS_META, False)
-          and all(i.op == "placeholder" or i in ok for i in n.all_input_nodes)
-      ):
-        ok.add(n)
-    early = [n for n in nodes if n in ok]
-    if not early:
-      continue
-    first_op = next(n for n in nodes if n.op != "placeholder")
-    for node in early:
-      if node is first_op:
-        first_op = node.next
-        continue
-      first_op.prepend(node)
-    pinned += _pin_waits_at_fraction(child, early, frac)
-    child.graph.lint()
-    child.recompile()
-    hoisted += len(early)
-  logger.info(
-      "Hoisted %d deferred gradient-reduction nodes, pinned %d waits "
-      "(pin_frac=%.2f)",
-      hoisted,
-      pinned,
-      frac,
-  )
 
 
 def _downstream_of_waits(chain_nodes: set[torch.fx.Node]) -> set[torch.fx.Node]:
@@ -848,25 +584,90 @@ def _downstream_of_waits(chain_nodes: set[torch.fx.Node]) -> set[torch.fx.Node]:
   return out
 
 
-def _hoist_prefetched_gathers(
-    parent: torch.fx.GraphModule,
-    pin_fraction: float | None = None,
-) -> None:
-  """Move prefetched parameter-gather nodes to right after the placeholders.
+def _prefetch_forward_parameter_gathers(
+    gm: torch.fx.GraphModule,
+    partition_map: dict[torch.fx.Node, int],
+    layer_nodes: dict[int, set[torch.fx.Node]],
+) -> bool:
+  """Move each forward parameter gather one executable before its consumer.
 
-  With ``pin_fraction``, also pin their waits (``_pin_waits_at_fraction``).
+  A parameter gather (``classify_fsdp_roles`` role ``"ag"``) reads only graph
+  inputs, so it can run in any earlier executable. Issuing it in the previous
+  executable lets that executable's compute hide it, at the cost of holding
+  one executable's gathered parameters across the boundary. Gathers whose
+  first consumer is in the first executable stay put. Moved nodes leave
+  ``layer_nodes``: they no longer run with their layer's compute.
   """
+  hoisted_any = False
+  for node in gm.graph.nodes:
+    node.meta.pop(_HOIST_META, None)
+  chains = collect_collective_chains(gm)
+  roles = classify_fsdp_roles(chains)
+  ordered = sorted(set(partition_map.values()))
+  prev_partition = {
+      p: ordered[max(0, i - 1)] for i, p in enumerate(ordered)
+  }
+  moved = Counter()
+  for launch, role in roles.items():
+    if role != "ag" or not is_gather(launch):
+      continue
+    chain_nodes = chains[launch]
+    if any(node not in partition_map for node in chain_nodes):
+      continue
+    _, users = chain_boundary(chain_nodes)
+    user_partitions = [
+        partition_map[user] for user in users if user in partition_map
+    ]
+    if not user_partitions:
+      continue
+    target = prev_partition[min(user_partitions)]
+    current = {partition_map[node] for node in chain_nodes}
+    if current == {target}:
+      continue
+    partition_map.update(dict.fromkeys(chain_nodes, target))
+    for nodes in layer_nodes.values():
+      nodes.difference_update(chain_nodes)
+    moved[min(user_partitions)] += 1
+    after_wait = _downstream_of_waits(chain_nodes)
+    early = {
+        node
+        for node in chain_nodes
+        if not is_wait_tensor(node)
+        and not is_getitem(node)
+        and collective_producer(node) is None
+        and node not in after_wait
+    }
+    # split_module renames nodes but copies their meta.
+    for node in early:
+      node.meta[_HOIST_META] = True
+    if early:
+      hoisted_any = True
+  logger.info(
+      "Prefetched %d forward parameter gathers by one executable (per "
+      "consumer executable: %s)",
+      sum(moved.values()),
+      dict(sorted(moved.items())),
+  )
+  return hoisted_any
+
+
+def _hoist_prefetched_gathers(parent: torch.fx.GraphModule) -> None:
+  """Move prefetched parameter-gather launches to right after placeholders."""
   hoisted = 0
-  pinned = 0
   for call in parent.graph.nodes:
     if call.op != "call_module":
       continue
     child = parent.get_submodule(call.target)
     nodes = list(child.graph.nodes)
-    early = [
-        n for n in nodes
-        if n.op == "call_function" and n.meta.get(_HOIST_META, False)
-    ]
+    ok: set[torch.fx.Node] = set()
+    for n in nodes:
+      if (
+          n.op == "call_function"
+          and n.meta.get(_HOIST_META, False)
+          and all(i.op == "placeholder" or i in ok for i in n.all_input_nodes)
+      ):
+        ok.add(n)
+    early = [n for n in nodes if n in ok]
     if not early:
       continue
     first_op = next(n for n in nodes if n.op != "placeholder")
@@ -875,16 +676,12 @@ def _hoist_prefetched_gathers(
         first_op = node.next
         continue
       first_op.prepend(node)
-    if pin_fraction is not None:
-      pinned += _pin_waits_at_fraction(child, early, pin_fraction)
+    for node in nodes:
+      node.meta.pop(_HOIST_META, None)
     child.graph.lint()
     child.recompile()
     hoisted += len(early)
-  logger.info(
-      "Hoisted %d prefetched parameter-gather nodes, pinned %d waits",
-      hoisted,
-      pinned,
-  )
+  logger.info("Hoisted %d prefetched parameter-gather nodes", hoisted)
 
 
 def split_forward_graph_by_layer(
@@ -893,7 +690,6 @@ def split_forward_graph_by_layer(
     *,
     isolate_prefix: bool = False,
     prefetch_parameter_gathers: bool = False,
-    prefetch_pin_fraction: float | None = None,
 ) -> PartitionedGraph:
   """Split forward into ascending, complete transformer-layer ranges.
 
@@ -1015,22 +811,21 @@ def split_forward_graph_by_layer(
 
   place_ao_transfer_pairs(gm, partition_map)
 
-  early_names: set[str] = set()
+  hoisted_any = False
   if prefetch_parameter_gathers:
-    early_names = _prefetch_forward_parameter_gathers(
+    hoisted_any = _prefetch_forward_parameter_gathers(
         gm,
         partition_map,
         layer_nodes,
-        hoist=prefetch_pin_fraction is not None,
     )
 
   chunked = _materialize_partitioned_graph(
       gm, partition_map, layer_nodes
   )
-  if early_names:
-    _hoist_prefetched_gathers(
-        chunked.module, pin_fraction=prefetch_pin_fraction
-    )
+  for node in gm.graph.nodes:
+    node.meta.pop(_HOIST_META, None)
+  if hoisted_any:
+    _hoist_prefetched_gathers(chunked.module)
   target_count = (
       len(layer_ids) + layers_per_executable - 1
   ) // layers_per_executable + partition_offset
@@ -1161,8 +956,6 @@ def split_backward_graph_by_layer(
     pipeline_collectives: bool = False,
     pipeline_kinds: tuple[str, ...] = ("ag", "rs"),
     cpu_offload_prefetch_executables: int = 0,
-    pin_deferred_rs_fraction: float | None = None,
-    pin_deferred_rs_max_bytes: int = 0,
 ) -> PartitionedGraph:
   """Split backward by layer, optionally pipelining complete FSDP AG/RS pairs.
 
@@ -1298,20 +1091,12 @@ def split_backward_graph_by_layer(
       backward_prefetch_executables=cpu_offload_prefetch_executables,
   )
   _validate_backward_partitions(partition_map, collective_chains)
-  pin_bwd_rs = pipeline_collectives and pin_deferred_rs_fraction is not None
-  if pin_bwd_rs:
-    _mark_deferred_backward_rs(
-        collective_chains, owners, max_bytes=pin_deferred_rs_max_bytes
-    )
   chunked = _materialize_partitioned_graph(
       gm,
       partition_map,
       layer_nodes,
       raw_collective_partitions,
   )
-  if pin_bwd_rs:
-    assert pin_deferred_rs_fraction is not None
-    _hoist_and_pin_backward_rs(chunked.module, pin_deferred_rs_fraction)
   logger.info(
       "Split TPU backward into %d executables with at most %d layers each "
       "(pipeline_collectives=%s): compute=%s collectives=%s",

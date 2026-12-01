@@ -78,7 +78,10 @@ def find_uneven_spmd_safe_shards(
     One description per offending parameter, e.g.
     `layers.0.feed_forward.w1.weight: shape (2112, 2816), dim 0 over 128 ranks`.
   """
-  uneven: dict[str, str] = {}
+  # Keyed by parameter identity: a wrapper that forwards attribute lookups
+  # (activation checkpointing, torch.compile) looks marked too, and reaches the
+  # same parameters under a second name.
+  uneven: dict[int, str] = {}
   for mod_fqn, mod in model.named_modules():
     if whole_model:
       if mod is not model:  # The root's named_parameters covers everything.
@@ -86,6 +89,8 @@ def find_uneven_spmd_safe_shards(
     elif not getattr(mod, _SPMD_SAFE_ATTR, False):
       continue
     for param_name, param in mod.named_parameters():
+      if id(param) in uneven:
+        continue
       layout = _shard_layout(param)
       if layout is None:
         continue
@@ -93,7 +98,9 @@ def find_uneven_spmd_safe_shards(
       fqn = f"{mod_fqn}.{param_name}" if mod_fqn else param_name
       for dim, degree in shards:
         if shape[dim] % degree != 0:
-          uneven[fqn] = f"{fqn}: shape {shape}, dim {dim} over {degree} ranks"
+          uneven[id(param)] = (
+              f"{fqn}: shape {shape}, dim {dim} over {degree} ranks"
+          )
   return list(uneven.values())
 
 

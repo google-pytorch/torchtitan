@@ -129,6 +129,29 @@ class SpmdSafeShardCheckTest(parameterized.TestCase):
     # embed is (2816, 2816) and 2816 = 128 * 22, so only the two w1 weights.
     self.assertLen(uneven, 2)
 
+  def test_wrapper_that_forwards_attributes_is_not_counted_twice(self):
+    """An activation-checkpoint style wrapper reaches the same weights again."""
+
+    class _Wrapper(nn.Module):
+
+      def __init__(self, inner: nn.Module):
+        super().__init__()
+        self._checkpoint_wrapped_module = inner
+
+      def __getattr__(self, name):
+        try:
+          return super().__getattr__(name)
+        except AttributeError:
+          return getattr(self._checkpoint_wrapped_module, name)
+
+    model = _Model(2112, 2816)
+    for i, layer in enumerate(model.layers):
+      spmd_utils.apply_spmd_safe(layer)
+      model.layers[i] = _Wrapper(layer)
+    with mock.patch.object(spmd_utils, "_shard_layout", _fake_layout(0, 128)):
+      uneven = spmd_utils.find_uneven_spmd_safe_shards(model)
+    self.assertLen(uneven, 2)
+
   def test_check_raises_naming_the_parameters(self):
     model = _Model(2112, 2816)
     for layer in model.layers:

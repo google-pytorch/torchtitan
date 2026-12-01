@@ -1799,6 +1799,14 @@ class TpuRoutedExperts(RoutedExperts):
     ``insert_ep_chunk_barriers``, counts each chunk's tokens per expert and
     records the dropped routes summed over the chunks.
     """
+    is_roe = (
+        isinstance(self.token_dispatcher, TpuAllToAllTokenDispatcher)
+        and self.token_dispatcher._resolve_ep_transport(ep_size, x_TD)
+        == "ring_of_experts"
+    )
+    # Select the fused RoE experts for every EP forward, including the
+    # one-chunk path below; the flag otherwise keeps the previous call's value.
+    self._set_roe_fused_gmm(is_roe)
     if num_chunks == 1:
       out_TD, _ = self._ep_dispatch_experts_combine(
           x_TD,
@@ -1814,13 +1822,7 @@ class TpuRoutedExperts(RoutedExperts):
           " needs SimpleFSDP (--parallelism.use_simple_fsdp); FSDP2 reshards"
           " them when the unshard call returns. Use num_token_chunks=1."
       )
-    is_roe = (
-        isinstance(self.token_dispatcher, TpuAllToAllTokenDispatcher)
-        and self.token_dispatcher._resolve_ep_transport(ep_size, x_TD)
-        == "ring_of_experts"
-    )
     needs_chunk_counts = not is_roe
-    self._set_roe_fused_gmm(is_roe)
 
     unsharded_weights = None
     weight_grad_accumulators = None
@@ -1940,12 +1942,12 @@ class TpuRoutedExperts(RoutedExperts):
       )
 
     # EP = 1, or upstream's `all_to_all` EP transport.
+    # No Ring-of-Experts dispatch here, so never the fused RoE experts.
+    self._set_roe_fused_gmm(False)
     if not self.scale_before_down_proj:
-      self._set_roe_fused_gmm(False)
       return super().forward(
           x_TD, topk_scores_TK, topk_expert_ids_TK, num_local_tokens_per_expert_E
       )
-    self._set_roe_fused_gmm(True)
     routed_input_RD, num_tokens_per_expert_e, metadata = (
         self.token_dispatcher.dispatch(
             x_TD,

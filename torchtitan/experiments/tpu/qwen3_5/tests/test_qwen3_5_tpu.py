@@ -2420,10 +2420,12 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         cfg_397b, ep_degree=8, num_token_chunks=12
     )
     self.assertLen(model_397b.layers, 60)
+    self.assertTrue(cfg_397b.tpu_config.ep_roe_3d_tokens)
     for _, dispatcher, _, _ in model_397b.traverse(
         TpuAllToAllTokenDispatcher.Config
     ):
       self.assertEqual((dispatcher.num_experts, dispatcher.top_k), (512, 10))
+      self.assertTrue(dispatcher.roe_3d_tokens)
 
     # EP = 16 from the command line (the ragged all-to-all, above top-k = 10).
     parsed = ConfigManager().parse_args([

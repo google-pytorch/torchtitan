@@ -20,7 +20,7 @@ from torchtitan.models.common.nn_modules import RMSNorm
 # F = expert hidden dimension, R = routed tokens, K = selected experts per token.
 
 
-def _situ_glu(
+def situ_glu(
     gate: torch.Tensor,
     up: torch.Tensor,
     beta: float,
@@ -51,7 +51,7 @@ class KimiFeedForward(FeedForward):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.w2(
-            _situ_glu(self.w1(x), self.w3(x), self.beta, self.linear_beta),
+            situ_glu(self.w1(x), self.w3(x), self.beta, self.linear_beta),
         )
 
 
@@ -86,7 +86,7 @@ class KimiGroupedExperts(GroupedExperts):
             offs=offsets_E,
         )
 
-        h_RF = _situ_glu(gate_RF, up_RF, self.beta, self.linear_beta)
+        h_RF = situ_glu(gate_RF, up_RF, self.beta, self.linear_beta)
 
         return self._grouped_mm(
             A=h_RF,

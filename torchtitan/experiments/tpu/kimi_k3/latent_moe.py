@@ -1,0 +1,94 @@
+"""Kimi K3's LatentMoE on TPU with MegaBlox grouped matmuls.
+
+Upstream ``torchtitan.models.kimi_k3.moe.KimiLatentMoE`` routes on the model
+dim (sigmoid scores from an FP32 router gate, top-k over scores plus the
+load-balancing bias, gating weights from the unbiased scores, normalized to sum
+to 1), projects tokens down to the latent dim, runs the routed experts there,
+weights each expert output by its score after W2, sums the routes per token,
+then applies ``routed_norm`` and the up projection and adds the shared experts
+(a SiTU-GLU FFN on the model dim). Only the routed experts change on TPU, so
+the override keeps ``KimiLatentMoE`` and its ``RoutedExperts`` and replaces
+two children:
+
+* ``TpuKimiGroupedExperts``: ``TpuGroupedExperts`` (kernel-native weight
+  layout, all three expert GEMMs on the Pallas MegaBlox kernels; recipes set
+  the tiles) with K3's SiTU-GLU activation in XLA between them.
+  Upstream's ``KimiGroupedExperts`` subclasses the common ``GroupedExperts``
+  on ``torch._grouped_mm``; TPU runs the existing ``TpuGroupedExperts``
+  component instead, so only the activation (``_activation_fn``) is
+  K3-specific.
+* ``TpuAllToAllTokenDispatcher``: TPU local-reorder VJPs. The scores are
+  applied after W2, as upstream does.
+"""
+
+from dataclasses import dataclass
+
+import torch
+from torchtitan.config.override import derive, override
+
+# Before `torchtitan.models.kimi_k3`, which imports the CUDA-only `attn_gym`.
+from torchtitan.experiments.tpu import attn_gym_stub  # pylint: disable=unused-import
+from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
+from torchtitan.experiments.tpu.components.token_dispatcher import (
+    TpuAllToAllTokenDispatcher,
+)
+from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
+from torchtitan.models.kimi_k3.moe import KimiLatentMoE, situ_glu
+
+# Shape suffixes: R = routed rows, F = expert hidden dimension.
+
+
+class TpuKimiGroupedExperts(TpuGroupedExperts):
+  """``TpuGroupedExperts`` with Kimi's SiTU-GLU activation."""
+
+  @dataclass(kw_only=True, slots=True)
+  class Config(TpuGroupedExperts.Config):
+    beta: float
+    linear_beta: float | None
+
+  def __init__(self, config: Config):
+    if config.use_fp8_grouped_mm:
+      # The fused FP8 SwiGLU + W2 op always computes silu(gate) * up.
+      raise ValueError("TpuKimiGroupedExperts does not support FP8 experts")
+    super().__init__(config)
+    self.beta = config.beta
+    self.linear_beta = config.linear_beta
+
+  def _activation_fn(
+      self, gate_RF: torch.Tensor, up_RF: torch.Tensor
+  ) -> torch.Tensor:
+    return situ_glu(gate_RF, up_RF, self.beta, self.linear_beta)
+
+
+@override(
+    target=KimiLatentMoE.Config,
+    exact=True,
+    description="Kimi K3 LatentMoE on TPU grouped experts.",
+)
+def tpu_latent_moe(cfg: KimiLatentMoE.Config) -> KimiLatentMoE.Config:
+  """K3 LatentMoE with TPU MegaBlox experts and the TPU dispatcher."""
+  routed = cfg.routed_experts
+  if type(routed.token_dispatcher) is not AllToAllTokenDispatcher.Config:
+    raise ValueError(
+        "tpu_latent_moe replaces the standard dispatcher, got"
+        f" {type(routed.token_dispatcher).__qualname__}"
+    )
+  return derive(
+      cfg,
+      KimiLatentMoE.Config,
+      routed_experts=derive(
+          routed,
+          type(routed),
+          inner_experts=derive(
+              routed.inner_experts,
+              TpuKimiGroupedExperts.Config,
+              use_pallas_grouped_mm=True,
+              use_kernel_native_weight_layout=True,
+          ),
+          token_dispatcher=derive(
+              routed.token_dispatcher,
+              TpuAllToAllTokenDispatcher.Config,
+              fuse_route_score_backward=True,
+          ),
+      ),
+  )

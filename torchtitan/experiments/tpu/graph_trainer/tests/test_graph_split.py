@@ -1280,6 +1280,189 @@ class GraphSplitTest(absltest.TestCase):
     ):
       split_backward_graph_by_layer(gm, n_layers=2, pipeline_collectives=True)
 
+  def test_fsdp_pipeline_with_ep_collectives(self):
+    """EP collectives stay in their layer while MoE FSDP collectives pipeline.
+
+    Verifies both distinct (``ep_pg``) and aliased (``fsdp_pg``, when
+    ``ep_degree == world_size``) process groups, with 1 and 2 layers per
+    executable:
+    - Expert FSDP parameter gathers and gradient reductions carry
+      ``"EP": "compute"`` from ``annotate_moe_ep_regions`` and MUST still be
+      pipelined one executable ahead / behind.
+    - EP dispatcher collectives (``"EP": "dispatch"`` / ``"combine"`` on
+      ``layers.N.moe.routed_experts``) and int32 count gathers MUST stay in
+      their layer's compute partition.
+    """
+    for ep_group in ("ep_pg", "fsdp_pg"):
+      for layers_per_exec in (1, 2):
+        with self.subTest(ep_group=ep_group, layers_per_exec=layers_per_exec):
+          self._assert_fsdp_pipeline_with_ep_collectives(
+              ep_group, layers_per_exec
+          )
+
+  def _assert_fsdp_pipeline_with_ep_collectives(
+      self, ep_group: str, layers_per_exec: int
+  ):
+    n_layers = 4
+    graph = torch.fx.Graph()
+    grad_out = graph.placeholder("grad_out")
+    grad_out.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
+    saved_scores = graph.placeholder("saved_scores")
+    saved_scores.meta["val"] = torch.zeros((4, 2), dtype=torch.bfloat16)
+    saved_counts = graph.placeholder("saved_counts")
+    saved_counts.meta["val"] = torch.zeros((4,), dtype=torch.int32)
+    dense_params = []
+    expert_params = []
+    for i in range(n_layers):
+      p = graph.placeholder(f"dense_param_{i}")
+      p.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
+      dense_params.append(p)
+      ep_p = graph.placeholder(f"expert_param_{i}")
+      ep_p.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
+      expert_params.append(ep_p)
+
+    grad_outputs = []
+    cur = grad_out
+    ep_nodes: dict[int, list[torch.fx.Node]] = {i: [] for i in range(n_layers)}
+    layer_compute: dict[int, torch.fx.Node] = {}
+    fsdp_ags: dict[int, list[torch.fx.Node]] = {i: [] for i in range(n_layers)}
+    fsdp_rss: dict[int, list[torch.fx.Node]] = {i: [] for i in range(n_layers)}
+
+    for layer in reversed(range(n_layers)):
+      fqn_dense = f"layers.{layer}.mlp"
+      fqn_experts = f"layers.{layer}.moe.routed_experts.inner_experts"
+      # In production, TpuAllToAllTokenDispatcher is not an nn.Module so its
+      # nodes carry the enclosing routed_experts FQN with EP dispatch/combine.
+      fqn_routed = f"layers.{layer}.moe.routed_experts"
+
+      # Dense FSDP parameter gather.
+      w_ag = graph.call_function(
+          torch.ops.tpu._all_gather_dim.default,
+          args=(dense_params[layer], 0, 2, "fsdp_pg"),
+      )
+      w_ag.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
+      w_ag.meta["custom"] = {"module_fqn": fqn_dense}
+
+      # Expert FSDP parameter gather inside MoE.forward ("EP": "compute").
+      ew_ag = graph.call_function(
+          torch.ops.tpu._all_gather_dim.default,
+          args=(expert_params[layer], 0, 2, "efsdp_pg"),
+      )
+      ew_ag.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
+      ew_ag.meta["custom"] = {"module_fqn": fqn_experts, "EP": "compute"}
+      fsdp_ags[layer] = [w_ag, ew_ag]
+
+      # Recomputed float EP gather (fed only by saved residual placeholder).
+      scores_ag = graph.call_function(
+          torch.ops.tpu._all_gather_dim.default,
+          args=(saved_scores, 0, 2, ep_group),
+      )
+      scores_ag.meta["val"] = torch.zeros((8, 2), dtype=torch.bfloat16)
+      scores_ag.meta["custom"] = {"module_fqn": fqn_routed, "EP": "dispatch"}
+
+      # Recomputed int32 EP count gather (fed only by saved placeholder).
+      counts_ag = graph.call_function(
+          torch.ops.tpu._all_gather_dim.default,
+          args=(saved_counts, 0, 2, ep_group),
+      )
+      counts_ag.meta["val"] = torch.zeros((8,), dtype=torch.int32)
+      counts_ag.meta["custom"] = {"module_fqn": fqn_routed, "EP": "dispatch"}
+
+      # RoE combine backward: float all-gather depending on upstream grad.
+      roe_bwd_ag = graph.call_function(
+          torch.ops.tpu._all_gather_dim.default, args=(cur, 0, 2, ep_group)
+      )
+      roe_bwd_ag.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
+      roe_bwd_ag.meta["custom"] = {"module_fqn": fqn_routed, "EP": "combine"}
+
+      # Layer compute consuming dense + expert FSDP AGs and EP gathers.
+      comp = graph.call_function(
+          torch.ops.aten.add.Tensor, args=(roe_bwd_ag, w_ag)
+      )
+      comp.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
+      comp.meta["custom"] = {"module_fqn": fqn_dense}
+      comp_e = graph.call_function(
+          torch.ops.aten.add.Tensor, args=(comp, ew_ag)
+      )
+      comp_e.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
+      comp_e.meta["custom"] = {"module_fqn": fqn_experts, "EP": "compute"}
+      use_scores = graph.call_function(
+          torch.ops.aten.sum.default, args=(scores_ag,)
+      )
+      use_scores.meta["val"] = torch.zeros((), dtype=torch.bfloat16)
+      use_scores.meta["custom"] = {"module_fqn": fqn_dense}
+      use_counts = graph.call_function(
+          torch.ops.aten.sum.default, args=(counts_ag,)
+      )
+      use_counts.meta["val"] = torch.zeros((), dtype=torch.int64)
+      use_counts.meta["custom"] = {"module_fqn": fqn_dense}
+      comp2 = graph.call_function(
+          torch.ops.aten.add.Tensor, args=(comp_e, use_scores)
+      )
+      comp2.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
+      comp2.meta["custom"] = {"module_fqn": fqn_dense}
+      comp3 = graph.call_function(
+          torch.ops.aten.add.Tensor, args=(comp2, use_counts)
+      )
+      comp3.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
+      comp3.meta["custom"] = {"module_fqn": fqn_dense}
+      layer_compute[layer] = comp3
+
+      # RoE dispatch backward: float reduce-scatter producing downstream grad.
+      roe_bwd_rs = graph.call_function(
+          torch.ops.tpu._reduce_scatter_dim.default,
+          args=(comp3, 0, 2, "sum", ep_group),
+      )
+      roe_bwd_rs.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
+      roe_bwd_rs.meta["custom"] = {"module_fqn": fqn_routed, "EP": "dispatch"}
+
+      # Dense FSDP gradient reduce-scatter.
+      w_rs = graph.call_function(
+          torch.ops.tpu._reduce_scatter_dim.default,
+          args=(comp3, 0, 2, "avg", "fsdp_pg"),
+      )
+      w_rs.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
+      w_rs.meta["custom"] = {"module_fqn": fqn_dense}
+
+      # Expert FSDP gradient reduce-scatter ("EP": "compute").
+      ew_rs = graph.call_function(
+          torch.ops.tpu._reduce_scatter_dim.default,
+          args=(comp3, 0, 2, "avg", "efsdp_pg"),
+      )
+      ew_rs.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
+      ew_rs.meta["custom"] = {"module_fqn": fqn_experts, "EP": "compute"}
+
+      fsdp_rss[layer] = [w_rs, ew_rs]
+      grad_outputs.extend([w_rs, ew_rs])
+      ep_nodes[layer] = [scores_ag, counts_ag, roe_bwd_ag, roe_bwd_rs]
+      cur = roe_bwd_rs
+
+    graph.output((cur, *grad_outputs))
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    split = split_backward_graph_by_layer(
+        gm,
+        n_layers=n_layers,
+        layers_per_executable=layers_per_exec,
+        pipeline_collectives=True,
+    )
+    pm = split.partition_map
+    for layer in reversed(range(n_layers)):
+      lp = pm[layer_compute[layer]]
+      # Dense and expert ("EP": "compute") FSDP collectives must both pipeline.
+      for ag in fsdp_ags[layer]:
+        self.assertEqual(pm[ag], pm[fsdp_ags[layer][0]], msg=ag.name)
+      for rs in fsdp_rss[layer]:
+        self.assertEqual(pm[rs], pm[fsdp_rss[layer][0]], msg=rs.name)
+      if layers_per_exec == 1:
+        for ag in fsdp_ags[layer]:
+          self.assertEqual(pm[ag], lp - 1, msg=f"{ag.name} in layer {layer}")
+        for rs in fsdp_rss[layer]:
+          self.assertEqual(pm[rs], lp + 1, msg=f"{rs.name} in layer {layer}")
+      # Every EP dispatcher collective stays in its layer's compute partition.
+      for ep_node in ep_nodes[layer]:
+        self.assertEqual(pm[ep_node], lp, msg=f"{ep_node.name} in layer {layer}")
+
 
 if __name__ == "__main__":
   absltest.main()

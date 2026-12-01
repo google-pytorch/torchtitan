@@ -785,11 +785,15 @@ def _397b_64k_cp(
   the chunk size: 16,384-token chunks run out of HBM, so the 32K tokens per
   rank run as eight 4,096-token chunks.
 
-  Measured on tpu7x-4x4x8 (128 chips, 256 ranks) with Ulysses CP 2 (MFU, mean
-  of steps 6-12):
+  Measured on tpu7x-4x4x8 (128 chips, 256 ranks, dropless, mean of steps
+  6-14):
 
-  - 8K recipe settings (EP 8, 2,048-token chunks, dropless): 14.8%.
-  - This recipe, dropless with 4,096-token chunks: 20.3%.
+  - EP 8, 2,048-token chunks (16 chunks), dropless: 17.87% MFU (31.06 s/step,
+    94.07 GiB HBM).
+  - This recipe (EP 4, 4,096-token chunks, 8 chunks), dropless: 22.96% MFU
+    (24.19 s/step, 1,355 tok/s/device, 94.72 GiB HBM) with Ulysses CP 2;
+    22.24% MFU (24.98 s/step, 1,312 tok/s/device, 90.00 GiB HBM) with KV
+    all-gather CP 2.
   - Tokamax Splash with 16 stacked query heads (``sa_num_stacked_q_heads``),
     fused backward, 128-row Q blocks and 1,024-row KV blocks: the stock
     Splash kernel runs these MQA heads one at a time at ~40% of peak, and its
@@ -815,7 +819,19 @@ def _397b_64k_cp(
   cfg.parallelism.expert_parallel_degree = 4
   # Dropless (ep_capacity_factor None): the worst-case expert buffer fits
   # 4,096-token chunks at 64K.
-  cfg.tpu_config.ep_token_chunks = max(1, 65536 // cp // 4096)
+  tokens_per_rank = cfg.training.num_tokens_per_microbatch_per_dp_rank // cp
+  target_chunk_tokens = 4096
+  cfg.tpu_config.ep_token_chunks = max(
+      1, tokens_per_rank // target_chunk_tokens
+  )
+  if cfg.training.num_tokens_per_microbatch_per_dp_rank % (
+      cp * cfg.tpu_config.ep_token_chunks
+  ):
+    raise ValueError(
+        f"64K recipe tokens ({cfg.training.num_tokens_per_microbatch_per_dp_rank})"
+        f" must be divisible by cp ({cp}) * ep_token_chunks"
+        f" ({cfg.tpu_config.ep_token_chunks})"
+    )
   cfg.tpu_config.ep_capacity_factor = None
   cfg.tpu_config.ep_chunk_dw_fp32 = False
   cfg.compile.graph_split.forward_layers_per_executable = 2

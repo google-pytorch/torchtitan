@@ -505,12 +505,17 @@ class TpuGraphTrainerDistributedTest(
     """
     tempdir = self.create_tempdir().full_path
     losses = {}
+    base_args = [
+        arg
+        for arg in _QWEN35_MOE_EP2
+        if not arg.startswith("--compile.graph_split.backward_partition_mode=")
+    ]
     for mode in ("by_layer", "fsdp_pipeline"):
       path = os.path.join(tempdir, f"{mode}.json")
       self._train_qwen3_5_moe(
           _RecordLosses(path),
           ["--training.steps=3", "--debug.seed=0"]
-          + _QWEN35_MOE_EP2
+          + base_args
           + [f"--compile.graph_split.backward_partition_mode={mode}"],
       )
       with open(path) as f:

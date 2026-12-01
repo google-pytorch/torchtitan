@@ -2378,13 +2378,15 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
 
   # Recipes that train with expert parallelism; each must be dropless.
   _DROPLESS_EP_RECIPES = (
+      "qwen35_moe_35b_split_tokamax_ep_benchmark",
+      "qwen35_moe_397b_split_tokamax_ep_benchmark",
       "qwen35_moe_397b_64k_ulysses_cp2",
       "qwen35_moe_397b_64k_allgather_cp2",
       "qwen35_moe_397b_4k_ep16_benchmark",
   )
 
   def test_ep_recipes_are_dropless(self):
-    """The 397B EP recipes leave the capacity unset, so no route is dropped.
+    """The EP recipes leave the capacity unset, so no route is dropped.
 
     ``ep_capacity_factor`` caps each EP rank's expert buffer and drops the
     routes past it. Checks the recipe and every MoE dispatcher after the

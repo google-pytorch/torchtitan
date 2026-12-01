@@ -51,6 +51,8 @@ from torchtitan.experiments.tpu.graph_trainer.collectives import (
     collect_collective_chains,
     collective_producer,
     is_collective,
+    is_ep_collective,
+    is_floating_collective,
     is_gather,
     is_getitem,
     is_reduce_scatter,
@@ -877,8 +879,11 @@ def _collect_backward_collective_owners(
   activations saved from forward is also fed only by graph inputs. Such a
   gather on another group (e.g. a recomputed context-parallel K/V gather) is
   owned as ``"act"``: it stays with the layer that reads it, is never
-  pipelined, and does not count as that layer's parameter gather. Without any
-  recognized gradient reduction, every such collective raises.
+  pipelined, and does not count as that layer's parameter gather. Expert-
+  parallel dispatcher collectives and non-float collectives are likewise
+  anchored as ``"act"`` to their layer even when their process group aliases an
+  FSDP group (``ep_degree == world_size``). Without any recognized gradient
+  reduction, every other unrecognized collective raises.
   """
   owners: dict[torch.fx.Node, tuple[str, int]] = {}
   roles = classify_fsdp_roles(collective_chains)
@@ -889,6 +894,23 @@ def _collect_backward_collective_owners(
   }
   for launch, role in roles.items():
     if role is None:
+      if is_ep_collective(launch) or not is_floating_collective(launch):
+        # EP token/routing collectives are never FSDP traffic, even when
+        # ep_degree == world_size causes ep_pg to alias the default FSDP group.
+        # Anchor them as "act" to their own layer (falling back to their
+        # consumer layer for gathers fed only by saved residuals) so they stay
+        # in their layer's compute partition rather than floating earlier.
+        layer_id = _get_layer_id(launch)
+        if 0 <= layer_id < n_layers:
+          owners[launch] = ("act", layer_id)
+        else:
+          _, users = chain_boundary(collective_chains[launch])
+          layer_ids = {
+              i for i in (_get_layer_id(n) for n in users) if 0 <= i < n_layers
+          }
+          if layer_ids:
+            owners[launch] = ("act", max(layer_ids))
+        continue
       # Without a recognized gradient reduction there is no FSDP group to
       # tell CP traffic apart by, so keep the strict check.
       on_fsdp_group = (

@@ -1524,7 +1524,9 @@ class GraphSplitTest(absltest.TestCase):
           self.assertEqual(pm[rs], lp + 1, msg=f"{rs.name} in layer {layer}")
       # Every EP dispatcher collective stays in its layer's compute partition.
       for ep_node in ep_nodes[layer]:
-        self.assertEqual(pm[ep_node], lp, msg=f"{ep_node.name} in layer {layer}")
+        self.assertEqual(
+            pm[ep_node], lp, msg=f"{ep_node.name} in layer {layer}"
+        )
 
 
 if __name__ == "__main__":

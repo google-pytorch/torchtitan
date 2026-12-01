@@ -193,7 +193,7 @@ _EP_DISPATCHER_TAGS = frozenset({"dispatch", "combine", "padded_combine"})
 
 
 def is_ep_collective(node: torch.fx.Node) -> bool:
-  """True for expert-parallel token/routing collectives tagged by the dispatcher."""
+  """True for expert-parallel dispatcher token/routing collectives."""
   custom = node.meta.get("custom")
   if isinstance(custom, dict):
     if custom.get("EP") in _EP_DISPATCHER_TAGS:

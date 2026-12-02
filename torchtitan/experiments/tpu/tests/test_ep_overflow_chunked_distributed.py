@@ -182,7 +182,6 @@ def _run_chunked_overflow(
 
 
 class ChunkedOverflowParityTest(parameterized.TestCase):
-
     @parameterized.parameters(
         (2, "skewed", True, 1),
         (2, "skewed", False, 1),
@@ -276,7 +275,6 @@ def _schema_checked_overflow_ops(jax, np, tc):
 
 
 class OverflowTailTest(parameterized.TestCase):
-
     def test_local_routing_orders_local_slots_first_by_expert(self):
         ids = torch.tensor([3, 0, 5, 1, 0, 2, 7, 1])
         slot_order, gs, count = local_routing(ids, torch.tensor([0]), 4)
@@ -423,9 +421,9 @@ class OverflowTailTest(parameterized.TestCase):
             )
 
         env = {
-            "TT_EP_OVERFLOW_IMPL": impl,
-            "TT_EP_OVERFLOW_DONATE": donate,
-            "TT_EP_OVERFLOW_TILES": "128,0,256",
+            "VERL_TPU_EP_OVERFLOW_IMPL": impl,
+            "VERL_TPU_EP_OVERFLOW_DONATE": donate,
+            "VERL_TPU_EP_OVERFLOW_TILES": "128,0,256",
         }
         with (
             mock.patch.dict(os.environ, env),
@@ -592,29 +590,29 @@ class OverflowTailTest(parameterized.TestCase):
             self.skipTest(f"needs JAX and torch_tpu: {exc}")
         with mock.patch.dict(os.environ, {}, clear=False):
             for k in list(os.environ):
-                if k.startswith("TT_EP_OVERFLOW_"):
+                if k.startswith("VERL_TPU_EP_OVERFLOW_"):
                     del os.environ[k]
             cfg = tc.overflow_env_config(num_slots=10_000, cap=3_000)
             assert cfg == dict(
                 fori=False, max_windows=3, tiles=(0, 0, 0), donate=False
             )
             os.environ.update(
-                TT_EP_OVERFLOW_IMPL="FORI",
-                TT_EP_OVERFLOW_MAX_WINDOWS="2",
-                TT_EP_OVERFLOW_TILES="512,256,128",
-                TT_EP_OVERFLOW_DONATE="1",
+                VERL_TPU_EP_OVERFLOW_IMPL="FORI",
+                VERL_TPU_EP_OVERFLOW_MAX_WINDOWS="2",
+                VERL_TPU_EP_OVERFLOW_TILES="512,256,128",
+                VERL_TPU_EP_OVERFLOW_DONATE="1",
             )
             cfg = tc.overflow_env_config(num_slots=10_000, cap=3_000)
             assert cfg == dict(
                 fori=True, max_windows=2, tiles=(512, 256, 128), donate=True
             )
-            os.environ["TT_EP_OVERFLOW_MAX_WINDOWS"] = "99"
+            os.environ["VERL_TPU_EP_OVERFLOW_MAX_WINDOWS"] = "99"
             assert tc.overflow_env_config(10_000, 3_000)["max_windows"] == 3
-            os.environ["TT_EP_OVERFLOW_TILES"] = "500,0,0"
+            os.environ["VERL_TPU_EP_OVERFLOW_TILES"] = "500,0,0"
             with self.assertRaisesRegex(ValueError, "TILES"):
                 tc.overflow_env_config(10_000, 3_000)
-            os.environ["TT_EP_OVERFLOW_TILES"] = "0,0,0"
-            os.environ["TT_EP_OVERFLOW_IMPL"] = "scan"
+            os.environ["VERL_TPU_EP_OVERFLOW_TILES"] = "0,0,0"
+            os.environ["VERL_TPU_EP_OVERFLOW_IMPL"] = "scan"
             with self.assertRaisesRegex(ValueError, "IMPL"):
                 tc.overflow_env_config(10_000, 3_000)
         # Requested tiles are kept where they divide; otherwise auto.
@@ -652,7 +650,6 @@ class OverflowTailTest(parameterized.TestCase):
         dispatcher.ep_mesh = ep_mesh
 
         class _Holder(torch.nn.Module):
-
             def __init__(self):
                 super().__init__()
                 self.register_buffer("_ep_local_rank", torch.tensor([0]))
@@ -671,7 +668,6 @@ class OverflowTailTest(parameterized.TestCase):
 
     def test_use_expert_parallel_sets_overflow_mode(self):
         class _ModelCfg:
-
             def __init__(self, routed):
                 self.routed = routed
 

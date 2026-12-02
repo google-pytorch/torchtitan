@@ -9,7 +9,7 @@ forked ``gmmv2`` overflow loop (``qwen35_jax/moe_kernels.py``,
 run zero iterations.
 
 - Forward (``tt_moe::roe_overflow_fwd``): takes chunk 0's partial combine as
-  the loop carry (donated with ``TT_EP_OVERFLOW_DONATE=1``) and
+  the loop carry (donated with ``VERL_TPU_EP_OVERFLOW_DONATE=1``) and
   scatter-adds each window's ``W2((act(x W1) * (x W3)) * w)`` rows into it.
 - Backward (``tt_moe::roe_overflow_bwd``): recomputes each window, takes the
   VJP of the window with respect to its rows, routing weights, and the expert
@@ -25,18 +25,18 @@ whatever a kernel leaves there never reaches the outputs or gradients.
 
 Environment knobs (read when the op is traced):
 
-- ``TT_EP_OVERFLOW_IMPL=while|fori`` (default ``while``): ``while`` runs
+- ``VERL_TPU_EP_OVERFLOW_IMPL=while|fori`` (default ``while``): ``while`` runs
   a ``lax.while_loop`` with a data-dependent trip count (zero iterations
   without overflow). ``fori`` is the static fallback in case the dynamic loop
   fails to compile: a ``lax.fori_loop`` over the worst-case number of windows,
   each skipped with ``lax.cond`` when it starts past the routed count.
-- ``TT_EP_OVERFLOW_MAX_WINDOWS`` (``fori`` only, default: worst case,
+- ``VERL_TPU_EP_OVERFLOW_MAX_WINDOWS`` (``fori`` only, default: worst case,
   which guarantees no drops): cap on the static window count. Routes past
   ``cap * (1 + max_windows)`` are then dropped.
-- ``TT_EP_OVERFLOW_TILES="tm,tk,tn"`` (default ``0,0,0`` = auto: the
+- ``VERL_TPU_EP_OVERFLOW_TILES="tm,tk,tn"`` (default ``0,0,0`` = auto: the
   largest of 512/256/128 that fits): megablox tile sizes. A tile that does
   not divide its dimensions falls back to auto.
-- ``TT_EP_OVERFLOW_DONATE=1`` (default ``0``): donate chunk 0's partial
+- ``VERL_TPU_EP_OVERFLOW_DONATE=1`` (default ``0``): donate chunk 0's partial
   combine to the forward op as the loop carry. jax_op registers donated
   tensors as plain (non-mutated) inputs, so donation is safe only when nothing
   else reads the partial; inside one compiled XLA program the carry copy is
@@ -391,24 +391,24 @@ _roe_overflow_bwd = pallas.jax_op(
 
 
 def overflow_env_config(num_slots: int, cap: int) -> dict:
-  """The ``TT_EP_OVERFLOW_*`` settings (see the module docstring)."""
-  impl = os.environ.get("TT_EP_OVERFLOW_IMPL", "while").strip().lower()
+  """The ``VERL_TPU_EP_OVERFLOW_*`` settings (see the module docstring)."""
+  impl = os.environ.get("VERL_TPU_EP_OVERFLOW_IMPL", "while").strip().lower()
   if impl not in ("while", "fori"):
     raise ValueError(
-        f"TT_EP_OVERFLOW_IMPL must be 'while' or 'fori', got {impl!r}"
+        f"VERL_TPU_EP_OVERFLOW_IMPL must be 'while' or 'fori', got {impl!r}"
     )
   worst_windows = max(-(-(num_slots - cap) // cap), 0) if cap > 0 else 0
-  max_windows = int(os.environ.get("TT_EP_OVERFLOW_MAX_WINDOWS", "0"))
+  max_windows = int(os.environ.get("VERL_TPU_EP_OVERFLOW_MAX_WINDOWS", "0"))
   if max_windows <= 0 or max_windows > worst_windows:
     max_windows = worst_windows
-  tiles_str = os.environ.get("TT_EP_OVERFLOW_TILES", "0,0,0")
+  tiles_str = os.environ.get("VERL_TPU_EP_OVERFLOW_TILES", "0,0,0")
   tiles = tuple(int(t) for t in tiles_str.split(","))
   if len(tiles) != 3 or any(t < 0 or (t and t % 128) for t in tiles):
     raise ValueError(
-        "TT_EP_OVERFLOW_TILES must be 3 comma-separated multiples of"
+        "VERL_TPU_EP_OVERFLOW_TILES must be 3 comma-separated multiples of"
         f" 128 (0 = auto), got {tiles_str!r}"
     )
-  donate = os.environ.get("TT_EP_OVERFLOW_DONATE", "0") == "1"
+  donate = os.environ.get("VERL_TPU_EP_OVERFLOW_DONATE", "0") == "1"
   return dict(
       fori=impl == "fori",
       max_windows=max_windows,

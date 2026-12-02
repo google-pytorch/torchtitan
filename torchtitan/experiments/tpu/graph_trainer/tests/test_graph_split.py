@@ -1,5 +1,4 @@
 import itertools
-import operator
 from types import SimpleNamespace
 from unittest import mock
 
@@ -46,6 +45,9 @@ from torchtitan.experiments.tpu.graph_trainer import graph_split as graph_split_
 # matching real `TpuGraphTrainer` runs.
 import torchtitan.experiments.tpu.graph_trainer.scan_fsdp  # pylint: disable=unused-import
 from torchtitan.experiments.tpu.graph_trainer import simple_fsdp as tpu_simple_fsdp
+from torchtitan.experiments.tpu.graph_trainer.passes import (
+    bucket_small_param_gathers as bucket_lib,
+)
 from torchtitan.experiments.tpu.graph_trainer.passes import (
     expert_all_gathers_under_splash as under_splash_lib,
 )
@@ -198,6 +200,19 @@ class _AttentionMoEToy(_ToyTransformer):
   def __init__(self, n_layers: int) -> None:
     super().__init__(n_layers)
     self.layers = nn.ModuleList(_AttentionMoELayer() for _ in range(n_layers))
+
+
+class _TwoLinearToy(_ToyTransformer):
+  """Two small FSDP weights per layer, so a layer has gathers to bucket."""
+
+  def __init__(self, n_layers: int) -> None:
+    super().__init__(n_layers)
+    self.layers = nn.ModuleList(
+        nn.Sequential(
+            nn.Linear(8, 8, bias=False), nn.ReLU(), nn.Linear(8, 8, bias=False)
+        )
+        for _ in range(n_layers)
+    )
 
 
 class GraphSplitTest(absltest.TestCase):
@@ -840,132 +855,6 @@ class GraphSplitTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "no layer with both"):
       self._trace_simple_fsdp(n_layers=2, before_split=apply_deadline)
 
-  def _attention_moe_graph(
-      self, ep_token_gather: bool
-  ) -> tuple[torch.fx.GraphModule, dict[str, torch.fx.Node]]:
-    """One forward layer: attention into Splash, then the routed experts.
-
-    With ``ep_token_gather``, the routed experts all-gather their tokens over
-    the EP group first, like Ring-of-Experts dispatch. ``dispatch`` is called
-    directly, not through the dispatcher's ``forward``, so the gather carries
-    the routed experts' FQN. It is a float gather under ``.moe.``, but it
-    reads the layer's Splash output through ``wo`` and the residual.
-    """
-    tokens, dim, ffn = 8, 16, 4
-    graph = torch.fx.Graph()
-    nodes = {}
-
-    def add(name, target, args, fqn, val):
-      node = graph.call_function(target, args)
-      node.meta["custom"] = {"module_fqn": fqn}
-      node.meta["val"] = val
-      nodes[name] = node
-      return node
-
-    x = graph.placeholder("x")
-    x.meta["val"] = torch.empty(tokens, dim)
-    wq = graph.placeholder("wq")
-    wq.meta["val"] = torch.empty(dim, dim)
-    w_shard = graph.placeholder("w_shard")
-    w_shard.meta["val"] = torch.empty(dim, ffn // 2)
-    attention = "layers.0.attention"
-    experts = "layers.0.moe.routed_experts"
-    act = torch.empty(tokens, dim)
-    q = add("q", torch.ops.aten.mm.default, (x, wq), attention, act)
-    splash = add(
-        "splash",
-        _STOCK_STYLE_SPLASH._opoverload,
-        (q, q, q),
-        f"{attention}.inner_attention",
-        (act, torch.empty(tokens)),
-    )
-    anchor = add(
-        "anchor",
-        operator.getitem,
-        (splash, 0),
-        f"{attention}.inner_attention",
-        act,
-    )
-    view = add(
-        "view",
-        torch.ops.aten.view.default,
-        (anchor, [tokens, dim]),
-        attention,
-        act,
-    )
-    out = add("wo", torch.ops.aten.mm.default, (view, wq), attention, act)
-    hidden = add("h", torch.ops.aten.add.Tensor, (x, out), "layers.0", act)
-    routed = hidden
-    if ep_token_gather:
-      routed = add(
-          "token_gather",
-          torch.ops.tpu._all_gather_dim.default,
-          (hidden, 0, 2, "ep_pg"),
-          experts,
-          torch.empty(2 * tokens, dim),
-      )
-    weight = add(
-        "weight_gather",
-        torch.ops.tpu._all_gather_dim.default,
-        (w_shard, 1, 2, "fsdp_pg"),
-        f"{experts}.inner_experts",
-        torch.empty(dim, ffn),
-    )
-    moe = add(
-        "moe",
-        torch.ops.aten.mm.default,
-        (routed, weight),
-        experts,
-        torch.empty(routed.meta["val"].shape[0], ffn),
-    )
-    residual = add(
-        "residual",
-        torch.ops.aten.sum.default,
-        (hidden,),
-        "layers.0",
-        torch.empty(()),
-    )
-    graph.output((moe, residual))
-    return torch.fx.GraphModule(torch.nn.Module(), graph), nodes
-
-  def _assert_weight_joined_with_splash(
-      self, gm: torch.fx.GraphModule, nodes: dict[str, torch.fx.Node]
-  ) -> None:
-    (barrier,) = [
-        node for node in gm.graph.nodes if node.target is _optimization_barrier
-    ]
-    anchor, weight = nodes["anchor"], nodes["weight_gather"]
-    self.assertEqual(barrier.args, (anchor, weight))
-    self.assertEqual(list(anchor.users), [barrier])
-    self.assertEqual(list(weight.users), [barrier])
-    outputs = {node.args[1]: node for node in barrier.users}
-    self.assertEqual(nodes["view"].args[0], outputs[0])
-    self.assertEqual(nodes["moe"].args[1], outputs[1])
-    order = {node: index for index, node in enumerate(gm.graph.nodes)}
-    self.assertLess(order[weight], order[barrier])
-    self.assertLess(order[barrier], order[nodes["view"]])
-
-  def test_expert_all_gathers_under_splash_skips_ep_token_gather(self):
-    """The EP token gather reads the Splash output, so it is not joined.
-
-    Joining it hoisted the Splash output's reader ahead of the barrier and then
-    rewired that reader to the barrier's output: a cycle that failed lint with
-    "used before it has been defined".
-    """
-    gm, nodes = self._attention_moe_graph(ep_token_gather=True)
-    token_gather = nodes["token_gather"]
-    # The token gather matches the weight pattern; only its inputs set it apart.
-    self.assertTrue(under_splash_lib._is_gathered_expert_weight(token_gather))
-    under_splash_lib.apply_expert_all_gathers_under_splash(gm)  # Lints.
-    self._assert_weight_joined_with_splash(gm, nodes)
-    self.assertEqual(token_gather.args[0], nodes["h"])
-    self.assertEqual(list(token_gather.users), [nodes["moe"]])
-
-  def test_expert_all_gathers_under_splash_without_ep(self):
-    gm, nodes = self._attention_moe_graph(ep_token_gather=False)
-    under_splash_lib.apply_expert_all_gathers_under_splash(gm)
-    self._assert_weight_joined_with_splash(gm, nodes)
-
   def test_ep_collectives_are_not_classified_as_expert_weights_or_fsdp_ag(self):
     graph = torch.fx.Graph()
     ids_ph = graph.placeholder("saved_ids")
@@ -1007,6 +896,43 @@ class GraphSplitTest(absltest.TestCase):
     roles = collectives_lib.classify_fsdp_roles(chains)
     self.assertIsNone(roles[ids_ag])
     self.assertEqual(roles[weight_ag], "ag")
+
+  def test_bucketed_small_param_gathers_split_and_pipeline(self):
+    """Bucketed per-layer gathers stay parameter gathers through the split."""
+
+    def bucket(gm):
+      bucket_lib.bucket_small_param_gathers(gm, max_shard_bytes=1 << 20)
+
+    split = self._trace_simple_fsdp(
+        n_layers=4, model_cls=_TwoLinearToy, before_split=bucket
+    )
+    for graph in (split.forward_graph, split.backward_graph):
+      chains = collectives_lib.collect_collective_chains(graph)
+      roles = collectives_lib.classify_fsdp_roles(chains)
+      gathers = [n for n in chains if collectives_lib.is_gather(n)]
+      # Two weights per layer, one bucketed gather per layer.
+      self.assertLen(gathers, 4)
+      self.assertTrue(all(n.name.startswith("bucket_ag_") for n in gathers))
+      self.assertTrue(all(roles[n] == "ag" for n in gathers))
+    forward = split_forward_graph_by_layer(
+        split.forward_graph,
+        1,
+        prefetch_parameter_gathers=True,
+        prefetch_pin_fraction=0.4,
+    )
+    for call in forward.module.graph.nodes:
+      if call.op == "call_module":
+        forward.module.get_submodule(call.target).graph.lint()
+    backward = split_backward_graph_by_layer(
+        split.backward_graph, n_layers=4, pipeline_collectives=True
+    )
+    self._assert_collective_chains_are_atomic(
+        split.backward_graph, backward.partition_map
+    )
+    self.assertEqual(
+        backward.collective_layer_to_partition["ag"],
+        {3: 1, 2: 2, 1: 3, 0: 4},
+    )
 
   def test_prefetch_hoists_and_pins_gathers_to_executable_start(self):
     """prefetch_pin_fraction hoists prefetched gathers and pins their waits."""

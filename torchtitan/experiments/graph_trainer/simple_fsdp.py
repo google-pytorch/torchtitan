@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import os
 import sys
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
@@ -34,6 +35,13 @@ from torchtitan.components.quantization._fsdp_tensor import (
 from torchtitan.protocols.module import Module
 
 _active_parametrization = True
+
+_REPLICATE_SMALL_PARAMS_BYTES_ENV = "TT_REPLICATE_SMALL_PARAMS_BYTES"
+
+
+def _replicate_small_params_bytes() -> int:
+    """Replicate (do not FSDP-shard) parameters of at most this many bytes."""
+    return int(os.environ.get(_REPLICATE_SMALL_PARAMS_BYTES_ENV, "0") or 0)
 
 
 @contextmanager
@@ -463,12 +471,21 @@ def data_parallel(
                 )
                 param_non_dp_mesh_types[p_name] = non_dp_mesh_types
                 # Check if the parameter is smaller than the device mesh dimension.
-                # If so, replicate it instead of sharding it.
+                # If so, replicate it instead of sharding it. With
+                # TT_REPLICATE_SMALL_PARAMS_BYTES=N, also replicate parameters
+                # of at most N bytes: their sharded all-gathers are
+                # latency-bound synchronous collectives on TPU, while a
+                # replicated parameter needs only a gradient all-reduce.
+                small_param = 0 < p.numel() * p.element_size() <= (
+                    _replicate_small_params_bytes()
+                )
                 actual_sharding = [
                     Shard(dim) if isinstance(pl, Shard) else pl for pl in param_sharding
                 ]
                 for i, placement in enumerate(actual_sharding):
-                    if isinstance(placement, Shard) and p.shape[placement.dim] < device_mesh.size(i):
+                    if isinstance(placement, Shard) and (
+                        small_param or p.shape[placement.dim] < device_mesh.size(i)
+                    ):
                         actual_sharding[i] = Replicate()
                 actual_sharding = tuple(actual_sharding)
 

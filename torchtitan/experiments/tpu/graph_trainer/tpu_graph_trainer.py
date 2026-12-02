@@ -221,6 +221,11 @@ class TpuGraphTrainer(GraphTrainer):
         # and total routes as one extra output, kept here for logging.
         self._ep_drop_stats_L2: torch.Tensor | None = None
         self._ep_drop_stats_enabled = self._configure_ep_drop_stats(config)
+        # ep_overflow_retry: micro-batches re-run with the dropless program,
+        # and each capped traced step's dropless twin, by id of the capped one.
+        self._ep_overflow_retry = self._configure_ep_overflow_retry(config)
+        self.ep_overflow_retries = 0
+        self._ep_dropless_steps: dict[int, tuple[Any, Any]] = {}
 
         self._wrap_goodput_badput()
 
@@ -304,6 +309,85 @@ class TpuGraphTrainer(GraphTrainer):
             )
             return False
         return configure_ep_drop_stats(self.model_parts, enabled=True)
+
+    def _configure_ep_overflow_retry(self, config: Config) -> bool:
+        """Whether micro-batches that drop EP routes are re-run dropless.
+
+        Requested by ``tpu_config.ep_overflow_retry`` or a capacity-bounded
+        dispatcher's ``ep_overflow_retry``. Raises when requested but the
+        retry cannot run, since the run would then silently drop routes.
+        """
+        from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
+            ep_capacity_bounded,
+            ep_overflow_retry_requested,
+        )
+
+        requested = bool(
+            getattr(config.tpu_config, "ep_overflow_retry", None)
+        ) or ep_overflow_retry_requested(self.model_parts)
+        if not requested:
+            return False
+        if not ep_capacity_bounded(self.model_parts):
+            logger.warning(
+                "[ep_capacity] ep_overflow_retry is on, but no MoE layer has a"
+                " capacity-bounded EP buffer (dropless): nothing to retry"
+            )
+            return False
+        reason = None
+        if not self._ep_drop_stats_enabled:
+            reason = (
+                "it reads the per-layer dropped-route counts, which are"
+                " unavailable (see the [ep_capacity] warning above)"
+            )
+        elif self._optimizer_in_graph:
+            reason = "the in-graph optimizer steps before the overflow is known"
+        elif self.parallel_dims.pp_enabled:
+            reason = "pipeline parallelism does not run the traced step"
+        elif config.compile.mode != "aot_fx_trace":
+            reason = (
+                f"it needs compile.mode='aot_fx_trace', got"
+                f" {config.compile.mode!r}"
+            )
+        if reason is not None:
+            raise ValueError(
+                f"[ep_capacity] ep_overflow_retry cannot run: {reason}"
+            )
+        logger.info(
+            "[ep_capacity] ep_overflow_retry: micro-batches that drop a route"
+            " on any rank re-run with a dropless program (compiled on first"
+            " overflow)"
+        )
+        return True
+
+    def _ep_global_dropped_routes(self) -> int:
+        """Routes the latest step dropped on every rank: one all-reduce and sync.
+
+        Sums over the same ranks as ``_maybe_log_ep_drop_stats`` (the loss
+        mesh, plus tp under EP), which with pp disabled is every rank, so all
+        ranks agree on whether to re-run and their collectives stay matched.
+        """
+        local_L2 = self._ep_drop_stats_L2
+        if local_L2 is None:
+            raise RuntimeError(
+                "ep_overflow_retry: the traced step returned no EP drop stats"
+            )
+        if isinstance(local_L2, DTensor):
+            local_L2 = local_L2.to_local()
+        with torch.no_grad():
+            # FP32: only "> 0" matters, and int32 could overflow the global sum.
+            local = local_L2.detach()[:, 0].to(torch.float32).sum().reshape(1)
+            loss_mesh = self.parallel_dims.get_optional_mesh("loss")
+            tp_mesh = (
+                self.parallel_dims.get_optional_mesh("tp")
+                if self.parallel_dims.ep_enabled
+                else None
+            )
+            total = dist_utils.dist_sum_tensor(
+                local,
+                loss_mesh,
+                extra_pg=tp_mesh.get_group() if tp_mesh is not None else None,
+            )
+            return int(total.cpu().item())
 
     def _pop_ep_drop_stat_outputs(self, outputs: Any) -> Any:
         """Unwraps ``_with_ep_drop_stat_outputs``'s ``(outputs, stats)`` pair.
@@ -534,9 +618,102 @@ class TpuGraphTrainer(GraphTrainer):
         params: list[torch.Tensor],
         extra_kwargs: dict[str, Any],
     ) -> torch.Tensor:
-        """Override of GraphTrainer._make_fx_forward_backward_step applying TPU pipeline graph passes."""
-        from torchtitan.experiments.graph_trainer.common_utils import (
+        """Override of GraphTrainer._make_fx_forward_backward_step applying TPU pipeline graph passes.
+
+        Runs the traced step and adds its gradients to ``param.grad``. With
+        ``ep_overflow_retry``, the gradients are added only when no rank
+        dropped an EP route; otherwise they are discarded and the micro-batch
+        re-runs with the dropless twin of the traced step
+        (``ep_dropless_context``), whose gradients, loss and metrics replace
+        the capped run's.
+        """
+        step_args = (
+            model,
+            inputs,
+            labels,
+            global_valid_tokens,
+            params,
+            extra_kwargs,
+        )
+        loss, uniq_params, uniq_grads = self._run_fx_forward_backward_step(
+            *step_args
+        )
+        if self._ep_overflow_retry:
+            dropped = self._ep_global_dropped_routes()
+            if dropped > 0:
+                del uniq_grads
+                loss, uniq_params, uniq_grads = self._rerun_ep_dropless(
+                    step_args, dropped
+                )
+        # Sum, not assign, so gradient accumulation keeps every microbatch.
+        # Each microbatch loss is divided by the whole step's token count, so
+        # the sum is the full-batch mean.
+        self._accumulate_graph_grads(uniq_params, uniq_grads)
+        return loss
+
+    def _rerun_ep_dropless(
+        self, step_args: tuple[Any, ...], dropped: int
+    ) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]:
+        """Re-runs one micro-batch with the dropless twin of the current traced step.
+
+        The twin is traced and compiled under ``ep_dropless_context`` on the
+        first overflow of each capped traced step (e.g. each plugin slot
+        length), then cached; the capped step is restored afterwards.
+        """
+        from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
+            ep_dropless_context,
+        )
+
+        self.ep_overflow_retries += 1
+        capped_step, capped_runner = self._traced_step, self._graph_runner
+        key = id(capped_step)
+        cached = self._ep_dropless_steps.get(key)
+        logger.warning(
+            f"[ep_capacity] step={self.step} micro-batch dropped {dropped}"
+            " routes; re-running it dropless (retry"
+            f" #{self.ep_overflow_retries}"
+            f"{', compiling the dropless step' if cached is None else ''})"
+        )
+        self._traced_step, self._graph_runner = (
+            (None, None) if cached is None else cached[1]
+        )
+        try:
+            with ep_dropless_context(self.model_parts):
+                result = self._run_fx_forward_backward_step(*step_args)
+            # Keep the capped step alive with its twin so its id stays unique.
+            self._ep_dropless_steps[key] = (
+                capped_step,
+                (self._traced_step, self._graph_runner),
+            )
+        finally:
+            self._traced_step, self._graph_runner = capped_step, capped_runner
+        return result
+
+    def _accumulate_graph_grads(
+        self, uniq_params: list[torch.Tensor], uniq_grads: list[torch.Tensor]
+    ) -> None:
+        from torchtitan.experiments.graph_trainer.common_utils import (  # pylint: disable=g-import-not-at-top
             accumulate_param_grads_,
+        )
+
+        if os.environ.get("TT_FOREACH_GRAD_ACCUM", "0") == "1":
+            _accumulate_param_grads_foreach_(
+                uniq_params, uniq_grads, accumulate_param_grads_
+            )
+        else:
+            accumulate_param_grads_(uniq_params, uniq_grads)
+
+    def _run_fx_forward_backward_step(
+        self,
+        model: nn.Module,
+        inputs: torch.Tensor,
+        labels: torch.Tensor,
+        global_valid_tokens: torch.Tensor,
+        params: list[torch.Tensor],
+        extra_kwargs: dict[str, Any],
+    ) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]:
+        """Traces (once) and runs the step; returns its loss and unique param grads."""
+        from torchtitan.experiments.graph_trainer.common_utils import (
             maybe_register_blockmask_pytree_node,
         )
         from torchtitan.experiments.graph_trainer.make_fx_tracer import (
@@ -617,18 +794,8 @@ class TpuGraphTrainer(GraphTrainer):
         if self._collect_moe_routing_metrics:
             set_moe_routing_metric_tensors([model], list(outputs.routing_metrics))
 
-        # Sum, not assign, so gradient accumulation keeps every microbatch.
-        # Each microbatch loss is divided by the whole step's token count, so
-        # the sum is the full-batch mean.
         uniq_params, uniq_grads = _unique_param_grads(params, outputs.grads)
-        if os.environ.get("TT_FOREACH_GRAD_ACCUM", "0") == "1":
-            _accumulate_param_grads_foreach_(
-                uniq_params, uniq_grads, accumulate_param_grads_
-            )
-        else:
-            accumulate_param_grads_(uniq_params, uniq_grads)
-
-        return outputs.loss
+        return outputs.loss, uniq_params, uniq_grads
 
     def _clip_grad_norm(self) -> torch.Tensor:
         if self._compiled_grad_norm is None:

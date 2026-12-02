@@ -56,6 +56,17 @@ class TPUConfig:
   # while loop that runs zero iterations without overflow, so nothing is
   # dropped (ring_of_experts only). None keeps the dispatcher's mode.
   ep_overflow_mode: Literal["drop", "chunked"] | None = None
+  # `ep_overflow_retry`: with "drop" and a capacity factor, TpuGraphTrainer
+  # re-runs any micro-batch that dropped a route on some rank with a second,
+  # lazily compiled dropless program and keeps only that run's gradients
+  # (MaxText's `retry_when_tokens_dropped`). Costs one scalar all-reduce and
+  # host sync per micro-batch; the dropless cost is paid only on overflow.
+  ep_overflow_retry: bool | None = None
+  # `ep_exclude_padding`: Qwen3.5 only. Passes `~padding_mask` from the batch
+  # as the MoE `token_mask`, so padding tokens route to no expert (zero weight,
+  # no expert-buffer slot) and never consume EP capacity. Callers that pass
+  # `token_mask` themselves (the verl plugin) do not need it.
+  ep_exclude_padding: bool | None = None
   ep_token_chunks: int | None = None
   ep_max_inflight_chunks: int | None = None
   # False sums each layer's cross-chunk expert dWeights in BF16 instead of FP32.

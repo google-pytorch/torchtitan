@@ -16,7 +16,7 @@ from torchtitan.distributed.parallel_dims import ParallelDims
 from torchtitan.distributed.spmd_types import annotate_input_spmd_types, set_current_spmd_mesh, spmd_local_context
 from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel
 from torchtitan.models.common.attention import AttentionMasksType, FlexInnerAttention, VarlenInnerAttention
-from torchtitan.models.common.decoder_sharding import CP, decoder_input_sharding, DP, SpmdType, TP
+from torchtitan.models.common.decoder_sharding import CP, decoder_input_sharding, DP, SpmdType, TP, token_id_placement
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 from torchtitan.models.qwen3_5.model import Qwen35Attention, Qwen35AttentionMaskDict, Qwen35Model, Qwen35TransformerBlock
 from torchtitan.models.qwen3_5.sharding import annotate_deltanet_cu_seqlens
@@ -165,10 +165,15 @@ class TpuQwen35Model(Qwen35Model):
 
   @dataclass(kw_only=True, slots=True)
   class Config(Qwen35Model.Config):
+    # Pass `~padding_mask` as the MoE `token_mask` (`TPUConfig.ep_exclude_padding`).
+    ep_exclude_padding: bool = False
 
     def update_from_config(self, *, config, **kwargs) -> None:
       Qwen35Model.Config.update_from_config(self, config=config, **kwargs)
       tpu_cfg = getattr(config, "tpu_config", None)
+      exclude_padding = getattr(tpu_cfg, "ep_exclude_padding", None)
+      if exclude_padding is not None:
+        self.ep_exclude_padding = bool(exclude_padding)
       use_expert_parallel(
           self,
           ep_degree=config.parallelism.expert_parallel_degree,
@@ -178,6 +183,7 @@ class TpuQwen35Model(Qwen35Model):
           ),
           ep_capacity_factor=getattr(tpu_cfg, "ep_capacity_factor", None),
           ep_overflow_mode=getattr(tpu_cfg, "ep_overflow_mode", None),
+          ep_overflow_retry=getattr(tpu_cfg, "ep_overflow_retry", None),
           num_token_chunks=getattr(tpu_cfg, "ep_token_chunks", None),
           max_inflight_chunks=getattr(tpu_cfg, "ep_max_inflight_chunks", None),
           accumulate_chunk_weight_grads_fp32=getattr(
@@ -263,14 +269,35 @@ class TpuQwen35Model(Qwen35Model):
       max_num_documents: int | None = None,
       max_context_length: int | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+    token_mask = None
+    padding_mask = input_dict.get("padding_mask")
+    if self.config.ep_exclude_padding and padding_mask is not None:
+      if parallel_dims.cp_enabled:
+        raise NotImplementedError(
+            "ep_exclude_padding does not shard the MoE token_mask under"
+            " context parallelism yet; pass token_mask with the batch instead."
+        )
+      # `padding_mask` is True on padding; the MoE `token_mask` on real tokens.
+      token_mask = torch.logical_not(padding_mask.to(torch.bool))
     if not parallel_dims.cp_enabled:
-      return super().preprocess_inputs(
+      inputs, labels, batch = super().preprocess_inputs(
           input_dict,
           parallel_dims=parallel_dims,
           parallelism=parallelism,
           max_num_documents=max_num_documents,
           max_context_length=max_context_length,
       )
+      if token_mask is not None:
+        # Same layout as the token ids. The router gives masked tokens zero
+        # weight and an id past the last expert, so they take no EP slot.
+        batch.update(
+            annotate_input_spmd_types(
+                parallel_dims,
+                {"token_mask": token_mask},
+                {"token_mask": token_id_placement()},
+            )
+        )
+      return inputs, labels, batch
     batch: dict[str, Any] = dict(input_dict)
     padding_mask = batch.pop("padding_mask", None)
     if batch.pop("mrope_positions", None) is not None:

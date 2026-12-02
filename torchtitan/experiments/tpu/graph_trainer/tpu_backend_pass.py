@@ -704,6 +704,15 @@ def construct_tpu_transform_passes(
                 ),
             )
         )
+
+    # Runs last, after remat has made the backward copies of the parameter
+    # gathers, so each copy is bucketed with its own layer and phase.
+    from torchtitan.experiments.tpu.graph_trainer.passes import (
+        bucket_small_param_gathers as bucket_lib,
+    )
+
+    if bucket_lib.env_max_shard_bytes() > 0:
+        passes.append(bucket_lib.bucket_small_param_gathers_pass)
     return passes
 
 

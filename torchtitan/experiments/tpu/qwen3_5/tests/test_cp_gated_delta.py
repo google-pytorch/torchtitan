@@ -990,9 +990,8 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     self.assertEqual(cfg.training.max_context_length, 65536)
     self.assertEqual(cfg.training.num_tokens_per_microbatch_per_dp_rank, 65536)
     self.assertEqual(cfg.parallelism.expert_parallel_degree, 4)
-    self.assertEqual(cfg.tpu_config.ep_token_chunks, 8)
-    # Dropless: no capacity cap, so no route is dropped.
-    self.assertIsNone(cfg.tpu_config.ep_capacity_factor)
+    self.assertEqual(cfg.tpu_config.ep_token_chunks, 2)
+    self.assertEqual(cfg.tpu_config.ep_capacity_factor, 1.5)
     self.assertFalse(cfg.tpu_config.ep_chunk_dw_fp32)
     splash = cfg.splash_attention_kernel
     self.assertTrue(splash.use_tokamax_splash_attention_kernel)

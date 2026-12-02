@@ -1,3 +1,9 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 """The bucketing pass on a real scan backward body.
 
 The body all-gathers four weight shards with ``gather_slice``, so its backward
@@ -20,6 +26,7 @@ from torchtitan.experiments.graph_trainer.make_fx_tracer import (
 )
 from torchtitan.experiments.tpu.graph_trainer.passes.bucket_reduce_scatters import (
     apply_scan_reduce_scatter_bucketing_pass,
+    bucket_reduce_scatters,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     ScanFSDPSpec,
@@ -167,6 +174,24 @@ class BucketReduceScattersTest(parameterized.TestCase):
         self.assertIn(rs, _reduce_scatters(body_gm))
         self.assertLen(_reduce_scatters(body_gm), 3)
 
+    def test_an_input_that_reads_another_result_is_skipped(self):
+        # rs2 reduces rs1's result: one bucket would read rs1 before it exists.
+        g = torch.fx.Graph()
+        x = g.placeholder("x")
+        x.meta["val"] = torch.empty(4, 8)
+        rs1 = g.call_function(_RS, (x, "sum", 2, "0"))
+        rs1.meta["val"] = torch.empty(2, 8)
+        w1 = g.call_function(torch.ops._c10d_functional.wait_tensor.default, (rs1,))
+        w1.meta["val"] = rs1.meta["val"]
+        rs2 = g.call_function(_RS, (w1, "sum", 2, "0"))
+        rs2.meta["val"] = torch.empty(1, 8)
+        w2 = g.call_function(torch.ops._c10d_functional.wait_tensor.default, (rs2,))
+        w2.meta["val"] = rs2.meta["val"]
+        g.output((w2,))
+        (done,) = bucket_reduce_scatters(g, max_input_bytes=1 << 30).values()
+        self.assertTrue(done.startswith("skipped"), done)
+        self.assertLen(g.find_nodes(op="call_function", target=_RS), 2)
+
     def test_without_layer_labels_one_bucket_per_body(self):
         traced, _, body_gm = _trace(torch.float32)
         for rs in _reduce_scatters(body_gm):
@@ -179,7 +204,9 @@ class BucketReduceScattersValuesTest(parameterized.TestCase):
 
     # At dim 128, layer 0's bucket is exactly two [8, 1024] blocks: no pad.
     @parameterized.parameters(64, 128)
-    def test_float64_gradients_are_bit_equal(self, dim):
+    def test_float64_gradients_are_unchanged(self, dim):
+        # Two ranks: this proves the concat / pad / split slicing, not that a
+        # larger group adds in the same order.
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]

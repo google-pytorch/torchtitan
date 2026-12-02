@@ -35,7 +35,10 @@ import torch
 from torch._guards import detect_fake_mode
 from torch import fx
 
-from torchtitan.experiments.graph_trainer.common_utils import _get_layer_id
+from torchtitan.experiments.graph_trainer.common_utils import (
+    _get_layer_id,
+    _is_backward_node,
+)
 from torchtitan.tools.logging import logger
 
 
@@ -76,7 +79,7 @@ def _bucket(graph: fx.Graph, items: list[tuple[fx.Node, fx.Node]]) -> str:
     waits = {w for _, w in items}
     readers = _closure(waits, lambda n: n.users) - waits
     early = [n for n in graph.nodes if n in readers and pos[n] < pos[anchor]]
-    if early and set(early) & _closure(inputs, lambda n: n.all_input_nodes):
+    if _closure(inputs, lambda n: n.all_input_nodes) & (waits | set(early)):
         return "skipped: an input reads another reduce-scatter's result"
 
     # The custom meta carries the layer and the scan annotations.
@@ -196,12 +199,29 @@ def bucket_reduce_scatters(graph: fx.Graph, max_input_bytes: int) -> dict:
 def apply_scan_reduce_scatter_bucketing_pass(
     gm: fx.GraphModule, example_inputs=None, *, max_input_bytes: int
 ) -> fx.GraphModule:
-    """Run ``bucket_reduce_scatters`` on every scan body of ``gm``."""
+    """Run ``bucket_reduce_scatters`` on every backward scan body of ``gm``."""
+    bucketed = 0
     for scan in gm.graph.find_nodes(op="call_function", target=_SCAN):
+        if not _is_backward_node(scan):
+            continue
         body = getattr(gm, scan.args[0].target)
+        if body.graph.find_nodes(op="call_function", target=_SCAN):
+            logger.warning(
+                f"[bucket_reduce_scatters] {scan.name}: scans inside the body "
+                "are not bucketed"
+            )
         done = bucket_reduce_scatters(body.graph, max_input_bytes)
-        if done:
+        skipped = {k: v for k, v in done.items() if v.startswith("skipped")}
+        if skipped:
+            logger.warning(f"[bucket_reduce_scatters] {scan.name}: {skipped}")
+        if len(done) > len(skipped):
             body.graph.lint()
             body.recompile()
+        bucketed += len(done) - len(skipped)
         logger.info(f"[bucket_reduce_scatters] {scan.name}: {done}")
+    if not bucketed:
+        logger.warning(
+            "[bucket_reduce_scatters] no backward scan body had two gradient "
+            f"reduce-scatters of at most {max_input_bytes} bytes to bucket"
+        )
     return gm

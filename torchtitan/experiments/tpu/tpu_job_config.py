@@ -62,6 +62,11 @@ class TPUConfig:
   ep_chunk_dw_fp32: bool | None = None
   # False switches paired W1+W3 Pallas grouped matmuls to unpaired under EP.
   ep_paired_grouped_mm: bool | None = None
+  # True runs the Ring-of-Experts token all-gather and combine reduce-scatter
+  # on the TensorCore kernels' 3D `[T, D // 128, 128]` token view, so XLA
+  # relayouts only rank-local tokens instead of the all-gathered buffer.
+  # None keeps the dispatcher's setting (default: the 2D view).
+  ep_roe_3d_tokens: bool | None = None
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

@@ -1221,8 +1221,15 @@ def _roe_gather_fwd(
     gather_block_size: int,
     zero_pad_tail: bool,
 ) -> jax.Array:
-  g_tokens, d_dim = x_all_GD.shape
-  x3d = x_all_GD.reshape(g_tokens, d_dim // 128, 128)
+  # ``x_all_GD`` is either ``[G, D]`` or already in the kernels' 3D
+  # ``[G, D // 128, 128]`` layout (the EP all-gather moved the 3D view).
+  if x_all_GD.ndim == 3:
+    g_tokens, dim0, dim1 = x_all_GD.shape
+    d_dim = dim0 * dim1
+    x3d = x_all_GD
+  else:
+    g_tokens, d_dim = x_all_GD.shape
+    x3d = x_all_GD.reshape(g_tokens, d_dim // 128, 128)
   itemsize = jnp.dtype(x_all_GD.dtype).itemsize
   if roe_gather_out_2d(cap, itemsize, zero_pad_tail):
     eff_block = min(
@@ -1269,6 +1276,7 @@ def _roe_gather_bwd(
     num_out_tokens: int,
     top_k: int,
     reduce_block_size: int,
+    out_3d: bool,
 ) -> jax.Array:
   _, d_dim = grad_routed_RD.shape
   meta = RaggedGatherReduceMetadata(
@@ -1286,6 +1294,8 @@ def _roe_gather_bwd(
       top_k=top_k,
       weights=None,
   )
+  if out_3d:
+    return out3d
   return out3d.reshape(num_out_tokens, d_dim)
 
 
@@ -1304,6 +1314,7 @@ def _roe_unsort_fwd(
     gather_block_size: int,
     reduce_block_size: int,
     zero_pad_tail: bool,
+    out_3d: bool,
 ) -> jax.Array:
   del gather_block_size, zero_pad_tail
   cap, d_dim = routed_output_RD.shape
@@ -1333,6 +1344,8 @@ def _roe_unsort_fwd(
       top_k=top_k,
       weights=weights_compacted_S,
   )
+  if out_3d:
+    return out3d
   return out3d.reshape(num_out_tokens, d_dim)
 
 
@@ -1347,13 +1360,18 @@ def _roe_unsort_bwd(
     gather_block_size: int,
     zero_pad_tail: bool,
 ) -> tuple[jax.Array, jax.Array]:
-  g_tokens, d_dim = grad_partial_GD.shape
-  cap = routed_output_RD.shape[0]
+  cap, d_dim = routed_output_RD.shape
   m = scores_flat_M.shape[0]
   start = start_count_2[0]
   count = start_count_2[1]
 
-  grad_partial_3d = grad_partial_GD.reshape(g_tokens, d_dim // 128, 128)
+  # ``grad_partial_GD`` is ``[G, D]`` or, with the 3D token layout,
+  # ``[G, D // 128, 128]`` already.
+  if grad_partial_GD.ndim == 3:
+    grad_partial_3d = grad_partial_GD
+  else:
+    g_tokens = grad_partial_GD.shape[0]
+    grad_partial_3d = grad_partial_GD.reshape(g_tokens, d_dim // 128, 128)
   itemsize = jnp.dtype(grad_partial_GD.dtype).itemsize
   if roe_gather_out_2d(cap, itemsize, zero_pad_tail):
     eff_block = min(
@@ -1432,6 +1450,7 @@ def _roe_unsort_setup_context(ctx, inputs, output):
       gather_block_size,
       _reduce_block_size,
       zero_pad_tail,
+      _out_3d,
   ) = inputs
   ctx.save_for_backward(
       routed_output_RD,
@@ -1462,7 +1481,7 @@ def _roe_unsort_backward(ctx, grad_partial_GD):
       ctx.gather_block_size,
       ctx.zero_pad_tail,
   )
-  return (grad_routed_RD, grad_scores_flat_M) + (None,) * 11
+  return (grad_routed_RD, grad_scores_flat_M) + (None,) * 12
 
 
 _roe_unsort_fwd.register_autograd(
@@ -1577,7 +1596,11 @@ def roe_compute_routing(
 
 
 class _RoESortGather(torch.autograd.Function):
-  """Gathers ``x_all_GD`` into ``[cap, D]`` with TC gather-reduce backward."""
+  """Gathers ``x_all_GD`` into ``[cap, D]`` with TC gather-reduce backward.
+
+  ``x_all_GD`` is ``[G, D]`` or ``[G, D // 128, 128]`` (the 3D token layout);
+  its gradient has the same shape.
+  """
 
   @staticmethod
   def forward(
@@ -1599,6 +1622,7 @@ class _RoESortGather(torch.autograd.Function):
     ctx.num_out_tokens = x_all_GD.shape[0]
     ctx.top_k = top_k
     ctx.reduce_block_size = reduce_block_size
+    ctx.out_3d = x_all_GD.dim() == 3
     return _roe_gather_fwd(
         x_all_GD.contiguous(),
         token_ids_sorted_M,
@@ -1621,6 +1645,7 @@ class _RoESortGather(torch.autograd.Function):
         ctx.num_out_tokens,
         ctx.top_k,
         ctx.reduce_block_size,
+        ctx.out_3d,
     )
     return (grad_x_all_GD,) + (None,) * 10
 
@@ -1639,7 +1664,10 @@ def roe_sort_gather(
     reduce_block_size: int = 896,
     zero_pad_tail: bool = False,
 ) -> torch.Tensor:
-  """Gathers ``x_all_GD`` into ``[cap, D]`` for this rank's local experts."""
+  """Gathers ``x_all_GD`` into ``[cap, D]`` for this rank's local experts.
+
+  ``x_all_GD`` may be ``[G, D]`` or already ``[G, D // 128, 128]``.
+  """
   return _RoESortGather.apply(
       x_all_GD,
       token_ids_sorted_M,
@@ -1670,8 +1698,12 @@ def roe_unsort_combine(
     gather_block_size: int = 1024,
     reduce_block_size: int = 896,
     zero_pad_tail: bool = False,
+    out_3d: bool = False,
 ) -> torch.Tensor:
-  """Weighted FP32 gather-reduce of ``routed_output_RD`` back to ``[G, D]``."""
+  """Weighted FP32 gather-reduce of ``routed_output_RD`` back to ``[G, D]``.
+
+  With ``out_3d`` the result stays in the ``[G, D // 128, 128]`` layout.
+  """
   return _roe_unsort_fwd(
       routed_output_RD.contiguous(),
       scores_flat_M.contiguous(),
@@ -1686,6 +1718,7 @@ def roe_unsort_combine(
       gather_block_size,
       reduce_block_size,
       zero_pad_tail,
+      out_3d,
   )
 
 
@@ -1710,6 +1743,7 @@ class _RoEUnsortReduce(torch.autograd.Function):
       top_k: int,
       gather_block_size: int,
       reduce_block_size: int,
+      out_3d: bool,
   ) -> torch.Tensor:
     ctx.save_for_backward(token_ids_sorted_M, start_count_2)
     ctx.cap = routed_output_RD.shape[0]
@@ -1724,6 +1758,7 @@ class _RoEUnsortReduce(torch.autograd.Function):
         num_out_tokens,
         top_k,
         reduce_block_size,
+        out_3d,
     )
 
   @staticmethod
@@ -1737,7 +1772,7 @@ class _RoEUnsortReduce(torch.autograd.Function):
         ctx.gather_block_size,
         False,
     )
-    return (grad_routed_RD,) + (None,) * 9
+    return (grad_routed_RD,) + (None,) * 10
 
 
 def roe_unsort_reduce(
@@ -1752,8 +1787,12 @@ def roe_unsort_reduce(
     top_k: int,
     gather_block_size: int = 1024,
     reduce_block_size: int = 896,
+    out_3d: bool = False,
 ) -> torch.Tensor:
-  """Unweighted FP32 gather-reduce of ``routed_output_RD`` back to ``[G, D]``."""
+  """Unweighted FP32 gather-reduce of ``routed_output_RD`` back to ``[G, D]``.
+
+  With ``out_3d`` the result stays in the ``[G, D // 128, 128]`` layout.
+  """
   return _RoEUnsortReduce.apply(
       routed_output_RD,
       token_ids_sorted_M,
@@ -1765,6 +1804,7 @@ def roe_unsort_reduce(
       top_k,
       gather_block_size,
       reduce_block_size,
+      out_3d,
   )
 
 

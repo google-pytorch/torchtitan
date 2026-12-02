@@ -133,6 +133,29 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
     )
     self.assertFalse(np.array_equal(np.asarray(old_order), expected))
 
+    # Also test a case that stays on the 32-bit packed sort path with padding
+    # (E = 512 -> key_bits = 10, M = 4096 -> pos_bits = 12, total 22 <= 32).
+    packed_e = 512
+    packed_m = 4096
+    self.assertLessEqual(
+        packed_e.bit_length() + (packed_m - 1).bit_length(), 32
+    )
+    packed_ids = rng.integers(0, packed_e, size=packed_m).astype(np.int32)
+    packed_ids[rng.random(packed_m) < 0.25] = packed_e + 1
+    packed_sorted, packed_order = ragged_gather_tc._sort_slots_by_expert(
+        jnp.asarray(packed_ids), packed_e
+    )
+    packed_key = np.minimum(packed_ids, packed_e)
+    packed_expected = np.argsort(packed_key, kind="stable")
+    np.testing.assert_array_equal(np.asarray(packed_order), packed_expected)
+    np.testing.assert_array_equal(
+        np.asarray(packed_sorted), packed_key[packed_expected]
+    )
+    packed_real = int((packed_ids < packed_e).sum())
+    self.assertTrue(
+        bool((np.asarray(packed_sorted)[packed_real:] == packed_e).all())
+    )
+
   def test_sort_slots_by_expert_matches_old_sort_for_real_ids(self):
     rng = np.random.default_rng(1)
     for num_experts, m in ((8, 64), (512, 4096), (1 << 20, 4096)):

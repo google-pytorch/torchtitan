@@ -169,6 +169,19 @@ class LayerRollTest(absltest.TestCase):
     def test_period_rolls_repeating_groups_of_layers(self):
         self._check_roll((2 * DIM, 4 * DIM) * 2, period=2, units=2)
 
+    def test_tpu_path_marks_only_the_backward_loop(self):
+        # cpu=False is the torch_tpu form: the bw body runs in reverse by
+        # annotation. The passes after the roll find the bw loop by the flag.
+        model = _model((2 * DIM,) * 3)
+        sl.scan_layers(model.layers)
+        gm, example_inputs, _ = _trace(model, torch.randn(2, 4, DIM, dtype=torch.float64))
+        rolled = layer_roll.roll(gm, example_inputs, sl.tag_regions(gm), cpu=False)
+        scans = rolled.graph.find_nodes(op="call_function", target=torch.ops.higher_order.scan)
+        self.assertEqual([bool(n.meta.get("autograd_backward")) for n in scans], [False, True])
+        reversed_body = [any((b.meta.get("custom") or {}).get(layer_roll.SCAN_REVERSE_ANNOTATION)
+                             for b in getattr(rolled, n.args[0].target).graph.nodes) for n in scans]
+        self.assertEqual(reversed_body, [False, True])
+
     def test_layers_that_cannot_roll_train_unrolled(self):
         model = _model()
         sl.scan_layers(model.layers)

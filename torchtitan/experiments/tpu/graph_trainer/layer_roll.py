@@ -542,6 +542,7 @@ def _rolled_fn(gm, groups, meta, *, index_saved, cpu, stats):
                                         assume_static_by_default=True):
             # The bw loop runs in reverse on torch_tpu (by annotation); on CPU
             # scan's reverse= flips it instead.
+            stats["scan_is_backward"].append(backward)  # in creation order = graph order
             carry, ys = scan(combine, init, xs, reverse=backward and cpu)
 
         for t, (q, perm) in enumerate(zip(group.ys_pos, ys_perm)):
@@ -737,7 +738,7 @@ def roll(
         _plan(gm, regions, "fw", units, meta, buffer_keys, reverse=not cpu, other_group=bw_nodes),
         _plan(gm, regions, "bw", units, meta, buffer_keys, reverse=not cpu),
     ]
-    stats = {"reused": 0, "stacked": 0}
+    stats = {"reused": 0, "stacked": 0, "scan_is_backward": []}
     fn = _rolled_fn(gm, groups, meta, index_saved=index_saved, cpu=cpu, stats=stats)
     fake_mode = detect_fake_mode(example_inputs)
     with fake_mode, tracing(TracingContext(fake_mode)), preserve_node_meta(), \
@@ -761,13 +762,16 @@ def roll(
             n.args = (*n.args[:3], tuple(keep), *n.args[4:])
     rolled.recompile()
     meta.restore(rolled)
-    for n in rolled.graph.find_nodes(op="call_function", target=_SCAN):
-        body_nodes = list(getattr(rolled, n.args[0].target).graph.nodes)
-        if any(b.meta.get("autograd_backward") for b in body_nodes):
-            n.meta["autograd_backward"] = True  # the scan offload finds the bw loop by it
-            if not cpu and not any((b.meta.get("custom") or {}).get(SCAN_REVERSE_ANNOTATION)
-                                   for b in body_nodes):
-                raise RuntimeError(f"bw scan {n.name} lost the reverse annotation")
+    scans = rolled.graph.find_nodes(op="call_function", target=_SCAN)
+    assert len(scans) == len(stats["scan_is_backward"]), (len(scans), stats["scan_is_backward"])
+    for n, backward in zip(scans, stats["scan_is_backward"]):
+        if not backward:
+            continue
+        n.meta["autograd_backward"] = True  # the scan offload finds the bw loop by it
+        body_nodes = getattr(rolled, n.args[0].target).graph.nodes
+        if not cpu and not any((b.meta.get("custom") or {}).get(SCAN_REVERSE_ANNOTATION)
+                               for b in body_nodes):
+            raise RuntimeError(f"bw scan {n.name} lost the reverse annotation")
     rolled.meta.update(gm.meta)
     rolled.meta["layer_roll"] = {"rolled": len(units), "units": num_units}
     logger.info(

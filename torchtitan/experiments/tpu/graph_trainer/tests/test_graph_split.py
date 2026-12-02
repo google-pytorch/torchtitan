@@ -1522,6 +1522,20 @@ class GraphSplitTest(absltest.TestCase):
           self.assertEqual(pm[ag], lp - 1, msg=f"{ag.name} in layer {layer}")
         for rs in fsdp_rss[layer]:
           self.assertEqual(pm[rs], lp + 1, msg=f"{rs.name} in layer {layer}")
+      else:
+        # With lpe=2 and n_layers=4, layers (3, 2) and (1, 0) share executables:
+        # the first layer in each pair prefetches AGs into lp - 1 and the last
+        # layer drains RSs into lp + 1.
+        expected_ag = lp - 1 if layer in (3, 1) else lp
+        expected_rs = lp + 1 if layer in (2, 0) else lp
+        for ag in fsdp_ags[layer]:
+          self.assertEqual(
+              pm[ag], expected_ag, msg=f"{ag.name} in layer {layer}"
+          )
+        for rs in fsdp_rss[layer]:
+          self.assertEqual(
+              pm[rs], expected_rs, msg=f"{rs.name} in layer {layer}"
+          )
       # Every EP dispatcher collective stays in its layer's compute partition.
       for ep_node in ep_nodes[layer]:
         self.assertEqual(

@@ -1,7 +1,9 @@
 jax==0.12.0.1
 jaxlib==0.12.0.1
 libtpu==0.0.51
-tokamax==0.0.17
+# Pin openxla/tokamax commit with `tokamax.ops.gated_delta_net` until >=0.0.19
+# is released on PyPI.
+tokamax @ git+https://github.com/openxla/tokamax.git@466a45816992c4a4872cebcb0d0c601c1bddaba9
 torchao==0.17.0
 portpicker
 absl-py

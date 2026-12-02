@@ -887,6 +887,70 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
       # <= 1.0e-4).
       self.assertLess(abs(tok - ref), 2e-3 * ref)
 
+  def test_fused_gdn_config_and_fallback(self):
+    with self.assertRaisesRegex(ValueError, "gdn_chunk_size"):
+      tokamax_gated_delta.TokamaxGatedDeltaKernel.Config(
+          use_fused_gdn=True, gdn_chunk_size=48
+      ).build()
+
+    cfg = tokamax_gated_delta.tokamax_gated_delta_kernel(
+        gated_delta.TpuGatedDeltaKernel.Config(),
+        use_fused_gdn=True,
+        gdn_chunk_size=128,
+    )
+    self.assertTrue(cfg.use_fused_gdn)
+    self.assertEqual(cfg.gdn_chunk_size, 128)
+    kernel = cfg.build()
+    # On CPU, conv_and_recurrence returns None so TpuInnerGatedDeltaNet runs
+    # the standard reference path.
+    q = torch.randn(1, 16, 8)
+    k = torch.randn(1, 16, 8)
+    v = torch.randn(1, 16, 16)
+    a = torch.randn(1, 16, 2)
+    b = torch.randn(1, 16, 2)
+    wq = torch.randn(8, 1, 4)
+    wk = torch.randn(8, 1, 4)
+    wv = torch.randn(16, 1, 4)
+    a_log = torch.zeros(2)
+    dt_bias = torch.zeros(2)
+    self.assertIsNone(
+        kernel.conv_and_recurrence(
+            q, k, v, a, b, wq, wk, wv, a_log, dt_bias,
+            key_head_dim=8, value_head_dim=8,
+        )
+    )
+
+  def test_fuse_input_projections_matches_unfused(self):
+    torch.manual_seed(0)
+    model_cfg = qwen3_5_tpu.model_registry("debugmodel", seq_len=16).model
+    base_cfg = copy.deepcopy(
+        next(l.delta_net for l in model_cfg.layers if l.delta_net is not None)
+    )
+    base_cfg.fuse_input_projections = False
+    fused_cfg = copy.deepcopy(base_cfg)
+    fused_cfg.fuse_input_projections = True
+    ref = base_cfg.build()
+    ref.init_states(buffer_device=torch.device("cpu"))
+    fused = fused_cfg.build()
+    fused.load_state_dict(ref.state_dict())
+
+    dim = ref.in_proj_q.in_features
+    x_ref = torch.randn(16, dim, requires_grad=True)
+    x_fused = x_ref.detach().clone().requires_grad_(True)
+    with set_unflatten_seq_len(8):
+      out_ref = ref(x_ref)
+      out_fused = fused(x_fused)
+    torch.testing.assert_close(out_fused, out_ref, rtol=1e-5, atol=1e-5)
+    grad = torch.randn_like(out_ref)
+    out_ref.backward(grad)
+    out_fused.backward(grad)
+    torch.testing.assert_close(x_fused.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+    for (n1, p1), (n2, p2) in zip(
+        ref.named_parameters(), fused.named_parameters()
+    ):
+      self.assertEqual(n1, n2)
+      torch.testing.assert_close(p2.grad, p1.grad, rtol=1e-5, atol=1e-5)
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -23,9 +23,11 @@ axis as one stream. This module provides the TPU replacements:
    pretraining runs over each ``[B, S]`` row as one stream.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 import torch
+from torch import nn
 import torch.nn.functional as F
 
 from torchtitan.config.configurable import Configurable
@@ -529,6 +531,48 @@ class TpuInnerGatedDeltaNet(InnerGatedDeltaNet):
     """
     del cu_seqlens  # Rows come from set_unflatten_seq_len instead.
     num_tokens = query_TC.shape[0]
+    conv_and_recurrence = getattr(self.kernel, "conv_and_recurrence", None)
+    if callable(conv_and_recurrence) and getattr(
+        self.kernel, "use_fused_gdn", False
+    ):
+      query_BSC, key_BSC, value_BSC, a_BSH, b_BSH = (
+          unflatten_shim.unflatten_tensor(x, expected_flat_ndim=2)
+          for x in (query_TC, key_TC, value_TC, a_TH, b_TH)
+      )
+      if query_BSC.ndim == 2:
+        query_BSC, key_BSC, value_BSC, a_BSH, b_BSH = (
+            x.unsqueeze(0)
+            for x in (query_BSC, key_BSC, value_BSC, a_BSH, b_BSH)
+        )
+      raw_seg_BS = None
+      if positions is not None:
+        if positions.numel() != num_tokens:
+          raise ValueError(
+              "TpuInnerGatedDeltaNet needs one position per token, got"
+              f" positions of shape {tuple(positions.shape)} for"
+              f" {num_tokens} tokens."
+          )
+        raw_seg_BS = segment_ids_from_positions(positions.reshape(-1)).reshape(
+            query_BSC.shape[:2]
+        )
+      fused_out = conv_and_recurrence(
+          query_BSC,
+          key_BSC,
+          value_BSC,
+          a_BSH,
+          b_BSH,
+          conv_q_weight_C1W,
+          conv_k_weight_C1W,
+          conv_v_weight_C1W,
+          A_log_H,
+          dt_bias_H,
+          raw_seg_BS,
+          key_head_dim=key_head_dim,
+          value_head_dim=value_head_dim,
+      )
+      if fused_out is not None:
+        return fused_out.reshape(num_tokens, *fused_out.shape[2:])
+
     g_TH = -torch.exp(A_log_H.float()) * F.softplus(a_TH.float() + dt_bias_H)
     beta_TH = torch.sigmoid(b_TH)
     # TT-UNFLATTEN-SHIM: unflatten [T, ...] to [B, S, ...] once for conv + recurrence.
@@ -675,9 +719,57 @@ class TpuGatedDeltaNet(GatedDeltaNet):
     def reset_at_documents(self, value: bool) -> None:
       self.document_resets = replace(self.document_resets, enabled=value)
 
+    fuse_input_projections: bool = False
+
   def __init__(self, config: Config):
     super().__init__(config)
     self.reset_at_documents = config.document_resets.enabled
+    self.fuse_input_projections = config.fuse_input_projections
+
+  def _projections(self) -> tuple[nn.Linear, ...]:
+    return (
+        self.in_proj_q,
+        self.in_proj_k,
+        self.in_proj_v,
+        self.in_proj_z,
+        self.in_proj_a,
+        self.in_proj_b,
+    )
+
+  def input_projections(
+      self,
+      x_TD: torch.Tensor,
+      select: Callable[[torch.Tensor], torch.Tensor] | None = None,
+  ) -> tuple[torch.Tensor, ...]:
+    """Returns ``(query, key, value, gate, a, b)`` input projections."""
+    projections = self._projections()
+    if select is None and not self.fuse_input_projections:
+      return tuple(proj(x_TD) for proj in projections)
+    for proj in projections:
+      if not torch.compiler.is_compiling() and (
+          not isinstance(proj, nn.Linear)
+          or type(proj).forward is not nn.Linear.forward
+      ):
+        raise ValueError(
+            "Fused or head-sliced GatedDeltaNet input projections read the"
+            " projection weights directly, so they need plain nn.Linear"
+            f" projections; got {type(proj).__qualname__}."
+        )
+    select = select if select is not None else (lambda w: w)
+    weights = [select(proj.weight) for proj in projections]
+    biases = [
+        select(proj.bias) if proj.bias is not None else None
+        for proj in projections
+    ]
+    if not self.fuse_input_projections:
+      return tuple(F.linear(x_TD, w, b) for w, b in zip(weights, biases))
+    if any(b is not None for b in biases):
+      raise ValueError(
+          "fuse_input_projections requires bias-free GatedDeltaNet input"
+          " projections."
+      )
+    fused = F.linear(x_TD, torch.cat(weights, dim=0))
+    return tuple(torch.split(fused, [w.shape[0] for w in weights], dim=-1))
 
   def forward(
       self,
@@ -712,12 +804,9 @@ class TpuGatedDeltaNet(GatedDeltaNet):
           device=x_TD.device,
       )
 
-    query_TC = self.in_proj_q(x_TD)
-    key_TC = self.in_proj_k(x_TD)
-    value_TC = self.in_proj_v(x_TD)
-    gate_TC = self.in_proj_z(x_TD)
-    a_TH = self.in_proj_a(x_TD)
-    b_TH = self.in_proj_b(x_TD)
+    query_TC, key_TC, value_TC, gate_TC, a_TH, b_TH = self.input_projections(
+        x_TD
+    )
     position_kwargs = {}
     if self.reset_at_documents:
       position_kwargs["positions"] = positions

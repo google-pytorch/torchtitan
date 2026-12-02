@@ -81,7 +81,7 @@ python3.14 -m venv venv; source venv/bin/activate
 
 #### Option A: TorchTPU release with PyTorch 2.15 (recommended)
 
-Scan layers (`--compile.use-scan-layers`) run on PyTorch 2.15, but recompute the whole layer in the backward pass. Saving selected activations in the scan body (`--compile.save_regions`) needs PyTorch 2.16 or the nightly (Option B).
+Selective activation checkpointing (SAC) for scan layers (`--compile.use-scan-layers` with `--compile.save_regions`) works on PyTorch 2.16 and the nightly (Option B). Earlier versions recompute the whole layer in the backward pass.
 
 1. Clone the torchtitan repository:
 

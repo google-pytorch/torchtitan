@@ -107,8 +107,13 @@ def _bucket(graph: fx.Graph, items: list[tuple[fx.Node, fx.Node]]) -> str:
             if pad:
                 flat = flat.new_empty(group_size, flat.shape[1] + pad)
                 x = emit(torch.ops.aten.constant_pad_nd.default, (x, [0, pad]), flat)
+            # [group, rows_i, 1024], so the concat below is along rows and
+            # the bucket never changes layout (a reshape of the whole
+            # [group, K] bucket made XLA copy it, +668 ms/step at 397B).
+            flat = flat.reshape(group_size, -1, _ROW)
+            x = emit(torch.ops.aten.reshape.default, (x, list(flat.shape)), flat)
             flats.append(x)
-        widths = [f.meta["val"].shape[1] for f in flats]
+        widths = [f.meta["val"].shape[1] * _ROW for f in flats]
         k = sum(widths)
         # The whole shard must be [8, 1024] f32 / [16, 1024] bf16 blocks:
         # XLA TPU lowers a reduce-scatter whose shard is not whole tiles as
@@ -120,14 +125,14 @@ def _bucket(graph: fx.Graph, items: list[tuple[fx.Node, fx.Node]]) -> str:
             flats.append(
                 emit(
                     torch.ops.aten.new_zeros.default,
-                    (flats[0], [group_size, padded - k]),
-                    vals[0].new_empty(group_size, padded - k),
+                    (flats[0], [group_size, (padded - k) // _ROW, _ROW]),
+                    vals[0].new_empty(group_size, (padded - k) // _ROW, _ROW),
                 )
             )
         cat = emit(
             torch.ops.aten.cat.default,
             (flats, 1),
-            vals[0].new_empty(group_size, padded),
+            vals[0].new_empty(group_size, padded // _ROW, _ROW),
         )
         flat = cat.meta["val"].new_empty(group_size * padded // _ROW, _ROW)
         cat = emit(torch.ops.aten.reshape.default, (cat, list(flat.shape)), flat)

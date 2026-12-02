@@ -156,6 +156,20 @@ class BucketReduceScattersTest(parameterized.TestCase):
             self.assertNotIn(0, split.args[1])
             self.assertTrue(all(n % 1024 == 0 for n in split.args[1]))
 
+    def test_bucket_is_concatenated_along_rows(self):
+        # The concat must be [group, rows, 1024] along rows, so the reshape
+        # that feeds the reduce-scatter only merges leading dims: a reshape of
+        # a [group, K] bucket makes XLA copy all of it.
+        traced, _, body_gm = _trace(torch.float32)
+        apply_scan_reduce_scatter_bucketing_pass(traced.gm, max_input_bytes=1 << 30)
+        for rs in _reduce_scatters(body_gm):
+            (cat,) = rs.args[0].all_input_nodes
+            self.assertIs(cat.target, torch.ops.aten.cat.default)
+            self.assertEqual(cat.args[1], 1)
+            group, rows, row = cat.meta["val"].shape
+            self.assertEqual(row, 1024)
+            self.assertEqual(rs.args[0].meta["val"].shape, (group * rows, 1024))
+
     def test_large_inputs_stay_alone(self):
         traced, _, body_gm = _trace(torch.float32)
         # a and b are 16 KiB each, n and m 256 B.

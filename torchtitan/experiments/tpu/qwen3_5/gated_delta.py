@@ -219,10 +219,10 @@ def causal_conv_silu(
   Returns:
     ``[B, S, C]`` output.
   """
-  if segment_ids_BS is None and causal_conv1d is not None:
-    reason = causal_conv1d.unsupported_reason(x_BSC, weight_C1W)
+  if causal_conv1d is not None:
+    reason = causal_conv1d.unsupported_reason(x_BSC, weight_C1W, segment_ids_BS)
     if reason is None:
-      return causal_conv1d.causal_conv_silu(x_BSC, weight_C1W)
+      return causal_conv1d.causal_conv_silu(x_BSC, weight_C1W, segment_ids_BS)
     if (
         x_BSC.device.type == "tpu"
         and not torch.compiler.is_compiling()

@@ -1,5 +1,6 @@
 """Tests for the minimal distributed training setup under TpuGraphTrainer."""
 
+import copy
 import json
 import math
 import os
@@ -10,9 +11,20 @@ from unittest import mock
 from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
+import torch
 import torch.multiprocessing as mp
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor
 from torchtitan.components import metrics
+from torchtitan.experiments.graph_trainer import make_fx_tracer
+from torchtitan.experiments.graph_trainer.simple_fsdp import data_parallel
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
+from torchtitan.experiments.tpu.distributed import distributed
+from torchtitan.experiments.tpu.graph_trainer import tpu_graph_trainer
+from torchtitan.experiments.tpu.graph_trainer.tests.test_tpu_graph_trainer_unit_tpu import (
+    DummyModule,
+    _loss_from_pred,
+)
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
 import torchtitan.experiments.tpu.train
 
@@ -147,6 +159,74 @@ _QWEN35_MOE_EP2 = [
     "--compile.no-compile_grad_norm",
     "--compile.graph_split.backward_partition_mode=by_layer",
 ]
+
+
+def in_graph_grad_norm_is_global(device, rank, world_size):
+  """The in-graph step returns the global grad norm, not a rank's own.
+
+  SimpleFSDP shards every param over the ranks (DummyModule's dims divide by
+  8), and each rank runs its own slice of the batch. The returned norm must
+  be the norm of the full-batch, full-size gradient, which a single eager
+  model computes; a rank's own shard's norm would come out about
+  1/sqrt(world_size) as large.
+  """
+  if world_size == 1:
+    logging.warning("skipped: needs 2 ranks")
+    return
+  torch.set_float32_matmul_precision("highest")
+  torch.manual_seed(0)
+  reference = DummyModule().to(device)
+  model = copy.deepcopy(reference)
+  mesh = init_device_mesh(
+      device.type, (world_size,), mesh_dim_names=("dp_shard",)
+  )
+  data_parallel(model, mesh, "fully_shard")
+
+  param_fqns = [name for name, _ in model.named_parameters()]
+  for name in param_fqns:
+    parent_path, _, leaf = name.rpartition(".")
+    parent = model.get_submodule(parent_path)
+    for kind in ("exp_avg", "exp_avg_sq"):
+      parent.register_buffer(
+          f"_optstate_{leaf}_{kind}", torch.zeros_like(parent._parameters[leaf])
+      )
+  model.register_buffer("_optstate_step", torch.zeros((), device=device))
+  model.register_buffer("_optstate_lr", torch.tensor(1e-3, device=device))
+  step = tpu_graph_trainer._make_fwd_bwd_adamw_fn(
+      model,
+      loss_fn=_loss_from_pred,
+      param_fqns=param_fqns,
+      beta1=0.9,
+      beta2=0.95,
+      eps=1e-8,
+      weight_decay=0.1,
+      max_norm=1.0,
+  )
+
+  # The same global batch on every rank; each rank takes its own rows.
+  inputs = torch.randint(0, 128, (2 * world_size, 16), device=device)
+  labels = torch.randint(0, 128, (2 * world_size, 16), device=device)
+  tokens = torch.tensor(float(labels.numel()), device=device)
+  local_inputs = inputs.chunk(world_size)[rank]
+  local_labels = labels.chunk(world_size)[rank]
+  traced = make_fx_tracer.minimal_fx_tracer(step, module=model)(
+      local_inputs, local_labels, tokens, {}
+  )
+  outputs = make_fx_tracer.run_traced(traced, module=model)(
+      local_inputs, local_labels, tokens, {}
+  )
+
+  _loss_from_pred(reference(inputs), labels, tokens).backward()
+  ref_norm = torch.linalg.vector_norm(
+      torch.stack(
+          [torch.linalg.vector_norm(p.grad) for p in reference.parameters()]
+      )
+  )
+  assert isinstance(outputs.grad_norm, DTensor), type(outputs.grad_norm)
+  # f32 throughout; the two sides differ only in summation order.
+  torch.testing.assert_close(
+      outputs.grad_norm.full_tensor(), ref_norm, rtol=1e-5, atol=0
+  )
 
 
 class TpuGraphTrainerDistributedTest(
@@ -740,6 +820,16 @@ class TpuGraphTrainerDistributedTest(
           abs(eager_losses[step]) * 1e-4,
           msg=f"control, step {step}",
       )
+
+  def test_in_graph_grad_norm_is_global(self):
+    if self.accelerator_device_type == device_type.AcceleratorDeviceType.CPU:
+      # AdamW does not trace with DTensor params on CPU.
+      self.skipTest("needs an accelerator")
+    distributed.run_distributed(
+        self.num_devices,
+        self.accelerator_device_type,
+        in_graph_grad_norm_is_global,
+    )
 
 
 if __name__ == "__main__":

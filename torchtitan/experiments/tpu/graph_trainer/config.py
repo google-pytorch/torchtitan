@@ -167,7 +167,8 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # rolling the traced step graph (``graph_trainer/scan_layers.py``).
   # Parameters stay per layer, so names, checkpoints and optimizer state do
   # not change. If the layers cannot be rolled, the step runs unrolled and
-  # the log says why.
+  # the log says why, unless the run needs the loop (ZeRO-3 or a scan offload
+  # policy): then it raises.
   scan_layers: bool = False
   # Layers per loop step, for layers that repeat with a period (Qwen3.5:
   # 3 GatedDeltaNet + 1 attention = 4).
@@ -440,13 +441,13 @@ def apply_tpu_graph_trainer_model_transforms(
       if f.name == "cpu_offload_budget_gb"
   )
   if (
-      compile_config.use_scan_layers
+      (compile_config.use_scan_layers or compile_config.scan_layers)
       and memory_policy in ("full_and_scan_offload", "tpu_selective_and_offload")
       and compile_config.cpu_offload_budget_gb != default_budget
   ):
     logger.warning(
-        "compile.cpu_offload_budget_gb is ignored with --compile.use-scan-layers:"
-        " every save named in compile.scan_offload goes to host."
+        "compile.cpu_offload_budget_gb is ignored with scanned layers: every"
+        " save named in compile.scan_offload goes to host."
     )
   _validate_tpu_selective(config)
   _validate_scan_offload(config)
@@ -520,9 +521,23 @@ def _use_scan_layers(config: "TpuGraphTrainer.Config") -> None:
   def parallelize_fn_with_scan_layers(
       model: nn.Module, **kwargs: Any
   ) -> nn.Module:
-    from torchtitan.experiments.tpu.graph_trainer.scan_layers import scan_layers
+    from torchtitan.experiments.tpu.graph_trainer.scan_layers import (
+        roll_required,
+        scan_layers,
+    )
 
-    scan_layers(model.layers, period=compile_config.scan_layers_period)
+    try:
+      scan_layers(
+          model.layers,
+          period=compile_config.scan_layers_period,
+          shared_buffers=tuple(compile_config.scan_layers_shared_buffers),
+      )
+    except ValueError as e:
+      required = roll_required(compile_config, config.parallelism)
+      if required:
+        raise ValueError(f"{e}; {required}") from e
+      # Untagged layers do not roll: the step trains unrolled.
+      logger.error(f"[scan_layers] layers not tagged, training unrolled: {e}")
     return orig_parallelize_fn(model, **kwargs)
 
   config.model_spec = dataclasses.replace(

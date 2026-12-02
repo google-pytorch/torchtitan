@@ -24,7 +24,7 @@ from torchtitan.experiments.graph_trainer.make_fx_tracer import (
 from torchtitan.experiments.graph_trainer.remove_noop_passes import (
     remove_parameter_gradient_markers_pass,
 )
-from torchtitan.experiments.tpu.graph_trainer import scan_layers as sl
+from torchtitan.experiments.tpu.graph_trainer import layer_roll, scan_layers as sl
 from torchtitan.experiments.tpu.graph_trainer.config import (
     apply_tpu_graph_trainer_model_transforms,
 )
@@ -124,6 +124,22 @@ class ScanLayersTest(absltest.TestCase):
         with self.assertRaisesRegex(ValueError, "layer 2 differs from layer 0 in hooks"):
             sl.scan_layers(model.layers)
 
+    def test_refuses_a_shared_buffer_that_may_differ(self):
+        def model(scales, caches):
+            m = _model()
+            for layer, scale, cache in zip(m.layers.values(), scales, caches):
+                layer.rope = nn.Module()
+                layer.rope.config = {"theta": scale}  # stands in for RoPE.config
+                layer.rope.register_buffer("cache", cache)
+            return m
+
+        same = [torch.ones(3)] * 4
+        sl.scan_layers(model([1.0] * 4, same).layers, shared_buffers=("rope.cache",))
+        for scales, caches in (([1.0, 2.0, 1.0, 1.0], same),
+                               ([1.0] * 4, [torch.ones(3), torch.zeros(3), torch.ones(3), torch.ones(3)])):
+            with self.assertRaisesRegex(ValueError, "shared buffer rope.cache of layer 1"):
+                sl.scan_layers(model(scales, caches).layers, shared_buffers=("rope.cache",))
+
     def test_tags_every_layer_op_in_the_trace(self):
         model = _model()
         sl.scan_layers(model.layers)
@@ -167,6 +183,57 @@ class LayerRollTest(absltest.TestCase):
             self.assertTrue(torch.equal(a, b))
 
 
+    def test_a_run_that_needs_the_loop_raises_instead(self):
+        model = _model()
+        sl.scan_layers(model.layers)
+        model.layers["2"]._scan_layer = 1
+        gm, example_inputs, _ = _trace(model, torch.randn(2, 4, DIM, dtype=torch.float64))
+        with self.assertRaisesRegex(RuntimeError, "could not roll the layers and ZeRO-3"):
+            sl.roll_scan_layers(gm, example_inputs, required="ZeRO-3", cpu=True)
+
+    def test_outputs_must_sit_at_the_same_positions(self):
+        """Same ops and output count, but layer 1 exposes a different node."""
+
+        def f(x, w):
+            exposed, h = [], x
+            for i in range(3):
+                a = h * w
+                b = a.sin()
+                h = b + 1
+                exposed.append(b if i == 1 else a)
+            return h, *exposed
+
+        gm = torch.fx.symbolic_trace(f)
+        ops = [n for n in gm.graph.nodes if n.op in ("call_function", "call_method")]
+        forms = [layer_roll._canon(ops[3 * i:3 * i + 3], gm) for i in range(3)]
+        self.assertEqual({len(outputs) for _, _, outputs in forms}, {2})
+        self.assertEqual(forms[0][0], forms[2][0])
+        self.assertNotEqual(forms[0][0], forms[1][0])
+
+
+    def test_inplace_all_reduce_of_a_region_input_is_refused(self):
+        """The body returns c10d.allreduce_'s result as a new value, so an
+        in-place update of a tensor from outside the region would be lost."""
+        import torch.distributed as dist
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        if not dist.is_initialized():
+            dist.init_process_group("gloo", init_method="tcp://localhost:29517", world_size=1, rank=0)
+
+        def f(x):
+            c = x * 2
+            dist.all_reduce(c)
+            return c + 1
+
+        gm = make_fx(f)(torch.ones(4))
+        ops = [n for n in gm.graph.nodes if n.op == "call_function"]
+        reduce_at = next(j for j, n in enumerate(ops) if n.target is torch.ops.c10d.allreduce_.default)
+        region = ops[reduce_at:]  # `c = x * 2` stays outside
+        _, inputs, outputs = layer_roll._canon(region, gm)
+        with self.assertRaisesRegex(RuntimeError, "cannot rewrite c10d.allreduce_"):
+            layer_roll._build_body(gm, region, inputs, outputs, [], layer_roll._SourceMeta(), False)
+
+
 class ScanLayersConfigTest(absltest.TestCase):
     def _graph_config(self, **compile_options):
         config = TpuGraphTrainer.Config.from_tpu_trainer_config(qwen3_8b(), tpu_qwen3_graph_registry)
@@ -191,6 +258,21 @@ class ScanLayersConfigTest(absltest.TestCase):
                                         memory_policy="full", **{option: value})
             with self.subTest(option), self.assertRaisesRegex(ValueError, f"scan_layers cannot be combined with compile.{option}"):
                 apply_tpu_graph_trainer_model_transforms(config)
+
+    def test_layers_that_differ_train_unrolled_unless_the_run_needs_the_loop(self):
+        for reshard, raises in (("default", False), ("always", True)):
+            config = self._graph_config(scan_layers=True)
+            config.parallelism.fsdp_reshard_after_forward = reshard
+            config.model_spec.parallelize_fn = lambda model, **kwargs: model
+            apply_tpu_graph_trainer_model_transforms(config)
+            model = _model((2 * DIM, 3 * DIM, 2 * DIM, 2 * DIM))
+            with self.subTest(reshard):
+                if raises:
+                    with self.assertRaisesRegex(ValueError, "ZeRO-3"):
+                        config.model_spec.parallelize_fn(model)
+                else:
+                    config.model_spec.parallelize_fn(model)
+                    self.assertFalse(any(hasattr(m, "_scan_layer") for m in model.layers.values()))
 
     def test_pipeline_rolls_then_offloads(self):
         traced = SimpleNamespace(num_static_inputs=0, state_fqns=[], input_subclass_layouts={})

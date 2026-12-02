@@ -104,13 +104,48 @@ def _layer_signature(layer: nn.Module) -> list[tuple[str, object]]:
     ]
 
 
-def scan_layers(layers: nn.ModuleDict | Iterable[nn.Module], period: int = 1) -> None:
+def _check_shared_buffers(mods: list[nn.Module], period: int, shared_buffers) -> None:
+    """Buffers the loop passes once must hold one value in every layer.
+
+    The values are often not there yet (meta-device init), so the module that
+    owns the buffer must also have equal settings (e.g. ``RoPE.config``).
+    """
+    for name in shared_buffers:
+        owner_name, _, buffer_name = name.rpartition(".")
+        for i in range(period, len(mods)):
+            try:
+                ref = mods[i % period].get_submodule(owner_name)
+                mod = mods[i].get_submodule(owner_name)
+            except AttributeError:
+                continue  # this layer kind has no such buffer
+            a, b = ref._buffers.get(buffer_name), mod._buffers.get(buffer_name)
+            settings = [
+                {k: repr(v) for k, v in vars(m).items()
+                 if not k.startswith("_") and not isinstance(v, (torch.Tensor, nn.Module))}
+                for m in (ref, mod)
+            ]
+            if a is None or b is None or settings[0] != settings[1] or (
+                not a.is_meta and not b.is_meta and not torch.equal(a, b)
+            ):
+                raise ValueError(
+                    f"scan_layers: shared buffer {name} of layer {i} may differ from "
+                    f"layer {i % period}'s; remove it from compile.scan_layers_shared_buffers"
+                )
+
+
+def scan_layers(
+    layers: nn.ModuleDict | Iterable[nn.Module],
+    period: int = 1,
+    shared_buffers: tuple[str, ...] = (),
+) -> None:
     """Tag ``layers`` so the graph trainer runs them as one loop.
 
     ``period``: layers per loop step, for layers that repeat with a period
-    (Qwen3.5: 3 GatedDeltaNet + 1 attention, period 4). Raises, naming the
-    field, if layer i differs from layer ``i % period``. Each layer's class is
-    swapped for a subclass that only adds the tag; parameters are untouched.
+    (Qwen3.5: 3 GatedDeltaNet + 1 attention, period 4). ``shared_buffers``:
+    per-layer buffers (FQN after ``layers.<i>.``) the loop will pass once;
+    checked to be equal. Raises, naming the field, if layer i differs from
+    layer ``i % period``. Each layer's class is swapped for a subclass that
+    only adds the tag; parameters are untouched.
     """
     mods = list(layers.values()) if isinstance(layers, nn.ModuleDict) else list(layers)
     if period < 1 or len(mods) < 2 * period or len(mods) % period:
@@ -126,6 +161,7 @@ def scan_layers(layers: nn.ModuleDict | Iterable[nn.Module], period: int = 1) ->
                     f"scan_layers: layer {i} differs from layer {i % period} in "
                     f"{field}: {str(b)[:300]} vs {str(a)[:300]}"
                 )
+    _check_shared_buffers(mods, period, shared_buffers)
     for i, mod in enumerate(mods):
         cls = type(mod)
         if cls not in _tagged_classes.values():
@@ -190,13 +226,27 @@ def tag_regions(gm: fx.GraphModule) -> dict[tuple[int, str], list[fx.Node]]:
     return dict(regions)
 
 
+def roll_required(compile_config, parallelism) -> str | None:
+    """Why the run cannot fall back to unrolled layers, if it cannot."""
+    if parallelism.fsdp_reshard_after_forward == "always":
+        # Unrolled ZeRO-3 is what the graph trainer refuses: XLA can merge the
+        # forward and recomputed all-gathers and keep full weights alive.
+        return "ZeRO-3 (fsdp_reshard_after_forward='always') needs the loop"
+    if compile_config.memory_policy in OFFLOAD_POLICY_BASE:
+        return f"memory_policy={compile_config.memory_policy!r} offloads from the loops"
+    return None
+
+
 def roll_scan_layers(
-    gm: fx.GraphModule, example_inputs: tuple, **roll_kwargs
+    gm: fx.GraphModule, example_inputs: tuple, *, required: str | None = None, **roll_kwargs
 ) -> fx.GraphModule:
-    """Roll the tagged layers; if they cannot be rolled, train unrolled and say why."""
+    """Roll the tagged layers. If they cannot be rolled: raise when ``required``
+    says the run depends on the loop, else train unrolled and say why."""
     try:
         return layer_roll.roll(gm, example_inputs, tag_regions(gm), **roll_kwargs)
     except Exception as e:  # noqa: BLE001 - any refusal falls back to the trace
+        if required:
+            raise RuntimeError(f"scan_layers could not roll the layers and {required}: {e}") from e
         logger.error(
             "[scan_layers] FALLBACK: training continues unrolled. Reason: "
             f"{type(e).__name__}: {str(e)[:600]}"
@@ -218,9 +268,7 @@ def tag_memory_policy_before_roll(
 def _offload_after_roll(
     gm: fx.GraphModule, example_inputs: tuple, *, names: tuple[str, ...]
 ) -> fx.GraphModule:
-    if not gm.meta.get("layer_roll", {}).get("rolled"):
-        logger.error("[scan_layers] scan offload skipped: the layers were not rolled")
-        return gm
+    # The roll raised if it failed (``roll_required``), so the loops exist.
     return offload_scan_activations(gm, names)
 
 
@@ -231,6 +279,7 @@ def layer_roll_passes(traced_result, config) -> list[Callable]:
     passes = [
         functools.partial(
             roll_scan_layers,
+            required=roll_required(compile_config, config.parallelism),
             period=compile_config.scan_layers_period,
             state_fqns=traced_result.state_fqns,
             layouts=traced_result.input_subclass_layouts,

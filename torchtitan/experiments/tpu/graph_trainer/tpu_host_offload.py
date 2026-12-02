@@ -271,7 +271,7 @@ def offload_scan_activations(
     if missing:
         raise RuntimeError(
             f"scan offload: no forward scan saves region(s) {missing} "
-            "(is each one in compile.save_regions?)"
+            "(is each one in compile.save_regions? Saving regions needs PyTorch 2.16)"
         )
     return gm
 

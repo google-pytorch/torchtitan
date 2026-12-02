@@ -36,7 +36,7 @@ import time
 import torch
 from torch._dynamo.utils import detect_fake_mode
 from torch._guards import tracing, TracingContext
-from torch._higher_order_ops.scan import scan
+from torch._higher_order_ops.scan import scan_op
 import torch.fx as fx
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.traceback import annotate, preserve_node_meta
@@ -438,6 +438,25 @@ def _inverse(p: list[int]) -> list[int]:
     return inv
 
 
+def _scan(combine, init: list, xs: list, extra: list, *, reverse: bool):
+    """``scan(combine, init, xs)`` through the HOP, which make_fx traces once.
+
+    ``torch._higher_order_ops.scan.scan`` first traces the body with dynamo,
+    the larger part of the roll's time; the body is plain ATen already.
+    """
+    if reverse:
+        xs = [x.flip(0) for x in xs]
+    n, m = len(init), len(init) + len(xs)
+
+    def body(*a):
+        carry, ys = combine(list(a[:n]), list(a[n:m]), list(a[m:]))
+        return (*carry, *ys)
+
+    flat = scan_op(body, init, xs, tuple(extra))
+    carry, ys = list(flat[:len(init)]), list(flat[len(init):])
+    return carry, [y.flip(0) for y in ys] if reverse else ys
+
+
 def _rolled_fn(gm, groups, meta, *, index_saved, cpu, stats):
     """The graph as a Python function that runs each group as one scan.
 
@@ -509,24 +528,34 @@ def _rolled_fn(gm, groups, meta, *, index_saved, cpu, stats):
         ys_perm = [_permutation_to_contiguous(outputs0[q].meta.get("val")) if cpu and not backward
                    else None for q in group.ys_pos]
 
-        def combine(carry, x):
+        # Values the body reads whole (saved stacks read by row, shared
+        # inputs) go in as scan's additional_inputs: a tensor the body only
+        # closed over would be traced as a constant.
+        idx_stacks = [h for way, h in how if way == "idx"]
+        extra = idx_stacks + shared_vals
+
+        def combine(carry, x, extra):
             args = [None] * len(kinds)
+            idx_vals = iter(extra[:len(idx_stacks)])
             for p, c in zip(carry_in, carry):
                 args[p] = c
             if use_index:
                 row = x[-1].reshape(1)
             for p, (way, h), perm in zip(per_layer, how, row_perm):
-                args[p] = x[h] if way == "xs" else torch.index_select(h, 0, row).squeeze(0)
+                args[p] = x[h] if way == "xs" else torch.index_select(next(idx_vals), 0, row).squeeze(0)
                 if perm is not None:
                     args[p] = args[p].permute(perm)
-            for p, v in zip(shared, shared_vals):
+            for p, v in zip(shared, extra[len(idx_stacks):]):
                 args[p] = v
             for (_, p), c in zip(mutated_shared, carry[len(carry_in):]):
                 args[p] = c
             ctx = (annotate({SCAN_REVERSE_ANNOTATION: True}) if backward and not cpu
                    else contextlib.nullcontext())
             with ctx:
-                outs = group.body(*[a for p, a in enumerate(args) if kinds[p][0] != "const"])
+                # The Interpreter sets each body node's meta as current, so the
+                # body make_fx traces keeps it (recompute tags, custom).
+                outs = fx.Interpreter(group.body).run(
+                    *[a for p, a in enumerate(args) if kinds[p][0] != "const"])
                 new_carry = [outs[q].clone() if q in view_outs else outs[q] for q in carry_out]
                 new_carry += [outs[num_out + t].to(args[p].dtype) for t, p in mutated_shared]
                 ys = [outs[q].permute(perm).clone(memory_format=torch.contiguous_format) if perm is not None
@@ -536,14 +565,10 @@ def _rolled_fn(gm, groups, meta, *, index_saved, cpu, stats):
                 ys += [outs[num_out + t].to(args[p].dtype) for t, p in mutated_per_layer]
             return new_carry, ys
 
-        # Static shapes: scan traces the body with dynamo, whose automatic
-        # dynamic shapes would make the second body's dims symbolic.
-        with torch._dynamo.config.patch(automatic_dynamic_shapes=False,
-                                        assume_static_by_default=True):
-            # The bw loop runs in reverse on torch_tpu (by annotation); on CPU
-            # scan's reverse= flips it instead.
-            stats["scan_is_backward"].append(backward)  # in creation order = graph order
-            carry, ys = scan(combine, init, xs, reverse=backward and cpu)
+        # The bw loop runs in reverse on torch_tpu (by annotation); on CPU
+        # the stacks are flipped instead.
+        stats["scan_is_backward"].append(backward)  # in creation order = graph order
+        carry, ys = _scan(combine, init, xs, extra, reverse=backward and cpu)
 
         for t, (q, perm) in enumerate(zip(group.ys_pos, ys_perm)):
             inv = _inverse(perm) if perm is not None else None

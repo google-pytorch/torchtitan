@@ -734,6 +734,95 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
         self.assertLessEqual(_relative_l2_error(out, out_ref), 1e-2)
         self.assertLessEqual(_relative_l2_error(dx, dx_ref), 1e-2)
 
+  def test_3d_token_layout_matches_2d_bit_exactly(self):
+    """`[G, D // 128, 128]` token inputs/outputs give the 2D results exactly."""
+    self._require_tpu()
+    dev = self.accelerator_device
+    torch.manual_seed(7)
+    num_experts, ep_size, top_k = 8, 2, 4
+    num_out_tokens, d_dim, cap = 320, 256, 1024
+    gather_block_size = reduce_block_size = 128
+    ids_flat_M = torch.randint(
+        0, num_experts, (num_out_tokens * top_k,), device=dev, dtype=torch.int32
+    )
+    ep_rank_1 = torch.zeros((1,), device=dev, dtype=torch.int32)
+    (
+        _,
+        token_ids_sorted_M,
+        window_slot_order_cap,
+        start_count_2,
+        src_rows,
+        tokens,
+        blocks,
+    ) = ragged_gather_tc.roe_compute_routing(
+        ids_flat_M,
+        ep_rank_1,
+        num_experts=num_experts,
+        ep_size=ep_size,
+        top_k=top_k,
+        num_out_tokens=num_out_tokens,
+        cap=cap,
+        reduce_block_size=reduce_block_size,
+    )
+    routing = (token_ids_sorted_M, start_count_2, src_rows, tokens, blocks)
+    kwargs = dict(
+        num_out_tokens=num_out_tokens,
+        top_k=top_k,
+        gather_block_size=gather_block_size,
+        reduce_block_size=reduce_block_size,
+    )
+    x = torch.randn(num_out_tokens, d_dim, device=dev, dtype=torch.bfloat16)
+    scores = 0.1 + torch.rand(
+        num_out_tokens * top_k, device=dev, dtype=torch.float32
+    )
+    grad_out = torch.randn(
+        num_out_tokens, d_dim, device=dev, dtype=torch.bfloat16
+    )
+
+    def run(three_d: bool, weighted: bool):
+      x_in = x.clone()
+      if three_d:
+        x_in = x_in.reshape(num_out_tokens, d_dim // 128, 128)
+      x_in.requires_grad_(True)
+      scores_in = scores.clone().requires_grad_(True)
+      routed = ragged_gather_tc.roe_sort_gather(
+          x_in,
+          *routing,
+          cap=cap,
+          top_k=top_k,
+          gather_block_size=gather_block_size,
+          reduce_block_size=reduce_block_size,
+      )
+      routed = routed * 2.0
+      if weighted:
+        out = ragged_gather_tc.roe_unsort_combine(
+            routed,
+            scores_in,
+            token_ids_sorted_M,
+            window_slot_order_cap,
+            *routing[1:],
+            out_3d=three_d,
+            **kwargs,
+        )
+      else:
+        out = ragged_gather_tc.roe_unsort_reduce(
+            routed, *routing, out_3d=three_d, **kwargs
+        )
+      if three_d:
+        self.assertEqual(tuple(out.shape), (num_out_tokens, d_dim // 128, 128))
+      out = out.reshape(num_out_tokens, d_dim)
+      inputs = (x_in, scores_in) if weighted else (x_in,)
+      grads = torch.autograd.grad(out, inputs, grad_out)
+      return out, [g.reshape(g.shape[0], -1) for g in grads]
+
+    for weighted in (False, True):
+      with self.subTest(weighted=weighted):
+        out_2d, grads_2d = run(False, weighted)
+        out_3d, grads_3d = run(True, weighted)
+        torch.testing.assert_close(out_3d, out_2d, rtol=0, atol=0)
+        for g3, g2 in zip(grads_3d, grads_2d):
+          torch.testing.assert_close(g3, g2, rtol=0, atol=0)
+
 
 if __name__ == "__main__":
   absltest.main()

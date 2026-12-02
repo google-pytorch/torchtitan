@@ -263,6 +263,18 @@ class TestRefusals(unittest.TestCase):
             check_scan_expert_parallel(_config(cp=2))
         check_scan_expert_parallel(_config(ep=1, cp=2))
 
+    def test_context_parallel_opt_in(self):
+        check_scan_expert_parallel(
+            _config(cp=2, ep_token_chunks=2, scan_allow_ep_cp=True)
+        )
+        with self.assertRaisesRegex(ValueError, "context parallelism"):
+            check_scan_expert_parallel(_config(cp=2, scan_allow_ep_cp=False))
+        # The opt-in lifts only the CP refusal; the others still apply.
+        with self.assertRaisesRegex(ValueError, "EP token chunks"):
+            check_scan_expert_parallel(
+                _config(cp=2, ep_token_chunks=4, scan_allow_ep_cp=True)
+            )
+
     def test_more_chunks_than_in_flight(self):
         with self.assertRaisesRegex(ValueError, "EP token chunks"):
             check_scan_expert_parallel(_config(ep_token_chunks=4))

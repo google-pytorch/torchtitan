@@ -900,7 +900,10 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
     )
     self.assertTrue(cfg.use_fused_gdn)
     self.assertEqual(cfg.gdn_chunk_size, 128)
-    kernel = cfg.build()
+    with mock.patch.object(
+        tokamax_gated_delta, "supports_current_tpu", return_value=False
+    ):
+      kernel = cfg.build()
     # On CPU, conv_and_recurrence returns None so TpuInnerGatedDeltaNet runs
     # the standard reference path.
     q = torch.randn(1, 16, 8)

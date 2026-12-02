@@ -1134,15 +1134,38 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
         or value_head_dim % 128 != 0
     ):
       return f"head dims ({key_head_dim}, {value_head_dim})"
+    if (
+        query_BSC.shape != key_BSC.shape
+        or query_BSC.shape[:2] != value_BSC.shape[:2]
+    ):
+      shapes = (
+          tuple(query_BSC.shape),
+          tuple(key_BSC.shape),
+          tuple(value_BSC.shape),
+      )
+      return f"mismatched shapes {shapes}"
+    if (
+        query_BSC.shape[-1] % key_head_dim != 0
+        or value_BSC.shape[-1] % value_head_dim != 0
+    ):
+      return (
+          f"channel dims {(query_BSC.shape[-1], value_BSC.shape[-1])} not"
+          f" divisible by head dims {(key_head_dim, value_head_dim)}"
+      )
     num_k_heads = query_BSC.shape[-1] // key_head_dim
     num_v_heads = value_BSC.shape[-1] // value_head_dim
     if num_k_heads <= 0 or num_v_heads % num_k_heads != 0:
       return f"head counts ({num_k_heads}, {num_v_heads})"
-    if conv_kernel_size > _MAX_CONV_KERNEL_SIZE:
-      return f"conv kernel size {conv_kernel_size} > {_MAX_CONV_KERNEL_SIZE}"
+    if conv_kernel_size < 1 or conv_kernel_size > _MAX_CONV_KERNEL_SIZE:
+      return (
+          f"conv kernel size {conv_kernel_size} not in"
+          f" [1, {_MAX_CONV_KERNEL_SIZE}]"
+      )
     chunk = self.gdn_chunk_size or _KERNEL_CHUNK
-    if segment_ids_BS is None and query_BSC.shape[1] % chunk:
+    if query_BSC.shape[1] % chunk:
       return f"{query_BSC.shape[1]}-token rows (not multiple of {chunk})"
+    if segment_ids_BS is not None and chunk > 128:
+      return f"packed segment_ids require chunk_size <= 128, got {chunk}"
     return None
 
   def conv_and_recurrence(
@@ -1164,6 +1187,13 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
   ) -> torch.Tensor | None:
     """Fused conv1d + GDN via ``tokamax.ops.gated_delta_net``, or None."""
     if not self.use_fused_gdn:
+      return None
+    if not (
+        conv_q_weight_C1W.shape[-1]
+        == conv_k_weight_C1W.shape[-1]
+        == conv_v_weight_C1W.shape[-1]
+    ):
+      _log_fallback_once("fused GDN: mismatched conv kernel widths")
       return None
     reason = self._unsupported_fused_gdn(
         query_BSC,

@@ -34,6 +34,7 @@ def use_expert_parallel(
     max_inflight_chunks: int | None = None,
     accumulate_chunk_weight_grads_fp32: bool | None = None,
     paired_grouped_mm: bool | None = None,
+    roe_3d_tokens: bool | None = None,
     roe_reduce_block_size: int | None = None,
 ) -> None:
   """Configures a MoE model config for expert parallelism on TPU.
@@ -82,6 +83,10 @@ def use_expert_parallel(
       unpaired kernels under EP; ``None`` or ``True`` leaves the recipe's
       choice. The paired kernel skips rows past the routed count like the
       unpaired ones, so it is safe on EP's static-size receive buffers.
+    roe_3d_tokens: Optional override for running the Ring-of-Experts token
+      all-gather and combine reduce-scatter on the 3D ``[T, D // 128, 128]``
+      token view (``TpuAllToAllTokenDispatcher.Config.roe_3d_tokens``);
+      ``None`` preserves the dispatcher's setting.
   """
   if ep_degree > 1:
     # TpuRoutedExperts binds the EP rank buffer in `parallelize`.
@@ -152,6 +157,8 @@ def use_expert_parallel(
         derive_kwargs = {"ep_transport": chosen_transport}
         if ep_capacity_factor is not None:
           derive_kwargs["ep_capacity_factor"] = ep_capacity_factor
+        if roe_3d_tokens is not None:
+          derive_kwargs["roe_3d_tokens"] = roe_3d_tokens
         if roe_reduce_block_size is not None:
           derive_kwargs["roe_reduce_block_size"] = roe_reduce_block_size
         ep_dispatcher = torchtitan.config.derive(

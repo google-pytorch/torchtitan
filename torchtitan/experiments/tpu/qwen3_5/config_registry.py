@@ -627,6 +627,9 @@ def qwen35_moe_397b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
   - The default fused cross-entropy tiles (the 35B recipe's assume one
     H = 2048 hidden block) and K-tiled expert dWeight matmuls that fit VMEM at
     D = 4096, F = 1024.
+  - The Ring-of-Experts all-gather and reduce-scatter on the 3D token layout
+    (`ep_roe_3d_tokens`), so XLA relayouts each rank's tokens rather than the
+    all-gathered buffer.
 
   `--parallelism.expert_parallel_degree=16 --tpu_config.ep_token_chunks=16`
   switches to the ragged all-to-all (EP > top_k), and
@@ -652,6 +655,8 @@ def qwen35_moe_397b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
     experts.pallas_grouped_mm_w2_tgmm_tiling = (tile_m, 0, 0)
     experts.pallas_grouped_mm_w2_transposed_tgmm_tiling = (tile_m, 0, 2048)
   _use_expert_parallel(cfg, ep_degree=8, num_token_chunks=12)
+  # Only Ring-of-Experts reads it: the ragged all-to-all (EP = 16) ignores it.
+  cfg.tpu_config.ep_roe_3d_tokens = True
   return cfg
 
 

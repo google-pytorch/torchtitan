@@ -664,6 +664,14 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     roe_gather_block_size: int = 1024
     roe_reduce_block_size: int = 896
     roe_zero_pad_tail: bool = False
+    # "ring_of_experts" only: run the EP token all-gather and the combine
+    # reduce-scatter on the TensorCore kernels' 3D `[T, D // 128, 128]` view
+    # (one contiguous slab per token). With the 2D `[T, D]` view, XLA
+    # relayouts the all-gathered `[EP * T, D]` buffer before the dispatch
+    # gather and the combine's output before the reduce-scatter (and both
+    # again in backward); with the 3D view only the rank-local `[T, D]`
+    # tokens are relayouted. Pure layout change: values are identical.
+    roe_3d_tokens: bool = False
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -695,6 +703,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_gather_block_size = config.roe_gather_block_size
     self.roe_reduce_block_size = config.roe_reduce_block_size
     self.roe_zero_pad_tail = config.roe_zero_pad_tail
+    self.roe_3d_tokens = config.roe_3d_tokens
     self._scale_before_down_proj = False
     self._ep_rank_holder_ref: weakref.ReferenceType | None = None
     self._ep_local_rank_buf: torch.Tensor | None = None
@@ -1065,14 +1074,14 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         self._record_dropped_count(x_TD, dropped_count)
 
       with annotate_region(MOE_EP_DISPATCH):
-        # Gather in the TC ragged-gather kernel's (rows, D / 128, 128) layout:
-        # relayouting this rank's T rows is EP times cheaper than relayouting
-        # the gathered EP * T rows.
-        x_all_GD = _EpAllGather.apply(
-            x_TD.reshape(x_TD.shape[0], x_TD.shape[1] // 128, 128),
-            self.ep_mesh,
-            pg,
+        # With `roe_3d_tokens`, all-gather the `[T, D // 128, 128]` view: the
+        # result is `[G, D // 128, 128]`, the gather kernel's input layout.
+        x_ep = (
+            x_TD.reshape(num_tokens, hidden_dim // 128, 128)
+            if self.roe_3d_tokens
+            else x_TD
         )
+        x_all_GD = _EpAllGather.apply(x_ep, self.ep_mesh, pg)
         scores_all_GK = _EpAllGather.apply(topk_scores_TK, self.ep_mesh, pg)
 
       routed_input_RD = roe_sort_gather(
@@ -1150,7 +1159,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             top_k=self.top_k,
             gather_block_size=metadata.gather_block_size,
             reduce_block_size=metadata.reduce_block_size,
-            out_3d=True,
+            out_3d=self.roe_3d_tokens,
         )
       else:
         partial_GD = roe_unsort_combine(
@@ -1167,9 +1176,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             gather_block_size=metadata.gather_block_size,
             reduce_block_size=metadata.reduce_block_size,
             zero_pad_tail=metadata.zero_pad_tail,
+            out_3d=self.roe_3d_tokens,
         )
-      out = _EpReduceScatter.apply(partial_GD, self.ep_mesh, pg)
-      return out.reshape(x_TD.shape)
+      # With `roe_3d_tokens`, `partial_GD` is `[G, D // 128, 128]`: reduce-
+      # scatter it in that layout and reshape only this rank's tokens back.
+      out_TD = _EpReduceScatter.apply(partial_GD, self.ep_mesh, pg)
+      return out_TD.reshape(x_TD.shape)
 
   @annotate_fn({"EP": "dispatch"})
   def dispatch(

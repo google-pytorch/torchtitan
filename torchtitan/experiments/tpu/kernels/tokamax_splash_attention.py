@@ -58,6 +58,9 @@ class TokamaxConfig:
   """Global configuration container for hardware-static hyperparameters."""
   block_q: int = 512
   block_kv: int = 512
+  # [wenjung scan patch] splash_attention.py passes block_dkv to update() inside the traced forward; declare it so
+  # dynamo (scan HOP) does not hit AttributeError on setattr/getattr of a new class attribute. Unused by the kernel.
+  block_dkv: int = 512
   block_kv_compute: int = 512
   block_q_dkv: int = 512
   block_kv_dkv: int = 512

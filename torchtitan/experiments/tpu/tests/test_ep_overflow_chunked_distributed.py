@@ -8,7 +8,6 @@ forward and backward. A single-process test checks the TPU tail's pure-JAX
 """
 
 import inspect
-import os
 from unittest import mock
 
 from absl.testing import absltest
@@ -380,11 +379,9 @@ class OverflowTailTest(parameterized.TestCase):
         for got in tc.overflow_bwd_impl(j(grad_out), *args0, **kw):
             assert not np.asarray(got).any()
 
-    @parameterized.parameters(
-        ("silu", "while", "0"), ("gelu_tanh", "fori", "1")
-    )
+    @parameterized.parameters(("silu", 0), ("gelu_tanh", 5))
     def test_tpu_autograd_tail_through_schema_checked_ops(
-        self, activation, impl, donate
+        self, activation, start_offset
     ):
         """Runs ``roe_overflow_tail`` end to end through real torch op schemas.
 
@@ -408,6 +405,13 @@ class OverflowTailTest(parameterized.TestCase):
         partial, x_all, scores, w, slot_order, gs, count, cap, top_k = (
             _random_overflow_case(7)
         )
+        if start_offset > 0:
+            slot_order = torch.cat(
+                [torch.zeros(start_offset, dtype=slot_order.dtype), slot_order]
+            )
+            offset_tensor = torch.tensor(start_offset, dtype=torch.int32)
+        else:
+            offset_tensor = None
         leaves = [t.clone().requires_grad_() for t in (x_all, scores, *w)]
         part = partial.clone().requires_grad_()
 
@@ -420,17 +424,11 @@ class OverflowTailTest(parameterized.TestCase):
                 count_total=count,
                 cap=cap,
                 top_k=top_k,
+                start_offset=offset_tensor,
             )
 
-        env = {
-            "TT_EP_OVERFLOW_IMPL": impl,
-            "TT_EP_OVERFLOW_DONATE": donate,
-            "TT_EP_OVERFLOW_TILES": "128,0,256",
-        }
         with (
-            mock.patch.dict(os.environ, env),
             mock.patch.object(tc, "_roe_overflow_fwd", fwd_op),
-            mock.patch.object(tc, "_roe_overflow_fwd_donated", fwd_op),
             mock.patch.object(tc, "_roe_overflow_bwd", bwd_op),
         ):
             out = tc.roe_overflow_tail(
@@ -466,15 +464,11 @@ class OverflowTailTest(parameterized.TestCase):
                 slot_order,
                 gs,
                 count.reshape(1),
+                torch.zeros((1,), dtype=torch.int32),
                 cap,
                 top_k,
                 "silu",
                 False,
-                False,
-                0,
-                0,
-                0,
-                0,
             )
 
     def test_pallas_gmm_tail_matches_reference_in_interpret_mode(self):
@@ -506,7 +500,7 @@ class OverflowTailTest(parameterized.TestCase):
             j(count.reshape(1).to(torch.int32)),
         )
         grad_out = torch.randn_like(partial)
-        worst = tc.overflow_env_config(slot_order.shape[0], cap)["max_windows"]
+        worst = max(-(-(slot_order.shape[0] - cap) // cap), 0)
         outs = {}
         # (use_pallas, fori, tiles): the while/fori loops and explicit tiles.
         for key in (
@@ -554,8 +548,7 @@ class OverflowTailTest(parameterized.TestCase):
         )
         j = lambda t: jax.numpy.asarray(t.detach().numpy())
         grad_out = torch.randn_like(partial)
-        worst = tc.overflow_env_config(slot_order.shape[0], cap)["max_windows"]
-        assert worst == -(-(slot_order.shape[0] - cap) // cap)
+        worst = max(-(-(slot_order.shape[0] - cap) // cap), 0)
         for cnt in (int(count), cap - 1, 0):  # overflow, none, empty
             args = (
                 j(x_all),
@@ -585,38 +578,11 @@ class OverflowTailTest(parameterized.TestCase):
                     np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-5
                 )
 
-    def test_overflow_env_config_and_tiling(self):
+    def test_overflow_tiling(self):
         try:
             from torchtitan.experiments.tpu.kernels import roe_overflow_tc as tc
         except ImportError as exc:  # pragma: no cover
             self.skipTest(f"needs JAX and torch_tpu: {exc}")
-        with mock.patch.dict(os.environ, {}, clear=False):
-            for k in list(os.environ):
-                if k.startswith("TT_EP_OVERFLOW_"):
-                    del os.environ[k]
-            cfg = tc.overflow_env_config(num_slots=10_000, cap=3_000)
-            assert cfg == dict(
-                fori=False, max_windows=3, tiles=(0, 0, 0), donate=False
-            )
-            os.environ.update(
-                TT_EP_OVERFLOW_IMPL="FORI",
-                TT_EP_OVERFLOW_MAX_WINDOWS="2",
-                TT_EP_OVERFLOW_TILES="512,256,128",
-                TT_EP_OVERFLOW_DONATE="1",
-            )
-            cfg = tc.overflow_env_config(num_slots=10_000, cap=3_000)
-            assert cfg == dict(
-                fori=True, max_windows=2, tiles=(512, 256, 128), donate=True
-            )
-            os.environ["TT_EP_OVERFLOW_MAX_WINDOWS"] = "99"
-            assert tc.overflow_env_config(10_000, 3_000)["max_windows"] == 3
-            os.environ["TT_EP_OVERFLOW_TILES"] = "500,0,0"
-            with self.assertRaisesRegex(ValueError, "TILES"):
-                tc.overflow_env_config(10_000, 3_000)
-            os.environ["TT_EP_OVERFLOW_TILES"] = "0,0,0"
-            os.environ["TT_EP_OVERFLOW_IMPL"] = "scan"
-            with self.assertRaisesRegex(ValueError, "IMPL"):
-                tc.overflow_env_config(10_000, 3_000)
         # Requested tiles are kept where they divide; otherwise auto.
         assert tc._tiling(8192, 4096, 1024, (0, 0, 0)) == (512, 512, 512)
         assert tc._tiling(8192, 4096, 1024, (1024, 256, 128)) == (
@@ -630,6 +596,21 @@ class OverflowTailTest(parameterized.TestCase):
             1024,
             1024,
         )
+
+    def test_fp8_overflow_tail_weights_raises(self):
+        from torchtitan.experiments.tpu.components.grouped_experts import (
+            TpuGroupedExperts,
+        )
+
+        experts = TpuGroupedExperts.Config(
+            dim=128,
+            hidden_dim=128,
+            num_experts=2,
+            use_pallas_grouped_mm=True,
+            use_fp8_grouped_mm=True,
+        ).build()
+        with self.assertRaisesRegex(NotImplementedError, "use_fp8_grouped_mm"):
+            experts.overflow_tail_weights()
 
     def test_invalid_overflow_mode_raises(self):
         with self.assertRaisesRegex(ValueError, "ep_overflow_mode"):

@@ -9,12 +9,12 @@ forked ``gmmv2`` overflow loop (``qwen35_jax/moe_kernels.py``,
 run zero iterations.
 
 - Forward (``tt_moe::roe_overflow_fwd``): takes chunk 0's partial combine as
-  the loop carry (donated with ``TT_EP_OVERFLOW_DONATE=1``) and
-  scatter-adds each window's ``W2((act(x W1) * (x W3)) * w)`` rows into it.
+  the loop carry and scatter-adds each window's
+  ``W2((act(x W1) * (x W3)) * w)`` rows into it.
 - Backward (``tt_moe::roe_overflow_bwd``): recomputes each window, takes the
   VJP of the window with respect to its rows, routing weights, and the expert
-  weights, and scatter-adds the row and weight gradients. It saves nothing
-  per window.
+  weights, and scatter-adds the row and weight gradients (accumulating weight
+  gradients in FP32). It saves nothing per window.
 
 On TPU the expert matmuls are the Pallas megablox grouped matmuls (``gmm``
 with its ``tgmm`` custom VJP), which visit only the tiles of the window's
@@ -22,29 +22,9 @@ groups. torch_tpu cannot lower XLA ``ragged_dot`` (``mhlo.ragged_dot`` is
 illegal there); the ``ragged_dot`` path is the CPU/reference fallback. Rows
 past ``sum(group_sizes)`` are masked with ``where`` after every matmul, so
 whatever a kernel leaves there never reaches the outputs or gradients.
-
-Environment knobs (read when the op is traced):
-
-- ``TT_EP_OVERFLOW_IMPL=while|fori`` (default ``while``): ``while`` runs
-  a ``lax.while_loop`` with a data-dependent trip count (zero iterations
-  without overflow). ``fori`` is the static fallback in case the dynamic loop
-  fails to compile: a ``lax.fori_loop`` over the worst-case number of windows,
-  each skipped with ``lax.cond`` when it starts past the routed count.
-- ``TT_EP_OVERFLOW_MAX_WINDOWS`` (``fori`` only, default: worst case,
-  which guarantees no drops): cap on the static window count. Routes past
-  ``cap * (1 + max_windows)`` are then dropped.
-- ``TT_EP_OVERFLOW_TILES="tm,tk,tn"`` (default ``0,0,0`` = auto: the
-  largest of 512/256/128 that fits): megablox tile sizes. A tile that does
-  not divide its dimensions falls back to auto.
-- ``TT_EP_OVERFLOW_DONATE=1`` (default ``0``): donate chunk 0's partial
-  combine to the forward op as the loop carry. jax_op registers donated
-  tensors as plain (non-mutated) inputs, so donation is safe only when nothing
-  else reads the partial; inside one compiled XLA program the carry copy is
-  usually elided anyway.
 """
 
 import math
-import os
 
 import jax
 from jax import lax
@@ -59,6 +39,8 @@ _F32 = jnp.float32
 def _act(x: jax.Array, activation: str) -> jax.Array:
   if activation == "gelu_tanh":
     return jax.nn.gelu(x, approximate=True)
+  if activation != "silu":
+    raise ValueError(f"unsupported overflow activation {activation!r}")
   return jax.nn.silu(x)
 
 
@@ -74,9 +56,11 @@ def chunk_group_sizes(
   )
 
 
-def _window_tables(slot_pad, group_sizes_e, count, start, *, cap, top_k):
+def _window_tables(
+    slot_pad, group_sizes_e, count, start, *, start_offset, cap, top_k
+):
   """Slots, validity, tokens, and group sizes of one ``cap``-slot window."""
-  slots = lax.dynamic_slice_in_dim(slot_pad, start, cap, axis=0)
+  slots = lax.dynamic_slice_in_dim(slot_pad, start_offset + start, cap, axis=0)
   iota = jnp.arange(cap, dtype=jnp.int32)
   valid = start + iota < count
   n = jnp.clip(count - start, 0, cap).astype(jnp.int32)
@@ -193,6 +177,7 @@ def overflow_fwd_impl(
     cap: int,
     top_k: int,
     activation: str,
+    start_offset=0,
     use_pallas: bool = False,
     interpret: bool = False,
     fori: bool = False,
@@ -204,11 +189,18 @@ def overflow_fwd_impl(
   num_rows = partial.shape[0]
   slot_pad = jnp.pad(slot_order_M.astype(jnp.int32), (0, cap))
   count = count.reshape(()).astype(jnp.int32)
+  start_offset = jnp.asarray(start_offset, dtype=jnp.int32).reshape(())
   scores_f32 = scores_flat_M.astype(_F32)
 
   def body(start, acc):
     slots, valid, tok, gs = _window_tables(
-        slot_pad, group_sizes_e, count, start, cap=cap, top_k=top_k
+        slot_pad,
+        group_sizes_e,
+        count,
+        start,
+        start_offset=start_offset,
+        cap=cap,
+        top_k=top_k,
     )
     rows = _gather_rows(x_all, tok, valid, cap)
     w_rows = jnp.where(valid, scores_f32[jnp.where(valid, slots, 0)], 0.0)
@@ -236,6 +228,7 @@ def overflow_bwd_impl(
     cap: int,
     top_k: int,
     activation: str,
+    start_offset=0,
     use_pallas: bool = False,
     interpret: bool = False,
     fori: bool = False,
@@ -248,12 +241,19 @@ def overflow_bwd_impl(
   m = scores_flat_M.shape[0]
   slot_pad = jnp.pad(slot_order_M.astype(jnp.int32), (0, cap))
   count = count.reshape(()).astype(jnp.int32)
+  start_offset = jnp.asarray(start_offset, dtype=jnp.int32).reshape(())
   scores_f32 = scores_flat_M.astype(_F32)
 
   def body(start, carry):
     dx, ds, dw1, dw3, dw2 = carry
     slots, valid, tok, gs = _window_tables(
-        slot_pad, group_sizes_e, count, start, cap=cap, top_k=top_k
+        slot_pad,
+        group_sizes_e,
+        count,
+        start,
+        start_offset=start_offset,
+        cap=cap,
+        top_k=top_k,
     )
     rows = _gather_rows(x_all, tok, valid, cap)
     w_rows = jnp.where(valid, scores_f32[jnp.where(valid, slots, 0)], 0.0)
@@ -277,22 +277,28 @@ def overflow_bwd_impl(
     return (
         dx,
         ds,
-        dw1 + d1.astype(dw1.dtype),
-        dw3 + d3.astype(dw3.dtype),
-        dw2 + d2.astype(dw2.dtype),
+        dw1 + d1.astype(_F32),
+        dw3 + d3.astype(_F32),
+        dw2 + d2.astype(_F32),
     )
 
   init = (
       jnp.zeros_like(x_all),
       jnp.zeros((m,), _F32),
-      jnp.zeros_like(w1),
-      jnp.zeros_like(w3),
-      jnp.zeros_like(w2),
+      jnp.zeros(w1.shape, _F32),
+      jnp.zeros(w3.shape, _F32),
+      jnp.zeros(w2.shape, _F32),
   )
   dx, ds, dw1, dw3, dw2 = _run_windows(
       body, init, count, cap=cap, fori=fori, max_windows=max_windows
   )
-  return dx, ds.astype(scores_flat_M.dtype), dw1, dw3, dw2
+  return (
+      dx,
+      ds.astype(scores_flat_M.dtype),
+      dw1.astype(w1.dtype),
+      dw3.astype(w3.dtype),
+      dw2.astype(w2.dtype),
+  )
 
 
 def _roe_overflow_fwd_jax(
@@ -305,15 +311,11 @@ def _roe_overflow_fwd_jax(
     slot_order_M: jax.Array,
     group_sizes_e: jax.Array,
     count_1: jax.Array,
+    start_offset_1: jax.Array,
     cap: int,
     top_k: int,
     gelu_tanh: bool,
     use_pallas: bool,
-    fori: bool,
-    max_windows: int,
-    tile_m: int,
-    tile_k: int,
-    tile_n: int,
 ) -> jax.Array:
   return overflow_fwd_impl(
       partial,
@@ -328,10 +330,8 @@ def _roe_overflow_fwd_jax(
       cap=cap,
       top_k=top_k,
       activation="gelu_tanh" if gelu_tanh else "silu",
+      start_offset=start_offset_1,
       use_pallas=use_pallas,
-      fori=fori,
-      max_windows=max_windows,
-      tiles=(tile_m, tile_k, tile_n),
   )
 
 
@@ -345,15 +345,11 @@ def _roe_overflow_bwd_jax(
     slot_order_M: jax.Array,
     group_sizes_e: jax.Array,
     count_1: jax.Array,
+    start_offset_1: jax.Array,
     cap: int,
     top_k: int,
     gelu_tanh: bool,
     use_pallas: bool,
-    fori: bool,
-    max_windows: int,
-    tile_m: int,
-    tile_k: int,
-    tile_n: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
   return overflow_bwd_impl(
       grad_out,
@@ -368,10 +364,8 @@ def _roe_overflow_bwd_jax(
       cap=cap,
       top_k=top_k,
       activation="gelu_tanh" if gelu_tanh else "silu",
+      start_offset=start_offset_1,
       use_pallas=use_pallas,
-      fori=fori,
-      max_windows=max_windows,
-      tiles=(tile_m, tile_k, tile_n),
   )
 
 
@@ -380,41 +374,9 @@ def _roe_overflow_bwd_jax(
 _roe_overflow_fwd = pallas.jax_op(
     "tt_moe::roe_overflow_fwd", _roe_overflow_fwd_jax
 )
-_roe_overflow_fwd_donated = pallas.jax_op(
-    "tt_moe::roe_overflow_fwd_donated",
-    _roe_overflow_fwd_jax,
-    donate_argnums=(0,),
-)
 _roe_overflow_bwd = pallas.jax_op(
     "tt_moe::roe_overflow_bwd", _roe_overflow_bwd_jax
 )
-
-
-def overflow_env_config(num_slots: int, cap: int) -> dict:
-  """The ``TT_EP_OVERFLOW_*`` settings (see the module docstring)."""
-  impl = os.environ.get("TT_EP_OVERFLOW_IMPL", "while").strip().lower()
-  if impl not in ("while", "fori"):
-    raise ValueError(
-        f"TT_EP_OVERFLOW_IMPL must be 'while' or 'fori', got {impl!r}"
-    )
-  worst_windows = max(-(-(num_slots - cap) // cap), 0) if cap > 0 else 0
-  max_windows = int(os.environ.get("TT_EP_OVERFLOW_MAX_WINDOWS", "0"))
-  if max_windows <= 0 or max_windows > worst_windows:
-    max_windows = worst_windows
-  tiles_str = os.environ.get("TT_EP_OVERFLOW_TILES", "0,0,0")
-  tiles = tuple(int(t) for t in tiles_str.split(","))
-  if len(tiles) != 3 or any(t < 0 or (t and t % 128) for t in tiles):
-    raise ValueError(
-        "TT_EP_OVERFLOW_TILES must be 3 comma-separated multiples of"
-        f" 128 (0 = auto), got {tiles_str!r}"
-    )
-  donate = os.environ.get("TT_EP_OVERFLOW_DONATE", "0") == "1"
-  return dict(
-      fori=impl == "fori",
-      max_windows=max_windows,
-      tiles=tiles,
-      donate=donate,
-  )
 
 
 class _RoEOverflowTail(torch.autograd.Function):
@@ -432,35 +394,45 @@ class _RoEOverflowTail(torch.autograd.Function):
       slot_order_M,
       group_sizes_e,
       count_1,
+      start_offset_1,
       cap,
       top_k,
       activation,
   ):
-    env = overflow_env_config(slot_order_M.shape[0], cap)
+    if activation not in ("silu", "gelu_tanh"):
+      raise ValueError(f"unsupported overflow activation {activation!r}")
+    partial = partial.contiguous()
+    x_all = x_all.contiguous()
+    scores_flat_M = scores_flat_M.contiguous()
     static = (
         cap,
         top_k,
         activation == "gelu_tanh",
         partial.device.type == "tpu",
-        env["fori"],
-        env["max_windows"],
-        *env["tiles"],
     )
-    fwd = _roe_overflow_fwd_donated if env["donate"] else _roe_overflow_fwd
-    out = fwd(
+    out = _roe_overflow_fwd(
         partial,
-        x_all.contiguous(),
-        scores_flat_M.contiguous(),
+        x_all,
+        scores_flat_M,
         w1,
         w3,
         w2,
         slot_order_M,
         group_sizes_e,
         count_1,
+        start_offset_1,
         *static,
     )
     ctx.save_for_backward(
-        x_all, scores_flat_M, w1, w3, w2, slot_order_M, group_sizes_e, count_1
+        x_all,
+        scores_flat_M,
+        w1,
+        w3,
+        w2,
+        slot_order_M,
+        group_sizes_e,
+        count_1,
+        start_offset_1,
     )
     ctx.cfg = static
     return out
@@ -470,12 +442,17 @@ class _RoEOverflowTail(torch.autograd.Function):
     dx, ds, dw1, dw3, dw2 = _roe_overflow_bwd(
         grad_out.contiguous(), *ctx.saved_tensors, *ctx.cfg
     )
-    return (grad_out, dx, ds, dw1, dw3, dw2) + (None,) * 6
+    return (grad_out, dx, ds, dw1, dw3, dw2) + (None,) * 7
 
 
 def roe_overflow_tail(partial, routing, weights, activation="silu"):
   """TPU overflow tail; see ``components/ep_overflow.overflow_tail``."""
   w1, w3, w2 = weights
+  start_offset_1 = (
+      routing.start_offset.reshape(1).to(torch.int32)
+      if routing.start_offset is not None
+      else routing.count_total.new_zeros((1,), dtype=torch.int32)
+  )
   return _RoEOverflowTail.apply(
       partial,
       routing.x_all_G,
@@ -486,6 +463,7 @@ def roe_overflow_tail(partial, routing, weights, activation="silu"):
       routing.slot_order_M,
       routing.group_sizes_e,
       routing.count_total.reshape(1).to(torch.int32),
+      start_offset_1,
       routing.cap,
       routing.top_k,
       activation,

@@ -1162,8 +1162,7 @@ def _repack_2d_to_3d_valid_tc(
 # --- PyTorch <-> JAX Custom Operators (@pallas.jax_op) ---
 
 
-@pallas.jax_op("tt_moe::roe_routing_metadata")
-def _roe_routing_metadata_tpu(
+def _roe_routing_metadata_impl(
     ids_flat_M: jax.Array,
     ep_rank_1: jax.Array,
     num_experts: int,
@@ -1173,6 +1172,9 @@ def _roe_routing_metadata_tpu(
     cap: int,
     reduce_block_size: int,
 ) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
     jax.Array,
     jax.Array,
     jax.Array,
@@ -1199,13 +1201,18 @@ def _roe_routing_metadata_tpu(
   clamped_offsets_ep1 = jnp.minimum(local_offsets_ep1, start + cap)
   local_group_sizes_e = jnp.diff(clamped_offsets_ep1).astype(jnp.int32)
   count = (clamped_offsets_ep1[local_num_experts] - start).astype(jnp.int32)
+  unclamped_group_sizes_e = jnp.diff(local_offsets_ep1).astype(jnp.int32)
+  unclamped_count = (local_offsets_ep1[local_num_experts] - start).astype(
+      jnp.int32
+  )
 
-  token_ids_sorted_M = (slot_order_M // top_k).astype(jnp.int32)
+  slot_order_i32_M = slot_order_M.astype(jnp.int32)
+  token_ids_sorted_M = (slot_order_i32_M // top_k).astype(jnp.int32)
   iota_cap = jnp.arange(cap, dtype=jnp.int32)
   valid_cap = iota_cap < count
   if m > 0:
     safe_idx = jnp.where(valid_cap, jnp.minimum(start + iota_cap, m - 1), 0)
-    window_slot_order_cap = slot_order_M[safe_idx].astype(jnp.int32)
+    window_slot_order_cap = slot_order_i32_M[safe_idx]
   else:
     window_slot_order_cap = jnp.zeros((cap,), dtype=jnp.int32)
 
@@ -1227,6 +1234,74 @@ def _roe_routing_metadata_tpu(
       meta.src_rows,
       meta.tokens,
       meta.blocks,
+      slot_order_i32_M,
+      unclamped_group_sizes_e,
+      unclamped_count,
+  )
+
+
+@pallas.jax_op("tt_moe::roe_routing_metadata")
+def _roe_routing_metadata_tpu(
+    ids_flat_M: jax.Array,
+    ep_rank_1: jax.Array,
+    num_experts: int,
+    ep_size: int,
+    top_k: int,
+    num_out_tokens: int,
+    cap: int,
+    reduce_block_size: int,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  return _roe_routing_metadata_impl(
+      ids_flat_M,
+      ep_rank_1,
+      num_experts,
+      ep_size,
+      top_k,
+      num_out_tokens,
+      cap,
+      reduce_block_size,
+  )[:7]
+
+
+@pallas.jax_op("tt_moe::roe_routing_metadata_with_overflow")
+def _roe_routing_metadata_with_overflow_tpu(
+    ids_flat_M: jax.Array,
+    ep_rank_1: jax.Array,
+    num_experts: int,
+    ep_size: int,
+    top_k: int,
+    num_out_tokens: int,
+    cap: int,
+    reduce_block_size: int,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  return _roe_routing_metadata_impl(
+      ids_flat_M,
+      ep_rank_1,
+      num_experts,
+      ep_size,
+      top_k,
+      num_out_tokens,
+      cap,
+      reduce_block_size,
   )
 
 
@@ -1602,6 +1677,45 @@ def roe_compute_routing(
   if ep_rank_1.dtype != torch.int32:
     ep_rank_1 = ep_rank_1.to(torch.int32)
   return _roe_routing_metadata_tpu(
+      ids_flat_M.contiguous(),
+      ep_rank_1.contiguous(),
+      num_experts,
+      ep_size,
+      top_k,
+      num_out_tokens,
+      cap,
+      reduce_block_size,
+  )
+
+
+def roe_compute_routing_with_overflow(
+    ids_flat_M: torch.Tensor,
+    ep_rank_1: torch.Tensor,
+    *,
+    num_experts: int,
+    ep_size: int,
+    top_k: int,
+    num_out_tokens: int,
+    cap: int,
+    reduce_block_size: int,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+  """Computes RoE routing metadata plus unclamped overflow tables on TPU."""
+  if ids_flat_M.dtype != torch.int32:
+    ids_flat_M = ids_flat_M.to(torch.int32)
+  if ep_rank_1.dtype != torch.int32:
+    ep_rank_1 = ep_rank_1.to(torch.int32)
+  return _roe_routing_metadata_with_overflow_tpu(
       ids_flat_M.contiguous(),
       ep_rank_1.contiguous(),
       num_experts,

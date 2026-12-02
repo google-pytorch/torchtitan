@@ -61,6 +61,7 @@ class EpOverflowRouting:
   count_total: torch.Tensor
   cap: int
   top_k: int
+  start_offset: torch.Tensor | None = None
 
 
 def local_routing(
@@ -112,8 +113,13 @@ def _window_reference(
   device = acc_G.device
   idx = start + torch.arange(cap, device=device, dtype=torch.int32)
   valid = idx < routing.count_total
+  slot_idx = (
+      idx + routing.start_offset.to(torch.int32).reshape(())
+      if routing.start_offset is not None
+      else idx
+  )
   slots = torch.index_select(
-      routing.slot_order_M, 0, torch.clamp(idx, max=max(m - 1, 0)).long()
+      routing.slot_order_M, 0, torch.clamp(slot_idx, max=max(m - 1, 0)).long()
   )
   tok = torch.where(valid, slots // top_k, torch.zeros_like(slots)).long()
   x_flat = routing.x_all_G.reshape(routing.x_all_G.shape[0], -1)

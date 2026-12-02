@@ -49,7 +49,6 @@ from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh
 from torchtitan.experiments.tpu.components.ep_overflow import (
     EpOverflowMode,
     EpOverflowRouting,
-    local_routing,
     overflow_tail,
     overflow_tail_weights,
 )
@@ -780,6 +779,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       x_all_G: torch.Tensor,
       scores_all_GK: torch.Tensor,
       cap: int,
+      start_offset: torch.Tensor | None = None,
   ) -> EpOverflowRouting | None:
     """Overflow tail routing under ``ep_overflow_mode="chunked"``, else None."""
     if tables is None:
@@ -793,6 +793,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         count_total=count_total,
         cap=cap,
         top_k=self.top_k,
+        start_offset=start_offset,
     )
 
   def _apply_overflow_tail(
@@ -805,7 +806,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       raise RuntimeError(
           "ep_overflow_mode='chunked' dispatch metadata reached combine"
           " without expert weights; TpuRoutedExperts attaches them"
-          " (attach_overflow_weights)."
+          " (_attach_overflow_weights)."
       )
     return overflow_tail(
         partial_G,
@@ -1053,6 +1054,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # pylint: disable=g-import-not-at-top
     from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
         roe_compute_routing,
+        roe_compute_routing_with_overflow,
         roe_gather_out_2d,
         roe_gather_row_scales,
         roe_sort_gather,
@@ -1108,40 +1110,67 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         ids_i32_TK = topk_expert_ids_TK.to(torch.int32).contiguous()
         with annotate_region(MOE_ROUTING):
           ids_all_GK = _ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
-        (
-            num_global_tokens_per_local_expert_e,
-            token_ids_sorted_M,
-            window_slot_order_cap,
-            start_count_2,
-            src_rows,
-            tokens,
-            blocks,
-        ) = roe_compute_routing(
-            ids_all_GK.reshape(-1),
-            rank_idx_i32,
-            num_experts=self.num_experts,
-            ep_size=ep_size,
-            top_k=self.top_k,
-            num_out_tokens=g_tokens,
-            cap=cap,
-            reduce_block_size=reduce_block,
-        )
-        valid_count = start_count_2[1]
         overflow_tables = None
+        overflow_start = None
         if is_capped and self.ep_overflow_mode == "chunked":
-          # Nothing is dropped: the overflow tail runs the routes past `cap`.
-          overflow_tables = local_routing(
-              ids_all_GK.reshape(-1), rank_idx_i32, e
+          (
+              num_global_tokens_per_local_expert_e,
+              token_ids_sorted_M,
+              window_slot_order_cap,
+              start_count_2,
+              src_rows,
+              tokens,
+              blocks,
+              slot_order_M,
+              unclamped_group_sizes_e,
+              unclamped_count,
+          ) = roe_compute_routing_with_overflow(
+              ids_all_GK.reshape(-1),
+              rank_idx_i32,
+              num_experts=self.num_experts,
+              ep_size=ep_size,
+              top_k=self.top_k,
+              num_out_tokens=g_tokens,
+              cap=cap,
+              reduce_block_size=reduce_block,
           )
+          # Nothing is dropped: the overflow tail runs the routes past `cap`.
+          overflow_tables = (
+              slot_order_M,
+              unclamped_group_sizes_e,
+              unclamped_count,
+          )
+          overflow_start = start_count_2[0]
+          valid_count = start_count_2[1]
           dropped_count = valid_count.new_zeros(())
-        elif is_capped:
-          rel_ids_GK = ids_all_GK - rank_idx_i32 * e
-          unclamped_count = (
-              (rel_ids_GK >= 0) & (rel_ids_GK < e)
-          ).sum(dtype=torch.int32)
-          dropped_count = unclamped_count - valid_count
         else:
-          dropped_count = valid_count.new_zeros(())
+          (
+              num_global_tokens_per_local_expert_e,
+              token_ids_sorted_M,
+              window_slot_order_cap,
+              start_count_2,
+              src_rows,
+              tokens,
+              blocks,
+          ) = roe_compute_routing(
+              ids_all_GK.reshape(-1),
+              rank_idx_i32,
+              num_experts=self.num_experts,
+              ep_size=ep_size,
+              top_k=self.top_k,
+              num_out_tokens=g_tokens,
+              cap=cap,
+              reduce_block_size=reduce_block,
+          )
+          valid_count = start_count_2[1]
+          if is_capped:
+            rel_ids_GK = ids_all_GK - rank_idx_i32 * e
+            unclamped_count = (
+                (rel_ids_GK >= 0) & (rel_ids_GK < e)
+            ).sum(dtype=torch.int32)
+            dropped_count = unclamped_count - valid_count
+          else:
+            dropped_count = valid_count.new_zeros(())
         self._record_dropped_count(x_TD, dropped_count)
 
       with annotate_region(MOE_EP_DISPATCH):
@@ -1191,7 +1220,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           reduce_block_size=reduce_block,
           zero_pad_tail=self.roe_zero_pad_tail,
           overflow=self._overflow_routing(
-              overflow_tables, x_all_GD, scores_all_GK, cap
+              overflow_tables,
+              x_all_GD,
+              scores_all_GK,
+              cap,
+              start_offset=overflow_start,
           ),
       )
       return routed_input_RD, num_global_tokens_per_local_expert_e, metadata
@@ -1252,11 +1285,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             zero_pad_tail=metadata.zero_pad_tail,
             out_3d=self.roe_3d_tokens,
         )
-      if metadata.overflow is not None:
-        partial_shape = partial_GD.shape
-        partial_GD = self._apply_overflow_tail(
-            partial_GD.reshape(metadata.num_global_tokens, -1), metadata
-        ).reshape(partial_shape)
+      partial_GD = self._apply_overflow_tail(partial_GD, metadata)
       # With `roe_3d_tokens`, `partial_GD` is `[G, D // 128, 128]`: reduce-
       # scatter it in that layout and reshape only this rank's tokens back.
       out_TD = _EpReduceScatter.apply(partial_GD, self.ep_mesh, pg)
@@ -1806,33 +1835,51 @@ class TpuRoutedExperts(RoutedExperts):
             num_local_tokens_per_expert_E,
         )
     )
-    expert_kwargs = {}
-    if pre_unsharded_weights is not None:
-      expert_kwargs["pre_unsharded_weights"] = pre_unsharded_weights
-    if self.scale_before_down_proj:
-      if not isinstance(metadata, TpuEpDispatchMetadata):
-        raise ValueError(
-            "EP scale_before_down_proj requires TPU EP dispatch metadata, got"
-            f" {type(metadata).__name__}"
-        )
-      if metadata.row_scale_R is None:
-        raise ValueError(
-            "scale_before_down_proj expected EP dispatch metadata with"
-            " row_scale_R populated"
-        )
-      expert_kwargs["row_scale_R"] = metadata.row_scale_R
+    has_overflow = (
+        isinstance(metadata, TpuEpDispatchMetadata)
+        and metadata.overflow is not None
+    )
     with maybe_set_sparse_mesh():
+      if (
+          has_overflow
+          and pre_unsharded_weights is None
+          and hasattr(self.inner_experts, "unshard_weights")
+      ):
+        # Unshard once for both chunk 0 and the overflow tail; FSDP2 would
+        # reshard on return, so chunked overflow with FSDP2 is rejected.
+        if isinstance(self.inner_experts, FSDPModule):
+          raise NotImplementedError(
+              "ep_overflow_mode='chunked' needs SimpleFSDP"
+              " (--parallelism.use_simple_fsdp) so chunk 0 and the overflow"
+              " tail share one expert weight all-gather."
+          )
+        pre_unsharded_weights = self.inner_experts.unshard_weights()
+      expert_kwargs = {}
+      if pre_unsharded_weights is not None:
+        expert_kwargs["pre_unsharded_weights"] = pre_unsharded_weights
+      if self.scale_before_down_proj:
+        if not isinstance(metadata, TpuEpDispatchMetadata):
+          raise ValueError(
+              "EP scale_before_down_proj requires TPU EP dispatch metadata, got"
+              f" {type(metadata).__name__}"
+          )
+        if metadata.row_scale_R is None:
+          raise ValueError(
+              "scale_before_down_proj expected EP dispatch metadata with"
+              " row_scale_R populated"
+          )
+        expert_kwargs["row_scale_R"] = metadata.row_scale_R
       routed_output_RD = self.inner_experts(
           routed_input_RD, num_tokens_per_expert_e, **expert_kwargs
       )
-    combine_metadata = (
-        replace(metadata, row_scale_applied=True)
-        if self.scale_before_down_proj
-        else metadata
-    )
-    combine_metadata = self._attach_overflow_weights(
-        combine_metadata, pre_unsharded_weights
-    )
+      combine_metadata = (
+          replace(metadata, row_scale_applied=True)
+          if self.scale_before_down_proj
+          else metadata
+      )
+      combine_metadata = self._attach_overflow_weights(
+          combine_metadata, pre_unsharded_weights
+      )
     out_TD = self.token_dispatcher.combine(
         routed_output_RD, combine_metadata, x_TD
     )

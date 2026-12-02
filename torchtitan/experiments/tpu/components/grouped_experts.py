@@ -375,6 +375,11 @@ class TpuGroupedExperts(GroupedExperts):
         EP path passes its per-chunk view so the gradients accumulate with the
         chunk-0 experts'); otherwise ``unshard_weights`` runs here.
         """
+        if self.use_fp8_grouped_mm:
+            raise NotImplementedError(
+                "ep_overflow_mode='chunked' does not support"
+                " use_fp8_grouped_mm=True."
+            )
         if not self.use_pallas_grouped_mm:
             w1_EFD, w2_EDF, w3_EFD = (
                 pre_unsharded_weights

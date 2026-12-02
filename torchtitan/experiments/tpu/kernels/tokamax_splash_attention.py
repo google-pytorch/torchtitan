@@ -78,8 +78,10 @@ class TokamaxConfig:
 
   @classmethod
   def update(cls, **kwargs):
+    # [wenjung scan patch] only touch attributes that change: an unchanged update must stay side-effect free so it
+    # can run inside the scan higher-order op (dynamo refuses non-nullified class-attribute mutation there).
     for k, v in kwargs.items():
-      if v is not None:
+      if v is not None and getattr(cls, k, None) != v:
         setattr(cls, k, v)
 
 
@@ -767,3 +769,18 @@ def splash_sdpa(
 
 # Names defined on TokamaxConfig (see the scan patch in splash_sdpa's conflict check).
 _TOKAMAX_CONFIG_ATTRS = frozenset(n for n in dir(TokamaxConfig) if not n.startswith("_"))
+
+
+def pre_apply_env_tokamax_config():
+  """[wenjung scan patch] Apply the env-derived tiling (TT_SPLASH_USE_TOKAMAX=1) eagerly, outside any trace."""
+  import os as _os  # pylint: disable=g-import-not-at-top
+  if _os.environ.get("TT_SPLASH_USE_TOKAMAX", "0") != "1":
+    return
+  from torchtitan.experiments.tpu.kernels.splash_attention import tokamax_env_config  # pylint: disable=g-import-not-at-top
+  TokamaxConfig.update(**tokamax_env_config(1 << 30, None))
+
+
+try:
+  pre_apply_env_tokamax_config()
+except Exception as _e:  # pylint: disable=broad-except
+  logging.getLogger(__name__).warning("Tokamax env pre-apply failed: %s", _e)

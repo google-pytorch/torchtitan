@@ -32,7 +32,8 @@ class GoodputConfig:
   # `<dump_folder>/<metrics.save_tb_folder>` (set in train.py).
   tensorboard_dir: str = ""
 
-  # Optional ideal step time, in seconds, used for step time deviation.
+  # Optional ideal step time, in seconds, used for the step time deviation that
+  # the cumulative uploader reports.
   configured_ideal_step_time: Optional[float] = None
 
   # Upload goodput metrics to Google Cloud Monitoring.

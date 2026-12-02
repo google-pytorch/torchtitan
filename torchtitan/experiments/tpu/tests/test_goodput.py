@@ -283,7 +283,7 @@ class CheckpointerTest(_GoodputTestCase):
     self.assertEqual(entry["directory"], "/tmp/ckpt")
     self.assertEqual(entry["job_name"], "run")
     self.assertTrue(entry["synchronous"])
-    # Every key ml-goodput-measurement 0.2.3 reads must be present.
+    # Every key the library's checkpoint calculator reads must be present.
     for key in (
         "checkpoint_manager_blocking_duration_secs",
         "wait_for_prev_duration_secs",

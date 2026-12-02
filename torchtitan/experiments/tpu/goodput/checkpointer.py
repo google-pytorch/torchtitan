@@ -70,10 +70,9 @@ def _record_save(
 ) -> None:
   """Records one blocking checkpoint save, in the shape Orbax writes.
 
-  The library's checkpoint calculator reads these keys (all of them are
-  required by ml-goodput-measurement 0.2.3) and reports their total as
-  `UNPRODUCTIVE_CHECKPOINT_SAVE_TIME`. It averages entries with the same step,
-  so each step must get at most one entry.
+  The library's checkpoint calculator reads these keys and reports their total
+  as `UNPRODUCTIVE_CHECKPOINT_SAVE_TIME`. It averages entries with the same
+  step, so each step must get at most one entry.
   """
   total = wait_for_prev_secs + get_old_steps_secs + checkpointer_blocking_secs
   if total <= 0:
@@ -214,10 +213,8 @@ class GoodputCheckpointer:
       return False
     try:
       # The final save (`last_step=True`) is recorded like any other; it falls
-      # in the last step's window, which counts once `job_end_time` is read.
-      # TODO: if `job_end_time` is not readable yet at the monitor's final
-      # query, ml-goodput-measurement 0.2.3 still subtracts this save, so
-      # productive time comes out low by its duration.
+      # in the last step's window, and is subtracted from productive time only
+      # once that step is complete, i.e. once `job_end_time` is read.
       return bool(should_save(curr_step, last_step))
     except TypeError as e:
       # `_should_save` is private upstream API; if its signature changes, skip

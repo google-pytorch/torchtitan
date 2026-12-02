@@ -185,6 +185,9 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # slice. Patterns match parameter FQNs; an empty tuple disables the rewrite.
   fsdp_allreduce_slice_parameter_patterns: tuple[str, ...] = ()
   fsdp_allreduce_slice_max_input_bytes: int = 0
+  # With scan: in each scan body, bundle each layer's gradient reduce-scatters
+  # whose input is at most this many bytes into one reduce-scatter. 0 disables.
+  scan_bucket_reduce_scatter_max_input_bytes: int = 0
 
 
 def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
@@ -434,6 +437,12 @@ def apply_tpu_graph_trainer_model_transforms(
     )
   _validate_tpu_selective(config)
   _validate_scan_offload(config)
+  bucket_bytes = compile_config.scan_bucket_reduce_scatter_max_input_bytes
+  if bucket_bytes < 0 or (bucket_bytes and not compile_config.use_scan_layers):
+    raise ValueError(
+        "compile.scan_bucket_reduce_scatter_max_input_bytes must be 0, or "
+        "positive with --compile.use-scan-layers"
+    )
 
   if not compile_config.use_scan_layers:
     return

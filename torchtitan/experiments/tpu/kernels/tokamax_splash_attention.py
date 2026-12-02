@@ -714,10 +714,12 @@ def splash_sdpa(
       "use_fused_bwd_kernel": use_fused_bwd_kernel, "use_vmap_bwd": use_vmap_bwd,
       "q_layout": q_layout, "k_layout": k_layout, "v_layout": v_layout,
   }
+  # [wenjung scan patch] no hasattr() on a missing class attribute here: under the scan HOP dynamo traces this
+  # function and hasattr(TokamaxConfig, "block_dkv") raises AttributeError (a fatal graph break inside scan).
   _conflicts = {
       k: (v, getattr(TokamaxConfig, k))
       for k, v in _passed.items()
-      if v is not None and hasattr(TokamaxConfig, k) and v != getattr(TokamaxConfig, k)
+      if v is not None and k in _TOKAMAX_CONFIG_ATTRS and v != getattr(TokamaxConfig, k)
   }
   if _conflicts:
     raise ValueError(
@@ -758,3 +760,7 @@ def splash_sdpa(
       *_kernel_config_args(),
   )
   return out
+
+
+# Names defined on TokamaxConfig (see the scan patch in splash_sdpa's conflict check).
+_TOKAMAX_CONFIG_ATTRS = frozenset(n for n in dir(TokamaxConfig) if not n.startswith("_"))

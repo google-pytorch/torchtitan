@@ -898,7 +898,28 @@ class GraphSplitTest(absltest.TestCase):
       launches = [
           i for i, n in enumerate(ops) if collectives_lib.is_gather(n)
       ]
-      if not launches or call.target == "submod_0":
+      if not launches:
+        continue
+      if call.target == "submod_0":
+        # Partition 0 keeps its own layer-0 gather launches ahead of the
+        # prefetched layer-1 gathers.
+        local_idx = [
+            i
+            for i in launches
+            if any(
+                u.op != "output" and not collectives_lib.is_wait_tensor(u)
+                for u in ops[i].users
+            )
+            or any(
+                any(w.op != "output" for w in u.users)
+                for u in ops[i].users
+                if collectives_lib.is_wait_tensor(u)
+            )
+        ]
+        prefetched_idx = [i for i in launches if i not in local_idx]
+        self.assertTrue(local_idx)
+        self.assertTrue(prefetched_idx)
+        self.assertLess(max(local_idx), min(prefetched_idx))
         continue
       feeds = set()
       for i in launches:
@@ -920,6 +941,62 @@ class GraphSplitTest(absltest.TestCase):
     for call in chunked.module.graph.nodes:
       if call.op == "call_module":
         chunked.module.get_submodule(call.target).graph.lint()
+
+  def test_prefetch_hoist_ignores_activation_gathers_and_preserves_order(self):
+    """Hoist stays ahead of activation gathers and never moves nodes forward."""
+    g = torch.fx.Graph()
+    x = g.placeholder("x")
+    x.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
+    weights = []
+    for layer in range(3):
+      w = g.placeholder(f"w_{layer}")
+      w.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
+      weights.append(w)
+    cur = x
+    for layer in range(3):
+      fqn = f"layers.{layer}.proj"
+      w_ag = g.call_function(
+          torch.ops._c10d_functional.all_gather_into_tensor.default,
+          args=(weights[layer], 2, "fsdp_pg"),
+      )
+      w_ag.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
+      w_ag.meta["custom"] = {"module_fqn": fqn}
+      w_wait = g.call_function(
+          torch.ops._c10d_functional.wait_tensor.default, args=(w_ag,)
+      )
+      w_wait.meta["val"] = w_ag.meta["val"]
+      w_wait.meta["custom"] = {"module_fqn": fqn}
+      # Layer 1 has an activation all-gather (e.g. CP K/V) before compute.
+      if layer == 1:
+        act_ag = g.call_function(
+            torch.ops._c10d_functional.all_gather_into_tensor.default,
+            args=(cur, 2, "cp_pg"),
+        )
+        act_ag.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
+        act_ag.meta["custom"] = {"module_fqn": fqn}
+        act_wait = g.call_function(
+            torch.ops._c10d_functional.wait_tensor.default, args=(act_ag,)
+        )
+        act_wait.meta["val"] = act_ag.meta["val"]
+        act_wait.meta["custom"] = {"module_fqn": fqn}
+        cur = act_wait
+      cur = g.call_function(torch.ops.aten.add.Tensor, args=(cur, w_wait))
+      cur.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
+      cur.meta["custom"] = {"module_fqn": fqn}
+    g.output(cur)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    chunked = split_forward_graph_by_layer(
+        gm, 1, prefetch_parameter_gathers=True
+    )
+    # In submod_1 (layer 1), layer 2's prefetched param gather must be hoisted
+    # ahead of layer 1's CP activation all-gather.
+    submod_1 = chunked.module.get_submodule("submod_1")
+    ops = [n for n in submod_1.graph.nodes if n.op == "call_function"]
+    gathers = [n for n in ops if collectives_lib.is_gather(n)]
+    self.assertEqual(len(gathers), 2)
+    self.assertEqual(gathers[0].args[2], "fsdp_pg")
+    self.assertEqual(gathers[1].args[2], "cp_pg")
+    submod_1.graph.lint()
 
   def test_partition_layouts_reuse_one_simple_fsdp_trace(self):
     """Check forward, by-layer, and pipelined four-layer layouts.

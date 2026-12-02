@@ -572,6 +572,7 @@ def _preserves_numel(view: torch.fx.Node) -> bool:
 
 
 _HOIST_META = "tt_prefetch_hoist"
+_LOCAL_GATHER_META = "tt_local_param_gather"
 
 
 def _downstream_of_waits(chain_nodes: set[torch.fx.Node]) -> set[torch.fx.Node]:
@@ -603,6 +604,7 @@ def _prefetch_forward_parameter_gathers(
   hoisted_any = False
   for node in gm.graph.nodes:
     node.meta.pop(_HOIST_META, None)
+    node.meta.pop(_LOCAL_GATHER_META, None)
   chains = collect_collective_chains(gm)
   roles = classify_fsdp_roles(chains)
   ordered = sorted(set(partition_map.values()))
@@ -625,6 +627,7 @@ def _prefetch_forward_parameter_gathers(
     target = prev_partition[min(user_partitions)]
     current = {partition_map[node] for node in chain_nodes}
     if current == {target}:
+      launch.meta[_LOCAL_GATHER_META] = True
       continue
     partition_map.update(dict.fromkeys(chain_nodes, target))
     for nodes in layer_nodes.values():
@@ -654,7 +657,14 @@ def _prefetch_forward_parameter_gathers(
 
 
 def _hoist_prefetched_gathers(parent: torch.fx.GraphModule) -> None:
-  """Move prefetched parameter-gather launches to right after placeholders."""
+  """Move prefetched parameter-gather launches to the start of each submodule.
+
+  If the submodule already has non-moved parameter gathers that its own compute
+  needs first (marked ``_LOCAL_GATHER_META``, e.g. partition 0's embedding or
+  layer-0 gathers), place the prefetched gathers right after those launches
+  rather than ahead of them. Nodes are never moved forward past their current
+  position.
+  """
   hoisted = 0
   for call in parent.graph.nodes:
     if call.op != "call_module":
@@ -670,19 +680,29 @@ def _hoist_prefetched_gathers(parent: torch.fx.GraphModule) -> None:
       ):
         ok.add(n)
     early = [n for n in nodes if n in ok]
-    if not early:
-      continue
-    first_op = next(n for n in nodes if n.op != "placeholder")
-    for node in early:
-      if node is first_op:
-        first_op = node.next
-        continue
-      first_op.prepend(node)
+    if early:
+      last_local_gather = None
+      for n in nodes:
+        if n not in ok and n.meta.get(_LOCAL_GATHER_META, False):
+          last_local_gather = n
+      anchor = (
+          last_local_gather.next
+          if last_local_gather is not None
+          else next(n for n in nodes if n.op != "placeholder")
+      )
+      pos = {n: i for i, n in enumerate(nodes)}
+      anchor_pos = pos[anchor]
+      for node in early:
+        if pos[node] <= anchor_pos:
+          continue
+        anchor.prepend(node)
+      hoisted += len(early)
     for node in nodes:
       node.meta.pop(_HOIST_META, None)
-    child.graph.lint()
-    child.recompile()
-    hoisted += len(early)
+      node.meta.pop(_LOCAL_GATHER_META, None)
+    if early:
+      child.graph.lint()
+      child.recompile()
   logger.info("Hoisted %d prefetched parameter-gather nodes", hoisted)
 
 
@@ -826,6 +846,7 @@ def split_forward_graph_by_layer(
   )
   for node in gm.graph.nodes:
     node.meta.pop(_HOIST_META, None)
+    node.meta.pop(_LOCAL_GATHER_META, None)
   if hoisted_any:
     _hoist_prefetched_gathers(chunked.module)
   target_count = (

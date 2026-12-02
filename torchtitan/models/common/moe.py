@@ -1000,7 +1000,9 @@ class MoE(Module):
         # TODO: Activation Checkpointing has the side effect of double counting tokens_per_expert_E --
         #       first in the forward pass, and then in the backward pass. However, this has no
         #       effect on the expert bias update thanks to the torch.sign() operator.
-        if self.training:
+        # [wenjung scan patch] only count when the expert-bias balancer reads it: an in-place buffer update is an
+        # input mutation that the scan higher-order op refuses (the plugin sets load_balance_coeff=None).
+        if self.training and self.load_balance_coeff is not None:
             with torch.no_grad():
                 self.tokens_per_expert_E.add_(num_local_tokens_per_expert_E)
 

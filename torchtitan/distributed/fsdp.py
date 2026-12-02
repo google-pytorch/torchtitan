@@ -141,6 +141,12 @@ def get_fsdp_reshard_after_forward_policy(
             )
 
 
+def _cpu_offload_policy(dp_mesh: DeviceMesh) -> CPUOffloadPolicy:
+    # TODO: remove once torch_tpu fixes pinned host-device copies deadlocking
+    # against compiled activation-checkpointed blocks.
+    return CPUOffloadPolicy(pin_memory=dp_mesh.device_type != "tpu")
+
+
 def apply_fsdp_to_vision_encoder(
     vision_encoder: nn.Module,
     dp_mesh: DeviceMesh,
@@ -176,7 +182,7 @@ def apply_fsdp_to_vision_encoder(
         "dp_mesh_dims": dp_mesh_dims,
     }
     if cpu_offload:
-        fsdp_config["offload_policy"] = CPUOffloadPolicy()
+        fsdp_config["offload_policy"] = _cpu_offload_policy(dp_mesh)
     fully_shard(vision_encoder, **fsdp_config)
 
 
@@ -244,7 +250,7 @@ def apply_fsdp_to_decoder(
     if dp_mesh_dims is not None:
         fsdp_config["dp_mesh_dims"] = dp_mesh_dims
     if cpu_offload:
-        fsdp_config["offload_policy"] = CPUOffloadPolicy()
+        fsdp_config["offload_policy"] = _cpu_offload_policy(dp_mesh)
 
     reshard_after_forward = get_fsdp_reshard_after_forward_policy(
         reshard_after_forward_policy, pp_enabled

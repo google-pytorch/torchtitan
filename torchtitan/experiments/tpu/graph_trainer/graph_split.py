@@ -693,7 +693,11 @@ def _hoist_prefetched_gathers(parent: torch.fx.GraphModule) -> None:
       pos = {n: i for i, n in enumerate(nodes)}
       anchor_pos = pos[anchor]
       for node in early:
-        if pos[node] <= anchor_pos:
+        if node is anchor:
+          anchor = node.next
+          anchor_pos = pos[anchor]
+          continue
+        if pos[node] < anchor_pos:
           continue
         anchor.prepend(node)
       hoisted += len(early)

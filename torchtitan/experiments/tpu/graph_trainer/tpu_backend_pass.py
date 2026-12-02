@@ -39,6 +39,10 @@ from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
     apply_tpu_remat_fsdp_all_gather_schedule,
     apply_tpu_remat_schedule,
 )
+from torchtitan.experiments.tpu.graph_trainer.scan_layers import (
+    layer_roll_passes,
+    tag_memory_policy_before_roll,
+)
 # Imported for the side effect: they register TPU-only memory policies before
 # ``tag_with_memory_policy_pass`` looks them up by name.
 import torchtitan.experiments.tpu.graph_trainer.tpu_host_offload  # noqa: F401
@@ -543,9 +547,15 @@ def construct_tpu_transform_passes(
             "rematerialization and compile.enable_remat_barriers"
         )
 
+    scan_layers = config.compile.scan_layers
     if memory_policy and memory_policy != "none":
         passes.append(
-            functools.partial(tag_with_memory_policy_pass, config=config)
+            functools.partial(
+                tag_memory_policy_before_roll
+                if scan_layers
+                else tag_with_memory_policy_pass,
+                config=config,
+            )
         )
         # Same order as the CUDA pipeline in ``graph_trainer/passes.py``: tag,
         # then inject, then remat. A no-op unless the policy tagged something
@@ -571,7 +581,8 @@ def construct_tpu_transform_passes(
             )
         )
         passes.append(selective_activation_remat_pass)
-        if config.compile.enable_remat_barriers:
+        # With scan_layers the barriers go into the rolled backward loop body.
+        if config.compile.enable_remat_barriers and not scan_layers:
             passes.append(
                 functools.partial(
                     apply_tpu_remat_schedule,
@@ -602,6 +613,9 @@ def construct_tpu_transform_passes(
     )
     passes.append(apply_combine_barrier_pass)
     passes.append(apply_ep_chunk_barrier_pass)
+    if scan_layers:
+        # After remat, which picks the values the loops save for backward.
+        passes += layer_roll_passes(traced_result, config)
 
     if fsdp_barrier_policy != "none":
         model_config = config.model_spec.model

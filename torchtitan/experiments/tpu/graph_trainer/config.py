@@ -163,6 +163,18 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # run cannot resume across a flip of this flag.
   # https://github.com/google-pytorch/torchtitan/issues/21
   use_scan_layers: bool = False
+  # Prototype: run the decoder layers as one forward and one backward loop by
+  # rolling the traced step graph (``graph_trainer/scan_layers.py``).
+  # Parameters stay per layer, so names, checkpoints and optimizer state do
+  # not change. If the layers cannot be rolled, the step runs unrolled and
+  # the log says why.
+  scan_layers: bool = False
+  # Layers per loop step, for layers that repeat with a period (Qwen3.5:
+  # 3 GatedDeltaNet + 1 attention = 4).
+  scan_layers_period: int = 1
+  # Per-layer buffers that hold the same value in every layer, by FQN after
+  # ``layers.<i>.``: passed to the loop once instead of stacked per layer.
+  scan_layers_shared_buffers: tuple[str, ...] = ("attention.rope.cache",)
   # Make each layer's local parameter gradients a dependency of the next
   # layer's recomputation. This prevents XLA from starting the next layer and
   # retaining both layers' recompute workspaces at once. It can lower peak HBM
@@ -276,7 +288,7 @@ def _validate_scan_offload(config: "TpuGraphTrainer.Config") -> None:
   compile_config = config.compile
   names = compile_config.scan_offload
   if not (
-      compile_config.use_scan_layers
+      (compile_config.use_scan_layers or compile_config.scan_layers)
       and compile_config.memory_policy
       in ("full_and_scan_offload", "tpu_selective_and_offload")
   ):
@@ -350,6 +362,8 @@ def apply_tpu_graph_trainer_model_transforms(
   aot_only_options = []
   if compile_config.use_scan_layers:
     aot_only_options.append("compile.use_scan_layers")
+  if compile_config.scan_layers:
+    aot_only_options.append("compile.scan_layers")
   if compile_config.graph_split.enabled:
     aot_only_options.append("compile.graph_split.enabled")
   if compile_config.enable_remat_barriers:
@@ -394,6 +408,8 @@ def apply_tpu_graph_trainer_model_transforms(
   if (
       config.parallelism.fsdp_reshard_after_forward == "always"
       and not compile_config.use_scan_layers
+      # The rolled backward loop gathers each layer's weights in its body.
+      and not compile_config.scan_layers
       and not compile_config.graph_split.enabled
       and compile_config.fsdp_barrier_policy == "none"
   ):
@@ -406,7 +422,7 @@ def apply_tpu_graph_trainer_model_transforms(
 
   memory_policy = compile_config.memory_policy
   if (
-      compile_config.use_scan_layers
+      (compile_config.use_scan_layers or compile_config.scan_layers)
       and memory_policy.endswith("_and_offload")
       and memory_policy
       not in ("full_and_scan_offload", "tpu_selective_and_offload")
@@ -435,6 +451,9 @@ def apply_tpu_graph_trainer_model_transforms(
   _validate_tpu_selective(config)
   _validate_scan_offload(config)
 
+  if compile_config.scan_layers:
+    _use_scan_layers(config)
+    return
   if not compile_config.use_scan_layers:
     return
 
@@ -472,6 +491,43 @@ def apply_tpu_graph_trainer_model_transforms(
   )
   if not builds_layer_loop(config.model_spec.model):
     raise AssertionError("--compile.use-scan-layers did not produce a scan")
+
+
+def _use_scan_layers(config: "TpuGraphTrainer.Config") -> None:
+  """Check the options ``compile.scan_layers`` supports and tag the layers in
+  parallelize, before FSDP wraps them."""
+  compile_config = config.compile
+  unsupported = {
+      "compile.use_scan_layers": compile_config.use_scan_layers,
+      "compile.graph_split.enabled": compile_config.graph_split.enabled,
+      "compile.fsdp_barrier_policy": compile_config.fsdp_barrier_policy != "none",
+      # These passes match layer parameters by FQN on the top graph only.
+      "compile.fsdp_allreduce_slice_parameter_patterns": bool(
+          compile_config.fsdp_allreduce_slice_parameter_patterns
+      ),
+  }
+  if any(unsupported.values()):
+    raise ValueError(
+        "compile.scan_layers cannot be combined with "
+        + ", ".join(k for k, v in unsupported.items() if v)
+    )
+  if compile_config.scan_layers_period < 1:
+    raise ValueError("compile.scan_layers_period must be positive")
+  assert config.model_spec is not None
+  orig_parallelize_fn = config.model_spec.parallelize_fn
+  assert orig_parallelize_fn is not None
+
+  def parallelize_fn_with_scan_layers(
+      model: nn.Module, **kwargs: Any
+  ) -> nn.Module:
+    from torchtitan.experiments.tpu.graph_trainer.scan_layers import scan_layers
+
+    scan_layers(model.layers, period=compile_config.scan_layers_period)
+    return orig_parallelize_fn(model, **kwargs)
+
+  config.model_spec = dataclasses.replace(
+      config.model_spec, parallelize_fn=parallelize_fn_with_scan_layers
+  )
 
 
 __all__ = [

@@ -880,8 +880,8 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   Dropless: no ``ep_capacity_factor``, so each chunk's Ring-of-Experts buffer
   has the worst-case ``ep_degree * T * top_k`` rows and no route is dropped.
   The 8,192 tokens per rank run as eight 1,024-token chunks, which keeps that
-  buffer at 163,840 rows (measured dropless on TPU7x-4x4x8: 9.60% MFU,
-  7.75 s/step, 93.82 GiB HBM; recovering full dropless EP 16 throughput
+  buffer at 163,840 rows (measured dropless on TPU7x-4x4x8: 10.55% MFU,
+  7.06 s/step, 94.42 GiB HBM; recovering full dropless EP 16 throughput
   requires bounded-capacity overflow chunking).
   """
   cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()

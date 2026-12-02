@@ -1173,8 +1173,8 @@ def _roe_window_routing_metadata(
   ``[start, start + cap)`` of the sorted slots (as JAX's
   ``moe_tc_window_routing``): the token ids are ``[cap]`` and the returned
   ``start`` is 0, so the reduce metadata sorts and scans ``cap`` instead of
-  ``M = G * top_k`` slots. Kernel inputs and outputs are bitwise identical to
-  the full-``M`` version.
+  ``M = G * top_k`` slots. The gather and reduce outputs are bitwise identical
+  to the full-``M`` version.
   """
   sorted_experts_M, slot_order_M = packed_stable_sort(
       ids_flat_M, num_experts - 1

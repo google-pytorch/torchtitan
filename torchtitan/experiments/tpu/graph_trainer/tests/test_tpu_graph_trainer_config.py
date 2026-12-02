@@ -1066,16 +1066,29 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertEqual(graph_split.pipeline_kinds, ("rs",))
     apply_tpu_graph_trainer_model_transforms(config)
     # Knobs that would leave the split unchanged are rejected.
-    for mode, kinds, message in (
-        ("by_layer", ("rs",), "applies only to"),
-        ("fsdp_pipeline", (), "is empty"),
+    for mode, kinds, min_bytes, message in (
+        ("by_layer", ("rs",), 0, "applies only to"),
+        ("fsdp_pipeline", (), 0, "is empty"),
+        ("fsdp_pipeline", ("ag", "rs"), -1, "pipeline_ag_min_bytes"),
+        ("by_layer", None, 1024, "pipeline_ag_min_bytes"),
+        ("fsdp_pipeline", ("rs",), 1024, "pipeline_ag_min_bytes"),
     ):
-      with self.subTest(mode=mode, kinds=kinds):
+      with self.subTest(mode=mode, kinds=kinds, min_bytes=min_bytes):
         config.compile.graph_split = dataclasses.replace(
-            graph_split, backward_partition_mode=mode, pipeline_kinds=kinds
+            graph_split,
+            backward_partition_mode=mode,
+            pipeline_kinds=kinds,
+            pipeline_ag_min_bytes=min_bytes,
         )
         with self.assertRaisesRegex(ValueError, message):
           apply_tpu_graph_trainer_model_transforms(config)
+    config.compile.graph_split = dataclasses.replace(
+        graph_split,
+        backward_partition_mode="fsdp_pipeline",
+        pipeline_kinds=("ag", "rs"),
+        pipeline_ag_min_bytes=16 * 1024 * 1024,
+    )
+    apply_tpu_graph_trainer_model_transforms(config)
     config.compile.graph_split = graph_split
 
     self.assertEqual(

@@ -1011,39 +1011,114 @@ class GraphSplitTest(absltest.TestCase):
         {layer: part + 1 for layer, part in rs_only.layer_to_partition.items()},
     )
 
-    # With a byte threshold, RS-only pipelining still moves each large gather
-    # one executable ahead (into the previously differentiated layer); the
-    # first backward layer has none before it and keeps its gather.
+    # With pipeline_ag_min_bytes, only gathers >= threshold move one executable
+    # earlier (including the first backward layer's fill stage); smaller gathers
+    # stay with their layer.
     prefetched = split_backward_graph_by_layer(
         backward,
         n_layers=4,
         pipeline_collectives=True,
-        pipeline_kinds=("rs",),
-        prefetch_ag_min_bytes=1,
+        pipeline_kinds=("ag", "rs"),
+        pipeline_ag_min_bytes=1,
     )
-    first_layer = max(prefetched.layer_to_partition)
     self.assertEqual(
         prefetched.collective_layer_to_partition["ag"],
         {
-            layer: part - (layer != first_layer)
+            layer: part - 1
             for layer, part in prefetched.layer_to_partition.items()
         },
     )
     self._assert_collective_chains_are_atomic(
         backward, prefetched.partition_map
     )
-    # A threshold above every gather changes nothing.
+    # A threshold above every gather keeps all gathers with their layer.
     too_big = split_backward_graph_by_layer(
         backward,
         n_layers=4,
         pipeline_collectives=True,
-        pipeline_kinds=("rs",),
-        prefetch_ag_min_bytes=1 << 40,
+        pipeline_kinds=("ag", "rs"),
+        pipeline_ag_min_bytes=1 << 40,
     )
     self.assertEqual(
         too_big.collective_layer_to_partition["ag"],
         too_big.layer_to_partition,
     )
+    # Mixed-size gathers in the same layer: small AG stays with layer compute,
+    # large AG moves one executable earlier, deterministically regardless of
+    # iteration order. Also verify layers_per_executable=2.
+    for lpe in (1, 2):
+      with self.subTest(mixed_ag_lpe=lpe):
+        g = torch.fx.Graph()
+        grad_in = g.placeholder("grad_in")
+        grad_in.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
+        small_ags, large_ags, layer_comp = {}, {}, {}
+        grad_outs = []
+        cur = grad_in
+        for layer in (3, 2, 1, 0):
+          fqn = f"layers.{layer}.mlp"
+          p_sm = g.placeholder(f"p_sm_{layer}")
+          p_sm.meta["val"] = torch.zeros((4, 4), dtype=torch.bfloat16)
+          p_lg = g.placeholder(f"p_lg_{layer}")
+          p_lg.meta["val"] = torch.zeros((64, 64), dtype=torch.bfloat16)
+          ag_lg = g.call_function(
+              torch.ops.tpu._all_gather_dim.default, args=(p_lg, 0, 2, "pg")
+          )
+          ag_lg.meta["val"] = torch.zeros((128, 64), dtype=torch.bfloat16)
+          ag_lg.meta["custom"] = {"module_fqn": fqn}
+          ag_sm = g.call_function(
+              torch.ops.tpu._all_gather_dim.default, args=(p_sm, 0, 2, "pg")
+          )
+          ag_sm.meta["val"] = torch.zeros((8, 4), dtype=torch.bfloat16)
+          ag_sm.meta["custom"] = {"module_fqn": fqn}
+          s_lg = g.call_function(torch.ops.aten.sum.default, args=(ag_lg,))
+          s_lg.meta["val"] = torch.zeros((), dtype=torch.bfloat16)
+          s_lg.meta["custom"] = {"module_fqn": fqn}
+          s_sm = g.call_function(torch.ops.aten.sum.default, args=(ag_sm,))
+          s_sm.meta["val"] = torch.zeros((), dtype=torch.bfloat16)
+          s_sm.meta["custom"] = {"module_fqn": fqn}
+          c1 = g.call_function(torch.ops.aten.add.Tensor, args=(cur, s_lg))
+          c1.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
+          c1.meta["custom"] = {"module_fqn": fqn}
+          c2 = g.call_function(torch.ops.aten.add.Tensor, args=(c1, s_sm))
+          c2.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
+          c2.meta["custom"] = {"module_fqn": fqn}
+          rs = g.call_function(
+              torch.ops.tpu._reduce_scatter_dim.default,
+              args=(c2, 0, 2, "avg", "pg"),
+          )
+          rs.meta["val"] = torch.zeros((2, 8), dtype=torch.bfloat16)
+          rs.meta["custom"] = {"module_fqn": fqn}
+          small_ags[layer] = ag_sm
+          large_ags[layer] = ag_lg
+          layer_comp[layer] = c2
+          grad_outs.append(rs)
+          cur = c2
+        g.output((cur, *grad_outs))
+        mgm = torch.fx.GraphModule(torch.nn.Module(), g)
+        res = split_backward_graph_by_layer(
+            mgm,
+            n_layers=4,
+            layers_per_executable=lpe,
+            pipeline_collectives=True,
+            pipeline_kinds=("ag", "rs"),
+            pipeline_ag_min_bytes=1024,
+        )
+        pm = res.partition_map
+        for layer in (3, 2, 1, 0):
+          lp = pm[layer_comp[layer]]
+          # Small AG stays with its layer even though iterated after large AG.
+          self.assertEqual(pm[small_ags[layer]], lp)
+          if lpe == 1:
+            self.assertEqual(pm[large_ags[layer]], lp - 1)
+          else:
+            # With lpe=2, layers (3, 2) share one executable and (1, 0) the
+            # next; the first layer of each pair (3, 1) prefetches into lp - 1.
+            expected_large = lp - 1 if layer in (3, 1) else lp
+            self.assertEqual(pm[large_ags[layer]], expected_large)
+          self.assertEqual(
+              res.collective_layer_to_partition["ag"][layer],
+              pm[large_ags[layer]],
+          )
 
     # A reduce-scatter that is not a gradient reduction (like a TP activation
     # reduce-scatter): truncating a reduction's chain to its launch makes its

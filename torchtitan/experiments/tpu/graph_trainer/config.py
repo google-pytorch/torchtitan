@@ -117,6 +117,10 @@ class GraphSplitterConfig:
   # ("rs"). The rest stay with their layer, as in ``by_layer``. ``None``
   # moves both. Rejected with any other mode, and when empty.
   pipeline_kinds: tuple[PipelinedCollective, ...] | None = None
+  # ``fsdp_pipeline`` with ``"ag"`` pipelined only: minimum gathered tensor
+  # size in bytes for a backward parameter all-gather to move one executable
+  # earlier; smaller gathers stay with their layer. Zero pipelines all gathers.
+  pipeline_ag_min_bytes: int = 0
 
 
 @dataclass(kw_only=True, slots=True)
@@ -220,19 +224,36 @@ def _validate_graph_split(config: "TpuGraphTrainer.Config") -> None:
   # Knobs that would leave the split unchanged are rejected, so a sweep cannot
   # record a no-op arm as a real result.
   kinds = graph_split.pipeline_kinds
-  if kinds is None:
-    return
-  if graph_split.backward_partition_mode != "fsdp_pipeline":
+  if kinds is not None:
+    if graph_split.backward_partition_mode != "fsdp_pipeline":
+      raise ValueError(
+          "compile.graph_split.pipeline_kinds applies only to "
+          "backward_partition_mode='fsdp_pipeline', got "
+          f"{graph_split.backward_partition_mode!r}"
+      )
+    if not kinds:
+      raise ValueError(
+          "compile.graph_split.pipeline_kinds is empty, which gives the "
+          "by_layer layout; use backward_partition_mode='by_layer'"
+      )
+  min_bytes = graph_split.pipeline_ag_min_bytes
+  if min_bytes < 0:
     raise ValueError(
-        "compile.graph_split.pipeline_kinds applies only to "
-        "backward_partition_mode='fsdp_pipeline', got "
-        f"{graph_split.backward_partition_mode!r}"
+        "compile.graph_split.pipeline_ag_min_bytes must be nonnegative, "
+        f"got {min_bytes}"
     )
-  if not kinds:
-    raise ValueError(
-        "compile.graph_split.pipeline_kinds is empty, which gives the "
-        "by_layer layout; use backward_partition_mode='by_layer'"
-    )
+  if min_bytes > 0:
+    if graph_split.backward_partition_mode != "fsdp_pipeline":
+      raise ValueError(
+          "compile.graph_split.pipeline_ag_min_bytes applies only to "
+          "backward_partition_mode='fsdp_pipeline', got "
+          f"{graph_split.backward_partition_mode!r}"
+      )
+    if kinds is not None and "ag" not in kinds:
+      raise ValueError(
+          "compile.graph_split.pipeline_ag_min_bytes requires 'ag' in "
+          f"pipeline_kinds, got {kinds!r}"
+      )
 
 
 def _validate_tpu_selective(config: "TpuGraphTrainer.Config") -> None:

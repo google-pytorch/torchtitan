@@ -27,7 +27,6 @@ indivisible.
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from itertools import chain
-import os
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -382,6 +381,7 @@ class GraphSplitter:
           cpu_offload_prefetch_executables=(
               self.config.cpu_offload_prefetch_executables
           ),
+          pipeline_ag_min_bytes=self.config.pipeline_ag_min_bytes,
       )
       split.backward_graph = backward.module
       split.module.backward_graph = backward.module
@@ -703,9 +703,6 @@ def split_forward_graph_by_layer(
   return chunked
 
 
-BWD_PREFETCH_AG_MIN_BYTES_ENV = "TT_BWD_PREFETCH_AG_MIN_BYTES"
-
-
 def _value_bytes(node: torch.fx.Node) -> int:
   val = node.meta.get("val")
   if isinstance(val, (list, tuple)):
@@ -829,7 +826,7 @@ def split_backward_graph_by_layer(
     pipeline_collectives: bool = False,
     pipeline_kinds: tuple[str, ...] = ("ag", "rs"),
     cpu_offload_prefetch_executables: int = 0,
-    prefetch_ag_min_bytes: int | None = None,
+    pipeline_ag_min_bytes: int = 0,
 ) -> PartitionedGraph:
   """Split backward by layer, optionally pipelining complete FSDP AG/RS pairs.
 
@@ -838,10 +835,9 @@ def split_backward_graph_by_layer(
   stay with their inputs. Pipelining moves the collectives of
   ``pipeline_kinds`` and requires their ownership for every layer so it can
   safely form fill, overlap, and drain stages; the rest stay with their layer.
-  With pipelining on and ``"ag"`` not pipelined, a parameter gather whose
-  output has at least ``prefetch_ag_min_bytes`` bytes (default: env
-  ``TT_BWD_PREFETCH_AG_MIN_BYTES``, 0 = off) still moves one executable ahead,
-  e.g. only the expert weights, leaving small dense gathers with their layer.
+  When ``pipeline_ag_min_bytes > 0`` with ``"ag"`` pipelined, only parameter
+  gathers whose output is at least ``pipeline_ag_min_bytes`` bytes move one
+  executable ahead (e.g. expert weights); smaller gathers stay with their layer.
   CPU-offload reload pairs may be placed a configured number of complete child
   executables before their first consumer; zero keeps the pair in the consumer
   child.
@@ -852,6 +848,11 @@ def split_backward_graph_by_layer(
     raise ValueError(
         "layers_per_executable must be at least 1, got "
         f"{layers_per_executable}"
+    )
+  if pipeline_ag_min_bytes < 0:
+    raise ValueError(
+        "pipeline_ag_min_bytes must be nonnegative, got "
+        f"{pipeline_ag_min_bytes}"
     )
 
   if pipeline_collectives and not pipeline_kinds:
@@ -922,10 +923,6 @@ def split_backward_graph_by_layer(
       return 3 + (len(layer_ids) - 1) // layers_per_executable
     return 2 + (index + 1) // layers_per_executable
 
-  if prefetch_ag_min_bytes is None:
-    prefetch_ag_min_bytes = int(
-        os.environ.get(BWD_PREFETCH_AG_MIN_BYTES_ENV, "0") or 0
-    )
   prefetched_ags = 0
   partition_map: dict[torch.fx.Node, int] = {}
   raw_collective_partitions: dict[str, dict[int, int]] = {
@@ -937,14 +934,13 @@ def split_backward_graph_by_layer(
     if (
         kind == "ag"
         and pipeline_collectives
-        and "ag" not in pipeline_kinds
-        and prefetch_ag_min_bytes > 0
-        and layer_indices[layer_id] > 0
-        and _value_bytes(launch) >= prefetch_ag_min_bytes
+        and "ag" in pipeline_kinds
+        and pipeline_ag_min_bytes > 0
+        and _value_bytes(launch) < pipeline_ag_min_bytes
     ):
-      # Large (expert) gather only: issue it in the executable of the layer
-      # differentiated just before, so that layer's compute hides it.
-      partition = 2 + (layer_indices[layer_id] - 1) // layers_per_executable
+      # Small (dense) gather: keep with its layer's compute.
+      partition = raw_layer_to_partition[layer_id]
+    if kind == "ag" and partition < raw_layer_to_partition[layer_id]:
       prefetched_ags += 1
     _assign_partition(
         partition_map,
@@ -953,7 +949,13 @@ def split_backward_graph_by_layer(
         f"FSDP {kind} layer {layer_id}",
     )
     if kind in raw_collective_partitions:
-      raw_collective_partitions[kind][layer_id] = partition
+      prev = raw_collective_partitions[kind].get(layer_id)
+      if prev is None:
+        raw_collective_partitions[kind][layer_id] = partition
+      elif kind == "ag":
+        raw_collective_partitions[kind][layer_id] = min(prev, partition)
+      else:
+        raw_collective_partitions[kind][layer_id] = max(prev, partition)
 
   for layer_id, nodes in layer_nodes.items():
     _assign_partition(
@@ -994,7 +996,7 @@ def split_backward_graph_by_layer(
   )
   logger.info(
       "Split TPU backward into %d executables with at most %d layers each "
-      "(pipeline_collectives=%s, prefetched large gathers=%d): compute=%s "
+      "(pipeline_collectives=%s, prefetched gathers=%d): compute=%s "
       "collectives=%s",
       len(set(chunked.partition_map.values())),
       layers_per_executable,

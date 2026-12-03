@@ -482,12 +482,18 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, error):
       self._qwen3_graph_config(config)
 
-  @parameterized.parameters((False, 1024, 0), (True, -1, 0), (True, 1024, -1))
+  @parameterized.parameters(
+      (False, 1024, 0, True),
+      (True, -1, 0, True),
+      (True, 1024, -1, True),
+      (True, 1024, 0, False),
+  )
   def test_scan_reduce_scatter_bucketing_rejects(
-      self, use_scan, max_bytes, max_bucket_bytes
+      self, use_scan, max_bytes, max_bucket_bytes, enable_passes
   ):
     config = qwen3_8b()
     config.compile.use_scan_layers = use_scan
+    config.compile.enable_passes = enable_passes
     config.compile.scan_bucket_reduce_scatter_max_input_bytes = max_bytes
     config.compile.scan_bucket_reduce_scatter_max_bucket_bytes = (
         max_bucket_bytes

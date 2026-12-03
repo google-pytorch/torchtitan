@@ -435,10 +435,13 @@ def apply_tpu_graph_trainer_model_transforms(
     raise ValueError(
         "compile.scan_bucket_reduce_scatter_max_bucket_bytes must be 0 or positive"
     )
-  if bucket_bytes < 0 or (bucket_bytes and not compile_config.use_scan_layers):
+  if bucket_bytes < 0 or (
+      bucket_bytes
+      and not (compile_config.use_scan_layers and compile_config.enable_passes)
+  ):
     raise ValueError(
         "compile.scan_bucket_reduce_scatter_max_input_bytes must be 0, or "
-        "positive with --compile.use-scan-layers"
+        "positive with --compile.use-scan-layers and compile.enable_passes"
     )
 
   if not compile_config.use_scan_layers:

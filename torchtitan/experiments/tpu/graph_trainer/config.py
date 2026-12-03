@@ -127,6 +127,13 @@ class GraphSplitterConfig:
   # ("rs"). The rest stay with their layer, as in ``by_layer``. ``None``
   # moves both. Rejected with any other mode, and when empty.
   pipeline_kinds: tuple[PipelinedCollective, ...] | None = None
+  # Compile child executables concurrently on each rank with StaticCompiler's
+  # async compile; each executable waits for its compile at its first call.
+  # False compiles them one after another. Uses TorchTPU's thread pool, which
+  # is fixed at 8 workers.
+  # TODO: make the worker count configurable if wider pools prove useful
+  # (16 workers measured faster on Kimi K3, at a small steady-state step cost).
+  async_compile: bool = False
 
 
 @dataclass(kw_only=True, slots=True)

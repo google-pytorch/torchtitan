@@ -377,5 +377,45 @@ class PartitionDonationTest(absltest.TestCase):
 
     self.assertIs(gm._tpu_executable, executable)
 
+  def test_async_compile(self):
+    gm = make_fx(lambda x: (x.sin(),))(torch.randn(2, 3))
+    executable = mock.Mock(return_value=(torch.randn(2, 3),))
+
+    class AsyncStaticCompiler:
+      constructed_with = []
+
+      def __init__(self, *args, async_compile=False, **kwargs):
+        del args, kwargs
+        AsyncStaticCompiler.constructed_with.append(async_compile)
+
+      def __call__(self, gm, inputs, is_fwd=True):
+        del gm, inputs, is_fwd
+        return executable
+
+    class LegacyStaticCompiler:
+      pass
+
+    with mock.patch.object(
+        tpu_backend_pass,
+        "_import_static_compiler",
+        return_value=LegacyStaticCompiler,
+    ):
+      with self.assertRaisesRegex(RuntimeError, "async_compile"):
+        tpu_backend_pass.check_async_compile_supported()
+
+    with mock.patch.object(
+        tpu_backend_pass,
+        "_import_static_compiler",
+        return_value=AsyncStaticCompiler,
+    ):
+      tpu_backend_pass.check_async_compile_supported()
+      tpu_backend_pass.tpu_backend_compile_pass(
+          gm, (torch.randn(2, 3),), async_compile=True
+      )
+      tpu_backend_pass.tpu_backend_compile_pass(gm, (torch.randn(2, 3),))
+
+    self.assertEqual(AsyncStaticCompiler.constructed_with, [True, False])
+    self.assertIs(gm._tpu_executable, executable)
+
 if __name__ == "__main__":
   absltest.main()

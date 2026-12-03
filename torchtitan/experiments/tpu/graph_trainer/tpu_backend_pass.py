@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import Counter
 import functools
+import inspect
 import logging
 import operator
 import time
@@ -54,6 +55,16 @@ def _import_static_compiler():
     """Lazy import so this module is safe to import across environments."""
     from torch_tpu._internal.compile.compiler import StaticCompiler  # pytype: disable=import-error # noqa: F401
     return StaticCompiler
+
+
+def check_async_compile_supported() -> None:
+    """Raise if this TorchTPU's ``StaticCompiler`` has no ``async_compile``."""
+    StaticCompiler = _import_static_compiler()
+    if "async_compile" not in inspect.signature(StaticCompiler.__init__).parameters:
+        raise RuntimeError(
+            "graph_split.async_compile requires a TorchTPU build whose "
+            "StaticCompiler accepts async_compile"
+        )
 
 
 def _optimization_barrier_fake(
@@ -301,18 +312,23 @@ def tpu_backend_compile_pass(
     *,
     is_fwd: bool = True,
     donated_input_positions: tuple[int, ...] = (),
+    async_compile: bool = False,
 ) -> torch.fx.GraphModule:
     """Terminal pass in the TPU graph pipeline: lowers gm into a static XLA binary.
 
     This pass inspects the traced GraphModule (`gm`), logs op and collective statistics
     when debug logging is enabled, filters out non-Tensor slots if necessary, and
-    compiles the graph using `StaticCompiler` (`lazy PJRT/XLA lowering`). The forward
+    compiles the graph using `StaticCompiler`. With ``async_compile`` the compile
+    runs on StaticCompiler's thread pool and the returned executable blocks on
+    it at its first call. The forward
     method of the module is then rebound to execute the compiled XLA executable directly,
     eliminating per-node host dispatch overhead during training steps.
     """
     StaticCompiler = _import_static_compiler()
 
-    example_inputs = _restore_pinned_host_compile_inputs(gm, example_inputs)
+    example_inputs = _restore_pinned_host_compile_inputs(
+        gm, example_inputs, async_compile=async_compile
+    )
 
     # Only iterate over nodes and count op/collective statistics when debug logging is enabled.
     if logger.isEnabledFor(logging.DEBUG):
@@ -374,11 +390,12 @@ def tpu_backend_compile_pass(
         # Added in TorchTPU PR #2800. Keep this keyword conditional so the
         # default no-donation path also works with older TorchTPU builds.
         compiler_kwargs["donated_inputs"] = donated_inputs
-    executable = StaticCompiler()(gm, list(example_inputs), **compiler_kwargs)
+    compiler = StaticCompiler(async_compile=True) if async_compile else StaticCompiler()
+    executable = compiler(gm, list(example_inputs), **compiler_kwargs)
     elapsed = time.time() - t0
     logger.info(
-        f"[tpu_backend_pass] StaticCompiler ready in {elapsed:.1f}s "
-        "(PJRT compile finishes lazily on first execute)"
+        f"[tpu_backend_pass] StaticCompiler "
+        f"{'submitted' if async_compile else 'ready'} in {elapsed:.1f}s"
     )
 
     gm._tpu_executable = executable
@@ -400,6 +417,8 @@ def tpu_backend_compile_pass(
 def _restore_pinned_host_compile_inputs(
     gm: torch.fx.GraphModule,
     example_inputs: tuple,
+    *,
+    async_compile: bool = False,
 ) -> tuple:
     """Represent AO host inputs as TPU tensors in PJRT pinned-host memory.
 
@@ -436,7 +455,11 @@ def _restore_pinned_host_compile_inputs(
         )
 
     fake_mode = detect_fake_mode(example_inputs)
-    if fake_mode is None:
+    # An async compile worker checks these inputs' `.device` while this thread
+    # may be running a fake op in the graph's mode, which makes `.device` read
+    # "meta" and drops the pinned-host placement. Use a mode no one else uses.
+    # TODO: drop once TorchTPU checks pinned-host inputs before going async.
+    if fake_mode is None or async_compile:
         fake_mode = torch._subclasses.fake_tensor.FakeTensorMode()
     compile_inputs = list(example_inputs)
     with fake_mode:
@@ -465,6 +488,7 @@ def tpu_backend_compile_partitioned_pass(
     *,
     is_fwd: bool = True,
     donate_internal_buffers: bool = False,
+    async_compile: bool = False,
 ) -> torch.fx.GraphModule:
     """Discover child inputs and compile each split GraphModule independently."""
     # TorchTPU is an optional dependency, so importing its private split helper
@@ -497,6 +521,7 @@ def tpu_backend_compile_partitioned_pass(
             donated_input_positions=tuple(
                 submodule.meta.get("tpu_donated_input_positions", ())
             ),
+            async_compile=async_compile,
         )
 
     compiler = _SubmodCompiler(gm, compile_submodule, fake_mode)
@@ -671,6 +696,7 @@ def register() -> None:
 
 
 __all__ = [
+    "check_async_compile_supported",
     "tpu_backend_compile_pass",
     "tpu_backend_compile_partitioned_pass",
     "construct_tpu_transform_passes",

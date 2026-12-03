@@ -16,6 +16,7 @@ from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerMemoryPolicy,
 )
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+    shard_expert_stacks,
     with_tpu_stacked_layers,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
@@ -441,6 +442,14 @@ def apply_tpu_graph_trainer_model_transforms(
   def parallelize_fn_with_shard_dims(
       model: nn.Module, **kwargs: Any
   ) -> nn.Module:
+    # Under EP the routed-expert stacks go on the expert meshes first; that
+    # leaves them sharded, so the dense planning and `apply_simple_fsdp` skip
+    # them (https://github.com/google-pytorch/torchtitan/issues/25).
+    shard_expert_stacks(
+        model,
+        parallel_dims=kwargs.get("parallel_dims"),
+        training=kwargs.get("training"),
+    )
     configure_simple_fsdp_shard_dims(model, kwargs.get("parallel_dims"))
     model = orig_parallelize_fn(model, **kwargs)
     for holder in model.modules():

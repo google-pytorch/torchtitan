@@ -46,6 +46,7 @@ which is always before FSDP shards anything.
 import contextlib
 import functools
 from collections.abc import Iterator
+from typing import Any
 
 import torch
 from torch import nn
@@ -79,6 +80,8 @@ __all__ = [
     "check_layers_are_stackable",
     "LayerStack",
     "StackedLayers",
+    "EXPERT_STACK_ATTR",
+    "shard_expert_stacks",
     "STACK_ATTR",
     "with_tpu_stacked_layers",
 ]
@@ -86,6 +89,16 @@ __all__ = [
 
 # Where the stacks' own module hangs off the model -- see `LayerStackHolder`.
 STACK_ATTR = "layer_stacks"
+# Routed-expert stacks go on a second holder, so they can be sharded on the
+# expert meshes (EP, efsdp) while everything else stays on the dense FSDP mesh:
+# SimpleFSDP shards a module on one mesh. See `shard_expert_stacks`.
+EXPERT_STACK_ATTR = "layer_expert_stacks"
+_EXPERT_STACK_PREFIX = "moe.routed_experts."
+
+
+def _is_expert_stack(name: str) -> bool:
+    """Whether per-layer parameter ``name`` is a routed-expert weight."""
+    return name.startswith(_EXPERT_STACK_PREFIX)
 
 # `register_parameter` rejects names with a dot in them, so a per-layer FQN like
 # `attention.wq.weight` can't be used as a stack's name as-is. The mangled name
@@ -409,10 +422,17 @@ class LayerStack:
     order wrong fails loudly.
     """
 
-    def __init__(self, layers: nn.ModuleDict, holder: LayerStackHolder):
+    def __init__(
+        self,
+        layers: nn.ModuleDict,
+        holder: LayerStackHolder,
+        expert_holder: LayerStackHolder | None = None,
+    ):
         self.layers = layers
-        # The `LayerStackHolder` the stacks are registered on.
+        # The `LayerStackHolder` the stacks are registered on, and the one the
+        # routed-expert stacks go on (see `EXPERT_STACK_ATTR`).
         self.holder = holder
+        self.expert_holder = expert_holder
         self.n_layers = len(layers)
         # Per-layer parameter FQNs relative to a layer, e.g. "attention.wq.weight".
         self.names: list[str] = []
@@ -421,7 +441,7 @@ class LayerStack:
         self._views_attached = False
         # Where the stacks wait while the views stand in for them, inside
         # `unrolled()`, and the views themselves, to check nothing swapped them.
-        self._hidden: dict[str, nn.Parameter] = {}
+        self._hidden: list[tuple[LayerStackHolder, dict[str, nn.Parameter]]] = []
         self._views: dict[tuple[int, str], nn.Parameter] = {}
         # The DTensor attributes each stack is sharded with, saved because the
         # scan body only ever sees plain tensors. Filled on the first scan, not
@@ -446,6 +466,19 @@ class LayerStack:
                     mod = getattr(mod, part)
                 yield i, name, mod, attr
 
+    def holders(self) -> list[LayerStackHolder]:
+        """The holders that own stacks: the dense one, then the expert one."""
+        return [
+            h for h in (self.holder, self.expert_holder)
+            if h is not None and (h is self.holder or h._parameters)
+        ]
+
+    def holder_of(self, name: str) -> LayerStackHolder:
+        """The holder that owns the stack of per-layer parameter ``name``."""
+        if self.expert_holder is not None and _is_expert_stack(name):
+            return self.expert_holder
+        return self.holder
+
     # -- construction ------------------------------------------------------
 
     def unregister_and_allocate(self) -> None:
@@ -469,7 +502,7 @@ class LayerStack:
         check_layers_are_stackable(self.layers)
         for name, p in self.layers["0"].named_parameters():
             self.names.append(name)
-            self.holder.register_parameter(
+            self.holder_of(name).register_parameter(
                 _mangle(name),
                 nn.Parameter(
                     torch.empty(
@@ -514,7 +547,7 @@ class LayerStack:
             # Read out of `_parameters`, not with `getattr`: after SimpleFSDP
             # the attribute returns the *gathered* tensor, and a view of that
             # would alias a temporary, not this rank's shard.
-            stack = self.holder._parameters[_mangle(name)]
+            stack = self.holder_of(name)._parameters[_mangle(name)]
             # `stack[i]` is basic indexing -- a plain integer, no mask, no index
             # tensor -- which in torch always returns a view, never a copy. So
             # this parameter shares storage with row i, and writing the "layer"
@@ -524,7 +557,7 @@ class LayerStack:
             #
             # Registered by hand, because `setattr` would go through SimpleFSDP's
             # parametrization instead of the raw slot.
-            layer = self.holder.as_layer_shape(_mangle(name), stack[i])
+            layer = self.holder_of(name).as_layer_shape(_mangle(name), stack[i])
             view = nn.Parameter(layer, requires_grad=stack.requires_grad)
             mod._parameters[attr] = view
             self._views[(i, name)] = view
@@ -532,8 +565,10 @@ class LayerStack:
         # otherwise be registered parameters of the same model pointing at the
         # same memory, so `model.parameters()` would yield every weight twice and
         # the optimizer would step it twice. `_drop_views` puts them back.
-        self._hidden = dict(self.holder._parameters)
-        self.holder._parameters.clear()
+        self._hidden = []
+        for holder in self.holders():
+            self._hidden.append((holder, dict(holder._parameters)))
+            holder._parameters.clear()
         self._views_attached = True
 
     def _drop_views(self) -> None:
@@ -552,8 +587,9 @@ class LayerStack:
                     "supported on a stacked model."
                 )
             del mod._parameters[attr]
-        self.holder._parameters.update(self._hidden)
-        self._hidden = {}
+        for holder, hidden in self._hidden:
+            holder._parameters.update(hidden)
+        self._hidden = []
         self._views = {}
         self._views_attached = False
 
@@ -748,15 +784,15 @@ class LayerStack:
         # The body views a gathered layer back to it. Stacks that weren't
         # flattened aren't listed and pass through as they are.
         layer_shapes = {
-            name: self.holder.layer_shapes[_mangle(name)]
+            name: self.holder_of(name).layer_shapes[_mangle(name)]
             for name in self.names
-            if _mangle(name) in self.holder.layer_shapes
+            if _mangle(name) in self.holder_of(name).layer_shapes
         }
         # Ensure every flattened stack in the holder maps to a layer parameter.
         # Otherwise, it would enter `body` still flattened without being reshaped.
-        unmatched = set(self.holder.layer_shapes) - {
-            _mangle(n) for n in layer_shapes
-        }
+        unmatched = {
+            n for holder in self.holders() for n in holder.layer_shapes
+        } - {_mangle(n) for n in layer_shapes}
         if unmatched:
             raise RuntimeError(
                 f"flattened stacks with no layer name: {sorted(unmatched)}"
@@ -789,7 +825,11 @@ class LayerStack:
             # find nothing sharded, and silently run every layer on this rank's
             # shard of it.
             if not self.fsdp_plan:
-                self.fsdp_plan = plan_stacked_gathers(self.holder)
+                self.fsdp_plan = {
+                    name: spec
+                    for holder in self.holders()
+                    for name, spec in plan_stacked_gathers(holder).items()
+                }
             if template.training and not h.requires_grad:
                 # When the init carry doesn't require grad, `scan`'s backward
                 # returns `zeros_like(carry)`. That cuts the gradient chain
@@ -806,7 +846,7 @@ class LayerStack:
             # instead, and the body gathers one layer.
             xs = {}
             for name in self.names:
-                param = self.holder._parameters[_mangle(name)]
+                param = self.holder_of(name)._parameters[_mangle(name)]
                 xs[_mangle(name)] = (
                     param.to_local() if isinstance(param, DTensor) else param
                 )
@@ -848,10 +888,81 @@ class LayerStack:
             )
             return carry
 
-        stacks = {_mangle(n): getattr(self.holder, _mangle(n)) for n in self.names}
+        stacks = {
+            _mangle(n): getattr(self.holder_of(n), _mangle(n)) for n in self.names
+        }
         for i in range(self.n_layers):
             h = body(h, {n: stacks[_mangle(n)][i] for n in self.names})
         return h
+
+
+def shard_expert_stacks(
+    model: nn.Module, *, parallel_dims: Any, training: Any
+) -> bool:
+  """Shards the routed-expert stacks on the expert meshes, as EP + SimpleFSDP do.
+
+  Unstacked, each layer's experts get EP from their own sharding config (the
+  expert axis, dim 0, over ``ep``) and then ``apply_simple_fsdp`` shards them
+  over ``efsdp`` with ``ep`` as the model-parallel axis. Stacked, those modules
+  have no parameters, so both walks find nothing. This does the same for the
+  expert holder, one axis further in (dim 0 of a stack is the layer axis), and
+  must run before ``apply_simple_fsdp``, whose own walk then skips the holder.
+
+  Returns:
+    Whether anything was sharded (False without EP or expert stacks).
+  """
+  # pylint: disable=g-import-not-at-top
+  import spmd_types as spmd
+  from spmd_types import SpmdType
+
+  from torchtitan.config import TORCH_DTYPE_MAP
+  from torchtitan.experiments.graph_trainer.simple_fsdp import (
+      data_parallel,
+      MixedPrecisionPolicy,
+  )
+  from torchtitan.models.common.moe_sharding import DP_REPLICATE, EFSDP, EP
+  # pylint: enable=g-import-not-at-top
+
+  holder = getattr(model, EXPERT_STACK_ATTR, None)
+  if holder is None or parallel_dims is None or not parallel_dims.ep_enabled:
+    return False
+  # `expert_param_placement_sparse` with the expert axis moved to dim 1.
+  layout = SpmdType({DP_REPLICATE: spmd.R, EFSDP: spmd.R, EP: spmd.S(1)})
+  num_experts = None
+  for name, param in list(holder._parameters.items()):
+    if param is None:
+      continue
+    num_experts = param.shape[1]
+    holder._spmd_distribute_state(
+        parallel_dims, name, param, layout, is_param=True
+    )
+  replicate = parallel_dims.dp_replicate_enabled
+  edp_mesh = parallel_dims.get_optional_mesh(
+      ["dp_replicate", "efsdp"] if replicate else ["efsdp"]
+  )
+  assert edp_mesh is not None and num_experts is not None
+  # As `apply_simple_fsdp`: the expert axis while efsdp x ep fits in it, else
+  # the next one.
+  shard_dim = 1 if edp_mesh["efsdp"].size() * parallel_dims.ep <= num_experts else 2
+  data_parallel(
+      holder,
+      edp_mesh,
+      "hybrid_shard" if replicate else "fully_shard",
+      mp_policy=MixedPrecisionPolicy(
+          param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
+          reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
+      ),
+      shard_dim=shard_dim,
+      non_dp_mesh=parallel_dims.get_optional_mesh("ep"),
+  )
+  logger.info(
+      "Sharded %d routed-expert stacks over ep=%d (dim 1) and efsdp=%d (dim %d)",
+      len(holder._parameters),
+      parallel_dims.ep,
+      edp_mesh["efsdp"].size(),
+      shard_dim,
+  )
+  return True
 
 
 def _apply_stacked_layers(
@@ -919,8 +1030,13 @@ def _apply_stacked_layers(
 
     holder = LayerStackHolder()
     setattr(model, STACK_ATTR, holder)
-    stack = LayerStack(model.layers, holder)
+    expert_holder = LayerStackHolder()
+    stack = LayerStack(model.layers, holder, expert_holder)
     stack.unregister_and_allocate()
+    if expert_holder._parameters:
+        setattr(model, EXPERT_STACK_ATTR, expert_holder)
+    else:
+        stack.expert_holder = None
     stack.install(model, use_scan=use_scan, save_regions=save_regions)
     logger.info(
         "Stacked %d weights across %d layers, run as a %s",

@@ -550,7 +550,7 @@ def _demote_unused_gdn_residuals_pass(
         fwd_only_op = getattr(ns, primal_name, None)
         if fwd_only_op is None:
             continue
-        out_user = None
+        out_users: list[torch.fx.Node] = []
         dead_users: list[torch.fx.Node] = []
         residuals_live = False
         for u in list(node.users):
@@ -561,23 +561,25 @@ def _demote_unused_gdn_residuals_pass(
                 and isinstance(u.args[1], int)
             ):
                 if u.args[1] == 0:
-                    out_user = u
+                    out_users.append(u)
                 elif len(u.users) == 0:
                     dead_users.append(u)
                 else:
                     residuals_live = True
             else:
                 residuals_live = True
-        if residuals_live or out_user is None:
+        if residuals_live or not out_users:
             continue
         with gm.graph.inserting_before(node):
             primal = gm.graph.call_function(
                 fwd_only_op.default, args=node.args, kwargs=node.kwargs
             )
             primal.meta = dict(node.meta)
-            primal.meta["val"] = out_user.meta.get("val")
-        out_user.replace_all_uses_with(primal)
-        gm.graph.erase_node(out_user)
+            if "val" in out_users[0].meta:
+                primal.meta["val"] = out_users[0].meta["val"]
+        for out_user in out_users:
+            out_user.replace_all_uses_with(primal)
+            gm.graph.erase_node(out_user)
         for u in dead_users:
             gm.graph.erase_node(u)
         gm.graph.erase_node(node)

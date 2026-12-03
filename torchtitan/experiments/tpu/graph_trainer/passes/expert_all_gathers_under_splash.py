@@ -79,7 +79,10 @@ def _is_gathered_expert_weight(node: torch.fx.Node) -> bool:
 
 
 def _is_gdn_forward_op(target: object) -> bool:
-    return isinstance(target, torch._ops.OpOverload) and target.name().startswith(
+    if not isinstance(target, torch._ops.OpOverload):
+        return False
+    name = target.name()
+    return "_bwd" not in name and name.startswith(
         (
             "tt_qwen35::tokamax_gdn_",
             "tt_qwen35::gated_delta",

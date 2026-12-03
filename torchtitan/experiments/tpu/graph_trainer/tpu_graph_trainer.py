@@ -960,7 +960,12 @@ def _accumulate_param_grads_foreach_(
             ):
                 dst_t = p_grad._local_tensor
                 src_t = grad._local_tensor
-                if dst_t.shape == src_t.shape and dst_t.stride() == src_t.stride():
+                if (
+                    dst_t.shape == src_t.shape
+                    and dst_t.stride() == src_t.stride()
+                    and dst_t.dtype == src_t.dtype
+                    and dst_t.device == src_t.device
+                ):
                     key = (dst_t.device, dst_t.dtype)
                     grouped_dst[key].append(dst_t)
                     grouped_src[key].append(src_t)

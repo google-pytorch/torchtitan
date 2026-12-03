@@ -1008,6 +1008,123 @@ class GraphSplitTest(absltest.TestCase):
     self.assertIsNone(roles[ids_ag])
     self.assertEqual(roles[weight_ag], "ag")
 
+  def test_prefetch_hoists_gathers_to_executable_start(self):
+    """prefetch_parameter_gathers hoists prefetched gathers after inputs."""
+    split = self._trace_simple_fsdp(n_layers=4)
+    chunked = split_forward_graph_by_layer(
+        split.forward_graph,
+        1,
+        prefetch_parameter_gathers=True,
+    )
+    hoisted_any = False
+    for call in chunked.module.graph.nodes:
+      if call.op != "call_module":
+        continue
+      child = chunked.module.get_submodule(call.target)
+      ops = [n for n in child.graph.nodes if n.op == "call_function"]
+      launches = [
+          i for i, n in enumerate(ops) if collectives_lib.is_gather(n)
+      ]
+      if not launches:
+        continue
+      if call.target == "submod_0":
+        # Partition 0 keeps its own layer-0 gather launches ahead of the
+        # prefetched layer-1 gathers.
+        local_idx = [
+            i
+            for i in launches
+            if any(
+                u.op != "output" and not collectives_lib.is_wait_tensor(u)
+                for u in ops[i].users
+            )
+            or any(
+                any(w.op != "output" for w in u.users)
+                for u in ops[i].users
+                if collectives_lib.is_wait_tensor(u)
+            )
+        ]
+        prefetched_idx = [i for i in launches if i not in local_idx]
+        self.assertTrue(local_idx)
+        self.assertTrue(prefetched_idx)
+        self.assertLess(max(local_idx), min(prefetched_idx))
+        continue
+      feeds = set()
+      for i in launches:
+        pending = [ops[i]]
+        while pending:
+          node = pending.pop()
+          for inp in node.all_input_nodes:
+            if inp.op == "call_function" and inp not in feeds:
+              feeds.add(inp)
+              pending.append(inp)
+      first_other = next(
+          (i for i, n in enumerate(ops)
+           if not collectives_lib.is_gather(n) and n not in feeds),
+          len(ops),
+      )
+      self.assertLess(max(launches), first_other, call.target)
+      hoisted_any = True
+    self.assertTrue(hoisted_any)
+    for call in chunked.module.graph.nodes:
+      if call.op == "call_module":
+        chunked.module.get_submodule(call.target).graph.lint()
+
+  def test_prefetch_hoist_ignores_activation_gathers_and_preserves_order(self):
+    """Hoist stays ahead of activation gathers and never moves nodes forward."""
+    g = torch.fx.Graph()
+    x = g.placeholder("x")
+    x.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
+    weights = []
+    for layer in range(3):
+      w = g.placeholder(f"w_{layer}")
+      w.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
+      weights.append(w)
+    cur = x
+    for layer in range(3):
+      fqn = f"layers.{layer}.proj"
+      w_ag = g.call_function(
+          torch.ops._c10d_functional.all_gather_into_tensor.default,
+          args=(weights[layer], 2, "fsdp_pg"),
+      )
+      w_ag.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
+      w_ag.meta["custom"] = {"module_fqn": fqn}
+      w_wait = g.call_function(
+          torch.ops._c10d_functional.wait_tensor.default, args=(w_ag,)
+      )
+      w_wait.meta["val"] = w_ag.meta["val"]
+      w_wait.meta["custom"] = {"module_fqn": fqn}
+      # Layer 1 has an activation all-gather (e.g. CP K/V) before compute.
+      if layer == 1:
+        act_ag = g.call_function(
+            torch.ops._c10d_functional.all_gather_into_tensor.default,
+            args=(cur, 2, "cp_pg"),
+        )
+        act_ag.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
+        act_ag.meta["custom"] = {"module_fqn": fqn}
+        act_wait = g.call_function(
+            torch.ops._c10d_functional.wait_tensor.default, args=(act_ag,)
+        )
+        act_wait.meta["val"] = act_ag.meta["val"]
+        act_wait.meta["custom"] = {"module_fqn": fqn}
+        cur = act_wait
+      cur = g.call_function(torch.ops.aten.add.Tensor, args=(cur, w_wait))
+      cur.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
+      cur.meta["custom"] = {"module_fqn": fqn}
+    g.output(cur)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    chunked = split_forward_graph_by_layer(
+        gm, 1, prefetch_parameter_gathers=True
+    )
+    # In submod_1 (layer 1), layer 2's prefetched param gather must be hoisted
+    # ahead of layer 1's CP activation all-gather.
+    submod_1 = chunked.module.get_submodule("submod_1")
+    ops = [n for n in submod_1.graph.nodes if n.op == "call_function"]
+    gathers = [n for n in ops if collectives_lib.is_gather(n)]
+    self.assertEqual(len(gathers), 2)
+    self.assertEqual(gathers[0].args[2], "fsdp_pg")
+    self.assertEqual(gathers[1].args[2], "cp_pg")
+    submod_1.graph.lint()
+
   def test_partition_layouts_reuse_one_simple_fsdp_trace(self):
     """Check forward, by-layer, and pipelined four-layer layouts.
 
@@ -1046,6 +1163,29 @@ class GraphSplitTest(absltest.TestCase):
         )
         self.assertEqual(chunked.layer_to_partition, expected)
 
+    # Prefetch: each layer's parameter gather moves to the executable before
+    # its consumer, except where the consumer is the first executable.
+    for graph, isolate_prefix in itertools.product(
+        (forward, dim_split.forward_graph), (False, True)
+    ):
+      with self.subTest(direction="forward-prefetch", prefix=isolate_prefix):
+        chunked = split_forward_graph_by_layer(
+            graph,
+            1,
+            isolate_prefix=isolate_prefix,
+            prefetch_parameter_gathers=True,
+        )
+        self._assert_collective_chains_are_atomic(graph, chunked.partition_map)
+        chains = collectives_lib.collect_collective_chains(graph)
+        roles = collectives_lib.classify_fsdp_roles(chains)
+        gathers = [launch for launch, role in roles.items() if role == "ag"]
+        self.assertGreaterEqual(len(gathers), 4)
+        for launch in gathers:
+          _, users = collectives_lib.chain_boundary(chains[launch])
+          consumer = min(chunked.partition_map[user] for user in users)
+          self.assertEqual(
+              chunked.partition_map[launch], max(0, consumer - 1), launch.name
+          )
     by_layer_one = (1, 2, 3, 4)
     by_layer_three = (1, 1, 1, 2)
     backward_scenarios = (

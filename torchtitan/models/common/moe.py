@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from typing import Literal
 
 import spmd_types as spmd
@@ -730,7 +731,24 @@ class TokenChoiceTopKRouter(Module):
 
             # The expert bias is only used for routing. The gating value is
             # still derived from the original scores.
-            topk_scores_TK = scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
+            if (
+                scores_TE.device.type == "tpu"
+                and os.environ.get("TT_MOE_VPU_GATHER_BWD", "0") == "1"
+            ):
+                tc = spmd.is_type_checking()
+                if tc:
+                    scores_type = (
+                        spmd.get_local_type(scores_TE),
+                        spmd.get_partition_spec(scores_TE),
+                    )
+                with spmd.no_typecheck():
+                    topk_scores_TK = _DistinctRowGather.apply(
+                        scores_TE, topk_expert_ids_TK
+                    )
+                if tc and not spmd.has_local_type(topk_scores_TK):
+                    spmd.assert_type(topk_scores_TK, *scores_type)
+            else:
+                topk_scores_TK = scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
 
         if self.route_norm:
             denominator = topk_scores_TK.sum(dim=-1, keepdim=True) + 1e-20
@@ -901,6 +919,39 @@ class MicrobatchWiseLoadBalanceLoss(AuxLoss):
             # Eq. 17: L_bal = sum_i f_i * p_i
             loss = (f_E * p_E).sum()
             return self.inject(loss, carrier=carrier)
+
+
+class _DistinctRowGather(torch.autograd.Function):
+    """Row-wise gather ``scores_TE.gather(-1, idx_TK)`` with a scatter-free VJP.
+
+    Each row's top-k expert ids are distinct, so the backward builds the
+    ``(T, E)`` gradient as a sum of ``K`` one-hot ``where`` masks on the VPU
+    instead of the scatter-add XLA emits for ``gather``'s VJP. Opt-in on TPU
+    with ``TT_MOE_VPU_GATHER_BWD=1``.
+    """
+
+    @staticmethod
+    def forward(ctx, scores_TE: torch.Tensor, idx_TK: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(idx_TK)
+        ctx.num_experts = scores_TE.shape[-1]
+        return scores_TE.gather(dim=-1, index=idx_TK)
+
+    @staticmethod
+    @spmd.no_typecheck()
+    def backward(ctx, grad_TK: torch.Tensor):
+        (idx_TK,) = ctx.saved_tensors
+        num_experts = ctx.num_experts
+        idx_i32 = idx_TK.to(torch.int32)
+        cols_1E = torch.arange(
+            num_experts, device=grad_TK.device, dtype=torch.int32
+        ).unsqueeze(0)
+        k_dim = idx_i32.shape[1]
+        out_TE = torch.where(idx_i32[:, 0:1] == cols_1E, grad_TK[:, 0:1], 0.0)
+        for k in range(1, k_dim):
+            out_TE = out_TE + torch.where(
+                idx_i32[:, k : k + 1] == cols_1E, grad_TK[:, k : k + 1], 0.0
+            )
+        return out_TE.to(grad_TK.dtype), None
 
 
 class MoE(Module):

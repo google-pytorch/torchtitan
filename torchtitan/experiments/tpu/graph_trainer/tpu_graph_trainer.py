@@ -29,7 +29,7 @@ from typing import Any, cast, NamedTuple
 
 import torch
 from torch import nn
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Replicate
 
 from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.components.optimizer.optimizer import (
@@ -934,17 +934,39 @@ def _make_fwd_bwd_adamw_fn(
 
         total_norm: torch.Tensor | None = None
         if max_norm is not None and max_norm > 0.0:
-            # FSDP grads are DTensors, so DTensor combines the per-shard norms
-            # across the mesh: this is the global norm, not the local shard's.
-            # Kept inside the clipping guard so max_norm=0 adds no norm read or
-            # collective.
+            # Gradients may span multiple DeviceMeshes (e.g. dense fsdp vs
+            # expert efsdp×ep). Materialize each scalar norm via full_tensor()
+            # before stacking so aten.stack never mixes distinct DeviceMeshes,
+            # then re-wrap clip_coef_clamped onto each grad's mesh.
+            per_grad_norms = []
+            for g in grads:
+                gn = torch.linalg.vector_norm(g, dtype=torch.float32)
+                if isinstance(gn, DTensor):
+                    gn = gn.full_tensor()
+                per_grad_norms.append(gn)
             total_norm = torch.linalg.vector_norm(
-                torch.stack([torch.linalg.vector_norm(g) for g in grads]),
+                torch.stack(per_grad_norms),
                 2.0,
             )
             clip_coef = max_norm / (total_norm + _GRAD_CLIP_EPS)
             clip_coef_clamped = torch.clamp(clip_coef, max=_GRAD_CLIP_MAX_SCALE)
-            grads = tuple(g * clip_coef_clamped for g in grads)
+            mesh_clip: dict[int, torch.Tensor] = {}
+            scaled_grads = []
+            for g in grads:
+                if isinstance(g, DTensor):
+                    mesh = g.device_mesh
+                    c = mesh_clip.get(id(mesh))
+                    if c is None:
+                        c = DTensor.from_local(
+                            clip_coef_clamped,
+                            mesh,
+                            tuple(Replicate() for _ in range(mesh.ndim)),
+                        )
+                        mesh_clip[id(mesh)] = c
+                    scaled_grads.append(g * c)
+                else:
+                    scaled_grads.append(g * clip_coef_clamped)
+            grads = tuple(scaled_grads)
 
         exp_avgs = [
             _get_optstate_buffer(model, fqn, "exp_avg") for fqn in param_fqns
@@ -1062,7 +1084,7 @@ def _dump_weight_stats(model_parts) -> None:
   if rank != 0:
     return
   try:
-    from torch.distributed.tensor import DTensor
+    from torch.distributed.tensor import DTensor, Replicate
   except Exception:
     DTensor = None
   logger.debug("[debug_weights] === post-init weight stats (rank 0) ===")

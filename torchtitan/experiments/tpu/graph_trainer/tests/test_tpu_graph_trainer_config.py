@@ -2196,7 +2196,7 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
 
 
 class ForeachGradAccumulationTest(absltest.TestCase):
-  """``_accumulate_param_grads_foreach_`` matches ``accumulate_param_grads_``."""
+  """``_accumulate_param_grads_foreach_`` vs ``accumulate_param_grads_``."""
 
   def test_foreach_and_fallback_paths(self):
     accumulate = tpu_graph_trainer_module._accumulate_param_grads_foreach_

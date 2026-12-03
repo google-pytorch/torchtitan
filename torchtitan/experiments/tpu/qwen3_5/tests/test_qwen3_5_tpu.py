@@ -596,7 +596,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       self.assertLess(err, 1e-2, msg=f"d{name}: {err:.2e}")
 
   def test_causal_conv_silu_dispatches_to_pallas_when_supported(self):
-    """Tests TPU dispatch to Pallas causal_conv1d (rows, packed) and fallback."""
+    """Tests TPU dispatch to Pallas causal_conv1d and its fallbacks."""
     dev = self.accelerator_device
     x = torch.randn(2, 64, 128, device=dev, dtype=torch.bfloat16)
     weight = torch.randn(128, 1, 4, device=dev, dtype=torch.bfloat16) * 0.5

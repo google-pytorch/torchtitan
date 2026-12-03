@@ -109,7 +109,9 @@ def _is_splash_output(node: torch.fx.Node) -> bool:
     src_target = node.args[0].target
     if _is_splash_forward_op(src_target):
         return True
-    if os.environ.get("TT_EXPERT_AG_UNDER_GDN", "0") == "1" and _is_gdn_forward_op(
+    if os.environ.get(
+        "TT_EXPERT_AG_UNDER_GDN", "0"
+    ) == "1" and _is_gdn_forward_op(
         src_target
     ):
         return True

@@ -532,7 +532,7 @@ def _demote_unused_gdn_residuals_pass(
     gm: torch.fx.GraphModule,
     example_inputs: Any = None,
 ) -> torch.fx.GraphModule:
-    """Rewrites forward Tokamax GDN nodes with dead VJP residuals to primal-only."""
+    """Rewrites forward Tokamax GDN nodes with dead residuals to primal-only."""
     del example_inputs
     ns = getattr(torch.ops, "tt_qwen35", None)
     if ns is None:

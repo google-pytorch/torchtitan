@@ -140,7 +140,7 @@ def _bwd_kernel(x_ref, w_ref, g_ref, dx_ref, dw_ref):
 
 
 def _select_seq_tile(seq_len: int, max_s: int) -> int | None:
-  """Returns the sequence tile length ``<= max_s`` dividing ``seq_len``, or ``None``."""
+  """Returns sequence tile length ``<= max_s`` dividing ``seq_len``, or None."""
   if seq_len <= 0 or seq_len % _HALO != 0:
     return None
   if seq_len <= max_s:

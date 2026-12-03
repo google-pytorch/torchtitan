@@ -930,7 +930,9 @@ class TestSplashAttentionRegion(unittest.TestCase):
 
         found = select_gated_delta(gm)
         self.assertEqual([_get_layer_id(n) for n in found], [0, 1, 2, 3])
-        offloaded = _select_offload_gdn_nodes(gm, {found[3]}, num_offload_layers=2)
+        offloaded = _select_offload_gdn_nodes(
+            gm, {found[3]}, num_offload_layers=2
+        )
         self.assertEqual(sorted(_get_layer_id(n) for n in offloaded), [0, 2])
 
 

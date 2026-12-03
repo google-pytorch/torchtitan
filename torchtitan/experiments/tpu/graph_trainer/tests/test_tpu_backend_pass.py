@@ -415,7 +415,9 @@ class PartitionDonationTest(absltest.TestCase):
     call_names = [
         n.target.name()
         for n in gm.graph.nodes
-        if n.op == "call_function" and isinstance(n.target, torch._ops.OpOverload)
+        if n.op == "call_function" and isinstance(
+            n.target, torch._ops.OpOverload
+        )
     ]
     self.assertEqual(
         call_names,

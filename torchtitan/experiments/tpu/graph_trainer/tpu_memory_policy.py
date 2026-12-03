@@ -302,38 +302,20 @@ EP_DISPATCH_REGION = SaveRegion(name=MOE_EP_DISPATCH, select=select_ep_dispatch)
 
 
 def select_gated_delta(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
-    """Return Tokamax KDA/GDN forward+residual nodes so backward skips replay."""
+    """Return Tokamax KDA/GDN forward+residual nodes to skip backward replay."""
     nodes = []
     for node in _forward_call_nodes(gm):
         target = node.target
-        if isinstance(target, torch._ops.OpOverload) and target.name().startswith(
+        if isinstance(
+            target, torch._ops.OpOverload
+        ) and target.name().startswith(
             ("tt_qwen35::gated_delta", "tt_qwen35::tokamax_gdn_")
         ):
             nodes.append(node)
     return nodes
 
 
-def select_moe_gate_up(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
-    """Return MoE gate/up grouped-matmul + SwiGLU forward nodes."""
-    nodes = []
-    for node in _forward_call_nodes(gm):
-        target = node.target
-        if isinstance(target, torch._ops.OpOverload) and any(
-            k in target.name()
-            for k in (
-                "paired_segment_matmul",
-                "expert_swiglu",
-                "segment_matmul",
-            )
-        ):
-            fqn = _get_module_fqn(node)
-            if "w2" not in fqn:
-                nodes.append(node)
-    return nodes
-
-
 GATED_DELTA_REGION = SaveRegion(name="gated_delta", select=select_gated_delta)
-MOE_GATE_UP_REGION = SaveRegion(name="moe.gate_up", select=select_moe_gate_up)
 
 SAVE_REGIONS: dict[str, SaveRegion] = {
     region.name: region
@@ -343,7 +325,6 @@ SAVE_REGIONS: dict[str, SaveRegion] = {
         FFN_W2_REGION,
         EP_DISPATCH_REGION,
         GATED_DELTA_REGION,
-        MOE_GATE_UP_REGION,
     )
 }
 
@@ -526,12 +507,16 @@ def _select_offload_gdn_nodes(
     hbm_save_nodes: set[torch.fx.Node],
     num_offload_layers: int,
 ) -> set[torch.fx.Node]:
-    """Select earlier GDN layers (+ their gated RMSNorm) for async CPU offload."""
+    """Select earlier GDN layers (+ gated RMSNorm) for async CPU offload."""
     if num_offload_layers <= 0:
         return set()
     gdn_candidates = select_gated_delta(gm)
-    hbm_layer_ids = {_get_layer_id(n) for n in hbm_save_nodes if n in gdn_candidates}
-    rem_gdn = [n for n in gdn_candidates if _get_layer_id(n) not in hbm_layer_ids]
+    hbm_layer_ids = {
+        _get_layer_id(n) for n in hbm_save_nodes if n in gdn_candidates
+    }
+    rem_gdn = [
+        n for n in gdn_candidates if _get_layer_id(n) not in hbm_layer_ids
+    ]
     if not rem_gdn:
         return set()
     k = min(num_offload_layers, len(rem_gdn))
@@ -540,7 +525,9 @@ def _select_offload_gdn_nodes(
     elif k == 1:
         chosen_gdn = [rem_gdn[-1]]
     else:
-        chosen_idx = {int(round(i * (len(rem_gdn) - 1) / (k - 1))) for i in range(k)}
+        chosen_idx = {
+            int(round(i * (len(rem_gdn) - 1) / (k - 1))) for i in range(k)
+        }
         for idx in range(len(rem_gdn) - 1, -1, -1):
             if len(chosen_idx) >= k:
                 break
@@ -557,7 +544,8 @@ def _select_offload_gdn_nodes(
     logger.warning(
         "tpu_selective_and_offload: offloading"
         f" {len(chosen_gdn)}/{len(gdn_candidates)} GDN layers"
-        f" {sorted(chosen_layer_ids)} (+ {len(norm_nodes)} rms_norm_gated) to CPU"
+        f" {sorted(chosen_layer_ids)} (+ {len(norm_nodes)} rms_norm_gated)"
+        " to CPU"
     )
     return {*chosen_gdn, *norm_nodes}
 
@@ -590,7 +578,9 @@ def _tpu_selective_and_offload_memory_policy_pass(
     )
     save_nodes = select_saves(gm, regions, last_n_layers)
     offload_gdn_layers = int(os.environ.get("TT_OFFLOAD_GDN_LAYERS", "0"))
-    offload_region_nodes = _select_offload_gdn_nodes(gm, save_nodes, offload_gdn_layers)
+    offload_region_nodes = _select_offload_gdn_nodes(
+        gm, save_nodes, offload_gdn_layers
+    )
     # Tag full remat first, so the layer boundaries (plus optional offloaded GDN
     # regions) are the only saved values the offload tagger sends to host.
     full_remat_with_saves(gm, config, offload_region_nodes)

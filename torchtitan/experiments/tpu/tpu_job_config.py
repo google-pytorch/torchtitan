@@ -57,6 +57,10 @@ class TPUConfig:
   ep_chunk_dw_fp32: bool | None = None
   # False switches paired W1+W3 Pallas grouped matmuls to unpaired under EP.
   ep_paired_grouped_mm: bool | None = None
+  # Opt in to expert parallelism together with context parallelism under
+  # `--compile.use-scan-layers`. `check_scan_expert_parallel` refuses the
+  # combination by default because it has not been run end to end yet.
+  scan_allow_ep_cp: bool = False
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

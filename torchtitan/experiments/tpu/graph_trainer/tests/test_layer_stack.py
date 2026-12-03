@@ -1007,5 +1007,21 @@ class TestPrequantizedScanBody(unittest.TestCase):
         torch.testing.assert_close(seen["shard"], torch.cat([w1, w3], dim=-1))
 
 
+class TestScanAutocastPrivateUse1Fallthrough(unittest.TestCase):
+    """``scan_op`` must fall through ``AutocastPrivateUse1`` for TPU autocast."""
+
+    def test_scan_op_falls_through_autocast_privateuse1(self):
+        from torch._higher_order_ops.scan import scan_op
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _ensure_scan_autocast_privateuse1_fallthrough,
+        )
+
+        dk = getattr(torch._C.DispatchKey, "AutocastPrivateUse1", None)
+        if dk is None:
+            self.skipTest("DispatchKey.AutocastPrivateUse1 unavailable")
+        _ensure_scan_autocast_privateuse1_fallthrough()
+        self.assertFalse(scan_op.non_fallthrough_keys.has(dk))
+
+
 if __name__ == "__main__":
     absltest.main()

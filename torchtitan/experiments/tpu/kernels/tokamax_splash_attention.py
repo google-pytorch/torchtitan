@@ -58,6 +58,9 @@ class TokamaxConfig:
   """Global configuration container for hardware-static hyperparameters."""
   block_q: int = 512
   block_kv: int = 512
+  # [wenjung scan patch] splash_attention.py passes block_dkv to update() inside the traced forward; declare it so
+  # dynamo (scan HOP) does not hit AttributeError on setattr/getattr of a new class attribute. Unused by the kernel.
+  block_dkv: int = 512
   block_kv_compute: int = 512
   block_q_dkv: int = 512
   block_kv_dkv: int = 512
@@ -75,8 +78,10 @@ class TokamaxConfig:
 
   @classmethod
   def update(cls, **kwargs):
+    # [wenjung scan patch] only touch attributes that change: an unchanged update must stay side-effect free so it
+    # can run inside the scan higher-order op (dynamo refuses non-nullified class-attribute mutation there).
     for k, v in kwargs.items():
-      if v is not None:
+      if v is not None and getattr(cls, k, None) != v:
         setattr(cls, k, v)
 
 
@@ -714,10 +719,12 @@ def splash_sdpa(
       "use_fused_bwd_kernel": use_fused_bwd_kernel, "use_vmap_bwd": use_vmap_bwd,
       "q_layout": q_layout, "k_layout": k_layout, "v_layout": v_layout,
   }
+  # [wenjung scan patch] no hasattr() on a missing class attribute here: under the scan HOP dynamo traces this
+  # function and hasattr(TokamaxConfig, "block_dkv") raises AttributeError (a fatal graph break inside scan).
   _conflicts = {
       k: (v, getattr(TokamaxConfig, k))
       for k, v in _passed.items()
-      if v is not None and hasattr(TokamaxConfig, k) and v != getattr(TokamaxConfig, k)
+      if v is not None and k in _TOKAMAX_CONFIG_ATTRS and v != getattr(TokamaxConfig, k)
   }
   if _conflicts:
     raise ValueError(
@@ -758,3 +765,22 @@ def splash_sdpa(
       *_kernel_config_args(),
   )
   return out
+
+
+# Names defined on TokamaxConfig (see the scan patch in splash_sdpa's conflict check).
+_TOKAMAX_CONFIG_ATTRS = frozenset(n for n in dir(TokamaxConfig) if not n.startswith("_"))
+
+
+def pre_apply_env_tokamax_config():
+  """[wenjung scan patch] Apply the env-derived tiling (TT_SPLASH_USE_TOKAMAX=1) eagerly, outside any trace."""
+  import os as _os  # pylint: disable=g-import-not-at-top
+  if _os.environ.get("TT_SPLASH_USE_TOKAMAX", "0") != "1":
+    return
+  from torchtitan.experiments.tpu.kernels.splash_attention import tokamax_env_config  # pylint: disable=g-import-not-at-top
+  TokamaxConfig.update(**tokamax_env_config(1 << 30, None))
+
+
+try:
+  pre_apply_env_tokamax_config()
+except Exception as _e:  # pylint: disable=broad-except
+  logging.getLogger(__name__).warning("Tokamax env pre-apply failed: %s", _e)

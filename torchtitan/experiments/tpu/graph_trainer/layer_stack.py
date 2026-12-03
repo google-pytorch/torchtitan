@@ -49,7 +49,7 @@ from collections.abc import Iterator
 
 import torch
 from torch import nn
-from torch._higher_order_ops.scan import scan
+from torch._higher_order_ops.scan import scan, scan_op
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.distributed.tensor.placement_types import _StridedShard
@@ -1096,6 +1096,38 @@ class LayerStack:
         return h
 
 
+def _ensure_scan_autocast_privateuse1_fallthrough() -> None:
+    """Register ``AutocastPrivateUse1`` as a fallthrough on ``scan_op`` and HOPs.
+
+    PyTorch's ``_HIGHER_ORDER_OP_DEFAULT_FALLTHROUGH_DISPATCH_KEYS`` lists
+    ``AutocastCPU``, ``AutocastCUDA``, and ``AutocastXPU``, but omits
+    ``AutocastPrivateUse1`` (used by ``torch_tpu``). Without this fallthrough,
+    tracing ``scan`` inside ``torch.autocast("tpu", ...)`` raises
+    ``NotImplementedError: could not find kernel for HigherOrderOperator scan
+    at dispatch key DispatchKey.AutocastPrivateUse1``.
+    """
+    dk = getattr(torch._C.DispatchKey, "AutocastPrivateUse1", None)
+    if dk is None:
+        return
+    dk_cuda = getattr(torch._C.DispatchKey, "AutocastCUDA", None)
+    from torch._ops import (  # pylint: disable=g-import-not-at-top
+        _HIGHER_ORDER_OP_DEFAULT_FALLTHROUGH_DISPATCH_KEYS,
+        _higher_order_ops,
+    )
+
+    if dk not in _HIGHER_ORDER_OP_DEFAULT_FALLTHROUGH_DISPATCH_KEYS:
+        _HIGHER_ORDER_OP_DEFAULT_FALLTHROUGH_DISPATCH_KEYS.append(dk)
+    for op in _higher_order_ops.values():
+        if (
+            dk_cuda is not None
+            and not op.non_fallthrough_keys.has(dk_cuda)
+            and dk not in op.py_kernels
+        ):
+            op.fallthrough(dk)
+    if dk not in scan_op.py_kernels:
+        scan_op.fallthrough(dk)
+
+
 def _apply_stacked_layers(
     model: nn.Module, *, use_scan: bool, period: int = 1
 ) -> None:
@@ -1159,6 +1191,7 @@ def _apply_stacked_layers(
                 "scanned decoder layers need the scan backward patch and it did"
                 " not install; the warning above says which case this is."
             )
+        _ensure_scan_autocast_privateuse1_fallthrough()
 
     holder = LayerStackHolder()
     setattr(model, STACK_ATTR, holder)

@@ -76,12 +76,15 @@ def check_scan_expert_parallel(config) -> None:
 
     if config.parallelism.expert_parallel_degree <= 1:
         return
-    if getattr(config.parallelism, "context_parallel_degree", 1) > 1:
+    tpu = getattr(config, "tpu_config", None)
+    if getattr(
+        config.parallelism, "context_parallel_degree", 1
+    ) > 1 and not getattr(tpu, "scan_allow_ep_cp", False):
         raise ValueError(
             "--compile.use-scan-layers with EP and context parallelism has "
-            "never been tested. Set --parallelism.context-parallel-degree=1."
+            "never been tested. Set --parallelism.context-parallel-degree=1, "
+            "or opt in with --tpu_config.scan_allow_ep_cp."
         )
-    tpu = getattr(config, "tpu_config", None)
     model = config.model_spec.model
     dispatchers = [c for _, c, _, _ in model.traverse(TpuAllToAllTokenDispatcher.Config)]
     experts = [c for _, c, _, _ in model.traverse(TpuRoutedExperts.Config)]

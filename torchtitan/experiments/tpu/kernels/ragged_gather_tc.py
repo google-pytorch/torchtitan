@@ -1211,6 +1211,7 @@ def _roe_window_routing_metadata(
       num_out_tokens=num_out_tokens,
       packed_sort=True,
   )
+  # Tables are sliced to this shard's [cap] window, so window start is always 0.
   start_count_2 = jnp.stack([jnp.int32(0), count]).astype(jnp.int32)
   return (
       local_group_sizes_e,
@@ -1286,7 +1287,7 @@ def _roe_gather_fwd(
     return ragged_gather_tc(
         x3d,
         token_ids_sorted_cap,
-        start=start_count_2[0],
+        start=start_count_2[0],  # Always 0 for window-sliced tables.
         num_tokens=start_count_2[1],
         max_out_tokens=cap,
         block_size=eff_block,
@@ -1295,7 +1296,7 @@ def _roe_gather_fwd(
   out3d = ragged_gather_tc(
       x3d,
       token_ids_sorted_cap,
-      start=start_count_2[0],
+      start=start_count_2[0],  # Always 0 for window-sliced tables.
       num_tokens=start_count_2[1],
       max_out_tokens=cap,
       block_size=gather_block_size,
@@ -1404,7 +1405,7 @@ def _roe_unsort_bwd(
 ) -> tuple[jax.Array, jax.Array]:
   cap, d_dim = routed_output_RD.shape
   m = scores_flat_M.shape[0]
-  start = start_count_2[0]
+  start = start_count_2[0]  # Always 0 for window-sliced tables.
   count = start_count_2[1]
 
   # ``grad_partial_GD`` is ``[G, D]`` or, with the 3D token layout,

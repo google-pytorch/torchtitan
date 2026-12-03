@@ -977,6 +977,18 @@ def tokamax_conv_gated_delta(
 
 
 _FALLBACK_REASONS_LOGGED: set[str] = set()
+_FUSED_GDN_FALLBACK_REASONS_LOGGED: set[str] = set()
+
+
+def _log_fused_gdn_fallback_once(reason: str) -> None:
+  if reason not in _FUSED_GDN_FALLBACK_REASONS_LOGGED:
+    _FUSED_GDN_FALLBACK_REASONS_LOGGED.add(reason)
+    logger.warning(
+        "TokamaxGatedDeltaKernel(use_fused_gdn=True): cannot run"
+        " tokamax.ops.gated_delta_net (%s); falling back to the unfused"
+        " causal conv1d + recurrence path.",
+        reason,
+    )
 
 
 def _log_fallback_once(reason: str) -> None:
@@ -1108,6 +1120,10 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
       query_BSC: torch.Tensor,
       key_BSC: torch.Tensor,
       value_BSC: torch.Tensor,
+      a_BSH: torch.Tensor,
+      b_BSH: torch.Tensor,
+      A_log_H: torch.Tensor,
+      dt_bias_H: torch.Tensor,
       conv_kernel_size: int,
       key_head_dim: int,
       value_head_dim: int,
@@ -1158,6 +1174,24 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
     num_v_heads = value_BSC.shape[-1] // value_head_dim
     if num_k_heads <= 0 or num_v_heads % num_k_heads != 0:
       return f"head counts ({num_k_heads}, {num_v_heads})"
+    gate_shape = (*query_BSC.shape[:2], num_v_heads)
+    if a_BSH.shape != gate_shape or b_BSH.shape != gate_shape:
+      return (
+          f"gate/beta shapes {(tuple(a_BSH.shape), tuple(b_BSH.shape))},"
+          f" expected {gate_shape}"
+      )
+    if A_log_H.shape != (num_v_heads,) or dt_bias_H.shape != (num_v_heads,):
+      return (
+          f"A_log/dt_bias shapes {tuple(A_log_H.shape)}/"
+          f"{tuple(dt_bias_H.shape)}, expected ({num_v_heads},)"
+      )
+    if segment_ids_BS is not None and (
+        segment_ids_BS.shape != query_BSC.shape[:2]
+    ):
+      return (
+          f"segment_ids shape {tuple(segment_ids_BS.shape)}, expected"
+          f" {tuple(query_BSC.shape[:2])}"
+      )
     if conv_kernel_size < 1 or conv_kernel_size > _MAX_CONV_KERNEL_SIZE:
       return (
           f"conv kernel size {conv_kernel_size} not in"
@@ -1195,19 +1229,23 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
         == conv_k_weight_C1W.shape[-1]
         == conv_v_weight_C1W.shape[-1]
     ):
-      _log_fallback_once("fused GDN: mismatched conv kernel widths")
+      _log_fused_gdn_fallback_once("mismatched conv kernel widths")
       return None
     reason = self._unsupported_fused_gdn(
         query_BSC,
         key_BSC,
         value_BSC,
+        a_BSH,
+        b_BSH,
+        A_log_H,
+        dt_bias_H,
         conv_q_weight_C1W.shape[-1],
         key_head_dim,
         value_head_dim,
         segment_ids_BS,
     )
     if reason is not None:
-      _log_fallback_once(f"fused GDN: {reason}")
+      _log_fused_gdn_fallback_once(reason)
       return None
     return tokamax_conv_gated_delta(
         query_BSC,
@@ -1324,7 +1362,13 @@ def tokamax_gated_delta_kernel(
 def tokamax_fused_gdn_kernel(
     cfg: TpuGatedDeltaKernel.Config,
 ) -> TokamaxGatedDeltaKernel.Config:
-  return derive(cfg, TokamaxGatedDeltaKernel.Config, use_fused_gdn=True)
+  """Selects ``tokamax.ops.gated_delta_net`` with ``chunk_size=64``."""
+  return derive(
+      cfg,
+      TokamaxGatedDeltaKernel.Config,
+      use_fused_gdn=True,
+      gdn_chunk_size=64,
+  )
 
 
 @override(
@@ -1335,6 +1379,7 @@ def tokamax_fused_gdn_kernel(
 def tokamax_fused_gdn_kernel_128(
     cfg: TpuGatedDeltaKernel.Config,
 ) -> TokamaxGatedDeltaKernel.Config:
+  """Selects ``tokamax.ops.gated_delta_net`` with ``chunk_size=128``."""
   return derive(
       cfg,
       TokamaxGatedDeltaKernel.Config,

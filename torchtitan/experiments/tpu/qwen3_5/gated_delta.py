@@ -529,31 +529,34 @@ class TpuInnerGatedDeltaNet(InnerGatedDeltaNet):
     """
     del cu_seqlens  # Rows come from set_unflatten_seq_len instead.
     num_tokens = query_TC.shape[0]
-    conv_and_recurrence = getattr(self.kernel, "conv_and_recurrence", None)
-    if callable(conv_and_recurrence) and getattr(
-        self.kernel, "use_fused_gdn", False
-    ):
+    # TT-UNFLATTEN-SHIM: unflatten [T, ...] to [B, S, ...] once for conv + recurrence.
+    query_BSC, key_BSC, value_BSC, a_BSH, b_BSH = (
+        unflatten_shim.unflatten_tensor(x, expected_flat_ndim=2)
+        for x in (query_TC, key_TC, value_TC, a_TH, b_TH)
+    )
+    if query_BSC.ndim == 2:
+      # Without set_unflatten_seq_len, the [T] token stream is one row.
       query_BSC, key_BSC, value_BSC, a_BSH, b_BSH = (
-          unflatten_shim.unflatten_tensor(x, expected_flat_ndim=2)
-          for x in (query_TC, key_TC, value_TC, a_TH, b_TH)
+          x.unsqueeze(0) for x in (query_BSC, key_BSC, value_BSC, a_BSH, b_BSH)
       )
-      if query_BSC.ndim == 2:
-        query_BSC, key_BSC, value_BSC, a_BSH, b_BSH = (
-            x.unsqueeze(0)
-            for x in (query_BSC, key_BSC, value_BSC, a_BSH, b_BSH)
+    raw_segment_ids_BS = None
+    if positions is not None:
+      if positions.numel() != num_tokens:
+        raise ValueError(
+            "TpuInnerGatedDeltaNet needs one position per token, got"
+            f" positions of shape {tuple(positions.shape)} for"
+            f" {num_tokens} tokens."
         )
-      raw_seg_BS = None
-      if positions is not None:
-        if positions.numel() != num_tokens:
-          raise ValueError(
-              "TpuInnerGatedDeltaNet needs one position per token, got"
-              f" positions of shape {tuple(positions.shape)} for"
-              f" {num_tokens} tokens."
-          )
-        raw_seg_BS = segment_ids_from_positions(positions.reshape(-1)).reshape(
-            query_BSC.shape[:2]
-        )
-      fused_out = conv_and_recurrence(
+      # Document index of each token: documents start at positions == 0.
+      raw_segment_ids_BS = segment_ids_from_positions(
+          positions.reshape(-1)
+      ).reshape(query_BSC.shape[:2])
+
+    # Kernels with a fused conv1d + recurrence (e.g. Tokamax's
+    # gated_delta_net) return None for inputs they cannot run.
+    conv_and_recurrence = getattr(self.kernel, "conv_and_recurrence", None)
+    if conv_and_recurrence is not None:
+      fused_out_BSHV = conv_and_recurrence(
           query_BSC,
           key_BSC,
           value_BSC,
@@ -564,40 +567,21 @@ class TpuInnerGatedDeltaNet(InnerGatedDeltaNet):
           conv_v_weight_C1W,
           A_log_H,
           dt_bias_H,
-          raw_seg_BS,
+          raw_segment_ids_BS,
           key_head_dim=key_head_dim,
           value_head_dim=value_head_dim,
       )
-      if fused_out is not None:
-        return fused_out.reshape(num_tokens, *fused_out.shape[2:])
+      if fused_out_BSHV is not None:
+        # TT-UNFLATTEN-SHIM: fold [B, S, ...] back to [T, ...].
+        return fused_out_BSHV.reshape(num_tokens, *fused_out_BSHV.shape[2:])
 
-    g_TH = -torch.exp(A_log_H.float()) * F.softplus(a_TH.float() + dt_bias_H)
-    beta_TH = torch.sigmoid(b_TH)
-    # TT-UNFLATTEN-SHIM: unflatten [T, ...] to [B, S, ...] once for conv + recurrence.
-    query_BSC, key_BSC, value_BSC, g_BSH, beta_BSH = (
-        unflatten_shim.unflatten_tensor(x, expected_flat_ndim=2)
-        for x in (query_TC, key_TC, value_TC, g_TH, beta_TH)
+    g_BSH = -torch.exp(A_log_H.float()) * F.softplus(a_BSH.float() + dt_bias_H)
+    beta_BSH = torch.sigmoid(b_BSH)
+    segment_ids_BS = (
+        None
+        if raw_segment_ids_BS is None
+        else self.kernel.document_ids(raw_segment_ids_BS)
     )
-    if query_BSC.ndim == 2:
-      # Without set_unflatten_seq_len, the [T] token stream is one row.
-      query_BSC, key_BSC, value_BSC, g_BSH, beta_BSH = (
-          x.unsqueeze(0)
-          for x in (query_BSC, key_BSC, value_BSC, g_BSH, beta_BSH)
-      )
-    segment_ids_BS = None
-    if positions is not None:
-      if positions.numel() != num_tokens:
-        raise ValueError(
-            "TpuInnerGatedDeltaNet needs one position per token, got"
-            f" positions of shape {tuple(positions.shape)} for"
-            f" {num_tokens} tokens."
-        )
-      # Document index of each token: documents start at positions == 0.
-      segment_ids_BS = self.kernel.document_ids(
-          segment_ids_from_positions(positions.reshape(-1)).reshape(
-              query_BSC.shape[:2]
-          )
-      )
 
     def causal_conv(
         x_BSC: torch.Tensor,

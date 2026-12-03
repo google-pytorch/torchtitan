@@ -17,7 +17,7 @@ from absl.testing import absltest
 import torch
 import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
-from torch import nn
+from torch import fx, nn
 from torch._functorch import partitioners
 from torch._higher_order_ops.scan import ScanAutogradImpl
 from torch.distributed.tensor import DTensor, Shard
@@ -26,7 +26,12 @@ from torchtitan.components.optimizer.optimizer import (
     default_adamw,
     OptimizersContainer,
 )
-from torchtitan.config import apply_overrides, derive, OverrideConfig
+from torchtitan.config import (
+    apply_overrides,
+    derive,
+    OverrideConfig,
+    TORCH_DTYPE_MAP,
+)
 from torchtitan.config.configs import TrainingConfig
 from torchtitan.distributed import ParallelDims
 from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
@@ -147,6 +152,8 @@ def _build(
     device: str | torch.device = "cpu",
     world_size: int = 1,
     flatten: bool = False,
+    reduce_dtype: str = "float32",
+    save_regions: tuple[str, ...] = (),
 ):
     """Build a model the way the trainer does: convert, build, parallelize, init.
 
@@ -172,10 +179,12 @@ def _build(
         world_size=world_size,
     )
     training = TrainingConfig(
-        mixed_precision_param=param_dtype, mixed_precision_reduce="float32"
+        mixed_precision_param=param_dtype, mixed_precision_reduce=reduce_dtype
     )
     if stacked or scan:
-        convert = functools.partial(with_tpu_stacked_layers, use_scan=scan)
+        convert = functools.partial(
+            with_tpu_stacked_layers, use_scan=scan, save_regions=save_regions
+        )
     else:
         convert = _layer_loop
     with torch.device("meta"):
@@ -390,6 +399,80 @@ class TestLayerStack(unittest.TestCase):
             any("all_gather" in str(n.target) for n in captured[0].graph.nodes),
             "the body's backward reuses a saved gather instead of redoing it",
         )
+
+    def test_saved_layer_outputs_change_no_value(self):
+        """Save region ``layer_output`` moves where values come from, only.
+
+        float64, period 3 (two periods of three layers). With the region the
+        body's forward also saves the two inner layer outputs, and its backward
+        recomputes less; the output and every stack gradient are bitwise those
+        of the run without it.
+        """
+        default = torch.get_default_dtype()
+        torch.set_default_dtype(torch.float64)
+        try:
+            with patch.dict(TORCH_DTYPE_MAP, {"float64": torch.float64}):
+                kw = dict(
+                    stacked=True,
+                    scan=True,
+                    config=_hybrid_config(),
+                    param_dtype="float64",
+                    reduce_dtype="float64",
+                )
+                base = _build(**kw)
+                saved = _build(**kw, save_regions=("layer_output",))
+        finally:
+            torch.set_default_dtype(default)
+        tokens = torch.randint(0, base.config.vocab_size, (TOKENS,))
+        partition = partitioners.min_cut_rematerialization_partition
+        graphs, outputs = {}, {}
+        for name, model in (("base", base), ("saved", saved)):
+            captured = []
+
+            def capture(joint, inputs, captured=captured, **kwargs):
+                captured.append(partition(joint, inputs, **kwargs))
+                return captured[-1]
+
+            torch._dynamo.reset()
+            with patch.object(
+                partitioners, "min_cut_rematerialization_partition", capture
+            ):
+                outputs[name] = model(tokens)
+                outputs[name].sum().backward()
+            self.assertTrue(captured, f"{name}: the body was never partitioned")
+            graphs[name] = captured[0]
+
+        torch.testing.assert_close(outputs["saved"], outputs["base"], rtol=0, atol=0)
+        want = getattr(base, STACK_ATTR)._parameters
+        for key, param in getattr(saved, STACK_ATTR)._parameters.items():
+            self.assertEqual(param.grad.dtype, torch.float64, key)
+            torch.testing.assert_close(
+                param.grad.to_local(),
+                want[key].grad.to_local(),
+                rtol=0,
+                atol=0,
+                msg=key,
+            )
+
+        carry = (*outputs["base"].shape[:-1], base.config.dim)
+
+        def saved_carries(forward):
+            (out,) = forward.graph.find_nodes(op="output")
+            return sum(
+                isinstance(n, fx.Node)
+                and tuple(n.meta["val"].shape)[-len(carry) :] == carry
+                for n in out.args[0]
+            )
+
+        fw = {k: saved_carries(graphs[k][0]) for k in graphs}
+        self.assertEqual(fw["saved"], fw["base"] + 2, fw)
+        bw = {k: len(graphs[k][1].graph.nodes) for k in graphs}
+        self.assertLess(bw["saved"], bw["base"], bw)
+
+    def test_layer_output_needs_a_period(self):
+        """One layer per body has no inner output to save: refuse at build."""
+        with self.assertRaisesRegex(ValueError, "period > 1"):
+            _build(stacked=True, scan=True, save_regions=("layer_output",))
 
     def test_scan_gradients_match_the_loop(self):
         """Per layer, because a severed carry chain keeps the loss exact.

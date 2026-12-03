@@ -1170,7 +1170,7 @@ def _roe_window_routing_metadata(
   """Ring-of-Experts routing keeping only this shard's ``[cap]`` window.
 
   Every table after the expert sort covers only this rank's window
-  ``[start, start + cap)`` of the sorted slots (as JAX's
+  ``[start, start + cap)`` of the sorted slots (as MaxText's
   ``moe_tc_window_routing``): the token ids are ``[cap]`` and the returned
   ``start`` is 0, so the reduce metadata sorts and scans ``cap`` instead of
   ``M = G * top_k`` slots. The gather and reduce outputs are bitwise identical
@@ -1224,6 +1224,8 @@ def _roe_window_routing_metadata(
   )
 
 
+# @pallas.jax_op requires positional static args; _roe_window_routing_metadata
+# uses keyword-only args for readability and direct unit-test calls.
 @pallas.jax_op("tt_moe::roe_routing_metadata")
 def _roe_routing_metadata_tpu(
     ids_flat_M: jax.Array,
@@ -1621,7 +1623,17 @@ def roe_compute_routing(
     torch.Tensor,
     torch.Tensor,
 ]:
-  """Computes Ring-of-Experts Pallas TC routing metadata on TPU."""
+  """Computes Ring-of-Experts Pallas TC routing metadata on TPU.
+
+  Returns a 7-tuple of ``int32`` tensors for this rank's ``[cap]`` window:
+    - ``local_group_sizes_e``: ``[E_local]`` routed slots per local expert.
+    - ``token_ids_sorted_cap``: ``[cap]`` global token ids in sorted slot order.
+    - ``window_slot_order_cap``: ``[cap]`` flat slot indices in ``[0, M)``.
+    - ``start_count_2``: ``[2]`` window ``[0, count]`` (``start`` is always 0).
+    - ``src_rows``: ``[slots_len]`` compacted source row indices for reduce.
+    - ``tokens``: ``[slots_len]`` compacted output token indices for reduce.
+    - ``blocks``: ``[1 + 4 * max_blocks]`` VMEM block table for reduce.
+  """
   if ids_flat_M.dtype != torch.int32:
     ids_flat_M = ids_flat_M.to(torch.int32)
   if ep_rank_1.dtype != torch.int32:

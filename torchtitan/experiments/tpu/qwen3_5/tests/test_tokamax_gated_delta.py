@@ -904,7 +904,7 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
         gated_delta.TpuGatedDeltaKernel.Config()
     )
     self.assertTrue(cfg64.use_fused_gdn)
-    self.assertEqual(cfg64.gdn_chunk_size, 64)
+    self.assertIsNone(cfg64.gdn_chunk_size)
 
     cfg128 = tokamax_gated_delta.tokamax_fused_gdn_kernel_128(
         gated_delta.TpuGatedDeltaKernel.Config()

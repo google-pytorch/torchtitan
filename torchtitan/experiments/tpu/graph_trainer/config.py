@@ -188,6 +188,10 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # With scan: in each scan body, bundle each layer's gradient reduce-scatters
   # whose input is at most this many bytes into one reduce-scatter. 0 disables.
   scan_bucket_reduce_scatter_max_input_bytes: int = 0
+  # With the above: split a layer's bucket into buckets of at most this many
+  # bytes; 0 = one bucket. 512 MiB keeps a Qwen3.5-397B layer's dense grads
+  # (256 MiB in bf16) in one bucket and bounds the extra buffer for bigger ones.
+  scan_bucket_reduce_scatter_max_bucket_bytes: int = 512 * 1024**2
 
 
 def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
@@ -438,6 +442,10 @@ def apply_tpu_graph_trainer_model_transforms(
   _validate_tpu_selective(config)
   _validate_scan_offload(config)
   bucket_bytes = compile_config.scan_bucket_reduce_scatter_max_input_bytes
+  if compile_config.scan_bucket_reduce_scatter_max_bucket_bytes < 0:
+    raise ValueError(
+        "compile.scan_bucket_reduce_scatter_max_bucket_bytes must be 0 or positive"
+    )
   if bucket_bytes < 0 or (bucket_bytes and not compile_config.use_scan_layers):
     raise ValueError(
         "compile.scan_bucket_reduce_scatter_max_input_bytes must be 0, or "

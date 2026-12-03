@@ -655,6 +655,9 @@ def construct_tpu_transform_passes(
             functools.partial(
                 apply_scan_reduce_scatter_bucketing_pass,
                 max_input_bytes=bucket_bytes,
+                max_bucket_bytes=(
+                    config.compile.scan_bucket_reduce_scatter_max_bucket_bytes
+                ),
             )
         )
     return passes

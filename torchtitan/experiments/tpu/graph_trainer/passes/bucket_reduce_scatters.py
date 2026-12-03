@@ -173,13 +173,24 @@ def _bucket(graph: fx.Graph, items: list[tuple[fx.Node, fx.Node]]) -> str:
     return f"{len(items)} into {list(flat.shape)}, {len(early)} readers moved"
 
 
-def bucket_reduce_scatters(graph: fx.Graph, max_input_bytes: int) -> dict:
+def _packed_bytes(x: fx.Node, group_size: int) -> int:
+    """Bytes ``x`` takes in a bucket: each rank's chunk padded to whole rows."""
+    val = x.meta["val"]
+    rows = -(-val.numel() // (group_size * _ROW))
+    return group_size * rows * _ROW * val.element_size()
+
+
+def bucket_reduce_scatters(
+    graph: fx.Graph, max_input_bytes: int, max_bucket_bytes: int = 0
+) -> dict:
     """Bundle the gradient reduce-scatters in ``graph`` whose input is at most
     ``max_input_bytes``, one bucket per (layer, op, group, dtype).
 
-    Returns what happened to each bucket key with two or more reduce-scatters.
+    With ``max_bucket_bytes`` > 0, a key's reduce-scatters are split, in graph
+    order, into consecutive buckets of at most that many packed bytes (before
+    the last tile pad). Returns what happened to each bucket of two or more.
     """
-    buckets = defaultdict(list)
+    keys = defaultdict(list)
     for rs in graph.find_nodes(op="call_function", target=_REDUCE_SCATTER):
         users = list(rs.users)
         if len(users) != 1 or users[0].target is not _WAIT_TENSOR:
@@ -193,7 +204,18 @@ def bucket_reduce_scatters(graph: fx.Graph, max_input_bytes: int) -> dict:
             continue
         layer = max(_get_layer_id(rs), _get_layer_id(x))
         key = (layer, reduce_op, group_size, group_name, val.dtype)
-        buckets[key].append((rs, wait))
+        keys[key].append((rs, wait))
+    buckets = {}
+    for key, items in keys.items():
+        chunk, size = [], 0
+        for rs, wait in items:
+            n = _packed_bytes(rs.args[0], key[2])
+            if chunk and max_bucket_bytes and size + n > max_bucket_bytes:
+                buckets[(*key, len(buckets))] = chunk
+                chunk, size = [], 0
+            chunk.append((rs, wait))
+            size += n
+        buckets[(*key, len(buckets))] = chunk
     return {
         key: _bucket(graph, items)
         for key, items in buckets.items()
@@ -202,7 +224,11 @@ def bucket_reduce_scatters(graph: fx.Graph, max_input_bytes: int) -> dict:
 
 
 def apply_scan_reduce_scatter_bucketing_pass(
-    gm: fx.GraphModule, example_inputs=None, *, max_input_bytes: int
+    gm: fx.GraphModule,
+    example_inputs=None,
+    *,
+    max_input_bytes: int,
+    max_bucket_bytes: int = 0,
 ) -> fx.GraphModule:
     """Run ``bucket_reduce_scatters`` on every backward scan body of ``gm``."""
     bucketed = 0
@@ -215,7 +241,7 @@ def apply_scan_reduce_scatter_bucketing_pass(
                 f"[bucket_reduce_scatters] {scan.name}: scans inside the body "
                 "are not bucketed"
             )
-        done = bucket_reduce_scatters(body.graph, max_input_bytes)
+        done = bucket_reduce_scatters(body.graph, max_input_bytes, max_bucket_bytes)
         skipped = {k: v for k, v in done.items() if v.startswith("skipped")}
         if skipped:
             logger.warning(f"[bucket_reduce_scatters] {scan.name}: {skipped}")

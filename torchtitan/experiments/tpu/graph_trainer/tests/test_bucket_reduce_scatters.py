@@ -6,8 +6,8 @@
 
 """The bucketing pass on a real scan backward body.
 
-The body all-gathers four weight shards with ``gather_slice``, so its backward
-has four FSDP reduce-scatters. Tests label them with two layers, the way a
+The body all-gathers six weight shards with ``gather_slice``, so its backward
+has six FSDP reduce-scatters. Tests label them with two layers, the way a
 body that runs several layers is labeled.
 """
 
@@ -47,6 +47,8 @@ def _params(dim):
         "b": ((dim // 2, dim), "layers.0.b"),
         "n": ((dim // 2,), "layers.1.n"),
         "m": ((dim // 2,), "layers.1.m"),
+        "o": ((dim // 2,), "layers.1.o"),
+        "p": ((dim // 2,), "layers.1.p"),
     }
 
 
@@ -64,8 +66,8 @@ def _trace(dtype, dim=64):
     params = _params(dim)
 
     def body(c, ws):
-        a, b, n, m = (gather_slice(ws[k], spec) for k in params)
-        return torch.tanh(c @ a) @ b * n + m, c.new_zeros(())
+        a, b, n, m, o, p = (gather_slice(ws[k], spec) for k in params)
+        return torch.tanh(c @ a) @ b * n + m + o * p, c.new_zeros(())
 
     def step(h, ws):
         out, _ = scan_with_remat_policy(body, h, ws, frozenset())
@@ -105,14 +107,16 @@ def _reduce_scatters(body_gm):
     return body_gm.graph.find_nodes(op="call_function", target=_RS)
 
 
-def _check_values(rank, port, dim):
+def _check_values(rank, port, dim, max_bucket_bytes, n_reduce_scatters):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     dist.init_process_group("gloo", rank=rank, world_size=2)
     try:
         traced, (h, ws), body_gm = _trace(torch.float64, dim)
         before = run_traced(traced)(h, ws)
-        apply_scan_reduce_scatter_bucketing_pass(traced.gm, max_input_bytes=1 << 30)
-        assert len(_reduce_scatters(body_gm)) == 2, body_gm.graph
+        apply_scan_reduce_scatter_bucketing_pass(
+            traced.gm, max_input_bytes=1 << 30, max_bucket_bytes=max_bucket_bytes
+        )
+        assert len(_reduce_scatters(body_gm)) == n_reduce_scatters, body_gm.graph
         after = run_traced(traced)(h, ws)
         for x, y in zip(before, after, strict=True):
             assert torch.equal(x, y), (x - y).abs().max()
@@ -132,7 +136,7 @@ class BucketReduceScattersTest(parameterized.TestCase):
 
     def test_one_bucket_per_layer(self):
         traced, _, body_gm = _trace(torch.float32)
-        self.assertLen(_reduce_scatters(body_gm), 4)
+        self.assertLen(_reduce_scatters(body_gm), 6)
         apply_scan_reduce_scatter_bucketing_pass(traced.gm, max_input_bytes=1 << 30)
         buckets = _reduce_scatters(body_gm)
         self.assertLen(buckets, 2)
@@ -169,6 +173,20 @@ class BucketReduceScattersTest(parameterized.TestCase):
             group, rows, row = cat.meta["val"].shape
             self.assertEqual(row, 1024)
             self.assertEqual(rs.args[0].meta["val"].shape, (group * rows, 1024))
+
+    def test_bucket_cap_splits_a_layer(self):
+        traced, _, body_gm = _trace(torch.float32)
+        apply_scan_reduce_scatter_bucketing_pass(
+            traced.gm, max_input_bytes=1 << 30, max_bucket_bytes=16 * 1024
+        )
+        buckets = [
+            rs for rs in _reduce_scatters(body_gm)
+            if rs.args[0].meta["val"].shape[-1] == 1024
+        ]
+        # Layer 1: two buckets of two norms (8 KiB packed each in float32); a
+        # and b are 16 KiB each, alone.
+        self.assertLen(_reduce_scatters(body_gm), 4)
+        self.assertLen(buckets, 2)
 
     def test_large_inputs_stay_alone(self):
         traced, _, body_gm = _trace(torch.float32)
@@ -217,14 +235,22 @@ class BucketReduceScattersTest(parameterized.TestCase):
 class BucketReduceScattersValuesTest(parameterized.TestCase):
 
     # At dim 128, layer 0's bucket is exactly two [8, 1024] blocks: no pad.
-    @parameterized.parameters(64, 128)
-    def test_float64_gradients_are_unchanged(self, dim):
+    # At dim 64 in float64 with a 32 KiB cap, layer 1's four norms (16 KiB
+    # packed each) become two buckets, and a and b (32 KiB each) stay alone.
+    @parameterized.parameters((64, 0, 2), (128, 0, 2), (64, 32 * 1024, 4))
+    def test_float64_gradients_are_unchanged(
+        self, dim, max_bucket_bytes, n_reduce_scatters
+    ):
         # Two ranks: this proves the concat / pad / split slicing, not that a
         # larger group adds in the same order.
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        mp.spawn(_check_values, args=(port, dim), nprocs=2)
+        mp.spawn(
+            _check_values,
+            args=(port, dim, max_bucket_bytes, n_reduce_scatters),
+            nprocs=2,
+        )
 
 
 if __name__ == "__main__":

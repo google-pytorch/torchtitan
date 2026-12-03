@@ -904,7 +904,7 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
         gated_delta.TpuGatedDeltaKernel.Config()
     )
     self.assertTrue(cfg64.use_fused_gdn)
-    self.assertIsNone(cfg64.gdn_chunk_size)
+    self.assertEqual(cfg64.gdn_chunk_size, 64)
 
     cfg128 = tokamax_gated_delta.tokamax_fused_gdn_kernel_128(
         gated_delta.TpuGatedDeltaKernel.Config()
@@ -970,8 +970,15 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
     wq_in = torch.randn(h_qk * d_k, 1, w, device=dev, dtype=torch.float32) * 0.2
     wk_in = torch.randn(h_qk * d_k, 1, w, device=dev, dtype=torch.float32) * 0.2
     wv_in = torch.randn(h_v * d_v, 1, w, device=dev, dtype=torch.float32) * 0.2
-    a_log_in = torch.zeros(h_v, device=dev, dtype=torch.float32)
-    dt_bias_in = torch.zeros(h_v, device=dev, dtype=torch.float32)
+    # Nonzero A_log / dt_bias, with one steep head whose per-token log decay
+    # drops below the legacy KDA's -5 clamp, so the unclamped gates and their
+    # A_log / dt_bias gradients are exercised.
+    a_log_in = torch.tensor(
+        [-0.5, 0.0, 0.5, 2.0], device=dev, dtype=torch.float32
+    )[:h_v]
+    dt_bias_in = torch.tensor(
+        [0.3, -0.2, 0.1, 1.0], device=dev, dtype=torch.float32
+    )[:h_v]
     positions = None
     if packed:
       pos_row = torch.cat([torch.arange(100), torch.arange(seq_len - 100)])

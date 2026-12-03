@@ -3,6 +3,7 @@
 import enum
 import importlib
 import os
+import shutil
 import subprocess
 import tempfile
 from typing import Any, Callable, Dict, Tuple, Type
@@ -484,8 +485,24 @@ def _capture_distributed_state(
     loss: torch.Tensor,
     world_size: int,
     input_distribution: InputDistribution = InputDistribution.REPLICATE,
+    record_on_cpu: bool = True,
 ) -> Dict[str, Any]:
-  """Captures a static snapshot of the distributed model's parameters, gradients, and loss."""
+  """Captures a static snapshot of the distributed model's parameters, gradients, and loss.
+
+  All ranks participate in the unsharding collectives so execution stays
+  deadlock-free; only ranks with ``record_on_cpu=True`` copy the gathered
+  parameters and gradients to host RAM and retain them.
+
+  Args:
+    model: Distributed model whose parameters and gradients are gathered.
+    loss: Local loss tensor (plain Tensor or DTensor).
+    world_size: Number of ranks in the distributed process group.
+    input_distribution: Whether the batch is replicated or split across ranks.
+    record_on_cpu: If True, copy gathered params/grads to CPU and store them.
+
+  Returns:
+    A dictionary with ``loss``, ``params``, and ``grads`` entries.
+  """
 
   # Unwrap DTensor if present (Keep on device)
   if isinstance(loss, DTensor):
@@ -501,7 +518,7 @@ def _capture_distributed_state(
     # Sum across ranks (loss is already globally scaled by tokens)
     dist.all_reduce(loss_on_device, op=dist.ReduceOp.SUM)
 
-  # Move result
+  # Move scalar loss on all ranks to keep device execution synchronized.
   loss_cpu = loss_on_device.cpu()
 
   state = {
@@ -511,12 +528,16 @@ def _capture_distributed_state(
   }
 
   for name, param in model.named_parameters():
-    gathered_param = _gather_distributed_tensor(param).cpu()
-    state["params"][name] = gathered_param
+    gathered_param = _gather_distributed_tensor(param)
+    if record_on_cpu:
+      state["params"][name] = gathered_param.cpu()
+    del gathered_param
 
     if param.grad is not None:
-      gathered_grad = _gather_distributed_tensor(param.grad).cpu()
-      state["grads"][name] = gathered_grad
+      gathered_grad = _gather_distributed_tensor(param.grad)
+      if record_on_cpu:
+        state["grads"][name] = gathered_grad.cpu()
+      del gathered_grad
 
   return state
 
@@ -617,6 +638,25 @@ def _apply_cpu_splash_reference_patch(model: nn.Module) -> None:
     module.forward = _splash_ref_forward
 
 
+class _DiskStepHistory:
+  """Loads per-step recorded states on demand and removes each file once read."""
+
+  def __init__(self, history_dir: str, steps: list[int]):
+    self._history_dir = history_dir
+    self._steps = set(steps)
+
+  def __contains__(self, step: int) -> bool:
+    return step in self._steps
+
+  def __getitem__(self, step: int) -> Dict[str, Any]:
+    if step not in self._steps:
+      raise KeyError(step)
+    path = os.path.join(self._history_dir, f"step_{step}.pt")
+    state = torch.load(path)
+    os.remove(path)
+    return state
+
+
 def _run_cpu_verification(
     temp_path: str,
     config_args: list[str],
@@ -634,26 +674,36 @@ def _run_cpu_verification(
   after the generic single-device overrides, for lanes whose accelerator-only
   choices are not CLI flags (e.g. the HF backend's attention implementation
   and fused loss live on the model spec).
+
+  Raises:
+    RuntimeError: If recorded history files or step batch entries are missing.
   """
   logging.info("[Child Process] Starting CPU Training (Verifying)...")
 
   # The device is CPU because run_in_subprocess launched this process with a
   # CPU-only environment (see device_env), so detection reports CPU here.
 
-  # Load recorded data from the file
-  if not os.path.exists(temp_path) or os.path.getsize(temp_path) == 0:
-    raise RuntimeError(f"Recorded history file missing or empty: {temp_path}")
+  # Load init weights and recorded batch metadata; per-step params/grads are
+  # loaded on demand via _DiskStepHistory to avoid holding every step in RAM.
+  init_path = os.path.join(temp_path, "init.pt")
+  batches_path = os.path.join(temp_path, "batches.pt")
+  if (
+      not os.path.exists(init_path)
+      or os.path.getsize(init_path) == 0
+      or not os.path.exists(batches_path)
+      or os.path.getsize(batches_path) == 0
+  ):
+    raise RuntimeError(f"Recorded history missing or empty in: {temp_path}")
 
-  recorded_history = torch.load(temp_path)
+  init_state = torch.load(init_path)
+  os.remove(init_path)
+  batches = torch.load(batches_path)
+  recorded_steps = sorted(batches.keys())
   logging.info(
       "Retrieved history for %s steps (including init).",
-      len(recorded_history),
+      len(recorded_steps) + 1,
   )
-
-  # Extract initialization state
-  if "init" not in recorded_history:
-    raise RuntimeError("Recorded history missing 'init' state.")
-  init_state = recorded_history.pop("init")
+  recorded_history = _DiskStepHistory(temp_path, recorded_steps)
 
   # Prepare CPU Configuration
   config_manager = torchtitan.config.ConfigManager()
@@ -695,7 +745,7 @@ def _run_cpu_verification(
   validator = numerical_validation.StateValidatorCallback(
       recorded_history=recorded_history,
       capture_fn=numerical_validation.capture_local_state,
-      init_state=init_state,
+      init_state=None,
       loss_atol=loss_atol,
       loss_rtol=loss_rtol,
       grad_atol=grad_atol,
@@ -740,17 +790,18 @@ def _run_cpu_verification(
             name,
             cleaned_name,
         )
+    del init_state
 
     logging.info("CPU model initialized with distributed weights.")
 
     # Build mock dataloader from recorded inputs/labels to ensure exact data parity
     mock_dataloader = []
-    for step in sorted(recorded_history.keys()):
-      if "inputs" in recorded_history[step] and "labels" in recorded_history[step]:
-        input_dict = {"input": recorded_history[step]["inputs"]}
-        if "positions" in recorded_history[step]:
-          input_dict["positions"] = recorded_history[step]["positions"]
-        mock_dataloader.append((input_dict, recorded_history[step]["labels"]))
+    for step in recorded_steps:
+      if "inputs" in batches[step] and "labels" in batches[step]:
+        input_dict = {"input": batches[step]["inputs"]}
+        if "positions" in batches[step]:
+          input_dict["positions"] = batches[step]["positions"]
+        mock_dataloader.append((input_dict, batches[step]["labels"]))
       else:
         raise RuntimeError(f"Step {step} missing recorded inputs/labels!")
 
@@ -787,7 +838,7 @@ class _DistributedInitWrapper:
 
 
 class DistributedTrainWithRecorder:
-  """Runs a distributed training job while recording model state history to a temporary file."""
+  """Runs a distributed training job while streaming rank-0 model state snapshots to disk."""
 
   def __init__(self, output_path: str):
     self.output_path = output_path
@@ -798,40 +849,67 @@ class DistributedTrainWithRecorder:
     rank = int(os.environ.get("RANK", 0))
     world_size = int(os.environ.get("WORLD_SIZE", 1))
     device = utils.get_local_device()
+    is_rank0 = rank == 0
 
     dist_type = config_to_input_distribution(config)
+    batches: Dict[int, Any] = {}
 
-    # Define how to capture state in current distributed context
+    # Define how to capture state in current distributed context. Only rank 0
+    # materializes full unsharded tensors on CPU and writes them out.
     def dist_capture_fn(model, loss):
-      return _capture_distributed_state(model, loss, world_size, dist_type)
+      return _capture_distributed_state(
+          model, loss, world_size, dist_type, record_on_cpu=is_rank0
+      )
 
-    # Setup recorder callback
-    recorder = numerical_validation.StateRecorderCallback(
-        capture_fn=dist_capture_fn
-    )
+    def on_step(
+        step: int,
+        model: nn.Module,
+        loss: torch.Tensor,
+        inputs: torch.Tensor = None,
+        labels: torch.Tensor = None,
+        positions: torch.Tensor = None,
+    ):
+      state = dist_capture_fn(model, loss)
+      if is_rank0:
+        batch_entry = {}
+        if inputs is not None:
+          batch_entry["inputs"] = inputs.detach().cpu().clone()
+        if labels is not None:
+          batch_entry["labels"] = labels.detach().cpu().clone()
+        if positions is not None:
+          batch_entry["positions"] = positions.detach().cpu().clone()
+        batches[step] = batch_entry
+        torch.save(state, os.path.join(self.output_path, f"step_{step}.pt"))
+      del state
+      if world_size > 1 and dist.is_initialized():
+        dist.barrier()
 
     trainer = train_minimal.TrainerMinimal(
         device=device,
         rank=rank,
         world_size=world_size,
         job_config=config,
-        step_callback=recorder.on_step,
+        step_callback=on_step,
     )
 
     # Init State Capture (Manual call to prevent deadlock)
     init_loss = torch.tensor(0.0, device=device)
     init_state = dist_capture_fn(trainer.model, init_loss)
 
-    if rank == 0:
-      recorder.history["init"] = init_state
+    if is_rank0:
+      torch.save(init_state, os.path.join(self.output_path, "init.pt"))
+    del init_state
+    if world_size > 1 and dist.is_initialized():
+      dist.barrier()
 
     trainer.train()
 
-    if rank == 0:
-      torch.save(recorder.get_history(), self.output_path)
+    if is_rank0:
+      torch.save(batches, os.path.join(self.output_path, "batches.pt"))
 
     # Final cleanup inside the spawned process
     if dist.is_initialized():
+      dist.barrier()
       dist.destroy_process_group()
 
 
@@ -974,16 +1052,15 @@ class BaseDistributedDeviceTest(parameterized.TestCase):
       )
       return
 
-    # Setup temporary file for data transfer.
-    with tempfile.NamedTemporaryFile(delete=False) as tmp_file:
-      temp_path = tmp_file.name
+    # Setup temporary directory for per-step state transfer.
+    temp_path = tempfile.mkdtemp(prefix="torchtitan_parity_")
 
     try:
       logging.info(
           "[Phase 1] Running Distributed Training on device (Recording)..."
       )
 
-      # Use wrapper class to run the trainer and record the state to the file.
+      # Use wrapper class to run the trainer and record the state to disk.
       self._test_train_distributed(
           config_args=config_args,
           data_parallel_shard_degree=data_parallel_shard_degree,
@@ -996,7 +1073,14 @@ class BaseDistributedDeviceTest(parameterized.TestCase):
       )
 
       # Verify the distributed run produced data
-      if not os.path.exists(temp_path) or os.path.getsize(temp_path) == 0:
+      init_path = os.path.join(temp_path, "init.pt")
+      batches_path = os.path.join(temp_path, "batches.pt")
+      if (
+          not os.path.exists(init_path)
+          or os.path.getsize(init_path) == 0
+          or not os.path.exists(batches_path)
+          or os.path.getsize(batches_path) == 0
+      ):
         self.fail(
             "Distributed run finished but returned no data (File"
             " empty/missing)."
@@ -1028,6 +1112,5 @@ class BaseDistributedDeviceTest(parameterized.TestCase):
         self.fail(f"Isolated subprocess failed: {e}")
 
     finally:
-      # Cleanup temporary file
-      if os.path.exists(temp_path):
-        os.remove(temp_path)
+      # Cleanup temporary directory
+      shutil.rmtree(temp_path, ignore_errors=True)

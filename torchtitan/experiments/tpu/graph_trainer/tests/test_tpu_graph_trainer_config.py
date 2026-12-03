@@ -517,6 +517,25 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       model = self._qwen3_graph_config(config).model_spec.model.build()
     self.assertEqual(model.layers.save_regions, ("attention.inner_attention",))
 
+  def test_scanning_takes_layer_output_alone(self) -> None:
+    # pylint: disable-next=g-import-not-at-top
+    from torchtitan.experiments.tpu.qwen3_5.config_registry import (
+        graph_trainer_qwen35_moe_debugmodel,
+    )
+
+    config = graph_trainer_qwen35_moe_debugmodel()
+    config.compile.graph_split.enabled = False
+    config.compile.use_scan_layers = True
+    config.compile.memory_policy = "tpu_selective"
+    config.compile.save_regions = ("layer_output",)
+    # 8 layers = 2 periods: stacking refuses a segment that is exactly one period.
+    config.model_spec.model.layers *= 2
+
+    with torch.device("meta"):
+      model = self._qwen3_graph_config(config).model_spec.model.build()
+    self.assertEqual(model.layers.stacks[0].period, 4)
+    self.assertEqual(model.layers.save_regions, ("layer_output",))
+
   def test_scan_offload_takes_a_saved_region(self) -> None:
     config = ConfigManager().parse_args([
         "--module=torchtitan.experiments.tpu.qwen3",
@@ -540,6 +559,8 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       ("region_not_saved", True, "full_and_scan_offload",
        ("attention.inner_attention",), "not saved"),
       ("nothing", True, "tpu_selective_and_offload", (), "at least one"),
+      ("layer_output", True, "tpu_selective_and_offload",
+       ("layer_input", "layer_output"), "at most once"),
       ("no_scan", False, "tpu_selective_and_offload",
        ("attention.inner_attention",), "only applies"),
   )
@@ -732,6 +753,22 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ("no_regions", "tpu_selective", (), {}, False, "needs a region"),
       ("unknown_region", "tpu_selective", ("moe.nope",), {}, False, "Unknown"),
+      (
+          "duplicate_layer_output",
+          "tpu_selective",
+          ("layer_output", "layer_output"),
+          {},
+          True,
+          "Duplicate",
+      ),
+      (
+          "layer_output_without_scan",
+          "tpu_selective",
+          ("layer_output",),
+          {},
+          False,
+          "Unknown",
+      ),
       (
           "region_in_both_fields",
           "tpu_selective",

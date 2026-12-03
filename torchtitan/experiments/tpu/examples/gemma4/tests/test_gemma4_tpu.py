@@ -8,12 +8,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from torchtitan.components.lora import LoRAConverter
 from torchtitan.components.loss import (
     ChunkedLossWrapper,
     CrossEntropyLoss,
     IGNORE_INDEX,
     cross_entropy_loss,
 )
+from torchtitan.config import apply_overrides
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.testing import test_utils
 from torchtitan.experiments.tpu import workarounds
@@ -802,6 +804,25 @@ class TestGemma4SdpaSlidingWindow(parameterized.TestCase):
       else:
         self.assertIsNone(inner.sliding_window_size)
 
+  def test_lora_converted_flavor_keeps_windowed_sdpa(self):
+    """LoRAConverter frozen inner_attention still upgrades to windowed SDPA."""
+    config = _build_flavor_config("testmodel", attn_backend="sdpa")
+    lora_config = LoRAConverter(
+        LoRAConverter.Config(rank=4, alpha=8.0, target_modules=["wqkv", "wo"])
+    ).convert(config)
+    with torch.device("meta"):
+      model = lora_config.build()
+    for layer in model.layers.values():
+      inner = layer.attention.inner_attention
+      self.assertIsInstance(inner, SlidingWindowScaledDotProductAttention)
+      if layer.attention.is_sliding:
+        self.assertEqual(
+            inner.sliding_window_size,
+            layer.attention.sliding_window_size - 1,
+        )
+      else:
+        self.assertIsNone(inner.sliding_window_size)
+
   @parameterized.named_parameters(
       dict(testcase_name="sliding", is_sliding=True, window=_WINDOW),
       dict(testcase_name="global", is_sliding=False, window=None),
@@ -1487,8 +1508,6 @@ class TestGemma4FusedCrossEntropyConfig(parameterized.TestCase):
     )
 
   def test_override_replaces_lm_head_with_fused_loss_linear_wrapper(self):
-    from torchtitan.config import apply_overrides
-
     cfg = gemma4_debugmodel_fused_ce()
     apply_overrides(cfg.override, cfg)
     lm_head_cfg = cfg.model_spec.model.lm_head
@@ -1501,6 +1520,25 @@ class TestGemma4FusedCrossEntropyConfig(parameterized.TestCase):
     self.assertIsInstance(model.lm_head, FusedLossLinearWrapper)
     self.assertTrue(model.lm_head.returns_loss_operands)
     self.assertEqual(tuple(model.lm_head.weight.shape), (2048, 256))
+
+  def test_override_replaces_lora_frozen_lm_head_and_keeps_it_frozen(self):
+    """fused_loss_soft_capped_lm_head matches LoRA-frozen lm_head and keeps it frozen."""
+    cfg = gemma4_debugmodel_fused_ce()
+    cfg.model_spec.model = LoRAConverter(
+        LoRAConverter.Config(rank=4, alpha=8.0, target_modules=["wqkv", "wo"])
+    ).convert(cfg.model_spec.model)
+    apply_overrides(cfg.override, cfg)
+
+    lm_head_cfg = cfg.model_spec.model.lm_head
+    self.assertIsInstance(lm_head_cfg, FusedLossLinearWrapper.Config)
+    self.assertEqual(lm_head_cfg.soft_cap, 30.0)
+    self.assertEqual(lm_head_cfg.output_multiplier, 1.0)
+
+    with torch.device("meta"):
+      model = cfg.model_spec.model.build()
+    self.assertIsInstance(model.lm_head, FusedLossLinearWrapper)
+    self.assertTrue(model.lm_head.returns_loss_operands)
+    self.assertFalse(model.lm_head.weight.requires_grad)
 
 
 class TestGemma4FusedCrossEntropyParity(BaseDeviceTest):

@@ -204,8 +204,8 @@ def causal_conv_silu(
 ) -> torch.Tensor:
   """``silu`` of a depthwise causal ``conv1d`` over ``[B, S, C]``.
 
-  Whole-row TPU inputs within ``causal_conv1d.supports`` run the fused Pallas
-  kernels; packed documents or unsupported shapes/devices use
+  TPU inputs within ``causal_conv1d.supports`` (both whole rows and packed
+  documents) run the fused Pallas kernels; unsupported shapes/devices use
   ``_CausalConvSilu``'s shifted slices.
 
   Args:

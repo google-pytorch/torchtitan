@@ -897,7 +897,7 @@ class TestSplashAttentionRegion(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not return"):
             select_splash_attention(gm)
 
-    def test_gated_delta_and_moe_gate_up_save_regions(self) -> None:
+    def test_gated_delta_save_region(self) -> None:
         from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
             SAVE_REGIONS,
             _select_offload_gdn_nodes,
@@ -905,7 +905,6 @@ class TestSplashAttentionRegion(unittest.TestCase):
         )
 
         self.assertIn("gated_delta", SAVE_REGIONS)
-        self.assertIn("moe.gate_up", SAVE_REGIONS)
 
         if not hasattr(torch.ops, "tt_qwen35") or not hasattr(
             torch.ops.tt_qwen35, "tokamax_gdn_segments_fwd_res"

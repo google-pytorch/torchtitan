@@ -385,6 +385,9 @@ class PartitionDonationTest(absltest.TestCase):
           "tt_qwen35::tokamax_gdn_segments_fwd_res",
           "(Tensor x) -> (Tensor, Tensor)",
       )
+    if not hasattr(torch.ops, "tt_qwen35") or not hasattr(
+        torch.ops.tt_qwen35, "tokamax_gdn_segments_fwd"
+    ):
       torch.library.define(
           "tt_qwen35::tokamax_gdn_segments_fwd",
           "(Tensor x) -> Tensor",

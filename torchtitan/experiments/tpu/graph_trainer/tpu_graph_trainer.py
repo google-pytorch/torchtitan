@@ -934,7 +934,7 @@ def _accumulate_param_grads_foreach_(
     grads: Sequence[torch.Tensor | None],
     fallback_fn: Callable[..., None],
 ) -> None:
-    """Fast C++ ``torch._foreach_add_`` gradient accumulation on local shards."""
+    """Fast C++ ``torch._foreach_add_`` grad accumulation on local shards."""
     from collections import defaultdict
 
     fallback_params: list[torch.Tensor] = []
@@ -973,7 +973,12 @@ def _accumulate_param_grads_foreach_(
             fallback_params.append(param)
             fallback_grads.append(grad)
         elif not isinstance(p_grad, DTensor) and not isinstance(grad, DTensor):
-            if p_grad.shape == grad.shape and p_grad.stride() == grad.stride():
+            if (
+                p_grad.shape == grad.shape
+                and p_grad.stride() == grad.stride()
+                and p_grad.dtype == grad.dtype
+                and p_grad.device == grad.device
+            ):
                 key = (p_grad.device, p_grad.dtype)
                 grouped_dst[key].append(p_grad)
                 grouped_src[key].append(grad)

@@ -541,7 +541,7 @@ def _select_offload_gdn_nodes(
         and "rms_norm_gated_fwd" in n.target.name()
         and _get_layer_id(n) in chosen_layer_ids
     ]
-    logger.warning(
+    logger.info(
         "tpu_selective_and_offload: offloading"
         f" {len(chosen_gdn)}/{len(gdn_candidates)} GDN layers"
         f" {sorted(chosen_layer_ids)} (+ {len(norm_nodes)} rms_norm_gated)"

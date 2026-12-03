@@ -9,7 +9,7 @@ traffic bound. These kernels keep a ``[S, 128]`` column strip in VMEM, shift it
 with sublane rotations and fuse the SiLU (and its derivative), so each pass
 reads and writes every element once.
 
-Only whole rows are supported (no packed-document resets); see
+Both whole rows and packed documents (``segment_ids_BS``) are supported; see
 ``qwen3_5.gated_delta.causal_conv_silu`` for the dispatch.
 """
 

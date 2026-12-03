@@ -200,6 +200,44 @@ class CausalConv1dTest(base_device_test.BaseAcceleratorDeviceTest):
     self.assertLess(_relative_l2_error(dx.double().cpu(), dx_ref), 1e-2)
     self.assertLess(_relative_l2_error(dw.double().cpu(), dw_ref), 2e-3)
 
+  def test_segmented_matches_reference(self):
+    """Tests packed-document segment_ids forward and backward on TPU."""
+    dev = self._require_tpu()
+    torch.manual_seed(5)
+    bs, seq_len, channels, width = 2, 128, 128, 4
+    x = torch.randn(bs, seq_len, channels, dtype=torch.bfloat16)
+    w = torch.randn(channels, 1, width, dtype=torch.bfloat16) * 0.5
+    grad = torch.randn(bs, seq_len, channels, dtype=torch.bfloat16)
+    seg = torch.zeros(bs, seq_len, dtype=torch.int32)
+    seg[0, 31:] = 1
+    seg[0, 64:] = 2
+    seg[1, 63:] = 1
+
+    x_ref = x.double().requires_grad_()
+    w_ref = w.double().requires_grad_()
+    ref_parts = []
+    for b_idx in range(bs):
+      row_out = torch.zeros(seq_len, channels, dtype=torch.float64)
+      for sid in seg[b_idx].unique():
+        idx = (seg[b_idx] == sid).nonzero(as_tuple=True)[0]
+        sub = _reference(x_ref[b_idx : b_idx + 1, idx], w_ref)[0]
+        row_out[idx] = sub
+      ref_parts.append(row_out)
+    out_ref = torch.stack(ref_parts, dim=0)
+    dx_ref, dw_ref = torch.autograd.grad(
+        out_ref, (x_ref, w_ref), grad.double()
+    )
+
+    x_dev = x.to(dev).requires_grad_()
+    w_dev = w.to(dev).requires_grad_()
+    seg_dev = seg.to(dev)
+    self.assertTrue(causal_conv1d.supports(x_dev, w_dev, seg_dev))
+    out = causal_conv1d.causal_conv_silu(x_dev, w_dev, seg_dev)
+    dx, dw = torch.autograd.grad(out, (x_dev, w_dev), grad.to(dev))
+    self.assertLess(_relative_l2_error(out.double().cpu(), out_ref), 1e-2)
+    self.assertLess(_relative_l2_error(dx.double().cpu(), dx_ref), 1e-2)
+    self.assertLess(_relative_l2_error(dw.double().cpu(), dw_ref), 2e-3)
+
   def test_noncontiguous_partial_grads_and_fullgraph_compile(self):
     """Tests non-contiguous views, single-leaf grads, and torch.compile."""
     dev = self._require_tpu()

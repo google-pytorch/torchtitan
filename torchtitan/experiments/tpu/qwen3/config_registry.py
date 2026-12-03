@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import dataclasses
 from functools import partial
 import os
 from typing import Literal, cast
@@ -266,6 +267,53 @@ def qwen3_moe_testmodel() -> TPUTrainerConfig:
   cfg.training.max_context_length = 128
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 4 * 128
 
+  return cfg
+
+
+def graph_trainer_qwen3_moe_testmodel() -> TpuGraphTrainer.Config:
+  """`qwen3_moe_testmodel` on TpuGraphTrainer, ready for expert parallelism.
+
+  The TPU EP pieces (TPU dispatcher on the static ragged transport, grouped
+  and routed experts), the expert-bias balancer off with its dead counter
+  discarded (as `qwen3_moe_235b_scan`; layer stacking cannot carry the
+  balancer's per-layer state yet), and the eager gradient norm EP needs. Pass
+  `--parallelism.expert_parallel_degree` for EP; the scan-vs-loop EP test uses
+  it with and without `--compile.use_scan_layers`.
+  """
+  base = qwen3_moe_testmodel()
+  model = base.model_spec.model
+  for converter in (
+      TpuTokenDispatcherConverter.Config(),
+      TpuGroupedExpertsConverter.Config(),
+      TpuRoutedExpertsConverter.Config(),
+  ):
+    model = converter.build().convert(model)
+  for _, moe, _, _ in model.traverse(MoE.Config):
+    moe.load_balance_coeff = None
+  for _, dispatcher, _, _ in model.traverse(TpuAllToAllTokenDispatcher.Config):
+    dispatcher.ep_transport = "ragged_all_to_all"
+  base.model_spec = dataclasses.replace(base.model_spec, model=model)
+  # The GraphTrainer Qwen3 registry has no `testmodel_moe` flavor: keep this
+  # spec, with the GraphTrainer model type and parallelize.
+  dense = graph_trainer_model_registry("debugmodel")
+  spec = base.model_spec
+
+  def registry(flavor: str) -> ModelSpec:
+    del flavor
+    return dataclasses.replace(
+        spec,
+        model=type(dense.model)(**{
+            f.name: getattr(spec.model, f.name)
+            for f in dataclasses.fields(spec.model)
+        }),
+        parallelize_fn=dense.parallelize_fn,
+        pipelining_fn=None,
+    )
+
+  cfg = TpuGraphTrainer.Config.from_tpu_trainer_config(base, registry)
+  cfg.compile = TpuGraphTrainerCompileConfig(enable=True, components=["model"])
+  cfg.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)
+  cfg.tpu_config.ep_transport = "ragged_all_to_all"
   return cfg
 
 

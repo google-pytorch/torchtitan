@@ -1315,23 +1315,23 @@ def tokamax_gated_delta_kernel(
 
 
 @override(
-    target=TokamaxGatedDeltaKernel.Config,
+    target=TpuGatedDeltaKernel.Config,
     exact=True,
-    description="Enable official tokamax.ops.gated_delta_net (chunk_size=64).",
+    description="Use official tokamax.ops.gated_delta_net (chunk_size=64).",
 )
-def enable_tokamax_fused_gdn(
-    cfg: TokamaxGatedDeltaKernel.Config,
+def tokamax_fused_gdn_kernel(
+    cfg: TpuGatedDeltaKernel.Config,
 ) -> TokamaxGatedDeltaKernel.Config:
   return derive(cfg, TokamaxGatedDeltaKernel.Config, use_fused_gdn=True)
 
 
 @override(
-    target=TokamaxGatedDeltaKernel.Config,
+    target=TpuGatedDeltaKernel.Config,
     exact=True,
-    description="Enable official tokamax.ops.gated_delta_net (chunk_size=128).",
+    description="Use official tokamax.ops.gated_delta_net (chunk_size=128).",
 )
-def enable_tokamax_fused_gdn_128(
-    cfg: TokamaxGatedDeltaKernel.Config,
+def tokamax_fused_gdn_kernel_128(
+    cfg: TpuGatedDeltaKernel.Config,
 ) -> TokamaxGatedDeltaKernel.Config:
   return derive(
       cfg,

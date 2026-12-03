@@ -681,6 +681,22 @@ class GatedDeltaDocumentResets(Configurable):
     self.enabled = config.enabled
 
 
+class GatedDeltaInputProjectionFusion(Configurable):
+  """Leaf config controlling ``fuse_input_projections`` in ``TpuGatedDeltaNet``.
+
+  Kept as its own leaf ``Configurable`` so
+  ``fuse_gated_delta_input_projections`` does not conflict with kernel
+  overrides at ``layers.{i}.delta_net.inner_gated_delta_net.kernel``.
+  """
+
+  @dataclass(kw_only=True, slots=True)
+  class Config(Configurable.Config):
+    enabled: bool = False
+
+  def __init__(self, config: Config):
+    self.enabled = config.enabled
+
+
 class TpuGatedDeltaNet(GatedDeltaNet):
   """``GatedDeltaNet`` that passes ``positions`` to its inner module.
 
@@ -719,12 +735,24 @@ class TpuGatedDeltaNet(GatedDeltaNet):
     def reset_at_documents(self, value: bool) -> None:
       self.document_resets = replace(self.document_resets, enabled=value)
 
-    fuse_input_projections: bool = False
+    input_projection_fusion: GatedDeltaInputProjectionFusion.Config = field(
+        default_factory=GatedDeltaInputProjectionFusion.Config
+    )
+
+    @property
+    def fuse_input_projections(self) -> bool:
+      return self.input_projection_fusion.enabled
+
+    @fuse_input_projections.setter
+    def fuse_input_projections(self, value: bool) -> None:
+      self.input_projection_fusion = replace(
+          self.input_projection_fusion, enabled=value
+      )
 
   def __init__(self, config: Config):
     super().__init__(config)
     self.reset_at_documents = config.document_resets.enabled
-    self.fuse_input_projections = config.fuse_input_projections
+    self.fuse_input_projections = config.input_projection_fusion.enabled
 
   def _projections(self) -> tuple[nn.Linear, ...]:
     return (
@@ -849,12 +877,11 @@ def gated_delta_document_resets(
 
 
 @override(
-    target=TpuGatedDeltaNet.Config,
-    exact=False,
+    target=GatedDeltaInputProjectionFusion.Config,
     description="Fuse GatedDeltaNet input projections into one GEMM.",
 )
 def fuse_gated_delta_input_projections(
-    cfg: TpuGatedDeltaNet.Config,
-) -> TpuGatedDeltaNet.Config:
-  """Enables ``fuse_input_projections`` on ``TpuGatedDeltaNet.Config``."""
-  return replace(cfg, fuse_input_projections=True)
+    cfg: GatedDeltaInputProjectionFusion.Config, *, enabled: bool = True
+) -> GatedDeltaInputProjectionFusion.Config:
+  """Sets ``enabled`` on ``GatedDeltaInputProjectionFusion.Config``."""
+  return replace(cfg, enabled=enabled)

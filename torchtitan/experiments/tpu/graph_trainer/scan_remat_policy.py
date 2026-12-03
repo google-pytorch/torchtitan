@@ -7,6 +7,9 @@ op's ``remat_region`` (see ``remat_regions.py``):
 
 * ``moe.expert_counts``: save. Redoing the all-reduce is an exposed round trip.
 * a region in ``save_regions``, e.g. ``attention.inner_attention``: save.
+  ``layer_output`` is each layer's output in a body of several layers (a
+  hybrid model's period), so backward does not replay a layer to rebuild the
+  next one's input.
 * everything else, the FSDP all-gather included: recompute. Saving the
   gather would keep every layer's whole weight.
 """
@@ -31,10 +34,17 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     REMAT_REGION,
 )
 
-__all__ = ["SCAN_SAVE_REGIONS", "scan_body_policy", "scan_with_remat_policy"]
+__all__ = [
+    "LAYER_OUTPUT",
+    "SCAN_SAVE_REGIONS",
+    "scan_body_policy",
+    "scan_with_remat_policy",
+]
 
+# Each non-last layer's output in a multi-layer body. `LayerStack` marks it.
+LAYER_OUTPUT = "layer_output"
 # The regions a scan body can be asked to save.
-SCAN_SAVE_REGIONS = frozenset({ATTENTION_INNER_ATTENTION})
+SCAN_SAVE_REGIONS = frozenset({ATTENTION_INNER_ATTENTION, LAYER_OUTPUT})
 
 
 def scan_body_policy(

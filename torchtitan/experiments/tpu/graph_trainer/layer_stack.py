@@ -62,8 +62,10 @@ from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     ScanFSDPSpec,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
+    LAYER_OUTPUT,
     scan_with_remat_policy,
 )
+from torchtitan.experiments.tpu.components.remat_regions import annotate_region
 from torchtitan.experiments.tpu.components.layer_loop import (
     model_subclass,
     tpu_model_class,
@@ -734,6 +736,11 @@ class LayerStack:
         rejects that.
         """
         assert self._unregistered, "install() before unregister_and_allocate()"
+        if LAYER_OUTPUT in save_regions and self.period == 1:
+            raise ValueError(
+                f"save region {LAYER_OUTPUT!r} needs layers that repeat with a "
+                "period > 1; a one-layer scan body already saves its input"
+            )
         # `init_states` (torchtitan/protocols/module.py) is torchtitan's weight
         # initializer. The trainer builds the model on meta, calls `to_empty` to
         # give it real but uninitialized storage, then calls `init_states` once.
@@ -802,6 +809,7 @@ class LayerStack:
         by_position: dict[int, list[tuple[str, str]]] = {}
         for position, name, key in self.entries:
             by_position.setdefault(position, []).append((name, key))
+        save_outputs = use_scan and LAYER_OUTPUT in save_regions
 
         def body(carry, params):
             for position, template in enumerate(templates):
@@ -814,6 +822,11 @@ class LayerStack:
                     for name, key in by_position[position]
                 }
                 carry = functional_call(template, layer_params, (carry, *args))
+                if save_outputs and position < len(templates) - 1:
+                    # A marked copy for the policy to save: backward then
+                    # starts the next layer from it, not from a replay.
+                    with annotate_region(LAYER_OUTPUT):
+                        carry = carry.clone()
             return carry
 
         if not use_scan:

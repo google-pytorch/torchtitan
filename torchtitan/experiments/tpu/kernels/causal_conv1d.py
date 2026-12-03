@@ -32,6 +32,9 @@ from torchtitan.experiments.tpu.kernels import pallas_vmem
 _BLOCK_C = 128
 _HALO = 8
 _MIN_SEQ_TILE = 512
+# The segmented kernels keep an extra int32 [S, 128] segment-id strip (and its
+# shifted copies) live in VMEM, so their sequence tiles are capped lower.
+_MAX_SEG_SEQ_TILE = 4096
 _MAX_WIDTH = 8
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float32)
 
@@ -553,22 +556,16 @@ def _bwd_tiled_seg_kernel(
 def _seg_tiled_specs(
     batch: int, seq_len: int, tile_s: int, channels: int, width: int
 ):
-  num_tiles = seq_len // tile_s
+  """``_tiled_specs`` plus the matching specs for the segment-id strip.
+
+  The ``[B, S, 128]`` segment ids are broadcast over lanes, so every channel
+  block reads lane block 0.
+  """
+  prev_halo, strip, next_halo, taps, grid = _tiled_specs(
+      batch, seq_len, tile_s, channels, width
+  )
   blocks8_per_tile = tile_s // _HALO
   total_blocks8 = seq_len // _HALO
-  strip = pl.BlockSpec((1, tile_s, _BLOCK_C), lambda c, b, t: (b, t, c))
-  prev_halo = pl.BlockSpec(
-      (1, _HALO, _BLOCK_C),
-      lambda c, b, t: (b, jnp.maximum(t * blocks8_per_tile - 1, 0), c),
-  )
-  next_halo = pl.BlockSpec(
-      (1, _HALO, _BLOCK_C),
-      lambda c, b, t: (
-          b,
-          jnp.minimum((t + 1) * blocks8_per_tile, total_blocks8 - 1),
-          c,
-      ),
-  )
   seg_strip = pl.BlockSpec((1, tile_s, _BLOCK_C), lambda c, b, t: (b, t, 0))
   seg_prev = pl.BlockSpec(
       (1, _HALO, _BLOCK_C),
@@ -582,23 +579,33 @@ def _seg_tiled_specs(
           0,
       ),
   )
-  taps = pl.BlockSpec((width, _BLOCK_C), lambda c, b, t: (0, c))
-  grid = (channels // _BLOCK_C, batch, num_tiles)
   return prev_halo, strip, next_halo, seg_prev, seg_strip, seg_next, taps, grid
+
+
+def _seg_tile_and_strip(
+    x: jax.Array, w_WC: jax.Array, seg_BS: jax.Array
+) -> tuple[int, jax.Array]:
+  """Sequence tile and lane-broadcast int32 ``[B, S, 128]`` segment ids."""
+  batch, seq_len, _ = x.shape
+  max_s = min(_jax_max_seq_len(x.dtype, w_WC.shape[0]), _MAX_SEG_SEQ_TILE)
+  tile_s = _select_seq_tile(seq_len, max_s)
+  if tile_s is None:
+    raise ValueError(
+        f"seq_len={seq_len} has no segmented causal_conv1d tile <= {max_s}"
+    )
+  seg_3d = jnp.broadcast_to(
+      seg_BS.astype(jnp.int32)[:, :, None], (batch, seq_len, _BLOCK_C)
+  )
+  return tile_s, seg_3d
 
 
 def causal_conv_silu_seg_fwd_jax(
     x: jax.Array, w_WC: jax.Array, seg_BS: jax.Array
 ) -> jax.Array:
+  """Segmented ``silu(causal_conv(x))``; taps never cross a document."""
   batch, seq_len, channels = x.shape
   width = w_WC.shape[0]
-  max_s = min(_jax_max_seq_len(x.dtype, width), 4096)
-  tile_s = _select_seq_tile(seq_len, max_s)
-  if tile_s is None:
-    tile_s = seq_len
-  seg_3d = jnp.broadcast_to(
-      seg_BS.astype(jnp.int32)[:, :, None], (batch, seq_len, _BLOCK_C)
-  )
+  tile_s, seg_3d = _seg_tile_and_strip(x, w_WC, seg_BS)
   prev_halo, strip, _, seg_prev, seg_strip, _, taps, grid = _seg_tiled_specs(
       batch, seq_len, tile_s, channels, width
   )
@@ -619,15 +626,10 @@ def causal_conv_silu_seg_fwd_jax(
 def causal_conv_silu_seg_bwd_jax(
     x: jax.Array, w_WC: jax.Array, seg_BS: jax.Array, g: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
+  """Returns segmented ``(dx, dw_WC)`` for the output gradient ``g``."""
   batch, seq_len, channels = x.shape
   width = w_WC.shape[0]
-  max_s = min(_jax_max_seq_len(x.dtype, width), 4096)
-  tile_s = _select_seq_tile(seq_len, max_s)
-  if tile_s is None:
-    tile_s = seq_len
-  seg_3d = jnp.broadcast_to(
-      seg_BS.astype(jnp.int32)[:, :, None], (batch, seq_len, _BLOCK_C)
-  )
+  tile_s, seg_3d = _seg_tile_and_strip(x, w_WC, seg_BS)
   prev_halo, strip, next_halo, seg_prev, seg_strip, seg_next, taps, grid = (
       _seg_tiled_specs(batch, seq_len, tile_s, channels, width)
   )
@@ -768,7 +770,7 @@ def unsupported_reason(
   width = weight_C1W.shape[2]
   max_s = _max_supported_seq_len(x_BSC.dtype, width)
   if segment_ids_BS is not None:
-    max_s = min(max_s, 4096)
+    max_s = min(max_s, _MAX_SEG_SEQ_TILE)
   if batch <= 0:
     return f"batch size must be positive, got {batch}"
   if _select_seq_tile(seq_len, max_s) is None:
@@ -806,7 +808,20 @@ def causal_conv_silu(
     weight_C1W: torch.Tensor,
     segment_ids_BS: torch.Tensor | None = None,
 ) -> torch.Tensor:
-  """``silu`` of a depthwise causal ``conv1d`` over ``[B, S, C]`` rows."""
+  """``silu`` of a depthwise causal ``conv1d`` over ``[B, S, C]`` rows.
+
+  Args:
+    x_BSC: ``[B, S, C]`` TPU tensor with ``C % 128 == 0`` and ``S % 8 == 0``;
+      ``S`` above the per-dtype VMEM limit runs in halo-tiled strips.
+    weight_C1W: ``[C, 1, W]`` depthwise ``Conv1d`` weight. The taps run in fp32,
+      as in ``F.conv1d``'s accumulation.
+    segment_ids_BS: Optional ``[B, S]`` int document index of each token,
+      non-decreasing along each row; the convolution restarts at every
+      document, as at the start of the row.
+
+  Returns:
+    ``[B, S, C]`` output in ``x_BSC.dtype``.
+  """
   reason = unsupported_reason(x_BSC, weight_C1W, segment_ids_BS)
   if reason is not None:
     raise ValueError(

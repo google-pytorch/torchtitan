@@ -532,7 +532,15 @@ def _demote_unused_gdn_residuals_pass(
     gm: torch.fx.GraphModule,
     example_inputs: Any = None,
 ) -> torch.fx.GraphModule:
-    """Rewrites forward Tokamax GDN nodes with dead residuals to primal-only."""
+    """Rewrites Tokamax GDN ``*_fwd_res`` nodes whose residuals are dead.
+
+    After the memory policy decides what backward recomputes, a forward
+    ``*_fwd_res`` node whose residual outputs have no users only needs its
+    primal output, so it is replaced by the matching primal-only ``*_fwd`` op,
+    which skips materializing the residuals. Nodes with any live residual, a
+    non-``getitem`` user, or no tensor ``val`` on the primal output are left
+    unchanged.
+    """
     del example_inputs
     ns = getattr(torch.ops, "tt_qwen35", None)
     if ns is None:
@@ -570,13 +578,15 @@ def _demote_unused_gdn_residuals_pass(
                 residuals_live = True
         if residuals_live or not out_users:
             continue
+        primal_val = out_users[0].meta.get("val")
+        if not isinstance(primal_val, torch.Tensor):
+            continue
         with gm.graph.inserting_before(node):
             primal = gm.graph.call_function(
                 fwd_only_op.default, args=node.args, kwargs=node.kwargs
             )
             primal.meta = dict(node.meta)
-            if "val" in out_users[0].meta:
-                primal.meta["val"] = out_users[0].meta["val"]
+            primal.meta["val"] = primal_val
         for out_user in out_users:
             out_user.replace_all_uses_with(primal)
             gm.graph.erase_node(out_user)

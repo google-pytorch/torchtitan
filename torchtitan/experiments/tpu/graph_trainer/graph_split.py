@@ -783,6 +783,10 @@ def _collect_backward_collective_owners(
             f"run on {sorted(map(str, fsdp_groups))})"
         )
       if is_gather(launch) and not on_fsdp_group:
+        # A backward gather off the FSDP groups (e.g. an expert-weight gather
+        # on its own mesh) would otherwise float to the start of backward and
+        # hold its output through every later layer. Anchor it as "act" to the
+        # latest layer among its chain's inputs, users and itself.
         inputs, users = chain_boundary(collective_chains[launch])
         layer_ids = {
             i

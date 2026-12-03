@@ -19,6 +19,7 @@ Note there are 2 ways of compiling the optimizer graph on TPU:
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -934,16 +935,21 @@ def _accumulate_param_grads_foreach_(
     grads: Sequence[torch.Tensor | None],
     fallback_fn: Callable[..., None],
 ) -> None:
-    """Fast C++ ``torch._foreach_add_`` grad accumulation on local shards."""
-    from collections import defaultdict
+    """Accumulates ``grads`` into ``param.grad`` with ``torch._foreach_add_``.
 
+    Pairs whose existing ``param.grad`` matches ``grad`` in (local) shape,
+    stride, dtype, device and DTensor mesh/placements are summed in place, one
+    ``_foreach_add_`` per ``(device, dtype)`` group. Everything else (no
+    ``param.grad`` yet, or any layout mismatch) goes to ``fallback_fn``, which
+    must have ``accumulate_param_grads_``'s semantics.
+    """
     fallback_params: list[torch.Tensor] = []
     fallback_grads: list[torch.Tensor | None] = []
     grouped_dst: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = (
-        defaultdict(list)
+        collections.defaultdict(list)
     )
     grouped_src: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = (
-        defaultdict(list)
+        collections.defaultdict(list)
     )
     for param, grad in zip(params, grads, strict=True):
         if grad is None:

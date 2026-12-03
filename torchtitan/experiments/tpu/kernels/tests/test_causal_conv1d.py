@@ -6,6 +6,10 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import jax
+from jax.experimental import pallas as pl
+import jax.numpy as jnp
+import numpy as np
 import torch
 from torch.distributed.tensor import DTensor
 import torch.nn.functional as F
@@ -200,18 +204,24 @@ class CausalConv1dTest(base_device_test.BaseAcceleratorDeviceTest):
     self.assertLess(_relative_l2_error(dx.double().cpu(), dx_ref), 1e-2)
     self.assertLess(_relative_l2_error(dw.double().cpu(), dw_ref), 2e-3)
 
-  def test_segmented_matches_reference(self):
+  @parameterized.named_parameters(
+      ("single_tile", 128, ((31, 64), (63,))),
+      # 8192 rows run as two 4096-row segmented tiles: documents start just
+      # before, on and just after the tile edge.
+      ("tile_edges", 8192, ((4095, 4096, 4097), (4000, 8191))),
+  )
+  def test_segmented_matches_reference(self, seq_len, seg_starts):
     """Tests packed-document segment_ids forward and backward on TPU."""
     dev = self._require_tpu()
     torch.manual_seed(5)
-    bs, seq_len, channels, width = 2, 128, 128, 4
+    bs, channels, width = 2, 128, 4
     x = torch.randn(bs, seq_len, channels, dtype=torch.bfloat16)
     w = torch.randn(channels, 1, width, dtype=torch.bfloat16) * 0.5
     grad = torch.randn(bs, seq_len, channels, dtype=torch.bfloat16)
     seg = torch.zeros(bs, seq_len, dtype=torch.int32)
-    seg[0, 31:] = 1
-    seg[0, 64:] = 2
-    seg[1, 63:] = 1
+    for b_idx, starts in enumerate(seg_starts):
+      for i, start in enumerate(starts):
+        seg[b_idx, start:] = i + 1
 
     x_ref = x.double().requires_grad_()
     w_ref = w.double().requires_grad_()
@@ -353,6 +363,91 @@ class CausalConv1dTest(base_device_test.BaseAcceleratorDeviceTest):
       self.assertIsNone(
           causal_conv1d._vmem_limit_bytes()  # pylint: disable=protected-access
       )
+
+
+_PALLAS_CALL = pl.pallas_call
+
+
+def _interpret_pallas_call(*args, **kwargs):
+  """``pl.pallas_call`` in interpret mode (no Mosaic compiler params)."""
+  kwargs.pop("compiler_params", None)
+  return _PALLAS_CALL(*args, interpret=True, **kwargs)
+
+
+def _jax_reference(x, w_WC, seg_BS):
+  """Segment-aware ``silu(causal_conv(x))`` for ``[B, S, C]`` and ``[W, C]``."""
+  seq_len = x.shape[1]
+  width = w_WC.shape[0]
+  z = x * w_WC[width - 1]
+  for k in range(width - 1):
+    shift = width - 1 - k
+    shifted = jnp.pad(x, ((0, 0), (shift, 0), (0, 0)))[:, :seq_len]
+    if seg_BS is not None:
+      shifted_seg = jnp.pad(
+          seg_BS, ((0, 0), (shift, 0)), constant_values=-1
+      )[:, :seq_len]
+      shifted = jnp.where((shifted_seg == seg_BS)[..., None], shifted, 0.0)
+    z = z + shifted * w_WC[k]
+  return z * jax.nn.sigmoid(z)
+
+
+class CausalConv1dInterpretTest(parameterized.TestCase):
+  """CPU Pallas-interpret checks of the halo-tiled and segmented kernels.
+
+  The per-dtype VMEM sequence limit is patched down to 512 rows so short
+  inputs exercise multi-tile halos, including document boundaries on, just
+  before and just after tile edges.
+  """
+
+  def _run(self, seq_len, width, seg_starts):
+    batch, channels = 2, 128
+    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(seq_len + width), 3)
+    x = jax.random.normal(k1, (batch, seq_len, channels), jnp.float32)
+    w_WC = jax.random.normal(k2, (width, channels), jnp.float32) * 0.5
+    g = jax.random.normal(k3, (batch, seq_len, channels), jnp.float32)
+    seg_BS = None
+    if seg_starts is not None:
+      seg = np.zeros((batch, seq_len), np.int32)
+      for b, starts in enumerate(seg_starts):
+        for i, start in enumerate(starts):
+          seg[b, start:] = i + 1
+      seg_BS = jnp.asarray(seg)
+    with (
+        jax.default_device(jax.devices("cpu")[0]),
+        mock.patch.object(
+            causal_conv1d.pl, "pallas_call", _interpret_pallas_call
+        ),
+        mock.patch.object(
+            causal_conv1d, "_jax_max_seq_len", return_value=512
+        ),
+    ):
+      if seg_BS is None:
+        out = causal_conv1d.causal_conv_silu_fwd_jax(x, w_WC)
+        dx, dw = causal_conv1d.causal_conv_silu_bwd_jax(x, w_WC, g)
+      else:
+        out = causal_conv1d.causal_conv_silu_seg_fwd_jax(x, w_WC, seg_BS)
+        dx, dw = causal_conv1d.causal_conv_silu_seg_bwd_jax(
+            x, w_WC, seg_BS, g
+        )
+      ref_out, vjp = jax.vjp(
+          lambda x_, w_: _jax_reference(x_, w_, seg_BS), x, w_WC
+      )
+      ref_dx, ref_dw = vjp(g)
+    for got, want in ((out, ref_out), (dx, ref_dx), (dw, ref_dw)):
+      np.testing.assert_allclose(
+          np.asarray(got), np.asarray(want), rtol=1e-4, atol=1e-4
+      )
+
+  @parameterized.parameters(1, 2, 4, 8)
+  def test_tiled_whole_rows(self, width):
+    self._run(2048, width, None)
+
+  @parameterized.parameters(1, 2, 4, 8)
+  def test_tiled_segments_across_tile_edges(self, width):
+    self._run(2048, width, [[1, 511, 512, 1022, 1536], [513, 1025, 2047]])
+
+  def test_single_tile_segments(self):
+    self._run(128, 4, [[31, 64], [63]])
 
 
 if __name__ == "__main__":

@@ -78,44 +78,48 @@ def _is_gathered_expert_weight(node: torch.fx.Node) -> bool:
     )
 
 
+def _anchor_under_gdn() -> bool:
+    """Whether ``TT_EXPERT_AG_UNDER_GDN=1`` also anchors under GDN forwards.
+
+    Qwen3.5's GatedDeltaNet layers have no splash attention, so by default
+    their expert all-gathers have no compute to hide under. With the flag set,
+    the Tokamax GDN forward ops count as anchors as well.
+    """
+    return os.environ.get("TT_EXPERT_AG_UNDER_GDN", "0") == "1"
+
+
 def _is_gdn_forward_op(target: object) -> bool:
+    """Whether ``target`` is a Tokamax KDA/GDN forward (not backward) op."""
     if not isinstance(target, torch._ops.OpOverload):
         return False
     name = target.name()
     return "_bwd" not in name and name.startswith(
-        (
-            "tt_qwen35::tokamax_gdn_",
-            "tt_qwen35::gated_delta",
-        )
+        ("tt_qwen35::tokamax_gdn_", "tt_qwen35::gated_delta")
     )
 
 
 def _is_splash_output(node: torch.fx.Node) -> bool:
-    if (
-        os.environ.get("TT_EXPERT_AG_UNDER_GDN", "0") == "1"
-        and node.op == "call_function"
-        and _is_gdn_forward_op(node.target)
-    ):
-        val = node.meta.get("val")
-        if isinstance(val, torch.Tensor):
-            return True
+    """Whether ``node`` is the primal output of an anchor forward op.
+
+    That is ``getitem(splash_or_gdn_fwd, 0)``, or, under
+    ``_anchor_under_gdn()``, a GDN forward that returns a single tensor (the
+    primal-only ops ``_demote_unused_gdn_residuals_pass`` produces).
+    """
+    if node.op != "call_function":
+        return False
+    under_gdn = _anchor_under_gdn()
+    if under_gdn and _is_gdn_forward_op(node.target):
+        return isinstance(node.meta.get("val"), torch.Tensor)
     if not (
-        node.op == "call_function"
-        and node.target is operator.getitem
+        node.target is operator.getitem
         and node.args[1] == 0
         and isinstance(node.args[0], torch.fx.Node)
     ):
         return False
     src_target = node.args[0].target
-    if _is_splash_forward_op(src_target):
-        return True
-    if os.environ.get(
-        "TT_EXPERT_AG_UNDER_GDN", "0"
-    ) == "1" and _is_gdn_forward_op(
-        src_target
-    ):
-        return True
-    return False
+    return _is_splash_forward_op(src_target) or (
+        under_gdn and _is_gdn_forward_op(src_target)
+    )
 
 
 def _layer_copy(node: torch.fx.Node) -> tuple[int, bool, bool]:

@@ -507,7 +507,12 @@ def _select_offload_gdn_nodes(
     hbm_save_nodes: set[torch.fx.Node],
     num_offload_layers: int,
 ) -> set[torch.fx.Node]:
-    """Select earlier GDN layers (+ gated RMSNorm) for async CPU offload."""
+    """Selects GDN layers (+ their gated RMSNorm) to offload to host.
+
+    Considers the GDN forward nodes not already kept in HBM and picks
+    ``num_offload_layers`` of them spaced evenly across the stack (always
+    including the last), so offload/reload traffic is spread over the step.
+    """
     if num_offload_layers <= 0:
         return set()
     gdn_candidates = select_gated_delta(gm)

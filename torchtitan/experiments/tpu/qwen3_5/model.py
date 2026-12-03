@@ -15,6 +15,7 @@ from torchtitan.config import ParallelismConfig
 from torchtitan.distributed.parallel_dims import ParallelDims
 from torchtitan.distributed.spmd_types import annotate_input_spmd_types, set_current_spmd_mesh, spmd_local_context
 from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel
+from torchtitan.experiments.tpu.components.layer_loop import TpuLayerLoop
 from torchtitan.models.common.attention import AttentionMasksType, FlexInnerAttention, VarlenInnerAttention
 from torchtitan.models.common.decoder_sharding import CP, decoder_input_sharding, DP, SpmdType, TP
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
@@ -161,6 +162,10 @@ class TpuQwen35Model(Qwen35Model):
   whole sequence's document boundaries without per-layer all-gathers.
   """
 
+  # `forward` hands a `TpuLayerLoop` container its layers (layer stacking /
+  # scan); see `layer_loop.runs_layer_loop`.
+  runs_tpu_layer_loop = True
+
   @dataclass(kw_only=True, slots=True)
   class Config(Qwen35Model.Config):
 
@@ -213,6 +218,39 @@ class TpuQwen35Model(Qwen35Model):
     Returns:
       As upstream.
     """
+    if isinstance(self.layers, TpuLayerLoop):
+      # Layer stacking / scan replaced `layers` with a container that runs the
+      # layers itself: the text-only `Qwen35Model.forward`, handing it the
+      # layers (upstream loops over them inline, which a stacked model, whose
+      # layer modules hold no weights, must not do).
+      unsupported = sorted(
+          k for k, v in kwargs.items()
+          if v is not None and k != "special_tokens"
+      )
+      if unsupported or cp_full_positions is not None or (
+          cp_full_segment_ids is not None
+      ):
+        raise NotImplementedError(
+            "stacked/scanned Qwen3.5 layers support text-only batches without"
+            f" context parallelism; got {unsupported or 'CP inputs'}."
+        )
+      with spmd_local_context("dp"):
+        x = (
+            self.tok_embeddings(tokens)
+            if self.tok_embeddings is not None
+            else tokens
+        )
+      if spmd.is_type_checking():
+        spmd.assert_type(
+            x,
+            {"dp": spmd.V, "cp": spmd.V, "tp": spmd.R},
+            spmd.PartitionSpec(("dp", "cp"), None),
+        )
+      x = self.layers(x, attention_masks, positions)
+      x = self.norm(x) if self.norm is not None else x
+      if self._skip_lm_head:
+        return x
+      return self.lm_head(x) if self.lm_head is not None else x
     if cp_full_positions is None and cp_full_segment_ids is None:
       return super().forward(
           tokens,

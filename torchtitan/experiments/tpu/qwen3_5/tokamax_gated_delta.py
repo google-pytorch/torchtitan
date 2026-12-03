@@ -1128,7 +1128,9 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
     ):
       return f"dtypes {(query_BSC.dtype, key_BSC.dtype, value_BSC.dtype)}"
     if (
-        key_head_dim > _MAX_KERNEL_HEAD_DIM
+        key_head_dim <= 0
+        or value_head_dim <= 0
+        or key_head_dim > _MAX_KERNEL_HEAD_DIM
         or value_head_dim > _MAX_KERNEL_HEAD_DIM
         or key_head_dim % 128 != 0
         or value_head_dim % 128 != 0

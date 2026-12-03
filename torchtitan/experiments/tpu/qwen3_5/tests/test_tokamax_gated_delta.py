@@ -900,6 +900,29 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
     )
     self.assertTrue(cfg.use_fused_gdn)
     self.assertEqual(cfg.gdn_chunk_size, 128)
+    cfg64 = tokamax_gated_delta.tokamax_fused_gdn_kernel(
+        gated_delta.TpuGatedDeltaKernel.Config()
+    )
+    self.assertTrue(cfg64.use_fused_gdn)
+    self.assertEqual(cfg64.gdn_chunk_size, 64)
+
+    cfg128 = tokamax_gated_delta.tokamax_fused_gdn_kernel_128(
+        gated_delta.TpuGatedDeltaKernel.Config()
+    )
+    self.assertTrue(cfg128.use_fused_gdn)
+    self.assertEqual(cfg128.gdn_chunk_size, 128)
+
+    with (
+        mock.patch.object(
+            tokamax_gated_delta, "supports_current_tpu", return_value=True
+        ),
+        mock.patch.object(
+            tokamax_gated_delta, "has_tokamax_gdn", return_value=False
+        ),
+        self.assertRaisesRegex(ImportError, "gated_delta_net"),
+    ):
+      cfg64.build()
+
     with mock.patch.object(
         tokamax_gated_delta, "supports_current_tpu", return_value=False
     ):
@@ -932,6 +955,8 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
     """Forward/backward parity of tokamax_conv_gated_delta vs unclamped XLA."""
     if self.accelerator_device_type != device_type.AcceleratorDeviceType.TPU:
       self.skipTest("Requires TPU.")
+    if not tokamax_gated_delta.supports_current_tpu():
+      self.skipTest("Requires TPU v6 or newer.")
     if not tokamax_gated_delta.has_tokamax_gdn():
       self.skipTest("Requires Tokamax with tokamax.ops.gated_delta_net.")
     dev = self.accelerator_device

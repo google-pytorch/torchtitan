@@ -846,3 +846,15 @@ def gated_delta_document_resets(
 ) -> GatedDeltaDocumentResets.Config:
   """Sets ``enabled`` on ``GatedDeltaDocumentResets.Config``."""
   return replace(cfg, enabled=enabled)
+
+
+@override(
+    target=TpuGatedDeltaNet.Config,
+    exact=False,
+    description="Fuse GatedDeltaNet input projections into one GEMM.",
+)
+def fuse_gated_delta_input_projections(
+    cfg: TpuGatedDeltaNet.Config,
+) -> TpuGatedDeltaNet.Config:
+  """Enables ``fuse_input_projections`` on ``TpuGatedDeltaNet.Config``."""
+  return replace(cfg, fuse_input_projections=True)

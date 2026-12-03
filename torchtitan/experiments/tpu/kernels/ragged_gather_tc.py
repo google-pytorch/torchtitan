@@ -1257,7 +1257,7 @@ def _roe_routing_metadata_tpu(
 @pallas.jax_op("tt_moe::roe_gather_fwd")
 def _roe_gather_fwd(
     x_all_GD: jax.Array,
-    token_ids_sorted_M: jax.Array,
+    token_ids_sorted_cap: jax.Array,
     start_count_2: jax.Array,
     cap: int,
     gather_block_size: int,
@@ -1285,7 +1285,7 @@ def _roe_gather_fwd(
     )
     return ragged_gather_tc(
         x3d,
-        token_ids_sorted_M,
+        token_ids_sorted_cap,
         start=start_count_2[0],
         num_tokens=start_count_2[1],
         max_out_tokens=cap,
@@ -1294,7 +1294,7 @@ def _roe_gather_fwd(
     )
   out3d = ragged_gather_tc(
       x3d,
-      token_ids_sorted_M,
+      token_ids_sorted_cap,
       start=start_count_2[0],
       num_tokens=start_count_2[1],
       max_out_tokens=cap,
@@ -1345,7 +1345,7 @@ def _roe_gather_bwd(
 def _roe_unsort_fwd(
     routed_output_RD: jax.Array,
     scores_flat_M: jax.Array,
-    token_ids_sorted_M: jax.Array,
+    token_ids_sorted_cap: jax.Array,
     window_slot_order_cap: jax.Array,
     start_count_2: jax.Array,
     src_rows: jax.Array,
@@ -1377,7 +1377,7 @@ def _roe_unsort_fwd(
       tokens=tokens,
       blocks=blocks,
       block_size=reduce_block_size,
-      num_indices=token_ids_sorted_M.shape[0],
+      num_indices=token_ids_sorted_cap.shape[0],
   )
   out3d = ragged_gather_reduce_tc(
       _repack_2d_to_3d_valid_tc(routed_output_RD, count),
@@ -1396,7 +1396,7 @@ def _roe_unsort_bwd(
     grad_partial_GD: jax.Array,
     routed_output_RD: jax.Array,
     scores_flat_M: jax.Array,
-    token_ids_sorted_M: jax.Array,
+    token_ids_sorted_cap: jax.Array,
     window_slot_order_cap: jax.Array,
     start_count_2: jax.Array,
     gather_block_size: int,
@@ -1427,7 +1427,7 @@ def _roe_unsort_bwd(
     )
     g_gathered_RD = ragged_gather_tc(
         grad_partial_3d,
-        token_ids_sorted_M,
+        token_ids_sorted_cap,
         start=start,
         num_tokens=count,
         max_out_tokens=cap,
@@ -1437,7 +1437,7 @@ def _roe_unsort_bwd(
   else:
     g_gathered_3d = ragged_gather_tc(
         grad_partial_3d,
-        token_ids_sorted_M,
+        token_ids_sorted_cap,
         start=start,
         num_tokens=count,
         max_out_tokens=cap,
@@ -1481,7 +1481,7 @@ def _roe_unsort_setup_context(ctx, inputs, output):
   (
       routed_output_RD,
       scores_flat_M,
-      token_ids_sorted_M,
+      token_ids_sorted_cap,
       window_slot_order_cap,
       start_count_2,
       _src_rows,
@@ -1497,7 +1497,7 @@ def _roe_unsort_setup_context(ctx, inputs, output):
   ctx.save_for_backward(
       routed_output_RD,
       scores_flat_M,
-      token_ids_sorted_M,
+      token_ids_sorted_cap,
       window_slot_order_cap,
       start_count_2,
   )
@@ -1509,7 +1509,7 @@ def _roe_unsort_backward(ctx, grad_partial_GD):
   (
       routed_output_RD,
       scores_flat_M,
-      token_ids_sorted_M,
+      token_ids_sorted_cap,
       window_slot_order_cap,
       start_count_2,
   ) = ctx.saved_tensors
@@ -1517,7 +1517,7 @@ def _roe_unsort_backward(ctx, grad_partial_GD):
       grad_partial_GD.contiguous(),
       routed_output_RD,
       scores_flat_M,
-      token_ids_sorted_M,
+      token_ids_sorted_cap,
       window_slot_order_cap,
       start_count_2,
       ctx.gather_block_size,
@@ -1648,7 +1648,7 @@ class _RoESortGather(torch.autograd.Function):
   def forward(
       ctx,
       x_all_GD: torch.Tensor,
-      token_ids_sorted_M: torch.Tensor,
+      token_ids_sorted_cap: torch.Tensor,
       start_count_2: torch.Tensor,
       src_rows: torch.Tensor,
       tokens: torch.Tensor,
@@ -1660,14 +1660,14 @@ class _RoESortGather(torch.autograd.Function):
       zero_pad_tail: bool,
   ) -> torch.Tensor:
     ctx.save_for_backward(start_count_2, src_rows, tokens, blocks)
-    ctx.num_indices = token_ids_sorted_M.shape[0]
+    ctx.num_indices = token_ids_sorted_cap.shape[0]
     ctx.num_out_tokens = x_all_GD.shape[0]
     ctx.top_k = top_k
     ctx.reduce_block_size = reduce_block_size
     ctx.out_3d = x_all_GD.dim() == 3
     return _roe_gather_fwd(
         x_all_GD.contiguous(),
-        token_ids_sorted_M,
+        token_ids_sorted_cap,
         start_count_2,
         cap,
         gather_block_size,
@@ -1694,7 +1694,7 @@ class _RoESortGather(torch.autograd.Function):
 
 def roe_sort_gather(
     x_all_GD: torch.Tensor,
-    token_ids_sorted_M: torch.Tensor,
+    token_ids_sorted_cap: torch.Tensor,
     start_count_2: torch.Tensor,
     src_rows: torch.Tensor,
     tokens: torch.Tensor,
@@ -1712,7 +1712,7 @@ def roe_sort_gather(
   """
   return _RoESortGather.apply(
       x_all_GD,
-      token_ids_sorted_M,
+      token_ids_sorted_cap,
       start_count_2,
       src_rows,
       tokens,
@@ -1728,7 +1728,7 @@ def roe_sort_gather(
 def roe_unsort_combine(
     routed_output_RD: torch.Tensor,
     scores_flat_M: torch.Tensor,
-    token_ids_sorted_M: torch.Tensor,
+    token_ids_sorted_cap: torch.Tensor,
     window_slot_order_cap: torch.Tensor,
     start_count_2: torch.Tensor,
     src_rows: torch.Tensor,
@@ -1749,7 +1749,7 @@ def roe_unsort_combine(
   return _roe_unsort_fwd(
       routed_output_RD.contiguous(),
       scores_flat_M.contiguous(),
-      token_ids_sorted_M,
+      token_ids_sorted_cap,
       window_slot_order_cap,
       start_count_2,
       src_rows,
@@ -1776,7 +1776,7 @@ class _RoEUnsortReduce(torch.autograd.Function):
   def forward(
       ctx,
       routed_output_RD: torch.Tensor,
-      token_ids_sorted_M: torch.Tensor,
+      token_ids_sorted_cap: torch.Tensor,
       start_count_2: torch.Tensor,
       src_rows: torch.Tensor,
       tokens: torch.Tensor,
@@ -1787,7 +1787,7 @@ class _RoEUnsortReduce(torch.autograd.Function):
       reduce_block_size: int,
       out_3d: bool,
   ) -> torch.Tensor:
-    ctx.save_for_backward(token_ids_sorted_M, start_count_2)
+    ctx.save_for_backward(token_ids_sorted_cap, start_count_2)
     ctx.cap = routed_output_RD.shape[0]
     ctx.gather_block_size = gather_block_size
     # When out_3d=True, returns (G, D / 128, 128), the kernel layout, so the EP
@@ -1798,7 +1798,7 @@ class _RoEUnsortReduce(torch.autograd.Function):
         src_rows,
         tokens,
         blocks,
-        token_ids_sorted_M.shape[0],
+        token_ids_sorted_cap.shape[0],
         num_out_tokens,
         top_k,
         reduce_block_size,
@@ -1807,10 +1807,10 @@ class _RoEUnsortReduce(torch.autograd.Function):
 
   @staticmethod
   def backward(ctx, grad_partial_GD: torch.Tensor):
-    token_ids_sorted_M, start_count_2 = ctx.saved_tensors
+    token_ids_sorted_cap, start_count_2 = ctx.saved_tensors
     grad_routed_RD = _roe_gather_fwd(
         grad_partial_GD.contiguous(),
-        token_ids_sorted_M,
+        token_ids_sorted_cap,
         start_count_2,
         ctx.cap,
         ctx.gather_block_size,
@@ -1821,7 +1821,7 @@ class _RoEUnsortReduce(torch.autograd.Function):
 
 def roe_unsort_reduce(
     routed_output_RD: torch.Tensor,
-    token_ids_sorted_M: torch.Tensor,
+    token_ids_sorted_cap: torch.Tensor,
     start_count_2: torch.Tensor,
     src_rows: torch.Tensor,
     tokens: torch.Tensor,
@@ -1839,7 +1839,7 @@ def roe_unsort_reduce(
   """
   return _RoEUnsortReduce.apply(
       routed_output_RD,
-      token_ids_sorted_M,
+      token_ids_sorted_cap,
       start_count_2,
       src_rows,
       tokens,

@@ -20,6 +20,7 @@ from torchtitan.config import CompileConfig, apply_overrides
 from torchtitan.config.manager import ConfigManager
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
 from torchtitan.experiments.jax.jax_job_config import JaxJobConfig
+from torchtitan.experiments.graph_trainer import common_utils
 from torchtitan.experiments.graph_trainer import llama3 as llama3_gt
 from torchtitan.experiments.graph_trainer import qwen3 as qwen3_gt
 from torchtitan.experiments.graph_trainer.qwen3.model import GraphTrainerQwen3Model
@@ -2192,6 +2193,46 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
     )
     self.assertEqual(global_L2.dtype, torch.int64)
     self.assertEqual(global_L2.tolist(), [[1, 8], [0, 8]])
+
+
+class ForeachGradAccumulationTest(absltest.TestCase):
+  """``_accumulate_param_grads_foreach_`` matches ``accumulate_param_grads_``."""
+
+  def test_foreach_and_fallback_paths(self):
+    accumulate = tpu_graph_trainer_module._accumulate_param_grads_foreach_
+    same = nn.Parameter(torch.zeros(4, 3))
+    same.grad = torch.ones(4, 3)
+    no_grad_yet = nn.Parameter(torch.zeros(2))
+    other_dtype = nn.Parameter(torch.zeros(3, dtype=torch.float64))
+    other_dtype.grad = torch.ones(3, dtype=torch.float64)
+    transposed = nn.Parameter(torch.zeros(3, 4))
+    transposed.grad = torch.ones(3, 4)
+    skipped = nn.Parameter(torch.zeros(2))
+    skipped.grad = torch.full((2,), 7.0)
+    params = [same, no_grad_yet, other_dtype, transposed, skipped]
+    grads = [
+        torch.full((4, 3), 2.0),
+        torch.full((2,), 3.0),
+        torch.full((3,), 4.0, dtype=torch.float32),
+        torch.full((4, 3), 5.0).t(),  # Same shape, different stride.
+        None,
+    ]
+    fallback = mock.Mock(side_effect=common_utils.accumulate_param_grads_)
+    accumulate(params, grads, fallback)
+
+    fallback.assert_called_once()
+    fallback_params, _ = fallback.call_args.args
+    self.assertEqual(
+        [id(p) for p in fallback_params],
+        [id(no_grad_yet), id(other_dtype), id(transposed)],
+    )
+    torch.testing.assert_close(same.grad, torch.full((4, 3), 3.0))
+    torch.testing.assert_close(no_grad_yet.grad, torch.full((2,), 3.0))
+    torch.testing.assert_close(
+        other_dtype.grad, torch.full((3,), 5.0, dtype=torch.float64)
+    )
+    torch.testing.assert_close(transposed.grad, torch.full((3, 4), 6.0))
+    torch.testing.assert_close(skipped.grad, torch.full((2,), 7.0))
 
 
 if __name__ == "__main__":

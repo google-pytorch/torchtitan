@@ -2194,5 +2194,106 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
     self.assertEqual(global_L2.tolist(), [[1, 8], [0, 8]])
 
 
+class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ("_single_rank", False, False, False),
+      ("_ep_dp_cp", True, True, False),
+      ("_ep_tp", True, True, True),
+      # tp without EP holds the same tokens: the max must not span tp.
+      ("_tp_without_ep", True, False, True),
+  )
+  def test_load_stats_max_over_token_holding_ranks(
+      self, has_loss_mesh, ep_enabled, has_tp_mesh
+  ):
+    loss_mesh = object() if has_loss_mesh else None
+    tp_group = object()
+    tp_mesh = (
+        SimpleNamespace(get_group=lambda: tp_group) if has_tp_mesh else None
+    )
+    meshes = {"loss": loss_mesh, "tp": tp_mesh}
+    trainer = SimpleNamespace(
+        _ep_load_stats_enabled=True,
+        # Layer 0's worst chunk sends 16 routes to one rank, twice its
+        # balanced 8; layer 1's sends 6.
+        _ep_load_stats_L2=torch.tensor([[16, 8], [6, 8]], dtype=torch.int32),
+        parallel_dims=SimpleNamespace(
+            ep_enabled=ep_enabled, get_optional_mesh=meshes.__getitem__
+        ),
+        step=3,
+    )
+    with mock.patch.object(
+        tpu_graph_trainer_module,
+        "_dist_max_tensor",
+        side_effect=lambda x, mesh=None, extra_pg=None: x,
+    ) as max_mock, mock.patch.object(
+        tpu_graph_trainer_module.logger, "info"
+    ) as info_mock:
+      global_L2 = TpuGraphTrainer._maybe_log_ep_load_stats(
+          typing.cast(typing.Any, trainer)
+      )
+    max_mock.assert_called_once()
+    args, kwargs = max_mock.call_args
+    self.assertIs(args[1], loss_mesh)
+    self.assertIs(
+        kwargs["extra_pg"], tp_group if ep_enabled and has_tp_mesh else None
+    )
+    self.assertEqual(global_L2.dtype, torch.int64)
+    self.assertEqual(global_L2.tolist(), [[16, 8], [6, 8]])
+    (message,), _ = info_mock.call_args
+    self.assertIn(
+        "[ep_load] step=3 required_capacity_factor=2.0000 (moe_layer=0)",
+        message,
+    )
+    self.assertIn("per_layer=[2.00,0.75]", message)
+
+  def test_load_stats_off_logs_nothing(self):
+    trainer = SimpleNamespace(_ep_load_stats_enabled=False)
+    self.assertIsNone(
+        TpuGraphTrainer._maybe_log_ep_load_stats(
+            typing.cast(typing.Any, trainer)
+        )
+    )
+
+  def test_dist_max_tensor_without_groups_is_a_no_op(self):
+    x = torch.tensor([3, 1])
+    self.assertIs(tpu_graph_trainer_module._dist_max_tensor(x, None), x)
+
+  @parameterized.named_parameters(("_off", False), ("_on", True))
+  def test_flag_without_ep_layers_stays_off(self, flag):
+    trainer = SimpleNamespace(
+        model_parts=[nn.Linear(2, 2)],
+        _ep_step_stats_unavailable=lambda config: None,
+    )
+    config = SimpleNamespace(
+        tpu_config=SimpleNamespace(ep_log_required_capacity_factor=flag)
+    )
+    with mock.patch.object(
+        tpu_graph_trainer_module.logger, "warning"
+    ) as warning_mock:
+      enabled = TpuGraphTrainer._configure_ep_load_stats(
+          typing.cast(typing.Any, trainer), typing.cast(typing.Any, config)
+      )
+    self.assertFalse(enabled)
+    if flag:
+      (message,), _ = warning_mock.call_args
+      self.assertIn("no MoE layer runs a TPU EP transport", message)
+    else:
+      warning_mock.assert_not_called()
+
+  def test_flag_is_cli_addressable(self):
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3",
+        "--config=graph_trainer_qwen3_debugmodel",
+        "--tpu_config.ep_log_required_capacity_factor",
+    ])
+    self.assertTrue(config.tpu_config.ep_log_required_capacity_factor)
+    default = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3",
+        "--config=graph_trainer_qwen3_debugmodel",
+    ])
+    self.assertFalse(default.tpu_config.ep_log_required_capacity_factor)
+
+
 if __name__ == "__main__":
   absltest.main()

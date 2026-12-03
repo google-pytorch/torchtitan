@@ -64,6 +64,14 @@ class TPUConfig:
   ep_roe_3d_tokens: bool | None = None
   # Override the Ring-of-Experts gather-reduce token block size.
   ep_roe_reduce_block_size: int | None = None
+  # TpuGraphTrainer only. True logs each MoE layer's required EP capacity
+  # factor on every metrics step: the smallest `ep_capacity_factor` that would
+  # have dropped no route in that step. That is the most-loaded token chunk's
+  # routes to one rank's experts over the chunk's balanced share `T * top_k`,
+  # maxed over the ranks, before Ring-of-Experts rounds the buffer up to 1024
+  # rows. Works dropless too, so a dropless run shows how often a capped
+  # buffer would overflow.
+  ep_log_required_capacity_factor: bool = False
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

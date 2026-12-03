@@ -53,9 +53,11 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
     full_remat_with_saves,
     is_splash_forward_op_name,
     resolve_save_regions,
+    ROE_ROUTING_REGION,
     ROUTING_REGION,
     SaveRegion,
     select_ffn_down_projection,
+    select_roe_routing,
     select_route_permutations,
     select_routing,
     select_routing_decisions,
@@ -64,7 +66,10 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
     SPLASH_ATTENTION_REGION,
 )
 from torchtitan.experiments.tpu.components.remat_regions import (
+    annotate_region,
     FEED_FORWARD_W2,
+    MOE_EP_DISPATCH,
+    MOE_ROE_ROUTING,
     MOE_ROUTING,
     REMAT_REGION,
 )
@@ -896,6 +901,79 @@ class TestSplashAttentionRegion(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "does not return"):
             select_splash_attention(gm)
+
+
+class _RoeDispatchMoE(nn.Module):
+    """Toy MoE with ``moe.roe_routing`` and ``moe.ep_dispatch`` regions."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.proj = nn.Parameter(torch.randn(dim, dim) * 0.1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        with annotate_region(MOE_ROE_ROUTING):
+            routing_table = torch.argsort(x[:, 0].detach())
+        with annotate_region(MOE_EP_DISPATCH):
+            dispatched = x * 2.0
+        # Use both so neither region is dead-code-eliminated.
+        scale = (routing_table[:1].to(x.dtype) * 0.0) + 1.0
+        return (dispatched @ self.proj.to(x.dtype)) * scale
+
+
+class _RoeDispatchBlock(nn.Module):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.moe = _RoeDispatchMoE(dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.moe(x)
+
+
+class _RoeDispatchToy(nn.Module):
+    def __init__(self, dim: int = _DIM, n_layers: int = 2) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList(
+            _RoeDispatchBlock(dim) for _ in range(n_layers)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+
+class TestRoeRoutingRegion(unittest.TestCase):
+    def test_selects_roe_routing_without_ep_dispatch(self) -> None:
+        torch.manual_seed(0)
+        traced, _ = _trace_toy(_RoeDispatchToy())
+
+        selected = select_roe_routing(traced.gm)
+
+        self.assertGreater(len(selected), 0)
+        self.assertEqual(sorted({_get_layer_id(n) for n in selected}), [0, 1])
+        for node in selected:
+            self.assertEqual(node.meta["custom"][REMAT_REGION], MOE_ROE_ROUTING)
+            self.assertNotEqual(node.meta["custom"][REMAT_REGION], MOE_EP_DISPATCH)
+
+    def test_inert_unless_listed_in_save_regions(self) -> None:
+        torch.manual_seed(0)
+        traced, _ = _trace_toy(_RoeDispatchToy())
+        roe_nodes = set(select_roe_routing(traced.gm))
+
+        # Without `moe.roe_routing` in `save_regions`, `moe.roe_routing` nodes
+        # are not selected (only `moe.ep_dispatch` is).
+        without_roe = select_saves(
+            traced.gm, resolve_save_regions(("moe.ep_dispatch",), {}), {}
+        )
+        self.assertGreater(len(without_roe), 0)
+        self.assertEqual(without_roe & roe_nodes, set())
+
+        # Listing `moe.roe_routing` resolves to ROE_ROUTING_REGION and saves
+        # only the routing-table nodes, leaving `moe.ep_dispatch` unsaved.
+        regions = resolve_save_regions(("moe.roe_routing",), {})
+        self.assertEqual(regions, [ROE_ROUTING_REGION])
+        with_roe = select_saves(traced.gm, regions, {})
+        self.assertEqual(with_roe, roe_nodes)
 
 
 if __name__ == "__main__":

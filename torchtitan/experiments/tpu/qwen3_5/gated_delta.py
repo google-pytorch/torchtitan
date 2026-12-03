@@ -23,11 +23,9 @@ axis as one stream. This module provides the TPU replacements:
    pretraining runs over each ``[B, S]`` row as one stream.
 """
 
-from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 import torch
-from torch import nn
 import torch.nn.functional as F
 
 from torchtitan.config.configurable import Configurable
@@ -681,22 +679,6 @@ class GatedDeltaDocumentResets(Configurable):
     self.enabled = config.enabled
 
 
-class GatedDeltaInputProjectionFusion(Configurable):
-  """Leaf config controlling ``fuse_input_projections`` in ``TpuGatedDeltaNet``.
-
-  Kept as its own leaf ``Configurable`` so
-  ``fuse_gated_delta_input_projections`` does not conflict with kernel
-  overrides at ``layers.{i}.delta_net.inner_gated_delta_net.kernel``.
-  """
-
-  @dataclass(kw_only=True, slots=True)
-  class Config(Configurable.Config):
-    enabled: bool = False
-
-  def __init__(self, config: Config):
-    self.enabled = config.enabled
-
-
 class TpuGatedDeltaNet(GatedDeltaNet):
   """``GatedDeltaNet`` that passes ``positions`` to its inner module.
 
@@ -735,69 +717,9 @@ class TpuGatedDeltaNet(GatedDeltaNet):
     def reset_at_documents(self, value: bool) -> None:
       self.document_resets = replace(self.document_resets, enabled=value)
 
-    input_projection_fusion: GatedDeltaInputProjectionFusion.Config = field(
-        default_factory=GatedDeltaInputProjectionFusion.Config
-    )
-
-    @property
-    def fuse_input_projections(self) -> bool:
-      return self.input_projection_fusion.enabled
-
-    @fuse_input_projections.setter
-    def fuse_input_projections(self, value: bool) -> None:
-      self.input_projection_fusion = replace(
-          self.input_projection_fusion, enabled=value
-      )
-
   def __init__(self, config: Config):
     super().__init__(config)
     self.reset_at_documents = config.document_resets.enabled
-    self.fuse_input_projections = config.input_projection_fusion.enabled
-
-  def _projections(self) -> tuple[nn.Linear, ...]:
-    return (
-        self.in_proj_q,
-        self.in_proj_k,
-        self.in_proj_v,
-        self.in_proj_z,
-        self.in_proj_a,
-        self.in_proj_b,
-    )
-
-  def input_projections(
-      self,
-      x_TD: torch.Tensor,
-      select: Callable[[torch.Tensor], torch.Tensor] | None = None,
-  ) -> tuple[torch.Tensor, ...]:
-    """Returns ``(query, key, value, gate, a, b)`` input projections."""
-    projections = self._projections()
-    if select is None and not self.fuse_input_projections:
-      return tuple(proj(x_TD) for proj in projections)
-    for proj in projections:
-      if not torch.compiler.is_compiling() and (
-          not isinstance(proj, nn.Linear)
-          or type(proj).forward is not nn.Linear.forward
-      ):
-        raise ValueError(
-            "Fused or head-sliced GatedDeltaNet input projections read the"
-            " projection weights directly, so they need plain nn.Linear"
-            f" projections; got {type(proj).__qualname__}."
-        )
-    select = select if select is not None else (lambda w: w)
-    weights = [select(proj.weight) for proj in projections]
-    biases = [
-        select(proj.bias) if proj.bias is not None else None
-        for proj in projections
-    ]
-    if not self.fuse_input_projections:
-      return tuple(F.linear(x_TD, w, b) for w, b in zip(weights, biases))
-    if any(b is not None for b in biases):
-      raise ValueError(
-          "fuse_input_projections requires bias-free GatedDeltaNet input"
-          " projections."
-      )
-    fused = F.linear(x_TD, torch.cat(weights, dim=0))
-    return tuple(torch.split(fused, [w.shape[0] for w in weights], dim=-1))
 
   def forward(
       self,
@@ -832,9 +754,12 @@ class TpuGatedDeltaNet(GatedDeltaNet):
           device=x_TD.device,
       )
 
-    query_TC, key_TC, value_TC, gate_TC, a_TH, b_TH = self.input_projections(
-        x_TD
-    )
+    query_TC = self.in_proj_q(x_TD)
+    key_TC = self.in_proj_k(x_TD)
+    value_TC = self.in_proj_v(x_TD)
+    gate_TC = self.in_proj_z(x_TD)
+    a_TH = self.in_proj_a(x_TD)
+    b_TH = self.in_proj_b(x_TD)
     position_kwargs = {}
     if self.reset_at_documents:
       position_kwargs["positions"] = positions
@@ -873,15 +798,4 @@ def gated_delta_document_resets(
     cfg: GatedDeltaDocumentResets.Config, *, enabled: bool = True
 ) -> GatedDeltaDocumentResets.Config:
   """Sets ``enabled`` on ``GatedDeltaDocumentResets.Config``."""
-  return replace(cfg, enabled=enabled)
-
-
-@override(
-    target=GatedDeltaInputProjectionFusion.Config,
-    description="Fuse GatedDeltaNet input projections into one GEMM.",
-)
-def fuse_gated_delta_input_projections(
-    cfg: GatedDeltaInputProjectionFusion.Config, *, enabled: bool = True
-) -> GatedDeltaInputProjectionFusion.Config:
-  """Sets ``enabled`` on ``GatedDeltaInputProjectionFusion.Config``."""
   return replace(cfg, enabled=enabled)

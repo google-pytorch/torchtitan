@@ -1,4 +1,4 @@
-"""Kimi K3's LatentMoE on TPU with MegaBlox grouped matmuls.
+"""Kimi K3's LatentMoE on TPU with Tokamax gmm_v2 grouped matmuls.
 
 Upstream ``torchtitan.models.kimi_k3.moe.KimiLatentMoE`` routes on the model
 dim (sigmoid scores from an FP32 router gate, top-k over scores plus the
@@ -11,8 +11,8 @@ the override keeps ``KimiLatentMoE`` and replaces its ``routed_experts``
 children:
 
 * ``TpuKimiGroupedExperts``: ``TpuGroupedExperts`` (kernel-native weight
-  layout, all three expert GEMMs on the Pallas MegaBlox kernels; recipes set
-  the tiles) with K3's SiTU-GLU activation in XLA between them.
+  layout, all three expert GEMMs on Tokamax's ``gmm_v2`` / ``tgmm_v2``, which
+  pick their own tiles) with K3's SiTU-GLU activation in XLA between them.
   Upstream runs K3's experts on the common ``GroupedExperts``
   (``torch._grouped_mm``) with a ``SiTUGLU`` ``activation_fn``; TPU runs the
   existing ``TpuGroupedExperts`` component instead and applies the same
@@ -81,7 +81,7 @@ def tpu_latent_moe(
     *,
     ep_capacity_factor: float | None = None,
 ) -> KimiLatentMoE.Config:
-  """K3 LatentMoE with TPU MegaBlox experts and the TPU dispatcher.
+  """K3 LatentMoE with TPU gmm_v2 experts and the TPU dispatcher.
 
   ``ep_capacity_factor`` (Ring-of-Experts expert rows per EP rank, in units of
   the local routes; None is drop-free) applies only under EP; see
@@ -105,6 +105,7 @@ def tpu_latent_moe(
               TpuKimiGroupedExperts.Config,
               use_pallas_grouped_mm=True,
               use_kernel_native_weight_layout=True,
+              pallas_grouped_mm_kernel="gmm_v2",
           ),
           token_dispatcher=derive(
               routed.token_dispatcher,

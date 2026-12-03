@@ -62,15 +62,17 @@ from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     ScanFSDPSpec,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
-    LAYER_OUTPUT,
     scan_with_remat_policy,
 )
-from torchtitan.experiments.tpu.components.remat_regions import annotate_region
 from torchtitan.experiments.tpu.components.layer_loop import (
     model_subclass,
     tpu_model_class,
     runs_layer_loop,
     TpuLayerLoop,
+)
+from torchtitan.experiments.tpu.components.remat_regions import (
+    annotate_region,
+    LAYER_OUTPUT,
 )
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.moe import MoE

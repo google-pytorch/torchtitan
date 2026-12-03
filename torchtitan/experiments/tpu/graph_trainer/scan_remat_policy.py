@@ -30,21 +30,22 @@ from torch.utils.checkpoint import (
 
 from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INNER_ATTENTION,
+    LAYER_OUTPUT,
     MOE_EXPERT_COUNTS,
     REMAT_REGION,
 )
 
 __all__ = [
-    "LAYER_OUTPUT",
+    "SCAN_ONLY_SAVE_REGIONS",
     "SCAN_SAVE_REGIONS",
     "scan_body_policy",
     "scan_with_remat_policy",
 ]
 
-# Each non-last layer's output in a multi-layer body. `LayerStack` marks it.
-LAYER_OUTPUT = "layer_output"
 # The regions a scan body can be asked to save.
 SCAN_SAVE_REGIONS = frozenset({ATTENTION_INNER_ATTENTION, LAYER_OUTPUT})
+# The ones only the scan body marks, so the unrolled policy does not know them.
+SCAN_ONLY_SAVE_REGIONS = frozenset({LAYER_OUTPUT})
 
 
 def scan_body_policy(

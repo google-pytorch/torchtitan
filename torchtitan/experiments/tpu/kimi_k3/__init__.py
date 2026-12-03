@@ -5,7 +5,7 @@
 * ``tokamax_kda.tokamax_kda_attention``: Kimi Delta Attention with Tokamax's
   Mosaic TPU kernels.
 * ``tokamax_mla.tokamax_mla_attention``: gated MLA with Tokamax Splash.
-* ``latent_moe.tpu_latent_moe``: LatentMoE with MegaBlox experts and
+* ``latent_moe.tpu_latent_moe``: LatentMoE with gmm_v2 experts and
   Ring-of-Experts expert parallelism.
 
 ``model_registry`` builds a text-only K3 config for the TPU lane; the recipes

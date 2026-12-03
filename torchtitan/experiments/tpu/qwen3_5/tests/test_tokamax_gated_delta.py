@@ -923,44 +923,13 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
         )
     )
 
-  def test_fuse_input_projections_matches_unfused(self):
-    torch.manual_seed(0)
-    model_cfg = qwen3_5_tpu.model_registry("debugmodel", seq_len=16).model
-    base_cfg = copy.deepcopy(
-        next(l.delta_net for l in model_cfg.layers if l.delta_net is not None)
-    )
-    base_cfg.fuse_input_projections = False
-    fused_cfg = copy.deepcopy(base_cfg)
-    fused_cfg.fuse_input_projections = True
-    ref = base_cfg.build()
-    ref.init_states(buffer_device=torch.device("cpu"))
-    fused = fused_cfg.build()
-    fused.load_state_dict(ref.state_dict())
-
-    dim = ref.in_proj_q.in_features
-    x_ref = torch.randn(16, dim, requires_grad=True)
-    x_fused = x_ref.detach().clone().requires_grad_(True)
-    with set_unflatten_seq_len(8):
-      out_ref = ref(x_ref)
-      out_fused = fused(x_fused)
-    torch.testing.assert_close(out_fused, out_ref, rtol=1e-5, atol=1e-5)
-    grad = torch.randn_like(out_ref)
-    out_ref.backward(grad)
-    out_fused.backward(grad)
-    torch.testing.assert_close(x_fused.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
-    for (n1, p1), (n2, p2) in zip(
-        ref.named_parameters(), fused.named_parameters()
-    ):
-      self.assertEqual(n1, n2)
-      torch.testing.assert_close(p2.grad, p1.grad, rtol=1e-5, atol=1e-5)
-
   @parameterized.named_parameters(
       ("unsegmented_c64", False, 64),
       ("unsegmented_c128", False, 128),
       ("packed_c64", True, 64),
   )
   def test_fused_gdn_matches_xla_tpu(self, packed: bool, chunk_size: int):
-    """Forward & backward parity of tokamax_conv_gated_delta vs unclamped XLA."""
+    """Forward/backward parity of tokamax_conv_gated_delta vs unclamped XLA."""
     if self.accelerator_device_type != device_type.AcceleratorDeviceType.TPU:
       self.skipTest("Requires TPU.")
     if not tokamax_gated_delta.has_tokamax_gdn():

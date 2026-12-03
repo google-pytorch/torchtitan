@@ -19,12 +19,13 @@ Note there are 2 ways of compiling the optimizer graph on TPU:
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 import logging
 import os
-from typing import Any, cast, NamedTuple
+from typing import Any, cast, NamedTuple, TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -65,6 +66,9 @@ from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
 from torchtitan.experiments.tpu.utils import with_split_optimizers_by_mesh
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.tools.logging import logger
+
+if TYPE_CHECKING:
+    from torchtitan.experiments.graph_trainer.make_fx_tracer import TracedResult
 
 
 class TpuGraphTrainer(GraphTrainer):
@@ -226,6 +230,10 @@ class TpuGraphTrainer(GraphTrainer):
         # steps as the required capacity factor.
         self._ep_load_stats_L2: torch.Tensor | None = None
         self._ep_load_stats_enabled = self._configure_ep_load_stats(config)
+        # `tpu_config.ep_dropless_fallback="step"`: a microbatch whose capped
+        # pass dropped a route re-runs with a second, dropless traced step.
+        self._ep_fallback = self._configure_ep_dropless_fallback(config)
+        self._ep_fallback_traced_step: TracedResult | None = None
 
         self._wrap_goodput_badput()
 
@@ -268,6 +276,9 @@ class TpuGraphTrainer(GraphTrainer):
     ) -> None:
         """Run the in-graph optimizer loop when that execution mode is selected."""
         goodput.record_step_start(self.step)
+        if self._ep_fallback is not None:
+            self._ep_fallback.step_reruns = 0
+            self._ep_fallback.step_overflows = 0
         if not self._optimizer_in_graph:
             super().train_step(data_iterator)
         else:
@@ -281,6 +292,8 @@ class TpuGraphTrainer(GraphTrainer):
             self.step
         ):
             self._maybe_log_ep_load_stats()
+        if self._ep_fallback is not None:
+            self._log_ep_fallback()
 
     def _ep_step_stats_unavailable(self, config: Config) -> str | None:
         """Why a compiled step can't return per-layer EP stats, or ``None``."""
@@ -489,6 +502,171 @@ class TpuGraphTrainer(GraphTrainer):
         )
         return global_L2
 
+    def _configure_ep_dropless_fallback(
+        self, config: Config
+    ) -> _EpDroplessFallback | None:
+        """Validates ``tpu_config.ep_dropless_fallback``; ``None`` when it's off.
+
+        The re-run decision reads the capped pass's drop stats, so the step must
+        return them. Raises rather than warns when "step" can't run: training on
+        silently capped updates is what the flag exists to avoid.
+        """
+        from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
+            ep_capacity_bounded,
+        )
+
+        tpu_config = config.tpu_config
+        mode = getattr(tpu_config, "ep_dropless_fallback", "none")
+        num_token_chunks = getattr(tpu_config, "ep_fallback_token_chunks", None)
+        first_steps = getattr(tpu_config, "ep_fallback_dropless_first_steps", 1)
+        if mode not in ("none", "step"):
+            raise ValueError(
+                "tpu_config.ep_dropless_fallback must be 'none' or 'step', got "
+                f"{mode!r}"
+            )
+        if mode == "none":
+            if num_token_chunks is not None:
+                raise ValueError(
+                    "tpu_config.ep_fallback_token_chunks needs "
+                    "tpu_config.ep_dropless_fallback='step'"
+                )
+            return None
+        if num_token_chunks is not None and num_token_chunks < 1:
+            raise ValueError(
+                "tpu_config.ep_fallback_token_chunks must be >= 1, got "
+                f"{num_token_chunks}"
+            )
+        if first_steps < 0:
+            raise ValueError(
+                "tpu_config.ep_fallback_dropless_first_steps must be >= 0, got "
+                f"{first_steps}"
+            )
+        if config.compile.mode != "aot_fx_trace":
+            reason = (
+                "it re-runs a traced step, so it needs "
+                f"compile.mode='aot_fx_trace', got {config.compile.mode!r}"
+            )
+        elif self.parallel_dims.pp_enabled:
+            reason = "it does not support pipeline parallelism"
+        elif self._optimizer_in_graph:
+            reason = "it does not support compile.optimizer_compile='in_graph'"
+        elif not ep_capacity_bounded(self.model_parts):
+            reason = (
+                "no MoE layer runs a TPU EP transport with a capped buffer "
+                "(set tpu_config.ep_capacity_factor)"
+            )
+        elif not self._ep_drop_stats_enabled:
+            reason = "the step can't return dropped-route stats: " + (
+                self._ep_step_stats_unavailable(config) or "they are off"
+            )
+        else:
+            reason = None
+        if reason is not None:
+            raise ValueError(
+                f"tpu_config.ep_dropless_fallback='step' can't run: {reason}"
+            )
+        logger.info(
+            "[ep_fallback] microbatches whose capped EP pass drops a route "
+            "re-run dropless with "
+            + (
+                f"{num_token_chunks} token chunks"
+                if num_token_chunks is not None
+                else "the same token chunks"
+            )
+            + f"; the first {first_steps} step(s) always re-run"
+        )
+        return _EpDroplessFallback(
+            num_token_chunks=num_token_chunks, dropless_first_steps=first_steps
+        )
+
+    def _ep_fallback_should_rerun(self) -> bool:
+        """Whether to re-run this microbatch dropless; the same on every rank.
+
+        Re-runs when the capped pass dropped a route on any rank, and during
+        the first ``ep_fallback_dropless_first_steps`` steps of the run. The
+        any-drop flag is max-reduced over the ranks the drop stats sum over
+        (the loss mesh, plus tp under EP), so every rank re-runs together. The
+        read waits for the capped pass to finish.
+        """
+        state = self._ep_fallback
+        assert state is not None
+        local_L2 = self._ep_drop_stats_L2
+        assert local_L2 is not None, "the capped pass returned no drop stats"
+        with torch.no_grad():
+            local_dropped = (local_L2[:, 0] > 0).any().to(torch.int32).reshape(1)
+            loss_mesh = self.parallel_dims.get_optional_mesh("loss")
+            tp_mesh = (
+                self.parallel_dims.get_optional_mesh("tp")
+                if self.parallel_dims.ep_enabled
+                else None
+            )
+            dropped = bool(
+                _dist_max_tensor(
+                    local_dropped,
+                    loss_mesh,
+                    extra_pg=tp_mesh.get_group() if tp_mesh is not None else None,
+                ).item()
+            )
+        if dropped:
+            state.step_overflows += 1
+        if dropped or state.steps_run < state.dropless_first_steps:
+            state.step_reruns += 1
+            return True
+        return False
+
+    def _run_ep_dropless_fallback(
+        self,
+        model: nn.Module,
+        inputs: torch.Tensor,
+        labels: torch.Tensor,
+        global_valid_tokens: torch.Tensor,
+        extra_kwargs: dict[str, Any],
+    ) -> Any:
+        """Runs the dropless fallback step on the microbatch, tracing it once."""
+        from torchtitan.experiments.graph_trainer.make_fx_tracer import (  # pylint: disable=g-import-not-at-top
+            run_traced,
+        )
+
+        if self._ep_fallback_traced_step is None:
+            logger.info("[ep_fallback] tracing the dropless fallback step")
+            traced = self._trace_fwd_bwd_step(
+                model,
+                inputs,
+                labels,
+                global_valid_tokens,
+                extra_kwargs,
+                dropless_fallback=True,
+            )
+            self._lower_traced_step(traced)
+            self._ep_fallback_traced_step = traced
+        with self.train_context():
+            return run_traced(self._ep_fallback_traced_step, module=model)(
+                inputs,
+                labels,
+                global_valid_tokens,
+                extra_kwargs,
+            )
+
+    def _log_ep_fallback(self) -> tuple[int, int]:
+        """Counts this step and logs it if it re-ran or is a metrics step.
+
+        Returns ``(reruns, overflows)``: this step's microbatches that re-ran
+        dropless, and those whose capped pass dropped a route.
+        """
+        state = self._ep_fallback
+        assert state is not None
+        state.steps_run += 1
+        if state.step_overflows:
+            state.overflow_steps += 1
+        if state.step_reruns or self.metrics_processor.should_log(self.step):
+            logger.info(
+                f"[ep_fallback] step={self.step} "
+                f"reran={state.step_reruns}/{self.gradient_accumulation_steps} "
+                f"overflowed={state.step_overflows} "
+                f"overflow_steps={state.overflow_steps}/{state.steps_run}"
+            )
+        return state.step_reruns, state.step_overflows
+
     def _register_optimizer_buffers(self) -> None:
         """Register persistent optstate buffers for the in-graph optimizer."""
         if self._opt_state_registered:
@@ -656,76 +834,18 @@ class TpuGraphTrainer(GraphTrainer):
         """Override of GraphTrainer._make_fx_forward_backward_step applying TPU pipeline graph passes."""
         from torchtitan.experiments.graph_trainer.common_utils import (
             accumulate_param_grads_,
-            maybe_register_blockmask_pytree_node,
         )
         from torchtitan.experiments.graph_trainer.make_fx_tracer import (
             run_traced,
-            minimal_fx_tracer,
-        )
-        from torchtitan.experiments.graph_trainer.trainer import make_fwd_bwd_step
-        from torchtitan.experiments.graph_trainer.passes import (
-            apply_graph_passes,
-        )
-        from torchtitan.experiments.graph_trainer.remove_noop_passes import (
-            remove_parameter_gradient_markers_pass,
         )
         if self._traced_step is None:
             if self.config.compile.precompile_artifact_dir:
                 self._load_precompiled_fx_trace(model)
             else:
-                fwd_bwd_fn = make_fwd_bwd_step(
-                    model,
-                    self.loss_fn,
-                    collect_moe_routing_metrics=self._collect_moe_routing_metrics,
+                self._traced_step = self._trace_fwd_bwd_step(
+                    model, inputs, labels, global_valid_tokens, extra_kwargs
                 )
-                if self._ep_drop_stats_enabled:
-                    fwd_bwd_fn = _with_ep_drop_stat_outputs(fwd_bwd_fn, model)
-                if self._ep_load_stats_enabled:
-                    fwd_bwd_fn = _with_ep_load_stat_outputs(fwd_bwd_fn, model)
-                maybe_register_blockmask_pytree_node()
-                trace_context = dist_utils.get_spmd_context(
-                    parallel_dims=self.parallel_dims,
-                    spmd_typechecking=False,
-                )
-                with self.train_context(), trace_context():
-                    self._traced_step = minimal_fx_tracer(
-                        fwd_bwd_fn,
-                        module=model,
-                        prepare_inputs=self._prepare_trace_inputs,
-                        prepare_call_inputs=self._prepare_trace_call_inputs,
-                    )(
-                        inputs,
-                        labels,
-                        global_valid_tokens,
-                        extra_kwargs,
-                    )
-            if self.config.compile.enable_passes:
-                if self._graph_splitter.enabled:
-                    # Remat and FSDP transforms annotate the joint graph and must
-                    # run before partitioning. The terminal compiler is omitted
-                    # here because each child graph is compiled independently below.
-                    passes = construct_tpu_transform_passes(
-                        self._traced_step, self.config
-                    )
-                else:
-                    pipeline_fn = PASS_PIPELINE_REGISTRY[
-                        self.config.compile.pass_pipeline
-                    ]
-                    passes = pipeline_fn(self._traced_step, self.config)
-                self._traced_step.gm = apply_graph_passes(
-                    self._traced_step.gm,
-                    self._traced_step.example_inputs,
-                    passes,
-                    compile_config=self.config.compile,
-                )
-            else:
-                self._traced_step.gm = remove_parameter_gradient_markers_pass(
-                    self._traced_step.gm, self._traced_step.example_inputs
-                )
-            if self._graph_splitter.enabled:
-                self._traced_step.gm = self._graph_splitter.split_and_compile(
-                    self._traced_step
-                )
+            self._lower_traced_step(self._traced_step)
         with self.train_context():
             outputs = run_traced(self._traced_step, module=model)(
                 inputs,
@@ -736,6 +856,13 @@ class TpuGraphTrainer(GraphTrainer):
         # The load-stat wrapper is the outer one, so it unwraps first.
         outputs = self._pop_ep_load_stat_outputs(outputs)
         outputs = self._pop_ep_drop_stat_outputs(outputs)
+        if self._ep_fallback is not None and self._ep_fallback_should_rerun():
+            # Free the capped pass's outputs, gradients included, before the
+            # re-run, so peak HBM is the larger step's rather than the sum.
+            del outputs
+            outputs = self._run_ep_dropless_fallback(
+                model, inputs, labels, global_valid_tokens, extra_kwargs
+            )
         self.last_loss_metrics = outputs.loss_metrics
         if self._collect_moe_routing_metrics:
             set_moe_routing_metric_tensors([model], list(outputs.routing_metrics))
@@ -746,6 +873,101 @@ class TpuGraphTrainer(GraphTrainer):
         accumulate_param_grads_(*_unique_param_grads(params, outputs.grads))
 
         return outputs.loss
+
+    def _trace_fwd_bwd_step(
+        self,
+        model: nn.Module,
+        inputs: torch.Tensor,
+        labels: torch.Tensor,
+        global_valid_tokens: torch.Tensor,
+        extra_kwargs: dict[str, Any],
+        *,
+        dropless_fallback: bool = False,
+    ) -> TracedResult:
+        """Traces the joint forward, loss and backward step on this microbatch.
+
+        The step returns the EP drop and load stats as extra outputs when they
+        are on. With ``dropless_fallback`` it traces ``ep_dropless_fallback``'s
+        step instead: every TPU EP layer dropless, with the fallback's token
+        chunks, and no EP stats, which the capped pass already reported.
+        """
+        from torchtitan.experiments.graph_trainer.common_utils import (
+            maybe_register_blockmask_pytree_node,
+        )
+        from torchtitan.experiments.graph_trainer.make_fx_tracer import (
+            minimal_fx_tracer,
+        )
+        from torchtitan.experiments.graph_trainer.trainer import make_fwd_bwd_step
+        from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
+            ep_dropless_layers,
+        )
+
+        fwd_bwd_fn = make_fwd_bwd_step(
+            model,
+            self.loss_fn,
+            collect_moe_routing_metrics=self._collect_moe_routing_metrics,
+        )
+        if dropless_fallback:
+            assert self._ep_fallback is not None
+            layers = ep_dropless_layers(
+                self.model_parts, self._ep_fallback.num_token_chunks
+            )
+        else:
+            if self._ep_drop_stats_enabled:
+                fwd_bwd_fn = _with_ep_drop_stat_outputs(fwd_bwd_fn, model)
+            if self._ep_load_stats_enabled:
+                fwd_bwd_fn = _with_ep_load_stat_outputs(fwd_bwd_fn, model)
+            layers = contextlib.nullcontext()
+        maybe_register_blockmask_pytree_node()
+        trace_context = dist_utils.get_spmd_context(
+            parallel_dims=self.parallel_dims,
+            spmd_typechecking=False,
+        )
+        with layers, self.train_context(), trace_context():
+            return minimal_fx_tracer(
+                fwd_bwd_fn,
+                module=model,
+                prepare_inputs=self._prepare_trace_inputs,
+                prepare_call_inputs=self._prepare_trace_call_inputs,
+            )(
+                inputs,
+                labels,
+                global_valid_tokens,
+                extra_kwargs,
+            )
+
+    def _lower_traced_step(self, traced: TracedResult) -> None:
+        """Applies the TPU graph passes to a traced step, then splits it if set."""
+        from torchtitan.experiments.graph_trainer.passes import (
+            apply_graph_passes,
+        )
+        from torchtitan.experiments.graph_trainer.remove_noop_passes import (
+            remove_parameter_gradient_markers_pass,
+        )
+
+        if self.config.compile.enable_passes:
+            if self._graph_splitter.enabled:
+                # Remat and FSDP transforms annotate the joint graph and must
+                # run before partitioning. The terminal compiler is omitted
+                # here because each child graph is compiled independently below.
+                passes = construct_tpu_transform_passes(traced, self.config)
+            else:
+                pipeline_fn = PASS_PIPELINE_REGISTRY[
+                    self.config.compile.pass_pipeline
+                ]
+                passes = pipeline_fn(traced, self.config)
+            traced.gm = apply_graph_passes(
+                traced.gm,
+                traced.example_inputs,
+                passes,
+                compile_config=self.config.compile,
+            )
+        else:
+            traced.gm = remove_parameter_gradient_markers_pass(
+                traced.gm, traced.example_inputs
+            )
+        if self._graph_splitter.enabled:
+            traced.gm = self._graph_splitter.split_and_compile(traced)
 
     def _clip_grad_norm(self) -> torch.Tensor:
         if self._compiled_grad_norm is None:
@@ -973,6 +1195,22 @@ def _dist_max_tensor(
     if mesh is not None:
         x = funcol.all_reduce(x, reduceOp="MAX", group=mesh)
     return funcol.wait_tensor(x)
+
+
+@dataclass
+class _EpDroplessFallback:
+    """``tpu_config.ep_dropless_fallback="step"``'s settings and counters."""
+
+    # Token chunks of the dropless step; None keeps each layer's own.
+    num_token_chunks: int | None
+    # The first steps of the run that always re-run dropless.
+    dropless_first_steps: int
+    # Steps this run has finished, and those whose capped pass dropped a route.
+    steps_run: int = 0
+    overflow_steps: int = 0
+    # This step's microbatches that re-ran dropless, and those that overflowed.
+    step_reruns: int = 0
+    step_overflows: int = 0
 
 
 _GRAD_CLIP_EPS = 1e-6

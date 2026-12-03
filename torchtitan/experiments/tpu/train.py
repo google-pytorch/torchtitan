@@ -57,6 +57,14 @@ class TPUTrainer(torchtitan.train.Trainer):
   """
 
   def __init__(self, job_config: Configurable.Config):
+    # The fallback re-runs TpuGraphTrainer's traced step. Ignoring it here would
+    # train on capped updates that drop routes.
+    tpu_config = getattr(job_config, "tpu_config", None)
+    if getattr(tpu_config, "ep_dropless_fallback", "none") != "none":
+      raise ValueError(
+          "tpu_config.ep_dropless_fallback needs TpuGraphTrainer (a"
+          " graph_trainer_* config); TPUTrainer would ignore it"
+      )
     if isinstance(job_config, tpu_job_config_module.TPUTrainerConfig):
       # Trainer.__init__ builds `loss_fn` from `job_config.loss` (and, under
       # pipeline parallelism, binds it into the PP schedule), so fill

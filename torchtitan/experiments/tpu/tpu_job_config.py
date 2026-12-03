@@ -72,6 +72,24 @@ class TPUConfig:
   # rows. Works dropless too, so a dropless run shows how often a capped
   # buffer would overflow.
   ep_log_required_capacity_factor: bool = False
+  # TpuGraphTrainer only (compile.mode="aot_fx_trace", no pipeline
+  # parallelism, optimizer outside the traced step). "step" keeps every
+  # applied update dropless while most steps run a capped EP buffer
+  # (`ep_capacity_factor`): after each capped forward and backward, one
+  # scalar all-reduce and a host sync check whether any MoE layer on any rank
+  # dropped a route. If one did, that pass's gradients are discarded and a
+  # second traced step, whose MoE layers are dropless and use
+  # `ep_fallback_token_chunks` token chunks, re-runs the same microbatch.
+  # Like MaxText's `moe_dropless_fallback="step"`.
+  ep_dropless_fallback: Literal["none", "step"] = "none"
+  # Token chunks of the dropless fallback step; None keeps `ep_token_chunks`.
+  # A dropless expert buffer is larger, so it may need more chunks to fit.
+  ep_fallback_token_chunks: int | None = None
+  # The first N steps of each run (also after resuming from a checkpoint)
+  # always re-run dropless after the capped pass. The default 1 compiles both
+  # steps up front, so a fallback that doesn't fit in HBM fails at step 1
+  # rather than mid-run; 0 compiles it at its first overflow.
+  ep_fallback_dropless_first_steps: int = 1
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

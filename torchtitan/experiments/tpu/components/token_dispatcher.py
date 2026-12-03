@@ -26,6 +26,8 @@ optionally bounds each rank's expert buffer on both ``ragged_all_to_all`` and
 bounds on each).
 """
 
+from collections.abc import Iterator
+import contextlib
 from dataclasses import dataclass, replace
 import math
 from typing import Literal, get_args
@@ -2093,6 +2095,47 @@ def collect_ep_load_stat_tensors(
   return [torch.stack(stats)] if stats else []
 
 
+@contextlib.contextmanager
+def ep_dropless_layers(
+    model_parts: list[torch.nn.Module], num_token_chunks: int | None = None
+) -> Iterator[None]:
+  """Runs every TPU EP MoE layer dropless while the context is open.
+
+  Each layer drops its ``ep_capacity_factor`` (so its expert buffer has the
+  worst-case rows), stops collecting drop and load stats, and, with
+  ``num_token_chunks``, splits its tokens into that many chunks. A step traced
+  inside is the program a dropless run with those chunks would trace;
+  ``TpuGraphTrainer`` traces ``ep_dropless_fallback``'s step this way. Every
+  setting is restored on exit.
+  """
+  if num_token_chunks is not None and num_token_chunks < 1:
+    raise ValueError(f"num_token_chunks must be >= 1, got {num_token_chunks}")
+  saved = []
+  # The layers that can record load stats are exactly the TPU EP layers.
+  for module in _ep_load_stat_modules(model_parts):
+    dispatcher = module.token_dispatcher
+    saved.append((
+        module,
+        dispatcher.ep_capacity_factor,
+        module.num_token_chunks,
+        module.collect_ep_drop_stats,
+        module.collect_ep_load_stats,
+    ))
+    dispatcher.ep_capacity_factor = None
+    if num_token_chunks is not None:
+      module.num_token_chunks = num_token_chunks
+    module.collect_ep_drop_stats = False
+    module.collect_ep_load_stats = False
+  try:
+    yield
+  finally:
+    for module, capacity_factor, chunks, drop_stats, load_stats in saved:
+      module.token_dispatcher.ep_capacity_factor = capacity_factor
+      module.num_token_chunks = chunks
+      module.collect_ep_drop_stats = drop_stats
+      module.collect_ep_load_stats = load_stats
+
+
 class TpuRoutedExpertsConverter(ModelConfigConverter):
   """Select ``TpuRoutedExperts`` for the standard routed-experts block."""
 
@@ -2161,6 +2204,7 @@ __all__ = [
     "configure_ep_drop_stats",
     "configure_ep_load_stats",
     "ep_capacity_bounded",
+    "ep_dropless_layers",
     "local_reorder",
     "scale_route_weights",
     "stable_grouped_reduce",

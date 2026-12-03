@@ -28,6 +28,7 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     collect_ep_load_stat_tensors,
     configure_ep_drop_stats,
     configure_ep_load_stats,
+    ep_dropless_layers,
 )
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.distributed import distributed
@@ -1030,6 +1031,121 @@ class EpLoadStatsTest(parameterized.TestCase):
         assert not configure_ep_load_stats([routed], enabled=True)
         assert routed.collect_ep_load_stats is False
         assert collect_ep_load_stat_tensors([routed]) == []
+
+
+def _run_ep_dropless_layers(device, rank, world_size):
+    # The routing of _run_ep_load_stats: 2 ranks, 4 experts (2/rank), top_k=2,
+    # 8 tokens/rank. Rank 0 receives 26 routes, past a 0.75 cap of 12 rows.
+    num_experts, top_k, tokens_per_rank, dim, hidden = 4, 2, 8, 8, 12
+    local_e = num_experts // world_size
+    torch.manual_seed(404)
+    w1_full = 0.2 * torch.randn(num_experts, dim, hidden, device=device)
+    w3_full = 0.2 * torch.randn(num_experts, dim, hidden, device=device)
+    w2_full = 0.2 * torch.randn(num_experts, hidden, dim, device=device)
+    global_x = torch.randn(tokens_per_rank * world_size, dim, device=device)
+    global_scores = 0.1 + torch.rand(
+        tokens_per_rank * world_size, top_k, device=device
+    )
+    global_ids = torch.zeros(
+        (tokens_per_rank * world_size, top_k), dtype=torch.long, device=device
+    )
+    global_ids[4:8, 0] = 1
+    global_ids[4:8, 1] = 2
+    global_ids[12:16, 0] = 1
+    global_ids[12:14, 1] = 1
+    global_ids[14:16, 1] = 2
+
+    s = rank * tokens_per_rank
+    e = s + tokens_per_rank
+    local_ids = global_ids[s:e]
+    args = (
+        global_x[s:e],
+        global_scores[s:e],
+        local_ids,
+        _tokens_per_expert(local_ids, num_experts),
+    )
+    ep_mesh = init_device_mesh(device.type, (world_size,), mesh_dim_names=("ep",))
+
+    def build(transport, num_chunks, capacity_factor):
+        routed = TpuRoutedExperts.Config(
+            inner_experts=GroupedExperts.Config(
+                dim=dim, hidden_dim=hidden, num_experts=local_e
+            ),
+            token_dispatcher=ReferenceRoETokenDispatcher.Config(
+                num_experts=num_experts,
+                top_k=top_k,
+                ep_transport=transport,
+                ep_capacity_factor=capacity_factor,
+            ),
+            scale_before_down_proj=True,
+            num_token_chunks=num_chunks,
+            max_inflight_chunks=2,
+        ).build()
+        routed.inner_experts = _CountingRaggedSwiGLUExperts(
+            w1_full[rank * local_e : (rank + 1) * local_e].clone(),
+            w3_full[rank * local_e : (rank + 1) * local_e].clone(),
+            w2_full[rank * local_e : (rank + 1) * local_e].clone(),
+        )
+        routed.token_dispatcher.ep_mesh = ep_mesh
+        routed.register_buffer(
+            "_ep_local_rank",
+            torch.tensor([rank], dtype=torch.long, device=device),
+            persistent=False,
+        )
+        routed.token_dispatcher.bind_ep_rank_holder(routed)
+        routed._ep_mesh = ep_mesh  # As TpuRoutedExperts.parallelize does.
+        return routed
+
+    def settings(routed):
+        return (
+            routed.token_dispatcher.ep_capacity_factor,
+            routed.num_token_chunks,
+            routed.collect_ep_drop_stats,
+            routed.collect_ep_load_stats,
+        )
+
+    for transport in ("ring_of_experts", "ragged_all_to_all"):
+        capped = build(transport, num_chunks=2, capacity_factor=0.75)
+        assert configure_ep_drop_stats([capped], enabled=True), transport
+        assert configure_ep_load_stats([capped], enabled=True), transport
+        with torch.no_grad():
+            capped(*args)
+            (drops_L2,) = collect_ep_drop_stat_tensors([capped])
+            with ep_dropless_layers([capped], num_token_chunks=1):
+                assert settings(capped) == (None, 1, False, False), transport
+                out = capped(*args)
+            want = build(transport, num_chunks=1, capacity_factor=None)(*args)
+        # The cap dropped routes, so the dropless output isn't the capped one.
+        dropped = drops_L2[:, 0].sum(dtype=torch.int32).reshape(1)
+        dist.all_reduce(dropped)
+        assert dropped.item() > 0, (transport, dropped)
+        assert torch.equal(out, want), transport
+        assert settings(capped) == (0.75, 2, True, True), transport
+        # Restored after an error too; without num_token_chunks the layer
+        # keeps its own.
+        try:
+            with ep_dropless_layers([capped]):
+                assert settings(capped) == (None, 2, False, False), transport
+                raise RuntimeError("inside the context")
+        except RuntimeError:
+            pass
+        assert settings(capped) == (0.75, 2, True, True), transport
+
+
+class EpDroplessLayersTest(parameterized.TestCase):
+    """ep_dropless_layers, under which TpuGraphTrainer traces its fallback."""
+
+    def test_capped_layers_run_as_dropless_layers(self):
+        distributed.run_distributed(
+            2,
+            device_type.AcceleratorDeviceType.CPU,
+            _run_ep_dropless_layers,
+        )
+
+    def test_rejects_zero_chunks(self):
+        with self.assertRaisesRegex(ValueError, "num_token_chunks must be >= 1"):
+            with ep_dropless_layers([], num_token_chunks=0):
+                pass
 
 
 if __name__ == "__main__":

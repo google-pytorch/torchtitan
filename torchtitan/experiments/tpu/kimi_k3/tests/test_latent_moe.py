@@ -195,21 +195,6 @@ class LatentMoETest(base_device_test.BaseAcceleratorDeviceTest):
     dev = self.accelerator_device
     num_experts, tokens = 32, 1024
     cfg = _moe_config("Kimi-K3", _OVERRIDE, num_experts=num_experts, top_k=16)
-    # MegaBlox tiles that fit VMEM at K3's expert dims (TPU7x sweep).
-    experts = dataclasses.replace(
-        cfg.routed_experts.inner_experts,
-        pallas_grouped_mm_tile_m=1024,
-        pallas_grouped_mm_tile_k=1792,
-        pallas_grouped_mm_tile_n=768,
-        pallas_grouped_mm_tgmm_tiling=(512, 1792, 1536),
-        pallas_grouped_mm_w2_tgmm_tiling=(512, 1536, 1792),
-    )
-    cfg = dataclasses.replace(
-        cfg,
-        routed_experts=dataclasses.replace(
-            cfg.routed_experts, inner_experts=experts
-        ),
-    )
     layer = _build_layer(cfg, seed=0)
     params64 = _params64(layer, torch.bfloat16)
     bias_E = layer.expert_bias_E.clone().double()

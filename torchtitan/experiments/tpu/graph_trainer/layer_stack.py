@@ -413,6 +413,41 @@ class StackedLayers(TpuLayerLoop):
         )
 
 
+@contextlib.contextmanager
+def _scan_spmd_mesh_window():
+    """Enter the EP sparse mesh once, around the ``scan`` rather than inside it.
+
+    The EP dispatcher and routed experts enter the sparse mesh in every layer
+    (``maybe_set_sparse_mesh`` -> ``set_current_spmd_mesh``), which pushes onto
+    a module-level stack. A ``scan`` body is traced by Dynamo and may not
+    mutate state from outside it ("Unsafe side effect"). For the duration of
+    the scan, ``set_current_spmd_mesh`` is a no-op when the mesh it is asked
+    for is already current, and the window enters the sparse mesh first, so
+    the regions inside the body change nothing. A no-op without EP (no sparse
+    mesh). Process-global, hence a window that closes when the scan returns.
+    """
+    # pylint: disable-next=g-import-not-at-top
+    from torchtitan.distributed import spmd_types
+
+    original = spmd_types.set_current_spmd_mesh
+
+    @contextlib.contextmanager
+    def reentrant(mesh):
+        stack = spmd_types._spmd_mesh_stack()  # pylint: disable=protected-access
+        if mesh is not None and stack and stack[-1] is mesh:
+            yield
+            return
+        with original(mesh):
+            yield
+
+    spmd_types.set_current_spmd_mesh = reentrant
+    try:
+        with spmd_types.maybe_set_sparse_mesh():
+            yield
+    finally:
+        spmd_types.set_current_spmd_mesh = original
+
+
 class LayerStack:
     """Owns the stacks, and switches the model between the two layouts.
 
@@ -883,9 +918,11 @@ class LayerStack:
             # Left alone, the partitioner would save the gathered weight, and
             # the saved copy is carried out of the loop: the whole memory win
             # gone. See `scan_remat_policy`.
-            carry, _ = scan_with_remat_policy(
-                scan_body, h, xs, frozenset(save_regions)
-            )
+            # The EP mesh window: see `_scan_spmd_mesh_window`.
+            with _scan_spmd_mesh_window():
+                carry, _ = scan_with_remat_policy(
+                    scan_body, h, xs, frozenset(save_regions)
+                )
             return carry
 
         stacks = {

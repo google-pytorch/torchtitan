@@ -644,3 +644,25 @@ def test_single_chunk_ep_traces_the_unchunked_graph():
     """Unchunked EP is chunked EP with C = 1: the same graph, node for node."""
     got = _joint_graph_signature(lambda m, *a: m(*a))
     assert got == _joint_graph_signature(_unchunked_ep_forward)
+
+
+@pytest.mark.parametrize(
+    "shape, dim",
+    [((1,), 0), ((7,), 0), ((513,), 0), ((3, 64), -1), ((4, 8, 33), -1), ((5, 6), 0)],
+)
+def test_int_cumsum_matches_torch_cumsum(shape, dim):
+    from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
+
+    x = torch.randint(0, 100_000, shape, generator=torch.Generator().manual_seed(7))
+    out = int_cumsum(x, dim)
+    assert out.dtype == torch.int32
+    assert torch.equal(out, torch.cumsum(x, dim, dtype=torch.int32))
+
+
+def test_int_cumsum_traces_without_cumsum():
+    # The point of `int_cumsum`: no associative scan for XLA to lower.
+    from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
+
+    gm = make_fx(lambda x: int_cumsum(x, -1))(torch.ones(2, 64, dtype=torch.int64))
+    assert not any("cumsum" in str(n.target) for n in gm.graph.nodes)
+

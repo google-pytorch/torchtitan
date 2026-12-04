@@ -471,6 +471,8 @@ def _testmodel_mm(attn_backend: str = "sdpa") -> Gemma4MultimodalModel.Config:
         Gemma4MultimodalModel.Config,
         vision_encoder=vision_encoder,
         embed_vision=embed_vision,
+        # The production id (258880) is outside this flavor's vocabulary.
+        image_token_id=config.vocab_size - 1,
     )
 
 

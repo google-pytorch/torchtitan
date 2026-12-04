@@ -71,6 +71,54 @@ def apply_axial_rope(
     return (x * cos + rotated * sin).flatten(-2)
 
 
+def image_block_ids_from_mask(is_image: torch.Tensor) -> torch.Tensor:
+    """Number each contiguous run of image tokens along the last dim; text is -1.
+
+    Tokens of one image are consecutive placeholders, so a run is one image.
+    Sliding-window layers let the tokens of a run attend to each other in both
+    directions.
+    """
+    previous = F.pad(is_image[..., :-1], (1, 0), value=False)
+    starts = is_image & ~previous
+    block_ids = starts.to(torch.int32).cumsum(dim=-1) - 1
+    return block_ids.masked_fill(~is_image, -1)
+
+
+def fuse_image_tokens(
+    h: torch.Tensor,
+    is_image: torch.Tensor,
+    soft_tokens_NLD: torch.Tensor,
+    valid_NL: torch.Tensor,
+) -> torch.Tensor:
+    """Replace the embeddings at image tokens with the images' soft tokens.
+
+    The r-th image token of the batch (in ``h``'s flattened order) takes the
+    r-th valid soft token (images in batch order, raster order within an
+    image). The number of image tokens must equal ``valid_NL.sum()``; that is
+    data dependent, so it is the data pipeline's contract and is not checked
+    here.
+
+    Args:
+        h: ``(..., D)`` token embeddings.
+        is_image: ``(...)`` bool, True at image placeholder tokens.
+        soft_tokens_NLD: padded soft tokens from ``encode_images``.
+        valid_NL: which soft tokens hold image content.
+    """
+    dim = h.shape[-1]
+    h_TD = h.reshape(-1, dim)
+    is_image_T = is_image.reshape(-1)
+    soft_SD = soft_tokens_NLD.reshape(-1, dim).to(h.dtype)
+    valid_count_S = valid_NL.reshape(-1).to(torch.int64).cumsum(dim=0)
+    # 1-based rank of each image token among the image tokens.
+    rank_T = is_image_T.to(torch.int64).cumsum(dim=0).clamp(min=1)
+    # The first soft-token row whose running valid count reaches that rank.
+    source_T = torch.searchsorted(valid_count_S, rank_T).clamp(
+        max=soft_SD.shape[0] - 1
+    )
+    fused_TD = torch.where(is_image_T.unsqueeze(-1), soft_SD[source_T], h_TD)
+    return fused_TD.reshape(h.shape)
+
+
 class Gemma4VisionAttention(Module):
     """Bidirectional self-attention with q/k/v norms, axial RoPE and no softmax scale."""
 
@@ -322,4 +370,6 @@ __all__ = [
     "Gemma4VisionPatchEmbedder",
     "apply_axial_rope",
     "axial_rope_cos_sin",
+    "fuse_image_tokens",
+    "image_block_ids_from_mask",
 ]

@@ -20,6 +20,7 @@ from torchtitan.models.common.attention import (
     get_sliding_window_mask_mod,
     GQAttention,
     ScaledDotProductInnerAttention,
+    segment_ids_from_positions,
     VarlenInnerAttention,
 )
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
@@ -33,8 +34,10 @@ from torchtitan.models.common.moe import (
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import CosSinRoPE
 from torchtitan.experiments.tpu.examples.gemma4.vision import (
+    fuse_image_tokens,
     Gemma4MultimodalEmbedder,
     Gemma4VisionEncoder,
+    image_block_ids_from_mask,
 )
 from torchtitan.tools.logging import logger
 
@@ -263,6 +266,9 @@ class SlidingWindowScaledDotProductAttention(ScaledDotProductInnerAttention):
     Upstream SDPA only supports plain causal attention. When
     ``sliding_window_size`` is set, each query attends to itself and the
     ``sliding_window_size`` previous keys, via an explicit band mask. When
+    ``image_block_ids`` is provided, tokens of the same image block
+    (id >= 0) also attend to each other in both directions; the window
+    still bounds how far back a query looks. When
     ``segment_ids`` is provided, queries also only attend to keys from the same
     packed document (computed once per step in ``Decoder.forward``). This
     matches the attribute and packed-document convention the TPU splash and
@@ -290,9 +296,14 @@ class SlidingWindowScaledDotProductAttention(ScaledDotProductInnerAttention):
         enable_gqa: bool = False,
         is_causal: bool = True,
         segment_ids: torch.Tensor | None = None,
+        image_block_ids: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        if self.sliding_window_size is None and segment_ids is None:
+        if (
+            self.sliding_window_size is None
+            and segment_ids is None
+            and image_block_ids is None
+        ):
             return super().forward(
                 q_BLHK,
                 k_BLHK,
@@ -339,6 +350,19 @@ class SlidingWindowScaledDotProductAttention(ScaledDotProductInnerAttention):
             if is_causal
             else torch.ones_like(dist, dtype=torch.bool)
         )
+        if image_block_ids is not None:
+            # OR before the window and document ANDs, as in the reference:
+            # window AND (causal OR same image block).
+            block_local = (
+                image_block_ids.to_local()
+                if hasattr(image_block_ids, "to_local")
+                else image_block_ids
+            )
+            block_BL = block_local.reshape(batch_size, seq_len)
+            same_block_BLL = (block_BL.unsqueeze(2) == block_BL.unsqueeze(1)) & (
+                block_BL.unsqueeze(2) >= 0
+            )
+            mask = mask.unsqueeze(0) | same_block_BLL
         if self.sliding_window_size is not None:
             mask = mask & (dist <= self.sliding_window_size)
         if segment_ids is not None:
@@ -349,7 +373,11 @@ class SlidingWindowScaledDotProductAttention(ScaledDotProductInnerAttention):
             )
             seg_BL = seg_local.reshape(batch_size, seq_len)
             same_doc_BLL = seg_BL.unsqueeze(2) == seg_BL.unsqueeze(1)
-            mask = (mask.unsqueeze(0) & same_doc_BLL).unsqueeze(1)
+            if mask.ndim == 2:
+                mask = mask.unsqueeze(0)
+            mask = mask & same_doc_BLL
+        if mask.ndim == 3:
+            mask = mask.unsqueeze(1)
         with sdpa_kernel(self.sdpa_backends, set_priority=True):
             out_BHLV = F.scaled_dot_product_attention(
                 q_BLHK.transpose(1, 2),
@@ -412,6 +440,7 @@ class Gemma4Attention(GQAttention):
         attention_masks: AttentionMasksType | None,
         positions: torch.Tensor | None = None,
         segment_ids: torch.Tensor | None = None,
+        image_block_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         xq_THK, xk_THK, xv_THV = self.qkv_linear(x_TD)
 
@@ -434,6 +463,20 @@ class Gemma4Attention(GQAttention):
         else:
             mask = attention_masks
 
+        # Image tokens attend bidirectionally within their image on sliding
+        # layers only; global layers stay causal.
+        image_kwargs = {}
+        if image_block_ids is not None and self.is_sliding:
+            if not isinstance(
+                self.inner_attention, SlidingWindowScaledDotProductAttention
+            ):
+                raise NotImplementedError(
+                    "Image-block bidirectional attention is implemented for "
+                    "the SDPA backend only; got "
+                    f"{type(self.inner_attention).__name__}."
+                )
+            image_kwargs["image_block_ids"] = image_block_ids
+
         out_THV = self.inner_attention(
             xq_THK,
             xk_THK,
@@ -443,6 +486,7 @@ class Gemma4Attention(GQAttention):
             enable_gqa=self.enable_gqa,
             positions=positions,
             segment_ids=segment_ids,
+            **image_kwargs,
         ).contiguous()
         out_TD = out_THV.view(out_THV.shape[0], -1)
         return self.wo(out_TD)
@@ -607,12 +651,14 @@ class Gemma4TransformerBlock(TransformerBlock):
         attention_masks: AttentionMasksType | None,
         positions: torch.Tensor | None = None,
         segment_ids: torch.Tensor | None = None,
+        image_block_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         h_attn = self.attention(
             self.attention_norm(x),
             attention_masks,
             positions,
             segment_ids=segment_ids,
+            image_block_ids=image_block_ids,
         )
         h = x + self.post_attention_layernorm(h_attn)
 
@@ -881,8 +927,13 @@ class Gemma4MultimodalModel(Gemma4Model):
     """``Gemma4Model`` with a vision tower, for image input.
 
     A subclass, so that text-only ``Gemma4Model`` is unchanged and keeps the
-    stock ``Decoder`` forward. ``encode_images`` runs the tower and its
-    projector; the decoder forward does not consume the soft tokens yet.
+    stock ``Decoder`` forward.
+
+    With ``pixel_values``, the forward replaces the embeddings at
+    ``image_token_id`` tokens with the images' soft tokens, and sliding-window
+    layers let the tokens of one image attend to each other in both
+    directions (global layers stay causal). Without images it is the
+    text-only forward.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -890,6 +941,9 @@ class Gemma4MultimodalModel(Gemma4Model):
         vision_encoder: Gemma4VisionEncoder.Config
         # Projects the tower's soft tokens into the text embedding space.
         embed_vision: Gemma4MultimodalEmbedder.Config
+        # Placeholder token whose embeddings are replaced by soft tokens; one
+        # per soft token. HF ``Gemma4Config.image_token_id``.
+        image_token_id: int = 258_880
 
         def update_from_config(
             self,
@@ -928,6 +982,49 @@ class Gemma4MultimodalModel(Gemma4Model):
         """
         soft_tokens, valid = self.vision_encoder(pixel_values, pixel_position_ids)
         return self.embed_vision(soft_tokens), valid
+
+    def forward(  # pyrefly: ignore[bad-override]
+        self,
+        tokens: torch.Tensor,
+        positions: torch.Tensor | None = None,
+        attention_masks: AttentionMasksType | None = None,
+        *,
+        pixel_values: torch.Tensor | None = None,
+        pixel_position_ids: torch.Tensor | None = None,
+    ):
+        """Decoder forward with optional image input.
+
+        Args:
+            tokens: token ids, with a run of ``image_token_id`` per image: as
+                many placeholders as the image has valid soft tokens, images
+                in the order of ``pixel_values``.
+            positions: as in ``Decoder.forward``.
+            attention_masks: as in ``Decoder.forward``.
+            pixel_values: ``(N, P, 3 * patch_size**2)`` padded patches, or None
+                for a text-only batch.
+            pixel_position_ids: ``(N, P, 2)`` patch positions, ``(-1, -1)`` on
+                padding.
+        """
+        if pixel_values is None:
+            return super().forward(tokens, positions, attention_masks)
+        if pixel_position_ids is None:
+            raise ValueError("pixel_values requires pixel_position_ids.")
+
+        is_image = tokens == self.config.image_token_id
+        h = self.tok_embeddings(tokens)
+        soft_tokens, valid = self.encode_images(pixel_values, pixel_position_ids)
+        h = fuse_image_tokens(h, is_image, soft_tokens, valid)
+        image_block_ids = image_block_ids_from_mask(is_image)
+
+        segment_ids = (
+            segment_ids_from_positions(positions) if positions is not None else None
+        )
+        for layer in self.layers.values():
+            h = layer(h, attention_masks, positions, segment_ids, image_block_ids)
+        h = self.norm(h) if self.norm is not None else h
+        if self._skip_lm_head:
+            return h
+        return self.lm_head(h) if self.lm_head is not None else h
 
 
 __all__ = [

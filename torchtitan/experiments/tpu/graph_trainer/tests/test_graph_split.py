@@ -57,6 +57,9 @@ from torchtitan.experiments.tpu.graph_trainer.graph_split import (
 from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
     _optimization_barrier,
 )
+from torchtitan.experiments.tpu.graph_trainer import (
+    tpu_memory_policy as tpu_memory_policy_lib,
+)
 from torchtitan.experiments.tpu.graph_trainer.tests.test_tpu_memory_policy import (
     _SplashCore,
     _STOCK_STYLE_SPLASH,
@@ -784,6 +787,127 @@ class GraphSplitTest(absltest.TestCase):
             for node in module.forward_graph.graph.nodes
         )
     )
+
+  def test_off_fsdp_backward_gather_without_role_is_anchored_as_act(self):
+    """A role-less float gather off the FSDP groups is owned by its layer.
+
+    E.g. an expert-weight gather on its own mesh: left unowned it would float
+    to the start of backward and hold its output through every later layer.
+    """
+    graph = torch.fx.Graph()
+    grad = graph.placeholder("grad")
+    grad.meta["val"] = torch.zeros(8)
+    weight = graph.placeholder("expert_weight")
+    weight.meta["val"] = torch.zeros(8)
+    rs = graph.call_function(
+        torch.ops._c10d_functional.reduce_scatter_tensor.default,
+        args=(grad, "sum", 2, "fsdp_pg"),
+    )
+    rs.meta["val"] = torch.zeros(4)
+    rs.meta["custom"] = {"module_fqn": "layers.1.attention"}
+
+    def gather_on(group, fqn):
+      gather = graph.call_function(
+          torch.ops._c10d_functional.all_gather_into_tensor.default,
+          args=(weight, 2, group),
+      )
+      gather.meta["val"] = torch.zeros(16)
+      user = graph.call_function(torch.ops.aten.mul.Tensor, args=(gather, 2))
+      user.meta["val"] = torch.zeros(16)
+      if fqn is not None:
+        user.meta["custom"] = {"module_fqn": fqn}
+      return gather, user
+
+    expert_gather, expert_user = gather_on("ep_fsdp_pg", "layers.2.moe.w1")
+    fsdp_gather, fsdp_user = gather_on("fsdp_pg", "layers.3.moe.w1")
+    orphan_gather, orphan_user = gather_on("ep_fsdp_pg", None)
+    graph.output((rs, expert_user, fsdp_user, orphan_user))
+    launches = (rs, expert_gather, fsdp_gather, orphan_gather)
+    chains = {launch: {launch} for launch in launches}
+    roles = dict.fromkeys(launches[1:])
+    roles[rs] = "rs"
+
+    with mock.patch.object(
+        graph_split_lib, "classify_fsdp_roles", return_value=roles
+    ):
+      owners = graph_split_lib._collect_backward_collective_owners(chains, 4)
+    self.assertEqual(owners[rs], ("rs", 1))
+    # Off the FSDP group: anchored to its consumer's layer.
+    self.assertEqual(owners[expert_gather], ("act", 2))
+    # On the FSDP group, or with no layer to anchor to: stays with its inputs.
+    self.assertNotIn(fsdp_gather, owners)
+    self.assertNotIn(orphan_gather, owners)
+
+  def test_gather_chain_excludes_ao_host_transfers(self):
+    """``ao.offload`` / ``ao.reload`` feeding a gather stay out of its chain."""
+    graph = torch.fx.Graph()
+    weight = graph.placeholder("weight")
+    weight.meta["val"] = torch.zeros(8, dtype=torch.bfloat16)
+    offload = graph.call_function(torch.ops.ao.offload.default, args=(weight,))
+    reload = graph.call_function(
+        torch.ops.ao.reload.default, args=(offload, torch.device("cpu"))
+    )
+    cast = graph.call_function(
+        torch.ops.aten._to_copy.default,
+        args=(reload,),
+        kwargs={"dtype": torch.float32},
+    )
+    gather = graph.call_function(
+        torch.ops._c10d_functional.all_gather_into_tensor.default,
+        args=(cast, 2, "fsdp_pg"),
+    )
+    graph.output((gather,))
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    chains = collectives_lib.collect_collective_chains(gm)
+    self.assertEqual(chains[gather], {gather, cast})
+
+  def test_is_splash_output_under_gdn(self):
+    """GDN forwards anchor expert gathers only under ``under_gdn``."""
+    # A test-only namespace, so these fake schemas never collide with the real
+    # tt_qwen35 ops that tokamax_gated_delta registers in the same process.
+    lib = torch.library.Library("tt_qwen35_test_split", "FRAGMENT")
+    self.addCleanup(lib._destroy)  # pylint: disable=protected-access
+    lib.define("gdn_fwd(Tensor x) -> Tensor")
+    lib.define("gdn_fwd_res(Tensor x) -> (Tensor, Tensor)")
+    lib.define("gdn_bwd(Tensor x) -> Tensor")
+    ns = torch.ops.tt_qwen35_test_split
+    self.enter_context(
+        mock.patch.object(
+            tpu_memory_policy_lib,
+            "GATED_DELTA_OP_PREFIXES",
+            ("tt_qwen35_test_split::gdn_",),
+        )
+    )
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+
+    def call(target, *args, val=None):
+      node = graph.call_function(target, args=args)
+      if val is not None:
+        node.meta["val"] = val
+      return node
+
+    primal = call(ns.gdn_fwd.default, x, val=torch.zeros(2))
+    res = call(
+        ns.gdn_fwd_res.default, x, val=(torch.zeros(2), torch.zeros(2))
+    )
+    out = call(operator.getitem, res, 0, val=torch.zeros(2))
+    residual = call(operator.getitem, res, 1, val=torch.zeros(2))
+    bwd = call(ns.gdn_bwd.default, x, val=torch.zeros(2))
+    no_val = call(ns.gdn_fwd.default, x)
+
+    is_anchor = under_splash_lib._is_splash_output
+    for under_gdn in (False, True):
+      # A primal-only GDN forward, and getitem 0 of a residual-returning one.
+      self.assertEqual(is_anchor(primal, under_gdn), under_gdn)
+      self.assertEqual(is_anchor(out, under_gdn), under_gdn)
+      for node in (res, residual, bwd, no_val):
+        self.assertFalse(is_anchor(node, under_gdn), msg=node.name)
+    with mock.patch.dict("os.environ", {"TT_EXPERT_AG_UNDER_GDN": "1"}):
+      self.assertTrue(under_splash_lib._anchor_under_gdn())
+    with mock.patch.dict("os.environ", {"TT_EXPERT_AG_UNDER_GDN": "0"}):
+      self.assertFalse(under_splash_lib._anchor_under_gdn())
 
   def test_ep_count_gather_is_not_an_expert_weight_or_fsdp_gather(self):
     """The ragged EP transport's expert-count all-gather is routing metadata.

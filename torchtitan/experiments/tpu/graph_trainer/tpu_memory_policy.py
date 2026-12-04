@@ -317,18 +317,28 @@ def select_roe_routing(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
 ROE_ROUTING_REGION = SaveRegion(name=MOE_ROE_ROUTING, select=select_roe_routing)
 
 
+# Qualified-name prefixes of the Tokamax KDA/GDN custom ops (forward, residual
+# and backward). Module-level so tests can point it at a test-only namespace.
+GATED_DELTA_OP_PREFIXES: tuple[str, ...] = (
+    "tt_qwen35::gated_delta",
+    "tt_qwen35::tokamax_gdn_",
+)
+
+
+def is_gated_delta_op(target: object) -> bool:
+    """Whether ``target`` is a Tokamax KDA/GDN custom op overload."""
+    return isinstance(
+        target, torch._ops.OpOverload
+    ) and target.name().startswith(GATED_DELTA_OP_PREFIXES)
+
+
 def select_gated_delta(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
     """Return Tokamax KDA/GDN forward+residual nodes to skip backward replay."""
-    nodes = []
-    for node in _forward_call_nodes(gm):
-        target = node.target
-        if isinstance(
-            target, torch._ops.OpOverload
-        ) and target.name().startswith(
-            ("tt_qwen35::gated_delta", "tt_qwen35::tokamax_gdn_")
-        ):
-            nodes.append(node)
-    return nodes
+    return [
+        node
+        for node in _forward_call_nodes(gm)
+        if is_gated_delta_op(node.target)
+    ]
 
 
 GATED_DELTA_REGION = SaveRegion(name="gated_delta", select=select_gated_delta)
@@ -533,8 +543,9 @@ def _select_offload_gdn_nodes(
     if num_offload_layers <= 0:
         return set()
     gdn_candidates = select_gated_delta(gm)
+    gdn_candidate_set = set(gdn_candidates)
     hbm_layer_ids = {
-        _get_layer_id(n) for n in hbm_save_nodes if n in gdn_candidates
+        _get_layer_id(n) for n in hbm_save_nodes if n in gdn_candidate_set
     }
     rem_gdn = [
         n for n in gdn_candidates if _get_layer_id(n) not in hbm_layer_ids
@@ -569,6 +580,37 @@ def _select_offload_gdn_nodes(
     return {*chosen_gdn, *norm_nodes}
 
 
+def offload_gdn_layers_from_env() -> int:
+    """Parses ``TT_OFFLOAD_GDN_LAYERS`` (experimental; unset or empty -> 0).
+
+    Raises:
+        ValueError: If the value is not a non-negative integer.
+    """
+    offload_env = os.environ.get("TT_OFFLOAD_GDN_LAYERS", "0") or "0"
+    try:
+        offload_gdn_layers = int(offload_env)
+    except ValueError as e:
+        raise ValueError(
+            f"TT_OFFLOAD_GDN_LAYERS={offload_env!r} must be an integer"
+        ) from e
+    if offload_gdn_layers < 0:
+        raise ValueError(f"TT_OFFLOAD_GDN_LAYERS={offload_env!r} must be >= 0")
+    return offload_gdn_layers
+
+
+def warn_if_offload_gdn_layers_ignored(reason: str) -> None:
+    """Warns when ``TT_OFFLOAD_GDN_LAYERS`` > 0 has no effect (``reason``)."""
+    offload_gdn_layers = offload_gdn_layers_from_env()
+    if offload_gdn_layers > 0:
+        logger.warning(
+            "TT_OFFLOAD_GDN_LAYERS=%d is ignored: %s (it only applies to"
+            " memory_policy='tpu_selective_and_offload' without"
+            " compile.use_scan_layers)",
+            offload_gdn_layers,
+            reason,
+        )
+
+
 @register_memory_policy("tpu_selective_and_offload")
 def _tpu_selective_and_offload_memory_policy_pass(
     gm: torch.fx.GraphModule,
@@ -579,11 +621,13 @@ def _tpu_selective_and_offload_memory_policy_pass(
 
     Without scan, the save-region values stay on device; with scan,
     ``compile.scan_offload`` can also send them to host. When
-    ``TT_OFFLOAD_GDN_LAYERS`` > 0, GDN layers not kept in HBM (evenly spaced,
-    see ``_select_offload_gdn_nodes``) are additionally offloaded to CPU host
-    RAM via ``ao.offload`` / ``ao.reload``.
+    ``TT_OFFLOAD_GDN_LAYERS`` > 0 (experimental; slower than keeping GDN
+    values in HBM in the measured 35B 64K runs), GDN layers not kept in HBM
+    (evenly spaced, see ``_select_offload_gdn_nodes``) are additionally
+    offloaded to CPU host RAM via ``ao.offload`` / ``ao.reload``.
     """
     if config.compile.use_scan_layers:
+        warn_if_offload_gdn_layers_ignored("compile.use_scan_layers is set")
         # With scan, the saves live in the scan body (tagged by
         # `LayerStack.run`): the outer graph gets the full policy, and the saves
         # named in `compile.scan_offload` (default: the layer input) go to host
@@ -597,13 +641,7 @@ def _tpu_selective_and_offload_memory_policy_pass(
         "tpu_selective_and_offload",
     )
     save_nodes = select_saves(gm, regions, last_n_layers)
-    offload_env = os.environ.get("TT_OFFLOAD_GDN_LAYERS", "0") or "0"
-    try:
-        offload_gdn_layers = int(offload_env)
-    except ValueError as e:
-        raise ValueError(
-            f"TT_OFFLOAD_GDN_LAYERS={offload_env!r} must be an integer"
-        ) from e
+    offload_gdn_layers = offload_gdn_layers_from_env()
     offload_region_nodes = _select_offload_gdn_nodes(
         gm, save_nodes, offload_gdn_layers
     )

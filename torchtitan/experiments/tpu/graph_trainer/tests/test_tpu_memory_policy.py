@@ -953,7 +953,6 @@ class TestRoeRoutingRegion(unittest.TestCase):
         self.assertEqual(sorted({_get_layer_id(n) for n in selected}), [0, 1])
         for node in selected:
             self.assertEqual(node.meta["custom"][REMAT_REGION], MOE_ROE_ROUTING)
-            self.assertNotEqual(node.meta["custom"][REMAT_REGION], MOE_EP_DISPATCH)
 
     def test_inert_unless_listed_in_save_regions(self) -> None:
         torch.manual_seed(0)

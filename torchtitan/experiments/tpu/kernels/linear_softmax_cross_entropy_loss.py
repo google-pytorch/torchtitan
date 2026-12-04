@@ -353,7 +353,7 @@ def _get_loss_op_names(
 
   def fwd_wrapped(x, labels, weights):
     # TT_LCE_FWD_BLOCKS="b,h,v" decouples the forward tiles from the backward
-    # ones; ignored unless it keeps the same batch tile.
+    # ones; it must keep the same batch tile.
     fwd_b, fwd_h, fwd_v = b_block_size, h_block_size, v_block_size
     fwd_env = os.environ.get("TT_LCE_FWD_BLOCKS", "").strip()
     if fwd_env:
@@ -363,8 +363,12 @@ def _get_loss_op_names(
         raise ValueError(
             f"TT_LCE_FWD_BLOCKS={fwd_env!r} must be 'b,h,v' integers"
         ) from e
-      if len(parts) == 3 and parts[0] == b_block_size:
-        fwd_b, fwd_h, fwd_v = parts
+      if len(parts) != 3 or parts[0] != b_block_size:
+        raise ValueError(
+            f"TT_LCE_FWD_BLOCKS={fwd_env!r} must be 'b,h,v' with b =="
+            f" {b_block_size} (the backward batch tile)"
+        )
+      fwd_b, fwd_h, fwd_v = parts
     return compiled_fwd(
         x,
         labels,

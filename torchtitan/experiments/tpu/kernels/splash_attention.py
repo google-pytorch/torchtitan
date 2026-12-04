@@ -651,22 +651,46 @@ def splash_sdpa(
 
 
 def _env_int(name: str, default: int) -> int:
-  """Integer from env ``name``; ``default`` if unset or empty."""
+  """Integer from env ``name``; ``default`` if unset or empty.
+
+  Raises:
+    ValueError: if the variable is set to something that is not an integer.
+  """
   raw = os.environ.get(name, "").strip()
-  return int(raw) if raw else default
+  if not raw:
+    return default
+  try:
+    return int(raw)
+  except ValueError:
+    raise ValueError(f"{name} must be an integer, got {raw!r}") from None
+
+
+def _fit_block(value: int, seq_len: int) -> int:
+  """``value`` capped at ``seq_len``, shrunk until it divides ``seq_len``.
+
+  A value that does not divide ``seq_len`` is replaced by the largest power of
+  two <= it that does, so the result is always a valid block size.
+  """
+  value = max(1, min(value, seq_len))
+  if seq_len % value == 0:
+    return value
+  block = 1 << (value.bit_length() - 1)
+  while seq_len % block:
+    block //= 2
+  return block
 
 
 def _env_block(name: str, default: int, seq_len: int) -> int:
   """Block size from env ``name``, or ``default`` if unset/invalid.
 
   Values that are empty, non-positive or do not divide ``seq_len`` fall back
-  to ``default``; the result is capped at ``seq_len``.
+  to ``default``; non-integer values raise ``ValueError``. The result is capped
+  at ``seq_len`` and always divides it (see ``_fit_block``).
   """
-  raw = os.environ.get(name, "").strip()
-  value = int(raw) if raw.lstrip("-").isdigit() else 0
+  value = _env_int(name, 0)
   if value <= 0 or seq_len % min(value, seq_len) != 0:
     value = default
-  return min(value, seq_len)
+  return _fit_block(value, seq_len)
 
 
 def splash_block_size_for(
@@ -830,6 +854,12 @@ class SplashAttention(nn.Module):
         block = row_block
         unflattened_slots = True
 
+    # Cap on the *_compute blocks; a cap that does not divide a block is
+    # rounded down to a power of two that does (see _fit_block).
+    max_compute_block = _env_int("TT_SPLASH_MAX_COMPUTE_BLOCK", 1024)
+    if max_compute_block <= 0:
+      max_compute_block = 1024
+
     if os.environ.get("TT_SPLASH_USE_TOKAMAX", "0") == "1":
       # pylint: disable-next=g-import-not-at-top
       from torchtitan.experiments.tpu.kernels import tokamax_splash_attention
@@ -840,16 +870,24 @@ class SplashAttention(nn.Module):
       tk_block = min(tk_block or seq_len, seq_len)
       tk_bq = _env_block("TT_SPLASH_BLOCK_Q", tk_block, seq_len)
       tk_bkv = _env_block("TT_SPLASH_BLOCK_KV", tk_block, seq_len)
-      tk_comp = min(
-          tk_bkv, _env_block("TT_SPLASH_MAX_COMPUTE_BLOCK", 1024, tk_bkv)
-      )
+      tk_comp = _fit_block(max_compute_block, tk_bkv)
       tk_bq_dkv = _env_block("TT_SPLASH_BLOCK_Q_DKV", tk_bkv, seq_len)
       tk_bkv_dkv = _env_block("TT_SPLASH_BLOCK_KV_DKV", tk_bkv, seq_len)
-      tk_dkv_comp = min(
-          tk_bkv_dkv,
-          _env_block("TT_SPLASH_DKV_COMPUTE_BLOCK", tk_comp, tk_bkv_dkv),
+      tk_dkv_comp = _env_block(
+          "TT_SPLASH_DKV_COMPUTE_BLOCK", tk_comp, tk_bkv_dkv
       )
       tk_layout = os.environ.get("TT_TOKAMAX_LAYOUT", "HEAD_DIM_MINOR")
+      # Seed the backward settings from the caller's splash kwargs (the recipe's
+      # sa_* values) so they are not silently overridden; the env knobs win
+      # when set. The TT_SPLASH_FUSED_BWD_MAX_GIB long-context guard below
+      # applies to the JAX splash path only, not to this branch.
+      sa = self.sa_kwargs
+      tk_dq = {
+          name: _fit_block(int(sa[name]), seq_len)
+          for name in ("block_q_dq", "block_kv_dq")
+          if sa.get(name) is not None
+      }
+      vmap_env = os.environ.get("TT_SPLASH_VMAP_BWD", "").strip()
       tokamax_splash_attention.TokamaxConfig.update(
           block_q=tk_bq,
           block_kv=tk_bkv,
@@ -857,12 +895,19 @@ class SplashAttention(nn.Module):
           block_q_dkv=tk_bq_dkv,
           block_kv_dkv=tk_bkv_dkv,
           block_kv_dkv_compute=tk_dkv_comp,
+          **tk_dq,
           q_layout=tk_layout,
           k_layout=tk_layout,
           v_layout=tk_layout,
-          use_fused_bwd_kernel=True,
-          use_vmap_bwd=os.environ.get("TT_SPLASH_VMAP_BWD", "0") == "1",
-          num_stacked_q_heads=_env_int("TT_TOKAMAX_STACKED_Q", 4),
+          use_fused_bwd_kernel=bool(sa.get("use_fused_bwd_kernel", True)),
+          use_vmap_bwd=(
+              vmap_env == "1"
+              if vmap_env
+              else bool(sa.get("use_vmap_bwd", False))
+          ),
+          num_stacked_q_heads=_env_int(
+              "TT_TOKAMAX_STACKED_Q", sa.get("num_stacked_q_heads") or 4
+          ),
           use_batch_loop_fwd=os.environ.get("TT_TOKAMAX_BATCH_LOOP_FWD", "0")
           == "1",
           use_transposed_bwd=os.environ.get("TT_TOKAMAX_TBWD", "0") == "1",
@@ -904,10 +949,9 @@ class SplashAttention(nn.Module):
 
     extra_sa_kwargs = dict(self.sa_kwargs)
     if block:
-      max_compute_block = _env_int("TT_SPLASH_MAX_COMPUTE_BLOCK", 1024)
       for name in _SPLASH_BLOCK_KWARGS:
         if name.endswith("_compute"):
-          extra_sa_kwargs[name] = min(block, max_compute_block)
+          extra_sa_kwargs[name] = _fit_block(max_compute_block, block)
         else:
           extra_sa_kwargs[name] = block
     override_bq = _env_int("TT_SPLASH_BLOCK_Q", 0)
@@ -916,9 +960,8 @@ class SplashAttention(nn.Module):
     override_bkv_dkv = _env_int("TT_SPLASH_BLOCK_KV_DKV", 0)
     if override_bkv_dkv > 0 and seq_len % override_bkv_dkv == 0:
       extra_sa_kwargs["block_kv_dkv"] = override_bkv_dkv
-      max_compute_block = _env_int("TT_SPLASH_MAX_COMPUTE_BLOCK", 1024)
-      extra_sa_kwargs["block_kv_dkv_compute"] = min(
-          override_bkv_dkv, max_compute_block
+      extra_sa_kwargs["block_kv_dkv_compute"] = _fit_block(
+          max_compute_block, override_bkv_dkv
       )
     if os.environ.get("TT_SPLASH_VMAP_BWD", "0") == "1":
       extra_sa_kwargs["use_vmap_bwd"] = True
@@ -935,6 +978,15 @@ class SplashAttention(nn.Module):
     ):
       eff_window = max_doc_len
 
+    # Long-context guard (JAX splash path only): the fused backward keeps a
+    # partial-dQ buffer of about (seq_len / block_kv_dkv) * heads * seq_len *
+    # head_dim bf16 values. When that would exceed TT_SPLASH_FUSED_BWD_MAX_GIB,
+    # default to the unfused dQ kernel. It only takes effect when the caller
+    # did not supply use_fused_bwd_kernel (setdefault), i.e. SplashAttention
+    # built without an sa_config; trainer recipes always forward
+    # sa_use_fused_bwd_kernel via extract_splash_kwargs, so it is a no-op there.
+    # The estimate assumes q_len == kv_len, so it underestimates under
+    # all-gather CP, where kv_len is cp times q_len.
     b_kv_dkv = min(int(extra_sa_kwargs.get("block_kv_dkv", 512)), seq_len)
     b_sz, n_h, _, h_dim = q_trans.shape
     eff_b = b_sz if extra_sa_kwargs.get("use_vmap_bwd", False) else 1

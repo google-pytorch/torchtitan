@@ -94,16 +94,11 @@ qwen3_configs = {
 }
 
 
+# The TPU lane used to special-case 8B here to build separate Q/K/V projections;
+# it now takes upstream's fused QKV (packed by TpuPackedQKVConverter in the
+# recipes), so this only swaps the model config for `TpuQwen3Config`.
 def model_registry(flavor: str, **kwargs):
-  """Upstream's Qwen3 ``model_registry``, model config as ``TpuQwen3Config``.
-
-  Takes upstream's arguments (``seq_len``, ``attn_backend``,
-  ``moe_comm_backend``, ``converters``). ``TpuQwen3Config`` builds the same
-  upstream model and applies TPU expert parallelism in ``update_from_config``.
-  The TPU lane used to special-case 8B here to build separate Q/K/V
-  projections; it now takes upstream's fused QKV (packed by
-  TpuPackedQKVConverter in the recipes).
-  """
+  """Upstream's Qwen3 ``model_registry``, with a ``TpuQwen3Config`` (TPU EP)."""
   spec = qwen3_models.model_registry(flavor, **kwargs)
   spec.model = TpuQwen3Config.from_qwen3(spec.model)
   return spec

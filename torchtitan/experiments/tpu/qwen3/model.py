@@ -20,15 +20,11 @@ from torchtitan.models.qwen3.model import Qwen3Model
 
 @dataclass(kw_only=True, slots=True)
 class TpuQwen3Config(Qwen3Model.Config):
-    """Qwen3 config that builds the upstream model and applies TPU EP.
+    """Qwen3 config that applies TPU expert parallelism, like Qwen3.5's.
 
-    ``update_from_config`` runs upstream's, then ``use_expert_parallel`` with
-    ``parallelism.expert_parallel_degree`` and the ``tpu_config.ep_*`` fields,
-    as ``TpuQwen35Model.Config`` does for Qwen3.5. That is a no-op at EP = 1
-    and on dense models (no MoE layers). It adds no fields and keeps
-    ``Qwen3Model`` as the built module, so state dicts, ``ModelSpec`` names and
-    FLOPs are unchanged. The TPU Qwen3 ``model_registry`` returns this class,
-    and ``MaxTextQwen3Config`` derives from it.
+    `update_from_config` runs upstream's, then
+    `use_expert_parallel_from_config` (a no-op at EP = 1 or without MoE). It
+    adds no fields and still builds upstream `Qwen3Model`.
     """
 
     @classmethod

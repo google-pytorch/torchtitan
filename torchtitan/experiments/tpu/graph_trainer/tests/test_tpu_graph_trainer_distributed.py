@@ -154,13 +154,7 @@ class _RecordEpDropStats:
 
 
 class _RecordMoeRouting:
-  """Runs the trainer, saving rank 0's loss and MoE routing metrics per step.
-
-  Wraps ``MetricsProcessor.log`` like ``_RecordLosses``, and keeps the global
-  normalized auxiliary loss and the per-layer, per-expert routed-token counts
-  that ``--metrics.enable_moe_routing`` logs. A module-level class for the
-  same pickling reason as ``_RecordLosses``.
-  """
+  """Like `_RecordLosses`, also saving the global aux loss and route counts."""
 
   def __init__(self, output_path: str):
     self.output_path = output_path
@@ -938,11 +932,9 @@ class TpuGraphTrainerDistributedTest(
         enable_compile=True,
     )
 
-  # One EP=2 arm per test method, as for Qwen3.5 above: each arm compiles its
-  # own programs. `graph_trainer_qwen3_moe_debugmodel` already splits by layer
-  # with an eager gradient norm, so `--parallelism.expert_parallel_degree`
-  # alone turns on TPU EP: the path this flag takes through
-  # `TpuGraphTrainerQwen3Config.update_from_config` is what is under test.
+  # One EP=2 arm per test method (each compiles its own programs). The debug
+  # recipe already splits by layer with an eager grad norm, so
+  # `--parallelism.expert_parallel_degree` alone turns on TPU EP.
   @parameterized.named_parameters(
       # `auto` at EP=2 <= top_k=2: Ring-of-Experts.
       dict(testcase_name="roe", ep2_args=[]),
@@ -994,18 +986,12 @@ class TpuGraphTrainerDistributedTest(
       )
 
   def test_qwen3_moe_graph_trainer_ep2_routing_metrics_match_ep1(self):
-    """The global aux loss and routing metrics under EP=2 match EP=1.
+    """Routing metrics and the global aux loss under EP=2 match EP=1.
 
-    The router runs on each rank's own tokens before dispatch, and the aux
-    loss and routing counts reduce over the batch mesh, which EP does not
-    change. So the first MoE layer, whose input is the same embedding at both
-    EP degrees, must report exactly the same per-expert token counts at step
-    1. Deeper layers route BF16 expert outputs that the EP=1 and EP=2 programs
-    round differently, and the freshly initialized router's logits are close
-    to uniform, so some routes move (measured on v6e-8: up to 4.3% of a
-    layer's routes, with losses within 1.2e-4 relative). Every layer must
-    still count every rank's tokens times top_k, and the normalized global aux
-    loss must agree to 1%.
+    The first MoE layer sees identical inputs, so its route counts must match
+    exactly. Deeper layers can move a few percent of routes (BF16 expert
+    outputs round differently; the fresh router is near-uniform), so they
+    only check the totals; the aux loss must agree to 1%.
     """
     tempdir = self.create_tempdir().full_path
     records = {}

@@ -6,25 +6,12 @@
 
 """TPU EP transports vs a reference transport for Qwen3 MoE (regular trainer).
 
-Trains ``qwen3_moe_testmodel`` (8 experts, top-2, 3 layers) for 3 steps with
-SimpleFSDP over all local devices at ``--parallelism.expert_parallel_degree``
-> 1, once on a reference transport and once on the TPU transport the flags
-select, and compares the losses of every step. The EP flags reach the model
-through ``TpuQwen3Config.update_from_config``, which applies
-``use_expert_parallel``.
-
-- On CPU (gloo; pass ``--num_devices``), the reference is upstream's
-  all-to-all, what this path ran before the Qwen3 configs applied TPU EP.
-  Ring-of-Experts cannot run off TPU, so the TPU arms run the ragged
-  all-to-all's eager reference.
-- On TPU, upstream's all-to-all cannot run eagerly (TPU all-to-all needs
-  symmetric buffers), so the reference is the ragged all-to-all, and ``auto``
-  picks Ring-of-Experts at EP = 2 (EP <= top_k).
-
-Both arms run at the same EP degree because this path does not match EP = 1
-exactly even on upstream's all-to-all (on CPU at EP = 2: 7.6359 vs 7.6292 at
-step 1), and the single-device parameter replay of the Qwen3.5 EP parity tests
-receives only ``num_experts / ep`` experts per routed-expert parameter here.
+Trains `qwen3_moe_testmodel` for 3 steps at the same EP degree twice, on a
+reference transport and on the transport the EP flags select, and compares
+every step's loss. The reference is upstream's all-to-all on CPU (gloo; pass
+`--num_devices`) and the ragged all-to-all on TPU, where upstream's can't run
+eagerly. Same EP degree on both arms because this path doesn't match EP = 1
+exactly even with upstream's all-to-all.
 """
 
 import json

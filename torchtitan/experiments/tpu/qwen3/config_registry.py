@@ -249,8 +249,7 @@ def graph_trainer_qwen3_debugmodel() -> TpuGraphTrainer.Config:
 def qwen3_moe_testmodel() -> TPUTrainerConfig:
   """Qwen3 MoE test model configuration for TPU."""
   cfg = qwen3_debugmodel()
-  # `TpuQwen3Config` applies TPU expert parallelism from the EP flags. A deep
-  # copy, so recipes that convert this config in place leave the shared
+  # TPU EP from the EP flags; a copy, so in-place conversions leave the shared
   # `qwen3_configs` entry alone.
   config = TpuQwen3Config.from_qwen3(
       copy.deepcopy(tpu_qwen3.qwen3_configs["testmodel_moe"])
@@ -329,21 +328,13 @@ def graph_trainer_qwen3_moe_testmodel() -> TpuGraphTrainer.Config:
 
 
 def graph_trainer_qwen3_moe_debugmodel() -> TpuGraphTrainer.Config:
-  """`qwen3_moe_testmodel` on TpuGraphTrainer, split one layer per executable.
+  """`qwen3_moe_testmodel` on TpuGraphTrainer: the EP = 1 base for EP tests.
 
-  The 3-layer, 8-expert, top-2 test MoE (dim 128) with the TPU token
-  dispatcher, grouped experts and routed experts the Qwen3-30B/235B recipes
-  use, and Qwen's global batch-wise auxiliary loss, so
-  `--metrics.enable_moe_routing` works. SimpleFSDP ZeRO-3, graph split with
-  one layer per forward and backward executable and
-  `backward_partition_mode="by_layer"`, `tpu_selective` rematerialization
-  saving the MoE routing, and the Qwen3 MoE recipes' expert kernels: Pallas
-  paired grouped matmuls on kernel-native weights.
-
-  The EP = 1 base for the Qwen3 EP tests: `--parallelism.expert_parallel_degree`
-  turns on TPU expert parallelism from the command line. `auto` then picks
-  Ring-of-Experts at EP = 2 (EP <= top_k, on TPU) and the ragged all-to-all at
-  EP = 4. Runs on TPU (the Pallas kernels).
+  3 layers, 8 experts, top-2, with the Qwen3 MoE recipes' TPU dispatcher and
+  Pallas expert kernels, the global batch-wise aux loss (for routing
+  metrics), ZeRO-3, and a one-layer-per-executable `by_layer` split.
+  `--parallelism.expert_parallel_degree=2` gives Ring-of-Experts, `=4` the
+  ragged all-to-all. TPU only (Pallas).
   """
   cfg = qwen3_moe_testmodel()
   assert cfg.model_spec is not None
@@ -368,9 +359,8 @@ def graph_trainer_qwen3_moe_debugmodel() -> TpuGraphTrainer.Config:
   _use_global_batch_aux_loss(cfg)
   cfg.parallelism.use_simple_fsdp = True
   cfg.parallelism.fsdp_reshard_after_forward = "always"
-  # `testmodel_moe` is a TPU-only flavor. The GraphTrainer registry supplies
-  # only the model class and the parallelize/pipelining functions; the model
-  # config values come from `cfg`.
+  # `testmodel_moe` is TPU-only; the registry only supplies the GraphTrainer
+  # model class and functions, the values come from `cfg`.
   graph_cfg = TpuGraphTrainer.Config.from_tpu_trainer_config(
       cfg, lambda _: graph_trainer_model_registry("testmodel")
   )
@@ -884,10 +874,8 @@ def qwen3_moe_30b() -> TpuGraphTrainer.Config:
       data_parallel_shard_degree=-1,
       expert_parallel_degree=128,
   )
-  # Keep upstream's all-to-all, which this recipe ran before the Qwen3 model
-  # configs applied TPU expert parallelism: an unset transport would now
-  # become "auto", the ragged all-to-all at EP = 128. Pass
-  # `--tpu_config.ep_transport=auto` to try the TPU transports.
+  # Keep upstream's all-to-all, as before TPU EP; unset would now mean `auto`
+  # (ragged at EP = 128). `--tpu_config.ep_transport=auto` opts in.
   cfg.tpu_config = TPUConfig(ep_transport="all_to_all")
   # Disable Shardy HLO sharding v3 (enabled by default in XLA cl/979222288 /
   # libtpu 0.0.48; see cl/979992733), which segfaults in
@@ -1060,33 +1048,23 @@ def qwen3_moe_30b_fsdp_only_maxtext_benchmark() -> TpuGraphTrainer.Config:
 
 
 def qwen3_moe_30b_ep_benchmark() -> TpuGraphTrainer.Config:
-  """Qwen3-30B-A3B benchmark with expert parallelism (EP = 4), no scan.
+  """Qwen3-30B-A3B at EP = 4 on the graph splitter (no scan).
 
-  `qwen3_moe_30b_fsdp_only_full_ac_benchmark` moved onto the graph splitter
-  (ZeRO-3, one layer per forward and backward executable, `by_layer`), as the
-  Qwen3.5-35B EP recipe runs, with EP = 4 (`enable_expert_parallel`,
-  `tune_expert_parallel`):
-  Ring-of-Experts (EP <= top_k = 8) in 4 token chunks per MoE layer, dropless,
-  real router. Runs on tpu7x-2x2x2 (8 chips, 16 ranks: 4-way expert FSDP x
-  4-way EP) and larger slices; one microbatch of 6 sequences of 2048 per rank
-  per step on any slice. No scan (refused with EP).
-
-  `--parallelism.expert_parallel_degree=1` runs the same split without EP;
-  `--parallelism.expert_parallel_degree=16 --tpu_config.ep_token_chunks=16`
-  switches to the ragged all-to-all (EP > top_k).
+  `qwen3_moe_30b_fsdp_only_full_ac_benchmark` on a ZeRO-3, one-layer `by_layer`
+  split, with Ring-of-Experts in 4 chunks (dropless). tpu7x-2x2x2 (16 ranks)
+  and up, one microbatch per step. `--parallelism.expert_parallel_degree=1`
+  runs the same split without EP; `=16` with `--tpu_config.ep_token_chunks=16`
+  uses the ragged all-to-all.
   """
   cfg = qwen3_moe_30b_fsdp_only_full_ac_benchmark()
   cfg.training.num_tokens_per_train_step = -1
   cfg.parallelism.fsdp_reshard_after_forward = "always"
-  # The executable boundaries order the layers' lifetimes, as in the 235B
-  # split recipes, so no remat or FSDP barriers.
+  # Executable boundaries order layer lifetimes, so no remat or FSDP barriers.
   cfg.compile.enable_remat_barriers = False
   cfg.compile.fsdp_barrier_policy = "none"
   cfg.compile.graph_split.enabled = True
   cfg.compile.graph_split.forward_isolate_prefix = True
-  # The Qwen3.5-35B split recipe's TPU7x flags: throughput P-state, and
-  # SparseCore offload with layer-level latency hiding for the FSDP
-  # collectives.
+  # The Qwen3.5-35B split recipe's TPU7x flags.
   cfg.libtpu_init_flags = tpu_flags.merge_flags(
       cfg.libtpu_init_flags,
       tpu_flags.TPU7X_THROUGHPUT_P_STATE,
@@ -1330,18 +1308,13 @@ def qwen3_moe_235b_fsdp_smoke() -> TpuGraphTrainer.Config:
 
 
 def qwen3_moe_235b_split_ep() -> TpuGraphTrainer.Config:
-  """Qwen3-235B-A22B on the graph splitter with expert parallelism (EP = 8).
+  """Qwen3-235B-A22B at EP = 8 on the graph splitter (no scan).
 
-  `qwen3_moe_235b_fsdp_activation_offload_4x4x4` (tpu7x-4x4x4, 128 ranks:
-  16-way expert FSDP x 8-way EP; FP32 reductions, activation offload, local
-  batch 16 of 4096) with EP = 8 (`tune_expert_parallel`): Ring-of-Experts
-  (EP <= top_k = 8) in 8 token chunks per MoE layer, dropless, real router.
-  `by_layer` replaces that recipe's `fsdp_pipeline` (with
-  `pipeline_kinds=("rs",)`, measured faster without EP); measure
-  `fsdp_pipeline` under EP before switching back. No scan (refused with EP).
-
+  `qwen3_moe_235b_fsdp_activation_offload_4x4x4` (tpu7x-4x4x4, 128 ranks) with
+  Ring-of-Experts in 8 chunks (dropless), and `by_layer` instead of its
+  `fsdp_pipeline` (measure that under EP before switching back).
   `--parallelism.expert_parallel_degree=16 --tpu_config.ep_token_chunks=16`
-  switches to the ragged all-to-all (EP > top_k).
+  uses the ragged all-to-all.
   """
   cfg = qwen3_moe_235b_fsdp_activation_offload_4x4x4()
   expert_parallel.enable_expert_parallel(cfg, ep_degree=8)

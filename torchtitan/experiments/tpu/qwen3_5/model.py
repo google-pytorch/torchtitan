@@ -214,9 +214,11 @@ class TpuQwen35Model(Qwen35Model):
       cp_full_segment_ids: Under context parallelism, the whole sequence's
         segment_ids in the CP attention's layout (computed once by
         ``cp_shard``). Used by the full-attention layers.
-      token_mask: Optional ``[T]`` bool mask of real (non-padding) tokens of
-        this rank. MoE layers route padding to no expert, so the grouped
-        matmuls skip the padded tail, and zero the padded rows.
+      token_mask: Optional bool mask of real (non-padding) tokens of this
+        rank, ``[T]`` or ``[B, L]`` (flattened). MoE layers route padding to no
+        expert, so the grouped matmuls skip the padded tail, and zero the
+        padded rows. EP=1 only. Under CP the caller passes this rank's shard
+        in the same (head-tail) token order as ``tokens``.
       **kwargs: Upstream's multimodal arguments.
 
     Returns:

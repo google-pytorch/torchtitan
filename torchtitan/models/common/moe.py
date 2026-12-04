@@ -84,7 +84,8 @@ def _sequence_wise_load_balance_loss(
         cp_mesh=cp_mesh,
         tp_mesh=tp_mesh,
     )
-    num_tokens_B = counts_BE.sum(dim=1) / top_k
+    # clamp_min: a fully padded sequence (token_mask) has no routed tokens.
+    num_tokens_B = (counts_BE.sum(dim=1) / top_k).clamp_min(1)
 
     p_BE = prob_sums_BE / num_tokens_B.unsqueeze(1)
     f_BE = counts_BE * (num_experts / (top_k * num_tokens_B.unsqueeze(1)))
@@ -123,7 +124,7 @@ def _batch_wise_load_balance_loss(
         cp_mesh=cp_mesh,
         tp_mesh=tp_mesh,
     )
-    global_tokens = global_num_tokens_per_expert.sum() / top_k
+    global_tokens = (global_num_tokens_per_expert.sum() / top_k).clamp_min(1)
 
     # DP contributes through summed gradients and scaled_coeff, so p_i uses the
     # non-DP token count for this local batch contribution.
@@ -703,6 +704,8 @@ class TokenChoiceTopKRouter(Module):
             routing_map_TE: One-hot boolean routing map ``(T, E)``, or None
                 with ``token_count_impl="histc"`` (count ``topk_expert_ids_TK``).
         """
+        # Popped first so it never reaches `_select_experts` overrides.
+        token_mask_T: torch.Tensor | None = router_kwargs.pop("token_mask", None)
         scores_TE = self.gate(x_TD)
 
         # By default, sigmoid or softmax is performed in float32 to avoid loss explosion.
@@ -750,7 +753,6 @@ class TokenChoiceTopKRouter(Module):
             else:
                 topk_scores_TK = scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
 
-        token_mask_T: torch.Tensor | None = router_kwargs.pop("token_mask", None)
         if self.route_norm:
             denominator = topk_scores_TK.sum(dim=-1, keepdim=True) + 1e-20
             topk_scores_TK = topk_scores_TK / denominator
@@ -769,8 +771,11 @@ class TokenChoiceTopKRouter(Module):
             if self.build_routing_map
             else None
         )
+        aux_scores_TE = scores_TE
         if token_mask_T is not None:
             mask_T1 = token_mask_T.reshape(-1, 1).bool()
+            # Padded tokens contribute to neither f_i nor p_i of the aux loss.
+            aux_scores_TE = torch.where(mask_T1, scores_TE, 0.0)
             if routing_map_TE is not None:
                 routing_map_TE = routing_map_TE & mask_T1
             topk_scores_TK = torch.where(mask_T1, topk_scores_TK, 0.0)
@@ -797,7 +802,7 @@ class TokenChoiceTopKRouter(Module):
                 else {}
             )
             topk_scores_TK = self.aux_loss(
-                scores_TE,
+                aux_scores_TE,
                 routing_map_TE,
                 carrier=topk_scores_TK,
                 **aux_kwargs,
@@ -1068,6 +1073,18 @@ class MoE(Module):
         token count.
         """
         token_mask = router_kwargs.get("token_mask")
+        if token_mask is not None and (
+            getattr(
+                getattr(self.routed_experts, "token_dispatcher", None),
+                "ep_mesh",
+                None,
+            )
+            is not None
+        ):
+            raise NotImplementedError(
+                "MoE token_mask (padding skip) requires EP=1: the padding "
+                "sentinel expert id is not supported by the EP transports"
+            )
         mask_T1 = token_mask.reshape(-1, 1).bool() if token_mask is not None else None
         x_in_TD = (
             _MaskPaddedTokens.apply(x_TD, mask_T1) if mask_T1 is not None else x_TD

@@ -2693,6 +2693,12 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertEqual(float(moe.tokens_per_expert_E.sum().item()), 8.0)
     out.sum().backward()
     self.assertEqual(float(x.grad[4:].abs().max().item()), 0.0)
+    # Padding must not perturb the real tokens (upstream LocalTokenDispatcher
+    # on CPU; the TPU dispatcher and _ScaleRouteWeights are not exercised).
+    moe.tokens_per_expert_E.zero_()
+    ref = moe(x.detach()[:4])
+    torch.testing.assert_close(out[:4].detach(), ref.detach())
+    self.assertEqual(float(moe.tokens_per_expert_E.sum().item()), 8.0)
 
 
 if __name__ == "__main__":

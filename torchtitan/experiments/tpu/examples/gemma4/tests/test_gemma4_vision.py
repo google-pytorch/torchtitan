@@ -292,7 +292,7 @@ class TestGemma4VisionHFParity(absltest.TestCase):
     # HF drops the padding rows; TorchTitan keeps them and returns the mask.
     self.assertEqual(int(valid.sum()), hf_soft_tokens.shape[0])
     torch.testing.assert_close(
-        soft_tokens[valid], hf_soft_tokens, atol=1e-4, rtol=1e-4
+        soft_tokens[valid], hf_soft_tokens, atol=1e-5, rtol=1e-5
     )
 
     hf_soft_tokens.square().sum().backward()

@@ -7,7 +7,6 @@
 """Tests for the TPU selective memory policies on traced toy graphs."""
 
 import operator
-import os
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -525,6 +524,7 @@ def _selective_config(
             save_regions=save_regions,
             save_last_n_layers=last_n_layers or {},
             use_scan_layers=False,
+            offload_gdn_layers=0,
         ),
         parallelism=_parallelism("always"),
     )
@@ -947,39 +947,31 @@ class TestSplashAttentionRegion(unittest.TestCase):
             policy_lib._select_offload_gdn_nodes(gm, set(), 0), set()
         )
 
-    def test_offload_gdn_layers_env(self) -> None:
+    def test_offload_gdn_layers_reaches_the_policy(self) -> None:
         from torchtitan.experiments.tpu.graph_trainer import (
             tpu_memory_policy as policy_lib,
         )
 
-        for value, expected in (
-            (None, 0),
-            ("", 0),
-            ("0", 0),
-            ("6", 6),
+        torch.manual_seed(0)
+        traced, _ = _trace_toy(_MoEToy(_splash_cores()))
+        remove_parameter_gradient_markers_pass(traced.gm, traced.example_inputs)
+        config = _selective_config((), {"attention.inner_attention": 2})
+        config.compile.cpu_offload_budget_gb = 100.0
+        config.compile.full_recompute_save_ops = ""
+        config.compile.offload_gdn_layers = 3
+        with (
+            mock.patch.object(cpu_offload, "_MIN_OFFLOAD_BYTES", 0),
+            mock.patch.object(
+                policy_lib,
+                "_select_offload_gdn_nodes",
+                wraps=policy_lib._select_offload_gdn_nodes,
+            ) as select_spy,
         ):
-            env = {} if value is None else {"TT_OFFLOAD_GDN_LAYERS": value}
-            with mock.patch.dict("os.environ", env):
-                if value is None:
-                    os.environ.pop("TT_OFFLOAD_GDN_LAYERS", None)
-                self.assertEqual(
-                    policy_lib.offload_gdn_layers_from_env(), expected
-                )
-        for value, message in (("x", "must be an integer"), ("-1", ">= 0")):
-            env = {"TT_OFFLOAD_GDN_LAYERS": value}
-            with mock.patch.dict("os.environ", env):
-                with self.assertRaisesRegex(ValueError, message):
-                    policy_lib.offload_gdn_layers_from_env()
-
-        with mock.patch.dict("os.environ", {"TT_OFFLOAD_GDN_LAYERS": "4"}):
-            with self.assertLogs(level="WARNING") as logs:
-                policy_lib.warn_if_offload_gdn_layers_ignored(
-                    "compile.use_scan_layers is set"
-                )
-        self.assertIn("TT_OFFLOAD_GDN_LAYERS=4 is ignored", logs.output[0])
-        with mock.patch.dict("os.environ", {"TT_OFFLOAD_GDN_LAYERS": "0"}):
-            with self.assertNoLogs(level="WARNING"):
-                policy_lib.warn_if_offload_gdn_layers_ignored("unused")
+            MEMORY_POLICY_REGISTRY["tpu_selective_and_offload"](
+                traced.gm, config=config
+            )
+        select_spy.assert_called_once()
+        self.assertEqual(select_spy.call_args.args[2], 3)
 
 
 if __name__ == "__main__":

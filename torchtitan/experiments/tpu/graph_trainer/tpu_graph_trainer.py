@@ -633,7 +633,7 @@ class TpuGraphTrainer(GraphTrainer):
         # Each microbatch loss is divided by the whole step's token count, so
         # the sum is the full-batch mean.
         uniq_params, uniq_grads = _unique_param_grads(params, outputs.grads)
-        if os.environ.get("TT_FOREACH_GRAD_ACCUM", "0") == "1":
+        if self.config.compile.foreach_grad_accum:
             _accumulate_param_grads_foreach_(
                 uniq_params, uniq_grads, accumulate_param_grads_
             )

@@ -39,6 +39,7 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INNER_ATTENTION,
     FEED_FORWARD_W2,
     MOE_EP_DISPATCH,
+    MOE_ROE_ROUTING,
     MOE_ROUTING,
     REMAT_REGION,
 )
@@ -301,6 +302,18 @@ def select_ep_dispatch(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
 EP_DISPATCH_REGION = SaveRegion(name=MOE_EP_DISPATCH, select=select_ep_dispatch)
 
 
+def select_roe_routing(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
+    """Return the Ring-of-Experts routing-table nodes marked in dispatch."""
+    return [
+        node
+        for node in _forward_call_nodes(gm)
+        if _in_remat_region(node, MOE_ROE_ROUTING)
+    ]
+
+
+ROE_ROUTING_REGION = SaveRegion(name=MOE_ROE_ROUTING, select=select_roe_routing)
+
+
 def select_gated_delta(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
     """Return Tokamax KDA/GDN forward+residual nodes to skip backward replay."""
     nodes = []
@@ -324,6 +337,7 @@ SAVE_REGIONS: dict[str, SaveRegion] = {
         SPLASH_ATTENTION_REGION,
         FFN_W2_REGION,
         EP_DISPATCH_REGION,
+        ROE_ROUTING_REGION,
         GATED_DELTA_REGION,
     )
 }

@@ -117,7 +117,25 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
       *,
       full_positions: torch.Tensor | None = None,
       full_segment_ids: torch.Tensor | None = None,
-  ) -> torch.Tensor:
+      stage: str = "all",
+      stage_payload: Any = None,
+  ) -> Any:
+    if stage == "moe_dispatch":
+      normed_TD, topk_scores_TK, topk_expert_ids_TK, num_local_E = stage_payload
+      return self.moe.routed_experts.ep_dispatch_stage(
+          normed_TD, topk_scores_TK, topk_expert_ids_TK, num_local_E
+      )
+    if stage == "moe_gmm":
+      routed_input_RD, num_tokens_per_expert_e, metadata = stage_payload
+      return self.moe.routed_experts.ep_experts_stage(
+          routed_input_RD, num_tokens_per_expert_e, metadata
+      )
+    if stage == "moe_combine":
+      routed_output_RD, metadata, normed_TD, base_TD = stage_payload
+      return base_TD + self.moe.routed_experts.ep_combine_stage(
+          routed_output_RD, metadata, normed_TD
+      )
+
     layer_mask = (
         attention_masks[self.attn_mask_key]
         if attention_masks is not None
@@ -138,11 +156,41 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
     )
     x_TD = x_TD + h_TD
 
-    h_TD = self.ffn_norm(x_TD)
+    normed_TD = self.ffn_norm(x_TD)
+    if stage == "attn_route":
+      if not self.moe_enabled:
+        return (x_TD + self.feed_forward(normed_TD), normed_TD, None, None, None)
+      shared_out_TD = (
+          self.moe.shared_experts(normed_TD)
+          if self.moe.shared_experts is not None
+          else None
+      )
+      base_TD = x_TD + shared_out_TD if shared_out_TD is not None else x_TD
+      topk_scores_TK, topk_expert_ids_TK, routing_map_TE = self.moe.router(
+          normed_TD, self.moe.expert_bias_E
+      )
+      if routing_map_TE is not None:
+        num_local_E = routing_map_TE.sum(dim=0)
+      else:
+        from torchtitan.models.common.moe import _tokens_per_expert
+        num_local_E = _tokens_per_expert(
+            topk_expert_ids_TK, self.moe.tokens_per_expert_E.numel()
+        )
+      if self.moe.training:
+        with torch.no_grad():
+          self.moe.tokens_per_expert_E.add_(num_local_E)
+      return (
+          base_TD,
+          normed_TD,
+          topk_scores_TK,
+          topk_expert_ids_TK,
+          num_local_E,
+      )
+
     if self.moe_enabled:
-      x_TD = x_TD + self.moe(h_TD)
+      x_TD = x_TD + self.moe(normed_TD)
     else:
-      x_TD = x_TD + self.feed_forward(h_TD)
+      x_TD = x_TD + self.feed_forward(normed_TD)
     return x_TD
 
 

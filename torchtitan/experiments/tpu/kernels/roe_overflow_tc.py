@@ -18,12 +18,12 @@ recipe's grouped-matmul overflow loop (``chunk_num_tokens`` /
   ``W2((act(x W1) * (x W3)) * w)`` rows into it.
 - Backward (``tt_moe::roe_overflow_bwd``): recomputes each window, takes the
   VJP of the window with respect to its rows, routing weights, and the expert
-  weights, and scatter-adds the row and weight gradients (accumulating weight
-  gradients in FP32). It saves nothing per window.
+  weights, and scatter-adds the row, score and weight gradients (accumulated
+  across windows in FP32). It saves nothing per window.
 
 On TPU the expert matmuls are the Pallas megablox grouped matmuls (``gmm``
-with its ``tgmm`` custom VJP), which visit only the tiles of the window's
-groups. torch_tpu cannot lower XLA ``ragged_dot`` (``mhlo.ragged_dot`` is
+with its ``tgmm`` custom VJP) on BF16 operands, like chunk 0's, which visit
+only the tiles of the window's groups. torch_tpu cannot lower XLA ``ragged_dot`` (``mhlo.ragged_dot`` is
 illegal there); the ``ragged_dot`` path is the CPU/reference fallback. Rows
 past ``sum(group_sizes)`` are masked with ``where`` after every matmul, so
 whatever a kernel leaves there never reaches the outputs or gradients.
@@ -97,14 +97,20 @@ def _tiling(m: int, k: int, n: int, tiles: tuple[int, int, int]):
 
 
 def _grouped_mm(lhs, rhs, gs, *, use_pallas, interpret, tiles):
-  """Grouped ``lhs @ rhs[group]`` in f32; rows past ``sum(gs)`` undefined."""
+  """Grouped ``lhs @ rhs[group]`` in f32; rows past ``sum(gs)`` undefined.
+
+  The Pallas path runs on BF16 operands, as chunk 0's grouped matmuls do
+  (``TpuGroupedExperts`` casts its inputs and weights with ``.bfloat16()``),
+  whatever the dtype of the expert weights. The cast's VJP returns the weight
+  gradients in the weights' dtype.
+  """
   if not use_pallas:
     return lax.ragged_dot(lhs, rhs, gs, preferred_element_type=_F32)
   m, k = lhs.shape
   n = rhs.shape[2]
   return megablox_ops.gmm(
-      lhs,
-      rhs,
+      lhs.astype(jnp.bfloat16),
+      rhs.astype(jnp.bfloat16),
       gs,
       _F32,
       _tiling(m, k, n, tiles),
@@ -273,7 +279,7 @@ def overflow_bwd_impl(
         w2,
     )
     d_rows, d_w_rows, d1, d3, d2 = vjp(gy)
-    d_rows = jnp.where(valid[:, None], d_rows, 0.0).astype(dx.dtype)
+    d_rows = jnp.where(valid[:, None], d_rows, 0.0).astype(_F32)
     dst = jnp.where(valid, tok, num_rows)
     dx = dx.at[dst].add(d_rows.reshape((cap,) + dx.shape[1:]), mode="drop")
     ds = ds.at[jnp.where(valid, slots, m)].add(
@@ -287,8 +293,10 @@ def overflow_bwd_impl(
         dw2 + d2.astype(_F32),
     )
 
+  # Row, score and weight gradients accumulate across windows in FP32 and
+  # are cast once at the end.
   init = (
-      jnp.zeros_like(x_all),
+      jnp.zeros(x_all.shape, _F32),
       jnp.zeros((m,), _F32),
       jnp.zeros(w1.shape, _F32),
       jnp.zeros(w3.shape, _F32),
@@ -298,7 +306,7 @@ def overflow_bwd_impl(
       body, init, count, cap=cap, fori=fori, max_windows=max_windows
   )
   return (
-      dx,
+      dx.astype(x_all.dtype),
       ds.astype(scores_flat_M.dtype),
       dw1.astype(w1.dtype),
       dw3.astype(w3.dtype),

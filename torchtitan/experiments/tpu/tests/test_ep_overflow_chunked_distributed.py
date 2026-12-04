@@ -222,6 +222,15 @@ def _random_overflow_case(seed, *, g=12, top_k=3, e=4, dim=8, hidden=6, cap=5):
   )
 
 
+def _assert_close_rel(np, got, want, tol):
+  """``|got - want| <= tol * |want|`` in the L2 norm (BF16-level checks)."""
+  got = np.asarray(got, dtype=np.float32)
+  want = np.asarray(want, dtype=np.float32)
+  err = np.linalg.norm(got - want)
+  scale = max(np.linalg.norm(want), 1e-6)
+  assert err <= tol * scale, f"relative error {err / scale:.3g} > {tol}"
+
+
 _SCHEMA_LIB = None
 
 
@@ -533,16 +542,86 @@ class OverflowTailTest(_HighestJaxMatmulPrecision):
           tc.overflow_fwd_impl(j(partial), *args, **kw),
           tc.overflow_bwd_impl(j(grad_out), *args, **kw),
       )
-    ref_out, ref_grads = outs[(False, False, (0, 0, 0))]
+    # The Pallas path runs its matmuls on BF16 operands (as chunk 0 does), so
+    # it matches the FP32 ragged_dot reference to BF16 accuracy, and the two
+    # Pallas loop variants match each other tightly.
     for key, (out, grads) in outs.items():
-      np.testing.assert_allclose(
-          np.asarray(out), np.asarray(ref_out), rtol=1e-4, atol=1e-4
+      ref_key = (
+          (True, False, (0, 0, 0)) if key[0] else (False, False, (0, 0, 0))
       )
-      for got, want in zip(grads, ref_grads):
+      ref_out, ref_grads = outs[ref_key]
+      for got, want in zip((out, *grads), (ref_out, *ref_grads)):
         assert np.isfinite(np.asarray(got)).all(), key
         np.testing.assert_allclose(
             np.asarray(got), np.asarray(want), rtol=1e-4, atol=1e-4
         )
+    f32_out, f32_grads = outs[(False, False, (0, 0, 0))]
+    bf16_out, bf16_grads = outs[(True, False, (0, 0, 0))]
+    for got, want in zip((bf16_out, *bf16_grads), (f32_out, *f32_grads)):
+      _assert_close_rel(np, got, want, 2e-2)
+
+  def test_pallas_tail_casts_fp32_weights_to_bf16(self):
+    """FP32 expert weights: BF16 gmm operands, FP32 dW, FP32-accumulated dx."""
+    try:
+      import jax
+      import numpy as np
+
+      from torchtitan.experiments.tpu.kernels import roe_overflow_tc as tc
+    except ImportError as exc:  # pragma: no cover - env without JAX/torch_tpu
+      self.skipTest(f"needs JAX and torch_tpu: {exc}")
+    jnp = jax.numpy
+    # Several overflow windows, so dx sums rows across windows.
+    partial, x_all, scores, w, slot_order, gs, count, cap, top_k = (
+        _random_overflow_case(
+            11, g=192, top_k=4, e=2, dim=128, hidden=128, cap=128
+        )
+    )
+    assert int(count) > 2 * cap
+    j = lambda t, dt=None: jnp.asarray(t.detach().numpy(), dtype=dt)
+    tail = (
+        j(slot_order),
+        j(gs.to(torch.int32)),
+        j(count.reshape(1).to(torch.int32)),
+    )
+    kw = dict(cap=cap, top_k=top_k, activation="silu")
+    pallas_kw = dict(kw, use_pallas=True, interpret=True)
+    # BF16 activations and FP32 weights, as with FP32 expert parameters.
+    args = (j(x_all, jnp.bfloat16), j(scores), *[j(t) for t in w], *tail)
+    grad_out = torch.randn_like(partial)
+    operand_dtypes = set()
+    real_gmm = tc.megablox_ops.gmm
+
+    def recording_gmm(lhs, rhs, *rest):
+      operand_dtypes.add((str(lhs.dtype), str(rhs.dtype)))
+      return real_gmm(lhs, rhs, *rest)
+
+    with mock.patch.object(tc.megablox_ops, "gmm", recording_gmm):
+      out = tc.overflow_fwd_impl(j(partial, jnp.bfloat16), *args, **pallas_kw)
+      dx, ds, dw1, dw3, dw2 = tc.overflow_bwd_impl(
+          j(grad_out, jnp.bfloat16), *args, **pallas_kw
+      )
+    self.assertEqual(operand_dtypes, {("bfloat16", "bfloat16")})
+    self.assertEqual(out.dtype, jnp.bfloat16)
+    self.assertEqual(dx.dtype, jnp.bfloat16)
+    self.assertEqual(ds.dtype, jnp.float32)
+    for dw in (dw1, dw3, dw2):
+      self.assertEqual(dw.dtype, jnp.float32)
+    # FP32 reference on the same (BF16-rounded) activations.
+    ref_args = (
+        j(x_all, jnp.bfloat16).astype(jnp.float32),
+        j(scores),
+        *[j(t) for t in w],
+        *tail,
+    )
+    ref_out = tc.overflow_fwd_impl(
+        j(partial, jnp.bfloat16).astype(jnp.float32), *ref_args, **kw
+    )
+    ref_grads = tc.overflow_bwd_impl(
+        j(grad_out, jnp.bfloat16).astype(jnp.float32), *ref_args, **kw
+    )
+    for got, want in zip((out, dx, ds, dw1, dw3, dw2), (ref_out, *ref_grads)):
+      assert np.isfinite(np.asarray(got, dtype=np.float32)).all()
+      _assert_close_rel(np, got, want, 2e-2)
 
   def test_fori_fallback_matches_while_and_skips_empty_windows(self):
     try:

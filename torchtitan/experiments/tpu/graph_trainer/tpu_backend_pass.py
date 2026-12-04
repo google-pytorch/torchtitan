@@ -660,6 +660,21 @@ def construct_tpu_transform_passes(
                 ),
             )
         )
+    ag_bucket_bytes = config.compile.scan_bucket_all_gather_max_output_bytes
+    if ag_bucket_bytes > 0:
+        from torchtitan.experiments.tpu.graph_trainer.passes.bucket_all_gathers import (
+            apply_scan_all_gather_bucketing_pass,
+        )
+
+        passes.append(
+            functools.partial(
+                apply_scan_all_gather_bucketing_pass,
+                max_output_bytes=ag_bucket_bytes,
+                max_bucket_bytes=(
+                    config.compile.scan_bucket_all_gather_max_bucket_bytes
+                ),
+            )
+        )
     return passes
 
 

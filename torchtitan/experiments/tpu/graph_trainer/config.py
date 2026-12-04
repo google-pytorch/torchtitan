@@ -220,6 +220,12 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # saved values of this many GatedDeltaNet layers not kept in HBM to CPU host
   # RAM (evenly spaced). Slower than keeping them in HBM in measured runs.
   offload_gdn_layers: int = 0
+  # With scan: in each scan body (fwd + bwd), bundle each layer's small weight
+  # all-gathers whose gathered output is at most this many bytes. 0 disables.
+  scan_bucket_all_gather_max_output_bytes: int = 0
+  # With the above: split a layer's all-gather bucket into buckets of at most
+  # this many gathered bytes; 0 = one bucket.
+  scan_bucket_all_gather_max_bucket_bytes: int = 512 * 1024**2
 
 
 def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
@@ -506,6 +512,19 @@ def apply_tpu_graph_trainer_model_transforms(
         "positive with --compile.use-scan-layers and compile.enable_passes"
     )
   _validate_offload_gdn_layers(config)
+  ag_bucket_bytes = compile_config.scan_bucket_all_gather_max_output_bytes
+  if compile_config.scan_bucket_all_gather_max_bucket_bytes < 0:
+    raise ValueError(
+        "compile.scan_bucket_all_gather_max_bucket_bytes must be 0 or positive"
+    )
+  if ag_bucket_bytes < 0 or (
+      ag_bucket_bytes
+      and not (compile_config.use_scan_layers and compile_config.enable_passes)
+  ):
+    raise ValueError(
+        "compile.scan_bucket_all_gather_max_output_bytes must be 0, or "
+        "positive with --compile.use-scan-layers and compile.enable_passes"
+    )
 
   if not compile_config.use_scan_layers:
     if compile_config.scan_segment_lengths:

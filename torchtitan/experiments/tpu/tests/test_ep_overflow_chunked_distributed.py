@@ -274,7 +274,27 @@ def _schema_checked_overflow_ops(jax, np, tc):
     return ops.roe_overflow_fwd, ops.roe_overflow_bwd
 
 
-class OverflowTailTest(parameterized.TestCase):
+class _HighestJaxMatmulPrecision(parameterized.TestCase):
+    """Runs JAX float32 matmuls at full precision in every test.
+
+    On a TPU host JAX defaults to the TPU backend, where float32 dots
+    (``ragged_dot``, ``einsum``) use ``Precision.DEFAULT``: a single bfloat16
+    pass. The tail, chunk 0 and the references then differ by bfloat16
+    rounding (~0.5% relative), far above the 1e-4 tolerances these parity
+    checks need to catch a dropped or duplicated route. Pinning ``highest``
+    keeps the tolerances tight on TPU and is a no-op on CPU.
+    """
+
+    def setUp(self):
+        super().setUp()
+        try:
+            import jax
+        except ImportError:  # pragma: no cover - env without JAX
+            return
+        self.enter_context(jax.default_matmul_precision("highest"))
+
+
+class OverflowTailTest(_HighestJaxMatmulPrecision):
 
     def test_local_routing_orders_local_slots_first_by_expert(self):
         ids = torch.tensor([3, 0, 5, 1, 0, 2, 7, 1])
@@ -684,8 +704,8 @@ class OverflowTailTest(parameterized.TestCase):
         assert cfg.routed.token_dispatcher.ep_capacity_factor == 1.5
 
 
-class PallasRoutingOverflowTest(parameterized.TestCase):
-    """Window routing (chunk 0) plus the overflow tail on CPU, in JAX.
+class PallasRoutingOverflowTest(_HighestJaxMatmulPrecision):
+    """Window routing (chunk 0) plus the overflow tail in JAX.
 
     Runs the TPU path's coordinate conventions end to end: the routing comes
     from ``_roe_window_routing_metadata(with_overflow=True)``; chunk 0 uses

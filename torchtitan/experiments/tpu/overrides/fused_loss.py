@@ -7,9 +7,12 @@
 """Output-projection override for fused linear cross entropy on TPU."""
 
 from dataclasses import dataclass
+from typing import cast
 
 import torch
 
+from torchtitan.components.lora import _frozen_config_class_cache
+from torchtitan.components.lora import _make_frozen_config
 from torchtitan.config import derive, override
 from torchtitan.models.common import Linear
 from torchtitan.models.muse_glimmer.model import SoftCappedLinear
@@ -54,23 +57,56 @@ class FusedLossLinearWrapper(Linear):
     return x, self.weight.t()
 
 
+def _derive_fused_loss_config(
+    cfg: Linear.Config,
+    expected_config_cls: type[Linear.Config],
+    **deltas: object,
+) -> FusedLossLinearWrapper.Config:
+  """Derive a fused-loss LM-head config, preserving LoRA frozen wrappers."""
+  frozen_cls = _frozen_config_class_cache.get(expected_config_cls)
+  # Exact type checks are intentional: subclasses with different owners
+  # (e.g. LoRALinear.Config or SoftCappedLinear.Config under Linear.Config)
+  # must not be silently replaced by FusedLossLinearWrapper.
+  is_frozen = frozen_cls is not None and type(cfg) is frozen_cls  # pylint: disable=unidiomatic-typecheck
+  if type(cfg) is not expected_config_cls and not is_frozen:  # pylint: disable=unidiomatic-typecheck
+    owner = getattr(cfg, "_owner", None)
+    actual_name = (
+        f"{owner.__name__}.Config"
+        if owner is not None
+        else type(cfg).__qualname__
+    )
+    raise ValueError(
+        f"Expected {expected_config_cls.__qualname__} (or its LoRA-frozen"
+        f" subclass), got {actual_name}; custom or LoRA-adapted lm_head"
+        " modules are incompatible with FusedLossLinearWrapper."
+    )
+  derived = derive(cfg, FusedLossLinearWrapper.Config, **deltas)
+  if is_frozen:
+    return cast(FusedLossLinearWrapper.Config, _make_frozen_config(derived))
+  return derived
+
+
 @override(
     # Upstream d771abb0 made `override()` keyword-only and removed the separate
     # name argument: an override is now identified by the decorated factory's
     # import path, which is what `override.imports` lists.
+    # `exact=False` lets LoRAConverter's FrozenConfig subclass match;
+    # `_derive_fused_loss_config` rejects any other subclass and preserves
+    # parameter freezing.
     target=Linear.Config,
     fqns=["model_spec.model.lm_head"],
-    exact=True,
+    exact=False,
     description="Defer the Qwen LM-head projection to TPU fused cross entropy.",
 )
 def fused_loss_lm_head(cfg: Linear.Config) -> FusedLossLinearWrapper.Config:
-  return derive(cfg, FusedLossLinearWrapper.Config)
+  """Replace a plain or LoRA-frozen Linear lm_head with FusedLossLinearWrapper."""
+  return _derive_fused_loss_config(cfg, Linear.Config)
 
 
 @override(
     target=SoftCappedLinear.Config,
     fqns=["model_spec.model.lm_head"],
-    exact=True,
+    exact=False,
     description=(
         "Defer the Muse Glimmer soft-capped LM-head projection to TPU fused"
         " cross entropy (the cap is re-applied inside the loss kernel)."
@@ -79,9 +115,10 @@ def fused_loss_lm_head(cfg: Linear.Config) -> FusedLossLinearWrapper.Config:
 def fused_loss_soft_capped_lm_head(
     cfg: SoftCappedLinear.Config,
 ) -> FusedLossLinearWrapper.Config:
-  return derive(
+  """Replace a plain or LoRA-frozen SoftCappedLinear lm_head for fused loss."""
+  return _derive_fused_loss_config(
       cfg,
-      FusedLossLinearWrapper.Config,
+      SoftCappedLinear.Config,
       soft_cap=cfg.output_soft_cap_temp,
       output_multiplier=cfg.output_multiplier,
   )

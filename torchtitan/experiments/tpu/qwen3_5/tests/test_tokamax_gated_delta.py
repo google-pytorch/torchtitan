@@ -947,6 +947,28 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
     )
 
   @parameterized.named_parameters(
+      ("unsegmented", "tokamax_gdn_fwd_res", "_tokamax_gdn_bwd_res",
+       "_backward_gdn_res"),
+      ("segments", "tokamax_gdn_segments_fwd_res",
+       "_tokamax_gdn_segments_bwd_res", "_backward_gdn_segments_res"),
+  )
+  def test_fused_gdn_backward_returns_one_grad_per_input(
+      self, op_name: str, bwd_name: str, backward_name: str
+  ):
+    """The autograd backward matches the op arity, incl. ``apply_conv``."""
+    schema = getattr(torch.ops.tt_qwen35, op_name).default._schema
+    arg_names = [arg.name for arg in schema.arguments]
+    self.assertEqual(arg_names[-1], "apply_conv")
+    grads = tuple(object() for _ in range(6))
+    ctx = mock.Mock(saved_tensors=(), input_spec="", static_args=())
+    backward = getattr(tokamax_gated_delta, backward_name)
+    with mock.patch.object(tokamax_gated_delta, bwd_name, return_value=grads):
+      out = backward(ctx, (torch.zeros(1),))
+    self.assertLen(out, len(arg_names))
+    self.assertEqual(out[:6], grads)
+    self.assertLen(backward(ctx, (None,)), len(arg_names))
+
+  @parameterized.named_parameters(
       ("unsegmented_c64", False, 64, True),
       ("unsegmented_c128", False, 128, True),
       ("packed_c64", True, 64, True),

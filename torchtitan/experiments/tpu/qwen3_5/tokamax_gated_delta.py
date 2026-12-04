@@ -1061,10 +1061,11 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
   ``TpuGatedDeltaKernel`` directly for unclamped, uncapped XLA).
 
   With ``use_fused_gdn=True``, supported inputs instead run
-  ``tokamax.ops.gated_delta_net`` (fused conv1d + recurrence) unclamped, with
-  uncapped document resets and ``gdn_chunk_size`` chunks (``min_log_decay``
-  and ``max_num_segments`` are ignored); unsupported inputs fall back to the
-  clamped, capped path above.
+  ``tokamax.ops.gated_delta_net`` (the recurrence, plus the conv1d unless
+  ``fused_gdn_pallas_conv`` runs it with the Pallas ``causal_conv1d`` kernels)
+  unclamped, with uncapped document resets and ``gdn_chunk_size`` chunks
+  (``min_log_decay`` and ``max_num_segments`` are ignored); unsupported inputs
+  fall back to the clamped, capped path above.
   """
 
   @dataclass(kw_only=True, slots=True)
@@ -1083,9 +1084,9 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
     # documents). Rows of many short documents (e.g. RL) need more. Ignored by
     # the fused path, which keeps every document apart.
     max_num_segments: int | None = None
-    # Use Tokamax's natural-layout `tokamax.ops.gated_delta_net` with fused
-    # causal conv1d + SiLU, scalar gate activation (no `-5` decay clamp), and
-    # native grouped Q/K heads.
+    # Use Tokamax's natural-layout `tokamax.ops.gated_delta_net` with scalar
+    # gate activation (no `-5` decay clamp) and native grouped Q/K heads; the
+    # causal conv1d + SiLU runs per `fused_gdn_pallas_conv`.
     use_fused_gdn: bool = False
     # Chunk size for `use_fused_gdn=True` (power of 2 in [16, 512]; None: 64,
     # Tokamax's heuristic default, pinned so the support checks match).

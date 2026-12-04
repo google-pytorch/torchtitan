@@ -927,8 +927,8 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
         tokamax_gated_delta, "supports_current_tpu", return_value=False
     ):
       kernel = cfg.build()
-    # On CPU, conv_and_recurrence returns None so TpuInnerGatedDeltaNet runs
-    # the standard reference path.
+    # On CPU (the device check), conv_and_recurrence returns None so
+    # TpuInnerGatedDeltaNet runs the standard reference path.
     q = torch.randn(1, 16, 8)
     k = torch.randn(1, 16, 8)
     v = torch.randn(1, 16, 16)
@@ -975,10 +975,10 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
     # A_log / dt_bias gradients are exercised.
     a_log_in = torch.tensor(
         [-0.5, 0.0, 0.5, 2.0], device=dev, dtype=torch.float32
-    )[:h_v]
+    )
     dt_bias_in = torch.tensor(
         [0.3, -0.2, 0.1, 1.0], device=dev, dtype=torch.float32
-    )[:h_v]
+    )
     positions = None
     if packed:
       pos_row = torch.cat([torch.arange(100), torch.arange(seq_len - 100)])

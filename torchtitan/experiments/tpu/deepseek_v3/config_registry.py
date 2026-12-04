@@ -4,11 +4,14 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from typing import cast
+
 from torchtitan.components.checkpointer.dcp import CheckpointManager
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.metrics import MetricsProcessor
 from torchtitan.components.optimizer.lr_scheduler import LRSchedulersContainer
 from torchtitan.components.optimizer.optimizer import default_adamw
+from torchtitan.components.validate import Validator
 from torchtitan.config.configs import (
     ParallelismConfig,
     TrainingConfig,
@@ -19,8 +22,10 @@ from torchtitan.experiments.tpu.components.datasets import (
     c4_test_dataloader,
 )
 from torchtitan.experiments.tpu.components.grouped_experts import (
+    TpuGroupedExperts,
     TpuGroupedExpertsConverter,
 )
+from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
 from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuRoutedExpertsConverter,
     TpuTokenDispatcherConverter,
@@ -36,10 +41,43 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     TpuGraphTrainer,
 )
 from torchtitan.experiments.tpu.tpu_job_config import (
+    LossKernelConfig,
     SplashAttentionKernelConfig,
+    TPUConfig,
     TPUTrainerConfig,
 )
 from torchtitan.models.common.moe import MoE
+from torchtitan.models.deepseek_v3.model import DeepSeekV3Model
+from torchtitan.tools.profiler import Profiler
+
+
+_FUSED_LOSS_OVERRIDE = (
+    "torchtitan.experiments.tpu.overrides.fused_loss.fused_loss_lm_head"
+)
+
+# libtpu flags from the Qwen3-235B offload recipe (qwen3/config_registry.py:
+# _Q235_COMPILED_OFFLOAD_FLAGS). On the full 671B model at 256 chips, the
+# tuning flags together gave +1.8% tok/s against the same recipe with only
+# the memory/correctness entries below (same job). Not measured one by one.
+_DSV3_671B_OFFLOAD_FLAGS = tpu_flags.merge_flags(
+    tpu_flags.TPU7X_THROUGHPUT_P_STATE,
+    tpu_flags.SPARSECORE_LATENCY_HIDING_SCHEDULER,
+    tpu_flags.DUAL_SPARSECORE_REDUCE_SCATTER,
+    {
+        "xla_tpu_scoped_vmem_limit_kib": 131072,
+        # Keep activation host copies off SparseCore, where the FSDP
+        # collectives run.
+        "xla_tpu_enable_offloading_copy_to_sparsecore": False,
+        # Prove copy/overwrite ordering across donated aliases instead of
+        # snapshotting activations defensively.
+        "xla_tpu_copy_insertion_use_region_analysis": True,
+        "xla_tpu_copy_insertion_use_region_analysis_limit": 1000,
+        # The native non-leading-axis FSDP gathers (wkv_a; at 512 ranks also
+        # the expert banks and the router gate) need async all-gathers kept as
+        # all-gathers rather than rewritten to all-reduce plus slice.
+        "xla_tpu_prefer_async_allgather_to_allreduce": True,
+    },
+)
 
 
 def _tpu_moe_converters() -> list:
@@ -48,6 +86,13 @@ def _tpu_moe_converters() -> list:
       TpuGroupedExpertsConverter.Config(),
       TpuRoutedExpertsConverter.Config(),
   ]
+
+
+def _enable_pallas_cross_entropy(config: TPUTrainerConfig) -> None:
+  """Select the fused loss and its pre-construction LM-head override together."""
+  config.loss = PallasCrossEntropyLoss.Config()
+  if _FUSED_LOSS_OVERRIDE not in config.override.imports:
+    config.override.imports.append(_FUSED_LOSS_OVERRIDE)
 
 
 def _disable_expert_bias_balancer(config: TPUTrainerConfig) -> None:
@@ -181,3 +226,228 @@ def graph_trainer_deepseek_v3_debugmodel_tokamax() -> TpuGraphTrainer.Config:
   split.backward_layers_per_executable = 1
   split.cpu_offload_prefetch_executables = 1
   return config
+
+
+# DeepSeek-V3 671B's depth and routed-expert count (``model_registry("671B")``).
+_NUM_DENSE_LAYERS_671B = 3
+_NUM_MOE_LAYERS_671B = 58
+_NUM_ROUTED_EXPERTS_671B = 256
+
+
+def _set_moe_to_stock_maxtext_routing(
+    model_config: DeepSeekV3Model.Config, num_experts: int
+) -> None:
+  """Sets the routed-expert count and turns off three routing features.
+
+  Upstream's ``deepseek_v3`` 671B flavor routes each token to experts from
+  the best 4 of 8 expert groups, nudges a per-expert bias toward balanced load
+  every step (``load_balance_coeff``), and adds a 1e-3 load-balancing aux loss.
+  These recipes turn all three off and pick the top 8 of all experts, as
+  the tpu-recipes deepseek3-671b TPU7x recipes do, so step times compare on the
+  same work. The bias update has not been tested on the TPU graph path.
+  """
+  for _, moe, _, _ in model_config.traverse(MoE.Config):
+    moe.num_experts = num_experts
+    moe.load_balance_coeff = None
+    moe.router.num_experts = num_experts
+    moe.router.gate.out_features = num_experts
+    moe.router.num_expert_groups = None
+    moe.router.num_limited_groups = None
+    moe.router.aux_loss = None
+    moe.routed_experts.inner_experts.num_experts = num_experts
+    moe.routed_experts.token_dispatcher.num_experts = num_experts
+
+
+def _deepseek_v3_671b_fsdp(
+    *,
+    num_moe_layers: int,
+    num_experts: int,
+    seqs_per_rank: int,
+    num_dense_layers: int = 1,
+) -> TpuGraphTrainer.Config:
+  """DeepSeek-V3 671B with ``num_dense_layers`` dense and ``num_moe_layers`` MoE layers.
+
+  Builds the full model (3 dense + 58 MoE, 256 experts) and its smaller proxies;
+  every layer keeps the 671B shapes. Tokamax Splash attention, Pallas grouped
+  matmuls, FSDP only, full rematerialization with host offload at layer
+  boundaries. Routing: see ``_set_moe_to_stock_maxtext_routing``; MTP off.
+  Random weights, test tokenizer and the local C4 sample, so it runs without
+  assets.
+  """
+  base = TPUTrainerConfig(
+      loss=CrossEntropyLoss.Config(),
+      hf_assets_path="./tests/assets/tokenizer",
+      metrics=MetricsProcessor.Config(log_freq=1),
+      model_spec=model_registry("671B", seq_len=4096),
+      dataloader=c4_test_dataloader(),
+      optimizer=default_adamw(lr=2.2e-4, implementation="fused"),
+      lr_scheduler=LRSchedulersContainer.Config(
+          warmup_steps=2,
+          decay_ratio=0.8,
+          decay_type="cosine",
+          min_lr_factor=0.1,
+      ),
+      training=TrainingConfig(
+          max_context_length=4096,
+          num_tokens_per_microbatch_per_dp_rank=seqs_per_rank * 4096,
+          steps=20,
+      ),
+      checkpoint=CheckpointManager.Config(enable=False),
+      profiler=Profiler.Config(enable_profiling=False),
+      validator=Validator.Config(enable=False),
+      tpu_config=TPUConfig(),
+      loss_kernel=LossKernelConfig(use_loss_kernel=False),
+  )
+  _with_tpu_kernels(base)
+  _enable_pallas_cross_entropy(base)
+  base.parallelism = ParallelismConfig(
+      use_simple_fsdp=True,
+      enable_tpu_topo_mesh=True,
+      data_parallel_shard_degree=-1,
+      expert_parallel_degree=1,
+      fsdp_reshard_after_forward="always",
+  )
+  model_config = cast(DeepSeekV3Model.Config, base.model_spec.model)
+  # 671B's layers 0-2 are dense, 3-60 MoE: keep the last dense layers and the
+  # first MoE layers.
+  first_layer = _NUM_DENSE_LAYERS_671B - num_dense_layers
+  end_layer = _NUM_DENSE_LAYERS_671B + num_moe_layers
+  model_config.layers = model_config.layers[first_layer:end_layer]
+  _set_moe_to_stock_maxtext_routing(model_config, num_experts)
+  for _, experts, _, _ in model_config.traverse(TpuGroupedExperts.Config):
+    experts.use_pallas_grouped_mm = True
+    # The paired W1/W3 kernel holds a whole W1 and W3 block in VMEM at once,
+    # which overflows a TPU7x core; the unpaired kernel holds one.
+    experts.use_pallas_paired_grouped_mm = False
+    # A whole [7168, 2048] bf16 expert block (28 MiB, 56 double-buffered)
+    # overflows a TPU7x core's 64 MiB VMEM: tile K by 1024 (divides D = 7168 and
+    # F = 2048), rows by 512 (MaxText's GMM default).
+    experts.pallas_grouped_mm_tile_m = 512
+    experts.pallas_grouped_mm_tile_k = 1024
+    experts.use_kernel_native_weight_layout = True
+    # dWeight: K tiles of 1024. W2's N axis (D) is halved: whole, its block
+    # needs just over 64 MiB.
+    experts.pallas_grouped_mm_tgmm_tiling = (512, 1024, 0)
+    experts.pallas_grouped_mm_w2_tgmm_tiling = (256, 1024, 3584)
+    # When 256 experts don't divide the ranks (512), W2 is sharded on D and
+    # stored [E, D, F]: tile D, keep F whole.
+    experts.pallas_grouped_mm_w2_transposed_tgmm_tiling = (256, 0, 1024)
+
+  config = TpuGraphTrainer.Config.from_tpu_trainer_config(
+      base, graph_trainer_model_registry
+  )
+  config.compile = TpuGraphTrainerCompileConfig(
+      enable=True,
+      backend="tpu",
+      components=["model"],
+      memory_policy="full_and_offload",
+      compile_grad_norm=True,
+      enable_remat_barriers=False,
+      fsdp_barrier_policy="none",
+      optimizer_compile="eager",
+  )
+  split = config.compile.graph_split
+  split.enabled = True
+  split.forward_layers_per_executable = 1
+  split.forward_isolate_prefix = True
+  # Each layer's gradient reduce-scatter runs in its own backward executable,
+  # so only one layer's gradients are live at a time.
+  split.backward_partition_mode = "by_layer"
+  split.backward_layers_per_executable = 1
+  split.cpu_offload_prefetch_executables = 1
+  split.expert_all_gathers_under_splash = True
+  return config
+
+
+def deepseek_v3_671b_proxy() -> TpuGraphTrainer.Config:
+  """671B-width proxy for 8 chips (TPU v6e-8): 1 dense + 3 MoE layers.
+
+  32 routed experts at 1 x 4096 tokens per rank keep the routed rows per expert
+  per rank (4096 x 8 / 32 = 1,024) equal to the full model's at 128 chips
+  (8 x 4096 x 8 / 256). 64 experts (11.6B params, ~23 GB/chip of fp32 states)
+  ran out of HBM on 32 GB v6e chips. libtpu defaults: the tpu7x flags do not
+  apply here.
+  """
+  return _deepseek_v3_671b_fsdp(
+      num_moe_layers=3, num_experts=32, seqs_per_rank=1
+  )
+
+
+def _scale_to_tpu7x_slice(
+    config: TpuGraphTrainer.Config, num_ranks: int
+) -> None:
+  """FSDP over all ``num_ranks`` TensorCores of a TPU7x slice, one microbatch.
+
+  Hierarchical n-D reduce-scatter lowering, as in the Qwen3-235B 4x4x4 recipe.
+  """
+  config.parallelism.data_parallel_shard_degree = num_ranks
+  config.training.num_tokens_per_train_step = (
+      num_ranks * config.training.num_tokens_per_microbatch_per_dp_rank
+  )
+  config.libtpu_init_flags = tpu_flags.merge_flags(
+      config.libtpu_init_flags,
+      _DSV3_671B_OFFLOAD_FLAGS,
+      tpu_flags.HIERARCHICAL_REDUCE_SCATTER,
+  )
+  # bf16 gradient reduce-scatter (as MaxText): one MoE layer's expert gradients
+  # are 42 GiB in fp32.
+  config.training.mixed_precision_reduce = "bfloat16"
+
+
+def deepseek_v3_671b_proxy_4x4x4() -> TpuGraphTrainer.Config:
+  """671B-width proxy on a TPU7x 4x4x4 slice (128 ranks): 1 dense + 7 MoE.
+
+  All 256 routed experts and the full model's 8 x 4096 tokens per rank.
+  """
+  config = _deepseek_v3_671b_fsdp(
+      num_moe_layers=7,
+      num_experts=_NUM_ROUTED_EXPERTS_671B,
+      seqs_per_rank=8,
+  )
+  _scale_to_tpu7x_slice(config, num_ranks=128)
+  return config
+
+
+def deepseek_v3_671b_proxy_4x4x8() -> TpuGraphTrainer.Config:
+  """The 4x4x4 proxy on a TPU7x 4x4x8 slice (256 ranks), the full model's slice.
+
+  Each layer does the same per-rank work as in ``deepseek_v3_671b_fsdp_4x4x8``,
+  with 8 of its 61 layers, so the gap between the two comes from depth
+  (optimizer step, host offload, compile).
+  """
+  config = _deepseek_v3_671b_fsdp(
+      num_moe_layers=7,
+      num_experts=_NUM_ROUTED_EXPERTS_671B,
+      seqs_per_rank=8,
+  )
+  _scale_to_tpu7x_slice(config, num_ranks=256)
+  return config
+
+
+def deepseek_v3_671b_fsdp_4x4x8() -> TpuGraphTrainer.Config:
+  """The full DeepSeek-V3 671B (3 dense + 58 MoE layers) on a TPU7x 4x4x8.
+
+  FSDP over 256 ranks, 8 x 4096 tokens per rank, as the stock MaxText
+  ``4k-*-tpu7x-4x4x8`` recipes (pure FSDP, 16 sequences per chip). fp32
+  parameters, gradients and Adam states are 671B x 16 B / 256 = 39 GiB per
+  rank; one MoE layer gathered in bf16 adds 21 GiB.
+  """
+  config = _deepseek_v3_671b_fsdp(
+      num_dense_layers=_NUM_DENSE_LAYERS_671B,
+      num_moe_layers=_NUM_MOE_LAYERS_671B,
+      num_experts=_NUM_ROUTED_EXPERTS_671B,
+      seqs_per_rank=8,
+  )
+  _scale_to_tpu7x_slice(config, num_ranks=256)
+  return config
+
+
+def deepseek_v3_671b_fsdp_4x8x8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_4x4x8`` on a TPU7x 4x8x8 slice (512 ranks).
+
+  Same per-rank tokens (8 x 4096); the fp32 states halve to 19.5 GiB per rank.
+  """
+  config = deepseek_v3_671b_fsdp_4x4x8()
+  _scale_to_tpu7x_slice(config, num_ranks=512)
+  return config
+

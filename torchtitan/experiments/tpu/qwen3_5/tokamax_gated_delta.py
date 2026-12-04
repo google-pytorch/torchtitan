@@ -59,8 +59,9 @@ from torchtitan.experiments.tpu.qwen3_5.gated_delta import per_row_segment_ids
 from torchtitan.experiments.tpu.qwen3_5.gated_delta import TpuGatedDeltaKernel
 from torchtitan.tools.logging import logger
 
-# The minimum Tokamax release with the Kimi Delta Attention op (pinned in
-# `torchtitan/experiments/tpu/requirements.txt`).
+# The minimum Tokamax release with the Kimi Delta Attention op;
+# `torchtitan/experiments/tpu/requirements.txt` pins a newer commit for
+# `tokamax.ops.gated_delta_net` (`use_fused_gdn=True`).
 MIN_TOKAMAX_VERSION = "0.0.17"
 _KDA_REQUIREMENT = (
     f"TokamaxGatedDeltaKernel needs tokamax>={MIN_TOKAMAX_VERSION} (the Kimi"
@@ -986,7 +987,8 @@ def _log_fused_gdn_fallback_once(reason: str) -> None:
     logger.warning(
         "TokamaxGatedDeltaKernel(use_fused_gdn=True): cannot run"
         " tokamax.ops.gated_delta_net (%s); falling back to the unfused"
-        " causal conv1d + recurrence path.",
+        " causal conv1d + recurrence path (Mosaic KDA with the min_log_decay"
+        " clamp and max_num_segments cap, or XLA off TPU v6+).",
         reason,
     )
 
@@ -1014,12 +1016,19 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
   the same ``min_log_decay`` clamp and ``document_ids`` segment budget so CPU,
   TPU < v6, and TPU v6+ evaluate the same function (use
   ``TpuGatedDeltaKernel`` directly for unclamped, uncapped XLA).
+
+  With ``use_fused_gdn=True``, supported inputs instead run
+  ``tokamax.ops.gated_delta_net`` (fused conv1d + recurrence) unclamped, with
+  uncapped document resets and ``gdn_chunk_size`` chunks (``min_log_decay``
+  and ``max_num_segments`` are ignored); unsupported inputs fall back to the
+  clamped, capped path above.
   """
 
   @dataclass(kw_only=True, slots=True)
   class Config(TpuGatedDeltaKernel.Config):
     # Per-token log decays below this are clamped to it, in
-    # [MIN_SUPPORTED_LOG_DECAY, 0) (see `MIN_SUPPORTED_LOG_DECAY`).
+    # [MIN_SUPPORTED_LOG_DECAY, 0) (see `MIN_SUPPORTED_LOG_DECAY`). Ignored by
+    # the fused path.
     min_log_decay: float = DEFAULT_MIN_LOG_DECAY
     # Packed documents per row kept apart (Tokamax's `max_num_segments`);
     # later documents of a row share one sequence in the convolution and the
@@ -1028,14 +1037,15 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
     # tokens per row. None: one document per `TOKENS_PER_SEGMENT` tokens of the
     # row, at least `MIN_NUM_SEGMENTS` (12% more kernel tokens at >= 2K; 16 per
     # 8K row covers every row of `c4_test` with the test tokenizer, at most 13
-    # documents). Rows of many short documents (e.g. RL) need more.
+    # documents). Rows of many short documents (e.g. RL) need more. Ignored by
+    # the fused path, which keeps every document apart.
     max_num_segments: int | None = None
     # Use Tokamax's natural-layout `tokamax.ops.gated_delta_net` with fused
     # causal conv1d + SiLU, scalar gate activation (no `-5` decay clamp), and
     # native grouped Q/K heads.
     use_fused_gdn: bool = False
-    # Optional chunk size for `use_fused_gdn=True` (power of 2 in [16, 512];
-    # None uses Tokamax's default).
+    # Chunk size for `use_fused_gdn=True` (power of 2 in [16, 512]; None: 64,
+    # Tokamax's heuristic default, pinned so the support checks match).
     gdn_chunk_size: int | None = None
 
   def __init__(self, config: Config):
@@ -1222,15 +1232,20 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
       value_head_dim: int,
   ) -> torch.Tensor | None:
     """Fused conv1d + GDN via ``tokamax.ops.gated_delta_net``, or None."""
-    if not self.use_fused_gdn:
+    if not self.use_fused_gdn:  # Guards direct callers.
       return None
-    if not (
-        conv_q_weight_C1W.shape[-1]
-        == conv_k_weight_C1W.shape[-1]
-        == conv_v_weight_C1W.shape[-1]
+    width = conv_q_weight_C1W.shape[-1]
+    for name, weight, channels in (
+        ("q", conv_q_weight_C1W, query_BSC.shape[-1]),
+        ("k", conv_k_weight_C1W, key_BSC.shape[-1]),
+        ("v", conv_v_weight_C1W, value_BSC.shape[-1]),
     ):
-      _log_fused_gdn_fallback_once("mismatched conv kernel widths")
-      return None
+      if tuple(weight.shape) != (channels, 1, width):
+        _log_fused_gdn_fallback_once(
+            f"conv_{name} weight shape {tuple(weight.shape)}, expected"
+            f" ({channels}, 1, {width})"
+        )
+        return None
     reason = self._unsupported_fused_gdn(
         query_BSC,
         key_BSC,
@@ -1261,7 +1276,7 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
         segment_ids_BS,
         key_head_dim=key_head_dim,
         value_head_dim=value_head_dim,
-        chunk_size=self.gdn_chunk_size,
+        chunk_size=self.gdn_chunk_size or _KERNEL_CHUNK,
     )
 
   def recurrence(

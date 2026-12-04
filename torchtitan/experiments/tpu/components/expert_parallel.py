@@ -6,12 +6,9 @@
 
 """Expert parallelism helpers for TPU.
 
-Model configs: `use_expert_parallel` configures a model's MoE layers for TPU
-EP, and `use_expert_parallel_from_config` calls it with a job config's EP
-settings from `update_from_config`.
-
-Recipes: `enable_expert_parallel` sets what a GraphTrainer recipe needs to run
-EP at all, and `tune_expert_parallel` adds the tuned EP settings.
+Model configs call `use_expert_parallel` (through
+`use_expert_parallel_from_config`); recipes call `enable_expert_parallel` and
+`tune_expert_parallel`.
 """
 
 import torchtitan.config
@@ -185,15 +182,10 @@ def use_expert_parallel(
 def use_expert_parallel_from_config(model_config, config) -> None:
   """Calls `use_expert_parallel` with a job config's EP settings.
 
-  Reads the EP degree from ``config.parallelism.expert_parallel_degree`` and
-  the optional overrides from the ``config.tpu_config.ep_*`` fields (each
-  ``None`` when the config has no ``tpu_config`` or leaves it unset). Meant to
-  be called from a model config's ``update_from_config``, so the EP command-line
-  flags apply to recipes that never set them. A no-op at EP = 1.
-
-  Args:
-    model_config: The model configuration to update in place.
-    config: The job config passed to ``update_from_config``.
+  Passes `config.parallelism.expert_parallel_degree` and every
+  `config.tpu_config.ep_*` field. Called from a model config's
+  `update_from_config`, so the EP command-line flags work on any recipe.
+  A no-op at EP = 1.
   """
   tpu_cfg = getattr(config, "tpu_config", None)
   use_expert_parallel(
@@ -218,25 +210,17 @@ def use_expert_parallel_from_config(model_config, config) -> None:
 def enable_expert_parallel(cfg, *, ep_degree: int) -> None:
   """Sets what a TpuGraphTrainer recipe needs to run expert parallelism.
 
-  Sets `parallelism.expert_parallel_degree` and turns off the two graph
-  features that support only EP = 1, which config validation would otherwise
-  reject:
-
-  - The compiled gradient norm needs a single mesh, and the experts live on the
-    `(efsdp, ep)` mesh, so the norm runs eagerly.
-  - FSDP all-reduce-plus-slice supports only full-world FSDP.
-
-  With only this, the model config's `update_from_config` still applies TPU EP
-  (`use_expert_parallel_from_config`), with each dispatcher's transport or
-  `auto`. This is what `--parallelism.expert_parallel_degree` on the command
-  line also needs, as `--compile.no-compile_grad_norm` and no
-  `--compile.fsdp_allreduce_slice_parameter_patterns`;
-  `tune_expert_parallel` adds the tuned settings. Scan + EP is refused.
+  Sets the EP degree and turns off the compiled gradient norm (it needs a
+  single mesh; the experts live on `(efsdp, ep)`) and FSDP
+  all-reduce-plus-slice (full-world FSDP only). The model config then applies
+  TPU EP with each dispatcher's transport, or `auto`. On the command line the
+  same is `--parallelism.expert_parallel_degree` plus
+  `--compile.no-compile_grad_norm`. `tune_expert_parallel` adds the tuned
+  settings.
 
   Args:
     cfg: The `TpuGraphTrainer.Config` recipe to update in place.
-    ep_degree: The expert-parallel degree. It must divide the number of routed
-      experts and the number of FSDP ranks.
+    ep_degree: Must divide the number of routed experts and of FSDP ranks.
   """
   cfg.parallelism.expert_parallel_degree = ep_degree
   cfg.compile.compile_grad_norm = False
@@ -245,42 +229,28 @@ def enable_expert_parallel(cfg, *, ep_degree: int) -> None:
 
 
 def tune_expert_parallel(cfg, *, num_token_chunks: int | None = None) -> None:
-  """Adds the tuned expert-parallel settings to a graph-split EP recipe.
+  """Adds the tuned EP settings to a graph-split recipe.
 
-  For a recipe that `enable_expert_parallel` has already set up. The
-  `tpu_config.ep_*` fields set here reach `use_expert_parallel` through the
-  model config's `update_from_config`:
+  For a recipe that `enable_expert_parallel` has set up:
 
-  - `ep_transport="auto"`: Ring-of-Experts while EP <= top_k (and the hidden
-    size is a multiple of 128), the ragged all-to-all above that. Dropless
-    (no capacity factor), with the real router.
-  - Routing weights applied before the down projection
-    (`ep_scale_before_down_proj`); the TPU transports carry each row's weight
-    to its expert. Needs the Pallas grouped matmuls.
-  - `num_token_chunks` sequence chunks per MoE layer, which divide each
-    chunk's dropless `[ep_degree * T / C * top_k, D]` expert buffer by C and
-    let one chunk's token exchange overlap another chunk's expert matmuls.
+  - `ep_transport="auto"`: Ring-of-Experts while EP <= top_k, else the ragged
+    all-to-all. Dropless, with the real router.
+  - Routing weights applied before W2 (needs the Pallas grouped matmuls).
+  - `num_token_chunks` chunks per MoE layer: each chunk's dropless expert
+    buffer is 1/C of the layer's, and chunks overlap exchange with compute.
+  - `DEFER_AND_FUSE` eager mode (unless set), to fuse the eager grad norm.
+  - One layer per executable with `by_layer` (a recipe may switch to
+    `fsdp_pipeline` afterwards; it works with EP).
+  - SparseCore offload for the EP and expert-FSDP collectives, gathers and
+    copies on the TensorCore.
 
-  It also changes the rest of the recipe:
-
-  - `DEFER_AND_FUSE` eager mode (unless the recipe set one), which fuses the
-    eager gradient norm across parameters.
-  - One layer per forward and backward executable, with
-    `backward_partition_mode="by_layer"` and no `pipeline_kinds`.
-    `fsdp_pipeline` also works with EP (it moves only collectives on the FSDP
-    groups; the EP token exchange stays with its layer); a recipe can switch
-    to it afterwards.
-  - SparseCore offload for the EP and expert-FSDP collectives, with gathers
-    and copies kept on the TensorCore (the `tpu_flags` bundles below).
-
-  `--parallelism.expert_parallel_degree` on the command line changes the EP
-  degree but not the chunk count: pass `--tpu_config.ep_token_chunks` with it.
+  `--parallelism.expert_parallel_degree` changes the EP degree but not the
+  chunk count; pass `--tpu_config.ep_token_chunks` with it.
 
   Args:
-    cfg: The `TpuGraphTrainer.Config` recipe to update in place. It must have
-      graph split enabled.
-    num_token_chunks: Sequence chunks per MoE layer, or `None` for
-      `default_num_token_chunks` of the recipe's EP degree (clamped to 4..16).
+    cfg: The `TpuGraphTrainer.Config` recipe to update in place.
+    num_token_chunks: Chunks per MoE layer, or `None` for
+      `default_num_token_chunks` of the EP degree.
 
   Raises:
     ValueError: If the recipe does not use the graph splitter.

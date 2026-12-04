@@ -35,17 +35,10 @@ from torchtitan.protocols.model_spec import ModelSpec
 
 @dataclass(kw_only=True, slots=True)
 class TpuGraphTrainerQwen3Config(GraphTrainerQwen3Model.Config):
-    """GraphTrainer Qwen3 config that applies TPU expert parallelism.
+    """GraphTrainer counterpart of `qwen3.model.TpuQwen3Config` (TPU EP).
 
-    The GraphTrainer counterpart of ``qwen3.model.TpuQwen3Config``:
-    ``update_from_config`` runs upstream's, then ``use_expert_parallel`` with
-    ``parallelism.expert_parallel_degree`` and the ``tpu_config.ep_*`` fields,
-    so the EP command-line flags work on every TPU GraphTrainer Qwen3 recipe.
-    A no-op at EP = 1 and on dense models. It adds no fields and still builds
-    ``GraphTrainerQwen3Model``. ``model_registry`` returns this class, so the
-    GraphTrainer config conversions (``TpuGraphTrainer.Config
-    .from_tpu_trainer_config``, ``to_graph_trainer_model_spec``) pick it up,
-    and ``MaxTextTpuGraphTrainerQwen3Model.Config`` derives from it.
+    Returned by `model_registry`, so the GraphTrainer config conversions pick
+    it up. Still builds `GraphTrainerQwen3Model`.
     """
 
     def update_from_config(self, *, config, **kwargs) -> None:
@@ -60,8 +53,7 @@ class MaxTextTpuGraphTrainerQwen3Model(GraphTrainerQwen3Model):
 
     The GraphTrainer counterpart of ``MaxTextQwen3Config``. The TPU GraphTrainer
     config conversion switches to it when the recipe's model config is a
-    ``MaxTextQwen3Config``; see ``with_maxtext_flops``. Its config derives from
-    ``TpuGraphTrainerQwen3Config``, so it keeps the TPU EP wiring.
+    ``MaxTextQwen3Config``; see ``with_maxtext_flops``. Keeps the TPU EP wiring.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -94,10 +86,8 @@ def parallelize_qwen3(
 ) -> nn.Module:
     """Apply the TPU uneven-FSDP policy before setup.
 
-    With EP token chunking, also tags each module's ``unshard_weights`` with
-    its FQN, as the Qwen3.5 GraphTrainer does: chunking all-gathers the expert
-    weights through it once per layer, outside ``forward``, and SimpleFSDP
-    bucketing groups those all-gathers by FQN.
+    With EP token chunking, also tags ``unshard_weights`` with module FQNs
+    (as Qwen3.5 does), since SimpleFSDP buckets its all-gathers by FQN.
     """
     if parallel_dims.ep_enabled and any(
         getattr(module, "num_token_chunks", 1) > 1 for module in model.modules()

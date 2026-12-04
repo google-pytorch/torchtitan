@@ -947,11 +947,16 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
     )
 
   @parameterized.named_parameters(
-      ("unsegmented_c64", False, 64),
-      ("unsegmented_c128", False, 128),
-      ("packed_c64", True, 64),
+      ("unsegmented_c64", False, 64, True),
+      ("unsegmented_c128", False, 128, True),
+      ("packed_c64", True, 64, True),
+      ("packed_c128", True, 128, True),
+      ("unsegmented_c128_tokamax_conv", False, 128, False),
+      ("packed_c64_tokamax_conv", True, 64, False),
   )
-  def test_fused_gdn_matches_xla_tpu(self, packed: bool, chunk_size: int):
+  def test_fused_gdn_matches_xla_tpu(
+      self, packed: bool, chunk_size: int, pallas_conv: bool
+  ):
     """Forward/backward parity of tokamax_conv_gated_delta vs unclamped XLA."""
     if self.accelerator_device_type != device_type.AcceleratorDeviceType.TPU:
       self.skipTest("Requires TPU.")
@@ -996,7 +1001,9 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
       q, k, v, a, b, wq, wk, wv, a_log, dt_bias = tensors
       kernel_cfg = (
           tokamax_gated_delta.TokamaxGatedDeltaKernel.Config(
-              use_fused_gdn=True, gdn_chunk_size=chunk_size
+              use_fused_gdn=True,
+              gdn_chunk_size=chunk_size,
+              fused_gdn_pallas_conv=pallas_conv,
           )
           if use_fused
           else gated_delta.TpuGatedDeltaKernel.Config()

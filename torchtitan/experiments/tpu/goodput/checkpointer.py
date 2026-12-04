@@ -68,32 +68,25 @@ def _record_save(
     checkpointer_blocking_secs: float,
     synchronous: bool,
 ) -> None:
-  """Records one blocking checkpoint save, in the shape Orbax writes.
-
-  The library's checkpoint calculator reads these keys (all of them are
-  required by ml-goodput-measurement 0.2.3) and reports their total as
-  `UNPRODUCTIVE_CHECKPOINT_SAVE_TIME`. It averages entries with the same step,
-  so each step must get at most one entry.
-  """
+  """Records one blocking checkpoint save (`UNPRODUCTIVE_CHECKPOINT_SAVE_TIME`)."""
   total = wait_for_prev_secs + get_old_steps_secs + checkpointer_blocking_secs
   if total <= 0:
     return
-  goodput.write_log_entry({
-      "event_type": "save",
-      "step": int(step),
-      "directory": directory,
-      "synchronous": synchronous,
-      "checkpoint_manager_blocking_start_time": start_time,
-      "checkpoint_manager_blocking_duration_secs": total,
-      "wait_for_prev_start_time": start_time,
-      "wait_for_prev_duration_secs": wait_for_prev_secs,
-      "get_old_steps_start_time": start_time + wait_for_prev_secs,
-      "get_old_steps_duration_secs": get_old_steps_secs,
-      "checkpointer_blocking_start_time": (
+  goodput.record_checkpoint_save_stats(
+      step=int(step),
+      directory=directory,
+      checkpoint_manager_blocking_start_time=start_time,
+      checkpoint_manager_blocking_duration_secs=total,
+      synchronous=synchronous,
+      wait_for_prev_start_time=start_time,
+      wait_for_prev_duration_secs=wait_for_prev_secs,
+      get_old_steps_start_time=start_time + wait_for_prev_secs,
+      get_old_steps_duration_secs=get_old_steps_secs,
+      checkpointer_blocking_start_time=(
           start_time + wait_for_prev_secs + get_old_steps_secs
       ),
-      "checkpointer_blocking_duration_secs": checkpointer_blocking_secs,
-  })
+      checkpointer_blocking_duration_secs=checkpointer_blocking_secs,
+  )
 
 
 def _record_restore(
@@ -102,15 +95,13 @@ def _record_restore(
   """Records one checkpoint restore (`UNPRODUCTIVE_CHECKPOINT_RESTORE_TIME`)."""
   if duration_secs <= 0:
     return
-  goodput.write_log_entry({
-      "event_type": "restore",
-      "step": int(step),
-      "directory": directory,
-      "checkpoint_manager_start_time": start_time,
-      "checkpoint_manager_duration_secs": duration_secs,
-      "checkpointer_start_time": start_time,
-      "checkpointer_duration_secs": duration_secs,
-  })
+  goodput.record_checkpoint_restore_stats(
+      step=int(step),
+      directory=directory,
+      checkpoint_manager_start_time=start_time,
+      checkpoint_manager_duration_secs=duration_secs,
+      checkpointer_duration_secs=duration_secs,
+  )
 
 
 def _async_mode_name(checkpointer: Any) -> str:
@@ -164,6 +155,7 @@ class GoodputCheckpointer:
     self._closing = False
     self._warned_should_save = False
     self._pending_staging: Optional[_StagingWait] = None
+    self._last_load_directory: Optional[str] = None
     self._original = {}
     wrappers = {
         "save": self._save,
@@ -197,6 +189,13 @@ class GoodputCheckpointer:
         continue
       self._original[name] = original
       setattr(checkpointer, name, wrapper)
+    # Opportunistically capture the exact checkpoint_id passed to
+    # `_load_checkpoint` (e.g. `initial_load_path` / HF path), without warning
+    # on minimal fakes that omit this private method.
+    load_checkpoint = getattr(checkpointer, "_load_checkpoint", None)
+    if callable(load_checkpoint):
+      self._original["_load_checkpoint"] = load_checkpoint
+      setattr(checkpointer, "_load_checkpoint", self._load_checkpoint)
 
   @property
   def _directory(self) -> str:
@@ -237,7 +236,15 @@ class GoodputCheckpointer:
     checkpointer = self._checkpointer
     save = self._original["save"]
     if not self._is_recorded_save(curr_step, last_step):
-      return save(curr_step, last_step)
+      result = save(curr_step, last_step)
+      staging = self._pending_staging
+      if (
+          staging is not None
+          and staging.step <= curr_step
+          and goodput.enabled()
+      ):
+        self._flush_pending_staging()
+      return result
     start = _utc_now()
     self._save_timing = {"wait_for_prev": 0.0, "get_old_steps": 0.0}
     try:
@@ -265,7 +272,9 @@ class GoodputCheckpointer:
         checkpointer_blocking_secs=max(
             total - timing["wait_for_prev"] - timing["get_old_steps"], 0.0
         ),
-        synchronous=_async_mode_name(checkpointer) == "disabled",
+        synchronous=bool(
+            last_step or _async_mode_name(checkpointer) == "disabled"
+        ),
     )
     return result
 
@@ -334,15 +343,29 @@ class GoodputCheckpointer:
     )
     return result
 
+  def _load_checkpoint(
+      self, states: Any, checkpoint_id: Any, *args, **kwargs
+  ) -> Any:
+    """Captures the actual checkpoint source path passed to `_load_checkpoint`."""
+    self._last_load_directory = str(checkpoint_id)
+    return self._original["_load_checkpoint"](
+        states, checkpoint_id, *args, **kwargs
+    )
+
   def _load(self, *args, **kwargs) -> Any:
     """Wraps `load()`: ends preparation, then records a restore entry."""
     goodput.end_training_preparation()
+    self._last_load_directory = None
     start = _utc_now()
-    loaded = self._original["load"](*args, **kwargs)
+    try:
+      loaded = self._original["load"](*args, **kwargs)
+      directory = self._last_load_directory or self._directory
+    finally:
+      self._last_load_directory = None
     if loaded and goodput.enabled():
       _record_restore(
           step=self._get_step(),
-          directory=self._directory,
+          directory=directory,
           start_time=start,
           duration_secs=_utc_now() - start,
       )

@@ -1,8 +1,11 @@
 """Tests for goodput recording and monitoring in the TPU graph trainer."""
 
+import contextlib
 import dataclasses
+import datetime
 import inspect
 import os
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -268,9 +271,16 @@ class CheckpointerTest(_GoodputTestCase):
     goodput.wrap_checkpointer(checkpointer, get_step=lambda: self.step)
     return checkpointer
 
-  def _entries(self):
-    writer = self.recorder._cloud_logger.write_cloud_logging_entry  # pylint: disable=protected-access
-    return [c.args[0] for c in writer.call_args_list]
+  def _entries(self) -> list[dict[str, object]]:
+    event_types = {
+        "record_checkpoint_save_stats": "save",
+        "record_checkpoint_restore_stats": "restore",
+    }
+    return [
+        {"event_type": event_types[name], **kwargs}
+        for name, _, kwargs in self.recorder.mock_calls
+        if name in event_types
+    ]
 
   def test_save_writes_native_entry_only_on_saving_steps(self):
     checkpointer = self._wrap(_FakeCheckpointer())
@@ -281,9 +291,8 @@ class CheckpointerTest(_GoodputTestCase):
     self.assertEqual(entry["event_type"], "save")
     self.assertEqual(entry["step"], 5)
     self.assertEqual(entry["directory"], "/tmp/ckpt")
-    self.assertEqual(entry["job_name"], "run")
     self.assertTrue(entry["synchronous"])
-    # Every key ml-goodput-measurement 0.2.3 reads must be present.
+    # Every key expected by GoodputRecorder.record_checkpoint_save_stats.
     for key in (
         "checkpoint_manager_blocking_duration_secs",
         "wait_for_prev_duration_secs",
@@ -315,7 +324,34 @@ class CheckpointerTest(_GoodputTestCase):
     self.assertTrue(checkpointer.save(7, last_step=True))
     (entry,) = self._entries()
     self.assertEqual(entry["step"], 7)
+    self.assertTrue(entry["synchronous"])
     self.assertIn("save_7", checkpointer.calls)
+
+  def test_last_step_async_and_pinned_saves_are_synchronous(self):
+    for mode in ("async", "async_with_pinned_mem"):
+      with self.subTest(async_mode=mode):
+        self.recorder.reset_mock()
+        checkpointer = self._wrap(_FakeCheckpointer(async_mode=mode))
+        checkpointer.save(5, last_step=False)
+        checkpointer.save(7, last_step=True)
+        mid, final = self._entries()
+        self.assertFalse(mid["synchronous"])
+        self.assertTrue(final["synchronous"])
+
+  def test_non_saving_step_flushes_pending_staging_immediately(self):
+    checkpointer = self._wrap(
+        _FakeCheckpointer(async_mode="async_with_pinned_mem")
+    )
+    checkpointer.save(5)
+    self.step = 6
+    checkpointer.maybe_wait_for_staging()  # held for step 6
+    self.assertEqual([e["step"] for e in self._entries()], [5])
+    self.assertFalse(checkpointer.save(6, last_step=False))
+    save, staging = self._entries()
+    self.assertEqual(save["step"], 5)
+    self.assertEqual(staging["step"], 6)
+    self.assertEqual(staging["wait_for_prev_duration_secs"], 0.0)
+    self.assertFalse(staging["synchronous"])
 
   def test_pinned_staging_wait_gets_its_own_step(self):
     checkpointer = self._wrap(
@@ -401,6 +437,35 @@ class CheckpointerTest(_GoodputTestCase):
         entry["checkpointer_duration_secs"],
     )
 
+  def test_restore_directory_captured_from_load_checkpoint(self):
+    fake = _FakeCheckpointer()
+    fake.folder = "/local/ckpt"
+
+    def load_checkpoint(states, checkpoint_id, *, from_hf, from_quantized):
+      del states, checkpoint_id, from_hf, from_quantized
+
+    def load(step=-1):
+      del step
+      fake._load_checkpoint(  # pylint: disable=protected-access
+          {}, "gs://bucket/init", from_hf=False, from_quantized=False
+      )
+      self.step = 50
+      return True
+
+    fake._load_checkpoint = load_checkpoint  # pylint: disable=protected-access
+    fake.load = load
+    checkpointer = self._wrap(fake)
+    self.assertTrue(checkpointer.load())
+    (first,) = self._entries()
+    self.assertEqual(first["directory"], "gs://bucket/init")
+
+    # A subsequent load that does not invoke `_load_checkpoint` must fall back
+    # to `folder` without leaking the previous `gs://bucket/init` path.
+    fake.load = lambda step=-1: True
+    checkpointer = self._wrap(fake)
+    self.assertTrue(checkpointer.load())
+    self.assertEqual(self._entries()[-1]["directory"], "/local/ckpt")
+
   def test_no_restore_entry_without_a_checkpoint(self):
     checkpointer = self._wrap(_FakeCheckpointer())
     self.assertFalse(checkpointer.load())
@@ -426,30 +491,187 @@ class CheckpointerTest(_GoodputTestCase):
     self.assertEqual(self._entries(), [])
 
   def test_write_failure_is_swallowed(self):
-    writer = self.recorder._cloud_logger.write_cloud_logging_entry  # pylint: disable=protected-access
-    writer.side_effect = RuntimeError("quota")
+    self.recorder.record_checkpoint_save_stats.side_effect = RuntimeError(
+        "quota"
+    )
     checkpointer = self._wrap(_FakeCheckpointer())
     self.assertTrue(checkpointer.save(5))
 
-  def test_real_recorder_private_writer(self):
-    # Catches a rename of the library's private writer, which the mocked
-    # recorder above can't.
+  def test_legacy_0_2_fallback_writes_normalized_entries(self):
+    cloud_logger = mock.Mock()
+    legacy_recorder = types.SimpleNamespace(_cloud_logger=cloud_logger)
+    with mock.patch.object(goodput_module, "_recorder", legacy_recorder):
+      goodput_module.record_checkpoint_save_stats(
+          step=5,
+          directory="gs://bucket/ckpt",
+          checkpoint_manager_blocking_start_time=10,
+          checkpoint_manager_blocking_duration_secs=2,
+          synchronous=1,
+      )
+      # checkpointer_duration_secs=None must default to manager duration so
+      # ml-goodput-measurement 0.2.3 does not raise TypeError.
+      goodput_module.record_checkpoint_restore_stats(
+          step=5,
+          directory="gs://bucket/ckpt",
+          checkpoint_manager_start_time=20,
+          checkpoint_manager_duration_secs=3,
+          checkpointer_duration_secs=None,
+      )
+      # Non-positive durations are dropped without writing.
+      goodput_module.record_checkpoint_save_stats(
+          step=6,
+          directory="/tmp/ckpt",
+          checkpoint_manager_blocking_start_time=30.0,
+          checkpoint_manager_blocking_duration_secs=0.0,
+      )
+      goodput_module.record_checkpoint_restore_stats(
+          step=6,
+          directory="/tmp/ckpt",
+          checkpoint_manager_start_time=30.0,
+          checkpoint_manager_duration_secs=-1.0,
+      )
+    save_entry, restore_entry = [
+        c.args[0] for c in cloud_logger.write_cloud_logging_entry.call_args_list
+    ]
+    self.assertEqual(save_entry["job_name"], "run")
+    self.assertEqual(save_entry["event_type"], "save")
+    self.assertIs(save_entry["synchronous"], True)
+    self.assertIsInstance(
+        save_entry["checkpoint_manager_blocking_duration_secs"], float
+    )
+    self.assertEqual(restore_entry["job_name"], "run")
+    self.assertEqual(restore_entry["event_type"], "restore")
+    self.assertEqual(restore_entry["checkpointer_duration_secs"], 3.0)
+    self.assertIsNone(restore_entry["broadcast_duration_secs"])
+
+  def test_legacy_0_2_missing_cloud_logger_warns_once(self):
+    broken_recorder = types.SimpleNamespace()
+    with mock.patch.object(
+        goodput_module, "_recorder", broken_recorder
+    ), mock.patch.object(goodput_module.logger, "warning") as warning:
+      goodput_module.record_checkpoint_save_stats(
+          step=5,
+          directory="/tmp/ckpt",
+          checkpoint_manager_blocking_start_time=10.0,
+          checkpoint_manager_blocking_duration_secs=1.0,
+      )
+      goodput_module.record_checkpoint_restore_stats(
+          step=5,
+          directory="/tmp/ckpt",
+          checkpoint_manager_start_time=20.0,
+          checkpoint_manager_duration_secs=1.0,
+      )
+    warning.assert_called_once()
+    self.assertIn("_cloud_logger", warning.call_args.args[0])
+
+  def test_real_recorder_and_calculator_integration(self):
+    # Exercises GoodputCheckpointer through the real 0.3.0 GoodputRecorder and
+    # GoodputCalculator across sync, async, pinned (step N + N+1) and restore.
     try:
       from ml_goodput_measurement import goodput as goodput_lib  # pylint: disable=g-import-not-at-top
     except ImportError:
       self.skipTest("ml-goodput-measurement is not installed")
-    fake_cloud_logger = mock.Mock()
+
+    class _InMemoryCloudLogger:
+
+      def __init__(self):
+        self.entries = []
+
+      def write_cloud_logging_entry(self, entry):
+        self.entries.append(entry)
+
+      def read_new_entries(
+          self, last_entry_info, end_time, overlap_seconds, known_entry_ids,
+          start_time=None,
+      ):
+        del last_entry_info, end_time, overlap_seconds, known_entry_ids
+        del start_time
+        ts = datetime.datetime.now(datetime.timezone.utc)
+        ids = [(f"id-{i}", ts) for i in range(len(self.entries))]
+        return list(self.entries), (ts, ids[-1][0]), ids
+
+    mem_logger = _InMemoryCloudLogger()
     recorder = goodput_lib.GoodputRecorder(
         job_name="run",
         logger_name="goodput_run",
         logging_enabled=True,
-        cloud_logger=fake_cloud_logger,
+        cloud_logger=mem_logger,
+    )
+    t0 = 1_700_000_000.0
+    dt = lambda offset: datetime.datetime.fromtimestamp(
+        t0 + offset, tz=datetime.timezone.utc
     )
     with mock.patch.object(goodput_module, "_recorder", recorder):
-      self.assertTrue(self._wrap(_FakeCheckpointer()).save(5))
-    (call,) = fake_cloud_logger.write_cloud_logging_entry.call_args_list
-    self.assertEqual(call.args[0]["event_type"], "save")
-    self.assertEqual(call.args[0]["step"], 5)
+      recorder.record_job_start_time(dt(0))
+      # Restore (3 s) inside [1, 4].
+      fake_load = _FakeCheckpointer()
+      fake_load.load = lambda step=-1: (setattr(self, "step", 1) or True)
+      wrapped_load = self._wrap(fake_load)
+      with mock.patch.object(
+          goodput_checkpointer, "_utc_now", side_effect=[t0 + 1.0, t0 + 4.0]
+      ):
+        self.assertTrue(wrapped_load.load())
+      # Step 1 [5, 17]: sync save of 2 s inside [10, 12].
+      recorder.record_step_start_time(1, dt(5))
+      sync_ckpt = self._wrap(
+          _FakeCheckpointer(async_mode="disabled", interval=1)
+      )
+      with mock.patch.object(
+          goodput_checkpointer,
+          "_utc_now",
+          side_effect=[t0 + 10.0] * 5 + [t0 + 12.0],
+      ):
+        self.assertTrue(sync_ckpt.save(1))
+      # Step 2 [17, 29]: async save of 1 s inside [22, 23].
+      recorder.record_step_start_time(2, dt(17))
+      async_ckpt = self._wrap(_FakeCheckpointer(async_mode="async", interval=2))
+      with mock.patch.object(
+          goodput_checkpointer,
+          "_utc_now",
+          side_effect=[t0 + 22.0] * 5 + [t0 + 23.0],
+      ):
+        self.assertTrue(async_ckpt.save(2))
+      # Step 3 [29, 41]: pinned save of 0.5 s inside [34, 34.5].
+      recorder.record_step_start_time(3, dt(29))
+      pinned_ckpt = self._wrap(
+          _FakeCheckpointer(async_mode="async_with_pinned_mem", interval=3)
+      )
+      with mock.patch.object(
+          goodput_checkpointer,
+          "_utc_now",
+          side_effect=[t0 + 34.0] * 5 + [t0 + 34.5],
+      ):
+        self.assertTrue(pinned_ckpt.save(3))
+      # Step 4 [41, 55]: pinned staging wait of 1.5 s inside [45, 46.5],
+      # flushed immediately by non-saving save(4).
+      recorder.record_step_start_time(4, dt(41))
+      self.step = 4
+      with mock.patch.object(
+          goodput_checkpointer, "_utc_now", side_effect=[t0 + 45.0, t0 + 46.5]
+      ):
+        pinned_ckpt.maybe_wait_for_staging()
+      self.assertFalse(pinned_ckpt.save(4))
+      recorder.record_job_end_time(dt(55))
+
+    calc = goodput_lib.GoodputCalculator(
+        job_name="run",
+        logger_name="goodput_run",
+        cloud_logger=mem_logger,
+        cache_dir=self.create_tempdir().full_path,
+    )
+    _, badput, last_step = calc.get_job_goodput(include_badput_breakdown=True)
+    self.assertEqual(last_step, 4)
+    # Total job time = 55 s; saves = 5.0 s (2+1+0.5+1.5); restore = 3.0 s.
+    self.assertAlmostEqual(
+        badput[goodput_lib.BadputType.UNPRODUCTIVE_CHECKPOINT_SAVE_TIME],
+        5.0 / 55.0 * 100.0,
+        delta=0.1,
+    )
+    self.assertAlmostEqual(
+        badput[goodput_lib.BadputType.UNPRODUCTIVE_CHECKPOINT_RESTORE_TIME],
+        3.0 / 55.0 * 100.0,
+        delta=0.1,
+    )
 
   def test_missing_method_warns_and_rest_still_records(self):
     fake = _FakeCheckpointer()
@@ -500,6 +722,10 @@ class CheckpointerTest(_GoodputTestCase):
       self.assertIn(name, annotations)
     # `_save` calls `_should_save(curr_step, last_step)`.
     inspect.signature(manager._should_save).bind(None, 5, False)  # pylint: disable=protected-access
+    # `_load_checkpoint` accepts `(states, checkpoint_id, from_hf=, ...)`.
+    inspect.signature(manager._load_checkpoint).bind(  # pylint: disable=protected-access
+        None, {}, "/tmp/ckpt", from_hf=False, from_quantized=False
+    )
 
   def test_should_save_signature_change_falls_back_to_plain_save(self):
     fake = _FakeCheckpointer()
@@ -666,6 +892,187 @@ class CommandLineTest(absltest.TestCase):
         f.name for f in dataclasses.fields(tpu_job_config.TPUTrainerConfig)
     }
     self.assertIn("goodput", fields)
+
+
+class TrainTeardownTest(_GoodputTestCase):
+  """Verifies train.start_trainer closes the trainer before goodput.shutdown."""
+
+  def _run_start_trainer(self, *, train_exc=None, create_seed=False):
+    from torchtitan.experiments.tpu import train as train_module  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.distributed import cloud_distributed_utils  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu import workarounds  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.components import unflatten_shim  # pylint: disable=g-import-not-at-top
+
+    events = []
+    real_config_cls = train_module.TpuGraphTrainer.Config
+    cfg = mock.MagicMock(spec=real_config_cls)
+    cfg.model_spec = mock.MagicMock(name="llama3")
+    cfg.model_spec.name = "llama3"
+    cfg.training.max_context_length = 128
+    cfg.goodput = goodput.GoodputConfig(
+        enable_goodput_recording=True,
+        enable_goodput_monitoring=True,
+        job_name="run",
+    )
+    cfg.debug.seed = 42
+    cfg.dump_folder = "/tmp/out"
+    cfg.metrics.save_tb_folder = "tb"
+    cfg.compile.use_scan_layers = False
+    cfg.checkpoint.create_seed_checkpoint = create_seed
+    cfg.checkpoint.enable = True
+    cfg.to_dict.return_value = {}
+
+    class _FakeTrainer:
+
+      Config = real_config_cls
+
+      def __init__(self, config):
+        del config
+        self.model_parts = []
+        self.checkpointer = mock.Mock()
+        self.close_count = 0
+
+      def train(self):
+        events.append("trainer.train")
+        if train_exc is not None:
+          raise train_exc
+
+      def close(self):
+        self.close_count += 1
+        events.append(f"trainer.close(enabled={goodput.enabled()})")
+
+    created = []
+
+    class _TrainerFactory:
+      Config = real_config_cls
+
+      def __new__(cls, config):
+        t = _FakeTrainer(config)
+        created.append(t)
+        return t
+
+    @contextlib.contextmanager
+    def fake_monitor(config, default_tensorboard_dir):
+      del config, default_tensorboard_dir
+      events.append("monitor.start")
+      try:
+        yield
+      finally:
+        events.append("monitor.stop")
+
+    orig_shutdown = goodput.shutdown
+    orig_record_end = goodput.record_end
+
+    def tracked_shutdown():
+      if goodput.enabled():
+        events.append("goodput.shutdown")
+      orig_shutdown()
+
+    def tracked_record_end(event):
+      events.append(f"record_end({event.value})")
+      orig_record_end(event)
+
+    # Process group is initialized during trainer construction, not before.
+    dist_init = mock.MagicMock(side_effect=lambda: bool(created))
+    dist_barrier = mock.MagicMock(
+        side_effect=lambda: events.append("dist.barrier")
+    )
+    dist_destroy = mock.MagicMock(
+        side_effect=lambda: events.append("dist.destroy_process_group")
+    )
+
+    with (
+        mock.patch.dict(os.environ, {"RANK": "0", "WORLD_SIZE": "1"}),
+        mock.patch.object(train_module, "init_logger"),
+        mock.patch.object(train_module, "_fit_rope_to_context"),
+        mock.patch.object(train_module, "profiler_workaround"),
+        mock.patch.object(workarounds, "raise_dynamo_recompile_limits"),
+        mock.patch.object(
+            cloud_distributed_utils, "maybe_validate_multislice_parallelism"
+        ),
+        mock.patch.object(
+            cloud_distributed_utils, "is_multi_slice", return_value=False
+        ),
+        mock.patch.object(train_module, "TpuGraphTrainer", _TrainerFactory),
+        mock.patch.object(
+            train_module.torchtitan.train, "_maybe_enable_min_cost_redistribute"
+        ),
+        mock.patch.object(
+            unflatten_shim,
+            "set_unflatten_seq_len",
+            return_value=contextlib.nullcontext(),
+        ),
+        mock.patch.object(
+            train_module.goodput, "maybe_monitor_goodput", fake_monitor
+        ),
+        mock.patch.object(train_module.goodput, "shutdown", tracked_shutdown),
+        mock.patch.object(
+            train_module.goodput, "record_end", tracked_record_end
+        ),
+        mock.patch.object(
+            train_module.torch.distributed, "is_initialized", dist_init
+        ),
+        mock.patch.object(
+            train_module.torch.distributed, "barrier", dist_barrier
+        ),
+        mock.patch.object(
+            train_module.torch.distributed,
+            "destroy_process_group",
+            dist_destroy,
+        ),
+    ):
+      if train_exc is not None:
+        with self.assertRaises(type(train_exc)):
+          train_module.start_trainer(cfg)
+      else:
+        train_module.start_trainer(cfg)
+    return events, created[0]
+
+  def test_normal_exit_closes_trainer_before_record_end_and_shutdown(self):
+    events, trainer = self._run_start_trainer()
+    self.assertEqual(trainer.close_count, 1)
+    self.assertEqual(
+        events,
+        [
+            "monitor.start",
+            "trainer.train",
+            "trainer.close(enabled=True)",
+            "record_end(job)",
+            "goodput.shutdown",
+            "monitor.stop",
+            "dist.barrier",
+            "dist.destroy_process_group",
+        ],
+    )
+
+  def test_exception_exit_closes_trainer_while_enabled_and_skips_job_end(self):
+    events, trainer = self._run_start_trainer(train_exc=RuntimeError("boom"))
+    self.assertEqual(trainer.close_count, 1)
+    self.assertEqual(
+        events,
+        [
+            "monitor.start",
+            "trainer.train",
+            "trainer.close(enabled=True)",
+            "goodput.shutdown",
+            "monitor.stop",
+        ],
+    )
+
+  def test_seed_checkpoint_closes_trainer_and_skips_record_end(self):
+    events, trainer = self._run_start_trainer(create_seed=True)
+    self.assertEqual(trainer.close_count, 1)
+    self.assertEqual(
+        events,
+        [
+            "monitor.start",
+            "trainer.close(enabled=True)",
+            "goodput.shutdown",
+            "monitor.stop",
+            "dist.barrier",
+            "dist.destroy_process_group",
+        ],
+    )
 
 
 if __name__ == "__main__":

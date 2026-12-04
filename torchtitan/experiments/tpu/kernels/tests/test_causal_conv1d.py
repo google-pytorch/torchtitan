@@ -206,8 +206,8 @@ class CausalConv1dTest(base_device_test.BaseAcceleratorDeviceTest):
 
   @parameterized.named_parameters(
       ("single_tile", 128, ((31, 64), (63,))),
-      # 8192 rows run as two 4096-row segmented tiles: documents start just
-      # before, on and just after the tile edge.
+      # 8192 rows run as several segmented tiles (4096 rows on TPU7x, 2048 on
+      # v6): documents start just before, on and just after a tile edge.
       ("tile_edges", 8192, ((4095, 4096, 4097), (4000, 8191))),
   )
   def test_segmented_matches_reference(self, seq_len, seg_starts):

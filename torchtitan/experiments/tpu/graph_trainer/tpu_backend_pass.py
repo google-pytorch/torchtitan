@@ -542,9 +542,7 @@ def _demote_unused_gdn_residuals_pass(
     unchanged.
     """
     del example_inputs
-    ns = getattr(torch.ops, "tt_qwen35", None)
-    if ns is None:
-        return gm
+    ns = torch.ops.tt_qwen35
     changed = False
     for node in list(gm.graph.nodes):
         if node.op != "call_function":

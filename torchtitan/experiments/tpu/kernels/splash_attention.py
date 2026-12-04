@@ -650,6 +650,19 @@ def splash_sdpa(
   return result
 
 
+def _env_block(name: str, default: int, seq_len: int) -> int:
+  """Block size from env ``name``, or ``default`` if unset/invalid.
+
+  Values that are empty, non-positive or do not divide ``seq_len`` fall back
+  to ``default``; the result is capped at ``seq_len``.
+  """
+  raw = os.environ.get(name, "").strip()
+  value = int(raw) if raw.lstrip("-").isdigit() else 0
+  if value <= 0 or seq_len % min(value, seq_len) != 0:
+    value = default
+  return min(value, seq_len)
+
+
 def splash_block_size_for(
     seq_len: int, max_block_size: int = 512, min_block_size: int = 128
 ) -> int:
@@ -815,26 +828,20 @@ class SplashAttention(nn.Module):
       # pylint: disable-next=g-import-not-at-top
       from torchtitan.experiments.tpu.kernels import tokamax_splash_attention
 
-      tk_block = block or int(os.environ.get("TT_SPLASH_MAX_BLOCK", "2048"))
-      tk_block = min(tk_block, seq_len)
-      tk_bq = min(
-          int(os.environ.get("TT_SPLASH_BLOCK_Q", str(tk_block))), seq_len
+      tk_block = block or splash_block_size_for(
+          seq_len, max_block_size=max_block or 2048
       )
-      tk_bkv = min(
-          int(os.environ.get("TT_SPLASH_BLOCK_KV", str(tk_block))), seq_len
-      )
+      tk_block = min(tk_block or seq_len, seq_len)
+      tk_bq = _env_block("TT_SPLASH_BLOCK_Q", tk_block, seq_len)
+      tk_bkv = _env_block("TT_SPLASH_BLOCK_KV", tk_block, seq_len)
       tk_comp = min(
-          tk_bkv, int(os.environ.get("TT_SPLASH_MAX_COMPUTE_BLOCK", "1024"))
+          tk_bkv, _env_block("TT_SPLASH_MAX_COMPUTE_BLOCK", 1024, tk_bkv)
       )
-      tk_bq_dkv = min(
-          int(os.environ.get("TT_SPLASH_BLOCK_Q_DKV", str(tk_bkv))), seq_len
-      )
-      tk_bkv_dkv = int(os.environ.get("TT_SPLASH_BLOCK_KV_DKV", str(tk_bkv)))
-      if tk_bkv_dkv <= 0 or seq_len % tk_bkv_dkv != 0:
-        tk_bkv_dkv = tk_bkv
+      tk_bq_dkv = _env_block("TT_SPLASH_BLOCK_Q_DKV", tk_bkv, seq_len)
+      tk_bkv_dkv = _env_block("TT_SPLASH_BLOCK_KV_DKV", tk_bkv, seq_len)
       tk_dkv_comp = min(
           tk_bkv_dkv,
-          int(os.environ.get("TT_SPLASH_DKV_COMPUTE_BLOCK", str(tk_comp))),
+          _env_block("TT_SPLASH_DKV_COMPUTE_BLOCK", tk_comp, tk_bkv_dkv),
       )
       tk_layout = os.environ.get("TT_TOKAMAX_LAYOUT", "HEAD_DIM_MINOR")
       tokamax_splash_attention.TokamaxConfig.update(

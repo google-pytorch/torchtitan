@@ -2665,6 +2665,29 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     y2.backward(grad_out)
     torch.testing.assert_close(scores1.grad, scores2.grad)
 
+    # `vpu_gather_bwd` is a router config field (default off) that selects
+    # `_DistinctRowGather` on TPU.
+    router_cfg = TokenChoiceTopKRouter.Config(
+        num_experts=4,
+        top_k=2,
+        gate=RouterGateLinear.Config(in_features=16, out_features=4),
+    )
+    self.assertFalse(router_cfg.build().vpu_gather_bwd)
+    router_cfg.vpu_gather_bwd = True
+    router = router_cfg.build()
+    self.assertTrue(router.vpu_gather_bwd)
+    with torch.no_grad():
+      router.gate.weight.normal_()
+    router = router.to(self.accelerator_device)
+    with mock.patch.object(
+        _DistinctRowGather, "apply", wraps=_DistinctRowGather.apply
+    ) as gather:
+      router(torch.randn(6, 16, device=self.accelerator_device), None)
+    # Ignored off TPU.
+    self.assertEqual(
+        gather.call_count, int(self.accelerator_device.type == "tpu")
+    )
+
     moe_cfg = MoE.Config(
         num_experts=4,
         load_balance_coeff=1e-3,

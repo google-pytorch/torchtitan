@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 from typing import Literal
 
 import spmd_types as spmd
@@ -584,6 +583,10 @@ class TokenChoiceTopKRouter(Module):
         directly, skipping that scatter, which is slow on TPU. The map is still
         built when ``aux_loss`` consumes it: any aux loss except the batch-wise
         MoELoadBalanceAuxLoss, which counts the top-k ids itself."""
+        vpu_gather_bwd: bool = False
+        """TPU only: gather the top-k scores with ``_DistinctRowGather``, whose
+        backward is a sum of ``K`` one-hot ``where`` masks on the VPU instead of
+        the scatter-add XLA emits for ``gather``'s VJP. Ignored off TPU."""
         _debug_force_load_balance: bool = False
 
     def __init__(self, config: Config):
@@ -606,6 +609,7 @@ class TokenChoiceTopKRouter(Module):
         self.build_routing_map = (
             config.token_count_impl == "routing_map" or aux_loss_needs_map
         )
+        self.vpu_gather_bwd = config.vpu_gather_bwd
         self._debug_force_load_balance = config._debug_force_load_balance
 
     def _debug_force_load_balance_routing(
@@ -734,10 +738,7 @@ class TokenChoiceTopKRouter(Module):
 
             # The expert bias is only used for routing. The gating value is
             # still derived from the original scores.
-            if (
-                scores_TE.device.type == "tpu"
-                and os.environ.get("TT_MOE_VPU_GATHER_BWD", "0") == "1"
-            ):
+            if self.vpu_gather_bwd and scores_TE.device.type == "tpu":
                 tc = spmd.is_type_checking()
                 if tc:
                     scores_type = (
@@ -952,9 +953,10 @@ class _DistinctRowGather(torch.autograd.Function):
 
     The backward builds the ``(T, E)`` gradient as a sum of ``K`` one-hot
     ``where`` masks on the VPU instead of the scatter-add XLA emits for
-    ``gather``'s VJP. Opt-in on TPU with ``TT_MOE_VPU_GATHER_BWD=1``. The name
-    refers to the router's top-k ids, which are distinct per row; duplicate
-    ids in a row are still handled (their masks add up, as in scatter-add).
+    ``gather``'s VJP. Opt-in on TPU with ``TokenChoiceTopKRouter.Config``'s
+    ``vpu_gather_bwd``. The name refers to the router's top-k ids, which are
+    distinct per row; duplicate ids in a row are still handled (their masks add
+    up, as in scatter-add).
     """
 
     @staticmethod

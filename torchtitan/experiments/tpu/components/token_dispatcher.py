@@ -28,7 +28,6 @@ bounds on each).
 
 from dataclasses import dataclass, replace
 import math
-import os
 from typing import Literal, get_args
 import weakref
 
@@ -45,7 +44,7 @@ from torch.distributed._composable.fsdp import FSDPModule
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
 from torch.fx.traceback import annotate, annotate_fn
 
-from torchtitan.config import derive
+from torchtitan.config import derive, override
 from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh
 from torchtitan.experiments.tpu.kernels.route_score import route_score_grad
 from torchtitan.experiments.tpu.components.remat_regions import (
@@ -54,7 +53,11 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     MOE_ROE_ROUTING,
     MOE_ROUTING,
 )
-from torchtitan.models.common.moe import _tokens_per_expert, RoutedExperts
+from torchtitan.models.common.moe import (
+    _tokens_per_expert,
+    RoutedExperts,
+    TokenChoiceTopKRouter,
+)
 from torchtitan.models.common.token_dispatcher import (
     AllToAllDispatchMetadata,
     AllToAllTokenDispatcher,
@@ -511,11 +514,6 @@ def scale_route_weights(
   return _ScaleRouteWeights.apply(routed_output_ND, scores_N)
 
 
-def _reuse_inverse_perm() -> bool:
-  """Whether EP=1 combine reuses dispatch's inverse route permutation."""
-  return os.environ.get("TT_MOE_REUSE_INVERSE_PERM", "0") == "1"
-
-
 class _StableGroupedReduce(torch.autograd.Function):
   """Combine a dropless EP=1 route set without collision scatter autograd.
 
@@ -543,24 +541,24 @@ class _StableGroupedReduce(torch.autograd.Function):
   """
 
   @staticmethod
-  def forward(ctx, src_ND, index_N, top_k, inverse_N=None):
+  def forward(
+      ctx, src_ND, index_N, top_k, inverse_N=None, bf16_combine=False
+  ):
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(index_N)
-    # Opt-in knobs (TT_MOE_REUSE_INVERSE_PERM, TT_MOE_BF16_COMBINE) used by the
-    # DeepSWE RL recipe: reuse dispatch's inverse permutation instead of a
-    # second argsort, and sum the top-k routes in BF16. Both change the
-    # accumulation order/precision, so they stay off by default.
-    if inverse_N is not None and _reuse_inverse_perm():
+    # Opt-in dispatcher options (`reuse_inverse_perm`, `bf16_combine` on
+    # `TpuAllToAllTokenDispatcher.Config`) used by the DeepSWE RL recipe: reuse
+    # dispatch's inverse permutation (passed as `inverse_N` only when enabled)
+    # instead of a second argsort, and sum the top-k routes in BF16. Both
+    # change the accumulation order/precision, so they stay off by default.
+    if inverse_N is not None:
       permutation_N = inverse_N
     else:
       permutation_N = torch.argsort(index_N, stable=True)
     grouped_TKD = torch.index_select(src_ND, 0, permutation_N).reshape(
         -1, top_k, src_ND.shape[1]
     )
-    if (
-        os.environ.get("TT_MOE_BF16_COMBINE", "0") == "1"
-        and src_ND.dtype == torch.bfloat16
-    ):
+    if bf16_combine and src_ND.dtype == torch.bfloat16:
       return grouped_TKD.sum(dim=1)
     return grouped_TKD.float().sum(dim=1).to(src_ND.dtype)
 
@@ -570,7 +568,7 @@ class _StableGroupedReduce(torch.autograd.Function):
     grad_src_ND = None
     if grad_output_TD is not None:
       grad_src_ND = torch.index_select(grad_output_TD, 0, index_N)
-    return grad_src_ND, None, None, None
+    return grad_src_ND, None, None, None, None
 
 
 def stable_grouped_reduce(
@@ -578,9 +576,17 @@ def stable_grouped_reduce(
     index_N: torch.Tensor,
     top_k: int,
     inverse_N: torch.Tensor | None = None,
+    *,
+    bf16_combine: bool = False,
 ) -> torch.Tensor:
-  """Reduce fixed-K routes by token with FP32 or BF16 accumulation."""
-  return _StableGroupedReduce.apply(src_ND, index_N, top_k, inverse_N)
+  """Reduce fixed-K routes by token with FP32 or BF16 accumulation.
+
+  ``inverse_N``, when given, is used as the token sort instead of an argsort
+  of ``index_N``. ``bf16_combine`` sums BF16 routes in BF16 instead of FP32.
+  """
+  return _StableGroupedReduce.apply(
+      src_ND, index_N, top_k, inverse_N, bf16_combine
+  )
 
 
 class _LocalReorder(torch.autograd.Function):
@@ -610,7 +616,15 @@ class _LocalReorder(torch.autograd.Function):
   """
 
   @staticmethod
-  def forward(ctx, x_TD, scores_TK, permutation_N, top_k, inverse_N=None):
+  def forward(
+      ctx,
+      x_TD,
+      scores_TK,
+      permutation_N,
+      top_k,
+      inverse_N=None,
+      bf16_combine=False,
+  ):
     ctx.set_materialize_grads(False)
     if inverse_N is None:
       inverse_N = torch.argsort(permutation_N)
@@ -619,6 +633,7 @@ class _LocalReorder(torch.autograd.Function):
     ctx.input_shape = x_TD.shape
     ctx.score_shape = scores_TK.shape
     ctx.top_k = top_k
+    ctx.bf16_combine = bf16_combine
     ctx.mark_non_differentiable(token_indices_N)
     return (
         torch.index_select(x_TD, 0, token_indices_N),
@@ -632,10 +647,7 @@ class _LocalReorder(torch.autograd.Function):
     grad_x_TD = None
     if grad_routed_ND is not None:
       grad_x_TD = torch.index_select(grad_routed_ND, 0, inverse_N)
-      if (
-          os.environ.get("TT_MOE_BF16_COMBINE", "0") == "1"
-          and grad_routed_ND.dtype == torch.bfloat16
-      ):
+      if ctx.bf16_combine and grad_routed_ND.dtype == torch.bfloat16:
         grad_x_TD = grad_x_TD.reshape(
             ctx.input_shape[0], ctx.top_k, ctx.input_shape[1]
         ).sum(dim=1)
@@ -651,7 +663,7 @@ class _LocalReorder(torch.autograd.Function):
       grad_scores_TK = torch.index_select(
           grad_scores_N, 0, inverse_N
       ).reshape(ctx.score_shape)
-    return grad_x_TD, grad_scores_TK, None, None, None
+    return grad_x_TD, grad_scores_TK, None, None, None, None
 
 
 def local_reorder(
@@ -661,18 +673,23 @@ def local_reorder(
     top_k: int,
     *,
     return_inverse: bool = False,
+    bf16_combine: bool = False,
 ) -> tuple[torch.Tensor, ...]:
   """Sort routes by expert while keeping all gathers row-indexed.
 
   With ``return_inverse``, also returns the inverse route permutation (used by
-  ``TT_MOE_REUSE_INVERSE_PERM``); otherwise ``_LocalReorder`` computes it.
+  ``TpuAllToAllTokenDispatcher.Config.reuse_inverse_perm``); otherwise
+  ``_LocalReorder`` computes it. ``bf16_combine`` sums the token gradient's
+  top-k copies in BF16 instead of FP32.
   """
   # Marked so that a selective memory policy can save the sort order. The
   # inverse stays outside the region, so the policy never saves it.
   with annotate_region(MOE_ROUTING):
     permutation_N = torch.argsort(expert_ids_TK.reshape(-1), stable=True)
   inverse_N = torch.argsort(permutation_N) if return_inverse else None
-  out = _LocalReorder.apply(x_TD, scores_TK, permutation_N, top_k, inverse_N)
+  out = _LocalReorder.apply(
+      x_TD, scores_TK, permutation_N, top_k, inverse_N, bf16_combine
+  )
   if return_inverse:
     return (*out, inverse_N)
   return out
@@ -729,6 +746,14 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # again in backward); with the 3D view only the rank-local `[T, D]`
     # tokens are relayouted. Pure layout change: values are identical.
     roe_3d_tokens: bool = False
+    # EP = 1 only: carry local dispatch's inverse route permutation to combine
+    # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
+    # values; off by default because it changes the scheduled graph.
+    reuse_inverse_perm: bool = False
+    # Sum each token's top-k BF16 routes in BF16 instead of FP32, in the
+    # combine forward and in the local reorder's token-gradient backward.
+    # Changes accumulation precision, so off by default.
+    bf16_combine: bool = False
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -761,6 +786,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_reduce_block_size = config.roe_reduce_block_size
     self.roe_zero_pad_tail = config.roe_zero_pad_tail
     self.roe_3d_tokens = config.roe_3d_tokens
+    self.reuse_inverse_perm = config.reuse_inverse_perm
+    self.bf16_combine = config.bf16_combine
     self._scale_before_down_proj = False
     self._ep_rank_holder_ref: weakref.ReferenceType | None = None
     self._ep_local_rank_buf: torch.Tensor | None = None
@@ -976,6 +1003,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         topk_expert_ids_TK,
         self.top_k,
         return_inverse=return_inverse,
+        bf16_combine=self.bf16_combine,
     )
 
   def _empty_ring_of_experts_dispatch(
@@ -1259,8 +1287,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           | TpuEpDispatchMetadata
       ),
   ]:
-    if self.ep_mesh is None and _reuse_inverse_perm():
-      # TT_MOE_REUSE_INVERSE_PERM: carry the inverse permutation to combine.
+    if self.ep_mesh is None and self.reuse_inverse_perm:
+      # `reuse_inverse_perm`: carry the inverse permutation to combine.
       (
           routed_input_RD,
           token_indices_experts_sorted_N,
@@ -1519,6 +1547,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         metadata.token_indices_experts_sorted_N,
         self.top_k,
         inverse_N=getattr(metadata, "inverse_permutation_N", None),
+        bf16_combine=self.bf16_combine,
     )
 
 
@@ -1999,6 +2028,7 @@ class TpuRoutedExperts(RoutedExperts):
         metadata.token_indices_experts_sorted_N,
         self.token_dispatcher.top_k,
         inverse_N=getattr(metadata, "inverse_permutation_N", None),
+        bf16_combine=getattr(self.token_dispatcher, "bf16_combine", False),
     )
 
 
@@ -2115,8 +2145,58 @@ class TpuTokenDispatcherConverter(ModelConfigConverter):
     return model_config
 
 
+@override(
+    target=TpuAllToAllTokenDispatcher.Config,
+    description="Set the TPU MoE dispatcher's opt-in EP=1 combine options.",
+)
+def tpu_moe_dispatch_options(
+    cfg: TpuAllToAllTokenDispatcher.Config,
+    *,
+    reuse_inverse_perm: bool = False,
+    bf16_combine: bool = False,
+) -> TpuAllToAllTokenDispatcher.Config:
+  """Sets the opt-in fields on ``TpuAllToAllTokenDispatcher.Config``.
+
+  For example ``(TPU_MOE_DISPATCH_OPTIONS_OVERRIDE, {"bf16_combine": True})``
+  in ``override.imports`` sums the top-k routes in BF16 on every MoE layer.
+
+  Args:
+    cfg: The dispatcher config to update.
+    reuse_inverse_perm: See ``TpuAllToAllTokenDispatcher.Config``.
+    bf16_combine: See ``TpuAllToAllTokenDispatcher.Config``.
+
+  Returns:
+    A copy of ``cfg`` with the given fields.
+  """
+  return replace(
+      cfg, reuse_inverse_perm=reuse_inverse_perm, bf16_combine=bf16_combine
+  )
+
+
+@override(
+    target=TokenChoiceTopKRouter.Config,
+    description="Use the scatter-free VPU backward for the router's gather.",
+)
+def tpu_moe_router_vpu_gather_bwd(
+    cfg: TokenChoiceTopKRouter.Config, *, enabled: bool = True
+) -> TokenChoiceTopKRouter.Config:
+  """Sets ``vpu_gather_bwd`` on ``TokenChoiceTopKRouter.Config``."""
+  return replace(cfg, vpu_gather_bwd=enabled)
+
+
+# `override.imports` targets for the two overrides above.
+TPU_MOE_DISPATCH_OPTIONS_OVERRIDE = (
+    f"{__name__}.{tpu_moe_dispatch_options.__name__}"
+)
+TPU_MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE = (
+    f"{__name__}.{tpu_moe_router_vpu_gather_bwd.__name__}"
+)
+
+
 __all__ = [
     "EpTransport",
+    "TPU_MOE_DISPATCH_OPTIONS_OVERRIDE",
+    "TPU_MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE",
     "TpuAllToAllTokenDispatcher",
     "TpuEpDispatchMetadata",
     "TpuRaggedDispatchMetadata",

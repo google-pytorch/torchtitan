@@ -86,8 +86,9 @@ def select_route_permutations(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
     and combine's token sort), so an op or module FQN alone cannot pick this
     one; the dispatcher computes it inside an ``annotate_region`` block instead.
     Everything the block marks is returned. The inverse permutation (including
-    the one ``local_reorder`` returns under ``TT_MOE_REUSE_INVERSE_PERM=1``) is
-    computed outside the block, so this policy never saves it.
+    the one ``local_reorder`` returns under the dispatcher's
+    ``reuse_inverse_perm=True``) is computed outside the block, so this policy
+    never saves it.
     ``MUST_SAVE`` only stops a node from being recomputed for backward, and
     data dependencies decide what stays live, so a marked node that backward
     never reads is still freed after its last forward use. Such nodes do show

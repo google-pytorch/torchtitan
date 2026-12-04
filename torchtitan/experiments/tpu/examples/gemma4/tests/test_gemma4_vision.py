@@ -8,9 +8,14 @@ from torchtitan.experiments.tpu.examples.gemma4 import (
     _build_flavor_config,
     gemma4_large_vision_configs,
 )
+from torchtitan.experiments.tpu.examples.gemma4.model import (
+    Gemma4Model,
+    Gemma4MultimodalModel,
+)
 from torchtitan.experiments.tpu.examples.gemma4.state_dict_adapter import (
     Gemma4StateDictAdapter,
 )
+from torchtitan.models.common.decoder import Decoder
 
 # Tiny tower of the ``testmodel_mm`` flavor: 4 x 4 pixel patches, 3 x 3 pooling.
 _PATCH_DIM = 3 * 4 * 4
@@ -111,13 +116,14 @@ class TestGemma4VisionEncoder(absltest.TestCase):
         self.assertIsNotNone(param.grad, name)
         self.assertGreater(param.grad.abs().sum().item(), 0.0, name)
 
-  def test_text_only_model_has_no_vision_tower(self):
+  def test_text_only_model_is_unchanged(self):
     model = _build_flavor_config("testmodel").build()
-    self.assertIsNone(model.vision_encoder)
-    self.assertIsNone(model.embed_vision)
-    pixel_values, position_ids = _make_images([(3, 3)], budget=9)
-    with self.assertRaisesRegex(ValueError, "without a vision tower"):
-      model.encode_images(pixel_values, position_ids)
+    self.assertIs(type(model), Gemma4Model)
+    # Layer stacking (tpu_model_class) needs the stock Decoder forward.
+    self.assertIs(Gemma4Model.forward, Decoder.forward)
+    self.assertFalse(hasattr(model, "vision_encoder"))
+    mm_model = _build_flavor_config("testmodel_mm").build()
+    self.assertIsInstance(mm_model, Gemma4MultimodalModel)
 
   def test_large_tower_shapes(self):
     vision_encoder, embed_vision = gemma4_large_vision_configs(text_dim=5376)

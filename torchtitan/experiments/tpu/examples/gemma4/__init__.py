@@ -21,6 +21,7 @@ from torchtitan.models.common.moe import MoELoadBalanceAuxLoss, RoutedExperts
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.param_init import skip_param_init
 from torchtitan.models.muse_glimmer.model import SoftCappedLinear
+from torchtitan.config import derive
 from torchtitan.models.utils import validate_converter_order
 from torchtitan.protocols.model import ModelConfigConverter
 from torchtitan.protocols.model_spec import ModelSpec
@@ -33,6 +34,7 @@ from .model import (
     Gemma4FeedForward,
     Gemma4MoE,
     Gemma4Model,
+    Gemma4MultimodalModel,
     Gemma4RoPE,
     Gemma4Router,
     Gemma4TransformerBlock,
@@ -59,6 +61,7 @@ __all__ = [
     "Gemma4StateDictAdapter",
     "Gemma4TransformerBlock",
     "Gemma4MultimodalEmbedder",
+    "Gemma4MultimodalModel",
     "Gemma4VisionEncoder",
     "gemma4_vision_configs",
     "gemma4_large_vision_configs",
@@ -451,10 +454,10 @@ def gemma4_large_vision_configs(
     )
 
 
-def _testmodel_mm(attn_backend: str = "sdpa") -> Gemma4Model.Config:
+def _testmodel_mm(attn_backend: str = "sdpa") -> Gemma4MultimodalModel.Config:
     """``testmodel`` with a tiny vision tower (4 x 4 pixel patches)."""
     config = _testmodel(attn_backend=attn_backend)
-    config.vision_encoder, config.embed_vision = gemma4_vision_configs(
+    vision_encoder, embed_vision = gemma4_vision_configs(
         text_dim=config.dim,
         dim=32,
         n_layers=2,
@@ -463,7 +466,12 @@ def _testmodel_mm(attn_backend: str = "sdpa") -> Gemma4Model.Config:
         patch_size=4,
         position_embedding_size=64,
     )
-    return config
+    return derive(
+        config,
+        Gemma4MultimodalModel.Config,
+        vision_encoder=vision_encoder,
+        embed_vision=embed_vision,
+    )
 
 
 def _testmodel_moe(

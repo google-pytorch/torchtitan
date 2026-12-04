@@ -150,7 +150,10 @@ class Gemma4StateDictAdapter(StateDictAdapter):
             "model.language_model.norm.weight": "norm.weight",
             "lm_head.weight": "lm_head.weight",
         }
-        self._has_vision: bool = model_config.vision_encoder is not None
+        # Set for Gemma4MultimodalModel.Config only.
+        self._has_vision: bool = (
+            getattr(model_config, "vision_encoder", None) is not None
+        )
         if self._has_vision:
             self.from_hf_map.update(_VISION_FROM_HF_MAP)
 

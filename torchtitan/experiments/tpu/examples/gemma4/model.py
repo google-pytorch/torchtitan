@@ -640,10 +640,6 @@ class Gemma4Model(Decoder):
         vocab_size: int = 262144
         enable_weight_tying: bool = True
         sliding_window_size: int = 1024
-        # Image input: the vision tower and its projector into the text
-        # embedding space. Both None for a text-only model.
-        vision_encoder: Gemma4VisionEncoder.Config | None = None
-        embed_vision: Gemma4MultimodalEmbedder.Config | None = None
 
         def update_from_config(
             self,
@@ -675,11 +671,6 @@ class Gemma4Model(Decoder):
             if parallelism.context_parallel_degree > 1:
                 raise NotImplementedError(
                     "Context parallelism is not supported for Gemma4 on TPU yet."
-                )
-            if self.vision_encoder is not None and tp > 1:
-                raise NotImplementedError(
-                    "Tensor parallelism is not supported for the Gemma4 "
-                    "vision tower yet."
                 )
 
             if hasattr(config_utils, "moe_load_balance_aux_loss_configs"):
@@ -843,41 +834,6 @@ class Gemma4Model(Decoder):
     def __init__(self, config: Config) -> None:
         super().__init__(config)
         self.sliding_window_size = config.sliding_window_size
-        if (config.vision_encoder is None) != (config.embed_vision is None):
-            raise ValueError(
-                "vision_encoder and embed_vision must be set together."
-            )
-        self.vision_encoder: Gemma4VisionEncoder | None = (
-            config.vision_encoder.build()
-            if config.vision_encoder is not None
-            else None
-        )
-        self.embed_vision: Gemma4MultimodalEmbedder | None = (
-            config.embed_vision.build()
-            if config.embed_vision is not None
-            else None
-        )
-
-    def encode_images(
-        self,
-        pixel_values: torch.Tensor,
-        pixel_position_ids: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode padded image patches into text-space soft tokens.
-
-        Args:
-            pixel_values: ``(N, P, 3 * patch_size**2)`` patches in ``[0, 1]``.
-            pixel_position_ids: ``(N, P, 2)`` patch ``(x, y)`` positions, with
-                ``(-1, -1)`` for padding patches.
-
-        Returns:
-            ``(soft_tokens, valid)``: ``(N, L, dim)`` embeddings and the
-            ``(N, L)`` mask of the rows that hold image content.
-        """
-        if self.vision_encoder is None or self.embed_vision is None:
-            raise ValueError("This Gemma4Model was built without a vision tower.")
-        soft_tokens, valid = self.vision_encoder(pixel_values, pixel_position_ids)
-        return self.embed_vision(soft_tokens), valid
 
     def get_attention_masks(
         self,
@@ -921,6 +877,59 @@ class Gemma4Model(Decoder):
         )
 
 
+class Gemma4MultimodalModel(Gemma4Model):
+    """``Gemma4Model`` with a vision tower, for image input.
+
+    A subclass, so that text-only ``Gemma4Model`` is unchanged and keeps the
+    stock ``Decoder`` forward. ``encode_images`` runs the tower and its
+    projector; the decoder forward does not consume the soft tokens yet.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Gemma4Model.Config):
+        vision_encoder: Gemma4VisionEncoder.Config
+        # Projects the tower's soft tokens into the text embedding space.
+        embed_vision: Gemma4MultimodalEmbedder.Config
+
+        def update_from_config(
+            self,
+            *,
+            config,
+            **kwargs,
+        ) -> None:
+            Gemma4Model.Config.update_from_config(self, config=config, **kwargs)
+            # The tower has no sharding config yet.
+            if config.parallelism.tensor_parallel_degree > 1:
+                raise NotImplementedError(
+                    "Tensor parallelism is not supported for the Gemma4 "
+                    "vision tower yet."
+                )
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.vision_encoder = config.vision_encoder.build()
+        self.embed_vision = config.embed_vision.build()
+
+    def encode_images(
+        self,
+        pixel_values: torch.Tensor,
+        pixel_position_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode padded image patches into text-space soft tokens.
+
+        Args:
+            pixel_values: ``(N, P, 3 * patch_size**2)`` patches in ``[0, 1]``.
+            pixel_position_ids: ``(N, P, 2)`` patch ``(x, y)`` positions, with
+                ``(-1, -1)`` for padding patches.
+
+        Returns:
+            ``(soft_tokens, valid)``: ``(N, L, dim)`` embeddings and the
+            ``(N, L)`` mask of the rows that hold image content.
+        """
+        soft_tokens, valid = self.vision_encoder(pixel_values, pixel_position_ids)
+        return self.embed_vision(soft_tokens), valid
+
+
 __all__ = [
     "FusedQKVLinearKeqV",
     "Gemma4Attention",
@@ -928,6 +937,7 @@ __all__ = [
     "Gemma4FeedForward",
     "Gemma4MoE",
     "Gemma4Model",
+    "Gemma4MultimodalModel",
     "Gemma4RoPE",
     "Gemma4Router",
     "Gemma4TransformerBlock",

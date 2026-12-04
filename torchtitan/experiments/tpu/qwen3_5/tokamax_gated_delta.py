@@ -915,6 +915,8 @@ def tokamax_conv_gated_delta(
     value_head_dim: int,
     chunk_size: int | None = None,
     pallas_conv: bool = True,
+    allow_tiled: bool = True,
+    allow_segmented: bool = True,
 ) -> torch.Tensor:
   """Causal conv1d + GatedDeltaNet via ``tokamax.ops.gated_delta_net``.
 
@@ -928,13 +930,22 @@ def tokamax_conv_gated_delta(
   and a backward that also reduces the weight gradient), which costs more than
   the Pallas kernels and keeps a convolved copy of ``qkv`` among its residuals.
   With ``pallas_conv=False``, Tokamax applies the conv1d + SiLU itself.
+  ``allow_tiled`` / ``allow_segmented`` select the Pallas conv kernel variants
+  as in ``causal_conv_silu`` (``TpuInnerGatedDeltaNet`` passes them from its
+  ``causal_conv1d`` config).
   """
   _require_tokamax_gdn()
   num_k_heads = query_BSC.shape[-1] // key_head_dim
   num_v_heads = value_BSC.shape[-1] // value_head_dim
   if pallas_conv:
     query_BSC, key_BSC, value_BSC = (
-        causal_conv_silu(x_BSC, weight_C1W, segment_ids_BS)
+        causal_conv_silu(
+            x_BSC,
+            weight_C1W,
+            segment_ids_BS,
+            allow_tiled=allow_tiled,
+            allow_segmented=allow_segmented,
+        )
         for x_BSC, weight_C1W in (
             (query_BSC, conv_q_weight_C1W),
             (key_BSC, conv_k_weight_C1W),
@@ -1278,8 +1289,14 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
       *,
       key_head_dim: int,
       value_head_dim: int,
+      allow_tiled: bool = True,
+      allow_segmented: bool = True,
   ) -> torch.Tensor | None:
-    """Fused conv1d + GDN via ``tokamax.ops.gated_delta_net``, or None."""
+    """Fused conv1d + GDN via ``tokamax.ops.gated_delta_net``, or None.
+
+    ``allow_tiled`` / ``allow_segmented`` select the Pallas conv kernel
+    variants when ``fused_gdn_pallas_conv`` (see ``causal_conv_silu``).
+    """
     if not self.use_fused_gdn:  # Guards direct callers.
       return None
     width = conv_q_weight_C1W.shape[-1]
@@ -1326,6 +1343,8 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
         value_head_dim=value_head_dim,
         chunk_size=self.gdn_chunk_size or _KERNEL_CHUNK,
         pallas_conv=self.fused_gdn_pallas_conv,
+        allow_tiled=allow_tiled,
+        allow_segmented=allow_segmented,
     )
 
   def recurrence(

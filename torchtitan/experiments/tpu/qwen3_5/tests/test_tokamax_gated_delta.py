@@ -1050,6 +1050,63 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
         torch.testing.assert_close(qkv, torch.cat([q, k, v], dim=-1))
 
   @parameterized.named_parameters(
+      ("defaults", True, True),
+      ("untiled_unsegmented", False, False),
+      ("segmented_only", False, True),
+  )
+  def test_fused_gdn_honors_causal_conv1d_config(
+      self, tiled: bool, segmented: bool
+  ):
+    """``causal_conv1d`` config reaches the fused path's Pallas conv (CPU)."""
+    seq_len = 16
+    config = qwen3_5_tpu.model_registry("debugmodel", seq_len=seq_len).model
+    delta_cfg = config.layers[0].delta_net
+    inner_cfg = delta_cfg.inner_gated_delta_net
+    inner_cfg.causal_conv1d = gated_delta.PallasCausalConv1d.Config(
+        tiled=tiled, segmented=segmented
+    )
+    inner_cfg.kernel = tokamax_gated_delta.TokamaxGatedDeltaKernel.Config(
+        use_fused_gdn=True
+    )
+    with mock.patch.object(
+        tokamax_gated_delta, "supports_current_tpu", return_value=False
+    ):
+      gdn = delta_cfg.build()
+    gdn.init_states(buffer_device=torch.device("cpu"))
+    kernel = gdn.inner_gated_delta_net.kernel
+
+    def fake_fwd(qkv_BSC, *args):
+      # Static args end with (num_v_heads, key_head_dim, value_head_dim,
+      # chunk_size, apply_conv).
+      num_v_heads, value_head_dim = args[-5], args[-3]
+      return torch.zeros(*qkv_BSC.shape[:2], num_v_heads, value_head_dim)
+
+    x = torch.randn(seq_len, config.dim)
+    positions = torch.cat([torch.arange(6), torch.arange(seq_len - 6)])
+    with (
+        torch.no_grad(),
+        set_unflatten_seq_len(seq_len),
+        mock.patch.object(kernel, "_unsupported_fused_gdn", return_value=None),
+        mock.patch.object(tokamax_gated_delta, "_require_tokamax_gdn"),
+        mock.patch.object(
+            tokamax_gated_delta, "_tokamax_gdn_segments_fwd",
+            side_effect=fake_fwd,
+        ) as fwd_mock,
+        mock.patch.object(
+            tokamax_gated_delta,
+            "causal_conv_silu",
+            wraps=gated_delta.causal_conv_silu,
+        ) as conv_mock,
+    ):
+      gdn(x, positions=positions)
+    fwd_mock.assert_called_once()
+    self.assertEqual(conv_mock.call_count, 3)
+    for call in conv_mock.call_args_list:
+      self.assertIsNotNone(call.args[2])
+      self.assertEqual(call.kwargs["allow_tiled"], tiled)
+      self.assertEqual(call.kwargs["allow_segmented"], segmented)
+
+  @parameterized.named_parameters(
       ("unsegmented_c64", False, 64, True),
       ("unsegmented_c128", False, 128, True),
       ("packed_c64", True, 64, True),

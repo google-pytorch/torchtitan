@@ -617,6 +617,8 @@ class TpuInnerGatedDeltaNet(InnerGatedDeltaNet):
           raw_segment_ids(query_BSC.shape[:2]),
           key_head_dim=key_head_dim,
           value_head_dim=value_head_dim,
+          allow_tiled=self.conv1d_allow_tiled,
+          allow_segmented=self.conv1d_allow_segmented,
       )
       if fused_out_BSHV is not None:
         # TT-UNFLATTEN-SHIM: fold [B, S, ...] back to [T, ...].

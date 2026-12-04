@@ -904,10 +904,32 @@ class GraphSplitTest(absltest.TestCase):
       self.assertEqual(is_anchor(out, under_gdn), under_gdn)
       for node in (res, residual, bwd, no_val):
         self.assertFalse(is_anchor(node, under_gdn), msg=node.name)
-    with mock.patch.dict("os.environ", {"TT_EXPERT_AG_UNDER_GDN": "1"}):
-      self.assertTrue(under_splash_lib._anchor_under_gdn())
-    with mock.patch.dict("os.environ", {"TT_EXPERT_AG_UNDER_GDN": "0"}):
-      self.assertFalse(under_splash_lib._anchor_under_gdn())
+
+  def test_split_passes_expert_all_gathers_under_gdn(self):
+    """``graph_split.expert_all_gathers_under_gdn`` reaches the pass."""
+    for under_gdn in (False, True):
+      splitter = graph_split_lib.GraphSplitter(
+          enabled=True,
+          config=SimpleNamespace(
+              expert_all_gathers_under_splash=True,
+              expert_all_gathers_under_gdn=under_gdn,
+          ),
+          n_layers=1,
+      )
+      traced = SimpleNamespace(gm=object(), example_inputs=())
+      with (
+          mock.patch.object(
+              graph_split_lib, "apply_expert_all_gathers_under_splash"
+          ) as apply_spy,
+          mock.patch.object(
+              graph_split_lib,
+              "split_forward_backward_graph",
+              side_effect=RuntimeError("stop after the pass"),
+          ),
+      ):
+        with self.assertRaisesRegex(RuntimeError, "stop after the pass"):
+          splitter.split_and_compile(traced)
+      apply_spy.assert_called_once_with(traced.gm, under_gdn=under_gdn)
 
   def test_ep_count_gather_is_not_an_expert_weight_or_fsdp_gather(self):
     """The ragged EP transport's expert-count all-gather is routing metadata.

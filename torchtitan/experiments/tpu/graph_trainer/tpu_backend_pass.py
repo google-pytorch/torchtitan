@@ -42,7 +42,7 @@ from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
 # Imported for the side effect: they register TPU-only memory policies before
 # ``tag_with_memory_policy_pass`` looks them up by name.
 import torchtitan.experiments.tpu.graph_trainer.tpu_host_offload  # noqa: F401
-from torchtitan.experiments.tpu.graph_trainer import tpu_memory_policy
+import torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy  # noqa: F401
 from torchtitan.tools.logging import logger
 
 if TYPE_CHECKING:
@@ -630,10 +630,6 @@ def construct_tpu_transform_passes(
             "rematerialization and compile.enable_remat_barriers"
         )
 
-    if memory_policy != "tpu_selective_and_offload":
-        tpu_memory_policy.warn_if_offload_gdn_layers_ignored(
-            f"memory_policy={memory_policy!r}"
-        )
     if memory_policy and memory_policy != "none":
         passes.append(
             functools.partial(tag_with_memory_policy_pass, config=config)

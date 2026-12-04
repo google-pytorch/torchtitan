@@ -1,5 +1,4 @@
 import dataclasses
-import os
 from unittest import mock
 
 import pytest
@@ -297,42 +296,36 @@ def _local_dispatch_combine(dispatcher, x, scores, expert_ids):
     return dispatcher.combine(routed_output, metadata, x), metadata
 
 
-@pytest.mark.parametrize("reuse_inverse", ["0", "1"])
-@pytest.mark.parametrize("bf16_combine", ["0", "1"])
-def test_local_combine_env_knobs_match_default(reuse_inverse, bf16_combine):
+@pytest.mark.parametrize("reuse_inverse", [False, True])
+@pytest.mark.parametrize("bf16_combine", [False, True])
+def test_local_combine_options_match_default(reuse_inverse, bf16_combine):
     generator = torch.Generator().manual_seed(2025)
-    dispatcher = TpuAllToAllTokenDispatcher.Config(
-        num_experts=4, top_k=2, fuse_route_score_backward=True
-    ).build()
     x = torch.randn(7, 8, dtype=torch.bfloat16, generator=generator)
     scores = torch.rand(7, 2, generator=generator)
     expert_ids = torch.randint(0, 4, (7, 2), generator=generator)
     grad_output = torch.randn(7, 8, dtype=torch.bfloat16, generator=generator)
 
-    def run(env):
+    def run(**options):
+        dispatcher = TpuAllToAllTokenDispatcher.Config(
+            num_experts=4, top_k=2, fuse_route_score_backward=True, **options
+        ).build()
         x_in = x.detach().requires_grad_()
         scores_in = scores.detach().requires_grad_()
-        with mock.patch.dict(os.environ, env):
-            out, metadata = _local_dispatch_combine(
-                dispatcher, x_in, scores_in, expert_ids
-            )
-            grads = torch.autograd.grad(out, (x_in, scores_in), grad_output)
+        out, metadata = _local_dispatch_combine(
+            dispatcher, x_in, scores_in, expert_ids
+        )
+        grads = torch.autograd.grad(out, (x_in, scores_in), grad_output)
         return out, grads, metadata
 
-    reference, reference_grads, reference_metadata = run(
-        {"TT_MOE_REUSE_INVERSE_PERM": "0", "TT_MOE_BF16_COMBINE": "0"}
-    )
+    reference, reference_grads, reference_metadata = run()
     actual, actual_grads, actual_metadata = run(
-        {
-            "TT_MOE_REUSE_INVERSE_PERM": reuse_inverse,
-            "TT_MOE_BF16_COMBINE": bf16_combine,
-        }
+        reuse_inverse_perm=reuse_inverse, bf16_combine=bf16_combine
     )
 
     # The default path keeps upstream's metadata and computes no inverse.
     assert not isinstance(reference_metadata, TpuLocalDispatchMetadata)
     assert isinstance(actual_metadata, LocalDispatchMetadata)
-    if reuse_inverse == "1":
+    if reuse_inverse:
         assert isinstance(actual_metadata, TpuLocalDispatchMetadata)
         torch.testing.assert_close(
             actual_metadata.inverse_permutation_N,
@@ -343,19 +336,109 @@ def test_local_combine_env_knobs_match_default(reuse_inverse, bf16_combine):
     # With top_k=2 the FP32 route sum is order-independent, so only the BF16
     # sum changes the result.
     tol = {"rtol": 0, "atol": 0}
-    if bf16_combine == "1":
+    if bf16_combine:
         tol = {"rtol": 1.6e-2, "atol": 1e-2}
     torch.testing.assert_close(actual, reference, **tol)
     torch.testing.assert_close(actual_grads[0], reference_grads[0], **tol)
     torch.testing.assert_close(actual_grads[1], reference_grads[1], **tol)
 
 
-@pytest.mark.parametrize("reuse_inverse", ["0", "1"])
+def _has_fp32_values(fn, *args):
+    graph = make_fx(fn)(*args).graph
+    return any(
+        getattr(node.meta.get("val"), "dtype", None) == torch.float32
+        for node in graph.nodes
+    )
+
+
+def test_bf16_combine_reaches_reduce_and_reorder():
+    # CPU BF16 sums accumulate internally in FP32, so check the traced graphs:
+    # with bf16_combine neither the combine forward nor the local reorder's
+    # token-gradient backward upcasts to FP32.
+    src = torch.randn(6, 4, dtype=torch.bfloat16)
+    index = torch.tensor([2, 0, 2, 1, 0, 1])
+    for bf16_combine in (False, True):
+        assert _has_fp32_values(
+            lambda s, i: stable_grouped_reduce(
+                s, i, top_k=2, bf16_combine=bf16_combine
+            ),
+            src,
+            index,
+        ) == (not bf16_combine)
+
+    expert_ids = torch.tensor([[0, 1], [2, 0], [1, 2]])
+    grad_routed = torch.randn(6, 4, dtype=torch.bfloat16)
+    for bf16_combine in (False, True):
+        dispatcher = TpuAllToAllTokenDispatcher.Config(
+            num_experts=3, top_k=2, bf16_combine=bf16_combine
+        ).build()
+
+        def token_grad(x, g):
+            x = x.detach().requires_grad_()
+            routed, _, _ = dispatcher._local_reorder(
+                x, torch.ones(3, 2, dtype=torch.bfloat16), expert_ids
+            )
+            return torch.autograd.grad(routed, (x,), g)[0]
+
+        x = torch.randn(3, 4, dtype=torch.bfloat16)
+        assert _has_fp32_values(token_grad, x, grad_routed) == (
+            not bf16_combine
+        )
+
+
+def test_dispatch_options_override_sets_config():
+    from torchtitan.config import apply_overrides
+    from torchtitan.config.configurable import Configurable
+    from torchtitan.config.override import OverrideConfig
+    from torchtitan.experiments.tpu.components.token_dispatcher import (
+        TPU_MOE_DISPATCH_OPTIONS_OVERRIDE,
+        TPU_MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE,
+    )
+    from torchtitan.models.common.linear import RouterGateLinear
+    from torchtitan.models.common.moe import TokenChoiceTopKRouter
+
+    @dataclasses.dataclass(kw_only=True, slots=True)
+    class Root(Configurable.Config):
+        dispatcher: TpuAllToAllTokenDispatcher.Config
+        router: TokenChoiceTopKRouter.Config
+
+    root = Root(
+        dispatcher=TpuAllToAllTokenDispatcher.Config(num_experts=4, top_k=2),
+        router=TokenChoiceTopKRouter.Config(
+            num_experts=4,
+            top_k=2,
+            gate=RouterGateLinear.Config(in_features=8, out_features=4),
+        ),
+    )
+    apply_overrides(
+        OverrideConfig(
+            imports=[
+                (
+                    TPU_MOE_DISPATCH_OPTIONS_OVERRIDE,
+                    {"reuse_inverse_perm": True, "bf16_combine": True},
+                ),
+                TPU_MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE,
+            ]
+        ),
+        root,
+    )
+    assert root.dispatcher.reuse_inverse_perm
+    assert root.dispatcher.bf16_combine
+    assert root.router.vpu_gather_bwd
+    dispatcher = root.dispatcher.build()
+    assert dispatcher.reuse_inverse_perm and dispatcher.bf16_combine
+    assert root.router.build().vpu_gather_bwd
+
+
+@pytest.mark.parametrize("reuse_inverse", [False, True])
 def test_local_dispatch_token_mask_sentinel(reuse_inverse):
     num_experts, top_k = 3, 2
     generator = torch.Generator().manual_seed(4242)
     dispatcher = TpuAllToAllTokenDispatcher.Config(
-        num_experts=num_experts, top_k=top_k, fuse_route_score_backward=True
+        num_experts=num_experts,
+        top_k=top_k,
+        fuse_route_score_backward=True,
+        reuse_inverse_perm=reuse_inverse,
     ).build()
     token_mask = torch.tensor([True, False, True, True, False, True])
     x = torch.randn(6, 4, dtype=torch.bfloat16, generator=generator)
@@ -373,30 +456,27 @@ def test_local_dispatch_token_mask_sentinel(reuse_inverse):
         :num_experts
     ]
 
-    with mock.patch.dict(
-        os.environ, {"TT_MOE_REUSE_INVERSE_PERM": reuse_inverse}
-    ):
-        routed_input, _, metadata = dispatcher.dispatch(
-            x, scores, expert_ids, counts
-        )
-        num_real = int(counts.sum())
-        assert num_real == int(token_mask.sum()) * top_k
-        token_indices = metadata.token_indices_experts_sorted_N
-        # Padded routes sort after every real expert, to the tail that the
-        # grouped matmuls skip.
-        assert token_mask[token_indices[:num_real]].all()
-        assert not token_mask[token_indices[num_real:]].any()
-        # The skipped tail rows are uninitialized in the grouped matmul output.
-        routed_output = torch.cat(
-            [
-                routed_input[:num_real] * 2,
-                torch.full_like(routed_input[num_real:], float("nan")),
-            ]
-        )
-        out = dispatcher.combine(routed_output, metadata, x)
-        grad_x, grad_scores = torch.autograd.grad(
-            out, (x, scores), torch.ones_like(out)
-        )
+    routed_input, _, metadata = dispatcher.dispatch(
+        x, scores, expert_ids, counts
+    )
+    num_real = int(counts.sum())
+    assert num_real == int(token_mask.sum()) * top_k
+    token_indices = metadata.token_indices_experts_sorted_N
+    # Padded routes sort after every real expert, to the tail that the
+    # grouped matmuls skip.
+    assert token_mask[token_indices[:num_real]].all()
+    assert not token_mask[token_indices[num_real:]].any()
+    # The skipped tail rows are uninitialized in the grouped matmul output.
+    routed_output = torch.cat(
+        [
+            routed_input[:num_real] * 2,
+            torch.full_like(routed_input[num_real:], float("nan")),
+        ]
+    )
+    out = dispatcher.combine(routed_output, metadata, x)
+    grad_x, grad_scores = torch.autograd.grad(
+        out, (x, scores), torch.ones_like(out)
+    )
 
     assert (out[~token_mask] == 0).all()
     assert not out.isnan().any()

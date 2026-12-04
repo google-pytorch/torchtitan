@@ -26,6 +26,7 @@ from torchtitan.experiments.graph_trainer import qwen3 as qwen3_gt
 from torchtitan.experiments.graph_trainer.qwen3.model import GraphTrainerQwen3Model
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.graph_trainer.config import (
+    GraphSplitterConfig,
     TpuGraphTrainerCompileConfig,
     apply_tpu_graph_trainer_model_transforms,
 )
@@ -494,6 +495,59 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertTrue(
         any("cpu_offload_budget_gb is ignored" in m for m in logs.output)
     )
+
+  def test_offload_gdn_layers(self) -> None:
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3",
+        "--config=graph_trainer_qwen3_debugmodel",
+        "--compile.memory_policy=tpu_selective_and_offload",
+        "--compile.save_regions", "attention.inner_attention",
+        "--compile.offload_gdn_layers=2",
+    ])
+
+    self._qwen3_graph_config(config)
+    self.assertEqual(config.compile.offload_gdn_layers, 2)
+    self.assertEqual(TpuGraphTrainerCompileConfig().offload_gdn_layers, 0)
+
+  @parameterized.named_parameters(
+      ("negative", False, "tpu_selective_and_offload", -1, "must be >= 0"),
+      ("other_policy", False, "tpu_selective", 2, "only applies"),
+      ("scan", True, "tpu_selective_and_offload", 2, "only applies"),
+  )
+  def test_offload_gdn_layers_rejects(
+      self, use_scan, policy, offload_gdn_layers, error
+  ) -> None:
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.memory_policy = policy
+    config.compile.save_regions = ("attention.inner_attention",)
+    config.compile.offload_gdn_layers = offload_gdn_layers
+
+    with self.assertRaisesRegex(ValueError, error):
+      self._qwen3_graph_config(config)
+
+  def test_expert_all_gathers_under_gdn(self) -> None:
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3",
+        "--config=graph_trainer_qwen3_debugmodel",
+        "--compile.graph_split.expert_all_gathers_under_splash",
+        "--compile.graph_split.expert_all_gathers_under_gdn",
+        "--compile.foreach_grad_accum",
+    ])
+    graph_split = config.compile.graph_split
+    self.assertTrue(graph_split.expert_all_gathers_under_gdn)
+    self.assertTrue(config.compile.foreach_grad_accum)
+    self._qwen3_graph_config(config)
+    self.assertFalse(GraphSplitterConfig().expert_all_gathers_under_gdn)
+    self.assertFalse(TpuGraphTrainerCompileConfig().foreach_grad_accum)
+
+    config.compile.graph_split = dataclasses.replace(
+        graph_split, expert_all_gathers_under_splash=False
+    )
+    with self.assertRaisesRegex(
+        ValueError, "requires compile.graph_split.expert_all_gathers_under_"
+    ):
+      self._qwen3_graph_config(config)
 
   @parameterized.parameters(
       "default", "full", "eager", "sac_and_offload", "full_and_offload"
@@ -2233,6 +2287,45 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     )
     torch.testing.assert_close(transposed.grad, torch.full((3, 4), 6.0))
     torch.testing.assert_close(skipped.grad, torch.full((2,), 7.0))
+
+  def test_compile_foreach_grad_accum_selects_the_path(self):
+    """``compile.foreach_grad_accum`` picks the accumulation function."""
+    param = nn.Parameter(torch.zeros(2))
+    grad = torch.ones(2)
+    outputs = SimpleNamespace(
+        loss=torch.tensor(1.0),
+        loss_metrics=(),
+        routing_metrics=(),
+        grads=(grad,),
+    )
+    trainer = object.__new__(TpuGraphTrainer)
+    trainer._traced_step = object()
+    trainer._collect_moe_routing_metrics = False
+    trainer._ep_drop_stats_enabled = False
+    trainer.train_context = mock.MagicMock()
+    for enabled in (False, True):
+      with self.subTest(foreach_grad_accum=enabled):
+        trainer.config = SimpleNamespace(
+            compile=TpuGraphTrainerCompileConfig(foreach_grad_accum=enabled)
+        )
+        with (
+            mock.patch(
+                "torchtitan.experiments.graph_trainer.make_fx_tracer."
+                "run_traced",
+                return_value=lambda *args: outputs,
+            ),
+            mock.patch.object(
+                common_utils, "accumulate_param_grads_"
+            ) as per_param,
+            mock.patch.object(
+                tpu_graph_trainer_module, "_accumulate_param_grads_foreach_"
+            ) as foreach,
+        ):
+          trainer._make_fx_forward_backward_step(
+              nn.Module(), None, None, None, [param], {}
+          )
+        self.assertEqual(foreach.call_count, int(enabled))
+        self.assertEqual(per_param.call_count, int(not enabled))
 
 
 if __name__ == "__main__":

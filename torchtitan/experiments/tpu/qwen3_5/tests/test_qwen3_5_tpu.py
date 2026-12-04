@@ -633,6 +633,64 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       out_slice = gated_delta._CausalConvSilu.apply(x, weight, None)  # pylint: disable=protected-access
       torch.testing.assert_close(out_fallback, out_slice)
 
+  def test_pallas_causal_conv1d_config_reaches_dispatch(self):
+    """``PallasCausalConv1d.Config`` reaches the Pallas ``causal_conv1d``."""
+    conv_override = (
+        "torchtitan.experiments.tpu.qwen3_5.gated_delta.pallas_causal_conv1d"
+    )
+
+    def conv_configs(cfg):
+      return [
+          (c.tiled, c.segmented)
+          for _, c, _, _ in cfg.model_spec.model.traverse(
+              gated_delta.PallasCausalConv1d.Config
+          )
+      ]
+
+    cfg = config_registry.qwen35_moe_35b()
+    self.assertEqual(conv_configs(cfg), [(True, True)] * 30)
+    apply_overrides(
+        OverrideConfig(imports=[(conv_override, {"segmented": False})]), cfg
+    )
+    self.assertEqual(conv_configs(cfg), [(True, False)] * 30)
+
+    model_cfg = qwen3_5_tpu.model_registry("debugmodel", seq_len=64).model
+    gdn_cfg = model_cfg.layers[0].delta_net
+    gdn_cfg.inner_gated_delta_net = dataclasses.replace(
+        gdn_cfg.inner_gated_delta_net,
+        causal_conv1d=gated_delta.PallasCausalConv1d.Config(
+            tiled=False, segmented=False
+        ),
+    )
+    gdn = gdn_cfg.build()
+    gdn.init_states(buffer_device=torch.device("cpu"))
+    x = torch.randn(64, model_cfg.dim)
+    positions = _packed_positions((24, 40))
+    with (
+        mock.patch.object(
+            gated_delta, "causal_conv_silu", wraps=gated_delta.causal_conv_silu
+        ) as conv_spy,
+        torch.no_grad(),
+        set_unflatten_seq_len(64),
+    ):
+      gdn(x, positions=positions)
+    self.assertEqual(conv_spy.call_count, 3)
+    for call in conv_spy.call_args_list:
+      self.assertEqual(
+          call.kwargs, {"allow_tiled": False, "allow_segmented": False}
+      )
+
+    fake_kernel = mock.Mock()
+    fake_kernel.unsupported_reason.return_value = "unsupported"
+    x_BSC = torch.randn(1, 8, 128)
+    w_C1W = torch.randn(128, 1, 4)
+    with mock.patch.object(gated_delta, "causal_conv1d", fake_kernel):
+      gated_delta.causal_conv_silu(x_BSC, w_C1W, allow_tiled=False)
+    fake_kernel.unsupported_reason.assert_called_once_with(
+        x_BSC, w_C1W, None, allow_tiled=False, allow_segmented=True
+    )
+    fake_kernel.causal_conv_silu.assert_not_called()
+
   def test_tpu_rms_norm_gated_dispatches_to_pallas_when_supported(self):
     """Tests TpuRMSNormGated Pallas dispatch at >=2048 rows and fallbacks."""
     dev = self.accelerator_device
@@ -2664,6 +2722,29 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     y1.backward(grad_out)
     y2.backward(grad_out)
     torch.testing.assert_close(scores1.grad, scores2.grad)
+
+    # `vpu_gather_bwd` is a router config field (default off) that selects
+    # `_DistinctRowGather` on TPU.
+    router_cfg = TokenChoiceTopKRouter.Config(
+        num_experts=4,
+        top_k=2,
+        gate=RouterGateLinear.Config(in_features=16, out_features=4),
+    )
+    self.assertFalse(router_cfg.build().vpu_gather_bwd)
+    router_cfg.vpu_gather_bwd = True
+    router = router_cfg.build()
+    self.assertTrue(router.vpu_gather_bwd)
+    with torch.no_grad():
+      router.gate.weight.normal_()
+    router = router.to(self.accelerator_device)
+    with mock.patch.object(
+        _DistinctRowGather, "apply", wraps=_DistinctRowGather.apply
+    ) as gather:
+      router(torch.randn(6, 16, device=self.accelerator_device), None)
+    # Ignored off TPU.
+    self.assertEqual(
+        gather.call_count, int(self.accelerator_device.type == "tpu")
+    )
 
     moe_cfg = MoE.Config(
         num_experts=4,

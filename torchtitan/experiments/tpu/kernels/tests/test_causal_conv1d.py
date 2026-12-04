@@ -327,6 +327,35 @@ class CausalConv1dTest(base_device_test.BaseAcceleratorDeviceTest):
         )
       for bad_x, bad_w in bad_cases:
         self.assertFalse(causal_conv1d.supports(bad_x, bad_w))
+      # `allow_tiled` / `allow_segmented` turn off the tiled and segmented
+      # kernels (`PallasCausalConv1d.Config.tiled` / `.segmented`).
+      long_x = torch.zeros(1, 16384, 128, device=dev, dtype=torch.bfloat16)
+      self.assertFalse(
+          causal_conv1d.supports(long_x, w_ok, allow_tiled=False)
+      )
+      self.assertIn(
+          "allow_tiled=False",
+          causal_conv1d.unsupported_reason(long_x, w_ok, allow_tiled=False),
+      )
+      self.assertTrue(causal_conv1d.supports(x_ok, w_ok, allow_tiled=False))
+      seg_ok = torch.zeros(1, 8, device=dev, dtype=torch.int32)
+      self.assertTrue(causal_conv1d.supports(x_ok, w_ok, seg_ok))
+      self.assertFalse(
+          causal_conv1d.supports(x_ok, w_ok, seg_ok, allow_segmented=False)
+      )
+      self.assertIn(
+          "allow_segmented=False",
+          causal_conv1d.unsupported_reason(
+              x_ok, w_ok, seg_ok, allow_segmented=False
+          ),
+      )
+      self.assertTrue(
+          causal_conv1d.supports(x_ok, w_ok, allow_segmented=False)
+      )
+      with self.assertRaisesRegex(ValueError, "allow_segmented=False"):
+        causal_conv1d.causal_conv_silu(
+            x_ok, w_ok, seg_ok, allow_segmented=False
+        )
 
     fake_dtensor = mock.MagicMock(spec=DTensor)
     self.assertFalse(causal_conv1d.supports(fake_dtensor, w_ok))

@@ -14,7 +14,6 @@ Both whole rows and packed documents (``segment_ids_BS``) are supported; see
 """
 
 import math
-import os
 
 import jax
 from jax.experimental import pallas as pl
@@ -142,13 +141,18 @@ def _bwd_kernel(x_ref, w_ref, g_ref, dx_ref, dw_ref):
   dw_ref[...] += dw
 
 
-def _select_seq_tile(seq_len: int, max_s: int) -> int | None:
-  """Returns sequence tile length ``<= max_s`` dividing ``seq_len``, or None."""
+def _select_seq_tile(
+    seq_len: int, max_s: int, allow_tiled: bool = True
+) -> int | None:
+  """Returns sequence tile length ``<= max_s`` dividing ``seq_len``, or None.
+
+  ``allow_tiled=False`` only accepts whole rows (``seq_len <= max_s``).
+  """
   if seq_len <= 0 or seq_len % _HALO != 0:
     return None
   if seq_len <= max_s:
     return seq_len
-  if os.getenv("TT_DISABLE_TILED_CONV1D") == "1":
+  if not allow_tiled:
     return None
   tile_s = math.gcd(seq_len, max_s)
   if tile_s < _MIN_SEQ_TILE:
@@ -732,8 +736,21 @@ def unsupported_reason(
     x_BSC: torch.Tensor,
     weight_C1W: torch.Tensor,
     segment_ids_BS: torch.Tensor | None = None,
+    *,
+    allow_tiled: bool = True,
+    allow_segmented: bool = True,
 ) -> str | None:
-  """Reason ``x_BSC`` and ``weight_C1W`` cannot use Pallas, or ``None``."""
+  """Reason ``x_BSC`` and ``weight_C1W`` cannot use Pallas, or ``None``.
+
+  Args:
+    x_BSC: ``[B, S, C]`` input.
+    weight_C1W: ``[C, 1, W]`` depthwise ``Conv1d`` weight.
+    segment_ids_BS: Optional ``[B, S]`` document index of each token.
+    allow_tiled: Whether rows longer than the per-dtype VMEM limit may run in
+      halo-tiled strips; ``False`` rejects them.
+    allow_segmented: Whether packed documents (``segment_ids_BS``) may run the
+      segmented kernels; ``False`` rejects them.
+  """
   if (
       isinstance(x_BSC, DTensor)
       or isinstance(weight_C1W, DTensor)
@@ -746,10 +763,8 @@ def unsupported_reason(
         f" {weight_C1W.device}"
     )
   if segment_ids_BS is not None:
-    if os.getenv("TT_DISABLE_SEG_CONV1D") == "1":
-      return (
-          "segmented Pallas causal_conv1d disabled by TT_DISABLE_SEG_CONV1D=1"
-      )
+    if not allow_segmented:
+      return "segmented Pallas causal_conv1d disabled (allow_segmented=False)"
     if segment_ids_BS.device != x_BSC.device:
       return "segment_ids_BS must be on the same TPU device as x_BSC"
     if segment_ids_BS.shape != x_BSC.shape[:2]:
@@ -779,7 +794,13 @@ def unsupported_reason(
     max_s = min(max_s, _MAX_SEG_SEQ_TILE)
   if batch <= 0:
     return f"batch size must be positive, got {batch}"
-  if _select_seq_tile(seq_len, max_s) is None:
+  if _select_seq_tile(seq_len, max_s, allow_tiled) is None:
+    if not allow_tiled:
+      return (
+          f"seq_len={seq_len} must be a positive multiple of {_HALO} and"
+          f" <= {max_s} for dtype={x_BSC.dtype}, width={width} (tiled Pallas"
+          " causal_conv1d disabled: allow_tiled=False)"
+      )
     return (
         f"seq_len={seq_len} must be a positive multiple of {_HALO} and either"
         f" <= {max_s} or have gcd(seq_len, {max_s}) >= {_MIN_SEQ_TILE} for"
@@ -804,15 +825,30 @@ def supports(
     x_BSC: torch.Tensor,
     weight_C1W: torch.Tensor,
     segment_ids_BS: torch.Tensor | None = None,
+    *,
+    allow_tiled: bool = True,
+    allow_segmented: bool = True,
 ) -> bool:
   """Whether ``x_BSC`` and ``weight_C1W`` satisfy the Pallas kernel limits."""
-  return unsupported_reason(x_BSC, weight_C1W, segment_ids_BS) is None
+  return (
+      unsupported_reason(
+          x_BSC,
+          weight_C1W,
+          segment_ids_BS,
+          allow_tiled=allow_tiled,
+          allow_segmented=allow_segmented,
+      )
+      is None
+  )
 
 
 def causal_conv_silu(
     x_BSC: torch.Tensor,
     weight_C1W: torch.Tensor,
     segment_ids_BS: torch.Tensor | None = None,
+    *,
+    allow_tiled: bool = True,
+    allow_segmented: bool = True,
 ) -> torch.Tensor:
   """``silu`` of a depthwise causal ``conv1d`` over ``[B, S, C]`` rows.
 
@@ -824,11 +860,21 @@ def causal_conv_silu(
     segment_ids_BS: Optional ``[B, S]`` int document index of each token,
       non-decreasing along each row; the convolution restarts at every
       document, as at the start of the row.
+    allow_tiled: Whether ``S`` above the VMEM limit may run in halo-tiled
+      strips (``False`` raises for such ``S``).
+    allow_segmented: Whether ``segment_ids_BS`` may run the segmented kernels
+      (``False`` raises when ``segment_ids_BS`` is given).
 
   Returns:
     ``[B, S, C]`` output in ``x_BSC.dtype``.
   """
-  reason = unsupported_reason(x_BSC, weight_C1W, segment_ids_BS)
+  reason = unsupported_reason(
+      x_BSC,
+      weight_C1W,
+      segment_ids_BS,
+      allow_tiled=allow_tiled,
+      allow_segmented=allow_segmented,
+  )
   if reason is not None:
     raise ValueError(
         f"Unsupported inputs for Pallas causal_conv_silu ({reason}):"

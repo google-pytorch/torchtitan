@@ -1251,9 +1251,7 @@ def _roe_window_routing_metadata(
     return outputs
   unclamped_group_sizes_e = jnp.diff(local_offsets_ep1).astype(jnp.int32)
   unclamped_count = local_offsets_ep1[local_num_experts] - start
-  overflow_start_count_2 = jnp.stack([start, unclamped_count]).astype(
-      jnp.int32
-  )
+  overflow_start_count_2 = jnp.stack([start, unclamped_count]).astype(jnp.int32)
   return outputs + (
       slot_order_i32_M,
       unclamped_group_sizes_e,

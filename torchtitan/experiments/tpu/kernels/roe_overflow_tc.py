@@ -1,12 +1,17 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 """TPU no-drop overflow tail for capacity-bounded Ring-of-Experts EP.
 
 ``components/ep_overflow.py`` describes the scheme. Chunk 0 (sorted local
 slots ``[0, cap)``) runs on the regular Ring-of-Experts kernels; these ops add
 sorted slots ``[cap, count_total)`` in windows of ``cap`` slots inside one
-``lax.while_loop`` per direction, the PyTorch counterpart of the JAX recipe's
-forked ``gmmv2`` overflow loop (``qwen35_jax/moe_kernels.py``,
-``chunk_num_tokens`` / ``chunk_group_sizes``). Without overflow both loops
-run zero iterations.
+``lax.while_loop`` per direction, the PyTorch counterpart of the JAX MoE
+recipe's grouped-matmul overflow loop (``chunk_num_tokens`` /
+``chunk_group_sizes``). Without overflow both loops run zero iterations.
 
 - Forward (``tt_moe::roe_overflow_fwd``): takes chunk 0's partial combine as
   the loop carry and scatter-adds each window's

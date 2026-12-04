@@ -11,7 +11,7 @@ With ``ep_capacity_factor`` the Ring-of-Experts dispatch keeps only the first
 and drops the rest. ``ep_overflow_mode="chunked"`` keeps that buffer and its
 fast kernels as chunk 0, and adds an overflow tail that runs the routes past
 ``cap`` in further windows of ``cap`` sorted slots, so no route is dropped
-(the JAX recipe's ``moe_chunk_capacity``, ``qwen35_jax/moe_kernels.py``).
+(the ``moe_chunk_capacity`` overflow chunking of the JAX MoE recipe).
 
 The number of overflow windows is data dependent. torch_tpu lowers no
 ``while_loop``/``cond`` higher-order op (only ``scan``, with a static trip

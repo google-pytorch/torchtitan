@@ -577,8 +577,8 @@ def _tpu_selective_and_offload_memory_policy_pass(
     Without scan, the save-region values stay on device; with scan,
     ``compile.scan_offload`` can also send them to host. When
     ``TT_OFFLOAD_GDN_LAYERS`` > 0, GDN layers not kept in HBM (evenly spaced,
-    see ``_select_offload_gdn_nodes``) are
-    additionally offloaded to CPU host RAM via ``ao.offload`` / ``ao.reload``.
+    see ``_select_offload_gdn_nodes``) are additionally offloaded to CPU host
+    RAM via ``ao.offload`` / ``ao.reload``.
     """
     if config.compile.use_scan_layers:
         # With scan, the saves live in the scan body (tagged by

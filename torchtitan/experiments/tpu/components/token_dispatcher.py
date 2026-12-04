@@ -511,6 +511,11 @@ def scale_route_weights(
   return _ScaleRouteWeights.apply(routed_output_ND, scores_N)
 
 
+def _reuse_inverse_perm() -> bool:
+  """Whether EP=1 combine reuses dispatch's inverse route permutation."""
+  return os.environ.get("TT_MOE_REUSE_INVERSE_PERM", "0") == "1"
+
+
 class _StableGroupedReduce(torch.autograd.Function):
   """Combine a dropless EP=1 route set without collision scatter autograd.
 
@@ -545,10 +550,7 @@ class _StableGroupedReduce(torch.autograd.Function):
     # DeepSWE RL recipe: reuse dispatch's inverse permutation instead of a
     # second argsort, and sum the top-k routes in BF16. Both change the
     # accumulation order/precision, so they stay off by default.
-    if (
-        inverse_N is not None
-        and os.environ.get("TT_MOE_REUSE_INVERSE_PERM", "0") == "1"
-    ):
+    if inverse_N is not None and _reuse_inverse_perm():
       permutation_N = inverse_N
     else:
       permutation_N = torch.argsort(index_N, stable=True)
@@ -660,11 +662,16 @@ def local_reorder(
     *,
     return_inverse: bool = False,
 ) -> tuple[torch.Tensor, ...]:
-  """Sort routes by expert while keeping all gathers row-indexed."""
-  # Marked so that a selective memory policy can save the sort order & inverse.
+  """Sort routes by expert while keeping all gathers row-indexed.
+
+  With ``return_inverse``, also returns the inverse route permutation (used by
+  ``TT_MOE_REUSE_INVERSE_PERM``); otherwise ``_LocalReorder`` computes it.
+  """
+  # Marked so that a selective memory policy can save the sort order. The
+  # inverse stays outside the region, so the policy never saves it.
   with annotate_region(MOE_ROUTING):
     permutation_N = torch.argsort(expert_ids_TK.reshape(-1), stable=True)
-    inverse_N = torch.argsort(permutation_N)
+  inverse_N = torch.argsort(permutation_N) if return_inverse else None
   out = _LocalReorder.apply(x_TD, scores_TK, permutation_N, top_k, inverse_N)
   if return_inverse:
     return (*out, inverse_N)
@@ -1252,7 +1259,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           | TpuEpDispatchMetadata
       ),
   ]:
-    if self.ep_mesh is None:
+    if self.ep_mesh is None and _reuse_inverse_perm():
+      # TT_MOE_REUSE_INVERSE_PERM: carry the inverse permutation to combine.
       (
           routed_input_RD,
           token_indices_experts_sorted_N,
@@ -1267,7 +1275,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           inverse_permutation_N=inverse_N,
       )
       return routed_input_RD, num_local_tokens_per_expert_E, metadata
-    if self.ep_transport == "all_to_all":
+    if self.ep_mesh is None or self.ep_transport == "all_to_all":
       return super().dispatch(
           x_TD,
           topk_scores_TK,

@@ -2641,7 +2641,6 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
           g_comp.cpu(), g_eager.cpu(), rtol=3e-2, atol=3e-2
       )
 
-
   def test_distinct_row_gather_and_moe_token_mask(self):
     from torchtitan.models.common.moe import (
         GroupedExperts,

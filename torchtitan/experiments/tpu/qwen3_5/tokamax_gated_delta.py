@@ -60,8 +60,8 @@ from torchtitan.experiments.tpu.qwen3_5.gated_delta import TpuGatedDeltaKernel
 from torchtitan.tools.logging import logger
 
 # The minimum Tokamax release with the Kimi Delta Attention op;
-# `torchtitan/experiments/tpu/requirements.txt` pins a newer commit for
-# `tokamax.ops.gated_delta_net` (`use_fused_gdn=True`).
+# `torchtitan/experiments/tpu/requirements.txt` pins a newer (nightly) release
+# for `tokamax.ops.gated_delta_net` (`use_fused_gdn=True`).
 MIN_TOKAMAX_VERSION = "0.0.17"
 _KDA_REQUIREMENT = (
     f"TokamaxGatedDeltaKernel needs tokamax>={MIN_TOKAMAX_VERSION} (the Kimi"

@@ -560,6 +560,12 @@ def _seg_tiled_specs(
 
   The ``[B, S, 128]`` segment ids are broadcast over lanes, so every channel
   block reads lane block 0.
+
+  TODO(jialeic): channels are the outermost grid axis, so the same int32
+  segment strip (and its halos) is re-DMA'd once per channel block, i.e.
+  ``C / 128`` times per (batch, tile), and the wrapper materializes the
+  128-lane broadcast in HBM. Reordering the grid or reading a compact
+  ``[B, S]`` strip could remove that redundant traffic.
   """
   prev_halo, strip, next_halo, taps, grid = _tiled_specs(
       batch, seq_len, tile_s, channels, width

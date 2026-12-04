@@ -7,6 +7,7 @@
 """Tests for the TPU selective memory policies on traced toy graphs."""
 
 import operator
+import os
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -898,41 +899,87 @@ class TestSplashAttentionRegion(unittest.TestCase):
             select_splash_attention(gm)
 
     def test_gated_delta_save_region(self) -> None:
-        from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
-            SAVE_REGIONS,
-            _select_offload_gdn_nodes,
-            select_gated_delta,
+        from torchtitan.experiments.tpu.graph_trainer import (
+            tpu_memory_policy as policy_lib,
         )
 
-        self.assertIn("gated_delta", SAVE_REGIONS)
+        self.assertIn("gated_delta", policy_lib.SAVE_REGIONS)
 
-        if not hasattr(torch.ops, "tt_qwen35") or not hasattr(
-            torch.ops.tt_qwen35, "tokamax_gdn_segments_fwd_res"
-        ):
-            torch.library.define(
-                "tt_qwen35::tokamax_gdn_segments_fwd_res",
-                "(Tensor x) -> (Tensor, Tensor)",
-            )
+        # A test-only namespace, so this fake schema never collides with the
+        # real tt_qwen35 ops that tokamax_gated_delta registers in-process.
+        lib = torch.library.Library("tt_qwen35_test_policy", "FRAGMENT")
+        self.addCleanup(lib._destroy)
+        lib.define("gdn_fwd_res(Tensor x) -> (Tensor, Tensor)")
+        lib.define("rms_norm_gated_fwd(Tensor x) -> Tensor")
+        ns = torch.ops.tt_qwen35_test_policy
+        patcher = mock.patch.object(
+            policy_lib,
+            "GATED_DELTA_OP_PREFIXES",
+            ("tt_qwen35_test_policy::gdn_",),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
         graph = torch.fx.Graph()
         x = graph.placeholder("x")
         nodes = []
+        norms = []
         for layer_id in range(4):
-            n = graph.call_function(
-                torch.ops.tt_qwen35.tokamax_gdn_segments_fwd_res.default,
-                args=(x,),
-            )
+            n = graph.call_function(ns.gdn_fwd_res.default, args=(x,))
             n.meta["custom"] = {"module_fqn": f"layers.{layer_id}.attn"}
             nodes.append(n)
-        graph.output(tuple(nodes))
+            norm = graph.call_function(ns.rms_norm_gated_fwd.default, args=(x,))
+            norm.meta["custom"] = {"module_fqn": f"layers.{layer_id}.attn.norm"}
+            norms.append(norm)
+        graph.output((*nodes, *norms))
         gm = torch.fx.GraphModule(nn.Module(), graph)
 
-        found = select_gated_delta(gm)
+        found = policy_lib.select_gated_delta(gm)
+        self.assertEqual(found, nodes)
         self.assertEqual([_get_layer_id(n) for n in found], [0, 1, 2, 3])
-        offloaded = _select_offload_gdn_nodes(
+        offloaded = policy_lib._select_offload_gdn_nodes(
             gm, {found[3]}, num_offload_layers=2
         )
-        self.assertEqual(sorted(_get_layer_id(n) for n in offloaded), [0, 2])
+        # Layer 3 stays in HBM; of the rest, the evenly spaced first and last
+        # are offloaded with their gated RMSNorm.
+        self.assertEqual(offloaded, {nodes[0], nodes[2], norms[0], norms[2]})
+        self.assertEqual(
+            policy_lib._select_offload_gdn_nodes(gm, set(), 0), set()
+        )
+
+    def test_offload_gdn_layers_env(self) -> None:
+        from torchtitan.experiments.tpu.graph_trainer import (
+            tpu_memory_policy as policy_lib,
+        )
+
+        for value, expected in (
+            (None, 0),
+            ("", 0),
+            ("0", 0),
+            ("6", 6),
+        ):
+            env = {} if value is None else {"TT_OFFLOAD_GDN_LAYERS": value}
+            with mock.patch.dict("os.environ", env):
+                if value is None:
+                    os.environ.pop("TT_OFFLOAD_GDN_LAYERS", None)
+                self.assertEqual(
+                    policy_lib.offload_gdn_layers_from_env(), expected
+                )
+        for value, message in (("x", "must be an integer"), ("-1", ">= 0")):
+            env = {"TT_OFFLOAD_GDN_LAYERS": value}
+            with mock.patch.dict("os.environ", env):
+                with self.assertRaisesRegex(ValueError, message):
+                    policy_lib.offload_gdn_layers_from_env()
+
+        with mock.patch.dict("os.environ", {"TT_OFFLOAD_GDN_LAYERS": "4"}):
+            with self.assertLogs(level="WARNING") as logs:
+                policy_lib.warn_if_offload_gdn_layers_ignored(
+                    "compile.use_scan_layers is set"
+                )
+        self.assertIn("TT_OFFLOAD_GDN_LAYERS=4 is ignored", logs.output[0])
+        with mock.patch.dict("os.environ", {"TT_OFFLOAD_GDN_LAYERS": "0"}):
+            with self.assertNoLogs(level="WARNING"):
+                policy_lib.warn_if_offload_gdn_layers_ignored("unused")
 
 
 if __name__ == "__main__":

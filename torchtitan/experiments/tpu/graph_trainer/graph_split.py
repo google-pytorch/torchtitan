@@ -900,7 +900,10 @@ def _collect_backward_collective_owners(
   it runs on the process group of a gradient reduction, since pipelining it as
   FSDP traffic would be wrong; on another group (e.g. the context-parallel K/V
   gathers and their gradient reduce-scatters) it is not FSDP traffic and stays
-  with its inputs. Only gradient reductions name the FSDP groups: a gather of
+  with its inputs, except that such an off-FSDP gather (e.g. an expert-weight
+  gather on its own mesh) is anchored as ``"act"`` to the latest layer among
+  its chain's inputs, users and itself, so it does not float to the start of
+  backward. Only gradient reductions name the FSDP groups: a gather of
   activations saved from forward is also fed only by graph inputs. Such a
   gather on another group (e.g. a recomputed context-parallel K/V gather) is
   owned as ``"act"``: it stays with the layer that reads it, is never

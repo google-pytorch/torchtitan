@@ -52,6 +52,7 @@ from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
 )
 from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
     _is_splash_forward_op,
+    is_gated_delta_op,
 )
 from torchtitan.tools.logging import logger
 
@@ -84,18 +85,17 @@ def _anchor_under_gdn() -> bool:
     Qwen3.5's GatedDeltaNet layers have no splash attention, so by default
     their expert all-gathers have no compute to hide under. With the flag set,
     the Tokamax GDN forward ops count as anchors as well.
+
+    The flag only takes effect when this pass runs at all, i.e. with
+    ``compile.graph_split.expert_all_gathers_under_splash=True``
+    (``GraphSplitter.split_and_compile``); otherwise it is ignored.
     """
     return os.environ.get("TT_EXPERT_AG_UNDER_GDN", "0") == "1"
 
 
 def _is_gdn_forward_op(target: object) -> bool:
     """Whether ``target`` is a Tokamax KDA/GDN forward (not backward) op."""
-    if not isinstance(target, torch._ops.OpOverload):
-        return False
-    name = target.name()
-    return "_bwd" not in name and name.startswith(
-        ("tt_qwen35::tokamax_gdn_", "tt_qwen35::gated_delta")
-    )
+    return is_gated_delta_op(target) and "_bwd" not in target.name()
 
 
 def _is_splash_output(node: torch.fx.Node, under_gdn: bool = False) -> bool:

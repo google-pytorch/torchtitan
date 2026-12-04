@@ -151,7 +151,7 @@ def _select_seq_tile(seq_len: int, max_s: int) -> int | None:
   if os.getenv("TT_DISABLE_TILED_CONV1D") == "1":
     return None
   tile_s = math.gcd(seq_len, max_s)
-  if tile_s < _MIN_SEQ_TILE or tile_s % _HALO != 0:
+  if tile_s < _MIN_SEQ_TILE:
     return None
   return tile_s
 

@@ -472,9 +472,10 @@ class _ScaleRouteWeights(torch.autograd.Function):
 
     grad_scores_N = None
     if ctx.needs_input_grad[1]:
-      safe_routed_ND = torch.where(nz, routed_output_ND, 0.0)
-      grad_scores_N = torch.where(
-          scores_N != 0, route_score_grad(grad_output_ND, safe_routed_ND), 0.0
+      # Rows with a zero score give zero score gradients (a real fp32 score
+      # that underflows to exactly 0 is treated the same way).
+      grad_scores_N = route_score_grad(
+          grad_output_ND, torch.where(nz, routed_output_ND, 0.0)
       )
     return grad_routed_output_ND, grad_scores_N
 
@@ -658,7 +659,7 @@ def local_reorder(
     top_k: int,
     *,
     return_inverse: bool = False,
-):
+) -> tuple[torch.Tensor, ...]:
   """Sort routes by expert while keeping all gathers row-indexed."""
   # Marked so that a selective memory policy can save the sort order & inverse.
   with annotate_region(MOE_ROUTING):

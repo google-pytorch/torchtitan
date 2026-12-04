@@ -49,6 +49,7 @@ from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh
 from torchtitan.experiments.tpu.components.ep_overflow import (
     EpOverflowMode,
     EpOverflowRouting,
+    overflow_route_count,
     overflow_tail,
     overflow_tail_weights,
 )
@@ -735,11 +736,15 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self._ep_rank_holder_ref: weakref.ReferenceType | None = None
     self._ep_local_rank_buf: torch.Tensor | None = None
     self.last_dropped_count: torch.Tensor | None = None
+    # `ep_overflow_mode="chunked"` only: this rank's local routes past the
+    # capacity that the overflow tail ran (its `dropped_count` is 0).
+    self.last_overflow_count: torch.Tensor | None = None
 
   def init_buffer(self) -> None:
     super().init_buffer()
     self._ep_local_rank_buf = None
     self.last_dropped_count = None
+    self.last_overflow_count = None
 
   def _ep_buffer_capacity(
       self, num_routed: int, ep_size: int, align_rows: int = 1
@@ -761,11 +766,16 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     return min(cap, worst_case)
 
   def _record_dropped_count(
-      self, x: torch.Tensor, dropped_count: torch.Tensor
+      self,
+      x: torch.Tensor,
+      dropped_count: torch.Tensor,
+      overflow_count: torch.Tensor | None = None,
   ) -> None:
     # Eager runs always keep the latest count. A traced count is kept only when
     # the owning TpuRoutedExperts returns drop stats as a step output
     # (``configure_ep_drop_stats``); otherwise it would outlive its trace.
+    # ``overflow_count`` is the routes the chunked overflow tail ran (None
+    # outside ``ep_overflow_mode="chunked"``).
     holder = (
         self._ep_rank_holder_ref()
         if self._ep_rank_holder_ref is not None
@@ -773,6 +783,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     )
     if getattr(holder, "collect_ep_drop_stats", False) or not _is_tracing(x):
       self.last_dropped_count = dropped_count
+      self.last_overflow_count = overflow_count
 
   def _overflow_routing(
       self,
@@ -1002,7 +1013,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     device = x_TD.device
     empty_i32 = torch.zeros((0,), dtype=torch.int32, device=device)
     zero_i32 = torch.zeros((), dtype=torch.int32, device=device)
-    self._record_dropped_count(x_TD, zero_i32)
+    self._record_dropped_count(
+        x_TD,
+        zero_i32,
+        zero_i32 if self.ep_overflow_mode == "chunked" else None,
+    )
     metadata = TpuRoEDispatchMetadata(
         token_indices_experts_sorted_N=empty_i32,
         valid_count=zero_i32,
@@ -1164,8 +1179,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
                 ids_all_GK.reshape(-1), rank_idx_i32, **routing_kwargs
             )
         valid_count = start_count_2[1]
+        overflow_count = None
         if use_overflow:
           dropped_count = valid_count.new_zeros(())
+          # Chunk 0 keeps `min(count, cap)` routes; the tail runs the rest.
+          overflow_count = overflow_start_count_2[1] - valid_count
         elif is_capped:
           rel_ids_GK = ids_all_GK - rank_idx_i32 * e
           unclamped_count = (
@@ -1174,7 +1192,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           dropped_count = unclamped_count - valid_count
         else:
           dropped_count = valid_count.new_zeros(())
-        self._record_dropped_count(x_TD, dropped_count)
+        if overflow_count is None and self.ep_overflow_mode == "chunked":
+          overflow_count = valid_count.new_zeros(())  # Uncapped: no tail.
+        self._record_dropped_count(x_TD, dropped_count, overflow_count)
 
       with annotate_region(MOE_EP_DISPATCH):
         # With `roe_3d_tokens`, all-gather the `[T, D // 128, 128]` view: the
@@ -1447,7 +1467,16 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           dropped_count = untrunc_recv_sizes.sum(dtype=torch.int32) - valid_count
         else:
           dropped_count = valid_count.new_zeros(())
-        self._record_dropped_count(x_TD, dropped_count)
+        # Chunked overflow rejects a capped ragged buffer, so nothing overflows.
+        self._record_dropped_count(
+            x_TD,
+            dropped_count,
+            (
+                valid_count.new_zeros(())
+                if self.ep_overflow_mode == "chunked"
+                else None
+            ),
+        )
 
       # Marked so the tpu_selective policy can save the received rows
       # (``--compile.save_regions moe.ep_dispatch``) instead of repeating the
@@ -1652,6 +1681,9 @@ class TpuRoutedExperts(RoutedExperts):
     # a traced step back to the module; the step returns these as an output.
     self.collect_ep_drop_stats = False
     self._last_ep_drop_stats_2: torch.Tensor | None = None
+    # With ``ep_overflow_mode="chunked"`` (dropped is always 0): the int32
+    # count of this rank's routes the overflow tail ran, i.e. its depth.
+    self._last_ep_overflow_count: torch.Tensor | None = None
     if config.num_token_chunks < 1:
       raise ValueError(
           f"num_token_chunks must be >= 1, got {config.num_token_chunks}"
@@ -1960,6 +1992,7 @@ class TpuRoutedExperts(RoutedExperts):
 
     out_chunks: list[torch.Tensor] = []
     dropped_chunks: list[torch.Tensor] = []
+    overflow_chunks: list[torch.Tensor] = []
     # Sum the chunks' dropped routes eagerly, and when tracing only if this
     # layer returns drop stats from the step (dropless graphs are unchanged).
     record_eager_drops = isinstance(
@@ -1996,12 +2029,20 @@ class TpuRoutedExperts(RoutedExperts):
             and isinstance(metadata_c, TpuEpDispatchMetadata)
         ):
           dropped_chunks.append(metadata_c.dropped_count)
+          if metadata_c.overflow is not None:
+            overflow_chunks.append(overflow_route_count(metadata_c.overflow))
         out_chunks.append(out_c)
     if dropped_chunks and isinstance(
         self.token_dispatcher, TpuAllToAllTokenDispatcher
     ):
       self.token_dispatcher._record_dropped_count(
-          x_TD, torch.stack(dropped_chunks).sum(dtype=torch.int32)
+          x_TD,
+          torch.stack(dropped_chunks).sum(dtype=torch.int32),
+          (
+              torch.stack(overflow_chunks).sum(dtype=torch.int32)
+              if overflow_chunks
+              else None
+          ),
       )
     return torch.cat(out_chunks, dim=0)
 
@@ -2020,13 +2061,21 @@ class TpuRoutedExperts(RoutedExperts):
     # last_dropped_count. Clear both first so a path that doesn't record makes
     # collect_ep_drop_stat_tensors raise instead of reporting stale counts.
     self._last_ep_drop_stats_2 = None
+    self._last_ep_overflow_count = None
     self.token_dispatcher.last_dropped_count = None
+    self.token_dispatcher.last_overflow_count = None
     out = self._forward_impl(
         x_TD, topk_scores_TK, topk_expert_ids_TK, num_local_tokens_per_expert_E
     )
     dropped_count = self.token_dispatcher.last_dropped_count
     if dropped_count is not None:
       self._update_ep_drop_stats(dropped_count, x_TD.shape[0])
+    overflow_count = getattr(self.token_dispatcher, "last_overflow_count", None)
+    if overflow_count is not None:
+      with torch.no_grad():
+        self._last_ep_overflow_count = overflow_count.to(torch.int32).reshape(
+            ()
+        )
     return out
 
   def _forward_impl(
@@ -2114,6 +2163,7 @@ def configure_ep_drop_stats(
   for module in modules:
     module.collect_ep_drop_stats = enabled
     module._last_ep_drop_stats_2 = None  # pylint: disable=protected-access
+    module._last_ep_overflow_count = None  # pylint: disable=protected-access
   return enabled and bool(modules)
 
 
@@ -2142,6 +2192,36 @@ def collect_ep_drop_stat_tensors(
       )
     stats.append(layer_stats)
   return [torch.stack(stats)] if stats else []
+
+
+def collect_ep_overflow_stat_tensors(
+    model_parts: list[torch.nn.Module],
+) -> list[torch.Tensor]:
+  """Returns ``[overflow_L]``: routes each chunked layer's overflow tail ran.
+
+  Int32 counts of this rank's local routes past the capacity from the latest
+  forward, one entry per layer with ``ep_overflow_mode="chunked"`` in module
+  order, or ``[]`` when no such layer records drop stats. Chunked layers
+  report 0 dropped routes, so this is their tail depth (overflow windows
+  ``= ceil(overflow / cap)``). Taken on the receiving rank like the dropped
+  count; return it as a traced step output the same way
+  (``collect_ep_drop_stat_tensors``).
+  """
+  counts = []
+  for module in _ep_capacity_bounded_modules(model_parts):
+    if not module.collect_ep_drop_stats or (
+        getattr(module.token_dispatcher, "ep_overflow_mode", "drop")
+        != "chunked"
+    ):
+      continue
+    count = module._last_ep_overflow_count  # pylint: disable=protected-access
+    if count is None:
+      raise RuntimeError(
+          "EP drop stats are enabled, but a chunked-overflow MoE layer's"
+          " latest forward did not record its overflow route count"
+      )
+    counts.append(count)
+  return [torch.stack(counts)] if counts else []
 
 
 class TpuRoutedExpertsConverter(ModelConfigConverter):
@@ -2208,6 +2288,7 @@ __all__ = [
     "TpuRoutedExpertsConverter",
     "TpuTokenDispatcherConverter",
     "collect_ep_drop_stat_tensors",
+    "collect_ep_overflow_stat_tensors",
     "configure_ep_drop_stats",
     "ep_capacity_bounded",
     "local_reorder",

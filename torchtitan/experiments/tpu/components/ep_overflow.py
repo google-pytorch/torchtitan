@@ -69,30 +69,16 @@ class EpOverflowRouting:
   start_offset: torch.Tensor | None = None
 
 
-def local_routing(
-    ids_flat_M: torch.Tensor,
-    rank_idx: torch.Tensor,
-    num_local_experts: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-  """``(slot_order_M, group_sizes_e, count_total)`` of this rank's local routes.
+def overflow_route_count(routing: EpOverflowRouting) -> torch.Tensor:
+  """Int32 count of the local routes past ``cap`` (the tail's routes).
 
-  ``ids_flat_M`` holds the global expert id of every all-gathered slot and
-  ``rank_idx`` this rank's EP index (shape ``[1]`` or ``[]``).
+  Chunk 0 keeps ``min(count_total, cap)`` routes, so this is
+  ``max(count_total - cap, 0)``; the tail runs ``ceil(it / cap)`` windows.
   """
   with torch.no_grad():
-    e = num_local_experts
-    rel_M = (
-        ids_flat_M.to(torch.int32) - rank_idx.to(torch.int32).reshape(()) * e
+    return torch.clamp(
+        routing.count_total.to(torch.int32).reshape(()) - routing.cap, min=0
     )
-    is_local_M = (rel_M >= 0) & (rel_M < e)
-    key_M = torch.where(is_local_M, rel_M, torch.full_like(rel_M, e))
-    slot_order_M = torch.argsort(key_M, stable=True).to(torch.int32)
-    counts_ep1 = torch.zeros(
-        (e + 1,), dtype=torch.int32, device=ids_flat_M.device
-    ).scatter_add_(0, key_M.long(), torch.ones_like(key_M))
-    group_sizes_e = counts_ep1[:e]
-    count_total = group_sizes_e.sum(dtype=torch.int32)
-  return slot_order_M, group_sizes_e, count_total
 
 
 def _activation(x: torch.Tensor, activation: str) -> torch.Tensor:
@@ -240,7 +226,7 @@ def overflow_tail_weights(
 __all__ = [
     "EpOverflowMode",
     "EpOverflowRouting",
-    "local_routing",
+    "overflow_route_count",
     "overflow_tail",
     "overflow_tail_reference",
     "overflow_tail_weights",

@@ -13,6 +13,7 @@ forward and backward. A single-process test checks the TPU tail's pure-JAX
 ``lax.while_loop`` implementation against the PyTorch reference.
 """
 
+from dataclasses import replace
 import inspect
 from unittest import mock
 
@@ -25,13 +26,15 @@ import torch.nn.functional as F
 
 from torchtitan.experiments.tpu.components.ep_overflow import (
     EpOverflowRouting,
-    local_routing,
     overflow_tail_reference,
 )
 from torchtitan.experiments.tpu.components.expert_parallel import (
     use_expert_parallel,
 )
 from torchtitan.experiments.tpu.components.token_dispatcher import (
+    collect_ep_drop_stat_tensors,
+    collect_ep_overflow_stat_tensors,
+    configure_ep_drop_stats,
     TpuAllToAllTokenDispatcher,
     TpuRoutedExperts,
 )
@@ -40,6 +43,7 @@ from torchtitan.experiments.tpu.distributed import (
 )
 from torchtitan.experiments.tpu.distributed import distributed
 from torchtitan.experiments.tpu.testing.roe_reference import (
+    local_routing,
     ReferenceRoETokenDispatcher,
 )
 from torchtitan.models.common.moe import GroupedExperts, RoutedExperts
@@ -135,9 +139,29 @@ def _run_chunked_overflow(
   )
   routed.token_dispatcher.bind_ep_rank_holder(routed)
 
+  routed._ep_mesh = ep_mesh  # As TpuRoutedExperts.parallelize does.
+  assert configure_ep_drop_stats([routed], enabled=True)
   out = routed(local_x, local_scores, local_ids, local_counts)
   # Nothing was dropped although the capacity overflowed.
   assert int(routed.token_dispatcher.last_dropped_count.item()) == 0
+  # The overflow stat: this rank's local routes past each chunk's cap.
+  chunk_tokens = tokens_per_rank // num_token_chunks
+  chunk_cap = routed.token_dispatcher._ep_buffer_capacity(
+      chunk_tokens * top_k, world_size
+  )
+  want_overflow = 0
+  for c in range(num_token_chunks):
+    chunk_ids = global_ids.reshape(world_size, tokens_per_rank, top_k)[
+        :, c * chunk_tokens : (c + 1) * chunk_tokens
+    ]
+    num_local = int(((chunk_ids // local_e) == rank).sum())
+    want_overflow += max(num_local - chunk_cap, 0)
+  (overflow_L,) = collect_ep_overflow_stat_tensors([routed])
+  assert overflow_L.tolist() == [want_overflow], (overflow_L, want_overflow)
+  (stats_L2,) = collect_ep_drop_stat_tensors([routed])
+  assert int(stats_L2[0, 0]) == 0
+  if routing == "skewed" and rank == 0:
+    assert want_overflow > 0
   torch.manual_seed(300 + rank)
   local_grad = torch.randn_like(out)
   out.backward(local_grad)
@@ -682,6 +706,11 @@ class OverflowTailTest(_HighestJaxMatmulPrecision):
         1024,
         1024,
     )
+    # D and F must be multiples of 128 (the smallest megablox lane tile).
+    with self.assertRaisesRegex(ValueError, "multiples of 128"):
+      tc._tiling(1024, 4096, 1000, (0, 0, 0))
+    with self.assertRaisesRegex(ValueError, "multiples of 128"):
+      tc._tiling(1024, 96, 1024, (0, 0, 0))
 
   def test_fp8_overflow_tail_weights_raises(self):
     from torchtitan.experiments.tpu.components.grouped_experts import (
@@ -897,6 +926,324 @@ class PallasRoutingOverflowTest(_HighestJaxMatmulPrecision):
       np.testing.assert_allclose(
           np.asarray(got0 + got_tail), np.asarray(want), **tol
       )
+
+
+def _ref_segment_mm(lhs, rhs, group_sizes, *, transpose_rhs=False, **unused):
+  """CPU stand-in for the Pallas grouped matmul: ``lhs @ rhs[group]``.
+
+  ``rhs`` is ``[E, K, N]`` (``[E, N, K]`` with ``transpose_rhs``); rows past
+  ``sum(group_sizes)`` are zero.
+  """
+  del unused
+  rhs_ekn = rhs.transpose(-2, -1) if transpose_rhs else rhs
+  gs = group_sizes.to(torch.long)
+  n = int(gs.sum())
+  expert_r = torch.repeat_interleave(torch.arange(gs.numel()), gs)
+  out = lhs.new_zeros((lhs.shape[0], rhs_ekn.shape[-1]), dtype=torch.float32)
+  out[:n] = torch.einsum(
+      "rk,rkn->rn", lhs[:n].float(), rhs_ekn[expert_r].float()
+  )
+  return out.to(lhs.dtype)
+
+
+def _ref_paired_segment_mm(lhs, rhs1, rhs3, group_sizes, **unused):
+  del unused
+  return (
+      _ref_segment_mm(lhs, rhs1, group_sizes),
+      _ref_segment_mm(lhs, rhs3, group_sizes),
+  )
+
+
+def _ref_grouped_mm(self, *, A, weight_EOI, offs):
+  """CPU stand-in for ``GroupedExperts._grouped_mm`` (``A @ W^T`` per group)."""
+  del self
+  gs = torch.diff(offs.to(torch.long), prepend=offs.new_zeros(1))
+  return _ref_segment_mm(A, weight_EOI.transpose(-2, -1), gs)
+
+
+class OverflowTailWeightsLayoutTest(parameterized.TestCase):
+  """``overflow_tail_weights()`` matches the weights ``forward`` multiplies.
+
+  For each ``TpuGroupedExperts`` weight layout, ``forward`` runs with CPU
+  stand-ins for its grouped matmuls (which receive the weights exactly as on
+  TPU), and its output must equal the overflow tail's math on the tail
+  weights: ``(act(x w1[e]) * (x w3[e]) * s) w2[e]`` with ``w1``/``w3``
+  ``[e, D, F]`` and ``w2`` ``[e, F, D]``. ``D != F`` so a transposed weight
+  fails by shape as well as by value.
+  """
+
+  @parameterized.named_parameters(
+      dict(testcase_name="canonical", pallas=False),
+      dict(
+          testcase_name="canonical_gelu", pallas=False, activation="gelu_tanh"
+      ),
+      dict(testcase_name="pallas_transposed", pallas=True),
+      dict(testcase_name="pallas_paired", pallas=True, paired=True),
+      dict(testcase_name="pallas_w2_rhs_t", pallas=True, w2_rhs_t=True),
+      dict(testcase_name="kernel_native", pallas=True, native=True),
+      dict(
+          testcase_name="kernel_native_w2_rhs_t",
+          pallas=True,
+          native=True,
+          w2_rhs_t=True,
+      ),
+  )
+  def test_tail_weights_match_forward(
+      self,
+      pallas,
+      paired=False,
+      w2_rhs_t=False,
+      native=False,
+      activation="silu",
+  ):
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.components import grouped_experts as ge
+    from torchtitan.experiments.tpu.components.ep_overflow import (
+        overflow_tail_weights,
+    )
+
+    e, dim, hidden = 3, 128, 256
+    experts = ge.TpuGroupedExperts.Config(
+        dim=dim,
+        hidden_dim=hidden,
+        num_experts=e,
+        activation=activation,
+        use_pallas_grouped_mm=pallas,
+        use_pallas_paired_grouped_mm=paired,
+        use_kernel_native_weight_layout=native,
+        # The paired kernel needs a full-N TGMM tile.
+        pallas_grouped_mm_tgmm_tiling=(128, 128, 0),
+    ).build()
+    # pylint: disable-next=protected-access
+    experts._use_transposed_w2_rhs = w2_rhs_t
+    gen = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+      for p in experts.parameters():
+        p.copy_(0.1 * torch.randn(p.shape, generator=gen))
+    counts = torch.tensor([5, 0, 7])
+    num_rows = 16  # 4 stale rows past sum(counts), as in an EP buffer.
+    x = torch.randn(num_rows, dim, generator=gen).bfloat16()
+    scale = torch.rand(num_rows, generator=gen) + 0.5
+    row_scale = scale if pallas else None
+
+    patches = (
+        mock.patch.object(ge, "segment_matmul_pallas_2d", _ref_segment_mm),
+        mock.patch.object(
+            ge, "paired_segment_matmul_pallas_2d", _ref_paired_segment_mm
+        ),
+        mock.patch.object(GroupedExperts, "_grouped_mm", _ref_grouped_mm),
+    )
+    with patches[0], patches[1], patches[2], torch.no_grad():
+      for pre in (None, experts.unshard_weights()):
+        kwargs = {} if pre is None else {"pre_unsharded_weights": pre}
+        if row_scale is not None:
+          kwargs["row_scale_R"] = row_scale
+        got = experts(x, counts, **kwargs).float()
+        (w1, w3, w2), act = overflow_tail_weights(experts, pre)
+        self.assertEqual(act, activation)
+        self.assertEqual(tuple(w1.shape), (e, dim, hidden))
+        self.assertEqual(tuple(w3.shape), (e, dim, hidden))
+        self.assertEqual(tuple(w2.shape), (e, hidden, dim))
+        n = int(counts.sum())
+        expert_r = torch.repeat_interleave(torch.arange(e), counts)
+        xf = x[:n].float()
+        gate = torch.einsum("rd,rdf->rf", xf, w1[expert_r].float())
+        up = torch.einsum("rd,rdf->rf", xf, w3[expert_r].float())
+        gate = (
+            F.gelu(gate, approximate="tanh")
+            if activation == "gelu_tanh"
+            else F.silu(gate)
+        )
+        h = gate * up
+        if row_scale is not None:
+          h = h * row_scale[:n, None]
+        want = torch.einsum("rf,rfd->rd", h, w2[expert_r].float())
+        torch.testing.assert_close(got[:n], want, rtol=3e-2, atol=3e-2)
+
+
+class RoEDispatchOverflowBranchTest(_HighestJaxMatmulPrecision):
+  """The ``use_overflow`` branch of ``_dispatch_ring_of_experts`` on CPU.
+
+  The routing is the real JAX ``_roe_window_routing_metadata(
+  with_overflow=True)`` (standing in for its jax_op); the collectives and
+  the chunk-0 gather/combine kernels are mocked (two EP ranks holding the
+  same tokens). Checks the unpacking of the 10 routing outputs into the
+  overflow routing (``start_offset``, unclamped sizes and count), the
+  recorded overflow count, and that combine adds exactly the routes past
+  ``cap`` (brute force over the local routes in expert order).
+  """
+
+  @parameterized.named_parameters(
+      dict(testcase_name="rank0_skewed", rank=0),
+      dict(testcase_name="rank1_start_offset", rank=1),
+  )
+  def test_overflow_branch_routing_and_combine(self, rank):
+    try:
+      import jax.numpy as jnp
+      import numpy as np
+
+      from torchtitan.experiments.tpu.kernels import ragged_gather_tc as rgt
+    except ImportError as exc:  # pragma: no cover
+      self.skipTest(f"needs JAX and torch_tpu: {exc}")
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    ep_size, num_experts, top_k, tokens, dim, hidden = 2, 4, 2, 512, 128, 128
+    e = num_experts // ep_size
+    gen = torch.Generator().manual_seed(rank)
+    if rank == 0:
+      # Every route on rank 0's experts: 2048 local routes for cap 1024.
+      ids_TK = torch.randint(0, e, (tokens, top_k), generator=gen)
+    else:
+      # A quarter of the routes on rank 0 (start > 0), the rest on rank 1.
+      ids_TK = torch.randint(e, num_experts, (tokens, top_k), generator=gen)
+      ids_TK[: tokens // 4] = torch.randint(
+          0, e, (tokens // 4, top_k), generator=gen
+      )
+    x_TD = torch.randn(tokens, dim, generator=gen)
+    scores_TK = torch.rand(tokens, top_k, generator=gen) + 0.1
+
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=num_experts,
+        top_k=top_k,
+        ep_transport="ring_of_experts",
+        ep_capacity_factor=0.5,
+        ep_overflow_mode="chunked",
+    ).build()
+    ep_mesh = mock.Mock()
+    ep_mesh.size.return_value = ep_size
+    dispatcher.ep_mesh = ep_mesh
+
+    class _Holder(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.register_buffer("_ep_local_rank", torch.tensor([rank]))
+
+    holder = _Holder()
+    dispatcher.bind_ep_rank_holder(holder)
+
+    gather_all = lambda t, *unused: torch.cat([t] * ep_size, dim=0)
+    routing_calls = []
+
+    def routing_with_overflow(ids_flat, rank_1, **kw):
+      routing_calls.append(kw)
+      # pylint: disable-next=protected-access
+      outs = rgt._roe_window_routing_metadata(
+          jnp.asarray(ids_flat.numpy()),
+          jnp.asarray(rank_1.numpy()),
+          with_overflow=True,
+          **kw,
+      )
+      return tuple(torch.from_numpy(np.array(o)) for o in outs)
+
+    def no_drop_routing(*unused, **unused_kw):
+      raise AssertionError("chunked overflow must use the overflow routing")
+
+    sort_gather_calls = []
+
+    def fake_sort_gather(x_all, tok, start_count_2, *rest, cap, **kw):
+      del rest, kw
+      sort_gather_calls.append((x_all, start_count_2))
+      return x_all.new_zeros((cap, x_all.shape[-1]))
+
+    all_gather_fn = mock.Mock(apply=gather_all)
+    with (
+        mock.patch.object(td, "_ep_all_gather_impl", gather_all),
+        mock.patch.object(td, "_EpAllGather", all_gather_fn),
+        mock.patch.object(
+            rgt, "roe_compute_routing_with_overflow", routing_with_overflow
+        ),
+        mock.patch.object(rgt, "roe_compute_routing", no_drop_routing),
+        mock.patch.object(rgt, "roe_sort_gather", fake_sort_gather),
+    ):
+      routed, sizes_e, metadata = dispatcher._dispatch_ring_of_experts(
+          x_TD, scores_TK, ids_TK
+      )
+
+    g = ep_size * tokens
+    m = g * top_k
+    (kw,) = routing_calls
+    cap = kw["cap"]
+    self.assertEqual(cap, 1024)
+    self.assertEqual(tuple(routed.shape), (cap, dim))
+    ids_all = torch.cat([ids_TK] * ep_size).reshape(-1)
+    rel = ids_all - rank * e
+    local = (rel >= 0) & (rel < e)
+    total = int(local.sum())
+    self.assertGreater(total, cap)
+    ov = metadata.overflow
+    self.assertIsNotNone(ov)
+    self.assertEqual(ov.cap, cap)
+    self.assertEqual(ov.top_k, top_k)
+    self.assertEqual(int(ov.count_total), total)
+    torch.testing.assert_close(
+        ov.group_sizes_e.long(), torch.bincount(rel[local], minlength=e)
+    )
+    self.assertEqual(int(sizes_e.sum()), cap)  # Chunk 0: clamped sizes.
+    self.assertEqual(tuple(ov.slot_order_M.shape), (m,))
+    self.assertIs(ov.x_all_G, sort_gather_calls[0][0])
+    self.assertEqual(tuple(ov.x_all_G.shape), (g, dim))
+    torch.testing.assert_close(
+        ov.scores_flat_M, scores_TK.repeat(2, 1).flatten()
+    )
+    # Chunk 0 is window-relative; the tail starts at the absolute offset.
+    start_count_2 = sort_gather_calls[0][1]
+    self.assertEqual(int(start_count_2[0]), 0)
+    self.assertEqual(int(start_count_2[1]), cap)
+    start = int(ov.start_offset)
+    self.assertEqual(start, int((ids_all < rank * e).sum()))
+    if rank == 1:
+      self.assertGreater(start, 0)
+    # Local slots in local expert order (stable), as the tail reads them.
+    want_order = torch.argsort(
+        torch.where(local, rel, torch.full_like(rel, e)), stable=True
+    )[:total]
+    torch.testing.assert_close(
+        ov.slot_order_M[start : start + total].long(), want_order
+    )
+    self.assertEqual(int(metadata.dropped_count), 0)
+    self.assertEqual(int(dispatcher.last_overflow_count), total - cap)
+
+    # Combine: chunk 0's partial is zeros, so the result is the tail alone.
+    w = tuple(
+        0.1 * torch.randn(s, generator=gen)
+        for s in ((e, dim, hidden), (e, dim, hidden), (e, hidden, dim))
+    )
+    metadata = replace(metadata, overflow_weights=w)
+    reduce_scatter = mock.Mock(
+        apply=lambda p, *unused: p[rank * tokens : (rank + 1) * tokens]
+    )
+    with (
+        mock.patch.object(
+            rgt,
+            "roe_unsort_combine",
+            lambda routed_out, *a, num_out_tokens, **kw: routed_out.new_zeros(
+                (num_out_tokens, dim)
+            ),
+        ),
+        mock.patch.object(td, "_EpReduceScatter", reduce_scatter),
+    ):
+      out = dispatcher._combine_ring_of_experts(routed, metadata, x_TD)
+    x_all = torch.cat([x_TD] * ep_size)
+    scores_flat = scores_TK.repeat(2, 1).flatten()
+    want = torch.zeros(g, dim)
+    for slot in want_order[cap:].tolist():
+      j = int(rel[slot])
+      row = x_all[slot // top_k]
+      h = F.silu(row @ w[0][j]) * (row @ w[1][j]) * scores_flat[slot]
+      want[slot // top_k] += h @ w[2][j]
+    torch.testing.assert_close(
+        out, want[rank * tokens : (rank + 1) * tokens], rtol=1e-4, atol=1e-4
+    )
+
+  def test_drop_mode_has_no_overflow_count(self):
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=4, top_k=2, ep_capacity_factor=0.5
+    ).build()
+    x = torch.zeros(2, 4)
+    dispatcher._record_dropped_count(x, torch.tensor(3))
+    self.assertEqual(int(dispatcher.last_dropped_count), 3)
+    self.assertIsNone(dispatcher.last_overflow_count)
 
 
 if __name__ == "__main__":

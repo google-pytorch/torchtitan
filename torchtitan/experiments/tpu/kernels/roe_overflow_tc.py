@@ -23,10 +23,33 @@ recipe's grouped-matmul overflow loop (``chunk_num_tokens`` /
 
 On TPU the expert matmuls are the Pallas megablox grouped matmuls (``gmm``
 with its ``tgmm`` custom VJP) on BF16 operands, like chunk 0's, which visit
-only the tiles of the window's groups. torch_tpu cannot lower XLA ``ragged_dot`` (``mhlo.ragged_dot`` is
-illegal there); the ``ragged_dot`` path is the CPU/reference fallback. Rows
-past ``sum(group_sizes)`` are masked with ``where`` after every matmul, so
-whatever a kernel leaves there never reaches the outputs or gradients.
+only the tiles of the window's groups. torch_tpu cannot lower XLA
+``ragged_dot`` (``mhlo.ragged_dot`` is illegal there); the ``ragged_dot`` path
+is the CPU/reference fallback. Rows past ``sum(group_sizes)`` are masked with
+``where`` after every matmul, so whatever a kernel leaves there never reaches
+the outputs or gradients.
+
+Memory cost, paid even when nothing overflows (the buffers are static):
+
+- ``_RoEOverflowTail`` saves the all-gathered tokens ``x_all [G, D]`` (``G =
+  ep_size * T``) for the backward. Drop mode frees them after the chunk-0
+  gather, whose backward needs only indices. They must be kept because the
+  overflow rows are arbitrary tokens in a data-dependent number of windows:
+  the alternatives are saving the window rows (dynamic size, not expressible
+  as a static jax_op output) or re-all-gathering ``x`` in the backward (one
+  more ``[G, D]`` all-gather per layer).
+- The backward allocates FP32 accumulators: ``dx [G, D]``, plus ``dW1``,
+  ``dW3`` and ``dW2`` (``3 * e * D * F``), all zero-initialized.
+
+For example, Qwen3.5-397B (``D = 4096``, ``F = 1024``) at EP 16 with
+1,024-token EP chunks (``G = 16,384``) and ``e = 32`` local experts: ``x_all``
+is 128 MiB BF16 per chunk per layer (kept until the backward unless the layer
+is rematerialized), and each chunk's backward allocates 256 MiB of FP32 ``dx``
+and 1.5 GiB of FP32 ``dW`` transiently.
+
+``fori``, ``max_windows``, ``tiles`` and ``interpret`` of ``overflow_fwd_impl``
+and ``overflow_bwd_impl`` are test-only: the production jax_ops always use the
+``while_loop``, automatic tiles and compiled (non-interpret) kernels.
 """
 
 import math
@@ -86,8 +109,18 @@ def _tiling(m: int, k: int, n: int, tiles: tuple[int, int, int]):
 
   The custom VJP reuses the tiling for the transposed dInput matmul, where K
   and N swap roles, so ``tk`` and ``tn`` must divide both. A requested tile
-  that does not fit falls back to the automatic choice.
+  that does not fit falls back to the automatic choice. ``tiles`` is
+  test-only; the production jax_ops pass ``(0, 0, 0)`` (automatic).
+
+  Raises:
+    ValueError: if ``k`` or ``n`` (the hidden dims ``D`` and ``F``) is not a
+      multiple of 128, the smallest megablox lane tile.
   """
+  if k % 128 or n % 128:
+    raise ValueError(
+        "The Pallas overflow tail needs expert dims that are multiples of"
+        f" 128, got an [m, {k}] @ [g, {k}, {n}] grouped matmul (D and F)."
+    )
   tm_req, tk_req, tn_req = tiles
   kn = math.gcd(k, n)
   tm = tm_req if tm_req > 0 and m % tm_req == 0 else _tile(m)
@@ -146,9 +179,10 @@ def _gather_rows(x_all, tok, valid, cap):
 def _run_windows(body, init, count, *, cap, fori, max_windows):
   """Folds ``body(start, carry)`` over windows ``start = cap, 2 cap, ...``.
 
-  ``fori=False``: a ``lax.while_loop`` while ``start < count`` (dynamic trip
-  count). ``fori=True``: a ``lax.fori_loop`` over ``max_windows`` windows, each
-  a ``lax.cond`` that skips windows starting at or past ``count``.
+  ``fori=False`` (production): a ``lax.while_loop`` while ``start < count``
+  (dynamic trip count). ``fori=True`` (test-only): a ``lax.fori_loop`` over
+  ``max_windows`` windows, each a ``lax.cond`` that skips windows starting at
+  or past ``count``.
   """
   if not fori:
     _, out = lax.while_loop(
@@ -195,7 +229,11 @@ def overflow_fwd_impl(
     max_windows: int = 0,
     tiles: tuple[int, int, int] = (0, 0, 0),
 ):
-  """``partial`` plus the expert outputs of sorted slots ``[cap, count)``."""
+  """``partial`` plus the expert outputs of sorted slots ``[cap, count)``.
+
+  ``interpret``, ``fori``, ``max_windows`` and ``tiles`` are test-only (the
+  jax_op passes none of them).
+  """
   opts = _opts(activation, use_pallas, interpret, tiles)
   num_rows = partial.shape[0]
   slot_pad = jnp.pad(slot_order_M.astype(jnp.int32), (0, cap))
@@ -246,7 +284,11 @@ def overflow_bwd_impl(
     max_windows: int = 0,
     tiles: tuple[int, int, int] = (0, 0, 0),
 ):
-  """``(d x_all, d scores_flat_M, d w1, d w3, d w2)`` of the overflow tail."""
+  """``(d x_all, d scores_flat_M, d w1, d w3, d w2)`` of the overflow tail.
+
+  ``interpret``, ``fori``, ``max_windows`` and ``tiles`` are test-only (the
+  jax_op passes none of them).
+  """
   opts = _opts(activation, use_pallas, interpret, tiles)
   num_rows = x_all.shape[0]
   m = scores_flat_M.shape[0]
@@ -393,7 +435,16 @@ _roe_overflow_bwd = pallas.jax_op(
 
 
 class _RoEOverflowTail(torch.autograd.Function):
-  """Overflow tail; backward recomputes every overflow window."""
+  """Overflow tail; backward recomputes every overflow window.
+
+  Saves ``x_all`` ``[G, D]`` (see the module docstring for why and what it
+  costs) plus the small routing tables; no per-window residuals. ``partial``
+  is not donated to the forward jax_op (``pallas.jax_op(donate_argnums=...)``
+  exists): donation invalidates the input tensor, which is only safe once
+  it is verified on TPU that no other user (chunk 0's autograd graph, a
+  ``.contiguous()`` alias, the traced graph's aliasing) still reads it.
+  Without it XLA copies ``partial`` into the loop carry once (``[G, D]``).
+  """
 
   @staticmethod
   def forward(

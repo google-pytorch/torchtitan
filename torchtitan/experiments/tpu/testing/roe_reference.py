@@ -125,7 +125,15 @@ class ReferenceRoETokenDispatcher(td.TpuAllToAllTokenDispatcher):
           num_global_tokens_per_local_expert_e = unclamped_local_counts_e
           valid_count = unclamped_count
           dropped_count = valid_count.new_zeros(())
-        self._record_dropped_count(x_TD, dropped_count)
+        self._record_dropped_count(
+            x_TD,
+            dropped_count,
+            (
+                unclamped_count - valid_count
+                if self.ep_overflow_mode == "chunked"
+                else None
+            ),
+        )
 
       with annotate_region(MOE_EP_DISPATCH):
         x_all_GD = td._EpAllGather.apply(x_TD, self.ep_mesh, pg)
@@ -228,4 +236,37 @@ class ReferenceRoETokenDispatcher(td.TpuAllToAllTokenDispatcher):
       return td._EpReduceScatter.apply(partial_GD, self.ep_mesh, pg)
 
 
-__all__ = ["ReferenceRoETokenDispatcher", "RoEReferenceDispatchMetadata"]
+def local_routing(
+    ids_flat_M: torch.Tensor,
+    rank_idx: torch.Tensor,
+    num_local_experts: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """``(slot_order_M, group_sizes_e, count_total)`` of this rank's local routes.
+
+  Test-only ``EpOverflowRouting`` tables: local routes first, in local expert
+  order (stable), like the reference dispatcher's ``perm_M``.
+
+  ``ids_flat_M`` holds the global expert id of every all-gathered slot and
+  ``rank_idx`` this rank's EP index (shape ``[1]`` or ``[]``).
+  """
+  with torch.no_grad():
+    e = num_local_experts
+    rel_M = (
+        ids_flat_M.to(torch.int32) - rank_idx.to(torch.int32).reshape(()) * e
+    )
+    is_local_M = (rel_M >= 0) & (rel_M < e)
+    key_M = torch.where(is_local_M, rel_M, torch.full_like(rel_M, e))
+    slot_order_M = torch.argsort(key_M, stable=True).to(torch.int32)
+    counts_ep1 = torch.zeros(
+        (e + 1,), dtype=torch.int32, device=ids_flat_M.device
+    ).scatter_add_(0, key_M.long(), torch.ones_like(key_M))
+    group_sizes_e = counts_ep1[:e]
+    count_total = group_sizes_e.sum(dtype=torch.int32)
+  return slot_order_M, group_sizes_e, count_total
+
+
+__all__ = [
+    "ReferenceRoETokenDispatcher",
+    "RoEReferenceDispatchMetadata",
+    "local_routing",
+]

@@ -59,7 +59,8 @@ def _is_tensor_node(node: torch.fx.Node) -> bool:
 
 def _is_recomputed(node: torch.fx.Node) -> bool:
     """Whether selective_activation_remat_pass added this node as a recompute."""
-    return node.name.endswith("_recomputed")
+    # A layer roll renames the nodes it copies into a loop body and marks them.
+    return node.name.endswith("_recomputed") or bool(node.meta.get("roll_recomputed"))
 
 
 def _find_local_grad_before_reduce_dtype_cast(
@@ -139,6 +140,7 @@ def apply_tpu_remat_schedule(
     example_inputs: tuple,
     *,
     num_static_inputs: int,
+    static_placeholders: set[torch.fx.Node] | None = None,
 ) -> torch.fx.GraphModule:
     """Keep each layer's parameter gradients adjacent to its recomputation.
 
@@ -186,7 +188,8 @@ def apply_tpu_remat_schedule(
 
     order = {node: index for index, node in enumerate(gm.graph.nodes)}
     placeholders = [node for node in gm.graph.nodes if node.op == "placeholder"]
-    static_placeholders = set(placeholders[:num_static_inputs])
+    if static_placeholders is None:  # a loop body passes its own
+        static_placeholders = set(placeholders[:num_static_inputs])
     nonstatic_cache: dict[torch.fx.Node, bool] = {}
 
     # Nonstatic values depend on runtime batch inputs rather than only model

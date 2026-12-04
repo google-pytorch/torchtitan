@@ -32,6 +32,10 @@ from torchtitan.models.common.moe import (
 )
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import CosSinRoPE
+from torchtitan.experiments.tpu.examples.gemma4.vision import (
+    Gemma4MultimodalEmbedder,
+    Gemma4VisionEncoder,
+)
 from torchtitan.tools.logging import logger
 
 
@@ -873,6 +877,59 @@ class Gemma4Model(Decoder):
         )
 
 
+class Gemma4MultimodalModel(Gemma4Model):
+    """``Gemma4Model`` with a vision tower, for image input.
+
+    A subclass, so that text-only ``Gemma4Model`` is unchanged and keeps the
+    stock ``Decoder`` forward. ``encode_images`` runs the tower and its
+    projector; the decoder forward does not consume the soft tokens yet.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Gemma4Model.Config):
+        vision_encoder: Gemma4VisionEncoder.Config
+        # Projects the tower's soft tokens into the text embedding space.
+        embed_vision: Gemma4MultimodalEmbedder.Config
+
+        def update_from_config(
+            self,
+            *,
+            config,
+            **kwargs,
+        ) -> None:
+            Gemma4Model.Config.update_from_config(self, config=config, **kwargs)
+            # The tower has no sharding config yet.
+            if config.parallelism.tensor_parallel_degree > 1:
+                raise NotImplementedError(
+                    "Tensor parallelism is not supported for the Gemma4 "
+                    "vision tower yet."
+                )
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.vision_encoder = config.vision_encoder.build()
+        self.embed_vision = config.embed_vision.build()
+
+    def encode_images(
+        self,
+        pixel_values: torch.Tensor,
+        pixel_position_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode padded image patches into text-space soft tokens.
+
+        Args:
+            pixel_values: ``(N, P, 3 * patch_size**2)`` patches in ``[0, 1]``.
+            pixel_position_ids: ``(N, P, 2)`` patch ``(x, y)`` positions, with
+                ``(-1, -1)`` for padding patches.
+
+        Returns:
+            ``(soft_tokens, valid)``: ``(N, L, dim)`` embeddings and the
+            ``(N, L)`` mask of the rows that hold image content.
+        """
+        soft_tokens, valid = self.vision_encoder(pixel_values, pixel_position_ids)
+        return self.embed_vision(soft_tokens), valid
+
+
 __all__ = [
     "FusedQKVLinearKeqV",
     "Gemma4Attention",
@@ -880,6 +937,7 @@ __all__ = [
     "Gemma4FeedForward",
     "Gemma4MoE",
     "Gemma4Model",
+    "Gemma4MultimodalModel",
     "Gemma4RoPE",
     "Gemma4Router",
     "Gemma4TransformerBlock",

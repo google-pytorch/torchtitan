@@ -11,10 +11,20 @@ import spmd_types as spmd
 import torch
 from torch.distributed.tensor import DTensor, Replicate
 import torch.nn.functional as F
+from torchtitan.components.lora import _frozen_config_class_cache
+from torchtitan.components.lora import _make_frozen_config
 from torchtitan.config import derive
 from torchtitan.distributed.parallel_dims import ParallelDims
 from torchtitan.models.common.attention import BaseQKVLinear, FusedQKVLinear
+from torchtitan.models.common.linear import Linear
 from torchtitan.protocols.model import ModelConfigConverter
+
+
+def _uses_plain_linear_forward(linear: torch.nn.Module) -> bool:
+  """Return whether ``linear`` runs stock ``Linear.forward`` without override."""
+  return (
+      "forward" not in vars(linear) and type(linear).forward is Linear.forward
+  )
 
 
 class _PackedQKVInit:
@@ -146,6 +156,22 @@ class TpuPackedQKVLinear(BaseQKVLinear):
       self, x_TD: torch.Tensor
   ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     num_tokens = x_TD.shape[0]
+    if not _uses_plain_linear_forward(self.wqkv_packed):
+      qkv = self.wqkv_packed(x_TD)
+      if self.k_eq_v:
+        q_proj, k_proj = torch.split(qkv, (self.q_rows, self.kv_rows), dim=-1)
+        q_out = q_proj.reshape(num_tokens, -1, self.head_dim).contiguous()
+        k_out = k_proj.reshape(num_tokens, -1, self.head_dim).contiguous()
+        return q_out, k_out, k_out
+      q_proj, k_proj, v_proj = torch.split(
+          qkv, (self.q_rows, self.kv_rows, self.kv_rows), dim=-1
+      )
+      return (
+          q_proj.reshape(num_tokens, -1, self.head_dim).contiguous(),
+          k_proj.reshape(num_tokens, -1, self.head_dim).contiguous(),
+          v_proj.reshape(num_tokens, -1, self.head_dim).contiguous(),
+      )
+
     weight = self.wqkv_packed.weight
     bias = self.wqkv_packed.bias
     if self.k_eq_v:
@@ -246,14 +272,23 @@ class TpuPackedQKVConverter(ModelConfigConverter):
       if isinstance(config, TpuPackedQKVLinear.Config):
         continue
       k_eq_v = bool(getattr(config, "k_eq_v", False))
-      if type(config) is not FusedQKVLinear.Config and not k_eq_v:
+      owner = config._owner  # pylint: disable=protected-access
+      if owner is not FusedQKVLinear and not k_eq_v:
         continue
       if config.wqkv.param_init is None:
         raise ValueError(
             "TpuPackedQKVConverter requires an explicit fused QKV "
             "parameter initializer"
         )
+      owner_config = owner.Config if owner is not None else None
+      was_frozen = (
+          owner_config is not None
+          and type(config)  # pylint: disable=unidiomatic-typecheck
+          is _frozen_config_class_cache.get(owner_config)
+      )
       replacement = derive(config, TpuPackedQKVLinear.Config, k_eq_v=k_eq_v)
+      if was_frozen:
+        replacement = _make_frozen_config(replacement)
       if parent is None:
         model_config = replacement
       elif isinstance(parent, list):

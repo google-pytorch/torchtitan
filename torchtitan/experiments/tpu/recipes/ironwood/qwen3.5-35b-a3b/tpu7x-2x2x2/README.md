@@ -3,8 +3,10 @@
 This recipe runs the Qwen3.5-35B-A3B pretraining benchmark with expert
 parallelism (EP) on 16 TPU cores (8 chips, 2 hosts):
 `qwen35_moe_35b_split_tokamax_ep_benchmark`, which is
-`qwen35_moe_35b_split_tokamax_benchmark` plus `_use_expert_parallel` (both in
-`torchtitan/experiments/tpu/qwen3_5/config_registry.py`). See the TPU
+`qwen35_moe_35b_split_tokamax_benchmark` (in
+`torchtitan/experiments/tpu/qwen3_5/config_registry.py`) plus
+`enable_expert_parallel` and `tune_expert_parallel` (in
+`torchtitan/experiments/tpu/components/expert_parallel.py`). See the TPU
 [README](../../../../README.md) for Cluster Toolkit (`gcluster`) installation
 and cluster setup.
 

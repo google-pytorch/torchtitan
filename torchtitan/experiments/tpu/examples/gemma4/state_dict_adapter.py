@@ -9,26 +9,58 @@ import torch
 from torchtitan.experiments.tpu.examples.gemma4.model import Gemma4Model
 from torchtitan.protocols.state_dict_adapter import StateDictAdapter
 
-# Non-text towers of the multimodal checkpoint, with any leading "model." removed.
-_IGNORED_HF_PREFIXES = (
+# Towers of the multimodal checkpoint, with any leading "model." removed. The
+# vision keys are loaded when the model has a vision tower and ignored
+# otherwise; audio is never loaded.
+_VISION_HF_PREFIXES = (
     "vision_tower.",
     "embed_vision.",
+)
+_IGNORED_HF_PREFIXES = (
     "audio_tower.",
     "embed_audio.",
     "multi_modal_projector.",
 )
 
+# HF -> TorchTitan keys of the vision tower and its projector. The
+# ``input_min`` / ``input_max`` / ``output_min`` / ``output_max`` buffers of
+# HF's clipped linears are not mapped: the 31B / 26B-A4B tower is built with
+# ``use_clipped_linears=False`` and has none.
+_VISION_FROM_HF_MAP = {
+    "model.vision_tower.patch_embedder.input_proj.weight": "vision_encoder.patch_embedder.input_proj.weight",
+    "model.vision_tower.patch_embedder.position_embedding_table": "vision_encoder.patch_embedder.position_embedding_table",
+    "model.vision_tower.std_bias": "vision_encoder.std_bias",
+    "model.vision_tower.std_scale": "vision_encoder.std_scale",
+    "model.vision_tower.encoder.layers.{}.self_attn.q_proj.linear.weight": "vision_encoder.layers.{}.attention.wq.weight",
+    "model.vision_tower.encoder.layers.{}.self_attn.k_proj.linear.weight": "vision_encoder.layers.{}.attention.wk.weight",
+    "model.vision_tower.encoder.layers.{}.self_attn.v_proj.linear.weight": "vision_encoder.layers.{}.attention.wv.weight",
+    "model.vision_tower.encoder.layers.{}.self_attn.o_proj.linear.weight": "vision_encoder.layers.{}.attention.wo.weight",
+    "model.vision_tower.encoder.layers.{}.self_attn.q_norm.weight": "vision_encoder.layers.{}.attention.q_norm.weight",
+    "model.vision_tower.encoder.layers.{}.self_attn.k_norm.weight": "vision_encoder.layers.{}.attention.k_norm.weight",
+    "model.vision_tower.encoder.layers.{}.input_layernorm.weight": "vision_encoder.layers.{}.attention_norm.weight",
+    "model.vision_tower.encoder.layers.{}.post_attention_layernorm.weight": "vision_encoder.layers.{}.post_attention_layernorm.weight",
+    "model.vision_tower.encoder.layers.{}.pre_feedforward_layernorm.weight": "vision_encoder.layers.{}.ffn_norm.weight",
+    "model.vision_tower.encoder.layers.{}.post_feedforward_layernorm.weight": "vision_encoder.layers.{}.post_feedforward_layernorm.weight",
+    "model.vision_tower.encoder.layers.{}.mlp.gate_proj.linear.weight": "vision_encoder.layers.{}.feed_forward.w1.weight",
+    "model.vision_tower.encoder.layers.{}.mlp.up_proj.linear.weight": "vision_encoder.layers.{}.feed_forward.w3.weight",
+    "model.vision_tower.encoder.layers.{}.mlp.down_proj.linear.weight": "vision_encoder.layers.{}.feed_forward.w2.weight",
+    "model.embed_vision.embedding_projection.weight": "embed_vision.projection.weight",
+}
 
-def _normalize_hf_key(key: str) -> str | None:
+
+def _normalize_hf_key(key: str, *, keep_vision: bool = False) -> str | None:
     """Normalize text-only HF keys (``model.layers.*``) to ``model.language_model.layers.*``.
 
-    Returns None for keys of the non-text towers, which are ignored.
+    Returns None for keys that are ignored: the audio tower always, and the
+    vision tower unless ``keep_vision``.
     """
     if key.startswith("model.language_model."):
         return key
     bare_key = key.removeprefix("model.")
     if bare_key.startswith(_IGNORED_HF_PREFIXES):
         return None
+    if bare_key.startswith(_VISION_HF_PREFIXES):
+        return "model." + bare_key if keep_vision else None
     if key.startswith("model."):
         return "model.language_model." + bare_key
     return key
@@ -118,6 +150,9 @@ class Gemma4StateDictAdapter(StateDictAdapter):
             "model.language_model.norm.weight": "norm.weight",
             "lm_head.weight": "lm_head.weight",
         }
+        self._has_vision: bool = model_config.vision_encoder is not None
+        if self._has_vision:
+            self.from_hf_map.update(_VISION_FROM_HF_MAP)
 
     def to_hf(self, state_dict: dict[str, Any]) -> dict[str, Any]:
         """Convert from a TorchTitan Gemma4 state dict to a HuggingFace state dict."""
@@ -197,7 +232,7 @@ class Gemma4StateDictAdapter(StateDictAdapter):
             state_dict["lm_head.weight"] = embed_weight
 
         for raw_key, value in hf_state_dict.items():
-            key = _normalize_hf_key(raw_key)
+            key = _normalize_hf_key(raw_key, keep_vision=self._has_vision)
             if key is None:
                 continue
 

@@ -182,6 +182,9 @@ class TpuQwen35Model(Qwen35Model):
           ),
           paired_grouped_mm=getattr(tpu_cfg, "ep_paired_grouped_mm", None),
           roe_3d_tokens=getattr(tpu_cfg, "ep_roe_3d_tokens", None),
+          roe_reduce_block_size=getattr(
+              tpu_cfg, "ep_roe_reduce_block_size", None
+          ),
       )
 
   def forward(  # pyrefly: ignore [bad-override]

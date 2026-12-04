@@ -135,6 +135,9 @@ def _make_splash_attention_fn(
     else:
       raise ValueError(f"Unknown layout: {layout_str}")
 
+  # These TT_TOKAMAX_* knobs (and TT_TOKAMAX_FWD_EXP_SCHED below) are read when
+  # the kernel is built, so they are not part of the jax_op cache key (see
+  # _kernel_config_args): fix them per process, before the first call.
   extra_cfg_kwargs = {}
   dq_red_env = os.environ.get("TT_TOKAMAX_DQ_RED_STEPS", "").strip()
   if dq_red_env:
@@ -215,6 +218,7 @@ def _make_splash_attention_fn(
     )
 
   fwd_config = config
+  # Read at kernel build time like the knobs above: fix it per process.
   if os.environ.get("TT_TOKAMAX_FWD_EXP_SCHED", "0") == "1":
     fwd_config = dataclasses.replace(config, use_experimental_scheduler=True)
 

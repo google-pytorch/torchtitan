@@ -650,6 +650,12 @@ def splash_sdpa(
   return result
 
 
+def _env_int(name: str, default: int) -> int:
+  """Integer from env ``name``; ``default`` if unset or empty."""
+  raw = os.environ.get(name, "").strip()
+  return int(raw) if raw else default
+
+
 def _env_block(name: str, default: int, seq_len: int) -> int:
   """Block size from env ``name``, or ``default`` if unset/invalid.
 
@@ -736,7 +742,7 @@ class SplashAttention(nn.Module):
     causal = is_causal if is_causal is not None else self.is_causal
     # TT_SPLASH_MAX_BLOCK overrides the auto block size cap only when set, so
     # callers that rebind splash_block_size_for's default keep theirs.
-    max_block = int(os.environ.get("TT_SPLASH_MAX_BLOCK", "0") or 0)
+    max_block = _env_int("TT_SPLASH_MAX_BLOCK", 0)
     block_kwargs = {"max_block_size": max_block} if max_block > 0 else {}
     block = (
         splash_block_size_for(seq_len, **block_kwargs)
@@ -847,7 +853,6 @@ class SplashAttention(nn.Module):
       tokamax_splash_attention.TokamaxConfig.update(
           block_q=tk_bq,
           block_kv=tk_bkv,
-          block_dkv=tk_bq_dkv,
           block_kv_compute=tk_comp,
           block_q_dkv=tk_bq_dkv,
           block_kv_dkv=tk_bkv_dkv,
@@ -857,13 +862,13 @@ class SplashAttention(nn.Module):
           v_layout=tk_layout,
           use_fused_bwd_kernel=True,
           use_vmap_bwd=os.environ.get("TT_SPLASH_VMAP_BWD", "0") == "1",
-          num_stacked_q_heads=int(os.environ.get("TT_TOKAMAX_STACKED_Q", "4")),
+          num_stacked_q_heads=_env_int("TT_TOKAMAX_STACKED_Q", 4),
           use_batch_loop_fwd=os.environ.get("TT_TOKAMAX_BATCH_LOOP_FWD", "0")
           == "1",
           use_transposed_bwd=os.environ.get("TT_TOKAMAX_TBWD", "0") == "1",
       )
       eff_window = self.local_window_size
-      max_doc_len = int(os.environ.get("TT_SPLASH_MAX_DOC_LEN", "0"))
+      max_doc_len = _env_int("TT_SPLASH_MAX_DOC_LEN", 0)
       if (
           causal
           and eff_window is None
@@ -899,23 +904,19 @@ class SplashAttention(nn.Module):
 
     extra_sa_kwargs = dict(self.sa_kwargs)
     if block:
-      max_compute_block = int(
-          os.environ.get("TT_SPLASH_MAX_COMPUTE_BLOCK", "1024")
-      )
+      max_compute_block = _env_int("TT_SPLASH_MAX_COMPUTE_BLOCK", 1024)
       for name in _SPLASH_BLOCK_KWARGS:
         if name.endswith("_compute"):
           extra_sa_kwargs[name] = min(block, max_compute_block)
         else:
           extra_sa_kwargs[name] = block
-    override_bq = int(os.environ.get("TT_SPLASH_BLOCK_Q", "0"))
+    override_bq = _env_int("TT_SPLASH_BLOCK_Q", 0)
     if override_bq > 0 and seq_len % override_bq == 0:
       extra_sa_kwargs["block_q"] = override_bq
-    override_bkv_dkv = int(os.environ.get("TT_SPLASH_BLOCK_KV_DKV", "0"))
+    override_bkv_dkv = _env_int("TT_SPLASH_BLOCK_KV_DKV", 0)
     if override_bkv_dkv > 0 and seq_len % override_bkv_dkv == 0:
       extra_sa_kwargs["block_kv_dkv"] = override_bkv_dkv
-      max_compute_block = int(
-          os.environ.get("TT_SPLASH_MAX_COMPUTE_BLOCK", "1024")
-      )
+      max_compute_block = _env_int("TT_SPLASH_MAX_COMPUTE_BLOCK", 1024)
       extra_sa_kwargs["block_kv_dkv_compute"] = min(
           override_bkv_dkv, max_compute_block
       )
@@ -925,7 +926,7 @@ class SplashAttention(nn.Module):
       extra_sa_kwargs["use_document_aware_block_skipping"] = False
 
     eff_window = self.local_window_size
-    max_doc_len = int(os.environ.get("TT_SPLASH_MAX_DOC_LEN", "0"))
+    max_doc_len = _env_int("TT_SPLASH_MAX_DOC_LEN", 0)
     if (
         causal
         and eff_window is None

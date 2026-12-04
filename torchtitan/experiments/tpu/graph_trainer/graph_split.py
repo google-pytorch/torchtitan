@@ -345,7 +345,9 @@ class GraphSplitter:
       raise RuntimeError("GraphSplitter is disabled")
 
     if self.config.expert_all_gathers_under_splash:
-      apply_expert_all_gathers_under_splash(traced.gm)
+      apply_expert_all_gathers_under_splash(
+          traced.gm, under_gdn=self.config.expert_all_gathers_under_gdn
+      )
     split = split_forward_backward_graph(traced.gm, traced.example_inputs)
 
     # Host-slot recurrence belongs to the top-level forward signature, whether

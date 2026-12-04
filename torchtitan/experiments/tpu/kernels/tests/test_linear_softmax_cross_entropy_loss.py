@@ -3,7 +3,6 @@
 import functools
 import importlib
 import inspect
-import os
 from types import SimpleNamespace
 from unittest import mock
 
@@ -115,26 +114,66 @@ class LinearSoftmaxCrossEntropyLossUnitTest(parameterized.TestCase):
       self.assertEqual(tuple(loss_out.shape), loss_shape, reduction)
       self.assertEqual(tuple(lse.shape), (rows,), reduction)
 
-  def test_fwd_blocks_env_parsing(self):
+  def test_fwd_block_sizes_parsing(self):
     lce = linear_softmax_cross_entropy_loss
-    for env, want in (
-        ("", (1024, 512, 2048)),
-        ("  ", (1024, 512, 2048)),
-        ("1024,1024,4096", (1024, 1024, 4096)),
-        (" 2048 , 256 , 1024 ", (2048, 256, 1024)),  # b may differ from bwd.
+    for fwd, want in (
+        (None, (1024, 512, 2048)),
+        ((1024, 1024, 4096), (1024, 1024, 4096)),
+        ([2048, 256, 1024], (2048, 256, 1024)),  # b may differ from bwd.
     ):
-      with self.subTest(env=env), mock.patch.dict(
-          os.environ, {"TT_LCE_FWD_BLOCKS": env}
-      ):
+      with self.subTest(fwd=fwd):
         # pylint: disable=protected-access
-        self.assertEqual(lce._fwd_block_sizes(1024, 512, 2048), want)
-    for env in ("1024,512", "a,b,c", "1024,512,2048,1", "1024,,2048", "0,1,1"):
-      with self.subTest(env=env), mock.patch.dict(
-          os.environ, {"TT_LCE_FWD_BLOCKS": env}
-      ):
-        with self.assertRaisesRegex(ValueError, "TT_LCE_FWD_BLOCKS"):
+        self.assertEqual(lce._fwd_block_sizes(1024, 512, 2048, fwd), want)
+    for fwd in ((1024, 512), ("a", "b", "c"), (1024, 512, 2048, 1), (0, 1, 1)):
+      with self.subTest(fwd=fwd):
+        with self.assertRaisesRegex(ValueError, "fwd_block_sizes"):
           # pylint: disable-next=protected-access
-          lce._fwd_block_sizes(1024, 512, 2048)
+          lce._fwd_block_sizes(1024, 512, 2048, fwd)
+
+  def test_unset_or_equal_fwd_block_sizes_keep_op_names(self):
+    lce = linear_softmax_cross_entropy_loss
+    tiles = (1024, 512, 2048)
+    # pylint: disable=protected-access
+    default = lce._get_loss_op_names("sum", "mosaic_tpu", *tiles)
+    self.assertEqual(
+        lce._get_loss_op_names(
+            "sum", "mosaic_tpu", *tiles, fwd_block_sizes=tiles
+        ),
+        default,
+    )
+    self.assertNotEqual(
+        lce._get_loss_op_names(
+            "sum", "mosaic_tpu", *tiles, fwd_block_sizes=(1024, 1024, 4096)
+        ),
+        default,
+    )
+    # pylint: enable=protected-access
+
+  @parameterized.named_parameters(
+      ("unset", None),
+      ("set", (1024, 1024, 4096)),
+  )
+  def test_loss_config_forwards_fwd_block_sizes(self, fwd_block_sizes):
+    from torchtitan.experiments.tpu.components import loss as tpu_loss  # pylint: disable=g-import-not-at-top
+
+    config = tpu_loss.PallasCrossEntropyLoss.Config(implementation="xla")
+    self.assertIsNone(config.fwd_block_sizes)
+    config.fwd_block_sizes = fwd_block_sizes
+    loss_fn = config.build()
+    rows, hidden, vocab = 4, 8, 16
+    with mock.patch.object(
+        linear_softmax_cross_entropy_loss,
+        "linear_softmax_cross_entropy_loss",
+        return_value=torch.zeros(()),
+    ) as kernel:
+      loss_fn.fn(
+          (torch.zeros(rows, hidden), torch.zeros(hidden, vocab)),
+          torch.zeros(rows, dtype=torch.int64),
+      )
+    kernel.assert_called_once()
+    self.assertEqual(
+        kernel.call_args.kwargs["fwd_block_sizes"], fwd_block_sizes
+    )
 
   @parameterized.named_parameters(
       ("mosaic_tpu", "mosaic_tpu", None, (2048, 256, 1024)),
@@ -142,7 +181,7 @@ class LinearSoftmaxCrossEntropyLossUnitTest(parameterized.TestCase):
       # The identity XLA reference ignores tiles, so the knob is not applied.
       ("identity_xla", "xla", None, (1152, 640, 1280)),
   )
-  def test_fwd_blocks_env_only_changes_forward_tiles(
+  def test_fwd_block_sizes_only_change_forward_tiles(
       self, implementation, soft_cap, want_fwd
   ):
     lce = linear_softmax_cross_entropy_loss
@@ -162,15 +201,16 @@ class LinearSoftmaxCrossEntropyLossUnitTest(parameterized.TestCase):
 
       return run
 
-    with (
-        mock.patch.object(
-            lce.pallas, "custom_jax_kernel", side_effect=fake_custom_jax_kernel
-        ),
-        mock.patch.dict(os.environ, {"TT_LCE_FWD_BLOCKS": "2048,256,1024"}),
+    with mock.patch.object(
+        lce.pallas, "custom_jax_kernel", side_effect=fake_custom_jax_kernel
     ):
       # pylint: disable=protected-access
       fwd_name, bwd_name = lce._get_loss_op_names(
-          "sum", implementation, *tiles, soft_cap=soft_cap
+          "sum",
+          implementation,
+          *tiles,
+          soft_cap=soft_cap,
+          fwd_block_sizes=(2048, 256, 1024),
       )
       x = torch.zeros(rows, hidden)
       labels = torch.zeros(rows, dtype=torch.int64)

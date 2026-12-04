@@ -5,8 +5,9 @@ rows and walks the same expert metadata twice. This kernel keeps the canonical
 weights and outputs separate while sharing that work in forward and dWeight.
 dInput keeps two grouped matmuls, but the second adds into the first's output
 in place instead of materializing a second routed-row tensor, bit-exactly
-(opt-in ``TT_PAIRED_DINPUT=1`` fuses both into one kernel when the weights fit
-in VMEM; it is read at trace time, so keep it fixed for the whole process).
+(opt-in ``fused_dinput=True``, i.e.
+``TpuGroupedExperts.Config.pallas_paired_grouped_mm_fused_dinput``, fuses both
+into one kernel when the weights fit in VMEM).
 
 The implementation intentionally targets the BF16 Qwen TPU path. It uses full
 N tiles and requires the row count (routed rows plus padding) to be a multiple
@@ -15,8 +16,6 @@ two BF16 output slabs in VMEM, so at large ``K x N`` (Qwen3-235B: 4096 x 1536
 is 105 MB) it tiles K with ``tgmm_tile_k``; the K slabs are independent, each
 re-reads the dOutput rows once.
 """
-
-import os
 
 import jax
 import jax.numpy as jnp
@@ -371,17 +370,17 @@ def _paired_dinput(dout1, dout3, rhs1, rhs3, group_sizes, *, tile_m):
     )(group_metadata, group_offset, dout1, dout3, rhs1, rhs3)
 
 
-def _dinput(dout1, dout3, rhs1, rhs3, group_sizes, *, tile_m):
+def _dinput(
+    dout1, dout3, rhs1, rhs3, group_sizes, *, tile_m, fused_dinput=False
+):
     """dInput = dout1 @ W1^T + dout3 @ W3^T, the second term added in place.
 
     Both terms are rounded to BF16 before the add, exactly as when two MegaBlox
     GMMs produced them and XLA added the outputs, so the result is bit-identical.
-    ``TT_PAIRED_DINPUT=1`` (read at trace time, so keep it fixed per process)
-    fuses both terms into ``_paired_dinput`` when its blocks fit in VMEM.
+    ``fused_dinput=True`` fuses both terms into ``_paired_dinput`` when its
+    blocks fit in VMEM.
     """
-    if os.environ.get("TT_PAIRED_DINPUT", "0") == "1" and _paired_dinput_fits(
-        dout1, rhs1, tile_m=tile_m
-    ):
+    if fused_dinput and _paired_dinput_fits(dout1, rhs1, tile_m=tile_m):
         return _paired_dinput(dout1, dout3, rhs1, rhs3, group_sizes, tile_m=tile_m)
     k, n = rhs1.shape[1:]
     grad_lhs = call_named(
@@ -564,8 +563,9 @@ def _paired_grouped_mm_fwd(
     tile_m: int,
     tgmm_tile_m: int,
     tgmm_tile_k: int,
+    fused_dinput: bool,
 ) -> tuple[jax.Array, jax.Array]:
-    del tgmm_tile_m, tgmm_tile_k
+    del tgmm_tile_m, tgmm_tile_k, fused_dinput
     return _paired_forward(lhs, rhs1, rhs3, group_sizes, tile_m=tile_m)
 
 
@@ -580,9 +580,16 @@ def _paired_grouped_mm_bwd(
     tile_m: int,
     tgmm_tile_m: int,
     tgmm_tile_k: int,
+    fused_dinput: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     grad_lhs = _dinput(
-        dout1, dout3, rhs1, rhs3, group_sizes, tile_m=tile_m
+        dout1,
+        dout3,
+        rhs1,
+        rhs3,
+        group_sizes,
+        tile_m=tile_m,
+        fused_dinput=fused_dinput,
     )
     grad_rhs1, grad_rhs3 = _paired_dweight(
         lhs, dout1, dout3, group_sizes, tile_m=tgmm_tile_m, tile_k=tgmm_tile_k
@@ -592,11 +599,21 @@ def _paired_grouped_mm_bwd(
 
 def _setup_context(ctx, inputs, output):
     del output
-    lhs, rhs1, rhs3, group_sizes, tile_m, tgmm_tile_m, tgmm_tile_k = inputs
+    (
+        lhs,
+        rhs1,
+        rhs3,
+        group_sizes,
+        tile_m,
+        tgmm_tile_m,
+        tgmm_tile_k,
+        fused_dinput,
+    ) = inputs
     ctx.save_for_backward(lhs, rhs1, rhs3, group_sizes)
     ctx.tile_m = tile_m
     ctx.tgmm_tile_m = tgmm_tile_m
     ctx.tgmm_tile_k = tgmm_tile_k
+    ctx.fused_dinput = fused_dinput
 
 
 def _backward(ctx, grad_output1, grad_output3):
@@ -611,8 +628,9 @@ def _backward(ctx, grad_output1, grad_output3):
         ctx.tile_m,
         ctx.tgmm_tile_m,
         ctx.tgmm_tile_k,
+        ctx.fused_dinput,
     )
-    return grad_lhs, grad_rhs1, grad_rhs3, None, None, None, None
+    return grad_lhs, grad_rhs1, grad_rhs3, None, None, None, None, None
 
 
 _paired_grouped_mm_fwd.register_autograd(_backward, setup_context=_setup_context)
@@ -627,6 +645,7 @@ def paired_segment_matmul_pallas_2d(
     tile_m: int = 1024,
     tgmm_tile_m: int = 128,
     tgmm_tile_k: int = 0,
+    fused_dinput: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply two equal-shaped expert projections while sharing lhs loads.
 
@@ -636,14 +655,23 @@ def paired_segment_matmul_pallas_2d(
     ``sum(group_sizes)`` are skipped and left unwritten. Rows past
     ``sum(group_sizes)`` add nothing to dWeight, and their dInput rows are
     unspecified. ``tgmm_tile_k`` (0 = full K) tiles the dWeight kernel's K
-    dimension to bound its VMEM footprint.
+    dimension to bound its VMEM footprint. ``fused_dinput`` computes dInput
+    with one paired kernel instead of two grouped matmuls when the expert
+    weights fit in VMEM (bit-identical; falls back to two otherwise).
     """
     if rhs1.shape != rhs3.shape:
         raise ValueError("Paired grouped matmul weights must have equal shapes")
     if group_sizes.dtype != torch.int32:
         group_sizes = group_sizes.to(torch.int32)
     return _paired_grouped_mm_fwd(
-        lhs, rhs1, rhs3, group_sizes, tile_m, tgmm_tile_m, tgmm_tile_k
+        lhs,
+        rhs1,
+        rhs3,
+        group_sizes,
+        tile_m,
+        tgmm_tile_m,
+        tgmm_tile_k,
+        fused_dinput,
     )
 
 

@@ -24,7 +24,6 @@ applies the transform to each logits tile in-kernel (see that module's doc).
 
 import hashlib
 import inspect
-import os
 
 import jax
 import tokamax
@@ -318,31 +317,30 @@ def _my_bwd(
 
 
 def _fwd_block_sizes(
-    b_block_size: int, h_block_size: int, v_block_size: int
+    b_block_size: int,
+    h_block_size: int,
+    v_block_size: int,
+    fwd_block_sizes: tuple[int, int, int] | None = None,
 ) -> tuple[int, int, int]:
-  """Forward (b, h, v) tiles: ``TT_LCE_FWD_BLOCKS="b,h,v"`` or the given ones.
+  """Forward (b, h, v) tiles: ``fwd_block_sizes`` or the given ones.
 
-  The override decouples the forward tiles from the backward ones, whose
+  Setting them decouples the forward tiles from the backward ones, whose
   sizing is driven by the larger backward VMEM footprint. Any batch tile
   works: the forward writes an unpadded (B,) LSE residual (ragged last tile
-  masked), so the backward may re-tile it freely. The variable is read when
-  the op runs or is traced (once per compiled graph under torch.compile), so
-  keep it fixed for the life of the process.
+  masked), so the backward may re-tile it freely.
   """
-  fwd_env = os.environ.get("TT_LCE_FWD_BLOCKS", "").strip()
-  if not fwd_env:
+  if fwd_block_sizes is None:
     return b_block_size, h_block_size, v_block_size
   try:
-    parts = tuple(int(p) for p in fwd_env.split(","))
-  except ValueError as e:
+    parts = tuple(int(p) for p in fwd_block_sizes)
+  except (TypeError, ValueError) as e:
     raise ValueError(
-        f"TT_LCE_FWD_BLOCKS={fwd_env!r} must be three comma-separated"
-        " integers 'b,h,v'"
+        f"fwd_block_sizes={fwd_block_sizes!r} must be three integers (b, h, v)"
     ) from e
   if len(parts) != 3 or min(parts) <= 0:
     raise ValueError(
-        f"TT_LCE_FWD_BLOCKS={fwd_env!r} must be three positive integers"
-        " 'b,h,v'"
+        f"fwd_block_sizes={fwd_block_sizes!r} must be three positive integers"
+        " (b, h, v)"
     )
   return parts
 
@@ -359,7 +357,16 @@ def _get_loss_op_names(
     v_block_size,
     soft_cap=None,
     output_multiplier=1.0,
+    fwd_block_sizes=None,
 ):
+  fwd_b, fwd_h, fwd_v = b_block_size, h_block_size, v_block_size
+  # The identity XLA reference ignores the tiles, so skip the knob there.
+  if implementation != "xla" or _has_logit_transform(
+      soft_cap, output_multiplier
+  ):
+    fwd_b, fwd_h, fwd_v = _fwd_block_sizes(
+        fwd_b, fwd_h, fwd_v, fwd_block_sizes
+    )
   cache_key = (
       reduction,
       implementation,
@@ -371,6 +378,9 @@ def _get_loss_op_names(
     # Only extend the key for a configured transform so the identity case keeps
     # its historical op names (and compilation-cache entries).
     cache_key = cache_key + (soft_cap, output_multiplier)
+  if (fwd_b, fwd_h, fwd_v) != (b_block_size, h_block_size, v_block_size):
+    # Likewise only extend the key when the forward tiles differ.
+    cache_key = cache_key + ("fwd", fwd_b, fwd_h, fwd_v)
   if cache_key in _loss_op_name_cache:
     return _loss_op_name_cache[cache_key]
 
@@ -382,12 +392,6 @@ def _get_loss_op_names(
   )
 
   def fwd_wrapped(x, labels, weights):
-    fwd_b, fwd_h, fwd_v = b_block_size, h_block_size, v_block_size
-    # The identity XLA reference ignores the tiles, so skip the knob there.
-    if implementation != "xla" or _has_logit_transform(
-        soft_cap, output_multiplier
-    ):
-      fwd_b, fwd_h, fwd_v = _fwd_block_sizes(fwd_b, fwd_h, fwd_v)
     return compiled_fwd(
         x,
         labels,
@@ -477,6 +481,7 @@ class TorchLinearLoss(torch.autograd.Function):
       v_block_size=2048,
       soft_cap=None,
       output_multiplier=1.0,
+      fwd_block_sizes=None,
   ):
     labels_int32 = labels.to(torch.int32)
 
@@ -488,6 +493,7 @@ class TorchLinearLoss(torch.autograd.Function):
         v_block_size,
         soft_cap,
         output_multiplier,
+        fwd_block_sizes,
     )
     torch_fwd_fn = getattr(torch.ops.pallas, fwd_name)
     loss, lse = torch_fwd_fn(x, labels_int32, weights)
@@ -499,6 +505,7 @@ class TorchLinearLoss(torch.autograd.Function):
     ctx.v_block_size = v_block_size
     ctx.soft_cap = soft_cap
     ctx.output_multiplier = output_multiplier
+    ctx.fwd_block_sizes = fwd_block_sizes
 
     return loss
 
@@ -519,11 +526,24 @@ class TorchLinearLoss(torch.autograd.Function):
         v_block_size,
         ctx.soft_cap,
         ctx.output_multiplier,
+        ctx.fwd_block_sizes,
     )
     torch_bwd_fn = getattr(torch.ops.pallas, bwd_name)
     grad_x, grad_w = torch_bwd_fn(grad_output, lse, x, labels, weights)
 
-    return grad_x, None, grad_w, None, None, None, None, None, None, None
+    return (
+        grad_x,
+        None,
+        grad_w,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
 
 
 def linear_softmax_cross_entropy_loss(
@@ -537,6 +557,7 @@ def linear_softmax_cross_entropy_loss(
     v_block_size: int = 2048,
     soft_cap: float | None = None,
     output_multiplier: float = 1.0,
+    fwd_block_sizes: tuple[int, int, int] | None = None,
 ) -> torch.Tensor:
   """Linear Softmax Cross-Entropy Loss.
 
@@ -559,6 +580,10 @@ def linear_softmax_cross_entropy_loss(
         Glimmer's ``SoftCappedLinear``). ``None`` leaves the logits uncapped.
       output_multiplier: Multiplier on the logits (applied before the cap).
         ``1.0`` together with ``soft_cap=None`` is the unchanged Tokamax path.
+      fwd_block_sizes: Optional forward-only ``(b, h, v)`` tiles. ``None``
+        uses ``b/h/v_block_size`` for both passes; otherwise the forward uses
+        these and the backward keeps ``b/h/v_block_size``. Ignored by the
+        identity ``"xla"`` reference, which does not tile.
 
   Returns:
       The Cross-Entropy loss.
@@ -585,4 +610,5 @@ def linear_softmax_cross_entropy_loss(
       v_block_size,
       soft_cap,
       output_multiplier,
+      fwd_block_sizes,
   )

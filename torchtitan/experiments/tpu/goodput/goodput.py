@@ -33,7 +33,7 @@ _recorder: Any = None
 _job_name: str = ""
 _preparation_open: bool = False
 _warned_unknown_rank: bool = False
-_warned_no_cloud_logger: bool = False
+_warned_no_checkpoint_stats: bool = False
 
 
 def _import_goodput():
@@ -104,11 +104,11 @@ def initialize(config: GoodputConfig) -> None:
   Args:
     config: The `--goodput.*` options.
   """
-  global _recorder, _job_name, _preparation_open, _warned_no_cloud_logger
+  global _recorder, _job_name, _preparation_open, _warned_no_checkpoint_stats
   _recorder = None
   _job_name = ""
   _preparation_open = False
-  _warned_no_cloud_logger = False
+  _warned_no_checkpoint_stats = False
   if not (config.enable_goodput_recording or config.enable_goodput_monitoring):
     return
   if not _is_lead_process():
@@ -313,36 +313,49 @@ def wrap_with_custom_badput(
   return wrapper
 
 
-def write_log_entry(entry: dict[str, Any]) -> None:
-  """Writes a raw entry to the goodput log; never raises.
-
-  For the checkpointer only: `GoodputRecorder` has no public checkpoint API
-  yet (its `record_checkpoint_progress` is a stub), so checkpoint entries go
-  through its private Cloud Logging writer. Switch to
-  `record_checkpoint_save_stats` / `record_checkpoint_restore_stats` once the
-  library has them.
-
-  Args:
-    entry: The log entry; `job_name` is added.
-  """
-  global _warned_no_cloud_logger
+def _record_checkpoint_stats(method_name: str, stats: dict[str, Any]) -> None:
+  """Calls a recorder checkpoint stats method; warns once if it's missing."""
+  global _warned_no_checkpoint_stats
   if _recorder is None:
     return
-  cloud_logger = getattr(_recorder, "_cloud_logger", None)
-  if cloud_logger is None:
-    # The library's private writer moved or logging is off: checkpoint entries
-    # (both checkpoint buckets) are dropped, so say so once.
-    if not _warned_no_cloud_logger:
-      _warned_no_cloud_logger = True
+  if not hasattr(_recorder, method_name):
+    # An older ml-goodput-measurement than requirements.txt pins: checkpoint
+    # entries (both checkpoint buckets) would be dropped, so say so once.
+    if not _warned_no_checkpoint_stats:
+      _warned_no_checkpoint_stats = True
       logger.warning(
-          "Goodput: GoodputRecorder has no `_cloud_logger`; checkpoint save"
-          " and restore badput are not recorded."
+          "Goodput: GoodputRecorder has no `%s` (needs ml-goodput-measurement"
+          " 0.3.0 or newer); checkpoint save and restore badput are not"
+          " recorded.",
+          method_name,
       )
     return
-  try:
-    cloud_logger.write_cloud_logging_entry({"job_name": _job_name, **entry})
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    logger.warning("Goodput: writing a checkpoint entry failed: %s", e)
+  _record(method_name, **stats)
+
+
+def record_checkpoint_save(**stats: Any) -> None:
+  """Records one checkpoint save (for the checkpointer); never raises.
+
+  Calls `GoodputRecorder.record_checkpoint_save_stats`, which writes the entry
+  Orbax writes for its saves, so non-Orbax saves land in the library's native
+  `UNPRODUCTIVE_CHECKPOINT_SAVE_TIME` bucket.
+
+  Args:
+    **stats: Keyword arguments of `record_checkpoint_save_stats`.
+  """
+  _record_checkpoint_stats("record_checkpoint_save_stats", stats)
+
+
+def record_checkpoint_restore(**stats: Any) -> None:
+  """Records one checkpoint restore (for the checkpointer); never raises.
+
+  Calls `GoodputRecorder.record_checkpoint_restore_stats`, so the restore lands
+  in `UNPRODUCTIVE_CHECKPOINT_RESTORE_TIME`.
+
+  Args:
+    **stats: Keyword arguments of `record_checkpoint_restore_stats`.
+  """
+  _record_checkpoint_stats("record_checkpoint_restore_stats", stats)
 
 
 @contextlib.contextmanager

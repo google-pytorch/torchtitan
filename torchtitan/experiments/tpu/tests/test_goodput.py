@@ -2,6 +2,7 @@
 
 import dataclasses
 import inspect
+import itertools
 import os
 from unittest import mock
 
@@ -269,8 +270,16 @@ class CheckpointerTest(_GoodputTestCase):
     return checkpointer
 
   def _entries(self):
-    writer = self.recorder._cloud_logger.write_cloud_logging_entry  # pylint: disable=protected-access
-    return [c.args[0] for c in writer.call_args_list]
+    """The checkpoint stats recorded so far, in order, as entry dicts."""
+    event_types = {
+        "record_checkpoint_save_stats": "save",
+        "record_checkpoint_restore_stats": "restore",
+    }
+    return [
+        {"event_type": event_types[name], **kwargs}
+        for name, _, kwargs in self.recorder.mock_calls
+        if name in event_types
+    ]
 
   def test_save_writes_native_entry_only_on_saving_steps(self):
     checkpointer = self._wrap(_FakeCheckpointer())
@@ -281,9 +290,8 @@ class CheckpointerTest(_GoodputTestCase):
     self.assertEqual(entry["event_type"], "save")
     self.assertEqual(entry["step"], 5)
     self.assertEqual(entry["directory"], "/tmp/ckpt")
-    self.assertEqual(entry["job_name"], "run")
     self.assertTrue(entry["synchronous"])
-    # Every key the library's checkpoint calculator reads must be present.
+    # The total and its breakdown, as Orbax reports them.
     for key in (
         "checkpoint_manager_blocking_duration_secs",
         "wait_for_prev_duration_secs",
@@ -396,10 +404,9 @@ class CheckpointerTest(_GoodputTestCase):
     (entry,) = self._entries()
     self.assertEqual(entry["event_type"], "restore")
     self.assertEqual(entry["step"], 50)
-    self.assertEqual(
-        entry["checkpoint_manager_duration_secs"],
-        entry["checkpointer_duration_secs"],
-    )
+    self.assertEqual(entry["directory"], "/tmp/ckpt")
+    self.assertGreaterEqual(entry["checkpoint_manager_duration_secs"], 0.0)
+    self.assertIn("checkpoint_manager_start_time", entry)
 
   def test_no_restore_entry_without_a_checkpoint(self):
     checkpointer = self._wrap(_FakeCheckpointer())
@@ -426,14 +433,33 @@ class CheckpointerTest(_GoodputTestCase):
     self.assertEqual(self._entries(), [])
 
   def test_write_failure_is_swallowed(self):
-    writer = self.recorder._cloud_logger.write_cloud_logging_entry  # pylint: disable=protected-access
-    writer.side_effect = RuntimeError("quota")
+    self.recorder.record_checkpoint_save_stats.side_effect = RuntimeError(
+        "quota"
+    )
     checkpointer = self._wrap(_FakeCheckpointer())
     self.assertTrue(checkpointer.save(5))
 
-  def test_real_recorder_private_writer(self):
-    # Catches a rename of the library's private writer, which the mocked
-    # recorder above can't.
+  def test_library_without_checkpoint_stats_warns_once(self):
+    # A recorder from a library older than 0.3.0, without the public
+    # checkpoint stats methods.
+    old_recorder = mock.Mock(spec=["record_step_start_time", "flush"])
+    with mock.patch.object(
+        goodput_module, "_recorder", old_recorder
+    ), mock.patch.object(
+        goodput_module, "_warned_no_checkpoint_stats", False
+    ), mock.patch.object(
+        goodput_module.logger, "warning"
+    ) as warning:
+      checkpointer = self._wrap(_FakeCheckpointer())
+      self.assertTrue(checkpointer.save(5))
+      self.assertTrue(checkpointer.save(10))
+    warning.assert_called_once()
+    self.assertIn("0.3.0", warning.call_args.args[0])
+
+  def test_real_recorder_checkpoint_stats(self):
+    # Runs the library's real `record_checkpoint_save_stats` and
+    # `record_checkpoint_restore_stats`, which the mocked recorder above
+    # can't: catches a signature change, and checks the entries they write.
     try:
       from ml_goodput_measurement import goodput as goodput_lib  # pylint: disable=g-import-not-at-top
     except ImportError:
@@ -445,11 +471,45 @@ class CheckpointerTest(_GoodputTestCase):
         logging_enabled=True,
         cloud_logger=fake_cloud_logger,
     )
+    fake = _FakeCheckpointer()
+
+    def load(step=-1):
+      del step
+      self.step = 5
+      return True
+
+    fake.load = load
     with mock.patch.object(goodput_module, "_recorder", recorder):
-      self.assertTrue(self._wrap(_FakeCheckpointer()).save(5))
-    (call,) = fake_cloud_logger.write_cloud_logging_entry.call_args_list
-    self.assertEqual(call.args[0]["event_type"], "save")
-    self.assertEqual(call.args[0]["step"], 5)
+      # A clock that always moves forward, so every duration is positive.
+      with mock.patch.object(
+          goodput_checkpointer,
+          "_utc_now",
+          side_effect=itertools.count(100.0, 0.5),
+      ):
+        checkpointer = self._wrap(fake)
+        self.assertTrue(checkpointer.load())
+        self.assertTrue(checkpointer.save(5))
+    # The load also ends training preparation, which writes its own entry.
+    restore, save = (
+        c.args[0]
+        for c in fake_cloud_logger.write_cloud_logging_entry.call_args_list
+        if c.args[0].get("event_type") in ("save", "restore")
+    )
+    self.assertEqual(save["job_name"], "run")
+    self.assertEqual(save["event_type"], "save")
+    self.assertEqual(save["step"], 5)
+    self.assertAlmostEqual(
+        save["checkpoint_manager_blocking_duration_secs"],
+        save["wait_for_prev_duration_secs"]
+        + save["get_old_steps_duration_secs"]
+        + save["checkpointer_blocking_duration_secs"],
+    )
+    self.assertEqual(restore["event_type"], "restore")
+    self.assertEqual(restore["step"], 5)
+    self.assertEqual(
+        restore["checkpoint_manager_duration_secs"],
+        restore["checkpointer_duration_secs"],
+    )
 
   def test_missing_method_warns_and_rest_still_records(self):
     fake = _FakeCheckpointer()

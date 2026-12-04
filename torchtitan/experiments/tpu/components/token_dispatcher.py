@@ -50,6 +50,7 @@ from torchtitan.experiments.tpu.kernels.route_score import route_score_grad
 from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
     MOE_EP_DISPATCH,
+    MOE_ROE_ROUTING,
     MOE_ROUTING,
 )
 from torchtitan.models.common.moe import _tokens_per_expert, RoutedExperts
@@ -663,6 +664,14 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     roe_gather_block_size: int = 1024
     roe_reduce_block_size: int = 896
     roe_zero_pad_tail: bool = False
+    # "ring_of_experts" only: run the EP token all-gather and the combine
+    # reduce-scatter on the TensorCore kernels' 3D `[T, D // 128, 128]` view
+    # (one contiguous slab per token). With the 2D `[T, D]` view, XLA
+    # relayouts the all-gathered `[EP * T, D]` buffer before the dispatch
+    # gather and the combine's output before the reduce-scatter (and both
+    # again in backward); with the 3D view only the rank-local `[T, D]`
+    # tokens are relayouted. Pure layout change: values are identical.
+    roe_3d_tokens: bool = False
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -694,6 +703,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_gather_block_size = config.roe_gather_block_size
     self.roe_reduce_block_size = config.roe_reduce_block_size
     self.roe_zero_pad_tail = config.roe_zero_pad_tail
+    self.roe_3d_tokens = config.roe_3d_tokens
     self._scale_before_down_proj = False
     self._ep_rank_holder_ref: weakref.ReferenceType | None = None
     self._ep_local_rank_buf: torch.Tensor | None = None
@@ -1031,24 +1041,27 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         ids_i32_TK = topk_expert_ids_TK.to(torch.int32).contiguous()
         with annotate_region(MOE_ROUTING):
           ids_all_GK = _ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
-        (
-            num_global_tokens_per_local_expert_e,
-            token_ids_sorted_M,
-            window_slot_order_cap,
-            start_count_2,
-            src_rows,
-            tokens,
-            blocks,
-        ) = roe_compute_routing(
-            ids_all_GK.reshape(-1),
-            rank_idx_i32,
-            num_experts=self.num_experts,
-            ep_size=ep_size,
-            top_k=self.top_k,
-            num_out_tokens=g_tokens,
-            cap=cap,
-            reduce_block_size=reduce_block,
-        )
+        # Routing tables form the `moe.roe_routing` save region; inert unless
+        # `compile.save_regions` lists it.
+        with annotate_region(MOE_ROE_ROUTING):
+          (
+              num_global_tokens_per_local_expert_e,
+              token_ids_sorted_M,
+              window_slot_order_cap,
+              start_count_2,
+              src_rows,
+              tokens,
+              blocks,
+          ) = roe_compute_routing(
+              ids_all_GK.reshape(-1),
+              rank_idx_i32,
+              num_experts=self.num_experts,
+              ep_size=ep_size,
+              top_k=self.top_k,
+              num_out_tokens=g_tokens,
+              cap=cap,
+              reduce_block_size=reduce_block,
+          )
         valid_count = start_count_2[1]
         if is_capped:
           rel_ids_GK = ids_all_GK - rank_idx_i32 * e
@@ -1061,7 +1074,14 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         self._record_dropped_count(x_TD, dropped_count)
 
       with annotate_region(MOE_EP_DISPATCH):
-        x_all_GD = _EpAllGather.apply(x_TD, self.ep_mesh, pg)
+        # With `roe_3d_tokens`, all-gather the `[T, D // 128, 128]` view: the
+        # result is `[G, D // 128, 128]`, the gather kernel's input layout.
+        x_ep = (
+            x_TD.reshape(num_tokens, hidden_dim // 128, 128)
+            if self.roe_3d_tokens
+            else x_TD
+        )
+        x_all_GD = _EpAllGather.apply(x_ep, self.ep_mesh, pg)
         scores_all_GK = _EpAllGather.apply(topk_scores_TK, self.ep_mesh, pg)
 
       routed_input_RD = roe_sort_gather(
@@ -1139,6 +1159,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             top_k=self.top_k,
             gather_block_size=metadata.gather_block_size,
             reduce_block_size=metadata.reduce_block_size,
+            out_3d=self.roe_3d_tokens,
         )
       else:
         partial_GD = roe_unsort_combine(
@@ -1155,8 +1176,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             gather_block_size=metadata.gather_block_size,
             reduce_block_size=metadata.reduce_block_size,
             zero_pad_tail=metadata.zero_pad_tail,
+            out_3d=self.roe_3d_tokens,
         )
-      return _EpReduceScatter.apply(partial_GD, self.ep_mesh, pg)
+      # With `roe_3d_tokens`, `partial_GD` is `[G, D // 128, 128]`: reduce-
+      # scatter it in that layout and reshape only this rank's tokens back.
+      out_TD = _EpReduceScatter.apply(partial_GD, self.ep_mesh, pg)
+      return out_TD.reshape(x_TD.shape)
 
   @annotate_fn({"EP": "dispatch"})
   def dispatch(
@@ -1307,23 +1332,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           dropped_count = valid_count.new_zeros(())
         self._record_dropped_count(x_TD, dropped_count)
 
-      routed_input_RD = self._ragged_all_to_all(
-          routed_input_ND,
-          r_static,
-          disp_input_offsets,
-          disp_send_sizes,
-          disp_output_offsets,
-          disp_recv_sizes,
-          comb_input_offsets,
-          comb_send_sizes,
-          comb_output_offsets,
-          comb_recv_sizes,
-          pg,
-      )
-      row_scale_R = None
-      if self._scale_before_down_proj:
-        row_scale_R = self._ragged_all_to_all(
-            topk_scores_experts_sorted_N.unsqueeze(-1),
+      # Marked so the tpu_selective policy can save the received rows
+      # (``--compile.save_regions moe.ep_dispatch``) instead of repeating the
+      # dispatch all-to-all when backward recomputes the layer.
+      with annotate_region(MOE_EP_DISPATCH):
+        routed_input_RD = self._ragged_all_to_all(
+            routed_input_ND,
             r_static,
             disp_input_offsets,
             disp_send_sizes,
@@ -1334,7 +1348,22 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             comb_output_offsets,
             comb_recv_sizes,
             pg,
-        ).squeeze(-1)
+        )
+        row_scale_R = None
+        if self._scale_before_down_proj:
+          row_scale_R = self._ragged_all_to_all(
+              topk_scores_experts_sorted_N.unsqueeze(-1),
+              r_static,
+              disp_input_offsets,
+              disp_send_sizes,
+              disp_output_offsets,
+              disp_recv_sizes,
+              comb_input_offsets,
+              comb_send_sizes,
+              comb_output_offsets,
+              comb_recv_sizes,
+              pg,
+          ).squeeze(-1)
 
     metadata = TpuRaggedDispatchMetadata(
         token_indices_experts_sorted_N=token_indices_experts_sorted_N,

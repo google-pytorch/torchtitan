@@ -539,13 +539,15 @@ What it changes:
   405B recipe because the per-layer path does not compile at that size.
 - **FSDP gathers one layer at a time.** The all-gather runs inside the loop body on one layer's
   shard, next to the compute that needs it, so the full stack of weights is never resident.
-- **The body is fully recomputed in backward**, including its all-gather. The only per-layer save
-  is the layer input. See *CPU offload* below for why that one tensor matters.
+- **The body is recomputed in backward**, including its all-gather, except the MoE expert counts
+  and the regions in `compile.save_regions`. The other per-layer save is the layer input. See
+  *CPU offload* below for why that one tensor matters.
 
 Constraints:
 
 - It is a GraphTrainer compile option, traced with `compile.mode="aot_fx_trace"`: an eager
   `scan` does not run on TPU.
+- It needs PyTorch with pytorch/pytorch#203334 and #203534, which are not in 2.15.
 - Not every parallelism is supported. Data-parallel meshes work, FSDP and HSDP (the 2-D shard x
   replicate mesh) are tested; tensor, context, pipeline and expert parallelism are rejected.
 - The layer body must not mutate its inputs or module state; `scan` raises at trace time. MoE
@@ -558,7 +560,8 @@ Constraints:
   parameter names stops matching. Model checkpoints keep their per-layer keys and move freely
   between scan and non-scan runs. Optimizer checkpoints do not, so a run cannot resume across a
   flip of the flag.
-- The generic `*_and_offload` memory policies are rejected. Use `full_and_scan_offload`.
+- Of the `*_and_offload` memory policies, only `full_and_scan_offload` and
+  `tpu_selective_and_offload` work with scan; the others are rejected.
 - Use the recipe's libtpu flag bundle. In the 235B recipe each layer's expert-gradient
   reduce-scatters land at the end of the loop body with little compute left to hide them, and the
   scan step runs measurably slower without the recipe's flags.
@@ -630,12 +633,18 @@ Select it through the memory policy:
 |---|---|---|
 | `sac_and_offload` | unrolled graph or graph splitter | activations that selective recompute still saves |
 | `full_and_offload` | unrolled graph or graph splitter | saved layer boundaries under full recompute |
-| `tpu_selective_and_offload` | unrolled graph or graph splitter | saved layer boundaries; the `tpu_selective` save regions stay in HBM |
-| `full_and_scan_offload` | scan | the one stacked layer-input tensor |
+| `tpu_selective_and_offload` | unrolled graph, graph splitter, or scan | saved layer boundaries; the `tpu_selective` save regions stay in HBM. With scan, the saves named in `compile.scan_offload` |
+| `full_and_scan_offload` | scan | the saves named in `compile.scan_offload` |
 
 `compile.cpu_offload_budget_gb` (default 100) caps the host memory used per rank. Tensors
-are picked largest-first until the budget is spent. It does not apply to the scan policy, which
-always offloads its one tensor. Make sure the host has that much free RAM per rank.
+are picked largest-first until the budget is spent. It does not apply with scan, where both
+policies offload exactly the saves `compile.scan_offload` names. Make sure the host has that much
+free RAM per rank.
+
+`compile.scan_offload` names what goes to host, like a JAX offload policy: `layer_input` (the
+default) is the stacked layer input; a save region, e.g. `attention.inner_attention`, is that
+region's saved values and must also be in `compile.save_regions`. A name that matches no save
+raises.
 
 **With scan, offload is close to mandatory.** A scan has one loop, so the per-layer saves come out
 as one stacked `[n_layers, batch, seq, dim]` tensor. One tensor cannot be freed a row at a time, so

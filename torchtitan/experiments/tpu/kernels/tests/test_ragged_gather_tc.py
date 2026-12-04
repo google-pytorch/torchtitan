@@ -1,6 +1,7 @@
 """Unit and accelerator tests for TensorCore ragged gather / gather-reduce kernels."""
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import jax.numpy as jnp
 import numpy as np
 import torch
@@ -799,6 +800,259 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
         self.assertTrue(bool(torch.isfinite(dx).all()))
         self.assertLessEqual(_relative_l2_error(out, out_ref), 1e-2)
         self.assertLessEqual(_relative_l2_error(dx, dx_ref), 1e-2)
+
+  def test_3d_token_layout_matches_2d_bit_exactly(self):
+    """`[G, D // 128, 128]` token inputs/outputs give the 2D results exactly."""
+    self._require_tpu()
+    dev = self.accelerator_device
+    torch.manual_seed(7)
+    num_experts, ep_size, top_k = 8, 2, 4
+    num_out_tokens, d_dim, cap = 320, 256, 1024
+    gather_block_size = reduce_block_size = 128
+    ids_flat_M = torch.randint(
+        0, num_experts, (num_out_tokens * top_k,), device=dev, dtype=torch.int32
+    )
+    ep_rank_1 = torch.zeros((1,), device=dev, dtype=torch.int32)
+    (
+        _,
+        token_ids_sorted_M,
+        window_slot_order_cap,
+        start_count_2,
+        src_rows,
+        tokens,
+        blocks,
+    ) = ragged_gather_tc.roe_compute_routing(
+        ids_flat_M,
+        ep_rank_1,
+        num_experts=num_experts,
+        ep_size=ep_size,
+        top_k=top_k,
+        num_out_tokens=num_out_tokens,
+        cap=cap,
+        reduce_block_size=reduce_block_size,
+    )
+    routing = (token_ids_sorted_M, start_count_2, src_rows, tokens, blocks)
+    kwargs = dict(
+        num_out_tokens=num_out_tokens,
+        top_k=top_k,
+        gather_block_size=gather_block_size,
+        reduce_block_size=reduce_block_size,
+    )
+    x = torch.randn(num_out_tokens, d_dim, device=dev, dtype=torch.bfloat16)
+    scores = 0.1 + torch.rand(
+        num_out_tokens * top_k, device=dev, dtype=torch.float32
+    )
+    grad_out = torch.randn(
+        num_out_tokens, d_dim, device=dev, dtype=torch.bfloat16
+    )
+
+    def run(three_d: bool, weighted: bool):
+      x_in = x.clone()
+      if three_d:
+        x_in = x_in.reshape(num_out_tokens, d_dim // 128, 128)
+      x_in.requires_grad_(True)
+      scores_in = scores.clone().requires_grad_(True)
+      routed = ragged_gather_tc.roe_sort_gather(
+          x_in,
+          *routing,
+          cap=cap,
+          top_k=top_k,
+          gather_block_size=gather_block_size,
+          reduce_block_size=reduce_block_size,
+      )
+      routed = routed * 2.0
+      if weighted:
+        out = ragged_gather_tc.roe_unsort_combine(
+            routed,
+            scores_in,
+            token_ids_sorted_M,
+            window_slot_order_cap,
+            *routing[1:],
+            out_3d=three_d,
+            **kwargs,
+        )
+      else:
+        out = ragged_gather_tc.roe_unsort_reduce(
+            routed, *routing, out_3d=three_d, **kwargs
+        )
+      if three_d:
+        self.assertEqual(tuple(out.shape), (num_out_tokens, d_dim // 128, 128))
+      out = out.reshape(num_out_tokens, d_dim)
+      inputs = (x_in, scores_in) if weighted else (x_in,)
+      grads = torch.autograd.grad(out, inputs, grad_out)
+      return out, [g.reshape(g.shape[0], -1) for g in grads]
+
+    for weighted in (False, True):
+      with self.subTest(weighted=weighted):
+        out_2d, grads_2d = run(False, weighted)
+        out_3d, grads_3d = run(True, weighted)
+        torch.testing.assert_close(out_3d, out_2d, rtol=0, atol=0)
+        for g3, g2 in zip(grads_3d, grads_2d):
+          torch.testing.assert_close(g3, g2, rtol=0, atol=0)
+
+
+_BLOCK_FIELDS = ragged_gather_tc._RAGGED_GATHER_REDUCE_TC_BLOCK_FIELDS
+
+
+def _reduce_with_tables(x, src_rows, tokens, blocks, num_out_tokens, d):
+  """Emulates ragged_gather_reduce_tc's block table in numpy (FP32 sums)."""
+  out = np.zeros((num_out_tokens, d), np.float32)
+  num_blocks = int(blocks[0])
+  covered = np.zeros((num_out_tokens,), np.int32)
+  for b in range(num_blocks):
+    slot_start, num_slots, token_start, num_tokens = (
+        int(v)
+        for v in blocks[1 + _BLOCK_FIELDS * b : 1 + _BLOCK_FIELDS * (b + 1)]
+    )
+    covered[token_start : token_start + num_tokens] += 1
+    for i in range(slot_start, slot_start + num_slots):
+      t = int(tokens[i])
+      assert token_start <= t < token_start + num_tokens
+      out[t] += x[int(src_rows[i])]
+  assert (covered == 1).all(), "every output token is written exactly once"
+  return out
+
+
+def _make_ids(rng, g_tokens, num_experts, top_k):
+  return np.stack(
+      [rng.choice(num_experts, top_k, replace=False) for _ in range(g_tokens)]
+  ).astype(np.int32)
+
+
+class RoeWindowRoutingTest(parameterized.TestCase):
+
+  @parameterized.parameters(
+      dict(cap_factor=1.5, rank=0),
+      dict(cap_factor=1.5, rank=3),
+      dict(cap_factor=0.6, rank=1),  # capped: count < routed slots
+      dict(cap_factor=4.0, rank=2),  # dropless: cap >= M
+  )
+  def test_window_matches_full(self, cap_factor, rank):
+    num_experts, ep_size, top_k, g_tokens = 32, 4, 4, 256
+    block_size, d = 48, 8
+    rng = np.random.default_rng(rank)
+    ids = jnp.asarray(_make_ids(rng, g_tokens, num_experts, top_k).reshape(-1))
+    ep_rank = jnp.asarray([rank], jnp.int32)
+    expected_local = g_tokens * top_k // ep_size
+    cap = int(np.ceil(cap_factor * expected_local / 8) * 8)
+    kw = dict(
+        num_experts=num_experts,
+        ep_size=ep_size,
+        top_k=top_k,
+        num_out_tokens=g_tokens,
+        cap=cap,
+        reduce_block_size=block_size,
+    )
+
+    # Full-M reference routing (pre-window behavior).
+    sorted_e, slot_order = ragged_gather_tc.packed_stable_sort(
+        ids, num_experts - 1
+    )
+    offs = ragged_gather_tc._sorted_expert_offsets(sorted_e, num_experts)
+    e_loc = num_experts // ep_size
+    loc = offs[rank * e_loc : (rank + 1) * e_loc + 1]
+    start = loc[0]
+    clamped = jnp.minimum(loc, start + cap)
+    count = int(clamped[-1] - start)
+    tok_full = slot_order // top_k
+    meta_full = ragged_gather_tc.ragged_gather_reduce_tc_metadata(
+        tok_full,
+        start,
+        count,
+        top_k=top_k,
+        block_size=block_size,
+        num_out_tokens=g_tokens,
+    )
+
+    sizes, tok_w, slot_w, sc2, src_w, toks_w, blocks_w = (
+        ragged_gather_tc._roe_window_routing_metadata(ids, ep_rank, **kw)
+    )
+    self.assertEqual(int(sc2[0]), 0)
+    self.assertEqual(int(sc2[1]), count)
+    np.testing.assert_array_equal(
+        np.asarray(sizes), np.diff(np.asarray(clamped))
+    )
+    self.assertEqual(tok_w.shape, (cap,))
+    s = int(start)
+    np.testing.assert_array_equal(
+        np.asarray(tok_w[:count]), np.asarray(tok_full[s : s + count])
+    )
+    np.testing.assert_array_equal(
+        np.asarray(slot_w[:count]), np.asarray(slot_order[s : s + count])
+    )
+    # Compacted slots: identical (src row relative to the window, token).
+    np.testing.assert_array_equal(
+        np.asarray(src_w[:count]), np.asarray(meta_full.src_rows[:count])
+    )
+    np.testing.assert_array_equal(
+        np.asarray(toks_w[:count]), np.asarray(meta_full.tokens[:count])
+    )
+    nb = int(blocks_w[0])
+    self.assertEqual(nb, int(meta_full.blocks[0]))
+    np.testing.assert_array_equal(
+        np.asarray(blocks_w[: 1 + _BLOCK_FIELDS * nb]),
+        np.asarray(meta_full.blocks[: 1 + _BLOCK_FIELDS * nb]),
+    )
+
+    # End to end: the reduce tables give the reference combine.
+    x = rng.standard_normal((cap, d)).astype(np.float32)
+    out = _reduce_with_tables(
+        x,
+        np.asarray(src_w),
+        np.asarray(toks_w),
+        np.asarray(blocks_w),
+        g_tokens,
+        d,
+    )
+    ref = np.zeros((g_tokens, d), np.float32)
+    for i in range(count):
+      ref[int(tok_w[i])] += x[i]
+    np.testing.assert_allclose(out, ref, rtol=1e-6, atol=1e-6)
+
+  def test_window_zero_count_and_empty(self):
+    """Handles count == 0 (start == M) and m == 0 without OOB slices."""
+    num_experts, ep_size, top_k, g_tokens = 32, 4, 4, 64
+    block_size, cap = 48, 64
+    # All tokens route to expert 0 (rank 0), so rank 3 has start == M, count 0.
+    ids = jnp.zeros((g_tokens * top_k,), dtype=jnp.int32)
+    sizes, tok_w, _, sc2, _, _, _ = (
+        ragged_gather_tc._roe_window_routing_metadata(
+            ids,
+            jnp.asarray([3], jnp.int32),
+            num_experts=num_experts,
+            ep_size=ep_size,
+            top_k=top_k,
+            num_out_tokens=g_tokens,
+            cap=cap,
+            reduce_block_size=block_size,
+        )
+    )
+    self.assertEqual(int(sc2[0]), 0)
+    self.assertEqual(int(sc2[1]), 0)
+    self.assertEqual(tok_w.shape, (cap,))
+    np.testing.assert_array_equal(
+        np.asarray(sizes), np.zeros(8, dtype=np.int32)
+    )
+
+    # Empty input (m == 0).
+    sizes_e, tok_e, _, sc2_e, _, _, _ = (
+        ragged_gather_tc._roe_window_routing_metadata(
+            jnp.zeros((0,), dtype=jnp.int32),
+            jnp.asarray([0], jnp.int32),
+            num_experts=num_experts,
+            ep_size=ep_size,
+            top_k=top_k,
+            num_out_tokens=g_tokens,
+            cap=cap,
+            reduce_block_size=block_size,
+        )
+    )
+    self.assertEqual(int(sc2_e[0]), 0)
+    self.assertEqual(int(sc2_e[1]), 0)
+    self.assertEqual(tok_e.shape, (cap,))
+    np.testing.assert_array_equal(
+        np.asarray(sizes_e), np.zeros(8, dtype=np.int32)
+    )
 
 
 if __name__ == "__main__":

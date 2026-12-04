@@ -186,18 +186,44 @@ def chain_boundary(
   return inputs, users
 
 
+# Dispatcher-only EP tags (never "compute", which `annotate_moe_ep_regions`
+# places on `MoE.forward` and therefore on MoE FSDP parameter gathers and
+# gradient reduce-scatters).
+_EP_DISPATCHER_TAGS = frozenset({"dispatch", "combine", "padded_combine"})
+
+
+def is_ep_collective(node: torch.fx.Node) -> bool:
+  """True for expert-parallel dispatcher token/routing collectives."""
+  custom = node.meta.get("custom")
+  if isinstance(custom, dict):
+    if custom.get("EP") in _EP_DISPATCHER_TAGS:
+      return True
+    fqn = custom.get("module_fqn", "")
+    if isinstance(fqn, str) and (
+        fqn.endswith(".token_dispatcher") or ".token_dispatcher." in fqn
+    ):
+      return True
+  return False
+
+
+def is_floating_collective(node: torch.fx.Node) -> bool:
+  """True unless ``node`` is known to produce a non-floating-point tensor."""
+  val = node.meta.get("val")
+  return not isinstance(val, torch.Tensor) or val.is_floating_point()
+
+
 def classify_fsdp_roles(
     collective_chains: dict[torch.fx.Node, set[torch.fx.Node]],
 ) -> dict[torch.fx.Node, FsdpRole | None]:
   """Classify each collective chain by its role in a backward graph.
 
-  Chains are classified by their role, whatever op implements them: one fed
-  only by graph inputs is a parameter gather (``"ag"``); one read only by
-  gradient outputs, directly or through another such chain, is a gradient
-  reduction (``"rs"``). Other collectives, such as MoE token exchange or
-  tensor/context-parallel activation collectives, depend on compute and map to
-  ``None``. Integer collectives (e.g. saved MoE routing ids or counts) are
-  neither parameters nor gradients and always map to ``None``.
+  A float gather fed only by graph inputs is a parameter gather (``"ag"``); a
+  float reduction read only by gradient outputs, directly or through another
+  such chain, is a gradient reduction (``"rs"``). Other collectives, such as
+  MoE token exchange (tagged by ``is_ep_collective``) or tensor/context-parallel
+  activation collectives, map to ``None``. Integer collectives (e.g. saved MoE
+  routing ids or counts) are neither parameters nor gradients and always map to
+  ``None``.
   """
   member = {
       node: launch
@@ -207,14 +233,18 @@ def classify_fsdp_roles(
   roles: dict[torch.fx.Node, FsdpRole | None] = {}
   for launch in reversed(list(collective_chains)):
     inputs, users = chain_boundary(collective_chains[launch])
-    val = launch.meta.get("val")
-    is_float = not isinstance(val, torch.Tensor) or val.is_floating_point()
-    if not is_float:
+    if not is_floating_collective(launch) or is_ep_collective(launch):
       roles[launch] = None
-    elif all(n.op in ("placeholder", "get_attr") for n in inputs):
+    elif is_gather(launch) and all(
+        n.op in ("placeholder", "get_attr") for n in inputs
+    ):
       roles[launch] = "ag"
-    elif users and all(
-        n.op == "output" or roles.get(member.get(n)) == "rs" for n in users
+    elif (
+        (is_reduce_scatter(launch) or is_all_reduce_tensor(launch))
+        and users
+        and all(
+            n.op == "output" or roles.get(member.get(n)) == "rs" for n in users
+        )
     ):
       roles[launch] = "rs"
     else:
@@ -229,6 +259,8 @@ __all__ = [
     "collect_collective_chains",
     "collective_producer",
     "is_collective",
+    "is_ep_collective",
+    "is_floating_collective",
     "is_gather",
     "is_getitem",
     "is_reduce_scatter",

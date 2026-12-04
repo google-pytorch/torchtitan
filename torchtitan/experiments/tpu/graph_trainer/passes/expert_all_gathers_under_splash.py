@@ -98,16 +98,15 @@ def _is_gdn_forward_op(target: object) -> bool:
     )
 
 
-def _is_splash_output(node: torch.fx.Node) -> bool:
+def _is_splash_output(node: torch.fx.Node, under_gdn: bool = False) -> bool:
     """Whether ``node`` is the primal output of an anchor forward op.
 
     That is ``getitem(splash_or_gdn_fwd, 0)``, or, under
-    ``_anchor_under_gdn()``, a GDN forward that returns a single tensor (the
+    ``under_gdn`` (``_anchor_under_gdn()``), a GDN forward that returns a single tensor (the
     primal-only ops ``_demote_unused_gdn_residuals_pass`` produces).
     """
     if node.op != "call_function":
         return False
-    under_gdn = _anchor_under_gdn()
     if under_gdn and _is_gdn_forward_op(node.target):
         return isinstance(node.meta.get("val"), torch.Tensor)
     if not (
@@ -148,12 +147,13 @@ def _reads(node: torch.fx.Node, anchor: torch.fx.Node, order: dict) -> bool:
 def apply_expert_all_gathers_under_splash(gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
     gathered: dict[tuple, list[torch.fx.Node]] = defaultdict(list)
     splash: dict[tuple, torch.fx.Node] = {}
+    under_gdn = _anchor_under_gdn()
     for node in gm.graph.nodes:
         if _get_layer_id(node) == _NOT_IN_LAYERS:
             continue
         if _is_gathered_expert_weight(node):
             gathered[_layer_copy(node)].append(node)
-        elif _is_splash_output(node):
+        elif _is_splash_output(node, under_gdn):
             splash[_layer_copy(node)] = node
 
     order = {node: index for index, node in enumerate(gm.graph.nodes)}

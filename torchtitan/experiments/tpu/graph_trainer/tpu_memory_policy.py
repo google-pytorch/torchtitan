@@ -544,13 +544,10 @@ def _select_offload_gdn_nodes(
     elif k == 1:
         chosen_gdn = [rem_gdn[-1]]
     else:
+        # Step (L - 1) / (k - 1) > 1, so the rounded indices are distinct.
         chosen_idx = {
             int(round(i * (len(rem_gdn) - 1) / (k - 1))) for i in range(k)
         }
-        for idx in range(len(rem_gdn) - 1, -1, -1):
-            if len(chosen_idx) >= k:
-                break
-            chosen_idx.add(idx)
         chosen_gdn = [rem_gdn[i] for i in sorted(chosen_idx)]
     chosen_layer_ids = {_get_layer_id(n) for n in chosen_gdn}
     norm_nodes = [
@@ -579,7 +576,8 @@ def _tpu_selective_and_offload_memory_policy_pass(
 
     Without scan, the save-region values stay on device; with scan,
     ``compile.scan_offload`` can also send them to host. When
-    ``TT_OFFLOAD_GDN_LAYERS`` > 0, earlier GDN layers not kept in HBM are
+    ``TT_OFFLOAD_GDN_LAYERS`` > 0, GDN layers not kept in HBM (evenly spaced,
+    see ``_select_offload_gdn_nodes``) are
     additionally offloaded to CPU host RAM via ``ao.offload`` / ``ao.reload``.
     """
     if config.compile.use_scan_layers:
@@ -596,7 +594,13 @@ def _tpu_selective_and_offload_memory_policy_pass(
         "tpu_selective_and_offload",
     )
     save_nodes = select_saves(gm, regions, last_n_layers)
-    offload_gdn_layers = int(os.environ.get("TT_OFFLOAD_GDN_LAYERS", "0"))
+    offload_env = os.environ.get("TT_OFFLOAD_GDN_LAYERS", "0") or "0"
+    try:
+        offload_gdn_layers = int(offload_env)
+    except ValueError as e:
+        raise ValueError(
+            f"TT_OFFLOAD_GDN_LAYERS={offload_env!r} must be an integer"
+        ) from e
     offload_region_nodes = _select_offload_gdn_nodes(
         gm, save_nodes, offload_gdn_layers
     )
@@ -607,6 +611,25 @@ def _tpu_selective_and_offload_memory_policy_pass(
         gm,
         cpu_budget_gb=config.compile.cpu_offload_budget_gb,
     )
+    if offload_region_nodes:
+        # The offload tagger skips the last layer and honors the CPU budget;
+        # chosen GDN values it leaves untagged stay saved in HBM.
+        not_offloaded = [
+            n.name
+            for n in offload_region_nodes
+            if n.meta.get("recompute") != CheckpointPolicy.MUST_CPU_OFFLOAD
+            and not any(
+                u.meta.get("recompute") == CheckpointPolicy.MUST_CPU_OFFLOAD
+                for u in n.users
+            )
+        ]
+        if not_offloaded:
+            logger.warning(
+                "tpu_selective_and_offload: %d chosen GDN values were not"
+                " offloaded (last layer or CPU budget) and stay in HBM: %s",
+                len(not_offloaded),
+                not_offloaded[:8],
+            )
     # Then save the HBM region values on device.
     for node in save_nodes:
         _tag_saved(node, CheckpointPolicy.MUST_SAVE)

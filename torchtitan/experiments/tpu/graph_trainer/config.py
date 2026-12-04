@@ -144,8 +144,10 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   memory_policy: TpuGraphTrainerMemoryPolicy = "default"
   # ``tpu_selective`` and ``tpu_selective_and_offload`` only: full recompute,
   # except these save regions, whose values are saved for backward in every
-  # layer: "moe.routing", "attention.inner_attention" and "feed_forward.w2"
-  # (see ``experiments/tpu/components/remat_regions.py``).
+  # layer: "moe.routing", "attention.inner_attention", "feed_forward.w2" and
+  # "gated_delta" (Tokamax KDA/GDN forward outputs and residuals; see
+  # ``experiments/tpu/components/remat_regions.py`` and
+  # ``tpu_memory_policy.SAVE_REGIONS``).
   save_regions: tuple[str, ...] = ()
   # ``tpu_selective`` and ``tpu_selective_and_offload`` only: save regions to
   # save only in their last N transformer layers, which backward reaches

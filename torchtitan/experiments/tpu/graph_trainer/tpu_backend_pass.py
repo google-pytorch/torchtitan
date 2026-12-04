@@ -42,7 +42,7 @@ from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
 # Imported for the side effect: they register TPU-only memory policies before
 # ``tag_with_memory_policy_pass`` looks them up by name.
 import torchtitan.experiments.tpu.graph_trainer.tpu_host_offload  # noqa: F401
-import torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy  # noqa: F401
+from torchtitan.experiments.tpu.graph_trainer import tpu_memory_policy
 from torchtitan.tools.logging import logger
 
 if TYPE_CHECKING:
@@ -520,12 +520,23 @@ def tpu_backend_compile_partitioned_pass(
     return gm
 
 
+# Qualified ``*_fwd_res`` op name -> qualified primal-only ``*_fwd`` op name.
 _GDN_RES_TO_PRIMAL: dict[str, str] = {
-    "tt_qwen35::tokamax_gdn_fwd_res": "tokamax_gdn_fwd",
-    "tt_qwen35::tokamax_gdn_segments_fwd_res": "tokamax_gdn_segments_fwd",
-    "tt_qwen35::gated_delta_fwd_res": "gated_delta_fwd",
-    "tt_qwen35::gated_delta_segments_fwd_res": "gated_delta_segments_fwd",
+    "tt_qwen35::tokamax_gdn_fwd_res": "tt_qwen35::tokamax_gdn_fwd",
+    "tt_qwen35::tokamax_gdn_segments_fwd_res": (
+        "tt_qwen35::tokamax_gdn_segments_fwd"
+    ),
+    "tt_qwen35::gated_delta_fwd_res": "tt_qwen35::gated_delta_fwd",
+    "tt_qwen35::gated_delta_segments_fwd_res": (
+        "tt_qwen35::gated_delta_segments_fwd"
+    ),
 }
+
+
+def _lookup_op_packet(qualified_name: str) -> Any:
+    """``torch.ops.<ns>.<name>`` for ``"<ns>::<name>"``, or ``None``."""
+    namespace, name = qualified_name.split("::", 1)
+    return getattr(getattr(torch.ops, namespace), name, None)
 
 
 def _demote_unused_gdn_residuals_pass(
@@ -542,7 +553,6 @@ def _demote_unused_gdn_residuals_pass(
     unchanged.
     """
     del example_inputs
-    ns = torch.ops.tt_qwen35
     changed = False
     for node in list(gm.graph.nodes):
         if node.op != "call_function":
@@ -553,7 +563,7 @@ def _demote_unused_gdn_residuals_pass(
         primal_name = _GDN_RES_TO_PRIMAL.get(target.name())
         if primal_name is None:
             continue
-        fwd_only_op = getattr(ns, primal_name, None)
+        fwd_only_op = _lookup_op_packet(primal_name)
         if fwd_only_op is None:
             continue
         out_users: list[torch.fx.Node] = []
@@ -620,6 +630,10 @@ def construct_tpu_transform_passes(
             "rematerialization and compile.enable_remat_barriers"
         )
 
+    if memory_policy != "tpu_selective_and_offload":
+        tpu_memory_policy.warn_if_offload_gdn_layers_ignored(
+            f"memory_policy={memory_policy!r}"
+        )
     if memory_policy and memory_policy != "none":
         passes.append(
             functools.partial(tag_with_memory_policy_pass, config=config)

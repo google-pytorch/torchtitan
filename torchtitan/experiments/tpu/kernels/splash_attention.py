@@ -721,9 +721,12 @@ class SplashAttention(nn.Module):
     was_3d = q.dim() == 3
     seq_len = q.shape[0] if was_3d else q.shape[1]
     causal = is_causal if is_causal is not None else self.is_causal
-    max_block = int(os.environ.get("TT_SPLASH_MAX_BLOCK", "512"))
+    # TT_SPLASH_MAX_BLOCK overrides the auto block size cap only when set, so
+    # callers that rebind splash_block_size_for's default keep theirs.
+    max_block = int(os.environ.get("TT_SPLASH_MAX_BLOCK", "0") or 0)
+    block_kwargs = {"max_block_size": max_block} if max_block > 0 else {}
     block = (
-        splash_block_size_for(seq_len, max_block_size=max_block)
+        splash_block_size_for(seq_len, **block_kwargs)
         if self.auto_block_size
         else None
     )
@@ -787,7 +790,17 @@ class SplashAttention(nn.Module):
       # Rows set by set_unflatten_seq_len are independent sequences: run them
       # as a [num_rows, row_len] batch so attention never crosses rows.
       row_len = unflatten_shim.get_unflatten_seq_len()
-      if row_len is not None and seq_len > row_len and seq_len % row_len == 0:
+      row_block = (
+          splash_block_size_for(row_len, **block_kwargs)
+          if row_len is not None and self.auto_block_size
+          else None
+      )
+      if (
+          row_len is not None
+          and seq_len > row_len
+          and seq_len % row_len == 0
+          and row_block != 0
+      ):
         num_slots = seq_len // row_len
         q = q.reshape(num_slots, row_len, q.shape[2], q.shape[3])
         k = k.reshape(num_slots, row_len, k.shape[2], k.shape[3])
@@ -795,11 +808,7 @@ class SplashAttention(nn.Module):
         if segment_ids is not None:
           segment_ids = segment_ids.reshape(num_slots, row_len)
         seq_len = row_len
-        block = (
-            splash_block_size_for(seq_len, max_block_size=max_block)
-            if self.auto_block_size
-            else None
-        )
+        block = row_block
         unflattened_slots = True
 
     if os.environ.get("TT_SPLASH_USE_TOKAMAX", "0") == "1":

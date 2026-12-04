@@ -72,6 +72,22 @@ def _torch_has_scan_sac_fixes() -> bool:
     )
 
 
+def _scan_with_static_shapes(body: Callable, init, xs):
+    """``scan(body, init, xs)``, traced with the shapes it is given.
+
+    Outside dynamo, ``scan`` runs through ``torch.compile``
+    (``_hop_compile_and_call`` in torch/_higher_order_ops/utils.py), and every
+    call compiles the same wrapper code. A second scan with other shapes in one
+    trace -- a model scanned in segments, e.g. DeepSeek-V3's MoE layers after
+    its dense layers -- recompiles it with automatic dynamic shapes, so the body
+    sees symbolic weight shapes. Kernels without a symbolic fake kernel (the
+    Pallas grouped matmul) then fail to trace. The shapes are static, so keep
+    them static.
+    """
+    with torch._dynamo.config.patch(automatic_dynamic_shapes=False):
+        return scan(body, init, xs)
+
+
 def scan_with_remat_policy(
     body: Callable, init, xs, save_regions: Set[str] = frozenset()
 ):
@@ -89,14 +105,14 @@ def scan_with_remat_policy(
             "scan body falls back to full recompute and saves no regions."
         )
         with functorch_config.patch(activation_memory_budget=0.0):
-            return scan(body, init, xs)
+            return _scan_with_static_shapes(body, init, xs)
     unknown = set(save_regions) - SCAN_SAVE_REGIONS
     if unknown:
         raise ValueError(f"a scan body cannot save regions {sorted(unknown)}")
     if not torch.is_grad_enabled():
         # No backward (validation, inference): checkpoint would not run the policy
         # (it yields early without grad), so run plain scan and skip the region check.
-        return scan(body, init, xs)
+        return _scan_with_static_shapes(body, init, xs)
     # Mutation allowed: the MoE aux loss all-reduces its saved counts in place,
     # once per mesh axis. This turns off SAC's mutation check for the whole
     # body. Safe: scan traces and functionalizes the body to build its backward,
@@ -114,7 +130,7 @@ def scan_with_remat_policy(
     # No budget pin and no preserve_node_meta: min-cut honours every tag at
     # torch's default budget (1.0), and scan's partitioner keeps node meta
     # while it re-traces the body.
-    result = scan(checkpointed, init, xs)
+    result = _scan_with_static_shapes(checkpointed, init, xs)
     missing = set(save_regions) - saved
     if missing:
         raise ValueError(

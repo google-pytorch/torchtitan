@@ -315,6 +315,35 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with torch.device("meta"):
       self._qwen3_graph_config(config).model_spec.model.build()
 
+  def test_scan_segment_lengths_need_scanning(self) -> None:
+    config = qwen3_8b()
+    config.compile.scan_segment_lengths = (1, 35)
+
+    with self.assertRaisesRegex(ValueError, "scan_segment_lengths"):
+      self._qwen3_graph_config(config)
+
+  def test_scanning_runs_one_stack_per_segment(self) -> None:
+    config = qwen3_8b()
+    config.compile.use_scan_layers = True
+    n_layers = len(config.model_spec.model.layers)
+    config.compile.scan_segment_lengths = (1, n_layers - 1)
+
+    with torch.device("meta"):
+      model = self._qwen3_graph_config(config).model_spec.model.build()
+    self.assertEqual(
+        [stack.n_layers for stack in model.layers.stacks], [1, n_layers - 1]
+    )
+
+  def test_scan_segment_lengths_refuse_expert_parallelism(self) -> None:
+    config = qwen3_moe_30b()
+    config.compile.use_scan_layers = True
+    n_layers = len(config.model_spec.model.layers)
+    config.compile.scan_segment_lengths = (1, n_layers - 1)
+    config.parallelism.expert_parallel_degree = 2
+
+    with self.assertRaisesRegex(ValueError, "scan_segment_lengths"):
+      self._qwen3_graph_config(config)
+
   def test_scanning_allows_expert_parallelism(self) -> None:
     config = qwen3_moe_30b()
     config.compile.use_scan_layers = True

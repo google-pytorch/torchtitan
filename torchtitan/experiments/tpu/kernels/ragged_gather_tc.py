@@ -62,7 +62,7 @@ _RAGGED_GATHER_TC_NUM_BUFFERS = 2
 _RAGGED_GATHER_REDUCE_TC_NUM_BUFFERS = 4
 _RAGGED_GATHER_REDUCE_TC_LOOKAHEAD = _RAGGED_GATHER_REDUCE_TC_NUM_BUFFERS - 2
 _RAGGED_GATHER_REDUCE_TC_ISSUE_UNROLL = 64
-_RAGGED_GATHER_REDUCE_TC_REDUCE_UNROLL = 8
+_RAGGED_GATHER_REDUCE_TC_REDUCE_UNROLL = 16
 _RAGGED_GATHER_REDUCE_TC_ALIGN = 128
 _RAGGED_GATHER_REDUCE_TC_SEARCH_CHUNK = 64
 _RAGGED_GATHER_REDUCE_TC_BLOCK_FIELDS = 4
@@ -195,6 +195,24 @@ def packed_stable_sort(
       jnp.int32
   )
   return (sorted_packed >> shift).astype(jnp.int32), sorted_positions
+
+
+def _sort_slots_by_expert(
+    ids_flat_M: jax.Array, num_experts: int
+) -> tuple[jax.Array, jax.Array]:
+  """Stable sort of the routed slots by expert id, padding routes last.
+
+  A router that masks padding tokens (``token_mask``) marks their routes with
+  an id past the last expert (``num_experts + 1``). They are clamped to the
+  sentinel ``num_experts`` so they sort after every real expert, take no slot
+  in any rank's window and count toward no expert. The packed sort key must
+  also reserve the sentinel's bits: with ``max_key = num_experts - 1`` an id of
+  ``num_experts + 1`` can carry past the 32-bit packed key (e.g. 512 experts
+  and ``2**22 < M <= 2**23`` slots), wrapping a padding route onto expert 1.
+  Real ids (``< num_experts``) sort exactly as before.
+  """
+  key_M = jnp.minimum(ids_flat_M.astype(jnp.int32), jnp.int32(num_experts))
+  return packed_stable_sort(key_M, num_experts)
 
 
 def _sorted_expert_offsets(
@@ -801,9 +819,13 @@ def ragged_gather_reduce_tc(
       b = blk % num_buffers
       _, _, token_start, num_tokens = _block(blk)
 
-      @pl.loop(0, num_tokens)
-      def _zero_token(t):
-        vmem_ref[b, t, :, :] = jnp.zeros((dim0, dim1), x.dtype)
+      # A few large static-size stores instead of one loop trip per token.
+      def _zero_rows(off, size):
+        vmem_ref[b, pl.ds(off, size), :, :] = jnp.zeros(
+            (size, dim0, dim1), x.dtype
+        )
+
+      _pow2_chunks(num_tokens, _zero_rows)
 
       base = _slot_base(blk)
 
@@ -1144,6 +1166,81 @@ def _repack_2d_to_3d_valid_tc(
 # --- PyTorch <-> JAX Custom Operators (@pallas.jax_op) ---
 
 
+def _roe_window_routing_metadata(
+    ids_flat_M: jax.Array,
+    ep_rank_1: jax.Array,
+    *,
+    num_experts: int,
+    ep_size: int,
+    top_k: int,
+    num_out_tokens: int,
+    cap: int,
+    reduce_block_size: int,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  """Ring-of-Experts routing keeping only this shard's ``[cap]`` window.
+
+  Every table after the expert sort covers only this rank's window
+  ``[start, start + cap)`` of the sorted slots (as JAX's
+  ``moe_tc_window_routing``): the token ids are ``[cap]`` and the returned
+  ``start`` is 0, so the reduce metadata sorts and scans ``cap`` instead of
+  ``M = G * top_k`` slots. The gather and reduce outputs are bitwise identical
+  to the full-``M`` version.
+  """
+  sorted_experts_M, slot_order_M = _sort_slots_by_expert(
+      ids_flat_M, num_experts
+  )
+  group_offsets_Ep1 = _sorted_expert_offsets(sorted_experts_M, num_experts)
+  shard_idx = ep_rank_1[0].astype(jnp.int32)
+  local_num_experts = num_experts // ep_size
+  local_offsets_ep1 = jax.lax.dynamic_slice_in_dim(
+      group_offsets_Ep1,
+      shard_idx * local_num_experts,
+      local_num_experts + 1,
+      axis=0,
+  )
+  start = local_offsets_ep1[0]
+  clamped_offsets_ep1 = jnp.minimum(local_offsets_ep1, start + cap)
+  local_group_sizes_e = jnp.diff(clamped_offsets_ep1).astype(jnp.int32)
+  count = (clamped_offsets_ep1[local_num_experts] - start).astype(jnp.int32)
+
+  # Rows past `count` hold other shards' slots or padding; every consumer
+  # masks them with `count`.
+  if ids_flat_M.shape[0] > 0:
+    window_slot_order_cap = jax.lax.dynamic_slice_in_dim(
+        jnp.pad(slot_order_M.astype(jnp.int32), (0, cap)), start, cap, axis=0
+    )
+  else:
+    window_slot_order_cap = jnp.zeros((cap,), dtype=jnp.int32)
+  token_ids_sorted_cap = window_slot_order_cap // top_k
+  meta = ragged_gather_reduce_tc_metadata(
+      token_ids_sorted_cap,
+      0,
+      count,
+      top_k=top_k,
+      block_size=reduce_block_size,
+      num_out_tokens=num_out_tokens,
+      packed_sort=True,
+  )
+  start_count_2 = jnp.stack([jnp.int32(0), count]).astype(jnp.int32)
+  return (
+      local_group_sizes_e,
+      token_ids_sorted_cap,
+      window_slot_order_cap,
+      start_count_2,
+      meta.src_rows,
+      meta.tokens,
+      meta.blocks,
+  )
+
+
 @pallas.jax_op("tt_moe::roe_routing_metadata")
 def _roe_routing_metadata_tpu(
     ids_flat_M: jax.Array,
@@ -1163,52 +1260,15 @@ def _roe_routing_metadata_tpu(
     jax.Array,
     jax.Array,
 ]:
-  m = ids_flat_M.shape[0]
-  sorted_experts_M, slot_order_M = packed_stable_sort(
-      ids_flat_M, num_experts - 1
-  )
-  group_offsets_Ep1 = _sorted_expert_offsets(sorted_experts_M, num_experts)
-
-  shard_idx = ep_rank_1[0].astype(jnp.int32)
-  local_num_experts = num_experts // ep_size
-  local_offsets_ep1 = jax.lax.dynamic_slice_in_dim(
-      group_offsets_Ep1,
-      shard_idx * local_num_experts,
-      local_num_experts + 1,
-      axis=0,
-  )
-  start = local_offsets_ep1[0]
-  clamped_offsets_ep1 = jnp.minimum(local_offsets_ep1, start + cap)
-  local_group_sizes_e = jnp.diff(clamped_offsets_ep1).astype(jnp.int32)
-  count = (clamped_offsets_ep1[local_num_experts] - start).astype(jnp.int32)
-
-  token_ids_sorted_M = (slot_order_M // top_k).astype(jnp.int32)
-  iota_cap = jnp.arange(cap, dtype=jnp.int32)
-  valid_cap = iota_cap < count
-  if m > 0:
-    safe_idx = jnp.where(valid_cap, jnp.minimum(start + iota_cap, m - 1), 0)
-    window_slot_order_cap = slot_order_M[safe_idx].astype(jnp.int32)
-  else:
-    window_slot_order_cap = jnp.zeros((cap,), dtype=jnp.int32)
-
-  meta = ragged_gather_reduce_tc_metadata(
-      token_ids_sorted_M,
-      start,
-      count,
+  return _roe_window_routing_metadata(
+      ids_flat_M,
+      ep_rank_1,
+      num_experts=num_experts,
+      ep_size=ep_size,
       top_k=top_k,
-      block_size=reduce_block_size,
       num_out_tokens=num_out_tokens,
-      packed_sort=True,
-  )
-  start_count_2 = jnp.stack([start, count]).astype(jnp.int32)
-  return (
-      local_group_sizes_e,
-      token_ids_sorted_M,
-      window_slot_order_cap,
-      start_count_2,
-      meta.src_rows,
-      meta.tokens,
-      meta.blocks,
+      cap=cap,
+      reduce_block_size=reduce_block_size,
   )
 
 
@@ -1748,6 +1808,8 @@ class _RoEUnsortReduce(torch.autograd.Function):
     ctx.save_for_backward(token_ids_sorted_M, start_count_2)
     ctx.cap = routed_output_RD.shape[0]
     ctx.gather_block_size = gather_block_size
+    # When out_3d=True, returns (G, D / 128, 128), the kernel layout, so the EP
+    # reduce-scatter runs on it without a relayout copy of the gathered buffer.
     return _roe_gather_bwd(
         routed_output_RD.contiguous(),
         start_count_2,

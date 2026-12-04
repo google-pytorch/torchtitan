@@ -2376,6 +2376,41 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       self.assertTrue(experts.use_pallas_paired_grouped_mm)
     return model_config
 
+  # Recipes that train with expert parallelism; each must be dropless.
+  _DROPLESS_EP_RECIPES = (
+      "qwen35_moe_35b_split_tokamax_ep_benchmark",
+      "qwen35_moe_397b_split_tokamax_ep_benchmark",
+      "qwen35_moe_397b_64k_ulysses_cp2",
+      "qwen35_moe_397b_64k_allgather_cp2",
+      "qwen35_moe_397b_4k_ep16_benchmark",
+  )
+
+  def test_ep_recipes_are_dropless(self):
+    """The EP recipes leave the capacity unset, so no route is dropped.
+
+    ``ep_capacity_factor`` caps each EP rank's expert buffer and drops the
+    routes past it. Checks the recipe and every MoE dispatcher after the
+    model config update, which is where the factor reaches the dispatcher.
+    """
+    for recipe in self._DROPLESS_EP_RECIPES:
+      with self.subTest(recipe=recipe):
+        cfg = getattr(config_registry, recipe)()
+        self.assertIsNone(cfg.tpu_config.ep_capacity_factor)
+        apply_tpu_graph_trainer_model_transforms(cfg)
+        model_config = cfg.model_spec.model
+        model_config.update_from_config(
+            config=cfg, global_batch_size=1, local_global_batch_size=1
+        )
+        dispatchers = [
+            c
+            for _, c, _, _ in model_config.traverse(
+                TpuAllToAllTokenDispatcher.Config
+            )
+        ]
+        self.assertNotEmpty(dispatchers)
+        for dispatcher in dispatchers:
+          self.assertIsNone(dispatcher.ep_capacity_factor)
+
   def test_ep_recipes(self):
     """Tests the 35B-A3B and 397B-A17B expert-parallel recipes."""
     cfg_35b = config_registry.qwen35_moe_35b_split_tokamax_ep_benchmark()
@@ -2420,10 +2455,12 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         cfg_397b, ep_degree=8, num_token_chunks=12
     )
     self.assertLen(model_397b.layers, 60)
+    self.assertTrue(cfg_397b.tpu_config.ep_roe_3d_tokens)
     for _, dispatcher, _, _ in model_397b.traverse(
         TpuAllToAllTokenDispatcher.Config
     ):
       self.assertEqual((dispatcher.num_experts, dispatcher.top_k), (512, 10))
+      self.assertTrue(dispatcher.roe_3d_tokens)
 
     # EP = 16 from the command line (the ragged all-to-all, above top-k = 10).
     parsed = ConfigManager().parse_args([

@@ -31,10 +31,14 @@ from torchtitan.experiments.graph_trainer.memory_policy import (
     tag_sac_policy,
 )
 from torchtitan.experiments.graph_trainer.registry import register_memory_policy
+from torchtitan.experiments.tpu.graph_trainer.tpu_host_offload import (
+    offload_scan_activations,
+)
 from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INNER_ATTENTION,
     FEED_FORWARD_W2,
     MOE_EP_DISPATCH,
+    MOE_ROE_ROUTING,
     MOE_ROUTING,
     REMAT_REGION,
 )
@@ -296,6 +300,18 @@ def select_ep_dispatch(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
 
 EP_DISPATCH_REGION = SaveRegion(name=MOE_EP_DISPATCH, select=select_ep_dispatch)
 
+
+def select_roe_routing(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
+    """Return the Ring-of-Experts routing-table nodes marked in dispatch."""
+    return [
+        node
+        for node in _forward_call_nodes(gm)
+        if _in_remat_region(node, MOE_ROE_ROUTING)
+    ]
+
+
+ROE_ROUTING_REGION = SaveRegion(name=MOE_ROE_ROUTING, select=select_roe_routing)
+
 SAVE_REGIONS: dict[str, SaveRegion] = {
     region.name: region
     for region in (
@@ -303,6 +319,7 @@ SAVE_REGIONS: dict[str, SaveRegion] = {
         SPLASH_ATTENTION_REGION,
         FFN_W2_REGION,
         EP_DISPATCH_REGION,
+        ROE_ROUTING_REGION,
     )
 }
 
@@ -465,6 +482,9 @@ def _tpu_selective_memory_policy_pass(
     config: "GraphTrainer.Config",
 ) -> torch.fx.GraphModule:
     """Full recompute, except the configured save regions."""
+    if config.compile.use_scan_layers:
+        # The regions live in the scan body, which `LayerStack.run` tags.
+        return _full_memory_policy_pass(gm, config=config)
     last_n_layers = config.compile.save_last_n_layers
     regions = resolve_save_regions(config.compile.save_regions, last_n_layers)
     full_remat_with_saves(gm, config, select_saves(gm, regions, last_n_layers))
@@ -483,12 +503,18 @@ def _tpu_selective_and_offload_memory_policy_pass(
     *,
     config: "GraphTrainer.Config",
 ) -> torch.fx.GraphModule:
-    """``tpu_selective`` saves kept in HBM, plus CPU offload of layer boundaries.
+    """``tpu_selective`` saves kept in HBM, plus CPU offload of each layer's input.
 
-    The layer boundaries are offloaded as in ``full_and_offload``. The chosen
-    save-region values stay on device: backward reads them first, and
-    offloading them too would add their bytes to the host link every layer.
+    Without scan, the save-region values always stay on device. With scan,
+    ``compile.scan_offload`` can also send them to host.
     """
+    if config.compile.use_scan_layers:
+        # With scan, the saves live in the scan body (tagged by
+        # `LayerStack.run`): the outer graph gets the full policy, and the saves
+        # named in `compile.scan_offload` (default: the layer input) go to host
+        # inside the loops.
+        _full_memory_policy_pass(gm, config=config)
+        return offload_scan_activations(gm, tuple(config.compile.scan_offload))
     last_n_layers = config.compile.save_last_n_layers
     regions = resolve_save_regions(
         config.compile.save_regions,

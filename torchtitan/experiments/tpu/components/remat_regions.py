@@ -32,11 +32,19 @@ ATTENTION_INNER_ATTENTION = "attention.inner_attention"
 # expert-sort permutation that ``token_dispatcher.local_reorder`` computes from
 # them.
 MOE_ROUTING = "moe.routing"
-# Expert-parallel activation all-gather outputs in Ring-of-Experts dispatch.
+# Ring-of-Experts routing tables (expert sort, window, gather-reduce block
+# tables) computed from the all-gathered top-k ids; small integer tensors.
+MOE_ROE_ROUTING = "moe.roe_routing"
+# Expert-parallel activation dispatch outputs (Ring-of-Experts all-gather and
+# ragged_all_to_all dispatch).
 MOE_EP_DISPATCH = "moe.ep_dispatch"
 # Each layer's FFN down-projection output (the w2 matmul), which the post-FFN
 # norm backward reads; saving it avoids recomputing that matmul.
 FEED_FORWARD_W2 = "feed_forward.w2"
+# The MoE aux loss's all-reduced expert counts. The scan body always saves
+# them: redoing the all-reduce in backward is an exposed round trip per layer.
+# Set on `_all_reduce_expert_counts` in `models/common/moe.py`; keep in sync.
+MOE_EXPERT_COUNTS = "moe.expert_counts"
 
 
 def annotate_region(name: str) -> AbstractContextManager[None]:

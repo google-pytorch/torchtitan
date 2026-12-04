@@ -7,7 +7,6 @@
 """TPU-only GraphTrainer memory policies."""
 
 import operator
-import os
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -577,37 +576,6 @@ def _select_offload_gdn_nodes(
     return {*chosen_gdn, *norm_nodes}
 
 
-def offload_gdn_layers_from_env() -> int:
-    """Parses ``TT_OFFLOAD_GDN_LAYERS`` (experimental; unset or empty -> 0).
-
-    Raises:
-        ValueError: If the value is not a non-negative integer.
-    """
-    offload_env = os.environ.get("TT_OFFLOAD_GDN_LAYERS", "0") or "0"
-    try:
-        offload_gdn_layers = int(offload_env)
-    except ValueError as e:
-        raise ValueError(
-            f"TT_OFFLOAD_GDN_LAYERS={offload_env!r} must be an integer"
-        ) from e
-    if offload_gdn_layers < 0:
-        raise ValueError(f"TT_OFFLOAD_GDN_LAYERS={offload_env!r} must be >= 0")
-    return offload_gdn_layers
-
-
-def warn_if_offload_gdn_layers_ignored(reason: str) -> None:
-    """Warns when ``TT_OFFLOAD_GDN_LAYERS`` > 0 has no effect (``reason``)."""
-    offload_gdn_layers = offload_gdn_layers_from_env()
-    if offload_gdn_layers > 0:
-        logger.warning(
-            "TT_OFFLOAD_GDN_LAYERS=%d is ignored: %s (it only applies to"
-            " memory_policy='tpu_selective_and_offload' without"
-            " compile.use_scan_layers)",
-            offload_gdn_layers,
-            reason,
-        )
-
-
 @register_memory_policy("tpu_selective_and_offload")
 def _tpu_selective_and_offload_memory_policy_pass(
     gm: torch.fx.GraphModule,
@@ -618,13 +586,12 @@ def _tpu_selective_and_offload_memory_policy_pass(
 
     Without scan, the save-region values stay on device; with scan,
     ``compile.scan_offload`` can also send them to host. When
-    ``TT_OFFLOAD_GDN_LAYERS`` > 0 (experimental; slower than keeping GDN
+    ``compile.offload_gdn_layers`` > 0 (experimental; slower than keeping GDN
     values in HBM in the measured 35B 64K runs), GDN layers not kept in HBM
     (evenly spaced, see ``_select_offload_gdn_nodes``) are additionally
     offloaded to CPU host RAM via ``ao.offload`` / ``ao.reload``.
     """
     if config.compile.use_scan_layers:
-        warn_if_offload_gdn_layers_ignored("compile.use_scan_layers is set")
         # With scan, the saves live in the scan body (tagged by
         # `LayerStack.run`): the outer graph gets the full policy, and the saves
         # named in `compile.scan_offload` (default: the layer input) go to host
@@ -638,9 +605,8 @@ def _tpu_selective_and_offload_memory_policy_pass(
         "tpu_selective_and_offload",
     )
     save_nodes = select_saves(gm, regions, last_n_layers)
-    offload_gdn_layers = offload_gdn_layers_from_env()
     offload_region_nodes = _select_offload_gdn_nodes(
-        gm, save_nodes, offload_gdn_layers
+        gm, save_nodes, config.compile.offload_gdn_layers
     )
     # Tag full remat first, so the layer boundaries (plus optional offloaded GDN
     # regions) are the only saved values the offload tagger sends to host.

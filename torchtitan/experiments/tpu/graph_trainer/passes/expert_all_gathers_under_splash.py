@@ -101,8 +101,8 @@ def _is_gdn_forward_op(target: object) -> bool:
 def _is_splash_output(node: torch.fx.Node, under_gdn: bool = False) -> bool:
     """Whether ``node`` is the primal output of an anchor forward op.
 
-    That is ``getitem(splash_or_gdn_fwd, 0)``, or, under
-    ``under_gdn`` (``_anchor_under_gdn()``), a GDN forward that returns a single tensor (the
+    That is ``getitem(splash_or_gdn_fwd, 0)``, or, under ``under_gdn``
+    (``_anchor_under_gdn()``), a GDN forward that returns a single tensor (the
     primal-only ops ``_demote_unused_gdn_residuals_pass`` produces).
     """
     if node.op != "call_function":

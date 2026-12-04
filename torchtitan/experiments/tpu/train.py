@@ -265,7 +265,6 @@ def start_trainer(
   )
   if is_graph_trainer:
     goodput.initialize(goodput_config)
-    goodput.record_start(goodput.GoodputEvent.JOB)
   else:
     # TODO: b/577216307 - instrument TPUTrainer (and FluxTrainer) too, once the
     # ml-goodput-measurement upgrade lands; until then only TpuGraphTrainer
@@ -283,67 +282,72 @@ def start_trainer(
         enable_goodput_recording=False,
         enable_goodput_monitoring=False,
     )
-  if model_name == "flux":
-    # FluxTrainer owns a separate train_step and bypasses the TPU integration.
-    if train_config.compile.compile_grad_norm:
-      raise ValueError("compile.compile_grad_norm does not support FluxTrainer")
-    from torchtitan.models.flux.trainer import FluxTrainer
-    _apply_flux_img_size(train_config)
-    trainer_cls = FluxTrainer
-  elif is_graph_trainer:
-    trainer_cls = TpuGraphTrainer
-  else:
-    if isinstance(train_config, tpu_job_config_module.TPUTrainerConfig):
-      if train_config.compile.mode == "fullgraph":
-        logger.warning(
-            "Running fullgraph compile mode (`%s`) on regular TPUTrainer. "
-            "Note: this wraps forward+backward together via `torch.compile(model, fullgraph=True, backend='tpu')`, "
-            "but does NOT capture the optimizer step right inside the graph.",
-            train_config.compile.mode,
-        )
-    trainer_cls = TPUTrainer
-
-  # Synchronize all ranks before trainer initialization. On TPU (XLA), the
-  # device-setup graph for rank 0 may compile faster than for other ranks,
-  # letting rank 0 race past set_determinism's broadcast_object_list into
-  # train_step. There rank 0 waits at an XLA all_reduce while the other ranks
-  # are still compiling their broadcast graph — a distributed deadlock. This
-  # barrier forces all ranks to flush their pending device-init XLA ops
-  # simultaneously before any trainer code runs.
-  if dist.is_initialized():
-    dist.barrier()
-
-  # TODO: b/498659628 - Remove once hanging is fixed.
-  if train_config.debug.seed is None:
-    train_config.debug.seed = 42
-    logger.info(
-        f"Setting default seed {train_config.debug.seed} to avoid hang on TPU"
-    )
-
-  # Apply TPU-specific workarounds before model parallelization
-  # Moved from deprecated args.py files
-  orig_parallelize = model_spec.parallelize_fn
-
-  def patched_parallelize(model, *args, **kwargs):
-    from torchtitan.experiments.tpu import workarounds
-
-    workarounds.apply_patches(model, train_config)
-    if isinstance(train_config, tpu_job_config_module.TPUTrainerConfig):
-      if model_spec.name in (
-          "llama3",
-          "muse_glimmer",
-          "qwen3",
-          "qwen3_5",
-          "qwen3_8",
-          "gemma4",
-      ):
-        kwargs["tpu_compile_mode"] = train_config.compile.mode
-    return orig_parallelize(model, *args, **kwargs)
-
-  if not is_graph_trainer:
-    model_spec.parallelize_fn = patched_parallelize
 
   try:
+    if is_graph_trainer:
+      goodput.record_start(goodput.GoodputEvent.JOB)
+    if model_name == "flux":
+      # FluxTrainer owns a separate train_step and bypasses the TPU integration.
+      if train_config.compile.compile_grad_norm:
+        raise ValueError(
+            "compile.compile_grad_norm does not support FluxTrainer"
+        )
+      from torchtitan.models.flux.trainer import FluxTrainer
+      _apply_flux_img_size(train_config)
+      trainer_cls = FluxTrainer
+    elif is_graph_trainer:
+      trainer_cls = TpuGraphTrainer
+    else:
+      if isinstance(train_config, tpu_job_config_module.TPUTrainerConfig):
+        if train_config.compile.mode == "fullgraph":
+          logger.warning(
+              "Running fullgraph compile mode (`%s`) on regular TPUTrainer. "
+              "Note: this wraps forward+backward together via `torch.compile(model, fullgraph=True, backend='tpu')`, "
+              "but does NOT capture the optimizer step right inside the graph.",
+              train_config.compile.mode,
+          )
+      trainer_cls = TPUTrainer
+
+    # Synchronize all ranks before trainer initialization. On TPU (XLA), the
+    # device-setup graph for rank 0 may compile faster than for other ranks,
+    # letting rank 0 race past set_determinism's broadcast_object_list into
+    # train_step. There rank 0 waits at an XLA all_reduce while the other ranks
+    # are still compiling their broadcast graph — a distributed deadlock. This
+    # barrier forces all ranks to flush their pending device-init XLA ops
+    # simultaneously before any trainer code runs.
+    if dist.is_initialized():
+      dist.barrier()
+
+    # TODO: b/498659628 - Remove once hanging is fixed.
+    if train_config.debug.seed is None:
+      train_config.debug.seed = 42
+      logger.info(
+          f"Setting default seed {train_config.debug.seed} to avoid hang on TPU"
+      )
+
+    # Apply TPU-specific workarounds before model parallelization
+    # Moved from deprecated args.py files
+    orig_parallelize = model_spec.parallelize_fn
+
+    def patched_parallelize(model, *args, **kwargs):
+      from torchtitan.experiments.tpu import workarounds
+
+      workarounds.apply_patches(model, train_config)
+      if isinstance(train_config, tpu_job_config_module.TPUTrainerConfig):
+        if model_spec.name in (
+            "llama3",
+            "muse_glimmer",
+            "qwen3",
+            "qwen3_5",
+            "qwen3_8",
+            "gemma4",
+        ):
+          kwargs["tpu_compile_mode"] = train_config.compile.mode
+      return orig_parallelize(model, *args, **kwargs)
+
+    if not is_graph_trainer:
+      model_spec.parallelize_fn = patched_parallelize
+
     with contextlib.ExitStack() as stack:
       # Started before the trainer touches the TPU; stopped (with a final
       # flush) last, after the recorder flush registered just below.
@@ -362,61 +366,63 @@ def start_trainer(
           stack,
           train_config.parallelism,
       )
-      # TODO: Make TPUTrainerConfig owned by TPUTrainer so all TPU trainer
-      # variants can use the upstream-native ``config.build()`` construction
-      # path.
-      trainer = trainer_cls(train_config)
-      # Asked of the built model rather than wrapped around `parallelize_fn`:
-      # graph-trainer recipes already carry their graph-specific model spec and
-      # parallelize_fn, so the regular trainer wrapper above is not installed.
-      for part in trainer.model_parts:
-        check_scan_was_applied(
-            part,
-            use_scan_layers=(
-                train_config.compile.use_scan_layers
-                if is_graph_trainer
-                else False
-            ),
-        )
-      train_config.maybe_log()
-
-      if train_config.checkpoint.create_seed_checkpoint:
-        assert int(os.environ["WORLD_SIZE"]) == 1, (
-            "Must create seed checkpoint using a single device, to disable"
-            " sharding."
-        )
-        assert (
-            train_config.checkpoint.enable
-        ), "Must enable checkpointing when creating a seed checkpoint."
-        trainer.checkpointer.save(curr_step=0, last_step=True)
-        logger.info("Created seed checkpoint")
-      else:
-        if rank == 0:
-          logger.info(
-              "Training with config: %s",
-              json.dumps(train_config.to_dict(), indent=2),
+      # Close trainer before goodput.shutdown() so checkpointer.close() can
+      # flush any pending staging wait while the recorder is still enabled.
+      try:
+        # TODO: Make TPUTrainerConfig owned by TPUTrainer so all TPU trainer
+        # variants can use the upstream-native ``config.build()`` construction
+        # path.
+        trainer = trainer_cls(train_config)
+        # Asked of the built model rather than wrapped around `parallelize_fn`:
+        # graph-trainer recipes already carry their graph-specific model spec and
+        # parallelize_fn, so the regular trainer wrapper above is not installed.
+        for part in trainer.model_parts:
+          check_scan_was_applied(
+              part,
+              use_scan_layers=(
+                  train_config.compile.use_scan_layers
+                  if is_graph_trainer
+                  else False
+              ),
           )
-        # TT-UNFLATTEN-SHIM:
-        from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
-        # Upstream d771abb0 renamed training.seq_len ->
-        # training.max_context_length.
-        with set_unflatten_seq_len(train_config.training.max_context_length):
-          trainer.train()
-        # Only a run that finished training ends the goodput job; a crash or
-        # preemption leaves it open so a restart resumes the same job.
+        train_config.maybe_log()
+
+        if train_config.checkpoint.create_seed_checkpoint:
+          assert int(os.environ["WORLD_SIZE"]) == 1, (
+              "Must create seed checkpoint using a single device, to disable"
+              " sharding."
+          )
+          assert (
+              train_config.checkpoint.enable
+          ), "Must enable checkpointing when creating a seed checkpoint."
+          trainer.checkpointer.save(curr_step=0, last_step=True)
+          logger.info("Created seed checkpoint")
+        else:
+          if rank == 0:
+            logger.info(
+                "Training with config: %s",
+                json.dumps(train_config.to_dict(), indent=2),
+            )
+          # TT-UNFLATTEN-SHIM:
+          from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
+          # Upstream d771abb0 renamed training.seq_len ->
+          # training.max_context_length.
+          with set_unflatten_seq_len(train_config.training.max_context_length):
+            trainer.train()
+      finally:
+        if trainer is not None:
+          trainer.close()
+      # Only a run that finished training ends the goodput job; a crash or
+      # preemption leaves it open so a restart resumes the same job.
+      if not train_config.checkpoint.create_seed_checkpoint:
         goodput.record_end(goodput.GoodputEvent.JOB)
-  except Exception:
-    if trainer:
-      trainer.close()
-    raise
-  else:
-    trainer.close()
-    if torch.distributed.is_initialized():
-      torch.distributed.barrier()
-      torch.distributed.destroy_process_group()
-    logger.info("Process group destroyed")
   finally:
     goodput.shutdown()
+
+  if torch.distributed.is_initialized():
+    torch.distributed.barrier()
+    torch.distributed.destroy_process_group()
+  logger.info("Process group destroyed")
 
 
 if __name__ == "__main__":

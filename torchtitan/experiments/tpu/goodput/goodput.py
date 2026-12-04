@@ -313,14 +313,16 @@ def wrap_with_custom_badput(
   return wrapper
 
 
+def _opt_float(value: Optional[float]) -> Optional[float]:
+  """Coerces an optional number to a JSON-serializable float."""
+  return None if value is None else float(value)
+
+
 def write_log_entry(entry: dict[str, Any]) -> None:
   """Writes a raw entry to the goodput log; never raises.
 
-  For the checkpointer only: `GoodputRecorder` has no public checkpoint API
-  yet (its `record_checkpoint_progress` is a stub), so checkpoint entries go
-  through its private Cloud Logging writer. Switch to
-  `record_checkpoint_save_stats` / `record_checkpoint_restore_stats` once the
-  library has them.
+  Fallback for `ml-goodput-measurement` 0.2.x, where `GoodputRecorder` has no
+  public checkpoint stats API yet.
 
   Args:
     entry: The log entry; `job_name` is added.
@@ -343,6 +345,108 @@ def write_log_entry(entry: dict[str, Any]) -> None:
     cloud_logger.write_cloud_logging_entry({"job_name": _job_name, **entry})
   except Exception as e:  # pylint: disable=broad-exception-caught
     logger.warning("Goodput: writing a checkpoint entry failed: %s", e)
+
+
+def record_checkpoint_save_stats(
+    *,
+    step: int,
+    directory: str,
+    checkpoint_manager_blocking_start_time: float,
+    checkpoint_manager_blocking_duration_secs: float,
+    synchronous: bool = False,
+    wait_for_prev_start_time: Optional[float] = None,
+    wait_for_prev_duration_secs: float = 0.0,
+    get_old_steps_start_time: Optional[float] = None,
+    get_old_steps_duration_secs: float = 0.0,
+    checkpointer_blocking_start_time: Optional[float] = None,
+    checkpointer_blocking_duration_secs: float = 0.0,
+) -> None:
+  """Records one blocking checkpoint save; prefers the 0.3.0 public API."""
+  if _recorder is None or checkpoint_manager_blocking_duration_secs <= 0:
+    return
+  if callable(getattr(_recorder, "record_checkpoint_save_stats", None)):
+    _record(
+        "record_checkpoint_save_stats",
+        step=step,
+        directory=directory,
+        checkpoint_manager_blocking_start_time=(
+            checkpoint_manager_blocking_start_time
+        ),
+        checkpoint_manager_blocking_duration_secs=(
+            checkpoint_manager_blocking_duration_secs
+        ),
+        synchronous=synchronous,
+        wait_for_prev_start_time=wait_for_prev_start_time,
+        wait_for_prev_duration_secs=wait_for_prev_duration_secs,
+        get_old_steps_start_time=get_old_steps_start_time,
+        get_old_steps_duration_secs=get_old_steps_duration_secs,
+        checkpointer_blocking_start_time=checkpointer_blocking_start_time,
+        checkpointer_blocking_duration_secs=checkpointer_blocking_duration_secs,
+    )
+    return
+  # Fallback for 0.2.x builds without public checkpoint stats methods.
+  write_log_entry({
+      "event_type": "save",
+      "step": int(step),
+      "directory": directory,
+      "synchronous": bool(synchronous),
+      "checkpoint_manager_blocking_start_time": float(
+          checkpoint_manager_blocking_start_time
+      ),
+      "checkpoint_manager_blocking_duration_secs": float(
+          checkpoint_manager_blocking_duration_secs
+      ),
+      "wait_for_prev_start_time": _opt_float(wait_for_prev_start_time),
+      "wait_for_prev_duration_secs": float(wait_for_prev_duration_secs),
+      "get_old_steps_start_time": _opt_float(get_old_steps_start_time),
+      "get_old_steps_duration_secs": float(get_old_steps_duration_secs),
+      "checkpointer_blocking_start_time": _opt_float(
+          checkpointer_blocking_start_time
+      ),
+      "checkpointer_blocking_duration_secs": float(
+          checkpointer_blocking_duration_secs
+      ),
+  })
+
+
+def record_checkpoint_restore_stats(
+    *,
+    step: int,
+    directory: str,
+    checkpoint_manager_start_time: float,
+    checkpoint_manager_duration_secs: float,
+    checkpointer_duration_secs: Optional[float] = None,
+    broadcast_duration_secs: Optional[float] = None,
+) -> None:
+  """Records one checkpoint restore; prefers the 0.3.0 public API."""
+  if _recorder is None or checkpoint_manager_duration_secs <= 0:
+    return
+  if callable(getattr(_recorder, "record_checkpoint_restore_stats", None)):
+    _record(
+        "record_checkpoint_restore_stats",
+        step=step,
+        directory=directory,
+        checkpoint_manager_start_time=checkpoint_manager_start_time,
+        checkpoint_manager_duration_secs=checkpoint_manager_duration_secs,
+        checkpointer_duration_secs=checkpointer_duration_secs,
+        broadcast_duration_secs=broadcast_duration_secs,
+    )
+    return
+  # Fallback for 0.2.x; 0.2.3 casts checkpointer_duration_secs to float.
+  if checkpointer_duration_secs is None:
+    checkpointer_duration_secs = checkpoint_manager_duration_secs
+  write_log_entry({
+      "event_type": "restore",
+      "step": int(step),
+      "directory": directory,
+      "checkpoint_manager_start_time": float(checkpoint_manager_start_time),
+      "checkpoint_manager_duration_secs": float(
+          checkpoint_manager_duration_secs
+      ),
+      "checkpointer_start_time": float(checkpoint_manager_start_time),
+      "checkpointer_duration_secs": float(checkpointer_duration_secs),
+      "broadcast_duration_secs": _opt_float(broadcast_duration_secs),
+  })
 
 
 @contextlib.contextmanager

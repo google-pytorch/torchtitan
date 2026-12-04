@@ -2684,6 +2684,11 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         ),
     )
     moe = moe_cfg.build().train()
+    # build() leaves the expert weights as torch.empty; initialize them so
+    # uninitialized memory (possibly NaN) cannot leak into the comparison.
+    with torch.no_grad():
+      for p in moe.parameters():
+        p.normal_(0.0, 0.1)
     moe.tokens_per_expert_E.zero_()
     x = torch.randn(6, 16, requires_grad=True)
     mask = torch.tensor([True, True, True, True, False, False])

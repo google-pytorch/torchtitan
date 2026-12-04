@@ -55,6 +55,7 @@ import torch
 from torch_tpu._internal import pallas
 from torchtitan.config.override import derive, override
 from torchtitan.experiments.tpu.kernels import pallas_vmem
+from torchtitan.experiments.tpu.qwen3_5.gated_delta import causal_conv_silu
 from torchtitan.experiments.tpu.qwen3_5.gated_delta import per_row_segment_ids
 from torchtitan.experiments.tpu.qwen3_5.gated_delta import TpuGatedDeltaKernel
 from torchtitan.tools.logging import logger
@@ -913,29 +914,27 @@ def tokamax_conv_gated_delta(
     key_head_dim: int,
     value_head_dim: int,
     chunk_size: int | None = None,
-    pallas_conv: bool = False,
+    pallas_conv: bool = True,
 ) -> torch.Tensor:
   """Causal conv1d + GatedDeltaNet via ``tokamax.ops.gated_delta_net``.
 
-  With ``pallas_conv=True``, the causal conv1d + SiLU runs first with
-  torchtitan's Pallas ``causal_conv1d`` kernels
+  With ``pallas_conv=True`` (the default, as for
+  ``TokamaxGatedDeltaKernel.Config.fused_gdn_pallas_conv``), the causal conv1d
+  + SiLU runs first with torchtitan's Pallas ``causal_conv1d`` kernels
   (``gated_delta.causal_conv_silu``, which handles packed documents), and
-  ``tokamax.ops.gated_delta_net`` gets the
-  convolved ``qkv`` without ``conv_weight``. Tokamax evaluates its own conv1d
+  ``tokamax.ops.gated_delta_net`` gets the convolved ``qkv`` without
+  ``conv_weight``. Tokamax evaluates its own conv1d
   as XLA element-wise passes over the whole ``[B, T, C_QKV]`` tensor (forward,
   and a backward that also reduces the weight gradient), which costs more than
   the Pallas kernels and keeps a convolved copy of ``qkv`` among its residuals.
+  With ``pallas_conv=False``, Tokamax applies the conv1d + SiLU itself.
   """
   _require_tokamax_gdn()
   num_k_heads = query_BSC.shape[-1] // key_head_dim
   num_v_heads = value_BSC.shape[-1] // value_head_dim
   if pallas_conv:
-    # pylint: disable=g-import-not-at-top
-    from torchtitan.experiments.tpu.qwen3_5 import gated_delta
-    # pylint: enable=g-import-not-at-top
-
     query_BSC, key_BSC, value_BSC = (
-        gated_delta.causal_conv_silu(x_BSC, weight_C1W, segment_ids_BS)
+        causal_conv_silu(x_BSC, weight_C1W, segment_ids_BS)
         for x_BSC, weight_C1W in (
             (query_BSC, conv_q_weight_C1W),
             (key_BSC, conv_k_weight_C1W),

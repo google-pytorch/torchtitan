@@ -969,6 +969,87 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
     self.assertLen(backward(ctx, (None,)), len(arg_names))
 
   @parameterized.named_parameters(
+      ("pallas_conv", True),
+      ("tokamax_conv", False),
+  )
+  def test_fused_gdn_conv_wiring(self, pallas_conv: bool):
+    """``pallas_conv`` routes the conv to Pallas or to Tokamax (CPU, mocked)."""
+    bs, seq_len, h_qk, h_v, d_k, d_v, w = 2, 16, 2, 2, 8, 8, 4
+    torch.manual_seed(0)
+    q = torch.randn(bs, seq_len, h_qk * d_k, requires_grad=True)
+    k = torch.randn(bs, seq_len, h_qk * d_k, requires_grad=True)
+    v = torch.randn(bs, seq_len, h_v * d_v, requires_grad=True)
+    a = torch.randn(bs, seq_len, h_v, requires_grad=True)
+    b = torch.randn(bs, seq_len, h_v, requires_grad=True)
+    wq = torch.randn(h_qk * d_k, 1, w, requires_grad=True)
+    wk = torch.randn(h_qk * d_k, 1, w, requires_grad=True)
+    wv = torch.randn(h_v * d_v, 1, w, requires_grad=True)
+    a_log = torch.zeros(h_v, requires_grad=True)
+    dt_bias = torch.zeros(h_v, requires_grad=True)
+    segment_ids = torch.cat(
+        [torch.zeros(bs, 6, dtype=torch.long),
+         torch.ones(bs, seq_len - 6, dtype=torch.long)],
+        dim=1,
+    )
+    out = torch.zeros(bs, seq_len, h_v, d_v)
+
+    for with_segments in (True, False):
+      seg_ids = segment_ids if with_segments else None
+      fwd_name = (
+          "_tokamax_gdn_segments_fwd_res"
+          if with_segments
+          else "_tokamax_gdn_fwd_res"
+      )
+      with (
+          self.subTest(with_segments=with_segments),
+          mock.patch.object(tokamax_gated_delta, "_require_tokamax_gdn"),
+          mock.patch.object(
+              tokamax_gated_delta,
+              "causal_conv_silu",
+              wraps=gated_delta.causal_conv_silu,
+          ) as conv_mock,
+          mock.patch.object(
+              tokamax_gated_delta, fwd_name, return_value=[out]
+          ) as fwd_mock,
+      ):
+        got = tokamax_gated_delta.tokamax_conv_gated_delta(
+            q, k, v, a, b, wq, wk, wv, a_log, dt_bias, seg_ids,
+            key_head_dim=d_k,
+            value_head_dim=d_v,
+            chunk_size=64,
+            pallas_conv=pallas_conv,
+        )
+      self.assertIs(got, out)
+      fwd_mock.assert_called_once()
+      args = fwd_mock.call_args.args
+      qkv, conv_weight, apply_conv = args[0], args[3], args[-1]
+      self.assertEqual(apply_conv, not pallas_conv)
+      self.assertEqual(
+          tuple(conv_weight.shape), (w, 2 * h_qk * d_k + h_v * d_v)
+      )
+      if pallas_conv:
+        self.assertEqual(conv_mock.call_count, 3)
+        for call, (x, weight) in zip(
+            conv_mock.call_args_list, ((q, wq), (k, wk), (v, wv))
+        ):
+          self.assertIs(call.args[0], x)
+          self.assertIs(call.args[1], weight)
+          self.assertIs(call.args[2], seg_ids)
+        self.assertFalse(conv_weight.requires_grad)
+        expected = torch.cat(
+            [
+                gated_delta.causal_conv_silu(x, weight, seg_ids)
+                for x, weight in ((q, wq), (k, wk), (v, wv))
+            ],
+            dim=-1,
+        )
+        torch.testing.assert_close(qkv, expected)
+      else:
+        conv_mock.assert_not_called()
+        self.assertTrue(conv_weight.requires_grad)
+        torch.testing.assert_close(qkv, torch.cat([q, k, v], dim=-1))
+
+  @parameterized.named_parameters(
       ("unsegmented_c64", False, 64, True),
       ("unsegmented_c128", False, 128, True),
       ("packed_c64", True, 64, True),
@@ -1013,6 +1094,30 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
     grad_out = torch.randn(bs * seq_len, h_v, d_v, device=dev)
 
     def run(use_fused: bool):
+      fused_spy = mock.patch.object(
+          tokamax_gated_delta,
+          "tokamax_conv_gated_delta",
+          wraps=tokamax_gated_delta.tokamax_conv_gated_delta,
+      )
+      conv_spy = mock.patch.object(
+          tokamax_gated_delta,
+          "causal_conv_silu",
+          wraps=tokamax_gated_delta.causal_conv_silu,
+      )
+      with fused_spy as fused_mock, conv_spy as conv_mock:
+        result = run_inner(use_fused)
+      # A silent fallback to the XLA path must not pass for the fused path.
+      if use_fused:
+        fused_mock.assert_called_once()
+        self.assertEqual(
+            fused_mock.call_args.kwargs["pallas_conv"], pallas_conv
+        )
+        self.assertEqual(conv_mock.call_count, 3 if pallas_conv else 0)
+      else:
+        fused_mock.assert_not_called()
+      return result
+
+    def run_inner(use_fused: bool):
       tensors = [
           t.detach().clone().requires_grad_(True)
           for t in (

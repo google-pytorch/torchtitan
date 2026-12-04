@@ -1046,7 +1046,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         with annotate_region(MOE_ROE_ROUTING):
           (
               num_global_tokens_per_local_expert_e,
-              token_ids_sorted_M,
+              token_ids_sorted_cap,
               window_slot_order_cap,
               start_count_2,
               src_rows,
@@ -1086,7 +1086,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
 
       routed_input_RD = roe_sort_gather(
           x_all_GD,
-          token_ids_sorted_M,
+          token_ids_sorted_cap,
           start_count_2,
           src_rows,
           tokens,
@@ -1105,7 +1105,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             start_count_2,
         )
       metadata = TpuRoEDispatchMetadata(
-          token_indices_experts_sorted_N=token_ids_sorted_M,
+          token_indices_experts_sorted_N=token_ids_sorted_cap,
           valid_count=valid_count,
           dropped_count=dropped_count,
           row_scale_R=row_scale_R,

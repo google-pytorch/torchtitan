@@ -1,8 +1,8 @@
-import itertools
 from types import SimpleNamespace
 from unittest import mock
 
 from absl.testing import absltest
+import itertools
 import torch
 import torch.distributed as dist
 import torch.distributed.distributed_c10d as c10d
@@ -1044,10 +1044,11 @@ class GraphSplitTest(absltest.TestCase):
         too_big.layer_to_partition,
     )
     # Mixed-size gathers in the same layer: small AG stays with layer compute,
-    # large AG moves one executable earlier, deterministically regardless of
-    # iteration order. Also verify layers_per_executable=2.
-    for lpe in (1, 2):
-      with self.subTest(mixed_ag_lpe=lpe):
+    # large AG moves one executable earlier, in either graph order (so the
+    # per-layer collective partition is the min over the layer's gathers, not
+    # the last one visited). Also verify layers_per_executable=2.
+    for lpe, large_first in itertools.product((1, 2), (True, False)):
+      with self.subTest(mixed_ag_lpe=lpe, large_first=large_first):
         g = torch.fx.Graph()
         grad_in = g.placeholder("grad_in")
         grad_in.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
@@ -1060,16 +1061,16 @@ class GraphSplitTest(absltest.TestCase):
           p_sm.meta["val"] = torch.zeros((4, 4), dtype=torch.bfloat16)
           p_lg = g.placeholder(f"p_lg_{layer}")
           p_lg.meta["val"] = torch.zeros((64, 64), dtype=torch.bfloat16)
-          ag_lg = g.call_function(
-              torch.ops.tpu._all_gather_dim.default, args=(p_lg, 0, 2, "pg")
-          )
-          ag_lg.meta["val"] = torch.zeros((128, 64), dtype=torch.bfloat16)
-          ag_lg.meta["custom"] = {"module_fqn": fqn}
-          ag_sm = g.call_function(
-              torch.ops.tpu._all_gather_dim.default, args=(p_sm, 0, 2, "pg")
-          )
-          ag_sm.meta["val"] = torch.zeros((8, 4), dtype=torch.bfloat16)
-          ag_sm.meta["custom"] = {"module_fqn": fqn}
+          ags = {}
+          for size in ("lg", "sm") if large_first else ("sm", "lg"):
+            param, shape = (p_lg, (128, 64)) if size == "lg" else (p_sm, (8, 4))
+            ag = g.call_function(
+                torch.ops.tpu._all_gather_dim.default, args=(param, 0, 2, "pg")
+            )
+            ag.meta["val"] = torch.zeros(shape, dtype=torch.bfloat16)
+            ag.meta["custom"] = {"module_fqn": fqn}
+            ags[size] = ag
+          ag_lg, ag_sm = ags["lg"], ags["sm"]
           s_lg = g.call_function(torch.ops.aten.sum.default, args=(ag_lg,))
           s_lg.meta["val"] = torch.zeros((), dtype=torch.bfloat16)
           s_lg.meta["custom"] = {"module_fqn": fqn}

@@ -289,6 +289,17 @@ class GraphSplitter:
       raise ValueError(
           "backward_layers_per_executable must be at least 1"
       )
+    if split_config.pipeline_ag_min_bytes and (
+        split_config.backward_partition_mode != "fsdp_pipeline"
+        or (
+            split_config.pipeline_kinds is not None
+            and "ag" not in split_config.pipeline_kinds
+        )
+    ):
+      raise ValueError(
+          "pipeline_ag_min_bytes requires backward_partition_mode="
+          "'fsdp_pipeline' with 'ag' in pipeline_kinds"
+      )
     if split_config.backward_partition_mode != "none" and not enabled:
       raise ValueError(
           "backward_partition_mode requires compile.graph_split.enabled"
@@ -703,17 +714,17 @@ def split_forward_graph_by_layer(
   return chunked
 
 
-def _value_bytes(node: torch.fx.Node) -> int:
+def _value_bytes(node: torch.fx.Node) -> int | None:
+  """Total per-device output bytes of ``node`` (in its wire dtype), or None.
+
+  Sums every output of a tuple-valued (coalesced) collective. ``None`` when
+  any output has no tensor ``meta["val"]``. Shapes are static on TPU.
+  """
   val = node.meta.get("val")
-  if isinstance(val, (list, tuple)):
-    return sum(_value_bytes_of(v) for v in val)
-  return _value_bytes_of(val)
-
-
-def _value_bytes_of(val: Any) -> int:
-  if isinstance(val, torch.Tensor):
-    return val.numel() * val.element_size()
-  return 0
+  vals = val if isinstance(val, (list, tuple)) else (val,)
+  if not vals or not all(isinstance(v, torch.Tensor) for v in vals):
+    return None
+  return sum(int(v.numel()) * v.element_size() for v in vals)
 
 
 def _collective_group_name(node: torch.fx.Node) -> str | None:
@@ -924,6 +935,7 @@ def split_backward_graph_by_layer(
     return 2 + (index + 1) // layers_per_executable
 
   prefetched_ags = 0
+  kept_small_ags = 0
   partition_map: dict[torch.fx.Node, int] = {}
   raw_collective_partitions: dict[str, dict[int, int]] = {
       "ag": {},
@@ -933,13 +945,20 @@ def split_backward_graph_by_layer(
     partition = collective_partition(kind, layer_id)
     if (
         kind == "ag"
-        and pipeline_collectives
-        and "ag" in pipeline_kinds
         and pipeline_ag_min_bytes > 0
-        and _value_bytes(launch) < pipeline_ag_min_bytes
+        and partition < raw_layer_to_partition[layer_id]
     ):
-      # Small (dense) gather: keep with its layer's compute.
-      partition = raw_layer_to_partition[layer_id]
+      gathered_bytes = _value_bytes(launch)
+      if gathered_bytes is None:
+        logger.warning(
+            "pipeline_ag_min_bytes: all-gather %s has no tensor meta['val'];"
+            " prefetching it regardless of size.",
+            launch.name,
+        )
+      elif gathered_bytes < pipeline_ag_min_bytes:
+        # Small (e.g. norm / dense) gather: keep with its layer's compute.
+        partition = raw_layer_to_partition[layer_id]
+        kept_small_ags += 1
     if kind == "ag" and partition < raw_layer_to_partition[layer_id]:
       prefetched_ags += 1
     _assign_partition(
@@ -996,12 +1015,13 @@ def split_backward_graph_by_layer(
   )
   logger.info(
       "Split TPU backward into %d executables with at most %d layers each "
-      "(pipeline_collectives=%s, prefetched gathers=%d): compute=%s "
-      "collectives=%s",
+      "(pipeline_collectives=%s, prefetched gathers=%d, small gathers kept"
+      " with their layer=%d): compute=%s collectives=%s",
       len(set(chunked.partition_map.values())),
       layers_per_executable,
       pipeline_collectives,
       prefetched_ags,
+      kept_small_ags,
       chunked.layer_to_partition,
       chunked.collective_layer_to_partition,
   )

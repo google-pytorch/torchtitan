@@ -117,9 +117,11 @@ class GraphSplitterConfig:
   # ("rs"). The rest stay with their layer, as in ``by_layer``. ``None``
   # moves both. Rejected with any other mode, and when empty.
   pipeline_kinds: tuple[PipelinedCollective, ...] | None = None
-  # ``fsdp_pipeline`` with ``"ag"`` pipelined only: minimum gathered tensor
-  # size in bytes for a backward parameter all-gather to move one executable
-  # earlier; smaller gathers stay with their layer. Zero pipelines all gathers.
+  # ``fsdp_pipeline`` with ``"ag"`` pipelined only (backward only; forward
+  # prefetch is unaffected): minimum total per-device output bytes of a
+  # parameter all-gather for it to move one executable earlier; smaller
+  # gathers stay with their layer. Zero pipelines all gathers. A threshold
+  # above every gather is accepted and pipelines none.
   pipeline_ag_min_bytes: int = 0
 
 

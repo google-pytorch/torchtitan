@@ -1,3 +1,4 @@
+import copy
 import itertools
 import operator
 from types import SimpleNamespace
@@ -1309,6 +1310,27 @@ class GraphSplitTest(absltest.TestCase):
     self.assertEqual(
         too_big.collective_layer_to_partition["ag"],
         too_big.layer_to_partition,
+    )
+    # A gather without a tensor meta['val'] has unknown size: it is prefetched
+    # (with a warning) even under a threshold above every gather.
+    no_meta = copy.deepcopy(backward)
+    for node in no_meta.graph.nodes:
+      if collectives_lib.is_gather(node):
+        node.meta.pop("val", None)
+    with self.assertLogs(level="WARNING") as logs:
+      unknown = split_backward_graph_by_layer(
+          no_meta,
+          n_layers=4,
+          pipeline_collectives=True,
+          pipeline_kinds=("ag", "rs"),
+          pipeline_ag_min_bytes=1 << 40,
+      )
+    self.assertTrue(
+        any("no tensor meta['val']" in line for line in logs.output)
+    )
+    self.assertEqual(
+        unknown.collective_layer_to_partition["ag"],
+        {layer: part - 1 for layer, part in unknown.layer_to_partition.items()},
     )
     # Mixed-size gathers in the same layer: small AG stays with layer compute,
     # large AG moves one executable earlier, in either graph order (so the

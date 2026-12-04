@@ -1038,8 +1038,9 @@ def split_backward_graph_by_layer(
   ``pipeline_kinds`` and requires their ownership for every layer so it can
   safely form fill, overlap, and drain stages; the rest stay with their layer.
   When ``pipeline_ag_min_bytes > 0`` with ``"ag"`` pipelined, only parameter
-  gathers whose output is at least ``pipeline_ag_min_bytes`` bytes move one
-  executable ahead (e.g. expert weights); smaller gathers stay with their layer.
+  gathers whose output is at least ``pipeline_ag_min_bytes`` bytes move into
+  the preceding executable (e.g. expert weights); smaller gathers stay with
+  their layer.
   CPU-offload reload pairs may be placed a configured number of complete child
   executables before their first consumer; zero keeps the pair in the consumer
   child.
@@ -1163,8 +1164,11 @@ def split_backward_graph_by_layer(
       if prev is None:
         raw_collective_partitions[kind][layer_id] = partition
       elif kind == "ag":
+        # A layer's gathers can split across partitions (small ones kept,
+        # large ones prefetched): record the earliest.
         raw_collective_partitions[kind][layer_id] = min(prev, partition)
       else:
+        # Defensive: a layer's reductions share one partition today.
         raw_collective_partitions[kind][layer_id] = max(prev, partition)
 
   for layer_id, nodes in layer_nodes.items():

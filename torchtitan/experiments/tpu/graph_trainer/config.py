@@ -129,8 +129,9 @@ class GraphSplitterConfig:
   pipeline_kinds: tuple[PipelinedCollective, ...] | None = None
   # ``fsdp_pipeline`` with ``"ag"`` pipelined only (backward only; forward
   # prefetch is unaffected): minimum total per-device output bytes of a
-  # parameter all-gather for it to move one executable earlier; smaller
-  # gathers stay with their layer. Zero pipelines all gathers. A threshold
+  # parameter all-gather for it to move into the preceding executable (as
+  # with plain ``fsdp_pipeline``); smaller gathers stay with their layer. Zero
+  # pipelines all gathers. A threshold
   # above every gather is accepted and pipelines none.
   pipeline_ag_min_bytes: int = 0
 

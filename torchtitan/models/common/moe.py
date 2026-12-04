@@ -774,7 +774,14 @@ class TokenChoiceTopKRouter(Module):
         aux_scores_TE = scores_TE
         if token_mask_T is not None:
             mask_T1 = token_mask_T.reshape(-1, 1).bool()
-            # Padded tokens contribute to neither f_i nor p_i of the aux loss.
+            # Padded tokens contribute to neither f_i nor p_i of the aux loss:
+            # their scores are zeroed and they are dropped from the expert
+            # counts, which also give the token counts that normalize f_i and
+            # p_i. Not masked: MoELoadBalanceAuxLoss's per-microbatch weight
+            # (scaled_coeff, this rank's B / global_batch_size) is a share of
+            # samples and still counts padded tokens, and sequence_wise
+            # averages over all sequences, so a fully padded sequence adds a
+            # zero loss term but still counts toward the mean.
             aux_scores_TE = torch.where(mask_T1, scores_TE, 0.0)
             if routing_map_TE is not None:
                 routing_map_TE = routing_map_TE & mask_T1
@@ -945,7 +952,9 @@ class _DistinctRowGather(torch.autograd.Function):
 
     The backward builds the ``(T, E)`` gradient as a sum of ``K`` one-hot
     ``where`` masks on the VPU instead of the scatter-add XLA emits for
-    ``gather``'s VJP. Opt-in on TPU with ``TT_MOE_VPU_GATHER_BWD=1``.
+    ``gather``'s VJP. Opt-in on TPU with ``TT_MOE_VPU_GATHER_BWD=1``. The name
+    refers to the router's top-k ids, which are distinct per row; duplicate
+    ids in a row are still handled (their masks add up, as in scatter-add).
     """
 
     @staticmethod
@@ -970,25 +979,6 @@ class _DistinctRowGather(torch.autograd.Function):
                 idx_i32[:, k : k + 1] == cols_1E, grad_TK[:, k : k + 1], 0.0
             )
         return out_TE.to(grad_TK.dtype), None
-
-
-class _MaskPaddedTokens(torch.autograd.Function):
-    """Zero padded token rows in forward and backward.
-
-    With ``token_mask``, padded tokens route to expert ``num_experts + 1`` so
-    the grouped matmuls skip their tail tiles, whose outputs are then
-    uninitialized; zeroing the rows keeps NaN/garbage from leaking.
-    """
-
-    @staticmethod
-    def forward(ctx, x_TD: torch.Tensor, mask_T1: torch.Tensor) -> torch.Tensor:
-        ctx.save_for_backward(mask_T1)
-        return torch.where(mask_T1, x_TD, 0.0)
-
-    @staticmethod
-    def backward(ctx, grad_TD: torch.Tensor):
-        (mask_T1,) = ctx.saved_tensors
-        return torch.where(mask_T1, grad_TD, 0.0), None
 
 
 class MoE(Module):
@@ -1085,10 +1075,23 @@ class MoE(Module):
                 "MoE token_mask (padding skip) requires EP=1: the padding "
                 "sentinel expert id is not supported by the EP transports"
             )
-        mask_T1 = token_mask.reshape(-1, 1).bool() if token_mask is not None else None
-        x_in_TD = (
-            _MaskPaddedTokens.apply(x_TD, mask_T1) if mask_T1 is not None else x_TD
-        )
+        mask_T1 = None
+        x_in_TD = x_TD
+        if token_mask is not None:
+            num_tokens = x_TD.numel() // x_TD.shape[-1]
+            if token_mask.numel() != num_tokens:
+                raise ValueError(
+                    f"token_mask {tuple(token_mask.shape)} must have one entry "
+                    f"per token of x_TD {tuple(x_TD.shape)} ({num_tokens} "
+                    "tokens); under TP/CP pass this rank's token shard."
+                )
+            mask_T1 = token_mask.reshape(-1, 1).bool()
+            # With token_mask, padded tokens route to expert num_experts + 1,
+            # so the grouped matmuls skip their tail tiles and leave those
+            # output rows uninitialized. Zeroing the padded rows of the input
+            # and of each expert output (torch.where also zeroes their
+            # gradients) keeps NaN/garbage from leaking.
+            x_in_TD = torch.where(mask_T1, x_TD, 0.0)
         # topk scores and expert IDs have shape (T, K); the routing map (T, E)
         # marks the experts each token is routed to (built inside the router).
         (
@@ -1120,7 +1123,7 @@ class MoE(Module):
             num_local_tokens_per_expert_E,
         )
         if mask_T1 is not None:
-            out_TD = _MaskPaddedTokens.apply(out_TD, mask_T1)
+            out_TD = torch.where(mask_T1, out_TD, 0.0)
 
         shared_out_TD = (
             self.shared_experts(x_in_TD) if self.shared_experts is not None else None
@@ -1128,7 +1131,7 @@ class MoE(Module):
 
         if shared_out_TD is not None:
             if mask_T1 is not None:
-                shared_out_TD = _MaskPaddedTokens.apply(shared_out_TD, mask_T1)
+                shared_out_TD = torch.where(mask_T1, shared_out_TD, 0.0)
             out_TD = out_TD + shared_out_TD
         return out_TD
 

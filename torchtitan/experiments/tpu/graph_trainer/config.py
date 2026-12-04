@@ -350,8 +350,8 @@ def _validate_scan_offload(config: "TpuGraphTrainer.Config") -> None:
           "'tpu_selective_and_offload'"
       )
     return
-  # Scan-only regions are not offloadable: not tested with scan_offload.
-  known = {SAVED_CARRY, *SCAN_SAVE_REGIONS} - SCAN_ONLY_SAVE_REGIONS
+  # Allow offloading all scan save regions including layer_output.
+  known = {SAVED_CARRY, *SCAN_SAVE_REGIONS}
   unknown = [name for name in names if name not in known]
   if unknown or not names or len(set(names)) != len(names):
     raise ValueError(

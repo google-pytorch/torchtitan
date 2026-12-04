@@ -4,7 +4,9 @@ Calling grouped matmul separately for W1 and W3 reloads the same routed-token
 rows and walks the same expert metadata twice. This kernel keeps the canonical
 weights and outputs separate while sharing that work in forward and dWeight.
 dInput keeps two grouped matmuls, but the second adds into the first's output
-in place instead of materializing a second routed-row tensor, bit-exactly.
+in place instead of materializing a second routed-row tensor, bit-exactly
+(opt-in ``TT_PAIRED_DINPUT=1`` fuses both into one kernel when the weights fit
+in VMEM).
 
 The implementation intentionally targets the BF16 Qwen TPU path. It uses full
 N tiles and requires the row count (routed rows plus padding) to be a multiple

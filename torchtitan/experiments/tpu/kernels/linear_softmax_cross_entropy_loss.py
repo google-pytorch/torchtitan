@@ -357,7 +357,12 @@ def _get_loss_op_names(
     fwd_b, fwd_h, fwd_v = b_block_size, h_block_size, v_block_size
     fwd_env = os.environ.get("TT_LCE_FWD_BLOCKS", "").strip()
     if fwd_env:
-      parts = [int(p.strip()) for p in fwd_env.split(",") if p.strip()]
+      try:
+        parts = [int(p.strip()) for p in fwd_env.split(",") if p.strip()]
+      except ValueError as e:
+        raise ValueError(
+            f"TT_LCE_FWD_BLOCKS={fwd_env!r} must be 'b,h,v' integers"
+        ) from e
       if len(parts) == 3 and parts[0] == b_block_size:
         fwd_b, fwd_h, fwd_v = parts
     return compiled_fwd(

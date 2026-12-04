@@ -272,7 +272,8 @@ def _paired_dinput_fits(dout1, rhs1, *, tile_m) -> bool:
 
     The kernel keeps whole ``(k, n)`` expert weights resident (no k/n tiling):
     two ``(tile_m, n)`` dOutput tiles, two ``(k, n)`` weights and one
-    ``(tile_m, k)`` output, each double-buffered, plus FP32 partials.
+    ``(tile_m, k)`` output, each double-buffered, plus FP32 partials. The
+    kernel requests ``pallas_vmem.vmem_limit_bytes()`` of scoped VMEM.
     """
     _, n = dout1.shape
     k = rhs1.shape[1]
@@ -359,7 +360,8 @@ def _paired_dinput(dout1, dout3, rhs1, rhs3, group_sizes, *, tile_m):
             grid=(1, num_active_tiles, 1),
         ),
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel", "arbitrary", "arbitrary")
+            dimension_semantics=("parallel", "arbitrary", "arbitrary"),
+            vmem_limit_bytes=pallas_vmem.vmem_limit_bytes(),
         ),
         name="moe_gmm_w13_dgrad",
     )(group_metadata, group_offset, dout1, dout3, rhs1, rhs3)

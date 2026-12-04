@@ -36,6 +36,7 @@ def use_expert_parallel(
     accumulate_chunk_weight_grads_fp32: bool | None = None,
     paired_grouped_mm: bool | None = None,
     roe_3d_tokens: bool | None = None,
+    roe_reduce_block_size: int | None = None,
 ) -> None:
   """Configures a MoE model config for expert parallelism on TPU.
 
@@ -165,6 +166,8 @@ def use_expert_parallel(
           derive_kwargs["ep_overflow_mode"] = ep_overflow_mode
         if roe_3d_tokens is not None:
           derive_kwargs["roe_3d_tokens"] = roe_3d_tokens
+        if roe_reduce_block_size is not None:
+          derive_kwargs["roe_reduce_block_size"] = roe_reduce_block_size
         ep_dispatcher = torchtitan.config.derive(
             dispatcher,
             TpuAllToAllTokenDispatcher.Config,

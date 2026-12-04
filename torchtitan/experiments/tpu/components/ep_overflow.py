@@ -46,12 +46,17 @@ EpOverflowMode = Literal["drop", "chunked"]
 class EpOverflowRouting:
   """Routing of every local route of one Ring-of-Experts dispatch.
 
-  ``slot_order_M[s]`` is the all-gathered (token * top_k + k) slot of sorted
-  slot ``s``; this rank's ``count_total`` local routes come first, in local
-  expert order (stable within an expert, as the Pallas routing sorts them).
-  ``group_sizes_e`` holds the unclamped per-local-expert route counts. Sorted
-  slots ``[0, cap)`` are chunk 0 (the capped expert buffer); the tail runs
-  ``[cap, count_total)``.
+  ``slot_order_M[start_offset + s]`` is the all-gathered (token * top_k + k)
+  slot of this rank's local sorted slot ``s``, for ``s < count_total``, in
+  local expert order (stable within an expert, as the Pallas routing sorts
+  them). ``start_offset`` (``None`` means 0) is the absolute position of this
+  rank's window in the full expert-sorted ``slot_order_M``: the Pallas
+  routing (``_roe_window_routing_metadata(with_overflow=True)``) sorts all
+  ``M`` slots by global expert, while the PyTorch reference puts the local
+  routes first. ``group_sizes_e`` holds the unclamped per-local-expert route
+  counts. Local slots ``[0, cap)`` are chunk 0 (the capped expert buffer,
+  whose routing tables are window-relative); the tail runs
+  ``[cap, count_total)`` in windows of ``cap``.
   """
 
   x_all_G: torch.Tensor

@@ -684,5 +684,136 @@ class OverflowTailTest(parameterized.TestCase):
         assert cfg.routed.token_dispatcher.ep_capacity_factor == 1.5
 
 
+class PallasRoutingOverflowTest(parameterized.TestCase):
+    """Window routing (chunk 0) plus the overflow tail on CPU, in JAX.
+
+    Runs the TPU path's coordinate conventions end to end: the routing comes
+    from ``_roe_window_routing_metadata(with_overflow=True)``; chunk 0 uses
+    its window-relative tables (``start == 0``, clamped group sizes) and the
+    tail indexes the full sorted slot order from the absolute window start.
+    Forward and backward must equal a dropless (no-capacity) reference.
+    """
+
+    @parameterized.parameters(
+        dict(rank=0, routing="skewed", cap=16, x_3d=False),
+        dict(rank=1, routing="skewed", cap=16, x_3d=False),
+        dict(rank=2, routing="random", cap=8, x_3d=True),
+        dict(rank=3, routing="random", cap=24, x_3d=False),
+        dict(rank=1, routing="random", cap=512, x_3d=True),  # no overflow
+    )
+    def test_chunk0_plus_tail_matches_dropless(self, rank, routing, cap, x_3d):
+        try:
+            import jax
+            import jax.numpy as jnp
+            import numpy as np
+
+            from torchtitan.experiments.tpu.kernels import ragged_gather_tc
+            from torchtitan.experiments.tpu.kernels import roe_overflow_tc as tc
+        except ImportError as exc:  # pragma: no cover
+            self.skipTest(f"needs JAX and torch_tpu: {exc}")
+        num_experts, ep_size, top_k, g, dim, hidden = 16, 4, 2, 64, 8, 6
+        e = num_experts // ep_size
+        rng = np.random.default_rng(rank)
+        if routing == "skewed":
+            # Ranks 0 and 1 get every route: several overflow windows, and
+            # rank 1's window starts past rank 0's routes (start > 0).
+            ids = rng.integers(0, 2 * e, size=(g, top_k))
+        else:
+            ids = rng.integers(0, num_experts, size=(g, top_k))
+        ids = jnp.asarray(ids.reshape(-1).astype(np.int32))
+        x_shape = (g, 2, dim // 2) if x_3d else (g, dim)
+        x_all = jnp.asarray(rng.standard_normal(x_shape), jnp.float32)
+        scores = jnp.asarray(rng.random(g * top_k) + 0.1, jnp.float32)
+        w1 = jnp.asarray(0.3 * rng.standard_normal((e, dim, hidden)))
+        w3 = jnp.asarray(0.3 * rng.standard_normal((e, dim, hidden)))
+        w2 = jnp.asarray(0.3 * rng.standard_normal((e, hidden, dim)))
+        w1, w3, w2 = (w.astype(jnp.float32) for w in (w1, w3, w2))
+
+        (
+            sizes_e,
+            tok_cap,
+            slot_cap,
+            start_count_2,
+            _,
+            _,
+            _,
+            slot_order_M,
+            unclamped_sizes_e,
+            overflow_start_count_2,
+        ) = ragged_gather_tc._roe_window_routing_metadata(
+            ids,
+            jnp.asarray([rank], jnp.int32),
+            num_experts=num_experts,
+            ep_size=ep_size,
+            top_k=top_k,
+            num_out_tokens=g,
+            cap=cap,
+            reduce_block_size=48,
+            with_overflow=True,
+        )
+        self.assertEqual(int(start_count_2[0]), 0)
+        count = int(start_count_2[1])
+        total = int(overflow_start_count_2[1])
+        rel = np.asarray(ids) - rank * e
+        self.assertEqual(total, int(((rel >= 0) & (rel < e)).sum()))
+        self.assertEqual(count, min(total, cap))
+        if routing == "skewed":
+            self.assertGreater(total, 2 * cap)  # Several tail windows.
+        if rank == 1 and routing == "skewed":
+            self.assertGreater(int(overflow_start_count_2[0]), 0)
+
+        def chunk0(x, sc, a, b, c):
+            # The capped buffer: rows [0, count) of the window, as the TPU
+            # gather / grouped matmuls / unsort-combine compute them.
+            valid = jnp.arange(cap) < count
+            rows = jnp.where(valid[:, None], x.reshape(g, -1)[tok_cap], 0.0)
+            w_rows = jnp.where(valid, sc[slot_cap], 0.0)
+            mm = lambda lhs, rhs: jax.lax.ragged_dot(lhs, rhs, sizes_e)
+            h = jax.nn.silu(mm(rows, a)) * mm(rows, b) * w_rows[:, None]
+            y = jnp.where(valid[:, None], mm(h, c), 0.0)
+            dst = jnp.where(valid, tok_cap, g)
+            out = jnp.zeros((g, dim), jnp.float32)
+            return out.at[dst].add(y, mode="drop").reshape(x.shape)
+
+        tail_args = (
+            slot_order_M,
+            unclamped_sizes_e,
+            overflow_start_count_2[1:],
+        )
+        kw = dict(
+            cap=cap,
+            top_k=top_k,
+            activation="silu",
+            start_offset=overflow_start_count_2[0],
+        )
+
+        def dropless(x, sc, a, b, c):
+            x2 = x.reshape(g, -1)
+            rel_m = ids - rank * e
+            local = (rel_m >= 0) & (rel_m < e)
+            eid = jnp.clip(rel_m, 0, e - 1)
+            rows = x2[jnp.arange(g * top_k) // top_k]
+            gate = jnp.einsum("md,mdf->mf", rows, a[eid])
+            up = jnp.einsum("md,mdf->mf", rows, b[eid])
+            h = jax.nn.silu(gate) * up * sc[:, None]
+            y = jnp.einsum("mf,mfd->md", h, c[eid])
+            y = jnp.where(local[:, None], y, 0.0)
+            return y.reshape(g, top_k, dim).sum(1).reshape(x.shape)
+
+        leaves = (x_all, scores, w1, w3, w2)
+        out0, vjp0 = jax.vjp(chunk0, *leaves)
+        out = tc.overflow_fwd_impl(out0, *leaves, *tail_args, **kw)
+        ref, vjp_ref = jax.vjp(dropless, *leaves)
+        tol = dict(rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(np.asarray(out), np.asarray(ref), **tol)
+
+        grad = jnp.asarray(rng.standard_normal(ref.shape), jnp.float32)
+        tail_grads = tc.overflow_bwd_impl(grad, *leaves, *tail_args, **kw)
+        for got0, got_tail, want in zip(vjp0(grad), tail_grads, vjp_ref(grad)):
+            np.testing.assert_allclose(
+                np.asarray(got0 + got_tail), np.asarray(want), **tol
+            )
+
+
 if __name__ == "__main__":
     absltest.main()

@@ -67,6 +67,8 @@ class TPUConfig:
   # relayouts only rank-local tokens instead of the all-gathered buffer.
   # None keeps the dispatcher's setting (default: the 2D view).
   ep_roe_3d_tokens: bool | None = None
+  # Override the Ring-of-Experts gather-reduce token block size.
+  ep_roe_reduce_block_size: int | None = None
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

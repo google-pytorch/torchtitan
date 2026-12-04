@@ -6,7 +6,7 @@ weights and outputs separate while sharing that work in forward and dWeight.
 dInput keeps two grouped matmuls, but the second adds into the first's output
 in place instead of materializing a second routed-row tensor, bit-exactly
 (opt-in ``TT_PAIRED_DINPUT=1`` fuses both into one kernel when the weights fit
-in VMEM).
+in VMEM; it is read at trace time, so keep it fixed for the whole process).
 
 The implementation intentionally targets the BF16 Qwen TPU path. It uses full
 N tiles and requires the row count (routed rows plus padding) to be a multiple
@@ -274,8 +274,10 @@ def _paired_dinput_fits(dout1, rhs1, *, tile_m) -> bool:
 
     The kernel keeps whole ``(k, n)`` expert weights resident (no k/n tiling):
     two ``(tile_m, n)`` dOutput tiles, two ``(k, n)`` weights and one
-    ``(tile_m, k)`` output, each double-buffered, plus FP32 partials. The
-    kernel requests ``pallas_vmem.vmem_limit_bytes()`` of scoped VMEM.
+    ``(tile_m, k)`` output, each double-buffered, plus FP32 partials. This is
+    an approximate estimate (Mosaic's actual allocation may differ), so it
+    must fit in 75% of the ``pallas_vmem.vmem_limit_bytes()`` the kernel
+    requests, leaving a 25% margin.
     """
     _, n = dout1.shape
     k = rhs1.shape[1]
@@ -374,6 +376,8 @@ def _dinput(dout1, dout3, rhs1, rhs3, group_sizes, *, tile_m):
 
     Both terms are rounded to BF16 before the add, exactly as when two MegaBlox
     GMMs produced them and XLA added the outputs, so the result is bit-identical.
+    ``TT_PAIRED_DINPUT=1`` (read at trace time, so keep it fixed per process)
+    fuses both terms into ``_paired_dinput`` when its blocks fit in VMEM.
     """
     if os.environ.get("TT_PAIRED_DINPUT", "0") == "1" and _paired_dinput_fits(
         dout1, rhs1, tile_m=tile_m

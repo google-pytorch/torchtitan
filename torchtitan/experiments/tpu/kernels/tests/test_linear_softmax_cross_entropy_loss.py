@@ -3,6 +3,7 @@
 import functools
 import importlib
 import inspect
+import os
 from types import SimpleNamespace
 from unittest import mock
 
@@ -113,6 +114,72 @@ class LinearSoftmaxCrossEntropyLossUnitTest(parameterized.TestCase):
         )
       self.assertEqual(tuple(loss_out.shape), loss_shape, reduction)
       self.assertEqual(tuple(lse.shape), (rows,), reduction)
+
+  def test_fwd_blocks_env_parsing(self):
+    lce = linear_softmax_cross_entropy_loss
+    for env, want in (
+        ("", (1024, 512, 2048)),
+        ("  ", (1024, 512, 2048)),
+        ("1024,1024,4096", (1024, 1024, 4096)),
+        (" 2048 , 256 , 1024 ", (2048, 256, 1024)),  # b may differ from bwd.
+    ):
+      with self.subTest(env=env), mock.patch.dict(
+          os.environ, {"TT_LCE_FWD_BLOCKS": env}
+      ):
+        # pylint: disable=protected-access
+        self.assertEqual(lce._fwd_block_sizes(1024, 512, 2048), want)
+    for env in ("1024,512", "a,b,c", "1024,512,2048,1", "1024,,2048", "0,1,1"):
+      with self.subTest(env=env), mock.patch.dict(
+          os.environ, {"TT_LCE_FWD_BLOCKS": env}
+      ):
+        with self.assertRaisesRegex(ValueError, "TT_LCE_FWD_BLOCKS"):
+          # pylint: disable-next=protected-access
+          lce._fwd_block_sizes(1024, 512, 2048)
+
+  @parameterized.named_parameters(
+      ("mosaic_tpu", "mosaic_tpu", None, (2048, 256, 1024)),
+      ("softcap_xla", "xla", 30.0, (2048, 256, 1024)),
+      # The identity XLA reference ignores tiles, so the knob is not applied.
+      ("identity_xla", "xla", None, (1152, 640, 1280)),
+  )
+  def test_fwd_blocks_env_only_changes_forward_tiles(
+      self, implementation, soft_cap, want_fwd
+  ):
+    lce = linear_softmax_cross_entropy_loss
+    rows, hidden, vocab = 4, 8, 16
+    tiles = (1152, 640, 1280)  # Unique, so _get_loss_op_names builds new ops.
+    calls = []
+
+    def fake_custom_jax_kernel(fn, static_argnums):
+      del static_argnums
+
+      def run(*args):
+        if fn is lce._my_fwd:  # pylint: disable=protected-access
+          calls.append(("fwd", args[5:8]))
+          return torch.zeros(()), torch.zeros(rows)
+        calls.append(("bwd", args[7:10]))
+        return torch.zeros(rows, hidden), torch.zeros(hidden, vocab)
+
+      return run
+
+    with (
+        mock.patch.object(
+            lce.pallas, "custom_jax_kernel", side_effect=fake_custom_jax_kernel
+        ),
+        mock.patch.dict(os.environ, {"TT_LCE_FWD_BLOCKS": "2048,256,1024"}),
+    ):
+      # pylint: disable=protected-access
+      fwd_name, bwd_name = lce._get_loss_op_names(
+          "sum", implementation, *tiles, soft_cap=soft_cap
+      )
+      x = torch.zeros(rows, hidden)
+      labels = torch.zeros(rows, dtype=torch.int64)
+      w = torch.zeros(hidden, vocab)
+      getattr(torch.ops.pallas, fwd_name)(x, labels, w)
+      getattr(torch.ops.pallas, bwd_name)(
+          torch.ones(1), torch.zeros(rows), x, labels, w
+      )
+    self.assertEqual(calls, [("fwd", want_fwd), ("bwd", tiles)])
 
   def test_backward_uses_single_buffer_when_double_buffering_exceeds_vmem(self):
     dout = jnp.ones((1,), dtype=jnp.float32)

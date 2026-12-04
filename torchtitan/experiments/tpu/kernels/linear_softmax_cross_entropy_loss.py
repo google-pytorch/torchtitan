@@ -317,6 +317,36 @@ def _my_bwd(
   return grad_x.astype(x.dtype), grad_w.astype(weights.dtype)
 
 
+def _fwd_block_sizes(
+    b_block_size: int, h_block_size: int, v_block_size: int
+) -> tuple[int, int, int]:
+  """Forward (b, h, v) tiles: ``TT_LCE_FWD_BLOCKS="b,h,v"`` or the given ones.
+
+  The override decouples the forward tiles from the backward ones, whose
+  sizing is driven by the larger backward VMEM footprint. Any batch tile
+  works: the forward writes an unpadded (B,) LSE residual (ragged last tile
+  masked), so the backward may re-tile it freely. The variable is read when
+  the op runs or is traced (once per compiled graph under torch.compile), so
+  keep it fixed for the life of the process.
+  """
+  fwd_env = os.environ.get("TT_LCE_FWD_BLOCKS", "").strip()
+  if not fwd_env:
+    return b_block_size, h_block_size, v_block_size
+  try:
+    parts = tuple(int(p) for p in fwd_env.split(","))
+  except ValueError as e:
+    raise ValueError(
+        f"TT_LCE_FWD_BLOCKS={fwd_env!r} must be three comma-separated"
+        " integers 'b,h,v'"
+    ) from e
+  if len(parts) != 3 or min(parts) <= 0:
+    raise ValueError(
+        f"TT_LCE_FWD_BLOCKS={fwd_env!r} must be three positive integers"
+        " 'b,h,v'"
+    )
+  return parts
+
+
 _loss_op_name_cache = {}
 
 
@@ -352,23 +382,12 @@ def _get_loss_op_names(
   )
 
   def fwd_wrapped(x, labels, weights):
-    # TT_LCE_FWD_BLOCKS="b,h,v" decouples the forward tiles from the backward
-    # ones; it must keep the same batch tile.
     fwd_b, fwd_h, fwd_v = b_block_size, h_block_size, v_block_size
-    fwd_env = os.environ.get("TT_LCE_FWD_BLOCKS", "").strip()
-    if fwd_env:
-      try:
-        parts = [int(p.strip()) for p in fwd_env.split(",") if p.strip()]
-      except ValueError as e:
-        raise ValueError(
-            f"TT_LCE_FWD_BLOCKS={fwd_env!r} must be 'b,h,v' integers"
-        ) from e
-      if len(parts) != 3 or parts[0] != b_block_size:
-        raise ValueError(
-            f"TT_LCE_FWD_BLOCKS={fwd_env!r} must be 'b,h,v' with b =="
-            f" {b_block_size} (the backward batch tile)"
-        )
-      fwd_b, fwd_h, fwd_v = parts
+    # The identity XLA reference ignores the tiles, so skip the knob there.
+    if implementation != "xla" or _has_logit_transform(
+        soft_cap, output_multiplier
+    ):
+      fwd_b, fwd_h, fwd_v = _fwd_block_sizes(fwd_b, fwd_h, fwd_v)
     return compiled_fwd(
         x,
         labels,

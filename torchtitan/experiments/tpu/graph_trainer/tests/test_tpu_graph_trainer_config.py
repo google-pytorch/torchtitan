@@ -126,6 +126,10 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
     TpuRoutedExperts,
 )
+from torchtitan.experiments.tpu.components import (
+    token_dispatcher as token_dispatcher_module,
+)
+from torchtitan.experiments.tpu import train as tpu_train
 from torchtitan.models.common import ComplexRoPE, Linear
 from torchtitan.models.common.moe import MoE, MoELoadBalanceAuxLoss
 from torchtitan.models.llama3.config_registry import (
@@ -2192,6 +2196,305 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
     )
     self.assertEqual(global_L2.dtype, torch.int64)
     self.assertEqual(global_L2.tolist(), [[1, 8], [0, 8]])
+
+
+class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ("_single_rank", False, False, False),
+      ("_ep_dp_cp", True, True, False),
+      ("_ep_tp", True, True, True),
+      # tp without EP holds the same tokens: the max must not span tp.
+      ("_tp_without_ep", True, False, True),
+  )
+  def test_load_stats_max_over_token_holding_ranks(
+      self, has_loss_mesh, ep_enabled, has_tp_mesh
+  ):
+    loss_mesh = object() if has_loss_mesh else None
+    tp_group = object()
+    tp_mesh = (
+        SimpleNamespace(get_group=lambda: tp_group) if has_tp_mesh else None
+    )
+    meshes = {"loss": loss_mesh, "tp": tp_mesh}
+    trainer = SimpleNamespace(
+        _ep_load_stats_enabled=True,
+        # Layer 0's worst chunk sends 16 routes to one rank, twice its
+        # balanced 8; layer 1's sends 6.
+        _ep_load_stats_L2=torch.tensor([[16, 8], [6, 8]], dtype=torch.int32),
+        parallel_dims=SimpleNamespace(
+            ep_enabled=ep_enabled, get_optional_mesh=meshes.__getitem__
+        ),
+        step=3,
+    )
+    with mock.patch.object(
+        tpu_graph_trainer_module,
+        "_dist_max_tensor",
+        side_effect=lambda x, mesh=None, extra_pg=None: x,
+    ) as max_mock, mock.patch.object(
+        tpu_graph_trainer_module.logger, "info"
+    ) as info_mock:
+      global_L2 = TpuGraphTrainer._maybe_log_ep_load_stats(
+          typing.cast(typing.Any, trainer)
+      )
+    max_mock.assert_called_once()
+    args, kwargs = max_mock.call_args
+    self.assertIs(args[1], loss_mesh)
+    self.assertIs(
+        kwargs["extra_pg"], tp_group if ep_enabled and has_tp_mesh else None
+    )
+    self.assertEqual(global_L2.dtype, torch.int64)
+    self.assertEqual(global_L2.tolist(), [[16, 8], [6, 8]])
+    (message,), _ = info_mock.call_args
+    self.assertIn(
+        "[ep_load] step=3 required_capacity_factor=2.0000 (moe_layer=0)",
+        message,
+    )
+    self.assertIn("per_layer=[2.00,0.75]", message)
+
+  def test_load_stats_off_logs_nothing(self):
+    trainer = SimpleNamespace(_ep_load_stats_enabled=False)
+    self.assertIsNone(
+        TpuGraphTrainer._maybe_log_ep_load_stats(
+            typing.cast(typing.Any, trainer)
+        )
+    )
+
+  def test_dist_max_tensor_without_groups_is_a_no_op(self):
+    x = torch.tensor([3, 1])
+    self.assertIs(tpu_graph_trainer_module._dist_max_tensor(x, None), x)
+
+  @parameterized.named_parameters(("_off", False), ("_on", True))
+  def test_flag_without_ep_layers_stays_off(self, flag):
+    trainer = SimpleNamespace(
+        model_parts=[nn.Linear(2, 2)],
+        _ep_step_stats_unavailable=lambda config: None,
+    )
+    config = SimpleNamespace(
+        tpu_config=SimpleNamespace(ep_log_required_capacity_factor=flag)
+    )
+    with mock.patch.object(
+        tpu_graph_trainer_module.logger, "warning"
+    ) as warning_mock:
+      enabled = TpuGraphTrainer._configure_ep_load_stats(
+          typing.cast(typing.Any, trainer), typing.cast(typing.Any, config)
+      )
+    self.assertFalse(enabled)
+    if flag:
+      (message,), _ = warning_mock.call_args
+      self.assertIn("no MoE layer runs a TPU EP transport", message)
+    else:
+      warning_mock.assert_not_called()
+
+  def test_flag_is_cli_addressable(self):
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3",
+        "--config=graph_trainer_qwen3_debugmodel",
+        "--tpu_config.ep_log_required_capacity_factor",
+    ])
+    self.assertTrue(config.tpu_config.ep_log_required_capacity_factor)
+    default = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3",
+        "--config=graph_trainer_qwen3_debugmodel",
+    ])
+    self.assertFalse(default.tpu_config.ep_log_required_capacity_factor)
+
+
+def _fallback_config(
+    mode="step", chunks=None, first_steps=1, compile_mode="aot_fx_trace"
+):
+  return SimpleNamespace(
+      tpu_config=SimpleNamespace(
+          ep_dropless_fallback=mode,
+          ep_fallback_token_chunks=chunks,
+          ep_fallback_dropless_first_steps=first_steps,
+      ),
+      compile=SimpleNamespace(mode=compile_mode),
+  )
+
+
+class TpuGraphTrainerEpDroplessFallbackTest(parameterized.TestCase):
+
+  def _configure(
+      self,
+      config,
+      *,
+      capacity_bounded=True,
+      drop_stats=True,
+      pp=False,
+      in_graph=False,
+      unavailable=None,
+  ):
+    trainer = SimpleNamespace(
+        model_parts=[nn.Linear(2, 2)],
+        parallel_dims=SimpleNamespace(pp_enabled=pp),
+        _optimizer_in_graph=in_graph,
+        _ep_drop_stats_enabled=drop_stats,
+        _ep_step_stats_unavailable=lambda config: unavailable,
+    )
+    with mock.patch.object(
+        token_dispatcher_module,
+        "ep_capacity_bounded",
+        return_value=capacity_bounded,
+    ):
+      return TpuGraphTrainer._configure_ep_dropless_fallback(
+          typing.cast(typing.Any, trainer), typing.cast(typing.Any, config)
+      )
+
+  def test_off_by_default(self):
+    self.assertIsNone(self._configure(_fallback_config(mode="none")))
+
+  def test_step_keeps_the_settings(self):
+    state = self._configure(_fallback_config(chunks=6, first_steps=2))
+    self.assertEqual(state.num_token_chunks, 6)
+    self.assertEqual(state.dropless_first_steps, 2)
+    self.assertEqual((state.steps_run, state.overflow_steps), (0, 0))
+
+  @parameterized.named_parameters(
+      ("_bad_mode", dict(mode="always"), {}, "must be 'none' or 'step'"),
+      (
+          "_chunks_without_fallback",
+          dict(mode="none", chunks=4),
+          {},
+          "ep_fallback_token_chunks needs",
+      ),
+      ("_zero_chunks", dict(chunks=0), {}, "must be >= 1, got 0"),
+      ("_negative_first_steps", dict(first_steps=-1), {}, "must be >= 0"),
+      (
+          "_untraced",
+          dict(compile_mode="fullgraph"),
+          {},
+          "compile.mode='aot_fx_trace'",
+      ),
+      ("_pipeline", {}, dict(pp=True), "pipeline parallelism"),
+      ("_in_graph_optimizer", {}, dict(in_graph=True), "'in_graph'"),
+      (
+          "_dropless",
+          {},
+          dict(capacity_bounded=False),
+          "set tpu_config.ep_capacity_factor",
+      ),
+      (
+          "_no_drop_stats",
+          {},
+          dict(drop_stats=False, unavailable="stacked layers"),
+          "dropped-route stats: stacked layers",
+      ),
+  )
+  def test_rejects_what_it_cannot_run(
+      self, config_kwargs, trainer_kwargs, message
+  ):
+    with self.assertRaisesRegex(ValueError, message):
+      self._configure(_fallback_config(**config_kwargs), **trainer_kwargs)
+
+  @parameterized.named_parameters(
+      # Drop stats of the capped pass, finished steps, warm-up steps.
+      ("_no_drop", [[0, 8], [0, 8]], 1, 1, False, False),
+      ("_drop_on_one_layer", [[0, 8], [3, 8]], 1, 1, True, True),
+      ("_warmup", [[0, 8], [0, 8]], 0, 1, True, False),
+      ("_drop_during_warmup", [[2, 8], [0, 8]], 0, 1, True, True),
+  )
+  def test_rerun_decision(
+      self, drop_stats, steps_run, first_steps, want_rerun, want_overflow
+  ):
+    loss_mesh = object()
+    tp_group = object()
+    meshes = {
+        "loss": loss_mesh,
+        "tp": SimpleNamespace(get_group=lambda: tp_group),
+    }
+    state = tpu_graph_trainer_module._EpDroplessFallback(
+        num_token_chunks=None, dropless_first_steps=first_steps
+    )
+    state.steps_run = steps_run
+    trainer = SimpleNamespace(
+        _ep_fallback=state,
+        _ep_drop_stats_L2=torch.tensor(drop_stats, dtype=torch.int32),
+        parallel_dims=SimpleNamespace(
+            ep_enabled=True, get_optional_mesh=meshes.__getitem__
+        ),
+    )
+    with mock.patch.object(
+        tpu_graph_trainer_module,
+        "_dist_max_tensor",
+        side_effect=lambda x, mesh=None, extra_pg=None: x,
+    ) as max_mock:
+      rerun = TpuGraphTrainer._ep_fallback_should_rerun(
+          typing.cast(typing.Any, trainer)
+      )
+    self.assertEqual(rerun, want_rerun)
+    self.assertEqual(state.step_reruns, int(want_rerun))
+    self.assertEqual(state.step_overflows, int(want_overflow))
+    # One flag, max-reduced over the ranks the drop stats sum over.
+    max_mock.assert_called_once()
+    args, kwargs = max_mock.call_args
+    self.assertEqual(args[0].tolist(), [int(want_overflow)])
+    self.assertIs(args[1], loss_mesh)
+    self.assertIs(kwargs["extra_pg"], tp_group)
+
+  @parameterized.named_parameters(
+      # This step's re-runs and overflows, whether it's a metrics step.
+      ("_quiet_step", 0, 0, False, False),
+      ("_metrics_step", 0, 0, True, True),
+      ("_rerun_step", 1, 1, False, True),
+  )
+  def test_logs_reruns_and_metrics_steps(
+      self, reruns, overflows, metrics_step, want_log
+  ):
+    state = tpu_graph_trainer_module._EpDroplessFallback(
+        num_token_chunks=None, dropless_first_steps=0
+    )
+    state.steps_run, state.overflow_steps = 9, 2
+    state.step_reruns, state.step_overflows = reruns, overflows
+    trainer = SimpleNamespace(
+        _ep_fallback=state,
+        step=10,
+        gradient_accumulation_steps=1,
+        metrics_processor=SimpleNamespace(should_log=lambda step: metrics_step),
+    )
+    with mock.patch.object(
+        tpu_graph_trainer_module.logger, "info"
+    ) as info_mock:
+      counts = TpuGraphTrainer._log_ep_fallback(
+          typing.cast(typing.Any, trainer)
+      )
+    self.assertEqual(counts, (reruns, overflows))
+    self.assertEqual(state.steps_run, 10)
+    self.assertEqual(state.overflow_steps, 2 + overflows)
+    if not want_log:
+      info_mock.assert_not_called()
+      return
+    (message,), _ = info_mock.call_args
+    self.assertEqual(
+        message,
+        f"[ep_fallback] step=10 reran={reruns}/1 overflowed={overflows} "
+        f"overflow_steps={2 + overflows}/10",
+    )
+
+  def test_flags_are_cli_addressable(self):
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3",
+        "--config=graph_trainer_qwen3_debugmodel",
+        "--tpu_config.ep_dropless_fallback=step",
+        "--tpu_config.ep_fallback_token_chunks=6",
+        "--tpu_config.ep_fallback_dropless_first_steps=0",
+    ])
+    self.assertEqual(config.tpu_config.ep_dropless_fallback, "step")
+    self.assertEqual(config.tpu_config.ep_fallback_token_chunks, 6)
+    self.assertEqual(config.tpu_config.ep_fallback_dropless_first_steps, 0)
+    default = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3",
+        "--config=graph_trainer_qwen3_debugmodel",
+    ])
+    self.assertEqual(default.tpu_config.ep_dropless_fallback, "none")
+    self.assertIsNone(default.tpu_config.ep_fallback_token_chunks)
+    self.assertEqual(default.tpu_config.ep_fallback_dropless_first_steps, 1)
+
+  def test_tpu_trainer_rejects_the_fallback(self):
+    config = SimpleNamespace(
+        tpu_config=SimpleNamespace(ep_dropless_fallback="step")
+    )
+    with self.assertRaisesRegex(ValueError, "needs TpuGraphTrainer"):
+      tpu_train.TPUTrainer(typing.cast(typing.Any, config))
 
 
 if __name__ == "__main__":

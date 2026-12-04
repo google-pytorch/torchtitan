@@ -127,6 +127,8 @@ def _traced_trainer(model: nn.Module, batch_size: int, device):
   trainer.train_context = contextlib.nullcontext
   trainer._collect_moe_routing_metrics = False
   trainer._ep_drop_stats_enabled = False
+  trainer._ep_load_stats_enabled = False
+  trainer._ep_fallback = None
   return trainer
 
 
@@ -640,6 +642,115 @@ class GradAccumulationTest(BaseAcceleratorDeviceTest):
           tpu_graph_trainer.TpuGraphTrainer(config)
       else:
         tpu_graph_trainer.TpuGraphTrainer(config)
+
+
+def _fallback_trainer(
+    model: nn.Module, batch_size: int, device, *, first_steps: int
+):
+  """A bare TpuGraphTrainer with toy capped and dropless traced steps.
+
+  The capped step reports one dropped route when the microbatch's first label
+  is at least 64. The dropless step returns twice the loss, so its gradients
+  are twice the capped step's and show which step produced them.
+  """
+
+  def grads_of(loss):
+    params = [p for _, p in model.named_parameters(remove_duplicate=False)]
+    return list(torch.autograd.grad(loss, params))
+
+  def capped(inputs, labels, global_valid_tokens, extra_kwargs):
+    del extra_kwargs
+    loss = _loss(model, inputs, labels, global_valid_tokens)
+    dropped = (labels.reshape(-1)[0] >= 64).to(torch.int32)
+    drop_stats_L2 = torch.stack([dropped, torch.full_like(dropped, 8)])[None]
+    # The (outputs, stats) pair that _with_ep_drop_stat_outputs returns.
+    return FwdBwdOutputs(loss, grads_of(loss), [], {}), drop_stats_L2
+
+  def dropless(inputs, labels, global_valid_tokens, extra_kwargs):
+    del extra_kwargs
+    loss = 2 * _loss(model, inputs, labels, global_valid_tokens)
+    return FwdBwdOutputs(loss, grads_of(loss), [], {})
+
+  inputs = torch.randint(0, 128, (batch_size, 16), device=device)
+  labels = torch.randint(0, 128, (batch_size, 16), device=device)
+  tokens = torch.tensor(1.0, device=device)
+  trainer = _traced_trainer(model, batch_size, device)
+  trainer._traced_step = make_fx_tracer.minimal_fx_tracer(capped, module=model)(
+      inputs, labels, tokens, {}
+  )
+  trainer._ep_fallback_traced_step = make_fx_tracer.minimal_fx_tracer(
+      dropless, module=model
+  )(inputs, labels, tokens, {})
+  trainer._ep_drop_stats_enabled = True
+  trainer._ep_fallback = tpu_graph_trainer._EpDroplessFallback(
+      num_token_chunks=None, dropless_first_steps=first_steps
+  )
+  trainer.parallel_dims = SimpleNamespace(
+      ep_enabled=True, get_optional_mesh=lambda name: None
+  )
+  return trainer
+
+
+class EpDroplessFallbackStepTest(BaseAcceleratorDeviceTest):
+  """A microbatch whose capped pass dropped a route takes the dropless grads."""
+
+  def setUp(self):
+    super().setUp()
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    self.addCleanup(torch.set_float32_matmul_precision, previous)
+
+  @parameterized.named_parameters(
+      # Each microbatch's first label (>= 64 drops a route), the warm-up
+      # steps, and which microbatches must re-run dropless.
+      ("no_overflow", (0,), 0, (False,)),
+      ("overflow", (100,), 0, (True,)),
+      ("warmup", (0,), 1, (True,)),
+      ("ga2_second_overflows", (0, 100), 0, (False, True)),
+  )
+  def test_reruns_take_the_dropless_grads(
+      self, first_labels, first_steps, want_reruns
+  ) -> None:
+    """Re-run microbatches add only the dropless step's grads, others the capped."""
+    device = self.accelerator_device
+    model = DummyModule(dim=32, vocab_size=128).to(device)
+    num_microbatches = len(first_labels)
+    trainer = _fallback_trainer(
+        model, 4 // num_microbatches, device, first_steps=first_steps
+    )
+    inputs = torch.randint(0, 128, (4, 16), device=device)
+    labels = torch.randint(0, 64, (4, 16), device=device)
+    tokens = torch.tensor(float(labels.numel()), device=device)
+    microbatches = list(
+        zip(inputs.chunk(num_microbatches), labels.chunk(num_microbatches))
+    )
+    for (_, y), first_label in zip(microbatches, first_labels):
+      y[0, 0] = first_label
+    params = tuple(p for _, p in model.named_parameters(remove_duplicate=False))
+
+    model.zero_grad(set_to_none=True)
+    losses = [
+        trainer._make_fx_forward_backward_step(model, x, y, tokens, params, {})
+        for x, y in microbatches
+    ]
+
+    ref = copy.deepcopy(model)
+    ref.zero_grad(set_to_none=True)
+    for (x, y), loss, rerun in zip(microbatches, losses, want_reruns):
+      want_loss = (2 if rerun else 1) * _loss(ref, x, y, tokens)
+      want_loss.backward()
+      torch.testing.assert_close(loss, want_loss.detach(), rtol=1e-5, atol=1e-6)
+    for (name, got), want in zip(
+        model.named_parameters(), ref.parameters(), strict=True
+    ):
+      torch.testing.assert_close(
+          got.grad, want.grad, rtol=1e-5, atol=1e-6, msg=lambda m: f"{name}: {m}"
+      )
+    state = trainer._ep_fallback
+    self.assertEqual(state.step_reruns, sum(want_reruns))
+    self.assertEqual(
+        state.step_overflows, sum(label >= 64 for label in first_labels)
+    )
 
 
 if __name__ == "__main__":

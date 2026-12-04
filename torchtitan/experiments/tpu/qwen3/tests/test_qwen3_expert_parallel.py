@@ -397,6 +397,29 @@ class Qwen3EpRecipesTest(parameterized.TestCase):
       self.assertEqual(moe.router.aux_loss.type, "batch_wise")
     apply_tpu_graph_trainer_model_transforms(config)
 
+  def test_enable_alone_runs_ep_with_the_dispatchers_transport(self):
+    """`enable_expert_parallel` without `tune_expert_parallel` is valid EP."""
+    config = config_registry.qwen3_moe_30b_fsdp_only_full_ac_benchmark()
+    self.assertTrue(config.compile.fsdp_allreduce_slice_parameter_patterns)
+    expert_parallel.enable_expert_parallel(config, ep_degree=4)
+    self.assertEqual(config.parallelism.expert_parallel_degree, 4)
+    self.assertFalse(config.compile.compile_grad_norm)
+    self.assertEqual(config.compile.fsdp_allreduce_slice_parameter_patterns, ())
+    self.assertFalse(config.compile.graph_split.enabled)  # Left to the recipe.
+    self.assertIsNone(config.tpu_config.ep_token_chunks)
+    config.__post_init__()
+    apply_tpu_graph_trainer_model_transforms(config)
+    model_config = config.model_spec.model
+    model_config.update_from_config(config=config, **_BATCH_KWARGS)
+    for dispatcher in _dispatchers(model_config):
+      self.assertEqual(dispatcher.ep_transport, "auto")
+
+  def test_tune_needs_graph_split(self):
+    config = config_registry.qwen3_moe_30b_fsdp_only_full_ac_benchmark()
+    expert_parallel.enable_expert_parallel(config, ep_degree=4)
+    with self.assertRaisesRegex(ValueError, "graph-split"):
+      expert_parallel.tune_expert_parallel(config)
+
   @parameterized.named_parameters(_EP_RECIPES)
   def test_ep_recipe_settings(
       self, recipe, ep_degree, num_token_chunks, num_layers, dp_shard

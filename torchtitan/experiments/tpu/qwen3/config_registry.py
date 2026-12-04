@@ -1011,98 +1011,13 @@ def qwen3_moe_30b_fsdp_only_maxtext_benchmark() -> TpuGraphTrainer.Config:
   return cfg
 
 
-def _use_expert_parallel(
-    cfg: TpuGraphTrainer.Config,
-    *,
-    ep_degree: int,
-    num_token_chunks: int | None = None,
-) -> None:
-  """Turns on TPU expert parallelism (EP) in a graph-split Qwen3 MoE recipe.
-
-  The Qwen3 counterpart of the Qwen3.5 recipes' `_use_expert_parallel`.
-  `TpuGraphTrainerQwen3Config.update_from_config` passes
-  `parallelism.expert_parallel_degree` and the `tpu_config.ep_*` fields set
-  here to `use_expert_parallel`:
-
-  - `ep_transport="auto"`: Ring-of-Experts while `ep_degree <= top_k` (8 on
-    Qwen3-30B-A3B and 235B-A22B, whose hidden sizes 2048 and 4096 are
-    multiples of 128), the ragged all-to-all above that. Dropless (no capacity
-    factor), with the real router.
-  - Routing weights applied before the down projection
-    (`ep_scale_before_down_proj`), as the FSDP-only Qwen3 MoE recipes already
-    do at EP = 1; the TPU transports carry each row's weight to its expert.
-    Needs the Pallas grouped matmuls, which those recipes use.
-  - `num_token_chunks` sequence chunks per MoE layer, which divide each
-    chunk's dropless `[ep_degree * T / C * top_k, D]` expert buffer by C and
-    let one chunk's token exchange overlap another chunk's expert matmuls.
-
-  It also changes the rest of the recipe:
-
-  - The gradient norm is eager: the compiled one needs a single mesh, and the
-    experts live on the `(efsdp, ep)` mesh. `DEFER_AND_FUSE` fuses the eager
-    norm across parameters.
-  - FSDP all-reduce-plus-slice is turned off: it supports only EP = 1.
-  - One layer per forward and backward executable, with
-    `backward_partition_mode="by_layer"`, as the Qwen3.5 EP recipes default
-    to. `fsdp_pipeline` also works with EP (it moves only collectives on the
-    FSDP groups; the EP token exchange stays with its layer) but is not
-    measured on the Qwen3 EP recipes yet.
-  - The topology-aware device mesh stays on (inherited from the base Qwen3 MoE
-    recipes), so the `efsdp` and `ep` axes pass spmd_types' orthogonality
-    check when the mesh reorders the devices.
-  - SparseCore offload for the EP and expert-FSDP collectives, with gathers
-    and copies kept on the TensorCore (the `tpu_flags` bundles below), as on
-    Qwen3.5: the EP collectives are the same.
-
-  Scan is refused with EP, so the recipe must use the graph splitter.
-  `--parallelism.expert_parallel_degree` on the command line changes the EP
-  degree but not the chunk count: pass `--tpu_config.ep_token_chunks` with it.
-
-  Args:
-    cfg: The recipe to update in place. It must have graph split enabled.
-    ep_degree: The expert-parallel degree. It must divide the 128 routed
-      experts and the number of FSDP ranks.
-    num_token_chunks: Sequence chunks per MoE layer, or `None` for
-      `default_num_token_chunks(ep_degree)` (`ep_degree` clamped to 4..16).
-
-  Raises:
-    ValueError: If the recipe does not use the graph splitter.
-  """
-  graph_split = cfg.compile.graph_split
-  if not graph_split.enabled:
-    raise ValueError("_use_expert_parallel needs a graph-split recipe")
-  cfg.parallelism.expert_parallel_degree = ep_degree
-  cfg.compile.compile_grad_norm = False
-  cfg.compile.fsdp_allreduce_slice_parameter_patterns = ()
-  cfg.compile.fsdp_allreduce_slice_max_input_bytes = 0
-  if not cfg.tpu_config.eager_mode:
-    cfg.tpu_config.eager_mode = "DEFER_AND_FUSE"
-  cfg.tpu_config.ep_transport = "auto"
-  cfg.tpu_config.ep_scale_before_down_proj = True
-  cfg.tpu_config.ep_token_chunks = (
-      expert_parallel.default_num_token_chunks(ep_degree)
-      if num_token_chunks is None
-      else num_token_chunks
-  )
-  graph_split.forward_layers_per_executable = 1
-  graph_split.backward_layers_per_executable = 1
-  graph_split.backward_partition_mode = "by_layer"
-  graph_split.pipeline_kinds = None
-  cfg.libtpu_init_flags = tpu_flags.merge_flags(
-      cfg.libtpu_init_flags,
-      tpu_flags.SPARSECORE_COLLECTIVE_OFFLOAD,
-      tpu_flags.SPARSECORE_REDUCE_SCATTER_V2,
-      tpu_flags.LAYER_SCHEDULER_FOR_DEPENDENT_COLLECTIVES,
-      tpu_flags.EP_GATHER_COPY_ON_TENSORCORE,
-  )
-
-
 def qwen3_moe_30b_ep_benchmark() -> TpuGraphTrainer.Config:
   """Qwen3-30B-A3B benchmark with expert parallelism (EP = 4), no scan.
 
   `qwen3_moe_30b_fsdp_only_full_ac_benchmark` moved onto the graph splitter
   (ZeRO-3, one layer per forward and backward executable, `by_layer`), as the
-  Qwen3.5-35B EP recipe runs, with `_use_expert_parallel` at EP = 4:
+  Qwen3.5-35B EP recipe runs, with EP = 4 (`enable_expert_parallel`,
+  `tune_expert_parallel`):
   Ring-of-Experts (EP <= top_k = 8) in 4 token chunks per MoE layer, dropless,
   real router. Runs on tpu7x-2x2x2 (8 chips, 16 ranks: 4-way expert FSDP x
   4-way EP) and larger slices; one microbatch of 6 sequences of 2048 per rank
@@ -1131,7 +1046,8 @@ def qwen3_moe_30b_ep_benchmark() -> TpuGraphTrainer.Config:
       tpu_flags.SPARSECORE_ASYNC_ALL_GATHER,
       tpu_flags.DUAL_SPARSECORE_REDUCE_SCATTER,
   )
-  _use_expert_parallel(cfg, ep_degree=4)
+  expert_parallel.enable_expert_parallel(cfg, ep_degree=4)
+  expert_parallel.tune_expert_parallel(cfg)
   return cfg
 
 
@@ -1370,7 +1286,7 @@ def qwen3_moe_235b_split_ep() -> TpuGraphTrainer.Config:
 
   `qwen3_moe_235b_fsdp_activation_offload_4x4x4` (tpu7x-4x4x4, 128 ranks:
   16-way expert FSDP x 8-way EP; FP32 reductions, activation offload, local
-  batch 16 of 4096) with `_use_expert_parallel` at EP = 8: Ring-of-Experts
+  batch 16 of 4096) with EP = 8 (`tune_expert_parallel`): Ring-of-Experts
   (EP <= top_k = 8) in 8 token chunks per MoE layer, dropless, real router.
   `by_layer` replaces that recipe's `fsdp_pipeline` (with
   `pipeline_kinds=("rs",)`, measured faster without EP); measure
@@ -1380,7 +1296,8 @@ def qwen3_moe_235b_split_ep() -> TpuGraphTrainer.Config:
   switches to the ragged all-to-all (EP > top_k).
   """
   cfg = qwen3_moe_235b_fsdp_activation_offload_4x4x4()
-  _use_expert_parallel(cfg, ep_degree=8)
+  expert_parallel.enable_expert_parallel(cfg, ep_degree=8)
+  expert_parallel.tune_expert_parallel(cfg)
   return cfg
 
 

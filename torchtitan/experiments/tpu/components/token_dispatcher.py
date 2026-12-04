@@ -2007,6 +2007,66 @@ class TpuRoutedExperts(RoutedExperts):
         )
     return num_chunks
 
+  def ep_dispatch_stage(
+      self,
+      x_TD: torch.Tensor,
+      topk_scores_TK: torch.Tensor,
+      topk_expert_ids_TK: torch.Tensor,
+      num_local_tokens_per_expert_E: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor, Any]:
+    """Runs only the EP dispatch stage (RoE/A2A all-gather + token sort)."""
+    return self.token_dispatcher.dispatch(
+        x_TD,
+        topk_scores_TK,
+        topk_expert_ids_TK,
+        num_local_tokens_per_expert_E,
+    )
+
+  def ep_experts_stage(
+      self,
+      routed_input_RD: torch.Tensor,
+      num_tokens_per_expert_e: torch.Tensor,
+      metadata: Any,
+      *,
+      pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
+  ) -> torch.Tensor:
+    """Runs only the EP grouped-experts stage on already-dispatched tokens."""
+    expert_kwargs = {}
+    if pre_unsharded_weights is not None:
+      expert_kwargs["pre_unsharded_weights"] = pre_unsharded_weights
+    if self.scale_before_down_proj:
+      if not isinstance(metadata, TpuEpDispatchMetadata):
+        raise ValueError(
+            "EP scale_before_down_proj requires TPU EP dispatch metadata, got"
+            f" {type(metadata).__name__}"
+        )
+      if metadata.row_scale_R is None:
+        raise ValueError(
+            "scale_before_down_proj expected EP dispatch metadata with"
+            " row_scale_R populated"
+        )
+      expert_kwargs["row_scale_R"] = metadata.row_scale_R
+    with maybe_set_sparse_mesh():
+      return self.inner_experts(
+          routed_input_RD, num_tokens_per_expert_e, **expert_kwargs
+      )
+
+  def ep_combine_stage(
+      self,
+      routed_output_RD: torch.Tensor,
+      metadata: Any,
+      x_TD: torch.Tensor,
+  ) -> torch.Tensor:
+    """Runs only the EP combine stage (unpermute + RoE/A2A reduce-scatter)."""
+    combine_metadata = (
+        replace(metadata, row_scale_applied=True)
+        if self.scale_before_down_proj
+        else metadata
+    )
+    return self.token_dispatcher.combine(
+        routed_output_RD, combine_metadata, x_TD
+    )
+
   def _ep_dispatch_experts_combine(
       self,
       x_TD: torch.Tensor,

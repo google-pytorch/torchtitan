@@ -45,6 +45,7 @@ which is always before FSDP shards anything.
 
 import contextlib
 import functools
+import os
 from collections.abc import Iterator
 from typing import Any
 
@@ -55,6 +56,9 @@ from torch.distributed.tensor import DTensor, Shard
 from torch.func import functional_call
 
 from torchtitan.config import derive
+from torchtitan.experiments.tpu.components.attention import (
+    get_unflatten_seq_len,
+)
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     gather_like,
     gather_slice,
@@ -813,7 +817,299 @@ class LayerStack:
             by_position.setdefault(position, []).append((name, key))
         save_outputs = use_scan and LAYER_OUTPUT in save_regions
 
+        pipeline_mode = int(os.environ.get("TT_SCAN_MOE_PIPELINE", "0"))
+        moe_pipeline = pipeline_mode >= 1
+        moe_subchunks = 2 if pipeline_mode >= 2 else 1
+        pipeline_seq_len = get_unflatten_seq_len() if moe_pipeline else None
+        can_moe_pipeline = (
+            moe_pipeline
+            and pipeline_seq_len is not None
+            and h.ndim >= 2
+            and h.shape[0] % (2 * pipeline_seq_len) == 0
+            and all(getattr(t, "moe_enabled", False) for t in templates)
+        )
+        if can_moe_pipeline:
+            logger.info(
+                "_run_periodic: 2-Microbatch MoE Pipelining active "
+                "(total_tokens=%d, seq_len=%d, period=%d, subchunks=%d)",
+                h.shape[0],
+                pipeline_seq_len,
+                len(templates),
+                moe_subchunks,
+            )
+
+        def _split_arg(arg, seq_len: int, total_tokens: int):
+            if isinstance(arg, torch.Tensor) and arg.shape[0] == total_tokens:
+                u = arg.unflatten(0, (-1, 2, seq_len))
+                return u[:, 0].flatten(0, 1), u[:, 1].flatten(0, 1)
+            return arg, arg
+
         def body(carry, params):
+            if can_moe_pipeline:
+                seq_len = pipeline_seq_len
+                total_tokens = carry.shape[0]
+                u = carry.unflatten(0, (-1, 2, seq_len))
+                h_a = u[:, 0].flatten(0, 1)
+                h_b = u[:, 1].flatten(0, 1)
+                args_a, args_b = [], []
+                for a in args:
+                    aa, ab = _split_arg(a, seq_len, total_tokens)
+                    args_a.append(aa)
+                    args_b.append(ab)
+                pending_b = None
+                for position, template in enumerate(templates):
+                    layer_params = {
+                        name: (
+                            params[key].view(layer_shapes[key])
+                            if key in layer_shapes
+                            else params[key]
+                        )
+                        for name, key in by_position[position]
+                    }
+                    # Stage 1: prev mb1 Combine RS || mb0 Attn + Shared + Router
+                    if pending_b is not None:
+                        (
+                            prev_template,
+                            prev_h_b0,
+                            prev_routed_out_b,
+                            prev_meta_b,
+                            prev_normed_b,
+                            prev_base_b,
+                        ) = pending_b
+                        h_b_tail = (
+                            prev_base_b
+                            + prev_template.moe.routed_experts.ep_combine_stage(
+                                prev_routed_out_b, prev_meta_b, prev_normed_b
+                            )
+                        )
+                        h_b = (
+                            torch.cat([prev_h_b0, h_b_tail], dim=0)
+                            if prev_h_b0 is not None
+                            else h_b_tail
+                        )
+                        pending_b = None
+                    base_a, normed_a, scores_a, ids_a, counts_a = functional_call(
+                        template,
+                        layer_params,
+                        (h_a, *args_a),
+                        {"stage": "attn_route"},
+                    )
+                    if moe_subchunks == 2:
+                        ba0, ba1 = base_a.chunk(2, dim=0)
+                        na0, na1 = normed_a.chunk(2, dim=0)
+                        sa0, sa1 = scores_a.chunk(2, dim=0)
+                        ia0, ia1 = ids_a.chunk(2, dim=0)
+                        # Stage 2: dispatch(a0) || attn_route(h_b)
+                        disp_a0 = functional_call(
+                            template,
+                            layer_params,
+                            (na0, *args_a),
+                            {
+                                "stage": "moe_dispatch",
+                                "stage_payload": (na0, sa0, ia0, counts_a),
+                            },
+                        )
+                        base_b, normed_b, scores_b, ids_b, counts_b = functional_call(
+                            template,
+                            layer_params,
+                            (h_b, *args_b),
+                            {"stage": "attn_route"},
+                        )
+                        bb0, bb1 = base_b.chunk(2, dim=0)
+                        nb0, nb1 = normed_b.chunk(2, dim=0)
+                        sb0, sb1 = scores_b.chunk(2, dim=0)
+                        ib0, ib1 = ids_b.chunk(2, dim=0)
+                        # Stage 3a: dispatch(a1) || gmm(a0)
+                        disp_a1 = functional_call(
+                            template,
+                            layer_params,
+                            (na1, *args_a),
+                            {
+                                "stage": "moe_dispatch",
+                                "stage_payload": (na1, sa1, ia1, counts_a),
+                            },
+                        )
+                        out_a0 = functional_call(
+                            template,
+                            layer_params,
+                            (na0, *args_a),
+                            {"stage": "moe_gmm", "stage_payload": disp_a0},
+                        )
+                        # Stage 3b: combine(a0) || dispatch(b0) || gmm(a1)
+                        h_a0 = functional_call(
+                            template,
+                            layer_params,
+                            (na0, *args_a),
+                            {
+                                "stage": "moe_combine",
+                                "stage_payload": (out_a0, disp_a0[2], na0, ba0),
+                            },
+                        )
+                        disp_b0 = functional_call(
+                            template,
+                            layer_params,
+                            (nb0, *args_b),
+                            {
+                                "stage": "moe_dispatch",
+                                "stage_payload": (nb0, sb0, ib0, counts_b),
+                            },
+                        )
+                        out_a1 = functional_call(
+                            template,
+                            layer_params,
+                            (na1, *args_a),
+                            {"stage": "moe_gmm", "stage_payload": disp_a1},
+                        )
+                        # Stage 4a: combine(a1) || dispatch(b1) || gmm(b0)
+                        h_a1 = functional_call(
+                            template,
+                            layer_params,
+                            (na1, *args_a),
+                            {
+                                "stage": "moe_combine",
+                                "stage_payload": (out_a1, disp_a1[2], na1, ba1),
+                            },
+                        )
+                        h_a = torch.cat([h_a0, h_a1], dim=0)
+                        disp_b1 = functional_call(
+                            template,
+                            layer_params,
+                            (nb1, *args_b),
+                            {
+                                "stage": "moe_dispatch",
+                                "stage_payload": (nb1, sb1, ib1, counts_b),
+                            },
+                        )
+                        out_b0 = functional_call(
+                            template,
+                            layer_params,
+                            (nb0, *args_b),
+                            {"stage": "moe_gmm", "stage_payload": disp_b0},
+                        )
+                        # Stage 4b: combine(b0) || gmm(b1); carry b1 to next layer
+                        h_b0 = functional_call(
+                            template,
+                            layer_params,
+                            (nb0, *args_b),
+                            {
+                                "stage": "moe_combine",
+                                "stage_payload": (out_b0, disp_b0[2], nb0, bb0),
+                            },
+                        )
+                        out_b1 = functional_call(
+                            template,
+                            layer_params,
+                            (nb1, *args_b),
+                            {"stage": "moe_gmm", "stage_payload": disp_b1},
+                        )
+                        pending_b = (
+                            template,
+                            h_b0,
+                            out_b1,
+                            disp_b1[2],
+                            nb1,
+                            bb1,
+                        )
+                        continue
+                    # Stage 2: mb0 Dispatch AG || mb1 Attn + Shared + Router
+                    disp_a = functional_call(
+                        template,
+                        layer_params,
+                        (normed_a, *args_a),
+                        {
+                            "stage": "moe_dispatch",
+                            "stage_payload": (
+                                normed_a,
+                                scores_a,
+                                ids_a,
+                                counts_a,
+                            ),
+                        },
+                    )
+                    base_b, normed_b, scores_b, ids_b, counts_b = functional_call(
+                        template,
+                        layer_params,
+                        (h_b, *args_b),
+                        {"stage": "attn_route"},
+                    )
+                    # Stage 3: mb1 Dispatch AG || mb0 MoE GMMs
+                    disp_b = functional_call(
+                        template,
+                        layer_params,
+                        (normed_b, *args_b),
+                        {
+                            "stage": "moe_dispatch",
+                            "stage_payload": (
+                                normed_b,
+                                scores_b,
+                                ids_b,
+                                counts_b,
+                            ),
+                        },
+                    )
+                    routed_out_a = functional_call(
+                        template,
+                        layer_params,
+                        (normed_a, *args_a),
+                        {"stage": "moe_gmm", "stage_payload": disp_a},
+                    )
+                    # Stage 4: mb0 Combine RS || mb1 MoE GMMs
+                    h_a = functional_call(
+                        template,
+                        layer_params,
+                        (normed_a, *args_a),
+                        {
+                            "stage": "moe_combine",
+                            "stage_payload": (
+                                routed_out_a,
+                                disp_a[2],
+                                normed_a,
+                                base_a,
+                            ),
+                        },
+                    )
+                    routed_out_b = functional_call(
+                        template,
+                        layer_params,
+                        (normed_b, *args_b),
+                        {"stage": "moe_gmm", "stage_payload": disp_b},
+                    )
+                    pending_b = (
+                        template,
+                        None,
+                        routed_out_b,
+                        disp_b[2],
+                        normed_b,
+                        base_b,
+                    )
+                if pending_b is not None:
+                    (
+                        prev_template,
+                        prev_h_b0,
+                        prev_routed_out_b,
+                        prev_meta_b,
+                        prev_normed_b,
+                        prev_base_b,
+                    ) = pending_b
+                    h_b_tail = (
+                        prev_base_b
+                        + prev_template.moe.routed_experts.ep_combine_stage(
+                            prev_routed_out_b, prev_meta_b, prev_normed_b
+                        )
+                    )
+                    h_b = (
+                        torch.cat([prev_h_b0, h_b_tail], dim=0)
+                        if prev_h_b0 is not None
+                        else h_b_tail
+                    )
+                return torch.stack(
+                    [
+                        h_a.unflatten(0, (-1, seq_len)),
+                        h_b.unflatten(0, (-1, seq_len)),
+                    ],
+                    dim=1,
+                ).flatten(0, 2)
+
             for position, template in enumerate(templates):
                 layer_params = {
                     name: (

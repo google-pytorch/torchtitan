@@ -439,14 +439,20 @@ def _ring_of_experts_unavailable_message(reason: str) -> str:
 
 
 class _ScaleRouteWeights(torch.autograd.Function):
-  """Scale expert outputs and fuse the FP32 route-score gradient reduction."""
+  """Scale expert outputs and fuse the FP32 route-score gradient reduction.
+
+  Routes with a zero score (padding under ``token_mask``) produce exact zeros
+  and get zero gradients even if their expert rows are uninitialized (the
+  grouped matmuls skip the padded tail tiles).
+  """
 
   @staticmethod
   def forward(ctx, routed_output_ND, scores_N):
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(routed_output_ND, scores_N)
-    return (
-        routed_output_ND.float() * scores_N.reshape(-1, 1)
+    nz = scores_N.reshape(-1, 1) != 0
+    return torch.where(
+        nz, routed_output_ND.float() * scores_N.reshape(-1, 1), 0.0
     ).to(routed_output_ND.dtype)
 
   @staticmethod
@@ -456,15 +462,19 @@ class _ScaleRouteWeights(torch.autograd.Function):
       return None, None
 
     routed_output_ND, scores_N = ctx.saved_tensors
+    nz = scores_N.reshape(-1, 1) != 0
     grad_routed_output_ND = None
     if ctx.needs_input_grad[0]:
-      grad_routed_output_ND = (
-          grad_output_ND.float() * scores_N.reshape(-1, 1)
+      grad_routed_output_ND = torch.where(
+          nz, grad_output_ND.float() * scores_N.reshape(-1, 1), 0.0
       ).to(routed_output_ND.dtype)
 
     grad_scores_N = None
     if ctx.needs_input_grad[1]:
-      grad_scores_N = route_score_grad(grad_output_ND, routed_output_ND)
+      safe_routed_ND = torch.where(nz, routed_output_ND, 0.0)
+      grad_scores_N = torch.where(
+          scores_N != 0, route_score_grad(grad_output_ND, safe_routed_ND), 0.0
+      )
     return grad_routed_output_ND, grad_scores_N
 
 

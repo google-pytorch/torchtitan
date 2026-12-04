@@ -192,6 +192,12 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # bytes; 0 = one bucket. 512 MiB keeps a Qwen3.5-397B layer's dense grads
   # (256 MiB in bf16) in one bucket and bounds the extra buffer for bigger ones.
   scan_bucket_reduce_scatter_max_bucket_bytes: int = 512 * 1024**2
+  # With scan: in each scan body (fwd + bwd), bundle each layer's small weight
+  # all-gathers whose gathered output is at most this many bytes. 0 disables.
+  scan_bucket_all_gather_max_output_bytes: int = 0
+  # With the above: split a layer's all-gather bucket into buckets of at most
+  # this many gathered bytes; 0 = one bucket.
+  scan_bucket_all_gather_max_bucket_bytes: int = 512 * 1024**2
 
 
 def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
@@ -441,6 +447,19 @@ def apply_tpu_graph_trainer_model_transforms(
   ):
     raise ValueError(
         "compile.scan_bucket_reduce_scatter_max_input_bytes must be 0, or "
+        "positive with --compile.use-scan-layers and compile.enable_passes"
+    )
+  ag_bucket_bytes = compile_config.scan_bucket_all_gather_max_output_bytes
+  if compile_config.scan_bucket_all_gather_max_bucket_bytes < 0:
+    raise ValueError(
+        "compile.scan_bucket_all_gather_max_bucket_bytes must be 0 or positive"
+    )
+  if ag_bucket_bytes < 0 or (
+      ag_bucket_bytes
+      and not (compile_config.use_scan_layers and compile_config.enable_passes)
+  ):
+    raise ValueError(
+        "compile.scan_bucket_all_gather_max_output_bytes must be 0, or "
         "positive with --compile.use-scan-layers and compile.enable_passes"
     )
 

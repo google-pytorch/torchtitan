@@ -820,15 +820,7 @@ def _397b_64k_cp(
   # Tokamax Splash with all 16 query heads per KV head (32 / 2) stacked into
   # one tile: a 128-row Q block becomes a 2,048-row MXU tile. Tokamax supports
   # only the fused backward, which fits at 64K.
-  splash = cfg.splash_attention_kernel
-  splash.sa_use_document_aware_block_skipping = False
-  splash.use_tokamax_splash_attention_kernel = True
-  splash.use_batch_loop_fwd = True
-  splash.sa_num_stacked_q_heads = 16
-  splash.sa_use_fused_bwd_kernel = True
-  splash.sa_block_q = 128
-  for name in ("kv", "kv_compute", "q_dkv", "kv_dkv", "kv_dkv_compute"):
-    setattr(splash, f"sa_block_{name}", 1024)
+  _configure_397b_tokamax_splash(cfg, document_aware_block_skipping=False)
   cfg.parallelism.expert_parallel_degree = 4
   # Dropless (ep_capacity_factor None): the worst-case expert buffer fits
   # 4,096-token chunks at 64K.
@@ -858,6 +850,66 @@ def qwen35_moe_397b_64k_ulysses_cp2() -> TpuGraphTrainer.Config:
 def qwen35_moe_397b_64k_allgather_cp2() -> TpuGraphTrainer.Config:
   """397B-A17B, 64K context, KV all-gather CP 2, EP 4 (see `_397b_64k_cp`)."""
   return _397b_64k_cp("all_gather", 2)
+
+
+def _configure_397b_tokamax_splash(
+    cfg: TpuGraphTrainer.Config,
+    *,
+    document_aware_block_skipping: bool | None = None,
+) -> None:
+  """Configure Tokamax Splash with all 16 query heads per KV head stacked."""
+  splash = cfg.splash_attention_kernel
+  if document_aware_block_skipping is not None:
+    splash.sa_use_document_aware_block_skipping = document_aware_block_skipping
+  splash.use_tokamax_splash_attention_kernel = True
+  splash.use_batch_loop_fwd = True
+  splash.sa_num_stacked_q_heads = 16
+  splash.sa_use_fused_bwd_kernel = True
+  splash.sa_block_q = 128
+  for name in ("kv", "kv_compute", "q_dkv", "kv_dkv", "kv_dkv_compute"):
+    setattr(splash, f"sa_block_{name}", 1024)
+
+
+def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
+  """397B-A17B, 4K context, 8K tokens/rank, EP 16 Ring-of-Experts on 4x4x8.
+
+  Matches the TPU7x-4x4x8 (128 chips, 256 ranks) pure-BF16 benchmark setting:
+  ``max_context_length = 4096``, ``num_tokens_per_microbatch_per_dp_rank =
+  8192`` (2 sequences per rank).
+
+  Dropless: no ``ep_capacity_factor``, so each chunk's Ring-of-Experts buffer
+  has the worst-case ``ep_degree * T * top_k`` rows and no route is dropped.
+  The 8,192 tokens per rank run as eight 1,024-token chunks, which keeps that
+  buffer at 163,840 rows (measured dropless on TPU7x-4x4x8: 10.55% MFU,
+  7.06 s/step, 94.42 GiB HBM; recovering full dropless EP 16 throughput
+  requires bounded-capacity overflow chunking).
+  """
+  cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()
+  cfg.training.max_context_length = 4096
+  cfg.training.num_tokens_per_microbatch_per_dp_rank = 8192
+  _configure_397b_tokamax_splash(cfg)
+  cfg.parallelism.expert_parallel_degree = 16
+  cfg.parallelism.fsdp_reshard_after_forward = "never"
+  cfg.tpu_config.ep_transport = "ring_of_experts"
+  # Dropless (ep_capacity_factor None) with 1,024-token chunks (see above).
+  cfg.tpu_config.ep_token_chunks = 8
+  cfg.tpu_config.ep_capacity_factor = None
+  # 2 * 896 (14 * 128) vs. the 896 default: halves block count in
+  # ragged_gather_reduce_tc while staying under TPU7x's 64 MiB VMEM ceiling
+  # at D=4096 BF16.
+  cfg.tpu_config.ep_roe_reduce_block_size = 1792
+  cfg.compile.save_regions = ("attention.inner_attention", "moe.roe_routing")
+  graph_split = cfg.compile.graph_split
+  graph_split.forward_layers_per_executable = 1
+  graph_split.backward_layers_per_executable = 1
+  graph_split.backward_partition_mode = "fsdp_pipeline"
+  graph_split.pipeline_kinds = ("rs",)
+  graph_split.forward_prefetch_parameter_gathers = True
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags,
+      {"xla_latency_hiding_scheduler_rerun": "2"},
+  )
+  return cfg
 
 
 def qwen35_moe_35b_split_tokamax_benchmark_allgather_cp2() -> (

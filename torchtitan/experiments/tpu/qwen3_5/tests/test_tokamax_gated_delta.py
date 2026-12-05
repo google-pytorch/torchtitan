@@ -887,6 +887,151 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
       # <= 1.0e-4).
       self.assertLess(abs(tok - ref), 2e-3 * ref)
 
+  def test_fused_gdn_config_and_fallback(self):
+    with self.assertRaisesRegex(ValueError, "gdn_chunk_size"):
+      tokamax_gated_delta.TokamaxGatedDeltaKernel.Config(
+          use_fused_gdn=True, gdn_chunk_size=48
+      ).build()
+
+    cfg = tokamax_gated_delta.tokamax_gated_delta_kernel(
+        gated_delta.TpuGatedDeltaKernel.Config(),
+        use_fused_gdn=True,
+        gdn_chunk_size=128,
+    )
+    self.assertTrue(cfg.use_fused_gdn)
+    self.assertEqual(cfg.gdn_chunk_size, 128)
+    cfg64 = tokamax_gated_delta.tokamax_fused_gdn_kernel(
+        gated_delta.TpuGatedDeltaKernel.Config()
+    )
+    self.assertTrue(cfg64.use_fused_gdn)
+    self.assertEqual(cfg64.gdn_chunk_size, 64)
+
+    cfg128 = tokamax_gated_delta.tokamax_fused_gdn_kernel_128(
+        gated_delta.TpuGatedDeltaKernel.Config()
+    )
+    self.assertTrue(cfg128.use_fused_gdn)
+    self.assertEqual(cfg128.gdn_chunk_size, 128)
+
+    with (
+        mock.patch.object(
+            tokamax_gated_delta, "supports_current_tpu", return_value=True
+        ),
+        mock.patch.object(
+            tokamax_gated_delta, "has_tokamax_gdn", return_value=False
+        ),
+        self.assertRaisesRegex(ImportError, "gated_delta_net"),
+    ):
+      cfg64.build()
+
+    with mock.patch.object(
+        tokamax_gated_delta, "supports_current_tpu", return_value=False
+    ):
+      kernel = cfg.build()
+    # On CPU (the device check), conv_and_recurrence returns None so
+    # TpuInnerGatedDeltaNet runs the standard reference path.
+    q = torch.randn(1, 16, 8)
+    k = torch.randn(1, 16, 8)
+    v = torch.randn(1, 16, 16)
+    a = torch.randn(1, 16, 2)
+    b = torch.randn(1, 16, 2)
+    wq = torch.randn(8, 1, 4)
+    wk = torch.randn(8, 1, 4)
+    wv = torch.randn(16, 1, 4)
+    a_log = torch.zeros(2)
+    dt_bias = torch.zeros(2)
+    self.assertIsNone(
+        kernel.conv_and_recurrence(
+            q, k, v, a, b, wq, wk, wv, a_log, dt_bias,
+            key_head_dim=8, value_head_dim=8,
+        )
+    )
+
+  @parameterized.named_parameters(
+      ("unsegmented_c64", False, 64),
+      ("unsegmented_c128", False, 128),
+      ("packed_c64", True, 64),
+  )
+  def test_fused_gdn_matches_xla_tpu(self, packed: bool, chunk_size: int):
+    """Forward/backward parity of tokamax_conv_gated_delta vs unclamped XLA."""
+    if self.accelerator_device_type != device_type.AcceleratorDeviceType.TPU:
+      self.skipTest("Requires TPU.")
+    if not tokamax_gated_delta.supports_current_tpu():
+      self.skipTest("Requires TPU v6 or newer.")
+    if not tokamax_gated_delta.has_tokamax_gdn():
+      self.skipTest("Requires Tokamax with tokamax.ops.gated_delta_net.")
+    dev = self.accelerator_device
+    torch.manual_seed(0)
+    bs, seq_len, h_qk, h_v, d_k, d_v, w = 2, 256, 2, 4, 128, 128, 4
+    q_in = torch.randn(bs, seq_len, h_qk * d_k, device=dev, dtype=torch.float32)
+    k_in = torch.randn(bs, seq_len, h_qk * d_k, device=dev, dtype=torch.float32)
+    v_in = torch.randn(bs, seq_len, h_v * d_v, device=dev, dtype=torch.float32)
+    a_in = torch.randn(bs, seq_len, h_v, device=dev, dtype=torch.float32)
+    b_in = torch.randn(bs, seq_len, h_v, device=dev, dtype=torch.float32)
+    wq_in = torch.randn(h_qk * d_k, 1, w, device=dev, dtype=torch.float32) * 0.2
+    wk_in = torch.randn(h_qk * d_k, 1, w, device=dev, dtype=torch.float32) * 0.2
+    wv_in = torch.randn(h_v * d_v, 1, w, device=dev, dtype=torch.float32) * 0.2
+    # Nonzero A_log / dt_bias, with one steep head whose per-token log decay
+    # drops below the legacy KDA's -5 clamp, so the unclamped gates and their
+    # A_log / dt_bias gradients are exercised.
+    a_log_in = torch.tensor(
+        [-0.5, 0.0, 0.5, 2.0], device=dev, dtype=torch.float32
+    )
+    dt_bias_in = torch.tensor(
+        [0.3, -0.2, 0.1, 1.0], device=dev, dtype=torch.float32
+    )
+    positions = None
+    if packed:
+      pos_row = torch.cat([torch.arange(100), torch.arange(seq_len - 100)])
+      positions = pos_row.repeat(bs).to(dev)
+    grad_out = torch.randn(bs * seq_len, h_v, d_v, device=dev)
+
+    def run(use_fused: bool):
+      tensors = [
+          t.detach().clone().requires_grad_(True)
+          for t in (
+              q_in, k_in, v_in, a_in, b_in,
+              wq_in, wk_in, wv_in, a_log_in, dt_bias_in,
+          )
+      ]
+      q, k, v, a, b, wq, wk, wv, a_log, dt_bias = tensors
+      kernel_cfg = (
+          tokamax_gated_delta.TokamaxGatedDeltaKernel.Config(
+              use_fused_gdn=True, gdn_chunk_size=chunk_size
+          )
+          if use_fused
+          else gated_delta.TpuGatedDeltaKernel.Config()
+      )
+      inner = gated_delta.TpuInnerGatedDeltaNet.Config(
+          kernel=kernel_cfg
+      ).build()
+      with set_unflatten_seq_len(seq_len):
+        out = inner(
+            q.reshape(bs * seq_len, -1),
+            k.reshape(bs * seq_len, -1),
+            v.reshape(bs * seq_len, -1),
+            a.reshape(bs * seq_len, -1),
+            b.reshape(bs * seq_len, -1),
+            wq,
+            wk,
+            wv,
+            a_log,
+            dt_bias,
+            None,
+            key_head_dim=d_k,
+            value_head_dim=d_v,
+            positions=positions,
+        )
+      out.backward(grad_out)
+      return out.detach(), [t.grad.detach() for t in tensors]
+
+    ref_out, ref_grads = run(False)
+    got_out, got_grads = run(True)
+    self.assertLess(_relative_l2_error(got_out, ref_out), 2e-2)
+    names = ("q", "k", "v", "a", "b", "wq", "wk", "wv", "a_log", "dt_bias")
+    for name, got_g, ref_g in zip(names, got_grads, ref_grads):
+      self.assertTrue(torch.isfinite(got_g).all().item(), msg=name)
+      self.assertLess(_relative_l2_error(got_g, ref_g), 5e-2, msg=name)
+
 
 if __name__ == "__main__":
   absltest.main()

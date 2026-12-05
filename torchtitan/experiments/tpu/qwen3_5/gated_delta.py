@@ -529,21 +529,20 @@ class TpuInnerGatedDeltaNet(InnerGatedDeltaNet):
     """
     del cu_seqlens  # Rows come from set_unflatten_seq_len instead.
     num_tokens = query_TC.shape[0]
-    g_TH = -torch.exp(A_log_H.float()) * F.softplus(a_TH.float() + dt_bias_H)
-    beta_TH = torch.sigmoid(b_TH)
-    # TT-UNFLATTEN-SHIM: unflatten [T, ...] to [B, S, ...] once for conv + recurrence.
-    query_BSC, key_BSC, value_BSC, g_BSH, beta_BSH = (
-        unflatten_shim.unflatten_tensor(x, expected_flat_ndim=2)
-        for x in (query_TC, key_TC, value_TC, g_TH, beta_TH)
-    )
-    if query_BSC.ndim == 2:
-      # Without set_unflatten_seq_len, the [T] token stream is one row.
-      query_BSC, key_BSC, value_BSC, g_BSH, beta_BSH = (
-          x.unsqueeze(0)
-          for x in (query_BSC, key_BSC, value_BSC, g_BSH, beta_BSH)
+
+    def unflatten_rows(*xs: torch.Tensor) -> tuple[torch.Tensor, ...]:
+      # TT-UNFLATTEN-SHIM: unflatten [T, ...] to [B, S, ...] rows.
+      ys = tuple(
+          unflatten_shim.unflatten_tensor(x, expected_flat_ndim=2) for x in xs
       )
-    segment_ids_BS = None
-    if positions is not None:
+      if ys[0].ndim == 2:
+        # Without set_unflatten_seq_len, the [T] token stream is one row.
+        ys = tuple(y.unsqueeze(0) for y in ys)
+      return ys
+
+    def raw_segment_ids(rows_BS: torch.Size) -> torch.Tensor | None:
+      if positions is None:
+        return None
       if positions.numel() != num_tokens:
         raise ValueError(
             "TpuInnerGatedDeltaNet needs one position per token, got"
@@ -551,11 +550,47 @@ class TpuInnerGatedDeltaNet(InnerGatedDeltaNet):
             f" {num_tokens} tokens."
         )
       # Document index of each token: documents start at positions == 0.
-      segment_ids_BS = self.kernel.document_ids(
-          segment_ids_from_positions(positions.reshape(-1)).reshape(
-              query_BSC.shape[:2]
-          )
+      return segment_ids_from_positions(positions.reshape(-1)).reshape(rows_BS)
+
+    if getattr(self.kernel, "use_fused_gdn", False):
+      # Fused conv1d + recurrence (Tokamax's gated_delta_net) on the raw
+      # gate inputs; None means these inputs are unsupported.
+      query_BSC, key_BSC, value_BSC, a_BSH, b_BSH = unflatten_rows(
+          query_TC, key_TC, value_TC, a_TH, b_TH
       )
+      fused_out_BSHV = self.kernel.conv_and_recurrence(
+          query_BSC,
+          key_BSC,
+          value_BSC,
+          a_BSH,
+          b_BSH,
+          conv_q_weight_C1W,
+          conv_k_weight_C1W,
+          conv_v_weight_C1W,
+          A_log_H,
+          dt_bias_H,
+          raw_segment_ids(query_BSC.shape[:2]),
+          key_head_dim=key_head_dim,
+          value_head_dim=value_head_dim,
+      )
+      if fused_out_BSHV is not None:
+        # TT-UNFLATTEN-SHIM: fold [B, S, ...] back to [T, ...].
+        return fused_out_BSHV.reshape(num_tokens, *fused_out_BSHV.shape[2:])
+
+    # Gates run on the flat [T, H] tensors before unflattening: under CP the
+    # unflattened views are not contiguous, and the unflatten shim's backward
+    # `view` needs contiguous gradients.
+    g_TH = -torch.exp(A_log_H.float()) * F.softplus(a_TH.float() + dt_bias_H)
+    beta_TH = torch.sigmoid(b_TH)
+    query_BSC, key_BSC, value_BSC, g_BSH, beta_BSH = unflatten_rows(
+        query_TC, key_TC, value_TC, g_TH, beta_TH
+    )
+    raw_segment_ids_BS = raw_segment_ids(query_BSC.shape[:2])
+    segment_ids_BS = (
+        None
+        if raw_segment_ids_BS is None
+        else self.kernel.document_ids(raw_segment_ids_BS)
+    )
 
     def causal_conv(
         x_BSC: torch.Tensor,

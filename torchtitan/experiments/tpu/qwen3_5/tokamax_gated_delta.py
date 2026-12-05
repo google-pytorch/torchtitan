@@ -59,14 +59,22 @@ from torchtitan.experiments.tpu.qwen3_5.gated_delta import per_row_segment_ids
 from torchtitan.experiments.tpu.qwen3_5.gated_delta import TpuGatedDeltaKernel
 from torchtitan.tools.logging import logger
 
-# The minimum Tokamax release with the Kimi Delta Attention op (pinned in
-# `torchtitan/experiments/tpu/requirements.txt`).
+# The minimum Tokamax release with the Kimi Delta Attention op;
+# `torchtitan/experiments/tpu/requirements.txt` pins a newer (nightly) release
+# for `tokamax.ops.gated_delta_net` (`use_fused_gdn=True`).
 MIN_TOKAMAX_VERSION = "0.0.17"
 _KDA_REQUIREMENT = (
     f"TokamaxGatedDeltaKernel needs tokamax>={MIN_TOKAMAX_VERSION} (the Kimi"
     " Delta Attention op with the Mosaic TPU backend): pip install -r"
     " torchtitan/experiments/tpu/requirements.txt"
 )
+_GDN_REQUIREMENT = (
+    "TokamaxGatedDeltaKernel(use_fused_gdn=True) needs a Tokamax build with"
+    " tokamax.ops.gated_delta_net and the Mosaic TPU backend: pip install -r"
+    " torchtitan/experiments/tpu/requirements.txt"
+)
+_GDN_VALID_CHUNK_SIZES = (16, 32, 64, 128, 256, 512)
+_MAX_CONV_KERNEL_SIZE = 8
 
 # Lower bound on the per-token log decay required by the per-channel Mosaic KDA
 # backward kernel: it re-centers each 16-token sub-block on the sub-block's
@@ -95,6 +103,33 @@ _KERNEL_CHUNK = 64
 _MAX_KERNEL_HEAD_DIM = 256
 _MIN_TPU_GENERATION = 6
 _KERNEL_DTYPES = (torch.bfloat16, torch.float32)
+
+
+@functools.lru_cache(maxsize=1)
+def _import_gdn() -> tuple[Any, Exception | None]:
+  """Imports Tokamax's natural-layout GDN op: ``(gated_delta_net, error)``."""
+  try:
+    # pylint: disable=g-import-not-at-top
+    from tokamax import ops as tokamax_ops
+    from tokamax._src.ops.kda import pallas_mosaic_tpu  # pylint: disable=unused-import
+    # pylint: enable=g-import-not-at-top
+
+    return tokamax_ops.gated_delta_net, None
+  except (ImportError, AttributeError, SyntaxError) as e:
+    return None, e
+
+
+def has_tokamax_gdn() -> bool:
+  """Whether Tokamax with Mosaic TPU ``gated_delta_net`` is installed."""
+  return _import_gdn()[0] is not None
+
+
+def _require_tokamax_gdn():
+  """Returns Tokamax's ``gated_delta_net``, or raises ImportError."""
+  gated_delta_net, error = _import_gdn()
+  if gated_delta_net is None:
+    raise ImportError(_GDN_REQUIREMENT) from error
+  return gated_delta_net
 
 
 @functools.lru_cache(maxsize=1)
@@ -529,7 +564,433 @@ def tokamax_gated_delta(
   )[0]
 
 
+def _tokamax_gdn_jax(
+    qkv: jax.Array,
+    a: jax.Array,
+    b: jax.Array,
+    conv_weight: jax.Array,
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    *,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    chunk_size: int,
+    segment_ids: jax.Array | None = None,
+) -> jax.Array:
+  """Fused conv1d + GDN via official ``tokamax.ops.gated_delta_net``."""
+  out, _ = _require_tokamax_gdn()(
+      qkv=qkv,
+      gate=a,
+      beta=b,
+      conv_weight=conv_weight,
+      a_log=a_log.astype(jnp.float32),
+      delta_time_bias=dt_bias.astype(jnp.float32),
+      num_k_heads=num_k_heads,
+      num_v_heads=num_v_heads,
+      head_k_dim=head_k_dim,
+      head_v_dim=head_v_dim,
+      use_qk_l2norm=True,
+      use_gate_in_kernel=True,
+      use_beta_sigmoid_in_kernel=True,
+      chunk_size=chunk_size if chunk_size > 0 else None,
+      segment_ids=segment_ids,
+      implementation="mosaic",
+  )
+  return out
+
+
+def _tokamax_gdn_vjp(
+    qkv: jax.Array,
+    a: jax.Array,
+    b: jax.Array,
+    conv_weight: jax.Array,
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    *,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    chunk_size: int,
+    segment_ids: jax.Array | None = None,
+):
+  return jax.vjp(
+      functools.partial(
+          _tokamax_gdn_jax,
+          num_k_heads=num_k_heads,
+          num_v_heads=num_v_heads,
+          head_k_dim=head_k_dim,
+          head_v_dim=head_v_dim,
+          chunk_size=chunk_size,
+          segment_ids=segment_ids,
+      ),
+      qkv,
+      a,
+      b,
+      conv_weight,
+      a_log,
+      dt_bias,
+  )
+
+
+@pallas.jax_op("tt_qwen35::tokamax_gdn_fwd")
+def _tokamax_gdn_fwd(
+    qkv: jax.Array,
+    a: jax.Array,
+    b: jax.Array,
+    conv_weight: jax.Array,
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    chunk_size: int,
+) -> jax.Array:
+  return _tokamax_gdn_jax(
+      qkv,
+      a,
+      b,
+      conv_weight,
+      a_log,
+      dt_bias,
+      num_k_heads=num_k_heads,
+      num_v_heads=num_v_heads,
+      head_k_dim=head_k_dim,
+      head_v_dim=head_v_dim,
+      chunk_size=chunk_size,
+  )
+
+
+@pallas.jax_op("tt_qwen35::tokamax_gdn_fwd_res")
+def _tokamax_gdn_fwd_res(
+    qkv: jax.Array,
+    a: jax.Array,
+    b: jax.Array,
+    conv_weight: jax.Array,
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    chunk_size: int,
+) -> list[jax.Array]:
+  out, vjp = _tokamax_gdn_vjp(
+      qkv,
+      a,
+      b,
+      conv_weight,
+      a_log,
+      dt_bias,
+      num_k_heads=num_k_heads,
+      num_v_heads=num_v_heads,
+      head_k_dim=head_k_dim,
+      head_v_dim=head_v_dim,
+      chunk_size=chunk_size,
+  )
+  return [out, *jax.tree_util.tree_leaves(vjp)]
+
+
+@pallas.jax_op("tt_qwen35::tokamax_gdn_bwd_res")
+def _tokamax_gdn_bwd_res(
+    residuals: Sequence[jax.Array],
+    grad_out: jax.Array,
+    input_spec: str,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    chunk_size: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+  structs = _parse_input_spec(input_spec)
+
+  def vjp_of(qkv, a, b, conv_weight, a_log, dt_bias):
+    return _tokamax_gdn_vjp(
+        qkv,
+        a,
+        b,
+        conv_weight,
+        a_log,
+        dt_bias,
+        num_k_heads=num_k_heads,
+        num_v_heads=num_v_heads,
+        head_k_dim=head_k_dim,
+        head_v_dim=head_v_dim,
+        chunk_size=chunk_size,
+    )
+
+  _, vjp_struct = jax.eval_shape(vjp_of, *structs)
+  vjp = _rebuild_vjp(vjp_struct, residuals)
+  return vjp(grad_out.astype(structs[0].dtype))
+
+
+def _setup_context_gdn_res(ctx, inputs, output):
+  qkv, a, b, conv_weight, a_log, dt_bias, *static_args = inputs
+  residuals = output[1:]
+  ctx.mark_non_differentiable(*residuals)
+  ctx.set_materialize_grads(False)
+  ctx.save_for_backward(*residuals)
+  ctx.input_spec = _input_spec(qkv, a, b, conv_weight, a_log, dt_bias)
+  ctx.static_args = tuple(static_args)
+
+
+def _backward_gdn_res(ctx, grad_outputs):
+  grad_out = grad_outputs[0]
+  if grad_out is None:
+    return (None,) * 11
+  grads = _tokamax_gdn_bwd_res(
+      list(ctx.saved_tensors),
+      grad_out.contiguous(),
+      ctx.input_spec,
+      *ctx.static_args,
+  )
+  return (*grads, *(None,) * 5)
+
+
+_tokamax_gdn_fwd_res.register_autograd(
+    _backward_gdn_res, setup_context=_setup_context_gdn_res
+)
+
+
+@pallas.jax_op("tt_qwen35::tokamax_gdn_segments_fwd")
+def _tokamax_gdn_segments_fwd(
+    qkv: jax.Array,
+    a: jax.Array,
+    b: jax.Array,
+    conv_weight: jax.Array,
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    segment_ids: jax.Array,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    chunk_size: int,
+) -> jax.Array:
+  return _tokamax_gdn_jax(
+      qkv,
+      a,
+      b,
+      conv_weight,
+      a_log,
+      dt_bias,
+      num_k_heads=num_k_heads,
+      num_v_heads=num_v_heads,
+      head_k_dim=head_k_dim,
+      head_v_dim=head_v_dim,
+      chunk_size=chunk_size,
+      segment_ids=segment_ids,
+  )
+
+
+@pallas.jax_op("tt_qwen35::tokamax_gdn_segments_fwd_res")
+def _tokamax_gdn_segments_fwd_res(
+    qkv: jax.Array,
+    a: jax.Array,
+    b: jax.Array,
+    conv_weight: jax.Array,
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    segment_ids: jax.Array,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    chunk_size: int,
+) -> list[jax.Array]:
+  out, vjp = _tokamax_gdn_vjp(
+      qkv,
+      a,
+      b,
+      conv_weight,
+      a_log,
+      dt_bias,
+      num_k_heads=num_k_heads,
+      num_v_heads=num_v_heads,
+      head_k_dim=head_k_dim,
+      head_v_dim=head_v_dim,
+      chunk_size=chunk_size,
+      segment_ids=segment_ids,
+  )
+  return [out, *jax.tree_util.tree_leaves(vjp)]
+
+
+@pallas.jax_op("tt_qwen35::tokamax_gdn_segments_bwd_res")
+def _tokamax_gdn_segments_bwd_res(
+    residuals: Sequence[jax.Array],
+    grad_out: jax.Array,
+    input_spec: str,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    chunk_size: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+  structs = _parse_input_spec(input_spec)
+
+  def vjp_of(qkv, a, b, conv_weight, a_log, dt_bias, segment_ids):
+    return _tokamax_gdn_vjp(
+        qkv,
+        a,
+        b,
+        conv_weight,
+        a_log,
+        dt_bias,
+        num_k_heads=num_k_heads,
+        num_v_heads=num_v_heads,
+        head_k_dim=head_k_dim,
+        head_v_dim=head_v_dim,
+        chunk_size=chunk_size,
+        segment_ids=segment_ids,
+    )
+
+  _, vjp_struct = jax.eval_shape(vjp_of, *structs)
+  vjp = _rebuild_vjp(vjp_struct, residuals)
+  return vjp(grad_out.astype(structs[0].dtype))
+
+
+def _setup_context_gdn_segments_res(ctx, inputs, output):
+  qkv, a, b, conv_weight, a_log, dt_bias, seg_ids, *static_args = inputs
+  residuals = output[1:]
+  ctx.mark_non_differentiable(*residuals)
+  ctx.set_materialize_grads(False)
+  ctx.save_for_backward(*residuals)
+  ctx.input_spec = _input_spec(
+      qkv, a, b, conv_weight, a_log, dt_bias, seg_ids
+  )
+  ctx.static_args = tuple(static_args)
+
+
+def _backward_gdn_segments_res(ctx, grad_outputs):
+  grad_out = grad_outputs[0]
+  if grad_out is None:
+    return (None,) * 12
+  grads = _tokamax_gdn_segments_bwd_res(
+      list(ctx.saved_tensors),
+      grad_out.contiguous(),
+      ctx.input_spec,
+      *ctx.static_args,
+  )
+  return (*grads, *(None,) * 6)
+
+
+_tokamax_gdn_segments_fwd_res.register_autograd(
+    _backward_gdn_segments_res, setup_context=_setup_context_gdn_segments_res
+)
+
+
+def tokamax_conv_gated_delta(
+    query_BSC: torch.Tensor,
+    key_BSC: torch.Tensor,
+    value_BSC: torch.Tensor,
+    a_BSH: torch.Tensor,
+    b_BSH: torch.Tensor,
+    conv_q_weight_C1W: torch.Tensor,
+    conv_k_weight_C1W: torch.Tensor,
+    conv_v_weight_C1W: torch.Tensor,
+    A_log_H: torch.Tensor,
+    dt_bias_H: torch.Tensor,
+    segment_ids_BS: torch.Tensor | None = None,
+    *,
+    key_head_dim: int,
+    value_head_dim: int,
+    chunk_size: int | None = None,
+) -> torch.Tensor:
+  """Fused causal conv1d + GatedDeltaNet via ``tokamax.ops.gated_delta_net``."""
+  _require_tokamax_gdn()
+  num_k_heads = query_BSC.shape[-1] // key_head_dim
+  num_v_heads = value_BSC.shape[-1] // value_head_dim
+  qkv_BSC = torch.cat([query_BSC, key_BSC, value_BSC], dim=-1).contiguous()
+  # PyTorch conv1d weights are [C, 1, W] (oldest tap at 0, current at W-1),
+  # matching tokamax.ops.gated_delta_net's [W, C_QKV] layout.
+  conv_weight_WC = (
+      torch.cat(
+          [conv_q_weight_C1W, conv_k_weight_C1W, conv_v_weight_C1W], dim=0
+      )
+      .squeeze(1)
+      .transpose(0, 1)
+      .contiguous()
+  )
+  a_BSH = a_BSH.contiguous()
+  b_BSH = b_BSH.contiguous()
+  a_log_H = A_log_H.contiguous()
+  dt_bias_H = dt_bias_H.contiguous()
+  chunk_arg = 0 if chunk_size is None else int(chunk_size)
+  static_args = (
+      num_k_heads,
+      num_v_heads,
+      key_head_dim,
+      value_head_dim,
+      chunk_arg,
+  )
+  needs_grad = torch.is_grad_enabled() and any(
+      x.requires_grad
+      for x in (qkv_BSC, a_BSH, b_BSH, conv_weight_WC, a_log_H, dt_bias_H)
+  )
+  if segment_ids_BS is None:
+    if not needs_grad:
+      return _tokamax_gdn_fwd(
+          qkv_BSC,
+          a_BSH,
+          b_BSH,
+          conv_weight_WC,
+          a_log_H,
+          dt_bias_H,
+          *static_args,
+      )
+    return _tokamax_gdn_fwd_res(
+        qkv_BSC,
+        a_BSH,
+        b_BSH,
+        conv_weight_WC,
+        a_log_H,
+        dt_bias_H,
+        *static_args,
+    )[0]
+  # 1-based per-row document ids with no artificial segment cap.
+  seg_ids = per_row_segment_ids(
+      segment_ids_BS, max(1, segment_ids_BS.shape[1])
+  ).contiguous()
+  if not needs_grad:
+    return _tokamax_gdn_segments_fwd(
+        qkv_BSC,
+        a_BSH,
+        b_BSH,
+        conv_weight_WC,
+        a_log_H,
+        dt_bias_H,
+        seg_ids,
+        *static_args,
+    )
+  return _tokamax_gdn_segments_fwd_res(
+      qkv_BSC,
+      a_BSH,
+      b_BSH,
+      conv_weight_WC,
+      a_log_H,
+      dt_bias_H,
+      seg_ids,
+      *static_args,
+  )[0]
+
+
 _FALLBACK_REASONS_LOGGED: set[str] = set()
+_FUSED_GDN_FALLBACK_REASONS_LOGGED: set[str] = set()
+
+
+def _log_fused_gdn_fallback_once(reason: str) -> None:
+  if reason not in _FUSED_GDN_FALLBACK_REASONS_LOGGED:
+    _FUSED_GDN_FALLBACK_REASONS_LOGGED.add(reason)
+    logger.warning(
+        "TokamaxGatedDeltaKernel(use_fused_gdn=True): cannot run"
+        " tokamax.ops.gated_delta_net (%s); falling back to the unfused"
+        " causal conv1d + recurrence path (Mosaic KDA with the min_log_decay"
+        " clamp and max_num_segments cap, or XLA off TPU v6+).",
+        reason,
+    )
 
 
 def _log_fallback_once(reason: str) -> None:
@@ -555,12 +1016,19 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
   the same ``min_log_decay`` clamp and ``document_ids`` segment budget so CPU,
   TPU < v6, and TPU v6+ evaluate the same function (use
   ``TpuGatedDeltaKernel`` directly for unclamped, uncapped XLA).
+
+  With ``use_fused_gdn=True``, supported inputs instead run
+  ``tokamax.ops.gated_delta_net`` (fused conv1d + recurrence) unclamped, with
+  uncapped document resets and ``gdn_chunk_size`` chunks (``min_log_decay``
+  and ``max_num_segments`` are ignored); unsupported inputs fall back to the
+  clamped, capped path above.
   """
 
   @dataclass(kw_only=True, slots=True)
   class Config(TpuGatedDeltaKernel.Config):
     # Per-token log decays below this are clamped to it, in
-    # [MIN_SUPPORTED_LOG_DECAY, 0) (see `MIN_SUPPORTED_LOG_DECAY`).
+    # [MIN_SUPPORTED_LOG_DECAY, 0) (see `MIN_SUPPORTED_LOG_DECAY`). Ignored by
+    # the fused path.
     min_log_decay: float = DEFAULT_MIN_LOG_DECAY
     # Packed documents per row kept apart (Tokamax's `max_num_segments`);
     # later documents of a row share one sequence in the convolution and the
@@ -569,8 +1037,16 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
     # tokens per row. None: one document per `TOKENS_PER_SEGMENT` tokens of the
     # row, at least `MIN_NUM_SEGMENTS` (12% more kernel tokens at >= 2K; 16 per
     # 8K row covers every row of `c4_test` with the test tokenizer, at most 13
-    # documents). Rows of many short documents (e.g. RL) need more.
+    # documents). Rows of many short documents (e.g. RL) need more. Ignored by
+    # the fused path, which keeps every document apart.
     max_num_segments: int | None = None
+    # Use Tokamax's natural-layout `tokamax.ops.gated_delta_net` with fused
+    # causal conv1d + SiLU, scalar gate activation (no `-5` decay clamp), and
+    # native grouped Q/K heads.
+    use_fused_gdn: bool = False
+    # Chunk size for `use_fused_gdn=True` (power of 2 in [16, 512]; None: 64,
+    # Tokamax's heuristic default, pinned so the support checks match).
+    gdn_chunk_size: int | None = None
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -583,13 +1059,26 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
       raise ValueError(
           f"max_num_segments must be positive, got {config.max_num_segments}"
       )
+    if (
+        config.gdn_chunk_size is not None
+        and config.gdn_chunk_size not in _GDN_VALID_CHUNK_SIZES
+    ):
+      raise ValueError(
+          f"gdn_chunk_size must be one of {_GDN_VALID_CHUNK_SIZES}, got"
+          f" {config.gdn_chunk_size}"
+      )
     # Fail at model construction, before initialization or checkpoint
     # loading, rather than at the first traced forward: on a TPU that runs the
-    # Mosaic kernels, a missing KDA op is a broken install, not a fallback.
-    if supports_current_tpu() and not has_tokamax_kda():
-      raise ImportError(_KDA_REQUIREMENT) from _import_kda()[1]
+    # Mosaic kernels, a missing op is a broken install, not a fallback.
+    if supports_current_tpu():
+      if config.use_fused_gdn and not has_tokamax_gdn():
+        raise ImportError(_GDN_REQUIREMENT) from _import_gdn()[1]
+      if not config.use_fused_gdn and not has_tokamax_kda():
+        raise ImportError(_KDA_REQUIREMENT) from _import_kda()[1]
     self.min_log_decay = config.min_log_decay
     self.max_num_segments = config.max_num_segments
+    self.use_fused_gdn = config.use_fused_gdn
+    self.gdn_chunk_size = config.gdn_chunk_size
 
   def _num_segments(self, seq_len: int) -> int:
     upper = max(1, seq_len)
@@ -635,6 +1124,160 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
     if segment_ids_BS is None and q_BSHK.shape[1] % _KERNEL_CHUNK:
       return f"{q_BSHK.shape[1]}-token rows"
     return None
+
+  def _unsupported_fused_gdn(
+      self,
+      query_BSC: torch.Tensor,
+      key_BSC: torch.Tensor,
+      value_BSC: torch.Tensor,
+      a_BSH: torch.Tensor,
+      b_BSH: torch.Tensor,
+      A_log_H: torch.Tensor,
+      dt_bias_H: torch.Tensor,
+      conv_kernel_size: int,
+      key_head_dim: int,
+      value_head_dim: int,
+      segment_ids_BS: torch.Tensor | None,
+  ) -> str | None:
+    """Why fused ``tokamax.ops.gated_delta_net`` cannot run these inputs."""
+    if query_BSC.device.type != "tpu":
+      return f"device {query_BSC.device.type}"
+    gen = pallas_vmem.tpu_generation()
+    if gen is not None and gen < _MIN_TPU_GENERATION:
+      return f"TPU v{gen} (needs >= v{_MIN_TPU_GENERATION})"
+    if 0 in query_BSC.shape or 0 in value_BSC.shape:
+      return f"empty shape {tuple(query_BSC.shape)}"
+    if (
+        query_BSC.dtype not in _KERNEL_DTYPES
+        or key_BSC.dtype != query_BSC.dtype
+        or value_BSC.dtype != query_BSC.dtype
+    ):
+      return f"dtypes {(query_BSC.dtype, key_BSC.dtype, value_BSC.dtype)}"
+    if (
+        key_head_dim <= 0
+        or value_head_dim <= 0
+        or key_head_dim > _MAX_KERNEL_HEAD_DIM
+        or value_head_dim > _MAX_KERNEL_HEAD_DIM
+        or key_head_dim % 128 != 0
+        or value_head_dim % 128 != 0
+    ):
+      return f"head dims ({key_head_dim}, {value_head_dim})"
+    if (
+        query_BSC.shape != key_BSC.shape
+        or query_BSC.shape[:2] != value_BSC.shape[:2]
+    ):
+      shapes = (
+          tuple(query_BSC.shape),
+          tuple(key_BSC.shape),
+          tuple(value_BSC.shape),
+      )
+      return f"mismatched shapes {shapes}"
+    if (
+        query_BSC.shape[-1] % key_head_dim != 0
+        or value_BSC.shape[-1] % value_head_dim != 0
+    ):
+      return (
+          f"channel dims {(query_BSC.shape[-1], value_BSC.shape[-1])} not"
+          f" divisible by head dims {(key_head_dim, value_head_dim)}"
+      )
+    num_k_heads = query_BSC.shape[-1] // key_head_dim
+    num_v_heads = value_BSC.shape[-1] // value_head_dim
+    if num_k_heads <= 0 or num_v_heads % num_k_heads != 0:
+      return f"head counts ({num_k_heads}, {num_v_heads})"
+    gate_shape = (*query_BSC.shape[:2], num_v_heads)
+    if a_BSH.shape != gate_shape or b_BSH.shape != gate_shape:
+      return (
+          f"gate/beta shapes {(tuple(a_BSH.shape), tuple(b_BSH.shape))},"
+          f" expected {gate_shape}"
+      )
+    if A_log_H.shape != (num_v_heads,) or dt_bias_H.shape != (num_v_heads,):
+      return (
+          f"A_log/dt_bias shapes {tuple(A_log_H.shape)}/"
+          f"{tuple(dt_bias_H.shape)}, expected ({num_v_heads},)"
+      )
+    if segment_ids_BS is not None and (
+        segment_ids_BS.shape != query_BSC.shape[:2]
+    ):
+      return (
+          f"segment_ids shape {tuple(segment_ids_BS.shape)}, expected"
+          f" {tuple(query_BSC.shape[:2])}"
+      )
+    if conv_kernel_size < 1 or conv_kernel_size > _MAX_CONV_KERNEL_SIZE:
+      return (
+          f"conv kernel size {conv_kernel_size} not in"
+          f" [1, {_MAX_CONV_KERNEL_SIZE}]"
+      )
+    chunk = self.gdn_chunk_size or _KERNEL_CHUNK
+    if query_BSC.shape[1] % chunk:
+      return f"{query_BSC.shape[1]}-token rows (not multiple of {chunk})"
+    if segment_ids_BS is not None and chunk > 128:
+      return f"packed segment_ids require chunk_size <= 128, got {chunk}"
+    return None
+
+  def conv_and_recurrence(
+      self,
+      query_BSC: torch.Tensor,
+      key_BSC: torch.Tensor,
+      value_BSC: torch.Tensor,
+      a_BSH: torch.Tensor,
+      b_BSH: torch.Tensor,
+      conv_q_weight_C1W: torch.Tensor,
+      conv_k_weight_C1W: torch.Tensor,
+      conv_v_weight_C1W: torch.Tensor,
+      A_log_H: torch.Tensor,
+      dt_bias_H: torch.Tensor,
+      segment_ids_BS: torch.Tensor | None = None,
+      *,
+      key_head_dim: int,
+      value_head_dim: int,
+  ) -> torch.Tensor | None:
+    """Fused conv1d + GDN via ``tokamax.ops.gated_delta_net``, or None."""
+    if not self.use_fused_gdn:  # Guards direct callers.
+      return None
+    width = conv_q_weight_C1W.shape[-1]
+    for name, weight, channels in (
+        ("q", conv_q_weight_C1W, query_BSC.shape[-1]),
+        ("k", conv_k_weight_C1W, key_BSC.shape[-1]),
+        ("v", conv_v_weight_C1W, value_BSC.shape[-1]),
+    ):
+      if tuple(weight.shape) != (channels, 1, width):
+        _log_fused_gdn_fallback_once(
+            f"conv_{name} weight shape {tuple(weight.shape)}, expected"
+            f" ({channels}, 1, {width})"
+        )
+        return None
+    reason = self._unsupported_fused_gdn(
+        query_BSC,
+        key_BSC,
+        value_BSC,
+        a_BSH,
+        b_BSH,
+        A_log_H,
+        dt_bias_H,
+        conv_q_weight_C1W.shape[-1],
+        key_head_dim,
+        value_head_dim,
+        segment_ids_BS,
+    )
+    if reason is not None:
+      _log_fused_gdn_fallback_once(reason)
+      return None
+    return tokamax_conv_gated_delta(
+        query_BSC,
+        key_BSC,
+        value_BSC,
+        a_BSH,
+        b_BSH,
+        conv_q_weight_C1W,
+        conv_k_weight_C1W,
+        conv_v_weight_C1W,
+        A_log_H,
+        dt_bias_H,
+        segment_ids_BS,
+        key_head_dim=key_head_dim,
+        value_head_dim=value_head_dim,
+        chunk_size=self.gdn_chunk_size or _KERNEL_CHUNK,
+    )
 
   def recurrence(
       self,
@@ -696,16 +1339,22 @@ def tokamax_gated_delta_kernel(
     *,
     min_log_decay: float = DEFAULT_MIN_LOG_DECAY,
     max_num_segments: int | None = None,
+    use_fused_gdn: bool = False,
+    gdn_chunk_size: int | None = None,
 ) -> TokamaxGatedDeltaKernel.Config:
   """``TokamaxGatedDeltaKernel.Config`` with the override's arguments.
 
   For example ``(TOKAMAX_GATED_DELTA_OVERRIDE, {"max_num_segments": 32})`` in
-  ``override.imports`` keeps up to 32 packed documents per row apart.
+  ``override.imports`` keeps up to 32 packed documents per row apart, or
+  ``{"use_fused_gdn": True}`` selects Tokamax's natural-layout
+  ``gated_delta_net`` op with fused causal conv1d.
 
   Args:
     cfg: The ``TpuGatedDeltaKernel.Config`` to replace.
     min_log_decay: See ``TokamaxGatedDeltaKernel.Config``.
     max_num_segments: See ``TokamaxGatedDeltaKernel.Config``.
+    use_fused_gdn: See ``TokamaxGatedDeltaKernel.Config``.
+    gdn_chunk_size: See ``TokamaxGatedDeltaKernel.Config``.
 
   Returns:
     The Tokamax kernel's config.
@@ -715,4 +1364,40 @@ def tokamax_gated_delta_kernel(
       TokamaxGatedDeltaKernel.Config,
       min_log_decay=min_log_decay,
       max_num_segments=max_num_segments,
+      use_fused_gdn=use_fused_gdn,
+      gdn_chunk_size=gdn_chunk_size,
+  )
+
+
+@override(
+    target=TpuGatedDeltaKernel.Config,
+    exact=True,
+    description="Use official tokamax.ops.gated_delta_net (chunk_size=64).",
+)
+def tokamax_fused_gdn_kernel(
+    cfg: TpuGatedDeltaKernel.Config,
+) -> TokamaxGatedDeltaKernel.Config:
+  """Selects ``tokamax.ops.gated_delta_net`` with ``chunk_size=64``."""
+  return derive(
+      cfg,
+      TokamaxGatedDeltaKernel.Config,
+      use_fused_gdn=True,
+      gdn_chunk_size=64,
+  )
+
+
+@override(
+    target=TpuGatedDeltaKernel.Config,
+    exact=True,
+    description="Use official tokamax.ops.gated_delta_net (chunk_size=128).",
+)
+def tokamax_fused_gdn_kernel_128(
+    cfg: TpuGatedDeltaKernel.Config,
+) -> TokamaxGatedDeltaKernel.Config:
+  """Selects ``tokamax.ops.gated_delta_net`` with ``chunk_size=128``."""
+  return derive(
+      cfg,
+      TokamaxGatedDeltaKernel.Config,
+      use_fused_gdn=True,
+      gdn_chunk_size=128,
   )

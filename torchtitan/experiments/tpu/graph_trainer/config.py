@@ -93,6 +93,11 @@ class GraphSplitterConfig:
   forward_layers_per_executable: int = -1
   # Assign non-layer work before the first transformer layer to its own partition.
   forward_isolate_prefix: bool = False
+  # Issue each forward parameter all-gather (FSDP/expert-FSDP weights) in the
+  # forward executable before the one that reads it, so the previous
+  # executable's compute hides it. Holds one executable's gathered weights
+  # across the boundary. Needs ``forward_layers_per_executable`` > 0.
+  forward_prefetch_parameter_gathers: bool = False
   # Backward subdivision applied after the top-level forward/backward split.
   # ``by_layer`` groups adjacent layer backward computations and co-locates any
   # attributable FSDP collective chains with their layer. ``fsdp_pipeline``

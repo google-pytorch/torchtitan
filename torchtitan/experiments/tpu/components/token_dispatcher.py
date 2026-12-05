@@ -28,6 +28,7 @@ bounds on each).
 
 from dataclasses import dataclass, replace
 import math
+import os
 from typing import Literal, get_args
 import weakref
 
@@ -967,6 +968,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       x_TD: torch.Tensor,
       topk_scores_TK: torch.Tensor,
       topk_expert_ids_TK: torch.Tensor,
+      *,
+      pre_gathered_ids_GK: torch.Tensor | None = None,
+      pre_gathered_scores_GK: torch.Tensor | None = None,
   ) -> tuple[
       torch.Tensor,
       torch.Tensor,
@@ -1038,9 +1042,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
 
       with torch.no_grad():
         rank_idx_i32 = self._get_ep_local_rank_tensor(x_TD).to(torch.int32)
-        ids_i32_TK = topk_expert_ids_TK.to(torch.int32).contiguous()
-        with annotate_region(MOE_ROUTING):
-          ids_all_GK = _ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
+        if pre_gathered_ids_GK is not None:
+          ids_all_GK = pre_gathered_ids_GK
+        else:
+          ids_i32_TK = topk_expert_ids_TK.to(torch.int32).contiguous()
+          with annotate_region(MOE_ROUTING):
+            ids_all_GK = _ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
         # Routing tables form the `moe.roe_routing` save region; inert unless
         # `compile.save_regions` lists it.
         with annotate_region(MOE_ROE_ROUTING):
@@ -1082,7 +1089,10 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             else x_TD
         )
         x_all_GD = _EpAllGather.apply(x_ep, self.ep_mesh, pg)
-        scores_all_GK = _EpAllGather.apply(topk_scores_TK, self.ep_mesh, pg)
+        if pre_gathered_scores_GK is not None:
+          scores_all_GK = pre_gathered_scores_GK
+        else:
+          scores_all_GK = _EpAllGather.apply(topk_scores_TK, self.ep_mesh, pg)
 
       routed_input_RD = roe_sort_gather(
           x_all_GD,
@@ -1190,6 +1200,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       topk_scores_TK: torch.Tensor,
       topk_expert_ids_TK: torch.Tensor,
       num_local_tokens_per_expert_E: torch.Tensor,
+      *,
+      pre_gathered_ids_GK: torch.Tensor | None = None,
+      pre_gathered_scores_GK: torch.Tensor | None = None,
   ) -> tuple[
       torch.Tensor,
       torch.Tensor,
@@ -1218,7 +1231,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
 
     if resolved_transport == "ring_of_experts":
       return self._dispatch_ring_of_experts(
-          x_TD, topk_scores_TK, topk_expert_ids_TK
+          x_TD,
+          topk_scores_TK,
+          topk_expert_ids_TK,
+          pre_gathered_ids_GK=pre_gathered_ids_GK,
+          pre_gathered_scores_GK=pre_gathered_scores_GK,
       )
 
     e = self.num_experts // ep_size
@@ -1687,6 +1704,8 @@ class TpuRoutedExperts(RoutedExperts):
       num_local_tokens_per_expert_E: torch.Tensor,
       *,
       pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
+      pre_gathered_ids_GK: torch.Tensor | None = None,
+      pre_gathered_scores_GK: torch.Tensor | None = None,
   ) -> tuple[torch.Tensor, TpuEpDispatchMetadata]:
     """Runs one TPU EP dispatch, the experts and the combine.
 
@@ -1694,12 +1713,18 @@ class TpuRoutedExperts(RoutedExperts):
     routing weights before W2 and the combine skips the weight multiply.
     Returns the combined output and the dispatch metadata.
     """
+    dispatch_kwargs = {}
+    if pre_gathered_ids_GK is not None:
+      dispatch_kwargs["pre_gathered_ids_GK"] = pre_gathered_ids_GK
+    if pre_gathered_scores_GK is not None:
+      dispatch_kwargs["pre_gathered_scores_GK"] = pre_gathered_scores_GK
     routed_input_RD, num_tokens_per_expert_e, metadata = (
         self.token_dispatcher.dispatch(
             x_TD,
             topk_scores_TK,
             topk_expert_ids_TK,
             num_local_tokens_per_expert_E,
+            **dispatch_kwargs,
         )
     )
     expert_kwargs = {}
@@ -1797,6 +1822,31 @@ class TpuRoutedExperts(RoutedExperts):
     id_chunks = topk_expert_ids_TK.chunk(num_chunks, dim=0)
     num_experts = num_local_tokens_per_expert_E.numel()
 
+    # TT_PACKED_ROUTING_AG=1: all-gather top-k expert ids and routing scores
+    # ONCE per layer across EP instead of once per chunk (cutting 2*num_chunks
+    # small routing AGs to 2, and num_chunks router-score RSs to 1).
+    ids_all_full = None
+    scores_all_full = None
+    t_chunk = x_TD.shape[0] // num_chunks
+    if (
+        is_roe
+        and os.environ.get("TT_PACKED_ROUTING_AG", "0") == "1"
+        and x_TD.shape[0] % num_chunks == 0
+        and x_TD.shape[0] > 0
+    ):
+      with maybe_set_sparse_mesh():
+        pg = self.token_dispatcher.ep_mesh.get_group()
+        with torch.no_grad(), annotate_region(MOE_ROUTING):
+          ids_all_full = _ep_all_gather_impl(
+              topk_expert_ids_TK.to(torch.int32).contiguous(),
+              self.token_dispatcher.ep_mesh,
+              pg,
+          ).reshape(ep_size, num_chunks, t_chunk, -1)
+        with annotate_region(MOE_EP_DISPATCH):
+          scores_all_full = _EpAllGather.apply(
+              topk_scores_TK, self.token_dispatcher.ep_mesh, pg
+          ).reshape(ep_size, num_chunks, t_chunk, -1)
+
     out_chunks: list[torch.Tensor] = []
     dropped_chunks: list[torch.Tensor] = []
     # Sum the chunks' dropped routes eagerly, and when tracing only if this
@@ -1823,12 +1873,24 @@ class TpuRoutedExperts(RoutedExperts):
             if needs_chunk_counts
             else num_local_tokens_per_expert_E
         )
+        pre_ids_c = (
+            ids_all_full[:, chunk_idx].reshape(ep_size * t_chunk, -1)
+            if ids_all_full is not None
+            else None
+        )
+        pre_scores_c = (
+            scores_all_full[:, chunk_idx].reshape(ep_size * t_chunk, -1)
+            if scores_all_full is not None
+            else None
+        )
         out_c, metadata_c = self._ep_dispatch_experts_combine(
             x_c,
             scores_c,
             ids_c,
             counts_c,
             pre_unsharded_weights=chunk_weights,
+            pre_gathered_ids_GK=pre_ids_c,
+            pre_gathered_scores_GK=pre_scores_c,
         )
         if (
             record_eager_drops

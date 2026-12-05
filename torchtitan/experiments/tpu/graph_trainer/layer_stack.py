@@ -683,6 +683,22 @@ def _is_expert_stack(name: str) -> bool:
     """Whether per-layer parameter ``name`` is a routed-expert weight."""
     return name.startswith(_EXPERT_STACK_PREFIX)
 
+
+# An MoE's load-balancing state (`MoE.__init__`): the bias steers this layer's
+# routing, and the counter collects this layer's routing for the optimizer
+# pre-hook that updates the bias. Each layer keeps its own; see `LayerStack.run`.
+_BALANCER_BUFFERS = ("expert_bias_E", "tokens_per_expert_E")
+
+
+def _balanced_moes(layer: nn.Module) -> list[str]:
+    """Paths of the MoEs in ``layer`` with load balancing on, e.g. ``["moe"]``."""
+    return [
+        path
+        for path, m in layer.named_modules()
+        if isinstance(m, MoE) and m.load_balance_coeff is not None
+    ]
+
+
 # `register_parameter` rejects names with a dot in them, so a per-layer FQN like
 # `attention.wq.weight` can't be used as a stack's name as-is. The mangled name
 # never leaves this module: the state-dict hooks below emit the real FQNs.
@@ -722,7 +738,9 @@ def check_layers_are_stackable(layers: nn.ModuleDict, period: int = 1) -> None:
     different dtype would be silently cast into it.
 
     Buffers aren't stacked at all -- every layer runs with its position's
-    template -- so they have to agree on *value* too, not just shape.
+    template -- so they have to agree on *value* too, not just shape. The
+    exception is an MoE's load-balancing state, which ``LayerStack.run``
+    passes per layer.
 
     ``layers`` is all of ``model.layers``, or one segment of it (see
     ``segment_lengths`` in :func:`with_tpu_stacked_layers`), so the first layer
@@ -739,19 +757,14 @@ def check_layers_are_stackable(layers: nn.ModuleDict, period: int = 1) -> None:
         first_idx = i % period
         first_key = items[first_idx][0]
         template, first_buffers = specs[first_idx], buffers[first_idx]
-        # Load balancing keeps its state in buffers, and buffers aren't stacked,
-        # so every layer would route off the first layer's. The value check
-        # below misses it: the buffers start equal and only diverge during
-        # training. With no `load_balance_coeff` nothing reads them, so sharing
-        # is harmless.
-        if any(
-            isinstance(m, MoE) and m.load_balance_coeff is not None
-            for m in layer.modules()
-        ):
+        # `LayerStack.run` passes each layer its own balancer buffers only for
+        # period 1; `_run_periodic` would run every layer with its position
+        # template's.
+        if period > 1 and _balanced_moes(layer):
             raise ValueError(
-                f"layer {key} holds an MoE with load balancing on, and its "
-                "per-layer buffers cannot be shared across layers. Stacking "
-                "does not support MoE load balancing yet "
+                f"layer {key} holds an MoE with load balancing on, and stacking "
+                "supports MoE load balancing only for homogeneous layers, not "
+                "a period > 1 "
                 "(https://github.com/google-pytorch/torchtitan/issues/22); "
                 "drop --compile.use-scan-layers, or set "
                 "load_balance_coeff to None."
@@ -762,11 +775,18 @@ def check_layers_are_stackable(layers: nn.ModuleDict, period: int = 1) -> None:
             differences = sorted(set(template.items()) ^ set(got.items()), key=str)
         else:
             # Skip meta: nothing to compare, and refusing there would reject
-            # every real model.
+            # every real model. Skip the balancer's buffers: they are meant to
+            # differ, and each layer runs with its own.
+            per_layer = {
+                f"{path}.{b}"
+                for path in _balanced_moes(layer)
+                for b in _BALANCER_BUFFERS
+            }
             differences = [
                 f"buffer {n} holds different values"
                 for n, b in layer.named_buffers()
-                if not (b.is_meta or first_buffers[n].is_meta)
+                if n not in per_layer
+                and not (b.is_meta or first_buffers[n].is_meta)
                 and not torch.equal(first_buffers[n], b)
             ]
         if differences:
@@ -1100,6 +1120,9 @@ class LayerStack:
         self.period = 1
         # (position, per-layer FQN, stack key) for every stack.
         self.entries: list[tuple[int, str, str]] = []
+        # Paths of the MoEs with load balancing on, relative to a layer, e.g.
+        # ["moe"]. Their buffers are passed per layer; see `run`.
+        self.balanced_moes: list[str] = []
         # What has already run, so a caller can't reorder the steps.
         self._unregistered = False
         self._views_attached = False
@@ -1187,6 +1210,7 @@ class LayerStack:
             # module-level slot symmetrically inside checkpointed scan bodies.
             torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
         check_layers_are_stackable(self.layers, self.period)
+        self.balanced_moes = _balanced_moes(self.template)
         templates = list(self.layers.values())[: self.period]
         for position, template in enumerate(templates):
             for name, p in template.named_parameters():
@@ -1519,7 +1543,8 @@ class LayerStack:
         """``run``'s scan body, plus each layer's pre-quantized FP8 weights.
 
         Like the plain body in ``run`` -- make every row whole with
-        ``gather_slice``, run the layer, return a scalar y -- but each group in
+        ``gather_slice``, add the row's balancer state, run the layer, return
+        its token counts or a scalar as y -- but each group in
         ``prequant`` is also quantized from this rank's shard, gathered in FP8,
         and passed in as ``<prefix>_q`` / ``<prefix>_scale``. The BF16 gathers
         stay for their gradient routing.
@@ -1539,11 +1564,31 @@ class LayerStack:
                 q, scale = quantize(shard, functools.partial(gather_like, spec=spec))
                 params[f"{prefix}_q"] = q
                 params[f"{prefix}_scale"] = scale
-            out = body(carry, params)
-            # A scalar y, for the reason given in the plain body in ``run``.
-            return out, out.new_zeros(())
+            biases, counts = self._row_balancer_state(slices)
+            out = body(carry, {**params, **biases, **counts})
+            # As in the plain body in ``run``.
+            return out, counts or out.new_zeros(())
 
         return scan_body
+
+    def _row_balancer_state(
+        self, slices: dict[str, torch.Tensor]
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+        """One scan row's MoE balancer buffers, by per-layer name.
+
+        Returns the row's slice of each stacked bias, and zeros for each token
+        counter. ``MoE.forward`` adds into the counter, and a scan body may
+        only write a tensor it allocated itself (the rule
+        ``discarded_token_counter`` works around), so the row counts into
+        fresh zeros and returns them as y. Both empty with load balancing off.
+        """
+        biases, counts = {}, {}
+        for path in self.balanced_moes:
+            bias = slices[_mangle(f"{path}.expert_bias_E")]
+            biases[f"{path}.expert_bias_E"] = bias
+            # Same shape and dtype as the counter buffer (`MoE.__init__`).
+            counts[f"{path}.tokens_per_expert_E"] = torch.zeros_like(bias)
+        return biases, counts
 
     def run(
         self,
@@ -1559,6 +1604,15 @@ class LayerStack:
         ``functional_call`` runs its ``forward`` with another layer's weights.
         The layers' own buffers (the RoPE cache) are identical across layers, so
         the template's are correct on every iteration.
+
+        An MoE's load-balancing buffers are the exception: each layer routes
+        off its own ``expert_bias_E`` and counts into its own
+        ``tokens_per_expert_E``, which the optimizer pre-hook then reads and
+        resets. The loop passes layer i's buffers to the body. The scan takes
+        the biases as one more ``[n_layers, E]`` input and returns the counts
+        as its ``[n_layers, E]`` output, which are added to each layer's
+        counter after the scan (as MaxText's scanned DeepSeek sows its bias
+        update, ``models/deepseek.py``).
 
         One difference is who slices the stacks. The loop indexes them itself;
         ``scan`` takes them as its ``xs``, slicing along their leading layer
@@ -1663,27 +1717,32 @@ class LayerStack:
                 xs[_mangle(name)] = (
                     param.to_local() if isinstance(param, DTensor) else param
                 )
+            for path in self.balanced_moes:
+                name = f"{path}.expert_bias_E"
+                xs[_mangle(name)] = torch.stack(
+                    [layer.get_buffer(name) for layer in self.layers.values()]
+                )
 
             def scan_body(carry, slices):
                 # `scan` hands the body row i of every stack, under the same
                 # keys, and `gather_slice` makes each row whole.
-                out = body(
-                    carry,
-                    {
-                        name: gather_slice(
-                            slices[_mangle(name)], self.fsdp_plan.get(_mangle(name))
-                        )
-                        for name in self.names
-                    },
-                )
+                params = {
+                    name: gather_slice(
+                        slices[_mangle(name)], self.fsdp_plan.get(_mangle(name))
+                    )
+                    for name in self.names
+                }
+                biases, counts = self._row_balancer_state(slices)
+                out = body(carry, {**params, **biases, **counts})
                 # A `scan` body returns (next_carry, y), and `scan` stacks the y
                 # of every iteration into one `[n_layers, ...]` output. We only
                 # want the last hidden state, which is the carry. Returning `out`
                 # as y as well would stack all n_layers of them -- for llama3-70B
                 # that is 80 x the full activation -- and then throw the whole
                 # thing away. `scan` does not accept a body with no y, so return
-                # a scalar and drop it.
-                return out, out.new_zeros(())
+                # a scalar and drop it -- or, with load balancing on, the row's
+                # token counts.
+                return out, counts or out.new_zeros(())
 
             # Opt-in FP8 path: modules that define `scan_prequantize_groups`
             # get their weights quantized per shard and gathered in FP8. With
@@ -1698,16 +1757,31 @@ class LayerStack:
             # gone. See `scan_remat_policy`.
             # The EP mesh window: see `_scan_spmd_mesh_window`.
             with _scan_spmd_mesh_window():
-                carry, _ = scan_with_remat_policy(
+                carry, ys = scan_with_remat_policy(
                     scan_body, h, xs, frozenset(save_regions)
                 )
+            # Outside the scan, so a plain write to each layer's own counter.
+            # Only the forward's counts land here: backward's recompute counts
+            # into its own zeros, so nothing is counted twice.
+            if self.balanced_moes:
+                for name, rows in ys.items():
+                    for layer, row in zip(self.layers.values(), rows, strict=True):
+                        layer.get_buffer(name).add_(row)
             return carry
 
         stacks = {
             _mangle(n): getattr(self.holder_of(n), _mangle(n)) for n in self.names
         }
-        for i in range(self.n_layers):
-            h = body(h, {n: stacks[_mangle(n)][i] for n in self.names})
+        for i, layer in enumerate(self.layers.values()):
+            # Layer i's own balancer buffers, so its routing reads its bias and
+            # its counts land in its counter.
+            balancer = {
+                f"{path}.{b}": layer.get_buffer(f"{path}.{b}")
+                for path in self.balanced_moes
+                for b in _BALANCER_BUFFERS
+            }
+            params = {n: stacks[_mangle(n)][i] for n in self.names}
+            h = body(h, {**params, **balancer})
         return h
 
 
@@ -1850,11 +1924,13 @@ def _apply_stacked_layers(
       Stacking works by swapping that container for one that runs the layers out
       of the stacks.
     * The layers are homogeneous or repeat a fixed period at least twice (e.g.
-      Qwen3.5's 3 GatedDeltaNet + 1 attention), and no layer is an MoE with
-      load balancing on. Both checked, by :func:`check_layers_are_stackable`. A
-      model whose layers come in runs of different shapes (DeepSeek-V3: 3
-      dense, then 58 MoE) passes the run lengths as ``segment_lengths``. Each
-      run gets its own stacks, on its own holder, and its own ``scan``; each
+      Qwen3.5's 3 GatedDeltaNet + 1 attention), checked by
+      :func:`check_layers_are_stackable`. An MoE's load-balancing buffers are
+      the exception; ``LayerStack.run`` passes each layer its own (period 1
+      only). A model whose layers come in runs of different shapes
+      (DeepSeek-V3: 3 dense, then 58 MoE) passes the run lengths as
+      ``segment_lengths``. Each run gets its own stacks, on its own holder, and
+      its own ``scan``; each
       run only has to be homogeneous or periodic.
     * The layer signature is ``(h, *args)``, where ``h`` is the hidden state and
       layer ``i`` takes layer ``i-1``'s output. ``h`` is the only argument that

@@ -2462,6 +2462,18 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       self.assertEqual((dispatcher.num_experts, dispatcher.top_k), (512, 10))
       self.assertTrue(dispatcher.roe_3d_tokens)
 
+    # ep_roe_reduce_block_size plumbs through to TpuAllToAllTokenDispatcher.
+    cfg_4k = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
+    self.assertEqual(cfg_4k.tpu_config.ep_roe_reduce_block_size, 1792)
+    apply_tpu_graph_trainer_model_transforms(cfg_4k)
+    cfg_4k.model_spec.model.update_from_config(
+        config=cfg_4k, global_batch_size=1, local_global_batch_size=1
+    )
+    for _, dispatcher, _, _ in cfg_4k.model_spec.model.traverse(
+        TpuAllToAllTokenDispatcher.Config
+    ):
+      self.assertEqual(dispatcher.roe_reduce_block_size, 1792)
+
     # EP = 16 from the command line (the ragged all-to-all, above top-k = 10).
     parsed = ConfigManager().parse_args([
         "--module=torchtitan.experiments.tpu.qwen3_5",

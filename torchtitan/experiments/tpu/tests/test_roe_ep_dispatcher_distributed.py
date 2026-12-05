@@ -720,6 +720,8 @@ class TokenDispatcherTest(parameterized.TestCase):
         assert cfg.routed.inner_experts.use_pallas_paired_grouped_mm is True
         use_expert_parallel(cfg, ep_degree=2, paired_grouped_mm=False)
         assert cfg.routed.inner_experts.use_pallas_paired_grouped_mm is False
+        use_expert_parallel(cfg, ep_degree=2, roe_reduce_block_size=1792)
+        assert cfg.routed.token_dispatcher.roe_reduce_block_size == 1792
 
         # Explicit non-default transport and capacity factor on dispatcher are
         # preserved when overrides are None.

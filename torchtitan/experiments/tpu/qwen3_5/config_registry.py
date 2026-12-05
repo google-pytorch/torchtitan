@@ -828,7 +828,9 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   # Dropless (ep_capacity_factor None) with 1,024-token chunks (see above).
   cfg.tpu_config.ep_token_chunks = 8
   cfg.tpu_config.ep_capacity_factor = None
-  # 2 * 896 (14 * 128), matching the TPU7x 64 MiB VMEM ceiling at D=4096 BF16.
+  # 2 * 896 (14 * 128) vs. the 896 default: halves block count in
+  # ragged_gather_reduce_tc while staying under TPU7x's 64 MiB VMEM ceiling
+  # at D=4096 BF16.
   cfg.tpu_config.ep_roe_reduce_block_size = 1792
   cfg.compile.save_regions = ("attention.inner_attention", "moe.roe_routing")
   graph_split = cfg.compile.graph_split

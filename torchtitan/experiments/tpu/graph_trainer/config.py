@@ -122,6 +122,11 @@ class GraphSplitterConfig:
   # the routed-token gathers. Values are unchanged. Applies to layers that
   # have both an MoE and Splash; raises if no layer does.
   expert_all_gathers_under_splash: bool = False
+  # With ``expert_all_gathers_under_splash`` only: also join the expert
+  # all-gathers of layers without Splash (Qwen3.5 GatedDeltaNet layers) with
+  # their Tokamax GDN forward output. Rejected without
+  # ``expert_all_gathers_under_splash``.
+  expert_all_gathers_under_gdn: bool = False
   # ``fsdp_pipeline`` only: which collectives move to the neighbouring
   # executables, parameter all-gathers ("ag") and/or gradient reductions
   # ("rs"). The rest stay with their layer, as in ``by_layer``. ``None``
@@ -144,8 +149,10 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   memory_policy: TpuGraphTrainerMemoryPolicy = "default"
   # ``tpu_selective`` and ``tpu_selective_and_offload`` only: full recompute,
   # except these save regions, whose values are saved for backward in every
-  # layer: "moe.routing", "attention.inner_attention" and "feed_forward.w2"
-  # (see ``experiments/tpu/components/remat_regions.py``).
+  # layer: "moe.routing", "attention.inner_attention", "feed_forward.w2" and
+  # "gated_delta" (Tokamax KDA/GDN forward outputs and residuals; see
+  # ``experiments/tpu/components/remat_regions.py`` and
+  # ``tpu_memory_policy.SAVE_REGIONS``).
   save_regions: tuple[str, ...] = ()
   # ``tpu_selective`` and ``tpu_selective_and_offload`` only: save regions to
   # save only in their last N transformer layers, which backward reaches
@@ -190,6 +197,13 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # slice. Patterns match parameter FQNs; an empty tuple disables the rewrite.
   fsdp_allreduce_slice_parameter_patterns: tuple[str, ...] = ()
   fsdp_allreduce_slice_max_input_bytes: int = 0
+  # Accumulate microbatch gradients with one grouped ``torch._foreach_add_``
+  # per dtype/device instead of one add per parameter.
+  foreach_grad_accum: bool = False
+  # ``tpu_selective_and_offload`` without scan only (experimental): offload the
+  # saved values of this many GatedDeltaNet layers not kept in HBM to CPU host
+  # RAM (evenly spaced). Slower than keeping them in HBM in measured runs.
+  offload_gdn_layers: int = 0
 
 
 def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
@@ -223,6 +237,14 @@ def _validate_graph_split(config: "TpuGraphTrainer.Config") -> None:
   graph_split = config.compile.graph_split
   # Knobs that would leave the split unchanged are rejected, so a sweep cannot
   # record a no-op arm as a real result.
+  if (
+      graph_split.expert_all_gathers_under_gdn
+      and not graph_split.expert_all_gathers_under_splash
+  ):
+    raise ValueError(
+        "compile.graph_split.expert_all_gathers_under_gdn requires "
+        "compile.graph_split.expert_all_gathers_under_splash"
+    )
   kinds = graph_split.pipeline_kinds
   if kinds is None:
     return
@@ -264,6 +286,24 @@ def _validate_tpu_selective(config: "TpuGraphTrainer.Config") -> None:
           "compile.save_last_n_layers"
       )
   resolve_save_regions(save_regions, last_n_layers, policy)
+
+
+def _validate_offload_gdn_layers(config: "TpuGraphTrainer.Config") -> None:
+  compile_config = config.compile
+  offload_gdn_layers = compile_config.offload_gdn_layers
+  if offload_gdn_layers < 0:
+    raise ValueError(
+        f"compile.offload_gdn_layers must be >= 0, got {offload_gdn_layers}"
+    )
+  if offload_gdn_layers and (
+      compile_config.memory_policy != "tpu_selective_and_offload"
+      or compile_config.use_scan_layers
+  ):
+    raise ValueError(
+        "compile.offload_gdn_layers only applies to "
+        "compile.memory_policy='tpu_selective_and_offload' without "
+        "--compile.use-scan-layers"
+    )
 
 
 def _validate_scan_offload(config: "TpuGraphTrainer.Config") -> None:
@@ -428,6 +468,7 @@ def apply_tpu_graph_trainer_model_transforms(
     )
   _validate_tpu_selective(config)
   _validate_scan_offload(config)
+  _validate_offload_gdn_layers(config)
 
   if not compile_config.use_scan_layers:
     return

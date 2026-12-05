@@ -529,6 +529,7 @@ def _selective_config(
             save_regions=save_regions,
             save_last_n_layers=last_n_layers or {},
             use_scan_layers=False,
+            offload_gdn_layers=0,
         ),
         parallelism=_parallelism("always"),
     )
@@ -901,6 +902,81 @@ class TestSplashAttentionRegion(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "does not return"):
             select_splash_attention(gm)
+
+    def test_gated_delta_save_region(self) -> None:
+        from torchtitan.experiments.tpu.graph_trainer import (
+            tpu_memory_policy as policy_lib,
+        )
+
+        self.assertIn("gated_delta", policy_lib.SAVE_REGIONS)
+
+        # A test-only namespace, so this fake schema never collides with the
+        # real tt_qwen35 ops that tokamax_gated_delta registers in-process.
+        lib = torch.library.Library("tt_qwen35_test_policy", "FRAGMENT")
+        self.addCleanup(lib._destroy)
+        lib.define("gdn_fwd_res(Tensor x) -> (Tensor, Tensor)")
+        lib.define("rms_norm_gated_fwd(Tensor x) -> Tensor")
+        ns = torch.ops.tt_qwen35_test_policy
+        patcher = mock.patch.object(
+            policy_lib,
+            "GATED_DELTA_OP_PREFIXES",
+            ("tt_qwen35_test_policy::gdn_",),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        nodes = []
+        norms = []
+        for layer_id in range(4):
+            n = graph.call_function(ns.gdn_fwd_res.default, args=(x,))
+            n.meta["custom"] = {"module_fqn": f"layers.{layer_id}.attn"}
+            nodes.append(n)
+            norm = graph.call_function(ns.rms_norm_gated_fwd.default, args=(x,))
+            norm.meta["custom"] = {"module_fqn": f"layers.{layer_id}.attn.norm"}
+            norms.append(norm)
+        graph.output((*nodes, *norms))
+        gm = torch.fx.GraphModule(nn.Module(), graph)
+
+        found = policy_lib.select_gated_delta(gm)
+        self.assertEqual(found, nodes)
+        self.assertEqual([_get_layer_id(n) for n in found], [0, 1, 2, 3])
+        offloaded = policy_lib._select_offload_gdn_nodes(
+            gm, {found[3]}, num_offload_layers=2
+        )
+        # Layer 3 stays in HBM; of the rest, the evenly spaced first and last
+        # are offloaded with their gated RMSNorm.
+        self.assertEqual(offloaded, {nodes[0], nodes[2], norms[0], norms[2]})
+        self.assertEqual(
+            policy_lib._select_offload_gdn_nodes(gm, set(), 0), set()
+        )
+
+    def test_offload_gdn_layers_reaches_the_policy(self) -> None:
+        from torchtitan.experiments.tpu.graph_trainer import (
+            tpu_memory_policy as policy_lib,
+        )
+
+        torch.manual_seed(0)
+        traced, _ = _trace_toy(_MoEToy(_splash_cores()))
+        remove_parameter_gradient_markers_pass(traced.gm, traced.example_inputs)
+        config = _selective_config((), {"attention.inner_attention": 2})
+        config.compile.cpu_offload_budget_gb = 100.0
+        config.compile.full_recompute_save_ops = ""
+        config.compile.offload_gdn_layers = 3
+        with (
+            mock.patch.object(cpu_offload, "_MIN_OFFLOAD_BYTES", 0),
+            mock.patch.object(
+                policy_lib,
+                "_select_offload_gdn_nodes",
+                wraps=policy_lib._select_offload_gdn_nodes,
+            ) as select_spy,
+        ):
+            MEMORY_POLICY_REGISTRY["tpu_selective_and_offload"](
+                traced.gm, config=config
+            )
+        select_spy.assert_called_once()
+        self.assertEqual(select_spy.call_args.args[2], 3)
 
 
 class _RoeDispatchMoE(nn.Module):

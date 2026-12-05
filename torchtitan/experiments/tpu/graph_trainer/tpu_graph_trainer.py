@@ -19,6 +19,7 @@ Note there are 2 ways of compiling the optimizer graph on TPU:
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -631,7 +632,13 @@ class TpuGraphTrainer(GraphTrainer):
         # Sum, not assign, so gradient accumulation keeps every microbatch.
         # Each microbatch loss is divided by the whole step's token count, so
         # the sum is the full-batch mean.
-        accumulate_param_grads_(*_unique_param_grads(params, outputs.grads))
+        uniq_params, uniq_grads = _unique_param_grads(params, outputs.grads)
+        if self.config.compile.foreach_grad_accum:
+            _accumulate_param_grads_foreach_(
+                uniq_params, uniq_grads, accumulate_param_grads_
+            )
+        else:
+            accumulate_param_grads_(uniq_params, uniq_grads)
 
         return outputs.loss
 
@@ -943,6 +950,77 @@ def _make_fwd_bwd_adamw_fn(
         )
 
     return fwd_bwd_adamw
+
+
+def _accumulate_param_grads_foreach_(
+    params: Sequence[torch.Tensor],
+    grads: Sequence[torch.Tensor | None],
+    fallback_fn: Callable[..., None],
+) -> None:
+    """Accumulates ``grads`` into ``param.grad`` with ``torch._foreach_add_``.
+
+    Pairs whose existing ``param.grad`` matches ``grad`` in (local) shape,
+    stride, dtype, device and DTensor mesh/placements are summed in place, one
+    ``_foreach_add_`` per ``(device, dtype)`` group. Everything else (no
+    ``param.grad`` yet, or any layout mismatch) goes to ``fallback_fn``, which
+    must have ``accumulate_param_grads_``'s semantics.
+    """
+    fallback_params: list[torch.Tensor] = []
+    fallback_grads: list[torch.Tensor | None] = []
+    grouped_dst: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = (
+        collections.defaultdict(list)
+    )
+    grouped_src: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = (
+        collections.defaultdict(list)
+    )
+    for param, grad in zip(params, grads, strict=True):
+        if grad is None:
+            continue
+        p_grad = param.grad
+        if p_grad is None:
+            fallback_params.append(param)
+            fallback_grads.append(grad)
+            continue
+        if isinstance(p_grad, DTensor) and isinstance(grad, DTensor):
+            if (
+                p_grad.device_mesh == grad.device_mesh
+                and p_grad.placements == grad.placements
+            ):
+                dst_t = p_grad._local_tensor
+                src_t = grad._local_tensor
+                if (
+                    dst_t.shape == src_t.shape
+                    and dst_t.stride() == src_t.stride()
+                    and dst_t.dtype == src_t.dtype
+                    and dst_t.device == src_t.device
+                ):
+                    key = (dst_t.device, dst_t.dtype)
+                    grouped_dst[key].append(dst_t)
+                    grouped_src[key].append(src_t)
+                    continue
+            fallback_params.append(param)
+            fallback_grads.append(grad)
+        elif not isinstance(p_grad, DTensor) and not isinstance(grad, DTensor):
+            if (
+                p_grad.shape == grad.shape
+                and p_grad.stride() == grad.stride()
+                and p_grad.dtype == grad.dtype
+                and p_grad.device == grad.device
+            ):
+                key = (p_grad.device, p_grad.dtype)
+                grouped_dst[key].append(p_grad)
+                grouped_src[key].append(grad)
+                continue
+            fallback_params.append(param)
+            fallback_grads.append(grad)
+        else:
+            fallback_params.append(param)
+            fallback_grads.append(grad)
+
+    for key, dst_list in grouped_dst.items():
+        torch._foreach_add_(dst_list, grouped_src[key])
+    if fallback_params:
+        fallback_fn(fallback_params, fallback_grads)
 
 
 def _dump_weight_stats(model_parts) -> None:

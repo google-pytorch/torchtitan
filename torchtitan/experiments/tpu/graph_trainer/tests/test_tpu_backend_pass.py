@@ -377,5 +377,68 @@ class PartitionDonationTest(absltest.TestCase):
 
     self.assertIs(gm._tpu_executable, executable)
 
+  def test_demote_unused_gdn_residuals_rewrites_only_dead_residuals(self):
+    # A test-only namespace, so these fake schemas never collide with the real
+    # tt_qwen35 ops that tokamax_gated_delta registers in the same process.
+    lib = torch.library.Library("tt_qwen35_test_demote", "FRAGMENT")
+    self.addCleanup(lib._destroy)  # pylint: disable=protected-access
+    lib.define("gdn_fwd_res(Tensor x) -> (Tensor, Tensor)")
+    lib.define("gdn_fwd(Tensor x) -> Tensor")
+    ns = torch.ops.tt_qwen35_test_demote
+    self.enter_context(
+        mock.patch.dict(
+            tpu_backend_pass._GDN_RES_TO_PRIMAL,
+            {"tt_qwen35_test_demote::gdn_fwd_res": (
+                "tt_qwen35_test_demote::gdn_fwd"
+            )},
+        )
+    )
+
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.empty(2, 4)
+
+    dead_res = graph.call_function(ns.gdn_fwd_res.default, args=(x,))
+    dead_out = graph.call_function(operator.getitem, args=(dead_res, 0))
+    dead_out.meta["val"] = torch.empty(2, 4)
+    dead_unused = graph.call_function(operator.getitem, args=(dead_res, 1))
+    dead_unused.meta["val"] = torch.empty(2, 4)
+
+    live_res = graph.call_function(ns.gdn_fwd_res.default, args=(dead_out,))
+    live_out = graph.call_function(operator.getitem, args=(live_res, 0))
+    live_saved = graph.call_function(operator.getitem, args=(live_res, 1))
+    graph.output((live_out, live_saved))
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    tpu_backend_pass._demote_unused_gdn_residuals_pass(gm)
+    nodes = list(gm.graph.nodes)
+    call_names = [
+        n.target.name()
+        for n in nodes
+        if n.op == "call_function"
+        and isinstance(n.target, torch._ops.OpOverload)
+    ]
+    self.assertEqual(
+        call_names,
+        [
+            "tt_qwen35_test_demote::gdn_fwd",
+            "tt_qwen35_test_demote::gdn_fwd_res",
+        ],
+    )
+    # The dead residual node and both of its getitems are erased.
+    for erased in (dead_res, dead_out, dead_unused):
+      self.assertNotIn(erased, nodes)
+    primal = next(
+        n for n in nodes if n.target is ns.gdn_fwd.default
+    )
+    self.assertEqual(primal.meta["val"].shape, (2, 4))
+    # The live node keeps its residual: its index-1 getitem still feeds the
+    # output, and it now reads the primal-only op's output.
+    self.assertIn(live_saved, nodes)
+    self.assertEqual(live_saved.args, (live_res, 1))
+    self.assertEqual(list(live_saved.users), [gm.graph.output_node()])
+    self.assertEqual(live_res.args, (primal,))
+
+
 if __name__ == "__main__":
   absltest.main()

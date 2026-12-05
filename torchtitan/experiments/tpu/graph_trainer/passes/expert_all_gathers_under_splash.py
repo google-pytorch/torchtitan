@@ -51,6 +51,7 @@ from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
 )
 from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
     _is_splash_forward_op,
+    is_gated_delta_op,
 )
 from torchtitan.tools.logging import logger
 
@@ -77,13 +78,32 @@ def _is_gathered_expert_weight(node: torch.fx.Node) -> bool:
     )
 
 
-def _is_splash_output(node: torch.fx.Node) -> bool:
-    return (
-        node.op == "call_function"
-        and node.target is operator.getitem
+def _is_gdn_forward_op(target: object) -> bool:
+    """Whether ``target`` is a Tokamax KDA/GDN forward (not backward) op."""
+    return is_gated_delta_op(target) and "_bwd" not in target.name()
+
+
+def _is_splash_output(node: torch.fx.Node, under_gdn: bool = False) -> bool:
+    """Whether ``node`` is the primal output of an anchor forward op.
+
+    That is ``getitem(splash_or_gdn_fwd, 0)``, or, under ``under_gdn``
+    (``compile.graph_split.expert_all_gathers_under_gdn``), a GDN forward
+    that returns a single tensor (the primal-only ops
+    ``_demote_unused_gdn_residuals_pass`` produces).
+    """
+    if node.op != "call_function":
+        return False
+    if under_gdn and _is_gdn_forward_op(node.target):
+        return isinstance(node.meta.get("val"), torch.Tensor)
+    if not (
+        node.target is operator.getitem
         and node.args[1] == 0
         and isinstance(node.args[0], torch.fx.Node)
-        and _is_splash_forward_op(node.args[0].target)
+    ):
+        return False
+    src_target = node.args[0].target
+    return _is_splash_forward_op(src_target) or (
+        under_gdn and _is_gdn_forward_op(src_target)
     )
 
 
@@ -110,7 +130,21 @@ def _reads(node: torch.fx.Node, anchor: torch.fx.Node, order: dict) -> bool:
     return False
 
 
-def apply_expert_all_gathers_under_splash(gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
+def apply_expert_all_gathers_under_splash(
+    gm: torch.fx.GraphModule, *, under_gdn: bool = False
+) -> torch.fx.GraphModule:
+    """Joins each layer's gathered expert weights with its anchor output.
+
+    Args:
+        gm: The joint graph, modified in place.
+        under_gdn: Also anchor under the Tokamax GDN forward ops. Qwen3.5's
+            GatedDeltaNet layers have no Splash attention, so by default their
+            expert all-gathers have no compute to hide under
+            (``compile.graph_split.expert_all_gathers_under_gdn``).
+
+    Returns:
+        ``gm``.
+    """
     gathered: dict[tuple, list[torch.fx.Node]] = defaultdict(list)
     splash: dict[tuple, torch.fx.Node] = {}
     for node in gm.graph.nodes:
@@ -118,7 +152,7 @@ def apply_expert_all_gathers_under_splash(gm: torch.fx.GraphModule) -> torch.fx.
             continue
         if _is_gathered_expert_weight(node):
             gathered[_layer_copy(node)].append(node)
-        elif _is_splash_output(node):
+        elif _is_splash_output(node, under_gdn):
             splash[_layer_copy(node)] = node
 
     order = {node: index for index, node in enumerate(gm.graph.nodes)}

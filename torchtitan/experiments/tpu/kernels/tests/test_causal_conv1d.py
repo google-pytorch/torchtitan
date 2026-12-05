@@ -13,7 +13,9 @@ import numpy as np
 import torch
 from torch.distributed.tensor import DTensor
 import torch.nn.functional as F
+from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.testing import base_device_test
+from torchtitan.experiments.tpu.testing import test_utils
 from torchtitan.experiments.tpu.kernels import causal_conv1d
 from torchtitan.experiments.tpu.kernels import pallas_vmem
 
@@ -427,6 +429,18 @@ class CausalConv1dInterpretTest(parameterized.TestCase):
   inputs exercise multi-tile halos, including document boundaries on, just
   before and just after tile edges.
   """
+
+  def setUp(self):
+    super().setUp()
+    # CPU-only: these tests create JAX arrays and devices, which would claim
+    # the TPU system with JAX's options before torch_tpu creates its PjRt
+    # client, failing the TPU tests in the same process ("options in the
+    # parameter list does not match the one of the existing tpu system").
+    if (
+        test_utils.resolve_device_type()
+        != device_type.AcceleratorDeviceType.CPU
+    ):
+      self.skipTest("Pallas-interpret tests run with --device=cpu only.")
 
   def _run(self, seq_len, width, seg_starts):
     batch, channels = 2, 128

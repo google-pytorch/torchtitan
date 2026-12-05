@@ -360,7 +360,7 @@ def _maybe_dual_sc_mlir_rewrite():
                     use_stablehlo_bounds=use_stablehlo_bounds,
                 )
                 mlir_text = tpu_torch_compile.serialize_mlir_text(
-                    mod, enable_debug_info=False
+                    mod, enable_debug_info=True
                 )
                 donated = list(donated_inputs) if donated_inputs else []
                 if donated:

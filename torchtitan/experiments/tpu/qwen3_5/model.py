@@ -116,6 +116,7 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
       *,
       full_positions: torch.Tensor | None = None,
       full_segment_ids: torch.Tensor | None = None,
+      token_mask: torch.Tensor | None = None,
   ) -> torch.Tensor:
     layer_mask = (
         attention_masks[self.attn_mask_key]
@@ -139,7 +140,8 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
 
     h_TD = self.ffn_norm(x_TD)
     if self.moe_enabled:
-      x_TD = x_TD + self.moe(h_TD)
+      moe_kwargs = {"token_mask": token_mask} if token_mask is not None else {}
+      x_TD = x_TD + self.moe(h_TD, **moe_kwargs)
     else:
       x_TD = x_TD + self.feed_forward(h_TD)
     return x_TD
@@ -195,9 +197,10 @@ class TpuQwen35Model(Qwen35Model):
       positions: torch.Tensor | None = None,
       cp_full_positions: torch.Tensor | None = None,
       cp_full_segment_ids: torch.Tensor | None = None,
+      token_mask: torch.Tensor | None = None,
       **kwargs,
   ):
-    """``Qwen35Model.forward`` plus the CP document-boundary inputs.
+    """``Qwen35Model.forward`` plus CP document-boundary and MoE padding inputs.
 
     Args:
       tokens: Token ids (or embeddings when ``tok_embeddings`` is ``None``).
@@ -211,12 +214,21 @@ class TpuQwen35Model(Qwen35Model):
       cp_full_segment_ids: Under context parallelism, the whole sequence's
         segment_ids in the CP attention's layout (computed once by
         ``cp_shard``). Used by the full-attention layers.
+      token_mask: Optional bool mask of real (non-padding) tokens of this
+        rank, ``[T]`` or ``[B, L]`` (flattened). MoE layers route padding to no
+        expert, so the grouped matmuls skip the padded tail, and zero the
+        padded rows. EP=1 only. Under CP the caller passes this rank's shard
+        in the same (head-tail) token order as ``tokens``.
       **kwargs: Upstream's multimodal arguments.
 
     Returns:
       As upstream.
     """
-    if cp_full_positions is None and cp_full_segment_ids is None:
+    if (
+        cp_full_positions is None
+        and cp_full_segment_ids is None
+        and token_mask is None
+    ):
       return super().forward(
           tokens,
           attention_masks=attention_masks,
@@ -228,10 +240,11 @@ class TpuQwen35Model(Qwen35Model):
     )
     if unsupported:
       raise NotImplementedError(
-          "cp_full_positions / cp_full_segment_ids support text-only batches;"
-          f" got {unsupported}."
+          "cp_full_positions / cp_full_segment_ids / token_mask support"
+          f" text-only batches; got {unsupported}."
       )
-    # Text-only `Qwen35Model.forward` that also passes the CP inputs.
+    # Text-only `Qwen35Model.forward` that also passes the CP and token_mask
+    # inputs.
     with spmd_local_context("dp"):
       x = (
           self.tok_embeddings(tokens)
@@ -251,6 +264,7 @@ class TpuQwen35Model(Qwen35Model):
           positions,
           full_positions=cp_full_positions,
           full_segment_ids=cp_full_segment_ids,
+          token_mask=token_mask,
       )
     x = self.norm(x) if self.norm is not None else x
     if self._skip_lm_head:

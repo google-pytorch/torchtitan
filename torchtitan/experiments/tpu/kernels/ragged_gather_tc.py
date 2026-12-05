@@ -62,7 +62,7 @@ _RAGGED_GATHER_TC_NUM_BUFFERS = 2
 _RAGGED_GATHER_REDUCE_TC_NUM_BUFFERS = 4
 _RAGGED_GATHER_REDUCE_TC_LOOKAHEAD = _RAGGED_GATHER_REDUCE_TC_NUM_BUFFERS - 2
 _RAGGED_GATHER_REDUCE_TC_ISSUE_UNROLL = 64
-_RAGGED_GATHER_REDUCE_TC_REDUCE_UNROLL = 8
+_RAGGED_GATHER_REDUCE_TC_REDUCE_UNROLL = 16
 _RAGGED_GATHER_REDUCE_TC_ALIGN = 128
 _RAGGED_GATHER_REDUCE_TC_SEARCH_CHUNK = 64
 _RAGGED_GATHER_REDUCE_TC_BLOCK_FIELDS = 4
@@ -195,6 +195,24 @@ def packed_stable_sort(
       jnp.int32
   )
   return (sorted_packed >> shift).astype(jnp.int32), sorted_positions
+
+
+def _sort_slots_by_expert(
+    ids_flat_M: jax.Array, num_experts: int
+) -> tuple[jax.Array, jax.Array]:
+  """Stable sort of the routed slots by expert id, padding routes last.
+
+  A router that masks padding tokens (``token_mask``) marks their routes with
+  an id past the last expert (``num_experts + 1``). They are clamped to the
+  sentinel ``num_experts`` so they sort after every real expert, take no slot
+  in any rank's window and count toward no expert. The packed sort key must
+  also reserve the sentinel's bits: with ``max_key = num_experts - 1`` an id of
+  ``num_experts + 1`` can carry past the 32-bit packed key (e.g. 512 experts
+  and ``2**22 < M <= 2**23`` slots), wrapping a padding route onto expert 1.
+  Real ids (``< num_experts``) sort exactly as before.
+  """
+  key_M = jnp.minimum(ids_flat_M.astype(jnp.int32), jnp.int32(num_experts))
+  return packed_stable_sort(key_M, num_experts)
 
 
 def _sorted_expert_offsets(
@@ -801,9 +819,13 @@ def ragged_gather_reduce_tc(
       b = blk % num_buffers
       _, _, token_start, num_tokens = _block(blk)
 
-      @pl.loop(0, num_tokens)
-      def _zero_token(t):
-        vmem_ref[b, t, :, :] = jnp.zeros((dim0, dim1), x.dtype)
+      # A few large static-size stores instead of one loop trip per token.
+      def _zero_rows(off, size):
+        vmem_ref[b, pl.ds(off, size), :, :] = jnp.zeros(
+            (size, dim0, dim1), x.dtype
+        )
+
+      _pow2_chunks(num_tokens, _zero_rows)
 
       base = _slot_base(blk)
 
@@ -1144,6 +1166,84 @@ def _repack_2d_to_3d_valid_tc(
 # --- PyTorch <-> JAX Custom Operators (@pallas.jax_op) ---
 
 
+def _roe_window_routing_metadata(
+    ids_flat_M: jax.Array,
+    ep_rank_1: jax.Array,
+    *,
+    num_experts: int,
+    ep_size: int,
+    top_k: int,
+    num_out_tokens: int,
+    cap: int,
+    reduce_block_size: int,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  """Ring-of-Experts routing keeping only this shard's ``[cap]`` window.
+
+  Every table after the expert sort covers only this rank's window
+  ``[start, start + cap)`` of the sorted slots (as MaxText's
+  ``moe_tc_window_routing``): the token ids are ``[cap]`` and the returned
+  ``start`` is 0, so the reduce metadata sorts and scans ``cap`` instead of
+  ``M = G * top_k`` slots. The gather and reduce outputs are bitwise identical
+  to the full-``M`` version.
+  """
+  sorted_experts_M, slot_order_M = _sort_slots_by_expert(
+      ids_flat_M, num_experts
+  )
+  group_offsets_Ep1 = _sorted_expert_offsets(sorted_experts_M, num_experts)
+  shard_idx = ep_rank_1[0].astype(jnp.int32)
+  local_num_experts = num_experts // ep_size
+  local_offsets_ep1 = jax.lax.dynamic_slice_in_dim(
+      group_offsets_Ep1,
+      shard_idx * local_num_experts,
+      local_num_experts + 1,
+      axis=0,
+  )
+  start = local_offsets_ep1[0]
+  clamped_offsets_ep1 = jnp.minimum(local_offsets_ep1, start + cap)
+  local_group_sizes_e = jnp.diff(clamped_offsets_ep1).astype(jnp.int32)
+  count = (clamped_offsets_ep1[local_num_experts] - start).astype(jnp.int32)
+
+  # Rows past `count` hold other shards' slots or padding; every consumer
+  # masks them with `count`.
+  if ids_flat_M.shape[0] > 0:
+    window_slot_order_cap = jax.lax.dynamic_slice_in_dim(
+        jnp.pad(slot_order_M.astype(jnp.int32), (0, cap)), start, cap, axis=0
+    )
+  else:
+    window_slot_order_cap = jnp.zeros((cap,), dtype=jnp.int32)
+  token_ids_sorted_cap = window_slot_order_cap // top_k
+  meta = ragged_gather_reduce_tc_metadata(
+      token_ids_sorted_cap,
+      0,
+      count,
+      top_k=top_k,
+      block_size=reduce_block_size,
+      num_out_tokens=num_out_tokens,
+      packed_sort=True,
+  )
+  # Tables are sliced to this shard's [cap] window, so window start is always 0.
+  start_count_2 = jnp.stack([jnp.int32(0), count]).astype(jnp.int32)
+  return (
+      local_group_sizes_e,
+      token_ids_sorted_cap,
+      window_slot_order_cap,
+      start_count_2,
+      meta.src_rows,
+      meta.tokens,
+      meta.blocks,
+  )
+
+
+# @pallas.jax_op requires positional static args; _roe_window_routing_metadata
+# uses keyword-only args for readability and direct unit-test calls.
 @pallas.jax_op("tt_moe::roe_routing_metadata")
 def _roe_routing_metadata_tpu(
     ids_flat_M: jax.Array,
@@ -1163,59 +1263,22 @@ def _roe_routing_metadata_tpu(
     jax.Array,
     jax.Array,
 ]:
-  m = ids_flat_M.shape[0]
-  sorted_experts_M, slot_order_M = packed_stable_sort(
-      ids_flat_M, num_experts - 1
-  )
-  group_offsets_Ep1 = _sorted_expert_offsets(sorted_experts_M, num_experts)
-
-  shard_idx = ep_rank_1[0].astype(jnp.int32)
-  local_num_experts = num_experts // ep_size
-  local_offsets_ep1 = jax.lax.dynamic_slice_in_dim(
-      group_offsets_Ep1,
-      shard_idx * local_num_experts,
-      local_num_experts + 1,
-      axis=0,
-  )
-  start = local_offsets_ep1[0]
-  clamped_offsets_ep1 = jnp.minimum(local_offsets_ep1, start + cap)
-  local_group_sizes_e = jnp.diff(clamped_offsets_ep1).astype(jnp.int32)
-  count = (clamped_offsets_ep1[local_num_experts] - start).astype(jnp.int32)
-
-  token_ids_sorted_M = (slot_order_M // top_k).astype(jnp.int32)
-  iota_cap = jnp.arange(cap, dtype=jnp.int32)
-  valid_cap = iota_cap < count
-  if m > 0:
-    safe_idx = jnp.where(valid_cap, jnp.minimum(start + iota_cap, m - 1), 0)
-    window_slot_order_cap = slot_order_M[safe_idx].astype(jnp.int32)
-  else:
-    window_slot_order_cap = jnp.zeros((cap,), dtype=jnp.int32)
-
-  meta = ragged_gather_reduce_tc_metadata(
-      token_ids_sorted_M,
-      start,
-      count,
+  return _roe_window_routing_metadata(
+      ids_flat_M,
+      ep_rank_1,
+      num_experts=num_experts,
+      ep_size=ep_size,
       top_k=top_k,
-      block_size=reduce_block_size,
       num_out_tokens=num_out_tokens,
-      packed_sort=True,
-  )
-  start_count_2 = jnp.stack([start, count]).astype(jnp.int32)
-  return (
-      local_group_sizes_e,
-      token_ids_sorted_M,
-      window_slot_order_cap,
-      start_count_2,
-      meta.src_rows,
-      meta.tokens,
-      meta.blocks,
+      cap=cap,
+      reduce_block_size=reduce_block_size,
   )
 
 
 @pallas.jax_op("tt_moe::roe_gather_fwd")
 def _roe_gather_fwd(
     x_all_GD: jax.Array,
-    token_ids_sorted_M: jax.Array,
+    token_ids_sorted_cap: jax.Array,
     start_count_2: jax.Array,
     cap: int,
     gather_block_size: int,
@@ -1243,8 +1306,8 @@ def _roe_gather_fwd(
     )
     return ragged_gather_tc(
         x3d,
-        token_ids_sorted_M,
-        start=start_count_2[0],
+        token_ids_sorted_cap,
+        start=start_count_2[0],  # Always 0 for window-sliced tables.
         num_tokens=start_count_2[1],
         max_out_tokens=cap,
         block_size=eff_block,
@@ -1252,8 +1315,8 @@ def _roe_gather_fwd(
     )
   out3d = ragged_gather_tc(
       x3d,
-      token_ids_sorted_M,
-      start=start_count_2[0],
+      token_ids_sorted_cap,
+      start=start_count_2[0],  # Always 0 for window-sliced tables.
       num_tokens=start_count_2[1],
       max_out_tokens=cap,
       block_size=gather_block_size,
@@ -1303,7 +1366,7 @@ def _roe_gather_bwd(
 def _roe_unsort_fwd(
     routed_output_RD: jax.Array,
     scores_flat_M: jax.Array,
-    token_ids_sorted_M: jax.Array,
+    token_ids_sorted_cap: jax.Array,
     window_slot_order_cap: jax.Array,
     start_count_2: jax.Array,
     src_rows: jax.Array,
@@ -1335,7 +1398,7 @@ def _roe_unsort_fwd(
       tokens=tokens,
       blocks=blocks,
       block_size=reduce_block_size,
-      num_indices=token_ids_sorted_M.shape[0],
+      num_indices=token_ids_sorted_cap.shape[0],
   )
   out3d = ragged_gather_reduce_tc(
       _repack_2d_to_3d_valid_tc(routed_output_RD, count),
@@ -1354,7 +1417,7 @@ def _roe_unsort_bwd(
     grad_partial_GD: jax.Array,
     routed_output_RD: jax.Array,
     scores_flat_M: jax.Array,
-    token_ids_sorted_M: jax.Array,
+    token_ids_sorted_cap: jax.Array,
     window_slot_order_cap: jax.Array,
     start_count_2: jax.Array,
     gather_block_size: int,
@@ -1362,7 +1425,7 @@ def _roe_unsort_bwd(
 ) -> tuple[jax.Array, jax.Array]:
   cap, d_dim = routed_output_RD.shape
   m = scores_flat_M.shape[0]
-  start = start_count_2[0]
+  start = start_count_2[0]  # Always 0 for window-sliced tables.
   count = start_count_2[1]
 
   # ``grad_partial_GD`` is ``[G, D]`` or, with the 3D token layout,
@@ -1385,7 +1448,7 @@ def _roe_unsort_bwd(
     )
     g_gathered_RD = ragged_gather_tc(
         grad_partial_3d,
-        token_ids_sorted_M,
+        token_ids_sorted_cap,
         start=start,
         num_tokens=count,
         max_out_tokens=cap,
@@ -1395,7 +1458,7 @@ def _roe_unsort_bwd(
   else:
     g_gathered_3d = ragged_gather_tc(
         grad_partial_3d,
-        token_ids_sorted_M,
+        token_ids_sorted_cap,
         start=start,
         num_tokens=count,
         max_out_tokens=cap,
@@ -1439,7 +1502,7 @@ def _roe_unsort_setup_context(ctx, inputs, output):
   (
       routed_output_RD,
       scores_flat_M,
-      token_ids_sorted_M,
+      token_ids_sorted_cap,
       window_slot_order_cap,
       start_count_2,
       _src_rows,
@@ -1455,7 +1518,7 @@ def _roe_unsort_setup_context(ctx, inputs, output):
   ctx.save_for_backward(
       routed_output_RD,
       scores_flat_M,
-      token_ids_sorted_M,
+      token_ids_sorted_cap,
       window_slot_order_cap,
       start_count_2,
   )
@@ -1467,7 +1530,7 @@ def _roe_unsort_backward(ctx, grad_partial_GD):
   (
       routed_output_RD,
       scores_flat_M,
-      token_ids_sorted_M,
+      token_ids_sorted_cap,
       window_slot_order_cap,
       start_count_2,
   ) = ctx.saved_tensors
@@ -1475,7 +1538,7 @@ def _roe_unsort_backward(ctx, grad_partial_GD):
       grad_partial_GD.contiguous(),
       routed_output_RD,
       scores_flat_M,
-      token_ids_sorted_M,
+      token_ids_sorted_cap,
       window_slot_order_cap,
       start_count_2,
       ctx.gather_block_size,
@@ -1578,7 +1641,17 @@ def roe_compute_routing(
     torch.Tensor,
     torch.Tensor,
 ]:
-  """Computes Ring-of-Experts Pallas TC routing metadata on TPU."""
+  """Computes Ring-of-Experts Pallas TC routing metadata on TPU.
+
+  Returns a 7-tuple of ``int32`` tensors for this rank's ``[cap]`` window:
+    - ``local_group_sizes_e``: ``[E_local]`` routed slots per local expert.
+    - ``token_ids_sorted_cap``: ``[cap]`` global token ids in sorted slot order.
+    - ``window_slot_order_cap``: ``[cap]`` flat slot indices in ``[0, M)``.
+    - ``start_count_2``: ``[2]`` window ``[0, count]`` (``start`` is always 0).
+    - ``src_rows``: ``[slots_len]`` compacted source row indices for reduce.
+    - ``tokens``: ``[slots_len]`` compacted output token indices for reduce.
+    - ``blocks``: ``[1 + 4 * max_blocks]`` VMEM block table for reduce.
+  """
   if ids_flat_M.dtype != torch.int32:
     ids_flat_M = ids_flat_M.to(torch.int32)
   if ep_rank_1.dtype != torch.int32:
@@ -1606,7 +1679,7 @@ class _RoESortGather(torch.autograd.Function):
   def forward(
       ctx,
       x_all_GD: torch.Tensor,
-      token_ids_sorted_M: torch.Tensor,
+      token_ids_sorted_cap: torch.Tensor,
       start_count_2: torch.Tensor,
       src_rows: torch.Tensor,
       tokens: torch.Tensor,
@@ -1618,14 +1691,14 @@ class _RoESortGather(torch.autograd.Function):
       zero_pad_tail: bool,
   ) -> torch.Tensor:
     ctx.save_for_backward(start_count_2, src_rows, tokens, blocks)
-    ctx.num_indices = token_ids_sorted_M.shape[0]
+    ctx.num_indices = token_ids_sorted_cap.shape[0]
     ctx.num_out_tokens = x_all_GD.shape[0]
     ctx.top_k = top_k
     ctx.reduce_block_size = reduce_block_size
     ctx.out_3d = x_all_GD.dim() == 3
     return _roe_gather_fwd(
         x_all_GD.contiguous(),
-        token_ids_sorted_M,
+        token_ids_sorted_cap,
         start_count_2,
         cap,
         gather_block_size,
@@ -1652,7 +1725,7 @@ class _RoESortGather(torch.autograd.Function):
 
 def roe_sort_gather(
     x_all_GD: torch.Tensor,
-    token_ids_sorted_M: torch.Tensor,
+    token_ids_sorted_cap: torch.Tensor,
     start_count_2: torch.Tensor,
     src_rows: torch.Tensor,
     tokens: torch.Tensor,
@@ -1670,7 +1743,7 @@ def roe_sort_gather(
   """
   return _RoESortGather.apply(
       x_all_GD,
-      token_ids_sorted_M,
+      token_ids_sorted_cap,
       start_count_2,
       src_rows,
       tokens,
@@ -1686,7 +1759,7 @@ def roe_sort_gather(
 def roe_unsort_combine(
     routed_output_RD: torch.Tensor,
     scores_flat_M: torch.Tensor,
-    token_ids_sorted_M: torch.Tensor,
+    token_ids_sorted_cap: torch.Tensor,
     window_slot_order_cap: torch.Tensor,
     start_count_2: torch.Tensor,
     src_rows: torch.Tensor,
@@ -1707,7 +1780,7 @@ def roe_unsort_combine(
   return _roe_unsort_fwd(
       routed_output_RD.contiguous(),
       scores_flat_M.contiguous(),
-      token_ids_sorted_M,
+      token_ids_sorted_cap,
       window_slot_order_cap,
       start_count_2,
       src_rows,
@@ -1734,7 +1807,7 @@ class _RoEUnsortReduce(torch.autograd.Function):
   def forward(
       ctx,
       routed_output_RD: torch.Tensor,
-      token_ids_sorted_M: torch.Tensor,
+      token_ids_sorted_cap: torch.Tensor,
       start_count_2: torch.Tensor,
       src_rows: torch.Tensor,
       tokens: torch.Tensor,
@@ -1745,16 +1818,18 @@ class _RoEUnsortReduce(torch.autograd.Function):
       reduce_block_size: int,
       out_3d: bool,
   ) -> torch.Tensor:
-    ctx.save_for_backward(token_ids_sorted_M, start_count_2)
+    ctx.save_for_backward(token_ids_sorted_cap, start_count_2)
     ctx.cap = routed_output_RD.shape[0]
     ctx.gather_block_size = gather_block_size
+    # When out_3d=True, returns (G, D / 128, 128), the kernel layout, so the EP
+    # reduce-scatter runs on it without a relayout copy of the gathered buffer.
     return _roe_gather_bwd(
         routed_output_RD.contiguous(),
         start_count_2,
         src_rows,
         tokens,
         blocks,
-        token_ids_sorted_M.shape[0],
+        token_ids_sorted_cap.shape[0],
         num_out_tokens,
         top_k,
         reduce_block_size,
@@ -1763,10 +1838,10 @@ class _RoEUnsortReduce(torch.autograd.Function):
 
   @staticmethod
   def backward(ctx, grad_partial_GD: torch.Tensor):
-    token_ids_sorted_M, start_count_2 = ctx.saved_tensors
+    token_ids_sorted_cap, start_count_2 = ctx.saved_tensors
     grad_routed_RD = _roe_gather_fwd(
         grad_partial_GD.contiguous(),
-        token_ids_sorted_M,
+        token_ids_sorted_cap,
         start_count_2,
         ctx.cap,
         ctx.gather_block_size,
@@ -1777,7 +1852,7 @@ class _RoEUnsortReduce(torch.autograd.Function):
 
 def roe_unsort_reduce(
     routed_output_RD: torch.Tensor,
-    token_ids_sorted_M: torch.Tensor,
+    token_ids_sorted_cap: torch.Tensor,
     start_count_2: torch.Tensor,
     src_rows: torch.Tensor,
     tokens: torch.Tensor,
@@ -1795,7 +1870,7 @@ def roe_unsort_reduce(
   """
   return _RoEUnsortReduce.apply(
       routed_output_RD,
-      token_ids_sorted_M,
+      token_ids_sorted_cap,
       start_count_2,
       src_rows,
       tokens,

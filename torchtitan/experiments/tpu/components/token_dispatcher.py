@@ -51,6 +51,7 @@ from torchtitan.experiments.tpu.kernels.route_score import route_score_grad
 from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
     MOE_EP_DISPATCH,
+    MOE_ROE_ROUTING,
     MOE_ROUTING,
 )
 from torchtitan.models.common.moe import _tokens_per_expert, RoutedExperts
@@ -1041,24 +1042,27 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         ids_i32_TK = topk_expert_ids_TK.to(torch.int32).contiguous()
         with annotate_region(MOE_ROUTING):
           ids_all_GK = _ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
-        (
-            num_global_tokens_per_local_expert_e,
-            token_ids_sorted_M,
-            window_slot_order_cap,
-            start_count_2,
-            src_rows,
-            tokens,
-            blocks,
-        ) = roe_compute_routing(
-            ids_all_GK.reshape(-1),
-            rank_idx_i32,
-            num_experts=self.num_experts,
-            ep_size=ep_size,
-            top_k=self.top_k,
-            num_out_tokens=g_tokens,
-            cap=cap,
-            reduce_block_size=reduce_block,
-        )
+        # Routing tables form the `moe.roe_routing` save region; inert unless
+        # `compile.save_regions` lists it.
+        with annotate_region(MOE_ROE_ROUTING):
+          (
+              num_global_tokens_per_local_expert_e,
+              token_ids_sorted_cap,
+              window_slot_order_cap,
+              start_count_2,
+              src_rows,
+              tokens,
+              blocks,
+          ) = roe_compute_routing(
+              ids_all_GK.reshape(-1),
+              rank_idx_i32,
+              num_experts=self.num_experts,
+              ep_size=ep_size,
+              top_k=self.top_k,
+              num_out_tokens=g_tokens,
+              cap=cap,
+              reduce_block_size=reduce_block,
+          )
         valid_count = start_count_2[1]
         if is_capped:
           rel_ids_GK = ids_all_GK - rank_idx_i32 * e
@@ -1083,7 +1087,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
 
       routed_input_RD = roe_sort_gather(
           x_all_GD,
-          token_ids_sorted_M,
+          token_ids_sorted_cap,
           start_count_2,
           src_rows,
           tokens,
@@ -1102,7 +1106,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             start_count_2,
         )
       metadata = TpuRoEDispatchMetadata(
-          token_indices_experts_sorted_N=token_ids_sorted_M,
+          token_indices_experts_sorted_N=token_ids_sorted_cap,
           valid_count=valid_count,
           dropped_count=dropped_count,
           row_scale_R=row_scale_R,
@@ -1329,23 +1333,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           dropped_count = valid_count.new_zeros(())
         self._record_dropped_count(x_TD, dropped_count)
 
-      routed_input_RD = self._ragged_all_to_all(
-          routed_input_ND,
-          r_static,
-          disp_input_offsets,
-          disp_send_sizes,
-          disp_output_offsets,
-          disp_recv_sizes,
-          comb_input_offsets,
-          comb_send_sizes,
-          comb_output_offsets,
-          comb_recv_sizes,
-          pg,
-      )
-      row_scale_R = None
-      if self._scale_before_down_proj:
-        row_scale_R = self._ragged_all_to_all(
-            topk_scores_experts_sorted_N.unsqueeze(-1),
+      # Marked so the tpu_selective policy can save the received rows
+      # (``--compile.save_regions moe.ep_dispatch``) instead of repeating the
+      # dispatch all-to-all when backward recomputes the layer.
+      with annotate_region(MOE_EP_DISPATCH):
+        routed_input_RD = self._ragged_all_to_all(
+            routed_input_ND,
             r_static,
             disp_input_offsets,
             disp_send_sizes,
@@ -1356,7 +1349,22 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             comb_output_offsets,
             comb_recv_sizes,
             pg,
-        ).squeeze(-1)
+        )
+        row_scale_R = None
+        if self._scale_before_down_proj:
+          row_scale_R = self._ragged_all_to_all(
+              topk_scores_experts_sorted_N.unsqueeze(-1),
+              r_static,
+              disp_input_offsets,
+              disp_send_sizes,
+              disp_output_offsets,
+              disp_recv_sizes,
+              comb_input_offsets,
+              comb_send_sizes,
+              comb_output_offsets,
+              comb_recv_sizes,
+              pg,
+          ).squeeze(-1)
 
     metadata = TpuRaggedDispatchMetadata(
         token_indices_experts_sorted_N=token_indices_experts_sorted_N,

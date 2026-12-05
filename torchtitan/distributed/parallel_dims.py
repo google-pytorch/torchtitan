@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 import inspect
+import os
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -357,6 +358,15 @@ class ParallelDims:
 
         self._validate_meshes()
         self.register_spmd_axes()
+
+        if os.environ.get("TT_DUAL_SC_COLLECTIVES", "0") == "1":
+            from torchtitan.experiments.tpu.graph_trainer.passes.dual_sc_mlir_pass import (
+                register_parallel_meshes,
+            )
+
+            register_parallel_meshes(
+                self._world_mesh, self._global_meshes, self._single_axis_meshes
+            )
 
         return self._world_mesh
 

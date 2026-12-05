@@ -108,7 +108,13 @@ def _loss_from_pred(pred, labels, global_valid_tokens):
   return loss / global_valid_tokens
 
 
-def _traced_trainer(model: nn.Module, batch_size: int, device):
+def _traced_trainer(
+    model: nn.Module,
+    batch_size: int,
+    device,
+    *,
+    foreach_grad_accum: bool = False,
+):
   """A bare TpuGraphTrainer holding one traced fwd+bwd step on (batch_size, 16)."""
 
   def fwd_bwd(inputs, labels, global_valid_tokens, extra_kwargs):
@@ -127,6 +133,10 @@ def _traced_trainer(model: nn.Module, batch_size: int, device):
   trainer.train_context = contextlib.nullcontext
   trainer._collect_moe_routing_metrics = False
   trainer._ep_drop_stats_enabled = False
+  # The only config field the fwd+bwd step reads.
+  trainer.config = SimpleNamespace(
+      compile=SimpleNamespace(foreach_grad_accum=foreach_grad_accum)
+  )
   return trainer
 
 
@@ -605,6 +615,28 @@ class GradAccumulationTest(BaseAcceleratorDeviceTest):
     if model_kind == "shared_grad":
       grad_a, grad_b = trainer._traced_step.gm.graph.output_node().args[0][1:3]
       self.assertIs(grad_a, grad_b, "the traced graph no longer aliases grads")
+    for _ in range(2):
+      model.zero_grad(set_to_none=set_to_none)
+      _check_grad_accum_step(self, trainer, model, num_microbatches, device)
+
+  @parameterized.named_parameters(
+      ("ga2", "tied", 2, True),
+      ("ga2_zeroed_not_none", "tied", 2, False),
+      ("ga2_shared_grad_tensor", "shared_grad", 2, True),
+  )
+  def test_foreach_grads_match_full_batch(
+      self, model_kind: str, num_microbatches: int, set_to_none: bool
+  ) -> None:
+    """``compile.foreach_grad_accum`` accumulates the same grads as eager."""
+    device = self.accelerator_device
+    if model_kind == "tied":
+      model = DummyModule(dim=32, vocab_size=128).to(device)
+      model.lm_head.weight = model.tok_embeddings.weight
+    else:
+      model = _SharedGradModel().to(device)
+    trainer = _traced_trainer(
+        model, 4 // num_microbatches, device, foreach_grad_accum=True
+    )
     for _ in range(2):
       model.zero_grad(set_to_none=set_to_none)
       _check_grad_accum_step(self, trainer, model, num_microbatches, device)

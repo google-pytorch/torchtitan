@@ -65,10 +65,10 @@ _COLL_HEAD_RE = re.compile(
 )
 
 # Match trailing signature `: (tensor<...>) -> tensor<...>` (optionally followed
-# by `loc(...)` when debug info is enabled).
+# by `loc(...)` when debug info is enabled, including nested `loc(callsite(...))`).
 _SIG_RE = re.compile(
     r':\s*\((?P<in_ty>tensor<[^>]+>)\)\s*->\s*(?P<out_ty>tensor<[^>]+>)'
-    r'(?P<loc>\s+loc\([^)]*\))?\s*$'
+    r'(?P<loc>\s+loc\(.+\))?\s*$'
 )
 
 # Match replica_groups shape `: tensor<GxSxi64>` (works for both `dense<...>`
@@ -591,14 +591,36 @@ def annotate_donated_inputs_in_mlir(
   if cur:
     args.append("".join(cur))
 
+  def _split_trailing_loc(arg_str: str) -> tuple[str, str]:
+    """Splits any trailing ``loc(...)`` (including nested parens) off an arg."""
+    s = arg_str.rstrip()
+    if not s.endswith(")"):
+      return s, ""
+    depth = 0
+    for j in range(len(s) - 1, -1, -1):
+      c = s[j]
+      if c == ")":
+        depth += 1
+      elif c == "(":
+        depth -= 1
+        if depth == 0:
+          prefix = s[:j]
+          if prefix.endswith("loc") and (
+              len(prefix) == 3 or prefix[-4].isspace()
+          ):
+            head = prefix[:-3].rstrip()
+            return head, s[len(head) :]
+          break
+    return s, ""
+
   modified = False
   for idx in donated_set:
     if 0 <= idx < len(args) and "jax.buffer_donor" not in args[idx]:
-      a = args[idx].rstrip()
-      if a.endswith("}"):
-        args[idx] = a[:-1] + ", jax.buffer_donor = true}"
+      a_head, a_loc = _split_trailing_loc(args[idx])
+      if a_head.endswith("}"):
+        args[idx] = a_head[:-1] + ", jax.buffer_donor = true}" + a_loc
       else:
-        args[idx] = a + " {jax.buffer_donor = true}"
+        args[idx] = a_head + " {jax.buffer_donor = true}" + a_loc
       modified = True
   if not modified:
     return mlir_text
@@ -757,7 +779,11 @@ def rewrite_mlir_dual_sc_collectives(
 
   insert_idx = -1
   for idx in range(resource_idx - 1, -1, -1):
-    if out_lines[idx].strip() == "}":
+    ln = out_lines[idx]
+    stripped = ln.strip()
+    if ln.startswith("}") and (
+        stripped == "}" or stripped.startswith("} loc(")
+    ):
       insert_idx = idx
       break
 

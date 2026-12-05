@@ -9,6 +9,9 @@ from dataclasses import dataclass
 
 import torch.nn as nn
 
+from torchtitan.experiments.tpu.components.expert_parallel import (
+    use_expert_parallel_from_config,
+)
 from torchtitan.experiments.tpu.profiling.mfu_flops import (
     get_maxtext_decoder_nparams_and_flops,
 )
@@ -16,17 +19,17 @@ from torchtitan.models.qwen3.model import Qwen3Model
 
 
 @dataclass(kw_only=True, slots=True)
-class MaxTextQwen3Config(Qwen3Model.Config):
-    """Qwen3 config that builds the upstream model but uses MaxText FLOPs.
+class TpuQwen3Config(Qwen3Model.Config):
+    """Qwen3 config that applies TPU expert parallelism, like Qwen3.5's.
 
-    TPU Qwen3 configs report upstream torchtitan FLOPs by default. Only the
-    ``*maxtext*`` recipes wrap their model config in this class, so their FLOPs
-    and MFU are comparable with MaxText's. The TPU GraphTrainer config
-    conversion carries it over (``graph_trainer.qwen3.with_maxtext_flops``).
+    `update_from_config` runs upstream's, then
+    `use_expert_parallel_from_config` (a no-op at EP = 1 or without MoE). It
+    adds no fields and still builds upstream `Qwen3Model`.
     """
 
     @classmethod
-    def from_qwen3(cls, config: Qwen3Model.Config) -> "MaxTextQwen3Config":
+    def from_qwen3(cls, config: Qwen3Model.Config):
+        """Copies ``config``'s fields into ``cls`` (a no-op if already one)."""
         if isinstance(config, cls):
             return config
         return cls(
@@ -36,6 +39,21 @@ class MaxTextQwen3Config(Qwen3Model.Config):
                 if field.init
             }
         )
+
+    def update_from_config(self, *, config, **kwargs) -> None:
+        Qwen3Model.Config.update_from_config(self, config=config, **kwargs)
+        use_expert_parallel_from_config(self, config)
+
+
+@dataclass(kw_only=True, slots=True)
+class MaxTextQwen3Config(TpuQwen3Config):
+    """Qwen3 config that builds the upstream model but uses MaxText FLOPs.
+
+    TPU Qwen3 configs report upstream torchtitan FLOPs by default. Only the
+    ``*maxtext*`` recipes wrap their model config in this class, so their FLOPs
+    and MFU are comparable with MaxText's. The TPU GraphTrainer config
+    conversion carries it over (``graph_trainer.qwen3.with_maxtext_flops``).
+    """
 
     def get_nparams_and_flops(
         self, model: nn.Module, seq_len: int

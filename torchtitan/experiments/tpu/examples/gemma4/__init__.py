@@ -1,5 +1,6 @@
 from collections.abc import Callable
 import copy
+import dataclasses
 from functools import partial
 
 import torch.nn as nn
@@ -454,25 +455,58 @@ def gemma4_large_vision_configs(
     )
 
 
-def _testmodel_mm(attn_backend: str = "sdpa") -> Gemma4MultimodalModel.Config:
-    """``testmodel`` with a tiny vision tower (4 x 4 pixel patches)."""
-    config = _testmodel(attn_backend=attn_backend)
-    vision_encoder, embed_vision = gemma4_vision_configs(
-        text_dim=config.dim,
-        dim=32,
-        n_layers=2,
-        n_heads=4,
-        hidden_dim=48,
-        patch_size=4,
-        position_embedding_size=64,
-    )
+@dataclasses.dataclass(frozen=True)
+class _MultimodalFlavor:
+    """A text flavor plus a vision tower."""
+
+    base: str
+    # Placeholder token id; the default is HF ``Gemma4Config.image_token_id``.
+    image_token_id: int = 258_880
+    # ``gemma4_vision_configs`` arguments; None for the released tower.
+    vision: dict | None = None
+
+
+_MM_FLAVORS: dict[str, _MultimodalFlavor] = {
+    # Tiny tower with 4 x 4 pixel patches, for unit tests.
+    "testmodel_mm": _MultimodalFlavor(
+        base="testmodel",
+        image_token_id=2047,
+        vision=dict(
+            dim=32,
+            n_layers=2,
+            n_heads=4,
+            hidden_dim=48,
+            patch_size=4,
+            position_embedding_size=64,
+        ),
+    ),
+    # Small tower with the released image geometry (16 x 16 patches, 3 x 3
+    # pooling); the image token is ``<|image|>`` of ``tests/assets/tokenizer``.
+    "debugmodel_mm": _MultimodalFlavor(
+        base="debugmodel",
+        image_token_id=1998,
+        vision=dict(dim=64, n_layers=2, n_heads=4, hidden_dim=128),
+    ),
+    "31B-mm": _MultimodalFlavor(base="31B"),
+    "26B-A4B-mm": _MultimodalFlavor(base="26B-A4B"),
+}
+
+
+def _add_vision_tower(
+    config: Gemma4Model.Config, flavor: _MultimodalFlavor
+) -> Gemma4MultimodalModel.Config:
+    if flavor.vision is None:
+        vision_encoder, embed_vision = gemma4_large_vision_configs(config.dim)
+    else:
+        vision_encoder, embed_vision = gemma4_vision_configs(
+            text_dim=config.dim, **flavor.vision
+        )
     return derive(
         config,
         Gemma4MultimodalModel.Config,
         vision_encoder=vision_encoder,
         embed_vision=embed_vision,
-        # The production id (258880) is outside this flavor's vocabulary.
-        image_token_id=config.vocab_size - 1,
+        image_token_id=flavor.image_token_id,
     )
 
 
@@ -665,10 +699,11 @@ def _build_flavor_config(
     converters: list[ModelConfigConverter.Config] | None = None,
     enable_weight_tying: bool = True,
 ) -> Gemma4Model.Config:
+    mm_flavor = _MM_FLAVORS.get(flavor)
+    if mm_flavor is not None:
+        flavor = mm_flavor.base
     if flavor == "testmodel":
         config = _testmodel(attn_backend=attn_backend)
-    elif flavor == "testmodel_mm":
-        config = _testmodel_mm(attn_backend=attn_backend)
     elif flavor == "testmodel_moe":
         config = _testmodel_moe(
             attn_backend=attn_backend, moe_comm_backend=moe_comm_backend
@@ -684,6 +719,8 @@ def _build_flavor_config(
             )
         config = copy.deepcopy(factory(layers=layers_partial(**extra_kw)))
 
+    if mm_flavor is not None:
+        config = _add_vision_tower(config, mm_flavor)
     _set_weight_tying(config, enable_weight_tying)
     set_gemma4_sharding_config(
         config, enable_sp=enable_sp, enable_ep=enable_ep

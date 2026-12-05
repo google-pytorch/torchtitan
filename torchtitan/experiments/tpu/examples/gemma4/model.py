@@ -10,7 +10,11 @@ from torch import nn
 from torch.distributed.tensor import DTensor, Replicate
 from torch.nn.attention import sdpa_kernel
 
-from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_mesh_size
+from torchtitan.distributed.spmd_types import (
+    annotate_input_spmd_types,
+    current_spmd_mesh,
+    spmd_mesh_size,
+)
 from torchtitan.models.common.attention import (
     AttentionMasksType,
     FlexInnerAttention,
@@ -33,6 +37,9 @@ from torchtitan.models.common.moe import (
 )
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import CosSinRoPE
+from torchtitan.models.common.vision_encoder_sharding import (
+    multimodal_input_sharding,
+)
 from torchtitan.experiments.tpu.examples.gemma4.vision import (
     fuse_image_tokens,
     Gemma4MultimodalEmbedder,
@@ -991,6 +998,7 @@ class Gemma4MultimodalModel(Gemma4Model):
         *,
         pixel_values: torch.Tensor | None = None,
         pixel_position_ids: torch.Tensor | None = None,
+        special_tokens: dict[str, int] | None = None,
     ):
         """Decoder forward with optional image input.
 
@@ -1004,7 +1012,16 @@ class Gemma4MultimodalModel(Gemma4Model):
                 for a text-only batch.
             pixel_position_ids: ``(N, P, 2)`` patch positions, ``(-1, -1)`` on
                 padding.
+            special_tokens: the data pipeline's special token ids. Its
+                ``image_id`` must be this model's ``image_token_id``.
         """
+        if special_tokens is not None:
+            data_image_id = special_tokens.get("image_id")
+            if data_image_id != self.config.image_token_id:
+                raise ValueError(
+                    f"The data pipeline marks images with token {data_image_id} "
+                    f"but the model expects {self.config.image_token_id}."
+                )
         if pixel_values is None:
             return super().forward(tokens, positions, attention_masks)
         if pixel_position_ids is None:
@@ -1025,6 +1042,40 @@ class Gemma4MultimodalModel(Gemma4Model):
         if self._skip_lm_head:
             return h
         return self.lm_head(h) if self.lm_head is not None else h
+
+    def preprocess_inputs(
+        self,
+        input_dict: dict[str, torch.Tensor],
+        *,
+        parallel_dims,
+        parallelism,
+        max_num_documents: int | None = None,
+        max_context_length: int | None = None,
+    ):
+        """``Decoder.preprocess_inputs`` plus the SPMD layout of the image inputs.
+
+        The image tensors are local to each DP rank, like the other VLMs'.
+        """
+        batch = dict(input_dict)
+        image_inputs = {
+            name: batch.pop(name)
+            for name in ("pixel_values", "pixel_position_ids")
+            if name in batch
+        }
+        inputs, labels, extra_kwargs = super().preprocess_inputs(
+            batch,
+            parallel_dims=parallel_dims,
+            parallelism=parallelism,
+            max_num_documents=max_num_documents,
+            max_context_length=max_context_length,
+        )
+        if image_inputs:
+            layout = multimodal_input_sharding()["pixel_values"]
+            annotate_input_spmd_types(
+                parallel_dims, image_inputs, {name: layout for name in image_inputs}
+            )
+            extra_kwargs.update(image_inputs)
+        return inputs, labels, extra_kwargs
 
 
 __all__ = [

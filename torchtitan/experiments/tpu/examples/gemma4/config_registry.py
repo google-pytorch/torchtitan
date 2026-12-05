@@ -7,6 +7,7 @@ from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.metrics import MetricsProcessor
 from torchtitan.components.optimizer.lr_scheduler import LRSchedulersContainer
 from torchtitan.components.optimizer.optimizer import default_adamw
+from torchtitan.components.tokenizer import MultiModalTokenizer
 from torchtitan.components.validate import Validator
 from torchtitan.config.configs import (
     ParallelismConfig,
@@ -15,6 +16,11 @@ from torchtitan.config.configs import (
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
+from torchtitan.experiments.tpu.examples.gemma4.data import (
+    GEMMA4_TEST_SPECIAL_TOKENS,
+    gemma4_image_dataloader,
+    gemma4_synthetic_image_dataloader,
+)
 from torchtitan.experiments.tpu.examples.gemma4 import (
     Gemma4Model,
     model_registry,
@@ -200,6 +206,44 @@ def gemma4_debugmodel() -> TPUTrainerConfig:
           steps=10,
       ),
   )
+
+
+def gemma4_debugmodel_mm() -> TPUTrainerConfig:
+  """Gemma4 dense debug model with image input, on synthetic image-text rows.
+
+  Each 512-token row holds one random image (up to 280 image tokens) and
+  random text. A small vision tower with the released image geometry.
+  Validation is off: the default validator reads a text dataset.
+  """
+  cfg = gemma4_debugmodel()
+  cfg.model_spec = model_registry(
+      "debugmodel_mm", attn_backend="sdpa", enable_weight_tying=False
+  )
+  # Same embedding init as gemma4_debugmodel (see the comment there).
+  cfg.model_spec.model.tok_embeddings.param_init = {
+      "weight": partial(nn.init.normal_, mean=0.0, std=1.0)
+  }
+  cfg.tokenizer = MultiModalTokenizer.Config(**GEMMA4_TEST_SPECIAL_TOKENS)
+  cfg.dataloader = gemma4_synthetic_image_dataloader(images_per_row=1)
+  cfg.validator = Validator.Config(enable=False)
+  return cfg
+
+
+def gemma4_debugmodel_mm_cc12m() -> TPUTrainerConfig:
+  """``gemma4_debugmodel_mm`` on the bundled CC12M test shard.
+
+  Whole image-caption documents are packed into 512-token rows. Needs
+  torchvision (``.ci/docker/requirements-vlm.txt``) to decode the images.
+  """
+  cfg = gemma4_debugmodel_mm()
+  cfg.dataloader = gemma4_image_dataloader(
+      "cc12m-test",
+      # An image is usually 250-280 tokens, so a 512-token row holds one; a
+      # very elongated image can be short enough for two to share a row.
+      max_images_per_row=2,
+      streaming_shuffle_buffer_size=128,
+  )
+  return cfg
 
 
 def gemma4_debugmodel_fused_ce() -> TPUTrainerConfig:

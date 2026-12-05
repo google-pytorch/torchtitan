@@ -529,6 +529,39 @@ class TpuInnerGatedDeltaNet(InnerGatedDeltaNet):
     """
     del cu_seqlens  # Rows come from set_unflatten_seq_len instead.
     num_tokens = query_TC.shape[0]
+    import os
+    if (
+        positions is None
+        and os.environ.get("TT_FUSED_GDN", "0") == "1"
+        and query_TC.device.type == "tpu"
+    ):
+      from torchtitan.experiments.tpu.kernels.fused_gdn_op import (
+          fused_conv1d_gdn_torch,
+      )
+      query_BSC, key_BSC, value_BSC, a_BSH, b_BSH = (
+          unflatten_shim.unflatten_tensor(x, expected_flat_ndim=2)
+          for x in (query_TC, key_TC, value_TC, a_TH, b_TH)
+      )
+      if query_BSC.ndim == 2:
+        query_BSC, key_BSC, value_BSC, a_BSH, b_BSH = (
+            x.unsqueeze(0)
+            for x in (query_BSC, key_BSC, value_BSC, a_BSH, b_BSH)
+        )
+      out_BSHV = fused_conv1d_gdn_torch(
+          query_BSC,
+          key_BSC,
+          value_BSC,
+          a_BSH,
+          b_BSH,
+          conv_q_weight_C1W,
+          conv_k_weight_C1W,
+          conv_v_weight_C1W,
+          A_log_H,
+          dt_bias_H,
+          key_head_dim=key_head_dim,
+          value_head_dim=value_head_dim,
+      )
+      return out_BSHV.reshape(num_tokens, *out_BSHV.shape[2:])
 
     def unflatten_rows(*xs: torch.Tensor) -> tuple[torch.Tensor, ...]:
       # TT-UNFLATTEN-SHIM: unflatten [T, ...] to [B, S, ...] rows.

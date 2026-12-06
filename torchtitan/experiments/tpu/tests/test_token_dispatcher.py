@@ -510,6 +510,37 @@ def test_ep_combine_delegates_to_standard_dispatcher():
     combine.assert_called_once()
 
 
+class _FakeEpMesh:
+    def size(self):
+        return 8
+
+
+@pytest.mark.parametrize(
+    "ep_transport,roe_reason,expected",
+    [
+        ("auto", None, True),  # EP 8 <= top_k 10 and RoE can run -> RoE.
+        ("ring_of_experts", None, True),
+        ("auto", "it needs a TPU", False),  # Falls back to ragged.
+        ("ragged_all_to_all", None, False),
+    ],
+)
+def test_accepts_padding_sentinel_only_on_ring_of_experts(
+    ep_transport, roe_reason, expected
+):
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=16, top_k=10, ep_transport=ep_transport
+    ).build()
+    x = torch.zeros(4, 128)
+    assert dispatcher.accepts_padding_sentinel(x)  # EP = 1: local dispatch.
+    dispatcher.ep_mesh = _FakeEpMesh()
+    with mock.patch.object(
+        TpuAllToAllTokenDispatcher,
+        "ring_of_experts_unsupported_reason",
+        return_value=roe_reason,
+    ):
+        assert dispatcher.accepts_padding_sentinel(x) is expected
+
+
 def test_grouped_reduce_saves_only_row_index():
     index = torch.tensor([2, 0, 2, 1, 0, 1])
     src = torch.arange(24, dtype=torch.float32).reshape(6, 4).requires_grad_()

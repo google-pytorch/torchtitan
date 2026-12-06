@@ -44,6 +44,7 @@ from torchtitan.experiments.tpu.graph_trainer.deepseek_v3 import (
 from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     TpuGraphTrainer,
 )
+from torchtitan.experiments.tpu.kernels import fp8_linear
 from torchtitan.experiments.tpu.tpu_job_config import (
     LossKernelConfig,
     SplashAttentionKernelConfig,
@@ -578,3 +579,40 @@ def deepseek_v3_671b_fsdp_scan_4x8x8_mla() -> TpuGraphTrainer.Config:
   config = deepseek_v3_671b_fsdp_scan_4x8x8()
   _use_mla_splash_kernel(config)
   return config
+
+
+def _with_fp8_linears(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
+  """Runs the MLA projections, dense FFNs and shared experts in FP8.
+
+  Each becomes a ``TpuFp8Linear``: e4m3 forward with dynamic row-wise scales,
+  BF16 backward (``kernels/fp8_linear.py``). The backward stays BF16 as in
+  ``qwen3_moe_235b_scan_fp8``, where quantizing dy cost more than the FP8 GEMM
+  saved (#93); not yet measured at DeepSeek's shapes. The router gate stays
+  BF16: FP8 error there can flip top-k picks, for 0.25% of the FLOPs
+  (``convert_linears`` skips its ``RouterGateLinear`` anyway; listing it keeps
+  the exclusion explicit). lm_head stays BF16: its error lands on the logits,
+  and the fused loss override replaces it as a plain ``Linear.Config``. The
+  routed experts are unchanged.
+  """
+  assert config.model_spec is not None
+  config.model_spec.model = fp8_linear.convert_linears(
+      config.model_spec.model,
+      filter_fqns=("router.gate", "lm_head"),
+      fp8_grad_input=False,
+  )
+  return config
+
+
+def deepseek_v3_671b_proxy_scan_fp8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_scan`` with ``_with_fp8_linears``."""
+  return _with_fp8_linears(deepseek_v3_671b_proxy_scan())
+
+
+def deepseek_v3_671b_fsdp_scan_4x4x8_fp8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x4x8`` with ``_with_fp8_linears``."""
+  return _with_fp8_linears(deepseek_v3_671b_fsdp_scan_4x4x8())
+
+
+def deepseek_v3_671b_fsdp_scan_4x8x8_fp8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x8x8`` with ``_with_fp8_linears``."""
+  return _with_fp8_linears(deepseek_v3_671b_fsdp_scan_4x8x8())

@@ -22,6 +22,7 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     accumulate_param_grads_,
     compute_annotated_loss,
     compute_parameter_gradients,
+    first_grad_per_param,
     log_timer,
     maybe_register_blockmask_pytree_node,
 )
@@ -386,8 +387,7 @@ class GraphTrainer(Trainer):
             set_moe_routing_metric_tensors([model], list(outputs.routing_metrics))
         if gradient_state is None:
             accumulate_param_grads_(
-                params,
-                outputs.grads,
+                *first_grad_per_param(params, outputs.grads),
                 clone_grads_to_initialize_param_grad=isinstance(
                     self._traced_step.gm.forward, CUDAGraphWrapper
                 ),

@@ -871,7 +871,15 @@ def _in_graph_adamw_hparams(
                 raise ValueError(
                     f"optimizer_compile='in_graph' does not support {key}=True"
                 )
-    group_of = {id(p): g for g in groups for p in g["params"]}
+    group_of: dict[int, dict] = {}
+    for g in groups:
+        for p in g["params"]:
+            if group_of.setdefault(id(p), g) is not g:
+                raise ValueError(
+                    "optimizer_compile='in_graph' needs each parameter in one "
+                    "param group; a parameter of shape "
+                    f"{tuple(p.shape)} is in two"
+                )
 
     def base_lr(g) -> float:
         return float(g.get("initial_lr", g["lr"]))

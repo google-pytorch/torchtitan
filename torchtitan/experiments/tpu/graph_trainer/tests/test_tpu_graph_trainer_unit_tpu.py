@@ -29,6 +29,7 @@ from torchtitan.experiments.tpu.graph_trainer.qwen3 import (
     model_registry as tpu_graph_trainer_model_registry,
 )
 from torchtitan.experiments.tpu.testing.base_device_test import BaseAcceleratorDeviceTest
+from torchtitan.experiments.tpu.compiled_optimizers import functional
 from torchtitan.experiments.tpu.graph_trainer import tpu_graph_trainer
 from torchtitan.experiments.tpu.components.loss import build_cross_entropy_loss
 from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
@@ -588,7 +589,7 @@ class InGraphOptimizerTest(BaseAcceleratorDeviceTest):
     self.addCleanup(torch.set_float32_matmul_precision, previous)
 
   def test_tied_dtensor_param_gets_full_gradient(self) -> None:
-    """The step's pre-clip grad norm covers both uses of a tied DTensor."""
+    """Each gradient the step feeds AdamW, and its norm, match eager autograd."""
     dist.init_process_group(
         "gloo", store=dist.HashStore(), rank=0, world_size=1
     )
@@ -602,16 +603,16 @@ class InGraphOptimizerTest(BaseAcceleratorDeviceTest):
     def loss_fn(pred, labels, *, global_valid_tokens):
       return _loss_from_pred(pred, labels, global_valid_tokens)
 
-    def no_adamw(params, grads, exp_avgs, exp_avg_sqs, steps, lr, **kwargs):
+    def grads_as_params(params, grads, exp_avgs, exp_avg_sqs, steps, lr, **kw):
       # AdamW on CPU DTensors cannot be traced (capturable needs an
-      # accelerator); the gradients are what is under test here.
-      del grads, lr, kwargs
-      return list(params), list(exp_avgs), list(exp_avg_sqs), list(steps)
+      # accelerator); return the gradients AdamW would get in its place.
+      del params, lr, kw
+      return list(grads), list(exp_avgs), list(exp_avg_sqs), list(steps)
 
     with mock.patch(
         "torchtitan.experiments.tpu.compiled_optimizers.functional"
         ".functional_adamw_step",
-        no_adamw,
+        grads_as_params,
     ):
       fwd_bwd_adamw = tpu_graph_trainer._make_fwd_bwd_adamw_fn(
           model,
@@ -634,6 +635,15 @@ class InGraphOptimizerTest(BaseAcceleratorDeviceTest):
       )
 
     _loss(ref, inputs, labels, valid_tokens).backward()
+    ref_params = dict(ref.named_parameters())
+    for fqn, got in zip(param_fqns, outputs.params, strict=True):
+      torch.testing.assert_close(
+          got.full_tensor(),
+          ref_params[fqn].grad.full_tensor(),
+          rtol=1e-5,
+          atol=1e-7,
+          msg=lambda m, fqn=fqn: f"{fqn}: {m}",
+      )
     want = torch.linalg.vector_norm(
         torch.stack([p.grad.full_tensor().norm() for p in ref.parameters()])
     )
@@ -642,27 +652,38 @@ class InGraphOptimizerTest(BaseAcceleratorDeviceTest):
     torch.testing.assert_close(got, want, rtol=1e-5, atol=0)
 
   def test_param_groups_keep_their_own_settings(self) -> None:
-    """Each param group's betas, eps, weight decay and rate apply in-graph."""
+    """Over warmup steps, each group's betas, eps, weight decay and rate apply
+    in-graph: params, both moments and the step counter match torch AdamW."""
     device = self.accelerator_device
     torch.manual_seed(0)
     model = DummyModule().to(device)
     ref = copy.deepcopy(model)
-    matrices = [p for n, p in model.named_parameters() if not n.endswith("bias")]
-    biases = [p for n, p in model.named_parameters() if n.endswith("bias")]
-    groups = lambda m, b: [  # noqa: E731
-        {"params": m, "lr": 1e-3, "betas": (0.9, 0.95), "eps": 1e-8,
-         "weight_decay": 0.1},
-        {"params": b, "lr": 5e-4, "betas": (0.8, 0.99), "eps": 1e-6,
-         "weight_decay": 0.0},
-    ]
-    optimizer = torch.optim.AdamW(groups(matrices, biases), foreach=False)
-    param_fqns = _register_in_graph_optimizer_state(model, device, 1e-3)
+    is_bias = lambda fqn: fqn.endswith("bias")  # noqa: E731
+
+    def adamw(m):
+      named = list(m.named_parameters())
+      opt = torch.optim.AdamW(
+          [
+              {"params": [p for n, p in named if not is_bias(n)], "lr": 1e-3,
+               "betas": (0.9, 0.95), "eps": 1e-8, "weight_decay": 0.1},
+              {"params": [p for n, p in named if is_bias(n)], "lr": 5e-4,
+               "betas": (0.8, 0.99), "eps": 1e-6, "weight_decay": 0.0},
+          ],
+          foreach=False,
+      )
+      warmup = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: (s + 1) / 4)
+      return opt, warmup
+
+    optimizer, scheduler = adamw(model)
+    ref_opt, ref_sched = adamw(ref)
+    param_fqns = _register_in_graph_optimizer_state(
+        model, device, scheduler.get_last_lr()[0]
+    )
     hparams = tpu_graph_trainer._in_graph_adamw_hparams(
         [optimizer], model, param_fqns
     )
     self.assertEqual(
-        {h.lr_scale for h, n in zip(hparams, param_fqns) if n.endswith("bias")},
-        {0.5},
+        {h.lr_scale for h, n in zip(hparams, param_fqns) if is_bias(n)}, {0.5}
     )
 
     def loss_fn(pred, labels, *, global_valid_tokens):
@@ -680,32 +701,50 @@ class InGraphOptimizerTest(BaseAcceleratorDeviceTest):
         weight_decay=0.1,
         capturable=False,
     )
-    inputs = torch.randint(0, 128, (2, 16), device=device)
-    labels = torch.randint(0, 128, (2, 16), device=device)
+    batches = [
+        tuple(torch.randint(0, 128, (2, 16), device=device) for _ in range(2))
+        for _ in range(3)
+    ]
     valid_tokens = torch.tensor(32.0, device=device)
     traced = make_fx_tracer.minimal_fx_tracer(fwd_bwd_adamw, module=model)(
-        inputs, labels, valid_tokens, {}
+        *batches[0], valid_tokens, {}
     )
-    outputs = make_fx_tracer.run_traced(traced, module=model)(
-        inputs, labels, valid_tokens, {}
-    )
-
     ref_named = dict(ref.named_parameters())
-    ref_opt = torch.optim.AdamW(
-        groups(
-            [ref_named[n] for n, _ in model.named_parameters()
-             if not n.endswith("bias")],
-            [ref_named[n] for n, _ in model.named_parameters()
-             if n.endswith("bias")],
-        ),
-        foreach=False,
-    )
-    _loss(ref, inputs, labels, valid_tokens).backward()
-    ref_opt.step()
-    for fqn, got in zip(param_fqns, outputs.params, strict=True):
-      torch.testing.assert_close(
-          got, ref_named[fqn], rtol=1e-5, atol=1e-7, msg=lambda m: f"{fqn}: {m}"
+    for step, (inputs, labels) in enumerate(batches, start=1):
+      model._optstate_lr.fill_(scheduler.get_last_lr()[0])
+      outputs = make_fx_tracer.run_traced(traced, module=model)(
+          inputs, labels, valid_tokens, {}
       )
+      functional.update_model_and_optstate_buffers(
+          model, param_fqns, outputs.params, outputs.exp_avgs,
+          outputs.exp_avg_sqs,
+      )
+      model._optstate_step.copy_(outputs.step)
+      scheduler.step()
+
+      ref_opt.zero_grad()
+      _loss(ref, inputs, labels, valid_tokens).backward()
+      ref_opt.step()
+      ref_sched.step()
+
+      self.assertEqual(model._optstate_step.item(), step)
+      for fqn in param_fqns:
+        want = ref_opt.state[ref_named[fqn]]
+        got = {
+            "param": functional._get_param_by_fqn(model, fqn),
+            "exp_avg": functional._get_optstate_buffer(model, fqn, "exp_avg"),
+            "exp_avg_sq": functional._get_optstate_buffer(
+                model, fqn, "exp_avg_sq"
+            ),
+        }
+        for key, value in got.items():
+          torch.testing.assert_close(
+              value,
+              ref_named[fqn] if key == "param" else want[key],
+              rtol=1e-5,
+              atol=1e-7,
+              msg=lambda m, k=key, f=fqn: f"step {step} {f} {k}: {m}",
+          )
 
   def test_hparams_reject_params_outside_the_optimizer(self) -> None:
     model = DummyModule()
@@ -713,6 +752,18 @@ class InGraphOptimizerTest(BaseAcceleratorDeviceTest):
     with self.assertRaisesRegex(ValueError, "not in any optimizer param group"):
       tpu_graph_trainer._in_graph_adamw_hparams(
           [optimizer], model, ["linear.weight", "linear.bias"]
+      )
+
+  def test_hparams_reject_a_param_in_two_groups(self) -> None:
+    """torch rejects this within one optimizer, not across optimizers."""
+    model = DummyModule()
+    optimizers = [
+        torch.optim.AdamW([model.linear.weight], lr=1e-3),
+        torch.optim.AdamW([model.linear.weight, model.linear.bias], lr=1e-3),
+    ]
+    with self.assertRaisesRegex(ValueError, "is in two"):
+      tpu_graph_trainer._in_graph_adamw_hparams(
+          optimizers, model, ["linear.weight", "linear.bias"]
       )
 
 

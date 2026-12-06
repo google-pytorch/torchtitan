@@ -345,7 +345,9 @@ class GraphSplitter:
       raise RuntimeError("GraphSplitter is disabled")
 
     if self.config.expert_all_gathers_under_splash:
-      apply_expert_all_gathers_under_splash(traced.gm)
+      apply_expert_all_gathers_under_splash(
+          traced.gm, under_gdn=self.config.expert_all_gathers_under_gdn
+      )
     split = split_forward_backward_graph(traced.gm, traced.example_inputs)
 
     # Host-slot recurrence belongs to the top-level forward signature, whether
@@ -900,7 +902,10 @@ def _collect_backward_collective_owners(
   it runs on the process group of a gradient reduction, since pipelining it as
   FSDP traffic would be wrong; on another group (e.g. the context-parallel K/V
   gathers and their gradient reduce-scatters) it is not FSDP traffic and stays
-  with its inputs. Only gradient reductions name the FSDP groups: a gather of
+  with its inputs, except that such an off-FSDP gather (e.g. an expert-weight
+  gather on its own mesh) is anchored as ``"act"`` to the latest layer among
+  its chain's inputs, users and itself, so it does not float to the start of
+  backward. Only gradient reductions name the FSDP groups: a gather of
   activations saved from forward is also fed only by graph inputs. Such a
   gather on another group (e.g. a recomputed context-parallel K/V gather) is
   owned as ``"act"``: it stays with the layer that reads it, is never
@@ -951,6 +956,19 @@ def _collect_backward_collective_owners(
             f"(group {_collective_group_name(launch)!r}; gradient reductions "
             f"run on {sorted(map(str, fsdp_groups))})"
         )
+      if is_gather(launch) and not on_fsdp_group:
+        # A backward gather off the FSDP groups (e.g. an expert-weight gather
+        # on its own mesh) would otherwise float to the start of backward and
+        # hold its output through every later layer. Anchor it as "act" to the
+        # latest layer among its chain's inputs, users and itself.
+        inputs, users = chain_boundary(collective_chains[launch])
+        layer_ids = {
+            i
+            for i in (_get_layer_id(n) for n in (inputs | users | {launch}))
+            if 0 <= i < n_layers
+        }
+        if layer_ids:
+          owners[launch] = ("act", max(layer_ids))
       continue
     kind = role
     if (

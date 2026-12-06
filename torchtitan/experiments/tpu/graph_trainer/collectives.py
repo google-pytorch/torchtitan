@@ -157,6 +157,8 @@ def collect_collective_chains(
           or node.op != "call_function"
           or is_collective(node)
           or is_wait_tensor(node)
+          # ao.offload / ao.reload host transfers are not chain members.
+          or getattr(node.target, "namespace", None) == "ao"
       ):
         continue
       candidates.add(node)

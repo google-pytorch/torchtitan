@@ -265,10 +265,20 @@ class TokamaxBranchTest(absltest.TestCase):
     return self.tk.TokamaxConfig
 
   def test_recipe_values_are_honored(self):
+    cfg = self._run(num_stacked_q_heads=8, k_layout="SEQ_MINOR")
+    self.assertEqual(cfg.num_stacked_q_heads, 8)
+    self.assertEqual(cfg.k_layout, "SEQ_MINOR")
+
+  def test_unfused_backward_request_uses_fused(self):
+    """Tokamax only has the fused backward: an unfused request must not crash.
+
+    The trainer recipes pass sa_use_fused_bwd_kernel (False in the 35B
+    benchmark command); tokamax's SplashConfig rejects False.
+    """
+    before_q_dq = self.tk.TokamaxConfig.block_q_dq
     cfg = self._run(use_fused_bwd_kernel=False, block_q_dq=384, block_kv_dq=512)
-    self.assertFalse(cfg.use_fused_bwd_kernel)
-    self.assertEqual(cfg.block_q_dq, 256)  # 384 does not divide 2048.
-    self.assertEqual(cfg.block_kv_dq, 512)
+    self.assertTrue(cfg.use_fused_bwd_kernel)
+    self.assertEqual(cfg.block_q_dq, before_q_dq)  # dq blocks ignored.
     self.assertEqual(cfg.num_stacked_q_heads, 4)
 
   def test_defaults_and_knob_overrides(self):

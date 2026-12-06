@@ -651,6 +651,15 @@ def splash_sdpa(
   return result
 
 
+@functools.cache
+def _warn_tokamax_fused_bwd_once() -> None:
+  logger.warning(
+      "splash_attention_kernel.sa_use_tokamax: Tokamax SplashAttention only"
+      " implements the fused backward; ignoring use_fused_bwd_kernel=False"
+      " (and block_q_dq / block_kv_dq)."
+  )
+
+
 def _fit_block(value: int, seq_len: int) -> int:
   """``value`` capped at ``seq_len``, shrunk until it divides ``seq_len``.
 
@@ -898,13 +907,13 @@ class SplashAttention(nn.Module):
       # Seed the backward settings and layouts from the caller's splash kwargs
       # (the recipe's sa_* values) so they are not silently overridden. The
       # knobs.fused_bwd_max_gib long-context guard below applies to the JAX
-      # splash path only, not to this branch.
+      # splash path only, not to this branch. Tokamax SplashAttention only
+      # implements the fused backward (its config rejects
+      # use_fused_bwd_kernel=False), so this branch always uses it and ignores
+      # the unfused-only block_q_dq / block_kv_dq.
       sa = self.sa_kwargs
-      tk_dq = {
-          name: _fit_block(int(sa[name]), seq_len)
-          for name in ("block_q_dq", "block_kv_dq")
-          if sa.get(name) is not None
-      }
+      if not sa.get("use_fused_bwd_kernel", True):
+        _warn_tokamax_fused_bwd_once()
       tokamax_splash_attention.TokamaxConfig.update(
           block_q=tk_bq,
           block_kv=tk_bkv,
@@ -912,11 +921,10 @@ class SplashAttention(nn.Module):
           block_q_dkv=tk_bq_dkv,
           block_kv_dkv=tk_bkv_dkv,
           block_kv_dkv_compute=tk_dkv_comp,
-          **tk_dq,
           q_layout=sa.get("q_layout") or "HEAD_DIM_MINOR",
           k_layout=sa.get("k_layout") or "HEAD_DIM_MINOR",
           v_layout=sa.get("v_layout") or "HEAD_DIM_MINOR",
-          use_fused_bwd_kernel=bool(sa.get("use_fused_bwd_kernel", True)),
+          use_fused_bwd_kernel=True,
           use_vmap_bwd=bool(sa.get("use_vmap_bwd", False)),
           num_stacked_q_heads=(
               knobs.tokamax_num_stacked_q_heads

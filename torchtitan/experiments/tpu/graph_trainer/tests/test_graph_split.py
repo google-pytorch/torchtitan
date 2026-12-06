@@ -40,6 +40,10 @@ from torchtitan.experiments.graph_trainer.simple_fsdp import (
     ReplicateComputation,
 )
 from torchtitan.experiments.tpu.graph_trainer import collectives as collectives_lib
+from torchtitan.experiments.tpu.graph_trainer.config import (
+    GraphSplitterConfig,
+    validate_graph_split_pin_options,
+)
 from torchtitan.experiments.tpu.graph_trainer import graph_split as graph_split_lib
 
 # Importing `scan_fsdp` installs `_movedim_reduce_scatter_tensor` on `funcol`,
@@ -1153,6 +1157,550 @@ class GraphSplitTest(absltest.TestCase):
     roles = collectives_lib.classify_fsdp_roles(chains)
     self.assertIsNone(roles[ids_ag])
     self.assertEqual(roles[weight_ag], "ag")
+
+  def _barrier_nodes(self, chunked):
+    barriers = []
+    for call in chunked.module.graph.nodes:
+      if call.op != "call_module":
+        continue
+      child = chunked.module.get_submodule(call.target)
+      child.graph.lint()
+      barriers.extend(
+          (call.target, n)
+          for n in child.graph.nodes
+          if n.op == "call_function" and n.target is _optimization_barrier
+      )
+    return barriers
+
+  def _barrier_count(self, chunked):
+    return len(self._barrier_nodes(chunked))
+
+  def _assert_no_pin_meta(self, gm):
+    keys = (
+        graph_split_lib._HOIST_META,
+        graph_split_lib._LOCAL_GATHER_META,
+        graph_split_lib._BWD_RS_META,
+    )
+    for node in gm.graph.nodes:
+      for key in keys:
+        self.assertNotIn(key, node.meta)
+    for mod in gm.children():
+      if isinstance(mod, torch.fx.GraphModule):
+        self._assert_no_pin_meta(mod)
+
+  def test_prefetch_pin_fraction_pins_prefetched_gather_waits(self):
+    """prefetch_pin_fraction pins prefetched gathers without changing values."""
+    base_split = self._trace_simple_fsdp(n_layers=4)
+    unpinned = split_forward_graph_by_layer(
+        base_split.forward_graph,
+        1,
+        prefetch_parameter_gathers=True,
+    )
+    self.assertEqual(self._barrier_count(unpinned), 0)
+    expected_out = unpinned.module(*base_split.forward_example_inputs)
+
+    positions = {}
+    for frac in (0.3, 0.5, 0.9):
+      with self.subTest(frac=frac):
+        split = self._trace_simple_fsdp(n_layers=4)
+        chunked = split_forward_graph_by_layer(
+            split.forward_graph,
+            1,
+            prefetch_parameter_gathers=True,
+            prefetch_pin_fraction=frac,
+        )
+        barriers = self._barrier_nodes(chunked)
+        self.assertGreater(len(barriers), 0)
+        self._assert_no_pin_meta(split.forward_graph)
+        self._assert_no_pin_meta(chunked.module)
+        # Barrier inputs past index 0 must be collective waits/outputs.
+        for _, barrier in barriers:
+          self.assertGreater(len(barrier.args), 1)
+          for arg in barrier.args[1:]:
+            self.assertTrue(graph_split_lib.is_wait_tensor(arg))
+        actual_out = chunked.module(*split.forward_example_inputs)
+        self.assertLen(actual_out, len(expected_out))
+        for a, b in zip(actual_out, expected_out):
+          self.assertEqual((a.shape, a.dtype), (b.shape, b.dtype))
+        first_target, first_barrier = barriers[0]
+        child_nodes = list(
+            chunked.module.get_submodule(first_target).graph.nodes
+        )
+        positions[frac] = child_nodes.index(first_barrier)
+    self.assertLessEqual(positions[0.3], positions[0.9])
+
+  def test_pin_supports_single_op_tpu_dim_collectives(self):
+    """Single-op tpu::_all_gather_dim / _reduce_scatter_dim are pinned too."""
+    fwd_unpinned_split = self._trace_simple_fsdp(
+        n_layers=4, dim_collectives=True
+    )
+    fwd_unpinned = split_forward_graph_by_layer(
+        fwd_unpinned_split.forward_graph, 1, prefetch_parameter_gathers=True
+    )
+    fwd_split = self._trace_simple_fsdp(n_layers=4, dim_collectives=True)
+    fwd = split_forward_graph_by_layer(
+        fwd_split.forward_graph,
+        1,
+        prefetch_parameter_gathers=True,
+        prefetch_pin_fraction=0.5,
+    )
+    fwd_barriers = self._barrier_nodes(fwd)
+    self.assertGreater(len(fwd_barriers), 0)
+    for _, barrier in fwd_barriers:
+      for arg in barrier.args[1:]:
+        self.assertEqual(graph_split_lib.op_name(arg), "tpu::_all_gather_dim")
+    torch.manual_seed(0)
+    fwd_real_inputs = tuple(
+        torch.randn(t.shape, dtype=t.dtype)
+        if isinstance(t, torch.Tensor)
+        else t
+        for t in fwd_split.forward_example_inputs
+    )
+    for a, b in zip(
+        fwd.module(*fwd_real_inputs), fwd_unpinned.module(*fwd_real_inputs)
+    ):
+      if isinstance(a, torch.Tensor):
+        torch.testing.assert_close(a, b)
+
+    bwd_unpinned_split = self._trace_simple_fsdp(
+        n_layers=4, dim_collectives=True
+    )
+    bwd_unpinned = split_backward_graph_by_layer(
+        bwd_unpinned_split.backward_graph,
+        n_layers=4,
+        layers_per_executable=1,
+        pipeline_collectives=True,
+    )
+    bwd_split = self._trace_simple_fsdp(n_layers=4, dim_collectives=True)
+    bwd = split_backward_graph_by_layer(
+        bwd_split.backward_graph,
+        n_layers=4,
+        layers_per_executable=1,
+        pipeline_collectives=True,
+        pin_deferred_rs_fraction=0.5,
+    )
+    bwd_barriers = self._barrier_nodes(bwd)
+    self.assertGreater(len(bwd_barriers), 0)
+    for _, barrier in bwd_barriers:
+      for arg in barrier.args[1:]:
+        self.assertEqual(
+            graph_split_lib.op_name(arg), "tpu::_reduce_scatter_dim"
+        )
+    torch.manual_seed(1)
+    bwd_real_inputs = tuple(
+        torch.randn(t.shape, dtype=t.dtype)
+        if isinstance(t, torch.Tensor)
+        else t
+        for t in bwd_split.backward_example_inputs
+    )
+    for a, b in zip(
+        bwd.module(*bwd_real_inputs), bwd_unpinned.module(*bwd_real_inputs)
+    ):
+      if isinstance(a, torch.Tensor):
+        torch.testing.assert_close(a, b)
+
+  def test_pin_waits_to_pivot_pins_waits_already_before_pivot(self):
+    """Waits that already precede the pivot in FX order are still pinned."""
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    w = graph.placeholder("w")
+    x.meta["val"] = torch.empty(4, 4)
+    w.meta["val"] = torch.empty(2, 4)
+    ag = graph.call_function(
+        torch.ops._c10d_functional.all_gather_into_tensor.default,
+        args=(w, 2, "0"),
+    )
+    ag.meta["val"] = torch.empty(4, 4)
+    wait = graph.call_function(
+        torch.ops._c10d_functional.wait_tensor.default, args=(ag,)
+    )
+    wait.meta["val"] = torch.empty(4, 4)
+    # Downstream view of wait that precedes the compute pivot.
+    view = graph.call_function(torch.ops.aten.view.default, args=(wait, [16]))
+    view.meta["val"] = torch.empty(16)
+    c1 = graph.call_function(torch.ops.aten.add.Tensor, args=(x, x))
+    c1.meta["val"] = torch.empty(4, 4)
+    c2 = graph.call_function(torch.ops.aten.mul.Tensor, args=(c1, x))
+    c2.meta["val"] = torch.empty(4, 4)
+    c3 = graph.call_function(torch.ops.aten.add.Tensor, args=(c2, x))
+    c3.meta["val"] = torch.empty(4, 4)
+    graph.output((c3, view))
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    pinned = graph_split_lib._pin_waits_to_pivot(gm, [ag], 0.5)
+    gm.graph.lint()
+    gm.recompile()
+    self.assertEqual(pinned, 1)
+    nodes = list(gm.graph.nodes)
+    barriers = [
+        n
+        for n in nodes
+        if n.op == "call_function" and n.target is _optimization_barrier
+    ]
+    self.assertLen(barriers, 1)
+    self.assertIn(wait, barriers[0].args)
+    # ``view`` moved after the barrier and now reads the barrier's output.
+    self.assertGreater(nodes.index(view), nodes.index(barriers[0]))
+    self.assertEqual(view.args[0].target, operator.getitem)
+    self.assertIs(view.args[0].args[0], barriers[0])
+
+  def test_pin_pivot_skips_ao_transfer_and_mismatched_device_nodes(self):
+    """_pin_pivot never selects AO offload nodes or mismatched-device values."""
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    w = graph.placeholder("w")
+    x.meta["val"] = torch.empty(4, 4, device="meta")
+    w.meta["val"] = torch.empty(2, 4, device="meta")
+    ag = graph.call_function(
+        torch.ops._c10d_functional.all_gather_into_tensor.default,
+        args=(w, 2, "0"),
+    )
+    ag.meta["val"] = torch.empty(4, 4, device="meta")
+    wait = graph.call_function(
+        torch.ops._c10d_functional.wait_tensor.default, args=(ag,)
+    )
+    wait.meta["val"] = torch.empty(4, 4, device="meta")
+    # CPU-device compute node (simulating an AO host-offload tensor) must be
+    # ignored even though it sits at frac=0.5 of the graph.
+    cpu_op = graph.call_function(torch.ops.aten.add.Tensor, args=(x, x))
+    cpu_op.meta["val"] = torch.empty(4, 4, device="cpu")
+    cpu_use = graph.call_function(torch.ops.aten.mul.Tensor, args=(cpu_op, x))
+    cpu_use.meta["val"] = torch.empty(4, 4, device="cpu")
+    dev_op = graph.call_function(torch.ops.aten.mul.Tensor, args=(x, x))
+    dev_op.meta["val"] = torch.empty(4, 4, device="meta")
+    dev_out = graph.call_function(torch.ops.aten.add.Tensor, args=(dev_op, x))
+    dev_out.meta["val"] = torch.empty(4, 4, device="meta")
+    graph.output((dev_out, cpu_use, wait))
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    pinned = graph_split_lib._pin_waits_to_pivot(gm, [ag], 0.5)
+    gm.graph.lint()
+    self.assertEqual(pinned, 1)
+    barriers = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is _optimization_barrier
+    ]
+    self.assertLen(barriers, 1)
+    self.assertIs(barriers[0].args[0], dev_op)
+
+  def test_backward_pin_deferred_rs_hoists_and_pins_waits(self):
+    """pin_deferred_rs_fraction hoists, pins, and preserves backward values."""
+    base_split = self._trace_simple_fsdp(n_layers=4)
+    unpinned = split_backward_graph_by_layer(
+        base_split.backward_graph,
+        n_layers=4,
+        layers_per_executable=1,
+        pipeline_collectives=True,
+    )
+    self.assertEqual(self._barrier_count(unpinned), 0)
+    expected_out = unpinned.module(*base_split.backward_example_inputs)
+
+    counts = {}
+    for frac, max_bytes in ((0.4, 0), (0.75, 1), (0.75, 1 << 40)):
+      with self.subTest(frac=frac, max_bytes=max_bytes):
+        split = self._trace_simple_fsdp(n_layers=4)
+        chunked = split_backward_graph_by_layer(
+            split.backward_graph,
+            n_layers=4,
+            layers_per_executable=1,
+            pipeline_collectives=True,
+            pin_deferred_rs_fraction=frac,
+            pin_deferred_rs_max_bytes=max_bytes,
+        )
+        barriers = self._barrier_nodes(chunked)
+        counts[(frac, max_bytes)] = len(barriers)
+        self._assert_no_pin_meta(split.backward_graph)
+        self._assert_no_pin_meta(chunked.module)
+        actual_out = chunked.module(*split.backward_example_inputs)
+        self.assertLen(actual_out, len(expected_out))
+        for a, b in zip(actual_out, expected_out):
+          self.assertEqual((a.shape, a.dtype), (b.shape, b.dtype))
+    self.assertGreater(counts[(0.4, 0)], 0)
+    # A 1-byte cap excludes every reduction; a huge cap excludes none.
+    self.assertEqual(counts[(0.75, 1)], 0)
+    self.assertGreater(counts[(0.75, 1 << 40)], 0)
+
+    # Multi-layer backward executables also pin deferred RS chains cleanly.
+    split_l2 = self._trace_simple_fsdp(n_layers=4)
+    chunked_l2 = split_backward_graph_by_layer(
+        split_l2.backward_graph,
+        n_layers=4,
+        layers_per_executable=2,
+        pipeline_collectives=True,
+        pin_deferred_rs_fraction=0.5,
+    )
+    self.assertGreater(self._barrier_count(chunked_l2), 0)
+    self._assert_no_pin_meta(chunked_l2.module)
+
+  def test_backward_pin_deferred_rs_max_bytes_selects_smaller_reductions(self):
+    """Intermediate max_bytes pins only reductions within the byte cap."""
+
+    class _TwoSizeLayer(nn.Module):
+      def __init__(self) -> None:
+        super().__init__()
+        self.small = nn.Linear(8, 8, bias=False)  # 64 elems -> 256 B fp32
+        self.large = nn.Linear(8, 32, bias=False)  # 256 elems -> 1024 B fp32
+        self.proj = nn.Linear(32, 8, bias=False)  # 256 elems -> 1024 B fp32
+
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.relu(self.small(x) + self.proj(torch.relu(self.large(x))))
+
+    class _TwoSizeModel(nn.Module):
+      def __init__(self, n_layers: int) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList(_TwoSizeLayer() for _ in range(n_layers))
+
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = torch.sin(x)
+        for layer in self.layers:
+          x = layer(x)
+        return x
+
+    def _pinned_wait_count(max_bytes: int) -> int:
+      split = self._trace_simple_fsdp(n_layers=3, model_cls=_TwoSizeModel)
+      chunked = split_backward_graph_by_layer(
+          split.backward_graph,
+          n_layers=3,
+          layers_per_executable=1,
+          pipeline_collectives=True,
+          pin_deferred_rs_fraction=0.5,
+          pin_deferred_rs_max_bytes=max_bytes,
+      )
+      return sum(len(b.args) - 1 for _, b in self._barrier_nodes(chunked))
+
+    all_pinned = _pinned_wait_count(0)
+    small_only = _pinned_wait_count(512)
+    none_pinned = _pinned_wait_count(1)
+    self.assertEqual(none_pinned, 0)
+    self.assertGreater(small_only, 0)
+    self.assertLess(small_only, all_pinned)
+
+  def test_pin_respects_late_local_gather_and_antichain(self):
+    """Pinning keeps prefetched gathers after late local gathers and acyclic."""
+    for use_tpu_dim in (False, True):
+      with self.subTest(use_tpu_dim=use_tpu_dim):
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        w_loc = graph.placeholder("w_loc")
+        w_pre = graph.placeholder("w_pre")
+        x.meta["val"] = torch.empty(4, 4)
+        w_loc.meta["val"] = torch.empty(2, 4)
+        w_pre.meta["val"] = torch.empty(2, 4)
+        # Early compute before a late local gather.
+        c0 = graph.call_function(torch.ops.aten.add.Tensor, args=(x, x))
+        c0.meta["val"] = torch.empty(4, 4)
+        c1 = graph.call_function(torch.ops.aten.mul.Tensor, args=(c0, x))
+        c1.meta["val"] = torch.empty(4, 4)
+        loc_ag = graph.call_function(
+            torch.ops.tpu._all_gather_dim.default,
+            args=(w_loc, 0, 2, "0"),
+        )
+        loc_ag.meta["val"] = torch.empty(4, 4)
+        loc_ag.meta[graph_split_lib._LOCAL_GATHER_META] = True
+        # Compute after the late local gather.
+        c2 = graph.call_function(torch.ops.aten.add.Tensor, args=(c1, loc_ag))
+        c2.meta["val"] = torch.empty(4, 4)
+        c3 = graph.call_function(torch.ops.aten.mul.Tensor, args=(c2, x))
+        c3.meta["val"] = torch.empty(4, 4)
+        if use_tpu_dim:
+          pre = graph.call_function(
+              torch.ops.tpu._all_gather_dim.default,
+              args=(w_pre, 0, 2, "0"),
+          )
+          pre.meta["val"] = torch.empty(4, 4)
+          pre.meta[graph_split_lib._HOIST_META] = True
+          pre_out = pre
+        else:
+          pre = graph.call_function(
+              torch.ops._c10d_functional.all_gather_into_tensor.default,
+              args=(w_pre, 2, "0"),
+          )
+          pre.meta["val"] = torch.empty(4, 4)
+          pre.meta[graph_split_lib._HOIST_META] = True
+          pre_out = graph.call_function(
+              torch.ops._c10d_functional.wait_tensor.default, args=(pre,)
+          )
+          pre_out.meta["val"] = torch.empty(4, 4)
+        graph.output((c3, pre_out))
+        child = torch.fx.GraphModule(torch.nn.Module(), graph)
+        parent_g = torch.fx.Graph()
+        px, pwl, pwp = (
+            parent_g.placeholder("x"),
+            parent_g.placeholder("w_loc"),
+            parent_g.placeholder("w_pre"),
+        )
+        call = parent_g.call_module("submod_0", args=(px, pwl, pwp))
+        parent_g.output(call)
+        parent = torch.fx.GraphModule({"submod_0": child}, parent_g)
+
+        graph_split_lib._hoist_prefetched_gathers(parent, pin_fraction=0.3)
+        child.graph.lint()
+        nodes = list(child.graph.nodes)
+        barriers = [
+            n
+            for n in nodes
+            if n.op == "call_function" and n.target is _optimization_barrier
+        ]
+        self.assertLen(barriers, 1)
+        # Prefetched gather stays after loc_ag, and barrier is placed after it.
+        self.assertGreater(nodes.index(pre), nodes.index(loc_ag))
+        self.assertGreater(nodes.index(barriers[0]), nodes.index(pre))
+        self.assertIn(pre_out, barriers[0].args)
+
+    # Antichain: chained single-op collectives in ``early`` pin only the
+    # downstream one so the barrier never introduces a cycle.
+    g2 = torch.fx.Graph()
+    x = g2.placeholder("x")
+    w = g2.placeholder("w")
+    x.meta["val"] = torch.empty(4, 4)
+    w.meta["val"] = torch.empty(2, 4)
+    col1 = g2.call_function(
+        torch.ops.tpu._all_gather_dim.default, args=(w, 0, 2, "0")
+    )
+    col1.meta["val"] = torch.empty(4, 4)
+    col2 = g2.call_function(
+        torch.ops.tpu._reduce_scatter_dim.default,
+        args=(col1, "sum", 0, 2, "0"),
+    )
+    col2.meta["val"] = torch.empty(2, 4)
+    c1 = g2.call_function(torch.ops.aten.add.Tensor, args=(x, x))
+    c1.meta["val"] = torch.empty(4, 4)
+    c2 = g2.call_function(torch.ops.aten.mul.Tensor, args=(c1, x))
+    c2.meta["val"] = torch.empty(4, 4)
+    g2.output((c2, col2))
+    gm2 = torch.fx.GraphModule(torch.nn.Module(), g2)
+    pinned = graph_split_lib._pin_waits_to_pivot(gm2, [col1, col2], 0.5)
+    gm2.graph.lint()
+    self.assertEqual(pinned, 1)
+    barriers = [
+        n
+        for n in gm2.graph.nodes
+        if n.op == "call_function" and n.target is _optimization_barrier
+    ]
+    self.assertLen(barriers, 1)
+    self.assertEqual(barriers[0].args, (c1, col2))
+
+  def test_pin_options_are_validated(self):
+    """The pin options reject bad fractions and missing prerequisites."""
+    base = dict(
+        forward_layers_per_executable=1,
+        forward_prefetch_parameter_gathers=True,
+        backward_partition_mode="fsdp_pipeline",
+        backward_layers_per_executable=1,
+        pipeline_kinds=("rs",),
+    )
+    bad = (
+        dict(forward_prefetch_pin_fraction=0.0),
+        dict(forward_prefetch_pin_fraction=1.0),
+        dict(forward_prefetch_pin_fraction=-0.2),
+        dict(forward_prefetch_pin_fraction=float("nan")),
+        dict(forward_prefetch_pin_fraction=float("inf")),
+        dict(forward_prefetch_pin_fraction=True),
+        dict(
+            forward_prefetch_pin_fraction=0.4,
+            forward_prefetch_parameter_gathers=False,
+        ),
+        dict(
+            forward_prefetch_pin_fraction=0.4,
+            forward_layers_per_executable=-1,
+        ),
+        dict(backward_pin_deferred_rs_fraction=1.5),
+        dict(backward_pin_deferred_rs_fraction=-0.1),
+        dict(backward_pin_deferred_rs_fraction=float("-inf")),
+        dict(backward_pin_deferred_rs_fraction=True),
+        dict(
+            backward_pin_deferred_rs_fraction=0.5,
+            backward_partition_mode="by_layer",
+        ),
+        dict(
+            backward_pin_deferred_rs_fraction=0.5,
+            pipeline_kinds=("ag",),
+        ),
+        dict(backward_pin_deferred_rs_max_bytes=-1),
+        dict(backward_pin_deferred_rs_max_bytes=True),
+        dict(backward_pin_deferred_rs_max_bytes=1024),  # No fraction set.
+    )
+    for overrides in bad:
+      with self.subTest(**overrides):
+        with self.assertRaises(ValueError):
+          validate_graph_split_pin_options(
+              GraphSplitterConfig(**{**base, **overrides})
+          )
+    validate_graph_split_pin_options(
+        GraphSplitterConfig(
+            **base,
+            forward_prefetch_pin_fraction=0.4,
+            backward_pin_deferred_rs_fraction=0.75,
+            backward_pin_deferred_rs_max_bytes=150_000_000,
+        )
+    )
+    # Direct split entry points reject bad pin arguments too.
+    with self.assertRaises(ValueError):
+      split_forward_graph_by_layer(
+          self._trace_simple_fsdp(n_layers=2).forward_graph,
+          1,
+          prefetch_parameter_gathers=False,
+          prefetch_pin_fraction=0.5,
+      )
+    with self.assertRaises(ValueError):
+      split_backward_graph_by_layer(
+          self._trace_simple_fsdp(n_layers=2).backward_graph,
+          n_layers=2,
+          layers_per_executable=1,
+          pipeline_collectives=True,
+          pipeline_kinds=("ag",),
+          pin_deferred_rs_fraction=0.5,
+      )
+    with self.assertRaises(ValueError):
+      split_backward_graph_by_layer(
+          self._trace_simple_fsdp(n_layers=2).backward_graph,
+          n_layers=2,
+          layers_per_executable=1,
+          pipeline_collectives=True,
+          pin_deferred_rs_max_bytes=1024,
+      )
+
+  def test_pin_options_default_off(self):
+    """The GraphSplitterConfig defaults leave the pin options off."""
+    cfg = GraphSplitterConfig()
+    self.assertIsNone(cfg.forward_prefetch_pin_fraction)
+    self.assertIsNone(cfg.backward_pin_deferred_rs_fraction)
+    self.assertEqual(cfg.backward_pin_deferred_rs_max_bytes, 0)
+
+    # Explicit default-off pin arguments produce byte-identical child graphs.
+    fwd_default = split_forward_graph_by_layer(
+        self._trace_simple_fsdp(n_layers=3).forward_graph,
+        1,
+        prefetch_parameter_gathers=True,
+    )
+    fwd_none = split_forward_graph_by_layer(
+        self._trace_simple_fsdp(n_layers=3).forward_graph,
+        1,
+        prefetch_parameter_gathers=True,
+        prefetch_pin_fraction=None,
+    )
+    self.assertEqual(fwd_default.module.code, fwd_none.module.code)
+    for name, mod in fwd_default.module.named_children():
+      self.assertEqual(mod.code, getattr(fwd_none.module, name).code)
+
+    bwd_default = split_backward_graph_by_layer(
+        self._trace_simple_fsdp(n_layers=3).backward_graph,
+        n_layers=3,
+        layers_per_executable=1,
+        pipeline_collectives=True,
+    )
+    bwd_none = split_backward_graph_by_layer(
+        self._trace_simple_fsdp(n_layers=3).backward_graph,
+        n_layers=3,
+        layers_per_executable=1,
+        pipeline_collectives=True,
+        pin_deferred_rs_fraction=None,
+        pin_deferred_rs_max_bytes=0,
+    )
+    self.assertEqual(bwd_default.module.code, bwd_none.module.code)
+    for name, mod in bwd_default.module.named_children():
+      self.assertEqual(mod.code, getattr(bwd_none.module, name).code)
 
   def test_prefetch_hoists_gathers_to_executable_start(self):
     """prefetch_parameter_gathers hoists prefetched gathers after inputs."""

@@ -2181,6 +2181,32 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
     self.assertEqual(pipeline_cfg.compile.graph_split.pipeline_kinds, ("rs",))
     apply_tpu_graph_trainer_model_transforms(pipeline_cfg)
 
+  def test_graph_split_pin_options_validated_by_transforms(self) -> None:
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.examples.gemma4",
+        "--config=graph_trainer_gemma4_debugmodel",
+        "--parallelism.use_simple_fsdp",
+        "--parallelism.fsdp_reshard_after_forward=always",
+        "--compile.graph_split.enabled",
+        "--compile.graph_split.forward_layers_per_executable=1",
+        "--compile.graph_split.forward_prefetch_parameter_gathers",
+        "--compile.graph_split.forward_prefetch_pin_fraction=0.75",
+        "--compile.graph_split.backward_partition_mode=fsdp_pipeline",
+        "--compile.graph_split.pipeline_kinds",
+        "rs",
+        "--compile.graph_split.backward_pin_deferred_rs_fraction=0.75",
+        "--compile.graph_split.backward_pin_deferred_rs_max_bytes=67108864",
+    ])
+    apply_tpu_graph_trainer_model_transforms(config)
+    config.compile.graph_split = dataclasses.replace(
+        config.compile.graph_split,
+        forward_prefetch_parameter_gathers=False,
+    )
+    with self.assertRaisesRegex(
+        ValueError, "forward_prefetch_pin_fraction requires"
+    ):
+      apply_tpu_graph_trainer_model_transforms(config)
+
   @parameterized.parameters("by_layer", "fsdp_pipeline")
   def test_ep_allows_backward_partition_mode(self, mode) -> None:
     # fsdp_pipeline moves only collectives that classify_fsdp_roles marks as

@@ -507,16 +507,6 @@ def apply_tpu_graph_trainer_model_transforms(
     return
 
   check_scan_parallelism(config.parallelism)
-  if (
-      compile_config.scan_segment_lengths
-      and config.parallelism.expert_parallel_degree > 1
-  ):
-    # `shard_expert_stacks` shards the one expert holder, `layer_expert_stacks`.
-    # Segments put theirs on `layer_expert_stacks_<i>`, which it would skip,
-    # leaving the routed experts on the dense FSDP mesh.
-    raise ValueError(
-        "compile.scan_segment_lengths does not support expert parallelism yet"
-    )
   assert config.model_spec is not None
   orig_parallelize_fn = config.model_spec.parallelize_fn
   assert orig_parallelize_fn is not None

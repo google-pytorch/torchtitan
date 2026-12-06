@@ -936,6 +936,27 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       return f"its Pallas kernels need hidden_dim % 128 == 0, got {hidden_dim}"
     return None
 
+  def accepts_padding_sentinel(self, x_TD: torch.Tensor) -> bool:
+    """True if this dispatch handles ``token_mask`` padding-sentinel routes.
+
+    Padded tokens route to expert id ``num_experts + 1``. Local dispatch and
+    the Ring-of-Experts transport sort that sentinel after every real expert
+    (``_sort_slots_by_expert``), so padded routes take no window slot, no
+    capacity and no overflow-tail slot. The all-to-all transports assume every
+    routed row belongs to a real expert (``sum(counts) == T * top_k``) and do
+    not support the padding sentinel.
+
+    Raises ``ValueError`` (matching ``dispatch``) if ``ep_transport`` is
+    explicitly ``"ring_of_experts"`` but cannot run for ``x_TD`` (e.g. non-TPU
+    device or hidden size not divisible by 128).
+    """
+    if self.ep_mesh is None:
+      return True
+    return (
+        self._resolve_ep_transport(self.ep_mesh.size(), x_TD)
+        == "ring_of_experts"
+    )
+
   def _resolve_ep_transport(self, ep_size: int, x_TD: torch.Tensor) -> str:
     """Returns the transport for this dispatch; raises if it cannot run."""
     reason = self.ring_of_experts_unsupported_reason(

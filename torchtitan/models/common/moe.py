@@ -1065,18 +1065,19 @@ class MoE(Module):
         token count.
         """
         token_mask = router_kwargs.get("token_mask")
+        dispatcher = getattr(self.routed_experts, "token_dispatcher", None)
         if token_mask is not None and (
-            getattr(
-                getattr(self.routed_experts, "token_dispatcher", None),
-                "ep_mesh",
-                None,
-            )
-            is not None
+            getattr(dispatcher, "ep_mesh", None) is not None
         ):
-            raise NotImplementedError(
-                "MoE token_mask (padding skip) requires EP=1: the padding "
-                "sentinel expert id is not supported by the EP transports"
-            )
+            # Dispatchers whose EP transport sorts the padding sentinel last
+            # (TPU Ring-of-Experts) opt in via `accepts_padding_sentinel`.
+            accepts = getattr(dispatcher, "accepts_padding_sentinel", None)
+            if not (callable(accepts) and accepts(x_TD)):
+                raise NotImplementedError(
+                    "MoE token_mask (padding skip) requires EP=1 or the TPU "
+                    "Ring-of-Experts transport: the padding sentinel expert "
+                    "id is not supported by the other EP transports"
+                )
         mask_T1 = None
         x_in_TD = x_TD
         if token_mask is not None:

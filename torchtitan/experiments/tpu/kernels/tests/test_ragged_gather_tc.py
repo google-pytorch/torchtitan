@@ -1009,6 +1009,63 @@ class RoeWindowRoutingTest(parameterized.TestCase):
       ref[int(tok_w[i])] += x[i]
     np.testing.assert_allclose(out, ref, rtol=1e-6, atol=1e-6)
 
+  @parameterized.parameters(
+      dict(cap_factor=0.6, rank=1, skewed=False),  # capped: overflow
+      dict(cap_factor=0.25, rank=1, skewed=True),  # several overflow windows
+      dict(cap_factor=0.25, rank=3, skewed=True),  # no local routes
+      dict(cap_factor=4.0, rank=2, skewed=False),  # dropless: cap >= M
+  )
+  def test_overflow_variant_matches_window_routing(
+      self, cap_factor, rank, skewed
+  ):
+    """``with_overflow=True`` keeps chunk 0 and adds the tail's tables."""
+    num_experts, ep_size, top_k, g_tokens = 32, 4, 4, 256
+    rng = np.random.default_rng(10 + rank)
+    ids_np = _make_ids(rng, g_tokens, num_experts, top_k).reshape(-1)
+    if skewed:
+      ids_np = ids_np % 16  # Only ranks 0 and 1 have local experts.
+    ids = jnp.asarray(ids_np)
+    ep_rank = jnp.asarray([rank], jnp.int32)
+    expected_local = g_tokens * top_k // ep_size
+    cap = int(np.ceil(cap_factor * expected_local / 8) * 8)
+    kw = dict(
+        num_experts=num_experts,
+        ep_size=ep_size,
+        top_k=top_k,
+        num_out_tokens=g_tokens,
+        cap=cap,
+        reduce_block_size=48,
+    )
+    base = ragged_gather_tc._roe_window_routing_metadata(ids, ep_rank, **kw)
+    full = ragged_gather_tc._roe_window_routing_metadata(
+        ids, ep_rank, with_overflow=True, **kw
+    )
+    self.assertLen(base, 7)
+    self.assertLen(full, 10)
+    for got, want in zip(full[:7], base):
+      np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+    slot_order, unclamped_sizes, overflow_sc2 = full[7:]
+    key = np.minimum(ids_np, num_experts)
+    np.testing.assert_array_equal(
+        np.asarray(slot_order), np.argsort(key, kind="stable")
+    )
+    e_loc = num_experts // ep_size
+    local_counts = np.bincount(key, minlength=num_experts + 1)
+    local_counts = local_counts[rank * e_loc : (rank + 1) * e_loc]
+    np.testing.assert_array_equal(np.asarray(unclamped_sizes), local_counts)
+    start = int((key < rank * e_loc).sum())
+    total = int(local_counts.sum())
+    self.assertEqual(int(overflow_sc2[0]), start)
+    self.assertEqual(int(overflow_sc2[1]), total)
+    count = int(base[3][1])
+    self.assertEqual(count, min(total, cap))
+    # Chunk 0's window is the head of this rank's slice of the slot order.
+    np.testing.assert_array_equal(
+        np.asarray(base[2][:count]),
+        np.asarray(slot_order[start : start + count]),
+    )
+
   def test_window_zero_count_and_empty(self):
     """Handles count == 0 (start == M) and m == 0 without OOB slices."""
     num_experts, ep_size, top_k, g_tokens = 32, 4, 4, 64

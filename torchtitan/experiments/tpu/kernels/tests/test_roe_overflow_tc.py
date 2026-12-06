@@ -149,6 +149,17 @@ class RoEOverflowTailTpuTest(base_device_test.BaseAcceleratorDeviceTest):
       self.assertEqual(got.dtype, leaf.dtype)
       self.assertEqual(got.shape, leaf.shape)
 
+    out_cpu = out.detach().cpu()
+    self.assertTrue(torch.isfinite(out_cpu.float()).all())
+    if windows == "none":
+      # Zero loop iterations: partial passes through, no tail gradients.
+      torch.testing.assert_close(out_cpu, partial_bf16, rtol=0, atol=0)
+      for got in grads[1:]:
+        self.assertFalse(got.detach().cpu().float().any())
+      # (The reference has no tail either, so it is not computed: its graph
+      # would not use x / scores / weights.)
+      return
+
     # FP32 reference on the CPU, from the same BF16-rounded inputs.
     ref_leaves = [
         t.float().requires_grad_()
@@ -163,15 +174,6 @@ class RoEOverflowTailTpuTest(base_device_test.BaseAcceleratorDeviceTest):
     ref_grads = torch.autograd.grad(
         ref, ref_leaves, grad_out.bfloat16().float()
     )
-
-    out_cpu = out.detach().cpu()
-    self.assertTrue(torch.isfinite(out_cpu.float()).all())
-    if windows == "none":
-      # Zero loop iterations: partial passes through, no tail gradients.
-      torch.testing.assert_close(out_cpu, partial_bf16, rtol=0, atol=0)
-      for got in grads[1:]:
-        self.assertFalse(got.detach().cpu().float().any())
-      return
     # BF16 gmm operands (as chunk 0) vs an FP32 reference: BF16 accuracy.
     self.assertLess(_relative_l2_error(out_cpu, ref.detach()), 2e-2)
     tail_only = out_cpu.float() - partial_bf16.float()

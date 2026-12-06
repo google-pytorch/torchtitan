@@ -689,6 +689,9 @@ class TpuGraphTrainer(GraphTrainer):
             betas = tuple(self.optimizers.optimizers[0].param_groups[0]["betas"])
             wd = float(self.optimizers.optimizers[0].param_groups[0]["weight_decay"])
             eps = float(self.optimizers.optimizers[0].param_groups[0]["eps"])
+            param_hparams = _in_graph_adamw_hparams(
+                self.optimizers.optimizers, model, param_fqns
+            )
             max_norm_val = getattr(self.config.training, "max_norm", None)
             max_norm = float(max_norm_val) if max_norm_val is not None else None
 
@@ -696,6 +699,7 @@ class TpuGraphTrainer(GraphTrainer):
                 model,
                 loss_fn=self.loss_fn,
                 param_fqns=param_fqns,
+                param_hparams=param_hparams,
                 beta1=float(betas[0]),
                 beta2=float(betas[1]),
                 eps=eps,
@@ -827,6 +831,74 @@ def _with_ep_drop_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
     return step_with_ep_drop_stats
 
 
+@dataclass(frozen=True)
+class AdamWHparams:
+    """One parameter's AdamW settings in the in-graph step.
+
+    ``lr_scale`` multiplies the step's learning rate (``_optstate_lr``, the
+    first param group's scheduled rate): a group's rate over the first
+    group's, which stays fixed because every group follows the same schedule.
+    """
+
+    beta1: float
+    beta2: float
+    eps: float
+    weight_decay: float
+    lr_scale: float = 1.0
+
+
+def _in_graph_adamw_hparams(
+    optimizers: Sequence[torch.optim.Optimizer],
+    model: nn.Module,
+    param_fqns: Sequence[str],
+) -> list[AdamWHparams]:
+    """Each parameter's AdamW settings, from the param group that holds it.
+
+    The in-graph step used to apply the first param group's betas, eps and
+    weight decay to every parameter, so e.g. a no-decay group for norms was
+    silently decayed (or, with the no-decay group first, nothing was).
+    """
+    from torchtitan.experiments.tpu.compiled_optimizers.functional import (
+        _get_param_by_fqn,
+    )
+
+    groups = [g for opt in optimizers for g in opt.param_groups]
+    if not groups:
+        raise ValueError("optimizer_compile='in_graph' needs an optimizer")
+    for g in groups:
+        for key in ("amsgrad", "maximize"):
+            if g.get(key, False):
+                raise ValueError(
+                    f"optimizer_compile='in_graph' does not support {key}=True"
+                )
+    group_of = {id(p): g for g in groups for p in g["params"]}
+
+    def base_lr(g) -> float:
+        return float(g.get("initial_lr", g["lr"]))
+
+    ref_lr = base_lr(groups[0])
+    hparams = []
+    for fqn in param_fqns:
+        g = group_of.get(id(_get_param_by_fqn(model, fqn)))
+        if g is None:
+            raise ValueError(f"{fqn} is not in any optimizer param group")
+        if ref_lr == 0.0 and base_lr(g) != 0.0:
+            raise ValueError(
+                "optimizer_compile='in_graph' scales each group's rate by the "
+                "first group's; the first group's base lr is 0"
+            )
+        hparams.append(
+            AdamWHparams(
+                beta1=float(g["betas"][0]),
+                beta2=float(g["betas"][1]),
+                eps=float(g["eps"]),
+                weight_decay=float(g["weight_decay"]),
+                lr_scale=base_lr(g) / ref_lr if ref_lr else 1.0,
+            )
+        )
+    return hparams
+
+
 _GRAD_CLIP_EPS = 1e-6
 _GRAD_CLIP_MAX_SCALE = 1.0
 
@@ -857,6 +929,7 @@ def _make_fwd_bwd_adamw_fn(
     *,
     loss_fn,
     param_fqns: list[str],
+    param_hparams: Sequence[AdamWHparams] | None = None,
     beta1: float,
     beta2: float,
     eps: float,
@@ -922,22 +995,46 @@ def _make_fwd_bwd_adamw_fn(
         lr_t = model._optstate_lr
 
         n = len(canonical_params)
-        steps = [step_t for _ in range(n)]
-        new_params, new_eas, new_eass, new_steps = functional_adamw_step(
-            canonical_params,
-            grads,
-            exp_avgs,
-            exp_avg_sqs,
-            steps,
-            lr_t,
-            beta1=beta1,
-            beta2=beta2,
-            eps=eps,
-            weight_decay=weight_decay,
-            maximize=False,
-            foreach=False,
-            capturable=capturable,
+        hparams = (
+            list(param_hparams)
+            if param_hparams is not None
+            else [AdamWHparams(beta1, beta2, eps, weight_decay)] * n
         )
+        if len(hparams) != n:
+            raise ValueError(
+                f"param_hparams has {len(hparams)} entries for {n} parameters"
+            )
+        # One AdamW call per distinct setting, in first-seen order; outputs go
+        # back to their parameter's position.
+        by_setting: dict[AdamWHparams, list[int]] = {}
+        for i, h in enumerate(hparams):
+            by_setting.setdefault(h, []).append(i)
+        new_params = [None] * n
+        new_eas = [None] * n
+        new_eass = [None] * n
+        new_step = None
+        for h, idx in by_setting.items():
+            group_lr = lr_t if h.lr_scale == 1.0 else lr_t * h.lr_scale
+            ps, eas, eass, sts = functional_adamw_step(
+                [canonical_params[i] for i in idx],
+                [grads[i] for i in idx],
+                [exp_avgs[i] for i in idx],
+                [exp_avg_sqs[i] for i in idx],
+                [step_t for _ in idx],
+                group_lr,
+                beta1=h.beta1,
+                beta2=h.beta2,
+                eps=h.eps,
+                weight_decay=h.weight_decay,
+                maximize=False,
+                foreach=False,
+                capturable=capturable,
+            )
+            for j, i in enumerate(idx):
+                new_params[i], new_eas[i], new_eass[i] = ps[j], eas[j], eass[j]
+            if new_step is None:
+                new_step = sts[0]
+        new_steps = [new_step]
         return FwdBwdAdamWOutputs(
             loss,
             list(new_params),

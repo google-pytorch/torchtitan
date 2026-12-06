@@ -142,23 +142,60 @@ def _unwrap_subclasses(
     return flat, layouts
 
 
+def _same_subclass_meta(a: SubclassMeta | None, b: SubclassMeta | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    return (
+        a.cls is b.cls
+        and a.attrs == b.attrs
+        and a.ctx == b.ctx
+        and a.outer_size == b.outer_size
+        and a.outer_stride == b.outer_stride
+        and a.inner_metas.keys() == b.inner_metas.keys()
+        and all(
+            a.inner_metas[k][0] == b.inner_metas[k][0]
+            and _same_subclass_meta(a.inner_metas[k][1], b.inner_metas[k][1])
+            for k in a.inner_metas
+        )
+    )
+
+
 def _wrap_subclasses(
     flat_tensors: tuple | list,
     num_args: int,
     layouts: dict[int, SubclassLayout],
+    *,
+    share_aliases: bool = False,
 ) -> list:
     """Rewrap plain tensors back into their original subclass types.
 
     Positions not in ``layouts`` are plain tensors (taken one-to-one).
+
+    With ``share_aliases``, positions whose inner tensors are the same objects
+    and whose subclass metadata match get one wrapper object. A tied
+    parameter (e.g. ``tok_embeddings.weight`` / ``lm_head.weight``) is one
+    entry per name in the flattened module state; as a plain tensor both
+    names already resolve to the same traced tensor, but a subclass such as
+    a SimpleFSDP DTensor would otherwise be rewrapped once per name, giving
+    two autograd leaves whose gradients each cover only that name's uses.
     """
     wrapped = []
     idx = 0
+    memo: dict[tuple[int, ...], tuple[SubclassMeta | None, torch.Tensor]] = {}
     for i in range(num_args):
         if i in layouts:
             layout = layouts[i]
-            tensors = flat_tensors[idx : idx + layout.num_tensors]
+            tensors = list(flat_tensors[idx : idx + layout.num_tensors])
             idx += layout.num_tensors
-            wrapped.append(_wrap_to_subclass(list(tensors), layout.meta))
+            key = tuple(id(t) for t in tensors) if share_aliases else None
+            hit = memo.get(key) if key is not None else None
+            if hit is not None and _same_subclass_meta(hit[0], layout.meta):
+                wrapped.append(hit[1])
+                continue
+            subclass = _wrap_to_subclass(tensors, layout.meta)
+            if key is not None:
+                memo[key] = (layout.meta, subclass)
+            wrapped.append(subclass)
         else:
             wrapped.append(flat_tensors[idx])
             idx += 1
@@ -560,7 +597,9 @@ def minimal_fx_tracer(
             nonlocal output_layouts, output_spec, num_flat_outputs
             output_layouts = {}
 
-            wrapped = _wrap_subclasses(plain_args, num_full_args, input_layouts)
+            wrapped = _wrap_subclasses(
+                plain_args, num_full_args, input_layouts, share_aliases=True
+            )
             state_wrapped = wrapped[:num_state_inputs]
             user_flat = wrapped[num_state_inputs + num_mesh_inputs :]
 

@@ -95,6 +95,51 @@ class _ShardedModel(nn.Module):
     return (F.embedding(x, embed) * self.scale) @ embed.T
 
 
+class _TiedShardedModel(nn.Module):
+  """One DTensor parameter under two names, as SimpleFSDP holds a tied
+  embedding: ``tok_embeddings.weight`` is ``lm_head.weight``."""
+
+  def __init__(self, mesh) -> None:
+    super().__init__()
+    weight = nn.Parameter(
+        distribute_tensor(torch.randn(128, 32) * 0.1, mesh, [Shard(0)])
+    )
+    self.tok_embeddings = nn.Module()
+    self.tok_embeddings.weight = weight
+    self.lm_head = nn.Module()
+    self.lm_head.weight = weight
+    self.scale = nn.Parameter(
+        distribute_tensor(torch.ones(32), mesh, [Replicate()])
+    )
+
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    embed = self.tok_embeddings.weight.redistribute(
+        placements=[Replicate()]
+    ).to_local()
+    head = self.lm_head.weight.redistribute(placements=[Replicate()]).to_local()
+    return (F.embedding(x, embed) * self.scale.to_local()) @ head.T
+
+
+def _register_in_graph_optimizer_state(model: nn.Module, device, lr: float):
+  """The buffers TpuGraphTrainer._register_optimizer_buffers adds; returns the
+  canonical (first-name) FQNs, in its order."""
+  param_fqns, seen = [], set()
+  for name, p in model.named_parameters(remove_duplicate=False):
+    if id(p) in seen:
+      continue
+    seen.add(id(p))
+    param_fqns.append(name)
+    parent_path, _, leaf = name.rpartition(".")
+    parent = model.get_submodule(parent_path) if parent_path else model
+    for kind in ("exp_avg", "exp_avg_sq"):
+      parent.register_buffer(f"_optstate_{leaf}_{kind}", torch.zeros_like(p))
+  model.register_buffer("_optstate_step", torch.zeros((), device=device))
+  model.register_buffer(
+      "_optstate_lr", torch.tensor(lr, device=device), persistent=False
+  )
+  return param_fqns
+
+
 def _loss(model: nn.Module, inputs, labels, global_valid_tokens):
   return _loss_from_pred(model(inputs), labels, global_valid_tokens)
 
@@ -533,6 +578,144 @@ class TpuGraphTrainerUnitTest(BaseAcceleratorDeviceTest):
     torch.testing.assert_close(outputs.grad_norm, want, rtol=1e-5, atol=0)
 
 
+class InGraphOptimizerTest(BaseAcceleratorDeviceTest):
+  """The fused fwd+bwd+AdamW step against eager autograd and AdamW."""
+
+  def setUp(self):
+    super().setUp()
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    self.addCleanup(torch.set_float32_matmul_precision, previous)
+
+  def test_tied_dtensor_param_gets_full_gradient(self) -> None:
+    """The step's pre-clip grad norm covers both uses of a tied DTensor."""
+    dist.init_process_group(
+        "gloo", store=dist.HashStore(), rank=0, world_size=1
+    )
+    self.addCleanup(dist.destroy_process_group)
+    torch.manual_seed(0)
+    model = _TiedShardedModel(init_device_mesh("cpu", (1,)))
+    ref = copy.deepcopy(model)
+    param_fqns = _register_in_graph_optimizer_state(model, "cpu", 1e-3)
+    self.assertEqual(param_fqns, ["scale", "tok_embeddings.weight"])
+
+    def loss_fn(pred, labels, *, global_valid_tokens):
+      return _loss_from_pred(pred, labels, global_valid_tokens)
+
+    def no_adamw(params, grads, exp_avgs, exp_avg_sqs, steps, lr, **kwargs):
+      # AdamW on CPU DTensors cannot be traced (capturable needs an
+      # accelerator); the gradients are what is under test here.
+      del grads, lr, kwargs
+      return list(params), list(exp_avgs), list(exp_avg_sqs), list(steps)
+
+    with mock.patch(
+        "torchtitan.experiments.tpu.compiled_optimizers.functional"
+        ".functional_adamw_step",
+        no_adamw,
+    ):
+      fwd_bwd_adamw = tpu_graph_trainer._make_fwd_bwd_adamw_fn(
+          model,
+          loss_fn=loss_fn,
+          param_fqns=param_fqns,
+          beta1=0.9,
+          beta2=0.95,
+          eps=1e-8,
+          weight_decay=0.0,
+          max_norm=1e9,
+      )
+      inputs = torch.randint(0, 128, (2, 16))
+      labels = torch.randint(0, 128, (2, 16))
+      valid_tokens = torch.tensor(32.0)
+      traced = make_fx_tracer.minimal_fx_tracer(fwd_bwd_adamw, module=model)(
+          inputs, labels, valid_tokens, {}
+      )
+      outputs = make_fx_tracer.run_traced(traced, module=model)(
+          inputs, labels, valid_tokens, {}
+      )
+
+    _loss(ref, inputs, labels, valid_tokens).backward()
+    want = torch.linalg.vector_norm(
+        torch.stack([p.grad.full_tensor().norm() for p in ref.parameters()])
+    )
+    got = outputs.grad_norm
+    got = got.full_tensor() if isinstance(got, DTensor) else got
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=0)
+
+  def test_param_groups_keep_their_own_settings(self) -> None:
+    """Each param group's betas, eps, weight decay and rate apply in-graph."""
+    device = self.accelerator_device
+    torch.manual_seed(0)
+    model = DummyModule().to(device)
+    ref = copy.deepcopy(model)
+    matrices = [p for n, p in model.named_parameters() if not n.endswith("bias")]
+    biases = [p for n, p in model.named_parameters() if n.endswith("bias")]
+    groups = lambda m, b: [  # noqa: E731
+        {"params": m, "lr": 1e-3, "betas": (0.9, 0.95), "eps": 1e-8,
+         "weight_decay": 0.1},
+        {"params": b, "lr": 5e-4, "betas": (0.8, 0.99), "eps": 1e-6,
+         "weight_decay": 0.0},
+    ]
+    optimizer = torch.optim.AdamW(groups(matrices, biases), foreach=False)
+    param_fqns = _register_in_graph_optimizer_state(model, device, 1e-3)
+    hparams = tpu_graph_trainer._in_graph_adamw_hparams(
+        [optimizer], model, param_fqns
+    )
+    self.assertEqual(
+        {h.lr_scale for h, n in zip(hparams, param_fqns) if n.endswith("bias")},
+        {0.5},
+    )
+
+    def loss_fn(pred, labels, *, global_valid_tokens):
+      return _loss_from_pred(pred, labels, global_valid_tokens)
+
+    fwd_bwd_adamw = tpu_graph_trainer._make_fwd_bwd_adamw_fn(
+        model,
+        loss_fn=loss_fn,
+        param_fqns=param_fqns,
+        param_hparams=hparams,
+        # The first group's settings, which every parameter used to get.
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,
+        capturable=False,
+    )
+    inputs = torch.randint(0, 128, (2, 16), device=device)
+    labels = torch.randint(0, 128, (2, 16), device=device)
+    valid_tokens = torch.tensor(32.0, device=device)
+    traced = make_fx_tracer.minimal_fx_tracer(fwd_bwd_adamw, module=model)(
+        inputs, labels, valid_tokens, {}
+    )
+    outputs = make_fx_tracer.run_traced(traced, module=model)(
+        inputs, labels, valid_tokens, {}
+    )
+
+    ref_named = dict(ref.named_parameters())
+    ref_opt = torch.optim.AdamW(
+        groups(
+            [ref_named[n] for n, _ in model.named_parameters()
+             if not n.endswith("bias")],
+            [ref_named[n] for n, _ in model.named_parameters()
+             if n.endswith("bias")],
+        ),
+        foreach=False,
+    )
+    _loss(ref, inputs, labels, valid_tokens).backward()
+    ref_opt.step()
+    for fqn, got in zip(param_fqns, outputs.params, strict=True):
+      torch.testing.assert_close(
+          got, ref_named[fqn], rtol=1e-5, atol=1e-7, msg=lambda m: f"{fqn}: {m}"
+      )
+
+  def test_hparams_reject_params_outside_the_optimizer(self) -> None:
+    model = DummyModule()
+    optimizer = torch.optim.AdamW([model.linear.weight], lr=1e-3)
+    with self.assertRaisesRegex(ValueError, "not in any optimizer param group"):
+      tpu_graph_trainer._in_graph_adamw_hparams(
+          [optimizer], model, ["linear.weight", "linear.bias"]
+      )
+
+
 class InGraphTrainStepLoggingTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
@@ -650,6 +833,23 @@ class GradAccumulationTest(BaseAcceleratorDeviceTest):
     model = _ShardedModel(init_device_mesh("cpu", (1,)))
     trainer = _traced_trainer(model, 2, "cpu")
     _check_grad_accum_step(self, trainer, model, 2, "cpu")
+
+  @parameterized.parameters(1, 2)
+  def test_tied_dtensor_grads_match_full_batch(self, num_microbatches) -> None:
+    """A tied DTensor param gets the gradient of both of its uses.
+
+    The tracer flattens module state per name; without sharing the rewrapped
+    DTensor, each name was its own autograd leaf and the kept grad covered
+    only the embedding lookup.
+    """
+    dist.init_process_group(
+        "gloo", store=dist.HashStore(), rank=0, world_size=1
+    )
+    self.addCleanup(dist.destroy_process_group)
+    model = _TiedShardedModel(init_device_mesh("cpu", (1,)))
+    self.assertIs(model.tok_embeddings.weight, model.lm_head.weight)
+    trainer = _traced_trainer(model, 4 // num_microbatches, "cpu")
+    _check_grad_accum_step(self, trainer, model, num_microbatches, "cpu")
 
   @parameterized.parameters(1, 2)
   def test_in_graph_optimizer_rejects_grad_accumulation(self, steps) -> None:

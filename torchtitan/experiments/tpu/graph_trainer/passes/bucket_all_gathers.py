@@ -64,7 +64,11 @@ _PURE_WEIGHT_OPS = frozenset({
     torch.ops.aten.detach.default,
     torch.ops.aten.permute.default,
     torch.ops.aten.reshape.default,
+    torch.ops.aten.select.int,
     torch.ops.aten.slice.Tensor,
+    torch.ops.aten.squeeze.default,
+    torch.ops.aten.squeeze.dim,
+    torch.ops.aten.squeeze.dims,
     torch.ops.aten.transpose.int,
     torch.ops.aten.unsqueeze.default,
     torch.ops.aten.view.default,
@@ -74,13 +78,38 @@ _PURE_WEIGHT_OPS = frozenset({
 
 def _is_weight_shard(x: fx.Node) -> bool:
     """Whether ``x`` only traces back to scan body placeholders via pure
-    dtype/layout ops (casts/views/reshapes/clones), not computed activations
-    or other collectives (e.g. EP RoE token all-gathers)."""
-    for n in _closure([x], lambda node: node.all_input_nodes):
+    dtype/layout/slice ops (casts/views/reshapes/clones/selects), not computed
+    activations or other collectives (e.g. EP RoE token all-gathers)."""
+    seen: set[fx.Node] = set()
+    stack: list[fx.Node] = [x]
+    while stack:
+        n = stack.pop()
+        if n in seen:
+            continue
+        seen.add(n)
         if n.op == "placeholder":
             continue
-        if n.op != "call_function" or n.target not in _PURE_WEIGHT_OPS:
+        if n.op != "call_function":
             return False
+        if n.target is torch.ops.aten.index_select.default:
+            # Backward scan bodies index reversed weight stacks via index_select(stack, 0, idx).
+            idx_val = (
+                n.args[2].meta.get("val")
+                if len(n.args) >= 3 and isinstance(n.args[2], fx.Node)
+                else None
+            )
+            if (
+                isinstance(n.args[0], fx.Node)
+                and isinstance(idx_val, torch.Tensor)
+                and not idx_val.is_floating_point()
+                and idx_val.numel() == 1
+            ):
+                stack.append(n.args[0])
+                continue
+            return False
+        if n.target not in _PURE_WEIGHT_OPS:
+            return False
+        stack.extend(n.all_input_nodes)
     return True
 
 

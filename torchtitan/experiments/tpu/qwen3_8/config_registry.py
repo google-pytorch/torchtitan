@@ -400,7 +400,7 @@ def _qwen38_bf16_champ(
   _apply_bf16_champ_env(fsdp_group_sizes)
 
   ep = 16
-  base = _real_shape_proxy(
+  base = _qwen38_2_4t_base(
       num_layers=num_layers,
       num_experts=512,
       expert_parallel_degree=ep,

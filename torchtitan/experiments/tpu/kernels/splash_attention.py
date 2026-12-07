@@ -869,17 +869,18 @@ class SplashAttention(nn.Module):
       # Rows set by set_unflatten_seq_len are independent sequences: run them
       # as a [num_rows, row_len] batch so attention never crosses rows.
       row_len = unflatten_shim.get_unflatten_seq_len()
-      row_block = (
-          splash_block_size_for(row_len, **block_kwargs)
-          if row_len is not None and self.auto_block_size
-          else None
+      # A row needs a valid block whether or not the block size is automatic:
+      # with fixed (recipe) blocks, every one of them must divide the row.
+      row_ok = row_len is not None and (
+          splash_block_size_for(row_len, **block_kwargs) != 0
       )
-      if (
-          row_len is not None
-          and seq_len > row_len
-          and seq_len % row_len == 0
-          and row_block != 0
-      ):
+      if row_ok and not self.auto_block_size:
+        row_ok = all(
+            row_len % int(self.sa_kwargs[name]) == 0
+            for name in _SPLASH_BLOCK_KWARGS
+            if self.sa_kwargs.get(name)
+        )
+      if row_ok and seq_len > row_len and seq_len % row_len == 0:
         num_slots = seq_len // row_len
         q = q.reshape(num_slots, row_len, q.shape[2], q.shape[3])
         k = k.reshape(num_slots, row_len, k.shape[2], k.shape[3])
@@ -887,7 +888,8 @@ class SplashAttention(nn.Module):
         if segment_ids is not None:
           segment_ids = segment_ids.reshape(num_slots, row_len)
         seq_len = row_len
-        block = row_block
+        if self.auto_block_size:
+          block = splash_block_size_for(row_len, **block_kwargs)
         unflattened_slots = True
 
     # Cap on the *_compute blocks; a cap that does not divide a block is
@@ -900,13 +902,15 @@ class SplashAttention(nn.Module):
     # max_doc_len, runs with a max_doc_len sliding window so blocks no document
     # can span are skipped. Only correct if every packed document is at most
     # max_doc_len tokens long (longer documents silently lose earlier context).
+    # Compared against the KV length: under KV all-gather CP the queries are a
+    # shard but the mask spans the gathered keys.
     eff_window = self.local_window_size
     max_doc_len = knobs.max_doc_len or 0
     if (
         causal
         and eff_window is None
         and max_doc_len > 0
-        and seq_len > max_doc_len
+        and k.shape[1] > max_doc_len
     ):
       eff_window = max_doc_len
 
@@ -935,7 +939,10 @@ class SplashAttention(nn.Module):
       # use_fused_bwd_kernel=False), so this branch always uses it and ignores
       # the unfused-only block_q_dq / block_kv_dq.
       sa = self.sa_kwargs
-      if not sa.get("use_fused_bwd_kernel", True):
+      # The warnings run eagerly only: logging inside a torch.compile
+      # (fullgraph=True) trace would break the graph.
+      warn = not torch.compiler.is_compiling()
+      if warn and not sa.get("use_fused_bwd_kernel", True):
         _warn_tokamax_fused_bwd_once()
       ignored_blocks = tuple(
           (name, sa[name], used)
@@ -949,8 +956,16 @@ class SplashAttention(nn.Module):
           )
           if sa.get(name) is not None and sa[name] != used
       )
-      if ignored_blocks:
+      if warn and ignored_blocks:
         _warn_tokamax_ignored_blocks_once(ignored_blocks)
+      # Stacked query heads must divide the query-to-KV head ratio; the
+      # default 4 is reduced to a divisor (1 for MHA).
+      q_per_kv = max(1, q.shape[2] // max(1, k.shape[2]))
+      num_stacked_q_heads = (
+          knobs.tokamax_num_stacked_q_heads
+          or sa.get("num_stacked_q_heads")
+          or math.gcd(4, q_per_kv)
+      )
       tokamax_splash_attention.TokamaxConfig.update(
           block_q=tk_bq,
           block_kv=tk_bkv,
@@ -963,19 +978,19 @@ class SplashAttention(nn.Module):
           v_layout=sa.get("v_layout") or "HEAD_DIM_MINOR",
           use_fused_bwd_kernel=True,
           use_vmap_bwd=bool(sa.get("use_vmap_bwd", False)),
-          num_stacked_q_heads=(
-              knobs.tokamax_num_stacked_q_heads
-              or sa.get("num_stacked_q_heads")
-              or 4
-          ),
+          num_stacked_q_heads=num_stacked_q_heads,
           use_batch_loop_fwd=knobs.use_batch_loop_fwd,
           use_transposed_bwd=knobs.use_transposed_bwd,
-          dq_reduction_steps=knobs.tokamax_dq_reduction_steps,
           use_experimental_scheduler=knobs.tokamax_use_experimental_scheduler,
           fwd_use_experimental_scheduler=(
               knobs.tokamax_fwd_use_experimental_scheduler
           ),
           dkv_reuse_scaled_q=knobs.tokamax_dkv_reuse_scaled_q,
+      )
+      # TokamaxConfig.update skips None, so set this one directly: None (the
+      # Tokamax default) must replace a value an earlier call left behind.
+      tokamax_splash_attention.TokamaxConfig.dq_reduction_steps = (
+          knobs.tokamax_dq_reduction_steps
       )
       out = tokamax_splash_attention.splash_sdpa(
           q,

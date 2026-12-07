@@ -18,6 +18,7 @@ from torch import nn
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 from torchtitan.config import CompileConfig, apply_overrides
 from torchtitan.config.manager import ConfigManager
+from torchtitan.experiments.graph_trainer import common_utils
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
 from torchtitan.experiments.jax.jax_job_config import JaxJobConfig
 from torchtitan.experiments.graph_trainer import llama3 as llama3_gt
@@ -25,8 +26,12 @@ from torchtitan.experiments.graph_trainer import qwen3 as qwen3_gt
 from torchtitan.experiments.graph_trainer.qwen3.model import GraphTrainerQwen3Model
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.graph_trainer.config import (
+    GraphSplitterConfig,
     TpuGraphTrainerCompileConfig,
     apply_tpu_graph_trainer_model_transforms,
+)
+from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+    EXPERT_STACK_ATTR,
 )
 from torchtitan.experiments.tpu.graph_trainer.graph_split import GraphSplitter
 from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
@@ -278,19 +283,32 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     """
     config = qwen3_moe_30b()
     config.compile.use_scan_layers = True
-    # The recipe runs expert parallel, which is refused on its own; turn it off
-    # so this reaches the MoE check.
     config.parallelism.expert_parallel_degree = 1
 
     with torch.device("meta"):
       self._qwen3_graph_config(config).model_spec.model.build()
 
-  def test_scanning_refuses_expert_parallelism(self) -> None:
-    config = qwen3_8b()
+  def test_scanning_allows_expert_parallelism(self) -> None:
+    config = qwen3_moe_30b()
     config.compile.use_scan_layers = True
     config.parallelism.expert_parallel_degree = 2
 
-    with self.assertRaisesRegex(ValueError, "expert-parallel-degree"):
+    with torch.device("meta"):
+      model = self._qwen3_graph_config(config).model_spec.model.build()
+
+    self.assertTrue(runs_layer_loop(model))
+    self.assertTrue(hasattr(model, EXPERT_STACK_ATTR))
+
+  def test_scanning_refuses_hsdp_with_expert_parallelism(self) -> None:
+    config = qwen3_moe_30b()
+    config.compile.use_scan_layers = True
+    config.parallelism.data_parallel_replicate_degree = 2
+    config.parallelism.expert_parallel_degree = 2
+
+    with self.assertRaisesRegex(
+        ValueError,
+        "data-parallel-replicate-degree.*expert-parallel-degree",
+    ):
       self._qwen3_graph_config(config)
 
   def test_regular_recipe_has_no_graph_compile_controls(self) -> None:
@@ -493,6 +511,59 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertTrue(
         any("cpu_offload_budget_gb is ignored" in m for m in logs.output)
     )
+
+  def test_offload_gdn_layers(self) -> None:
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3",
+        "--config=graph_trainer_qwen3_debugmodel",
+        "--compile.memory_policy=tpu_selective_and_offload",
+        "--compile.save_regions", "attention.inner_attention",
+        "--compile.offload_gdn_layers=2",
+    ])
+
+    self._qwen3_graph_config(config)
+    self.assertEqual(config.compile.offload_gdn_layers, 2)
+    self.assertEqual(TpuGraphTrainerCompileConfig().offload_gdn_layers, 0)
+
+  @parameterized.named_parameters(
+      ("negative", False, "tpu_selective_and_offload", -1, "must be >= 0"),
+      ("other_policy", False, "tpu_selective", 2, "only applies"),
+      ("scan", True, "tpu_selective_and_offload", 2, "only applies"),
+  )
+  def test_offload_gdn_layers_rejects(
+      self, use_scan, policy, offload_gdn_layers, error
+  ) -> None:
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.memory_policy = policy
+    config.compile.save_regions = ("attention.inner_attention",)
+    config.compile.offload_gdn_layers = offload_gdn_layers
+
+    with self.assertRaisesRegex(ValueError, error):
+      self._qwen3_graph_config(config)
+
+  def test_expert_all_gathers_under_gdn(self) -> None:
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3",
+        "--config=graph_trainer_qwen3_debugmodel",
+        "--compile.graph_split.expert_all_gathers_under_splash",
+        "--compile.graph_split.expert_all_gathers_under_gdn",
+        "--compile.foreach_grad_accum",
+    ])
+    graph_split = config.compile.graph_split
+    self.assertTrue(graph_split.expert_all_gathers_under_gdn)
+    self.assertTrue(config.compile.foreach_grad_accum)
+    self._qwen3_graph_config(config)
+    self.assertFalse(GraphSplitterConfig().expert_all_gathers_under_gdn)
+    self.assertFalse(TpuGraphTrainerCompileConfig().foreach_grad_accum)
+
+    config.compile.graph_split = dataclasses.replace(
+        graph_split, expert_all_gathers_under_splash=False
+    )
+    with self.assertRaisesRegex(
+        ValueError, "requires compile.graph_split.expert_all_gathers_under_"
+    ):
+      self._qwen3_graph_config(config)
 
   @parameterized.parameters(
       "default", "full", "eager", "sac_and_offload", "full_and_offload"
@@ -2192,6 +2263,85 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
     )
     self.assertEqual(global_L2.dtype, torch.int64)
     self.assertEqual(global_L2.tolist(), [[1, 8], [0, 8]])
+
+
+class ForeachGradAccumulationTest(absltest.TestCase):
+  """``_accumulate_param_grads_foreach_`` vs ``accumulate_param_grads_``."""
+
+  def test_foreach_and_fallback_paths(self):
+    accumulate = tpu_graph_trainer_module._accumulate_param_grads_foreach_
+    same = nn.Parameter(torch.zeros(4, 3))
+    same.grad = torch.ones(4, 3)
+    no_grad_yet = nn.Parameter(torch.zeros(2))
+    other_dtype = nn.Parameter(torch.zeros(3, dtype=torch.float64))
+    other_dtype.grad = torch.ones(3, dtype=torch.float64)
+    transposed = nn.Parameter(torch.zeros(3, 4))
+    transposed.grad = torch.ones(3, 4)
+    skipped = nn.Parameter(torch.zeros(2))
+    skipped.grad = torch.full((2,), 7.0)
+    params = [same, no_grad_yet, other_dtype, transposed, skipped]
+    grads = [
+        torch.full((4, 3), 2.0),
+        torch.full((2,), 3.0),
+        torch.full((3,), 4.0, dtype=torch.float32),
+        torch.full((4, 3), 5.0).t(),  # Same shape, different stride.
+        None,
+    ]
+    fallback = mock.Mock(side_effect=common_utils.accumulate_param_grads_)
+    accumulate(params, grads, fallback)
+
+    fallback.assert_called_once()
+    fallback_params, _ = fallback.call_args.args
+    self.assertEqual(
+        [id(p) for p in fallback_params],
+        [id(no_grad_yet), id(other_dtype), id(transposed)],
+    )
+    torch.testing.assert_close(same.grad, torch.full((4, 3), 3.0))
+    torch.testing.assert_close(no_grad_yet.grad, torch.full((2,), 3.0))
+    torch.testing.assert_close(
+        other_dtype.grad, torch.full((3,), 5.0, dtype=torch.float64)
+    )
+    torch.testing.assert_close(transposed.grad, torch.full((3, 4), 6.0))
+    torch.testing.assert_close(skipped.grad, torch.full((2,), 7.0))
+
+  def test_compile_foreach_grad_accum_selects_the_path(self):
+    """``compile.foreach_grad_accum`` picks the accumulation function."""
+    param = nn.Parameter(torch.zeros(2))
+    grad = torch.ones(2)
+    outputs = SimpleNamespace(
+        loss=torch.tensor(1.0),
+        loss_metrics=(),
+        routing_metrics=(),
+        grads=(grad,),
+    )
+    trainer = object.__new__(TpuGraphTrainer)
+    trainer._traced_step = object()
+    trainer._collect_moe_routing_metrics = False
+    trainer._ep_drop_stats_enabled = False
+    trainer.train_context = mock.MagicMock()
+    for enabled in (False, True):
+      with self.subTest(foreach_grad_accum=enabled):
+        trainer.config = SimpleNamespace(
+            compile=TpuGraphTrainerCompileConfig(foreach_grad_accum=enabled)
+        )
+        with (
+            mock.patch(
+                "torchtitan.experiments.graph_trainer.make_fx_tracer."
+                "run_traced",
+                return_value=lambda *args: outputs,
+            ),
+            mock.patch.object(
+                common_utils, "accumulate_param_grads_"
+            ) as per_param,
+            mock.patch.object(
+                tpu_graph_trainer_module, "_accumulate_param_grads_foreach_"
+            ) as foreach,
+        ):
+          trainer._make_fx_forward_backward_step(
+              nn.Module(), None, None, None, [param], {}
+          )
+        self.assertEqual(foreach.call_count, int(enabled))
+        self.assertEqual(per_param.call_count, int(not enabled))
 
 
 if __name__ == "__main__":

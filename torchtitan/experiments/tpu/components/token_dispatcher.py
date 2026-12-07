@@ -46,6 +46,7 @@ from torch.fx.traceback import annotate, annotate_fn
 
 from torchtitan.config import derive
 from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh
+from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
 from torchtitan.experiments.tpu.kernels.route_score import route_score_grad
 from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
@@ -1046,7 +1047,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         with annotate_region(MOE_ROE_ROUTING):
           (
               num_global_tokens_per_local_expert_e,
-              token_ids_sorted_M,
+              token_ids_sorted_cap,
               window_slot_order_cap,
               start_count_2,
               src_rows,
@@ -1086,7 +1087,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
 
       routed_input_RD = roe_sort_gather(
           x_all_GD,
-          token_ids_sorted_M,
+          token_ids_sorted_cap,
           start_count_2,
           src_rows,
           tokens,
@@ -1105,7 +1106,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             start_count_2,
         )
       metadata = TpuRoEDispatchMetadata(
-          token_indices_experts_sorted_N=token_ids_sorted_M,
+          token_indices_experts_sorted_N=token_ids_sorted_cap,
           valid_count=valid_count,
           dropped_count=dropped_count,
           row_scale_R=row_scale_R,
@@ -1249,7 +1250,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           )
         counts_SDE = all_sizes_SE.view(ep_size, ep_size, e)
         all_send_offsets_SE = (
-            all_sizes_SE.cumsum(dim=-1, dtype=torch.int32) - all_sizes_SE
+            int_cumsum(all_sizes_SE, -1) - all_sizes_SE
         )
 
         recv_flat_D_eS = counts_SDE.permute(1, 2, 0).reshape(
@@ -1262,7 +1263,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
               .reshape(-1)
               .contiguous()
           )
-          recv_cum_D_eS = recv_flat_D_eS.cumsum(dim=-1, dtype=torch.int32)
+          recv_cum_D_eS = int_cumsum(recv_flat_D_eS, -1)
           clamped_recv_cum_D_eS = torch.clamp(recv_cum_D_eS, max=r_static)
           prev_clamped_D_eS = F.pad(clamped_recv_cum_D_eS[:, :-1], (1, 0))
           eff_recv_flat_D_eS = clamped_recv_cum_D_eS - prev_clamped_D_eS
@@ -1278,7 +1279,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           eff_sizes_SE = all_sizes_SE
 
         write_off_DES = (
-            eff_recv_flat_D_eS.cumsum(dim=-1, dtype=torch.int32)
+            int_cumsum(eff_recv_flat_D_eS, -1)
             - eff_recv_flat_D_eS
         ).view(ep_size, e, ep_size)
 

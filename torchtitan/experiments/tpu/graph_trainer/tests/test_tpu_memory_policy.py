@@ -53,9 +53,11 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
     full_remat_with_saves,
     is_splash_forward_op_name,
     resolve_save_regions,
+    ROE_ROUTING_REGION,
     ROUTING_REGION,
     SaveRegion,
     select_ffn_down_projection,
+    select_roe_routing,
     select_route_permutations,
     select_routing,
     select_routing_decisions,
@@ -64,7 +66,10 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
     SPLASH_ATTENTION_REGION,
 )
 from torchtitan.experiments.tpu.components.remat_regions import (
+    annotate_region,
     FEED_FORWARD_W2,
+    MOE_EP_DISPATCH,
+    MOE_ROE_ROUTING,
     MOE_ROUTING,
     REMAT_REGION,
 )
@@ -524,6 +529,7 @@ def _selective_config(
             save_regions=save_regions,
             save_last_n_layers=last_n_layers or {},
             use_scan_layers=False,
+            offload_gdn_layers=0,
         ),
         parallelism=_parallelism("always"),
     )
@@ -896,6 +902,153 @@ class TestSplashAttentionRegion(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "does not return"):
             select_splash_attention(gm)
+
+    def test_gated_delta_save_region(self) -> None:
+        from torchtitan.experiments.tpu.graph_trainer import (
+            tpu_memory_policy as policy_lib,
+        )
+
+        self.assertIn("gated_delta", policy_lib.SAVE_REGIONS)
+
+        # A test-only namespace, so this fake schema never collides with the
+        # real tt_qwen35 ops that tokamax_gated_delta registers in-process.
+        lib = torch.library.Library("tt_qwen35_test_policy", "FRAGMENT")
+        self.addCleanup(lib._destroy)
+        lib.define("gdn_fwd_res(Tensor x) -> (Tensor, Tensor)")
+        lib.define("rms_norm_gated_fwd(Tensor x) -> Tensor")
+        ns = torch.ops.tt_qwen35_test_policy
+        patcher = mock.patch.object(
+            policy_lib,
+            "GATED_DELTA_OP_PREFIXES",
+            ("tt_qwen35_test_policy::gdn_",),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        nodes = []
+        norms = []
+        for layer_id in range(4):
+            n = graph.call_function(ns.gdn_fwd_res.default, args=(x,))
+            n.meta["custom"] = {"module_fqn": f"layers.{layer_id}.attn"}
+            nodes.append(n)
+            norm = graph.call_function(ns.rms_norm_gated_fwd.default, args=(x,))
+            norm.meta["custom"] = {"module_fqn": f"layers.{layer_id}.attn.norm"}
+            norms.append(norm)
+        graph.output((*nodes, *norms))
+        gm = torch.fx.GraphModule(nn.Module(), graph)
+
+        found = policy_lib.select_gated_delta(gm)
+        self.assertEqual(found, nodes)
+        self.assertEqual([_get_layer_id(n) for n in found], [0, 1, 2, 3])
+        offloaded = policy_lib._select_offload_gdn_nodes(
+            gm, {found[3]}, num_offload_layers=2
+        )
+        # Layer 3 stays in HBM; of the rest, the evenly spaced first and last
+        # are offloaded with their gated RMSNorm.
+        self.assertEqual(offloaded, {nodes[0], nodes[2], norms[0], norms[2]})
+        self.assertEqual(
+            policy_lib._select_offload_gdn_nodes(gm, set(), 0), set()
+        )
+
+    def test_offload_gdn_layers_reaches_the_policy(self) -> None:
+        from torchtitan.experiments.tpu.graph_trainer import (
+            tpu_memory_policy as policy_lib,
+        )
+
+        torch.manual_seed(0)
+        traced, _ = _trace_toy(_MoEToy(_splash_cores()))
+        remove_parameter_gradient_markers_pass(traced.gm, traced.example_inputs)
+        config = _selective_config((), {"attention.inner_attention": 2})
+        config.compile.cpu_offload_budget_gb = 100.0
+        config.compile.full_recompute_save_ops = ""
+        config.compile.offload_gdn_layers = 3
+        with (
+            mock.patch.object(cpu_offload, "_MIN_OFFLOAD_BYTES", 0),
+            mock.patch.object(
+                policy_lib,
+                "_select_offload_gdn_nodes",
+                wraps=policy_lib._select_offload_gdn_nodes,
+            ) as select_spy,
+        ):
+            MEMORY_POLICY_REGISTRY["tpu_selective_and_offload"](
+                traced.gm, config=config
+            )
+        select_spy.assert_called_once()
+        self.assertEqual(select_spy.call_args.args[2], 3)
+
+
+class _RoeDispatchMoE(nn.Module):
+    """Toy MoE with ``moe.roe_routing`` and ``moe.ep_dispatch`` regions."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.proj = nn.Parameter(torch.randn(dim, dim) * 0.1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        with annotate_region(MOE_ROE_ROUTING):
+            routing_table = torch.argsort(x[:, 0].detach())
+        with annotate_region(MOE_EP_DISPATCH):
+            dispatched = x * 2.0
+        # Use both so neither region is dead-code-eliminated.
+        scale = (routing_table[:1].to(x.dtype) * 0.0) + 1.0
+        return (dispatched @ self.proj.to(x.dtype)) * scale
+
+
+class _RoeDispatchBlock(nn.Module):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.moe = _RoeDispatchMoE(dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.moe(x)
+
+
+class _RoeDispatchToy(nn.Module):
+    def __init__(self, dim: int = _DIM, n_layers: int = 2) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList(
+            _RoeDispatchBlock(dim) for _ in range(n_layers)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+
+class TestRoeRoutingRegion(unittest.TestCase):
+    def test_selects_roe_routing_without_ep_dispatch(self) -> None:
+        torch.manual_seed(0)
+        traced, _ = _trace_toy(_RoeDispatchToy())
+
+        selected = select_roe_routing(traced.gm)
+
+        self.assertGreater(len(selected), 0)
+        self.assertEqual(sorted({_get_layer_id(n) for n in selected}), [0, 1])
+        for node in selected:
+            self.assertEqual(node.meta["custom"][REMAT_REGION], MOE_ROE_ROUTING)
+
+    def test_inert_unless_listed_in_save_regions(self) -> None:
+        torch.manual_seed(0)
+        traced, _ = _trace_toy(_RoeDispatchToy())
+        roe_nodes = set(select_roe_routing(traced.gm))
+
+        # Without `moe.roe_routing` in `save_regions`, `moe.roe_routing` nodes
+        # are not selected (only `moe.ep_dispatch` is).
+        without_roe = select_saves(
+            traced.gm, resolve_save_regions(("moe.ep_dispatch",), {}), {}
+        )
+        self.assertGreater(len(without_roe), 0)
+        self.assertEqual(without_roe & roe_nodes, set())
+
+        # Listing `moe.roe_routing` resolves to ROE_ROUTING_REGION and saves
+        # only the routing-table nodes, leaving `moe.ep_dispatch` unsaved.
+        regions = resolve_save_regions(("moe.roe_routing",), {})
+        self.assertEqual(regions, [ROE_ROUTING_REGION])
+        with_roe = select_saves(traced.gm, regions, {})
+        self.assertEqual(with_roe, roe_nodes)
 
 
 if __name__ == "__main__":

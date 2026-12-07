@@ -84,6 +84,77 @@ from torchtitan.protocols.module import Module
 from torchtitan.tools.logging import logger
 
 
+def _can_emit_tpu_barrier(t: torch.Tensor) -> bool:
+    tpu_mod = getattr(torch, "tpu", None)
+    if tpu_mod is None or not hasattr(
+        getattr(tpu_mod, "ops", None), "optimization_barrier"
+    ):
+        return False
+    return (
+        isinstance(t, torch._subclasses.fake_tensor.FakeTensor)
+        or t.device.type == "tpu"
+    )
+
+
+class _PipelineBarrierFwd(torch.autograd.Function):
+    """Forward-only XLA optimization barrier tying phase tensors."""
+
+    @staticmethod
+    def forward(ctx, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        del ctx
+        if len(tensors) >= 2 and _can_emit_tpu_barrier(tensors[0]):
+            return tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
+        return tensors
+
+    @staticmethod
+    def backward(
+        ctx, *grads: torch.Tensor | None
+    ) -> tuple[torch.Tensor | None, ...]:
+        del ctx
+        return grads
+
+
+class _PipelineBarrierBidirectional(torch.autograd.Function):
+    """Forward + backward XLA optimization barrier tying mirrored pipeline phases."""
+
+    @staticmethod
+    def forward(ctx, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        del ctx
+        if len(tensors) >= 2 and _can_emit_tpu_barrier(tensors[0]):
+            return tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
+        return tensors
+
+    @staticmethod
+    def backward(
+        ctx, *grads: torch.Tensor | None
+    ) -> tuple[torch.Tensor | None, ...]:
+        del ctx
+        active_idx = [
+            i for i, g in enumerate(grads) if isinstance(g, torch.Tensor)
+        ]
+        if len(active_idx) >= 2 and _can_emit_tpu_barrier(grads[active_idx[0]]):
+            tied = list(
+                torch.tpu.ops.optimization_barrier(
+                    [grads[i] for i in active_idx]
+                )
+            )
+            out = list(grads)
+            for idx, val in zip(active_idx, tied):
+                out[idx] = val
+            return tuple(out)
+        return grads
+
+
+def _pipeline_barrier_tie(
+    mode: int, *tensors: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    if mode <= 0 or len(tensors) < 2:
+        return tensors
+    if mode == 1:
+        return _PipelineBarrierFwd.apply(*tensors)
+    return _PipelineBarrierBidirectional.apply(*tensors)
+
+
 __all__ = [
     "check_layers_are_stackable",
     "find_layer_period",
@@ -818,8 +889,12 @@ class LayerStack:
         save_outputs = use_scan and LAYER_OUTPUT in save_regions
 
         pipeline_mode = int(os.environ.get("TT_SCAN_MOE_PIPELINE", "0"))
+        pipeline_barriers = int(
+            os.environ.get("TT_SCAN_MOE_PIPELINE_BARRIERS", "0")
+        )
         moe_pipeline = pipeline_mode >= 1
-        moe_subchunks = 2 if pipeline_mode >= 2 else 1
+        moe_pure_sc_tc = pipeline_mode == 3
+        moe_subchunks = 2 if pipeline_mode == 2 else 1
         pipeline_seq_len = get_unflatten_seq_len() if moe_pipeline else None
         can_moe_pipeline = (
             moe_pipeline
@@ -831,7 +906,9 @@ class LayerStack:
         if can_moe_pipeline:
             logger.info(
                 "_run_periodic: 2-Microbatch MoE Pipelining active "
-                "(total_tokens=%d, seq_len=%d, period=%d, subchunks=%d)",
+                "(mode=%d, barriers=%d, total_tokens=%d, seq_len=%d, period=%d, subchunks=%d)",
+                pipeline_mode,
+                pipeline_barriers,
                 h.shape[0],
                 pipeline_seq_len,
                 len(templates),
@@ -876,12 +953,20 @@ class LayerStack:
                             prev_normed_b,
                             prev_base_b,
                         ) = pending_b
-                        h_b_tail = (
-                            prev_base_b
-                            + prev_template.moe.routed_experts.ep_combine_stage(
-                                prev_routed_out_b, prev_meta_b, prev_normed_b
+                        if moe_pure_sc_tc:
+                            h_b_tail = (
+                                prev_base_b
+                                + prev_template.moe.routed_experts.ep_combine_rs_stage(
+                                    prev_routed_out_b, prev_normed_b
+                                )
                             )
-                        )
+                        else:
+                            h_b_tail = (
+                                prev_base_b
+                                + prev_template.moe.routed_experts.ep_combine_stage(
+                                    prev_routed_out_b, prev_meta_b, prev_normed_b
+                                )
+                            )
                         h_b = (
                             torch.cat([prev_h_b0, h_b_tail], dim=0)
                             if prev_h_b0 is not None
@@ -894,6 +979,97 @@ class LayerStack:
                         (h_a, *args_a),
                         {"stage": "attn_route"},
                     )
+                    if pipeline_barriers > 0:
+                        h_b, normed_a = _pipeline_barrier_tie(
+                            pipeline_barriers, h_b, normed_a
+                        )
+                    if moe_pure_sc_tc:
+                        # Pure-SC || pure-TC 4-phase schedule:
+                        # Stage 2: mb0 pure-SC Dispatch AG || mb1 Attn + Shared + Router
+                        x_all_a, scores_all_a, ids_all_a = functional_call(
+                            template,
+                            layer_params,
+                            (normed_a, *args_a),
+                            {
+                                "stage": "moe_dispatch_ag",
+                                "stage_payload": (normed_a, scores_a, ids_a),
+                            },
+                        )
+                        base_b, normed_b, scores_b, ids_b, counts_b = functional_call(
+                            template,
+                            layer_params,
+                            (h_b, *args_b),
+                            {"stage": "attn_route"},
+                        )
+                        if pipeline_barriers > 0:
+                            x_all_a, scores_all_a, normed_b = _pipeline_barrier_tie(
+                                pipeline_barriers, x_all_a, scores_all_a, normed_b
+                            )
+                        # Stage 3: mb1 pure-SC Dispatch AG || mb0 pure-TC (routing+gather+GMM+reduce)
+                        x_all_b, scores_all_b, ids_all_b = functional_call(
+                            template,
+                            layer_params,
+                            (normed_b, *args_b),
+                            {
+                                "stage": "moe_dispatch_ag",
+                                "stage_payload": (normed_b, scores_b, ids_b),
+                            },
+                        )
+                        partial_a = functional_call(
+                            template,
+                            layer_params,
+                            (normed_a, *args_a),
+                            {
+                                "stage": "moe_gather_gmm_reduce",
+                                "stage_payload": (
+                                    x_all_a,
+                                    scores_all_a,
+                                    ids_all_a,
+                                    normed_a,
+                                ),
+                            },
+                        )
+                        if pipeline_barriers > 0:
+                            x_all_b, scores_all_b, partial_a = _pipeline_barrier_tie(
+                                pipeline_barriers, x_all_b, scores_all_b, partial_a
+                            )
+                        # Stage 4: mb0 pure-SC Combine RS || mb1 pure-TC (routing+gather+GMM+reduce)
+                        h_a = functional_call(
+                            template,
+                            layer_params,
+                            (normed_a, *args_a),
+                            {
+                                "stage": "moe_combine_rs",
+                                "stage_payload": (partial_a, normed_a, base_a),
+                            },
+                        )
+                        partial_b = functional_call(
+                            template,
+                            layer_params,
+                            (normed_b, *args_b),
+                            {
+                                "stage": "moe_gather_gmm_reduce",
+                                "stage_payload": (
+                                    x_all_b,
+                                    scores_all_b,
+                                    ids_all_b,
+                                    normed_b,
+                                ),
+                            },
+                        )
+                        if pipeline_barriers > 0:
+                            h_a, partial_b = _pipeline_barrier_tie(
+                                pipeline_barriers, h_a, partial_b
+                            )
+                        pending_b = (
+                            template,
+                            None,
+                            partial_b,
+                            None,
+                            normed_b,
+                            base_b,
+                        )
+                        continue
                     if moe_subchunks == 2:
                         ba0, ba1 = base_a.chunk(2, dim=0)
                         na0, na1 = normed_a.chunk(2, dim=0)
@@ -1032,6 +1208,11 @@ class LayerStack:
                         (h_b, *args_b),
                         {"stage": "attn_route"},
                     )
+                    if pipeline_barriers > 0:
+                        disp_a_x, normed_b = _pipeline_barrier_tie(
+                            pipeline_barriers, disp_a[0], normed_b
+                        )
+                        disp_a = (disp_a_x, *disp_a[1:])
                     # Stage 3: mb1 Dispatch AG || mb0 MoE GMMs
                     disp_b = functional_call(
                         template,
@@ -1053,6 +1234,11 @@ class LayerStack:
                         (normed_a, *args_a),
                         {"stage": "moe_gmm", "stage_payload": disp_a},
                     )
+                    if pipeline_barriers > 0:
+                        disp_b_x, routed_out_a = _pipeline_barrier_tie(
+                            pipeline_barriers, disp_b[0], routed_out_a
+                        )
+                        disp_b = (disp_b_x, *disp_b[1:])
                     # Stage 4: mb0 Combine RS || mb1 MoE GMMs
                     h_a = functional_call(
                         template,
@@ -1074,6 +1260,10 @@ class LayerStack:
                         (normed_b, *args_b),
                         {"stage": "moe_gmm", "stage_payload": disp_b},
                     )
+                    if pipeline_barriers > 0:
+                        h_a, routed_out_b = _pipeline_barrier_tie(
+                            pipeline_barriers, h_a, routed_out_b
+                        )
                     pending_b = (
                         template,
                         None,
@@ -1091,12 +1281,20 @@ class LayerStack:
                         prev_normed_b,
                         prev_base_b,
                     ) = pending_b
-                    h_b_tail = (
-                        prev_base_b
-                        + prev_template.moe.routed_experts.ep_combine_stage(
-                            prev_routed_out_b, prev_meta_b, prev_normed_b
+                    if moe_pure_sc_tc:
+                        h_b_tail = (
+                            prev_base_b
+                            + prev_template.moe.routed_experts.ep_combine_rs_stage(
+                                prev_routed_out_b, prev_normed_b
+                            )
                         )
-                    )
+                    else:
+                        h_b_tail = (
+                            prev_base_b
+                            + prev_template.moe.routed_experts.ep_combine_stage(
+                                prev_routed_out_b, prev_meta_b, prev_normed_b
+                            )
+                        )
                     h_b = (
                         torch.cat([prev_h_b0, h_b_tail], dim=0)
                         if prev_h_b0 is not None

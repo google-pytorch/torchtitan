@@ -1368,21 +1368,165 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       )
       return routed_input_RD, num_global_tokens_per_local_expert_e, metadata
 
-  def _combine_ring_of_experts(
+  def dispatch_roe_ag(
+      self,
+      x_TD: torch.Tensor,
+      topk_scores_TK: torch.Tensor,
+      topk_expert_ids_TK: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pure-collective RoE dispatch stage: all-gather tokens, scores, and ids."""
+    assert self.ep_mesh is not None
+    num_tokens, hidden_dim = x_TD.shape
+    with maybe_set_sparse_mesh():
+      pg = self.ep_mesh.get_group()
+      with annotate_region(MOE_EP_DISPATCH):
+        x_ep = (
+            x_TD.reshape(num_tokens, hidden_dim // 128, 128)
+            if self.roe_3d_tokens
+            else x_TD
+        )
+        x_all_GD = _EpAllGather.apply(x_ep, self.ep_mesh, pg)
+        scores_all_GK = _EpAllGather.apply(topk_scores_TK, self.ep_mesh, pg)
+      with torch.no_grad():
+        ids_i32_TK = topk_expert_ids_TK.to(torch.int32).contiguous()
+        with annotate_region(MOE_ROUTING):
+          ids_all_GK = _ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
+    return x_all_GD, scores_all_GK, ids_all_GK
+
+  def dispatch_roe_gather(
+      self,
+      x_all_GD: torch.Tensor,
+      scores_all_GK: torch.Tensor,
+      ids_all_GK: torch.Tensor,
+      x_TD: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor, TpuRoEDispatchMetadata]:
+    """Pure-TC RoE dispatch stage: routing table + Pallas ragged gather."""
+    assert self.ep_mesh is not None
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+        roe_compute_routing,
+        roe_gather_out_2d,
+        roe_gather_row_scales,
+        roe_sort_gather,
+        safe_gather_block_size,
+        safe_reduce_block_size,
+        SCALE_DSCORE_BLOCK_ROWS,
+    )
+    # pylint: enable=g-import-not-at-top
+
+    ep_size = self.ep_mesh.size()
+    e = self.num_experts // ep_size
+    num_tokens, hidden_dim = x_TD.shape
+    g_tokens = ep_size * num_tokens
+    num_routed = num_tokens * self.top_k
+    worst_case_cap = ep_size * max(num_routed, 1)
+    cap = self._ep_buffer_capacity(
+        num_routed, ep_size, align_rows=SCALE_DSCORE_BLOCK_ROWS
+    )
+    is_capped = cap < worst_case_cap
+
+    with maybe_set_sparse_mesh():
+      reduce_block = safe_reduce_block_size(
+          hidden_dim=hidden_dim,
+          itemsize=x_TD.element_size(),
+          top_k=self.top_k,
+          requested_block_size=self.roe_reduce_block_size,
+      )
+      gather_block = min(
+          safe_gather_block_size(
+              hidden_dim=hidden_dim,
+              itemsize=x_TD.element_size(),
+              requested_block_size=self.roe_gather_block_size,
+              out_2d=roe_gather_out_2d(
+                  cap, x_TD.element_size(), self.roe_zero_pad_tail
+              ),
+          ),
+          cap,
+      )
+      with torch.no_grad():
+        rank_idx_i32 = self._get_ep_local_rank_tensor(x_TD).to(torch.int32)
+        (
+            num_global_tokens_per_local_expert_e,
+            token_ids_sorted_M,
+            window_slot_order_cap,
+            start_count_2,
+            src_rows,
+            tokens,
+            blocks,
+        ) = roe_compute_routing(
+            ids_all_GK.reshape(-1),
+            rank_idx_i32,
+            num_experts=self.num_experts,
+            ep_size=ep_size,
+            top_k=self.top_k,
+            num_out_tokens=g_tokens,
+            cap=cap,
+            reduce_block_size=reduce_block,
+        )
+        valid_count = start_count_2[1]
+        if is_capped:
+          rel_ids_GK = ids_all_GK - rank_idx_i32 * e
+          unclamped_count = (
+              (rel_ids_GK >= 0) & (rel_ids_GK < e)
+          ).sum(dtype=torch.int32)
+          dropped_count = unclamped_count - valid_count
+        else:
+          dropped_count = valid_count.new_zeros(())
+        self._record_dropped_count(x_TD, dropped_count)
+
+      routed_input_RD = roe_sort_gather(
+          x_all_GD,
+          token_ids_sorted_M,
+          start_count_2,
+          src_rows,
+          tokens,
+          blocks,
+          cap=cap,
+          top_k=self.top_k,
+          gather_block_size=gather_block,
+          reduce_block_size=reduce_block,
+          zero_pad_tail=self.roe_zero_pad_tail,
+      )
+      row_scale_R = None
+      if self._scale_before_down_proj:
+        row_scale_R = roe_gather_row_scales(
+            scores_all_GK.reshape(-1),
+            window_slot_order_cap,
+            start_count_2,
+        )
+      metadata = TpuRoEDispatchMetadata(
+          token_indices_experts_sorted_N=token_ids_sorted_M,
+          valid_count=valid_count,
+          dropped_count=dropped_count,
+          row_scale_R=row_scale_R,
+          num_global_tokens=g_tokens,
+          scores_flat_M=scores_all_GK.reshape(-1),
+          window_slot_order_cap=window_slot_order_cap,
+          start_count_2=start_count_2,
+          src_rows=src_rows,
+          tokens=tokens,
+          blocks=blocks,
+          gather_block_size=gather_block,
+          reduce_block_size=reduce_block,
+          zero_pad_tail=self.roe_zero_pad_tail,
+      )
+      return routed_input_RD, num_global_tokens_per_local_expert_e, metadata
+
+  def _roe_unsort_only(
       self,
       routed_output_RD: torch.Tensor,
       metadata: TpuEpDispatchMetadata,
       x_TD: torch.Tensor,
-  ) -> torch.Tensor:
-    """Weights, unsorts, and reduces expert outputs, then reduce-scatters them."""
-    assert self.ep_mesh is not None
+  ) -> torch.Tensor | None:
+    """Pure-TC RoE combine stage: weight, unsort, and reduce to `[G, D]`."""
+    del x_TD
     if not isinstance(metadata, TpuRoEDispatchMetadata):
       raise TypeError(
           "Ring-of-Experts combine expects TpuRoEDispatchMetadata, got"
           f" {type(metadata).__name__}"
       )
     if metadata.num_global_tokens == 0:
-      return x_TD.new_zeros(x_TD.shape)
+      return None
 
     # pylint: disable=g-import-not-at-top
     from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
@@ -1392,7 +1536,6 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # pylint: enable=g-import-not-at-top
 
     with maybe_set_sparse_mesh():
-      pg = self.ep_mesh.get_group()
       if metadata.row_scale_applied:
         partial_GD = roe_unsort_reduce(
             routed_output_RD,
@@ -1424,11 +1567,34 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             zero_pad_tail=metadata.zero_pad_tail,
             out_3d=self.roe_3d_tokens,
         )
-      partial_GD = self._apply_overflow_tail(partial_GD, metadata)
-      # With `roe_3d_tokens`, `partial_GD` is `[G, D // 128, 128]`: reduce-
-      # scatter it in that layout and reshape only this rank's tokens back.
+      return self._apply_overflow_tail(partial_GD, metadata)
+
+  def combine_roe_rs(
+      self,
+      partial_GD: torch.Tensor | None,
+      x_TD: torch.Tensor,
+  ) -> torch.Tensor:
+    """Pure-collective RoE combine stage: reduce-scatter pre-reduced `[G, D]`."""
+    if partial_GD is None:
+      return x_TD.new_zeros(x_TD.shape)
+    assert self.ep_mesh is not None
+    # With `roe_3d_tokens`, `partial_GD` is `[G, D // 128, 128]`: reduce-
+    # scatter it in that layout and reshape only this rank's tokens back.
+    with maybe_set_sparse_mesh():
+      pg = self.ep_mesh.get_group()
       out_TD = _EpReduceScatter.apply(partial_GD, self.ep_mesh, pg)
       return out_TD.reshape(x_TD.shape)
+
+  def _combine_ring_of_experts(
+      self,
+      routed_output_RD: torch.Tensor,
+      metadata: TpuEpDispatchMetadata,
+      x_TD: torch.Tensor,
+  ) -> torch.Tensor:
+    """Weights, unsorts, and reduces expert outputs, then reduce-scatters them."""
+    assert self.ep_mesh is not None
+    partial_GD = self._roe_unsort_only(routed_output_RD, metadata, x_TD)
+    return self.combine_roe_rs(partial_GD, x_TD)
 
   @annotate_fn({"EP": "dispatch"})
   def dispatch(
@@ -2066,6 +2232,50 @@ class TpuRoutedExperts(RoutedExperts):
     return self.token_dispatcher.combine(
         routed_output_RD, combine_metadata, x_TD
     )
+
+  def ep_dispatch_ag_stage(
+      self,
+      x_TD: torch.Tensor,
+      topk_scores_TK: torch.Tensor,
+      topk_expert_ids_TK: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pure-SC RoE dispatch AG stage (no TC gather kernel)."""
+    return self.token_dispatcher.dispatch_roe_ag(
+        x_TD, topk_scores_TK, topk_expert_ids_TK
+    )
+
+  def ep_gather_experts_reduce_stage(
+      self,
+      x_all_GD: torch.Tensor,
+      scores_all_GK: torch.Tensor,
+      ids_all_GK: torch.Tensor,
+      x_TD: torch.Tensor,
+  ) -> torch.Tensor | None:
+    """Pure-TC RoE stage: routing + gather + grouped-experts GMM + unsort-reduce."""
+    routed_input_RD, num_tokens_per_expert_e, metadata = (
+        self.token_dispatcher.dispatch_roe_gather(
+            x_all_GD, scores_all_GK, ids_all_GK, x_TD
+        )
+    )
+    routed_output_RD = self.ep_experts_stage(
+        routed_input_RD, num_tokens_per_expert_e, metadata
+    )
+    combine_metadata = (
+        replace(metadata, row_scale_applied=True)
+        if self.scale_before_down_proj
+        else metadata
+    )
+    return self.token_dispatcher._roe_unsort_only(
+        routed_output_RD, combine_metadata, x_TD
+    )
+
+  def ep_combine_rs_stage(
+      self,
+      partial_GD: torch.Tensor | None,
+      x_TD: torch.Tensor,
+  ) -> torch.Tensor:
+    """Pure-SC RoE combine RS stage (no TC unsort-reduce kernel)."""
+    return self.token_dispatcher.combine_roe_rs(partial_GD, x_TD)
 
   def _ep_dispatch_experts_combine(
       self,

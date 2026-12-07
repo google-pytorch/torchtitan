@@ -136,6 +136,21 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
       return base_TD + self.moe.routed_experts.ep_combine_stage(
           routed_output_RD, metadata, normed_TD
       )
+    if stage == "moe_dispatch_ag":
+      normed_TD, topk_scores_TK, topk_expert_ids_TK = stage_payload
+      return self.moe.routed_experts.ep_dispatch_ag_stage(
+          normed_TD, topk_scores_TK, topk_expert_ids_TK
+      )
+    if stage == "moe_gather_gmm_reduce":
+      x_all_GD, scores_all_GK, ids_all_GK, normed_TD = stage_payload
+      return self.moe.routed_experts.ep_gather_experts_reduce_stage(
+          x_all_GD, scores_all_GK, ids_all_GK, normed_TD
+      )
+    if stage == "moe_combine_rs":
+      partial_GD, normed_TD, base_TD = stage_payload
+      return base_TD + self.moe.routed_experts.ep_combine_rs_stage(
+          partial_GD, normed_TD
+      )
     layer_mask = (
         attention_masks[self.attn_mask_key]
         if attention_masks is not None

@@ -37,6 +37,10 @@ Kernel design:
   blocks that can share a document), built on device from the segment ids:
   a dynamic grid on TPU, as Tokamax's. Tiles fully below the diagonal and
   inside one document skip the element mask.
+* Diagonal tiles (``diag_skip``, when ``block_kv`` divides ``block_q``) skip
+  their fully masked part in 256-row bands: the forward computes each q band
+  against only the kv prefix it can see, in one softmax update per tile; the
+  backward runs each kv band against only the q suffix that can see it.
 * QK^T is one 256-lane dot per head: ``[q_nope | rope(q_pe) | 0]`` against
   ``[k_nope | k_pe | 0]``, assembled in VMEM scratch.
 * Softmax runs in base 2, with ``log2(e)`` folded into q.
@@ -81,13 +85,18 @@ _LOG2E = 1.4426950408889634
 _LN2 = 0.6931471805599453
 
 # Scalar-prefetch order of the schedule arrays, matching every kernel's leading
-# refs: example, q block, kv block, kind (0 padding, 1 unmasked, 2 masked),
-# first / last step of a run (a q block in q-major order, a kv block in
-# kv-major order), first step of an example, last tile of a q block.
+# refs: example, q block, kv block, kind (0 padding, 1 unmasked, 2 masked,
+# 3 diagonal: masked, in bands), first / last step of a run (a q block in
+# q-major order, a kv block in kv-major order), first step of an example, last
+# tile of a q block.
 _SCHEDULE_KEYS = ("b", "qi", "kj", "kind", "run_start", "run_end", "b_start",
                   "q_last")
 # TPU7x scalar memory is 1 MiB; leave room for compiler state.
 _SMEM_BUDGET_BYTES = 960 << 10
+# Rows (keys in the backward) per band of a diagonal tile, at most block_kv.
+# On TPU7x at S 4096, 128-row bands made the forward 25% slower than no skip
+# and 256-key bands made the fastest backward of 128 / 256 / 512.
+_DIAG_BAND = 256
 
 
 def _num_causal_tiles(s, block_q, block_kv):
@@ -106,15 +115,16 @@ def _find_bounds(row, valid):
   return start.astype(jnp.int32), end.astype(jnp.int32)
 
 
-def _schedule(segment_ids, block_q, block_kv, *, kv_major):
+def _schedule(segment_ids, block_q, block_kv, *, kv_major, diag_bands):
   """Live-tile schedule from segment ids ``[B, S]``.
 
   Returns ``(num_active, arrays)``: the number of live tiles (the grid's step
   count) and int32 ``[T]`` arrays keyed by ``_SCHEDULE_KEYS``, T being the
   data-independent bound ``B * #causal tiles``. Live tiles come first, in
   (b, qi, kj) order, or (b, kj, qi) when ``kv_major``; the rest are kind-0
-  copies of the last live tile with every flag 0. Uses reductions, compares and
-  one sort (no gathers).
+  copies of the last live tile with every flag 0. With ``diag_bands``, tiles
+  that cross the diagonal are kind 3 instead of 2. Uses reductions, compares
+  and one sort (no gathers).
   """
   b, s = segment_ids.shape
   nq, nk = s // block_q, s // block_kv
@@ -133,6 +143,8 @@ def _schedule(segment_ids, block_q, block_kv, *, kv_major):
   full = (below & (qmin == qmax)[:, :, None] & (kmin == kmax)[:, None, :]
           & (qmin[:, :, None] == kmin[:, None, :]))
   kind = jnp.where(full, 1, 2)
+  if diag_bands:
+    kind = jnp.where(below, kind, 3)
   last_j = jnp.max(jnp.where(active, j, -1), axis=-1, keepdims=True)
   q_last = (active & (j == last_j)).astype(jnp.int32)
   ex = jnp.arange(b, dtype=jnp.int32)[:, None, None]
@@ -209,12 +221,42 @@ def _causal_doc_mask(i, j, seg_q, seg_kv, block_q, block_kv, *, kv_rows):
   return jnp.logical_and(q_pos >= k_pos, seg_q == seg_kv)
 
 
+def _diag_band(block_kv):
+  return min(_DIAG_BAND, block_kv)
+
+
+def _uses_diag_bands(diag_skip, block_q, block_kv):
+  """Whether diagonal tiles run in bands (kind 3). Needs ``block_kv`` to divide
+  ``block_q``, so a diagonal tile's kv block starts one of a few static offsets
+  after its q block (``_when_diagonal``), and whole bands per kv block; other
+  tiles stay kind 2."""
+  return (diag_skip and block_q % block_kv == 0
+          and block_kv % _diag_band(block_kv) == 0)
+
+
+def _when_diagonal(i, j, kind, block_q, block_kv, body):
+  """Runs ``body(d)`` on a kind-3 tile, ``d`` (static) being its kv block's
+  start minus its q block's: one of 0, block_kv, ..., block_q - block_kv."""
+  for d in range(0, block_q, block_kv):
+    pl.when((kind == 3) & (j * block_kv - i * block_q == d))(
+        functools.partial(body, d))
+
+
+def _bwd_diag_bands(d, block_q, block_kv):
+  """``(kv rows, q cols)`` of each band of a diagonal backward tile whose kv
+  block starts ``d`` after its q block: each band of keys is seen by the q
+  suffix from its first key on."""
+  band = _diag_band(block_kv)
+  return tuple((slice(c, c + band), slice(d + c, block_q))
+               for c in range(0, block_kv, band))
+
+
 def _fwd_kernel(
     b_ref, qi_ref, kj_ref, kind_ref, rs_ref, re_ref, bs_ref, ql_ref,
     q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref,
     o_ref, lse_ref,
     m_scr, l_scr, acc_scr, q_scr, k_scr,
-    *, scale, block_q, block_kv, heads, dn, dr,
+    *, scale, block_q, block_kv, heads, dn, dr, diag_bands,
 ):
   """Forward over grid (head group, q-major live tile t)."""
   del b_ref, bs_ref, ql_ref
@@ -222,6 +264,7 @@ def _fwd_kernel(
   i, j, kind = qi_ref[t], kj_ref[t], kind_ref[t]
   pe = slice(NUM_LANES, NUM_LANES + dr)
   dq_head = dn + dr
+  dims = (((1,), (1,)), ((), ()))
 
   @pl.when(rs_ref[t] == 1)
   def _init():
@@ -239,31 +282,81 @@ def _fwd_kernel(
       _zero_pad_lanes(q_scr, NUM_LANES + dr, h)
     _zero_pad_lanes(k_scr, NUM_LANES + dr)
 
+  def update(h, rows, s, pv):
+    """Online-softmax step of head h's ``rows`` on scores s; ``pv(p)`` = P @ V."""
+    m_prev = m_scr[h, rows]
+    m_new = jnp.maximum(m_prev, jnp.max(s, axis=-1, keepdims=True))
+    alpha = jnp.exp2(m_prev - m_new)
+    p = jnp.exp2(s - m_new[:, :1])
+    l_scr[h, rows] = alpha * l_scr[h, rows] + jnp.sum(p, axis=-1, keepdims=True)
+    m_scr[h, rows] = m_new
+    acc_scr[h, rows] = alpha * acc_scr[h, rows] + pv(p.astype(kv_ref.dtype))
+
   def body(masked):
-    dims = (((1,), (1,)), ((), ()))
     k_scr[:, pe] = k_pe_ref[...]
     if masked:
       keep = _causal_doc_mask(i, j, seg_q_ref[...], seg_kv_ref[...], block_q,
                               block_kv, kv_rows=False)
     for h in range(heads):
       base = 2 * NUM_LANES * h
+      v = slice(base + NUM_LANES, base + 2 * NUM_LANES)
       k_scr[:, :NUM_LANES] = kv_ref[:, base:base + NUM_LANES]
       s = jax.lax.dot_general(
           q_scr[h], k_scr[...], dims, preferred_element_type=jnp.float32)
       if masked:
         s = jnp.where(keep, s, _MASK_VALUE)
-      m_prev = m_scr[h]
-      m_new = jnp.maximum(m_prev, jnp.max(s, axis=-1, keepdims=True))
-      alpha = jnp.exp2(m_prev - m_new)
-      p = jnp.exp2(s - m_new[:, :1])
-      l_scr[h] = alpha * l_scr[h] + jnp.sum(p, axis=-1, keepdims=True)
-      m_scr[h] = m_new
-      acc_scr[h] = alpha * acc_scr[h] + jnp.dot(
-          p.astype(kv_ref.dtype), kv_ref[:, base + NUM_LANES:base + 2 * NUM_LANES],
-          preferred_element_type=jnp.float32)
+      update(h, slice(None), s, lambda p, v=v: jnp.dot(
+          p, kv_ref[:, v], preferred_element_type=jnp.float32))
+
+  def body_diag(d):
+    """Kind-3 tile whose kv block starts ``d`` after its q block, in the shape
+    of Lineage's ``qk_diag_skip`` forward (MaxText
+    experimental/lineage/splash_attention_kernel.py:937-1100).
+
+    Rows before ``d`` see no key: their softmax state is left as is. Rows
+    ``[d, d + block_kv)`` form the causal triangle: each band computes QK^T
+    and PV on only its visible kv prefix, the rest of its scores filled with
+    the mask value; rows below it see the whole block. One softmax update
+    covers all of them, as for a whole tile.
+    """
+    band = _diag_band(block_kv)
+    below = d + block_kv
+    k_scr[:, pe] = k_pe_ref[...]
+    keep = _causal_doc_mask(i, j, seg_q_ref[...], seg_kv_ref[...], block_q,
+                            block_kv, kv_rows=False)[d:]
+    for h in range(heads):
+      base = 2 * NUM_LANES * h
+      v = slice(base + NUM_LANES, base + 2 * NUM_LANES)
+      k_scr[:, :NUM_LANES] = kv_ref[:, base:base + NUM_LANES]
+      s_rows = []
+      for r in range(0, block_kv, band):
+        s_r = jax.lax.dot_general(q_scr[h, d + r:d + r + band],
+                                  k_scr[:r + band], dims,
+                                  preferred_element_type=jnp.float32)
+        if r + band < block_kv:
+          s_r = jnp.concatenate([s_r, jnp.full(
+              (band, block_kv - r - band), _MASK_VALUE, jnp.float32)], axis=1)
+        s_rows.append(s_r)
+      if below < block_q:
+        s_rows.append(jax.lax.dot_general(q_scr[h, below:], k_scr[...], dims,
+                                          preferred_element_type=jnp.float32))
+      s = jnp.where(keep, jnp.concatenate(s_rows, axis=0), _MASK_VALUE)
+
+      def pv(p, v=v):
+        o_rows = [jnp.dot(p[r:r + band, :r + band], kv_ref[:r + band, v],
+                          preferred_element_type=jnp.float32)
+                  for r in range(0, block_kv, band)]
+        if below < block_q:
+          o_rows.append(jnp.dot(p[block_kv:], kv_ref[:, v],
+                                preferred_element_type=jnp.float32))
+        return jnp.concatenate(o_rows, axis=0)
+
+      update(h, slice(d, block_q), s, pv)
 
   pl.when(kind == 1)(lambda: body(False))
   pl.when(kind == 2)(lambda: body(True))
+  if diag_bands:
+    _when_diagonal(i, j, kind, block_q, block_kv, body_diag)
 
   @pl.when(re_ref[t] == 1)
   def _finalize():
@@ -273,11 +366,12 @@ def _fwd_kernel(
       lse_ref[h] = jnp.transpose((m_scr[h] + jnp.log2(l)) * _LN2)[:1, :]
 
 
-def _tile_grads(i, j, kind_masked, q_ref, kv_ref, k_pe_ref, seg_q_ref,
-                seg_kv_ref, lse_ref, d_ref, do_ref, q_view, kpk_scr, *, scale,
+def _tile_grads(i, j, q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref,
+                d_ref, do_ref, q_view, kpk_scr, *, masked, bands, scale,
                 block_q, block_kv, heads, dn, dr, on_head):
-  """Shared backward tile body. For each head h: P, dS, then
-  ``on_head(h, p_t, ds_t, do_t, qpk_ref)`` accumulates the wanted gradients.
+  """Shared backward tile body. For each head h and ``(kv rows, q cols)`` band
+  of the tile: P, dS, then ``on_head(h, kv_rows, q_cols, p_t, ds_t, do_t,
+  qpk_ref)`` accumulates the wanted gradients.
 
   ``q_view(h)`` returns the VMEM ref holding head h's packed, roped q
   ``[block_q, 256]`` (filling it first if needed). Operands are read from refs
@@ -289,24 +383,39 @@ def _tile_grads(i, j, kind_masked, q_ref, kv_ref, k_pe_ref, seg_q_ref,
   pe = slice(NUM_LANES, NUM_LANES + dr)
   c = scale * _LOG2E
   kpk_scr[:, pe] = k_pe_ref[...]
-  if kind_masked:
+  if masked:
     keep = _causal_doc_mask(i, j, seg_q_ref[...], seg_kv_ref[...], block_q,
                             block_kv, kv_rows=True)
   for h in range(heads):
     kb, ob = 2 * NUM_LANES * h, NUM_LANES * h
     kpk_scr[:, :NUM_LANES] = kv_ref[:, kb:kb + NUM_LANES]
     q_h = q_view(h)
-    s_t = jax.lax.dot_general(kpk_scr[...], q_h[...], dims,
-                              preferred_element_type=jnp.float32)
-    p_t = jnp.exp2(s_t * c - lse_ref[h] * _LOG2E)
-    if kind_masked:
-      p_t = jnp.where(keep, p_t, 0.0)
-    do_t = do_ref[:, ob:ob + NUM_LANES]
-    dp_t = jax.lax.dot_general(
-        kv_ref[:, kb + NUM_LANES:kb + 2 * NUM_LANES], do_t, dims,
-        preferred_element_type=jnp.float32)
-    ds_t = (p_t * (dp_t - d_ref[h]) * scale).astype(kpk_scr.dtype)
-    on_head(h, p_t, ds_t, do_t, q_h)
+    for rows, cols in bands:
+      s_t = jax.lax.dot_general(kpk_scr[rows], q_h[cols], dims,
+                                preferred_element_type=jnp.float32)
+      p_t = jnp.exp2(s_t * c - lse_ref[h, :, cols] * _LOG2E)
+      if masked:
+        p_t = jnp.where(keep[rows, cols], p_t, 0.0)
+      do_t = do_ref[cols, ob:ob + NUM_LANES]
+      dp_t = jax.lax.dot_general(
+          kv_ref[rows, kb + NUM_LANES:kb + 2 * NUM_LANES], do_t, dims,
+          preferred_element_type=jnp.float32)
+      ds_t = (p_t * (dp_t - d_ref[h, :, cols]) * scale).astype(kpk_scr.dtype)
+      on_head(h, rows, cols, p_t, ds_t, do_t, q_h)
+
+
+def _tile_grads_by_kind(i, j, kind, *args, diag_bands, block_q, block_kv,
+                        **kwargs):
+  """``_tile_grads`` on the whole tile (kinds 1, 2) or in diagonal bands
+  (kind 3)."""
+  grads = functools.partial(_tile_grads, i, j, *args, block_q=block_q,
+                            block_kv=block_kv, **kwargs)
+  whole = ((slice(0, block_kv), slice(0, block_q)),)
+  pl.when(kind == 1)(lambda: grads(masked=False, bands=whole))
+  pl.when(kind == 2)(lambda: grads(masked=True, bands=whole))
+  if diag_bands:
+    _when_diagonal(i, j, kind, block_q, block_kv, lambda d: grads(
+        masked=True, bands=_bwd_diag_bands(d, block_q, block_kv)))
 
 
 def _bwd_kernel(
@@ -314,7 +423,7 @@ def _bwd_kernel(
     q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref, d_ref, do_ref,
     dkv_ref, dk_pe_ref, dq_ref,
     dk_scr, dv_scr, dq_scr, qpk_scr, kpk_scr,
-    *, scale, block_q, block_kv, heads, dn, dr,
+    *, scale, block_q, block_kv, heads, dn, dr, diag_bands,
 ):
   """Fused backward over grid (head group, kv-major live tile t)."""
   del b_ref
@@ -340,19 +449,21 @@ def _bwd_kernel(
     qpk_scr[:, :dq_head] = q_ref[:, dq_head * h:dq_head * (h + 1)]
     return qpk_scr
 
-  def on_head(h, p_t, ds_t, do_t, q_h):
-    dv_scr[h] += jnp.dot(p_t.astype(do_t.dtype), do_t,
-                         preferred_element_type=jnp.float32)
-    dk_scr[h] += jnp.dot(ds_t, q_h[...], preferred_element_type=jnp.float32)
-    dq_scr[h, q_rows, :] += jax.lax.dot_general(
-        ds_t, kpk_scr[...], lhs_t, preferred_element_type=jnp.float32)
+  def on_head(h, rows, cols, p_t, ds_t, do_t, q_h):
+    dv_scr[h, rows] += jnp.dot(p_t.astype(do_t.dtype), do_t,
+                               preferred_element_type=jnp.float32)
+    dk_scr[h, rows] += jnp.dot(ds_t, q_h[cols],
+                               preferred_element_type=jnp.float32)
+    dq_cols = pl.ds(pl.multiple_of(i * block_q + cols.start, NUM_LANES),
+                    cols.stop - cols.start)
+    dq_scr[h, dq_cols, :] += jax.lax.dot_general(
+        ds_t, kpk_scr[rows], lhs_t, preferred_element_type=jnp.float32)
 
   args = (q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref, d_ref,
           do_ref, q_view, kpk_scr)
-  kw = dict(scale=scale, block_q=block_q, block_kv=block_kv, heads=heads,
-            dn=dn, dr=dr, on_head=on_head)
-  pl.when(kind == 1)(lambda: _tile_grads(i, j, False, *args, **kw))
-  pl.when(kind == 2)(lambda: _tile_grads(i, j, True, *args, **kw))
+  _tile_grads_by_kind(i, j, kind, *args, diag_bands=diag_bands, scale=scale,
+                      block_q=block_q, block_kv=block_kv, heads=heads, dn=dn,
+                      dr=dr, on_head=on_head)
 
   @pl.when(re_ref[t] == 1)
   def _store_dkv():
@@ -375,7 +486,7 @@ def _bwd_dkv_kernel(
     q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref, d_ref, do_ref,
     dkv_ref, dk_pe_ref,
     dk_scr, dv_scr, qpk_scr, kpk_scr,
-    *, scale, block_q, block_kv, heads, dn, dr,
+    *, scale, block_q, block_kv, heads, dn, dr, diag_bands,
 ):
   """Split backward, dK/dV half: grid (head group, kv-major live tile t)."""
   del b_ref, bs_ref, ql_ref
@@ -395,17 +506,17 @@ def _bwd_dkv_kernel(
     qpk_scr[:, :dq_head] = q_ref[:, dq_head * h:dq_head * (h + 1)]
     return qpk_scr
 
-  def on_head(h, p_t, ds_t, do_t, q_h):
-    dv_scr[h] += jnp.dot(p_t.astype(do_t.dtype), do_t,
-                         preferred_element_type=jnp.float32)
-    dk_scr[h] += jnp.dot(ds_t, q_h[...], preferred_element_type=jnp.float32)
+  def on_head(h, rows, cols, p_t, ds_t, do_t, q_h):
+    dv_scr[h, rows] += jnp.dot(p_t.astype(do_t.dtype), do_t,
+                               preferred_element_type=jnp.float32)
+    dk_scr[h, rows] += jnp.dot(ds_t, q_h[cols],
+                               preferred_element_type=jnp.float32)
 
   args = (q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref, d_ref,
           do_ref, q_view, kpk_scr)
-  kw = dict(scale=scale, block_q=block_q, block_kv=block_kv, heads=heads,
-            dn=dn, dr=dr, on_head=on_head)
-  pl.when(kind == 1)(lambda: _tile_grads(i, j, False, *args, **kw))
-  pl.when(kind == 2)(lambda: _tile_grads(i, j, True, *args, **kw))
+  _tile_grads_by_kind(i, j, kind, *args, diag_bands=diag_bands, scale=scale,
+                      block_q=block_q, block_kv=block_kv, heads=heads, dn=dn,
+                      dr=dr, on_head=on_head)
 
   @pl.when(re_ref[t] == 1)
   def _store():
@@ -421,7 +532,7 @@ def _bwd_dq_kernel(
     q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref, d_ref, do_ref,
     dq_ref,
     dq_scr, qpk_scr, kpk_scr,
-    *, scale, block_q, block_kv, heads, dn, dr,
+    *, scale, block_q, block_kv, heads, dn, dr, diag_bands,
 ):
   """Split backward, dQ half: grid (head group, q-major live tile t)."""
   del b_ref, bs_ref, ql_ref
@@ -438,17 +549,16 @@ def _bwd_dq_kernel(
       qpk_scr[h, :, :dq_head] = q_ref[:, dq_head * h:dq_head * (h + 1)]
       _zero_pad_lanes(qpk_scr, NUM_LANES + dr, h)
 
-  def on_head(h, p_t, ds_t, do_t, q_h):
+  def on_head(h, rows, cols, p_t, ds_t, do_t, q_h):
     del p_t, do_t, q_h
-    dq_scr[h] += jax.lax.dot_general(
-        ds_t, kpk_scr[...], lhs_t, preferred_element_type=jnp.float32)
+    dq_scr[h, cols] += jax.lax.dot_general(
+        ds_t, kpk_scr[rows], lhs_t, preferred_element_type=jnp.float32)
 
   args = (q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref, d_ref,
           do_ref, lambda h: qpk_scr.at[h], kpk_scr)
-  kw = dict(scale=scale, block_q=block_q, block_kv=block_kv, heads=heads,
-            dn=dn, dr=dr, on_head=on_head)
-  pl.when(kind == 1)(lambda: _tile_grads(i, j, False, *args, **kw))
-  pl.when(kind == 2)(lambda: _tile_grads(i, j, True, *args, **kw))
+  _tile_grads_by_kind(i, j, kind, *args, diag_bands=diag_bands, scale=scale,
+                      block_q=block_q, block_kv=block_kv, heads=heads, dn=dn,
+                      dr=dr, on_head=on_head)
 
   @pl.when(re_ref[t] == 1)
   def _store():
@@ -596,10 +706,10 @@ def _grid_steps(num_active, sched, interpret):
 
 @functools.partial(
     jax.jit, static_argnames=("scale", "block_q", "block_kv", "heads_per_step",
-                                "interpret"))
+                                "diag_skip", "interpret"))
 def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
                    block_q=1024, block_kv=1024, heads_per_step=4,
-                   interpret=False):
+                   diag_skip=True, interpret=False):
   """Causal, document-masked MLA attention on packed q (see module docstring).
 
   Args:
@@ -613,6 +723,9 @@ def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
     scale: Softmax scale, usually ``1 / sqrt(128 + Dr)``.
     block_q, block_kv: Q and K/V tile lengths.
     heads_per_step: Heads processed per grid step.
+    diag_skip: Skip the fully masked part of diagonal tiles, in bands of
+      ``_DIAG_BAND`` rows, when ``block_kv`` divides ``block_q`` (else they run
+      as other masked tiles). Same math up to summation order.
     interpret: Run in Pallas interpret mode (CPU).
 
   Returns:
@@ -624,7 +737,9 @@ def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
   b, s, h, dn = _check(q, kv, block_q, block_kv, heads, dr)
   width = 2 * NUM_LANES
   segment_ids = segment_ids.astype(jnp.int32)
-  num_active, sched = _schedule(segment_ids, block_q, block_kv, kv_major=False)
+  diag_bands = _uses_diag_bands(diag_skip, block_q, block_kv)
+  num_active, sched = _schedule(segment_ids, block_q, block_kv, kv_major=False,
+                                diag_bands=diag_bands)
 
   in_specs = [
       pl.BlockSpec((None, block_q, heads * (dn + dr)), _sched_spec(lambda g, b_, i, j: (b_, i, g))),
@@ -652,7 +767,8 @@ def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
   cap = _vmem_capacity_bytes()
   return pl.pallas_call(
       functools.partial(_fwd_kernel, scale=scale, block_q=block_q,
-                        block_kv=block_kv, heads=heads, dn=dn, dr=dr),
+                        block_kv=block_kv, heads=heads, dn=dn, dr=dr,
+                        diag_bands=diag_bands),
       grid_spec=pltpu.PrefetchScalarGridSpec(
           num_scalar_prefetch=len(_SCHEDULE_KEYS),
           grid=(h // heads, _grid_steps(num_active, sched, interpret)),
@@ -674,17 +790,19 @@ def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
 
 @functools.partial(
     jax.jit, static_argnames=("scale", "block_q", "block_kv", "heads_per_step",
-                                "split", "interpret"))
+                                "split", "diag_skip", "interpret"))
 def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
                    scale, block_q=1024, block_kv=1024, heads_per_step=2,
-                   split=None, interpret=False):
+                   split=None, diag_skip=True, interpret=False):
   """Backward of ``mla_splash_fwd``.
 
   Args:
     q, kv, k_pe, cos, sin, segment_ids, scale: As for ``mla_splash_fwd``.
     o, lse: ``mla_splash_fwd``'s outputs.
     do: ``[B, S, H * 128]``, the gradient of ``o``.
-    block_q, block_kv, heads_per_step, interpret: Tiling, as for the forward.
+    block_q, block_kv, heads_per_step, diag_skip, interpret: As for the
+      forward; with ``diag_skip``, kv bands of diagonal tiles run on only the
+      q suffix that sees them.
     split: Use the two-kernel backward (dK/dV, then dQ) instead of the fused
       one. ``None`` picks the fused kernel when ``_fused_bwd_vmem_bytes`` is
       at most 80% of VMEM, and the split one otherwise.
@@ -710,8 +828,9 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
   params = pltpu.CompilerParams(
       dimension_semantics=("parallel", "arbitrary"),
       vmem_limit_bytes=None if cap is None else int(0.9 * cap))
+  diag_bands = _uses_diag_bands(diag_skip, block_q, block_kv)
   kernel_args = dict(scale=scale, block_q=block_q, block_kv=block_kv,
-                     heads=heads, dn=dn, dr=dr)
+                     heads=heads, dn=dn, dr=dr, diag_bands=diag_bands)
   # q is roped once here rather than in every tile; the kernels return dq
   # w.r.t. the roped q, and rope's transpose is the rope with sin negated.
   operands = (_rope_packed(q, cos, sin, dr, sign=1, interpret=interpret), kv, k_pe,
@@ -745,7 +864,7 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
         bytes_accessed=in_bytes + out_bytes)
 
   num_kv_major, kv_sched = _schedule(segment_ids, block_q, block_kv,
-                                     kv_major=True)
+                                     kv_major=True, diag_bands=diag_bands)
   kv_grid = (h // heads, _grid_steps(num_kv_major, kv_sched, interpret))
   kv_steps = kv_sched["b"].shape[0]
   kv_prefetch = tuple(kv_sched[k] for k in _SCHEDULE_KEYS)
@@ -782,7 +901,7 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
         name="mla_splash_bwd_dkv",
     )(*kv_prefetch, *operands)
     num_q_major, q_sched = _schedule(segment_ids, block_q, block_kv,
-                                     kv_major=False)
+                                     kv_major=False, diag_bands=diag_bands)
     dq = pl.pallas_call(
         functools.partial(_bwd_dq_kernel, **kernel_args),
         grid_spec=pltpu.PrefetchScalarGridSpec(

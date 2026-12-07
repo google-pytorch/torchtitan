@@ -13,13 +13,17 @@ _B, _S = 2, 512
 
 # (documents per example, block_q, block_kv, heads, heads_per_step, Dr):
 # partial and full documents, square and rectangular tiles, 1/2/4 heads per
-# step, and the Dr range (DeepSeek's 64, plus 32 and the 128 maximum).
+# step, and the Dr range (DeepSeek's 64, plus 32 and the 128 maximum). The
+# 512-row tiles give diagonal tiles several bands, at one and two kv offsets
+# (512/256), with document boundaries inside them.
 _CASES = (
     (((100, 300, 112), (512,)), 128, 128, 4, 2, 64),
     (((512,), (256, 256)), 128, 256, 4, 4, 64),
     (((512,), (512,)), 256, 128, 4, 2, 64),
     (((200, 312), (512,)), 128, 128, 4, 4, 32),
     (((512,), (64, 448)), 256, 256, 2, 1, 128),
+    (((512,), (200, 312)), 512, 512, 4, 4, 64),
+    (((100, 300, 112), (512,)), 512, 256, 4, 2, 64),
 )
 
 
@@ -52,14 +56,16 @@ class MlaSplashTest(parameterized.TestCase):
       case=_CASES,
       dtype_tol=((jnp.float32, 1e-4), (jnp.bfloat16, 3e-2)),
       split=(False, True),
+      diag_skip=(True, False),
   )
-  def test_matches_reference(self, case, dtype_tol, split):
+  def test_matches_reference(self, case, dtype_tol, split, diag_skip):
     docs, block_q, block_kv, heads, heads_per_step, dr = case
     dtype, tol = dtype_tol
     q, kv, k_pe, cos, sin, seg, do = _inputs(docs, dtype, heads, dr)
     scale = 1.0 / math.sqrt(128 + dr)
     tiles = dict(block_q=block_q, block_kv=block_kv,
-                 heads_per_step=heads_per_step, interpret=True)
+                 heads_per_step=heads_per_step, diag_skip=diag_skip,
+                 interpret=True)
 
     o, lse = mla_splash.mla_splash_fwd(
         q, kv, k_pe, cos, sin, seg, scale=scale, **tiles)
@@ -85,25 +91,28 @@ class MlaSplashTest(parameterized.TestCase):
       self.assertLess(_rel_err(g, g_ref), tol, msg=name)
 
   @parameterized.parameters(
-      dict(kv_major=False, block_q=128, block_kv=128),
-      dict(kv_major=True, block_q=128, block_kv=128),
-      dict(kv_major=False, block_q=256, block_kv=128),
-      dict(kv_major=True, block_q=128, block_kv=256),
+      dict(kv_major=False, block_q=128, block_kv=128, diag_bands=True),
+      dict(kv_major=True, block_q=128, block_kv=128, diag_bands=True),
+      dict(kv_major=False, block_q=256, block_kv=128, diag_bands=True),
+      dict(kv_major=True, block_q=256, block_kv=128, diag_bands=True),
+      dict(kv_major=True, block_q=128, block_kv=256, diag_bands=False),
+      dict(kv_major=False, block_q=256, block_kv=128, diag_bands=False),
   )
   def test_schedule_lists_live_tiles_in_order(self, kv_major, block_q,
-                                              block_kv):
+                                              block_kv, diag_bands):
     docs = ((100, 300, 112), (512,), (64, 64, 384), (200, 312))
     seg = jnp.stack([
         jnp.repeat(jnp.arange(len(d)), jnp.array(d), total_repeat_length=_S)
         for d in docs
     ]).astype(jnp.int32)
     num_active, sched = mla_splash._schedule(
-        seg, block_q, block_kv, kv_major=kv_major)
+        seg, block_q, block_kv, kv_major=kv_major, diag_bands=diag_bands)
     sched = {k: [int(x) for x in v] for k, v in sched.items()}
     num_active = int(num_active)
 
     # Brute force: a tile is live iff some causal pair in it shares a
-    # document; it needs no mask iff every pair is causal and same-document.
+    # document; it needs no mask iff every pair is causal and same-document;
+    # with diag_bands, it is diagonal iff some pair is not causal.
     expected = []
     for b, row in enumerate(seg.tolist()):
       for i in range(_S // block_q):
@@ -112,7 +121,12 @@ class MlaSplashTest(parameterized.TestCase):
                    for q in range(i * block_q, (i + 1) * block_q)
                    for k in range(j * block_kv, (j + 1) * block_kv)]
           if any(same and causal for same, causal in pairs):
-            kind = 1 if all(same and causal for same, causal in pairs) else 2
+            if all(same and causal for same, causal in pairs):
+              kind = 1
+            elif diag_bands and not all(causal for _, causal in pairs):
+              kind = 3
+            else:
+              kind = 2
             expected.append((b, i, j, kind))
     expected.sort(key=(lambda x: (x[0], x[2], x[1])) if kv_major else None)
     got = list(zip(*(sched[k][:num_active] for k in ("b", "qi", "kj", "kind"))))

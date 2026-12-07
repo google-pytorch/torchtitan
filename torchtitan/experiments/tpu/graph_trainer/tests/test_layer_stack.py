@@ -34,6 +34,7 @@ from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
     check_layers_are_stackable,
     LayerStack,
     LayerStackHolder,
+    shard_expert_stacks,
     STACK_ATTR,
     with_tpu_stacked_layers,
 )
@@ -494,6 +495,27 @@ class TestLayerStack(unittest.TestCase):
             holder.plan_shard_dims(128)["experts_w1"],
             1,
         )
+
+    def test_shard_expert_stacks_raises_when_ep_finds_no_expert_stacks(self):
+        """EP > 1 on a stacked model without routed-expert stacks must fail loudly."""
+        with torch.device("meta"):
+            model = with_tpu_stacked_layers(_config(), use_scan=False).build()
+        parallel_dims = ParallelDims(
+            dp_replicate=1,
+            dp_shard=2,
+            cp=1,
+            tp=1,
+            pp=1,
+            ep=2,
+            world_size=2,
+        )
+        training = TrainingConfig(
+            mixed_precision_param="float32", mixed_precision_reduce="float32"
+        )
+        with self.assertRaisesRegex(ValueError, "moe\\.routed_experts\\."):
+            shard_expert_stacks(
+                model, parallel_dims=parallel_dims, training=training
+            )
 
 
 def _toy_layer(dim=4, extra=None, out=None, cache=None, frozen=False):

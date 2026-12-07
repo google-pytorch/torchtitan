@@ -776,8 +776,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # relayouts the all-gathered `[EP * T, D]` buffer before the dispatch
     # gather and the combine's output before the reduce-scatter (and both
     # again in backward); with the 3D view only the rank-local `[T, D]`
-    # tokens are relayouted. Pure layout change: values are identical.
-    roe_3d_tokens: bool = False
+    # tokens are relayouted. Pure layout change: values are identical. On by
+    # default: the 2D path's extra `[EP * T, D]` relayout temporaries cost
+    # HBM (enough to push a 397B-A17B EP = 8 step out of memory) and time.
+    # Set False to opt out.
+    roe_3d_tokens: bool = True
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
     # values up to FP32 summation order: combine's argsort orders each token's

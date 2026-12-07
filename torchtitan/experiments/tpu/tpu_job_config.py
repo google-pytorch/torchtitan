@@ -65,7 +65,8 @@ class TPUConfig:
   # True runs the Ring-of-Experts token all-gather and combine reduce-scatter
   # on the TensorCore kernels' 3D `[T, D // 128, 128]` token view, so XLA
   # relayouts only rank-local tokens instead of the all-gathered buffer.
-  # None keeps the dispatcher's setting (default: the 2D view).
+  # None keeps the dispatcher's setting (default: the 3D view); False opts
+  # out to the 2D `[T, D]` view.
   ep_roe_3d_tokens: bool | None = None
   # Override the Ring-of-Experts gather-reduce token block size.
   ep_roe_reduce_block_size: int | None = None

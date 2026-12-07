@@ -77,8 +77,6 @@ class KnobsFromConfigTest(absltest.TestCase):
         sa_block_kv_dkv_override=4,
         sa_block_kv_dkv_compute_override=5,
         sa_max_doc_len=6,
-        sa_fused_bwd_max_gib=7.0,
-        sa_long_ctx_opt=False,
         sa_tokamax_num_stacked_q_heads=8,
         use_batch_loop_fwd=True,
         use_transposed_bwd=True,
@@ -182,33 +180,6 @@ class SplashAttentionKnobsTest(absltest.TestCase):
     self.assertEqual(call["block_kv_compute"], 512)
     self.assertEqual(call["block_kv_dkv_compute"], 512)
 
-  def test_long_context_guard_only_when_fused_not_explicit(self):
-    """The guard picks the unfused backward unless the caller chose."""
-    knobs = SplashKnobs(fused_bwd_max_gib=0.0)
-    q, k, v = self._qkv(1, 1024, 2, 8)
-
-    SplashAttention(original_module=None, auto_block_size=True, knobs=knobs)(
-        q, k, v
-    )
-    call = self.fake.calls[-1]
-    self.assertFalse(call["use_fused_bwd_kernel"])
-    self.assertEqual(call["block_q_dq"], 512)
-    self.assertEqual(call["block_kv_dq"], 512)
-
-    SplashAttention(
-        original_module=None,
-        auto_block_size=True,
-        knobs=knobs,
-        use_fused_bwd_kernel=True,
-    )(q, k, v)
-    self.assertTrue(self.fake.calls[-1]["use_fused_bwd_kernel"])
-
-    knobs = SplashKnobs(fused_bwd_max_gib=0.0, long_ctx_opt=False)
-    SplashAttention(original_module=None, auto_block_size=True, knobs=knobs)(
-        q, k, v
-    )
-    self.assertNotIn("use_fused_bwd_kernel", self.fake.calls[-1])
-
   def test_block_overrides_and_max_doc_len(self):
     """JAX path: block_q / block_kv_dkv overrides and the doc-length window."""
     knobs = SplashKnobs(
@@ -233,10 +204,12 @@ class SplashAttentionKnobsTest(absltest.TestCase):
     self.assertEqual(self.fake.calls[-1]["block_q"], 512)
     self.assertIsNone(self.fake.calls[-1]["local_window_size"])
 
-  def test_long_context_guard_below_threshold(self):
-    q, k, v = self._qkv(1, 1024, 2, 8)
+  def test_no_backward_kernel_default_is_injected(self):
+    """Without a recipe value, the fused/unfused choice is left to splash."""
+    q, k, v = self._qkv(1, 65536, 2, 8)
     SplashAttention(original_module=None, auto_block_size=True)(q, k, v)
     self.assertNotIn("use_fused_bwd_kernel", self.fake.calls[-1])
+
 
 
 class TokamaxBranchTest(absltest.TestCase):

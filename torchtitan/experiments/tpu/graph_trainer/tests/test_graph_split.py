@@ -1,4 +1,5 @@
 import itertools
+import operator
 from types import SimpleNamespace
 from unittest import mock
 
@@ -55,6 +56,9 @@ from torchtitan.experiments.tpu.graph_trainer.graph_split import (
 )
 from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
     _optimization_barrier,
+)
+from torchtitan.experiments.tpu.graph_trainer import (
+    tpu_memory_policy as tpu_memory_policy_lib,
 )
 from torchtitan.experiments.tpu.graph_trainer.tests.test_tpu_memory_policy import (
     _SplashCore,
@@ -784,6 +788,149 @@ class GraphSplitTest(absltest.TestCase):
         )
     )
 
+  def test_off_fsdp_backward_gather_without_role_is_anchored_as_act(self):
+    """A role-less float gather off the FSDP groups is owned by its layer.
+
+    E.g. an expert-weight gather on its own mesh: left unowned it would float
+    to the start of backward and hold its output through every later layer.
+    """
+    graph = torch.fx.Graph()
+    grad = graph.placeholder("grad")
+    grad.meta["val"] = torch.zeros(8)
+    weight = graph.placeholder("expert_weight")
+    weight.meta["val"] = torch.zeros(8)
+    rs = graph.call_function(
+        torch.ops._c10d_functional.reduce_scatter_tensor.default,
+        args=(grad, "sum", 2, "fsdp_pg"),
+    )
+    rs.meta["val"] = torch.zeros(4)
+    rs.meta["custom"] = {"module_fqn": "layers.1.attention"}
+
+    def gather_on(group, fqn):
+      gather = graph.call_function(
+          torch.ops._c10d_functional.all_gather_into_tensor.default,
+          args=(weight, 2, group),
+      )
+      gather.meta["val"] = torch.zeros(16)
+      user = graph.call_function(torch.ops.aten.mul.Tensor, args=(gather, 2))
+      user.meta["val"] = torch.zeros(16)
+      if fqn is not None:
+        user.meta["custom"] = {"module_fqn": fqn}
+      return gather, user
+
+    expert_gather, expert_user = gather_on("ep_fsdp_pg", "layers.2.moe.w1")
+    fsdp_gather, fsdp_user = gather_on("fsdp_pg", "layers.3.moe.w1")
+    orphan_gather, orphan_user = gather_on("ep_fsdp_pg", None)
+    graph.output((rs, expert_user, fsdp_user, orphan_user))
+    launches = (rs, expert_gather, fsdp_gather, orphan_gather)
+    chains = {launch: {launch} for launch in launches}
+    roles = dict.fromkeys(launches[1:])
+    roles[rs] = "rs"
+
+    with mock.patch.object(
+        graph_split_lib, "classify_fsdp_roles", return_value=roles
+    ):
+      owners = graph_split_lib._collect_backward_collective_owners(chains, 4)
+    self.assertEqual(owners[rs], ("rs", 1))
+    # Off the FSDP group: anchored to its consumer's layer.
+    self.assertEqual(owners[expert_gather], ("act", 2))
+    # On the FSDP group, or with no layer to anchor to: stays with its inputs.
+    self.assertNotIn(fsdp_gather, owners)
+    self.assertNotIn(orphan_gather, owners)
+
+  def test_gather_chain_excludes_ao_host_transfers(self):
+    """``ao.offload`` / ``ao.reload`` feeding a gather stay out of its chain."""
+    graph = torch.fx.Graph()
+    weight = graph.placeholder("weight")
+    weight.meta["val"] = torch.zeros(8, dtype=torch.bfloat16)
+    offload = graph.call_function(torch.ops.ao.offload.default, args=(weight,))
+    reload = graph.call_function(
+        torch.ops.ao.reload.default, args=(offload, torch.device("cpu"))
+    )
+    cast = graph.call_function(
+        torch.ops.aten._to_copy.default,
+        args=(reload,),
+        kwargs={"dtype": torch.float32},
+    )
+    gather = graph.call_function(
+        torch.ops._c10d_functional.all_gather_into_tensor.default,
+        args=(cast, 2, "fsdp_pg"),
+    )
+    graph.output((gather,))
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    chains = collectives_lib.collect_collective_chains(gm)
+    self.assertEqual(chains[gather], {gather, cast})
+
+  def test_is_splash_output_under_gdn(self):
+    """GDN forwards anchor expert gathers only under ``under_gdn``."""
+    # A test-only namespace, so these fake schemas never collide with the real
+    # tt_qwen35 ops that tokamax_gated_delta registers in the same process.
+    lib = torch.library.Library("tt_qwen35_test_split", "FRAGMENT")
+    self.addCleanup(lib._destroy)  # pylint: disable=protected-access
+    lib.define("gdn_fwd(Tensor x) -> Tensor")
+    lib.define("gdn_fwd_res(Tensor x) -> (Tensor, Tensor)")
+    lib.define("gdn_bwd(Tensor x) -> Tensor")
+    ns = torch.ops.tt_qwen35_test_split
+    self.enter_context(
+        mock.patch.object(
+            tpu_memory_policy_lib,
+            "GATED_DELTA_OP_PREFIXES",
+            ("tt_qwen35_test_split::gdn_",),
+        )
+    )
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+
+    def call(target, *args, val=None):
+      node = graph.call_function(target, args=args)
+      if val is not None:
+        node.meta["val"] = val
+      return node
+
+    primal = call(ns.gdn_fwd.default, x, val=torch.zeros(2))
+    res = call(
+        ns.gdn_fwd_res.default, x, val=(torch.zeros(2), torch.zeros(2))
+    )
+    out = call(operator.getitem, res, 0, val=torch.zeros(2))
+    residual = call(operator.getitem, res, 1, val=torch.zeros(2))
+    bwd = call(ns.gdn_bwd.default, x, val=torch.zeros(2))
+    no_val = call(ns.gdn_fwd.default, x)
+
+    is_anchor = under_splash_lib._is_splash_output
+    for under_gdn in (False, True):
+      # A primal-only GDN forward, and getitem 0 of a residual-returning one.
+      self.assertEqual(is_anchor(primal, under_gdn), under_gdn)
+      self.assertEqual(is_anchor(out, under_gdn), under_gdn)
+      for node in (res, residual, bwd, no_val):
+        self.assertFalse(is_anchor(node, under_gdn), msg=node.name)
+
+  def test_split_passes_expert_all_gathers_under_gdn(self):
+    """``graph_split.expert_all_gathers_under_gdn`` reaches the pass."""
+    for under_gdn in (False, True):
+      splitter = graph_split_lib.GraphSplitter(
+          enabled=True,
+          config=SimpleNamespace(
+              expert_all_gathers_under_splash=True,
+              expert_all_gathers_under_gdn=under_gdn,
+          ),
+          n_layers=1,
+      )
+      traced = SimpleNamespace(gm=object(), example_inputs=())
+      with (
+          mock.patch.object(
+              graph_split_lib, "apply_expert_all_gathers_under_splash"
+          ) as apply_spy,
+          mock.patch.object(
+              graph_split_lib,
+              "split_forward_backward_graph",
+              side_effect=RuntimeError("stop after the pass"),
+          ),
+      ):
+        with self.assertRaisesRegex(RuntimeError, "stop after the pass"):
+          splitter.split_and_compile(traced)
+      apply_spy.assert_called_once_with(traced.gm, under_gdn=under_gdn)
+
   def test_ep_count_gather_is_not_an_expert_weight_or_fsdp_gather(self):
     """The ragged EP transport's expert-count all-gather is routing metadata.
 
@@ -839,6 +986,132 @@ class GraphSplitTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "no layer with both"):
       self._trace_simple_fsdp(n_layers=2, before_split=apply_deadline)
 
+  def _attention_moe_graph(
+      self, ep_token_gather: bool
+  ) -> tuple[torch.fx.GraphModule, dict[str, torch.fx.Node]]:
+    """One forward layer: attention into Splash, then the routed experts.
+
+    With ``ep_token_gather``, the routed experts all-gather their tokens over
+    the EP group first, like Ring-of-Experts dispatch. ``dispatch`` is called
+    directly, not through the dispatcher's ``forward``, so the gather carries
+    the routed experts' FQN. It is a float gather under ``.moe.``, but it
+    reads the layer's Splash output through ``wo`` and the residual.
+    """
+    tokens, dim, ffn = 8, 16, 4
+    graph = torch.fx.Graph()
+    nodes = {}
+
+    def add(name, target, args, fqn, val):
+      node = graph.call_function(target, args)
+      node.meta["custom"] = {"module_fqn": fqn}
+      node.meta["val"] = val
+      nodes[name] = node
+      return node
+
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.empty(tokens, dim)
+    wq = graph.placeholder("wq")
+    wq.meta["val"] = torch.empty(dim, dim)
+    w_shard = graph.placeholder("w_shard")
+    w_shard.meta["val"] = torch.empty(dim, ffn // 2)
+    attention = "layers.0.attention"
+    experts = "layers.0.moe.routed_experts"
+    act = torch.empty(tokens, dim)
+    q = add("q", torch.ops.aten.mm.default, (x, wq), attention, act)
+    splash = add(
+        "splash",
+        _STOCK_STYLE_SPLASH._opoverload,
+        (q, q, q),
+        f"{attention}.inner_attention",
+        (act, torch.empty(tokens)),
+    )
+    anchor = add(
+        "anchor",
+        operator.getitem,
+        (splash, 0),
+        f"{attention}.inner_attention",
+        act,
+    )
+    view = add(
+        "view",
+        torch.ops.aten.view.default,
+        (anchor, [tokens, dim]),
+        attention,
+        act,
+    )
+    out = add("wo", torch.ops.aten.mm.default, (view, wq), attention, act)
+    hidden = add("h", torch.ops.aten.add.Tensor, (x, out), "layers.0", act)
+    routed = hidden
+    if ep_token_gather:
+      routed = add(
+          "token_gather",
+          torch.ops.tpu._all_gather_dim.default,
+          (hidden, 0, 2, "ep_pg"),
+          experts,
+          torch.empty(2 * tokens, dim),
+      )
+    weight = add(
+        "weight_gather",
+        torch.ops.tpu._all_gather_dim.default,
+        (w_shard, 1, 2, "fsdp_pg"),
+        f"{experts}.inner_experts",
+        torch.empty(dim, ffn),
+    )
+    moe = add(
+        "moe",
+        torch.ops.aten.mm.default,
+        (routed, weight),
+        experts,
+        torch.empty(routed.meta["val"].shape[0], ffn),
+    )
+    residual = add(
+        "residual",
+        torch.ops.aten.sum.default,
+        (hidden,),
+        "layers.0",
+        torch.empty(()),
+    )
+    graph.output((moe, residual))
+    return torch.fx.GraphModule(torch.nn.Module(), graph), nodes
+
+  def _assert_weight_joined_with_splash(
+      self, gm: torch.fx.GraphModule, nodes: dict[str, torch.fx.Node]
+  ) -> None:
+    (barrier,) = [
+        node for node in gm.graph.nodes if node.target is _optimization_barrier
+    ]
+    anchor, weight = nodes["anchor"], nodes["weight_gather"]
+    self.assertEqual(barrier.args, (anchor, weight))
+    self.assertEqual(list(anchor.users), [barrier])
+    self.assertEqual(list(weight.users), [barrier])
+    outputs = {node.args[1]: node for node in barrier.users}
+    self.assertEqual(nodes["view"].args[0], outputs[0])
+    self.assertEqual(nodes["moe"].args[1], outputs[1])
+    order = {node: index for index, node in enumerate(gm.graph.nodes)}
+    self.assertLess(order[weight], order[barrier])
+    self.assertLess(order[barrier], order[nodes["view"]])
+
+  def test_expert_all_gathers_under_splash_skips_ep_token_gather(self):
+    """The EP token gather reads the Splash output, so it is not joined.
+
+    Joining it hoisted the Splash output's reader ahead of the barrier and then
+    rewired that reader to the barrier's output: a cycle that failed lint with
+    "used before it has been defined".
+    """
+    gm, nodes = self._attention_moe_graph(ep_token_gather=True)
+    token_gather = nodes["token_gather"]
+    # The token gather matches the weight pattern; only its inputs set it apart.
+    self.assertTrue(under_splash_lib._is_gathered_expert_weight(token_gather))
+    under_splash_lib.apply_expert_all_gathers_under_splash(gm)  # Lints.
+    self._assert_weight_joined_with_splash(gm, nodes)
+    self.assertEqual(token_gather.args[0], nodes["h"])
+    self.assertEqual(list(token_gather.users), [nodes["moe"]])
+
+  def test_expert_all_gathers_under_splash_without_ep(self):
+    gm, nodes = self._attention_moe_graph(ep_token_gather=False)
+    under_splash_lib.apply_expert_all_gathers_under_splash(gm)
+    self._assert_weight_joined_with_splash(gm, nodes)
+
   def test_ep_collectives_are_not_classified_as_expert_weights_or_fsdp_ag(self):
     graph = torch.fx.Graph()
     ids_ph = graph.placeholder("saved_ids")
@@ -881,6 +1154,123 @@ class GraphSplitTest(absltest.TestCase):
     self.assertIsNone(roles[ids_ag])
     self.assertEqual(roles[weight_ag], "ag")
 
+  def test_prefetch_hoists_gathers_to_executable_start(self):
+    """prefetch_parameter_gathers hoists prefetched gathers after inputs."""
+    split = self._trace_simple_fsdp(n_layers=4)
+    chunked = split_forward_graph_by_layer(
+        split.forward_graph,
+        1,
+        prefetch_parameter_gathers=True,
+    )
+    hoisted_any = False
+    for call in chunked.module.graph.nodes:
+      if call.op != "call_module":
+        continue
+      child = chunked.module.get_submodule(call.target)
+      ops = [n for n in child.graph.nodes if n.op == "call_function"]
+      launches = [
+          i for i, n in enumerate(ops) if collectives_lib.is_gather(n)
+      ]
+      if not launches:
+        continue
+      if call.target == "submod_0":
+        # Partition 0 keeps its own layer-0 gather launches ahead of the
+        # prefetched layer-1 gathers.
+        local_idx = [
+            i
+            for i in launches
+            if any(
+                u.op != "output" and not collectives_lib.is_wait_tensor(u)
+                for u in ops[i].users
+            )
+            or any(
+                any(w.op != "output" for w in u.users)
+                for u in ops[i].users
+                if collectives_lib.is_wait_tensor(u)
+            )
+        ]
+        prefetched_idx = [i for i in launches if i not in local_idx]
+        self.assertTrue(local_idx)
+        self.assertTrue(prefetched_idx)
+        self.assertLess(max(local_idx), min(prefetched_idx))
+        continue
+      feeds = set()
+      for i in launches:
+        pending = [ops[i]]
+        while pending:
+          node = pending.pop()
+          for inp in node.all_input_nodes:
+            if inp.op == "call_function" and inp not in feeds:
+              feeds.add(inp)
+              pending.append(inp)
+      first_other = next(
+          (i for i, n in enumerate(ops)
+           if not collectives_lib.is_gather(n) and n not in feeds),
+          len(ops),
+      )
+      self.assertLess(max(launches), first_other, call.target)
+      hoisted_any = True
+    self.assertTrue(hoisted_any)
+    for call in chunked.module.graph.nodes:
+      if call.op == "call_module":
+        chunked.module.get_submodule(call.target).graph.lint()
+
+  def test_prefetch_hoist_ignores_activation_gathers_and_preserves_order(self):
+    """Hoist stays ahead of activation gathers and never moves nodes forward."""
+    g = torch.fx.Graph()
+    x = g.placeholder("x")
+    x.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
+    weights = []
+    for layer in range(3):
+      w = g.placeholder(f"w_{layer}")
+      w.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
+      weights.append(w)
+    cur = x
+    for layer in range(3):
+      fqn = f"layers.{layer}.proj"
+      w_ag = g.call_function(
+          torch.ops._c10d_functional.all_gather_into_tensor.default,
+          args=(weights[layer], 2, "fsdp_pg"),
+      )
+      w_ag.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
+      w_ag.meta["custom"] = {"module_fqn": fqn}
+      w_wait = g.call_function(
+          torch.ops._c10d_functional.wait_tensor.default, args=(w_ag,)
+      )
+      w_wait.meta["val"] = w_ag.meta["val"]
+      w_wait.meta["custom"] = {"module_fqn": fqn}
+      # Layer 1 has an activation all-gather (e.g. CP K/V) before compute.
+      if layer == 1:
+        act_ag = g.call_function(
+            torch.ops._c10d_functional.all_gather_into_tensor.default,
+            args=(cur, 2, "cp_pg"),
+        )
+        act_ag.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
+        act_ag.meta["custom"] = {"module_fqn": fqn}
+        act_wait = g.call_function(
+            torch.ops._c10d_functional.wait_tensor.default, args=(act_ag,)
+        )
+        act_wait.meta["val"] = act_ag.meta["val"]
+        act_wait.meta["custom"] = {"module_fqn": fqn}
+        cur = act_wait
+      cur = g.call_function(torch.ops.aten.add.Tensor, args=(cur, w_wait))
+      cur.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
+      cur.meta["custom"] = {"module_fqn": fqn}
+    g.output(cur)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    chunked = split_forward_graph_by_layer(
+        gm, 1, prefetch_parameter_gathers=True
+    )
+    # In submod_1 (layer 1), layer 2's prefetched param gather must be hoisted
+    # ahead of layer 1's CP activation all-gather.
+    submod_1 = chunked.module.get_submodule("submod_1")
+    ops = [n for n in submod_1.graph.nodes if n.op == "call_function"]
+    gathers = [n for n in ops if collectives_lib.is_gather(n)]
+    self.assertEqual(len(gathers), 2)
+    self.assertEqual(gathers[0].args[2], "fsdp_pg")
+    self.assertEqual(gathers[1].args[2], "cp_pg")
+    submod_1.graph.lint()
+
   def test_partition_layouts_reuse_one_simple_fsdp_trace(self):
     """Check forward, by-layer, and pipelined four-layer layouts.
 
@@ -919,6 +1309,29 @@ class GraphSplitTest(absltest.TestCase):
         )
         self.assertEqual(chunked.layer_to_partition, expected)
 
+    # Prefetch: each layer's parameter gather moves to the executable before
+    # its consumer, except where the consumer is the first executable.
+    for graph, isolate_prefix in itertools.product(
+        (forward, dim_split.forward_graph), (False, True)
+    ):
+      with self.subTest(direction="forward-prefetch", prefix=isolate_prefix):
+        chunked = split_forward_graph_by_layer(
+            graph,
+            1,
+            isolate_prefix=isolate_prefix,
+            prefetch_parameter_gathers=True,
+        )
+        self._assert_collective_chains_are_atomic(graph, chunked.partition_map)
+        chains = collectives_lib.collect_collective_chains(graph)
+        roles = collectives_lib.classify_fsdp_roles(chains)
+        gathers = [launch for launch, role in roles.items() if role == "ag"]
+        self.assertGreaterEqual(len(gathers), 4)
+        for launch in gathers:
+          _, users = collectives_lib.chain_boundary(chains[launch])
+          consumer = min(chunked.partition_map[user] for user in users)
+          self.assertEqual(
+              chunked.partition_map[launch], max(0, consumer - 1), launch.name
+          )
     by_layer_one = (1, 2, 3, 4)
     by_layer_three = (1, 1, 1, 2)
     backward_scenarios = (

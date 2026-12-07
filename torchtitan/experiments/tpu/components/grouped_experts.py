@@ -7,6 +7,7 @@ import torch.nn.functional as F
 
 from torchtitan.config import derive
 from torchtitan.distributed.spmd_types import spmd_mesh_size
+from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
 from torchtitan.experiments.tpu.kernels.expert_segment_matmul import (
     segment_matmul_pallas_2d,
 )
@@ -316,7 +317,7 @@ class TpuGroupedExperts(GroupedExperts):
         else:
             w1_EFD, w2_EDF, w3_EFD = self.w1_EFD, self.w2_EDF, self.w3_EFD
 
-        offsets_E = torch.cumsum(num_tokens_per_expert_E, dim=0, dtype=torch.int32)
+        offsets_E = int_cumsum(num_tokens_per_expert_E, 0)
         if spmd.is_type_checking() and spmd_mesh_size("ep") == 1:
             for axis in ("dp", "cp"):
                 spmd.mutate_type(offsets_E, axis, src=spmd.P, dst=spmd.V)

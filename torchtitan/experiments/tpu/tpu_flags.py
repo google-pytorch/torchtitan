@@ -232,7 +232,9 @@ LAYER_SCHEDULER_FOR_DEPENDENT_COLLECTIVES: FlagMap = {
 # the ragged all-to-all: it halts the SparseCore sequencer on small
 # `ragged_all_to_all` tensors.
 EP_GATHER_COPY_ON_TENSORCORE: FlagMap = {
-    "xla_tpu_enable_offloading_gather_to_sparsecore": "false",
+    "xla_tpu_offload_gather_to_sparsecore": "false",
+    "xla_tpu_enable_offloading_scatter_to_sparsecore": "disabled",
+    "xla_tpu_enable_offloading_sort_to_sparsecore": "false",
     "xla_tpu_enable_offloading_copy_to_sparsecore": "false",
 }
 

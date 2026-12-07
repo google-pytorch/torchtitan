@@ -26,6 +26,7 @@ on device at once.
 """
 
 import operator
+import os
 
 import torch
 
@@ -237,6 +238,14 @@ def _offload_one(
     )
 
 
+def _scan_output_stack(fwd_scan: Node, index: int) -> Node | None:
+    stacks = [
+        u for u in fwd_scan.users
+        if u.target is operator.getitem and u.args[1] == index
+    ]
+    return stacks[0] if len(stacks) == 1 else None
+
+
 def offload_scan_activations(
     gm: torch.fx.GraphModule, names: tuple[str, ...] = (SAVED_CARRY,)
 ) -> torch.fx.GraphModule:
@@ -246,6 +255,10 @@ def offload_scan_activations(
     asking for the offload and silently not getting it gives a correct run at
     the wrong memory.
     """
+    min_bytes = int(os.environ.get("TT_SCAN_OFFLOAD_MIN_BYTES", "0"))
+    skip_last_layer_out = (
+        os.environ.get("TT_SCAN_OFFLOAD_SKIP_LAST_LAYER_OUTPUT", "0") == "1"
+    )
     found = dict.fromkeys(names, 0)
     no_carry = []  # Forward scans that save no carry, e.g. one of two segments.
     num_forward_scans = 0
@@ -261,9 +274,35 @@ def offload_scan_activations(
                 raise RuntimeError(f"scan offload: {node.name} saves its carry twice")
             if name == SAVED_CARRY and not saved:
                 no_carry.append(node.name)
-            for index in saved:
-                _offload_one(gm, node, index, name)
+            for pos_in_saved, index in enumerate(saved):
                 found[name] += 1
+                if (
+                    name == "layer_output"
+                    and skip_last_layer_out
+                    and len(saved) > 1
+                    and pos_in_saved == len(saved) - 1
+                ):
+                    logger.info(
+                        "scan offload: keeping last layer_output (idx=%d) in HBM",
+                        index,
+                    )
+                    continue
+                if name != SAVED_CARRY and min_bytes > 0:
+                    stack = _scan_output_stack(node, index)
+                    if stack is not None and isinstance(
+                        stack.meta.get("val"), torch.Tensor
+                    ):
+                        nbytes = _tensor_bytes(stack.meta["val"])
+                        if nbytes < min_bytes:
+                            logger.info(
+                                "scan offload: keeping small %s %s (%.2f MiB < %.2f MiB) in HBM",
+                                name,
+                                stack.name,
+                                nbytes / (1024**2),
+                                min_bytes / (1024**2),
+                            )
+                            continue
+                _offload_one(gm, node, index, name)
     if not num_forward_scans:
         raise RuntimeError(
             "scan offload found no forward scan; it needs "

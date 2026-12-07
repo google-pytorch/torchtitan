@@ -17,9 +17,10 @@ and cluster setup, and the
 - **Dropless EP = 16 with Ring-of-Experts:** `ep_transport = "ring_of_experts"`
   and `ep_capacity_factor = None` in **8 token chunks** of 1,024 tokens
   (worst-case `16 * 1,024 * 10 = 163,840` rows per chunk, zero dropped tokens).
-- **Reduce block size 1792** (`--tpu_config.ep_roe_reduce_block_size=1792`):
-  `2 * 896` (`14 * 128`), matching the TPU7x 64 MiB VMEM ceiling at `D = 4096`
-  BF16.
+- **Reduce block size 1792** (`tpu_config.ep_roe_reduce_block_size`, set by
+  the config): `2 * 896` (`14 * 128`) vs. the 896 default, which halves the
+  block count in `ragged_gather_reduce_tc` while staying under TPU7x's 64 MiB
+  VMEM ceiling at `D = 4096` BF16.
 - **Saved regions:** `compile.save_regions = ("attention.inner_attention",
   "moe.roe_routing")`.
 - **Graph split & scheduling:** 1 forward/backward layer per executable with

@@ -526,8 +526,15 @@ def _use_mla_splash_kernel(config: TPUTrainerConfig) -> None:
   ).convert(config.model_spec.model)
 
 
-def deepseek_v3_236b_fsdp_smoke_mla() -> TpuGraphTrainer.Config:
-  """``deepseek_v3_236b_fsdp_smoke`` with the MLA Splash kernel."""
-  config = deepseek_v3_236b_fsdp_smoke()
+def deepseek_v3_671b_proxy_scan_mla() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_scan`` (TPU v6e-8) with the MLA Splash kernel."""
+  config = deepseek_v3_671b_proxy_scan()
+  _use_mla_splash_kernel(config)
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_4x8x8_mla() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x8x8`` with the MLA Splash kernel."""
+  config = deepseek_v3_671b_fsdp_scan_4x8x8()
   _use_mla_splash_kernel(config)
   return config

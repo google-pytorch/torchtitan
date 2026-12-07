@@ -15,7 +15,7 @@ Paper: https://arxiv.org/abs/2512.02556.
 """
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal, get_args
 
 import spmd_types as spmd
 import torch
@@ -23,6 +23,10 @@ import torch
 from torchtitan.experiments.tpu.components.unflatten_shim import (
     get_unflatten_seq_len,
     unflatten_tensor,
+)
+from torchtitan.experiments.tpu.deepseek_v3.mla_attention import (
+    check_mla_kernel_shapes,
+    mla_kernel_inputs,
 )
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     register_tpu_cp_validator,
@@ -39,6 +43,8 @@ from torchtitan.protocols.module import Module
 INDEXER_NUM_HEADS = 64
 INDEXER_HEAD_DIM = 128
 INDEXER_TOPK = 2048
+
+SparseAttention = Literal["reference", "mla"]
 
 
 def _split_sequences(t: torch.Tensor, flat_ndim: int) -> torch.Tensor:
@@ -251,6 +257,11 @@ class DeepSeekV32Attention(Attention):
   @dataclass(kw_only=True, slots=True)
   class Config(Attention.Config):
     indexer: Indexer.Config
+    sparse_attention: SparseAttention = "reference"
+    """``reference``: ``masked_attention``, any device, ``[B, H, S, S]`` memory.
+    ``mla``: the MLA Splash kernel under the packed mask (TPU,
+    ``kernels/mla_attention.py``): reads MLA's projections as they are, with no
+    q/k concat, k_pe broadcast, transposes or ``[B, H, S, S]`` scores."""
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -258,7 +269,14 @@ class DeepSeekV32Attention(Attention):
       raise ValueError(
           "DeepSeek-V3.2's indexer reads MLA's query latent; set q_lora_rank > 0."
       )
+    if config.sparse_attention not in get_args(SparseAttention):
+      raise ValueError(
+          f"sparse_attention must be one of {get_args(SparseAttention)}, got "
+          f"{config.sparse_attention!r}")
+    if config.sparse_attention == "mla":
+      check_mla_kernel_shapes(self, "sparse_attention='mla'")
     self.indexer = config.indexer.build()
+    self.sparse_attention = config.sparse_attention
 
   def forward(
       self,
@@ -268,17 +286,25 @@ class DeepSeekV32Attention(Attention):
       segment_ids: torch.Tensor | None = None,
   ):
     q_latent = self.q_norm(self.wq_a(x))
-    q, k, v = self._project_qkv(x, q_latent, positions)
-    seq_len = get_unflatten_seq_len() or x.shape[0]
-    if seq_len <= self.indexer.topk:
-      output = self.inner_attention(
-          q, k, v, attention_masks=attention_masks, scale=self.softmax_scale,
-          positions=positions, segment_ids=segment_ids,
+    # Up to topk keys per sequence, every query keeps all its keys: V3.
+    sparse = (get_unflatten_seq_len() or x.shape[0]) > self.indexer.topk
+    if self.sparse_attention == "mla":
+      output = self._mla_attention(
+          x, q_latent, attention_masks, positions, segment_ids, sparse=sparse
       )
-      # The indexer is unused here; zero gradients, as on the sparse path.
-      output = _ZeroGradients.apply(output, *self.indexer.parameters())
     else:
-      output = self._sparse_attention(x, q_latent, q, k, v, positions, segment_ids)
+      q, k, v = self._project_qkv(x, q_latent, positions)
+      if sparse:
+        output = self._sparse_attention(
+            x, q_latent, q, k, v, positions, segment_ids
+        )
+      else:
+        output = self.inner_attention(
+            q, k, v, attention_masks=attention_masks, scale=self.softmax_scale,
+            positions=positions, segment_ids=segment_ids,
+        )
+    # No loss trains the indexer: zero gradients on every path.
+    output = _ZeroGradients.apply(output, *self.indexer.parameters())
     return self.wo(output.contiguous().view(x.shape[0], -1))
 
   def _project_qkv(
@@ -310,6 +336,39 @@ class DeepSeekV32Attention(Attention):
       k = torch.cat([k_nope, k_pe.expand(-1, k_nope.size(1), -1)], dim=-1)
     return q, k, v
 
+  def _mla_attention(
+      self,
+      x: torch.Tensor,
+      q_latent: torch.Tensor,
+      attention_masks,
+      positions: torch.Tensor | None,
+      segment_ids: torch.Tensor | None,
+      *,
+      sparse: bool,
+  ) -> torch.Tensor:
+    """The MLA Splash kernel, under the top-k mask if ``sparse``; ``[B, S, H * v_head_dim]``."""
+    # Imported here: the kernel module needs torch_tpu.
+    from torchtitan.experiments.tpu.kernels.mla_attention import (  # pylint: disable=g-import-not-at-top
+        mla_attention,
+        pack_mask_bits,
+    )
+
+    q, kv, k_pe, cos, sin, segment_ids = mla_kernel_inputs(
+        self, x, q_latent, attention_masks, positions, segment_ids
+    )
+    mask_bits = None
+    if sparse:
+      score = index_scores(*self.indexer(x, q_latent, positions))
+      allowed = allowed_keys(score.shape[-1], segment_ids, score.device)
+      mask_bits = pack_mask_bits(self.indexer.topk_mask(score, allowed))
+    # The Pallas op has no spmd_types rule: run it unchecked, as
+    # TpuMLAAttention.forward does.
+    with spmd.no_typecheck():
+      return mla_attention(
+          q, kv, k_pe, cos, sin, segment_ids, scale=self.softmax_scale,
+          mask_bits=mask_bits,
+      )
+
   def _sparse_attention(
       self,
       x: torch.Tensor,
@@ -332,7 +391,6 @@ class DeepSeekV32Attention(Attention):
         _split_sequences(q, 3), _split_sequences(k, 3), _split_sequences(v, 3),
         mask, self.softmax_scale,
     )
-    output = _ZeroGradients.apply(output, *self.indexer.parameters())
     return output.flatten(0, 1)
 
 

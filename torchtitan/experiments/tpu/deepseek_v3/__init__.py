@@ -15,6 +15,7 @@ from torchtitan.experiments.tpu.deepseek_v3.indexer import (
     INDEXER_TOPK,
     DeepSeekV32Attention,
     Indexer,
+    SparseAttention,
 )
 from torchtitan.experiments.tpu.deepseek_v3.infra.parallelize import parallelize_deepseekv3
 from torchtitan.experiments.tpu.deepseek_v3.model import TpuDeepSeekV3Config
@@ -168,6 +169,7 @@ def indexer_attention(
     num_index_heads: int = INDEXER_NUM_HEADS,
     index_head_dim: int = INDEXER_HEAD_DIM,
     topk: int = INDEXER_TOPK,
+    sparse_attention: SparseAttention = "reference",
 ) -> DeepSeekV32Attention.Config:
   """A V3 MLA config plus a lightning indexer (V3.2's attention).
 
@@ -201,7 +203,10 @@ def indexer_attention(
       index_head_dim=index_head_dim,
       topk=topk,
   )
-  return derive(attention, DeepSeekV32Attention.Config, indexer=indexer)
+  return derive(
+      attention, DeepSeekV32Attention.Config, indexer=indexer,
+      sparse_attention=sparse_attention,
+  )
 
 
 def with_indexer(
@@ -211,8 +216,8 @@ def with_indexer(
 
   Args:
     model: A DeepSeek-V3 model config with ``q_lora_rank > 0``; changed in place.
-    **indexer_kwargs: ``num_index_heads``, ``index_head_dim``, ``topk`` of
-      ``indexer_attention``.
+    **indexer_kwargs: ``num_index_heads``, ``index_head_dim``, ``topk``,
+      ``sparse_attention`` of ``indexer_attention``.
 
   Returns:
     ``model``.

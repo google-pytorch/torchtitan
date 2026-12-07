@@ -2370,7 +2370,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     )
 
   def _assert_ep_recipe(self, cfg, *, ep_degree: int, num_token_chunks: int):
-    """Checks a `_use_expert_parallel` recipe and its model config update."""
+    """Checks a `tune_expert_parallel` recipe and its model config update."""
     self.assertIsInstance(cfg, TpuGraphTrainer.Config)
     self.assertEqual(cfg.parallelism.expert_parallel_degree, ep_degree)
     self.assertTrue(cfg.parallelism.use_simple_fsdp)

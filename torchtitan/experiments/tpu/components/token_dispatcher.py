@@ -409,6 +409,12 @@ class TpuEpDispatchMetadata:
       None
   )
   overflow_activation: str = "silu"
+  # FP32 views (shaped like ``overflow_weights``) of the EP chunk loop's
+  # weight gradient accumulators: the TPU tail adds its FP32 weight gradients
+  # to them directly instead of rounding them to the weights' dtype first.
+  overflow_weight_grad_sinks: (
+      tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+  ) = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -912,6 +918,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         metadata.overflow,
         metadata.overflow_weights,
         metadata.overflow_activation,
+        metadata.overflow_weight_grad_sinks,
     )
 
   def enable_row_scale_dispatch(self) -> None:
@@ -1909,12 +1916,17 @@ class TpuRoutedExperts(RoutedExperts):
       self,
       metadata,
       pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
+      weight_grad_accumulators: tuple[torch.Tensor | None, ...] | None = None,
   ):
     """Gives ``ep_overflow_mode="chunked"`` metadata the expert weights.
 
     Combine runs the routes past the capacity through these weights (the
     chunk's weights when chunking, so their gradients reach the same
     accumulators); metadata without overflow routing is returned unchanged.
+    With ``weight_grad_accumulators`` (the EP chunk loop's FP32 accumulators,
+    one per unsharded weight), the same layout transform turns them into
+    FP32 gradient sinks for the tail, so its weight gradients are summed in
+    FP32 without a round trip through the weights' dtype.
     """
     if (
         not isinstance(metadata, TpuEpDispatchMetadata)
@@ -1924,8 +1936,18 @@ class TpuRoutedExperts(RoutedExperts):
     weights, activation = overflow_tail_weights(
         self.inner_experts, pre_unsharded_weights
     )
+    sinks = None
+    if weight_grad_accumulators is not None and all(
+        acc is not None for acc in weight_grad_accumulators
+    ):
+      sinks, _ = overflow_tail_weights(
+          self.inner_experts, tuple(weight_grad_accumulators)
+      )
     return replace(
-        metadata, overflow_weights=weights, overflow_activation=activation
+        metadata,
+        overflow_weights=weights,
+        overflow_activation=activation,
+        overflow_weight_grad_sinks=sinks,
     )
 
   def _ep_num_chunks(self, num_tokens: int, ep_size: int) -> int:
@@ -1968,6 +1990,7 @@ class TpuRoutedExperts(RoutedExperts):
       num_local_tokens_per_expert_E: torch.Tensor,
       *,
       pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
+      weight_grad_accumulators: tuple[torch.Tensor | None, ...] | None = None,
   ) -> tuple[torch.Tensor, TpuEpDispatchMetadata]:
     """Runs one TPU EP dispatch, the experts and the combine.
 
@@ -2026,7 +2049,7 @@ class TpuRoutedExperts(RoutedExperts):
           else metadata
       )
       combine_metadata = self._attach_overflow_weights(
-          combine_metadata, pre_unsharded_weights
+          combine_metadata, pre_unsharded_weights, weight_grad_accumulators
       )
     out_TD = self.token_dispatcher.combine(
         routed_output_RD, combine_metadata, x_TD
@@ -2132,6 +2155,7 @@ class TpuRoutedExperts(RoutedExperts):
             ids_c,
             counts_c,
             pre_unsharded_weights=chunk_weights,
+            weight_grad_accumulators=weight_grad_accumulators,
         )
         if (
             record_eager_drops

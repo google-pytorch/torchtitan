@@ -281,15 +281,23 @@ def _schema_checked_overflow_ops(jax, np, tc):
       )
       lib.define(f"{name}({args}) -> {rets}")
 
+      def to_j(v):
+        if not isinstance(v, torch.Tensor):
+          return v
+        if v.dtype == torch.bfloat16:  # NumPy has no BF16: go through FP32.
+          return jax.numpy.asarray(v.detach().float().numpy()).astype(
+              jax.numpy.bfloat16
+          )
+        return jax.numpy.asarray(v.detach().numpy())
+
+      def to_t(o):
+        if o.dtype == jax.numpy.bfloat16:
+          return torch.from_numpy(np.array(o.astype(np.float32))).bfloat16()
+        return torch.from_numpy(np.array(o))
+
       def impl(*a, _fn=fn):
-        j = [
-            jax.numpy.asarray(v.detach().numpy())
-            if isinstance(v, torch.Tensor)
-            else v
-            for v in a
-        ]
+        j = [to_j(v) for v in a]
         out = _fn(*j)
-        to_t = lambda o: torch.from_numpy(np.array(o))
         return (
             to_t(out)
             if not isinstance(out, tuple)
@@ -514,6 +522,89 @@ class OverflowTailTest(_HighestJaxMatmulPrecision):
           "silu",
           False,
       )
+
+  def test_tpu_autograd_tail_sends_fp32_weight_grads_to_sinks(self):
+    """With gradient sinks, the tail's weight gradients stay FP32.
+
+    The sinks stand in for the EP chunk loop's FP32 accumulators: they get
+    the jax_op's FP32 window sum exactly (no BF16 round trip), and the BF16
+    weights get it once, rounded by the accumulator's backward.
+    """
+    try:
+      import jax
+      import numpy as np
+
+      from torchtitan.experiments.tpu.kernels import roe_overflow_tc as tc
+    except ImportError as exc:  # pragma: no cover - env without JAX/torch_tpu
+      self.skipTest(f"needs JAX and torch_tpu: {exc}")
+    # pylint: disable-next=g-import-not-at-top
+    from torchtitan.experiments.tpu.components.token_dispatcher import (
+        _Fp32GradAccumulator,
+    )
+
+    fwd_op, bwd_op = _schema_checked_overflow_ops(jax, np, tc)
+    partial, x_all, scores, w, slot_order, gs, count, cap, top_k = (
+        _random_overflow_case(11)
+    )
+    assert int(count) > 2 * cap  # several overflow windows
+    weights = tuple(t.bfloat16().requires_grad_() for t in w)
+    sinks = tuple(_Fp32GradAccumulator.apply(t) for t in weights)
+    sink_grads = [None] * 3
+    for i, sink in enumerate(sinks):
+      sink.register_hook(lambda g, i=i: sink_grads.__setitem__(i, g))
+    routing = EpOverflowRouting(
+        x_all_G=x_all,
+        scores_flat_M=scores,
+        slot_order_M=slot_order,
+        group_sizes_e=gs,
+        count_total=count,
+        cap=cap,
+        top_k=top_k,
+    )
+    grad_out = torch.randn_like(partial)
+    with (
+        mock.patch.object(tc, "_roe_overflow_fwd", fwd_op),
+        mock.patch.object(tc, "_roe_overflow_bwd", bwd_op),
+    ):
+      out = tc.roe_overflow_tail(
+          partial.clone(), routing, weights, "silu", sinks
+      )
+      out.backward(grad_out)
+
+    j = lambda t: jax.numpy.asarray(t.detach().float().numpy())
+    jb = lambda t: jax.numpy.asarray(t.detach().float().numpy()).astype(
+        jax.numpy.bfloat16
+    )
+    _, _, *want_fp32 = tc.overflow_bwd_impl(
+        j(grad_out),
+        j(x_all),
+        j(scores),
+        *[jb(t) for t in weights],
+        j(slot_order),
+        j(gs.to(torch.int32)),
+        j(count.reshape(1).to(torch.int32)),
+        cap=cap,
+        top_k=top_k,
+        activation="silu",
+        fp32_weight_grads=True,
+    )
+    for got, want, weight in zip(sink_grads, want_fp32, weights):
+      self.assertEqual(got.dtype, torch.float32)
+      np.testing.assert_allclose(
+          got.numpy(), np.asarray(want, np.float32), rtol=1e-6, atol=1e-6
+      )
+      # The weight's gradient is the FP32 sum rounded once.
+      torch.testing.assert_close(
+          weight.grad, got.to(torch.bfloat16), rtol=0, atol=0
+      )
+    with self.assertRaisesRegex(ValueError, "all three"):
+      with (
+          mock.patch.object(tc, "_roe_overflow_fwd", fwd_op),
+          mock.patch.object(tc, "_roe_overflow_bwd", bwd_op),
+      ):
+        tc.roe_overflow_tail(
+            partial.clone(), routing, weights, "silu", (sinks[0], None, None)
+        )
 
   def test_pallas_gmm_tail_matches_reference_in_interpret_mode(self):
     """The TPU (megablox Pallas gmm/tgmm) path, run in interpret mode."""
@@ -1059,6 +1150,66 @@ class OverflowTailWeightsLayoutTest(parameterized.TestCase):
           h = h * row_scale[:n, None]
         want = torch.einsum("rf,rfd->rd", h, w2[expert_r].float())
         torch.testing.assert_close(got[:n], want, rtol=3e-2, atol=3e-2)
+
+
+class OverflowTailGradSinksLayoutTest(parameterized.TestCase):
+  """FP32 gradient sinks map to the unsharded weights like the tail weights.
+
+  ``_attach_overflow_weights`` builds the sinks by applying
+  ``overflow_tail_weights``' layout transform to the chunk loop's FP32
+  accumulators; a gradient sent to the sinks must reach each unsharded
+  weight exactly as one sent through the tail weights.
+  """
+
+  @parameterized.named_parameters(
+      dict(testcase_name="pallas_transposed", paired=False),
+      dict(testcase_name="pallas_paired", paired=True),
+      dict(testcase_name="pallas_w2_rhs_t", w2_rhs_t=True),
+      dict(testcase_name="kernel_native", native=True),
+      dict(testcase_name="kernel_native_w2_rhs_t", native=True, w2_rhs_t=True),
+  )
+  def test_sinks_route_like_tail_weights(
+      self, paired=False, w2_rhs_t=False, native=False
+  ):
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.components import grouped_experts as ge
+    from torchtitan.experiments.tpu.components.ep_overflow import (
+        overflow_tail_weights,
+    )
+    from torchtitan.experiments.tpu.components.token_dispatcher import (
+        _Fp32GradAccumulator,
+    )
+
+    e, dim, hidden = 3, 128, 256
+    experts = ge.TpuGroupedExperts.Config(
+        dim=dim,
+        hidden_dim=hidden,
+        num_experts=e,
+        use_pallas_grouped_mm=True,
+        use_pallas_paired_grouped_mm=paired,
+        use_kernel_native_weight_layout=native,
+        pallas_grouped_mm_tgmm_tiling=(128, 128, 0),
+    ).build()
+    # pylint: disable-next=protected-access
+    experts._use_transposed_w2_rhs = w2_rhs_t
+    with torch.no_grad():
+      pre = tuple(t.bfloat16() for t in experts.unshard_weights())
+    gen = torch.Generator().manual_seed(0)
+
+    via_weights = tuple(t.clone().requires_grad_() for t in pre)
+    tail_w, _ = overflow_tail_weights(experts, via_weights)
+    grads = tuple(torch.randn(t.shape, generator=gen) for t in tail_w)
+    torch.autograd.backward(tail_w, tuple(g.bfloat16() for g in grads))
+
+    via_sinks = tuple(t.clone().requires_grad_() for t in pre)
+    accs = tuple(_Fp32GradAccumulator.apply(t) for t in via_sinks)
+    sinks, _ = overflow_tail_weights(experts, accs)
+    for sink, w in zip(sinks, tail_w):
+      self.assertEqual(sink.shape, w.shape)
+      self.assertEqual(sink.dtype, torch.float32)
+    torch.autograd.backward(sinks, grads)
+    for a, b in zip(via_weights, via_sinks):
+      torch.testing.assert_close(a.grad, b.grad, rtol=0, atol=0)
 
 
 class RoEDispatchOverflowBranchTest(_HighestJaxMatmulPrecision):

@@ -2711,13 +2711,16 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
           g_comp.cpu(), g_eager.cpu(), rtol=3e-2, atol=3e-2
       )
 
-  def test_distinct_row_gather_and_moe_token_mask(self):
+  def test_distinct_row_gather_and_moe_padding_mask(self):
+    from torchtitan.experiments.tpu.components.router import (
+        TpuTokenChoiceTopKRouter,
+        _DistinctRowGather,
+    )
     from torchtitan.models.common.moe import (
         GroupedExperts,
         MoE,
         RoutedExperts,
         TokenChoiceTopKRouter,
-        _DistinctRowGather,
     )
     from torchtitan.models.common.linear import RouterGateLinear
     from torchtitan.models.common.token_dispatcher import LocalTokenDispatcher
@@ -2735,9 +2738,9 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     y2.backward(grad_out)
     torch.testing.assert_close(scores1.grad, scores2.grad)
 
-    # `vpu_gather_bwd` is a router config field (default off) that selects
+    # `vpu_gather_bwd` is a TPU router config field (default off) that selects
     # `_DistinctRowGather` on TPU.
-    router_cfg = TokenChoiceTopKRouter.Config(
+    router_cfg = TpuTokenChoiceTopKRouter.Config(
         num_experts=4,
         top_k=2,
         gate=RouterGateLinear.Config(in_features=16, out_features=4),
@@ -2783,8 +2786,10 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         p.normal_(0.0, 0.1)
     moe.tokens_per_expert_E.zero_()
     x = torch.randn(6, 16, requires_grad=True)
-    mask = torch.tensor([True, True, True, True, False, False])
-    out = moe(x, token_mask=mask)
+    padding_mask = torch.tensor([False, False, False, False, True, True])
+    with self.assertRaisesRegex(ValueError, "dtype bool"):
+      moe(x, padding_mask_T=padding_mask.int())
+    out = moe(x, padding_mask_T=padding_mask)
     self.assertEqual(float(out[4:].abs().max().item()), 0.0)
     # 4 valid tokens * top_k=2 = 8 routed assignments (2 padded tokens skipped).
     self.assertEqual(float(moe.tokens_per_expert_E.sum().item()), 8.0)
@@ -2796,6 +2801,25 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     ref = moe(x.detach()[:4])
     torch.testing.assert_close(out[:4].detach(), ref.detach())
     self.assertEqual(float(moe.tokens_per_expert_E.sum().item()), 8.0)
+
+  def test_moe_recipe_uses_tpu_router(self):
+    """The TPU MoE converters select the TPU router, with the VPU gather off."""
+    from torchtitan.experiments.tpu.components.router import (
+        TpuTokenChoiceTopKRouter,
+    )
+    from torchtitan.models.common.moe import TokenChoiceTopKRouter
+
+    cfg = self._moe_debug_trainer_config()
+    routers = [
+        c
+        for _, c, _, _ in cfg.model_spec.model.traverse(
+            TokenChoiceTopKRouter.Config
+        )
+    ]
+    self.assertTrue(routers)
+    for router in routers:
+      self.assertIsInstance(router, TpuTokenChoiceTopKRouter.Config)
+      self.assertFalse(router.vpu_gather_bwd)
 
 
 if __name__ == "__main__":

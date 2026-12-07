@@ -652,6 +652,18 @@ def splash_sdpa(
 
 
 @functools.cache
+def _warn_tokamax_ignored_blocks_once(
+    ignored: tuple[tuple[str, int, int], ...],
+) -> None:
+  logger.warning(
+      "splash_attention_kernel.sa_use_tokamax: the Tokamax path sizes its"
+      " blocks from sa_max_block / sa_max_compute_block and the"
+      " sa_block_*_override fields; ignoring the recipe's %s.",
+      ", ".join(f"sa_{n}={v} (using {u})" for n, v, u in ignored),
+  )
+
+
+@functools.cache
 def _warn_tokamax_fused_bwd_once() -> None:
   logger.warning(
       "splash_attention_kernel.sa_use_tokamax: Tokamax SplashAttention only"
@@ -886,6 +898,20 @@ class SplashAttention(nn.Module):
     if max_compute_block <= 0:
       max_compute_block = 1024
 
+    # sa_max_doc_len: causal attention without a window, over rows longer than
+    # max_doc_len, runs with a max_doc_len sliding window so blocks no document
+    # can span are skipped. Only correct if every packed document is at most
+    # max_doc_len tokens long (longer documents silently lose earlier context).
+    eff_window = self.local_window_size
+    max_doc_len = knobs.max_doc_len or 0
+    if (
+        causal
+        and eff_window is None
+        and max_doc_len > 0
+        and seq_len > max_doc_len
+    ):
+      eff_window = max_doc_len
+
     if knobs.use_tokamax:
       # pylint: disable-next=g-import-not-at-top
       from torchtitan.experiments.tpu.kernels import tokamax_splash_attention
@@ -914,6 +940,20 @@ class SplashAttention(nn.Module):
       sa = self.sa_kwargs
       if not sa.get("use_fused_bwd_kernel", True):
         _warn_tokamax_fused_bwd_once()
+      ignored_blocks = tuple(
+          (name, sa[name], used)
+          for name, used in (
+              ("block_q", tk_bq),
+              ("block_kv", tk_bkv),
+              ("block_kv_compute", tk_comp),
+              ("block_q_dkv", tk_bq_dkv),
+              ("block_kv_dkv", tk_bkv_dkv),
+              ("block_kv_dkv_compute", tk_dkv_comp),
+          )
+          if sa.get(name) is not None and sa[name] != used
+      )
+      if ignored_blocks:
+        _warn_tokamax_ignored_blocks_once(ignored_blocks)
       tokamax_splash_attention.TokamaxConfig.update(
           block_q=tk_bq,
           block_kv=tk_bkv,
@@ -940,15 +980,6 @@ class SplashAttention(nn.Module):
           ),
           dkv_reuse_scaled_q=knobs.tokamax_dkv_reuse_scaled_q,
       )
-      eff_window = self.local_window_size
-      max_doc_len = knobs.max_doc_len or 0
-      if (
-          causal
-          and eff_window is None
-          and max_doc_len > 0
-          and seq_len > max_doc_len
-      ):
-        eff_window = max_doc_len
       out = tokamax_splash_attention.splash_sdpa(
           q,
           k,
@@ -992,23 +1023,15 @@ class SplashAttention(nn.Module):
           max_compute_block, override_bkv_dkv
       )
 
-    eff_window = self.local_window_size
-    max_doc_len = knobs.max_doc_len or 0
-    if (
-        causal
-        and eff_window is None
-        and max_doc_len > 0
-        and seq_len > max_doc_len
-    ):
-      eff_window = max_doc_len
-
     # Long-context guard (JAX splash path only): the fused backward keeps a
     # partial-dQ buffer of about (seq_len / block_kv_dkv) * heads * seq_len *
     # head_dim bf16 values. When that would exceed knobs.fused_bwd_max_gib,
     # default to the unfused dQ kernel. It only takes effect when the caller
-    # did not supply use_fused_bwd_kernel (setdefault), i.e. SplashAttention
-    # built without an sa_config; trainer recipes always forward
-    # sa_use_fused_bwd_kernel via extract_splash_kwargs, so it is a no-op there.
+    # did not supply use_fused_bwd_kernel (setdefault): SplashAttention built
+    # without an sa_config, as verl-hardware-plugin installs it, where a 64K
+    # row with the default blocks would otherwise allocate ~17 GiB. Trainer
+    # recipes always forward sa_use_fused_bwd_kernel (extract_splash_kwargs),
+    # and the Tokamax branch above returns earlier, so it is a no-op there.
     # The estimate assumes q_len == kv_len, so it underestimates under
     # all-gather CP, where kv_len is cp times q_len.
     b_kv_dkv = min(int(extra_sa_kwargs.get("block_kv_dkv", 512)), seq_len)

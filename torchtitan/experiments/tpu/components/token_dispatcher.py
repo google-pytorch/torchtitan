@@ -60,6 +60,10 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     MOE_ROE_ROUTING,
     MOE_ROUTING,
 )
+from torchtitan.experiments.tpu.components.router import (
+    TpuTokenChoiceTopKRouter,
+    to_tpu_router_config,
+)
 from torchtitan.models.common.moe import (
     _tokens_per_expert,
     RoutedExperts,
@@ -466,8 +470,8 @@ def _ring_of_experts_unavailable_message(reason: str) -> str:
 class _ScaleRouteWeights(torch.autograd.Function):
   """Scale expert outputs and fuse the FP32 route-score gradient reduction.
 
-  Routes with a zero score (padding under ``token_mask``) produce exact zeros
-  and get zero gradients even if their expert rows are uninitialized (the
+  Routes with a zero score (padding under ``padding_mask_T``) produce exact
+  zeros and get zero gradients even if their expert rows are uninitialized (the
   grouped matmuls skip the padded tail tiles).
   """
 
@@ -776,7 +780,10 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     roe_3d_tokens: bool = False
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
-    # values; off by default because it changes the scheduled graph.
+    # values up to FP32 summation order: combine's argsort orders each token's
+    # routes by expert id, the inverse by top-k slot, so the FP32 sum order
+    # differs for top_k > 2. Off by default because it changes the scheduled
+    # graph.
     reuse_inverse_perm: bool = False
     # Sum each token's top-k BF16 routes in BF16 instead of FP32, in the
     # combine forward and in the local reorder's token-gradient backward.
@@ -2447,9 +2454,20 @@ def tpu_moe_dispatch_options(
 )
 def tpu_moe_router_vpu_gather_bwd(
     cfg: TokenChoiceTopKRouter.Config, *, enabled: bool = True
-) -> TokenChoiceTopKRouter.Config:
-  """Sets ``vpu_gather_bwd`` on ``TokenChoiceTopKRouter.Config``."""
-  return replace(cfg, vpu_gather_bwd=enabled)
+) -> TpuTokenChoiceTopKRouter.Config:
+  """Sets ``vpu_gather_bwd`` on the TPU router config.
+
+  An upstream ``TokenChoiceTopKRouter.Config`` (a recipe without
+  ``TpuRouterConverter``) is replaced by the TPU router config.
+
+  Args:
+    cfg: The router config to update.
+    enabled: See ``TpuTokenChoiceTopKRouter.Config.vpu_gather_bwd``.
+
+  Returns:
+    A ``TpuTokenChoiceTopKRouter.Config`` copy of ``cfg`` with the field set.
+  """
+  return to_tpu_router_config(cfg, vpu_gather_bwd=enabled)
 
 
 # `override.imports` targets for the two overrides above.

@@ -32,6 +32,7 @@ import torch.distributed._functional_collectives as funcol
 import torch.distributed.distributed_c10d as c10d
 from torch import nn
 from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor.placement_types import _StridedShard
 
 from torchtitan.tools.logging import logger
 
@@ -362,7 +363,22 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
         # SimpleFSDP builds as exactly (Replicate(), Shard(dim)) over
         # ("dp_replicate", "fsdp") -- so the shard axis is the last one, and the
         # first contributes only the backward all-reduce.
+        # The mesh axis FSDP shards on: the last one, except under EP, where
+        # SimpleFSDP appends the model-parallel `ep` axis after it.
+        fsdp_axis = mesh.ndim - 1
         if mesh.ndim == 1:
+            replicate_group = None
+            replicate_group_name = None
+        elif (
+            mesh.ndim == 2
+            and mesh.mesh_dim_names is not None
+            and mesh.mesh_dim_names[-1] == "ep"
+            and isinstance(param.placements[-1], Shard)
+        ):
+            # A routed-expert stack under EP: (efsdp, ep). The body works on
+            # this rank's EP-local experts, so the `ep` axis stays local and
+            # only `efsdp` is gathered (see `shard_expert_stacks`).
+            fsdp_axis = 0
             replicate_group = None
             replicate_group_name = None
         elif mesh.ndim == 2 and isinstance(param.placements[0], Replicate):
@@ -374,7 +390,22 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
                 f"hybrid_shard mesh, got {mesh.ndim}-D with placements "
                 f"{param.placements} for {name}"
             )
-        placement = param.placements[-1]
+        placement = param.placements[fsdp_axis]
+        if fsdp_axis != mesh.ndim - 1 and isinstance(placement, _StridedShard):
+            # efsdp on the expert axis that `ep` already splits: SimpleFSDP
+            # records it as strided over the ep blocks. Each rank's efsdp
+            # pieces concatenate into its contiguous EP-local experts, so for
+            # the body's gather it is a plain Shard of that axis.
+            ep_placement = param.placements[-1]
+            if (
+                placement.dim != ep_placement.dim
+                or placement.split_factor != mesh.size(mesh.ndim - 1)
+            ):
+                raise ValueError(
+                    f"{name} is {placement} on efsdp with {ep_placement} on "
+                    "ep, which the scan body's gather does not handle"
+                )
+            placement = Shard(placement.dim)
         if isinstance(placement, Shard):
             if placement.dim == 0:
                 raise ValueError(
@@ -385,7 +416,7 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
             # `mesh.size()` is every axis multiplied together, which under
             # hybrid_shard asks for `replicate * shard` and rejects sizes that
             # shard fine.
-            shard_degree = mesh.size(mesh.ndim - 1)
+            shard_degree = mesh.size(fsdp_axis)
             if param.shape[placement.dim] % shard_degree:
                 # Uneven shards. `redistribute` pads around its all-gather, so
                 # the unrolled path handles them; a bare collective cannot.
@@ -410,7 +441,7 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
                 f"{name} is {placement} on the shard axis, and the scan body's "
                 "gather handles only Shard and Replicate"
             )
-        shard_group = mesh.get_group(mesh.ndim - 1)
+        shard_group = mesh.get_group(fsdp_axis)
         plan[name] = ScanFSDPSpec(
             group_name=shard_group.group_name,
             group=shard_group,

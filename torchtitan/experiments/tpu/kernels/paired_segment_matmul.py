@@ -28,6 +28,7 @@ from jax.experimental.pallas.ops.tpu.megablox.gmm import gmm as megablox_gmm
 from torch_tpu._internal import pallas
 from torchtitan.experiments.tpu.kernels import pallas_vmem
 from torchtitan.experiments.tpu.kernels.pallas_naming import call_named
+from torchtitan.tools.logging import logger
 
 
 # Keep the paired kernel on MegaBlox's exact metadata and boundary-mask
@@ -286,6 +287,25 @@ def _paired_dinput_fits(dout1, rhs1, *, tile_m) -> bool:
     return blocks + partials <= (3 * pallas_vmem.vmem_limit_bytes()) // 4
 
 
+_warned_paired_dinput_fallback = False
+
+
+def _warn_paired_dinput_fallback(dout1, rhs1, *, tile_m) -> None:
+    """Logs once that ``fused_dinput=True`` fell back to the two-step path."""
+    global _warned_paired_dinput_fallback
+    if _warned_paired_dinput_fallback:
+        return
+    _warned_paired_dinput_fallback = True
+    logger.warning(
+        "pallas_paired_grouped_mm_fused_dinput: the fused dInput kernel's "
+        "blocks do not fit in VMEM (tile_m=%d, n=%d, k=%d); using the "
+        "two-step dInput instead.",
+        tile_m,
+        dout1.shape[1],
+        rhs1.shape[1],
+    )
+
+
 def _paired_dinput(dout1, dout3, rhs1, rhs3, group_sizes, *, tile_m):
     """Fused ``bf16(bf16(dout1 @ rhs1^T) + bf16(dout3 @ rhs3^T))``.
 
@@ -337,8 +357,10 @@ def _paired_dinput(dout1, dout3, rhs1, rhs3, group_sizes, *, tile_m):
             tm=tile_m,
             tn=k,
         )
+        # `_zero_out` cleared the tile on its first visit and each row belongs
+        # to one group, so rows where `mask` is True are still zero here.
         current = out[...].astype(jnp.float32)
-        out[...] = lax.select(mask[...], current + acc, current).astype(out.dtype)
+        out[...] = lax.select(mask[...], acc, current).astype(out.dtype)
 
     def row_indices(n_i, grid_id, k_i, group_metadata, group_offset):
         del n_i, k_i, group_offset
@@ -380,8 +402,12 @@ def _dinput(
     ``fused_dinput=True`` fuses both terms into ``_paired_dinput`` when its
     blocks fit in VMEM.
     """
-    if fused_dinput and _paired_dinput_fits(dout1, rhs1, tile_m=tile_m):
-        return _paired_dinput(dout1, dout3, rhs1, rhs3, group_sizes, tile_m=tile_m)
+    if fused_dinput:
+        if _paired_dinput_fits(dout1, rhs1, tile_m=tile_m):
+            return _paired_dinput(
+                dout1, dout3, rhs1, rhs3, group_sizes, tile_m=tile_m
+            )
+        _warn_paired_dinput_fallback(dout1, rhs1, tile_m=tile_m)
     k, n = rhs1.shape[1:]
     grad_lhs = call_named(
         megablox_gmm,

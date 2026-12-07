@@ -547,6 +547,19 @@ class PairedDinputDispatchTest(absltest.TestCase):
             with self.subTest(fused_dinput=fused_dinput, vmem=vmem):
                 self.assertEqual(self._run_dinput(fused_dinput, vmem), want)
 
+    def test_fallback_warns_once(self):
+        tiny = 1024
+        with (
+            mock.patch.object(
+                paired_segment_matmul, "_warned_paired_dinput_fallback", False
+            ),
+            mock.patch.object(paired_segment_matmul.logger, "warning") as warn,
+        ):
+            self._run_dinput(True, tiny)
+            self._run_dinput(True, tiny)
+            self._run_dinput(False, tiny)
+        warn.assert_called_once()
+
     def test_dinput_is_off_by_default(self):
         dout, rhs, sizes = self._operands(512, 256, 512)
         with (

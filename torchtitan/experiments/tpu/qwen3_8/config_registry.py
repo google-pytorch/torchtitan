@@ -91,30 +91,31 @@ def qwen38_moe_debugmodel_ep8() -> TPUTrainerConfig:
   return cfg
 
 
-def _real_shape_proxy(
+def _qwen38_2_4t_base(
     *,
-    num_layers: int,
-    num_experts: int,
     expert_parallel_degree: int,
     seq_len: int,
+    num_layers: int = 92,
+    num_experts: int = 512,
     max_seq_len: int | None = None,
 ) -> TPUTrainerConfig:
-  """A Qwen3.8-2.4T-A95B proxy: full width, fewer layers and experts.
+  """Shared Qwen3.8-2.4T-A95B base config (full 92L/512E or reduced proxies).
 
-  The full width (dim 8192, 64 query / 4 KV heads of 256, GatedDeltaNet 16
-  key / 128 value heads, expert hidden size 2048, vocab 248320), the first
-  `num_layers` layers and `num_experts` routed experts. With
-  `num_experts / expert_parallel_degree == 8` every rank holds 8 experts, as
-  EP=64 does on the full model's 512. bf16 parameters and optimizer state
-  (`training.dtype`), full activation checkpointing, plain SDPA and the
-  reference GatedDeltaNet: rung 1, for shapes, memory and numerics, not
-  speed. One sequence of `seq_len` tokens per rank, on the ragged EP
-  transport with a fixed receive buffer of twice the balanced routed rows
-  (`_use_ragged_ep_transport`). The
-  `qwen35_moe_35b` LR schedule (200 warmup steps, clamped to
-  `training.steps` in short runs); a 2-step warmup to 3e-4 spiked the loss.
-  `max_seq_len` (default `seq_len`) sizes the model's RoPE table, the upper
-  bound for `--training.max_context_length` overrides.
+  Uses the full model width (dim 8192, 64 query / 4 KV heads of 256,
+  GatedDeltaNet 16 key / 128 value heads, expert hidden size 2048, vocab
+  248320) with `num_layers` layers (default 92) and `num_experts` routed
+  experts (default 512). Reduced proxies can override `num_layers` and
+  `num_experts` (e.g., keeping `num_experts / expert_parallel_degree == 8` so
+  every rank holds 8 experts, as EP=64 does on 512 experts). Configures bf16
+  parameters and optimizer state (`training.dtype`), full activation
+  checkpointing, plain SDPA, and the reference GatedDeltaNet; downstream
+  recipes layer fast kernels and scan/graph-trainer settings on top. One
+  sequence of `seq_len` tokens per rank, on the ragged EP transport with a
+  fixed receive buffer of twice the balanced routed rows
+  (`_use_ragged_ep_transport`). Uses the `qwen35_moe_35b` LR schedule (200
+  warmup steps, clamped to `training.steps` in short runs); a 2-step warmup to
+  3e-4 spiked the loss. `max_seq_len` (default `seq_len`) sizes the model's
+  RoPE table, the upper bound for `--training.max_context_length` overrides.
   """
   cfg = qwen38_moe_debugmodel()
   cfg.hf_assets_path = "./tests/assets/tokenizer"
@@ -148,9 +149,9 @@ def qwen38_2_4t_a95b_proxy() -> TPUTrainerConfig:
 
   4 layers are one period of the 3:1 GatedDeltaNet / attention pattern. 2K
   tokens per rank peak at 30.8 of the 32 GiB per v6e chip. See
-  `_real_shape_proxy`.
+  `_qwen38_2_4t_base`.
   """
-  return _real_shape_proxy(
+  return _qwen38_2_4t_base(
       num_layers=4, num_experts=64, expert_parallel_degree=8, seq_len=2048
   )
 
@@ -184,10 +185,9 @@ def qwen38_2_4t_a95b_proxy_tpu7x() -> TPUTrainerConfig:
   `--training.max_context_length` and
   `--training.num_tokens_per_microbatch_per_dp_rank` together to sweep it, up
   to 8192 (the RoPE table's length).
-  See `_real_shape_proxy` and
-  `recipes/ironwood/qwen3.8-2.4t-a95b/tpu7x-4x4x4/README.md`.
+  See `_qwen38_2_4t_base`.
   """
-  cfg = _real_shape_proxy(
+  cfg = _qwen38_2_4t_base(
       num_layers=4,
       num_experts=512,
       expert_parallel_degree=64,
@@ -207,7 +207,7 @@ def qwen38_2_4t_a95b_proxy_tpu7x_8l() -> TPUTrainerConfig:
   The second point of the layer sweep, from which per-layer memory and step
   time extrapolate to 92 layers.
   """
-  cfg = _real_shape_proxy(
+  cfg = _qwen38_2_4t_base(
       num_layers=8,
       num_experts=512,
       expert_parallel_degree=64,

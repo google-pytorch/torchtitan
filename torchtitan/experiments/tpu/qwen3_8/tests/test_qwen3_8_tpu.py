@@ -472,8 +472,7 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
       )
       self.assertEqual(moe.router.gate.out_features, moe.num_experts)
 
-  # The argument sets of the launch commands in
-  # recipes/ironwood/qwen3.8-2.4t-a95b/tpu7x-4x4x4/README.md; keep in sync.
+  # Representative TPU7x 4x4x4 proxy launch argument sets.
   @parameterized.named_parameters(
       dict(
           testcase_name="_job_a_smoke",

@@ -280,7 +280,7 @@ def qwen38_2_4t_a95b_scan_tpu7x():
 
   # pylint: enable=import-outside-toplevel
   ep = 16
-  cfg = _real_shape_proxy(
+  cfg = _qwen38_2_4t_base(
       num_layers=92,
       num_experts=512,
       expert_parallel_degree=ep,

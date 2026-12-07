@@ -622,8 +622,12 @@ def qwen35_moe_397b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
   - BF16 parameters, gradients and AdamW state (8 bytes per parameter, about
     46 GiB per rank on 64 ranks, where FP32 would need about 92 GiB) and a
     BF16 gradient reduce-scatter.
-  - 24,576 tokens per rank (3 sequences of 8192), in 12 token chunks of 2,048
-    per MoE layer.
+  - 24,576 tokens per rank (3 sequences of 8192), in 8 token chunks of 3,072
+    per MoE layer, as in `qwen35_moe_397b_4k_ep16_benchmark`.
+  - `moe.roe_routing` saved for backward (the Ring-of-Experts routing tables,
+    small integer tensors), next to the 35B recipe's `moe.routing` and
+    `attention.inner_attention`, so backward skips recomputing the expert
+    sort. The 4K recipe saves it too.
   - The default fused cross-entropy tiles (the 35B recipe's assume one
     H = 2048 hidden block) and K-tiled expert dWeight matmuls that fit VMEM at
     D = 4096, F = 1024.
@@ -635,6 +639,11 @@ def qwen35_moe_397b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
   switches to the ragged all-to-all (EP > top_k), and
   `--parallelism.expert_parallel_degree=1` runs the same split and
   rematerialization without EP.
+
+  This 8K EP=8 recipe fits on 32 chips, so it is the quick A/B bench for
+  EP and MoE changes. The reported 397B benchmark is
+  `qwen35_moe_397b_4k_ep16_benchmark` (4K, EP=16, 128 chips), which is the
+  setting other trainers compare on; confirm changes there too.
   """
   cfg = qwen35_moe_35b_split_tokamax_benchmark("397B-A17B")
   cfg.training.dtype = "bfloat16"
@@ -654,9 +663,16 @@ def qwen35_moe_397b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
     experts.pallas_grouped_mm_tgmm_tiling = (tile_m, 1024, 0)
     experts.pallas_grouped_mm_w2_tgmm_tiling = (tile_m, 0, 0)
     experts.pallas_grouped_mm_w2_transposed_tgmm_tiling = (tile_m, 0, 2048)
-  _use_expert_parallel(cfg, ep_degree=8, num_token_chunks=12)
+  _use_expert_parallel(cfg, ep_degree=8, num_token_chunks=8)
   # Only Ring-of-Experts reads it: the ragged all-to-all (EP = 16) ignores it.
   cfg.tpu_config.ep_roe_3d_tokens = True
+  # The ragged all-to-all has no `moe.roe_routing` region, so at EP = 16 this
+  # entry selects nothing.
+  cfg.compile.save_regions = (
+      "moe.routing",
+      "attention.inner_attention",
+      "moe.roe_routing",
+  )
   return cfg
 
 
@@ -836,6 +852,9 @@ def _397b_64k_cp(
         f" ep_token_chunks ({cfg.tpu_config.ep_token_chunks})"
     )
   cfg.tpu_config.ep_capacity_factor = None
+  # The save set these 64K recipes were measured with (they peak near the HBM
+  # limit), without the 8K recipe's `moe.roe_routing`.
+  cfg.compile.save_regions = ("moe.routing", "attention.inner_attention")
   cfg.compile.graph_split.forward_layers_per_executable = 2
   cfg.compile.graph_split.backward_layers_per_executable = 2
   cfg.compile.graph_split.backward_partition_mode = "fsdp_pipeline"

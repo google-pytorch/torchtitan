@@ -72,6 +72,14 @@ from transformers import (
     Qwen3_5TextConfig,
 )
 
+# `qwen35_moe_397b_split_tokamax_ep_benchmark`'s save set: the 35B recipe's
+# regions plus the Ring-of-Experts routing tables.
+_SAVE_REGIONS_397B_8K = (
+    "moe.routing",
+    "attention.inner_attention",
+    "moe.roe_routing",
+)
+
 
 def _recurrent_gated_delta_reference(
     q: torch.Tensor,
@@ -2369,7 +2377,17 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         {"attention.inner_attention": 2},
     )
 
-  def _assert_ep_recipe(self, cfg, *, ep_degree: int, num_token_chunks: int):
+  def _assert_ep_recipe(
+      self,
+      cfg,
+      *,
+      ep_degree: int,
+      num_token_chunks: int,
+      save_regions: tuple[str, ...] = (
+          "moe.routing",
+          "attention.inner_attention",
+      ),
+  ):
     """Checks a `_use_expert_parallel` recipe and its model config update."""
     self.assertIsInstance(cfg, TpuGraphTrainer.Config)
     self.assertEqual(cfg.parallelism.expert_parallel_degree, ep_degree)
@@ -2386,9 +2404,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertEqual(graph_split.backward_layers_per_executable, 1)
     self.assertEqual(graph_split.backward_partition_mode, "by_layer")
     self.assertEqual(cfg.compile.memory_policy, "tpu_selective")
-    self.assertEqual(
-        cfg.compile.save_regions, ("moe.routing", "attention.inner_attention")
-    )
+    self.assertEqual(cfg.compile.save_regions, save_regions)
     ep_flags = tpu_flags.merge_flags(
         tpu_flags.SPARSECORE_COLLECTIVE_OFFLOAD,
         tpu_flags.SPARSECORE_REDUCE_SCATTER_V2,
@@ -2514,7 +2530,10 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
           experts.pallas_grouped_mm_w2_transposed_tgmm_tiling, (512, 0, 2048)
       )
     model_397b = self._assert_ep_recipe(
-        cfg_397b, ep_degree=8, num_token_chunks=12
+        cfg_397b,
+        ep_degree=8,
+        num_token_chunks=8,
+        save_regions=_SAVE_REGIONS_397B_8K,
     )
     self.assertLen(model_397b.layers, 60)
     self.assertTrue(cfg_397b.tpu_config.ep_roe_3d_tokens)
@@ -2524,8 +2543,27 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       self.assertEqual((dispatcher.num_experts, dispatcher.top_k), (512, 10))
       self.assertTrue(dispatcher.roe_3d_tokens)
 
+    # The recipes built on the 8K one keep their own chunk counts and save
+    # sets.
+    for recipe in (
+        "qwen35_moe_397b_64k_ulysses_cp2",
+        "qwen35_moe_397b_64k_allgather_cp2",
+    ):
+      with self.subTest(recipe=recipe):
+        cfg_64k = getattr(config_registry, recipe)()
+        self.assertEqual(cfg_64k.tpu_config.ep_token_chunks, 8)
+        self.assertEqual(
+            cfg_64k.compile.save_regions,
+            ("moe.routing", "attention.inner_attention"),
+        )
+
     # ep_roe_reduce_block_size plumbs through to TpuAllToAllTokenDispatcher.
     cfg_4k = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
+    self.assertEqual(cfg_4k.tpu_config.ep_token_chunks, 8)
+    self.assertEqual(
+        cfg_4k.compile.save_regions,
+        ("attention.inner_attention", "moe.roe_routing"),
+    )
     self.assertEqual(cfg_4k.tpu_config.ep_roe_reduce_block_size, 1792)
     apply_tpu_graph_trainer_model_transforms(cfg_4k)
     cfg_4k.model_spec.model.update_from_config(
@@ -2543,7 +2581,12 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         "--parallelism.expert_parallel_degree=16",
         "--tpu_config.ep_token_chunks=16",
     ])
-    self._assert_ep_recipe(parsed, ep_degree=16, num_token_chunks=16)
+    self._assert_ep_recipe(
+        parsed,
+        ep_degree=16,
+        num_token_chunks=16,
+        save_regions=_SAVE_REGIONS_397B_8K,
+    )
 
     # The EP opt-outs: no topology-aware mesh, unpaired expert GMMs, and BF16
     # cross-chunk dWeight sums.

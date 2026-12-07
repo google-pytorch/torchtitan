@@ -7,6 +7,8 @@ This recipe runs a Qwen3.5-397B-A17B (60 layers, 512 routed experts, top-10)
 [README](../../../../README.md) for Cluster Toolkit (`gcluster`) installation
 and cluster setup, and the
 [2x4x4 recipe](../tpu7x-2x4x4/README.md) for the shared 397B-A17B EP baseline.
+This is the reported 397B-A17B benchmark; the 2x4x4 recipe (8K, EP = 8, 32
+chips) is the quick A/B bench for EP and MoE changes.
 
 ## Settings
 

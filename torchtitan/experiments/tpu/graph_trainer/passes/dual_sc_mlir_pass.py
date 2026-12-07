@@ -451,6 +451,7 @@ class DualScPinConfig:
   only_bf16: bool = True
   pin_ag: bool = True
   pin_rs: bool = True
+  pin_ep_rs: bool = False
 
   @classmethod
   def from_env(cls) -> DualScPinConfig:
@@ -468,6 +469,7 @@ class DualScPinConfig:
         only_bf16=only_bf16,
         pin_ag="ag" in ops,
         pin_rs="rs" in ops,
+        pin_ep_rs="ep_rs" in ops,
     )
 
 
@@ -663,7 +665,9 @@ def rewrite_mlir_dual_sc_collectives(
 
     op_kind = head.group("op")
     if (op_kind == "all_gather" and not config.pin_ag) or (
-        op_kind == "reduce_scatter" and not config.pin_rs
+        op_kind == "reduce_scatter"
+        and not config.pin_rs
+        and not config.pin_ep_rs
     ):
       out_lines.append(line)
       i += 1
@@ -706,6 +710,13 @@ def rewrite_mlir_dual_sc_collectives(
       continue
 
     group_size = int(rg.group("gs"))
+    if op_kind == "reduce_scatter" and not (
+        config.pin_rs
+        or (config.pin_ep_rs and group_size == config.ep_group_size)
+    ):
+      out_lines.extend(op_lines)
+      i = end_idx + 1
+      continue
     if group_size == config.ep_group_size:
       core_id = 0
     elif group_size in config.fsdp_group_sizes:

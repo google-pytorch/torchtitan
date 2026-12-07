@@ -24,19 +24,28 @@ from torch.distributed.tensor import (
     Shard,
 )
 
+from torchtitan.config.configs import TrainingConfig
+from torchtitan.distributed import ParallelDims
+from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
 from torchtitan.experiments.graph_trainer.simple_fsdp import (
     data_parallel,
     MixedPrecisionPolicy,
 )
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
 from torchtitan.experiments.tpu.distributed import distributed
-from torchtitan.experiments.tpu.graph_trainer.layer_stack import STACK_ATTR
+from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+    EXPERT_STACK_ATTR,
+    shard_expert_stacks,
+    STACK_ATTR,
+    with_tpu_stacked_layers,
+)
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     gather_slice,
     plan_stacked_gathers,
 )
 from torchtitan.experiments.tpu.graph_trainer.tests.test_layer_stack import (
     _build,
+    _layer_loop,
     _moe_config,
     SEQ_LEN,
     TOKENS,
@@ -390,6 +399,105 @@ def an_unevenly_sharded_hybrid_stack_is_refused(device, rank, world_size):
     else:
         raise AssertionError("an unevenly sharded hybrid stack was planned")
 
+def expert_stacks_checkpoint_roundtrip_with_ep(device, rank, world_size):
+    """Unrolled checkpoints round-trip through ``layer_expert_stacks`` at EP > 1.
+
+    Loads a perturbed unrolled MoE checkpoint into a stacked model whose
+    routed-expert stacks live on ``(efsdp, ep)``, verifies the saved
+    ``state_dict`` matches bit-for-bit, and checks that the in-body
+    ``gather_slice`` recovers each EP rank's exact local experts per layer.
+    """
+    del rank
+    if world_size < 4 or world_size % 2:
+        logging.warning("skipped: EP=2 with efsdp>=2 needs an even mesh of >= 4")
+        return
+    import torchtitan.distributed.parallel_dims as parallel_dims_mod  # pylint: disable=g-import-not-at-top
+
+    parallel_dims_mod.device_type = device.type
+    ep = 2
+    num_experts = world_size
+    parallel_dims = ParallelDims(
+        dp_replicate=1,
+        dp_shard=world_size,
+        cp=1,
+        tp=1,
+        pp=1,
+        ep=ep,
+        world_size=world_size,
+    )
+    training = TrainingConfig(
+        mixed_precision_param="float32", mixed_precision_reduce="float32"
+    )
+    cfg = _moe_config(num_experts=num_experts)
+
+    # Unrolled reference with deterministic per-tensor values so any layer or
+    # expert load-mapping slip shows up immediately.
+    with torch.device(device):
+        plain = _layer_loop(cfg).build()
+    torch.manual_seed(42)
+    with torch.no_grad():
+        for p in plain.parameters():
+            p.copy_(torch.randn_like(p))
+    want = {k: v.detach().clone() for k, v in plain.state_dict().items()}
+
+    # Stacked model sharded on (efsdp, ep) for routed experts and dp_shard for
+    # dense stacks, zero-initialized so a no-op load cannot pass.
+    with torch.device("meta"):
+        stacked = with_tpu_stacked_layers(cfg, use_scan=True).build()
+    assert shard_expert_stacks(
+        stacked, parallel_dims=parallel_dims, training=training
+    )
+    stacked = apply_simple_fsdp(
+        stacked, parallel_dims=parallel_dims, training=training
+    )
+    stacked.to_empty(device=device)
+    with torch.no_grad():
+        for p in stacked.parameters():
+            p.zero_()
+        for b in stacked.buffers():
+            b.zero_()
+
+    stacked_sd = stacked.state_dict()
+    assert set(stacked_sd.keys()) == set(want.keys()), (
+        set(stacked_sd.keys()) ^ set(want.keys())
+    )
+    stacked.load_state_dict({
+        k: distribute_tensor(
+            want[k], v.device_mesh, v.placements, src_data_rank=None
+        )
+        if isinstance(v, DTensor)
+        else want[k]
+        for k, v in stacked_sd.items()
+    })
+
+    # Re-read state_dict and compare every parameter (including routed experts)
+    # against the unrolled reference.
+    got_sd = stacked.state_dict()
+    for k, expected in want.items():
+        got = got_sd[k].full_tensor() if isinstance(got_sd[k], DTensor) else got_sd[k]
+        torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+    # Verify the in-body gather over efsdp reproduces this EP rank's exact
+    # local experts for every layer.
+    expert_holder = getattr(stacked, EXPERT_STACK_ATTR)
+    ep_mesh = parallel_dims.get_mesh("ep")
+    ep_rank = ep_mesh.get_local_rank()
+    local_experts = num_experts // ep
+    plan = plan_stacked_gathers(expert_holder)
+    for mangled, stack_param in expert_holder._parameters.items():
+        layer_fqn = mangled.replace("__", ".")
+        local_stack = stack_param.to_local()
+        for layer_idx in range(local_stack.shape[0]):
+            gathered = funcol.wait_tensor(
+                gather_slice(local_stack[layer_idx], plan[mangled])
+            )
+            full_ref = want[f"layers.{layer_idx}.{layer_fqn}"]
+            expected_local = full_ref[
+                ep_rank * local_experts : (ep_rank + 1) * local_experts
+            ]
+            torch.testing.assert_close(gathered, expected_local, rtol=0, atol=0)
+
+
 class TestLayerStackDistributed(
     base_distributed_device_test.BaseDistributedDeviceTest
 ):
@@ -438,6 +546,9 @@ class TestLayerStackDistributed(
 
     def test_an_unevenly_sharded_hybrid_stack_is_refused(self):
         self._on_devices(an_unevenly_sharded_hybrid_stack_is_refused)
+
+    def test_expert_stacks_checkpoint_roundtrip_with_ep(self):
+        self._on_devices(expert_stacks_checkpoint_roundtrip_with_ep)
 
 
 if __name__ == "__main__":

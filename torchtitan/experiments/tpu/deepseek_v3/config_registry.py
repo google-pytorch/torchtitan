@@ -30,7 +30,7 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuRoutedExpertsConverter,
     TpuTokenDispatcherConverter,
 )
-from torchtitan.experiments.tpu.deepseek_v3 import model_registry
+from torchtitan.experiments.tpu.deepseek_v3 import model_registry, with_indexer
 from torchtitan.experiments.tpu.deepseek_v3.mla_attention import (
     TpuMLAAttentionConverter,
 )
@@ -577,4 +577,33 @@ def deepseek_v3_671b_fsdp_scan_4x8x8_mla() -> TpuGraphTrainer.Config:
   """``deepseek_v3_671b_fsdp_scan_4x8x8`` with the MLA Splash kernel."""
   config = deepseek_v3_671b_fsdp_scan_4x8x8()
   _use_mla_splash_kernel(config)
+  return config
+
+
+def _add_v32_indexer(config: TpuGraphTrainer.Config) -> None:
+  """Turns a DeepSeek-V3 recipe into DeepSeek-V3.2 on the MLA kernel + top-k mask.
+
+  Every layer gets an indexer; each query keeps its ``indexer.topk`` best keys
+  (MaxText ``indexer_topk``), passed to the MLA Splash kernel as a mask
+  (``DeepSeekV32Attention(sparse_attention="mla")``, which calls the kernel
+  itself, so no ``_use_mla_splash_kernel``). No indexer loss, as MaxText's
+  stock V3.2 recipe (``indexer_loss_scaling_factor: 0``).
+  """
+  with_indexer(
+      cast(DeepSeekV3Model.Config, config.model_spec.model),
+      sparse_attention="mla",
+  )
+
+
+def deepseek_v32_671b_proxy_scan_mla() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_scan`` (TPU v6e-8) as V3.2 on the MLA kernel + mask."""
+  config = deepseek_v3_671b_proxy_scan()
+  _add_v32_indexer(config)
+  return config
+
+
+def deepseek_v32_671b_fsdp_scan_4x8x8_mla() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x8x8`` as V3.2 on the MLA kernel + mask."""
+  config = deepseek_v3_671b_fsdp_scan_4x8x8()
+  _add_v32_indexer(config)
   return config

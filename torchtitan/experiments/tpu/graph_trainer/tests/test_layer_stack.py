@@ -52,6 +52,7 @@ from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import gather_slice
 from torchtitan.experiments.tpu.components import scan_backward_patch  # noqa: F401  pylint: disable=unused-import,g-bad-import-order
 from torchtitan.experiments.tpu.components.layer_loop import tpu_model_class
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
+from torchtitan.experiments.tpu.deepseek_v3 import deepseekv3_configs as tpu_deepseekv3_configs
 from torchtitan.experiments.tpu import qwen3_5 as tpu_qwen3_5
 from torchtitan.models import qwen3 as qwen3_models
 from torchtitan.models.common import CosSinRoPE
@@ -1123,6 +1124,10 @@ class TestDeepSeekV3(unittest.TestCase):
             attn_backend="sdpa",
             num_mtp_layers=num_mtp_layers,
         ).model
+        return self._route_as_recipes(config)
+
+    def _route_as_recipes(self, config):
+        """MoE routing and overrides as the TPU DeepSeek scan recipes set them."""
         for layer in config.layers:
             if layer.moe is not None:
                 # Stacking refuses the balancer. The recipes run with no
@@ -1174,6 +1179,10 @@ class TestDeepSeekV3(unittest.TestCase):
                 # The routed experts sit on the segment's expert holder.
                 holder = stack.holder_of(name)
                 got = holder._parameters[name.replace(".", "__")].grad[row]
+                if not want.any():
+                    # V3.2's untrained indexer: zero, not merely close.
+                    torch.testing.assert_close(got.to_local(), want)
+                    continue
                 error = ((got.to_local() - want).norm() / want.norm()).item()
                 self.assertLess(error, 5e-2, f"layers.{key}.{name}")
 
@@ -1181,6 +1190,22 @@ class TestDeepSeekV3(unittest.TestCase):
         """The layer loop runs the main decoder only, so MTP would train nothing."""
         with self.assertRaisesRegex(ValueError, "MTP layers"):
             _build(stacked=False, config=self._config(num_mtp_layers=1))
+
+
+class TestDeepSeekV32(TestDeepSeekV3):
+    """DeepSeek-V3.2: ``TestDeepSeekV3`` with an indexer in every layer.
+
+    What V3 does not cover: the indexer's weights on the stacks, and its top-k
+    mask (reference attention) and zero gradients inside the scan body.
+    ``testmodel_v32`` (1 dense + 2 MoE layers) keeps the top 16 keys, fewer
+    than ``TOKENS``, so the sparse path runs.
+    """
+
+    def _config(self, num_mtp_layers: int = 0):
+        if num_mtp_layers:
+            self.skipTest("testmodel_v32 has no MTP layers; TestDeepSeekV3 covers MTP")
+        config = copy.deepcopy(tpu_deepseekv3_configs["testmodel_v32"])
+        return self._route_as_recipes(config)
 
 
 @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")

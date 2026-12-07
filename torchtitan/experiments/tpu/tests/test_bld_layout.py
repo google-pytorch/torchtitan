@@ -8,6 +8,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 
+from torchtitan.components.lora import LoRAConverter
 from torchtitan.experiments.tpu.components.bld_layout import apply_bld_layout
 from torchtitan.experiments.tpu.components.bld_layout import bld_skip_reason
 from torchtitan.experiments.tpu.components.bld_layout import cossin_rotate
@@ -220,6 +221,62 @@ class BLDLayoutTest(parameterized.TestCase):
     # generated ones to resolve.
     for cls in (type(bld), type(bld.attention)):
       self.assertIs(pickle.loads(pickle.dumps(cls)), cls)
+
+  @parameterized.named_parameters(
+      ("qwen3_packed", "qwen3_packed"),
+      ("qwen3_packed_keqv", "qwen3_packed_keqv"),
+  )
+  def test_packed_qkv_lora_matches_upstream(self, name):
+    """Checks BLD layout honors LoRA on TpuPackedQKVLinear (regular & K=V)."""
+    torch.manual_seed(0)
+    lora = LoRAConverter.Config(
+        rank=4, alpha=8.0, target_modules=["wqkv", "wo"]
+    ).build()
+    upstream = lora.convert(_BLOCKS[name]()).build()
+    for p in upstream.parameters():
+      torch.nn.init.normal_(p, std=0.05)
+    bld = copy.deepcopy(upstream)
+    self.assertEqual(apply_bld_layout(bld), 1)
+
+    # Also verify SimpleFSDP-style late subclass swap on wqkv_packed keeps
+    # LoRALinear's overridden forward active.
+    packed = bld.attention.qkv_linear.wqkv_packed
+    packed.__class__ = type(
+        f"Wrapped{type(packed).__name__}", (type(packed),), {}
+    )
+
+    x = torch.randn(_BATCH * _SEQ_LEN, _DIM, requires_grad=True)
+    positions = torch.arange(_SEQ_LEN).repeat(_BATCH)
+    trainable_upstream = [p for p in upstream.parameters() if p.requires_grad]
+    trainable_bld = [p for p in bld.parameters() if p.requires_grad]
+    self.assertNotEmpty(trainable_bld)
+
+    with set_unflatten_seq_len(_SEQ_LEN):
+      expected = upstream(x, None, positions)
+      grads_expected = torch.autograd.grad(
+          expected.square().sum(), [x, *trainable_upstream]
+      )
+      actual = bld(x, None, positions)
+      grads_actual = torch.autograd.grad(
+          actual.square().sum(), [x, *trainable_bld]
+      )
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+    for g_actual, g_expected in zip(grads_actual, grads_expected, strict=True):
+      torch.testing.assert_close(g_actual, g_expected, rtol=1e-4, atol=1e-4)
+
+    # Confirm LoRA adapter on wqkv_packed actually changed the output and got
+    # non-zero gradients.
+    lora_b_idx = next(
+        i
+        for i, p in enumerate(trainable_bld)
+        if p is packed.lora_b.weight
+    )
+    self.assertGreater(grads_actual[lora_b_idx + 1].abs().max().item(), 0.0)
+    with torch.no_grad():
+      packed.lora_b.weight.zero_()
+      with set_unflatten_seq_len(_SEQ_LEN):
+        zero_lora = bld(x, None, positions)
+    self.assertFalse(torch.allclose(actual, zero_lora))
 
 
 class BLDSkipReasonTest(parameterized.TestCase):

@@ -51,6 +51,7 @@ from torchtitan.experiments.tpu.components.unflatten_shim import get_unflatten_s
 from torchtitan.models.common import CosSinRoPE
 from torchtitan.models.common import FusedQKVLinear
 from torchtitan.models.common import GQAttention
+from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.rope import RoPE
 from torchtitan.models.llama3.model import Llama3TransformerBlock
 from torchtitan.models.qwen3.model import Qwen3TransformerBlock
@@ -101,16 +102,22 @@ class _BLDGQAttention(GQAttention):
           if qkv.k_eq_v
           else (qkv.q_rows, qkv.kv_rows, qkv.kv_rows)
       )
-      weights = torch.split(packed.weight, sizes, dim=0)
-      biases = (
-          (None,) * len(sizes)
-          if packed.bias is None
-          else torch.split(packed.bias, sizes, dim=0)
-      )
-      projs = tuple(
-          F.linear(x, w, bias).view(b, l, -1, hd)
-          for w, bias in zip(weights, biases)
-      )
+      if _class_forward(packed) is Linear.forward:
+        weights = torch.split(packed.weight, sizes, dim=0)
+        biases = (
+            (None,) * len(sizes)
+            if packed.bias is None
+            else torch.split(packed.bias, sizes, dim=0)
+        )
+        projs = tuple(
+            F.linear(x, w, bias).view(b, l, -1, hd)
+            for w, bias in zip(weights, biases)
+        )
+      else:
+        projs = tuple(
+            part.reshape(b, l, -1, hd).contiguous()
+            for part in torch.split(packed(x), sizes, dim=-1)
+        )
       return (projs[0], projs[1], projs[1]) if qkv.k_eq_v else projs
     assert isinstance(qkv, FusedQKVLinear), type(qkv)
     # Same split as `FusedQKVLinear.forward`, with [B, L] leading dims:

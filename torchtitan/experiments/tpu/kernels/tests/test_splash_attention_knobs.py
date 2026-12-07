@@ -281,6 +281,28 @@ class TokamaxBranchTest(absltest.TestCase):
     self.assertEqual(cfg.block_q_dq, before_q_dq)  # dq blocks ignored.
     self.assertEqual(cfg.num_stacked_q_heads, 4)
 
+  def test_ignored_recipe_block_sizes_warn_once(self):
+    """Recipe sa_block_* sizes the Tokamax path does not use are reported."""
+    # pylint: disable-next=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels import splash_attention as sa_mod
+
+    sa_mod._warn_tokamax_ignored_blocks_once.cache_clear()
+    self.addCleanup(sa_mod._warn_tokamax_ignored_blocks_once.cache_clear)
+    with mock.patch.object(sa_mod.logger, "warning") as warn:
+      self._run()  # No recipe block sizes: nothing to report.
+      warn.assert_not_called()
+      for _ in range(2):
+        self._run(block_q=512, block_kv=512)
+      warn.assert_called_once()
+      msg = warn.call_args.args[0] % warn.call_args.args[1:]
+      self.assertIn("sa_block_q=512", msg)
+      self.assertIn("sa_block_kv=512", msg)
+      warn.reset_mock()
+      # Sizes equal to the ones the Tokamax path picks are not reported.
+      cfg = self.tk.TokamaxConfig
+      self._run(block_q=cfg.block_q, block_kv=cfg.block_kv)
+      warn.assert_not_called()
+
   def test_defaults_and_knob_overrides(self):
     cfg = self._run()
     self.assertTrue(cfg.use_fused_bwd_kernel)

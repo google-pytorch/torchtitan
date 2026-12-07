@@ -4,6 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
+import dataclasses
 from functools import partial
 import os
 from typing import Literal, cast
@@ -22,11 +24,13 @@ from torchtitan.config.transform import apply_transforms, ContextParallelTransfo
 from torchtitan.distributed.activation_checkpoint import FullAC, SelectiveAC
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.distributed.cp_attention import tpu_cp_inner_attention, tpu_cp_load_balancer
+from torchtitan.experiments.tpu.components import expert_parallel
 from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExperts,
     TpuGroupedExpertsConverter,
 )
 from torchtitan.experiments.tpu.graph_trainer.config import (
+    GraphSplitterConfig,
     TpuGraphTrainerCompileConfig,
 )
 from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
@@ -43,7 +47,10 @@ from torchtitan.experiments.tpu.components.qkv import TpuPackedQKVConverter
 import torchtitan.experiments.tpu.qwen3 as tpu_qwen3
 from torchtitan.experiments.tpu.qwen3 import model_registry
 from torchtitan.experiments.tpu.qwen3.infra.parallelize import parallelize_qwen3 as tpu_parallelize_qwen3
-from torchtitan.experiments.tpu.qwen3.model import MaxTextQwen3Config
+from torchtitan.experiments.tpu.qwen3.model import (
+    MaxTextQwen3Config,
+    TpuQwen3Config,
+)
 from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
     TpuRoutedExperts,
@@ -242,7 +249,11 @@ def graph_trainer_qwen3_debugmodel() -> TpuGraphTrainer.Config:
 def qwen3_moe_testmodel() -> TPUTrainerConfig:
   """Qwen3 MoE test model configuration for TPU."""
   cfg = qwen3_debugmodel()
-  config = tpu_qwen3.qwen3_configs["testmodel_moe"]
+  # TPU EP from the EP flags; a copy, so in-place conversions leave the shared
+  # `qwen3_configs` entry alone.
+  config = TpuQwen3Config.from_qwen3(
+      copy.deepcopy(tpu_qwen3.qwen3_configs["testmodel_moe"])
+  )
   # Upstream d771abb0 made ModelSpec.max_context_length required.
   # `testmodel_moe` is built by `_testmodel_moe`, whose RoPE config pins
   # `TESTMODEL_MAX_CONTEXT_LENGTH`; `training.max_context_length` below is set
@@ -267,6 +278,109 @@ def qwen3_moe_testmodel() -> TPUTrainerConfig:
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 4 * 128
 
   return cfg
+
+
+def graph_trainer_qwen3_moe_testmodel() -> TpuGraphTrainer.Config:
+  """`qwen3_moe_testmodel` on TpuGraphTrainer, ready for expert parallelism.
+
+  The TPU EP pieces (TPU dispatcher on the static ragged transport, grouped
+  and routed experts), the expert-bias balancer off with its dead counter
+  discarded (as `qwen3_moe_235b_scan`; layer stacking cannot carry the
+  balancer's per-layer state yet), and the eager gradient norm EP needs. Pass
+  `--parallelism.expert_parallel_degree` for EP; the scan-vs-loop EP test uses
+  it with and without `--compile.use_scan_layers`.
+  """
+  base = qwen3_moe_testmodel()
+  model = base.model_spec.model
+  for converter in (
+      TpuTokenDispatcherConverter.Config(),
+      TpuGroupedExpertsConverter.Config(),
+      TpuRoutedExpertsConverter.Config(),
+  ):
+    model = converter.build().convert(model)
+  for _, moe, _, _ in model.traverse(MoE.Config):
+    moe.load_balance_coeff = None
+  for _, dispatcher, _, _ in model.traverse(TpuAllToAllTokenDispatcher.Config):
+    dispatcher.ep_transport = "ragged_all_to_all"
+  base.model_spec = dataclasses.replace(base.model_spec, model=model)
+  # The GraphTrainer Qwen3 registry has no `testmodel_moe` flavor: keep this
+  # spec, with the GraphTrainer model type and parallelize.
+  dense = graph_trainer_model_registry("debugmodel")
+  spec = base.model_spec
+
+  def registry(flavor: str) -> ModelSpec:
+    del flavor
+    return dataclasses.replace(
+        spec,
+        model=type(dense.model)(**{
+            f.name: getattr(spec.model, f.name)
+            for f in dataclasses.fields(spec.model)
+        }),
+        parallelize_fn=dense.parallelize_fn,
+        pipelining_fn=None,
+    )
+
+  cfg = TpuGraphTrainer.Config.from_tpu_trainer_config(base, registry)
+  cfg.compile = TpuGraphTrainerCompileConfig(enable=True, components=["model"])
+  cfg.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)
+  cfg.tpu_config.ep_transport = "ragged_all_to_all"
+  return cfg
+
+
+def graph_trainer_qwen3_moe_debugmodel() -> TpuGraphTrainer.Config:
+  """`qwen3_moe_testmodel` on TpuGraphTrainer: the EP = 1 base for EP tests.
+
+  3 layers, 8 experts, top-2, with the Qwen3 MoE recipes' TPU dispatcher and
+  Pallas expert kernels, the global batch-wise aux loss (for routing
+  metrics), ZeRO-3, and a one-layer-per-executable `by_layer` split.
+  `--parallelism.expert_parallel_degree=2` gives Ring-of-Experts, `=4` the
+  ragged all-to-all. TPU only (Pallas).
+  """
+  cfg = qwen3_moe_testmodel()
+  assert cfg.model_spec is not None
+  for converter in (
+      TpuTokenDispatcherConverter.Config(),
+      TpuGroupedExpertsConverter.Config(),
+      TpuRoutedExpertsConverter.Config(),
+  ):
+    cfg.model_spec.model = converter.build().convert(cfg.model_spec.model)
+  for _, experts, _, _ in cfg.model_spec.model.traverse(
+      TpuGroupedExperts.Config
+  ):
+    experts.use_pallas_grouped_mm = True
+    experts.use_pallas_paired_grouped_mm = True
+    # The paired kernel's dWeight needs full K and N tiles.
+    experts.pallas_grouped_mm_tgmm_tiling = (
+        experts.pallas_grouped_mm_tile_m,
+        0,
+        0,
+    )
+    experts.use_kernel_native_weight_layout = True
+  _use_global_batch_aux_loss(cfg)
+  cfg.parallelism.use_simple_fsdp = True
+  cfg.parallelism.fsdp_reshard_after_forward = "always"
+  # `testmodel_moe` is TPU-only; the registry only supplies the GraphTrainer
+  # model class and functions, the values come from `cfg`.
+  graph_cfg = TpuGraphTrainer.Config.from_tpu_trainer_config(
+      cfg, lambda _: graph_trainer_model_registry("testmodel")
+  )
+  graph_cfg.compile = TpuGraphTrainerCompileConfig(
+      enable=True,
+      components=["model"],
+      memory_policy="tpu_selective",
+      save_regions=("moe.routing",),
+      optimizer_compile="eager",
+      enable_remat_barriers=False,
+      fsdp_barrier_policy="none",
+      graph_split=GraphSplitterConfig(
+          enabled=True,
+          forward_layers_per_executable=1,
+          forward_isolate_prefix=True,
+          backward_partition_mode="by_layer",
+          backward_layers_per_executable=1,
+      ),
+  )
+  return graph_cfg
 
 
 def qwen3_1_7b() -> TPUTrainerConfig:
@@ -760,7 +874,9 @@ def qwen3_moe_30b() -> TpuGraphTrainer.Config:
       data_parallel_shard_degree=-1,
       expert_parallel_degree=128,
   )
-  cfg.tpu_config = TPUConfig()
+  # Keep upstream's all-to-all, as before TPU EP; unset would now mean `auto`
+  # (ragged at EP = 128). `--tpu_config.ep_transport=auto` opts in.
+  cfg.tpu_config = TPUConfig(ep_transport="all_to_all")
   # Disable Shardy HLO sharding v3 (enabled by default in XLA cl/979222288 /
   # libtpu 0.0.48; see cl/979992733), which segfaults in
   # mlir::sdy::buildTensorFactorShardings on GraphTrainer.
@@ -928,6 +1044,36 @@ def qwen3_moe_30b_fsdp_only_maxtext_benchmark() -> TpuGraphTrainer.Config:
   cfg = qwen3_moe_30b_fsdp_only_attention_parity_benchmark()
   cfg.training.mixed_precision_reduce = "bfloat16"
   _use_maxtext_flops(cfg)
+  return cfg
+
+
+def qwen3_moe_30b_ep_benchmark() -> TpuGraphTrainer.Config:
+  """Qwen3-30B-A3B at EP = 4 on the graph splitter (no scan).
+
+  `qwen3_moe_30b_fsdp_only_full_ac_benchmark` on a ZeRO-3, one-layer `by_layer`
+  split, with Ring-of-Experts in 4 chunks (dropless). tpu7x-2x2x2 (16 ranks)
+  and up, one microbatch per step. `--parallelism.expert_parallel_degree=1`
+  runs the same split without EP; `=16` with `--tpu_config.ep_token_chunks=16`
+  uses the ragged all-to-all.
+  """
+  cfg = qwen3_moe_30b_fsdp_only_full_ac_benchmark()
+  cfg.training.num_tokens_per_train_step = -1
+  cfg.parallelism.fsdp_reshard_after_forward = "always"
+  # Executable boundaries order layer lifetimes, so no remat or FSDP barriers.
+  cfg.compile.enable_remat_barriers = False
+  cfg.compile.fsdp_barrier_policy = "none"
+  cfg.compile.graph_split.enabled = True
+  cfg.compile.graph_split.forward_isolate_prefix = True
+  # The Qwen3.5-35B split recipe's TPU7x flags.
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags,
+      tpu_flags.TPU7X_THROUGHPUT_P_STATE,
+      tpu_flags.SPARSECORE_LATENCY_HIDING_SCHEDULER,
+      tpu_flags.SPARSECORE_ASYNC_ALL_GATHER,
+      tpu_flags.DUAL_SPARSECORE_REDUCE_SCATTER,
+  )
+  expert_parallel.enable_expert_parallel(cfg, ep_degree=4)
+  expert_parallel.tune_expert_parallel(cfg)
   return cfg
 
 
@@ -1158,6 +1304,21 @@ def qwen3_moe_235b_fsdp_smoke() -> TpuGraphTrainer.Config:
   cfg.training.num_tokens_per_train_step = 8192 * 128
   cfg.training.steps = 2
   cfg.tpu_config.enable_mfu_benchmark = False
+  return cfg
+
+
+def qwen3_moe_235b_split_ep() -> TpuGraphTrainer.Config:
+  """Qwen3-235B-A22B at EP = 8 on the graph splitter (no scan).
+
+  `qwen3_moe_235b_fsdp_activation_offload_4x4x4` (tpu7x-4x4x4, 128 ranks) with
+  Ring-of-Experts in 8 chunks (dropless), and `by_layer` instead of its
+  `fsdp_pipeline` (measure that under EP before switching back).
+  `--parallelism.expert_parallel_degree=16 --tpu_config.ep_token_chunks=16`
+  uses the ragged all-to-all.
+  """
+  cfg = qwen3_moe_235b_fsdp_activation_offload_4x4x4()
+  expert_parallel.enable_expert_parallel(cfg, ep_degree=8)
+  expert_parallel.tune_expert_parallel(cfg)
   return cfg
 
 

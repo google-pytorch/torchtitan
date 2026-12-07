@@ -1,7 +1,9 @@
 jax==0.12.0.1
 jaxlib==0.12.0.1
 libtpu==0.0.51
-tokamax==0.0.17
+# Official nightly PyPI wheel with `tokamax.ops.gated_delta_net` (includes
+# openxla/tokamax@466a458); move to `tokamax>=0.0.19` once it is released.
+tokamax==0.0.19.dev20261203
 torchao==0.17.0
 portpicker
 absl-py

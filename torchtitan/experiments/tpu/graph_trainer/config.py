@@ -16,6 +16,7 @@ from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerMemoryPolicy,
 )
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+    shard_expert_stacks,
     with_tpu_stacked_layers,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
@@ -92,6 +93,11 @@ class GraphSplitterConfig:
   forward_layers_per_executable: int = -1
   # Assign non-layer work before the first transformer layer to its own partition.
   forward_isolate_prefix: bool = False
+  # Issue each forward parameter all-gather (FSDP/expert-FSDP weights) in the
+  # forward executable before the one that reads it, so the previous
+  # executable's compute hides it. Holds one executable's gathered weights
+  # across the boundary. Needs ``forward_layers_per_executable`` > 0.
+  forward_prefetch_parameter_gathers: bool = False
   # Backward subdivision applied after the top-level forward/backward split.
   # ``by_layer`` groups adjacent layer backward computations and co-locates any
   # attributable FSDP collective chains with their layer. ``fsdp_pipeline``
@@ -117,6 +123,11 @@ class GraphSplitterConfig:
   # the routed-token gathers. Values are unchanged. Applies to layers that
   # have both an MoE and Splash; raises if no layer does.
   expert_all_gathers_under_splash: bool = False
+  # With ``expert_all_gathers_under_splash`` only: also join the expert
+  # all-gathers of layers without Splash (Qwen3.5 GatedDeltaNet layers) with
+  # their Tokamax GDN forward output. Rejected without
+  # ``expert_all_gathers_under_splash``.
+  expert_all_gathers_under_gdn: bool = False
   # ``fsdp_pipeline`` only: which collectives move to the neighbouring
   # executables, parameter all-gathers ("ag") and/or gradient reductions
   # ("rs"). The rest stay with their layer, as in ``by_layer``. ``None``
@@ -139,8 +150,10 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   memory_policy: TpuGraphTrainerMemoryPolicy = "default"
   # ``tpu_selective`` and ``tpu_selective_and_offload`` only: full recompute,
   # except these save regions, whose values are saved for backward in every
-  # layer: "moe.routing", "attention.inner_attention" and "feed_forward.w2"
-  # (see ``experiments/tpu/components/remat_regions.py``).
+  # layer: "moe.routing", "attention.inner_attention", "feed_forward.w2" and
+  # "gated_delta" (Tokamax KDA/GDN forward outputs and residuals; see
+  # ``experiments/tpu/components/remat_regions.py`` and
+  # ``tpu_memory_policy.SAVE_REGIONS``).
   save_regions: tuple[str, ...] = ()
   # ``tpu_selective`` and ``tpu_selective_and_offload`` only: save regions to
   # save only in their last N transformer layers, which backward reaches
@@ -192,6 +205,13 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # bytes; 0 = one bucket. 512 MiB keeps a Qwen3.5-397B layer's dense grads
   # (256 MiB in bf16) in one bucket and bounds the extra buffer for bigger ones.
   scan_bucket_reduce_scatter_max_bucket_bytes: int = 512 * 1024**2
+  # Accumulate microbatch gradients with one grouped ``torch._foreach_add_``
+  # per dtype/device instead of one add per parameter.
+  foreach_grad_accum: bool = False
+  # ``tpu_selective_and_offload`` without scan only (experimental): offload the
+  # saved values of this many GatedDeltaNet layers not kept in HBM to CPU host
+  # RAM (evenly spaced). Slower than keeping them in HBM in measured runs.
+  offload_gdn_layers: int = 0
 
 
 def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
@@ -225,6 +245,14 @@ def _validate_graph_split(config: "TpuGraphTrainer.Config") -> None:
   graph_split = config.compile.graph_split
   # Knobs that would leave the split unchanged are rejected, so a sweep cannot
   # record a no-op arm as a real result.
+  if (
+      graph_split.expert_all_gathers_under_gdn
+      and not graph_split.expert_all_gathers_under_splash
+  ):
+    raise ValueError(
+        "compile.graph_split.expert_all_gathers_under_gdn requires "
+        "compile.graph_split.expert_all_gathers_under_splash"
+    )
   kinds = graph_split.pipeline_kinds
   if kinds is None:
     return
@@ -266,6 +294,24 @@ def _validate_tpu_selective(config: "TpuGraphTrainer.Config") -> None:
           "compile.save_last_n_layers"
       )
   resolve_save_regions(save_regions, last_n_layers, policy)
+
+
+def _validate_offload_gdn_layers(config: "TpuGraphTrainer.Config") -> None:
+  compile_config = config.compile
+  offload_gdn_layers = compile_config.offload_gdn_layers
+  if offload_gdn_layers < 0:
+    raise ValueError(
+        f"compile.offload_gdn_layers must be >= 0, got {offload_gdn_layers}"
+    )
+  if offload_gdn_layers and (
+      compile_config.memory_policy != "tpu_selective_and_offload"
+      or compile_config.use_scan_layers
+  ):
+    raise ValueError(
+        "compile.offload_gdn_layers only applies to "
+        "compile.memory_policy='tpu_selective_and_offload' without "
+        "--compile.use-scan-layers"
+    )
 
 
 def _validate_scan_offload(config: "TpuGraphTrainer.Config") -> None:
@@ -443,17 +489,12 @@ def apply_tpu_graph_trainer_model_transforms(
         "compile.scan_bucket_reduce_scatter_max_input_bytes must be 0, or "
         "positive with --compile.use-scan-layers and compile.enable_passes"
     )
+  _validate_offload_gdn_layers(config)
 
   if not compile_config.use_scan_layers:
     return
 
   check_scan_parallelism(config.parallelism)
-  if config.parallelism.expert_parallel_degree > 1:
-    raise ValueError(
-        "--compile.use-scan-layers cannot be combined with "
-        "--parallelism.expert-parallel-degree > 1 "
-        "(https://github.com/google-pytorch/torchtitan/issues/25)."
-    )
   assert config.model_spec is not None
   orig_parallelize_fn = config.model_spec.parallelize_fn
   assert orig_parallelize_fn is not None
@@ -461,6 +502,14 @@ def apply_tpu_graph_trainer_model_transforms(
   def parallelize_fn_with_shard_dims(
       model: nn.Module, **kwargs: Any
   ) -> nn.Module:
+    # Under EP the routed-expert stacks go on the expert meshes first; that
+    # leaves them sharded, so the dense planning and `apply_simple_fsdp` skip
+    # them (https://github.com/google-pytorch/torchtitan/issues/25).
+    shard_expert_stacks(
+        model,
+        parallel_dims=kwargs.get("parallel_dims"),
+        training=kwargs.get("training"),
+    )
     configure_simple_fsdp_shard_dims(model, kwargs.get("parallel_dims"))
     model = orig_parallelize_fn(model, **kwargs)
     for holder in model.modules():

@@ -279,6 +279,14 @@ class GraphSplitter:
       raise ValueError(
           "forward_layers_per_executable must be -1 or positive"
       )
+    if (
+        split_config.forward_prefetch_parameter_gathers
+        and split_config.forward_layers_per_executable < 1
+    ):
+      raise ValueError(
+          "forward_prefetch_parameter_gathers requires "
+          "forward_layers_per_executable > 0"
+      )
     if split_config.backward_partition_mode not in (
         "none",
         "by_layer",
@@ -337,7 +345,9 @@ class GraphSplitter:
       raise RuntimeError("GraphSplitter is disabled")
 
     if self.config.expert_all_gathers_under_splash:
-      apply_expert_all_gathers_under_splash(traced.gm)
+      apply_expert_all_gathers_under_splash(
+          traced.gm, under_gdn=self.config.expert_all_gathers_under_gdn
+      )
     split = split_forward_backward_graph(traced.gm, traced.example_inputs)
 
     # Host-slot recurrence belongs to the top-level forward signature, whether
@@ -357,6 +367,9 @@ class GraphSplitter:
           split.forward_graph,
           self.config.forward_layers_per_executable,
           isolate_prefix=self.config.forward_isolate_prefix,
+          prefetch_parameter_gathers=(
+              self.config.forward_prefetch_parameter_gathers
+          ),
       )
       split.forward_graph = forward.module
       split.module.forward_graph = forward.module
@@ -560,13 +573,158 @@ def _preserves_numel(view: torch.fx.Node) -> bool:
   )
 
 
+_HOIST_META = "tt_prefetch_hoist"
+_LOCAL_GATHER_META = "tt_local_param_gather"
+
+
+def _downstream_of_waits(chain_nodes: set[torch.fx.Node]) -> set[torch.fx.Node]:
+  """Chain nodes that read a wait (directly or through other chain nodes)."""
+  out: set[torch.fx.Node] = set()
+  pending = [n for n in chain_nodes if is_wait_tensor(n)]
+  while pending:
+    for user in pending.pop().users:
+      if user in chain_nodes and user not in out:
+        out.add(user)
+        pending.append(user)
+  return out
+
+
+def _prefetch_forward_parameter_gathers(
+    gm: torch.fx.GraphModule,
+    partition_map: dict[torch.fx.Node, int],
+    layer_nodes: dict[int, set[torch.fx.Node]],
+) -> bool:
+  """Move each forward parameter gather one executable before its consumer.
+
+  A parameter gather (``classify_fsdp_roles`` role ``"ag"``) reads only graph
+  inputs, so it can run in any earlier executable. Issuing it in the previous
+  executable lets that executable's compute hide it, at the cost of holding
+  one executable's gathered parameters across the boundary. Gathers whose
+  first consumer is in the first executable stay put. Moved nodes leave
+  ``layer_nodes``: they no longer run with their layer's compute.
+  """
+  hoisted_any = False
+  for node in gm.graph.nodes:
+    node.meta.pop(_HOIST_META, None)
+    node.meta.pop(_LOCAL_GATHER_META, None)
+  chains = collect_collective_chains(gm)
+  roles = classify_fsdp_roles(chains)
+  ordered = sorted(set(partition_map.values()))
+  prev_partition = {
+      p: ordered[max(0, i - 1)] for i, p in enumerate(ordered)
+  }
+  moved = Counter()
+  for launch, role in roles.items():
+    if role != "ag" or not is_gather(launch):
+      continue
+    chain_nodes = chains[launch]
+    if any(node not in partition_map for node in chain_nodes):
+      continue
+    _, users = chain_boundary(chain_nodes)
+    user_partitions = [
+        partition_map[user] for user in users if user in partition_map
+    ]
+    if not user_partitions:
+      continue
+    target = prev_partition[min(user_partitions)]
+    current = {partition_map[node] for node in chain_nodes}
+    if current == {target}:
+      launch.meta[_LOCAL_GATHER_META] = True
+      continue
+    partition_map.update(dict.fromkeys(chain_nodes, target))
+    for nodes in layer_nodes.values():
+      nodes.difference_update(chain_nodes)
+    moved[min(user_partitions)] += 1
+    after_wait = _downstream_of_waits(chain_nodes)
+    early = {
+        node
+        for node in chain_nodes
+        if not is_wait_tensor(node)
+        and not is_getitem(node)
+        and collective_producer(node) is None
+        and node not in after_wait
+    }
+    # split_module renames nodes but copies their meta.
+    for node in early:
+      node.meta[_HOIST_META] = True
+    if early:
+      hoisted_any = True
+  logger.info(
+      "Prefetched %d forward parameter gathers by one executable (per "
+      "consumer executable: %s)",
+      sum(moved.values()),
+      dict(sorted(moved.items())),
+  )
+  return hoisted_any
+
+
+def _hoist_prefetched_gathers(parent: torch.fx.GraphModule) -> None:
+  """Move prefetched parameter-gather launches to the start of each submodule.
+
+  If the submodule already has non-moved parameter gathers that its own compute
+  needs first (marked ``_LOCAL_GATHER_META``, e.g. partition 0's embedding or
+  layer-0 gathers), place the prefetched gathers right after those launches
+  rather than ahead of them. Nodes are never moved forward past their current
+  position.
+  """
+  hoisted = 0
+  for call in parent.graph.nodes:
+    if call.op != "call_module":
+      continue
+    child = parent.get_submodule(call.target)
+    nodes = list(child.graph.nodes)
+    ok: set[torch.fx.Node] = set()
+    for n in nodes:
+      if (
+          n.op == "call_function"
+          and n.meta.get(_HOIST_META, False)
+          and all(i.op == "placeholder" or i in ok for i in n.all_input_nodes)
+      ):
+        ok.add(n)
+    early = [n for n in nodes if n in ok]
+    if early:
+      last_local_gather = None
+      for n in nodes:
+        if n not in ok and n.meta.get(_LOCAL_GATHER_META, False):
+          last_local_gather = n
+      anchor = (
+          last_local_gather.next
+          if last_local_gather is not None
+          else next(n for n in nodes if n.op != "placeholder")
+      )
+      pos = {n: i for i, n in enumerate(nodes)}
+      anchor_pos = pos[anchor]
+      for node in early:
+        if node is anchor:
+          anchor = node.next
+          anchor_pos = pos[anchor]
+          continue
+        if pos[node] < anchor_pos:
+          continue
+        anchor.prepend(node)
+      hoisted += len(early)
+    for node in nodes:
+      node.meta.pop(_HOIST_META, None)
+      node.meta.pop(_LOCAL_GATHER_META, None)
+    if early:
+      child.graph.lint()
+      child.recompile()
+  logger.info("Hoisted %d prefetched parameter-gather nodes", hoisted)
+
+
 def split_forward_graph_by_layer(
     gm: torch.fx.GraphModule,
     layers_per_executable: int,
     *,
     isolate_prefix: bool = False,
+    prefetch_parameter_gathers: bool = False,
 ) -> PartitionedGraph:
-  """Split forward into ascending, complete transformer-layer ranges."""
+  """Split forward into ascending, complete transformer-layer ranges.
+
+  With ``prefetch_parameter_gathers``, each parameter all-gather runs in the
+  executable before the one that reads it (see
+  ``_prefetch_forward_parameter_gathers``).
+  """
   if layers_per_executable < 1:
     raise ValueError(
         "layers_per_executable must be at least 1, got "
@@ -681,9 +839,22 @@ def split_forward_graph_by_layer(
 
   place_ao_transfer_pairs(gm, partition_map)
 
+  hoisted_any = False
+  if prefetch_parameter_gathers:
+    hoisted_any = _prefetch_forward_parameter_gathers(
+        gm,
+        partition_map,
+        layer_nodes,
+    )
+
   chunked = _materialize_partitioned_graph(
       gm, partition_map, layer_nodes
   )
+  for node in gm.graph.nodes:
+    node.meta.pop(_HOIST_META, None)
+    node.meta.pop(_LOCAL_GATHER_META, None)
+  if hoisted_any:
+    _hoist_prefetched_gathers(chunked.module)
   target_count = (
       len(layer_ids) + layers_per_executable - 1
   ) // layers_per_executable + partition_offset
@@ -731,7 +902,10 @@ def _collect_backward_collective_owners(
   it runs on the process group of a gradient reduction, since pipelining it as
   FSDP traffic would be wrong; on another group (e.g. the context-parallel K/V
   gathers and their gradient reduce-scatters) it is not FSDP traffic and stays
-  with its inputs. Only gradient reductions name the FSDP groups: a gather of
+  with its inputs, except that such an off-FSDP gather (e.g. an expert-weight
+  gather on its own mesh) is anchored as ``"act"`` to the latest layer among
+  its chain's inputs, users and itself, so it does not float to the start of
+  backward. Only gradient reductions name the FSDP groups: a gather of
   activations saved from forward is also fed only by graph inputs. Such a
   gather on another group (e.g. a recomputed context-parallel K/V gather) is
   owned as ``"act"``: it stays with the layer that reads it, is never
@@ -782,6 +956,19 @@ def _collect_backward_collective_owners(
             f"(group {_collective_group_name(launch)!r}; gradient reductions "
             f"run on {sorted(map(str, fsdp_groups))})"
         )
+      if is_gather(launch) and not on_fsdp_group:
+        # A backward gather off the FSDP groups (e.g. an expert-weight gather
+        # on its own mesh) would otherwise float to the start of backward and
+        # hold its output through every later layer. Anchor it as "act" to the
+        # latest layer among its chain's inputs, users and itself.
+        inputs, users = chain_boundary(collective_chains[launch])
+        layer_ids = {
+            i
+            for i in (_get_layer_id(n) for n in (inputs | users | {launch}))
+            if 0 <= i < n_layers
+        }
+        if layer_ids:
+          owners[launch] = ("act", max(layer_ids))
       continue
     kind = role
     if (

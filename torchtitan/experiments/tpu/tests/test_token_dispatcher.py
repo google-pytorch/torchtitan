@@ -644,3 +644,94 @@ def test_single_chunk_ep_traces_the_unchunked_graph():
     """Unchunked EP is chunked EP with C = 1: the same graph, node for node."""
     got = _joint_graph_signature(lambda m, *a: m(*a))
     assert got == _joint_graph_signature(_unchunked_ep_forward)
+
+
+@pytest.mark.parametrize(
+    "shape, dim",
+    [((1,), 0), ((7,), 0), ((513,), 0), ((3, 64), -1), ((4, 8, 33), -1), ((5, 6), 0)],
+)
+def test_int_cumsum_matches_torch_cumsum(shape, dim):
+    from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
+
+    x = torch.randint(0, 100_000, shape, generator=torch.Generator().manual_seed(7))
+    out = int_cumsum(x, dim)
+    assert out.dtype == torch.int32
+    assert torch.equal(out, torch.cumsum(x, dim, dtype=torch.int32))
+
+
+def test_int_cumsum_traces_without_cumsum():
+    # The point of `int_cumsum`: no associative scan for XLA to lower.
+    from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
+
+    gm = make_fx(lambda x: int_cumsum(x, -1))(torch.ones(2, 64, dtype=torch.int64))
+    assert not any("cumsum" in str(n.target) for n in gm.graph.nodes)
+
+
+def test_ragged_dispatch_produces_row_scale_under_moe_ep_dispatch():
+    """Ragged dispatch with scale_before_down_proj places row_scale_R in moe.ep_dispatch."""
+    from torchtitan.experiments.tpu.components.remat_regions import (
+        MOE_EP_DISPATCH,
+        REMAT_REGION,
+    )
+    from torchtitan.experiments.tpu.components.token_dispatcher import (
+        TpuAllToAllTokenDispatcher,
+    )
+    from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
+        select_ep_dispatch,
+    )
+
+    routed = TpuRoutedExperts.Config(
+        inner_experts=GroupedExperts.Config(dim=8, hidden_dim=12, num_experts=2),
+        token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+            num_experts=4,
+            top_k=2,
+            ep_transport="ragged_all_to_all",
+            ep_capacity_factor=None,
+        ),
+        scale_before_down_proj=True,
+    ).build()
+    disp = routed.token_dispatcher
+    mesh = mock.Mock()
+    mesh.size.return_value = 2
+    mesh.get_local_rank.return_value = 0
+    mesh.get_group.return_value = None
+    disp.ep_mesh = mesh
+    routed.register_buffer("_ep_local_rank", torch.tensor([0]), persistent=False)
+    disp.bind_ep_rank_holder(routed)
+
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(4, 8, generator=g).bfloat16()
+    scores = 0.1 + torch.rand(4, 2, generator=g)
+    ids = torch.randint(0, 4, (4, 2), generator=g)
+    counts = torch.bincount(ids.reshape(-1), minlength=4).to(torch.int32)
+
+    def _fake_gather_counts(local_counts, pg, ep_size):
+        return torch.cat([local_counts] * ep_size)
+
+    def _fake_ragged_a2a(x_nd, r_static, *args):
+        if x_nd.shape[0] >= r_static:
+            return x_nd[:r_static]
+        pad = x_nd.new_zeros((r_static - x_nd.shape[0], *x_nd.shape[1:]))
+        return torch.cat([x_nd, pad], dim=0)
+
+    def _dispatch_step(x_in, scores_in, ids_in, counts_in):
+        routed_in, counts_e, meta = disp.dispatch(
+            x_in, scores_in, ids_in, counts_in
+        )
+        return routed_in, counts_e, meta.row_scale_R
+
+    with mock.patch.object(
+        disp, "_gather_expert_counts", side_effect=_fake_gather_counts
+    ), mock.patch.object(
+        disp, "_ragged_all_to_all", side_effect=_fake_ragged_a2a
+    ), torch.fx.traceback.preserve_node_meta():
+        gm = make_fx(_dispatch_step)(x, scores, ids, counts)
+
+    ep_disp_nodes = select_ep_dispatch(gm)
+    assert len(ep_disp_nodes) > 0
+    for node in ep_disp_nodes:
+        assert node.meta["custom"][REMAT_REGION] == MOE_EP_DISPATCH
+    output_node = next(n for n in gm.graph.nodes if n.op == "output")
+    routed_out_node, _, row_scale_node = output_node.args[0]
+    assert routed_out_node in ep_disp_nodes
+    assert row_scale_node in ep_disp_nodes

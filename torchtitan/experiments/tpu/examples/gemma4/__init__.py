@@ -21,6 +21,7 @@ from torchtitan.models.common.moe import MoELoadBalanceAuxLoss, RoutedExperts
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.param_init import skip_param_init
 from torchtitan.models.muse_glimmer.model import SoftCappedLinear
+from torchtitan.config import derive
 from torchtitan.models.utils import validate_converter_order
 from torchtitan.protocols.model import ModelConfigConverter
 from torchtitan.protocols.model_spec import ModelSpec
@@ -33,11 +34,19 @@ from .model import (
     Gemma4FeedForward,
     Gemma4MoE,
     Gemma4Model,
+    Gemma4MultimodalModel,
     Gemma4RoPE,
     Gemma4Router,
     Gemma4TransformerBlock,
 )
 from .sharding import set_gemma4_sharding_config
+from .vision import (
+    Gemma4MultimodalEmbedder,
+    Gemma4VisionAttention,
+    Gemma4VisionBlock,
+    Gemma4VisionEncoder,
+    Gemma4VisionPatchEmbedder,
+)
 from .state_dict_adapter import Gemma4StateDictAdapter
 
 __all__ = [
@@ -51,6 +60,11 @@ __all__ = [
     "Gemma4Router",
     "Gemma4StateDictAdapter",
     "Gemma4TransformerBlock",
+    "Gemma4MultimodalEmbedder",
+    "Gemma4MultimodalModel",
+    "Gemma4VisionEncoder",
+    "gemma4_vision_configs",
+    "gemma4_large_vision_configs",
     "parallelize_gemma4",
     "gemma4_configs",
     "model_registry",
@@ -343,6 +357,123 @@ def _testmodel(attn_backend: str = "sdpa") -> Gemma4Model.Config:
     return config
 
 
+_VISION_LINEAR_INIT: dict[str, Callable] = {
+    "weight": partial(nn.init.trunc_normal_, std=0.02)
+}
+_VISION_PATCH_EMBEDDER_INIT: dict[str, Callable] = {
+    "position_embedding_table": partial(nn.init.normal_, mean=0.0, std=0.02)
+}
+
+
+def gemma4_vision_configs(
+    *,
+    text_dim: int,
+    dim: int,
+    n_layers: int,
+    n_heads: int,
+    hidden_dim: int,
+    patch_size: int = 16,
+    pooling_kernel_size: int = 3,
+    position_embedding_size: int = 10 * 1024,
+    norm_eps: float = 1e-6,
+    standardize: bool = True,
+) -> tuple[Gemma4VisionEncoder.Config, Gemma4MultimodalEmbedder.Config]:
+    """Configs of a Gemma 4 vision tower and its projector into ``text_dim``."""
+    if dim % n_heads != 0:
+        raise ValueError(f"dim ({dim}) must be divisible by n_heads ({n_heads})")
+    head_dim = dim // n_heads
+
+    def linear(in_features: int, out_features: int) -> Linear.Config:
+        return Linear.Config(
+            in_features=in_features,
+            out_features=out_features,
+            param_init=_VISION_LINEAR_INIT,
+        )
+
+    norm_cfg = _gemma4_norm(dim, eps=norm_eps)
+    layers = [
+        Gemma4VisionBlock.Config(
+            attention=Gemma4VisionAttention.Config(
+                n_heads=n_heads,
+                head_dim=head_dim,
+                wq=linear(dim, dim),
+                wk=linear(dim, dim),
+                wv=linear(dim, dim),
+                wo=linear(dim, dim),
+                q_norm=_gemma4_norm(head_dim, eps=norm_eps),
+                k_norm=_gemma4_norm(head_dim, eps=norm_eps),
+                v_norm=RMSNorm.Config(
+                    normalized_shape=head_dim,
+                    eps=norm_eps,
+                    elementwise_affine=False,
+                ),
+            ),
+            feed_forward=Gemma4FeedForward.Config(
+                w1=linear(dim, hidden_dim),
+                w2=linear(hidden_dim, dim),
+                w3=linear(dim, hidden_dim),
+            ),
+            attention_norm=norm_cfg,
+            post_attention_layernorm=norm_cfg,
+            ffn_norm=norm_cfg,
+            post_feedforward_layernorm=norm_cfg,
+        )
+        for _ in range(n_layers)
+    ]
+    vision_encoder = Gemma4VisionEncoder.Config(
+        dim=dim,
+        patch_size=patch_size,
+        pooling_kernel_size=pooling_kernel_size,
+        standardize=standardize,
+        patch_embedder=Gemma4VisionPatchEmbedder.Config(
+            input_proj=linear(3 * patch_size**2, dim),
+            position_embedding_size=position_embedding_size,
+            param_init=_VISION_PATCH_EMBEDDER_INIT,
+        ),
+        layers=layers,
+    )
+    embed_vision = Gemma4MultimodalEmbedder.Config(
+        norm=RMSNorm.Config(
+            normalized_shape=dim, eps=norm_eps, elementwise_affine=False
+        ),
+        projection=linear(dim, text_dim),
+    )
+    return vision_encoder, embed_vision
+
+
+def gemma4_large_vision_configs(
+    text_dim: int,
+) -> tuple[Gemma4VisionEncoder.Config, Gemma4MultimodalEmbedder.Config]:
+    """The vision tower shared by the 31B and 26B-A4B checkpoints."""
+    return gemma4_vision_configs(
+        text_dim=text_dim,
+        dim=1152,
+        n_layers=27,
+        n_heads=16,
+        hidden_dim=4304,
+    )
+
+
+def _testmodel_mm(attn_backend: str = "sdpa") -> Gemma4MultimodalModel.Config:
+    """``testmodel`` with a tiny vision tower (4 x 4 pixel patches)."""
+    config = _testmodel(attn_backend=attn_backend)
+    vision_encoder, embed_vision = gemma4_vision_configs(
+        text_dim=config.dim,
+        dim=32,
+        n_layers=2,
+        n_heads=4,
+        hidden_dim=48,
+        patch_size=4,
+        position_embedding_size=64,
+    )
+    return derive(
+        config,
+        Gemma4MultimodalModel.Config,
+        vision_encoder=vision_encoder,
+        embed_vision=embed_vision,
+    )
+
+
 def _testmodel_moe(
     attn_backend: str = "sdpa",
     moe_comm_backend: str = "standard",
@@ -534,6 +665,8 @@ def _build_flavor_config(
 ) -> Gemma4Model.Config:
     if flavor == "testmodel":
         config = _testmodel(attn_backend=attn_backend)
+    elif flavor == "testmodel_mm":
+        config = _testmodel_mm(attn_backend=attn_backend)
     elif flavor == "testmodel_moe":
         config = _testmodel_moe(
             attn_backend=attn_backend, moe_comm_backend=moe_comm_backend

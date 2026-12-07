@@ -1,0 +1,178 @@
+"""DeepSeek-V3.2 indexer and sparse MLA on CPU (``testmodel_v32`` sizes).
+
+Numerical parity with MaxText's own JAX ``Indexer`` and ``MLA`` is checked
+outside the repo, since MaxText needs a JAX-only environment; these tests pin
+the behaviour that parity relies on: the top-k mask, the V3 fallback for short
+sequences, the masked attention math, and the gradient barrier.
+"""
+
+import dataclasses
+
+from absl.testing import absltest
+import torch
+import torch.nn.functional as F
+import torchtitan.experiments.tpu.deepseek_v3 as deepseek_v3_tpu
+from torchtitan.experiments.tpu.deepseek_v3 import config_registry
+from torchtitan.experiments.tpu.deepseek_v3.indexer import (
+    DeepSeekV32Attention,
+    allowed_keys,
+    index_scores,
+    masked_attention,
+)
+from torchtitan.experiments.tpu.distributed.cp_attention import (
+    validate_tpu_context_parallel,
+)
+from torchtitan.models.deepseek_v3.model import Attention
+
+
+def _build(config):
+  module = config.build()
+  module.init_states(buffer_device=torch.device("cpu"))
+  return module
+
+
+class DeepSeekV32IndexerTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    torch.manual_seed(0)
+    model_config = deepseek_v3_tpu.deepseekv3_configs["testmodel_v32"]
+    self.attention_config = model_config.layers[0].attention
+    self.attention = _build(self.attention_config)
+    self.topk = self.attention.indexer.topk
+
+  def _v3_twin(self) -> Attention:
+    """V3 MLA with this layer's weights, without the indexer."""
+    v3_fields = {
+        f.name: getattr(self.attention_config, f.name)
+        for f in dataclasses.fields(Attention.Config)
+        if f.init
+    }
+    v3 = _build(Attention.Config(**v3_fields))
+    v3.load_state_dict(
+        {k: v for k, v in self.attention.state_dict().items() if "indexer" not in k}
+    )
+    return v3
+
+  def test_topk_mask_keeps_best_allowed_keys(self):
+    seq_len = 3 * self.topk
+    score = torch.randn(1, seq_len, seq_len)
+    allowed = allowed_keys(seq_len, None, score.device)
+    mask = self.attention.indexer.topk_mask(score, allowed)
+
+    self.assertFalse((mask & ~allowed).any(), "a query kept a future key")
+    kept = mask.sum(-1)[0]
+    expected = torch.clamp(torch.arange(1, seq_len + 1), max=self.topk)
+    torch.testing.assert_close(kept, expected)
+    # Every kept key scores at least as high as every dropped allowed key.
+    for t in range(seq_len):
+      row, keep, ok = score[0, t], mask[0, t], allowed[0, t]
+      dropped = ok & ~keep
+      if dropped.any():
+        self.assertGreaterEqual(row[keep].min().item(), row[dropped].max().item())
+
+  def test_topk_mask_breaks_ties_by_key_order(self):
+    # Many equal scores: exactly topk keys, the earliest of the tied ones.
+    seq_len = 3 * self.topk
+    score = torch.zeros(1, seq_len, seq_len)
+    score[..., ::2] = 1.0
+    allowed = allowed_keys(seq_len, None, score.device)
+    mask = self.attention.indexer.topk_mask(score, allowed)
+    last = mask[0, -1]
+    self.assertEqual(last.sum().item(), self.topk)
+    n_high = (seq_len + 1) // 2  # keys 0, 2, 4, ... score 1
+    expected = torch.zeros(seq_len, dtype=torch.bool)
+    if n_high >= self.topk:
+      expected[torch.arange(0, seq_len, 2)[: self.topk]] = True
+    else:
+      expected[::2] = True
+      expected[torch.arange(1, seq_len, 2)[: self.topk - n_high]] = True
+    torch.testing.assert_close(last, expected)
+
+  def test_topk_mask_stays_in_document(self):
+    seq_len = 3 * self.topk
+    segment_ids = torch.zeros(1, seq_len, dtype=torch.int32)
+    segment_ids[:, seq_len // 2 :] = 1
+    allowed = allowed_keys(seq_len, segment_ids, torch.device("cpu"))
+    mask = self.attention.indexer.topk_mask(torch.randn(1, seq_len, seq_len), allowed)
+    cross_document = segment_ids[:, :, None] != segment_ids[:, None, :]
+    self.assertFalse((mask & cross_document).any())
+
+  def test_masked_attention_matches_causal_sdpa(self):
+    batch, seq_len, heads, head_dim = 2, 24, 4, 16
+    q, k, v = (torch.randn(batch, seq_len, heads, head_dim) for _ in range(3))
+    scale = 0.3
+    causal = allowed_keys(seq_len, None, q.device).expand(batch, -1, -1)
+    got = masked_attention(q, k, v, causal, scale)
+    want = F.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+        is_causal=True, scale=scale,
+    ).transpose(1, 2)
+    # f32 on CPU, same math: only the summation order differs.
+    torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
+
+  def test_index_scores_match_per_head_sum(self):
+    batch, seq_len, heads, head_dim = 2, 6, 3, 8
+    q = torch.randn(batch, seq_len, heads, head_dim)
+    k = torch.randn(batch, seq_len, head_dim)
+    weights = torch.randn(batch, seq_len, heads)
+    want = torch.zeros(batch, seq_len, seq_len)
+    for h in range(heads):
+      want += weights[:, :, h, None] * (q[:, :, h] @ k.transpose(1, 2)).relu()
+    torch.testing.assert_close(index_scores(q, k, weights), want)
+
+  def test_refuses_context_parallel(self):
+    config = config_registry.deepseek_v3_671b_proxy_scan()
+    deepseek_v3_tpu.with_indexer(config.model_spec.model)
+    config.parallelism.context_parallel_degree = 2
+    with self.assertRaisesRegex(
+        NotImplementedError, "DeepSeekV32Attention.*context_parallel_degree=1"
+    ):
+      validate_tpu_context_parallel(config.model_spec.model, config.parallelism)
+
+  def test_short_sequence_runs_as_v3(self):
+    # At seq_len <= topk every query keeps all its keys: V3's attention.
+    v3 = self._v3_twin()
+    x = torch.randn(self.topk, self.attention.dim)
+    torch.testing.assert_close(self.attention(x, None), v3(x, None))
+
+  def test_long_sequence_uses_the_mask(self):
+    # Same weights, a sequence past topk: the output differs from full causal
+    # attention for queries that drop keys, and matches it for those that keep all.
+    seq_len = 3 * self.topk
+    x = torch.randn(seq_len, self.attention.dim)
+    v3 = self._v3_twin()
+    sparse, dense = self.attention(x, None), v3(x, None)
+    torch.testing.assert_close(sparse[: self.topk], dense[: self.topk])
+    self.assertFalse(torch.allclose(sparse[self.topk :], dense[self.topk :]))
+
+  def test_lm_loss_gives_the_indexer_zero_gradients(self):
+    # Short (V3 path) and long (sparse path) sequences.
+    for seq_len in (self.topk, 3 * self.topk):
+      self.attention.zero_grad(set_to_none=True)
+      x = torch.randn(seq_len, self.attention.dim, requires_grad=True)
+      self.attention(x, None).square().mean().backward()
+      for name, param in self.attention.named_parameters():
+        if name.startswith("indexer."):
+          # Zero, as MaxText: trainable, so AdamW weight decay still applies.
+          torch.testing.assert_close(param.grad, torch.zeros_like(param))
+        else:
+          self.assertIsNotNone(param.grad, name)
+
+  def test_requires_query_latent(self):
+    v3_config = deepseek_v3_tpu.deepseekv3_configs["testmodel_moe"].layers[0].attention
+    with self.assertRaisesRegex(ValueError, "q_lora_rank"):
+      deepseek_v3_tpu.indexer_attention(v3_config).build()
+
+  def test_model_builds_v32_attention_in_every_layer(self):
+    model_config = deepseek_v3_tpu.deepseekv3_configs["testmodel_v32"]
+    self.assertTrue(
+        all(
+            isinstance(layer.attention, DeepSeekV32Attention.Config)
+            for layer in model_config.layers
+        )
+    )
+
+
+if __name__ == "__main__":
+  absltest.main()

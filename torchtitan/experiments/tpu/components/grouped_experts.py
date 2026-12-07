@@ -176,9 +176,9 @@ class TpuGroupedExperts(GroupedExperts):
         # rank. The scan body fills the ``fp8_*_q``/``_scale`` buffers; the
         # unrolled path, where they stay empty, quantizes as before.
         fp8_gather_quantized_weights: bool = False
-        # Pallas v2 GMM/TGMM (packed-group dynamic M tiling, fused act_silu +
-        # dact_swiglu + d_row_scale). Pair with use_fused_w13=True for a single
-        # 2 GiB w13 FSDP all-gather/reduce-scatter per layer.
+        # Pallas v2 GMM/TGMM via upstream tokamax (packed-group dynamic M
+        # tiling, fused act_silu forward). Pair with use_fused_w13=True for a
+        # single w13 FSDP all-gather/reduce-scatter per layer.
         use_gmm_v2: bool = False
         use_fused_w13: bool = False
 
@@ -569,9 +569,7 @@ class TpuGroupedExperts(GroupedExperts):
         num_tokens_per_expert_E: torch.Tensor,
         row_scale_R: torch.Tensor | None = None,
         *,
-        pre_unsharded_weights: (
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
-        ) = None,
+        pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
     ) -> torch.Tensor:
         """Run the experts on expert-sorted rows.
 

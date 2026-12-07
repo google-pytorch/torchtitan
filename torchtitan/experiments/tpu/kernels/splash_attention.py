@@ -744,8 +744,6 @@ class SplashKnobs:
   block_kv_dkv_override: Optional[int] = None
   block_kv_dkv_compute_override: Optional[int] = None
   max_doc_len: Optional[int] = None
-  fused_bwd_max_gib: float = 18.0
-  long_ctx_opt: bool = True
   # Tokamax path only.
   tokamax_num_stacked_q_heads: Optional[int] = None
   use_batch_loop_fwd: bool = False
@@ -931,9 +929,8 @@ class SplashAttention(nn.Module):
           knobs.block_kv_dkv_compute_override, tk_comp, tk_bkv_dkv
       )
       # Seed the backward settings and layouts from the caller's splash kwargs
-      # (the recipe's sa_* values) so they are not silently overridden. The
-      # knobs.fused_bwd_max_gib long-context guard below applies to the JAX
-      # splash path only, not to this branch. Tokamax SplashAttention only
+      # (the recipe's sa_* values) so they are not silently overridden.
+      # Tokamax SplashAttention only
       # implements the fused backward (its config rejects
       # use_fused_bwd_kernel=False), so this branch always uses it and ignores
       # the unfused-only block_q_dq / block_kv_dq.
@@ -1023,30 +1020,6 @@ class SplashAttention(nn.Module):
           max_compute_block, override_bkv_dkv
       )
 
-    # Long-context guard (JAX splash path only): the fused backward keeps a
-    # partial-dQ buffer of about (seq_len / block_kv_dkv) * heads * seq_len *
-    # head_dim bf16 values. When that would exceed knobs.fused_bwd_max_gib,
-    # default to the unfused dQ kernel. It only takes effect when the caller
-    # did not supply use_fused_bwd_kernel (setdefault): SplashAttention built
-    # without an sa_config, as verl-hardware-plugin installs it, where a 64K
-    # row with the default blocks would otherwise allocate ~17 GiB. Trainer
-    # recipes always forward sa_use_fused_bwd_kernel (extract_splash_kwargs),
-    # and the Tokamax branch above returns earlier, so it is a no-op there.
-    # The estimate assumes q_len == kv_len, so it underestimates under
-    # all-gather CP, where kv_len is cp times q_len.
-    b_kv_dkv = min(int(extra_sa_kwargs.get("block_kv_dkv", 512)), seq_len)
-    b_sz, n_h, _, h_dim = q_trans.shape
-    eff_b = b_sz if extra_sa_kwargs.get("use_vmap_bwd", False) else 1
-    partial_dq_gib = (
-        eff_b * (seq_len // max(b_kv_dkv, 1)) * n_h * seq_len * h_dim * 2
-    ) / float(1024**3)
-    if partial_dq_gib > knobs.fused_bwd_max_gib and knobs.long_ctx_opt:
-      dq_block = block or extra_sa_kwargs.get("block_q", 512)
-      extra_sa_kwargs.setdefault("use_fused_bwd_kernel", False)
-      if extra_sa_kwargs.get("block_q_dq") is None:
-        extra_sa_kwargs["block_q_dq"] = dq_block
-      if extra_sa_kwargs.get("block_kv_dq") is None:
-        extra_sa_kwargs["block_kv_dq"] = dq_block
     if cp_rank is not None:
       extra_sa_kwargs["cp_rank"] = cp_rank
 

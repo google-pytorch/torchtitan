@@ -18,7 +18,9 @@ Supported shapes:
 
 * dtype: bfloat16 (any float in interpret mode); cos/sin f32.
 * Dn == Dv == 128.
-* Dr: a multiple of 8, at most 128 (``[nope | pe]`` packs into 256 lanes).
+* Dr: a multiple of 8, at most 128 (``[nope | pe]`` packs into 256 lanes),
+  such that ``heads_per_step * (128 + Dr)`` is a multiple of 128 for some
+  ``heads_per_step`` (see H below; in practice Dr 32, 64, 96 or 128).
 * H: divisible by ``heads_per_step``, with ``heads_per_step * (128 + Dr)`` a
   multiple of 128.
 * S: a multiple of ``block_q`` and ``block_kv``; both multiples of 128.
@@ -476,8 +478,7 @@ def _rope_packed(q, cos, sin, dr, *, sign, interpret):
   b, s, width = q.shape
   dn = NUM_LANES
   h = width // (dn + dr)
-  hp = next(n for n in (4, 2, 1)
-            if h % n == 0 and (n * (dn + dr)) % NUM_LANES == 0)
+  hp = _heads_per_step(h, dr, 4)
   rows = next(r for r in (512, 256, 128) if s % r == 0)
   return pl.pallas_call(
       functools.partial(_rope_kernel, heads=hp, dn=dn, dr=dr, sign=sign),
@@ -526,8 +527,14 @@ def _fit_block(s, block):
 
 
 def _heads_per_step(heads, dr, most):
-  return next(n for n in (4, 2, 1) if n <= most and heads % n == 0
-              and (n * (NUM_LANES + dr)) % NUM_LANES == 0)
+  """The largest of 4, 2, 1 (at most ``most``) that divides H and packs q."""
+  for n in (4, 2, 1):
+    if n <= most and heads % n == 0 and (n * (NUM_LANES + dr)) % NUM_LANES == 0:
+      return n
+  raise ValueError(
+      f"no heads_per_step <= {most} in (4, 2, 1) divides H={heads} with "
+      f"heads_per_step * {NUM_LANES + dr} a multiple of {NUM_LANES}; "
+      "Dr = 32 or 96 needs H % 4 == 0, Dr = 64 needs H % 2 == 0")
 
 
 def forward_tiles(s, heads, dr):

@@ -159,6 +159,8 @@ class MlaSplashTest(parameterized.TestCase):
       mla_splash.mla_splash_fwd(q, kv, k_pe, cos, sin, seg, scale=1.0,
                                 block_q=96, block_kv=128, heads_per_step=2,
                                 interpret=True)
+    with self.assertRaisesRegex(ValueError, "no heads_per_step"):
+      mla_splash.forward_tiles(4096, 128, 16)
     with self.assertRaisesRegex(ValueError, "must divide by"):
       mla_splash.mla_splash_fwd(q, kv, k_pe, cos, sin, seg, scale=1.0,
                                 block_q=384, block_kv=128, heads_per_step=2,

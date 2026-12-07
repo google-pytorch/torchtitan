@@ -400,7 +400,6 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
       "qwen38_2_4t_a95b_proxy",
       "qwen38_2_4t_a95b_proxy_tpu7x",
       "qwen38_2_4t_a95b_proxy_tpu7x_8l",
-      "qwen38_2_4t_a95b",
   )
   def test_recipe_parses(self, config_name: str):
     cfg = ConfigManager().parse_args([
@@ -450,6 +449,7 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     for dispatcher_config in dispatchers:
       self.assertLessEqual(2, dispatcher_config.top_k)
       self.assertEqual(dispatcher_config.ep_transport, "ragged_all_to_all")
+      self.assertIsNone(dispatcher_config.ep_capacity_factor)
       dispatcher = dispatcher_config.build()
       # pylint: disable-next=protected-access
       resolved = dispatcher._resolve_ep_transport(2, x_TD)
@@ -471,6 +471,14 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
           moe.num_experts // cfg.parallelism.expert_parallel_degree, 8
       )
       self.assertEqual(moe.router.gate.out_features, moe.num_experts)
+    dispatchers = list(
+        cfg.model_spec.model.traverse(TpuAllToAllTokenDispatcher.Config)
+    )
+    self.assertNotEmpty(dispatchers)
+    for _, dispatcher, _, _ in dispatchers:
+      self.assertEqual(dispatcher.ep_capacity_factor, 2.0)
+    if config_name == "qwen38_2_4t_a95b_proxy":
+      self.assertNotIn("xla_tpu_scoped_vmem_limit_kib", cfg.libtpu_init_flags)
 
   # Representative TPU7x 4x4x4 proxy launch argument sets.
   @parameterized.named_parameters(
@@ -527,9 +535,11 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     )
     self.assertIn("xla_tpu_scoped_vmem_limit_kib", cfg.libtpu_init_flags)
     # The XLA grouped matmul overflows TPU7x VMEM at these shapes.
-    for _, experts, _, _ in cfg.model_spec.model.traverse(
-        TpuGroupedExperts.Config
-    ):
+    expert_configs = list(
+        cfg.model_spec.model.traverse(TpuGroupedExperts.Config)
+    )
+    self.assertNotEmpty(expert_configs)
+    for _, experts, _, _ in expert_configs:
       self.assertTrue(experts.use_pallas_grouped_mm)
       self.assertEqual(experts.pallas_grouped_mm_tile_k, 2048)
 

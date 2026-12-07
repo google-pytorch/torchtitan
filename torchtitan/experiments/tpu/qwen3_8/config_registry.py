@@ -4,8 +4,8 @@ Recipe helpers come from the Qwen3.5 TPU registry: Qwen3.8 is the same
 architecture (see the package docstring).
 
 Generation portability: the debug recipes and `qwen38_2_4t_a95b_proxy` set no
-libtpu flags and run on TPU v6e and TPU7x alike. The `*_tpu7x` proxies and
-``qwen38_2_4t_a95b``, which target TPU7x, add TPU7x flags (``_TPU7X_FLAGS``).
+libtpu flags and run on TPU v6e and TPU7x alike. The `*_tpu7x` proxies, which
+target TPU7x, add TPU7x flags (``_TPU7X_FLAGS``).
 """
 
 from torchtitan.components.optimizer.optimizer import default_adamw
@@ -165,10 +165,15 @@ def _use_tpu7x_expert_tiles(cfg: TPUTrainerConfig) -> None:
   K x N weight panels) need 108-120 MB. These tiles fit, ran on a TPU7x 4x4x4
   slice, and on TPU v6e match `torch._grouped_mm` at the per-rank shapes
   (8 experts, empty leading experts included) to a relative error of about
-  1e-4 in the output and every gradient. The paired variant needs EP=1, so
-  this is the plain one.
+  1e-4 in the output and every gradient. These proxies stay on the plain
+  (unpaired) variant so the explicit 512x2048x1024 tiles stay within TPU7x's
+  scoped VMEM limit.
   """
-  for _, experts, _, _ in cfg.model_spec.model.traverse(TpuGroupedExperts.Config):
+  assert cfg.model_spec is not None
+  expert_configs = list(cfg.model_spec.model.traverse(TpuGroupedExperts.Config))
+  if not expert_configs:
+    raise ValueError("Expected TpuGroupedExperts (_TPU_MOE_CONVERTERS)")
+  for _, experts, _, _ in expert_configs:
     experts.use_pallas_grouped_mm = True
     experts.pallas_grouped_mm_tile_m = 512
     experts.pallas_grouped_mm_tile_k = 2048
@@ -218,40 +223,4 @@ def qwen38_2_4t_a95b_proxy_tpu7x_8l() -> TPUTrainerConfig:
       cfg.libtpu_init_flags, _TPU7X_FLAGS
   )
   _use_tpu7x_expert_tiles(cfg)
-  return cfg
-
-
-def qwen38_2_4t_a95b() -> TPUTrainerConfig:
-  """Qwen3.8-2.4T-A95B (92 hybrid layers, 512 experts) on TPU7x.
-
-  Starting point for the full model, not yet run: EP=64, FSDP over the rest,
-  TP=1, 4K context, FP32 parameters, gradients and AdamW state with bf16
-  compute, full activation checkpointing, the expert-bias balancer, and the
-  `qwen35_moe_35b` kernels (Pallas paired grouped matmuls, Splash with
-  1024 blocks for head_dim 256, Pallas fused linear cross-entropy). At 92
-  layers the regular trainer's single step graph is not expected to compile
-  in reasonable time; the graph-split or scan variant comes with Phase 4.
-  """
-  cfg = qwen35_recipes.qwen35_moe_35b()
-  seq_len = 4096
-  cfg.hf_assets_path = "./assets/hf/Qwen3.8-2.4T-A95B"
-  cfg.model_spec = model_registry(
-      "2.4T-A95B", seq_len=seq_len, converters=_TPU_MOE_CONVERTERS
-  )
-  # pylint: disable-next=protected-access
-  qwen35_recipes._use_tpu_moe_kernels(cfg, tile_m=512)
-  cfg.training.max_context_length = seq_len
-  cfg.training.num_tokens_per_microbatch_per_dp_rank = 4 * seq_len
-  cfg.parallelism = ParallelismConfig(
-      data_parallel_shard_degree=-1,
-      expert_parallel_degree=64,
-      fsdp_reshard_after_forward="always",
-      use_simple_fsdp=True,
-  )
-  # The compiled gradient norm handles one gradient list; EP splits dense and
-  # expert gradients across meshes (`TPUTrainerConfig.__post_init__`).
-  cfg.compile.compile_grad_norm = False
-  cfg.libtpu_init_flags = tpu_flags.merge_flags(
-      cfg.libtpu_init_flags, _TPU7X_FLAGS
-  )
   return cfg

@@ -19,15 +19,18 @@ __all__ = [
 
 
 def check_scan_parallelism(parallelism: ParallelismConfig) -> None:
-    """Scan is 1-D data parallel only.
+    """Reject parallelism combinations the scan body's gather cannot handle.
 
-    The in-body gather assumes each stacked weight has exactly one shard axis.
-    TP and CP add a second one, and PP splits up the very layer range the scan
-    is looping over.
+    The in-body gather assumes each stacked weight is sharded on at most one
+    data-parallel axis (plus ``ep`` for routed experts, which stays local).
+    TP and CP add another shard axis, PP splits up the very layer range the
+    scan is looping over, and HSDP with EP produces a 3-D
+    ``(dp_replicate, efsdp, ep)`` expert mesh that ``plan_stacked_gathers``
+    does not yet support.
 
     This reads the config rather than the resolved ``ParallelDims`` because the
     config is where scan is decided, and that happens before anything is built.
-    Only ``data_parallel_shard_degree`` is allowed to be negative, so the three
+    Only ``data_parallel_shard_degree`` is allowed to be negative, so the
     degrees checked here are already exact numbers.
     """
     conflicts = [
@@ -41,9 +44,21 @@ def check_scan_parallelism(parallelism: ParallelismConfig) -> None:
     ]
     if conflicts:
         raise ValueError(
-            "--compile.use-scan-layers supports 1-D data parallelism only, "
+            "--compile.use-scan-layers does not support TP/CP/PP, "
             f"but this run sets {', '.join(conflicts)}. Drop the flag, or set "
             "those degrees to 1."
+        )
+    if (
+        parallelism.expert_parallel_degree > 1
+        and parallelism.data_parallel_replicate_degree > 1
+    ):
+        raise ValueError(
+            "--compile.use-scan-layers does not support HSDP with expert "
+            "parallelism (3-D (dp_replicate, efsdp, ep) expert mesh), but this "
+            "run sets "
+            f"--parallelism.data-parallel-replicate-degree={parallelism.data_parallel_replicate_degree} "
+            f"and --parallelism.expert-parallel-degree={parallelism.expert_parallel_degree}. "
+            "Drop --compile.use-scan-layers, or set one of those degrees to 1."
         )
 
 

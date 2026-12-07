@@ -443,6 +443,44 @@ class TpuGraphTrainerDistributedTest(
     for (step, scan), (_, loop) in zip(losses["scan"], losses["loop"]):
       self.assertAlmostEqual(scan, loop, delta=abs(loop) * 1e-5, msg=f"step {step}")
 
+  def test_scan_matches_the_layer_loop_with_expert_parallelism(self):
+    """Scan with EP=4 (expert FSDP over 2 ranks) trains as the layer loop does.
+
+    Covers the expert stacks on the (efsdp, ep) meshes, the in-body expert
+    gather and the ragged all-to-all inside the scan body.
+    """
+    tempdir = self.create_tempdir().full_path
+    losses = {}
+    for arm, extra in (("loop", []), ("scan", ["--compile.use_scan_layers"])):
+      path = os.path.join(tempdir, f"{arm}.json")
+      self._test_train_distributed(
+          config_args=_train_args(
+              "torchtitan.experiments.tpu.qwen3",
+              "graph_trainer_qwen3_moe_testmodel",
+          )
+          + [
+              "--parallelism.use_simple_fsdp",
+              "--parallelism.expert_parallel_degree=4",
+          ]
+          + extra,
+          data_parallel_shard_degree=-1,
+          tensor_parallel_degree=1,
+          start_trainer=_RecordLosses(path),  # pyrefly: ignore[bad-argument-type]
+          enable_compile=True,
+      )
+      with open(path) as f:
+        losses[arm] = json.load(f)
+
+    self.assertNotEmpty(losses["loop"])
+    (_, scan_1), (_, loop_1) = losses["scan"][0], losses["loop"][0]
+    self.assertAlmostEqual(scan_1, loop_1, delta=abs(loop_1) * 1e-6)
+    # After the first optimizer step the scan's full rematerialization and
+    # the MoE's accumulation order drift the last bits (measured: within
+    # 3e-5 relative over 10 steps); a wrong expert shard or a severed carry
+    # moves the loss by percent.
+    for (step, scan), (_, loop) in zip(losses["scan"], losses["loop"]):
+      self.assertAlmostEqual(scan, loop, delta=abs(loop) * 1e-4, msg=f"step {step}")
+
   def test_gemma4_graph_trainer_matches_the_layer_compile(self):
     """The graph trainer must train Gemma 4 to the losses of the eager lane.
 

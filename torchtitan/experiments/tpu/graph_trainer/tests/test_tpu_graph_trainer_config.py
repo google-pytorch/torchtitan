@@ -30,6 +30,9 @@ from torchtitan.experiments.tpu.graph_trainer.config import (
     TpuGraphTrainerCompileConfig,
     apply_tpu_graph_trainer_model_transforms,
 )
+from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+    EXPERT_STACK_ATTR,
+)
 from torchtitan.experiments.tpu.graph_trainer.graph_split import GraphSplitter
 from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     construct_tpu_pass_pipeline,
@@ -280,19 +283,32 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     """
     config = qwen3_moe_30b()
     config.compile.use_scan_layers = True
-    # The recipe runs expert parallel, which is refused on its own; turn it off
-    # so this reaches the MoE check.
     config.parallelism.expert_parallel_degree = 1
 
     with torch.device("meta"):
       self._qwen3_graph_config(config).model_spec.model.build()
 
-  def test_scanning_refuses_expert_parallelism(self) -> None:
-    config = qwen3_8b()
+  def test_scanning_allows_expert_parallelism(self) -> None:
+    config = qwen3_moe_30b()
     config.compile.use_scan_layers = True
     config.parallelism.expert_parallel_degree = 2
 
-    with self.assertRaisesRegex(ValueError, "expert-parallel-degree"):
+    with torch.device("meta"):
+      model = self._qwen3_graph_config(config).model_spec.model.build()
+
+    self.assertTrue(runs_layer_loop(model))
+    self.assertTrue(hasattr(model, EXPERT_STACK_ATTR))
+
+  def test_scanning_refuses_hsdp_with_expert_parallelism(self) -> None:
+    config = qwen3_moe_30b()
+    config.compile.use_scan_layers = True
+    config.parallelism.data_parallel_replicate_degree = 2
+    config.parallelism.expert_parallel_degree = 2
+
+    with self.assertRaisesRegex(
+        ValueError,
+        "data-parallel-replicate-degree.*expert-parallel-degree",
+    ):
       self._qwen3_graph_config(config)
 
   def test_regular_recipe_has_no_graph_compile_controls(self) -> None:

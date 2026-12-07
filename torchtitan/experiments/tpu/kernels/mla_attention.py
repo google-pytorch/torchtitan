@@ -8,7 +8,9 @@ tensors DeepSeek MLA produces before any split, rope, concat or transpose:
 * ``k_pe [B, S, Dr]``: roped (shared by every head, so roping it is cheap).
 * ``cos, sin [B, S, Dr]`` f32: per-token pair tables, see ``rope_pair_tables``.
 
-and returns ``o [B, S, H * 128]``, which feeds ``wo`` directly. The backward
+and returns ``o [B, S, H * 128]``, which feeds ``wo`` directly. An optional
+``mask_bits`` (``pack_mask_bits`` of a ``[B, S, S]`` keep-mask, such as
+DeepSeek-V3.2's top-k keys) restricts attention further. The backward
 returns dq in q's layout (through the rope), dkv in kv's layout and dk_pe for
 the roped k_pe. Tiles, and fused vs split backward, follow the shape
 (``mla_splash.forward_tiles`` / ``backward_tiles``).
@@ -27,23 +29,29 @@ from torchtitan.experiments.tpu.kernels import mla_splash
 
 
 def _jax_mla_fwd(q: jax.Array, kv: jax.Array, k_pe: jax.Array, cos: jax.Array,
-                 sin: jax.Array, segment_ids: jax.Array, scale: float,
+                 sin: jax.Array, segment_ids: jax.Array,
+                 mask_bits: jax.Array | None, scale: float,
                  block_q: int, block_kv: int,
                  heads_per_step: int) -> tuple[jax.Array, jax.Array]:
   return mla_splash.mla_splash_fwd(
-      q, kv, k_pe, cos, sin, segment_ids, scale=scale, block_q=block_q,
-      block_kv=block_kv, heads_per_step=heads_per_step)
+      q, kv, k_pe, cos, sin, segment_ids, scale=scale, mask_bits=mask_bits,
+      block_q=block_q, block_kv=block_kv, heads_per_step=heads_per_step)
 
 
 def _jax_mla_bwd(q: jax.Array, kv: jax.Array, k_pe: jax.Array, cos: jax.Array,
-                 sin: jax.Array, segment_ids: jax.Array, o: jax.Array,
-                 lse: jax.Array, do: jax.Array, scale: float, block_q: int,
-                 block_kv: int, heads_per_step: int,
+                 sin: jax.Array, segment_ids: jax.Array,
+                 mask_bits: jax.Array | None, o: jax.Array, lse: jax.Array,
+                 do: jax.Array, scale: float, block_q: int, block_kv: int,
+                 heads_per_step: int,
                  split: bool) -> tuple[jax.Array, jax.Array, jax.Array]:
   return mla_splash.mla_splash_bwd(
       q, kv, k_pe, cos, sin, segment_ids, o, lse, do, scale=scale,
-      block_q=block_q, block_kv=block_kv, heads_per_step=heads_per_step,
-      split=split)
+      mask_bits=mask_bits, block_q=block_q, block_kv=block_kv,
+      heads_per_step=heads_per_step, split=split)
+
+
+def _jax_pack_mask_bits(mask: jax.Array) -> jax.Array:
+  return mla_splash.pack_mask_bits(mask)
 
 
 mla_attn_op: torch._library.custom_ops.CustomOpDef = pallas.jax_op(
@@ -52,26 +60,29 @@ mla_attn_op: torch._library.custom_ops.CustomOpDef = pallas.jax_op(
 mla_attn_op_backward: torch._library.custom_ops.CustomOpDef = pallas.jax_op(
     "pallas::mla_splash_attn_bwd", _jax_mla_bwd
 )
+pack_mask_bits_op: torch._library.custom_ops.CustomOpDef = pallas.jax_op(
+    "pallas::mla_splash_pack_mask_bits", _jax_pack_mask_bits
+)
 
 def _setup_context(ctx, inputs, output, **kwargs):
   del kwargs
-  q, kv, k_pe, cos, sin, segment_ids, scale = inputs[:7]
+  q, kv, k_pe, cos, sin, segment_ids, mask_bits, scale = inputs[:8]
   o, lse = output
-  ctx.save_for_backward(q, kv, k_pe, cos, sin, segment_ids, o, lse)
+  ctx.save_for_backward(q, kv, k_pe, cos, sin, segment_ids, mask_bits, o, lse)
   ctx.scale = scale
 
 
 def _backward(ctx, grad_o, grad_lse):
   del grad_lse
-  q, kv, k_pe, cos, sin, segment_ids, o, lse = ctx.saved_tensors
+  q, kv, k_pe, cos, sin, segment_ids, mask_bits, o, lse = ctx.saved_tensors
   tiles = mla_splash.backward_tiles(
       q.shape[1], o.shape[-1] // 128, k_pe.shape[-1], q.dtype.itemsize)
   # Pallas ops have no spmd_types rule (as kernels/rms_norm_gated.py).
   with spmd.no_typecheck():
     dq, dkv, dk_pe = mla_attn_op_backward(
-        q, kv, k_pe, cos, sin, segment_ids, o, lse, grad_o.contiguous(),
-        ctx.scale, *tiles)
-  return (dq, dkv, dk_pe) + (None,) * 7
+        q, kv, k_pe, cos, sin, segment_ids, mask_bits, o, lse,
+        grad_o.contiguous(), ctx.scale, *tiles)
+  return (dq, dkv, dk_pe) + (None,) * 8
 
 
 mla_attn_op.register_autograd(_backward, setup_context=_setup_context)
@@ -91,6 +102,16 @@ def rope_pair_tables(
   return cos.view(batch, seq, -1), sin.view(batch, seq, -1)
 
 
+def pack_mask_bits(mask: torch.Tensor) -> torch.Tensor:
+  """``mask_bits`` for ``mla_attention`` from a ``[B, S, S]`` bool keep-mask.
+
+  Every query must keep at least one causal, same-document key; this is not
+  checked, and a query that keeps none gets a meaningless output. Layout:
+  ``mla_splash.pack_mask_bits``.
+  """
+  return pack_mask_bits_op(mask)
+
+
 def mla_attention(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -100,6 +121,7 @@ def mla_attention(
     segment_ids: torch.Tensor,
     *,
     scale: float,
+    mask_bits: torch.Tensor | None = None,
 ) -> torch.Tensor:
   """MLA attention on unsplit projections; see the module docstring."""
   tiles = mla_splash.forward_tiles(
@@ -107,8 +129,8 @@ def mla_attention(
   inputs = (t.contiguous() for t in (q, kv, k_pe, cos, sin, segment_ids))
   # The region lets a scan body's memory policy keep the output and LSE.
   with annotate_region(ATTENTION_INNER_ATTENTION):
-    o, _ = mla_attn_op(*inputs, scale, *tiles)
+    o, _ = mla_attn_op(*inputs, mask_bits, scale, *tiles)
   return o
 
 
-__all__ = ["mla_attention", "rope_pair_tables"]
+__all__ = ["mla_attention", "pack_mask_bits", "rope_pair_tables"]

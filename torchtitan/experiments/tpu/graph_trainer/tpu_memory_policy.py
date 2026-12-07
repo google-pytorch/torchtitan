@@ -245,7 +245,7 @@ def select_splash_attention(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
         if not _is_splash_output(node.meta.get("val")):
             raise ValueError(
                 f"Splash forward {node.name} ({node.target}) does not return a "
-                "(4-D BF16 output, 3-D FP32 LSE) pair; update "
+                "Splash (BF16 output, FP32 LSE) pair (see _is_splash_output); update "
                 "select_splash_attention for this kernel."
             )
         nodes.append(node)

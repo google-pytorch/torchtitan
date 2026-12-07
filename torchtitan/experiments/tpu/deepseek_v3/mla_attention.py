@@ -14,7 +14,9 @@ at 32K tokens per rank). Here ``wq_b``'s and ``wkv_b``'s outputs go to the
 kernel as they are; q_pe is roped inside the kernel and only the tiny shared
 k_pe is roped outside.
 
-Legend: T tokens (B * S), B batch, S sequence, H heads, D model dim.
+Legend: T tokens (B * S), B batch, S sequence, H heads, D model dim,
+Dr rope head dim, Q = H * (128 + Dr) (q), L = kv_lora_rank + Dr (wkv_a out),
+C kv_lora_rank, R = Dr, K = H * 256 (per head [k_nope | v]), V = H * 128 (o).
 """
 
 from __future__ import annotations

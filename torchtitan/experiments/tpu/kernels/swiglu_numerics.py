@@ -105,38 +105,10 @@ def swiglu_scaled_bwd(dh, gate, up, w_col, *, per_op_rounding: bool):
   return dgate, dup, d_row_scale, hidden
 
 
-def swiglu_scaled_reference(
-    gate, up, row_scale, *, per_op_rounding: bool = True
-) -> jax.Array:
-  """``swiglu_scaled`` on bf16 ``[rows, F]`` ``gate``/``up``, ``[rows]`` weights."""
-  return swiglu_scaled(
-      gate.astype(jnp.float32),
-      up.astype(jnp.float32),
-      row_scale.astype(jnp.float32)[:, None],
-      per_op_rounding=per_op_rounding,
-  )
-
-
-def swiglu_scaled_bwd_reference(
-    dh, gate, up, row_scale, *, per_op_rounding: bool = True
-):
-  """``(dgate, dup, d_row_scale [rows], hidden)`` of ``swiglu_scaled_reference``."""
-  dgate, dup, d_row_scale, hidden = swiglu_scaled_bwd(
-      dh.astype(jnp.float32),
-      gate.astype(jnp.float32),
-      up.astype(jnp.float32),
-      row_scale.astype(jnp.float32)[:, None],
-      per_op_rounding=per_op_rounding,
-  )
-  return dgate, dup, d_row_scale[:, 0], hidden
-
-
 __all__ = [
     "lane_partial_sums",
     "round_bf16",
     "row_sums",
     "swiglu_scaled",
     "swiglu_scaled_bwd",
-    "swiglu_scaled_bwd_reference",
-    "swiglu_scaled_reference",
 ]

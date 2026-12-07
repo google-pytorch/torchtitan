@@ -245,15 +245,51 @@ def _is_large_weight_all_gather(
     )
 
 
-def _apply_to_scan_body(sub_gm: torch.fx.GraphModule, sub_name: str = "") -> int:
+def _is_gdn_backward_op(target: object) -> bool:
+    """Whether ``target`` is a Tokamax/fused GDN backward op."""
+    return is_gated_delta_op(target) and "_bwd" in target.name()
+
+
+def _is_splash_backward_op(target: object) -> bool:
+    """Whether ``target`` is a Tokamax/Pallas Splash attention backward op."""
+    return (
+        isinstance(target, torch._ops.OpOverload)
+        and "splash_attn_bwd" in target.name()
+    )
+
+
+def _is_bwd_anchor_output(node: torch.fx.Node) -> bool:
+    """Primary output ``getitem(op, 0)`` (or single-tensor output) of Splash/GDN bwd."""
+    if node.op != "call_function":
+        return False
+    if _is_gdn_backward_op(node.target) or _is_splash_backward_op(node.target):
+        return isinstance(node.meta.get("val"), torch.Tensor)
+    if (
+        node.target is operator.getitem
+        and len(node.args) >= 2
+        and node.args[1] == 0
+        and isinstance(node.args[0], torch.fx.Node)
+    ):
+        src_target = node.args[0].target
+        return _is_splash_backward_op(src_target) or _is_gdn_backward_op(
+            src_target
+        )
+    return False
+
+
+def _apply_to_scan_body(
+    sub_gm: torch.fx.GraphModule, sub_name: str = "", include_bwd: bool = False
+) -> int:
     order = {node: index for index, node in enumerate(sub_gm.graph.nodes)}
     # Inside scan bodies (functional_call), _get_layer_id returns _NOT_IN_LAYERS.
-    # Match anchors (GDN / Splash forward outputs) and large expert weight
-    # all-gathers in topological order instead.
+    # Match anchors (GDN / Splash forward outputs, plus backward outputs when
+    # `include_bwd=True`) and large MoE weight all-gathers in topological order.
     anchors: list[torch.fx.Node] = []
     large_ags: list[torch.fx.Node] = []
     for node in sub_gm.graph.nodes:
-        if _is_splash_output(node, under_gdn=True):
+        if _is_splash_output(node, under_gdn=True) or (
+            include_bwd and _is_bwd_anchor_output(node)
+        ):
             anchors.append(node)
         elif _is_large_weight_all_gather(node):
             large_ags.append(node)
@@ -379,7 +415,12 @@ def apply_scan_expert_all_gathers_under_attn(
             seen_subs.add(sub_name)
             sub_gm = getattr(gm, sub_name, None)
             if isinstance(sub_gm, torch.fx.GraphModule):
-                n = _apply_to_scan_body(sub_gm, sub_name=sub_name)
+                include_bwd = (
+                    os.environ.get("TT_EXPERT_AG_UNDER_GDN_BWD", "0") == "1"
+                )
+                n = _apply_to_scan_body(
+                    sub_gm, sub_name=sub_name, include_bwd=include_bwd
+                )
                 if n:
                     subgraphs += 1
                     total_barriers += n

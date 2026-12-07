@@ -22,12 +22,55 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import torch.multiprocessing as mp
 from torchtitan.components import metrics
-from torchtitan.experiments.tpu.graph_trainer.tests.test_tpu_graph_trainer_distributed import (
-    _RecordLosses,
-    _train_args,
-)
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
 import torchtitan.experiments.tpu.train
+
+
+def _train_args(config: str) -> list[str]:
+  """Flags shared by every run (as the GraphTrainer suite's, without Splash)."""
+  return [
+      "--module=torchtitan.experiments.tpu.qwen3",
+      f"--config={config}",
+      "--optimizer.implementation=foreach",
+      "--dataloader.dataset_path=tests/assets/c4_test",
+      "--dataloader.dataset=c4_test",
+      "--hf_assets_path=tests/assets/tokenizer",
+      "--training.max_context_length=128",
+      "--training.steps=3",
+      "--training.mixed_precision_param=float32",
+      "--training.mixed_precision_reduce=float32",
+      "--training.num_tokens_per_microbatch_per_dp_rank=512",
+  ]
+
+
+class _RecordLosses:
+  """Runs the trainer, saving rank 0's reported loss for every step.
+
+  Spawned workers get this by pickle, so it is a module-level class with the
+  name attributes ``torchrun`` looks for.
+  """
+
+  def __init__(self, output_path: str):
+    self.output_path = output_path
+    self.__name__ = "_RecordLosses"
+    self.__qualname__ = "_RecordLosses"
+
+  def __call__(self, config):
+    history = []
+    original = metrics.MetricsProcessor.log
+
+    def log(processor, step, global_avg_loss, global_max_loss, *args, **kwargs):
+      history.append([step, global_avg_loss])
+      return original(
+          processor, step, global_avg_loss, global_max_loss, *args, **kwargs
+      )
+
+    with mock.patch.object(metrics.MetricsProcessor, "log", log):
+      torchtitan.experiments.tpu.train.start_trainer(config)
+
+    if int(os.environ.get("RANK", "0")) == 0:
+      with open(self.output_path, "w") as f:
+        json.dump(history, f)
 
 
 class _RecordMoeRouting:
@@ -86,12 +129,7 @@ class Qwen3GraphTrainerExpertParallelTest(
   ) -> None:
     """Trains a Qwen3 MoE GraphTrainer debug recipe with ``extra_args``."""
     self._test_train_distributed(
-        config_args=_train_args(
-            "torchtitan.experiments.tpu.qwen3",
-            config,
-            use_splash_attention_kernel=False,
-        )
-        + extra_args,
+        config_args=_train_args(config) + extra_args,
         data_parallel_shard_degree=-1,
         tensor_parallel_degree=1,
         start_trainer=start_trainer,  # pyrefly: ignore[bad-argument-type]

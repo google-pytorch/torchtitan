@@ -17,7 +17,10 @@ from torchtitan.models.common.decoder_sharding import (
     set_gqa_attention_sharding,
     set_gqa_inner_attention_local_spmd,
 )
-from torchtitan.models.common.moe_sharding import set_moe_sharding_config
+from torchtitan.models.common.moe_sharding import (
+    set_moe_block_padding_mask_sharding,
+    set_moe_sharding_config,
+)
 from torchtitan.protocols.sharding import ShardingConfig
 
 if TYPE_CHECKING:
@@ -111,6 +114,11 @@ def _set_gemma4_layer_sharding(
 
     # MoE FFN (MoE-enabled layers only)
     if layer_cfg.moe is not None:
+        # The block receives `padding_mask` TP-replicated and hands it to the
+        # MoE, which expects it on its own token layout (TP-sharded under
+        # sequence parallelism). Without this the MoE gets a mask of the wrong
+        # length at TP > 1.
+        set_moe_block_padding_mask_sharding(layer_cfg, enable_sp=enable_sp)
         set_moe_sharding_config(
             layer_cfg.moe,
             enable_ep=enable_ep,

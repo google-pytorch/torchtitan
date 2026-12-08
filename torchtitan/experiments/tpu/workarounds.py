@@ -47,8 +47,6 @@ def splash_knobs_from_config(sa_config: Any) -> Any:
       "block_kv_dkv_override": "sa_block_kv_dkv_override",
       "block_kv_dkv_compute_override": "sa_block_kv_dkv_compute_override",
       "max_doc_len": "sa_max_doc_len",
-      "fused_bwd_max_gib": "sa_fused_bwd_max_gib",
-      "long_ctx_opt": "sa_long_ctx_opt",
       "tokamax_num_stacked_q_heads": "sa_tokamax_num_stacked_q_heads",
       "use_batch_loop_fwd": "use_batch_loop_fwd",
       "use_transposed_bwd": "use_transposed_bwd",

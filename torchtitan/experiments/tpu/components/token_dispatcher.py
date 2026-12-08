@@ -53,12 +53,17 @@ from torchtitan.experiments.tpu.components.ep_overflow import (
     overflow_tail,
     overflow_tail_weights,
 )
+from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
 from torchtitan.experiments.tpu.kernels.route_score import route_score_grad
 from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
     MOE_EP_DISPATCH,
     MOE_ROE_ROUTING,
     MOE_ROUTING,
+)
+from torchtitan.experiments.tpu.components.router import (
+    TpuTokenChoiceTopKRouter,
+    to_tpu_router_config,
 )
 from torchtitan.models.common.moe import (
     _tokens_per_expert,
@@ -409,6 +414,12 @@ class TpuEpDispatchMetadata:
       None
   )
   overflow_activation: str = "silu"
+  # FP32 views (shaped like ``overflow_weights``) of the EP chunk loop's
+  # weight gradient accumulators: the TPU tail adds its FP32 weight gradients
+  # to them directly instead of rounding them to the weights' dtype first.
+  overflow_weight_grad_sinks: (
+      tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+  ) = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -460,8 +471,8 @@ def _ring_of_experts_unavailable_message(reason: str) -> str:
 class _ScaleRouteWeights(torch.autograd.Function):
   """Scale expert outputs and fuse the FP32 route-score gradient reduction.
 
-  Routes with a zero score (padding under ``token_mask``) produce exact zeros
-  and get zero gradients even if their expert rows are uninitialized (the
+  Routes with a zero score (padding under ``padding_mask_T``) produce exact
+  zeros and get zero gradients even if their expert rows are uninitialized (the
   grouped matmuls skip the padded tail tiles).
   """
 
@@ -770,7 +781,10 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     roe_3d_tokens: bool = False
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
-    # values; off by default because it changes the scheduled graph.
+    # values up to FP32 summation order: combine's argsort orders each token's
+    # routes by expert id, the inverse by top-k slot, so the FP32 sum order
+    # differs for top_k > 2. Off by default because it changes the scheduled
+    # graph.
     reuse_inverse_perm: bool = False
     # Sum each token's top-k BF16 routes in BF16 instead of FP32, in the
     # combine forward and in the local reorder's token-gradient backward.
@@ -912,6 +926,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         metadata.overflow,
         metadata.overflow_weights,
         metadata.overflow_activation,
+        metadata.overflow_weight_grad_sinks,
     )
 
   def enable_row_scale_dispatch(self) -> None:
@@ -1493,7 +1508,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           )
         counts_SDE = all_sizes_SE.view(ep_size, ep_size, e)
         all_send_offsets_SE = (
-            all_sizes_SE.cumsum(dim=-1, dtype=torch.int32) - all_sizes_SE
+            int_cumsum(all_sizes_SE, -1) - all_sizes_SE
         )
 
         recv_flat_D_eS = counts_SDE.permute(1, 2, 0).reshape(
@@ -1506,7 +1521,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
               .reshape(-1)
               .contiguous()
           )
-          recv_cum_D_eS = recv_flat_D_eS.cumsum(dim=-1, dtype=torch.int32)
+          recv_cum_D_eS = int_cumsum(recv_flat_D_eS, -1)
           clamped_recv_cum_D_eS = torch.clamp(recv_cum_D_eS, max=r_static)
           prev_clamped_D_eS = F.pad(clamped_recv_cum_D_eS[:, :-1], (1, 0))
           eff_recv_flat_D_eS = clamped_recv_cum_D_eS - prev_clamped_D_eS
@@ -1522,7 +1537,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           eff_sizes_SE = all_sizes_SE
 
         write_off_DES = (
-            eff_recv_flat_D_eS.cumsum(dim=-1, dtype=torch.int32)
+            int_cumsum(eff_recv_flat_D_eS, -1)
             - eff_recv_flat_D_eS
         ).view(ep_size, e, ep_size)
 
@@ -1909,12 +1924,17 @@ class TpuRoutedExperts(RoutedExperts):
       self,
       metadata,
       pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
+      weight_grad_accumulators: tuple[torch.Tensor | None, ...] | None = None,
   ):
     """Gives ``ep_overflow_mode="chunked"`` metadata the expert weights.
 
     Combine runs the routes past the capacity through these weights (the
     chunk's weights when chunking, so their gradients reach the same
     accumulators); metadata without overflow routing is returned unchanged.
+    With ``weight_grad_accumulators`` (the EP chunk loop's FP32 accumulators,
+    one per unsharded weight), the same layout transform turns them into
+    FP32 gradient sinks for the tail, so its weight gradients are summed in
+    FP32 without a round trip through the weights' dtype.
     """
     if (
         not isinstance(metadata, TpuEpDispatchMetadata)
@@ -1924,8 +1944,18 @@ class TpuRoutedExperts(RoutedExperts):
     weights, activation = overflow_tail_weights(
         self.inner_experts, pre_unsharded_weights
     )
+    sinks = None
+    if weight_grad_accumulators is not None and all(
+        acc is not None for acc in weight_grad_accumulators
+    ):
+      sinks, _ = overflow_tail_weights(
+          self.inner_experts, tuple(weight_grad_accumulators)
+      )
     return replace(
-        metadata, overflow_weights=weights, overflow_activation=activation
+        metadata,
+        overflow_weights=weights,
+        overflow_activation=activation,
+        overflow_weight_grad_sinks=sinks,
     )
 
   def _ep_num_chunks(self, num_tokens: int, ep_size: int) -> int:
@@ -1968,6 +1998,7 @@ class TpuRoutedExperts(RoutedExperts):
       num_local_tokens_per_expert_E: torch.Tensor,
       *,
       pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
+      weight_grad_accumulators: tuple[torch.Tensor | None, ...] | None = None,
   ) -> tuple[torch.Tensor, TpuEpDispatchMetadata]:
     """Runs one TPU EP dispatch, the experts and the combine.
 
@@ -2026,7 +2057,7 @@ class TpuRoutedExperts(RoutedExperts):
           else metadata
       )
       combine_metadata = self._attach_overflow_weights(
-          combine_metadata, pre_unsharded_weights
+          combine_metadata, pre_unsharded_weights, weight_grad_accumulators
       )
     out_TD = self.token_dispatcher.combine(
         routed_output_RD, combine_metadata, x_TD
@@ -2132,6 +2163,7 @@ class TpuRoutedExperts(RoutedExperts):
             ids_c,
             counts_c,
             pre_unsharded_weights=chunk_weights,
+            weight_grad_accumulators=weight_grad_accumulators,
         )
         if (
             record_eager_drops
@@ -2423,9 +2455,20 @@ def tpu_moe_dispatch_options(
 )
 def tpu_moe_router_vpu_gather_bwd(
     cfg: TokenChoiceTopKRouter.Config, *, enabled: bool = True
-) -> TokenChoiceTopKRouter.Config:
-  """Sets ``vpu_gather_bwd`` on ``TokenChoiceTopKRouter.Config``."""
-  return replace(cfg, vpu_gather_bwd=enabled)
+) -> TpuTokenChoiceTopKRouter.Config:
+  """Sets ``vpu_gather_bwd`` on the TPU router config.
+
+  An upstream ``TokenChoiceTopKRouter.Config`` (a recipe without
+  ``TpuRouterConverter``) is replaced by the TPU router config.
+
+  Args:
+    cfg: The router config to update.
+    enabled: See ``TpuTokenChoiceTopKRouter.Config.vpu_gather_bwd``.
+
+  Returns:
+    A ``TpuTokenChoiceTopKRouter.Config`` copy of ``cfg`` with the field set.
+  """
+  return to_tpu_router_config(cfg, vpu_gather_bwd=enabled)
 
 
 # `override.imports` targets for the two overrides above.

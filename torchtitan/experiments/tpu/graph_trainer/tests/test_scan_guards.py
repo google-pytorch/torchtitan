@@ -21,11 +21,13 @@ from torchtitan.experiments.tpu.graph_trainer.scan_guards import (
 )
 
 
-def _parallelism(tp=1, cp=1, pp=1):
+def _parallelism(tp=1, cp=1, pp=1, ep=1, dp_replicate=1):
     return ParallelismConfig(
         tensor_parallel_degree=tp,
         context_parallel_degree=cp,
         pipeline_parallel_degree=pp,
+        expert_parallel_degree=ep,
+        data_parallel_replicate_degree=dp_replicate,
     )
 
 
@@ -62,6 +64,17 @@ class ParallelismTest(unittest.TestCase):
         message = str(caught.exception)
         for flag in ("tensor-parallel", "context-parallel", "pipeline-parallel"):
             self.assertIn(flag, message)
+
+    def test_ep_alone_and_hsdp_alone_are_allowed(self):
+        check_scan_parallelism(_parallelism(ep=4))
+        check_scan_parallelism(_parallelism(dp_replicate=2))
+
+    def test_hsdp_with_ep_is_refused(self):
+        with self.assertRaises(ValueError) as caught:
+            check_scan_parallelism(_parallelism(ep=2, dp_replicate=2))
+        message = str(caught.exception)
+        self.assertIn("--parallelism.data-parallel-replicate-degree=2", message)
+        self.assertIn("--parallelism.expert-parallel-degree=2", message)
 
 
 class WasAppliedTest(unittest.TestCase):

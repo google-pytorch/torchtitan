@@ -249,7 +249,8 @@ def test_local_combine_matches_standard_dispatcher():
 
 
 def test_scale_route_weights_zero_scores_mask_nan_rows():
-    # Padded routes (token_mask) have zero scores and uninitialized expert rows.
+    # Padded routes (padding_mask_T) have zero scores and uninitialized expert
+    # rows.
     generator = torch.Generator().manual_seed(1357)
     routed = torch.randn(6, 5, dtype=torch.bfloat16, generator=generator)
     scores = torch.rand(6, dtype=torch.float32, generator=generator) + 0.1
@@ -343,6 +344,51 @@ def test_local_combine_options_match_default(reuse_inverse, bf16_combine):
     torch.testing.assert_close(actual_grads[1], reference_grads[1], **tol)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_local_combine_reuse_inverse_top_k_8(dtype):
+    # With top_k=8 (the 35B config), combine's argsort orders each token's
+    # routes by expert id but the inverse permutation by top-k slot, so the FP32
+    # route sum runs in a different order: equal up to FP32 rounding, not
+    # bitwise.
+    num_experts, top_k, num_tokens = 16, 8, 9
+    generator = torch.Generator().manual_seed(2026)
+    x = torch.randn(num_tokens, 8, generator=generator).to(dtype)
+    scores = torch.rand(num_tokens, top_k, generator=generator)
+    # Distinct expert ids per token, in descending router-score order like the
+    # router's top-k (so slot order differs from expert-id order).
+    expert_ids = torch.topk(
+        torch.rand(num_tokens, num_experts, generator=generator), k=top_k
+    ).indices
+    grad_output = torch.randn(num_tokens, 8, generator=generator).to(dtype)
+
+    def run(**options):
+        dispatcher = TpuAllToAllTokenDispatcher.Config(
+            num_experts=num_experts,
+            top_k=top_k,
+            fuse_route_score_backward=True,
+            **options,
+        ).build()
+        x_in = x.detach().requires_grad_()
+        scores_in = scores.detach().requires_grad_()
+        out, metadata = _local_dispatch_combine(
+            dispatcher, x_in, scores_in, expert_ids
+        )
+        grads = torch.autograd.grad(out, (x_in, scores_in), grad_output)
+        return out, grads, metadata
+
+    reference, reference_grads, _ = run()
+    actual, actual_grads, metadata = run(reuse_inverse_perm=True)
+    assert isinstance(metadata, TpuLocalDispatchMetadata)
+    # FP32 tolerance on the FP32 sum; a BF16 output can additionally round the
+    # FP32 sum to a neighboring BF16 value.
+    tol = {"rtol": 1.3e-6, "atol": 1e-5}
+    if dtype == torch.bfloat16:
+        tol = {"rtol": 1.6e-2, "atol": 1e-2}
+    torch.testing.assert_close(actual, reference, **tol)
+    torch.testing.assert_close(actual_grads[0], reference_grads[0], **tol)
+    torch.testing.assert_close(actual_grads[1], reference_grads[1], **tol)
+
+
 def _has_fp32_values(fn, *args):
     graph = make_fx(fn)(*args).graph
     return any(
@@ -390,6 +436,9 @@ def test_dispatch_options_override_sets_config():
     from torchtitan.config import apply_overrides
     from torchtitan.config.configurable import Configurable
     from torchtitan.config.override import OverrideConfig
+    from torchtitan.experiments.tpu.components.router import (
+        TpuTokenChoiceTopKRouter,
+    )
     from torchtitan.experiments.tpu.components.token_dispatcher import (
         TPU_MOE_DISPATCH_OPTIONS_OVERRIDE,
         TPU_MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE,
@@ -424,14 +473,30 @@ def test_dispatch_options_override_sets_config():
     )
     assert root.dispatcher.reuse_inverse_perm
     assert root.dispatcher.bf16_combine
+    # The upstream router config becomes the TPU router's.
+    assert isinstance(root.router, TpuTokenChoiceTopKRouter.Config)
     assert root.router.vpu_gather_bwd
+    assert root.router.top_k == 2
     dispatcher = root.dispatcher.build()
     assert dispatcher.reuse_inverse_perm and dispatcher.bf16_combine
-    assert root.router.build().vpu_gather_bwd
+    router = root.router.build()
+    assert isinstance(router, TpuTokenChoiceTopKRouter)
+    assert router.vpu_gather_bwd
+
+    # A TPU router config (from TpuRouterConverter) is updated in place of
+    # being replaced again.
+    apply_overrides(
+        OverrideConfig(
+            imports=[(TPU_MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE, {"enabled": False})]
+        ),
+        root,
+    )
+    assert type(root.router) is TpuTokenChoiceTopKRouter.Config
+    assert not root.router.vpu_gather_bwd
 
 
 @pytest.mark.parametrize("reuse_inverse", [False, True])
-def test_local_dispatch_token_mask_sentinel(reuse_inverse):
+def test_local_dispatch_padding_mask_sentinel(reuse_inverse):
     num_experts, top_k = 3, 2
     generator = torch.Generator().manual_seed(4242)
     dispatcher = TpuAllToAllTokenDispatcher.Config(
@@ -440,17 +505,16 @@ def test_local_dispatch_token_mask_sentinel(reuse_inverse):
         fuse_route_score_backward=True,
         reuse_inverse_perm=reuse_inverse,
     ).build()
-    token_mask = torch.tensor([True, False, True, True, False, True])
+    padding_mask = torch.tensor([False, True, False, False, True, False])
+    is_real = ~padding_mask
     x = torch.randn(6, 4, dtype=torch.bfloat16, generator=generator)
     x.requires_grad_()
     expert_ids = torch.randint(0, num_experts, (6, top_k), generator=generator)
-    # The router's token_mask handling: padded routes get the sentinel expert
+    # The router's padding_mask_T handling: padded routes get the sentinel expert
     # id num_experts + 1 and a zero score.
-    expert_ids = torch.where(
-        token_mask.reshape(-1, 1), expert_ids, num_experts + 1
-    )
+    expert_ids = torch.where(is_real.reshape(-1, 1), expert_ids, num_experts + 1)
     scores = torch.rand(6, top_k, generator=generator)
-    scores = torch.where(token_mask.reshape(-1, 1), scores, 0.0)
+    scores = torch.where(is_real.reshape(-1, 1), scores, 0.0)
     scores.requires_grad_()
     counts = torch.bincount(expert_ids.reshape(-1), minlength=num_experts + 2)[
         :num_experts
@@ -460,12 +524,12 @@ def test_local_dispatch_token_mask_sentinel(reuse_inverse):
         x, scores, expert_ids, counts
     )
     num_real = int(counts.sum())
-    assert num_real == int(token_mask.sum()) * top_k
+    assert num_real == int(is_real.sum()) * top_k
     token_indices = metadata.token_indices_experts_sorted_N
     # Padded routes sort after every real expert, to the tail that the
     # grouped matmuls skip.
-    assert token_mask[token_indices[:num_real]].all()
-    assert not token_mask[token_indices[num_real:]].any()
+    assert is_real[token_indices[:num_real]].all()
+    assert not is_real[token_indices[num_real:]].any()
     # The skipped tail rows are uninitialized in the grouped matmul output.
     routed_output = torch.cat(
         [
@@ -478,17 +542,17 @@ def test_local_dispatch_token_mask_sentinel(reuse_inverse):
         out, (x, scores), torch.ones_like(out)
     )
 
-    assert (out[~token_mask] == 0).all()
+    assert (out[~is_real] == 0).all()
     assert not out.isnan().any()
     assert not grad_x.isnan().any()
     assert not grad_scores.isnan().any()
-    assert (grad_x[~token_mask] == 0).all()
-    assert (grad_scores[~token_mask] == 0).all()
+    assert (grad_x[~is_real] == 0).all()
+    assert (grad_scores[~is_real] == 0).all()
     expected = (
         (x.detach().float() * 2).unsqueeze(1) * scores.detach().unsqueeze(-1)
     ).sum(dim=1)
     torch.testing.assert_close(
-        out[token_mask].float(), expected[token_mask], rtol=1.6e-2, atol=1e-2
+        out[is_real].float(), expected[is_real], rtol=1.6e-2, atol=1e-2
     )
 
 
@@ -889,6 +953,27 @@ def test_single_chunk_ep_traces_the_unchunked_graph():
     """Unchunked EP is chunked EP with C = 1: the same graph, node for node."""
     got = _joint_graph_signature(lambda m, *a: m(*a))
     assert got == _joint_graph_signature(_unchunked_ep_forward)
+
+
+@pytest.mark.parametrize(
+    "shape, dim",
+    [((1,), 0), ((7,), 0), ((513,), 0), ((3, 64), -1), ((4, 8, 33), -1), ((5, 6), 0)],
+)
+def test_int_cumsum_matches_torch_cumsum(shape, dim):
+    from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
+
+    x = torch.randint(0, 100_000, shape, generator=torch.Generator().manual_seed(7))
+    out = int_cumsum(x, dim)
+    assert out.dtype == torch.int32
+    assert torch.equal(out, torch.cumsum(x, dim, dtype=torch.int32))
+
+
+def test_int_cumsum_traces_without_cumsum():
+    # The point of `int_cumsum`: no associative scan for XLA to lower.
+    from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
+
+    gm = make_fx(lambda x: int_cumsum(x, -1))(torch.ones(2, 64, dtype=torch.int64))
+    assert not any("cumsum" in str(n.target) for n in gm.graph.nodes)
 
 
 def test_ragged_dispatch_produces_row_scale_under_moe_ep_dispatch():

@@ -39,6 +39,7 @@ from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExpertsConverter,
 )
 from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
+from torchtitan.experiments.tpu.components.router import TpuRouterConverter
 from torchtitan.experiments.tpu.qwen3_5 import model_registry
 from torchtitan.experiments.tpu.qwen3_5.cp_gated_delta import GatedDeltaNetCPStrategy, GatedDeltaNetContextParallelTransform, ReduceDtype
 from torchtitan.experiments.tpu.qwen3_5.gated_delta import TpuGatedDeltaNet
@@ -57,6 +58,7 @@ from torchtitan.models.common.attention import BaseAttention
 _TPU_MOE_CONVERTERS = [
     TpuTokenDispatcherConverter.Config(),
     TpuGroupedExpertsConverter.Config(),
+    TpuRouterConverter.Config(),
 ]
 
 FUSED_LOSS_OVERRIDE = (

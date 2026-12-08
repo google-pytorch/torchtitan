@@ -207,13 +207,10 @@ class SplashAttentionKernelConfig:
   sa_block_kv_dkv_compute_override: int | None = None
   # Causal attention with no window and sequences longer than this uses a
   # sliding window of this many tokens, so blocks no document can span are
-  # skipped. Only correct if every packed document is at most this long.
+  # skipped. WARNING: only correct if every packed document is at most this
+  # long; a longer document silently loses the context before the window
+  # (wrong attention, no error). Leave None unless the data guarantees it.
   sa_max_doc_len: int | None = None
-  # JAX splash path only: when the fused backward's partial-dQ buffer would
-  # exceed this many GiB and use_fused_bwd_kernel was not passed, use the
-  # unfused dQ kernel. sa_long_ctx_opt=False disables the guard.
-  sa_fused_bwd_max_gib: float = 18.0
-  sa_long_ctx_opt: bool = True
   # sa_use_tokamax only: query heads per KV head processed as one forward tile
   # (None: 4, unlike sa_num_stacked_q_heads, which the Tokamax patch uses).
   sa_tokamax_num_stacked_q_heads: int | None = None

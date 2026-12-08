@@ -55,6 +55,7 @@ import torch
 from torch_tpu._internal import pallas
 from torchtitan.config.override import derive, override
 from torchtitan.experiments.tpu.kernels import pallas_vmem
+from torchtitan.experiments.tpu.qwen3_5.gated_delta import causal_conv_silu
 from torchtitan.experiments.tpu.qwen3_5.gated_delta import per_row_segment_ids
 from torchtitan.experiments.tpu.qwen3_5.gated_delta import TpuGatedDeltaKernel
 from torchtitan.tools.logging import logger
@@ -578,13 +579,14 @@ def _tokamax_gdn_jax(
     head_v_dim: int,
     chunk_size: int,
     segment_ids: jax.Array | None = None,
+    apply_conv: bool = True,
 ) -> jax.Array:
   """Fused conv1d + GDN via official ``tokamax.ops.gated_delta_net``."""
   out, _ = _require_tokamax_gdn()(
       qkv=qkv,
       gate=a,
       beta=b,
-      conv_weight=conv_weight,
+      conv_weight=conv_weight if apply_conv else None,
       a_log=a_log.astype(jnp.float32),
       delta_time_bias=dt_bias.astype(jnp.float32),
       num_k_heads=num_k_heads,
@@ -615,6 +617,7 @@ def _tokamax_gdn_vjp(
     head_v_dim: int,
     chunk_size: int,
     segment_ids: jax.Array | None = None,
+    apply_conv: bool = True,
 ):
   return jax.vjp(
       functools.partial(
@@ -624,6 +627,7 @@ def _tokamax_gdn_vjp(
           head_k_dim=head_k_dim,
           head_v_dim=head_v_dim,
           chunk_size=chunk_size,
+          apply_conv=apply_conv,
           segment_ids=segment_ids,
       ),
       qkv,
@@ -648,6 +652,7 @@ def _tokamax_gdn_fwd(
     head_k_dim: int,
     head_v_dim: int,
     chunk_size: int,
+    apply_conv: bool,
 ) -> jax.Array:
   return _tokamax_gdn_jax(
       qkv,
@@ -661,6 +666,7 @@ def _tokamax_gdn_fwd(
       head_k_dim=head_k_dim,
       head_v_dim=head_v_dim,
       chunk_size=chunk_size,
+      apply_conv=apply_conv,
   )
 
 
@@ -677,6 +683,7 @@ def _tokamax_gdn_fwd_res(
     head_k_dim: int,
     head_v_dim: int,
     chunk_size: int,
+    apply_conv: bool,
 ) -> list[jax.Array]:
   out, vjp = _tokamax_gdn_vjp(
       qkv,
@@ -690,6 +697,7 @@ def _tokamax_gdn_fwd_res(
       head_k_dim=head_k_dim,
       head_v_dim=head_v_dim,
       chunk_size=chunk_size,
+      apply_conv=apply_conv,
   )
   return [out, *jax.tree_util.tree_leaves(vjp)]
 
@@ -704,6 +712,7 @@ def _tokamax_gdn_bwd_res(
     head_k_dim: int,
     head_v_dim: int,
     chunk_size: int,
+    apply_conv: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
   structs = _parse_input_spec(input_spec)
 
@@ -720,6 +729,7 @@ def _tokamax_gdn_bwd_res(
         head_k_dim=head_k_dim,
         head_v_dim=head_v_dim,
         chunk_size=chunk_size,
+        apply_conv=apply_conv,
     )
 
   _, vjp_struct = jax.eval_shape(vjp_of, *structs)
@@ -740,14 +750,14 @@ def _setup_context_gdn_res(ctx, inputs, output):
 def _backward_gdn_res(ctx, grad_outputs):
   grad_out = grad_outputs[0]
   if grad_out is None:
-    return (None,) * 11
+    return (None,) * 12
   grads = _tokamax_gdn_bwd_res(
       list(ctx.saved_tensors),
       grad_out.contiguous(),
       ctx.input_spec,
       *ctx.static_args,
   )
-  return (*grads, *(None,) * 5)
+  return (*grads, *(None,) * 6)
 
 
 _tokamax_gdn_fwd_res.register_autograd(
@@ -769,6 +779,7 @@ def _tokamax_gdn_segments_fwd(
     head_k_dim: int,
     head_v_dim: int,
     chunk_size: int,
+    apply_conv: bool,
 ) -> jax.Array:
   return _tokamax_gdn_jax(
       qkv,
@@ -782,6 +793,7 @@ def _tokamax_gdn_segments_fwd(
       head_k_dim=head_k_dim,
       head_v_dim=head_v_dim,
       chunk_size=chunk_size,
+      apply_conv=apply_conv,
       segment_ids=segment_ids,
   )
 
@@ -800,6 +812,7 @@ def _tokamax_gdn_segments_fwd_res(
     head_k_dim: int,
     head_v_dim: int,
     chunk_size: int,
+    apply_conv: bool,
 ) -> list[jax.Array]:
   out, vjp = _tokamax_gdn_vjp(
       qkv,
@@ -813,6 +826,7 @@ def _tokamax_gdn_segments_fwd_res(
       head_k_dim=head_k_dim,
       head_v_dim=head_v_dim,
       chunk_size=chunk_size,
+      apply_conv=apply_conv,
       segment_ids=segment_ids,
   )
   return [out, *jax.tree_util.tree_leaves(vjp)]
@@ -828,6 +842,7 @@ def _tokamax_gdn_segments_bwd_res(
     head_k_dim: int,
     head_v_dim: int,
     chunk_size: int,
+    apply_conv: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
   structs = _parse_input_spec(input_spec)
 
@@ -844,6 +859,7 @@ def _tokamax_gdn_segments_bwd_res(
         head_k_dim=head_k_dim,
         head_v_dim=head_v_dim,
         chunk_size=chunk_size,
+        apply_conv=apply_conv,
         segment_ids=segment_ids,
     )
 
@@ -867,14 +883,14 @@ def _setup_context_gdn_segments_res(ctx, inputs, output):
 def _backward_gdn_segments_res(ctx, grad_outputs):
   grad_out = grad_outputs[0]
   if grad_out is None:
-    return (None,) * 12
+    return (None,) * 13
   grads = _tokamax_gdn_segments_bwd_res(
       list(ctx.saved_tensors),
       grad_out.contiguous(),
       ctx.input_spec,
       *ctx.static_args,
   )
-  return (*grads, *(None,) * 6)
+  return (*grads, *(None,) * 7)
 
 
 _tokamax_gdn_segments_fwd_res.register_autograd(
@@ -898,11 +914,44 @@ def tokamax_conv_gated_delta(
     key_head_dim: int,
     value_head_dim: int,
     chunk_size: int | None = None,
+    pallas_conv: bool = True,
+    allow_tiled: bool = True,
+    allow_segmented: bool = True,
 ) -> torch.Tensor:
-  """Fused causal conv1d + GatedDeltaNet via ``tokamax.ops.gated_delta_net``."""
+  """Causal conv1d + GatedDeltaNet via ``tokamax.ops.gated_delta_net``.
+
+  With ``pallas_conv=True`` (the default, as for
+  ``TokamaxGatedDeltaKernel.Config.fused_gdn_pallas_conv``), the causal conv1d
+  + SiLU runs first with torchtitan's Pallas ``causal_conv1d`` kernels
+  (``gated_delta.causal_conv_silu``, which handles packed documents), and
+  ``tokamax.ops.gated_delta_net`` gets the convolved ``qkv`` without
+  ``conv_weight``. Tokamax evaluates its own conv1d
+  as XLA element-wise passes over the whole ``[B, T, C_QKV]`` tensor (forward,
+  and a backward that also reduces the weight gradient), which costs more than
+  the Pallas kernels and keeps a convolved copy of ``qkv`` among its residuals.
+  With ``pallas_conv=False``, Tokamax applies the conv1d + SiLU itself.
+  ``allow_tiled`` / ``allow_segmented`` select the Pallas conv kernel variants
+  as in ``causal_conv_silu`` (``TpuInnerGatedDeltaNet`` passes them from its
+  ``causal_conv1d`` config).
+  """
   _require_tokamax_gdn()
   num_k_heads = query_BSC.shape[-1] // key_head_dim
   num_v_heads = value_BSC.shape[-1] // value_head_dim
+  if pallas_conv:
+    query_BSC, key_BSC, value_BSC = (
+        causal_conv_silu(
+            x_BSC,
+            weight_C1W,
+            segment_ids_BS,
+            allow_tiled=allow_tiled,
+            allow_segmented=allow_segmented,
+        )
+        for x_BSC, weight_C1W in (
+            (query_BSC, conv_q_weight_C1W),
+            (key_BSC, conv_k_weight_C1W),
+            (value_BSC, conv_v_weight_C1W),
+        )
+    )
   qkv_BSC = torch.cat([query_BSC, key_BSC, value_BSC], dim=-1).contiguous()
   # PyTorch conv1d weights are [C, 1, W] (oldest tap at 0, current at W-1),
   # matching tokamax.ops.gated_delta_net's [W, C_QKV] layout.
@@ -914,6 +963,9 @@ def tokamax_conv_gated_delta(
       .transpose(0, 1)
       .contiguous()
   )
+  if pallas_conv:
+    # Unused by Tokamax (apply_conv=False) and differentiated above.
+    conv_weight_WC = conv_weight_WC.detach()
   a_BSH = a_BSH.contiguous()
   b_BSH = b_BSH.contiguous()
   a_log_H = A_log_H.contiguous()
@@ -925,6 +977,7 @@ def tokamax_conv_gated_delta(
       key_head_dim,
       value_head_dim,
       chunk_arg,
+      not pallas_conv,
   )
   needs_grad = torch.is_grad_enabled() and any(
       x.requires_grad
@@ -1018,10 +1071,11 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
   ``TpuGatedDeltaKernel`` directly for unclamped, uncapped XLA).
 
   With ``use_fused_gdn=True``, supported inputs instead run
-  ``tokamax.ops.gated_delta_net`` (fused conv1d + recurrence) unclamped, with
-  uncapped document resets and ``gdn_chunk_size`` chunks (``min_log_decay``
-  and ``max_num_segments`` are ignored); unsupported inputs fall back to the
-  clamped, capped path above.
+  ``tokamax.ops.gated_delta_net`` (the recurrence, plus the conv1d unless
+  ``fused_gdn_pallas_conv`` runs it with the Pallas ``causal_conv1d`` kernels)
+  unclamped, with uncapped document resets and ``gdn_chunk_size`` chunks
+  (``min_log_decay`` and ``max_num_segments`` are ignored); unsupported inputs
+  fall back to the clamped, capped path above.
   """
 
   @dataclass(kw_only=True, slots=True)
@@ -1040,13 +1094,17 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
     # documents). Rows of many short documents (e.g. RL) need more. Ignored by
     # the fused path, which keeps every document apart.
     max_num_segments: int | None = None
-    # Use Tokamax's natural-layout `tokamax.ops.gated_delta_net` with fused
-    # causal conv1d + SiLU, scalar gate activation (no `-5` decay clamp), and
-    # native grouped Q/K heads.
+    # Use Tokamax's natural-layout `tokamax.ops.gated_delta_net` with scalar
+    # gate activation (no `-5` decay clamp) and native grouped Q/K heads; the
+    # causal conv1d + SiLU runs per `fused_gdn_pallas_conv`.
     use_fused_gdn: bool = False
     # Chunk size for `use_fused_gdn=True` (power of 2 in [16, 512]; None: 64,
     # Tokamax's heuristic default, pinned so the support checks match).
     gdn_chunk_size: int | None = None
+    # With `use_fused_gdn=True`, run the causal conv1d + SiLU with torchtitan's
+    # Pallas `causal_conv1d` kernels instead of Tokamax's XLA conv1d (see
+    # `tokamax_conv_gated_delta`).
+    fused_gdn_pallas_conv: bool = True
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -1079,6 +1137,7 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
     self.max_num_segments = config.max_num_segments
     self.use_fused_gdn = config.use_fused_gdn
     self.gdn_chunk_size = config.gdn_chunk_size
+    self.fused_gdn_pallas_conv = config.fused_gdn_pallas_conv
 
   def _num_segments(self, seq_len: int) -> int:
     upper = max(1, seq_len)
@@ -1230,8 +1289,14 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
       *,
       key_head_dim: int,
       value_head_dim: int,
+      allow_tiled: bool = True,
+      allow_segmented: bool = True,
   ) -> torch.Tensor | None:
-    """Fused conv1d + GDN via ``tokamax.ops.gated_delta_net``, or None."""
+    """Fused conv1d + GDN via ``tokamax.ops.gated_delta_net``, or None.
+
+    ``allow_tiled`` / ``allow_segmented`` select the Pallas conv kernel
+    variants when ``fused_gdn_pallas_conv`` (see ``causal_conv_silu``).
+    """
     if not self.use_fused_gdn:  # Guards direct callers.
       return None
     width = conv_q_weight_C1W.shape[-1]
@@ -1277,6 +1342,9 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
         key_head_dim=key_head_dim,
         value_head_dim=value_head_dim,
         chunk_size=self.gdn_chunk_size or _KERNEL_CHUNK,
+        pallas_conv=self.fused_gdn_pallas_conv,
+        allow_tiled=allow_tiled,
+        allow_segmented=allow_segmented,
     )
 
   def recurrence(

@@ -176,6 +176,13 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # run cannot resume across a flip of this flag.
   # https://github.com/google-pytorch/torchtitan/issues/21
   use_scan_layers: bool = False
+  # With use_scan_layers: run the decoder layers as consecutive scans of these
+  # many layers, each with its own stacks, for models whose layers are not all
+  # the same shape, e.g. (3, 58) for DeepSeek-V3 671B's dense then MoE layers.
+  # Empty: one scan over every layer. Optimizer state is keyed by these stacks,
+  # so a run resumes only under the same lengths; other lengths fail at load.
+  # Model checkpoints load either way.
+  scan_segment_lengths: tuple[int, ...] = ()
   # Make each layer's local parameter gradients a dependency of the next
   # layer's recomputation. This prevents XLA from starting the next layer and
   # retaining both layers' recompute workspaces at once. It can lower peak HBM
@@ -198,6 +205,13 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # slice. Patterns match parameter FQNs; an empty tuple disables the rewrite.
   fsdp_allreduce_slice_parameter_patterns: tuple[str, ...] = ()
   fsdp_allreduce_slice_max_input_bytes: int = 0
+  # With scan: in each scan body, bundle each layer's gradient reduce-scatters
+  # whose input is at most this many bytes into one reduce-scatter. 0 disables.
+  scan_bucket_reduce_scatter_max_input_bytes: int = 0
+  # With the above: split a layer's bucket into buckets of at most this many
+  # bytes; 0 = one bucket. 512 MiB keeps a Qwen3.5-397B layer's dense grads
+  # (256 MiB in bf16) in one bucket and bounds the extra buffer for bigger ones.
+  scan_bucket_reduce_scatter_max_bucket_bytes: int = 512 * 1024**2
   # Accumulate microbatch gradients with one grouped ``torch._foreach_add_``
   # per dtype/device instead of one add per parameter.
   foreach_grad_accum: bool = False
@@ -469,12 +483,40 @@ def apply_tpu_graph_trainer_model_transforms(
     )
   _validate_tpu_selective(config)
   _validate_scan_offload(config)
+  bucket_bytes = compile_config.scan_bucket_reduce_scatter_max_input_bytes
+  if compile_config.scan_bucket_reduce_scatter_max_bucket_bytes < 0:
+    raise ValueError(
+        "compile.scan_bucket_reduce_scatter_max_bucket_bytes must be 0 or positive"
+    )
+  if bucket_bytes < 0 or (
+      bucket_bytes
+      and not (compile_config.use_scan_layers and compile_config.enable_passes)
+  ):
+    raise ValueError(
+        "compile.scan_bucket_reduce_scatter_max_input_bytes must be 0, or "
+        "positive with --compile.use-scan-layers and compile.enable_passes"
+    )
   _validate_offload_gdn_layers(config)
 
   if not compile_config.use_scan_layers:
+    if compile_config.scan_segment_lengths:
+      raise ValueError(
+          "compile.scan_segment_lengths only applies with "
+          "--compile.use-scan-layers"
+      )
     return
 
   check_scan_parallelism(config.parallelism)
+  if (
+      compile_config.scan_segment_lengths
+      and config.parallelism.expert_parallel_degree > 1
+  ):
+    # `shard_expert_stacks` shards the one expert holder, `layer_expert_stacks`.
+    # Segments put theirs on `layer_expert_stacks_<i>`, which it would skip,
+    # leaving the routed experts on the dense FSDP mesh.
+    raise ValueError(
+        "compile.scan_segment_lengths does not support expert parallelism yet"
+    )
   assert config.model_spec is not None
   orig_parallelize_fn = config.model_spec.parallelize_fn
   assert orig_parallelize_fn is not None
@@ -505,6 +547,7 @@ def apply_tpu_graph_trainer_model_transforms(
           save_regions=tuple(compile_config.save_regions)
           if memory_policy in ("tpu_selective", "tpu_selective_and_offload")
           else (),
+          segment_lengths=tuple(compile_config.scan_segment_lengths),
       ),
       parallelize_fn=parallelize_fn_with_shard_dims,
   )

@@ -6,11 +6,27 @@ writes it anyway, and a scan body cannot write to a tensor it closed over.
 """
 
 from dataclasses import dataclass, replace
+import logging
 
 import torch
 
 from torchtitan.config import derive, override
 from torchtitan.models.common.moe import MoE, TokenChoiceTopKRouter
+from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
+
+logger = logging.getLogger(__name__)
+
+
+def _counter_or_throwaway(name: str, value):
+  """Returns `value`, or a throwaway of its shape for `tokens_per_expert_E`."""
+  if name != "tokens_per_expert_E":
+    return value
+  # The base class's `add_` has to land on a tensor allocated *inside* the
+  # scan body. Swapping `_buffers` around the call instead would not do: that
+  # is a mutation of state the body closed over, which is the very thing a
+  # higher-order op rejects. A plain property cannot do this either --
+  # `register_buffer` probes `hasattr` and would refuse the name.
+  return torch.zeros_like(value)
 
 
 class TpuDiscardedTokenCounterRouter(TokenChoiceTopKRouter):
@@ -26,15 +42,30 @@ class TpuDiscardedTokenCounterRouter(TokenChoiceTopKRouter):
     pass
 
   def __getattr__(self, name: str):
-    value = super().__getattr__(name)
-    if name != "tokens_per_expert_E":
-      return value
-    # The base class's `add_` has to land on a tensor allocated *inside* the
-    # scan body. Swapping `_buffers` around the call instead would not do: that
-    # is a mutation of state the body closed over, which is the very thing a
-    # higher-order op rejects. A plain property cannot do this either --
-    # `register_buffer` probes `hasattr` and would refuse the name.
-    return torch.zeros_like(value)
+    return _counter_or_throwaway(name, super().__getattr__(name))
+
+
+class TpuDiscardedTokenCounterDeepSeekV3Router(DeepSeekV3Router):
+  """`DeepSeekV3Router` that hands out a throwaway in place of its counter.
+
+  As `TpuDiscardedTokenCounterRouter`, for DeepSeek-V3's router subclass: the
+  counter write it inherits is the same one.
+  """
+
+  @dataclass(kw_only=True, slots=True)
+  class Config(DeepSeekV3Router.Config):
+    pass
+
+  def __getattr__(self, name: str):
+    return _counter_or_throwaway(name, super().__getattr__(name))
+
+
+# Router config type -> its counter-discarding replacement. Exact types only: a
+# subclass may read the counter or change how it is written.
+_DISCARDING_ROUTER_CONFIGS = {
+    TokenChoiceTopKRouter.Config: TpuDiscardedTokenCounterRouter.Config,
+    DeepSeekV3Router.Config: TpuDiscardedTokenCounterDeepSeekV3Router.Config,
+}
 
 
 class TpuDiscardedTokenCounterMoE(MoE):
@@ -67,17 +98,22 @@ def tpu_discarded_token_counter(
   config = derive(config, TpuDiscardedTokenCounterMoE.Config)
   # With a coefficient the expert-bias hook reads the counter, so it must
   # accumulate; the counter moved from MoE to the router upstream (d34a13fd).
-  if config.load_balance_coeff is None and (
-      type(config.router) is TokenChoiceTopKRouter.Config
-  ):
-    config = replace(
-        config,
-        router=derive(config.router, TpuDiscardedTokenCounterRouter.Config),
-    )
+  if config.load_balance_coeff is None:
+    discarding = _DISCARDING_ROUTER_CONFIGS.get(type(config.router))
+    if discarding is None:
+      # The router keeps writing its counter, which a scan body rejects.
+      logger.warning(
+          "tpu_discarded_token_counter does not know router %s; its token"
+          " counter is still written",
+          type(config.router).__qualname__,
+      )
+    else:
+      config = replace(config, router=derive(config.router, discarding))
   return config
 
 
 __all__ = [
+    "TpuDiscardedTokenCounterDeepSeekV3Router",
     "TpuDiscardedTokenCounterMoE",
     "TpuDiscardedTokenCounterRouter",
     "tpu_discarded_token_counter",

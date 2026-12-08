@@ -195,6 +195,14 @@ class GraphTrainerCompileConfig(CompileConfig):
     """Use AutoParallelGraph (ILP solver-based SPMD sharding) instead of
     manual TP/FSDP/EP. Forces the AOT compilation path internally."""
 
+    max_traced_shapes: int = 1
+    """Maximum number of distinct step input shapes cached in ``GraphTrainer``.
+
+    Default ``1`` keeps single-shape behavior and rejects shape changes. Raising
+    this lets ``GraphTrainer`` and ``TpuGraphTrainer`` trace, compile, and cache
+    one step graph per distinct input shape/dtype signature.
+    """
+
 
 def validate_autoparallel_config(
     compile_config: GraphTrainerCompileConfig,

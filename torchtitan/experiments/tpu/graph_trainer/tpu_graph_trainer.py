@@ -592,7 +592,10 @@ class TpuGraphTrainer(GraphTrainer):
         from torchtitan.experiments.graph_trainer.remove_noop_passes import (
             remove_parameter_gradient_markers_pass,
         )
-        if self._traced_step is None:
+        cache_key = self._trace_cache_key(
+            inputs, labels, global_valid_tokens, extra_kwargs
+        )
+        if self._activate_traced_step(cache_key):
             if self.config.compile.precompile_artifact_dir:
                 self._load_precompiled_fx_trace(model)
             else:
@@ -647,6 +650,7 @@ class TpuGraphTrainer(GraphTrainer):
                 self._traced_step.gm = self._graph_splitter.split_and_compile(
                     self._traced_step
                 )
+            self._store_traced_step(cache_key)
         with self.train_context():
             outputs = run_traced(self._traced_step, module=model)(
                 inputs,
@@ -713,7 +717,10 @@ class TpuGraphTrainer(GraphTrainer):
             labels[0].numel() if isinstance(labels, tuple) else labels.numel()
         )
 
-        if self._traced_step is None:
+        cache_key = self._trace_cache_key(
+            inputs, labels, global_valid_tokens, extra_kwargs
+        )
+        if self._activate_traced_step(cache_key):
             maybe_register_blockmask_pytree_node()
             param_fqns = list(self._optstate_param_fqns)
             betas = tuple(self.optimizers.optimizers[0].param_groups[0]["betas"])
@@ -760,6 +767,7 @@ class TpuGraphTrainer(GraphTrainer):
                 passes,
                 compile_config=self.config.compile,
             )
+            self._store_traced_step(cache_key)
 
         with self.train_context():
             outputs = run_traced(self._traced_step, module=model)(

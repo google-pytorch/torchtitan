@@ -2543,6 +2543,70 @@ class ForeachGradAccumulationTest(absltest.TestCase):
         self.assertEqual(foreach.call_count, int(enabled))
         self.assertEqual(per_param.call_count, int(not enabled))
 
+  def test_multi_shape_trace_cache_reuses_and_bounds_shapes(self) -> None:
+    import contextlib
+
+    model = nn.Linear(4, 3, bias=False)
+    params = tuple(p for p in model.parameters() if p.requires_grad)
+
+    def build_stub(max_traced_shapes: int, pass_pipeline: str = "none"):
+      trainer = object.__new__(TpuGraphTrainer)
+      trainer._traced_step = None
+      trainer._graph_runner = None
+      trainer._traced_steps = {}
+      trainer._collect_moe_routing_metrics = False
+      trainer._ep_drop_stats_enabled = False
+      trainer.train_context = contextlib.nullcontext
+      trainer.parallel_dims = None
+      trainer.loss_fn = (
+          lambda pred, labels, *, global_valid_tokens: pred.sum()
+          / global_valid_tokens
+      )
+      trainer._graph_splitter = SimpleNamespace(enabled=False)
+      trainer._prepare_trace_inputs = None
+      trainer._prepare_trace_call_inputs = None
+      trainer.config = SimpleNamespace(
+          compile=TpuGraphTrainerCompileConfig(
+              enable=False,
+              enable_passes=False,
+              pass_pipeline=pass_pipeline,
+              max_traced_shapes=max_traced_shapes,
+          )
+      )
+      return trainer
+
+    t1 = build_stub(max_traced_shapes=1)
+    x4 = torch.randn(4, 4)
+    y4 = torch.zeros(4, 3)
+    vt = torch.tensor(4.0)
+    loss4 = t1._make_fx_forward_backward_step(model, x4, y4, vt, params, {})
+    self.assertEqual(loss4.ndim, 0)
+    self.assertLen(t1._traced_steps, 1)
+    # Different token value with the same shape hits the single cached trace.
+    t1._make_fx_forward_backward_step(model, x4, y4, torch.tensor(8.0), params, {})
+    self.assertLen(t1._traced_steps, 1)
+    # A second shape fails when max_traced_shapes=1.
+    x6 = torch.randn(6, 4)
+    y6 = torch.zeros(6, 3)
+    with self.assertRaisesRegex(RuntimeError, "max_traced_shapes=1"):
+      t1._make_fx_forward_backward_step(model, x6, y6, vt, params, {})
+
+    # With max_traced_shapes=2, both shapes trace once and reuse on alternating calls.
+    t2 = build_stub(max_traced_shapes=2)
+    with mock.patch(
+        "torchtitan.experiments.graph_trainer.make_fx_tracer.minimal_fx_tracer",
+        wraps=__import__(
+            "torchtitan.experiments.graph_trainer.make_fx_tracer",
+            fromlist=["minimal_fx_tracer"],
+        ).minimal_fx_tracer,
+    ) as trace_spy:
+      t2._make_fx_forward_backward_step(model, x4, y4, vt, params, {})
+      t2._make_fx_forward_backward_step(model, x6, y6, vt, params, {})
+      t2._make_fx_forward_backward_step(model, x4, y4, torch.tensor(2.0), params, {})
+      t2._make_fx_forward_backward_step(model, x6, y6, torch.tensor(3.0), params, {})
+    self.assertEqual(trace_spy.call_count, 2)
+    self.assertLen(t2._traced_steps, 2)
+
 
 if __name__ == "__main__":
   absltest.main()

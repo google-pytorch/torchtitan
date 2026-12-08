@@ -10,6 +10,7 @@ from typing import Any, cast, NamedTuple
 
 import torch
 import torch.nn as nn
+import torch.utils._pytree as pytree
 
 from torchtitan.components.optimizer.optimizer import (
     collect_moe_routing_metric_tensors,
@@ -56,6 +57,16 @@ from torchtitan.observability import structured_logger as sl
 from torchtitan.protocols import BaseModel
 from torchtitan.tools.logging import logger
 from torchtitan.trainer import Trainer
+
+
+def _leaf_cache_signature(leaf: Any) -> Any:
+    if isinstance(leaf, torch.Tensor):
+        return (torch.Tensor, tuple(leaf.shape), leaf.dtype, leaf.device.type)
+    try:
+        hash(leaf)
+        return (type(leaf), leaf)
+    except TypeError:
+        return (type(leaf), id(leaf))
 
 
 def _maybe_apply_numa_binding(device_index: int, device_type: str) -> None:
@@ -179,9 +190,23 @@ class GraphTrainer(Trainer):
 
         _maybe_apply_numa_binding(self.device.index, self.device.type)
 
-        # Lazy state for aot_fx_trace mode
+        # Lazy state for aot_fx_trace mode, keyed by _trace_cache_key.
+        if self.config.compile.max_traced_shapes < 1:
+            raise ValueError(
+                "compile.max_traced_shapes must be >= 1, got "
+                f"{self.config.compile.max_traced_shapes}"
+            )
+        if (
+            self.config.compile.precompile_artifact_dir
+            and self.config.compile.max_traced_shapes > 1
+        ):
+            raise ValueError(
+                "compile.max_traced_shapes > 1 does not support "
+                "compile.precompile_artifact_dir"
+            )
         self._traced_step: TracedResult | None = None
         self._graph_runner: GraphRunner | None = None
+        self._traced_steps: dict[Any, tuple[TracedResult, GraphRunner | None]] = {}
         self._trainable_params: tuple[torch.Tensor, ...] | None = None
         self._graph_gradient_state: GraphGradientState | None = None
         # The loss function's metrics from the latest forward_backward_step
@@ -285,6 +310,52 @@ class GraphTrainer(Trainer):
             ),
         )
 
+    def _trace_cache_key(
+        self,
+        inputs: torch.Tensor | tuple[torch.Tensor, ...],
+        labels: Any,
+        global_valid_tokens: torch.Tensor,
+        extra_kwargs: dict[str, Any],
+    ) -> Any:
+        """Cache key for the traced step: flattened pytree structure and leaf shapes/dtypes."""
+        flat, spec = pytree.tree_flatten(
+            (inputs, labels, global_valid_tokens, extra_kwargs)
+        )
+        sigs = tuple(_leaf_cache_signature(x) for x in flat)
+        return (spec, sigs)
+
+    def _activate_traced_step(self, cache_key: Any) -> bool:
+        """Select cached ``(_traced_step, _graph_runner)`` for ``cache_key``; return True if tracing is needed."""
+        cache = getattr(self, "_traced_steps", None)
+        if cache is None:
+            # Bare object.__new__ test stubs bypass __init__ and pre-populate _traced_step.
+            return getattr(self, "_traced_step", None) is None
+        if cache_key in cache:
+            self._traced_step, self._graph_runner = cache[cache_key]
+            return False
+        max_shapes = int(getattr(self.config.compile, "max_traced_shapes", 1))
+        if len(cache) >= max_shapes:
+            raise RuntimeError(
+                f"GraphTrainer already cached {len(cache)} shape(s) "
+                f"(compile.max_traced_shapes={max_shapes}); cannot trace new "
+                f"input shape {cache_key}. Raise --compile.max_traced_shapes or "
+                "bucket inputs into fewer shapes."
+            )
+        logger.info(
+            "GraphTrainer tracing new input shape (%d/%d): %s",
+            len(cache) + 1,
+            max_shapes,
+            cache_key,
+        )
+        self._traced_step = None
+        self._graph_runner = None
+        return True
+
+    def _store_traced_step(self, cache_key: Any) -> None:
+        cache = getattr(self, "_traced_steps", None)
+        if cache is not None and self._traced_step is not None:
+            cache[cache_key] = (self._traced_step, self._graph_runner)
+
     def _make_fx_forward_backward_step(
         self,
         model: nn.Module,
@@ -298,7 +369,10 @@ class GraphTrainer(Trainer):
         gradient_state = self._graph_gradient_state
         if gradient_state is not None:
             gradient_state.prepare_for_backward()
-        if self._traced_step is None:
+        cache_key = self._trace_cache_key(
+            inputs, labels, global_valid_tokens, extra_kwargs
+        )
+        if self._activate_traced_step(cache_key):
             if self.config.compile.precompile_artifact_dir:
                 self._load_precompiled_fx_trace(
                     model,
@@ -351,6 +425,7 @@ class GraphTrainer(Trainer):
                 compile_config=self.config.compile,
                 respect_disable_passes=self.config.compile.enable_passes,
             )
+            self._store_traced_step(cache_key)
         assert self._traced_step is not None
         if self._graph_runner is None:
             runtime_meshes = ()
@@ -368,6 +443,7 @@ class GraphTrainer(Trainer):
                 ),
                 runtime_meshes=runtime_meshes,
             )
+            self._store_traced_step(cache_key)
         with self.train_context():
             outputs = self._graph_runner(
                 inputs,
@@ -488,6 +564,8 @@ class GraphTrainer(Trainer):
         super().close()
 
         self._graph_runner = None
+        if hasattr(self, "_traced_steps"):
+            self._traced_steps.clear()
         self._trainable_params = None
 
         # See Note [explicit cudagraph teardown] in cudagraph.py

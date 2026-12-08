@@ -471,7 +471,7 @@ def _bwd_kernel(
       kb = 2 * NUM_LANES * h
       dkv_ref[:, kb:kb + NUM_LANES] = dk_scr[h, :, :NUM_LANES].astype(dkv_ref.dtype)
       dkv_ref[:, kb + NUM_LANES:kb + 2 * NUM_LANES] = dv_scr[h].astype(dkv_ref.dtype)
-      dk_pe_ref[h] = dk_scr[h, :, pe].astype(dk_pe_ref.dtype)
+    dk_pe_ref[...] = sum(dk_scr[h, :, pe] for h in range(heads))
 
   @pl.when(ql_ref[t] == 1)
   def _store_dq():
@@ -524,7 +524,7 @@ def _bwd_dkv_kernel(
       kb = 2 * NUM_LANES * h
       dkv_ref[:, kb:kb + NUM_LANES] = dk_scr[h, :, :NUM_LANES].astype(dkv_ref.dtype)
       dkv_ref[:, kb + NUM_LANES:kb + 2 * NUM_LANES] = dv_scr[h].astype(dkv_ref.dtype)
-      dk_pe_ref[h] = dk_scr[h, :, pe].astype(dk_pe_ref.dtype)
+    dk_pe_ref[...] = sum(dk_scr[h, :, pe] for h in range(heads))
 
 
 def _bwd_dq_kernel(
@@ -618,7 +618,7 @@ def _fused_bwd_vmem_bytes(s, block_q, block_kv, heads, dr, itemsize):
   tiles = 2 * (block_q * q_w * itemsize                         # q
                + 2 * block_kv * heads * 2 * NUM_LANES * itemsize  # kv, dkv
                + block_q * heads * NUM_LANES * itemsize         # do
-               + heads * block_kv * NUM_LANES * 4)              # dk_pe
+               + block_kv * NUM_LANES * 4)                      # dk_pe
   scratch = (heads * block_kv * 3 * NUM_LANES * 4                # dk, dv
              + (block_q + block_kv) * 2 * NUM_LANES * itemsize)  # packed q, k
   return resident + tiles + scratch
@@ -847,14 +847,14 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
   ]
   dkv_out_specs = [
       pl.BlockSpec((None, block_kv, heads * width), _sched_spec(lambda g, b_, i, j: (b_, j, g))),
-      pl.BlockSpec((None, heads, block_kv, dr), _sched_spec(lambda g, b_, i, j: (b_, g, j, 0))),
+      pl.BlockSpec((None, None, block_kv, dr), _sched_spec(lambda g, b_, i, j: (b_, g, j, 0))),
   ]
   dkv_shapes = [jax.ShapeDtypeStruct(kv.shape, kv.dtype),
-                jax.ShapeDtypeStruct((b, h, s, dr), jnp.float32)]
+                jax.ShapeDtypeStruct((b, h // heads, s, dr), jnp.float32)]
   dkv_scratch = [pltpu.VMEM((heads, block_kv, width), jnp.float32),
                  pltpu.VMEM((heads, block_kv, NUM_LANES), jnp.float32)]
   in_bytes = sum(x.size * x.dtype.itemsize for x in operands)
-  out_bytes = (2 * kv.size + q.size) * q.dtype.itemsize + b * h * s * dr * 4
+  out_bytes = (2 * kv.size + q.size) * q.dtype.itemsize + b * (h // heads) * s * dr * 4
 
   def cost(num_steps, matmuls):
     tile_heads = num_steps * h

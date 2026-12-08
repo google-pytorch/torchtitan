@@ -1355,9 +1355,10 @@ def qwen3_moe_235b_scan() -> TpuGraphTrainer.Config:
   _use_global_batch_aux_loss(cfg)
   _scale_routes_before_down_proj(cfg)
   _use_q235_tokamax_attention(cfg)
-  # Clearing the coeff does not stop `MoE.forward` accumulating into a counter
-  # nothing reads, and a scan body cannot write to a tensor it closed over.
-  # TODO(#22): delete once `MoE.forward` guards that write.
+  # Clearing the coeff does not stop the router's forward accumulating into a
+  # counter nothing reads, and a scan body cannot write to a tensor it closed
+  # over.
+  # TODO(#22): delete once `TokenChoiceTopKRouter.forward` guards that write.
   cfg.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)
   for _, experts, _, _ in model_config.traverse(TpuGroupedExperts.Config):
     experts.use_pallas_grouped_mm = True

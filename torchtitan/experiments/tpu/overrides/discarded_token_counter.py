@@ -3,6 +3,12 @@
 The counter only ever feeds the expert-bias update, so with no
 `load_balance_coeff` nothing reads it -- but `TokenChoiceTopKRouter.forward`
 writes it anyway, and a scan body cannot write to a tensor it closed over.
+
+The override claims exact `MoE.Config` nodes only; MoE subclasses (Gemma4MoE,
+GptOssMoE, KimiLatentMoE) are not claimed and keep writing their counter. In a
+claimed MoE the router is replaced when its exact type is a key of
+`_DISCARDING_ROUTER_CONFIGS`; for any other router the override logs a warning
+and the counter is still written.
 """
 
 from dataclasses import dataclass, replace
@@ -18,64 +24,62 @@ from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
 logger = logging.getLogger(__name__)
 
 
-def _counter_or_throwaway(name: str, value):
-  """Returns `value`, or a throwaway of its shape for `tokens_per_expert_E`."""
-  if name != "tokens_per_expert_E":
-    return value
-  # The base class's `add_` has to land on a tensor allocated *inside* the
-  # scan body. Swapping `_buffers` around the call instead would not do: that
-  # is a mutation of state the body closed over, which is the very thing a
-  # higher-order op rejects. A plain property cannot do this either --
-  # `register_buffer` probes `hasattr` and would refuse the name.
-  return torch.zeros_like(value)
+class _DiscardedTokenCounterMixin:
+  """Hands out a throwaway in place of a router's `tokens_per_expert_E`.
 
-
-class TpuDiscardedTokenCounterRouter(TokenChoiceTopKRouter):
-  """`TokenChoiceTopKRouter` that hands out a throwaway in place of its counter.
-
-  Only the `tokens_per_expert_E` attribute differs. Every parameter, buffer, and
-  checkpoint key is inherited unchanged, and the output is bit-identical to the
-  base class.
+  Mixed in ahead of a router class. Only the `tokens_per_expert_E` attribute
+  differs: every parameter, buffer, and checkpoint key is inherited unchanged,
+  and the output is bit-identical to the router class.
   """
+
+  def __getattr__(self, name: str):
+    value = super().__getattr__(name)
+    if name != "tokens_per_expert_E":
+      return value
+    # The router's `add_` has to land on a tensor allocated *inside* the scan
+    # body. Swapping `_buffers` around the call instead would not do: that is
+    # a mutation of state the body closed over, which is the very thing a
+    # higher-order op rejects. A plain property cannot do this either --
+    # `register_buffer` probes `hasattr` and would refuse the name.
+    return torch.zeros_like(value)
+
+
+class TpuDiscardedTokenCounterRouter(
+    _DiscardedTokenCounterMixin, TokenChoiceTopKRouter
+):
+  """`TokenChoiceTopKRouter` that discards its token counter."""
 
   @dataclass(kw_only=True, slots=True)
   class Config(TokenChoiceTopKRouter.Config):
     pass
 
-  def __getattr__(self, name: str):
-    return _counter_or_throwaway(name, super().__getattr__(name))
 
+class TpuDiscardedTokenCounterDeepSeekV3Router(
+    _DiscardedTokenCounterMixin, DeepSeekV3Router
+):
+  """`DeepSeekV3Router` that discards its token counter.
 
-class TpuDiscardedTokenCounterDeepSeekV3Router(DeepSeekV3Router):
-  """`DeepSeekV3Router` that hands out a throwaway in place of its counter.
-
-  As `TpuDiscardedTokenCounterRouter`, for DeepSeek-V3's router subclass: the
-  counter write it inherits is the same one.
+  The counter write DeepSeek-V3's router subclass inherits is the same one.
   """
 
   @dataclass(kw_only=True, slots=True)
   class Config(DeepSeekV3Router.Config):
     pass
 
-  def __getattr__(self, name: str):
-    return _counter_or_throwaway(name, super().__getattr__(name))
 
+class TpuDiscardedTokenCounterTpuRouter(
+    _DiscardedTokenCounterMixin, TpuTokenChoiceTopKRouter
+):
+  """`TpuTokenChoiceTopKRouter` that discards its token counter.
 
-class TpuDiscardedTokenCounterTpuRouter(TpuTokenChoiceTopKRouter):
-  """`TpuTokenChoiceTopKRouter` that hands out a throwaway in place of its counter.
-
-  As `TpuDiscardedTokenCounterRouter`, for the TPU router that
-  `TpuRouterConverter` selects (the Qwen3.5 and Qwen3.8 MoE recipes): it only
-  changes the top-k score gather, which this class and its `vpu_gather_bwd`
-  config field keep.
+  For the TPU router that `TpuRouterConverter` selects (the Qwen3.5 and
+  Qwen3.8 MoE recipes): it only changes the top-k score gather, which this
+  class and its `vpu_gather_bwd` config field keep.
   """
 
   @dataclass(kw_only=True, slots=True)
   class Config(TpuTokenChoiceTopKRouter.Config):
     pass
-
-  def __getattr__(self, name: str):
-    return _counter_or_throwaway(name, super().__getattr__(name))
 
 
 # Router config type -> its counter-discarding replacement. Exact types only: a
@@ -91,7 +95,7 @@ class TpuDiscardedTokenCounterMoE(MoE):
   """`MoE` whose router discards the token counter when nothing reads it.
 
   Kept as the override's target type so recipes and tests can detect it; the
-  behavior lives in `TpuDiscardedTokenCounterRouter`.
+  behavior lives in the routers of `_DISCARDING_ROUTER_CONFIGS`.
   """
 
   @dataclass(kw_only=True, slots=True)

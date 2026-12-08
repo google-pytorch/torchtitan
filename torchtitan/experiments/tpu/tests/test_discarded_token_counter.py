@@ -36,9 +36,13 @@ _TOKENS = _BATCH * _SEQ
 
 
 def _moe_config(
-    *, load_balance_coeff: float | None, router_cls=TokenChoiceTopKRouter
+    *,
+    load_balance_coeff: float | None,
+    router_cls=TokenChoiceTopKRouter,
+    aux_loss: bool | None = None,
 ) -> MoE.Config:
-  aux = load_balance_coeff is None
+  """An MoE config; by default with the fork's aux loss iff there is no coeff."""
+  aux = load_balance_coeff is None if aux_loss is None else aux_loss
   config = make_moe_config(
       num_experts=_NUM_EXPERTS,
       load_balance_coeff=load_balance_coeff,
@@ -132,6 +136,48 @@ class TpuDiscardedTokenCounterMoETest(parameterized.TestCase):
     self.assertEqual(counter.sum().item(), 0)
     self.assertEqual(
         base.router.tokens_per_expert_E.sum().item(), _TOKENS * _TOP_K
+    )
+
+  @parameterized.product(
+      router_cls=(
+          TokenChoiceTopKRouter,
+          DeepSeekV3Router,
+          TpuTokenChoiceTopKRouter,
+      ),
+      aux_loss=(False, True),
+  )
+  def test_router_counter_is_discarded_with_a_padding_mask(
+      self, router_cls, aux_loss
+  ):
+    """Also without an aux loss (counts by `histc`) and with padded tokens."""
+    torch.manual_seed(0)
+    base = _moe_config(
+        load_balance_coeff=None, router_cls=router_cls, aux_loss=aux_loss
+    ).build()
+    for p in base.parameters():
+      nn.init.normal_(p, std=0.02)
+    overridden = tpu_discarded_token_counter(
+        _moe_config(
+            load_balance_coeff=None, router_cls=router_cls, aux_loss=aux_loss
+        )
+    ).build()
+    overridden.load_state_dict(base.state_dict())
+    self.assertEqual(base.router.build_routing_map, aux_loss)
+
+    x = torch.randn(_TOKENS, _DIM)
+    padding_mask = torch.zeros(_TOKENS, dtype=torch.bool)
+    padding_mask[-3:] = True
+    torch.testing.assert_close(
+        overridden(x, padding_mask_T=padding_mask),
+        base(x, padding_mask_T=padding_mask),
+        rtol=0,
+        atol=0,
+    )
+    counter = overridden.router._buffers["tokens_per_expert_E"]  # pylint: disable=protected-access
+    self.assertEqual(counter.sum().item(), 0)
+    # The base router counts the tokens that are not padding.
+    self.assertEqual(
+        base.router.tokens_per_expert_E.sum().item(), (_TOKENS - 3) * _TOP_K
     )
 
   def test_tpu_router_keeps_its_gather_option(self):

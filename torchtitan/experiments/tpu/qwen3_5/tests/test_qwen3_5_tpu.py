@@ -2840,6 +2840,18 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     )
     self.assertGreater(float(counted[4:].abs().max().item()), 0.0)
     torch.testing.assert_close(counted[:4], ref.detach())
+    # A mask with one entry per token but another shape is reshaped to the
+    # token axis, with or without the opt-in.
+    counting.router.tokens_per_expert_E.zero_()
+    reshaped = counting(x.detach(), padding_mask_T=padding_mask.view(2, 3))
+    torch.testing.assert_close(reshaped, counted, rtol=0, atol=0)
+    self.assertEqual(
+        float(counting.router.tokens_per_expert_E.sum().item()), 8.0
+    )
+    with self.assertRaisesRegex(ValueError, "one entry per token"):
+      counting(x.detach(), padding_mask_T=padding_mask[:5])
+    with self.assertRaisesRegex(ValueError, "dtype bool"):
+      counting(x.detach(), padding_mask_T=padding_mask.int())
 
   def test_moe_recipe_uses_tpu_router(self):
     """The TPU MoE converters select the TPU router, with the VPU gather off."""

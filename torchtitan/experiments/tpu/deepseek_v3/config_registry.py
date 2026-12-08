@@ -104,8 +104,8 @@ def _disable_expert_bias_balancer(config: TPUTrainerConfig) -> None:
   """Turn off the expert-bias balancer, keeping DeepSeek's aux loss.
 
   The balancer (``load_balance_coeff``) updates ``expert_bias`` in place from
-  a counter that ``MoE.forward`` accumulates; neither has been exercised on the
-  TPU graph path. DeepSeek-V3's own microbatch-wise aux loss (coeff 1e-3,
+  a counter that the router's forward accumulates; neither has been exercised
+  on the TPU graph path. DeepSeek-V3's own microbatch-wise aux loss (coeff 1e-3,
   computed locally with no collective) stays on. This is a numerics change
   against upstream: recipes that call this are labelled as such.
   """
@@ -477,9 +477,10 @@ def _scan_dense_then_moe_layers(config: TpuGraphTrainer.Config) -> None:
   config.compile.memory_policy = "full_and_scan_offload"
   # The scan replaces the per-layer executables of the graph splitter.
   config.compile.graph_split = GraphSplitterConfig()
-  # With the balancer off nothing reads `tokens_per_expert_E`, but `MoE.forward`
-  # still adds to it, and a scan body cannot write to a tensor it closed over.
-  # TODO(#22): delete once `MoE.forward` guards that write.
+  # With the balancer off nothing reads `tokens_per_expert_E`, but the router's
+  # forward still adds to it, and a scan body cannot write to a tensor it
+  # closed over.
+  # TODO(#22): delete once `TokenChoiceTopKRouter.forward` guards that write.
   config.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)
   # The routing metrics stash tensors on the module, which a scan body cannot
   # do (https://github.com/google-pytorch/torchtitan/issues/28).

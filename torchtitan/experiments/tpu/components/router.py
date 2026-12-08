@@ -12,8 +12,8 @@ import spmd_types as spmd
 import torch
 
 from torchtitan.config import derive
-from torchtitan.models.common.moe import TokenChoiceTopKRouter
 from torchtitan.config.transform import ModelConfigConverter
+from torchtitan.models.common.moe import TokenChoiceTopKRouter
 
 
 class _DistinctRowGather(torch.autograd.Function):

@@ -319,27 +319,44 @@ class TestGemma4MoEPaddingMaskSharding(parameterized.TestCase):
   """A Gemma 4 MoE block moves ``padding_mask`` onto the MoE's token layout."""
 
   @parameterized.parameters(False, True)
-  def test_moe_blocks_declare_padding_mask_sharding(self, enable_ep):
+  def test_moe_blocks_declare_padding_mask_sharding(self, enable_sp):
     model_config = gemma4_moe_testmodel().model_spec.model
     set_gemma4_sharding_config(
-        model_config, enable_sp=True, enable_ep=enable_ep
+        model_config, enable_sp=enable_sp, enable_ep=False
     )
 
     moe_layers = [layer for layer in model_config.layers if layer.moe is not None]
     self.assertNotEmpty(moe_layers)
     for layer in moe_layers:
       sharding = layer.sharding_config
-      # The mask enters TP-replicated and leaves on the TP-sharded token axis.
+      # The mask enters TP-replicated. With sequence parallelism it leaves on
+      # the TP-sharded token axis; without, it stays as it entered.
       self.assertEqual(
           _per_axis_types(sharding.in_src_shardings["padding_mask"]),
           _per_axis_types(token_id_placement()),
       )
       self.assertEqual(
           _per_axis_types(sharding.in_dst_shardings["padding_mask"]),
-          _per_axis_types(token_id_placement(enable_sp=True)),
+          _per_axis_types(token_id_placement(enable_sp=enable_sp)),
+      )
+      self.assertEqual(
+          _per_axis_types(sharding.in_dst_shardings["padding_mask"])
+          == _per_axis_types(sharding.in_src_shardings["padding_mask"]),
+          not enable_sp,
       )
       # The block's own state sharding is kept.
       self.assertIn("layer_scalar", sharding.state_shardings)
+
+  def test_moe_rejects_skip_padding_tokens(self):
+    """`Gemma4MoE.forward` does not implement the inherited padding skip."""
+    model_config = gemma4_moe_testmodel().model_spec.model
+    moe_config = next(
+        layer.moe for layer in model_config.layers if layer.moe is not None
+    )
+    self.assertFalse(moe_config.skip_padding_tokens)
+    moe_config.skip_padding_tokens = True
+    with self.assertRaisesRegex(ValueError, "skip_padding_tokens"):
+      moe_config.build()
 
   def test_dense_blocks_declare_no_padding_mask_sharding(self):
     model_config = gemma4_debugmodel().model_spec.model

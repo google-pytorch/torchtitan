@@ -512,8 +512,8 @@ def test_local_dispatch_padding_mask_sentinel(reuse_inverse):
     x = torch.randn(6, 4, dtype=torch.bfloat16, generator=generator)
     x.requires_grad_()
     expert_ids = torch.randint(0, num_experts, (6, top_k), generator=generator)
-    # The router's padding_mask_T handling: padded routes get the sentinel expert
-    # id num_experts + 1 and a zero score.
+    # `MoE.forward` with `skip_padding_tokens`: padded routes get the sentinel
+    # expert id num_experts + 1 and a zero score.
     expert_ids = torch.where(is_real.reshape(-1, 1), expert_ids, num_experts + 1)
     scores = torch.rand(6, top_k, generator=generator)
     scores = torch.where(is_real.reshape(-1, 1), scores, 0.0)

@@ -19,7 +19,12 @@ from absl.testing import parameterized
 import torch
 from torch import nn
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
-from torchtitan.config import CompileConfig, TORCH_DTYPE_MAP, apply_overrides
+from torchtitan.config import (
+    CompileConfig,
+    OverrideConfig,
+    TORCH_DTYPE_MAP,
+    apply_overrides,
+)
 from torchtitan.config.manager import ConfigManager
 from torchtitan.experiments.graph_trainer import common_utils
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
@@ -103,7 +108,9 @@ from torchtitan.experiments.tpu.overrides.real_rope import (
     TpuRealArithmeticComplexRoPE,
 )
 from torchtitan.experiments.tpu.overrides.discarded_token_counter import (
+    TpuDiscardedTokenCounterDeepSeekV3Router,
     TpuDiscardedTokenCounterMoE,
+    TpuDiscardedTokenCounterRouter,
 )
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
 from torchtitan.experiments.tpu.components.qkv import TpuPackedQKVLinear
@@ -1455,6 +1462,50 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
             for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config)
         )
     )
+    # The counter is the router's, so the router is what stops writing it.
+    for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config):
+      self.assertIs(type(moe.router), TpuDiscardedTokenCounterRouter.Config)
+
+  @parameterized.named_parameters(
+      (
+          "deepseek_v3_proxy_scan",
+          deepseek_v3_config_registry,
+          "deepseek_v3_671b_proxy_scan",
+          TpuDiscardedTokenCounterDeepSeekV3Router,
+      ),
+      (
+          "deepseek_v3_fsdp_scan",
+          deepseek_v3_config_registry,
+          "deepseek_v3_671b_fsdp_scan_4x4x8",
+          TpuDiscardedTokenCounterDeepSeekV3Router,
+      ),
+      (
+          "qwen3_ep_testmodel",
+          qwen3_config_registry,
+          "graph_trainer_qwen3_moe_testmodel",
+          TpuDiscardedTokenCounterRouter,
+      ),
+  )
+  def test_scan_recipes_discard_the_router_token_counter(
+      self, registry, recipe: str, router_cls: type
+  ) -> None:
+    """Under scan no router of these recipes may write `tokens_per_expert_E`."""
+    config = getattr(registry, recipe)()
+    override = (
+        "torchtitan.experiments.tpu.overrides.discarded_token_counter"
+        ".tpu_discarded_token_counter"
+    )
+    self.assertIn(override, config.override.imports)
+
+    assert config.model_spec is not None
+    model_config = config.model_spec.model
+    # Only this override: the test is about which router each MoE ends up with.
+    apply_overrides(OverrideConfig(imports=[override]), model_config)
+    moes = list(model_config.traverse(MoE.Config))
+    self.assertNotEmpty(moes)
+    for _, moe, _, _ in moes:
+      self.assertIs(type(moe), TpuDiscardedTokenCounterMoE.Config)
+      self.assertIs(type(moe.router), router_cls.Config)
 
   def test_235b_splitter_uses_global_aux_loss(self) -> None:
     config = qwen3_moe_235b_fsdp_activation_offload_4x4x4()

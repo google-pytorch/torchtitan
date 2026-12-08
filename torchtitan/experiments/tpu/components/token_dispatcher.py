@@ -473,9 +473,9 @@ def _ring_of_experts_unavailable_message(reason: str) -> str:
 class _ScaleRouteWeights(torch.autograd.Function):
   """Scale expert outputs and fuse the FP32 route-score gradient reduction.
 
-  Routes with a zero score (padding under ``padding_mask_T``) produce exact
-  zeros and get zero gradients even if their expert rows are uninitialized (the
-  grouped matmuls skip the padded tail tiles).
+  Routes with a zero score (padding under ``MoE.Config.skip_padding_tokens``)
+  produce exact zeros and get zero gradients even if their expert rows are
+  uninitialized (the grouped matmuls skip the padded tail tiles).
   """
 
   @staticmethod

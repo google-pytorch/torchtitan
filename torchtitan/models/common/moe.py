@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Literal
 
 import spmd_types as spmd
 
@@ -1158,7 +1159,8 @@ class MoE(Module):
         # padded tokens are also routed to no expert: a zero score and a
         # sentinel expert id, which the grouped matmuls skip, and their input
         # and output rows are zeroed. EP=1 only: the EP transports do not
-        # support the sentinel id.
+        # support the sentinel id. Keep this field when merging upstream.
+        # TODO: upstream this so the divergence goes away.
         skip_padding_tokens: bool = False
 
     def __init__(self, config: Config):
@@ -1242,20 +1244,29 @@ class MoE(Module):
                     "padding sentinel expert id is not supported by the EP "
                     "transports"
                 )
+        if padding_mask_T is not None:
             if padding_mask_T.dtype != torch.bool:
                 raise ValueError(
                     "padding_mask_T must have dtype bool, "
                     f"got {padding_mask_T.dtype}."
                 )
-            num_tokens = x_TD.numel() // x_TD.shape[-1]
-            if padding_mask_T.numel() != num_tokens:
-                raise ValueError(
-                    f"padding_mask_T {tuple(padding_mask_T.shape)} must have "
-                    f"one entry per token of x_TD {tuple(x_TD.shape)} "
-                    f"({num_tokens} tokens); under TP/CP pass this rank's "
-                    "token shard."
-                )
-            padding_mask_T = padding_mask_T.reshape(x_TD.shape[:-1])
+            # Fork divergence from upstream pytorch/torchtitan: upstream passes
+            # the mask to the router as is, which requires the exact shape of
+            # the token axes. Here any mask with one entry per token is taken
+            # (a flat ``(T,)`` mask for ``(B, L, D)`` input, or ``(B, L)`` for
+            # flat input) and reshaped to the token axes. Keep when merging
+            # upstream.
+            if padding_mask_T.shape != x_TD.shape[:-1]:
+                num_tokens = x_TD.numel() // x_TD.shape[-1]
+                if padding_mask_T.numel() != num_tokens:
+                    raise ValueError(
+                        f"padding_mask_T {tuple(padding_mask_T.shape)} must "
+                        f"have one entry per token of x_TD {tuple(x_TD.shape)} "
+                        f"({num_tokens} tokens); under TP/CP pass this rank's "
+                        "token shard."
+                    )
+                padding_mask_T = padding_mask_T.reshape(x_TD.shape[:-1])
+        if padding_mask_T is not None and self.skip_padding_tokens:
             keep_T1 = ~padding_mask_T.unsqueeze(-1)
             # Padded tokens route to expert num_experts + 1 below, so the
             # grouped matmuls skip their tail tiles and leave those output

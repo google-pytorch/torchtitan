@@ -16,6 +16,7 @@ two BF16 output slabs in VMEM, so at large ``K x N`` (Qwen3-235B: 4096 x 1536
 is 105 MB) it tiles K with ``tgmm_tile_k``; the K slabs are independent, each
 re-reads the dOutput rows once.
 """
+
 import logging
 
 import jax

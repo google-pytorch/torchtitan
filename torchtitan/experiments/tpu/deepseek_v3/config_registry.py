@@ -26,6 +26,9 @@ from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExpertsConverter,
 )
 from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
+from torchtitan.experiments.tpu.components.remat_regions import (
+    ATTENTION_INDEXER_MASK,
+)
 from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuRoutedExpertsConverter,
     TpuTokenDispatcherConverter,
@@ -581,18 +584,27 @@ def deepseek_v3_671b_fsdp_scan_4x8x8_mla() -> TpuGraphTrainer.Config:
 
 
 def _add_v32_indexer(config: TpuGraphTrainer.Config) -> None:
-  """Turns a DeepSeek-V3 recipe into DeepSeek-V3.2 on the MLA kernel + top-k mask.
+  """Turns a DeepSeek-V3 scan recipe into DeepSeek-V3.2 on the MLA kernel + top-k mask.
 
   Every layer gets an indexer; each query keeps its ``indexer.topk`` best keys
   (MaxText ``indexer_topk``), passed to the MLA Splash kernel as a mask
   (``DeepSeekV32Attention(sparse_attention="mla")``, which calls the kernel
   itself, so no ``_use_mla_splash_kernel``). No indexer loss, as MaxText's
   stock V3.2 recipe (``indexer_loss_scaling_factor: 0``).
+
+  The indexer is made cheaper for scan's full recompute: the top-k threshold
+  comes from a bit search instead of a full sort (same mask), and each layer's
+  packed mask (``[B, S, 128]`` int32) is saved for the backward, so the
+  recompute does not re-run the indexer. ``tpu_selective_and_offload`` on scan
+  is ``full_and_scan_offload`` plus that save.
   """
   with_indexer(
       cast(DeepSeekV3Model.Config, config.model_spec.model),
       sparse_attention="mla",
+      threshold_search="bits",
   )
+  config.compile.memory_policy = "tpu_selective_and_offload"
+  config.compile.save_regions = (ATTENTION_INDEXER_MASK,)
 
 
 def deepseek_v32_671b_proxy_scan_mla() -> TpuGraphTrainer.Config:

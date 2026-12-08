@@ -480,6 +480,9 @@ class _RoEOverflowTail(torch.autograd.Function):
   ):
     if activation not in ("silu", "gelu_tanh"):
       raise ValueError(f"unsupported overflow activation {activation!r}")
+    num_sinks = sum(s is not None for s in (w1_sink, w3_sink, w2_sink))
+    if num_sinks not in (0, 3):
+      raise ValueError("pass all three overflow weight gradient sinks or none")
     partial = partial.contiguous()
     x_all = x_all.contiguous()
     scores_flat_M = scores_flat_M.contiguous()
@@ -514,9 +517,7 @@ class _RoEOverflowTail(torch.autograd.Function):
         start_offset_1,
     )
     ctx.cfg = static
-    ctx.to_sinks = w1_sink is not None
-    if ctx.to_sinks and (w3_sink is None or w2_sink is None):
-      raise ValueError("pass all three overflow weight gradient sinks or none")
+    ctx.to_sinks = num_sinks == 3
     return out
 
   @staticmethod

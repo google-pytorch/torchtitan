@@ -30,24 +30,24 @@ def _reference_swiglu_mlp(
     group_sizes: torch.Tensor,
     row_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-  """Pure-PyTorch FP32 reference over active expert segments."""
+  """Pure-PyTorch reference matching BF16 GEMMs with FP32 SwiGLU + row_scale."""
   f_dim = w2.shape[1]
-  out = torch.zeros_like(x, dtype=torch.float32)
+  out = torch.zeros_like(x)
   offset = 0
   for expert_idx, count in enumerate(group_sizes.tolist()):
     if count == 0:
       continue
-    x_e = x[offset : offset + count].float()
-    w1_e = w13[expert_idx, :, :f_dim].float()
-    w3_e = w13[expert_idx, :, f_dim:].float()
-    w2_e = w2[expert_idx].float()
-    act_e = F.silu(x_e @ w1_e) * (x_e @ w3_e)
+    x_e = x[offset : offset + count]
+    w1_e = w13[expert_idx, :, :f_dim]
+    w3_e = w13[expert_idx, :, f_dim:]
+    w2_e = w2[expert_idx]
+    act_e = F.silu((x_e @ w1_e).float()) * (x_e @ w3_e).float()
     if row_scale is not None:
       scale_e = row_scale[offset : offset + count].float().reshape(-1, 1)
       act_e = act_e * scale_e
-    out[offset : offset + count] = act_e @ w2_e
+    out[offset : offset + count] = act_e.to(x.dtype) @ w2_e
     offset += count
-  return out.to(x.dtype)
+  return out
 
 
 class GmmV2SwigluTest(base_device_test.BaseAcceleratorDeviceTest):

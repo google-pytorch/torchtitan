@@ -7,6 +7,7 @@
 """Configuration and validation owned by TPU GraphTrainer."""
 
 import dataclasses
+import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -35,7 +36,8 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
 from torchtitan.experiments.tpu.components.layer_loop import builds_layer_loop
 
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
   from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (

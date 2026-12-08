@@ -49,7 +49,7 @@ from torchtitan.experiments.tpu.tpu_job_config import (
 )
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.deepseek_v3.model import DeepSeekV3Model
-from torchtitan.tools.profiler import Profiler
+from torchtitan.observability.profiler import Profiler
 
 
 _FUSED_LOSS_OVERRIDE = (

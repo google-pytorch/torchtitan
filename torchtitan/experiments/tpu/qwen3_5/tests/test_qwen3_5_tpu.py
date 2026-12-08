@@ -2785,6 +2785,8 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     moe_cfg = MoE.Config(
         num_experts=4,
         load_balance_coeff=1e-3,
+        # The padding skip (sentinel expert id, zeroed rows) is opt-in.
+        skip_padding_tokens=True,
         router=TokenChoiceTopKRouter.Config(
             num_experts=4,
             top_k=2,
@@ -2805,7 +2807,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     with torch.no_grad():
       for p in moe.parameters():
         p.normal_(0.0, 0.1)
-    moe.tokens_per_expert_E.zero_()
+    moe.router.tokens_per_expert_E.zero_()
     x = torch.randn(6, 16, requires_grad=True)
     padding_mask = torch.tensor([False, False, False, False, True, True])
     with self.assertRaisesRegex(ValueError, "dtype bool"):
@@ -2813,15 +2815,28 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     out = moe(x, padding_mask_T=padding_mask)
     self.assertEqual(float(out[4:].abs().max().item()), 0.0)
     # 4 valid tokens * top_k=2 = 8 routed assignments (2 padded tokens skipped).
-    self.assertEqual(float(moe.tokens_per_expert_E.sum().item()), 8.0)
+    self.assertEqual(float(moe.router.tokens_per_expert_E.sum().item()), 8.0)
     out.sum().backward()
     self.assertEqual(float(x.grad[4:].abs().max().item()), 0.0)
     # Padding must not perturb the real tokens (upstream LocalTokenDispatcher
     # on CPU; the TPU dispatcher and _ScaleRouteWeights are not exercised).
-    moe.tokens_per_expert_E.zero_()
+    moe.router.tokens_per_expert_E.zero_()
     ref = moe(x.detach()[:4])
     torch.testing.assert_close(out[:4].detach(), ref.detach())
-    self.assertEqual(float(moe.tokens_per_expert_E.sum().item()), 8.0)
+    self.assertEqual(float(moe.router.tokens_per_expert_E.sum().item()), 8.0)
+
+    # Without the opt-in the mask only drops padding from the counts: padded
+    # rows are still dispatched and computed, as upstream does.
+    moe_cfg.skip_padding_tokens = False
+    counting = moe_cfg.build().train()
+    counting.load_state_dict(moe.state_dict())
+    counting.router.tokens_per_expert_E.zero_()
+    counted = counting(x.detach(), padding_mask_T=padding_mask)
+    self.assertEqual(
+        float(counting.router.tokens_per_expert_E.sum().item()), 8.0
+    )
+    self.assertGreater(float(counted[4:].abs().max().item()), 0.0)
+    torch.testing.assert_close(counted[:4], ref.detach())
 
   def test_moe_recipe_uses_tpu_router(self):
     """The TPU MoE converters select the TPU router, with the VPU gather off."""

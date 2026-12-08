@@ -553,9 +553,9 @@ def _mixed_config():
         ffn = layer.feed_forward
         layer.feed_forward = dataclasses.replace(
             ffn,
-            w1=dataclasses.replace(ffn.w1, out_features=_MIXED_HIDDEN_DIM),
+            # w13 holds the gate and up projections: 2 * hidden rows.
+            w13=dataclasses.replace(ffn.w13, out_features=2 * _MIXED_HIDDEN_DIM),
             w2=dataclasses.replace(ffn.w2, in_features=_MIXED_HIDDEN_DIM),
-            w3=dataclasses.replace(ffn.w3, out_features=_MIXED_HIDDEN_DIM),
         )
     return config
 

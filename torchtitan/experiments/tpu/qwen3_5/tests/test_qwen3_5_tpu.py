@@ -2743,6 +2743,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         RoutedExperts,
         TokenChoiceTopKRouter,
     )
+    from torchtitan.models.common.activation import Sigmoid
     from torchtitan.models.common.linear import RouterGateLinear
     from torchtitan.models.common.token_dispatcher import LocalTokenDispatcher
 
@@ -2765,6 +2766,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         num_experts=4,
         top_k=2,
         gate=RouterGateLinear.Config(in_features=16, out_features=4),
+        score_func=Sigmoid.Config(),
     )
     self.assertFalse(router_cfg.build().vpu_gather_bwd)
     router_cfg.vpu_gather_bwd = True
@@ -2791,6 +2793,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
             num_experts=4,
             top_k=2,
             gate=RouterGateLinear.Config(in_features=16, out_features=4),
+            score_func=Sigmoid.Config(),
         ),
         routed_experts=RoutedExperts.Config(
             inner_experts=GroupedExperts.Config(

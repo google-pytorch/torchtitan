@@ -443,6 +443,7 @@ def test_dispatch_options_override_sets_config():
         TPU_MOE_DISPATCH_OPTIONS_OVERRIDE,
         TPU_MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE,
     )
+    from torchtitan.models.common.activation import Sigmoid
     from torchtitan.models.common.linear import RouterGateLinear
     from torchtitan.models.common.moe import TokenChoiceTopKRouter
 
@@ -457,6 +458,7 @@ def test_dispatch_options_override_sets_config():
             num_experts=4,
             top_k=2,
             gate=RouterGateLinear.Config(in_features=8, out_features=4),
+            score_func=Sigmoid.Config(),
         ),
     )
     apply_overrides(

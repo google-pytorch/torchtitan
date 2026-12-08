@@ -35,6 +35,7 @@ from torchtitan.experiments.tpu.testing import test_utils
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 from torchtitan.experiments.tpu.workarounds import use_cpu_safe_histc_patch
 from torchtitan.models.common import Embedding, Linear
+from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.moe import MoE
 # pylint: disable-next=g-bad-import-order
 from torchtitan.models.qwen3_5 import (  # pylint: disable=protected-access
@@ -293,6 +294,11 @@ def run_parity(
       if param.grad is not None
   }
   expected = adapter.from_hf(hf_grads)
+  # HF has separate gate/up grads; fold them into the fused w13 layout with
+  # the same merge the load hook applies to weights (as the Qwen3.5 test).
+  for name, module in tt_model.named_modules():
+    if isinstance(module, FeedForward):
+      module._merge_w13_on_load(module, expected, f"{name}.")
   actual = {
       name: param.grad.detach().float().cpu()
       for name, param in tt_model.named_parameters()

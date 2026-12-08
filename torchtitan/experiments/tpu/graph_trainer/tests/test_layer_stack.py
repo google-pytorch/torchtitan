@@ -48,6 +48,7 @@ from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_s
 from torchtitan.models import qwen3 as qwen3_models
 from torchtitan.models.common import CosSinRoPE
 from torchtitan.models.common.config_utils import make_aux_loss_config
+from torchtitan.models.deepseek_v3 import model_registry as deepseek_v3_registry
 from torchtitan.models.llama3 import model_registry
 from torchtitan.models.qwen3 import model_registry as qwen3_registry
 
@@ -893,6 +894,99 @@ class TestQwen3(unittest.TestCase):
         summary = f"scan error {scan_error}, aux effect {aux_effect}"
         self.assertLess(max(scan_error), 5e-2, summary)
         self.assertGreater(min(aux_effect), 3 * max(scan_error), summary)
+
+
+@patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+class TestDeepSeekV3(unittest.TestCase):
+    """DeepSeek-V3: dense layers, then MoE layers, scanned as two segments.
+
+    What llama3 and qwen3 do not cover: MLA attention, the MTP decoder class
+    (``tpu_model_class`` accepts it with MTP off), and a layer list that only
+    stacks in segments.
+    """
+
+    def setUp(self):
+        # Same reason as `TestQwen3.setUp`.
+        torch._dynamo.reset()
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="gloo",
+                init_method="tcp://localhost:12379",
+                world_size=1,
+                rank=0,
+            )
+
+    def tearDown(self):
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+    def _config(self, num_mtp_layers: int = 0):
+        """The debug model, set up as the TPU DeepSeek-V3 scan recipes are."""
+        config = deepseek_v3_registry(
+            "debugmodel",
+            seq_len=TOKENS,
+            attn_backend="sdpa",
+            num_mtp_layers=num_mtp_layers,
+        ).model
+        for layer in config.layers:
+            if layer.moe is not None:
+                # Stacking refuses the balancer. The recipes route as MaxText's
+                # stock DeepSeek recipe does: no balancer and no aux loss
+                # (`_set_moe_to_stock_maxtext_routing`).
+                layer.moe.load_balance_coeff = None
+                layer.moe.router.aux_loss = None
+        apply_overrides(
+            OverrideConfig(
+                imports=[_REAL_ROPE_OVERRIDE, _DISCARDED_TOKEN_COUNTER_OVERRIDE]
+            ),
+            config,
+        )
+        return config
+
+    def _segment_lengths(self, config) -> tuple[int, int]:
+        n_dense = sum(layer.moe is None for layer in config.layers)
+        return n_dense, len(config.layers) - n_dense
+
+    def test_scan_matches_the_loop(self):
+        """Loss and every layer's weight gradients, across the segment boundary."""
+        config = self._config()
+        lengths = self._segment_lengths(config)
+        self.assertTrue(all(lengths), f"debug model is not dense + MoE: {lengths}")
+        plain = _build(stacked=False, config=config)
+        scanned = _build(
+            stacked=True, scan=True, config=self._config(), segment_lengths=lengths
+        )
+        scanned.load_state_dict(copy.deepcopy(plain.state_dict()))
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+
+        outputs = [model(tokens) for model in (plain, scanned)]
+        for output in outputs:
+            output.sum().backward()
+        # Relative Frobenius norm, with `TestQwen3`'s MoE bounds: the bf16
+        # experts leave host-dependent differences (up to ~2e-2 on some hosts),
+        # while a broken scan is off by O(1).
+        output_error = ((outputs[1] - outputs[0]).norm() / outputs[0].norm()).item()
+        self.assertLess(output_error, 1e-2)
+
+        stacks = scanned.layers.stacks
+        rows = [(stacks[0], i) for i in range(lengths[0])] + [
+            (stacks[1], i) for i in range(lengths[1])
+        ]
+        for (key, layer), (stack, row) in zip(
+            plain.layers.items(), rows, strict=True
+        ):
+            for name, param in layer.named_parameters():
+                want = param.grad.to_local()
+                # The routed experts sit on the segment's expert holder.
+                holder = stack.holder_of(name)
+                got = holder._parameters[name.replace(".", "__")].grad[row]
+                error = ((got.to_local() - want).norm() / want.norm()).item()
+                self.assertLess(error, 5e-2, f"layers.{key}.{name}")
+
+    def test_mtp_layers_are_refused(self):
+        """The layer loop runs the main decoder only, so MTP would train nothing."""
+        with self.assertRaisesRegex(ValueError, "MTP layers"):
+            _build(stacked=False, config=self._config(num_mtp_layers=1))
 
 
 class TestPrequantizedScanBody(unittest.TestCase):

@@ -748,6 +748,18 @@ def construct_tpu_transform_passes(
                 ),
             )
         )
+    small_grad_bytes = config.compile.small_param_grad_bucket_max_input_bytes
+    if small_grad_bytes > 0:
+        from torchtitan.experiments.tpu.graph_trainer.passes.bucket_small_param_grads import (
+            apply_small_param_grad_bucketing_pass,
+        )
+
+        passes.append(
+            functools.partial(
+                apply_small_param_grad_bucketing_pass,
+                max_input_bytes=small_grad_bytes,
+            )
+        )
     return passes
 
 

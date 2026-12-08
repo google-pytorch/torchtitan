@@ -576,6 +576,63 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "must be 0"):
       self._qwen3_graph_config(config)
 
+  def test_small_param_grad_bucketing_is_off_by_default(self) -> None:
+    self.assertEqual(
+        TpuGraphTrainerCompileConfig().small_param_grad_bucket_max_input_bytes,
+        0,
+    )
+    pipeline = construct_tpu_pass_pipeline(
+        typing.cast(typing.Any, SimpleNamespace(num_static_inputs=0)),
+        qwen3_8b(),
+    )
+    self.assertNotIn(
+        "apply_small_param_grad_bucketing_pass",
+        [getattr(getattr(p, "func", p), "__name__", "") for p in pipeline],
+    )
+
+  def test_small_param_grad_bucketing_adds_its_pass_last(self) -> None:
+    config = qwen3_8b()
+    # qwen3_8b runs AdamW inside the graph, which reads every gradient.
+    config.compile.optimizer_compile = "eager"
+    config.compile.small_param_grad_bucket_max_input_bytes = 64 * 1024
+    self._qwen3_graph_config(config)
+    pipeline = construct_tpu_pass_pipeline(
+        typing.cast(typing.Any, SimpleNamespace(num_static_inputs=0)),
+        config,
+    )
+    names = [getattr(getattr(p, "func", p), "__name__", "") for p in pipeline]
+    # Last transform, right before the terminal TPU compile.
+    self.assertEqual(names[-2], "apply_small_param_grad_bucketing_pass")
+    self.assertEqual(pipeline[-2].keywords, {"max_input_bytes": 64 * 1024})
+
+  @parameterized.named_parameters(
+      ("negative", "small_param_grad_bucket_max_input_bytes", -1, "must be"),
+      ("no_passes", "enable_passes", False, "enable_passes"),
+      ("scan", "use_scan_layers", True, "use-scan-layers"),
+      ("in_graph_optimizer", "optimizer_compile", "in_graph", "in_graph"),
+  )
+  def test_small_param_grad_bucketing_rejects(
+      self, field_name, value, error
+  ) -> None:
+    config = qwen3_8b()
+    # qwen3_8b runs AdamW inside the graph, which reads every gradient.
+    config.compile.optimizer_compile = "eager"
+    config.compile.small_param_grad_bucket_max_input_bytes = 64 * 1024
+    setattr(config.compile, field_name, value)
+
+    with self.assertRaisesRegex(ValueError, error):
+      self._qwen3_graph_config(config)
+
+  def test_small_param_grad_bucketing_requires_simple_fsdp(self) -> None:
+    config = qwen3_8b()
+    # qwen3_8b runs AdamW inside the graph, which reads every gradient.
+    config.compile.optimizer_compile = "eager"
+    config.compile.small_param_grad_bucket_max_input_bytes = 64 * 1024
+    config.parallelism.use_simple_fsdp = False
+
+    with self.assertRaisesRegex(ValueError, "SimpleFSDP"):
+      self._qwen3_graph_config(config)
+
   def test_scan_offload_warns_that_the_budget_is_ignored(self) -> None:
     config = qwen3_8b()
     config.compile.use_scan_layers = True

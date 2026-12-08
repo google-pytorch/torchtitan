@@ -4,8 +4,6 @@ import copy
 import json
 import math
 import os
-import shutil
-import tempfile
 from unittest import mock
 
 from absl import logging
@@ -345,6 +343,20 @@ class TpuGraphTrainerDistributedTest(
               "--parallelism.fsdp_reshard_after_forward=always",
               "--compile.enable_remat_barriers",
               "--compile.fsdp_barrier_policy=interleave",
+              "--training.max_context_length=256",
+              "--training.num_tokens_per_microbatch_per_dp_rank=1024",
+          ],
+      ),
+      # DeepSeek-V3 on the TPU stack: TPU MoE modules, Tokamax Splash with
+      # MLA's q/k 192 / v 128 head dims, and (from the recipe) one graph-split
+      # executable per layer with layer-boundary offload.
+      dict(
+          testcase_name="deepseek_v3_tokamax_graph_split_offload",
+          module="torchtitan.experiments.tpu.deepseek_v3",
+          config="graph_trainer_deepseek_v3_debugmodel_tokamax",
+          data_parallel_shard_degree=-1,
+          tensor_parallel_degree=1,
+          args=[
               "--training.max_context_length=256",
               "--training.num_tokens_per_microbatch_per_dp_rank=1024",
           ],

@@ -100,6 +100,9 @@ from torchtitan.experiments.tpu.overrides.discarded_token_counter import (
 )
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
 from torchtitan.experiments.tpu.components.qkv import TpuPackedQKVLinear
+from torchtitan.experiments.tpu.deepseek_v3 import (
+    config_registry as deepseek_v3_config_registry,
+)
 from torchtitan.experiments.tpu.qwen3 import config_registry as qwen3_config_registry
 from torchtitan.experiments.tpu.qwen3.config_registry import (
     graph_trainer_qwen3_debugmodel,
@@ -163,6 +166,30 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       (
           "torchtitan.experiments.tpu.deepseek_v3",
           "graph_trainer_deepseek_v3_debugmodel",
+      ),
+      (
+          "torchtitan.experiments.tpu.deepseek_v3",
+          "graph_trainer_deepseek_v3_debugmodel_tokamax",
+      ),
+      (
+          "torchtitan.experiments.tpu.deepseek_v3",
+          "deepseek_v3_671b_proxy",
+      ),
+      (
+          "torchtitan.experiments.tpu.deepseek_v3",
+          "deepseek_v3_671b_proxy_4x4x4",
+      ),
+      (
+          "torchtitan.experiments.tpu.deepseek_v3",
+          "deepseek_v3_671b_proxy_4x4x8",
+      ),
+      (
+          "torchtitan.experiments.tpu.deepseek_v3",
+          "deepseek_v3_671b_fsdp_4x4x8",
+      ),
+      (
+          "torchtitan.experiments.tpu.deepseek_v3",
+          "deepseek_v3_671b_fsdp_4x8x8",
       ),
       (
           "torchtitan.experiments.tpu.muse_glimmer",
@@ -981,6 +1008,85 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     )
     self.assertEqual(config.libtpu_init_flags, base.libtpu_init_flags)
     self._qwen3_graph_config(config)
+
+  @parameterized.named_parameters(
+      # (recipe, dense layers, MoE layers, routed experts, FSDP degree,
+      #  sequences per rank)
+      ("proxy_v6e8", "deepseek_v3_671b_proxy", 1, 3, 32, -1, 1),
+      ("proxy_4x4x4", "deepseek_v3_671b_proxy_4x4x4", 1, 7, 256, 128, 8),
+      ("proxy_4x4x8", "deepseek_v3_671b_proxy_4x4x8", 1, 7, 256, 256, 8),
+      ("full_4x4x8", "deepseek_v3_671b_fsdp_4x4x8", 3, 58, 256, 256, 8),
+      ("full_4x8x8", "deepseek_v3_671b_fsdp_4x8x8", 3, 58, 256, 512, 8),
+  )
+  def test_deepseek_v3_671b_recipes(
+      self,
+      recipe: str,
+      num_dense_layers: int,
+      num_moe_layers: int,
+      num_experts: int,
+      fsdp_degree: int,
+      seqs_per_rank: int,
+  ) -> None:
+    config = getattr(deepseek_v3_config_registry, recipe)()
+
+    assert config.model_spec is not None
+    model_config = config.model_spec.model
+    self.assertEqual(
+        [layer.moe is None for layer in model_config.layers],
+        [True] * num_dense_layers + [False] * num_moe_layers,
+    )
+    self.assertFalse(model_config.mtp_layers)
+    moes = [moe for _, moe, _, _ in model_config.traverse(MoE.Config)]
+    self.assertLen(moes, num_moe_layers)
+    for moe in moes:
+      self.assertEqual(moe.num_experts, num_experts)
+      self.assertEqual(moe.router.gate.out_features, num_experts)
+      self.assertIsNone(moe.router.num_expert_groups)
+      self.assertIsNone(moe.router.aux_loss)
+      self.assertIsNone(moe.load_balance_coeff)
+    experts = [
+        e for _, e, _, _ in model_config.traverse(TpuGroupedExperts.Config)
+    ]
+    self.assertLen(experts, num_moe_layers)
+    for e in experts:
+      self.assertTrue(e.use_pallas_grouped_mm)
+      self.assertFalse(e.use_pallas_paired_grouped_mm)
+      # The tiles that fit a TPU7x core's 63.94 MiB VMEM.
+      self.assertEqual(
+          (
+              e.pallas_grouped_mm_tile_m,
+              e.pallas_grouped_mm_tile_k,
+              e.pallas_grouped_mm_tile_n,
+              e.pallas_grouped_mm_w2_tgmm_tiling,
+          ),
+          (512, 1024, 0, (256, 1024, 3584)),
+      )
+    self.assertIsInstance(config.loss, PallasCrossEntropyLoss.Config)
+    self.assertTrue(
+        config.splash_attention_kernel.use_tokamax_splash_attention_kernel
+    )
+    self.assertEqual(
+        (
+            config.parallelism.data_parallel_shard_degree,
+            config.parallelism.expert_parallel_degree,
+        ),
+        (fsdp_degree, 1),
+    )
+    self.assertEqual(
+        config.training.num_tokens_per_microbatch_per_dp_rank,
+        seqs_per_rank * 4096,
+    )
+    if fsdp_degree > 0:
+      self.assertEqual(
+          config.training.num_tokens_per_train_step,
+          fsdp_degree * seqs_per_rank * 4096,
+      )
+      self.assertEqual(config.libtpu_init_flags["xla_tpu_dvfs_p_state"], "7")
+      # Each layer's gradients reduce-scatter in bf16 inside its own executable.
+      self.assertEqual(config.training.mixed_precision_reduce, "bfloat16")
+    split = config.compile.graph_split
+    self.assertEqual(split.backward_partition_mode, "by_layer")
+    self.assertEqual(config.compile.memory_policy, "full_and_offload")
 
   def test_fsdp_only_recipe_uses_fused_adamw_and_attention_tuning(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()

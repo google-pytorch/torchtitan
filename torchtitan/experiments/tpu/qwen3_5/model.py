@@ -14,7 +14,7 @@ from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=
 from torchtitan.config import ParallelismConfig
 from torchtitan.distributed.parallel_dims import ParallelDims
 from torchtitan.distributed.spmd_types import annotate_input_spmd_types, set_current_spmd_mesh, spmd_local_context
-from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel
+from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel_from_config
 from torchtitan.models.common.attention import AttentionMasksType, FlexInnerAttention, VarlenInnerAttention
 from torchtitan.models.common.decoder_sharding import CP, decoder_input_sharding, DP, SpmdType, TP
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
@@ -170,26 +170,7 @@ class TpuQwen35Model(Qwen35Model):
 
     def update_from_config(self, *, config, **kwargs) -> None:
       Qwen35Model.Config.update_from_config(self, config=config, **kwargs)
-      tpu_cfg = getattr(config, "tpu_config", None)
-      use_expert_parallel(
-          self,
-          ep_degree=config.parallelism.expert_parallel_degree,
-          ep_transport=getattr(tpu_cfg, "ep_transport", None),
-          scale_before_down_proj=getattr(
-              tpu_cfg, "ep_scale_before_down_proj", None
-          ),
-          ep_capacity_factor=getattr(tpu_cfg, "ep_capacity_factor", None),
-          num_token_chunks=getattr(tpu_cfg, "ep_token_chunks", None),
-          max_inflight_chunks=getattr(tpu_cfg, "ep_max_inflight_chunks", None),
-          accumulate_chunk_weight_grads_fp32=getattr(
-              tpu_cfg, "ep_chunk_dw_fp32", None
-          ),
-          paired_grouped_mm=getattr(tpu_cfg, "ep_paired_grouped_mm", None),
-          roe_3d_tokens=getattr(tpu_cfg, "ep_roe_3d_tokens", None),
-          roe_reduce_block_size=getattr(
-              tpu_cfg, "ep_roe_reduce_block_size", None
-          ),
-      )
+      use_expert_parallel_from_config(self, config)
 
   def forward(  # pyrefly: ignore [bad-override]
       self,

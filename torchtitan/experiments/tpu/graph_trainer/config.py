@@ -179,7 +179,9 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # With use_scan_layers: run the decoder layers as consecutive scans of these
   # many layers, each with its own stacks, for models whose layers are not all
   # the same shape, e.g. (3, 58) for DeepSeek-V3 671B's dense then MoE layers.
-  # Empty: one scan over every layer.
+  # Empty: one scan over every layer. Optimizer state is keyed by these stacks,
+  # so a run resumes only under the same lengths; other lengths fail at load.
+  # Model checkpoints load either way.
   scan_segment_lengths: tuple[int, ...] = ()
   # Make each layer's local parameter gradients a dependency of the next
   # layer's recomputation. This prevents XLA from starting the next layer and

@@ -26,10 +26,25 @@ Environment variables:
       small/unaligned ``f32``/``s32`` router-score collectives untouched.
   TT_DUAL_SC_PIN_OPS: Comma-separated subset of ``ag,rs`` to pin
       (default: "ag,rs").
+  TT_DUAL_SC_GROUP_MATCH: How a collective is classified as EP (SC0) or FSDP
+      (SC1). ``size`` (default) compares its replica-group size with
+      ``TT_DUAL_SC_EP_GROUP_SIZE`` / ``TT_DUAL_SC_FSDP_GROUP_SIZES``. ``mesh``
+      compares its replica groups with the groups of the registered TorchTitan
+      mesh axes, which is needed when the EP and expert-FSDP groups have the
+      same size (e.g. 256 ranks with EP 16, so ``efsdp`` is 16 too).
+  TT_DUAL_SC_EP_AXES: Mesh axes pinned to SC0 under ``mesh`` matching
+      (default: "ep").
+  TT_DUAL_SC_FSDP_AXES: Mesh axes pinned to SC1 under ``mesh`` matching
+      (default: "efsdp,dp_shard"). An axis whose groups equal an SC0 axis's
+      groups stays on SC0.
+  TT_DUAL_SC_SMALL_EP_RS_MAX_BYTES: Under ``TT_DUAL_SC_OFFLOAD_SMALL_EP_RS=1``,
+      an EP f32 reduce-scatter below this many bytes takes the async
+      mutable-core offload (default: ``TT_DUAL_SC_MIN_BYTES``).
 """
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import os
@@ -453,6 +468,18 @@ class DualScPinConfig:
   pin_rs: bool = True
   pin_ep_rs: bool = False
   offload_small_ep_rs: bool = False
+  # "size" or "mesh" (see TT_DUAL_SC_GROUP_MATCH).
+  group_match: str = "size"
+  ep_axes: tuple[str, ...] = ("ep",)
+  fsdp_axes: tuple[str, ...] = ("efsdp", "dp_shard")
+  # None: use `min_bytes`.
+  small_ep_rs_max_bytes: int | None = None
+
+  @property
+  def small_ep_rs_limit(self) -> int:
+    if self.small_ep_rs_max_bytes is None:
+      return self.min_bytes
+    return self.small_ep_rs_max_bytes
 
   @classmethod
   def from_env(cls) -> DualScPinConfig:
@@ -466,6 +493,18 @@ class DualScPinConfig:
     offload_small_ep_rs = (
         os.environ.get("TT_DUAL_SC_OFFLOAD_SMALL_EP_RS", "0") == "1"
     )
+    group_match = os.environ.get("TT_DUAL_SC_GROUP_MATCH", "size").lower()
+    if group_match not in ("size", "mesh"):
+      raise ValueError(
+          "TT_DUAL_SC_GROUP_MATCH must be 'size' or 'mesh', got"
+          f" {group_match!r}"
+      )
+    ep_axes = _parse_axes(os.environ.get("TT_DUAL_SC_EP_AXES", "ep"))
+    fsdp_axes = _parse_axes(
+        os.environ.get("TT_DUAL_SC_FSDP_AXES", "efsdp,dp_shard")
+    )
+    small_raw = os.environ.get("TT_DUAL_SC_SMALL_EP_RS_MAX_BYTES", "").strip()
+    small_ep_rs_max_bytes = int(small_raw) if small_raw else None
     return cls(
         ep_group_size=ep,
         fsdp_group_sizes=fsdp,
@@ -475,7 +514,163 @@ class DualScPinConfig:
         pin_rs="rs" in ops,
         pin_ep_rs="ep_rs" in ops,
         offload_small_ep_rs=offload_small_ep_rs,
+        group_match=group_match,
+        ep_axes=ep_axes,
+        fsdp_axes=fsdp_axes,
+        small_ep_rs_max_bytes=small_ep_rs_max_bytes,
     )
+
+
+def _parse_axes(raw: str) -> tuple[str, ...]:
+  return tuple(x.strip() for x in raw.split(",") if x.strip())
+
+
+# Exact replica-group partition (order-insensitive) -> SparseCore id.
+GroupCoreMap = dict[frozenset[frozenset[int]], int]
+
+
+def _nested_shape(nested) -> list[int]:
+  shape: list[int] = []
+  cur = nested
+  while isinstance(cur, (list, tuple)):
+    shape.append(len(cur))
+    if not cur:
+      break
+    cur = cur[0]
+  return shape
+
+
+def mesh_axis_groups(
+    mesh_ranks, dim_names: tuple[str, ...] | list[str], axis: str
+) -> list[tuple[int, ...]]:
+  """Returns the rank groups along ``axis`` of a mesh given as nested lists.
+
+  ``mesh_ranks`` is ``DeviceMesh.mesh.tolist()``; each returned group holds
+  the ranks that differ only in their ``axis`` coordinate.
+  """
+  shape = _nested_shape(mesh_ranks)
+  if len(shape) != len(dim_names):
+    raise ValueError(
+        f"mesh rank {len(shape)} does not match dim names {list(dim_names)}"
+    )
+  ax = list(dim_names).index(axis)
+
+  def _at(idx: tuple[int, ...]) -> int:
+    cur = mesh_ranks
+    for i in idx:
+      cur = cur[i]
+    return int(cur)
+
+  other = [range(n) for d, n in enumerate(shape) if d != ax]
+  groups: list[tuple[int, ...]] = []
+  for rest in itertools.product(*other):
+    group = []
+    for a in range(shape[ax]):
+      idx = list(rest)
+      idx.insert(ax, a)
+      group.append(_at(tuple(idx)))
+    groups.append(tuple(group))
+  return groups
+
+
+def build_group_core_map(
+    sc0_partitions: list[list[tuple[int, ...]]],
+    sc1_partitions: list[list[tuple[int, ...]]],
+    rank_to_partition: list[int] | tuple[int, ...],
+) -> GroupCoreMap:
+  """Maps each axis's rank groups, in MLIR partition ids, to a SparseCore.
+
+  ``rank_to_partition[r]`` is the replica id rank ``r`` has in the rewritten
+  MLIR (after ``infer_and_remap_device_assignment_in_mlir``). SC0 partitions
+  win when an SC1 axis has the same groups (e.g. ``efsdp`` of size 1 apart).
+  """
+  out: GroupCoreMap = {}
+  for core_id, partitions in ((0, sc0_partitions), (1, sc1_partitions)):
+    for groups in partitions:
+      if not groups or len(groups[0]) <= 1:
+        continue
+      key = frozenset(
+          frozenset(int(rank_to_partition[r]) for r in g) for g in groups
+      )
+      out.setdefault(key, core_id)
+  return out
+
+
+def _op_replica_partition(op_block: str) -> frozenset[frozenset[int]] | None:
+  m = _DENSE_RG_RE.search(op_block)
+  if m is None:
+    return None
+  parsed = _parse_dense_int_matrix(
+      m.group("body"), int(m.group("ng")), int(m.group("gs"))
+  )
+  if parsed is None:
+    return None
+  rows, _ = parsed
+  return frozenset(frozenset(r) for r in rows)
+
+
+def _classify_core_id(
+    op_block: str,
+    group_size: int,
+    config: DualScPinConfig,
+    group_core_map: GroupCoreMap | None,
+) -> int | None:
+  """Returns 0 (EP), 1 (FSDP) or None (leave the collective alone)."""
+  if config.group_match == "mesh":
+    if not group_core_map:
+      return None
+    partition = _op_replica_partition(op_block)
+    if partition is None:
+      return None
+    return group_core_map.get(partition)
+  if group_size == config.ep_group_size:
+    return 0
+  if group_size in config.fsdp_group_sizes:
+    return 1
+  return None
+
+
+def infer_mesh_axis_group_core_map(
+    config: DualScPinConfig,
+) -> GroupCoreMap | None:
+  """Runtime helper: builds the ``mesh`` matching table from registered meshes.
+
+  Uses the same physical-device mapping as
+  ``infer_and_remap_device_assignment_in_mlir`` (whose remap rewrites replica
+  ids into indices of PJRT's default device assignment). Returns None when no
+  mesh is registered or ``torch.distributed`` is not initialized.
+  """
+  import torch.distributed as dist
+  from torch_tpu._internal.distributed import device_mesh as tpu_device_mesh  # pytype: disable=import-error
+  from torch_tpu._internal.distributed import tpu_distributed  # pytype: disable=import-error
+
+  global_meshes = _REGISTERED_MESHES.get("global_meshes") or {}
+  if not global_meshes or not dist.is_initialized():
+    return None
+  default_da = [int(d) for d in tpu_distributed.all_global_device_ids()]
+  w = len(default_da)
+  rank_to_dev = [
+      int(d) for d in tpu_device_mesh.get_device_assignment(dist.group.WORLD)
+  ]
+  if len(rank_to_dev) != w:
+    rank_to_dev = list(default_da)
+  dev_to_q = {dev: q for q, dev in enumerate(default_da)}
+  rank_to_q = [dev_to_q[dev] for dev in rank_to_dev]
+
+  def _partitions(axes: tuple[str, ...]) -> list[list[tuple[int, ...]]]:
+    out = []
+    for axis in axes:
+      for gm in global_meshes.values():
+        names = tuple(getattr(gm, "mesh_dim_names", None) or ())
+        if axis not in names:
+          continue
+        out.append(mesh_axis_groups(gm.mesh.tolist(), names, axis))
+        break
+    return out
+
+  return build_group_core_map(
+      _partitions(config.ep_axes), _partitions(config.fsdp_axes), rank_to_q
+  )
 
 
 def _parse_tensor_type(ty: str) -> tuple[list[int], str] | None:
@@ -635,9 +830,15 @@ def annotate_donated_inputs_in_mlir(
 
 
 def rewrite_mlir_dual_sc_collectives(
-    mlir_text: str, config: DualScPinConfig | None = None
+    mlir_text: str,
+    config: DualScPinConfig | None = None,
+    group_core_map: GroupCoreMap | None = None,
 ) -> tuple[str, dict[str, int]]:
   """Outlines EP (SC0) and FSDP (SC1) collectives into manual-offload calls.
+
+  With ``config.group_match == "mesh"``, ``group_core_map`` (see
+  ``build_group_core_map``) decides each collective's SparseCore from its
+  exact replica groups; without it nothing is pinned.
 
   Returns:
     ``(rewritten_mlir_text, stats_dict)``
@@ -712,15 +913,17 @@ def rewrite_mlir_dual_sc_collectives(
     max_bytes = max(in_info[0], out_info[0])
     dtype = in_info[1]
     group_size = int(rg.group("gs"))
+    group_core = _classify_core_id(op_block, group_size, config, group_core_map)
+    is_ep_group = group_core == 0
 
     # Small EP f32 router-score reduce-scatter (e.g. f32[65536,10] -> f32[4096,10])
     # otherwise falls back to a synchronous TensorCore barrier. Outlining with
     # sparseoffload bypasses XLA's size check so it runs asynchronously on SC.
     is_small_ep_rs = (
         can_small_ep_rs
-        and group_size == config.ep_group_size
+        and is_ep_group
         and dtype == "f32"
-        and max_bytes < config.min_bytes
+        and max_bytes < config.small_ep_rs_limit
     )
 
     if is_small_ep_rs:
@@ -732,8 +935,7 @@ def rewrite_mlir_dual_sc_collectives(
       stats["sc_small_ep_rs"] += 1
     else:
       if op_kind == "reduce_scatter" and not (
-          config.pin_rs
-          or (config.pin_ep_rs and group_size == config.ep_group_size)
+          config.pin_rs or (config.pin_ep_rs and is_ep_group)
       ):
         out_lines.extend(op_lines)
         i = end_idx + 1
@@ -744,15 +946,12 @@ def rewrite_mlir_dual_sc_collectives(
         i = end_idx + 1
         continue
 
-      if group_size == config.ep_group_size:
-        core_id = 0
-      elif group_size in config.fsdp_group_sizes:
-        core_id = 1
-      else:
+      if group_core is None:
         stats["skipped_unmatched_group"] += 1
         out_lines.extend(op_lines)
         i = end_idx + 1
         continue
+      core_id = group_core
 
       core_ids = [core_id]
       core_id_mutability = False

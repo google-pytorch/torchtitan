@@ -313,8 +313,10 @@ def _maybe_dual_sc_mlir_rewrite():
     global _DUAL_SC_ORIG_TRAVERSE_AND_COMPILE
     from torch_tpu._internal.compile import tpu_torch_compile  # pytype: disable=import-error
     from torchtitan.experiments.tpu.graph_trainer.passes.dual_sc_mlir_pass import (
+        DualScPinConfig,
         annotate_donated_inputs_in_mlir,
         infer_and_remap_device_assignment_in_mlir,
+        infer_mesh_axis_group_core_map,
         rewrite_mlir_dual_sc_collectives,
     )
 
@@ -391,7 +393,18 @@ def _maybe_dual_sc_mlir_rewrite():
                     }
                     total_pinned = 1  # force compile_mlir roundtrip in NOOP test mode
                 else:
-                    rewritten_text, stats = rewrite_mlir_dual_sc_collectives(mlir_text)
+                    pin_config = DualScPinConfig.from_env()
+                    group_core_map = None
+                    if pin_config.group_match == "mesh":
+                        # EP and expert-FSDP groups can share a size (e.g.
+                        # 256 ranks, EP 16 -> efsdp 16), so match the exact
+                        # mesh-axis groups. An empty map pins nothing.
+                        group_core_map = infer_mesh_axis_group_core_map(
+                            pin_config
+                        )
+                    rewritten_text, stats = rewrite_mlir_dual_sc_collectives(
+                        mlir_text, pin_config, group_core_map
+                    )
                     total_pinned = (
                         stats["sc0_ag"]
                         + stats["sc0_rs"]

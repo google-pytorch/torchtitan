@@ -98,7 +98,7 @@ def qwen38_moe_debugmodel_ep8() -> TPUTrainerConfig:
   """`qwen38_moe_debugmodel` with EP=8 on 8 ranks (FSDP 8)."""
   cfg = qwen38_moe_debugmodel()
   cfg.parallelism.expert_parallel_degree = 8
-  _use_ragged_ep_transport(cfg, capacity_factor=2.0)
+  _use_ragged_ep_transport(cfg)
   return cfg
 
 
@@ -257,7 +257,7 @@ def qwen38_2_4t_a95b_scan_tpu7x():
   rematerialization; bf16 parameters and AdamW state; FSDP over all ranks
   with the topology-aware mesh; EP=16 (32 experts per rank) on the ragged
   all-to-all transport with a fixed receive buffer of twice the balanced
-  rows ("drop" past it: "grow" cannot be traced) and the tokens split into
+  rows (routes past the cap are dropped) and the tokens split into
   two chunks so one chunk's all-to-all overlaps the other's expert compute;
   the TPU7x Pallas grouped-matmul tiles. Measured steps (same slice, 4K
   tokens, natural routing): 111.3 s (EP=64, 128^3 dWeight tiles) -> 42.06 s
@@ -279,11 +279,10 @@ def qwen38_2_4t_a95b_scan_tpu7x():
   )
 
   # pylint: enable=import-outside-toplevel
-  ep = 16
   cfg = _qwen38_2_4t_base(
       num_layers=92,
       num_experts=512,
-      expert_parallel_degree=ep,
+      expert_parallel_degree=16,
       seq_len=4096,
       max_seq_len=8192,
   )
@@ -294,12 +293,6 @@ def qwen38_2_4t_a95b_scan_tpu7x():
   _use_tpu7x_expert_tiles(cfg)
   for _, moe, _, _ in cfg.model_spec.model.traverse(MoE.Config):
     moe.load_balance_coeff = None
-  for _, dispatcher, _, _ in cfg.model_spec.model.traverse(
-      TpuAllToAllTokenDispatcher.Config
-  ):
-    dispatcher.ep_transport = "ragged_all_to_all"
-    dispatcher.ep_capacity_factor = 2.0
-    dispatcher.ep_capacity_overflow = "drop"
   spec = cfg.model_spec
   graph_config = TpuGraphTrainer.Config.from_tpu_trainer_config(
       cfg,
@@ -309,8 +302,6 @@ def qwen38_2_4t_a95b_scan_tpu7x():
           pipelining_fn=None,
       ),
   )
-  graph_config.parallelism.expert_parallel_degree = ep
-  graph_config.parallelism.fsdp_reshard_after_forward = "always"
   graph_config.compile = TpuGraphTrainerCompileConfig(
       enable=True,
       components=["model"],

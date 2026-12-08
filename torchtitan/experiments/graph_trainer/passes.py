@@ -425,15 +425,19 @@ def construct_default_graph_passes(
 ) -> list[Callable]:
     """Build the pass list for the aot_fx_trace path.
 
-    When ``precompile_artifact_dir`` is unset, returns the full list: cleanup,
-    FlexInnerAttention annotation, regional_inductor, and cudagraph.
+    When ``traced_result`` was traced in this process, returns the full list:
+    cleanup, FlexInnerAttention annotation, regional_inductor, and cudagraph.
 
-    When ``precompile_artifact_dir`` is set, the artifact has graph
-    transformed during precompile phase, so only cudagraph is returned.
+    When it was loaded from a precompile artifact, its graph was already
+    transformed during the precompile phase, so only cudagraph is returned.
+    With ``compile.max_traced_shapes > 1`` one run can hold both kinds, so
+    this is decided per graph rather than from ``precompile_artifact_dir``.
     """
     want_cudagraph = "cudagraph_pass" not in config.compile.disable_passes
 
-    has_precompile_artifact = bool(config.compile.precompile_artifact_dir)
+    has_precompile_artifact = bool(
+        getattr(traced_result, "loaded_from_precompile", False)
+    )
 
     passes: list[Callable] = []
     if not has_precompile_artifact:

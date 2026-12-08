@@ -196,14 +196,8 @@ class GraphTrainer(Trainer):
                 "compile.max_traced_shapes must be >= 1, got "
                 f"{self.config.compile.max_traced_shapes}"
             )
-        if (
-            self.config.compile.precompile_artifact_dir
-            and self.config.compile.max_traced_shapes > 1
-        ):
-            raise ValueError(
-                "compile.max_traced_shapes > 1 does not support "
-                "compile.precompile_artifact_dir"
-            )
+        # Input signature of the precompile artifact, read on first use.
+        self._precompiled_input_signature: str | None = None
         # Active trace: the traced step and runner used by the current call. On a
         # cache miss they are reset to None so the trace path builds new ones.
         self._traced_step: TracedResult | None = None
@@ -367,6 +361,72 @@ class GraphTrainer(Trainer):
         if cache is not None and self._traced_step is not None:
             cache[cache_key] = (self._traced_step, self._graph_runner)
 
+    def _should_load_precompiled(
+        self,
+        inputs: torch.Tensor | tuple[torch.Tensor, ...],
+        labels: Any,
+        global_valid_tokens: torch.Tensor,
+        extra_kwargs: dict[str, Any],
+    ) -> bool:
+        """On a trace-cache miss: load the precompile artifact (True) or trace live (False).
+
+        The artifact holds one graph, traced by ``precompile_main`` for one set
+        of input shapes recorded as its input signature. With
+        ``compile.max_traced_shapes == 1`` the artifact is always loaded, as
+        before; a signature mismatch is logged. With more shapes, only the miss
+        whose inputs match the signature loads it; other shapes trace live.
+        """
+        compile_config = self.config.compile
+        if not compile_config.precompile_artifact_dir:
+            return False
+        from torchtitan.experiments.graph_trainer.precompile import (
+            compute_input_signature,
+            describe_input_signature_mismatch,
+            read_precompiled_input_signature,
+        )
+        from torchtitan.experiments.graph_trainer.storage import DiskStorageAdapter
+
+        if getattr(self, "_precompiled_input_signature", None) is None:
+            signature = read_precompiled_input_signature(
+                DiskStorageAdapter(compile_config.precompile_artifact_dir)
+            )
+            if signature is None:
+                # No artifact: _load_precompiled_fx_trace raises the usual error.
+                return True
+            self._precompiled_input_signature = signature
+        artifact_signature = self._precompiled_input_signature
+        max_shapes = int(getattr(compile_config, "max_traced_shapes", 1))
+        if not artifact_signature:
+            if max_shapes > 1:
+                raise ValueError(
+                    "The precompile artifact in "
+                    f"'{compile_config.precompile_artifact_dir}' has no input "
+                    "signature, so it cannot be matched to one of several "
+                    "traced shapes (compile.max_traced_shapes="
+                    f"{max_shapes}). Re-run precompile_main to save a new artifact."
+                )
+            return True
+        signature = compute_input_signature(
+            (inputs, labels, global_valid_tokens, extra_kwargs)
+        )
+        if signature == artifact_signature:
+            return True
+        mismatch = describe_input_signature_mismatch(artifact_signature, signature)
+        if max_shapes == 1:
+            logger.warning(
+                "Loading the precompile artifact although it was traced for "
+                "different inputs; re-run precompile_main if this is "
+                "unexpected:\n%s",
+                mismatch,
+            )
+            return True
+        logger.info(
+            "Inputs differ from the precompile artifact; tracing this shape "
+            "in-process:\n%s",
+            mismatch,
+        )
+        return False
+
     def _make_fx_forward_backward_step(
         self,
         model: nn.Module,
@@ -384,7 +444,9 @@ class GraphTrainer(Trainer):
             inputs, labels, global_valid_tokens, extra_kwargs
         )
         if self._select_active_trace(cache_key):
-            if self.config.compile.precompile_artifact_dir:
+            if self._should_load_precompiled(
+                inputs, labels, global_valid_tokens, extra_kwargs
+            ):
                 self._load_precompiled_fx_trace(
                     model,
                     (inputs, labels, global_valid_tokens, extra_kwargs),
@@ -440,7 +502,7 @@ class GraphTrainer(Trainer):
         assert self._traced_step is not None
         if self._graph_runner is None:
             runtime_meshes = ()
-            if self.config.compile.precompile_artifact_dir:
+            if self._traced_step.loaded_from_precompile:
                 from torchtitan.experiments.graph_trainer.precompile import (
                     get_spmd_precompile_meshes,
                 )

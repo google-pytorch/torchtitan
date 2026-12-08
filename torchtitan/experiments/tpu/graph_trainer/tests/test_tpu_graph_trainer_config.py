@@ -2607,6 +2607,104 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     self.assertEqual(trace_spy.call_count, 2)
     self.assertLen(t2._trace_cache, 2)
 
+  def test_precompiled_artifact_serves_one_shape_and_others_trace_live(
+      self,
+  ) -> None:
+    """max_traced_shapes=2 + precompile_artifact_dir: the artifact's shape loads, the other traces."""
+    import contextlib
+
+    from torchtitan.experiments.graph_trainer import make_fx_tracer
+    from torchtitan.experiments.graph_trainer.precompile import (
+        compute_input_signature,
+        flatten_runtime_inputs,
+        PrecompiledFxTraceArtifact,
+    )
+
+    model = nn.Linear(4, 3, bias=False)
+    params = tuple(p for p in model.parameters() if p.requires_grad)
+
+    def build_stub(artifact_dir: str):
+      trainer = object.__new__(TpuGraphTrainer)
+      trainer._traced_step = None
+      trainer._graph_runner = None
+      trainer._trace_cache = {}
+      trainer._collect_moe_routing_metrics = False
+      trainer._ep_drop_stats_enabled = False
+      trainer.train_context = contextlib.nullcontext
+      trainer.parallel_dims = None
+      trainer.loss_fn = (
+          lambda pred, labels, *, global_valid_tokens: pred.sum()
+          / global_valid_tokens
+      )
+      trainer._graph_splitter = SimpleNamespace(enabled=False)
+      trainer._prepare_trace_inputs = None
+      trainer._prepare_trace_call_inputs = None
+      trainer.config = SimpleNamespace(
+          compile=TpuGraphTrainerCompileConfig(
+              enable=False,
+              enable_passes=False,
+              pass_pipeline="none",
+              max_traced_shapes=2,
+              precompile_artifact_dir=artifact_dir,
+          )
+      )
+      return trainer
+
+    x4, y4 = torch.randn(4, 4), torch.zeros(4, 3)
+    x6, y6 = torch.randn(6, 4), torch.zeros(6, 3)
+    vt = torch.tensor(4.0)
+    args4 = (x4, y4, vt, {})
+
+    # "precompile_main": trace the 4-row step and serialize it with its signature.
+    reference = build_stub(artifact_dir="")
+    expected4 = reference._make_fx_forward_backward_step(
+        model, x4, y4, vt, params, {}
+    )
+    expected6 = reference._make_fx_forward_backward_step(
+        model, x6, y6, vt, params, {}
+    )
+    artifact = PrecompiledFxTraceArtifact.from_traced_result(
+        next(iter(reference._trace_cache.values()))[0],
+        input_signature=compute_input_signature(args4),
+    )
+
+    trainer = build_stub(artifact_dir="/precompiled")
+    loads = []
+
+    def load_precompiled(_model):
+      loads.append(1)
+      trainer._traced_step = artifact.to_traced_result(
+          flatten_runtime_inputs(model, args4, {})
+      )
+
+    trainer._load_precompiled_fx_trace = load_precompiled
+    with (
+        mock.patch(
+            "torchtitan.experiments.graph_trainer.precompile."
+            "read_precompiled_input_signature",
+            return_value=artifact.input_signature,
+        ),
+        mock.patch(
+            "torchtitan.experiments.graph_trainer.make_fx_tracer.minimal_fx_tracer",
+            wraps=make_fx_tracer.minimal_fx_tracer,
+        ) as trace_spy,
+    ):
+      loss4 = trainer._make_fx_forward_backward_step(model, x4, y4, vt, params, {})
+      loss6 = trainer._make_fx_forward_backward_step(model, x6, y6, vt, params, {})
+      trainer._make_fx_forward_backward_step(model, x4, y4, vt, params, {})
+      trainer._make_fx_forward_backward_step(model, x6, y6, vt, params, {})
+
+    self.assertLen(loads, 1)  # the 4-row shape came from the artifact, once
+    self.assertEqual(trace_spy.call_count, 1)  # only the 6-row shape traced
+    self.assertLen(trainer._trace_cache, 2)
+    origins = sorted(
+        traced.loaded_from_precompile
+        for traced, _ in trainer._trace_cache.values()
+    )
+    self.assertEqual(origins, [False, True])
+    torch.testing.assert_close(loss4, expected4)
+    torch.testing.assert_close(loss6, expected6)
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -70,6 +70,76 @@ def get_spmd_precompile_meshes(parallel_dims: ParallelDims) -> list[DeviceMesh]:
     return meshes
 
 
+_SIMPLE_CONTEXT_TYPES = (type(None), bool, int, float, str)
+
+
+def _stable_context_repr(context: Any) -> str:
+    """Process-independent text for a pytree node context.
+
+    Dict keys and namedtuple fields are kept; any other context (e.g. the
+    ``_MaskModWrapper`` constant of a flex-attention ``BlockMask``) is reduced
+    to its type name, whose default repr would contain a memory address.
+    """
+    if isinstance(context, _SIMPLE_CONTEXT_TYPES):
+        return repr(context)
+    if isinstance(context, (list, tuple)) and all(
+        isinstance(item, _SIMPLE_CONTEXT_TYPES) for item in context
+    ):
+        return repr(list(context))
+    return f"<{type(context).__module__}.{type(context).__qualname__}>"
+
+
+def _spec_children(spec: pytree.TreeSpec) -> list[pytree.TreeSpec]:
+    children = getattr(spec, "children", None)
+    if callable(children):
+        return list(children())
+    return list(spec.children_specs)
+
+
+def _stable_spec_repr(spec: pytree.TreeSpec) -> str:
+    if spec.is_leaf():
+        return "*"
+    node_type = f"{spec.type.__module__}.{spec.type.__qualname__}"
+    children = ", ".join(_stable_spec_repr(child) for child in _spec_children(spec))
+    return f"{node_type}({_stable_context_repr(spec.context)})[{children}]"
+
+
+def _stable_leaf_repr(leaf: Any) -> str:
+    if isinstance(leaf, torch.Tensor):
+        return f"Tensor{tuple(leaf.shape)}:{leaf.dtype}:{leaf.device.type}"
+    if isinstance(leaf, _SIMPLE_CONTEXT_TYPES):
+        return f"{type(leaf).__name__}:{leaf!r}"
+    return f"<{type(leaf).__module__}.{type(leaf).__qualname__}>"
+
+
+def compute_input_signature(args: tuple[Any, ...]) -> str:
+    """Describe the step inputs a traced graph is specialized to.
+
+    One line for the pytree structure, then one line per leaf with tensor
+    shape, dtype and device type (never values) or the value of a plain
+    Python constant. The text does not depend on the process (no object ids
+    or addresses), so a signature computed by ``precompile_main`` can be
+    compared with the one computed from real training inputs.
+    """
+    flat, spec = pytree.tree_flatten(args)
+    return "\n".join(
+        [f"spec: {_stable_spec_repr(spec)}"]
+        + [f"leaf {i}: {_stable_leaf_repr(leaf)}" for i, leaf in enumerate(flat)]
+    )
+
+
+def describe_input_signature_mismatch(expected: str, actual: str) -> str:
+    """The lines that differ between two input signatures, for log messages."""
+    expected_lines, actual_lines = expected.splitlines(), actual.splitlines()
+    diffs = []
+    for i in range(max(len(expected_lines), len(actual_lines))):
+        want = expected_lines[i] if i < len(expected_lines) else "<missing>"
+        got = actual_lines[i] if i < len(actual_lines) else "<missing>"
+        if want != got:
+            diffs.append(f"  artifact {want!r} vs inputs {got!r}")
+    return "\n".join(diffs)
+
+
 def compute_config_fingerprint(
     model: torch.nn.Module,
     compile_config: GraphTrainerCompileConfig,
@@ -216,12 +286,16 @@ class PrecompiledFxTraceArtifact:
     # Retained separately because user_inputs_spec is not serialized.
     num_optimizer_state_inputs: int = 0
     num_runtime_mesh_inputs: int = 0
+    # compute_input_signature() of the step inputs this graph was traced for.
+    # Empty for artifacts saved before this field existed.
+    input_signature: str = ""
 
     @classmethod
     def from_traced_result(
         cls,
         traced_result: TracedResult,
         config_fingerprint: ConfigFingerprint | None = None,
+        input_signature: str = "",
     ) -> "PrecompiledFxTraceArtifact":
         """Create an artifact from a TracedResult by serializing its GraphModule.
 
@@ -263,6 +337,7 @@ class PrecompiledFxTraceArtifact:
             config_fingerprint=config_fingerprint or ConfigFingerprint(""),
             num_optimizer_state_inputs=traced_result.num_optimizer_state_inputs,
             num_runtime_mesh_inputs=traced_result.num_runtime_mesh_inputs,
+            input_signature=input_signature,
         )
 
     def to_traced_result(self, example_inputs: tuple[Any, ...]) -> TracedResult:
@@ -302,6 +377,7 @@ class PrecompiledFxTraceArtifact:
             state_fqns=self.state_fqns,
             num_optimizer_state_inputs=self.num_optimizer_state_inputs,
             num_runtime_mesh_inputs=self.num_runtime_mesh_inputs,
+            loaded_from_precompile=True,
         )
 
 
@@ -309,6 +385,7 @@ def precompile_fx_trace_save(
     traced_result: TracedResult,
     storage: StorageAdapter,
     config_fingerprint: ConfigFingerprint | None = None,
+    input_signature: str = "",
 ) -> str:
     """Serialize a traced and compiled FX graph artifact and save it.
 
@@ -317,7 +394,7 @@ def precompile_fx_trace_save(
     baked into the artifact as AOTCompiledArtifact nodes.
     """
     artifact = PrecompiledFxTraceArtifact.from_traced_result(
-        traced_result, config_fingerprint
+        traced_result, config_fingerprint, input_signature=input_signature
     )
 
     data = pickle.dumps(artifact)
@@ -361,3 +438,13 @@ def precompile_fx_trace_load(
     )
 
     return artifact.to_traced_result(example_inputs)
+
+
+def read_precompiled_input_signature(storage: StorageAdapter) -> str | None:
+    """The artifact's input signature: ``None`` if there is no artifact, ``""`` if it predates signatures."""
+    if not storage.exists(_FX_TRACE_ARTIFACT_KEY):
+        return None
+    artifact: PrecompiledFxTraceArtifact = pickle.loads(
+        storage.load(_FX_TRACE_ARTIFACT_KEY)
+    )
+    return getattr(artifact, "input_signature", "") or ""

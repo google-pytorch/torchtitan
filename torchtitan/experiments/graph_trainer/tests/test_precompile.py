@@ -658,5 +658,212 @@ class TestCudagraphFingerprintConsistency(unittest.TestCase):
         self.assertEqual(fp1, fp2)
 
 
+def _step_args(num_tokens, positions_dtype=torch.int64, extra=None):
+    kwargs = {"positions": torch.arange(num_tokens, dtype=positions_dtype)}
+    kwargs.update(extra or {})
+    return (
+        torch.zeros(num_tokens, dtype=torch.int64),
+        torch.zeros(num_tokens, dtype=torch.int64),
+        torch.tensor(float(num_tokens)),
+        kwargs,
+    )
+
+
+class TestPrecompileInputSignature(unittest.TestCase):
+    def test_tracks_shapes_dtypes_and_structure_not_values(self):
+        from torchtitan.experiments.graph_trainer.precompile import (
+            compute_input_signature,
+        )
+
+        sig = compute_input_signature(_step_args(8))
+        values_changed = _step_args(8)
+        values_changed[0].fill_(7)
+        values_changed[2].fill_(123.0)
+        self.assertEqual(sig, compute_input_signature(values_changed))
+        self.assertNotEqual(sig, compute_input_signature(_step_args(6)))
+        self.assertNotEqual(
+            sig, compute_input_signature(_step_args(8, positions_dtype=torch.int32))
+        )
+        self.assertNotEqual(
+            sig,
+            compute_input_signature(
+                _step_args(8, extra={"token_mask": torch.ones(8, dtype=torch.bool)})
+            ),
+        )
+        self.assertIn("Tensor(8,):torch.int64:cpu", sig)
+
+    def test_stable_across_processes_with_blockmask(self):
+        """A BlockMask's mask-mod constant must not leak an address into the signature."""
+        import subprocess
+        import sys
+
+        script = (
+            "import torch\n"
+            "from torch.nn.attention.flex_attention import and_masks\n"
+            "from torchtitan.experiments.graph_trainer.common_utils import "
+            "maybe_register_blockmask_pytree_node\n"
+            "from torchtitan.experiments.graph_trainer.precompile import "
+            "compute_input_signature\n"
+            "from torchtitan.models.common.attention import create_attention_mask, "
+            "get_causal_mask_mod, get_efficient_causal_mask_mod_for_packed_document\n"
+            "maybe_register_blockmask_pytree_node()\n"
+            "p = torch.cat([torch.arange(128), torch.arange(128)])\n"
+            "mask = create_attention_mask(and_masks(get_causal_mask_mod(), "
+            "get_efficient_causal_mask_mod_for_packed_document(p)), 1, None, 256, 256, "
+            "device=p.device, BLOCK_SIZE=128, separate_full_blocks=True)\n"
+            "x = torch.zeros(256, dtype=torch.int64)\n"
+            "print(compute_input_signature((x, x, torch.tensor(1.0), "
+            "{'positions': p, 'attention_masks': mask})))\n"
+        )
+        outputs = [
+            subprocess.run(
+                [sys.executable, "-c", script],
+                check=True,
+                capture_output=True,
+                text=True,
+                env={**os.environ, "TORCH_DEVICE_BACKEND_AUTOLOAD": "0"},
+            ).stdout
+            for _ in range(2)
+        ]
+        self.assertIn("BlockMask", outputs[0])
+        self.assertNotIn(" at 0x", outputs[0])
+        self.assertEqual(outputs[0], outputs[1])
+
+    def test_mismatch_description_names_the_leaf(self):
+        from torchtitan.experiments.graph_trainer.precompile import (
+            compute_input_signature,
+            describe_input_signature_mismatch,
+        )
+
+        diff = describe_input_signature_mismatch(
+            compute_input_signature(_step_args(8, positions_dtype=torch.int32)),
+            compute_input_signature(_step_args(8)),
+        )
+        self.assertEqual(len(diff.splitlines()), 1)
+        self.assertIn("torch.int32", diff)
+        self.assertIn("torch.int64", diff)
+
+    def test_artifact_keeps_signature_and_old_artifacts_read_as_empty(self):
+        from torchtitan.experiments.graph_trainer.precompile import (
+            _FX_TRACE_ARTIFACT_KEY,
+            PrecompiledFxTraceArtifact,
+            read_precompiled_input_signature,
+        )
+
+        _, spec = torch.utils._pytree.tree_flatten({"a": torch.zeros(2)})
+        artifact = PrecompiledFxTraceArtifact(
+            serialized_gm=b"fake",
+            state_fqns=[],
+            num_flat_inputs=0,
+            input_subclass_layouts={},
+            num_flat_outputs=0,
+            output_subclass_layouts={},
+            output_spec=spec,
+            tensor_input_indices=[],
+            input_signature="spec: *\nleaf 0: Tensor(8,):torch.int64:cpu",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = DiskStorageAdapter(tmpdir)
+            self.assertIsNone(read_precompiled_input_signature(storage))
+            storage.save(_FX_TRACE_ARTIFACT_KEY, pickle.dumps(artifact))
+            self.assertEqual(
+                read_precompiled_input_signature(storage), artifact.input_signature
+            )
+            # An artifact pickled before the field existed has no instance value.
+            del artifact.__dict__["input_signature"]
+            storage.save(_FX_TRACE_ARTIFACT_KEY, pickle.dumps(artifact))
+            self.assertEqual(read_precompiled_input_signature(storage), "")
+
+    def test_only_deserialized_graphs_are_marked_precompiled(self):
+        from torchtitan.experiments.graph_trainer.make_fx_tracer import (
+            minimal_fx_tracer,
+        )
+        from torchtitan.experiments.graph_trainer.precompile import (
+            flatten_runtime_inputs,
+            PrecompiledFxTraceArtifact,
+        )
+
+        model = torch.nn.Linear(3, 2)
+        inputs = torch.randn(4, 3)
+        traced = minimal_fx_tracer(lambda value: model(value), module=model)(inputs)
+        loaded = PrecompiledFxTraceArtifact.from_traced_result(traced).to_traced_result(
+            flatten_runtime_inputs(model, (inputs,), {})
+        )
+        self.assertFalse(traced.loaded_from_precompile)
+        self.assertTrue(loaded.loaded_from_precompile)
+
+    def test_default_passes_depend_on_graph_origin_not_the_flag(self):
+        from torchtitan.experiments.graph_trainer import passes as passes_module
+
+        config = SimpleNamespace(
+            compile=SimpleNamespace(
+                disable_passes=["cudagraph_pass"], precompile_artifact_dir="/artifacts"
+            )
+        )
+        compile_pass = object()
+        with patch.object(
+            passes_module, "compile_time_passes", return_value=[compile_pass]
+        ):
+            live = passes_module.construct_default_graph_passes(
+                SimpleNamespace(loaded_from_precompile=False), config
+            )
+            loaded = passes_module.construct_default_graph_passes(
+                SimpleNamespace(loaded_from_precompile=True), config
+            )
+        self.assertEqual(live, [compile_pass])
+        self.assertEqual(loaded, [])
+
+
+class TestShouldLoadPrecompiled(unittest.TestCase):
+    """GraphTrainer._should_load_precompiled: load the artifact or trace live on a cache miss."""
+
+    def _decide(self, artifact_signature, args, *, max_traced_shapes, artifact_dir="/a"):
+        from torchtitan.experiments.graph_trainer import trainer as trainer_module
+
+        trainer = object.__new__(trainer_module.GraphTrainer)
+        trainer.config = SimpleNamespace(
+            compile=SimpleNamespace(
+                precompile_artifact_dir=artifact_dir,
+                max_traced_shapes=max_traced_shapes,
+            )
+        )
+        with (
+            patch(
+                "torchtitan.experiments.graph_trainer.precompile."
+                "read_precompiled_input_signature",
+                return_value=artifact_signature,
+            ),
+            patch.object(trainer_module.logger, "warning") as warning,
+        ):
+            decision = trainer._should_load_precompiled(*args)
+        return decision, warning.call_count
+
+    def test_decisions(self):
+        from torchtitan.experiments.graph_trainer.precompile import (
+            compute_input_signature,
+        )
+
+        sig_4096 = compute_input_signature(_step_args(16))
+        args_4096, args_3072 = _step_args(16), _step_args(12)
+        # No artifact dir: always trace.
+        self.assertEqual(
+            self._decide(sig_4096, args_4096, max_traced_shapes=2, artifact_dir=""),
+            (False, 0),
+        )
+        # One shape: always load, as before; warn when the inputs differ.
+        self.assertEqual(self._decide(sig_4096, args_4096, max_traced_shapes=1), (True, 0))
+        self.assertEqual(self._decide(sig_4096, args_3072, max_traced_shapes=1), (True, 1))
+        self.assertEqual(self._decide("", args_3072, max_traced_shapes=1), (True, 0))
+        # Several shapes: load only for the matching inputs, trace the others.
+        self.assertEqual(self._decide(sig_4096, args_4096, max_traced_shapes=2), (True, 0))
+        self.assertEqual(self._decide(sig_4096, args_3072, max_traced_shapes=2), (False, 0))
+        # Missing artifact: let the loader raise its usual error.
+        self.assertEqual(self._decide(None, args_3072, max_traced_shapes=2), (True, 0))
+
+    def test_old_artifact_without_signature_is_rejected_for_several_shapes(self):
+        with self.assertRaisesRegex(ValueError, "no input signature"):
+            self._decide("", _step_args(16), max_traced_shapes=2)
+
+
 if __name__ == "__main__":
     unittest.main()

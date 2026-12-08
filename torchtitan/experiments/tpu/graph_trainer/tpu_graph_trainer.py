@@ -596,7 +596,9 @@ class TpuGraphTrainer(GraphTrainer):
             inputs, labels, global_valid_tokens, extra_kwargs
         )
         if self._select_active_trace(cache_key):
-            if self.config.compile.precompile_artifact_dir:
+            if self._should_load_precompiled(
+                inputs, labels, global_valid_tokens, extra_kwargs
+            ):
                 self._load_precompiled_fx_trace(model)
             else:
                 fwd_bwd_fn = make_fwd_bwd_step(

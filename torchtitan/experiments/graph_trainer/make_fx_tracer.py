@@ -364,6 +364,9 @@ class TracedResult:
     graph_state: GraphStateSpec = GraphStateSpec()
     num_optimizer_state_inputs: int = 0
     num_runtime_mesh_inputs: int = 0
+    # True when deserialized from a precompile artifact: its compile-time graph
+    # passes already ran in precompile_main, and its DeviceMeshes are inputs.
+    loaded_from_precompile: bool = False
 
     @property
     def num_static_inputs(self) -> int:

@@ -39,6 +39,7 @@ from torchtitan.experiments.graph_trainer.memory_policy import (
 from torchtitan.experiments.graph_trainer.precompile import (
     _FX_TRACE_ARTIFACT_KEY,
     _register_coor_ops,
+    compute_input_signature,
 )
 from torchtitan.experiments.graph_trainer.storage import DiskStorageAdapter
 from torchtitan.models.common.attention import FlexInnerAttention, VarlenInnerAttention
@@ -316,6 +317,11 @@ def _precompile_aot_fx_trace(
                     args, kwargs = prepared
         return args, kwargs
 
+    # Recorded in the artifact so training can tell which of its input shapes
+    # this graph matches (see GraphTrainer._should_load_precompiled).
+    input_signature = compute_input_signature(
+        (dummy_inputs, dummy_labels, dummy_global_valid_tokens, extra_kwargs)
+    )
     logger.info("Tracing fwd+loss+bwd via make_fx...")
     with trace_context(), loss_parallel_ctx:
         traced_result = minimal_fx_tracer(
@@ -357,6 +363,7 @@ def _precompile_aot_fx_trace(
         traced_result,
         storage,
         config_fingerprint=config_fingerprint,
+        input_signature=input_signature,
     )
 
     logger.info(

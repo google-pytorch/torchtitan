@@ -161,10 +161,13 @@ def _reload_body_slice(body: torch.fx.GraphModule, index: int) -> None:
     placeholder would copy the whole stack back every iteration.
     """
     param = _placeholder(body, index)
-    whole = param.meta["val"].numel()
+    # One row of the [n_layers, ...] stack. Compared with the row, not with the
+    # whole stack, so a one-layer scan (whose row is the whole stack) still
+    # passes, e.g. a model scanned in segments with a single dense layer.
+    row = param.meta["val"].numel() // param.meta["val"].shape[0]
     users = list(param.users)
     if not users or any(
-        u.meta.get("val") is None or u.meta["val"].numel() >= whole for u in users
+        u.meta.get("val") is None or u.meta["val"].numel() > row for u in users
     ):
         raise RuntimeError(
             f"scan offload: the backward body reads {param.name} whole, not one "
@@ -239,10 +242,12 @@ def offload_scan_activations(
 ) -> torch.fx.GraphModule:
     """Move each forward scan's saves named in ``names`` to host, inside the loops.
 
-    Raises if a name matches no save: asking for the offload and silently not
-    getting it gives a correct run at the wrong memory.
+    Raises if a name matches no save, or if a forward scan saves no carry:
+    asking for the offload and silently not getting it gives a correct run at
+    the wrong memory.
     """
     found = dict.fromkeys(names, 0)
+    no_carry = []  # Forward scans that save no carry, e.g. one of two segments.
     num_forward_scans = 0
     for node in gm.graph.find_nodes(op="call_function", target=_SCAN_HOP):
         if _is_backward_node(node):
@@ -254,6 +259,8 @@ def offload_scan_activations(
             saved = [i for i, o in enumerate(outs) if _is_named_save(body, o, name)]
             if name == SAVED_CARRY and len(saved) > 1:
                 raise RuntimeError(f"scan offload: {node.name} saves its carry twice")
+            if name == SAVED_CARRY and not saved:
+                no_carry.append(node.name)
             for index in saved:
                 _offload_one(gm, node, index, name)
                 found[name] += 1
@@ -266,6 +273,11 @@ def offload_scan_activations(
         raise RuntimeError(
             f"scan offload: {num_forward_scans} forward scans, none saves its "
             "carry (is the layer input recomputed instead of saved?)"
+        )
+    if no_carry:
+        raise RuntimeError(
+            f"scan offload: forward scan(s) {no_carry} of {num_forward_scans} "
+            "save no carry (is the layer input recomputed instead of saved?)"
         )
     missing = [name for name, count in found.items() if not count]
     if missing:

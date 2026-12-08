@@ -132,6 +132,7 @@ def _build(
     device: str | torch.device = "cpu",
     world_size: int = 1,
     flatten: bool = False,
+    segment_lengths: tuple[int, ...] = (),
 ):
     """Build a model the way the trainer does: convert, build, parallelize, init.
 
@@ -146,6 +147,9 @@ def _build(
     ``flatten`` runs the stack half of ``configure_qwen_simple_fsdp_shard_dims``
     before sharding, and the ``build_split_meshes`` both Qwen3 parallelize
     paths run right after it.
+
+    ``segment_lengths`` is passed to the stacking converter, see
+    ``with_tpu_stacked_layers``.
     """
     parallel_dims = ParallelDims(
         dp_replicate=1,
@@ -160,7 +164,9 @@ def _build(
         mixed_precision_param=param_dtype, mixed_precision_reduce="float32"
     )
     if stacked or scan:
-        convert = functools.partial(with_tpu_stacked_layers, use_scan=scan)
+        convert = functools.partial(
+            with_tpu_stacked_layers, use_scan=scan, segment_lengths=segment_lengths
+        )
     else:
         convert = _layer_loop
     with torch.device("meta"):
@@ -391,7 +397,7 @@ class TestLayerStack(unittest.TestCase):
         # The plan is read off the installed container, so it is the one the
         # body will use. The body itself cannot be instrumented: dynamo rejects
         # any side effect inside a HOP.
-        stack = model.layers.stack
+        (stack,) = model.layers.stacks
         # Nothing to inspect until a forward has run, since the plan is read
         # off the sharded stacks. Asserted rather than assumed: a plan built at
         # construction would read meta tensors, find nothing sharded, and run
@@ -531,6 +537,114 @@ def _toy_layer(dim=4, extra=None, out=None, cache=None, frozen=False):
 
 def _toy_layers(*mods):
     return nn.ModuleDict({str(i): m for i, m in enumerate(mods)})
+
+
+# The first `_MIXED_FIRST_LAYERS` layers of `_mixed_config` get a narrower FFN,
+# like DeepSeek-V3's dense layers ahead of its MoE layers: two runs of layers
+# that cannot share one stack.
+_MIXED_FIRST_LAYERS = 2
+_MIXED_HIDDEN_DIM = 512
+
+
+def _mixed_config():
+    """The llama3 debug model, with a narrower FFN in its first layers."""
+    config = _config()
+    for layer in config.layers[:_MIXED_FIRST_LAYERS]:
+        ffn = layer.feed_forward
+        layer.feed_forward = dataclasses.replace(
+            ffn,
+            w1=dataclasses.replace(ffn.w1, out_features=_MIXED_HIDDEN_DIM),
+            w2=dataclasses.replace(ffn.w2, in_features=_MIXED_HIDDEN_DIM),
+            w3=dataclasses.replace(ffn.w3, out_features=_MIXED_HIDDEN_DIM),
+        )
+    return config
+
+
+@patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+class TestSegments(unittest.TestCase):
+    """Layers in runs of different shapes: one stack and one scan per run.
+
+    Compared against the unstacked model, as in ``TestLayerStack``: a run
+    stacked from the wrong layers, or a segment boundary that drops the carry's
+    gradient, still trains to a plausible loss.
+    """
+
+    def setUp(self):
+        torch._dynamo.reset()
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="gloo",
+                init_method="tcp://localhost:12377",
+                world_size=1,
+                rank=0,
+            )
+        self.lengths = (
+            _MIXED_FIRST_LAYERS,
+            len(_mixed_config().layers) - _MIXED_FIRST_LAYERS,
+        )
+
+    def tearDown(self):
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+    def _build(self, **kwargs):
+        return _build(config=_mixed_config(), **kwargs)
+
+    def test_mixed_layers_without_segments_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "does not match layer 0"):
+            self._build(stacked=True)
+
+    def test_lengths_must_cover_every_layer(self):
+        for lengths in ((_MIXED_FIRST_LAYERS,), (0, *self.lengths)):
+            with self.subTest(lengths):
+                with self.assertRaisesRegex(ValueError, "add up to"):
+                    self._build(stacked=True, segment_lengths=lengths)
+
+    def test_one_holder_per_segment_and_identical_state_dict(self):
+        plain = self._build(stacked=False)
+        stacked = self._build(stacked=True, segment_lengths=self.lengths)
+
+        self.assertEqual(
+            set(dict(stacked.named_modules())) - set(dict(plain.named_modules())),
+            {f"{STACK_ATTR}_0", f"{STACK_ATTR}_1"},
+        )
+        want, got = plain.state_dict(), stacked.state_dict()
+        self.assertEqual(set(got), set(want))
+        for key in want:
+            torch.testing.assert_close(
+                got[key].to_local(), want[key].to_local(), rtol=0, atol=0, msg=key
+            )
+
+    def test_scan_matches_the_loop(self):
+        """Loss and every layer's weight gradients, across the segment boundary."""
+        plain = self._build(stacked=False)
+        scanned = self._build(stacked=True, scan=True, segment_lengths=self.lengths)
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+
+        losses = [model(tokens).sum() for model in (plain, scanned)]
+        # Tolerances as in `TestLayerStack`: traced scan and the eager loop may
+        # pick different kernels and drift in the lowest bits.
+        torch.testing.assert_close(losses[1], losses[0], rtol=1e-5, atol=1e-6)
+        for loss in losses:
+            loss.backward()
+
+        keys = list(plain.layers.keys())
+        holders = [getattr(scanned, f"{STACK_ATTR}_{i}") for i in range(2)]
+        rows = [(holders[0], i) for i in range(self.lengths[0])] + [
+            (holders[1], i) for i in range(self.lengths[1])
+        ]
+        for key, (holder, row) in zip(keys, rows):
+            for name, param in plain.layers[key].named_parameters():
+                # `_parameters`: after SimpleFSDP the attribute is the gathered
+                # tensor, which has no `.grad`.
+                stack = holder._parameters[name.replace(".", "__")]
+                torch.testing.assert_close(
+                    stack.grad[row].to_local(),
+                    param.grad.to_local(),
+                    rtol=1e-5,
+                    atol=5e-5,
+                    msg=f"layers.{key}.{name}",
+                )
 
 
 class TestStackable(unittest.TestCase):

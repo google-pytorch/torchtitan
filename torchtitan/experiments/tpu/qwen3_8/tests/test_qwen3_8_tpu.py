@@ -542,6 +542,42 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     for _, experts, _, _ in expert_configs:
       self.assertTrue(experts.use_pallas_grouped_mm)
       self.assertEqual(experts.pallas_grouped_mm_tile_k, 2048)
+      # The default 128x128x128 dWeight tiles are ~50x slower at these shapes.
+      self.assertEqual(experts.pallas_grouped_mm_tgmm_tiling, (512, 2048, 2048))
+
+  def test_2_4t_a95b_scan_tpu7x(self):
+    cfg = ConfigManager().parse_args([
+        "--module",
+        "torchtitan.experiments.tpu.qwen3_8",
+        "--config",
+        "qwen38_2_4t_a95b_scan_tpu7x",
+    ])
+    self.assertEqual(cfg.model_spec.name, "qwen3_8")
+    self.assertEqual(len(cfg.model_spec.model.layers), 92)
+    self.assertTrue(cfg.compile.use_scan_layers)
+    self.assertTrue(cfg.parallelism.enable_tpu_topo_mesh)
+    self.assertEqual(cfg.parallelism.expert_parallel_degree, 16)
+    self.assertEqual(cfg.parallelism.fsdp_reshard_after_forward, "always")
+    self.assertEqual(cfg.tpu_config.ep_transport, "ragged_all_to_all")
+    self.assertEqual(cfg.tpu_config.ep_token_chunks, 2)
+    self.assertIn("xla_tpu_scoped_vmem_limit_kib", cfg.libtpu_init_flags)
+    moes = list(cfg.model_spec.model.traverse(MoE.Config))
+    self.assertNotEmpty(moes)
+    for _, moe, _, _ in moes:
+      self.assertIsNone(moe.load_balance_coeff)
+    dispatchers = list(
+        cfg.model_spec.model.traverse(TpuAllToAllTokenDispatcher.Config)
+    )
+    self.assertNotEmpty(dispatchers)
+    for _, dispatcher, _, _ in dispatchers:
+      self.assertEqual(dispatcher.ep_transport, "ragged_all_to_all")
+      self.assertEqual(dispatcher.ep_capacity_factor, 2.0)
+    expert_configs = list(
+        cfg.model_spec.model.traverse(TpuGroupedExperts.Config)
+    )
+    self.assertNotEmpty(expert_configs)
+    for _, experts, _, _ in expert_configs:
+      self.assertEqual(experts.pallas_grouped_mm_tgmm_tiling, (512, 2048, 2048))
 
 
 if __name__ == "__main__":

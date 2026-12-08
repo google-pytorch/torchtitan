@@ -848,6 +848,21 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   return cfg
 
 
+def qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark() -> (
+    TpuGraphTrainer.Config
+):
+  """`qwen35_moe_397b_4k_ep16_benchmark` with MaxText's SparseCore flags.
+
+  Opt-in: `tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES` also changes the
+  gradient reduction's rounding (towards the FP32-reduce run).
+  """
+  cfg = qwen35_moe_397b_4k_ep16_benchmark()
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
+  )
+  return cfg
+
+
 def qwen35_moe_35b_split_tokamax_benchmark_allgather_cp2() -> (
     TpuGraphTrainer.Config
 ):

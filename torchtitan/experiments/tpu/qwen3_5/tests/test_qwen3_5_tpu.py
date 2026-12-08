@@ -2473,6 +2473,21 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         for dispatcher in dispatchers:
           self.assertIsNone(dispatcher.ep_capacity_factor)
 
+  def test_397b_4k_maxtext_sc_flags_recipe_only_adds_flags(self):
+    base = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
+    cfg = config_registry.qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark()
+    self.assertEqual(
+        cfg.libtpu_init_flags,
+        tpu_flags.merge_flags(
+            base.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
+        ),
+    )
+    self.assertNoCommonElements(
+        base.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
+    )
+    cfg.libtpu_init_flags = base.libtpu_init_flags
+    self.assertEqual(repr(cfg), repr(base))
+
   def test_ep_recipes(self):
     """Tests the 35B-A3B and 397B-A17B expert-parallel recipes."""
     cfg_35b = config_registry.qwen35_moe_35b_split_tokamax_ep_benchmark()

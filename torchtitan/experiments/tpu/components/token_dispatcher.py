@@ -1445,24 +1445,25 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       )
       with torch.no_grad():
         rank_idx_i32 = self._get_ep_local_rank_tensor(x_TD).to(torch.int32)
-        (
-            num_global_tokens_per_local_expert_e,
-            token_ids_sorted_M,
-            window_slot_order_cap,
-            start_count_2,
-            src_rows,
-            tokens,
-            blocks,
-        ) = roe_compute_routing(
-            ids_all_GK.reshape(-1),
-            rank_idx_i32,
-            num_experts=self.num_experts,
-            ep_size=ep_size,
-            top_k=self.top_k,
-            num_out_tokens=g_tokens,
-            cap=cap,
-            reduce_block_size=reduce_block,
-        )
+        with annotate_region(MOE_ROE_ROUTING):
+          (
+              num_global_tokens_per_local_expert_e,
+              token_ids_sorted_M,
+              window_slot_order_cap,
+              start_count_2,
+              src_rows,
+              tokens,
+              blocks,
+          ) = roe_compute_routing(
+              ids_all_GK.reshape(-1),
+              rank_idx_i32,
+              num_experts=self.num_experts,
+              ep_size=ep_size,
+              top_k=self.top_k,
+              num_out_tokens=g_tokens,
+              cap=cap,
+              reduce_block_size=reduce_block,
+          )
         valid_count = start_count_2[1]
         if is_capped:
           rel_ids_GK = ids_all_GK - rank_idx_i32 * e

@@ -967,6 +967,9 @@ class LayerStack:
                             if prev_h_b0 is not None
                             else h_b_tail
                         )
+                        if save_outputs:
+                            with annotate_region(LAYER_OUTPUT):
+                                h_b = h_b.clone()
                         pending_b = None
                     base_a, normed_a, scores_a, ids_a, counts_a = functional_call(
                         template,
@@ -1056,6 +1059,9 @@ class LayerStack:
                             h_a, partial_b = _pipeline_barrier_tie(
                                 pipeline_barriers, h_a, partial_b
                             )
+                        if save_outputs and position < len(templates) - 1:
+                            with annotate_region(LAYER_OUTPUT):
+                                h_a = h_a.clone()
                         pending_b = (
                             template,
                             None,
@@ -1142,6 +1148,9 @@ class LayerStack:
                             },
                         )
                         h_a = torch.cat([h_a0, h_a1], dim=0)
+                        if save_outputs and position < len(templates) - 1:
+                            with annotate_region(LAYER_OUTPUT):
+                                h_a = h_a.clone()
                         disp_b1 = functional_call(
                             template,
                             layer_params,
@@ -1259,6 +1268,9 @@ class LayerStack:
                         h_a, routed_out_b = _pipeline_barrier_tie(
                             pipeline_barriers, h_a, routed_out_b
                         )
+                    if save_outputs and position < len(templates) - 1:
+                        with annotate_region(LAYER_OUTPUT):
+                            h_a = h_a.clone()
                     pending_b = (
                         template,
                         None,

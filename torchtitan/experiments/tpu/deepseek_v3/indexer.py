@@ -20,6 +20,10 @@ from typing import Any, Literal, get_args
 import spmd_types as spmd
 import torch
 
+from torchtitan.experiments.tpu.components.remat_regions import (
+    ATTENTION_INDEXER_MASK,
+    annotate_region,
+)
 from torchtitan.experiments.tpu.components.unflatten_shim import (
     get_unflatten_seq_len,
     unflatten_tensor,
@@ -418,7 +422,11 @@ class DeepSeekV32Attention(Attention):
     if sparse:
       score = index_scores(*self.indexer(x, q_latent, positions))
       allowed = allowed_keys(score.shape[-1], segment_ids, score.device)
-      mask_bits = pack_mask_bits(self.indexer.topk_mask(score, allowed))
+      mask = self.indexer.topk_mask(score, allowed)
+      # `compile.save_regions attention.indexer_mask` keeps these bits for the
+      # backward, which then does not recompute the indexer.
+      with annotate_region(ATTENTION_INDEXER_MASK):
+        mask_bits = pack_mask_bits(mask)
     # The Pallas op has no spmd_types rule: run it unchecked, as
     # TpuMLAAttention.forward does.
     with spmd.no_typecheck():

@@ -29,6 +29,7 @@ from torch.utils.checkpoint import (
 )
 
 from torchtitan.experiments.tpu.components.remat_regions import (
+    ATTENTION_INDEXER_MASK,
     ATTENTION_INNER_ATTENTION,
     LAYER_OUTPUT,
     MOE_EXPERT_COUNTS,
@@ -46,6 +47,7 @@ __all__ = [
 
 # The regions a scan body can be asked to save.
 SCAN_SAVE_REGIONS = frozenset({
+    ATTENTION_INDEXER_MASK,
     ATTENTION_INNER_ATTENTION,
     LAYER_OUTPUT,
     MOE_ROUTING,

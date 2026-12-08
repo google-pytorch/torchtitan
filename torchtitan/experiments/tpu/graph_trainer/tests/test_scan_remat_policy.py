@@ -27,6 +27,7 @@ from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
 )
 from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
+    ATTENTION_INDEXER_MASK,
     ATTENTION_INNER_ATTENTION,
     MOE_EXPERT_COUNTS,
 )
@@ -119,6 +120,16 @@ def _attention_term(scores: torch.Tensor) -> torch.Tensor:
     """Stands in for splash: a region whose output its backward reads."""
     with annotate_region(ATTENTION_INNER_ATTENTION):
         return torch.sigmoid(scores).sum(dim=-1, keepdim=True)
+
+
+def _sparse_attention_term(scores: torch.Tensor) -> torch.Tensor:
+    """Stands in for V3.2: a top-k mask, built from detached scores, that the
+    attention backward reads."""
+    kept = scores.detach()
+    threshold = kept.topk(TOP_K, dim=-1).values[..., -1:]
+    with annotate_region(ATTENTION_INDEXER_MASK):
+        mask = (kept >= threshold).to(scores.dtype)
+    return (torch.sigmoid(scores) * mask).sum(dim=-1, keepdim=True)
 
 
 def _body(h: torch.Tensor, w: torch.Tensor, *, extra):
@@ -308,6 +319,17 @@ class TestScanRematPolicy(unittest.TestCase):
         self.assertIn("aten.sigmoid.default", _ops(unselected[0][1]))
         self.assertEqual({budget for budget, _ in selected}, {1.0})
         self.assertNotIn("aten.sigmoid.default", _ops(selected[0][1]))
+        self._check_same_grads(got, want)
+
+    def test_a_saved_indexer_mask_skips_the_top_k_in_backward(self):
+        """With `attention.indexer_mask` saved, backward reads the mask instead of redoing the top-k."""
+        want, _ = _run(_legacy, extra=_sparse_attention_term)
+        _, unselected = _run(_saving(), extra=_sparse_attention_term)
+        got, selected = _run(
+            _saving(ATTENTION_INDEXER_MASK), extra=_sparse_attention_term
+        )
+        self.assertIn("aten.topk.default", _ops(unselected[0][1]))
+        self.assertNotIn("aten.topk.default", _ops(selected[0][1]))
         self._check_same_grads(got, want)
 
     def test_the_policy_holds_under_non_strict_tracing(self):

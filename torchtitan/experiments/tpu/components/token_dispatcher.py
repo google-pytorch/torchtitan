@@ -2106,7 +2106,6 @@ class TpuRoutedExperts(RoutedExperts):
       num_local_tokens_per_expert_E: torch.Tensor,
       *,
       num_chunks: int,
-      ep_size: int,
   ) -> torch.Tensor:
     """The TPU EP forward over ``num_chunks`` token chunks.
 
@@ -2134,7 +2133,7 @@ class TpuRoutedExperts(RoutedExperts):
       )
     is_roe = (
         isinstance(self.token_dispatcher, TpuAllToAllTokenDispatcher)
-        and self.token_dispatcher._resolve_ep_transport(ep_size, x_TD)
+        and self.token_dispatcher.resolve_ep_transport(x_TD)
         == "ring_of_experts"
     )
     needs_chunk_counts = not is_roe
@@ -2271,7 +2270,6 @@ class TpuRoutedExperts(RoutedExperts):
           topk_expert_ids_TK,
           num_local_tokens_per_expert_E,
           num_chunks=self._ep_num_chunks(x_TD.shape[0], ep_size),
-          ep_size=ep_size,
       )
 
     # EP = 1, or upstream's `all_to_all` EP transport.

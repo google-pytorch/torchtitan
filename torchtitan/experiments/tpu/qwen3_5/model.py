@@ -222,7 +222,7 @@ class TpuQwen35Model(Qwen35Model):
         ``padding_mask_T``: they route padding to no expert, so the grouped
         matmuls skip the padded tail, and zero the padded rows. EP=1, or
         EP>1 with the TPU Ring-of-Experts transport; other EP transports raise
-        NotImplementedError. Under Ring-of-Experts EP padded tokens are still
+        NotImplementedError. Under Ring-of-Experts EP, padded tokens are still
         all-gathered and reduce-scattered; only their expert compute and
         overflow work is skipped.
         Under CP the caller passes this rank's shard in the same (head-tail)

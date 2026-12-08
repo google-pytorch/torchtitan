@@ -643,7 +643,9 @@ def test_accepts_padding_sentinel_unmocked_constraints():
             "ragged_all_to_all"
         )
         assert auto_dispatcher.accepts_padding_sentinel(aligned)
-        assert auto_dispatcher.resolve_ep_transport(aligned) == "ring_of_experts"
+        assert auto_dispatcher.resolve_ep_transport(aligned) == (
+            "ring_of_experts"
+        )
     # Unpatched on CPU, auto falls back to ragged_all_to_all.
     assert not auto_dispatcher.accepts_padding_sentinel(torch.zeros(2, 4, 128))
 

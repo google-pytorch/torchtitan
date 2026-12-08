@@ -1081,7 +1081,8 @@ class MoE(Module):
                         "the TPU Ring-of-Experts EP transport, but the EP "
                         f"transport is {transport!r}. Set "
                         "tpu_config.ep_transport='ring_of_experts' (or "
-                        "'auto' with EP <= top_k), or drop padding_mask_T."
+                        "'auto' with EP <= top_k on TPU with hidden_dim % "
+                        "128 == 0), or drop padding_mask_T."
                     )
             if padding_mask_T.dtype != torch.bool:
                 raise ValueError(

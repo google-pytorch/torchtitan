@@ -706,7 +706,7 @@ def _hoisted_launch_nodes(
 def _hoist_after_local_gathers(
     nodes: list[torch.fx.Node], early: list[torch.fx.Node]
 ) -> None:
-  """Moves ``early`` (in FX order) to the start of one child executable.
+  """Moves ``early`` (in the given order) to the start of one child executable.
 
   If the child has gathers that its own compute reads (launches marked
   ``_LOCAL_GATHER_META``, not in ``early``), ``early`` goes right after the
@@ -770,9 +770,11 @@ def _hoist_prefetched_gathers(
       child.graph.lint()
       child.recompile()
   logger.info(
-      "Hoisted %d prefetched parameter-gather nodes, pinned %d waits",
+      "Hoisted %d prefetched parameter-gather nodes, pinned %d waits "
+      "(forward_prefetch_pin_fraction=%s)",
       hoisted,
       pinned,
+      pin_fraction,
   )
 
 
@@ -947,6 +949,19 @@ def _pin_waits_to_pivot(
   return len(waits)
 
 
+def _pre_wait_nodes(chain_nodes: set[torch.fx.Node]) -> set[torch.fx.Node]:
+  """A collective chain's launch and the nodes feeding it, without its waits."""
+  after_wait = _downstream_of_waits(chain_nodes)
+  return {
+      node
+      for node in chain_nodes
+      if not is_wait_tensor(node)
+      and not is_getitem(node)
+      and collective_producer(node) is None
+      and node not in after_wait
+  }
+
+
 def _mark_deferred_backward_rs(
     collective_chains: dict[torch.fx.Node, set[torch.fx.Node]],
     owners: dict[torch.fx.Node, tuple[str, int]],
@@ -955,14 +970,18 @@ def _mark_deferred_backward_rs(
     *,
     max_bytes: int = 0,
 ) -> None:
-  """Tags deferred gradient reductions and in-layer gathers for hoisting.
+  """Tags deferred gradient reductions and in-layer parameter gathers.
 
   Tags the pre-wait nodes of each gradient reduction chain placed in a later
   partition than its producing layer (``_BWD_RS_META``); reductions kept in
   their layer's partition are not tagged. With ``max_bytes`` > 0, reductions
   whose collective input exceeds it, or has no static size, are left alone.
-  Also marks the launches of gathers kept in their layer's partition
-  (``_LOCAL_GATHER_META``) so the hoisted reductions are issued after them.
+  Also tags the pre-wait nodes of parameter gathers (kind ``"ag"``, as in the
+  forward prefetch) kept in their layer's partition (``_LOCAL_GATHER_META``),
+  so ``_hoist_and_pin_backward_rs`` issues them first and the reductions right
+  after them. ``"act"`` gathers (RoE combine-backward and EP dispatch gathers,
+  off-FSDP expert-weight gathers, recomputed context-parallel K/V gathers) read
+  this executable's compute or sit mid-layer, so they are not tagged.
   """
   for node in chain.from_iterable(collective_chains.values()):
     node.meta.pop(_BWD_RS_META, None)
@@ -970,8 +989,9 @@ def _mark_deferred_backward_rs(
   unsized: Counter[int] = Counter()
   for launch, (kind, layer_id) in owners.items():
     in_layer = partition_map[launch] == raw_layer_to_partition[layer_id]
-    if is_gather(launch) and in_layer:
-      launch.meta[_LOCAL_GATHER_META] = True
+    if kind == "ag" and is_gather(launch) and in_layer:
+      for node in _pre_wait_nodes(collective_chains[launch]):
+        node.meta[_LOCAL_GATHER_META] = True
     if kind != "rs":
       continue
     if partition_map[launch] <= raw_layer_to_partition[layer_id]:
@@ -988,20 +1008,13 @@ def _mark_deferred_backward_rs(
         continue
       if in_val.numel() * in_val.element_size() > max_bytes:
         continue
-    chain_nodes = collective_chains[launch]
-    after_wait = _downstream_of_waits(chain_nodes)
-    for node in chain_nodes:
-      if (
-          not is_wait_tensor(node)
-          and not is_getitem(node)
-          and collective_producer(node) is None
-          and node not in after_wait
-      ):
-        node.meta[_BWD_RS_META] = True
+    for node in _pre_wait_nodes(collective_chains[launch]):
+      node.meta[_BWD_RS_META] = True
   if unsized:
     logger.info(
         "Not pinning %d deferred gradient reductions whose input has no "
-        "static size under pin_deferred_rs_max_bytes=%d (per executable: %s)",
+        "static size under backward_pin_deferred_rs_max_bytes=%d (per "
+        "executable: %s)",
         sum(unsized.values()),
         max_bytes,
         dict(sorted(unsized.items())),
@@ -1022,11 +1035,14 @@ def _hoist_and_pin_backward_rs(
   left as a serial tail at executable exit. Its input buffer can be released
   early only when it is a donated internal split buffer.
 
-  The launches go right after the child's in-layer gathers (marked
-  ``_LOCAL_GATHER_META``), not ahead of them, matching the forward prefetch
-  hoist (``_hoist_after_local_gathers``): with ``pipeline_kinds=("rs",)``, or
-  with several layers per executable, the child's own compute waits on those
-  gathers at its start, while a deferred reduction has slack until the pivot.
+  The launches go right after the child's in-layer parameter gathers (marked
+  ``_LOCAL_GATHER_META``), not ahead of them: with ``pipeline_kinds=("rs",)``,
+  or with several layers per executable, the child's own compute waits on
+  those gathers, while a deferred reduction has slack until the pivot. In
+  children with hoisted reductions, the in-layer parameter gathers whose
+  inputs are closed over the executable inputs are first moved to the start
+  too, so the reductions trail only that leading gather prologue rather than
+  mid-layer compute; tagged gathers that cannot be hoisted are ignored.
   Prefetched gathers for the next executable stay after the reductions: their
   deadline is the executable exit, later than the pivot.
   """
@@ -1038,12 +1054,14 @@ def _hoist_and_pin_backward_rs(
     nodes = list(child.graph.nodes)
     early, blocked = _hoisted_launch_nodes(nodes, _BWD_RS_META)
     skipped = sum(1 for n in blocked if is_collective(n))
+    local, _ = _hoisted_launch_nodes(nodes, _LOCAL_GATHER_META)
     for n in nodes:
       n.meta.pop(_BWD_RS_META, None)
-    if early:
-      _hoist_after_local_gathers(nodes, early)
-    for n in nodes:
       n.meta.pop(_LOCAL_GATHER_META, None)
+    if early:
+      # With no tags left, this places ``local`` then ``early`` right after
+      # the placeholders (nodes already earlier stay put).
+      _hoist_after_local_gathers(nodes, local + early)
     child_pinned = 0
     if early:
       child_pinned = _pin_waits_to_pivot(child, early, frac)
@@ -1063,7 +1081,7 @@ def _hoist_and_pin_backward_rs(
     pinned += child_pinned
   logger.info(
       "Hoisted %d deferred gradient-reduction nodes, pinned %d waits "
-      "(pin_frac=%.2f)",
+      "(backward_pin_deferred_rs_fraction=%.2f)",
       hoisted,
       pinned,
       frac,

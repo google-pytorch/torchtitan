@@ -90,7 +90,10 @@ def _reduce_scatter_dim(
 
 
 # CPU stand-ins with TorchTPU's schemas, so SimpleFSDP traces its dim-d
-# collectives off TPU and the traced graphs run on real CPU tensors.
+# collectives off TPU and the traced graphs run on real CPU tensors. The
+# registration is process-global and lasts for the whole pytest process: any
+# other test that runs these ops on CPU tensors gets these fakes (a cat and a
+# chunk, not real collectives) instead of a missing-kernel error.
 if not hasattr(torch.ops.tpu, "_all_gather_dim"):
   for _impl in (_all_gather_dim, _reduce_scatter_dim):
     torch.library.custom_op(
@@ -1253,12 +1256,15 @@ class GraphSplitTest(absltest.TestCase):
     return wired
 
   def _assert_rs_hoisted_to_start(self, chunked):
-    """Pinned reductions' launch chains precede every non-RS compute node.
+    """Pinned reductions' launch chains lead each child with a barrier.
 
-    In each child with a barrier, the launches of the pinned reductions and
-    their non-placeholder inputs all sit before the first node that is neither
-    a placeholder nor part of some reduction's pre-launch chain, i.e. directly
-    after the placeholders.
+    In each child with a barrier, the launches of the pinned reductions (the
+    collective producers of ``barrier.args[1:]``) and their non-placeholder
+    inputs all sit before the first node that is not a placeholder, not one of
+    them, and not in the pre-launch chain of a parameter gather (one whose
+    pre-launch nodes feed only that gather), i.e. right after the placeholders
+    and any leading in-layer parameter gathers. The launches also follow every
+    parameter gather launch whose wait this child's compute reads.
     """
     checked = 0
     for target, barrier in self._barrier_nodes(chunked):
@@ -1282,17 +1288,40 @@ class GraphSplitTest(absltest.TestCase):
       ]
       for launch in launches:
         self.assertTrue(graph_split_lib.is_reduce_scatter(launch))
-      rs_chains = pre_launch(
-          n for n in nodes if graph_split_lib.is_reduce_scatter(n)
-      )
+      rs_chains = pre_launch(launches)
+      gather_chains = set()
+      for gather in nodes:
+        if not graph_split_lib.is_gather(gather):
+          continue
+        chain_nodes = pre_launch([gather])
+        if all(
+            set(n.users) <= chain_nodes
+            for n in chain_nodes
+            if n is not gather
+        ):
+          gather_chains |= chain_nodes
       first_other = next(
           i
           for i, n in enumerate(nodes)
-          if n.op != "placeholder" and n not in rs_chains
+          if n.op != "placeholder"
+          and n not in rs_chains
+          and n not in gather_chains
       )
-      for n in pre_launch(launches):
+      for n in rs_chains:
         self.assertLess(nodes.index(n), first_other, n.name)
         checked += 1
+      # Parameter gathers read by this child's compute are issued first.
+      in_layer_gathers = [
+          nodes.index(graph_split_lib.collective_producer(n))
+          for n in nodes
+          if graph_split_lib.is_wait_tensor(n)
+          and graph_split_lib.collective_producer(n) in gather_chains
+          and any(u.op != "output" for u in n.users)
+      ]
+      for launch in launches:
+        self.assertGreater(
+            nodes.index(launch), max(in_layer_gathers, default=-1), launch.name
+        )
     return checked
 
   def _assert_no_pin_meta(self, gm):
@@ -1637,26 +1666,39 @@ class GraphSplitTest(absltest.TestCase):
       ag_wait = graph.call_function(
           torch.ops._c10d_functional.wait_tensor.default, args=(ag,)
       )
-      graph.output((wait, ag_wait))
-      chains = {rs: {cast, rs, wait}, ag: {ag, ag_wait}}
-      owners = {rs: ("rs", 0), ag: ("ag", 0)}
+      # An in-layer "act" gather (e.g. a RoE combine-backward all-gather).
+      act = graph.call_function(
+          torch.ops._c10d_functional.all_gather_into_tensor.default,
+          args=(grad, 2, "0"),
+      )
+      act_wait = graph.call_function(
+          torch.ops._c10d_functional.wait_tensor.default, args=(act,)
+      )
+      graph.output((wait, ag_wait, act_wait))
+      chains = {rs: {cast, rs, wait}, ag: {ag, ag_wait}, act: {act, act_wait}}
+      owners = {rs: ("rs", 0), ag: ("ag", 0), act: ("act", 0)}
       partition_map = {
           cast: rs_partition,
           rs: rs_partition,
           wait: rs_partition,
           ag: 2,
           ag_wait: 2,
+          act: 2,
+          act_wait: 2,
       }
-      return chains, owners, partition_map, (cast, rs, wait, ag)
+      return chains, owners, partition_map, (cast, rs, wait, ag, act)
 
     def tagged(rs_partition, with_val, max_bytes):
-      chains, owners, partition_map, (cast, rs, wait, ag) = build(
+      chains, owners, partition_map, (cast, rs, wait, ag, act) = build(
           rs_partition, with_val
       )
       graph_split_lib._mark_deferred_backward_rs(
           chains, owners, partition_map, {0: 2}, max_bytes=max_bytes
       )
       self.assertTrue(ag.meta.get(graph_split_lib._LOCAL_GATHER_META))
+      for node in chains[ag] | chains[act]:
+        if node is not ag:
+          self.assertNotIn(graph_split_lib._LOCAL_GATHER_META, node.meta)
       self.assertNotIn(graph_split_lib._BWD_RS_META, wait.meta)
       marks = [graph_split_lib._BWD_RS_META in n.meta for n in (cast, rs)]
       self.assertEqual(marks[0], marks[1])
@@ -1727,6 +1769,142 @@ class GraphSplitTest(absltest.TestCase):
     for n in nodes:
       self.assertNotIn(graph_split_lib._BWD_RS_META, n.meta)
       self.assertNotIn(graph_split_lib._LOCAL_GATHER_META, n.meta)
+
+  def test_backward_hoist_ignores_activation_gathers(self):
+    """Deferred RS trails hoisted in-layer parameter gathers, not 'act' ones.
+
+    Tags come from ``_mark_deferred_backward_rs`` on real owners: the mid-graph
+    parameter gather is moved to the start with its cast, the reduction goes
+    right after it, and the mid-layer "act" gather (which reads compute, like
+    a RoE combine-backward all-gather) neither moves nor delays the reduction.
+    """
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    grad = graph.placeholder("grad")
+    w_loc = graph.placeholder("w_loc")
+    shapes = {x: (4, 4), grad: (4, 4), w_loc: (2, 4)}
+    for placeholder, shape in shapes.items():
+      placeholder.meta["val"] = torch.empty(*shape)
+
+    def call(target, *args, shape=(4, 4)):
+      node = graph.call_function(target, args=args)
+      node.meta["val"] = torch.empty(*shape)
+      return node
+
+    funcol = torch.ops._c10d_functional
+    c1 = call(torch.ops.aten.mul.Tensor, x, x)
+    act = call(funcol.all_gather_into_tensor.default, c1, 2, "0", shape=(8, 4))
+    act_wait = call(funcol.wait_tensor.default, act, shape=(8, 4))
+    c2 = call(torch.ops.aten.sum.dim_IntList, act_wait, [0], shape=(4,))
+    loc_cast = call(torch.ops.aten.mul.Tensor, w_loc, 2.0, shape=(2, 4))
+    loc_ag = call(funcol.all_gather_into_tensor.default, loc_cast, 2, "0")
+    loc_wait = call(funcol.wait_tensor.default, loc_ag)
+    c3 = call(torch.ops.aten.mul.Tensor, c1, loc_wait)
+    c4 = call(torch.ops.aten.add.Tensor, c3, c2)
+    c5 = call(torch.ops.aten.mul.Tensor, c4, x)
+    rs = call(
+        funcol.reduce_scatter_tensor.default,
+        grad,
+        "sum",
+        2,
+        "0",
+        shape=(2, 4),
+    )
+    rs_wait = call(funcol.wait_tensor.default, rs, shape=(2, 4))
+    graph.output((c5, rs_wait))
+    chains = {
+        rs: {rs, rs_wait},
+        loc_ag: {loc_cast, loc_ag, loc_wait},
+        act: {act, act_wait},
+    }
+    owners = {rs: ("rs", 0), loc_ag: ("ag", 0), act: ("act", 0)}
+    partition_map = dict.fromkeys(chains[loc_ag] | chains[act], 2)
+    partition_map.update(dict.fromkeys(chains[rs], 3))
+    graph_split_lib._mark_deferred_backward_rs(
+        chains, owners, partition_map, {0: 2}
+    )
+    child = torch.fx.GraphModule(torch.nn.Module(), graph)
+    parent_g = torch.fx.Graph()
+    args = [parent_g.placeholder(n) for n in ("x", "grad", "w_loc")]
+    parent_g.output(parent_g.call_module("submod_0", args=tuple(args)))
+    parent = torch.fx.GraphModule({"submod_0": child}, parent_g)
+
+    graph_split_lib._hoist_and_pin_backward_rs(parent, 0.5)
+    child.graph.lint()
+    nodes = list(child.graph.nodes)
+    self.assertEqual(nodes[3:6], [loc_cast, loc_ag, rs])
+    self.assertLess(nodes.index(rs), nodes.index(c1))
+    self.assertLess(nodes.index(rs), nodes.index(act))
+    self.assertLess(nodes.index(c1), nodes.index(act))
+    barriers = [n for n in nodes if n.target is _optimization_barrier]
+    self.assertLen(barriers, 1)
+    self.assertEqual(barriers[0].args[1:], (rs_wait,))
+
+  def test_backward_pin_rs_only_pipeline_issues_rs_after_in_layer_gathers(
+      self,
+  ):
+    """With pipeline_kinds=("rs",), pinned RS trails the in-layer gathers.
+
+    Parameter gathers stay in their layer's executable, so in each child with
+    a barrier the pinned reduction launches must come after the last in-layer
+    parameter gather launch and before any compute reading such a gather.
+    """
+    for model_cls, layers_per_executable in itertools.product(
+        (_ToyTransformer, _DeepToyTransformer), (1, 2)
+    ):
+      with self.subTest(
+          model=model_cls.__name__,
+          layers_per_executable=layers_per_executable,
+      ):
+
+        def split(**kwargs):
+          traced = self._trace_simple_fsdp(n_layers=4, model_cls=model_cls)
+          return traced, split_backward_graph_by_layer(
+              traced.backward_graph,
+              n_layers=4,
+              layers_per_executable=layers_per_executable,
+              pipeline_collectives=True,
+              pipeline_kinds=("rs",),
+              **kwargs,
+          )
+
+        _, unpinned = split()
+        traced, chunked = split(pin_deferred_rs_fraction=0.5)
+        barriers = self._barrier_nodes(chunked)
+        self.assertNotEmpty(barriers)
+        self.assertGreater(self._assert_barrier_wiring(chunked, unpinned), 0)
+        self.assertGreater(self._assert_rs_hoisted_to_start(chunked), 0)
+        self._assert_no_pin_meta(traced.backward_graph)
+        self._assert_no_pin_meta(chunked.module)
+        for target, barrier in barriers:
+          nodes = list(chunked.module.get_submodule(target).graph.nodes)
+          pos = {n: i for i, n in enumerate(nodes)}
+          gather_waits = [
+              n
+              for n in nodes
+              if graph_split_lib.is_wait_tensor(n)
+              and graph_split_lib.is_gather(
+                  graph_split_lib.collective_producer(n)
+              )
+              and any(u.op != "output" for u in n.users)
+          ]
+          self.assertNotEmpty(gather_waits, target)
+          last_gather = max(
+              pos[graph_split_lib.collective_producer(w)]
+              for w in gather_waits
+          )
+          first_reader = min(
+              pos[u] for w in gather_waits for u in w.users if u.op != "output"
+          )
+          for wait in barrier.args[1:]:
+            launch = graph_split_lib.collective_producer(wait)
+            self.assertGreater(pos[launch], last_gather, target)
+            self.assertLess(pos[launch], first_reader, target)
+        expected = unpinned.module(*traced.backward_example_inputs)
+        actual = chunked.module(*traced.backward_example_inputs)
+        self.assertLen(actual, len(expected))
+        for a, b in zip(actual, expected):
+          self.assertEqual((a.shape, a.dtype), (b.shape, b.dtype))
 
   def test_pin_pivot_selects_fraction_of_compute_candidates(self):
     """_pin_pivot picks candidates[int(frac * N)] of plain compute nodes."""

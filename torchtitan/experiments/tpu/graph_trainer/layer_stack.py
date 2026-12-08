@@ -806,6 +806,9 @@ class LayerStack:
         by_position: dict[int, list[tuple[str, str]]] = {}
         for position, name, key in self.entries:
             by_position.setdefault(position, []).append((name, key))
+        from torchtitan.experiments.tpu.components import remat_regions as _rr
+        _layer_out_region = getattr(_rr, "LAYER_OUTPUT", None)
+        save_outputs = bool(use_scan and _layer_out_region and _layer_out_region in save_regions)
 
         pipeline_mode = int(os.environ.get("TT_SCAN_MOE_PIPELINE", "0"))
         moe_pipeline = pipeline_mode >= 1
@@ -877,6 +880,9 @@ class LayerStack:
                             if prev_h_b0 is not None
                             else h_b_tail
                         )
+                        if save_outputs:
+                            with _rr.annotate_region(_layer_out_region):
+                                h_b = h_b.clone()
                         pending_b = None
                     base_a, normed_a, scores_a, ids_a, counts_a = functional_call(
                         template,
@@ -961,6 +967,9 @@ class LayerStack:
                             },
                         )
                         h_a = torch.cat([h_a0, h_a1], dim=0)
+                        if save_outputs and position < len(templates) - 1:
+                            with _rr.annotate_region(_layer_out_region):
+                                h_a = h_a.clone()
                         disp_b1 = functional_call(
                             template,
                             layer_params,
@@ -1064,6 +1073,9 @@ class LayerStack:
                         (normed_b, *args_b),
                         {"stage": "moe_gmm", "stage_payload": disp_b},
                     )
+                    if save_outputs and position < len(templates) - 1:
+                        with _rr.annotate_region(_layer_out_region):
+                            h_a = h_a.clone()
                     pending_b = (
                         template,
                         None,

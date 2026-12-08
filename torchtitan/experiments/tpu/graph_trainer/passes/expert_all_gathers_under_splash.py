@@ -32,6 +32,7 @@ configuration error.
 from __future__ import annotations
 
 import operator
+import os
 from collections import defaultdict
 
 import torch
@@ -75,8 +76,6 @@ def _is_gathered_expert_weight(node: torch.fx.Node) -> bool:
     return (
         isinstance(node.target, torch._ops.OpOverload)
         and node.target.name() == "tpu::_all_gather_dim"
-        and len(node.args) >= 2
-        and node.args[1] != 0
     )
 
 

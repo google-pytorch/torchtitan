@@ -293,6 +293,12 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # bytes; 0 = one bucket. 512 MiB keeps a Qwen3.5-397B layer's dense grads
   # (256 MiB in bf16) in one bucket and bounds the extra buffer for bigger ones.
   scan_bucket_reduce_scatter_max_bucket_bytes: int = 512 * 1024**2
+  # Without scan: defer every backward parameter-gradient all-reduce and
+  # reduce-scatter whose input is at most this many bytes (norm weights,
+  # GatedDeltaNet A_log / dt_bias, the shared-expert gate) to one all-reduce
+  # per (group, dtype) at the end of backward, instead of one small collective
+  # per layer. 0 disables. See passes/bucket_small_param_grads.py.
+  small_param_grad_bucket_max_input_bytes: int = 0
   # Accumulate microbatch gradients with one grouped ``torch._foreach_add_``
   # per dtype/device instead of one add per parameter.
   foreach_grad_accum: bool = False
@@ -475,6 +481,36 @@ def validate_graph_split_pin_options(graph_split: GraphSplitterConfig) -> None:
   )
 
 
+def _validate_small_param_grad_bucket(
+    config: "TpuGraphTrainer.Config",
+) -> None:
+  max_bytes = config.compile.small_param_grad_bucket_max_input_bytes
+  if max_bytes < 0:
+    raise ValueError(
+        "compile.small_param_grad_bucket_max_input_bytes must be >= 0, got "
+        f"{max_bytes}"
+    )
+  if not max_bytes:
+    return
+  if not config.compile.enable_passes or config.compile.use_scan_layers:
+    # Scan bodies reduce their layers' gradients themselves; see
+    # scan_bucket_reduce_scatter_max_input_bytes for that path.
+    raise ValueError(
+        "compile.small_param_grad_bucket_max_input_bytes requires "
+        "compile.enable_passes and no --compile.use-scan-layers"
+    )
+  if not config.parallelism.use_simple_fsdp:
+    raise ValueError(
+        "compile.small_param_grad_bucket_max_input_bytes requires SimpleFSDP"
+    )
+  if config.compile.optimizer_compile == "in_graph":
+    # The in-graph optimizer reads every gradient, so none could be deferred.
+    raise ValueError(
+        "compile.small_param_grad_bucket_max_input_bytes cannot be combined "
+        "with compile.optimizer_compile='in_graph'"
+    )
+
+
 def _validate_graph_split(config: "TpuGraphTrainer.Config") -> None:
   graph_split = config.compile.graph_split
   # Knobs that would leave the split unchanged are rejected, so a sweep cannot
@@ -635,6 +671,7 @@ def apply_tpu_graph_trainer_model_transforms(
   model, so ``compile.use_scan_layers`` can select the scanned model class.
   """
   _validate_fsdp_allreduce_slice(config)
+  _validate_small_param_grad_bucket(config)
   _validate_graph_split(config)
   _validate_max_traced_shapes(config)
   _validate_dual_sc_collectives(config)
@@ -660,6 +697,10 @@ def apply_tpu_graph_trainer_model_transforms(
     )
   if compile_config.optimizer_compile == "in_graph":
     aot_only_options.append("compile.optimizer_compile='in_graph'")
+  if compile_config.small_param_grad_bucket_max_input_bytes:
+    aot_only_options.append(
+        "compile.small_param_grad_bucket_max_input_bytes"
+    )
   if compile_config.mode != "aot_fx_trace" and aot_only_options:
     raise ValueError(
         "TPU joint-graph options require compile.mode='aot_fx_trace': "

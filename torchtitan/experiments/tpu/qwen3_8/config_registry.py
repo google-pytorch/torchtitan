@@ -451,7 +451,7 @@ def _qwen38_bf16_champ(
   ):
     dispatcher.ep_transport = "ring_of_experts"
     dispatcher.ep_capacity_factor = 1.05
-    dispatcher.ep_capacity_overflow = "drop"
+    dispatcher.ep_overflow_mode = "drop"
     dispatcher.fuse_route_score_backward = False
 
   for _, routed, _, _ in base.model_spec.model.traverse(

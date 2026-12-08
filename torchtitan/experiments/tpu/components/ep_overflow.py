@@ -175,11 +175,20 @@ def overflow_tail(
     routing: EpOverflowRouting,
     weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     activation: str = "silu",
+    weight_grad_sinks: (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+    ) = None,
 ) -> torch.Tensor:
   """Adds the Ring-of-Experts routes past ``cap`` to the partial combine.
 
   On TPU this is the ``lax.while_loop`` jax_op pair (zero iterations without
   overflow); elsewhere the PyTorch reference.
+
+  ``weight_grad_sinks`` (TPU only): FP32 tensors shaped like ``weights``
+  (views of the EP chunk loop's FP32 gradient accumulators) that receive the
+  tail's weight gradients in FP32 instead of ``weights``; see
+  ``roe_overflow_tc._RoEOverflowTail``. The reference ignores them (its
+  gradients reach the same accumulators through ``weights``).
   """
   if partial_G.device.type == "tpu":
     # pylint: disable=g-import-not-at-top
@@ -187,7 +196,9 @@ def overflow_tail(
         roe_overflow_tail,
     )
 
-    return roe_overflow_tail(partial_G, routing, weights, activation)
+    return roe_overflow_tail(
+        partial_G, routing, weights, activation, weight_grad_sinks
+    )
   return overflow_tail_reference(partial_G, routing, weights, activation)
 
 

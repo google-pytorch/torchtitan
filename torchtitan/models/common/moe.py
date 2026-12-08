@@ -83,7 +83,7 @@ def _sequence_wise_load_balance_loss(
         cp_mesh=cp_mesh,
         tp_mesh=tp_mesh,
     )
-    # clamp_min: a fully padded sequence (token_mask) has no routed tokens.
+    # clamp_min: a fully padded sequence (padding_mask_T) has no routed tokens.
     num_tokens_B = (counts_BE.sum(dim=1) / top_k).clamp_min(1)
 
     p_BE = prob_sums_BE / num_tokens_B.unsqueeze(1)
@@ -583,10 +583,6 @@ class TokenChoiceTopKRouter(Module):
         directly, skipping that scatter, which is slow on TPU. The map is still
         built when ``aux_loss`` consumes it: any aux loss except the batch-wise
         MoELoadBalanceAuxLoss, which counts the top-k ids itself."""
-        vpu_gather_bwd: bool = False
-        """TPU only: gather the top-k scores with ``_DistinctRowGather``, whose
-        backward is a sum of ``K`` one-hot ``where`` masks on the VPU instead of
-        the scatter-add XLA emits for ``gather``'s VJP. Ignored off TPU."""
         _debug_force_load_balance: bool = False
 
     def __init__(self, config: Config):
@@ -609,7 +605,6 @@ class TokenChoiceTopKRouter(Module):
         self.build_routing_map = (
             config.token_count_impl == "routing_map" or aux_loss_needs_map
         )
-        self.vpu_gather_bwd = config.vpu_gather_bwd
         self._debug_force_load_balance = config._debug_force_load_balance
 
     def _debug_force_load_balance_routing(
@@ -691,16 +686,32 @@ class TokenChoiceTopKRouter(Module):
             scores_for_choice_TE, k=self.top_k, dim=-1, sorted=True
         ).indices
 
+    def _gather_topk_scores(
+        self, scores_TE: torch.Tensor, topk_expert_ids_TK: torch.Tensor
+    ) -> torch.Tensor:
+        """Gathers the top-k routing scores ``(T, K)`` from ``scores_TE``.
+
+        A hook for backends that want a different gather VJP.
+        """
+        return scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
+
     def forward(
         self,
         x_TD: torch.Tensor,
         expert_bias_E: torch.Tensor | None = None,
+        *,
+        padding_mask_T: torch.Tensor | None = None,
         **router_kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """
         Args:
             x_TD: Input ``(T, D)``.
             expert_bias_E: Optional load-balancing bias ``(E,)``.
+            padding_mask_T: Boolean ``(T,)`` mask that is true for padding.
+                Padding is dropped from the expert counts and the aux loss
+                (as upstream), and routed to the sentinel expert id
+                ``num_experts + 1`` with a zero score, which the grouped
+                matmuls skip.
 
         Returns:
             topk_scores_TK: Routing scores ``(T, K)``.
@@ -708,8 +719,6 @@ class TokenChoiceTopKRouter(Module):
             routing_map_TE: One-hot boolean routing map ``(T, E)``, or None
                 with ``token_count_impl="histc"`` (count ``topk_expert_ids_TK``).
         """
-        # Popped first so it never reaches `_select_experts` overrides.
-        token_mask_T: torch.Tensor | None = router_kwargs.pop("token_mask", None)
         scores_TE = self.gate(x_TD)
 
         # By default, sigmoid or softmax is performed in float32 to avoid loss explosion.
@@ -722,6 +731,19 @@ class TokenChoiceTopKRouter(Module):
             scores_TE = F.softplus(scores_TE).sqrt()
         else:
             raise NotImplementedError(f"Unknown score function {self.score_func}")
+
+        if padding_mask_T is not None:
+            if padding_mask_T.dtype != torch.bool:
+                raise ValueError(
+                    "padding_mask_T must have dtype bool, "
+                    f"got {padding_mask_T.dtype}."
+                )
+            if padding_mask_T.shape != scores_TE.shape[:-1]:
+                raise ValueError(
+                    "padding_mask_T must have shape matching the routing-map "
+                    f"token axis, got {tuple(padding_mask_T.shape)} for scores "
+                    f"{tuple(scores_TE.shape)}."
+                )
 
         if self._debug_force_load_balance:
             topk_expert_ids_TK, topk_scores_TK = self._debug_force_load_balance_routing(
@@ -738,21 +760,7 @@ class TokenChoiceTopKRouter(Module):
 
             # The expert bias is only used for routing. The gating value is
             # still derived from the original scores.
-            if self.vpu_gather_bwd and scores_TE.device.type == "tpu":
-                tc = spmd.is_type_checking()
-                if tc:
-                    scores_type = (
-                        spmd.get_local_type(scores_TE),
-                        spmd.get_partition_spec(scores_TE),
-                    )
-                with spmd.no_typecheck():
-                    topk_scores_TK = _DistinctRowGather.apply(
-                        scores_TE, topk_expert_ids_TK
-                    )
-                if tc and not spmd.has_local_type(topk_scores_TK):
-                    spmd.assert_type(topk_scores_TK, *scores_type)
-            else:
-                topk_scores_TK = scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
+            topk_scores_TK = self._gather_topk_scores(scores_TE, topk_expert_ids_TK)
 
         if self.route_norm:
             denominator = topk_scores_TK.sum(dim=-1, keepdim=True) + 1e-20
@@ -773,8 +781,8 @@ class TokenChoiceTopKRouter(Module):
             else None
         )
         aux_scores_TE = scores_TE
-        if token_mask_T is not None:
-            mask_T1 = token_mask_T.reshape(-1, 1).bool()
+        if padding_mask_T is not None:
+            keep_T1 = ~padding_mask_T.unsqueeze(-1)
             # Padded tokens contribute to neither f_i nor p_i of the aux loss:
             # their scores are zeroed and they are dropped from the expert
             # counts, which also give the token counts that normalize f_i and
@@ -783,15 +791,18 @@ class TokenChoiceTopKRouter(Module):
             # samples and still counts padded tokens, and sequence_wise
             # averages over all sequences, so a fully padded sequence adds a
             # zero loss term but still counts toward the mean.
-            aux_scores_TE = torch.where(mask_T1, scores_TE, 0.0)
+            aux_scores_TE = torch.where(keep_T1, scores_TE, 0.0)
             if routing_map_TE is not None:
-                routing_map_TE = routing_map_TE & mask_T1
-            topk_scores_TK = torch.where(mask_T1, topk_scores_TK, 0.0)
-            # Values > num_experts are excluded by _tokens_per_expert's histc
-            # (min=0, max=num_experts) and sort after all real experts (0..E-1)
-            # in local_reorder, so MegaBlox skips padded tail tiles completely.
+                routing_map_TE = routing_map_TE & keep_T1
+            # Beyond upstream (which still dispatches and computes padding, see
+            # the TODO in its MoE.forward): zero-score padding routes and give
+            # them a sentinel expert id. Values > num_experts are excluded by
+            # _tokens_per_expert's histc (min=0, max=num_experts) and sort
+            # after all real experts (0..E-1) in local_reorder, so MegaBlox
+            # skips padded tail tiles completely.
+            topk_scores_TK = torch.where(keep_T1, topk_scores_TK, 0.0)
             topk_expert_ids_TK = torch.where(
-                mask_T1,
+                keep_T1,
                 topk_expert_ids_TK,
                 topk_expert_ids_TK.new_full((), self.num_experts + 1),
             )
@@ -948,41 +959,6 @@ class MicrobatchWiseLoadBalanceLoss(AuxLoss):
             return self.inject(loss, carrier=carrier)
 
 
-class _DistinctRowGather(torch.autograd.Function):
-    """Row-wise gather ``scores_TE.gather(-1, idx_TK)`` with a scatter-free VJP.
-
-    The backward builds the ``(T, E)`` gradient as a sum of ``K`` one-hot
-    ``where`` masks on the VPU instead of the scatter-add XLA emits for
-    ``gather``'s VJP. Opt-in on TPU with ``TokenChoiceTopKRouter.Config``'s
-    ``vpu_gather_bwd``. The name refers to the router's top-k ids, which are
-    distinct per row; duplicate ids in a row are still handled (their masks add
-    up, as in scatter-add).
-    """
-
-    @staticmethod
-    def forward(ctx, scores_TE: torch.Tensor, idx_TK: torch.Tensor) -> torch.Tensor:
-        ctx.save_for_backward(idx_TK)
-        ctx.num_experts = scores_TE.shape[-1]
-        return scores_TE.gather(dim=-1, index=idx_TK)
-
-    @staticmethod
-    @spmd.no_typecheck()
-    def backward(ctx, grad_TK: torch.Tensor):
-        (idx_TK,) = ctx.saved_tensors
-        num_experts = ctx.num_experts
-        idx_i32 = idx_TK.to(torch.int32)
-        cols_1E = torch.arange(
-            num_experts, device=grad_TK.device, dtype=torch.int32
-        ).unsqueeze(0)
-        k_dim = idx_i32.shape[1]
-        out_TE = torch.where(idx_i32[:, 0:1] == cols_1E, grad_TK[:, 0:1], 0.0)
-        for k in range(1, k_dim):
-            out_TE = out_TE + torch.where(
-                idx_i32[:, k : k + 1] == cols_1E, grad_TK[:, k : k + 1], 0.0
-            )
-        return out_TE.to(grad_TK.dtype), None
-
-
 class MoE(Module):
     """Mixture of Experts layer.
 
@@ -1048,10 +1024,27 @@ class MoE(Module):
             persistent=False,
         )
 
-    def forward(self, x_TD: torch.Tensor, **router_kwargs) -> torch.Tensor:
+    def forward(
+        self,
+        x_TD: torch.Tensor,
+        *,
+        padding_mask_T: torch.Tensor | None = None,
+        **router_kwargs,
+    ) -> torch.Tensor:
         """
         Args:
             x_TD: Input ``(T, D)``.
+            padding_mask_T: Boolean ``(T,)`` mask that is true for padding
+                (any shape with one entry per token is flattened to ``(T,)``).
+                EP=1, or EP>1 with the TPU Ring-of-Experts transport; other EP
+                transports raise NotImplementedError. Padding is masked out of
+                the router's expert counts and aux loss, as upstream. It also
+                implements upstream's TODO to skip padding in dispatch and
+                compute: the router routes padding to a sentinel expert id, so
+                the grouped matmuls skip the padded tail, and the padded output
+                rows are zeroed. Under Ring-of-Experts EP, padded tokens are
+                still all-gathered and reduce-scattered; only their expert
+                compute and overflow work is skipped.
 
         Returns:
             Output ``(T, D)``.
@@ -1064,37 +1057,54 @@ class MoE(Module):
         sequence-shards tokens across TP, the caller must provide a TP-divisible
         token count.
         """
-        token_mask = router_kwargs.get("token_mask")
-        dispatcher = getattr(self.routed_experts, "token_dispatcher", None)
-        if token_mask is not None and (
-            getattr(dispatcher, "ep_mesh", None) is not None
-        ):
-            # Dispatchers whose EP transport sorts the padding sentinel last
-            # (TPU Ring-of-Experts) opt in via `accepts_padding_sentinel`.
-            accepts = getattr(dispatcher, "accepts_padding_sentinel", None)
-            if not (callable(accepts) and accepts(x_TD)):
-                raise NotImplementedError(
-                    "MoE token_mask (padding skip) requires EP=1 or the TPU "
-                    "Ring-of-Experts transport: the padding sentinel expert "
-                    "id is not supported by the other EP transports"
-                )
-        mask_T1 = None
+        keep_T1 = None
         x_in_TD = x_TD
-        if token_mask is not None:
-            num_tokens = x_TD.numel() // x_TD.shape[-1]
-            if token_mask.numel() != num_tokens:
+        if padding_mask_T is not None:
+            dispatcher = getattr(self.routed_experts, "token_dispatcher", None)
+            if getattr(dispatcher, "ep_mesh", None) is not None:
+                # Duck-typed hook owned by the TPU TpuAllToAllTokenDispatcher:
+                # accepts_padding_sentinel(x_TD) -> bool is True iff the EP
+                # transport it resolves for x_TD (Ring-of-Experts) handles the
+                # padding sentinel expert id; like dispatch, it may raise
+                # ValueError if the configured transport cannot run.
+                # resolve_ep_transport(x_TD) -> str names that transport.
+                accepts = getattr(dispatcher, "accepts_padding_sentinel", None)
+                if not (callable(accepts) and accepts(x_TD)):
+                    resolve = getattr(dispatcher, "resolve_ep_transport", None)
+                    transport = (
+                        resolve(x_TD)
+                        if callable(resolve)
+                        else type(dispatcher).__name__
+                    )
+                    raise NotImplementedError(
+                        "MoE padding_mask_T (padding skip) requires EP=1 or "
+                        "the TPU Ring-of-Experts EP transport, but the EP "
+                        f"transport is {transport!r}. Set "
+                        "tpu_config.ep_transport='ring_of_experts' (or "
+                        "'auto' with EP <= top_k), or drop padding_mask_T."
+                    )
+            if padding_mask_T.dtype != torch.bool:
                 raise ValueError(
-                    f"token_mask {tuple(token_mask.shape)} must have one entry "
-                    f"per token of x_TD {tuple(x_TD.shape)} ({num_tokens} "
-                    "tokens); under TP/CP pass this rank's token shard."
+                    "padding_mask_T must have dtype bool, "
+                    f"got {padding_mask_T.dtype}."
                 )
-            mask_T1 = token_mask.reshape(-1, 1).bool()
-            # With token_mask, padded tokens route to expert num_experts + 1,
-            # so the grouped matmuls skip their tail tiles and leave those
-            # output rows uninitialized. Zeroing the padded rows of the input
-            # and of each expert output (torch.where also zeroes their
-            # gradients) keeps NaN/garbage from leaking.
-            x_in_TD = torch.where(mask_T1, x_TD, 0.0)
+            num_tokens = x_TD.numel() // x_TD.shape[-1]
+            if padding_mask_T.numel() != num_tokens:
+                raise ValueError(
+                    f"padding_mask_T {tuple(padding_mask_T.shape)} must have "
+                    f"one entry per token of x_TD {tuple(x_TD.shape)} "
+                    f"({num_tokens} tokens); under TP/CP pass this rank's "
+                    "token shard."
+                )
+            padding_mask_T = padding_mask_T.reshape(x_TD.shape[:-1])
+            keep_T1 = ~padding_mask_T.unsqueeze(-1)
+            # With padding_mask_T, padded tokens route to expert
+            # num_experts + 1, so the grouped matmuls skip their tail tiles and
+            # leave those output rows uninitialized. Zeroing the padded rows of
+            # the input and of each expert output (torch.where also zeroes
+            # their gradients) keeps NaN/garbage from leaking.
+            x_in_TD = torch.where(keep_T1, x_TD, 0.0)
+            router_kwargs["padding_mask_T"] = padding_mask_T
         # topk scores and expert IDs have shape (T, K); the routing map (T, E)
         # marks the experts each token is routed to (built inside the router).
         (
@@ -1125,16 +1135,16 @@ class MoE(Module):
             topk_expert_ids_TK,
             num_local_tokens_per_expert_E,
         )
-        if mask_T1 is not None:
-            out_TD = torch.where(mask_T1, out_TD, 0.0)
+        if keep_T1 is not None:
+            out_TD = torch.where(keep_T1, out_TD, 0.0)
 
         shared_out_TD = (
             self.shared_experts(x_in_TD) if self.shared_experts is not None else None
         )
 
         if shared_out_TD is not None:
-            if mask_T1 is not None:
-                shared_out_TD = torch.where(mask_T1, shared_out_TD, 0.0)
+            if keep_T1 is not None:
+                shared_out_TD = torch.where(keep_T1, shared_out_TD, 0.0)
             out_TD = out_TD + shared_out_TD
         return out_TD
 

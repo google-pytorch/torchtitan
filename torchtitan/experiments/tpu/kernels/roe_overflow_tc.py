@@ -283,8 +283,13 @@ def overflow_bwd_impl(
     fori: bool = False,
     max_windows: int = 0,
     tiles: tuple[int, int, int] = (0, 0, 0),
+    fp32_weight_grads: bool = False,
 ):
   """``(d x_all, d scores_flat_M, d w1, d w3, d w2)`` of the overflow tail.
+
+  With ``fp32_weight_grads`` the weight gradients are returned in FP32 (the
+  window sum, not rounded), for a caller that adds them straight into an FP32
+  accumulator; otherwise in the weights' dtype.
 
   ``interpret``, ``fori``, ``max_windows`` and ``tiles`` are test-only (the
   jax_op passes none of them).
@@ -347,13 +352,11 @@ def overflow_bwd_impl(
   dx, ds, dw1, dw3, dw2 = _run_windows(
       body, init, count, cap=cap, fori=fori, max_windows=max_windows
   )
-  return (
-      dx.astype(x_all.dtype),
-      ds.astype(scores_flat_M.dtype),
-      dw1.astype(w1.dtype),
-      dw3.astype(w3.dtype),
-      dw2.astype(w2.dtype),
-  )
+  if not fp32_weight_grads:
+    dw1 = dw1.astype(w1.dtype)
+    dw3 = dw3.astype(w3.dtype)
+    dw2 = dw2.astype(w2.dtype)
+  return dx.astype(x_all.dtype), ds.astype(scores_flat_M.dtype), dw1, dw3, dw2
 
 
 def _roe_overflow_fwd_jax(
@@ -405,6 +408,7 @@ def _roe_overflow_bwd_jax(
     top_k: int,
     gelu_tanh: bool,
     use_pallas: bool,
+    fp32_weight_grads: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
   return overflow_bwd_impl(
       grad_out,
@@ -421,6 +425,7 @@ def _roe_overflow_bwd_jax(
       activation="gelu_tanh" if gelu_tanh else "silu",
       start_offset=start_offset_1,
       use_pallas=use_pallas,
+      fp32_weight_grads=fp32_weight_grads,
   )
 
 
@@ -436,6 +441,13 @@ _roe_overflow_bwd = pallas.jax_op(
 
 class _RoEOverflowTail(torch.autograd.Function):
   """Overflow tail; backward recomputes every overflow window.
+
+  With ``w1_sink``/``w3_sink``/``w2_sink`` (FP32 tensors shaped like the
+  weights, e.g. views of the EP chunk loop's ``_Fp32GradAccumulator``s), the
+  weight gradients go to the sinks in FP32 (the jax_op's FP32 window sum,
+  never rounded to the weights' dtype) and the weights get none. Autograd
+  casts a gradient to its input's dtype, so returning FP32 gradients for BF16
+  weights would round them anyway.
 
   Saves ``x_all`` ``[G, D]`` (see the module docstring for why and what it
   costs) plus the small routing tables; no per-window residuals. ``partial``
@@ -462,6 +474,9 @@ class _RoEOverflowTail(torch.autograd.Function):
       cap,
       top_k,
       activation,
+      w1_sink=None,
+      w3_sink=None,
+      w2_sink=None,
   ):
     if activation not in ("silu", "gelu_tanh"):
       raise ValueError(f"unsupported overflow activation {activation!r}")
@@ -499,19 +514,29 @@ class _RoEOverflowTail(torch.autograd.Function):
         start_offset_1,
     )
     ctx.cfg = static
+    ctx.to_sinks = w1_sink is not None
+    if ctx.to_sinks and (w3_sink is None or w2_sink is None):
+      raise ValueError("pass all three overflow weight gradient sinks or none")
     return out
 
   @staticmethod
   def backward(ctx, grad_out):
     dx, ds, dw1, dw3, dw2 = _roe_overflow_bwd(
-        grad_out.contiguous(), *ctx.saved_tensors, *ctx.cfg
+        grad_out.contiguous(), *ctx.saved_tensors, *ctx.cfg, ctx.to_sinks
     )
-    return (grad_out, dx, ds, dw1, dw3, dw2) + (None,) * 7
+    if ctx.to_sinks:
+      return (grad_out, dx, ds) + (None,) * 10 + (dw1, dw3, dw2)
+    return (grad_out, dx, ds, dw1, dw3, dw2) + (None,) * 10
 
 
-def roe_overflow_tail(partial, routing, weights, activation="silu"):
+def roe_overflow_tail(
+    partial, routing, weights, activation="silu", weight_grad_sinks=None
+):
   """TPU overflow tail; see ``components/ep_overflow.overflow_tail``."""
   w1, w3, w2 = weights
+  sinks = (
+      (None, None, None) if weight_grad_sinks is None else weight_grad_sinks
+  )
   start_offset_1 = (
       routing.start_offset.reshape(1).to(torch.int32)
       if routing.start_offset is not None
@@ -531,4 +556,5 @@ def roe_overflow_tail(partial, routing, weights, activation="silu"):
       routing.cap,
       routing.top_k,
       activation,
+      *sinks,
   )

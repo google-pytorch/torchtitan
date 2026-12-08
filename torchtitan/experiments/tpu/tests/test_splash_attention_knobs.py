@@ -1,4 +1,4 @@
-"""CPU tests for SplashAttention's knobs, per-row batching and guards.
+"""CPU tests for SplashAttention's knobs and per-row batching.
 
 The kernels are mocked: these tests check what SplashAttention hands them.
 """
@@ -28,7 +28,8 @@ class _FakeSplash:
 
   def __call__(self, q, k, v, **kwargs):
     self.calls.append(dict(q=q, k=k, v=v, **kwargs))
-    return q * 2 + v
+    # GQA / CP calls pass fewer KV heads or a longer KV: keep q's shape.
+    return q * 2 + v if v.shape == q.shape else q * 2
 
 
 class HelpersTest(absltest.TestCase):
@@ -77,8 +78,6 @@ class KnobsFromConfigTest(absltest.TestCase):
         sa_block_kv_dkv_override=4,
         sa_block_kv_dkv_compute_override=5,
         sa_max_doc_len=6,
-        sa_fused_bwd_max_gib=7.0,
-        sa_long_ctx_opt=False,
         sa_tokamax_num_stacked_q_heads=8,
         use_batch_loop_fwd=True,
         use_transposed_bwd=True,
@@ -170,6 +169,30 @@ class SplashAttentionKnobsTest(absltest.TestCase):
     self.assertEqual(call["block_q"], 512)
     torch.testing.assert_close(out, q * 2 + v, rtol=0, atol=0)
 
+  def test_per_row_batching_with_fixed_blocks(self):
+    """Without auto block sizes, a row is batched only if every block fits."""
+    q, k, v = self._qkv(1, 1536, 2, 8)
+    with set_unflatten_seq_len(192):  # No block >= 128 divides 192.
+      SplashAttention(original_module=None)(q, k, v)
+    self.assertEqual(tuple(self.fake.calls[-1]["q"].shape), (1, 2, 1536, 8))
+    q, k, v = self._qkv(1, 2048, 2, 8)
+    with set_unflatten_seq_len(512):  # A recipe block_q of 1024 > row.
+      SplashAttention(original_module=None, block_q=1024)(q, k, v)
+    self.assertEqual(tuple(self.fake.calls[-1]["q"].shape), (1, 2, 2048, 8))
+    with set_unflatten_seq_len(512):
+      SplashAttention(original_module=None, block_q=256)(q, k, v)
+    self.assertEqual(tuple(self.fake.calls[-1]["q"].shape), (4, 2, 512, 8))
+
+  def test_max_doc_len_window_uses_kv_length(self):
+    """Under KV all-gather CP the window follows the gathered key length."""
+    knobs = SplashKnobs(max_doc_len=1536)
+    q = self._qkv(1, 1024, 2, 8)[0]
+    _, k, v = self._qkv(1, 2048, 2, 8)
+    SplashAttention(original_module=None, auto_block_size=True, knobs=knobs)(
+        q, k, v
+    )
+    self.assertEqual(self.fake.calls[-1]["local_window_size"], 1536)
+
   def test_compute_block_cap_divides_block(self):
     """A compute cap that does not divide the block is rounded down."""
     knobs = SplashKnobs(max_block=2048, max_compute_block=768)
@@ -181,33 +204,6 @@ class SplashAttentionKnobsTest(absltest.TestCase):
     self.assertEqual(call["block_kv"], 2048)
     self.assertEqual(call["block_kv_compute"], 512)
     self.assertEqual(call["block_kv_dkv_compute"], 512)
-
-  def test_long_context_guard_only_when_fused_not_explicit(self):
-    """The guard picks the unfused backward unless the caller chose."""
-    knobs = SplashKnobs(fused_bwd_max_gib=0.0)
-    q, k, v = self._qkv(1, 1024, 2, 8)
-
-    SplashAttention(original_module=None, auto_block_size=True, knobs=knobs)(
-        q, k, v
-    )
-    call = self.fake.calls[-1]
-    self.assertFalse(call["use_fused_bwd_kernel"])
-    self.assertEqual(call["block_q_dq"], 512)
-    self.assertEqual(call["block_kv_dq"], 512)
-
-    SplashAttention(
-        original_module=None,
-        auto_block_size=True,
-        knobs=knobs,
-        use_fused_bwd_kernel=True,
-    )(q, k, v)
-    self.assertTrue(self.fake.calls[-1]["use_fused_bwd_kernel"])
-
-    knobs = SplashKnobs(fused_bwd_max_gib=0.0, long_ctx_opt=False)
-    SplashAttention(original_module=None, auto_block_size=True, knobs=knobs)(
-        q, k, v
-    )
-    self.assertNotIn("use_fused_bwd_kernel", self.fake.calls[-1])
 
   def test_block_overrides_and_max_doc_len(self):
     """JAX path: block_q / block_kv_dkv overrides and the doc-length window."""
@@ -233,10 +229,12 @@ class SplashAttentionKnobsTest(absltest.TestCase):
     self.assertEqual(self.fake.calls[-1]["block_q"], 512)
     self.assertIsNone(self.fake.calls[-1]["local_window_size"])
 
-  def test_long_context_guard_below_threshold(self):
-    q, k, v = self._qkv(1, 1024, 2, 8)
+  def test_no_backward_kernel_default_is_injected(self):
+    """Without a recipe value, the fused/unfused choice is left to splash."""
+    q, k, v = self._qkv(1, 65536, 2, 8)
     SplashAttention(original_module=None, auto_block_size=True)(q, k, v)
     self.assertNotIn("use_fused_bwd_kernel", self.fake.calls[-1])
+
 
 
 class TokamaxBranchTest(absltest.TestCase):
@@ -258,10 +256,11 @@ class TokamaxBranchTest(absltest.TestCase):
     for name in self.tk._KERNEL_CONFIG_FIELDS:
       self.addCleanup(setattr, cfg, name, getattr(cfg, name))
 
-  def _run(self, seq_len=2048, knobs=None, **sa_kwargs):
+  def _run(self, seq_len=2048, knobs=None, q_heads=8, kv_heads=2, **sa_kwargs):
     knobs = dataclasses.replace(knobs or SplashKnobs(), use_tokamax=True)
-    q = torch.ones(1, seq_len, 2, 8)
-    SplashAttention(original_module=None, knobs=knobs, **sa_kwargs)(q, q, q)
+    q = torch.ones(1, seq_len, q_heads, 8)
+    kv = torch.ones(1, seq_len, kv_heads, 8)
+    SplashAttention(original_module=None, knobs=knobs, **sa_kwargs)(q, kv, kv)
     return self.tk.TokamaxConfig
 
   def test_recipe_values_are_honored(self):
@@ -280,6 +279,59 @@ class TokamaxBranchTest(absltest.TestCase):
     self.assertTrue(cfg.use_fused_bwd_kernel)
     self.assertEqual(cfg.block_q_dq, before_q_dq)  # dq blocks ignored.
     self.assertEqual(cfg.num_stacked_q_heads, 4)
+
+  def test_ignored_recipe_block_sizes_warn_once(self):
+    """Recipe sa_block_* sizes the Tokamax path does not use are reported."""
+    # pylint: disable-next=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels import splash_attention as sa_mod
+
+    sa_mod._warn_tokamax_ignored_blocks_once.cache_clear()
+    self.addCleanup(sa_mod._warn_tokamax_ignored_blocks_once.cache_clear)
+    with mock.patch.object(sa_mod.logger, "warning") as warn:
+      self._run()  # No recipe block sizes: nothing to report.
+      warn.assert_not_called()
+      for _ in range(2):
+        self._run(block_q=512, block_kv=512)
+      warn.assert_called_once()
+      msg = warn.call_args.args[0] % warn.call_args.args[1:]
+      self.assertIn("sa_block_q=512", msg)
+      self.assertIn("sa_block_kv=512", msg)
+      warn.reset_mock()
+      # Sizes equal to the ones the Tokamax path picks are not reported.
+      cfg = self.tk.TokamaxConfig
+      self._run(block_q=cfg.block_q, block_kv=cfg.block_kv)
+      warn.assert_not_called()
+
+  def test_num_stacked_q_heads_default_divides_the_head_ratio(self):
+    """The default of 4 stacked query heads shrinks to a divisor (MHA: 1)."""
+    for q_heads, kv_heads, want in ((8, 2, 4), (16, 2, 4), (4, 2, 2),
+                                    (6, 2, 1), (4, 4, 1)):
+      cfg = self._run(q_heads=q_heads, kv_heads=kv_heads)
+      self.assertEqual(cfg.num_stacked_q_heads, want, (q_heads, kv_heads))
+    knobs = SplashKnobs(tokamax_num_stacked_q_heads=2)
+    self.assertEqual(self._run(knobs=knobs).num_stacked_q_heads, 2)
+
+  def test_dq_reduction_steps_resets_to_none(self):
+    """A default run clears a dq_reduction_steps an earlier run set."""
+    knobs = SplashKnobs(tokamax_dq_reduction_steps=3)
+    self.assertEqual(self._run(knobs=knobs).dq_reduction_steps, 3)
+    self.assertIsNone(self._run().dq_reduction_steps)
+
+  def test_no_warnings_while_compiling(self):
+    """Logging would break a torch.compile(fullgraph=True) trace."""
+    # pylint: disable-next=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels import splash_attention as sa_mod
+
+    sa_mod._warn_tokamax_fused_bwd_once.cache_clear()
+    sa_mod._warn_tokamax_ignored_blocks_once.cache_clear()
+    self.addCleanup(sa_mod._warn_tokamax_fused_bwd_once.cache_clear)
+    self.addCleanup(sa_mod._warn_tokamax_ignored_blocks_once.cache_clear)
+    with (
+        mock.patch.object(sa_mod.logger, "warning") as warn,
+        mock.patch.object(torch.compiler, "is_compiling", return_value=True),
+    ):
+      self._run(use_fused_bwd_kernel=False, block_q=512)
+    warn.assert_not_called()
 
   def test_defaults_and_knob_overrides(self):
     cfg = self._run()

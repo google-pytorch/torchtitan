@@ -652,6 +652,18 @@ def splash_sdpa(
 
 
 @functools.cache
+def _warn_tokamax_ignored_blocks_once(
+    ignored: tuple[tuple[str, int, int], ...],
+) -> None:
+  logger.warning(
+      "splash_attention_kernel.sa_use_tokamax: the Tokamax path sizes its"
+      " blocks from sa_max_block / sa_max_compute_block and the"
+      " sa_block_*_override fields; ignoring the recipe's %s.",
+      ", ".join(f"sa_{n}={v} (using {u})" for n, v, u in ignored),
+  )
+
+
+@functools.cache
 def _warn_tokamax_fused_bwd_once() -> None:
   logger.warning(
       "splash_attention_kernel.sa_use_tokamax: Tokamax SplashAttention only"
@@ -732,8 +744,6 @@ class SplashKnobs:
   block_kv_dkv_override: Optional[int] = None
   block_kv_dkv_compute_override: Optional[int] = None
   max_doc_len: Optional[int] = None
-  fused_bwd_max_gib: float = 18.0
-  long_ctx_opt: bool = True
   # Tokamax path only.
   tokamax_num_stacked_q_heads: Optional[int] = None
   use_batch_loop_fwd: bool = False
@@ -859,17 +869,18 @@ class SplashAttention(nn.Module):
       # Rows set by set_unflatten_seq_len are independent sequences: run them
       # as a [num_rows, row_len] batch so attention never crosses rows.
       row_len = unflatten_shim.get_unflatten_seq_len()
-      row_block = (
-          splash_block_size_for(row_len, **block_kwargs)
-          if row_len is not None and self.auto_block_size
-          else None
+      # A row needs a valid block whether or not the block size is automatic:
+      # with fixed (recipe) blocks, every one of them must divide the row.
+      row_ok = row_len is not None and (
+          splash_block_size_for(row_len, **block_kwargs) != 0
       )
-      if (
-          row_len is not None
-          and seq_len > row_len
-          and seq_len % row_len == 0
-          and row_block != 0
-      ):
+      if row_ok and not self.auto_block_size:
+        row_ok = all(
+            row_len % int(self.sa_kwargs[name]) == 0
+            for name in _SPLASH_BLOCK_KWARGS
+            if self.sa_kwargs.get(name)
+        )
+      if row_ok and seq_len > row_len and seq_len % row_len == 0:
         num_slots = seq_len // row_len
         q = q.reshape(num_slots, row_len, q.shape[2], q.shape[3])
         k = k.reshape(num_slots, row_len, k.shape[2], k.shape[3])
@@ -877,7 +888,8 @@ class SplashAttention(nn.Module):
         if segment_ids is not None:
           segment_ids = segment_ids.reshape(num_slots, row_len)
         seq_len = row_len
-        block = row_block
+        if self.auto_block_size:
+          block = splash_block_size_for(row_len, **block_kwargs)
         unflattened_slots = True
 
     # Cap on the *_compute blocks; a cap that does not divide a block is
@@ -885,6 +897,22 @@ class SplashAttention(nn.Module):
     max_compute_block = knobs.max_compute_block
     if max_compute_block <= 0:
       max_compute_block = 1024
+
+    # sa_max_doc_len: causal attention without a window, over rows longer than
+    # max_doc_len, runs with a max_doc_len sliding window so blocks no document
+    # can span are skipped. Only correct if every packed document is at most
+    # max_doc_len tokens long (longer documents silently lose earlier context).
+    # Compared against the KV length: under KV all-gather CP the queries are a
+    # shard but the mask spans the gathered keys.
+    eff_window = self.local_window_size
+    max_doc_len = knobs.max_doc_len or 0
+    if (
+        causal
+        and eff_window is None
+        and max_doc_len > 0
+        and k.shape[1] > max_doc_len
+    ):
+      eff_window = max_doc_len
 
     if knobs.use_tokamax:
       # pylint: disable-next=g-import-not-at-top
@@ -905,15 +933,39 @@ class SplashAttention(nn.Module):
           knobs.block_kv_dkv_compute_override, tk_comp, tk_bkv_dkv
       )
       # Seed the backward settings and layouts from the caller's splash kwargs
-      # (the recipe's sa_* values) so they are not silently overridden. The
-      # knobs.fused_bwd_max_gib long-context guard below applies to the JAX
-      # splash path only, not to this branch. Tokamax SplashAttention only
+      # (the recipe's sa_* values) so they are not silently overridden.
+      # Tokamax SplashAttention only
       # implements the fused backward (its config rejects
       # use_fused_bwd_kernel=False), so this branch always uses it and ignores
       # the unfused-only block_q_dq / block_kv_dq.
       sa = self.sa_kwargs
-      if not sa.get("use_fused_bwd_kernel", True):
+      # The warnings run eagerly only: logging inside a torch.compile
+      # (fullgraph=True) trace would break the graph.
+      warn = not torch.compiler.is_compiling()
+      if warn and not sa.get("use_fused_bwd_kernel", True):
         _warn_tokamax_fused_bwd_once()
+      ignored_blocks = tuple(
+          (name, sa[name], used)
+          for name, used in (
+              ("block_q", tk_bq),
+              ("block_kv", tk_bkv),
+              ("block_kv_compute", tk_comp),
+              ("block_q_dkv", tk_bq_dkv),
+              ("block_kv_dkv", tk_bkv_dkv),
+              ("block_kv_dkv_compute", tk_dkv_comp),
+          )
+          if sa.get(name) is not None and sa[name] != used
+      )
+      if warn and ignored_blocks:
+        _warn_tokamax_ignored_blocks_once(ignored_blocks)
+      # Stacked query heads must divide the query-to-KV head ratio; the
+      # default 4 is reduced to a divisor (1 for MHA).
+      q_per_kv = max(1, q.shape[2] // max(1, k.shape[2]))
+      num_stacked_q_heads = (
+          knobs.tokamax_num_stacked_q_heads
+          or sa.get("num_stacked_q_heads")
+          or math.gcd(4, q_per_kv)
+      )
       tokamax_splash_attention.TokamaxConfig.update(
           block_q=tk_bq,
           block_kv=tk_bkv,
@@ -926,29 +978,20 @@ class SplashAttention(nn.Module):
           v_layout=sa.get("v_layout") or "HEAD_DIM_MINOR",
           use_fused_bwd_kernel=True,
           use_vmap_bwd=bool(sa.get("use_vmap_bwd", False)),
-          num_stacked_q_heads=(
-              knobs.tokamax_num_stacked_q_heads
-              or sa.get("num_stacked_q_heads")
-              or 4
-          ),
+          num_stacked_q_heads=num_stacked_q_heads,
           use_batch_loop_fwd=knobs.use_batch_loop_fwd,
           use_transposed_bwd=knobs.use_transposed_bwd,
-          dq_reduction_steps=knobs.tokamax_dq_reduction_steps,
           use_experimental_scheduler=knobs.tokamax_use_experimental_scheduler,
           fwd_use_experimental_scheduler=(
               knobs.tokamax_fwd_use_experimental_scheduler
           ),
           dkv_reuse_scaled_q=knobs.tokamax_dkv_reuse_scaled_q,
       )
-      eff_window = self.local_window_size
-      max_doc_len = knobs.max_doc_len or 0
-      if (
-          causal
-          and eff_window is None
-          and max_doc_len > 0
-          and seq_len > max_doc_len
-      ):
-        eff_window = max_doc_len
+      # TokamaxConfig.update skips None, so set this one directly: None (the
+      # Tokamax default) must replace a value an earlier call left behind.
+      tokamax_splash_attention.TokamaxConfig.dq_reduction_steps = (
+          knobs.tokamax_dq_reduction_steps
+      )
       out = tokamax_splash_attention.splash_sdpa(
           q,
           k,
@@ -992,38 +1035,6 @@ class SplashAttention(nn.Module):
           max_compute_block, override_bkv_dkv
       )
 
-    eff_window = self.local_window_size
-    max_doc_len = knobs.max_doc_len or 0
-    if (
-        causal
-        and eff_window is None
-        and max_doc_len > 0
-        and seq_len > max_doc_len
-    ):
-      eff_window = max_doc_len
-
-    # Long-context guard (JAX splash path only): the fused backward keeps a
-    # partial-dQ buffer of about (seq_len / block_kv_dkv) * heads * seq_len *
-    # head_dim bf16 values. When that would exceed knobs.fused_bwd_max_gib,
-    # default to the unfused dQ kernel. It only takes effect when the caller
-    # did not supply use_fused_bwd_kernel (setdefault), i.e. SplashAttention
-    # built without an sa_config; trainer recipes always forward
-    # sa_use_fused_bwd_kernel via extract_splash_kwargs, so it is a no-op there.
-    # The estimate assumes q_len == kv_len, so it underestimates under
-    # all-gather CP, where kv_len is cp times q_len.
-    b_kv_dkv = min(int(extra_sa_kwargs.get("block_kv_dkv", 512)), seq_len)
-    b_sz, n_h, _, h_dim = q_trans.shape
-    eff_b = b_sz if extra_sa_kwargs.get("use_vmap_bwd", False) else 1
-    partial_dq_gib = (
-        eff_b * (seq_len // max(b_kv_dkv, 1)) * n_h * seq_len * h_dim * 2
-    ) / float(1024**3)
-    if partial_dq_gib > knobs.fused_bwd_max_gib and knobs.long_ctx_opt:
-      dq_block = block or extra_sa_kwargs.get("block_q", 512)
-      extra_sa_kwargs.setdefault("use_fused_bwd_kernel", False)
-      if extra_sa_kwargs.get("block_q_dq") is None:
-        extra_sa_kwargs["block_q_dq"] = dq_block
-      if extra_sa_kwargs.get("block_kv_dq") is None:
-        extra_sa_kwargs["block_kv_dq"] = dq_block
     if cp_rank is not None:
       extra_sa_kwargs["cp_rank"] = cp_rank
 

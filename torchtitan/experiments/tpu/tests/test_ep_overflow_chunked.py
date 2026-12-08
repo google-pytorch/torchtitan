@@ -28,6 +28,7 @@ from torchtitan.experiments.tpu.components.ep_overflow import (
     EpOverflowRouting,
     overflow_tail_reference,
 )
+from torchtitan.experiments.tpu.components import token_dispatcher as td
 from torchtitan.experiments.tpu.components.expert_parallel import (
     use_expert_parallel,
 )
@@ -83,12 +84,20 @@ class _SwiGLUExperts(torch.nn.Module):
 
 
 def _run_chunked_overflow(
-    device, rank, world_size, routing, scale_before_w2, num_token_chunks
+    device,
+    rank,
+    world_size,
+    routing,
+    scale_before_w2,
+    num_token_chunks,
+    capacity_factor=0.5,
 ):
+  # capacity_factor 0.5: cap = 8 rows (4 per chunk with 2 token chunks).
+  # capacity_factor >= world_size: every chunk is uncapped (no overflow tail),
+  # and the chunked layer must still record a zero overflow count.
   num_experts, top_k, tokens_per_rank, dim, hidden = 8, 2, 8, 8, 12
   total_tokens = tokens_per_rank * world_size
   local_e = num_experts // world_size
-  capacity_factor = 0.5  # cap = 8 rows (4 per chunk with 2 token chunks).
   torch.manual_seed(1234)
   w1_full = 0.2 * torch.randn(num_experts, dim, hidden, device=device)
   w3_full = 0.2 * torch.randn(num_experts, dim, hidden, device=device)
@@ -141,6 +150,17 @@ def _run_chunked_overflow(
 
   routed._ep_mesh = ep_mesh  # As TpuRoutedExperts.parallelize does.
   assert configure_ep_drop_stats([routed], enabled=True)
+  if num_token_chunks == 1 and capacity_factor < world_size:
+    # FSDP2-wrapped experts are rejected even without `unshard_weights`
+    # (_SwiGLUExperts has none): FSDP2 would hand the tail sharded weights.
+    assert not hasattr(routed.inner_experts, "unshard_weights")
+    with mock.patch.object(td, "FSDPModule", _SwiGLUExperts):
+      try:
+        routed(local_x, local_scores, local_ids, local_counts)
+      except NotImplementedError as err:
+        assert "SimpleFSDP" in str(err), err
+      else:
+        raise AssertionError("chunked overflow with FSDP2 experts must raise")
   out = routed(local_x, local_scores, local_ids, local_counts)
   # Nothing was dropped although the capacity overflowed.
   assert int(routed.token_dispatcher.last_dropped_count.item()) == 0
@@ -160,8 +180,10 @@ def _run_chunked_overflow(
   assert overflow_L.tolist() == [want_overflow], (overflow_L, want_overflow)
   (stats_L2,) = collect_ep_drop_stat_tensors([routed])
   assert int(stats_L2[0, 0]) == 0
-  if routing == "skewed" and rank == 0:
+  if routing == "skewed" and rank == 0 and capacity_factor < world_size:
     assert want_overflow > 0
+  if capacity_factor >= world_size:
+    assert want_overflow == 0
   torch.manual_seed(300 + rank)
   local_grad = torch.randn_like(out)
   out.backward(local_grad)
@@ -203,14 +225,17 @@ def _run_chunked_overflow(
 class ChunkedOverflowParityTest(parameterized.TestCase):
 
   @parameterized.parameters(
-      (2, "skewed", True, 1),
-      (2, "skewed", False, 1),
-      (2, "random", True, 2),
-      (4, "skewed", True, 2),
-      (4, "random", False, 1),
+      (2, "skewed", True, 1, 0.5),
+      (2, "skewed", False, 1, 0.5),
+      (2, "random", True, 2, 0.5),
+      (4, "skewed", True, 2, 0.5),
+      (4, "random", False, 1, 0.5),
+      # Uncapped chunks under token chunking: overflow count 0, not None.
+      (2, "skewed", False, 2, 2.0),
+      (4, "random", True, 2, 4.0),
   )
   def test_chunked_overflow_matches_dropless_ep1(
-      self, ep_size, routing, scale_before_w2, num_token_chunks
+      self, ep_size, routing, scale_before_w2, num_token_chunks, capacity_factor
   ):
     distributed.run_distributed(
         ep_size,
@@ -219,6 +244,7 @@ class ChunkedOverflowParityTest(parameterized.TestCase):
         routing,
         scale_before_w2,
         num_token_chunks,
+        capacity_factor,
     )
 
 
@@ -597,14 +623,20 @@ class OverflowTailTest(_HighestJaxMatmulPrecision):
       torch.testing.assert_close(
           weight.grad, got.to(torch.bfloat16), rtol=0, atol=0
       )
-    with self.assertRaisesRegex(ValueError, "all three"):
-      with (
-          mock.patch.object(tc, "_roe_overflow_fwd", fwd_op),
-          mock.patch.object(tc, "_roe_overflow_bwd", bwd_op),
-      ):
-        tc.roe_overflow_tail(
-            partial.clone(), routing, weights, "silu", (sinks[0], None, None)
-        )
+    for partial_sinks in (
+        (sinks[0], None, None),
+        (None, sinks[1], None),
+        (None, None, sinks[2]),
+        (None, sinks[1], sinks[2]),
+    ):
+      with self.assertRaisesRegex(ValueError, "all three"):
+        with (
+            mock.patch.object(tc, "_roe_overflow_fwd", fwd_op),
+            mock.patch.object(tc, "_roe_overflow_bwd", bwd_op),
+        ):
+          tc.roe_overflow_tail(
+              partial.clone(), routing, weights, "silu", partial_sinks
+          )
 
   def test_pallas_gmm_tail_matches_reference_in_interpret_mode(self):
     """The TPU (megablox Pallas gmm/tgmm) path, run in interpret mode."""

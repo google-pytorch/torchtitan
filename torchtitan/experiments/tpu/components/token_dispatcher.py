@@ -2056,20 +2056,19 @@ class TpuRoutedExperts(RoutedExperts):
         and metadata.overflow is not None
     )
     with maybe_set_sparse_mesh():
-      if (
-          has_overflow
-          and pre_unsharded_weights is None
-          and hasattr(self.inner_experts, "unshard_weights")
-      ):
+      if has_overflow and pre_unsharded_weights is None:
         # Unshard once for both chunk 0 and the overflow tail; FSDP2 would
-        # reshard on return, so chunked overflow with FSDP2 is rejected.
+        # reshard on return (and hand the tail sharded weights), so chunked
+        # overflow with FSDP2 is rejected whether or not the experts define
+        # `unshard_weights`.
         if isinstance(self.inner_experts, FSDPModule):
           raise NotImplementedError(
               "ep_overflow_mode='chunked' needs SimpleFSDP"
               " (--parallelism.use_simple_fsdp) so chunk 0 and the overflow"
               " tail share one expert weight all-gather."
           )
-        pre_unsharded_weights = self.inner_experts.unshard_weights()
+        if hasattr(self.inner_experts, "unshard_weights"):
+          pre_unsharded_weights = self.inner_experts.unshard_weights()
       expert_kwargs = {}
       if pre_unsharded_weights is not None:
         expert_kwargs["pre_unsharded_weights"] = pre_unsharded_weights
@@ -2213,14 +2212,17 @@ class TpuRoutedExperts(RoutedExperts):
     if dropped_chunks and isinstance(
         self.token_dispatcher, TpuAllToAllTokenDispatcher
     ):
+      dropped_sum = torch.stack(dropped_chunks).sum(dtype=torch.int32)
+      if overflow_chunks:
+        overflow_sum = torch.stack(overflow_chunks).sum(dtype=torch.int32)
+      elif self.token_dispatcher.ep_overflow_mode == "chunked":
+        # Every chunk was uncapped (no tail): record 0, as `dispatch` does,
+        # so overflow stat collection still sees a count.
+        overflow_sum = dropped_sum.new_zeros(())
+      else:
+        overflow_sum = None
       self.token_dispatcher._record_dropped_count(
-          x_TD,
-          torch.stack(dropped_chunks).sum(dtype=torch.int32),
-          (
-              torch.stack(overflow_chunks).sum(dtype=torch.int32)
-              if overflow_chunks
-              else None
-          ),
+          x_TD, dropped_sum, overflow_sum
       )
     return torch.cat(out_chunks, dim=0)
 

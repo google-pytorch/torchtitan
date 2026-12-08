@@ -198,8 +198,11 @@ def _pair_swap(x):
 
 
 def _rope(x, cos, sin):
-  """Interleaved complex-pair rope: cos = [c, c, ...], sin = [-s, s, ...]."""
-  return x * cos + _pair_swap(x) * sin
+  """Interleaved complex-pair rope: cos = [c, c, ...], sin = [-s, s, ...].
+
+  The pair swap runs on x as given (exact: a permutation); the rest in f32.
+  """
+  return x.astype(jnp.float32) * cos + _pair_swap(x) * sin
 
 
 def _store_unroped_dq(dq_ref, dq_scr, cos_ref, sin_ref, h, dn, dr):
@@ -208,7 +211,7 @@ def _store_unroped_dq(dq_ref, dq_scr, cos_ref, sin_ref, h, dn, dr):
   is rounded to dq's dtype first, as when the rope ran in a separate pass."""
   base = (dn + dr) * h
   dq_ref[:, base:base + dn] = dq_scr[:, :dn].astype(dq_ref.dtype)
-  dq_pe = dq_scr[:, dn:dn + dr].astype(dq_ref.dtype).astype(jnp.float32)
+  dq_pe = dq_scr[:, dn:dn + dr].astype(dq_ref.dtype)
   dq_ref[:, base + dn:base + dn + dr] = _rope(
       dq_pe, cos_ref[...], -sin_ref[...]).astype(dq_ref.dtype)
 
@@ -580,25 +583,26 @@ def _rope_kernel(q_ref, cos_ref, sin_ref, o_ref, *, heads, dn, dr, sign):
   """Pair rope on each head's q_pe lanes of one ``[rows, heads * (dn + dr)]``
   block; ``sign = -1`` applies its transpose."""
   cos, sin = cos_ref[...], sign * sin_ref[...]
+  o_ref[...] = q_ref[...]
   for h in range(heads):
-    base = (dn + dr) * h
-    o_ref[:, base:base + dn] = q_ref[:, base:base + dn]
-    o_ref[:, base + dn:base + dn + dr] = _rope(
-        q_ref[:, base + dn:base + dn + dr].astype(jnp.float32), cos, sin
-    ).astype(o_ref.dtype)
+    pe = slice((dn + dr) * h + dn, (dn + dr) * (h + 1))
+    o_ref[:, pe] = _rope(q_ref[:, pe], cos, sin).astype(o_ref.dtype)
 
 
 def _rope_packed(q, cos, sin, dr, *, sign, interpret):
   """The pair rope on every head's q_pe lanes of packed q ``[B, S, H*(128+Dr)]``.
 
   A Pallas kernel rather than XLA: XLA's fusion of the pair swap on this
-  layout runs several times slower than the HBM roofline.
+  layout runs several times slower than the HBM roofline. Large blocks: on
+  TPU7x at B 8, S 4K, H 128, 1024 rows x 16 heads take 1.33 ms per pass,
+  512 x 4 2.38 ms; a plain copy 1.24 ms.
   """
   b, s, width = q.shape
   dn = NUM_LANES
   h = width // (dn + dr)
-  hp = _heads_per_step(h, dr, 4)
-  rows = next(r for r in (512, 256, 128) if s % r == 0)
+  hp = _heads_per_step(h, dr, 16)
+  rows = next(r for r in (1024, 512, 256, 128) if s % r == 0)
+  cap = _vmem_capacity_bytes()
   return pl.pallas_call(
       functools.partial(_rope_kernel, heads=hp, dn=dn, dr=dr, sign=sign),
       grid=(b, s // rows, h // hp),
@@ -610,7 +614,8 @@ def _rope_packed(q, cos, sin, dr, *, sign, interpret):
       out_specs=pl.BlockSpec((None, rows, hp * (dn + dr)), lambda b_, r, g: (b_, r, g)),
       out_shape=jax.ShapeDtypeStruct(q.shape, q.dtype),
       compiler_params=pltpu.CompilerParams(
-          dimension_semantics=("parallel", "parallel", "parallel")),
+          dimension_semantics=("parallel", "parallel", "parallel"),
+          vmem_limit_bytes=None if cap is None else int(0.9 * cap)),
       interpret=interpret, name="mla_rope_q",
   )(q, cos, sin)
 
@@ -647,12 +652,13 @@ def _fit_block(s, block):
 
 
 def _heads_per_step(heads, dr, most):
-  """The largest of 4, 2, 1 (at most ``most``) that divides H and packs q."""
-  for n in (4, 2, 1):
+  """The largest of 16, 8, 4, 2, 1 (at most ``most``) that divides H and packs
+  q."""
+  for n in (16, 8, 4, 2, 1):
     if n <= most and heads % n == 0 and (n * (NUM_LANES + dr)) % NUM_LANES == 0:
       return n
   raise ValueError(
-      f"no heads_per_step <= {most} in (4, 2, 1) divides H={heads} with "
+      f"no heads_per_step <= {most} in (16, 8, 4, 2, 1) divides H={heads} with "
       f"heads_per_step * {NUM_LANES + dr} a multiple of {NUM_LANES}; "
       "Dr = 32 or 96 needs H % 4 == 0, Dr = 64 needs H % 2 == 0")
 

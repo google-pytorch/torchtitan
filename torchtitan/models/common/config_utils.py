@@ -67,6 +67,13 @@ class _FusedLinearInit:
         self.gate_init = gate_init
         self.up_init = up_init
 
+    def __repr__(self) -> str:
+        # By value, so that two configs built by the same recipe print the same.
+        return (
+            f"{type(self).__name__}(gate_init={self.gate_init!r}, "
+            f"up_init={self.up_init!r})"
+        )
+
     def __call__(self, t: torch.Tensor) -> None:
         gate_up = t.unflatten(0, (-1, 2))
         self.gate_init(gate_up[:, 0])

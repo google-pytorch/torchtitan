@@ -27,7 +27,10 @@ from torchtitan.experiments.tpu.graph_trainer.config import (
 from torchtitan.experiments.tpu.qwen3.config_registry import (
     graph_trainer_qwen3_debugmodel,
 )
-from torchtitan.models.common.config_utils import make_ffn_config
+from torchtitan.models.common.config_utils import (
+    _make_fused_linear_init,
+    make_ffn_config,
+)
 from torchtitan.models.common.dist_gemm import AsyncColumnParallelLinear
 from torchtitan.models.common.feed_forward import (
     FeedForward,
@@ -92,6 +95,16 @@ def _assert_state_equal(actual, expected):
       torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
     else:
       assert actual[key] == expected[key]
+
+
+def test_fused_linear_init_repr_is_by_value():
+  """Two configs from one recipe print the same (recipe tests compare reprs)."""
+  first = _make_fused_linear_init(torch.nn.init.zeros_, torch.nn.init.ones_)
+  second = _make_fused_linear_init(torch.nn.init.zeros_, torch.nn.init.ones_)
+  assert first is not second
+  assert repr(first) == repr(second)
+  other = _make_fused_linear_init(torch.nn.init.ones_, torch.nn.init.zeros_)
+  assert repr(first) != repr(other)
 
 
 def test_converter_validates_and_filters_configs():

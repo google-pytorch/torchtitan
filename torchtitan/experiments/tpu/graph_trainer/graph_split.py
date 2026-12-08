@@ -263,6 +263,9 @@ class GraphSplitter:
   enabled: bool
   config: "GraphSplitterConfig"
   n_layers: int
+  # Hybrid ZeRO-2/ZeRO-3 (``compile.fsdp_reshard_after_forward_modules``):
+  # only the resharded modules' layers have backward parameter all-gathers.
+  allow_layers_without_ag: bool = False
 
   @classmethod
   def from_trainer_config(
@@ -337,6 +340,9 @@ class GraphSplitter:
         enabled=enabled,
         config=split_config,
         n_layers=len(config.model_spec.model.layers) if enabled else 0,
+        allow_layers_without_ag=bool(
+            getattr(config.compile, "fsdp_reshard_after_forward_modules", ())
+        ),
     )
 
   def split_and_compile(self, traced: "TracedResult") -> torch.fx.GraphModule:
@@ -393,6 +399,7 @@ class GraphSplitter:
           layers_per_executable=self.config.backward_layers_per_executable,
           pipeline_collectives=mode == "fsdp_pipeline",
           pipeline_kinds=self.config.pipeline_kinds or ("ag", "rs"),
+          require_ag_every_layer=not self.allow_layers_without_ag,
           cpu_offload_prefetch_executables=(
               self.config.cpu_offload_prefetch_executables
           ),
@@ -1020,6 +1027,7 @@ def split_backward_graph_by_layer(
     layers_per_executable: int = 1,
     pipeline_collectives: bool = False,
     pipeline_kinds: tuple[str, ...] = ("ag", "rs"),
+    require_ag_every_layer: bool = True,
     cpu_offload_prefetch_executables: int = 0,
 ) -> PartitionedGraph:
   """Split backward by layer, optionally pipelining complete FSDP AG/RS pairs.
@@ -1029,6 +1037,10 @@ def split_backward_graph_by_layer(
   stay with their inputs. Pipelining moves the collectives of
   ``pipeline_kinds`` and requires their ownership for every layer so it can
   safely form fill, overlap, and drain stages; the rest stay with their layer.
+  With ``require_ag_every_layer=False`` (hybrid ZeRO-2/ZeRO-3, where only some
+  modules re-gather their parameters in backward) a layer may lack a parameter
+  all-gather, as long as at least one layer has one; RS ownership is still
+  required for every layer.
   CPU-offload reload pairs may be placed a configured number of complete child
   executables before their first consumer; zero keeps the pair in the consumer
   child.
@@ -1084,19 +1096,31 @@ def split_backward_graph_by_layer(
 
   if pipeline_collectives:
     owned_collectives = set(owners.values())
+    # ZeRO-2 layers have no backward parameter all-gather. Under hybrid
+    # ZeRO-2/ZeRO-3, "ag" pipelining applies to the layers that have one.
+    any_ag = any(kind == "ag" for kind, _ in owned_collectives)
+    optional_kinds = {"ag"} if not require_ag_every_layer and any_ag else set()
     missing_comms = {}
     for layer_id in layer_ids:
       missing = tuple(
           kind
           for kind in pipeline_kinds
           if (kind, layer_id) not in owned_collectives
+          and kind not in optional_kinds
       )
       if missing:
         missing_comms[layer_id] = missing
     if missing_comms:
+      hint = ""
+      if "ag" in pipeline_kinds and not any_ag:
+        hint = (
+            "; backward has no parameter all-gathers to pipeline (ZeRO-2 "
+            "keeps the gathered parameters): use pipeline_kinds=('rs',) or "
+            "reshard modules with compile.fsdp_reshard_after_forward_modules"
+        )
       raise ValueError(
           "FSDP backward pipeline requires AG and RS ownership for every "
-          f"layer; missing {missing_comms}"
+          f"layer; missing {missing_comms}{hint}"
       )
 
   def collective_partition(kind: str, layer_id: int) -> int:

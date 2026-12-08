@@ -381,15 +381,68 @@ def full_remat_with_saves(
     Every TPU selective policy tags the graph through this one function, so
     none of them can drop the FSDP contract: with
     ``reshard_after_forward=False`` (ZeRO-2) the all-gather outputs stay
-    ``MUST_SAVE`` whatever else the policy chose to keep.
+    ``MUST_SAVE`` whatever else the policy chose to keep, except those of the
+    modules in ``compile.fsdp_reshard_after_forward_modules`` (hybrid
+    ZeRO-2/ZeRO-3), which are recomputed in backward.
     """
     force_save_nodes = set(save_nodes)
-    force_save_nodes |= _configured_fsdp_force_save_nodes(gm, config) or set()
+    force_save_nodes |= _tpu_fsdp_force_save_nodes(gm, config)
     return tag_sac_policy(
         gm,
         policy_fn=_make_full_memory_policy(),
         force_save_nodes=force_save_nodes,
     )
+
+
+def _reshard_module_patterns(config: "GraphTrainer.Config") -> tuple[str, ...]:
+    compile_config = getattr(config, "compile", None)
+    return tuple(
+        getattr(compile_config, "fsdp_reshard_after_forward_modules", ()) or ()
+    )
+
+
+def _tpu_fsdp_force_save_nodes(
+    gm: torch.fx.GraphModule, config: "GraphTrainer.Config"
+) -> set[torch.fx.Node]:
+    """FSDP unshard outputs to save, minus the modules resharded after forward.
+
+    Under ZeRO-2 every SimpleFSDP all-gather output is saved for backward.
+    ``compile.fsdp_reshard_after_forward_modules`` names modules (e.g. the
+    routed experts, ``layers.*.moe.routed_experts.inner_experts``) whose
+    all-gathers are left to the remat policy instead, which recomputes them in
+    backward as under ZeRO-3. A module is matched by the ``module_fqn`` of its
+    unshard output, i.e. the module whose ``forward`` (or, for TPU grouped
+    experts, ``unshard_weights``) read the parameter.
+
+    Raises if a pattern matches no all-gather, so a typo or a module rename
+    fails loudly instead of silently keeping ZeRO-2 memory.
+    """
+    unshards = _configured_fsdp_force_save_nodes(gm, config) or set()
+    patterns = _reshard_module_patterns(config)
+    if not patterns or not unshards:
+        return set(unshards)
+    resharded: set[torch.fx.Node] = set()
+    for pattern in patterns:
+        matched = {
+            node
+            for node in unshards
+            if matches_module_fqn_pattern(pattern, _get_module_fqn(node))
+        }
+        if not matched:
+            fqns = sorted({_get_module_fqn(node) for node in unshards})
+            raise ValueError(
+                f"compile.fsdp_reshard_after_forward_modules pattern "
+                f"{pattern!r} matches no FSDP all-gather; all-gathers come "
+                f"from modules {fqns[:8]}{' ...' if len(fqns) > 8 else ''}"
+            )
+        resharded |= matched
+    resharded_bytes = sum(_saved_bytes(node) for node in resharded)
+    logger.info(
+        f"fsdp_reshard_after_forward_modules: recomputing {len(resharded)}/"
+        f"{len(unshards)} FSDP all-gathers in backward (ZeRO-3), "
+        f"{resharded_bytes / 1024**3:.3f} GiB (logical) no longer saved"
+    )
+    return unshards - resharded
 
 
 def _saved_bytes(node: torch.fx.Node) -> int:

@@ -77,6 +77,22 @@ def _packed_param_init(
   }
 
 
+def _gather_dim0(tensor: torch.Tensor) -> torch.Tensor:
+  """Gather only a dim-0 shard, keeping placements on every other dim.
+
+  Hooks split/join on dim 0 only, so ranks slice/join their own shards instead
+  of holding, staging, and reloading the full packed weight on every rank.
+  """
+  if not isinstance(tensor, DTensor):
+    return tensor
+  # Shard and _StridedShard are the placements that have a dim attribute.
+  placements = tuple(
+      Replicate() if getattr(p, "dim", None) == 0 else p
+      for p in tensor.placements
+  )
+  return tensor.redistribute(tensor.device_mesh, placements)
+
+
 class TpuPackedQKVLinear(BaseQKVLinear):
   """Run contiguous Q/K/V (or Q/K for K=V) projections from one FSDP parameter.
 
@@ -201,12 +217,10 @@ class TpuPackedQKVLinear(BaseQKVLinear):
       key = f"{prefix}wqkv_packed.{param}"
       if key not in state_dict:
         continue
-      tensor = state_dict.pop(key)
-      if isinstance(tensor, DTensor):
-        tensor = tensor.redistribute(
-            tensor.device_mesh,
-            [Replicate()] * tensor.device_mesh.ndim,
-        )
+      # Q, K and V are row ranges (dim 0) of the packed weight. A rank that
+      # holds only a dim-0 shard cannot cut them out locally, so gather dim 0.
+      # Shards on other dims are kept, so each rank still saves only its part.
+      tensor = _gather_dim0(state_dict.pop(key))
       state_dict[f"{prefix}wq.{param}"] = tensor[:q_end].contiguous()
       state_dict[f"{prefix}wk.{param}"] = tensor[q_end:k_end].contiguous()
       if not module.k_eq_v:
@@ -219,12 +233,10 @@ class TpuPackedQKVLinear(BaseQKVLinear):
       keys = [f"{prefix}{name}.{param}" for name in names]
       if not all(key in state_dict for key in keys):
         continue
-      tensors = [state_dict.pop(key) for key in keys]
-      if isinstance(tensors[0], DTensor):
-        placements = [Replicate()] * tensors[0].device_mesh.ndim
-        tensors = [
-            t.redistribute(t.device_mesh, placements) for t in tensors
-        ]
+      # The join below is along dim 0, and a rank's dim-0 shards of Q, K and V
+      # do not add up to its dim-0 shard of the packed weight, so gather dim 0.
+      # Shards on other dims are kept, so each rank loads only its part.
+      tensors = [_gather_dim0(state_dict.pop(key)) for key in keys]
       state_dict[f"{prefix}wqkv_packed.{param}"] = torch.cat(
           tuple(tensors), dim=0
       )

@@ -216,6 +216,20 @@ def _both(*terms):
     return lambda scores: sum(t(scores) for t in terms)
 
 
+@torch.library.custom_op("tt_test_scan::static_shapes_only", mutates_args=())
+def _static_shapes_only(x: torch.Tensor) -> torch.Tensor:
+    """Identity whose fake kernel refuses symbolic shapes, like the Pallas
+    grouped matmul's (see ``test_a_second_scan_with_other_shapes_stays_static``)."""
+    return x.clone()
+
+
+@_static_shapes_only.register_fake
+def _(x):
+    if not all(isinstance(d, int) for d in x.shape):
+        raise RuntimeError(f"traced with a symbolic shape: {x.shape}")
+    return torch.empty_like(x)
+
+
 class TestScanRematPolicy(unittest.TestCase):
 
     def setUp(self):
@@ -336,6 +350,23 @@ class TestScanRematPolicy(unittest.TestCase):
                 body, h, w, frozenset({ATTENTION_INNER_ATTENTION})
             )
         torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+    def test_a_second_scan_with_other_shapes_stays_static(self):
+        """A model scanned in segments traces scans of different shapes.
+
+        Without static shapes the second one is traced with symbolic shapes,
+        which kernels without a symbolic fake kernel refuse.
+        """
+        torch._dynamo.reset()
+
+        def body(carry, x):
+            return carry + _static_shapes_only(x), carry.new_zeros(())
+
+        with torch.no_grad():
+            for width in (4, 8):
+                xs = torch.randn(3, width)
+                got, _ = scan_with_remat_policy(body, torch.zeros(width), xs)
+                torch.testing.assert_close(got, xs.sum(0))
 
     def test_old_pytorch_falls_back_to_full_recompute(self):
         self.assertTrue(scan_remat_policy._torch_has_scan_sac_fixes())

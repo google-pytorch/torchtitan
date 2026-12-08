@@ -187,6 +187,90 @@ class RoEOverflowTailTpuTest(base_device_test.BaseAcceleratorDeviceTest):
       self.assertTrue(torch.isfinite(got_cpu.float()).all(), name)
       self.assertLess(_relative_l2_error(got_cpu, want), 2e-2, name)
 
+  @parameterized.named_parameters(
+      ("several_windows", 0),
+      ("several_windows_start_offset", 384),
+  )
+  def test_weight_grad_sinks_get_fp32_grads(self, start_offset):
+    """With ``weight_grad_sinks`` the FP32 sinks get the weight gradients.
+
+    BF16 weights (as with the EP chunk loop's FP32 accumulators): the sinks
+    get FP32 gradients matching the FP32 reference, the weights get none, and
+    the token / score gradients match the run without sinks.
+    """
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels.roe_overflow_tc import (
+        roe_overflow_tail,
+    )
+
+    dev = self.accelerator_device
+    c = _case(0, windows="several", start_offset=start_offset)
+    self.assertGreater(int(c["count"]), 2 * c["cap"])
+    x_bf16 = c["x_all"].bfloat16()
+    partial_bf16 = c["partial"].bfloat16()
+    weights = [c[k].bfloat16() for k in ("w1", "w3", "w2")]
+    grad_out = torch.randn(
+        partial_bf16.shape, generator=torch.Generator().manual_seed(1)
+    ).bfloat16()
+
+    def run(with_sinks):
+      leaves = [
+          t.to(dev).requires_grad_()
+          for t in (partial_bf16, x_bf16, c["scores"], *weights)
+      ]
+      sinks = (
+          [
+              torch.zeros(w.shape, dtype=torch.float32, device=dev)
+              .requires_grad_()
+              for w in weights
+          ]
+          if with_sinks
+          else []
+      )
+      out = roe_overflow_tail(
+          leaves[0],
+          _routing(c, leaves[1], leaves[2], dev),
+          tuple(leaves[3:]),
+          "silu",
+          weight_grad_sinks=tuple(sinks) if with_sinks else None,
+      )
+      grads = torch.autograd.grad(
+          out, leaves + sinks, grad_out.to(dev), allow_unused=True
+      )
+      return out.detach().cpu(), grads
+
+    out_plain, grads_plain = run(with_sinks=False)
+    out_sink_run, grads_sinks = run(with_sinks=True)
+    # Same forward; sinks only change where the weight gradients go.
+    torch.testing.assert_close(out_sink_run, out_plain, rtol=0, atol=0)
+    for i, name in enumerate(("d_partial", "dx", "d_scores")):
+      torch.testing.assert_close(
+          grads_sinks[i].detach().cpu(),
+          grads_plain[i].detach().cpu(),
+          rtol=0,
+          atol=0,
+          msg=name,
+      )
+    for i in range(3, 6):
+      self.assertIsNone(grads_sinks[i])
+
+    ref_leaves = [
+        t.float().requires_grad_()
+        for t in (partial_bf16, x_bf16, c["scores"], *weights)
+    ]
+    ref = overflow_tail_reference(
+        ref_leaves[0],
+        _routing(c, ref_leaves[1], ref_leaves[2], "cpu"),
+        tuple(ref_leaves[3:]),
+        "silu",
+    )
+    ref_dw = torch.autograd.grad(ref, ref_leaves[3:], grad_out.float())
+    for name, got, want in zip(("dw1", "dw3", "dw2"), grads_sinks[6:], ref_dw):
+      got_cpu = got.detach().cpu()
+      self.assertEqual(got_cpu.dtype, torch.float32, name)
+      self.assertTrue(torch.isfinite(got_cpu).all(), name)
+      self.assertLess(_relative_l2_error(got_cpu, want), 2e-2, name)
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -11,6 +11,7 @@ import logging
 import torch
 
 from torchtitan.config import derive, override
+from torchtitan.experiments.tpu.components.router import TpuTokenChoiceTopKRouter
 from torchtitan.models.common.moe import MoE, TokenChoiceTopKRouter
 from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
 
@@ -60,10 +61,28 @@ class TpuDiscardedTokenCounterDeepSeekV3Router(DeepSeekV3Router):
     return _counter_or_throwaway(name, super().__getattr__(name))
 
 
+class TpuDiscardedTokenCounterTpuRouter(TpuTokenChoiceTopKRouter):
+  """`TpuTokenChoiceTopKRouter` that hands out a throwaway in place of its counter.
+
+  As `TpuDiscardedTokenCounterRouter`, for the TPU router that
+  `TpuRouterConverter` selects (the Qwen3.5 and Qwen3.8 MoE recipes): it only
+  changes the top-k score gather, which this class and its `vpu_gather_bwd`
+  config field keep.
+  """
+
+  @dataclass(kw_only=True, slots=True)
+  class Config(TpuTokenChoiceTopKRouter.Config):
+    pass
+
+  def __getattr__(self, name: str):
+    return _counter_or_throwaway(name, super().__getattr__(name))
+
+
 # Router config type -> its counter-discarding replacement. Exact types only: a
 # subclass may read the counter or change how it is written.
 _DISCARDING_ROUTER_CONFIGS = {
     TokenChoiceTopKRouter.Config: TpuDiscardedTokenCounterRouter.Config,
+    TpuTokenChoiceTopKRouter.Config: TpuDiscardedTokenCounterTpuRouter.Config,
     DeepSeekV3Router.Config: TpuDiscardedTokenCounterDeepSeekV3Router.Config,
 }
 
@@ -116,5 +135,6 @@ __all__ = [
     "TpuDiscardedTokenCounterDeepSeekV3Router",
     "TpuDiscardedTokenCounterMoE",
     "TpuDiscardedTokenCounterRouter",
+    "TpuDiscardedTokenCounterTpuRouter",
     "tpu_discarded_token_counter",
 ]

@@ -5,10 +5,12 @@ from absl.testing import parameterized
 import torch
 from torch import nn
 
+from torchtitan.experiments.tpu.components.router import TpuTokenChoiceTopKRouter
 from torchtitan.experiments.tpu.overrides.discarded_token_counter import (
     TpuDiscardedTokenCounterDeepSeekV3Router,
     TpuDiscardedTokenCounterMoE,
     TpuDiscardedTokenCounterRouter,
+    TpuDiscardedTokenCounterTpuRouter,
     tpu_discarded_token_counter,
 )
 from torchtitan.models.common.activation import Softmax
@@ -103,6 +105,9 @@ class TpuDiscardedTokenCounterMoETest(parameterized.TestCase):
       (TokenChoiceTopKRouter, TpuDiscardedTokenCounterRouter),
       # DeepSeek-V3's router subclass, which the 671B scan recipes use.
       (DeepSeekV3Router, TpuDiscardedTokenCounterDeepSeekV3Router),
+      # The TPU router of `TpuRouterConverter`, which the Qwen3.5 and Qwen3.8
+      # MoE recipes use.
+      (TpuTokenChoiceTopKRouter, TpuDiscardedTokenCounterTpuRouter),
   )
   def test_router_counter_is_discarded_for_each_router(
       self, router_cls, discarding_cls
@@ -128,6 +133,19 @@ class TpuDiscardedTokenCounterMoETest(parameterized.TestCase):
     self.assertEqual(
         base.router.tokens_per_expert_E.sum().item(), _TOKENS * _TOP_K
     )
+
+  def test_tpu_router_keeps_its_gather_option(self):
+    """The discarding TPU router is still a TPU router with `vpu_gather_bwd`."""
+    moe_config = _moe_config(
+        load_balance_coeff=None, router_cls=TpuTokenChoiceTopKRouter
+    )
+    moe_config.router.vpu_gather_bwd = True
+    config = tpu_discarded_token_counter(moe_config)
+    self.assertIsInstance(config.router, TpuTokenChoiceTopKRouter.Config)
+    self.assertTrue(config.router.vpu_gather_bwd)
+    router = config.build().router
+    self.assertIsInstance(router, TpuTokenChoiceTopKRouter)
+    self.assertTrue(router.vpu_gather_bwd)
 
   def test_bias_scheme_keeps_the_router(self):
     """With a coefficient the expert-bias hook reads the counter."""

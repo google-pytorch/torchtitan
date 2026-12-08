@@ -19,14 +19,21 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 import torch.nn.functional as F
+from torchtitan.config import apply_overrides
 from torchtitan.config.manager import ConfigManager
+from torchtitan.config.override import OverrideConfig
 from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel
 from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExperts,
     TpuGroupedExpertsConverter,
 )
+from torchtitan.experiments.tpu.components.router import TpuTokenChoiceTopKRouter
 from torchtitan.experiments.tpu.components.token_dispatcher import TpuAllToAllTokenDispatcher
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
+from torchtitan.experiments.tpu.overrides.discarded_token_counter import (
+    TpuDiscardedTokenCounterMoE,
+    TpuDiscardedTokenCounterTpuRouter,
+)
 from torchtitan.experiments.tpu.qwen3_5 import use_tpu_modules
 import torchtitan.experiments.tpu.qwen3_8 as qwen3_8_tpu
 from torchtitan.experiments.tpu.qwen3_8 import config_registry
@@ -584,6 +591,26 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertNotEmpty(expert_configs)
     for _, experts, _, _ in expert_configs:
       self.assertEqual(experts.pallas_grouped_mm_tgmm_tiling, (512, 2048, 2048))
+
+  def test_2_4t_a95b_scan_tpu7x_discards_the_router_token_counter(self):
+    """Under scan no router of the recipe may write `tokens_per_expert_E`.
+
+    The recipe's routers are the TPU router (`TpuRouterConverter`), converted
+    when the recipe is built, before the trainer applies the overrides.
+    """
+    cfg = config_registry.qwen38_2_4t_a95b_scan_tpu7x()
+    override = config_registry._DISCARDED_TOKEN_COUNTER_OVERRIDE  # pylint: disable=protected-access
+    self.assertIn(override, cfg.override.imports)
+    model_config = cfg.model_spec.model
+    for _, moe, _, _ in model_config.traverse(MoE.Config):
+      self.assertIs(type(moe.router), TpuTokenChoiceTopKRouter.Config)
+    # Only this override: the others of the recipe need the TPU kernels.
+    apply_overrides(OverrideConfig(imports=[override]), model_config)
+    moes = list(model_config.traverse(MoE.Config))
+    self.assertNotEmpty(moes)
+    for _, moe, _, _ in moes:
+      self.assertIs(type(moe), TpuDiscardedTokenCounterMoE.Config)
+      self.assertIs(type(moe.router), TpuDiscardedTokenCounterTpuRouter.Config)
 
 
 if __name__ == "__main__":

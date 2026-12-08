@@ -204,9 +204,14 @@ class GraphTrainer(Trainer):
                 "compile.max_traced_shapes > 1 does not support "
                 "compile.precompile_artifact_dir"
             )
+        # Active trace: the traced step and runner used by the current call. On a
+        # cache miss they are reset to None so the trace path builds new ones.
         self._traced_step: TracedResult | None = None
         self._graph_runner: GraphRunner | None = None
-        self._traced_steps: dict[Any, tuple[TracedResult, GraphRunner | None]] = {}
+        # Trace cache: _trace_cache_key(...) -> (traced step, graph runner), at
+        # most compile.max_traced_shapes entries. _select_active_trace copies an
+        # entry into the active trace; _cache_active_trace saves it back.
+        self._trace_cache: dict[Any, tuple[TracedResult, GraphRunner | None]] = {}
         self._trainable_params: tuple[torch.Tensor, ...] | None = None
         self._graph_gradient_state: GraphGradientState | None = None
         # The loss function's metrics from the latest forward_backward_step
@@ -324,9 +329,14 @@ class GraphTrainer(Trainer):
         sigs = tuple(_leaf_cache_signature(x) for x in flat)
         return (spec, sigs)
 
-    def _activate_traced_step(self, cache_key: Any) -> bool:
-        """Select cached ``(_traced_step, _graph_runner)`` for ``cache_key``; return True if tracing is needed."""
-        cache = getattr(self, "_traced_steps", None)
+    def _select_active_trace(self, cache_key: Any) -> bool:
+        """Make the cached trace for ``cache_key`` the active trace.
+
+        Returns False on a hit (the active trace is ready to run). On a miss,
+        resets the active trace to None and returns True so the caller traces
+        and compiles; the existing cache entries are kept.
+        """
+        cache = getattr(self, "_trace_cache", None)
         if cache is None:
             # Bare object.__new__ test stubs bypass __init__ and pre-populate _traced_step.
             return getattr(self, "_traced_step", None) is None
@@ -351,8 +361,9 @@ class GraphTrainer(Trainer):
         self._graph_runner = None
         return True
 
-    def _store_traced_step(self, cache_key: Any) -> None:
-        cache = getattr(self, "_traced_steps", None)
+    def _cache_active_trace(self, cache_key: Any) -> None:
+        """Save the active trace under ``cache_key`` once it has been traced."""
+        cache = getattr(self, "_trace_cache", None)
         if cache is not None and self._traced_step is not None:
             cache[cache_key] = (self._traced_step, self._graph_runner)
 
@@ -372,7 +383,7 @@ class GraphTrainer(Trainer):
         cache_key = self._trace_cache_key(
             inputs, labels, global_valid_tokens, extra_kwargs
         )
-        if self._activate_traced_step(cache_key):
+        if self._select_active_trace(cache_key):
             if self.config.compile.precompile_artifact_dir:
                 self._load_precompiled_fx_trace(
                     model,
@@ -425,7 +436,7 @@ class GraphTrainer(Trainer):
                 compile_config=self.config.compile,
                 respect_disable_passes=self.config.compile.enable_passes,
             )
-            self._store_traced_step(cache_key)
+            self._cache_active_trace(cache_key)
         assert self._traced_step is not None
         if self._graph_runner is None:
             runtime_meshes = ()
@@ -443,7 +454,7 @@ class GraphTrainer(Trainer):
                 ),
                 runtime_meshes=runtime_meshes,
             )
-            self._store_traced_step(cache_key)
+            self._cache_active_trace(cache_key)
         with self.train_context():
             outputs = self._graph_runner(
                 inputs,
@@ -564,8 +575,8 @@ class GraphTrainer(Trainer):
         super().close()
 
         self._graph_runner = None
-        if hasattr(self, "_traced_steps"):
-            self._traced_steps.clear()
+        if hasattr(self, "_trace_cache"):
+            self._trace_cache.clear()
         self._trainable_params = None
 
         # See Note [explicit cudagraph teardown] in cudagraph.py

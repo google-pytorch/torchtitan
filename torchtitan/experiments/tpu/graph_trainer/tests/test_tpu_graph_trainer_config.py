@@ -2553,7 +2553,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
       trainer = object.__new__(TpuGraphTrainer)
       trainer._traced_step = None
       trainer._graph_runner = None
-      trainer._traced_steps = {}
+      trainer._trace_cache = {}
       trainer._collect_moe_routing_metrics = False
       trainer._ep_drop_stats_enabled = False
       trainer.train_context = contextlib.nullcontext
@@ -2581,10 +2581,10 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     vt = torch.tensor(4.0)
     loss4 = t1._make_fx_forward_backward_step(model, x4, y4, vt, params, {})
     self.assertEqual(loss4.ndim, 0)
-    self.assertLen(t1._traced_steps, 1)
+    self.assertLen(t1._trace_cache, 1)
     # Different token value with the same shape hits the single cached trace.
     t1._make_fx_forward_backward_step(model, x4, y4, torch.tensor(8.0), params, {})
-    self.assertLen(t1._traced_steps, 1)
+    self.assertLen(t1._trace_cache, 1)
     # A second shape fails when max_traced_shapes=1.
     x6 = torch.randn(6, 4)
     y6 = torch.zeros(6, 3)
@@ -2605,7 +2605,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
       t2._make_fx_forward_backward_step(model, x4, y4, torch.tensor(2.0), params, {})
       t2._make_fx_forward_backward_step(model, x6, y6, torch.tensor(3.0), params, {})
     self.assertEqual(trace_spy.call_count, 2)
-    self.assertLen(t2._traced_steps, 2)
+    self.assertLen(t2._trace_cache, 2)
 
 
 if __name__ == "__main__":

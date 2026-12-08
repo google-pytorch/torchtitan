@@ -2419,6 +2419,51 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
     self.assertEqual(global_L2.dtype, torch.int64)
     self.assertEqual(global_L2.tolist(), [[1, 8], [0, 8]])
 
+  def test_drop_stats_sum_overflow_routes_in_the_same_reduction(self):
+    trainer = SimpleNamespace(
+        _ep_drop_stats_enabled=True,
+        _ep_drop_stats_L2=torch.tensor([[0, 8], [0, 8]], dtype=torch.int32),
+        _ep_overflow_L=torch.tensor([3, 5], dtype=torch.int32),
+        parallel_dims=SimpleNamespace(
+            ep_enabled=True,
+            get_optional_mesh=lambda name: None,
+        ),
+        step=1,
+    )
+    with (
+        mock.patch.object(
+            tpu_graph_trainer_module.dist_utils,
+            "dist_sum_tensor",
+            side_effect=lambda x, mesh=None, extra_pg=None: x,
+        ) as sum_mock,
+        mock.patch.object(tpu_graph_trainer_module, "logger") as log_mock,
+    ):
+      global_L2 = TpuGraphTrainer._maybe_log_ep_drop_stats(
+          typing.cast(typing.Any, trainer)
+      )
+    sum_mock.assert_called_once()
+    self.assertEqual(sum_mock.call_args[0][0].tolist(), [[0, 8, 3], [0, 8, 5]])
+    self.assertEqual(global_L2.tolist(), [[0, 8], [0, 8]])
+    lines = [c.args[0] for c in log_mock.info.call_args_list]
+    self.assertTrue(any("overflow_routes=8/16" in l for l in lines), lines)
+
+  def test_pop_ep_drop_stat_outputs_keeps_overflow(self):
+    trainer = SimpleNamespace(
+        _ep_drop_stats_enabled=True, _ep_drop_stats_L2=None, _ep_overflow_L=None
+    )
+    stats = torch.zeros(2, 2, dtype=torch.int32)
+    overflow = torch.tensor([1, 2], dtype=torch.int32)
+    out = TpuGraphTrainer._pop_ep_drop_stat_outputs(
+        typing.cast(typing.Any, trainer), ("outs", stats, [overflow])
+    )
+    self.assertEqual(out, "outs")
+    self.assertIs(trainer._ep_drop_stats_L2, stats)
+    self.assertIs(trainer._ep_overflow_L, overflow)
+    TpuGraphTrainer._pop_ep_drop_stat_outputs(
+        typing.cast(typing.Any, trainer), ("outs", stats, [])
+    )
+    self.assertIsNone(trainer._ep_overflow_L)
+
 
 class ForeachGradAccumulationTest(absltest.TestCase):
   """``_accumulate_param_grads_foreach_`` vs ``accumulate_param_grads_``."""

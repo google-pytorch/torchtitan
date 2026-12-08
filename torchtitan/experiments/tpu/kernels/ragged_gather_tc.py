@@ -1176,15 +1176,8 @@ def _roe_window_routing_metadata(
     num_out_tokens: int,
     cap: int,
     reduce_block_size: int,
-) -> tuple[
-    jax.Array,
-    jax.Array,
-    jax.Array,
-    jax.Array,
-    jax.Array,
-    jax.Array,
-    jax.Array,
-]:
+    with_overflow: bool = False,
+) -> tuple[jax.Array, ...]:
   """Ring-of-Experts routing keeping only this shard's ``[cap]`` window.
 
   Every table after the expert sort covers only this rank's window
@@ -1193,6 +1186,20 @@ def _roe_window_routing_metadata(
   ``start`` is 0, so the reduce metadata sorts and scans ``cap`` instead of
   ``M = G * top_k`` slots. The gather and reduce outputs are bitwise identical
   to the full-``M`` version.
+
+  With ``with_overflow=True`` (``ep_overflow_mode="chunked"``) three more
+  outputs, from the same expert sort, describe the routes past ``cap`` for
+  the overflow tail (``components/ep_overflow.py``):
+
+  - ``slot_order_M`` (int32 ``[M]``): the full expert-sorted slot order.
+  - ``unclamped_group_sizes_e`` (int32 ``[e]``): this rank's per-local-expert
+    route counts before the ``cap`` clamp.
+  - ``overflow_start_count_2`` (int32 ``[2]``): ``[start, unclamped_count]``,
+    the absolute offset of this rank's first sorted slot in ``slot_order_M``
+    and its number of local routes. Tail window ``j >= 1`` covers
+    ``slot_order_M[start + j * cap : start + (j + 1) * cap]``.
+
+  The first seven outputs are identical in both modes.
   """
   sorted_experts_M, slot_order_M = _sort_slots_by_expert(
       ids_flat_M, num_experts
@@ -1213,9 +1220,10 @@ def _roe_window_routing_metadata(
 
   # Rows past `count` hold other shards' slots or padding; every consumer
   # masks them with `count`.
+  slot_order_i32_M = slot_order_M.astype(jnp.int32)
   if ids_flat_M.shape[0] > 0:
     window_slot_order_cap = jax.lax.dynamic_slice_in_dim(
-        jnp.pad(slot_order_M.astype(jnp.int32), (0, cap)), start, cap, axis=0
+        jnp.pad(slot_order_i32_M, (0, cap)), start, cap, axis=0
     )
   else:
     window_slot_order_cap = jnp.zeros((cap,), dtype=jnp.int32)
@@ -1231,7 +1239,7 @@ def _roe_window_routing_metadata(
   )
   # Tables are sliced to this shard's [cap] window, so window start is always 0.
   start_count_2 = jnp.stack([jnp.int32(0), count]).astype(jnp.int32)
-  return (
+  outputs = (
       local_group_sizes_e,
       token_ids_sorted_cap,
       window_slot_order_cap,
@@ -1239,6 +1247,16 @@ def _roe_window_routing_metadata(
       meta.src_rows,
       meta.tokens,
       meta.blocks,
+  )
+  if not with_overflow:
+    return outputs
+  unclamped_group_sizes_e = jnp.diff(local_offsets_ep1).astype(jnp.int32)
+  unclamped_count = local_offsets_ep1[local_num_experts] - start
+  overflow_start_count_2 = jnp.stack([start, unclamped_count]).astype(jnp.int32)
+  return outputs + (
+      slot_order_i32_M,
+      unclamped_group_sizes_e,
+      overflow_start_count_2,
   )
 
 
@@ -1272,6 +1290,41 @@ def _roe_routing_metadata_tpu(
       num_out_tokens=num_out_tokens,
       cap=cap,
       reduce_block_size=reduce_block_size,
+  )
+
+
+@pallas.jax_op("tt_moe::roe_routing_metadata_with_overflow")
+def _roe_routing_metadata_with_overflow_tpu(
+    ids_flat_M: jax.Array,
+    ep_rank_1: jax.Array,
+    num_experts: int,
+    ep_size: int,
+    top_k: int,
+    num_out_tokens: int,
+    cap: int,
+    reduce_block_size: int,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  return _roe_window_routing_metadata(
+      ids_flat_M,
+      ep_rank_1,
+      num_experts=num_experts,
+      ep_size=ep_size,
+      top_k=top_k,
+      num_out_tokens=num_out_tokens,
+      cap=cap,
+      reduce_block_size=reduce_block_size,
+      with_overflow=True,
   )
 
 
@@ -1657,6 +1710,53 @@ def roe_compute_routing(
   if ep_rank_1.dtype != torch.int32:
     ep_rank_1 = ep_rank_1.to(torch.int32)
   return _roe_routing_metadata_tpu(
+      ids_flat_M.contiguous(),
+      ep_rank_1.contiguous(),
+      num_experts,
+      ep_size,
+      top_k,
+      num_out_tokens,
+      cap,
+      reduce_block_size,
+  )
+
+
+def roe_compute_routing_with_overflow(
+    ids_flat_M: torch.Tensor,
+    ep_rank_1: torch.Tensor,
+    *,
+    num_experts: int,
+    ep_size: int,
+    top_k: int,
+    num_out_tokens: int,
+    cap: int,
+    reduce_block_size: int,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+  """``roe_compute_routing`` plus the overflow tail's tables, on TPU.
+
+  The first seven outputs equal ``roe_compute_routing``'s (window-relative
+  chunk 0). The last three are ``slot_order_M`` (int32 ``[M]``),
+  ``unclamped_group_sizes_e`` (int32 ``[e]``), and
+  ``overflow_start_count_2`` (int32 ``[2]``: the absolute window start in
+  ``slot_order_M`` and the unclamped local route count); see
+  ``_roe_window_routing_metadata``. One expert sort serves both.
+  """
+  if ids_flat_M.dtype != torch.int32:
+    ids_flat_M = ids_flat_M.to(torch.int32)
+  if ep_rank_1.dtype != torch.int32:
+    ep_rank_1 = ep_rank_1.to(torch.int32)
+  return _roe_routing_metadata_with_overflow_tpu(
       ids_flat_M.contiguous(),
       ep_rank_1.contiguous(),
       num_experts,

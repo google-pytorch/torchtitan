@@ -33,6 +33,7 @@ def use_expert_parallel(
     ep_transport: str | None = None,
     scale_before_down_proj: bool | None = None,
     ep_capacity_factor: float | None = None,
+    ep_overflow_mode: str | None = None,
     num_token_chunks: int | None = None,
     max_inflight_chunks: int | None = None,
     accumulate_chunk_weight_grads_fp32: bool | None = None,
@@ -75,6 +76,10 @@ def use_expert_parallel(
       rounded up to a multiple of 1024 (the all-gather and reduce-scatter
       stay full size). ``None`` preserves any factor set on the dispatcher
       (default ``None``, dropless worst-case buffer).
+    ep_overflow_mode: Optional ``"drop"`` or ``"chunked"``: what happens
+      to routes past ``ep_capacity_factor``'s capacity. ``"chunked"`` runs
+      them in extra capacity-sized windows (Ring-of-Experts only), so no
+      route is dropped. ``None`` keeps the dispatcher's mode (``"drop"``).
     num_token_chunks: Optional override for the number of sequence chunks per
       MoE layer on ``TpuRoutedExperts``.
     max_inflight_chunks: Optional override for the maximum simultaneously live
@@ -160,6 +165,8 @@ def use_expert_parallel(
         derive_kwargs = {"ep_transport": chosen_transport}
         if ep_capacity_factor is not None:
           derive_kwargs["ep_capacity_factor"] = ep_capacity_factor
+        if ep_overflow_mode is not None:
+          derive_kwargs["ep_overflow_mode"] = ep_overflow_mode
         if roe_3d_tokens is not None:
           derive_kwargs["roe_3d_tokens"] = roe_3d_tokens
         if roe_reduce_block_size is not None:
@@ -196,6 +203,7 @@ def use_expert_parallel_from_config(model_config, config) -> None:
           tpu_cfg, "ep_scale_before_down_proj", None
       ),
       ep_capacity_factor=getattr(tpu_cfg, "ep_capacity_factor", None),
+      ep_overflow_mode=getattr(tpu_cfg, "ep_overflow_mode", None),
       num_token_chunks=getattr(tpu_cfg, "ep_token_chunks", None),
       max_inflight_chunks=getattr(tpu_cfg, "ep_max_inflight_chunks", None),
       accumulate_chunk_weight_grads_fp32=getattr(

@@ -221,6 +221,8 @@ class TpuGraphTrainer(GraphTrainer):
         # Capacity-bounded EP: compiled steps return each MoE layer's dropped
         # and total routes as one extra output, kept here for logging.
         self._ep_drop_stats_L2: torch.Tensor | None = None
+        # `ep_overflow_mode="chunked"` layers: routes their overflow tail ran.
+        self._ep_overflow_L: torch.Tensor | None = None
         self._ep_drop_stats_enabled = self._configure_ep_drop_stats(config)
 
         self._wrap_goodput_badput()
@@ -307,13 +309,14 @@ class TpuGraphTrainer(GraphTrainer):
         return configure_ep_drop_stats(self.model_parts, enabled=True)
 
     def _pop_ep_drop_stat_outputs(self, outputs: Any) -> Any:
-        """Unwraps ``_with_ep_drop_stat_outputs``'s ``(outputs, stats)`` pair.
+        """Unwraps ``_with_ep_drop_stat_outputs``'s ``(outputs, stats, overflow)``.
 
         Keeps the stats for logging and returns the step's own outputs.
         """
         if not self._ep_drop_stats_enabled:
             return outputs
-        outputs, self._ep_drop_stats_L2 = outputs
+        outputs, self._ep_drop_stats_L2, overflow = outputs
+        self._ep_overflow_L = overflow[0] if overflow else None
         return outputs
 
     def _maybe_log_ep_drop_stats(self) -> torch.Tensor | None:
@@ -329,14 +332,21 @@ class TpuGraphTrainer(GraphTrainer):
         if not self._ep_drop_stats_enabled:
             return None
         local_L2 = self._ep_drop_stats_L2
+        overflow_L = getattr(self, "_ep_overflow_L", None)
         if local_L2 is None:
             # Untraced step (compile.mode is not aot_fx_trace): the forward
             # left the counts on the MoE layers.
             from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
                 collect_ep_drop_stat_tensors,
+                collect_ep_overflow_stat_tensors,
             )
 
             (local_L2,) = collect_ep_drop_stat_tensors(self.model_parts)
+            overflow = collect_ep_overflow_stat_tensors(self.model_parts)
+            overflow_L = overflow[0] if overflow else None
+        if overflow_L is not None and overflow_L.shape[0] != local_L2.shape[0]:
+            # Only some layers are chunked: no per-layer column to attach.
+            overflow_L = None
         with torch.no_grad():
             # A rank counts dropped routes for the rows it receives and total
             # routes for the tokens it sends, so the sum must span every rank
@@ -354,11 +364,20 @@ class TpuGraphTrainer(GraphTrainer):
                 if self.parallel_dims.ep_enabled
                 else None
             )
-            global_L2 = dist_utils.dist_sum_tensor(
-                local_L2.detach().to(torch.int64),
+            local_counts = local_L2.detach().to(torch.int64)
+            if overflow_L is not None:
+                # Sum the overflow routes in the same all-reduce, as a third
+                # column, and split them off afterwards.
+                local_counts = torch.cat(
+                    [local_counts, overflow_L.detach().to(torch.int64)[:, None]],
+                    dim=1,
+                )
+            global_counts = dist_utils.dist_sum_tensor(
+                local_counts,
                 loss_mesh,
                 extra_pg=tp_mesh.get_group() if tp_mesh is not None else None,
             ).cpu()
+            global_L2 = global_counts[:, :2]
         dropped_L = global_L2[:, 0].to(torch.float64)
         routes_L = global_L2[:, 1].to(torch.float64)
         total_dropped = int(global_L2[:, 0].sum().item())
@@ -380,6 +399,17 @@ class TpuGraphTrainer(GraphTrainer):
             f"layers_with_drops={int((dropped_L > 0).sum().item())}"
             f"/{global_L2.shape[0]}"
         )
+        if overflow_L is not None:
+            # Chunked overflow drops nothing; this is the tail's depth.
+            overflow_routes_L = global_counts[:, 2].to(torch.float64)
+            overflow_rates = overflow_routes_L / routes_L.clamp_min(1.0) * 100.0
+            logger.info(
+                f"[ep_capacity] step={self.step} "
+                f"overflow_routes={int(global_counts[:, 2].sum().item())}"
+                f"/{total_routes} "
+                f"max_layer_overflow={float(overflow_rates.max().item()):.4f}% "
+                f"(moe_layer={int(overflow_rates.argmax().item())})"
+            )
         return global_L2
 
     def _register_optimizer_buffers(self) -> None:
@@ -811,18 +841,22 @@ def _with_ep_drop_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
     """Returns ``step_fn`` with the MoE layers' EP drop stats as an extra output.
 
     The step's own outputs (a ``FwdBwdOutputs`` / ``FwdBwdAdamWOutputs``) stay
-    nested as the first element of a ``(outputs, stats)`` pair, so the traced
-    output spec rebuilds them with their field names, and
-    ``TpuGraphTrainer._pop_ep_drop_stat_outputs`` unwraps the pair.
+    nested as the first element of an ``(outputs, stats, overflow)`` triple
+    (``overflow`` is ``[overflow_L]`` for chunked overflow, else ``[]``), so
+    the traced output spec rebuilds them with their field names, and
+    ``TpuGraphTrainer._pop_ep_drop_stat_outputs`` unwraps the triple.
     """
     from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
         collect_ep_drop_stat_tensors,
+        collect_ep_overflow_stat_tensors,
     )
 
     def step_with_ep_drop_stats(inputs, labels, global_valid_tokens, extra_kwargs):
         outputs = step_fn(inputs, labels, global_valid_tokens, extra_kwargs)
         (stats_L2,) = collect_ep_drop_stat_tensors([model])
-        return outputs, stats_L2
+        # `[overflow_L]` with `ep_overflow_mode="chunked"`, else `[]`.
+        overflow = collect_ep_overflow_stat_tensors([model])
+        return outputs, stats_L2, overflow
 
     return step_with_ep_drop_stats
 

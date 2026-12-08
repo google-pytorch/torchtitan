@@ -32,6 +32,7 @@ from torchtitan.distributed import ParallelDims
 from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
     check_layers_are_stackable,
+    find_layer_period,
     LayerStack,
     LayerStackHolder,
     shard_expert_stacks,
@@ -121,6 +122,21 @@ def _moe_config(num_experts: int):
             dim=128, max_context_length=SEQ_LEN, theta=1000000.0
         ),
     )
+    return config
+
+
+def _hybrid_config():
+    """The debug model with every third layer's MLP half as wide: period 3.
+
+    Six layers, so two periods; stands in for hybrid models such as Qwen3.5,
+    whose GatedDeltaNet and attention layers have different weights.
+    """
+    config = _config()
+    config.layers = [copy.deepcopy(layer) for layer in config.layers]
+    for i in (2, 5):
+        ff = config.layers[i].feed_forward
+        hidden = ff.w1.out_features // 2
+        ff.w1.out_features = ff.w3.out_features = ff.w2.in_features = hidden
     return config
 
 
@@ -313,6 +329,32 @@ class TestLayerStack(unittest.TestCase):
 
         # Bit-exact on x86, but on arm traced scan and eager loop pick
         # different kernels and drift in the lowest bits (~1e-6).
+        torch.testing.assert_close(
+            scanned(tokens), plain(tokens), rtol=1e-5, atol=1e-6
+        )
+
+    def test_hybrid_layers_stack_by_period(self):
+        """Layers that repeat with a period stack per position of the period.
+
+        The checkpoint keeps the unrolled keys and values, and the loop and
+        the scan over periods compute what the unrolled model does.
+        """
+        plain = _build(stacked=False, config=_hybrid_config())
+        stacked = _build(stacked=True, config=_hybrid_config())
+        scanned = _build(stacked=True, scan=True, config=_hybrid_config())
+        self.assertEqual(stacked.layers.stacks[0].period, 3)
+        self.assertEqual(stacked.layers.stacks[0].n_rows, 2)
+
+        want = plain.state_dict()
+        got = stacked.state_dict()
+        self.assertEqual(set(got), set(want))
+        for key, value in want.items():
+            torch.testing.assert_close(
+                got[key].to_local(), value.to_local(), rtol=0, atol=0, msg=key
+            )
+
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+        torch.testing.assert_close(stacked(tokens), plain(tokens), rtol=0, atol=0)
         torch.testing.assert_close(
             scanned(tokens), plain(tokens), rtol=1e-5, atol=1e-6
         )
@@ -655,6 +697,32 @@ class TestStackable(unittest.TestCase):
     layer 0's stack, or it runs with layer 0's buffers. So each case checks the
     message names the layer and the thing that differs.
     """
+
+    def test_find_layer_period(self):
+        a, b, c = _toy_layer(), _toy_layer(extra=2), _toy_layer(out=3)
+        same = [_toy_layer() for _ in range(4)]
+        self.assertEqual(find_layer_period(_toy_layers(*same)), 1)
+        pattern = [_toy_layer(), _toy_layer(), _toy_layer(extra=2)] * 2
+        self.assertEqual(find_layer_period(_toy_layers(*pattern)), 3)
+        # No repeat: every layer is its own position.
+        self.assertEqual(find_layer_period(_toy_layers(a, b, a, c)), 4)
+
+    def test_period_stackable_checks_each_position(self):
+        pattern = [_toy_layer(), _toy_layer(extra=2)] * 2
+        check_layers_are_stackable(_toy_layers(*pattern), period=2)
+        with self.assertRaisesRegex(ValueError, "layer 1 does not match layer 0"):
+            check_layers_are_stackable(_toy_layers(*pattern))
+
+    def test_non_repeating_segment_is_refused_pointing_to_segments(self):
+        layers = _toy_layers(
+            _toy_layer(), _toy_layer(), _toy_layer(), _toy_layer(extra=2)
+        )
+        stack = LayerStack(layers, LayerStackHolder())
+        with self.assertRaisesRegex(
+            ValueError,
+            r"layer 3 does not match layer 0.*scan_segment_lengths",
+        ):
+            stack.unregister_and_allocate()
 
     def test_identical_layers_are_stackable(self):
         check_layers_are_stackable(_toy_layers(*[_toy_layer() for _ in range(3)]))

@@ -1944,7 +1944,11 @@ class TpuRoutedExperts(RoutedExperts):
   def _update_ep_drop_stats(
       self, dropped_count: torch.Tensor, num_tokens: int
   ) -> None:
-    """Records this forward's ``[dropped, total]`` local routes as int32 ``[2]``."""
+    """Records this forward's ``[dropped, total]`` local routes as int32 ``[2]``.
+
+    ``total`` is ``num_tokens * top_k`` and includes ``padding_mask_T``
+    padding routes, which are never dropped.
+    """
     with torch.no_grad():
       dropped = dropped_count.to(torch.int32).reshape(())
       total = torch.full_like(dropped, num_tokens * self.token_dispatcher.top_k)

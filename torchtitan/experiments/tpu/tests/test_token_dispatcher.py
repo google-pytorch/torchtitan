@@ -637,14 +637,13 @@ def test_accepts_padding_sentinel_unmocked_constraints():
         autospec=True,
         side_effect=_tpu_reason,
     ):
-        assert not auto_dispatcher.accepts_padding_sentinel(torch.zeros(2, 4, 64))
-        assert auto_dispatcher.resolve_ep_transport(torch.zeros(2, 4, 64)) == (
+        unaligned, aligned = torch.zeros(2, 4, 64), torch.zeros(2, 4, 128)
+        assert not auto_dispatcher.accepts_padding_sentinel(unaligned)
+        assert auto_dispatcher.resolve_ep_transport(unaligned) == (
             "ragged_all_to_all"
         )
-        assert auto_dispatcher.accepts_padding_sentinel(torch.zeros(2, 4, 128))
-        assert auto_dispatcher.resolve_ep_transport(torch.zeros(2, 4, 128)) == (
-            "ring_of_experts"
-        )
+        assert auto_dispatcher.accepts_padding_sentinel(aligned)
+        assert auto_dispatcher.resolve_ep_transport(aligned) == "ring_of_experts"
     # Unpatched on CPU, auto falls back to ragged_all_to_all.
     assert not auto_dispatcher.accepts_padding_sentinel(torch.zeros(2, 4, 128))
 

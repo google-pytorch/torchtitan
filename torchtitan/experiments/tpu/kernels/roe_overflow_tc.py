@@ -176,6 +176,39 @@ def _gather_rows(x_all, tok, valid, cap):
   return jnp.where(valid[:, None], rows, jnp.zeros((), rows.dtype))
 
 
+def _pallas_gather_rows(src, tok_pad, start, num, valid, cap):
+  """``src[tok_pad[start + i]]`` for ``i < num`` as ``[cap, D]`` rows.
+
+  The Pallas ``ragged_gather_tc`` DMA row gather (chunk 0's dispatch gather)
+  copies only the ``num`` valid rows of the window. XLA lowers
+  ``_gather_rows``'s ``jnp.take`` of the whole ``cap``-row window to a
+  SparseCore-offloaded gather that the TensorCore waits on. Same values as
+  ``_gather_rows``: a pure row copy, and rows past ``num`` are zeroed.
+  """
+  # pylint: disable-next=g-import-not-at-top
+  from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+      ragged_gather_tc,
+      safe_gather_block_size,
+  )
+
+  g = src.shape[0]
+  # The kernel gathers `[D // 128, 128]` token slabs (the 3D token view).
+  src3 = src if src.ndim == 3 else src.reshape(g, -1, 128)
+  d = src3.shape[1] * src3.shape[2]
+  block = min(
+      safe_gather_block_size(
+          hidden_dim=d,
+          itemsize=jnp.dtype(src3.dtype).itemsize,
+          requested_block_size=1024,
+          out_2d=True,
+      ),
+      cap,
+  )
+  rows = ragged_gather_tc(src3, tok_pad, start, num, cap, block, out_2d=True)
+  rows = rows.reshape(cap, d)
+  return jnp.where(valid[:, None], rows, jnp.zeros((), rows.dtype))
+
+
 def _run_windows(body, init, count, *, cap, fori, max_windows):
   """Folds ``body(start, carry)`` over windows ``start = cap, 2 cap, ...``.
 
@@ -228,8 +261,13 @@ def overflow_fwd_impl(
     fori: bool = False,
     max_windows: int = 0,
     tiles: tuple[int, int, int] = (0, 0, 0),
+    pallas_gather: bool = False,
 ):
   """``partial`` plus the expert outputs of sorted slots ``[cap, count)``.
+
+  ``pallas_gather`` gathers each window's token rows with the Pallas
+  ``ragged_gather_tc`` kernel (TPU only; see ``_pallas_gather_rows``)
+  instead of an XLA gather. It changes no values.
 
   ``interpret``, ``fori``, ``max_windows`` and ``tiles`` are test-only (the
   jax_op passes none of them).
@@ -237,6 +275,7 @@ def overflow_fwd_impl(
   opts = _opts(activation, use_pallas, interpret, tiles)
   num_rows = partial.shape[0]
   slot_pad = jnp.pad(slot_order_M.astype(jnp.int32), (0, cap))
+  tok_pad = slot_pad // top_k  # Token of every sorted slot (Pallas gather).
   count = count.reshape(()).astype(jnp.int32)
   start_offset = jnp.asarray(start_offset, dtype=jnp.int32).reshape(())
   scores_f32 = scores_flat_M.astype(_F32)
@@ -251,7 +290,13 @@ def overflow_fwd_impl(
         cap=cap,
         top_k=top_k,
     )
-    rows = _gather_rows(x_all, tok, valid, cap)
+    if pallas_gather:
+      num = jnp.clip(count - start, 0, cap).astype(jnp.int32)
+      rows = _pallas_gather_rows(
+          x_all, tok_pad, start_offset + start, num, valid, cap
+      )
+    else:
+      rows = _gather_rows(x_all, tok, valid, cap)
     w_rows = jnp.where(valid, scores_f32[jnp.where(valid, slots, 0)], 0.0)
     y = _window_core(rows, w_rows, w1, w3, w2, gs, valid, opts)
     y = jnp.where(valid[:, None], y, 0.0).astype(acc.dtype)
@@ -284,12 +329,14 @@ def overflow_bwd_impl(
     max_windows: int = 0,
     tiles: tuple[int, int, int] = (0, 0, 0),
     fp32_weight_grads: bool = False,
+    pallas_gather: bool = False,
 ):
   """``(d x_all, d scores_flat_M, d w1, d w3, d w2)`` of the overflow tail.
 
   With ``fp32_weight_grads`` the weight gradients are returned in FP32 (the
   window sum, not rounded), for a caller that adds them straight into an FP32
-  accumulator; otherwise in the weights' dtype.
+  accumulator; otherwise in the weights' dtype. ``pallas_gather`` gathers the
+  window's token and output-gradient rows as in ``overflow_fwd_impl``.
 
   ``interpret``, ``fori``, ``max_windows`` and ``tiles`` are test-only (the
   jax_op passes none of them).
@@ -298,6 +345,7 @@ def overflow_bwd_impl(
   num_rows = x_all.shape[0]
   m = scores_flat_M.shape[0]
   slot_pad = jnp.pad(slot_order_M.astype(jnp.int32), (0, cap))
+  tok_pad = slot_pad // top_k  # Token of every sorted slot (Pallas gather).
   count = count.reshape(()).astype(jnp.int32)
   start_offset = jnp.asarray(start_offset, dtype=jnp.int32).reshape(())
   scores_f32 = scores_flat_M.astype(_F32)
@@ -313,10 +361,19 @@ def overflow_bwd_impl(
         cap=cap,
         top_k=top_k,
     )
-    rows = _gather_rows(x_all, tok, valid, cap)
+    if pallas_gather:
+      num = jnp.clip(count - start, 0, cap).astype(jnp.int32)
+      rows = _pallas_gather_rows(
+          x_all, tok_pad, start_offset + start, num, valid, cap
+      )
+      gy = _pallas_gather_rows(
+          grad_out, tok_pad, start_offset + start, num, valid, cap
+      ).astype(_F32)
+    else:
+      rows = _gather_rows(x_all, tok, valid, cap)
+      gy = jnp.take(grad_out, tok, axis=0).reshape(cap, -1).astype(_F32)
+      gy = jnp.where(valid[:, None], gy, 0.0)
     w_rows = jnp.where(valid, scores_f32[jnp.where(valid, slots, 0)], 0.0)
-    gy = jnp.take(grad_out, tok, axis=0).reshape(cap, -1).astype(_F32)
-    gy = jnp.where(valid[:, None], gy, 0.0)
     _, vjp = jax.vjp(
         lambda r, w, a, b, c: _window_core(r, w, a, b, c, gs, valid, opts),
         rows,
@@ -374,6 +431,7 @@ def _roe_overflow_fwd_jax(
     top_k: int,
     gelu_tanh: bool,
     use_pallas: bool,
+    pallas_gather: bool,
 ) -> jax.Array:
   return overflow_fwd_impl(
       partial,
@@ -390,6 +448,7 @@ def _roe_overflow_fwd_jax(
       activation="gelu_tanh" if gelu_tanh else "silu",
       start_offset=start_offset_1,
       use_pallas=use_pallas,
+      pallas_gather=pallas_gather and use_pallas,
   )
 
 
@@ -408,6 +467,7 @@ def _roe_overflow_bwd_jax(
     top_k: int,
     gelu_tanh: bool,
     use_pallas: bool,
+    pallas_gather: bool,
     fp32_weight_grads: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
   return overflow_bwd_impl(
@@ -426,6 +486,7 @@ def _roe_overflow_bwd_jax(
       start_offset=start_offset_1,
       use_pallas=use_pallas,
       fp32_weight_grads=fp32_weight_grads,
+      pallas_gather=pallas_gather and use_pallas,
   )
 
 
@@ -474,6 +535,7 @@ class _RoEOverflowTail(torch.autograd.Function):
       cap,
       top_k,
       activation,
+      pallas_gather=False,
       w1_sink=None,
       w3_sink=None,
       w2_sink=None,
@@ -491,6 +553,7 @@ class _RoEOverflowTail(torch.autograd.Function):
         top_k,
         activation == "gelu_tanh",
         partial.device.type == "tpu",
+        bool(pallas_gather),
     )
     out = _roe_overflow_fwd(
         partial,
@@ -526,8 +589,8 @@ class _RoEOverflowTail(torch.autograd.Function):
         grad_out.contiguous(), *ctx.saved_tensors, *ctx.cfg, ctx.to_sinks
     )
     if ctx.to_sinks:
-      return (grad_out, dx, ds) + (None,) * 10 + (dw1, dw3, dw2)
-    return (grad_out, dx, ds, dw1, dw3, dw2) + (None,) * 10
+      return (grad_out, dx, ds) + (None,) * 11 + (dw1, dw3, dw2)
+    return (grad_out, dx, ds, dw1, dw3, dw2) + (None,) * 11
 
 
 def roe_overflow_tail(
@@ -557,5 +620,6 @@ def roe_overflow_tail(
       routing.cap,
       routing.top_k,
       activation,
+      routing.pallas_gather,
       *sinks,
   )

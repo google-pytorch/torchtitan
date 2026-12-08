@@ -547,6 +547,7 @@ class OverflowTailTest(_HighestJaxMatmulPrecision):
           top_k,
           "silu",
           False,
+          False,
       )
 
   def test_tpu_autograd_tail_sends_fp32_weight_grads_to_sinks(self):
@@ -706,6 +707,81 @@ class OverflowTailTest(_HighestJaxMatmulPrecision):
     bf16_out, bf16_grads = outs[(True, False, (0, 0, 0))]
     for got, want in zip((bf16_out, *bf16_grads), (f32_out, *f32_grads)):
       _assert_close_rel(np, got, want, 2e-2)
+
+  def test_pallas_gather_matches_xla_gather_in_interpret_mode(self):
+    """``pallas_gather=True`` (``ragged_gather_tc`` rows) is bit-identical.
+
+    Runs the Pallas row gathers in Pallas TPU interpret mode on the CPU:
+    several windows (the last one partial), a nonzero ``start_offset``, and
+    the 2D and 3D token views.
+    """
+    try:
+      import jax
+      from jax.experimental import pallas as pl
+      from jax.experimental.pallas import tpu as pltpu
+      import numpy as np
+
+      from torchtitan.experiments.tpu.kernels import ragged_gather_tc as rg
+      from torchtitan.experiments.tpu.kernels import roe_overflow_tc as tc
+    except ImportError as exc:  # pragma: no cover - env without JAX/torch_tpu
+      self.skipTest(f"needs JAX and torch_tpu: {exc}")
+    # Every route local: count = 192 = 56 (chunk 0) + windows of 56, 56, 24.
+    g, top_k, e, dim, hidden, cap = 48, 4, 2, 256, 128, 56
+    gen = torch.Generator().manual_seed(13)
+    ids = torch.randint(0, e, (g * top_k,), generator=gen)
+    slot_order, gs, count = local_routing(ids, torch.tensor([0]), e)
+    assert int(count) == g * top_k
+    x_all = torch.randn(g, dim, generator=gen)
+    scores = torch.rand(g * top_k, generator=gen) + 0.1
+    w = (
+        0.3 * torch.randn(e, dim, hidden, generator=gen),
+        0.3 * torch.randn(e, dim, hidden, generator=gen),
+        0.3 * torch.randn(e, hidden, dim, generator=gen),
+    )
+    partial = torch.randn(g, dim, generator=gen)
+    start_offset = 40
+    slot_order = torch.cat(
+        [torch.zeros(start_offset, dtype=slot_order.dtype), slot_order]
+    )
+    grad_out = torch.randn_like(partial)
+    j = lambda t: jax.numpy.asarray(t.detach().numpy())
+    real_pallas_call = pl.pallas_call
+    gather_calls = []
+
+    def interpret_pallas_call(*a, **kw):
+      gather_calls.append(kw.get("name"))
+      kw.setdefault("interpret", pltpu.InterpretParams())
+      return real_pallas_call(*a, **kw)
+
+    for tokens_3d in (False, True):
+      shape = (x_all.shape[0], -1, 128) if tokens_3d else x_all.shape
+      args = (
+          j(x_all.reshape(shape)),
+          j(scores),
+          *[j(t) for t in w],
+          j(slot_order.to(torch.int32)),
+          j(gs.to(torch.int32)),
+          j(count.reshape(1).to(torch.int32)),
+      )
+      res = []
+      for pallas_gather in (False, True):
+        kw = dict(
+            cap=cap,
+            top_k=top_k,
+            activation="silu",
+            start_offset=start_offset,
+            pallas_gather=pallas_gather,
+        )
+        with mock.patch.object(rg.pl, "pallas_call", interpret_pallas_call):
+          res.append((
+              tc.overflow_fwd_impl(j(partial.reshape(shape)), *args, **kw),
+              *tc.overflow_bwd_impl(j(grad_out.reshape(shape)), *args, **kw),
+          ))
+      for want, got in zip(*res):
+        self.assertEqual(got.dtype, want.dtype)
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    # The Pallas gather ran (forward: x rows; backward: x and grad_out rows).
+    self.assertIn("ragged_gather_tc_2d", gather_calls)
 
   def test_pallas_tail_casts_fp32_weights_to_bf16(self):
     """FP32 expert weights: BF16 gmm operands, FP32 dW, FP32-accumulated dx."""
@@ -918,6 +994,27 @@ class OverflowTailTest(_HighestJaxMatmulPrecision):
     use_expert_parallel(cfg, ep_degree=2, ep_overflow_mode="chunked")
     assert cfg.routed.token_dispatcher.ep_overflow_mode == "chunked"
     assert cfg.routed.token_dispatcher.ep_capacity_factor == 1.5
+    assert cfg.routed.token_dispatcher.ep_overflow_pallas_gather is False
+    use_expert_parallel(cfg, ep_degree=2, ep_overflow_pallas_gather=True)
+    assert cfg.routed.token_dispatcher.ep_overflow_pallas_gather is True
+    assert cfg.routed.token_dispatcher.ep_overflow_mode == "chunked"
+    # The dispatcher hands the knob to the overflow tail's routing.
+    dispatcher = cfg.routed.token_dispatcher.build()
+    tables = (
+        torch.zeros(8, dtype=torch.int32),
+        torch.zeros(4, dtype=torch.int32),
+        torch.zeros((), dtype=torch.int32),
+    )
+    routing = dispatcher._overflow_routing(
+        tables, torch.zeros(4, 16), torch.zeros(4, 2), cap=4
+    )
+    assert routing.pallas_gather is True
+    with self.assertRaisesRegex(ValueError, "ep_overflow_pallas_gather"):
+      TpuAllToAllTokenDispatcher.Config(
+          num_experts=8,
+          top_k=2,
+          ep_overflow_pallas_gather="yes",  # type: ignore[arg-type]
+      ).build()
 
 
 class PallasRoutingOverflowTest(_HighestJaxMatmulPrecision):

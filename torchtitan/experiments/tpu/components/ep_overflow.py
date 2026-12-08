@@ -67,6 +67,10 @@ class EpOverflowRouting:
   cap: int
   top_k: int
   start_offset: torch.Tensor | None = None
+  # TPU op only: gather the tail windows' rows with the Pallas
+  # `ragged_gather_tc` kernel instead of an XLA gather. The reference ignores
+  # it (pure row copy, no value changes).
+  pallas_gather: bool = False
 
 
 def overflow_route_count(routing: EpOverflowRouting) -> torch.Tensor:

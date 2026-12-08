@@ -513,6 +513,13 @@ def deepseek_v3_671b_proxy_scan() -> TpuGraphTrainer.Config:
   return config
 
 
+def deepseek_v3_671b_proxy_scan_4x4x4() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_4x4x4`` with its layers run as two scans."""
+  config = deepseek_v3_671b_proxy_4x4x4()
+  _scan_dense_then_moe_layers(config)
+  return config
+
+
 def deepseek_v3_671b_fsdp_scan_4x4x8() -> TpuGraphTrainer.Config:
   """``deepseek_v3_671b_fsdp_4x4x8`` with its layers run as two scans.
 

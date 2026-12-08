@@ -59,6 +59,13 @@ _DISCARDED_TOKEN_COUNTER_OVERRIDE = (
     "torchtitan.experiments.tpu.overrides.discarded_token_counter"
     ".tpu_discarded_token_counter"
 )
+# DeepSeek-V3's `ComplexRoPE` calls `view_as_complex`, which cannot be traced
+# inside a higher-order op such as `scan`; see `overrides/real_rope.py`. The
+# rewrite is bit-identical.
+_REAL_ROPE_OVERRIDE = (
+    "torchtitan.experiments.tpu.overrides.real_rope"
+    ".tpu_real_arithmetic_complex_rope"
+)
 
 # libtpu flags from the Qwen3-235B offload recipe (qwen3/config_registry.py:
 # _Q235_COMPILED_OFFLOAD_FLAGS). On the full 671B model at 256 chips, the
@@ -492,6 +499,8 @@ def _scan_dense_then_moe_layers(config: TpuGraphTrainer.Config) -> None:
   # closed over.
   # TODO(#22): delete once `TokenChoiceTopKRouter.forward` guards that write.
   config.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)
+  # MLA rotates q/k with `ComplexRoPE` inside the scan body.
+  config.override.imports.append(_REAL_ROPE_OVERRIDE)
   # The routing metrics stash tensors on the module, which a scan body cannot
   # do (https://github.com/google-pytorch/torchtitan/issues/28).
   config.metrics.enable_moe_routing = False

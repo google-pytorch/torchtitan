@@ -813,11 +813,6 @@ class LayerStack:
         rejects that.
         """
         assert self._unregistered, "install() before unregister_and_allocate()"
-        if LAYER_OUTPUT in save_regions and self.period == 1:
-            raise ValueError(
-                f"save region {LAYER_OUTPUT!r} needs layers that repeat with a "
-                "period > 1; a one-layer scan body already saves its input"
-            )
         # `init_states` (torchtitan/protocols/module.py) is torchtitan's weight
         # initializer. The trainer builds the model on meta, calls `to_empty` to
         # give it real but uninitialized storage, then calls `init_states` once.
@@ -1801,6 +1796,11 @@ def _apply_stacked_layers(
         expert_holder = LayerStackHolder()
         stack = LayerStack(layers, holder, expert_holder)
         stack.unregister_and_allocate()
+        if LAYER_OUTPUT in save_regions and stack.period == 1:
+            raise ValueError(
+                f"save region {LAYER_OUTPUT!r} needs layers that repeat with a "
+                "period > 1; a one-layer scan body already saves its input"
+            )
         if expert_holder._parameters:
             setattr(model, EXPERT_STACK_ATTR + suffix, expert_holder)
         else:

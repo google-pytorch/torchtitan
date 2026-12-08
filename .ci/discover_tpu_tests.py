@@ -32,7 +32,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # the file are treated as median-cost rather than free.
 DURATIONS_PATH = Path(__file__).with_name("test_durations.json")
 
-NUM_DISTRIBUTED_TPU_SHARDS = 4
+NUM_DISTRIBUTED_TPU_SHARDS = 5
 NUM_SINGLE_TPU_SHARDS = 2
 NUM_CPU_SHARDS = 2
 NUM_PYTEST_SHARDS = 2

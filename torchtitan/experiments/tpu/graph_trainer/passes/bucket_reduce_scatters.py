@@ -119,7 +119,7 @@ def _bucket(graph: fx.Graph, items: list[tuple[fx.Node, fx.Node]]) -> str:
         # XLA TPU lowers a reduce-scatter whose shard is not whole tiles as
         # all-reduce + dynamic-slice (twice the bytes) and merges those
         # all-reduces across layers.
-        rows = 8 * max(1, 4 // vals[0].element_size())
+        rows = _tile_rows(vals[0].element_size())
         padded = -(-k // (rows * _ROW)) * rows * _ROW
         if padded != k:
             flats.append(
@@ -173,6 +173,11 @@ def _bucket(graph: fx.Graph, items: list[tuple[fx.Node, fx.Node]]) -> str:
     return f"{len(items)} into {list(flat.shape)}, {len(early)} readers moved"
 
 
+def _tile_rows(element_size: int) -> int:
+    """Rows of 1024 in one TPU tile: [8, 1024] f32, [16, 1024] bf16."""
+    return 8 * max(1, 4 // element_size)
+
+
 def _packed_bytes(x: fx.Node, group_size: int) -> int:
     """Bytes ``x`` takes in a bucket: each rank's chunk padded to whole rows."""
     val = x.meta["val"]
@@ -187,8 +192,8 @@ def bucket_reduce_scatters(
     ``max_input_bytes``, one bucket per (layer, op, group, dtype).
 
     With ``max_bucket_bytes`` > 0, a key's reduce-scatters are split, in graph
-    order, into consecutive buckets of at most that many packed bytes (before
-    the last tile pad). Returns what happened to each bucket of two or more.
+    order, into consecutive buckets of at most that many bytes, including the
+    last tile pad. Returns what happened to each bucket of two or more.
     """
     keys = defaultdict(list)
     for rs in graph.find_nodes(op="call_function", target=_REDUCE_SCATTER):
@@ -210,7 +215,11 @@ def bucket_reduce_scatters(
         chunk, size = [], 0
         for rs, wait in items:
             n = _packed_bytes(rs.args[0], key[2])
-            if chunk and max_bucket_bytes and size + n > max_bucket_bytes:
+            # The bucket is padded to whole tiles, so the cap applies after it.
+            element_size = rs.args[0].meta["val"].element_size()
+            tile = key[2] * _tile_rows(element_size) * _ROW * element_size
+            padded = -(-(size + n) // tile) * tile
+            if chunk and max_bucket_bytes and padded > max_bucket_bytes:
                 buckets[(*key, len(buckets))] = chunk
                 chunk, size = [], 0
             chunk.append((rs, wait))

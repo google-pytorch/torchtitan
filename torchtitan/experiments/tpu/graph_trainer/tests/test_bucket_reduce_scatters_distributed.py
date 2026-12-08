@@ -48,9 +48,9 @@ def _check_values(rank, port, dim, max_bucket_bytes, n_reduce_scatters):
 class BucketReduceScattersValuesTest(parameterized.TestCase):
 
     # At dim 128, layer 0's bucket is exactly two [8, 1024] blocks: no pad.
-    # At dim 64 in float64 with a 32 KiB cap, layer 1's four norms (16 KiB
-    # packed each) become two buckets, and a and b (32 KiB each) stay alone.
-    @parameterized.parameters((64, 0, 2), (128, 0, 2), (64, 32 * 1024, 4))
+    # At dim 256 in float64 with a 128 KiB cap (one tile on 2 ranks), a and b
+    # (512 KiB each) stay alone and layer 1's four norms share one bucket.
+    @parameterized.parameters((64, 0, 2), (128, 0, 2), (256, 128 * 1024, 3))
     def test_float64_gradients_are_unchanged(
         self, dim, max_bucket_bytes, n_reduce_scatters
     ):

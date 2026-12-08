@@ -151,18 +151,34 @@ class BucketReduceScattersTest(parameterized.TestCase):
             self.assertEqual(rs.args[0].meta["val"].shape, (group * rows, 1024))
 
     def test_bucket_cap_splits_a_layer(self):
-        traced, _, body_gm = _trace(torch.float32)
+        # float32 on 2 ranks: one tile is 2 x [8, 1024] x 4 B = 64 KiB, so no
+        # bucket is smaller. At dim 256, a and b are 256 KiB each and the four
+        # norms 8 KiB each (32 KiB, padded to 64 KiB).
+        cap = 64 * 1024
+        traced, _, body_gm = _trace(torch.float32, dim=256)
         apply_scan_reduce_scatter_bucketing_pass(
-            traced.gm, max_input_bytes=1 << 30, max_bucket_bytes=16 * 1024
+            traced.gm, max_input_bytes=1 << 30, max_bucket_bytes=cap
         )
         buckets = [
             rs for rs in _reduce_scatters(body_gm)
             if rs.args[0].meta["val"].shape[-1] == 1024
         ]
-        # Layer 1: two buckets of two norms (8 KiB packed each in float32); a
-        # and b are 16 KiB each, alone.
-        self.assertLen(_reduce_scatters(body_gm), 4)
-        self.assertLen(buckets, 2)
+        # Layer 0: a and b each alone (over the cap together). Layer 1: the
+        # four norms in one bucket, whose padded size is exactly the cap.
+        self.assertLen(_reduce_scatters(body_gm), 3)
+        self.assertLen(buckets, 1)
+        for rs in buckets:
+            val = rs.args[0].meta["val"]
+            self.assertLessEqual(val.numel() * val.element_size(), cap)
+
+    def test_cap_below_one_tile_buckets_nothing(self):
+        # Two 8 KiB norms fit a 16 KiB cap unpadded, but their bucket would be
+        # padded to one 64 KiB tile, so nothing is bucketed.
+        traced, _, body_gm = _trace(torch.float32)
+        apply_scan_reduce_scatter_bucketing_pass(
+            traced.gm, max_input_bytes=1 << 30, max_bucket_bytes=16 * 1024
+        )
+        self.assertLen(_reduce_scatters(body_gm), 6)
 
     def test_large_inputs_stay_alone(self):
         traced, _, body_gm = _trace(torch.float32)

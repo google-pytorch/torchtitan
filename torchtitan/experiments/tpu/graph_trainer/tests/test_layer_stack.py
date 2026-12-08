@@ -721,7 +721,7 @@ class TestStackable(unittest.TestCase):
         stack = LayerStack(layers, LayerStackHolder())
         with self.assertRaisesRegex(
             ValueError,
-            r"layer 3 does not match layer 0.*scan_segment_lengths",
+            r"layer 3 does not match layer 0.*at least two repeats of the period.*scan_segment_lengths",
         ):
             stack.unregister_and_allocate()
 

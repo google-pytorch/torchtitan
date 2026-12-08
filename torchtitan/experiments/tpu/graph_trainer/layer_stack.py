@@ -191,8 +191,8 @@ def check_layers_are_stackable(layers: nn.ModuleDict, period: int = 1) -> None:
             raise ValueError(
                 f"layer {key} does not match layer {first_key}, so their weights "
                 f"cannot share a stack: {differences}. Stacking needs identical "
-                "or periodically repeating layers; for runs of different "
-                "layers, set scan_segment_lengths "
+                "layers or at least two repeats of the period; for runs of "
+                "different layers, set scan_segment_lengths "
                 "(https://github.com/google-pytorch/torchtitan/issues/24)."
             )
 
@@ -554,24 +554,6 @@ class LayerStack:
     def template(self) -> nn.Module:
         """The first layer's module, which runs every row (see ``run``)."""
         return next(iter(self.layers.values()))
-
-    def _slots(self) -> Iterator[tuple[int, str, nn.Module, str]]:
-        """Every per-layer parameter, as (row, FQN, owning module, attribute).
-
-        `_parameters` is keyed by the last part of the name alone, so adding or
-        deleting an entry needs the owning module as well as the name. Attaching
-        and dropping views are inverses of each other, so both walk this.
-        """
-        for i, layer in enumerate(self.layers.values()):
-            for name in self.names:
-                # "attention.wq.weight" splits into path ["attention", "wq"] and
-                # attr "weight". Walking that path from a layer lands on the `wq`
-                # Linear, and its _parameters["weight"] is the slot to swap.
-                *path, attr = name.split(".")
-                mod = layer
-                for part in path:
-                    mod = getattr(mod, part)
-                yield i, name, mod, attr
 
     def holders(self) -> list[LayerStackHolder]:
         """The holders that own stacks: the dense one, then the expert one."""
@@ -1220,12 +1202,13 @@ def _apply_stacked_layers(
       them itself, which means its config went through ``tpu_model_class``.
       Stacking works by swapping that container for one that runs the layers out
       of the stacks.
-    * The layers are homogeneous, and no layer is an MoE with load balancing
-      on. Both checked, by :func:`check_layers_are_stackable`. A model whose
-      layers come in runs of different shapes (DeepSeek-V3: 3 dense, then 58
-      MoE) passes the run lengths as ``segment_lengths``. Each run gets its own
-      stacks, on its own holder, and its own ``scan``; only each run has to be
-      homogeneous.
+    * The layers are homogeneous or repeat a fixed period at least twice (e.g.
+      Qwen3.5's 3 GatedDeltaNet + 1 attention), and no layer is an MoE with
+      load balancing on. Both checked, by :func:`check_layers_are_stackable`. A
+      model whose layers come in runs of different shapes (DeepSeek-V3: 3
+      dense, then 58 MoE) passes the run lengths as ``segment_lengths``. Each
+      run gets its own stacks, on its own holder, and its own ``scan``; each
+      run only has to be homogeneous or periodic.
     * The layer signature is ``(h, *args)``, where ``h`` is the hidden state and
       layer ``i`` takes layer ``i-1``'s output. ``h`` is the only argument that
       changes between layers; ``*args`` (RoPE cache, attention masks) has to be

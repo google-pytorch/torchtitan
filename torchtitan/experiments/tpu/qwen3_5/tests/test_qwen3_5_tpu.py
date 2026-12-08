@@ -602,7 +602,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       self.assertLess(err, 1e-2, msg=f"d{name}: {err:.2e}")
 
   def test_causal_conv_silu_dispatches_to_pallas_when_supported(self):
-    """Tests whole-row TPU dispatch to Pallas causal_conv1d and fallbacks."""
+    """Tests TPU dispatch to Pallas causal_conv1d and its fallbacks."""
     dev = self.accelerator_device
     x = torch.randn(2, 64, 128, device=dev, dtype=torch.bfloat16)
     weight = torch.randn(128, 1, 4, device=dev, dtype=torch.bfloat16) * 0.5
@@ -621,11 +621,15 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       ):
         out_pallas = gated_delta.causal_conv_silu(x, weight, None)
         self.assertEqual(pallas_spy.call_count, 1)
-        _ = gated_delta.causal_conv_silu(x, weight, seg)
+        # Packed documents run the segmented Pallas kernel too.
+        out_seg = gated_delta.causal_conv_silu(x, weight, seg)
+        self.assertEqual(pallas_spy.call_count, 2)
         self.assertEqual(log_info_spy.call_count, 0)
+        out_seg_slice = gated_delta._CausalConvSilu.apply(x, weight, seg)  # pylint: disable=protected-access
+        self.assertLess(_relative_l2_error(out_seg, out_seg_slice), 5e-3)
         _ = gated_delta.causal_conv_silu(x[:, :7, :], weight, None)
         _ = gated_delta.causal_conv_silu(x[:, :7, :], weight, None)
-        self.assertEqual(pallas_spy.call_count, 1)
+        self.assertEqual(pallas_spy.call_count, 2)
         self.assertEqual(log_info_spy.call_count, 1)
         self.assertIn("seq_len=7", log_info_spy.call_args.args[1])
       out_slice = gated_delta._CausalConvSilu.apply(x, weight, None)  # pylint: disable=protected-access
@@ -634,6 +638,64 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       out_fallback = gated_delta.causal_conv_silu(x, weight, None)
       out_slice = gated_delta._CausalConvSilu.apply(x, weight, None)  # pylint: disable=protected-access
       torch.testing.assert_close(out_fallback, out_slice)
+
+  def test_pallas_causal_conv1d_config_reaches_dispatch(self):
+    """``PallasCausalConv1d.Config`` reaches the Pallas ``causal_conv1d``."""
+    conv_override = (
+        "torchtitan.experiments.tpu.qwen3_5.gated_delta.pallas_causal_conv1d"
+    )
+
+    def conv_configs(cfg):
+      return [
+          (c.tiled, c.segmented)
+          for _, c, _, _ in cfg.model_spec.model.traverse(
+              gated_delta.PallasCausalConv1d.Config
+          )
+      ]
+
+    cfg = config_registry.qwen35_moe_35b()
+    self.assertEqual(conv_configs(cfg), [(True, True)] * 30)
+    apply_overrides(
+        OverrideConfig(imports=[(conv_override, {"segmented": False})]), cfg
+    )
+    self.assertEqual(conv_configs(cfg), [(True, False)] * 30)
+
+    model_cfg = qwen3_5_tpu.model_registry("debugmodel", seq_len=64).model
+    gdn_cfg = model_cfg.layers[0].delta_net
+    gdn_cfg.inner_gated_delta_net = dataclasses.replace(
+        gdn_cfg.inner_gated_delta_net,
+        causal_conv1d=gated_delta.PallasCausalConv1d.Config(
+            tiled=False, segmented=False
+        ),
+    )
+    gdn = gdn_cfg.build()
+    gdn.init_states(buffer_device=torch.device("cpu"))
+    x = torch.randn(64, model_cfg.dim)
+    positions = _packed_positions((24, 40))
+    with (
+        mock.patch.object(
+            gated_delta, "causal_conv_silu", wraps=gated_delta.causal_conv_silu
+        ) as conv_spy,
+        torch.no_grad(),
+        set_unflatten_seq_len(64),
+    ):
+      gdn(x, positions=positions)
+    self.assertEqual(conv_spy.call_count, 3)
+    for call in conv_spy.call_args_list:
+      self.assertEqual(
+          call.kwargs, {"allow_tiled": False, "allow_segmented": False}
+      )
+
+    fake_kernel = mock.Mock()
+    fake_kernel.unsupported_reason.return_value = "unsupported"
+    x_BSC = torch.randn(1, 8, 128)
+    w_C1W = torch.randn(128, 1, 4)
+    with mock.patch.object(gated_delta, "causal_conv1d", fake_kernel):
+      gated_delta.causal_conv_silu(x_BSC, w_C1W, allow_tiled=False)
+    fake_kernel.unsupported_reason.assert_called_once_with(
+        x_BSC, w_C1W, None, allow_tiled=False, allow_segmented=True
+    )
+    fake_kernel.causal_conv_silu.assert_not_called()
 
   def test_tpu_rms_norm_gated_dispatches_to_pallas_when_supported(self):
     """Tests TpuRMSNormGated Pallas dispatch at >=2048 rows and fallbacks."""
@@ -2314,7 +2376,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     )
 
   def _assert_ep_recipe(self, cfg, *, ep_degree: int, num_token_chunks: int):
-    """Checks a `_use_expert_parallel` recipe and its model config update."""
+    """Checks a `tune_expert_parallel` recipe and its model config update."""
     self.assertIsInstance(cfg, TpuGraphTrainer.Config)
     self.assertEqual(cfg.parallelism.expert_parallel_degree, ep_degree)
     self.assertTrue(cfg.parallelism.use_simple_fsdp)
@@ -2382,6 +2444,56 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       self.assertTrue(experts.use_pallas_paired_grouped_mm)
     return model_config
 
+  # Recipes that train with expert parallelism; each must be dropless.
+  _DROPLESS_EP_RECIPES = (
+      "qwen35_moe_35b_split_tokamax_ep_benchmark",
+      "qwen35_moe_397b_split_tokamax_ep_benchmark",
+      "qwen35_moe_397b_64k_ulysses_cp2",
+      "qwen35_moe_397b_64k_allgather_cp2",
+      "qwen35_moe_397b_4k_ep16_benchmark",
+  )
+
+  def test_ep_recipes_are_dropless(self):
+    """The EP recipes leave the capacity unset, so no route is dropped.
+
+    ``ep_capacity_factor`` caps each EP rank's expert buffer and drops the
+    routes past it. Checks the recipe and every MoE dispatcher after the
+    model config update, which is where the factor reaches the dispatcher.
+    """
+    for recipe in self._DROPLESS_EP_RECIPES:
+      with self.subTest(recipe=recipe):
+        cfg = getattr(config_registry, recipe)()
+        self.assertIsNone(cfg.tpu_config.ep_capacity_factor)
+        apply_tpu_graph_trainer_model_transforms(cfg)
+        model_config = cfg.model_spec.model
+        model_config.update_from_config(
+            config=cfg, global_batch_size=1, local_global_batch_size=1
+        )
+        dispatchers = [
+            c
+            for _, c, _, _ in model_config.traverse(
+                TpuAllToAllTokenDispatcher.Config
+            )
+        ]
+        self.assertNotEmpty(dispatchers)
+        for dispatcher in dispatchers:
+          self.assertIsNone(dispatcher.ep_capacity_factor)
+
+  def test_397b_4k_maxtext_sc_flags_recipe_only_adds_flags(self):
+    base = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
+    cfg = config_registry.qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark()
+    self.assertEqual(
+        cfg.libtpu_init_flags,
+        tpu_flags.merge_flags(
+            base.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
+        ),
+    )
+    self.assertNoCommonElements(
+        base.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
+    )
+    cfg.libtpu_init_flags = base.libtpu_init_flags
+    self.assertEqual(repr(cfg), repr(base))
+
   def test_ep_recipes(self):
     """Tests the 35B-A3B and 397B-A17B expert-parallel recipes."""
     cfg_35b = config_registry.qwen35_moe_35b_split_tokamax_ep_benchmark()
@@ -2426,10 +2538,24 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         cfg_397b, ep_degree=8, num_token_chunks=12
     )
     self.assertLen(model_397b.layers, 60)
+    self.assertTrue(cfg_397b.tpu_config.ep_roe_3d_tokens)
     for _, dispatcher, _, _ in model_397b.traverse(
         TpuAllToAllTokenDispatcher.Config
     ):
       self.assertEqual((dispatcher.num_experts, dispatcher.top_k), (512, 10))
+      self.assertTrue(dispatcher.roe_3d_tokens)
+
+    # ep_roe_reduce_block_size plumbs through to TpuAllToAllTokenDispatcher.
+    cfg_4k = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
+    self.assertEqual(cfg_4k.tpu_config.ep_roe_reduce_block_size, 1792)
+    apply_tpu_graph_trainer_model_transforms(cfg_4k)
+    cfg_4k.model_spec.model.update_from_config(
+        config=cfg_4k, global_batch_size=1, local_global_batch_size=1
+    )
+    for _, dispatcher, _, _ in cfg_4k.model_spec.model.traverse(
+        TpuAllToAllTokenDispatcher.Config
+    ):
+      self.assertEqual(dispatcher.roe_reduce_block_size, 1792)
 
     # EP = 16 from the command line (the ragged all-to-all, above top-k = 10).
     parsed = ConfigManager().parse_args([
@@ -2605,6 +2731,116 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       torch.testing.assert_close(
           g_comp.cpu(), g_eager.cpu(), rtol=3e-2, atol=3e-2
       )
+
+  def test_distinct_row_gather_and_moe_padding_mask(self):
+    from torchtitan.experiments.tpu.components.router import (
+        TpuTokenChoiceTopKRouter,
+        _DistinctRowGather,
+    )
+    from torchtitan.models.common.moe import (
+        GroupedExperts,
+        MoE,
+        RoutedExperts,
+        TokenChoiceTopKRouter,
+    )
+    from torchtitan.models.common.linear import RouterGateLinear
+    from torchtitan.models.common.token_dispatcher import LocalTokenDispatcher
+
+    torch.manual_seed(42)
+    scores1 = torch.randn(16, 8, dtype=torch.float32, requires_grad=True)
+    scores2 = scores1.detach().clone().requires_grad_(True)
+    idx = torch.topk(scores1.detach(), k=3, dim=-1).indices
+    grad_out = torch.randn(16, 3, dtype=torch.float32)
+
+    y1 = _DistinctRowGather.apply(scores1, idx)
+    y2 = scores2.gather(dim=-1, index=idx)
+    torch.testing.assert_close(y1, y2)
+    y1.backward(grad_out)
+    y2.backward(grad_out)
+    torch.testing.assert_close(scores1.grad, scores2.grad)
+
+    # `vpu_gather_bwd` is a TPU router config field (default off) that selects
+    # `_DistinctRowGather` on TPU.
+    router_cfg = TpuTokenChoiceTopKRouter.Config(
+        num_experts=4,
+        top_k=2,
+        gate=RouterGateLinear.Config(in_features=16, out_features=4),
+    )
+    self.assertFalse(router_cfg.build().vpu_gather_bwd)
+    router_cfg.vpu_gather_bwd = True
+    router = router_cfg.build()
+    self.assertTrue(router.vpu_gather_bwd)
+    with torch.no_grad():
+      router.gate.weight.normal_()
+    router = router.to(self.accelerator_device)
+    with mock.patch.object(
+        _DistinctRowGather, "apply", wraps=_DistinctRowGather.apply
+    ) as gather:
+      router(torch.randn(6, 16, device=self.accelerator_device), None)
+    # Ignored off TPU.
+    self.assertEqual(
+        gather.call_count, int(self.accelerator_device.type == "tpu")
+    )
+
+    moe_cfg = MoE.Config(
+        num_experts=4,
+        load_balance_coeff=1e-3,
+        router=TokenChoiceTopKRouter.Config(
+            num_experts=4,
+            top_k=2,
+            gate=RouterGateLinear.Config(in_features=16, out_features=4),
+        ),
+        routed_experts=RoutedExperts.Config(
+            inner_experts=GroupedExperts.Config(
+                dim=16, hidden_dim=32, num_experts=4
+            ),
+            token_dispatcher=LocalTokenDispatcher.Config(
+                num_experts=4, top_k=2
+            ),
+        ),
+    )
+    moe = moe_cfg.build().train()
+    # build() leaves the expert weights as torch.empty; initialize them so
+    # uninitialized memory (possibly NaN) cannot leak into the comparison.
+    with torch.no_grad():
+      for p in moe.parameters():
+        p.normal_(0.0, 0.1)
+    moe.tokens_per_expert_E.zero_()
+    x = torch.randn(6, 16, requires_grad=True)
+    padding_mask = torch.tensor([False, False, False, False, True, True])
+    with self.assertRaisesRegex(ValueError, "dtype bool"):
+      moe(x, padding_mask_T=padding_mask.int())
+    out = moe(x, padding_mask_T=padding_mask)
+    self.assertEqual(float(out[4:].abs().max().item()), 0.0)
+    # 4 valid tokens * top_k=2 = 8 routed assignments (2 padded tokens skipped).
+    self.assertEqual(float(moe.tokens_per_expert_E.sum().item()), 8.0)
+    out.sum().backward()
+    self.assertEqual(float(x.grad[4:].abs().max().item()), 0.0)
+    # Padding must not perturb the real tokens (upstream LocalTokenDispatcher
+    # on CPU; the TPU dispatcher and _ScaleRouteWeights are not exercised).
+    moe.tokens_per_expert_E.zero_()
+    ref = moe(x.detach()[:4])
+    torch.testing.assert_close(out[:4].detach(), ref.detach())
+    self.assertEqual(float(moe.tokens_per_expert_E.sum().item()), 8.0)
+
+  def test_moe_recipe_uses_tpu_router(self):
+    """The TPU MoE converters select the TPU router, with the VPU gather off."""
+    from torchtitan.experiments.tpu.components.router import (
+        TpuTokenChoiceTopKRouter,
+    )
+    from torchtitan.models.common.moe import TokenChoiceTopKRouter
+
+    cfg = self._moe_debug_trainer_config()
+    routers = [
+        c
+        for _, c, _, _ in cfg.model_spec.model.traverse(
+            TokenChoiceTopKRouter.Config
+        )
+    ]
+    self.assertTrue(routers)
+    for router in routers:
+      self.assertIsInstance(router, TpuTokenChoiceTopKRouter.Config)
+      self.assertFalse(router.vpu_gather_bwd)
 
 
 if __name__ == "__main__":

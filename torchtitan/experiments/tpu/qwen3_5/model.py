@@ -14,7 +14,7 @@ from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=
 from torchtitan.config import ParallelismConfig
 from torchtitan.distributed.parallel_dims import ParallelDims
 from torchtitan.distributed.spmd_types import annotate_input_spmd_types, set_current_spmd_mesh, spmd_local_context
-from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel
+from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel_from_config
 from torchtitan.models.common.attention import AttentionMasksType, FlexInnerAttention, VarlenInnerAttention
 from torchtitan.models.common.decoder_sharding import CP, decoder_input_sharding, DP, SpmdType, TP
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
@@ -167,22 +167,7 @@ class TpuQwen35Model(Qwen35Model):
 
     def update_from_config(self, *, config, **kwargs) -> None:
       Qwen35Model.Config.update_from_config(self, config=config, **kwargs)
-      tpu_cfg = getattr(config, "tpu_config", None)
-      use_expert_parallel(
-          self,
-          ep_degree=config.parallelism.expert_parallel_degree,
-          ep_transport=getattr(tpu_cfg, "ep_transport", None),
-          scale_before_down_proj=getattr(
-              tpu_cfg, "ep_scale_before_down_proj", None
-          ),
-          ep_capacity_factor=getattr(tpu_cfg, "ep_capacity_factor", None),
-          num_token_chunks=getattr(tpu_cfg, "ep_token_chunks", None),
-          max_inflight_chunks=getattr(tpu_cfg, "ep_max_inflight_chunks", None),
-          accumulate_chunk_weight_grads_fp32=getattr(
-              tpu_cfg, "ep_chunk_dw_fp32", None
-          ),
-          paired_grouped_mm=getattr(tpu_cfg, "ep_paired_grouped_mm", None),
-      )
+      use_expert_parallel_from_config(self, config)
 
   def forward(  # pyrefly: ignore [bad-override]
       self,
@@ -195,7 +180,7 @@ class TpuQwen35Model(Qwen35Model):
       cp_full_segment_ids: torch.Tensor | None = None,
       **kwargs,
   ):
-    """``Qwen35Model.forward`` plus the CP document-boundary inputs.
+    """``Qwen35Model.forward`` plus CP document-boundary and MoE padding inputs.
 
     Args:
       tokens: Token ids (or embeddings when ``tok_embeddings`` is ``None``).
@@ -209,12 +194,21 @@ class TpuQwen35Model(Qwen35Model):
       cp_full_segment_ids: Under context parallelism, the whole sequence's
         segment_ids in the CP attention's layout (computed once by
         ``cp_shard``). Used by the full-attention layers.
+      padding_mask: Optional bool mask, true for padding tokens of this rank.
+        Passed to the MoE layers as ``padding_mask_T``: they drop padding from
+        the router's expert counts and aux loss, as upstream. With
+        ``MoE.Config.skip_padding_tokens`` (EP=1 only) they also route padding
+        to no expert, so the grouped matmuls skip the padded tail, and zero
+        the padded rows. Under CP the caller passes this rank's shard in the
+        same (head-tail) token order as ``tokens``.
       **kwargs: Upstream's multimodal arguments.
 
     Returns:
       As upstream.
     """
     if cp_full_positions is None and cp_full_segment_ids is None:
+      # Upstream's forward takes ``padding_mask`` itself, multimodal batches
+      # included, so only the CP inputs need the text-only path below.
       return super().forward(
           tokens,
           attention_masks=attention_masks,

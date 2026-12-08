@@ -1,18 +1,28 @@
 """Tests for the minimal distributed training setup under TpuGraphTrainer."""
 
+import copy
 import json
 import math
 import os
-import shutil
-import tempfile
 from unittest import mock
 
 from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
+import torch
 import torch.multiprocessing as mp
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor
 from torchtitan.observability import metrics
+from torchtitan.experiments.graph_trainer import make_fx_tracer
+from torchtitan.experiments.graph_trainer.simple_fsdp import data_parallel
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
+from torchtitan.experiments.tpu.distributed import distributed
+from torchtitan.experiments.tpu.graph_trainer import tpu_graph_trainer
+from torchtitan.experiments.tpu.graph_trainer.tests.test_tpu_graph_trainer_unit_tpu import (
+    DummyModule,
+    _loss_from_pred,
+)
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
 import torchtitan.experiments.tpu.train
 
@@ -149,6 +159,74 @@ _QWEN35_MOE_EP2 = [
 ]
 
 
+def in_graph_grad_norm_is_global(device, rank, world_size):
+  """The in-graph step returns the global grad norm, not a rank's own.
+
+  SimpleFSDP shards every param over the ranks (DummyModule's dims divide by
+  8), and each rank runs its own slice of the batch. The returned norm must
+  be the norm of the full-batch, full-size gradient, which a single eager
+  model computes; a rank's own shard's norm would come out about
+  1/sqrt(world_size) as large.
+  """
+  if world_size == 1:
+    logging.warning("skipped: needs 2 ranks")
+    return
+  torch.set_float32_matmul_precision("highest")
+  torch.manual_seed(0)
+  reference = DummyModule().to(device)
+  model = copy.deepcopy(reference)
+  mesh = init_device_mesh(
+      device.type, (world_size,), mesh_dim_names=("dp_shard",)
+  )
+  data_parallel(model, mesh, "fully_shard")
+
+  param_fqns = [name for name, _ in model.named_parameters()]
+  for name in param_fqns:
+    parent_path, _, leaf = name.rpartition(".")
+    parent = model.get_submodule(parent_path)
+    for kind in ("exp_avg", "exp_avg_sq"):
+      parent.register_buffer(
+          f"_optstate_{leaf}_{kind}", torch.zeros_like(parent._parameters[leaf])
+      )
+  model.register_buffer("_optstate_step", torch.zeros((), device=device))
+  model.register_buffer("_optstate_lr", torch.tensor(1e-3, device=device))
+  step = tpu_graph_trainer._make_fwd_bwd_adamw_fn(
+      model,
+      loss_fn=_loss_from_pred,
+      param_fqns=param_fqns,
+      beta1=0.9,
+      beta2=0.95,
+      eps=1e-8,
+      weight_decay=0.1,
+      max_norm=1.0,
+  )
+
+  # The same global batch on every rank; each rank takes its own rows.
+  inputs = torch.randint(0, 128, (2 * world_size, 16), device=device)
+  labels = torch.randint(0, 128, (2 * world_size, 16), device=device)
+  tokens = torch.tensor(float(labels.numel()), device=device)
+  local_inputs = inputs.chunk(world_size)[rank]
+  local_labels = labels.chunk(world_size)[rank]
+  traced = make_fx_tracer.minimal_fx_tracer(step, module=model)(
+      local_inputs, local_labels, tokens, {}
+  )
+  outputs = make_fx_tracer.run_traced(traced, module=model)(
+      local_inputs, local_labels, tokens, {}
+  )
+
+  _loss_from_pred(reference(inputs), labels, tokens).backward()
+  ref_norm = torch.linalg.vector_norm(
+      torch.stack(
+          [torch.linalg.vector_norm(p.grad) for p in reference.parameters()]
+      )
+  )
+  assert isinstance(outputs.grad_norm, DTensor), type(outputs.grad_norm)
+  # f32 throughout; the two sides differ only in summation order.
+  torch.testing.assert_close(
+      outputs.grad_norm.full_tensor(), ref_norm, rtol=1e-5, atol=0
+  )
+
+
 class TpuGraphTrainerDistributedTest(
     base_distributed_device_test.BaseDistributedDeviceTest
 ):
@@ -269,6 +347,20 @@ class TpuGraphTrainerDistributedTest(
               "--training.num_tokens_per_microbatch_per_dp_rank=1024",
           ],
       ),
+      # DeepSeek-V3 on the TPU stack: TPU MoE modules, Tokamax Splash with
+      # MLA's q/k 192 / v 128 head dims, and (from the recipe) one graph-split
+      # executable per layer with layer-boundary offload.
+      dict(
+          testcase_name="deepseek_v3_tokamax_graph_split_offload",
+          module="torchtitan.experiments.tpu.deepseek_v3",
+          config="graph_trainer_deepseek_v3_debugmodel_tokamax",
+          data_parallel_shard_degree=-1,
+          tensor_parallel_degree=1,
+          args=[
+              "--training.max_context_length=256",
+              "--training.num_tokens_per_microbatch_per_dp_rank=1024",
+          ],
+      ),
       dict(
           testcase_name="gemma4_graph_split_offload",
           module="torchtitan.experiments.tpu.examples.gemma4",
@@ -362,6 +454,44 @@ class TpuGraphTrainerDistributedTest(
     # severed carry moves the loss by percent, far outside this.
     for (step, scan), (_, loop) in zip(losses["scan"], losses["loop"]):
       self.assertAlmostEqual(scan, loop, delta=abs(loop) * 1e-5, msg=f"step {step}")
+
+  def test_scan_matches_the_layer_loop_with_expert_parallelism(self):
+    """Scan with EP=4 (expert FSDP over 2 ranks) trains as the layer loop does.
+
+    Covers the expert stacks on the (efsdp, ep) meshes, the in-body expert
+    gather and the ragged all-to-all inside the scan body.
+    """
+    tempdir = self.create_tempdir().full_path
+    losses = {}
+    for arm, extra in (("loop", []), ("scan", ["--compile.use_scan_layers"])):
+      path = os.path.join(tempdir, f"{arm}.json")
+      self._test_train_distributed(
+          config_args=_train_args(
+              "torchtitan.experiments.tpu.qwen3",
+              "graph_trainer_qwen3_moe_testmodel",
+          )
+          + [
+              "--parallelism.use_simple_fsdp",
+              "--parallelism.expert_parallel_degree=4",
+          ]
+          + extra,
+          data_parallel_shard_degree=-1,
+          tensor_parallel_degree=1,
+          start_trainer=_RecordLosses(path),  # pyrefly: ignore[bad-argument-type]
+          enable_compile=True,
+      )
+      with open(path) as f:
+        losses[arm] = json.load(f)
+
+    self.assertNotEmpty(losses["loop"])
+    (_, scan_1), (_, loop_1) = losses["scan"][0], losses["loop"][0]
+    self.assertAlmostEqual(scan_1, loop_1, delta=abs(loop_1) * 1e-6)
+    # After the first optimizer step the scan's full rematerialization and
+    # the MoE's accumulation order drift the last bits (measured: within
+    # 3e-5 relative over 10 steps); a wrong expert shard or a severed carry
+    # moves the loss by percent.
+    for (step, scan), (_, loop) in zip(losses["scan"], losses["loop"]):
+      self.assertAlmostEqual(scan, loop, delta=abs(loop) * 1e-4, msg=f"step {step}")
 
   def test_gemma4_graph_trainer_matches_the_layer_compile(self):
     """The graph trainer must train Gemma 4 to the losses of the eager lane.
@@ -495,6 +625,39 @@ class TpuGraphTrainerDistributedTest(
         abs(step1_loss["ep2"] - step1_loss["ep1"]),
         abs(step1_loss["ep1"]) * 1e-3,
     )
+
+  def test_qwen3_5_moe_graph_trainer_ep2_fsdp_pipeline_matches_by_layer(self):
+    """EP=2 with fsdp_pipeline backward matches by_layer over three steps.
+
+    fsdp_pipeline only moves each backward executable's FSDP all-gathers one
+    executable earlier and its gradient reduce-scatters one later, so the
+    losses after two optimizer updates match by_layer's.
+    """
+    tempdir = self.create_tempdir().full_path
+    losses = {}
+    base_args = [
+        arg
+        for arg in _QWEN35_MOE_EP2
+        if not arg.startswith("--compile.graph_split.backward_partition_mode=")
+    ]
+    for mode in ("by_layer", "fsdp_pipeline"):
+      path = os.path.join(tempdir, f"{mode}.json")
+      self._train_qwen3_5_moe(
+          _RecordLosses(path),
+          ["--training.steps=3", "--debug.seed=0"]
+          + base_args
+          + [f"--compile.graph_split.backward_partition_mode={mode}"],
+      )
+      with open(path) as f:
+        losses[mode] = {int(k): v for k, v in json.load(f)}
+    logging.info("qwen3_5 MoE GraphTrainer EP=2 losses by mode: %s", losses)
+    for step in (1, 2, 3):
+      self.assertTrue(math.isfinite(losses["fsdp_pipeline"][step]))
+      self.assertLess(
+          abs(losses["fsdp_pipeline"][step] - losses["by_layer"][step]),
+          abs(losses["by_layer"][step]) * 1e-3,
+          msg=f"step {step}",
+      )
 
   @parameterized.named_parameters(
       # Ragged all-to-all caps at int(1024 * 0.5) = 512 rows, half the balanced
@@ -707,6 +870,16 @@ class TpuGraphTrainerDistributedTest(
           abs(eager_losses[step]) * 1e-4,
           msg=f"control, step {step}",
       )
+
+  def test_in_graph_grad_norm_is_global(self):
+    if self.accelerator_device_type == device_type.AcceleratorDeviceType.CPU:
+      # AdamW does not trace with DTensor params on CPU.
+      self.skipTest("needs an accelerator")
+    distributed.run_distributed(
+        self.num_devices,
+        self.accelerator_device_type,
+        in_graph_grad_norm_is_global,
+    )
 
 
 if __name__ == "__main__":

@@ -47,10 +47,10 @@ import contextlib
 import functools
 import logging
 from collections.abc import Iterator
+from typing import Any
 
 import torch
 from torch import nn
-from torch._higher_order_ops.scan import scan
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
 from torch.func import functional_call
@@ -63,7 +63,7 @@ from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     ScanFSDPSpec,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
-    scan_body_remat_window,
+    scan_with_remat_policy,
 )
 from torchtitan.experiments.tpu.components.layer_loop import (
     model_subclass,
@@ -81,6 +81,8 @@ __all__ = [
     "check_layers_are_stackable",
     "LayerStack",
     "StackedLayers",
+    "EXPERT_STACK_ATTR",
+    "shard_expert_stacks",
     "STACK_ATTR",
     "with_tpu_stacked_layers",
 ]
@@ -88,6 +90,16 @@ __all__ = [
 
 # Where the stacks' own module hangs off the model -- see `LayerStackHolder`.
 STACK_ATTR = "layer_stacks"
+# Routed-expert stacks go on a second holder, so they can be sharded on the
+# expert meshes (EP, efsdp) while everything else stays on the dense FSDP mesh:
+# SimpleFSDP shards a module on one mesh. See `shard_expert_stacks`.
+EXPERT_STACK_ATTR = "layer_expert_stacks"
+_EXPERT_STACK_PREFIX = "moe.routed_experts."
+
+
+def _is_expert_stack(name: str) -> bool:
+    """Whether per-layer parameter ``name`` is a routed-expert weight."""
+    return name.startswith(_EXPERT_STACK_PREFIX)
 
 # `register_parameter` rejects names with a dot in them, so a per-layer FQN like
 # `attention.wq.weight` can't be used as a stack's name as-is. The mangled name
@@ -97,36 +109,42 @@ def _mangle(name: str) -> str:
 
 
 def check_layers_are_stackable(layers: nn.ModuleDict) -> None:
-    """Every layer must match layer 0, or they cannot share a stack.
+    """Every layer must match the first, or they cannot share a stack.
 
     Parameters become rows of one tensor, so they have to agree on name, shape,
     dtype and ``requires_grad``. Dtype matters because the stack is allocated
-    from layer 0, so a layer with a different dtype would be silently cast into
-    it.
+    from the first layer, so a layer with a different dtype would be silently
+    cast into it.
 
-    Buffers aren't stacked at all -- every layer runs with layer 0's -- so they
-    have to agree on *value* too, not just shape.
+    Buffers aren't stacked at all -- every layer runs with the first's -- so
+    they have to agree on *value* too, not just shape.
+
+    ``layers`` is all of ``model.layers``, or one segment of it (see
+    ``segment_lengths`` in :func:`with_tpu_stacked_layers`), so the first layer
+    is not always ``layers["0"]``. Errors name layers by their key.
 
     Raises:
-        ValueError: if any layer differs from layer 0.
+        ValueError: if any layer differs from the first.
     """
 
     def spec(layer: nn.Module) -> dict[str, tuple]:
         named = [*layer.named_parameters(), *layer.named_buffers()]
         return {n: (tuple(t.shape), t.dtype, t.requires_grad) for n, t in named}
 
-    template, zero_buffers = spec(layers["0"]), dict(layers["0"].named_buffers())
-    for i, layer in enumerate(layers.values()):
+    first_key, first = next(iter(layers.items()))
+    template, first_buffers = spec(first), dict(first.named_buffers())
+    for key, layer in layers.items():
         # Load balancing keeps its state in buffers, and buffers aren't stacked,
-        # so every layer would route off layer 0's. The value check above misses
-        # it: the buffers start equal and only diverge during training. With no
-        # `load_balance_coeff` nothing reads them, so sharing is harmless.
+        # so every layer would route off the first layer's. The value check
+        # above misses it: the buffers start equal and only diverge during
+        # training. With no `load_balance_coeff` nothing reads them, so sharing
+        # is harmless.
         if any(
             isinstance(m, MoE) and m.load_balance_coeff is not None
             for m in layer.modules()
         ):
             raise ValueError(
-                f"layer {i} holds an MoE with load balancing on, and its "
+                f"layer {key} holds an MoE with load balancing on, and its "
                 "per-layer buffers cannot be shared across layers. Stacking "
                 "does not support MoE load balancing yet "
                 "(https://github.com/google-pytorch/torchtitan/issues/22); "
@@ -143,13 +161,13 @@ def check_layers_are_stackable(layers: nn.ModuleDict) -> None:
             differences = [
                 f"buffer {n} holds different values"
                 for n, b in layer.named_buffers()
-                if not (b.is_meta or zero_buffers[n].is_meta)
-                and not torch.equal(zero_buffers[n], b)
+                if not (b.is_meta or first_buffers[n].is_meta)
+                and not torch.equal(first_buffers[n], b)
             ]
         if differences:
             raise ValueError(
-                f"layer {i} does not match layer 0, so their weights cannot "
-                f"share a stack: {differences}. Stacking needs identical "
+                f"layer {key} does not match layer {first_key}, so their weights "
+                f"cannot share a stack: {differences}. Stacking needs identical "
                 "layers "
                 "(https://github.com/google-pytorch/torchtitan/issues/24)."
             )
@@ -381,15 +399,69 @@ class StackedLayers(TpuLayerLoop):
     one ``scan`` over the stacks. Either way the layer modules inside are the
     same objects as before, so their parameters, FQNs and SimpleFSDP
     parametrizations are untouched.
+
+    Usually there is one stack. A model whose layers come in runs of different
+    shapes has one per run, in layer order, each its own ``scan``.
     """
 
-    def __init__(self, layers: nn.ModuleDict, stack: "LayerStack", *, use_scan: bool):
+    def __init__(
+        self,
+        layers: nn.ModuleDict,
+        stacks: "list[LayerStack]",
+        *,
+        use_scan: bool,
+        save_regions: tuple[str, ...] = (),
+    ):
         super().__init__(layers)
-        self.stack = stack
+        self.stacks = stacks
         self.use_scan = use_scan
+        self.save_regions = save_regions
 
     def forward(self, h: torch.Tensor, *args, **kwargs) -> torch.Tensor:
-        return self.stack.run(h, *args, use_scan=self.use_scan, **kwargs)
+        for stack in self.stacks:
+            h = stack.run(
+                h,
+                *args,
+                use_scan=self.use_scan,
+                save_regions=self.save_regions,
+                **kwargs,
+            )
+        return h
+
+
+@contextlib.contextmanager
+def _scan_spmd_mesh_window():
+    """Enter the EP sparse mesh once, around the ``scan`` rather than inside it.
+
+    The EP dispatcher and routed experts enter the sparse mesh in every layer
+    (``maybe_set_sparse_mesh`` -> ``set_current_spmd_mesh``), which pushes onto
+    a module-level stack. A ``scan`` body is traced by Dynamo and may not
+    mutate state from outside it ("Unsafe side effect"). For the duration of
+    the scan, ``set_current_spmd_mesh`` is a no-op when the mesh it is asked
+    for is already current, and the window enters the sparse mesh first, so
+    the regions inside the body change nothing. A no-op without EP (no sparse
+    mesh). Process-global, hence a window that closes when the scan returns.
+    """
+    # pylint: disable-next=g-import-not-at-top
+    from torchtitan.distributed import spmd_types
+
+    original = spmd_types.set_current_spmd_mesh
+
+    @contextlib.contextmanager
+    def reentrant(mesh):
+        stack = spmd_types._spmd_mesh_stack()  # pylint: disable=protected-access
+        if mesh is not None and stack and stack[-1] is mesh:
+            yield
+            return
+        with original(mesh):
+            yield
+
+    spmd_types.set_current_spmd_mesh = reentrant
+    try:
+        with spmd_types.maybe_set_sparse_mesh():
+            yield
+    finally:
+        spmd_types.set_current_spmd_mesh = original
 
 
 class LayerStack:
@@ -401,10 +473,18 @@ class LayerStack:
     order wrong fails loudly.
     """
 
-    def __init__(self, layers: nn.ModuleDict, holder: LayerStackHolder):
+    def __init__(
+        self,
+        layers: nn.ModuleDict,
+        holder: LayerStackHolder,
+        expert_holder: LayerStackHolder | None = None,
+    ):
+        # All of `model.layers`, or one segment of it, keyed as in the model.
         self.layers = layers
-        # The `LayerStackHolder` the stacks are registered on.
+        # The `LayerStackHolder` the stacks are registered on, and the one the
+        # routed-expert stacks go on (see `EXPERT_STACK_ATTR`).
         self.holder = holder
+        self.expert_holder = expert_holder
         self.n_layers = len(layers)
         # Per-layer parameter FQNs relative to a layer, e.g. "attention.wq.weight".
         self.names: list[str] = []
@@ -413,12 +493,17 @@ class LayerStack:
         self._views_attached = False
         # Where the stacks wait while the views stand in for them, inside
         # `unrolled()`, and the views themselves, to check nothing swapped them.
-        self._hidden: dict[str, nn.Parameter] = {}
+        self._hidden: list[tuple[LayerStackHolder, dict[str, nn.Parameter]]] = []
         self._views: dict[tuple[int, str], nn.Parameter] = {}
         # The DTensor attributes each stack is sharded with, saved because the
         # scan body only ever sees plain tensors. Filled on the first scan, not
         # here; see `scan_fsdp`.
         self.fsdp_plan: dict[str, ScanFSDPSpec] = {}
+
+    @property
+    def template(self) -> nn.Module:
+        """The first layer's module, which runs every row (see ``run``)."""
+        return next(iter(self.layers.values()))
 
     def _slots(self) -> Iterator[tuple[int, str, nn.Module, str]]:
         """Every per-layer parameter, as (row, FQN, owning module, attribute).
@@ -437,6 +522,19 @@ class LayerStack:
                 for part in path:
                     mod = getattr(mod, part)
                 yield i, name, mod, attr
+
+    def holders(self) -> list[LayerStackHolder]:
+        """The holders that own stacks: the dense one, then the expert one."""
+        return [
+            h for h in (self.holder, self.expert_holder)
+            if h is not None and (h is self.holder or h._parameters)
+        ]
+
+    def holder_of(self, name: str) -> LayerStackHolder:
+        """The holder that owns the stack of per-layer parameter ``name``."""
+        if self.expert_holder is not None and _is_expert_stack(name):
+            return self.expert_holder
+        return self.holder
 
     # -- construction ------------------------------------------------------
 
@@ -459,9 +557,9 @@ class LayerStack:
         """
         assert not self._unregistered, "unregister_and_allocate() ran twice"
         check_layers_are_stackable(self.layers)
-        for name, p in self.layers["0"].named_parameters():
+        for name, p in self.template.named_parameters():
             self.names.append(name)
-            self.holder.register_parameter(
+            self.holder_of(name).register_parameter(
                 _mangle(name),
                 nn.Parameter(
                     torch.empty(
@@ -506,7 +604,7 @@ class LayerStack:
             # Read out of `_parameters`, not with `getattr`: after SimpleFSDP
             # the attribute returns the *gathered* tensor, and a view of that
             # would alias a temporary, not this rank's shard.
-            stack = self.holder._parameters[_mangle(name)]
+            stack = self.holder_of(name)._parameters[_mangle(name)]
             # `stack[i]` is basic indexing -- a plain integer, no mask, no index
             # tensor -- which in torch always returns a view, never a copy. So
             # this parameter shares storage with row i, and writing the "layer"
@@ -516,7 +614,7 @@ class LayerStack:
             #
             # Registered by hand, because `setattr` would go through SimpleFSDP's
             # parametrization instead of the raw slot.
-            layer = self.holder.as_layer_shape(_mangle(name), stack[i])
+            layer = self.holder_of(name).as_layer_shape(_mangle(name), stack[i])
             view = nn.Parameter(layer, requires_grad=stack.requires_grad)
             mod._parameters[attr] = view
             self._views[(i, name)] = view
@@ -524,13 +622,16 @@ class LayerStack:
         # otherwise be registered parameters of the same model pointing at the
         # same memory, so `model.parameters()` would yield every weight twice and
         # the optimizer would step it twice. `_drop_views` puts them back.
-        self._hidden = dict(self.holder._parameters)
-        self.holder._parameters.clear()
+        self._hidden = []
+        for holder in self.holders():
+            self._hidden.append((holder, dict(holder._parameters)))
+            holder._parameters.clear()
         self._views_attached = True
 
     def _drop_views(self) -> None:
         """Exact inverse of ``_attach_views``."""
         assert self._views_attached
+        keys = list(self.layers.keys())
         for i, name, mod, attr in self._slots():
             # `load_state_dict(assign=True)` puts the checkpoint's tensor in the
             # slot instead of copying into the view. The stack would keep its old
@@ -539,24 +640,26 @@ class LayerStack:
             # this only has to be loud.
             if mod._parameters[attr] is not self._views[(i, name)]:
                 raise RuntimeError(
-                    f"layers.{i}.{name} was replaced rather than written to, so "
-                    "the stack never saw the new value. `assign=True` is not "
-                    "supported on a stacked model."
+                    f"layers.{keys[i]}.{name} was replaced rather than written "
+                    "to, so the stack never saw the new value. `assign=True` is "
+                    "not supported on a stacked model."
                 )
             del mod._parameters[attr]
-        self.holder._parameters.update(self._hidden)
-        self._hidden = {}
+        for holder, hidden in self._hidden:
+            holder._parameters.update(hidden)
+        self._hidden = []
         self._views = {}
         self._views_attached = False
 
     # -- installation ------------------------------------------------------
 
-    def install(self, model: nn.Module, *, use_scan: bool) -> None:
+    def install(self, model: nn.Module) -> None:
         """Attach the stack to the model, at the end of its ``__init__``.
 
-        Three attachments, and the model isn't stacked until all three are on:
-        initialization runs with the views up, checkpoints keep the unrolled
-        keys, and ``model.layers`` runs its layers out of the stacks.
+        Two attachments: initialization runs with the views up, and checkpoints
+        keep the unrolled keys. The third, ``model.layers`` running its layers
+        out of the stacks, is one container for all of a model's stacks, so
+        ``_apply_stacked_layers`` attaches it.
 
         The state-dict hooks call the two halves of ``unrolled`` instead of the
         context manager, because torch's API is a pre-hook and a post-hook with
@@ -599,28 +702,6 @@ class LayerStack:
         model.register_state_dict_post_hook(drop)
         model.register_load_state_dict_pre_hook(attach)
         model.register_load_state_dict_post_hook(drop)
-        # Only a rewritten model calls its layers container. A stock `Decoder`
-        # loops over the layers directly, so it would ignore the stacks and
-        # quietly train nothing.
-        if not runs_layer_loop(model):
-            raise TypeError(
-                f"{type(model).__name__} does not run its layers through its "
-                "layers container, so stacking them would have no effect; the "
-                "model config has to go through `tpu_model_class` first."
-            )
-        if use_scan:
-            # Logged because a recipe would otherwise believe its own setting:
-            # `compile.memory_policy` tags joint-graph nodes, and the
-            # body's are not in it. Only `LayerStack.run`'s budget reaches them,
-            # and it must be 0.0 or the in-body gather is saved instead of
-            # recomputed.
-            logger.info(
-                "Decoder layers run as a scan: the body is fully "
-                "activation-checkpointed, whatever the memory policy asks for"
-            )
-        # The container holds the same layer modules, so `self.layers` keeps
-        # working and is deliberately not repointed at it.
-        model.layers = StackedLayers(model.layers, self, use_scan=use_scan)
 
     # -- running the layers ------------------------------------------------
 
@@ -698,10 +779,17 @@ class LayerStack:
 
         return scan_body
 
-    def run(self, h: torch.Tensor, *args, use_scan: bool, **kwargs):
+    def run(
+        self,
+        h: torch.Tensor,
+        *args,
+        use_scan: bool,
+        save_regions: tuple[str, ...] = (),
+        **kwargs,
+    ):
         """Run the layers out of the stacks, one at a time or as one ``scan``.
 
-        Both paths run the same ``body``. Layer 0 acts as the template:
+        Both paths run the same ``body``. The first layer acts as the template:
         ``functional_call`` runs its ``forward`` with another layer's weights.
         The layers' own buffers (the RoPE cache) are identical across layers, so
         the template's are correct on every iteration.
@@ -721,30 +809,31 @@ class LayerStack:
         one layer is ever whole. See ``scan_fsdp``.
         """
         assert self._unregistered and not self._views_attached
-        template = self.layers["0"]
+        template = self.template
         # Original per-layer shape of each flattened stack, by per-layer name.
         # The body views a gathered layer back to it. Stacks that weren't
         # flattened aren't listed and pass through as they are.
         layer_shapes = {
-            name: self.holder.layer_shapes[_mangle(name)]
+            name: self.holder_of(name).layer_shapes[_mangle(name)]
             for name in self.names
-            if _mangle(name) in self.holder.layer_shapes
+            if _mangle(name) in self.holder_of(name).layer_shapes
         }
         # Ensure every flattened stack in the holder maps to a layer parameter.
         # Otherwise, it would enter `body` still flattened without being reshaped.
-        unmatched = set(self.holder.layer_shapes) - {
-            _mangle(n) for n in layer_shapes
-        }
+        unmatched = {
+            n for holder in self.holders() for n in holder.layer_shapes
+        } - {_mangle(n) for n in layer_shapes}
         if unmatched:
             raise RuntimeError(
                 f"flattened stacks with no layer name: {sorted(unmatched)}"
             )
 
         def body(carry, params):
-            # Layer 0's module stands in for every layer, one row at a time.
-            # That is what makes the scan body a single traced graph instead of
-            # n_layers of them. It has no parameters of its own to collide with,
-            # because they were unregistered when the stacks were allocated.
+            # The first layer's module stands in for every layer, one row at a
+            # time. That is what makes the scan body a single traced graph
+            # instead of n_layers of them. It has no parameters of its own to
+            # collide with, because they were unregistered when the stacks were
+            # allocated.
             params = {
                 n: t.view(layer_shapes[n]) if n in layer_shapes else t
                 for n, t in params.items()
@@ -767,7 +856,11 @@ class LayerStack:
             # find nothing sharded, and silently run every layer on this rank's
             # shard of it.
             if not self.fsdp_plan:
-                self.fsdp_plan = plan_stacked_gathers(self.holder)
+                self.fsdp_plan = {
+                    name: spec
+                    for holder in self.holders()
+                    for name, spec in plan_stacked_gathers(holder).items()
+                }
             if template.training and not h.requires_grad:
                 # When the init carry doesn't require grad, `scan`'s backward
                 # returns `zeros_like(carry)`. That cuts the gradient chain
@@ -784,7 +877,7 @@ class LayerStack:
             # instead, and the body gathers one layer.
             xs = {}
             for name in self.names:
-                param = self.holder._parameters[_mangle(name)]
+                param = self.holder_of(name)._parameters[_mangle(name)]
                 xs[_mangle(name)] = (
                     param.to_local() if isinstance(param, DTensor) else param
                 )
@@ -817,35 +910,137 @@ class LayerStack:
             if prequant:
                 scan_body = self._prequantized_scan_body(body, prequant)
 
-            # Budget 0.0 forces the gathered weight to be recomputed in the
-            # backward. Left alone, the partitioner saves it -- a collective
-            # looks expensive to redo -- and the saved copy is carried out of
-            # the loop, which is the whole memory win gone.
-            #
-            # It costs a full recompute of the body. Tagging just the gather
-            # would be cheaper, but that tag lives in `node.meta["custom"]`,
-            # which the body's re-trace drops before it reaches any node inside
-            # the scan. Switch once the meta survives.
-            #
-            # The one exception is the MoE aux loss's expert counts: redoing
-            # their all-reduce in backward is an exposed DCN round trip per
-            # layer on multi-slice. The window tags the re-traced joint graph
-            # to save just those, and is exactly budget 0.0 for a body without
-            # them. See `scan_remat_policy`.
-            #
-            # The patch is process-global, so it has to be a window; it closes
-            # when this call returns. `test_layer_stack.py` checks both halves.
-            with scan_body_remat_window():
-                carry, _ = scan(scan_body, h, xs)
+            # The policy picks what the body saves for backward, by region.
+            # Left alone, the partitioner would save the gathered weight, and
+            # the saved copy is carried out of the loop: the whole memory win
+            # gone. See `scan_remat_policy`.
+            # The EP mesh window: see `_scan_spmd_mesh_window`.
+            with _scan_spmd_mesh_window():
+                carry, _ = scan_with_remat_policy(
+                    scan_body, h, xs, frozenset(save_regions)
+                )
             return carry
 
-        stacks = {_mangle(n): getattr(self.holder, _mangle(n)) for n in self.names}
+        stacks = {
+            _mangle(n): getattr(self.holder_of(n), _mangle(n)) for n in self.names
+        }
         for i in range(self.n_layers):
             h = body(h, {n: stacks[_mangle(n)][i] for n in self.names})
         return h
 
 
-def _apply_stacked_layers(model: nn.Module, *, use_scan: bool) -> None:
+def shard_expert_stacks(
+    model: nn.Module, *, parallel_dims: Any, training: Any
+) -> bool:
+  """Shards the routed-expert stacks on the expert meshes, as EP + SimpleFSDP do.
+
+  Unstacked, each layer's experts get EP from their own sharding config (the
+  expert axis, dim 0, over ``ep``) and then ``apply_simple_fsdp`` shards them
+  over ``efsdp`` with ``ep`` as the model-parallel axis. Stacked, those modules
+  have no parameters, so both walks find nothing. This does the same for the
+  expert holder, one axis further in (dim 0 of a stack is the layer axis), and
+  must run before ``apply_simple_fsdp``, whose own walk then skips the holder.
+
+  Returns:
+    Whether anything was sharded (False without EP or on an unstacked model).
+
+  Raises:
+    ValueError: if EP is enabled on a stacked model but no routed-expert
+      stacks were found under ``_EXPERT_STACK_PREFIX``.
+  """
+  # pylint: disable=g-import-not-at-top
+  import spmd_types as spmd
+  from spmd_types import SpmdType
+
+  from torchtitan.config import TORCH_DTYPE_MAP
+  from torchtitan.experiments.graph_trainer.simple_fsdp import (
+      data_parallel,
+      MixedPrecisionPolicy,
+  )
+  from torchtitan.models.common.moe_sharding import DP_REPLICATE, EFSDP, EP
+  # pylint: enable=g-import-not-at-top
+
+  if not getattr(parallel_dims, "ep_enabled", False):
+    return False
+  if not hasattr(model, STACK_ATTR):
+    return False
+  holder = getattr(model, EXPERT_STACK_ATTR, None)
+  if holder is None or not holder._parameters:
+    raise ValueError(
+        f"expert parallelism (ep={parallel_dims.ep}) is enabled on a stacked "
+        f"model, but no routed-expert stacks were found under prefix "
+        f"{_EXPERT_STACK_PREFIX!r} on {EXPERT_STACK_ATTR!r}"
+    )
+  # `expert_param_placement_sparse` with the expert axis moved to dim 1.
+  layout = SpmdType({DP_REPLICATE: spmd.R, EFSDP: spmd.R, EP: spmd.S(1)})
+  num_experts = None
+  for name, param in list(holder._parameters.items()):
+    if param is None:
+      continue
+    num_experts = param.shape[1]
+    holder._spmd_distribute_state(
+        parallel_dims, name, param, layout, is_param=True
+    )
+  replicate = parallel_dims.dp_replicate_enabled
+  edp_mesh = parallel_dims.get_optional_mesh(
+      ["dp_replicate", "efsdp"] if replicate else ["efsdp"]
+  )
+  assert edp_mesh is not None and num_experts is not None
+  # As `apply_simple_fsdp`: the expert axis while efsdp x ep fits in it, else
+  # the next one.
+  shard_dim = 1 if edp_mesh["efsdp"].size() * parallel_dims.ep <= num_experts else 2
+  data_parallel(
+      holder,
+      edp_mesh,
+      "hybrid_shard" if replicate else "fully_shard",
+      mp_policy=MixedPrecisionPolicy(
+          param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
+          reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
+      ),
+      shard_dim=shard_dim,
+      non_dp_mesh=parallel_dims.get_optional_mesh("ep"),
+  )
+  logger.info(
+      "Sharded %d routed-expert stacks over ep=%d (dim 1) and efsdp=%d (dim %d)",
+      len(holder._parameters),
+      parallel_dims.ep,
+      edp_mesh["efsdp"].size(),
+      shard_dim,
+  )
+  return True
+
+
+def _segments(
+    layers: nn.ModuleDict, segment_lengths: tuple[int, ...]
+) -> list[nn.ModuleDict]:
+    """Splits ``layers`` into consecutive runs of ``segment_lengths`` layers.
+
+    No lengths means one run of every layer. Each run keeps the model's keys,
+    so errors and checkpoints still say ``layers.<i>``.
+    """
+    keys = list(layers.keys())
+    lengths = segment_lengths or (len(keys),)
+    if sum(lengths) != len(keys) or min(lengths) < 1:
+        raise ValueError(
+            f"segment lengths {list(lengths)} must be positive and add up to "
+            f"the model's {len(keys)} layers"
+        )
+    segments, start = [], 0
+    for length in lengths:
+        segments.append(
+            nn.ModuleDict({k: layers[k] for k in keys[start : start + length]})
+        )
+        start += length
+    return segments
+
+
+def _apply_stacked_layers(
+    model: nn.Module,
+    *,
+    use_scan: bool,
+    save_regions: tuple[str, ...] = (),
+    segment_lengths: tuple[int, ...] = (),
+) -> None:
     """Stack the decoder layers' weights, and with ``use_scan`` run them as one.
 
     Called from the model's own ``__init__`` (see
@@ -860,7 +1055,11 @@ def _apply_stacked_layers(model: nn.Module, *, use_scan: bool) -> None:
       Stacking works by swapping that container for one that runs the layers out
       of the stacks.
     * The layers are homogeneous, and no layer is an MoE with load balancing
-      on. Both checked, by :func:`check_layers_are_stackable`.
+      on. Both checked, by :func:`check_layers_are_stackable`. A model whose
+      layers come in runs of different shapes (DeepSeek-V3: 3 dense, then 58
+      MoE) passes the run lengths as ``segment_lengths``. Each run gets its own
+      stacks, on its own holder, and its own ``scan``; only each run has to be
+      homogeneous.
     * The layer signature is ``(h, *args)``, where ``h`` is the hidden state and
       layer ``i`` takes layer ``i-1``'s output. ``h`` is the only argument that
       changes between layers; ``*args`` (RoPE cache, attention masks) has to be
@@ -906,34 +1105,84 @@ def _apply_stacked_layers(model: nn.Module, *, use_scan: bool) -> None:
                 " not install; the warning above says which case this is."
             )
 
-    holder = LayerStackHolder()
-    setattr(model, STACK_ATTR, holder)
-    stack = LayerStack(model.layers, holder)
-    stack.unregister_and_allocate()
-    stack.install(model, use_scan=use_scan)
-    logger.info(
-        "Stacked %d weights across %d layers, run as a %s",
-        len(stack.names),
-        stack.n_layers,
-        "scan" if use_scan else "loop",
+    # Only a rewritten model calls its layers container. A stock `Decoder`
+    # loops over the layers directly, so it would ignore the stacks and
+    # quietly train nothing.
+    if not runs_layer_loop(model):
+        raise TypeError(
+            f"{type(model).__name__} does not run its layers through its "
+            "layers container, so stacking them would have no effect; the "
+            "model config has to go through `tpu_model_class` first."
+        )
+    segments = _segments(model.layers, segment_lengths)
+    stacks = []
+    for i, layers in enumerate(segments):
+        # One segment keeps the plain name, so existing models are unchanged.
+        # Each holder is its own module, and the sharding code finds every
+        # holder by walking `model.modules()`.
+        suffix = "" if len(segments) == 1 else f"_{i}"
+        holder = LayerStackHolder()
+        setattr(model, STACK_ATTR + suffix, holder)
+        expert_holder = LayerStackHolder()
+        stack = LayerStack(layers, holder, expert_holder)
+        stack.unregister_and_allocate()
+        if expert_holder._parameters:
+            setattr(model, EXPERT_STACK_ATTR + suffix, expert_holder)
+        else:
+            stack.expert_holder = None
+        stack.install(model)
+        stacks.append(stack)
+        logger.info(
+            "Stacked %d weights across layers %s-%s, run as a %s",
+            len(stack.names),
+            next(iter(layers.keys())),
+            next(reversed(layers.keys())),
+            "scan" if use_scan else "loop",
+        )
+    if use_scan:
+        # Logged because `compile.memory_policy` does not reach the
+        # body's nodes; only `save_regions` does. See `scan_remat_policy`.
+        has_moe = any(isinstance(m, MoE) for m in model.layers.modules())
+        logger.info(
+            "Decoder layers run as %d scan(s): the body recomputes everything "
+            "but %ssave regions %s",
+            len(stacks),
+            "its MoE expert counts (if all-reduced) and " if has_moe else "",
+            list(save_regions),
+        )
+    # The container holds the same layer modules, so each stack's `layers`
+    # keeps working and is deliberately not repointed at it.
+    model.layers = StackedLayers(
+        model.layers, stacks, use_scan=use_scan, save_regions=save_regions
     )
 
 
 @functools.cache
-def _stacked_model_class(config_cls: type, use_scan: bool) -> type:
+def _stacked_model_class(
+    config_cls: type,
+    use_scan: bool,
+    save_regions: tuple[str, ...] = (),
+    segment_lengths: tuple[int, ...] = (),
+) -> type:
     """Build the ``Stacked<Model>`` subclass that stacks itself on construction.
 
     It subclasses whatever layer-loop class ``tpu_model_class`` builds, because
     the model has to run its layers through its layers container for stacking to
     do anything. Its ``__init__`` builds the model as usual and then stacks it.
 
-    One class per (config class, ``use_scan``), cached.
+    One class per (config class, ``use_scan``, ``save_regions``,
+    ``segment_lengths``), cached.
     """
     base = tpu_model_class(config_cls)
 
     def __init__(self, *args, **kwargs):
         base.__init__(self, *args, **kwargs)
-        _apply_stacked_layers(self, use_scan=use_scan)
+        _apply_stacked_layers(
+            self,
+            use_scan=use_scan,
+            save_regions=save_regions,
+            segment_lengths=segment_lengths,
+        )
 
     def get_nparams_and_flops(
         self, model: nn.Module, seq_len: int
@@ -965,7 +1214,11 @@ def _stacked_model_class(config_cls: type, use_scan: bool) -> type:
 
 
 def with_tpu_stacked_layers(
-    model_config: Decoder.Config, *, use_scan: bool
+    model_config: Decoder.Config,
+    *,
+    use_scan: bool,
+    save_regions: tuple[str, ...] = (),
+    segment_lengths: tuple[int, ...] = (),
 ) -> Decoder.Config:
     """Put ``model_config`` on a model that arrives already stacked.
 
@@ -976,11 +1229,17 @@ def with_tpu_stacked_layers(
 
     ``use_scan`` additionally runs the layers as one ``scan`` rather than one
     at a time; it is fixed at construction because it decides which container
-    ``model.layers`` becomes.
+    ``model.layers`` becomes. ``save_regions`` names the regions the scan body
+    keeps for backward; see ``scan_remat_policy``. ``segment_lengths`` splits
+    the layers into consecutive runs, each stacked and scanned on its own, for
+    models whose layers are not all the same shape; empty means one run.
 
     Builds on :func:`tpu_model_class`, and has to be applied in the same place
     and for the same reasons; see its docstring.
     """
     return derive(
-        model_config, _stacked_model_class(type(model_config), use_scan).Config
+        model_config,
+        _stacked_model_class(
+            type(model_config), use_scan, save_regions, segment_lengths
+        ).Config,
     )

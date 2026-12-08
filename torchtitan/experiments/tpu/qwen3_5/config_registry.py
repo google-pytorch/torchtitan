@@ -39,6 +39,7 @@ from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExpertsConverter,
 )
 from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
+from torchtitan.experiments.tpu.components.router import TpuRouterConverter
 from torchtitan.experiments.tpu.qwen3_5 import model_registry
 from torchtitan.experiments.tpu.qwen3_5.cp_gated_delta import GatedDeltaNetCPStrategy, GatedDeltaNetContextParallelTransform, ReduceDtype
 from torchtitan.experiments.tpu.qwen3_5.gated_delta import TpuGatedDeltaNet
@@ -57,6 +58,7 @@ from torchtitan.models.common.attention import BaseAttention
 _TPU_MOE_CONVERTERS = [
     TpuTokenDispatcherConverter.Config(),
     TpuGroupedExpertsConverter.Config(),
+    TpuRouterConverter.Config(),
 ]
 
 FUSED_LOSS_OVERRIDE = (
@@ -230,74 +232,6 @@ def _use_graph_split(
   # in FP32 and storing in each parameter buffer's dtype.
   cfg.optimizer.implementation = "fused"
   return cfg
-
-
-def _use_expert_parallel(
-    cfg: TpuGraphTrainer.Config,
-    *,
-    ep_degree: int,
-    num_token_chunks: int | None = None,
-) -> None:
-  """Turns on expert parallelism (EP) in a split Qwen3.5 MoE recipe.
-
-  `TpuQwen35Model.Config.update_from_config` passes
-  `parallelism.expert_parallel_degree` and the `tpu_config.ep_*` fields set
-  here to `use_expert_parallel`: `ep_transport="auto"` (Ring-of-Experts while
-  `ep_degree <= top_k`, the ragged all-to-all above that), routing weights
-  applied before the down projection, and `num_token_chunks` sequence chunks
-  per MoE layer with at most two in flight. Chunking divides each chunk's
-  dropless `[ep_degree * T / C * top_k, D]` expert buffer by C and lets one
-  chunk's token exchange overlap another chunk's expert matmuls.
-
-  It also changes the rest of the recipe:
-
-  - The gradient norm is eager: the compiled one needs a single mesh, and the
-    experts live on the `(efsdp, ep)` mesh. `DEFER_AND_FUSE` fuses the eager
-    norm across parameters.
-  - One layer per forward and backward executable, with
-    `backward_partition_mode="by_layer"`: `fsdp_pipeline` treats every
-    backward all-gather and reduce-scatter as an FSDP collective, and the EP
-    token exchange isn't one.
-  - The topology-aware device mesh stays on (inherited from the base
-    recipe): `ParallelDims.build_mesh` registers each mesh axis's logical
-    layout with `spmd_types`, so the `efsdp` and `ep` axes pass its
-    orthogonality check when the mesh reorders the devices.
-    `--parallelism.no-enable_tpu_topo_mesh` turns it off.
-  - SparseCore offload for the EP and expert-FSDP collectives, with gathers
-    and copies kept on the TensorCore (the `tpu_flags` bundles below).
-
-  `--parallelism.expert_parallel_degree` on the command line changes the EP
-  degree but not the chunk count: pass `--tpu_config.ep_token_chunks` with it.
-
-  Args:
-    cfg: The recipe to update in place.
-    ep_degree: The expert-parallel degree. It must divide the number of routed
-      experts and the number of FSDP ranks.
-    num_token_chunks: Sequence chunks per MoE layer, or `None` for
-      `default_num_token_chunks(ep_degree)` (`ep_degree` clamped to 4..16).
-  """
-  cfg.parallelism.expert_parallel_degree = ep_degree
-  cfg.compile.compile_grad_norm = False
-  if not cfg.tpu_config.eager_mode:
-    cfg.tpu_config.eager_mode = "DEFER_AND_FUSE"
-  cfg.tpu_config.ep_transport = "auto"
-  cfg.tpu_config.ep_scale_before_down_proj = True
-  cfg.tpu_config.ep_token_chunks = (
-      expert_parallel.default_num_token_chunks(ep_degree)
-      if num_token_chunks is None
-      else num_token_chunks
-  )
-  graph_split = cfg.compile.graph_split
-  graph_split.forward_layers_per_executable = 1
-  graph_split.backward_layers_per_executable = 1
-  graph_split.backward_partition_mode = "by_layer"
-  cfg.libtpu_init_flags = tpu_flags.merge_flags(
-      cfg.libtpu_init_flags,
-      tpu_flags.SPARSECORE_COLLECTIVE_OFFLOAD,
-      tpu_flags.SPARSECORE_REDUCE_SCATTER_V2,
-      tpu_flags.LAYER_SCHEDULER_FOR_DEPENDENT_COLLECTIVES,
-      tpu_flags.EP_GATHER_COPY_ON_TENSORCORE,
-  )
 
 
 def qwen35_debugmodel() -> TPUTrainerConfig:
@@ -602,13 +536,14 @@ def qwen35_moe_35b_split_tokamax_benchmark(
 def qwen35_moe_35b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
   """`qwen35_moe_35b_split_tokamax_benchmark` with expert parallelism (EP = 4).
 
-  `_use_expert_parallel` at EP = 4: Ring-of-Experts (EP <= top_k = 8) in 4
+  `tune_expert_parallel` at EP = 4: Ring-of-Experts (EP <= top_k = 8) in 4
   token chunks per MoE layer. Runs on tpu7x-2x2x2 (16 ranks) and larger
   slices. Pass `--parallelism.expert_parallel_degree` together with
   `--tpu_config.ep_token_chunks` for another EP degree.
   """
   cfg = qwen35_moe_35b_split_tokamax_benchmark()
-  _use_expert_parallel(cfg, ep_degree=4)
+  expert_parallel.enable_expert_parallel(cfg, ep_degree=4)
+  expert_parallel.tune_expert_parallel(cfg)
   return cfg
 
 
@@ -617,7 +552,7 @@ def qwen35_moe_397b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
 
   `qwen35_moe_35b_split_tokamax_benchmark` for the 60-layer, 512-expert,
   top-10 397B-A17B model on tpu7x-2x4x4 (32 chips, 64 ranks) and larger
-  slices, with `_use_expert_parallel` at EP = 8 (Ring-of-Experts):
+  slices, with EP = 8 (`tune_expert_parallel`, Ring-of-Experts):
 
   - BF16 parameters, gradients and AdamW state (8 bytes per parameter, about
     46 GiB per rank on 64 ranks, where FP32 would need about 92 GiB) and a
@@ -627,6 +562,9 @@ def qwen35_moe_397b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
   - The default fused cross-entropy tiles (the 35B recipe's assume one
     H = 2048 hidden block) and K-tiled expert dWeight matmuls that fit VMEM at
     D = 4096, F = 1024.
+  - The Ring-of-Experts all-gather and reduce-scatter on the 3D token layout
+    (`ep_roe_3d_tokens`), so XLA relayouts each rank's tokens rather than the
+    all-gathered buffer.
 
   `--parallelism.expert_parallel_degree=16 --tpu_config.ep_token_chunks=16`
   switches to the ragged all-to-all (EP > top_k), and
@@ -651,7 +589,10 @@ def qwen35_moe_397b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
     experts.pallas_grouped_mm_tgmm_tiling = (tile_m, 1024, 0)
     experts.pallas_grouped_mm_w2_tgmm_tiling = (tile_m, 0, 0)
     experts.pallas_grouped_mm_w2_transposed_tgmm_tiling = (tile_m, 0, 2048)
-  _use_expert_parallel(cfg, ep_degree=8, num_token_chunks=12)
+  expert_parallel.enable_expert_parallel(cfg, ep_degree=8)
+  expert_parallel.tune_expert_parallel(cfg, num_token_chunks=12)
+  # Only Ring-of-Experts reads it: the ragged all-to-all (EP = 16) ignores it.
+  cfg.tpu_config.ep_roe_3d_tokens = True
   return cfg
 
 
@@ -770,6 +711,155 @@ def _split_tokamax_benchmark_for_cp(cp: int) -> TpuGraphTrainer.Config:
   cfg.training.max_context_length = 32768
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 65536 * cp
   cfg.splash_attention_kernel.sa_use_document_aware_block_skipping = False
+  return cfg
+
+
+def _397b_64k_cp(
+    strategy: Literal["ulysses", "all_gather"], cp: int
+) -> TpuGraphTrainer.Config:
+  """``qwen35_moe_397b_split_tokamax_ep_benchmark`` tuned for 64K context.
+
+  One 65,536-token sequence per CP group (65,536 / ``cp`` tokens per rank,
+  bf16 parameters and optimizer state as in the 8K recipe). Dropless: no
+  ``ep_capacity_factor``, so each chunk's expert buffer has the worst-case
+  ``ep_degree * T * top_k`` rows and no route is dropped. That buffer limits
+  the chunk size: 16,384-token chunks run out of HBM, so the 32K tokens per
+  rank run as eight 4,096-token chunks.
+
+  Measured on tpu7x-4x4x8 (128 chips, 256 ranks, dropless, mean of steps
+  6-14):
+
+  - EP 8, 2,048-token chunks (16 chunks), dropless: 17.87% MFU (31.06 s/step,
+    94.07 GiB HBM).
+  - This recipe (EP 4, 4,096-token chunks, 8 chunks, FP32 chunk dW), dropless:
+    22.40% MFU (24.78 s/step, 1,321 tok/s/device, 94.73 GiB HBM) with Ulysses
+    CP 2 (22.96% with BF16 chunk dW); 22.24% MFU (24.98 s/step, 1,312
+    tok/s/device, 90.00 GiB HBM) with KV all-gather CP 2.
+  - Tokamax Splash with 16 stacked query heads (``sa_num_stacked_q_heads``),
+    fused backward, 128-row Q blocks and 1,024-row KV blocks: the stock
+    Splash kernel runs these MQA heads one at a time at ~40% of peak, and its
+    fused backward runs out of HBM at 64K.
+  - ``backward_partition_mode="fsdp_pipeline"`` (each backward executable's
+    expert/FSDP gathers issued one executable early and its gradient
+    reduce-scatters one late). With ``--debug.seed`` fixed, losses match
+    ``by_layer`` at steps 1-2 and within 1e-4 relative afterwards.
+
+  ``--tpu_config.ep_capacity_factor 1.5 --tpu_config.ep_token_chunks=2``
+  caps the buffer at 1.5x the routed rows, which fits 16,384-token chunks and
+  measures 28.0% (KV all-gather CP 2: 27.4%), but drops the routes past the
+  cap (logged as ``[ep_capacity]``; from random initialization, 0.1% at step
+  1 and 7.4% at step 40). Use it for benchmarks only, not for training.
+  """
+  cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()
+  cfg.training.max_context_length = 65536
+  cfg.training.num_tokens_per_microbatch_per_dp_rank = 65536
+  # Tokamax Splash with all 16 query heads per KV head (32 / 2) stacked into
+  # one tile: a 128-row Q block becomes a 2,048-row MXU tile. Tokamax supports
+  # only the fused backward, which fits at 64K.
+  _configure_397b_tokamax_splash(cfg, document_aware_block_skipping=False)
+  cfg.parallelism.expert_parallel_degree = 4
+  # Dropless (ep_capacity_factor None): the worst-case expert buffer fits
+  # 4,096-token chunks at 64K.
+  tokens = cfg.training.num_tokens_per_microbatch_per_dp_rank
+  tokens_per_rank = tokens // cp
+  target_chunk_tokens = 4096
+  cfg.tpu_config.ep_token_chunks = max(
+      1, tokens_per_rank // target_chunk_tokens
+  )
+  if tokens % (cp * cfg.tpu_config.ep_token_chunks):
+    raise ValueError(
+        f"64K recipe tokens ({tokens}) must be divisible by cp ({cp}) *"
+        f" ep_token_chunks ({cfg.tpu_config.ep_token_chunks})"
+    )
+  cfg.tpu_config.ep_capacity_factor = None
+  cfg.compile.graph_split.forward_layers_per_executable = 2
+  cfg.compile.graph_split.backward_layers_per_executable = 2
+  cfg.compile.graph_split.backward_partition_mode = "fsdp_pipeline"
+  return _qwen35_cp(cfg, strategy=strategy, cp_degree=cp)
+
+
+def qwen35_moe_397b_64k_ulysses_cp2() -> TpuGraphTrainer.Config:
+  """397B-A17B, 64K context, Ulysses CP 2, EP 4 (see `_397b_64k_cp`)."""
+  return _397b_64k_cp("ulysses", 2)
+
+
+def qwen35_moe_397b_64k_allgather_cp2() -> TpuGraphTrainer.Config:
+  """397B-A17B, 64K context, KV all-gather CP 2, EP 4 (see `_397b_64k_cp`)."""
+  return _397b_64k_cp("all_gather", 2)
+
+
+def _configure_397b_tokamax_splash(
+    cfg: TpuGraphTrainer.Config,
+    *,
+    document_aware_block_skipping: bool | None = None,
+) -> None:
+  """Configure Tokamax Splash with all 16 query heads per KV head stacked."""
+  splash = cfg.splash_attention_kernel
+  if document_aware_block_skipping is not None:
+    splash.sa_use_document_aware_block_skipping = document_aware_block_skipping
+  splash.use_tokamax_splash_attention_kernel = True
+  splash.use_batch_loop_fwd = True
+  splash.sa_num_stacked_q_heads = 16
+  splash.sa_use_fused_bwd_kernel = True
+  splash.sa_block_q = 128
+  for name in ("kv", "kv_compute", "q_dkv", "kv_dkv", "kv_dkv_compute"):
+    setattr(splash, f"sa_block_{name}", 1024)
+
+
+def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
+  """397B-A17B, 4K context, 8K tokens/rank, EP 16 Ring-of-Experts on 4x4x8.
+
+  Matches the TPU7x-4x4x8 (128 chips, 256 ranks) pure-BF16 benchmark setting:
+  ``max_context_length = 4096``, ``num_tokens_per_microbatch_per_dp_rank =
+  8192`` (2 sequences per rank).
+
+  Dropless: no ``ep_capacity_factor``, so each chunk's Ring-of-Experts buffer
+  has the worst-case ``ep_degree * T * top_k`` rows and no route is dropped.
+  The 8,192 tokens per rank run as eight 1,024-token chunks, which keeps that
+  buffer at 163,840 rows (measured dropless on TPU7x-4x4x8: 10.55% MFU,
+  7.06 s/step, 94.42 GiB HBM; recovering full dropless EP 16 throughput
+  requires bounded-capacity overflow chunking).
+  """
+  cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()
+  cfg.training.max_context_length = 4096
+  cfg.training.num_tokens_per_microbatch_per_dp_rank = 8192
+  _configure_397b_tokamax_splash(cfg)
+  cfg.parallelism.expert_parallel_degree = 16
+  cfg.parallelism.fsdp_reshard_after_forward = "never"
+  cfg.tpu_config.ep_transport = "ring_of_experts"
+  # Dropless (ep_capacity_factor None) with 1,024-token chunks (see above).
+  cfg.tpu_config.ep_token_chunks = 8
+  cfg.tpu_config.ep_capacity_factor = None
+  # 2 * 896 (14 * 128) vs. the 896 default: halves block count in
+  # ragged_gather_reduce_tc while staying under TPU7x's 64 MiB VMEM ceiling
+  # at D=4096 BF16.
+  cfg.tpu_config.ep_roe_reduce_block_size = 1792
+  cfg.compile.save_regions = ("attention.inner_attention", "moe.roe_routing")
+  graph_split = cfg.compile.graph_split
+  graph_split.forward_layers_per_executable = 1
+  graph_split.backward_layers_per_executable = 1
+  graph_split.backward_partition_mode = "fsdp_pipeline"
+  graph_split.pipeline_kinds = ("rs",)
+  graph_split.forward_prefetch_parameter_gathers = True
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags,
+      {"xla_latency_hiding_scheduler_rerun": "2"},
+  )
+  return cfg
+
+
+def qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark() -> (
+    TpuGraphTrainer.Config
+):
+  """`qwen35_moe_397b_4k_ep16_benchmark` with MaxText's SparseCore flags.
+
+  Opt-in: `tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES` also changes the
+  gradient reduction's rounding (towards the FP32-reduce run).
+  """
+  cfg = qwen35_moe_397b_4k_ep16_benchmark()
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
+  )
   return cfg
 
 

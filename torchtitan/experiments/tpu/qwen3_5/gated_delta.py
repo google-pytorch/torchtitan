@@ -203,11 +203,14 @@ def causal_conv_silu(
     x_BSC: torch.Tensor,
     weight_C1W: torch.Tensor,
     segment_ids_BS: torch.Tensor | None = None,
+    *,
+    allow_tiled: bool = True,
+    allow_segmented: bool = True,
 ) -> torch.Tensor:
   """``silu`` of a depthwise causal ``conv1d`` over ``[B, S, C]``.
 
-  Whole-row TPU inputs within ``causal_conv1d.supports`` run the fused Pallas
-  kernels; packed documents or unsupported shapes/devices use
+  TPU inputs within ``causal_conv1d.supports`` (both whole rows and packed
+  documents) run the fused Pallas kernels; unsupported shapes/devices use
   ``_CausalConvSilu``'s shifted slices.
 
   Args:
@@ -215,14 +218,26 @@ def causal_conv_silu(
     weight_C1W: ``[C, 1, W]`` depthwise ``Conv1d`` weight.
     segment_ids_BS: Optional ``[B, S]`` document index of each token; the
       convolution restarts at every document, as at the start of the row.
+    allow_tiled: Whether rows above the Pallas VMEM limit may run the
+      halo-tiled Pallas kernels; ``False`` sends them to the slice path.
+    allow_segmented: Whether packed documents may run the segmented Pallas
+      kernels; ``False`` sends them to the slice path.
 
   Returns:
     ``[B, S, C]`` output.
   """
-  if segment_ids_BS is None and causal_conv1d is not None:
-    reason = causal_conv1d.unsupported_reason(x_BSC, weight_C1W)
+  if causal_conv1d is not None:
+    pallas_kwargs = {
+        "allow_tiled": allow_tiled,
+        "allow_segmented": allow_segmented,
+    }
+    reason = causal_conv1d.unsupported_reason(
+        x_BSC, weight_C1W, segment_ids_BS, **pallas_kwargs
+    )
     if reason is None:
-      return causal_conv1d.causal_conv_silu(x_BSC, weight_C1W)
+      return causal_conv1d.causal_conv_silu(
+          x_BSC, weight_C1W, segment_ids_BS, **pallas_kwargs
+      )
     if (
         x_BSC.device.type == "tpu"
         and not torch.compiler.is_compiling()
@@ -485,6 +500,28 @@ class TpuGatedDeltaKernel(GatedDeltaKernel):
     )
 
 
+class PallasCausalConv1d(Configurable):
+  """Leaf config selecting the Pallas ``causal_conv1d`` kernel variants.
+
+  Kept as its own leaf ``Configurable`` so ``pallas_causal_conv1d`` targets
+  ``layers.{i}.delta_net.inner_gated_delta_net.causal_conv1d`` without
+  conflicting with ``tokamax_gated_delta_kernel`` at
+  ``layers.{i}.delta_net.inner_gated_delta_net.kernel`` under ``override``.
+  Disabled variants fall back to the slice-based XLA convolution.
+  """
+
+  @dataclass(kw_only=True, slots=True)
+  class Config(Configurable.Config):
+    # Rows above the per-dtype VMEM limit run in halo-tiled Pallas strips.
+    tiled: bool = True
+    # Packed documents (`segment_ids_BS`) run the segmented Pallas kernels.
+    segmented: bool = True
+
+  def __init__(self, config: Config):
+    self.tiled = config.tiled
+    self.segmented = config.segmented
+
+
 class TpuInnerGatedDeltaNet(InnerGatedDeltaNet):
   """``InnerGatedDeltaNet`` that convolves each ``[B, S]`` row on its own.
 
@@ -495,7 +532,15 @@ class TpuInnerGatedDeltaNet(InnerGatedDeltaNet):
 
   @dataclass(kw_only=True, slots=True)
   class Config(InnerGatedDeltaNet.Config):
-    pass
+    # Pallas causal_conv1d kernel variants (see `PallasCausalConv1d`).
+    causal_conv1d: PallasCausalConv1d.Config = field(
+        default_factory=PallasCausalConv1d.Config
+    )
+
+  def __init__(self, config: Config):
+    super().__init__(config)
+    self.conv1d_allow_tiled = config.causal_conv1d.tiled
+    self.conv1d_allow_segmented = config.causal_conv1d.segmented
 
   def forward(
       self,
@@ -531,21 +576,20 @@ class TpuInnerGatedDeltaNet(InnerGatedDeltaNet):
     """
     del cu_seqlens  # Rows come from set_unflatten_seq_len instead.
     num_tokens = query_TC.shape[0]
-    g_TH = -torch.exp(A_log_H.float()) * F.softplus(a_TH.float() + dt_bias_H)
-    beta_TH = torch.sigmoid(b_TH)
-    # TT-UNFLATTEN-SHIM: unflatten [T, ...] to [B, S, ...] once for conv + recurrence.
-    query_BSC, key_BSC, value_BSC, g_BSH, beta_BSH = (
-        unflatten_shim.unflatten_tensor(x, expected_flat_ndim=2)
-        for x in (query_TC, key_TC, value_TC, g_TH, beta_TH)
-    )
-    if query_BSC.ndim == 2:
-      # Without set_unflatten_seq_len, the [T] token stream is one row.
-      query_BSC, key_BSC, value_BSC, g_BSH, beta_BSH = (
-          x.unsqueeze(0)
-          for x in (query_BSC, key_BSC, value_BSC, g_BSH, beta_BSH)
+
+    def unflatten_rows(*xs: torch.Tensor) -> tuple[torch.Tensor, ...]:
+      # TT-UNFLATTEN-SHIM: unflatten [T, ...] to [B, S, ...] rows.
+      ys = tuple(
+          unflatten_shim.unflatten_tensor(x, expected_flat_ndim=2) for x in xs
       )
-    segment_ids_BS = None
-    if positions is not None:
+      if ys[0].ndim == 2:
+        # Without set_unflatten_seq_len, the [T] token stream is one row.
+        ys = tuple(y.unsqueeze(0) for y in ys)
+      return ys
+
+    def raw_segment_ids(rows_BS: torch.Size) -> torch.Tensor | None:
+      if positions is None:
+        return None
       if positions.numel() != num_tokens:
         raise ValueError(
             "TpuInnerGatedDeltaNet needs one position per token, got"
@@ -553,20 +597,62 @@ class TpuInnerGatedDeltaNet(InnerGatedDeltaNet):
             f" {num_tokens} tokens."
         )
       # Document index of each token: documents start at positions == 0.
-      segment_ids_BS = self.kernel.document_ids(
-          segment_ids_from_positions(positions.reshape(-1)).reshape(
-              query_BSC.shape[:2]
-          )
+      return segment_ids_from_positions(positions.reshape(-1)).reshape(rows_BS)
+
+    if getattr(self.kernel, "use_fused_gdn", False):
+      # Fused conv1d + recurrence (Tokamax's gated_delta_net) on the raw
+      # gate inputs; None means these inputs are unsupported.
+      query_BSC, key_BSC, value_BSC, a_BSH, b_BSH = unflatten_rows(
+          query_TC, key_TC, value_TC, a_TH, b_TH
       )
+      fused_out_BSHV = self.kernel.conv_and_recurrence(
+          query_BSC,
+          key_BSC,
+          value_BSC,
+          a_BSH,
+          b_BSH,
+          conv_q_weight_C1W,
+          conv_k_weight_C1W,
+          conv_v_weight_C1W,
+          A_log_H,
+          dt_bias_H,
+          raw_segment_ids(query_BSC.shape[:2]),
+          key_head_dim=key_head_dim,
+          value_head_dim=value_head_dim,
+          allow_tiled=self.conv1d_allow_tiled,
+          allow_segmented=self.conv1d_allow_segmented,
+      )
+      if fused_out_BSHV is not None:
+        # TT-UNFLATTEN-SHIM: fold [B, S, ...] back to [T, ...].
+        return fused_out_BSHV.reshape(num_tokens, *fused_out_BSHV.shape[2:])
+
+    # Gates run on the flat [T, H] tensors before unflattening: under CP the
+    # unflattened views are not contiguous, and the unflatten shim's backward
+    # `view` needs contiguous gradients.
+    g_TH = -torch.exp(A_log_H.float()) * F.softplus(a_TH.float() + dt_bias_H)
+    beta_TH = torch.sigmoid(b_TH)
+    query_BSC, key_BSC, value_BSC, g_BSH, beta_BSH = unflatten_rows(
+        query_TC, key_TC, value_TC, g_TH, beta_TH
+    )
+    raw_segment_ids_BS = raw_segment_ids(query_BSC.shape[:2])
+    segment_ids_BS = (
+        None
+        if raw_segment_ids_BS is None
+        else self.kernel.document_ids(raw_segment_ids_BS)
+    )
 
     def causal_conv(
         x_BSC: torch.Tensor,
         weight_C1W: torch.Tensor,
         head_dim: int,
     ) -> torch.Tensor:
-      return causal_conv_silu(x_BSC, weight_C1W, segment_ids_BS).unflatten(
-          -1, (-1, head_dim)
-      )
+      return causal_conv_silu(
+          x_BSC,
+          weight_C1W,
+          segment_ids_BS,
+          allow_tiled=self.conv1d_allow_tiled,
+          allow_segmented=self.conv1d_allow_segmented,
+      ).unflatten(-1, (-1, head_dim))
 
     xq_BSHK = causal_conv(query_BSC, conv_q_weight_C1W, key_head_dim)
     xk_BSHK = causal_conv(key_BSC, conv_k_weight_C1W, key_head_dim)
@@ -603,23 +689,6 @@ class TpuRMSNormGated(RMSNormGated):
     x = x * torch.rsqrt(variance + self.eps)
     x = weight * x.to(input_dtype)
     return (x.float() * F.silu(gate.float())).to(input_dtype)
-
-
-class GatedDeltaDocumentResets(Configurable):
-  """Leaf config controlling packed-document resets in ``TpuGatedDeltaNet``.
-
-  Kept as its own leaf ``Configurable`` so ``gated_delta_document_resets``
-  targets ``layers.{i}.delta_net.document_resets`` without conflicting with
-  ``tokamax_gated_delta_kernel`` at
-  ``layers.{i}.delta_net.inner_gated_delta_net.kernel`` under ``override``.
-  """
-
-  @dataclass(kw_only=True, slots=True)
-  class Config(Configurable.Config):
-    enabled: bool = True
-
-  def __init__(self, config: Config):
-    self.enabled = config.enabled
 
 
 class GatedDeltaDocumentResets(Configurable):
@@ -759,3 +828,17 @@ def gated_delta_document_resets(
 ) -> GatedDeltaDocumentResets.Config:
   """Sets ``enabled`` on ``GatedDeltaDocumentResets.Config``."""
   return replace(cfg, enabled=enabled)
+
+
+@override(
+    target=PallasCausalConv1d.Config,
+    description="Select the Pallas causal_conv1d kernel variants.",
+)
+def pallas_causal_conv1d(
+    cfg: PallasCausalConv1d.Config,
+    *,
+    tiled: bool = True,
+    segmented: bool = True,
+) -> PallasCausalConv1d.Config:
+  """Sets ``tiled`` / ``segmented`` on ``PallasCausalConv1d.Config``."""
+  return replace(cfg, tiled=tiled, segmented=segmented)

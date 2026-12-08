@@ -720,6 +720,8 @@ class TokenDispatcherTest(parameterized.TestCase):
         assert cfg.routed.inner_experts.use_pallas_paired_grouped_mm is True
         use_expert_parallel(cfg, ep_degree=2, paired_grouped_mm=False)
         assert cfg.routed.inner_experts.use_pallas_paired_grouped_mm is False
+        use_expert_parallel(cfg, ep_degree=2, roe_reduce_block_size=1792)
+        assert cfg.routed.token_dispatcher.roe_reduce_block_size == 1792
 
         # Explicit non-default transport and capacity factor on dispatcher are
         # preserved when overrides are None.
@@ -813,6 +815,15 @@ class UseExpertParallelTransportTest(parameterized.TestCase):
             cfg.routed.token_dispatcher, TpuAllToAllTokenDispatcher.Config
         )
         assert cfg.routed.token_dispatcher.ep_transport == expected
+
+    @parameterized.parameters((None, False), (True, True), (False, False))
+    def test_use_expert_parallel_sets_roe_3d_tokens(self, override, expected):
+        cfg = _routed_model_cfg(
+            TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)
+        )
+        use_expert_parallel(cfg, ep_degree=2, roe_3d_tokens=override)
+        assert cfg.routed.token_dispatcher.roe_3d_tokens is expected
+        assert cfg.routed.token_dispatcher.build().roe_3d_tokens is expected
 
     def test_unset_ep_transport_runs_upstream_all_to_all(self):
         config = TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)

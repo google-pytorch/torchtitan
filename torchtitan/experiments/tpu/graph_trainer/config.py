@@ -16,20 +16,26 @@ from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerMemoryPolicy,
 )
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+    shard_expert_stacks,
     with_tpu_stacked_layers,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     configure_simple_fsdp_shard_dims,
 )
+from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
+    SCAN_SAVE_REGIONS,
+)
 from torchtitan.experiments.tpu.graph_trainer.scan_guards import (
     check_scan_parallelism,
 )
+from torchtitan.experiments.tpu.graph_trainer.tpu_host_offload import SAVED_CARRY
 from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
     resolve_save_regions,
 )
 from torchtitan.experiments.tpu.components.layer_loop import builds_layer_loop
 
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
+from torchtitan.tools.logging import logger
 
 if TYPE_CHECKING:
   from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
@@ -87,6 +93,11 @@ class GraphSplitterConfig:
   forward_layers_per_executable: int = -1
   # Assign non-layer work before the first transformer layer to its own partition.
   forward_isolate_prefix: bool = False
+  # Issue each forward parameter all-gather (FSDP/expert-FSDP weights) in the
+  # forward executable before the one that reads it, so the previous
+  # executable's compute hides it. Holds one executable's gathered weights
+  # across the boundary. Needs ``forward_layers_per_executable`` > 0.
+  forward_prefetch_parameter_gathers: bool = False
   # Backward subdivision applied after the top-level forward/backward split.
   # ``by_layer`` groups adjacent layer backward computations and co-locates any
   # attributable FSDP collective chains with their layer. ``fsdp_pipeline``
@@ -112,6 +123,11 @@ class GraphSplitterConfig:
   # the routed-token gathers. Values are unchanged. Applies to layers that
   # have both an MoE and Splash; raises if no layer does.
   expert_all_gathers_under_splash: bool = False
+  # With ``expert_all_gathers_under_splash`` only: also join the expert
+  # all-gathers of layers without Splash (Qwen3.5 GatedDeltaNet layers) with
+  # their Tokamax GDN forward output. Rejected without
+  # ``expert_all_gathers_under_splash``.
+  expert_all_gathers_under_gdn: bool = False
   # ``fsdp_pipeline`` only: which collectives move to the neighbouring
   # executables, parameter all-gathers ("ag") and/or gradient reductions
   # ("rs"). The rest stay with their layer, as in ``by_layer``. ``None``
@@ -134,8 +150,10 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   memory_policy: TpuGraphTrainerMemoryPolicy = "default"
   # ``tpu_selective`` and ``tpu_selective_and_offload`` only: full recompute,
   # except these save regions, whose values are saved for backward in every
-  # layer: "moe.routing", "attention.inner_attention" and "feed_forward.w2"
-  # (see ``experiments/tpu/components/remat_regions.py``).
+  # layer: "moe.routing", "attention.inner_attention", "feed_forward.w2" and
+  # "gated_delta" (Tokamax KDA/GDN forward outputs and residuals; see
+  # ``experiments/tpu/components/remat_regions.py`` and
+  # ``tpu_memory_policy.SAVE_REGIONS``).
   save_regions: tuple[str, ...] = ()
   # ``tpu_selective`` and ``tpu_selective_and_offload`` only: save regions to
   # save only in their last N transformer layers, which backward reaches
@@ -143,6 +161,11 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # {"attention.inner_attention": 4}, or on the CLI
   # --compile.save-last-n-layers attention.inner_attention 4
   save_last_n_layers: dict[str, int] = field(default_factory=dict)
+  # ``full_and_scan_offload`` and ``tpu_selective_and_offload`` with scan only:
+  # the scan saves to keep on host, by name. "layer_input" is the saved layer
+  # input; a save region (also listed in save_regions) is its saved values.
+  # Example: --compile.scan-offload layer_input attention.inner_attention
+  scan_offload: tuple[str, ...] = (SAVED_CARRY,)
   # Execute optimizer.step eagerly, in a separate compiled FX graph, or inside
   # the joint forward/loss/backward graph.
   optimizer_compile: TpuGraphTrainerOptimizerCompileMode = "eager"
@@ -153,6 +176,13 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # run cannot resume across a flip of this flag.
   # https://github.com/google-pytorch/torchtitan/issues/21
   use_scan_layers: bool = False
+  # With use_scan_layers: run the decoder layers as consecutive scans of these
+  # many layers, each with its own stacks, for models whose layers are not all
+  # the same shape, e.g. (3, 58) for DeepSeek-V3 671B's dense then MoE layers.
+  # Empty: one scan over every layer. Optimizer state is keyed by these stacks,
+  # so a run resumes only under the same lengths; other lengths fail at load.
+  # Model checkpoints load either way.
+  scan_segment_lengths: tuple[int, ...] = ()
   # Make each layer's local parameter gradients a dependency of the next
   # layer's recomputation. This prevents XLA from starting the next layer and
   # retaining both layers' recompute workspaces at once. It can lower peak HBM
@@ -175,6 +205,20 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # slice. Patterns match parameter FQNs; an empty tuple disables the rewrite.
   fsdp_allreduce_slice_parameter_patterns: tuple[str, ...] = ()
   fsdp_allreduce_slice_max_input_bytes: int = 0
+  # With scan: in each scan body, bundle each layer's gradient reduce-scatters
+  # whose input is at most this many bytes into one reduce-scatter. 0 disables.
+  scan_bucket_reduce_scatter_max_input_bytes: int = 0
+  # With the above: split a layer's bucket into buckets of at most this many
+  # bytes; 0 = one bucket. 512 MiB keeps a Qwen3.5-397B layer's dense grads
+  # (256 MiB in bf16) in one bucket and bounds the extra buffer for bigger ones.
+  scan_bucket_reduce_scatter_max_bucket_bytes: int = 512 * 1024**2
+  # Accumulate microbatch gradients with one grouped ``torch._foreach_add_``
+  # per dtype/device instead of one add per parameter.
+  foreach_grad_accum: bool = False
+  # ``tpu_selective_and_offload`` without scan only (experimental): offload the
+  # saved values of this many GatedDeltaNet layers not kept in HBM to CPU host
+  # RAM (evenly spaced). Slower than keeping them in HBM in measured runs.
+  offload_gdn_layers: int = 0
 
 
 def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
@@ -206,19 +250,16 @@ def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
 
 def _validate_graph_split(config: "TpuGraphTrainer.Config") -> None:
   graph_split = config.compile.graph_split
-  if (
-      config.parallelism.expert_parallel_degree > 1
-      and graph_split.enabled
-      and graph_split.backward_partition_mode == "fsdp_pipeline"
-  ):
-    raise ValueError(
-        "compile.graph_split.backward_partition_mode='fsdp_pipeline' does not "
-        "support expert_parallel_degree > 1 because EP emits activation "
-        "collectives in backward; pass "
-        "--compile.graph_split.backward_partition_mode=by_layer"
-    )
   # Knobs that would leave the split unchanged are rejected, so a sweep cannot
   # record a no-op arm as a real result.
+  if (
+      graph_split.expert_all_gathers_under_gdn
+      and not graph_split.expert_all_gathers_under_splash
+  ):
+    raise ValueError(
+        "compile.graph_split.expert_all_gathers_under_gdn requires "
+        "compile.graph_split.expert_all_gathers_under_splash"
+    )
   kinds = graph_split.pipeline_kinds
   if kinds is None:
     return
@@ -249,14 +290,68 @@ def _validate_tpu_selective(config: "TpuGraphTrainer.Config") -> None:
       )
     return
   if compile_config.use_scan_layers:
-    # A scan node stands for the whole layer loop and is always saved; the
-    # values these regions select live inside its body, where the policy
-    # cannot see them.
+    # One scan body runs every layer, so a region is saved in all or none.
+    unsupported = set(save_regions) - SCAN_SAVE_REGIONS
+    if last_n_layers or unsupported:
+      raise ValueError(
+          "--compile.use-scan-layers supports only "
+          "compile.memory_policy='tpu_selective' or "
+          "'tpu_selective_and_offload' with "
+          f"compile.save_regions from {sorted(SCAN_SAVE_REGIONS)}, and no "
+          "compile.save_last_n_layers"
+      )
+  resolve_save_regions(save_regions, last_n_layers, policy)
+
+
+def _validate_offload_gdn_layers(config: "TpuGraphTrainer.Config") -> None:
+  compile_config = config.compile
+  offload_gdn_layers = compile_config.offload_gdn_layers
+  if offload_gdn_layers < 0:
     raise ValueError(
-        f"compile.memory_policy={policy!r} does not support "
+        f"compile.offload_gdn_layers must be >= 0, got {offload_gdn_layers}"
+    )
+  if offload_gdn_layers and (
+      compile_config.memory_policy != "tpu_selective_and_offload"
+      or compile_config.use_scan_layers
+  ):
+    raise ValueError(
+        "compile.offload_gdn_layers only applies to "
+        "compile.memory_policy='tpu_selective_and_offload' without "
         "--compile.use-scan-layers"
     )
-  resolve_save_regions(save_regions, last_n_layers, policy)
+
+
+def _validate_scan_offload(config: "TpuGraphTrainer.Config") -> None:
+  compile_config = config.compile
+  names = compile_config.scan_offload
+  if not (
+      compile_config.use_scan_layers
+      and compile_config.memory_policy
+      in ("full_and_scan_offload", "tpu_selective_and_offload")
+  ):
+    if names != (SAVED_CARRY,):
+      raise ValueError(
+          "compile.scan_offload only applies with --compile.use-scan-layers "
+          "and compile.memory_policy='full_and_scan_offload' or "
+          "'tpu_selective_and_offload'"
+      )
+    return
+  known = {SAVED_CARRY, *SCAN_SAVE_REGIONS}
+  unknown = [name for name in names if name not in known]
+  if unknown or not names or len(set(names)) != len(names):
+    raise ValueError(
+        f"compile.scan_offload must name each of {sorted(known)} at most "
+        f"once, and at least one; got {list(names)}"
+    )
+  # `_validate_tpu_selective` already rejects save_regions under other policies.
+  saved = set(compile_config.save_regions)
+  not_saved = [n for n in names if n != SAVED_CARRY and n not in saved]
+  if not_saved:
+    raise ValueError(
+        f"compile.scan_offload names {not_saved}, which are not saved; add "
+        "them to compile.save_regions with "
+        "memory_policy='tpu_selective_and_offload'"
+    )
 
 
 def maybe_use_maxtext_flops(
@@ -362,15 +457,46 @@ def apply_tpu_graph_trainer_model_transforms(
   if (
       compile_config.use_scan_layers
       and memory_policy.endswith("_and_offload")
-      and memory_policy != "full_and_scan_offload"
+      and memory_policy
+      not in ("full_and_scan_offload", "tpu_selective_and_offload")
   ):
     raise ValueError(
         f"generic offload policy {memory_policy!r} is unsupported with scan; "
-        "use the scan-specific 'full_and_scan_offload' policy"
+        "use 'full_and_scan_offload' or 'tpu_selective_and_offload', which "
+        "offload from inside the scan"
     )
   if compile_config.cpu_offload_budget_gb < 0:
     raise ValueError("CPU-offload budget must be nonnegative")
+  default_budget = next(
+      f.default
+      for f in dataclasses.fields(compile_config)
+      if f.name == "cpu_offload_budget_gb"
+  )
+  if (
+      compile_config.use_scan_layers
+      and memory_policy in ("full_and_scan_offload", "tpu_selective_and_offload")
+      and compile_config.cpu_offload_budget_gb != default_budget
+  ):
+    logger.warning(
+        "compile.cpu_offload_budget_gb is ignored with --compile.use-scan-layers:"
+        " every save named in compile.scan_offload goes to host."
+    )
   _validate_tpu_selective(config)
+  _validate_scan_offload(config)
+  bucket_bytes = compile_config.scan_bucket_reduce_scatter_max_input_bytes
+  if compile_config.scan_bucket_reduce_scatter_max_bucket_bytes < 0:
+    raise ValueError(
+        "compile.scan_bucket_reduce_scatter_max_bucket_bytes must be 0 or positive"
+    )
+  if bucket_bytes < 0 or (
+      bucket_bytes
+      and not (compile_config.use_scan_layers and compile_config.enable_passes)
+  ):
+    raise ValueError(
+        "compile.scan_bucket_reduce_scatter_max_input_bytes must be 0, or "
+        "positive with --compile.use-scan-layers and compile.enable_passes"
+    )
+  _validate_offload_gdn_layers(config)
 
   # Under scan layers, use TpuSingleProjPackedFeedForward (one w13 GEMM over
   # contiguous [w1; w3] rows + output chunk) instead of splitting w13.weight
@@ -392,14 +518,23 @@ def apply_tpu_graph_trainer_model_transforms(
     )
 
   if not compile_config.use_scan_layers:
+    if compile_config.scan_segment_lengths:
+      raise ValueError(
+          "compile.scan_segment_lengths only applies with "
+          "--compile.use-scan-layers"
+      )
     return
 
   check_scan_parallelism(config.parallelism)
-  if config.parallelism.expert_parallel_degree > 1:
+  if (
+      compile_config.scan_segment_lengths
+      and config.parallelism.expert_parallel_degree > 1
+  ):
+    # `shard_expert_stacks` shards the one expert holder, `layer_expert_stacks`.
+    # Segments put theirs on `layer_expert_stacks_<i>`, which it would skip,
+    # leaving the routed experts on the dense FSDP mesh.
     raise ValueError(
-        "--compile.use-scan-layers cannot be combined with "
-        "--parallelism.expert-parallel-degree > 1 "
-        "(https://github.com/google-pytorch/torchtitan/issues/25)."
+        "compile.scan_segment_lengths does not support expert parallelism yet"
     )
   assert config.model_spec is not None
   orig_parallelize_fn = config.model_spec.parallelize_fn
@@ -408,6 +543,14 @@ def apply_tpu_graph_trainer_model_transforms(
   def parallelize_fn_with_shard_dims(
       model: nn.Module, **kwargs: Any
   ) -> nn.Module:
+    # Under EP the routed-expert stacks go on the expert meshes first; that
+    # leaves them sharded, so the dense planning and `apply_simple_fsdp` skip
+    # them (https://github.com/google-pytorch/torchtitan/issues/25).
+    shard_expert_stacks(
+        model,
+        parallel_dims=kwargs.get("parallel_dims"),
+        training=kwargs.get("training"),
+    )
     configure_simple_fsdp_shard_dims(model, kwargs.get("parallel_dims"))
     model = orig_parallelize_fn(model, **kwargs)
     for holder in model.modules():
@@ -417,7 +560,14 @@ def apply_tpu_graph_trainer_model_transforms(
 
   config.model_spec = dataclasses.replace(
       config.model_spec,
-      model=with_tpu_stacked_layers(config.model_spec.model, use_scan=True),
+      model=with_tpu_stacked_layers(
+          config.model_spec.model,
+          use_scan=True,
+          save_regions=tuple(compile_config.save_regions)
+          if memory_policy in ("tpu_selective", "tpu_selective_and_offload")
+          else (),
+          segment_lengths=tuple(compile_config.scan_segment_lengths),
+      ),
       parallelize_fn=parallelize_fn_with_shard_dims,
   )
   if not builds_layer_loop(config.model_spec.model):

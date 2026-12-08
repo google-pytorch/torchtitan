@@ -6,8 +6,9 @@ import torch
 import spmd_types as spmd
 import torch.nn.functional as F
 
-from torchtitan.config import derive
+from torchtitan.config import derive, override
 from torchtitan.distributed.spmd_types import spmd_mesh_size
+from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
 from torchtitan.experiments.tpu.kernels.expert_segment_matmul import (
     segment_matmul_pallas_2d,
 )
@@ -115,6 +116,12 @@ class TpuGroupedExperts(GroupedExperts):
         use_pallas_grouped_mm: bool = False
         # Share routed-token loads between the equal-shaped W1/W3 projections.
         use_pallas_paired_grouped_mm: bool = False
+        # Opt-in: compute the paired path's dInput (dY1 @ W1^T + dY3 @ W3^T)
+        # in one kernel instead of two grouped matmuls, bit-identically. Used
+        # only when the whole (K, N) expert weights fit in VMEM; otherwise the
+        # two-matmul path runs. Ignored unless the BF16 paired path
+        # (``use_pallas_paired_grouped_mm``) runs.
+        pallas_paired_grouped_mm_fused_dinput: bool = False
         pallas_grouped_mm_tile_m: int = 1024
         pallas_grouped_mm_tile_k: int = 0
         pallas_grouped_mm_tile_n: int = 0
@@ -190,6 +197,9 @@ class TpuGroupedExperts(GroupedExperts):
         self.activation = config.activation
         self.use_pallas_grouped_mm = config.use_pallas_grouped_mm
         self.use_pallas_paired_grouped_mm = config.use_pallas_paired_grouped_mm
+        self.pallas_paired_grouped_mm_fused_dinput = (
+            config.pallas_paired_grouped_mm_fused_dinput
+        )
         self.pallas_grouped_mm_tile_m = config.pallas_grouped_mm_tile_m
         self.pallas_grouped_mm_tile_k = config.pallas_grouped_mm_tile_k
         self.pallas_grouped_mm_tile_n = config.pallas_grouped_mm_tile_n
@@ -317,7 +327,7 @@ class TpuGroupedExperts(GroupedExperts):
         else:
             w1_EFD, w2_EDF, w3_EFD = self.w1_EFD, self.w2_EDF, self.w3_EFD
 
-        offsets_E = torch.cumsum(num_tokens_per_expert_E, dim=0, dtype=torch.int32)
+        offsets_E = int_cumsum(num_tokens_per_expert_E, 0)
         if spmd.is_type_checking() and spmd_mesh_size("ep") == 1:
             for axis in ("dp", "cp"):
                 spmd.mutate_type(offsets_E, axis, src=spmd.P, dst=spmd.V)
@@ -363,6 +373,43 @@ class TpuGroupedExperts(GroupedExperts):
         if self._use_transposed_w2_rhs:
             w2_EKN = w2_EKN.transpose(-2, -1)
         return w1_EKN, w2_EKN, w3_EKN
+
+    def overflow_tail_weights(
+        self,
+        pre_unsharded_weights: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(w1 [E, D, F], w3 [E, D, F], w2 [E, F, D])`` for the overflow tail.
+
+        ``pre_unsharded_weights`` is an ``unshard_weights`` result (the chunked
+        EP path passes its per-chunk view so the gradients accumulate with the
+        chunk-0 experts'); otherwise ``unshard_weights`` runs here.
+        """
+        if self.use_fp8_grouped_mm:
+            raise NotImplementedError(
+                "ep_overflow_mode='chunked' does not support"
+                " use_fp8_grouped_mm=True."
+            )
+        if not self.use_pallas_grouped_mm:
+            w1_EFD, w2_EDF, w3_EFD = (
+                pre_unsharded_weights
+                if pre_unsharded_weights is not None
+                else (self.w1_EFD, self.w2_EDF, self.w3_EFD)
+            )
+            return (
+                w1_EFD.transpose(-2, -1),
+                w3_EFD.transpose(-2, -1),
+                w2_EDF.transpose(-2, -1),
+            )
+        w1_EKN, w2_EKN, w3_EKN = (
+            pre_unsharded_weights
+            if pre_unsharded_weights is not None
+            else self.unshard_weights()
+        )
+        if self._use_transposed_w2_rhs:
+            w2_EKN = w2_EKN.transpose(-2, -1)
+        return w1_EKN, w3_EKN, w2_EKN
 
     # -- FP8 pre-quantized gathers (only with fp8_gather_quantized_weights) --
 
@@ -554,6 +601,7 @@ class TpuGroupedExperts(GroupedExperts):
                 tile_m=tile_m,
                 tgmm_tile_m=tgmm_tiling[0],
                 tgmm_tile_k=tgmm_tiling[1],
+                fused_dinput=self.pallas_paired_grouped_mm_fused_dinput,
             )
         else:
             gate_RF = segment_matmul_pallas_2d(
@@ -663,4 +711,28 @@ class TpuGroupedExpertsConverter(ModelConfigConverter):
         return model_config
 
 
-__all__ = ["TpuGroupedExperts", "TpuGroupedExpertsConverter"]
+@override(
+    target=TpuGroupedExperts.Config,
+    description=(
+        "Set whether the paired Pallas grouped matmul fuses its dInput into"
+        " one kernel."
+    ),
+)
+def paired_grouped_mm_fused_dinput(
+    cfg: TpuGroupedExperts.Config, *, enabled: bool = True
+) -> TpuGroupedExperts.Config:
+    """Sets ``pallas_paired_grouped_mm_fused_dinput`` on TPU grouped experts.
+
+    Activate with ``override.imports`` entry
+    ``("torchtitan.experiments.tpu.components.grouped_experts."
+    "paired_grouped_mm_fused_dinput", {"enabled": True})``. It only has an
+    effect on experts that use ``use_pallas_paired_grouped_mm``.
+    """
+    return replace(cfg, pallas_paired_grouped_mm_fused_dinput=enabled)
+
+
+__all__ = [
+    "TpuGroupedExperts",
+    "TpuGroupedExpertsConverter",
+    "paired_grouped_mm_fused_dinput",
+]

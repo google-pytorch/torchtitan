@@ -45,7 +45,7 @@ Kernel design:
   ``[k_nope | k_pe | 0]``, assembled in VMEM scratch.
 * Softmax runs in base 2, with ``log2(e)`` folded into q.
 * The forward ropes q_pe in VMEM once per q block. The backward ropes q once
-  in XLA, and passes dq back through the rope in XLA.
+  in a separate pass, and passes dq back through the rope as it stores it.
 * Backward, fused (default when it fits): one kernel over kv-major tiles;
   dK/dV accumulate per kv block, dQ in a resident ``[heads, S, 256]`` f32
   scratch, stored at each q block's last tile.
@@ -200,6 +200,17 @@ def _pair_swap(x):
 def _rope(x, cos, sin):
   """Interleaved complex-pair rope: cos = [c, c, ...], sin = [-s, s, ...]."""
   return x * cos + _pair_swap(x) * sin
+
+
+def _store_unroped_dq(dq_ref, dq_scr, cos_ref, sin_ref, h, dn, dr):
+  """Head h's dq w.r.t. roped q (f32 ``[rows, 256]``) into packed ``dq_ref``,
+  q_pe lanes passed back through the rope (its transpose: sin negated). dq_pe
+  is rounded to dq's dtype first, as when the rope ran in a separate pass."""
+  base = (dn + dr) * h
+  dq_ref[:, base:base + dn] = dq_scr[:, :dn].astype(dq_ref.dtype)
+  dq_pe = dq_scr[:, dn:dn + dr].astype(dq_ref.dtype).astype(jnp.float32)
+  dq_ref[:, base + dn:base + dn + dr] = _rope(
+      dq_pe, cos_ref[...], -sin_ref[...]).astype(dq_ref.dtype)
 
 
 def _zero_pad_lanes(ref, used, *index):
@@ -420,8 +431,8 @@ def _tile_grads_by_kind(i, j, kind, *args, diag_bands, block_q, block_kv,
 
 def _bwd_kernel(
     b_ref, qi_ref, kj_ref, kind_ref, rs_ref, re_ref, bs_ref, ql_ref,
-    q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref, d_ref, do_ref,
-    dkv_ref, dk_pe_ref, dq_ref,
+    q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref,
+    d_ref, do_ref, dkv_ref, dk_pe_ref, dq_ref,
     dk_scr, dv_scr, dq_scr, qpk_scr, kpk_scr,
     *, scale, block_q, block_kv, heads, dn, dr, diag_bands,
 ):
@@ -476,20 +487,19 @@ def _bwd_kernel(
   @pl.when(ql_ref[t] == 1)
   def _store_dq():
     for h in range(heads):
-      qb = dq_head * h
-      dq_ref[q_rows, qb:qb + dq_head] = (
-          dq_scr[h, q_rows, :dq_head].astype(dq_ref.dtype))
+      _store_unroped_dq(dq_ref.at[q_rows], dq_scr.at[h, q_rows], cos_ref,
+                        sin_ref, h, dn, dr)
 
 
 def _bwd_dkv_kernel(
     b_ref, qi_ref, kj_ref, kind_ref, rs_ref, re_ref, bs_ref, ql_ref,
-    q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref, d_ref, do_ref,
-    dkv_ref, dk_pe_ref,
+    q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref,
+    d_ref, do_ref, dkv_ref, dk_pe_ref,
     dk_scr, dv_scr, qpk_scr, kpk_scr,
     *, scale, block_q, block_kv, heads, dn, dr, diag_bands,
 ):
   """Split backward, dK/dV half: grid (head group, kv-major live tile t)."""
-  del b_ref, bs_ref, ql_ref
+  del b_ref, bs_ref, ql_ref, cos_ref, sin_ref
   t = pl.program_id(1)
   i, j, kind = qi_ref[t], kj_ref[t], kind_ref[t]
   pe = slice(NUM_LANES, NUM_LANES + dr)
@@ -529,8 +539,8 @@ def _bwd_dkv_kernel(
 
 def _bwd_dq_kernel(
     b_ref, qi_ref, kj_ref, kind_ref, rs_ref, re_ref, bs_ref, ql_ref,
-    q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref, d_ref, do_ref,
-    dq_ref,
+    q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref,
+    d_ref, do_ref, dq_ref,
     dq_scr, qpk_scr, kpk_scr,
     *, scale, block_q, block_kv, heads, dn, dr, diag_bands,
 ):
@@ -563,8 +573,7 @@ def _bwd_dq_kernel(
   @pl.when(re_ref[t] == 1)
   def _store():
     for h in range(heads):
-      qb = dq_head * h
-      dq_ref[:, qb:qb + dq_head] = dq_scr[h, :, :dq_head].astype(dq_ref.dtype)
+      _store_unroped_dq(dq_ref, dq_scr.at[h], cos_ref, sin_ref, h, dn, dr)
 
 
 def _rope_kernel(q_ref, cos_ref, sin_ref, o_ref, *, heads, dn, dr, sign):
@@ -618,7 +627,8 @@ def _fused_bwd_vmem_bytes(s, block_q, block_kv, heads, dr, itemsize):
   tiles = 2 * (block_q * q_w * itemsize                         # q
                + 2 * block_kv * heads * 2 * NUM_LANES * itemsize  # kv, dkv
                + block_q * heads * NUM_LANES * itemsize         # do
-               + block_kv * NUM_LANES * 4)                      # dk_pe
+               + block_kv * NUM_LANES * 4                       # dk_pe
+               + 2 * block_q * NUM_LANES * 4)                   # cos, sin
   scratch = (heads * block_kv * 3 * NUM_LANES * 4                # dk, dv
              + (block_q + block_kv) * 2 * NUM_LANES * itemsize)  # packed q, k
   return resident + tiles + scratch
@@ -832,11 +842,14 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
   kernel_args = dict(scale=scale, block_q=block_q, block_kv=block_kv,
                      heads=heads, dn=dn, dr=dr, diag_bands=diag_bands)
   # q is roped once here rather than in every tile; the kernels return dq
-  # w.r.t. the roped q, and rope's transpose is the rope with sin negated.
-  operands = (_rope_packed(q, cos, sin, dr, sign=1, interpret=interpret), kv, k_pe,
-              segment_ids[:, None, :], segment_ids[:, :, None], lse, d, do)
+  # passed back through the rope (its transpose: the rope with sin negated).
+  operands = (_rope_packed(q, cos, sin, dr, sign=1, interpret=interpret), cos,
+              sin, kv, k_pe, segment_ids[:, None, :], segment_ids[:, :, None],
+              lse, d, do)
   in_specs = [
       pl.BlockSpec((None, block_q, qw), _sched_spec(lambda g, b_, i, j: (b_, i, g))),
+      pl.BlockSpec((None, block_q, dr), _sched_spec(lambda g, b_, i, j: (b_, i, 0))),
+      pl.BlockSpec((None, block_q, dr), _sched_spec(lambda g, b_, i, j: (b_, i, 0))),
       pl.BlockSpec((None, block_kv, heads * width), _sched_spec(lambda g, b_, i, j: (b_, j, g))),
       pl.BlockSpec((None, block_kv, dr), _sched_spec(lambda g, b_, i, j: (b_, j, 0))),
       pl.BlockSpec((None, 1, block_q), _sched_spec(lambda g, b_, i, j: (b_, 0, i))),
@@ -916,8 +929,7 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
         compiler_params=params, cost_estimate=cost(q_sched["b"].shape[0], 5),
         interpret=interpret, name="mla_splash_bwd_dq",
     )(*(q_sched[k] for k in _SCHEDULE_KEYS), *operands)
-  return (_rope_packed(dq, cos, sin, dr, sign=-1, interpret=interpret), dkv,
-          dk_pe_h.sum(axis=1).astype(k_pe.dtype))
+  return dq, dkv, dk_pe_h.sum(axis=1).astype(k_pe.dtype)
 
 
 def mla_reference(q, kv, k_pe, cos, sin, segment_ids, *, scale):

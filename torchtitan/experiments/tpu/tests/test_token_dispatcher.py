@@ -619,15 +619,37 @@ def test_accepts_padding_sentinel_unmocked_constraints():
     with pytest.raises(ValueError, match="ring_of_experts"):
         roe_dispatcher.accepts_padding_sentinel(torch.zeros(4, 128))
 
-    # Hidden size not divisible by 128 (including 3D input) falls back under auto.
+    # With the device check patched out, the hidden size (the last dim, also
+    # for 3D input) decides whether auto picks Ring-of-Experts.
     auto_dispatcher = TpuAllToAllTokenDispatcher.Config(
         num_experts=16, top_k=10, ep_transport="auto"
     ).build()
     auto_dispatcher.ep_mesh = _FakeEpMesh(8)
-    assert not auto_dispatcher.accepts_padding_sentinel(torch.zeros(2, 4, 64))
+    unpatched = TpuAllToAllTokenDispatcher.ring_of_experts_unsupported_reason
+
+    def _tpu_reason(self, device_type, hidden_dim=None):
+        del device_type
+        return unpatched(self, "tpu", hidden_dim)
+
+    with mock.patch.object(
+        TpuAllToAllTokenDispatcher,
+        "ring_of_experts_unsupported_reason",
+        autospec=True,
+        side_effect=_tpu_reason,
+    ):
+        assert not auto_dispatcher.accepts_padding_sentinel(torch.zeros(2, 4, 64))
+        assert auto_dispatcher.resolve_ep_transport(torch.zeros(2, 4, 64)) == (
+            "ragged_all_to_all"
+        )
+        assert auto_dispatcher.accepts_padding_sentinel(torch.zeros(2, 4, 128))
+        assert auto_dispatcher.resolve_ep_transport(torch.zeros(2, 4, 128)) == (
+            "ring_of_experts"
+        )
+    # Unpatched on CPU, auto falls back to ragged_all_to_all.
+    assert not auto_dispatcher.accepts_padding_sentinel(torch.zeros(2, 4, 128))
 
 
-def test_moe_forward_token_mask_checks_accepts_padding_sentinel():
+def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
     from torchtitan.models.common.config_utils import (
         make_moe_config,
         make_router_config,
@@ -657,9 +679,9 @@ def test_moe_forward_token_mask_checks_accepts_padding_sentinel():
     dispatcher = moe.routed_experts.token_dispatcher
     dispatcher.ep_mesh = _FakeEpMesh()
     x = torch.randn(4, 128)
-    token_mask = torch.tensor([True, True, False, False])
+    padding_mask_T = torch.tensor([False, False, True, True])
 
-    # Without token_mask (default), the padding-sentinel check is skipped.
+    # Without padding_mask_T (default), the padding-sentinel check is skipped.
     with (
         mock.patch.object(
             TpuAllToAllTokenDispatcher, "accepts_padding_sentinel"
@@ -671,14 +693,18 @@ def test_moe_forward_token_mask_checks_accepts_padding_sentinel():
         moe(x)
         accepts_mock.assert_not_called()
 
-    # Non-RoE EP transport rejects token_mask before running routed_experts.
+    # Non-RoE EP transport rejects padding_mask_T before running routed_experts
+    # and names the resolved transport and the fix.
     with mock.patch.object(
         TpuAllToAllTokenDispatcher,
         "ring_of_experts_unsupported_reason",
         return_value="it needs a TPU",
     ):
-        with pytest.raises(NotImplementedError, match="Ring-of-Experts"):
-            moe(x, token_mask=token_mask)
+        with pytest.raises(
+            NotImplementedError,
+            match=r"'ragged_all_to_all'.*ep_transport='ring_of_experts'",
+        ):
+            moe(x, padding_mask_T=padding_mask_T)
 
     # RoE EP transport passes the guard, forwards sentinel ids for padded
     # tokens, and masks padded outputs back to zero.
@@ -694,7 +720,7 @@ def test_moe_forward_token_mask_checks_accepts_padding_sentinel():
             return_value=torch.ones_like(x),
         ) as routed_fwd,
     ):
-        out = moe(x, token_mask=token_mask)
+        out = moe(x, padding_mask_T=padding_mask_T)
         routed_fwd.assert_called_once()
         _, topk_scores_TK, topk_expert_ids_TK, _ = routed_fwd.call_args.args
         assert torch.all(topk_expert_ids_TK[2:] == 17)  # num_experts + 1
@@ -722,7 +748,7 @@ def test_moe_forward_token_mask_checks_accepts_padding_sentinel():
     ).build()
     plain_moe.routed_experts.token_dispatcher.ep_mesh = _FakeEpMesh()
     with pytest.raises(NotImplementedError, match="Ring-of-Experts"):
-        plain_moe(x, token_mask=token_mask)
+        plain_moe(x, padding_mask_T=padding_mask_T)
 
 
 @pytest.mark.parametrize("cap", [2, 4])

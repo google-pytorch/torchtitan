@@ -952,25 +952,34 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     return None
 
   def accepts_padding_sentinel(self, x_TD: torch.Tensor) -> bool:
-    """True if this dispatch handles ``token_mask`` padding-sentinel routes.
+    """True if this dispatch handles ``padding_mask_T`` padding-sentinel routes.
 
-    Padded tokens route to expert id ``num_experts + 1``. Local dispatch and
-    the Ring-of-Experts transport sort that sentinel after every real expert
+    Hook called by ``MoE.forward`` under EP when ``padding_mask_T`` is given.
+    Padded tokens route to expert id ``num_experts + 1``. Local dispatch
+    (EP = 1) skips them via the grouped matmuls' tail tiles. The
+    Ring-of-Experts transport sorts the sentinel after every real expert
     (``_sort_slots_by_expert``), so padded routes take no window slot, no
-    capacity and no overflow-tail slot. The all-to-all transports assume every
-    routed row belongs to a real expert (``sum(counts) == T * top_k``) and do
-    not support the padding sentinel.
+    capacity and no overflow-tail slot; padded tokens are still all-gathered
+    and reduce-scattered, so only expert compute and overflow work is skipped.
+    The all-to-all transports assume every routed row belongs to a real expert
+    (``sum(counts) == T * top_k``) and do not support the padding sentinel.
 
     Raises ``ValueError`` (matching ``dispatch``) if ``ep_transport`` is
     explicitly ``"ring_of_experts"`` but cannot run for ``x_TD`` (e.g. non-TPU
     device or hidden size not divisible by 128).
     """
+    return self.resolve_ep_transport(x_TD) in ("local", "ring_of_experts")
+
+  def resolve_ep_transport(self, x_TD: torch.Tensor) -> str:
+    """Returns the transport ``dispatch`` would use for ``x_TD``.
+
+    ``"local"`` without EP, else one of ``"ring_of_experts"``,
+    ``"ragged_all_to_all"`` or ``"all_to_all"``. Raises like ``dispatch`` if
+    an explicit ``"ring_of_experts"`` cannot run for ``x_TD``.
+    """
     if self.ep_mesh is None:
-      return True
-    return (
-        self._resolve_ep_transport(self.ep_mesh.size(), x_TD)
-        == "ring_of_experts"
-    )
+      return "local"
+    return self._resolve_ep_transport(self.ep_mesh.size(), x_TD)
 
   def _resolve_ep_transport(self, ep_size: int, x_TD: torch.Tensor) -> str:
     """Returns the transport for this dispatch; raises if it cannot run."""

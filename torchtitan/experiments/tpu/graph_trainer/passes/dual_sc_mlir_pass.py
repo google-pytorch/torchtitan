@@ -452,6 +452,7 @@ class DualScPinConfig:
   pin_ag: bool = True
   pin_rs: bool = True
   pin_ep_rs: bool = False
+  offload_small_ep_rs: bool = False
 
   @classmethod
   def from_env(cls) -> DualScPinConfig:
@@ -462,6 +463,9 @@ class DualScPinConfig:
     only_bf16 = os.environ.get("TT_DUAL_SC_ONLY_BF16", "1") == "1"
     ops_raw = os.environ.get("TT_DUAL_SC_PIN_OPS", "ag,rs")
     ops = {x.strip().lower() for x in ops_raw.split(",") if x.strip()}
+    offload_small_ep_rs = (
+        os.environ.get("TT_DUAL_SC_OFFLOAD_SMALL_EP_RS", "0") == "1"
+    )
     return cls(
         ep_group_size=ep,
         fsdp_group_sizes=fsdp,
@@ -470,6 +474,7 @@ class DualScPinConfig:
         pin_ag="ag" in ops,
         pin_rs="rs" in ops,
         pin_ep_rs="ep_rs" in ops,
+        offload_small_ep_rs=offload_small_ep_rs,
     )
 
 
@@ -648,6 +653,7 @@ def rewrite_mlir_dual_sc_collectives(
       "sc0_rs": 0,
       "sc1_ag": 0,
       "sc1_rs": 0,
+      "sc_small_ep_rs": 0,
       "skipped_small_or_dtype": 0,
       "skipped_unmatched_group": 0,
       "skipped_unparsed": 0,
@@ -664,10 +670,12 @@ def rewrite_mlir_dual_sc_collectives(
       continue
 
     op_kind = head.group("op")
+    can_small_ep_rs = op_kind == "reduce_scatter" and config.offload_small_ep_rs
     if (op_kind == "all_gather" and not config.pin_ag) or (
         op_kind == "reduce_scatter"
         and not config.pin_rs
         and not config.pin_ep_rs
+        and not can_small_ep_rs
     ):
       out_lines.append(line)
       i += 1
@@ -703,37 +711,59 @@ def rewrite_mlir_dual_sc_collectives(
 
     max_bytes = max(in_info[0], out_info[0])
     dtype = in_info[1]
-    if max_bytes < config.min_bytes or (config.only_bf16 and dtype != "bf16"):
-      stats["skipped_small_or_dtype"] += 1
-      out_lines.extend(op_lines)
-      i = end_idx + 1
-      continue
-
     group_size = int(rg.group("gs"))
-    if op_kind == "reduce_scatter" and not (
-        config.pin_rs
-        or (config.pin_ep_rs and group_size == config.ep_group_size)
-    ):
-      out_lines.extend(op_lines)
-      i = end_idx + 1
-      continue
-    if group_size == config.ep_group_size:
-      core_id = 0
-    elif group_size in config.fsdp_group_sizes:
-      core_id = 1
+
+    # Small EP f32 router-score reduce-scatter (e.g. f32[65536,10] -> f32[4096,10])
+    # otherwise falls back to a synchronous TensorCore barrier. Outlining with
+    # sparseoffload bypasses XLA's size check so it runs asynchronously on SC.
+    is_small_ep_rs = (
+        can_small_ep_rs
+        and group_size == config.ep_group_size
+        and dtype == "f32"
+        and max_bytes < config.min_bytes
+    )
+
+    if is_small_ep_rs:
+      core_ids = [0, 1]
+      core_id_mutability = True
+      tag = "sm_ep_rs"
+      fn_name = f"tt_sc_{tag}_{fn_counter}"
+      fn_counter += 1
+      stats["sc_small_ep_rs"] += 1
     else:
-      stats["skipped_unmatched_group"] += 1
-      out_lines.extend(op_lines)
-      i = end_idx + 1
-      continue
+      if op_kind == "reduce_scatter" and not (
+          config.pin_rs
+          or (config.pin_ep_rs and group_size == config.ep_group_size)
+      ):
+        out_lines.extend(op_lines)
+        i = end_idx + 1
+        continue
+      if max_bytes < config.min_bytes or (config.only_bf16 and dtype != "bf16"):
+        stats["skipped_small_or_dtype"] += 1
+        out_lines.extend(op_lines)
+        i = end_idx + 1
+        continue
+
+      if group_size == config.ep_group_size:
+        core_id = 0
+      elif group_size in config.fsdp_group_sizes:
+        core_id = 1
+      else:
+        stats["skipped_unmatched_group"] += 1
+        out_lines.extend(op_lines)
+        i = end_idx + 1
+        continue
+
+      core_ids = [core_id]
+      core_id_mutability = False
+      tag = "ag" if op_kind == "all_gather" else "rs"
+      fn_name = f"tt_sc{core_id}_{tag}_{fn_counter}"
+      fn_counter += 1
+      stats[f"sc{core_id}_{tag}"] += 1
 
     res_ssa = head.group("res")
     operand_ssa = head.group("operand")
     indent = head.group("indent")
-    tag = "ag" if op_kind == "all_gather" else "rs"
-    fn_name = f"tt_sc{core_id}_{tag}_{fn_counter}"
-    fn_counter += 1
-    stats[f"sc{core_id}_{tag}"] += 1
 
     # Rewrite first line of the op inside the private helper to bind `%tt_sc_in`
     # and produce `%tt_sc_out`, avoiding any SSA name collision with `^bb0` args.
@@ -761,8 +791,8 @@ def rewrite_mlir_dual_sc_collectives(
     backend_cfg_json = json.dumps(
         {
             "sparse_core_config": {
-                "core_ids": [core_id],
-                "core_id_mutability": False,
+                "core_ids": core_ids,
+                "core_id_mutability": core_id_mutability,
             }
         }
     )

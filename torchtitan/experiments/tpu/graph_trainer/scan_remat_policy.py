@@ -28,13 +28,19 @@ from torch.utils.checkpoint import (
 from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INNER_ATTENTION,
     MOE_EXPERT_COUNTS,
+    MOE_ROE_ROUTING,
+    MOE_ROUTING,
     REMAT_REGION,
 )
 
 __all__ = ["SCAN_SAVE_REGIONS", "scan_body_policy", "scan_with_remat_policy"]
 
 # The regions a scan body can be asked to save.
-SCAN_SAVE_REGIONS = frozenset({ATTENTION_INNER_ATTENTION})
+SCAN_SAVE_REGIONS = frozenset({
+    ATTENTION_INNER_ATTENTION,
+    MOE_ROUTING,
+    MOE_ROE_ROUTING,
+})
 
 
 def scan_body_policy(

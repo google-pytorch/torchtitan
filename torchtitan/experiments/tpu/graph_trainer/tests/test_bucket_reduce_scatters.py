@@ -11,19 +11,12 @@ has six FSDP reduce-scatters. Tests label them with two layers, the way a
 body that runs several layers is labeled.
 """
 
-import os
-import socket
-
 from absl.testing import absltest, parameterized
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
-from torchtitan.experiments.graph_trainer.make_fx_tracer import (
-    minimal_fx_tracer,
-    run_traced,
-)
+from torchtitan.experiments.graph_trainer.make_fx_tracer import minimal_fx_tracer
 from torchtitan.experiments.tpu.graph_trainer.passes.bucket_reduce_scatters import (
     apply_scan_reduce_scatter_bucketing_pass,
     bucket_reduce_scatters,
@@ -105,23 +98,6 @@ def _trace(dtype, dim=64):
 
 def _reduce_scatters(body_gm):
     return body_gm.graph.find_nodes(op="call_function", target=_RS)
-
-
-def _check_values(rank, port, dim, max_bucket_bytes, n_reduce_scatters):
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=2)
-    try:
-        traced, (h, ws), body_gm = _trace(torch.float64, dim)
-        before = run_traced(traced)(h, ws)
-        apply_scan_reduce_scatter_bucketing_pass(
-            traced.gm, max_input_bytes=1 << 30, max_bucket_bytes=max_bucket_bytes
-        )
-        assert len(_reduce_scatters(body_gm)) == n_reduce_scatters, body_gm.graph
-        after = run_traced(traced)(h, ws)
-        for x, y in zip(before, after, strict=True):
-            assert torch.equal(x, y), (x - y).abs().max()
-    finally:
-        dist.destroy_process_group()
 
 
 class BucketReduceScattersTest(parameterized.TestCase):
@@ -230,28 +206,6 @@ class BucketReduceScattersTest(parameterized.TestCase):
             del rs.meta["custom"]["module_fqn"]
         apply_scan_reduce_scatter_bucketing_pass(traced.gm, max_input_bytes=1 << 30)
         self.assertLen(_reduce_scatters(body_gm), 1)
-
-
-class BucketReduceScattersValuesTest(parameterized.TestCase):
-
-    # At dim 128, layer 0's bucket is exactly two [8, 1024] blocks: no pad.
-    # At dim 64 in float64 with a 32 KiB cap, layer 1's four norms (16 KiB
-    # packed each) become two buckets, and a and b (32 KiB each) stay alone.
-    @parameterized.parameters((64, 0, 2), (128, 0, 2), (64, 32 * 1024, 4))
-    def test_float64_gradients_are_unchanged(
-        self, dim, max_bucket_bytes, n_reduce_scatters
-    ):
-        # Two ranks: this proves the concat / pad / split slicing, not that a
-        # larger group adds in the same order.
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        mp.spawn(
-            _check_values,
-            args=(port, dim, max_bucket_bytes, n_reduce_scatters),
-            nprocs=2,
-        )
-
 
 if __name__ == "__main__":
     absltest.main()

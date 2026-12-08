@@ -733,6 +733,21 @@ def construct_tpu_transform_passes(
                 ),
             )
         )
+    bucket_bytes = config.compile.scan_bucket_reduce_scatter_max_input_bytes
+    if bucket_bytes > 0:
+        from torchtitan.experiments.tpu.graph_trainer.passes.bucket_reduce_scatters import (
+            apply_scan_reduce_scatter_bucketing_pass,
+        )
+
+        passes.append(
+            functools.partial(
+                apply_scan_reduce_scatter_bucketing_pass,
+                max_input_bytes=bucket_bytes,
+                max_bucket_bytes=(
+                    config.compile.scan_bucket_reduce_scatter_max_bucket_bytes
+                ),
+            )
+        )
     return passes
 
 

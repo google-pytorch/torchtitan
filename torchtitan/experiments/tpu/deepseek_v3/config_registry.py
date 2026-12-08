@@ -32,6 +32,7 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
 )
 from torchtitan.experiments.tpu.deepseek_v3 import model_registry
 from torchtitan.experiments.tpu.graph_trainer.config import (
+    GraphSplitterConfig,
     TpuGraphTrainerCompileConfig,
 )
 from torchtitan.experiments.tpu.graph_trainer.deepseek_v3 import (
@@ -53,6 +54,10 @@ from torchtitan.tools.profiler import Profiler
 
 _FUSED_LOSS_OVERRIDE = (
     "torchtitan.experiments.tpu.overrides.fused_loss.fused_loss_lm_head"
+)
+_DISCARDED_TOKEN_COUNTER_OVERRIDE = (
+    "torchtitan.experiments.tpu.overrides.discarded_token_counter"
+    ".tpu_discarded_token_counter"
 )
 
 # libtpu flags from the Qwen3-235B offload recipe (qwen3/config_registry.py:
@@ -451,3 +456,55 @@ def deepseek_v3_671b_fsdp_4x8x8() -> TpuGraphTrainer.Config:
   _scale_to_tpu7x_slice(config, num_ranks=512)
   return config
 
+
+def _scan_dense_then_moe_layers(config: TpuGraphTrainer.Config) -> None:
+  """Runs the dense layers as one scan and the MoE layers as a second one.
+
+  DeepSeek-V3's dense and MoE layers have different weights, so they cannot
+  share one stack; MaxText scans them separately too. The rest is the
+  Qwen3-235B scan recipe's setup (``qwen3_moe_235b`` in qwen3/config_registry.py):
+  full recompute with each layer's input offloaded to host from inside the
+  scan (MaxText's ``remat_policy=custom``, ``decoder_layer_input=offload``),
+  no graph split, and no writes from the scan body to module state.
+  """
+  model_config = cast(DeepSeekV3Model.Config, config.model_spec.model)
+  num_dense_layers = sum(layer.moe is None for layer in model_config.layers)
+  config.compile.use_scan_layers = True
+  config.compile.scan_segment_lengths = (
+      num_dense_layers,
+      len(model_config.layers) - num_dense_layers,
+  )
+  config.compile.memory_policy = "full_and_scan_offload"
+  # The scan replaces the per-layer executables of the graph splitter.
+  config.compile.graph_split = GraphSplitterConfig()
+  # With the balancer off nothing reads `tokens_per_expert_E`, but `MoE.forward`
+  # still adds to it, and a scan body cannot write to a tensor it closed over.
+  # TODO(#22): delete once `MoE.forward` guards that write.
+  config.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)
+  # The routing metrics stash tensors on the module, which a scan body cannot
+  # do (https://github.com/google-pytorch/torchtitan/issues/28).
+  config.metrics.enable_moe_routing = False
+
+
+def deepseek_v3_671b_proxy_scan() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy`` (TPU v6e-8) with its layers run as scans."""
+  config = deepseek_v3_671b_proxy()
+  _scan_dense_then_moe_layers(config)
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_4x4x8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_4x4x8`` with its layers run as two scans.
+
+  Compile time stays that of 2 layers instead of growing with all 61.
+  """
+  config = deepseek_v3_671b_fsdp_4x4x8()
+  _scan_dense_then_moe_layers(config)
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_4x8x8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_4x8x8`` with its layers run as two scans."""
+  config = deepseek_v3_671b_fsdp_4x8x8()
+  _scan_dense_then_moe_layers(config)
+  return config

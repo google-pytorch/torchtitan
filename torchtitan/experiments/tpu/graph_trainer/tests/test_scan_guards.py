@@ -88,7 +88,9 @@ class WasAppliedTest(unittest.TestCase):
             layers
             if scan is None
             else StackedLayers(
-                layers, LayerStack(layers, getattr(model, STACK_ATTR)), use_scan=scan
+                layers,
+                [LayerStack(layers, getattr(model, STACK_ATTR))],
+                use_scan=scan,
             )
         )
         return model

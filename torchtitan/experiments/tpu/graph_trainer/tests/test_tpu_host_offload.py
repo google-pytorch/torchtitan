@@ -220,6 +220,15 @@ class ScanOffloadTest(parameterized.TestCase):
         self.assertEqual(_ao_targets(_body_of(gm, fwd).graph), [])
         self.assertEqual(_ao_targets(_body_of(gm, bwd).graph), [])
 
+    def test_a_scan_that_saves_no_carry_raises_beside_one_that_does(self):
+        # Two segment scans: the one that saves its carry must not hide the other.
+        self._pair()
+        second, _, bwd = self._pair(saves_carry=False)
+        self.graph.output(bwd)
+
+        with self.assertRaisesRegex(RuntimeError, rf"\['{second.name}'\] of 2"):
+            offload_scan_activations(self._gm())
+
     def test_a_graph_with_no_scan_raises(self):
         big = _mm(self.graph, self.x, (4096, 2048), name="log_softmax")
         self.graph.output(_mm(self.graph, big, (4096, 2048), bwd=True))
@@ -246,7 +255,7 @@ class RealScanTest(parameterized.TestCase):
     """The pass finds the saved carry, ``clone(carry)``, and a saved region,
     after ``scan``'s split."""
 
-    def _trace(self, layer, save_regions):
+    def _trace(self, layer, save_regions, n_layers=_LAYERS):
         """Returns the traced step and its forward and backward scan nodes."""
         def step(h, w):
             out, _ = scan_with_remat_policy(
@@ -257,7 +266,7 @@ class RealScanTest(parameterized.TestCase):
         self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
         torch._dynamo.reset()
         h = torch.randn(_TOKENS, _DIM, requires_grad=True)
-        w = torch.randn(_LAYERS, _DIM, _DIM, requires_grad=True)
+        w = torch.randn(n_layers, _DIM, _DIM, requires_grad=True)
         # Trace the reverse-by-index backward that TPU runs.
         with mock.patch.object(scan_backward_patch, "_REVERSE_SCAN_DEVICE_TYPE", "cpu"):
             gm = minimal_fx_tracer(step)(h, w).gm
@@ -299,6 +308,13 @@ class RealScanTest(parameterized.TestCase):
             saved_carry if names is None else tagged,
         )
         self.assertTrue(_ao_nodes(gm, bwd, _RELOAD))
+
+    def test_a_one_layer_scan_offloads_its_carry(self):
+        """A segment of one layer: its one row is the whole saved stack."""
+        gm, fwd, bwd = self._trace(_plain_layer, frozenset(), n_layers=1)
+        _offload(gm, None)
+        self.assertLen(_ao_nodes(gm, fwd, _OFFLOAD), 1)
+        self.assertLen(_ao_nodes(gm, bwd, _RELOAD), 1)
 
     def test_an_unsaved_region_raises(self):
         gm, _, _ = self._trace(_attention_layer, frozenset())

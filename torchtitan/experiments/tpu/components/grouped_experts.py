@@ -191,6 +191,20 @@ class TpuGroupedExperts(GroupedExperts):
             raise ValueError(
                 "use_fused_w13 requires use_kernel_native_weight_layout=True"
             )
+        if config.use_fused_w13 and not config.use_gmm_v2:
+            raise ValueError("use_fused_w13 requires use_gmm_v2=True")
+        if config.use_gmm_v2:
+            if not config.use_pallas_grouped_mm:
+                raise ValueError("use_gmm_v2 requires use_pallas_grouped_mm=True")
+            if config.activation != "silu":
+                raise ValueError(
+                    "use_gmm_v2 supports only the silu activation, got"
+                    f" {config.activation!r}"
+                )
+            if config.use_fp8_grouped_mm:
+                raise ValueError(
+                    "use_gmm_v2 cannot be combined with use_fp8_grouped_mm"
+                )
         if config.use_kernel_native_weight_layout:
             if not config.use_pallas_grouped_mm:
                 raise ValueError(

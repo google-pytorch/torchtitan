@@ -30,7 +30,7 @@ def _reference_swiglu_mlp(
     group_sizes: torch.Tensor,
     row_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-  """Pure-PyTorch reference matching BF16 GEMMs with FP32 SwiGLU + row_scale."""
+  """Pure-PyTorch reference matching BF16 w13 with FP32 SwiGLU + fused dgrad_w2."""
   f_dim = w2.shape[1]
   out = torch.zeros_like(x)
   offset = 0
@@ -45,7 +45,9 @@ def _reference_swiglu_mlp(
     if row_scale is not None:
       scale_e = row_scale[offset : offset + count].float().reshape(-1, 1)
       act_e = act_e * scale_e
-    out[offset : offset + count] = act_e.to(x.dtype) @ w2_e
+    # Keep the w2 matmul in FP32 so backward keeps u = dout @ w2^T in FP32,
+    # matching the fused dgrad_w2 + SwiGLU backward epilogue accumulator.
+    out[offset : offset + count] = (act_e @ w2_e.float()).to(x.dtype)
     offset += count
   return out
 
@@ -211,16 +213,71 @@ class GmmV2SwigluTest(base_device_test.BaseAcceleratorDeviceTest):
     group_sizes_dev = group_sizes.to(device)
 
     out_ref = ref_experts(x_ref, group_sizes_dev, row_scale_R=scale_ref)
-    dx_ref, dscale_ref = torch.autograd.grad(out_ref, (x_ref, scale_ref), grad_out)
+    dx_ref, dscale_ref, dw1_ref, dw3_ref, dw2_ref = torch.autograd.grad(
+        out_ref,
+        (
+            x_ref,
+            scale_ref,
+            ref_experts.w1_EFD,
+            ref_experts.w3_EFD,
+            ref_experts.w2_EDF,
+        ),
+        grad_out,
+    )
+    dw13_ref = torch.cat(
+        [dw1_ref.transpose(-2, -1), dw3_ref.transpose(-2, -1)], dim=-1
+    )
+    dw2_native_ref = dw2_ref.transpose(-2, -1)
 
     x = x_ref.detach().clone().requires_grad_(True)
     scale = scale_ref.detach().clone().requires_grad_(True)
     out = v2_experts(x, group_sizes_dev, row_scale_R=scale)
-    dx, dscale = torch.autograd.grad(out, (x, scale), grad_out)
+    dx, dscale, dw13, dw2 = torch.autograd.grad(
+        out, (x, scale, v2_experts.w13_ED2F, v2_experts.w2_EFD), grad_out
+    )
 
     torch.testing.assert_close(out, out_ref, rtol=3e-2, atol=2e-2)
     torch.testing.assert_close(dx, dx_ref, rtol=3e-2, atol=2e-2)
     torch.testing.assert_close(dscale, dscale_ref, rtol=3e-2, atol=2e-2)
+    torch.testing.assert_close(dw13, dw13_ref, rtol=3e-2, atol=2e-2)
+    torch.testing.assert_close(dw2, dw2_native_ref, rtol=3e-2, atol=2e-2)
+
+  def test_grouped_experts_gmm_v2_config_validation(self):
+    with self.assertRaisesRegex(ValueError, "use_gmm_v2"):
+      TpuGroupedExperts.Config(
+          dim=256,
+          hidden_dim=256,
+          num_experts=4,
+          use_pallas_grouped_mm=True,
+          use_kernel_native_weight_layout=True,
+          use_fused_w13=True,
+      ).build()
+    with self.assertRaisesRegex(ValueError, "use_pallas_grouped_mm"):
+      TpuGroupedExperts.Config(
+          dim=256,
+          hidden_dim=256,
+          num_experts=4,
+          use_pallas_grouped_mm=False,
+          use_gmm_v2=True,
+      ).build()
+    with self.assertRaisesRegex(ValueError, "silu"):
+      TpuGroupedExperts.Config(
+          dim=256,
+          hidden_dim=256,
+          num_experts=4,
+          activation="gelu_tanh",
+          use_pallas_grouped_mm=True,
+          use_gmm_v2=True,
+      ).build()
+    with self.assertRaisesRegex(ValueError, "use_fp8_grouped_mm"):
+      TpuGroupedExperts.Config(
+          dim=256,
+          hidden_dim=256,
+          num_experts=4,
+          use_pallas_grouped_mm=True,
+          use_fp8_grouped_mm=True,
+          use_gmm_v2=True,
+      ).build()
 
 
 if __name__ == "__main__":

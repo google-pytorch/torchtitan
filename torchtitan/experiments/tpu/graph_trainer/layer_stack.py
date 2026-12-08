@@ -56,7 +56,7 @@ from torch.distributed.tensor import DTensor, Shard
 from torch.func import functional_call
 
 from torchtitan.config import derive
-from torchtitan.experiments.tpu.components.attention import (
+from torchtitan.experiments.tpu.components.unflatten_shim import (
     get_unflatten_seq_len,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (

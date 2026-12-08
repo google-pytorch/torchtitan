@@ -410,6 +410,73 @@ class TestFullRematWithSaves(unittest.TestCase):
                     {node.meta["recompute"] for node in unshards}, {expected}
                 )
 
+    def test_reshard_after_forward_modules_recompute_only_matched(
+        self,
+    ) -> None:
+        """Hybrid ZeRO-2/ZeRO-3: only the matched modules' gathers recompute."""
+        gm = _trace_simple_fsdp_graph()
+        unshards = _find_fsdp_unshard_save_nodes(gm)
+        by_layer = {_get_layer_id(node): node for node in unshards}
+        self.assertEqual(set(by_layer), {0, 1})
+
+        full_remat_with_saves(
+            gm,
+            SimpleNamespace(
+                parallelism=_parallelism("never"),
+                compile=SimpleNamespace(
+                    fsdp_reshard_after_forward_modules=("layers.1",)
+                ),
+            ),
+            save_nodes=(),
+        )
+
+        self.assertEqual(by_layer[0].meta["recompute"], CheckpointPolicy.MUST_SAVE)
+        self.assertEqual(by_layer[1].meta["recompute"], CheckpointPolicy.MUST_RECOMPUTE)
+
+    def test_reshard_after_forward_modules_off_or_zero3_is_unchanged(
+        self,
+    ) -> None:
+        for reshard_after_forward, patterns, expected in (
+            ("never", (), CheckpointPolicy.MUST_SAVE),
+            ("always", ("layers.1",), CheckpointPolicy.MUST_RECOMPUTE),
+        ):
+            with self.subTest(
+                reshard_after_forward=reshard_after_forward, patterns=patterns
+            ):
+                gm = _trace_simple_fsdp_graph()
+                unshards = _find_fsdp_unshard_save_nodes(gm)
+                full_remat_with_saves(
+                    gm,
+                    SimpleNamespace(
+                        parallelism=_parallelism(reshard_after_forward),
+                        compile=SimpleNamespace(
+                            fsdp_reshard_after_forward_modules=patterns
+                        ),
+                    ),
+                    save_nodes=(),
+                )
+                self.assertEqual(
+                    {node.meta["recompute"] for node in unshards}, {expected}
+                )
+
+    def test_reshard_after_forward_modules_unmatched_pattern_raises(
+        self,
+    ) -> None:
+        gm = _trace_simple_fsdp_graph()
+        with self.assertRaisesRegex(ValueError, "matches no FSDP all-gather"):
+            full_remat_with_saves(
+                gm,
+                SimpleNamespace(
+                    parallelism=_parallelism("never"),
+                    compile=SimpleNamespace(
+                        fsdp_reshard_after_forward_modules=(
+                            "layers.*.moe.routed_experts.inner_experts",
+                        )
+                    ),
+                ),
+                save_nodes=(),
+            )
+
 
 def _router_topks(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
     return [

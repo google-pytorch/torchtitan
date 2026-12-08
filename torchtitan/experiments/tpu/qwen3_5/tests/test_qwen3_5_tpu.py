@@ -2488,6 +2488,61 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     cfg.libtpu_init_flags = base.libtpu_init_flags
     self.assertEqual(repr(cfg), repr(base))
 
+  def test_397b_4k_hybrid_fsdp_expert_reshard_validation(self):
+    """``compile.fsdp_reshard_after_forward_modules``: ZeRO-3 experts only."""
+    experts = "layers.*.moe.routed_experts.inner_experts"
+    base = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
+    # Off by default: the recipe stays pure ZeRO-2.
+    self.assertEqual(base.compile.fsdp_reshard_after_forward_modules, ())
+    self.assertEqual(base.parallelism.fsdp_reshard_after_forward, "never")
+
+    parsed = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3_5",
+        "--config=qwen35_moe_397b_4k_ep16_benchmark",
+        "--parallelism.expert_parallel_degree=8",
+        "--compile.fsdp_reshard_after_forward_modules",
+        experts,
+        "--compile.graph_split.pipeline_kinds",
+        "ag",
+        "rs",
+    ])
+    self.assertEqual(
+        parsed.compile.fsdp_reshard_after_forward_modules, (experts,)
+    )
+    apply_tpu_graph_trainer_model_transforms(parsed)
+
+    def rejected(message, **overrides):
+      cfg = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
+      cfg.compile.fsdp_reshard_after_forward_modules = (experts,)
+      for path, value in overrides.items():
+        section, name = path.split("__")
+        setattr(getattr(cfg, section), name, value)
+      with self.assertRaisesRegex(ValueError, message):
+        apply_tpu_graph_trainer_model_transforms(cfg)
+
+    rejected(
+        "already reshards", parallelism__fsdp_reshard_after_forward="always"
+    )
+    rejected("requires compile.memory_policy", compile__memory_policy="full")
+    rejected(
+        "Duplicate entries",
+        compile__fsdp_reshard_after_forward_modules=(experts, experts),
+    )
+    rejected(
+        "empty pattern", compile__fsdp_reshard_after_forward_modules=(" ",)
+    )
+    no_split = dataclasses.replace(
+        base.compile.graph_split,
+        enabled=False,
+        backward_partition_mode="none",
+        forward_layers_per_executable=-1,
+        forward_prefetch_parameter_gathers=False,
+        pipeline_kinds=None,
+    )
+    rejected(
+        "requires compile.graph_split.enabled", compile__graph_split=no_split
+    )
+
   def test_ep_recipes(self):
     """Tests the 35B-A3B and 397B-A17B expert-parallel recipes."""
     cfg_35b = config_registry.qwen35_moe_35b_split_tokamax_ep_benchmark()

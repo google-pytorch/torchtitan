@@ -244,18 +244,29 @@ class GraphSplitTest(absltest.TestCase):
       *,
       fsdp_reshard_after_forward: str,
       before_split=None,
+      reshard_modules: tuple[str, ...] = (),
   ):
-    """Apply full remat, then split the real joint trace at fwd/bwd."""
-    _full_memory_policy_pass(
-        traced.gm,
-        config=SimpleNamespace(
-            compile=SimpleNamespace(full_recompute_save_ops=""),
-            parallelism=SimpleNamespace(
-                fsdp_reshard_after_forward=fsdp_reshard_after_forward,
-                pipeline_parallel_degree=1,
-            ),
+    """Apply full remat, then split the real joint trace at fwd/bwd.
+
+    ``reshard_modules`` applies TPU full remat with
+    ``compile.fsdp_reshard_after_forward_modules`` (hybrid ZeRO-2/ZeRO-3).
+    """
+    config = SimpleNamespace(
+        compile=SimpleNamespace(
+            full_recompute_save_ops="",
+            fsdp_reshard_after_forward_modules=reshard_modules,
+        ),
+        parallelism=SimpleNamespace(
+            fsdp_reshard_after_forward=fsdp_reshard_after_forward,
+            pipeline_parallel_degree=1,
         ),
     )
+    if reshard_modules:
+      tpu_memory_policy_lib.full_remat_with_saves(
+          traced.gm, config, save_nodes=()
+      )
+    else:
+      _full_memory_policy_pass(traced.gm, config=config)
     selective_activation_remat_pass(traced.gm)
     if before_split is not None:
       before_split(traced.gm)
@@ -270,6 +281,7 @@ class GraphSplitTest(absltest.TestCase):
       model_cls: type[nn.Module] = _ToyTransformer,
       before_split=None,
       dim_collectives: bool = False,
+      reshard_modules: tuple[str, ...] = (),
   ):
     """Trace the shared model through real SimpleFSDP with fake collectives.
 
@@ -304,6 +316,7 @@ class GraphSplitTest(absltest.TestCase):
             fsdp_reshard_after_forward=fsdp_reshard_after_forward,
             model_cls=model_cls,
             before_split=before_split,
+            reshard_modules=reshard_modules,
         )
 
     self.assertFalse(dist.is_initialized())
@@ -331,7 +344,66 @@ class GraphSplitTest(absltest.TestCase):
         traced,
         fsdp_reshard_after_forward=fsdp_reshard_after_forward,
         before_split=before_split,
+        reshard_modules=reshard_modules,
     )
+
+  def test_hybrid_zero2_zero3_pipelines_ag_where_it_exists(self):
+    """Hybrid ZeRO-2/ZeRO-3: "ag" pipelining applies to resharded layers.
+
+    With ``compile.fsdp_reshard_after_forward_modules`` only the matched
+    layers re-gather their parameters in backward. The strict default still
+    requires an AG for every layer; ``require_ag_every_layer=False`` pipelines
+    the AGs that exist and still requires every layer's RS.
+    """
+    for resharded_layer in (0, 1):
+      with self.subTest(resharded_layer=resharded_layer):
+        backward = self._trace_simple_fsdp(
+            n_layers=2,
+            fsdp_reshard_after_forward="never",
+            reshard_modules=(f"layers.{resharded_layer}",),
+        ).backward_graph
+        with self.assertRaisesRegex(
+            ValueError, "requires AG and RS ownership for every layer"
+        ):
+          split_backward_graph_by_layer(
+              backward, n_layers=2, pipeline_collectives=True
+          )
+        hybrid = split_backward_graph_by_layer(
+            backward,
+            n_layers=2,
+            pipeline_collectives=True,
+            require_ag_every_layer=False,
+        )
+        self.assertEqual(
+            set(hybrid.collective_layer_to_partition["ag"]), {resharded_layer}
+        )
+        self.assertEqual(
+            set(hybrid.collective_layer_to_partition["rs"]), {0, 1}
+        )
+        self._assert_collective_chains_are_atomic(
+            backward, hybrid.partition_map
+        )
+
+    # Pure ZeRO-2 has no backward AG at all, so "ag" pipelining stays an
+    # error, with a hint, even when layers may lack an AG.
+    zero2_backward = self._trace_simple_fsdp(
+        n_layers=2, fsdp_reshard_after_forward="never"
+    ).backward_graph
+    with self.assertRaisesRegex(ValueError, "no parameter all-gathers"):
+      split_backward_graph_by_layer(
+          zero2_backward,
+          n_layers=2,
+          pipeline_collectives=True,
+          require_ag_every_layer=False,
+      )
+    rs_only = split_backward_graph_by_layer(
+        zero2_backward,
+        n_layers=2,
+        pipeline_collectives=True,
+        pipeline_kinds=("rs",),
+        require_ag_every_layer=False,
+    )
+    self.assertEqual(set(rs_only.collective_layer_to_partition["rs"]), {0, 1})
 
   def _assert_collective_chains_are_atomic(
       self,

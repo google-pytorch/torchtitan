@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from torch import nn
+from torchtitan.distributed.fsdp import get_fsdp_reshard_after_forward_policy
 from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     GraphTrainerMemoryPolicy,
@@ -219,6 +220,18 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # saved values of this many GatedDeltaNet layers not kept in HBM to CPU host
   # RAM (evenly spaced). Slower than keeping them in HBM in measured runs.
   offload_gdn_layers: int = 0
+  # Hybrid ZeRO-2/ZeRO-3 (experimental). With ZeRO-2
+  # (``parallelism.fsdp_reshard_after_forward`` resolving to no reshard), the
+  # SimpleFSDP parameter all-gathers of modules whose FQN matches one of these
+  # component-wise fnmatch patterns are not saved for backward but recomputed
+  # there, i.e. those modules run ZeRO-3 while every other module stays
+  # ZeRO-2. Example, routed experts only:
+  # --compile.fsdp_reshard_after_forward_modules \
+  #   'layers.*.moe.routed_experts.inner_experts'
+  # Needs memory_policy 'tpu_selective' or 'tpu_selective_and_offload'
+  # without scan, and graph_split or fsdp_barrier_policy (as ZeRO-3 does).
+  # Each pattern must match at least one all-gather. Empty: off.
+  fsdp_reshard_after_forward_modules: tuple[str, ...] = ()
 
 
 def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
@@ -273,6 +286,52 @@ def _validate_graph_split(config: "TpuGraphTrainer.Config") -> None:
     raise ValueError(
         "compile.graph_split.pipeline_kinds is empty, which gives the "
         "by_layer layout; use backward_partition_mode='by_layer'"
+    )
+
+
+def _validate_fsdp_reshard_after_forward_modules(
+    config: "TpuGraphTrainer.Config",
+) -> None:
+  """Rejects ``compile.fsdp_reshard_after_forward_modules`` no-op/unsafe uses."""
+  compile_config = config.compile
+  patterns = compile_config.fsdp_reshard_after_forward_modules
+  if not patterns:
+    return
+  name = "compile.fsdp_reshard_after_forward_modules"
+  if any(not pattern.strip() for pattern in patterns):
+    raise ValueError(f"{name} has an empty pattern: {list(patterns)}")
+  if len(set(patterns)) != len(patterns):
+    raise ValueError(f"Duplicate entries in {name}: {list(patterns)}")
+  if compile_config.memory_policy not in (
+      "tpu_selective",
+      "tpu_selective_and_offload",
+  ):
+    raise ValueError(
+        f"{name} requires compile.memory_policy='tpu_selective' or "
+        f"'tpu_selective_and_offload', got {compile_config.memory_policy!r}"
+    )
+  if compile_config.use_scan_layers:
+    raise ValueError(f"{name} does not support --compile.use-scan-layers")
+  parallelism = config.parallelism
+  if get_fsdp_reshard_after_forward_policy(
+      parallelism.fsdp_reshard_after_forward,
+      pp_enabled=parallelism.pipeline_parallel_degree > 1,
+  ):
+    raise ValueError(
+        f"{name} selects modules to reshard under ZeRO-2, but "
+        "parallelism.fsdp_reshard_after_forward="
+        f"{parallelism.fsdp_reshard_after_forward!r} already reshards every "
+        "module; use 'never'"
+    )
+  if (
+      not compile_config.graph_split.enabled
+      and compile_config.fsdp_barrier_policy == "none"
+  ):
+    raise ValueError(
+        f"{name} requires compile.graph_split.enabled or "
+        "compile.fsdp_barrier_policy='prefetch'/'interleave'; without one, "
+        "XLA can merge forward and recomputed all-gathers and retain full "
+        "parameters through backward."
     )
 
 
@@ -391,6 +450,7 @@ def apply_tpu_graph_trainer_model_transforms(
   """
   _validate_fsdp_allreduce_slice(config)
   _validate_graph_split(config)
+  _validate_fsdp_reshard_after_forward_modules(config)
 
   compile_config = config.compile
   if compile_config.pass_pipeline != "tpu":

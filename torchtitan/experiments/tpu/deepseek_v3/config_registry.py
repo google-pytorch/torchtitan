@@ -84,6 +84,12 @@ _DSV3_671B_OFFLOAD_FLAGS = tpu_flags.merge_flags(
     },
 )
 
+# TPU v6e only. The expert matmul tiles in `_deepseek_v3_671b_fsdp` are sized
+# for a TPU7x core's 64 MiB of VMEM: W2's forward holds a [1024, 7168] bf16
+# weight block (14 MiB, 28 double-buffered) and needs 58 MiB in all, over
+# v6e's 32 MiB default scoped limit (E1001 CompileTimeScopedVmemOom).
+_V6E_FLAGS = tpu_flags.merge_flags({"xla_tpu_scoped_vmem_limit_kib": 65536})
+
 
 def _tpu_moe_converters() -> list:
   return [
@@ -370,12 +376,16 @@ def deepseek_v3_671b_proxy() -> TpuGraphTrainer.Config:
   32 routed experts at 1 x 4096 tokens per rank keep the routed rows per expert
   per rank (4096 x 8 / 32 = 1,024) equal to the full model's at 128 chips
   (8 x 4096 x 8 / 256). 64 experts (11.6B params, ~23 GB/chip of fp32 states)
-  ran out of HBM on 32 GB v6e chips. libtpu defaults: the tpu7x flags do not
-  apply here.
+  ran out of HBM on 32 GB v6e chips. The tpu7x flags do not apply here; the
+  only libtpu flag is the scoped VMEM limit (``_V6E_FLAGS``).
   """
-  return _deepseek_v3_671b_fsdp(
+  config = _deepseek_v3_671b_fsdp(
       num_moe_layers=3, num_experts=32, seqs_per_rank=1
   )
+  config.libtpu_init_flags = tpu_flags.merge_flags(
+      config.libtpu_init_flags, _V6E_FLAGS
+  )
+  return config
 
 
 def _scale_to_tpu7x_slice(

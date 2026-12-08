@@ -202,8 +202,8 @@ def _sort_slots_by_expert(
 ) -> tuple[jax.Array, jax.Array]:
   """Stable sort of the routed slots by expert id, padding routes last.
 
-  A router that masks padding tokens (``token_mask``) marks their routes with
-  an id past the last expert (``num_experts + 1``). They are clamped to the
+  A router that masks padding tokens (``padding_mask_T``) marks their routes
+  with an id past the last expert (``num_experts + 1``). They are clamped to the
   sentinel ``num_experts`` so they sort after every real expert, take no slot
   in any rank's window and count toward no expert. The packed sort key must
   also reserve the sentinel's bits: with ``max_key = num_experts - 1`` an id of

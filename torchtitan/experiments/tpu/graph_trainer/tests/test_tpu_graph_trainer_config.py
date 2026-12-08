@@ -1170,6 +1170,12 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       self.assertEqual(config.libtpu_init_flags["xla_tpu_dvfs_p_state"], "7")
       # Each layer's gradients reduce-scatter in bf16 inside its own executable.
       self.assertEqual(config.training.mixed_precision_reduce, "bfloat16")
+    else:
+      # TPU v6e: the TPU7x-sized expert tiles need more than v6e's 32 MiB
+      # default scoped VMEM (58 MiB in W2's forward), and nothing else.
+      self.assertEqual(
+          config.libtpu_init_flags, {"xla_tpu_scoped_vmem_limit_kib": "65536"}
+      )
     split = config.compile.graph_split
     self.assertEqual(split.backward_partition_mode, "by_layer")
     self.assertEqual(config.compile.memory_policy, "full_and_offload")

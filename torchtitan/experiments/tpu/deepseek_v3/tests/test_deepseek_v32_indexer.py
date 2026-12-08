@@ -98,6 +98,27 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     cross_document = segment_ids[:, :, None] != segment_ids[:, None, :]
     self.assertFalse((mask & cross_document).any())
 
+  def test_bit_search_threshold_matches_sort(self):
+    seq_len = 3 * self.topk
+    segment_ids = torch.zeros(1, seq_len, dtype=torch.int32)
+    segment_ids[:, seq_len // 3 :] = 1
+    allowed = allowed_keys(seq_len, segment_ids, torch.device("cpu"))
+    indexer = self.attention.indexer
+    bits = dataclasses.replace(
+        self.attention_config.indexer, threshold_search="bits"
+    ).build()
+    for dtype in (torch.float32, torch.bfloat16):
+      # Rounded scores tie often, and both zeros appear, as after relu and a
+      # signed weighted sum.
+      score = (torch.randn(2, seq_len, seq_len) * 4).round().to(dtype)
+      score[0, :, ::5] = -0.0
+      with self.subTest(dtype=dtype):
+        torch.testing.assert_close(
+            bits.topk_mask(score, allowed), indexer.topk_mask(score, allowed)
+        )
+    with self.assertRaisesRegex(ValueError, "16- or 32-bit"):
+      bits.topk_mask(torch.zeros(1, seq_len, seq_len, dtype=torch.float64), allowed)
+
   def test_masked_attention_matches_causal_sdpa(self):
     batch, seq_len, heads, head_dim = 2, 24, 4, 16
     q, k, v = (torch.randn(batch, seq_len, heads, head_dim) for _ in range(3))

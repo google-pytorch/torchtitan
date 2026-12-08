@@ -457,6 +457,11 @@ class TpuRoEDispatchMetadata(TpuEpDispatchMetadata):
   gather_block_size: int
   reduce_block_size: int
   zero_pad_tail: bool
+  # Token layout that dispatch resolved from `roe_3d_tokens`: the all-gathered
+  # tokens (and the overflow tail's `x_all_G`) are `[G, D // 128, 128]` when
+  # True and `[G, D]` when False. Combine and the overflow tail use the same
+  # layout for the partial sum they reduce-scatter.
+  tokens_3d: bool = False
 
 
 def _ring_of_experts_unavailable_message(reason: str) -> str:
@@ -777,11 +782,16 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # relayouts the all-gathered `[EP * T, D]` buffer before the dispatch
     # gather and the combine's output before the reduce-scatter (and both
     # again in backward); with the 3D view only the rank-local `[T, D]`
-    # tokens are relayouted. Pure layout change: values are identical. On by
-    # default: the 2D path's extra `[EP * T, D]` relayout temporaries cost
-    # HBM (enough to push a 397B-A17B EP = 8 step out of memory) and time.
-    # Set False to opt out.
-    roe_3d_tokens: bool = True
+    # tokens are relayouted. Pure layout change: values are identical.
+    # - None (the default): automatic. Each dispatch picks the 3D view iff
+    #   `(D // 128)` is a multiple of the dtype's packed sublane tile (16 for
+    #   BF16, 8 for FP32; `ragged_gather_tc.roe_3d_tokens_unpadded`), so the
+    #   3D view tiles without padding and the collectives move no extra
+    #   bytes. E.g. BF16 D = 4096 (Qwen3.5-397B-A17B, where the 2D path's
+    #   extra `[EP * T, D]` relayout temporaries pushed an EP = 8 step out of
+    #   HBM and cost time) runs 3D; BF16 D = 3072 runs 2D.
+    # - True / False: always the 3D / 2D view.
+    roe_3d_tokens: bool | None = None
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
     # values up to FP32 summation order: combine's argsort orders each token's
@@ -931,6 +941,18 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         metadata.overflow_activation,
         metadata.overflow_weight_grad_sinks,
     )
+
+  def _resolve_roe_3d_tokens(self, hidden_dim: int, itemsize: int) -> bool:
+    """The Ring-of-Experts token layout for this dispatch (see ``Config``)."""
+    if self.roe_3d_tokens is not None:
+      return self.roe_3d_tokens
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+        roe_3d_tokens_unpadded,
+    )
+    # pylint: enable=g-import-not-at-top
+
+    return roe_3d_tokens_unpadded(hidden_dim, itemsize)
 
   def enable_row_scale_dispatch(self) -> None:
     """Requests per-row routing weights in EP dispatch metadata for ``scale_before_down_proj``."""
@@ -1113,6 +1135,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       topk_scores_TK: torch.Tensor,
       cap: int,
       num_local_experts: int,
+      *,
+      tokens_3d: bool,
   ) -> tuple[torch.Tensor, torch.Tensor, TpuRoEDispatchMetadata]:
     """Zero-token Ring-of-Experts dispatch: no collectives and no kernels.
 
@@ -1148,6 +1172,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         gather_block_size=self.roe_gather_block_size,
         reduce_block_size=self.roe_reduce_block_size,
         zero_pad_tail=self.roe_zero_pad_tail,
+        tokens_3d=tokens_3d,
     )
     return (
         x_TD.new_zeros((cap, x_TD.shape[1])),
@@ -1205,8 +1230,14 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     )
     is_capped = cap < worst_case_cap
 
+    # Resolved once here and carried on the metadata, so combine and the
+    # overflow tail use the layout this dispatch all-gathered.
+    tokens_3d = self._resolve_roe_3d_tokens(hidden_dim, x_TD.element_size())
+
     if num_tokens == 0:
-      return self._empty_ring_of_experts_dispatch(x_TD, topk_scores_TK, cap, e)
+      return self._empty_ring_of_experts_dispatch(
+          x_TD, topk_scores_TK, cap, e, tokens_3d=tokens_3d
+      )
 
     with maybe_set_sparse_mesh():
       pg = self.ep_mesh.get_group()
@@ -1306,11 +1337,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         self._record_dropped_count(x_TD, dropped_count, overflow_count)
 
       with annotate_region(MOE_EP_DISPATCH):
-        # With `roe_3d_tokens`, all-gather the `[T, D // 128, 128]` view: the
+        # With the 3D layout, all-gather the `[T, D // 128, 128]` view: the
         # result is `[G, D // 128, 128]`, the gather kernel's input layout.
         x_ep = (
             x_TD.reshape(num_tokens, hidden_dim // 128, 128)
-            if self.roe_3d_tokens
+            if tokens_3d
             else x_TD
         )
         x_all_GD = _EpAllGather.apply(x_ep, self.ep_mesh, pg)
@@ -1351,6 +1382,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           gather_block_size=gather_block,
           reduce_block_size=reduce_block,
           zero_pad_tail=self.roe_zero_pad_tail,
+          tokens_3d=tokens_3d,
           overflow=self._overflow_routing(
               overflow_tables,
               x_all_GD,
@@ -1398,7 +1430,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             top_k=self.top_k,
             gather_block_size=metadata.gather_block_size,
             reduce_block_size=metadata.reduce_block_size,
-            out_3d=self.roe_3d_tokens,
+            out_3d=metadata.tokens_3d,
         )
       else:
         partial_GD = roe_unsort_combine(
@@ -1415,11 +1447,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             gather_block_size=metadata.gather_block_size,
             reduce_block_size=metadata.reduce_block_size,
             zero_pad_tail=metadata.zero_pad_tail,
-            out_3d=self.roe_3d_tokens,
+            out_3d=metadata.tokens_3d,
         )
       partial_GD = self._apply_overflow_tail(partial_GD, metadata)
-      # With `roe_3d_tokens`, `partial_GD` is `[G, D // 128, 128]`: reduce-
-      # scatter it in that layout and reshape only this rank's tokens back.
+      # With the 3D layout (`metadata.tokens_3d`), `partial_GD` (and the
+      # overflow tail's sum) is `[G, D // 128, 128]`: reduce-scatter it in
+      # that layout and reshape only this rank's tokens back.
       out_TD = _EpReduceScatter.apply(partial_GD, self.ep_mesh, pg)
       return out_TD.reshape(x_TD.shape)
 

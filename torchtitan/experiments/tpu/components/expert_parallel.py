@@ -90,8 +90,10 @@ def use_expert_parallel(
       unpaired ones, so it is safe on EP's static-size receive buffers.
     roe_3d_tokens: Optional override for running the Ring-of-Experts token
       all-gather and combine reduce-scatter on the 3D ``[T, D // 128, 128]``
-      token view (``TpuAllToAllTokenDispatcher.Config.roe_3d_tokens``);
-      ``None`` preserves the dispatcher's setting.
+      token view (``TpuAllToAllTokenDispatcher.Config.roe_3d_tokens``):
+      ``True`` / ``False`` force the 3D / 2D view; ``None`` preserves the
+      dispatcher's setting (by default automatic: 3D when ``D // 128`` is a
+      multiple of the dtype's packed sublane tile).
   """
   if ep_degree > 1:
     # TpuRoutedExperts binds the EP rank buffer in `parallelize`.

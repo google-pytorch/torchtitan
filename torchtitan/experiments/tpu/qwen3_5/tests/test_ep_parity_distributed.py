@@ -153,19 +153,21 @@ class EpParityDistributedTest(
           ],
       ),
       ("_ep2_chunk4", 2, ["--tpu_config.ep_token_chunks=4"]),
-      # The other cases run the default 3D `[T, D // 128, 128]` token layout
-      # through the EP all-gather and combine reduce-scatter; these opt out to
-      # the 2D `[T, D]` layout: plain, and the 397B recipe's combination.
-      ("_ep2_roe_2d_tokens", 2, ["--tpu_config.ep_roe_3d_tokens=False"]),
+      # The debug model's D = 256 (D // 128 = 2 rows, under the packed tile)
+      # resolves the automatic `roe_3d_tokens` to the 2D `[T, D]` layout in
+      # the other cases; these force the 3D `[T, D // 128, 128]` layout through
+      # the EP all-gather and combine reduce-scatter: plain, and the 397B
+      # recipe's combination.
+      ("_ep2_roe_3d_tokens", 2, ["--tpu_config.ep_roe_3d_tokens=True"]),
       (
-          "_ep4_chunk4_w2_roe_2d_tokens",
+          "_ep4_chunk4_w2_roe_3d_tokens",
           4,
           [
               _PALLAS_GMM_CONFIG,
               "--tpu_config.ep_transport=ring_of_experts",
               "--tpu_config.ep_token_chunks=4",
               "--tpu_config.ep_scale_before_down_proj=True",
-              "--tpu_config.ep_roe_3d_tokens=False",
+              "--tpu_config.ep_roe_3d_tokens=True",
           ],
       ),
       (

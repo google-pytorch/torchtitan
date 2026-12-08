@@ -5,6 +5,20 @@ multi-process CPU (gloo) tests use ``ReferenceRoETokenDispatcher``, which
 swaps in the pure-PyTorch reference dispatch and combine and keeps the
 production transport selection, capacity, dropped-route, row-scale, and
 ragged all-to-all logic.
+
+``RoeTokenLayoutTest`` instead runs the production
+``TpuAllToAllTokenDispatcher`` Ring-of-Experts dispatch and combine (EP
+all-gather, reduce-scatter, autograd) with the ``ragged_gather_tc`` entry
+points replaced by pure-PyTorch fakes (``_fake_roe_kernels``, patched into
+``sys.modules``; the dispatcher imports the kernels lazily). The fakes assert
+the exact token layout they receive (``[G, D // 128, 128]`` for the 3D view,
+``[G, D]`` for 2D) and the test records the tensors the EP collectives move,
+so it checks the dispatcher's layout plumbing, the resolved
+``roe_3d_tokens`` layout, autograd through the reshapes, and parity with the
+EP = 1 dispatcher. It does not test the kernels' own 3D numerics: the fakes
+treat both layouts alike, so 3D-vs-2D bit-exactness of the Pallas kernels is
+covered on TPU by
+``kernels/tests/test_ragged_gather_tc.py::test_3d_token_layout_matches_2d_bit_exactly``.
 """
 
 from dataclasses import dataclass, replace
@@ -214,6 +228,11 @@ class RoeEpParityTest(parameterized.TestCase):
 _RAGGED_GATHER_TC = "torchtitan.experiments.tpu.kernels.ragged_gather_tc"
 
 
+def _token_shape(g: int, dim: int, tokens_3d: bool) -> tuple[int, ...]:
+    """The Pallas kernels' token layout: ``[g, D // 128, 128]`` or ``[g, D]``."""
+    return (g, dim // 128, 128) if tokens_3d else (g, dim)
+
+
 def _fake_roe_kernels(layouts: list) -> types.ModuleType:
     """Pure-PyTorch stand-in for the Ring-of-Experts entry points of ``ragged_gather_tc``.
 
@@ -221,12 +240,19 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
     3D ``[G, D // 128, 128]`` token layout, so CPU (gloo) tests can run the
     production ``TpuAllToAllTokenDispatcher`` Ring-of-Experts dispatch and
     combine: its EP all-gather, reduce-scatter, token layouts and autograd.
+    The gather asserts its input is exactly ``[G, D // 128, 128]`` (3D) or
+    ``[G, D]`` (2D), with ``D`` taken from the expert buffer it fills.
     The kernels' own 3D-vs-2D bit-exactness is covered on TPU by
     ``test_ragged_gather_tc.test_3d_token_layout_matches_2d_bit_exactly``.
-    ``layouts`` records the token layout each gather / reduce saw.
+    ``layouts`` records the full shape of each gather input and reduce output.
     """
     fake = types.ModuleType(_RAGGED_GATHER_TC)
     fake.SCALE_DSCORE_BLOCK_ROWS = 1
+
+    def roe_3d_tokens_unpadded(hidden_dim, itemsize):
+        # Same rule as the kernel module's helper (unit-tested against it in
+        # `RoeTokenLayoutTest.test_auto_layout_resolution`).
+        return (hidden_dim // 128) % (8 * max(1, 4 // itemsize)) == 0
 
     def safe_gather_block_size(
         hidden_dim, itemsize, requested_block_size=1024, *, out_2d=False
@@ -289,15 +315,22 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
         x_all_GD, token_ids_sorted_cap, start_count_2, *routing, cap, **kwargs
     ):
         del routing, kwargs
-        layouts.append(("gather", x_all_GD.dim()))
-        rows = x_all_GD.reshape(x_all_GD.shape[0], -1).index_select(
+        layouts.append(("gather", tuple(x_all_GD.shape)))
+        g = x_all_GD.shape[0]
+        dim = x_all_GD[0].numel()
+        # The real kernel needs exactly one of these two layouts; e.g. a
+        # `[G, 128, D // 128]` or `[G, D // 256, 256]` view must not pass.
+        assert tuple(x_all_GD.shape) in (
+            _token_shape(g, dim, True),
+            _token_shape(g, dim, False),
+        ), tuple(x_all_GD.shape)
+        rows = x_all_GD.reshape(g, -1).index_select(
             0, token_ids_sorted_cap.long()
         )
         valid = _valid_rows(cap, start_count_2)
         return torch.where(valid, rows, torch.zeros_like(rows))
 
     def _unsort(routed_RD, weight_R, token_ids_sorted_cap, start_count_2, g, out_3d):
-        layouts.append(("reduce", 3 if out_3d else 2))
         rows = routed_RD.float()
         if weight_R is not None:
             rows = rows * weight_R.float().unsqueeze(-1)
@@ -306,8 +339,11 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
         out = rows.new_zeros(g, rows.shape[-1]).index_add(
             0, token_ids_sorted_cap.long(), rows
         )
-        out = out.to(routed_RD.dtype)
-        return out.reshape(g, -1, 128) if out_3d else out
+        out = out.to(routed_RD.dtype).reshape(
+            _token_shape(g, rows.shape[-1], out_3d)
+        )
+        layouts.append(("reduce", tuple(out.shape)))
+        return out
 
     def roe_unsort_combine(
         routed_output_RD,
@@ -356,6 +392,7 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
         return torch.where(valid, scales, torch.zeros_like(scales))
 
     for fn in (
+        roe_3d_tokens_unpadded,
         safe_gather_block_size,
         safe_reduce_block_size,
         roe_gather_out_2d,
@@ -382,9 +419,14 @@ class _CpuRoETokenDispatcher(TpuAllToAllTokenDispatcher):
         return None
 
 
-def _run_roe_3d_vs_2d_tokens(device, rank, world_size, scale_before_down_proj):
-    num_experts, top_k, tokens_per_rank, dim = 8, 2, 6, 256
+def _run_roe_3d_vs_2d_tokens(
+    device, rank, world_size, scale_before_down_proj, dim, auto_3d
+):
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    num_experts, top_k, tokens_per_rank = 8, 2, 6
     total_tokens = tokens_per_rank * world_size
+    g = total_tokens
     torch.manual_seed(11)
     global_x = torch.randn(total_tokens, dim, device=device)
     global_scores = 0.1 + torch.rand(total_tokens, top_k, device=device)
@@ -395,6 +437,13 @@ def _run_roe_3d_vs_2d_tokens(device, rank, world_size, scale_before_down_proj):
     local_counts = torch.bincount(local_ids.reshape(-1), minlength=num_experts)
     torch.manual_seed(300 + rank)
     local_grad = torch.randn(tokens_per_rank, dim, device=device)
+
+    def recording(fn, name, layouts):
+        def apply(t, *args):
+            layouts.append((name, tuple(t.shape)))
+            return fn.apply(t, *args)
+
+        return mock.Mock(apply=apply)
 
     def run(roe_3d_tokens):
         layouts = []
@@ -413,32 +462,58 @@ def _run_roe_3d_vs_2d_tokens(device, rank, world_size, scale_before_down_proj):
         dispatcher.bind_ep_rank_holder(holder)
         x = global_x[s:e].clone().requires_grad_()
         scores = global_scores[s:e].clone().requires_grad_()
-        with mock.patch.dict(
-            sys.modules, {_RAGGED_GATHER_TC: _fake_roe_kernels(layouts)}
+        with (
+            mock.patch.dict(
+                sys.modules, {_RAGGED_GATHER_TC: _fake_roe_kernels(layouts)}
+            ),
+            mock.patch.object(
+                td, "_EpAllGather", recording(td._EpAllGather, "ag", layouts)
+            ),
+            mock.patch.object(
+                td,
+                "_EpReduceScatter",
+                recording(td._EpReduceScatter, "rs", layouts),
+            ),
         ):
             routed, _, metadata = dispatcher.dispatch(
                 x, scores, local_ids, local_counts
             )
             assert isinstance(metadata, TpuRoEDispatchMetadata)
+            tokens_3d = auto_3d if roe_3d_tokens is None else roe_3d_tokens
+            assert metadata.tokens_3d is tokens_3d, metadata.tokens_3d
+            # Combine follows the layout dispatch resolved (carried on the
+            # metadata), not the dispatcher's current setting.
+            dispatcher.roe_3d_tokens = not tokens_3d
+            assert tuple(routed.shape[1:]) == (dim,)
             routed = routed * 1.5
             if scale_before_down_proj:
                 routed = routed * metadata.row_scale_R.unsqueeze(-1)
                 metadata = replace(metadata, row_scale_applied=True)
             out = dispatcher.combine(routed, metadata, x)
             out.backward(local_grad)
-        expected_layout = 3 if roe_3d_tokens else 2
+        assert tuple(out.shape) == (tokens_per_rank, dim)
+        assert tuple(x.grad.shape) == (tokens_per_rank, dim)
+        # The EP all-gather moves the rank-local tokens in the kernels' layout
+        # (then the scores), the gather kernel reads the all-gathered buffer
+        # in it, and combine reduce-scatters the reduce kernel's output in it.
         assert layouts == [
-            ("gather", expected_layout),
-            ("reduce", expected_layout),
+            ("ag", _token_shape(tokens_per_rank, dim, tokens_3d)),
+            ("ag", (tokens_per_rank, top_k)),
+            ("gather", _token_shape(g, dim, tokens_3d)),
+            ("reduce", _token_shape(g, dim, tokens_3d)),
+            ("rs", _token_shape(g, dim, tokens_3d)),
         ], layouts
         return out.detach(), x.grad, scores.grad
 
     out_3d, dx_3d, dscores_3d = run(True)
     out_2d, dx_2d, dscores_2d = run(False)
-    # Pure layout change: outputs and gradients are bit-identical.
-    torch.testing.assert_close(out_3d, out_2d, rtol=0, atol=0)
-    torch.testing.assert_close(dx_3d, dx_2d, rtol=0, atol=0)
-    torch.testing.assert_close(dscores_3d, dscores_2d, rtol=0, atol=0)
+    out_auto, dx_auto, dscores_auto = run(None)
+    # Pure layout change through the dispatcher's reshapes and collectives
+    # (the fakes compute both layouts alike): bit-identical results.
+    for got in ((out_2d, dx_2d, dscores_2d), (out_auto, dx_auto, dscores_auto)):
+        torch.testing.assert_close(got[0], out_3d, rtol=0, atol=0)
+        torch.testing.assert_close(got[1], dx_3d, rtol=0, atol=0)
+        torch.testing.assert_close(got[2], dscores_3d, rtol=0, atol=0)
 
     # Both match the single-rank (EP = 1) dispatcher on the global batch.
     ref_x = global_x.clone().requires_grad_()
@@ -464,25 +539,62 @@ def _run_roe_3d_vs_2d_tokens(device, rank, world_size, scale_before_down_proj):
 
 class RoeTokenLayoutTest(parameterized.TestCase):
 
-    def test_3d_tokens_is_the_default(self):
+    def test_roe_3d_tokens_defaults_to_auto(self):
         config = TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)
-        assert config.roe_3d_tokens is True
-        assert config.build().roe_3d_tokens is True
+        assert config.roe_3d_tokens is None
+        assert config.build().roe_3d_tokens is None
 
     @parameterized.parameters(
-        (2, False),
-        (2, True),
-        (4, False),
-        (4, True),
+        # (setting, dtype, hidden_dim, expected 3D)
+        (None, torch.bfloat16, 4096, True),  # 32 rows: 2 BF16 tiles.
+        (None, torch.bfloat16, 2048, True),  # 16 rows: 1 BF16 tile.
+        (None, torch.bfloat16, 3072, False),  # 24 rows: pads to 32.
+        (None, torch.bfloat16, 1024, False),  # 8 rows: pads to 16.
+        (None, torch.bfloat16, 128, False),
+        (None, torch.float32, 1024, True),  # 8 rows: 1 FP32 tile.
+        (None, torch.float32, 3072, True),  # 24 rows: 3 FP32 tiles.
+        (None, torch.float32, 256, False),  # 2 rows: pads to 8.
+        (None, torch.float32, 1152, False),  # 9 rows: pads to 16.
+        (True, torch.bfloat16, 3072, True),
+        (True, torch.float32, 256, True),
+        (False, torch.bfloat16, 4096, False),
+        (False, torch.float32, 1024, False),
+    )
+    def test_auto_layout_resolution(self, setting, dtype, hidden_dim, expected):
+        try:
+            from torchtitan.experiments.tpu.kernels import ragged_gather_tc as rgt
+        except ImportError as exc:  # pragma: no cover
+            self.skipTest(f"needs JAX: {exc}")
+        itemsize = torch.empty((), dtype=dtype).element_size()
+        dispatcher = TpuAllToAllTokenDispatcher.Config(
+            num_experts=8, top_k=2, roe_3d_tokens=setting
+        ).build()
+        assert dispatcher._resolve_roe_3d_tokens(hidden_dim, itemsize) is expected
+        if setting is None:
+            assert rgt.roe_3d_tokens_unpadded(hidden_dim, itemsize) is expected
+            # The CPU fake follows the same rule.
+            fake = _fake_roe_kernels([])
+            assert fake.roe_3d_tokens_unpadded(hidden_dim, itemsize) == expected
+
+    @parameterized.parameters(
+        # (ep_size, scale_before_down_proj, dim, auto picks 3D for FP32)
+        (2, False, 256, False),
+        (2, True, 256, False),
+        (4, False, 256, False),
+        (4, True, 256, False),
+        (2, False, 1024, True),
+        (4, True, 1024, True),
     )
     def test_roe_3d_tokens_matches_2d_bit_exactly(
-        self, ep_size, scale_before_down_proj
+        self, ep_size, scale_before_down_proj, dim, auto_3d
     ):
         distributed.run_distributed(
             ep_size,
             device_type.AcceleratorDeviceType.CPU,
             _run_roe_3d_vs_2d_tokens,
             scale_before_down_proj,
+            dim,
+            auto_3d,
         )
 
 
@@ -1094,7 +1206,8 @@ class UseExpertParallelTransportTest(parameterized.TestCase):
         )
         assert cfg.routed.token_dispatcher.ep_transport == expected
 
-    @parameterized.parameters((None, True), (True, True), (False, False))
+    # None keeps the dispatcher's setting: automatic (None) by default.
+    @parameterized.parameters((None, None), (True, True), (False, False))
     def test_use_expert_parallel_sets_roe_3d_tokens(self, override, expected):
         cfg = _routed_model_cfg(
             TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)

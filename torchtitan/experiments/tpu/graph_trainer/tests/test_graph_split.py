@@ -73,27 +73,38 @@ from torchtitan.experiments.tpu.graph_trainer.split_cpu_offload import (
 )
 
 
+def _all_gather_dim(
+    shard: torch.Tensor, dim: int, group_size: int, group_name: str
+) -> torch.Tensor:
+  return torch.cat([shard] * group_size, dim)
+
+
+def _reduce_scatter_dim(
+    grad: torch.Tensor,
+    reduce_op: str,
+    dim: int,
+    group_size: int,
+    group_name: str,
+) -> torch.Tensor:
+  return grad.chunk(group_size, dim)[0].clone()
+
+
+# CPU stand-ins with TorchTPU's schemas, so SimpleFSDP traces its dim-d
+# collectives off TPU and the traced graphs run on real CPU tensors.
 if not hasattr(torch.ops.tpu, "_all_gather_dim"):
-  # CPU stand-ins with TorchTPU's schemas, so SimpleFSDP traces its dim-d
-  # collectives off TPU.
-  def _all_gather_dim(
-      shard: torch.Tensor, dim: int, group_size: int, group_name: str
-  ) -> torch.Tensor:
-    return torch.cat([shard] * group_size, dim)
-
-  def _reduce_scatter_dim(
-      grad: torch.Tensor,
-      reduce_op: str,
-      dim: int,
-      group_size: int,
-      group_name: str,
-  ) -> torch.Tensor:
-    return grad.chunk(group_size, dim)[0].clone()
-
   for _impl in (_all_gather_dim, _reduce_scatter_dim):
     torch.library.custom_op(
         f"tpu::{_impl.__name__}", mutates_args=()
     )(_impl).register_fake(_impl)
+else:
+  # TorchTPU defines these ops with device and Meta kernels only; add CPU
+  # kernels where it has none.
+  _TPU_CPU_STAND_INS = torch.library.Library("tpu", "IMPL")
+  for _impl in (_all_gather_dim, _reduce_scatter_dim):
+    if not torch._C._dispatch_has_kernel_for_dispatch_key(
+        getattr(torch.ops.tpu, _impl.__name__).default.name(), "CPU"
+    ):
+      _TPU_CPU_STAND_INS.impl(_impl.__name__, _impl, "CPU")
 
 
 def _tpu_dim_replicate_compute(self, x):
@@ -118,6 +129,33 @@ class _ToyTransformer(nn.Module):
     inputs = torch.sin(inputs)
     for layer in self.layers:
       inputs = torch.relu(layer(inputs))
+    return inputs
+
+
+class _DeepToyLayer(nn.Module):
+  """A layer with several compute nodes, so pin fractions can differ."""
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.linear = nn.Linear(8, 8, bias=False)
+
+  def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+    hidden = self.linear(inputs)
+    for _ in range(3):
+      hidden = torch.relu(torch.sin(hidden) * inputs + hidden)
+    return hidden
+
+
+class _DeepToyTransformer(nn.Module):
+
+  def __init__(self, n_layers: int) -> None:
+    super().__init__()
+    self.layers = nn.ModuleList(_DeepToyLayer() for _ in range(n_layers))
+
+  def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+    inputs = torch.sin(inputs)
+    for layer in self.layers:
+      inputs = layer(inputs)
     return inputs
 
 
@@ -1175,6 +1213,88 @@ class GraphSplitTest(absltest.TestCase):
   def _barrier_count(self, chunked):
     return len(self._barrier_nodes(chunked))
 
+  def _assert_barrier_wiring(self, pinned, unpinned):
+    """Each barrier output feeds exactly the original users of its input.
+
+    For every barrier, its inputs (pivot first, then the pinned waits) are read
+    only by the barrier, ``getitem(barrier, i)`` exists once per input, and its
+    users are (by node name) the users of ``barrier.args[i]`` in the unpinned
+    split, so no value is swapped even when shapes match.
+    """
+    wired = 0
+    for call in pinned.module.graph.nodes:
+      if call.op != "call_module":
+        continue
+      child = pinned.module.get_submodule(call.target)
+      ref = {
+          n.name: n
+          for n in unpinned.module.get_submodule(call.target).graph.nodes
+      }
+      for barrier in child.graph.nodes:
+        if barrier.target is not _optimization_barrier:
+          continue
+        outs = {}
+        for user in barrier.users:
+          self.assertIs(user.target, operator.getitem)
+          self.assertIs(user.args[0], barrier)
+          self.assertNotIn(user.args[1], outs)
+          outs[user.args[1]] = user
+        self.assertEqual(sorted(outs), list(range(len(barrier.args))))
+        for i, value in enumerate(barrier.args):
+          self.assertEqual(set(value.users), {barrier})
+          self.assertEqual(
+              outs[i].meta["val"].shape, value.meta["val"].shape
+          )
+          self.assertEqual(
+              {u.name for u in outs[i].users},
+              {u.name for u in ref[value.name].users},
+          )
+          wired += 1
+    return wired
+
+  def _assert_rs_hoisted_to_start(self, chunked):
+    """Pinned reductions' launch chains precede every non-RS compute node.
+
+    In each child with a barrier, the launches of the pinned reductions and
+    their non-placeholder inputs all sit before the first node that is neither
+    a placeholder nor part of some reduction's pre-launch chain, i.e. directly
+    after the placeholders.
+    """
+    checked = 0
+    for target, barrier in self._barrier_nodes(chunked):
+      nodes = list(chunked.module.get_submodule(target).graph.nodes)
+
+      def pre_launch(roots):
+        out, stack = set(), list(roots)
+        while stack:
+          n = stack.pop()
+          if n.op == "placeholder" or n in out:
+            continue
+          out.add(n)
+          stack.extend(n.all_input_nodes)
+        return out
+
+      launches = [
+          w
+          if graph_split_lib.is_collective(w)
+          else graph_split_lib.collective_producer(w)
+          for w in barrier.args[1:]
+      ]
+      for launch in launches:
+        self.assertTrue(graph_split_lib.is_reduce_scatter(launch))
+      rs_chains = pre_launch(
+          n for n in nodes if graph_split_lib.is_reduce_scatter(n)
+      )
+      first_other = next(
+          i
+          for i, n in enumerate(nodes)
+          if n.op != "placeholder" and n not in rs_chains
+      )
+      for n in pre_launch(launches):
+        self.assertLess(nodes.index(n), first_other, n.name)
+        checked += 1
+    return checked
+
   def _assert_no_pin_meta(self, gm):
     keys = (
         graph_split_lib._HOIST_META,
@@ -1190,7 +1310,9 @@ class GraphSplitTest(absltest.TestCase):
 
   def test_prefetch_pin_fraction_pins_prefetched_gather_waits(self):
     """prefetch_pin_fraction pins prefetched gathers without changing values."""
-    base_split = self._trace_simple_fsdp(n_layers=4)
+    base_split = self._trace_simple_fsdp(
+        n_layers=4, model_cls=_DeepToyTransformer
+    )
     unpinned = split_forward_graph_by_layer(
         base_split.forward_graph,
         1,
@@ -1202,13 +1324,16 @@ class GraphSplitTest(absltest.TestCase):
     positions = {}
     for frac in (0.3, 0.5, 0.9):
       with self.subTest(frac=frac):
-        split = self._trace_simple_fsdp(n_layers=4)
+        split = self._trace_simple_fsdp(
+            n_layers=4, model_cls=_DeepToyTransformer
+        )
         chunked = split_forward_graph_by_layer(
             split.forward_graph,
             1,
             prefetch_parameter_gathers=True,
             prefetch_pin_fraction=frac,
         )
+        self.assertGreater(self._assert_barrier_wiring(chunked, unpinned), 0)
         barriers = self._barrier_nodes(chunked)
         self.assertGreater(len(barriers), 0)
         self._assert_no_pin_meta(split.forward_graph)
@@ -1227,7 +1352,9 @@ class GraphSplitTest(absltest.TestCase):
             chunked.module.get_submodule(first_target).graph.nodes
         )
         positions[frac] = child_nodes.index(first_barrier)
-    self.assertLessEqual(positions[0.3], positions[0.9])
+    self.assertLessEqual(positions[0.3], positions[0.5])
+    self.assertLessEqual(positions[0.5], positions[0.9])
+    self.assertLess(positions[0.3], positions[0.9])
 
   def test_pin_supports_single_op_tpu_dim_collectives(self):
     """Single-op tpu::_all_gather_dim / _reduce_scatter_dim are pinned too."""
@@ -1246,6 +1373,7 @@ class GraphSplitTest(absltest.TestCase):
     )
     fwd_barriers = self._barrier_nodes(fwd)
     self.assertGreater(len(fwd_barriers), 0)
+    self.assertGreater(self._assert_barrier_wiring(fwd, fwd_unpinned), 0)
     for _, barrier in fwd_barriers:
       for arg in barrier.args[1:]:
         self.assertEqual(graph_split_lib.op_name(arg), "tpu::_all_gather_dim")
@@ -1281,6 +1409,8 @@ class GraphSplitTest(absltest.TestCase):
     )
     bwd_barriers = self._barrier_nodes(bwd)
     self.assertGreater(len(bwd_barriers), 0)
+    self.assertGreater(self._assert_barrier_wiring(bwd, bwd_unpinned), 0)
+    self.assertGreater(self._assert_rs_hoisted_to_start(bwd), 0)
     for _, barrier in bwd_barriers:
       for arg in barrier.args[1:]:
         self.assertEqual(
@@ -1410,6 +1540,10 @@ class GraphSplitTest(absltest.TestCase):
         )
         barriers = self._barrier_nodes(chunked)
         counts[(frac, max_bytes)] = len(barriers)
+        self._assert_barrier_wiring(chunked, unpinned)
+        self.assertEqual(
+            self._assert_rs_hoisted_to_start(chunked) > 0, bool(barriers)
+        )
         self._assert_no_pin_meta(split.backward_graph)
         self._assert_no_pin_meta(chunked.module)
         actual_out = chunked.module(*split.backward_example_inputs)
@@ -1432,6 +1566,217 @@ class GraphSplitTest(absltest.TestCase):
     )
     self.assertGreater(self._barrier_count(chunked_l2), 0)
     self._assert_no_pin_meta(chunked_l2.module)
+
+  def test_backward_pin_skips_in_layer_reductions(self):
+    """Only reductions deferred past their layer's executable are pinned.
+
+    With 4 layers and 2 layers per executable, ``fsdp_pipeline`` keeps the
+    reductions of backward layer indices 0 and 2 in their layer's executable
+    and defers those of indices 1 and 3 by one executable; index 3 lands in
+    the drain executable, which has no compute to pin to. So exactly one
+    reduction is pinned and the three others are not. (On this toy the
+    in-layer reductions also read in-executable compute, so the partition
+    check itself is covered by
+    ``test_mark_deferred_backward_rs_tags_only_deferred_sized_reductions``.)
+    """
+    unpinned = split_backward_graph_by_layer(
+        self._trace_simple_fsdp(n_layers=4).backward_graph,
+        n_layers=4,
+        layers_per_executable=2,
+        pipeline_collectives=True,
+    )
+    chunked = split_backward_graph_by_layer(
+        self._trace_simple_fsdp(n_layers=4).backward_graph,
+        n_layers=4,
+        layers_per_executable=2,
+        pipeline_collectives=True,
+        pin_deferred_rs_fraction=0.5,
+    )
+    pinned_rs = set()
+    for _, barrier in self._barrier_nodes(chunked):
+      pinned_rs.update(
+          graph_split_lib.collective_producer(w) for w in barrier.args[1:]
+      )
+    all_rs = [
+        n
+        for mod in chunked.module.children()
+        for n in mod.graph.nodes
+        if graph_split_lib.is_reduce_scatter(n)
+    ]
+    self.assertLen(all_rs, 4)
+    self.assertLen(pinned_rs, 1)
+    self.assertGreater(self._assert_rs_hoisted_to_start(chunked), 0)
+    self.assertEqual(self._assert_barrier_wiring(chunked, unpinned), 2)
+
+  def test_mark_deferred_backward_rs_tags_only_deferred_sized_reductions(self):
+    """Tags deferred reductions, but not in-layer, oversized or unsized ones."""
+
+    def build(rs_partition, with_val):
+      graph = torch.fx.Graph()
+      grad = graph.placeholder("grad")
+      grad.meta["val"] = torch.empty(4, 4)
+      cast = graph.call_function(
+          torch.ops.aten._to_copy.default,
+          args=(grad,),
+          kwargs={"dtype": torch.float32},
+      )
+      if with_val:
+        cast.meta["val"] = torch.empty(4, 4)
+      rs = graph.call_function(
+          torch.ops._c10d_functional.reduce_scatter_tensor.default,
+          args=(cast, "sum", 2, "0"),
+      )
+      wait = graph.call_function(
+          torch.ops._c10d_functional.wait_tensor.default, args=(rs,)
+      )
+      w = graph.placeholder("w")
+      ag = graph.call_function(
+          torch.ops._c10d_functional.all_gather_into_tensor.default,
+          args=(w, 2, "0"),
+      )
+      ag_wait = graph.call_function(
+          torch.ops._c10d_functional.wait_tensor.default, args=(ag,)
+      )
+      graph.output((wait, ag_wait))
+      chains = {rs: {cast, rs, wait}, ag: {ag, ag_wait}}
+      owners = {rs: ("rs", 0), ag: ("ag", 0)}
+      partition_map = {
+          cast: rs_partition,
+          rs: rs_partition,
+          wait: rs_partition,
+          ag: 2,
+          ag_wait: 2,
+      }
+      return chains, owners, partition_map, (cast, rs, wait, ag)
+
+    def tagged(rs_partition, with_val, max_bytes):
+      chains, owners, partition_map, (cast, rs, wait, ag) = build(
+          rs_partition, with_val
+      )
+      graph_split_lib._mark_deferred_backward_rs(
+          chains, owners, partition_map, {0: 2}, max_bytes=max_bytes
+      )
+      self.assertTrue(ag.meta.get(graph_split_lib._LOCAL_GATHER_META))
+      self.assertNotIn(graph_split_lib._BWD_RS_META, wait.meta)
+      marks = [graph_split_lib._BWD_RS_META in n.meta for n in (cast, rs)]
+      self.assertEqual(marks[0], marks[1])
+      return marks[0]
+
+    # Deferred (partition 3 > layer partition 2): tagged.
+    self.assertTrue(tagged(3, with_val=True, max_bytes=0))
+    self.assertTrue(tagged(3, with_val=True, max_bytes=64))
+    # In-layer reductions are never tagged.
+    self.assertFalse(tagged(2, with_val=True, max_bytes=0))
+    # 4x4 fp32 = 64 bytes exceeds a 63-byte cap.
+    self.assertFalse(tagged(3, with_val=True, max_bytes=63))
+    # No static input size: kept without a cap, skipped under any cap.
+    self.assertTrue(tagged(3, with_val=False, max_bytes=0))
+    self.assertFalse(tagged(3, with_val=False, max_bytes=1 << 40))
+
+  def test_backward_hoist_issues_reductions_after_in_layer_gathers(self):
+    """Deferred RS launches go after in-layer gathers, before prefetches."""
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    grad = graph.placeholder("grad")
+    w_loc = graph.placeholder("w_loc")
+    w_pre = graph.placeholder("w_pre")
+    shapes = {x: (4, 4), grad: (4, 4), w_loc: (2, 4), w_pre: (2, 4)}
+    for placeholder, shape in shapes.items():
+      placeholder.meta["val"] = torch.empty(*shape)
+
+    def call(target, *args, shape=(4, 4)):
+      node = graph.call_function(target, args=args)
+      node.meta["val"] = torch.empty(*shape)
+      return node
+
+    funcol = torch.ops._c10d_functional
+    loc_ag = call(funcol.all_gather_into_tensor.default, w_loc, 2, "0")
+    loc_ag.meta[graph_split_lib._LOCAL_GATHER_META] = True
+    loc_wait = call(funcol.wait_tensor.default, loc_ag)
+    pre_ag = call(funcol.all_gather_into_tensor.default, w_pre, 2, "0")
+    pre_wait = call(funcol.wait_tensor.default, pre_ag)
+    c1 = call(torch.ops.aten.mul.Tensor, x, loc_wait)
+    c2 = call(torch.ops.aten.add.Tensor, c1, x)
+    c3 = call(torch.ops.aten.mul.Tensor, c2, x)
+    c4 = call(torch.ops.aten.add.Tensor, c3, x)
+    rs = call(
+        funcol.reduce_scatter_tensor.default,
+        grad,
+        "sum",
+        2,
+        "0",
+        shape=(2, 4),
+    )
+    rs.meta[graph_split_lib._BWD_RS_META] = True
+    rs_wait = call(funcol.wait_tensor.default, rs, shape=(2, 4))
+    graph.output((c4, rs_wait, pre_wait))
+    child = torch.fx.GraphModule(torch.nn.Module(), graph)
+    parent_g = torch.fx.Graph()
+    args = [parent_g.placeholder(n) for n in ("x", "grad", "w_loc", "w_pre")]
+    parent_g.output(parent_g.call_module("submod_0", args=tuple(args)))
+    parent = torch.fx.GraphModule({"submod_0": child}, parent_g)
+
+    graph_split_lib._hoist_and_pin_backward_rs(parent, 0.5)
+    child.graph.lint()
+    nodes = list(child.graph.nodes)
+    self.assertEqual(nodes.index(rs), nodes.index(loc_ag) + 1)
+    self.assertLess(nodes.index(rs), nodes.index(pre_ag))
+    barriers = [n for n in nodes if n.target is _optimization_barrier]
+    self.assertLen(barriers, 1)
+    self.assertEqual(barriers[0].args[1:], (rs_wait,))
+    for n in nodes:
+      self.assertNotIn(graph_split_lib._BWD_RS_META, n.meta)
+      self.assertNotIn(graph_split_lib._LOCAL_GATHER_META, n.meta)
+
+  def test_pin_pivot_selects_fraction_of_compute_candidates(self):
+    """_pin_pivot picks candidates[int(frac * N)] of plain compute nodes."""
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.empty(4, 4)
+
+    def call(target, *args, val=None):
+      node = graph.call_function(target, args=args)
+      node.meta["val"] = torch.empty(4, 4) if val is None else val
+      return node
+
+    compute = []
+    prev = x
+    for _ in range(10):
+      c = call(torch.ops.aten.add.Tensor, prev, x)
+      compute.append(c)
+      # Zero-cost views between compute nodes are not candidates.
+      flat = call(torch.ops.aten.view.default, c, [16], val=torch.empty(16))
+      prev = call(torch.ops.aten.view.default, flat, [4, 4])
+    # Neither are getitems, nor nodes whose users mutate them in place.
+    parts = call(
+        torch.ops.aten.split.Tensor,
+        prev,
+        2,
+        val=[torch.empty(2, 4), torch.empty(2, 4)],
+    )
+    part = graph.call_function(operator.getitem, args=(parts, 0))
+    part.meta["val"] = torch.empty(2, 4)
+    part_view = call(
+        torch.ops.aten.view.default, part, [8], val=torch.empty(8)
+    )
+    mutated = call(torch.ops.aten.mul.Tensor, prev, x)
+    copied = call(torch.ops.aten.copy_.default, mutated, x)
+    graph.output((part_view, copied))
+    order = {n: i for i, n in enumerate(graph.nodes)}
+
+    def pivot(frac, min_pos=-1):
+      return graph_split_lib._pin_pivot(
+          graph, set(), frac, device_type="cpu", order=order, min_pos=min_pos
+      )
+
+    for frac in (0.05, 0.5, 0.75, 0.99):
+      with self.subTest(frac=frac):
+        self.assertIs(pivot(frac), compute[int(frac * 10)])
+    # Out-of-range fractions are clamped to the last candidate.
+    self.assertIs(pivot(1.0), compute[-1])
+    # Only candidates after ``min_pos`` count: 6 remain after compute[3].
+    self.assertIs(pivot(0.5, min_pos=order[compute[3]]), compute[4 + 3])
+    self.assertIs(pivot(0.75, min_pos=order[compute[3]]), compute[4 + 4])
 
   def test_backward_pin_deferred_rs_max_bytes_selects_smaller_reductions(self):
     """Intermediate max_bytes pins only reductions within the byte cap."""
@@ -1584,6 +1929,7 @@ class GraphSplitTest(absltest.TestCase):
   def test_pin_options_are_validated(self):
     """The pin options reject bad fractions and missing prerequisites."""
     base = dict(
+        enabled=True,
         forward_layers_per_executable=1,
         forward_prefetch_parameter_gathers=True,
         backward_partition_mode="fsdp_pipeline",
@@ -1620,6 +1966,10 @@ class GraphSplitTest(absltest.TestCase):
         dict(backward_pin_deferred_rs_max_bytes=-1),
         dict(backward_pin_deferred_rs_max_bytes=True),
         dict(backward_pin_deferred_rs_max_bytes=1024),  # No fraction set.
+        dict(forward_prefetch_pin_fraction=0.5, enabled=False),
+        dict(backward_pin_deferred_rs_fraction=0.5, enabled=False),
+        dict(forward_prefetch_pin_fraction="0.5"),
+        dict(backward_pin_deferred_rs_max_bytes=1.5),
     )
     for overrides in bad:
       with self.subTest(**overrides):

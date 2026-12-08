@@ -2214,12 +2214,18 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
         "--compile.graph_split.backward_pin_deferred_rs_max_bytes=67108864",
     ])
     apply_tpu_graph_trainer_model_transforms(config)
+    enabled = config.compile.graph_split
     config.compile.graph_split = dataclasses.replace(
-        config.compile.graph_split,
-        forward_prefetch_parameter_gathers=False,
+        enabled, forward_prefetch_parameter_gathers=False
     )
     with self.assertRaisesRegex(
         ValueError, "forward_prefetch_pin_fraction requires"
+    ):
+      apply_tpu_graph_trainer_model_transforms(config)
+    # A pin fraction has no effect without graph split, so it is rejected.
+    config.compile.graph_split = dataclasses.replace(enabled, enabled=False)
+    with self.assertRaisesRegex(
+        ValueError, "pin_fraction requires compile.graph_split.enabled"
     ):
       apply_tpu_graph_trainer_model_transforms(config)
 

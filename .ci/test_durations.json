@@ -88,6 +88,8 @@
   "torchtitan.experiments.tpu.llama3.tests.test_dtensor_parallelize_distributed": 78,
   "torchtitan.experiments.tpu.llama3.tests.test_llama3_tpu": 7,
   "torchtitan.experiments.tpu.qwen3.tests.test_dtensor_parallelize_distributed": 90,
+  "torchtitan.experiments.tpu.qwen3.tests.test_ep_parity_distributed": 180,
+  "torchtitan.experiments.tpu.qwen3.tests.test_qwen3_graph_trainer_ep_distributed": 420,
   "torchtitan.experiments.tpu.qwen3.tests.test_qwen3_tpu": 11,
   "torchtitan.experiments.tpu.qwen3.tests.test_simple_fsdp_sharding": 7,
   "torchtitan.experiments.tpu.tests.test_bf16_rope": 4,

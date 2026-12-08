@@ -460,8 +460,9 @@ class TpuRoEDispatchMetadata(TpuEpDispatchMetadata):
   # Token layout that dispatch resolved from `roe_3d_tokens`: the all-gathered
   # tokens (and the overflow tail's `x_all_G`) are `[G, D // 128, 128]` when
   # True and `[G, D]` when False. Combine and the overflow tail use the same
-  # layout for the partial sum they reduce-scatter.
-  tokens_3d: bool = False
+  # layout for the partial sum they reduce-scatter. Required (no default) so
+  # every constructor states the layout, like the other kernel-layout fields.
+  tokens_3d: bool
 
 
 def _ring_of_experts_unavailable_message(reason: str) -> str:

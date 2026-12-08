@@ -801,13 +801,19 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
         self.assertLessEqual(_relative_l2_error(out, out_ref), 1e-2)
         self.assertLessEqual(_relative_l2_error(dx, dx_ref), 1e-2)
 
-  def test_3d_token_layout_matches_2d_bit_exactly(self):
+  # BF16 D = 2048 (16 rows of 128, one whole packed row tile) is a shape the
+  # automatic `roe_3d_tokens` sends to 3D; D = 256 resolves to 2D. At block 128
+  # the 4-buffer reduce ring holds 4 * 128 * 4 KiB = 2 MiB of VMEM at D = 2048,
+  # well under every generation's limit, and the gather clamps its own block.
+  @parameterized.parameters((256, False), (2048, True))
+  def test_3d_token_layout_matches_2d_bit_exactly(self, d_dim, auto_3d):
     """`[G, D // 128, 128]` token inputs/outputs give the 2D results exactly."""
+    self.assertEqual(ragged_gather_tc.roe_3d_tokens_unpadded(d_dim, 2), auto_3d)
     self._require_tpu()
     dev = self.accelerator_device
     torch.manual_seed(7)
     num_experts, ep_size, top_k = 8, 2, 4
-    num_out_tokens, d_dim, cap = 320, 256, 1024
+    num_out_tokens, cap = 320, 1024
     gather_block_size = reduce_block_size = 128
     ids_flat_M = torch.randint(
         0, num_experts, (num_out_tokens * top_k,), device=dev, dtype=torch.int32

@@ -241,7 +241,9 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
     production ``TpuAllToAllTokenDispatcher`` Ring-of-Experts dispatch and
     combine: its EP all-gather, reduce-scatter, token layouts and autograd.
     The gather asserts its input is exactly ``[G, D // 128, 128]`` (3D) or
-    ``[G, D]`` (2D), with ``D`` taken from the expert buffer it fills.
+    ``[G, D]`` (2D), with ``D`` the per-token element count of its input, so
+    it rejects re-tiled views such as ``[G, 128, D // 128]``; which of the two
+    layouts is expected is pinned by the callers' ordered ``layouts`` check.
     The kernels' own 3D-vs-2D bit-exactness is covered on TPU by
     ``test_ragged_gather_tc.test_3d_token_layout_matches_2d_bit_exactly``.
     ``layouts`` records the full shape of each gather input and reduce output.
@@ -252,6 +254,8 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
     def roe_3d_tokens_unpadded(hidden_dim, itemsize):
         # Same rule as the kernel module's helper (unit-tested against it in
         # `RoeTokenLayoutTest.test_auto_layout_resolution`).
+        if hidden_dim <= 0 or hidden_dim % 128:
+            return False
         return (hidden_dim // 128) % (8 * max(1, 4 // itemsize)) == 0
 
     def safe_gather_block_size(

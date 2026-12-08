@@ -151,6 +151,11 @@ def roe_3d_tokens_unpadded(hidden_dim: int, itemsize: int) -> bool:
   times the bytes of the compact 2D ``[T, D]`` view. The Ring-of-Experts
   dispatcher's automatic ``roe_3d_tokens`` picks the 3D view only when this
   holds.
+
+  This is a conservative heuristic based on the kernels' packed row tile, not
+  a guarantee of the HBM layout XLA picks for the 3D view: if XLA uses a
+  smaller row tile, some shapes rejected here would also be unpadded, and
+  they just keep the (correct) 2D view.
   """
   if hidden_dim <= 0 or hidden_dim % 128:
     return False

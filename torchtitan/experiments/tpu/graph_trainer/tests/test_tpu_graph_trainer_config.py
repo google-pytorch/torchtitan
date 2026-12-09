@@ -103,6 +103,7 @@ from torchtitan.experiments.tpu.components.qkv import TpuPackedQKVLinear
 from torchtitan.experiments.tpu.deepseek_v3 import (
     config_registry as deepseek_v3_config_registry,
 )
+from torchtitan.experiments.tpu.deepseek_v3.mla_attention import TpuMLAAttention
 from torchtitan.experiments.tpu.qwen3 import config_registry as qwen3_config_registry
 from torchtitan.experiments.tpu.qwen3.config_registry import (
     graph_trainer_qwen3_debugmodel,
@@ -1136,6 +1137,30 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     split = config.compile.graph_split
     self.assertEqual(split.backward_partition_mode, "by_layer")
     self.assertEqual(config.compile.memory_policy, "full_and_offload")
+
+  def test_deepseek_v3_671b_mla_recipes_use_mla_attention(self) -> None:
+    # TpuMLAAttentionConverter skips any Attention.Config subclass without a
+    # warning, so a recipe change could leave an `_mla` recipe on Tokamax.
+    recipes = sorted(
+        name
+        for name in dir(deepseek_v3_config_registry)
+        if name.startswith("deepseek_v3_671b_") and name.endswith("_mla")
+    )
+    self.assertEqual(
+        recipes,
+        [
+            "deepseek_v3_671b_fsdp_scan_4x8x8_mla",
+            "deepseek_v3_671b_proxy_scan_mla",
+        ],
+    )
+    for recipe in recipes:
+      with self.subTest(recipe=recipe):
+        config = getattr(deepseek_v3_config_registry, recipe)()
+        assert config.model_spec is not None
+        self.assertEqual(
+            {type(layer.attention) for layer in config.model_spec.model.layers},
+            {TpuMLAAttention.Config},
+        )
 
   def test_fsdp_only_recipe_uses_fused_adamw_and_attention_tuning(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()

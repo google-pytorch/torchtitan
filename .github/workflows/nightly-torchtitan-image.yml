@@ -32,7 +32,7 @@ jobs:
     outputs:
       torch_tpu_sha: ${{ steps.torch_tpu_sha.outputs.sha }}
     container:
-      image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:480f397c57207671315a27173ccec790ea9c66ef030af96cbe6ac9b4a6613996"
+      image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     timeout-minutes: 60
     defaults:
       run:

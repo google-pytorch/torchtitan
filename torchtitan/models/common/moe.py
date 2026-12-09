@@ -1036,11 +1036,14 @@ class MoE(Module):
             x_TD: Input ``(T, D)``.
             padding_mask_T: Boolean ``(T,)`` mask that is true for padding
                 (any shape with one entry per token is flattened to ``(T,)``).
-                EP=1 only. Padding is masked out of the router's expert counts
-                and aux loss, as upstream. It also implements upstream's TODO
-                to skip padding in dispatch and compute: the router routes
-                padding to a sentinel expert id, so the grouped matmuls skip
-                the padded tail, and the padded output rows are zeroed.
+                EP=1, or EP>1 when the token dispatcher supports padding
+                sentinels (``accepts_padding_sentinel``); other EP dispatchers
+                raise NotImplementedError. Padding is masked out of the
+                router's expert counts and aux loss, as upstream. It also
+                implements upstream's TODO to skip padding in dispatch and
+                compute: the router routes padding to a sentinel expert id, so
+                the grouped matmuls skip the padded tail, and the padded output
+                rows are zeroed.
 
         Returns:
             Output ``(T, D)``.
@@ -1056,19 +1059,25 @@ class MoE(Module):
         keep_T1 = None
         x_in_TD = x_TD
         if padding_mask_T is not None:
-            if (
-                getattr(
-                    getattr(self.routed_experts, "token_dispatcher", None),
-                    "ep_mesh",
-                    None,
-                )
-                is not None
-            ):
-                raise NotImplementedError(
-                    "MoE padding_mask_T (padding skip) requires EP=1: the "
-                    "padding sentinel expert id is not supported by the EP "
-                    "transports"
-                )
+            dispatcher = getattr(self.routed_experts, "token_dispatcher", None)
+            if getattr(dispatcher, "ep_mesh", None) is not None:
+                # Optional hook for EP dispatchers that handle the padding
+                # sentinel expert id (num_experts + 1).
+                accepts = getattr(dispatcher, "accepts_padding_sentinel", None)
+                if not (callable(accepts) and accepts(x_TD)):
+                    hint_fn = getattr(
+                        dispatcher, "padding_sentinel_unsupported_hint", None
+                    )
+                    hint = hint_fn(x_TD) if callable(hint_fn) else None
+                    msg = (
+                        f"EP dispatcher {type(dispatcher).__name__!r} does not "
+                        "support padding_mask_T (padding skip)."
+                    )
+                    if hint:
+                        msg = f"{msg} {hint}"
+                    else:
+                        msg = f"{msg} Use EP=1 or drop padding_mask_T."
+                    raise NotImplementedError(msg)
             if padding_mask_T.dtype != torch.bool:
                 raise ValueError(
                     "padding_mask_T must have dtype bool, "

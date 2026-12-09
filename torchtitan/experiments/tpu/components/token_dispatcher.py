@@ -951,6 +951,47 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       return f"its Pallas kernels need hidden_dim % 128 == 0, got {hidden_dim}"
     return None
 
+  def accepts_padding_sentinel(self, x_TD: torch.Tensor) -> bool:
+    """True if this dispatch handles ``padding_mask_T`` padding-sentinel routes.
+
+    Hook called by ``MoE.forward`` under EP when ``padding_mask_T`` is given.
+    Padded tokens route to expert id ``num_experts + 1``. Local dispatch
+    (EP = 1) skips them via the grouped matmuls' tail tiles. The
+    Ring-of-Experts transport sorts the sentinel after every real expert
+    (``_sort_slots_by_expert``), so padded routes take no window slot, no
+    capacity and no overflow-tail slot; padded tokens are still all-gathered
+    and reduce-scattered, so only expert compute and overflow work is skipped.
+    The all-to-all transports assume every routed row belongs to a real expert
+    (``sum(counts) == T * top_k``) and do not support the padding sentinel.
+
+    Raises ``ValueError`` (matching ``dispatch``) if ``ep_transport`` is
+    explicitly ``"ring_of_experts"`` but cannot run for ``x_TD`` (e.g. non-TPU
+    device or hidden size not divisible by 128).
+    """
+    return self.resolve_ep_transport(x_TD) in ("local", "ring_of_experts")
+
+  def padding_sentinel_unsupported_hint(self, x_TD: torch.Tensor) -> str:
+    """Returns a TPU hint when ``accepts_padding_sentinel`` is False."""
+    transport = self.resolve_ep_transport(x_TD)
+    return (
+        f"Resolved EP transport is {transport!r}; padding_mask_T under EP "
+        "requires Ring-of-Experts. Set "
+        "tpu_config.ep_transport='ring_of_experts' (or 'auto' with "
+        "EP <= top_k on TPU with hidden_dim % 128 == 0), or drop "
+        "padding_mask_T."
+    )
+
+  def resolve_ep_transport(self, x_TD: torch.Tensor) -> str:
+    """Returns the transport ``dispatch`` would use for ``x_TD``.
+
+    ``"local"`` without EP, else one of ``"ring_of_experts"``,
+    ``"ragged_all_to_all"`` or ``"all_to_all"``. Raises like ``dispatch`` if
+    an explicit ``"ring_of_experts"`` cannot run for ``x_TD``.
+    """
+    if self.ep_mesh is None:
+      return "local"
+    return self._resolve_ep_transport(self.ep_mesh.size(), x_TD)
+
   def _resolve_ep_transport(self, ep_size: int, x_TD: torch.Tensor) -> str:
     """Returns the transport for this dispatch; raises if it cannot run."""
     reason = self.ring_of_experts_unsupported_reason(
@@ -1914,7 +1955,11 @@ class TpuRoutedExperts(RoutedExperts):
   def _update_ep_drop_stats(
       self, dropped_count: torch.Tensor, num_tokens: int
   ) -> None:
-    """Records this forward's ``[dropped, total]`` local routes as int32 ``[2]``."""
+    """Records this forward's ``[dropped, total]`` local routes, int32 ``[2]``.
+
+    ``total`` is ``num_tokens * top_k`` and includes ``padding_mask_T``
+    padding routes, which are never dropped.
+    """
     with torch.no_grad():
       dropped = dropped_count.to(torch.int32).reshape(())
       total = torch.full_like(dropped, num_tokens * self.token_dispatcher.top_k)
@@ -2071,7 +2116,6 @@ class TpuRoutedExperts(RoutedExperts):
       num_local_tokens_per_expert_E: torch.Tensor,
       *,
       num_chunks: int,
-      ep_size: int,
   ) -> torch.Tensor:
     """The TPU EP forward over ``num_chunks`` token chunks.
 
@@ -2099,7 +2143,7 @@ class TpuRoutedExperts(RoutedExperts):
       )
     is_roe = (
         isinstance(self.token_dispatcher, TpuAllToAllTokenDispatcher)
-        and self.token_dispatcher._resolve_ep_transport(ep_size, x_TD)
+        and self.token_dispatcher.resolve_ep_transport(x_TD)
         == "ring_of_experts"
     )
     needs_chunk_counts = not is_roe
@@ -2239,7 +2283,6 @@ class TpuRoutedExperts(RoutedExperts):
           topk_expert_ids_TK,
           num_local_tokens_per_expert_E,
           num_chunks=self._ep_num_chunks(x_TD.shape[0], ep_size),
-          ep_size=ep_size,
       )
 
     # EP = 1, or upstream's `all_to_all` EP transport.

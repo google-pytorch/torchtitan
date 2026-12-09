@@ -1,9 +1,3 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-# All rights reserved.
-#
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
-
 """Torch op for the packed-q MLA Splash kernels (``mla_splash.py``).
 
 ``mla_attention(q, kv, k_pe, cos, sin, segment_ids, scale=...)`` takes the

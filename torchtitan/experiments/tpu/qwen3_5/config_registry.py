@@ -544,6 +544,9 @@ def qwen35_moe_35b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
   cfg = qwen35_moe_35b_split_tokamax_benchmark()
   expert_parallel.enable_expert_parallel(cfg, ep_degree=4)
   expert_parallel.tune_expert_parallel(cfg)
+  # Keep the 35B EP = 4 benchmark baseline on 2D tokens until 3D is measured
+  # here (auto would select 3D at BF16 D = 2048).
+  cfg.tpu_config.ep_roe_3d_tokens = False
   return cfg
 
 

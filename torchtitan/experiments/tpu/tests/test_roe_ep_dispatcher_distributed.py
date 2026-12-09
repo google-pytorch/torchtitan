@@ -251,12 +251,17 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
     fake = types.ModuleType(_RAGGED_GATHER_TC)
     fake.SCALE_DSCORE_BLOCK_ROWS = 1
 
-    def roe_3d_tokens_unpadded(hidden_dim, itemsize):
-        # Same rule as the kernel module's helper (unit-tested against it in
-        # `RoeTokenLayoutTest.test_auto_layout_resolution`).
-        if hidden_dim <= 0 or hidden_dim % 128:
-            return False
-        return (hidden_dim // 128) % (8 * max(1, 4 // itemsize)) == 0
+    try:
+        from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+            roe_3d_tokens_unpadded,
+        )
+    except ImportError:
+        # Pure-PyTorch fallback when JAX / torch_tpu are unavailable; mirrors
+        # `ragged_gather_tc._packed_row_tile` (8 rows for 32-bit, 16 for 16-bit).
+        def roe_3d_tokens_unpadded(hidden_dim, itemsize):
+            if hidden_dim <= 0 or hidden_dim % 128:
+                return False
+            return (hidden_dim // 128) % (8 * max(1, 4 // itemsize)) == 0
 
     def safe_gather_block_size(
         hidden_dim, itemsize, requested_block_size=1024, *, out_2d=False

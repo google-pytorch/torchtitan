@@ -24,6 +24,7 @@ from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     configure_simple_fsdp_shard_dims,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
+    SCAN_ONLY_SAVE_REGIONS,
     SCAN_SAVE_REGIONS,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_guards import (
@@ -302,6 +303,13 @@ def _validate_tpu_selective(config: "TpuGraphTrainer.Config") -> None:
           f"compile.save_regions from {sorted(SCAN_SAVE_REGIONS)}, and no "
           "compile.save_last_n_layers"
       )
+    if len(set(save_regions)) != len(save_regions):
+      raise ValueError(f"Duplicate entries in save_regions: {list(save_regions)}.")
+    # `resolve_save_regions` checks against the unrolled policy's regions.
+    scan_only = set(save_regions) & SCAN_ONLY_SAVE_REGIONS
+    save_regions = tuple(r for r in save_regions if r not in scan_only)
+    if scan_only and not save_regions:
+      return
   resolve_save_regions(save_regions, last_n_layers, policy)
 
 
@@ -338,7 +346,8 @@ def _validate_scan_offload(config: "TpuGraphTrainer.Config") -> None:
           "'tpu_selective_and_offload'"
       )
     return
-  known = {SAVED_CARRY, *SCAN_SAVE_REGIONS}
+  # Scan-only regions are not offloadable: not tested with scan_offload.
+  known = {SAVED_CARRY, *SCAN_SAVE_REGIONS} - SCAN_ONLY_SAVE_REGIONS
   unknown = [name for name in names if name not in known]
   if unknown or not names or len(set(names)) != len(names):
     raise ValueError(

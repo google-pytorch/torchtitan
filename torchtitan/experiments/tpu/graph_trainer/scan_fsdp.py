@@ -21,6 +21,7 @@ graph.
 import dataclasses
 import logging
 import math
+import os
 from typing import Any
 
 # With torch_tpu, torch must be imported before spmd_types to avoid a circular
@@ -119,6 +120,38 @@ def _fold_rows(t: torch.Tensor, k: int) -> torch.Tensor:
     )
 
 
+def _resolve_tpu_group(group: Any, tag: str = "") -> tuple[int, str] | None:
+    """Resolves ``(group_size, group_name)`` for TorchTPU dim collectives."""
+    if hasattr(group, "group_name") and hasattr(group, "size"):
+        return int(group.size()), str(group.group_name)
+    if isinstance(group, str):
+        try:
+            return int(c10d._get_group_size_by_name(group)), group
+        except Exception:  # pylint: disable=broad-except
+            return None
+    try:
+        group_name = funcol._resolve_group(group, tag)
+        return int(c10d._get_group_size_by_name(group_name)), str(group_name)
+    except Exception:  # pylint: disable=broad-except
+        return None
+
+
+def _is_native_tpu_ag_dim_aligned(shape: tuple[int, ...], gather_dim: int) -> bool:
+    """Checks TPU SparseCore tile alignment for native non-leading all-gather.
+
+    Only targets large 3-D expert weight shards ``[E, D_shard, F]`` (``gather_dim=1``)
+    so tiny 4-D params like ``conv1d`` weights ``[1, 2, 1, 4]`` stay on the
+    ``funcol`` path where ``bucket_all_gathers`` packs them into a single async AG.
+    """
+    return (
+        len(shape) == 3
+        and gather_dim == 1
+        and shape[1] % 8 == 0
+        and shape[2] % 128 == 0
+        and shape[0] * shape[1] * shape[2] >= 1024 * 1024
+    )
+
+
 def _movedim_all_gather_tensor(
     self: torch.Tensor,
     gather_dim: int,
@@ -133,8 +166,12 @@ def _movedim_all_gather_tensor(
        - Problem: PyTorch's default `funcol` implementation splits the output
          into `world_size` chunks and concatenates them along `gather_dim`,
          creating thousands of slice/concat ops at large scale.
-       - Solution: Transpose `gather_dim` to dim 0, run a single contiguous
-         dim-0 all-gather, and transpose back.
+       - Solution: When ``TT_SCAN_NATIVE_AG_DIM=1`` and gathering a tile-aligned
+         3D+ TPU tensor on ``gather_dim > 0`` (e.g. MoE expert weights
+         ``[E, D_shard, F]``), emit TorchTPU's native ``tpu::_all_gather_dim``
+         directly so XLA SparseCore offload produces the consumer's ``{2,1,0}``
+         layout with zero HBM transpose copies. Otherwise transpose
+         ``gather_dim`` to dim 0, run a dim-0 all-gather, and transpose back.
 
     2. Unaligned 2-D weight shards (`rows % 8 != 0`):
        - Problem: TPU stores 2-D tensors in `(8, 128)` tiles. At high FSDP
@@ -147,6 +184,19 @@ def _movedim_all_gather_tensor(
     """
     if gather_dim < 0:
         gather_dim += self.ndim
+    if (
+        gather_dim != 0
+        and os.environ.get("TT_SCAN_NATIVE_AG_DIM", "0") == "1"
+        and self.device.type == "tpu"
+        and _is_native_tpu_ag_dim_aligned(tuple(self.shape), gather_dim)
+        and hasattr(getattr(torch.ops, "tpu", None), "_all_gather_dim")
+    ):
+        resolved = _resolve_tpu_group(group, tag)
+        if resolved is not None:
+            group_size, group_name = resolved
+            return torch.ops.tpu._all_gather_dim.default(
+                self.contiguous(), gather_dim, group_size, group_name
+            )
     t = self.movedim(gather_dim, 0).contiguous() if gather_dim != 0 else self
     # Only 2-D shards fold: 1-D norms use 1-D tiles, and 3-D expert slices
     # `[E, D, F]` already tile on `(D, F)`.

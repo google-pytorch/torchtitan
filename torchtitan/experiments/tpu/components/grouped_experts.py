@@ -78,10 +78,20 @@ def _transpose_last_two_dims(
     )
 
 
-def _native_weight_sharding(config: ShardingConfig) -> ShardingConfig:
+def _native_weight_sharding(
+    config: ShardingConfig, *, fused_w13: bool = False
+) -> ShardingConfig:
     """Map canonical expert state names/layouts to kernel-native storage."""
 
     state_shardings = dict(config.state_shardings)
+    if fused_w13:
+        w1_layout = state_shardings.pop("w1_EFD")
+        state_shardings.pop("w3_EFD", None)
+        state_shardings["w13_ED2F"] = _transpose_last_two_dims(w1_layout)
+        state_shardings["w2_EFD"] = _transpose_last_two_dims(
+            state_shardings.pop("w2_EDF")
+        )
+        return replace(config, state_shardings=state_shardings)
     for canonical_name, native_name in _CANONICAL_TO_NATIVE_WEIGHT.items():
         state_shardings[native_name] = _transpose_last_two_dims(
             state_shardings.pop(canonical_name)
@@ -167,12 +177,35 @@ class TpuGroupedExperts(GroupedExperts):
         # rank. The scan body fills the ``fp8_*_q``/``_scale`` buffers; the
         # unrolled path, where they stay empty, quantizes as before.
         fp8_gather_quantized_weights: bool = False
+        # Pallas v2 GMM/TGMM via upstream tokamax (packed-group dynamic M
+        # tiling, fused act_silu forward). Pair with use_fused_w13=True for a
+        # single w13 FSDP all-gather/reduce-scatter per layer.
+        use_gmm_v2: bool = False
+        use_fused_w13: bool = False
 
     def __init__(self, config: Config):
         if config.activation not in ("silu", "gelu_tanh"):
             raise ValueError(
                 f"Unsupported expert activation: {config.activation!r}"
             )
+        if config.use_fused_w13 and not config.use_kernel_native_weight_layout:
+            raise ValueError(
+                "use_fused_w13 requires use_kernel_native_weight_layout=True"
+            )
+        if config.use_fused_w13 and not config.use_gmm_v2:
+            raise ValueError("use_fused_w13 requires use_gmm_v2=True")
+        if config.use_gmm_v2:
+            if not config.use_pallas_grouped_mm:
+                raise ValueError("use_gmm_v2 requires use_pallas_grouped_mm=True")
+            if config.activation != "silu":
+                raise ValueError(
+                    "use_gmm_v2 supports only the silu activation, got"
+                    f" {config.activation!r}"
+                )
+            if config.use_fp8_grouped_mm:
+                raise ValueError(
+                    "use_gmm_v2 cannot be combined with use_fp8_grouped_mm"
+                )
         if config.use_kernel_native_weight_layout:
             if not config.use_pallas_grouped_mm:
                 raise ValueError(
@@ -180,15 +213,33 @@ class TpuGroupedExperts(GroupedExperts):
                 )
             Module.__init__(self)
             self.num_experts = config.num_experts
-            self.w1_EDF = torch.nn.Parameter(
-                torch.empty(config.num_experts, config.dim, config.hidden_dim)
-            )
-            self.w2_EFD = torch.nn.Parameter(
-                torch.empty(config.num_experts, config.hidden_dim, config.dim)
-            )
-            self.w3_EDF = torch.nn.Parameter(
-                torch.empty(config.num_experts, config.dim, config.hidden_dim)
-            )
+            if config.use_fused_w13:
+                self.w13_ED2F = torch.nn.Parameter(
+                    torch.empty(
+                        config.num_experts, config.dim, 2 * config.hidden_dim
+                    )
+                )
+                self.w2_EFD = torch.nn.Parameter(
+                    torch.empty(
+                        config.num_experts, config.hidden_dim, config.dim
+                    )
+                )
+            else:
+                self.w1_EDF = torch.nn.Parameter(
+                    torch.empty(
+                        config.num_experts, config.dim, config.hidden_dim
+                    )
+                )
+                self.w2_EFD = torch.nn.Parameter(
+                    torch.empty(
+                        config.num_experts, config.hidden_dim, config.dim
+                    )
+                )
+                self.w3_EDF = torch.nn.Parameter(
+                    torch.empty(
+                        config.num_experts, config.dim, config.hidden_dim
+                    )
+                )
             # `token_dispatcher` moved to the enclosing `RoutedExperts` in
             # upstream d771abb0; `GroupedExperts` is now dispatch-free.
         else:
@@ -200,6 +251,8 @@ class TpuGroupedExperts(GroupedExperts):
         self.pallas_paired_grouped_mm_fused_dinput = (
             config.pallas_paired_grouped_mm_fused_dinput
         )
+        self.use_gmm_v2 = config.use_gmm_v2
+        self.use_fused_w13 = config.use_fused_w13
         self.pallas_grouped_mm_tile_m = config.pallas_grouped_mm_tile_m
         self.pallas_grouped_mm_tile_k = config.pallas_grouped_mm_tile_k
         self.pallas_grouped_mm_tile_n = config.pallas_grouped_mm_tile_n
@@ -248,6 +301,22 @@ class TpuGroupedExperts(GroupedExperts):
         if not self.use_kernel_native_weight_layout:
             return super()._init_param(name, param)
 
+        if name == "w13_ED2F":
+            half_f = param.shape[-1] // 2
+            w1_part, w3_part = param.split(half_f, dim=-1)
+            w1_can = torch.empty_like(w1_part).transpose(-2, -1).contiguous()
+            w3_can = torch.empty_like(w3_part).transpose(-2, -1).contiguous()
+            Module._init_param(self, "w1_EFD", w1_can)
+            Module._init_param(self, "w3_EFD", w3_can)
+            with torch.no_grad():
+                param.copy_(
+                    torch.cat(
+                        [w1_can.transpose(-2, -1), w3_can.transpose(-2, -1)],
+                        dim=-1,
+                    )
+                )
+            return
+
         native_to_canonical = {
             native_name: canonical_name
             for canonical_name, native_name in _CANONICAL_TO_NATIVE_WEIGHT.items()
@@ -264,7 +333,9 @@ class TpuGroupedExperts(GroupedExperts):
             and not self._native_sharding_applied
             and self._sharding_config is not None
         ):
-            self._sharding_config = _native_weight_sharding(self._sharding_config)
+            self._sharding_config = _native_weight_sharding(
+                self._sharding_config, fused_w13=self.use_fused_w13
+            )
             self._native_sharding_applied = True
         if self.fp8_gather_quantized_weights and self._sharding_config is not None:
             self._sharding_config = self._with_prequantized_placements(
@@ -292,6 +363,14 @@ class TpuGroupedExperts(GroupedExperts):
     def _canonical_weights_on_save(module, state_dict, prefix, local_metadata) -> None:
         """Expose kernel-native parameters in canonical checkpoint layout."""
 
+        if getattr(module, "use_fused_w13", False):
+            w13 = state_dict.pop(f"{prefix}w13_ED2F")
+            half_f = w13.shape[-1] // 2
+            state_dict[f"{prefix}w1_EFD"] = w13[..., :half_f].transpose(-2, -1).contiguous()
+            state_dict[f"{prefix}w3_EFD"] = w13[..., half_f:].transpose(-2, -1).contiguous()
+            w2 = state_dict.pop(f"{prefix}w2_EFD")
+            state_dict[f"{prefix}w2_EDF"] = w2.transpose(-2, -1).contiguous()
+            return
         for canonical_name, native_name in _CANONICAL_TO_NATIVE_WEIGHT.items():
             native = state_dict.pop(f"{prefix}{native_name}")
             state_dict[f"{prefix}{canonical_name}"] = native.transpose(
@@ -302,6 +381,17 @@ class TpuGroupedExperts(GroupedExperts):
     def _native_weights_on_load(module, state_dict, prefix, *args) -> None:
         """Load canonical checkpoint tensors into kernel-native storage."""
 
+        if getattr(module, "use_fused_w13", False):
+            w1_key = f"{prefix}w1_EFD"
+            w3_key = f"{prefix}w3_EFD"
+            if w1_key in state_dict and w3_key in state_dict:
+                w1 = state_dict.pop(w1_key).transpose(-2, -1)
+                w3 = state_dict.pop(w3_key).transpose(-2, -1)
+                state_dict[f"{prefix}w13_ED2F"] = torch.cat([w1, w3], dim=-1).contiguous()
+            w2_key = f"{prefix}w2_EDF"
+            if w2_key in state_dict:
+                state_dict[f"{prefix}w2_EFD"] = state_dict.pop(w2_key).transpose(-2, -1).contiguous()
+            return
         for canonical_name, native_name in _CANONICAL_TO_NATIVE_WEIGHT.items():
             canonical_key = f"{prefix}{canonical_name}"
             if canonical_key in state_dict:
@@ -345,8 +435,8 @@ class TpuGroupedExperts(GroupedExperts):
             return F.gelu(gate_RF, approximate="tanh")
         return F.silu(gate_RF)
 
-    def unshard_weights(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return the local expert weights (w1, w2, w3) as ``forward`` uses them.
+    def unshard_weights(self) -> tuple[torch.Tensor, ...]:
+        """Return the local expert weights as ``forward`` uses them.
 
         Reading the parameters runs SimpleFSDP's all-gathers, so EP token
         chunking calls this once per layer and passes the result to every
@@ -360,6 +450,12 @@ class TpuGroupedExperts(GroupedExperts):
         GraphTrainer tags it the same way (``annotate_expert_unshard_fqns``).
         FSDP2 would reshard after the call returns; chunking rejects it.
         """
+        if self.use_fused_w13:
+            w13_EKN = self.w13_ED2F
+            w2_EKN = self.w2_EFD
+            if self._use_transposed_w2_rhs:
+                w2_EKN = w2_EKN.transpose(-2, -1)
+            return w13_EKN, w2_EKN
         if self.use_kernel_native_weight_layout:
             w1_EKN = self.w1_EDF
             w2_EKN = self.w2_EFD
@@ -376,9 +472,7 @@ class TpuGroupedExperts(GroupedExperts):
 
     def overflow_tail_weights(
         self,
-        pre_unsharded_weights: (
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
-        ) = None,
+        pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``(w1 [E, D, F], w3 [E, D, F], w2 [E, F, D])`` for the overflow tail.
 
@@ -402,11 +496,16 @@ class TpuGroupedExperts(GroupedExperts):
                 w3_EFD.transpose(-2, -1),
                 w2_EDF.transpose(-2, -1),
             )
-        w1_EKN, w2_EKN, w3_EKN = (
+        weights = (
             pre_unsharded_weights
             if pre_unsharded_weights is not None
             else self.unshard_weights()
         )
+        if self.use_fused_w13:
+            w13_EKN, w2_EKN = weights
+            w1_EKN, w3_EKN = w13_EKN.chunk(2, dim=-1)
+        else:
+            w1_EKN, w2_EKN, w3_EKN = weights
         if self._use_transposed_w2_rhs:
             w2_EKN = w2_EKN.transpose(-2, -1)
         return w1_EKN, w3_EKN, w2_EKN
@@ -488,9 +587,7 @@ class TpuGroupedExperts(GroupedExperts):
         num_tokens_per_expert_E: torch.Tensor,
         row_scale_R: torch.Tensor | None = None,
         *,
-        pre_unsharded_weights: (
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
-        ) = None,
+        pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
     ) -> torch.Tensor:
         """Run the experts on expert-sorted rows.
 
@@ -510,6 +607,37 @@ class TpuGroupedExperts(GroupedExperts):
             return self._native_experts_forward(
                 x_RD, num_tokens_per_expert_E, weights=pre_unsharded_weights
             )
+        if self.use_gmm_v2:
+            if self._use_transposed_w2_rhs:
+                raise NotImplementedError(
+                    "use_gmm_v2 does not support transposed W2 RHS"
+                )
+            if self.activation != "silu":
+                raise ValueError(
+                    f"use_gmm_v2 supports only silu, got {self.activation!r}"
+                )
+            from torchtitan.experiments.tpu.kernels.gmm_v2_swiglu import (
+                gmm_v2_swiglu_mlp,
+            )
+
+            weights = (
+                pre_unsharded_weights
+                if pre_unsharded_weights is not None
+                else self.unshard_weights()
+            )
+            if self.use_fused_w13:
+                w13_EKN, w2_EKN = weights
+            else:
+                w1_EKN, w2_EKN, w3_EKN = weights
+                w13_EKN = torch.cat([w1_EKN, w3_EKN], dim=-1)
+            return gmm_v2_swiglu_mlp(
+                x_RD.bfloat16(),
+                w13_EKN.bfloat16(),
+                w2_EKN.bfloat16(),
+                num_tokens_per_expert_E,
+                row_scale=row_scale_R,
+            ).type_as(x_RD)
+
         w1_EKN, w2_EKN, w3_EKN = (
             pre_unsharded_weights
             if pre_unsharded_weights is not None

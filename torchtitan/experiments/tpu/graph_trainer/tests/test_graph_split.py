@@ -1844,6 +1844,36 @@ class GraphSplitTest(absltest.TestCase):
       checked += 1
     self.assertGreater(checked, 0)
 
+  def test_hoist_helpers_blocked_and_already_before_anchor(self):
+    """Covers blocked nodes in _hoisted_launch_nodes and pre-anchor early nodes."""
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    w = graph.placeholder("w")
+    early_before = graph.call_function(torch.ops.aten.neg.default, args=(x,))
+    early_before.meta[graph_split_lib._HOIST_META] = True
+    local_ag = graph.call_function(torch.ops.aten.abs.default, args=(w,))
+    local_ag.meta[graph_split_lib._LOCAL_GATHER_META] = True
+    mid = graph.call_function(torch.ops.aten.add.Tensor, args=(early_before, local_ag))
+    blocked_node = graph.call_function(torch.ops.aten.neg.default, args=(mid,))
+    blocked_node.meta[graph_split_lib._HOIST_META] = True
+    early_after = graph.call_function(torch.ops.aten.abs.default, args=(x,))
+    early_after.meta[graph_split_lib._HOIST_META] = True
+    graph.output((blocked_node, early_after))
+
+    nodes = list(graph.nodes)
+    ok, blocked = graph_split_lib._hoisted_launch_nodes(
+        nodes, graph_split_lib._HOIST_META
+    )
+    self.assertEqual(ok, [early_before, early_after])
+    self.assertEqual(blocked, [blocked_node])
+
+    graph_split_lib._hoist_after_local_gathers(nodes, ok)
+    graph.lint()
+    after = list(graph.nodes)
+    # early_before stays before local_ag; early_after moves right after local_ag.
+    self.assertLess(after.index(early_before), after.index(local_ag))
+    self.assertEqual(after.index(early_after), after.index(local_ag) + 1)
+
   def test_backward_hoist_issues_reductions_after_in_layer_gathers(self):
     """Deferred RS launches go after in-layer gathers, before prefetches."""
     graph = torch.fx.Graph()

@@ -970,7 +970,7 @@ def _mark_deferred_backward_rs(
     *,
     max_bytes: int = 0,
 ) -> None:
-  """Tags deferred gradient reductions and in-layer parameter gathers.
+  """Tags deferred gradient reductions and leading in-layer parameter gathers.
 
   Tags the pre-wait nodes of each gradient reduction chain placed in a later
   partition than its producing layer (``_BWD_RS_META``); reductions kept in
@@ -978,23 +978,39 @@ def _mark_deferred_backward_rs(
   whose collective input exceeds it, or has no static size, are left alone.
   Also tags the pre-wait nodes of parameter gathers (kind ``"ag"``, as in the
   forward prefetch) kept in their layer's partition (``_LOCAL_GATHER_META``),
-  so ``_hoist_and_pin_backward_rs`` issues them first and the reductions right
-  after them. ``"act"`` gathers (RoE combine-backward and EP dispatch gathers,
-  off-FSDP expert-weight gathers, recomputed context-parallel K/V gathers) read
-  this executable's compute or sit mid-layer, so they are not tagged.
+  restricted to the first-executed layer in that partition (the highest
+  ``layer_id``, since backward runs layers in reverse order), so
+  ``_hoist_and_pin_backward_rs`` issues them first and the reductions right
+  after them. In multi-layer executables, later layers' gathers are not
+  tagged so they stay mid-executable right before their own layer's compute
+  instead of keeping gathered weights live across earlier layers. ``"act"``
+  gathers (RoE combine-backward and EP dispatch gathers, off-FSDP
+  expert-weight gathers, recomputed context-parallel K/V gathers) read this
+  executable's compute or sit mid-layer, so they are not tagged.
   """
   for node in chain.from_iterable(collective_chains.values()):
     node.meta.pop(_BWD_RS_META, None)
     node.meta.pop(_LOCAL_GATHER_META, None)
+  # Backward executes layers in descending layer_id order, so the first layer
+  # to run in each partition has the highest layer_id.
+  first_bwd_layer_in_part: dict[int, int] = {}
+  for layer_id, part in raw_layer_to_partition.items():
+    prev = first_bwd_layer_in_part.get(part)
+    if prev is None or layer_id > prev:
+      first_bwd_layer_in_part[part] = layer_id
   unsized: Counter[int] = Counter()
   for launch, (kind, layer_id) in owners.items():
-    in_layer = partition_map[launch] == raw_layer_to_partition[layer_id]
-    if kind == "ag" and is_gather(launch) and in_layer:
+    part = partition_map[launch]
+    in_first_layer = (
+        part == raw_layer_to_partition[layer_id]
+        and layer_id == first_bwd_layer_in_part[part]
+    )
+    if kind == "ag" and is_gather(launch) and in_first_layer:
       for node in _pre_wait_nodes(collective_chains[launch]):
         node.meta[_LOCAL_GATHER_META] = True
     if kind != "rs":
       continue
-    if partition_map[launch] <= raw_layer_to_partition[layer_id]:
+    if part <= raw_layer_to_partition[layer_id]:
       continue
     if max_bytes > 0:
       in_node = launch.args[0] if launch.args else None
@@ -1004,7 +1020,7 @@ def _mark_deferred_backward_rs(
           else None
       )
       if not isinstance(in_val, torch.Tensor):
-        unsized[partition_map[launch]] += 1
+        unsized[part] += 1
         continue
       if in_val.numel() * in_val.element_size() > max_bytes:
         continue
@@ -1035,16 +1051,19 @@ def _hoist_and_pin_backward_rs(
   left as a serial tail at executable exit. Its input buffer can be released
   early only when it is a donated internal split buffer.
 
-  The launches go right after the child's in-layer parameter gathers (marked
-  ``_LOCAL_GATHER_META``), not ahead of them: with ``pipeline_kinds=("rs",)``,
-  or with several layers per executable, the child's own compute waits on
-  those gathers, while a deferred reduction has slack until the pivot. In
-  children with hoisted reductions, the in-layer parameter gathers whose
-  inputs are closed over the executable inputs are first moved to the start
-  too, so the reductions trail only that leading gather prologue rather than
-  mid-layer compute; tagged gathers that cannot be hoisted are ignored.
-  Prefetched gathers for the next executable stay after the reductions: their
-  deadline is the executable exit, later than the pivot.
+  The launches go right after the child's first-executed layer's in-layer
+  parameter gathers (marked ``_LOCAL_GATHER_META``), not ahead of them: with
+  ``pipeline_kinds=("rs",)``, the executable's leading compute waits on those
+  gathers, while a deferred reduction has slack until the pivot. In children
+  with hoisted reductions, those tagged gathers whose inputs are closed over
+  the executable inputs are first moved to the start too, so the reductions
+  trail only that leading gather prologue rather than mid-layer compute;
+  tagged gathers that cannot be hoisted are ignored. In multi-layer
+  executables, later layers' gathers are not tagged and stay mid-executable
+  before their own layer's compute instead of being hoisted to executable
+  start and keeping their outputs live across earlier layers. Prefetched
+  gathers for the next executable stay after the reductions: their deadline
+  is the executable exit, later than the pivot.
   """
   hoisted = pinned = 0
   for call in parent.graph.nodes:

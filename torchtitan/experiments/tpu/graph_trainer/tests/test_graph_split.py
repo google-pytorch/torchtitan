@@ -1264,7 +1264,7 @@ class GraphSplitTest(absltest.TestCase):
     them, and not in the pre-launch chain of a parameter gather (one whose
     pre-launch nodes feed only that gather), i.e. right after the placeholders
     and any leading in-layer parameter gathers. The launches also follow every
-    parameter gather launch whose wait this child's compute reads.
+    parameter gather launch of the child's first-executed backward layer.
     """
     checked = 0
     for target, barrier in self._barrier_nodes(chunked):
@@ -1310,13 +1310,29 @@ class GraphSplitTest(absltest.TestCase):
       for n in rs_chains:
         self.assertLess(nodes.index(n), first_other, n.name)
         checked += 1
-      # Parameter gathers read by this child's compute are issued first.
+      # First-executed layer's parameter gathers are issued first.
+      first_layer = max(
+          (
+              lid
+              for lid, part in chunked.layer_to_partition.items()
+              if f"submod_{part}" == target
+          ),
+          default=-1,
+      )
       in_layer_gathers = [
           nodes.index(graph_split_lib.collective_producer(n))
           for n in nodes
           if graph_split_lib.is_wait_tensor(n)
           and graph_split_lib.collective_producer(n) in gather_chains
           and any(u.op != "output" for u in n.users)
+          and (
+              first_layer < 0
+              or any(
+                  graph_split_lib._get_layer_id(u) == first_layer
+                  for u in n.users
+                  if u.op != "output"
+              )
+          )
       ]
       for launch in launches:
         self.assertGreater(
@@ -1715,6 +1731,43 @@ class GraphSplitTest(absltest.TestCase):
     self.assertTrue(tagged(3, with_val=False, max_bytes=0))
     self.assertFalse(tagged(3, with_val=False, max_bytes=1 << 40))
 
+  def test_mark_deferred_backward_rs_tags_only_first_layer_gathers(self):
+    """In a multi-layer partition, only the first-executed layer's AG is tagged.
+
+    Backward runs layers in reverse order (layer 1 before layer 0 when both
+    share partition 2), so only layer 1's gather is tagged
+    ``_LOCAL_GATHER_META``; layer 0's gather stays untagged so it is not
+    hoisted to executable start.
+    """
+    graph = torch.fx.Graph()
+    w0 = graph.placeholder("w0")
+    w1 = graph.placeholder("w1")
+    ag1 = graph.call_function(
+        torch.ops._c10d_functional.all_gather_into_tensor.default,
+        args=(w1, 2, "0"),
+    )
+    ag1_wait = graph.call_function(
+        torch.ops._c10d_functional.wait_tensor.default, args=(ag1,)
+    )
+    ag0 = graph.call_function(
+        torch.ops._c10d_functional.all_gather_into_tensor.default,
+        args=(w0, 2, "0"),
+    )
+    ag0_wait = graph.call_function(
+        torch.ops._c10d_functional.wait_tensor.default, args=(ag0,)
+    )
+    graph.output((ag1_wait, ag0_wait))
+    chains = {ag1: {ag1, ag1_wait}, ag0: {ag0, ag0_wait}}
+    owners = {ag1: ("ag", 1), ag0: ("ag", 0)}
+    partition_map = dict.fromkeys(chains[ag1] | chains[ag0], 2)
+    graph_split_lib._mark_deferred_backward_rs(
+        chains, owners, partition_map, {0: 2, 1: 2}
+    )
+    self.assertTrue(ag1.meta.get(graph_split_lib._LOCAL_GATHER_META))
+    self.assertNotIn(graph_split_lib._LOCAL_GATHER_META, ag1_wait.meta)
+    self.assertNotIn(graph_split_lib._LOCAL_GATHER_META, ag0.meta)
+    self.assertNotIn(graph_split_lib._LOCAL_GATHER_META, ag0_wait.meta)
+
   def test_backward_hoist_issues_reductions_after_in_layer_gathers(self):
     """Deferred RS launches go after in-layer gathers, before prefetches."""
     graph = torch.fx.Graph()
@@ -1843,11 +1896,13 @@ class GraphSplitTest(absltest.TestCase):
   def test_backward_pin_rs_only_pipeline_issues_rs_after_in_layer_gathers(
       self,
   ):
-    """With pipeline_kinds=("rs",), pinned RS trails the in-layer gathers.
+    """With pipeline_kinds=("rs",), pinned RS trails leading in-layer gathers.
 
     Parameter gathers stay in their layer's executable, so in each child with
-    a barrier the pinned reduction launches must come after the last in-layer
-    parameter gather launch and before any compute reading such a gather.
+    a barrier the pinned reduction launches must come after the first-executed
+    layer's parameter gather launches and before any compute reading them. In
+    multi-layer executables, later layers' gathers stay mid-executable after
+    the first layer's compute instead of being hoisted to executable start.
     """
     for model_cls, layers_per_executable in itertools.product(
         (_ToyTransformer, _DeepToyTransformer), (1, 2)
@@ -1879,6 +1934,11 @@ class GraphSplitTest(absltest.TestCase):
         for target, barrier in barriers:
           nodes = list(chunked.module.get_submodule(target).graph.nodes)
           pos = {n: i for i, n in enumerate(nodes)}
+          first_layer = max(
+              lid
+              for lid, part in chunked.layer_to_partition.items()
+              if f"submod_{part}" == target
+          )
           gather_waits = [
               n
               for n in nodes
@@ -1889,17 +1949,38 @@ class GraphSplitTest(absltest.TestCase):
               and any(u.op != "output" for u in n.users)
           ]
           self.assertNotEmpty(gather_waits, target)
-          last_gather = max(
-              pos[graph_split_lib.collective_producer(w)]
+          first_layer_waits = [
+              w
               for w in gather_waits
+              if any(
+                  graph_split_lib._get_layer_id(u) == first_layer
+                  for u in w.users
+                  if u.op != "output"
+              )
+          ]
+          later_layer_waits = [
+              w for w in gather_waits if w not in first_layer_waits
+          ]
+          self.assertNotEmpty(first_layer_waits, target)
+          last_first_gather = max(
+              pos[graph_split_lib.collective_producer(w)]
+              for w in first_layer_waits
           )
           first_reader = min(
-              pos[u] for w in gather_waits for u in w.users if u.op != "output"
+              pos[u]
+              for w in first_layer_waits
+              for u in w.users
+              if u.op != "output"
           )
           for wait in barrier.args[1:]:
             launch = graph_split_lib.collective_producer(wait)
-            self.assertGreater(pos[launch], last_gather, target)
+            self.assertGreater(pos[launch], last_first_gather, target)
             self.assertLess(pos[launch], first_reader, target)
+          if layers_per_executable > 1:
+            self.assertNotEmpty(later_layer_waits, target)
+            for w in later_layer_waits:
+              later_launch = graph_split_lib.collective_producer(w)
+              self.assertGreater(pos[later_launch], first_reader, target)
         expected = unpinned.module(*traced.backward_example_inputs)
         actual = chunked.module(*traced.backward_example_inputs)
         self.assertLen(actual, len(expected))

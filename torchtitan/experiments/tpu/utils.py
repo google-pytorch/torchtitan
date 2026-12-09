@@ -108,8 +108,14 @@ def split_optimizers_by_mesh(
         RuntimeError: If a group that needs splitting already has an LR
             scheduler attached (it has ``initial_lr``).
     """
+    from torchtitan.distributed.flex_shard import DistMuon  # pylint: disable=g-import-not-at-top
+
     regrouped: list[tuple[torch.optim.Optimizer, list[dict[str, Any]]]] = []
     for optimizer in optimizers_container.optimizers:
+        # DistMuon keeps exactly one frozen param group and plans its own
+        # per-bucket transports across storage meshes (dense and EP experts).
+        if isinstance(optimizer, DistMuon):
+            continue
         new_groups: list[dict[str, Any]] = []
         for group in optimizer.param_groups:
             params = list(group["params"])

@@ -29,7 +29,7 @@ from typing import Any, cast, NamedTuple
 
 import torch
 from torch import nn
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Replicate
 
 from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.components.optimizer.optimizer import (
@@ -881,8 +881,9 @@ class FwdBwdAdamWOutputs(NamedTuple):
     # The loss function's metrics (``{}`` for the built-in losses).
     loss_metrics: Any
     # Total L2 norm of the gradients before clipping, as the out-of-graph
-    # optimizer path logs it, or ``None`` when clipping is disabled. A DTensor
-    # when the gradients are DTensors.
+    # optimizer path logs it, or ``None`` when clipping is disabled. Always a
+    # plain (globally reduced) ``torch.Tensor`` since gradients may span
+    # multiple DeviceMeshes.
     grad_norm: torch.Tensor | None
 
 
@@ -934,17 +935,50 @@ def _make_fwd_bwd_adamw_fn(
 
         total_norm: torch.Tensor | None = None
         if max_norm is not None and max_norm > 0.0:
-            # FSDP grads are DTensors, so DTensor combines the per-shard norms
-            # across the mesh: this is the global norm, not the local shard's.
-            # Kept inside the clipping guard so max_norm=0 adds no norm read or
-            # collective.
-            total_norm = torch.linalg.vector_norm(
-                torch.stack([torch.linalg.vector_norm(g) for g in grads]),
-                2.0,
+            # Gradients may span multiple DeviceMeshes (e.g. dense fsdp vs
+            # expert efsdp×ep). Group per-grad norms by DeviceMesh and reduce
+            # once per mesh via full_tensor() so aten.stack never mixes
+            # distinct meshes and only O(num_meshes) collectives are traced,
+            # then re-wrap clip_coef_clamped onto each grad's mesh.
+            norms_by_mesh: dict[int | None, list[torch.Tensor]] = {}
+            for g in grads:
+                key = id(g.device_mesh) if isinstance(g, DTensor) else None
+                norms_by_mesh.setdefault(key, []).append(
+                    torch.linalg.vector_norm(g, dtype=torch.float32)
+                )
+            mesh_norms = []
+            for mesh_grad_norms in norms_by_mesh.values():
+                mn = torch.linalg.vector_norm(
+                    torch.stack(mesh_grad_norms),
+                    2.0,
+                )
+                if isinstance(mn, DTensor):
+                    mn = mn.full_tensor()
+                mesh_norms.append(mn)
+            total_norm = (
+                mesh_norms[0]
+                if len(mesh_norms) == 1
+                else torch.linalg.vector_norm(torch.stack(mesh_norms), 2.0)
             )
             clip_coef = max_norm / (total_norm + _GRAD_CLIP_EPS)
             clip_coef_clamped = torch.clamp(clip_coef, max=_GRAD_CLIP_MAX_SCALE)
-            grads = tuple(g * clip_coef_clamped for g in grads)
+            mesh_clip: dict[int, torch.Tensor] = {}
+            scaled_grads = []
+            for g in grads:
+                if isinstance(g, DTensor):
+                    mesh = g.device_mesh
+                    c = mesh_clip.get(id(mesh))
+                    if c is None:
+                        c = DTensor.from_local(
+                            clip_coef_clamped,
+                            mesh,
+                            tuple(Replicate() for _ in range(mesh.ndim)),
+                        )
+                        mesh_clip[id(mesh)] = c
+                    scaled_grads.append(g * c)
+                else:
+                    scaled_grads.append(g * clip_coef_clamped)
+            grads = tuple(scaled_grads)
 
         exp_avgs = [
             _get_optstate_buffer(model, fqn, "exp_avg") for fqn in param_fqns

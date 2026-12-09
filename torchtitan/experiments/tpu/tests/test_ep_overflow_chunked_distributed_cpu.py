@@ -47,6 +47,10 @@ from torchtitan.experiments.tpu.testing.roe_reference import (
     local_routing,
     ReferenceRoETokenDispatcher,
 )
+from torchtitan.models.common.config_utils import (
+    make_moe_config,
+    make_router_config,
+)
 from torchtitan.models.common.moe import GroupedExperts, RoutedExperts
 
 
@@ -245,6 +249,172 @@ class ChunkedOverflowParityTest(parameterized.TestCase):
         scale_before_w2,
         num_token_chunks,
         capacity_factor,
+    )
+
+
+def _padding_moe(
+    dim, hidden, num_experts, top_k, dispatcher_cfg, w, gate_w, num_chunks=1
+):
+  """MoE with ``_SwiGLUExperts`` holding ``w`` and router gate ``gate_w``."""
+  moe = make_moe_config(
+      num_experts=num_experts,
+      router=make_router_config(
+          dim=dim,
+          num_experts=num_experts,
+          gate_param_init={"weight": torch.nn.init.zeros_},
+          top_k=top_k,
+          score_func="softmax",
+      ),
+      routed_experts=TpuRoutedExperts.Config(
+          inner_experts=GroupedExperts.Config(
+              dim=dim, hidden_dim=hidden, num_experts=w[0].shape[0]
+          ),
+          token_dispatcher=dispatcher_cfg,
+          num_token_chunks=num_chunks,
+      ),
+      load_balance_coeff=None,
+  ).build()
+  with torch.no_grad():
+    moe.router.gate.weight.copy_(gate_w)
+  moe.routed_experts.inner_experts = _SwiGLUExperts(*(t.clone() for t in w))
+  return moe
+
+
+def _run_padding_mask_roe(
+    device, rank, world_size, padding, ep_overflow_mode, num_token_chunks
+):
+  num_experts, top_k, tokens_per_rank, dim, hidden = 8, 2, 8, 8, 12
+  local_e = num_experts // world_size
+  torch.manual_seed(4321)
+  w_full = (
+      0.2 * torch.randn(num_experts, dim, hidden, device=device),
+      0.2 * torch.randn(num_experts, dim, hidden, device=device),
+      0.2 * torch.randn(num_experts, hidden, dim, device=device),
+  )
+  gate_w = torch.randn(num_experts, dim, device=device)
+  global_x = torch.randn(world_size, tokens_per_rank, dim, device=device)
+  # Few real tokens: even if every real route lands on one rank (or, with 2
+  # token chunks, in one chunk) they fit in cap = T * top_k rows per chunk,
+  # while the padded routes alone would exceed it if they took window slots.
+  num_real = {
+      "partial": [1 + r % 2 for r in range(world_size)],
+      "one_rank_all_padded": [0] + [2] * (world_size - 1),
+      "all_padded": [0] * world_size,
+  }[padding]
+  global_pad = torch.ones(world_size, tokens_per_rank, dtype=torch.bool)
+  for r, n in enumerate(num_real):
+    # Real tokens at varying positions, not only a leading prefix.
+    global_pad[r, torch.randperm(tokens_per_rank)[:n]] = False
+  global_pad = global_pad.to(device)
+
+  ep_w = tuple(t[rank * local_e : (rank + 1) * local_e] for t in w_full)
+  moe = _padding_moe(
+      dim,
+      hidden,
+      num_experts,
+      top_k,
+      ReferenceRoETokenDispatcher.Config(
+          num_experts=num_experts,
+          top_k=top_k,
+          ep_transport="ring_of_experts",
+          ep_capacity_factor=1.0,
+          ep_overflow_mode=ep_overflow_mode,
+      ),
+      ep_w,
+      gate_w,
+      num_token_chunks,
+  )
+  routed = moe.routed_experts
+  ep_mesh = init_device_mesh(device.type, (world_size,), mesh_dim_names=("ep",))
+  routed.token_dispatcher.ep_mesh = ep_mesh
+  routed.register_buffer(
+      "_ep_local_rank",
+      torch.tensor([rank], dtype=torch.long, device=device),
+      persistent=False,
+  )
+  routed.token_dispatcher.bind_ep_rank_holder(routed)
+  routed._ep_mesh = ep_mesh  # As TpuRoutedExperts.parallelize does.
+  assert configure_ep_drop_stats([routed], enabled=True)
+
+  local_x = global_x[rank].clone().requires_grad_()
+  local_pad = global_pad[rank]
+  out = moe(local_x, padding_mask_T=local_pad)
+  # Padded routes take no capacity: nothing dropped and no overflow tail.
+  assert int(routed.token_dispatcher.last_dropped_count.item()) == 0
+  (stats_L2,) = collect_ep_drop_stat_tensors([routed])
+  assert int(stats_L2[0, 0]) == 0
+  if ep_overflow_mode == "chunked":
+    (overflow_L,) = collect_ep_overflow_stat_tensors([routed])
+    assert overflow_L.tolist() == [0], overflow_L
+  torch.manual_seed(500 + rank)
+  local_grad = torch.randn_like(out)
+  out.backward(local_grad)
+  assert torch.isfinite(out).all()
+  assert torch.isfinite(local_x.grad).all()
+  assert torch.all(out[local_pad] == 0)
+  assert torch.all(local_x.grad[local_pad] == 0)
+
+  # Reference: EP=1 (local dispatch) on only the real tokens of every rank.
+  ref = _padding_moe(
+      dim,
+      hidden,
+      num_experts,
+      top_k,
+      TpuAllToAllTokenDispatcher.Config(num_experts=num_experts, top_k=top_k),
+      w_full,
+      gate_w,
+  )
+  keep = ~global_pad.reshape(-1)
+  ref_x = global_x.reshape(-1, dim)[keep].clone().requires_grad_()
+  global_grad = torch.zeros(world_size, tokens_per_rank, dim, device=device)
+  global_grad[rank] = local_grad
+  dist.all_reduce(global_grad)
+  ref_out = ref(ref_x)
+  ref_out.backward(global_grad.reshape(-1, dim)[keep])
+
+  real_rows = keep.reshape(world_size, tokens_per_rank)[rank]
+  ref_slice = slice(
+      sum(num_real[:rank]), sum(num_real[:rank]) + num_real[rank]
+  )
+  tol = dict(rtol=1e-5, atol=1e-5)
+  torch.testing.assert_close(out[real_rows], ref_out[ref_slice], **tol)
+  torch.testing.assert_close(
+      local_x.grad[real_rows], ref_x.grad[ref_slice], **tol
+  )
+  es, ee = rank * local_e, (rank + 1) * local_e
+  for name in ("w1_EDF", "w3_EDF", "w2_EFD"):
+    torch.testing.assert_close(
+        getattr(routed.inner_experts, name).grad,
+        getattr(ref.routed_experts.inner_experts, name).grad[es:ee],
+        **tol,
+    )
+  # Each rank's router gradient covers its own tokens; the sum is the global.
+  gate_grad = moe.router.gate.weight.grad.clone()
+  dist.all_reduce(gate_grad)
+  torch.testing.assert_close(gate_grad, ref.router.gate.weight.grad, **tol)
+
+
+class PaddingMaskRoEParityTest(parameterized.TestCase):
+  """``padding_mask_T`` under Ring-of-Experts EP matches EP=1 on real tokens."""
+
+  @parameterized.parameters(
+      (2, "partial", "drop", 1),
+      (2, "partial", "chunked", 2),
+      (2, "one_rank_all_padded", "chunked", 1),
+      (2, "all_padded", "drop", 1),
+      (4, "partial", "chunked", 1),
+      (4, "one_rank_all_padded", "drop", 1),
+  )
+  def test_padding_mask_roe_matches_unpadded_ep1(
+      self, ep_size, padding, ep_overflow_mode, num_token_chunks
+  ):
+    distributed.run_distributed(
+        ep_size,
+        device_type.AcceleratorDeviceType.CPU,
+        _run_padding_mask_roe,
+        padding,
+        ep_overflow_mode,
+        num_token_chunks,
     )
 
 

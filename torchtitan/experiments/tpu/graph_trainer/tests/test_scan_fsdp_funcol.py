@@ -47,6 +47,18 @@ class TestFuncolMovedim(unittest.TestCase):
             self.assertIs(mock_ag.call_args.args[0], t)
             self.assertIs(out, t)
 
+    def test_native_tpu_ag_dim_alignment(self):
+        # Qwen3.8 w13 [32, 128, 4096] and w2 [32, 32, 8192] on 512c (FSDP=64)
+        self.assertTrue(scan_fsdp._is_native_tpu_ag_dim_aligned((32, 128, 4096), 1))
+        self.assertTrue(scan_fsdp._is_native_tpu_ag_dim_aligned((32, 32, 8192), 1))
+        # Unaligned dim-1 or minor-dim, 2D, 4D conv1d, or tiny (<1M elems) tensors must fall back
+        self.assertFalse(scan_fsdp._is_native_tpu_ag_dim_aligned((32, 4, 4096), 1))
+        self.assertFalse(scan_fsdp._is_native_tpu_ag_dim_aligned((32, 128, 64), 1))
+        self.assertFalse(scan_fsdp._is_native_tpu_ag_dim_aligned((128, 4096), 1))
+        self.assertFalse(scan_fsdp._is_native_tpu_ag_dim_aligned((32, 128, 4096), 0))
+        self.assertFalse(scan_fsdp._is_native_tpu_ag_dim_aligned((1, 2, 1, 4), 1))
+        self.assertFalse(scan_fsdp._is_native_tpu_ag_dim_aligned((4, 8, 128), 1))
+
 
 if __name__ == "__main__":
     absltest.main()

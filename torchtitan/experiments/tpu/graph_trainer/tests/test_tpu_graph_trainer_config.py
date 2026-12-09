@@ -104,6 +104,9 @@ from torchtitan.experiments.tpu.deepseek_v3 import (
     config_registry as deepseek_v3_config_registry,
 )
 from torchtitan.experiments.tpu.deepseek_v3.mla_attention import TpuMLAAttention
+from torchtitan.experiments.tpu.distributed.cp_attention import (
+    validate_tpu_context_parallel,
+)
 from torchtitan.experiments.tpu.qwen3 import config_registry as qwen3_config_registry
 from torchtitan.experiments.tpu.qwen3.config_registry import (
     graph_trainer_qwen3_debugmodel,
@@ -1161,6 +1164,14 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
             {type(layer.attention) for layer in config.model_spec.model.layers},
             {TpuMLAAttention.Config},
         )
+
+  def test_deepseek_v3_671b_mla_recipe_refuses_context_parallel(self) -> None:
+    config = deepseek_v3_config_registry.deepseek_v3_671b_proxy_scan_mla()
+    config.parallelism.context_parallel_degree = 2
+    with self.assertRaisesRegex(
+        NotImplementedError, "parallelism.context_parallel_degree=1"
+    ):
+      validate_tpu_context_parallel(config.model_spec.model, config.parallelism)
 
   def test_fsdp_only_recipe_uses_fused_adamw_and_attention_tuning(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()

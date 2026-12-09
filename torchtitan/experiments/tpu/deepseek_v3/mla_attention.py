@@ -22,12 +22,16 @@ C kv_lora_rank, R = Dr, K = H * 256 (per head [k_nope | v]), V = H * 128 (o).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
 from torchtitan.config import derive
 from torchtitan.experiments.tpu.components.unflatten_shim import (
     get_unflatten_seq_len,
+)
+from torchtitan.experiments.tpu.distributed.cp_attention import (
+    register_tpu_cp_validator,
 )
 from torchtitan.models.common.attention import AttentionMasksType
 from torchtitan.models.deepseek_v3.model import Attention
@@ -91,6 +95,17 @@ class TpuMLAAttention(Attention):
         scale=self.softmax_scale,
     )
     return self.wo(o_BSV.view(num_tokens, -1))
+
+
+@register_tpu_cp_validator
+def validate_mla_context_parallel(model: Any, parallelism: Any) -> None:
+  """Rejects CP: the kernel needs q_len == kv_len and returns no lse."""
+  if parallelism.context_parallel_degree > 1 and any(
+      model.traverse(TpuMLAAttention.Config)):
+    raise NotImplementedError(
+        "TpuMLAAttention (the `_mla` recipes) does not support context "
+        "parallelism: it would attend only each rank's local tokens. Set "
+        "parallelism.context_parallel_degree=1, or use a recipe without `_mla`.")
 
 
 class TpuMLAAttentionConverter(ModelConfigConverter):

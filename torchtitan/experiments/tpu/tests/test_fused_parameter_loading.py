@@ -8,6 +8,9 @@ tensors into the model itself, like ``rl_nc_ray``'s CPU loader, must merge the
 checkpoint into the fused layout and write into ``named_parameters()``.
 """
 
+import importlib.util
+import pathlib
+
 import pytest
 import torch
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
@@ -99,6 +102,46 @@ def test_copying_logical_entries_into_state_dict_misses_fused_parameter(kind):
   ]
   assert fused
   assert all(not parameter.any() for parameter in fused)
+
+
+def _load_weight_transfer_utils():
+  """``rl_nc_ray/weight_transfer_utils.py``, loaded by path.
+
+  Importing it as a module of the ``rl_nc_ray`` package would run the package's
+  ``__init__``, which needs Ray and replaces Monarch in ``sys.modules``.
+  """
+  path = (
+      pathlib.Path(__file__).resolve().parents[1]
+      / "rl_nc_ray"
+      / "weight_transfer_utils.py"
+  )
+  spec = importlib.util.spec_from_file_location(
+      "_rl_nc_ray_weight_transfer_utils", path
+  )
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  return module
+
+
+@pytest.mark.parametrize(
+    "kind", ["ffn_fused", "ffn_packed", "qkv_fused", "qkv_packed"]
+)
+def test_driver_loader_merges_logical_entries_into_fused_parameters(kind):
+  """``load_weights_on_driver`` loads logical w1/w3 and wq/wk/wv entries."""
+  source, target = _fused_and_packed_pairs()[kind]
+  checkpoint = _logical_state(source)
+  _zero_parameters(target)
+  # The loader takes the vLLM wrapper, whose ``model`` is the model.
+  wrapper = torch.nn.Module()
+  wrapper.model = target
+
+  _load_weight_transfer_utils().load_weights_on_driver(wrapper, checkpoint)
+
+  # The checkpoint itself keeps its logical keys.
+  assert checkpoint.keys() == _logical_state(source).keys()
+  test_packed_ffn._assert_state_equal(
+      _logical_state(target), _logical_state(source)
+  )
 
 
 def test_merge_uses_canonical_names_under_checkpoint_wrapper():

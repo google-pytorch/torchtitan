@@ -226,6 +226,12 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # With the above: split a layer's all-gather bucket into buckets of at most
   # this many gathered bytes; 0 = one bucket.
   scan_bucket_all_gather_max_bucket_bytes: int = 512 * 1024**2
+  # ``aot_fx_trace`` only: how many distinct step input signatures (pytree
+  # structure plus tensor shapes / dtypes and non-tensor values) to trace,
+  # compile and keep. XLA compiles static shapes, so each signature is its own
+  # executable. 1 keeps single-shape behavior and rejects a new shape; callers
+  # with a few shape buckets (e.g. RL micro-batch lengths) raise it.
+  max_traced_shapes: int = 1
 
 
 def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
@@ -252,6 +258,20 @@ def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
     raise ValueError(
         "fsdp all-reduce-plus-slice currently requires full-world FSDP "
         "with DP-replicate/TP/CP/PP/EP degrees all equal to 1"
+    )
+
+
+def _validate_max_traced_shapes(config: "TpuGraphTrainer.Config") -> None:
+  compile_config = config.compile
+  if compile_config.max_traced_shapes < 1:
+    raise ValueError(
+        "compile.max_traced_shapes must be >= 1, got "
+        f"{compile_config.max_traced_shapes}"
+    )
+  if compile_config.precompile_artifact_dir and compile_config.max_traced_shapes > 1:
+    raise ValueError(
+        "compile.max_traced_shapes > 1 does not support "
+        "compile.precompile_artifact_dir"
     )
 
 
@@ -406,6 +426,7 @@ def apply_tpu_graph_trainer_model_transforms(
   """
   _validate_fsdp_allreduce_slice(config)
   _validate_graph_split(config)
+  _validate_max_traced_shapes(config)
 
   compile_config = config.compile
   if compile_config.pass_pipeline != "tpu":

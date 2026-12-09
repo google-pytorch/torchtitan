@@ -28,6 +28,7 @@ import os
 from typing import Any, cast, NamedTuple
 
 import torch
+import torch.utils._pytree as pytree
 from torch import nn
 from torch.distributed.tensor import DTensor, Replicate
 
@@ -66,6 +67,29 @@ from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
 from torchtitan.experiments.tpu.utils import with_split_optimizers_by_mesh
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.tools.logging import logger
+
+
+_TRACE_CACHE_KEY_ARGS = ("inputs", "labels", "global_valid_tokens", "extra_kwargs")
+
+
+def _leaf_cache_signature(leaf: Any) -> Any:
+    if isinstance(leaf, torch.Tensor):
+        return (torch.Tensor, tuple(leaf.shape), leaf.dtype, leaf.device.type)
+    # Key by value, not by hash(leaf): the dict compares keys with ==, so values
+    # whose hashes collide (e.g. hash(-1) == hash(-2)) still get separate traces.
+    # hash() here only checks the leaf can be keyed; it raises TypeError if not.
+    hash(leaf)
+    return (type(leaf), leaf)
+
+
+def _trace_cache_leaf_path(tree: Any, index: int) -> str:
+    """Readable path of flattened leaf ``index`` in ``tree``, for error messages."""
+    try:
+        path, _ = pytree.tree_flatten_with_path(tree)[0][index]
+        head, rest = path[0], path[1:]
+        return _TRACE_CACHE_KEY_ARGS[head.idx] + pytree.keystr(rest)
+    except Exception:
+        return f"flattened leaf #{index}"
 
 
 class TpuGraphTrainer(GraphTrainer):
@@ -178,6 +202,13 @@ class TpuGraphTrainer(GraphTrainer):
         set_global_vocab_size(config.loss, config.model_spec.model)
 
         super().__init__(config)
+
+        # Trace cache for aot_fx_trace: _trace_cache_key(...) -> (traced step,
+        # graph runner), at most compile.max_traced_shapes entries. XLA compiles
+        # static shapes, so each input signature gets its own executable.
+        # _select_active_trace copies an entry into the active trace
+        # (self._traced_step / self._graph_runner); _cache_active_trace saves it.
+        self._trace_cache: dict[Any, tuple[Any, Any]] = {}
 
         self._optimizer_in_graph = (
             config.compile.optimizer_compile == "in_graph"
@@ -567,6 +598,74 @@ class TpuGraphTrainer(GraphTrainer):
                 global_valid_tokens=global_valid_tokens,
             )
 
+    def _trace_cache_key(
+        self,
+        inputs: torch.Tensor | tuple[torch.Tensor, ...],
+        labels: Any,
+        global_valid_tokens: torch.Tensor,
+        extra_kwargs: dict[str, Any],
+    ) -> Any:
+        """Cache key for the traced step: pytree structure plus per-leaf signatures."""
+        tree = (inputs, labels, global_valid_tokens, extra_kwargs)
+        flat, spec = pytree.tree_flatten(tree)
+        sigs = []
+        for index, leaf in enumerate(flat):
+            try:
+                sigs.append(_leaf_cache_signature(leaf))
+            except TypeError as e:
+                raise TypeError(
+                    "TpuGraphTrainer trace cache key: input leaf "
+                    f"{_trace_cache_leaf_path(tree, index)} of type "
+                    f"{type(leaf).__qualname__} is unhashable, so the traced "
+                    "step cannot be cached for it. Pass a hashable value (e.g. "
+                    "a frozen dataclass) or register the type as a pytree node."
+                ) from e
+        return (spec, tuple(sigs))
+
+    def _select_active_trace(self, cache_key: Any) -> bool:
+        """Make the cached trace for ``cache_key`` the active trace.
+
+        Returns False on a hit (the active trace is ready to run). On a miss,
+        resets the active trace to None and returns True so the caller traces
+        and compiles; the existing cache entries are kept.
+        """
+        cache = getattr(self, "_trace_cache", None)
+        if cache is None:
+            # Bare object.__new__ test stubs bypass __init__ and pre-populate _traced_step.
+            return getattr(self, "_traced_step", None) is None
+        entry = cache.get(cache_key)
+        if entry is not None:
+            self._traced_step, self._graph_runner = entry
+            return False
+        max_shapes = int(getattr(self.config.compile, "max_traced_shapes", 1))
+        if len(cache) >= max_shapes:
+            raise RuntimeError(
+                f"TpuGraphTrainer already cached {len(cache)} shape(s) "
+                f"(compile.max_traced_shapes={max_shapes}); cannot trace new "
+                f"input shape {cache_key}. Raise --compile.max_traced_shapes or "
+                "bucket inputs into fewer shapes."
+            )
+        logger.info(
+            "TpuGraphTrainer tracing new input shape (%d/%d): %s",
+            len(cache) + 1,
+            max_shapes,
+            cache_key,
+        )
+        self._traced_step = None
+        self._graph_runner = None
+        return True
+
+    def _cache_active_trace(self, cache_key: Any) -> None:
+        """Save the active trace under ``cache_key`` once it has been traced."""
+        cache = getattr(self, "_trace_cache", None)
+        if cache is not None and self._traced_step is not None:
+            cache[cache_key] = (self._traced_step, self._graph_runner)
+
+    def close(self) -> None:
+        super().close()
+        if hasattr(self, "_trace_cache"):
+            self._trace_cache.clear()
+
     def _make_fx_forward_backward_step(
         self,
         model: nn.Module,
@@ -592,7 +691,10 @@ class TpuGraphTrainer(GraphTrainer):
         from torchtitan.experiments.graph_trainer.remove_noop_passes import (
             remove_parameter_gradient_markers_pass,
         )
-        if self._traced_step is None:
+        cache_key = self._trace_cache_key(
+            inputs, labels, global_valid_tokens, extra_kwargs
+        )
+        if self._select_active_trace(cache_key):
             if self.config.compile.precompile_artifact_dir:
                 self._load_precompiled_fx_trace(model)
             else:
@@ -647,6 +749,7 @@ class TpuGraphTrainer(GraphTrainer):
                 self._traced_step.gm = self._graph_splitter.split_and_compile(
                     self._traced_step
                 )
+            self._cache_active_trace(cache_key)
         with self.train_context():
             outputs = run_traced(self._traced_step, module=model)(
                 inputs,
@@ -713,7 +816,10 @@ class TpuGraphTrainer(GraphTrainer):
             labels[0].numel() if isinstance(labels, tuple) else labels.numel()
         )
 
-        if self._traced_step is None:
+        cache_key = self._trace_cache_key(
+            inputs, labels, global_valid_tokens, extra_kwargs
+        )
+        if self._select_active_trace(cache_key):
             maybe_register_blockmask_pytree_node()
             param_fqns = list(self._optstate_param_fqns)
             betas = tuple(self.optimizers.optimizers[0].param_groups[0]["betas"])
@@ -760,6 +866,7 @@ class TpuGraphTrainer(GraphTrainer):
                 passes,
                 compile_config=self.config.compile,
             )
+            self._cache_active_trace(cache_key)
 
         with self.train_context():
             outputs = run_traced(self._traced_step, module=model)(

@@ -2568,6 +2568,34 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       router._debug_force_load_balance = False
     self.assertEqual(repr(bal), repr(cfg))
 
+  def test_397b_4k_proxies_only_cut_the_depth(self):
+    """The 397B 4K proxies are their recipes with only the first 8 layers."""
+    for proxy_name, recipe_name in (
+        ("qwen35_moe_397b_4k_ep16_proxy", "qwen35_moe_397b_4k_ep16_benchmark"),
+        (
+            "qwen35_moe_397b_4k_ep16_router_proxy",
+            "_qwen35_moe_397b_4k_ep16_scan",
+        ),
+    ):
+      with self.subTest(proxy=proxy_name), mock.patch.dict(os.environ):
+        proxy = getattr(config_registry, proxy_name)()
+        recipe = getattr(config_registry, recipe_name)()
+        layers = proxy.model_spec.model.layers
+        self.assertLen(layers, 8)
+        # Two whole periods of 3 GatedDeltaNet layers + 1 attention layer.
+        self.assertEqual(
+            [layer.attention is None for layer in layers],
+            [True, True, True, False] * 2,
+        )
+        self.assertLen(recipe.model_spec.model.layers, 60)
+        del recipe.model_spec.model.layers[8:]
+        self.assertEqual(repr(proxy), repr(recipe))
+
+  def test_first_layers_rejects_more_layers_than_the_model(self):
+    cfg = config_registry.qwen35_moe_debugmodel()
+    with self.assertRaisesRegex(ValueError, "layers"):
+      config_registry._first_layers(cfg, len(cfg.model_spec.model.layers) + 1)
+
   def test_ep_recipes(self):
     """Tests the 35B-A3B and 397B-A17B expert-parallel recipes."""
     cfg_35b = config_registry.qwen35_moe_35b_split_tokamax_ep_benchmark()

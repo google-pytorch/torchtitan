@@ -999,6 +999,53 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   return cfg
 
 
+def _first_layers(cfg: TpuGraphTrainer.Config, n_layers: int) -> None:
+  """Keeps only the model's first `n_layers` decoder layers (a proxy)."""
+  layers = cfg.model_spec.model.layers
+  if n_layers > len(layers):
+    raise ValueError(f"the model has {len(layers)} layers, not {n_layers}")
+  del layers[n_layers:]
+
+
+# Two periods of the 3:1 GatedDeltaNet / attention pattern: the fewest layers
+# the periodic scan stacks.
+_397B_PROXY_LAYERS = 8
+
+
+def qwen35_moe_397b_4k_ep16_proxy() -> TpuGraphTrainer.Config:
+  """`qwen35_moe_397b_4k_ep16_benchmark` cut to 8 layers, for small slices.
+
+  Keeps every per-rank shape of the 4x4x8 benchmark: 512 routed experts at
+  EP 16 (32 per rank), 8,192 tokens per rank, top-10, the 1.05 capacity
+  factor, balanced routing, and the scan, kernel and flag settings. Only the
+  depth (8 of 60 layers) and the slice change, so the per-rank expert
+  buffer and the EP all-gather / reduce-scatter volumes match the big run.
+
+  - tpu7x-2x2x2 (16 ranks): efsdp 1, so there is no expert-weight all-gather.
+    For per-layer expert compute and EP transport A/Bs.
+  - tpu7x-4x4x4 (128 ranks): efsdp 8, so each rank all-gathers the same
+    32-expert layer as the 4x4x8 run (from 8 shards instead of 16). For
+    expert-weight gather A/Bs.
+
+  Compare per-layer deltas, not absolute step times: the dense FSDP degree and
+  the slice topology differ from the 4x4x8 run.
+  """
+  cfg = qwen35_moe_397b_4k_ep16_benchmark()
+  _first_layers(cfg, _397B_PROXY_LAYERS)
+  return cfg
+
+
+def qwen35_moe_397b_4k_ep16_router_proxy() -> TpuGraphTrainer.Config:
+  """`qwen35_moe_397b_4k_ep16_proxy` with the real router, for loss checks.
+
+  `_qwen35_moe_397b_4k_ep16_scan` (no forced balance; routes past the 1.05
+  capacity are dropped) cut to 8 layers.
+  """
+  cfg = _qwen35_moe_397b_4k_ep16_scan()
+  _first_layers(cfg, _397B_PROXY_LAYERS)
+  return cfg
+
+
 def qwen35_moe_35b_split_tokamax_benchmark_allgather_cp2() -> (
     TpuGraphTrainer.Config
 ):

@@ -180,6 +180,12 @@ def _schedule(segment_ids, block_q, block_kv, *, kv_major, diag_bands):
   return num_active, arrays
 
 
+# Scoped VMEM limit of every kernel here, as a fraction of the core's VMEM:
+# set explicitly so the kernels do not depend on the caller's
+# xla_tpu_scoped_vmem_limit_kib (0.9 as in causal_conv1d.py, rms_norm_gated.py).
+_VMEM_LIMIT_FRACTION = 0.9
+
+
 def _vmem_capacity_bytes() -> int | None:
   """Per-core VMEM capacity, or None when no TPU is attached (interpret/CPU)."""
   try:
@@ -615,7 +621,8 @@ def _rope_packed(q, cos, sin, dr, *, sign, interpret):
       out_shape=jax.ShapeDtypeStruct(q.shape, q.dtype),
       compiler_params=pltpu.CompilerParams(
           dimension_semantics=("parallel", "parallel", "parallel"),
-          vmem_limit_bytes=None if cap is None else int(0.9 * cap)),
+          vmem_limit_bytes=(None if cap is None
+                            else int(_VMEM_LIMIT_FRACTION * cap))),
       interpret=interpret, name="mla_rope_q",
   )(q, cos, sin)
 
@@ -638,6 +645,12 @@ def _fused_bwd_vmem_bytes(s, block_q, block_kv, heads, dr, itemsize):
              + (block_q + block_kv) * 2 * NUM_LANES * itemsize)  # packed q, k
   return resident + tiles + scratch
 
+
+# The fused backward runs when _fused_bwd_vmem_bytes is at most this fraction
+# of VMEM: the estimate counts only the named buffers, not the kernel's live
+# temporaries (the f32 scores, probabilities and their gradients), which need
+# the room left below _VMEM_LIMIT_FRACTION.
+_FUSED_BWD_VMEM_BUDGET = 0.8
 
 # Used when no TPU is attached (interpret mode, or a host without a JAX TPU
 # backend): TPU7x per-core VMEM.
@@ -679,7 +692,8 @@ def backward_tiles(s, heads, dr, itemsize=2):
   for most, bq, bkv in ((4, 1024, 512), (2, 1024, 1024)):
     hp = _heads_per_step(heads, dr, most)
     bq, bkv = _fit_block(s, bq), _fit_block(s, bkv)
-    if _fused_bwd_vmem_bytes(s, bq, bkv, hp, dr, itemsize) <= 0.8 * cap:
+    if (_fused_bwd_vmem_bytes(s, bq, bkv, hp, dr, itemsize)
+        <= _FUSED_BWD_VMEM_BUDGET * cap):
       return bq, bkv, hp, False
   return (_fit_block(s, 1024), _fit_block(s, 1024),
           _heads_per_step(heads, dr, 4), True)
@@ -799,7 +813,8 @@ def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
       out_shape=out_shape,
       compiler_params=pltpu.CompilerParams(
           dimension_semantics=("parallel", "arbitrary"),
-          vmem_limit_bytes=None if cap is None else int(0.9 * cap)),
+          vmem_limit_bytes=(None if cap is None
+                            else int(_VMEM_LIMIT_FRACTION * cap))),
       cost_estimate=cost, interpret=interpret, name="mla_splash_fwd",
   )(*(sched[k] for k in _SCHEDULE_KEYS), *operands)
 
@@ -840,10 +855,12 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
   cap = _vmem_capacity_bytes()
   if split is None:
     split = cap is not None and _fused_bwd_vmem_bytes(
-        s, block_q, block_kv, heads, dr, q.dtype.itemsize) > 0.8 * cap
+        s, block_q, block_kv, heads, dr,
+        q.dtype.itemsize) > _FUSED_BWD_VMEM_BUDGET * cap
   params = pltpu.CompilerParams(
       dimension_semantics=("parallel", "arbitrary"),
-      vmem_limit_bytes=None if cap is None else int(0.9 * cap))
+      vmem_limit_bytes=(None if cap is None
+                        else int(_VMEM_LIMIT_FRACTION * cap)))
   diag_bands = _uses_diag_bands(diag_skip, block_q, block_kv)
   kernel_args = dict(scale=scale, block_q=block_q, block_kv=block_kv,
                      heads=heads, dn=dn, dr=dr, diag_bands=diag_bands)

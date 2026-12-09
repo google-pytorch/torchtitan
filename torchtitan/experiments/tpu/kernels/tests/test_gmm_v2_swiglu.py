@@ -159,6 +159,59 @@ class GmmV2SwigluTest(base_device_test.BaseAcceleratorDeviceTest):
         dscale[active_m:], torch.zeros_like(dscale[active_m:]), rtol=0, atol=0
     )
 
+  @parameterized.named_parameters(
+      dict(testcase_name="qwen35_397b", d_model=4096, f_dim=1024),
+      dict(testcase_name="deepseek_v3", d_model=7168, f_dim=2048),
+  )
+  def test_tuned_tile_shapes_parity(self, d_model, f_dim):
+    """Real hidden/FFN sizes with M >= 768, so TPU7x takes the tuned tiles.
+
+    Covers the D-divisor tiles at D=7168 (3584 / 1792) and the fused SwiGLU
+    backward with a full-row w2 dgrad tile and the dW2 prologue fusion.
+    """
+    device = self.accelerator_device
+    group_sizes = torch.tensor([384, 0, 512, 64], dtype=torch.int32)
+    active_m = int(group_sizes.sum().item())
+    total_m = active_m + 64
+    num_experts = len(group_sizes)
+
+    x_ref = _bounded_values(
+        (total_m, d_model), 17, 0.02, device=device
+    ).requires_grad_(True)
+    w13_ref = _bounded_values(
+        (num_experts, d_model, 2 * f_dim), 19, 0.004, device=device
+    ).requires_grad_(True)
+    w2_ref = _bounded_values(
+        (num_experts, f_dim, d_model), 23, 0.004, device=device
+    ).requires_grad_(True)
+    row_scale_ref = _bounded_values(
+        (total_m,), 13, 0.1, device=device, dtype=torch.float32
+    ).requires_grad_(True)
+    grad_out = _bounded_values((total_m, d_model), 29, 0.02, device=device)
+    group_sizes_dev = group_sizes.to(device)
+
+    out_ref = _reference_swiglu_mlp(
+        x_ref, w13_ref, w2_ref, group_sizes, row_scale=row_scale_ref
+    )
+    dx_ref, dw13_ref, dw2_ref, dscale_ref = torch.autograd.grad(
+        out_ref, (x_ref, w13_ref, w2_ref, row_scale_ref), grad_out
+    )
+
+    x = x_ref.detach().clone().requires_grad_(True)
+    w13 = w13_ref.detach().clone().requires_grad_(True)
+    w2 = w2_ref.detach().clone().requires_grad_(True)
+    row_scale = row_scale_ref.detach().clone().requires_grad_(True)
+    out = gmm_v2_swiglu_mlp(x, w13, w2, group_sizes_dev, row_scale=row_scale)
+    dx, dw13, dw2, dscale = torch.autograd.grad(
+        out, (x, w13, w2, row_scale), grad_out
+    )
+
+    torch.testing.assert_close(out, out_ref, rtol=3e-2, atol=2e-2)
+    torch.testing.assert_close(dx, dx_ref, rtol=3e-2, atol=2e-2)
+    torch.testing.assert_close(dw13, dw13_ref, rtol=3e-2, atol=2e-2)
+    torch.testing.assert_close(dw2, dw2_ref, rtol=3e-2, atol=2e-2)
+    torch.testing.assert_close(dscale, dscale_ref, rtol=3e-2, atol=2e-2)
+
   def test_grouped_experts_fused_w13_state_dict_and_parity(self):
     device = self.accelerator_device
     num_experts, d_model, f_dim = 4, 256, 256

@@ -10,31 +10,43 @@ and cluster setup, and the
 
 ## Settings
 
-- **Pure BF16 with ZeRO-2:** BF16 parameters, gradients and AdamW state, with
-  `fsdp_reshard_after_forward = "never"`.
+- **Pure BF16:** BF16 parameters, gradients and AdamW state (in-graph fused
+  AdamW), with `fsdp_reshard_after_forward = "always"`.
 - **8,192 tokens per rank:** 2 sequences of 4,096 tokens
-  (`max_context_length = 4096`).
-- **Dropless EP = 16 with Ring-of-Experts:** `ep_transport = "ring_of_experts"`
-  and `ep_capacity_factor = None` in **8 token chunks** of 1,024 tokens
-  (worst-case `16 * 1,024 * 10 = 163,840` rows per chunk, zero dropped tokens).
-- **Reduce block size 1792** (`tpu_config.ep_roe_reduce_block_size`, set by
-  the config): `2 * 896` (`14 * 128`) vs. the 896 default, which halves the
-  block count in `ragged_gather_reduce_tc` while staying under TPU7x's 64 MiB
-  VMEM ceiling at `D = 4096` BF16.
-- **Saved regions:** `compile.save_regions = ("attention.inner_attention",
-  "moe.roe_routing")`.
-- **Graph split & scheduling:** 1 forward/backward layer per executable with
-  `fsdp_pipeline` (`pipeline_kinds = ("rs",)`),
-  `forward_prefetch_parameter_gathers = True`, and
-  `xla_latency_hiding_scheduler_rerun = 2`.
+  (`max_context_length = 4096`), 16,384 tokens per chip.
+- **Periodic layer scan:** each layer's output saved
+  (`compile.save_regions = ("layer_output",)`), small scan all-gathers and
+  reduce-scatters bucketed (16 MiB inputs/outputs, 64 MiB buckets).
+- **EP = 16 with Ring-of-Experts, capacity factor 1.05, balanced routing:**
+  every token's top-k experts are assigned round-robin, so no route is
+  dropped (the closest TorchTitan setting to MaxText's synthetic routing; for
+  framework comparisons, not for training). One 8,192-token chunk per rank
+  through the 2-microbatch SparseCore || TensorCore MoE pipeline
+  (`TT_SCAN_MOE_PIPELINE=3`, `TT_SCAN_MOE_PIPELINE_BARRIERS=2`).
+- **Kernels:** `gmm_v2` / `tgmm_v2` experts with separate w1/w3, and the fused
+  Conv1D + GatedDeltaNet kernel with its Pallas causal-conv1d backward
+  (`TT_FUSED_GDN=1`, `TT_FUSED_GDN_PALLAS_CONV_BWD=1`). The fused GDN kernel
+  needs `gdn_decoupled_conv1d`; launch with `TT_FUSED_GDN=0` to use Tokamax's
+  GatedDeltaNet instead.
+- **Expert all-gathers** anchored under GatedDeltaNet / Splash in the forward
+  (`compile.scan_expert_all_gathers_under_attn`, 200 MiB size fallback).
+- **MaxText's SparseCore collective flags**, without the SparseCore
+  gather/scatter/sort offload settings.
 - **Tokamax Splash Attention:** all 16 query heads per KV head stacked, fused
   backward kernel, `sa_block_q = 128`, KV/dKV blocks `1024`.
 
+The `TT_*` settings are applied as defaults when the config is built; values
+set in the launch environment win.
+
 ## Measured numbers
 
-Measured dropless on TPU7x 4x4x8 (128 chips, 256 ranks): **10.55% MFU**,
-**7.06 s/step**, **94.42 GiB HBM** (recovering full dropless EP 16 throughput
-requires bounded-capacity overflow chunking).
+Measured on TPU7x 4x4x8 (128 chips, 256 ranks), median of steps 10-20 of a
+22-step run: **3.27 s/step**, **5,010 tokens/s/chip**, **42.7 GiB HBM**.
+With the real router (no forced balance) the same settings run at 3.58 s/step.
+
+`qwen35_moe_397b_4k_ep16_dropless_benchmark` keeps the previous dropless
+graph-split setup (real router, no capacity factor, 8 token chunks): 10.55%
+MFU, 7.06 s/step, 94.42 GiB HBM.
 
 ## Training command
 
@@ -66,5 +78,5 @@ gcluster job submit \
     -m torchtitan.experiments.tpu.train \
     --module=torchtitan.experiments.tpu.qwen3_5 \
     --config=qwen35_moe_397b_4k_ep16_benchmark \
-    --training.steps=20"
+    --training.steps=22"
 ```

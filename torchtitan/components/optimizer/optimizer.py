@@ -19,7 +19,7 @@ from torch.optim import Optimizer
 from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.config import Configurable
 from torchtitan.distributed import ParallelDims
-from torchtitan.distributed.flex_shard import build_dist_muon
+from torchtitan.distributed.flex_shard import DistMuon
 from torchtitan.tools.logging import logger
 
 from .utils import (
@@ -146,7 +146,7 @@ class OptimizersContainer(Optimizer, Stateful, Configurable, Generic[T]):
         optimizer_factories: dict[str, Callable[..., Optimizer]] = {
             "Adam": torch.optim.Adam,
             "AdamW": torch.optim.AdamW,
-            "DistMuon": build_dist_muon,
+            "DistMuon": DistMuon,
         }
         if name not in optimizer_factories:
             raise NotImplementedError(f"Optimizer {name} not added.")

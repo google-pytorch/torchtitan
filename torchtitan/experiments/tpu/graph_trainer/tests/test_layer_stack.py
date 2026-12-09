@@ -147,6 +147,19 @@ def _hybrid_config():
     return config
 
 
+def _record_padding_masks(model) -> list:
+    """Records the ``padding_mask`` keyword every layer call of ``model`` gets."""
+    seen = []
+
+    def record(module, args, kwargs):
+        del module, args
+        seen.append(kwargs.get("padding_mask"))
+
+    for layer in model.layers.values():
+        layer.register_forward_pre_hook(record, with_kwargs=True)
+    return seen
+
+
 def _build(
     *,
     stacked: bool,
@@ -370,6 +383,33 @@ class TestLayerStack(unittest.TestCase):
         torch.testing.assert_close(
             scanned(tokens), plain(tokens), rtol=1e-5, atol=1e-6
         )
+
+    def test_hybrid_layers_get_the_padding_mask(self):
+        """Keyword inputs reach every layer of a period, as in the unrolled loop.
+
+        The decoder passes ``padding_mask`` to its layers by keyword, and every
+        batch carries one.
+        """
+        plain = _build(stacked=False, config=_hybrid_config())
+        stacked = _build(stacked=True, config=_hybrid_config())
+        scanned = _build(stacked=True, scan=True, config=_hybrid_config())
+        self.assertEqual(stacked.layers.stacks[0].period, 3)
+        seen = _record_padding_masks(stacked)
+
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+        padding_mask = torch.zeros(TOKENS, dtype=torch.bool)
+        padding_mask[-2:] = True
+        want = plain(tokens, padding_mask=padding_mask)
+        torch.testing.assert_close(
+            stacked(tokens, padding_mask=padding_mask), want, rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            scanned(tokens, padding_mask=padding_mask), want, rtol=1e-5, atol=1e-6
+        )
+        self.assertEqual(len(seen), len(stacked.layers))
+        for got in seen:
+            self.assertIsNotNone(got)
+            torch.testing.assert_close(got, padding_mask)
 
     def test_building_a_scan_refuses_without_the_backward_patch(self):
         """Failing to install is a warning; building a scan without it is not --
@@ -1213,18 +1253,42 @@ class TestQwen35(unittest.TestCase):
                     msg=f"layers.{i}.{name}",
                 )
 
-    def test_cp_and_padding_mask_are_refused(self):
+    def test_cp_is_refused(self):
         stacked = _build(stacked=True, config=self._config())
         tokens = torch.randint(0, stacked.config.vocab_size, (TOKENS,))
         positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
         with self.assertRaises(NotImplementedError):
             stacked(tokens, positions=positions, cp_full_positions=positions)
-        with self.assertRaises(NotImplementedError):
-            stacked(
-                tokens,
-                positions=positions,
-                padding_mask=torch.zeros(TOKENS, dtype=torch.bool),
-            )
+
+    def test_padding_mask_reaches_the_stacked_layers(self):
+        """Every batch carries a padding mask, so stacking must take one.
+
+        Main refused a padding mask here; since the upstream merge the collator
+        always emits one, and the layers get it by keyword as in the unstacked
+        forward.
+        """
+        plain = _build(stacked=False, config=self._config())
+        stacked = _build(stacked=True, config=self._config())
+        scanned = _build(stacked=True, scan=True, config=self._config())
+        self.assertEqual(stacked.layers.stacks[0].period, 4)
+        seen = _record_padding_masks(stacked)
+
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+        positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
+        padding_mask = torch.zeros(TOKENS, dtype=torch.bool)
+        padding_mask[-2:] = True
+        inputs = dict(positions=positions, padding_mask=padding_mask)
+        with set_unflatten_seq_len(SEQ_LEN):
+            plain_out = plain(tokens, **inputs)
+            stacked_out = stacked(tokens, **inputs)
+            scanned_out = scanned(tokens, **inputs)
+
+        torch.testing.assert_close(stacked_out, plain_out, rtol=0, atol=0)
+        torch.testing.assert_close(scanned_out, plain_out, rtol=1e-4, atol=1e-4)
+        self.assertEqual(len(seen), len(stacked.layers))
+        for got in seen:
+            self.assertIsNotNone(got)
+            torch.testing.assert_close(got, padding_mask)
 
 
 class TestPrequantizedScanBody(unittest.TestCase):

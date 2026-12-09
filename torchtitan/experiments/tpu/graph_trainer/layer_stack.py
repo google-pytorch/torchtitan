@@ -767,6 +767,7 @@ class LayerStack:
         *args,
         use_scan: bool,
         save_regions: tuple[str, ...] = (),
+        **kwargs,
     ):
         """``run`` for layers that repeat with a period > 1.
 
@@ -805,7 +806,9 @@ class LayerStack:
                     )
                     for name, key in by_position[position]
                 }
-                carry = functional_call(template, layer_params, (carry, *args))
+                carry = functional_call(
+                    template, layer_params, (carry, *args), kwargs
+                )
                 if save_outputs and position < len(templates) - 1:
                     # A marked copy for the policy to save: backward then
                     # starts the next layer from it, not from a replay.
@@ -971,7 +974,7 @@ class LayerStack:
         assert self._unregistered and not self._views_attached
         if self.period > 1:
             return self._run_periodic(
-                h, *args, use_scan=use_scan, save_regions=save_regions
+                h, *args, use_scan=use_scan, save_regions=save_regions, **kwargs
             )
         template = self.template
         # Original per-layer shape of each flattened stack, by per-layer name.

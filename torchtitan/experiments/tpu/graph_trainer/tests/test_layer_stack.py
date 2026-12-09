@@ -32,6 +32,7 @@ from torchtitan.distributed import ParallelDims
 from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
     check_layers_are_stackable,
+    find_layer_period,
     LayerStack,
     LayerStackHolder,
     shard_expert_stacks,
@@ -45,6 +46,7 @@ from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import gather_slice
 from torchtitan.experiments.tpu.components import scan_backward_patch  # noqa: F401  pylint: disable=unused-import,g-bad-import-order
 from torchtitan.experiments.tpu.components.layer_loop import tpu_model_class
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
+from torchtitan.experiments.tpu import qwen3_5 as tpu_qwen3_5
 from torchtitan.models import qwen3 as qwen3_models
 from torchtitan.models.common import CosSinRoPE
 from torchtitan.models.common.config_utils import make_aux_loss_config
@@ -121,6 +123,21 @@ def _moe_config(num_experts: int):
             dim=128, max_context_length=SEQ_LEN, theta=1000000.0
         ),
     )
+    return config
+
+
+def _hybrid_config():
+    """The debug model with every third layer's MLP half as wide: period 3.
+
+    Six layers, so two periods; stands in for hybrid models such as Qwen3.5,
+    whose GatedDeltaNet and attention layers have different weights.
+    """
+    config = _config()
+    config.layers = [copy.deepcopy(layer) for layer in config.layers]
+    for i in (2, 5):
+        ff = config.layers[i].feed_forward
+        hidden = ff.w1.out_features // 2
+        ff.w1.out_features = ff.w3.out_features = ff.w2.in_features = hidden
     return config
 
 
@@ -313,6 +330,32 @@ class TestLayerStack(unittest.TestCase):
 
         # Bit-exact on x86, but on arm traced scan and eager loop pick
         # different kernels and drift in the lowest bits (~1e-6).
+        torch.testing.assert_close(
+            scanned(tokens), plain(tokens), rtol=1e-5, atol=1e-6
+        )
+
+    def test_hybrid_layers_stack_by_period(self):
+        """Layers that repeat with a period stack per position of the period.
+
+        The checkpoint keeps the unrolled keys and values, and the loop and
+        the scan over periods compute what the unrolled model does.
+        """
+        plain = _build(stacked=False, config=_hybrid_config())
+        stacked = _build(stacked=True, config=_hybrid_config())
+        scanned = _build(stacked=True, scan=True, config=_hybrid_config())
+        self.assertEqual(stacked.layers.stacks[0].period, 3)
+        self.assertEqual(stacked.layers.stacks[0].n_rows, 2)
+
+        want = plain.state_dict()
+        got = stacked.state_dict()
+        self.assertEqual(set(got), set(want))
+        for key, value in want.items():
+            torch.testing.assert_close(
+                got[key].to_local(), value.to_local(), rtol=0, atol=0, msg=key
+            )
+
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+        torch.testing.assert_close(stacked(tokens), plain(tokens), rtol=0, atol=0)
         torch.testing.assert_close(
             scanned(tokens), plain(tokens), rtol=1e-5, atol=1e-6
         )
@@ -656,6 +699,32 @@ class TestStackable(unittest.TestCase):
     message names the layer and the thing that differs.
     """
 
+    def test_find_layer_period(self):
+        a, b, c = _toy_layer(), _toy_layer(extra=2), _toy_layer(out=3)
+        same = [_toy_layer() for _ in range(4)]
+        self.assertEqual(find_layer_period(_toy_layers(*same)), 1)
+        pattern = [_toy_layer(), _toy_layer(), _toy_layer(extra=2)] * 2
+        self.assertEqual(find_layer_period(_toy_layers(*pattern)), 3)
+        # No repeat: every layer is its own position.
+        self.assertEqual(find_layer_period(_toy_layers(a, b, a, c)), 4)
+
+    def test_period_stackable_checks_each_position(self):
+        pattern = [_toy_layer(), _toy_layer(extra=2)] * 2
+        check_layers_are_stackable(_toy_layers(*pattern), period=2)
+        with self.assertRaisesRegex(ValueError, "layer 1 does not match layer 0"):
+            check_layers_are_stackable(_toy_layers(*pattern))
+
+    def test_non_repeating_segment_is_refused_pointing_to_segments(self):
+        layers = _toy_layers(
+            _toy_layer(), _toy_layer(), _toy_layer(), _toy_layer(extra=2)
+        )
+        stack = LayerStack(layers, LayerStackHolder())
+        with self.assertRaisesRegex(
+            ValueError,
+            r"layer 3 does not match layer 0.*at least two repeats of the period.*scan_segment_lengths",
+        ):
+            stack.unregister_and_allocate()
+
     def test_identical_layers_are_stackable(self):
         check_layers_are_stackable(_toy_layers(*[_toy_layer() for _ in range(3)]))
         check_layers_are_stackable(
@@ -987,6 +1056,90 @@ class TestDeepSeekV3(unittest.TestCase):
         """The layer loop runs the main decoder only, so MTP would train nothing."""
         with self.assertRaisesRegex(ValueError, "MTP layers"):
             _build(stacked=False, config=self._config(num_mtp_layers=1))
+
+
+@patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+class TestQwen35(unittest.TestCase):
+    """Qwen3.5 hybrid (3 GatedDeltaNet + 1 attention) scanned via period stacking."""
+
+    def setUp(self):
+        torch._dynamo.reset()
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="gloo",
+                init_method="tcp://localhost:12380",
+                world_size=1,
+                rank=0,
+            )
+
+    def tearDown(self):
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+    def _config(self):
+        config = tpu_qwen3_5.model_registry("debugmodel", seq_len=TOKENS).model
+        config.enable_weight_tying = False
+        vocab_size = 256
+        config.vocab_size = vocab_size
+        config.tok_embeddings.num_embeddings = vocab_size
+        config.lm_head.out_features = vocab_size
+        return config
+
+    def test_scan_matches_the_loop(self):
+        """State dict, forward logits, and per-layer weight gradients match unstacked."""
+        plain = _build(stacked=False, config=self._config())
+        stacked = _build(stacked=True, config=self._config())
+        scanned = _build(stacked=True, scan=True, config=self._config())
+        stack = scanned.layers.stacks[0]
+        self.assertEqual(stack.period, 4)
+        self.assertEqual(stack.n_rows, len(plain.layers) // 4)
+
+        want_sd, got_sd = plain.state_dict(), stacked.state_dict()
+        self.assertEqual(set(got_sd), set(want_sd))
+        for key, value in want_sd.items():
+            torch.testing.assert_close(
+                got_sd[key].to_local(), value.to_local(), rtol=0, atol=0, msg=key
+            )
+
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+        positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
+
+        with set_unflatten_seq_len(SEQ_LEN):
+            plain_out = plain(tokens, positions=positions)
+            stacked_out = stacked(tokens, positions=positions)
+            scanned_out = scanned(tokens, positions=positions)
+
+        torch.testing.assert_close(stacked_out, plain_out, rtol=0, atol=0)
+        torch.testing.assert_close(scanned_out, plain_out, rtol=1e-4, atol=1e-4)
+
+        plain_out.sum().backward()
+        scanned_out.sum().backward()
+        for i, layer in enumerate(plain.layers.values()):
+            row, pos = divmod(i, stack.period)
+            for name, param in layer.named_parameters():
+                want = param.grad.to_local()
+                key = stack._key(pos, name)  # pylint: disable=protected-access
+                got = stack.holder_of(name)._parameters[key].grad[row].to_local()
+                torch.testing.assert_close(
+                    got,
+                    want,
+                    rtol=1e-3,
+                    atol=1e-3,
+                    msg=f"layers.{i}.{name}",
+                )
+
+    def test_cp_and_padding_mask_are_refused(self):
+        stacked = _build(stacked=True, config=self._config())
+        tokens = torch.randint(0, stacked.config.vocab_size, (TOKENS,))
+        positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
+        with self.assertRaises(NotImplementedError):
+            stacked(tokens, positions=positions, cp_full_positions=positions)
+        with self.assertRaises(NotImplementedError):
+            stacked(
+                tokens,
+                positions=positions,
+                padding_mask=torch.zeros(TOKENS, dtype=torch.bool),
+            )
 
 
 class TestPrequantizedScanBody(unittest.TestCase):

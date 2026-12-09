@@ -19,6 +19,7 @@ Covers:
 import copy
 import dataclasses
 import functools
+import os
 import re
 from types import SimpleNamespace
 from unittest import mock
@@ -62,6 +63,7 @@ from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_s
 from torchtitan.experiments.tpu.workarounds import use_cpu_safe_histc_patch
 from torchtitan.models.common.attention import segment_ids_from_positions
 from torchtitan.models.common.moe import RoutedExperts
+from torchtitan.models.common.moe import TokenChoiceTopKRouter
 from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
 from torchtitan.models.qwen3_5.model import Qwen35Model
 from torchtitan.models.qwen3_5.state_dict_adapter import Qwen35StateDictAdapter
@@ -2444,7 +2446,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       "qwen35_moe_397b_split_tokamax_ep_benchmark",
       "qwen35_moe_397b_64k_ulysses_cp2",
       "qwen35_moe_397b_64k_allgather_cp2",
-      "qwen35_moe_397b_4k_ep16_benchmark",
+      "qwen35_moe_397b_4k_ep16_dropless_benchmark",
   )
 
   def test_ep_recipes_are_dropless(self):
@@ -2474,7 +2476,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
           self.assertIsNone(dispatcher.ep_capacity_factor)
 
   def test_397b_4k_maxtext_sc_flags_recipe_only_adds_flags(self):
-    base = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
+    base = config_registry.qwen35_moe_397b_4k_ep16_dropless_benchmark()
     cfg = config_registry.qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark()
     self.assertEqual(
         cfg.libtpu_init_flags,
@@ -2487,6 +2489,81 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     )
     cfg.libtpu_init_flags = base.libtpu_init_flags
     self.assertEqual(repr(cfg), repr(base))
+
+  def test_397b_4k_recipe(self):
+    """The 397B 4K recipe: scan stack, kernels, routing and env knobs."""
+    with mock.patch.dict(os.environ):
+      for key in config_registry._397B_4K_SCAN_ENV:
+        os.environ.pop(key, None)
+      # A value set in the launch environment wins over the recipe's default.
+      os.environ["TT_SCAN_MOE_PIPELINE"] = "0"
+      cfg = config_registry._qwen35_moe_397b_4k_ep16_scan()
+      for key, value in config_registry._397B_4K_SCAN_ENV.items():
+        expected = "0" if key == "TT_SCAN_MOE_PIPELINE" else value
+        self.assertEqual(os.environ[key], expected, msg=key)
+      bal = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
+
+    sc_flags = config_registry.qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark()
+    self.assertEqual(cfg.model_spec.flavor, "397B-A17B")
+    self.assertEqual(cfg.training.max_context_length, 4096)
+    self.assertEqual(cfg.training.num_tokens_per_microbatch_per_dp_rank, 8192)
+    self.assertEqual(cfg.parallelism.expert_parallel_degree, 16)
+    self.assertEqual(cfg.parallelism.fsdp_reshard_after_forward, "always")
+    self.assertTrue(cfg.compile.use_scan_layers)
+    self.assertEqual(cfg.compile.memory_policy, "tpu_selective")
+    self.assertEqual(cfg.compile.save_regions, ("layer_output",))
+    self.assertEqual(cfg.compile.optimizer_compile, "in_graph")
+    self.assertEqual(
+        cfg.compile.scan_bucket_all_gather_max_bucket_bytes, 64 * 1024**2
+    )
+    self.assertTrue(cfg.compile.scan_expert_all_gathers_under_attn)
+    self.assertFalse(cfg.compile.scan_expert_all_gathers_under_attn_bwd)
+    self.assertEqual(
+        cfg.compile.scan_expert_all_gathers_under_attn_min_bytes, 200 * 1024**2
+    )
+    self.assertEqual(cfg.tpu_config.ep_capacity_factor, 1.05)
+    self.assertEqual(cfg.tpu_config.ep_token_chunks, 1)
+    self.assertEqual(cfg.tpu_config.ep_roe_reduce_block_size, 1792)
+    self.assertTrue(cfg.tpu_config.ep_scale_before_down_proj)
+    for name in config_registry._397B_4K_SCAN_DROPPED_FLAGS:
+      self.assertIn(name, sc_flags.libtpu_init_flags)
+      self.assertNotIn(name, cfg.libtpu_init_flags)
+    self.assertEqual(
+        cfg.libtpu_init_flags,
+        {
+            name: value
+            for name, value in sc_flags.libtpu_init_flags.items()
+            if name not in config_registry._397B_4K_SCAN_DROPPED_FLAGS
+        },
+    )
+    experts = [
+        e for _, e, _, _ in cfg.model_spec.model.traverse(TpuGroupedExperts.Config)
+    ]
+    self.assertNotEmpty(experts)
+    for e in experts:
+      self.assertTrue(e.use_gmm_v2)
+      self.assertTrue(e.use_kernel_native_weight_layout)
+      self.assertFalse(e.use_fused_w13)
+    for _, dispatcher, _, _ in cfg.model_spec.model.traverse(
+        TpuAllToAllTokenDispatcher.Config
+    ):
+      self.assertFalse(dispatcher.fuse_route_score_backward)
+
+    self.assertFalse(cfg.debug.moe_force_load_balance)
+    self.assertTrue(bal.debug.moe_force_load_balance)
+    routers = [
+        r
+        for _, r, _, _ in bal.model_spec.model.traverse(
+            TokenChoiceTopKRouter.Config
+        )
+    ]
+    self.assertNotEmpty(routers)
+    for router in routers:
+      self.assertTrue(router._debug_force_load_balance)
+    bal.debug.moe_force_load_balance = False
+    for router in routers:
+      router._debug_force_load_balance = False
+    self.assertEqual(repr(bal), repr(cfg))
 
   def test_ep_recipes(self):
     """Tests the 35B-A3B and 397B-A17B expert-parallel recipes."""
@@ -2545,7 +2622,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       self.assertTrue(dispatcher.roe_3d_tokens)
 
     # ep_roe_reduce_block_size plumbs through to TpuAllToAllTokenDispatcher.
-    cfg_4k = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
+    cfg_4k = config_registry.qwen35_moe_397b_4k_ep16_dropless_benchmark()
     self.assertEqual(cfg_4k.tpu_config.ep_roe_reduce_block_size, 1792)
     apply_tpu_graph_trainer_model_transforms(cfg_4k)
     cfg_4k.model_spec.model.update_from_config(

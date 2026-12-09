@@ -41,8 +41,9 @@ set in the launch environment win.
 ## Measured numbers
 
 Measured on TPU7x 4x4x8 (128 chips, 256 ranks), median of steps 10-20 of a
-22-step run: **3.27 s/step**, **5,010 tokens/s/chip**, **42.7 GiB HBM**.
-With the real router (no forced balance) the same settings run at 3.58 s/step.
+22-step run: **3.27 s/step**, **5,010 tokens/s/chip**, **22.8% MFU**, **42.7 GiB
+HBM**. With the real router (no forced balance) the same settings run at
+3.58 s/step (20.8% MFU).
 
 `qwen35_moe_397b_4k_ep16_dropless_benchmark` keeps the previous dropless
 graph-split setup (real router, no capacity factor, 8 token chunks): 10.55%

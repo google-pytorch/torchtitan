@@ -919,7 +919,7 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
     projection; the fused Conv1D + GatedDeltaNet kernel (#302).
 
   Measured on TPU7x-4x4x8 (128 chips) with the real router: 3.58 s/step,
-  45.0 GiB HBM.
+  20.8% MFU, 45.0 GiB HBM.
   """
   for key, value in _397B_4K_SCAN_ENV.items():
     os.environ.setdefault(key, value)
@@ -982,7 +982,7 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   with the real router.
 
   Measured on TPU7x-4x4x8 (128 chips): 3.27 s/step (5,010 tokens/s/chip),
-  42.7 GiB HBM.
+  22.8% MFU, 42.7 GiB HBM.
   """
   cfg = _qwen35_moe_397b_4k_ep16_scan()
   cfg.debug.moe_force_load_balance = True

@@ -1036,15 +1036,14 @@ class MoE(Module):
             x_TD: Input ``(T, D)``.
             padding_mask_T: Boolean ``(T,)`` mask that is true for padding
                 (any shape with one entry per token is flattened to ``(T,)``).
-                EP=1, or EP>1 with the TPU Ring-of-Experts transport; other EP
-                transports raise NotImplementedError. Padding is masked out of
-                the router's expert counts and aux loss, as upstream. It also
+                EP=1, or EP>1 when the token dispatcher supports padding
+                sentinels (``accepts_padding_sentinel``); other EP dispatchers
+                raise NotImplementedError. Padding is masked out of the
+                router's expert counts and aux loss, as upstream. It also
                 implements upstream's TODO to skip padding in dispatch and
                 compute: the router routes padding to a sentinel expert id, so
                 the grouped matmuls skip the padded tail, and the padded output
-                rows are zeroed. Under Ring-of-Experts EP, padded tokens are
-                still all-gathered and reduce-scattered; only their expert
-                compute and overflow work is skipped.
+                rows are zeroed.
 
         Returns:
             Output ``(T, D)``.
@@ -1062,28 +1061,23 @@ class MoE(Module):
         if padding_mask_T is not None:
             dispatcher = getattr(self.routed_experts, "token_dispatcher", None)
             if getattr(dispatcher, "ep_mesh", None) is not None:
-                # Duck-typed hook owned by the TPU TpuAllToAllTokenDispatcher:
-                # accepts_padding_sentinel(x_TD) -> bool is True iff the EP
-                # transport it resolves for x_TD (Ring-of-Experts) handles the
-                # padding sentinel expert id; like dispatch, it may raise
-                # ValueError if the configured transport cannot run.
-                # resolve_ep_transport(x_TD) -> str names that transport.
+                # Optional hook for EP dispatchers that handle the padding
+                # sentinel expert id (num_experts + 1).
                 accepts = getattr(dispatcher, "accepts_padding_sentinel", None)
                 if not (callable(accepts) and accepts(x_TD)):
-                    resolve = getattr(dispatcher, "resolve_ep_transport", None)
-                    transport = (
-                        resolve(x_TD)
-                        if callable(resolve)
-                        else type(dispatcher).__name__
+                    hint_fn = getattr(
+                        dispatcher, "padding_sentinel_unsupported_hint", None
                     )
-                    raise NotImplementedError(
-                        "MoE padding_mask_T (padding skip) requires EP=1 or "
-                        "the TPU Ring-of-Experts EP transport, but the EP "
-                        f"transport is {transport!r}. Set "
-                        "tpu_config.ep_transport='ring_of_experts' (or "
-                        "'auto' with EP <= top_k on TPU with hidden_dim % "
-                        "128 == 0), or drop padding_mask_T."
+                    hint = hint_fn(x_TD) if callable(hint_fn) else None
+                    msg = (
+                        f"EP dispatcher {type(dispatcher).__name__!r} does not "
+                        "support padding_mask_T (padding skip)."
                     )
+                    if hint:
+                        msg = f"{msg} {hint}"
+                    else:
+                        msg = f"{msg} Use EP=1 or drop padding_mask_T."
+                    raise NotImplementedError(msg)
             if padding_mask_T.dtype != torch.bool:
                 raise ValueError(
                     "padding_mask_T must have dtype bool, "

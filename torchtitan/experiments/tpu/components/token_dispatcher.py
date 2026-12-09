@@ -970,6 +970,17 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     """
     return self.resolve_ep_transport(x_TD) in ("local", "ring_of_experts")
 
+  def padding_sentinel_unsupported_hint(self, x_TD: torch.Tensor) -> str:
+    """Returns a TPU hint when ``accepts_padding_sentinel`` is False."""
+    transport = self.resolve_ep_transport(x_TD)
+    return (
+        f"Resolved EP transport is {transport!r}; padding_mask_T under EP "
+        "requires Ring-of-Experts. Set "
+        "tpu_config.ep_transport='ring_of_experts' (or 'auto' with "
+        "EP <= top_k on TPU with hidden_dim % 128 == 0), or drop "
+        "padding_mask_T."
+    )
+
   def resolve_ep_transport(self, x_TD: torch.Tensor) -> str:
     """Returns the transport ``dispatch`` would use for ``x_TD``.
 

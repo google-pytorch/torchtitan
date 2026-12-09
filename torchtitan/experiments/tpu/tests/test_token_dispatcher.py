@@ -695,7 +695,7 @@ def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
         accepts_mock.assert_not_called()
 
     # Non-RoE EP transport rejects padding_mask_T before running routed_experts
-    # and names the resolved transport and the fix.
+    # and includes the TPU-specific transport and tpu_config hint.
     with mock.patch.object(
         TpuAllToAllTokenDispatcher,
         "ring_of_experts_unsupported_reason",
@@ -703,7 +703,7 @@ def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
     ):
         with pytest.raises(
             NotImplementedError,
-            match=r"'ragged_all_to_all'.*ep_transport='ring_of_experts'",
+            match=r"'ragged_all_to_all'.*tpu_config\.ep_transport='ring_of_experts'",
         ):
             moe(x, padding_mask_T=padding_mask_T)
 
@@ -729,7 +729,8 @@ def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
         assert torch.all(out[:2] != 0)
         assert torch.all(out[2:] == 0)
 
-    # Plain AllToAllTokenDispatcher (no accepts_padding_sentinel) still rejects.
+    # Plain AllToAllTokenDispatcher (no accepts_padding_sentinel) rejects with
+    # a generic dispatcher error carrying no TPU-specific text.
     plain_moe = make_moe_config(
         num_experts=16,
         router=make_router_config(
@@ -748,8 +749,13 @@ def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
         ),
     ).build()
     plain_moe.routed_experts.token_dispatcher.ep_mesh = _FakeEpMesh()
-    with pytest.raises(NotImplementedError, match="Ring-of-Experts"):
+    with pytest.raises(
+        NotImplementedError,
+        match=r"EP dispatcher 'AllToAllTokenDispatcher' does not support padding_mask_T",
+    ) as exc_info:
         plain_moe(x, padding_mask_T=padding_mask_T)
+    assert "tpu_config" not in str(exc_info.value)
+    assert "transport" not in str(exc_info.value)
 
 
 @pytest.mark.parametrize("cap", [2, 4])

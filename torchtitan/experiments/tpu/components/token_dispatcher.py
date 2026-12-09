@@ -213,6 +213,35 @@ class _EpReduceScatter(torch.autograd.Function):
     return grad_in, None, None
 
 
+# Test-only: fill the uninitialized receive buffers with NaN instead, so a
+# test shows that nothing reads their unwritten rows (on any device).
+_POISON_UNINITIALIZED_RECEIVE_ROWS = False
+
+
+def _receive_buffer(
+    src: torch.Tensor, output_rows: int, uninitialized: bool
+) -> torch.Tensor:
+  """The ragged all-to-all's output buffer; rows nobody sends keep its values.
+
+  ``uninitialized`` is for buffers whose unwritten rows no consumer reads. On
+  TPU it skips the full-buffer fill: ``new_zeros`` and torch_tpu's
+  ``new_empty`` (a NaN fill) both write every row of what is, for the dropless
+  dispatch, an ``ep_size`` times oversized buffer. Off TPU the eager reference
+  keeps zeros.
+  """
+  shape = (output_rows, *src.shape[1:])
+  if not uninitialized:
+    return src.new_zeros(shape)
+  if _POISON_UNINITIALIZED_RECEIVE_ROWS:
+    return src.new_full(shape, float("nan"))
+  if src.device.type == "tpu" and output_rows > 0:
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels.empty_rows import empty_rows
+
+    return empty_rows(src, output_rows)
+  return src.new_zeros(shape)
+
+
 def _ragged_all_to_all_impl(
     operand: torch.Tensor,
     output_rows: int,
@@ -222,6 +251,7 @@ def _ragged_all_to_all_impl(
     recv_sizes: torch.Tensor,
     ep_mesh,
     pg,
+    uninitialized_output: bool = False,
 ) -> torch.Tensor:
   """Executes a functional ragged all-to-all without built-in autograd syncs.
 
@@ -231,9 +261,12 @@ def _ragged_all_to_all_impl(
   ``make_fx`` + ``FakeTensorMode`` path. Passing ``operand.detach()`` inside our
   custom ``_RaggedAllToAll`` ``autograd.Function`` bypasses that branch while
   preserving exact precomputed backward offsets.
+
+  Rows of the output that no rank sends are zero, or undefined with
+  ``uninitialized_output`` (see ``_receive_buffer``).
   """
   src = operand.detach().contiguous()
-  output = src.new_zeros((output_rows, *src.shape[1:]))
+  output = _receive_buffer(src, output_rows, uninitialized_output)
   if src.shape[0] == 0 or output_rows == 0:
     return output
 
@@ -337,11 +370,14 @@ class _RaggedAllToAll(torch.autograd.Function):
       bwd_recv_sizes: torch.Tensor,
       ep_mesh,
       pg,
+      fwd_uninitialized_output: bool = False,
+      bwd_uninitialized_output: bool = False,
   ) -> torch.Tensor:
     ctx.set_materialize_grads(False)
     ctx.operand_rows = operand.shape[0]
     ctx.ep_mesh = ep_mesh
     ctx.pg = pg
+    ctx.bwd_uninitialized_output = bwd_uninitialized_output
     ctx.save_for_backward(
         bwd_input_offsets,
         bwd_send_sizes,
@@ -357,13 +393,14 @@ class _RaggedAllToAll(torch.autograd.Function):
         fwd_recv_sizes,
         ep_mesh,
         pg,
+        fwd_uninitialized_output,
     )
 
   @staticmethod
   @once_differentiable
   def backward(ctx, grad_out: torch.Tensor | None):
     if grad_out is None or not ctx.needs_input_grad[0]:
-      return (None,) * 12
+      return (None,) * 14
     (
         bwd_input_offsets,
         bwd_send_sizes,
@@ -379,8 +416,9 @@ class _RaggedAllToAll(torch.autograd.Function):
         bwd_recv_sizes,
         ctx.ep_mesh,
         ctx.pg,
+        ctx.bwd_uninitialized_output,
     )
-    return (grad_operand,) + (None,) * 11
+    return (grad_operand,) + (None,) * 13
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -436,6 +474,9 @@ class TpuRaggedDispatchMetadata(TpuEpDispatchMetadata):
   comb_send_sizes: torch.Tensor
   comb_output_offsets: torch.Tensor
   comb_recv_sizes: torch.Tensor
+  # `ep_capacity_factor` cut this rank's expert buffer below the dropless
+  # worst case, so routes can be dropped (see `_uninitialized_receive_rows`).
+  is_capped: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -810,6 +851,16 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # combine is the RoE reduce kernel, so the `ep_overflow_mode="chunked"`
     # tail ignores both.
     bf16_combine: bool = False
+    # "ragged_all_to_all" only: skip the zero fill of the receive buffers
+    # whose unwritten rows nothing reads. The dropless dispatch buffer is
+    # `ep_size` times the routed rows (worst case), so on TPU its fill costs
+    # a full write per all-to-all; on TPU the skipped buffers come from
+    # `jax.lax.empty` (`kernels/empty_rows.py`), as torch_tpu's `new_empty`
+    # is a NaN fill. `_uninitialized_receive_rows` lists the buffers and why
+    # each is safe. Values are unchanged. `TpuRoutedExperts` turns it off for
+    # experts that may read the unwritten rows (non-Pallas or FP8 grouped
+    # matmuls). False zero-fills every buffer.
+    ragged_uninitialized_buffers: bool = True
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -850,6 +901,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_3d_tokens = config.roe_3d_tokens
     self.reuse_inverse_perm = config.reuse_inverse_perm
     self.bf16_combine = config.bf16_combine
+    self.ragged_uninitialized_buffers = config.ragged_uninitialized_buffers
     self._scale_before_down_proj = False
     self._ep_rank_holder_ref: weakref.ReferenceType | None = None
     self._ep_local_rank_buf: torch.Tensor | None = None
@@ -1132,6 +1184,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       bwd_output_offsets: torch.Tensor,
       bwd_recv_sizes: torch.Tensor,
       pg,
+      *,
+      fwd_uninitialized_output: bool = False,
+      bwd_uninitialized_output: bool = False,
   ) -> torch.Tensor:
     # Combine sizes reuse dispatch tensors (e.g. comb_recv_sizes is
     # disp_send_sizes), and torch.compile rejects an autograd.Function that
@@ -1155,7 +1210,26 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         *size_args,
         self.ep_mesh,
         pg,
+        fwd_uninitialized_output,
+        bwd_uninitialized_output,
     )
+
+  def _uninitialized_receive_rows(self, is_capped: bool) -> tuple[bool, bool]:
+    """Which ragged all-to-all outputs may skip their zero fill.
+
+    Returns ``(expert_rows, routed_rows)``:
+    - ``expert_rows``: the ``r_static``-row expert buffer (dispatch output,
+      combine gradient). Its valid rows are ``[0, valid_count)``. The Pallas
+      grouped matmuls skip the rows past ``sum(group_sizes)`` (dWeight masks
+      them with ``select``), the combine sends only counted rows back, and
+      the SwiGLU and routing-weight products are row-wise.
+    - ``routed_rows``: the ``T * top_k``-row source buffer (combine output,
+      dispatch gradient), which the fixed-K combine reads in full. Only
+      dropless returns every one of its rows; a capped buffer's dropped
+      routes must stay zero.
+    """
+    enabled = self.ragged_uninitialized_buffers
+    return enabled, enabled and not is_capped
 
   def _local_reorder(
       self,
@@ -1684,6 +1758,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       # Marked so the tpu_selective policy can save the received rows
       # (``--compile.save_regions moe.ep_dispatch``) instead of repeating the
       # dispatch all-to-all when backward recomputes the layer.
+      uninit_expert_rows, uninit_routed_rows = (
+          self._uninitialized_receive_rows(is_capped)
+      )
       with annotate_region(MOE_EP_DISPATCH):
         routed_input_RD = self._ragged_all_to_all(
             routed_input_ND,
@@ -1697,6 +1774,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             comb_output_offsets,
             comb_recv_sizes,
             pg,
+            fwd_uninitialized_output=uninit_expert_rows,
+            bwd_uninitialized_output=uninit_routed_rows,
         )
         row_scale_R = None
         if self._scale_before_down_proj:
@@ -1712,6 +1791,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
               comb_output_offsets,
               comb_recv_sizes,
               pg,
+              fwd_uninitialized_output=uninit_expert_rows,
+              bwd_uninitialized_output=uninit_routed_rows,
           ).squeeze(-1)
 
     metadata = TpuRaggedDispatchMetadata(
@@ -1729,6 +1810,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         valid_count=valid_count,
         dropped_count=dropped_count,
         row_scale_R=row_scale_R,
+        is_capped=is_capped,
     )
     return routed_input_RD, num_global_tokens_per_local_expert_e, metadata
 
@@ -1760,6 +1842,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       # returned rows are in the same expert-sorted order as local dispatch,
       # so the same fixed-K reduction applies.
       row_scale_applied = metadata.row_scale_applied
+      uninit_expert_rows, uninit_routed_rows = (
+          self._uninitialized_receive_rows(metadata.is_capped)
+      )
       with maybe_set_sparse_mesh():
         pg = self.ep_mesh.get_group()
         routed_output_ND = self._ragged_all_to_all(
@@ -1774,6 +1859,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             metadata.disp_output_offsets,
             metadata.disp_recv_sizes,
             pg,
+            fwd_uninitialized_output=uninit_routed_rows,
+            bwd_uninitialized_output=uninit_expert_rows,
         )
 
     if not row_scale_applied:
@@ -1982,6 +2069,13 @@ class TpuRoutedExperts(RoutedExperts):
             self.inner_experts, "use_pallas_grouped_mm", False
         ):
           dispatcher.roe_zero_pad_tail = True
+        if isinstance(dispatcher, TpuAllToAllTokenDispatcher) and (
+            not getattr(self.inner_experts, "use_pallas_grouped_mm", False)
+            or getattr(self.inner_experts, "use_fp8_grouped_mm", False)
+        ):
+          # Only the Pallas BF16 grouped matmuls are known to stay inside
+          # `sum(group_sizes)`; FP8's dynamic absmax reads every row.
+          dispatcher.ragged_uninitialized_buffers = False
 
   @property
   def ep_capacity_bounded(self) -> bool:

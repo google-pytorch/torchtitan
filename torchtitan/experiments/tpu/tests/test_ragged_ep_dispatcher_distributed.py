@@ -19,6 +19,7 @@ from torchtitan.experiments.graph_trainer.make_fx_tracer import (
     minimal_fx_tracer,
     run_traced,
 )
+from torchtitan.experiments.tpu.components import token_dispatcher
 from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
     TpuRoutedExperts,
@@ -123,6 +124,76 @@ def _test_ep_ragged_all_to_all(device, rank, world_size, ep_size, mode):
     )
 
 
+def _run_ragged_ep_step(
+    device, rank, world_size, mode, capacity_factor, *, uninitialized, poison
+):
+    """One ragged EP dispatch, row-wise stand-in experts, combine, backward."""
+    bsz, seq_len, num_experts, top_k, dim = 2, 5, 8, 2, 16
+    tokens = bsz * seq_len
+    torch.manual_seed(42 + rank)
+    x = torch.randn(tokens, dim, device=device).requires_grad_()
+    scores = torch.rand(tokens, top_k, device=device).requires_grad_()
+    if mode == "skewed":
+        expert_ids = torch.randint(0, 2, (tokens, top_k), device=device)
+    else:
+        expert_ids = torch.randint(0, num_experts, (tokens, top_k), device=device)
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=num_experts,
+        top_k=top_k,
+        ep_transport="ragged_all_to_all",
+        ep_capacity_factor=capacity_factor,
+        ragged_uninitialized_buffers=uninitialized,
+    ).build()
+    dispatcher.ep_mesh = init_device_mesh(
+        device.type, (world_size,), mesh_dim_names=("ep",)
+    )
+    # The dispatcher holds its rank owner by weakref: keep it alive.
+    holder = _RankHolder(rank, device)
+    dispatcher.bind_ep_rank_holder(holder)
+    counts = torch.bincount(expert_ids.reshape(-1), minlength=num_experts)
+    with mock.patch.object(
+        token_dispatcher, "_POISON_UNINITIALIZED_RECEIVE_ROWS", poison
+    ):
+        routed, counts_e, metadata = dispatcher.dispatch(
+            x, scores, expert_ids, counts
+        )
+        # Row-wise, like the SwiGLU and routing-weight products on the buffer.
+        combined = dispatcher.combine(
+            torch.nn.functional.silu(routed) * 2.0, metadata, x
+        )
+        torch.manual_seed(100 + rank)
+        combined.backward(torch.randn_like(combined))
+    valid = int(counts_e.sum().item())
+    return combined, x.grad, scores.grad, routed.detach(), valid, metadata
+
+
+def _test_poisoned_receive_rows_match_zero_fill(
+    device, rank, world_size, ep_size, mode, capacity_factor
+):
+    del ep_size  # == world_size
+    zero = _run_ragged_ep_step(
+        device, rank, world_size, mode, capacity_factor,
+        uninitialized=False, poison=True,
+    )
+    poisoned = _run_ragged_ep_step(
+        device, rank, world_size, mode, capacity_factor,
+        uninitialized=True, poison=True,
+    )
+    zero_combined, zero_dx, zero_ds, zero_routed, valid, metadata = zero
+    combined, dx, ds, routed, poisoned_valid, _ = poisoned
+    assert valid == poisoned_valid
+    # The poison reached the unwritten rows of the expert buffer...
+    assert not torch.isnan(zero_routed).any()
+    if valid < routed.shape[0]:
+        assert torch.isnan(routed[valid:]).all()
+    torch.testing.assert_close(routed[:valid], zero_routed[:valid], rtol=0, atol=0)
+    # ...and nothing read them: bit-identical outputs and gradients.
+    torch.testing.assert_close(combined, zero_combined, rtol=0, atol=0)
+    torch.testing.assert_close(dx, zero_dx, rtol=0, atol=0)
+    torch.testing.assert_close(ds, zero_ds, rtol=0, atol=0)
+    assert metadata.is_capped == (capacity_factor is not None)
+
+
 class RaggedEpDispatcherDistributedTest(parameterized.TestCase):
 
     @parameterized.parameters(
@@ -142,6 +213,79 @@ class RaggedEpDispatcherDistributedTest(parameterized.TestCase):
             TpuAllToAllTokenDispatcher.Config(
                 num_experts=8, top_k=2, ep_transport="invalid"
             ).build()
+
+    @parameterized.parameters(
+        (2, "random", None),
+        (2, "skewed", None),
+        (4, "random", None),
+        (4, "skewed", None),
+        # Capped: dropped routes leave combine-output rows unwritten, which must
+        # stay zero; only the expert buffer may be uninitialized.
+        (2, "skewed", 1.0),
+        (4, "skewed", 1.5),
+    )
+    def test_poisoned_receive_rows_match_zero_fill(
+        self, ep_size, mode, capacity_factor
+    ):
+        distributed.run_distributed(
+            ep_size,
+            device_type.AcceleratorDeviceType.CPU,
+            _test_poisoned_receive_rows_match_zero_fill,
+            ep_size,
+            mode,
+            capacity_factor,
+        )
+
+
+class UninitializedReceiveRowsTest(parameterized.TestCase):
+
+    @parameterized.named_parameters(
+        ("dropless", True, False, (True, True)),
+        ("capped", True, True, (True, False)),
+        ("off", False, False, (False, False)),
+    )
+    def test_buffers_skipping_the_fill(self, enabled, is_capped, expected):
+        dispatcher = TpuAllToAllTokenDispatcher.Config(
+            num_experts=2,
+            top_k=1,
+            ep_transport="ragged_all_to_all",
+            ragged_uninitialized_buffers=enabled,
+        ).build()
+        self.assertEqual(
+            dispatcher._uninitialized_receive_rows(is_capped), expected
+        )
+
+    def test_off_tpu_the_uninitialized_buffer_is_zeros(self):
+        out = token_dispatcher._receive_buffer(
+            torch.ones(3, 4, dtype=torch.bfloat16), 5, uninitialized=True
+        )
+        torch.testing.assert_close(out, torch.zeros(5, 4, dtype=torch.bfloat16))
+
+    @parameterized.named_parameters(
+        ("pallas_bf16", True, False, True),
+        ("not_pallas", False, False, False),
+        ("pallas_fp8", True, True, False),
+    )
+    def test_parallelize_keeps_the_fill_for_experts_reading_every_row(
+        self, use_pallas, use_fp8, expected
+    ):
+        routed = TpuRoutedExperts.Config(
+            inner_experts=GroupedExperts.Config(dim=4, hidden_dim=4, num_experts=2),
+            token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+                num_experts=2, top_k=1, ep_transport="ragged_all_to_all"
+            ),
+        ).build()
+        routed.inner_experts.use_pallas_grouped_mm = use_pallas
+        routed.inner_experts.use_fp8_grouped_mm = use_fp8
+        mesh = mock.Mock()
+        mesh.device_type = "cpu"
+        mesh.get_local_rank.return_value = 0
+        parallel_dims = mock.Mock()
+        parallel_dims.get_optional_mesh.return_value = mesh
+        routed.parallelize(parallel_dims)
+        self.assertEqual(
+            routed.token_dispatcher.ragged_uninitialized_buffers, expected
+        )
 
 
 def _ragged_dispatcher_with_fake_mesh():
@@ -195,7 +339,7 @@ def _traceable_dispatcher():
 
     dispatcher._gather_expert_counts = mock.Mock(side_effect=gather_counts)
     dispatcher._ragged_all_to_all = mock.Mock(
-        side_effect=lambda operand, rows, *_: operand.new_zeros(
+        side_effect=lambda operand, rows, *_, **__: operand.new_zeros(
             rows, operand.shape[1]
         )
     )

@@ -1285,7 +1285,7 @@ def test_ragged_dispatch_produces_row_scale_under_moe_ep_dispatch():
     def _fake_gather_counts(local_counts, pg, ep_size):
         return torch.cat([local_counts] * ep_size)
 
-    def _fake_ragged_a2a(x_nd, r_static, *args):
+    def _fake_ragged_a2a(x_nd, r_static, *args, **kwargs):
         if x_nd.shape[0] >= r_static:
             return x_nd[:r_static]
         pad = x_nd.new_zeros((r_static - x_nd.shape[0], *x_nd.shape[1:]))

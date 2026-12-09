@@ -46,6 +46,9 @@ class ReferenceRoETokenDispatcher(td.TpuAllToAllTokenDispatcher):
 
   Runs on any device. Capacity uses ``_ep_buffer_capacity`` without the
   Pallas kernel's 1024-row alignment, so small test shapes can overflow.
+  It always moves 2D ``[T, D]`` tokens and ignores ``roe_3d_tokens``; the
+  production layouts are tested with fake kernels in
+  ``tests/test_roe_ep_dispatcher_distributed.py`` (``RoeTokenLayoutTest``).
   """
 
   @dataclass(kw_only=True, slots=True)

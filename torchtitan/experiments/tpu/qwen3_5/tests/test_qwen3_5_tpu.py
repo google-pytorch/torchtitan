@@ -2496,11 +2496,16 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         cfg_35b.training.num_tokens_per_microbatch_per_dp_rank, 16 * 2048
     )
     self.assertEqual(cfg_35b.training.dtype, "float32")
-    self._assert_ep_recipe(
+    model_35b = self._assert_ep_recipe(
         cfg_35b,
         ep_degree=4,
         num_token_chunks=expert_parallel.default_num_token_chunks(4),
     )
+    self.assertIs(cfg_35b.tpu_config.ep_roe_3d_tokens, False)
+    for _, dispatcher, _, _ in model_35b.traverse(
+        TpuAllToAllTokenDispatcher.Config
+    ):
+      self.assertIs(dispatcher.roe_3d_tokens, False)
 
     cfg_397b = config_registry.qwen35_moe_397b_split_tokamax_ep_benchmark()
     self.assertEqual(cfg_397b.model_spec.flavor, "397B-A17B")

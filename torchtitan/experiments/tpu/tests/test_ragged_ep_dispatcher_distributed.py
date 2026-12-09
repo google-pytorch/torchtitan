@@ -125,7 +125,8 @@ def _test_ep_ragged_all_to_all(device, rank, world_size, ep_size, mode):
 
 
 def _run_ragged_ep_step(
-    device, rank, world_size, mode, capacity_factor, *, uninitialized, poison
+    device, rank, world_size, mode, capacity_factor, *, uninitialized, poison,
+    tokens_3d=False,
 ):
     """One ragged EP dispatch, row-wise stand-in experts, combine, backward."""
     bsz, seq_len, num_experts, top_k, dim = 2, 5, 8, 2, 16
@@ -143,6 +144,7 @@ def _run_ragged_ep_step(
         ep_transport="ragged_all_to_all",
         ep_capacity_factor=capacity_factor,
         ragged_uninitialized_buffers=uninitialized,
+        ragged_3d_tokens=tokens_3d,
     ).build()
     dispatcher.ep_mesh = init_device_mesh(
         device.type, (world_size,), mesh_dim_names=("ep",)
@@ -194,6 +196,48 @@ def _test_poisoned_receive_rows_match_zero_fill(
     assert metadata.is_capped == (capacity_factor is not None)
 
 
+def _test_3d_tokens_match_2d(device, rank, world_size, ep_size, mode, poison):
+    del ep_size  # == world_size
+    flat = _run_ragged_ep_step(
+        device, rank, world_size, mode, None,
+        uninitialized=False, poison=False, tokens_3d=False,
+    )
+    tiled = _run_ragged_ep_step(
+        device, rank, world_size, mode, None,
+        uninitialized=poison, poison=poison, tokens_3d=True,
+    )
+    flat_combined, flat_dx, flat_ds, flat_routed, flat_valid, flat_meta = flat
+    combined, dx, ds, routed, padded_valid, meta = tiled
+    assert flat_meta.ragged_tile_rows == 1 and meta.ragged_tile_rows == 8
+    # Every (source rank, local expert) segment is padded to 8 rows.
+    assert (meta.disp_recv_sizes % 8 == 0).all()
+    assert (meta.disp_send_sizes % 8 == 0).all()
+    assert int(meta.valid_count) == flat_valid <= padded_valid
+    assert routed.shape[0] % 8 == 0 and meta.routed_rows % 8 == 0
+    # The padded expert buffer holds the same rows plus zero rows. It is laid
+    # out expert-major, then by source rank; every (expert, source) segment
+    # is padded on its own.
+    sizes_flat = flat_meta.disp_recv_sizes.view(world_size, -1)
+    sizes_tiled = meta.disp_recv_sizes.view(world_size, -1)
+    f = t = 0
+    for expert in range(sizes_flat.shape[1]):
+        for src in range(world_size):
+            n_flat = int(sizes_flat[src, expert])
+            n_tiled = int(sizes_tiled[src, expert])
+            assert n_tiled == -(-n_flat // 8) * 8
+            torch.testing.assert_close(
+                routed[t : t + n_flat], flat_routed[f : f + n_flat],
+                rtol=0, atol=0,
+            )
+            assert not routed[t + n_flat : t + n_tiled].any()
+            f += n_flat
+            t += n_tiled
+    # Same outputs and gradients, bit for bit.
+    torch.testing.assert_close(combined, flat_combined, rtol=0, atol=0)
+    torch.testing.assert_close(dx, flat_dx, rtol=0, atol=0)
+    torch.testing.assert_close(ds, flat_ds, rtol=0, atol=0)
+
+
 class RaggedEpDispatcherDistributedTest(parameterized.TestCase):
 
     @parameterized.parameters(
@@ -235,6 +279,75 @@ class RaggedEpDispatcherDistributedTest(parameterized.TestCase):
             mode,
             capacity_factor,
         )
+
+    @parameterized.parameters(
+        (2, "random", False),
+        (2, "skewed", False),
+        (2, "random", True),
+        (4, "random", True),
+        (4, "skewed", True),
+    )
+    def test_3d_tokens_match_2d(self, ep_size, mode, poison):
+        distributed.run_distributed(
+            ep_size,
+            device_type.AcceleratorDeviceType.CPU,
+            _test_3d_tokens_match_2d,
+            ep_size,
+            mode,
+            poison,
+        )
+
+
+class RaggedTokens3dTest(parameterized.TestCase):
+
+    def test_padding_maps_round_trip(self):
+        counts = torch.tensor([3, 0, 9, 8], dtype=torch.int32)
+        rows = int(counts.sum())
+        padded_rows = token_dispatcher._tile_padded_rows(rows, 4, 8)
+        self.assertEqual(padded_rows, 48)  # 20 + 7 * 4 = 48, a multiple of 8
+        pos, src = token_dispatcher._tile_padding_maps(counts, rows, padded_rows, 8)
+        # Expert segments start at 0, 8, 8, 24 (padded sizes 8, 0, 16, 8).
+        expected_pos = [0, 1, 2] + list(range(8, 17)) + list(range(24, 32))
+        self.assertEqual(pos.tolist(), expected_pos)
+        self.assertEqual(src[pos].tolist(), list(range(rows)))
+        self.assertEqual(int((src == rows).sum()), padded_rows - rows)
+        x = torch.randn(rows, 3)
+        padded = token_dispatcher._PadRows.apply(x, src, pos)
+        self.assertEqual(padded.shape, (padded_rows, 3))
+        self.assertFalse(padded[src == rows].any())
+        torch.testing.assert_close(
+            token_dispatcher._UnpadRows.apply(padded, pos, src), x
+        )
+
+    def test_pad_and_unpad_are_adjoint(self):
+        counts = torch.tensor([5, 2, 0, 11], dtype=torch.int32)
+        rows = int(counts.sum())
+        padded_rows = token_dispatcher._tile_padded_rows(rows, 4, 8)
+        pos, src = token_dispatcher._tile_padding_maps(counts, rows, padded_rows, 8)
+        x = torch.randn(rows, 4, dtype=torch.float64, requires_grad=True)
+        y = torch.randn(padded_rows, 4, dtype=torch.float64, requires_grad=True)
+        torch.autograd.gradcheck(
+            lambda t: token_dispatcher._PadRows.apply(t, src, pos), (x,)
+        )
+        torch.autograd.gradcheck(
+            lambda t: token_dispatcher._UnpadRows.apply(t, pos, src), (y,)
+        )
+
+    def test_auto_is_off_on_cpu_and_true_rejects_a_capped_buffer(self):
+        x = torch.randn(4, 128)
+        auto = TpuAllToAllTokenDispatcher.Config(
+            num_experts=2, top_k=1, ep_transport="ragged_all_to_all"
+        ).build()
+        self.assertEqual(auto._ragged_tile_rows(x, is_capped=False), 1)
+        forced = TpuAllToAllTokenDispatcher.Config(
+            num_experts=2,
+            top_k=1,
+            ep_transport="ragged_all_to_all",
+            ragged_3d_tokens=True,
+        ).build()
+        self.assertEqual(forced._ragged_tile_rows(x, is_capped=False), 8)
+        with self.assertRaisesRegex(NotImplementedError, "dropless"):
+            forced._ragged_tile_rows(x, is_capped=True)
 
 
 class UninitializedReceiveRowsTest(parameterized.TestCase):

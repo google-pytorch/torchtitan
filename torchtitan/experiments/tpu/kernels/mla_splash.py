@@ -16,7 +16,8 @@ and to the token's own document (``segment_ids``).
 
 Supported shapes:
 
-* dtype: bfloat16 (any float in interpret mode); cos/sin f32.
+* dtype: bfloat16 or float32 (compiled float32 is tested only at the small
+  shape in ``test_mla_attention_tpu.py``); cos/sin f32.
 * Dn == Dv == 128.
 * Dr: a multiple of 8, at most 128 (``[nope | pe]`` packs into 256 lanes),
   such that ``heads_per_step * (128 + Dr)`` is a multiple of 128 for some
@@ -44,8 +45,9 @@ Kernel design:
 * QK^T is one 256-lane dot per head: ``[q_nope | rope(q_pe) | 0]`` against
   ``[k_nope | k_pe | 0]``, assembled in VMEM scratch.
 * Softmax runs in base 2, with ``log2(e)`` folded into q.
-* The forward ropes q_pe in VMEM once per q block. The backward ropes q once
-  in a separate pass, and passes dq back through the rope as it stores it.
+* The forward ropes q_pe in VMEM once per q block. The backward ropes and
+  scales q once in a separate pass, rounded as the forward's, so both passes
+  see the same q; it passes dq back through the rope as it stores it.
 * Backward, fused (default when it fits): one kernel over kv-major tiles;
   dK/dV accumulate per kv block, dQ in a resident ``[heads, S, 256]`` f32
   scratch, stored at each q block's last tile.
@@ -211,13 +213,15 @@ def _rope(x, cos, sin):
   return x.astype(jnp.float32) * cos + _pair_swap(x) * sin
 
 
-def _store_unroped_dq(dq_ref, dq_scr, cos_ref, sin_ref, h, dn, dr):
-  """Head h's dq w.r.t. roped q (f32 ``[rows, 256]``) into packed ``dq_ref``,
-  q_pe lanes passed back through the rope (its transpose: sin negated). dq_pe
-  is rounded to dq's dtype first, as when the rope ran in a separate pass."""
+def _store_unroped_dq(dq_ref, dq_scr, cos_ref, sin_ref, h, dn, dr, scale):
+  """Head h's dq w.r.t. roped, scaled q (f32 ``[rows, 256]``) into packed
+  ``dq_ref``: times the q scale, q_pe lanes passed back through the rope (its
+  transpose: sin negated). dq_pe is rounded to dq's dtype first, as when the
+  rope ran in a separate pass."""
   base = (dn + dr) * h
-  dq_ref[:, base:base + dn] = dq_scr[:, :dn].astype(dq_ref.dtype)
-  dq_pe = dq_scr[:, dn:dn + dr].astype(dq_ref.dtype)
+  c = scale * _LOG2E
+  dq_ref[:, base:base + dn] = (dq_scr[:, :dn] * c).astype(dq_ref.dtype)
+  dq_pe = (dq_scr[:, dn:dn + dr] * c).astype(dq_ref.dtype)
   dq_ref[:, base + dn:base + dn + dr] = _rope(
       dq_pe, cos_ref[...], -sin_ref[...]).astype(dq_ref.dtype)
 
@@ -387,21 +391,22 @@ def _fwd_kernel(
 
 
 def _tile_grads(i, j, q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref,
-                d_ref, do_ref, q_view, kpk_scr, *, masked, bands, scale,
-                block_q, block_kv, heads, dn, dr, on_head):
+                d_ref, do_ref, q_view, kpk_scr, *, masked, bands, block_q,
+                block_kv, heads, dn, dr, on_head):
   """Shared backward tile body. For each head h and ``(kv rows, q cols)`` band
   of the tile: P, dS, then ``on_head(h, kv_rows, q_cols, p_t, ds_t, do_t,
   qpk_ref)`` accumulates the wanted gradients.
 
-  ``q_view(h)`` returns the VMEM ref holding head h's packed, roped q
-  ``[block_q, 256]`` (filling it first if needed). Operands are read from refs
-  at each use rather than held as values, which would spill. Scores are laid
-  out ``[block_kv, block_q]``.
+  ``q_view(h)`` returns the VMEM ref holding head h's packed, roped q times
+  the softmax scale times log2(e) ``[block_q, 256]`` (filling it first if
+  needed), so the scores are in the forward's base 2 and dS is the gradient
+  w.r.t. them.
+  Operands are read from refs at each use rather than held as values, which
+  would spill. Scores are laid out ``[block_kv, block_q]``.
   """
   del dn
   dims = (((1,), (1,)), ((), ()))
   pe = slice(NUM_LANES, NUM_LANES + dr)
-  c = scale * _LOG2E
   kpk_scr[:, pe] = k_pe_ref[...]
   if masked:
     keep = _causal_doc_mask(i, j, seg_q_ref[...], seg_kv_ref[...], block_q,
@@ -413,14 +418,14 @@ def _tile_grads(i, j, q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref,
     for rows, cols in bands:
       s_t = jax.lax.dot_general(kpk_scr[rows], q_h[cols], dims,
                                 preferred_element_type=jnp.float32)
-      p_t = jnp.exp2(s_t * c - lse_ref[h, :, cols] * _LOG2E)
+      p_t = jnp.exp2(s_t - lse_ref[h, :, cols] * _LOG2E)
       if masked:
         p_t = jnp.where(keep[rows, cols], p_t, 0.0)
       do_t = do_ref[cols, ob:ob + NUM_LANES]
       dp_t = jax.lax.dot_general(
           kv_ref[rows, kb + NUM_LANES:kb + 2 * NUM_LANES], do_t, dims,
           preferred_element_type=jnp.float32)
-      ds_t = (p_t * (dp_t - d_ref[h, :, cols]) * scale).astype(kpk_scr.dtype)
+      ds_t = (p_t * (dp_t - d_ref[h, :, cols]) * _LN2).astype(kpk_scr.dtype)
       on_head(h, rows, cols, p_t, ds_t, do_t, q_h)
 
 
@@ -481,7 +486,7 @@ def _bwd_kernel(
 
   args = (q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref, d_ref,
           do_ref, q_view, kpk_scr)
-  _tile_grads_by_kind(i, j, kind, *args, diag_bands=diag_bands, scale=scale,
+  _tile_grads_by_kind(i, j, kind, *args, diag_bands=diag_bands,
                       block_q=block_q, block_kv=block_kv, heads=heads, dn=dn,
                       dr=dr, on_head=on_head)
 
@@ -497,7 +502,7 @@ def _bwd_kernel(
   def _store_dq():
     for h in range(heads):
       _store_unroped_dq(dq_ref.at[q_rows], dq_scr.at[h, q_rows], cos_ref,
-                        sin_ref, h, dn, dr)
+                        sin_ref, h, dn, dr, scale)
 
 
 def _bwd_dkv_kernel(
@@ -508,7 +513,7 @@ def _bwd_dkv_kernel(
     *, scale, block_q, block_kv, heads, dn, dr, diag_bands,
 ):
   """Split backward, dK/dV half: grid (head group, kv-major live tile t)."""
-  del b_ref, bs_ref, ql_ref, cos_ref, sin_ref
+  del b_ref, bs_ref, ql_ref, cos_ref, sin_ref, scale
   t = pl.program_id(1)
   i, j, kind = qi_ref[t], kj_ref[t], kind_ref[t]
   pe = slice(NUM_LANES, NUM_LANES + dr)
@@ -533,7 +538,7 @@ def _bwd_dkv_kernel(
 
   args = (q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref, d_ref,
           do_ref, q_view, kpk_scr)
-  _tile_grads_by_kind(i, j, kind, *args, diag_bands=diag_bands, scale=scale,
+  _tile_grads_by_kind(i, j, kind, *args, diag_bands=diag_bands,
                       block_q=block_q, block_kv=block_kv, heads=heads, dn=dn,
                       dr=dr, on_head=on_head)
 
@@ -575,28 +580,32 @@ def _bwd_dq_kernel(
 
   args = (q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref, d_ref,
           do_ref, lambda h: qpk_scr.at[h], kpk_scr)
-  _tile_grads_by_kind(i, j, kind, *args, diag_bands=diag_bands, scale=scale,
+  _tile_grads_by_kind(i, j, kind, *args, diag_bands=diag_bands,
                       block_q=block_q, block_kv=block_kv, heads=heads, dn=dn,
                       dr=dr, on_head=on_head)
 
   @pl.when(re_ref[t] == 1)
   def _store():
     for h in range(heads):
-      _store_unroped_dq(dq_ref, dq_scr.at[h], cos_ref, sin_ref, h, dn, dr)
+      _store_unroped_dq(dq_ref, dq_scr.at[h], cos_ref, sin_ref, h, dn, dr,
+                        scale)
 
 
-def _rope_kernel(q_ref, cos_ref, sin_ref, o_ref, *, heads, dn, dr, sign):
+def _rope_kernel(q_ref, cos_ref, sin_ref, o_ref, *, heads, dn, dr, scale,
+                 sign):
   """Pair rope on each head's q_pe lanes of one ``[rows, heads * (dn + dr)]``
-  block; ``sign = -1`` applies its transpose."""
+  block, then times ``scale`` in f32 before the one cast to o's dtype;
+  ``sign = -1`` applies the rope's transpose."""
   cos, sin = cos_ref[...], sign * sin_ref[...]
-  o_ref[...] = q_ref[...]
+  o_ref[...] = (q_ref[...].astype(jnp.float32) * scale).astype(o_ref.dtype)
   for h in range(heads):
     pe = slice((dn + dr) * h + dn, (dn + dr) * (h + 1))
-    o_ref[:, pe] = _rope(q_ref[:, pe], cos, sin).astype(o_ref.dtype)
+    o_ref[:, pe] = (_rope(q_ref[:, pe], cos, sin) * scale).astype(o_ref.dtype)
 
 
-def _rope_packed(q, cos, sin, dr, *, sign, interpret):
-  """The pair rope on every head's q_pe lanes of packed q ``[B, S, H*(128+Dr)]``.
+def _rope_packed(q, cos, sin, dr, *, scale, sign, interpret):
+  """The pair rope on every head's q_pe lanes of packed q ``[B, S, H*(128+Dr)]``,
+  then all of q times ``scale``.
 
   A Pallas kernel rather than XLA: XLA's fusion of the pair swap on this
   layout runs several times slower than the HBM roofline. Large blocks: on
@@ -610,7 +619,8 @@ def _rope_packed(q, cos, sin, dr, *, sign, interpret):
   rows = next(r for r in (1024, 512, 256, 128) if s % r == 0)
   cap = _vmem_capacity_bytes()
   return pl.pallas_call(
-      functools.partial(_rope_kernel, heads=hp, dn=dn, dr=dr, sign=sign),
+      functools.partial(_rope_kernel, heads=hp, dn=dn, dr=dr, scale=scale,
+                        sign=sign),
       grid=(b, s // rows, h // hp),
       in_specs=[
           pl.BlockSpec((None, rows, hp * (dn + dr)), lambda b_, r, g: (b_, r, g)),
@@ -864,11 +874,14 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
   diag_bands = _uses_diag_bands(diag_skip, block_q, block_kv)
   kernel_args = dict(scale=scale, block_q=block_q, block_kv=block_kv,
                      heads=heads, dn=dn, dr=dr, diag_bands=diag_bands)
-  # q is roped once here rather than in every tile; the kernels return dq
-  # passed back through the rope (its transpose: the rope with sin negated).
-  operands = (_rope_packed(q, cos, sin, dr, sign=1, interpret=interpret), cos,
-              sin, kv, k_pe, segment_ids[:, None, :], segment_ids[:, :, None],
-              lse, d, do)
+  # q is roped once here rather than in every tile, and scaled as the forward
+  # scales it (one cast of the f32 product), so the scores see q rounded as
+  # the forward rounds it. The kernels return dq passed back through the scale
+  # and the rope (its transpose: the rope with sin negated).
+  operands = (_rope_packed(q, cos, sin, dr, scale=scale * _LOG2E, sign=1,
+                           interpret=interpret),
+              cos, sin, kv, k_pe, segment_ids[:, None, :],
+              segment_ids[:, :, None], lse, d, do)
   in_specs = [
       pl.BlockSpec((None, block_q, qw), _sched_spec(lambda g, b_, i, j: (b_, i, g))),
       pl.BlockSpec((None, block_q, dr), _sched_spec(lambda g, b_, i, j: (b_, i, 0))),

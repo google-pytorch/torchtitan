@@ -27,6 +27,7 @@ from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     configure_simple_fsdp_shard_dims,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
+    SCAN_ONLY_SAVE_REGIONS,
     SCAN_SAVE_REGIONS,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_guards import (
@@ -254,6 +255,12 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # saved values of this many GatedDeltaNet layers not kept in HBM to CPU host
   # RAM (evenly spaced). Slower than keeping them in HBM in measured runs.
   offload_gdn_layers: int = 0
+  # With scan: in each scan body (fwd + bwd), bundle each layer's small weight
+  # all-gathers whose gathered output is at most this many bytes. 0 disables.
+  scan_bucket_all_gather_max_output_bytes: int = 0
+  # With the above: split a layer's all-gather bucket into buckets of at most
+  # this many gathered bytes; 0 = one bucket.
+  scan_bucket_all_gather_max_bucket_bytes: int = 512 * 1024**2
 
 
 def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
@@ -387,6 +394,13 @@ def _validate_tpu_selective(config: "TpuGraphTrainer.Config") -> None:
           f"compile.save_regions from {sorted(SCAN_SAVE_REGIONS)}, and no "
           "compile.save_last_n_layers"
       )
+    if len(set(save_regions)) != len(save_regions):
+      raise ValueError(f"Duplicate entries in save_regions: {list(save_regions)}.")
+    # `resolve_save_regions` checks against the unrolled policy's regions.
+    scan_only = set(save_regions) & SCAN_ONLY_SAVE_REGIONS
+    save_regions = tuple(r for r in save_regions if r not in scan_only)
+    if scan_only and not save_regions:
+      return
   resolve_save_regions(save_regions, last_n_layers, policy)
 
 
@@ -423,7 +437,8 @@ def _validate_scan_offload(config: "TpuGraphTrainer.Config") -> None:
           "'tpu_selective_and_offload'"
       )
     return
-  known = {SAVED_CARRY, *SCAN_SAVE_REGIONS}
+  # Scan-only regions are not offloadable: not tested with scan_offload.
+  known = {SAVED_CARRY, *SCAN_SAVE_REGIONS} - SCAN_ONLY_SAVE_REGIONS
   unknown = [name for name in names if name not in known]
   if unknown or not names or len(set(names)) != len(names):
     raise ValueError(
@@ -584,6 +599,19 @@ def apply_tpu_graph_trainer_model_transforms(
         "positive with --compile.use-scan-layers and compile.enable_passes"
     )
   _validate_offload_gdn_layers(config)
+  ag_bucket_bytes = compile_config.scan_bucket_all_gather_max_output_bytes
+  if compile_config.scan_bucket_all_gather_max_bucket_bytes < 0:
+    raise ValueError(
+        "compile.scan_bucket_all_gather_max_bucket_bytes must be 0 or positive"
+    )
+  if ag_bucket_bytes < 0 or (
+      ag_bucket_bytes
+      and not (compile_config.use_scan_layers and compile_config.enable_passes)
+  ):
+    raise ValueError(
+        "compile.scan_bucket_all_gather_max_output_bytes must be 0, or "
+        "positive with --compile.use-scan-layers and compile.enable_passes"
+    )
 
   if not compile_config.use_scan_layers:
     if compile_config.scan_segment_lengths:

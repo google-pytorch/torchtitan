@@ -612,6 +612,42 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
       self.assertIs(type(moe), TpuDiscardedTokenCounterMoE.Config)
       self.assertIs(type(moe.router), TpuDiscardedTokenCounterTpuRouter.Config)
 
+  def test_2_4t_a95b_scan_tpu7x_builds_period_stacks_of_discarding_routers(self):
+    """The recipe's model builds as scanned period stacks whose routers discard.
+
+    In the trainer's order: the stacking transform, the override, the build
+    (on the meta device). The scan body is one period, 3 GatedDeltaNet layers
+    and 1 attention layer, and none of its routers may write
+    `tokens_per_expert_E`.
+    """
+    # Deferred, as in the recipe: only this test needs the GraphTrainer stack.
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.graph_trainer.config import (
+        apply_tpu_graph_trainer_model_transforms,
+    )
+    from torchtitan.models.common.moe import TokenChoiceTopKRouter
+
+    # pylint: enable=g-import-not-at-top
+    cfg = config_registry.qwen38_2_4t_a95b_scan_tpu7x()
+    # Two periods of the 92 layers: enough to stack, and a small build.
+    qwen3_8_tpu.scaled_down(cfg.model_spec.model, num_layers=8)
+    apply_tpu_graph_trainer_model_transforms(cfg)
+    override = config_registry._DISCARDED_TOKEN_COUNTER_OVERRIDE  # pylint: disable=protected-access
+    apply_overrides(OverrideConfig(imports=[override]), cfg.model_spec.model)
+    with torch.device("meta"):
+      model = cfg.model_spec.model.build()
+
+    (stack,) = model.layers.stacks
+    self.assertTrue(model.layers.use_scan)
+    self.assertEqual(stack.period, 4)
+    self.assertEqual(stack.n_rows, 2)
+    routers = [
+        m for m in model.modules() if isinstance(m, TokenChoiceTopKRouter)
+    ]
+    self.assertLen(routers, 8)
+    for router in routers:
+      self.assertIsInstance(router, TpuDiscardedTokenCounterTpuRouter)
+
 
 if __name__ == "__main__":
   absltest.main()

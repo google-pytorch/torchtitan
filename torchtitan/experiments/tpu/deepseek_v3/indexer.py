@@ -36,6 +36,7 @@ from torchtitan.experiments.tpu.distributed.cp_attention import (
     register_tpu_cp_validator,
 )
 from torchtitan.models.common.attention import segment_ids_from_positions
+from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import LayerNorm
 from torchtitan.models.common.rope import RoPE
@@ -86,10 +87,11 @@ class Indexer(Module):
 
   ``score[b, t, s] = sum_h w[b, t, h] * relu(q[b, t, h] . k[b, s])``, with
   ``num_index_heads`` small query heads (64 in the 671B model) and one shared
-  key (MaxText ``Indexer.__call__``, attention_mla.py:300-428). No loss trains
-  it yet (MaxText's stock V3.2 recipe has ``indexer_loss_scaling_factor: 0``):
-  its inputs are detached, the top-k mask carries no gradient, and
-  ``DeepSeekV32Attention`` gives its weights zero gradients.
+  key (MaxText ``Indexer.__call__``, attention_mla.py:300-428). Its inputs are
+  detached and the top-k mask carries no gradient, so only ``IndexerLoss``
+  trains it; without that loss (MaxText's stock V3.2 recipe,
+  ``indexer_loss_scaling_factor: 0``) ``DeepSeekV32Attention`` gives its
+  weights zero gradients.
 
   ``forward`` returns the projections ``(q, k, weights)``, as upstream's
   DeepSeek-V4 and Kimi K3.1 indexers do (``models/deepseek_v4/compressor.py``);
@@ -286,6 +288,67 @@ def masked_attention(
     return torch.einsum("bhts,bshd->bthd", probs, v)
 
 
+# Keeps log() finite on keys with zero probability (MaxText utils/globals.py:45).
+_KL_EPS = 1e-8
+
+
+class IndexerLoss(AuxLoss):
+  """KL loss that trains the indexer to predict where MLA attends.
+
+  Target: MLA's attention probabilities summed over heads, renormalized per
+  query; prediction: ``softmax`` of the index scores; loss
+  ``KL(target || prediction)`` per query (MaxText ``calculate_indexer_loss``,
+  attention_mla.py:1120-1259; V3.2 paper Sec. 2.1). Both sides are detached
+  from the main model, so only the indexer learns from it. Upstream's
+  ``SparseIndexerLoss`` (models/deepseek_v4/compressor.py) is the same loss
+  for V4's compressed keys and covers only the sparse stage.
+
+  ``coeff`` is per layer. MaxText averages the per-layer losses
+  (trainers/pre_train/train.py:381-388); ``AuxLoss`` adds them, so MaxText's
+  ``indexer_loss_scaling_factor`` corresponds to ``coeff = factor / n_layers``.
+  """
+
+  @dataclass(kw_only=True, slots=True)
+  class Config(AuxLoss.Config):
+    reduce_mesh: str = "loss"
+    sparse: bool = False
+    """MaxText ``indexer_sparse_training``: False (dense warm-up) compares
+    over all causal keys; True compares over the top-k keys only."""
+
+  def __init__(self, config: Config):
+    super().__init__(config)
+    self.sparse = config.sparse
+
+  def per_query_sum(
+      self,
+      score: torch.Tensor,
+      q: torch.Tensor,
+      k: torch.Tensor,
+      scale: float,
+      allowed: torch.Tensor,
+      topk_mask: torch.Tensor,
+  ) -> torch.Tensor:
+    """Sum over queries of the per-query KL; the ``raw_sum`` ``inject`` takes.
+
+    Args:
+      score: Index scores ``[B, S, S]``.
+      q: MLA queries ``[B, S, H, D]``.
+      k: MLA keys ``[B, S, H, D]``.
+      scale: MLA's softmax scale.
+      allowed: Causal/document mask, broadcastable to ``score``.
+      topk_mask: The indexer's top-k mask ``[B, S, S]``.
+    """
+    keys = topk_mask if self.sparse else allowed
+    with spmd.no_typecheck():
+      logits = torch.einsum("bthd,bshd->bhts", q.detach(), k.detach()).float()
+      logits = (logits * scale).masked_fill(~keys[:, None], float("-inf"))
+      target = logits.softmax(dim=-1).sum(dim=1)
+      target = target / (target.sum(dim=-1, keepdim=True) + _KL_EPS)
+      prediction = score.float().masked_fill(~keys, float("-inf")).softmax(-1)
+      kl = target * (torch.log(target + _KL_EPS) - torch.log(prediction + _KL_EPS))
+      return kl.sum()
+
+
 class _ZeroGradients(torch.autograd.Function):
   """Identity on ``carrier``; zero gradients for ``params``.
 
@@ -314,6 +377,10 @@ class DeepSeekV32Attention(Attention):
   When a sequence is no longer than ``indexer.topk``, every query keeps all its
   keys, so the layer runs exactly as V3 (MaxText skips the indexer there too,
   attention_mla.py:369-371). Longer sequences attend through the top-k mask.
+
+  Like MaxText, attention is sparse in both training stages; the stages differ
+  only in the indexer loss (``IndexerLoss.Config.sparse``). Freezing the main
+  model during the dense warm-up is the optimizer's job, not this module's.
   """
 
   @dataclass(kw_only=True, slots=True)
@@ -324,6 +391,9 @@ class DeepSeekV32Attention(Attention):
     ``mla``: the MLA Splash kernel under the packed mask (TPU,
     ``kernels/mla_attention.py``): reads MLA's projections as they are, with no
     q/k concat, k_pe broadcast, transposes or ``[B, H, S, S]`` scores."""
+    indexer_loss: IndexerLoss.Config | None = None
+    """None trains no indexer, as MaxText's ``indexer_loss_scaling_factor: 0``.
+    Needs ``sparse_attention="reference"``."""
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -335,10 +405,19 @@ class DeepSeekV32Attention(Attention):
       raise ValueError(
           f"sparse_attention must be one of {get_args(SparseAttention)}, got "
           f"{config.sparse_attention!r}")
+    if config.indexer_loss is not None and config.sparse_attention != "reference":
+      # The teacher needs MLA's attention probabilities, which the kernel
+      # does not return.
+      raise NotImplementedError(
+          "indexer_loss needs sparse_attention='reference'."
+      )
     if config.sparse_attention == "mla":
       check_mla_kernel_shapes(self, "sparse_attention='mla'")
     self.indexer = config.indexer.build()
     self.sparse_attention = config.sparse_attention
+    self.indexer_loss = (
+        config.indexer_loss.build() if config.indexer_loss is not None else None
+    )
 
   def forward(
       self,
@@ -365,7 +444,7 @@ class DeepSeekV32Attention(Attention):
             q, k, v, attention_masks=attention_masks, scale=self.softmax_scale,
             positions=positions, segment_ids=segment_ids,
         )
-    # No loss trains the indexer: zero gradients on every path.
+    # Zero gradients on every path; IndexerLoss adds its own on the sparse one.
     output = _ZeroGradients.apply(output, *self.indexer.parameters())
     return self.wo(output.contiguous().view(x.shape[0], -1))
 
@@ -453,10 +532,13 @@ class DeepSeekV32Attention(Attention):
       segment_ids = _split_sequences(segment_ids, flat_ndim=1)
     allowed = allowed_keys(score.shape[-1], segment_ids, score.device)
     mask = self.indexer.topk_mask(score, allowed)
-    output = masked_attention(
-        _split_sequences(q, 3), _split_sequences(k, 3), _split_sequences(v, 3),
-        mask, self.softmax_scale,
-    )
+    q, k, v = (_split_sequences(t, flat_ndim=3) for t in (q, k, v))
+    output = masked_attention(q, k, v, mask, self.softmax_scale)
+    if self.indexer_loss is not None:
+      kl_sum = self.indexer_loss.per_query_sum(
+          score, q, k, self.softmax_scale, allowed, mask
+      )
+      output = self.indexer_loss.inject(kl_sum, carrier=output)
     return output.flatten(0, 1)
 
 

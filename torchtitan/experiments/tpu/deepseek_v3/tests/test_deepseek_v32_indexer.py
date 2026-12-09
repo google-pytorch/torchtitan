@@ -15,6 +15,7 @@ import torchtitan.experiments.tpu.deepseek_v3 as deepseek_v3_tpu
 from torchtitan.experiments.tpu.deepseek_v3 import config_registry
 from torchtitan.experiments.tpu.deepseek_v3.indexer import (
     DeepSeekV32Attention,
+    IndexerLoss,
     allowed_keys,
     index_scores,
     masked_attention,
@@ -22,6 +23,7 @@ from torchtitan.experiments.tpu.deepseek_v3.indexer import (
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     validate_tpu_context_parallel,
 )
+from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.deepseek_v3.model import Attention
 
 
@@ -179,6 +181,58 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
           torch.testing.assert_close(param.grad, torch.zeros_like(param))
         else:
           self.assertIsNotNone(param.grad, name)
+
+  def _with_loss(self, sparse: bool) -> DeepSeekV32Attention:
+    config = dataclasses.replace(
+        self.attention_config,
+        indexer_loss=IndexerLoss.Config(coeff=1.0, sparse=sparse),
+    )
+    attention = _build(config)
+    attention.load_state_dict(self.attention.state_dict())
+    return attention
+
+  def test_kl_is_zero_when_the_indexer_matches_attention(self):
+    batch, seq_len, heads, head_dim, scale = 1, 24, 4, 16, 0.25
+    q = torch.randn(batch, seq_len, heads, head_dim)
+    k = torch.randn(batch, seq_len, heads, head_dim)
+    allowed = allowed_keys(seq_len, None, q.device)
+    logits = torch.einsum("bthd,bshd->bhts", q, k) * scale
+    target = logits.masked_fill(~allowed[:, None], float("-inf")).softmax(-1).sum(1)
+    loss = IndexerLoss(IndexerLoss.Config(coeff=1.0))
+    matched = loss.per_query_sum(target.log(), q, k, scale, allowed, allowed)
+    unmatched = loss.per_query_sum(
+        torch.randn(batch, seq_len, seq_len), q, k, scale, allowed, allowed
+    )
+    self.assertLess(matched.abs().item(), 1e-4)
+    self.assertGreater(unmatched.item(), 0.1)
+
+  def test_indexer_loss_trains_only_the_indexer(self):
+    seq_len = 3 * self.topk
+    AuxLoss.set_step_denominator(torch.tensor(float(seq_len)))
+    x = torch.randn(seq_len, self.attention.dim)
+    for sparse in (False, True):
+      with_loss = self._with_loss(sparse)
+      x_with = x.clone().requires_grad_()
+      with_loss(x_with, None).square().mean().backward()
+      x_without = x.clone().requires_grad_()
+      self.attention.zero_grad()
+      self.attention(x_without, None).square().mean().backward()
+      # Same gradient into the layer input and MLA weights; the indexer gets one.
+      torch.testing.assert_close(x_with.grad, x_without.grad)
+      torch.testing.assert_close(
+          with_loss.wkv_b.weight.grad, self.attention.wkv_b.weight.grad
+      )
+      for name, param in with_loss.indexer.named_parameters():
+        self.assertGreater(param.grad.abs().sum().item(), 0.0, f"{sparse=} {name}")
+
+  def test_indexer_loss_refuses_the_mla_kernel(self):
+    config = dataclasses.replace(
+        self.attention_config,
+        sparse_attention="mla",
+        indexer_loss=IndexerLoss.Config(coeff=1.0),
+    )
+    with self.assertRaisesRegex(NotImplementedError, "sparse_attention='reference'"):
+      config.build()
 
   def test_requires_query_latent(self):
     v3_config = deepseek_v3_tpu.deepseekv3_configs["testmodel_moe"].layers[0].attention

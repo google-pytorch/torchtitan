@@ -15,6 +15,10 @@ from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     GraphTrainerMemoryPolicy,
 )
+from torchtitan.experiments.tpu.graph_trainer.graph_split_options import (
+    check_deferred_rs_pin_options,
+    check_prefetch_pin_options,
+)
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
     shard_expert_stacks,
     with_tpu_stacked_layers,
@@ -99,6 +103,17 @@ class GraphSplitterConfig:
   # executable's compute hides it. Holds one executable's gathered weights
   # across the boundary. Needs ``forward_layers_per_executable`` > 0.
   forward_prefetch_parameter_gathers: bool = False
+  # Opt-in (default None: off). When set to a fraction in (0, 1), join the
+  # waits of the prefetched forward parameter gathers (already hoisted to the
+  # start of their executable) with a pivot compute node via an optimization
+  # barrier, so XLA must finish them before anything that reads the pivot
+  # instead of scheduling them freely. The pivot sits at this fraction of the
+  # eligible compute nodes after the hoisted collectives, by FX node count
+  # (views, getitems and collectives are not counted), not at a fraction of
+  # compute time. Needs ``compile.graph_split.enabled`` and
+  # ``forward_prefetch_parameter_gathers``. Scheduling only; values are
+  # unchanged.
+  forward_prefetch_pin_fraction: float | None = None
   # Backward subdivision applied after the top-level forward/backward split.
   # ``by_layer`` groups adjacent layer backward computations and co-locates any
   # attributable FSDP collective chains with their layer. ``fsdp_pipeline``
@@ -108,6 +123,26 @@ class GraphSplitterConfig:
   # executable. Grouping layers widens the compiler scheduling window without
   # changing activation-checkpoint boundaries.
   backward_layers_per_executable: int = 1
+  # ``fsdp_pipeline`` only, opt-in (default None: off): when set to a fraction
+  # in (0, 1), hoist the launches of gradient reductions deferred to a later
+  # backward executable than their layer to the start of that executable
+  # (after any gathers its own layers read) and join their waits with a pivot
+  # compute node via an optimization barrier. The pivot sits at this fraction
+  # of the eligible compute nodes after the hoisted collectives, by FX node
+  # count (views, getitems and collectives are not counted). The barrier
+  # bounds when each reduction must finish, so it overlaps backward compute
+  # instead of forming a serial tail at executable exit; its input buffer can
+  # be freed early only when it is a donated internal split buffer
+  # (``donate_internal_buffers``). Reductions kept in their layer's executable
+  # are not pinned. Scheduling only; values are unchanged.
+  backward_pin_deferred_rs_fraction: float | None = None
+  # Positive value restricts ``backward_pin_deferred_rs_fraction`` to gradient
+  # reductions whose collective input buffer (after any dtype cast) is at most
+  # this many bytes (for example, pinning small dense FSDP reductions without
+  # pinning large expert dW reductions). A reduction whose input has no static
+  # size is treated as exceeding the cap. Applies only with
+  # ``backward_pin_deferred_rs_fraction``.
+  backward_pin_deferred_rs_max_bytes: int = 0
   # Reuse dead internal split-boundary buffers through XLA input donation.
   # Without it, every executable queued ahead of the device reserves fresh
   # HBM for its outputs at enqueue time. TorchTPU includes donation in its
@@ -255,6 +290,57 @@ def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
     )
 
 
+def validate_graph_split_pin_options(graph_split: GraphSplitterConfig) -> None:
+  """Validates the opt-in barrier pin options of ``GraphSplitterConfig``.
+
+  The value checks are shared with the split pass entry points through
+  ``graph_split_options``. A pin fraction is rejected when graph split is off,
+  where it would have no effect.
+  """
+  prefix = "compile.graph_split."
+  fwd_pin = graph_split.forward_prefetch_pin_fraction
+  bwd_pin = graph_split.backward_pin_deferred_rs_fraction
+  for name, value in (
+      ("forward_prefetch_pin_fraction", fwd_pin),
+      ("backward_pin_deferred_rs_fraction", bwd_pin),
+  ):
+    if value is not None and not graph_split.enabled:
+      raise ValueError(f"{prefix}{name} requires {prefix}enabled")
+  if fwd_pin is not None and graph_split.forward_layers_per_executable < 1:
+    raise ValueError(
+        f"{prefix}forward_prefetch_pin_fraction requires "
+        f"{prefix}forward_layers_per_executable > 0"
+    )
+  check_prefetch_pin_options(
+      fwd_pin,
+      prefetch_parameter_gathers=(
+          graph_split.forward_prefetch_parameter_gathers
+      ),
+      fraction_name=f"{prefix}forward_prefetch_pin_fraction",
+      prefetch_name=f"{prefix}forward_prefetch_parameter_gathers",
+  )
+  if bwd_pin is not None:
+    if graph_split.backward_partition_mode != "fsdp_pipeline":
+      raise ValueError(
+          f"{prefix}backward_pin_deferred_rs_fraction requires "
+          f"{prefix}backward_partition_mode='fsdp_pipeline'"
+      )
+    if (
+        graph_split.pipeline_kinds is not None
+        and "rs" not in graph_split.pipeline_kinds
+    ):
+      raise ValueError(
+          f"{prefix}backward_pin_deferred_rs_fraction requires "
+          f"'rs' in {prefix}pipeline_kinds"
+      )
+  check_deferred_rs_pin_options(
+      bwd_pin,
+      graph_split.backward_pin_deferred_rs_max_bytes,
+      fraction_name=f"{prefix}backward_pin_deferred_rs_fraction",
+      bytes_name=f"{prefix}backward_pin_deferred_rs_max_bytes",
+  )
+
+
 def _validate_graph_split(config: "TpuGraphTrainer.Config") -> None:
   graph_split = config.compile.graph_split
   # Knobs that would leave the split unchanged are rejected, so a sweep cannot
@@ -267,6 +353,7 @@ def _validate_graph_split(config: "TpuGraphTrainer.Config") -> None:
         "compile.graph_split.expert_all_gathers_under_gdn requires "
         "compile.graph_split.expert_all_gathers_under_splash"
     )
+  validate_graph_split_pin_options(graph_split)
   kinds = graph_split.pipeline_kinds
   if kinds is None:
     return
@@ -591,4 +678,5 @@ __all__ = [
     "TpuGraphTrainerOptimizerCompileMode",
     "apply_tpu_graph_trainer_model_transforms",
     "maybe_use_maxtext_flops",
+    "validate_graph_split_pin_options",
 ]

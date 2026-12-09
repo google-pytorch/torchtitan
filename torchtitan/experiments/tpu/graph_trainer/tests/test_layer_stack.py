@@ -140,8 +140,10 @@ def _hybrid_config():
     config.layers = [copy.deepcopy(layer) for layer in config.layers]
     for i in (2, 5):
         ff = config.layers[i].feed_forward
-        hidden = ff.w1.out_features // 2
-        ff.w1.out_features = ff.w3.out_features = ff.w2.in_features = hidden
+        hidden = ff.w2.in_features // 2
+        # w13 holds the gate and up projections: 2 * hidden rows.
+        ff.w13.out_features = 2 * hidden
+        ff.w2.in_features = hidden
     return config
 
 

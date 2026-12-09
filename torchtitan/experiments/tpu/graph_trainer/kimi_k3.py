@@ -21,6 +21,7 @@ from torchtitan.distributed.activation_checkpoint import (
 )
 from torchtitan.experiments.graph_trainer.common_utils import (
     annotate_module_fqns,
+    annotate_moe_ep_regions,
     apply_simple_fsdp,
     get_simple_fsdp_mesh,
 )
@@ -54,6 +55,33 @@ class GraphTrainerKimiK3Model(KimiK3Model):
   def init_states(self, *, buffer_device: torch.device | None = None) -> None:
     with disable_active_parametrization():
       super().init_states(buffer_device=buffer_device)
+
+
+def _shard_routed_experts(
+    model: GraphTrainerKimiK3Model,
+    parallel_dims: ParallelDims,
+    mp_policy: MixedPrecisionPolicy,
+) -> None:
+  """SimpleFSDP for the EP-sharded experts on the expert-FSDP mesh (upstream's
+  ``apply_simple_fsdp`` does this only inside ``TransformerBlock``)."""
+  edp_mesh = parallel_dims.get_optional_mesh(["efsdp"])
+  assert edp_mesh is not None
+  for block in model.layers.values():
+    if block.moe is None:
+      continue
+    routed = block.moe.routed_experts
+    # Expert dim only if it splits evenly over eFSDP (56 local experts over 16
+    # or 64 do not); else dim 1 of the kernel-native weights.
+    num_local_experts = routed.inner_experts.num_experts // parallel_dims.ep
+    shard_dim = 1 if num_local_experts % edp_mesh.size() else 0
+    routed.inner_experts = data_parallel(
+        routed.inner_experts,
+        edp_mesh,
+        "fully_shard",
+        mp_policy=mp_policy,
+        shard_dim=shard_dim,
+        non_dp_mesh=parallel_dims.get_optional_mesh("ep"),
+    )
 
 
 # SimpleFSDP placement per (owner module type, parameter path), e.g.
@@ -151,7 +179,7 @@ def parallelize_kimi_k3(
     dump_folder: str,
     fsdp_placements: FsdpPlacements,
 ) -> nn.Module:
-  """Applies SimpleFSDP and GraphTrainer compile to text-only K3."""
+  """Applies EP, SimpleFSDP and GraphTrainer compile to text-only K3."""
   # GraphTrainer recomputes per `compile.memory_policy`.
   del ac_config
   # The TPU registry has no pipelining_fn; CP is not wired for KDA / MLA.
@@ -159,11 +187,11 @@ def parallelize_kimi_k3(
     raise NotImplementedError("TPU GraphTrainer K3 does not support CP or PP.")
   if parallel_dims.tp_enabled:
     raise ValueError("TP is not supported for TPU K3 yet.")
-  if parallel_dims.ep_enabled:
-    raise NotImplementedError("TPU GraphTrainer K3 does not support EP yet.")
-  # `configure_kimi_k3_simple_fsdp_shard_dims` uses the FSDP mesh only.
+  # `_shard_routed_experts` and `configure_kimi_k3_simple_fsdp_shard_dims` use
+  # the FSDP meshes only.
   if parallel_dims.dp_replicate_enabled:
     raise NotImplementedError("TPU GraphTrainer K3 does not support HSDP.")
+  annotate_moe_ep_regions()
   annotate_module_fqns(model)
 
   model.parallelize(parallel_dims)
@@ -172,6 +200,8 @@ def parallelize_kimi_k3(
       param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
       reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
   )
+  if parallel_dims.ep_enabled:
+    _shard_routed_experts(model, parallel_dims, mp_policy)
   configure_kimi_k3_simple_fsdp_shard_dims(
       model, parallel_dims, mp_policy, fsdp_placements
   )

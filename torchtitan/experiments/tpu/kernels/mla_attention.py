@@ -66,7 +66,7 @@ def _backward(ctx, grad_o, grad_lse):
   del grad_lse
   q, kv, k_pe, cos, sin, segment_ids, o, lse = ctx.saved_tensors
   tiles = mla_splash.backward_tiles(
-      q.shape[1], o.shape[-1] // 128, k_pe.shape[-1])
+      q.shape[1], o.shape[-1] // 128, k_pe.shape[-1], q.dtype.itemsize)
   dq, dkv, dk_pe = mla_attn_op_backward(
       q, kv, k_pe, cos, sin, segment_ids, o, lse, grad_o.contiguous(),
       ctx.scale, *tiles)

@@ -279,6 +279,41 @@ class GmmV2SwigluTest(base_device_test.BaseAcceleratorDeviceTest):
           use_gmm_v2=True,
       ).build()
 
+  def test_grouped_experts_fused_w13_overflow_tail_weights(self):
+    experts = TpuGroupedExperts.Config(
+        dim=32,
+        hidden_dim=16,
+        num_experts=4,
+        use_pallas_grouped_mm=True,
+        use_kernel_native_weight_layout=True,
+        use_gmm_v2=True,
+        use_fused_w13=True,
+    ).build()
+    with torch.no_grad():
+      experts.w13_ED2F.copy_(
+          torch.arange(4 * 32 * 32, dtype=torch.float32).reshape(4, 32, 32)
+      )
+      experts.w2_EFD.copy_(
+          torch.arange(4 * 16 * 32, dtype=torch.float32).reshape(4, 16, 32)
+      )
+
+    for pre in (None, experts.unshard_weights()):
+      w1, w3, w2 = experts.overflow_tail_weights(pre)
+      self.assertEqual(w1.shape, (4, 32, 16))
+      self.assertEqual(w3.shape, (4, 32, 16))
+      self.assertEqual(w2.shape, (4, 16, 32))
+      torch.testing.assert_close(w1, experts.w13_ED2F[..., :16])
+      torch.testing.assert_close(w3, experts.w13_ED2F[..., 16:])
+      torch.testing.assert_close(w2, experts.w2_EFD)
+
+      loss = (w1 * 1.0).sum() + (w3 * 2.0).sum() + (w2 * 3.0).sum()
+      dw13, dw2 = torch.autograd.grad(
+          loss, (experts.w13_ED2F, experts.w2_EFD)
+      )
+      torch.testing.assert_close(dw13[..., :16], torch.ones_like(w1))
+      torch.testing.assert_close(dw13[..., 16:], torch.full_like(w3, 2.0))
+      torch.testing.assert_close(dw2, torch.full_like(w2, 3.0))
+
 
 if __name__ == "__main__":
   absltest.main()

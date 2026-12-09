@@ -471,9 +471,7 @@ class TpuGroupedExperts(GroupedExperts):
 
     def overflow_tail_weights(
         self,
-        pre_unsharded_weights: (
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
-        ) = None,
+        pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``(w1 [E, D, F], w3 [E, D, F], w2 [E, F, D])`` for the overflow tail.
 
@@ -497,11 +495,16 @@ class TpuGroupedExperts(GroupedExperts):
                 w3_EFD.transpose(-2, -1),
                 w2_EDF.transpose(-2, -1),
             )
-        w1_EKN, w2_EKN, w3_EKN = (
+        weights = (
             pre_unsharded_weights
             if pre_unsharded_weights is not None
             else self.unshard_weights()
         )
+        if self.use_fused_w13:
+            w13_EKN, w2_EKN = weights
+            w1_EKN, w3_EKN = w13_EKN.chunk(2, dim=-1)
+        else:
+            w1_EKN, w2_EKN, w3_EKN = weights
         if self._use_transposed_w2_rhs:
             w2_EKN = w2_EKN.transpose(-2, -1)
         return w1_EKN, w3_EKN, w2_EKN

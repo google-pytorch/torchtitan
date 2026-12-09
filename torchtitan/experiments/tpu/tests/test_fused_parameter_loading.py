@@ -110,8 +110,10 @@ def _load_weight_transfer_utils():
   Importing it as a module of the ``rl_nc_ray`` package would run the package's
   ``__init__``, which needs Ray and replaces Monarch in ``sys.modules``.
   """
+  # Not `resolve()`: where the test file is a symlink (a runfiles tree), the
+  # target has no `rl_nc_ray` beside it.
   path = (
-      pathlib.Path(__file__).resolve().parents[1]
+      pathlib.Path(__file__).absolute().parents[1]
       / "rl_nc_ray"
       / "weight_transfer_utils.py"
   )

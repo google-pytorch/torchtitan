@@ -828,32 +828,41 @@ def _pin_pivot(
   Candidates are the eligible compute nodes after ``min_pos`` in FX order, and
   the pivot is ``candidates[int(frac * len(candidates))]`` (clamped to the last
   one): a fraction by FX node count, not by compute time. Zero-cost getitem
-  and view nodes are not candidates, so they do not skew the fraction. Neither
-  are nodes whose users mutate them in place: the barrier rewires the pivot's
-  users to a separate barrier output, so a write through it (or through an
-  aliasing view) would no longer reach the original storage.
+  and view nodes are not candidates, so they do not skew the fraction. Nodes
+  inside an SPMD-safe region are also skipped so barriers and pinned waits are
+  never inserted inside one. Neither are nodes whose users mutate them in
+  place: the barrier rewires the pivot's users to a separate barrier output, so
+  a write through it (or through an aliasing view) would no longer reach the
+  original storage.
   """
-  candidates = [
-      n
-      for n in graph.nodes
-      if order[n] > min_pos
-      and n.op == "call_function"
-      and n not in excluded
-      and isinstance(n.meta.get("val"), torch.Tensor)
-      and n.meta["val"].device.type == device_type
-      and n.users
-      and all(u.op != "output" for u in n.users)
-      and not is_getitem(n)
-      and not _is_view(n)
-      and not is_collective(n)
-      and not is_wait_tensor(n)
-      and not is_ao_transfer(n)
-      and not is_mutation_node(n)
-      and not any(is_mutation_node(u) for u in n.users)
-      and n.target is not _optimization_barrier
-      and not _is_spmd_region_marker(n, "enter_spmd_safe_region")
-      and not _is_spmd_region_marker(n, "exit_spmd_safe_region")
-  ]
+  candidates = []
+  spmd_safe_depth = 0
+  for n in graph.nodes:
+    if _is_spmd_region_marker(n, "enter_spmd_safe_region"):
+      spmd_safe_depth += 1
+      continue
+    if _is_spmd_region_marker(n, "exit_spmd_safe_region"):
+      spmd_safe_depth = max(0, spmd_safe_depth - 1)
+      continue
+    if (
+        spmd_safe_depth == 0
+        and order[n] > min_pos
+        and n.op == "call_function"
+        and n not in excluded
+        and isinstance(n.meta.get("val"), torch.Tensor)
+        and n.meta["val"].device.type == device_type
+        and n.users
+        and all(u.op != "output" for u in n.users)
+        and not is_getitem(n)
+        and not _is_view(n)
+        and not is_collective(n)
+        and not is_wait_tensor(n)
+        and not is_ao_transfer(n)
+        and not is_mutation_node(n)
+        and not any(is_mutation_node(u) for u in n.users)
+        and n.target is not _optimization_barrier
+    ):
+      candidates.append(n)
   if not candidates:
     return None
   return candidates[min(int(frac * len(candidates)), len(candidates) - 1)]
@@ -1598,6 +1607,9 @@ def split_backward_graph_by_layer(
         node.meta.pop(_LOCAL_GATHER_META, None)
   if pin_deferred_rs_fraction is not None:
     _hoist_and_pin_backward_rs(chunked.module, pin_deferred_rs_fraction)
+    # Re-order child inputs/outputs after hoisting deferred RS launches so
+    # their newly early-read gradient inputs are ordered first for donation.
+    _order_child_boundaries(chunked.module)
   logger.info(
       "Split TPU backward into %d executables with at most %d layers each "
       "(pipeline_collectives=%s): compute=%s collectives=%s",

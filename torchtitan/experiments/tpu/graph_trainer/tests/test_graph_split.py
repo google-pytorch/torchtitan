@@ -1768,6 +1768,82 @@ class GraphSplitTest(absltest.TestCase):
     self.assertNotIn(graph_split_lib._LOCAL_GATHER_META, ag0.meta)
     self.assertNotIn(graph_split_lib._LOCAL_GATHER_META, ag0_wait.meta)
 
+  def test_pin_pivot_skips_nodes_inside_spmd_safe_region(self):
+    """_pin_pivot ignores compute nodes between enter/exit SPMD safe markers."""
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.empty(4, 4)
+
+    class _FakeOp:
+
+      def __init__(self, name: str):
+        self.overloadpacket = name
+        self.__name__ = name.replace(".", "_")
+
+      def __call__(self, x):
+        return x
+
+    enter_op = _FakeOp("torch_tpu.enter_spmd_safe_region")
+    exit_op = _FakeOp("torch_tpu.exit_spmd_safe_region")
+    c_before = graph.call_function(torch.ops.aten.mul.Tensor, args=(x, x))
+    c_before.meta["val"] = torch.empty(4, 4)
+    enter = graph.call_function(enter_op, args=(c_before,))
+    enter.meta["val"] = torch.empty(4, 4)
+    c_inside_1 = graph.call_function(torch.ops.aten.add.Tensor, args=(enter, x))
+    c_inside_1.meta["val"] = torch.empty(4, 4)
+    c_inside_2 = graph.call_function(
+        torch.ops.aten.mul.Tensor, args=(c_inside_1, x)
+    )
+    c_inside_2.meta["val"] = torch.empty(4, 4)
+    exit_node = graph.call_function(exit_op, args=(c_inside_2,))
+    exit_node.meta["val"] = torch.empty(4, 4)
+    c_after = graph.call_function(
+        torch.ops.aten.add.Tensor, args=(exit_node, x)
+    )
+    c_after.meta["val"] = torch.empty(4, 4)
+    out = graph.call_function(torch.ops.aten.sum.default, args=(c_after,))
+    out.meta["val"] = torch.empty(())
+    graph.output(out)
+    order = {n: i for i, n in enumerate(graph.nodes)}
+    # Only c_before and c_after are eligible (c_inside_1/2 are inside the
+    # SPMD-safe region); frac=0.5 picks c_after rather than c_inside_1/2.
+    pivot_lo = graph_split_lib._pin_pivot(
+        graph, set(), 0.0, device_type="cpu", order=order
+    )
+    pivot_mid = graph_split_lib._pin_pivot(
+        graph, set(), 0.5, device_type="cpu", order=order
+    )
+    self.assertIs(pivot_lo, c_before)
+    self.assertIs(pivot_mid, c_after)
+
+  def test_backward_pin_reorders_child_inputs_for_hoisted_rs(self):
+    """Re-running _order_child_boundaries places hoisted RS inputs early."""
+    traced = self._trace_simple_fsdp(n_layers=4, model_cls=_ToyTransformer)
+    chunked = split_backward_graph_by_layer(
+        traced.backward_graph,
+        n_layers=4,
+        layers_per_executable=1,
+        pipeline_collectives=True,
+        pipeline_kinds=("rs",),
+        pin_deferred_rs_fraction=0.5,
+    )
+    checked = 0
+    for call in chunked.module.graph.nodes:
+      if call.op != "call_module":
+        continue
+      child = chunked.module.get_submodule(call.target)
+      nodes = list(child.graph.nodes)
+      if not any(n.target is _optimization_barrier for n in nodes):
+        continue
+      pos = {n: i for i, n in enumerate(nodes)}
+      inputs = [n for n in nodes if n.op == "placeholder"]
+      last_reads = [
+          max((pos[u] for u in inp.users), default=-1) for inp in inputs
+      ]
+      self.assertEqual(last_reads, sorted(last_reads))
+      checked += 1
+    self.assertGreater(checked, 0)
+
   def test_backward_hoist_issues_reductions_after_in_layer_gathers(self):
     """Deferred RS launches go after in-layer gathers, before prefetches."""
     graph = torch.fx.Graph()

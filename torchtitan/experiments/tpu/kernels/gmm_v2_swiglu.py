@@ -103,25 +103,31 @@ def _resolve_tiles(
     tokamax_gmm_v2.TileSizes | None,
     tokamax_gmm_v2.TileSizes | None,
 ]:
-  """Select tuned TPU7x tiles for Qwen3.8 shapes, else let Tokamax auto-tile."""
+  """Select tuned TPU7x tiles for Qwen3.8 / Qwen3.5-397B shapes, else auto-tile.
+
+  Qwen3.8 has F=2048; Qwen3.5-397B-A17B has F=1024, where Tokamax's
+  auto-tiling picks a w2 dgrad tile (1024, 4096, 1024) that exceeds TPU7x's
+  64 MiB of VMEM. At F=1024 the same formulas apply, with a (2048, 1024) w13
+  forward tile in place of (4096, 512).
+  """
   if (
       _is_tpu7x_or_newer()
       and size_m >= 768
       and d_model >= 4096
-      and f_dim >= 2048
-      and f_dim % 2048 == 0
+      and ((f_dim >= 2048 and f_dim % 2048 == 0) or f_dim == 1024)
       and d_model % 4096 == 0
   ):
+    w13_tk, w13_tn = (2048, 1024) if f_dim < 2048 else (4096, 512)
     w13_fwd = _make_tile_sizes(
         tile_m=768,
-        tile_k=4096,
-        tile_n=512,
+        tile_k=w13_tk,
+        tile_n=w13_tn,
         bucket_base=256,
         rhs_buffer_count=2,
     )
     w13_remat = _make_tile_sizes(
         tile_m=768,
-        tile_k=4096,
+        tile_k=w13_tk,
         tile_n=min(1024, 2 * f_dim),
         bucket_base=256,
         rhs_buffer_count=2,

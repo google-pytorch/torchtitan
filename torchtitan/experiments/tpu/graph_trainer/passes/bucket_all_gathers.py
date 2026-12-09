@@ -41,7 +41,6 @@ from torchtitan.tools.logging import logger
 
 _ALL_GATHER = torch.ops._c10d_functional.all_gather_into_tensor.default
 _WAIT_TENSOR = torch.ops._c10d_functional.wait_tensor.default
-_REDUCE_SCATTER = torch.ops._c10d_functional.reduce_scatter_tensor.default
 _SCAN = torch.ops.higher_order.scan
 _ROW = 1024
 
@@ -165,7 +164,7 @@ def _bucket(graph: fx.Graph, items: list[tuple[fx.Node, fx.Node]]) -> str:
         widths = [f.meta["val"].shape[0] * _ROW for f in flats]
         k = sum(widths)
         # Whole TPU tiles ([8, 1024] f32 / [16, 1024] bf16) per shard.
-        tile_rows = 8 * max(1, 4 // vals[0].element_size())
+        tile_rows = _tile_rows(vals[0].element_size())
         padded = -(-k // (tile_rows * _ROW)) * tile_rows * _ROW
         if padded != k:
             flats.append(
@@ -227,6 +226,11 @@ def _bucket(graph: fx.Graph, items: list[tuple[fx.Node, fx.Node]]) -> str:
     return f"{len(items)} into {list(gathered_shape)}, {len(early)} readers moved"
 
 
+def _tile_rows(element_size: int) -> int:
+    """Rows of 1024 in one TPU tile: [8, 1024] f32, [16, 1024] bf16."""
+    return 8 * max(1, 4 // element_size)
+
+
 def _packed_output_bytes(x: fx.Node, group_size: int) -> int:
     """Gathered bytes ``x`` takes in a bucket: shard padded to whole rows."""
     val = x.meta["val"]
@@ -241,7 +245,8 @@ def bucket_all_gathers(
     ``max_output_bytes``, one bucket per (layer, group, dtype).
 
     With ``max_bucket_bytes`` > 0, a key's all-gathers are split, in graph
-    order, into consecutive buckets of at most that many gathered bytes.
+    order, into consecutive buckets of at most that many gathered bytes,
+    including the final tile pad.
     """
     keys = defaultdict(list)
     for ag in graph.find_nodes(op="call_function", target=_ALL_GATHER):
@@ -253,6 +258,8 @@ def bucket_all_gathers(
         if not _is_weight_shard(x):
             continue
         out_val = ag.meta["val"]
+        if out_val.numel() == 0:
+            continue
         if out_val.numel() * out_val.element_size() > max_output_bytes:
             continue
         layer = max(_get_layer_id(ag), _get_layer_id(x))
@@ -264,7 +271,10 @@ def bucket_all_gathers(
         chunk, size = [], 0
         for ag, wait in items:
             n = _packed_output_bytes(ag.args[0], key[1])
-            if chunk and max_bucket_bytes and size + n > max_bucket_bytes:
+            element_size = ag.args[0].meta["val"].element_size()
+            tile = key[1] * _tile_rows(element_size) * _ROW * element_size
+            padded = -(-(size + n) // tile) * tile
+            if chunk and max_bucket_bytes and padded > max_bucket_bytes:
                 buckets[(*key, len(buckets))] = chunk
                 chunk, size = [], 0
             chunk.append((ag, wait))

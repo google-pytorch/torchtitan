@@ -45,6 +45,9 @@ FEED_FORWARD_W2 = "feed_forward.w2"
 # them: redoing the all-reduce in backward is an exposed round trip per layer.
 # Set on `_all_reduce_expert_counts` in `models/common/moe.py`; keep in sync.
 MOE_EXPERT_COUNTS = "moe.expert_counts"
+# Each non-last layer's output in a scan body that runs several layers (a
+# hybrid model's period). `LayerStack` marks it; scan only.
+LAYER_OUTPUT = "layer_output"
 
 
 def annotate_region(name: str) -> AbstractContextManager[None]:

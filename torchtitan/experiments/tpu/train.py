@@ -20,6 +20,7 @@ from torchtitan.experiments.tpu import goodput
 from torchtitan.experiments.tpu.components.grad_norm import CompiledGradNorm
 import torchtitan.experiments.tpu.profiling.profiler_workaround as profiler_workaround
 import torchtitan.experiments.tpu.deepseek_v3   # trigger model registration
+from torchtitan.experiments.tpu.distributed.spmd_utils import check_spmd_safe_shards
 import torchtitan.experiments.tpu.flux  # trigger model registration
 import torchtitan.experiments.tpu.examples.gemma4  # trigger model registration
 from torchtitan.experiments.tpu.graph_trainer.scan_guards import check_scan_was_applied
@@ -379,6 +380,11 @@ def start_trainer(
                 else False
             ),
         )
+        # Fused collectives need the same shapes on every rank; an unevenly
+        # sharded parameter breaks that and deadlocks the device instead of
+        # raising. The regular trainer fuses only inside `spmd_safe` modules;
+        # GraphTrainer compiles the whole traced step with its collectives.
+        check_spmd_safe_shards(part, whole_model=is_graph_trainer)
       train_config.maybe_log()
 
       if train_config.checkpoint.create_seed_checkpoint:

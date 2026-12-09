@@ -801,14 +801,24 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
         self.assertLessEqual(_relative_l2_error(out, out_ref), 1e-2)
         self.assertLessEqual(_relative_l2_error(dx, dx_ref), 1e-2)
 
-  # BF16 D = 2048 (16 rows of 128, one whole packed row tile) is a shape the
-  # automatic `roe_3d_tokens` sends to 3D; D = 256 resolves to 2D. At block 128
-  # the 4-buffer reduce ring holds 4 * 128 * 4 KiB = 2 MiB of VMEM at D = 2048,
-  # well under every generation's limit, and the gather clamps its own block.
-  @parameterized.parameters((256, False), (2048, True))
-  def test_3d_token_layout_matches_2d_bit_exactly(self, d_dim, auto_3d):
+  # BF16 D = 2048 (16 rows of 128) and FP32 D = 1024 (8 rows of 128) are each
+  # one whole packed row tile, so automatic `roe_3d_tokens` sends them to 3D;
+  # BF16 D = 256 resolves to 2D. At block 128 the 4-buffer reduce ring holds
+  # 4 * 128 * 4 KiB = 2 MiB of VMEM for both 3D shapes, well under every
+  # generation's limit, and the gather clamps its own block.
+  @parameterized.parameters(
+      (256, torch.bfloat16, False),
+      (2048, torch.bfloat16, True),
+      (1024, torch.float32, True),
+  )
+  def test_3d_token_layout_matches_2d_bit_exactly(self, d_dim, dtype, auto_3d):
     """`[G, D // 128, 128]` token inputs/outputs give the 2D results exactly."""
-    self.assertEqual(ragged_gather_tc.roe_3d_tokens_unpadded(d_dim, 2), auto_3d)
+    self.assertEqual(
+        ragged_gather_tc.roe_3d_tokens_unpadded(
+            d_dim, torch.empty((), dtype=dtype).element_size()
+        ),
+        auto_3d,
+    )
     self._require_tpu()
     dev = self.accelerator_device
     torch.manual_seed(7)
@@ -844,13 +854,11 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
         gather_block_size=gather_block_size,
         reduce_block_size=reduce_block_size,
     )
-    x = torch.randn(num_out_tokens, d_dim, device=dev, dtype=torch.bfloat16)
+    x = torch.randn(num_out_tokens, d_dim, device=dev, dtype=dtype)
     scores = 0.1 + torch.rand(
         num_out_tokens * top_k, device=dev, dtype=torch.float32
     )
-    grad_out = torch.randn(
-        num_out_tokens, d_dim, device=dev, dtype=torch.bfloat16
-    )
+    grad_out = torch.randn(num_out_tokens, d_dim, device=dev, dtype=dtype)
 
     def run(three_d: bool, weighted: bool):
       x_in = x.clone()

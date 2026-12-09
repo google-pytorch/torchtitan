@@ -785,12 +785,15 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # again in backward); with the 3D view only the rank-local `[T, D]`
     # tokens are relayouted. Pure layout change: values are identical.
     # - None (the default): automatic. Each dispatch picks the 3D view iff
-    #   `(D // 128)` is a multiple of the dtype's packed sublane tile (16 for
-    #   BF16, 8 for FP32; `ragged_gather_tc.roe_3d_tokens_unpadded`), so the
-    #   3D view tiles without padding and the collectives move no extra
-    #   bytes. E.g. BF16 D = 4096 (Qwen3.5-397B-A17B, where the 2D path's
-    #   extra `[EP * T, D]` relayout temporaries pushed an EP = 8 step out of
-    #   HBM and cost time) runs 3D; BF16 D = 3072 runs 2D.
+    #   `(D // 128) % packed_row_tile == 0` (16 for BF16, 8 for FP32;
+    #   `ragged_gather_tc.roe_3d_tokens_unpadded`), so the 3D view tiles
+    #   without padding and collectives move no extra ICI bytes. E.g. BF16
+    #   D = 4096 (Qwen3.5-397B-A17B, where the 2D path's extra `[EP * T, D]`
+    #   relayout temporaries pushed an EP = 8 step out of HBM and cost time)
+    #   runs 3D; BF16 D = 3072 runs 2D. This is a tile-padding rule, not a
+    #   general performance rule: models where 3D pads (e.g. BF16 D = 7168)
+    #   may still prefer forcing `roe_3d_tokens=True` if the relayout savings
+    #   outweigh the padding.
     # - True / False: always the 3D / 2D view.
     roe_3d_tokens: bool | None = None
     # EP = 1 only: carry local dispatch's inverse route permutation to combine

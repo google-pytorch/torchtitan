@@ -66,8 +66,11 @@ class TPUConfig:
   # on the TensorCore kernels' 3D `[T, D // 128, 128]` token view, so XLA
   # relayouts only rank-local tokens instead of the all-gathered buffer;
   # False forces the 2D `[T, D]` view. None keeps the dispatcher's setting,
-  # by default automatic: the 3D view iff `D // 128` is a multiple of the
-  # dtype's packed sublane tile (16 for BF16, 8 for FP32), so it never pads.
+  # by default automatic: a tile-padding rule that picks 3D iff
+  # `(D // 128) % packed_row_tile == 0` (16 for BF16, 8 for FP32) to avoid
+  # padded ICI bytes. It is not a general performance rule: models where 3D
+  # pads (e.g. BF16 D = 7168) may still prefer forcing True if the relayout
+  # savings outweigh the padding.
   ep_roe_3d_tokens: bool | None = None
   # Override the Ring-of-Experts gather-reduce token block size.
   ep_roe_reduce_block_size: int | None = None

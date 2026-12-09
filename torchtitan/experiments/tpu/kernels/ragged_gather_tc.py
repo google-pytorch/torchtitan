@@ -149,13 +149,17 @@ def roe_3d_tokens_unpadded(hidden_dim: int, itemsize: int) -> bool:
   ``D // 128`` is not a multiple of that tile the second-minor dim is padded,
   so EP collectives on the 3D view would move up to ``tile / (D // 128)``
   times the bytes of the compact 2D ``[T, D]`` view. The Ring-of-Experts
-  dispatcher's automatic ``roe_3d_tokens`` picks the 3D view only when this
-  holds.
+  dispatcher's automatic ``roe_3d_tokens`` (``None``) picks the 3D view only
+  when this holds.
 
-  This is a conservative heuristic based on the kernels' packed row tile, not
-  a guarantee of the HBM layout XLA picks for the 3D view: if XLA uses a
-  smaller row tile, some shapes rejected here would also be unpadded, and
-  they just keep the (correct) 2D view.
+  This is a tile-padding rule, not a general performance rule: it avoids
+  padded ICI bytes when ``(D // 128) % packed_row_tile != 0``. Models where
+  3D pads (e.g. BF16 ``D = 7168``) may still prefer forcing
+  ``roe_3d_tokens=True`` if the relayout savings outweigh the padding. It is
+  also a conservative heuristic based on the kernels' packed row tile rather
+  than a guarantee of the HBM layout XLA picks for the 3D view: if XLA uses a
+  smaller row tile, some shapes rejected here would also be unpadded and just
+  keep the (correct) 2D view.
   """
   if hidden_dim <= 0 or hidden_dim % 128:
     return False
@@ -2019,6 +2023,7 @@ def roe_gather_row_scales(
 
 __all__ = [
     "SCALE_DSCORE_BLOCK_ROWS",
+    "roe_3d_tokens_unpadded",
     "roe_compute_routing",
     "roe_gather_out_2d",
     "roe_gather_row_scales",

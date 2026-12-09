@@ -1,6 +1,7 @@
 """Interpret-mode parity tests for the MLA Splash kernels (``mla_splash.py``)."""
 
 import math
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -150,14 +151,16 @@ class MlaSplashTest(parameterized.TestCase):
         [int(last[(b, i)] == t) for t, (b, i, _, _) in enumerate(expected)])
 
   def test_tile_policy(self):
-    # 64 MiB VMEM (no TPU attached): fused 4 x 1024/512 up to S 4K, fused
-    # 2 x 1024/1024 at 8K, split beyond.
-    self.assertEqual(mla_splash.backward_tiles(4096, 128, 64),
-                     (1024, 512, 4, False))
-    self.assertEqual(mla_splash.backward_tiles(8192, 128, 64),
-                     (1024, 1024, 2, False))
-    self.assertEqual(mla_splash.backward_tiles(16384, 128, 64),
-                     (1024, 1024, 4, True))
+    # 64 MiB VMEM (TPU7x per core), whatever this host has: fused
+    # 4 x 1024/512 up to S 4K, fused 2 x 1024/1024 at 8K, split beyond.
+    with mock.patch.object(
+        mla_splash, "_vmem_capacity_bytes", return_value=64 << 20):
+      self.assertEqual(mla_splash.backward_tiles(4096, 128, 64),
+                       (1024, 512, 4, False))
+      self.assertEqual(mla_splash.backward_tiles(8192, 128, 64),
+                       (1024, 1024, 2, False))
+      self.assertEqual(mla_splash.backward_tiles(16384, 128, 64),
+                       (1024, 1024, 4, True))
     # S not a multiple of 1024; H not a multiple of 4; Dr = 128 allows 1 head.
     self.assertEqual(mla_splash.forward_tiles(1536, 128, 64), (512, 512, 4))
     self.assertEqual(mla_splash.forward_tiles(4096, 6, 64), (1024, 1024, 2))

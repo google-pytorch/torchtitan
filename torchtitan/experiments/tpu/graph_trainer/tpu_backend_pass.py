@@ -12,7 +12,6 @@ from collections import Counter
 import functools
 import logging
 import operator
-import os
 import time
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -764,15 +763,22 @@ def construct_tpu_transform_passes(
                 ),
             )
         )
-    if (
-        config.compile.use_scan_layers
-        and os.environ.get("TT_EXPERT_AG_UNDER_GDN", "0") == "1"
-    ):
+    if config.compile.scan_expert_all_gathers_under_attn:
         from torchtitan.experiments.tpu.graph_trainer.passes.expert_all_gathers_under_splash import (
             apply_scan_expert_all_gathers_under_attn,
         )
 
-        passes.append(apply_scan_expert_all_gathers_under_attn)
+        passes.append(
+            functools.partial(
+                apply_scan_expert_all_gathers_under_attn,
+                include_bwd=(
+                    config.compile.scan_expert_all_gathers_under_attn_bwd
+                ),
+                min_bytes=(
+                    config.compile.scan_expert_all_gathers_under_attn_min_bytes
+                ),
+            )
+        )
     return passes
 
 

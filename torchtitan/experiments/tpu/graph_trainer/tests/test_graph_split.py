@@ -91,6 +91,20 @@ if not hasattr(torch.ops.tpu, "_all_gather_dim"):
         f"tpu::{_impl.__name__}", mutates_args=()
     )(_impl).register_fake(_impl)
 
+if not hasattr(torch.ops.test_graph_split, "splash_attn_bwd"):
+
+  @torch.library.custom_op("test_graph_split::splash_attn_bwd", mutates_args=())
+  def _test_splash_attn_bwd(
+      dq: torch.Tensor, dk: torch.Tensor
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    return dq.clone(), dk.clone()
+
+  @_test_splash_attn_bwd.register_fake
+  def _test_splash_attn_bwd_fake(
+      dq: torch.Tensor, dk: torch.Tensor
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(dq), torch.empty_like(dk)
+
 
 def _tpu_dim_replicate_compute(self, x):
   return tpu_simple_fsdp.replicate_sharded_tensor(
@@ -1111,6 +1125,101 @@ class GraphSplitTest(absltest.TestCase):
     gm, nodes = self._attention_moe_graph(ep_token_gather=False)
     under_splash_lib.apply_expert_all_gathers_under_splash(gm)
     self._assert_weight_joined_with_splash(gm, nodes)
+
+  @staticmethod
+  def _wrap_in_scan(sub_gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
+    outer_graph = torch.fx.Graph()
+    body_attr = outer_graph.get_attr("scan_body")
+    init_ph = outer_graph.placeholder("init")
+    xs_ph = outer_graph.placeholder("xs")
+    scan_node = outer_graph.call_function(
+        torch.ops.higher_order.scan, args=(body_attr, [init_ph], [xs_ph], [])
+    )
+    outer_graph.output(scan_node)
+    root = nn.Module()
+    root.scan_body = sub_gm
+    return torch.fx.GraphModule(root, outer_graph)
+
+  def test_scan_expert_all_gathers_under_attn_fqn_and_excludes_dim0(self):
+    """Scan body pass matches small .moe. expert weights via FQN and skips dim=0 token gathers."""
+    sub_gm, nodes = self._attention_moe_graph(ep_token_gather=True)
+    outer_gm = self._wrap_in_scan(sub_gm)
+    # Default min_bytes (128 MiB) is far larger than the tiny test weight;
+    # FQN metadata matches the expert weight gather regardless of size.
+    under_splash_lib.apply_scan_expert_all_gathers_under_attn(outer_gm)
+    self._assert_weight_joined_with_splash(sub_gm, nodes)
+    self.assertEqual(nodes["token_gather"].args[0], nodes["h"])
+    self.assertEqual(list(nodes["token_gather"].users), [nodes["moe"]])
+
+  def test_scan_expert_all_gathers_under_attn_min_bytes_fallback(self):
+    """Without FQN metadata (functional_call), falls back to configurable min_bytes."""
+    sub_gm, nodes = self._attention_moe_graph(ep_token_gather=True)
+    for node in sub_gm.graph.nodes:
+      node.meta.pop("custom", None)
+    outer_gm = self._wrap_in_scan(sub_gm)
+    # Default 128 MiB threshold skips tiny FQN-less gathers.
+    under_splash_lib.apply_scan_expert_all_gathers_under_attn(outer_gm)
+    self.assertEmpty([
+        n for n in sub_gm.graph.nodes if n.target is _optimization_barrier
+    ])
+    # Lower min_bytes matches the dim=1 weight gather while still skipping dim=0.
+    under_splash_lib.apply_scan_expert_all_gathers_under_attn(
+        outer_gm, min_bytes=1
+    )
+    self._assert_weight_joined_with_splash(sub_gm, nodes)
+    self.assertEqual(nodes["token_gather"].args[0], nodes["h"])
+
+  def test_scan_expert_all_gathers_under_attn_bwd_anchor(self):
+    """Backward scan bodies anchor expert weight gathers only when include_bwd=True."""
+    graph = torch.fx.Graph()
+    act = torch.empty(4, 8)
+    grad_in = graph.placeholder("grad_in")
+    grad_in.meta["val"] = act
+    w_shard = graph.placeholder("w_shard")
+    w_shard.meta["val"] = torch.empty(8, 4)
+
+    bwd_op = graph.call_function(
+        torch.ops.test_graph_split.splash_attn_bwd.default,
+        args=(grad_in, grad_in),
+    )
+    bwd_op.meta["val"] = (act, act)
+    anchor = graph.call_function(operator.getitem, args=(bwd_op, 0))
+    anchor.meta["val"] = act
+    post = graph.call_function(
+        torch.ops.aten.add.Tensor, args=(anchor, grad_in)
+    )
+    post.meta["val"] = act
+    weight = graph.call_function(
+        torch.ops.tpu._all_gather_dim.default,
+        args=(w_shard, 1, 2, "fsdp_pg"),
+    )
+    weight.meta["val"] = torch.empty(8, 8)
+    weight.meta["custom"] = {"module_fqn": "layers.0.moe.inner_experts"}
+    moe_bwd = graph.call_function(
+        torch.ops.aten.mm.default, args=(post, weight)
+    )
+    moe_bwd.meta["val"] = act
+    graph.output((moe_bwd,))
+    sub_gm = torch.fx.GraphModule(nn.Module(), graph)
+    outer_gm = self._wrap_in_scan(sub_gm)
+
+    under_splash_lib.apply_scan_expert_all_gathers_under_attn(
+        outer_gm, include_bwd=False
+    )
+    self.assertEmpty([
+        n for n in sub_gm.graph.nodes if n.target is _optimization_barrier
+    ])
+
+    under_splash_lib.apply_scan_expert_all_gathers_under_attn(
+        outer_gm, include_bwd=True
+    )
+    (barrier,) = [
+        n for n in sub_gm.graph.nodes if n.target is _optimization_barrier
+    ]
+    self.assertEqual(barrier.args, (anchor, weight))
+    outputs = {n.args[1]: n for n in barrier.users}
+    self.assertEqual(post.args[0], outputs[0])
+    self.assertEqual(moe_bwd.args[1], outputs[1])
 
   def test_ep_collectives_are_not_classified_as_expert_weights_or_fsdp_ag(self):
     graph = torch.fx.Graph()

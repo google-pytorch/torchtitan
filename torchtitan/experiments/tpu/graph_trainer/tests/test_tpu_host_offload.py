@@ -29,6 +29,7 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_host_offload import (
 from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
     ATTENTION_INNER_ATTENTION,
+    LAYER_OUTPUT,
     REMAT_REGION,
 )
 
@@ -235,6 +236,90 @@ class ScanOffloadTest(parameterized.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "use-scan-layers"):
             offload_scan_activations(self._gm())
+
+    def test_min_bytes_skips_small_region_but_keeps_carry_offloaded(self):
+        fwd, (_, attn_stack), bwd = self._pair()
+        self.graph.output(bwd)
+        # Larger than both _STACK and _ATTN: attn_out stays in HBM, while
+        # SAVED_CARRY is never skipped by min_bytes.
+        attn_bytes = attn_stack.meta["val"].numel() * attn_stack.meta["val"].element_size()
+
+        gm = self._gm()
+        offload_scan_activations(
+            gm,
+            ("layer_input", ATTENTION_INNER_ATTENTION),
+            min_bytes=attn_bytes + 1,
+        )
+        self.assertEqual(
+            [n.args[0].name for n in _ao_nodes(gm, fwd, _OFFLOAD)],
+            ["saved_carry"],
+        )
+        self.assertEqual(
+            [n.args[0].args[0].name for n in _ao_nodes(gm, bwd, _RELOAD)],
+            ["stack"],
+        )
+
+    def test_skip_last_layer_output_keeps_final_layer_output_in_hbm(self):
+        # Build a multi-layer scan body saving two layer_output tensors.
+        fwd_g = torch.fx.Graph()
+        carry = fwd_g.placeholder("carry")
+        carry.meta["val"] = torch.empty(4, 4)
+        fwd_g.placeholder("x").meta["val"] = torch.empty(4, 4)
+        saved_carry = fwd_g.call_function(torch.ops.aten.clone.default, args=(carry,))
+        saved_carry.name = "saved_carry"
+        saved_carry.meta["val"] = torch.empty(_STACK[1:])
+        out0 = _mm(fwd_g, carry, _STACK[1:], name="layer_out_0", region=LAYER_OUTPUT)
+        out1 = _mm(fwd_g, carry, _STACK[1:], name="layer_out_1", region=LAYER_OUTPUT)
+        fwd_g.output((_mm(fwd_g, carry, (4, 4)), saved_carry, out0, out1))
+
+        bwd_g = torch.fx.Graph()
+        bwd_g.placeholder("grad").meta["val"] = torch.empty(4, 4)
+        i = bwd_g.placeholder("i")
+        i.meta["val"] = torch.empty(())
+        rows = []
+        for pname in ("stack", "lo0", "lo1"):
+            p = bwd_g.placeholder(pname)
+            p.meta["val"] = torch.empty(_STACK)
+            row = bwd_g.call_function(torch.ops.aten.index_select.default, args=(p, 0, i))
+            row.meta["val"] = torch.empty(_STACK[1:])
+            rows.append(row)
+        bwd_g.output((_mm(bwd_g, rows[0], (4, 4)),))
+
+        g = self.graph
+        c_init = _mm(g, self.x, (4, 4), name="carry_init")
+        xs = _mm(g, self.x, (6, 4, 4), name="xs_in")
+        fwd = g.call_function(_SCAN, args=(self._attach(fwd_g), [c_init], [xs], ()))
+        fwd.meta["autograd_backward"] = False
+        stacks = []
+        for idx, name in enumerate(("layer_stack", "lo0_stack", "lo1_stack"), start=1):
+            node = g.call_function(operator.getitem, args=(fwd, idx))
+            node.name = name
+            node.meta["val"] = torch.empty(_STACK)
+            node.meta["autograd_backward"] = False
+            stacks.append(node)
+        counter = _mm(g, self.x, (6,), name="arange")
+        grad = _mm(g, self.x, (4, 4), name="grad_init")
+        bwd = g.call_function(
+            _SCAN,
+            args=(self._attach(bwd_g), [grad], [counter], tuple(stacks)),
+        )
+        bwd.meta["autograd_backward"] = True
+        g.output(bwd)
+
+        gm = self._gm()
+        offload_scan_activations(
+            gm,
+            ("layer_input", LAYER_OUTPUT),
+            skip_last_layer_output=True,
+        )
+        self.assertEqual(
+            [n.args[0].name for n in _ao_nodes(gm, fwd, _OFFLOAD)],
+            ["saved_carry", "layer_out_0"],
+        )
+        self.assertEqual(
+            sorted(n.args[0].args[0].name for n in _ao_nodes(gm, bwd, _RELOAD)),
+            ["lo0", "stack"],
+        )
 
 
 _LAYERS, _TOKENS, _DIM = 3, 16, 8

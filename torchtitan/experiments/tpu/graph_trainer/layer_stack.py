@@ -1095,9 +1095,10 @@ def shard_expert_stacks(
   Unstacked, each layer's experts get EP from their own sharding config (the
   expert axis, dim 0, over ``ep``) and then ``apply_simple_fsdp`` shards them
   over ``efsdp`` with ``ep`` as the model-parallel axis. Stacked, those modules
-  have no parameters, so both walks find nothing. This does the same for the
-  expert holder, one axis further in (dim 0 of a stack is the layer axis), and
-  must run before ``apply_simple_fsdp``, whose own walk then skips the holder.
+  have no parameters, so both walks find nothing. This does the same for each
+  expert holder (one per scan segment that has routed experts), one axis
+  further in (dim 0 of a stack is the layer axis), and must run before
+  ``apply_simple_fsdp``, whose own walk then skips the holders.
 
   Returns:
     Whether anything was sharded (False without EP or on an unstacked model).
@@ -1106,6 +1107,30 @@ def shard_expert_stacks(
     ValueError: if EP is enabled on a stacked model but no routed-expert
       stacks were found under ``_EXPERT_STACK_PREFIX``.
   """
+  if not getattr(parallel_dims, "ep_enabled", False):
+    return False
+  if not isinstance(getattr(model, "layers", None), StackedLayers):
+    return False
+  holders = [
+      stack.expert_holder
+      for stack in model.layers.stacks
+      if stack.expert_holder is not None
+  ]
+  if not holders:
+    raise ValueError(
+        f"expert parallelism (ep={parallel_dims.ep}) is enabled on a stacked "
+        f"model, but no routed-expert stacks were found under prefix "
+        f"{_EXPERT_STACK_PREFIX!r}"
+    )
+  for holder in holders:
+    _shard_expert_holder(holder, parallel_dims=parallel_dims, training=training)
+  return True
+
+
+def _shard_expert_holder(
+    holder: nn.Module, *, parallel_dims: Any, training: Any
+) -> None:
+  """Shards one expert holder's stacks over ``ep`` (dim 1), then ``efsdp``."""
   # pylint: disable=g-import-not-at-top
   import spmd_types as spmd
   from spmd_types import SpmdType
@@ -1118,17 +1143,6 @@ def shard_expert_stacks(
   from torchtitan.models.common.moe_sharding import DP_REPLICATE, EFSDP, EP
   # pylint: enable=g-import-not-at-top
 
-  if not getattr(parallel_dims, "ep_enabled", False):
-    return False
-  if not hasattr(model, STACK_ATTR):
-    return False
-  holder = getattr(model, EXPERT_STACK_ATTR, None)
-  if holder is None or not holder._parameters:
-    raise ValueError(
-        f"expert parallelism (ep={parallel_dims.ep}) is enabled on a stacked "
-        f"model, but no routed-expert stacks were found under prefix "
-        f"{_EXPERT_STACK_PREFIX!r} on {EXPERT_STACK_ATTR!r}"
-    )
   # `expert_param_placement_sparse` with the expert axis moved to dim 1.
   layout = SpmdType({DP_REPLICATE: spmd.R, EFSDP: spmd.R, EP: spmd.S(1)})
   num_experts = None
@@ -1165,7 +1179,6 @@ def shard_expert_stacks(
       edp_mesh["efsdp"].size(),
       shard_dim,
   )
-  return True
 
 
 def _segments(

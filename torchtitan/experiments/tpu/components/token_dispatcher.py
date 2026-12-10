@@ -1460,6 +1460,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       x_TD: torch.Tensor,
       topk_scores_TK: torch.Tensor,
       topk_expert_ids_TK: torch.Tensor,
+      *,
+      pre_gathered_ids_GK: torch.Tensor | None = None,
+      pre_gathered_scores_GK: torch.Tensor | None = None,
   ) -> tuple[
       torch.Tensor,
       torch.Tensor,
@@ -1538,9 +1541,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
 
       with torch.no_grad():
         rank_idx_i32 = self._get_ep_local_rank_tensor(x_TD).to(torch.int32)
-        ids_i32_TK = topk_expert_ids_TK.to(torch.int32).contiguous()
-        with annotate_region(MOE_ROUTING):
-          ids_all_GK = _ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
+        if pre_gathered_ids_GK is not None:
+          ids_all_GK = pre_gathered_ids_GK
+        else:
+          ids_i32_TK = topk_expert_ids_TK.to(torch.int32).contiguous()
+          with annotate_region(MOE_ROUTING):
+            ids_all_GK = _ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
         # `ep_overflow_mode="chunked"`: the same expert sort also yields the
         # full sorted slot order and the unclamped local counts, so the
         # overflow tail can run the routes past `cap` and none is dropped.
@@ -1620,7 +1626,10 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             else x_TD
         )
         x_all_GD = _EpAllGather.apply(x_ep, self.ep_mesh, pg)
-        scores_all_GK = _EpAllGather.apply(topk_scores_TK, self.ep_mesh, pg)
+        if pre_gathered_scores_GK is not None:
+          scores_all_GK = pre_gathered_scores_GK
+        else:
+          scores_all_GK = _EpAllGather.apply(topk_scores_TK, self.ep_mesh, pg)
 
       routed_input_RD = roe_sort_gather(
           x_all_GD,
@@ -1738,6 +1747,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       topk_scores_TK: torch.Tensor,
       topk_expert_ids_TK: torch.Tensor,
       num_local_tokens_per_expert_E: torch.Tensor,
+      *,
+      pre_gathered_ids_GK: torch.Tensor | None = None,
+      pre_gathered_scores_GK: torch.Tensor | None = None,
   ) -> tuple[
       torch.Tensor,
       torch.Tensor,
@@ -1781,8 +1793,16 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     resolved_transport = self._resolve_ep_transport(ep_size, x_TD)
 
     if resolved_transport == "ring_of_experts":
+      roe_kwargs = {}
+      if pre_gathered_ids_GK is not None:
+        roe_kwargs["pre_gathered_ids_GK"] = pre_gathered_ids_GK
+      if pre_gathered_scores_GK is not None:
+        roe_kwargs["pre_gathered_scores_GK"] = pre_gathered_scores_GK
       return self._dispatch_ring_of_experts(
-          x_TD, topk_scores_TK, topk_expert_ids_TK
+          x_TD,
+          topk_scores_TK,
+          topk_expert_ids_TK,
+          **roe_kwargs,
       )
 
     e = self.num_experts // ep_size
@@ -2162,6 +2182,7 @@ class TpuRoutedExperts(RoutedExperts):
     num_token_chunks: int = 1
     max_inflight_chunks: int = 2
     accumulate_chunk_weight_grads_fp32: bool = True
+    pack_routing_all_gather: bool = False
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -2187,6 +2208,7 @@ class TpuRoutedExperts(RoutedExperts):
     self.accumulate_chunk_weight_grads_fp32 = (
         config.accumulate_chunk_weight_grads_fp32
     )
+    self.pack_routing_all_gather = config.pack_routing_all_gather
     self._warned_chunk_snap: set[tuple[int, int]] = set()
     self.scale_before_down_proj = config.scale_before_down_proj
     if not self.scale_before_down_proj:
@@ -2376,6 +2398,8 @@ class TpuRoutedExperts(RoutedExperts):
       *,
       pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
       weight_grad_accumulators: tuple[torch.Tensor | None, ...] | None = None,
+      pre_gathered_ids_GK: torch.Tensor | None = None,
+      pre_gathered_scores_GK: torch.Tensor | None = None,
   ) -> tuple[torch.Tensor, TpuEpDispatchMetadata]:
     """Runs one TPU EP dispatch, the experts and the combine.
 
@@ -2383,12 +2407,18 @@ class TpuRoutedExperts(RoutedExperts):
     routing weights before W2 and the combine skips the weight multiply.
     Returns the combined output and the dispatch metadata.
     """
+    dispatch_kwargs = {}
+    if pre_gathered_ids_GK is not None:
+      dispatch_kwargs["pre_gathered_ids_GK"] = pre_gathered_ids_GK
+    if pre_gathered_scores_GK is not None:
+      dispatch_kwargs["pre_gathered_scores_GK"] = pre_gathered_scores_GK
     routed_input_RD, num_tokens_per_expert_e, metadata = (
         self.token_dispatcher.dispatch(
             x_TD,
             topk_scores_TK,
             topk_expert_ids_TK,
             num_local_tokens_per_expert_E,
+            **dispatch_kwargs,
         )
     )
     has_overflow = (
@@ -2505,6 +2535,35 @@ class TpuRoutedExperts(RoutedExperts):
     id_chunks = topk_expert_ids_TK.chunk(num_chunks, dim=0)
     num_experts = num_local_tokens_per_expert_E.numel()
 
+    # When ``pack_routing_all_gather`` is enabled, all-gather top-k expert ids
+    # and routing scores ONCE per layer across EP instead of once per chunk
+    # (cutting 2*num_chunks small routing AGs to 2, and num_chunks router-score
+    # RSs to 1).
+    ids_all_full = None
+    scores_all_full = None
+    t_chunk = x_TD.shape[0] // num_chunks
+    ep_mesh = getattr(self.token_dispatcher, "ep_mesh", None)
+    ep_size = ep_mesh.size() if ep_mesh is not None else 1
+    if (
+        is_roe
+        and self.pack_routing_all_gather
+        and ep_mesh is not None
+        and x_TD.shape[0] % num_chunks == 0
+        and x_TD.shape[0] > 0
+    ):
+      with maybe_set_sparse_mesh():
+        pg = ep_mesh.get_group()
+        with torch.no_grad(), annotate_region(MOE_ROUTING):
+          ids_all_full = _ep_all_gather_impl(
+              topk_expert_ids_TK.to(torch.int32).contiguous(),
+              ep_mesh,
+              pg,
+          ).reshape(ep_size, num_chunks, t_chunk, -1)
+        with annotate_region(MOE_EP_DISPATCH):
+          scores_all_full = _EpAllGather.apply(
+              topk_scores_TK, ep_mesh, pg
+          ).reshape(ep_size, num_chunks, t_chunk, -1)
+
     out_chunks: list[torch.Tensor] = []
     dropped_chunks: list[torch.Tensor] = []
     overflow_chunks: list[torch.Tensor] = []
@@ -2532,6 +2591,16 @@ class TpuRoutedExperts(RoutedExperts):
             if needs_chunk_counts
             else num_local_tokens_per_expert_E
         )
+        pre_ids_c = (
+            ids_all_full[:, chunk_idx].reshape(ep_size * t_chunk, -1)
+            if ids_all_full is not None
+            else None
+        )
+        pre_scores_c = (
+            scores_all_full[:, chunk_idx].reshape(ep_size * t_chunk, -1)
+            if scores_all_full is not None
+            else None
+        )
         out_c, metadata_c = self._ep_dispatch_experts_combine(
             x_c,
             scores_c,
@@ -2539,6 +2608,8 @@ class TpuRoutedExperts(RoutedExperts):
             counts_c,
             pre_unsharded_weights=chunk_weights,
             weight_grad_accumulators=weight_grad_accumulators,
+            pre_gathered_ids_GK=pre_ids_c,
+            pre_gathered_scores_GK=pre_scores_c,
         )
         if (
             record_eager_drops

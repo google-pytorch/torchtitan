@@ -18,12 +18,13 @@ from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
 from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
+    TpuRoutedExperts,
     TpuRoutedExpertsConverter,
 )
 from torchtitan.experiments.tpu.qwen3_5 import config_registry as qwen35_recipes
 from torchtitan.experiments.tpu.qwen3_8 import model_registry
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
-from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.moe import MoE, TokenChoiceTopKRouter
 
 # The Qwen3.5 TPU MoE converters plus `TpuRoutedExperts`, which binds the
 # EP rank that the ragged EP transport needs (a no-op otherwise, with
@@ -318,3 +319,281 @@ def qwen38_2_4t_a95b_scan_tpu7x():
   graph_config.tpu_config.ep_token_chunks = 2
   graph_config.optimizer.implementation = "fused"
   return graph_config
+
+
+def _bf16_champ_env() -> tpu_flags.FlagMap:
+  """Runtime env defaults for the Pure BF16 TPU7x champion stack.
+
+  Stored as pure data on ``cfg.env_vars`` and applied at trainer launch via
+  ``tpu_flags.apply_init_flags`` (never inside config factories).
+  """
+  return tpu_flags.FlagMap({
+      "TT_SCAN_MOE_PIPELINE": "3",
+      "TT_SCAN_MOE_PIPELINE_BARRIERS": "2",
+      "TT_SCAN_NATIVE_AG_DIM": "1",
+      "TT_FUSED_GDN": "1",
+      "TT_FUSED_GDN_PALLAS_CONV_BWD": "1",
+  })
+
+
+def _qwen38_bf16_champ(
+    *,
+    num_layers: int,
+    fsdp_group_sizes: tuple[int, ...],
+    balanced: bool = False,
+):
+  """Locked Pure BF16 TPU7x champion recipe for Qwen3.8-2.4T-A95B (16K/32K tok/chip).
+
+  Verified 15-step steady-state on TPU7x 8x8x8 (512 chips, full 92L, EP=16,
+  FSDP=64, CF=1.05, 100% dense causal Splash attention):
+    - 16K tok/chip (4K ctx, balanced):  12.73 s/step (min 12.72 s), 32.41% MFU, 81.79 GiB HBM
+    - 32K tok/chip (4K ctx, balanced):  22.61 s/step (min 22.59 s), 36.50% MFU, 81.92 GiB HBM
+    - 32K tok/chip (8K ctx, balanced):  22.68 s/step (min 22.60 s), 37.53% (peak 37.66%) MFU, 91.28 GiB HBM
+    - 32K tok/chip (4K ctx, natural):   23.49 s/step (min 23.45 s), 35.16% MFU, 88.84 GiB HBM
+
+  Key optimizations included (Pure BF16 throughout, no FP8):
+    - Period-scanned GraphTrainer (3 GDN + 1 Attention per scan period) +
+      in-graph fused AdamW + BF16 gradient reduce-scatter.
+    - Pure-SC || pure-TC 4-phase 2-microbatch MoE pipelining
+      (`TT_SCAN_MOE_PIPELINE=3`) with bidirectional optimization barriers
+      (`TT_SCAN_MOE_PIPELINE_BARRIERS=2`).
+    - Native 3D `tpu::_all_gather_dim` in `scan_fsdp` (`TT_SCAN_NATIVE_AG_DIM=1`)
+      eliminating flatten/unflatten reshape bloat on 1 GiB MoE expert gathers.
+    - Scan-body expert weight AG anchoring under GDN/Splash fwd + bwd
+      (`scan_expert_all_gathers_under_attn=True`, `_bwd=True`).
+    - Ring-of-Experts (3D RoE) with BF16 chunk dW accumulation,
+      `scale_before_down_proj=True`, and packed routing AG
+      (`pack_routing_all_gather=True`).
+    - Pallas `gmm_v2` + `tgmm_v2` + fused `w13_ED2F` + `act_silu` / `dact_swiglu`
+      with kernel-native weight layout.
+    - Fused Conv1D+GDN Pallas kernel (`TT_FUSED_GDN=1`, 2x64 v-head VMEM split) +
+      dense causal Tokamax Splash Attention (head_dim=256) + Pallas Fused Linear CE.
+    - Selective scan save + host offload (`layer_input`, `layer_output`,
+      `attention.inner_attention`; keeps small <512 MiB stacks such as Splash LSE
+      and final `layer_output` in HBM).
+    - Small-tensor fwd+bwd collective bucketing capped at 16 MiB (`bkt16`) +
+      Full Dual-SparseCore pinning (`compile.dual_sc_collectives`, `only_bf16=False`,
+      `>=1 MiB`, `FSDP=(64, 1024)`, `pin_ops=("ag", "ep_rs")`,
+      `offload_small_ep_rs=True`,
+      `use_single_sparse_core_for_all_gather_offload=true`) +
+      SparseCore AG/RS offload thresholds at 16 KiB and AR threshold at 256 B.
+  """
+  # pylint: disable=import-outside-toplevel
+  from torchtitan.experiments.tpu.graph_trainer import qwen3_5 as gt_qwen3_5
+  from torchtitan.experiments.tpu.graph_trainer.config import (
+      DualSparseCoreConfig,
+      TpuGraphTrainerCompileConfig,
+  )
+  from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
+      TpuGraphTrainer,
+  )
+  # pylint: enable=import-outside-toplevel
+
+  ep = 16
+  base = _qwen38_2_4t_base(
+      num_layers=num_layers,
+      num_experts=512,
+      expert_parallel_degree=ep,
+      seq_len=4096,
+      max_seq_len=8192,
+  )
+  base.training.max_context_length = 4096
+  base.training.num_tokens_per_microbatch_per_dp_rank = 8192  # 16K tok/chip
+  base.training.mixed_precision_reduce = "bfloat16"
+  base.parallelism.enable_tpu_topo_mesh = True
+  base.libtpu_init_flags = tpu_flags.merge_flags(
+      base.libtpu_init_flags, _TPU7X_FLAGS
+  )
+  _use_tpu7x_expert_tiles(base)
+
+  # Kernels: Pallas Fused CE, Tokamax Splash Attention, Fused GDN, gmm_v2 + fused w13.
+  # pylint: disable=protected-access
+  qwen35_recipes._enable_pallas_cross_entropy(base)
+  base.splash_attention_kernel = (
+      qwen35_recipes.qwen35_moe_35b().splash_attention_kernel
+  )
+  qwen35_recipes._use_tokamax_gated_delta(base)
+  qwen35_recipes._no_gated_delta_document_resets(base)
+  # pylint: enable=protected-access
+
+  splash = base.splash_attention_kernel
+  splash.use_tokamax_splash_attention_kernel = True
+  splash.sa_use_document_aware_block_skipping = False
+  splash.use_batch_loop_fwd = True
+  splash.sa_num_stacked_q_heads = 16
+  splash.sa_use_fused_bwd_kernel = True
+  splash.sa_block_q = 128
+  for name in ("kv", "kv_compute", "q_dkv", "kv_dkv", "kv_dkv_compute"):
+    setattr(splash, f"sa_block_{name}", 1024)
+
+  for _, experts, _, _ in base.model_spec.model.traverse(
+      TpuGroupedExperts.Config
+  ):
+    experts.use_kernel_native_weight_layout = True
+    experts.use_gmm_v2 = True
+    experts.use_fused_w13 = True
+
+  for _, moe, _, _ in base.model_spec.model.traverse(MoE.Config):
+    moe.load_balance_coeff = None
+
+  for _, dispatcher, _, _ in base.model_spec.model.traverse(
+      TpuAllToAllTokenDispatcher.Config
+  ):
+    dispatcher.ep_transport = "ring_of_experts"
+    dispatcher.ep_capacity_factor = 1.05
+    dispatcher.ep_overflow_mode = "drop"
+    dispatcher.fuse_route_score_backward = False
+
+  for _, routed, _, _ in base.model_spec.model.traverse(
+      TpuRoutedExperts.Config
+  ):
+    routed.scale_before_down_proj = True
+    routed.pack_routing_all_gather = True
+
+  spec = base.model_spec
+  cfg = TpuGraphTrainer.Config.from_tpu_trainer_config(
+      base,
+      lambda flavor: dataclasses.replace(
+          spec,
+          parallelize_fn=gt_qwen3_5.parallelize_qwen3_5,
+          pipelining_fn=None,
+      ),
+  )
+  cfg.parallelism.expert_parallel_degree = ep
+  cfg.parallelism.fsdp_reshard_after_forward = "always"
+  cfg.compile = TpuGraphTrainerCompileConfig(
+      enable=True,
+      components=["model"],
+      mode="aot_fx_trace",
+      use_scan_layers=True,
+      memory_policy="tpu_selective_and_offload",
+      save_regions=(
+          "layer_output",
+          "moe.routing",
+          "moe.roe_routing",
+          "attention.inner_attention",
+      ),
+      scan_offload=("layer_input", "layer_output", "attention.inner_attention"),
+      scan_offload_min_bytes=512 * 1024**2,
+      scan_offload_skip_last_layer_output=True,
+      enable_passes=True,
+      scan_bucket_reduce_scatter_max_input_bytes=16 * 1024**2,
+      scan_bucket_reduce_scatter_max_bucket_bytes=64 * 1024**2,
+      scan_bucket_all_gather_max_output_bytes=16 * 1024**2,
+      scan_bucket_all_gather_max_bucket_bytes=64 * 1024**2,
+      scan_expert_all_gathers_under_attn=True,
+      scan_expert_all_gathers_under_attn_bwd=True,
+      dual_sc_collectives=DualSparseCoreConfig(
+          enabled=True,
+          ep_group_size=ep,
+          fsdp_group_sizes=fsdp_group_sizes,
+          min_bytes=1024 * 1024,  # 1 MiB
+          only_bf16=False,
+          pin_ops=("ag", "ep_rs"),
+          offload_small_ep_rs=True,
+      ),
+      optimizer_compile="in_graph",
+      compile_grad_norm=False,
+  )
+  cfg.env_vars = _bf16_champ_env()
+  cfg.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)
+  if not cfg.tpu_config.eager_mode:
+    cfg.tpu_config.eager_mode = "DEFER_AND_FUSE"
+  cfg.tpu_config.ep_transport = "ring_of_experts"
+  cfg.tpu_config.ep_token_chunks = 1
+  cfg.tpu_config.ep_roe_3d_tokens = True
+  cfg.tpu_config.ep_chunk_dw_fp32 = False
+  cfg.tpu_config.ep_pack_routing_all_gather = True
+  cfg.optimizer.implementation = "fused"
+
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags,
+      tpu_flags.DISABLE_ENHANCED_LAUNCH_BARRIER,
+      tpu_flags.TPU7X_THROUGHPUT_P_STATE,
+      tpu_flags.HIERARCHICAL_REDUCE_SCATTER,
+      tpu_flags.SPARSECORE_LATENCY_HIDING_SCHEDULER,
+      tpu_flags.SPARSECORE_COLLECTIVE_OFFLOAD,
+      tpu_flags.SPARSECORE_REDUCE_SCATTER_V2,
+      tpu_flags.LAYER_SCHEDULER_FOR_DEPENDENT_COLLECTIVES,
+      tpu_flags.EP_GATHER_COPY_ON_TENSORCORE,
+      {
+          "xla_tpu_layer_scheduler_min_compute_latency_for_backward_pass": (
+              25000000
+          ),
+          "xla_latency_hiding_scheduler_rerun": "2",
+      },
+      tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES,
+      tpu_flags.ICI_AG_PIPELINING,
+      {
+          "xla_tpu_use_single_sparse_core_for_all_gather_offload": "true",
+          "xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes": "16384",
+          "xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes": (
+              "16384"
+          ),
+          "xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes": "256",
+          "xla_tpu_scheduler_percent_shared_memory_limit": "102",
+          "xla_jf_rematerialization_percent_shared_memory_limit": "92",
+      },
+  )
+
+  if balanced:
+    cfg.debug.moe_force_load_balance = True
+    for _, router, _, _ in cfg.model_spec.model.traverse(
+        TokenChoiceTopKRouter.Config
+    ):
+      router._debug_force_load_balance = True  # pylint: disable=protected-access
+
+  return cfg
+
+
+def qwen38_2_4t_a95b_bf16_champ():
+  """Full 92L Qwen3.8-2.4T-A95B Pure BF16 champion for TPU7x 8x8x8 (512 chips, 16K tok/chip)."""
+  return _qwen38_bf16_champ(
+      num_layers=92, fsdp_group_sizes=(64, 1024), balanced=False
+  )
+
+
+def qwen38_2_4t_a95b_bf16_champ_bal():
+  """Full 92L Pure BF16 champion (512 chips, 16K tok/chip, 4K ctx, balanced): 12.73s steady-state."""
+  return _qwen38_bf16_champ(
+      num_layers=92, fsdp_group_sizes=(64, 1024), balanced=True
+  )
+
+
+def qwen38_2_4t_a95b_bf16_champ_32k():
+  """Full 92L Pure BF16 champion (512 chips, 32K tok/chip, 4K ctx, natural): 23.49s steady-state."""
+  cfg = _qwen38_bf16_champ(
+      num_layers=92, fsdp_group_sizes=(64, 1024), balanced=False
+  )
+  cfg.training.num_tokens_per_microbatch_per_dp_rank = 16384
+  return cfg
+
+
+def qwen38_2_4t_a95b_bf16_champ_32k_bal():
+  """Full 92L Pure BF16 champion (512 chips, 32K tok/chip, 4K ctx, balanced): 22.61s (min 22.59s)."""
+  cfg = _qwen38_bf16_champ(
+      num_layers=92, fsdp_group_sizes=(64, 1024), balanced=True
+  )
+  cfg.training.num_tokens_per_microbatch_per_dp_rank = 16384
+  return cfg
+
+
+def qwen38_2_4t_a95b_bf16_champ_32k_8k_bal():
+  """Full 92L Pure BF16 champion (512 chips, 32K tok/chip, 8K ctx, balanced): 22.68s (min 22.60s)."""
+  cfg = qwen38_2_4t_a95b_bf16_champ_32k_bal()
+  cfg.training.max_context_length = 8192
+  return cfg
+
+
+def qwen38_2_4t_a95b_bf16_champ_p12():
+  """12L Qwen3.8-2.4T-A95B Pure BF16 champion proxy for TPU7x 4x4x4 (64 chips)."""
+  return _qwen38_bf16_champ(
+      num_layers=12, fsdp_group_sizes=(8, 128), balanced=False
+  )
+
+
+def qwen38_2_4t_a95b_bf16_champ_p12_bal():
+  """12L Pure BF16 champion proxy (64 chips) with forced balanced routing."""
+  return _qwen38_bf16_champ(
+      num_layers=12, fsdp_group_sizes=(8, 128), balanced=True
+  )

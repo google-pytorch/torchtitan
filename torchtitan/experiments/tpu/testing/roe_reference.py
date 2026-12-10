@@ -66,6 +66,9 @@ class ReferenceRoETokenDispatcher(td.TpuAllToAllTokenDispatcher):
       x_TD: torch.Tensor,
       topk_scores_TK: torch.Tensor,
       topk_expert_ids_TK: torch.Tensor,
+      *,
+      pre_gathered_ids_GK: torch.Tensor | None = None,
+      pre_gathered_scores_GK: torch.Tensor | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor, RoEReferenceDispatchMetadata]:
     assert self.ep_mesh is not None
     ep_size = self.ep_mesh.size()
@@ -81,10 +84,14 @@ class ReferenceRoETokenDispatcher(td.TpuAllToAllTokenDispatcher):
       pg = self.ep_mesh.get_group()
       with torch.no_grad():
         rank_idx_i32 = self._get_ep_local_rank_tensor(x_TD).to(torch.int32)
-        ids_i32_TK = topk_expert_ids_TK.to(torch.int32).contiguous()
+        if pre_gathered_ids_GK is not None:
+          ids_all_GK = pre_gathered_ids_GK
+        else:
+          ids_i32_TK = topk_expert_ids_TK.to(torch.int32).contiguous()
+          with annotate_region(MOE_ROUTING):
+            # Looked up on the module so tests can patch the collective.
+            ids_all_GK = td._ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
         with annotate_region(MOE_ROUTING):
-          # Looked up on the module so tests can patch the collective.
-          ids_all_GK = td._ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
           ids_flat_M = ids_all_GK.reshape(-1)
           rel_ids_M = ids_flat_M - rank_idx_i32 * e
           is_local_M = (rel_ids_M >= 0) & (rel_ids_M < e)
@@ -140,7 +147,12 @@ class ReferenceRoETokenDispatcher(td.TpuAllToAllTokenDispatcher):
 
       with annotate_region(MOE_EP_DISPATCH):
         x_all_GD = td._EpAllGather.apply(x_TD, self.ep_mesh, pg)
-        scores_all_GK = td._EpAllGather.apply(topk_scores_TK, self.ep_mesh, pg)
+        if pre_gathered_scores_GK is not None:
+          scores_all_GK = pre_gathered_scores_GK
+        else:
+          scores_all_GK = td._EpAllGather.apply(
+              topk_scores_TK, self.ep_mesh, pg
+          )
 
       if g_tokens == 0:
         routed_input_RD = x_TD.new_zeros((cap, hidden_dim))

@@ -1189,6 +1189,10 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
           (512, 1024, 0, (256, 1024, 3584)),
       )
     self.assertIsInstance(config.loss, PallasCrossEntropyLoss.Config)
+    self.assertEqual(
+        (config.lr_scheduler.warmup_steps, config.lr_scheduler.total_steps),
+        (2000, 10000),
+    )
     self.assertTrue(
         config.splash_attention_kernel.use_tokamax_splash_attention_kernel
     )

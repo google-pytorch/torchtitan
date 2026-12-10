@@ -611,7 +611,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     config.compile.use_scan_layers = use_scan
     config.compile.memory_policy = policy
     if policy == "tpu_selective_and_offload":
-      config.compile.save_regions = ("layer_output",)
+      config.compile.save_regions = ("attention.inner_attention",)
     config.compile.scan_offload = names
     config.compile.scan_offload_min_bytes = min_bytes
     config.compile.scan_offload_skip_last_layer_output = skip_last

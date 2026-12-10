@@ -15,6 +15,7 @@ the roped k_pe. Tiles, and fused vs split backward, follow the shape
 """
 
 import jax
+import spmd_types as spmd
 import torch
 from torch_tpu._internal import pallas
 
@@ -65,9 +66,11 @@ def _backward(ctx, grad_o, grad_lse):
   q, kv, k_pe, cos, sin, segment_ids, o, lse = ctx.saved_tensors
   tiles = mla_splash.backward_tiles(
       q.shape[1], o.shape[-1] // 128, k_pe.shape[-1], q.dtype.itemsize)
-  dq, dkv, dk_pe = mla_attn_op_backward(
-      q, kv, k_pe, cos, sin, segment_ids, o, lse, grad_o.contiguous(),
-      ctx.scale, *tiles)
+  # Pallas ops have no spmd_types rule (as kernels/rms_norm_gated.py).
+  with spmd.no_typecheck():
+    dq, dkv, dk_pe = mla_attn_op_backward(
+        q, kv, k_pe, cos, sin, segment_ids, o, lse, grad_o.contiguous(),
+        ctx.scale, *tiles)
   return (dq, dkv, dk_pe) + (None,) * 7
 
 

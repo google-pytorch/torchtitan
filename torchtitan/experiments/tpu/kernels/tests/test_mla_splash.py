@@ -166,6 +166,10 @@ class MlaSplashTest(parameterized.TestCase):
       for dr in (32, 96):
         self.assertEqual(mla_splash.backward_tiles(8192, 128, dr),
                          (1024, 1024, 4, True))
+      # q rope pass: bf16 keeps 1024 rows x 16 heads; f32 q (62 MiB at 16
+      # heads, over the 57.6 MiB limit) drops to 8 heads.
+      self.assertEqual(mla_splash._rope_blocks(4096, 128, 64, 2), (1024, 16))
+      self.assertEqual(mla_splash._rope_blocks(4096, 128, 64, 4), (1024, 8))
     # S not a multiple of 1024; H not a multiple of 4; Dr = 128 allows 1 head.
     self.assertEqual(mla_splash.forward_tiles(1536, 128, 64), (512, 512, 4))
     self.assertEqual(mla_splash.forward_tiles(4096, 6, 64), (1024, 1024, 2))

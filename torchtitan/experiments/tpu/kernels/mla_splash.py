@@ -613,8 +613,7 @@ def _rope_packed(q, cos, sin, dr, *, scale, interpret):
   b, s, width = q.shape
   dn = NUM_LANES
   h = width // (dn + dr)
-  hp = _heads_per_step(h, dr, 16)
-  rows = next(r for r in (1024, 512, 256, 128) if s % r == 0)
+  rows, hp = _rope_blocks(s, h, dr, q.dtype.itemsize)
   cap = _vmem_capacity_bytes()
   return pl.pallas_call(
       functools.partial(_rope_kernel, heads=hp, dn=dn, dr=dr, scale=scale),
@@ -681,6 +680,30 @@ def _heads_per_step(heads, dr, most):
       f"no heads_per_step <= {most} in (16, 8, 4, 2, 1) divides H={heads} with "
       f"heads_per_step * {NUM_LANES + dr} a multiple of {NUM_LANES}; "
       "Dr = 32 or 96 needs H % 4 == 0, Dr = 64 needs H % 2 == 0")
+
+
+def _rope_blocks(s, heads, dr, itemsize):
+  """``(rows, heads_per_step)`` for ``_rope_packed``: the most rows, then the
+  most heads, that fit the VMEM limit. A step holds q's block in and out (double
+  buffered), its f32 copy in the kernel, and f32 cos / sin rows (double
+  buffered, lane-padded)."""
+  limit = _VMEM_LIMIT_FRACTION * (_vmem_capacity_bytes() or _DEFAULT_VMEM_BYTES)
+  widest = _heads_per_step(heads, dr, 16)
+  for rows in (r for r in (1024, 512, 256, 128) if s % r == 0):
+    hp = widest
+    while True:
+      width = hp * (NUM_LANES + dr)
+      # 16 = cos and sin, 2 buffers each, 4 bytes.
+      if rows * (width * (4 * itemsize + 4)
+                 + 16 * _round_up(dr, NUM_LANES)) <= limit:
+        return rows, hp
+      try:
+        hp = _heads_per_step(heads, dr, hp - 1)
+      except ValueError:  # No smaller head count packs q.
+        break
+  raise ValueError(
+      f"no q rope block of 128 to 1024 rows fits {limit / 2**20:.0f} MiB of "
+      f"VMEM at S={s}, H={heads}, Dr={dr}, {itemsize}-byte q")
 
 
 def forward_tiles(s, heads, dr):

@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import spmd_types as spmd
 import torch
 
 from torchtitan.config import derive
@@ -87,16 +88,23 @@ class TpuMLAAttention(Attention):
     cos_BSR, sin_BSR = rope_pair_tables(cis_T1R.squeeze(1), batch, seq)
 
     kv_TK = self.wkv_b(self.kv_norm(c_kv_TC))        # K = H * 256
-    o_BSV = mla_attention(
-        q_TQ.view(batch, seq, -1),
-        kv_TK.view(batch, seq, -1),
-        k_pe_TR.view(batch, seq, -1),
-        cos_BSR,
-        sin_BSR,
-        segment_ids.reshape(batch, seq).to(torch.int32),
-        scale=self.softmax_scale,
-    )
-    return self.wo(o_BSV.view(num_tokens, -1))
+    # The reshapes and the Pallas op have no spmd_types rule: run them
+    # unchecked, then give the output its type for wo (as upstream Attention
+    # asserts its q view's type, models/deepseek_v3/model.py).
+    with spmd.no_typecheck():
+      o_BSV = mla_attention(
+          q_TQ.view(batch, seq, -1),
+          kv_TK.view(batch, seq, -1),
+          k_pe_TR.view(batch, seq, -1),
+          cos_BSR,
+          sin_BSR,
+          segment_ids.reshape(batch, seq).to(torch.int32),
+          scale=self.softmax_scale,
+      )
+      o_TV = o_BSV.view(num_tokens, -1)
+    if spmd.is_type_checking():
+      spmd.assert_type(o_TV, spmd.V, spmd.PartitionSpec(("dp", "cp"), "tp"))
+    return self.wo(o_TV)
 
 
 @register_tpu_cp_validator

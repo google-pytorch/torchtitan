@@ -10,8 +10,9 @@ import copy
 import dataclasses
 import functools
 import itertools
+import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from absl.testing import absltest
 import torch
@@ -1267,6 +1268,515 @@ class TestPrequantizedScanBody(unittest.TestCase):
         self.assertIs(params["mlp.w3"], w3)
         # The group's shards are quantized together, concatenated on the last axis.
         torch.testing.assert_close(seen["shard"], torch.cat([w1, w3], dim=-1))
+
+
+class TestPeriodicMoePipeline(unittest.TestCase):
+    """Gating and safety checks for periodic 2-microbatch MoE pipelining."""
+
+    def setUp(self):
+        torch._dynamo.reset()
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="gloo",
+                init_method="tcp://localhost:12381",
+                world_size=1,
+                rank=0,
+            )
+
+    def tearDown(self):
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+    def _qwen35_moe_config(self):
+        from torchtitan.experiments.tpu.components.token_dispatcher import (
+            TpuRoutedExpertsConverter,
+        )
+        from torchtitan.experiments.tpu.qwen3_5 import (
+            config_registry as qwen35_recipes,
+        )
+        from torchtitan.models.common.moe import MoE
+
+        converters = qwen35_recipes._TPU_MOE_CONVERTERS + [
+            TpuRoutedExpertsConverter.Config()
+        ]
+        config = tpu_qwen3_5.model_registry(
+            "debugmodel_moe", seq_len=TOKENS, converters=converters
+        ).model
+        config.enable_weight_tying = False
+        config.vocab_size = 256
+        config.tok_embeddings.num_embeddings = 256
+        config.lm_head.out_features = 256
+        config.layers = list(config.layers) + [
+            copy.deepcopy(layer) for layer in config.layers
+        ]
+        for _, moe, _, _ in config.traverse(MoE.Config):
+            moe.load_balance_coeff = None
+            moe.router.aux_loss = None
+        return config
+
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_gating_falls_back_without_ep_and_on_non_roe_mode3(self):
+        """mode=1/3 without EP and mode=3 on ragged_all_to_all fall back cleanly."""
+        model = _build(stacked=True, scan=False, config=self._qwen35_moe_config())
+        tokens = torch.randint(0, model.config.vocab_size, (TOKENS,))
+        positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
+
+        with set_unflatten_seq_len(SEQ_LEN):
+            with patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "0"}):
+                ref_out = model(tokens, positions=positions).detach()
+
+            # EP=1 (ep_mesh is None): mode=1 and mode=3 must fall back to mode=0
+            # instead of crashing on `assert self.ep_mesh is not None`.
+            for mode in ("1", "3"):
+                with patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": mode}):
+                    out = model(tokens, positions=positions).detach()
+                torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+
+            # mode=3 on ragged_all_to_all must not force RoE (`dispatch_roe_ag`).
+            stack = model.layers.stacks[0]
+            templates = list(stack.layers.values())[: stack.period]
+            fake_mesh = MagicMock()
+            fake_mesh.size.return_value = 2
+            for t in templates:
+                disp = t.moe.routed_experts.token_dispatcher
+                disp.ep_mesh = fake_mesh
+                disp.ep_transport = "ragged_all_to_all"
+            with (
+                patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
+                patch.object(
+                    templates[0].moe.routed_experts,
+                    "ep_dispatch_ag_stage",
+                    side_effect=AssertionError("mode=3 must not run on ragged_all_to_all"),
+                ),
+                patch.object(
+                    templates[0],
+                    "forward",
+                    wraps=templates[0].forward,
+                ) as spy_fwd,
+            ):
+                # Restore ep_mesh=None inside normal forward by checking that
+                # stage="attn_route" is never invoked when mode=3 is gated off.
+                for t in templates:
+                    t.moe.routed_experts.token_dispatcher.ep_mesh = fake_mesh
+                with patch.object(
+                    templates[0].moe.routed_experts.token_dispatcher,
+                    "dispatch",
+                    side_effect=RuntimeError("entered_unpipelined_dispatch"),
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "entered_unpipelined_dispatch"
+                    ):
+                        model(tokens, positions=positions)
+                for call in spy_fwd.call_args_list:
+                    self.assertNotIn("stage", call.kwargs)
+
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_padding_mask_disables_moe_pipeline(self):
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+        )
+
+        model = _build(stacked=True, scan=False, config=self._qwen35_moe_config())
+        stack = model.layers.stacks[0]
+        templates = list(stack.layers.values())[: stack.period]
+        fake_mesh = MagicMock()
+        fake_mesh.size.return_value = 2
+        for t in templates:
+            t.moe.routed_experts.token_dispatcher.ep_mesh = fake_mesh
+        x = torch.randn(TOKENS, model.config.dim)
+        mask = torch.zeros(TOKENS, dtype=torch.bool)
+        with (
+            set_unflatten_seq_len(SEQ_LEN),
+            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "1"}),
+        ):
+            # Without padding_mask -> eligible.
+            self.assertIsNotNone(
+                _prepare_moe_pipeline(
+                    templates, x, (None, None, None, None, None, None)
+                )
+            )
+            # With non-None padding_mask -> cleanly gated off.
+            self.assertIsNone(
+                _prepare_moe_pipeline(
+                    templates, x, (None, None, None, None, None, mask)
+                )
+            )
+
+    @staticmethod
+    def _make_generic_moe_block_cls():
+        """Build a non-Qwen MoE block using stock ``MoE.forward`` and a mock ``TpuRoutedExperts``."""
+        from torchtitan.experiments.tpu.components import token_dispatcher as td
+        from torchtitan.models.common.moe import MoE
+
+        class _FakeDispatcher:
+            ep_mesh = MagicMock()
+            ep_transport = "ring_of_experts"
+
+            def resolve_ep_transport(self, _x):
+                return "ring_of_experts"
+
+        class _FakeRouter(nn.Module):
+            def __init__(self, dim: int, num_experts: int):
+                super().__init__()
+                self.gate = nn.Linear(dim, num_experts, bias=False)
+
+            def forward(self, x_TD, _expert_bias_E=None, **_kwargs):
+                logits = self.gate(x_TD)
+                scores, ids = torch.topk(torch.softmax(logits, dim=-1), k=2, dim=-1)
+                routing_map = torch.ones(
+                    x_TD.shape[0], logits.shape[-1], dtype=x_TD.dtype, device=x_TD.device
+                )
+                return scores, ids, routing_map
+
+        class _FakeInnerExperts(nn.Module):
+            """Minimal inner_experts holding the routed weight (like TpuGroupedExperts)."""
+
+            def __init__(self, dim: int):
+                super().__init__()
+                self.weight = nn.Parameter(torch.randn(dim, dim) * 0.1)
+
+            def forward(self, x_TD: torch.Tensor, scores_TK: torch.Tensor) -> torch.Tensor:
+                return (x_TD @ self.weight) * scores_TK.sum(dim=-1, keepdim=True)
+
+        class _FakeRouted(nn.Module):
+            """Minimal TpuRoutedExperts stand-in exercising capture + stage methods.
+
+            Wraps ``forward`` with a strict positional-arg check mimicking
+            ``Module.forward_with_redistribution`` (which raises ``KeyError`` if
+            ``functional_call(routed, ...)`` omits positional args).
+            """
+
+            def __init__(self, dim: int):
+                super().__init__()
+                self.inner_experts = _FakeInnerExperts(dim)
+                self.token_dispatcher = _FakeDispatcher()
+                orig_forward = self.forward
+
+                def _forward_with_redistribution(*args, **kwargs):
+                    pos_names = ("x_TD", "scores_TK", "ids_TK", "counts_E")
+                    bound = dict(zip(pos_names, args, strict=False))
+                    bound.update(kwargs)
+                    # Raises KeyError if any positional arg is omitted.
+                    rebuilt = tuple(bound.pop(name) for name in pos_names)
+                    return orig_forward(*rebuilt, **bound)
+
+                self.forward = _forward_with_redistribution
+
+            def _apply_routed(
+                self,
+                x_TD: torch.Tensor,
+                scores_TK: torch.Tensor,
+                experts_params: dict[str, torch.Tensor] | None = None,
+            ) -> torch.Tensor:
+                if experts_params is not None:
+                    return torch.func.functional_call(
+                        self.inner_experts, experts_params, (x_TD, scores_TK)
+                    )
+                return self.inner_experts(x_TD, scores_TK)
+
+            def forward(
+                self,
+                x_TD: torch.Tensor,
+                scores_TK: torch.Tensor,
+                ids_TK: torch.Tensor,
+                counts_E: torch.Tensor,
+            ) -> torch.Tensor:
+                capture = td._ACTIVE_ROUTED_CAPTURE
+                if capture is not None and capture[0] is self:
+                    capture[2] += 1
+                    capture[1] = (x_TD, scores_TK, ids_TK, counts_E)
+                    return torch.zeros_like(x_TD)
+                return self._apply_routed(x_TD, scores_TK)
+
+            def ep_dispatch_stage(self, x_TD, scores_TK, ids_TK, counts_E):
+                return x_TD, counts_E, (scores_TK, ids_TK)
+
+            def ep_experts_stage(
+                self,
+                routed_input_RD,
+                _counts_e,
+                metadata,
+                *,
+                experts_params=None,
+            ):
+                scores_TK, _ = metadata
+                return self._apply_routed(
+                    routed_input_RD, scores_TK, experts_params=experts_params
+                )
+
+            def ep_combine_stage(self, routed_out_RD, _metadata, _x_TD):
+                return routed_out_RD
+
+            def ep_dispatch_ag_stage(self, x_TD, scores_TK, ids_TK):
+                return x_TD, scores_TK, ids_TK
+
+            def ep_gather_experts_reduce_stage(
+                self,
+                x_all_GD,
+                scores_all_GK,
+                _ids_all_GK,
+                _x_TD,
+                *,
+                experts_params=None,
+            ):
+                return self._apply_routed(
+                    x_all_GD, scores_all_GK, experts_params=experts_params
+                )
+
+            def ep_combine_rs_stage(self, partial_GD, _x_TD):
+                return partial_GD
+
+        class _MinimalStockMoE(MoE):
+            """Minimal ``MoE`` inheriting stock ``MoE.forward`` verbatim."""
+
+            def __init__(self, dim: int, num_experts: int = 4):
+                nn.Module.__init__(self)
+                self.router = _FakeRouter(dim, num_experts)
+                self.routed_experts = _FakeRouted(dim)
+                self.shared_experts = nn.Linear(dim, dim, bias=False)
+                self.expert_bias_E = None
+                self.register_buffer(
+                    "tokens_per_expert_E",
+                    torch.zeros(num_experts, dtype=torch.float32),
+                )
+
+        class _PostTransformedMoE(_MinimalStockMoE):
+            """MoE subclass overriding ``forward`` with a post-routed transform."""
+
+            def __init__(self, dim: int, num_experts: int = 4):
+                super().__init__(dim, num_experts)
+                self.post_proj = nn.Linear(dim, dim, bias=False)
+
+            def forward(self, x_TD, padding_mask_T=None):
+                return self.post_proj(super().forward(x_TD, padding_mask_T))
+
+        class _GenericMoeBlock(nn.Module):
+            """Arbitrary non-Qwen block with NO ``stage=`` argument."""
+
+            def __init__(
+                self, dim: int, num_experts: int = 4, *, override_moe_fwd: bool = False
+            ):
+                super().__init__()
+                self.attn_proj = nn.Linear(dim, dim, bias=False)
+                self.moe = (
+                    _PostTransformedMoE(dim, num_experts)
+                    if override_moe_fwd
+                    else _MinimalStockMoE(dim, num_experts)
+                )
+                self.moe.eval()
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                x = x + self.attn_proj(x)
+                return x + self.moe(x)
+
+        return _GenericMoeBlock
+
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_post_routed_override_disables_moe_pipeline(self):
+        """MoE subclasses overriding ``MoE.forward`` are cleanly gated off."""
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+        )
+
+        block_cls = self._make_generic_moe_block_cls()
+        x = torch.randn(TOKENS, 8)
+        with (
+            set_unflatten_seq_len(SEQ_LEN),
+            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "1"}),
+        ):
+            self.assertIsNotNone(_prepare_moe_pipeline([block_cls(8)], x, ()))
+            self.assertIsNone(
+                _prepare_moe_pipeline(
+                    [block_cls(8, override_moe_fwd=True)], x, ()
+                )
+            )
+
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_model_agnostic_generic_moe_block_parity(self):
+        """Any MoE block using stock ``MoE.forward`` pipelines without block changes."""
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+            _run_moe_pipelined_layers,
+        )
+
+        block_cls = self._make_generic_moe_block_cls()
+        torch.manual_seed(0)
+        dim = 8
+        for period in (1, 2):
+            templates = [block_cls(dim) for _ in range(period)]
+            layer_param_list = [
+                {k: v.detach().clone().requires_grad_(True) for k, v in t.named_parameters()}
+                for t in templates
+            ]
+            x_ref = torch.randn(TOKENS, dim, requires_grad=True)
+            grad_out = torch.randn(TOKENS, dim)
+
+            # Unpipelined reference.
+            h_ref = x_ref
+            for pos, t in enumerate(templates):
+                h_ref = torch.func.functional_call(t, layer_param_list[pos], (h_ref,))
+            (h_ref * grad_out).sum().backward()
+            ref_grads = [
+                {k: v.grad.clone() for k, v in lp.items()}
+                for lp in layer_param_list
+            ]
+            ref_dx = x_ref.grad.clone()
+
+            for mode in ("1", "2", "3"):
+                lp_test = [
+                    {k: v.detach().clone().requires_grad_(True) for k, v in lp.items()}
+                    for lp in layer_param_list
+                ]
+                x_test = x_ref.detach().clone().requires_grad_(True)
+                with (
+                    set_unflatten_seq_len(SEQ_LEN),
+                    patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": mode}),
+                ):
+                    plan = _prepare_moe_pipeline(templates, x_test, ())
+                    self.assertIsNotNone(plan)
+                    h_test = _run_moe_pipelined_layers(
+                        x_test,
+                        (),
+                        templates,
+                        lambda pos: lp_test[pos],
+                        plan,
+                        save_outputs=False,
+                    )
+                torch.testing.assert_close(h_test, h_ref, rtol=1e-5, atol=1e-5)
+                (h_test * grad_out).sum().backward()
+                torch.testing.assert_close(x_test.grad, ref_dx, rtol=1e-5, atol=1e-5)
+                for pos in range(period):
+                    for k in lp_test[pos]:
+                        torch.testing.assert_close(
+                            lp_test[pos][k].grad,
+                            ref_grads[pos][k],
+                            rtol=1e-5,
+                            atol=1e-5,
+                            msg=f"period={period} mode={mode} pos={pos} param={k}",
+                        )
+
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_model_agnostic_fullgraph_scan_checkpoint_parity(self):
+        """Model-agnostic MoE pipeline traces cleanly under fullgraph scan + checkpoint."""
+        from torch._higher_order_ops.scan import scan
+        from torch.utils.checkpoint import checkpoint
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+            _run_moe_pipelined_layers,
+        )
+
+        block_cls = self._make_generic_moe_block_cls()
+        torch.manual_seed(0)
+        dim = 8
+        prev_skip = (
+            torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint
+        )
+        torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
+        try:
+            for period in (1, 2):
+                templates = [block_cls(dim) for _ in range(period)]
+                stacked = [
+                    {
+                        k: v.unsqueeze(0)
+                        .expand(2, *v.shape)
+                        .clone()
+                        .detach()
+                        .requires_grad_(True)
+                        for k, v in t.named_parameters()
+                    }
+                    for t in templates
+                ]
+                x_ref = torch.randn(TOKENS, dim, requires_grad=True)
+                grad_out = torch.randn(TOKENS, dim)
+
+                def _ref_scan(x, ps, _templates=templates):
+                    def body(carry, xs):
+                        def inner(c, x_i):
+                            h = c
+                            for pos, tmpl in enumerate(_templates):
+                                h = torch.func.functional_call(tmpl, x_i[pos], (h,))
+                            return h
+
+                        out = checkpoint(inner, carry, xs, use_reentrant=False)
+                        return out, out.clone()
+
+                    return scan(body, x, ps)[0]
+
+                torch._dynamo.reset()
+                y_ref = torch.compile(
+                    _ref_scan, fullgraph=True, backend="aot_eager"
+                )(x_ref, stacked)
+                (y_ref * grad_out).sum().backward()
+                ref_dx = x_ref.grad.clone()
+                ref_grads = [
+                    {k: v.grad.clone() for k, v in p.items()} for p in stacked
+                ]
+
+                for mode in ("1", "2", "3"):
+                    x_test = x_ref.detach().clone().requires_grad_(True)
+                    ps_test = [
+                        {k: v.detach().clone().requires_grad_(True) for k, v in p.items()}
+                        for p in stacked
+                    ]
+                    with (
+                        set_unflatten_seq_len(SEQ_LEN),
+                        patch.dict(
+                            os.environ,
+                            {
+                                "TT_SCAN_MOE_PIPELINE": mode,
+                                "TT_SCAN_MOE_PIPELINE_BARRIERS": "0",
+                            },
+                        ),
+                    ):
+                        plan = _prepare_moe_pipeline(templates, x_test.detach(), ())
+                        self.assertIsNotNone(plan)
+
+                        def _pipe_scan(
+                            x, ps, _templates=templates, _plan=plan
+                        ):
+                            def body(carry, xs):
+                                def inner(c, x_i):
+                                    return _run_moe_pipelined_layers(
+                                        c,
+                                        (),
+                                        _templates,
+                                        lambda pos: x_i[pos],
+                                        _plan,
+                                        save_outputs=False,
+                                    )
+
+                                out = checkpoint(
+                                    inner, carry, xs, use_reentrant=False
+                                )
+                                return out, out.clone()
+
+                            return scan(body, x, ps)[0]
+
+                        torch._dynamo.reset()
+                        y_pipe = torch.compile(
+                            _pipe_scan, fullgraph=True, backend="aot_eager"
+                        )(x_test, ps_test)
+                    torch.testing.assert_close(
+                        y_pipe, y_ref.detach(), rtol=1e-5, atol=1e-5
+                    )
+                    (y_pipe * grad_out).sum().backward()
+                    torch.testing.assert_close(
+                        x_test.grad, ref_dx, rtol=1e-5, atol=1e-5
+                    )
+                    for pos in range(period):
+                        for k in ps_test[pos]:
+                            torch.testing.assert_close(
+                                ps_test[pos][k].grad,
+                                ref_grads[pos][k],
+                                rtol=1e-5,
+                                atol=1e-5,
+                                msg=f"fullgraph period={period} mode={mode} pos={pos} param={k}",
+                            )
+        finally:
+            torch._dynamo.reset()
+            torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = (
+                prev_skip
+            )
 
 
 if __name__ == "__main__":

@@ -31,10 +31,14 @@ three steps in a single parse/serialize round trip:
    ``stablehlo.while`` scan bodies). For each qualifying
    ``stablehlo.all_gather`` or ``stablehlo.reduce_scatter`` op:
 
-   - Reads ``replica_groups`` shape ``tensor<GxSxi64>`` to classify group size
-     ``S`` against ``ep_group_size`` (``SC0``) or ``fsdp_group_sizes``
-     (``SC1``), subject to ``min_bytes``, ``only_bf16``, and ``pin_ops`` from
-     ``DualSparseCoreConfig``.
+   - Classifies it from ``replica_groups : tensor<GxSxi64>``: EP (``SC0``) if
+     its groups are the ``ep``-axis groups of the registered ``sparse`` mesh,
+     otherwise FSDP (``SC1``) if ``S`` is in ``fsdp_group_sizes``. Matching
+     groups rather than sizes keeps EP and expert-FSDP collectives apart when
+     both axes have the same size (e.g. 256 ranks = ``efsdp=16 x ep=16``). If
+     no EP mesh is registered or the groups cannot be read, any ``S ==
+     ep_group_size`` is EP. Subject to ``min_bytes``, ``only_bf16``, and
+     ``pin_ops`` from ``DualSparseCoreConfig``.
    - Outlines the single collective op into a private ``func.func`` callee at
      the end of the module using ``op.clone()`` (automatically preserving
      attributes, reduction regions, bounded shapes, and debug ``loc(...)``).
@@ -49,6 +53,16 @@ XLA's ``SparseCoreManualOffload`` and ``ConfigureCollectivesInManualRegion``
 passes recognize those frontend attributes and compile each callee as an
 ``OFFLOAD_MANUAL`` program pinned strictly to ``SC0`` (EP) or ``SC1`` (FSDP),
 separating cross-mesh traffic onto independent SparseCores.
+
+Optional layout pinning (``layout_pin``): with ``"outer"``, the operand and
+result of each qualifying ``func.call`` are wrapped in the caller with
+row-major ``stablehlo.custom_call @LayoutConstraint`` ops (the form JAX's
+``with_layout_constraint`` lowers to), so XLA layout assignment keeps the
+default row-major layout across the manual-offload boundary instead of
+inserting relayout copies around the call. ``"both"`` also pins the helper
+argument and the collective result inside the callee. Only large ``bf16``
+tensors of rank >= 3 with TPU-tile-aligned minor dims, whose dims before the
+collective dim are all 1, are pinned; other collectives are outlined unpinned.
 
 Example (before -> after)::
 
@@ -91,7 +105,7 @@ and ``traverse_and_compile`` hook.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import json
 import math
@@ -162,16 +176,40 @@ def register_parallel_meshes(world_mesh, global_meshes, single_axis_meshes) -> N
   _REGISTERED_MESHES["single_axis_meshes"] = dict(single_axis_meshes)
 
 
+_LAYOUT_PIN_MODES = ("off", "outer", "both")
+_LAYOUT_SKIP_REASONS = (
+    "layout_skip_dtype",
+    "layout_skip_rank",
+    "layout_skip_dynamic",
+    "layout_skip_bytes",
+    "layout_skip_tiling",
+    "layout_skip_unparsed_dim",
+    "layout_skip_leading_dims",
+)
+
+
 @dataclass(frozen=True)
 class DualScPinConfig:
+  """Resolved pinning options (see ``DualSparseCoreConfig`` for semantics)."""
+
   ep_group_size: int = 16
   fsdp_group_sizes: frozenset[int] = frozenset({8, 32, 64, 128})
+  fsdp_group_sizes_auto: bool = False
   min_bytes: int = 262144
   only_bf16: bool = True
   pin_ag: bool = True
   pin_rs: bool = True
   pin_ep_rs: bool = False
   offload_small_ep_rs: bool = False
+  layout_pin: str = "off"
+  layout_pin_min_bytes: int = 2 * 1024 * 1024
+
+  def __post_init__(self):
+    if self.layout_pin not in _LAYOUT_PIN_MODES:
+      raise ValueError(
+          f"layout_pin must be one of {_LAYOUT_PIN_MODES}, got "
+          f"{self.layout_pin!r}"
+      )
 
   @classmethod
   def from_config(cls, config: "DualSparseCoreConfig") -> DualScPinConfig:
@@ -179,13 +217,89 @@ class DualScPinConfig:
     return cls(
         ep_group_size=config.ep_group_size,
         fsdp_group_sizes=frozenset(config.fsdp_group_sizes),
+        fsdp_group_sizes_auto=config.fsdp_group_sizes_auto,
         min_bytes=config.min_bytes,
         only_bf16=config.only_bf16,
         pin_ag="ag" in ops,
         pin_rs="rs" in ops,
         pin_ep_rs="ep_rs" in ops,
         offload_small_ep_rs=config.offload_small_ep_rs,
+        layout_pin=config.layout_pin,
+        layout_pin_min_bytes=config.layout_pin_min_bytes,
     )
+
+
+@dataclass(frozen=True)
+class DualScMeshGroups:
+  """Collective groups derived from the registered ``DeviceMesh``es.
+
+  Attributes:
+    ep_replica_groups: ``ep``-axis groups of the ``sparse`` mesh as sets of
+      partition IDs in the module's (post-remap, default device assignment)
+      coordinates, or ``None`` if there is no EP axis.
+    fsdp_group_sizes: ``{efsdp, dp_shard, world}`` sizes (each > 1), used when
+      ``fsdp_group_sizes_auto`` is set.
+  """
+
+  ep_replica_groups: frozenset[frozenset[int]] | None = None
+  fsdp_group_sizes: frozenset[int] = frozenset()
+
+
+def _mesh_axis_groups(mesh, axis_name: str) -> list[list[int]] | None:
+  """Returns the rank groups along ``axis_name`` of a ``DeviceMesh``-like."""
+  names = tuple(getattr(mesh, "mesh_dim_names", None) or ())
+  if axis_name not in names:
+    return None
+  ranks = np.asarray(mesh.mesh.tolist(), dtype=np.int64)
+  ax = names.index(axis_name)
+  gs = int(ranks.shape[ax])
+  return np.moveaxis(ranks, ax, -1).reshape(-1, gs).tolist()
+
+
+def _derive_mesh_groups(
+    global_meshes: Mapping[str, object],
+    rank_to_partition: Sequence[int],
+) -> DualScMeshGroups:
+  """Derives EP groups and automatic FSDP sizes from TorchTitan's meshes.
+
+  Args:
+    global_meshes: ``ParallelDims._global_meshes`` (uses ``"sparse"`` with axes
+      ``(..., "efsdp", "ep")`` and ``"dense"`` with a ``"dp_shard"`` axis).
+    rank_to_partition: maps each global rank to its partition ID in the
+      coordinates of the module's ``replica_groups``.
+
+  Returns:
+    The derived ``DualScMeshGroups``; missing meshes/axes are skipped.
+  """
+  w = len(rank_to_partition)
+  ep_groups = None
+  fsdp_sizes = {w} if w > 1 else set()
+  sparse_mesh = global_meshes.get("sparse")
+  dense_mesh = global_meshes.get("dense")
+  try:
+    if sparse_mesh is not None:
+      ep_rows = _mesh_axis_groups(sparse_mesh, "ep")
+      if ep_rows and len(ep_rows[0]) > 1:
+        ep_groups = frozenset(
+            frozenset(int(rank_to_partition[r]) for r in row) for row in ep_rows
+        )
+      efsdp_rows = _mesh_axis_groups(sparse_mesh, "efsdp")
+      if efsdp_rows and len(efsdp_rows[0]) > 1:
+        fsdp_sizes.add(len(efsdp_rows[0]))
+    if dense_mesh is not None:
+      dp_rows = _mesh_axis_groups(dense_mesh, "dp_shard")
+      if dp_rows and len(dp_rows[0]) > 1:
+        fsdp_sizes.add(len(dp_rows[0]))
+  except Exception:  # pylint: disable=broad-exception-caught
+    logger.warning(
+        "[dual_sc_collectives] Could not derive mesh groups; falling back to "
+        "size-based EP/FSDP classification.",
+        exc_info=True,
+    )
+    return DualScMeshGroups()
+  return DualScMeshGroups(
+      ep_replica_groups=ep_groups, fsdp_group_sizes=frozenset(fsdp_sizes)
+  )
 
 
 def _walk_ops(op) -> Iterator:
@@ -615,17 +729,44 @@ def _collect_runtime_da_inputs():
     pass
 
   _add_cand("default_da", default_da)
-  return default_da, candidates, expected_subgroups_by_gs, my_pg_groups_by_gs
+
+  # After remapping, `replica_groups` hold indices into `default_da`, so express
+  # the mesh-derived EP groups in the same coordinates.
+  dev_to_default_q = {dev: q for q, dev in enumerate(default_da)}
+  rank_to_q = [dev_to_default_q.get(d) for d in rank_to_dev]
+  mesh_groups = (
+      _derive_mesh_groups(global_meshes, rank_to_q)
+      if None not in rank_to_q
+      else DualScMeshGroups()
+  )
+  return (
+      default_da,
+      candidates,
+      expected_subgroups_by_gs,
+      my_pg_groups_by_gs,
+      mesh_groups,
+  )
 
 
-def _infer_and_remap_device_assignment_ir(ir, module) -> dict[str, object]:
+def _infer_and_remap_device_assignment_ir(
+    ir, module
+) -> tuple[dict[str, object], DualScMeshGroups | None]:
+  """Remaps ``module`` to the default DA; returns ``(da_info, mesh_groups)``."""
   runtime_inputs = _collect_runtime_da_inputs()
   if runtime_inputs is None:
-    return {"verified": True, "candidate": "single_device", "identity": True}
-  default_da, candidates, expected_subgroups_by_gs, my_pg_groups_by_gs = (
-      runtime_inputs
-  )
-  return _resolve_and_remap_device_assignment_ir(
+    return {
+        "verified": True,
+        "candidate": "single_device",
+        "identity": True,
+    }, None
+  (
+      default_da,
+      candidates,
+      expected_subgroups_by_gs,
+      my_pg_groups_by_gs,
+      mesh_groups,
+  ) = runtime_inputs
+  da_info = _resolve_and_remap_device_assignment_ir(
       ir,
       module,
       default_da=default_da,
@@ -633,6 +774,7 @@ def _infer_and_remap_device_assignment_ir(ir, module) -> dict[str, object]:
       expected_subgroups_by_gs=expected_subgroups_by_gs,
       my_pg_groups_by_gs=my_pg_groups_by_gs,
   )
+  return da_info, mesh_groups
 
 
 def _annotate_donated_inputs_ir(
@@ -735,24 +877,149 @@ def _resolve_pin_config(
   return DualScPinConfig.from_config(config)
 
 
-def _rewrite_dual_sc_collectives_ir(
-    ir,
-    func,
-    module,
-    config: DualScPinConfig | "DualSparseCoreConfig | None" = None,
-) -> dict[str, int]:
-  """Outlines qualifying EP (SC0) and FSDP (SC1) collectives in ``module`` in-place."""
-  pin_config = _resolve_pin_config(config)
+def _empty_stats(pin_config: DualScPinConfig) -> dict[str, int]:
   stats = {
       "sc0_ag": 0,
       "sc0_rs": 0,
       "sc1_ag": 0,
       "sc1_rs": 0,
       "sc_small_ep_rs": 0,
+      "ep_sized_non_ep": 0,
       "skipped_small_or_dtype": 0,
       "skipped_unmatched_group": 0,
       "skipped_unparsed": 0,
   }
+  if pin_config.layout_pin != "off":
+    stats["layout_pinned"] = 0
+    stats.update({reason: 0 for reason in _LAYOUT_SKIP_REASONS})
+  return stats
+
+
+def _is_ep_collective(
+    ir,
+    op,
+    group_size: int,
+    pin_config: DualScPinConfig,
+    ep_groups: frozenset[frozenset[int]] | None,
+) -> bool:
+  """Returns whether a collective belongs to the EP axis (``SC0``).
+
+  With mesh-derived ``ep_groups``, a collective of size ``ep_group_size`` is EP
+  only if every row of its ``replica_groups`` is an EP-axis group, which
+  separates EP from expert-FSDP collectives of equal group size. Without
+  ``ep_groups``, or if ``replica_groups`` cannot be read, any collective of
+  size ``ep_group_size`` is EP.
+  """
+  if group_size != pin_config.ep_group_size:
+    return False
+  if ep_groups is None:
+    return True
+  rows = _read_dense_int_matrix(ir, op.attributes["replica_groups"])
+  if rows is None or rows.size == 0:
+    return True
+  return all(frozenset(row) in ep_groups for row in rows.tolist())
+
+
+def _layout_pin_skip_reason(
+    ir, op, max_bytes: int, pin_config: DualScPinConfig
+) -> str | None:
+  """Returns ``None`` if ``op`` qualifies for layout pinning, else why not."""
+  dims_list = []
+  for ty in (op.operands[0].type, op.results[0].type):
+    rt = ir.RankedTensorType(ty)
+    if str(rt.element_type) != "bf16":
+      return "layout_skip_dtype"
+    dims_list.append([int(d) for d in rt.shape])
+  in_dims, out_dims = dims_list
+  rank = len(in_dims)
+  if rank < 3 or len(out_dims) != rank:
+    return "layout_skip_rank"
+  dyn_size = ir.ShapedType.get_dynamic_size()
+  if any(d == dyn_size or d < 0 for d in in_dims + out_dims):
+    return "layout_skip_dynamic"
+  if max_bytes < pin_config.layout_pin_min_bytes:
+    return "layout_skip_bytes"
+  # Minor dims must be multiples of the (8, 128) TPU tile.
+  if any(dims[-1] % 128 or dims[-2] % 8 for dims in (in_dims, out_dims)):
+    return "layout_skip_tiling"
+  dim_attr = (
+      "all_gather_dim"
+      if op.name == "stablehlo.all_gather"
+      else "scatter_dimension"
+  )
+  try:
+    coll_dim = ir.IntegerAttr(op.attributes[dim_attr]).value
+  except (KeyError, TypeError, ValueError):
+    return "layout_skip_unparsed_dim"
+  if not 0 <= coll_dim < rank:
+    return "layout_skip_unparsed_dim"
+  # Row-major then keeps each shard a contiguous slab of the full tensor.
+  if any(d != 1 for dims in (in_dims, out_dims) for d in dims[:coll_dim]):
+    return "layout_skip_leading_dims"
+  return None
+
+
+def _layout_constraint(ir, value):
+  """Wraps ``value`` in a row-major ``stablehlo.custom_call @LayoutConstraint``.
+
+  Emits the same op as JAX's ``with_layout_constraint(x,
+  Layout(major_to_minor=range(rank)))``: ``result_layouts`` is minor-to-major
+  ``[r-1, ..., 0]`` (row-major) and ``operand_layouts`` is ``[0, ..., r-1]``.
+  Must be called under an ``ir.InsertionPoint`` and ``ir.Location``.
+  """
+  rank = len(ir.RankedTensorType(value.type).shape)
+
+  def _layout(dims) -> object:
+    return ir.DenseIntElementsAttr.get(
+        np.asarray(list(dims), dtype=np.int64), type=ir.IndexType.get()
+    )
+
+  op = ir.Operation.create(
+      "stablehlo.custom_call",
+      results=[value.type],
+      operands=[value],
+      attributes={
+          "call_target_name": ir.StringAttr.get("LayoutConstraint"),
+          "backend_config": ir.StringAttr.get(""),
+          "operand_layouts": ir.ArrayAttr.get([_layout(range(rank))]),
+          "result_layouts": ir.ArrayAttr.get(
+              [_layout(range(rank - 1, -1, -1))]
+          ),
+      },
+  )
+  return op.results[0]
+
+
+def _rewrite_dual_sc_collectives_ir(
+    ir,
+    func,
+    module,
+    config: DualScPinConfig | "DualSparseCoreConfig | None" = None,
+    mesh_groups: DualScMeshGroups | None = None,
+) -> dict[str, int]:
+  """Outlines qualifying EP (SC0) and FSDP (SC1) collectives in ``module``.
+
+  Args:
+    ir: ``jaxlib.mlir.ir`` module.
+    func: ``jaxlib.mlir.dialects.func`` module.
+    module: parsed ``ir.Module`` rewritten in-place.
+    config: pinning options.
+    mesh_groups: mesh-derived EP groups (in ``module``'s partition coordinates)
+      and automatic FSDP sizes; ``None`` uses the size-based rules only.
+
+  Returns:
+    Per-category counts of outlined and skipped collectives.
+  """
+  pin_config = _resolve_pin_config(config)
+  stats = _empty_stats(pin_config)
+  ep_groups = mesh_groups.ep_replica_groups if mesh_groups else None
+  fsdp_sizes = pin_config.fsdp_group_sizes
+  if (
+      pin_config.fsdp_group_sizes_auto
+      and mesh_groups is not None
+      and mesh_groups.fsdp_group_sizes
+  ):
+    fsdp_sizes = mesh_groups.fsdp_group_sizes
 
   # Snapshot candidate collectives before appending helper functions to
   # `module.body`, so cloned ops inside helpers are never revisited.
@@ -793,13 +1060,14 @@ def _rewrite_dual_sc_collectives_ir(
 
     max_bytes = max(in_info[0], out_info[0])
     dtype = in_info[1]
+    is_ep = _is_ep_collective(ir, op, group_size, pin_config, ep_groups)
 
     # Small EP f32 router-score reduce-scatter (e.g. f32[65536,10] -> f32[4096,10])
     # otherwise falls back to a synchronous TensorCore barrier. Outlining with
     # sparseoffload bypasses XLA's size check so it runs asynchronously on SC.
     is_small_ep_rs = (
         can_small_ep_rs
-        and group_size == pin_config.ep_group_size
+        and is_ep
         and dtype == "f32"
         and max_bytes < pin_config.min_bytes
     )
@@ -812,8 +1080,7 @@ def _rewrite_dual_sc_collectives_ir(
       stats["sc_small_ep_rs"] += 1
     else:
       if op_kind == "reduce_scatter" and not (
-          pin_config.pin_rs
-          or (pin_config.pin_ep_rs and group_size == pin_config.ep_group_size)
+          pin_config.pin_rs or (pin_config.pin_ep_rs and is_ep)
       ):
         continue
       if max_bytes < pin_config.min_bytes or (
@@ -822,9 +1089,11 @@ def _rewrite_dual_sc_collectives_ir(
         stats["skipped_small_or_dtype"] += 1
         continue
 
-      if group_size == pin_config.ep_group_size:
+      if not is_ep and group_size == pin_config.ep_group_size:
+        stats["ep_sized_non_ep"] += 1
+      if is_ep:
         core_id = 0
-      elif group_size in pin_config.fsdp_group_sizes:
+      elif group_size in fsdp_sizes:
         core_id = 1
       else:
         stats["skipped_unmatched_group"] += 1
@@ -837,14 +1106,30 @@ def _rewrite_dual_sc_collectives_ir(
       fn_counter += 1
       stats[f"sc{core_id}_{tag}"] += 1
 
+    pin_outer = False
+    if pin_config.layout_pin != "off":
+      skip_reason = _layout_pin_skip_reason(ir, op, max_bytes, pin_config)
+      if skip_reason is None:
+        pin_outer = True
+        stats["layout_pinned"] += 1
+      else:
+        stats[skip_reason] += 1
+    pin_inner = pin_outer and pin_config.layout_pin == "both"
+
     fn_type = ir.FunctionType.get([operand.type], [result.type])
     with ir.InsertionPoint(module.body), op.location:
       helper = func.FuncOp(fn_name, fn_type, visibility="private")
       entry = helper.add_entry_block(arg_locs=[op.location])
       with ir.InsertionPoint(entry):
+        coll_in = entry.arguments[0]
+        if pin_inner:
+          coll_in = _layout_constraint(ir, coll_in)
         cloned = op.clone()
-        cloned.operation.replace_uses_of_with(operand, entry.arguments[0])
-        func.ReturnOp([cloned.results[0]])
+        cloned.operation.replace_uses_of_with(operand, coll_in)
+        helper_out = cloned.results[0]
+        if pin_inner:
+          helper_out = _layout_constraint(ir, helper_out)
+        func.ReturnOp([helper_out])
 
     backend_cfg_json = json.dumps(
         {
@@ -855,14 +1140,18 @@ def _rewrite_dual_sc_collectives_ir(
         }
     )
     with ir.InsertionPoint(op), op.location:
-      call = func.CallOp(helper, [operand])
+      call_in = _layout_constraint(ir, operand) if pin_outer else operand
+      call = func.CallOp(helper, [call_in])
       call.operation.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(
           {
               "_xla_compute_type": ir.StringAttr.get("sparseoffload"),
               "backend_config": ir.StringAttr.get(backend_cfg_json),
           }
       )
-    result.replace_all_uses_with(call.results[0])
+      call_out = call.results[0]
+      if pin_outer:
+        call_out = _layout_constraint(ir, call_out)
+    result.replace_all_uses_with(call_out)
     op.erase()
 
   if stats["skipped_unparsed"] > 0:
@@ -875,6 +1164,16 @@ def _rewrite_dual_sc_collectives_ir(
   return stats
 
 
+def _total_pinned(stats: dict[str, int]) -> int:
+  return (
+      stats["sc0_ag"]
+      + stats["sc0_rs"]
+      + stats["sc1_ag"]
+      + stats["sc1_rs"]
+      + stats["sc_small_ep_rs"]
+  )
+
+
 def rewrite_mlir_module(
     mlir_text: str,
     *,
@@ -884,39 +1183,30 @@ def rewrite_mlir_module(
 ) -> tuple[str, dict[str, object], dict[str, int]]:
   """Runs donation, DA remap, and Dual-SC outlining in a single MLIR IR pass.
 
+  With ``remap_device_assignment``, EP groups and automatic FSDP sizes are
+  derived from the registered meshes; otherwise only size-based rules apply.
+
   Returns:
     ``(rewritten_mlir_text, da_info, pin_stats)``
   """
+  pin_config = _resolve_pin_config(config)
   ir, func, jm = _import_mlir()
   with jm.make_ir_context(), ir.Location.unknown():
     module = ir.Module.parse(mlir_text)
     if donated_inputs:
       _annotate_donated_inputs_ir(ir, func, module, donated_inputs)
+    mesh_groups = None
     if remap_device_assignment:
-      da_info = _infer_and_remap_device_assignment_ir(ir, module)
+      da_info, mesh_groups = _infer_and_remap_device_assignment_ir(ir, module)
       if not da_info.get("verified", False):
-        return mlir_text, da_info, {
-            "sc0_ag": 0,
-            "sc0_rs": 0,
-            "sc1_ag": 0,
-            "sc1_rs": 0,
-            "sc_small_ep_rs": 0,
-            "skipped_small_or_dtype": 0,
-            "skipped_unmatched_group": 0,
-            "skipped_unparsed": 0,
-        }
+        return mlir_text, da_info, _empty_stats(pin_config)
     else:
       da_info = {"verified": True, "candidate": "skipped", "identity": True}
 
-    stats = _rewrite_dual_sc_collectives_ir(ir, func, module, config=config)
-    total_pinned = (
-        stats["sc0_ag"]
-        + stats["sc0_rs"]
-        + stats["sc1_ag"]
-        + stats["sc1_rs"]
-        + stats["sc_small_ep_rs"]
+    stats = _rewrite_dual_sc_collectives_ir(
+        ir, func, module, config=pin_config, mesh_groups=mesh_groups
     )
-    if total_pinned == 0:
+    if _total_pinned(stats) == 0:
       return mlir_text, da_info, stats
     module.operation.verify()
     return (
@@ -999,7 +1289,7 @@ def infer_and_remap_device_assignment_in_mlir(
   ir, _func, jm = _import_mlir()
   with jm.make_ir_context(), ir.Location.unknown():
     module = ir.Module.parse(mlir_text)
-    da_info = _infer_and_remap_device_assignment_ir(ir, module)
+    da_info, _ = _infer_and_remap_device_assignment_ir(ir, module)
     if not da_info.get("verified", False) or da_info.get("identity", False):
       return mlir_text, da_info
     module.operation.verify()
@@ -1012,20 +1302,19 @@ def infer_and_remap_device_assignment_in_mlir(
 def rewrite_mlir_dual_sc_collectives(
     mlir_text: str,
     config: DualScPinConfig | "DualSparseCoreConfig | None" = None,
+    mesh_groups: DualScMeshGroups | None = None,
 ) -> tuple[str, dict[str, int]]:
-  """Outlines EP (SC0) and FSDP (SC1) collectives into manual-offload calls."""
+  """Outlines EP (SC0) and FSDP (SC1) collectives into manual-offload calls.
+
+  ``mesh_groups`` must be in ``mlir_text``'s ``replica_groups`` coordinates.
+  """
   ir, func, jm = _import_mlir()
   with jm.make_ir_context(), ir.Location.unknown():
     module = ir.Module.parse(mlir_text)
-    stats = _rewrite_dual_sc_collectives_ir(ir, func, module, config=config)
-    total_pinned = (
-        stats["sc0_ag"]
-        + stats["sc0_rs"]
-        + stats["sc1_ag"]
-        + stats["sc1_rs"]
-        + stats["sc_small_ep_rs"]
+    stats = _rewrite_dual_sc_collectives_ir(
+        ir, func, module, config=config, mesh_groups=mesh_groups
     )
-    if total_pinned == 0:
+    if _total_pinned(stats) == 0:
       return mlir_text, stats
     module.operation.verify()
     return (

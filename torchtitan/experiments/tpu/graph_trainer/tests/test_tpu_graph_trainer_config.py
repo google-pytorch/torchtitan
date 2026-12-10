@@ -2786,6 +2786,30 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "graph_split"):
       apply_tpu_graph_trainer_model_transforms(bad_split)
 
+  def test_dual_sc_collectives_layout_pin_and_auto_sizes_config(self) -> None:
+    defaults = graph_trainer_qwen3_debugmodel().compile.dual_sc_collectives
+    self.assertEqual(defaults.layout_pin, "off")
+    self.assertFalse(defaults.fsdp_group_sizes_auto)
+    self.assertEqual(defaults.layout_pin_min_bytes, 2 * 1024 * 1024)
+
+    config = graph_trainer_qwen3_debugmodel()
+    config.compile.dual_sc_collectives.enabled = True
+    config.compile.dual_sc_collectives.fsdp_group_sizes_auto = True
+    config.compile.dual_sc_collectives.layout_pin = "outer"
+    apply_tpu_graph_trainer_model_transforms(config)
+
+    bad_mode = graph_trainer_qwen3_debugmodel()
+    bad_mode.compile.dual_sc_collectives.layout_pin = typing.cast(
+        typing.Any, "inner"
+    )
+    with self.assertRaisesRegex(ValueError, "layout_pin"):
+      apply_tpu_graph_trainer_model_transforms(bad_mode)
+
+    bad_bytes = graph_trainer_qwen3_debugmodel()
+    bad_bytes.compile.dual_sc_collectives.layout_pin_min_bytes = -1
+    with self.assertRaisesRegex(ValueError, "layout_pin_min_bytes"):
+      apply_tpu_graph_trainer_model_transforms(bad_bytes)
+
 
 if __name__ == "__main__":
   absltest.main()

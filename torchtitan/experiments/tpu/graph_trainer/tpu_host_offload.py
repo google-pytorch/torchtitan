@@ -41,7 +41,10 @@ from torchtitan.experiments.graph_trainer.memory_policy import (
     _full_memory_policy_pass,
 )
 from torchtitan.experiments.graph_trainer.registry import register_memory_policy
-from torchtitan.experiments.tpu.components.remat_regions import REMAT_REGION
+from torchtitan.experiments.tpu.components.remat_regions import (
+    LAYER_OUTPUT,
+    REMAT_REGION,
+)
 from torchtitan.tools.logging import logger
 
 _SCAN_HOP = torch.ops.higher_order.scan
@@ -161,10 +164,13 @@ def _reload_body_slice(body: torch.fx.GraphModule, index: int) -> None:
     placeholder would copy the whole stack back every iteration.
     """
     param = _placeholder(body, index)
-    whole = param.meta["val"].numel()
+    # One row of the [n_layers, ...] stack. Compared with the row, not with the
+    # whole stack, so a one-layer scan (whose row is the whole stack) still
+    # passes, e.g. a model scanned in segments with a single dense layer.
+    row = param.meta["val"].numel() // param.meta["val"].shape[0]
     users = list(param.users)
     if not users or any(
-        u.meta.get("val") is None or u.meta["val"].numel() >= whole for u in users
+        u.meta.get("val") is None or u.meta["val"].numel() > row for u in users
     ):
         raise RuntimeError(
             f"scan offload: the backward body reads {param.name} whole, not one "
@@ -234,15 +240,29 @@ def _offload_one(
     )
 
 
+def _scan_output_stack(fwd_scan: Node, index: int) -> Node | None:
+    stacks = [
+        u for u in fwd_scan.users
+        if u.target is operator.getitem and u.args[1] == index
+    ]
+    return stacks[0] if len(stacks) == 1 else None
+
+
 def offload_scan_activations(
-    gm: torch.fx.GraphModule, names: tuple[str, ...] = (SAVED_CARRY,)
+    gm: torch.fx.GraphModule,
+    names: tuple[str, ...] = (SAVED_CARRY,),
+    *,
+    min_bytes: int = 0,
+    skip_last_layer_output: bool = False,
 ) -> torch.fx.GraphModule:
     """Move each forward scan's saves named in ``names`` to host, inside the loops.
 
-    Raises if a name matches no save: asking for the offload and silently not
-    getting it gives a correct run at the wrong memory.
+    Raises if a name matches no save, or if a forward scan saves no carry:
+    asking for the offload and silently not getting it gives a correct run at
+    the wrong memory.
     """
     found = dict.fromkeys(names, 0)
+    no_carry = []  # Forward scans that save no carry, e.g. one of two segments.
     num_forward_scans = 0
     for node in gm.graph.find_nodes(op="call_function", target=_SCAN_HOP):
         if _is_backward_node(node):
@@ -254,9 +274,38 @@ def offload_scan_activations(
             saved = [i for i, o in enumerate(outs) if _is_named_save(body, o, name)]
             if name == SAVED_CARRY and len(saved) > 1:
                 raise RuntimeError(f"scan offload: {node.name} saves its carry twice")
-            for index in saved:
-                _offload_one(gm, node, index, name)
+            if name == SAVED_CARRY and not saved:
+                no_carry.append(node.name)
+            for pos_in_saved, index in enumerate(saved):
                 found[name] += 1
+                if (
+                    name == LAYER_OUTPUT
+                    and skip_last_layer_output
+                    and len(saved) > 1
+                    and pos_in_saved == len(saved) - 1
+                ):
+                    logger.info(
+                        "scan offload: keeping last %s (idx=%d) in HBM",
+                        LAYER_OUTPUT,
+                        index,
+                    )
+                    continue
+                if name != SAVED_CARRY and min_bytes > 0:
+                    stack = _scan_output_stack(node, index)
+                    if stack is not None and isinstance(
+                        stack.meta.get("val"), torch.Tensor
+                    ):
+                        nbytes = _tensor_bytes(stack.meta["val"])
+                        if nbytes < min_bytes:
+                            logger.info(
+                                "scan offload: keeping small %s %s (%.2f MiB < %.2f MiB) in HBM",
+                                name,
+                                stack.name,
+                                nbytes / (1024**2),
+                                min_bytes / (1024**2),
+                            )
+                            continue
+                _offload_one(gm, node, index, name)
     if not num_forward_scans:
         raise RuntimeError(
             "scan offload found no forward scan; it needs "
@@ -266,6 +315,11 @@ def offload_scan_activations(
         raise RuntimeError(
             f"scan offload: {num_forward_scans} forward scans, none saves its "
             "carry (is the layer input recomputed instead of saved?)"
+        )
+    if no_carry:
+        raise RuntimeError(
+            f"scan offload: forward scan(s) {no_carry} of {num_forward_scans} "
+            "save no carry (is the layer input recomputed instead of saved?)"
         )
     missing = [name for name, count in found.items() if not count]
     if missing:
@@ -288,5 +342,10 @@ def _full_and_scan_offload_memory_policy_pass(
     saves no region.
     """
     _full_memory_policy_pass(gm, config=config)
-    offload_scan_activations(gm, tuple(config.compile.scan_offload))
+    offload_scan_activations(
+        gm,
+        tuple(config.compile.scan_offload),
+        min_bytes=config.compile.scan_offload_min_bytes,
+        skip_last_layer_output=config.compile.scan_offload_skip_last_layer_output,
+    )
     return gm

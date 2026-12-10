@@ -141,6 +141,31 @@ def roe_gather_out_2d(cap: int, itemsize: int, zero_pad_tail: bool) -> bool:
   return not zero_pad_tail and cap >= row_tile and cap % row_tile == 0
 
 
+def roe_3d_tokens_unpadded(hidden_dim: int, itemsize: int) -> bool:
+  """Whether the 3D ``[T, D // 128, 128]`` token view tiles without padding.
+
+  XLA tiles the last two dims of a 3D array in ``(packed rows, 128)`` tiles
+  (8 rows for 32-bit dtypes, 16 for 16-bit; see ``_packed_row_tile``). When
+  ``D // 128`` is not a multiple of that tile the second-minor dim is padded,
+  so EP collectives on the 3D view would move up to ``tile / (D // 128)``
+  times the bytes of the compact 2D ``[T, D]`` view. The Ring-of-Experts
+  dispatcher's automatic ``roe_3d_tokens`` (``None``) picks the 3D view only
+  when this holds.
+
+  This is a tile-padding rule, not a general performance rule: it avoids
+  padded ICI bytes when ``(D // 128) % packed_row_tile != 0``. Models where
+  3D pads (e.g. BF16 ``D = 7168``) may still prefer forcing
+  ``roe_3d_tokens=True`` if the relayout savings outweigh the padding. It is
+  also a conservative heuristic based on the kernels' packed row tile rather
+  than a guarantee of the HBM layout XLA picks for the 3D view: if XLA uses a
+  smaller row tile, some shapes rejected here would also be unpadded and just
+  keep the (correct) 2D view.
+  """
+  if hidden_dim <= 0 or hidden_dim % 128:
+    return False
+  return (hidden_dim // 128) % _packed_row_tile(itemsize) == 0
+
+
 def safe_reduce_block_size(
     hidden_dim: int,
     itemsize: int,
@@ -202,8 +227,8 @@ def _sort_slots_by_expert(
 ) -> tuple[jax.Array, jax.Array]:
   """Stable sort of the routed slots by expert id, padding routes last.
 
-  A router that masks padding tokens (``token_mask``) marks their routes with
-  an id past the last expert (``num_experts + 1``). They are clamped to the
+  A router that masks padding tokens (``padding_mask_T``) marks their routes
+  with an id past the last expert (``num_experts + 1``). They are clamped to the
   sentinel ``num_experts`` so they sort after every real expert, take no slot
   in any rank's window and count toward no expert. The packed sort key must
   also reserve the sentinel's bits: with ``max_key = num_experts - 1`` an id of
@@ -1176,15 +1201,8 @@ def _roe_window_routing_metadata(
     num_out_tokens: int,
     cap: int,
     reduce_block_size: int,
-) -> tuple[
-    jax.Array,
-    jax.Array,
-    jax.Array,
-    jax.Array,
-    jax.Array,
-    jax.Array,
-    jax.Array,
-]:
+    with_overflow: bool = False,
+) -> tuple[jax.Array, ...]:
   """Ring-of-Experts routing keeping only this shard's ``[cap]`` window.
 
   Every table after the expert sort covers only this rank's window
@@ -1193,6 +1211,20 @@ def _roe_window_routing_metadata(
   ``start`` is 0, so the reduce metadata sorts and scans ``cap`` instead of
   ``M = G * top_k`` slots. The gather and reduce outputs are bitwise identical
   to the full-``M`` version.
+
+  With ``with_overflow=True`` (``ep_overflow_mode="chunked"``) three more
+  outputs, from the same expert sort, describe the routes past ``cap`` for
+  the overflow tail (``components/ep_overflow.py``):
+
+  - ``slot_order_M`` (int32 ``[M]``): the full expert-sorted slot order.
+  - ``unclamped_group_sizes_e`` (int32 ``[e]``): this rank's per-local-expert
+    route counts before the ``cap`` clamp.
+  - ``overflow_start_count_2`` (int32 ``[2]``): ``[start, unclamped_count]``,
+    the absolute offset of this rank's first sorted slot in ``slot_order_M``
+    and its number of local routes. Tail window ``j >= 1`` covers
+    ``slot_order_M[start + j * cap : start + (j + 1) * cap]``.
+
+  The first seven outputs are identical in both modes.
   """
   sorted_experts_M, slot_order_M = _sort_slots_by_expert(
       ids_flat_M, num_experts
@@ -1213,9 +1245,10 @@ def _roe_window_routing_metadata(
 
   # Rows past `count` hold other shards' slots or padding; every consumer
   # masks them with `count`.
+  slot_order_i32_M = slot_order_M.astype(jnp.int32)
   if ids_flat_M.shape[0] > 0:
     window_slot_order_cap = jax.lax.dynamic_slice_in_dim(
-        jnp.pad(slot_order_M.astype(jnp.int32), (0, cap)), start, cap, axis=0
+        jnp.pad(slot_order_i32_M, (0, cap)), start, cap, axis=0
     )
   else:
     window_slot_order_cap = jnp.zeros((cap,), dtype=jnp.int32)
@@ -1231,7 +1264,7 @@ def _roe_window_routing_metadata(
   )
   # Tables are sliced to this shard's [cap] window, so window start is always 0.
   start_count_2 = jnp.stack([jnp.int32(0), count]).astype(jnp.int32)
-  return (
+  outputs = (
       local_group_sizes_e,
       token_ids_sorted_cap,
       window_slot_order_cap,
@@ -1239,6 +1272,16 @@ def _roe_window_routing_metadata(
       meta.src_rows,
       meta.tokens,
       meta.blocks,
+  )
+  if not with_overflow:
+    return outputs
+  unclamped_group_sizes_e = jnp.diff(local_offsets_ep1).astype(jnp.int32)
+  unclamped_count = local_offsets_ep1[local_num_experts] - start
+  overflow_start_count_2 = jnp.stack([start, unclamped_count]).astype(jnp.int32)
+  return outputs + (
+      slot_order_i32_M,
+      unclamped_group_sizes_e,
+      overflow_start_count_2,
   )
 
 
@@ -1272,6 +1315,41 @@ def _roe_routing_metadata_tpu(
       num_out_tokens=num_out_tokens,
       cap=cap,
       reduce_block_size=reduce_block_size,
+  )
+
+
+@pallas.jax_op("tt_moe::roe_routing_metadata_with_overflow")
+def _roe_routing_metadata_with_overflow_tpu(
+    ids_flat_M: jax.Array,
+    ep_rank_1: jax.Array,
+    num_experts: int,
+    ep_size: int,
+    top_k: int,
+    num_out_tokens: int,
+    cap: int,
+    reduce_block_size: int,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  return _roe_window_routing_metadata(
+      ids_flat_M,
+      ep_rank_1,
+      num_experts=num_experts,
+      ep_size=ep_size,
+      top_k=top_k,
+      num_out_tokens=num_out_tokens,
+      cap=cap,
+      reduce_block_size=reduce_block_size,
+      with_overflow=True,
   )
 
 
@@ -1668,6 +1746,53 @@ def roe_compute_routing(
   )
 
 
+def roe_compute_routing_with_overflow(
+    ids_flat_M: torch.Tensor,
+    ep_rank_1: torch.Tensor,
+    *,
+    num_experts: int,
+    ep_size: int,
+    top_k: int,
+    num_out_tokens: int,
+    cap: int,
+    reduce_block_size: int,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+  """``roe_compute_routing`` plus the overflow tail's tables, on TPU.
+
+  The first seven outputs equal ``roe_compute_routing``'s (window-relative
+  chunk 0). The last three are ``slot_order_M`` (int32 ``[M]``),
+  ``unclamped_group_sizes_e`` (int32 ``[e]``), and
+  ``overflow_start_count_2`` (int32 ``[2]``: the absolute window start in
+  ``slot_order_M`` and the unclamped local route count); see
+  ``_roe_window_routing_metadata``. One expert sort serves both.
+  """
+  if ids_flat_M.dtype != torch.int32:
+    ids_flat_M = ids_flat_M.to(torch.int32)
+  if ep_rank_1.dtype != torch.int32:
+    ep_rank_1 = ep_rank_1.to(torch.int32)
+  return _roe_routing_metadata_with_overflow_tpu(
+      ids_flat_M.contiguous(),
+      ep_rank_1.contiguous(),
+      num_experts,
+      ep_size,
+      top_k,
+      num_out_tokens,
+      cap,
+      reduce_block_size,
+  )
+
+
 class _RoESortGather(torch.autograd.Function):
   """Gathers ``x_all_GD`` into ``[cap, D]`` with TC gather-reduce backward.
 
@@ -1898,6 +2023,7 @@ def roe_gather_row_scales(
 
 __all__ = [
     "SCALE_DSCORE_BLOCK_ROWS",
+    "roe_3d_tokens_unpadded",
     "roe_compute_routing",
     "roe_gather_out_2d",
     "roe_gather_row_scales",

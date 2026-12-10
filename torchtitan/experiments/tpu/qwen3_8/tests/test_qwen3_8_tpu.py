@@ -14,6 +14,7 @@ Covers:
 
 import copy
 import dataclasses
+import os
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -21,7 +22,10 @@ import torch
 import torch.nn.functional as F
 from torchtitan.config.manager import ConfigManager
 from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel
-from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExpertsConverter
+from torchtitan.experiments.tpu.components.grouped_experts import (
+    TpuGroupedExperts,
+    TpuGroupedExpertsConverter,
+)
 from torchtitan.experiments.tpu.components.token_dispatcher import TpuAllToAllTokenDispatcher
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.qwen3_5 import use_tpu_modules
@@ -394,6 +398,9 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
       "qwen38_debugmodel",
       "qwen38_moe_debugmodel",
       "qwen38_moe_debugmodel_ep8",
+      "qwen38_2_4t_a95b_proxy",
+      "qwen38_2_4t_a95b_proxy_tpu7x",
+      "qwen38_2_4t_a95b_proxy_tpu7x_8l",
   )
   def test_recipe_parses(self, config_name: str):
     cfg = ConfigManager().parse_args([
@@ -443,10 +450,171 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     for dispatcher_config in dispatchers:
       self.assertLessEqual(2, dispatcher_config.top_k)
       self.assertEqual(dispatcher_config.ep_transport, "ragged_all_to_all")
+      self.assertIsNone(dispatcher_config.ep_capacity_factor)
       dispatcher = dispatcher_config.build()
       # pylint: disable-next=protected-access
       resolved = dispatcher._resolve_ep_transport(2, x_TD)
       self.assertEqual(resolved, "ragged_all_to_all")
+
+
+  @parameterized.parameters(
+      "qwen38_2_4t_a95b_proxy",
+      "qwen38_2_4t_a95b_proxy_tpu7x",
+      "qwen38_2_4t_a95b_proxy_tpu7x_8l",
+  )
+  def test_proxies_hold_the_full_models_experts_per_rank(self, config_name):
+    """Proxies keep 8 routed experts per EP rank, as EP=64 on 512 experts."""
+    cfg = getattr(config_registry, config_name)()
+    moes = [m for _, m, _, _ in cfg.model_spec.model.traverse(MoE.Config)]
+    self.assertNotEmpty(moes)
+    for moe in moes:
+      self.assertEqual(
+          moe.num_experts // cfg.parallelism.expert_parallel_degree, 8
+      )
+      self.assertEqual(moe.router.gate.out_features, moe.num_experts)
+    dispatchers = list(
+        cfg.model_spec.model.traverse(TpuAllToAllTokenDispatcher.Config)
+    )
+    self.assertNotEmpty(dispatchers)
+    for _, dispatcher, _, _ in dispatchers:
+      self.assertEqual(dispatcher.ep_capacity_factor, 2.0)
+    if config_name == "qwen38_2_4t_a95b_proxy":
+      self.assertNotIn("xla_tpu_scoped_vmem_limit_kib", cfg.libtpu_init_flags)
+
+  # Representative TPU7x 4x4x4 proxy launch argument sets.
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="_job_a_smoke",
+          args=[
+              "--config=qwen38_2_4t_a95b_proxy_tpu7x",
+              "--dump_folder=/data/qwen38/job-a/smoke",
+              "--training.steps=1",
+              "--metrics.log_freq=1",
+          ],
+      ),
+      dict(
+          testcase_name="_job_a",
+          args=[
+              "--config=qwen38_2_4t_a95b_proxy_tpu7x",
+              "--dump_folder=/data/qwen38/job-a/main",
+              "--training.steps=10",
+              "--metrics.log_freq=1",
+              "--metrics.enable_tensorboard",
+              "--profiler.enable_profiling",
+              "--profiler.profile_freq=8",
+              "--profiler.profiler_warmup=3",
+              "--profiler.profiler_active=1",
+          ],
+      ),
+      dict(
+          testcase_name="_job_b_point",
+          args=[
+              "--config=qwen38_2_4t_a95b_proxy_tpu7x_8l",
+              "--dump_folder=/data/qwen38/job-b/8l-t2048-float32",
+              "--training.steps=10",
+              "--metrics.log_freq=1",
+              "--metrics.enable_tensorboard",
+              "--training.max_context_length=2048",
+              "--training.num_tokens_per_microbatch_per_dp_rank=2048",
+              "--training.dtype=float32",
+          ],
+      ),
+  )
+  def test_launch_configs_parse(self, args):
+    cfg = ConfigManager().parse_args(
+        ["--module", "torchtitan.experiments.tpu.qwen3_8", *args]
+    )
+    self.assertEqual(cfg.parallelism.expert_parallel_degree, 64)
+    self.assertEqual(
+        cfg.training.num_tokens_per_microbatch_per_dp_rank,
+        cfg.training.max_context_length,
+    )
+    # A --training.max_context_length override does not resize the model's
+    # RoPE table; positions past it fail at run time.
+    self.assertGreaterEqual(
+        cfg.model_spec.max_context_length, cfg.training.max_context_length
+    )
+    self.assertIn("xla_tpu_scoped_vmem_limit_kib", cfg.libtpu_init_flags)
+    # The XLA grouped matmul overflows TPU7x VMEM at these shapes.
+    expert_configs = list(
+        cfg.model_spec.model.traverse(TpuGroupedExperts.Config)
+    )
+    self.assertNotEmpty(expert_configs)
+    for _, experts, _, _ in expert_configs:
+      self.assertTrue(experts.use_pallas_grouped_mm)
+      self.assertEqual(experts.pallas_grouped_mm_tile_k, 2048)
+      # The default 128x128x128 dWeight tiles are ~50x slower at these shapes.
+      self.assertEqual(experts.pallas_grouped_mm_tgmm_tiling, (512, 2048, 2048))
+
+  def test_2_4t_a95b_scan_tpu7x(self):
+    cfg = ConfigManager().parse_args([
+        "--module",
+        "torchtitan.experiments.tpu.qwen3_8",
+        "--config",
+        "qwen38_2_4t_a95b_scan_tpu7x",
+    ])
+    self.assertEqual(cfg.model_spec.name, "qwen3_8")
+    self.assertEqual(len(cfg.model_spec.model.layers), 92)
+    self.assertTrue(cfg.compile.use_scan_layers)
+    self.assertTrue(cfg.parallelism.enable_tpu_topo_mesh)
+    self.assertEqual(cfg.parallelism.expert_parallel_degree, 16)
+    self.assertEqual(cfg.parallelism.fsdp_reshard_after_forward, "always")
+    self.assertEqual(cfg.tpu_config.ep_transport, "ragged_all_to_all")
+    self.assertEqual(cfg.tpu_config.ep_token_chunks, 2)
+    self.assertIn("xla_tpu_scoped_vmem_limit_kib", cfg.libtpu_init_flags)
+    moes = list(cfg.model_spec.model.traverse(MoE.Config))
+    self.assertNotEmpty(moes)
+    for _, moe, _, _ in moes:
+      self.assertIsNone(moe.load_balance_coeff)
+    dispatchers = list(
+        cfg.model_spec.model.traverse(TpuAllToAllTokenDispatcher.Config)
+    )
+    self.assertNotEmpty(dispatchers)
+    for _, dispatcher, _, _ in dispatchers:
+      self.assertEqual(dispatcher.ep_transport, "ragged_all_to_all")
+      self.assertEqual(dispatcher.ep_capacity_factor, 2.0)
+    expert_configs = list(
+        cfg.model_spec.model.traverse(TpuGroupedExperts.Config)
+    )
+    self.assertNotEmpty(expert_configs)
+    for _, experts, _, _ in expert_configs:
+      self.assertEqual(experts.pallas_grouped_mm_tgmm_tiling, (512, 2048, 2048))
+
+  def test_2_4t_a95b_bf16_champ_isolated_env_and_typed_compile(self):
+    env_before = dict(os.environ)
+    cfg_512 = ConfigManager().parse_args([
+        "--module",
+        "torchtitan.experiments.tpu.qwen3_8",
+        "--config",
+        "qwen38_2_4t_a95b_bf16_champ_32k_bal",
+    ])
+    cfg_p12 = config_registry.qwen38_2_4t_a95b_bf16_champ_p12_bal()
+    # Instantiating recipes must never mutate global os.environ.
+    self.assertEqual(dict(os.environ), env_before)
+    # #299 typed config fields replace TT_DUAL_SC_* and TT_PACKED_ROUTING_AG.
+    self.assertTrue(cfg_512.compile.dual_sc_collectives.enabled)
+    self.assertEqual(
+        cfg_512.compile.dual_sc_collectives.fsdp_group_sizes, (64, 1024)
+    )
+    self.assertEqual(
+        cfg_p12.compile.dual_sc_collectives.fsdp_group_sizes, (8, 128)
+    )
+    self.assertEqual(
+        cfg_512.compile.dual_sc_collectives.pin_ops, ("ag", "ep_rs")
+    )
+    self.assertTrue(cfg_512.compile.dual_sc_collectives.offload_small_ep_rs)
+    self.assertNotIn("TT_DUAL_SC_COLLECTIVES", cfg_512.env_vars)
+    self.assertNotIn("TT_PACKED_ROUTING_AG", cfg_512.env_vars)
+    # #313 typed config fields replace TT_EXPERT_AG_UNDER_GDN(_BWD).
+    self.assertTrue(cfg_512.compile.scan_expert_all_gathers_under_attn)
+    self.assertTrue(cfg_512.compile.scan_expert_all_gathers_under_attn_bwd)
+    self.assertNotIn("TT_EXPERT_AG_UNDER_GDN", cfg_512.env_vars)
+    self.assertNotIn("TT_EXPERT_AG_UNDER_GDN_BWD", cfg_512.env_vars)
+    # EP_GATHER_COPY_ON_TENSORCORE flags remain active via bundle.
+    self.assertEqual(
+        cfg_512.libtpu_init_flags["xla_tpu_offload_gather_to_sparsecore"],
+        "false",
+    )
 
 
 if __name__ == "__main__":

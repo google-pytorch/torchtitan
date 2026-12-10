@@ -4,8 +4,6 @@ import copy
 import json
 import math
 import os
-import shutil
-import tempfile
 from unittest import mock
 
 from absl import logging
@@ -222,11 +220,89 @@ def in_graph_grad_norm_is_global(device, rank, world_size):
           [torch.linalg.vector_norm(p.grad) for p in reference.parameters()]
       )
   )
-  assert isinstance(outputs.grad_norm, DTensor), type(outputs.grad_norm)
+  assert not isinstance(outputs.grad_norm, DTensor), type(outputs.grad_norm)
   # f32 throughout; the two sides differ only in summation order.
   torch.testing.assert_close(
-      outputs.grad_norm.full_tensor(), ref_norm, rtol=1e-5, atol=0
+      outputs.grad_norm, ref_norm, rtol=1e-5, atol=0
   )
+
+
+def in_graph_grad_norm_multi_mesh(device, rank, world_size):
+  """In-graph grad norm clipping works across parameters on distinct meshes.
+
+  Mirrors EP + FSDP where dense params live on a 1-D mesh and routed expert
+  params live on a 2-D mesh. Verifies both exact global grad-norm parity with
+  an eager reference and that updated params remain on their original meshes.
+  """
+  if world_size < 2 or world_size % 2 != 0:
+    logging.warning("skipped: needs an even world_size >= 2")
+    return
+  torch.set_float32_matmul_precision("highest")
+  torch.manual_seed(0)
+  reference = DummyModule().to(device)
+  model = copy.deepcopy(reference)
+  mesh_2d = init_device_mesh(
+      device.type,
+      (world_size // 2, 2),
+      mesh_dim_names=("dp_replicate", "dp_shard"),
+  )
+  mesh_1d = init_device_mesh(
+      device.type, (world_size,), mesh_dim_names=("dp_shard",)
+  )
+  data_parallel(model.linear, mesh_2d, "hybrid_shard")
+  data_parallel(model, mesh_1d, "fully_shard")
+
+  meshes = {id(p.device_mesh) for p in model.parameters() if isinstance(p, DTensor)}
+  assert len(meshes) == 2, f"expected 2 distinct DeviceMeshes, got {len(meshes)}"
+
+  param_fqns = [name for name, _ in model.named_parameters()]
+  for name in param_fqns:
+    parent_path, _, leaf = name.rpartition(".")
+    parent = model.get_submodule(parent_path)
+    for kind in ("exp_avg", "exp_avg_sq"):
+      parent.register_buffer(
+          f"_optstate_{leaf}_{kind}", torch.zeros_like(parent._parameters[leaf])
+      )
+  model.register_buffer("_optstate_step", torch.zeros((), device=device))
+  model.register_buffer("_optstate_lr", torch.tensor(1e-3, device=device))
+  step = tpu_graph_trainer._make_fwd_bwd_adamw_fn(
+      model,
+      loss_fn=_loss_from_pred,
+      param_fqns=param_fqns,
+      beta1=0.9,
+      beta2=0.95,
+      eps=1e-8,
+      weight_decay=0.1,
+      max_norm=1.0,
+  )
+
+  inputs = torch.randint(0, 128, (2 * world_size, 16), device=device)
+  labels = torch.randint(0, 128, (2 * world_size, 16), device=device)
+  tokens = torch.tensor(float(labels.numel()), device=device)
+  local_inputs = inputs.chunk(world_size)[rank]
+  local_labels = labels.chunk(world_size)[rank]
+  traced = make_fx_tracer.minimal_fx_tracer(step, module=model)(
+      local_inputs, local_labels, tokens, {}
+  )
+  outputs = make_fx_tracer.run_traced(traced, module=model)(
+      local_inputs, local_labels, tokens, {}
+  )
+
+  _loss_from_pred(reference(inputs), labels, tokens).backward()
+  ref_norm = torch.linalg.vector_norm(
+      torch.stack(
+          [torch.linalg.vector_norm(p.grad) for p in reference.parameters()]
+      )
+  )
+  assert not isinstance(outputs.grad_norm, DTensor), type(outputs.grad_norm)
+  torch.testing.assert_close(
+      outputs.grad_norm, ref_norm, rtol=1e-5, atol=0
+  )
+  for updated, (_, orig) in zip(
+      outputs.params, model.named_parameters(), strict=True
+  ):
+    assert isinstance(updated, DTensor) and isinstance(orig, DTensor)
+    assert updated.device_mesh == orig.device_mesh
 
 
 class TpuGraphTrainerDistributedTest(
@@ -345,6 +421,20 @@ class TpuGraphTrainerDistributedTest(
               "--parallelism.fsdp_reshard_after_forward=always",
               "--compile.enable_remat_barriers",
               "--compile.fsdp_barrier_policy=interleave",
+              "--training.max_context_length=256",
+              "--training.num_tokens_per_microbatch_per_dp_rank=1024",
+          ],
+      ),
+      # DeepSeek-V3 on the TPU stack: TPU MoE modules, Tokamax Splash with
+      # MLA's q/k 192 / v 128 head dims, and (from the recipe) one graph-split
+      # executable per layer with layer-boundary offload.
+      dict(
+          testcase_name="deepseek_v3_tokamax_graph_split_offload",
+          module="torchtitan.experiments.tpu.deepseek_v3",
+          config="graph_trainer_deepseek_v3_debugmodel_tokamax",
+          data_parallel_shard_degree=-1,
+          tensor_parallel_degree=1,
+          args=[
               "--training.max_context_length=256",
               "--training.num_tokens_per_microbatch_per_dp_rank=1024",
           ],
@@ -867,6 +957,16 @@ class TpuGraphTrainerDistributedTest(
         self.num_devices,
         self.accelerator_device_type,
         in_graph_grad_norm_is_global,
+    )
+
+  def test_in_graph_grad_norm_multi_mesh(self):
+    if self.accelerator_device_type == device_type.AcceleratorDeviceType.CPU:
+      # AdamW does not trace with DTensor params on CPU.
+      self.skipTest("needs an accelerator")
+    distributed.run_distributed(
+        self.num_devices,
+        self.accelerator_device_type,
+        in_graph_grad_norm_multi_mesh,
     )
 
 

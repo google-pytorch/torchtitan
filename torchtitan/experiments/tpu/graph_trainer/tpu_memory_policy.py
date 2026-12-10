@@ -81,9 +81,13 @@ def _is_integer_tensor(value: object, ndim: int) -> bool:
 def select_route_permutations(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
     """Return the nodes of the expert sort that ``local_reorder`` marks.
 
-    ``token_dispatcher.py`` has three argsorts, so an op or module FQN alone
-    cannot pick this one; the dispatcher computes it inside an
-    ``annotate_region`` block instead. Everything the block marks is returned.
+    ``token_dispatcher.py`` has several argsorts (the expert sort, its inverse,
+    and combine's token sort), so an op or module FQN alone cannot pick this
+    one; the dispatcher computes it inside an ``annotate_region`` block instead.
+    Everything the block marks is returned. The inverse permutation (including
+    the one ``local_reorder`` returns under the dispatcher's
+    ``reuse_inverse_perm=True``) is computed outside the block, so this policy
+    never saves it.
     ``MUST_SAVE`` only stops a node from being recomputed for backward, and
     data dependencies decide what stays live, so a marked node that backward
     never reads is still freed after its last forward use. Such nodes do show
@@ -318,6 +322,7 @@ ROE_ROUTING_REGION = SaveRegion(name=MOE_ROE_ROUTING, select=select_roe_routing)
 GATED_DELTA_OP_PREFIXES: tuple[str, ...] = (
     "tt_qwen35::gated_delta",
     "tt_qwen35::tokamax_gdn_",
+    "tt_qwen35::fused_conv1d_gdn_",
 )
 
 
@@ -597,7 +602,12 @@ def _tpu_selective_and_offload_memory_policy_pass(
         # named in `compile.scan_offload` (default: the layer input) go to host
         # inside the loops.
         _full_memory_policy_pass(gm, config=config)
-        return offload_scan_activations(gm, tuple(config.compile.scan_offload))
+        return offload_scan_activations(
+            gm,
+            tuple(config.compile.scan_offload),
+            min_bytes=config.compile.scan_offload_min_bytes,
+            skip_last_layer_output=config.compile.scan_offload_skip_last_layer_output,
+        )
     last_n_layers = config.compile.save_last_n_layers
     regions = resolve_save_regions(
         config.compile.save_regions,

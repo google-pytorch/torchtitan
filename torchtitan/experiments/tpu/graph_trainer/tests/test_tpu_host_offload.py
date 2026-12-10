@@ -29,6 +29,7 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_host_offload import (
 from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
     ATTENTION_INNER_ATTENTION,
+    LAYER_OUTPUT,
     REMAT_REGION,
 )
 
@@ -220,12 +221,105 @@ class ScanOffloadTest(parameterized.TestCase):
         self.assertEqual(_ao_targets(_body_of(gm, fwd).graph), [])
         self.assertEqual(_ao_targets(_body_of(gm, bwd).graph), [])
 
+    def test_a_scan_that_saves_no_carry_raises_beside_one_that_does(self):
+        # Two segment scans: the one that saves its carry must not hide the other.
+        self._pair()
+        second, _, bwd = self._pair(saves_carry=False)
+        self.graph.output(bwd)
+
+        with self.assertRaisesRegex(RuntimeError, rf"\['{second.name}'\] of 2"):
+            offload_scan_activations(self._gm())
+
     def test_a_graph_with_no_scan_raises(self):
         big = _mm(self.graph, self.x, (4096, 2048), name="log_softmax")
         self.graph.output(_mm(self.graph, big, (4096, 2048), bwd=True))
 
         with self.assertRaisesRegex(RuntimeError, "use-scan-layers"):
             offload_scan_activations(self._gm())
+
+    def test_min_bytes_skips_small_region_but_keeps_carry_offloaded(self):
+        fwd, (_, attn_stack), bwd = self._pair()
+        self.graph.output(bwd)
+        # Larger than both _STACK and _ATTN: attn_out stays in HBM, while
+        # SAVED_CARRY is never skipped by min_bytes.
+        attn_bytes = attn_stack.meta["val"].numel() * attn_stack.meta["val"].element_size()
+
+        gm = self._gm()
+        offload_scan_activations(
+            gm,
+            ("layer_input", ATTENTION_INNER_ATTENTION),
+            min_bytes=attn_bytes + 1,
+        )
+        self.assertEqual(
+            [n.args[0].name for n in _ao_nodes(gm, fwd, _OFFLOAD)],
+            ["saved_carry"],
+        )
+        self.assertEqual(
+            [n.args[0].args[0].name for n in _ao_nodes(gm, bwd, _RELOAD)],
+            ["stack"],
+        )
+
+    def test_skip_last_layer_output_keeps_final_layer_output_in_hbm(self):
+        # Build a multi-layer scan body saving two layer_output tensors.
+        fwd_g = torch.fx.Graph()
+        carry = fwd_g.placeholder("carry")
+        carry.meta["val"] = torch.empty(4, 4)
+        fwd_g.placeholder("x").meta["val"] = torch.empty(4, 4)
+        saved_carry = fwd_g.call_function(torch.ops.aten.clone.default, args=(carry,))
+        saved_carry.name = "saved_carry"
+        saved_carry.meta["val"] = torch.empty(_STACK[1:])
+        out0 = _mm(fwd_g, carry, _STACK[1:], name="layer_out_0", region=LAYER_OUTPUT)
+        out1 = _mm(fwd_g, carry, _STACK[1:], name="layer_out_1", region=LAYER_OUTPUT)
+        fwd_g.output((_mm(fwd_g, carry, (4, 4)), saved_carry, out0, out1))
+
+        bwd_g = torch.fx.Graph()
+        bwd_g.placeholder("grad").meta["val"] = torch.empty(4, 4)
+        i = bwd_g.placeholder("i")
+        i.meta["val"] = torch.empty(())
+        rows = []
+        for pname in ("stack", "lo0", "lo1"):
+            p = bwd_g.placeholder(pname)
+            p.meta["val"] = torch.empty(_STACK)
+            row = bwd_g.call_function(torch.ops.aten.index_select.default, args=(p, 0, i))
+            row.meta["val"] = torch.empty(_STACK[1:])
+            rows.append(row)
+        bwd_g.output((_mm(bwd_g, rows[0], (4, 4)),))
+
+        g = self.graph
+        c_init = _mm(g, self.x, (4, 4), name="carry_init")
+        xs = _mm(g, self.x, (6, 4, 4), name="xs_in")
+        fwd = g.call_function(_SCAN, args=(self._attach(fwd_g), [c_init], [xs], ()))
+        fwd.meta["autograd_backward"] = False
+        stacks = []
+        for idx, name in enumerate(("layer_stack", "lo0_stack", "lo1_stack"), start=1):
+            node = g.call_function(operator.getitem, args=(fwd, idx))
+            node.name = name
+            node.meta["val"] = torch.empty(_STACK)
+            node.meta["autograd_backward"] = False
+            stacks.append(node)
+        counter = _mm(g, self.x, (6,), name="arange")
+        grad = _mm(g, self.x, (4, 4), name="grad_init")
+        bwd = g.call_function(
+            _SCAN,
+            args=(self._attach(bwd_g), [grad], [counter], tuple(stacks)),
+        )
+        bwd.meta["autograd_backward"] = True
+        g.output(bwd)
+
+        gm = self._gm()
+        offload_scan_activations(
+            gm,
+            ("layer_input", LAYER_OUTPUT),
+            skip_last_layer_output=True,
+        )
+        self.assertEqual(
+            [n.args[0].name for n in _ao_nodes(gm, fwd, _OFFLOAD)],
+            ["saved_carry", "layer_out_0"],
+        )
+        self.assertEqual(
+            sorted(n.args[0].args[0].name for n in _ao_nodes(gm, bwd, _RELOAD)),
+            ["lo0", "stack"],
+        )
 
 
 _LAYERS, _TOKENS, _DIM = 3, 16, 8
@@ -246,7 +340,7 @@ class RealScanTest(parameterized.TestCase):
     """The pass finds the saved carry, ``clone(carry)``, and a saved region,
     after ``scan``'s split."""
 
-    def _trace(self, layer, save_regions):
+    def _trace(self, layer, save_regions, n_layers=_LAYERS):
         """Returns the traced step and its forward and backward scan nodes."""
         def step(h, w):
             out, _ = scan_with_remat_policy(
@@ -257,7 +351,7 @@ class RealScanTest(parameterized.TestCase):
         self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
         torch._dynamo.reset()
         h = torch.randn(_TOKENS, _DIM, requires_grad=True)
-        w = torch.randn(_LAYERS, _DIM, _DIM, requires_grad=True)
+        w = torch.randn(n_layers, _DIM, _DIM, requires_grad=True)
         # Trace the reverse-by-index backward that TPU runs.
         with mock.patch.object(scan_backward_patch, "_REVERSE_SCAN_DEVICE_TYPE", "cpu"):
             gm = minimal_fx_tracer(step)(h, w).gm
@@ -299,6 +393,13 @@ class RealScanTest(parameterized.TestCase):
             saved_carry if names is None else tagged,
         )
         self.assertTrue(_ao_nodes(gm, bwd, _RELOAD))
+
+    def test_a_one_layer_scan_offloads_its_carry(self):
+        """A segment of one layer: its one row is the whole saved stack."""
+        gm, fwd, bwd = self._trace(_plain_layer, frozenset(), n_layers=1)
+        _offload(gm, None)
+        self.assertLen(_ao_nodes(gm, fwd, _OFFLOAD), 1)
+        self.assertLen(_ao_nodes(gm, bwd, _RELOAD), 1)
 
     def test_an_unsaved_region_raises(self):
         gm, _, _ = self._trace(_attention_layer, frozenset())

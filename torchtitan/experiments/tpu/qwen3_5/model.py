@@ -14,7 +14,8 @@ from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=
 from torchtitan.config import ParallelismConfig
 from torchtitan.distributed.parallel_dims import ParallelDims
 from torchtitan.distributed.spmd_types import annotate_input_spmd_types, set_current_spmd_mesh, spmd_local_context
-from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel
+from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel_from_config
+from torchtitan.experiments.tpu.components.layer_loop import TpuLayerLoop
 from torchtitan.models.common.attention import AttentionMasksType, FlexInnerAttention, VarlenInnerAttention
 from torchtitan.models.common.decoder_sharding import CP, decoder_input_sharding, DP, SpmdType, TP
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
@@ -116,6 +117,7 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
       *,
       full_positions: torch.Tensor | None = None,
       full_segment_ids: torch.Tensor | None = None,
+      padding_mask: torch.Tensor | None = None,
   ) -> torch.Tensor:
     layer_mask = (
         attention_masks[self.attn_mask_key]
@@ -139,7 +141,10 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
 
     h_TD = self.ffn_norm(x_TD)
     if self.moe_enabled:
-      x_TD = x_TD + self.moe(h_TD)
+      moe_kwargs = (
+          {"padding_mask_T": padding_mask} if padding_mask is not None else {}
+      )
+      x_TD = x_TD + self.moe(h_TD, **moe_kwargs)
     else:
       x_TD = x_TD + self.feed_forward(h_TD)
     return x_TD
@@ -161,31 +166,16 @@ class TpuQwen35Model(Qwen35Model):
   whole sequence's document boundaries without per-layer all-gathers.
   """
 
+  # `forward` hands a `TpuLayerLoop` container its layers (layer stacking /
+  # scan); see `layer_loop.runs_layer_loop`.
+  runs_tpu_layer_loop = True
+
   @dataclass(kw_only=True, slots=True)
   class Config(Qwen35Model.Config):
 
     def update_from_config(self, *, config, **kwargs) -> None:
       Qwen35Model.Config.update_from_config(self, config=config, **kwargs)
-      tpu_cfg = getattr(config, "tpu_config", None)
-      use_expert_parallel(
-          self,
-          ep_degree=config.parallelism.expert_parallel_degree,
-          ep_transport=getattr(tpu_cfg, "ep_transport", None),
-          scale_before_down_proj=getattr(
-              tpu_cfg, "ep_scale_before_down_proj", None
-          ),
-          ep_capacity_factor=getattr(tpu_cfg, "ep_capacity_factor", None),
-          num_token_chunks=getattr(tpu_cfg, "ep_token_chunks", None),
-          max_inflight_chunks=getattr(tpu_cfg, "ep_max_inflight_chunks", None),
-          accumulate_chunk_weight_grads_fp32=getattr(
-              tpu_cfg, "ep_chunk_dw_fp32", None
-          ),
-          paired_grouped_mm=getattr(tpu_cfg, "ep_paired_grouped_mm", None),
-          roe_3d_tokens=getattr(tpu_cfg, "ep_roe_3d_tokens", None),
-          roe_reduce_block_size=getattr(
-              tpu_cfg, "ep_roe_reduce_block_size", None
-          ),
-      )
+      use_expert_parallel_from_config(self, config)
 
   def forward(  # pyrefly: ignore [bad-override]
       self,
@@ -195,9 +185,10 @@ class TpuQwen35Model(Qwen35Model):
       positions: torch.Tensor | None = None,
       cp_full_positions: torch.Tensor | None = None,
       cp_full_segment_ids: torch.Tensor | None = None,
+      padding_mask: torch.Tensor | None = None,
       **kwargs,
   ):
-    """``Qwen35Model.forward`` plus the CP document-boundary inputs.
+    """``Qwen35Model.forward`` plus CP document-boundary and MoE padding inputs.
 
     Args:
       tokens: Token ids (or embeddings when ``tok_embeddings`` is ``None``).
@@ -211,12 +202,64 @@ class TpuQwen35Model(Qwen35Model):
       cp_full_segment_ids: Under context parallelism, the whole sequence's
         segment_ids in the CP attention's layout (computed once by
         ``cp_shard``). Used by the full-attention layers.
+      padding_mask: Optional bool mask, true for padding tokens of this rank,
+        ``[T]`` or ``[B, L]`` (flattened). Passed to the MoE layers as
+        ``padding_mask_T``: they route padding to no expert, so the grouped
+        matmuls skip the padded tail, and zero the padded rows. EP=1, or
+        EP>1 with the TPU Ring-of-Experts transport; other EP transports raise
+        NotImplementedError. Under Ring-of-Experts EP, padded tokens are still
+        all-gathered and reduce-scattered; only their expert compute and
+        overflow work is skipped.
+        Under CP the caller passes this rank's shard in the same (head-tail)
+        token order as ``tokens``.
       **kwargs: Upstream's multimodal arguments.
 
     Returns:
       As upstream.
     """
-    if cp_full_positions is None and cp_full_segment_ids is None:
+    if isinstance(self.layers, TpuLayerLoop):
+      # Layer stacking / scan replaced `layers` with a container that runs the
+      # layers itself: the text-only `Qwen35Model.forward`, handing it the
+      # layers (upstream loops over them inline, which a stacked model, whose
+      # layer modules hold no weights, must not do).
+      unsupported = sorted(
+          k
+          for k, v in kwargs.items()
+          if v is not None and k != "special_tokens"
+      )
+      if (
+          unsupported
+          or cp_full_positions is not None
+          or cp_full_segment_ids is not None
+          or padding_mask is not None
+      ):
+        raise NotImplementedError(
+            "stacked/scanned Qwen3.5 layers support text-only batches without"
+            " context parallelism or padding masks; got"
+            f" {unsupported or 'CP/padding inputs'}."
+        )
+      with spmd_local_context("dp"):
+        x = (
+            self.tok_embeddings(tokens)
+            if self.tok_embeddings is not None
+            else tokens
+        )
+      if spmd.is_type_checking():
+        spmd.assert_type(
+            x,
+            {"dp": spmd.V, "cp": spmd.V, "tp": spmd.R},
+            spmd.PartitionSpec(("dp", "cp"), None),
+        )
+      x = self.layers(x, attention_masks, positions)
+      x = self.norm(x) if self.norm is not None else x
+      if self._skip_lm_head:
+        return x
+      return self.lm_head(x) if self.lm_head is not None else x
+    if (
+        cp_full_positions is None
+        and cp_full_segment_ids is None
+        and padding_mask is None
+    ):
       return super().forward(
           tokens,
           attention_masks=attention_masks,
@@ -228,10 +271,11 @@ class TpuQwen35Model(Qwen35Model):
     )
     if unsupported:
       raise NotImplementedError(
-          "cp_full_positions / cp_full_segment_ids support text-only batches;"
-          f" got {unsupported}."
+          "cp_full_positions / cp_full_segment_ids / padding_mask support"
+          f" text-only batches; got {unsupported}."
       )
-    # Text-only `Qwen35Model.forward` that also passes the CP inputs.
+    # Text-only `Qwen35Model.forward` that also passes the CP and padding_mask
+    # inputs.
     with spmd_local_context("dp"):
       x = (
           self.tok_embeddings(tokens)
@@ -251,6 +295,7 @@ class TpuQwen35Model(Qwen35Model):
           positions,
           full_positions=cp_full_positions,
           full_segment_ids=cp_full_segment_ids,
+          padding_mask=padding_mask,
       )
     x = self.norm(x) if self.norm is not None else x
     if self._skip_lm_head:

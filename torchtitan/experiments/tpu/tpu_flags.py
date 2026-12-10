@@ -113,9 +113,10 @@ def apply_init_flags(
 ) -> None:
   """Applies a config's flags, before any TPU device is used.
 
-  Exports ``LIBTPU_INIT_ARGS`` and ``XLA_FLAGS`` for a ``libtpu.so`` to parse.
-  The consumer latches their values while the first program is compiled, so
-  flags applied after that point are silently ignored.
+  Exports ``LIBTPU_INIT_ARGS``, ``XLA_FLAGS``, and any recipe ``env_vars``
+  defaults (via ``setdefault``) before a ``libtpu.so`` loads. The consumer
+  latches their values while the first program is compiled, so flags applied
+  after that point are silently ignored.
 
   Args:
     config: The trainer config carrying the four flag fields.
@@ -138,6 +139,9 @@ def apply_init_flags(
       config.extra_xla_flags,
       environ,
   )
+  for name, value in getattr(config, "env_vars", {}).items():
+    if value != REMOVE:
+      environ.setdefault(name, value)
 
 
 # ---------------------------------------------------------------------------
@@ -232,7 +236,9 @@ LAYER_SCHEDULER_FOR_DEPENDENT_COLLECTIVES: FlagMap = {
 # the ragged all-to-all: it halts the SparseCore sequencer on small
 # `ragged_all_to_all` tensors.
 EP_GATHER_COPY_ON_TENSORCORE: FlagMap = {
-    "xla_tpu_enable_offloading_gather_to_sparsecore": "false",
+    "xla_tpu_offload_gather_to_sparsecore": "false",
+    "xla_tpu_enable_offloading_scatter_to_sparsecore": "disabled",
+    "xla_tpu_enable_offloading_sort_to_sparsecore": "false",
     "xla_tpu_enable_offloading_copy_to_sparsecore": "false",
 }
 
@@ -241,6 +247,47 @@ EP_GATHER_COPY_ON_TENSORCORE: FlagMap = {
 # graph.
 TPU7X_THROUGHPUT_P_STATE: FlagMap = {
     "xla_tpu_dvfs_p_state": "7",
+}
+
+# MaxText's Qwen3.5-397B-A17B SparseCore collective flags (`compile_xla_flags`
+# in maxtext `qwen3.5-397b-a17b-lineage.yml`) without its three gather/scatter
+# offload flags, and without the eight it shares with the EP recipes' bundles.
+# Retunes SparseCore collective offload (hierarchical reduce-scatter and
+# all-reduce, 250 KB offload thresholds, concurrent SparseCore offload) and the
+# scheduler. Measured on the 397B 4K EP 16 recipe (TPU7x-4x4x8, libtpu 0.0.51):
+# 4.24 -> 4.10 s/step at the same peak HBM. It also changes the BF16 gradient
+# reduction's rounding: losses and gradient norms then track the FP32-reduce
+# run (step-1 gradient norm 25.75 in both, 26.50 without these flags).
+MAXTEXT_SPARSECORE_COLLECTIVES: FlagMap = {
+    "xla_tpu_use_tc_device_shape_on_sc": "true",
+    "xla_sc_disable_megacore_partitioning": "true",
+    "xla_tpu_enable_sparse_core_collective_offload_nd_reduce_scatter": "true",
+    "xla_tpu_enable_sparse_core_collective_offload_all_reduce": "true",
+    "xla_tpu_enable_sparse_core_collective_offload_ragged_all_to_all": "false",
+    "xla_tpu_enable_async_ragged_all_to_all": "false",
+    "xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes": "250000",
+    "xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes": "250000",
+    "xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes": "2000000",
+    "xla_tpu_enable_all_experimental_scheduler_features": "true",
+    "xla_tpu_nd_short_transfer_max_chunks": "2048",
+    "xla_tpu_use_single_sparse_core_for_all_gather_offload": "false",
+    "xla_tpu_use_single_sparse_core_for_all_reduce_offload": "false",
+    "xla_tpu_enable_concurrent_sparse_core_offloading": "true",
+    "xla_tpu_aggressive_opt_barrier_removal": "false",
+    "xla_tpu_enable_sublane_major_scaling_bitcast_fusion": "false",
+    "xla_tpu_disable_sparse_core_collective_offload_remover": "true",
+    "xla_tpu_sparse_core_reduce_scatter_latency_multiplier": "6",
+    "xla_tpu_pcie_bandwidth_multiplier": "0.05",
+    "xla_tpu_enable_sparse_core_hierarchical_reduce_scatter": "true",
+    "xla_tpu_enable_sparse_core_hierarchical_all_reduce": "true",
+    "xla_tpu_enable_reduce_scatter_span_buffer_utilization_optimization": (
+        "true"
+    ),
+    "xla_tpu_enable_sparse_core_reduce_scatter_padding": "true",
+    "xla_sc_tile_tasks_prefetch_ahead": "4",
+    "xla_tpu_scheduler_percent_shared_memory_limit": "112",
+    "xla_jf_rematerialization_percent_shared_memory_limit": "86",
+    "xla_tpu_autofdo": "false",
 }
 
 # Avoid the distributed hangs the enhanced launch barrier causes (b/477673365).

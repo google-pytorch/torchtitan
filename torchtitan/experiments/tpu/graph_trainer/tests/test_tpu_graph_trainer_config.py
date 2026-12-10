@@ -61,6 +61,7 @@ from torchtitan.experiments.tpu.graph_trainer.passes.reduce_scatter_allreduce im
 from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     construct_tpu_pass_pipeline,
 )
+from torchtitan.experiments.tpu.graph_trainer import tpu_backend_pass
 from torchtitan.experiments.tpu.graph_trainer import (
     tpu_graph_trainer as tpu_graph_trainer_module,
 )
@@ -3356,6 +3357,98 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     bad_split.compile.graph_split.enabled = True
     with self.assertRaisesRegex(ValueError, "graph_split"):
       apply_tpu_graph_trainer_model_transforms(bad_split)
+
+  def test_forward_step_traces_without_backward_and_shares_the_cache(
+      self,
+  ) -> None:
+    """forward_step: loss + loss metrics without gradients, cached next to the training step."""
+    model = nn.Linear(4, 3, bias=False)
+    params = tuple(p for p in model.parameters() if p.requires_grad)
+    trainer = object.__new__(TpuGraphTrainer)
+    trainer._traced_step = None
+    trainer._graph_runner = None
+    trainer._trace_cache = {}
+    trainer._collect_moe_routing_metrics = False
+    trainer._ep_drop_stats_enabled = False
+    trainer.train_context = contextlib.nullcontext
+    trainer.parallel_dims = None
+    trainer.loss_fn = (
+        lambda pred, labels, *, global_valid_tokens: pred.sum()
+        / global_valid_tokens
+    )
+    trainer._graph_splitter = SimpleNamespace(enabled=False)
+    trainer._prepare_trace_inputs = None
+    trainer._prepare_trace_call_inputs = None
+    trainer.config = SimpleNamespace(
+        compile=TpuGraphTrainerCompileConfig(
+            enable=False,
+            enable_passes=False,
+            pass_pipeline="none",
+            max_traced_shapes=3,
+        )
+    )
+
+    def log_prob_loss(pred, labels, *, global_valid_tokens):
+      return pred.sum() * 0.0, {"out": pred}
+
+    x4, y4 = torch.randn(4, 4), torch.zeros(4, 3)
+    vt = torch.tensor(4.0)
+    loss = trainer._make_fx_forward_step(
+        model, x4, y4, vt, {}, loss_fn=log_prob_loss, cache_tag="lp"
+    )
+    torch.testing.assert_close(loss, torch.tensor(0.0))
+    torch.testing.assert_close(trainer.last_loss_metrics["out"], model(x4).detach())
+    self.assertFalse(trainer.last_loss_metrics["out"].requires_grad)
+    self.assertTrue(all(p.grad is None for p in model.parameters()))
+    self.assertLen(trainer._trace_cache, 1)
+
+    # The training step with the same inputs gets its own entry.
+    trainer._make_fx_forward_backward_step(model, x4, y4, vt, params, {})
+    self.assertLen(trainer._trace_cache, 2)
+    self.assertIsNotNone(model.weight.grad)
+
+    with mock.patch(
+        "torchtitan.experiments.graph_trainer.make_fx_tracer.minimal_fx_tracer",
+        wraps=make_fx_tracer.minimal_fx_tracer,
+    ) as trace_spy:
+      # Same inputs and tag: reused. Another tag: traced again.
+      trainer._make_fx_forward_step(
+          model, x4, y4, torch.tensor(9.0), {}, loss_fn=log_prob_loss, cache_tag="lp"
+      )
+      self.assertEqual(trace_spy.call_count, 0)
+      trainer._make_fx_forward_step(
+          model, x4, y4, vt, {}, loss_fn=log_prob_loss, cache_tag="other"
+      )
+      self.assertEqual(trace_spy.call_count, 1)
+    self.assertLen(trainer._trace_cache, 3)
+    torch.testing.assert_close(trainer.last_loss_metrics["out"], model(x4).detach())
+
+    # With compile.graph_split enabled, forward_step ignores it: it compiles the
+    # whole forward unsplit and never calls the splitter.
+    trainer.config.compile.max_traced_shapes = 4
+    splitter = mock.Mock(enabled=True)
+    trainer._graph_splitter = splitter
+    x5 = torch.randn(5, 4)
+    trainer._make_fx_forward_step(
+        model, x5, torch.zeros(5, 3), vt, {}, loss_fn=log_prob_loss, cache_tag="lp"
+    )
+    torch.testing.assert_close(trainer.last_loss_metrics["out"], model(x5).detach())
+    splitter.split_and_compile.assert_not_called()
+    self.assertLen(trainer._trace_cache, 4)
+
+  def test_forward_pass_pipeline_has_no_backward_schedules(self) -> None:
+    config = SimpleNamespace(
+        compile=SimpleNamespace(
+            memory_policy="tpu_selective",
+            fsdp_barrier_policy="interleave",
+            enable_remat_barriers=True,
+        )
+    )
+    passes = tpu_backend_pass.construct_tpu_forward_pass_pipeline(None, config)
+    names = [getattr(p, "__name__", type(p).__name__) for p in passes]
+    self.assertEqual(passes[-1], tpu_backend_pass.tpu_backend_compile_pass)
+    self.assertNotIn("selective_activation_remat_pass", names)
+    self.assertFalse(any("remat" in name or "fsdp" in name for name in names))
 
 
 if __name__ == "__main__":

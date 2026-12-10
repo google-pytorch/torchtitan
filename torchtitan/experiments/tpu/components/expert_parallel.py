@@ -37,6 +37,7 @@ def use_expert_parallel(
     num_token_chunks: int | None = None,
     max_inflight_chunks: int | None = None,
     accumulate_chunk_weight_grads_fp32: bool | None = None,
+    pack_routing_all_gather: bool | None = None,
     paired_grouped_mm: bool | None = None,
     roe_3d_tokens: bool | None = None,
     roe_reduce_block_size: int | None = None,
@@ -87,6 +88,9 @@ def use_expert_parallel(
     accumulate_chunk_weight_grads_fp32: Optional override for summing the
       chunked expert weight gradients across token chunks in FP32 (the
       ``TpuRoutedExperts`` default) instead of the weight dtype.
+    pack_routing_all_gather: Optional override for all-gathering Ring-of-Experts
+      top-k expert ids and routing scores once per layer across EP instead of
+      once per token chunk.
     paired_grouped_mm: ``False`` switches paired Pallas grouped matmuls to the
       unpaired kernels under EP; ``None`` or ``True`` leaves the recipe's
       choice. The paired kernel skips rows past the routed count like the
@@ -127,6 +131,8 @@ def use_expert_parallel(
         ep_experts.accumulate_chunk_weight_grads_fp32 = (
             accumulate_chunk_weight_grads_fp32
         )
+      if pack_routing_all_gather is not None:
+        ep_experts.pack_routing_all_gather = pack_routing_all_gather
       # Routing weights before W2 pass `row_scale_R`, which only the Pallas
       # grouped matmuls accept (stock `GroupedExperts` has no such argument).
       # Fail at config time, not in the first forward, and leave the kernel
@@ -210,6 +216,9 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       max_inflight_chunks=getattr(tpu_cfg, "ep_max_inflight_chunks", None),
       accumulate_chunk_weight_grads_fp32=getattr(
           tpu_cfg, "ep_chunk_dw_fp32", None
+      ),
+      pack_routing_all_gather=getattr(
+          tpu_cfg, "ep_pack_routing_all_gather", None
       ),
       paired_grouped_mm=getattr(tpu_cfg, "ep_paired_grouped_mm", None),
       roe_3d_tokens=getattr(tpu_cfg, "ep_roe_3d_tokens", None),

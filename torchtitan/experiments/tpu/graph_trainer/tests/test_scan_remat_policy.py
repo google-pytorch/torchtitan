@@ -334,7 +334,7 @@ class TestScanRematPolicy(unittest.TestCase):
 
     def test_refuses_an_unknown_save_region(self):
         with self.assertRaisesRegex(ValueError, "cannot save regions"):
-            _run(_saving("moe.routing"))
+            _run(_saving("feed_forward.w2"))
 
     def test_without_grad_runs_plain_scan(self):
         """Validation runs the scan under no_grad: same result, and no region check."""

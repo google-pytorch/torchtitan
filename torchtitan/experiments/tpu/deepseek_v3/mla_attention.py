@@ -71,6 +71,9 @@ class TpuMLAAttention(Attention):
       raise ValueError("TpuMLAAttention needs per-token positions and segment_ids")
     num_tokens = x.shape[0]
     seq = get_unflatten_seq_len() or segment_ids.shape[-1]
+    if num_tokens % seq:
+      raise ValueError(
+          f"{num_tokens} tokens do not split into sequences of {seq}")
     batch = num_tokens // seq
 
     q_TQ = self.wq_b(self.q_norm(self.wq_a(x)))       # Q = H * (128 + Dr)

@@ -892,12 +892,18 @@ _397B_4K_SCAN_ENV = {
     "TT_FUSED_GDN_PALLAS_CONV_BWD": "1",
 }
 
-# The SparseCore gather/scatter/sort offload settings (#315) are slower on 397B
-# with this stack; dropping them restores libtpu's defaults.
+# Flags dropped from the inherited set, restoring libtpu's defaults:
+# - The SparseCore gather/scatter/sort offload settings (#315) are slower on
+#   397B with this stack.
+# - The latency-hiding layer scheduler: without it the expert-parallel and
+#   expert-weight collectives overlap better, and the step is 2% faster on
+#   TPU7x-4x4x8 (3.27 -> 3.19 s/step) at the same losses. MaxText's 397B
+#   configuration doesn't enable it either.
 _397B_4K_SCAN_DROPPED_FLAGS = (
     "xla_tpu_offload_gather_to_sparsecore",
     "xla_tpu_enable_offloading_scatter_to_sparsecore",
     "xla_tpu_enable_offloading_sort_to_sparsecore",
+    "xla_tpu_enable_latency_hiding_layer_scheduler",
 )
 
 
@@ -919,7 +925,7 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
     projection; the fused Conv1D + GatedDeltaNet kernel (#302).
 
   Measured on TPU7x-4x4x8 (128 chips) with the real router: 3.58 s/step,
-  20.8% MFU, 45.0 GiB HBM.
+  20.8% MFU, 45.0 GiB HBM (with the layer scheduler still on).
   """
   for key, value in _397B_4K_SCAN_ENV.items():
     os.environ.setdefault(key, value)
@@ -981,8 +987,8 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   training. See `qwen35_moe_397b_4k_ep16_dropless_benchmark` for dropless EP
   with the real router.
 
-  Measured on TPU7x-4x4x8 (128 chips): 3.27 s/step (5,010 tokens/s/chip),
-  22.8% MFU, 42.7 GiB HBM.
+  Measured on TPU7x-4x4x8 (128 chips): 3.19 s/step (5,136 tokens/s/chip),
+  23.3% MFU, 44.5 GiB HBM.
   """
   cfg = _qwen35_moe_397b_4k_ep16_scan()
   cfg.debug.moe_force_load_balance = True

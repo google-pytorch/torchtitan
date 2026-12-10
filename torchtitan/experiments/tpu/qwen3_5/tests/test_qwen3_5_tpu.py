@@ -2528,6 +2528,9 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     for name in config_registry._397B_4K_SCAN_DROPPED_FLAGS:
       self.assertIn(name, sc_flags.libtpu_init_flags)
       self.assertNotIn(name, cfg.libtpu_init_flags)
+    self.assertNotIn(
+        "xla_tpu_enable_latency_hiding_layer_scheduler", bal.libtpu_init_flags
+    )
     self.assertEqual(
         cfg.libtpu_init_flags,
         {

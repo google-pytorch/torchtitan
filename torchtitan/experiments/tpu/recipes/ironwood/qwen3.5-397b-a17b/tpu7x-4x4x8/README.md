@@ -31,7 +31,9 @@ and cluster setup, and the
 - **Expert all-gathers** anchored under GatedDeltaNet / Splash in the forward
   (`compile.scan_expert_all_gathers_under_attn`, 200 MiB size fallback).
 - **MaxText's SparseCore collective flags**, without the SparseCore
-  gather/scatter/sort offload settings.
+  gather/scatter/sort offload settings, and with the latency-hiding layer
+  scheduler off (`xla_tpu_enable_latency_hiding_layer_scheduler`): 2% faster
+  at the same losses.
 - **Tokamax Splash Attention:** all 16 query heads per KV head stacked, fused
   backward kernel, `sa_block_q = 128`, KV/dKV blocks `1024`.
 
@@ -41,9 +43,10 @@ set in the launch environment win.
 ## Measured numbers
 
 Measured on TPU7x 4x4x8 (128 chips, 256 ranks), median of steps 10-20 of a
-22-step run: **3.27 s/step**, **5,010 tokens/s/chip**, **22.8% MFU**, **42.7 GiB
-HBM**. With the real router (no forced balance) the same settings run at
-3.58 s/step (20.8% MFU).
+22-step run: **3.19 s/step**, **5,136 tokens/s/chip**, **23.3% MFU**, **44.5 GiB
+HBM**. With the layer scheduler on, the step was 3.27 s (5,010 tokens/s/chip,
+22.8% MFU, 42.7 GiB). With the real router (no forced balance, layer scheduler
+on) the step was 3.58 s/step (20.8% MFU).
 
 `qwen35_moe_397b_4k_ep16_dropless_benchmark` keeps the previous dropless
 graph-split setup (real router, no capacity factor, 8 token chunks): 10.55%

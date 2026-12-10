@@ -15,6 +15,7 @@ Covers:
 import copy
 import dataclasses
 import os
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -684,6 +685,139 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
         cfg_512.libtpu_init_flags["xla_tpu_offload_gather_to_sparsecore"],
         "false",
     )
+
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="_champ",
+          recipe="qwen38_2_4t_a95b_bf16_champ",
+          balanced=False,
+      ),
+      dict(
+          testcase_name="_champ_bal",
+          recipe="qwen38_2_4t_a95b_bf16_champ_bal",
+          balanced=True,
+      ),
+      dict(
+          testcase_name="_champ_32k",
+          recipe="qwen38_2_4t_a95b_bf16_champ_32k",
+          balanced=False,
+      ),
+      dict(
+          testcase_name="_champ_32k_bal",
+          recipe="qwen38_2_4t_a95b_bf16_champ_32k_bal",
+          balanced=True,
+      ),
+      dict(
+          testcase_name="_champ_32k_8k_bal",
+          recipe="qwen38_2_4t_a95b_bf16_champ_32k_8k_bal",
+          balanced=True,
+      ),
+      dict(
+          testcase_name="_champ_p12",
+          recipe="qwen38_2_4t_a95b_bf16_champ_p12",
+          balanced=False,
+      ),
+      dict(
+          testcase_name="_champ_p12_bal",
+          recipe="qwen38_2_4t_a95b_bf16_champ_p12_bal",
+          balanced=True,
+      ),
+  )
+  def test_2_4t_a95b_bf16_champ_routers_discard_the_counter_and_keep_balance(
+      self, recipe: str, balanced: bool
+  ):
+    """Each champion recipe ends up with counter-discarding TPU routers.
+
+    The routers are the TPU router (`TpuRouterConverter`), which the override
+    replaces before the model is built. The replacement keeps the forced
+    balanced routing of the `_bal` recipes, and every MoE keeps what the MoE
+    pipelining needs: no padding skip, no bias balancer, no aux loss.
+    """
+    cfg = getattr(config_registry, recipe)()
+    override = config_registry._DISCARDED_TOKEN_COUNTER_OVERRIDE  # pylint: disable=protected-access
+    self.assertIn(override, cfg.override.imports)
+    self.assertEqual(cfg.env_vars["TT_SCAN_MOE_PIPELINE"], "3")
+    self.assertEqual(cfg.debug.moe_force_load_balance, balanced)
+    model_config = cfg.model_spec.model
+    for _, moe, _, _ in model_config.traverse(MoE.Config):
+      self.assertIs(type(moe.router), TpuTokenChoiceTopKRouter.Config)
+
+    apply_overrides(OverrideConfig(imports=[override]), model_config)
+
+    moes = list(model_config.traverse(MoE.Config))
+    self.assertLen(moes, len(model_config.layers))
+    for _, moe, _, _ in moes:
+      self.assertIs(type(moe), TpuDiscardedTokenCounterMoE.Config)
+      self.assertIs(type(moe.router), TpuDiscardedTokenCounterTpuRouter.Config)
+      self.assertEqual(moe.router._debug_force_load_balance, balanced)  # pylint: disable=protected-access
+      self.assertFalse(moe.skip_padding_tokens)
+      self.assertIsNone(moe.load_balance_coeff)
+      self.assertIsNone(moe.router.aux_loss)
+
+  def test_2_4t_a95b_bf16_champ_pipelines_the_moe_with_a_padding_mask(self):
+    """The champion's MoE pipelining stays on when layers get a padding mask.
+
+    Every batch carries a padding mask, passed to the layers by keyword. Builds
+    one scan period of the 64-chip proxy on the meta device and asks
+    `LayerStack` for the pipeline plan with the layer inputs of the stacked
+    forward. Ring-of-Experts needs a TPU and an EP mesh: both are stood in for.
+    """
+    # Deferred, as in the recipe: only this test needs the GraphTrainer stack.
+    # pylint: disable-next=g-import-not-at-top
+    from torchtitan.experiments.tpu.graph_trainer import layer_stack
+
+    cfg = config_registry.qwen38_2_4t_a95b_bf16_champ_p12()
+    model_config = cfg.model_spec.model
+    # One period: 3 GatedDeltaNet layers and 1 attention layer.
+    qwen3_8_tpu.scaled_down(model_config, num_layers=4)
+    override = config_registry._DISCARDED_TOKEN_COUNTER_OVERRIDE  # pylint: disable=protected-access
+    apply_overrides(OverrideConfig(imports=[override]), model_config)
+    with torch.device("meta"):
+      model = model_config.build()
+    templates = list(model.layers.values())
+    self.assertLen(templates, 4)
+    ep_mesh = mock.MagicMock()
+    ep_mesh.size.return_value = cfg.parallelism.expert_parallel_degree
+    for template in templates:
+      template.moe.routed_experts.token_dispatcher.ep_mesh = ep_mesh
+
+    seq_len = 4
+    num_tokens = 2 * seq_len
+    h = torch.zeros(num_tokens, model_config.dim)
+    positions = torch.arange(seq_len).repeat(2)
+    padding_mask = torch.zeros(num_tokens, dtype=torch.bool)
+    padding_mask[-1] = True
+    pipeline_env = {
+        name: value
+        for name, value in cfg.env_vars.items()
+        if name.startswith("TT_SCAN_MOE_PIPELINE")
+    }
+    self.assertEqual(pipeline_env["TT_SCAN_MOE_PIPELINE"], "3")
+
+    def plan():
+      # pylint: disable-next=protected-access
+      return layer_stack._prepare_moe_pipeline(
+          templates, h, (None, positions), {"padding_mask": padding_mask}
+      )
+
+    with (
+        set_unflatten_seq_len(seq_len),
+        mock.patch.dict(os.environ, pipeline_env),
+        mock.patch.object(
+            TpuAllToAllTokenDispatcher,
+            "ring_of_experts_unsupported_reason",
+            return_value=None,
+        ),
+    ):
+      built = plan()
+      self.assertIsNotNone(built)
+      self.assertEqual(built.mode, 3)
+      self.assertTrue(built.pure_sc_tc)
+      self.assertLen(built.routed_specs, 4)
+      # The padding skip is the one padding setting that turns it off.
+      templates[0].moe.skip_padding_tokens = True
+      self.assertIsNone(plan())
 
 
 if __name__ == "__main__":

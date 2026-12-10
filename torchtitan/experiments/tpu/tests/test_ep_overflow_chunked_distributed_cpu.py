@@ -1423,14 +1423,21 @@ class RoEDispatchOverflowBranchTest(_HighestJaxMatmulPrecision):
   same tokens). Checks the unpacking of the 10 routing outputs into the
   overflow routing (``start_offset``, unclamped sizes and count), the
   recorded overflow count, and that combine adds exactly the routes past
-  ``cap`` (brute force over the local routes in expert order).
+  ``cap`` (brute force over the local routes in expert order). Runs both
+  token layouts: with ``roe_3d_tokens=True`` the overflow tail reads the
+  ``[G, D // 128, 128]`` all-gathered tokens and adds into a 3D partial sum
+  before the reduce-scatter; ``None`` (automatic) picks 2D for FP32
+  ``D = 128`` (``D // 128 = 1`` rows would pad to the 8-row tile).
   """
 
   @parameterized.named_parameters(
-      dict(testcase_name="rank0_skewed", rank=0),
-      dict(testcase_name="rank1_start_offset", rank=1),
+      dict(testcase_name="rank0_skewed_3d", rank=0, roe_3d_tokens=True),
+      dict(testcase_name="rank0_skewed_2d", rank=0, roe_3d_tokens=False),
+      dict(testcase_name="rank0_skewed_auto", rank=0, roe_3d_tokens=None),
+      dict(testcase_name="rank1_start_offset_3d", rank=1, roe_3d_tokens=True),
+      dict(testcase_name="rank1_start_offset_2d", rank=1, roe_3d_tokens=False),
   )
-  def test_overflow_branch_routing_and_combine(self, rank):
+  def test_overflow_branch_routing_and_combine(self, rank, roe_3d_tokens):
     try:
       import jax.numpy as jnp
       import numpy as np
@@ -1461,7 +1468,13 @@ class RoEDispatchOverflowBranchTest(_HighestJaxMatmulPrecision):
         ep_transport="ring_of_experts",
         ep_capacity_factor=0.5,
         ep_overflow_mode="chunked",
+        roe_3d_tokens=roe_3d_tokens,
     ).build()
+    tokens_3d = bool(roe_3d_tokens)  # Automatic: 2D at FP32 D = 128.
+
+    def token_shape(n):
+      return (n, dim // 128, 128) if tokens_3d else (n, dim)
+
     ep_mesh = mock.Mock()
     ep_mesh.size.return_value = ep_size
     dispatcher.ep_mesh = ep_mesh
@@ -1497,7 +1510,7 @@ class RoEDispatchOverflowBranchTest(_HighestJaxMatmulPrecision):
     def fake_sort_gather(x_all, tok, start_count_2, *rest, cap, **kw):
       del rest, kw
       sort_gather_calls.append((x_all, start_count_2))
-      return x_all.new_zeros((cap, x_all.shape[-1]))
+      return x_all.new_zeros((cap, dim))
 
     all_gather_fn = mock.Mock(apply=gather_all)
     with (
@@ -1534,8 +1547,9 @@ class RoEDispatchOverflowBranchTest(_HighestJaxMatmulPrecision):
     )
     self.assertEqual(int(sizes_e.sum()), cap)  # Chunk 0: clamped sizes.
     self.assertEqual(tuple(ov.slot_order_M.shape), (m,))
+    self.assertIs(metadata.tokens_3d, tokens_3d)
     self.assertIs(ov.x_all_G, sort_gather_calls[0][0])
-    self.assertEqual(tuple(ov.x_all_G.shape), (g, dim))
+    self.assertEqual(tuple(ov.x_all_G.shape), token_shape(g))
     torch.testing.assert_close(
         ov.scores_flat_M, scores_TK.repeat(2, 1).flatten()
     )
@@ -1563,20 +1577,37 @@ class RoEDispatchOverflowBranchTest(_HighestJaxMatmulPrecision):
         for s in ((e, dim, hidden), (e, dim, hidden), (e, hidden, dim))
     )
     metadata = replace(metadata, overflow_weights=w)
-    reduce_scatter = mock.Mock(
-        apply=lambda p, *unused: p[rank * tokens : (rank + 1) * tokens]
-    )
+    scattered = []
+
+    def fake_reduce_scatter(p, *unused):
+      scattered.append(tuple(p.shape))
+      return p[rank * tokens : (rank + 1) * tokens]
+
+    unsort_out_3d = []
+
+    def fake_unsort_combine(routed_out, *a, num_out_tokens, out_3d, **kw):
+      del a, kw
+      unsort_out_3d.append(out_3d)
+      shape = (
+          (num_out_tokens, dim // 128, 128) if out_3d else (num_out_tokens, dim)
+      )
+      return routed_out.new_zeros(shape)
+
+    # Combine follows the layout dispatch resolved (on the metadata), not the
+    # dispatcher's current setting.
+    dispatcher.roe_3d_tokens = not tokens_3d
     with (
+        mock.patch.object(rgt, "roe_unsort_combine", fake_unsort_combine),
         mock.patch.object(
-            rgt,
-            "roe_unsort_combine",
-            lambda routed_out, *a, num_out_tokens, **kw: routed_out.new_zeros(
-                (num_out_tokens, dim)
-            ),
+            td, "_EpReduceScatter", mock.Mock(apply=fake_reduce_scatter)
         ),
-        mock.patch.object(td, "_EpReduceScatter", reduce_scatter),
     ):
       out = dispatcher._combine_ring_of_experts(routed, metadata, x_TD)
+    self.assertEqual(unsort_out_3d, [tokens_3d])
+    # The overflow tail adds into the partial in the kernels' layout, and
+    # combine reduce-scatters it in that layout.
+    self.assertEqual(scattered, [token_shape(g)])
+    self.assertEqual(tuple(out.shape), (tokens, dim))
     x_all = torch.cat([x_TD] * ep_size)
     scores_flat = scores_TK.repeat(2, 1).flatten()
     want = torch.zeros(g, dim)
@@ -1586,7 +1617,10 @@ class RoEDispatchOverflowBranchTest(_HighestJaxMatmulPrecision):
       h = F.silu(row @ w[0][j]) * (row @ w[1][j]) * scores_flat[slot]
       want[slot // top_k] += h @ w[2][j]
     torch.testing.assert_close(
-        out, want[rank * tokens : (rank + 1) * tokens], rtol=1e-4, atol=1e-4
+        out.reshape(tokens, dim),
+        want[rank * tokens : (rank + 1) * tokens],
+        rtol=1e-4,
+        atol=1e-4,
     )
 
   def test_drop_mode_has_no_overflow_count(self):

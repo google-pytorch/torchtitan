@@ -591,19 +591,17 @@ def _bwd_dq_kernel(
                         scale)
 
 
-def _rope_kernel(q_ref, cos_ref, sin_ref, o_ref, *, heads, dn, dr, scale,
-                 sign):
+def _rope_kernel(q_ref, cos_ref, sin_ref, o_ref, *, heads, dn, dr, scale):
   """Pair rope on each head's q_pe lanes of one ``[rows, heads * (dn + dr)]``
-  block, then times ``scale`` in f32 before the one cast to o's dtype;
-  ``sign = -1`` applies the rope's transpose."""
-  cos, sin = cos_ref[...], sign * sin_ref[...]
+  block, then times ``scale`` in f32 before the one cast to o's dtype."""
+  cos, sin = cos_ref[...], sin_ref[...]
   o_ref[...] = (q_ref[...].astype(jnp.float32) * scale).astype(o_ref.dtype)
   for h in range(heads):
     pe = slice((dn + dr) * h + dn, (dn + dr) * (h + 1))
     o_ref[:, pe] = (_rope(q_ref[:, pe], cos, sin) * scale).astype(o_ref.dtype)
 
 
-def _rope_packed(q, cos, sin, dr, *, scale, sign, interpret):
+def _rope_packed(q, cos, sin, dr, *, scale, interpret):
   """The pair rope on every head's q_pe lanes of packed q ``[B, S, H*(128+Dr)]``,
   then all of q times ``scale``.
 
@@ -619,8 +617,7 @@ def _rope_packed(q, cos, sin, dr, *, scale, sign, interpret):
   rows = next(r for r in (1024, 512, 256, 128) if s % r == 0)
   cap = _vmem_capacity_bytes()
   return pl.pallas_call(
-      functools.partial(_rope_kernel, heads=hp, dn=dn, dr=dr, scale=scale,
-                        sign=sign),
+      functools.partial(_rope_kernel, heads=hp, dn=dn, dr=dr, scale=scale),
       grid=(b, s // rows, h // hp),
       in_specs=[
           pl.BlockSpec((None, rows, hp * (dn + dr)), lambda b_, r, g: (b_, r, g)),
@@ -878,7 +875,7 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
   # scales it (one cast of the f32 product), so the scores see q rounded as
   # the forward rounds it. The kernels return dq passed back through the scale
   # and the rope (its transpose: the rope with sin negated).
-  operands = (_rope_packed(q, cos, sin, dr, scale=scale * _LOG2E, sign=1,
+  operands = (_rope_packed(q, cos, sin, dr, scale=scale * _LOG2E,
                            interpret=interpret),
               cos, sin, kv, k_pe, segment_ids[:, None, :],
               segment_ids[:, :, None], lse, d, do)

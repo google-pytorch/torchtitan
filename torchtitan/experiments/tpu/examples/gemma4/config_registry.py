@@ -222,6 +222,19 @@ def gemma4_moe_testmodel() -> TPUTrainerConfig:
   return cfg
 
 
+def gemma4_e2b_testmodel() -> TPUTrainerConfig:
+  """Tiny Gemma4 model with the E2B / E4B features (per-layer inputs, KV sharing)."""
+  cfg = gemma4_debugmodel()
+  cfg.model_spec = model_registry(
+      "testmodel_e2b",
+      attn_backend="sdpa",
+      enable_weight_tying=False,
+  )
+  cfg.training.max_context_length = 128
+  cfg.training.num_tokens_per_microbatch_per_dp_rank = 4 * 128
+  return cfg
+
+
 def gemma4_moe_debug() -> TPUTrainerConfig:
   """Gemma4 MoE debug model configuration for TPU."""
   cfg = gemma4_debugmodel()
@@ -373,6 +386,41 @@ def gemma4_26b_a4b() -> TPUTrainerConfig:
   _enable_pallas_cross_entropy(cfg)
   _enable_moe_pallas_kernels(cfg)
   return cfg
+
+
+def _gemma4_edge(flavor: str) -> TPUTrainerConfig:
+  """Baseline recipe for the E2B / E4B flavors: plain SDPA and eager loss.
+
+  Starts from ``gemma4_31b``'s training setup and turns its optimization levers
+  off: no packed QKV, no Splash attention kernel, no fused Pallas loss. None of
+  them has been checked against the KV-shared (Q-only) layers or the per-layer
+  inputs of these flavors. The token budget is inherited, not tuned.
+  """
+  cfg = gemma4_31b()
+  cfg.hf_assets_path = f"./assets/hf/gemma-4-{flavor}"
+  cfg.model_spec = model_registry(
+      flavor,
+      attn_backend="sdpa",
+      enable_weight_tying=False,
+  )
+  cfg.loss = CrossEntropyLoss.Config()
+  cfg.override.imports = [
+      name for name in cfg.override.imports if name != _FUSED_LOSS_OVERRIDE
+  ]
+  cfg.splash_attention_kernel = SplashAttentionKernelConfig(
+      use_splash_attention_kernel=False,
+  )
+  return cfg
+
+
+def gemma4_e2b() -> TPUTrainerConfig:
+  """Gemma4 E2B baseline configuration for TPU (plain SDPA, eager loss)."""
+  return _gemma4_edge("E2B")
+
+
+def gemma4_e4b() -> TPUTrainerConfig:
+  """Gemma4 E4B baseline configuration for TPU (plain SDPA, eager loss)."""
+  return _gemma4_edge("E4B")
 
 
 def _configure_graph_trainer_full_ac(

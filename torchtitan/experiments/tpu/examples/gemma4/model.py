@@ -1,7 +1,7 @@
 from collections.abc import Callable
 import dataclasses
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 import spmd_types as spmd
 import torch
@@ -13,6 +13,7 @@ from torch.nn.attention import sdpa_kernel
 from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_mesh_size
 from torchtitan.models.common.attention import (
     AttentionMasksType,
+    BaseQKVLinear,
     FlexInnerAttention,
     FusedQKVLinear,
     get_causal_mask_mod,
@@ -20,11 +21,13 @@ from torchtitan.models.common.attention import (
     get_sliding_window_mask_mod,
     GQAttention,
     ScaledDotProductInnerAttention,
+    segment_ids_from_positions,
     VarlenInnerAttention,
 )
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.embedding import Embedding
 from torchtitan.models.common.feed_forward import FeedForward
+from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import (
     _tokens_per_expert,
     MoE,
@@ -36,15 +39,23 @@ from torchtitan.tools.logging import logger
 
 
 class Gemma4Embedding(Embedding):
-    """Token embedding scaled by ``sqrt(embedding_dim)`` as in Gemma models."""
+    """Token embedding scaled by ``sqrt(embedding_dim)`` as in Gemma models.
+
+    ``embed_scale`` overrides the scale; the packed per-layer embedding table
+    uses ``sqrt(per_layer_input_dim)``, not the square root of its packed width.
+    """
 
     @dataclass(kw_only=True, slots=True)
     class Config(Embedding.Config):
-        pass
+        embed_scale: float | None = None
 
     def __init__(self, config: Config) -> None:
         super().__init__(config)
-        self.embed_scale: float = config.embedding_dim**0.5
+        self.embed_scale: float = (
+            config.embedding_dim**0.5
+            if config.embed_scale is None
+            else config.embed_scale
+        )
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         return super().forward(input) * self.embed_scale
@@ -253,6 +264,40 @@ class FusedQKVLinearKeqV(FusedQKVLinear):
             state_dict[f"{prefix}wqkv.{param}"] = fused.reshape(-1, *tail)
 
 
+class QOnlyLinear(BaseQKVLinear):
+    """Q-only projection for KV-shared layers (Gemma 4 E2B / E4B).
+
+    A KV-shared layer reuses the keys and values of the last earlier layer of
+    its attention type, so it has no K or V projection. ``forward`` returns only
+    ``xq`` with shape ``[T, H, K]``. The state dict key is ``wq.weight``, the
+    logical key the fused modules expose, so the HF map is the same.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(BaseQKVLinear.Config):
+        wq: Linear.Config
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.wq = config.wq.build()
+
+    def forward(  # pyrefly: ignore[bad-override]
+        self, x: torch.Tensor
+    ) -> torch.Tensor:
+        num_tokens = x.shape[0]
+        xq = self.wq(x)
+        # -1 for the head count so TP head sharding is handled automatically.
+        with spmd.local():
+            xq = xq.view(num_tokens, -1, self.head_dim)
+            if spmd.is_type_checking():
+                spmd.assert_type(
+                    xq,
+                    spmd.V,
+                    spmd.PartitionSpec(("dp", "cp"), "tp", None),
+                )
+        return xq
+
+
 class SlidingWindowScaledDotProductAttention(ScaledDotProductInnerAttention):
     """``ScaledDotProductInnerAttention`` that honors ``sliding_window_size`` and packed documents.
 
@@ -362,13 +407,38 @@ class SlidingWindowScaledDotProductAttention(ScaledDotProductInnerAttention):
 
 
 class Gemma4Attention(GQAttention):
-    """Gemma4 attention supporting hybrid sliding/global layers, K=V, and Q/K/V norms."""
+    """Gemma4 attention supporting hybrid sliding/global layers, K=V, and Q/K/V norms.
+
+    ``kv_sharing`` selects the KV-sharing role (Gemma 4 E2B / E4B):
+
+    * ``None``: the layer computes and uses its own keys and values.
+    * ``"store"``: as ``None``, and ``forward`` also returns the keys (after
+      ``k_norm`` and RoPE) and values (after ``v_norm``) for later layers.
+    * ``"reuse"``: the layer has only a Q projection (``QOnlyLinear``) and
+      ``q_norm``, and attends over the ``shared_kv`` passed to ``forward``.
+    """
 
     @dataclass(kw_only=True, slots=True)
     class Config(GQAttention.Config):
-        v_norm: RMSNorm.Config
+        # None on KV-shared (``kv_sharing="reuse"``) layers.
+        v_norm: RMSNorm.Config | None
         is_sliding: bool = True
         sliding_window_size: int | None = None
+        kv_sharing: Literal["store", "reuse"] | None = None
+
+        def __post_init__(self) -> None:
+            GQAttention.Config.__post_init__(self)
+            is_q_only = isinstance(self.qkv_linear, QOnlyLinear.Config)
+            if is_q_only != (self.kv_sharing == "reuse"):
+                raise ValueError(
+                    "QOnlyLinear must be used on, and only on, "
+                    'kv_sharing="reuse" layers.'
+                )
+            if (self.v_norm is None) != (self.kv_sharing == "reuse"):
+                raise ValueError(
+                    'v_norm must be None on, and only on, kv_sharing="reuse" '
+                    "layers."
+                )
 
     def __init__(self, config: Config) -> None:
         if (
@@ -390,7 +460,12 @@ class Gemma4Attention(GQAttention):
                 ),
             )
         super().__init__(config)
-        self.v_norm = config.v_norm.build()
+        self.kv_sharing = config.kv_sharing
+        self.v_norm = config.v_norm.build() if config.v_norm is not None else None
+        if self.kv_sharing == "reuse":
+            # GQAttention builds both q_norm and k_norm from qk_norm; a KV-shared
+            # layer has no keys of its own to normalize.
+            self.k_norm = None
         self.is_sliding = config.is_sliding
         self.sliding_window_size = config.sliding_window_size
         # Gemma4 normalizes Q, K, and V with RMSNorm and uses a softmax scale of 1.0.
@@ -408,17 +483,36 @@ class Gemma4Attention(GQAttention):
         attention_masks: AttentionMasksType | None,
         positions: torch.Tensor | None = None,
         segment_ids: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        xq_THK, xk_THK, xv_THV = self.qkv_linear(x_TD)
+        *,
+        # Keyword-only so Module._redistribute_inputs does not expect a fifth
+        # positional arg when layers without KV sharing omit shared_kv.
+        shared_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.kv_sharing == "reuse":
+            if shared_kv is None:
+                raise ValueError(
+                    'A kv_sharing="reuse" layer needs the shared_kv of the '
+                    "last earlier layer of its attention type."
+                )
+            xq_THK = self.qkv_linear(x_TD)
+            if self.q_norm is not None:
+                xq_THK = self.q_norm(xq_THK)
+            if self.rope is not None:
+                xq_THK = self.rope(xq_THK, None, positions)
+            # Already normalized and rotated by the layer that stored them.
+            xk_THK, xv_THV = shared_kv
+        else:
+            xq_THK, xk_THK, xv_THV = self.qkv_linear(x_TD)
 
-        if self.q_norm is not None or self.k_norm is not None:
-            assert self.q_norm is not None and self.k_norm is not None
-            xq_THK = self.q_norm(xq_THK)
-            xk_THK = self.k_norm(xk_THK)
-        xv_THV = self.v_norm(xv_THV)
+            if self.q_norm is not None or self.k_norm is not None:
+                assert self.q_norm is not None and self.k_norm is not None
+                xq_THK = self.q_norm(xq_THK)
+                xk_THK = self.k_norm(xk_THK)
+            assert self.v_norm is not None
+            xv_THV = self.v_norm(xv_THV)
 
-        if self.rope is not None:
-            xq_THK, xk_THK = self.rope(xq_THK, xk_THK, positions)
+            if self.rope is not None:
+                xq_THK, xk_THK = self.rope(xq_THK, xk_THK, positions)
 
         mask: AttentionMasksType | None
         if isinstance(attention_masks, dict):
@@ -441,7 +535,10 @@ class Gemma4Attention(GQAttention):
             segment_ids=segment_ids,
         ).contiguous()
         out_TD = out_THV.view(out_THV.shape[0], -1)
-        return self.wo(out_TD)
+        out_TD = self.wo(out_TD)
+        if self.kv_sharing == "store":
+            return out_TD, xk_THK, xv_THV
+        return out_TD
 
 
 class Gemma4FeedForward(FeedForward):
@@ -550,7 +647,13 @@ class Gemma4MoE(MoE):
 
 
 class Gemma4TransformerBlock(TransformerBlock):
-    """Gemma4 Transformer block with pre/post norms, layer_scalar, and parallel dense + MoE FFN."""
+    """Gemma4 Transformer block with pre/post norms, layer_scalar, and parallel dense + MoE FFN.
+
+    With the three ``per_layer_*`` configs set (Gemma 4 E2B / E4B), the block
+    adds a gated per-layer input residual after the feed-forward residual.
+    When the attention has ``kv_sharing="store"``, ``forward`` returns
+    ``(out, keys, values)`` instead of ``out``.
+    """
 
     @dataclass(kw_only=True, slots=True)
     class Config(TransformerBlock.Config):
@@ -559,6 +662,10 @@ class Gemma4TransformerBlock(TransformerBlock):
         moe: Gemma4MoE.Config | None = None
         post_feedforward_layernorm_1: RMSNorm.Config | None = None
         post_feedforward_layernorm_2: RMSNorm.Config | None = None
+        # Per-layer input residual: all three set, or all three None.
+        per_layer_input_gate: Linear.Config | None = None
+        per_layer_projection: Linear.Config | None = None
+        post_per_layer_input_norm: RMSNorm.Config | None = None
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -587,6 +694,27 @@ class Gemma4TransformerBlock(TransformerBlock):
                 config.post_feedforward_layernorm_2.build()
             )
 
+        per_layer_configs = (
+            config.per_layer_input_gate,
+            config.per_layer_projection,
+            config.post_per_layer_input_norm,
+        )
+        self.per_layer_input_enabled = per_layer_configs[0] is not None
+        if any(c is None for c in per_layer_configs) == self.per_layer_input_enabled:
+            raise ValueError(
+                "per_layer_input_gate, per_layer_projection and "
+                "post_per_layer_input_norm must be set together."
+            )
+        self.per_layer_input_gate: Linear | None = None
+        self.per_layer_projection: Linear | None = None
+        self.post_per_layer_input_norm: RMSNorm | None = None
+        if self.per_layer_input_enabled:
+            self.per_layer_input_gate = config.per_layer_input_gate.build()
+            self.per_layer_projection = config.per_layer_projection.build()
+            self.post_per_layer_input_norm = (
+                config.post_per_layer_input_norm.build()
+            )
+
         self.register_buffer("layer_scalar", torch.ones(1), persistent=True)
 
     def _init_self_buffers(
@@ -603,13 +731,32 @@ class Gemma4TransformerBlock(TransformerBlock):
         attention_masks: AttentionMasksType | None,
         positions: torch.Tensor | None = None,
         segment_ids: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        h_attn = self.attention(
-            self.attention_norm(x),
-            attention_masks,
-            positions,
-            segment_ids=segment_ids,
-        )
+        per_layer_input: torch.Tensor | None = None,
+        shared_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        stored_kv: tuple[torch.Tensor, torch.Tensor] | None = None
+        if shared_kv is None:
+            # Same call as before KV sharing, so attention replacements that do
+            # not know the shared_kv argument keep working on these layers.
+            attn_out = self.attention(
+                self.attention_norm(x),
+                attention_masks,
+                positions,
+                segment_ids=segment_ids,
+            )
+        else:
+            attn_out = self.attention(
+                self.attention_norm(x),
+                attention_masks,
+                positions,
+                segment_ids=segment_ids,
+                shared_kv=shared_kv,
+            )
+        if isinstance(attn_out, tuple):
+            h_attn, xk_THK, xv_THV = attn_out
+            stored_kv = (xk_THK, xv_THV)
+        else:
+            h_attn = attn_out
         h = x + self.post_attention_layernorm(h_attn)
 
         h_mlp = self.feed_forward(self.ffn_norm(h))
@@ -624,11 +771,37 @@ class Gemma4TransformerBlock(TransformerBlock):
             h_ffn = h_mlp
 
         out = h + self.post_feedforward_layernorm(h_ffn)
-        return out * self.layer_scalar.to(out.dtype)
+
+        if self.per_layer_input_enabled:
+            assert self.per_layer_input_gate is not None
+            assert self.per_layer_projection is not None
+            assert self.post_per_layer_input_norm is not None
+            if per_layer_input is None:
+                raise ValueError(
+                    "This block has a per-layer input residual and needs "
+                    "per_layer_input."
+                )
+            gated = (
+                F.gelu(self.per_layer_input_gate(out), approximate="tanh")
+                * per_layer_input
+            )
+            out = out + self.post_per_layer_input_norm(
+                self.per_layer_projection(gated)
+            )
+
+        out = out * self.layer_scalar.to(out.dtype)
+        if stored_kv is not None:
+            return out, stored_kv[0], stored_kv[1]
+        return out
 
 
 class Gemma4Model(Decoder):
-    """Gemma4 text decoder model supporting hybrid sliding/global attention and dense/MoE blocks."""
+    """Gemma4 text decoder model supporting hybrid sliding/global attention and dense/MoE blocks.
+
+    Runs the stock ``Decoder.forward``, which the TPU layer-loop rewrites (scan,
+    graph split) require. The E2B / E4B flavors carry state across layers and
+    use :class:`Gemma4SharedKVModel`.
+    """
 
     @dataclass(kw_only=True, slots=True)
     class Config(Decoder.Config):
@@ -778,6 +951,15 @@ class Gemma4Model(Decoder):
             dim = self.dim
             # MaxText counts the LM-head projection but not the embedding lookup.
             forward_weight_flops = 2 * dim * self.vocab_size
+            per_layer_model_projection = getattr(
+                self, "per_layer_model_projection", None
+            )
+            if per_layer_model_projection is not None:
+                # Projection of the token embedding to every layer's input; the
+                # per-layer embedding lookup, like the main one, is not counted.
+                forward_weight_flops += (
+                    2 * dim * per_layer_model_projection.out_features
+                )
             forward_attention_flops = 0
 
             for layer in self.layers:
@@ -791,7 +973,10 @@ class Gemma4Model(Decoder):
                 n_kv_heads = attention.n_kv_heads or n_heads
                 head_dim = attention.head_dim or dim // n_heads
 
-                if isinstance(attention.qkv_linear, FusedQKVLinearKeqV.Config) or getattr(
+                if isinstance(attention.qkv_linear, QOnlyLinear.Config):
+                    # KV-shared layers project only Q.
+                    qkv_out = n_heads * head_dim
+                elif isinstance(attention.qkv_linear, FusedQKVLinearKeqV.Config) or getattr(
                     attention.qkv_linear, "k_eq_v", False
                 ):
                     # Global K=V layers have only Q, K, and O projections (no V projection).
@@ -813,6 +998,12 @@ class Gemma4Model(Decoder):
                         raise ValueError("Expected FeedForward.Config")
                     forward_weight_flops += 6 * dim * feed_forward.w1.out_features
 
+                if layer.per_layer_input_gate is not None:
+                    # Gate (dim -> per_layer_input_dim) and projection back.
+                    forward_weight_flops += (
+                        4 * dim * layer.per_layer_input_gate.out_features
+                    )
+
                 moe = layer.moe
                 if moe is not None:
                     if not isinstance(moe, MoE.Config):
@@ -827,9 +1018,25 @@ class Gemma4Model(Decoder):
 
             return nparams, 3 * (forward_weight_flops + forward_attention_flops)
 
+    # True on subclasses whose forward passes shared keys/values and per-layer
+    # inputs between layers.
+    _runs_cross_layer_loop: ClassVar[bool] = False
+
     def __init__(self, config: Config) -> None:
         super().__init__(config)
         self.sliding_window_size = config.sliding_window_size
+        if not self._runs_cross_layer_loop:
+            # The stock layer loop passes neither shared keys/values nor
+            # per-layer inputs.
+            for idx, layer in enumerate(config.layers):
+                if (
+                    getattr(layer.attention, "kv_sharing", None) is not None
+                    or getattr(layer, "per_layer_input_gate", None) is not None
+                ):
+                    raise ValueError(
+                        f"Layer {idx} uses KV sharing or per-layer inputs; "
+                        "build it with Gemma4SharedKVModel.Config."
+                    )
 
     def get_attention_masks(
         self,
@@ -873,6 +1080,187 @@ class Gemma4Model(Decoder):
         )
 
 
+class Gemma4SharedKVModel(Gemma4Model):
+    """Gemma4 decoder with per-layer inputs and KV sharing (E2B / E4B).
+
+    Both features carry state across layers, so ``forward`` runs its own layer
+    loop instead of ``Decoder.forward``:
+
+    * Per-layer inputs: a second, packed embedding table
+      (``tok_embeddings_per_layer``, ``[vocab, n_layers * per_layer_input_dim]``)
+      plus a projection of the token embedding give every layer its own
+      ``per_layer_input_dim``-wide input.
+    * KV sharing: the last layers reuse the keys and values of the last
+      earlier sliding / global layer (``Gemma4Attention.Config.kv_sharing``).
+
+    The TPU layer-loop rewrites (scan, graph split) only accept the stock
+    forward and refuse this class.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Gemma4Model.Config):
+        # Per-layer inputs: 0 and three Nones, or > 0 and all three set.
+        per_layer_input_dim: int = 0
+        tok_embeddings_per_layer: Gemma4Embedding.Config | None = None
+        per_layer_model_projection: Linear.Config | None = None
+        per_layer_projection_norm: RMSNorm.Config | None = None
+
+        def update_from_config(
+            self,
+            *,
+            config,
+            **kwargs,
+        ) -> None:
+            Gemma4Model.Config.update_from_config(self, config=config, **kwargs)
+            # Per-layer inputs and shared keys/values are produced in one layer
+            # (or above the layers) and consumed in others. A pipeline stage
+            # holds only some layers, and no TP placement is declared for these
+            # tensors or for the modules that produce them.
+            parallelism = config.parallelism
+            if parallelism.pipeline_parallel_degree > 1:
+                raise NotImplementedError(
+                    "Pipeline parallelism is not supported for Gemma4 "
+                    "flavors with per-layer inputs or KV sharing (E2B, E4B)."
+                )
+            if parallelism.tensor_parallel_degree > 1:
+                raise NotImplementedError(
+                    "Tensor parallelism is not supported for Gemma4 "
+                    "flavors with per-layer inputs or KV sharing (E2B, E4B)."
+                )
+
+    _runs_cross_layer_loop: ClassVar[bool] = True
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+
+        per_layer_configs = (
+            config.tok_embeddings_per_layer,
+            config.per_layer_model_projection,
+            config.per_layer_projection_norm,
+        )
+        self.per_layer_input_dim = config.per_layer_input_dim
+        if any(c is None for c in per_layer_configs) == (
+            self.per_layer_input_dim > 0
+        ):
+            raise ValueError(
+                "tok_embeddings_per_layer, per_layer_model_projection and "
+                "per_layer_projection_norm must be set if and only if "
+                "per_layer_input_dim > 0."
+            )
+        self.tok_embeddings_per_layer: Gemma4Embedding | None = None
+        self.per_layer_model_projection: Linear | None = None
+        self.per_layer_projection_norm: RMSNorm | None = None
+        if self.per_layer_input_dim > 0:
+            packed_dim = len(config.layers) * self.per_layer_input_dim
+            for name, got in (
+                (
+                    "tok_embeddings_per_layer.embedding_dim",
+                    config.tok_embeddings_per_layer.embedding_dim,
+                ),
+                (
+                    "per_layer_model_projection.out_features",
+                    config.per_layer_model_projection.out_features,
+                ),
+            ):
+                if got != packed_dim:
+                    raise ValueError(
+                        f"{name} ({got}) must equal n_layers * "
+                        f"per_layer_input_dim ({packed_dim})."
+                    )
+            self.tok_embeddings_per_layer = config.tok_embeddings_per_layer.build()
+            self.per_layer_model_projection = (
+                config.per_layer_model_projection.build()
+            )
+            self.per_layer_projection_norm = (
+                config.per_layer_projection_norm.build()
+            )
+        self.per_layer_model_projection_scale: float = config.dim**-0.5
+        self.per_layer_input_scale: float = 2.0**-0.5
+
+        # Per layer: (kv_sharing role, is_sliding). Shared keys and values are
+        # kept per attention type, as the sliding and global layers differ in
+        # head_dim and RoPE.
+        self._kv_sharing_plan: list[tuple[str | None, bool]] = [
+            (
+                getattr(layer.attention, "kv_sharing", None),
+                bool(getattr(layer.attention, "is_sliding", False)),
+            )
+            for layer in config.layers
+        ]
+        stored: set[bool] = set()
+        for idx, (role, is_sliding) in enumerate(self._kv_sharing_plan):
+            if role == "store":
+                stored.add(is_sliding)
+            elif role == "reuse" and is_sliding not in stored:
+                raise ValueError(
+                    f'Layer {idx} has kv_sharing="reuse" but no earlier '
+                    f'{"sliding" if is_sliding else "global"} layer has '
+                    'kv_sharing="store".'
+                )
+
+    def _per_layer_inputs(
+        self, tokens: torch.Tensor, h: torch.Tensor
+    ) -> torch.Tensor:
+        """Per-layer inputs, shape ``[*tokens.shape, n_layers, per_layer_input_dim]``.
+
+        The mean (scaled by ``1/sqrt(2)``) of a token-identity part, looked up
+        in the packed per-layer embedding table, and a projection of the token
+        embedding ``h``.
+        """
+        assert self.tok_embeddings_per_layer is not None
+        assert self.per_layer_model_projection is not None
+        assert self.per_layer_projection_norm is not None
+        shape = (*h.shape[:-1], len(self.layers), self.per_layer_input_dim)
+        token_identity = self.tok_embeddings_per_layer(tokens).reshape(shape)
+        projection = (
+            self.per_layer_model_projection(h)
+            * self.per_layer_model_projection_scale
+        ).reshape(shape)
+        projection = self.per_layer_projection_norm(projection)
+        return (projection + token_identity) * self.per_layer_input_scale
+
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        positions: torch.Tensor | None = None,
+        attention_masks: AttentionMasksType | None = None,
+    ):
+        h = self.tok_embeddings(tokens)
+        per_layer_inputs = (
+            self._per_layer_inputs(tokens, h)
+            if self.per_layer_input_dim > 0
+            else None
+        )
+        segment_ids = (
+            segment_ids_from_positions(positions) if positions is not None else None
+        )
+
+        # Keys and values of the last "store" layer of each attention type.
+        shared_kv: dict[bool, tuple[torch.Tensor, torch.Tensor]] = {}
+        for idx, layer in enumerate(self.layers.values()):
+            role, is_sliding = self._kv_sharing_plan[idx]
+            out = layer(
+                h,
+                attention_masks,
+                positions,
+                segment_ids,
+                per_layer_inputs[..., idx, :]
+                if per_layer_inputs is not None
+                else None,
+                shared_kv[is_sliding] if role == "reuse" else None,
+            )
+            if role == "store":
+                h, xk_THK, xv_THV = out
+                shared_kv[is_sliding] = (xk_THK, xv_THV)
+            else:
+                h = out
+
+        h = self.norm(h)
+        if self._skip_lm_head:
+            return h
+        return self.lm_head(h)
+
+
 __all__ = [
     "FusedQKVLinearKeqV",
     "Gemma4Attention",
@@ -882,6 +1270,8 @@ __all__ = [
     "Gemma4Model",
     "Gemma4RoPE",
     "Gemma4Router",
+    "Gemma4SharedKVModel",
     "Gemma4TransformerBlock",
+    "QOnlyLinear",
     "fused_qk_param_init",
 ]

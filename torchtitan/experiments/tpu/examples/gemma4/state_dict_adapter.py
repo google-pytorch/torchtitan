@@ -18,6 +18,12 @@ _IGNORED_HF_PREFIXES = (
     "multi_modal_projector.",
 )
 
+# Keys a KV-shared layer does not use, in the normalized layout.
+_KV_SHARED_UNUSED_HF_PREFIXES = tuple(
+    f"model.language_model.layers.{{}}.self_attn.{name}."
+    for name in ("k_proj", "v_proj", "k_norm", "v_norm")
+)
+
 
 def _normalize_hf_key(key: str) -> str | None:
     """Normalize text-only HF keys (``model.layers.*``) to ``model.language_model.layers.*``.
@@ -89,6 +95,13 @@ class Gemma4StateDictAdapter(StateDictAdapter):
 
         self.from_hf_map = {
             "model.language_model.embed_tokens.weight": "tok_embeddings.weight",
+            # Per-layer inputs (E2B / E4B)
+            "model.language_model.embed_tokens_per_layer.weight": "tok_embeddings_per_layer.weight",
+            "model.language_model.per_layer_model_projection.weight": "per_layer_model_projection.weight",
+            "model.language_model.per_layer_projection_norm.weight": "per_layer_projection_norm.weight",
+            "model.language_model.layers.{}.per_layer_input_gate.weight": "layers.{}.per_layer_input_gate.weight",
+            "model.language_model.layers.{}.per_layer_projection.weight": "layers.{}.per_layer_projection.weight",
+            "model.language_model.layers.{}.post_per_layer_input_norm.weight": "layers.{}.post_per_layer_input_norm.weight",
             # Attention module
             "model.language_model.layers.{}.self_attn.q_proj.weight": "layers.{}.attention.qkv_linear.wq.weight",
             "model.language_model.layers.{}.self_attn.k_proj.weight": "layers.{}.attention.qkv_linear.wk.weight",
@@ -118,6 +131,15 @@ class Gemma4StateDictAdapter(StateDictAdapter):
             "model.language_model.norm.weight": "norm.weight",
             "lm_head.weight": "lm_head.weight",
         }
+
+        # KV-shared layers (E2B / E4B) have only a Q projection and q_norm. A
+        # checkpoint may still carry k_proj / v_proj / k_norm for them (HF
+        # ignores those keys on load); ``from_hf`` drops them.
+        self._kv_shared_layers: frozenset[str] = frozenset(
+            str(idx)
+            for idx, layer in enumerate(model_config.layers)
+            if getattr(layer.attention, "kv_sharing", None) == "reuse"
+        )
 
     def to_hf(self, state_dict: dict[str, Any]) -> dict[str, Any]:
         """Convert from a TorchTitan Gemma4 state dict to a HuggingFace state dict."""
@@ -222,6 +244,11 @@ class Gemma4StateDictAdapter(StateDictAdapter):
                     continue
 
                 if abstract_key in self.from_hf_map:
+                    if (
+                        layer_num in self._kv_shared_layers
+                        and abstract_key.startswith(_KV_SHARED_UNUSED_HF_PREFIXES)
+                    ):
+                        continue
                     new_key = self.from_hf_map[abstract_key].format(layer_num)
                     state_dict[new_key] = value
             else:

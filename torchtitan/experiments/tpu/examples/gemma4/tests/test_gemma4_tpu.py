@@ -14,6 +14,10 @@ from torchtitan.components.loss import (
     IGNORE_INDEX,
     cross_entropy_loss,
 )
+from torchtitan.distributed.activation_checkpoint import FullAC
+from torchtitan.experiments.tpu.components.layer_loop import tpu_model_class
+from torchtitan.models.common.decoder import Decoder
+from torchtitan.experiments.tpu.components.qkv import TpuPackedQKVLinear
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.testing import test_utils
 from torchtitan.experiments.tpu import workarounds
@@ -30,6 +34,9 @@ from torchtitan.experiments.tpu.examples.gemma4.config_registry import (
     gemma4_31b,
     gemma4_debugmodel,
     gemma4_debugmodel_fused_ce,
+    gemma4_e2b,
+    gemma4_e2b_testmodel,
+    gemma4_e4b,
     gemma4_moe_debug,
     gemma4_moe_debug_fused_ce,
     gemma4_moe_debug_pallas,
@@ -44,6 +51,8 @@ from torchtitan.experiments.tpu.examples.gemma4.model import (
     Gemma4Attention,
     Gemma4Model,
     Gemma4RoPE,
+    Gemma4SharedKVModel,
+    QOnlyLinear,
     SlidingWindowScaledDotProductAttention,
 )
 from torchtitan.experiments.tpu.examples.gemma4.state_dict_adapter import (
@@ -134,6 +143,9 @@ class TestTpuGroupedExpertsActivation(BaseDeviceTest):
     for fn in (
         gemma4_debugmodel,
         gemma4_debugmodel_fused_ce,
+        gemma4_e2b_testmodel,
+        gemma4_e2b,
+        gemma4_e4b,
         gemma4_moe_testmodel,
         gemma4_moe_debug,
         gemma4_moe_debug_fused_ce,
@@ -349,6 +361,52 @@ class TestGemma4StateDictAdapter(absltest.TestCase):
     self.assertEqual(set(roundtrip_sd.keys()), set(tt_sd.keys()))
     for k in tt_sd:
       torch.testing.assert_close(roundtrip_sd[k], tt_sd[k])
+
+  def test_e2b_state_dict_roundtrip(self):
+    """E2B/E4B round-trip: per-layer inputs, global V proj, and Q-only shared layers."""
+    config = _build_flavor_config("testmodel_e2b", enable_weight_tying=False)
+    torch.manual_seed(0)
+    model = config.build()
+    model.init_states()
+    adapter = Gemma4StateDictAdapter(config, hf_assets_path=None)
+    hf_sd = adapter.to_hf(model.state_dict())
+
+    for key in (
+        "model.language_model.embed_tokens.weight",
+        "model.language_model.embed_tokens_per_layer.weight",
+        "model.language_model.per_layer_model_projection.weight",
+        "model.language_model.per_layer_projection_norm.weight",
+        "model.language_model.layers.0.per_layer_input_gate.weight",
+        "model.language_model.layers.0.per_layer_projection.weight",
+        "model.language_model.layers.0.post_per_layer_input_norm.weight",
+        # Non-shared global layer keeps a V projection (no K=V on E2B/E4B).
+        "model.language_model.layers.1.self_attn.v_proj.weight",
+        # KV-shared layers expose Q projection and q_norm only.
+        "model.language_model.layers.2.self_attn.q_proj.weight",
+        "model.language_model.layers.2.self_attn.q_norm.weight",
+        "model.language_model.layers.3.self_attn.q_proj.weight",
+        "model.language_model.layers.3.self_attn.q_norm.weight",
+    ):
+      self.assertIn(key, hf_sd)
+    for idx in (2, 3):
+      for dropped in ("k_proj", "v_proj", "k_norm"):
+        self.assertNotIn(
+            f"model.language_model.layers.{idx}.self_attn.{dropped}.weight",
+            hf_sd,
+        )
+
+    torch.manual_seed(1)
+    restored = config.build()
+    restored.init_states()
+    missing, unexpected = restored.load_state_dict(
+        adapter.from_hf(hf_sd), strict=True
+    )
+    self.assertEmpty(missing)
+    self.assertEmpty(unexpected)
+    for (name, p_ref), (_, p_new) in zip(
+        model.named_parameters(), restored.named_parameters()
+    ):
+      torch.testing.assert_close(p_new, p_ref, msg=name)
 
   def test_moe_state_dict_roundtrip_and_vision_skip(self):
     config = _build_flavor_config("testmodel_moe")
@@ -898,25 +956,33 @@ class TestGemma4HFReferenceParity(BaseDeviceTest):
       )
 
   @staticmethod
-  def _build_hf_reference(enable_moe: bool, sliding_window: int):
+  def _build_hf_reference(
+      enable_moe: bool, sliding_window: int, e2b: bool = False
+  ):
+    # e2b: the features of Gemma 4 E2B / E4B on four layers. Per-layer inputs
+    # on every layer; layers 2 and 3 reuse the keys and values of layers 0
+    # (sliding) and 1 (global) and have a double-wide MLP; GQA with a V
+    # projection on the global layers instead of K=V.
     hf_config = transformers.Gemma4TextConfig(
         vocab_size=2048,
         hidden_size=128,
         intermediate_size=256,
-        num_hidden_layers=2,
+        num_hidden_layers=4 if e2b else 2,
         num_attention_heads=8,
-        num_key_value_heads=8,
-        num_global_key_value_heads=8,
+        num_key_value_heads=4 if e2b else 8,
+        num_global_key_value_heads=None if e2b else 8,
         head_dim=16,
         global_head_dim=32,
         rms_norm_eps=1e-6,
         max_position_embeddings=128,
         sliding_window=sliding_window,
-        layer_types=["sliding_attention", "full_attention"],
+        layer_types=["sliding_attention", "full_attention"] * (2 if e2b else 1),
         final_logit_softcapping=30.0,
-        hidden_size_per_layer_input=0,
-        attention_k_eq_v=True,
-        num_kv_shared_layers=0,
+        hidden_size_per_layer_input=16 if e2b else 0,
+        vocab_size_per_layer_input=2048,
+        attention_k_eq_v=not e2b,
+        num_kv_shared_layers=2 if e2b else 0,
+        use_double_wide_mlp=e2b,
         tie_word_embeddings=True,
         pad_token_id=None,
         enable_moe_block=enable_moe,
@@ -934,6 +1000,36 @@ class TestGemma4HFReferenceParity(BaseDeviceTest):
       for layer in hf_model.model.layers:
         layer.layer_scalar.fill_(0.85)
     return hf_model
+
+  def _check_gradients_rel_l2(
+      self,
+      test_grads: dict[str, torch.Tensor],
+      ref_grads: dict[str, torch.Tensor],
+      *,
+      max_rel_l2: float,
+      abs_floor: float = 1e-6,
+  ) -> None:
+    """Bound each gradient tensor by relative L2 error, with an absolute floor only for ~0 refs."""
+    self.assertEqual(set(test_grads.keys()), set(ref_grads.keys()))
+    for name in sorted(test_grads.keys()):
+      diff_norm = torch.linalg.vector_norm(
+          test_grads[name] - ref_grads[name]
+      ).item()
+      ref_norm = torch.linalg.vector_norm(ref_grads[name]).item()
+      if ref_norm < 1e-4:
+        self.assertLessEqual(
+            diff_norm,
+            abs_floor,
+            f"Gradient ({name}): abs L2 {diff_norm:.3e} > {abs_floor:.1e} "
+            f"(ref_norm={ref_norm:.3e})",
+        )
+      else:
+        rel_l2 = diff_norm / ref_norm
+        self.assertLessEqual(
+            rel_l2,
+            max_rel_l2,
+            f"Gradient ({name}): relative L2 {rel_l2:.3e} > {max_rel_l2:.1e}",
+        )
 
   @parameterized.named_parameters(
       dict(
@@ -958,6 +1054,19 @@ class TestGemma4HFReferenceParity(BaseDeviceTest):
           grad_atol=8e-2,
           grad_rtol=2e-2,
       ),
+      dict(
+          testcase_name="e2b",
+          flavor="testmodel_e2b",
+          enable_moe=False,
+          logit_atol=1e-4,
+          logit_rtol=1e-4,
+          loss_atol=1e-5,
+          loss_rtol=1e-5,
+          grad_atol=0.0,
+          grad_rtol=0.0,
+          grad_rel_l2=1e-4,
+          use_highest_precision=True,
+      ),
   )
   def test_one_step_matches_hf(
       self,
@@ -969,7 +1078,14 @@ class TestGemma4HFReferenceParity(BaseDeviceTest):
       loss_rtol: float,
       grad_atol: float,
       grad_rtol: float,
+      grad_rel_l2: float | None = None,
+      use_highest_precision: bool = False,
   ):
+    if use_highest_precision:
+      previous_precision = torch.get_float32_matmul_precision()
+      torch.set_float32_matmul_precision("highest")
+      self.addCleanup(torch.set_float32_matmul_precision, previous_precision)
+
     use_cpu_safe_histc_patch()
     torch.manual_seed(42)
 
@@ -978,9 +1094,26 @@ class TestGemma4HFReferenceParity(BaseDeviceTest):
     sliding_window = 8
     batch_size, seq_len = 2, 16
 
+    e2b = flavor == "testmodel_e2b"
     hf_model = self._build_hf_reference(
-        enable_moe=enable_moe, sliding_window=sliding_window
+        enable_moe=enable_moe, sliding_window=sliding_window, e2b=e2b
     )
+    if e2b:
+      # The reference has the features under test switched on.
+      hf_layers = hf_model.model.layers
+      self.assertTrue(hasattr(hf_model.model, "embed_tokens_per_layer"))
+      self.assertEqual(
+          [layer.self_attn.is_kv_shared_layer for layer in hf_layers],
+          [False, False, True, True],
+      )
+      self.assertEqual(
+          [layer.self_attn.store_full_length_kv for layer in hf_layers],
+          [True, True, False, False],
+      )
+      self.assertEqual(
+          [layer.mlp.gate_proj.out_features for layer in hf_layers],
+          [256, 256, 512, 512],
+      )
 
     tt_config: Gemma4Model.Config = _build_flavor_config(flavor)
     tt_config.sliding_window_size = sliding_window
@@ -1072,22 +1205,56 @@ class TestGemma4HFReferenceParity(BaseDeviceTest):
       hf_grads_in_tt_keys.pop("lm_head.weight", None)
 
     self.assertEqual(set(tt_grads.keys()), set(hf_grads_in_tt_keys.keys()))
-    for name in sorted(tt_grads.keys()):
-      test_utils.check_equivalence(
-          tt_grads[name],
-          hf_grads_in_tt_keys[name],
-          atol=grad_atol,
-          rtol=grad_rtol,
-          check_name=f"Gradient ({name})",
-          **labels,
+    if grad_rel_l2 is not None:
+      self._check_gradients_rel_l2(
+          tt_grads, hf_grads_in_tt_keys, max_rel_l2=grad_rel_l2
       )
+      # Negative controls: zeroed and sign-flipped gradients must fail the bound.
+      with self.assertRaises(AssertionError):
+        self._check_gradients_rel_l2(
+            {k: torch.zeros_like(v) for k, v in hf_grads_in_tt_keys.items()},
+            hf_grads_in_tt_keys,
+            max_rel_l2=grad_rel_l2,
+        )
+      with self.assertRaises(AssertionError):
+        self._check_gradients_rel_l2(
+            {k: -v for k, v in hf_grads_in_tt_keys.items()},
+            hf_grads_in_tt_keys,
+            max_rel_l2=grad_rel_l2,
+        )
+    else:
+      for name in sorted(tt_grads.keys()):
+        test_utils.check_equivalence(
+            tt_grads[name],
+            hf_grads_in_tt_keys[name],
+            atol=grad_atol,
+            rtol=grad_rtol,
+            check_name=f"Gradient ({name})",
+            **labels,
+        )
 
   @parameterized.named_parameters(
-      dict(testcase_name="single_file", max_shard_size=None),
+      dict(testcase_name="single_file", flavor="testmodel", max_shard_size=None),
       # Force two shards so save_pretrained writes model.safetensors.index.json.
-      dict(testcase_name="sharded_with_index", max_shard_size="1MB"),
+      dict(
+          testcase_name="sharded_with_index",
+          flavor="testmodel",
+          max_shard_size="1MB",
+      ),
+      dict(
+          testcase_name="e2b_single_file",
+          flavor="testmodel_e2b",
+          max_shard_size=None,
+      ),
+      dict(
+          testcase_name="e2b_sharded_with_index",
+          flavor="testmodel_e2b",
+          max_shard_size="1MB",
+      ),
   )
-  def test_tied_hf_safetensors_load_into_untied_recipe(self, max_shard_size):
+  def test_tied_hf_safetensors_load_into_untied_recipe(
+      self, flavor, max_shard_size
+  ):
     """Real initial_load_in_hf path: tied HF safetensors -> untied Gemma4Model.
 
     Mirrors ``CheckpointManager._load_checkpoint(from_hf=True)``:
@@ -1103,7 +1270,10 @@ class TestGemma4HFReferenceParity(BaseDeviceTest):
     import torch.distributed.checkpoint as dcp
 
     torch.manual_seed(0)
-    hf_model = self._build_hf_reference(enable_moe=False, sliding_window=8)
+    e2b = flavor == "testmodel_e2b"
+    hf_model = self._build_hf_reference(
+        enable_moe=False, sliding_window=8, e2b=e2b
+    )
     tmp_dir = tempfile.mkdtemp()
     self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
     save_kwargs = {"safe_serialization": True}
@@ -1124,7 +1294,7 @@ class TestGemma4HFReferenceParity(BaseDeviceTest):
     self.assertNotIn("lm_head.weight", on_disk_keys)
 
     tt_config: Gemma4Model.Config = _build_flavor_config(
-        "testmodel", enable_weight_tying=False
+        flavor, enable_weight_tying=False
     )
     tt_config.sliding_window_size = 8
     for layer_cfg in tt_config.layers:
@@ -1163,6 +1333,244 @@ class TestGemma4HFReferenceParity(BaseDeviceTest):
       )
       hf_logits = hf_model(input_ids=tokens).logits
     torch.testing.assert_close(tt_logits, hf_logits, atol=5e-2, rtol=1e-2)
+
+
+class TestGemma4E2BFeatures(BaseDeviceTest):
+  """Per-layer inputs and KV sharing (Gemma 4 E2B / E4B).
+
+  Parity with HuggingFace is ``TestGemma4HFReferenceParity`` (``e2b`` case).
+  """
+
+  def _build(self, seed: int = 0):
+    torch.manual_seed(seed)
+    config = _build_flavor_config("testmodel_e2b")
+    model = config.build().to(self.accelerator_device)
+    model.init_states()
+    return config, model
+
+  def _inputs(self, config, batch_size: int = 2, seq_len: int = 16):
+    torch.manual_seed(1)
+    tokens = torch.randint(0, config.vocab_size, (batch_size * seq_len,))
+    positions = torch.arange(seq_len).repeat(batch_size)
+    return (
+        tokens.to(self.accelerator_device),
+        positions.to(self.accelerator_device),
+        seq_len,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="E2B",
+          flavor="E2B",
+          dim=1536,
+          n_layers=35,
+          global_layers=[4, 9, 14, 19, 24, 29, 34],
+          store_layers=[13, 14],
+          first_reuse_layer=15,
+          n_kv_heads=1,
+          shared_hidden_dim=12288,
+      ),
+      dict(
+          testcase_name="E4B",
+          flavor="E4B",
+          dim=2560,
+          n_layers=42,
+          global_layers=[5, 11, 17, 23, 29, 35, 41],
+          store_layers=[22, 23],
+          first_reuse_layer=24,
+          n_kv_heads=2,
+          shared_hidden_dim=10240,
+      ),
+  )
+  def test_production_flavor_structure(
+      self,
+      flavor,
+      dim,
+      n_layers,
+      global_layers,
+      store_layers,
+      first_reuse_layer,
+      n_kv_heads,
+      shared_hidden_dim,
+  ):
+    config = gemma4_configs[flavor]
+    layers = config.layers
+    self.assertEqual(config.dim, dim)
+    self.assertLen(layers, n_layers)
+    self.assertEqual(config.per_layer_input_dim, 256)
+    self.assertEqual(
+        config.tok_embeddings_per_layer.embedding_dim, n_layers * 256
+    )
+    self.assertEqual(
+        [i for i, layer in enumerate(layers) if not layer.attention.is_sliding],
+        global_layers,
+    )
+    roles = [layer.attention.kv_sharing for layer in layers]
+    self.assertEqual(
+        [i for i, role in enumerate(roles) if role == "store"], store_layers
+    )
+    self.assertEqual(
+        [i for i, role in enumerate(roles) if role == "reuse"],
+        list(range(first_reuse_layer, n_layers)),
+    )
+    for idx, layer in enumerate(layers):
+      attention = layer.attention
+      shared = idx >= first_reuse_layer
+      self.assertEqual(attention.n_heads, 8)
+      self.assertEqual(attention.n_kv_heads, n_kv_heads)
+      self.assertEqual(attention.head_dim, 256 if attention.is_sliding else 512)
+      self.assertEqual(
+          attention.sliding_window_size, 512 if attention.is_sliding else None
+      )
+      self.assertEqual(isinstance(attention.qkv_linear, QOnlyLinear.Config), shared)
+      # No K=V on the global layers of these flavors.
+      self.assertNotIsInstance(attention.qkv_linear, FusedQKVLinearKeqV.Config)
+      self.assertEqual(
+          layer.feed_forward.w1.out_features,
+          shared_hidden_dim if shared else 4 * dim,
+      )
+      self.assertEqual(layer.per_layer_input_gate.out_features, 256)
+
+  def test_kv_shared_layers_have_no_key_value_parameters(self):
+    _, model = self._build()
+    names = [name for name, _ in model.named_parameters()]
+    for idx in (2, 3):
+      self.assertEqual(
+          sorted(n for n in names if n.startswith(f"layers.{idx}.attention.")),
+          [
+              f"layers.{idx}.attention.q_norm.weight",
+              f"layers.{idx}.attention.qkv_linear.wq.weight",
+              f"layers.{idx}.attention.wo.weight",
+          ],
+      )
+
+  def test_shared_kv_and_per_layer_inputs_reach_the_output(self):
+    """Zeroing either input of the new paths moves the logits."""
+    config, model = self._build()
+    tokens, positions, seq_len = self._inputs(config)
+
+    def logits():
+      with torch.no_grad(), set_unflatten_seq_len(seq_len):
+        return model(tokens, positions=positions).float().cpu()
+
+    baseline = logits()
+    torch.testing.assert_close(logits(), baseline)
+
+    def zero_shared_kv(module, args, kwargs):
+      xk, xv = kwargs["shared_kv"]
+      kwargs["shared_kv"] = (torch.zeros_like(xk), torch.zeros_like(xv))
+      return args, kwargs
+
+    for idx in (2, 3):
+      handle = model.layers[str(idx)].attention.register_forward_pre_hook(
+          zero_shared_kv, with_kwargs=True
+      )
+      try:
+        changed = logits()
+      finally:
+        handle.remove()
+      self.assertGreater((changed - baseline).abs().max().item(), 1e-3)
+
+    with torch.no_grad():
+      model.tok_embeddings_per_layer.weight.zero_()
+    self.assertGreater((logits() - baseline).abs().max().item(), 1e-3)
+
+  def test_full_activation_checkpoint_matches_no_checkpoint(self):
+    """Shared keys/values and per-layer inputs cross checkpointed blocks."""
+    config, model = self._build()
+    _, checkpointed = self._build()
+    checkpointed.load_state_dict(model.state_dict())
+    FullAC.Config().build(dump_folder=self.create_tempdir().full_path).apply(
+        checkpointed
+    )
+    tokens, positions, seq_len = self._inputs(config)
+
+    def loss_and_grads(m):
+      # backward stays inside the context: checkpointed blocks are recomputed
+      # there and read the sequence length again.
+      with set_unflatten_seq_len(seq_len):
+        loss = m(tokens, positions=positions).float().logsumexp(-1).mean()
+        loss.backward()
+      return loss.detach().cpu(), {
+          # The checkpoint wrapper adds a level to the wrapped blocks' names.
+          name.replace("._checkpoint_wrapped_module", ""): (
+              p.grad.detach().float().cpu()
+          )
+          for name, p in m.named_parameters()
+      }
+
+    ref_loss, ref_grads = loss_and_grads(model)
+    test_loss, test_grads = loss_and_grads(checkpointed)
+    torch.testing.assert_close(test_loss, ref_loss, atol=1e-5, rtol=1e-5)
+    self.assertEqual(set(test_grads), set(ref_grads))
+    for name, ref_grad in ref_grads.items():
+      self.assertGreater(ref_grad.abs().max().item(), 0.0, name)
+      torch.testing.assert_close(
+          test_grads[name], ref_grad, atol=1e-5, rtol=1e-4, msg=name
+      )
+
+  def test_stock_forward_model_refuses_cross_layer_state(self):
+    """Only Gemma4SharedKVModel passes shared keys/values between layers."""
+    config = _build_flavor_config("testmodel_e2b")
+    self.assertIs(type(config), Gemma4SharedKVModel.Config)
+    stock = _build_flavor_config("testmodel")
+    self.assertIs(type(stock), Gemma4Model.Config)
+    self.assertIs(Gemma4Model.forward, Decoder.forward)
+    stock.layers = config.layers[:2]
+    with self.assertRaisesRegex(ValueError, "Gemma4SharedKVModel"):
+      stock.build()
+    # The layer-loop rewrites (scan, graph split) need the stock forward.
+    with self.assertRaisesRegex(TypeError, "stock forward"):
+      tpu_model_class(Gemma4SharedKVModel.Config)
+
+  def test_from_hf_drops_unused_keys_of_kv_shared_layers(self):
+    config = _build_flavor_config("testmodel_e2b")
+    adapter = Gemma4StateDictAdapter(config, hf_assets_path=None)
+    hf_state_dict = {
+        f"model.language_model.layers.{idx}.self_attn.{name}.weight": (
+            torch.zeros(1)
+        )
+        for idx in (1, 2)
+        for name in ("q_proj", "k_proj", "v_proj", "q_norm", "k_norm")
+    }
+    self.assertEqual(
+        sorted(adapter.from_hf(hf_state_dict)),
+        [
+            "layers.1.attention.k_norm.weight",
+            "layers.1.attention.q_norm.weight",
+            "layers.1.attention.qkv_linear.wk.weight",
+            "layers.1.attention.qkv_linear.wq.weight",
+            "layers.1.attention.qkv_linear.wv.weight",
+            "layers.2.attention.q_norm.weight",
+            "layers.2.attention.qkv_linear.wq.weight",
+        ],
+    )
+
+  @parameterized.parameters(gemma4_e2b, gemma4_e4b)
+  def test_production_recipes_are_the_plain_sdpa_baseline(self, recipe):
+    cfg = recipe()
+    self.assertIsInstance(cfg.loss, CrossEntropyLoss.Config)
+    self.assertNotIn(
+        "torchtitan.experiments.tpu.overrides.fused_loss."
+        "fused_loss_soft_capped_lm_head",
+        cfg.override.imports,
+    )
+    self.assertFalse(cfg.splash_attention_kernel.use_splash_attention_kernel)
+    self.assertFalse(cfg.model_spec.model.enable_weight_tying)
+    self.assertEmpty(
+        list(cfg.model_spec.model.traverse(TpuPackedQKVLinear.Config))
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="tensor_parallel", field="tensor_parallel_degree"),
+      dict(testcase_name="pipeline_parallel", field="pipeline_parallel_degree"),
+  )
+  def test_unsupported_parallelism_is_rejected(self, field):
+    cfg = gemma4_e2b_testmodel()
+    cfg.model_spec.model.update_from_config(config=cfg)
+    setattr(cfg.parallelism, field, 2)
+    with self.assertRaisesRegex(NotImplementedError, "per-layer inputs"):
+      cfg.model_spec.model.update_from_config(config=cfg)
 
 
 # Splash / tokamax attention patches vs. SDPA on Gemma 4 attention layers across

@@ -111,6 +111,22 @@ class MaxTextGemma4FlopsTest(absltest.TestCase):
     self.assertGreater(nparams, 25_000_000_000)
     self.assertEqual(flops, 24_063_442_944)
 
+  def test_gemma4_e2b_matches_maxtext(self) -> None:
+    model_config = gemma4_configs["E2B"]
+    nparams, flops = model_config.get_nparams_and_flops(
+        _build(model_config), seq_len=2048
+    )
+    self.assertEqual(nparams, 4_628_569_344)
+    self.assertEqual(flops, 14_205_321_216)
+
+  def test_gemma4_e4b_matches_maxtext(self) -> None:
+    model_config = gemma4_configs["E4B"]
+    nparams, flops = model_config.get_nparams_and_flops(
+        _build(model_config), seq_len=2048
+    )
+    self.assertEqual(nparams, 7_463_013_376)
+    self.assertEqual(flops, 28_435_808_256)
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -38,6 +38,7 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
     resolve_save_regions,
 )
 from torchtitan.experiments.tpu.components.layer_loop import builds_layer_loop
+from torchtitan.experiments.tpu.components.remat_regions import LAYER_OUTPUT
 
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
 from torchtitan.tools.logging import logger
@@ -202,6 +203,13 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # input; a save region (also listed in save_regions) is its saved values.
   # Example: --compile.scan-offload layer_input attention.inner_attention
   scan_offload: tuple[str, ...] = (SAVED_CARRY,)
+  # With scan_offload: skip host-offloading non-carry saved stacks smaller than
+  # this many bytes (e.g. small Splash LSE buffers). 0 offloads all matching
+  # saves regardless of size.
+  scan_offload_min_bytes: int = 0
+  # With scan_offload including "layer_output": keep the final saved
+  # layer_output in each multi-layer scan body in HBM rather than offloading it.
+  scan_offload_skip_last_layer_output: bool = False
   # Execute optimizer.step eagerly, in a separate compiled FX graph, or inside
   # the joint forward/loss/backward graph.
   optimizer_compile: TpuGraphTrainerOptimizerCompileMode = "eager"
@@ -435,20 +443,24 @@ def _validate_offload_gdn_layers(config: "TpuGraphTrainer.Config") -> None:
 def _validate_scan_offload(config: "TpuGraphTrainer.Config") -> None:
   compile_config = config.compile
   names = compile_config.scan_offload
+  min_bytes = compile_config.scan_offload_min_bytes
+  skip_last = compile_config.scan_offload_skip_last_layer_output
+  if min_bytes < 0:
+    raise ValueError("compile.scan_offload_min_bytes must be 0 or positive")
   if not (
       compile_config.use_scan_layers
       and compile_config.memory_policy
       in ("full_and_scan_offload", "tpu_selective_and_offload")
   ):
-    if names != (SAVED_CARRY,):
+    if names != (SAVED_CARRY,) or min_bytes != 0 or skip_last:
       raise ValueError(
           "compile.scan_offload only applies with --compile.use-scan-layers "
           "and compile.memory_policy='full_and_scan_offload' or "
           "'tpu_selective_and_offload'"
       )
     return
-  # Scan-only regions are not offloadable: not tested with scan_offload.
-  known = {SAVED_CARRY, *SCAN_SAVE_REGIONS} - SCAN_ONLY_SAVE_REGIONS
+  # Allow offloading all scan save regions including layer_output.
+  known = {SAVED_CARRY, *SCAN_SAVE_REGIONS}
   unknown = [name for name in names if name not in known]
   if unknown or not names or len(set(names)) != len(names):
     raise ValueError(
@@ -463,6 +475,11 @@ def _validate_scan_offload(config: "TpuGraphTrainer.Config") -> None:
         f"compile.scan_offload names {not_saved}, which are not saved; add "
         "them to compile.save_regions with "
         "memory_policy='tpu_selective_and_offload'"
+    )
+  if skip_last and LAYER_OUTPUT not in names:
+    raise ValueError(
+        "compile.scan_offload_skip_last_layer_output requires "
+        f"'{LAYER_OUTPUT}' in compile.scan_offload"
     )
 
 

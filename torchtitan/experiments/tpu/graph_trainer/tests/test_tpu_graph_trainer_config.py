@@ -552,6 +552,23 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         ("layer_input", "attention.inner_attention"),
     )
 
+  def test_scan_offload_allows_layer_output_and_options(self) -> None:
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3",
+        "--config=graph_trainer_qwen3_debugmodel",
+        "--compile.use-scan-layers",
+        "--compile.memory_policy=tpu_selective_and_offload",
+        "--compile.save_regions", "layer_output", "attention.inner_attention",
+        "--compile.scan_offload", "layer_input", "layer_output",
+        "--compile.scan_offload_min_bytes=536870912",
+        "--compile.scan_offload_skip_last_layer_output",
+    ])
+
+    self._qwen3_graph_config(config)
+    self.assertEqual(config.compile.scan_offload, ("layer_input", "layer_output"))
+    self.assertEqual(config.compile.scan_offload_min_bytes, 536870912)
+    self.assertTrue(config.compile.scan_offload_skip_last_layer_output)
+
   @parameterized.named_parameters(
       ("unknown_name", True, "tpu_selective_and_offload", ("layer_inputs",),
        "at most once"),
@@ -559,8 +576,8 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       ("region_not_saved", True, "full_and_scan_offload",
        ("attention.inner_attention",), "not saved"),
       ("nothing", True, "tpu_selective_and_offload", (), "at least one"),
-      ("layer_output", True, "tpu_selective_and_offload",
-       ("layer_input", "layer_output"), "at most once"),
+      ("layer_output_not_saved", True, "tpu_selective_and_offload",
+       ("layer_input", "layer_output"), "not saved"),
       ("no_scan", False, "tpu_selective_and_offload",
        ("attention.inner_attention",), "only applies"),
   )
@@ -573,6 +590,31 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     if policy == "tpu_selective_and_offload":
       config.compile.save_regions = ("attention.inner_attention",)
     config.compile.scan_offload = names
+
+    with self.assertRaisesRegex(ValueError, error):
+      self._qwen3_graph_config(config)
+
+  @parameterized.named_parameters(
+      ("negative_min_bytes", True, "tpu_selective_and_offload",
+       ("layer_input",), -1, False, "0 or positive"),
+      ("min_bytes_without_scan", False, "tpu_selective_and_offload",
+       ("layer_input",), 1024, False, "only applies"),
+      ("skip_last_without_scan", False, "tpu_selective_and_offload",
+       ("layer_input",), 0, True, "only applies"),
+      ("skip_last_without_layer_output", True, "tpu_selective_and_offload",
+       ("layer_input",), 0, True, "requires 'layer_output'"),
+  )
+  def test_scan_offload_options_reject(
+      self, use_scan, policy, names, min_bytes, skip_last, error
+  ) -> None:
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.memory_policy = policy
+    if policy == "tpu_selective_and_offload":
+      config.compile.save_regions = ("attention.inner_attention",)
+    config.compile.scan_offload = names
+    config.compile.scan_offload_min_bytes = min_bytes
+    config.compile.scan_offload_skip_last_layer_output = skip_last
 
     with self.assertRaisesRegex(ValueError, error):
       self._qwen3_graph_config(config)

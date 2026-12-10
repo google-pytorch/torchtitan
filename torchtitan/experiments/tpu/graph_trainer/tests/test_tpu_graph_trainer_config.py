@@ -334,15 +334,20 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         [stack.n_layers for stack in model.layers.stacks], [1, n_layers - 1]
     )
 
-  def test_scan_segment_lengths_refuse_expert_parallelism(self) -> None:
+  def test_scan_segment_lengths_allow_expert_parallelism(self) -> None:
     config = qwen3_moe_30b()
     config.compile.use_scan_layers = True
     n_layers = len(config.model_spec.model.layers)
     config.compile.scan_segment_lengths = (1, n_layers - 1)
     config.parallelism.expert_parallel_degree = 2
 
-    with self.assertRaisesRegex(ValueError, "scan_segment_lengths"):
-      self._qwen3_graph_config(config)
+    with torch.device("meta"):
+      model = self._qwen3_graph_config(config).model_spec.model.build()
+
+    self.assertEqual(
+        [stack.expert_holder is not None for stack in model.layers.stacks],
+        [True, True],
+    )
 
   def test_scanning_allows_expert_parallelism(self) -> None:
     config = qwen3_moe_30b()

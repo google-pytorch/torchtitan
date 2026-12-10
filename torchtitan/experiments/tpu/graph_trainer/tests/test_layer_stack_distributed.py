@@ -34,7 +34,6 @@ from torchtitan.experiments.graph_trainer.simple_fsdp import (
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
 from torchtitan.experiments.tpu.distributed import distributed
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
-    EXPERT_STACK_ATTR,
     shard_expert_stacks,
     STACK_ATTR,
     with_tpu_stacked_layers,
@@ -50,6 +49,7 @@ from torchtitan.experiments.tpu.graph_trainer.tests.test_layer_stack import (
     SEQ_LEN,
     TOKENS,
 )
+from torchtitan.models.deepseek_v3 import model_registry as deepseek_v3_registry
 
 
 def _models(device, world_size):
@@ -399,13 +399,18 @@ def an_unevenly_sharded_hybrid_stack_is_refused(device, rank, world_size):
     else:
         raise AssertionError("an unevenly sharded hybrid stack was planned")
 
-def expert_stacks_checkpoint_roundtrip_with_ep(device, rank, world_size):
+def expert_stacks_checkpoint_roundtrip_with_ep(
+    device, rank, world_size, *, dense_then_moe=False
+):
     """Unrolled checkpoints round-trip through ``layer_expert_stacks`` at EP > 1.
 
     Loads a perturbed unrolled MoE checkpoint into a stacked model whose
     routed-expert stacks live on ``(efsdp, ep)``, verifies the saved
     ``state_dict`` matches bit-for-bit, and checks that the in-body
     ``gather_slice`` recovers each EP rank's exact local experts per layer.
+
+    ``dense_then_moe`` uses the DeepSeek-V3 debug model instead, stacked as a
+    dense segment and then a MoE segment: only the second has an expert holder.
     """
     del rank
     if world_size < 4 or world_size % 2:
@@ -415,7 +420,6 @@ def expert_stacks_checkpoint_roundtrip_with_ep(device, rank, world_size):
 
     parallel_dims_mod.device_type = device.type
     ep = 2
-    num_experts = world_size
     parallel_dims = ParallelDims(
         dp_replicate=1,
         dp_shard=world_size,
@@ -428,7 +432,17 @@ def expert_stacks_checkpoint_roundtrip_with_ep(device, rank, world_size):
     training = TrainingConfig(
         mixed_precision_param="float32", mixed_precision_reduce="float32"
     )
-    cfg = _moe_config(num_experts=num_experts)
+    if dense_then_moe:
+        cfg = deepseek_v3_registry("debugmodel", attn_backend="sdpa").model
+        for layer in cfg.layers:
+            if layer.moe is not None:
+                layer.moe.load_balance_coeff = None  # Stacking refuses it.
+        num_dense = sum(layer.moe is None for layer in cfg.layers)
+        segment_lengths = (num_dense, len(cfg.layers) - num_dense)
+    else:
+        cfg = _moe_config(num_experts=world_size)
+        num_dense = 0
+        segment_lengths = ()
 
     # Unrolled reference with deterministic per-tensor values so any layer or
     # expert load-mapping slip shows up immediately.
@@ -443,7 +457,9 @@ def expert_stacks_checkpoint_roundtrip_with_ep(device, rank, world_size):
     # Stacked model sharded on (efsdp, ep) for routed experts and dp_shard for
     # dense stacks, zero-initialized so a no-op load cannot pass.
     with torch.device("meta"):
-        stacked = with_tpu_stacked_layers(cfg, use_scan=True).build()
+        stacked = with_tpu_stacked_layers(
+            cfg, use_scan=True, segment_lengths=segment_lengths
+        ).build()
     assert shard_expert_stacks(
         stacked, parallel_dims=parallel_dims, training=training
     )
@@ -479,19 +495,22 @@ def expert_stacks_checkpoint_roundtrip_with_ep(device, rank, world_size):
 
     # Verify the in-body gather over efsdp reproduces this EP rank's exact
     # local experts for every layer.
-    expert_holder = getattr(stacked, EXPERT_STACK_ATTR)
+    *dense_stacks, moe_stack = stacked.layers.stacks
+    assert all(stack.expert_holder is None for stack in dense_stacks)
+    expert_holder = moe_stack.expert_holder
     ep_mesh = parallel_dims.get_mesh("ep")
     ep_rank = ep_mesh.get_local_rank()
-    local_experts = num_experts // ep
     plan = plan_stacked_gathers(expert_holder)
     for mangled, stack_param in expert_holder._parameters.items():
         layer_fqn = mangled.replace("__", ".")
+        assert stack_param.device_mesh.mesh_dim_names == ("efsdp", "ep"), mangled
+        local_experts = stack_param.shape[1] // ep
         local_stack = stack_param.to_local()
         for layer_idx in range(local_stack.shape[0]):
             gathered = funcol.wait_tensor(
                 gather_slice(local_stack[layer_idx], plan[mangled])
             )
-            full_ref = want[f"layers.{layer_idx}.{layer_fqn}"]
+            full_ref = want[f"layers.{num_dense + layer_idx}.{layer_fqn}"]
             expected_local = full_ref[
                 ep_rank * local_experts : (ep_rank + 1) * local_experts
             ]
@@ -549,6 +568,13 @@ class TestLayerStackDistributed(
 
     def test_expert_stacks_checkpoint_roundtrip_with_ep(self):
         self._on_devices(expert_stacks_checkpoint_roundtrip_with_ep)
+
+    def test_moe_segment_expert_stacks_checkpoint_roundtrip_with_ep(self):
+        self._on_devices(
+            functools.partial(
+                expert_stacks_checkpoint_roundtrip_with_ep, dense_then_moe=True
+            )
+        )
 
 
 if __name__ == "__main__":

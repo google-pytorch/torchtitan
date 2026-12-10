@@ -1378,10 +1378,10 @@ class LayerStack:
         save_outputs = use_scan and LAYER_OUTPUT in save_regions
         moe_pipeline_plan = _prepare_moe_pipeline(templates, h, args, kwargs)
 
-        def body(carry, params):
+        def body(carry, params, extra=None):
             if moe_pipeline_plan is not None:
                 def _params_for_pos(position: int) -> dict[str, torch.Tensor]:
-                    return {
+                    layer_params = {
                         name: (
                             params[key].view(layer_shapes[key])
                             if key in layer_shapes
@@ -1389,6 +1389,9 @@ class LayerStack:
                         )
                         for name, key in by_position[position]
                     }
+                    if extra:
+                        layer_params.update(extra.get(position, {}))
+                    return layer_params
 
                 return _run_moe_pipelined_layers(
                     carry,
@@ -1409,6 +1412,8 @@ class LayerStack:
                     )
                     for name, key in by_position[position]
                 }
+                if extra:
+                    layer_params.update(extra.get(position, {}))
                 carry = functional_call(
                     template, layer_params, (carry, *args), kwargs
                 )
@@ -1434,15 +1439,8 @@ class LayerStack:
                 for holder in self.holders()
                 for name, spec in plan_stacked_gathers(holder).items()
             }
-        if any(
-            getattr(m, "scan_prequantize_groups", None) is not None
-            and m.scan_prequantize_groups()
-            for t in templates
-            for m in t.modules()
-        ):
-            raise NotImplementedError(
-                "FP8 pre-quantized scan gathers support homogeneous layers only"
-            )
+        # Opt-in FP8 path, per position: see `_plan_periodic_prequantized_gathers`.
+        prequant = self._plan_periodic_prequantized_gathers(templates, layer_shapes)
         if templates[0].training and not h.requires_grad:
             raise RuntimeError(
                 "the scan init carry does not require grad, so every layer's "
@@ -1460,6 +1458,7 @@ class LayerStack:
                     key: gather_slice(slices[key], self.fsdp_plan.get(key))
                     for key in slices
                 },
+                self._periodic_prequantized(slices, prequant),
             )
             # A scalar y, for the reason given in `run`.
             return out, out.new_zeros(())
@@ -1470,6 +1469,74 @@ class LayerStack:
                 scan_body, h, xs, frozenset(save_regions)
             )
         return carry
+
+    def _plan_periodic_prequantized_gathers(self, templates, layer_shapes):
+        """``(position, buffer prefix, stack keys, spec, quantize)`` per group.
+
+        `_plan_prequantized_gathers` for a periodic stack: each position's
+        template opts in on its own, with that position's stacks (hybrid models
+        such as Qwen3.5 have an MoE in every position). The same conditions
+        apply: every weight of a group is sharded whole on its first per-layer
+        axis by one group (under EP, the expert-FSDP group of the EP-local
+        experts) and was not flattened; otherwise that module quantizes the
+        gathered weight itself.
+        """
+        key_of = {(position, name): key for position, name, key in self.entries}
+        plan = []
+        for position, template in enumerate(templates):
+            for path, mod in template.named_modules():
+                groups_fn = getattr(mod, "scan_prequantize_groups", None)
+                if groups_fn is None:
+                    continue
+                for key, weights in groups_fn().items():
+                    names = [f"{path}.{w}" if path else w for w in weights]
+                    keys = [key_of.get((position, n)) for n in names]
+                    specs = [self.fsdp_plan.get(k) if k else None for k in keys]
+                    ok = all(
+                        k is not None
+                        and k not in layer_shapes
+                        and s is not None
+                        and s.sharded
+                        and s.gather_dim == 0
+                        and s.group_name == specs[0].group_name
+                        for k, s in zip(keys, specs)
+                    )
+                    if not ok:
+                        logger.warning(
+                            "Not pre-quantizing position %d %s.%s in the scan: "
+                            "its weights aren't all sharded on their first axis",
+                            position,
+                            path,
+                            key,
+                        )
+                        continue
+                    prefix = f"{path}.{key}" if path else key
+                    plan.append(
+                        (position, prefix, keys, specs[0], mod.scan_prequantize)
+                    )
+        if plan:
+            logger.info(
+                "Scan body quantizes and gathers FP8: %s",
+                [(p[0], p[1]) for p in plan],
+            )
+        return plan
+
+    @staticmethod
+    def _periodic_prequantized(slices, prequant):
+        """``{position: {<prefix>_q, <prefix>_scale}}`` for one periodic row.
+
+        Each group's shards (this rank's row of each stack) are concatenated on
+        the last axis, quantized with the global per-column scale and gathered
+        in FP8 over the stacks' FSDP group, as in `_prequantized_scan_body`.
+        """
+        extra: dict[int, dict[str, torch.Tensor]] = {}
+        for position, prefix, keys, spec, quantize in prequant:
+            shard = torch.cat([slices[k].detach() for k in keys], dim=-1)
+            q, scale = quantize(shard, functools.partial(gather_like, spec=spec))
+            params = extra.setdefault(position, {})
+            params[f"{prefix}_q"] = q
+            params[f"{prefix}_scale"] = scale
+        return extra
 
     def _plan_prequantized_gathers(self, template: nn.Module, layer_shapes):
         """``(buffer prefix, layer param names, spec, quantize)`` per group.

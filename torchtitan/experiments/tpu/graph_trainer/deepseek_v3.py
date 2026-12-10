@@ -65,11 +65,9 @@ def parallelize_deepseekv3(
         "TPU GraphTrainer DeepSeek-V3 supports SimpleFSDP/HSDP only; TP and"
         " PP are not supported."
     )
-  if parallel_dims.ep_enabled and any(
-      getattr(module, "num_token_chunks", 1) > 1 for module in model.modules()
-  ):
+  if parallel_dims.ep_enabled:
     # Imported here: `graph_trainer.qwen3_5` imports the Qwen3.5 package and
-    # its recipes, which only EP token chunking needs.
+    # its recipes, which only EP (token chunking / chunked overflow) needs.
     from torchtitan.experiments.tpu.graph_trainer.qwen3_5 import (  # pylint: disable=g-import-not-at-top
         annotate_expert_unshard_fqns,
     )

@@ -238,14 +238,14 @@ class _Chunked(nn.Module):
 
 
 class GraphTrainerParallelizeTest(parameterized.TestCase):
-  """`parallelize_deepseekv3` tags `unshard_weights` only for EP chunking."""
+  """`parallelize_deepseekv3` tags `unshard_weights` whenever EP is enabled."""
 
   @parameterized.named_parameters(
       dict(testcase_name="ep_chunked", ep=True, chunks=4, annotates=True),
-      dict(testcase_name="ep_unchunked", ep=True, chunks=1, annotates=False),
+      dict(testcase_name="ep_unchunked", ep=True, chunks=1, annotates=True),
       dict(testcase_name="no_ep", ep=False, chunks=4, annotates=False),
   )
-  def test_annotates_unshard_only_with_ep_chunking(self, ep, chunks, annotates):
+  def test_annotates_unshard_when_ep_enabled(self, ep, chunks, annotates):
     model = nn.Sequential(_Chunked(chunks))
     parallel_dims = SimpleNamespace(
         ep_enabled=ep, tp_enabled=False, pp_enabled=False

@@ -15,6 +15,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import torch.multiprocessing as mp
 from torchtitan.components import metrics
+from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
 import torchtitan.experiments.tpu.train
 
@@ -44,6 +45,10 @@ class _RecordLosses:
     self.__qualname__ = "_RecordLosses"
 
   def __call__(self, config):
+    # `_test_train_distributed` bypasses `gmain._start_trainer`, so apply the
+    # recipe's XLA/libtpu flags (e.g. `xla_enable_hlo_sharding_v3=false`) here
+    # before compilation.
+    tpu_flags.apply_init_flags(config)
     history = []
     original = metrics.MetricsProcessor.log
 

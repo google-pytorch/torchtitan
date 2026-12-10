@@ -21,6 +21,7 @@ graph.
 import dataclasses
 import logging
 import math
+import os
 from typing import Any
 
 # With torch_tpu, torch must be imported before spmd_types to avoid a circular
@@ -33,6 +34,7 @@ import torch.distributed._functional_collectives as funcol
 import torch.distributed.distributed_c10d as c10d
 from torch import nn
 from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor.placement_types import _StridedShard
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +120,38 @@ def _fold_rows(t: torch.Tensor, k: int) -> torch.Tensor:
     )
 
 
+def _resolve_tpu_group(group: Any, tag: str = "") -> tuple[int, str] | None:
+    """Resolves ``(group_size, group_name)`` for TorchTPU dim collectives."""
+    if hasattr(group, "group_name") and hasattr(group, "size"):
+        return int(group.size()), str(group.group_name)
+    if isinstance(group, str):
+        try:
+            return int(c10d._get_group_size_by_name(group)), group
+        except Exception:  # pylint: disable=broad-except
+            return None
+    try:
+        group_name = funcol._resolve_group(group, tag)
+        return int(c10d._get_group_size_by_name(group_name)), str(group_name)
+    except Exception:  # pylint: disable=broad-except
+        return None
+
+
+def _is_native_tpu_ag_dim_aligned(shape: tuple[int, ...], gather_dim: int) -> bool:
+    """Checks TPU SparseCore tile alignment for native non-leading all-gather.
+
+    Only targets large 3-D expert weight shards ``[E, D_shard, F]`` (``gather_dim=1``)
+    so tiny 4-D params like ``conv1d`` weights ``[1, 2, 1, 4]`` stay on the
+    ``funcol`` path where ``bucket_all_gathers`` packs them into a single async AG.
+    """
+    return (
+        len(shape) == 3
+        and gather_dim == 1
+        and shape[1] % 8 == 0
+        and shape[2] % 128 == 0
+        and shape[0] * shape[1] * shape[2] >= 1024 * 1024
+    )
+
+
 def _movedim_all_gather_tensor(
     self: torch.Tensor,
     gather_dim: int,
@@ -132,8 +166,12 @@ def _movedim_all_gather_tensor(
        - Problem: PyTorch's default `funcol` implementation splits the output
          into `world_size` chunks and concatenates them along `gather_dim`,
          creating thousands of slice/concat ops at large scale.
-       - Solution: Transpose `gather_dim` to dim 0, run a single contiguous
-         dim-0 all-gather, and transpose back.
+       - Solution: When ``TT_SCAN_NATIVE_AG_DIM=1`` and gathering a tile-aligned
+         3D+ TPU tensor on ``gather_dim > 0`` (e.g. MoE expert weights
+         ``[E, D_shard, F]``), emit TorchTPU's native ``tpu::_all_gather_dim``
+         directly so XLA SparseCore offload produces the consumer's ``{2,1,0}``
+         layout with zero HBM transpose copies. Otherwise transpose
+         ``gather_dim`` to dim 0, run a dim-0 all-gather, and transpose back.
 
     2. Unaligned 2-D weight shards (`rows % 8 != 0`):
        - Problem: TPU stores 2-D tensors in `(8, 128)` tiles. At high FSDP
@@ -146,6 +184,19 @@ def _movedim_all_gather_tensor(
     """
     if gather_dim < 0:
         gather_dim += self.ndim
+    if (
+        gather_dim != 0
+        and os.environ.get("TT_SCAN_NATIVE_AG_DIM", "0") == "1"
+        and self.device.type == "tpu"
+        and _is_native_tpu_ag_dim_aligned(tuple(self.shape), gather_dim)
+        and hasattr(getattr(torch.ops, "tpu", None), "_all_gather_dim")
+    ):
+        resolved = _resolve_tpu_group(group, tag)
+        if resolved is not None:
+            group_size, group_name = resolved
+            return torch.ops.tpu._all_gather_dim.default(
+                self.contiguous(), gather_dim, group_size, group_name
+            )
     t = self.movedim(gather_dim, 0).contiguous() if gather_dim != 0 else self
     # Only 2-D shards fold: 1-D norms use 1-D tiles, and 3-D expert slices
     # `[E, D, F]` already tile on `(D, F)`.
@@ -210,6 +261,17 @@ funcol.all_gather_single = _movedim_all_gather_tensor
 funcol.all_gather_tensor = _movedim_all_gather_tensor
 funcol.reduce_scatter_single = _movedim_reduce_scatter_tensor
 funcol.reduce_scatter_tensor = _movedim_reduce_scatter_tensor
+
+
+def gather_like(x: torch.Tensor, spec: ScanFSDPSpec) -> torch.Tensor:
+    """All-gathers ``x`` as ``gather_slice`` gathers a sharded layer, no grad.
+
+    For tensors derived from a shard -- e.g. its FP8 bits or per-column
+    amax -- that must be gathered across the same group along the same axis.
+    Takes the already-resolved ``spec.group``, like ``gather_slice``, since the
+    body must not resolve group names itself.
+    """
+    return _movedim_all_gather_tensor(x, spec.gather_dim, spec.group)
 
 
 def gather_slice(shard: torch.Tensor, spec: ScanFSDPSpec | None) -> torch.Tensor:
@@ -351,7 +413,22 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
         # SimpleFSDP builds as exactly (Replicate(), Shard(dim)) over
         # ("dp_replicate", "fsdp") -- so the shard axis is the last one, and the
         # first contributes only the backward all-reduce.
+        # The mesh axis FSDP shards on: the last one, except under EP, where
+        # SimpleFSDP appends the model-parallel `ep` axis after it.
+        fsdp_axis = mesh.ndim - 1
         if mesh.ndim == 1:
+            replicate_group = None
+            replicate_group_name = None
+        elif (
+            mesh.ndim == 2
+            and mesh.mesh_dim_names is not None
+            and mesh.mesh_dim_names[-1] == "ep"
+            and isinstance(param.placements[-1], Shard)
+        ):
+            # A routed-expert stack under EP: (efsdp, ep). The body works on
+            # this rank's EP-local experts, so the `ep` axis stays local and
+            # only `efsdp` is gathered (see `shard_expert_stacks`).
+            fsdp_axis = 0
             replicate_group = None
             replicate_group_name = None
         elif mesh.ndim == 2 and isinstance(param.placements[0], Replicate):
@@ -363,7 +440,22 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
                 f"hybrid_shard mesh, got {mesh.ndim}-D with placements "
                 f"{param.placements} for {name}"
             )
-        placement = param.placements[-1]
+        placement = param.placements[fsdp_axis]
+        if fsdp_axis != mesh.ndim - 1 and isinstance(placement, _StridedShard):
+            # efsdp on the expert axis that `ep` already splits: SimpleFSDP
+            # records it as strided over the ep blocks. Each rank's efsdp
+            # pieces concatenate into its contiguous EP-local experts, so for
+            # the body's gather it is a plain Shard of that axis.
+            ep_placement = param.placements[-1]
+            if (
+                placement.dim != ep_placement.dim
+                or placement.split_factor != mesh.size(mesh.ndim - 1)
+            ):
+                raise ValueError(
+                    f"{name} is {placement} on efsdp with {ep_placement} on "
+                    "ep, which the scan body's gather does not handle"
+                )
+            placement = Shard(placement.dim)
         if isinstance(placement, Shard):
             if placement.dim == 0:
                 raise ValueError(
@@ -374,7 +466,7 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
             # `mesh.size()` is every axis multiplied together, which under
             # hybrid_shard asks for `replicate * shard` and rejects sizes that
             # shard fine.
-            shard_degree = mesh.size(mesh.ndim - 1)
+            shard_degree = mesh.size(fsdp_axis)
             if param.shape[placement.dim] % shard_degree:
                 # Uneven shards. `redistribute` pads around its all-gather, so
                 # the unrolled path handles them; a bare collective cannot.
@@ -399,7 +491,7 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
                 f"{name} is {placement} on the shard axis, and the scan body's "
                 "gather handles only Shard and Replicate"
             )
-        shard_group = mesh.get_group(mesh.ndim - 1)
+        shard_group = mesh.get_group(fsdp_axis)
         plan[name] = ScanFSDPSpec(
             group_name=shard_group.group_name,
             group=shard_group,

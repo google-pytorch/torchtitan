@@ -1,13 +1,17 @@
 """Accelerator parity tests for the paired expert gate/up kernel."""
 
 import math
+from unittest import mock
 
 from absl.testing import absltest
+import jax
+import jax.numpy as jnp
 import torch
 
 from torchtitan.experiments.tpu.testing import base_device_test
 from torchtitan.experiments.tpu.kernels import expert_segment_matmul
 from torchtitan.experiments.tpu.kernels import paired_segment_matmul
+from torchtitan.experiments.tpu.kernels import pallas_vmem
 
 
 class PairedSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
@@ -91,7 +95,9 @@ class PairedSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
             .bfloat16()
         )
 
-    def _paired_vs_unpaired(self, group_sizes, k, n, *, tile_m, tgmm_tile_k):
+    def _paired_vs_unpaired(
+        self, group_sizes, k, n, *, tile_m, tgmm_tile_k, fused_dinput=False
+    ):
         """Paired kernel with a K-tiled dWeight against the unpaired kernels.
 
         Every dWeight element is the same FP32 reduction over the group's rows
@@ -130,6 +136,7 @@ class PairedSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
             tile_m=tile_m,
             tgmm_tile_m=tile_m,
             tgmm_tile_k=tgmm_tile_k,
+            fused_dinput=fused_dinput,
         )
         grads = torch.autograd.grad((out1, out3), (lhs, rhs1, rhs3), (grad1, grad3))
 
@@ -209,6 +216,7 @@ class PairedSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
             tile_m,
             tile_m,
             tgmm_tile_k,
+            False,
         )
         torch.testing.assert_close(got_rhs1, want_rhs1, rtol=0, atol=0)
         torch.testing.assert_close(got_rhs3, want_rhs3, rtol=0, atol=0)
@@ -238,11 +246,48 @@ class PairedSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
         term in FP32 before a single rounding (instead of rounding it to bf16
         first, as two separate matmuls and an add do) would be caught here.
         """
+        self._dinput_vs_two_matmuls_random(k=256, n=512)
+
+    def _fused_dinput(self):
+        """Spies that the fused dInput kernel traces.
+
+        Compiled kernels are cached per shape, so callers use shapes no other
+        test compiles; the spy fails the test if a cached two-step trace were
+        reused instead of the ``fused_dinput=True`` one.
+        """
+        return self.enter_context(
+            mock.patch.object(
+                paired_segment_matmul,
+                "_paired_dinput",
+                wraps=paired_segment_matmul._paired_dinput,
+            )
+        )
+
+    def test_fused_dinput_tiles_shared_by_many_groups(self):
+        """``test_dinput_tiles_shared_by_many_groups`` with fused_dinput."""
+        spy = self._fused_dinput()
+        self._paired_vs_unpaired(
+            torch.tensor([5, 0, 60, 3, 0, 300, 0, 0, 143, 1], dtype=torch.int32),
+            128,
+            384,
+            tile_m=128,
+            tgmm_tile_k=0,
+            fused_dinput=True,
+        )
+        spy.assert_called()
+
+    def test_fused_dinput_rounds_like_two_matmuls_with_random_values(self):
+        """The fused dInput keeps the two-step path's rounding, bit for bit."""
+        spy = self._fused_dinput()
+        self._dinput_vs_two_matmuls_random(k=256, n=384, fused_dinput=True)
+        spy.assert_called()
+
+    def _dinput_vs_two_matmuls_random(self, *, k, n, fused_dinput=False):
         device = self.accelerator_device
         generator = torch.Generator().manual_seed(0)
         group_sizes = torch.tensor([37, 0, 219, 12, 0, 244], dtype=torch.int32)
         total_m = int(group_sizes.sum().item())
-        groups, k, n, tile_m = group_sizes.shape[0], 256, 512, 128
+        groups, tile_m = group_sizes.shape[0], 128
 
         def randn(shape):
             return torch.randn(shape, generator=generator).bfloat16().to(device)
@@ -273,6 +318,7 @@ class PairedSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
             tile_m,
             tile_m,
             0,
+            fused_dinput,
         )
         torch.testing.assert_close(got_lhs, want_lhs, rtol=0, atol=0)
 
@@ -424,6 +470,110 @@ class PairedSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
         self.assertFalse(torch.isnan(drhs3).any())
         torch.testing.assert_close(drhs1, drhs1_ref, rtol=0, atol=0)
         torch.testing.assert_close(drhs3, drhs3_ref, rtol=0, atol=0)
+
+
+class PairedDinputDispatchTest(absltest.TestCase):
+    """CPU checks of the fused-dInput VMEM guard and path selection."""
+
+    @staticmethod
+    def _operands(m, k, n, groups=4):
+        bf16 = jnp.bfloat16
+        dout = jax.ShapeDtypeStruct((m, n), bf16)
+        rhs = jax.ShapeDtypeStruct((groups, k, n), bf16)
+        sizes = jax.ShapeDtypeStruct((groups,), jnp.int32)
+        return dout, rhs, sizes
+
+    def test_fits_uses_a_quarter_margin_of_the_vmem_limit(self):
+        dout, rhs, _ = self._operands(512, 256, 512)
+        tile_m = 128
+        # 2 * (2*128*512 + 2*256*512 + 128*256) * 2 bytes + 3*128*256*4 bytes.
+        need = 2 * (2 * tile_m * 512 + 2 * 256 * 512 + tile_m * 256) * 2
+        need += 3 * tile_m * 256 * 4
+        limit = (need * 4 + 2) // 3  # Smallest limit with need <= 0.75*limit.
+        for vmem, fits in ((limit, True), (limit - 2, False), (need, False)):
+            with self.subTest(vmem=vmem), mock.patch.object(
+                pallas_vmem, "vmem_limit_bytes", return_value=vmem
+            ):
+                self.assertEqual(
+                    paired_segment_matmul._paired_dinput_fits(
+                        dout, rhs, tile_m=tile_m
+                    ),
+                    fits,
+                )
+
+    def _run_dinput(self, fused_dinput, vmem):
+        """Runs ``_dinput`` with the kernels mocked; returns the paths taken."""
+        dout, rhs, sizes = self._operands(512, 256, 512)
+        calls = []
+        with (
+            mock.patch.object(pallas_vmem, "vmem_limit_bytes", return_value=vmem),
+            mock.patch.object(
+                paired_segment_matmul,
+                "_paired_dinput",
+                side_effect=lambda *a, **kw: calls.append("fused"),
+            ),
+            mock.patch.object(
+                paired_segment_matmul,
+                "call_named",
+                side_effect=lambda *a, **kw: calls.append("gmm"),
+            ),
+            mock.patch.object(
+                paired_segment_matmul,
+                "_accumulate_dinput",
+                side_effect=lambda *a, **kw: calls.append("accumulate"),
+            ),
+        ):
+            paired_segment_matmul._dinput(
+                dout,
+                dout,
+                rhs,
+                rhs,
+                sizes,
+                tile_m=128,
+                fused_dinput=fused_dinput,
+            )
+        return calls
+
+    def test_dinput_path_selection(self):
+        big, tiny = 64 * 1024 * 1024, 1024
+        two_step = ["gmm", "accumulate"]
+        cases = (
+            (False, big, two_step),
+            (True, big, ["fused"]),
+            # Opted in, but the weights do not fit: fall back to two steps.
+            (True, tiny, two_step),
+        )
+        for fused_dinput, vmem, want in cases:
+            with self.subTest(fused_dinput=fused_dinput, vmem=vmem):
+                self.assertEqual(self._run_dinput(fused_dinput, vmem), want)
+
+    def test_fallback_warns_once(self):
+        tiny = 1024
+        with (
+            mock.patch.object(
+                paired_segment_matmul, "_warned_paired_dinput_fallback", False
+            ),
+            mock.patch.object(paired_segment_matmul.logger, "warning") as warn,
+        ):
+            self._run_dinput(True, tiny)
+            self._run_dinput(True, tiny)
+            self._run_dinput(False, tiny)
+        warn.assert_called_once()
+
+    def test_dinput_is_off_by_default(self):
+        dout, rhs, sizes = self._operands(512, 256, 512)
+        with (
+            mock.patch.object(
+                paired_segment_matmul, "_paired_dinput_fits", return_value=True
+            ),
+            mock.patch.object(paired_segment_matmul, "_paired_dinput") as fused,
+            mock.patch.object(paired_segment_matmul, "call_named"),
+            mock.patch.object(paired_segment_matmul, "_accumulate_dinput"),
+        ):
+            paired_segment_matmul._dinput(
+                dout, dout, rhs, rhs, sizes, tile_m=128
+            )
+        fused.assert_not_called()
 
 
 if __name__ == "__main__":

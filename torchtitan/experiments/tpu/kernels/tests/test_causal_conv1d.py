@@ -6,10 +6,16 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import jax
+from jax.experimental import pallas as pl
+import jax.numpy as jnp
+import numpy as np
 import torch
 from torch.distributed.tensor import DTensor
 import torch.nn.functional as F
+from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.testing import base_device_test
+from torchtitan.experiments.tpu.testing import test_utils
 from torchtitan.experiments.tpu.kernels import causal_conv1d
 from torchtitan.experiments.tpu.kernels import pallas_vmem
 
@@ -175,6 +181,75 @@ class CausalConv1dTest(base_device_test.BaseAcceleratorDeviceTest):
     self.assertLess(_relative_l2_error(dx.double().cpu(), dx_ref), 1e-2)
     self.assertLess(_relative_l2_error(dw.double().cpu(), dw_ref), 2e-3)
 
+  @parameterized.parameters(32768, 65536)
+  def test_tiled_long_strips_on_tpu7x(self, seq_len: int):
+    """Tests halo-tiled S=32768 and S=65536 bf16 strips on TPU7x."""
+    dev = self._require_tpu()
+    gen = pallas_vmem.tpu_generation()
+    if gen is None or gen < 7:
+      self.skipTest("Long-strip TPU7x causal_conv1d test requires TPU >= v7.")
+    torch.manual_seed(4)
+    x_dev = torch.randn(2, seq_len, 256, device=dev, dtype=torch.bfloat16)
+    w_dev = torch.randn(256, 1, 4, device=dev, dtype=torch.bfloat16) * 0.5
+    self.assertTrue(causal_conv1d.supports(x_dev, w_dev))
+    x_ref = x_dev.double().cpu().requires_grad_()
+    w_ref = w_dev.double().cpu().requires_grad_()
+    grad = torch.randn(2, seq_len, 256, dtype=torch.bfloat16)
+    out_ref = _reference(x_ref, w_ref)
+    dx_ref, dw_ref = torch.autograd.grad(out_ref, (x_ref, w_ref), grad.double())
+
+    x_in = x_dev.detach().requires_grad_()
+    w_in = w_dev.detach().requires_grad_()
+    out = causal_conv1d.causal_conv_silu(x_in, w_in)
+    dx, dw = torch.autograd.grad(out, (x_in, w_in), grad.to(dev))
+    self.assertLess(_relative_l2_error(out.double().cpu(), out_ref), 1e-2)
+    self.assertLess(_relative_l2_error(dx.double().cpu(), dx_ref), 1e-2)
+    self.assertLess(_relative_l2_error(dw.double().cpu(), dw_ref), 2e-3)
+
+  @parameterized.named_parameters(
+      ("single_tile", 128, ((31, 64), (63,))),
+      # 8192 rows run as several segmented tiles (4096 rows on TPU7x, 2048 on
+      # v6): documents start just before, on and just after a tile edge.
+      ("tile_edges", 8192, ((4095, 4096, 4097), (4000, 8191))),
+  )
+  def test_segmented_matches_reference(self, seq_len, seg_starts):
+    """Tests packed-document segment_ids forward and backward on TPU."""
+    dev = self._require_tpu()
+    torch.manual_seed(5)
+    bs, channels, width = 2, 128, 4
+    x = torch.randn(bs, seq_len, channels, dtype=torch.bfloat16)
+    w = torch.randn(channels, 1, width, dtype=torch.bfloat16) * 0.5
+    grad = torch.randn(bs, seq_len, channels, dtype=torch.bfloat16)
+    seg = torch.zeros(bs, seq_len, dtype=torch.int32)
+    for b_idx, starts in enumerate(seg_starts):
+      for i, start in enumerate(starts):
+        seg[b_idx, start:] = i + 1
+
+    x_ref = x.double().requires_grad_()
+    w_ref = w.double().requires_grad_()
+    ref_parts = []
+    for b_idx in range(bs):
+      row_out = torch.zeros(seq_len, channels, dtype=torch.float64)
+      for sid in seg[b_idx].unique():
+        idx = (seg[b_idx] == sid).nonzero(as_tuple=True)[0]
+        sub = _reference(x_ref[b_idx : b_idx + 1, idx], w_ref)[0]
+        row_out[idx] = sub
+      ref_parts.append(row_out)
+    out_ref = torch.stack(ref_parts, dim=0)
+    dx_ref, dw_ref = torch.autograd.grad(
+        out_ref, (x_ref, w_ref), grad.double()
+    )
+
+    x_dev = x.to(dev).requires_grad_()
+    w_dev = w.to(dev).requires_grad_()
+    seg_dev = seg.to(dev)
+    self.assertTrue(causal_conv1d.supports(x_dev, w_dev, seg_dev))
+    out = causal_conv1d.causal_conv_silu(x_dev, w_dev, seg_dev)
+    dx, dw = torch.autograd.grad(out, (x_dev, w_dev), grad.to(dev))
+    self.assertLess(_relative_l2_error(out.double().cpu(), out_ref), 1e-2)
+    self.assertLess(_relative_l2_error(dx.double().cpu(), dx_ref), 1e-2)
+    self.assertLess(_relative_l2_error(dw.double().cpu(), dw_ref), 2e-3)
+
   def test_noncontiguous_partial_grads_and_fullgraph_compile(self):
     """Tests non-contiguous views, single-leaf grads, and torch.compile."""
     dev = self._require_tpu()
@@ -225,7 +300,7 @@ class CausalConv1dTest(base_device_test.BaseAcceleratorDeviceTest):
         (torch.zeros(1, 6, 128, device=dev, dtype=torch.bfloat16), w_ok),
         (torch.zeros(0, 8, 128, device=dev, dtype=torch.bfloat16), w_ok),
         (torch.zeros(1, 0, 128, device=dev, dtype=torch.bfloat16), w_ok),
-        (torch.zeros(1, 16384, 128, device=dev, dtype=torch.bfloat16), w_ok),
+        (torch.zeros(1, 16392, 128, device=dev, dtype=torch.bfloat16), w_ok),
         (torch.zeros(1, 8, 128, device=dev, dtype=torch.float64), w_ok),
         (
             torch.zeros(1, 8, 128, device=dev, dtype=torch.bfloat16),
@@ -245,8 +320,44 @@ class CausalConv1dTest(base_device_test.BaseAcceleratorDeviceTest):
         )
     ):
       self.assertTrue(causal_conv1d.supports(x_ok, w_ok))
+      for tiled_s in (16384, 32768, 65536):
+        self.assertTrue(
+            causal_conv1d.supports(
+                torch.zeros(1, tiled_s, 128, device=dev, dtype=torch.bfloat16),
+                w_ok,
+            )
+        )
       for bad_x, bad_w in bad_cases:
         self.assertFalse(causal_conv1d.supports(bad_x, bad_w))
+      # `allow_tiled` / `allow_segmented` turn off the tiled and segmented
+      # kernels (`PallasCausalConv1d.Config.tiled` / `.segmented`).
+      long_x = torch.zeros(1, 16384, 128, device=dev, dtype=torch.bfloat16)
+      self.assertFalse(
+          causal_conv1d.supports(long_x, w_ok, allow_tiled=False)
+      )
+      self.assertIn(
+          "allow_tiled=False",
+          causal_conv1d.unsupported_reason(long_x, w_ok, allow_tiled=False),
+      )
+      self.assertTrue(causal_conv1d.supports(x_ok, w_ok, allow_tiled=False))
+      seg_ok = torch.zeros(1, 8, device=dev, dtype=torch.int32)
+      self.assertTrue(causal_conv1d.supports(x_ok, w_ok, seg_ok))
+      self.assertFalse(
+          causal_conv1d.supports(x_ok, w_ok, seg_ok, allow_segmented=False)
+      )
+      self.assertIn(
+          "allow_segmented=False",
+          causal_conv1d.unsupported_reason(
+              x_ok, w_ok, seg_ok, allow_segmented=False
+          ),
+      )
+      self.assertTrue(
+          causal_conv1d.supports(x_ok, w_ok, allow_segmented=False)
+      )
+      with self.assertRaisesRegex(ValueError, "allow_segmented=False"):
+        causal_conv1d.causal_conv_silu(
+            x_ok, w_ok, seg_ok, allow_segmented=False
+        )
 
     fake_dtensor = mock.MagicMock(spec=DTensor)
     self.assertFalse(causal_conv1d.supports(fake_dtensor, w_ok))
@@ -283,6 +394,103 @@ class CausalConv1dTest(base_device_test.BaseAcceleratorDeviceTest):
       self.assertIsNone(
           causal_conv1d._vmem_limit_bytes()  # pylint: disable=protected-access
       )
+
+
+_PALLAS_CALL = pl.pallas_call
+
+
+def _interpret_pallas_call(*args, **kwargs):
+  """``pl.pallas_call`` in interpret mode (no Mosaic compiler params)."""
+  kwargs.pop("compiler_params", None)
+  return _PALLAS_CALL(*args, interpret=True, **kwargs)
+
+
+def _jax_reference(x, w_WC, seg_BS):
+  """Segment-aware ``silu(causal_conv(x))`` for ``[B, S, C]`` and ``[W, C]``."""
+  seq_len = x.shape[1]
+  width = w_WC.shape[0]
+  z = x * w_WC[width - 1]
+  for k in range(width - 1):
+    shift = width - 1 - k
+    shifted = jnp.pad(x, ((0, 0), (shift, 0), (0, 0)))[:, :seq_len]
+    if seg_BS is not None:
+      shifted_seg = jnp.pad(
+          seg_BS, ((0, 0), (shift, 0)), constant_values=-1
+      )[:, :seq_len]
+      shifted = jnp.where((shifted_seg == seg_BS)[..., None], shifted, 0.0)
+    z = z + shifted * w_WC[k]
+  return z * jax.nn.sigmoid(z)
+
+
+class CausalConv1dInterpretTest(parameterized.TestCase):
+  """CPU Pallas-interpret checks of the halo-tiled and segmented kernels.
+
+  The per-dtype VMEM sequence limit is patched down to 512 rows so short
+  inputs exercise multi-tile halos, including document boundaries on, just
+  before and just after tile edges.
+  """
+
+  def setUp(self):
+    super().setUp()
+    # CPU-only: these tests create JAX arrays and devices, which would claim
+    # the TPU system with JAX's options before torch_tpu creates its PjRt
+    # client, failing the TPU tests in the same process ("options in the
+    # parameter list does not match the one of the existing tpu system").
+    if (
+        test_utils.resolve_device_type()
+        != device_type.AcceleratorDeviceType.CPU
+    ):
+      self.skipTest("Pallas-interpret tests run with --device=cpu only.")
+
+  def _run(self, seq_len, width, seg_starts):
+    batch, channels = 2, 128
+    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(seq_len + width), 3)
+    x = jax.random.normal(k1, (batch, seq_len, channels), jnp.float32)
+    w_WC = jax.random.normal(k2, (width, channels), jnp.float32) * 0.5
+    g = jax.random.normal(k3, (batch, seq_len, channels), jnp.float32)
+    seg_BS = None
+    if seg_starts is not None:
+      seg = np.zeros((batch, seq_len), np.int32)
+      for b, starts in enumerate(seg_starts):
+        for i, start in enumerate(starts):
+          seg[b, start:] = i + 1
+      seg_BS = jnp.asarray(seg)
+    with (
+        jax.default_device(jax.devices("cpu")[0]),
+        mock.patch.object(
+            causal_conv1d.pl, "pallas_call", _interpret_pallas_call
+        ),
+        mock.patch.object(
+            causal_conv1d, "_jax_max_seq_len", return_value=512
+        ),
+    ):
+      if seg_BS is None:
+        out = causal_conv1d.causal_conv_silu_fwd_jax(x, w_WC)
+        dx, dw = causal_conv1d.causal_conv_silu_bwd_jax(x, w_WC, g)
+      else:
+        out = causal_conv1d.causal_conv_silu_seg_fwd_jax(x, w_WC, seg_BS)
+        dx, dw = causal_conv1d.causal_conv_silu_seg_bwd_jax(
+            x, w_WC, seg_BS, g
+        )
+      ref_out, vjp = jax.vjp(
+          lambda x_, w_: _jax_reference(x_, w_, seg_BS), x, w_WC
+      )
+      ref_dx, ref_dw = vjp(g)
+    for got, want in ((out, ref_out), (dx, ref_dx), (dw, ref_dw)):
+      np.testing.assert_allclose(
+          np.asarray(got), np.asarray(want), rtol=1e-4, atol=1e-4
+      )
+
+  @parameterized.parameters(1, 2, 4, 8)
+  def test_tiled_whole_rows(self, width):
+    self._run(2048, width, None)
+
+  @parameterized.parameters(1, 2, 4, 8)
+  def test_tiled_segments_across_tile_edges(self, width):
+    self._run(2048, width, [[1, 511, 512, 1022, 1536], [513, 1025, 2047]])
+
+  def test_single_tile_segments(self):
+    self._run(128, 4, [[31, 64], [63]])
 
 
 if __name__ == "__main__":

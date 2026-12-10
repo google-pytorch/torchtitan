@@ -32,10 +32,14 @@ from torchtitan.experiments.graph_trainer.memory_policy import (
     tag_sac_policy,
 )
 from torchtitan.experiments.graph_trainer.registry import register_memory_policy
+from torchtitan.experiments.tpu.graph_trainer.tpu_host_offload import (
+    offload_scan_activations,
+)
 from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INNER_ATTENTION,
     FEED_FORWARD_W2,
     MOE_EP_DISPATCH,
+    MOE_ROE_ROUTING,
     MOE_ROUTING,
     REMAT_REGION,
 )
@@ -79,9 +83,13 @@ def _is_integer_tensor(value: object, ndim: int) -> bool:
 def select_route_permutations(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
     """Return the nodes of the expert sort that ``local_reorder`` marks.
 
-    ``token_dispatcher.py`` has three argsorts, so an op or module FQN alone
-    cannot pick this one; the dispatcher computes it inside an
-    ``annotate_region`` block instead. Everything the block marks is returned.
+    ``token_dispatcher.py`` has several argsorts (the expert sort, its inverse,
+    and combine's token sort), so an op or module FQN alone cannot pick this
+    one; the dispatcher computes it inside an ``annotate_region`` block instead.
+    Everything the block marks is returned. The inverse permutation (including
+    the one ``local_reorder`` returns under the dispatcher's
+    ``reuse_inverse_perm=True``) is computed outside the block, so this policy
+    never saves it.
     ``MUST_SAVE`` only stops a node from being recomputed for backward, and
     data dependencies decide what stays live, so a marked node that backward
     never reads is still freed after its last forward use. Such nodes do show
@@ -298,6 +306,46 @@ def select_ep_dispatch(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
 
 EP_DISPATCH_REGION = SaveRegion(name=MOE_EP_DISPATCH, select=select_ep_dispatch)
 
+
+def select_roe_routing(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
+    """Return the Ring-of-Experts routing-table nodes marked in dispatch."""
+    return [
+        node
+        for node in _forward_call_nodes(gm)
+        if _in_remat_region(node, MOE_ROE_ROUTING)
+    ]
+
+
+ROE_ROUTING_REGION = SaveRegion(name=MOE_ROE_ROUTING, select=select_roe_routing)
+
+
+# Qualified-name prefixes of the Tokamax KDA/GDN custom ops (forward, residual
+# and backward). Module-level so tests can point it at a test-only namespace.
+GATED_DELTA_OP_PREFIXES: tuple[str, ...] = (
+    "tt_qwen35::gated_delta",
+    "tt_qwen35::tokamax_gdn_",
+    "tt_qwen35::fused_conv1d_gdn_",
+)
+
+
+def is_gated_delta_op(target: object) -> bool:
+    """Whether ``target`` is a Tokamax KDA/GDN custom op overload."""
+    return isinstance(
+        target, torch._ops.OpOverload
+    ) and target.name().startswith(GATED_DELTA_OP_PREFIXES)
+
+
+def select_gated_delta(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
+    """Return Tokamax KDA/GDN forward+residual nodes to skip backward replay."""
+    return [
+        node
+        for node in _forward_call_nodes(gm)
+        if is_gated_delta_op(node.target)
+    ]
+
+
+GATED_DELTA_REGION = SaveRegion(name="gated_delta", select=select_gated_delta)
+
 SAVE_REGIONS: dict[str, SaveRegion] = {
     region.name: region
     for region in (
@@ -305,6 +353,8 @@ SAVE_REGIONS: dict[str, SaveRegion] = {
         SPLASH_ATTENTION_REGION,
         FFN_W2_REGION,
         EP_DISPATCH_REGION,
+        ROE_ROUTING_REGION,
+        GATED_DELTA_REGION,
     )
 }
 
@@ -467,6 +517,9 @@ def _tpu_selective_memory_policy_pass(
     config: "GraphTrainer.Config",
 ) -> torch.fx.GraphModule:
     """Full recompute, except the configured save regions."""
+    if config.compile.use_scan_layers:
+        # The regions live in the scan body, which `LayerStack.run` tags.
+        return _full_memory_policy_pass(gm, config=config)
     last_n_layers = config.compile.save_last_n_layers
     regions = resolve_save_regions(config.compile.save_regions, last_n_layers)
     full_remat_with_saves(gm, config, select_saves(gm, regions, last_n_layers))
@@ -479,18 +532,84 @@ def _tag_saved(node: torch.fx.Node, policy: CheckpointPolicy) -> None:
         saved.meta["recompute"] = policy
 
 
+def _select_offload_gdn_nodes(
+    gm: torch.fx.GraphModule,
+    hbm_save_nodes: set[torch.fx.Node],
+    num_offload_layers: int,
+) -> set[torch.fx.Node]:
+    """Selects GDN layers (+ their gated RMSNorm) to offload to host.
+
+    Considers the GDN forward nodes not already kept in HBM and picks
+    ``num_offload_layers`` of them spaced evenly across the stack (always
+    including the last), so offload/reload traffic is spread over the step.
+    """
+    if num_offload_layers <= 0:
+        return set()
+    gdn_candidates = select_gated_delta(gm)
+    gdn_candidate_set = set(gdn_candidates)
+    hbm_layer_ids = {
+        _get_layer_id(n) for n in hbm_save_nodes if n in gdn_candidate_set
+    }
+    rem_gdn = [
+        n for n in gdn_candidates if _get_layer_id(n) not in hbm_layer_ids
+    ]
+    if not rem_gdn:
+        return set()
+    k = min(num_offload_layers, len(rem_gdn))
+    if k == len(rem_gdn):
+        chosen_gdn = rem_gdn
+    elif k == 1:
+        chosen_gdn = [rem_gdn[-1]]
+    else:
+        # Step (L - 1) / (k - 1) > 1, so the rounded indices are distinct.
+        chosen_idx = {
+            int(round(i * (len(rem_gdn) - 1) / (k - 1))) for i in range(k)
+        }
+        chosen_gdn = [rem_gdn[i] for i in sorted(chosen_idx)]
+    chosen_layer_ids = {_get_layer_id(n) for n in chosen_gdn}
+    norm_nodes = [
+        n
+        for n in _forward_call_nodes(gm)
+        if isinstance(n.target, torch._ops.OpOverload)
+        and "rms_norm_gated_fwd" in n.target.name()
+        and _get_layer_id(n) in chosen_layer_ids
+    ]
+    logger.info(
+        "tpu_selective_and_offload: offloading"
+        f" {len(chosen_gdn)}/{len(gdn_candidates)} GDN layers"
+        f" {sorted(chosen_layer_ids)} (+ {len(norm_nodes)} rms_norm_gated)"
+        " to CPU"
+    )
+    return {*chosen_gdn, *norm_nodes}
+
+
 @register_memory_policy("tpu_selective_and_offload")
 def _tpu_selective_and_offload_memory_policy_pass(
     gm: torch.fx.GraphModule,
     *,
     config: "GraphTrainer.Config",
 ) -> torch.fx.GraphModule:
-    """``tpu_selective`` saves kept in HBM, plus CPU offload of layer boundaries.
+    """``tpu_selective`` saves kept in HBM, plus CPU offload of each layer's input.
 
-    The layer boundaries are offloaded as in ``full_and_offload``. The chosen
-    save-region values stay on device: backward reads them first, and
-    offloading them too would add their bytes to the host link every layer.
+    Without scan, the save-region values stay on device; with scan,
+    ``compile.scan_offload`` can also send them to host. When
+    ``compile.offload_gdn_layers`` > 0 (experimental; slower than keeping GDN
+    values in HBM in the measured 35B 64K runs), GDN layers not kept in HBM
+    (evenly spaced, see ``_select_offload_gdn_nodes``) are additionally
+    offloaded to CPU host RAM via ``ao.offload`` / ``ao.reload``.
     """
+    if config.compile.use_scan_layers:
+        # With scan, the saves live in the scan body (tagged by
+        # `LayerStack.run`): the outer graph gets the full policy, and the saves
+        # named in `compile.scan_offload` (default: the layer input) go to host
+        # inside the loops.
+        _full_memory_policy_pass(gm, config=config)
+        return offload_scan_activations(
+            gm,
+            tuple(config.compile.scan_offload),
+            min_bytes=config.compile.scan_offload_min_bytes,
+            skip_last_layer_output=config.compile.scan_offload_skip_last_layer_output,
+        )
     last_n_layers = config.compile.save_last_n_layers
     regions = resolve_save_regions(
         config.compile.save_regions,
@@ -498,14 +617,36 @@ def _tpu_selective_and_offload_memory_policy_pass(
         "tpu_selective_and_offload",
     )
     save_nodes = select_saves(gm, regions, last_n_layers)
-    # Tag full remat first, so the layer boundaries are the only saved values
-    # and therefore the only ones the offload tagger can send to host.
-    full_remat_with_saves(gm, config, ())
+    offload_region_nodes = _select_offload_gdn_nodes(
+        gm, save_nodes, config.compile.offload_gdn_layers
+    )
+    # Tag full remat first, so the layer boundaries (plus optional offloaded GDN
+    # regions) are the only saved values the offload tagger sends to host.
+    full_remat_with_saves(gm, config, offload_region_nodes)
     tag_all_offloadable_activations(
         gm,
         cpu_budget_gb=config.compile.cpu_offload_budget_gb,
     )
-    # Then save the region values in HBM.
+    if offload_region_nodes:
+        # The offload tagger skips the last layer and honors the CPU budget;
+        # chosen GDN values it leaves untagged stay saved in HBM.
+        not_offloaded = [
+            n.name
+            for n in offload_region_nodes
+            if n.meta.get("recompute") != CheckpointPolicy.MUST_CPU_OFFLOAD
+            and not any(
+                u.meta.get("recompute") == CheckpointPolicy.MUST_CPU_OFFLOAD
+                for u in n.users
+            )
+        ]
+        if not_offloaded:
+            logger.warning(
+                "tpu_selective_and_offload: %d chosen GDN values were not"
+                " offloaded (last layer or CPU budget) and stay in HBM: %s",
+                len(not_offloaded),
+                not_offloaded[:8],
+            )
+    # Then save the HBM region values on device.
     for node in save_nodes:
         _tag_saved(node, CheckpointPolicy.MUST_SAVE)
     return gm

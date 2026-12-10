@@ -75,9 +75,14 @@ class DeepSeekV3Router(TokenChoiceTopKRouter):
         scores_for_choice_TE = scores_TGP.masked_fill(
             unselected_groups_TG.unsqueeze(-1), float("-inf")
         ).flatten(-2)
+        # Fork divergence from upstream pytorch/torchtitan: upstream passes
+        # sorted=False here. sorted=True is what the base router's
+        # `_select_experts` uses in this fork, for TorchTPU ATen kernel
+        # compatibility (b/510002414); only the order of each token's top-k
+        # ids changes. Keep when merging upstream.
         return torch.topk(
             scores_for_choice_TE,
             k=self.top_k,
             dim=-1,
-            sorted=False,
+            sorted=True,
         ).indices

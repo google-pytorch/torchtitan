@@ -14,7 +14,8 @@ from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=
 from torchtitan.config import ParallelismConfig
 from torchtitan.distributed.parallel_dims import ParallelDims
 from torchtitan.distributed.spmd_types import annotate_input_spmd_types, set_current_spmd_mesh, spmd_local_context
-from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel
+from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel_from_config
+from torchtitan.experiments.tpu.components.layer_loop import TpuLayerLoop
 from torchtitan.models.common.attention import AttentionMasksType, FlexInnerAttention, VarlenInnerAttention
 from torchtitan.models.common.decoder_sharding import CP, decoder_input_sharding, DP, SpmdType, TP
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
@@ -162,27 +163,16 @@ class TpuQwen35Model(Qwen35Model):
   whole sequence's document boundaries without per-layer all-gathers.
   """
 
+  # `forward` hands a `TpuLayerLoop` container its layers (layer stacking /
+  # scan); see `layer_loop.runs_layer_loop`.
+  runs_tpu_layer_loop = True
+
   @dataclass(kw_only=True, slots=True)
   class Config(Qwen35Model.Config):
 
     def update_from_config(self, *, config, **kwargs) -> None:
       Qwen35Model.Config.update_from_config(self, config=config, **kwargs)
-      tpu_cfg = getattr(config, "tpu_config", None)
-      use_expert_parallel(
-          self,
-          ep_degree=config.parallelism.expert_parallel_degree,
-          ep_transport=getattr(tpu_cfg, "ep_transport", None),
-          scale_before_down_proj=getattr(
-              tpu_cfg, "ep_scale_before_down_proj", None
-          ),
-          ep_capacity_factor=getattr(tpu_cfg, "ep_capacity_factor", None),
-          num_token_chunks=getattr(tpu_cfg, "ep_token_chunks", None),
-          max_inflight_chunks=getattr(tpu_cfg, "ep_max_inflight_chunks", None),
-          accumulate_chunk_weight_grads_fp32=getattr(
-              tpu_cfg, "ep_chunk_dw_fp32", None
-          ),
-          paired_grouped_mm=getattr(tpu_cfg, "ep_paired_grouped_mm", None),
-      )
+      use_expert_parallel_from_config(self, config)
 
   def forward(  # pyrefly: ignore [bad-override]
       self,
@@ -195,7 +185,7 @@ class TpuQwen35Model(Qwen35Model):
       cp_full_segment_ids: torch.Tensor | None = None,
       **kwargs,
   ):
-    """``Qwen35Model.forward`` plus the CP document-boundary inputs.
+    """``Qwen35Model.forward`` plus CP document-boundary and MoE padding inputs.
 
     Args:
       tokens: Token ids (or embeddings when ``tok_embeddings`` is ``None``).
@@ -209,12 +199,65 @@ class TpuQwen35Model(Qwen35Model):
       cp_full_segment_ids: Under context parallelism, the whole sequence's
         segment_ids in the CP attention's layout (computed once by
         ``cp_shard``). Used by the full-attention layers.
+      padding_mask: Optional bool mask, true for padding tokens of this rank,
+        ``[T]`` or ``[B, L]`` (flattened). Passed to the MoE layers as
+        ``padding_mask_T``: they drop padding from the router's expert counts
+        and aux loss, as upstream. With ``MoE.Config.skip_padding_tokens`` they
+        also route padding to no expert, so the grouped matmuls skip the padded
+        tail, and zero the padded rows: EP=1, or EP>1 with the TPU
+        Ring-of-Experts transport; other EP transports raise
+        NotImplementedError. Under Ring-of-Experts EP, padded tokens are still
+        all-gathered and reduce-scattered; only their expert compute and
+        overflow work is skipped.
+        Under CP the caller passes this rank's shard in the same (head-tail)
+        token order as ``tokens``.
       **kwargs: Upstream's multimodal arguments.
 
     Returns:
       As upstream.
     """
+    if isinstance(self.layers, TpuLayerLoop):
+      # Layer stacking / scan replaced `layers` with a container that runs the
+      # layers itself: the text-only `Qwen35Model.forward`, handing it the
+      # layers (upstream loops over them inline, which a stacked model, whose
+      # layer modules hold no weights, must not do).
+      unsupported = sorted(
+          k
+          for k, v in kwargs.items()
+          if v is not None and k != "special_tokens"
+      )
+      if (
+          unsupported
+          or cp_full_positions is not None
+          or cp_full_segment_ids is not None
+      ):
+        raise NotImplementedError(
+            "stacked/scanned Qwen3.5 layers support text-only batches without"
+            f" context parallelism; got {unsupported or 'CP inputs'}."
+        )
+      with spmd_local_context("dp"):
+        x = (
+            self.tok_embeddings(tokens)
+            if self.tok_embeddings is not None
+            else tokens
+        )
+      if spmd.is_type_checking():
+        spmd.assert_type(
+            x,
+            {"dp": spmd.V, "cp": spmd.V, "tp": spmd.R},
+            spmd.PartitionSpec(("dp", "cp"), None),
+        )
+      # Every batch carries a padding mask since the upstream merge (the
+      # collator always emits one); the MoE layers drop padding from the
+      # router's expert counts and aux loss, as in the unstacked forward.
+      x = self.layers(x, attention_masks, positions, padding_mask=padding_mask)
+      x = self.norm(x) if self.norm is not None else x
+      if self._skip_lm_head:
+        return x
+      return self.lm_head(x) if self.lm_head is not None else x
     if cp_full_positions is None and cp_full_segment_ids is None:
+      # Upstream's forward takes ``padding_mask`` itself, multimodal batches
+      # included, so only the CP inputs need the text-only path below.
       return super().forward(
           tokens,
           attention_masks=attention_masks,
@@ -275,7 +318,10 @@ class TpuQwen35Model(Qwen35Model):
           max_context_length=max_context_length,
       )
     batch: dict[str, Any] = dict(input_dict)
-    padding_mask = batch.pop("padding_mask", None)
+    # Kept in the batch, as upstream does: `decoder_input_sharding()` has an
+    # entry for it, so it is CP-sharded with the tokens and reaches `forward`,
+    # where the MoE router excludes padding from its counts.
+    padding_mask = batch.get("padding_mask")
     if batch.pop("mrope_positions", None) is not None:
       # TPU: CP shards text tokens only; vision tokens would need scattering
       # into the sequence before sharding.

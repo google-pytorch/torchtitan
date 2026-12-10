@@ -46,6 +46,9 @@ from torchtitan.experiments.tpu.examples.gemma4.model import (
     Gemma4RoPE,
     SlidingWindowScaledDotProductAttention,
 )
+from torchtitan.experiments.tpu.examples.gemma4.sharding import (
+    set_gemma4_sharding_config,
+)
 from torchtitan.experiments.tpu.examples.gemma4.state_dict_adapter import (
     Gemma4StateDictAdapter,
 )
@@ -63,6 +66,8 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
 )
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 from torchtitan.experiments.tpu.tpu_job_config import SplashAttentionKernelConfig
+from torchtitan.distributed.spmd_types import _per_axis_types
+from torchtitan.models.common.decoder_sharding import token_id_placement
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.attention import (
     QKVLinear,
@@ -308,6 +313,62 @@ class TestTpuGroupedExpertsActivation(BaseDeviceTest):
             skip_dp=True,
         )
       self.assertEqual(mock_spmd_safe.call_count, expected_calls)
+
+
+class TestGemma4MoEPaddingMaskSharding(parameterized.TestCase):
+  """A Gemma 4 MoE block moves ``padding_mask`` onto the MoE's token layout."""
+
+  @parameterized.parameters(False, True)
+  def test_moe_blocks_declare_padding_mask_sharding(self, enable_sp):
+    model_config = gemma4_moe_testmodel().model_spec.model
+    set_gemma4_sharding_config(
+        model_config, enable_sp=enable_sp, enable_ep=False
+    )
+
+    moe_layers = [layer for layer in model_config.layers if layer.moe is not None]
+    self.assertNotEmpty(moe_layers)
+    for layer in moe_layers:
+      sharding = layer.sharding_config
+      # The mask enters TP-replicated. With sequence parallelism it leaves on
+      # the TP-sharded token axis; without, it stays as it entered.
+      self.assertEqual(
+          _per_axis_types(sharding.in_src_shardings["padding_mask"]),
+          _per_axis_types(token_id_placement()),
+      )
+      self.assertEqual(
+          _per_axis_types(sharding.in_dst_shardings["padding_mask"]),
+          _per_axis_types(token_id_placement(enable_sp=enable_sp)),
+      )
+      self.assertEqual(
+          _per_axis_types(sharding.in_dst_shardings["padding_mask"])
+          == _per_axis_types(sharding.in_src_shardings["padding_mask"]),
+          not enable_sp,
+      )
+      # The block's own state sharding is kept.
+      self.assertIn("layer_scalar", sharding.state_shardings)
+
+  def test_moe_rejects_skip_padding_tokens(self):
+    """`Gemma4MoE.forward` does not implement the inherited padding skip."""
+    model_config = gemma4_moe_testmodel().model_spec.model
+    moe_config = next(
+        layer.moe for layer in model_config.layers if layer.moe is not None
+    )
+    self.assertFalse(moe_config.skip_padding_tokens)
+    moe_config.skip_padding_tokens = True
+    with self.assertRaisesRegex(ValueError, "skip_padding_tokens"):
+      moe_config.build()
+
+  def test_dense_blocks_declare_no_padding_mask_sharding(self):
+    model_config = gemma4_debugmodel().model_spec.model
+    set_gemma4_sharding_config(model_config, enable_sp=True, enable_ep=False)
+
+    self.assertNotEmpty(model_config.layers)
+    for layer in model_config.layers:
+      self.assertIsNone(layer.moe)
+      sharding = layer.sharding_config
+      self.assertNotIn("padding_mask", sharding.in_src_shardings or {})
+      self.assertNotIn("padding_mask", sharding.in_dst_shardings or {})
+      self.assertIn("layer_scalar", sharding.state_shardings)
 
 
 class TestGemma4StateDictAdapter(absltest.TestCase):

@@ -10,6 +10,7 @@ import dataclasses
 import importlib
 import inspect
 import pathlib
+import re
 import typing
 from types import SimpleNamespace
 from unittest import mock
@@ -25,6 +26,11 @@ from torchtitan.config import (
     TORCH_DTYPE_MAP,
     apply_overrides,
 )
+from torchtitan.components.optimizer.optimizer import (
+    register_moe_load_balancing_hook,
+)
+from torchtitan.config.configs import TrainingConfig
+from torchtitan.distributed import ParallelDims
 from torchtitan.config.manager import ConfigManager
 from torchtitan.experiments.graph_trainer import common_utils
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
@@ -54,6 +60,9 @@ from torchtitan.experiments.tpu.graph_trainer import (
 )
 from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     TpuGraphTrainer,
+)
+from torchtitan.experiments.tpu.graph_trainer.deepseek_v3 import (
+    set_moe_aux_loss_batch_size,
 )
 from torchtitan.experiments.tpu.graph_trainer.gemma4 import (
     model_registry as tpu_gemma4_graph_registry,
@@ -1495,6 +1504,74 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertLen(moes, len(model_config.layers) - num_dense_layers)
     for moe in moes:
       self.assertIsInstance(moe, TpuDiscardedTokenCounterMoE.Config)
+  @parameterized.named_parameters(
+      ("proxy_v6e8", "deepseek_v3_671b_proxy_scan"),
+      ("full_4x4x8", "deepseek_v3_671b_fsdp_scan_4x4x8"),
+      ("full_4x8x8", "deepseek_v3_671b_fsdp_scan_4x8x8"),
+  )
+  def test_deepseek_v3_671b_scan_aux_recipes(self, scan_recipe: str) -> None:
+    """The scan recipe plus Lineage's sequence aux loss, and nothing else."""
+    base = getattr(deepseek_v3_config_registry, scan_recipe)()
+    config = getattr(
+        deepseek_v3_config_registry, scan_recipe.replace("_scan", "_scan_aux")
+    )()
+
+    assert config.model_spec is not None and base.model_spec is not None
+    # Lineage: load_balance_loss_weight 0.01 (deepseek3-671b-lineage.yml:47),
+    # DeepSeek-V3's top 8 experts.
+    want = MoELoadBalanceAuxLoss.Config(
+        type="sequence_wise", top_k=8, coeff=0.01
+    )
+    moes = [moe for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config)]
+    self.assertTrue(moes)
+    for moe in moes:
+      self.assertEqual(moe.router.aux_loss, want)
+    self.assertIs(
+        config.model_spec.post_optimizer_build_fn,
+        register_moe_load_balancing_hook,
+    )
+    for _, moe, _, _ in base.model_spec.model.traverse(MoE.Config):
+      moe.router.aux_loss = want
+    base.model_spec = dataclasses.replace(
+        base.model_spec,
+        post_optimizer_build_fn=register_moe_load_balancing_hook,
+    )
+    # Equal fields, but some hold objects that compare by identity; compare
+    # reprs with the memory addresses masked.
+    self.assertEqual(
+        re.sub(r" at 0x[0-9a-f]+", "", repr(config)),
+        re.sub(r" at 0x[0-9a-f]+", "", repr(base)),
+    )
+
+  @parameterized.named_parameters(
+      # (num_tokens_per_train_step, global batch size in sequences)
+      ("one_accumulation_step", -1, 8 * 2),
+      ("four_accumulation_steps", 4 * 8 * 2 * 4096, 4 * 8 * 2),
+  )
+  def test_deepseek_v3_parallelize_sets_the_aux_loss_batch_size(
+      self, num_tokens_per_train_step: int, global_batch_size: int
+  ) -> None:
+    """The batch size ``Trainer.__init__`` would pass a Qwen3 model."""
+    aux_loss = MoELoadBalanceAuxLoss.Config(
+        type="sequence_wise", top_k=8, coeff=0.01
+    )
+    model = nn.ModuleList([aux_loss.build(), nn.Linear(2, 2), aux_loss.build()])
+    training = TrainingConfig(
+        num_tokens_per_microbatch_per_dp_rank=2 * 4096,
+        num_tokens_per_train_step=num_tokens_per_train_step,
+        max_context_length=4096,
+    )
+    parallel_dims = ParallelDims(
+        dp_replicate=2, dp_shard=-1, cp=1, tp=1, pp=1, ep=1, world_size=8
+    )
+
+    set_moe_aux_loss_batch_size(
+        model, training=training, parallel_dims=parallel_dims
+    )
+
+    for module in (model[0], model[2]):
+      self.assertEqual(module.global_batch_size, global_batch_size)
+      self.assertEqual(module.seq_len, 4096)
 
   def test_fsdp_only_recipe_uses_fused_adamw_and_attention_tuning(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()

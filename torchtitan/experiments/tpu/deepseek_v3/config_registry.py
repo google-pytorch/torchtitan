@@ -4,13 +4,17 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import dataclasses
 from typing import cast
 
 from torchtitan.components.checkpointer.dcp import CheckpointManager
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.components.optimizer.lr_scheduler import LRSchedulersContainer
-from torchtitan.components.optimizer.optimizer import default_adamw
+from torchtitan.components.optimizer.optimizer import (
+    default_adamw,
+    register_moe_load_balancing_hook,
+)
 from torchtitan.components.validate import Validator
 from torchtitan.config.configs import (
     ParallelismConfig,
@@ -50,7 +54,7 @@ from torchtitan.experiments.tpu.tpu_job_config import (
     TPUConfig,
     TPUTrainerConfig,
 )
-from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.moe import MoE, MoELoadBalanceAuxLoss
 from torchtitan.models.deepseek_v3.model import DeepSeekV3Model
 from torchtitan.observability.profiler import Profiler
 
@@ -283,6 +287,41 @@ def _set_moe_to_deepseek_v3_routing(
     moe.router.aux_loss = None
     moe.routed_experts.inner_experts.num_experts = num_experts
     moe.routed_experts.token_dispatcher.num_experts = num_experts
+
+
+# DeepSeek-V3's sequence-wise load-balance loss weight in MaxText's Lineage
+# config (load_balance_loss_weight, deepseek3-671b-lineage.yml:43-47).
+_SEQUENCE_AUX_LOSS_COEFF_LINEAGE = 0.01
+
+
+def _enable_sequence_aux_loss(config: TpuGraphTrainer.Config) -> None:
+  """Adds the sequence-wise load-balance aux loss to every MoE router.
+
+  Lineage's Megatron sequence aux loss (deepseek3-671b-lineage.yml:43-47) is
+  the same formula (MaxText dsv3_loss.py:299-307, ``moe.py``
+  ``_sequence_wise_load_balance_loss``). Upstream DeepSeek-V3's own
+  ``MicrobatchWiseLoadBalanceLoss`` cannot run under scan: it accumulates its
+  logged value into a buffer in the forward (``AuxLoss.inject``), which a scan
+  body cannot write. ``MoELoadBalanceAuxLoss`` writes no buffer with the
+  routing metrics off, as the scan recipes have them.
+
+  The model spec's optimizer hook becomes the load-balancing one only, as
+  upstream Qwen3's (``models/qwen3/__init__.py``): DeepSeek-V3's also zeroes
+  every ``AuxLoss.instance_acc`` before each step (``_zero_aux_losses``), and
+  ``MoELoadBalanceAuxLoss`` drops that buffer, so the step would raise
+  ``AttributeError``.
+  """
+  assert config.model_spec is not None
+  for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config):
+    moe.router.aux_loss = MoELoadBalanceAuxLoss.Config(
+        type="sequence_wise",
+        top_k=moe.router.top_k,
+        coeff=_SEQUENCE_AUX_LOSS_COEFF_LINEAGE,
+    )
+  config.model_spec = dataclasses.replace(
+      config.model_spec,
+      post_optimizer_build_fn=register_moe_load_balancing_hook,
+  )
 
 
 def _deepseek_v3_671b_fsdp(
@@ -520,6 +559,27 @@ def _scan_dense_then_moe_layers(config: TpuGraphTrainer.Config) -> None:
   # The routing metrics stash tensors on the module, which a scan body cannot
   # do (https://github.com/google-pytorch/torchtitan/issues/28).
   config.metrics.enable_moe_routing = False
+
+
+def deepseek_v3_671b_proxy_scan_aux() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_scan`` with the sequence-wise aux loss."""
+  config = deepseek_v3_671b_proxy_scan()
+  _enable_sequence_aux_loss(config)
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_aux_4x4x8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x4x8`` with the sequence-wise aux loss."""
+  config = deepseek_v3_671b_fsdp_scan_4x4x8()
+  _enable_sequence_aux_loss(config)
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_aux_4x8x8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x8x8`` with the sequence-wise aux loss."""
+  config = deepseek_v3_671b_fsdp_scan_4x8x8()
+  _enable_sequence_aux_loss(config)
+  return config
 
 
 def deepseek_v3_671b_proxy_scan() -> TpuGraphTrainer.Config:

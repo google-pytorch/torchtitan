@@ -7,6 +7,8 @@ SimpleFSDP policy, as ``graph_trainer/qwen3.py`` does for Qwen3:
   divides the FSDP degree (``configure_deepseek_v3_simple_fsdp_shard_dims``).
 * After it, the split meshes are built and the TPU collectives for non-leading
   shards are installed.
+* A router ``MoELoadBalanceAuxLoss`` gets its batch size and reduction meshes,
+  which upstream DeepSeek-V3 does not set.
 """
 
 import dataclasses
@@ -33,6 +35,10 @@ from torchtitan.experiments.tpu.deepseek_v3.infra.parallelize import (
 from torchtitan.experiments.tpu.graph_trainer.simple_fsdp import (
     install_tpu_replicate_computation,
 )
+from torchtitan.models.common.moe import (
+    configure_moe_aux_loss_reduction,
+    MoELoadBalanceAuxLoss,
+)
 from torchtitan.protocols.model_spec import ModelSpec
 
 
@@ -48,6 +54,32 @@ class TpuGraphTrainerDeepSeekV3Config(GraphTrainerDeepSeekV3Model.Config):
         self, config=config, **kwargs
     )
     use_expert_parallel_from_config(self, config)
+def set_moe_aux_loss_batch_size(
+    model: nn.Module,
+    *,
+    training: TrainingConfig,
+    parallel_dims: ParallelDims,
+) -> None:
+  """Sets the batch size each ``MoELoadBalanceAuxLoss`` weights its loss by.
+
+  The loss raises without ``global_batch_size`` and ``seq_len``. Qwen3's
+  ``update_from_config`` sets them (``models/qwen3/model.py``); DeepSeek-V3's
+  does not. Same formula as ``Trainer.__init__`` (``trainer.py``), whose
+  data-parallel degree is the batch mesh's, ``dp_replicate * dp_shard``.
+  """
+  seq_len = training.max_context_length
+  local_global_batch_size = (
+      training.num_tokens_per_microbatch_per_dp_rank // seq_len
+  ) * (parallel_dims.dp_replicate * parallel_dims.dp_shard)
+  global_batch_size = training.num_tokens_per_train_step
+  if global_batch_size < 0:  # One gradient accumulation step.
+    global_batch_size = local_global_batch_size
+  else:
+    global_batch_size //= seq_len
+  for module in model.modules():
+    if isinstance(module, MoELoadBalanceAuxLoss):
+      module.global_batch_size = global_batch_size
+      module.seq_len = seq_len
 
 
 def parallelize_deepseekv3(
@@ -73,6 +105,10 @@ def parallelize_deepseekv3(
     )
 
     annotate_expert_unshard_fqns(model)
+  set_moe_aux_loss_batch_size(
+      model, training=training, parallel_dims=parallel_dims
+  )
+  configure_moe_aux_loss_reduction(model, parallel_dims)
   configure_deepseek_v3_simple_fsdp_shard_dims(model, parallel_dims)
   model = graph_trainer_parallelize_deepseekv3(
       model,

@@ -18,6 +18,10 @@ import jax
 import torch
 from torch_tpu._internal import pallas
 
+from torchtitan.experiments.tpu.components.remat_regions import (
+    ATTENTION_INNER_ATTENTION,
+    annotate_region,
+)
 from torchtitan.experiments.tpu.kernels import mla_splash
 
 
@@ -97,7 +101,10 @@ def mla_attention(
   """MLA attention on unsplit projections; see the module docstring."""
   tiles = mla_splash.forward_tiles(
       q.shape[1], kv.shape[-1] // 256, k_pe.shape[-1])
-  o, _ = mla_attn_op(q, kv, k_pe, cos, sin, segment_ids, scale, *tiles)
+  inputs = (t.contiguous() for t in (q, kv, k_pe, cos, sin, segment_ids))
+  # The region lets a scan body's memory policy keep the output and LSE.
+  with annotate_region(ATTENTION_INNER_ATTENTION):
+    o, _ = mla_attn_op(*inputs, scale, *tiles)
   return o
 
 

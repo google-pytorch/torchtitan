@@ -80,12 +80,12 @@ class TpuMLAAttention(Attention):
 
     kv_TK = self.wkv_b(self.kv_norm(c_kv_TC))        # K = H * 256
     o_BSV = mla_attention(
-        q_TQ.view(batch, seq, -1).contiguous(),
-        kv_TK.view(batch, seq, -1).contiguous(),
-        k_pe_TR.view(batch, seq, -1).contiguous(),
-        cos_BSR.contiguous(),
-        sin_BSR.contiguous(),
-        segment_ids.reshape(batch, seq).to(torch.int32).contiguous(),
+        q_TQ.view(batch, seq, -1),
+        kv_TK.view(batch, seq, -1),
+        k_pe_TR.view(batch, seq, -1),
+        cos_BSR,
+        sin_BSR,
+        segment_ids.reshape(batch, seq).to(torch.int32),
         scale=self.softmax_scale,
     )
     return self.wo(o_BSV.view(num_tokens, -1))

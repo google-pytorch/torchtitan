@@ -2250,23 +2250,26 @@ class TpuRoutedExperts(RoutedExperts):
     ids_all_full = None
     scores_all_full = None
     t_chunk = x_TD.shape[0] // num_chunks
+    ep_mesh = getattr(self.token_dispatcher, "ep_mesh", None)
+    ep_size = ep_mesh.size() if ep_mesh is not None else 1
     if (
         is_roe
         and self.pack_routing_all_gather
+        and ep_mesh is not None
         and x_TD.shape[0] % num_chunks == 0
         and x_TD.shape[0] > 0
     ):
       with maybe_set_sparse_mesh():
-        pg = self.token_dispatcher.ep_mesh.get_group()
+        pg = ep_mesh.get_group()
         with torch.no_grad(), annotate_region(MOE_ROUTING):
           ids_all_full = _ep_all_gather_impl(
               topk_expert_ids_TK.to(torch.int32).contiguous(),
-              self.token_dispatcher.ep_mesh,
+              ep_mesh,
               pg,
           ).reshape(ep_size, num_chunks, t_chunk, -1)
         with annotate_region(MOE_EP_DISPATCH):
           scores_all_full = _EpAllGather.apply(
-              topk_scores_TK, self.token_dispatcher.ep_mesh, pg
+              topk_scores_TK, ep_mesh, pg
           ).reshape(ep_size, num_chunks, t_chunk, -1)
 
     out_chunks: list[torch.Tensor] = []

@@ -364,6 +364,253 @@ class DualScMlirPassTest(unittest.TestCase):
     self.assertEqual(da_info["remapped_stp"], 1)
     _parse_and_verify(resolved_mlir)
 
+  def test_resolve_da_rejects_ambiguous_candidates_regardless_of_order(self):
+    mlir = (
+        "module @test {\n"
+        "  func.func public @main(%arg0: tensor<64x128xbf16>) -> tensor<256x128xbf16> {\n"
+        '    %0 = "stablehlo.all_gather"(%arg0) <{all_gather_dim = 0 : i64, '
+        "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, "
+        "replica_groups = dense<[[0, 1, 2, 3]]> : tensor<1x4xi64>, "
+        "use_global_device_ids}> : (tensor<64x128xbf16>) -> tensor<256x128xbf16>\n"
+        "    return %0 : tensor<256x128xbf16>\n"
+        "  }\n"
+        "}\n"
+    )
+    default_da = [10, 20, 30, 40]
+    cand_a = [10, 20, 30, 40]
+    cand_b = [30, 40, 10, 20]
+    expected = {
+        4: [
+            frozenset({(10, 20, 30, 40)}),
+            frozenset({(30, 40, 10, 20)}),
+        ]
+    }
+    my_groups = {4: {(10, 20, 30, 40), (30, 40, 10, 20)}}
+
+    for ordered_cands in (
+        [("world", cand_a), ("world_mesh", cand_b)],
+        [("world_mesh", cand_b), ("world", cand_a)],
+    ):
+      resolved_mlir, da_info = _MOD.resolve_and_remap_device_assignment(
+          mlir,
+          default_da=default_da,
+          candidates=ordered_cands,
+          expected_subgroups_by_gs=expected,
+          my_pg_groups_by_gs=my_groups,
+      )
+      self.assertFalse(da_info["verified"])
+      self.assertEqual(da_info["reason"], "ambiguous_candidates")
+      self.assertEqual(da_info["num_distinct_remaps"], 2)
+      self.assertEqual(resolved_mlir, mlir)
+
+    # Multiple candidates producing the identical remap deduplicate and pass.
+    resolved_mlir, da_info = _MOD.resolve_and_remap_device_assignment(
+        mlir,
+        default_da=default_da,
+        candidates=[("shifted_a", cand_b), ("shifted_b", list(cand_b))],
+        expected_subgroups_by_gs={4: [frozenset({(30, 40, 10, 20)})]},
+        my_pg_groups_by_gs={4: {(30, 40, 10, 20)}},
+    )
+    self.assertTrue(da_info["verified"])
+    self.assertFalse(da_info["identity"])
+    self.assertEqual(da_info["remapped_rg"], 1)
+    _parse_and_verify(resolved_mlir)
+
+  def test_resolve_da_full_world_shortcut_only_for_all_reduce(self):
+    default_da = [10, 20, 30, 40]
+    cand_da = [30, 40, 10, 20]
+    expected = {
+        2: [frozenset({(30, 40), (10, 20)})],
+        4: [frozenset({(30, 40, 10, 20)})],
+    }
+    my_groups = {
+        2: {(30, 40)},
+        4: {(30, 40, 10, 20)},
+    }
+
+    # (1, W) all_gather with an arbitrary permutation [0, 2, 1, 3] does not
+    # match the ordered full-world group (30, 40, 10, 20) and must be rejected.
+    ag_perm_mlir = (
+        "module @test {\n"
+        "  func.func public @main(%arg0: tensor<64x128xbf16>) -> tensor<512x128xbf16> {\n"
+        '    %0 = "stablehlo.all_gather"(%arg0) <{all_gather_dim = 0 : i64, '
+        "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, "
+        "replica_groups = dense<[[0, 1], [2, 3]]> : tensor<2x2xi64>, "
+        "use_global_device_ids}> : (tensor<64x128xbf16>) -> tensor<128x128xbf16>\n"
+        '    %1 = "stablehlo.all_gather"(%0) <{all_gather_dim = 0 : i64, '
+        "channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>, "
+        "replica_groups = dense<[[0, 2, 1, 3]]> : tensor<1x4xi64>, "
+        "use_global_device_ids}> : (tensor<128x128xbf16>) -> tensor<512x128xbf16>\n"
+        "    return %1 : tensor<512x128xbf16>\n"
+        "  }\n"
+        "}\n"
+    )
+    resolved_ag, da_info_ag = _MOD.resolve_and_remap_device_assignment(
+        ag_perm_mlir,
+        default_da=default_da,
+        candidates=[("shifted", cand_da)],
+        expected_subgroups_by_gs=expected,
+        my_pg_groups_by_gs=my_groups,
+    )
+    self.assertFalse(da_info_ag["verified"])
+    self.assertEqual(resolved_ag, ag_perm_mlir)
+
+    # (1, W) all_reduce is commutative and still accepts the full permutation.
+    ar_perm_mlir = (
+        "module @test {\n"
+        "  func.func public @main(%arg0: tensor<64x128xbf16>) -> tensor<128x128xbf16> {\n"
+        '    %0 = "stablehlo.all_gather"(%arg0) <{all_gather_dim = 0 : i64, '
+        "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, "
+        "replica_groups = dense<[[0, 1], [2, 3]]> : tensor<2x2xi64>, "
+        "use_global_device_ids}> : (tensor<64x128xbf16>) -> tensor<128x128xbf16>\n"
+        '    %1 = "stablehlo.all_reduce"(%0) <{'
+        "channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>, "
+        "replica_groups = dense<[[0, 2, 1, 3]]> : tensor<1x4xi64>, "
+        "use_global_device_ids}> ({\n"
+        "    ^bb0(%a: tensor<bf16>, %b: tensor<bf16>):\n"
+        "      %c = stablehlo.add %a, %b : tensor<bf16>\n"
+        "      stablehlo.return %c : tensor<bf16>\n"
+        "    }) : (tensor<128x128xbf16>) -> tensor<128x128xbf16>\n"
+        "    return %1 : tensor<128x128xbf16>\n"
+        "  }\n"
+        "}\n"
+    )
+    resolved_ar, da_info_ar = _MOD.resolve_and_remap_device_assignment(
+        ar_perm_mlir,
+        default_da=default_da,
+        candidates=[("shifted", cand_da)],
+        expected_subgroups_by_gs=expected,
+        my_pg_groups_by_gs=my_groups,
+    )
+    self.assertTrue(da_info_ar["verified"])
+    self.assertEqual(da_info_ar["candidate"], "shifted")
+    self.assertFalse(da_info_ar["identity"])
+    self.assertEqual(da_info_ar["remapped_rg"], 2)
+    _parse_and_verify(resolved_ar)
+
+  def test_resolve_da_non_identity_guards_device_id_dependencies(self):
+    default_da = [10, 20, 30, 40]
+    shifted_da = [30, 40, 10, 20]
+    shifted_expected = {2: [frozenset({(30, 40), (10, 20)})]}
+    shifted_my = {2: {(30, 40)}}
+    ident_expected = {2: [frozenset({(10, 20), (30, 40)})]}
+    ident_my = {2: {(10, 20)}}
+
+    partition_id_mlir = (
+        "module @test {\n"
+        "  func.func public @main(%arg0: tensor<64x128xbf16>) -> "
+        "(tensor<128x128xbf16>, tensor<ui32>) {\n"
+        '    %pid = "stablehlo.partition_id"() : () -> tensor<ui32>\n'
+        '    %0 = "stablehlo.all_gather"(%arg0) <{all_gather_dim = 0 : i64, '
+        "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, "
+        "replica_groups = dense<[[0, 1], [2, 3]]> : tensor<2x2xi64>, "
+        "use_global_device_ids}> : (tensor<64x128xbf16>) -> tensor<128x128xbf16>\n"
+        "    return %0, %pid : tensor<128x128xbf16>, tensor<ui32>\n"
+        "  }\n"
+        "}\n"
+    )
+    sharding_arg_mlir = (
+        "module @test {\n"
+        "  func.func public @main("
+        '%arg0: tensor<64x128xbf16> {mhlo.sharding = "{devices=[2,2]0,1,2,3}"}'
+        ") -> tensor<128x128xbf16> {\n"
+        '    %0 = "stablehlo.all_gather"(%arg0) <{all_gather_dim = 0 : i64, '
+        "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, "
+        "replica_groups = dense<[[0, 1], [2, 3]]> : tensor<2x2xi64>, "
+        "use_global_device_ids}> : (tensor<64x128xbf16>) -> tensor<128x128xbf16>\n"
+        "    return %0 : tensor<128x128xbf16>\n"
+        "  }\n"
+        "}\n"
+    )
+    sharding_op_mlir = (
+        "module @test {\n"
+        "  func.func public @main(%arg0: tensor<64x128xbf16>) -> tensor<128x128xbf16> {\n"
+        '    %0 = "stablehlo.all_gather"(%arg0) <{all_gather_dim = 0 : i64, '
+        "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, "
+        "replica_groups = dense<[[0, 1], [2, 3]]> : tensor<2x2xi64>, "
+        'use_global_device_ids}> {mhlo.sharding = "{maximal device=0}"} : '
+        "(tensor<64x128xbf16>) -> tensor<128x128xbf16>\n"
+        "    return %0 : tensor<128x128xbf16>\n"
+        "  }\n"
+        "}\n"
+    )
+    custom_call_rg_mlir = (
+        "module @test {\n"
+        "  func.func public @main(%arg0: tensor<64x128xbf16>) -> tensor<128x128xbf16> {\n"
+        '    %0 = "stablehlo.custom_call"(%arg0) {'
+        'backend_config = "{\\"replica_groups\\": [[0, 1], [2, 3]]}", '
+        'call_target_name = "custom_collective"} : '
+        "(tensor<64x128xbf16>) -> tensor<64x128xbf16>\n"
+        '    %1 = "stablehlo.all_gather"(%0) <{all_gather_dim = 0 : i64, '
+        "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, "
+        "replica_groups = dense<[[0, 1], [2, 3]]> : tensor<2x2xi64>, "
+        "use_global_device_ids}> : (tensor<64x128xbf16>) -> tensor<128x128xbf16>\n"
+        "    return %1 : tensor<128x128xbf16>\n"
+        "  }\n"
+        "}\n"
+    )
+
+    for label, mlir in (
+        ("partition_id", partition_id_mlir),
+        ("sharding_arg", sharding_arg_mlir),
+        ("sharding_op", sharding_op_mlir),
+        ("custom_call_rg", custom_call_rg_mlir),
+    ):
+      with self.subTest(case=label):
+        # Non-identity remap must fall back cleanly without modifying IR.
+        out_shifted, info_shifted = _MOD.resolve_and_remap_device_assignment(
+            mlir,
+            default_da=default_da,
+            candidates=[("shifted", shifted_da)],
+            expected_subgroups_by_gs=shifted_expected,
+            my_pg_groups_by_gs=shifted_my,
+        )
+        self.assertFalse(info_shifted["verified"])
+        self.assertEqual(
+            info_shifted["reason"], "unsupported_device_id_dependency"
+        )
+        self.assertEqual(out_shifted, mlir)
+
+        # Identity remap needs no partition-ID rewrite and still succeeds.
+        out_ident, info_ident = _MOD.resolve_and_remap_device_assignment(
+            mlir,
+            default_da=default_da,
+            candidates=[("identity", default_da)],
+            expected_subgroups_by_gs=ident_expected,
+            my_pg_groups_by_gs=ident_my,
+        )
+        self.assertTrue(info_ident["verified"])
+        self.assertTrue(info_ident["identity"])
+        self.assertEqual(out_ident, mlir)
+
+    # Replicated and empty mhlo.sharding are device-ID-independent and allowed
+    # under non-identity remaps.
+    replicated_sharding_mlir = (
+        "module @test {\n"
+        "  func.func public @main("
+        '%arg0: tensor<64x128xbf16> {mhlo.sharding = "{replicated}"}, '
+        '%arg1: tensor<64x128xbf16> {mhlo.sharding = ""}'
+        ") -> tensor<128x128xbf16> {\n"
+        '    %0 = "stablehlo.all_gather"(%arg0) <{all_gather_dim = 0 : i64, '
+        "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, "
+        "replica_groups = dense<[[0, 1], [2, 3]]> : tensor<2x2xi64>, "
+        "use_global_device_ids}> : (tensor<64x128xbf16>) -> tensor<128x128xbf16>\n"
+        "    return %0 : tensor<128x128xbf16>\n"
+        "  }\n"
+        "}\n"
+    )
+    out_rep, info_rep = _MOD.resolve_and_remap_device_assignment(
+        replicated_sharding_mlir,
+        default_da=default_da,
+        candidates=[("shifted", shifted_da)],
+        expected_subgroups_by_gs=shifted_expected,
+        my_pg_groups_by_gs=shifted_my,
+    )
+    self.assertTrue(info_rep["verified"])
+    self.assertFalse(info_rep["identity"])
+    self.assertEqual(info_rep["remapped_rg"], 1)
+    _parse_and_verify(out_rep)
+
   def test_rewrite_mlir_module_single_pass(self):
     ep_rg = ", ".join(str(i) for i in range(16))
     mlir = (

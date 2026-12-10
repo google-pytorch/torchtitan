@@ -124,6 +124,20 @@ _DTYPE_BYTES: dict[str, int] = {
 }
 
 _BOUNDS_RE = re.compile(r"#stablehlo\.bounds<([^>]+)>")
+_EXPLICIT_SHARDING_RE = re.compile(r"devices=\[|maximal\s+device=")
+_CUSTOM_CALL_DEVICE_ATTR_RE = re.compile(
+    r"\b(?:replica_groups|source_target_pairs|replicaGroups|sourceTargetPairs)\b"
+)
+_DEVICE_ID_OPS = frozenset({
+    "stablehlo.partition_id",
+    "stablehlo.replica_id",
+    "mhlo.partition_id",
+    "mhlo.replica_id",
+})
+_CUSTOM_CALL_OPS = frozenset({
+    "stablehlo.custom_call",
+    "mhlo.custom_call",
+})
 
 _REGISTERED_MESHES: dict[str, object] = {}
 
@@ -197,15 +211,108 @@ def _read_dense_int_matrix(ir, attr) -> np.ndarray | None:
   return arr
 
 
+def _iter_op_attributes(op) -> Iterator[tuple[str, object]]:
+  """Yields ``(name, attr)`` pairs across ``jaxlib.mlir`` binding versions."""
+  attrs = op.attributes
+  if hasattr(attrs, "items"):
+    yield from attrs.items()
+    return
+  for entry in attrs:
+    if isinstance(entry, str):
+      yield entry, attrs[entry]
+    else:
+      yield entry.name, entry.attr
+
+
+def _iter_dict_attr(dict_attr) -> Iterator[tuple[str, object]]:
+  """Yields ``(name, attr)`` pairs from an MLIR ``DictAttr``."""
+  for entry in dict_attr:
+    if isinstance(entry, str):
+      yield entry, dict_attr[entry]
+    else:
+      yield entry.name, entry.attr
+
+
+def _attr_to_str(ir, attr) -> str:
+  try:
+    return ir.StringAttr(attr).value
+  except (TypeError, ValueError):
+    return str(attr)
+
+
+def _attr_has_explicit_sharding(ir, attr_name: str, attr) -> bool:
+  """Returns True if a sharding attribute encodes explicit device assignments."""
+  if attr_name == "mhlo.sharding":
+    return bool(_EXPLICIT_SHARDING_RE.search(_attr_to_str(ir, attr)))
+  if attr_name in ("sdy.sharding", "sdy.sharding_per_value"):
+    return True
+  return False
+
+
+def _find_unremapped_device_id_dependency_ir(
+    ir, module, w: int
+) -> str | None:
+  """Detects device-ID-dependent IR not rewritten by ``_remap_partition_ids_ir``."""
+  for op in _walk_ops(module.operation):
+    op_name = op.operation.name
+    if op_name in _DEVICE_ID_OPS:
+      return f"op:{op_name}"
+
+    if op_name in _CUSTOM_CALL_OPS:
+      for attr_name, attr in _iter_op_attributes(op):
+        if _CUSTOM_CALL_DEVICE_ATTR_RE.search(
+            attr_name
+        ) or _CUSTOM_CALL_DEVICE_ATTR_RE.search(_attr_to_str(ir, attr)):
+          return f"custom_call:{attr_name}"
+
+    for attr_name, attr in _iter_op_attributes(op):
+      if _attr_has_explicit_sharding(ir, attr_name, attr):
+        return f"attr:{attr_name}"
+
+    for array_attr_name in ("arg_attrs", "res_attrs"):
+      if array_attr_name not in op.attributes:
+        continue
+      try:
+        arr_attr = ir.ArrayAttr(op.attributes[array_attr_name])
+      except (TypeError, ValueError):
+        continue
+      for elem in arr_attr:
+        try:
+          d = ir.DictAttr(elem)
+        except (TypeError, ValueError):
+          continue
+        for attr_name, attr in _iter_dict_attr(d):
+          if _attr_has_explicit_sharding(ir, attr_name, attr):
+            return f"{array_attr_name}:{attr_name}"
+
+    if "replica_groups" in op.attributes:
+      arr = _read_dense_int_matrix(ir, op.attributes["replica_groups"])
+      if arr is None or (
+          arr.size > 0
+          and (arr.size != w or not bool(np.all((arr >= 0) & (arr < w))))
+      ):
+        return f"unhandled_replica_groups:{op_name}"
+
+    if "source_target_pairs" in op.attributes:
+      arr = _read_dense_int_matrix(ir, op.attributes["source_target_pairs"])
+      if arr is None or (
+          arr.size > 0
+          and (arr.shape[1] != 2 or not bool(np.all((arr >= 0) & (arr < w))))
+      ):
+        return f"unhandled_source_target_pairs:{op_name}"
+
+  return None
+
+
 def _extract_distinct_replica_groups_ir(
     ir, module
-) -> tuple[list[tuple[int, int, tuple[tuple[int, ...], ...]]], bool]:
-  """Collects distinct 2D inline ``replica_groups`` matrices from ``module``.
+) -> tuple[list[tuple[str, int, int, tuple[tuple[int, ...], ...]]], bool]:
+  """Collects distinct ``(op_name, ng, gs, rows)`` 2D ``replica_groups`` from ``module``.
 
   Returns ``(ordered_groups, saw_any_replica_groups_attr)``.
   """
-  seen: set[tuple[int, int, tuple[tuple[int, ...], ...]]] = set()
-  ordered: list[tuple[int, int, tuple[tuple[int, ...], ...]]] = []
+  seen: set[tuple[str, int, int, tuple[tuple[int, ...], ...]]] = set()
+  ordered: list[tuple[str, int, int, tuple[tuple[int, ...], ...]]] = []
   saw_any = False
   for op in _walk_ops(module.operation):
     if "replica_groups" not in op.attributes:
@@ -215,7 +322,12 @@ def _extract_distinct_replica_groups_ir(
     if arr is None:
       continue
     ng, gs = int(arr.shape[0]), int(arr.shape[1])
-    key = (ng, gs, tuple(tuple(int(x) for x in row) for row in arr.tolist()))
+    key = (
+        op.operation.name,
+        ng,
+        gs,
+        tuple(tuple(int(x) for x in row) for row in arr.tolist()),
+    )
     if key not in seen:
       seen.add(key)
       ordered.append(key)
@@ -272,7 +384,7 @@ def _resolve_and_remap_device_assignment_ir(
   """Verifies which ``resolved_da`` PyBuildMlir used and remaps ``module`` in-place."""
   w = len(default_da)
   all_rgs, saw_any_rg = _extract_distinct_replica_groups_ir(ir, module)
-  distinct_rgs = [rg for rg in all_rgs if rg[0] * rg[1] == w]
+  distinct_rgs = [rg for rg in all_rgs if rg[1] * rg[2] == w]
   if not distinct_rgs:
     if saw_any_rg:
       return {
@@ -284,59 +396,79 @@ def _resolve_and_remap_device_assignment_ir(
   default_set = set(default_da)
   dev_to_default_q = {dev: q for q, dev in enumerate(default_da)}
 
-  matched_name: str | None = None
-  matched_da: list[int] | None = None
+  matched_remaps: dict[tuple[int, ...], list[str]] = {}
 
   for name, cand_da in candidates:
     if len(cand_da) != w or set(cand_da) != default_set:
       continue
     ok = True
-    matched_full_world = False
-    has_full_world = False
-    for ng, gs, rows in distinct_rgs:
+    for op_name, ng, gs, rows in distinct_rgs:
+      if any(p < 0 or p >= w for row in rows for p in row):
+        ok = False
+        break
       phys_rows = [tuple(cand_da[p] for p in row) for row in rows]
       phys_set = frozenset(phys_rows)
-      if ng == 1 and gs == w:
-        # Full-world (1, W) collectives may include both ordered `world_mesh`
-        # FSDP ops and commutative `all_reduce` ops (loss/grad_norm) whose
-        # intra-row order differs (e.g. default_da / WORLD / sorted). Require
-        # that every (1, W) row is a full permutation of all W devices, and
-        # that at least one matches a known ordered full-world PG.
-        has_full_world = True
+      if ng == 1 and gs == w and op_name == "stablehlo.all_reduce":
+        # Full-world (1, W) all_reduce is commutative (e.g. loss / grad_norm),
+        # so intra-row ordering does not affect semantics; only require a full
+        # permutation of all W devices. Order-sensitive (1, W) collectives
+        # (all_gather, reduce_scatter, etc.) require exact ordered matching.
         if set(phys_rows[0]) != default_set:
           ok = False
           break
-        valid_sets = expected_subgroups_by_gs.get(gs)
-        my_groups = my_pg_groups_by_gs.get(gs)
-        if (valid_sets and phys_set in valid_sets) or (
-            my_groups and phys_rows[0] in my_groups
-        ):
-          matched_full_world = True
         continue
       valid_sets = expected_subgroups_by_gs.get(gs)
+      my_groups = my_pg_groups_by_gs.get(gs)
+      if not valid_sets and not my_groups:
+        ok = False
+        break
       if valid_sets and phys_set not in valid_sets:
         ok = False
         break
-      my_groups = my_pg_groups_by_gs.get(gs)
       if my_groups and not any(r in my_groups for r in phys_rows):
         ok = False
         break
-    if ok and (not has_full_world or matched_full_world):
-      matched_name = name
-      matched_da = cand_da
-      break
+    if ok:
+      p_to_q_key = tuple(dev_to_default_q[dev] for dev in cand_da)
+      matched_remaps.setdefault(p_to_q_key, []).append(name)
 
-  if matched_da is None:
+  if not matched_remaps:
     return {
         "verified": False,
         "num_distinct_rgs": len(distinct_rgs),
-        "rg_shapes": [(ng, gs) for ng, gs, _ in distinct_rgs],
-        "first_rg_head": distinct_rgs[0][2][:2],
+        "rg_shapes": [(ng, gs) for _, ng, gs, _ in distinct_rgs],
+        "first_rg_head": distinct_rgs[0][3][:2],
         "num_candidates": len(candidates),
     }
 
-  p_to_q = [dev_to_default_q[dev] for dev in matched_da]
+  if len(matched_remaps) > 1:
+    return {
+        "verified": False,
+        "reason": "ambiguous_candidates",
+        "matching_candidates": [
+            names[0] for names in matched_remaps.values()
+        ],
+        "num_distinct_remaps": len(matched_remaps),
+        "num_distinct_rgs": len(distinct_rgs),
+        "rg_shapes": [(ng, gs) for _, ng, gs, _ in distinct_rgs],
+        "num_candidates": len(candidates),
+    }
+
+  ((p_to_q_tuple, matched_names),) = matched_remaps.items()
+  matched_name = matched_names[0]
+  p_to_q = list(p_to_q_tuple)
   is_identity = p_to_q == list(range(w))
+  if not is_identity:
+    unsupported_dep = _find_unremapped_device_id_dependency_ir(ir, module, w)
+    if unsupported_dep is not None:
+      return {
+          "verified": False,
+          "reason": "unsupported_device_id_dependency",
+          "dependency": unsupported_dep,
+          "candidate": matched_name,
+          "identity": False,
+          "num_distinct_rgs": len(distinct_rgs),
+      }
   remap_counts = _remap_partition_ids_ir(ir, module, p_to_q)
   return {
       "verified": True,

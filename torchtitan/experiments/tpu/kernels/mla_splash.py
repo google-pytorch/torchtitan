@@ -900,7 +900,7 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
   dkv_scratch = [pltpu.VMEM((heads, block_kv, width), jnp.float32),
                  pltpu.VMEM((heads, block_kv, NUM_LANES), jnp.float32)]
   in_bytes = sum(x.size * x.dtype.itemsize for x in operands)
-  out_bytes = (2 * kv.size + q.size) * q.dtype.itemsize + b * (h // heads) * s * dr * 4
+  out_bytes = (kv.size + q.size) * q.dtype.itemsize + b * (h // heads) * s * dr * 4
 
   def cost(num_steps, matmuls):
     tile_heads = num_steps * h

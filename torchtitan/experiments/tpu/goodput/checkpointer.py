@@ -24,7 +24,7 @@ WRAPPED_METHODS = (
     "_purge_stale_checkpoints",
     "close",
 )
-READ_ATTRIBUTES = ("enable", "folder", "staging_future")
+READ_ATTRIBUTES = ("folder", "staging_future")
 
 
 def wrap_checkpointer(
@@ -210,7 +210,7 @@ class GoodputCheckpointer:
     should_save = getattr(checkpointer, "_should_save", None)
     if (
         not goodput.enabled()
-        or not getattr(checkpointer, "enable", False)
+        or not getattr(checkpointer, "enable", True)
         or should_save is None
     ):
       return False

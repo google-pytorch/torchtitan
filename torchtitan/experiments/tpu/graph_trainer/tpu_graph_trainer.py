@@ -135,6 +135,19 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         # `ep_overflow_mode="chunked"` layers: routes their overflow tail ran.
         self._ep_overflow_L: torch.Tensor | None = None
         self._ep_drop_stats_enabled = False
+        self._last_grad_norm: torch.Tensor | None = None
+
+    def _initialize_distributed_runtime(self) -> None:
+        """Records process group and device setup as goodput TPU init.
+
+        Also starts goodput training preparation, which covers model build,
+        parallelization and compilation setup. It ends when checkpoint load
+        starts (load is recorded as checkpoint restore), or at the first train
+        step.
+        """
+        with goodput.maybe_record(goodput.GoodputEvent.TPU_INIT):
+            super()._initialize_distributed_runtime()
+        goodput.start_training_preparation()
 
     def _initialize_model(
         self,
@@ -205,13 +218,18 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         """Advance the schedule when the joint graph already applied AdamW."""
         if not self._optimizer_in_graph:
             return super().optimizer_step()
-        # The gradient norm is clipped inside the joint graph and never
-        # materialized; report zero like the previous fused loop did.
+        # The gradient norm is clipped inside the joint graph; return the saved
+        # pre-clip norm (reduced if DTensor), or zero when clipping is off.
         if hasattr(self, "checkpointer"):
             self.checkpointer.maybe_wait_for_staging()
         self.lr_schedulers.step()
         self.num_completed_steps += 1
-        return torch.zeros((), device=self.device)
+        grad_norm = self._last_grad_norm
+        if grad_norm is None:
+            return torch.zeros((), device=self.device)
+        if isinstance(grad_norm, DTensor):
+            grad_norm = grad_norm.full_tensor()
+        return grad_norm
 
     def _configure_ep_drop_stats(self) -> bool:
         """Turns on dropped-route counts when any MoE layer is capacity-bounded.
@@ -342,7 +360,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             overflow_routes_L = global_counts[:, 2].to(torch.float64)
             overflow_rates = overflow_routes_L / routes_L.clamp_min(1.0) * 100.0
             logger.info(
-                f"[ep_capacity] step={self.step} "
+                f"[ep_capacity] step={self.num_completed_steps} "
                 f"overflow_routes={int(global_counts[:, 2].sum().item())}"
                 f"/{total_routes} "
                 f"max_layer_overflow={float(overflow_rates.max().item()):.4f}% "
@@ -818,8 +836,34 @@ class TpuGraphTrainer(GraphTrainer):
                 start_step=config.tpu_config.mfu_benchmark_start_step,
                 final_step=config.training.steps,
             )
+        self._wrap_goodput_badput()
+
+    def microbatch_generator(self, data_iterable):
+        """Records each blocking batch fetch as goodput data loading."""
+        return goodput.record_data_loading(
+            super().microbatch_generator(data_iterable)
+        )
+
+    def _wrap_goodput_badput(self) -> None:
+        """Records checkpoint save/restore and eval badput.
+
+        Checkpoint saves and restores go to the library's native checkpoint
+        buckets; eval (validation) is custom badput.
+        """
+        if not goodput.enabled():
+            return
+        goodput.wrap_checkpointer(
+            getattr(self.engine, "checkpointer", None),
+            get_step=lambda: self.engine.num_completed_steps,
+        )
+        validator = getattr(self, "validator", None)
+        if validator is not None and hasattr(validator, "validate"):
+            validator.validate = goodput.wrap_with_custom_badput(
+                validator.validate, goodput.EVAL_BADPUT
+            )
 
     def train_step(self, data_iterator: Iterator[TrainingMicrobatch]) -> None:
+        goodput.record_step_start(self.engine.num_completed_steps + 1)
         super().train_step(data_iterator)
         if self._mfu_benchmark is not None:
             self._mfu_benchmark.record(

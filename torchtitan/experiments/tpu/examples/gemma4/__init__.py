@@ -35,7 +35,9 @@ from .model import (
     Gemma4Model,
     Gemma4RoPE,
     Gemma4Router,
+    Gemma4SharedKVModel,
     Gemma4TransformerBlock,
+    QOnlyLinear,
 )
 from .sharding import set_gemma4_sharding_config
 from .state_dict_adapter import Gemma4StateDictAdapter
@@ -49,8 +51,10 @@ __all__ = [
     "Gemma4Model",
     "Gemma4RoPE",
     "Gemma4Router",
+    "Gemma4SharedKVModel",
     "Gemma4StateDictAdapter",
     "Gemma4TransformerBlock",
+    "QOnlyLinear",
     "parallelize_gemma4",
     "gemma4_configs",
     "model_registry",
@@ -161,6 +165,63 @@ def _make_moe_config(
     )
 
 
+def _kv_sharing_roles(
+    is_sliding_by_layer: list[bool], num_kv_shared_layers: int
+) -> list[str | None]:
+    """KV-sharing role of each layer, as in HF ``Gemma4TextAttention``.
+
+    The last ``num_kv_shared_layers`` layers are ``"reuse"``. For each
+    attention type, the last layer before them is ``"store"``.
+    """
+    n_layers = len(is_sliding_by_layer)
+    roles: list[str | None] = [None] * n_layers
+    if num_kv_shared_layers == 0:
+        return roles
+    first_shared = n_layers - num_kv_shared_layers
+    if first_shared <= 0:
+        raise ValueError(
+            f"num_kv_shared_layers ({num_kv_shared_layers}) must be smaller "
+            f"than n_layers ({n_layers})."
+        )
+    for layer_id in range(first_shared, n_layers):
+        roles[layer_id] = "reuse"
+    for is_sliding in set(is_sliding_by_layer[first_shared:]):
+        producers = [
+            layer_id
+            for layer_id in range(first_shared)
+            if is_sliding_by_layer[layer_id] == is_sliding
+        ]
+        if not producers:
+            raise ValueError(
+                f'No {"sliding" if is_sliding else "global"} layer before '
+                f"layer {first_shared} to share keys and values from."
+            )
+        roles[producers[-1]] = "store"
+    return roles
+
+
+def _per_layer_input_configs(
+    *, vocab_size: int, dim: int, n_layers: int, per_layer_input_dim: int
+) -> dict:
+    """Model-level per-layer-input configs of ``Gemma4SharedKVModel.Config``."""
+    packed_dim = n_layers * per_layer_input_dim
+    return dict(
+        per_layer_input_dim=per_layer_input_dim,
+        tok_embeddings_per_layer=Gemma4Embedding.Config(
+            num_embeddings=vocab_size,
+            embedding_dim=packed_dim,
+            embed_scale=per_layer_input_dim**0.5,
+            param_init=_EMBEDDING_INIT,
+        ),
+        per_layer_model_projection=Linear.Config(
+            in_features=dim,
+            out_features=packed_dim,
+            param_init={"weight": partial(nn.init.trunc_normal_, std=0.02)},
+        ),
+        per_layer_projection_norm=_gemma4_norm(per_layer_input_dim),
+    )
+
+
 def _build_gemma4_layers(
     n_layers: int,
     dim: int,
@@ -187,12 +248,27 @@ def _build_gemma4_layers(
     attn_backend: str = "sdpa",
     comm_backend: str = "standard",
     non_blocking_capacity_factor: float | None = None,
+    num_kv_shared_layers: int = 0,
+    use_double_wide_mlp: bool = False,
+    per_layer_input_dim: int = 0,
 ) -> list[Gemma4TransformerBlock.Config]:
+    kv_sharing_roles = _kv_sharing_roles(
+        [
+            (layer_id + 1) % global_attn_every_n_layers != 0
+            for layer_id in range(n_layers)
+        ],
+        num_kv_shared_layers,
+    )
     layers = []
     for layer_id in range(n_layers):
         p = _make_param_init(layer_id)
         is_global = (layer_id + 1) % global_attn_every_n_layers == 0
         is_sliding = not is_global
+        kv_sharing = kv_sharing_roles[layer_id]
+        # HF: KV-shared layers use twice the feed-forward width (E2B).
+        layer_hidden_dim = hidden_dim * (
+            2 if use_double_wide_mlp and kv_sharing == "reuse" else 1
+        )
 
         layer_head_dim = global_head_dim if is_global else head_dim
         layer_n_kv_heads = n_global_kv_heads if is_global else n_kv_heads
@@ -206,29 +282,42 @@ def _build_gemma4_layers(
         # Global K=V layers project only Q and K (R = heads_per_kv + 1); all
         # other layers project Q, K and V (R = heads_per_kv + 2). The fused
         # weight is initialized slice-wise, so it matches separate wq/wk/wv.
-        if layer_use_k_eq_v:
-            qkv_linear_cls = FusedQKVLinearKeqV
-            qkv_out_features = (n_heads + layer_n_kv_heads) * layer_head_dim
-            qkv_param_init = fused_qk_param_init
-        else:
-            qkv_linear_cls = FusedQKVLinear
-            qkv_out_features = (n_heads + 2 * layer_n_kv_heads) * layer_head_dim
-            qkv_param_init = _fused_qkv_param_init
-        qkv_linear_cfg = qkv_linear_cls.Config(
-            n_heads=n_heads,
-            n_kv_heads=layer_n_kv_heads,
-            head_dim=layer_head_dim,
-            wqkv=Linear.Config(
-                in_features=dim,
-                out_features=qkv_out_features,
-                param_init=qkv_param_init(
-                    p["linear_in"],
-                    n_heads=n_heads,
-                    n_kv_heads=layer_n_kv_heads,
-                    head_dim=layer_head_dim,
+        # KV-shared layers project only Q.
+        if kv_sharing == "reuse":
+            qkv_linear_cfg = QOnlyLinear.Config(
+                head_dim=layer_head_dim,
+                wq=Linear.Config(
+                    in_features=dim,
+                    out_features=n_heads * layer_head_dim,
+                    param_init=p["linear_in"],
                 ),
-            ),
-        )
+            )
+        else:
+            if layer_use_k_eq_v:
+                qkv_linear_cls = FusedQKVLinearKeqV
+                qkv_out_features = (n_heads + layer_n_kv_heads) * layer_head_dim
+                qkv_param_init = fused_qk_param_init
+            else:
+                qkv_linear_cls = FusedQKVLinear
+                qkv_out_features = (
+                    n_heads + 2 * layer_n_kv_heads
+                ) * layer_head_dim
+                qkv_param_init = _fused_qkv_param_init
+            qkv_linear_cfg = qkv_linear_cls.Config(
+                n_heads=n_heads,
+                n_kv_heads=layer_n_kv_heads,
+                head_dim=layer_head_dim,
+                wqkv=Linear.Config(
+                    in_features=dim,
+                    out_features=qkv_out_features,
+                    param_init=qkv_param_init(
+                        p["linear_in"],
+                        n_heads=n_heads,
+                        n_kv_heads=layer_n_kv_heads,
+                        head_dim=layer_head_dim,
+                    ),
+                ),
+            )
 
         norm_cfg = _gemma4_norm(dim, eps=norm_eps)
         layers.append(
@@ -247,11 +336,14 @@ def _build_gemma4_layers(
                         sliding_window_size if is_sliding else None
                     ),
                     qk_norm=_gemma4_norm(layer_head_dim, eps=norm_eps),
-                    v_norm=RMSNorm.Config(
+                    v_norm=None
+                    if kv_sharing == "reuse"
+                    else RMSNorm.Config(
                         normalized_shape=layer_head_dim,
                         eps=norm_eps,
                         elementwise_affine=False,
                     ),
+                    kv_sharing=kv_sharing,
                     wo=Linear.Config(
                         in_features=n_heads * layer_head_dim,
                         out_features=dim,
@@ -269,17 +361,17 @@ def _build_gemma4_layers(
                 feed_forward=Gemma4FeedForward.Config(
                     w1=Linear.Config(
                         in_features=dim,
-                        out_features=hidden_dim,
+                        out_features=layer_hidden_dim,
                         param_init=p["linear_in"],
                     ),
                     w2=Linear.Config(
-                        in_features=hidden_dim,
+                        in_features=layer_hidden_dim,
                         out_features=dim,
                         param_init=p["linear_out"],
                     ),
                     w3=Linear.Config(
                         in_features=dim,
-                        out_features=hidden_dim,
+                        out_features=layer_hidden_dim,
                         param_init=p["linear_out"],
                     ),
                 ),
@@ -299,9 +391,81 @@ def _build_gemma4_layers(
                 else None,
                 post_feedforward_layernorm_1=norm_cfg if moe_enabled else None,
                 post_feedforward_layernorm_2=norm_cfg if moe_enabled else None,
+                per_layer_input_gate=Linear.Config(
+                    in_features=dim,
+                    out_features=per_layer_input_dim,
+                    param_init=p["linear_in"],
+                )
+                if per_layer_input_dim > 0
+                else None,
+                per_layer_projection=Linear.Config(
+                    in_features=per_layer_input_dim,
+                    out_features=dim,
+                    param_init=p["linear_out"],
+                )
+                if per_layer_input_dim > 0
+                else None,
+                post_per_layer_input_norm=norm_cfg
+                if per_layer_input_dim > 0
+                else None,
             )
         )
     return layers
+
+
+def _testmodel_e2b(attn_backend: str = "sdpa") -> Gemma4SharedKVModel.Config:
+    """Tiny model with every E2B / E4B feature.
+
+    Four layers alternating sliding / global. The last two reuse the keys and
+    values of the first two and have a double-wide MLP; all four have a
+    per-layer input. GQA with a V projection on the global layers (no K=V),
+    as in E2B / E4B.
+    """
+    dim = 128
+    n_layers = 4
+    vocab_size = 2048
+    sliding_window_size = 64
+    per_layer_input_dim = 16
+    config = Gemma4SharedKVModel.Config(
+        vocab_size=vocab_size,
+        dim=dim,
+        sliding_window_size=sliding_window_size,
+        norm=_gemma4_norm(dim),
+        tok_embeddings=Gemma4Embedding.Config(
+            num_embeddings=vocab_size,
+            embedding_dim=dim,
+        ),
+        lm_head=_gemma4_lm_head(dim, vocab_size),
+        # pytype: disable=wrong-keyword-args
+        layers=_build_gemma4_layers(
+            n_layers=n_layers,
+            dim=dim,
+            hidden_dim=256,
+            n_heads=8,
+            n_kv_heads=4,
+            n_global_kv_heads=4,
+            head_dim=16,
+            global_head_dim=32,
+            norm_eps=1e-6,
+            max_seq_len=128,
+            sliding_window_size=sliding_window_size,
+            global_attn_every_n_layers=2,
+            use_k_eq_v_on_global=False,
+            attn_backend=attn_backend,
+            num_kv_shared_layers=2,
+            use_double_wide_mlp=True,
+            per_layer_input_dim=per_layer_input_dim,
+        ),
+        # pytype: enable=wrong-keyword-args
+        **_per_layer_input_configs(
+            vocab_size=vocab_size,
+            dim=dim,
+            n_layers=n_layers,
+            per_layer_input_dim=per_layer_input_dim,
+        ),
+    )
+    set_gemma4_sharding_config(config, enable_sp=True, enable_ep=False)
+    return config
 
 
 def _testmodel(attn_backend: str = "sdpa") -> Gemma4Model.Config:
@@ -507,6 +671,77 @@ _gemma4_factories = {
             moe_inter_dim=704,
         ),
     ),
+    # E2B / E4B: no K=V on global layers (they keep a V projection and the
+    # sliding layers' KV head count), per-layer inputs, and KV sharing on the
+    # last 20 / 18 layers. E2B has a global layer every 5 layers and a
+    # double-wide MLP on its KV-shared layers.
+    "E2B": partial(
+        Gemma4SharedKVModel.Config,
+        vocab_size=262144,
+        dim=1536,
+        sliding_window_size=512,
+        tok_embeddings=Gemma4Embedding.Config(
+            num_embeddings=262144,
+            embedding_dim=1536,
+        ),
+        norm=_gemma4_norm(1536, eps=1e-6),
+        lm_head=_gemma4_lm_head(1536, 262144),
+        layers=partial(
+            _build_gemma4_layers,
+            n_layers=35,
+            dim=1536,
+            hidden_dim=6144,
+            n_heads=8,
+            n_kv_heads=1,
+            n_global_kv_heads=1,
+            head_dim=256,
+            global_head_dim=512,
+            norm_eps=1e-6,
+            max_seq_len=131072,
+            sliding_window_size=512,
+            global_attn_every_n_layers=5,
+            use_k_eq_v_on_global=False,
+            num_kv_shared_layers=20,
+            use_double_wide_mlp=True,
+            per_layer_input_dim=256,
+        ),
+        **_per_layer_input_configs(
+            vocab_size=262144, dim=1536, n_layers=35, per_layer_input_dim=256
+        ),
+    ),
+    "E4B": partial(
+        Gemma4SharedKVModel.Config,
+        vocab_size=262144,
+        dim=2560,
+        sliding_window_size=512,
+        tok_embeddings=Gemma4Embedding.Config(
+            num_embeddings=262144,
+            embedding_dim=2560,
+        ),
+        norm=_gemma4_norm(2560, eps=1e-6),
+        lm_head=_gemma4_lm_head(2560, 262144),
+        layers=partial(
+            _build_gemma4_layers,
+            n_layers=42,
+            dim=2560,
+            hidden_dim=10240,
+            n_heads=8,
+            n_kv_heads=2,
+            n_global_kv_heads=2,
+            head_dim=256,
+            global_head_dim=512,
+            norm_eps=1e-6,
+            max_seq_len=131072,
+            sliding_window_size=512,
+            global_attn_every_n_layers=6,
+            use_k_eq_v_on_global=False,
+            num_kv_shared_layers=18,
+            per_layer_input_dim=256,
+        ),
+        **_per_layer_input_configs(
+            vocab_size=262144, dim=2560, n_layers=42, per_layer_input_dim=256
+        ),
+    ),
 }
 
 
@@ -534,6 +769,8 @@ def _build_flavor_config(
 ) -> Gemma4Model.Config:
     if flavor == "testmodel":
         config = _testmodel(attn_backend=attn_backend)
+    elif flavor == "testmodel_e2b":
+        config = _testmodel_e2b(attn_backend=attn_backend)
     elif flavor == "testmodel_moe":
         config = _testmodel_moe(
             attn_backend=attn_backend, moe_comm_backend=moe_comm_backend
@@ -564,10 +801,13 @@ def _build_flavor_config(
 gemma4_configs = {
     "testmodel": _build_flavor_config("testmodel", "sdpa"),
     "testmodel_moe": _build_flavor_config("testmodel_moe", "sdpa"),
+    "testmodel_e2b": _build_flavor_config("testmodel_e2b", "sdpa"),
     "debugmodel": _build_flavor_config("debugmodel", "sdpa"),
     "debugmodel_moe": _build_flavor_config("debugmodel_moe", "sdpa"),
     "31B": _build_flavor_config("31B", "sdpa"),
     "26B-A4B": _build_flavor_config("26B-A4B", "sdpa"),
+    "E2B": _build_flavor_config("E2B", "sdpa"),
+    "E4B": _build_flavor_config("E4B", "sdpa"),
 }
 
 

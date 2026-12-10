@@ -134,7 +134,8 @@ def configure_gemma4_simple_fsdp_shard_dims(
     holder._fsdp_shard_dim = holder.plan_shard_dims(fsdp_degree)
 
   hidden_axis_modules: list[str] = []
-  for module_fqn in ("tok_embeddings", "lm_head"):
+  # tok_embeddings_per_layer (E2B / E4B) has the same 262144-row vocabulary.
+  for module_fqn in ("tok_embeddings", "tok_embeddings_per_layer", "lm_head"):
     module = getattr(model, module_fqn, None)
     if module is None:
       continue

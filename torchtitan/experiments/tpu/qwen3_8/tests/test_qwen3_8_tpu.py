@@ -591,10 +591,20 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     cfg_p12 = config_registry.qwen38_2_4t_a95b_bf16_champ_p12_bal()
     # Instantiating recipes must never mutate global os.environ.
     self.assertEqual(dict(os.environ), env_before)
+    # #299 typed config fields replace TT_DUAL_SC_* and TT_PACKED_ROUTING_AG.
+    self.assertTrue(cfg_512.compile.dual_sc_collectives.enabled)
     self.assertEqual(
-        cfg_512.env_vars["TT_DUAL_SC_FSDP_GROUP_SIZES"], "64,1024"
+        cfg_512.compile.dual_sc_collectives.fsdp_group_sizes, (64, 1024)
     )
-    self.assertEqual(cfg_p12.env_vars["TT_DUAL_SC_FSDP_GROUP_SIZES"], "8,128")
+    self.assertEqual(
+        cfg_p12.compile.dual_sc_collectives.fsdp_group_sizes, (8, 128)
+    )
+    self.assertEqual(
+        cfg_512.compile.dual_sc_collectives.pin_ops, ("ag", "ep_rs")
+    )
+    self.assertTrue(cfg_512.compile.dual_sc_collectives.offload_small_ep_rs)
+    self.assertNotIn("TT_DUAL_SC_COLLECTIVES", cfg_512.env_vars)
+    self.assertNotIn("TT_PACKED_ROUTING_AG", cfg_512.env_vars)
     # #313 typed config fields replace TT_EXPERT_AG_UNDER_GDN(_BWD).
     self.assertTrue(cfg_512.compile.scan_expert_all_gathers_under_attn)
     self.assertTrue(cfg_512.compile.scan_expert_all_gathers_under_attn_bwd)

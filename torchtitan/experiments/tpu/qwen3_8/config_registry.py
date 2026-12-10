@@ -321,7 +321,7 @@ def qwen38_2_4t_a95b_scan_tpu7x():
   return graph_config
 
 
-def _bf16_champ_env(fsdp_group_sizes: str) -> tpu_flags.FlagMap:
+def _bf16_champ_env() -> tpu_flags.FlagMap:
   """Runtime env defaults for the Pure BF16 TPU7x champion stack.
 
   Stored as pure data on ``cfg.env_vars`` and applied at trainer launch via
@@ -331,13 +331,6 @@ def _bf16_champ_env(fsdp_group_sizes: str) -> tpu_flags.FlagMap:
       "TT_SCAN_MOE_PIPELINE": "3",
       "TT_SCAN_MOE_PIPELINE_BARRIERS": "2",
       "TT_SCAN_NATIVE_AG_DIM": "1",
-      "TT_DUAL_SC_COLLECTIVES": "1",
-      "TT_DUAL_SC_PIN_OPS": "ag,ep_rs",
-      "TT_DUAL_SC_ONLY_BF16": "0",
-      "TT_DUAL_SC_FSDP_GROUP_SIZES": fsdp_group_sizes,
-      "TT_DUAL_SC_MIN_BYTES": str(1024 * 1024),  # 1 MiB
-      "TT_PACKED_ROUTING_AG": "1",
-      "TT_DUAL_SC_OFFLOAD_SMALL_EP_RS": "1",
       "TT_FUSED_GDN": "1",
       "TT_FUSED_GDN_PALLAS_CONV_BWD": "1",
   })
@@ -346,7 +339,7 @@ def _bf16_champ_env(fsdp_group_sizes: str) -> tpu_flags.FlagMap:
 def _qwen38_bf16_champ(
     *,
     num_layers: int,
-    fsdp_group_sizes: str,
+    fsdp_group_sizes: tuple[int, ...],
     balanced: bool = False,
 ):
   """Locked Pure BF16 TPU7x champion recipe for Qwen3.8-2.4T-A95B (16K/32K tok/chip).
@@ -369,7 +362,8 @@ def _qwen38_bf16_champ(
     - Scan-body expert weight AG anchoring under GDN/Splash fwd + bwd
       (`scan_expert_all_gathers_under_attn=True`, `_bwd=True`).
     - Ring-of-Experts (3D RoE) with BF16 chunk dW accumulation,
-      `scale_before_down_proj=True`, and packed routing AG (`TT_PACKED_ROUTING_AG=1`).
+      `scale_before_down_proj=True`, and packed routing AG
+      (`pack_routing_all_gather=True`).
     - Pallas `gmm_v2` + `tgmm_v2` + fused `w13_ED2F` + `act_silu` / `dact_swiglu`
       with kernel-native weight layout.
     - Fused Conv1D+GDN Pallas kernel (`TT_FUSED_GDN=1`, 2x64 v-head VMEM split) +
@@ -378,13 +372,16 @@ def _qwen38_bf16_champ(
       `attention.inner_attention`; keeps small <512 MiB stacks such as Splash LSE
       and final `layer_output` in HBM).
     - Small-tensor fwd+bwd collective bucketing capped at 16 MiB (`bkt16`) +
-      Full Dual-SparseCore pinning (`ONLY_BF16=0`, `>=1 MiB`, `FSDP=64,1024`,
-      `pin_ops=ag,ep_rs`, `use_single_sparse_core_for_all_gather_offload=true`) +
+      Full Dual-SparseCore pinning (`compile.dual_sc_collectives`, `only_bf16=False`,
+      `>=1 MiB`, `FSDP=(64, 1024)`, `pin_ops=("ag", "ep_rs")`,
+      `offload_small_ep_rs=True`,
+      `use_single_sparse_core_for_all_gather_offload=true`) +
       SparseCore AG/RS offload thresholds at 16 KiB and AR threshold at 256 B.
   """
   # pylint: disable=import-outside-toplevel
   from torchtitan.experiments.tpu.graph_trainer import qwen3_5 as gt_qwen3_5
   from torchtitan.experiments.tpu.graph_trainer.config import (
+      DualSparseCoreConfig,
       TpuGraphTrainerCompileConfig,
   )
   from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
@@ -451,6 +448,7 @@ def _qwen38_bf16_champ(
       TpuRoutedExperts.Config
   ):
     routed.scale_before_down_proj = True
+    routed.pack_routing_all_gather = True
 
   spec = base.model_spec
   cfg = TpuGraphTrainer.Config.from_tpu_trainer_config(
@@ -485,10 +483,19 @@ def _qwen38_bf16_champ(
       scan_bucket_all_gather_max_bucket_bytes=64 * 1024**2,
       scan_expert_all_gathers_under_attn=True,
       scan_expert_all_gathers_under_attn_bwd=True,
+      dual_sc_collectives=DualSparseCoreConfig(
+          enabled=True,
+          ep_group_size=ep,
+          fsdp_group_sizes=fsdp_group_sizes,
+          min_bytes=1024 * 1024,  # 1 MiB
+          only_bf16=False,
+          pin_ops=("ag", "ep_rs"),
+          offload_small_ep_rs=True,
+      ),
       optimizer_compile="in_graph",
       compile_grad_norm=False,
   )
-  cfg.env_vars = _bf16_champ_env(fsdp_group_sizes)
+  cfg.env_vars = _bf16_champ_env()
   cfg.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)
   if not cfg.tpu_config.eager_mode:
     cfg.tpu_config.eager_mode = "DEFER_AND_FUSE"
@@ -496,6 +503,7 @@ def _qwen38_bf16_champ(
   cfg.tpu_config.ep_token_chunks = 1
   cfg.tpu_config.ep_roe_3d_tokens = True
   cfg.tpu_config.ep_chunk_dw_fp32 = False
+  cfg.tpu_config.ep_pack_routing_all_gather = True
   cfg.optimizer.implementation = "fused"
 
   cfg.libtpu_init_flags = tpu_flags.merge_flags(
@@ -541,21 +549,21 @@ def _qwen38_bf16_champ(
 def qwen38_2_4t_a95b_bf16_champ():
   """Full 92L Qwen3.8-2.4T-A95B Pure BF16 champion for TPU7x 8x8x8 (512 chips, 16K tok/chip)."""
   return _qwen38_bf16_champ(
-      num_layers=92, fsdp_group_sizes="64,1024", balanced=False
+      num_layers=92, fsdp_group_sizes=(64, 1024), balanced=False
   )
 
 
 def qwen38_2_4t_a95b_bf16_champ_bal():
   """Full 92L Pure BF16 champion (512 chips, 16K tok/chip, 4K ctx, balanced): 12.73s steady-state."""
   return _qwen38_bf16_champ(
-      num_layers=92, fsdp_group_sizes="64,1024", balanced=True
+      num_layers=92, fsdp_group_sizes=(64, 1024), balanced=True
   )
 
 
 def qwen38_2_4t_a95b_bf16_champ_32k():
   """Full 92L Pure BF16 champion (512 chips, 32K tok/chip, 4K ctx, natural): 23.49s steady-state."""
   cfg = _qwen38_bf16_champ(
-      num_layers=92, fsdp_group_sizes="64,1024", balanced=False
+      num_layers=92, fsdp_group_sizes=(64, 1024), balanced=False
   )
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 16384
   return cfg
@@ -564,7 +572,7 @@ def qwen38_2_4t_a95b_bf16_champ_32k():
 def qwen38_2_4t_a95b_bf16_champ_32k_bal():
   """Full 92L Pure BF16 champion (512 chips, 32K tok/chip, 4K ctx, balanced): 22.61s (min 22.59s)."""
   cfg = _qwen38_bf16_champ(
-      num_layers=92, fsdp_group_sizes="64,1024", balanced=True
+      num_layers=92, fsdp_group_sizes=(64, 1024), balanced=True
   )
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 16384
   return cfg
@@ -580,12 +588,12 @@ def qwen38_2_4t_a95b_bf16_champ_32k_8k_bal():
 def qwen38_2_4t_a95b_bf16_champ_p12():
   """12L Qwen3.8-2.4T-A95B Pure BF16 champion proxy for TPU7x 4x4x4 (64 chips)."""
   return _qwen38_bf16_champ(
-      num_layers=12, fsdp_group_sizes="8,128", balanced=False
+      num_layers=12, fsdp_group_sizes=(8, 128), balanced=False
   )
 
 
 def qwen38_2_4t_a95b_bf16_champ_p12_bal():
   """12L Pure BF16 champion proxy (64 chips) with forced balanced routing."""
   return _qwen38_bf16_champ(
-      num_layers=12, fsdp_group_sizes="8,128", balanced=True
+      num_layers=12, fsdp_group_sizes=(8, 128), balanced=True
   )

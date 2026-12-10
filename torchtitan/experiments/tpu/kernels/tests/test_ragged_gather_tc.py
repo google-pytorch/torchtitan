@@ -281,13 +281,13 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
     # so its window starts at sorted slot 0; rows past count hold the next
     # shard's slots, which every consumer masks.
     self.assertEqual(int(start_count_2[0].item()), 0)
-    self.assertEqual(tuple(token_ids_sorted_M.shape), (cap,))
+    self.assertEqual(tuple(token_ids_sorted_cap.shape), (cap,))
     slot_order_M = np.argsort(ids_flat_M.cpu().numpy(), kind="stable")
     np.testing.assert_array_equal(
         window_slot_order_cap.cpu().numpy()[:count], slot_order_M[:count]
     )
     np.testing.assert_array_equal(
-        token_ids_sorted_M.cpu().numpy()[:count], slot_order_M[:count] // top_k
+        token_ids_sorted_cap.cpu().numpy()[:count], slot_order_M[:count] // top_k
     )
     # Verify >= 6 active reduce blocks so the 4-buffer ring wraps around.
     num_active_blocks = int((blocks[1::4] > 0).sum().item())

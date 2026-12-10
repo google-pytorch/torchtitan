@@ -1164,7 +1164,11 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     for moe in moes:
       self.assertEqual(moe.num_experts, num_experts)
       self.assertEqual(moe.router.gate.out_features, num_experts)
-      self.assertIsNone(moe.router.num_expert_groups)
+      # DeepSeek-V3's best 4 of 8 expert groups.
+      self.assertEqual(
+          (moe.router.num_expert_groups, moe.router.num_limited_groups),
+          (8, 4),
+      )
       self.assertIsNone(moe.router.aux_loss)
       self.assertIsNone(moe.load_balance_coeff)
     experts = [

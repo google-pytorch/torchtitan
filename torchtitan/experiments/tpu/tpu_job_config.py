@@ -51,16 +51,29 @@ class TPUConfig:
   ] | None = None
   ep_scale_before_down_proj: bool | None = None
   ep_capacity_factor: float | None = None
+  # `ep_overflow_mode`: "drop" (the dispatcher default) drops routes past the
+  # capacity; "chunked" runs them in extra capacity-sized windows inside a
+  # while loop that runs zero iterations without overflow, so nothing is
+  # dropped (ring_of_experts only). None keeps the dispatcher's mode.
+  ep_overflow_mode: Literal["drop", "chunked"] | None = None
   ep_token_chunks: int | None = None
   ep_max_inflight_chunks: int | None = None
   # False sums each layer's cross-chunk expert dWeights in BF16 instead of FP32.
   ep_chunk_dw_fp32: bool | None = None
+  # True all-gathers Ring-of-Experts top-k expert ids and routing scores once
+  # per layer across EP instead of once per token chunk.
+  ep_pack_routing_all_gather: bool | None = None
   # False switches paired W1+W3 Pallas grouped matmuls to unpaired under EP.
   ep_paired_grouped_mm: bool | None = None
   # True runs the Ring-of-Experts token all-gather and combine reduce-scatter
   # on the TensorCore kernels' 3D `[T, D // 128, 128]` token view, so XLA
-  # relayouts only rank-local tokens instead of the all-gathered buffer.
-  # None keeps the dispatcher's setting (default: the 2D view).
+  # relayouts only rank-local tokens instead of the all-gathered buffer;
+  # False forces the 2D `[T, D]` view. None keeps the dispatcher's setting,
+  # by default automatic: a tile-padding rule that picks 3D iff
+  # `(D // 128) % packed_row_tile == 0` (16 for BF16, 8 for FP32) to avoid
+  # padded ICI bytes. It is not a general performance rule: models where 3D
+  # pads (e.g. BF16 D = 7168) may still prefer forcing True if the relayout
+  # savings outweigh the padding.
   ep_roe_3d_tokens: bool | None = None
   # Override the Ring-of-Experts gather-reduce token block size.
   ep_roe_reduce_block_size: int | None = None
@@ -245,6 +258,12 @@ class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config):
       default_factory=tpu_flags.FlagMap
   )
   extra_libtpu_init_flags: tpu_flags.FlagMap = dataclasses.field(
+      default_factory=tpu_flags.FlagMap
+  )
+  # Runtime environment defaults applied at trainer launch (via
+  # ``tpu_flags.apply_init_flags`` using ``setdefault``), not inside config
+  # factories, so instantiating recipes in tests never mutates ``os.environ``.
+  env_vars: tpu_flags.FlagMap = dataclasses.field(
       default_factory=tpu_flags.FlagMap
   )
   conformer: ConformerConfig = dataclasses.field(

@@ -9,9 +9,11 @@ import dataclasses
 import torchtitan.models.common as common_models
 import torchtitan.models.deepseek_v3 as deepseek_v3_models
 from torchtitan.experiments.tpu.deepseek_v3.infra.parallelize import parallelize_deepseekv3
+from torchtitan.experiments.tpu.deepseek_v3.model import TpuDeepSeekV3Config
 from torchtitan.protocols.model_spec import ModelSpec
 
 __all__ = [
+    "TpuDeepSeekV3Config",
     "parallelize_deepseekv3",
     "deepseekv3_configs",
     "model_registry",
@@ -186,7 +188,11 @@ def model_registry(
       attn_backend=attn_backend,
       converters=converters,
   )
-  return dataclasses.replace(spec, parallelize_fn=parallelize_deepseekv3)
+  return dataclasses.replace(
+      spec,
+      model=TpuDeepSeekV3Config.from_dsv3(spec.model),
+      parallelize_fn=parallelize_deepseekv3,
+  )
 
 
 deepseekv3_configs = {

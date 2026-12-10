@@ -44,8 +44,11 @@ which is always before FSDP shards anything.
 """
 
 import contextlib
+import dataclasses
 import functools
-from collections.abc import Iterator
+import inspect
+import os
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import torch
@@ -55,6 +58,13 @@ from torch.distributed.tensor import DTensor, Shard
 from torch.func import functional_call
 
 from torchtitan.config import derive
+from torchtitan.experiments.tpu.components.token_dispatcher import (
+    begin_routed_experts_capture,
+    end_routed_experts_capture,
+)
+from torchtitan.experiments.tpu.components.unflatten_shim import (
+    get_unflatten_seq_len,
+)
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     gather_like,
     gather_slice,
@@ -70,14 +80,587 @@ from torchtitan.experiments.tpu.components.layer_loop import (
     runs_layer_loop,
     TpuLayerLoop,
 )
+from torchtitan.experiments.tpu.components.remat_regions import (
+    annotate_region,
+    LAYER_OUTPUT,
+)
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.moe import MoE
 from torchtitan.protocols.module import Module
 from torchtitan.tools.logging import logger
 
 
+def _can_emit_tpu_barrier(t: torch.Tensor) -> bool:
+    tpu_mod = getattr(torch, "tpu", None)
+    if tpu_mod is None or not hasattr(
+        getattr(tpu_mod, "ops", None), "optimization_barrier"
+    ):
+        return False
+    return (
+        isinstance(t, torch._subclasses.fake_tensor.FakeTensor)
+        or t.device.type == "tpu"
+    )
+
+
+class _PipelineBarrierFwd(torch.autograd.Function):
+    """Forward-only XLA optimization barrier tying phase tensors."""
+
+    @staticmethod
+    def forward(ctx, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        del ctx
+        if len(tensors) >= 2 and _can_emit_tpu_barrier(tensors[0]):
+            return tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
+        return tensors
+
+    @staticmethod
+    def backward(
+        ctx, *grads: torch.Tensor | None
+    ) -> tuple[torch.Tensor | None, ...]:
+        del ctx
+        return grads
+
+
+class _PipelineBarrierBidirectional(torch.autograd.Function):
+    """Forward + backward XLA optimization barrier tying mirrored pipeline phases."""
+
+    @staticmethod
+    def forward(ctx, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        del ctx
+        if len(tensors) >= 2 and _can_emit_tpu_barrier(tensors[0]):
+            return tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
+        return tensors
+
+    @staticmethod
+    def backward(
+        ctx, *grads: torch.Tensor | None
+    ) -> tuple[torch.Tensor | None, ...]:
+        del ctx
+        active_idx = [
+            i for i, g in enumerate(grads) if isinstance(g, torch.Tensor)
+        ]
+        if len(active_idx) >= 2 and _can_emit_tpu_barrier(grads[active_idx[0]]):
+            tied = list(
+                torch.tpu.ops.optimization_barrier(
+                    [grads[i] for i in active_idx]
+                )
+            )
+            out = list(grads)
+            for idx, val in zip(active_idx, tied):
+                out[idx] = val
+            return tuple(out)
+        return grads
+
+
+def _pipeline_barrier_tie(
+    mode: int, *tensors: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    if mode <= 0 or len(tensors) < 2:
+        return tensors
+    if mode == 1:
+        return _PipelineBarrierFwd.apply(*tensors)
+    return _PipelineBarrierBidirectional.apply(*tensors)
+
+
+@dataclasses.dataclass(frozen=True)
+class _MoePipelinePlan:
+    mode: int
+    barriers: int
+    pure_sc_tc: bool
+    subchunks: int
+    seq_len: int | None
+    routed_specs: tuple[tuple[str, nn.Module], ...]
+
+
+def _unwrap_forward_fn(module: nn.Module) -> Callable[..., Any] | None:
+    """Return the underlying ``forward`` function, skipping SimpleFSDP ``(*args, **kwargs)`` wrappers."""
+    for cls in type(module).__mro__:
+        fwd = cls.__dict__.get("forward")
+        if fwd is None:
+            continue
+        try:
+            params = list(inspect.signature(fwd).parameters.values())
+        except (TypeError, ValueError):
+            continue
+        # Skip `self` and wrapper forwards that only accept `*args, **kwargs`.
+        named = [
+            p
+            for p in params[1:]
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        ]
+        if named:
+            return fwd
+    return None
+
+
+def _has_non_none_padding_mask(template: nn.Module, args: tuple[Any, ...]) -> bool:
+    """Whether positional ``args`` passes a non-None ``padding_mask`` (or bool mask) to ``template``."""
+    if any(isinstance(a, torch.Tensor) and a.dtype == torch.bool for a in args):
+        return True
+    fwd = _unwrap_forward_fn(template)
+    if fwd is None:
+        return False
+    try:
+        params = list(inspect.signature(fwd).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    named = [
+        p
+        for p in params[1:]
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    # named[0] is the hidden-state tensor `h`; `args` starts at named[1].
+    for arg_idx, param in enumerate(named[1:]):
+        if param.name == "padding_mask":
+            return arg_idx < len(args) and args[arg_idx] is not None
+    return False
+
+
+def _find_pipeline_routed_experts(
+    template: nn.Module, h: torch.Tensor, *, pure_sc_tc: bool
+) -> tuple[str, nn.Module] | None:
+    """Locate the unique pipeline-capable ``TpuRoutedExperts`` inside a stock ``MoE``."""
+    from torchtitan.models.common.moe import (
+        MicrobatchWiseLoadBalanceLoss,
+        MoE,
+        MoELoadBalanceAuxLoss,
+    )
+
+    # Returning zeros from `routed.forward` in Phase 1 and adding `routed_out`
+    # after Phase 4 is exact only when the enclosing block adds `self.moe(...)`
+    # linearly to the residual stream. Gate off blocks that apply post-MoE
+    # transforms (e.g. DeepSeek-V4's `hc_post` or post-FFN norms).
+    if any(
+        getattr(template, attr, None) is not None
+        for attr in (
+            "hc_post",
+            "post_ffn_norm",
+            "post_feedforward_layernorm",
+            "post_moe_norm",
+        )
+    ):
+        return None
+
+    matches: list[tuple[str, nn.Module]] = []
+    for path, mod in template.named_modules():
+        if hasattr(mod, "ep_dispatch_stage") and hasattr(
+            mod, "token_dispatcher"
+        ):
+            matches.append((path, mod))
+    if len(matches) != 1:
+        return None
+    routed_path, routed = matches[0]
+    # Gate off subclasses that override `MoE.forward` (e.g. post-routed norms/projections).
+    parent_path = routed_path.rsplit(".", 1)[0] if "." in routed_path else ""
+    parent = template.get_submodule(parent_path) if parent_path else template
+    if not isinstance(parent, MoE) or _unwrap_forward_fn(parent) is not MoE.forward:
+        return None
+    # Batch-wise load-balance aux loss does not commute across microbatches.
+    aux_loss = getattr(getattr(parent, "router", None), "aux_loss", None)
+    if isinstance(aux_loss, MicrobatchWiseLoadBalanceLoss) or (
+        isinstance(aux_loss, MoELoadBalanceAuxLoss)
+        and getattr(aux_loss, "type", None) == "batch_wise"
+    ):
+        return None
+    prefix = f"{routed_path}." if routed_path else ""
+    dispatcher = getattr(routed, "token_dispatcher", None)
+    if dispatcher is None or getattr(dispatcher, "ep_mesh", None) is None:
+        return None
+    # Staged combine helpers do not attach chunked-overflow tail weights.
+    if (
+        getattr(dispatcher, "ep_overflow_mode", None) == "chunked"
+        and getattr(dispatcher, "ep_capacity_factor", None) is not None
+    ):
+        return None
+    if pure_sc_tc:
+        resolve = getattr(dispatcher, "resolve_ep_transport", None)
+        if (
+            not hasattr(routed, "ep_dispatch_ag_stage")
+            or resolve is None
+            or resolve(h) != "ring_of_experts"
+        ):
+            return None
+    return prefix, routed
+
+
+def _prepare_moe_pipeline(
+    templates: list[nn.Module],
+    h: torch.Tensor,
+    args: tuple[Any, ...],
+) -> _MoePipelinePlan | None:
+    """Build a model-agnostic 2-microbatch MoE pipeline plan if enabled and eligible."""
+    pipeline_mode = int(os.environ.get("TT_SCAN_MOE_PIPELINE", "0"))
+    if pipeline_mode < 1:
+        return None
+    pipeline_barriers = int(
+        os.environ.get("TT_SCAN_MOE_PIPELINE_BARRIERS", "0")
+    )
+    pure_sc_tc = pipeline_mode == 3
+    subchunks = 2 if pipeline_mode == 2 else 1
+
+    if h.ndim not in (2, 3) or h.shape[0] == 0:
+        return None
+    if h.ndim == 2:
+        seq_len = get_unflatten_seq_len()
+        if seq_len is None or seq_len <= 0 or h.shape[0] % (2 * seq_len) != 0:
+            return None
+        if subchunks == 2 and (h.shape[0] < 4 or (h.shape[0] // 2) % 2 != 0):
+            return None
+    else:
+        divisor = 4 if subchunks == 2 else 2
+        if h.shape[0] % divisor != 0:
+            return None
+        seq_len = None
+
+    # Non-tensor args (e.g. BlockMask, VarlenMetadata, Mapping of attention
+    # masks) cannot be split by `_split_pipeline_arg`.
+    if any(a is not None and not isinstance(a, torch.Tensor) for a in args):
+        return None
+
+    if any(_has_non_none_padding_mask(t, args) for t in templates):
+        return None
+
+    routed_specs: list[tuple[str, nn.Module]] = []
+    for t in templates:
+        spec = _find_pipeline_routed_experts(t, h, pure_sc_tc=pure_sc_tc)
+        if spec is None:
+            return None
+        routed_specs.append(spec)
+
+    logger.info(
+        "LayerStack: model-agnostic 2-Microbatch MoE Pipelining active "
+        "(mode=%d, barriers=%d, shape=%s, seq_len=%s, period=%d, subchunks=%d)",
+        pipeline_mode,
+        pipeline_barriers,
+        tuple(h.shape),
+        seq_len,
+        len(templates),
+        subchunks,
+    )
+    return _MoePipelinePlan(
+        mode=pipeline_mode,
+        barriers=pipeline_barriers,
+        pure_sc_tc=pure_sc_tc,
+        subchunks=subchunks,
+        seq_len=seq_len,
+        routed_specs=tuple(routed_specs),
+    )
+
+
+def _split_for_microbatches(
+    tensor: torch.Tensor, seq_len: int | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if seq_len is not None:
+        u = tensor.unflatten(0, (-1, 2, seq_len))
+        return u[:, 0].flatten(0, 1), u[:, 1].flatten(0, 1)
+    a, b = tensor.chunk(2, dim=0)
+    return a, b
+
+
+def _merge_microbatches(
+    h_a: torch.Tensor, h_b: torch.Tensor, seq_len: int | None
+) -> torch.Tensor:
+    if seq_len is not None:
+        return torch.stack(
+            [
+                h_a.unflatten(0, (-1, seq_len)),
+                h_b.unflatten(0, (-1, seq_len)),
+            ],
+            dim=1,
+        ).flatten(0, 2)
+    return torch.cat([h_a, h_b], dim=0)
+
+
+def _split_pipeline_arg(arg: Any, seq_len: int | None, leading_size: int):
+    if (
+        isinstance(arg, torch.Tensor)
+        and arg.ndim >= 1
+        and arg.shape[0] == leading_size
+    ):
+        return _split_for_microbatches(arg, seq_len)
+    return arg, arg
+
+
+def _inner_experts_params_for(
+    layer_params: dict[str, torch.Tensor], routed_prefix: str
+) -> dict[str, torch.Tensor]:
+    inner_prefix = f"{routed_prefix}inner_experts."
+    plen = len(inner_prefix)
+    return {
+        name[plen:]: val
+        for name, val in layer_params.items()
+        if name.startswith(inner_prefix)
+    }
+
+
+def _run_attn_route_intercept(
+    template: nn.Module,
+    layer_params: dict[str, torch.Tensor],
+    routed: nn.Module,
+    h_mb: torch.Tensor,
+    args_mb: list[Any],
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Run unmodified block forward, intercepting ``routed.forward`` to capture its inputs."""
+    slot, prev = begin_routed_experts_capture(routed)
+    try:
+        base_mb = functional_call(template, layer_params, (h_mb, *args_mb))
+    finally:
+        end_routed_experts_capture(prev)
+    if slot[1] is None:
+        raise RuntimeError(
+            f"2-microbatch MoE pipelining expected {type(template).__name__} "
+            "to call its TpuRoutedExperts submodule during forward."
+        )
+    normed_mb, scores_mb, ids_mb, counts_mb = slot[1]
+    return base_mb, normed_mb, scores_mb, ids_mb, counts_mb
+
+
+def _run_moe_pipelined_layers(
+    carry: torch.Tensor,
+    args: tuple[Any, ...],
+    templates: list[nn.Module],
+    params_for_pos: Callable[[int], dict[str, torch.Tensor]],
+    plan: _MoePipelinePlan,
+    *,
+    save_outputs: bool,
+) -> torch.Tensor:
+    """Model-agnostic 2-microbatch MoE pipelined execution over ``templates``."""
+    seq_len = plan.seq_len
+    leading_size = carry.shape[0]
+    h_a, h_b = _split_for_microbatches(carry, seq_len)
+    args_a, args_b = [], []
+    for a in args:
+        aa, ab = _split_pipeline_arg(a, seq_len, leading_size)
+        args_a.append(aa)
+        args_b.append(ab)
+
+    pending_b = None
+    for position, template in enumerate(templates):
+        layer_params = params_for_pos(position)
+        routed_prefix, routed = plan.routed_specs[position]
+        experts_params = _inner_experts_params_for(layer_params, routed_prefix)
+
+        # Stage 1: prev mb1 Combine RS || mb0 Attn + Router + Shared
+        if pending_b is not None:
+            (
+                prev_routed,
+                prev_h_b0,
+                prev_routed_out_b,
+                prev_meta_b,
+                prev_normed_b,
+                prev_base_b,
+            ) = pending_b
+            if plan.pure_sc_tc:
+                comb_b = prev_routed.ep_combine_rs_stage(
+                    prev_routed_out_b, prev_normed_b
+                )
+            else:
+                comb_b = prev_routed.ep_combine_stage(
+                    prev_routed_out_b, prev_meta_b, prev_normed_b
+                )
+            h_b_tail = prev_base_b + comb_b.reshape_as(prev_base_b)
+            h_b = (
+                torch.cat([prev_h_b0, h_b_tail], dim=0)
+                if prev_h_b0 is not None
+                else h_b_tail
+            )
+            if save_outputs:
+                with annotate_region(LAYER_OUTPUT):
+                    h_b = h_b.clone()
+            pending_b = None
+
+        base_a, normed_a, scores_a, ids_a, counts_a = _run_attn_route_intercept(
+            template, layer_params, routed, h_a, args_a
+        )
+        if plan.barriers > 0:
+            h_b, normed_a = _pipeline_barrier_tie(plan.barriers, h_b, normed_a)
+
+        if plan.pure_sc_tc:
+            # Pure-SC || pure-TC 4-phase schedule:
+            # Stage 2: mb0 pure-SC Dispatch AG || mb1 Attn + Router + Shared
+            x_all_a, scores_all_a, ids_all_a = routed.ep_dispatch_ag_stage(
+                normed_a, scores_a, ids_a
+            )
+            base_b, normed_b, scores_b, ids_b, counts_b = (
+                _run_attn_route_intercept(
+                    template, layer_params, routed, h_b, args_b
+                )
+            )
+            if plan.barriers > 0:
+                x_all_a, scores_all_a, normed_b = _pipeline_barrier_tie(
+                    plan.barriers, x_all_a, scores_all_a, normed_b
+                )
+            # Stage 3: mb1 pure-SC Dispatch AG || mb0 pure-TC (routing+gather+GMM+reduce)
+            x_all_b, scores_all_b, ids_all_b = routed.ep_dispatch_ag_stage(
+                normed_b, scores_b, ids_b
+            )
+            partial_a = routed.ep_gather_experts_reduce_stage(
+                x_all_a,
+                scores_all_a,
+                ids_all_a,
+                normed_a,
+                experts_params=experts_params,
+            )
+            if plan.barriers > 0:
+                x_all_b, scores_all_b, partial_a = _pipeline_barrier_tie(
+                    plan.barriers, x_all_b, scores_all_b, partial_a
+                )
+            # Stage 4: mb0 pure-SC Combine RS || mb1 pure-TC (routing+gather+GMM+reduce)
+            comb_a = routed.ep_combine_rs_stage(partial_a, normed_a)
+            h_a = base_a + comb_a.reshape_as(base_a)
+            partial_b = routed.ep_gather_experts_reduce_stage(
+                x_all_b,
+                scores_all_b,
+                ids_all_b,
+                normed_b,
+                experts_params=experts_params,
+            )
+            if plan.barriers > 0:
+                h_a, partial_b = _pipeline_barrier_tie(
+                    plan.barriers, h_a, partial_b
+                )
+            if save_outputs and position < len(templates) - 1:
+                with annotate_region(LAYER_OUTPUT):
+                    h_a = h_a.clone()
+            pending_b = (routed, None, partial_b, None, normed_b, base_b)
+            continue
+
+        if plan.subchunks == 2:
+            from torchtitan.models.common.moe import _tokens_per_expert
+
+            num_experts = counts_a.numel()
+            ba0, ba1 = base_a.chunk(2, dim=0)
+            na0, na1 = normed_a.chunk(2, dim=0)
+            sa0, sa1 = scores_a.chunk(2, dim=0)
+            ia0, ia1 = ids_a.chunk(2, dim=0)
+            counts_a0 = _tokens_per_expert(ia0, num_experts)
+            counts_a1 = _tokens_per_expert(ia1, num_experts)
+            # Stage 2: dispatch(a0) || attn_route(h_b)
+            disp_a0 = routed.ep_dispatch_stage(na0, sa0, ia0, counts_a0)
+            base_b, normed_b, scores_b, ids_b, counts_b = (
+                _run_attn_route_intercept(
+                    template, layer_params, routed, h_b, args_b
+                )
+            )
+            bb0, bb1 = base_b.chunk(2, dim=0)
+            nb0, nb1 = normed_b.chunk(2, dim=0)
+            sb0, sb1 = scores_b.chunk(2, dim=0)
+            ib0, ib1 = ids_b.chunk(2, dim=0)
+            counts_b0 = _tokens_per_expert(ib0, num_experts)
+            counts_b1 = _tokens_per_expert(ib1, num_experts)
+            # Stage 3a: dispatch(a1) || gmm(a0)
+            disp_a1 = routed.ep_dispatch_stage(na1, sa1, ia1, counts_a1)
+            out_a0 = routed.ep_experts_stage(
+                *disp_a0, experts_params=experts_params
+            )
+            # Stage 3b: combine(a0) || dispatch(b0) || gmm(a1)
+            h_a0 = ba0 + routed.ep_combine_stage(
+                out_a0, disp_a0[2], na0
+            ).reshape_as(ba0)
+            disp_b0 = routed.ep_dispatch_stage(nb0, sb0, ib0, counts_b0)
+            out_a1 = routed.ep_experts_stage(
+                *disp_a1, experts_params=experts_params
+            )
+            # Stage 4a: combine(a1) || dispatch(b1) || gmm(b0)
+            h_a1 = ba1 + routed.ep_combine_stage(
+                out_a1, disp_a1[2], na1
+            ).reshape_as(ba1)
+            h_a = torch.cat([h_a0, h_a1], dim=0)
+            if save_outputs and position < len(templates) - 1:
+                with annotate_region(LAYER_OUTPUT):
+                    h_a = h_a.clone()
+            disp_b1 = routed.ep_dispatch_stage(nb1, sb1, ib1, counts_b1)
+            out_b0 = routed.ep_experts_stage(
+                *disp_b0, experts_params=experts_params
+            )
+            # Stage 4b: combine(b0) || gmm(b1); carry b1 to next layer
+            h_b0 = bb0 + routed.ep_combine_stage(
+                out_b0, disp_b0[2], nb0
+            ).reshape_as(bb0)
+            out_b1 = routed.ep_experts_stage(
+                *disp_b1, experts_params=experts_params
+            )
+            pending_b = (routed, h_b0, out_b1, disp_b1[2], nb1, bb1)
+            continue
+
+        # Stage 2: mb0 Dispatch AG || mb1 Attn + Router + Shared
+        disp_a = routed.ep_dispatch_stage(normed_a, scores_a, ids_a, counts_a)
+        base_b, normed_b, scores_b, ids_b, counts_b = _run_attn_route_intercept(
+            template, layer_params, routed, h_b, args_b
+        )
+        if plan.barriers > 0:
+            disp_a_x, normed_b = _pipeline_barrier_tie(
+                plan.barriers, disp_a[0], normed_b
+            )
+            disp_a = (disp_a_x, *disp_a[1:])
+        # Stage 3: mb1 Dispatch AG || mb0 MoE GMMs
+        disp_b = routed.ep_dispatch_stage(normed_b, scores_b, ids_b, counts_b)
+        routed_out_a = routed.ep_experts_stage(
+            *disp_a, experts_params=experts_params
+        )
+        if plan.barriers > 0:
+            disp_b_x, routed_out_a = _pipeline_barrier_tie(
+                plan.barriers, disp_b[0], routed_out_a
+            )
+            disp_b = (disp_b_x, *disp_b[1:])
+        # Stage 4: mb0 Combine RS || mb1 MoE GMMs
+        h_a = base_a + routed.ep_combine_stage(
+            routed_out_a, disp_a[2], normed_a
+        ).reshape_as(base_a)
+        routed_out_b = routed.ep_experts_stage(
+            *disp_b, experts_params=experts_params
+        )
+        if plan.barriers > 0:
+            h_a, routed_out_b = _pipeline_barrier_tie(
+                plan.barriers, h_a, routed_out_b
+            )
+        if save_outputs and position < len(templates) - 1:
+            with annotate_region(LAYER_OUTPUT):
+                h_a = h_a.clone()
+        pending_b = (routed, None, routed_out_b, disp_b[2], normed_b, base_b)
+
+    if pending_b is not None:
+        (
+            prev_routed,
+            prev_h_b0,
+            prev_routed_out_b,
+            prev_meta_b,
+            prev_normed_b,
+            prev_base_b,
+        ) = pending_b
+        if plan.pure_sc_tc:
+            comb_b = prev_routed.ep_combine_rs_stage(
+                prev_routed_out_b, prev_normed_b
+            )
+        else:
+            comb_b = prev_routed.ep_combine_stage(
+                prev_routed_out_b, prev_meta_b, prev_normed_b
+            )
+        h_b_tail = prev_base_b + comb_b.reshape_as(prev_base_b)
+        h_b = (
+            torch.cat([prev_h_b0, h_b_tail], dim=0)
+            if prev_h_b0 is not None
+            else h_b_tail
+        )
+    return _merge_microbatches(h_a, h_b, seq_len)
+
+
 __all__ = [
     "check_layers_are_stackable",
+    "find_layer_period",
     "LayerStack",
     "StackedLayers",
     "EXPERT_STACK_ATTR",
@@ -107,35 +690,58 @@ def _mangle(name: str) -> str:
     return name.replace(".", "__")
 
 
-def check_layers_are_stackable(layers: nn.ModuleDict) -> None:
-    """Every layer must match the first, or they cannot share a stack.
+def _layer_spec(layer: nn.Module) -> dict[str, tuple]:
+    named = [*layer.named_parameters(), *layer.named_buffers()]
+    return {n: (tuple(t.shape), t.dtype, t.requires_grad) for n, t in named}
+
+
+def find_layer_period(layers: nn.ModuleDict) -> int:
+    """The smallest ``p`` such that layer ``i`` matches layer ``i % p`` in shape.
+
+    1 for homogeneous layers. A hybrid model that repeats a block of different
+    layers (Qwen3.5/3.8: three GatedDeltaNet layers and one attention layer)
+    stacks each position of that block separately and scans over the blocks.
+    Returns ``len(layers)`` when no shorter repeating period fits.
+    """
+    specs = [_layer_spec(layer) for layer in layers.values()]
+    n = len(specs)
+    for period in range(1, n + 1):
+        if n % period == 0 and all(
+            specs[i] == specs[i % period] for i in range(n)
+        ):
+            return period
+    return n
+
+
+def check_layers_are_stackable(layers: nn.ModuleDict, period: int = 1) -> None:
+    """Every layer must match its period template, or they cannot share a stack.
 
     Parameters become rows of one tensor, so they have to agree on name, shape,
     dtype and ``requires_grad``. Dtype matters because the stack is allocated
-    from the first layer, so a layer with a different dtype would be silently
-    cast into it.
+    from the first layer at each position of the period, so a layer with a
+    different dtype would be silently cast into it.
 
-    Buffers aren't stacked at all -- every layer runs with the first's -- so
-    they have to agree on *value* too, not just shape.
+    Buffers aren't stacked at all -- every layer runs with its position's
+    template -- so they have to agree on *value* too, not just shape.
 
     ``layers`` is all of ``model.layers``, or one segment of it (see
     ``segment_lengths`` in :func:`with_tpu_stacked_layers`), so the first layer
     is not always ``layers["0"]``. Errors name layers by their key.
 
     Raises:
-        ValueError: if any layer differs from the first.
+        ValueError: if any layer differs from its period template.
     """
-
-    def spec(layer: nn.Module) -> dict[str, tuple]:
-        named = [*layer.named_parameters(), *layer.named_buffers()]
-        return {n: (tuple(t.shape), t.dtype, t.requires_grad) for n, t in named}
-
-    first_key, first = next(iter(layers.items()))
-    template, first_buffers = spec(first), dict(first.named_buffers())
-    for key, layer in layers.items():
+    items = list(layers.items())
+    specs = [_layer_spec(layer) for _, layer in items]
+    buffers = [dict(layer.named_buffers()) for _, layer in items]
+    for i, (key, layer) in enumerate(items):
+        # Layer `i` shares a stack with position `i % period`'s first layer.
+        first_idx = i % period
+        first_key = items[first_idx][0]
+        template, first_buffers = specs[first_idx], buffers[first_idx]
         # Load balancing keeps its state in buffers, and buffers aren't stacked,
         # so every layer would route off the first layer's. The value check
-        # above misses it: the buffers start equal and only diverge during
+        # below misses it: the buffers start equal and only diverge during
         # training. With no `load_balance_coeff` nothing reads them, so sharing
         # is harmless.
         if any(
@@ -150,7 +756,7 @@ def check_layers_are_stackable(layers: nn.ModuleDict) -> None:
                 "drop --compile.use-scan-layers, or set "
                 "load_balance_coeff to None."
             )
-        got = spec(layer)
+        got = specs[i]
         if got != template:
             # key=str: torch.dtype is not orderable.
             differences = sorted(set(template.items()) ^ set(got.items()), key=str)
@@ -167,7 +773,8 @@ def check_layers_are_stackable(layers: nn.ModuleDict) -> None:
             raise ValueError(
                 f"layer {key} does not match layer {first_key}, so their weights "
                 f"cannot share a stack: {differences}. Stacking needs identical "
-                "layers "
+                "layers or at least two repeats of the period; for runs of "
+                "different layers, set scan_segment_lengths "
                 "(https://github.com/google-pytorch/torchtitan/issues/24)."
             )
 
@@ -481,42 +1088,54 @@ class LayerStack:
         self.holder = holder
         self.expert_holder = expert_holder
         self.n_layers = len(layers)
-        # Per-layer parameter FQNs relative to a layer, e.g. "attention.wq.weight".
+        # Per-layer parameter FQNs relative to a layer, e.g. "attention.wq.weight"
+        # (of position 0 when the layers repeat with a period > 1).
         self.names: list[str] = []
+        # Layers repeat with this period (1: homogeneous). Layer `i` is row
+        # `i // period` of its position `i % period`'s stacks.
+        self.period = 1
+        # (position, per-layer FQN, stack key) for every stack.
+        self.entries: list[tuple[int, str, str]] = []
         # What has already run, so a caller can't reorder the steps.
         self._unregistered = False
         self._views_attached = False
         # Where the stacks wait while the views stand in for them, inside
         # `unrolled()`, and the views themselves, to check nothing swapped them.
         self._hidden: list[tuple[LayerStackHolder, dict[str, nn.Parameter]]] = []
-        self._views: dict[tuple[int, str], nn.Parameter] = {}
+        self._views: dict[tuple[int, int, str], nn.Parameter] = {}
         # The DTensor attributes each stack is sharded with, saved because the
         # scan body only ever sees plain tensors. Filled on the first scan, not
         # here; see `scan_fsdp`.
         self.fsdp_plan: dict[str, ScanFSDPSpec] = {}
 
+    def _key(self, position: int, name: str) -> str:
+        """Stack name of per-layer parameter ``name`` at ``position``."""
+        if self.period == 1:
+            return _mangle(name)
+        return f"p{position}__{_mangle(name)}"
+
     @property
-    def template(self) -> nn.Module:
-        """The first layer's module, which runs every row (see ``run``)."""
-        return next(iter(self.layers.values()))
+    def n_rows(self) -> int:
+        return self.n_layers // self.period
 
-    def _slots(self) -> Iterator[tuple[int, str, nn.Module, str]]:
-        """Every per-layer parameter, as (row, FQN, owning module, attribute).
-
-        `_parameters` is keyed by the last part of the name alone, so adding or
-        deleting an entry needs the owning module as well as the name. Attaching
-        and dropping views are inverses of each other, so both walk this.
-        """
+    def _period_slots(self) -> Iterator[tuple[int, int, str, nn.Module, str]]:
+        """Every per-layer parameter, as (row, position, FQN, module, attribute)."""
+        position_names: dict[int, list[str]] = {}
+        for position, name, _ in self.entries:
+            position_names.setdefault(position, []).append(name)
         for i, layer in enumerate(self.layers.values()):
-            for name in self.names:
-                # "attention.wq.weight" splits into path ["attention", "wq"] and
-                # attr "weight". Walking that path from a layer lands on the `wq`
-                # Linear, and its _parameters["weight"] is the slot to swap.
+            position = i % self.period
+            for name in position_names[position]:
                 *path, attr = name.split(".")
                 mod = layer
                 for part in path:
                     mod = getattr(mod, part)
-                yield i, name, mod, attr
+                yield i // self.period, position, name, mod, attr
+
+    @property
+    def template(self) -> nn.Module:
+        """The first layer's module, which runs every row (see ``run``)."""
+        return next(iter(self.layers.values()))
 
     def holders(self) -> list[LayerStackHolder]:
         """The holders that own stacks: the dense one, then the expert one."""
@@ -551,22 +1170,39 @@ class LayerStack:
         are shape-and-dtype placeholders that ``to_empty`` will materialize.
         """
         assert not self._unregistered, "unregister_and_allocate() ran twice"
-        check_layers_are_stackable(self.layers)
-        for name, p in self.template.named_parameters():
-            self.names.append(name)
-            self.holder_of(name).register_parameter(
-                _mangle(name),
-                nn.Parameter(
-                    torch.empty(
-                        self.n_layers, *p.shape, dtype=p.dtype, device=p.device
+        period = find_layer_period(self.layers)
+        if period == self.n_layers and self.n_layers > 1:
+            # No repeating period fits this segment (e.g. mixed sliding/global
+            # or dense/MoE layers without `scan_segment_lengths`). Refuse via
+            # `check_layers_are_stackable` so the error names the first
+            # mismatching layer and points to `scan_segment_lengths`.
+            check_layers_are_stackable(self.layers, period=1)
+        self.period = period
+        if int(os.environ.get("TT_SCAN_MOE_PIPELINE", "0")) >= 1:
+            # Trace-time TpuRoutedExperts interception sets and restores a
+            # module-level slot symmetrically inside checkpointed scan bodies.
+            torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
+        check_layers_are_stackable(self.layers, self.period)
+        templates = list(self.layers.values())[: self.period]
+        for position, template in enumerate(templates):
+            for name, p in template.named_parameters():
+                if position == 0:
+                    self.names.append(name)
+                key = self._key(position, name)
+                self.entries.append((position, name, key))
+                self.holder_of(name).register_parameter(
+                    key,
+                    nn.Parameter(
+                        torch.empty(
+                            self.n_rows, *p.shape, dtype=p.dtype, device=p.device
+                        ),
+                        requires_grad=p.requires_grad,
                     ),
-                    requires_grad=p.requires_grad,
-                ),
-            )
+                )
         # Row i of the stack is now the only copy. `layers.i.attention.wq.weight`
         # no longer resolves to a parameter, and nothing walking the tree finds
         # it.
-        for _, _, mod, attr in self._slots():
+        for _, _, _, mod, attr in self._period_slots():
             del mod._parameters[attr]
         self._unregistered = True
 
@@ -595,11 +1231,12 @@ class LayerStack:
         would point at nothing, and every write to it would be lost.
         """
         assert self._unregistered and not self._views_attached
-        for i, name, mod, attr in self._slots():
+        for i, position, name, mod, attr in self._period_slots():
             # Read out of `_parameters`, not with `getattr`: after SimpleFSDP
             # the attribute returns the *gathered* tensor, and a view of that
             # would alias a temporary, not this rank's shard.
-            stack = self.holder_of(name)._parameters[_mangle(name)]
+            key = self._key(position, name)
+            stack = self.holder_of(name)._parameters[key]
             # `stack[i]` is basic indexing -- a plain integer, no mask, no index
             # tensor -- which in torch always returns a view, never a copy. So
             # this parameter shares storage with row i, and writing the "layer"
@@ -609,10 +1246,10 @@ class LayerStack:
             #
             # Registered by hand, because `setattr` would go through SimpleFSDP's
             # parametrization instead of the raw slot.
-            layer = self.holder_of(name).as_layer_shape(_mangle(name), stack[i])
+            layer = self.holder_of(name).as_layer_shape(key, stack[i])
             view = nn.Parameter(layer, requires_grad=stack.requires_grad)
             mod._parameters[attr] = view
-            self._views[(i, name)] = view
+            self._views[(i, position, name)] = view
         # Move the stacks aside while the views stand in for them. Both would
         # otherwise be registered parameters of the same model pointing at the
         # same memory, so `model.parameters()` would yield every weight twice and
@@ -627,17 +1264,18 @@ class LayerStack:
         """Exact inverse of ``_attach_views``."""
         assert self._views_attached
         keys = list(self.layers.keys())
-        for i, name, mod, attr in self._slots():
+        for i, position, name, mod, attr in self._period_slots():
             # `load_state_dict(assign=True)` puts the checkpoint's tensor in the
             # slot instead of copying into the view. The stack would keep its old
             # values and the loaded weights would be deleted on the next line --
             # wrong weights, no error. Nothing in torchtitan passes `assign`, so
             # this only has to be loud.
-            if mod._parameters[attr] is not self._views[(i, name)]:
+            if mod._parameters[attr] is not self._views[(i, position, name)]:
                 raise RuntimeError(
-                    f"layers.{keys[i]}.{name} was replaced rather than written "
-                    "to, so the stack never saw the new value. `assign=True` is "
-                    "not supported on a stacked model."
+                    f"layers.{keys[i * self.period + position]}.{name} was "
+                    "replaced rather than written to, so the stack never saw "
+                    "the new value. `assign=True` is not supported on a "
+                    "stacked model."
                 )
             del mod._parameters[attr]
         for holder, hidden in self._hidden:
@@ -699,6 +1337,131 @@ class LayerStack:
         model.register_load_state_dict_post_hook(drop)
 
     # -- running the layers ------------------------------------------------
+
+    def _run_periodic(
+        self,
+        h: torch.Tensor,
+        *args,
+        use_scan: bool,
+        save_regions: tuple[str, ...] = (),
+    ):
+        """``run`` for layers that repeat with a period > 1.
+
+        One step runs a whole period: position ``p``'s template (layer ``p``)
+        with row ``r`` of its stacks, for ``p`` in order. ``scan`` then loops
+        over ``n_rows`` periods, so a hybrid model's body is one period of its
+        different layers (Qwen3.5/3.8: three GatedDeltaNet layers and one
+        attention layer) and compile time stays flat in depth as for
+        homogeneous layers.
+        """
+        templates = list(self.layers.values())[: self.period]
+        layer_shapes = {
+            key: self.holder_of(name).layer_shapes[key]
+            for _, name, key in self.entries
+            if key in self.holder_of(name).layer_shapes
+        }
+        unmatched = {
+            n for holder in self.holders() for n in holder.layer_shapes
+        } - set(layer_shapes)
+        if unmatched:
+            raise RuntimeError(
+                f"flattened stacks with no layer name: {sorted(unmatched)}"
+            )
+        by_position: dict[int, list[tuple[str, str]]] = {}
+        for position, name, key in self.entries:
+            by_position.setdefault(position, []).append((name, key))
+        save_outputs = use_scan and LAYER_OUTPUT in save_regions
+        moe_pipeline_plan = _prepare_moe_pipeline(templates, h, args)
+
+        def body(carry, params):
+            if moe_pipeline_plan is not None:
+                def _params_for_pos(position: int) -> dict[str, torch.Tensor]:
+                    return {
+                        name: (
+                            params[key].view(layer_shapes[key])
+                            if key in layer_shapes
+                            else params[key]
+                        )
+                        for name, key in by_position[position]
+                    }
+
+                return _run_moe_pipelined_layers(
+                    carry,
+                    args,
+                    templates,
+                    _params_for_pos,
+                    moe_pipeline_plan,
+                    save_outputs=save_outputs,
+                )
+
+            for position, template in enumerate(templates):
+                layer_params = {
+                    name: (
+                        params[key].view(layer_shapes[key])
+                        if key in layer_shapes
+                        else params[key]
+                    )
+                    for name, key in by_position[position]
+                }
+                carry = functional_call(template, layer_params, (carry, *args))
+                if save_outputs and position < len(templates) - 1:
+                    # A marked copy for the policy to save: backward then
+                    # starts the next layer from it, not from a replay.
+                    with annotate_region(LAYER_OUTPUT):
+                        carry = carry.clone()
+            return carry
+
+        if not use_scan:
+            stacks = {
+                key: getattr(self.holder_of(name), key)
+                for _, name, key in self.entries
+            }
+            for row in range(self.n_rows):
+                h = body(h, {key: stack[row] for key, stack in stacks.items()})
+            return h
+
+        if not self.fsdp_plan:
+            self.fsdp_plan = {
+                name: spec
+                for holder in self.holders()
+                for name, spec in plan_stacked_gathers(holder).items()
+            }
+        if any(
+            getattr(m, "scan_prequantize_groups", None) is not None
+            and m.scan_prequantize_groups()
+            for t in templates
+            for m in t.modules()
+        ):
+            raise NotImplementedError(
+                "FP8 pre-quantized scan gathers support homogeneous layers only"
+            )
+        if templates[0].training and not h.requires_grad:
+            raise RuntimeError(
+                "the scan init carry does not require grad, so every layer's "
+                "weight gradient would reflect only itself"
+            )
+        xs = {}
+        for _, name, key in self.entries:
+            param = self.holder_of(name)._parameters[key]
+            xs[key] = param.to_local() if isinstance(param, DTensor) else param
+
+        def scan_body(carry, slices):
+            out = body(
+                carry,
+                {
+                    key: gather_slice(slices[key], self.fsdp_plan.get(key))
+                    for key in slices
+                },
+            )
+            # A scalar y, for the reason given in `run`.
+            return out, out.new_zeros(())
+
+        # The remat policy and the EP mesh window as in `run`.
+        with _scan_spmd_mesh_window():
+            carry, _ = scan_with_remat_policy(
+                scan_body, h, xs, frozenset(save_regions)
+            )
+        return carry
 
     def _plan_prequantized_gathers(self, template: nn.Module, layer_shapes):
         """``(buffer prefix, layer param names, spec, quantize)`` per group.
@@ -803,6 +1566,10 @@ class LayerStack:
         one layer is ever whole. See ``scan_fsdp``.
         """
         assert self._unregistered and not self._views_attached
+        if self.period > 1:
+            return self._run_periodic(
+                h, *args, use_scan=use_scan, save_regions=save_regions
+            )
         template = self.template
         # Original per-layer shape of each flattened stack, by per-layer name.
         # The body views a gathered layer back to it. Stacks that weren't
@@ -822,6 +1589,8 @@ class LayerStack:
                 f"flattened stacks with no layer name: {sorted(unmatched)}"
             )
 
+        moe_pipeline_plan = _prepare_moe_pipeline([template], h, args)
+
         def body(carry, params):
             # The first layer's module stands in for every layer, one row at a
             # time. That is what makes the scan body a single traced graph
@@ -832,6 +1601,15 @@ class LayerStack:
                 n: t.view(layer_shapes[n]) if n in layer_shapes else t
                 for n, t in params.items()
             }
+            if moe_pipeline_plan is not None:
+                return _run_moe_pipelined_layers(
+                    carry,
+                    args,
+                    [template],
+                    lambda _pos: params,
+                    moe_pipeline_plan,
+                    save_outputs=False,
+                )
             return functional_call(template, params, (carry, *args))
 
         # One [n_layers, *shape] stack per parameter, keyed by its mangled
@@ -931,9 +1709,10 @@ def shard_expert_stacks(
   Unstacked, each layer's experts get EP from their own sharding config (the
   expert axis, dim 0, over ``ep``) and then ``apply_simple_fsdp`` shards them
   over ``efsdp`` with ``ep`` as the model-parallel axis. Stacked, those modules
-  have no parameters, so both walks find nothing. This does the same for the
-  expert holder, one axis further in (dim 0 of a stack is the layer axis), and
-  must run before ``apply_simple_fsdp``, whose own walk then skips the holder.
+  have no parameters, so both walks find nothing. This does the same for each
+  expert holder (one per scan segment that has routed experts), one axis
+  further in (dim 0 of a stack is the layer axis), and must run before
+  ``apply_simple_fsdp``, whose own walk then skips the holders.
 
   Returns:
     Whether anything was sharded (False without EP or on an unstacked model).
@@ -942,6 +1721,30 @@ def shard_expert_stacks(
     ValueError: if EP is enabled on a stacked model but no routed-expert
       stacks were found under ``_EXPERT_STACK_PREFIX``.
   """
+  if not getattr(parallel_dims, "ep_enabled", False):
+    return False
+  if not isinstance(getattr(model, "layers", None), StackedLayers):
+    return False
+  holders = [
+      stack.expert_holder
+      for stack in model.layers.stacks
+      if stack.expert_holder is not None
+  ]
+  if not holders:
+    raise ValueError(
+        f"expert parallelism (ep={parallel_dims.ep}) is enabled on a stacked "
+        f"model, but no routed-expert stacks were found under prefix "
+        f"{_EXPERT_STACK_PREFIX!r}"
+    )
+  for holder in holders:
+    _shard_expert_holder(holder, parallel_dims=parallel_dims, training=training)
+  return True
+
+
+def _shard_expert_holder(
+    holder: nn.Module, *, parallel_dims: Any, training: Any
+) -> None:
+  """Shards one expert holder's stacks over ``ep`` (dim 1), then ``efsdp``."""
   # pylint: disable=g-import-not-at-top
   import spmd_types as spmd
   from spmd_types import SpmdType
@@ -954,17 +1757,6 @@ def shard_expert_stacks(
   from torchtitan.models.common.moe_sharding import DP_REPLICATE, EFSDP, EP
   # pylint: enable=g-import-not-at-top
 
-  if not getattr(parallel_dims, "ep_enabled", False):
-    return False
-  if not hasattr(model, STACK_ATTR):
-    return False
-  holder = getattr(model, EXPERT_STACK_ATTR, None)
-  if holder is None or not holder._parameters:
-    raise ValueError(
-        f"expert parallelism (ep={parallel_dims.ep}) is enabled on a stacked "
-        f"model, but no routed-expert stacks were found under prefix "
-        f"{_EXPERT_STACK_PREFIX!r} on {EXPERT_STACK_ATTR!r}"
-    )
   # `expert_param_placement_sparse` with the expert axis moved to dim 1.
   layout = SpmdType({DP_REPLICATE: spmd.R, EFSDP: spmd.R, EP: spmd.S(1)})
   num_experts = None
@@ -1001,7 +1793,6 @@ def shard_expert_stacks(
       edp_mesh["efsdp"].size(),
       shard_dim,
   )
-  return True
 
 
 def _segments(
@@ -1048,12 +1839,13 @@ def _apply_stacked_layers(
       them itself, which means its config went through ``tpu_model_class``.
       Stacking works by swapping that container for one that runs the layers out
       of the stacks.
-    * The layers are homogeneous, and no layer is an MoE with load balancing
-      on. Both checked, by :func:`check_layers_are_stackable`. A model whose
-      layers come in runs of different shapes (DeepSeek-V3: 3 dense, then 58
-      MoE) passes the run lengths as ``segment_lengths``. Each run gets its own
-      stacks, on its own holder, and its own ``scan``; only each run has to be
-      homogeneous.
+    * The layers are homogeneous or repeat a fixed period at least twice (e.g.
+      Qwen3.5's 3 GatedDeltaNet + 1 attention), and no layer is an MoE with
+      load balancing on. Both checked, by :func:`check_layers_are_stackable`. A
+      model whose layers come in runs of different shapes (DeepSeek-V3: 3
+      dense, then 58 MoE) passes the run lengths as ``segment_lengths``. Each
+      run gets its own stacks, on its own holder, and its own ``scan``; each
+      run only has to be homogeneous or periodic.
     * The layer signature is ``(h, *args)``, where ``h`` is the hidden state and
       layer ``i`` takes layer ``i-1``'s output. ``h`` is the only argument that
       changes between layers; ``*args`` (RoPE cache, attention masks) has to be
@@ -1120,6 +1912,11 @@ def _apply_stacked_layers(
         expert_holder = LayerStackHolder()
         stack = LayerStack(layers, holder, expert_holder)
         stack.unregister_and_allocate()
+        if LAYER_OUTPUT in save_regions and stack.period == 1:
+            raise ValueError(
+                f"save region {LAYER_OUTPUT!r} needs layers that repeat with a "
+                "period > 1; a one-layer scan body already saves its input"
+            )
         if expert_holder._parameters:
             setattr(model, EXPERT_STACK_ATTR + suffix, expert_holder)
         else:
@@ -1127,10 +1924,11 @@ def _apply_stacked_layers(
         stack.install(model)
         stacks.append(stack)
         logger.info(
-            "Stacked %d weights across layers %s-%s, run as a %s",
-            len(stack.names),
+            "Stacked %d weights across layers %s-%s (period %d), run as a %s",
+            len(stack.entries),
             next(iter(layers.keys())),
             next(reversed(layers.keys())),
+            stack.period,
             "scan" if use_scan else "loop",
         )
     if use_scan:

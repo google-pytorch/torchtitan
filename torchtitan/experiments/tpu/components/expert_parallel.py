@@ -33,9 +33,11 @@ def use_expert_parallel(
     ep_transport: str | None = None,
     scale_before_down_proj: bool | None = None,
     ep_capacity_factor: float | None = None,
+    ep_overflow_mode: str | None = None,
     num_token_chunks: int | None = None,
     max_inflight_chunks: int | None = None,
     accumulate_chunk_weight_grads_fp32: bool | None = None,
+    pack_routing_all_gather: bool | None = None,
     paired_grouped_mm: bool | None = None,
     roe_3d_tokens: bool | None = None,
     roe_reduce_block_size: int | None = None,
@@ -75,6 +77,10 @@ def use_expert_parallel(
       rounded up to a multiple of 1024 (the all-gather and reduce-scatter
       stay full size). ``None`` preserves any factor set on the dispatcher
       (default ``None``, dropless worst-case buffer).
+    ep_overflow_mode: Optional ``"drop"`` or ``"chunked"``: what happens
+      to routes past ``ep_capacity_factor``'s capacity. ``"chunked"`` runs
+      them in extra capacity-sized windows (Ring-of-Experts only), so no
+      route is dropped. ``None`` keeps the dispatcher's mode (``"drop"``).
     num_token_chunks: Optional override for the number of sequence chunks per
       MoE layer on ``TpuRoutedExperts``.
     max_inflight_chunks: Optional override for the maximum simultaneously live
@@ -82,14 +88,19 @@ def use_expert_parallel(
     accumulate_chunk_weight_grads_fp32: Optional override for summing the
       chunked expert weight gradients across token chunks in FP32 (the
       ``TpuRoutedExperts`` default) instead of the weight dtype.
+    pack_routing_all_gather: Optional override for all-gathering Ring-of-Experts
+      top-k expert ids and routing scores once per layer across EP instead of
+      once per token chunk.
     paired_grouped_mm: ``False`` switches paired Pallas grouped matmuls to the
       unpaired kernels under EP; ``None`` or ``True`` leaves the recipe's
       choice. The paired kernel skips rows past the routed count like the
       unpaired ones, so it is safe on EP's static-size receive buffers.
     roe_3d_tokens: Optional override for running the Ring-of-Experts token
       all-gather and combine reduce-scatter on the 3D ``[T, D // 128, 128]``
-      token view (``TpuAllToAllTokenDispatcher.Config.roe_3d_tokens``);
-      ``None`` preserves the dispatcher's setting.
+      token view (``TpuAllToAllTokenDispatcher.Config.roe_3d_tokens``):
+      ``True`` / ``False`` force the 3D / 2D view; ``None`` preserves the
+      dispatcher's setting (by default automatic: 3D when ``D // 128`` is a
+      multiple of the dtype's packed sublane tile).
   """
   if ep_degree > 1:
     # TpuRoutedExperts binds the EP rank buffer in `parallelize`.
@@ -120,6 +131,8 @@ def use_expert_parallel(
         ep_experts.accumulate_chunk_weight_grads_fp32 = (
             accumulate_chunk_weight_grads_fp32
         )
+      if pack_routing_all_gather is not None:
+        ep_experts.pack_routing_all_gather = pack_routing_all_gather
       # Routing weights before W2 pass `row_scale_R`, which only the Pallas
       # grouped matmuls accept (stock `GroupedExperts` has no such argument).
       # Fail at config time, not in the first forward, and leave the kernel
@@ -160,6 +173,8 @@ def use_expert_parallel(
         derive_kwargs = {"ep_transport": chosen_transport}
         if ep_capacity_factor is not None:
           derive_kwargs["ep_capacity_factor"] = ep_capacity_factor
+        if ep_overflow_mode is not None:
+          derive_kwargs["ep_overflow_mode"] = ep_overflow_mode
         if roe_3d_tokens is not None:
           derive_kwargs["roe_3d_tokens"] = roe_3d_tokens
         if roe_reduce_block_size is not None:
@@ -196,10 +211,14 @@ def use_expert_parallel_from_config(model_config, config) -> None:
           tpu_cfg, "ep_scale_before_down_proj", None
       ),
       ep_capacity_factor=getattr(tpu_cfg, "ep_capacity_factor", None),
+      ep_overflow_mode=getattr(tpu_cfg, "ep_overflow_mode", None),
       num_token_chunks=getattr(tpu_cfg, "ep_token_chunks", None),
       max_inflight_chunks=getattr(tpu_cfg, "ep_max_inflight_chunks", None),
       accumulate_chunk_weight_grads_fp32=getattr(
           tpu_cfg, "ep_chunk_dw_fp32", None
+      ),
+      pack_routing_all_gather=getattr(
+          tpu_cfg, "ep_pack_routing_all_gather", None
       ),
       paired_grouped_mm=getattr(tpu_cfg, "ep_paired_grouped_mm", None),
       roe_3d_tokens=getattr(tpu_cfg, "ep_roe_3d_tokens", None),

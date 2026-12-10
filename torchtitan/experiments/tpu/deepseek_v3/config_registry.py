@@ -250,27 +250,33 @@ def graph_trainer_deepseek_v3_debugmodel_tokamax() -> TpuGraphTrainer.Config:
 _NUM_DENSE_LAYERS_671B = 3
 _NUM_MOE_LAYERS_671B = 58
 _NUM_ROUTED_EXPERTS_671B = 256
+# 671B's group-limited routing (``model_registry("671B")``): experts form 8
+# groups and each token picks its experts from its best 4 groups.
+_NUM_EXPERT_GROUPS_671B = 8
+_NUM_LIMITED_GROUPS_671B = 4
 
 
-def _set_moe_to_stock_maxtext_routing(
+def _set_moe_to_deepseek_v3_routing(
     model_config: DeepSeekV3Model.Config, num_experts: int
 ) -> None:
-  """Sets the routed-expert count and turns off three routing features.
+  """Sets the routed-expert count and DeepSeek-V3's routing, minus two features.
 
-  Upstream's ``deepseek_v3`` 671B flavor routes each token to experts from
-  the best 4 of 8 expert groups, nudges a per-expert bias toward balanced load
-  every step (``load_balance_coeff``), and adds a 1e-3 load-balancing aux loss.
-  These recipes turn all three off and pick the top 8 of all experts, as
-  the tpu-recipes deepseek3-671b TPU7x recipes do, so step times compare on the
-  same work. The bias update has not been tested on the TPU graph path.
+  Each token picks its top 8 experts from its best 4 of 8 expert groups, as
+  upstream's ``deepseek_v3`` 671B flavor and MaxText's
+  deepseek3-671b-lineage.yml route. Both also nudge a per-expert bias toward
+  balanced load every step (``load_balance_coeff``) and add a load-balancing
+  aux loss; these recipes keep both off until each is shown to work on the TPU
+  graph path (the bias update has not been tested there). The stock
+  tpu-recipes deepseek3-671b TPU7x recipes also turn groups off, so step times
+  from before groups were on here compare with those, not with these recipes.
   """
   for _, moe, _, _ in model_config.traverse(MoE.Config):
     moe.num_experts = num_experts
     moe.load_balance_coeff = None
     moe.router.num_experts = num_experts
     moe.router.gate.out_features = num_experts
-    moe.router.num_expert_groups = None
-    moe.router.num_limited_groups = None
+    moe.router.num_expert_groups = _NUM_EXPERT_GROUPS_671B
+    moe.router.num_limited_groups = _NUM_LIMITED_GROUPS_671B
     moe.router.aux_loss = None
     moe.routed_experts.inner_experts.num_experts = num_experts
     moe.routed_experts.token_dispatcher.num_experts = num_experts
@@ -288,7 +294,7 @@ def _deepseek_v3_671b_fsdp(
   Builds the full model (3 dense + 58 MoE, 256 experts) and its smaller proxies;
   every layer keeps the 671B shapes. Tokamax Splash attention, Pallas grouped
   matmuls, FSDP only, full rematerialization with host offload at layer
-  boundaries. Routing: see ``_set_moe_to_stock_maxtext_routing``; MTP off.
+  boundaries. Routing: see ``_set_moe_to_deepseek_v3_routing``; MTP off.
   Random weights, test tokenizer and the local C4 sample, so it runs without
   assets.
   """
@@ -299,8 +305,15 @@ def _deepseek_v3_671b_fsdp(
       model_spec=model_registry("671B", seq_len=4096),
       dataloader=c4_test_dataloader(),
       optimizer=default_adamw(lr=2.2e-4, implementation="fused"),
+      # Upstream 671B schedule (models/deepseek_v3/config_registry.py:271).
+      # A 2-step warmup from random init spikes the loss and collapses routing
+      # onto 8 experts per layer.
       lr_scheduler=LRSchedulersContainer.Config(
-          warmup_steps=2,
+          warmup_steps=2000,
+          # Upstream's training.steps (config_registry.py:279). Short runs keep
+          # the same warmup ramp instead of shrinking it to training.steps
+          # (components/optimizer/lr_scheduler.py:107-112).
+          total_steps=10000,
           decay_ratio=0.8,
           decay_type="cosine",
           min_lr_factor=0.1,
@@ -331,7 +344,7 @@ def _deepseek_v3_671b_fsdp(
   first_layer = _NUM_DENSE_LAYERS_671B - num_dense_layers
   end_layer = _NUM_DENSE_LAYERS_671B + num_moe_layers
   model_config.layers = model_config.layers[first_layer:end_layer]
-  _set_moe_to_stock_maxtext_routing(model_config, num_experts)
+  _set_moe_to_deepseek_v3_routing(model_config, num_experts)
   for _, experts, _, _ in model_config.traverse(TpuGroupedExperts.Config):
     experts.use_pallas_grouped_mm = True
     # The paired W1/W3 kernel holds a whole W1 and W3 block in VMEM at once,

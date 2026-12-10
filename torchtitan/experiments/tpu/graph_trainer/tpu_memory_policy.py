@@ -322,6 +322,7 @@ ROE_ROUTING_REGION = SaveRegion(name=MOE_ROE_ROUTING, select=select_roe_routing)
 GATED_DELTA_OP_PREFIXES: tuple[str, ...] = (
     "tt_qwen35::gated_delta",
     "tt_qwen35::tokamax_gdn_",
+    "tt_qwen35::fused_conv1d_gdn_",
 )
 
 
@@ -601,7 +602,12 @@ def _tpu_selective_and_offload_memory_policy_pass(
         # named in `compile.scan_offload` (default: the layer input) go to host
         # inside the loops.
         _full_memory_policy_pass(gm, config=config)
-        return offload_scan_activations(gm, tuple(config.compile.scan_offload))
+        return offload_scan_activations(
+            gm,
+            tuple(config.compile.scan_offload),
+            min_bytes=config.compile.scan_offload_min_bytes,
+            skip_last_layer_output=config.compile.scan_offload_skip_last_layer_output,
+        )
     last_n_layers = config.compile.save_last_n_layers
     regions = resolve_save_regions(
         config.compile.save_regions,

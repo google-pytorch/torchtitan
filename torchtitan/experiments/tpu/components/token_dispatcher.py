@@ -457,6 +457,12 @@ class TpuRoEDispatchMetadata(TpuEpDispatchMetadata):
   gather_block_size: int
   reduce_block_size: int
   zero_pad_tail: bool
+  # Token layout that dispatch resolved from `roe_3d_tokens`: the all-gathered
+  # tokens (and the overflow tail's `x_all_G`) are `[G, D // 128, 128]` when
+  # True and `[G, D]` when False. Combine and the overflow tail use the same
+  # layout for the partial sum they reduce-scatter. Required (no default) so
+  # every constructor states the layout, like the other kernel-layout fields.
+  tokens_3d: bool
 
 
 def _ring_of_experts_unavailable_message(reason: str) -> str:
@@ -778,7 +784,18 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # gather and the combine's output before the reduce-scatter (and both
     # again in backward); with the 3D view only the rank-local `[T, D]`
     # tokens are relayouted. Pure layout change: values are identical.
-    roe_3d_tokens: bool = False
+    # - None (the default): automatic. Each dispatch picks the 3D view iff
+    #   `(D // 128) % packed_row_tile == 0` (16 for BF16, 8 for FP32;
+    #   `ragged_gather_tc.roe_3d_tokens_unpadded`), so the 3D view tiles
+    #   without padding and collectives move no extra ICI bytes. E.g. BF16
+    #   D = 4096 (Qwen3.5-397B-A17B, where the 2D path's extra `[EP * T, D]`
+    #   relayout temporaries pushed an EP = 8 step out of HBM and cost time)
+    #   runs 3D; BF16 D = 3072 runs 2D. This is a tile-padding rule, not a
+    #   general performance rule: models where 3D pads (e.g. BF16 D = 7168)
+    #   may still prefer forcing `roe_3d_tokens=True` if the relayout savings
+    #   outweigh the padding.
+    # - True / False: always the 3D / 2D view.
+    roe_3d_tokens: bool | None = None
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
     # values up to FP32 summation order: combine's argsort orders each token's
@@ -929,6 +946,18 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         metadata.overflow_weight_grad_sinks,
     )
 
+  def _resolve_roe_3d_tokens(self, hidden_dim: int, itemsize: int) -> bool:
+    """The Ring-of-Experts token layout for this dispatch (see ``Config``)."""
+    if self.roe_3d_tokens is not None:
+      return self.roe_3d_tokens
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+        roe_3d_tokens_unpadded,
+    )
+    # pylint: enable=g-import-not-at-top
+
+    return roe_3d_tokens_unpadded(hidden_dim, itemsize)
+
   def enable_row_scale_dispatch(self) -> None:
     """Requests per-row routing weights in EP dispatch metadata for ``scale_before_down_proj``."""
     self._scale_before_down_proj = True
@@ -950,6 +979,47 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     if hidden_dim is not None and hidden_dim % 128 != 0:
       return f"its Pallas kernels need hidden_dim % 128 == 0, got {hidden_dim}"
     return None
+
+  def accepts_padding_sentinel(self, x_TD: torch.Tensor) -> bool:
+    """True if this dispatch handles ``padding_mask_T`` padding-sentinel routes.
+
+    Hook called by ``MoE.forward`` under EP when ``padding_mask_T`` is given.
+    Padded tokens route to expert id ``num_experts + 1``. Local dispatch
+    (EP = 1) skips them via the grouped matmuls' tail tiles. The
+    Ring-of-Experts transport sorts the sentinel after every real expert
+    (``_sort_slots_by_expert``), so padded routes take no window slot, no
+    capacity and no overflow-tail slot; padded tokens are still all-gathered
+    and reduce-scattered, so only expert compute and overflow work is skipped.
+    The all-to-all transports assume every routed row belongs to a real expert
+    (``sum(counts) == T * top_k``) and do not support the padding sentinel.
+
+    Raises ``ValueError`` (matching ``dispatch``) if ``ep_transport`` is
+    explicitly ``"ring_of_experts"`` but cannot run for ``x_TD`` (e.g. non-TPU
+    device or hidden size not divisible by 128).
+    """
+    return self.resolve_ep_transport(x_TD) in ("local", "ring_of_experts")
+
+  def padding_sentinel_unsupported_hint(self, x_TD: torch.Tensor) -> str:
+    """Returns a TPU hint when ``accepts_padding_sentinel`` is False."""
+    transport = self.resolve_ep_transport(x_TD)
+    return (
+        f"Resolved EP transport is {transport!r}; padding_mask_T under EP "
+        "requires Ring-of-Experts. Set "
+        "tpu_config.ep_transport='ring_of_experts' (or 'auto' with "
+        "EP <= top_k on TPU with hidden_dim % 128 == 0), or drop "
+        "padding_mask_T."
+    )
+
+  def resolve_ep_transport(self, x_TD: torch.Tensor) -> str:
+    """Returns the transport ``dispatch`` would use for ``x_TD``.
+
+    ``"local"`` without EP, else one of ``"ring_of_experts"``,
+    ``"ragged_all_to_all"`` or ``"all_to_all"``. Raises like ``dispatch`` if
+    an explicit ``"ring_of_experts"`` cannot run for ``x_TD``.
+    """
+    if self.ep_mesh is None:
+      return "local"
+    return self._resolve_ep_transport(self.ep_mesh.size(), x_TD)
 
   def _resolve_ep_transport(self, ep_size: int, x_TD: torch.Tensor) -> str:
     """Returns the transport for this dispatch; raises if it cannot run."""
@@ -1110,6 +1180,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       topk_scores_TK: torch.Tensor,
       cap: int,
       num_local_experts: int,
+      *,
+      tokens_3d: bool,
   ) -> tuple[torch.Tensor, torch.Tensor, TpuRoEDispatchMetadata]:
     """Zero-token Ring-of-Experts dispatch: no collectives and no kernels.
 
@@ -1145,6 +1217,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         gather_block_size=self.roe_gather_block_size,
         reduce_block_size=self.roe_reduce_block_size,
         zero_pad_tail=self.roe_zero_pad_tail,
+        tokens_3d=tokens_3d,
     )
     return (
         x_TD.new_zeros((cap, x_TD.shape[1])),
@@ -1202,8 +1275,14 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     )
     is_capped = cap < worst_case_cap
 
+    # Resolved once here and carried on the metadata, so combine and the
+    # overflow tail use the layout this dispatch all-gathered.
+    tokens_3d = self._resolve_roe_3d_tokens(hidden_dim, x_TD.element_size())
+
     if num_tokens == 0:
-      return self._empty_ring_of_experts_dispatch(x_TD, topk_scores_TK, cap, e)
+      return self._empty_ring_of_experts_dispatch(
+          x_TD, topk_scores_TK, cap, e, tokens_3d=tokens_3d
+      )
 
     with maybe_set_sparse_mesh():
       pg = self.ep_mesh.get_group()
@@ -1303,11 +1382,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         self._record_dropped_count(x_TD, dropped_count, overflow_count)
 
       with annotate_region(MOE_EP_DISPATCH):
-        # With `roe_3d_tokens`, all-gather the `[T, D // 128, 128]` view: the
+        # With the 3D layout, all-gather the `[T, D // 128, 128]` view: the
         # result is `[G, D // 128, 128]`, the gather kernel's input layout.
         x_ep = (
             x_TD.reshape(num_tokens, hidden_dim // 128, 128)
-            if self.roe_3d_tokens
+            if tokens_3d
             else x_TD
         )
         x_all_GD = _EpAllGather.apply(x_ep, self.ep_mesh, pg)
@@ -1348,6 +1427,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           gather_block_size=gather_block,
           reduce_block_size=reduce_block,
           zero_pad_tail=self.roe_zero_pad_tail,
+          tokens_3d=tokens_3d,
           overflow=self._overflow_routing(
               overflow_tables,
               x_all_GD,
@@ -1395,7 +1475,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             top_k=self.top_k,
             gather_block_size=metadata.gather_block_size,
             reduce_block_size=metadata.reduce_block_size,
-            out_3d=self.roe_3d_tokens,
+            out_3d=metadata.tokens_3d,
         )
       else:
         partial_GD = roe_unsort_combine(
@@ -1412,11 +1492,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             gather_block_size=metadata.gather_block_size,
             reduce_block_size=metadata.reduce_block_size,
             zero_pad_tail=metadata.zero_pad_tail,
-            out_3d=self.roe_3d_tokens,
+            out_3d=metadata.tokens_3d,
         )
       partial_GD = self._apply_overflow_tail(partial_GD, metadata)
-      # With `roe_3d_tokens`, `partial_GD` is `[G, D // 128, 128]`: reduce-
-      # scatter it in that layout and reshape only this rank's tokens back.
+      # With the 3D layout (`metadata.tokens_3d`), `partial_GD` (and the
+      # overflow tail's sum) is `[G, D // 128, 128]`: reduce-scatter it in
+      # that layout and reshape only this rank's tokens back.
       out_TD = _EpReduceScatter.apply(partial_GD, self.ep_mesh, pg)
       return out_TD.reshape(x_TD.shape)
 
@@ -1914,7 +1995,11 @@ class TpuRoutedExperts(RoutedExperts):
   def _update_ep_drop_stats(
       self, dropped_count: torch.Tensor, num_tokens: int
   ) -> None:
-    """Records this forward's ``[dropped, total]`` local routes as int32 ``[2]``."""
+    """Records this forward's ``[dropped, total]`` local routes, int32 ``[2]``.
+
+    ``total`` is ``num_tokens * top_k`` and includes ``padding_mask_T``
+    padding routes, which are never dropped.
+    """
     with torch.no_grad():
       dropped = dropped_count.to(torch.int32).reshape(())
       total = torch.full_like(dropped, num_tokens * self.token_dispatcher.top_k)
@@ -2071,7 +2156,6 @@ class TpuRoutedExperts(RoutedExperts):
       num_local_tokens_per_expert_E: torch.Tensor,
       *,
       num_chunks: int,
-      ep_size: int,
   ) -> torch.Tensor:
     """The TPU EP forward over ``num_chunks`` token chunks.
 
@@ -2099,7 +2183,7 @@ class TpuRoutedExperts(RoutedExperts):
       )
     is_roe = (
         isinstance(self.token_dispatcher, TpuAllToAllTokenDispatcher)
-        and self.token_dispatcher._resolve_ep_transport(ep_size, x_TD)
+        and self.token_dispatcher.resolve_ep_transport(x_TD)
         == "ring_of_experts"
     )
     needs_chunk_counts = not is_roe
@@ -2239,7 +2323,6 @@ class TpuRoutedExperts(RoutedExperts):
           topk_expert_ids_TK,
           num_local_tokens_per_expert_E,
           num_chunks=self._ep_num_chunks(x_TD.shape[0], ep_size),
-          ep_size=ep_size,
       )
 
     # EP = 1, or upstream's `all_to_all` EP transport.

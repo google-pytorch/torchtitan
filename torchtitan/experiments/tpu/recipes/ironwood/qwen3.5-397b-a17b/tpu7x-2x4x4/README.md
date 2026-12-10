@@ -23,7 +23,9 @@ the paired expert matmuls, the graph split, and the topology-aware mesh).
 - **The token all-gather and reduce-scatter on the 3D token layout**
   (`--tpu_config.ep_roe_3d_tokens`): they move the `[T, D // 128, 128]` view
   that the Ring-of-Experts gather kernels use, so XLA relayouts only each
-  rank's tokens rather than the all-gathered buffer.
+  rank's tokens rather than the all-gathered buffer. The recipe pins it to
+  `True`; that matches the dispatcher's automatic choice at BF16 D = 4096
+  (`D // 128` = 32, a multiple of the 16-row BF16 tile).
 - **Expert matmul tiles** for D = 4096, F = 1024: the expert dWeight matmuls
   tile K at 1024 to fit VMEM, and the transposed W2 tiles D at 2048.
 - **The default fused cross-entropy tiles** for the 4,096-wide hidden state.

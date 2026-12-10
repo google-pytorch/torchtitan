@@ -91,6 +91,49 @@ class TPUTrainer(torchtitan.train.Trainer):
         from torchtitan.experiments.tpu.compiled_optimizers.separate_graph import apply_compiled_optimizer  # pylint: disable=g-import-not-at-top
         apply_compiled_optimizer(self)
 
+    self._wrap_goodput_badput()
+
+  # Goodput hooks: the same recording as TpuGraphTrainer's, on the base
+  # Trainer's hooks. All of them are no-ops unless goodput recording is on.
+
+  def init_distributed(self):
+    """Records process group and device setup as goodput TPU init.
+
+    Also starts goodput training preparation, which covers model build,
+    parallelization and compilation setup. It ends when checkpoint load starts
+    (load is recorded as checkpoint restore), or at the first train step.
+    """
+    with goodput.maybe_record(goodput.GoodputEvent.TPU_INIT):
+      parallel_dims = super().init_distributed()
+    goodput.start_training_preparation()
+    return parallel_dims
+
+  def batch_generator(self, data_iterable):
+    """Records each blocking batch fetch as goodput data loading."""
+    return goodput.record_data_loading(super().batch_generator(data_iterable))
+
+  def train_step(self, data_iterator):
+    """Records the goodput step start, then runs the regular train step."""
+    goodput.record_step_start(self.step)
+    super().train_step(data_iterator)
+
+  def _wrap_goodput_badput(self) -> None:
+    """Records checkpoint save/restore and eval badput.
+
+    Checkpoint saves and restores go to the library's native checkpoint
+    buckets; eval (validation) is custom badput.
+    """
+    if not goodput.enabled():
+      return
+    goodput.wrap_checkpointer(
+        getattr(self, "checkpointer", None), get_step=lambda: self.step
+    )
+    validator = getattr(self, "validator", None)
+    if validator is not None and hasattr(validator, "validate"):
+      validator.validate = goodput.wrap_with_custom_badput(
+          validator.validate, goodput.EVAL_BADPUT
+      )
+
   def _clip_grad_norm(self) -> torch.Tensor:
     if self._compiled_grad_norm is None:
       return super()._clip_grad_norm()
@@ -263,20 +306,19 @@ def start_trainer(
   goodput_config = (
       getattr(train_config, "goodput", None) or goodput.GoodputConfig()
   )
-  if is_graph_trainer:
+  if model_name != "flux":
+    # TPUTrainer and TpuGraphTrainer both have the goodput recording hooks.
     goodput.initialize(goodput_config)
     goodput.record_start(goodput.GoodputEvent.JOB)
   else:
-    # TODO: b/577216307 - instrument TPUTrainer (and FluxTrainer) too, once the
-    # ml-goodput-measurement upgrade lands; until then only TpuGraphTrainer
-    # has the goodput recording hooks.
+    # TODO: b/577216307 - instrument FluxTrainer too; it has its own train loop
+    # without the goodput recording hooks of TPUTrainer / TpuGraphTrainer.
     if (
         goodput_config.enable_goodput_recording
         or goodput_config.enable_goodput_monitoring
     ):
       logger.warning(
-          "Goodput is only supported with TpuGraphTrainer (graph-trainer"
-          " configs); goodput is disabled."
+          "Goodput is not supported with FluxTrainer; goodput is disabled."
       )
     goodput_config = dataclasses.replace(
         goodput_config,

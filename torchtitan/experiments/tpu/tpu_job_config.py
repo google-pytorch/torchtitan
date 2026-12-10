@@ -317,7 +317,7 @@ class TPUTrainerConfig(BaseTPUTrainerConfig):
       default_factory=TpuTrainerCompileConfig
   )
   tpu_config: TPUConfig = dataclasses.field(default_factory=TPUConfig)
-  # Goodput recording/monitoring; only the graph trainer is instrumented.
+  # Goodput recording/monitoring (TPUTrainer and TpuGraphTrainer).
   goodput: goodput_config.GoodputConfig = dataclasses.field(
       default_factory=goodput_config.GoodputConfig
   )

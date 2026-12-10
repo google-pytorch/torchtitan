@@ -32,6 +32,8 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INNER_ATTENTION,
     LAYER_OUTPUT,
     MOE_EXPERT_COUNTS,
+    MOE_ROE_ROUTING,
+    MOE_ROUTING,
     REMAT_REGION,
 )
 
@@ -43,7 +45,12 @@ __all__ = [
 ]
 
 # The regions a scan body can be asked to save.
-SCAN_SAVE_REGIONS = frozenset({ATTENTION_INNER_ATTENTION, LAYER_OUTPUT})
+SCAN_SAVE_REGIONS = frozenset({
+    ATTENTION_INNER_ATTENTION,
+    LAYER_OUTPUT,
+    MOE_ROUTING,
+    MOE_ROE_ROUTING,
+})
 # The ones only the scan body marks, so the unrolled policy does not know them.
 SCAN_ONLY_SAVE_REGIONS = frozenset({LAYER_OUTPUT})
 

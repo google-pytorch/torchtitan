@@ -321,5 +321,24 @@ class ReplacingTheDeclaredSetTest(absltest.TestCase):
     self.assertEqual(environ["LIBTPU_INIT_ARGS"], "--xla_tpu_dvfs_p_state=5")
 
 
+class EnvVarsTest(absltest.TestCase):
+  """``config.env_vars`` applies defaults at launch without clobbering caller env."""
+
+  def test_env_vars_setdefault_and_skip_remove(self) -> None:
+    config = _FakeConfig()
+    config.env_vars = tpu_flags.FlagMap({
+        "TT_TEST_A": "1",
+        "TT_TEST_B": "from_config",
+        "TT_TEST_DROP": tpu_flags.REMOVE,
+    })
+    environ = {"TT_TEST_B": "from_caller"}
+
+    tpu_flags.apply_init_flags(config, environ=environ)
+
+    self.assertEqual(environ["TT_TEST_A"], "1")
+    self.assertEqual(environ["TT_TEST_B"], "from_caller")
+    self.assertNotIn("TT_TEST_DROP", environ)
+
+
 if __name__ == "__main__":
   absltest.main()

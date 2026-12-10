@@ -338,16 +338,31 @@ class RaggedTokens3dTest(parameterized.TestCase):
         auto = TpuAllToAllTokenDispatcher.Config(
             num_experts=2, top_k=1, ep_transport="ragged_all_to_all"
         ).build()
-        self.assertEqual(auto._ragged_tile_rows(x, is_capped=False), 1)
+        self.assertEqual(auto._ragged_tile_rows(x, False, 4), 1)
         forced = TpuAllToAllTokenDispatcher.Config(
             num_experts=2,
             top_k=1,
             ep_transport="ragged_all_to_all",
             ragged_3d_tokens=True,
         ).build()
-        self.assertEqual(forced._ragged_tile_rows(x, is_capped=False), 8)
+        # True ignores the padding limit (2 experts pad up to 14 of 4 rows).
+        self.assertEqual(forced._ragged_tile_rows(x, False, 4), 8)
         with self.assertRaisesRegex(NotImplementedError, "dropless"):
-            forced._ragged_tile_rows(x, is_capped=True)
+            forced._ragged_tile_rows(x, True, 4)
+
+    @parameterized.named_parameters(
+        # DeepSeek-V3 EP 16 scan: 256 experts, 2048 tokens x top-8 per chunk.
+        ("deepseek_v3", 16384, 256, True),
+        # Qwen3.5-397B EP 16 scan: 512 experts, 1024 tokens x top-10 per chunk.
+        ("qwen3_5_397b", 10240, 512, False),
+        ("at_the_limit", 7 * 64 * 8, 64, True),
+        ("just_over_the_limit", 7 * 64 * 8 - 1, 64, False),
+    )
+    def test_auto_padding_limit(self, num_rows, num_experts, expected):
+        self.assertEqual(
+            token_dispatcher._ragged_3d_padding_fits(num_rows, num_experts),
+            expected,
+        )
 
 
 class UninitializedReceiveRowsTest(parameterized.TestCase):

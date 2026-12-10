@@ -431,6 +431,21 @@ def _tile_padded_rows(num_rows: int, num_experts: int, tile: int) -> int:
   return -(-(num_rows + (tile - 1) * num_experts) // tile) * tile
 
 
+# Automatic `ragged_3d_tokens` turns on only while the worst-case padding,
+# `(tile - 1) * num_experts` rows, is at most this fraction of the routed rows.
+# The send, receive and expert buffers and the grouped matmuls all grow by that
+# fraction. DeepSeek-V3 (256 experts, 16384 routed rows per chunk) pads 10.9%;
+# Qwen3.5-397B (512 experts, 10240 routed rows per chunk) would pad 35% and
+# its compiled program no longer fits in HBM.
+_RAGGED_3D_AUTO_MAX_PADDING = 0.125
+
+
+def _ragged_3d_padding_fits(num_rows: int, num_experts: int) -> bool:
+  """Whether automatic ``ragged_3d_tokens`` accepts this buffer's padding."""
+  worst_case_padding = (_RAGGED_TILE_ROWS - 1) * num_experts
+  return worst_case_padding <= _RAGGED_3D_AUTO_MAX_PADDING * num_rows
+
+
 def _tile_padding_maps(
     counts_E: torch.Tensor, num_rows: int, padded_rows: int, tile: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -974,7 +989,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # are unchanged; expert weight gradients change only in FP32 summation
     # order (the zero rows shift the row tiles).
     # - None (the default): automatic, on for a dropless buffer on TPU with
-    #   `D % 128 == 0` and BF16 or FP32 tokens.
+    #   `D % 128 == 0`, BF16 or FP32 tokens, and worst-case padding of at
+    #   most 1/8 of the routed rows (`_RAGGED_3D_AUTO_MAX_PADDING`), so
+    #   models with many experts per routed row (Qwen3.5) keep the 2D path.
     # - True / False: always / never (True rejects a capped buffer).
     ragged_3d_tokens: bool | None = None
 
@@ -1348,7 +1365,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     enabled = self.ragged_uninitialized_buffers
     return enabled, enabled and not is_capped
 
-  def _ragged_tile_rows(self, x_TD: torch.Tensor, is_capped: bool) -> int:
+  def _ragged_tile_rows(
+      self, x_TD: torch.Tensor, is_capped: bool, num_routed: int
+  ) -> int:
     """Resolves ``ragged_3d_tokens`` for one dispatch: rows per A2A unit."""
     use_3d = self.ragged_3d_tokens
     if use_3d is None:
@@ -1357,6 +1376,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           and not is_capped
           and x_TD.shape[-1] % 128 == 0
           and x_TD.dtype in (torch.bfloat16, torch.float32)
+          and _ragged_3d_padding_fits(num_routed, self.num_experts)
       )
     if not use_3d:
       return 1
@@ -1784,7 +1804,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       )
     # `ragged_3d_tokens`: send tile-aligned (rank, expert) segments of
     # `send_rows` padded rows, in units of `tile` rows (dropless only).
-    tile = self._ragged_tile_rows(x_TD, is_capped)
+    tile = self._ragged_tile_rows(x_TD, is_capped, num_routed)
     send_rows = num_routed
     if tile > 1:
       send_rows = _tile_padded_rows(num_routed, self.num_experts, tile)

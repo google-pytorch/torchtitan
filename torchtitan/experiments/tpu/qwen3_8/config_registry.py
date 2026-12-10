@@ -340,8 +340,6 @@ def _bf16_champ_env(fsdp_group_sizes: str) -> tpu_flags.FlagMap:
       "TT_DUAL_SC_OFFLOAD_SMALL_EP_RS": "1",
       "TT_FUSED_GDN": "1",
       "TT_FUSED_GDN_PALLAS_CONV_BWD": "1",
-      "TT_SCAN_OFFLOAD_MIN_BYTES": str(512 * 1024**2),  # 512 MiB
-      "TT_SCAN_OFFLOAD_SKIP_LAST_LAYER_OUTPUT": "1",
   })
 
 
@@ -478,6 +476,8 @@ def _qwen38_bf16_champ(
           "attention.inner_attention",
       ),
       scan_offload=("layer_input", "layer_output", "attention.inner_attention"),
+      scan_offload_min_bytes=512 * 1024**2,
+      scan_offload_skip_last_layer_output=True,
       enable_passes=True,
       scan_bucket_reduce_scatter_max_input_bytes=16 * 1024**2,
       scan_bucket_reduce_scatter_max_bucket_bytes=64 * 1024**2,

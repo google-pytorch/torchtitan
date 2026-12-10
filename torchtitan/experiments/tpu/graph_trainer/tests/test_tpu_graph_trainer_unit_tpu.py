@@ -96,7 +96,10 @@ class _ShardedModel(nn.Module):
 
 
 def _loss(model: nn.Module, inputs, labels, global_valid_tokens):
-  pred = model(inputs)
+  return _loss_from_pred(model(inputs), labels, global_valid_tokens)
+
+
+def _loss_from_pred(pred, labels, global_valid_tokens):
   # log_softmax + nll_loss, not F.cross_entropy: eager can pick a fused
   # cross-entropy kernel that the traced graph decomposes, which rounds
   # differently. This way both paths run the same ops.
@@ -105,7 +108,13 @@ def _loss(model: nn.Module, inputs, labels, global_valid_tokens):
   return loss / global_valid_tokens
 
 
-def _traced_trainer(model: nn.Module, batch_size: int, device):
+def _traced_trainer(
+    model: nn.Module,
+    batch_size: int,
+    device,
+    *,
+    foreach_grad_accum: bool = False,
+):
   """A bare TpuGraphTrainingEngine holding one traced fwd+bwd step on (batch_size, 16)."""
 
   def fwd_bwd(inputs, labels, global_valid_tokens, extra_kwargs):
@@ -124,6 +133,10 @@ def _traced_trainer(model: nn.Module, batch_size: int, device):
   trainer.train_context = contextlib.nullcontext
   trainer._collect_moe_routing_metrics = False
   trainer._ep_drop_stats_enabled = False
+  # The only config field the fwd+bwd step reads.
+  trainer.config = SimpleNamespace(
+      compile=SimpleNamespace(foreach_grad_accum=foreach_grad_accum)
+  )
   return trainer
 
 
@@ -456,6 +469,121 @@ class TpuGraphTrainerUnitTest(BaseAcceleratorDeviceTest):
         outputs.loss_metrics["log_prob"].shape, model(inputs).mean(dim=-1).shape
     )
 
+  @parameterized.named_parameters(
+      ("no_clipping", 0.0),
+      ("clipping", 1e-3),
+  )
+  def test_fwd_bwd_adamw_returns_pre_clip_grad_norm(self, max_norm) -> None:
+    """Returns the pre-clip norm when clipping is on, and None when off."""
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    self.addCleanup(torch.set_float32_matmul_precision, previous)
+    device = self.accelerator_device
+    model = DummyModule().to(device)
+    param_fqns = []
+    for name, p in model.named_parameters():
+      param_fqns.append(name)
+      parent_path, _, leaf = name.rpartition(".")
+      parent = model.get_submodule(parent_path) if parent_path else model
+      for kind in ("exp_avg", "exp_avg_sq"):
+        parent.register_buffer(f"_optstate_{leaf}_{kind}", torch.zeros_like(p))
+    model.register_buffer("_optstate_step", torch.zeros((), device=device))
+    model.register_buffer("_optstate_lr", torch.tensor(1e-3, device=device))
+
+    def loss_fn(pred, labels, *, global_valid_tokens):
+      return _loss_from_pred(pred, labels, global_valid_tokens)
+
+    fwd_bwd_adamw = tpu_graph_trainer._make_fwd_bwd_adamw_fn(
+        model,
+        loss_fn=loss_fn,
+        param_fqns=param_fqns,
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,
+        max_norm=max_norm,
+        capturable=False,
+    )
+    inputs = torch.randint(0, 128, (2, 16), device=device)
+    labels = torch.randint(0, 128, (2, 16), device=device)
+    valid_tokens = torch.tensor(32.0, device=device)
+    traced_step = make_fx_tracer.minimal_fx_tracer(fwd_bwd_adamw, module=model)(
+        inputs, labels, valid_tokens, {}
+    )
+    outputs = make_fx_tracer.run_traced(traced_step, module=model)(
+        inputs, labels, valid_tokens, {}
+    )
+
+    if not max_norm:
+      self.assertIsNone(outputs.grad_norm)
+      norm_nodes = [
+          n
+          for n in traced_step.gm.graph.nodes
+          if n.target is torch.ops.aten.linalg_vector_norm.default
+      ]
+      self.assertEmpty(norm_nodes)
+      return
+
+    _loss(model, inputs, labels, valid_tokens).backward()
+    want = torch.linalg.vector_norm(
+        torch.stack(
+            [torch.linalg.vector_norm(p.grad) for p in model.parameters()]
+        )
+    )
+    self.assertGreater(want.item(), max_norm, "the step must clip")
+    # f32 at full matmul precision; traced and eager differ only in rounding.
+    torch.testing.assert_close(outputs.grad_norm, want, rtol=1e-5, atol=0)
+
+
+class InGraphTrainStepLoggingTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ("with_norm", 2.5, 2.5),
+      ("without_norm", None, 0.0),
+  )
+  def test_logs_the_step_grad_norm(self, raw_norm, want_norm) -> None:
+    """_train_step_optimizer_in_graph logs the step norm, or 0.0 when None."""
+    trainer = object.__new__(tpu_graph_trainer.TpuGraphTrainer)
+    trainer._register_optimizer_buffers = mock.Mock()
+    scheduler = mock.Mock()
+    scheduler.get_last_lr.return_value = [1e-3]
+    trainer.lr_schedulers = SimpleNamespace(
+        schedulers=[scheduler], step=mock.Mock()
+    )
+    trainer.parallel_dims = SimpleNamespace(
+        dp_enabled=False, dp_cp_enabled=False
+    )
+    trainer.model_parts = [SimpleNamespace(_optstate_lr=torch.tensor(0.0))]
+    trainer.metrics_processor = mock.Mock()
+    trainer.metrics_processor.should_log.return_value = True
+    trainer.gradient_accumulation_steps = 1
+    trainer.device = torch.device("cpu")
+    trainer.step = 1
+    trainer.ntokens_seen = 32
+
+    def forward_backward_step(*, input_dict, global_valid_tokens):
+      del input_dict, global_valid_tokens
+      trainer._last_grad_norm = (
+          torch.tensor(raw_norm) if raw_norm is not None else None
+      )
+      return torch.tensor(1.5)
+
+    trainer.forward_backward_step = forward_backward_step
+    batch = (
+        {"input": torch.zeros(2, 16, dtype=torch.int64)},
+        torch.zeros(2, 16, dtype=torch.int64),
+    )
+    with mock.patch(
+        "torchtitan.models.common.aux_loss.AuxLoss.set_step_denominator"
+    ):
+      trainer._train_step_optimizer_in_graph(iter([batch]))
+
+    log = trainer.metrics_processor.log
+    log.assert_called_once()
+    _, global_avg_loss, _, grad_norm = log.call_args.args
+    self.assertEqual(global_avg_loss, 1.5)
+    self.assertEqual(grad_norm, want_norm)
+
 
 class GradAccumulationTest(BaseAcceleratorDeviceTest):
   """Grads add up over a step's fwd+bwd calls to the full-batch grad."""
@@ -489,6 +617,28 @@ class GradAccumulationTest(BaseAcceleratorDeviceTest):
     if model_kind == "shared_grad":
       grad_a, grad_b = trainer._traced_step.gm.graph.output_node().args[0][1:3]
       self.assertIs(grad_a, grad_b, "the traced graph no longer aliases grads")
+    for _ in range(2):
+      model.zero_grad(set_to_none=set_to_none)
+      _check_grad_accum_step(self, trainer, model, num_microbatches, device)
+
+  @parameterized.named_parameters(
+      ("ga2", "tied", 2, True),
+      ("ga2_zeroed_not_none", "tied", 2, False),
+      ("ga2_shared_grad_tensor", "shared_grad", 2, True),
+  )
+  def test_foreach_grads_match_full_batch(
+      self, model_kind: str, num_microbatches: int, set_to_none: bool
+  ) -> None:
+    """``compile.foreach_grad_accum`` accumulates the same grads as eager."""
+    device = self.accelerator_device
+    if model_kind == "tied":
+      model = DummyModule(dim=32, vocab_size=128).to(device)
+      model.lm_head.weight = model.tok_embeddings.weight
+    else:
+      model = _SharedGradModel().to(device)
+    trainer = _traced_trainer(
+        model, 4 // num_microbatches, device, foreach_grad_accum=True
+    )
     for _ in range(2):
       model.zero_grad(set_to_none=set_to_none)
       _check_grad_accum_step(self, trainer, model, num_microbatches, device)

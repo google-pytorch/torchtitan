@@ -427,6 +427,46 @@ class TestMoE(unittest.TestCase):
         self.assertEqual(tp_type(routed.sharding_config.out_dst_shardings), spmd.R)
         self.assertIsNone(routed.inner_experts.sharding_config)
 
+    def test_padding_mask_generic_ep_dispatcher_error(self):
+        num_experts = 2
+        dim = 4
+        top_k = 1
+        moe_config = make_moe_config(
+            num_experts=num_experts,
+            router=make_router_config(
+                dim=dim,
+                num_experts=num_experts,
+                gate_param_init={"weight": nn.init.zeros_},
+                score_func=Sigmoid.Config(),
+                top_k=top_k,
+            ),
+            routed_experts=make_routed_experts_config(
+                dim=dim,
+                hidden_dim=8,
+                num_experts=num_experts,
+                top_k=top_k,
+                param_init={},
+                comm_backend="standard",
+            ),
+        )
+        # The padding skip (sentinel expert id), which EP dispatchers must
+        # support, is opt-in.
+        moe_config.skip_padding_tokens = True
+        moe = moe_config.build()
+        moe.routed_experts.token_dispatcher.ep_mesh = object()
+
+        x_TD = torch.randn(4, dim)
+        padding_mask_T = torch.tensor([False, False, True, True])
+        with self.assertRaises(NotImplementedError) as ctx:
+            moe(x_TD, padding_mask_T=padding_mask_T)
+
+        msg = str(ctx.exception)
+        self.assertIn("EP dispatcher 'AllToAllTokenDispatcher'", msg)
+        self.assertIn("padding_mask_T", msg)
+        self.assertNotIn("tpu_config", msg)
+        self.assertNotIn("Ring-of-Experts", msg)
+        self.assertNotIn("transport", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

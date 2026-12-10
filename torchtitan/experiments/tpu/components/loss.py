@@ -28,6 +28,7 @@ def pallas_cross_entropy_loss(
     v_block_size: int = 2048,
     soft_cap: float | None = None,
     output_multiplier: float = 1.0,
+    fwd_block_sizes: tuple[int, int, int] | None = None,
 ) -> torch.Tensor:
   """Compute sum-reduced linear cross entropy without materializing logits.
 
@@ -41,6 +42,8 @@ def pallas_cross_entropy_loss(
   ``soft_cap`` / ``output_multiplier`` reproduce a ``SoftCappedLinear`` LM head
   (``logits = cap * tanh(z * mul / cap)``, or ``z * mul`` without a cap) inside
   the kernel; the defaults are the identity, i.e. a plain ``Linear`` head.
+  ``fwd_block_sizes`` optionally gives the forward its own ``(b, h, v)`` tiles
+  (the backward keeps ``b/h/v_block_size``).
   """
   if not isinstance(pred, tuple) or len(pred) != 2:
     raise ValueError("Pallas loss requires (x, weights) as input")
@@ -99,6 +102,7 @@ def pallas_cross_entropy_loss(
       v_block_size=v_block_size,
       soft_cap=soft_cap,
       output_multiplier=output_multiplier,
+      fwd_block_sizes=fwd_block_sizes,
   )
   return loss_sum - ignored.sum().to(loss_sum.dtype) * math.log(weights.shape[-1])
 
@@ -135,6 +139,14 @@ class PallasCrossEntropyLoss(components_loss.BaseLoss):
 
     Mirrors ``SoftCappedLinear.output_multiplier``.
     """
+    fwd_block_sizes: tuple[int, int, int] | None = None
+    """Forward-only ``(b, h, v)`` tiles of the fused kernel.
+
+    ``None`` uses ``b/h/v_block_size`` for both passes. The backward's larger
+    VMEM footprint bounds those tiles, so the forward can often use bigger
+    ones (e.g. ``(1024, 1024, 4096)``). The backward re-tiles the forward's
+    unpadded LSE residual, so the batch tile may differ too.
+    """
 
   def __init__(
       self,
@@ -151,6 +163,7 @@ class PallasCrossEntropyLoss(components_loss.BaseLoss):
         v_block_size=config.v_block_size,
         soft_cap=config.soft_cap,
         output_multiplier=config.output_multiplier,
+        fwd_block_sizes=config.fwd_block_sizes,
     )
     self.implementation = config.implementation
     self.b_block_size = config.b_block_size
@@ -158,6 +171,7 @@ class PallasCrossEntropyLoss(components_loss.BaseLoss):
     self.v_block_size = config.v_block_size
     self.soft_cap = config.soft_cap
     self.output_multiplier = config.output_multiplier
+    self.fwd_block_sizes = config.fwd_block_sizes
     self._maybe_compile(compile_config)
 
 

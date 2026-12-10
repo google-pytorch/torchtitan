@@ -10,6 +10,7 @@ import pytest
 import torch  # isort: skip
 import spmd_types as spmd
 
+from torchtitan.config.override import apply_overrides, OverrideConfig
 from torchtitan.distributed.parallel_dims import MeshAxisName
 from torchtitan.experiments.tpu.components.grouped_experts import (
     _native_weight_sharding,
@@ -25,6 +26,12 @@ from torchtitan.experiments.tpu.qwen3.config_registry import (
 )
 from torchtitan.models.common.moe import GroupedExperts
 from torchtitan.protocols.sharding import ShardingConfig
+
+
+_FUSED_DINPUT_OVERRIDE = (
+    "torchtitan.experiments.tpu.components.grouped_experts."
+    "paired_grouped_mm_fused_dinput"
+)
 
 
 def _build_experts(
@@ -237,8 +244,9 @@ def test_paired_grouped_mm_validates_supported_configuration():
     )
 
 
-def test_paired_grouped_mm_forwards_tgmm_tile_k():
-    """The K tile configured on the experts must reach the paired kernel.
+@pytest.mark.parametrize("fused_dinput", [False, True])
+def test_paired_grouped_mm_forwards_tgmm_tile_k(fused_dinput):
+    """The K tile and dInput mode configured on the experts reach the kernel.
 
     Construction and the kernel's own tests each pass on their own if this
     wiring is lost; only a forward with the kernel stubbed out can see the
@@ -251,6 +259,7 @@ def test_paired_grouped_mm_forwards_tgmm_tile_k():
         use_pallas_grouped_mm=True,
         use_pallas_paired_grouped_mm=True,
         pallas_grouped_mm_tgmm_tiling=(128, 8, 0),
+        pallas_paired_grouped_mm_fused_dinput=fused_dinput,
     ).build()
     for param in experts.parameters():
         torch.nn.init.normal_(param, std=0.02)
@@ -278,9 +287,33 @@ def test_paired_grouped_mm_forwards_tgmm_tile_k():
     paired.assert_called_once()
     assert paired.call_args.kwargs["tgmm_tile_m"] == 128
     assert paired.call_args.kwargs["tgmm_tile_k"] == 8
+    assert paired.call_args.kwargs["fused_dinput"] is fused_dinput
     # The down projection stays on the unpaired kernel and gets the full tuple.
     unpaired.assert_called_once()
     assert unpaired.call_args.kwargs["tgmm_tiling"] == (128, 8, 0)
+
+
+@pytest.mark.parametrize(
+    "entry, want",
+    [
+        (_FUSED_DINPUT_OVERRIDE, True),
+        ((_FUSED_DINPUT_OVERRIDE, {"enabled": True}), True),
+        ((_FUSED_DINPUT_OVERRIDE, {"enabled": False}), False),
+    ],
+)
+def test_paired_grouped_mm_fused_dinput_override(entry, want):
+    """``override.imports`` reaches every TPU expert config; default is off."""
+    model = qwen3_moe_30b_fsdp_only_full_ac_benchmark().model_spec.model
+
+    def values():
+        return [
+            e.pallas_paired_grouped_mm_fused_dinput
+            for _, e, _, _ in model.traverse(TpuGroupedExperts.Config)
+        ]
+
+    assert values() and not any(values())
+    apply_overrides(OverrideConfig(imports=[entry]), model)
+    assert values() == [want] * len(values())
 
 
 @pytest.mark.parametrize("transposed", [False, True])

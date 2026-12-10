@@ -19,6 +19,7 @@ Note there are 2 ways of compiling the optimizer graph on TPU:
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -28,7 +29,7 @@ from typing import Any, cast, NamedTuple
 
 import torch
 from torch import nn
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Replicate
 
 from torchtitan.components.data.types import TrainingMicrobatch
 from torchtitan.components.loss import ChunkedLossWrapper
@@ -45,6 +46,7 @@ from torchtitan.experiments.graph_trainer.trainer import (
     GraphTrainer,
     GraphTrainingEngine,
 )
+from torchtitan.experiments.tpu import goodput
 from torchtitan.experiments.tpu import workarounds
 from torchtitan.experiments.tpu.compiled_optimizers.separate_graph import (
     apply_compiled_optimizer,
@@ -130,6 +132,8 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         # and total routes as one extra output, kept here for logging. Enabled
         # once the model is built (``_initialize_model``).
         self._ep_drop_stats_L2: torch.Tensor | None = None
+        # `ep_overflow_mode="chunked"` layers: routes their overflow tail ran.
+        self._ep_overflow_L: torch.Tensor | None = None
         self._ep_drop_stats_enabled = False
 
     def _initialize_model(
@@ -243,13 +247,14 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         return configure_ep_drop_stats(self.model_parts, enabled=True)
 
     def _pop_ep_drop_stat_outputs(self, outputs: Any) -> Any:
-        """Unwraps ``_with_ep_drop_stat_outputs``'s ``(outputs, stats)`` pair.
+        """Unwraps ``_with_ep_drop_stat_outputs``'s ``(outputs, stats, overflow)``.
 
         Keeps the stats for logging and returns the step's own outputs.
         """
         if not self._ep_drop_stats_enabled:
             return outputs
-        outputs, self._ep_drop_stats_L2 = outputs
+        outputs, self._ep_drop_stats_L2, overflow = outputs
+        self._ep_overflow_L = overflow[0] if overflow else None
         return outputs
 
     def _maybe_log_ep_drop_stats(self) -> torch.Tensor | None:
@@ -265,14 +270,21 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         if not self._ep_drop_stats_enabled:
             return None
         local_L2 = self._ep_drop_stats_L2
+        overflow_L = getattr(self, "_ep_overflow_L", None)
         if local_L2 is None:
             # Untraced step (compile.mode is not aot_fx_trace): the forward
             # left the counts on the MoE layers.
             from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
                 collect_ep_drop_stat_tensors,
+                collect_ep_overflow_stat_tensors,
             )
 
             (local_L2,) = collect_ep_drop_stat_tensors(self.model_parts)
+            overflow = collect_ep_overflow_stat_tensors(self.model_parts)
+            overflow_L = overflow[0] if overflow else None
+        if overflow_L is not None and overflow_L.shape[0] != local_L2.shape[0]:
+            # Only some layers are chunked: no per-layer column to attach.
+            overflow_L = None
         with torch.no_grad():
             # A rank counts dropped routes for the rows it receives and total
             # routes for the tokens it sends, so the sum must span every rank
@@ -290,11 +302,20 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 if self.parallel_dims.ep_enabled
                 else None
             )
-            global_L2 = dist_utils.dist_sum_tensor(
-                local_L2.detach().to(torch.int64),
+            local_counts = local_L2.detach().to(torch.int64)
+            if overflow_L is not None:
+                # Sum the overflow routes in the same all-reduce, as a third
+                # column, and split them off afterwards.
+                local_counts = torch.cat(
+                    [local_counts, overflow_L.detach().to(torch.int64)[:, None]],
+                    dim=1,
+                )
+            global_counts = dist_utils.dist_sum_tensor(
+                local_counts,
                 loss_mesh,
                 extra_pg=tp_mesh.get_group() if tp_mesh is not None else None,
             ).cpu()
+            global_L2 = global_counts[:, :2]
         dropped_L = global_L2[:, 0].to(torch.float64)
         routes_L = global_L2[:, 1].to(torch.float64)
         total_dropped = int(global_L2[:, 0].sum().item())
@@ -316,6 +337,17 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             f"layers_with_drops={int((dropped_L > 0).sum().item())}"
             f"/{global_L2.shape[0]}"
         )
+        if overflow_L is not None:
+            # Chunked overflow drops nothing; this is the tail's depth.
+            overflow_routes_L = global_counts[:, 2].to(torch.float64)
+            overflow_rates = overflow_routes_L / routes_L.clamp_min(1.0) * 100.0
+            logger.info(
+                f"[ep_capacity] step={self.step} "
+                f"overflow_routes={int(global_counts[:, 2].sum().item())}"
+                f"/{total_routes} "
+                f"max_layer_overflow={float(overflow_rates.max().item()):.4f}% "
+                f"(moe_layer={int(overflow_rates.argmax().item())})"
+            )
         return global_L2
 
     def _register_optimizer_buffers(self) -> None:
@@ -464,7 +496,13 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         # Sum, not assign, so gradient accumulation keeps every microbatch.
         # Each microbatch loss is divided by the whole step's token count, so
         # the sum is the full-batch mean.
-        accumulate_param_grads_(*_unique_param_grads(params, outputs.grads))
+        uniq_params, uniq_grads = _unique_param_grads(params, outputs.grads)
+        if self.config.compile.foreach_grad_accum:
+            _accumulate_param_grads_foreach_(
+                uniq_params, uniq_grads, accumulate_param_grads_
+            )
+        else:
+            accumulate_param_grads_(uniq_params, uniq_grads)
 
         return outputs.loss
 
@@ -568,6 +606,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
 
         outputs = self._pop_ep_drop_stat_outputs(outputs)
         self.last_loss_metrics = outputs.loss_metrics
+        self._last_grad_norm = outputs.grad_norm
         if self._collect_moe_routing_metrics:
             set_moe_routing_metric_tensors([model], list(outputs.routing_metrics))
 
@@ -637,18 +676,22 @@ def _with_ep_drop_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
     """Returns ``step_fn`` with the MoE layers' EP drop stats as an extra output.
 
     The step's own outputs (a ``FwdBwdOutputs`` / ``FwdBwdAdamWOutputs``) stay
-    nested as the first element of a ``(outputs, stats)`` pair, so the traced
-    output spec rebuilds them with their field names, and
-    ``TpuGraphTrainingEngine._pop_ep_drop_stat_outputs`` unwraps the pair.
+    nested as the first element of an ``(outputs, stats, overflow)`` triple
+    (``overflow`` is ``[overflow_L]`` for chunked overflow, else ``[]``), so
+    the traced output spec rebuilds them with their field names, and
+    ``TpuGraphTrainingEngine._pop_ep_drop_stat_outputs`` unwraps the triple.
     """
     from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
         collect_ep_drop_stat_tensors,
+        collect_ep_overflow_stat_tensors,
     )
 
     def step_with_ep_drop_stats(inputs, labels, global_valid_tokens, extra_kwargs):
         outputs = step_fn(inputs, labels, global_valid_tokens, extra_kwargs)
         (stats_L2,) = collect_ep_drop_stat_tensors([model])
-        return outputs, stats_L2
+        # `[overflow_L]` with `ep_overflow_mode="chunked"`, else `[]`.
+        overflow = collect_ep_overflow_stat_tensors([model])
+        return outputs, stats_L2, overflow
 
     return step_with_ep_drop_stats
 
@@ -805,6 +848,11 @@ class FwdBwdAdamWOutputs(NamedTuple):
     routing_metrics: Sequence[torch.Tensor]
     # The loss function's metrics (``{}`` for the built-in losses).
     loss_metrics: Any
+    # Total L2 norm of the gradients before clipping, as the out-of-graph
+    # optimizer path logs it, or ``None`` when clipping is disabled. Always a
+    # plain (globally reduced) ``torch.Tensor`` since gradients may span
+    # multiple DeviceMeshes.
+    grad_norm: torch.Tensor | None
 
 
 def _make_fwd_bwd_adamw_fn(
@@ -853,14 +901,52 @@ def _make_fwd_bwd_adamw_fn(
             loss, zip(param_fqns, canonical_params, strict=True)
         )
 
+        total_norm: torch.Tensor | None = None
         if max_norm is not None and max_norm > 0.0:
-            total_norm = torch.linalg.vector_norm(
-                torch.stack([torch.linalg.vector_norm(g) for g in grads]),
-                2.0,
+            # Gradients may span multiple DeviceMeshes (e.g. dense fsdp vs
+            # expert efsdp×ep). Group per-grad norms by DeviceMesh and reduce
+            # once per mesh via full_tensor() so aten.stack never mixes
+            # distinct meshes and only O(num_meshes) collectives are traced,
+            # then re-wrap clip_coef_clamped onto each grad's mesh.
+            norms_by_mesh: dict[int | None, list[torch.Tensor]] = {}
+            for g in grads:
+                key = id(g.device_mesh) if isinstance(g, DTensor) else None
+                norms_by_mesh.setdefault(key, []).append(
+                    torch.linalg.vector_norm(g, dtype=torch.float32)
+                )
+            mesh_norms = []
+            for mesh_grad_norms in norms_by_mesh.values():
+                mn = torch.linalg.vector_norm(
+                    torch.stack(mesh_grad_norms),
+                    2.0,
+                )
+                if isinstance(mn, DTensor):
+                    mn = mn.full_tensor()
+                mesh_norms.append(mn)
+            total_norm = (
+                mesh_norms[0]
+                if len(mesh_norms) == 1
+                else torch.linalg.vector_norm(torch.stack(mesh_norms), 2.0)
             )
             clip_coef = max_norm / (total_norm + _GRAD_CLIP_EPS)
             clip_coef_clamped = torch.clamp(clip_coef, max=_GRAD_CLIP_MAX_SCALE)
-            grads = tuple(g * clip_coef_clamped for g in grads)
+            mesh_clip: dict[int, torch.Tensor] = {}
+            scaled_grads = []
+            for g in grads:
+                if isinstance(g, DTensor):
+                    mesh = g.device_mesh
+                    c = mesh_clip.get(id(mesh))
+                    if c is None:
+                        c = DTensor.from_local(
+                            clip_coef_clamped,
+                            mesh,
+                            tuple(Replicate() for _ in range(mesh.ndim)),
+                        )
+                        mesh_clip[id(mesh)] = c
+                    scaled_grads.append(g * c)
+                else:
+                    scaled_grads.append(g * clip_coef_clamped)
+            grads = tuple(scaled_grads)
 
         exp_avgs = [
             _get_optstate_buffer(model, fqn, "exp_avg") for fqn in param_fqns
@@ -896,9 +982,81 @@ def _make_fwd_bwd_adamw_fn(
             new_steps[0],
             routing_metrics,
             loss_metrics,
+            total_norm.detach() if total_norm is not None else None,
         )
 
     return fwd_bwd_adamw
+
+
+def _accumulate_param_grads_foreach_(
+    params: Sequence[torch.Tensor],
+    grads: Sequence[torch.Tensor | None],
+    fallback_fn: Callable[..., None],
+) -> None:
+    """Accumulates ``grads`` into ``param.grad`` with ``torch._foreach_add_``.
+
+    Pairs whose existing ``param.grad`` matches ``grad`` in (local) shape,
+    stride, dtype, device and DTensor mesh/placements are summed in place, one
+    ``_foreach_add_`` per ``(device, dtype)`` group. Everything else (no
+    ``param.grad`` yet, or any layout mismatch) goes to ``fallback_fn``, which
+    must have ``accumulate_param_grads_``'s semantics.
+    """
+    fallback_params: list[torch.Tensor] = []
+    fallback_grads: list[torch.Tensor | None] = []
+    grouped_dst: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = (
+        collections.defaultdict(list)
+    )
+    grouped_src: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = (
+        collections.defaultdict(list)
+    )
+    for param, grad in zip(params, grads, strict=True):
+        if grad is None:
+            continue
+        p_grad = param.grad
+        if p_grad is None:
+            fallback_params.append(param)
+            fallback_grads.append(grad)
+            continue
+        if isinstance(p_grad, DTensor) and isinstance(grad, DTensor):
+            if (
+                p_grad.device_mesh == grad.device_mesh
+                and p_grad.placements == grad.placements
+            ):
+                dst_t = p_grad._local_tensor
+                src_t = grad._local_tensor
+                if (
+                    dst_t.shape == src_t.shape
+                    and dst_t.stride() == src_t.stride()
+                    and dst_t.dtype == src_t.dtype
+                    and dst_t.device == src_t.device
+                ):
+                    key = (dst_t.device, dst_t.dtype)
+                    grouped_dst[key].append(dst_t)
+                    grouped_src[key].append(src_t)
+                    continue
+            fallback_params.append(param)
+            fallback_grads.append(grad)
+        elif not isinstance(p_grad, DTensor) and not isinstance(grad, DTensor):
+            if (
+                p_grad.shape == grad.shape
+                and p_grad.stride() == grad.stride()
+                and p_grad.dtype == grad.dtype
+                and p_grad.device == grad.device
+            ):
+                key = (p_grad.device, p_grad.dtype)
+                grouped_dst[key].append(p_grad)
+                grouped_src[key].append(grad)
+                continue
+            fallback_params.append(param)
+            fallback_grads.append(grad)
+        else:
+            fallback_params.append(param)
+            fallback_grads.append(grad)
+
+    for key, dst_list in grouped_dst.items():
+        torch._foreach_add_(dst_list, grouped_src[key])
+    if fallback_params:
+        fallback_fn(fallback_params, fallback_grads)
 
 
 def _dump_weight_stats(model_parts) -> None:

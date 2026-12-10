@@ -6,6 +6,7 @@ from typing import Annotated, Any, Literal
 import tyro
 
 import torchtitan.config
+from torchtitan.experiments.tpu.goodput import config as goodput_config
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.distributed.cp_attention import validate_tpu_context_parallel
 import torchtitan.trainer
@@ -52,12 +53,29 @@ class TPUConfig:
   ] | None = None
   ep_scale_before_down_proj: bool | None = None
   ep_capacity_factor: float | None = None
+  # `ep_overflow_mode`: "drop" (the dispatcher default) drops routes past the
+  # capacity; "chunked" runs them in extra capacity-sized windows inside a
+  # while loop that runs zero iterations without overflow, so nothing is
+  # dropped (ring_of_experts only). None keeps the dispatcher's mode.
+  ep_overflow_mode: Literal["drop", "chunked"] | None = None
   ep_token_chunks: int | None = None
   ep_max_inflight_chunks: int | None = None
   # False sums each layer's cross-chunk expert dWeights in BF16 instead of FP32.
   ep_chunk_dw_fp32: bool | None = None
   # False switches paired W1+W3 Pallas grouped matmuls to unpaired under EP.
   ep_paired_grouped_mm: bool | None = None
+  # True runs the Ring-of-Experts token all-gather and combine reduce-scatter
+  # on the TensorCore kernels' 3D `[T, D // 128, 128]` token view, so XLA
+  # relayouts only rank-local tokens instead of the all-gathered buffer;
+  # False forces the 2D `[T, D]` view. None keeps the dispatcher's setting,
+  # by default automatic: a tile-padding rule that picks 3D iff
+  # `(D // 128) % packed_row_tile == 0` (16 for BF16, 8 for FP32) to avoid
+  # padded ICI bytes. It is not a general performance rule: models where 3D
+  # pads (e.g. BF16 D = 7168) may still prefer forcing True if the relayout
+  # savings outweigh the padding.
+  ep_roe_3d_tokens: bool | None = None
+  # Override the Ring-of-Experts gather-reduce token block size.
+  ep_roe_reduce_block_size: int | None = None
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]
@@ -247,6 +265,46 @@ class SplashAttentionKernelConfig:
   sa_q_layout: str = "HEAD_DIM_MINOR"
   sa_k_layout: str = "HEAD_DIM_MINOR"
   sa_v_layout: str = "HEAD_DIM_MINOR"
+  # The fields below tune the SplashAttention module that
+  # use_splash_attention_kernel patches in (kernels/splash_attention.py).
+  # Defaults keep its behavior unchanged.
+  # Dispatch SplashAttention to the Tokamax kernel, keeping its per-call block
+  # sizes and per-row batching. Unlike use_tokamax_splash_attention_kernel
+  # (a separate patch with fixed tiles), the Tokamax tiles here are picked per
+  # call from the sequence length, the *_override fields and
+  # sa_max_compute_block; sa_q/k/v_layout, use_vmap_bwd, use_batch_loop_fwd and
+  # use_transposed_bwd also apply. Needs use_splash_attention_kernel=True.
+  sa_use_tokamax: bool = False
+  # Cap on the per-call block size SplashAttention picks for auto block sizes
+  # (None: 512, or 2048 on the Tokamax path).
+  sa_max_block: int | None = None
+  # Cap on the *_compute blocks of the per-call block sizes; rounded down to a
+  # power of two dividing the block. Non-positive means the default.
+  sa_max_compute_block: int = 1024
+  # Per-call block size overrides. A value that is None, non-positive or does
+  # not divide the sequence length is ignored. On the JAX splash path only
+  # sa_block_q_override and sa_block_kv_dkv_override apply.
+  sa_block_q_override: int | None = None
+  sa_block_kv_override: int | None = None
+  sa_block_q_dkv_override: int | None = None
+  sa_block_kv_dkv_override: int | None = None
+  sa_block_kv_dkv_compute_override: int | None = None
+  # Causal attention with no window and sequences longer than this uses a
+  # sliding window of this many tokens, so blocks no document can span are
+  # skipped. WARNING: only correct if every packed document is at most this
+  # long; a longer document silently loses the context before the window
+  # (wrong attention, no error). Leave None unless the data guarantees it.
+  sa_max_doc_len: int | None = None
+  # sa_use_tokamax only: query heads per KV head processed as one forward tile
+  # (None: 4, unlike sa_num_stacked_q_heads, which the Tokamax patch uses).
+  sa_tokamax_num_stacked_q_heads: int | None = None
+  # Tokamax SplashConfig knobs, for both Tokamax paths. None / False keeps the
+  # Tokamax default.
+  sa_tokamax_dq_reduction_steps: int | None = None
+  sa_tokamax_use_experimental_scheduler: bool = False
+  # Experimental scheduler for the forward only.
+  sa_tokamax_fwd_use_experimental_scheduler: bool = False
+  sa_tokamax_dkv_reuse_scaled_q: bool = False
 
 
 @dataclasses.dataclass
@@ -418,6 +476,10 @@ class TPUTrainerConfig(BaseTPUTrainerConfig):
       default_factory=TpuTrainerCompileConfig
   )
   tpu_config: TPUConfig = dataclasses.field(default_factory=TPUConfig)
+  # Goodput recording/monitoring; only the graph trainer is instrumented.
+  goodput: goodput_config.GoodputConfig = dataclasses.field(
+      default_factory=goodput_config.GoodputConfig
+  )
 
   def __post_init__(self):
     super(TPUTrainerConfig, self).__post_init__()

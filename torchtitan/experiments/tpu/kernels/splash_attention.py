@@ -4,6 +4,7 @@ Wraps JAX's splash_attention_kernel for use with PyTorch tensors on TPU.
 Uses torch_tpu._internal.pallas.custom_jax_kernel() to bridge JAX -> PyTorch.
 """
 
+import dataclasses
 import functools
 import hashlib
 import logging
@@ -27,6 +28,11 @@ from torchtitan.experiments.tpu.distributed.headtail import (
     make_cp_segment_ids,
     make_headtail_splash_mask,
     slice_cp_mask_info,
+)
+from torchtitan.experiments.tpu.components import unflatten_shim
+from torchtitan.experiments.tpu.components.remat_regions import (
+    ATTENTION_INNER_ATTENTION,
+    annotate_region,
 )
 from torchtitan.models.common.attention import segment_ids_from_positions
 
@@ -637,12 +643,62 @@ def splash_sdpa(
     # head dimension to be squeezed.
     k = torch.squeeze(k, dim=1)
     v = torch.squeeze(v, dim=1)
-  result, _ = torch_fwd_fn(q, k, v, segment_ids, cp_rank)
+  # The region lets a scan body's memory policy keep the output and LSE.
+  with annotate_region(ATTENTION_INNER_ATTENTION):
+    result, _ = torch_fwd_fn(q, k, v, segment_ids, cp_rank)
   result = typing.cast(torch.Tensor, result)
 
   if result.dtype != input_dtype:
     result = result.to(input_dtype)
   return result
+
+
+@functools.cache
+def _warn_tokamax_ignored_blocks_once(
+    ignored: tuple[tuple[str, int, int], ...],
+) -> None:
+  logger.warning(
+      "splash_attention_kernel.sa_use_tokamax: the Tokamax path sizes its"
+      " blocks from sa_max_block / sa_max_compute_block and the"
+      " sa_block_*_override fields; ignoring the recipe's %s.",
+      ", ".join(f"sa_{n}={v} (using {u})" for n, v, u in ignored),
+  )
+
+
+@functools.cache
+def _warn_tokamax_fused_bwd_once() -> None:
+  logger.warning(
+      "splash_attention_kernel.sa_use_tokamax: Tokamax SplashAttention only"
+      " implements the fused backward; ignoring use_fused_bwd_kernel=False"
+      " (and block_q_dq / block_kv_dq)."
+  )
+
+
+def _fit_block(value: int, seq_len: int) -> int:
+  """``value`` capped at ``seq_len``, shrunk until it divides ``seq_len``.
+
+  A value that does not divide ``seq_len`` is replaced by the largest power of
+  two <= it that does, so the result is always a valid block size.
+  """
+  value = max(1, min(value, seq_len))
+  if seq_len % value == 0:
+    return value
+  block = 1 << (value.bit_length() - 1)
+  while seq_len % block:
+    block //= 2
+  return block
+
+
+def _override_block(value: Optional[int], default: int, seq_len: int) -> int:
+  """Block size ``value``, or ``default`` if unset/invalid.
+
+  Values that are None, non-positive or do not divide ``seq_len`` fall back to
+  ``default``. The result is capped at ``seq_len`` and always divides it (see
+  ``_fit_block``).
+  """
+  if value is None or value <= 0 or seq_len % min(value, seq_len) != 0:
+    value = default
+  return _fit_block(value, seq_len)
 
 
 def splash_block_size_for(
@@ -673,6 +729,33 @@ _SPLASH_BLOCK_KWARGS = (
 )
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class SplashKnobs:
+  """SplashAttention tuning knobs; defaults keep its default behavior.
+
+  Built from the ``sa_*`` fields of SplashAttentionKernelConfig (see
+  ``splash_knobs_from_config`` in workarounds.py), which documents each one.
+  """
+
+  use_tokamax: bool = False
+  max_block: Optional[int] = None
+  max_compute_block: int = 1024
+  block_q_override: Optional[int] = None
+  block_kv_override: Optional[int] = None
+  block_q_dkv_override: Optional[int] = None
+  block_kv_dkv_override: Optional[int] = None
+  block_kv_dkv_compute_override: Optional[int] = None
+  max_doc_len: Optional[int] = None
+  # Tokamax path only.
+  tokamax_num_stacked_q_heads: Optional[int] = None
+  use_batch_loop_fwd: bool = False
+  use_transposed_bwd: bool = False
+  tokamax_dq_reduction_steps: Optional[int] = None
+  tokamax_use_experimental_scheduler: bool = False
+  tokamax_fwd_use_experimental_scheduler: bool = False
+  tokamax_dkv_reuse_scaled_q: bool = False
+
+
 class SplashAttention(nn.Module):
   """Inner attention using custom Splash Attention Pallas kernel.
 
@@ -689,6 +772,7 @@ class SplashAttention(nn.Module):
       local_window_size: Optional[int] = None,
       original_module: Optional[nn.Module] = None,
       auto_block_size: bool = False,
+      knobs: Optional[SplashKnobs] = None,
       **sa_kwargs,
   ) -> None:
     super().__init__()
@@ -696,6 +780,7 @@ class SplashAttention(nn.Module):
     self.local_window_size = local_window_size
     self.original_module = original_module
     self.auto_block_size = auto_block_size
+    self.knobs = knobs if knobs is not None else SplashKnobs()
     self.sa_kwargs = sa_kwargs
 
   def forward(
@@ -716,7 +801,16 @@ class SplashAttention(nn.Module):
     was_3d = q.dim() == 3
     seq_len = q.shape[0] if was_3d else q.shape[1]
     causal = is_causal if is_causal is not None else self.is_causal
-    block = splash_block_size_for(seq_len) if self.auto_block_size else None
+    knobs = self.knobs
+    # knobs.max_block overrides the auto block size cap only when set, so
+    # callers that rebind splash_block_size_for's default keep theirs.
+    max_block = knobs.max_block or 0
+    block_kwargs = {"max_block_size": max_block} if max_block > 0 else {}
+    block = (
+        splash_block_size_for(seq_len, **block_kwargs)
+        if self.auto_block_size
+        else None
+    )
     # Fall back to the original module on CPU, for sequences too short for the
     # Pallas kernel, or when no block size divides the sequence length.
     if (
@@ -771,6 +865,154 @@ class SplashAttention(nn.Module):
     if segment_ids is not None and segment_ids.dim() == 1:
       segment_ids = segment_ids.unsqueeze(0)
 
+    unflattened_slots = False
+    orig_seq_len = seq_len
+    if cp_rank is None and q.shape[0] == 1:
+      # Rows set by set_unflatten_seq_len are independent sequences: run them
+      # as a [num_rows, row_len] batch so attention never crosses rows.
+      row_len = unflatten_shim.get_unflatten_seq_len()
+      # A row needs a valid block whether or not the block size is automatic:
+      # with fixed (recipe) blocks, every one of them must divide the row.
+      row_ok = row_len is not None and (
+          splash_block_size_for(row_len, **block_kwargs) != 0
+      )
+      if row_ok and not self.auto_block_size:
+        row_ok = all(
+            row_len % int(self.sa_kwargs[name]) == 0
+            for name in _SPLASH_BLOCK_KWARGS
+            if self.sa_kwargs.get(name)
+        )
+      if row_ok and seq_len > row_len and seq_len % row_len == 0:
+        num_slots = seq_len // row_len
+        q = q.reshape(num_slots, row_len, q.shape[2], q.shape[3])
+        k = k.reshape(num_slots, row_len, k.shape[2], k.shape[3])
+        v = v.reshape(num_slots, row_len, v.shape[2], v.shape[3])
+        if segment_ids is not None:
+          segment_ids = segment_ids.reshape(num_slots, row_len)
+        seq_len = row_len
+        if self.auto_block_size:
+          block = splash_block_size_for(row_len, **block_kwargs)
+        unflattened_slots = True
+
+    # Cap on the *_compute blocks; a cap that does not divide a block is
+    # rounded down to a power of two that does (see _fit_block).
+    max_compute_block = knobs.max_compute_block
+    if max_compute_block <= 0:
+      max_compute_block = 1024
+
+    # sa_max_doc_len: causal attention without a window, over rows longer than
+    # max_doc_len, runs with a max_doc_len sliding window so blocks no document
+    # can span are skipped. Only correct if every packed document is at most
+    # max_doc_len tokens long (longer documents silently lose earlier context).
+    # Compared against the KV length: under KV all-gather CP the queries are a
+    # shard but the mask spans the gathered keys.
+    eff_window = self.local_window_size
+    max_doc_len = knobs.max_doc_len or 0
+    if (
+        causal
+        and eff_window is None
+        and max_doc_len > 0
+        and k.shape[1] > max_doc_len
+    ):
+      eff_window = max_doc_len
+
+    if knobs.use_tokamax:
+      # pylint: disable-next=g-import-not-at-top
+      from torchtitan.experiments.tpu.kernels import tokamax_splash_attention
+
+      tk_block = block or splash_block_size_for(
+          seq_len, max_block_size=max_block or 2048
+      )
+      tk_block = min(tk_block or seq_len, seq_len)
+      tk_bq = _override_block(knobs.block_q_override, tk_block, seq_len)
+      tk_bkv = _override_block(knobs.block_kv_override, tk_block, seq_len)
+      tk_comp = _fit_block(max_compute_block, tk_bkv)
+      tk_bq_dkv = _override_block(knobs.block_q_dkv_override, tk_bkv, seq_len)
+      tk_bkv_dkv = _override_block(
+          knobs.block_kv_dkv_override, tk_bkv, seq_len
+      )
+      tk_dkv_comp = _override_block(
+          knobs.block_kv_dkv_compute_override, tk_comp, tk_bkv_dkv
+      )
+      # Seed the backward settings and layouts from the caller's splash kwargs
+      # (the recipe's sa_* values) so they are not silently overridden.
+      # Tokamax SplashAttention only
+      # implements the fused backward (its config rejects
+      # use_fused_bwd_kernel=False), so this branch always uses it and ignores
+      # the unfused-only block_q_dq / block_kv_dq.
+      sa = self.sa_kwargs
+      # The warnings run eagerly only: logging inside a torch.compile
+      # (fullgraph=True) trace would break the graph.
+      warn = not torch.compiler.is_compiling()
+      if warn and not sa.get("use_fused_bwd_kernel", True):
+        _warn_tokamax_fused_bwd_once()
+      ignored_blocks = tuple(
+          (name, sa[name], used)
+          for name, used in (
+              ("block_q", tk_bq),
+              ("block_kv", tk_bkv),
+              ("block_kv_compute", tk_comp),
+              ("block_q_dkv", tk_bq_dkv),
+              ("block_kv_dkv", tk_bkv_dkv),
+              ("block_kv_dkv_compute", tk_dkv_comp),
+          )
+          if sa.get(name) is not None and sa[name] != used
+      )
+      if warn and ignored_blocks:
+        _warn_tokamax_ignored_blocks_once(ignored_blocks)
+      # Stacked query heads must divide the query-to-KV head ratio; the
+      # default 4 is reduced to a divisor (1 for MHA).
+      q_per_kv = max(1, q.shape[2] // max(1, k.shape[2]))
+      num_stacked_q_heads = (
+          knobs.tokamax_num_stacked_q_heads
+          or sa.get("num_stacked_q_heads")
+          or math.gcd(4, q_per_kv)
+      )
+      tokamax_splash_attention.TokamaxConfig.update(
+          block_q=tk_bq,
+          block_kv=tk_bkv,
+          block_kv_compute=tk_comp,
+          block_q_dkv=tk_bq_dkv,
+          block_kv_dkv=tk_bkv_dkv,
+          block_kv_dkv_compute=tk_dkv_comp,
+          q_layout=sa.get("q_layout") or "HEAD_DIM_MINOR",
+          k_layout=sa.get("k_layout") or "HEAD_DIM_MINOR",
+          v_layout=sa.get("v_layout") or "HEAD_DIM_MINOR",
+          use_fused_bwd_kernel=True,
+          use_vmap_bwd=bool(sa.get("use_vmap_bwd", False)),
+          num_stacked_q_heads=num_stacked_q_heads,
+          use_batch_loop_fwd=knobs.use_batch_loop_fwd,
+          use_transposed_bwd=knobs.use_transposed_bwd,
+          use_experimental_scheduler=knobs.tokamax_use_experimental_scheduler,
+          fwd_use_experimental_scheduler=(
+              knobs.tokamax_fwd_use_experimental_scheduler
+          ),
+          dkv_reuse_scaled_q=knobs.tokamax_dkv_reuse_scaled_q,
+      )
+      # TokamaxConfig.update skips None, so set this one directly: None (the
+      # Tokamax default) must replace a value an earlier call left behind.
+      tokamax_splash_attention.TokamaxConfig.dq_reduction_steps = (
+          knobs.tokamax_dq_reduction_steps
+      )
+      out = tokamax_splash_attention.splash_sdpa(
+          q,
+          k,
+          v,
+          segment_ids=segment_ids,
+          cp_rank=cp_rank,
+          scale=scale,
+          is_causal=causal,
+          local_window_size=eff_window,
+          enable_gqa=enable_gqa,
+      )
+      if unflattened_slots:
+        out = out.reshape(1, orig_seq_len, out.shape[2], out.shape[3])
+      if was_3d:
+        out = out.squeeze(0)
+      if q_is_dt:
+        out = DTensor.from_local(out, q_mesh, q_placements)
+      return out
+
     # TorchTitan passes tensors as (B, S, H, D). However, the splash_sdpa
     # Pallas kernel expects (B, H, S, D). We transpose them here to match the
     # kernel's expected layout.
@@ -780,7 +1022,21 @@ class SplashAttention(nn.Module):
 
     extra_sa_kwargs = dict(self.sa_kwargs)
     if block:
-      extra_sa_kwargs.update({name: block for name in _SPLASH_BLOCK_KWARGS})
+      for name in _SPLASH_BLOCK_KWARGS:
+        if name.endswith("_compute"):
+          extra_sa_kwargs[name] = _fit_block(max_compute_block, block)
+        else:
+          extra_sa_kwargs[name] = block
+    override_bq = knobs.block_q_override or 0
+    if override_bq > 0 and seq_len % override_bq == 0:
+      extra_sa_kwargs["block_q"] = override_bq
+    override_bkv_dkv = knobs.block_kv_dkv_override or 0
+    if override_bkv_dkv > 0 and seq_len % override_bkv_dkv == 0:
+      extra_sa_kwargs["block_kv_dkv"] = override_bkv_dkv
+      extra_sa_kwargs["block_kv_dkv_compute"] = _fit_block(
+          max_compute_block, override_bkv_dkv
+      )
+
     if cp_rank is not None:
       extra_sa_kwargs["cp_rank"] = cp_rank
 
@@ -791,13 +1047,15 @@ class SplashAttention(nn.Module):
         segment_ids=segment_ids,
         scale=scale,
         is_causal=causal,
-        local_window_size=self.local_window_size,
+        local_window_size=eff_window,
         enable_gqa=enable_gqa,
         **extra_sa_kwargs,
     )
 
     # Transpose back to (B, S, H, D)
     out = out.transpose(1, 2)
+    if unflattened_slots:
+      out = out.reshape(1, orig_seq_len, out.shape[2], out.shape[3])
     if was_3d:
       out = out.squeeze(0)
     if q_is_dt:

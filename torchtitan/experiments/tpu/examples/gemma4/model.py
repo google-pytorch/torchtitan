@@ -475,6 +475,12 @@ class Gemma4MoE(MoE):
         pre_feedforward_layernorm_2: RMSNorm.Config | None = None
 
     def __init__(self, config: Config) -> None:
+        if config.skip_padding_tokens:
+            # `forward` below replaces `MoE.forward`, which implements the skip.
+            raise ValueError(
+                "Gemma4MoE does not support skip_padding_tokens: padded tokens "
+                "are only dropped from the router's expert counts and aux loss"
+            )
         super().__init__(config)
         self.pre_feedforward_layernorm_2 = (
             config.pre_feedforward_layernorm_2.build()

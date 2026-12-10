@@ -78,6 +78,22 @@ def _packed_param_init(
   }
 
 
+def _gather_dim0(tensor: torch.Tensor) -> torch.Tensor:
+  """Gather only a dim-0 shard, keeping placements on every other dim.
+
+  Hooks split/join on dim 0 only, so ranks slice/join their own shards instead
+  of holding, staging, and reloading the full packed weight on every rank.
+  """
+  if not isinstance(tensor, DTensor):
+    return tensor
+  # Shard and _StridedShard are the placements that have a dim attribute.
+  placements = tuple(
+      Replicate() if getattr(p, "dim", None) == 0 else p
+      for p in tensor.placements
+  )
+  return tensor.redistribute(tensor.device_mesh, placements)
+
+
 class TpuPackedQKVLinear(Module):
   """Run contiguous Q/K/V (or Q/K for K=V) projections from one FSDP parameter.
 
@@ -210,12 +226,11 @@ class TpuPackedQKVLinear(Module):
       key = f"{prefix}wqkv_packed.{param}"
       if key not in state_dict:
         continue
-      tensor = state_dict.pop(key)
-      if isinstance(tensor, DTensor):
-        tensor = tensor.redistribute(
-            tensor.device_mesh,
-            [Replicate()] * tensor.device_mesh.ndim,
-        )
+      # Q, K and V are row ranges (dim 0) of the packed weight. A rank that
+      # holds only a dim-0 shard cannot re-interleave them locally, so gather
+      # dim 0. Shards on other dims are kept, so each rank still saves only its
+      # part.
+      tensor = _gather_dim0(state_dict.pop(key))
       tail = tensor.shape[1:]
       parts = [
           tensor[:q_end].reshape(
@@ -241,11 +256,9 @@ class TpuPackedQKVLinear(Module):
       fused_key = f"{prefix}wqkv.{param}"
       logical_keys = [f"{prefix}{name}.{param}" for name in names]
       if fused_key in state_dict:
-        tensor = state_dict.pop(fused_key)
-        if isinstance(tensor, DTensor):
-          tensor = tensor.redistribute(
-              tensor.device_mesh, [Replicate()] * tensor.device_mesh.ndim
-          )
+        # Un-interleaving reshapes dim 0 only; gather dim 0 and keep shards on
+        # other dims so each rank loads only its part.
+        tensor = _gather_dim0(state_dict.pop(fused_key))
         tail = tensor.shape[1:]
         grouped = tensor.reshape(
             module.n_kv_heads, module.r_dim, module.head_dim, *tail
@@ -257,12 +270,10 @@ class TpuPackedQKVLinear(Module):
         if not module.k_eq_v:
           tensors.append(grouped[:, module.heads_per_kv + 1].reshape(-1, *tail))
       elif all(key in state_dict for key in logical_keys):
-        tensors = [state_dict.pop(key) for key in logical_keys]
-        if isinstance(tensors[0], DTensor):
-          placements = [Replicate()] * tensors[0].device_mesh.ndim
-          tensors = [
-              t.redistribute(t.device_mesh, placements) for t in tensors
-          ]
+        # The join below is along dim 0, and a rank's dim-0 shards of Q, K and V
+        # do not add up to its dim-0 shard of the packed weight, so gather dim 0.
+        # Shards on other dims are kept, so each rank loads only its part.
+        tensors = [_gather_dim0(state_dict.pop(key)) for key in logical_keys]
       else:
         continue
       state_dict[f"{prefix}wqkv_packed.{param}"] = torch.cat(

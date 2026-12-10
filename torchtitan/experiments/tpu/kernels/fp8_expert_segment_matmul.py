@@ -96,6 +96,12 @@ def fp8_gmm_fwd_quantized(
     )
 
 
+def _routed_rows(num_rows: int, group_sizes: jax.Array) -> jax.Array:
+    """``[M, 1]`` mask of the rows inside ``group_sizes`` (``row < sum``)."""
+    count = jnp.sum(group_sizes.astype(jnp.int32))
+    return (jnp.arange(num_rows, dtype=jnp.int32) < count)[:, None]
+
+
 def fp8_gmm_bwd_quantized(
     dout: jax.Array,
     lhs_q: jax.Array,
@@ -108,9 +114,18 @@ def fp8_gmm_bwd_quantized(
     rhs_dtype: jnp.dtype,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    """Returns ``(dlhs[M, K], drhs[G, K, N])`` from the forward's FP8 operands."""
+    """Returns ``(dlhs[M, K], drhs[G, K, N])`` from the forward's FP8 operands.
+
+    ``group_sizes`` may sum to less than M, as under expert parallelism, where
+    the rows past the routed count hold stale data (or uninitialized output of
+    the previous GEMM). Those rows reach no output row inside the groups and no
+    weight gradient: dY is zeroed there before any scale is computed, so in
+    particular dW's per-column scale over tokens covers only the routed rows.
+    dlhs rows past the routed count are left undefined, as in the forward.
+    """
     num_groups, k_dim, n_dim = rhs_q.shape
-    dout_f32 = dout.astype(jnp.float32)
+    routed = _routed_rows(dout.shape[0], group_sizes)
+    dout_f32 = jnp.where(routed, dout.astype(jnp.float32), 0.0)
 
     # dX = dY @ W.T contracts over N, along which W is scaled: fold W's column
     # scale into dY so the forward's raw e4m3 W can be used as is.
@@ -130,7 +145,10 @@ def fp8_gmm_bwd_quantized(
 
     # dW = X.T @ dY contracts over tokens, along which X is scaled: fold X's row
     # scale into dY, then give dY one scale per column.
-    drhs_dout, drhs_dout_scale = _quantize(dout_f32 * lhs_scale, BWD_DTYPE, 0)
+    # Masked again after the product: a stale row's lhs_scale can be inf/NaN.
+    drhs_dout, drhs_dout_scale = _quantize(
+        jnp.where(routed, dout_f32 * lhs_scale, 0.0), BWD_DTYPE, 0
+    )
     grad_rhs = call_named(
         tokamax_gmm.tgmm,
         "fp8_moe_tgmm_drhs",

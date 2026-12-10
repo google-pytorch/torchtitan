@@ -44,6 +44,7 @@ from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
     STACK_ATTR,
     with_tpu_stacked_layers,
 )
+from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import ScanFSDPSpec
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import gather_slice
 
 # Imported here so it is not first imported under the mocked `call_backward`
@@ -1267,6 +1268,108 @@ class TestPrequantizedScanBody(unittest.TestCase):
         self.assertIs(params["mlp.w3"], w3)
         # The group's shards are quantized together, concatenated on the last axis.
         torch.testing.assert_close(seen["shard"], torch.cat([w1, w3], dim=-1))
+
+
+class _Fp8Experts(nn.Module):
+    """Opts in to pre-quantized gathers like FP8 `TpuGroupedExperts`."""
+
+    def __init__(self):
+        super().__init__()
+        self.w1 = nn.Parameter(torch.zeros(4, 2))
+        self.w3 = nn.Parameter(torch.zeros(4, 2))
+
+    def scan_prequantize_groups(self):
+        return {"fp8_w13": ("w1", "w3")}
+
+    @staticmethod
+    def scan_prequantize(shard, all_gather):
+        del all_gather
+        return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
+
+
+class TestPeriodicPrequantizedGathers(unittest.TestCase):
+    """FP8 pre-quantized gathers in a periodic (hybrid-layer) scan body."""
+
+    def _spec(self, group_name="efsdp", sharded=True, gather_dim=0):
+        return ScanFSDPSpec(
+            group_name=group_name,
+            group=object(),
+            param_dtype=None,
+            reduce_dtype=None,
+            sharded=sharded,
+            gather_dim=gather_dim,
+        )
+
+    def _stack(self, specs):
+        stack = LayerStack(nn.ModuleDict(), holder=None)
+        stack.entries = [
+            (pos, f"moe.{w}", f"p{pos}__moe__{w}")
+            for pos in range(2)
+            for w in ("w1", "w3")
+        ]
+        stack.fsdp_plan = specs
+        return stack
+
+    def _templates(self):
+        return [nn.ModuleDict({"moe": _Fp8Experts()}) for _ in range(2)]
+
+    def test_every_position_gets_its_own_group(self):
+        specs = {key: self._spec() for _, _, key in self._stack({}).entries}
+        plan = self._stack(specs)._plan_periodic_prequantized_gathers(
+            self._templates(), {}
+        )
+        self.assertEqual(
+            [(p, prefix, keys) for p, prefix, keys, _, _ in plan],
+            [
+                (0, "moe.fp8_w13", ["p0__moe__w1", "p0__moe__w3"]),
+                (1, "moe.fp8_w13", ["p1__moe__w1", "p1__moe__w3"]),
+            ],
+        )
+
+    def test_unsharded_flattened_or_mixed_groups_are_skipped(self):
+        keys = [key for _, _, key in self._stack({}).entries]
+        for name, specs, layer_shapes in (
+            ("unsharded", {k: self._spec(sharded=False) for k in keys}, {}),
+            ("gather_dim", {k: self._spec(gather_dim=1) for k in keys}, {}),
+            (
+                "mixed groups",
+                {k: self._spec(group_name=k[:2]) for k in keys}
+                | {"p0__moe__w3": self._spec(group_name="other")},
+                {},
+            ),
+            (
+                "flattened",
+                {k: self._spec() for k in keys},
+                {"p0__moe__w1": (4, 2)},
+            ),
+        ):
+            with self.subTest(name):
+                plan = self._stack(specs)._plan_periodic_prequantized_gathers(
+                    self._templates(), layer_shapes
+                )
+                self.assertNotIn(0, [p[0] for p in plan], name)
+
+    def test_row_quantizes_each_position_from_its_own_shards(self):
+        specs = {key: self._spec() for _, _, key in self._stack({}).entries}
+        stack = self._stack(specs)
+        plan = stack._plan_periodic_prequantized_gathers(self._templates(), {})
+        slices = {key: torch.randn(4, 2) for _, _, key in stack.entries}
+        with patch(
+            "torchtitan.experiments.tpu.graph_trainer.layer_stack.gather_like"
+        ):
+            extra = stack._periodic_prequantized(slices, plan)
+        self.assertEqual(set(extra), {0, 1})
+        for pos in (0, 1):
+            self.assertEqual(
+                set(extra[pos]), {"moe.fp8_w13_q", "moe.fp8_w13_scale"}
+            )
+            want = torch.cat(
+                [slices[f"p{pos}__moe__w1"], slices[f"p{pos}__moe__w3"]], dim=-1
+            )
+            torch.testing.assert_close(
+                extra[pos]["moe.fp8_w13_q"].float(),
+                want.to(torch.float8_e4m3fn).float(),
+            )
 
 
 if __name__ == "__main__":

@@ -15,7 +15,11 @@ from torchtitan.experiments.tpu.kernels.paired_segment_matmul import (
     paired_segment_matmul_pallas_2d,
 )
 from torchtitan.models.common.moe import GroupedExperts
-from torchtitan.models.common.moe_sharding import expert_param_placement_dense
+from torchtitan.models.common.moe_sharding import (
+    EP,
+    expert_param_placement_dense,
+    expert_param_placement_sparse,
+)
 from torchtitan.protocols.module import Module
 from torchtitan.protocols.model import ModelConfigConverter
 from torchtitan.protocols.sharding import ShardingConfig
@@ -174,7 +178,11 @@ class TpuGroupedExperts(GroupedExperts):
         # weights (with the global per-column scale) and all-gather FP8
         # instead of gathering BF16 and quantizing the whole layer on every
         # rank. The scan body fills the ``fp8_*_q``/``_scale`` buffers; the
-        # unrolled path, where they stay empty, quantizes as before.
+        # unrolled path, where they stay empty, quantizes as before. Works for
+        # homogeneous and periodic (hybrid-layer) scans, and under EP, where
+        # the scan gathers each layer's EP-local experts over expert-FSDP only:
+        # the per-column scale is then per EP shard, as when the gathered
+        # weight is quantized locally.
         fp8_gather_quantized_weights: bool = False
         # Pallas v2 GMM/TGMM via upstream tokamax (packed-group dynamic M
         # tiling, fused act_silu forward). Pair with use_fused_w13=True for a
@@ -341,24 +349,6 @@ class TpuGroupedExperts(GroupedExperts):
                 self._sharding_config
             )
         super()._distribute_states(parallel_dims)
-
-    def parallelize(self, parallel_dims) -> None:
-        # Every expert GEMM path is EP-safe: the kernels skip rows past
-        # sum(num_tokens_per_expert_E), so the stale tail of a static-size EP
-        # receive buffer reaches no routed row's output and no dWeight. The
-        # FP8 backward also zeroes those rows before it computes any scale
-        # (dW's per-column scale is over tokens), so a NaN tail stays out.
-        # Pre-quantized FP8 weight gathers still assume dense (non-EP) expert
-        # placements for their buffers.
-        if (
-            self.fp8_gather_quantized_weights
-            and parallel_dims.get_optional_mesh("ep") is not None
-        ):
-            raise NotImplementedError(
-                "fp8_gather_quantized_weights does not support expert"
-                " parallelism yet"
-            )
-        super().parallelize(parallel_dims)
 
     @staticmethod
     def _canonical_weights_on_save(module, state_dict, prefix, local_metadata) -> None:
@@ -538,15 +528,25 @@ class TpuGroupedExperts(GroupedExperts):
 
         ``_distribute_states`` needs a placement for every buffer. The
         placeholders stay empty and replicated; the scan body swaps each
-        layer's gathered FP8 weight in. `parallelize` rejects these buffers
-        under EP, so the dense family applies.
+        layer's gathered FP8 weight in. They use the weights' mesh family:
+        sparse (replicated on every axis, EP included) when the weights are
+        EP-sharded, dense otherwise.
         """
         state_shardings = dict(config.state_shardings)
+        expert_parallel = any(
+            EP in getattr(layout, "local_type", {})
+            for layout in state_shardings.values()
+        )
+        if expert_parallel:
+            sparse = expert_param_placement_sparse()
+            placement = replace(
+                sparse, local_type={axis: spmd.R for axis in sparse.local_type}
+            )
+        else:
+            placement = expert_param_placement_dense(tp_placement=spmd.R)
         for key in self.scan_prequantize_groups():
             for suffix in ("_q", "_scale"):
-                state_shardings.setdefault(
-                    f"{key}{suffix}", expert_param_placement_dense(tp_placement=spmd.R)
-                )
+                state_shardings.setdefault(f"{key}{suffix}", placement)
         return replace(config, state_shardings=state_shardings)
 
     def scan_prequantize_groups(self) -> dict[str, tuple[str, ...]]:

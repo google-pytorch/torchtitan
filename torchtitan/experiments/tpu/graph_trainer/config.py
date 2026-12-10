@@ -55,6 +55,7 @@ GraphTrainerFSDPBarrierPolicy = Literal["none", "prefetch", "interleave"]
 BackwardPartitionMode = Literal["none", "by_layer", "fsdp_pipeline"]
 PipelinedCollective = Literal["ag", "rs"]
 DualScPinOp = Literal["ag", "rs", "ep_rs"]
+DualScLayoutPin = Literal["off", "outer", "both"]
 # This extends TPUTrainer's optimizer_compile modes with joint-graph execution.
 TpuGraphTrainerOptimizerCompileMode = Literal[
     "eager", "separate_graph", "in_graph"
@@ -80,15 +81,24 @@ class DualSparseCoreConfig:
   functions called with ``_xla_compute_type = "sparseoffload"`` so XLA pins
   EP collectives to SparseCore 0 (``SC0``) and FSDP collectives to SparseCore 1
   (``SC1``).
+
+  EP collectives are identified by their replica groups: when meshes are
+  registered, a collective of size ``ep_group_size`` is pinned to SC0 only if
+  its groups are the ``ep``-axis groups. Expert-FSDP collectives of the same
+  size (e.g. ``ep=16, efsdp=16``) then go to SC1 if that size is an FSDP group
+  size (see ``fsdp_group_sizes_auto``), and stay unpinned otherwise.
   """
 
   enabled: bool = False
-  # EP collective replica-group size pinned to SC0. Any size equal to
-  # ``ep_group_size`` is pinned to SC0 even if also present in
-  # ``fsdp_group_sizes``.
+  # EP collective replica-group size pinned to SC0. If no EP mesh is registered
+  # (or replica groups cannot be read), any collective of this size is EP, even
+  # if the size is also in ``fsdp_group_sizes``.
   ep_group_size: int = 16
   # FSDP collective replica-group sizes pinned to SC1.
   fsdp_group_sizes: tuple[int, ...] = (8, 32, 64, 128)
+  # Derive FSDP group sizes ``{efsdp, dp_shard, world}`` from the registered
+  # meshes instead of ``fsdp_group_sizes`` (which remains the fallback).
+  fsdp_group_sizes_auto: bool = False
   # Minimum tensor byte size (max of input/output) eligible for SC0/SC1 pinning.
   min_bytes: int = 256 * 1024
   # Pin only ``bf16`` collectives, leaving small/unaligned ``f32``/``s32``
@@ -102,6 +112,15 @@ class DualSparseCoreConfig:
   # score gradients) asynchronously onto SparseCore with mutable core_ids
   # ``[0, 1]`` so XLA does not fall back to a synchronous TensorCore barrier.
   offload_small_ep_rs: bool = False
+  # Pin row-major layouts around outlined collectives with
+  # ``stablehlo.custom_call @LayoutConstraint`` so XLA does not insert relayout
+  # copies at the SparseCore call boundary: ``"outer"`` wraps the call operand
+  # and result, ``"both"`` also the collective inside the helper. Applies only
+  # to bf16 tensors of rank >= 3 with ``shape[-1] % 128 == 0``,
+  # ``shape[-2] % 8 == 0`` and all dims before the collective dim equal to 1.
+  layout_pin: DualScLayoutPin = "off"
+  # Minimum tensor byte size (max of input/output) for ``layout_pin``.
+  layout_pin_min_bytes: int = 2 * 1024 * 1024
 
 
 @dataclass(kw_only=True, slots=True)
@@ -364,6 +383,17 @@ def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:
     raise ValueError(
         "Duplicate entries in compile.dual_sc_collectives.pin_ops: "
         f"{list(dual_sc.pin_ops)}"
+    )
+  valid_layout_pins = ("off", "outer", "both")
+  if dual_sc.layout_pin not in valid_layout_pins:
+    raise ValueError(
+        "Unknown compile.dual_sc_collectives.layout_pin "
+        f"{dual_sc.layout_pin!r}; expected one of {list(valid_layout_pins)}"
+    )
+  if dual_sc.layout_pin_min_bytes < 0:
+    raise ValueError(
+        "compile.dual_sc_collectives.layout_pin_min_bytes must be >= 0, got "
+        f"{dual_sc.layout_pin_min_bytes}"
     )
   if not dual_sc.enabled:
     return

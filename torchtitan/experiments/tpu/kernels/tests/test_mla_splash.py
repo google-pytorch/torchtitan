@@ -69,23 +69,24 @@ class MlaSplashTest(parameterized.TestCase):
                  heads_per_step=heads_per_step, diag_skip=diag_skip,
                  interpret=True)
 
-    o, lse = mla_splash.mla_splash_fwd(
-        q, kv, k_pe, cos, sin, seg, scale=scale, **tiles)
-    grads = mla_splash.mla_splash_bwd(
-        q, kv, k_pe, cos, sin, seg, o, lse, do, scale=scale, split=split,
-        **tiles)
-
-    o_ref, lse_ref = mla_splash.mla_reference(
-        q, kv, k_pe, cos, sin, seg, scale=scale)
-
     def loss(q_, kv_, k_pe_):
       o_, _ = mla_splash.mla_reference(
           q_, kv_, k_pe_, cos, sin, seg, scale=scale)
       return jnp.sum(o_ * do.astype(jnp.float32))
 
-    grads_ref = jax.grad(loss, argnums=(0, 1, 2))(
-        q.astype(jnp.float32), kv.astype(jnp.float32),
-        k_pe.astype(jnp.float32))
+    # On a TPU host, f32 dots default to one bf16 pass (~3e-3 relative error);
+    # the f32 tolerance assumes true f32 dots, as on CPU.
+    with jax.default_matmul_precision("highest"):
+      o, lse = mla_splash.mla_splash_fwd(
+          q, kv, k_pe, cos, sin, seg, scale=scale, **tiles)
+      grads = mla_splash.mla_splash_bwd(
+          q, kv, k_pe, cos, sin, seg, o, lse, do, scale=scale, split=split,
+          **tiles)
+      o_ref, lse_ref = mla_splash.mla_reference(
+          q, kv, k_pe, cos, sin, seg, scale=scale)
+      grads_ref = jax.grad(loss, argnums=(0, 1, 2))(
+          q.astype(jnp.float32), kv.astype(jnp.float32),
+          k_pe.astype(jnp.float32))
 
     self.assertLess(_rel_err(o, o_ref), tol)
     self.assertLess(_rel_err(lse, lse_ref), tol)

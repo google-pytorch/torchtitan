@@ -7,7 +7,8 @@ from dataclasses import dataclass, replace
 import logging
 
 import torch
-from torch.distributed.tensor import DTensor, Replicate
+from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor.placement_types import Placement
 import torch.nn.functional as F
 import torch_remat as remat
 
@@ -86,6 +87,45 @@ def _replicated(tensor: torch.Tensor) -> torch.Tensor:
   return tensor
 
 
+def _save_w13_placements(tensor: DTensor) -> tuple[Placement, ...]:
+  """Placements before ``unflatten(0, (2, -1))`` on save.
+
+  The checkpointer's ``ModelWrapper`` caches ``state_dict()`` entries for the
+  whole run, so a 2-D weight must not be replicated: move a dim-0 shard to
+  dim 1 (which becomes dim 2, the last dim, after ``unflatten``). If another
+  axis already shards dim 1, or for a non-``Shard`` dim-0 placement (e.g.
+  ``_StridedShard``), gather that axis instead. A 1-D bias is replicated.
+  """
+  if tensor.ndim < 2:
+    return (Replicate(),) * tensor.device_mesh.ndim
+  has_dim1 = any(getattr(p, "dim", None) == 1 for p in tensor.placements)
+  return tuple(
+      Shard(1)
+      if isinstance(p, Shard) and p.dim == 0 and not has_dim1
+      else Replicate()
+      if getattr(p, "dim", None) == 0
+      else p
+      for p in tensor.placements
+  )
+
+
+def _gather_dims_01(tensor: torch.Tensor) -> torch.Tensor:
+  """Gather shards on dims 0 and 1 before ``flatten(0, 1)`` on load.
+
+  Keeps a shard on dim 2 (the last dim of a stacked ``[2, F, D]`` weight), so
+  it stays sharded as dim 1 after flattening.
+  """
+  if not isinstance(tensor, DTensor):
+    return tensor
+  if tensor.ndim < 3:
+    return _replicated(tensor)
+  placements = tuple(
+      Replicate() if getattr(p, "dim", None) in (0, 1) else p
+      for p in tensor.placements
+  )
+  return tensor.redistribute(tensor.device_mesh, placements)
+
+
 class _PackedW13Init:
   """Run upstream's stacked ``[2, ...]`` initializer for a packed parameter.
 
@@ -122,7 +162,8 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
   shards dim 0 and every rank holds one contiguous block. State dicts still
   carry upstream's stacked ``[2, F, D]`` ``w13.weight`` (and ``[2, F]`` bias),
   so checkpoints and the Hugging Face adapters are unaffected. On a sharded
-  model the save hook gathers ``w13`` to reshape it, as main's packed FFN did.
+  model the save hook moves a dim-0 shard to the last dim instead of
+  replicating ``w13`` in the checkpointer's cache.
 
   Tensor parallelism is not supported: TP shards ``F`` within each projection,
   which this row order cannot express. ``TpuTwoProjFeedForwardConverter`` only
@@ -178,7 +219,12 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
     for param_name in ("weight", "bias"):
       key = f"{prefix}w13.{param_name}"
       if key in state_dict:
-        state_dict[key] = _replicated(state_dict[key]).unflatten(0, (2, -1))
+        tensor = state_dict[key]
+        if isinstance(tensor, DTensor):
+          tensor = tensor.redistribute(
+              tensor.device_mesh, _save_w13_placements(tensor)
+          )
+        state_dict[key] = tensor.unflatten(0, (2, -1))
 
   @staticmethod
   def _flatten_w13_on_load(module, state_dict, prefix, *_args) -> None:
@@ -190,7 +236,7 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
         continue
       # `_parameters`, not attribute access: SimpleFSDP gathers on the latter.
       if tensor.ndim == module.w13._parameters[param_name].ndim + 1:
-        state_dict[key] = _replicated(tensor).flatten(0, 1)
+        state_dict[key] = _gather_dims_01(tensor).flatten(0, 1)
 
   def _w13_forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     weight = self.w13.weight

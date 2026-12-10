@@ -38,9 +38,9 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "silu"):
       TpuGroupedExperts(_fp8_experts_config(activation="gelu_tanh"))
 
-  def test_fp8_path_rejects_ep(self):
-    # The FP8 path grows the last expert's group over the pad rows, which
-    # would pull an EP receive buffer's stale tail rows into that expert.
+  def test_fp8_path_accepts_ep(self):
+    # The FP8 kernels skip rows past the routed count, and its backward
+    # computes no scale over them, so EP's stale receive-buffer tail is safe.
     experts = TpuGroupedExperts(_fp8_experts_config())
 
     class ParallelDimsWithEp:
@@ -49,13 +49,35 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
       def get_optional_mesh(name):
         return object() if name == "ep" else None
 
-    with self.assertRaisesRegex(ValueError, "FP8 grouped matmul requires EP=1"):
+    with mock.patch.object(GroupedExperts, "parallelize") as parent:
+      experts.parallelize(ParallelDimsWithEp())
+    parent.assert_called_once()
+
+  def test_prequantized_gathers_reject_ep(self):
+    # Their placeholder buffers get dense placements; EP needs its own.
+    experts = TpuGroupedExperts(
+        _fp8_experts_config(
+            use_kernel_native_weight_layout=True,
+            fp8_gather_quantized_weights=True,
+        )
+    )
+
+    class ParallelDimsWithEp:
+
+      @staticmethod
+      def get_optional_mesh(name):
+        return object() if name == "ep" else None
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "fp8_gather_quantized_weights"
+    ):
       experts.parallelize(ParallelDimsWithEp())
 
   def test_fp8_rows_are_padded_to_the_fp8_m_tiles(self):
     # The BF16 tiles of qwen3_moe_235b_scan align rows to 512, but the FP8
     # W1/W3 dWeight GEMM's default M tile is 1024: 512 rows must reach the
-    # FP8 kernels as 1024, with the 512 zero rows in the last expert.
+    # FP8 kernels as 1024. The 512 zero rows stay outside every group (the
+    # kernels skip rows past the routed count), so the counts are unchanged.
     experts = TpuGroupedExperts(
         _fp8_experts_config(
             pallas_grouped_mm_tile_m=256,
@@ -79,7 +101,7 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
       out = experts(x, sizes)
     self.assertEqual(out.shape, (512, 256))
     self.assertEqual(seen["rows"], 1024)
-    self.assertEqual(seen["sizes"], [128, 128, 128, 640])
+    self.assertEqual(seen["sizes"], [128, 128, 128, 128])
     self.assertEqual(seen["tail"], 0.0)
 
   def test_prequantized_placeholders_get_a_placement(self):

@@ -985,7 +985,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
   def accepts_padding_sentinel(self, x_TD: torch.Tensor) -> bool:
     """True if this dispatch handles ``padding_mask_T`` padding-sentinel routes.
 
-    Hook called by ``MoE.forward`` under EP when ``padding_mask_T`` is given.
+    Hook called by ``MoE.forward`` under EP when ``padding_mask_T`` is given
+    and ``MoE.Config.skip_padding_tokens`` is set.
     Padded tokens route to expert id ``num_experts + 1``. Local dispatch
     (EP = 1) skips them via the grouped matmuls' tail tiles. The
     Ring-of-Experts transport sorts the sentinel after every real expert
@@ -1005,11 +1006,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     """Returns a TPU hint when ``accepts_padding_sentinel`` is False."""
     transport = self.resolve_ep_transport(x_TD)
     return (
-        f"Resolved EP transport is {transport!r}; padding_mask_T under EP "
-        "requires Ring-of-Experts. Set "
+        f"Resolved EP transport is {transport!r}; skipping padding_mask_T "
+        "padding under EP requires Ring-of-Experts. Set "
         "tpu_config.ep_transport='ring_of_experts' (or 'auto' with "
-        "EP <= top_k on TPU with hidden_dim % 128 == 0), or drop "
-        "padding_mask_T."
+        "EP <= top_k on TPU with hidden_dim % 128 == 0), or unset "
+        "MoE.Config.skip_padding_tokens."
     )
 
   def resolve_ep_transport(self, x_TD: torch.Tensor) -> str:

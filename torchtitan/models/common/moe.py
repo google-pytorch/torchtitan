@@ -1158,8 +1158,10 @@ class MoE(Module):
         # dispatched and computed (the TODO in its ``MoE.forward``). When set,
         # padded tokens are also routed to no expert: a zero score and a
         # sentinel expert id, which the grouped matmuls skip, and their input
-        # and output rows are zeroed. EP=1 only: the EP transports do not
-        # support the sentinel id. Keep this field when merging upstream.
+        # and output rows are zeroed. EP=1, or EP>1 with a token dispatcher
+        # whose ``accepts_padding_sentinel`` hook accepts the sentinel id (the
+        # TPU Ring-of-Experts transport); other EP dispatchers raise. Keep
+        # this field when merging upstream.
         # TODO: upstream this so the divergence goes away.
         skip_padding_tokens: bool = False
 
@@ -1250,7 +1252,7 @@ class MoE(Module):
                     if hint:
                         msg = f"{msg} {hint}"
                     else:
-                        msg = f"{msg} Use EP=1 or drop padding_mask_T."
+                        msg = f"{msg} Use EP=1 or unset skip_padding_tokens."
                     raise NotImplementedError(msg)
         if padding_mask_T is not None:
             if padding_mask_T.dtype != torch.bool:

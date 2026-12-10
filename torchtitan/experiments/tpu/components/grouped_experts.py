@@ -696,19 +696,18 @@ class TpuGroupedExperts(GroupedExperts):
                     "FP8 grouped matmul does not support the transposed W2 RHS"
                     " used for uneven SimpleFSDP expert sharding"
                 )
-            if row_scale_R is not None:
-                # The fused SwiGLU + W2 op quantizes the hidden inside the
-                # kernel, so there is no BF16 hidden to scale before W2.
-                raise NotImplementedError(
-                    "FP8 grouped matmul does not support row_scale_R; keep the"
-                    " routing-score multiply after the experts"
-                    " (scale_before_down_proj=False)"
-                )
+            if row_scale_R is not None and pad_rows:
+                row_scale_R = F.pad(row_scale_R, (0, pad_rows))
             # Rows past sum(num_tokens_per_expert_E) -- the pad rows and, under
             # EP, the receive buffer's stale tail -- are undefined in the
             # output and sliced off or ignored by combine.
             return self._fp8_experts_forward(
-                x_bf16, w1_EKN, w2_EKN, w3_EKN, num_tokens_per_expert_E
+                x_bf16,
+                w1_EKN,
+                w2_EKN,
+                w3_EKN,
+                num_tokens_per_expert_E,
+                row_scale_R=row_scale_R,
             )[:num_rows].type_as(x_RD)
         if self.use_pallas_paired_grouped_mm:
             # Every expert kernel gets BF16 weights and returns BF16 dWeights.
@@ -768,8 +767,13 @@ class TpuGroupedExperts(GroupedExperts):
         w2_EKN: torch.Tensor,
         w3_EKN: torch.Tensor,
         num_tokens_per_expert_E: torch.Tensor,
+        row_scale_R: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """SwiGLU experts with every GEMM on FP8 operands (BF16 in and out)."""
+        """SwiGLU experts with every GEMM on FP8 operands (BF16 in and out).
+
+        ``row_scale_R`` multiplies each hidden row (in FP32, before its FP8
+        quantization) ahead of W2, as the BF16 path does.
+        """
         # Imported lazily: the FP8 kernels pull in tokamax and register custom
         # ops, which costs host memory in every process that imports this
         # module even when FP8 is off.
@@ -804,6 +808,7 @@ class TpuGroupedExperts(GroupedExperts):
             drhs_tiling=drhs_tiling,
             rhs_q=w2_q,
             rhs_scale=w2_scale,
+            row_scale=row_scale_R,
         )
 
 class TpuGroupedExpertsConverter(ModelConfigConverter):

@@ -3,7 +3,8 @@
 Under expert parallelism the expert buffer has a static row count, and its
 rows past ``sum(group_sizes)`` hold stale data (or NaN, as torch_tpu fills
 ``new_empty``). These tests put NaN there and check that no routed row's
-output, no dInput row inside the groups, and no weight gradient sees it. The reference is the layout the FP8 experts used
+output, no dInput row inside the groups, no weight gradient and no routing
+weight gradient sees it. The reference is the layout the FP8 experts used
 before: zero rows, given to the last group. Zero rows add exactly nothing, so
 most comparisons are bit-exact.
 """
@@ -108,6 +109,91 @@ class Fp8RowsPastRoutedCountTest(parameterized.TestCase):
     stale = self._gmm(big, _with_tail(dout, 1.0), rhs,
                       jnp.array(_SIZES, jnp.int32))
     self.assert_bit_exact(stale[2], clean[2], "drhs")
+
+  @parameterized.parameters(False, True)
+  def test_swiglu_w2_with_row_scale_ignores_a_nan_tail(self, fused):
+    k, f = 128, 128
+    keys = jax.random.split(jax.random.key(1), 3)
+    valid = sum(_SIZES)
+    gate_up = jax.random.normal(keys[0], (valid, 2 * f), jnp.float32).astype(
+        jnp.bfloat16
+    )
+    w2 = jax.random.normal(keys[1], (len(_SIZES), f, k), jnp.float32).astype(
+        jnp.bfloat16
+    )
+    dout = jax.random.normal(keys[2], (valid, k), jnp.float32).astype(
+        jnp.bfloat16
+    )
+    _, _, _, scale = _data()
+    rhs_q, rhs_scale = fp8._quantize(w2, fp8.FWD_DTYPE, axis=(0, 1))
+    rhs_scale = rhs_scale.reshape(1, -1)
+
+    def run(tail, sizes):
+      with _tpu_target():
+        return run_impl(tail, sizes)
+
+    def run_impl(tail, sizes):
+      gu, s, dy = _with_tail(gate_up, tail), _with_tail(scale, tail), _with_tail(dout, tail)
+      out, h_q, h_scale = fp8.swiglu_rs_w2_fwd(
+          gu, s, rhs_q, rhs_scale, sizes, _TILE, fused, interpret=True
+      )
+      d_gu, ds, dw = fp8.swiglu_rs_w2_bwd(
+          dy, gu, s, h_q, h_scale, fp8._to_i8(rhs_q), rhs_scale, sizes,
+          _TILE, _TILE, fused, interpret=True,
+      )
+      return out, d_gu, ds, dw
+
+    got = run(jnp.nan, jnp.array(_SIZES, jnp.int32))
+    want = run(0.0, _grown_sizes())
+    self.assert_bit_exact(got[0][:valid], want[0][:valid], "out")
+    self.assert_bit_exact(got[1][:valid], want[1][:valid], "d_gate_up")
+    self.assert_bit_exact(got[2][:valid], want[2][:valid], "d_row_scale")
+    self.assertEqual(float(jnp.abs(got[2][valid:]).max()), 0.0)
+    self.assert_bit_exact(got[3], want[3], "dw2")
+
+  @parameterized.parameters(False, True)
+  def test_row_scale_math(self, fused):
+    f = 128
+    gate_up = jax.random.normal(jax.random.key(2), (256, 2 * f), jnp.float32)
+    gate_up = gate_up.astype(jnp.bfloat16)
+    d_hidden = jax.random.normal(jax.random.key(3), (256, f), jnp.float32)
+    d_hidden = d_hidden.astype(jnp.bfloat16)
+    s = jax.random.uniform(jax.random.key(4), (256,), jnp.float32, 0.05, 1.0)
+
+    # A unit scale is the plain SwiGLU quantization, bit for bit.
+    q1, sc1 = fp8.swiglu_rs_quantize(gate_up, jnp.ones_like(s), fused, interpret=True)
+    q0, sc0 = fp8.swiglu_quantize(gate_up, fused, interpret=True)
+    np.testing.assert_array_equal(np.asarray(q1.astype(jnp.float32)), np.asarray(q0.astype(jnp.float32)))
+    np.testing.assert_array_equal(np.asarray(sc1), np.asarray(sc0), err_msg="unit scale")
+
+    # Dequantized hidden is silu(gate) * up * s to e4m3 precision.
+    q, sc = fp8.swiglu_rs_quantize(gate_up, s, fused, interpret=True)
+    want = fp8._swiglu_f32(gate_up) * s[:, None]
+    deq = np.asarray(q.astype(jnp.float32) * sc)
+    want = np.asarray(want)
+    row_amax = np.abs(want).max(axis=1, keepdims=True)
+    # e4m3 keeps 3 mantissa bits (2^-4 relative); values far below the row's
+    # amax may flush toward its smallest step.
+    bound = 2.0**-4 * np.abs(want) + 2.0**-9 * row_amax
+    self.assertTrue(
+        bool((np.abs(deq - want) <= bound).all()),
+        f"dequantized hidden off by up to {np.max(np.abs(deq - want) - bound)}",
+    )
+
+    # Gradients against autodiff of the FP32 math.
+    def ref(gu, ss):
+      return jnp.sum(fp8._swiglu_f32(gu) * ss[:, None] * d_hidden.astype(jnp.float32))
+
+    want_dgu, want_ds = jax.grad(ref, argnums=(0, 1))(gate_up.astype(jnp.float32), s)
+    d_gu, ds = fp8.swiglu_rs_grad(gate_up, d_hidden, s, fused, interpret=True)
+    np.testing.assert_allclose(
+        np.asarray(ds[:, 0]), np.asarray(want_ds), rtol=1e-4, atol=1e-3,
+        err_msg="d_row_scale",
+    )
+    np.testing.assert_allclose(
+        np.asarray(d_gu.astype(jnp.float32)), np.asarray(want_dgu), rtol=2e-2,
+        atol=2e-2, err_msg="d_gate_up",
+    )
 
 
 if __name__ == "__main__":

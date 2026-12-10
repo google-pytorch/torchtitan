@@ -260,6 +260,12 @@ class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config):
   extra_libtpu_init_flags: tpu_flags.FlagMap = dataclasses.field(
       default_factory=tpu_flags.FlagMap
   )
+  # Runtime environment defaults applied at trainer launch (via
+  # ``tpu_flags.apply_init_flags`` using ``setdefault``), not inside config
+  # factories, so instantiating recipes in tests never mutates ``os.environ``.
+  env_vars: tpu_flags.FlagMap = dataclasses.field(
+      default_factory=tpu_flags.FlagMap
+  )
   conformer: ConformerConfig = dataclasses.field(
       default_factory=ConformerConfig
   )

@@ -113,9 +113,10 @@ def apply_init_flags(
 ) -> None:
   """Applies a config's flags, before any TPU device is used.
 
-  Exports ``LIBTPU_INIT_ARGS`` and ``XLA_FLAGS`` for a ``libtpu.so`` to parse.
-  The consumer latches their values while the first program is compiled, so
-  flags applied after that point are silently ignored.
+  Exports ``LIBTPU_INIT_ARGS``, ``XLA_FLAGS``, and any recipe ``env_vars``
+  defaults (via ``setdefault``) before a ``libtpu.so`` loads. The consumer
+  latches their values while the first program is compiled, so flags applied
+  after that point are silently ignored.
 
   Args:
     config: The trainer config carrying the four flag fields.
@@ -138,6 +139,9 @@ def apply_init_flags(
       config.extra_xla_flags,
       environ,
   )
+  for name, value in getattr(config, "env_vars", {}).items():
+    if value != REMOVE:
+      environ.setdefault(name, value)
 
 
 # ---------------------------------------------------------------------------

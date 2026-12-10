@@ -197,33 +197,6 @@ def _unwrap_forward_fn(module: nn.Module) -> Callable[..., Any] | None:
     return None
 
 
-def _has_non_none_padding_mask(template: nn.Module, args: tuple[Any, ...]) -> bool:
-    """Whether positional ``args`` passes a non-None ``padding_mask`` (or bool mask) to ``template``."""
-    if any(isinstance(a, torch.Tensor) and a.dtype == torch.bool for a in args):
-        return True
-    fwd = _unwrap_forward_fn(template)
-    if fwd is None:
-        return False
-    try:
-        params = list(inspect.signature(fwd).parameters.values())
-    except (TypeError, ValueError):
-        return False
-    named = [
-        p
-        for p in params[1:]
-        if p.kind
-        in (
-            inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        )
-    ]
-    # named[0] is the hidden-state tensor `h`; `args` starts at named[1].
-    for arg_idx, param in enumerate(named[1:]):
-        if param.name == "padding_mask":
-            return arg_idx < len(args) and args[arg_idx] is not None
-    return False
-
-
 def _find_pipeline_routed_experts(
     template: nn.Module, h: torch.Tensor, *, pure_sc_tc: bool
 ) -> tuple[str, nn.Module] | None:
@@ -263,6 +236,13 @@ def _find_pipeline_routed_experts(
     parent = template.get_submodule(parent_path) if parent_path else template
     if not isinstance(parent, MoE) or _unwrap_forward_fn(parent) is not MoE.forward:
         return None
+    # `MoE.Config.skip_padding_tokens` gives padded tokens a sentinel expert id
+    # and zeroes their rows around the routed experts inside `MoE.forward`;
+    # the pipelined stages run the routed experts outside of it and do
+    # neither. Without it a padding mask only changes the router's expert
+    # counts and aux loss, which the intercepted block forward computes.
+    if getattr(parent, "skip_padding_tokens", False):
+        return None
     # Batch-wise load-balance aux loss does not commute across microbatches.
     aux_loss = getattr(getattr(parent, "router", None), "aux_loss", None)
     if isinstance(aux_loss, MicrobatchWiseLoadBalanceLoss) or (
@@ -295,8 +275,14 @@ def _prepare_moe_pipeline(
     templates: list[nn.Module],
     h: torch.Tensor,
     args: tuple[Any, ...],
+    kwargs: dict[str, Any] | None = None,
 ) -> _MoePipelinePlan | None:
-    """Build a model-agnostic 2-microbatch MoE pipeline plan if enabled and eligible."""
+    """Build a model-agnostic 2-microbatch MoE pipeline plan if enabled and eligible.
+
+    ``args`` and ``kwargs`` are the layers' positional and keyword inputs after
+    the hidden state. A ``padding_mask`` among them does not turn the pipeline
+    off: each microbatch gets its own part of it.
+    """
     pipeline_mode = int(os.environ.get("TT_SCAN_MOE_PIPELINE", "0"))
     if pipeline_mode < 1:
         return None
@@ -322,10 +308,10 @@ def _prepare_moe_pipeline(
 
     # Non-tensor args (e.g. BlockMask, VarlenMetadata, Mapping of attention
     # masks) cannot be split by `_split_pipeline_arg`.
-    if any(a is not None and not isinstance(a, torch.Tensor) for a in args):
-        return None
-
-    if any(_has_non_none_padding_mask(t, args) for t in templates):
+    layer_inputs = (*args, *(kwargs or {}).values())
+    if any(
+        a is not None and not isinstance(a, torch.Tensor) for a in layer_inputs
+    ):
         return None
 
     routed_specs: list[tuple[str, nn.Module]] = []
@@ -407,6 +393,7 @@ def _run_attn_route_intercept(
     routed: nn.Module,
     h_mb: torch.Tensor,
     args_mb: list[Any],
+    kwargs_mb: dict[str, Any],
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -417,7 +404,9 @@ def _run_attn_route_intercept(
     """Run unmodified block forward, intercepting ``routed.forward`` to capture its inputs."""
     slot, prev = begin_routed_experts_capture(routed)
     try:
-        base_mb = functional_call(template, layer_params, (h_mb, *args_mb))
+        base_mb = functional_call(
+            template, layer_params, (h_mb, *args_mb), kwargs_mb
+        )
     finally:
         end_routed_experts_capture(prev)
     if slot[1] is None:
@@ -437,8 +426,13 @@ def _run_moe_pipelined_layers(
     plan: _MoePipelinePlan,
     *,
     save_outputs: bool,
+    kwargs: dict[str, Any] | None = None,
 ) -> torch.Tensor:
-    """Model-agnostic 2-microbatch MoE pipelined execution over ``templates``."""
+    """Model-agnostic 2-microbatch MoE pipelined execution over ``templates``.
+
+    ``kwargs`` are the layers' keyword inputs (e.g. ``padding_mask``); like
+    ``args``, per-token tensors among them are split per microbatch.
+    """
     seq_len = plan.seq_len
     leading_size = carry.shape[0]
     h_a, h_b = _split_for_microbatches(carry, seq_len)
@@ -447,6 +441,11 @@ def _run_moe_pipelined_layers(
         aa, ab = _split_pipeline_arg(a, seq_len, leading_size)
         args_a.append(aa)
         args_b.append(ab)
+    kwargs_a, kwargs_b = {}, {}
+    for name, value in (kwargs or {}).items():
+        kwargs_a[name], kwargs_b[name] = _split_pipeline_arg(
+            value, seq_len, leading_size
+        )
 
     pending_b = None
     for position, template in enumerate(templates):
@@ -484,7 +483,7 @@ def _run_moe_pipelined_layers(
             pending_b = None
 
         base_a, normed_a, scores_a, ids_a, counts_a = _run_attn_route_intercept(
-            template, layer_params, routed, h_a, args_a
+            template, layer_params, routed, h_a, args_a, kwargs_a
         )
         if plan.barriers > 0:
             h_b, normed_a = _pipeline_barrier_tie(plan.barriers, h_b, normed_a)
@@ -497,7 +496,7 @@ def _run_moe_pipelined_layers(
             )
             base_b, normed_b, scores_b, ids_b, counts_b = (
                 _run_attn_route_intercept(
-                    template, layer_params, routed, h_b, args_b
+                    template, layer_params, routed, h_b, args_b, kwargs_b
                 )
             )
             if plan.barriers > 0:
@@ -553,7 +552,7 @@ def _run_moe_pipelined_layers(
             disp_a0 = routed.ep_dispatch_stage(na0, sa0, ia0, counts_a0)
             base_b, normed_b, scores_b, ids_b, counts_b = (
                 _run_attn_route_intercept(
-                    template, layer_params, routed, h_b, args_b
+                    template, layer_params, routed, h_b, args_b, kwargs_b
                 )
             )
             bb0, bb1 = base_b.chunk(2, dim=0)
@@ -600,7 +599,7 @@ def _run_moe_pipelined_layers(
         # Stage 2: mb0 Dispatch AG || mb1 Attn + Router + Shared
         disp_a = routed.ep_dispatch_stage(normed_a, scores_a, ids_a, counts_a)
         base_b, normed_b, scores_b, ids_b, counts_b = _run_attn_route_intercept(
-            template, layer_params, routed, h_b, args_b
+            template, layer_params, routed, h_b, args_b, kwargs_b
         )
         if plan.barriers > 0:
             disp_a_x, normed_b = _pipeline_barrier_tie(
@@ -1377,7 +1376,7 @@ class LayerStack:
         for position, name, key in self.entries:
             by_position.setdefault(position, []).append((name, key))
         save_outputs = use_scan and LAYER_OUTPUT in save_regions
-        moe_pipeline_plan = _prepare_moe_pipeline(templates, h, args)
+        moe_pipeline_plan = _prepare_moe_pipeline(templates, h, args, kwargs)
 
         def body(carry, params):
             if moe_pipeline_plan is not None:
@@ -1398,6 +1397,7 @@ class LayerStack:
                     _params_for_pos,
                     moe_pipeline_plan,
                     save_outputs=save_outputs,
+                    kwargs=kwargs,
                 )
 
             for position, template in enumerate(templates):
@@ -1598,7 +1598,7 @@ class LayerStack:
                 f"flattened stacks with no layer name: {sorted(unmatched)}"
             )
 
-        moe_pipeline_plan = _prepare_moe_pipeline([template], h, args)
+        moe_pipeline_plan = _prepare_moe_pipeline([template], h, args, kwargs)
 
         def body(carry, params):
             # The first layer's module stands in for every layer, one row at a
@@ -1618,6 +1618,7 @@ class LayerStack:
                     lambda _pos: params,
                     moe_pipeline_plan,
                     save_outputs=False,
+                    kwargs=kwargs,
                 )
             return functional_call(template, params, (carry, *args), kwargs)
 

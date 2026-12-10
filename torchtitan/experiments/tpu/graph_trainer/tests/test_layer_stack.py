@@ -1436,7 +1436,12 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                     self.assertNotIn("stage", call.kwargs)
 
     @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
-    def test_padding_mask_disables_moe_pipeline(self):
+    def test_skip_padding_tokens_disables_moe_pipeline(self):
+        """The padding skip of ``MoE.forward`` is not pipelined: gate it off.
+
+        A padding mask alone does not turn the pipeline off (every batch
+        carries one); see ``test_moe_pipeline_honours_the_padding_mask``.
+        """
         from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
             _prepare_moe_pipeline,
         )
@@ -1450,21 +1455,34 @@ class TestPeriodicMoePipeline(unittest.TestCase):
             t.moe.routed_experts.token_dispatcher.ep_mesh = fake_mesh
         x = torch.randn(TOKENS, model.config.dim)
         mask = torch.zeros(TOKENS, dtype=torch.bool)
+        positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
+        # The stacked Qwen3.5 forward's layer inputs: masks and positions by
+        # position, the padding mask by keyword.
+        args = (None, positions)
         with (
             set_unflatten_seq_len(SEQ_LEN),
             patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "1"}),
         ):
-            # Without padding_mask -> eligible.
+            # Default (padding only dropped from the router's counts): eligible
+            # without and with a padding mask.
+            self.assertFalse(templates[0].moe.skip_padding_tokens)
+            self.assertIsNotNone(_prepare_moe_pipeline(templates, x, args))
             self.assertIsNotNone(
-                _prepare_moe_pipeline(
-                    templates, x, (None, None, None, None, None, None)
-                )
+                _prepare_moe_pipeline(templates, x, args, {"padding_mask": mask})
             )
-            # With non-None padding_mask -> cleanly gated off.
+            # A keyword input that cannot be split per microbatch -> gated off,
+            # as for positional inputs.
             self.assertIsNone(
                 _prepare_moe_pipeline(
-                    templates, x, (None, None, None, None, None, mask)
+                    templates, x, args, {"attention_masks": {"full": object()}}
                 )
+            )
+            # One MoE that skips padded tokens -> cleanly gated off, with or
+            # without a mask.
+            templates[-1].moe.skip_padding_tokens = True
+            self.assertIsNone(_prepare_moe_pipeline(templates, x, args))
+            self.assertIsNone(
+                _prepare_moe_pipeline(templates, x, args, {"padding_mask": mask})
             )
 
     @staticmethod
@@ -1485,9 +1503,16 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                 super().__init__()
                 self.gate = nn.Linear(dim, num_experts, bias=False)
 
-            def forward(self, x_TD, _expert_bias_E=None, **_kwargs):
+            def forward(
+                self, x_TD, _expert_bias_E=None, *, padding_mask_T=None, **_kwargs
+            ):
                 logits = self.gate(x_TD)
                 scores, ids = torch.topk(torch.softmax(logits, dim=-1), k=2, dim=-1)
+                if padding_mask_T is not None:
+                    # Not what the real router does (it only drops padding
+                    # from its counts and aux loss): zeroing the scores makes
+                    # a dropped or mis-split mask change the block's output.
+                    scores = scores * (~padding_mask_T).unsqueeze(-1)
                 routing_map = torch.ones(
                     x_TD.shape[0], logits.shape[-1], dtype=x_TD.dtype, device=x_TD.device
                 )
@@ -1600,6 +1625,8 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                 self.routed_experts = _FakeRouted(dim)
                 self.shared_experts = nn.Linear(dim, dim, bias=False)
                 self.expert_bias_E = None
+                # Read by stock `MoE.forward` when it is given a padding mask.
+                self.skip_padding_tokens = False
                 self.register_buffer(
                     "tokens_per_expert_E",
                     torch.zeros(num_experts, dtype=torch.float32),
@@ -1630,9 +1657,11 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                 )
                 self.moe.eval()
 
-            def forward(self, x: torch.Tensor) -> torch.Tensor:
+            def forward(
+                self, x: torch.Tensor, *, padding_mask: torch.Tensor | None = None
+            ) -> torch.Tensor:
                 x = x + self.attn_proj(x)
-                return x + self.moe(x)
+                return x + self.moe(x, padding_mask_T=padding_mask)
 
         return _GenericMoeBlock
 
@@ -1787,6 +1816,160 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                             atol=1e-5,
                             msg=f"period={period} mode={mode} pos={pos} param={k}",
                         )
+
+    @staticmethod
+    def _padding_mask() -> torch.Tensor:
+        """Padding at the end of each of the two sequences, of different length."""
+        mask = torch.zeros(TOKENS, dtype=torch.bool)
+        mask[SEQ_LEN - 3 : SEQ_LEN] = True
+        mask[-7:] = True
+        return mask
+
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_moe_pipeline_honours_the_padding_mask(self):
+        """With a ``padding_mask`` keyword the pipeline stays on and matches.
+
+        Every batch carries a padding mask, and the decoder passes it to its
+        layers by keyword. Each microbatch must get its own part of it.
+        """
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+            _run_moe_pipelined_layers,
+        )
+
+        block_cls = self._make_generic_moe_block_cls()
+        torch.manual_seed(0)
+        dim = 8
+        mask = self._padding_mask()
+        for period in (1, 2):
+            templates = [block_cls(dim) for _ in range(period)]
+            layer_param_list = [
+                {k: v.detach().clone().requires_grad_(True) for k, v in t.named_parameters()}
+                for t in templates
+            ]
+            x_ref = torch.randn(TOKENS, dim, requires_grad=True)
+            grad_out = torch.randn(TOKENS, dim)
+
+            # Unpipelined reference, with and without the mask.
+            h_ref = x_ref
+            h_unmasked = x_ref.detach()
+            for pos, t in enumerate(templates):
+                h_ref = torch.func.functional_call(
+                    t, layer_param_list[pos], (h_ref,), {"padding_mask": mask}
+                )
+                h_unmasked = torch.func.functional_call(
+                    t, layer_param_list[pos], (h_unmasked,)
+                )
+            # The mask matters to this block, so dropping it would show.
+            self.assertFalse(torch.allclose(h_ref, h_unmasked))
+            (h_ref * grad_out).sum().backward()
+            ref_grads = [
+                {k: v.grad.clone() for k, v in lp.items()}
+                for lp in layer_param_list
+            ]
+            ref_dx = x_ref.grad.clone()
+
+            for mode in ("1", "2", "3"):
+                lp_test = [
+                    {k: v.detach().clone().requires_grad_(True) for k, v in lp.items()}
+                    for lp in layer_param_list
+                ]
+                x_test = x_ref.detach().clone().requires_grad_(True)
+                with (
+                    set_unflatten_seq_len(SEQ_LEN),
+                    patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": mode}),
+                ):
+                    plan = _prepare_moe_pipeline(
+                        templates, x_test, (), {"padding_mask": mask}
+                    )
+                    self.assertIsNotNone(plan)
+                    h_test = _run_moe_pipelined_layers(
+                        x_test,
+                        (),
+                        templates,
+                        lambda pos: lp_test[pos],
+                        plan,
+                        save_outputs=False,
+                        kwargs={"padding_mask": mask},
+                    )
+                torch.testing.assert_close(h_test, h_ref, rtol=1e-5, atol=1e-5)
+                (h_test * grad_out).sum().backward()
+                torch.testing.assert_close(x_test.grad, ref_dx, rtol=1e-5, atol=1e-5)
+                for pos in range(period):
+                    for k in lp_test[pos]:
+                        torch.testing.assert_close(
+                            lp_test[pos][k].grad,
+                            ref_grads[pos][k],
+                            rtol=1e-5,
+                            atol=1e-5,
+                            msg=f"period={period} mode={mode} pos={pos} param={k}",
+                        )
+
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_moe_pipeline_counts_padding_as_the_unpipelined_moe_does(self):
+        """The router's counter drops padding; the dispatch counts keep it.
+
+        Without ``skip_padding_tokens`` padded tokens are still dispatched, so
+        the counts handed to the dispatch stage cover every token, while the
+        real router's ``tokens_per_expert_E`` counts the unpadded tokens only.
+        """
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+            _run_moe_pipelined_layers,
+        )
+        from torchtitan.models.common.activation import Softmax
+        from torchtitan.models.common.linear import RouterGateLinear
+        from torchtitan.models.common.moe import TokenChoiceTopKRouter
+
+        torch.manual_seed(0)
+        dim, num_experts, top_k = 8, 4, 2
+        block = self._make_generic_moe_block_cls()(dim, num_experts)
+        router = TokenChoiceTopKRouter.Config(
+            num_experts=num_experts,
+            top_k=top_k,
+            gate=RouterGateLinear.Config(in_features=dim, out_features=num_experts),
+            score_func=Softmax.Config(),
+        ).build()
+        with torch.no_grad():
+            router.gate.weight.normal_()
+        router.train()
+        block.moe.router = router
+        params = {k: v.detach().clone() for k, v in block.named_parameters()}
+        mask = self._padding_mask()
+        num_padded = int(mask.sum())
+        x = torch.randn(TOKENS, dim)
+
+        for mode, dispatches in (("1", 2), ("2", 4)):
+            router.tokens_per_expert_E.zero_()
+            routed = block.moe.routed_experts
+            with (
+                set_unflatten_seq_len(SEQ_LEN),
+                patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": mode}),
+                patch.object(
+                    routed, "ep_dispatch_stage", wraps=routed.ep_dispatch_stage
+                ) as dispatch,
+            ):
+                plan = _prepare_moe_pipeline([block], x, (), {"padding_mask": mask})
+                self.assertIsNotNone(plan)
+                _run_moe_pipelined_layers(
+                    x,
+                    (),
+                    [block],
+                    lambda _pos: params,
+                    plan,
+                    save_outputs=False,
+                    kwargs={"padding_mask": mask},
+                )
+            self.assertEqual(dispatch.call_count, dispatches, msg=f"mode={mode}")
+            dispatched = sum(
+                int(call.args[3].sum()) for call in dispatch.call_args_list
+            )
+            self.assertEqual(dispatched, TOKENS * top_k, msg=f"mode={mode}")
+            self.assertEqual(
+                int(router.tokens_per_expert_E.sum()),
+                (TOKENS - num_padded) * top_k,
+                msg=f"mode={mode}",
+            )
 
     @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
     def test_model_agnostic_fullgraph_scan_checkpoint_parity(self):

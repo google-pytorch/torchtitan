@@ -143,10 +143,14 @@ _REGISTERED_MESHES: dict[str, object] = {}
 
 
 def _import_mlir():
-  """Lazy import of ``jaxlib.mlir`` so host-only code stays import-safe."""
+  """Lazy import of JAX's MLIR bindings so host-only code stays import-safe."""
   from jax._src.interpreters import mlir as jm  # pylint: disable=g-import-not-at-top
-  from jaxlib.mlir import ir  # pylint: disable=g-import-not-at-top
-  from jaxlib.mlir.dialects import func  # pylint: disable=g-import-not-at-top
+  try:
+    from jaxlib.mlir import ir  # pylint: disable=g-import-not-at-top
+    from jaxlib.mlir.dialects import func  # pylint: disable=g-import-not-at-top
+  except ModuleNotFoundError:
+    from jax._src.lib.mlir import ir  # pylint: disable=g-import-not-at-top
+    from jax._src.lib.mlir.dialects import func  # pylint: disable=g-import-not-at-top
 
   return ir, func, jm
 
@@ -419,6 +423,12 @@ def _resolve_and_remap_device_assignment_ir(
         continue
       valid_sets = expected_subgroups_by_gs.get(gs)
       my_groups = my_pg_groups_by_gs.get(gs)
+      if gs < w and not valid_sets:
+        # Require a complete partition of all W devices into subgroups of size
+        # gs; validating only this rank's single subgroup in my_groups leaves
+        # the remaining (W // gs - 1) rows unconstrained.
+        ok = False
+        break
       if not valid_sets and not my_groups:
         ok = False
         break

@@ -16,17 +16,23 @@ import numpy as np
 
 
 def _load_dual_sc_module():
-  mod_path = (
-      Path(__file__).resolve().parents[1]
-      / "mlir_passes"
-      / "dual_sc_collectives.py"
-  )
-  spec = importlib.util.spec_from_file_location("dual_sc_collectives", mod_path)
-  assert spec is not None and spec.loader is not None
-  mod = importlib.util.module_from_spec(spec)
-  sys.modules[spec.name] = mod
-  spec.loader.exec_module(mod)
-  return mod
+  try:
+    from torchtitan.experiments.tpu.graph_trainer.mlir_passes import (  # pylint: disable=g-import-not-at-top
+        dual_sc_collectives,
+    )
+    return dual_sc_collectives
+  except ImportError:
+    mod_path = (
+        Path(__file__).resolve().parents[1]
+        / "mlir_passes"
+        / "dual_sc_collectives.py"
+    )
+    spec = importlib.util.spec_from_file_location("dual_sc_collectives", mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 _MOD = _load_dual_sc_module()
@@ -659,6 +665,28 @@ class DualScMlirPassTest(unittest.TestCase):
     self.assertFalse(pin_cfg.pin_rs)
     self.assertTrue(pin_cfg.pin_ep_rs)
     self.assertTrue(pin_cfg.offload_small_ep_rs)
+
+  def test_resolve_da_rejects_partial_subgroup_without_full_partition(self):
+    mlir = (
+        "module @test {\n"
+        "  func.func public @main(%arg0: tensor<64x128xbf16>) -> tensor<128x128xbf16> {\n"
+        '    %0 = "stablehlo.all_gather"(%arg0) <{all_gather_dim = 0 : i64, '
+        "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, "
+        "replica_groups = dense<[[0, 1], [2, 3]]> : tensor<2x2xi64>, "
+        "use_global_device_ids}> : (tensor<64x128xbf16>) -> tensor<128x128xbf16>\n"
+        "    return %0 : tensor<128x128xbf16>\n"
+        "  }\n"
+        "}\n"
+    )
+    resolved_mlir, da_info = _MOD.resolve_and_remap_device_assignment(
+        mlir,
+        default_da=[10, 20, 30, 40],
+        candidates=[("shifted", [30, 40, 10, 20])],
+        expected_subgroups_by_gs={},
+        my_pg_groups_by_gs={2: {(30, 40)}},
+    )
+    self.assertFalse(da_info["verified"])
+    self.assertEqual(resolved_mlir, mlir)
 
 
 if __name__ == "__main__":

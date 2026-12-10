@@ -419,12 +419,43 @@ def _maybe_dual_sc_mlir_rewrite(
                         donated_inputs=donated,
                         module_name=module_name,
                     )
+                layouts_arg: list[list[int]] = []
+                if argument_layouts:
+                    unsupported_layout = False
+                    for entry in argument_layouts:
+                        if entry is None or (
+                            isinstance(entry, (list, tuple)) and len(entry) == 0
+                        ):
+                            layouts_arg.append([])
+                        elif isinstance(entry, (list, tuple)) and all(
+                            isinstance(v, int) and not isinstance(v, bool)
+                            for v in entry
+                        ):
+                            layouts_arg.append(list(entry))
+                        else:
+                            # PyLayout 3-tuples (minor_to_major, tiles,
+                            # element_size_in_bits) or custom layout objects
+                            # cannot be passed losslessly to compile_mlir's
+                            # vector<vector<int64_t>> argument_layouts.
+                            unsupported_layout = True
+                            break
+                    if unsupported_layout:
+                        logger.warning(
+                            "[dual_sc_collectives] Unsupported non-flat "
+                            "argument_layouts entry; falling back to default "
+                            "traverse_and_compile."
+                        )
+                        return orig_fn(
+                            result_tensors=result_tensors,
+                            argument_tensors=argument_tensors,
+                            fast_compile=fast_compile,
+                            build_mlir_module=build_mlir_module,
+                            use_stablehlo_bounds=use_stablehlo_bounds,
+                            argument_layouts=argument_layouts,
+                            donated_inputs=donated,
+                            module_name=module_name,
+                        )
                 new_mod = tpu_torch_compile.parse_mlir_text(rewritten_text)
-                layouts_arg = (
-                    [list(x) if isinstance(x, (list, tuple)) else [] for x in argument_layouts]
-                    if argument_layouts
-                    else []
-                )
                 exe = tpu_torch_compile.compile_mlir(
                     new_mod,
                     fast_compile=fast_compile,

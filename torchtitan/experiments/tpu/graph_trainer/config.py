@@ -15,6 +15,10 @@ from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     GraphTrainerMemoryPolicy,
 )
+from torchtitan.experiments.tpu.graph_trainer.graph_split_options import (
+    check_deferred_rs_pin_options,
+    check_prefetch_pin_options,
+)
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
     shard_expert_stacks,
     with_tpu_stacked_layers,
@@ -34,6 +38,7 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
     resolve_save_regions,
 )
 from torchtitan.experiments.tpu.components.layer_loop import builds_layer_loop
+from torchtitan.experiments.tpu.components.remat_regions import LAYER_OUTPUT
 
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
 from torchtitan.tools.logging import logger
@@ -47,6 +52,7 @@ if TYPE_CHECKING:
 GraphTrainerFSDPBarrierPolicy = Literal["none", "prefetch", "interleave"]
 BackwardPartitionMode = Literal["none", "by_layer", "fsdp_pipeline"]
 PipelinedCollective = Literal["ag", "rs"]
+DualScPinOp = Literal["ag", "rs", "ep_rs"]
 # This extends TPUTrainer's optimizer_compile modes with joint-graph execution.
 TpuGraphTrainerOptimizerCompileMode = Literal[
     "eager", "separate_graph", "in_graph"
@@ -60,6 +66,40 @@ TpuGraphTrainerMemoryPolicy = Literal[
     "tpu_selective",
     "tpu_selective_and_offload",
 ]
+
+
+@dataclass(kw_only=True, slots=True)
+class DualSparseCoreConfig:
+  """Pin EP and FSDP collectives to separate TPU v7x SparseCores in StableHLO.
+
+  Disabled by default. When ``enabled`` is true, the post-lowering MLIR pass in
+  ``graph_trainer/mlir_passes/dual_sc_collectives.py`` outlines qualifying
+  ``stablehlo.all_gather`` and ``stablehlo.reduce_scatter`` ops into private
+  functions called with ``_xla_compute_type = "sparseoffload"`` so XLA pins
+  EP collectives to SparseCore 0 (``SC0``) and FSDP collectives to SparseCore 1
+  (``SC1``).
+  """
+
+  enabled: bool = False
+  # EP collective replica-group size pinned to SC0. Any size equal to
+  # ``ep_group_size`` is pinned to SC0 even if also present in
+  # ``fsdp_group_sizes``.
+  ep_group_size: int = 16
+  # FSDP collective replica-group sizes pinned to SC1.
+  fsdp_group_sizes: tuple[int, ...] = (8, 32, 64, 128)
+  # Minimum tensor byte size (max of input/output) eligible for SC0/SC1 pinning.
+  min_bytes: int = 256 * 1024
+  # Pin only ``bf16`` collectives, leaving small/unaligned ``f32``/``s32``
+  # collectives untouched (unless ``offload_small_ep_rs`` is enabled).
+  only_bf16: bool = True
+  # Which collectives to pin: ``"ag"`` (all-gather), ``"rs"`` (all
+  # reduce-scatters), and/or ``"ep_rs"`` (EP reduce-scatters on SC0 only,
+  # leaving FSDP reduce-scatters unpinned across both SparseCores).
+  pin_ops: tuple[DualScPinOp, ...] = ("ag", "rs")
+  # Offload small (< ``min_bytes``) ``f32`` EP reduce-scatters (e.g. router
+  # score gradients) asynchronously onto SparseCore with mutable core_ids
+  # ``[0, 1]`` so XLA does not fall back to a synchronous TensorCore barrier.
+  offload_small_ep_rs: bool = False
 
 
 @dataclass(kw_only=True, slots=True)
@@ -99,6 +139,17 @@ class GraphSplitterConfig:
   # executable's compute hides it. Holds one executable's gathered weights
   # across the boundary. Needs ``forward_layers_per_executable`` > 0.
   forward_prefetch_parameter_gathers: bool = False
+  # Opt-in (default None: off). When set to a fraction in (0, 1), join the
+  # waits of the prefetched forward parameter gathers (already hoisted to the
+  # start of their executable) with a pivot compute node via an optimization
+  # barrier, so XLA must finish them before anything that reads the pivot
+  # instead of scheduling them freely. The pivot sits at this fraction of the
+  # eligible compute nodes after the hoisted collectives, by FX node count
+  # (views, getitems and collectives are not counted), not at a fraction of
+  # compute time. Needs ``compile.graph_split.enabled`` and
+  # ``forward_prefetch_parameter_gathers``. Scheduling only; values are
+  # unchanged.
+  forward_prefetch_pin_fraction: float | None = None
   # Backward subdivision applied after the top-level forward/backward split.
   # ``by_layer`` groups adjacent layer backward computations and co-locates any
   # attributable FSDP collective chains with their layer. ``fsdp_pipeline``
@@ -108,6 +159,26 @@ class GraphSplitterConfig:
   # executable. Grouping layers widens the compiler scheduling window without
   # changing activation-checkpoint boundaries.
   backward_layers_per_executable: int = 1
+  # ``fsdp_pipeline`` only, opt-in (default None: off): when set to a fraction
+  # in (0, 1), hoist the launches of gradient reductions deferred to a later
+  # backward executable than their layer to the start of that executable
+  # (after any gathers its own layers read) and join their waits with a pivot
+  # compute node via an optimization barrier. The pivot sits at this fraction
+  # of the eligible compute nodes after the hoisted collectives, by FX node
+  # count (views, getitems and collectives are not counted). The barrier
+  # bounds when each reduction must finish, so it overlaps backward compute
+  # instead of forming a serial tail at executable exit; its input buffer can
+  # be freed early only when it is a donated internal split buffer
+  # (``donate_internal_buffers``). Reductions kept in their layer's executable
+  # are not pinned. Scheduling only; values are unchanged.
+  backward_pin_deferred_rs_fraction: float | None = None
+  # Positive value restricts ``backward_pin_deferred_rs_fraction`` to gradient
+  # reductions whose collective input buffer (after any dtype cast) is at most
+  # this many bytes (for example, pinning small dense FSDP reductions without
+  # pinning large expert dW reductions). A reduction whose input has no static
+  # size is treated as exceeding the cap. Applies only with
+  # ``backward_pin_deferred_rs_fraction``.
+  backward_pin_deferred_rs_max_bytes: int = 0
   # Reuse dead internal split-boundary buffers through XLA input donation.
   # Without it, every executable queued ahead of the device reserves fresh
   # HBM for its outputs at enqueue time. TorchTPU includes donation in its
@@ -167,6 +238,13 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # input; a save region (also listed in save_regions) is its saved values.
   # Example: --compile.scan-offload layer_input attention.inner_attention
   scan_offload: tuple[str, ...] = (SAVED_CARRY,)
+  # With scan_offload: skip host-offloading non-carry saved stacks smaller than
+  # this many bytes (e.g. small Splash LSE buffers). 0 offloads all matching
+  # saves regardless of size.
+  scan_offload_min_bytes: int = 0
+  # With scan_offload including "layer_output": keep the final saved
+  # layer_output in each multi-layer scan body in HBM rather than offloading it.
+  scan_offload_skip_last_layer_output: bool = False
   # Execute optimizer.step eagerly, in a separate compiled FX graph, or inside
   # the joint forward/loss/backward graph.
   optimizer_compile: TpuGraphTrainerOptimizerCompileMode = "eager"
@@ -232,6 +310,63 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # executable. 1 keeps single-shape behavior and rejects a new shape; callers
   # with a few shape buckets (e.g. RL micro-batch lengths) raise it.
   max_traced_shapes: int = 1
+  # With scan: join each layer's MoE expert weight all-gathers with its
+  # preceding GDN/Splash output via an optimization barrier so the gathers
+  # overlap with attention/GDN compute.
+  scan_expert_all_gathers_under_attn: bool = False
+  # With the above: also anchor expert weight all-gathers under GDN/Splash
+  # backward outputs inside backward scan bodies.
+  scan_expert_all_gathers_under_attn_bwd: bool = False
+  # With the above: minimum gathered tensor size in bytes used as a fallback
+  # when scan-body functional_call omits `.moe.` module FQN metadata.
+  scan_expert_all_gathers_under_attn_min_bytes: int = 128 * 1024**2
+  # Explicit Dual-SparseCore collective pinning MLIR pass (TPU v7x).
+  dual_sc_collectives: DualSparseCoreConfig = field(
+      default_factory=DualSparseCoreConfig
+  )
+
+
+def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:
+  dual_sc = config.compile.dual_sc_collectives
+  if dual_sc.ep_group_size < 2:
+    raise ValueError(
+        "compile.dual_sc_collectives.ep_group_size must be >= 2, got "
+        f"{dual_sc.ep_group_size}"
+    )
+  if any(s < 2 for s in dual_sc.fsdp_group_sizes):
+    raise ValueError(
+        "compile.dual_sc_collectives.fsdp_group_sizes entries must be >= 2, "
+        f"got {dual_sc.fsdp_group_sizes}"
+    )
+  if dual_sc.min_bytes < 0:
+    raise ValueError(
+        "compile.dual_sc_collectives.min_bytes must be >= 0, got "
+        f"{dual_sc.min_bytes}"
+    )
+  valid_ops = {"ag", "rs", "ep_rs"}
+  invalid_ops = [op for op in dual_sc.pin_ops if op not in valid_ops]
+  if invalid_ops:
+    raise ValueError(
+        f"Unknown compile.dual_sc_collectives.pin_ops {invalid_ops}; "
+        f"expected entries from {sorted(valid_ops)}"
+    )
+  if len(set(dual_sc.pin_ops)) != len(dual_sc.pin_ops):
+    raise ValueError(
+        "Duplicate entries in compile.dual_sc_collectives.pin_ops: "
+        f"{list(dual_sc.pin_ops)}"
+    )
+  if not dual_sc.enabled:
+    return
+  if not dual_sc.pin_ops and not dual_sc.offload_small_ep_rs:
+    raise ValueError(
+        "compile.dual_sc_collectives.enabled requires non-empty pin_ops "
+        "or offload_small_ep_rs=True"
+    )
+  if config.compile.graph_split.enabled:
+    raise ValueError(
+        "compile.dual_sc_collectives.enabled is not yet supported with "
+        "compile.graph_split.enabled"
+    )
 
 
 def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
@@ -260,7 +395,6 @@ def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
         "with DP-replicate/TP/CP/PP/EP degrees all equal to 1"
     )
 
-
 def _validate_max_traced_shapes(config: "TpuGraphTrainer.Config") -> None:
   compile_config = config.compile
   if compile_config.max_traced_shapes < 1:
@@ -273,6 +407,56 @@ def _validate_max_traced_shapes(config: "TpuGraphTrainer.Config") -> None:
         "compile.max_traced_shapes > 1 does not support "
         "compile.precompile_artifact_dir"
     )
+
+def validate_graph_split_pin_options(graph_split: GraphSplitterConfig) -> None:
+  """Validates the opt-in barrier pin options of ``GraphSplitterConfig``.
+
+  The value checks are shared with the split pass entry points through
+  ``graph_split_options``. A pin fraction is rejected when graph split is off,
+  where it would have no effect.
+  """
+  prefix = "compile.graph_split."
+  fwd_pin = graph_split.forward_prefetch_pin_fraction
+  bwd_pin = graph_split.backward_pin_deferred_rs_fraction
+  for name, value in (
+      ("forward_prefetch_pin_fraction", fwd_pin),
+      ("backward_pin_deferred_rs_fraction", bwd_pin),
+  ):
+    if value is not None and not graph_split.enabled:
+      raise ValueError(f"{prefix}{name} requires {prefix}enabled")
+  if fwd_pin is not None and graph_split.forward_layers_per_executable < 1:
+    raise ValueError(
+        f"{prefix}forward_prefetch_pin_fraction requires "
+        f"{prefix}forward_layers_per_executable > 0"
+    )
+  check_prefetch_pin_options(
+      fwd_pin,
+      prefetch_parameter_gathers=(
+          graph_split.forward_prefetch_parameter_gathers
+      ),
+      fraction_name=f"{prefix}forward_prefetch_pin_fraction",
+      prefetch_name=f"{prefix}forward_prefetch_parameter_gathers",
+  )
+  if bwd_pin is not None:
+    if graph_split.backward_partition_mode != "fsdp_pipeline":
+      raise ValueError(
+          f"{prefix}backward_pin_deferred_rs_fraction requires "
+          f"{prefix}backward_partition_mode='fsdp_pipeline'"
+      )
+    if (
+        graph_split.pipeline_kinds is not None
+        and "rs" not in graph_split.pipeline_kinds
+    ):
+      raise ValueError(
+          f"{prefix}backward_pin_deferred_rs_fraction requires "
+          f"'rs' in {prefix}pipeline_kinds"
+      )
+  check_deferred_rs_pin_options(
+      bwd_pin,
+      graph_split.backward_pin_deferred_rs_max_bytes,
+      fraction_name=f"{prefix}backward_pin_deferred_rs_fraction",
+      bytes_name=f"{prefix}backward_pin_deferred_rs_max_bytes",
+  )
 
 
 def _validate_graph_split(config: "TpuGraphTrainer.Config") -> None:
@@ -287,6 +471,7 @@ def _validate_graph_split(config: "TpuGraphTrainer.Config") -> None:
         "compile.graph_split.expert_all_gathers_under_gdn requires "
         "compile.graph_split.expert_all_gathers_under_splash"
     )
+  validate_graph_split_pin_options(graph_split)
   kinds = graph_split.pipeline_kinds
   if kinds is None:
     return
@@ -358,20 +543,24 @@ def _validate_offload_gdn_layers(config: "TpuGraphTrainer.Config") -> None:
 def _validate_scan_offload(config: "TpuGraphTrainer.Config") -> None:
   compile_config = config.compile
   names = compile_config.scan_offload
+  min_bytes = compile_config.scan_offload_min_bytes
+  skip_last = compile_config.scan_offload_skip_last_layer_output
+  if min_bytes < 0:
+    raise ValueError("compile.scan_offload_min_bytes must be 0 or positive")
   if not (
       compile_config.use_scan_layers
       and compile_config.memory_policy
       in ("full_and_scan_offload", "tpu_selective_and_offload")
   ):
-    if names != (SAVED_CARRY,):
+    if names != (SAVED_CARRY,) or min_bytes != 0 or skip_last:
       raise ValueError(
           "compile.scan_offload only applies with --compile.use-scan-layers "
           "and compile.memory_policy='full_and_scan_offload' or "
           "'tpu_selective_and_offload'"
       )
     return
-  # Scan-only regions are not offloadable: not tested with scan_offload.
-  known = {SAVED_CARRY, *SCAN_SAVE_REGIONS} - SCAN_ONLY_SAVE_REGIONS
+  # Allow offloading all scan save regions including layer_output.
+  known = {SAVED_CARRY, *SCAN_SAVE_REGIONS}
   unknown = [name for name in names if name not in known]
   if unknown or not names or len(set(names)) != len(names):
     raise ValueError(
@@ -386,6 +575,11 @@ def _validate_scan_offload(config: "TpuGraphTrainer.Config") -> None:
         f"compile.scan_offload names {not_saved}, which are not saved; add "
         "them to compile.save_regions with "
         "memory_policy='tpu_selective_and_offload'"
+    )
+  if skip_last and LAYER_OUTPUT not in names:
+    raise ValueError(
+        "compile.scan_offload_skip_last_layer_output requires "
+        f"'{LAYER_OUTPUT}' in compile.scan_offload"
     )
 
 
@@ -427,6 +621,7 @@ def apply_tpu_graph_trainer_model_transforms(
   _validate_fsdp_allreduce_slice(config)
   _validate_graph_split(config)
   _validate_max_traced_shapes(config)
+  _validate_dual_sc_collectives(config)
 
   compile_config = config.compile
   if compile_config.pass_pipeline != "tpu":
@@ -437,6 +632,8 @@ def apply_tpu_graph_trainer_model_transforms(
     aot_only_options.append("compile.use_scan_layers")
   if compile_config.graph_split.enabled:
     aot_only_options.append("compile.graph_split.enabled")
+  if compile_config.dual_sc_collectives.enabled:
+    aot_only_options.append("compile.dual_sc_collectives.enabled")
   if compile_config.enable_remat_barriers:
     aot_only_options.append("compile.enable_remat_barriers")
   if compile_config.fsdp_barrier_policy != "none":
@@ -546,6 +743,26 @@ def apply_tpu_graph_trainer_model_transforms(
         "compile.scan_bucket_all_gather_max_output_bytes must be 0, or "
         "positive with --compile.use-scan-layers and compile.enable_passes"
     )
+  if compile_config.scan_expert_all_gathers_under_attn_min_bytes < 0:
+    raise ValueError(
+        "compile.scan_expert_all_gathers_under_attn_min_bytes must be 0 or "
+        "positive"
+    )
+  if (
+      compile_config.scan_expert_all_gathers_under_attn_bwd
+      and not compile_config.scan_expert_all_gathers_under_attn
+  ):
+    raise ValueError(
+        "compile.scan_expert_all_gathers_under_attn_bwd requires "
+        "compile.scan_expert_all_gathers_under_attn"
+    )
+  if compile_config.scan_expert_all_gathers_under_attn and not (
+      compile_config.use_scan_layers and compile_config.enable_passes
+  ):
+    raise ValueError(
+        "compile.scan_expert_all_gathers_under_attn requires "
+        "--compile.use-scan-layers and compile.enable_passes"
+    )
 
   if not compile_config.use_scan_layers:
     if compile_config.scan_segment_lengths:
@@ -556,16 +773,6 @@ def apply_tpu_graph_trainer_model_transforms(
     return
 
   check_scan_parallelism(config.parallelism)
-  if (
-      compile_config.scan_segment_lengths
-      and config.parallelism.expert_parallel_degree > 1
-  ):
-    # `shard_expert_stacks` shards the one expert holder, `layer_expert_stacks`.
-    # Segments put theirs on `layer_expert_stacks_<i>`, which it would skip,
-    # leaving the routed experts on the dense FSDP mesh.
-    raise ValueError(
-        "compile.scan_segment_lengths does not support expert parallelism yet"
-    )
   assert config.model_spec is not None
   orig_parallelize_fn = config.model_spec.parallelize_fn
   assert orig_parallelize_fn is not None
@@ -612,4 +819,5 @@ __all__ = [
     "TpuGraphTrainerOptimizerCompileMode",
     "apply_tpu_graph_trainer_model_transforms",
     "maybe_use_maxtext_flops",
+    "validate_graph_split_pin_options",
 ]

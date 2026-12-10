@@ -59,6 +59,13 @@ _DISCARDED_TOKEN_COUNTER_OVERRIDE = (
     "torchtitan.experiments.tpu.overrides.discarded_token_counter"
     ".tpu_discarded_token_counter"
 )
+# DeepSeek-V3's `ComplexRoPE` calls `view_as_complex`, which cannot be traced
+# inside a higher-order op such as `scan`; see `overrides/real_rope.py`. The
+# rewrite is bit-identical.
+_REAL_ROPE_OVERRIDE = (
+    "torchtitan.experiments.tpu.overrides.real_rope"
+    ".tpu_real_arithmetic_complex_rope"
+)
 
 # libtpu flags from the Qwen3-235B offload recipe (qwen3/config_registry.py:
 # _Q235_COMPILED_OFFLOAD_FLAGS). On the full 671B model at 256 chips, the
@@ -83,6 +90,12 @@ _DSV3_671B_OFFLOAD_FLAGS = tpu_flags.merge_flags(
         "xla_tpu_prefer_async_allgather_to_allreduce": True,
     },
 )
+
+# TPU v6e only. The expert matmul tiles in `_deepseek_v3_671b_fsdp` are sized
+# for a TPU7x core's 64 MiB of VMEM: W2's forward holds a [1024, 7168] bf16
+# weight block (14 MiB, 28 double-buffered) and needs 58 MiB in all, over
+# v6e's 32 MiB default scoped limit (E1001 CompileTimeScopedVmemOom).
+_V6E_FLAGS = tpu_flags.merge_flags({"xla_tpu_scoped_vmem_limit_kib": 65536})
 
 
 def _tpu_moe_converters() -> list:
@@ -237,27 +250,33 @@ def graph_trainer_deepseek_v3_debugmodel_tokamax() -> TpuGraphTrainer.Config:
 _NUM_DENSE_LAYERS_671B = 3
 _NUM_MOE_LAYERS_671B = 58
 _NUM_ROUTED_EXPERTS_671B = 256
+# 671B's group-limited routing (``model_registry("671B")``): experts form 8
+# groups and each token picks its experts from its best 4 groups.
+_NUM_EXPERT_GROUPS_671B = 8
+_NUM_LIMITED_GROUPS_671B = 4
 
 
-def _set_moe_to_stock_maxtext_routing(
+def _set_moe_to_deepseek_v3_routing(
     model_config: DeepSeekV3Model.Config, num_experts: int
 ) -> None:
-  """Sets the routed-expert count and turns off three routing features.
+  """Sets the routed-expert count and DeepSeek-V3's routing, minus two features.
 
-  Upstream's ``deepseek_v3`` 671B flavor routes each token to experts from
-  the best 4 of 8 expert groups, nudges a per-expert bias toward balanced load
-  every step (``load_balance_coeff``), and adds a 1e-3 load-balancing aux loss.
-  These recipes turn all three off and pick the top 8 of all experts, as
-  the tpu-recipes deepseek3-671b TPU7x recipes do, so step times compare on the
-  same work. The bias update has not been tested on the TPU graph path.
+  Each token picks its top 8 experts from its best 4 of 8 expert groups, as
+  upstream's ``deepseek_v3`` 671B flavor and MaxText's
+  deepseek3-671b-lineage.yml route. Both also nudge a per-expert bias toward
+  balanced load every step (``load_balance_coeff``) and add a load-balancing
+  aux loss; these recipes keep both off until each is shown to work on the TPU
+  graph path (the bias update has not been tested there). The stock
+  tpu-recipes deepseek3-671b TPU7x recipes also turn groups off, so step times
+  from before groups were on here compare with those, not with these recipes.
   """
   for _, moe, _, _ in model_config.traverse(MoE.Config):
     moe.num_experts = num_experts
     moe.load_balance_coeff = None
     moe.router.num_experts = num_experts
     moe.router.gate.out_features = num_experts
-    moe.router.num_expert_groups = None
-    moe.router.num_limited_groups = None
+    moe.router.num_expert_groups = _NUM_EXPERT_GROUPS_671B
+    moe.router.num_limited_groups = _NUM_LIMITED_GROUPS_671B
     moe.router.aux_loss = None
     moe.routed_experts.inner_experts.num_experts = num_experts
     moe.routed_experts.token_dispatcher.num_experts = num_experts
@@ -275,7 +294,7 @@ def _deepseek_v3_671b_fsdp(
   Builds the full model (3 dense + 58 MoE, 256 experts) and its smaller proxies;
   every layer keeps the 671B shapes. Tokamax Splash attention, Pallas grouped
   matmuls, FSDP only, full rematerialization with host offload at layer
-  boundaries. Routing: see ``_set_moe_to_stock_maxtext_routing``; MTP off.
+  boundaries. Routing: see ``_set_moe_to_deepseek_v3_routing``; MTP off.
   Random weights, test tokenizer and the local C4 sample, so it runs without
   assets.
   """
@@ -286,8 +305,15 @@ def _deepseek_v3_671b_fsdp(
       model_spec=model_registry("671B", seq_len=4096),
       dataloader=c4_test_dataloader(),
       optimizer=default_adamw(lr=2.2e-4, implementation="fused"),
+      # Upstream 671B schedule (models/deepseek_v3/config_registry.py:271).
+      # A 2-step warmup from random init spikes the loss and collapses routing
+      # onto 8 experts per layer.
       lr_scheduler=LRSchedulersContainer.Config(
-          warmup_steps=2,
+          warmup_steps=2000,
+          # Upstream's training.steps (config_registry.py:279). Short runs keep
+          # the same warmup ramp instead of shrinking it to training.steps
+          # (components/optimizer/lr_scheduler.py:107-112).
+          total_steps=10000,
           decay_ratio=0.8,
           decay_type="cosine",
           min_lr_factor=0.1,
@@ -318,7 +344,7 @@ def _deepseek_v3_671b_fsdp(
   first_layer = _NUM_DENSE_LAYERS_671B - num_dense_layers
   end_layer = _NUM_DENSE_LAYERS_671B + num_moe_layers
   model_config.layers = model_config.layers[first_layer:end_layer]
-  _set_moe_to_stock_maxtext_routing(model_config, num_experts)
+  _set_moe_to_deepseek_v3_routing(model_config, num_experts)
   for _, experts, _, _ in model_config.traverse(TpuGroupedExperts.Config):
     experts.use_pallas_grouped_mm = True
     # The paired W1/W3 kernel holds a whole W1 and W3 block in VMEM at once,
@@ -370,12 +396,16 @@ def deepseek_v3_671b_proxy() -> TpuGraphTrainer.Config:
   32 routed experts at 1 x 4096 tokens per rank keep the routed rows per expert
   per rank (4096 x 8 / 32 = 1,024) equal to the full model's at 128 chips
   (8 x 4096 x 8 / 256). 64 experts (11.6B params, ~23 GB/chip of fp32 states)
-  ran out of HBM on 32 GB v6e chips. libtpu defaults: the tpu7x flags do not
-  apply here.
+  ran out of HBM on 32 GB v6e chips. The tpu7x flags do not apply here; the
+  only libtpu flag is the scoped VMEM limit (``_V6E_FLAGS``).
   """
-  return _deepseek_v3_671b_fsdp(
+  config = _deepseek_v3_671b_fsdp(
       num_moe_layers=3, num_experts=32, seqs_per_rank=1
   )
+  config.libtpu_init_flags = tpu_flags.merge_flags(
+      config.libtpu_init_flags, _V6E_FLAGS
+  )
+  return config
 
 
 def _scale_to_tpu7x_slice(
@@ -481,6 +511,8 @@ def _scan_dense_then_moe_layers(config: TpuGraphTrainer.Config) -> None:
   # still adds to it, and a scan body cannot write to a tensor it closed over.
   # TODO(#22): delete once `MoE.forward` guards that write.
   config.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)
+  # MLA rotates q/k with `ComplexRoPE` inside the scan body.
+  config.override.imports.append(_REAL_ROPE_OVERRIDE)
   # The routing metrics stash tensors on the module, which a scan body cannot
   # do (https://github.com/google-pytorch/torchtitan/issues/28).
   config.metrics.enable_moe_routing = False
@@ -489,6 +521,13 @@ def _scan_dense_then_moe_layers(config: TpuGraphTrainer.Config) -> None:
 def deepseek_v3_671b_proxy_scan() -> TpuGraphTrainer.Config:
   """``deepseek_v3_671b_proxy`` (TPU v6e-8) with its layers run as scans."""
   config = deepseek_v3_671b_proxy()
+  _scan_dense_then_moe_layers(config)
+  return config
+
+
+def deepseek_v3_671b_proxy_scan_4x4x4() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_4x4x4`` with its layers run as two scans."""
+  config = deepseek_v3_671b_proxy_4x4x4()
   _scan_dense_then_moe_layers(config)
   return config
 

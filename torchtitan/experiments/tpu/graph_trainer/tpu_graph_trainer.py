@@ -209,6 +209,16 @@ class TpuGraphTrainer(GraphTrainer):
         # _select_active_trace copies an entry into the active trace
         # (self._traced_step / self._graph_runner); _cache_active_trace saves it.
         self._trace_cache: dict[Any, tuple[Any, Any]] = {}
+        if config.compile.dual_sc_collectives.enabled:
+            from torchtitan.experiments.tpu.graph_trainer.mlir_passes.dual_sc_collectives import (  # pylint: disable=g-import-not-at-top
+                register_parallel_meshes,
+            )
+
+            register_parallel_meshes(
+                self.parallel_dims.world_mesh,
+                self.parallel_dims._global_meshes,
+                self.parallel_dims._single_axis_meshes,
+            )
 
         self._optimizer_in_graph = (
             config.compile.optimizer_compile == "in_graph"

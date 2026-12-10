@@ -1124,9 +1124,8 @@ class TestDeepSeekV3(unittest.TestCase):
         ).model
         for layer in config.layers:
             if layer.moe is not None:
-                # Stacking refuses the balancer. The recipes route as MaxText's
-                # stock DeepSeek recipe does: no balancer and no aux loss
-                # (`_set_moe_to_stock_maxtext_routing`).
+                # Stacking refuses the balancer. The recipes run with no
+                # balancer and no aux loss (`_set_moe_to_deepseek_v3_routing`).
                 layer.moe.load_balance_coeff = None
                 layer.moe.router.aux_loss = None
         apply_overrides(

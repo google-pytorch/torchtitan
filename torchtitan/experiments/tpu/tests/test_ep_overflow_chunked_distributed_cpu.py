@@ -47,6 +47,10 @@ from torchtitan.experiments.tpu.testing.roe_reference import (
     local_routing,
     ReferenceRoETokenDispatcher,
 )
+from torchtitan.models.common.config_utils import (
+    make_moe_config,
+    make_router_config,
+)
 from torchtitan.models.common.moe import GroupedExperts, RoutedExperts
 
 
@@ -245,6 +249,172 @@ class ChunkedOverflowParityTest(parameterized.TestCase):
         scale_before_w2,
         num_token_chunks,
         capacity_factor,
+    )
+
+
+def _padding_moe(
+    dim, hidden, num_experts, top_k, dispatcher_cfg, w, gate_w, num_chunks=1
+):
+  """MoE with ``_SwiGLUExperts`` holding ``w`` and router gate ``gate_w``."""
+  moe = make_moe_config(
+      num_experts=num_experts,
+      router=make_router_config(
+          dim=dim,
+          num_experts=num_experts,
+          gate_param_init={"weight": torch.nn.init.zeros_},
+          top_k=top_k,
+          score_func="softmax",
+      ),
+      routed_experts=TpuRoutedExperts.Config(
+          inner_experts=GroupedExperts.Config(
+              dim=dim, hidden_dim=hidden, num_experts=w[0].shape[0]
+          ),
+          token_dispatcher=dispatcher_cfg,
+          num_token_chunks=num_chunks,
+      ),
+      load_balance_coeff=None,
+  ).build()
+  with torch.no_grad():
+    moe.router.gate.weight.copy_(gate_w)
+  moe.routed_experts.inner_experts = _SwiGLUExperts(*(t.clone() for t in w))
+  return moe
+
+
+def _run_padding_mask_roe(
+    device, rank, world_size, padding, ep_overflow_mode, num_token_chunks
+):
+  num_experts, top_k, tokens_per_rank, dim, hidden = 8, 2, 8, 8, 12
+  local_e = num_experts // world_size
+  torch.manual_seed(4321)
+  w_full = (
+      0.2 * torch.randn(num_experts, dim, hidden, device=device),
+      0.2 * torch.randn(num_experts, dim, hidden, device=device),
+      0.2 * torch.randn(num_experts, hidden, dim, device=device),
+  )
+  gate_w = torch.randn(num_experts, dim, device=device)
+  global_x = torch.randn(world_size, tokens_per_rank, dim, device=device)
+  # Few real tokens: even if every real route lands on one rank (or, with 2
+  # token chunks, in one chunk) they fit in cap = T * top_k rows per chunk,
+  # while the padded routes alone would exceed it if they took window slots.
+  num_real = {
+      "partial": [1 + r % 2 for r in range(world_size)],
+      "one_rank_all_padded": [0] + [2] * (world_size - 1),
+      "all_padded": [0] * world_size,
+  }[padding]
+  global_pad = torch.ones(world_size, tokens_per_rank, dtype=torch.bool)
+  for r, n in enumerate(num_real):
+    # Real tokens at varying positions, not only a leading prefix.
+    global_pad[r, torch.randperm(tokens_per_rank)[:n]] = False
+  global_pad = global_pad.to(device)
+
+  ep_w = tuple(t[rank * local_e : (rank + 1) * local_e] for t in w_full)
+  moe = _padding_moe(
+      dim,
+      hidden,
+      num_experts,
+      top_k,
+      ReferenceRoETokenDispatcher.Config(
+          num_experts=num_experts,
+          top_k=top_k,
+          ep_transport="ring_of_experts",
+          ep_capacity_factor=1.0,
+          ep_overflow_mode=ep_overflow_mode,
+      ),
+      ep_w,
+      gate_w,
+      num_token_chunks,
+  )
+  routed = moe.routed_experts
+  ep_mesh = init_device_mesh(device.type, (world_size,), mesh_dim_names=("ep",))
+  routed.token_dispatcher.ep_mesh = ep_mesh
+  routed.register_buffer(
+      "_ep_local_rank",
+      torch.tensor([rank], dtype=torch.long, device=device),
+      persistent=False,
+  )
+  routed.token_dispatcher.bind_ep_rank_holder(routed)
+  routed._ep_mesh = ep_mesh  # As TpuRoutedExperts.parallelize does.
+  assert configure_ep_drop_stats([routed], enabled=True)
+
+  local_x = global_x[rank].clone().requires_grad_()
+  local_pad = global_pad[rank]
+  out = moe(local_x, padding_mask_T=local_pad)
+  # Padded routes take no capacity: nothing dropped and no overflow tail.
+  assert int(routed.token_dispatcher.last_dropped_count.item()) == 0
+  (stats_L2,) = collect_ep_drop_stat_tensors([routed])
+  assert int(stats_L2[0, 0]) == 0
+  if ep_overflow_mode == "chunked":
+    (overflow_L,) = collect_ep_overflow_stat_tensors([routed])
+    assert overflow_L.tolist() == [0], overflow_L
+  torch.manual_seed(500 + rank)
+  local_grad = torch.randn_like(out)
+  out.backward(local_grad)
+  assert torch.isfinite(out).all()
+  assert torch.isfinite(local_x.grad).all()
+  assert torch.all(out[local_pad] == 0)
+  assert torch.all(local_x.grad[local_pad] == 0)
+
+  # Reference: EP=1 (local dispatch) on only the real tokens of every rank.
+  ref = _padding_moe(
+      dim,
+      hidden,
+      num_experts,
+      top_k,
+      TpuAllToAllTokenDispatcher.Config(num_experts=num_experts, top_k=top_k),
+      w_full,
+      gate_w,
+  )
+  keep = ~global_pad.reshape(-1)
+  ref_x = global_x.reshape(-1, dim)[keep].clone().requires_grad_()
+  global_grad = torch.zeros(world_size, tokens_per_rank, dim, device=device)
+  global_grad[rank] = local_grad
+  dist.all_reduce(global_grad)
+  ref_out = ref(ref_x)
+  ref_out.backward(global_grad.reshape(-1, dim)[keep])
+
+  real_rows = keep.reshape(world_size, tokens_per_rank)[rank]
+  ref_slice = slice(
+      sum(num_real[:rank]), sum(num_real[:rank]) + num_real[rank]
+  )
+  tol = dict(rtol=1e-5, atol=1e-5)
+  torch.testing.assert_close(out[real_rows], ref_out[ref_slice], **tol)
+  torch.testing.assert_close(
+      local_x.grad[real_rows], ref_x.grad[ref_slice], **tol
+  )
+  es, ee = rank * local_e, (rank + 1) * local_e
+  for name in ("w1_EDF", "w3_EDF", "w2_EFD"):
+    torch.testing.assert_close(
+        getattr(routed.inner_experts, name).grad,
+        getattr(ref.routed_experts.inner_experts, name).grad[es:ee],
+        **tol,
+    )
+  # Each rank's router gradient covers its own tokens; the sum is the global.
+  gate_grad = moe.router.gate.weight.grad.clone()
+  dist.all_reduce(gate_grad)
+  torch.testing.assert_close(gate_grad, ref.router.gate.weight.grad, **tol)
+
+
+class PaddingMaskRoEParityTest(parameterized.TestCase):
+  """``padding_mask_T`` under Ring-of-Experts EP matches EP=1 on real tokens."""
+
+  @parameterized.parameters(
+      (2, "partial", "drop", 1),
+      (2, "partial", "chunked", 2),
+      (2, "one_rank_all_padded", "chunked", 1),
+      (2, "all_padded", "drop", 1),
+      (4, "partial", "chunked", 1),
+      (4, "one_rank_all_padded", "drop", 1),
+  )
+  def test_padding_mask_roe_matches_unpadded_ep1(
+      self, ep_size, padding, ep_overflow_mode, num_token_chunks
+  ):
+    distributed.run_distributed(
+        ep_size,
+        device_type.AcceleratorDeviceType.CPU,
+        _run_padding_mask_roe,
+        padding,
+        ep_overflow_mode,
+        num_token_chunks,
     )
 
 
@@ -1253,14 +1423,21 @@ class RoEDispatchOverflowBranchTest(_HighestJaxMatmulPrecision):
   same tokens). Checks the unpacking of the 10 routing outputs into the
   overflow routing (``start_offset``, unclamped sizes and count), the
   recorded overflow count, and that combine adds exactly the routes past
-  ``cap`` (brute force over the local routes in expert order).
+  ``cap`` (brute force over the local routes in expert order). Runs both
+  token layouts: with ``roe_3d_tokens=True`` the overflow tail reads the
+  ``[G, D // 128, 128]`` all-gathered tokens and adds into a 3D partial sum
+  before the reduce-scatter; ``None`` (automatic) picks 2D for FP32
+  ``D = 128`` (``D // 128 = 1`` rows would pad to the 8-row tile).
   """
 
   @parameterized.named_parameters(
-      dict(testcase_name="rank0_skewed", rank=0),
-      dict(testcase_name="rank1_start_offset", rank=1),
+      dict(testcase_name="rank0_skewed_3d", rank=0, roe_3d_tokens=True),
+      dict(testcase_name="rank0_skewed_2d", rank=0, roe_3d_tokens=False),
+      dict(testcase_name="rank0_skewed_auto", rank=0, roe_3d_tokens=None),
+      dict(testcase_name="rank1_start_offset_3d", rank=1, roe_3d_tokens=True),
+      dict(testcase_name="rank1_start_offset_2d", rank=1, roe_3d_tokens=False),
   )
-  def test_overflow_branch_routing_and_combine(self, rank):
+  def test_overflow_branch_routing_and_combine(self, rank, roe_3d_tokens):
     try:
       import jax.numpy as jnp
       import numpy as np
@@ -1291,7 +1468,13 @@ class RoEDispatchOverflowBranchTest(_HighestJaxMatmulPrecision):
         ep_transport="ring_of_experts",
         ep_capacity_factor=0.5,
         ep_overflow_mode="chunked",
+        roe_3d_tokens=roe_3d_tokens,
     ).build()
+    tokens_3d = bool(roe_3d_tokens)  # Automatic: 2D at FP32 D = 128.
+
+    def token_shape(n):
+      return (n, dim // 128, 128) if tokens_3d else (n, dim)
+
     ep_mesh = mock.Mock()
     ep_mesh.size.return_value = ep_size
     dispatcher.ep_mesh = ep_mesh
@@ -1327,7 +1510,7 @@ class RoEDispatchOverflowBranchTest(_HighestJaxMatmulPrecision):
     def fake_sort_gather(x_all, tok, start_count_2, *rest, cap, **kw):
       del rest, kw
       sort_gather_calls.append((x_all, start_count_2))
-      return x_all.new_zeros((cap, x_all.shape[-1]))
+      return x_all.new_zeros((cap, dim))
 
     all_gather_fn = mock.Mock(apply=gather_all)
     with (
@@ -1364,8 +1547,9 @@ class RoEDispatchOverflowBranchTest(_HighestJaxMatmulPrecision):
     )
     self.assertEqual(int(sizes_e.sum()), cap)  # Chunk 0: clamped sizes.
     self.assertEqual(tuple(ov.slot_order_M.shape), (m,))
+    self.assertIs(metadata.tokens_3d, tokens_3d)
     self.assertIs(ov.x_all_G, sort_gather_calls[0][0])
-    self.assertEqual(tuple(ov.x_all_G.shape), (g, dim))
+    self.assertEqual(tuple(ov.x_all_G.shape), token_shape(g))
     torch.testing.assert_close(
         ov.scores_flat_M, scores_TK.repeat(2, 1).flatten()
     )
@@ -1393,20 +1577,37 @@ class RoEDispatchOverflowBranchTest(_HighestJaxMatmulPrecision):
         for s in ((e, dim, hidden), (e, dim, hidden), (e, hidden, dim))
     )
     metadata = replace(metadata, overflow_weights=w)
-    reduce_scatter = mock.Mock(
-        apply=lambda p, *unused: p[rank * tokens : (rank + 1) * tokens]
-    )
+    scattered = []
+
+    def fake_reduce_scatter(p, *unused):
+      scattered.append(tuple(p.shape))
+      return p[rank * tokens : (rank + 1) * tokens]
+
+    unsort_out_3d = []
+
+    def fake_unsort_combine(routed_out, *a, num_out_tokens, out_3d, **kw):
+      del a, kw
+      unsort_out_3d.append(out_3d)
+      shape = (
+          (num_out_tokens, dim // 128, 128) if out_3d else (num_out_tokens, dim)
+      )
+      return routed_out.new_zeros(shape)
+
+    # Combine follows the layout dispatch resolved (on the metadata), not the
+    # dispatcher's current setting.
+    dispatcher.roe_3d_tokens = not tokens_3d
     with (
+        mock.patch.object(rgt, "roe_unsort_combine", fake_unsort_combine),
         mock.patch.object(
-            rgt,
-            "roe_unsort_combine",
-            lambda routed_out, *a, num_out_tokens, **kw: routed_out.new_zeros(
-                (num_out_tokens, dim)
-            ),
+            td, "_EpReduceScatter", mock.Mock(apply=fake_reduce_scatter)
         ),
-        mock.patch.object(td, "_EpReduceScatter", reduce_scatter),
     ):
       out = dispatcher._combine_ring_of_experts(routed, metadata, x_TD)
+    self.assertEqual(unsort_out_3d, [tokens_3d])
+    # The overflow tail adds into the partial in the kernels' layout, and
+    # combine reduce-scatters it in that layout.
+    self.assertEqual(scattered, [token_shape(g)])
+    self.assertEqual(tuple(out.shape), (tokens, dim))
     x_all = torch.cat([x_TD] * ep_size)
     scores_flat = scores_TK.repeat(2, 1).flatten()
     want = torch.zeros(g, dim)
@@ -1416,7 +1617,10 @@ class RoEDispatchOverflowBranchTest(_HighestJaxMatmulPrecision):
       h = F.silu(row @ w[0][j]) * (row @ w[1][j]) * scores_flat[slot]
       want[slot // top_k] += h @ w[2][j]
     torch.testing.assert_close(
-        out, want[rank * tokens : (rank + 1) * tokens], rtol=1e-4, atol=1e-4
+        out.reshape(tokens, dim),
+        want[rank * tokens : (rank + 1) * tokens],
+        rtol=1e-4,
+        atol=1e-4,
     )
 
   def test_drop_mode_has_no_overflow_count(self):

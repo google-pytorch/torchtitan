@@ -576,6 +576,274 @@ def test_ep_combine_delegates_to_standard_dispatcher():
     combine.assert_called_once()
 
 
+class _FakeEpMesh:
+    def __init__(self, size: int = 8):
+        self._size = size
+
+    def size(self):
+        return self._size
+
+
+@pytest.mark.parametrize(
+    "ep_transport,ep_size,roe_reason,expected",
+    [
+        ("auto", 8, None, True),  # EP 8 <= top_k 10 and RoE can run -> RoE.
+        ("auto", 16, None, False),  # EP 16 > top_k 10 -> ragged_all_to_all.
+        ("ring_of_experts", 8, None, True),
+        ("auto", 8, "it needs a TPU", False),  # Falls back to ragged.
+        ("ragged_all_to_all", 8, None, False),
+        ("all_to_all", 8, None, False),
+    ],
+)
+def test_accepts_padding_sentinel_only_on_ring_of_experts(
+    ep_transport, ep_size, roe_reason, expected
+):
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=16, top_k=10, ep_transport=ep_transport
+    ).build()
+    x = torch.zeros(4, 128)
+    assert dispatcher.accepts_padding_sentinel(x)  # EP = 1: local dispatch.
+    dispatcher.ep_mesh = _FakeEpMesh(ep_size)
+    with mock.patch.object(
+        TpuAllToAllTokenDispatcher,
+        "ring_of_experts_unsupported_reason",
+        return_value=roe_reason,
+    ):
+        assert dispatcher.accepts_padding_sentinel(x) is expected
+
+
+def test_accepts_padding_sentinel_unmocked_constraints():
+    # Explicit ring_of_experts on CPU raises ValueError (matching dispatch).
+    roe_dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=16, top_k=10, ep_transport="ring_of_experts"
+    ).build()
+    roe_dispatcher.ep_mesh = _FakeEpMesh(8)
+    with pytest.raises(ValueError, match="ring_of_experts"):
+        roe_dispatcher.accepts_padding_sentinel(torch.zeros(4, 128))
+
+    # With the device check patched out, the hidden size (the last dim, also
+    # for 3D input) decides whether auto picks Ring-of-Experts.
+    auto_dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=16, top_k=10, ep_transport="auto"
+    ).build()
+    auto_dispatcher.ep_mesh = _FakeEpMesh(8)
+    unpatched = TpuAllToAllTokenDispatcher.ring_of_experts_unsupported_reason
+
+    def _tpu_reason(self, device_type, hidden_dim=None):
+        del device_type
+        return unpatched(self, "tpu", hidden_dim)
+
+    with mock.patch.object(
+        TpuAllToAllTokenDispatcher,
+        "ring_of_experts_unsupported_reason",
+        autospec=True,
+        side_effect=_tpu_reason,
+    ):
+        unaligned, aligned = torch.zeros(2, 4, 64), torch.zeros(2, 4, 128)
+        assert not auto_dispatcher.accepts_padding_sentinel(unaligned)
+        assert auto_dispatcher.resolve_ep_transport(unaligned) == (
+            "ragged_all_to_all"
+        )
+        assert auto_dispatcher.accepts_padding_sentinel(aligned)
+        assert auto_dispatcher.resolve_ep_transport(aligned) == (
+            "ring_of_experts"
+        )
+    # Unpatched on CPU, auto falls back to ragged_all_to_all.
+    assert not auto_dispatcher.accepts_padding_sentinel(torch.zeros(2, 4, 128))
+
+
+def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
+    from torchtitan.models.common.config_utils import (
+        make_moe_config,
+        make_router_config,
+    )
+    from torchtitan.models.common.moe import GroupedExperts, RoutedExperts
+    from torchtitan.models.common.token_dispatcher import (
+        AllToAllTokenDispatcher,
+    )
+
+    moe = make_moe_config(
+        num_experts=16,
+        router=make_router_config(
+            dim=128,
+            num_experts=16,
+            gate_param_init={"weight": torch.nn.init.zeros_},
+            top_k=10,
+        ),
+        routed_experts=RoutedExperts.Config(
+            inner_experts=GroupedExperts.Config(
+                dim=128, hidden_dim=64, num_experts=16, param_init={}
+            ),
+            token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+                num_experts=16, top_k=10, ep_transport="auto"
+            ),
+        ),
+    ).build()
+    dispatcher = moe.routed_experts.token_dispatcher
+    dispatcher.ep_mesh = _FakeEpMesh()
+    x = torch.randn(4, 128)
+    padding_mask_T = torch.tensor([False, False, True, True])
+
+    # Without padding_mask_T (default), the padding-sentinel check is skipped.
+    with (
+        mock.patch.object(
+            TpuAllToAllTokenDispatcher, "accepts_padding_sentinel"
+        ) as accepts_mock,
+        mock.patch.object(
+            moe.routed_experts, "forward", return_value=torch.zeros_like(x)
+        ),
+    ):
+        moe(x)
+        accepts_mock.assert_not_called()
+
+    # Non-RoE EP transport rejects padding_mask_T before running routed_experts
+    # and includes the TPU-specific transport and tpu_config hint.
+    with mock.patch.object(
+        TpuAllToAllTokenDispatcher,
+        "ring_of_experts_unsupported_reason",
+        return_value="it needs a TPU",
+    ):
+        with pytest.raises(
+            NotImplementedError,
+            match=r"'ragged_all_to_all'.*tpu_config\.ep_transport='ring_of_experts'",
+        ):
+            moe(x, padding_mask_T=padding_mask_T)
+
+    # RoE EP transport passes the guard, forwards sentinel ids for padded
+    # tokens, and masks padded outputs back to zero.
+    with (
+        mock.patch.object(
+            TpuAllToAllTokenDispatcher,
+            "ring_of_experts_unsupported_reason",
+            return_value=None,
+        ),
+        mock.patch.object(
+            moe.routed_experts,
+            "forward",
+            return_value=torch.ones_like(x),
+        ) as routed_fwd,
+    ):
+        out = moe(x, padding_mask_T=padding_mask_T)
+        routed_fwd.assert_called_once()
+        _, topk_scores_TK, topk_expert_ids_TK, _ = routed_fwd.call_args.args
+        assert torch.all(topk_expert_ids_TK[2:] == 17)  # num_experts + 1
+        assert torch.all(topk_scores_TK[2:] == 0.0)
+        assert torch.all(out[:2] != 0)
+        assert torch.all(out[2:] == 0)
+
+    # Plain AllToAllTokenDispatcher (no accepts_padding_sentinel) rejects with
+    # a generic dispatcher error carrying no TPU-specific text.
+    plain_moe = make_moe_config(
+        num_experts=16,
+        router=make_router_config(
+            dim=128,
+            num_experts=16,
+            gate_param_init={"weight": torch.nn.init.zeros_},
+            top_k=10,
+        ),
+        routed_experts=RoutedExperts.Config(
+            inner_experts=GroupedExperts.Config(
+                dim=128, hidden_dim=64, num_experts=16, param_init={}
+            ),
+            token_dispatcher=AllToAllTokenDispatcher.Config(
+                num_experts=16, top_k=10
+            ),
+        ),
+    ).build()
+    plain_moe.routed_experts.token_dispatcher.ep_mesh = _FakeEpMesh()
+    with pytest.raises(
+        NotImplementedError,
+        match=r"EP dispatcher 'AllToAllTokenDispatcher' does not support padding_mask_T",
+    ) as exc_info:
+        plain_moe(x, padding_mask_T=padding_mask_T)
+    assert "tpu_config" not in str(exc_info.value)
+    assert "transport" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("cap", [2, 4])
+def test_roe_window_routing_excludes_padding_sentinel(cap):
+    try:
+        import jax.numpy as jnp
+        from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+            _roe_window_routing_metadata,
+        )
+    except ImportError as exc:
+        pytest.skip(f"needs JAX and torch_tpu: {exc}")
+
+    num_experts, ep_size, top_k, num_tokens = 8, 2, 2, 6
+    sentinel = num_experts + 1
+    # Tokens 0..3 are real (4 routes per rank); tokens 4..5 are padded.
+    # cap=2 forces clamping/overflow so both capped and overflow paths run.
+    ids_partial = jnp.array(
+        [0, 5, 1, 6, 2, 7, 3, 4, sentinel, sentinel, sentinel, sentinel],
+        dtype=jnp.int32,
+    )
+    ids_all_pad = jnp.full((num_tokens * top_k,), sentinel, dtype=jnp.int32)
+
+    for with_overflow in (False, True):
+        for rank in range(ep_size):
+            meta = _roe_window_routing_metadata(
+                ids_partial,
+                jnp.array([rank], dtype=jnp.int32),
+                num_experts=num_experts,
+                ep_size=ep_size,
+                top_k=top_k,
+                num_out_tokens=num_tokens,
+                cap=cap,
+                reduce_block_size=4,
+                with_overflow=with_overflow,
+            )
+            group_sizes, token_ids_sorted, start_count = (
+                meta[0],
+                meta[1],
+                meta[3],
+            )
+            expected_capped = min(4, cap)
+            assert int(group_sizes.sum()) == expected_capped
+            assert int(start_count[1]) == expected_capped
+            # Only real tokens (0..3) appear in the rank's sorted window.
+            assert set(int(t) for t in token_ids_sorted[:expected_capped]) <= {
+                0,
+                1,
+                2,
+                3,
+            }
+            if with_overflow:
+                slot_order, unclamped_gs, overflow_sc = (
+                    meta[7],
+                    meta[8],
+                    meta[9],
+                )
+                assert int(unclamped_gs.sum()) == 4
+                assert int(overflow_sc[1]) == 4
+                # All 4 unclamped slots (primary + overflow tail) are real
+                # tokens (0..3); sentinel slots (tokens 4..5) sit past them.
+                start = int(overflow_sc[0])
+                rank_tokens = [
+                    int(slot_order[i]) // top_k
+                    for i in range(start, start + 4)
+                ]
+                assert set(rank_tokens) == {0, 1, 2, 3}
+
+            # All-padded batch: zero routes, zero overflow for every rank.
+            meta_pad = _roe_window_routing_metadata(
+                ids_all_pad,
+                jnp.array([rank], dtype=jnp.int32),
+                num_experts=num_experts,
+                ep_size=ep_size,
+                top_k=top_k,
+                num_out_tokens=num_tokens,
+                cap=cap,
+                reduce_block_size=4,
+                with_overflow=with_overflow,
+            )
+            assert int(meta_pad[0].sum()) == 0
+            assert int(meta_pad[3][1]) == 0
+            if with_overflow:
+                assert int(meta_pad[8].sum()) == 0
+                assert int(meta_pad[9][1]) == 0
+
+
 def test_grouped_reduce_saves_only_row_index():
     index = torch.tensor([2, 0, 2, 1, 0, 1])
     src = torch.arange(24, dtype=torch.float32).reshape(6, 4).requires_grad_()

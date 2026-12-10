@@ -544,6 +544,9 @@ def qwen35_moe_35b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
   cfg = qwen35_moe_35b_split_tokamax_benchmark()
   expert_parallel.enable_expert_parallel(cfg, ep_degree=4)
   expert_parallel.tune_expert_parallel(cfg)
+  # Keep the 35B EP = 4 benchmark baseline on 2D tokens until 3D is measured
+  # here (auto would select 3D at BF16 D = 2048).
+  cfg.tpu_config.ep_roe_3d_tokens = False
   return cfg
 
 
@@ -564,7 +567,8 @@ def qwen35_moe_397b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
     D = 4096, F = 1024.
   - The Ring-of-Experts all-gather and reduce-scatter on the 3D token layout
     (`ep_roe_3d_tokens`), so XLA relayouts each rank's tokens rather than the
-    all-gathered buffer.
+    all-gathered buffer. Pinned explicitly; it matches the dispatcher's
+    automatic choice at BF16 D = 4096 (D // 128 = 32, a multiple of 16).
 
   `--parallelism.expert_parallel_degree=16 --tpu_config.ep_token_chunks=16`
   switches to the ragged all-to-all (EP > top_k), and
@@ -592,6 +596,8 @@ def qwen35_moe_397b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
   expert_parallel.enable_expert_parallel(cfg, ep_degree=8)
   expert_parallel.tune_expert_parallel(cfg, num_token_chunks=12)
   # Only Ring-of-Experts reads it: the ragged all-to-all (EP = 16) ignores it.
+  # Same as the automatic default at BF16 D = 4096; pinned so the recipe does
+  # not depend on it.
   cfg.tpu_config.ep_roe_3d_tokens = True
   return cfg
 

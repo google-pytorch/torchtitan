@@ -399,15 +399,20 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         [stack.n_layers for stack in model.layers.stacks], [1, n_layers - 1]
     )
 
-  def test_scan_segment_lengths_refuse_expert_parallelism(self) -> None:
+  def test_scan_segment_lengths_allow_expert_parallelism(self) -> None:
     config = qwen3_moe_30b()
     config.compile.use_scan_layers = True
     n_layers = len(config.model_spec.model.layers)
     config.compile.scan_segment_lengths = (1, n_layers - 1)
     config.parallelism.expert_parallel_degree = 2
 
-    with self.assertRaisesRegex(ValueError, "scan_segment_lengths"):
-      self._qwen3_graph_config(config)
+    with torch.device("meta"):
+      model = self._qwen3_graph_config(config).model_spec.model.build()
+
+    self.assertEqual(
+        [stack.expert_holder is not None for stack in model.layers.stacks],
+        [True, True],
+    )
 
   def test_scanning_allows_expert_parallelism(self) -> None:
     config = qwen3_moe_30b()
@@ -617,6 +622,23 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         ("layer_input", "attention.inner_attention"),
     )
 
+  def test_scan_offload_allows_layer_output_and_options(self) -> None:
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3",
+        "--config=graph_trainer_qwen3_debugmodel",
+        "--compile.use-scan-layers",
+        "--compile.memory_policy=tpu_selective_and_offload",
+        "--compile.save_regions", "layer_output", "attention.inner_attention",
+        "--compile.scan_offload", "layer_input", "layer_output",
+        "--compile.scan_offload_min_bytes=536870912",
+        "--compile.scan_offload_skip_last_layer_output",
+    ])
+
+    self._qwen3_graph_config(config)
+    self.assertEqual(config.compile.scan_offload, ("layer_input", "layer_output"))
+    self.assertEqual(config.compile.scan_offload_min_bytes, 536870912)
+    self.assertTrue(config.compile.scan_offload_skip_last_layer_output)
+
   @parameterized.named_parameters(
       ("unknown_name", True, "tpu_selective_and_offload", ("layer_inputs",),
        "at most once"),
@@ -624,8 +646,8 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       ("region_not_saved", True, "full_and_scan_offload",
        ("attention.inner_attention",), "not saved"),
       ("nothing", True, "tpu_selective_and_offload", (), "at least one"),
-      ("layer_output", True, "tpu_selective_and_offload",
-       ("layer_input", "layer_output"), "at most once"),
+      ("layer_output_not_saved", True, "tpu_selective_and_offload",
+       ("layer_input", "layer_output"), "not saved"),
       ("no_scan", False, "tpu_selective_and_offload",
        ("attention.inner_attention",), "only applies"),
   )
@@ -638,6 +660,31 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     if policy == "tpu_selective_and_offload":
       config.compile.save_regions = ("attention.inner_attention",)
     config.compile.scan_offload = names
+
+    with self.assertRaisesRegex(ValueError, error):
+      self._qwen3_graph_config(config)
+
+  @parameterized.named_parameters(
+      ("negative_min_bytes", True, "tpu_selective_and_offload",
+       ("layer_input",), -1, False, "0 or positive"),
+      ("min_bytes_without_scan", False, "tpu_selective_and_offload",
+       ("layer_input",), 1024, False, "only applies"),
+      ("skip_last_without_scan", False, "tpu_selective_and_offload",
+       ("layer_input",), 0, True, "only applies"),
+      ("skip_last_without_layer_output", True, "tpu_selective_and_offload",
+       ("layer_input",), 0, True, "requires 'layer_output'"),
+  )
+  def test_scan_offload_options_reject(
+      self, use_scan, policy, names, min_bytes, skip_last, error
+  ) -> None:
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.memory_policy = policy
+    if policy == "tpu_selective_and_offload":
+      config.compile.save_regions = ("attention.inner_attention",)
+    config.compile.scan_offload = names
+    config.compile.scan_offload_min_bytes = min_bytes
+    config.compile.scan_offload_skip_last_layer_output = skip_last
 
     with self.assertRaisesRegex(ValueError, error):
       self._qwen3_graph_config(config)
@@ -660,6 +707,43 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     )
 
     with self.assertRaisesRegex(ValueError, "must be 0"):
+      self._qwen3_graph_config(config)
+
+  @parameterized.parameters(
+      (False, 1024, 0, True),
+      (True, -1, 0, True),
+      (True, 1024, -1, True),
+      (True, 1024, 0, False),
+  )
+  def test_scan_all_gather_bucketing_rejects(
+      self, use_scan, max_bytes, max_bucket_bytes, enable_passes
+  ):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.enable_passes = enable_passes
+    config.compile.scan_bucket_all_gather_max_output_bytes = max_bytes
+    config.compile.scan_bucket_all_gather_max_bucket_bytes = max_bucket_bytes
+
+    with self.assertRaisesRegex(ValueError, "must be 0"):
+      self._qwen3_graph_config(config)
+
+  @parameterized.parameters(
+      (False, True, False, 1024, True),
+      (True, True, False, 1024, False),
+      (True, False, True, 1024, True),
+      (True, True, False, -1, True),
+  )
+  def test_scan_expert_all_gathers_under_attn_rejects(
+      self, use_scan, under_attn, under_attn_bwd, min_bytes, enable_passes
+  ):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.enable_passes = enable_passes
+    config.compile.scan_expert_all_gathers_under_attn = under_attn
+    config.compile.scan_expert_all_gathers_under_attn_bwd = under_attn_bwd
+    config.compile.scan_expert_all_gathers_under_attn_min_bytes = min_bytes
+
+    with self.assertRaises(ValueError):
       self._qwen3_graph_config(config)
 
   def test_scan_offload_warns_that_the_budget_is_ignored(self) -> None:
@@ -1277,7 +1361,11 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     for moe in moes:
       self.assertEqual(moe.num_experts, num_experts)
       self.assertEqual(moe.router.gate.out_features, num_experts)
-      self.assertIsNone(moe.router.num_expert_groups)
+      # DeepSeek-V3's best 4 of 8 expert groups.
+      self.assertEqual(
+          (moe.router.num_expert_groups, moe.router.num_limited_groups),
+          (8, 4),
+      )
       self.assertIsNone(moe.router.aux_loss)
       self.assertIsNone(moe.load_balance_coeff)
     experts = [
@@ -1298,6 +1386,10 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
           (512, 1024, 0, (256, 1024, 3584)),
       )
     self.assertIsInstance(config.loss, PallasCrossEntropyLoss.Config)
+    self.assertEqual(
+        (config.lr_scheduler.warmup_steps, config.lr_scheduler.total_steps),
+        (2000, 10000),
+    )
     self.assertTrue(
         config.splash_attention_kernel.use_tokamax_splash_attention_kernel
     )
@@ -1320,9 +1412,53 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       self.assertEqual(config.libtpu_init_flags["xla_tpu_dvfs_p_state"], "7")
       # Each layer's gradients reduce-scatter in bf16 inside its own executable.
       self.assertEqual(config.training.mixed_precision_reduce, "bfloat16")
+    else:
+      # TPU v6e: the TPU7x-sized expert tiles need more than v6e's 32 MiB
+      # default scoped VMEM (58 MiB in W2's forward), and nothing else.
+      self.assertEqual(
+          config.libtpu_init_flags, {"xla_tpu_scoped_vmem_limit_kib": "65536"}
+      )
     split = config.compile.graph_split
     self.assertEqual(split.backward_partition_mode, "by_layer")
     self.assertEqual(config.compile.memory_policy, "full_and_offload")
+
+  @parameterized.parameters(
+      ("deepseek_v3_671b_proxy_scan", "deepseek_v3_671b_proxy"),
+      ("deepseek_v3_671b_proxy_scan_4x4x4", "deepseek_v3_671b_proxy_4x4x4"),
+      ("deepseek_v3_671b_fsdp_scan_4x4x8", "deepseek_v3_671b_fsdp_4x4x8"),
+      ("deepseek_v3_671b_fsdp_scan_4x8x8", "deepseek_v3_671b_fsdp_4x8x8"),
+  )
+  def test_deepseek_v3_671b_scan_recipes_override_what_scan_cannot_trace(
+      self, recipe: str, splitter_recipe: str
+  ) -> None:
+    config = getattr(deepseek_v3_config_registry, recipe)()
+    splitter = getattr(deepseek_v3_config_registry, splitter_recipe)()
+
+    assert config.model_spec is not None
+    model_config = config.model_spec.model
+    num_dense_layers = sum(layer.moe is None for layer in model_config.layers)
+    # The splitter recipe's layers, slice and flags, run as scans instead.
+    self.assertLen(model_config.layers, len(splitter.model_spec.model.layers))
+    self.assertEqual(config.parallelism, splitter.parallelism)
+    self.assertEqual(config.libtpu_init_flags, splitter.libtpu_init_flags)
+    self.assertFalse(config.compile.graph_split.enabled)
+    self.assertEqual(config.compile.memory_policy, "full_and_scan_offload")
+    self.assertTrue(config.compile.use_scan_layers)
+    self.assertEqual(
+        config.compile.scan_segment_lengths,
+        (num_dense_layers, len(model_config.layers) - num_dense_layers),
+    )
+    # A scan body can neither differentiate `view_as_complex` (MLA's RoPE) nor
+    # write to the MoE token counter, so the overrides have to reach every one.
+    apply_overrides(config.override, config)
+    ropes = [rope for _, rope, _, _ in model_config.traverse(ComplexRoPE.Config)]
+    self.assertNotEmpty(ropes)
+    for rope in ropes:
+      self.assertIsInstance(rope, TpuRealArithmeticComplexRoPE.Config)
+    moes = [moe for _, moe, _, _ in model_config.traverse(MoE.Config)]
+    self.assertLen(moes, len(model_config.layers) - num_dense_layers)
+    for moe in moes:
+      self.assertIsInstance(moe, TpuDiscardedTokenCounterMoE.Config)
 
   def test_fsdp_only_recipe_uses_fused_adamw_and_attention_tuning(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()
@@ -2582,6 +2718,38 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
     ])
     self.assertEqual(pipeline_cfg.compile.graph_split.pipeline_kinds, ("rs",))
     apply_tpu_graph_trainer_model_transforms(pipeline_cfg)
+
+  def test_graph_split_pin_options_validated_by_transforms(self) -> None:
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.examples.gemma4",
+        "--config=graph_trainer_gemma4_debugmodel",
+        "--parallelism.use_simple_fsdp",
+        "--parallelism.fsdp_reshard_after_forward=always",
+        "--compile.graph_split.enabled",
+        "--compile.graph_split.forward_layers_per_executable=1",
+        "--compile.graph_split.forward_prefetch_parameter_gathers",
+        "--compile.graph_split.forward_prefetch_pin_fraction=0.75",
+        "--compile.graph_split.backward_partition_mode=fsdp_pipeline",
+        "--compile.graph_split.pipeline_kinds",
+        "rs",
+        "--compile.graph_split.backward_pin_deferred_rs_fraction=0.75",
+        "--compile.graph_split.backward_pin_deferred_rs_max_bytes=67108864",
+    ])
+    apply_tpu_graph_trainer_model_transforms(config)
+    enabled = config.compile.graph_split
+    config.compile.graph_split = dataclasses.replace(
+        enabled, forward_prefetch_parameter_gathers=False
+    )
+    with self.assertRaisesRegex(
+        ValueError, "forward_prefetch_pin_fraction requires"
+    ):
+      apply_tpu_graph_trainer_model_transforms(config)
+    # A pin fraction has no effect without graph split, so it is rejected.
+    config.compile.graph_split = dataclasses.replace(enabled, enabled=False)
+    with self.assertRaisesRegex(
+        ValueError, "pin_fraction requires compile.graph_split.enabled"
+    ):
+      apply_tpu_graph_trainer_model_transforms(config)
 
   @parameterized.parameters("by_layer", "fsdp_pipeline")
   def test_ep_allows_backward_partition_mode(self, mode) -> None:

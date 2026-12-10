@@ -749,6 +749,37 @@ def construct_tpu_transform_passes(
                 ),
             )
         )
+    ag_bucket_bytes = config.compile.scan_bucket_all_gather_max_output_bytes
+    if ag_bucket_bytes > 0:
+        from torchtitan.experiments.tpu.graph_trainer.passes.bucket_all_gathers import (
+            apply_scan_all_gather_bucketing_pass,
+        )
+
+        passes.append(
+            functools.partial(
+                apply_scan_all_gather_bucketing_pass,
+                max_output_bytes=ag_bucket_bytes,
+                max_bucket_bytes=(
+                    config.compile.scan_bucket_all_gather_max_bucket_bytes
+                ),
+            )
+        )
+    if config.compile.scan_expert_all_gathers_under_attn:
+        from torchtitan.experiments.tpu.graph_trainer.passes.expert_all_gathers_under_splash import (
+            apply_scan_expert_all_gathers_under_attn,
+        )
+
+        passes.append(
+            functools.partial(
+                apply_scan_expert_all_gathers_under_attn,
+                include_bwd=(
+                    config.compile.scan_expert_all_gathers_under_attn_bwd
+                ),
+                min_bytes=(
+                    config.compile.scan_expert_all_gathers_under_attn_min_bytes
+                ),
+            )
+        )
     return passes
 
 

@@ -216,3 +216,235 @@ def apply_expert_all_gathers_under_splash(
         barriers,
     )
     return gm
+
+
+def _is_large_weight_all_gather(
+    node: torch.fx.Node, min_bytes: int = 128 * 1024**2
+) -> bool:
+    """Match an MoE expert weight all-gather inside a scan body.
+
+    Always excludes ``tpu::_all_gather_dim(..., dim=0)`` (Ring-of-Experts token
+    gathers) and ``.token_dispatcher.`` collectives. When ``.moe.`` module FQN
+    metadata is present inside the scan body, matches any MoE expert weight
+    gather regardless of size; otherwise falls back to ``min_bytes`` so
+    scan-body ``functional_call`` graphs without FQN metadata still match large
+    expert weight gathers.
+    """
+    if node.op != "call_function":
+        return False
+    val = node.meta.get("val")
+    if not (isinstance(val, torch.Tensor) and val.is_floating_point()):
+        return False
+    is_ag_dim = (
+        isinstance(node.target, torch._ops.OpOverload)
+        and node.target.name() == "tpu::_all_gather_dim"
+    )
+    if is_ag_dim:
+        if len(node.args) < 2 or node.args[1] == 0:
+            return False
+    elif not (
+        is_wait_tensor(node)
+        and isinstance(node.args[0], torch.fx.Node)
+        and is_all_gather_into_tensor(node.args[0])
+    ):
+        return False
+    fqn = _get_module_fqn(node) + "."
+    if ".token_dispatcher." in fqn:
+        return False
+    if ".moe." in fqn:
+        return True
+    return val.numel() * val.element_size() >= min_bytes
+
+
+def _is_gdn_backward_op(target: object) -> bool:
+    """Whether ``target`` is a Tokamax/fused GDN backward op."""
+    return is_gated_delta_op(target) and "_bwd" in target.name()
+
+
+def _is_splash_backward_op(target: object) -> bool:
+    """Whether ``target`` is a Tokamax/Pallas Splash attention backward op."""
+    return (
+        isinstance(target, torch._ops.OpOverload)
+        and "splash_attn_bwd" in target.name()
+    )
+
+
+def _is_bwd_anchor_output(node: torch.fx.Node) -> bool:
+    """Primary output ``getitem(op, 0)`` (or single-tensor output) of Splash/GDN bwd."""
+    if node.op != "call_function":
+        return False
+    if _is_gdn_backward_op(node.target) or _is_splash_backward_op(node.target):
+        return isinstance(node.meta.get("val"), torch.Tensor)
+    if (
+        node.target is operator.getitem
+        and len(node.args) >= 2
+        and node.args[1] == 0
+        and isinstance(node.args[0], torch.fx.Node)
+    ):
+        src_target = node.args[0].target
+        return _is_splash_backward_op(src_target) or _is_gdn_backward_op(
+            src_target
+        )
+    return False
+
+
+def _apply_to_scan_body(
+    sub_gm: torch.fx.GraphModule,
+    sub_name: str = "",
+    include_bwd: bool = False,
+    min_bytes: int = 128 * 1024**2,
+) -> int:
+    order = {node: index for index, node in enumerate(sub_gm.graph.nodes)}
+    # Inside scan bodies (functional_call), _get_layer_id returns _NOT_IN_LAYERS.
+    # Match anchors (GDN / Splash forward outputs, plus backward outputs when
+    # `include_bwd=True`) and MoE expert weight all-gathers in topological order.
+    anchors: list[torch.fx.Node] = []
+    large_ags: list[torch.fx.Node] = []
+    for node in sub_gm.graph.nodes:
+        if _is_splash_output(node, under_gdn=True) or (
+            include_bwd and _is_bwd_anchor_output(node)
+        ):
+            anchors.append(node)
+        elif _is_large_weight_all_gather(node, min_bytes=min_bytes):
+            large_ags.append(node)
+
+    if not anchors or not large_ags:
+        logger.debug(
+            "[scan_expert_ag_under_attn] %s: skipped (anchors=%d, large_ags=%d)",
+            sub_name,
+            len(anchors),
+            len(large_ags),
+        )
+        return 0
+
+    # Assign each large expert weight all-gather to the latest anchor that
+    # precedes its first non-view consumer (the MoE GMM op consuming w1/w3/w2).
+    # Unwrap single-user view chains so the barrier output feeds the post-anchor
+    # MoE consumers directly.
+    _view_names = (
+        "view",
+        "reshape",
+        "transpose",
+        "permute",
+        "slice",
+        "expand",
+        "clone",
+        "_to_copy",
+    )
+    by_anchor: dict[int, list[torch.fx.Node]] = defaultdict(list)
+    for w in large_ags:
+        cur = w
+        while len(cur.users) == 1:
+            only_u = next(iter(cur.users))
+            if (
+                only_u.op == "call_function"
+                and any(v in str(only_u.target) for v in _view_names)
+                and only_u.users
+            ):
+                cur = only_u
+            else:
+                break
+        first_use = min((order[u] for u in cur.users if u in order), default=-1)
+        best_idx = -1
+        for idx, anc in enumerate(anchors):
+            if order[anc] < first_use:
+                best_idx = idx
+        if best_idx >= 0:
+            by_anchor[best_idx].append(cur)
+
+    barriers = 0
+    for idx, weights in sorted(by_anchor.items()):
+        order = {node: index for index, node in enumerate(sub_gm.graph.nodes)}
+        anchor = anchors[idx]
+        weights = [w for w in weights if not _reads(w, anchor, order)]
+        if not weights:
+            continue
+        values = [anchor, *weights]
+        users = {value: list(value.users) for value in values}
+        with sub_gm.graph.inserting_after(anchor):
+            barrier = sub_gm.graph.call_function(
+                _optimization_barrier, args=tuple(values)
+            )
+        barrier.meta = {**anchor.meta, "val": tuple(v.meta["val"] for v in values)}
+
+        hoisted: set[torch.fx.Node] = set()
+
+        def hoist(node: torch.fx.Node) -> None:
+            if order.get(node, -1) <= order[anchor] or node in hoisted:
+                return
+            hoisted.add(node)
+            for input_node in node.all_input_nodes:
+                hoist(input_node)
+            barrier.prepend(node)
+
+        for weight in weights:
+            hoist(weight)
+
+        insertion_point = barrier
+        for index, value in enumerate(values):
+            with sub_gm.graph.inserting_after(insertion_point):
+                output = sub_gm.graph.call_function(
+                    operator.getitem, args=(barrier, index)
+                )
+            output.meta = {**value.meta}
+            insertion_point = output
+            for user in users[value]:
+                if order.get(user, len(order)) > order[anchor] and user not in hoisted:
+                    user.replace_input_with(value, output)
+        barriers += 1
+
+    if barriers:
+        sub_gm.graph.lint()
+        sub_gm.recompile()
+    logger.info(
+        "[scan_expert_ag_under_attn] %s: anchors=%d large_ags=%d -> joined %d barriers (weights/barrier=%s)",
+        sub_name,
+        len(anchors),
+        len(large_ags),
+        barriers,
+        [len(by_anchor[k]) for k in sorted(by_anchor)],
+    )
+    return barriers
+
+
+def apply_scan_expert_all_gathers_under_attn(
+    gm: torch.fx.GraphModule,
+    example_inputs=None,
+    *,
+    include_bwd: bool = False,
+    min_bytes: int = 128 * 1024**2,
+) -> torch.fx.GraphModule:
+    """Join each scan layer's MoE expert weight all-gathers with its GDN/Splash output."""
+    del example_inputs
+    total_barriers = 0
+    subgraphs = 0
+    seen_subs: set[str] = set()
+    for node in gm.graph.nodes:
+        if (
+            node.op == "call_function"
+            and node.target is torch.ops.higher_order.scan
+            and node.args
+            and isinstance(node.args[0], torch.fx.Node)
+            and node.args[0].op == "get_attr"
+        ):
+            sub_name = str(node.args[0].target)
+            if sub_name in seen_subs:
+                continue
+            seen_subs.add(sub_name)
+            sub_gm = getattr(gm, sub_name, None)
+            if isinstance(sub_gm, torch.fx.GraphModule):
+                n = _apply_to_scan_body(
+                    sub_gm,
+                    sub_name=sub_name,
+                    include_bwd=include_bwd,
+                    min_bytes=min_bytes,
+                )
+                if n:
+                    subgraphs += 1
+                    total_barriers += n
+    logger.info(
+        "[scan_expert_ag_under_attn] Total: joined %d barriers across %d scan subgraphs",
+        total_barriers,
+        subgraphs,
+    )
+    return gm

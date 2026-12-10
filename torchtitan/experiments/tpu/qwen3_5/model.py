@@ -199,13 +199,18 @@ class TpuQwen35Model(Qwen35Model):
       cp_full_segment_ids: Under context parallelism, the whole sequence's
         segment_ids in the CP attention's layout (computed once by
         ``cp_shard``). Used by the full-attention layers.
-      padding_mask: Optional bool mask, true for padding tokens of this rank.
-        Passed to the MoE layers as ``padding_mask_T``: they drop padding from
-        the router's expert counts and aux loss, as upstream. With
-        ``MoE.Config.skip_padding_tokens`` (EP=1 only) they also route padding
-        to no expert, so the grouped matmuls skip the padded tail, and zero
-        the padded rows. Under CP the caller passes this rank's shard in the
-        same (head-tail) token order as ``tokens``.
+      padding_mask: Optional bool mask, true for padding tokens of this rank,
+        ``[T]`` or ``[B, L]`` (flattened). Passed to the MoE layers as
+        ``padding_mask_T``: they drop padding from the router's expert counts
+        and aux loss, as upstream. With ``MoE.Config.skip_padding_tokens`` they
+        also route padding to no expert, so the grouped matmuls skip the padded
+        tail, and zero the padded rows: EP=1, or EP>1 with the TPU
+        Ring-of-Experts transport; other EP transports raise
+        NotImplementedError. Under Ring-of-Experts EP, padded tokens are still
+        all-gathered and reduce-scattered; only their expert compute and
+        overflow work is skipped.
+        Under CP the caller passes this rank's shard in the same (head-tail)
+        token order as ``tokens``.
       **kwargs: Upstream's multimodal arguments.
 
     Returns:

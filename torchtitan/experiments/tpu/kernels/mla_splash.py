@@ -697,7 +697,10 @@ def backward_tiles(s, heads, dr, itemsize=2):
   """
   cap = _vmem_capacity_bytes() or _DEFAULT_VMEM_BYTES
   for most, bq, bkv in ((4, 1024, 512), (2, 1024, 1024)):
-    hp = _heads_per_step(heads, dr, most)
+    try:
+      hp = _heads_per_step(heads, dr, most)
+    except ValueError:  # Cannot pack q, e.g. 2 heads at Dr 32 / 96.
+      continue
     bq, bkv = _fit_block(s, bq), _fit_block(s, bkv)
     if (_fused_bwd_vmem_bytes(s, bq, bkv, hp, dr, itemsize)
         <= _FUSED_BWD_VMEM_BUDGET * cap):

@@ -162,6 +162,10 @@ class MlaSplashTest(parameterized.TestCase):
                        (1024, 1024, 2, False))
       self.assertEqual(mla_splash.backward_tiles(16384, 128, 64),
                        (1024, 1024, 4, True))
+      # Dr 32 / 96 cannot pack 2 heads per step: past fused 4 heads, split.
+      for dr in (32, 96):
+        self.assertEqual(mla_splash.backward_tiles(8192, 128, dr),
+                         (1024, 1024, 4, True))
     # S not a multiple of 1024; H not a multiple of 4; Dr = 128 allows 1 head.
     self.assertEqual(mla_splash.forward_tiles(1536, 128, 64), (512, 512, 4))
     self.assertEqual(mla_splash.forward_tiles(4096, 6, 64), (1024, 1024, 2))

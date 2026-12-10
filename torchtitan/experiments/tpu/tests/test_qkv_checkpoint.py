@@ -67,6 +67,21 @@ def _build_qkv(
   return mod
 
 
+def _interleaved(full_w: torch.Tensor, *, k_eq_v: bool = False) -> torch.Tensor:
+  heads_per_kv = N_HEADS // N_KV_HEADS
+  q_end = Q_ROWS
+  tail = full_w.shape[1:]
+  parts = [
+      full_w[:q_end].reshape(N_KV_HEADS, heads_per_kv, HEAD_DIM, *tail),
+      full_w[q_end : q_end + KV_ROWS].reshape(N_KV_HEADS, 1, HEAD_DIM, *tail),
+  ]
+  if not k_eq_v:
+    parts.append(
+        full_w[q_end + KV_ROWS :].reshape(N_KV_HEADS, 1, HEAD_DIM, *tail)
+    )
+  return torch.cat(parts, dim=1).reshape(-1, *tail).contiguous()
+
+
 def _slices(full_w: torch.Tensor) -> dict[str, torch.Tensor]:
   return {
       "wq.weight": full_w[:Q_ROWS],
@@ -100,15 +115,12 @@ class TpuPackedQKVCheckpointDTensorTest(DTensorOpTestBase):
         wrapper = ModelWrapper(src)
         sd = wrapper.state_dict()
         src_local = src.wqkv_packed.weight.to_local()
-        w_ptr = src_local.untyped_storage().data_ptr()
-        for k, expected in _slices(full_w).items():
-          self.assertEqual(sd[k].placements, p)
-          self.assertEqual(
-              tuple(sd[k].to_local().shape),
-              (expected.shape[0], src_local.shape[1]),
-          )
-          self.assertEqual(sd[k].to_local().untyped_storage().data_ptr(), w_ptr)
-          _assert_eq(sd[k].full_tensor(), expected)
+        self.assertEqual(sd["wqkv.weight"].placements, p)
+        self.assertEqual(
+            tuple(sd["wqkv.weight"].to_local().shape),
+            (TOTAL_ROWS, src_local.shape[1]),
+        )
+        _assert_eq(sd["wqkv.weight"].full_tensor(), _interleaved(full_w))
 
         hook_sd = dict(sd)
         TpuPackedQKVLinear._merge_qkv_on_load(src, hook_sd, "")  # pylint: disable=protected-access
@@ -116,26 +128,27 @@ class TpuPackedQKVCheckpointDTensorTest(DTensorOpTestBase):
         dst.load_state_dict(sd)
         self.assertEqual(dst.wqkv_packed.weight.placements, p)
         _assert_eq(dst.wqkv_packed.weight.full_tensor(), full_w)
-        with torch.no_grad():
-          src.wqkv_packed.weight.to_local().add_(10.0)
-        sd2 = wrapper.state_dict()
-        self.assertIs(sd2, sd)
-        _assert_eq(sd2["wq.weight"].full_tensor(), full_w[:Q_ROWS] + 10.0)
+        # Logical wq/wk/wv entries also stay sharded on dim 1 on load.
+        logical_sd = {
+            k: distribute_tensor(v.clone(), mesh, p)
+            for k, v in _slices(full_w).items()
+        }
+        TpuPackedQKVLinear._merge_qkv_on_load(src, logical_sd, "")  # pylint: disable=protected-access
+        self.assertEqual(logical_sd["wqkv_packed.weight"].placements, p)
+        self.assertIs(wrapper.state_dict(), sd)
 
-    # k_eq_v=True packs [Q; K] only and omits wv in checkpoint state dicts.
+    # k_eq_v=True packs [Q; K] only and exposes interleaved [Q; K] wqkv.
     mesh = init_device_mesh("cpu", (2, 2))
     p = (Replicate(), Shard(1))
     full_qk = full_w[: Q_ROWS + KV_ROWS]
     src_kv = _build_qkv(full_qk, mesh, p, k_eq_v=True)
     dst_kv = _build_qkv(torch.zeros_like(full_qk), mesh, p, k_eq_v=True)
     sd_kv = src_kv.state_dict()
-    self.assertEqual(set(sd_kv), {"wq.weight", "wk.weight"})
-    for k, expected in (
-        ("wq.weight", full_qk[:Q_ROWS]),
-        ("wk.weight", full_qk[Q_ROWS:]),
-    ):
-      self.assertEqual(sd_kv[k].placements, p)
-      _assert_eq(sd_kv[k].full_tensor(), expected)
+    self.assertEqual(set(sd_kv), {"wqkv.weight"})
+    self.assertEqual(sd_kv["wqkv.weight"].placements, p)
+    _assert_eq(
+        sd_kv["wqkv.weight"].full_tensor(), _interleaved(full_qk, k_eq_v=True)
+    )
     hook_kv = dict(sd_kv)
     TpuPackedQKVLinear._merge_qkv_on_load(src_kv, hook_kv, "")  # pylint: disable=protected-access
     self.assertEqual(hook_kv["wqkv_packed.weight"].placements, p)
@@ -158,9 +171,8 @@ class TpuPackedQKVCheckpointDTensorTest(DTensorOpTestBase):
         src = _build_qkv(full_w, mesh, in_p)
         dst = _build_qkv(torch.zeros_like(full_w), mesh, in_p)
         sd = src.state_dict()
-        for k, expected in _slices(full_w).items():
-          self.assertEqual(sd[k].placements, exp_p)
-          _assert_eq(sd[k].full_tensor(), expected)
+        self.assertEqual(sd["wqkv.weight"].placements, exp_p)
+        _assert_eq(sd["wqkv.weight"].full_tensor(), _interleaved(full_w))
         dst.load_state_dict(sd)
         _assert_eq(dst.wqkv_packed.weight.full_tensor(), full_w)
 
@@ -177,8 +189,8 @@ class TpuPackedQKVCheckpointDTensorTest(DTensorOpTestBase):
         bias_p=(Shard(0),),
     )
     sd_b = src_b.state_dict()
-    self.assertEqual(sd_b["wq.weight"].placements, (Shard(1),))
-    self.assertEqual(sd_b["wq.bias"].placements, (Replicate(),))
+    self.assertEqual(sd_b["wqkv.weight"].placements, (Shard(1),))
+    self.assertEqual(sd_b["wqkv.bias"].placements, (Replicate(),))
     dst_b.load_state_dict(sd_b)
     _assert_eq(dst_b.wqkv_packed.bias.full_tensor(), full_b)
 
@@ -214,11 +226,11 @@ class TpuPackedQKVCheckpointDTensorTest(DTensorOpTestBase):
       )
       dist.barrier()
       meta = dcp.FileSystemReader(sharded_dir).read_metadata()
-      for key in ("model.wq.weight", "model.wk.weight", "model.wv.weight"):
-        cols = sorted(
-            int(c.sizes[1]) for c in meta.state_dict_metadata[key].chunks
-        )
-        self.assertEqual(cols, [DIM // 2, DIM // 2])
+      cols = sorted(
+          int(c.sizes[1])
+          for c in meta.state_dict_metadata["model.wqkv.weight"].chunks
+      )
+      self.assertEqual(cols, [DIM // 2, DIM // 2])
 
       legacy_dir = os.path.join(tmpdir, "legacy")
       legacy_sd = {

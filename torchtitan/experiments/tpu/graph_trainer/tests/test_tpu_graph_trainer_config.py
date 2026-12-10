@@ -1310,7 +1310,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
             base.compile,
             fsdp_barrier_policy="interleave",
             fsdp_allreduce_slice_parameter_patterns=(
-                "layers.*.feed_forward.w13_packed.weight",
+                "layers.*.feed_forward.w13.weight",
             ),
             fsdp_allreduce_slice_max_input_bytes=51200 * 5120 * 4,
         ),
@@ -2902,7 +2902,7 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
             ep_enabled=True,
             get_optional_mesh=lambda name: None,
         ),
-        step=1,
+        num_completed_steps=1,
     )
     with (
         mock.patch.object(
@@ -2912,7 +2912,7 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
         ) as sum_mock,
         mock.patch.object(tpu_graph_trainer_module, "logger") as log_mock,
     ):
-      global_L2 = TpuGraphTrainer._maybe_log_ep_drop_stats(
+      global_L2 = tpu_graph_trainer_module.TpuGraphTrainingEngine._maybe_log_ep_drop_stats(
           typing.cast(typing.Any, trainer)
       )
     sum_mock.assert_called_once()
@@ -2927,13 +2927,13 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
     )
     stats = torch.zeros(2, 2, dtype=torch.int32)
     overflow = torch.tensor([1, 2], dtype=torch.int32)
-    out = TpuGraphTrainer._pop_ep_drop_stat_outputs(
+    out = tpu_graph_trainer_module.TpuGraphTrainingEngine._pop_ep_drop_stat_outputs(
         typing.cast(typing.Any, trainer), ("outs", stats, [overflow])
     )
     self.assertEqual(out, "outs")
     self.assertIs(trainer._ep_drop_stats_L2, stats)
     self.assertIs(trainer._ep_overflow_L, overflow)
-    TpuGraphTrainer._pop_ep_drop_stat_outputs(
+    tpu_graph_trainer_module.TpuGraphTrainingEngine._pop_ep_drop_stat_outputs(
         typing.cast(typing.Any, trainer), ("outs", stats, [])
     )
     self.assertIsNone(trainer._ep_overflow_L)
@@ -2988,7 +2988,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
         routing_metrics=(),
         grads=(grad,),
     )
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(tpu_graph_trainer_module.TpuGraphTrainingEngine)
     trainer._traced_step = object()
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
@@ -3011,7 +3011,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
                 tpu_graph_trainer_module, "_accumulate_param_grads_foreach_"
             ) as foreach,
         ):
-          trainer._make_fx_forward_backward_step(
+          trainer._make_fx_forward_backward_microbatch(
               nn.Module(), None, None, None, [param], {}
           )
         self.assertEqual(foreach.call_count, int(enabled))

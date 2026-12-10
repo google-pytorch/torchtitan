@@ -20,7 +20,10 @@ from torchtitan.experiments.tpu.graph_trainer.config import (
 from torchtitan.experiments.tpu.qwen3.config_registry import (
     graph_trainer_qwen3_debugmodel,
 )
-from torchtitan.models.common.config_utils import make_ffn_config
+from torchtitan.models.common.config_utils import (
+    _make_fused_linear_init,
+    make_ffn_config,
+)
 from torchtitan.models.common.dist_gemm import AsyncColumnParallelLinear
 from torchtitan.models.common.feed_forward import (
     FeedForward,
@@ -275,3 +278,13 @@ def test_graph_trainer_packs_only_non_scan_zero3_without_tp():
   assert not converted(reshard="never")
   assert not converted(reshard="always", use_scan=True)
   assert not converted(reshard="always", tp=2)
+
+
+def test_fused_linear_init_repr_is_by_value():
+  """Two configs from one recipe print the same (recipe tests compare reprs)."""
+  first = _make_fused_linear_init(torch.nn.init.zeros_, torch.nn.init.ones_)
+  second = _make_fused_linear_init(torch.nn.init.zeros_, torch.nn.init.ones_)
+  assert first is not second
+  assert repr(first) == repr(second)
+  other = _make_fused_linear_init(torch.nn.init.ones_, torch.nn.init.zeros_)
+  assert repr(first) != repr(other)

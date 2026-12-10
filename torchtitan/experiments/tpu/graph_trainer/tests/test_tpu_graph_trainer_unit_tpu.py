@@ -542,47 +542,21 @@ class InGraphTrainStepLoggingTest(parameterized.TestCase):
       ("without_norm", None, 0.0),
   )
   def test_logs_the_step_grad_norm(self, raw_norm, want_norm) -> None:
-    """_train_step_optimizer_in_graph logs the step norm, or 0.0 when None."""
-    trainer = object.__new__(tpu_graph_trainer.TpuGraphTrainer)
-    trainer._register_optimizer_buffers = mock.Mock()
-    scheduler = mock.Mock()
-    scheduler.get_last_lr.return_value = [1e-3]
-    trainer.lr_schedulers = SimpleNamespace(
-        schedulers=[scheduler], step=mock.Mock()
+    """optimizer_step returns the saved in-graph norm, or 0.0 when None."""
+    engine = object.__new__(tpu_graph_trainer.TpuGraphTrainingEngine)
+    engine._optimizer_in_graph = True
+    engine.lr_schedulers = SimpleNamespace(step=mock.Mock())
+    engine.device = torch.device("cpu")
+    engine.num_completed_steps = 0
+    engine._last_grad_norm = (
+        torch.tensor(raw_norm) if raw_norm is not None else None
     )
-    trainer.parallel_dims = SimpleNamespace(
-        dp_enabled=False, dp_cp_enabled=False
-    )
-    trainer.model_parts = [SimpleNamespace(_optstate_lr=torch.tensor(0.0))]
-    trainer.metrics_processor = mock.Mock()
-    trainer.metrics_processor.should_log.return_value = True
-    trainer.gradient_accumulation_steps = 1
-    trainer.device = torch.device("cpu")
-    trainer.step = 1
-    trainer.ntokens_seen = 32
 
-    def forward_backward_step(*, input_dict, global_valid_tokens):
-      del input_dict, global_valid_tokens
-      trainer._last_grad_norm = (
-          torch.tensor(raw_norm) if raw_norm is not None else None
-      )
-      return torch.tensor(1.5)
+    grad_norm = engine.optimizer_step()
 
-    trainer.forward_backward_step = forward_backward_step
-    batch = (
-        {"input": torch.zeros(2, 16, dtype=torch.int64)},
-        torch.zeros(2, 16, dtype=torch.int64),
-    )
-    with mock.patch(
-        "torchtitan.models.common.aux_loss.AuxLoss.set_step_denominator"
-    ):
-      trainer._train_step_optimizer_in_graph(iter([batch]))
-
-    log = trainer.metrics_processor.log
-    log.assert_called_once()
-    _, global_avg_loss, _, grad_norm = log.call_args.args
-    self.assertEqual(global_avg_loss, 1.5)
-    self.assertEqual(grad_norm, want_norm)
+    engine.lr_schedulers.step.assert_called_once()
+    self.assertEqual(engine.num_completed_steps, 1)
+    self.assertEqual(float(grad_norm.item()), want_norm)
 
 
 class GradAccumulationTest(BaseAcceleratorDeviceTest):

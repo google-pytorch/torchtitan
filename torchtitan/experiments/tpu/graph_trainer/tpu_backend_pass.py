@@ -9,10 +9,13 @@
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
 import functools
 import logging
 import operator
+import threading
 import time
+import types
 from typing import TYPE_CHECKING, Any, Callable
 
 import torch
@@ -48,6 +51,9 @@ from torchtitan.tools.logging import logger
 if TYPE_CHECKING:
     from torchtitan.experiments.graph_trainer.make_fx_tracer import TracedResult
     from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
+    from torchtitan.experiments.tpu.graph_trainer.config import (
+        DualSparseCoreConfig,
+    )
 
 
 def _import_static_compiler():
@@ -295,12 +301,157 @@ def _annotate_internal_donations(
     )
 
 
+_DUAL_SC_PATCH_LOCK = threading.Lock()
+_DUAL_SC_ORIG_TRAVERSE_AND_COMPILE = None
+_DUAL_SC_ACTIVE_CONFIG = threading.local()
+
+
+@contextlib.contextmanager
+def _maybe_dual_sc_mlir_rewrite(
+    dual_sc_config: "DualSparseCoreConfig | None" = None,
+):
+    """Installs a thread-safe ``traverse_and_compile`` hook for dual-SC pinning."""
+    if dual_sc_config is None or not dual_sc_config.enabled:
+        yield
+        return
+
+    global _DUAL_SC_ORIG_TRAVERSE_AND_COMPILE
+    from torch_tpu._internal.compile import tpu_torch_compile  # pytype: disable=import-error
+    from torchtitan.experiments.tpu.graph_trainer.mlir_passes.dual_sc_collectives import (
+        rewrite_mlir_module,
+    )
+
+    with _DUAL_SC_PATCH_LOCK:
+        if _DUAL_SC_ORIG_TRAVERSE_AND_COMPILE is None:
+            orig_fn = tpu_torch_compile.traverse_and_compile
+            _DUAL_SC_ORIG_TRAVERSE_AND_COMPILE = orig_fn
+
+            def _rewriting_traverse_and_compile(
+                result_tensors,
+                argument_tensors,
+                fast_compile=False,
+                build_mlir_module=False,
+                use_stablehlo_bounds=False,
+                argument_layouts=None,
+                donated_inputs=None,
+                module_name=None,
+            ):
+                active_cfg = getattr(_DUAL_SC_ACTIVE_CONFIG, "config", None)
+                if active_cfg is None or not active_cfg.enabled or build_mlir_module:
+                    # Never intercept `build_mlir_module=True` calls (e.g. scan
+                    # body extraction for `dispatch_scan.cc`), because
+                    # `PyParseMlirText` cannot preserve C++
+                    # `ContextedModule::device_assignment_`. All scan-body
+                    # collectives are inlined into the outer `build_mlir_module=False`
+                    # executable, where this hook remaps & outlines the full module.
+                    return orig_fn(
+                        result_tensors=result_tensors,
+                        argument_tensors=argument_tensors,
+                        fast_compile=fast_compile,
+                        build_mlir_module=build_mlir_module,
+                        use_stablehlo_bounds=use_stablehlo_bounds,
+                        argument_layouts=argument_layouts if argument_layouts is not None else [],
+                        donated_inputs=list(donated_inputs) if donated_inputs else [],
+                        module_name=module_name,
+                    )
+                t0 = time.time()
+                mod = tpu_torch_compile.build_mlir(
+                    result_tensors,
+                    argument_tensors,
+                    use_stablehlo_bounds=use_stablehlo_bounds,
+                )
+                mlir_text = tpu_torch_compile.serialize_mlir_text(
+                    mod, enable_debug_info=True
+                )
+                donated = list(donated_inputs) if donated_inputs else []
+                rewritten_text, da_info, stats = rewrite_mlir_module(
+                    mlir_text,
+                    config=active_cfg,
+                    donated_inputs=donated,
+                    remap_device_assignment=True,
+                )
+                if not da_info.get("verified", False):
+                    logger.warning(
+                        "[dual_sc_collectives] Failed to verify resolved_da (%s); "
+                        "falling back to default traverse_and_compile.",
+                        da_info,
+                    )
+                    return orig_fn(
+                        result_tensors=result_tensors,
+                        argument_tensors=argument_tensors,
+                        fast_compile=fast_compile,
+                        build_mlir_module=build_mlir_module,
+                        use_stablehlo_bounds=use_stablehlo_bounds,
+                        argument_layouts=argument_layouts if argument_layouts is not None else [],
+                        donated_inputs=donated,
+                        module_name=module_name,
+                    )
+                total_pinned = (
+                    stats["sc0_ag"]
+                    + stats["sc0_rs"]
+                    + stats["sc1_ag"]
+                    + stats["sc1_rs"]
+                    + stats.get("sc_small_ep_rs", 0)
+                )
+                t_rw = time.time() - t0
+                logger.info(
+                    "[dual_sc_collectives] rewrote MLIR in %.2fs (len %d -> %d, "
+                    "donated=%d, da=%s): %s",
+                    t_rw,
+                    len(mlir_text),
+                    len(rewritten_text),
+                    len(donated),
+                    da_info,
+                    stats,
+                )
+                if total_pinned == 0:
+                    logger.warning(
+                        "[dual_sc_collectives] 0 collectives matched; falling back to "
+                        "default traverse_and_compile."
+                    )
+                    return orig_fn(
+                        result_tensors=result_tensors,
+                        argument_tensors=argument_tensors,
+                        fast_compile=fast_compile,
+                        build_mlir_module=build_mlir_module,
+                        use_stablehlo_bounds=use_stablehlo_bounds,
+                        argument_layouts=argument_layouts if argument_layouts is not None else [],
+                        donated_inputs=donated,
+                        module_name=module_name,
+                    )
+                new_mod = tpu_torch_compile.parse_mlir_text(rewritten_text)
+                layouts_arg = (
+                    [list(x) if isinstance(x, (list, tuple)) else [] for x in argument_layouts]
+                    if argument_layouts
+                    else []
+                )
+                exe = tpu_torch_compile.compile_mlir(
+                    new_mod,
+                    fast_compile=fast_compile,
+                    argument_layouts=layouts_arg,
+                )
+                return types.SimpleNamespace(
+                    module=new_mod if build_mlir_module else None,
+                    executable=exe,
+                )
+
+            tpu_torch_compile.traverse_and_compile = _rewriting_traverse_and_compile
+
+    prev_cfg = getattr(_DUAL_SC_ACTIVE_CONFIG, "config", None)
+    _DUAL_SC_ACTIVE_CONFIG.config = dual_sc_config
+    try:
+        yield
+    finally:
+        _DUAL_SC_ACTIVE_CONFIG.config = prev_cfg
+
+
 def tpu_backend_compile_pass(
     gm: torch.fx.GraphModule,
     example_inputs: tuple,
     *,
     is_fwd: bool = True,
     donated_input_positions: tuple[int, ...] = (),
+    dual_sc_config: "DualSparseCoreConfig | None" = None,
 ) -> torch.fx.GraphModule:
     """Terminal pass in the TPU graph pipeline: lowers gm into a static XLA binary.
 
@@ -374,7 +525,8 @@ def tpu_backend_compile_pass(
         # Added in TorchTPU PR #2800. Keep this keyword conditional so the
         # default no-donation path also works with older TorchTPU builds.
         compiler_kwargs["donated_inputs"] = donated_inputs
-    executable = StaticCompiler()(gm, list(example_inputs), **compiler_kwargs)
+    with _maybe_dual_sc_mlir_rewrite(dual_sc_config):
+        executable = StaticCompiler()(gm, list(example_inputs), **compiler_kwargs)
     elapsed = time.time() - t0
     logger.info(
         f"[tpu_backend_pass] StaticCompiler ready in {elapsed:.1f}s "
@@ -383,15 +535,26 @@ def tpu_backend_compile_pass(
 
     gm._tpu_executable = executable
 
+    # StaticCompiler may invoke ``traverse_and_compile`` lazily on first call.
+    dual_sc_pending = bool(dual_sc_config is not None and dual_sc_config.enabled)
+
+    def _run_executable(*flat_inputs):
+        nonlocal dual_sc_pending
+        if dual_sc_pending:
+            dual_sc_pending = False
+            with _maybe_dual_sc_mlir_rewrite(dual_sc_config):
+                return executable(*flat_inputs)
+        return executable(*flat_inputs)
+
     if non_tensor_slots:
         def _compiled_forward(*flat_inputs):
-            outs = list(executable(*flat_inputs))
+            outs = list(_run_executable(*flat_inputs))
             for pos, val in non_tensor_slots:
                 outs.insert(pos, val)
             return tuple(outs)
     else:
         def _compiled_forward(*flat_inputs):
-            return executable(*flat_inputs)
+            return _run_executable(*flat_inputs)
 
     gm.forward = _compiled_forward  # type: ignore[method-assign]
     return gm
@@ -787,9 +950,15 @@ def construct_tpu_pass_pipeline(
     config: "GraphTrainer.Config",
 ) -> list[Callable]:
     """Build the normal unsplit pipeline: joint transforms, then compilation."""
+    compile_pass: Callable = tpu_backend_compile_pass
+    if config.compile.dual_sc_collectives.enabled:
+        compile_pass = functools.partial(
+            tpu_backend_compile_pass,
+            dual_sc_config=config.compile.dual_sc_collectives,
+        )
     return [
         *construct_tpu_transform_passes(traced_result, config),
-        tpu_backend_compile_pass,
+        compile_pass,
     ]
 
 

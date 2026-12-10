@@ -301,7 +301,7 @@ def _fwd_kernel(
       base = dq_head * h
       q_scr[h, :, :NUM_LANES] = (
           q_ref[:, base:base + dn].astype(jnp.float32) * c).astype(q_scr.dtype)
-      q_pe = _rope(q_ref[:, base + dn:base + dq_head].astype(jnp.float32), cos, sin)
+      q_pe = _rope(q_ref[:, base + dn:base + dq_head], cos, sin)
       q_scr[h, :, pe] = (q_pe * c).astype(q_scr.dtype)
       _zero_pad_lanes(q_scr, NUM_LANES + dr, h)
     _zero_pad_lanes(k_scr, NUM_LANES + dr)

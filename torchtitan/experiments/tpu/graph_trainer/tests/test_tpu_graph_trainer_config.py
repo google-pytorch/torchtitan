@@ -1262,9 +1262,53 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       self.assertEqual(config.libtpu_init_flags["xla_tpu_dvfs_p_state"], "7")
       # Each layer's gradients reduce-scatter in bf16 inside its own executable.
       self.assertEqual(config.training.mixed_precision_reduce, "bfloat16")
+    else:
+      # TPU v6e: the TPU7x-sized expert tiles need more than v6e's 32 MiB
+      # default scoped VMEM (58 MiB in W2's forward), and nothing else.
+      self.assertEqual(
+          config.libtpu_init_flags, {"xla_tpu_scoped_vmem_limit_kib": "65536"}
+      )
     split = config.compile.graph_split
     self.assertEqual(split.backward_partition_mode, "by_layer")
     self.assertEqual(config.compile.memory_policy, "full_and_offload")
+
+  @parameterized.parameters(
+      ("deepseek_v3_671b_proxy_scan", "deepseek_v3_671b_proxy"),
+      ("deepseek_v3_671b_proxy_scan_4x4x4", "deepseek_v3_671b_proxy_4x4x4"),
+      ("deepseek_v3_671b_fsdp_scan_4x4x8", "deepseek_v3_671b_fsdp_4x4x8"),
+      ("deepseek_v3_671b_fsdp_scan_4x8x8", "deepseek_v3_671b_fsdp_4x8x8"),
+  )
+  def test_deepseek_v3_671b_scan_recipes_override_what_scan_cannot_trace(
+      self, recipe: str, splitter_recipe: str
+  ) -> None:
+    config = getattr(deepseek_v3_config_registry, recipe)()
+    splitter = getattr(deepseek_v3_config_registry, splitter_recipe)()
+
+    assert config.model_spec is not None
+    model_config = config.model_spec.model
+    num_dense_layers = sum(layer.moe is None for layer in model_config.layers)
+    # The splitter recipe's layers, slice and flags, run as scans instead.
+    self.assertLen(model_config.layers, len(splitter.model_spec.model.layers))
+    self.assertEqual(config.parallelism, splitter.parallelism)
+    self.assertEqual(config.libtpu_init_flags, splitter.libtpu_init_flags)
+    self.assertFalse(config.compile.graph_split.enabled)
+    self.assertEqual(config.compile.memory_policy, "full_and_scan_offload")
+    self.assertTrue(config.compile.use_scan_layers)
+    self.assertEqual(
+        config.compile.scan_segment_lengths,
+        (num_dense_layers, len(model_config.layers) - num_dense_layers),
+    )
+    # A scan body can neither differentiate `view_as_complex` (MLA's RoPE) nor
+    # write to the MoE token counter, so the overrides have to reach every one.
+    apply_overrides(config.override, config)
+    ropes = [rope for _, rope, _, _ in model_config.traverse(ComplexRoPE.Config)]
+    self.assertNotEmpty(ropes)
+    for rope in ropes:
+      self.assertIsInstance(rope, TpuRealArithmeticComplexRoPE.Config)
+    moes = [moe for _, moe, _, _ in model_config.traverse(MoE.Config)]
+    self.assertLen(moes, len(model_config.layers) - num_dense_layers)
+    for moe in moes:
+      self.assertIsInstance(moe, TpuDiscardedTokenCounterMoE.Config)
 
   def test_fsdp_only_recipe_uses_fused_adamw_and_attention_tuning(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()

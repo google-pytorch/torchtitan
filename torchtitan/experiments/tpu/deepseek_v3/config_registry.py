@@ -59,6 +59,13 @@ _DISCARDED_TOKEN_COUNTER_OVERRIDE = (
     "torchtitan.experiments.tpu.overrides.discarded_token_counter"
     ".tpu_discarded_token_counter"
 )
+# DeepSeek-V3's `ComplexRoPE` calls `view_as_complex`, which cannot be traced
+# inside a higher-order op such as `scan`; see `overrides/real_rope.py`. The
+# rewrite is bit-identical.
+_REAL_ROPE_OVERRIDE = (
+    "torchtitan.experiments.tpu.overrides.real_rope"
+    ".tpu_real_arithmetic_complex_rope"
+)
 
 # libtpu flags from the Qwen3-235B offload recipe (qwen3/config_registry.py:
 # _Q235_COMPILED_OFFLOAD_FLAGS). On the full 671B model at 256 chips, the
@@ -83,6 +90,12 @@ _DSV3_671B_OFFLOAD_FLAGS = tpu_flags.merge_flags(
         "xla_tpu_prefer_async_allgather_to_allreduce": True,
     },
 )
+
+# TPU v6e only. The expert matmul tiles in `_deepseek_v3_671b_fsdp` are sized
+# for a TPU7x core's 64 MiB of VMEM: W2's forward holds a [1024, 7168] bf16
+# weight block (14 MiB, 28 double-buffered) and needs 58 MiB in all, over
+# v6e's 32 MiB default scoped limit (E1001 CompileTimeScopedVmemOom).
+_V6E_FLAGS = tpu_flags.merge_flags({"xla_tpu_scoped_vmem_limit_kib": 65536})
 
 
 def _tpu_moe_converters() -> list:
@@ -383,12 +396,16 @@ def deepseek_v3_671b_proxy() -> TpuGraphTrainer.Config:
   32 routed experts at 1 x 4096 tokens per rank keep the routed rows per expert
   per rank (4096 x 8 / 32 = 1,024) equal to the full model's at 128 chips
   (8 x 4096 x 8 / 256). 64 experts (11.6B params, ~23 GB/chip of fp32 states)
-  ran out of HBM on 32 GB v6e chips. libtpu defaults: the tpu7x flags do not
-  apply here.
+  ran out of HBM on 32 GB v6e chips. The tpu7x flags do not apply here; the
+  only libtpu flag is the scoped VMEM limit (``_V6E_FLAGS``).
   """
-  return _deepseek_v3_671b_fsdp(
+  config = _deepseek_v3_671b_fsdp(
       num_moe_layers=3, num_experts=32, seqs_per_rank=1
   )
+  config.libtpu_init_flags = tpu_flags.merge_flags(
+      config.libtpu_init_flags, _V6E_FLAGS
+  )
+  return config
 
 
 def _scale_to_tpu7x_slice(
@@ -494,6 +511,8 @@ def _scan_dense_then_moe_layers(config: TpuGraphTrainer.Config) -> None:
   # still adds to it, and a scan body cannot write to a tensor it closed over.
   # TODO(#22): delete once `MoE.forward` guards that write.
   config.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)
+  # MLA rotates q/k with `ComplexRoPE` inside the scan body.
+  config.override.imports.append(_REAL_ROPE_OVERRIDE)
   # The routing metrics stash tensors on the module, which a scan body cannot
   # do (https://github.com/google-pytorch/torchtitan/issues/28).
   config.metrics.enable_moe_routing = False
@@ -502,6 +521,13 @@ def _scan_dense_then_moe_layers(config: TpuGraphTrainer.Config) -> None:
 def deepseek_v3_671b_proxy_scan() -> TpuGraphTrainer.Config:
   """``deepseek_v3_671b_proxy`` (TPU v6e-8) with its layers run as scans."""
   config = deepseek_v3_671b_proxy()
+  _scan_dense_then_moe_layers(config)
+  return config
+
+
+def deepseek_v3_671b_proxy_scan_4x4x4() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_4x4x4`` with its layers run as two scans."""
+  config = deepseek_v3_671b_proxy_4x4x4()
   _scan_dense_then_moe_layers(config)
   return config
 

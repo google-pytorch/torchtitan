@@ -1592,6 +1592,74 @@ class TestPeriodicMoePipeline(unittest.TestCase):
             )
 
     @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_pipeline_safety_guards(self):
+        """Safety guards reject unsupported overflow, post-MoE, mask, aux-loss, and shape cases."""
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+        )
+        from torchtitan.models.common.moe import (
+            MicrobatchWiseLoadBalanceLoss,
+            MoELoadBalanceAuxLoss,
+        )
+
+        block_cls = self._make_generic_moe_block_cls()
+        x = torch.randn(TOKENS, 8)
+        with (
+            set_unflatten_seq_len(SEQ_LEN),
+            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "1"}),
+        ):
+            # 1. Chunked overflow with capacity cap is gated off; uncapped stays on.
+            blk = block_cls(8)
+            disp = blk.moe.routed_experts.token_dispatcher
+            disp.ep_overflow_mode = "chunked"
+            disp.ep_capacity_factor = None
+            self.assertIsNotNone(_prepare_moe_pipeline([blk], x, ()))
+            disp.ep_capacity_factor = 1.25
+            self.assertIsNone(_prepare_moe_pipeline([blk], x, ()))
+
+            # 2. Blocks with post-MoE transforms (e.g. DeepSeek-V4 hc_post) gate off.
+            blk = block_cls(8)
+            blk.hc_post = nn.Identity()
+            self.assertIsNone(_prepare_moe_pipeline([blk], x, ()))
+
+            # 3. Non-None non-tensor attention masks (Mapping/BlockMask/VarlenMetadata).
+            blk = block_cls(8)
+            self.assertIsNone(
+                _prepare_moe_pipeline([blk], x, ({"full_attention": object()},))
+            )
+
+            # 4. Batch-wise / microbatch-wise aux losses gate off; sequence_wise stays on.
+            blk = block_cls(8)
+            blk.moe.router.aux_loss = MoELoadBalanceAuxLoss(
+                MoELoadBalanceAuxLoss.Config(type="batch_wise", coeff=1e-2, top_k=2)
+            )
+            self.assertIsNone(_prepare_moe_pipeline([blk], x, ()))
+            blk.moe.router.aux_loss = MoELoadBalanceAuxLoss(
+                MoELoadBalanceAuxLoss.Config(type="sequence_wise", coeff=1e-2, top_k=2)
+            )
+            self.assertIsNotNone(_prepare_moe_pipeline([blk], x, ()))
+            blk.moe.router.aux_loss = MicrobatchWiseLoadBalanceLoss(
+                MicrobatchWiseLoadBalanceLoss.Config(coeff=1e-2)
+            )
+            self.assertIsNone(_prepare_moe_pipeline([blk], x, ()))
+
+            # 5. Empty batch is rejected for both 2D and 3D inputs.
+            blk = block_cls(8)
+            self.assertIsNone(_prepare_moe_pipeline([blk], torch.randn(0, 8), ()))
+            self.assertIsNone(_prepare_moe_pipeline([blk], torch.randn(0, 4, 8), ()))
+
+        # 6. mode=2 (subchunks=2) requires divisibility by 4 for 3D and >=4 / even half for 2D.
+        with patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "2"}):
+            blk = block_cls(8)
+            self.assertIsNone(_prepare_moe_pipeline([blk], torch.randn(2, 4, 8), ()))
+            self.assertIsNone(_prepare_moe_pipeline([blk], torch.randn(6, 4, 8), ()))
+            self.assertIsNotNone(_prepare_moe_pipeline([blk], torch.randn(4, 4, 8), ()))
+            with set_unflatten_seq_len(1):
+                self.assertIsNone(_prepare_moe_pipeline([blk], torch.randn(2, 8), ()))
+                self.assertIsNone(_prepare_moe_pipeline([blk], torch.randn(6, 8), ()))
+                self.assertIsNotNone(_prepare_moe_pipeline([blk], torch.randn(4, 8), ()))
+
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
     def test_model_agnostic_generic_moe_block_parity(self):
         """Any MoE block using stock ``MoE.forward`` pipelines without block changes."""
         from torchtitan.experiments.tpu.graph_trainer.layer_stack import (

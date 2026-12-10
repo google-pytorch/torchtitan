@@ -227,7 +227,26 @@ def _find_pipeline_routed_experts(
     template: nn.Module, h: torch.Tensor, *, pure_sc_tc: bool
 ) -> tuple[str, nn.Module] | None:
     """Locate the unique pipeline-capable ``TpuRoutedExperts`` inside a stock ``MoE``."""
-    from torchtitan.models.common.moe import MoE
+    from torchtitan.models.common.moe import (
+        MicrobatchWiseLoadBalanceLoss,
+        MoE,
+        MoELoadBalanceAuxLoss,
+    )
+
+    # Returning zeros from `routed.forward` in Phase 1 and adding `routed_out`
+    # after Phase 4 is exact only when the enclosing block adds `self.moe(...)`
+    # linearly to the residual stream. Gate off blocks that apply post-MoE
+    # transforms (e.g. DeepSeek-V4's `hc_post` or post-FFN norms).
+    if any(
+        getattr(template, attr, None) is not None
+        for attr in (
+            "hc_post",
+            "post_ffn_norm",
+            "post_feedforward_layernorm",
+            "post_moe_norm",
+        )
+    ):
+        return None
 
     matches: list[tuple[str, nn.Module]] = []
     for path, mod in template.named_modules():
@@ -238,17 +257,27 @@ def _find_pipeline_routed_experts(
     if len(matches) != 1:
         return None
     routed_path, routed = matches[0]
-    # Returning zeros from `routed.forward` in Phase 1 and adding `routed_out`
-    # after Phase 4 is exact only when the parent MoE adds routed output
-    # linearly to `shared_out` + residual (stock `MoE.forward`). Gate off
-    # subclasses that override `MoE.forward` (e.g. post-routed norms/projections).
+    # Gate off subclasses that override `MoE.forward` (e.g. post-routed norms/projections).
     parent_path = routed_path.rsplit(".", 1)[0] if "." in routed_path else ""
     parent = template.get_submodule(parent_path) if parent_path else template
     if not isinstance(parent, MoE) or _unwrap_forward_fn(parent) is not MoE.forward:
         return None
+    # Batch-wise load-balance aux loss does not commute across microbatches.
+    aux_loss = getattr(getattr(parent, "router", None), "aux_loss", None)
+    if isinstance(aux_loss, MicrobatchWiseLoadBalanceLoss) or (
+        isinstance(aux_loss, MoELoadBalanceAuxLoss)
+        and getattr(aux_loss, "type", None) == "batch_wise"
+    ):
+        return None
     prefix = f"{routed_path}." if routed_path else ""
     dispatcher = getattr(routed, "token_dispatcher", None)
     if dispatcher is None or getattr(dispatcher, "ep_mesh", None) is None:
+        return None
+    # Staged combine helpers do not attach chunked-overflow tail weights.
+    if (
+        getattr(dispatcher, "ep_overflow_mode", None) == "chunked"
+        and getattr(dispatcher, "ep_capacity_factor", None) is not None
+    ):
         return None
     if pure_sc_tc:
         resolve = getattr(dispatcher, "resolve_ep_transport", None)
@@ -276,15 +305,23 @@ def _prepare_moe_pipeline(
     pure_sc_tc = pipeline_mode == 3
     subchunks = 2 if pipeline_mode == 2 else 1
 
+    if h.ndim not in (2, 3) or h.shape[0] == 0:
+        return None
     if h.ndim == 2:
         seq_len = get_unflatten_seq_len()
-        if seq_len is None or h.shape[0] % (2 * seq_len) != 0:
+        if seq_len is None or seq_len <= 0 or h.shape[0] % (2 * seq_len) != 0:
             return None
-    elif h.ndim == 3:
-        if h.shape[0] % 2 != 0:
+        if subchunks == 2 and (h.shape[0] < 4 or (h.shape[0] // 2) % 2 != 0):
+            return None
+    else:
+        divisor = 4 if subchunks == 2 else 2
+        if h.shape[0] % divisor != 0:
             return None
         seq_len = None
-    else:
+
+    # Non-tensor args (e.g. BlockMask, VarlenMetadata, Mapping of attention
+    # masks) cannot be split by `_split_pipeline_arg`.
+    if any(a is not None and not isinstance(a, torch.Tensor) for a in args):
         return None
 
     if any(_has_non_none_padding_mask(t, args) for t in templates):

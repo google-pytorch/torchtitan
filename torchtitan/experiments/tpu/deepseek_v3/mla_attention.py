@@ -28,6 +28,7 @@ from torchtitan.experiments.tpu.distributed.cp_attention import (
     register_tpu_cp_validator,
 )
 from torchtitan.models.common.attention import AttentionMasksType
+from torchtitan.models.common.rope import ComplexRoPE
 from torchtitan.models.deepseek_v3.model import Attention
 from torchtitan.protocols.model import ModelConfigConverter
 
@@ -47,6 +48,10 @@ class TpuMLAAttention(Attention):
       raise ValueError(
           "TpuMLAAttention needs qk_nope_head_dim == v_head_dim == 128, got "
           f"{self.qk_nope_head_dim} / {self.v_head_dim}")
+    if not isinstance(self.rope, ComplexRoPE):
+      raise ValueError(
+          "TpuMLAAttention needs ComplexRoPE (its forward reads the complex "
+          f"rope cache), got {type(self.rope).__name__}")
 
   def forward(
       self,

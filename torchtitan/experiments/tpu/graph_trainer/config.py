@@ -269,6 +269,16 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # With the above: split a layer's all-gather bucket into buckets of at most
   # this many gathered bytes; 0 = one bucket.
   scan_bucket_all_gather_max_bucket_bytes: int = 512 * 1024**2
+  # With scan: join each layer's MoE expert weight all-gathers with its
+  # preceding GDN/Splash output via an optimization barrier so the gathers
+  # overlap with attention/GDN compute.
+  scan_expert_all_gathers_under_attn: bool = False
+  # With the above: also anchor expert weight all-gathers under GDN/Splash
+  # backward outputs inside backward scan bodies.
+  scan_expert_all_gathers_under_attn_bwd: bool = False
+  # With the above: minimum gathered tensor size in bytes used as a fallback
+  # when scan-body functional_call omits `.moe.` module FQN metadata.
+  scan_expert_all_gathers_under_attn_min_bytes: int = 128 * 1024**2
 
 
 def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
@@ -628,6 +638,26 @@ def apply_tpu_graph_trainer_model_transforms(
     raise ValueError(
         "compile.scan_bucket_all_gather_max_output_bytes must be 0, or "
         "positive with --compile.use-scan-layers and compile.enable_passes"
+    )
+  if compile_config.scan_expert_all_gathers_under_attn_min_bytes < 0:
+    raise ValueError(
+        "compile.scan_expert_all_gathers_under_attn_min_bytes must be 0 or "
+        "positive"
+    )
+  if (
+      compile_config.scan_expert_all_gathers_under_attn_bwd
+      and not compile_config.scan_expert_all_gathers_under_attn
+  ):
+    raise ValueError(
+        "compile.scan_expert_all_gathers_under_attn_bwd requires "
+        "compile.scan_expert_all_gathers_under_attn"
+    )
+  if compile_config.scan_expert_all_gathers_under_attn and not (
+      compile_config.use_scan_layers and compile_config.enable_passes
+  ):
+    raise ValueError(
+        "compile.scan_expert_all_gathers_under_attn requires "
+        "--compile.use-scan-layers and compile.enable_passes"
     )
 
   if not compile_config.use_scan_layers:

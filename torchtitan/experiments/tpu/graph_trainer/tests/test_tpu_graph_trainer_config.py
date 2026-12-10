@@ -657,6 +657,25 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "must be 0"):
       self._qwen3_graph_config(config)
 
+  @parameterized.parameters(
+      (False, True, False, 1024, True),
+      (True, True, False, 1024, False),
+      (True, False, True, 1024, True),
+      (True, True, False, -1, True),
+  )
+  def test_scan_expert_all_gathers_under_attn_rejects(
+      self, use_scan, under_attn, under_attn_bwd, min_bytes, enable_passes
+  ):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.enable_passes = enable_passes
+    config.compile.scan_expert_all_gathers_under_attn = under_attn
+    config.compile.scan_expert_all_gathers_under_attn_bwd = under_attn_bwd
+    config.compile.scan_expert_all_gathers_under_attn_min_bytes = min_bytes
+
+    with self.assertRaises(ValueError):
+      self._qwen3_graph_config(config)
+
   def test_scan_offload_warns_that_the_budget_is_ignored(self) -> None:
     config = qwen3_8b()
     config.compile.use_scan_layers = True
@@ -1187,7 +1206,11 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     for moe in moes:
       self.assertEqual(moe.num_experts, num_experts)
       self.assertEqual(moe.router.gate.out_features, num_experts)
-      self.assertIsNone(moe.router.num_expert_groups)
+      # DeepSeek-V3's best 4 of 8 expert groups.
+      self.assertEqual(
+          (moe.router.num_expert_groups, moe.router.num_limited_groups),
+          (8, 4),
+      )
       self.assertIsNone(moe.router.aux_loss)
       self.assertIsNone(moe.load_balance_coeff)
     experts = [

@@ -763,6 +763,22 @@ def construct_tpu_transform_passes(
                 ),
             )
         )
+    if config.compile.scan_expert_all_gathers_under_attn:
+        from torchtitan.experiments.tpu.graph_trainer.passes.expert_all_gathers_under_splash import (
+            apply_scan_expert_all_gathers_under_attn,
+        )
+
+        passes.append(
+            functools.partial(
+                apply_scan_expert_all_gathers_under_attn,
+                include_bwd=(
+                    config.compile.scan_expert_all_gathers_under_attn_bwd
+                ),
+                min_bytes=(
+                    config.compile.scan_expert_all_gathers_under_attn_min_bytes
+                ),
+            )
+        )
     return passes
 
 

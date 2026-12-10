@@ -24,14 +24,28 @@ def _fp8_experts_config(**overrides) -> TpuGroupedExperts.Config:
 
 class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
 
-  def test_fp8_path_rejects_row_scale(self):
-    # The fused SwiGLU + W2 op cannot apply routing scores before W2; it must
-    # fail instead of silently dropping them.
+  def test_fp8_path_passes_row_scale_to_the_swiglu_op(self):
+    # scale_before_down_proj: the routing weights reach the fused SwiGLU + W2
+    # op, padded with zeros like the rows.
     experts = TpuGroupedExperts(_fp8_experts_config())
-    x = torch.randn(512, 256, dtype=torch.bfloat16)
-    sizes = torch.full((4,), 128, dtype=torch.int32)
-    with self.assertRaisesRegex(NotImplementedError, "row_scale_R"):
-      experts(x, sizes, row_scale_R=torch.ones(512))
+    seen = {}
+
+    def fake_fp8_forward(x, w1, w2, w3, sizes, row_scale_R=None):
+      del w1, w2, w3, sizes
+      seen["row_scale"] = row_scale_R
+      return torch.zeros(x.shape[0], 256, dtype=torch.bfloat16)
+
+    x = torch.randn(300, 256, dtype=torch.bfloat16)
+    sizes = torch.tensor([100, 0, 150, 50], dtype=torch.int32)
+    scale = torch.rand(300)
+    with mock.patch.object(
+        experts, "_fp8_experts_forward", side_effect=fake_fp8_forward
+    ):
+      out = experts(x, sizes, row_scale_R=scale)
+    self.assertEqual(out.shape, (300, 256))
+    self.assertEqual(seen["row_scale"].shape, (1024,))
+    torch.testing.assert_close(seen["row_scale"][:300], scale, rtol=0, atol=0)
+    self.assertEqual(seen["row_scale"][300:].abs().max().item(), 0.0)
 
   def test_fp8_requires_silu(self):
     # The fused SwiGLU + W2 op always computes silu(gate) * up.
@@ -87,8 +101,8 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     self.assertEqual(experts.fp8_w13_tilings[2][0], 1024)
     seen = {}
 
-    def fake_fp8_forward(x, w1, w2, w3, sizes):
-      del w1, w2, w3
+    def fake_fp8_forward(x, w1, w2, w3, sizes, row_scale_R=None):
+      del w1, w2, w3, row_scale_R
       seen["rows"], seen["sizes"] = x.shape[0], sizes.tolist()
       seen["tail"] = x[512:].float().abs().max().item()
       return torch.zeros(x.shape[0], 256, dtype=torch.bfloat16)

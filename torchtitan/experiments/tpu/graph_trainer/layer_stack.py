@@ -44,8 +44,11 @@ which is always before FSDP shards anything.
 """
 
 import contextlib
+import dataclasses
 import functools
-from collections.abc import Iterator
+import inspect
+import os
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import torch
@@ -55,6 +58,13 @@ from torch.distributed.tensor import DTensor, Shard
 from torch.func import functional_call
 
 from torchtitan.config import derive
+from torchtitan.experiments.tpu.components.token_dispatcher import (
+    begin_routed_experts_capture,
+    end_routed_experts_capture,
+)
+from torchtitan.experiments.tpu.components.unflatten_shim import (
+    get_unflatten_seq_len,
+)
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     gather_like,
     gather_slice,
@@ -78,6 +88,574 @@ from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.moe import MoE
 from torchtitan.protocols.module import Module
 from torchtitan.tools.logging import logger
+
+
+def _can_emit_tpu_barrier(t: torch.Tensor) -> bool:
+    tpu_mod = getattr(torch, "tpu", None)
+    if tpu_mod is None or not hasattr(
+        getattr(tpu_mod, "ops", None), "optimization_barrier"
+    ):
+        return False
+    return (
+        isinstance(t, torch._subclasses.fake_tensor.FakeTensor)
+        or t.device.type == "tpu"
+    )
+
+
+class _PipelineBarrierFwd(torch.autograd.Function):
+    """Forward-only XLA optimization barrier tying phase tensors."""
+
+    @staticmethod
+    def forward(ctx, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        del ctx
+        if len(tensors) >= 2 and _can_emit_tpu_barrier(tensors[0]):
+            return tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
+        return tensors
+
+    @staticmethod
+    def backward(
+        ctx, *grads: torch.Tensor | None
+    ) -> tuple[torch.Tensor | None, ...]:
+        del ctx
+        return grads
+
+
+class _PipelineBarrierBidirectional(torch.autograd.Function):
+    """Forward + backward XLA optimization barrier tying mirrored pipeline phases."""
+
+    @staticmethod
+    def forward(ctx, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        del ctx
+        if len(tensors) >= 2 and _can_emit_tpu_barrier(tensors[0]):
+            return tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
+        return tensors
+
+    @staticmethod
+    def backward(
+        ctx, *grads: torch.Tensor | None
+    ) -> tuple[torch.Tensor | None, ...]:
+        del ctx
+        active_idx = [
+            i for i, g in enumerate(grads) if isinstance(g, torch.Tensor)
+        ]
+        if len(active_idx) >= 2 and _can_emit_tpu_barrier(grads[active_idx[0]]):
+            tied = list(
+                torch.tpu.ops.optimization_barrier(
+                    [grads[i] for i in active_idx]
+                )
+            )
+            out = list(grads)
+            for idx, val in zip(active_idx, tied):
+                out[idx] = val
+            return tuple(out)
+        return grads
+
+
+def _pipeline_barrier_tie(
+    mode: int, *tensors: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    if mode <= 0 or len(tensors) < 2:
+        return tensors
+    if mode == 1:
+        return _PipelineBarrierFwd.apply(*tensors)
+    return _PipelineBarrierBidirectional.apply(*tensors)
+
+
+@dataclasses.dataclass(frozen=True)
+class _MoePipelinePlan:
+    mode: int
+    barriers: int
+    pure_sc_tc: bool
+    subchunks: int
+    seq_len: int | None
+    routed_specs: tuple[tuple[str, nn.Module], ...]
+
+
+def _unwrap_forward_fn(module: nn.Module) -> Callable[..., Any] | None:
+    """Return the underlying ``forward`` function, skipping SimpleFSDP ``(*args, **kwargs)`` wrappers."""
+    for cls in type(module).__mro__:
+        fwd = cls.__dict__.get("forward")
+        if fwd is None:
+            continue
+        try:
+            params = list(inspect.signature(fwd).parameters.values())
+        except (TypeError, ValueError):
+            continue
+        # Skip `self` and wrapper forwards that only accept `*args, **kwargs`.
+        named = [
+            p
+            for p in params[1:]
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        ]
+        if named:
+            return fwd
+    return None
+
+
+def _has_non_none_padding_mask(template: nn.Module, args: tuple[Any, ...]) -> bool:
+    """Whether positional ``args`` passes a non-None ``padding_mask`` (or bool mask) to ``template``."""
+    if any(isinstance(a, torch.Tensor) and a.dtype == torch.bool for a in args):
+        return True
+    fwd = _unwrap_forward_fn(template)
+    if fwd is None:
+        return False
+    try:
+        params = list(inspect.signature(fwd).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    named = [
+        p
+        for p in params[1:]
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    # named[0] is the hidden-state tensor `h`; `args` starts at named[1].
+    for arg_idx, param in enumerate(named[1:]):
+        if param.name == "padding_mask":
+            return arg_idx < len(args) and args[arg_idx] is not None
+    return False
+
+
+def _find_pipeline_routed_experts(
+    template: nn.Module, h: torch.Tensor, *, pure_sc_tc: bool
+) -> tuple[str, nn.Module] | None:
+    """Locate the unique pipeline-capable ``TpuRoutedExperts`` inside a stock ``MoE``."""
+    from torchtitan.models.common.moe import (
+        MicrobatchWiseLoadBalanceLoss,
+        MoE,
+        MoELoadBalanceAuxLoss,
+    )
+
+    # Returning zeros from `routed.forward` in Phase 1 and adding `routed_out`
+    # after Phase 4 is exact only when the enclosing block adds `self.moe(...)`
+    # linearly to the residual stream. Gate off blocks that apply post-MoE
+    # transforms (e.g. DeepSeek-V4's `hc_post` or post-FFN norms).
+    if any(
+        getattr(template, attr, None) is not None
+        for attr in (
+            "hc_post",
+            "post_ffn_norm",
+            "post_feedforward_layernorm",
+            "post_moe_norm",
+        )
+    ):
+        return None
+
+    matches: list[tuple[str, nn.Module]] = []
+    for path, mod in template.named_modules():
+        if hasattr(mod, "ep_dispatch_stage") and hasattr(
+            mod, "token_dispatcher"
+        ):
+            matches.append((path, mod))
+    if len(matches) != 1:
+        return None
+    routed_path, routed = matches[0]
+    # Gate off subclasses that override `MoE.forward` (e.g. post-routed norms/projections).
+    parent_path = routed_path.rsplit(".", 1)[0] if "." in routed_path else ""
+    parent = template.get_submodule(parent_path) if parent_path else template
+    if not isinstance(parent, MoE) or _unwrap_forward_fn(parent) is not MoE.forward:
+        return None
+    # Batch-wise load-balance aux loss does not commute across microbatches.
+    aux_loss = getattr(getattr(parent, "router", None), "aux_loss", None)
+    if isinstance(aux_loss, MicrobatchWiseLoadBalanceLoss) or (
+        isinstance(aux_loss, MoELoadBalanceAuxLoss)
+        and getattr(aux_loss, "type", None) == "batch_wise"
+    ):
+        return None
+    prefix = f"{routed_path}." if routed_path else ""
+    dispatcher = getattr(routed, "token_dispatcher", None)
+    if dispatcher is None or getattr(dispatcher, "ep_mesh", None) is None:
+        return None
+    # Staged combine helpers do not attach chunked-overflow tail weights.
+    if (
+        getattr(dispatcher, "ep_overflow_mode", None) == "chunked"
+        and getattr(dispatcher, "ep_capacity_factor", None) is not None
+    ):
+        return None
+    if pure_sc_tc:
+        resolve = getattr(dispatcher, "resolve_ep_transport", None)
+        if (
+            not hasattr(routed, "ep_dispatch_ag_stage")
+            or resolve is None
+            or resolve(h) != "ring_of_experts"
+        ):
+            return None
+    return prefix, routed
+
+
+def _prepare_moe_pipeline(
+    templates: list[nn.Module],
+    h: torch.Tensor,
+    args: tuple[Any, ...],
+) -> _MoePipelinePlan | None:
+    """Build a model-agnostic 2-microbatch MoE pipeline plan if enabled and eligible."""
+    pipeline_mode = int(os.environ.get("TT_SCAN_MOE_PIPELINE", "0"))
+    if pipeline_mode < 1:
+        return None
+    pipeline_barriers = int(
+        os.environ.get("TT_SCAN_MOE_PIPELINE_BARRIERS", "0")
+    )
+    pure_sc_tc = pipeline_mode == 3
+    subchunks = 2 if pipeline_mode == 2 else 1
+
+    if h.ndim not in (2, 3) or h.shape[0] == 0:
+        return None
+    if h.ndim == 2:
+        seq_len = get_unflatten_seq_len()
+        if seq_len is None or seq_len <= 0 or h.shape[0] % (2 * seq_len) != 0:
+            return None
+        if subchunks == 2 and (h.shape[0] < 4 or (h.shape[0] // 2) % 2 != 0):
+            return None
+    else:
+        divisor = 4 if subchunks == 2 else 2
+        if h.shape[0] % divisor != 0:
+            return None
+        seq_len = None
+
+    # Non-tensor args (e.g. BlockMask, VarlenMetadata, Mapping of attention
+    # masks) cannot be split by `_split_pipeline_arg`.
+    if any(a is not None and not isinstance(a, torch.Tensor) for a in args):
+        return None
+
+    if any(_has_non_none_padding_mask(t, args) for t in templates):
+        return None
+
+    routed_specs: list[tuple[str, nn.Module]] = []
+    for t in templates:
+        spec = _find_pipeline_routed_experts(t, h, pure_sc_tc=pure_sc_tc)
+        if spec is None:
+            return None
+        routed_specs.append(spec)
+
+    logger.info(
+        "LayerStack: model-agnostic 2-Microbatch MoE Pipelining active "
+        "(mode=%d, barriers=%d, shape=%s, seq_len=%s, period=%d, subchunks=%d)",
+        pipeline_mode,
+        pipeline_barriers,
+        tuple(h.shape),
+        seq_len,
+        len(templates),
+        subchunks,
+    )
+    return _MoePipelinePlan(
+        mode=pipeline_mode,
+        barriers=pipeline_barriers,
+        pure_sc_tc=pure_sc_tc,
+        subchunks=subchunks,
+        seq_len=seq_len,
+        routed_specs=tuple(routed_specs),
+    )
+
+
+def _split_for_microbatches(
+    tensor: torch.Tensor, seq_len: int | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if seq_len is not None:
+        u = tensor.unflatten(0, (-1, 2, seq_len))
+        return u[:, 0].flatten(0, 1), u[:, 1].flatten(0, 1)
+    a, b = tensor.chunk(2, dim=0)
+    return a, b
+
+
+def _merge_microbatches(
+    h_a: torch.Tensor, h_b: torch.Tensor, seq_len: int | None
+) -> torch.Tensor:
+    if seq_len is not None:
+        return torch.stack(
+            [
+                h_a.unflatten(0, (-1, seq_len)),
+                h_b.unflatten(0, (-1, seq_len)),
+            ],
+            dim=1,
+        ).flatten(0, 2)
+    return torch.cat([h_a, h_b], dim=0)
+
+
+def _split_pipeline_arg(arg: Any, seq_len: int | None, leading_size: int):
+    if (
+        isinstance(arg, torch.Tensor)
+        and arg.ndim >= 1
+        and arg.shape[0] == leading_size
+    ):
+        return _split_for_microbatches(arg, seq_len)
+    return arg, arg
+
+
+def _inner_experts_params_for(
+    layer_params: dict[str, torch.Tensor], routed_prefix: str
+) -> dict[str, torch.Tensor]:
+    inner_prefix = f"{routed_prefix}inner_experts."
+    plen = len(inner_prefix)
+    return {
+        name[plen:]: val
+        for name, val in layer_params.items()
+        if name.startswith(inner_prefix)
+    }
+
+
+def _run_attn_route_intercept(
+    template: nn.Module,
+    layer_params: dict[str, torch.Tensor],
+    routed: nn.Module,
+    h_mb: torch.Tensor,
+    args_mb: list[Any],
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Run unmodified block forward, intercepting ``routed.forward`` to capture its inputs."""
+    slot, prev = begin_routed_experts_capture(routed)
+    try:
+        base_mb = functional_call(template, layer_params, (h_mb, *args_mb))
+    finally:
+        end_routed_experts_capture(prev)
+    if slot[1] is None:
+        raise RuntimeError(
+            f"2-microbatch MoE pipelining expected {type(template).__name__} "
+            "to call its TpuRoutedExperts submodule during forward."
+        )
+    normed_mb, scores_mb, ids_mb, counts_mb = slot[1]
+    return base_mb, normed_mb, scores_mb, ids_mb, counts_mb
+
+
+def _run_moe_pipelined_layers(
+    carry: torch.Tensor,
+    args: tuple[Any, ...],
+    templates: list[nn.Module],
+    params_for_pos: Callable[[int], dict[str, torch.Tensor]],
+    plan: _MoePipelinePlan,
+    *,
+    save_outputs: bool,
+) -> torch.Tensor:
+    """Model-agnostic 2-microbatch MoE pipelined execution over ``templates``."""
+    seq_len = plan.seq_len
+    leading_size = carry.shape[0]
+    h_a, h_b = _split_for_microbatches(carry, seq_len)
+    args_a, args_b = [], []
+    for a in args:
+        aa, ab = _split_pipeline_arg(a, seq_len, leading_size)
+        args_a.append(aa)
+        args_b.append(ab)
+
+    pending_b = None
+    for position, template in enumerate(templates):
+        layer_params = params_for_pos(position)
+        routed_prefix, routed = plan.routed_specs[position]
+        experts_params = _inner_experts_params_for(layer_params, routed_prefix)
+
+        # Stage 1: prev mb1 Combine RS || mb0 Attn + Router + Shared
+        if pending_b is not None:
+            (
+                prev_routed,
+                prev_h_b0,
+                prev_routed_out_b,
+                prev_meta_b,
+                prev_normed_b,
+                prev_base_b,
+            ) = pending_b
+            if plan.pure_sc_tc:
+                comb_b = prev_routed.ep_combine_rs_stage(
+                    prev_routed_out_b, prev_normed_b
+                )
+            else:
+                comb_b = prev_routed.ep_combine_stage(
+                    prev_routed_out_b, prev_meta_b, prev_normed_b
+                )
+            h_b_tail = prev_base_b + comb_b.reshape_as(prev_base_b)
+            h_b = (
+                torch.cat([prev_h_b0, h_b_tail], dim=0)
+                if prev_h_b0 is not None
+                else h_b_tail
+            )
+            if save_outputs:
+                with annotate_region(LAYER_OUTPUT):
+                    h_b = h_b.clone()
+            pending_b = None
+
+        base_a, normed_a, scores_a, ids_a, counts_a = _run_attn_route_intercept(
+            template, layer_params, routed, h_a, args_a
+        )
+        if plan.barriers > 0:
+            h_b, normed_a = _pipeline_barrier_tie(plan.barriers, h_b, normed_a)
+
+        if plan.pure_sc_tc:
+            # Pure-SC || pure-TC 4-phase schedule:
+            # Stage 2: mb0 pure-SC Dispatch AG || mb1 Attn + Router + Shared
+            x_all_a, scores_all_a, ids_all_a = routed.ep_dispatch_ag_stage(
+                normed_a, scores_a, ids_a
+            )
+            base_b, normed_b, scores_b, ids_b, counts_b = (
+                _run_attn_route_intercept(
+                    template, layer_params, routed, h_b, args_b
+                )
+            )
+            if plan.barriers > 0:
+                x_all_a, scores_all_a, normed_b = _pipeline_barrier_tie(
+                    plan.barriers, x_all_a, scores_all_a, normed_b
+                )
+            # Stage 3: mb1 pure-SC Dispatch AG || mb0 pure-TC (routing+gather+GMM+reduce)
+            x_all_b, scores_all_b, ids_all_b = routed.ep_dispatch_ag_stage(
+                normed_b, scores_b, ids_b
+            )
+            partial_a = routed.ep_gather_experts_reduce_stage(
+                x_all_a,
+                scores_all_a,
+                ids_all_a,
+                normed_a,
+                experts_params=experts_params,
+            )
+            if plan.barriers > 0:
+                x_all_b, scores_all_b, partial_a = _pipeline_barrier_tie(
+                    plan.barriers, x_all_b, scores_all_b, partial_a
+                )
+            # Stage 4: mb0 pure-SC Combine RS || mb1 pure-TC (routing+gather+GMM+reduce)
+            comb_a = routed.ep_combine_rs_stage(partial_a, normed_a)
+            h_a = base_a + comb_a.reshape_as(base_a)
+            partial_b = routed.ep_gather_experts_reduce_stage(
+                x_all_b,
+                scores_all_b,
+                ids_all_b,
+                normed_b,
+                experts_params=experts_params,
+            )
+            if plan.barriers > 0:
+                h_a, partial_b = _pipeline_barrier_tie(
+                    plan.barriers, h_a, partial_b
+                )
+            if save_outputs and position < len(templates) - 1:
+                with annotate_region(LAYER_OUTPUT):
+                    h_a = h_a.clone()
+            pending_b = (routed, None, partial_b, None, normed_b, base_b)
+            continue
+
+        if plan.subchunks == 2:
+            from torchtitan.models.common.moe import _tokens_per_expert
+
+            num_experts = counts_a.numel()
+            ba0, ba1 = base_a.chunk(2, dim=0)
+            na0, na1 = normed_a.chunk(2, dim=0)
+            sa0, sa1 = scores_a.chunk(2, dim=0)
+            ia0, ia1 = ids_a.chunk(2, dim=0)
+            counts_a0 = _tokens_per_expert(ia0, num_experts)
+            counts_a1 = _tokens_per_expert(ia1, num_experts)
+            # Stage 2: dispatch(a0) || attn_route(h_b)
+            disp_a0 = routed.ep_dispatch_stage(na0, sa0, ia0, counts_a0)
+            base_b, normed_b, scores_b, ids_b, counts_b = (
+                _run_attn_route_intercept(
+                    template, layer_params, routed, h_b, args_b
+                )
+            )
+            bb0, bb1 = base_b.chunk(2, dim=0)
+            nb0, nb1 = normed_b.chunk(2, dim=0)
+            sb0, sb1 = scores_b.chunk(2, dim=0)
+            ib0, ib1 = ids_b.chunk(2, dim=0)
+            counts_b0 = _tokens_per_expert(ib0, num_experts)
+            counts_b1 = _tokens_per_expert(ib1, num_experts)
+            # Stage 3a: dispatch(a1) || gmm(a0)
+            disp_a1 = routed.ep_dispatch_stage(na1, sa1, ia1, counts_a1)
+            out_a0 = routed.ep_experts_stage(
+                *disp_a0, experts_params=experts_params
+            )
+            # Stage 3b: combine(a0) || dispatch(b0) || gmm(a1)
+            h_a0 = ba0 + routed.ep_combine_stage(
+                out_a0, disp_a0[2], na0
+            ).reshape_as(ba0)
+            disp_b0 = routed.ep_dispatch_stage(nb0, sb0, ib0, counts_b0)
+            out_a1 = routed.ep_experts_stage(
+                *disp_a1, experts_params=experts_params
+            )
+            # Stage 4a: combine(a1) || dispatch(b1) || gmm(b0)
+            h_a1 = ba1 + routed.ep_combine_stage(
+                out_a1, disp_a1[2], na1
+            ).reshape_as(ba1)
+            h_a = torch.cat([h_a0, h_a1], dim=0)
+            if save_outputs and position < len(templates) - 1:
+                with annotate_region(LAYER_OUTPUT):
+                    h_a = h_a.clone()
+            disp_b1 = routed.ep_dispatch_stage(nb1, sb1, ib1, counts_b1)
+            out_b0 = routed.ep_experts_stage(
+                *disp_b0, experts_params=experts_params
+            )
+            # Stage 4b: combine(b0) || gmm(b1); carry b1 to next layer
+            h_b0 = bb0 + routed.ep_combine_stage(
+                out_b0, disp_b0[2], nb0
+            ).reshape_as(bb0)
+            out_b1 = routed.ep_experts_stage(
+                *disp_b1, experts_params=experts_params
+            )
+            pending_b = (routed, h_b0, out_b1, disp_b1[2], nb1, bb1)
+            continue
+
+        # Stage 2: mb0 Dispatch AG || mb1 Attn + Router + Shared
+        disp_a = routed.ep_dispatch_stage(normed_a, scores_a, ids_a, counts_a)
+        base_b, normed_b, scores_b, ids_b, counts_b = _run_attn_route_intercept(
+            template, layer_params, routed, h_b, args_b
+        )
+        if plan.barriers > 0:
+            disp_a_x, normed_b = _pipeline_barrier_tie(
+                plan.barriers, disp_a[0], normed_b
+            )
+            disp_a = (disp_a_x, *disp_a[1:])
+        # Stage 3: mb1 Dispatch AG || mb0 MoE GMMs
+        disp_b = routed.ep_dispatch_stage(normed_b, scores_b, ids_b, counts_b)
+        routed_out_a = routed.ep_experts_stage(
+            *disp_a, experts_params=experts_params
+        )
+        if plan.barriers > 0:
+            disp_b_x, routed_out_a = _pipeline_barrier_tie(
+                plan.barriers, disp_b[0], routed_out_a
+            )
+            disp_b = (disp_b_x, *disp_b[1:])
+        # Stage 4: mb0 Combine RS || mb1 MoE GMMs
+        h_a = base_a + routed.ep_combine_stage(
+            routed_out_a, disp_a[2], normed_a
+        ).reshape_as(base_a)
+        routed_out_b = routed.ep_experts_stage(
+            *disp_b, experts_params=experts_params
+        )
+        if plan.barriers > 0:
+            h_a, routed_out_b = _pipeline_barrier_tie(
+                plan.barriers, h_a, routed_out_b
+            )
+        if save_outputs and position < len(templates) - 1:
+            with annotate_region(LAYER_OUTPUT):
+                h_a = h_a.clone()
+        pending_b = (routed, None, routed_out_b, disp_b[2], normed_b, base_b)
+
+    if pending_b is not None:
+        (
+            prev_routed,
+            prev_h_b0,
+            prev_routed_out_b,
+            prev_meta_b,
+            prev_normed_b,
+            prev_base_b,
+        ) = pending_b
+        if plan.pure_sc_tc:
+            comb_b = prev_routed.ep_combine_rs_stage(
+                prev_routed_out_b, prev_normed_b
+            )
+        else:
+            comb_b = prev_routed.ep_combine_stage(
+                prev_routed_out_b, prev_meta_b, prev_normed_b
+            )
+        h_b_tail = prev_base_b + comb_b.reshape_as(prev_base_b)
+        h_b = (
+            torch.cat([prev_h_b0, h_b_tail], dim=0)
+            if prev_h_b0 is not None
+            else h_b_tail
+        )
+    return _merge_microbatches(h_a, h_b, seq_len)
 
 
 __all__ = [
@@ -600,6 +1178,10 @@ class LayerStack:
             # mismatching layer and points to `scan_segment_lengths`.
             check_layers_are_stackable(self.layers, period=1)
         self.period = period
+        if int(os.environ.get("TT_SCAN_MOE_PIPELINE", "0")) >= 1:
+            # Trace-time TpuRoutedExperts interception sets and restores a
+            # module-level slot symmetrically inside checkpointed scan bodies.
+            torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
         check_layers_are_stackable(self.layers, self.period)
         templates = list(self.layers.values())[: self.period]
         for position, template in enumerate(templates):
@@ -789,8 +1371,29 @@ class LayerStack:
         for position, name, key in self.entries:
             by_position.setdefault(position, []).append((name, key))
         save_outputs = use_scan and LAYER_OUTPUT in save_regions
+        moe_pipeline_plan = _prepare_moe_pipeline(templates, h, args)
 
         def body(carry, params):
+            if moe_pipeline_plan is not None:
+                def _params_for_pos(position: int) -> dict[str, torch.Tensor]:
+                    return {
+                        name: (
+                            params[key].view(layer_shapes[key])
+                            if key in layer_shapes
+                            else params[key]
+                        )
+                        for name, key in by_position[position]
+                    }
+
+                return _run_moe_pipelined_layers(
+                    carry,
+                    args,
+                    templates,
+                    _params_for_pos,
+                    moe_pipeline_plan,
+                    save_outputs=save_outputs,
+                )
+
             for position, template in enumerate(templates):
                 layer_params = {
                     name: (
@@ -986,6 +1589,8 @@ class LayerStack:
                 f"flattened stacks with no layer name: {sorted(unmatched)}"
             )
 
+        moe_pipeline_plan = _prepare_moe_pipeline([template], h, args)
+
         def body(carry, params):
             # The first layer's module stands in for every layer, one row at a
             # time. That is what makes the scan body a single traced graph
@@ -996,6 +1601,15 @@ class LayerStack:
                 n: t.view(layer_shapes[n]) if n in layer_shapes else t
                 for n, t in params.items()
             }
+            if moe_pipeline_plan is not None:
+                return _run_moe_pipelined_layers(
+                    carry,
+                    args,
+                    [template],
+                    lambda _pos: params,
+                    moe_pipeline_plan,
+                    save_outputs=False,
+                )
             return functional_call(template, params, (carry, *args))
 
         # One [n_layers, *shape] stack per parameter, keyed by its mangled

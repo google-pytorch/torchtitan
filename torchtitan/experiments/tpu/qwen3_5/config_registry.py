@@ -1,5 +1,6 @@
 """TPU configuration registry for Qwen3.5 (Dense and MoE) models."""
 
+import os
 from typing import Literal, TypeVar
 
 from torchtitan.components.checkpointer.dcp import CheckpointManager
@@ -54,6 +55,12 @@ from torchtitan.experiments.tpu.tpu_job_config import (
     TpuTrainerCompileConfig,
 )
 from torchtitan.models.common.attention import BaseAttention
+from torchtitan.models.common.moe import TokenChoiceTopKRouter
+
+_DISCARDED_TOKEN_COUNTER_OVERRIDE = (
+    "torchtitan.experiments.tpu.overrides.discarded_token_counter"
+    ".tpu_discarded_token_counter"
+)
 
 _TPU_MOE_CONVERTERS = [
     TpuTokenDispatcherConverter.Config(),
@@ -812,8 +819,8 @@ def _configure_397b_tokamax_splash(
     setattr(splash, f"sa_block_{name}", 1024)
 
 
-def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
-  """397B-A17B, 4K context, 8K tokens/rank, EP 16 Ring-of-Experts on 4x4x8.
+def qwen35_moe_397b_4k_ep16_dropless_benchmark() -> TpuGraphTrainer.Config:
+  """397B-A17B, 4K context, 8K tokens/rank, dropless EP 16 RoE on 4x4x8.
 
   Matches the TPU7x-4x4x8 (128 chips, 256 ranks) pure-BF16 benchmark setting:
   ``max_context_length = 4096``, ``num_tokens_per_microbatch_per_dp_rank =
@@ -857,15 +864,139 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
 def qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark() -> (
     TpuGraphTrainer.Config
 ):
-  """`qwen35_moe_397b_4k_ep16_benchmark` with MaxText's SparseCore flags.
+  """`qwen35_moe_397b_4k_ep16_dropless_benchmark` with MaxText's SC flags.
 
   Opt-in: `tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES` also changes the
   gradient reduction's rounding (towards the FP32-reduce run).
   """
-  cfg = qwen35_moe_397b_4k_ep16_benchmark()
+  cfg = qwen35_moe_397b_4k_ep16_dropless_benchmark()
   cfg.libtpu_init_flags = tpu_flags.merge_flags(
       cfg.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
   )
+  return cfg
+
+
+# Runtime switches of the scan stack for the 397B 4K scan recipes, applied with
+# `os.environ.setdefault` so a value set in the launch environment wins.
+_397B_4K_SCAN_ENV = {
+    # 2-microbatch pure-SparseCore || pure-TensorCore MoE pipeline (#297/#316)
+    # with bidirectional phase barriers.
+    "TT_SCAN_MOE_PIPELINE": "3",
+    "TT_SCAN_MOE_PIPELINE_BARRIERS": "2",
+    # Measured slower on 397B: native 3D all-gather (#312).
+    "TT_SCAN_NATIVE_AG_DIM": "0",
+    # Fused Conv1D + GatedDeltaNet Pallas kernel (#302), with the Pallas
+    # causal-conv1d backward inside its backward. Needs the
+    # `gdn_decoupled_conv1d` kernel; see `fused_gdn_op.py`.
+    "TT_FUSED_GDN": "1",
+    "TT_FUSED_GDN_PALLAS_CONV_BWD": "1",
+}
+
+# Flags dropped from the inherited set, restoring libtpu's defaults:
+# - The SparseCore gather/scatter/sort offload settings (#315) are slower on
+#   397B with this stack.
+# - The latency-hiding layer scheduler: without it the expert-parallel and
+#   expert-weight collectives overlap better, and the step is 2% faster on
+#   TPU7x-4x4x8 (3.27 -> 3.19 s/step) at the same losses. MaxText's 397B
+#   configuration doesn't enable it either.
+_397B_4K_SCAN_DROPPED_FLAGS = (
+    "xla_tpu_offload_gather_to_sparsecore",
+    "xla_tpu_enable_offloading_scatter_to_sparsecore",
+    "xla_tpu_enable_offloading_sort_to_sparsecore",
+    "xla_tpu_enable_latency_hiding_layer_scheduler",
+)
+
+
+def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
+  """397B-A17B, 4K context, 16,384 tokens/chip, EP 16, on the periodic scan.
+
+  `qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark` (all 60 layers, BF16
+  parameters, optimizer state and gradient reduce, EP 16 Ring-of-Experts)
+  moved from the graph splitter to the periodic layer scan, with the real
+  router and a 1.05 capacity factor:
+
+  - Scan with each layer's output and Splash attention outputs saved
+    (`save_regions=("layer_output", "attention.inner_attention")`), weights
+    resharded after forward, reduce-scatter (#270) and all-gather (#294)
+    bucketing of small collectives (16 MiB inputs/outputs, 64 MiB buckets),
+    in-graph fused AdamW, and the latency-hiding layer scheduler off.
+  - One 8,192-token chunk per rank through the 2-microbatch MoE pipeline
+    (`_397B_4K_SCAN_ENV`).
+  - `gmm_v2` / `tgmm_v2` experts (#301) with fused `w13`, route-score
+    backward fusion off and the router scale applied before the down
+    projection; the fused Conv1D + GatedDeltaNet kernel (#302).
+
+  Measured on TPU7x-4x4x8 (128 chips) with the real router: 3.58 s/step,
+  20.8% MFU, 45.0 GiB HBM (earlier baseline with the layer scheduler on,
+  separate w1/w3, and without Splash save or Dual-SC).
+  """
+  for key, value in _397B_4K_SCAN_ENV.items():
+    os.environ.setdefault(key, value)
+
+  cfg = qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark()
+  cfg.parallelism.fsdp_reshard_after_forward = "always"
+  cfg.compile = TpuGraphTrainerCompileConfig(
+      enable=True,
+      components=["model"],
+      mode="aot_fx_trace",
+      use_scan_layers=True,
+      memory_policy="tpu_selective",
+      save_regions=("layer_output", "attention.inner_attention"),
+      enable_passes=True,
+      scan_bucket_reduce_scatter_max_input_bytes=16 * 1024**2,
+      scan_bucket_all_gather_max_output_bytes=16 * 1024**2,
+      scan_bucket_all_gather_max_bucket_bytes=64 * 1024**2,
+      # Anchoring expert weight all-gathers under all 3 GDN + 1 Splash layers
+      # adds ~100 ms/step on 397B; leave disabled.
+      scan_expert_all_gathers_under_attn=False,
+      optimizer_compile="in_graph",
+      compile_grad_norm=False,
+  )
+  if _DISCARDED_TOKEN_COUNTER_OVERRIDE not in cfg.override.imports:
+    cfg.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)
+  cfg.tpu_config.ep_transport = "ring_of_experts"
+  cfg.tpu_config.ep_roe_3d_tokens = True
+  cfg.tpu_config.ep_token_chunks = 1
+  cfg.tpu_config.ep_capacity_factor = 1.05
+  cfg.tpu_config.ep_chunk_dw_fp32 = False
+  cfg.tpu_config.ep_scale_before_down_proj = True
+  cfg.optimizer.implementation = "fused"
+  for _, experts, _, _ in cfg.model_spec.model.traverse(
+      TpuGroupedExperts.Config
+  ):
+    experts.use_kernel_native_weight_layout = True
+    experts.use_gmm_v2 = True
+    experts.use_fused_w13 = True
+  for _, dispatcher, _, _ in cfg.model_spec.model.traverse(
+      TpuAllToAllTokenDispatcher.Config
+  ):
+    dispatcher.fuse_route_score_backward = False
+  for name in _397B_4K_SCAN_DROPPED_FLAGS:
+    cfg.libtpu_init_flags.pop(name, None)
+  return cfg
+
+
+def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
+  """397B-A17B, 4K context, 16,384 tokens/chip, EP 16 on TPU7x-4x4x8.
+
+  `_qwen35_moe_397b_4k_ep16_scan` (periodic scan, 2-microbatch MoE pipeline,
+  `gmm_v2` experts and the fused Conv1D + GatedDeltaNet kernel) with forced
+  balanced routing: every token's top-k experts are assigned round-robin, so
+  no route passes the 1.05 capacity factor. This is the closest TorchTitan
+  setting to MaxText's synthetic routing; for framework comparisons, not for
+  training. See `qwen35_moe_397b_4k_ep16_dropless_benchmark` for dropless EP
+  with the real router.
+
+  Measured on TPU7x-4x4x8 (128 chips) on `main`: 3.170 s/step (5,168
+  tokens/s/chip, 23.51% MFU, 45.4 GiB HBM) standalone, and 3.000 s/step
+  (5,461 tokens/s/chip, 24.80% MFU, 45.4 GiB HBM) with Dual-SC pinning (#355).
+  """
+  cfg = _qwen35_moe_397b_4k_ep16_scan()
+  cfg.debug.moe_force_load_balance = True
+  for _, router, _, _ in cfg.model_spec.model.traverse(
+      TokenChoiceTopKRouter.Config
+  ):
+    router._debug_force_load_balance = True  # pylint: disable=protected-access
   return cfg
 
 

@@ -359,6 +359,165 @@ def overflow_bwd_impl(
   return dx.astype(x_all.dtype), ds.astype(scores_flat_M.dtype), dw1, dw3, dw2
 
 
+def _dequantize_fp8_weights(w13_q, w13_scale, w2_q, w2_scale):
+  """Dequantize pre-quantized e4m3 expert weights to BF16 inside the loop."""
+  w13 = (
+      w13_q.astype(_F32) * w13_scale.astype(_F32).reshape(1, 1, -1)
+  ).astype(jnp.bfloat16)
+  w1, w3 = jnp.split(w13, 2, axis=-1)
+  w2 = (
+      w2_q.astype(_F32) * w2_scale.astype(_F32).reshape(1, 1, -1)
+  ).astype(jnp.bfloat16)
+  return w1, w3, w2
+
+
+def overflow_fwd_pre_impl(
+    partial,
+    x_all,
+    scores_flat_M,
+    w13_q,
+    w13_scale,
+    w2_q,
+    w2_scale,
+    slot_order_M,
+    group_sizes_e,
+    count,
+    *,
+    cap: int,
+    top_k: int,
+    activation: str,
+    start_offset=0,
+    use_pallas: bool = False,
+    interpret: bool = False,
+    fori: bool = False,
+    max_windows: int = 0,
+    tiles: tuple[int, int, int] = (0, 0, 0),
+):
+  """``overflow_fwd_impl`` using pre-quantized FP8 weights dequantized in-loop.
+
+  Dequantization happens inside each loop iteration so zero overflow pays zero
+  dequantization cost and the BF16 forward weights stay unused (dead for DCE).
+  """
+  opts = _opts(activation, use_pallas, interpret, tiles)
+  num_rows = partial.shape[0]
+  slot_pad = jnp.pad(slot_order_M.astype(jnp.int32), (0, cap))
+  count = count.reshape(()).astype(jnp.int32)
+  start_offset = jnp.asarray(start_offset, dtype=jnp.int32).reshape(())
+  scores_f32 = scores_flat_M.astype(_F32)
+
+  def body(start, acc):
+    w1, w3, w2 = _dequantize_fp8_weights(w13_q, w13_scale, w2_q, w2_scale)
+    slots, valid, tok, gs = _window_tables(
+        slot_pad,
+        group_sizes_e,
+        count,
+        start,
+        start_offset=start_offset,
+        cap=cap,
+        top_k=top_k,
+    )
+    rows = _gather_rows(x_all, tok, valid, cap)
+    w_rows = jnp.where(valid, scores_f32[jnp.where(valid, slots, 0)], 0.0)
+    y = _window_core(rows, w_rows, w1, w3, w2, gs, valid, opts)
+    y = jnp.where(valid[:, None], y, 0.0).astype(acc.dtype)
+    dst = jnp.where(valid, tok, num_rows)  # Out of range: dropped.
+    return acc.at[dst].add(y.reshape((cap,) + acc.shape[1:]), mode="drop")
+
+  return _run_windows(
+      body, partial, count, cap=cap, fori=fori, max_windows=max_windows
+  )
+
+
+def overflow_bwd_pre_impl(
+    grad_out,
+    x_all,
+    scores_flat_M,
+    w13_q,
+    w13_scale,
+    w2_q,
+    w2_scale,
+    slot_order_M,
+    group_sizes_e,
+    count,
+    *,
+    cap: int,
+    top_k: int,
+    activation: str,
+    start_offset=0,
+    use_pallas: bool = False,
+    interpret: bool = False,
+    fori: bool = False,
+    max_windows: int = 0,
+    tiles: tuple[int, int, int] = (0, 0, 0),
+    fp32_weight_grads: bool = False,
+):
+  """``overflow_bwd_impl`` using pre-quantized FP8 weights dequantized in-loop."""
+  opts = _opts(activation, use_pallas, interpret, tiles)
+  num_rows = x_all.shape[0]
+  m = scores_flat_M.shape[0]
+  num_experts, dim, two_f = w13_q.shape
+  hidden_dim = two_f // 2
+  slot_pad = jnp.pad(slot_order_M.astype(jnp.int32), (0, cap))
+  count = count.reshape(()).astype(jnp.int32)
+  start_offset = jnp.asarray(start_offset, dtype=jnp.int32).reshape(())
+  scores_f32 = scores_flat_M.astype(_F32)
+
+  def body(start, carry):
+    dx, ds, dw1, dw3, dw2 = carry
+    w1, w3, w2 = _dequantize_fp8_weights(w13_q, w13_scale, w2_q, w2_scale)
+    slots, valid, tok, gs = _window_tables(
+        slot_pad,
+        group_sizes_e,
+        count,
+        start,
+        start_offset=start_offset,
+        cap=cap,
+        top_k=top_k,
+    )
+    rows = _gather_rows(x_all, tok, valid, cap)
+    w_rows = jnp.where(valid, scores_f32[jnp.where(valid, slots, 0)], 0.0)
+    gy = jnp.take(grad_out, tok, axis=0).reshape(cap, -1).astype(_F32)
+    gy = jnp.where(valid[:, None], gy, 0.0)
+    _, vjp = jax.vjp(
+        lambda r, w, a, b, c: _window_core(r, w, a, b, c, gs, valid, opts),
+        rows,
+        w_rows,
+        w1,
+        w3,
+        w2,
+    )
+    d_rows, d_w_rows, d1, d3, d2 = vjp(gy)
+    d_rows = jnp.where(valid[:, None], d_rows, 0.0).astype(_F32)
+    dst = jnp.where(valid, tok, num_rows)
+    dx = dx.at[dst].add(d_rows.reshape((cap,) + dx.shape[1:]), mode="drop")
+    ds = ds.at[jnp.where(valid, slots, m)].add(
+        jnp.where(valid, d_w_rows, 0.0), mode="drop"
+    )
+    return (
+        dx,
+        ds,
+        dw1 + d1.astype(_F32),
+        dw3 + d3.astype(_F32),
+        dw2 + d2.astype(_F32),
+    )
+
+  init = (
+      jnp.zeros(x_all.shape, _F32),
+      jnp.zeros((m,), _F32),
+      jnp.zeros((num_experts, dim, hidden_dim), _F32),
+      jnp.zeros((num_experts, dim, hidden_dim), _F32),
+      jnp.zeros((num_experts, hidden_dim, dim), _F32),
+  )
+  dx, ds, dw1, dw3, dw2 = _run_windows(
+      body, init, count, cap=cap, fori=fori, max_windows=max_windows
+  )
+  if not fp32_weight_grads:
+    dw1 = dw1.astype(jnp.bfloat16)
+    dw3 = dw3.astype(jnp.bfloat16)
+    dw2 = dw2.astype(jnp.bfloat16)
+  return dx.astype(x_all.dtype), ds.astype(scores_flat_M.dtype), dw1, dw3, dw2
+
+
 def _roe_overflow_fwd_jax(
     partial: jax.Array,
     x_all: jax.Array,
@@ -429,6 +588,80 @@ def _roe_overflow_bwd_jax(
   )
 
 
+def _roe_overflow_fwd_pre_jax(
+    partial: jax.Array,
+    x_all: jax.Array,
+    scores_flat_M: jax.Array,
+    w13_q: jax.Array,
+    w13_scale: jax.Array,
+    w2_q: jax.Array,
+    w2_scale: jax.Array,
+    slot_order_M: jax.Array,
+    group_sizes_e: jax.Array,
+    count_1: jax.Array,
+    start_offset_1: jax.Array,
+    cap: int,
+    top_k: int,
+    gelu_tanh: bool,
+    use_pallas: bool,
+) -> jax.Array:
+  return overflow_fwd_pre_impl(
+      partial,
+      x_all,
+      scores_flat_M,
+      w13_q,
+      w13_scale,
+      w2_q,
+      w2_scale,
+      slot_order_M,
+      group_sizes_e,
+      count_1,
+      cap=cap,
+      top_k=top_k,
+      activation="gelu_tanh" if gelu_tanh else "silu",
+      start_offset=start_offset_1,
+      use_pallas=use_pallas,
+  )
+
+
+def _roe_overflow_bwd_pre_jax(
+    grad_out: jax.Array,
+    x_all: jax.Array,
+    scores_flat_M: jax.Array,
+    w13_q: jax.Array,
+    w13_scale: jax.Array,
+    w2_q: jax.Array,
+    w2_scale: jax.Array,
+    slot_order_M: jax.Array,
+    group_sizes_e: jax.Array,
+    count_1: jax.Array,
+    start_offset_1: jax.Array,
+    cap: int,
+    top_k: int,
+    gelu_tanh: bool,
+    use_pallas: bool,
+    fp32_weight_grads: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+  return overflow_bwd_pre_impl(
+      grad_out,
+      x_all,
+      scores_flat_M,
+      w13_q,
+      w13_scale,
+      w2_q,
+      w2_scale,
+      slot_order_M,
+      group_sizes_e,
+      count_1,
+      cap=cap,
+      top_k=top_k,
+      activation="gelu_tanh" if gelu_tanh else "silu",
+      start_offset=start_offset_1,
+      use_pallas=use_pallas,
+      fp32_weight_grads=fp32_weight_grads,
+  )
+
+
 # The undecorated functions stay importable so tests can register them under
 # the schema jax_op derives from their annotations (Tensor/int/bool).
 _roe_overflow_fwd = pallas.jax_op(
@@ -436,6 +669,12 @@ _roe_overflow_fwd = pallas.jax_op(
 )
 _roe_overflow_bwd = pallas.jax_op(
     "tt_moe::roe_overflow_bwd", _roe_overflow_bwd_jax
+)
+_roe_overflow_fwd_pre = pallas.jax_op(
+    "tt_moe::roe_overflow_fwd_pre", _roe_overflow_fwd_pre_jax
+)
+_roe_overflow_bwd_pre = pallas.jax_op(
+    "tt_moe::roe_overflow_bwd_pre", _roe_overflow_bwd_pre_jax
 )
 
 
@@ -530,8 +769,110 @@ class _RoEOverflowTail(torch.autograd.Function):
     return (grad_out, dx, ds, dw1, dw3, dw2) + (None,) * 10
 
 
+class _RoEOverflowTailPre(torch.autograd.Function):
+  """Overflow tail on pre-quantized FP8 weights; BF16 weights route grads only.
+
+  ``w1``, ``w3``, ``w2`` are neither passed to ``_roe_overflow_fwd_pre`` nor
+  saved for backward, so XLA DCE drops their BF16 forward all-gathers under
+  ``fp8_gather_quantized_weights=True``.
+  """
+
+  @staticmethod
+  def forward(
+      ctx,
+      partial,
+      x_all,
+      scores_flat_M,
+      w1,
+      w3,
+      w2,
+      w13_q,
+      w13_scale,
+      w2_q,
+      w2_scale,
+      slot_order_M,
+      group_sizes_e,
+      count_1,
+      start_offset_1,
+      cap,
+      top_k,
+      activation,
+      w1_sink=None,
+      w3_sink=None,
+      w2_sink=None,
+  ):
+    if activation not in ("silu", "gelu_tanh"):
+      raise ValueError(f"unsupported overflow activation {activation!r}")
+    num_sinks = sum(s is not None for s in (w1_sink, w3_sink, w2_sink))
+    if num_sinks not in (0, 3):
+      raise ValueError("pass all three overflow weight gradient sinks or none")
+    del w3, w2  # Used only by autograd to route backward gradients.
+    partial = partial.contiguous()
+    x_all = x_all.contiguous()
+    scores_flat_M = scores_flat_M.contiguous()
+    static = (
+        cap,
+        top_k,
+        activation == "gelu_tanh",
+        partial.device.type == "tpu",
+    )
+    out = _roe_overflow_fwd_pre(
+        partial,
+        x_all,
+        scores_flat_M,
+        w13_q,
+        w13_scale,
+        w2_q,
+        w2_scale,
+        slot_order_M,
+        group_sizes_e,
+        count_1,
+        start_offset_1,
+        *static,
+    )
+    ctx.save_for_backward(
+        x_all,
+        scores_flat_M,
+        w13_q,
+        w13_scale,
+        w2_q,
+        w2_scale,
+        slot_order_M,
+        group_sizes_e,
+        count_1,
+        start_offset_1,
+    )
+    ctx.cfg = static
+    ctx.to_sinks = num_sinks == 3
+    ctx.weight_dtype = w1.dtype
+    return out
+
+  @staticmethod
+  def backward(ctx, grad_out):
+    fp32_grads = ctx.to_sinks or ctx.weight_dtype == torch.float32
+    dx, ds, dw1, dw3, dw2 = _roe_overflow_bwd_pre(
+        grad_out.contiguous(), *ctx.saved_tensors, *ctx.cfg, fp32_grads
+    )
+    if ctx.to_sinks:
+      return (grad_out, dx, ds) + (None,) * 14 + (dw1, dw3, dw2)
+    return (
+        grad_out,
+        dx,
+        ds,
+        dw1.to(ctx.weight_dtype),
+        dw3.to(ctx.weight_dtype),
+        dw2.to(ctx.weight_dtype),
+    ) + (None,) * 14
+
+
 def roe_overflow_tail(
-    partial, routing, weights, activation="silu", weight_grad_sinks=None
+    partial,
+    routing,
+    weights,
+    activation="silu",
+    weight_grad_sinks=None,
+    *,
+    prequantized_weights=None,
 ):
   """TPU overflow tail; see ``components/ep_overflow.overflow_tail``."""
   w1, w3, w2 = weights
@@ -543,6 +884,28 @@ def roe_overflow_tail(
       if routing.start_offset is not None
       else routing.count_total.new_zeros((1,), dtype=torch.int32)
   )
+  if prequantized_weights is not None:
+    w13_q, w13_scale, w2_q, w2_scale = prequantized_weights
+    return _RoEOverflowTailPre.apply(
+        partial,
+        routing.x_all_G,
+        routing.scores_flat_M,
+        w1,
+        w3,
+        w2,
+        w13_q,
+        w13_scale,
+        w2_q,
+        w2_scale,
+        routing.slot_order_M,
+        routing.group_sizes_e,
+        routing.count_total.reshape(1).to(torch.int32),
+        start_offset_1,
+        routing.cap,
+        routing.top_k,
+        activation,
+        *sinks,
+    )
   return _RoEOverflowTail.apply(
       partial,
       routing.x_all_G,

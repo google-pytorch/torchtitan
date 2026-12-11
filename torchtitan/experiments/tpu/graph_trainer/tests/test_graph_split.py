@@ -1266,6 +1266,94 @@ class GraphSplitTest(absltest.TestCase):
     self.assertEqual(post.args[0], outputs[0])
     self.assertEqual(moe_bwd.args[1], outputs[1])
 
+  def test_scan_expert_all_gathers_under_attn_fp8_min_bytes_and_skips_dead_bf16(
+      self,
+  ):
+    """1-byte FP8 weights use BF16-equivalent size; dead BF16 prequant inputs are skipped."""
+    # Register a lightweight custom op matching the tt_experts::fp8_*_pre naming
+    # used by pre-quantized FP8 grouped matmuls.
+    if not hasattr(torch.ops.tt_experts, "fp8_paired_grouped_mm_pre"):
+      torch.library.define(
+          "tt_experts::fp8_paired_grouped_mm_pre",
+          "(Tensor x, Tensor w1_bf16, Tensor w13_q) -> Tensor",
+      )
+    fp8_pre_op = torch.ops.tt_experts.fp8_paired_grouped_mm_pre.default
+
+    graph = torch.fx.Graph()
+    act = torch.empty(4, 8, dtype=torch.bfloat16)
+    x_ph = graph.placeholder("x")
+    x_ph.meta["val"] = act
+    w_bf16_shard = graph.placeholder("w_bf16_shard")
+    w_bf16_shard.meta["val"] = torch.empty(4, 1024, dtype=torch.bfloat16)
+    w_fp8_shard = graph.placeholder("w_fp8_shard")
+    w_fp8_shard.meta["val"] = torch.empty(4, 1024, dtype=torch.float8_e4m3fn)
+    wq_bf16_shard = graph.placeholder("wq_bf16_shard")
+    wq_bf16_shard.meta["val"] = torch.empty(2, 1024, dtype=torch.bfloat16)
+
+    splash = graph.call_function(
+        _STOCK_STYLE_SPLASH._opoverload, args=(x_ph, x_ph, x_ph)
+    )
+    splash.meta["val"] = (act, act)
+    anchor = graph.call_function(operator.getitem, args=(splash, 0))
+    anchor.meta["val"] = act
+
+    # Three FQN-less all-gathers (simulating scan_body functional_call):
+    # 1) BF16 expert weight (8 * 1024 * 2 = 16 KiB) feeding ONLY fp8_*_pre -> skip!
+    ag_bf16 = graph.call_function(
+        torch.ops._c10d_functional.all_gather_into_tensor.default,
+        args=(w_bf16_shard, 2, "efsdp"),
+    )
+    ag_bf16.meta["val"] = torch.empty(8, 1024, dtype=torch.bfloat16)
+    w_bf16 = graph.call_function(
+        torch.ops._c10d_functional.wait_tensor.default, args=(ag_bf16,)
+    )
+    w_bf16.meta["val"] = torch.empty(8, 1024, dtype=torch.bfloat16)
+
+    # 2) FP8 expert weight (8 * 1024 * 1 = 8 KiB, BF16-equiv 16 KiB >= 12 KiB) -> anchor!
+    ag_fp8 = graph.call_function(
+        torch.ops._c10d_functional.all_gather_into_tensor.default,
+        args=(w_fp8_shard, 2, "efsdp"),
+    )
+    ag_fp8.meta["val"] = torch.empty(8, 1024, dtype=torch.float8_e4m3fn)
+    w_fp8 = graph.call_function(
+        torch.ops._c10d_functional.wait_tensor.default, args=(ag_fp8,)
+    )
+    w_fp8.meta["val"] = torch.empty(8, 1024, dtype=torch.float8_e4m3fn)
+
+    # 3) Smaller BF16 dense weight (4 * 1024 * 2 = 8 KiB < 12 KiB) -> skip!
+    ag_wq = graph.call_function(
+        torch.ops._c10d_functional.all_gather_into_tensor.default,
+        args=(wq_bf16_shard, 2, "fsdp"),
+    )
+    ag_wq.meta["val"] = torch.empty(4, 1024, dtype=torch.bfloat16)
+    wq_bf16 = graph.call_function(
+        torch.ops._c10d_functional.wait_tensor.default, args=(ag_wq,)
+    )
+    wq_bf16.meta["val"] = torch.empty(4, 1024, dtype=torch.bfloat16)
+
+    moe_out = graph.call_function(fp8_pre_op, args=(anchor, w_bf16, w_fp8))
+    moe_out.meta["val"] = act
+    dense_out = graph.call_function(
+        torch.ops.aten.add.Tensor, args=(moe_out, wq_bf16)
+    )
+    dense_out.meta["val"] = act
+    graph.output((dense_out,))
+
+    sub_gm = torch.fx.GraphModule(nn.Module(), graph)
+    outer_gm = self._wrap_in_scan(sub_gm)
+    under_splash_lib.apply_scan_expert_all_gathers_under_attn(
+        outer_gm, min_bytes=12 * 1024
+    )
+    (barrier,) = [
+        n for n in sub_gm.graph.nodes if n.target is _optimization_barrier
+    ]
+    # Only the live FP8 weight is anchored with Splash; dead BF16 prequant
+    # weight stays outside the barrier so XLA DCE drops it, and smaller BF16
+    # dense weight stays below min_bytes.
+    self.assertEqual(barrier.args, (anchor, w_fp8))
+    self.assertNotIn(w_bf16, barrier.args)
+    self.assertNotIn(wq_bf16, barrier.args)
+
   def test_ep_collectives_are_not_classified_as_expert_weights_or_fsdp_ag(self):
     graph = torch.fx.Graph()
     ids_ph = graph.placeholder("saved_ids")

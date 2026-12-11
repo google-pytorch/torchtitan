@@ -87,6 +87,9 @@ class TPUConfig:
   # `TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales`); False forces
   # the gather. None keeps the dispatcher's setting, by default off.
   ep_roe_sorted_row_scales: bool | None = None
+  # True quantizes tokens row-wise to e4m3 + FP32 scale before the
+  # Ring-of-Experts all-gather and feeds them directly to FP8 experts.
+  ep_quantize_token_all_gather: bool | None = None
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

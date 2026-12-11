@@ -23,11 +23,7 @@ from torchtitan.experiments.tpu.graph_trainer.graph_split_options import (
     check_prefetch_pin_options,
 )
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
-    shard_expert_stacks,
     with_tpu_stacked_layers,
-)
-from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
-    configure_simple_fsdp_shard_dims,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
     SCAN_ONLY_SAVE_REGIONS,
@@ -795,12 +791,6 @@ def apply_tpu_graph_trainer_model_transforms(
     return
 
   check_scan_parallelism(config.parallelism)
-  if config.parallelism.expert_parallel_degree > 1:
-    raise ValueError(
-        "--compile.use-scan-layers cannot be combined with "
-        "--parallelism.expert-parallel-degree > 1 "
-        "(https://github.com/google-pytorch/torchtitan/issues/25)."
-    )
   assert config.model is not None
   config.model = with_tpu_stacked_layers(
       config.model,

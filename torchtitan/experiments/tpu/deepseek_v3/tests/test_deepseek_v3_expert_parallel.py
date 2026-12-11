@@ -76,20 +76,18 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
 
   def test_registries_and_recipes_return_the_ep_configs(self):
     self.assertIsInstance(
-        tpu_deepseek_v3.model_registry("671B").model, TpuDeepSeekV3Config
+        tpu_deepseek_v3.model_registry("671B"), TpuDeepSeekV3Config
     )
-    graph_spec = tpu_graph.model_registry("671B")
+    graph_cfg = tpu_graph.model_registry("671B")
     self.assertIsInstance(
-        graph_spec.model, tpu_graph.TpuGraphTrainerDeepSeekV3Config
+        graph_cfg, tpu_graph.TpuGraphTrainerDeepSeekV3Model.Config
     )
-    self.assertIs(graph_spec.parallelize_fn, tpu_graph.parallelize_deepseekv3)
-    self.assertIsNotNone(graph_spec.post_optimizer_build_fn)
 
     for recipe in (
         config_registry.deepseek_v3_debugmodel,
         config_registry.deepseek_v3_debugmodel_tokamax,
     ):
-      self.assertIsInstance(recipe().model_spec.model, TpuDeepSeekV3Config)
+      self.assertIsInstance(recipe().model, TpuDeepSeekV3Config)
     for recipe in (
         config_registry.graph_trainer_deepseek_v3_debugmodel,
         config_registry.graph_trainer_deepseek_v3_debugmodel_tokamax,
@@ -98,21 +96,17 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
     ):
       cfg = recipe()
       self.assertIsInstance(
-          cfg.model_spec.model, tpu_graph.TpuGraphTrainerDeepSeekV3Config
+          cfg.model, tpu_graph.TpuGraphTrainerDeepSeekV3Model.Config
       )
-      self.assertIs(
-          cfg.model_spec.parallelize_fn, tpu_graph.parallelize_deepseekv3
-      )
-    # They still build the upstream modules.
     self.assertIs(TpuDeepSeekV3Config._owner, DeepSeekV3Model)
     self.assertIs(
-        tpu_graph.TpuGraphTrainerDeepSeekV3Config._owner,
-        GraphTrainerDeepSeekV3Model,
+        tpu_graph.TpuGraphTrainerDeepSeekV3Model.Config._owner,
+        tpu_graph.TpuGraphTrainerDeepSeekV3Model,
     )
 
   @parameterized.named_parameters(_CONFIG_CLASSES)
   def test_ep1_leaves_the_config_as_upstream_does(self, registry):
-    model_config = registry("debugmodel").model
+    model_config = registry("debugmodel")
     job_config = _job_config(ep_degree=1, ep_transport="auto")
     reference = copy.deepcopy(model_config)
     DeepSeekV3Model.Config.update_from_config(
@@ -133,7 +127,7 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
 
   @parameterized.named_parameters(_CONFIG_CLASSES)
   def test_ep2_swaps_in_the_tpu_ep_classes(self, registry):
-    model_config = registry("debugmodel").model
+    model_config = registry("debugmodel")
 
     model_config.update_from_config(
         config=_job_config(ep_degree=2), **_BATCH_KWARGS
@@ -151,7 +145,7 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
 
   def test_ep_covers_the_mtp_layers(self):
     model_config = TpuDeepSeekV3Config.from_dsv3(
-        upstream_deepseek_v3.model_registry("debugmodel", num_mtp_layers=1).model
+        upstream_deepseek_v3.model_registry("debugmodel", num_mtp_layers=1)
     )
 
     model_config.update_from_config(
@@ -172,7 +166,7 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
         "--tpu_config.ep_transport=ragged_all_to_all",
         "--tpu_config.ep_token_chunks=4",
     ])
-    model_config = config.model_spec.model
+    model_config = config.model
 
     model_config.update_from_config(config=config, **_BATCH_KWARGS)
 
@@ -209,7 +203,7 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
         f"--tpu_config.ep_token_chunks={num_token_chunks}",
         "--compile.no-compile_grad_norm",
     ])
-    model_config = config.model_spec.model
+    model_config = config.model
     model_config.update_from_config(config=config, **_BATCH_KWARGS)
 
     self.assertEqual(config.parallelism.expert_parallel_degree, 8)

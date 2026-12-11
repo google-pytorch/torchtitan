@@ -177,7 +177,7 @@ class RayTPUPolicyTrainer(PolicyTrainer):
 
     def _build_model(
         self,
-        model_spec,
+        model_config,
         config,
         device_type: str,
     ):
@@ -188,8 +188,8 @@ class RayTPUPolicyTrainer(PolicyTrainer):
         target_device = os.environ.get("TORCHTITAN_DEVICE_TYPE", "cpu")
         patch_varlen_attention(target_device)
 
-        model_spec.model.update_from_config(config=config)
-        max_seq_len = model_spec.model.max_seq_len
+        model_config.update_from_config(config=config)
+        max_seq_len = model_config.max_seq_len
         # Upstream d771abb0 renamed training.seq_len ->
         # training.max_context_length.
         seq_len = config.training.max_context_length
@@ -199,21 +199,20 @@ class RayTPUPolicyTrainer(PolicyTrainer):
                 f"attention RoPE maximum supported sequence length {max_seq_len}."
             )
 
-        for layer_cfg in model_spec.model.layers:
+        for layer_cfg in model_config.layers:
             attention_cfg = getattr(layer_cfg, "attention", None)
             if attention_cfg is not None:
                 attention_cfg.rope = replace(attention_cfg.rope, max_context_length=seq_len)
 
         if config.override.imports:
-            apply_overrides(config.override, model_spec.model)
+            apply_overrides(config.override, model_config)
 
         with torch.device("meta"):
             with titan_utils.set_default_dtype(TORCH_DTYPE_MAP[config.training.dtype]):
-                model = model_spec.model.build()
+                model = model_config.build()
 
         skip_dp_val = (target_device == "cpu" or not self.parallel_dims.dp_enabled)
-        model = model_spec.parallelize_fn(
-            model,
+        model = model.parallelize(
             parallel_dims=self.parallel_dims,
             training=config.training,
             parallelism=config.parallelism,

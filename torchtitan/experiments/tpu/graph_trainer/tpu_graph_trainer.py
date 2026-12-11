@@ -180,6 +180,17 @@ class TpuGraphTrainer(GraphTrainer):
 
         super().__init__(config)
 
+        if config.compile.dual_sc_collectives.enabled:
+            from torchtitan.experiments.tpu.graph_trainer.mlir_passes.dual_sc_collectives import (  # pylint: disable=g-import-not-at-top
+                register_parallel_meshes,
+            )
+
+            register_parallel_meshes(
+                self.parallel_dims.world_mesh,
+                self.parallel_dims._global_meshes,
+                self.parallel_dims._single_axis_meshes,
+            )
+
         self._optimizer_in_graph = (
             config.compile.optimizer_compile == "in_graph"
         )

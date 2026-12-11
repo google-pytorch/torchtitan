@@ -2347,6 +2347,19 @@ class TpuRoutedExperts(RoutedExperts):
       reason = dispatcher.ring_of_experts_unsupported_reason(mesh_device_type)
       if reason is not None:
         raise ValueError(_ring_of_experts_unavailable_message(reason))
+    # The chunked overflow tail runs the BF16 overflow weights, not the FP8
+    # path, so the two halves of one layer would disagree on precision.
+    if (
+        ep_mesh is not None
+        and isinstance(dispatcher, TpuAllToAllTokenDispatcher)
+        and dispatcher.ep_overflow_mode == "chunked"
+        and getattr(self.inner_experts, "use_fp8_grouped_mm", False)
+    ):
+      raise NotImplementedError(
+          "use_fp8_grouped_mm with ep_overflow_mode='chunked' is not supported"
+          " under expert parallelism yet; use ep_overflow_mode='drop' or"
+          " ep_capacity_factor=None (dropless)"
+      )
     super().parallelize(parallel_dims)
     if ep_mesh is not None and callable(getattr(ep_mesh, "get_local_rank", None)):
       if ep_transport in ("ragged_all_to_all", "ring_of_experts", "auto"):

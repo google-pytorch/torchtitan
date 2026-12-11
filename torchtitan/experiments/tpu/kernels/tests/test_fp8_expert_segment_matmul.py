@@ -432,17 +432,27 @@ class Fp8ExpertSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
             q2.cpu().float(), want_q2.cpu().float(), rtol=0, atol=0
         )
 
-    @parameterized.parameters(False, True)
-    def test_prequantized_weights_match(self, fused_lhs_quant):
+    @parameterized.product(
+        fused_lhs_quant=(False, True), with_row_scale=(False, True)
+    )
+    def test_prequantized_weights_match(self, fused_lhs_quant, with_row_scale):
+        # with_row_scale covers the scale_before_down_proj path, where the
+        # prequantized W2 goes through `_fp8_swiglu_rs_pre_fwd`.
         lhs, rhs_a, dout, sizes = self._operands(k=512)
         rhs_b = rhs_a.flip(0) * 0.5
         w2 = rhs_a.transpose(1, 2).contiguous()[:, :256] * 0.5
         dev = self.accelerator_device
         dout2 = torch.randn(lhs.shape[0], w2.shape[-1], dtype=torch.bfloat16)
+        scores = torch.rand(lhs.shape[0], dtype=torch.float32) + 0.25
 
         def run(prequantize):
             x, a, b, w = self._to_dev(lhs, rhs_a, rhs_b, w2, grad=True)
+            inputs = [x, a, b, w]
             kwargs13, kwargs2 = {}, {}
+            if with_row_scale:
+                (rs,) = self._to_dev(scores, grad=True)
+                inputs.append(rs)
+                kwargs2["row_scale"] = rs
             if prequantize:
                 # One rank: the "all-gather" is the identity.
                 q13, s13 = fp8_esm.prequantize_weight_shard(
@@ -451,7 +461,7 @@ class Fp8ExpertSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
                 q2, s2 = fp8_esm.prequantize_weight_shard(w, lambda t: t)
                 self.assertEqual(q13.dtype, torch.float8_e4m3fn)
                 kwargs13 = dict(rhs_q=q13, rhs_scale=s13)
-                kwargs2 = dict(rhs_q=q2, rhs_scale=s2)
+                kwargs2.update(rhs_q=q2, rhs_scale=s2)
             gate_up = fp8_esm.fp8_paired_segment_matmul_pallas_2d(
                 x,
                 a,
@@ -465,7 +475,7 @@ class Fp8ExpertSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
             out = fp8_esm.fp8_swiglu_segment_matmul_pallas_2d(
                 gate_up, w, sizes.to(dev), **kwargs2, **_TILINGS
             )
-            grads = torch.autograd.grad(out, (x, a, b, w), dout2.to(dev))
+            grads = torch.autograd.grad(out, inputs, dout2.to(dev))
             return out, grads
 
         with _skip_if_no_fp8_mxu(self):

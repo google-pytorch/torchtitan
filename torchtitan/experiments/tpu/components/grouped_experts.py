@@ -344,19 +344,21 @@ class TpuGroupedExperts(GroupedExperts):
         super()._distribute_states(parallel_dims)
 
     def parallelize(self, parallel_dims) -> None:
-        # The paired W1+W3 GEMM is EP-safe: like the unpaired kernels it skips
-        # rows past sum(num_tokens_per_expert_E), and its forward zeroes each
-        # output tile on first visit, so the stale tail of a static-size EP
-        # receive buffer reaches neither the outputs nor the dWeights.
-        # The FP8 path pads by growing the last expert's group, which assumes
-        # the routed rows fill the buffer. Under EP the receive buffer's tail
-        # past sum(num_tokens_per_expert_E) holds stale rows, and the FP8 GMM
-        # leaves output tiles past that sum uninitialized.
+        # Every expert GEMM path is EP-safe: the kernels skip rows past
+        # sum(num_tokens_per_expert_E), so the stale tail of a static-size EP
+        # receive buffer reaches no routed row's output and no dWeight. The
+        # FP8 backward also zeroes those rows before it computes any scale
+        # (dW's per-column scale is over tokens), so a NaN tail stays out.
+        # Pre-quantized FP8 weight gathers still assume dense (non-EP) expert
+        # placements for their buffers.
         if (
-            self.use_fp8_grouped_mm
+            self.fp8_gather_quantized_weights
             and parallel_dims.get_optional_mesh("ep") is not None
         ):
-            raise ValueError("FP8 grouped matmul requires EP=1 exact-row dispatch")
+            raise NotImplementedError(
+                "fp8_gather_quantized_weights does not support expert"
+                " parallelism yet"
+            )
         super().parallelize(parallel_dims)
 
     @staticmethod
@@ -537,8 +539,8 @@ class TpuGroupedExperts(GroupedExperts):
 
         ``_distribute_states`` needs a placement for every buffer. The
         placeholders stay empty and replicated; the scan body swaps each
-        layer's gathered FP8 weight in. FP8 experts reject EP, so the dense
-        family applies.
+        layer's gathered FP8 weight in. `parallelize` rejects these buffers
+        under EP, so the dense family applies.
         """
         state_shardings = dict(config.state_shardings)
         for key in self.scan_prequantize_groups():
@@ -666,7 +668,8 @@ class TpuGroupedExperts(GroupedExperts):
         if self.use_fp8_grouped_mm:
             # The FP8 path runs none of the BF16 kernels; it needs the rows
             # divisible by the M tile of each of its own forward, dInput and
-            # dWeight GEMMs (the W1/W3 dWeight tile is 1024 by default).
+            # dWeight GEMMs (the W1/W3 dWeight tile is 1024 by default). Its
+            # kernels skip the pad rows like the BF16 ones.
             row_tiles = tuple(
                 max(1, tiling[0])
                 for tiling in (*self.fp8_w13_tilings, *self.fp8_w2_tilings)
@@ -693,29 +696,18 @@ class TpuGroupedExperts(GroupedExperts):
                     "FP8 grouped matmul does not support the transposed W2 RHS"
                     " used for uneven SimpleFSDP expert sharding"
                 )
-            if row_scale_R is not None:
-                # The fused SwiGLU + W2 op quantizes the hidden inside the
-                # kernel, so there is no BF16 hidden to scale before W2.
-                raise NotImplementedError(
-                    "FP8 grouped matmul does not support row_scale_R; keep the"
-                    " routing-score multiply after the experts"
-                    " (scale_before_down_proj=False)"
-                )
-            # The FP8 kernels still need the pad rows inside the last expert's
-            # group: unlike the BF16 kernels below, they don't zero-initialize
-            # output tiles past sum(num_tokens_per_expert_E). `parallelize`
-            # rejects EP for FP8, so the routed rows fill x_RD and the pad rows
-            # are zeros that add nothing.
-            fp8_tokens_per_expert_E = num_tokens_per_expert_E
-            if pad_rows:
-                fp8_tokens_per_expert_E = torch.cat(
-                    [
-                        num_tokens_per_expert_E[:-1],
-                        num_tokens_per_expert_E[-1:] + pad_rows,
-                    ]
-                )
+            if row_scale_R is not None and pad_rows:
+                row_scale_R = F.pad(row_scale_R, (0, pad_rows))
+            # Rows past sum(num_tokens_per_expert_E) -- the pad rows and, under
+            # EP, the receive buffer's stale tail -- are undefined in the
+            # output and sliced off or ignored by combine.
             return self._fp8_experts_forward(
-                x_bf16, w1_EKN, w2_EKN, w3_EKN, fp8_tokens_per_expert_E
+                x_bf16,
+                w1_EKN,
+                w2_EKN,
+                w3_EKN,
+                num_tokens_per_expert_E,
+                row_scale_R=row_scale_R,
             )[:num_rows].type_as(x_RD)
         if self.use_pallas_paired_grouped_mm:
             # Every expert kernel gets BF16 weights and returns BF16 dWeights.
@@ -775,8 +767,13 @@ class TpuGroupedExperts(GroupedExperts):
         w2_EKN: torch.Tensor,
         w3_EKN: torch.Tensor,
         num_tokens_per_expert_E: torch.Tensor,
+        row_scale_R: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """SwiGLU experts with every GEMM on FP8 operands (BF16 in and out)."""
+        """SwiGLU experts with every GEMM on FP8 operands (BF16 in and out).
+
+        ``row_scale_R`` multiplies each hidden row (in FP32, before its FP8
+        quantization) ahead of W2, as the BF16 path does.
+        """
         # Imported lazily: the FP8 kernels pull in tokamax and register custom
         # ops, which costs host memory in every process that imports this
         # module even when FP8 is off.
@@ -811,6 +808,7 @@ class TpuGroupedExperts(GroupedExperts):
             drhs_tiling=drhs_tiling,
             rhs_q=w2_q,
             rhs_scale=w2_scale,
+            row_scale=row_scale_R,
         )
 
 class TpuGroupedExpertsConverter(ModelConfigConverter):

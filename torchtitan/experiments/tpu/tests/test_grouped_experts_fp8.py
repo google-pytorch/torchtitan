@@ -24,23 +24,37 @@ def _fp8_experts_config(**overrides) -> TpuGroupedExperts.Config:
 
 class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
 
-  def test_fp8_path_rejects_row_scale(self):
-    # The fused SwiGLU + W2 op cannot apply routing scores before W2; it must
-    # fail instead of silently dropping them.
+  def test_fp8_path_passes_row_scale_to_the_swiglu_op(self):
+    # scale_before_down_proj: the routing weights reach the fused SwiGLU + W2
+    # op, padded with zeros like the rows.
     experts = TpuGroupedExperts(_fp8_experts_config())
-    x = torch.randn(512, 256, dtype=torch.bfloat16)
-    sizes = torch.full((4,), 128, dtype=torch.int32)
-    with self.assertRaisesRegex(NotImplementedError, "row_scale_R"):
-      experts(x, sizes, row_scale_R=torch.ones(512))
+    seen = {}
+
+    def fake_fp8_forward(x, w1, w2, w3, sizes, row_scale_R=None):
+      del w1, w2, w3, sizes
+      seen["row_scale"] = row_scale_R
+      return torch.zeros(x.shape[0], 256, dtype=torch.bfloat16)
+
+    x = torch.randn(300, 256, dtype=torch.bfloat16)
+    sizes = torch.tensor([100, 0, 150, 50], dtype=torch.int32)
+    scale = torch.rand(300)
+    with mock.patch.object(
+        experts, "_fp8_experts_forward", side_effect=fake_fp8_forward
+    ):
+      out = experts(x, sizes, row_scale_R=scale)
+    self.assertEqual(out.shape, (300, 256))
+    self.assertEqual(seen["row_scale"].shape, (1024,))
+    torch.testing.assert_close(seen["row_scale"][:300], scale, rtol=0, atol=0)
+    self.assertEqual(seen["row_scale"][300:].abs().max().item(), 0.0)
 
   def test_fp8_requires_silu(self):
     # The fused SwiGLU + W2 op always computes silu(gate) * up.
     with self.assertRaisesRegex(ValueError, "silu"):
       TpuGroupedExperts(_fp8_experts_config(activation="gelu_tanh"))
 
-  def test_fp8_path_rejects_ep(self):
-    # The FP8 path grows the last expert's group over the pad rows, which
-    # would pull an EP receive buffer's stale tail rows into that expert.
+  def test_fp8_path_accepts_ep(self):
+    # The FP8 kernels skip rows past the routed count, and its backward
+    # computes no scale over them, so EP's stale receive-buffer tail is safe.
     experts = TpuGroupedExperts(_fp8_experts_config())
 
     class ParallelDimsWithEp:
@@ -49,13 +63,35 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
       def get_optional_mesh(name):
         return object() if name == "ep" else None
 
-    with self.assertRaisesRegex(ValueError, "FP8 grouped matmul requires EP=1"):
+    with mock.patch.object(GroupedExperts, "parallelize") as parent:
+      experts.parallelize(ParallelDimsWithEp())
+    parent.assert_called_once()
+
+  def test_prequantized_gathers_reject_ep(self):
+    # Their placeholder buffers get dense placements; EP needs its own.
+    experts = TpuGroupedExperts(
+        _fp8_experts_config(
+            use_kernel_native_weight_layout=True,
+            fp8_gather_quantized_weights=True,
+        )
+    )
+
+    class ParallelDimsWithEp:
+
+      @staticmethod
+      def get_optional_mesh(name):
+        return object() if name == "ep" else None
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "fp8_gather_quantized_weights"
+    ):
       experts.parallelize(ParallelDimsWithEp())
 
   def test_fp8_rows_are_padded_to_the_fp8_m_tiles(self):
     # The BF16 tiles of qwen3_moe_235b_scan align rows to 512, but the FP8
     # W1/W3 dWeight GEMM's default M tile is 1024: 512 rows must reach the
-    # FP8 kernels as 1024, with the 512 zero rows in the last expert.
+    # FP8 kernels as 1024. The 512 zero rows stay outside every group (the
+    # kernels skip rows past the routed count), so the counts are unchanged.
     experts = TpuGroupedExperts(
         _fp8_experts_config(
             pallas_grouped_mm_tile_m=256,
@@ -65,8 +101,8 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     self.assertEqual(experts.fp8_w13_tilings[2][0], 1024)
     seen = {}
 
-    def fake_fp8_forward(x, w1, w2, w3, sizes):
-      del w1, w2, w3
+    def fake_fp8_forward(x, w1, w2, w3, sizes, row_scale_R=None):
+      del w1, w2, w3, row_scale_R
       seen["rows"], seen["sizes"] = x.shape[0], sizes.tolist()
       seen["tail"] = x[512:].float().abs().max().item()
       return torch.zeros(x.shape[0], 256, dtype=torch.bfloat16)
@@ -79,7 +115,7 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
       out = experts(x, sizes)
     self.assertEqual(out.shape, (512, 256))
     self.assertEqual(seen["rows"], 1024)
-    self.assertEqual(seen["sizes"], [128, 128, 128, 640])
+    self.assertEqual(seen["sizes"], [128, 128, 128, 128])
     self.assertEqual(seen["tail"], 0.0)
 
   def test_prequantized_placeholders_get_a_placement(self):

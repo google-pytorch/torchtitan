@@ -1013,6 +1013,39 @@ def test_scale_before_down_proj_refuses_expert_parallelism_at_parallelize():
   parent_parallelize.assert_not_called()
 
 
+def _fp8_chunked_overflow_routed_experts():
+  routed = TpuRoutedExperts.Config(
+      inner_experts=GroupedExperts.Config(dim=4, hidden_dim=6, num_experts=4),
+      token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+          num_experts=4,
+          top_k=2,
+          ep_transport="ring_of_experts",
+          ep_overflow_mode="chunked",
+      ),
+  ).build()
+  routed.inner_experts.use_fp8_grouped_mm = True
+  return routed
+
+
+def test_fp8_experts_refuse_chunked_overflow_under_ep_at_parallelize():
+  routed = _fp8_chunked_overflow_routed_experts()
+  with mock.patch(
+      "torchtitan.models.common.moe.RoutedExperts.parallelize"
+  ) as parent_parallelize:
+    with pytest.raises(NotImplementedError, match="ep_overflow_mode='chunked'"):
+      routed.parallelize(_parallel_dims_with_ep(has_ep=True))
+  parent_parallelize.assert_not_called()
+
+
+def test_fp8_experts_allow_chunked_overflow_without_ep_at_parallelize():
+  routed = _fp8_chunked_overflow_routed_experts()
+  with mock.patch(
+      "torchtitan.models.common.moe.RoutedExperts.parallelize"
+  ) as parent_parallelize:
+    routed.parallelize(_parallel_dims_with_ep(has_ep=False))
+  parent_parallelize.assert_called_once()
+
+
 def test_scale_before_down_proj_allows_ep1_parallelize():
   routed = _row_scaled_routed_experts()
   with mock.patch(

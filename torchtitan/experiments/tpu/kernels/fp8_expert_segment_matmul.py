@@ -96,6 +96,25 @@ def fp8_gmm_fwd_quantized(
     )
 
 
+def _routed_rows(num_rows: int, group_sizes: jax.Array) -> jax.Array:
+    """``[M, 1]`` mask of the rows inside ``group_sizes`` (``row < sum``)."""
+    count = jnp.sum(group_sizes.astype(jnp.int32))
+    return (jnp.arange(num_rows, dtype=jnp.int32) < count)[:, None]
+
+
+def _quantize_dweight_dout(
+    dout_f32: jax.Array, lhs_scale: jax.Array, routed: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """dW's ``dY * x_scale`` in e5m2 with one scale per column over the routed rows.
+
+    ``dout_f32`` is already zero past the routed count, but a stale row's
+    ``lhs_scale`` can be inf/NaN and ``0 * inf`` is NaN, so the product is
+    masked again before the per-column absmax. Only this mask keeps those rows
+    out on every backend: CPU's max skips NaN, TPU's propagates it.
+    """
+    return _quantize(jnp.where(routed, dout_f32 * lhs_scale, 0.0), BWD_DTYPE, 0)
+
+
 def fp8_gmm_bwd_quantized(
     dout: jax.Array,
     lhs_q: jax.Array,
@@ -108,9 +127,18 @@ def fp8_gmm_bwd_quantized(
     rhs_dtype: jnp.dtype,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    """Returns ``(dlhs[M, K], drhs[G, K, N])`` from the forward's FP8 operands."""
+    """Returns ``(dlhs[M, K], drhs[G, K, N])`` from the forward's FP8 operands.
+
+    ``group_sizes`` may sum to less than M, as under expert parallelism, where
+    the rows past the routed count hold stale data (or uninitialized output of
+    the previous GEMM). Those rows reach no output row inside the groups and no
+    weight gradient: dY is zeroed there before any scale is computed, so in
+    particular dW's per-column scale over tokens covers only the routed rows.
+    dlhs rows past the routed count are left undefined, as in the forward.
+    """
     num_groups, k_dim, n_dim = rhs_q.shape
-    dout_f32 = dout.astype(jnp.float32)
+    routed = _routed_rows(dout.shape[0], group_sizes)
+    dout_f32 = jnp.where(routed, dout.astype(jnp.float32), 0.0)
 
     # dX = dY @ W.T contracts over N, along which W is scaled: fold W's column
     # scale into dY so the forward's raw e4m3 W can be used as is.
@@ -130,7 +158,9 @@ def fp8_gmm_bwd_quantized(
 
     # dW = X.T @ dY contracts over tokens, along which X is scaled: fold X's row
     # scale into dY, then give dY one scale per column.
-    drhs_dout, drhs_dout_scale = _quantize(dout_f32 * lhs_scale, BWD_DTYPE, 0)
+    drhs_dout, drhs_dout_scale = _quantize_dweight_dout(
+        dout_f32, lhs_scale, routed
+    )
     grad_rhs = call_named(
         tokamax_gmm.tgmm,
         "fp8_moe_tgmm_drhs",
@@ -817,6 +847,317 @@ _fp8_swiglu_pre_fwd.register_autograd(
 )
 
 
+# ---------------------------------------------------------------------------
+# SwiGLU into W2 with a per-row scale ``s`` (the routing weight that
+# ``scale_before_down_proj`` applies before W2): the hidden is
+# ``silu(gate) * up * s``, scaled in FP32 before its per-row quantization, so
+# W2 sees the same operand the BF16 path scales. The backward also returns
+# ``ds = sum_F(silu(gate) * up * dh)`` (FP32), the routing weight's gradient,
+# zero for rows past the routed count.
+# ---------------------------------------------------------------------------
+
+
+def _swiglu_rs_quant_kernel(gate_up_ref, s_ref, q_ref, scale_ref):
+    hidden = _swiglu_f32(gate_up_ref[...]) * s_ref[...]
+    amax = jnp.max(jnp.abs(hidden), axis=1, keepdims=True)
+    scale = fp8_scale.scale_from_amax(amax, FWD_DTYPE)
+    q_ref[...] = (hidden / scale).astype(FWD_DTYPE)
+    scale_ref[...] = scale
+
+
+def swiglu_rs_quantize(
+    gate_up: jax.Array, row_scale: jax.Array, fused: bool, interpret: bool = False
+) -> tuple[jax.Array, jax.Array]:
+    """``silu(gate) * up * s`` as ``(e4m3 [M, F], FP32 row scale [M, 1])``."""
+    s = row_scale.reshape(-1, 1).astype(jnp.float32)
+    if not fused:
+        return _quantize(_swiglu_f32(gate_up) * s, FWD_DTYPE, axis=1)
+    rows, two_f = gate_up.shape
+    tile_m = min(_SWIGLU_QUANT_TILE_M, rows)
+    return pl.pallas_call(
+        _swiglu_rs_quant_kernel,
+        grid=(pl.cdiv(rows, tile_m),),
+        in_specs=[
+            pl.BlockSpec((tile_m, two_f), lambda i: (i, 0)),
+            pl.BlockSpec((tile_m, 1), lambda i: (i, 0)),
+        ],
+        out_specs=[
+            pl.BlockSpec((tile_m, two_f // 2), lambda i: (i, 0)),
+            pl.BlockSpec((tile_m, 1), lambda i: (i, 0)),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((rows, two_f // 2), FWD_DTYPE),
+            jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+        ],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="fp8_swiglu_rs_quantize",
+    )(gate_up, s)
+
+
+def _swiglu_rs_grad(gate_up, d_hidden, s):
+    """``(d_gate, d_up, ds)`` of ``silu(gate) * up * s`` (FP32 math)."""
+    num_hidden = gate_up.shape[-1] // 2
+    gate = gate_up[:, :num_hidden].astype(jnp.float32)
+    up = gate_up[:, num_hidden:].astype(jnp.float32)
+    d_hidden = d_hidden.astype(jnp.float32)
+    ds = jnp.sum(jax.nn.silu(gate) * up * d_hidden, axis=1, keepdims=True)
+    d_gate, d_up = _swiglu_grad(gate_up, d_hidden * s)
+    return d_gate, d_up, ds
+
+
+def _swiglu_rs_grad_kernel(gate_up_ref, d_hidden_ref, s_ref, d_gate_up_ref, ds_ref):
+    num_hidden = d_hidden_ref.shape[1]
+    d_gate, d_up, ds = _swiglu_rs_grad(
+        gate_up_ref[...], d_hidden_ref[...], s_ref[...]
+    )
+    d_gate_up_ref[:, :num_hidden] = d_gate
+    d_gate_up_ref[:, num_hidden:] = d_up
+    ds_ref[...] = ds
+
+
+def swiglu_rs_grad(
+    gate_up: jax.Array,
+    d_hidden: jax.Array,
+    row_scale: jax.Array,
+    fused: bool,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """``(d[gate | up], ds [M, 1] FP32)``, in one Pallas pass when ``fused``."""
+    s = row_scale.reshape(-1, 1).astype(jnp.float32)
+    if not fused:
+        d_gate, d_up, ds = _swiglu_rs_grad(gate_up, d_hidden, s)
+        return jnp.concatenate([d_gate, d_up], axis=-1), ds
+    rows, two_f = gate_up.shape
+    tile_m = min(_SWIGLU_QUANT_TILE_M, rows)
+    return pl.pallas_call(
+        _swiglu_rs_grad_kernel,
+        grid=(pl.cdiv(rows, tile_m),),
+        in_specs=[
+            pl.BlockSpec((tile_m, two_f), lambda i: (i, 0)),
+            pl.BlockSpec((tile_m, two_f // 2), lambda i: (i, 0)),
+            pl.BlockSpec((tile_m, 1), lambda i: (i, 0)),
+        ],
+        out_specs=[
+            pl.BlockSpec((tile_m, two_f), lambda i: (i, 0)),
+            pl.BlockSpec((tile_m, 1), lambda i: (i, 0)),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((rows, two_f), gate_up.dtype),
+            jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+        ],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="fp8_swiglu_rs_grad",
+    )(gate_up, d_hidden, s)
+
+
+def swiglu_rs_w2_fwd(
+    gate_up, row_scale, rhs_q, rhs_scale, group_sizes, tiling, fused, interpret=False
+):
+    """Returns ``(out[M, N], h_q (int8 bits), h_scale)`` on an e4m3 ``rhs_q``."""
+    h_q, h_scale = swiglu_rs_quantize(gate_up, row_scale, fused, interpret=interpret)
+    out = fp8_gmm_fwd_quantized(
+        h_q,
+        h_scale,
+        rhs_q,
+        rhs_scale,
+        group_sizes,
+        tiling,
+        gate_up.dtype,
+        interpret=interpret,
+    )
+    return out, _to_i8(h_q), h_scale
+
+
+def swiglu_rs_w2_bwd(
+    dout,
+    gate_up,
+    row_scale,
+    h_q,
+    h_scale,
+    rhs_q,
+    rhs_scale,
+    group_sizes,
+    dlhs_tiling,
+    drhs_tiling,
+    fused,
+    interpret=False,
+):
+    """Returns ``(d_gate_up[M, 2F], d_row_scale (row_scale's shape), d_rhs)``."""
+    d_hidden, grad_rhs = fp8_gmm_bwd_quantized(
+        dout,
+        _from_i8(h_q),
+        h_scale,
+        _from_i8(rhs_q),
+        rhs_scale,
+        group_sizes,
+        dlhs_tiling,
+        drhs_tiling,
+        dout.dtype,
+        interpret=interpret,
+    )
+    d_gate_up, ds = swiglu_rs_grad(
+        gate_up, d_hidden, row_scale, fused, interpret=interpret
+    )
+    # d_hidden is undefined past the routed count; the routing weights' rows
+    # there get no gradient.
+    ds = jnp.where(_routed_rows(ds.shape[0], group_sizes), ds, 0.0)
+    return d_gate_up, ds.reshape(row_scale.shape).astype(row_scale.dtype), grad_rhs
+
+
+@pallas.jax_op("tt_experts::fp8_swiglu_rs_grouped_mm")
+def _fp8_swiglu_rs_fwd(
+    gate_up: jax.Array,
+    row_scale: jax.Array,
+    rhs: jax.Array,
+    group_sizes: jax.Array,
+    fused_quant: int,
+    fwd_tm: int,
+    fwd_tk: int,
+    fwd_tn: int,
+    dlhs_tm: int,
+    dlhs_tk: int,
+    dlhs_tn: int,
+    drhs_tm: int,
+    drhs_tk: int,
+    drhs_tn: int,
+) -> _Residuals:
+    del dlhs_tm, dlhs_tk, dlhs_tn, drhs_tm, drhs_tk, drhs_tn
+    rhs_q, rhs_scale = _quantize(rhs, FWD_DTYPE, axis=(0, 1))
+    rhs_scale = rhs_scale.reshape(1, -1)
+    out, h_q, h_scale = swiglu_rs_w2_fwd(
+        gate_up,
+        row_scale,
+        rhs_q,
+        rhs_scale,
+        group_sizes,
+        (fwd_tm, fwd_tk, fwd_tn),
+        bool(fused_quant),
+    )
+    return out, h_q, h_scale, _to_i8(rhs_q), rhs_scale
+
+
+@pallas.jax_op("tt_experts::fp8_swiglu_rs_grouped_mm_pre")
+def _fp8_swiglu_rs_pre_fwd(
+    gate_up: jax.Array,
+    row_scale: jax.Array,
+    rhs: jax.Array,
+    rhs_q: jax.Array,
+    rhs_scale: jax.Array,
+    group_sizes: jax.Array,
+    fused_quant: int,
+    fwd_tm: int,
+    fwd_tk: int,
+    fwd_tn: int,
+    dlhs_tm: int,
+    dlhs_tk: int,
+    dlhs_tn: int,
+    drhs_tm: int,
+    drhs_tk: int,
+    drhs_tn: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`_fp8_swiglu_rs_fwd` on the pre-quantized W2; ignores ``rhs``'s value."""
+    del rhs, dlhs_tm, dlhs_tk, dlhs_tn, drhs_tm, drhs_tk, drhs_tn
+    return swiglu_rs_w2_fwd(
+        gate_up,
+        row_scale,
+        _from_i8(rhs_q),
+        rhs_scale,
+        group_sizes,
+        (fwd_tm, fwd_tk, fwd_tn),
+        bool(fused_quant),
+    )
+
+
+@pallas.jax_op("tt_experts::fp8_swiglu_rs_grouped_mm_bwd")
+def _fp8_swiglu_rs_bwd(
+    dout: jax.Array,
+    gate_up: jax.Array,
+    row_scale: jax.Array,
+    h_q: jax.Array,
+    h_scale: jax.Array,
+    rhs_q: jax.Array,
+    rhs_scale: jax.Array,
+    group_sizes: jax.Array,
+    fused_quant: int,
+    dlhs_tm: int,
+    dlhs_tk: int,
+    dlhs_tn: int,
+    drhs_tm: int,
+    drhs_tk: int,
+    drhs_tn: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    return swiglu_rs_w2_bwd(
+        dout,
+        gate_up,
+        row_scale,
+        h_q,
+        h_scale,
+        rhs_q,
+        rhs_scale,
+        group_sizes,
+        (dlhs_tm, dlhs_tk, dlhs_tn),
+        (drhs_tm, drhs_tk, drhs_tn),
+        bool(fused_quant),
+    )
+
+
+def _swiglu_rs_setup_context(ctx, inputs, output):
+    gate_up, row_scale, _, group_sizes, fused_quant, *tilings = inputs
+    _, h_q, h_scale, rhs_q, rhs_scale = output
+    ctx.mark_non_differentiable(h_q, h_scale, rhs_q, rhs_scale)
+    ctx.save_for_backward(
+        gate_up, row_scale, h_q, h_scale, rhs_q, rhs_scale, group_sizes
+    )
+    ctx.num_static = 1 + len(tilings)
+    ctx.bwd_static = (fused_quant, *tilings[3:])
+
+
+def _swiglu_rs_backward(ctx, grad_out, *unused_residual_grads):
+    del unused_residual_grads
+    d_gate_up, d_row_scale, grad_rhs = _fp8_swiglu_rs_bwd(
+        grad_out, *ctx.saved_tensors, *ctx.bwd_static
+    )
+    # gate_up, row_scale, rhs, group_sizes, fused_quant + tiling ints.
+    return (d_gate_up, d_row_scale, grad_rhs, None) + (None,) * ctx.num_static
+
+
+_fp8_swiglu_rs_fwd.register_autograd(
+    _swiglu_rs_backward, setup_context=_swiglu_rs_setup_context
+)
+
+
+def _swiglu_rs_pre_setup_context(ctx, inputs, output):
+    gate_up, row_scale, _, rhs_q, rhs_scale, group_sizes, fused_quant, *tilings = (
+        inputs
+    )
+    _, h_q, h_scale = output
+    ctx.mark_non_differentiable(h_q, h_scale)
+    ctx.save_for_backward(
+        gate_up, row_scale, h_q, h_scale, rhs_q, rhs_scale, group_sizes
+    )
+    ctx.num_static = 1 + len(tilings)
+    ctx.bwd_static = (fused_quant, *tilings[3:])
+
+
+def _swiglu_rs_pre_backward(ctx, grad_out, *unused_residual_grads):
+    del unused_residual_grads
+    d_gate_up, d_row_scale, grad_rhs = _fp8_swiglu_rs_bwd(
+        grad_out, *ctx.saved_tensors, *ctx.bwd_static
+    )
+    # gate_up, row_scale, rhs, rhs_q, rhs_scale, group_sizes, fused_quant +
+    # tiling ints.
+    return (d_gate_up, d_row_scale, grad_rhs, None, None, None) + (
+        None,
+    ) * ctx.num_static
+
+
+_fp8_swiglu_rs_pre_fwd.register_autograd(
+    _swiglu_rs_pre_backward, setup_context=_swiglu_rs_pre_setup_context
+)
+
+
 def _static(fwd: Tiling, dlhs: Tiling, drhs: Tiling) -> tuple[int, ...]:
     static = (*fwd, *dlhs, *drhs)
     assert len(static) == 9, static
@@ -916,14 +1257,40 @@ def fp8_swiglu_segment_matmul_pallas_2d(
     drhs_tiling: Tiling = (512, 0, 0),
     rhs_q: torch.Tensor | None = None,
     rhs_scale: torch.Tensor | None = None,
+    row_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``(silu(gate) * up) @ rhs`` per expert, with ``gate_up = [gate | up]``.
 
     The hidden is quantized per row to e4m3 (by a fused Pallas kernel when
     ``fused_quant``); tilings are as in `fp8_segment_matmul_pallas_2d`.
     ``rhs_q``/``rhs_scale`` from `prequantize_weight_shard` replace quantizing
-    ``rhs``, which then only carries the weight gradient.
+    ``rhs``, which then only carries the weight gradient. ``row_scale`` (FP32,
+    one value per row), if given, multiplies each hidden row before its
+    quantization and the W2 GEMM, and gets a gradient.
     """
+    if row_scale is not None:
+        row_scale = row_scale.float()
+        if rhs_q is not None:
+            out, *_ = _fp8_swiglu_rs_pre_fwd(
+                gate_up,
+                row_scale,
+                rhs,
+                rhs_q,
+                rhs_scale,
+                _int32(group_sizes),
+                int(fused_quant),
+                *_static(fwd_tiling, dlhs_tiling, drhs_tiling),
+            )
+            return out
+        out, *_ = _fp8_swiglu_rs_fwd(
+            gate_up,
+            row_scale,
+            rhs,
+            _int32(group_sizes),
+            int(fused_quant),
+            *_static(fwd_tiling, dlhs_tiling, drhs_tiling),
+        )
+        return out
     if rhs_q is not None:
         out, *_ = _fp8_swiglu_pre_fwd(
             gate_up,
@@ -955,4 +1322,6 @@ __all__ = [
     "fp8_swiglu_segment_matmul_pallas_2d",
     "prequantize_weight_shard",
     "quantize_operands",
+    "swiglu_rs_grad",
+    "swiglu_rs_quantize",
 ]

@@ -41,7 +41,11 @@ import sys
 
 import torch
 from torch._higher_order_ops.scan import ScanAutogradImpl, scan_op
-from torch._higher_order_ops.utils import first_slice_copy, materialize_as_graph
+from torch._higher_order_ops.utils import (
+    first_slice_copy,
+    materialize_as_graph,
+)
+from torch.fx import traceback as fx_traceback
 from torch.fx.traceback import annotate
 from torch_tpu._internal.compile.scan import SCAN_REVERSE_ANNOTATION
 
@@ -256,6 +260,31 @@ class _ScanOpWithOneCallRewritten(type(scan_op)):
 _REVERSE_SCAN_DEVICE_TYPE = "tpu"
 
 
+class _CustomMetaInterpreter(torch.fx.Interpreter):
+    """Runs a graph so each node it traces keeps its source metadata and outer annotations.
+
+    Calling the graph module directly re-traces it with no node annotations,
+    so the scan backward body lost ``ep_chunk_idx`` (and ``seq_nr`` /
+    ``autograd_backward``), which the EP chunk barrier pass reads to bound live
+    chunks (``insert_ep_chunk_barriers``). Using ``_set_current_node`` keeps
+    source metadata under ``preserve_node_meta``, while merging outer
+    ``custom`` annotations keeps ``SCAN_REVERSE_ANNOTATION`` intact.
+    """
+
+    def run_node(self, node):
+        outer_custom = dict(fx_traceback.get_current_meta().get("custom") or {})
+        src_custom = node.meta.get("custom") or {}
+        merged_custom = {**src_custom, **outer_custom}
+        with self._set_current_node(node):
+            args, kwargs = self.fetch_args_kwargs_from_env(node)
+            with (
+                annotate(merged_custom)
+                if merged_custom
+                else contextlib.nullcontext()
+            ):
+                return getattr(self, node.op)(node.target, args, kwargs)
+
+
 def _scan_over_descending_index(combine_gm, init, xs, additional_inputs):
     """`scan(combine_gm, init, xs, reverse=True)` without reversing the inputs.
 
@@ -305,7 +334,9 @@ def _scan_over_descending_index(combine_gm, init, xs, additional_inputs):
         # `index_select` rather than `select` because the index is a traced
         # value, not a Python int; it lowers to a dynamic-slice.
         rows = [torch.index_select(s, 0, row).squeeze(0) for s in stacks]
-        return list(combine_gm(*carry, *rows, *additional))
+        return list(
+            _CustomMetaInterpreter(combine_gm).run(*carry, *rows, *additional)
+        )
 
     # On the nodes, not the graph module: scan re-traces the body into a new
     # module, which keeps node metadata and drops attributes.

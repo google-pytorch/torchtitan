@@ -1318,6 +1318,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       ("proxy_ep8_4x4x4", "deepseek_v3_671b_proxy_scan_ep8_4x4x4_fp8_experts", 1, 7, 256, 128, 8, True),
       ("full_4x4x8", "deepseek_v3_671b_fsdp_scan_4x4x8_fp8_experts", 3, 58, 256, 256, 1, True),
       ("full_4x8x8", "deepseek_v3_671b_fsdp_scan_4x8x8_fp8_experts", 3, 58, 256, 512, 1, True),
+      ("full_ep4_4x8x8", "deepseek_v3_671b_fsdp_scan_ep4_4x8x8_fp8_experts", 3, 58, 256, 512, 4, True),
       ("full_ep8_4x8x8", "deepseek_v3_671b_fsdp_scan_ep8_4x8x8_fp8_experts", 3, 58, 256, 512, 8, True),
   )
   def test_deepseek_v3_671b_fp8_expert_recipes(
@@ -1353,12 +1354,14 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       self.assertTrue(e.use_fp8_grouped_mm)
       self.assertTrue(e.fp8_gather_quantized_weights)
       self.assertEqual(e.fp8_w13_fused_lhs_quant, fused_lhs_quant)
-      # Every non-zero K/N tile must be a 128-aligned exact divisor of D=7168,
-      # F=2048, or 2F=4096.
+      self.assertEqual(e.fp8_use_gmm_v2, fused_lhs_quant)
+      # Every non-zero M/K/N tile must be a 128-aligned exact divisor of
+      # D=7168, F=2048, or 2F=4096; (0, 0, 0) delegates to v2 auto-tiling.
       for (tm, tk, tn), (k_dim, n_dim) in zip(
           e.fp8_w13_tilings, ((7168, 4096), (4096, 7168), (7168, 4096))
       ):
-        self.assertEqual(tm % 128, 0)
+        if tm:
+          self.assertEqual(tm % 128, 0)
         if tk:
           self.assertEqual(tk % 128, 0)
           self.assertEqual(k_dim % tk, 0)
@@ -1368,18 +1371,49 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       for (tm, tk, tn), (k_dim, n_dim) in zip(
           e.fp8_w2_tilings, ((2048, 7168), (7168, 2048), (2048, 7168))
       ):
-        self.assertEqual(tm % 128, 0)
+        if tm:
+          self.assertEqual(tm % 128, 0)
         if tk:
           self.assertEqual(tk % 128, 0)
           self.assertEqual(k_dim % tk, 0)
         if tn:
           self.assertEqual(tn % 128, 0)
           self.assertEqual(n_dim % tn, 0)
+    routed_cfgs = [
+        r for _, r, _, _ in model_config.traverse(TpuRoutedExperts.Config)
+    ]
+    self.assertLen(routed_cfgs, num_moe_layers)
+    for r in routed_cfgs:
+      self.assertTrue(r.scale_before_down_proj)
+    dispatcher_cfgs = [
+        d
+        for _, d, _, _ in model_config.traverse(
+            TpuAllToAllTokenDispatcher.Config
+        )
+    ]
+    self.assertLen(dispatcher_cfgs, num_moe_layers)
+    for d in dispatcher_cfgs:
+      self.assertFalse(d.fuse_route_score_backward)
     if ep_degree > 1:
       self.assertFalse(config.compile.compile_grad_norm)
       self.assertEqual(config.tpu_config.ep_transport, "auto")
       self.assertEqual(config.tpu_config.ep_capacity_factor, 2.0)
-      self.assertEqual(config.tpu_config.ep_token_chunks, 1)
+      self.assertEqual(config.tpu_config.ep_token_chunks, 2)
+      self.assertTrue(config.tpu_config.ep_roe_3d_tokens)
+      self.assertTrue(config.tpu_config.ep_scale_before_down_proj)
+      self.assertEqual(
+          config.libtpu_init_flags["xla_tpu_enable_sparse_core_reduce_scatter_v2"],
+          "true",
+      )
+      self.assertEqual(
+          config.libtpu_init_flags[
+              "xla_tpu_enable_sparse_core_collective_offload_3d_all_gather"
+          ],
+          "true",
+      )
+      self.assertNotIn(
+          "xla_tpu_offload_gather_to_sparsecore", config.libtpu_init_flags
+      )
 
   def test_fsdp_only_recipe_uses_fused_adamw_and_attention_tuning(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()

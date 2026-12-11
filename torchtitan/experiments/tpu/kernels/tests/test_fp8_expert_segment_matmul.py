@@ -168,6 +168,44 @@ class Fp8SwigluKernelTest(base_device_test.BaseAcceleratorDeviceTest):
         )
         self.assertLess(_rel_err(_to_torch(got), want), 1e-2)
 
+    @parameterized.parameters(True, False)
+    def test_swiglu_rs_grad_dynamic_grid_matches_autodiff(self, fused):
+        gate_up = self._gate_up()
+        d_hidden = jax.random.normal(
+            jax.random.key(4), (self._ROWS, self._HIDDEN), jnp.bfloat16
+        )
+        row_scale = jax.random.normal(
+            jax.random.key(5), (self._ROWS,), jnp.float32
+        )
+        valid_count = 432
+        group_sizes = jnp.array([100, 0, 200, 132], jnp.int32)
+        gate_up_dirty = gate_up.at[valid_count:].set(jnp.nan)
+        d_hidden_dirty = d_hidden.at[valid_count:].set(jnp.nan)
+
+        got_dgu, got_drs = fp8_esm.swiglu_rs_grad(
+            gate_up_dirty,
+            d_hidden_dirty,
+            row_scale,
+            fused=fused,
+            group_sizes=group_sizes,
+        )
+        self.assertEqual(got_dgu.dtype, jnp.bfloat16)
+        self.assertEqual(got_dgu.shape, gate_up.shape)
+        self.assertEqual(got_drs.dtype, jnp.float32)
+        self.assertEqual(got_drs.shape, (self._ROWS, 1))
+
+        gu_r = _to_torch(gate_up[:valid_count]).requires_grad_()
+        rs_r = _to_torch(row_scale[:valid_count]).requires_grad_()
+        g_r, u_r = gu_r.chunk(2, dim=-1)
+        out = (F.silu(g_r) * u_r) * rs_r.reshape(-1, 1)
+        want_dgu, want_drs = torch.autograd.grad(
+            out, (gu_r, rs_r), _to_torch(d_hidden[:valid_count])
+        )
+        self.assertLess(_rel_err(_to_torch(got_dgu[:valid_count]), want_dgu), 1e-2)
+        self.assertLess(
+            _rel_err(_to_torch(got_drs[:valid_count, 0]), want_drs), 1e-4
+        )
+
 
 class Fp8ExpertSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
 
@@ -646,6 +684,210 @@ class Fp8ExpertSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
             want_q.cpu().float(),
             rtol=0,
             atol=0,
+        )
+
+    @parameterized.product(fused_quant=(True, False), prequantize=(False, True))
+    def test_swiglu_with_row_scale_matches_reference(
+        self, fused_quant, prequantize
+    ):
+        # Fused scale_before_down_proj folds row_scale into h_scale_eff on the
+        # forward pass and computes d_row_scale in the SwiGLU grad kernel while
+        # zero-masking stale NaN tail rows past sum(group_sizes).
+        torch.manual_seed(21)
+        valid_sizes = (0, 73, 41, 98, 0, 44)  # sum = 256, M = 512
+        valid_count = sum(valid_sizes)
+        m, f, n = 512, 256, 256
+        gate_up = torch.randn(m, 2 * f, dtype=torch.bfloat16)
+        w2 = torch.randn(len(valid_sizes), f, n, dtype=torch.bfloat16) * 0.05
+        dout = torch.randn(m, n, dtype=torch.bfloat16)
+        # Mix positive, negative, and zero routing weights.
+        row_scale = torch.randn(m, dtype=torch.float32) * 0.5
+        row_scale[10:20] = 0.0
+        row_scale[valid_count:] = 0.0
+        sizes = torch.tensor(valid_sizes, dtype=torch.int32)
+        dev = self.accelerator_device
+
+        gate_up_dirty = gate_up.clone()
+        gate_up_dirty[valid_count:] = float("nan")
+        dout_dirty = dout.clone()
+        dout_dirty[valid_count:] = float("nan")
+
+        gu_d, w2_d, rs_d = self._to_dev(
+            gate_up_dirty, w2, row_scale, grad=True
+        )
+        kwargs = {}
+        if prequantize:
+            w2_q, w2_s = fp8_esm.prequantize_weight_shard(w2_d, lambda t: t)
+            kwargs = dict(rhs_q=w2_q, rhs_scale=w2_s)
+        out = fp8_esm.fp8_swiglu_segment_matmul_pallas_2d(
+            gu_d,
+            w2_d,
+            sizes.to(dev),
+            fused_quant=fused_quant,
+            row_scale=rs_d,
+            **kwargs,
+            **_TILINGS,
+        )
+        d_gu, d_w2, d_rs = torch.autograd.grad(
+            out, (gu_d, w2_d, rs_d), dout_dirty.to(dev)
+        )
+
+        self.assertTrue(torch.isfinite(out[:valid_count].float()).all())
+        self.assertTrue(torch.isfinite(d_gu[:valid_count].float()).all())
+        self.assertTrue(torch.isfinite(d_w2.float()).all())
+        self.assertTrue(torch.isfinite(d_rs.float()).all())
+        torch.testing.assert_close(
+            d_rs[valid_count:].cpu(),
+            torch.zeros(m - valid_count, dtype=torch.float32),
+            rtol=0,
+            atol=0,
+        )
+
+        # FP32 reference over the valid prefix.
+        gu_r = gate_up[:valid_count].float().requires_grad_()
+        w_r = w2.float().requires_grad_()
+        rs_r = row_scale[:valid_count].float().requires_grad_()
+        g_r, u_r = gu_r.chunk(2, dim=-1)
+        scaled_hidden = (F.silu(g_r) * u_r) * rs_r.reshape(-1, 1)
+        want_out = _grouped_reference(scaled_hidden, w_r, valid_sizes)
+        want_dgu, want_dw2, want_drs = torch.autograd.grad(
+            want_out, (gu_r, w_r, rs_r), dout[:valid_count].float()
+        )
+        self.assertLess(_rel_err(out[:valid_count], want_out), 0.08)
+        self.assertLess(_rel_err(d_gu[:valid_count], want_dgu), 0.1)
+        self.assertLess(_rel_err(d_w2, want_dw2), 0.1)
+        self.assertLess(_rel_err(d_rs[:valid_count], want_drs), 0.1)
+
+    @parameterized.parameters(False, True)
+    def test_fp8_gmm_v2_matches_v1_and_reference(self, with_row_scale):
+        # Full gmm_v2 / tgmm_v2 FP8 path with auto-tiling (0, 0, 0), prequantized
+        # weights, optional row_scale, and stale NaN tail rows.
+        torch.manual_seed(31)
+        valid_sizes = (0, 73, 41, 98, 0, 44)  # sum = 256, M = 512
+        valid_count = sum(valid_sizes)
+        m, k, f, d = 512, 256, 256, 256
+        sizes = torch.tensor(valid_sizes, dtype=torch.int32)
+        dev = self.accelerator_device
+
+        lhs = torch.randn(m, k, dtype=torch.bfloat16)
+        lhs[valid_count:] = float("nan")
+        w1 = torch.randn(len(valid_sizes), k, f, dtype=torch.bfloat16) * 0.05
+        w3 = torch.randn(len(valid_sizes), k, f, dtype=torch.bfloat16) * 0.05
+        w2 = torch.randn(len(valid_sizes), f, d, dtype=torch.bfloat16) * 0.05
+        dout = torch.randn(m, d, dtype=torch.bfloat16)
+        dout[valid_count:] = float("nan")
+        row_scale = (
+            torch.randn(m, dtype=torch.float32) * 0.5
+            if with_row_scale
+            else None
+        )
+        if row_scale is not None:
+            row_scale[valid_count:] = 0.0
+
+        def run(use_gmm_v2):
+            tensors = [lhs, w1, w3, w2]
+            if row_scale is not None:
+                tensors.append(row_scale)
+            dev_tensors = self._to_dev(*tensors, grad=True)
+            x, a, b, c = dev_tensors[:4]
+            rs = dev_tensors[4] if row_scale is not None else None
+            s = sizes.to(dev)
+            q13, s13 = fp8_esm.prequantize_weight_shard(
+                torch.cat([a, b], dim=-1), lambda t: t
+            )
+            q2, s2 = fp8_esm.prequantize_weight_shard(c, lambda t: t)
+            tilings = (
+                dict(
+                    fwd_tiling=(0, 0, 0),
+                    dlhs_tiling=(0, 0, 0),
+                    drhs_tiling=(0, 0, 0),
+                )
+                if use_gmm_v2
+                else _TILINGS
+            )
+            gu = fp8_esm.fp8_paired_segment_matmul_pallas_2d(
+                x,
+                a,
+                b,
+                s,
+                split=False,
+                rhs_q=q13,
+                rhs_scale=s13,
+                use_gmm_v2=use_gmm_v2,
+                **tilings,
+            )
+            out = fp8_esm.fp8_swiglu_segment_matmul_pallas_2d(
+                gu,
+                c,
+                s,
+                rhs_q=q2,
+                rhs_scale=s2,
+                row_scale=rs,
+                use_gmm_v2=use_gmm_v2,
+                **tilings,
+            )
+            grad_targets = (x, a, b, c, rs) if rs is not None else (x, a, b, c)
+            grads = torch.autograd.grad(out, grad_targets, dout.to(dev))
+            return out, grads
+
+        out_v2, grads_v2 = run(use_gmm_v2=True)
+        out_v1, grads_v1 = run(use_gmm_v2=False)
+
+        self.assertTrue(torch.isfinite(out_v2[:valid_count].float()).all())
+        self.assertLess(_rel_err(out_v2[:valid_count], out_v1[:valid_count]), 2e-2)
+        # dx
+        self.assertTrue(torch.isfinite(grads_v2[0][:valid_count].float()).all())
+        self.assertLess(
+            _rel_err(grads_v2[0][:valid_count], grads_v1[0][:valid_count]), 2e-2
+        )
+        # dw1, dw3, dw2
+        for g_v2, g_v1 in zip(grads_v2[1:4], grads_v1[1:4]):
+            self.assertTrue(torch.isfinite(g_v2.float()).all())
+            self.assertLess(_rel_err(g_v2, g_v1), 2e-2)
+            for idx, sz in enumerate(valid_sizes):
+                if sz == 0:
+                    torch.testing.assert_close(
+                        g_v2[idx].cpu(),
+                        torch.zeros_like(g_v2[idx].cpu()),
+                        rtol=0,
+                        atol=0,
+                    )
+        if with_row_scale:
+            self.assertTrue(torch.isfinite(grads_v2[4].float()).all())
+            torch.testing.assert_close(
+                grads_v2[4][valid_count:].cpu(),
+                torch.zeros(m - valid_count, dtype=torch.float32),
+                rtol=0,
+                atol=0,
+            )
+            self.assertLess(
+                _rel_err(grads_v2[4][:valid_count], grads_v1[4][:valid_count]),
+                2e-2,
+            )
+
+    def test_fp8_gmm_v2_all_zero_group_sizes_stays_finite(self):
+        torch.manual_seed(32)
+        m, k, n = 256, 256, 256
+        lhs = torch.full((m, k), float("nan"), dtype=torch.bfloat16)
+        rhs = torch.randn(4, k, n, dtype=torch.bfloat16) * 0.05
+        dout = torch.full((m, n), float("nan"), dtype=torch.bfloat16)
+        sizes = torch.zeros(4, dtype=torch.int32)
+        dev = self.accelerator_device
+
+        lhs_d, rhs_d = self._to_dev(lhs, rhs, grad=True)
+        out = fp8_esm.fp8_segment_matmul_pallas_2d(
+            lhs_d,
+            rhs_d,
+            sizes.to(dev),
+            fwd_tiling=(0, 0, 0),
+            dlhs_tiling=(0, 0, 0),
+            drhs_tiling=(0, 0, 0),
+            use_gmm_v2=True,
+        )
+        _, drhs = torch.autograd.grad(out, (lhs_d, rhs_d), dout.to(dev))
+        self.assertTrue(torch.isfinite(drhs.float()).all())
+        torch.testing.assert_close(
+            drhs.cpu(), torch.zeros_like(rhs), rtol=0, atol=0
         )
 
 

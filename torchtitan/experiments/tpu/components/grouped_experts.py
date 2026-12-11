@@ -184,6 +184,10 @@ class TpuGroupedExperts(GroupedExperts):
         # the per-column scale is then per EP shard, as when the gathered
         # weight is quantized locally.
         fp8_gather_quantized_weights: bool = False
+        # Run all FP8 expert GEMMs (fwd, dInput, dWeight) through Tokamax
+        # gmm_v2/tgmm_v2 (dynamic M-bucketing, async zero-init, MegaCore
+        # N/K parallelism). Kept separate from BF16 `use_gmm_v2`.
+        fp8_use_gmm_v2: bool = False
         # Pallas v2 GMM/TGMM via upstream tokamax (packed-group dynamic M
         # tiling, fused act_silu forward). Pair with use_fused_w13=True for a
         # single w13 FSDP all-gather/reduce-scatter per layer.
@@ -275,6 +279,7 @@ class TpuGroupedExperts(GroupedExperts):
         self.fp8_w2_tilings = config.fp8_w2_tilings
         self.fp8_w13_fused_lhs_quant = config.fp8_w13_fused_lhs_quant
         self.fp8_gather_quantized_weights = config.fp8_gather_quantized_weights
+        self.fp8_use_gmm_v2 = config.fp8_use_gmm_v2
         self._native_sharding_applied = False
 
         if self.fp8_gather_quantized_weights:
@@ -669,10 +674,11 @@ class TpuGroupedExperts(GroupedExperts):
         if self.use_fp8_grouped_mm:
             # The FP8 path runs none of the BF16 kernels; it needs the rows
             # divisible by the M tile of each of its own forward, dInput and
-            # dWeight GEMMs (the W1/W3 dWeight tile is 1024 by default). Its
-            # kernels skip the pad rows like the BF16 ones.
+            # dWeight GEMMs (the W1/W3 dWeight tile is 1024 by default), and at
+            # least 32 rows for 8-bit sublane alignment when v2 auto-tiling (0)
+            # is used. Its kernels skip the pad rows like the BF16 ones.
             row_tiles = tuple(
-                max(1, tiling[0])
+                max(32, tiling[0])
                 for tiling in (*self.fp8_w13_tilings, *self.fp8_w2_tilings)
             )
         else:
@@ -797,6 +803,7 @@ class TpuGroupedExperts(GroupedExperts):
             fused_lhs_quant=self.fp8_w13_fused_lhs_quant,
             rhs_q=w13_q,
             rhs_scale=w13_scale,
+            use_gmm_v2=self.fp8_use_gmm_v2,
         )
         fwd_tiling, dlhs_tiling, drhs_tiling = self.fp8_w2_tilings
         w2_q, w2_scale = self._prequantized("fp8_w2")
@@ -810,6 +817,7 @@ class TpuGroupedExperts(GroupedExperts):
             rhs_q=w2_q,
             rhs_scale=w2_scale,
             row_scale=row_scale_R,
+            use_gmm_v2=self.fp8_use_gmm_v2,
         )
 
 class TpuGroupedExpertsConverter(ModelConfigConverter):

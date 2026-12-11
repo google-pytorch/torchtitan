@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any, cast, Self
 
@@ -43,6 +44,8 @@ from torchtitan.protocols import BaseModel
 from torchtitan.protocols.module import ModuleList
 
 from .state_dict_adapter import FluxStateDictAdapter
+
+logger = logging.getLogger(__name__)
 
 
 class FluxModel(BaseModel):
@@ -205,27 +208,91 @@ class FluxModel(BaseModel):
                 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
                     checkpoint_wrapper,
                 )
+                from torch.utils.checkpoint import (
+                    CheckpointPolicy,
+                    create_selective_checkpoint_contexts,
+                )
+
+                # Fork divergence from upstream pytorch/torchtitan: full AC that
+                # still saves the Pallas splash-attention forward (all variants
+                # registered under the `pallas` namespace). Since torch 2.12,
+                # vanilla AC recomputes it in backward, roughly doubling its
+                # cost.
+                def _full_ac_save_splash_policy(ctx, func, *args, **kwargs):
+                    if getattr(
+                        func, "namespace", None
+                    ) == "pallas" and "splash_attn_fwd" in getattr(
+                        func, "_opname", ""
+                    ):
+                        return CheckpointPolicy.MUST_SAVE
+                    return CheckpointPolicy.PREFER_RECOMPUTE
 
                 for blocks in (self.double_blocks, self.single_blocks):
                     for layer_id, block in blocks.named_children():
                         blocks.register_module(
                             layer_id,
-                            checkpoint_wrapper(block, preserve_rng_state=True),
+                            checkpoint_wrapper(
+                                block,
+                                preserve_rng_state=ac_config.preserve_rng_state,
+                                context_fn=lambda: create_selective_checkpoint_contexts(
+                                    _full_ac_save_splash_policy
+                                ),
+                            ),
                         )
+                logger.info("Applied full activation checkpointing to the model")
 
             self._parallelize(parallel_dims)
             annotate_replicated_parameters(self, parallel_dims)
 
             if compile_config is not None and "model" in compile_config.components:
+                # Fork divergence from upstream pytorch/torchtitan: torch_tpu
+                # `spmd_safe` for the compiled blocks.
+                from torchtitan.experiments.tpu.distributed.spmd_utils import (
+                    apply_spmd_safe,
+                )
+
                 for block in (*self.double_blocks, *self.single_blocks):
+                    apply_spmd_safe(block)
                     block.compile(backend=compile_config.backend, fullgraph=True)
+                logger.info(
+                    "Compiling each DoubleStreamBlock and SingleStreamBlock "
+                    "with torch.compile"
+                )
 
             if not skip_dp:
+                # Fork divergence from upstream pytorch/torchtitan: SimpleFSDP
+                # instead of FSDP2 under `parallelism.use_simple_fsdp`.
+                if getattr(parallelism, "use_simple_fsdp", False):
+                    from torchtitan.distributed.fsdp import resolve_fsdp_mesh
+                    from torchtitan.experiments.graph_trainer.simple_fsdp import (
+                        data_parallel as simple_fsdp_data_parallel,
+                        MixedPrecisionPolicy as SimpleFSDPMixedPrecisionPolicy,
+                    )
+
+                    dp_mesh, _ = resolve_fsdp_mesh(parallel_dims)
+                    dp_mode = (
+                        "hybrid_shard"
+                        if parallel_dims.dp_replicate_enabled
+                        else "fully_shard"
+                    )
+                    mp_policy = SimpleFSDPMixedPrecisionPolicy(
+                        param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
+                        reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
+                    )
+                    model = simple_fsdp_data_parallel(
+                        self,
+                        dp_mesh,
+                        mode=dp_mode,
+                        mp_policy=mp_policy,
+                    )
+                    logger.info(f"Applied SimpleFSDP ({dp_mode}) to the model")
+                    return model  # type: ignore[return-value]
                 self._apply_fsdp(
                     parallel_dims=parallel_dims,
                     training=training,
                     parallelism=parallelism,
                 )
+                logger.info("Applied fully_shard to the model")
         return self
 
     def _apply_fsdp(

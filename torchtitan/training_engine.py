@@ -24,6 +24,7 @@ from torchtitan.components.data.loader import BaseDataLoader
 from torchtitan.components.data.types import TrainingMicrobatch
 from torchtitan.components.loss import BaseLoss, ChunkedLossWrapper
 from torchtitan.components.optimizer import LRSchedulersContainer, OptimizersContainer
+from torchtitan.components.optimizer.optimizer import configure_moe_routing_metrics
 from torchtitan.config import Configurable, TORCH_DTYPE_MAP
 from torchtitan.config.configs import (
     CommConfig,
@@ -219,6 +220,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         self.device = utils.get_local_device()
         # Device has to be set before creating TorchFT manager.
         device_module.set_device(self.device)
+        # TODO(b/574393053): Remove when torch_tpu handles necessary synchronization on the default stream matching CUDA behavior
+        self.transfer_stream = (
+            device_module.Stream(device=self.device) if device_type == "tpu" else None
+        )
         config = self.config
         dist_utils.set_batch_invariance(config.debug.batch_invariant)
         with sl.log_trace_span("torch_distributed_init"):
@@ -263,6 +268,9 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         )
         self._initialize_forward_backward()
 
+    def _build_model(self) -> BaseModel:
+        return self.model_config.build()
+
     def _initialize_model(
         self,
         *,
@@ -286,7 +294,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             torch.device("meta"),
             utils.set_default_dtype(TORCH_DTYPE_MAP[self.config.training.dtype]),
         ):
-            model = self.model_config.build()
+            model = self._build_model()
         self.model_cls = type(model)
         adapter_cls = type(model).state_dict_adapter_cls
         self.state_dict_adapter = (
@@ -333,6 +341,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             self.pp_has_first_stage = True
             self.pp_has_last_stage = True
 
+        self._collect_moe_routing_metrics = configure_moe_routing_metrics(
+            self.model_parts, config.metrics.enable_moe_routing
+        )
+
         with dist_utils.get_spmd_context(parallel_dims=self.parallel_dims):
             for model_part in self.model_parts:
                 model_part.to_empty(device=init_device)
@@ -365,14 +377,22 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
     def _initialize_optimizer(self) -> None:
         """Construct optimizers and learning-rate schedulers."""
         self.optimizers = self.config.optimizer.build(model_parts=self.model_parts)
+        self._register_optimizer_hooks()
+        self.lr_schedulers = self.config.lr_scheduler.build(
+            optimizers=self.optimizers,
+            training_steps=self.config.training.steps,
+        )
+
+    def _register_optimizer_hooks(self) -> None:
+        """Run the model's optimizer hooks, before the LR schedulers are built.
+
+        Fork divergence from upstream pytorch/torchtitan: a method, so the TPU
+        engines can regroup the optimizer param groups at this point.
+        """
         self.model_cls._register_optimizer_hooks(
             self.optimizers,
             self.model_parts,
             self.parallel_dims,
-        )
-        self.lr_schedulers = self.config.lr_scheduler.build(
-            optimizers=self.optimizers,
-            training_steps=self.config.training.steps,
         )
 
     def _initialize_checkpointer(
@@ -507,7 +527,8 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         ):
             is_last = accumulation_index == self.num_accumulation_steps - 1
             for part in self.model_parts:
-                part.set_requires_all_reduce(is_last)  # pyrefly: ignore[not-callable]
+                if hasattr(part, "set_requires_all_reduce"):
+                    part.set_requires_all_reduce(is_last)  # pyrefly: ignore[not-callable]
 
         def forward_backward() -> torch.Tensor:
             if self.parallel_dims.pp_enabled:
@@ -562,7 +583,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
 
             assert len(microbatch_group) == 1
             microbatch = microbatch_group[0]
-            input_dict = microbatch.to_input_dict(self.device, non_blocking=True)
+            input_dict = TrainingEngine._to_device(self, microbatch)
             with sl.log_trace_span("preprocess_inputs"):
                 inputs, labels, extra_kwargs = self.model_parts[0].preprocess_inputs(
                     input_dict,
@@ -652,16 +673,43 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             return torch.sum(torch.stack(detached_losses)).to(self.device)
         return self._pp_loss_sentinel_on_non_last_stage
 
-    @sl.log_trace_span("optimizer_step")
-    def optimizer_step(self) -> torch.Tensor:
-        """Validate gradients, then advance optimizer and learning-rate scheduler."""
-        current_step = self.num_completed_steps + 1
-        grad_norm = dist_utils.clip_grad_norm_(
+    def _clip_grad_norm(self) -> torch.Tensor:
+        return dist_utils.clip_grad_norm_(
             [p for model in self.model_parts for p in model.parameters()],
             self.config.training.max_norm,
             foreach=True,
             pp_mesh=self.parallel_dims.get_optional_mesh("pp"),
             ep_enabled=self.parallel_dims.ep_enabled,
+        )
+
+    def _to_device(self, microbatch: TrainingMicrobatch) -> dict[str, Any]:
+        """Moves a microbatch's inputs to the device.
+
+        TODO(b/574393053): Remove when torch_tpu handles necessary synchronization
+        on the default stream matching CUDA behavior. On torch_tpu the
+        non-blocking copies run on a side stream that is synchronized before
+        the (pinned) host tensors can be dropped, per the PyTorch non_blocking
+        pattern: https://docs.pytorch.org/tutorials/intermediate/pinmem_nonblock.html
+        """
+        transfer_stream = getattr(self, "transfer_stream", None)
+        if transfer_stream is None:
+            return microbatch.to_input_dict(self.device, non_blocking=True)
+        with utils.device_module.stream(transfer_stream):
+            input_dict = microbatch.to_input_dict(self.device, non_blocking=True)
+            transfer_stream.synchronize()
+        return input_dict
+
+    @sl.log_trace_span("optimizer_step")
+    def optimizer_step(self) -> torch.Tensor:
+        """Validate gradients, then advance optimizer and learning-rate scheduler."""
+        current_step = self.num_completed_steps + 1
+        # Fork hook (TPU engines compile the norm). Looked up defensively:
+        # upstream's unit tests drive these methods on namespace stubs.
+        clip_grad_norm = getattr(self, "_clip_grad_norm", None)
+        grad_norm = (
+            clip_grad_norm()
+            if clip_grad_norm is not None
+            else TrainingEngine._clip_grad_norm(self)
         )
         if not self.parallel_dims.pp_enabled or self.pp_has_last_stage:
             loss_mesh = self.parallel_dims.get_optional_mesh("loss")

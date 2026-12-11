@@ -141,6 +141,11 @@ class BaseModel(Module, ABC):
 
         with get_spmd_context(parallel_dims=parallel_dims):
             self._parallelize(parallel_dims)
+            # Fork divergence from upstream pytorch/torchtitan: wire the meshes
+            # the fork's MoE auxiliary losses reduce over.
+            from torchtitan.models.common.moe import configure_moe_aux_loss_reduction
+
+            configure_moe_aux_loss_reduction(self, parallel_dims)
             if ac_config is not None:
                 ac_config.build(dump_folder=dump_folder).apply(self)
             if compile_config is not None and "model" in compile_config.components:

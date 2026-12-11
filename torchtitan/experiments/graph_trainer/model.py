@@ -56,6 +56,9 @@ class GraphTrainerModel:
 
         annotate_graph_trainer_model(self)
         self._parallelize(parallel_dims)
+        from torchtitan.models.common.moe import configure_moe_aux_loss_reduction
+
+        configure_moe_aux_loss_reduction(self, parallel_dims)
         model = apply_simple_fsdp(
             self,
             parallel_dims=parallel_dims,

@@ -184,6 +184,32 @@ def configure_gemma4_simple_fsdp_shard_dims(
       setattr(module, "_fsdp_shard_dim", 1)
       hidden_axis_modules.append(module_fqn)
 
+  # Any other Linear whose output width does not divide the FSDP degree
+  # (26B-A4B shared MLP: 2112 over 128 ranks) would get uneven dim-0 shards,
+  # which stall the first step on TPU whether or not a rank ends up empty.
+  # Shard it on the input width instead, and refuse a layer neither axis fits.
+  for module_fqn, module in model.named_modules():
+    if not isinstance(module, nn.Linear) or hasattr(module, "_fsdp_shard_dim"):
+      continue
+    # Layer stacking moves a layer's weight into `model.layer_stacks` and
+    # leaves the Linear without one; the stack holder plans that axis above.
+    weight = module._parameters.get("weight")  # pylint: disable=protected-access
+    if weight is None:
+      continue
+    # SimpleFSDP replicates a parameter narrower than the mesh, so only a
+    # width it would actually shard can be uneven.
+    if weight.shape[0] < fsdp_degree or weight.shape[0] % fsdp_degree == 0:
+      continue
+    has_bias = module._parameters.get("bias") is not None  # pylint: disable=protected-access
+    if has_bias or weight.shape[1] % fsdp_degree != 0:
+      raise ValueError(
+          f"Cannot FSDP-shard {module_fqn}.weight with shape "
+          f"{tuple(weight.shape)} (bias={has_bias}) evenly over "
+          f"{fsdp_degree} ranks"
+      )
+    setattr(module, "_fsdp_shard_dim", 1)
+    hidden_axis_modules.append(module_fqn)
+
   if hidden_axis_modules:
     logger.info(
         "Using SimpleFSDP dimension 1 for %d uneven Gemma4 modules",

@@ -15,8 +15,8 @@ from torchtitan.experiments.tpu.kernels.expert_segment_matmul import (
 from torchtitan.experiments.tpu.kernels.paired_segment_matmul import (
     paired_segment_matmul_pallas_2d,
 )
+from torchtitan.models.common.decoder_sharding import dense_param_placement
 from torchtitan.models.common.moe import GroupedExperts
-from torchtitan.models.common.moe_sharding import expert_param_placement_dense
 from torchtitan.protocols.module import Module
 from torchtitan.config.transform import ModelConfigConverter
 from torchtitan.protocols.sharding import ShardingConfig
@@ -544,7 +544,7 @@ class TpuGroupedExperts(GroupedExperts):
         for key in self.scan_prequantize_groups():
             for suffix in ("_q", "_scale"):
                 state_shardings.setdefault(
-                    f"{key}{suffix}", expert_param_placement_dense(tp_placement=spmd.R)
+                    f"{key}{suffix}", dense_param_placement(tp=spmd.R)
                 )
         return replace(config, state_shardings=state_shardings)
 

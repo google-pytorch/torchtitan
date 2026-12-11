@@ -1,7 +1,10 @@
 # Copyright 2026 Google LLC
 
+"""Two-projection SwiGLU feed-forward for the non-scan TPU trainer."""
+
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+import logging
 
 import torch
 from torch.distributed.tensor import DTensor, Replicate, Shard
@@ -12,165 +15,53 @@ import torch_remat as remat
 from torchtitan.config import derive
 from torchtitan.config.transform import ModelConfigConverter
 from torchtitan.distributed.parallel_dims import ParallelDims
+from torchtitan.models.common.decoder_sharding import colwise_config
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.linear import Linear
 
-
-class _PackedW13Init:
-  """Un-interleave upstream's fused gate-up initializer into [w1; w3]."""
-
-  def __init__(self, interleaved_init: Callable) -> None:
-    self.interleaved_init = interleaved_init
-
-  def __call__(self, parameter: torch.Tensor) -> None:
-    interleaved = parameter.new_empty(parameter.shape)
-    self.interleaved_init(interleaved)
-    if isinstance(interleaved, DTensor):
-      interleaved = interleaved.redistribute(
-          interleaved.device_mesh,
-          [Replicate()] * interleaved.device_mesh.ndim,
-      )
-    tail = interleaved.shape[1:]
-    # Rows (gate_0, up_0, gate_1, up_1, ...) -> (gate_0, ..., up_0, ...).
-    packed = interleaved.view(-1, 2, *tail).transpose(0, 1).reshape(-1, *tail)
-    with torch.no_grad():
-      parameter.copy_(packed)
+logger = logging.getLogger(__name__)
 
 
-def _packed_w13_param_init(
-    param_init: dict[str, Callable],
-) -> dict[str, Callable]:
-  return {
-      name: _PackedW13Init(initializer)
-      for name, initializer in param_init.items()
-  }
+class TpuTwoProjFeedForward(FeedForward):
+  """Run the gate and up projections as two GEMMs over the stacked ``w13``.
 
+  Upstream ``FeedForward`` (pytorch/torchtitan#4808) runs one
+  ``[T, D] x [2F, D]`` GEMM and splits the ``[T, 2, F]`` activation with
+  ``unbind(-2)``, reading ``w13.weight`` twice per call (once for the GEMM,
+  once for its shape). This class reads the weight once, so SimpleFSDP gathers
+  it once, and splits it instead: ``w13.weight`` is ``[2, F, D]`` with
+  contiguous gate and up halves, so ``unbind(0)`` yields the two projection
+  matrices. The parameter stays upstream's: same name, shape, sharding and
+  state dict.
 
-def _logical_placements(tensor: DTensor) -> tuple[Placement, ...]:
-  """Placements for the logical w1/w3 checkpoint entries.
+  Measured against upstream's form on the regular trainer (v6e-8, 15 steps,
+  ``llama3_8b``): 3.239 -> 2.955 s/step and 30.53 -> 29.84 GiB peak HBM (main:
+  2.946 s, 29.70 GiB). Zero-2 graph recipes and scan layers keep upstream's
+  single projection: two projections cost ``qwen3_8b`` +3.3% step time and
+  +4.3 GiB, and measured slower under scan (185d6b57).
 
-  w1 and w3 are split along dim 0 of the packed parameter, so a matrix is
-  sharded on dim 1 instead and each device keeps holding its share of it: the
-  checkpointer's ``ModelWrapper`` caches these entries for the whole run, and
-  replicating them would keep the full unsharded FFN on every device.
-
-  Only the mesh axis that shards dim 0 moves to dim 1. Every other axis keeps
-  the tensor's own placement, so the replicate axis of an HSDP mesh
-  (``(Replicate(), Shard(0))``) stays replicated rather than also slicing
-  dim 1. A bias is 1-D and small, so it is replicated.
-  """
-  if tensor.ndim < 2:
-    return (Replicate(),) * tensor.device_mesh.ndim
-  return tuple(
-      Shard(1) if isinstance(placement, Shard) and placement.dim == 0
-      else placement
-      for placement in tensor.placements
-  )
-
-
-class TpuPackedFeedForward(FeedForward):
-  """Run contiguous w1/w3 projections from one FSDP parameter on TPU.
-
-  Upstream ``FeedForward`` stores ``w13`` as interleaved ``(gate, up)`` rows
-  and splits activations via ``gate_up.unflatten(-1, (-1, 2)).unbind(-1)``.
-  On TPU, stride-2 slicing along the minor-most (128-lane) dimension forces
-  cross-lane relayouts in forward, remat, and backward.
-
-  ``TpuPackedFeedForward`` keeps a single Linear parameter (one FSDP
-  all-gather and one reduce-scatter per layer), stores its rows contiguously
-  as ``[all w1 rows; all w3 rows]``, and splits the weight along ``dim=0``
-  before running two ``F.linear``s. Checkpoints continue to expose canonical
-  ``w1``/``w3`` keys.
-
-  The Linear is registered as ``w13_packed`` rather than ``w13`` (the config
-  field is still ``w13``). The row order differs from upstream's ``w13``, and
-  per-parameter optimizer state is checkpointed under the physical parameter
-  name and is not repacked on load, so the two layouts must not share a name:
-  loading one layout's optimizer state into the other then fails on the
-  missing key instead of applying moments to the wrong rows.
-
-  TP=1 only. ``TpuPackedFeedForwardConverter`` leaves upstream's
-  ``FeedForward`` in place under tensor parallelism.
-
-  TODO(#195): remove TpuPackedFeedForward and its converter calls. Upstream
-  pytorch/torchtitan#4808 stores w13 stacked as [2, F, D] with contiguous
-  gate/up halves, which lands with PR #195; re-check dense step time there
-  before deleting.
+  This class keeps upstream's stacked parameter and is what tensor-parallel
+  runs of the regular trainer use; with TP degree 1 the converter selects
+  ``TpuPackedFeedForward``, which also restores a dim-0 FSDP shard.
   """
 
   @dataclass(kw_only=True, slots=True)
   class Config(FeedForward.Config):
     pass
-
-  def __init__(self, config: Config):
-    super(FeedForward, self).__init__()
-    if config.w13.out_features % 2 != 0:
-      raise ValueError(
-          f"w13.out_features ({config.w13.out_features}) must be divisible by 2"
-      )
-    w13_cfg = config.w13
-    if w13_cfg.param_init is not None:
-      w13_cfg = replace(
-          w13_cfg,
-          param_init=_packed_w13_param_init(w13_cfg.param_init),
-      )
-    self.w13_packed = w13_cfg.build()
-    self.w2 = config.w2.build()
-    self.activation_fn = config.activation_fn.build()
-    self.register_state_dict_post_hook(self._split_w13_on_save)
-    self.register_load_state_dict_pre_hook(self._merge_w13_on_load)
-
-  def parallelize(self, parallel_dims: ParallelDims) -> None:
-    if parallel_dims.tp > 1:
-      raise ValueError("TpuPackedFeedForward supports TP=1 only")
-    super().parallelize(parallel_dims)
-
-  @staticmethod
-  def _split_w13_on_save(module, state_dict, prefix, _local_metadata) -> None:
-    """Expose the packed [w1; w3] parameter under logical w1/w3 keys."""
-    for param_name in ("weight", "bias"):
-      fused_key = f"{prefix}w13_packed.{param_name}"
-      if fused_key not in state_dict:
-        continue
-      tensor = state_dict.pop(fused_key)
-      if isinstance(tensor, DTensor):
-        tensor = tensor.redistribute(
-            tensor.device_mesh,
-            _logical_placements(tensor),
-        )
-      unpacked = tensor.view(2, -1, *tensor.shape[1:])
-      state_dict[f"{prefix}w1.{param_name}"] = unpacked[0].contiguous()
-      state_dict[f"{prefix}w3.{param_name}"] = unpacked[1].contiguous()
-
-  @staticmethod
-  def _merge_w13_on_load(module, state_dict, prefix, *_args) -> None:
-    """Pack logical w1/w3 checkpoint entries into [w1; w3]."""
-    for param_name in ("weight", "bias"):
-      gate_key = f"{prefix}w1.{param_name}"
-      up_key = f"{prefix}w3.{param_name}"
-      if gate_key not in state_dict or up_key not in state_dict:
-        continue
-      gate = state_dict.pop(gate_key)
-      up = state_dict.pop(up_key)
-      if isinstance(gate, DTensor):
-        placements = _logical_placements(gate)
-        gate = gate.redistribute(gate.device_mesh, placements)
-        up = up.redistribute(up.device_mesh, placements)
-      state_dict[f"{prefix}w13_packed.{param_name}"] = torch.stack(
-          (gate, up), dim=0
-      ).reshape(-1, *gate.shape[1:])
-
   def _w13_forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    weight = self.w13_packed.weight
-    bias = self.w13_packed.bias
-    # Split once along dim=0 so autograd concatenates w1/w3 gradients back
-    # into the packed parameter for a single FSDP reduce-scatter.
-    w1_weight, w3_weight = torch.chunk(weight, 2, dim=0)
+    weight = self.w13.weight
+    bias = self.w13.bias
+    if isinstance(weight, DTensor):
+      # Not on the SPMD-typed TPU paths, whose parameters reach the forward as
+      # local tensors; keep upstream's single projection for DTensor weights.
+      gate_TF, up_TF = self.w13(x).unbind(-2)
+      return gate_TF, up_TF
+    gate_weight, up_weight = weight.unbind(0)
     if bias is None:
-      w1_bias = w3_bias = None
+      gate_bias = up_bias = None
     else:
-      w1_bias, w3_bias = torch.chunk(bias, 2, dim=0)
-    return F.linear(x, w1_weight, w1_bias), F.linear(x, w3_weight, w3_bias)
+      gate_bias, up_bias = bias.unbind(0)
+    return F.linear(x, gate_weight, gate_bias), F.linear(x, up_weight, up_bias)
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
     gate_TF, up_TF = remat.region(
@@ -188,55 +79,220 @@ class TpuPackedFeedForward(FeedForward):
     return out_TD
 
 
-class TpuSingleProjPackedFeedForward(TpuPackedFeedForward):
-  """Single-projection variant of ``TpuPackedFeedForward`` for scan layers.
+def _replicated(tensor: torch.Tensor) -> torch.Tensor:
+  if isinstance(tensor, DTensor):
+    return tensor.redistribute(
+        tensor.device_mesh, [Replicate()] * tensor.device_mesh.ndim
+    )
+  return tensor
 
-  Runs one ``w13_packed`` projection over the contiguous ``[w1; w3]`` rows and
-  splits the output contiguously along ``dim=-1`` (no weight split, no two
-  ``F.linear``s, no ``cat`` of weight grads).
+
+def _save_w13_placements(tensor: DTensor) -> tuple[Placement, ...]:
+  """Placements before ``unflatten(0, (2, -1))`` on save.
+
+  The checkpointer's ``ModelWrapper`` caches ``state_dict()`` entries for the
+  whole run, so a 2-D weight must not be replicated: move a dim-0 shard to
+  dim 1 (which becomes dim 2, the last dim, after ``unflatten``). If another
+  axis already shards dim 1, or for a non-``Shard`` dim-0 placement (e.g.
+  ``_StridedShard``), gather that axis instead. A 1-D bias is replicated.
+  """
+  if tensor.ndim < 2:
+    return (Replicate(),) * tensor.device_mesh.ndim
+  has_dim1 = any(getattr(p, "dim", None) == 1 for p in tensor.placements)
+  return tuple(
+      Shard(1)
+      if isinstance(p, Shard) and p.dim == 0 and not has_dim1
+      else Replicate()
+      if getattr(p, "dim", None) == 0
+      else p
+      for p in tensor.placements
+  )
+
+
+def _gather_dims_01(tensor: torch.Tensor) -> torch.Tensor:
+  """Gather shards on dims 0 and 1 before ``flatten(0, 1)`` on load.
+
+  Keeps a shard on dim 2 (the last dim of a stacked ``[2, F, D]`` weight), so
+  it stays sharded as dim 1 after flattening.
+  """
+  if not isinstance(tensor, DTensor):
+    return tensor
+  if tensor.ndim < 3:
+    return _replicated(tensor)
+  placements = tuple(
+      Replicate() if getattr(p, "dim", None) in (0, 1) else p
+      for p in tensor.placements
+  )
+  return tensor.redistribute(tensor.device_mesh, placements)
+
+
+class _PackedW13Init:
+  """Run upstream's stacked ``[2, ...]`` initializer for a packed parameter.
+
+  A top-level class rather than a closure so model configs stay picklable.
+  """
+
+  def __init__(self, stacked_init: Callable) -> None:
+    self.stacked_init = stacked_init
+
+  def __call__(self, parameter: torch.Tensor) -> None:
+    # A new shape, so for a sharded DTensor parameter this is a replicated
+    # DTensor: the values are drawn replicated and `copy_` scatters them.
+    stacked = parameter.new_empty(
+        (2, parameter.shape[0] // 2, *parameter.shape[1:])
+    )
+    self.stacked_init(stacked)
+    with torch.no_grad():
+      parameter.copy_(_replicated(stacked).flatten(0, 1))
+
+
+class TpuPackedFeedForward(TpuTwoProjFeedForward):
+  """Two-projection FFN whose ``w13`` is stored as ``[2F, D]``.
+
+  Upstream stores ``w13.weight`` stacked as ``[2, F, D]``. SimpleFSDP has to
+  shard that on ``F`` (dim 1), because dim 0 has two entries, so each rank's
+  shard lands in two separate places of the gathered weight. On recipes whose
+  collectives are on the critical path that costs step time: measured same-pod
+  against the ``[2F, D]`` layout of PR #193, ``qwen3_1_7b_ulysses_cp4`` +3.5%
+  and ``muse_glimmer_30b_full_logits`` +3.8%, with the extra time on the
+  SparseCore lanes and identical TensorCore ops.
+
+  This class keeps the parameter physically as ``[2F, D]``, which is the
+  stacked weight with its first two dims flattened: rows ``[gate; up]``. FSDP
+  shards dim 0 and every rank holds one contiguous block. State dicts still
+  carry upstream's stacked ``[2, F, D]`` ``w13.weight`` (and ``[2, F]`` bias),
+  so checkpoints and the Hugging Face adapters are unaffected. On a sharded
+  model the save hook moves a dim-0 shard to the last dim instead of
+  replicating ``w13`` in the checkpointer's cache.
+
+  Tensor parallelism is not supported: TP shards ``F`` within each projection,
+  which this row order cannot express. ``TpuTwoProjFeedForwardConverter`` only
+  selects this class for TP degree 1.
   """
 
   @dataclass(kw_only=True, slots=True)
-  class Config(TpuPackedFeedForward.Config):
+  class Config(TpuTwoProjFeedForward.Config):
     pass
 
+  def __init__(self, config: Config):
+    # Skip FeedForward.__init__, which builds the stacked ``w13``.
+    super(FeedForward, self).__init__()
+    stacked = config.w13
+    if stacked.num_linears != 2:
+      raise ValueError(
+          "FeedForward w13 requires num_linears=2 for gate/up projections"
+      )
+    self.w13 = replace(
+        stacked,
+        out_features=2 * stacked.out_features,
+        num_linears=1,
+        param_init=(
+            None
+            if stacked.param_init is None
+            else {
+                name: _PackedW13Init(init)
+                for name, init in stacked.param_init.items()
+            }
+        ),
+        # The stacked sharding declares a 3-D weight; ``[2F, D]`` is an
+        # ordinary column-parallel weight (TP degree 1 only, see above).
+        sharding_config=(
+            None if stacked.sharding_config is None else colwise_config()
+        ),
+    ).build()
+    self.w2 = config.w2.build()
+    self.activation_fn = config.activation_fn.build()
+    self.register_state_dict_post_hook(self._stack_w13_on_save)
+    self.register_load_state_dict_pre_hook(self._flatten_w13_on_load)
+
+  def parallelize(self, parallel_dims: ParallelDims) -> None:
+    if parallel_dims.tp > 1:
+      raise ValueError(
+          "TpuPackedFeedForward does not support tensor parallelism "
+          f"(parallel_dims.tp={parallel_dims.tp})"
+      )
+    super().parallelize(parallel_dims)
+
+  @staticmethod
+  def _stack_w13_on_save(module, state_dict, prefix, _local_metadata) -> None:
+    """Expose ``[2F, ...]`` parameters in upstream's stacked ``[2, F, ...]``."""
+    for param_name in ("weight", "bias"):
+      key = f"{prefix}w13.{param_name}"
+      if key in state_dict:
+        tensor = state_dict[key]
+        if isinstance(tensor, DTensor):
+          tensor = tensor.redistribute(
+              tensor.device_mesh, _save_w13_placements(tensor)
+          )
+        state_dict[key] = tensor.unflatten(0, (2, -1))
+
+  @staticmethod
+  def _flatten_w13_on_load(module, state_dict, prefix, *_args) -> None:
+    """Accept upstream's stacked ``[2, F, ...]`` ``w13`` entries."""
+    for param_name in ("weight", "bias"):
+      key = f"{prefix}w13.{param_name}"
+      tensor = state_dict.get(key)
+      if tensor is None:
+        continue
+      # `_parameters`, not attribute access: SimpleFSDP gathers on the latter.
+      if (
+          param := module.w13._parameters.get(param_name)
+      ) is not None and tensor.ndim == param.ndim + 1:
+        state_dict[key] = _gather_dims_01(tensor).flatten(0, 1)
+
   def _w13_forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    return torch.chunk(self.w13_packed(x), 2, dim=-1)
+    weight = self.w13.weight
+    bias = self.w13.bias
+    if isinstance(weight, DTensor):
+      # Not on the SPMD-typed TPU paths, whose parameters reach the forward as
+      # local tensors: one projection, split along the output features.
+      gate_TF, up_TF = torch.chunk(self.w13(x), 2, dim=-1)
+      return gate_TF, up_TF
+    # Split once along dim 0 so autograd concatenates the two gradients back
+    # into the packed parameter for a single FSDP reduce-scatter.
+    gate_weight, up_weight = torch.chunk(weight, 2, dim=0)
+    if bias is None:
+      gate_bias = up_bias = None
+    else:
+      gate_bias, up_bias = torch.chunk(bias, 2, dim=0)
+    return F.linear(x, gate_weight, gate_bias), F.linear(x, up_weight, up_bias)
 
 
-class TpuPackedFeedForwardConverter(ModelConfigConverter):
-  """Select packed FeedForward projections before model construction."""
+class TpuTwoProjFeedForwardConverter(ModelConfigConverter):
+  """Select two-projection FeedForwards before model construction.
+
+  ``packed`` selects ``TpuPackedFeedForward`` (TP degree 1 only); otherwise the
+  stacked parameter is kept (``TpuTwoProjFeedForward``).
+  """
 
   @dataclass(kw_only=True, slots=True)
   class Config(ModelConfigConverter.Config):
-    tp_degree: int = 1
-    single_projection: bool = False
+    packed: bool = False
 
   def __init__(self, config: Config):
-    self.tp_degree = config.tp_degree
-    self.single_projection = config.single_projection
+    self.packed = config.packed
 
   def convert(self, model_config):
-    # The packed row order would depend on the TP degree, and optimizer moments
-    # are not repacked on load, so keep upstream's layout under TP.
-    if self.tp_degree > 1:
-      return model_config
     target_cls = (
-        TpuSingleProjPackedFeedForward.Config
-        if self.single_projection
-        else TpuPackedFeedForward.Config
+        TpuPackedFeedForward.Config
+        if self.packed
+        else TpuTwoProjFeedForward.Config
     )
+    num_converted = 0
     matches = list(model_config.traverse(FeedForward.Config))
     for _, config, parent, field_name in matches:
-      if isinstance(config, TpuPackedFeedForward.Config):
-        continue
+      # Exact types only: a subclass may add projections or override forward
+      # (SigmoidGatedFeedForward). Gemma4FeedForward only changes the
+      # activation, which `derive` carries over.
       if type(config) is not FeedForward.Config and (
           type(config).__qualname__ != "Gemma4FeedForward.Config"
       ):
         continue
+      # E.g. dist_gemm or quantized projections own their GEMM.
       if type(config.w13) is not Linear.Config:
         continue
       replacement = derive(config, target_cls)
+      num_converted += 1
       if parent is None:
         model_config = replacement
       elif isinstance(parent, list):
@@ -245,11 +301,19 @@ class TpuPackedFeedForwardConverter(ModelConfigConverter):
       else:
         assert isinstance(field_name, str)
         setattr(parent, field_name, replacement)
+    # The only startup evidence of which FFN runs: the config dump keeps
+    # upstream's ``w13`` block for all three classes.
+    logger.info(
+        "Using %s for %d of %d FeedForward module(s)",
+        target_cls.__qualname__.removesuffix(".Config"),
+        num_converted,
+        len(matches),
+    )
     return model_config
 
 
 __all__ = [
     "TpuPackedFeedForward",
-    "TpuPackedFeedForwardConverter",
-    "TpuSingleProjPackedFeedForward",
+    "TpuTwoProjFeedForward",
+    "TpuTwoProjFeedForwardConverter",
 ]

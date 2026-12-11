@@ -401,6 +401,42 @@ class CheckpointerTest(_GoodputTestCase):
         entry["checkpointer_duration_secs"],
     )
 
+  def test_separate_staging_step_folds_into_save_and_keeps_restore_step(self):
+    num_completed_steps = 0
+    fake = _FakeCheckpointer(
+        async_mode="async_with_pinned_mem", interval=1
+    )
+
+    def load(step=-1):
+      del step
+      nonlocal num_completed_steps
+      num_completed_steps = 50
+      return True
+
+    fake.load = load
+    goodput.wrap_checkpointer(
+        fake,
+        get_step=lambda: num_completed_steps,
+        get_staging_step=lambda: num_completed_steps + 1,
+    )
+
+    self.assertTrue(fake.load())
+    fake.save(50)
+    # In optimizer_step() for step 51, maybe_wait_for_staging() runs before
+    # num_completed_steps increments from 50 to 51.
+    with mock.patch.object(
+        goodput_checkpointer, "_utc_now", side_effect=[10.0, 12.5]
+    ):
+      fake.maybe_wait_for_staging()
+    num_completed_steps = 51
+    fake.save(51)
+
+    entries = self._entries()
+    self.assertEqual([e["event_type"] for e in entries], ["restore", "save", "save"])
+    self.assertEqual([e["step"] for e in entries], [50, 50, 51])
+    self.assertEqual(entries[2]["checkpoint_manager_blocking_start_time"], 10.0)
+    self.assertGreaterEqual(entries[2]["wait_for_prev_duration_secs"], 2.5)
+
   def test_no_restore_entry_without_a_checkpoint(self):
     checkpointer = self._wrap(_FakeCheckpointer())
     self.assertFalse(checkpointer.load())

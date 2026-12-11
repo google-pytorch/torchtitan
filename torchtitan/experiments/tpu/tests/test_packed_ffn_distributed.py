@@ -15,9 +15,11 @@ from torchtitan.experiments.graph_trainer.simple_fsdp import data_parallel
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.distributed import distributed
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
-from torchtitan.experiments.tpu.tests.test_packed_ffn import _build_fused_and_packed
-from torchtitan.experiments.tpu.tests.test_packed_ffn import DIM
-from torchtitan.experiments.tpu.tests.test_packed_ffn import HIDDEN_DIM
+from torchtitan.experiments.tpu.tests.test_two_proj_ffn import (
+    _build_upstream_and_two_proj,
+    DIM,
+    HIDDEN_DIM,
+)
 
 
 def _full_tensor(tensor):
@@ -39,7 +41,7 @@ def _sharded_fused_and_packed(device: torch.device, mesh: DeviceMesh):
   mode = "hybrid_shard" if mesh.ndim == 2 else "fully_shard"
   fused, packed = (
       data_parallel(module.to(device), mesh, mode=mode)
-      for module in _build_fused_and_packed(bias=True)
+      for module in _build_upstream_and_two_proj(bias=True, packed=True)
   )
   return fused, packed
 
@@ -76,42 +78,40 @@ def _test_simple_fsdp_checkpoint_roundtrip(
 
   parameters = dict(packed.named_parameters())
   assert set(parameters) == {
-      "w13_packed.weight",
-      "w13_packed.bias",
+      "w13.weight",
+      "w13.bias",
       "w2.weight",
       "w2.bias",
   }
   assert all(isinstance(p, DTensor) for p in parameters.values())
-  packed_weight = parameters["w13_packed.weight"]
+  packed_weight = parameters["w13.weight"]
   assert tuple(packed_weight.placements) == (*replicate_axes, Shard(0))
 
-  # Upstream's logical entries arrive sharded on dim 0; the load hook packs
-  # them into the dim-0-sharded parameter.
+  # Upstream's stacked [2, F, D] entries arrive sharded on dim 1; the load hook
+  # flattens them into the dim-0-sharded [2F, D] parameter.
   fused_state = fused.state_dict()
   packed.load_state_dict(fused_state)
   packed_state = packed.state_dict()
   _assert_states_equal(packed_state, fused_state)
 
-  # The logical w1/w3 entries are what the checkpointer's ModelWrapper caches
-  # for the whole run, so a matrix must stay sharded: on dim 1, because w1 and
-  # w3 are split along dim 0 of the packed parameter. Each device then holds
-  # every row and about 1 / shard_degree of the columns. Only the shard axis
-  # moves to dim 1: an HSDP replicate axis stays replicated.
+  # The stacked w13 entry is what the checkpointer's ModelWrapper caches for
+  # the whole run, so a weight must stay sharded on dim 2 (the last dim D):
+  # only the shard axis moves off dim 0, leaving an HSDP replicate axis
+  # replicated. A 1-D bias is replicated.
   max_local_columns = -(-DIM // shard_degree)
-  for name in ("w1", "w3"):
-    weight = packed_state[f"{name}.weight"]
-    assert isinstance(weight, DTensor)
-    assert tuple(weight.placements) == (*replicate_axes, Shard(1)), (
-        weight.placements
-    )
-    local = weight.to_local()
-    assert local.shape[0] == HIDDEN_DIM, local.shape
-    assert local.shape[1] <= max_local_columns, local.shape
-    bias = packed_state[f"{name}.bias"]
-    assert isinstance(bias, DTensor)
-    assert tuple(bias.placements) == (Replicate(),) * mesh.ndim, (
-        bias.placements
-    )
+  weight = packed_state["w13.weight"]
+  assert isinstance(weight, DTensor)
+  assert tuple(weight.placements) == (*replicate_axes, Shard(2)), (
+      weight.placements
+  )
+  local = weight.to_local()
+  assert local.shape[:2] == (2, HIDDEN_DIM), local.shape
+  assert local.shape[2] <= max_local_columns, local.shape
+  bias = packed_state["w13.bias"]
+  assert isinstance(bias, DTensor)
+  assert tuple(bias.placements) == (Replicate(),) * mesh.ndim, (
+      bias.placements
+  )
 
   # Save the packed layout, then load it into the packed and into upstream's
   # layout. Both go through the load hook and DCP's resharding.
@@ -134,10 +134,10 @@ def _test_simple_fsdp_checkpoint_roundtrip(
   restored.load_state_dict(load_state["model"])
   _assert_states_equal(restored.state_dict(), fused_state)
   # `named_parameters()`, not attribute access: SimpleFSDP's parametrization
-  # makes `module.w13_packed.weight` the gathered plain tensor.
+  # makes `module.w13.weight` the gathered plain tensor.
   torch.testing.assert_close(
-      _full_tensor(dict(restored.named_parameters())["w13_packed.weight"]),
-      _full_tensor(parameters["w13_packed.weight"]),
+      _full_tensor(dict(restored.named_parameters())["w13.weight"]),
+      _full_tensor(parameters["w13.weight"]),
       rtol=0,
       atol=0,
   )

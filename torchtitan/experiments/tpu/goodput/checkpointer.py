@@ -24,11 +24,13 @@ WRAPPED_METHODS = (
     "_purge_stale_checkpoints",
     "close",
 )
-READ_ATTRIBUTES = ("enable", "folder", "staging_future")
+READ_ATTRIBUTES = ("folder", "staging_future")
 
 
 def wrap_checkpointer(
-    checkpointer: Any, get_step: Callable[[], int]
+    checkpointer: Any,
+    get_step: Callable[[], int],
+    get_staging_step: Optional[Callable[[], int]] = None,
 ) -> Optional["GoodputCheckpointer"]:
   """Records checkpoint save/restore badput of `checkpointer`, if recording.
 
@@ -38,6 +40,10 @@ def wrap_checkpointer(
   Args:
     checkpointer: TorchTitan's `CheckpointManager` (or a compatible object).
     get_step: Returns the trainer's current step.
+    get_staging_step: Returns the step number for `maybe_wait_for_staging()`.
+      Defaults to `get_step`. Pass `num_completed_steps + 1` when
+      `maybe_wait_for_staging()` runs in `optimizer_step()` before
+      `num_completed_steps` increments.
 
   Returns:
     The wrapper, or None if not recording or `checkpointer` can't be wrapped
@@ -52,7 +58,9 @@ def wrap_checkpointer(
         type(checkpointer).__name__,
     )
     return None
-  return GoodputCheckpointer(checkpointer, get_step)
+  return GoodputCheckpointer(
+      checkpointer, get_step, get_staging_step=get_staging_step
+  )
 
 
 def _utc_now() -> float:
@@ -159,9 +167,15 @@ class GoodputCheckpointer:
   Entries are written only after the call returns normally.
   """
 
-  def __init__(self, checkpointer: Any, get_step: Callable[[], int]):
+  def __init__(
+      self,
+      checkpointer: Any,
+      get_step: Callable[[], int],
+      get_staging_step: Optional[Callable[[], int]] = None,
+  ):
     self._checkpointer = checkpointer
     self._get_step = get_step
+    self._get_staging_step = get_staging_step or get_step
     self._save_timing: Optional[dict[str, float]] = None
     self._closing = False
     self._warned_should_save = False
@@ -177,8 +191,8 @@ class GoodputCheckpointer:
     }
     # Wrap the instance's methods in place, rather than subclassing or proxying:
     # - The trainer builds the checkpointer from its config type
-    #   (`config.checkpoint.build(...)`), so a subclass would need every
-    #   recipe's `checkpoint=` config swapped, per checkpoint backend.
+    #   (`config.checkpointer.build(...)`), so a subclass would need every
+    #   recipe's `checkpointer=` config swapped, per checkpoint backend.
     # - `save()` calls `self.maybe_wait_for_saving()` and
     #   `self._purge_stale_checkpoints()` itself; instance attributes shadow
     #   the class methods, so those inner calls are timed too, which a proxy
@@ -210,7 +224,7 @@ class GoodputCheckpointer:
     should_save = getattr(checkpointer, "_should_save", None)
     if (
         not goodput.enabled()
-        or not getattr(checkpointer, "enable", False)
+        or not getattr(checkpointer, "enable", True)
         or should_save is None
     ):
       return False
@@ -317,7 +331,7 @@ class GoodputCheckpointer:
     wait = self._original["maybe_wait_for_staging"]
     if not goodput.enabled() or self._closing or self._save_timing is not None:
       return wait(*args, **kwargs)
-    step = self._get_step()
+    step = self._get_staging_step()
     staging = self._pending_staging
     if staging is not None and staging.step != step:
       # An earlier step's wait that no save absorbed gets its own entry.

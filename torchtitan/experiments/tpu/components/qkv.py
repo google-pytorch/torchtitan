@@ -101,8 +101,8 @@ class TpuPackedQKVLinear(Module):
   ``[all Q rows; all K rows]`` when ``k_eq_v=True``).
   This removes the fused projection's interleaved output materialization while
   preserving a single FSDP all-gather and gradient reduce-scatter. Model
-  checkpoints continue to expose canonical ``wq``/``wk``/``wv`` (or
-  ``wq``/``wk``) keys.
+  checkpoints expose ``QKVLinear``'s native interleaved ``wqkv`` key (per KV
+  group ``[q rows; k row; v row]``, or ``[q rows; k row]`` when ``k_eq_v``).
   """
 
   @dataclass(kw_only=True, slots=True)
@@ -213,6 +213,13 @@ class TpuPackedQKVLinear(Module):
 
   @staticmethod
   def _split_qkv_on_save(module, state_dict, prefix, _local_metadata) -> None:
+    """Expose the packed parameter in ``QKVLinear``'s native ``wqkv`` layout.
+
+    Upstream keeps the physical, per-KV-group interleaved ``wqkv`` in native
+    state dicts and converts to logical Q/K/V only in the HF adapters
+    (1e4b1f68). Re-interleaving here keeps packed and fused checkpoints
+    interchangeable and lets the adapters' ``wqkv`` split apply unchanged.
+    """
     q_end = module.q_rows
     k_end = q_end + module.kv_rows
     for param in ("weight", "bias"):
@@ -220,25 +227,55 @@ class TpuPackedQKVLinear(Module):
       if key not in state_dict:
         continue
       # Q, K and V are row ranges (dim 0) of the packed weight. A rank that
-      # holds only a dim-0 shard cannot cut them out locally, so gather dim 0.
-      # Shards on other dims are kept, so each rank still saves only its part.
+      # holds only a dim-0 shard cannot re-interleave them locally, so gather
+      # dim 0. Shards on other dims are kept, so each rank still saves only its
+      # part.
       tensor = _gather_dim0(state_dict.pop(key))
-      state_dict[f"{prefix}wq.{param}"] = tensor[:q_end].contiguous()
-      state_dict[f"{prefix}wk.{param}"] = tensor[q_end:k_end].contiguous()
+      tail = tensor.shape[1:]
+      parts = [
+          tensor[:q_end].reshape(
+              module.n_kv_heads, module.heads_per_kv, module.head_dim, *tail
+          ),
+          tensor[q_end:k_end].reshape(
+              module.n_kv_heads, 1, module.head_dim, *tail
+          ),
+      ]
       if not module.k_eq_v:
-        state_dict[f"{prefix}wv.{param}"] = tensor[k_end:].contiguous()
+        parts.append(
+            tensor[k_end:].reshape(module.n_kv_heads, 1, module.head_dim, *tail)
+        )
+      state_dict[f"{prefix}wqkv.{param}"] = (
+          torch.cat(parts, dim=1).reshape(-1, *tail).contiguous()
+      )
 
   @staticmethod
   def _merge_qkv_on_load(module, state_dict, prefix, *_args) -> None:
+    """Accept ``wqkv`` (interleaved) or logical ``wq``/``wk``(/``wv``) keys."""
     names = ("wq", "wk") if module.k_eq_v else ("wq", "wk", "wv")
     for param in ("weight", "bias"):
-      keys = [f"{prefix}{name}.{param}" for name in names]
-      if not all(key in state_dict for key in keys):
+      fused_key = f"{prefix}wqkv.{param}"
+      logical_keys = [f"{prefix}{name}.{param}" for name in names]
+      if fused_key in state_dict:
+        # Un-interleaving reshapes dim 0 only; gather dim 0 and keep shards on
+        # other dims so each rank loads only its part.
+        tensor = _gather_dim0(state_dict.pop(fused_key))
+        tail = tensor.shape[1:]
+        grouped = tensor.reshape(
+            module.n_kv_heads, module.r_dim, module.head_dim, *tail
+        )
+        tensors = [
+            grouped[:, : module.heads_per_kv].reshape(-1, *tail),
+            grouped[:, module.heads_per_kv].reshape(-1, *tail),
+        ]
+        if not module.k_eq_v:
+          tensors.append(grouped[:, module.heads_per_kv + 1].reshape(-1, *tail))
+      elif all(key in state_dict for key in logical_keys):
+        # The join below is along dim 0, and a rank's dim-0 shards of Q, K and V
+        # do not add up to its dim-0 shard of the packed weight, so gather dim 0.
+        # Shards on other dims are kept, so each rank loads only its part.
+        tensors = [_gather_dim0(state_dict.pop(key)) for key in logical_keys]
+      else:
         continue
-      # The join below is along dim 0, and a rank's dim-0 shards of Q, K and V
-      # do not add up to its dim-0 shard of the packed weight, so gather dim 0.
-      # Shards on other dims are kept, so each rank loads only its part.
-      tensors = [_gather_dim0(state_dict.pop(key)) for key in keys]
       state_dict[f"{prefix}wqkv_packed.{param}"] = torch.cat(
           tuple(tensors), dim=0
       )

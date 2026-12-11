@@ -181,10 +181,10 @@ class Qwen3ExpertParallelWiringTest(parameterized.TestCase):
         tpu_qwen3.model_registry("30B-A3B"), TpuQwen3Config
     )
     self.assertIsInstance(
-        tpu_graph_qwen3_registry("30B-A3B").model, TpuGraphTrainerQwen3Model.Config
+        tpu_graph_qwen3_registry("30B-A3B"), TpuGraphTrainerQwen3Model.Config
     )
     self.assertIsInstance(
-        config_registry.qwen3_moe_testmodel().model, TpuQwen3Config
+        config_registry.qwen3_moe_testmodel(), TpuQwen3Config
     )
     # The FLOPs wrappers keep the EP wiring.
     self.assertTrue(issubclass(MaxTextQwen3Config, TpuQwen3Config))

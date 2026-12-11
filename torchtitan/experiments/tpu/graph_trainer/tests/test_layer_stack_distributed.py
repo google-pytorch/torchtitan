@@ -437,7 +437,7 @@ def expert_stacks_checkpoint_roundtrip_with_ep(
         mixed_precision_param="float32", mixed_precision_reduce="float32"
     )
     if dense_then_moe:
-        cfg = deepseek_v3_registry("debugmodel", attn_backend="sdpa").model
+        cfg = deepseek_v3_registry("debugmodel", attn_backend="sdpa")
         for layer in cfg.layers:
             if layer.moe is not None:
                 layer.moe.load_balance_coeff = None  # Stacking refuses it.
@@ -574,7 +574,7 @@ def periodic_moe_pipeline_matches_unpipelined(device, rank, world_size):
         "debugmodel_moe",
         seq_len=seq_len,
         converters=qwen35_recipes._TPU_MOE_CONVERTERS,
-    ).model
+    )
     cfg.enable_weight_tying = False
     cfg.vocab_size = 256
     cfg.tok_embeddings.num_embeddings = 256

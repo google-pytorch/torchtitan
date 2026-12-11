@@ -160,7 +160,7 @@ def deepseek_v3_debugmodel() -> TPUTrainerConfig:
 def graph_trainer_deepseek_v3_debugmodel() -> TpuGraphTrainer.Config:
   """DeepSeek-v3 debug model using TPU GraphTrainer."""
   config = TpuGraphTrainer.Config.from_tpu_trainer_config(
-      deepseek_v3_debugmodel(), GraphTrainerDeepSeekV3Model.Config
+      deepseek_v3_debugmodel(), TpuGraphTrainerDeepSeekV3Model.Config
   )
   config.compile = TpuGraphTrainerCompileConfig(
       enable=True,

@@ -1122,7 +1122,7 @@ class TestDeepSeekV3(unittest.TestCase):
             seq_len=TOKENS,
             attn_backend="sdpa",
             num_mtp_layers=num_mtp_layers,
-        ).model
+        )
         for layer in config.layers:
             if layer.moe is not None:
                 # Stacking refuses the balancer. The recipes run with no
@@ -1366,7 +1366,7 @@ class TestPeriodicMoePipeline(unittest.TestCase):
         ]
         config = tpu_qwen3_5.model_registry(
             "debugmodel_moe", seq_len=TOKENS, converters=converters
-        ).model
+        )
         config.enable_weight_tying = False
         config.vocab_size = 256
         config.tok_embeddings.num_embeddings = 256

@@ -6,6 +6,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import spmd_types as spmd
 
@@ -453,11 +454,18 @@ class TestMoE(unittest.TestCase):
         # support, is opt-in.
         moe_config.skip_padding_tokens = True
         moe = moe_config.build()
-        moe.routed_experts.token_dispatcher.ep_mesh = object()
 
         x_TD = torch.randn(4, dim)
         padding_mask_T = torch.tensor([False, False, True, True])
-        with self.assertRaises(NotImplementedError) as ctx:
+        with (
+            mock.patch.object(
+                type(moe.routed_experts.token_dispatcher),
+                "ep_mesh",
+                new_callable=mock.PropertyMock,
+                return_value=object(),
+            ),
+            self.assertRaises(NotImplementedError) as ctx,
+        ):
             moe(x_TD, padding_mask_T=padding_mask_T)
 
         msg = str(ctx.exception)

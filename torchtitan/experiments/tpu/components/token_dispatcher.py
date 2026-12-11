@@ -2093,6 +2093,8 @@ class TpuRoutedExperts(RoutedExperts):
       if reason is not None:
         raise ValueError(_ring_of_experts_unavailable_message(reason))
     super()._parallelize(parallel_dims)
+    if ep_mesh is not None and isinstance(dispatcher, TpuAllToAllTokenDispatcher):
+      dispatcher.ep_mesh = ep_mesh
     if ep_mesh is not None and callable(getattr(ep_mesh, "get_local_rank", None)):
       if ep_transport in ("ragged_all_to_all", "ring_of_experts", "auto"):
         self._ep_mesh = ep_mesh

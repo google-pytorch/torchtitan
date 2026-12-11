@@ -183,6 +183,7 @@ def build_tt_config(
   config = Qwen35Model.Config(
       vocab_size=geometry.vocab_size,
       dim=geometry.dim,
+      max_context_length=seq_len,
       norm=_offset_norm(geometry.dim),
       tok_embeddings=Embedding.Config(
           num_embeddings=geometry.vocab_size,

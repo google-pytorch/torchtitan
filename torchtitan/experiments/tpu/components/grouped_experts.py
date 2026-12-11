@@ -487,6 +487,10 @@ class TpuGroupedExperts(GroupedExperts):
                 "ep_overflow_mode='chunked' does not support"
                 " use_fp8_grouped_mm=True."
             )
+        if lhs_q_RD is not None and not self.use_fp8_grouped_mm:
+            raise ValueError(
+                "Pre-quantized LHS (lhs_q_RD) requires use_fp8_grouped_mm=True"
+            )
         if not self.use_pallas_grouped_mm:
             w1_EFD, w2_EDF, w3_EFD = (
                 pre_unsharded_weights
@@ -590,6 +594,8 @@ class TpuGroupedExperts(GroupedExperts):
         row_scale_R: torch.Tensor | None = None,
         *,
         pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
+        lhs_q_RD: torch.Tensor | None = None,
+        lhs_scale_R: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the experts on expert-sorted rows.
 
@@ -601,6 +607,10 @@ class TpuGroupedExperts(GroupedExperts):
         # The Qwen TPU recipe uses Pallas because native torch._grouped_mm mode-2
         # dWeight is incorrect at M=4096. See
         # https://github.com/google-pytorch/torch_tpu/issues/2668.
+        if lhs_q_RD is not None and not self.use_fp8_grouped_mm:
+            raise ValueError(
+                "Pre-quantized LHS (lhs_q_RD) requires use_fp8_grouped_mm=True"
+            )
         if not self.use_pallas_grouped_mm:
             if row_scale_R is not None:
                 raise ValueError("row_scale_R requires Pallas grouped matmul")
@@ -698,6 +708,17 @@ class TpuGroupedExperts(GroupedExperts):
                 )
             if row_scale_R is not None and pad_rows:
                 row_scale_R = F.pad(row_scale_R, (0, pad_rows))
+            fp8_extra = {}
+            if lhs_q_RD is not None:
+                if lhs_scale_R is None:
+                    raise ValueError("lhs_q_RD requires lhs_scale_R")
+                if pad_rows:
+                    lhs_q_RD = F.pad(lhs_q_RD, (0, 0, 0, pad_rows))
+                    lhs_scale_R = F.pad(
+                        lhs_scale_R.reshape(-1, 1), (0, 0, 0, pad_rows)
+                    )
+                fp8_extra["lhs_q_RD"] = lhs_q_RD
+                fp8_extra["lhs_scale_R"] = lhs_scale_R
             # Rows past sum(num_tokens_per_expert_E) -- the pad rows and, under
             # EP, the receive buffer's stale tail -- are undefined in the
             # output and sliced off or ignored by combine.
@@ -708,6 +729,7 @@ class TpuGroupedExperts(GroupedExperts):
                 w3_EKN,
                 num_tokens_per_expert_E,
                 row_scale_R=row_scale_R,
+                **fp8_extra,
             )[:num_rows].type_as(x_RD)
         if self.use_pallas_paired_grouped_mm:
             # Every expert kernel gets BF16 weights and returns BF16 dWeights.
@@ -768,11 +790,15 @@ class TpuGroupedExperts(GroupedExperts):
         w3_EKN: torch.Tensor,
         num_tokens_per_expert_E: torch.Tensor,
         row_scale_R: torch.Tensor | None = None,
+        lhs_q_RD: torch.Tensor | None = None,
+        lhs_scale_R: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """SwiGLU experts with every GEMM on FP8 operands (BF16 in and out).
 
         ``row_scale_R`` multiplies each hidden row (in FP32, before its FP8
-        quantization) ahead of W2, as the BF16 path does.
+        quantization) ahead of W2, as the BF16 path does. ``lhs_q_RD`` and
+        ``lhs_scale_R``, when passed from a quantized token dispatch, skip
+        W1/W3's LHS quantization and use ``x_RD`` only to route dInput.
         """
         # Imported lazily: the FP8 kernels pull in tokamax and register custom
         # ops, which costs host memory in every process that imports this
@@ -796,6 +822,8 @@ class TpuGroupedExperts(GroupedExperts):
             fused_lhs_quant=self.fp8_w13_fused_lhs_quant,
             rhs_q=w13_q,
             rhs_scale=w13_scale,
+            lhs_q=lhs_q_RD,
+            lhs_scale=lhs_scale_R,
         )
         fwd_tiling, dlhs_tiling, drhs_tiling = self.fp8_w2_tilings
         w2_q, w2_scale = self._prequantized("fp8_w2")

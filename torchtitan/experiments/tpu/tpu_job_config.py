@@ -77,6 +77,9 @@ class TPUConfig:
   ep_roe_3d_tokens: bool | None = None
   # Override the Ring-of-Experts gather-reduce token block size.
   ep_roe_reduce_block_size: int | None = None
+  # True quantizes tokens row-wise to e4m3 + FP32 scale before the
+  # Ring-of-Experts all-gather and feeds them directly to FP8 experts.
+  ep_quantize_token_all_gather: bool | None = None
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

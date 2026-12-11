@@ -289,6 +289,24 @@ class EpParityDistributedTest(
               "--tpu_config.ep_scale_before_down_proj=True",
           ],
       ),
+      # F4a: quantize tokens to e4m3 + 1D FP32 scale before RoE all-gather.
+      (
+          "_ep2_roe_quant_token_ag",
+          2,
+          [
+              "--tpu_config.ep_transport=ring_of_experts",
+              "--tpu_config.ep_quantize_token_all_gather=True",
+          ],
+      ),
+      (
+          "_ep2_roe_quant_token_ag_scale_before_w2",
+          2,
+          [
+              "--tpu_config.ep_transport=ring_of_experts",
+              "--tpu_config.ep_quantize_token_all_gather=True",
+              "--tpu_config.ep_scale_before_down_proj=True",
+          ],
+      ),
   )
   def test_qwen3_5_moe_fp8_experts_ep_matches_single_device(
       self, ep_degree: int, extra_args: list[str]

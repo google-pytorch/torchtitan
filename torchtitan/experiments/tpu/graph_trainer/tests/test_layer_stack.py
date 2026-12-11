@@ -2095,5 +2095,55 @@ class TestPeriodicMoePipeline(unittest.TestCase):
             )
 
 
+class TestPipelineBarrierDispatch(unittest.TestCase):
+    """`_pipeline_barrier_tie_dispatch` on BF16 and quantized dispatch outputs."""
+
+    def test_bf16_dispatch_matches_plain_tie(self):
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _pipeline_barrier_tie_dispatch,
+        )
+
+        x = torch.randn(8, 16, requires_grad=True)
+        s = torch.randn(8, 2, requires_grad=True)
+        out = _pipeline_barrier_tie_dispatch(2, x, s)
+        self.assertEqual(len(out), 2)
+        self.assertTrue(torch.equal(out[0], x))
+        self.assertTrue(torch.equal(out[1], s))
+
+    def test_quantized_dispatch_routes_carrier_gradient(self):
+        from torchtitan.experiments.tpu.components.token_dispatcher import (
+            _EpGradReduceScatterCarrier,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _pipeline_barrier_tie_dispatch,
+        )
+
+        x = torch.randn(8, 4, 128, dtype=torch.bfloat16, requires_grad=True)
+        carrier = _EpGradReduceScatterCarrier.apply(x, None, None)
+        self.assertEqual(carrier.shape, x.shape)
+        self.assertEqual(carrier.stride(), (0, 0, 0))  # storage-free
+        x_q = torch.zeros(8, 512, dtype=torch.int8)
+        x_scale = torch.ones(8)
+        scores = torch.randn(8, 2, requires_grad=True)
+        normed = torch.randn(8, 512, requires_grad=True)
+        for mode in (0, 1, 2):
+            (q2, s2, c2), sc2, nb2 = _pipeline_barrier_tie_dispatch(
+                mode, (x_q, x_scale, carrier), scores, normed
+            )
+            self.assertFalse(q2.requires_grad)
+            self.assertFalse(s2.requires_grad)
+            self.assertTrue(c2.requires_grad)
+            self.assertTrue(torch.equal(q2, x_q))
+            g = torch.randn(8, 4, 128, dtype=torch.bfloat16)
+            x.grad = scores.grad = normed.grad = None
+            torch.autograd.backward(
+                [c2, sc2.sum(), nb2.sum()], [g, None, None]
+            )
+            # With no EP mesh the carrier's reduce-scatter is the identity.
+            self.assertTrue(torch.equal(x.grad, g))
+            self.assertTrue(torch.equal(scores.grad, torch.ones_like(scores)))
+            self.assertTrue(torch.equal(normed.grad, torch.ones_like(normed)))
+
+
 if __name__ == "__main__":
     absltest.main()

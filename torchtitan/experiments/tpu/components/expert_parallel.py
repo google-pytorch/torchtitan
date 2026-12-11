@@ -41,6 +41,7 @@ def use_expert_parallel(
     paired_grouped_mm: bool | None = None,
     roe_3d_tokens: bool | None = None,
     roe_reduce_block_size: int | None = None,
+    quantize_token_all_gather: bool | None = None,
 ) -> None:
   """Configures a MoE model config for expert parallelism on TPU.
 
@@ -179,11 +180,27 @@ def use_expert_parallel(
           derive_kwargs["roe_3d_tokens"] = roe_3d_tokens
         if roe_reduce_block_size is not None:
           derive_kwargs["roe_reduce_block_size"] = roe_reduce_block_size
+        if quantize_token_all_gather is not None:
+          derive_kwargs["ep_quantize_token_all_gather"] = (
+              quantize_token_all_gather
+          )
         ep_dispatcher = torchtitan.config.derive(
             dispatcher,
             TpuAllToAllTokenDispatcher.Config,
             **derive_kwargs,
         )
+        if (
+            ep_dispatcher.ep_quantize_token_all_gather
+            and isinstance(parent, TpuRoutedExperts.Config)
+            and not (
+                isinstance(parent.inner_experts, TpuGroupedExperts.Config)
+                and parent.inner_experts.use_fp8_grouped_mm
+            )
+        ):
+          raise ValueError(
+              "ep_quantize_token_all_gather requires use_fp8_grouped_mm=True"
+              " on TpuGroupedExperts"
+          )
         if isinstance(parent, TpuRoutedExperts.Config) and (
             parent.scale_before_down_proj
         ):
@@ -223,6 +240,9 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       paired_grouped_mm=getattr(tpu_cfg, "ep_paired_grouped_mm", None),
       roe_3d_tokens=getattr(tpu_cfg, "ep_roe_3d_tokens", None),
       roe_reduce_block_size=getattr(tpu_cfg, "ep_roe_reduce_block_size", None),
+      quantize_token_all_gather=getattr(
+          tpu_cfg, "ep_quantize_token_all_gather", None
+      ),
   )
 
 

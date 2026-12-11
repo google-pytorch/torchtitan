@@ -47,6 +47,7 @@ from torchtitan.experiments.tpu.testing.roe_reference import (
     local_routing,
     ReferenceRoETokenDispatcher,
 )
+from torchtitan.models.common.activation import Softmax
 from torchtitan.models.common.config_utils import (
     make_moe_config,
     make_router_config,
@@ -256,14 +257,14 @@ def _padding_moe(
     dim, hidden, num_experts, top_k, dispatcher_cfg, w, gate_w, num_chunks=1
 ):
   """MoE with ``_SwiGLUExperts`` holding ``w`` and router gate ``gate_w``."""
-  moe = make_moe_config(
+  moe_config = make_moe_config(
       num_experts=num_experts,
       router=make_router_config(
           dim=dim,
           num_experts=num_experts,
           gate_param_init={"weight": torch.nn.init.zeros_},
           top_k=top_k,
-          score_func="softmax",
+          score_func=Softmax.Config(),
       ),
       routed_experts=TpuRoutedExperts.Config(
           inner_experts=GroupedExperts.Config(
@@ -273,7 +274,10 @@ def _padding_moe(
           num_token_chunks=num_chunks,
       ),
       load_balance_coeff=None,
-  ).build()
+  )
+  # The padding skip (sentinel expert id, zeroed rows) is opt-in.
+  moe_config.skip_padding_tokens = True
+  moe = moe_config.build()
   with torch.no_grad():
     moe.router.gate.weight.copy_(gate_w)
   moe.routed_experts.inner_experts = _SwiGLUExperts(*(t.clone() for t in w))

@@ -77,8 +77,10 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     local_reorder,
     stable_grouped_reduce,
 )
+from torchtitan.models.common.activation import Softmax
 from torchtitan.models.common.linear import RouterGateLinear
 from torchtitan.models.common.moe import TokenChoiceTopKRouter
+from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
 
 _TOKENS = 8
 _DIM = 8
@@ -219,15 +221,23 @@ def _router(num_expert_groups: int | None) -> TokenChoiceTopKRouter:
     """Upstream's router: softmax top-2 of 4 experts, optionally in 2 groups.
 
     With groups, the router keeps the best of 2 groups and then takes the
-    top-2 of its experts, so it runs three top-ks in all.
+    top-2 of its experts, so it runs three top-ks in all. Upstream aa41c3de
+    moved node-limited routing to ``DeepSeekV3Router``.
     """
-    return TokenChoiceTopKRouter.Config(
+    if num_expert_groups is None:
+        return TokenChoiceTopKRouter.Config(
+            num_experts=_EXPERTS,
+            gate=RouterGateLinear.Config(in_features=_DIM, out_features=_EXPERTS),
+            top_k=_TOP_K,
+            score_func=Softmax.Config(),
+        ).build()
+    return DeepSeekV3Router.Config(
         num_experts=_EXPERTS,
         gate=RouterGateLinear.Config(in_features=_DIM, out_features=_EXPERTS),
         num_expert_groups=num_expert_groups,
-        num_limited_groups=None if num_expert_groups is None else 1,
+        num_limited_groups=1,
         top_k=_TOP_K,
-        score_func="softmax",
+        score_func=Softmax.Config(),
     ).build()
 
 
@@ -856,13 +866,30 @@ class TestSplashAttentionRegion(unittest.TestCase):
         for name, expected in (
             ("pallas::splash_attn_fwd_0123456789abcdef", True),
             ("pallas::tokamax_splash_attn_fwd", True),
+            ("pallas::mla_splash_attn_fwd", True),
             ("pallas::splash_attn_bwd_0123456789abcdef", False),
             ("pallas::tokamax_splash_attn_bwd", False),
+            ("pallas::mla_splash_attn_bwd", False),
             ("pallas::splash_attn_fwd_0123", False),
             ("other::tokamax_splash_attn_fwd", False),
         ):
             with self.subTest(name=name):
                 self.assertEqual(is_splash_forward_op_name(name), expected)
+
+    def test_mla_output_and_lse_shapes(self) -> None:
+        from torchtitan.experiments.tpu.graph_trainer import (
+            tpu_memory_policy as policy_lib,
+        )
+
+        # The MLA kernel: output (batch, seq, heads * 128), LSE (batch, heads, 1, seq).
+        output = torch.empty(2, 8, 4 * 128, dtype=torch.bfloat16, device="meta")
+        lse = torch.empty(2, 4, 1, 8, dtype=torch.float32, device="meta")
+        self.assertTrue(policy_lib._is_splash_output((output, lse)))
+        # Batch, seq or the singleton dim does not match the output.
+        for shape in ((1, 4, 1, 8), (2, 4, 1, 16), (2, 4, 8, 1)):
+            with self.subTest(lse_shape=shape):
+                lse = torch.empty(shape, dtype=torch.float32, device="meta")
+                self.assertFalse(policy_lib._is_splash_output((output, lse)))
 
     def test_selects_both_layouts_once_per_layer(self) -> None:
         torch.manual_seed(0)

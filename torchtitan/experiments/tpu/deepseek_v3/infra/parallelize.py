@@ -1,6 +1,7 @@
 """Parallelization for DeepSeek-V3 on TPU (eager / per-block compile path)."""
 
 import dataclasses
+import logging
 
 import torch
 from torch import nn
@@ -15,7 +16,8 @@ from torchtitan.experiments.tpu.qwen3_sharding import (
     configure_qwen_simple_fsdp_shard_dims,
 )
 from torchtitan.models.deepseek_v3 import parallelize as dtensor_parallelize
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 
 def configure_deepseek_v3_simple_fsdp_shard_dims(

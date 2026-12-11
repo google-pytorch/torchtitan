@@ -435,6 +435,11 @@ def _qwen38_bf16_champ(
 
   for _, moe, _, _ in base.model_spec.model.traverse(MoE.Config):
     moe.load_balance_coeff = None
+    # The default, stated because the MoE pipelining (`TT_SCAN_MOE_PIPELINE`)
+    # depends on it: with the padding skip on, `LayerStack` turns the pipeline
+    # off. Off, the batch's padding mask only drops padding from the router's
+    # expert counts.
+    moe.skip_padding_tokens = False
 
   for _, dispatcher, _, _ in base.model_spec.model.traverse(
       TpuAllToAllTokenDispatcher.Config

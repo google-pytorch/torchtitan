@@ -227,13 +227,14 @@ def _sort_slots_by_expert(
 ) -> tuple[jax.Array, jax.Array]:
   """Stable sort of the routed slots by expert id, padding routes last.
 
-  A router that masks padding tokens (``padding_mask_T``) marks their routes
-  with an id past the last expert (``num_experts + 1``). They are clamped to the
-  sentinel ``num_experts`` so they sort after every real expert, take no slot
-  in any rank's window and count toward no expert. The packed sort key must
-  also reserve the sentinel's bits: with ``max_key = num_experts - 1`` an id of
-  ``num_experts + 1`` can carry past the 32-bit packed key (e.g. 512 experts
-  and ``2**22 < M <= 2**23`` slots), wrapping a padding route onto expert 1.
+  An MoE that skips padding tokens (``MoE.Config.skip_padding_tokens``) marks
+  their routes with an id past the last expert (``num_experts + 1``). They are
+  clamped to the sentinel ``num_experts`` so they sort after every real expert,
+  take no slot in any rank's window and count toward no expert. The packed sort
+  key must also reserve the sentinel's bits: with ``max_key = num_experts - 1``
+  an id of ``num_experts + 1`` can carry past the 32-bit packed key (e.g. 512
+  experts and ``2**22 < M <= 2**23`` slots), wrapping a padding route onto
+  expert 1.
   Real ids (``< num_experts``) sort exactly as before.
   """
   key_M = jnp.minimum(ids_flat_M.astype(jnp.int32), jnp.int32(num_experts))

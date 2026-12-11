@@ -124,6 +124,19 @@ def _test_ep_ragged_all_to_all(device, rank, world_size, ep_size, mode):
     )
 
 
+_zero_or_empty_receive_buffer = token_dispatcher._receive_buffer
+
+
+def _nan_receive_buffer(src, output_rows, uninitialized):
+    """``_receive_buffer`` with the uninitialized buffers filled with NaN.
+
+    Shows that nothing reads their unwritten rows (on any device).
+    """
+    if not uninitialized:
+        return _zero_or_empty_receive_buffer(src, output_rows, uninitialized)
+    return src.new_full((output_rows, *src.shape[1:]), float("nan"))
+
+
 def _run_ragged_ep_step(
     device, rank, world_size, mode, capacity_factor, *, uninitialized, poison,
     tokens_3d=False,
@@ -153,9 +166,10 @@ def _run_ragged_ep_step(
     holder = _RankHolder(rank, device)
     dispatcher.bind_ep_rank_holder(holder)
     counts = torch.bincount(expert_ids.reshape(-1), minlength=num_experts)
-    with mock.patch.object(
-        token_dispatcher, "_POISON_UNINITIALIZED_RECEIVE_ROWS", poison
-    ):
+    receive_buffer = (
+        _nan_receive_buffer if poison else token_dispatcher._receive_buffer
+    )
+    with mock.patch.object(token_dispatcher, "_receive_buffer", receive_buffer):
         routed, counts_e, metadata = dispatcher.dispatch(
             x, scores, expert_ids, counts
         )

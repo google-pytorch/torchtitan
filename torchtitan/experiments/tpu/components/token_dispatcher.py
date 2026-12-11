@@ -216,11 +216,6 @@ class _EpReduceScatter(torch.autograd.Function):
     return grad_in, None, None
 
 
-# Test-only: fill the uninitialized receive buffers with NaN instead, so a
-# test shows that nothing reads their unwritten rows (on any device).
-_POISON_UNINITIALIZED_RECEIVE_ROWS = False
-
-
 def _receive_buffer(
     src: torch.Tensor, output_rows: int, uninitialized: bool
 ) -> torch.Tensor:
@@ -235,8 +230,6 @@ def _receive_buffer(
   shape = (output_rows, *src.shape[1:])
   if not uninitialized:
     return src.new_zeros(shape)
-  if _POISON_UNINITIALIZED_RECEIVE_ROWS:
-    return src.new_full(shape, float("nan"))
   if src.device.type == "tpu" and output_rows > 0:
     # pylint: disable=g-import-not-at-top
     from torchtitan.experiments.tpu.kernels.empty_rows import empty_rows

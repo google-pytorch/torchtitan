@@ -1,8 +1,4 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-# All rights reserved.
-#
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
+# Copyright 2026 Google LLC
 
 """Tests for ``kernels/empty_rows.py`` (uninitialized TPU row buffers).
 

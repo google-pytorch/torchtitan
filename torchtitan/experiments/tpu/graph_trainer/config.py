@@ -308,7 +308,15 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # structure plus tensor shapes / dtypes and non-tensor values) to trace,
   # compile and keep. XLA compiles static shapes, so each signature is its own
   # executable. 1 keeps single-shape behavior and rejects a new shape; callers
-  # with a few shape buckets (e.g. RL micro-batch lengths) raise it.
+  # with a few shape buckets (e.g. RL micro-batch lengths) raise it. Non-tensor
+  # input values count too: each distinct value is a separate graph. Each new
+  # signature is traced and compiled lazily at the first step that needs it,
+  # so that step stalls for a full trace + XLA compile, and a cap that is too
+  # low fails only when that signature first appears.
+  # With optimizer_compile='in_graph', each traced shape recompiles the
+  # optimizer; prefer 'separate_graph' for many shapes.
+  # TODO: optionally warm the cache at init from caller-provided example inputs
+  # (see TpuGraphTrainer._select_active_trace).
   max_traced_shapes: int = 1
   # With scan: join each layer's MoE expert weight all-gathers with its
   # preceding GDN/Splash output via an optimization barrier so the gathers
@@ -403,10 +411,16 @@ def _validate_max_traced_shapes(config: "TpuGraphTrainer.Config") -> None:
         f"{compile_config.max_traced_shapes}"
     )
   if compile_config.precompile_artifact_dir and compile_config.max_traced_shapes > 1:
+    # TODO: allow this once a precompile artifact records the input signature
+    # it was traced for, so each cache miss loads only a matching artifact and
+    # traces other signatures in-process (google-pytorch/torchtitan#335). Then
+    # store one artifact per trace cache key, plus the compiled TPU executable,
+    # so restarts skip the XLA compile as well.
     raise ValueError(
         "compile.max_traced_shapes > 1 does not support "
         "compile.precompile_artifact_dir"
     )
+
 
 def validate_graph_split_pin_options(graph_split: GraphSplitterConfig) -> None:
   """Validates the opt-in barrier pin options of ``GraphSplitterConfig``.

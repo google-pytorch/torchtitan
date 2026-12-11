@@ -77,6 +77,12 @@ class TPUConfig:
   ep_roe_3d_tokens: bool | None = None
   # Override the Ring-of-Experts gather-reduce token block size.
   ep_roe_reduce_block_size: int | None = None
+  # Let `--compile.use-scan-layers` run with context parallelism (CP > 1).
+  # Off by default: the scan guard refuses CP because CP under scan has not
+  # been validated on every model. Turn it on only for a model whose layers
+  # handle CP inside the scan body (Qwen3.5 also needs the layer-stack CP
+  # change from google-pytorch/torchtitan#246). TP and PP stay refused.
+  scan_allow_cp: bool = False
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

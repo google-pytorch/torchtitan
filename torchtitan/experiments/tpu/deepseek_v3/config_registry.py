@@ -23,6 +23,7 @@ from torchtitan.experiments.tpu.components.datasets import (
 )
 from torchtitan.experiments.tpu.components.expert_parallel import (
     enable_expert_parallel,
+    tune_expert_parallel,
 )
 from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExperts,
@@ -248,6 +249,23 @@ def graph_trainer_deepseek_v3_debugmodel_tokamax() -> TpuGraphTrainer.Config:
   split.backward_partition_mode = "by_layer"
   split.backward_layers_per_executable = 1
   split.cpu_offload_prefetch_executables = 1
+  return config
+
+
+def graph_trainer_deepseek_v3_debugmodel_tokamax_scan() -> (
+    TpuGraphTrainer.Config
+):
+  """``graph_trainer_deepseek_v3_debugmodel_tokamax`` run as two scans.
+
+  Its dense layer and its MoE layers, as the 671B scan recipes, and without
+  the aux loss, as those recipes route (``_set_moe_to_deepseek_v3_routing``).
+  """
+  config = graph_trainer_deepseek_v3_debugmodel_tokamax()
+  _scan_dense_then_moe_layers(config)
+  # The aux loss enters a DP-local mesh in the router, and a scan body cannot
+  # push onto the mesh stack.
+  for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config):
+    moe.router.aux_loss = None
   return config
 
 
@@ -550,6 +568,35 @@ def deepseek_v3_671b_fsdp_scan_4x4x8() -> TpuGraphTrainer.Config:
 def deepseek_v3_671b_fsdp_scan_4x8x8() -> TpuGraphTrainer.Config:
   """``deepseek_v3_671b_fsdp_4x8x8`` with its layers run as two scans."""
   config = deepseek_v3_671b_fsdp_4x8x8()
+  _scan_dense_then_moe_layers(config)
+  return config
+
+
+def deepseek_v3_671b_proxy_scan_ep() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_scan`` (TPU v6e-8) at EP = 8.
+
+  Ring-of-Experts (EP <= top_k = 8), dropless, 4 of the 32 experts per rank.
+  EP is set before the scans because ``tune_expert_parallel`` tunes a
+  graph-split recipe; the scans then replace its graph-split settings and keep
+  its EP settings (``auto`` transport, token chunks, routing weights before W2,
+  collective flags). Only the MoE scan has routed experts.
+  """
+  config = deepseek_v3_671b_proxy()
+  enable_expert_parallel(config, ep_degree=8)
+  tune_expert_parallel(config)
+  _scan_dense_then_moe_layers(config)
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x8x8`` (TPU7x 4x8x8, 512 ranks) at EP = 16.
+
+  Ragged all-to-all (EP > top_k = 8) in 16 chunks, dropless: 16 of the 256
+  experts per rank. Built as ``deepseek_v3_671b_proxy_scan_ep``.
+  """
+  config = deepseek_v3_671b_fsdp_4x8x8()
+  enable_expert_parallel(config, ep_degree=16)
+  tune_expert_parallel(config)
   _scan_dense_then_moe_layers(config)
   return config
 

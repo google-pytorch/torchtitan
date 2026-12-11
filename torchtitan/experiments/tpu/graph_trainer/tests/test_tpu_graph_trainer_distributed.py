@@ -969,6 +969,62 @@ class TpuGraphTrainerDistributedTest(
         in_graph_grad_norm_multi_mesh,
     )
 
+  # Graph-split EP is in
+  # deepseek_v3/tests/test_deepseek_v3_graph_trainer_ep_distributed.py.
+  def test_deepseek_v3_graph_trainer_scan_ep_matches_ep1(self):
+    """Scanned DeepSeek-V3 at EP = 2 and 4 trains to EP = 1's losses.
+
+    The debug model as two scans (the dense layer, then the MoE layers). Only
+    the routed experts' reduction order differs, so the bound is the Qwen3 EP
+    test's 1e-3. EP 2 runs Ring-of-Experts (`auto`, EP <= top_k = 3); EP 4 runs
+    it too, in 4 token chunks: in this test process (not under torchrun) the
+    ragged all-to-all inside a scan body is traced with fake tensors, which its
+    TPU kernel rejects.
+    """
+    tempdir = self.create_tempdir().full_path
+    losses = {}
+    for arm, extra_args in (
+        ("ep1", []),
+        ("ep2", ["--parallelism.expert_parallel_degree=2"]),
+        (
+            "ep4",
+            [
+                "--parallelism.expert_parallel_degree=4",
+                "--tpu_config.ep_token_chunks=4",
+                "--tpu_config.ep_transport=ring_of_experts",
+            ],
+        ),
+    ):
+      path = os.path.join(tempdir, f"{arm}.json")
+      self._test_train_distributed(
+          config_args=_train_args(
+              "torchtitan.experiments.tpu.deepseek_v3",
+              "graph_trainer_deepseek_v3_debugmodel_tokamax_scan",
+          )
+          + [
+              "--training.max_context_length=256",
+              "--training.num_tokens_per_microbatch_per_dp_rank=1024",
+          ]
+          + extra_args,
+          data_parallel_shard_degree=-1,
+          tensor_parallel_degree=1,
+          start_trainer=_RecordLosses(path),  # pyrefly: ignore[bad-argument-type]
+          enable_compile=True,
+      )
+      with open(path) as f:
+        losses[arm] = dict(json.load(f))
+    logging.info("DeepSeek-V3 scan GraphTrainer losses by arm: %s", losses)
+    for arm in ("ep2", "ep4"):
+      self.assertEqual(sorted(losses[arm]), [1, 2, 3], msg=arm)
+      for step in (1, 2, 3):
+        msg = f"{arm} step {step}"
+        self.assertTrue(math.isfinite(losses[arm][step]), msg=msg)
+        self.assertLess(
+            abs(losses[arm][step] - losses["ep1"][step]),
+            abs(losses["ep1"][step]) * 1e-3,
+            msg=msg,
+        )
+
 
 if __name__ == "__main__":
   mp.set_start_method("spawn")  # pyrefly: ignore[missing-attribute]

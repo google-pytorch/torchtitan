@@ -314,6 +314,9 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # With the above: minimum gathered tensor size in bytes used as a fallback
   # when scan-body functional_call omits `.moe.` module FQN metadata.
   scan_expert_all_gathers_under_attn_min_bytes: int = 128 * 1024**2
+  # Fold cross-microbatch / cross-chunk `gmm_v2_swiglu` dW13 gradient adds into
+  # `tgmm_v2(..., partial_sum=...)` in backward (top-level and scan bodies).
+  fuse_tgmm_v2_dw_accum: bool = False
   # Explicit Dual-SparseCore collective pinning MLIR pass (TPU v7x).
   dual_sc_collectives: DualSparseCoreConfig = field(
       default_factory=DualSparseCoreConfig

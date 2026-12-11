@@ -80,6 +80,9 @@ class TPUConfig:
   # True quantizes tokens row-wise to e4m3 + FP32 scale before the
   # Ring-of-Experts all-gather and feeds them directly to FP8 experts.
   ep_quantize_token_all_gather: bool | None = None
+  # True quantizes tokens row-wise to e4m3 + FP32 scale before the
+  # ragged_all_to_all dispatch and feeds them directly to FP8 experts.
+  ep_quantize_ragged_all_to_all: bool | None = None
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

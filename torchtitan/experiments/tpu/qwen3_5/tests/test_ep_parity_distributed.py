@@ -307,6 +307,25 @@ class EpParityDistributedTest(
               "--tpu_config.ep_scale_before_down_proj=True",
           ],
       ),
+      # F4b: quantize tokens to int8-bitcast e4m3 + FP32 scale before
+      # ragged_all_to_all dispatch.
+      (
+          "_ep4_ragged_quant_a2a",
+          4,
+          [
+              "--tpu_config.ep_transport=ragged_all_to_all",
+              "--tpu_config.ep_quantize_ragged_all_to_all=True",
+          ],
+      ),
+      (
+          "_ep4_ragged_quant_a2a_scale_before_w2",
+          4,
+          [
+              "--tpu_config.ep_transport=ragged_all_to_all",
+              "--tpu_config.ep_quantize_ragged_all_to_all=True",
+              "--tpu_config.ep_scale_before_down_proj=True",
+          ],
+      ),
   )
   def test_qwen3_5_moe_fp8_experts_ep_matches_single_device(
       self, ep_degree: int, extra_args: list[str]

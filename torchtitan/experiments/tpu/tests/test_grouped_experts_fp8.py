@@ -231,6 +231,168 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     self.assertEqual(seen["lhs_q_shape"], (1024, 256))
     self.assertEqual(seen["lhs_scale_shape"], (1024, 1))
 
+  def test_quantize_ragged_all_to_all_config_and_parity(self):
+    import dataclasses
+    import torchtitan.config
+    from torchtitan.experiments.tpu.components.expert_parallel import (
+        use_expert_parallel,
+    )
+    from torchtitan.experiments.tpu.components.token_dispatcher import (
+        _RaggedAllToAll,
+        _RaggedQuantizedDispatch,
+        TpuAllToAllTokenDispatcher,
+        TpuRoutedExperts,
+        local_reorder,
+    )
+    from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
+        quantize_tokens_rowwise,
+    )
+
+    @dataclasses.dataclass
+    class _FakeModelConfig(torchtitan.config.Configurable.Config):
+      routed: TpuRoutedExperts.Config
+
+    fp8_model = _FakeModelConfig(
+        routed=TpuRoutedExperts.Config(
+            inner_experts=_fp8_experts_config(),
+            token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+                num_experts=4, top_k=2
+            ),
+        )
+    )
+    use_expert_parallel(
+        fp8_model,
+        ep_degree=2,
+        ep_transport="ragged_all_to_all",
+        quantize_ragged_all_to_all=True,
+    )
+    self.assertTrue(fp8_model.routed.token_dispatcher.ep_quantize_ragged_all_to_all)
+
+    bf16_model = _FakeModelConfig(
+        routed=TpuRoutedExperts.Config(
+            inner_experts=TpuGroupedExperts.Config(
+                dim=256,
+                hidden_dim=128,
+                num_experts=4,
+                use_pallas_grouped_mm=True,
+                use_fp8_grouped_mm=False,
+            ),
+            token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+                num_experts=4, top_k=2
+            ),
+        )
+    )
+    with self.assertRaisesRegex(ValueError, "use_fp8_grouped_mm"):
+      use_expert_parallel(
+          bf16_model,
+          ep_degree=2,
+          ep_transport="ragged_all_to_all",
+          quantize_ragged_all_to_all=True,
+      )
+
+    # Eager CPU single-rank parity: forward quantized rows/scales and backward
+    # token & score gradients match BF16 local_reorder + _RaggedAllToAll bit-for-bit.
+    class _FakeMesh:
+      def size(self):
+        return 1
+
+    mesh = _FakeMesh()
+    torch.manual_seed(7)
+    num_tokens, top_k, hidden_dim, num_experts = 12, 2, 128, 4
+    num_routed = num_tokens * top_k
+    output_rows = num_routed + 8  # includes unrouted tail rows
+    expert_ids = torch.randint(0, num_experts, (num_tokens, top_k))
+    counts = torch.bincount(expert_ids.reshape(-1), minlength=num_experts).to(
+        torch.int32
+    )
+    offsets = torch.cumsum(counts, dim=0) - counts
+
+    for bf16_combine in (False, True):
+      x_ref = torch.randn(
+          num_tokens, hidden_dim, dtype=torch.bfloat16, requires_grad=True
+      )
+      scores_ref = torch.randn(
+          num_tokens, top_k, dtype=torch.bfloat16, requires_grad=True
+      )
+      x_q_in = x_ref.detach().clone().requires_grad_(True)
+      scores_q_in = scores_ref.detach().clone().requires_grad_(True)
+
+      routed_ref_ND, tok_idx_ref, scores_sorted_ref = local_reorder(
+          x_ref, scores_ref, expert_ids, top_k, bf16_combine=bf16_combine
+      )
+      dispatched_ref_RD = _RaggedAllToAll.apply(
+          routed_ref_ND,
+          output_rows,
+          offsets,
+          counts,
+          offsets,
+          counts,
+          offsets,
+          counts,
+          offsets,
+          counts,
+          mesh,
+          None,
+      )
+
+      perm_N = torch.argsort(expert_ids.reshape(-1), stable=True)
+      x_q_TD, x_scale_T = quantize_tokens_rowwise(x_q_in)
+      (
+          carrier_RD,
+          lhs_q_RD,
+          lhs_scale_R,
+          tok_idx_q,
+          scores_sorted_q,
+      ) = _RaggedQuantizedDispatch.apply(
+          x_q_in,
+          scores_q_in,
+          x_q_TD,
+          x_scale_T,
+          perm_N,
+          output_rows,
+          offsets,
+          counts,
+          offsets,
+          counts,
+          offsets,
+          counts,
+          offsets,
+          counts,
+          mesh,
+          None,
+          top_k,
+          bf16_combine,
+      )
+
+      ref_q_valid, ref_scale_valid = quantize_tokens_rowwise(
+          dispatched_ref_RD[:num_routed]
+      )
+      self.assertEqual(lhs_q_RD.dtype, torch.int8)
+      self.assertEqual(lhs_scale_R.dtype, torch.float32)
+      self.assertTrue(torch.equal(lhs_q_RD[:num_routed], ref_q_valid))
+      self.assertTrue(
+          torch.equal(lhs_scale_R[:num_routed], ref_scale_valid.unsqueeze(-1))
+      )
+      self.assertTrue(torch.equal(lhs_q_RD[num_routed:], torch.zeros_like(lhs_q_RD[num_routed:])))
+      self.assertTrue(
+          torch.equal(lhs_scale_R[num_routed:], torch.zeros_like(lhs_scale_R[num_routed:]))
+      )
+      self.assertTrue(torch.equal(tok_idx_q, tok_idx_ref))
+      self.assertTrue(torch.equal(scores_sorted_q, scores_sorted_ref))
+      self.assertFalse(lhs_q_RD.requires_grad)
+      self.assertFalse(lhs_scale_R.requires_grad)
+
+      grad_out_RD = torch.randn(output_rows, hidden_dim, dtype=torch.bfloat16)
+      grad_scores_N = torch.randn(num_routed, dtype=torch.bfloat16)
+      torch.autograd.backward(
+          [dispatched_ref_RD, scores_sorted_ref], [grad_out_RD, grad_scores_N]
+      )
+      torch.autograd.backward(
+          [carrier_RD, scores_sorted_q], [grad_out_RD, grad_scores_N]
+      )
+      self.assertTrue(torch.equal(x_q_in.grad, x_ref.grad))
+      self.assertTrue(torch.equal(scores_q_in.grad, scores_ref.grad))
+
 
 if __name__ == "__main__":
   absltest.main()

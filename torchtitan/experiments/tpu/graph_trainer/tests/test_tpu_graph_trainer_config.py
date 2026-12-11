@@ -6,6 +6,7 @@
 
 """Tests for TPU GraphTrainer config conversion."""
 
+import copy
 import dataclasses
 import typing
 from types import SimpleNamespace
@@ -23,6 +24,9 @@ from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConf
 from torchtitan.experiments.jax.jax_job_config import JaxJobConfig
 from torchtitan.experiments.graph_trainer import llama3 as llama3_gt
 from torchtitan.experiments.graph_trainer import qwen3 as qwen3_gt
+from torchtitan.experiments.graph_trainer.deepseek_v3.model import (
+    GraphTrainerDeepSeekV3Model,
+)
 from torchtitan.experiments.graph_trainer.qwen3.model import GraphTrainerQwen3Model
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.graph_trainer.config import (
@@ -46,6 +50,9 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
 from torchtitan.experiments.tpu.graph_trainer.gemma4 import (
     model_registry as tpu_gemma4_graph_registry,
     parallelize_gemma4 as graph_trainer_parallelize_gemma4,
+)
+from torchtitan.experiments.tpu.graph_trainer.deepseek_v3 import (
+    TpuGraphTrainerDeepSeekV3Config,
 )
 from torchtitan.experiments.tpu.graph_trainer.qwen3 import (
     MaxTextTpuGraphTrainerQwen3Model,
@@ -1414,6 +1421,97 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       self.assertNotIn(
           "xla_tpu_offload_gather_to_sparsecore", config.libtpu_init_flags
       )
+
+  @parameterized.named_parameters(
+      # (EP recipe, its EP = 1 recipe, EP degree, token chunks, whether `auto`
+      #  picks Ring-of-Experts: EP <= top_k = 8, else the ragged all-to-all)
+      (
+          "scan_proxy_v6e8",
+          "deepseek_v3_671b_proxy_scan_ep",
+          "deepseek_v3_671b_proxy_scan",
+          8,
+          8,
+          True,
+      ),
+      (
+          "scan_full_4x8x8",
+          "deepseek_v3_671b_fsdp_scan_ep16_4x8x8",
+          "deepseek_v3_671b_fsdp_scan_4x8x8",
+          16,
+          16,
+          False,
+      ),
+  )
+  def test_deepseek_v3_expert_parallel_recipes(
+      self,
+      recipe: str,
+      ep1_recipe: str,
+      ep_degree: int,
+      num_token_chunks: int,
+      ring_of_experts: bool,
+  ) -> None:
+    """The scan EP recipes change only the EP 1 scan recipe's routed experts."""
+    config = getattr(deepseek_v3_config_registry, recipe)()
+    ep1_config = getattr(deepseek_v3_config_registry, ep1_recipe)()
+    model_config = config.model_spec.model
+    self.assertIsInstance(model_config, TpuGraphTrainerDeepSeekV3Config)
+    # The recipe changes the job config only; the model is the EP = 1 one.
+    self.assertEqual(repr(model_config), repr(ep1_config.model_spec.model))
+    upstream = copy.deepcopy(model_config)
+    GraphTrainerDeepSeekV3Model.Config.update_from_config(
+        upstream, config=config
+    )
+
+    model_config.update_from_config(config=config)
+
+    self.assertEqual(config.parallelism.expert_parallel_degree, ep_degree)
+    self.assertEqual(
+        config.parallelism.data_parallel_shard_degree,
+        ep1_config.parallelism.data_parallel_shard_degree,
+    )
+    self.assertEqual(config.tpu_config.ep_token_chunks, num_token_chunks)
+    self.assertFalse(config.compile.compile_grad_norm)
+    for field in ("use_scan_layers", "scan_segment_lengths", "memory_policy"):
+      self.assertEqual(
+          getattr(config.compile, field), getattr(ep1_config.compile, field)
+      )
+    # Same LR schedule as the EP = 1 recipe, so each EP arm and its control
+    # differ only in EP.
+    self.assertEqual(config.lr_scheduler, ep1_config.lr_scheduler)
+    self.assertEqual(
+        config.libtpu_init_flags,
+        tpu_flags.merge_flags(
+            ep1_config.libtpu_init_flags,
+            tpu_flags.SPARSECORE_COLLECTIVE_OFFLOAD,
+            tpu_flags.SPARSECORE_REDUCE_SCATTER_V2,
+            tpu_flags.LAYER_SCHEDULER_FOR_DEPENDENT_COLLECTIVES,
+            tpu_flags.EP_GATHER_COPY_ON_TENSORCORE,
+        ),
+    )
+    moes = [moe for _, moe, _, _ in model_config.traverse(MoE.Config)]
+    self.assertNotEmpty(moes)
+    for moe in moes:
+      experts = moe.routed_experts
+      self.assertIs(type(experts), TpuRoutedExperts.Config)
+      self.assertTrue(experts.scale_before_down_proj)
+      self.assertEqual(experts.num_token_chunks, num_token_chunks)
+      dispatcher = experts.token_dispatcher
+      self.assertIs(type(dispatcher), TpuAllToAllTokenDispatcher.Config)
+      self.assertEqual(dispatcher.ep_transport, "auto")
+      self.assertIsNone(dispatcher.ep_capacity_factor)  # Dropless.
+      self.assertEqual(dispatcher.num_experts % ep_degree, 0)
+      self.assertEqual(ep_degree <= dispatcher.top_k, ring_of_experts)
+    # The rest (dense layers, attention, sigmoid router with route scale 2.5,
+    # shared expert) resolves as upstream's at the same EP degree.
+    without_routed_experts = []
+    for resolved in (model_config, upstream):
+      stripped = copy.deepcopy(resolved)
+      for _, moe, _, _ in stripped.traverse(MoE.Config):
+        moe.routed_experts = None
+      without_routed_experts.append(repr(stripped))
+    self.assertEqual(*without_routed_experts)
+    config.__post_init__()
+    apply_tpu_graph_trainer_model_transforms(config)
 
   def test_fsdp_only_recipe_uses_fused_adamw_and_attention_tuning(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()

@@ -28,7 +28,10 @@ from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
 from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
     ATTENTION_INNER_ATTENTION,
+    GATED_DELTA_CORE,
+    GATED_DELTA_IN_PROJ,
     MOE_EXPERT_COUNTS,
+    REMAT_REGION,
 )
 from torchtitan.models.common.moe import _batch_wise_load_balance_loss
 
@@ -380,6 +383,63 @@ class TestScanRematPolicy(unittest.TestCase):
         # Budget 0: the partitioner saves nothing it can recompute.
         self.assertTrue(captured)
         self.assertTrue(all(budget == 0.0 for budget, _ in captured))
+
+    def test_saves_gated_delta_regions_without_saving_weight_gather(self):
+        """GatedDeltaNet scan regions save their ops while FSDP weight gathers stay recomputed."""
+        for region in (GATED_DELTA_IN_PROJ, GATED_DELTA_CORE):
+            def _term(scores: torch.Tensor, _r: str = region) -> torch.Tensor:
+                with annotate_region(_r):
+                    return torch.cos(scores).sum(dim=-1, keepdim=True)
+
+            want, _ = _run(_legacy, extra=_term)
+            got, captured = _run(_saving(region), extra=_term)
+            ops = _ops(captured[0][1])
+            self.assertNotIn("aten.cos.default", ops, msg=region)
+            # The body's weight matmul (outside the region) is still recomputed.
+            self.assertIn("aten.mm.default", ops, msg=region)
+            self._check_same_grads(got, want)
+
+    def test_tpu_gated_delta_net_annotates_in_proj_outside_weight_access(self):
+        """TpuGatedDeltaNet tags the 6 in_proj linears, not weight reads or out_proj."""
+        # pylint: disable=g-import-not-at-top
+        from torchtitan.experiments.tpu.qwen3_5.config_registry import (
+            graph_trainer_qwen35_moe_debugmodel,
+        )
+        from torchtitan.experiments.tpu.qwen3_5.gated_delta import TpuGatedDeltaNet
+
+        cfg = graph_trainer_qwen35_moe_debugmodel()
+        gdn_cfgs = [
+            m for _, m, _, _ in cfg.model_spec.model.traverse(TpuGatedDeltaNet.Config)
+        ]
+        self.assertTrue(gdn_cfgs)
+        mod = gdn_cfgs[0].build()
+        mod.reset_at_documents = False
+        dim = mod.in_proj_q.in_features
+        v_heads = mod.in_proj_v.out_features // mod.value_head_dim
+        # Stub inner_gated_delta_net so CPU trace exercises only the projection plumbing.
+        class _StubInner(torch.nn.Module):
+            def forward(self, q, k, v, a, b, *args, **kwargs):
+                return v.view(v.shape[0], v_heads, mod.value_head_dim)
+
+        mod.inner_gated_delta_net = _StubInner()
+        x = torch.randn(4, dim)
+        with torch.fx.traceback.preserve_node_meta():
+            gm = make_fx(lambda inp: mod(inp))(x)
+        tagged_mm = [
+            n for n in gm.graph.nodes
+            if n.op == "call_function"
+            and "mm" in str(n.target)
+            and (n.meta.get("custom") or {}).get(REMAT_REGION) == GATED_DELTA_IN_PROJ
+        ]
+        untagged_mm = [
+            n for n in gm.graph.nodes
+            if n.op == "call_function"
+            and "mm" in str(n.target)
+            and (n.meta.get("custom") or {}).get(REMAT_REGION) != GATED_DELTA_IN_PROJ
+        ]
+        # 6 input projections tagged; 1 out_proj untagged.
+        self.assertEqual(len(tagged_mm), 6)
+        self.assertEqual(len(untagged_mm), 1)
 
 
 if __name__ == "__main__":

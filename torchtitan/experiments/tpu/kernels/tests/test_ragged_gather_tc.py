@@ -885,6 +885,59 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
     self.assertFalse(any("index_add" in name for name in op_names))
     self.assertFalse(any("local_scalar_dense" in name for name in op_names))
 
+  @parameterized.parameters(
+      dict(cap_factor=1.5, rank=0),
+      dict(cap_factor=0.6, rank=1),  # capped
+  )
+  def test_roe_row_scales_from_window_matches_gather(self, cap_factor, rank):
+    """``roe_sorted_row_scales`` on vs off: same tables, scales and grads.
+
+    Bitwise: the sort moves the score values without arithmetic, and both
+    backwards are ``_roe_row_scale_bwd``.
+    """
+    self._require_tpu()
+    dev = self.accelerator_device
+    num_experts, ep_size, top_k, g_tokens = 32, 4, 4, 256
+    rng = np.random.default_rng(20 + rank)
+    ids = torch.from_numpy(
+        _make_ids(rng, g_tokens, num_experts, top_k).reshape(-1)
+    ).to(dev)
+    scores = torch.from_numpy(
+        rng.random(g_tokens * top_k).astype(np.float32)
+    ).to(dev)
+    cap = int(np.ceil(cap_factor * g_tokens * top_k / ep_size / 8) * 8)
+    kw = dict(
+        num_experts=num_experts,
+        ep_size=ep_size,
+        top_k=top_k,
+        num_out_tokens=g_tokens,
+        cap=cap,
+        reduce_block_size=48,
+    )
+    ep_rank_1 = torch.tensor([rank], device=dev, dtype=torch.int32)
+    base = ragged_gather_tc.roe_compute_routing(ids, ep_rank_1, **kw)
+    with_scores = ragged_gather_tc.roe_compute_routing(
+        ids, ep_rank_1, scores_flat_M=scores, **kw
+    )
+    self.assertLen(with_scores, 8)
+    for a, b in zip(base, with_scores[:7]):
+      torch.testing.assert_close(b, a, rtol=0, atol=0)
+    window_slot_order_cap, start_count_2 = base[2], base[3]
+
+    grad_R = torch.randn(cap, device=dev, dtype=torch.float32)
+    scores_off = scores.clone().requires_grad_()
+    scales_off = ragged_gather_tc.roe_gather_row_scales(
+        scores_off, window_slot_order_cap, start_count_2
+    )
+    (dscores_off,) = torch.autograd.grad(scales_off, (scores_off,), grad_R)
+    scores_on = scores.clone().requires_grad_()
+    scales_on = ragged_gather_tc.roe_row_scales_from_window(
+        scores_on, with_scores[7], window_slot_order_cap, start_count_2
+    )
+    (dscores_on,) = torch.autograd.grad(scales_on, (scores_on,), grad_R)
+    torch.testing.assert_close(scales_on, scales_off, rtol=0, atol=0)
+    torch.testing.assert_close(dscores_on, dscores_off, rtol=0, atol=0)
+
   def test_packed_row_tile_and_2d_gather_selection(self):
     self.assertEqual(ragged_gather_tc._packed_row_tile(4), 8)
     self.assertEqual(ragged_gather_tc._packed_row_tile(2), 16)
@@ -1587,6 +1640,42 @@ class RoeWindowRoutingTest(parameterized.TestCase):
         np.asarray(base[2][:count]),
         np.asarray(slot_order[start : start + count]),
     )
+
+  @parameterized.parameters(
+      dict(cap_factor=1.5, rank=0),
+      dict(cap_factor=0.6, rank=1),  # capped
+      dict(cap_factor=4.0, rank=2),  # dropless: cap >= M
+  )
+  def test_window_scores_match_gather(self, cap_factor, rank):
+    """The sort-carried window scores equal the row-scale gather, bitwise."""
+    num_experts, ep_size, top_k, g_tokens = 32, 4, 4, 256
+    rng = np.random.default_rng(10 + rank)
+    ids = jnp.asarray(_make_ids(rng, g_tokens, num_experts, top_k).reshape(-1))
+    scores = jnp.asarray(
+        rng.standard_normal(g_tokens * top_k).astype(np.float32)
+    )
+    ep_rank = jnp.asarray([rank], jnp.int32)
+    cap = int(np.ceil(cap_factor * g_tokens * top_k / ep_size / 8) * 8)
+    kw = dict(
+        num_experts=num_experts,
+        ep_size=ep_size,
+        top_k=top_k,
+        num_out_tokens=g_tokens,
+        cap=cap,
+        reduce_block_size=48,
+    )
+    base = ragged_gather_tc._roe_window_routing_metadata(ids, ep_rank, **kw)
+    with_scores = ragged_gather_tc._roe_window_routing_metadata(
+        ids, ep_rank, scores_flat_M=scores, **kw
+    )
+    self.assertLen(base, 7)
+    self.assertLen(with_scores, 8)
+    for a, b in zip(base, with_scores[:7]):
+      np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    count = int(base[3][1])
+    ref = np.zeros((cap,), np.float32)
+    ref[:count] = np.asarray(scores)[np.asarray(base[2][:count])]
+    np.testing.assert_array_equal(np.asarray(with_scores[7]), ref)
 
   def test_window_zero_count_and_empty(self):
     """Handles count == 0 (start == M) and m == 0 without OOB slices."""

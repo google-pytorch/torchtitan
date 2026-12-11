@@ -77,6 +77,10 @@ class TPUConfig:
   ep_roe_3d_tokens: bool | None = None
   # Override the Ring-of-Experts gather-reduce token block size.
   ep_roe_reduce_block_size: int | None = None
+  # True carries the routes' scores through the Ring-of-Experts routing sort
+  # instead of index-gathering the window's scores (see
+  # `TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales`).
+  ep_roe_sorted_row_scales: bool | None = None
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

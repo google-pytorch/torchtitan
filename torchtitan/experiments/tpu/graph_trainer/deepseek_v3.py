@@ -7,9 +7,9 @@ SimpleFSDP policy, as ``graph_trainer/qwen3.py`` does for Qwen3:
   divides the FSDP degree (``configure_deepseek_v3_simple_fsdp_shard_dims``).
 * After it, the split meshes are built and the TPU collectives for non-leading
   shards are installed.
-* A router ``MoELoadBalanceAuxLoss`` gets its batch size (in
-  ``update_from_config``) and reduction meshes, which upstream DeepSeek-V3
-  does not set.
+* A router ``MoELoadBalanceAuxLoss`` gets its reduction meshes, which
+  upstream DeepSeek-V3 does not set (its batch size is set in
+  ``TpuGraphTrainerDeepSeekV3Config.update_from_config``).
 """
 
 import dataclasses

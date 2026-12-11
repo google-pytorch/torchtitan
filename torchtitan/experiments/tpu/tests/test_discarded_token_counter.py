@@ -5,10 +5,15 @@ from absl.testing import parameterized
 import torch
 from torch import nn
 
+from torchtitan.experiments.tpu.components.router import TpuTokenChoiceTopKRouter
 from torchtitan.experiments.tpu.overrides.discarded_token_counter import (
+    TpuDiscardedTokenCounterDeepSeekV3Router,
     TpuDiscardedTokenCounterMoE,
+    TpuDiscardedTokenCounterRouter,
+    TpuDiscardedTokenCounterTpuRouter,
     tpu_discarded_token_counter,
 )
+from torchtitan.models.common.activation import Softmax
 from torchtitan.models.common.config_utils import make_aux_loss_config, make_moe_config
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import (
@@ -18,6 +23,7 @@ from torchtitan.models.common.moe import (
     TokenChoiceTopKRouter,
 )
 from torchtitan.models.common.token_dispatcher import LocalTokenDispatcher
+from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
 
 
 _NUM_EXPERTS, _TOP_K, _DIM = 4, 2, 8
@@ -29,14 +35,21 @@ _BATCH, _SEQ = 2, 6
 _TOKENS = _BATCH * _SEQ
 
 
-def _moe_config(*, load_balance_coeff: float | None) -> MoE.Config:
-  aux = load_balance_coeff is None
+def _moe_config(
+    *,
+    load_balance_coeff: float | None,
+    router_cls=TokenChoiceTopKRouter,
+    aux_loss: bool | None = None,
+) -> MoE.Config:
+  """An MoE config; by default with the fork's aux loss iff there is no coeff."""
+  aux = load_balance_coeff is None if aux_loss is None else aux_loss
   config = make_moe_config(
       num_experts=_NUM_EXPERTS,
       load_balance_coeff=load_balance_coeff,
-      router=TokenChoiceTopKRouter.Config(
+      router=router_cls.Config(
           num_experts=_NUM_EXPERTS,
           top_k=_TOP_K,
+          score_func=Softmax.Config(),
           gate=Linear.Config(
               in_features=_DIM, out_features=_NUM_EXPERTS, bias=False
           ),
@@ -78,7 +91,7 @@ class TpuDiscardedTokenCounterMoETest(parameterized.TestCase):
     moe(torch.randn(_TOKENS, _DIM))
 
     expected = _TOKENS * _TOP_K if coeff is not None else 0
-    self.assertEqual(moe.tokens_per_expert_E.sum().item(), expected)
+    self.assertEqual(moe.router.tokens_per_expert_E.sum().item(), expected)
 
   def test_output_matches_the_base_class(self):
     torch.manual_seed(0)
@@ -90,6 +103,102 @@ class TpuDiscardedTokenCounterMoETest(parameterized.TestCase):
 
     x = torch.randn(_TOKENS, _DIM)
     torch.testing.assert_close(overridden(x), base(x), rtol=0, atol=0)
+
+
+  @parameterized.parameters(
+      (TokenChoiceTopKRouter, TpuDiscardedTokenCounterRouter),
+      # DeepSeek-V3's router subclass, which the 671B scan recipes use.
+      (DeepSeekV3Router, TpuDiscardedTokenCounterDeepSeekV3Router),
+      # The TPU router of `TpuRouterConverter`, which the Qwen3.5 and Qwen3.8
+      # MoE recipes use.
+      (TpuTokenChoiceTopKRouter, TpuDiscardedTokenCounterTpuRouter),
+  )
+  def test_router_counter_is_discarded_for_each_router(
+      self, router_cls, discarding_cls
+  ):
+    """Under scan no router may write the counter it closed over."""
+    torch.manual_seed(0)
+    base = _moe_config(load_balance_coeff=None, router_cls=router_cls).build()
+    for p in base.parameters():
+      nn.init.normal_(p, std=0.02)
+    config = tpu_discarded_token_counter(
+        _moe_config(load_balance_coeff=None, router_cls=router_cls)
+    )
+    self.assertIs(type(config.router), discarding_cls.Config)
+    overridden = config.build()
+    self.assertIs(type(overridden.router), discarding_cls)
+    overridden.load_state_dict(base.state_dict())
+
+    x = torch.randn(_TOKENS, _DIM)
+    torch.testing.assert_close(overridden(x), base(x), rtol=0, atol=0)
+    # Read the buffer itself: the attribute hands out a throwaway.
+    counter = overridden.router._buffers["tokens_per_expert_E"]  # pylint: disable=protected-access
+    self.assertEqual(counter.sum().item(), 0)
+    self.assertEqual(
+        base.router.tokens_per_expert_E.sum().item(), _TOKENS * _TOP_K
+    )
+
+  @parameterized.product(
+      router_cls=(
+          TokenChoiceTopKRouter,
+          DeepSeekV3Router,
+          TpuTokenChoiceTopKRouter,
+      ),
+      aux_loss=(False, True),
+  )
+  def test_router_counter_is_discarded_with_a_padding_mask(
+      self, router_cls, aux_loss
+  ):
+    """Also without an aux loss (counts by `histc`) and with padded tokens."""
+    torch.manual_seed(0)
+    base = _moe_config(
+        load_balance_coeff=None, router_cls=router_cls, aux_loss=aux_loss
+    ).build()
+    for p in base.parameters():
+      nn.init.normal_(p, std=0.02)
+    overridden = tpu_discarded_token_counter(
+        _moe_config(
+            load_balance_coeff=None, router_cls=router_cls, aux_loss=aux_loss
+        )
+    ).build()
+    overridden.load_state_dict(base.state_dict())
+    self.assertEqual(base.router.build_routing_map, aux_loss)
+
+    x = torch.randn(_TOKENS, _DIM)
+    padding_mask = torch.zeros(_TOKENS, dtype=torch.bool)
+    padding_mask[-3:] = True
+    torch.testing.assert_close(
+        overridden(x, padding_mask_T=padding_mask),
+        base(x, padding_mask_T=padding_mask),
+        rtol=0,
+        atol=0,
+    )
+    counter = overridden.router._buffers["tokens_per_expert_E"]  # pylint: disable=protected-access
+    self.assertEqual(counter.sum().item(), 0)
+    # The base router counts the tokens that are not padding.
+    self.assertEqual(
+        base.router.tokens_per_expert_E.sum().item(), (_TOKENS - 3) * _TOP_K
+    )
+
+  def test_tpu_router_keeps_its_gather_option(self):
+    """The discarding TPU router is still a TPU router with `vpu_gather_bwd`."""
+    moe_config = _moe_config(
+        load_balance_coeff=None, router_cls=TpuTokenChoiceTopKRouter
+    )
+    moe_config.router.vpu_gather_bwd = True
+    config = tpu_discarded_token_counter(moe_config)
+    self.assertIsInstance(config.router, TpuTokenChoiceTopKRouter.Config)
+    self.assertTrue(config.router.vpu_gather_bwd)
+    router = config.build().router
+    self.assertIsInstance(router, TpuTokenChoiceTopKRouter)
+    self.assertTrue(router.vpu_gather_bwd)
+
+  def test_bias_scheme_keeps_the_router(self):
+    """With a coefficient the expert-bias hook reads the counter."""
+    config = tpu_discarded_token_counter(
+        _moe_config(load_balance_coeff=1e-3, router_cls=DeepSeekV3Router)
+    )
+    self.assertIs(type(config.router), DeepSeekV3Router.Config)
 
 
 if __name__ == "__main__":

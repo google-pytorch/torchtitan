@@ -27,6 +27,7 @@ bounds on each).
 """
 
 from dataclasses import dataclass, replace
+import logging
 import math
 from typing import Any, Literal, get_args
 import weakref
@@ -76,8 +77,9 @@ from torchtitan.models.common.token_dispatcher import (
     AllToAllTokenDispatcher,
     LocalDispatchMetadata,
 )
-from torchtitan.protocols.model import ModelConfigConverter
-from torchtitan.tools.logging import logger
+from torchtitan.config.transform import ModelConfigConverter
+
+logger = logging.getLogger(__name__)
 
 EpTransport = Literal[
     "all_to_all", "ragged_all_to_all", "ring_of_experts", "auto"
@@ -478,9 +480,9 @@ def _ring_of_experts_unavailable_message(reason: str) -> str:
 class _ScaleRouteWeights(torch.autograd.Function):
   """Scale expert outputs and fuse the FP32 route-score gradient reduction.
 
-  Routes with a zero score (padding under ``padding_mask_T``) produce exact
-  zeros and get zero gradients even if their expert rows are uninitialized (the
-  grouped matmuls skip the padded tail tiles).
+  Routes with a zero score (padding under ``MoE.Config.skip_padding_tokens``)
+  produce exact zeros and get zero gradients even if their expert rows are
+  uninitialized (the grouped matmuls skip the padded tail tiles).
   """
 
   @staticmethod
@@ -984,7 +986,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
   def accepts_padding_sentinel(self, x_TD: torch.Tensor) -> bool:
     """True if this dispatch handles ``padding_mask_T`` padding-sentinel routes.
 
-    Hook called by ``MoE.forward`` under EP when ``padding_mask_T`` is given.
+    Hook called by ``MoE.forward`` under EP when ``padding_mask_T`` is given
+    and ``MoE.Config.skip_padding_tokens`` is set.
     Padded tokens route to expert id ``num_experts + 1``. Local dispatch
     (EP = 1) skips them via the grouped matmuls' tail tiles. The
     Ring-of-Experts transport sorts the sentinel after every real expert
@@ -1004,11 +1007,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     """Returns a TPU hint when ``accepts_padding_sentinel`` is False."""
     transport = self.resolve_ep_transport(x_TD)
     return (
-        f"Resolved EP transport is {transport!r}; padding_mask_T under EP "
-        "requires Ring-of-Experts. Set "
+        f"Resolved EP transport is {transport!r}; skipping padding_mask_T "
+        "padding under EP requires Ring-of-Experts. Set "
         "tpu_config.ep_transport='ring_of_experts' (or 'auto' with "
-        "EP <= top_k on TPU with hidden_dim % 128 == 0), or drop "
-        "padding_mask_T."
+        "EP <= top_k on TPU with hidden_dim % 128 == 0), or unset "
+        "MoE.Config.skip_padding_tokens."
     )
 
   def resolve_ep_transport(self, x_TD: torch.Tensor) -> str:

@@ -59,6 +59,7 @@ from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     gather_like,
     gather_slice,
     plan_stacked_gathers,
+    reduce_max_like,
     ScanFSDPSpec,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
@@ -925,14 +926,17 @@ class LayerStack:
         return extra
 
     def _plan_prequantized_gathers(self, template: nn.Module, layer_shapes):
-        """``(buffer prefix, layer param names, spec, quantize)`` per group.
+        """``(buffer prefix, layer param names, spec, quantize, target_prefix)`` per group.
 
         A submodule of the template opts in with ``scan_prequantize_groups()``
         (buffer prefix -> weight names) and ``scan_prequantize(shard,
-        all_gather)``. A group is used only when every weight in it is sharded
-        whole along the gathered axis 0 (its first per-layer axis) by one
-        group and was not flattened; otherwise the module quantizes the
-        gathered weight itself.
+        all_gather, reduce_amax)``. A group is used when every weight in it is
+        sharded along the same non-column axis by one group: either unflattened
+        with ``0 <= gather_dim < slice_ndim - 1`` (including EP ``gather_dim=1``
+        when ``efsdp * ep > num_experts``), or all flattened in ``layer_shapes``
+        with the same leading dimensions and ``gather_dim == 0`` (reshaped back
+        to ``(*target_prefix, N_total)`` after gathering). Otherwise the module
+        quantizes the gathered weight itself.
         """
         plan = []
         for path, mod in template.named_modules():
@@ -942,25 +946,65 @@ class LayerStack:
             for key, weights in groups_fn().items():
                 names = [f"{path}.{w}" if path else w for w in weights]
                 specs = [self.fsdp_plan.get(_mangle(n)) for n in names]
-                ok = all(
+                if not names or not all(
                     n in self.names
-                    and n not in layer_shapes
                     and s is not None
                     and s.sharded
-                    and s.gather_dim == 0
                     and s.group_name == specs[0].group_name
+                    and s.gather_dim == specs[0].gather_dim
                     for n, s in zip(names, specs)
-                )
-                if not ok:
+                ):
                     logger.warning(
                         "Not pre-quantizing %s.%s in the scan: its weights "
-                        "aren't all sharded on their first axis",
+                        "aren't all sharded on the same axis and group",
                         path,
                         key,
                     )
                     continue
+                gather_dim = specs[0].gather_dim
+                slice_ndims = []
+                for n in names:
+                    holder = self.holder_of(n)
+                    mangled = _mangle(n)
+                    if holder is not None and mangled in holder._parameters:
+                        slice_ndims.append(holder._parameters[mangled].ndim - 1)
+                if slice_ndims and any(
+                    gather_dim < 0 or gather_dim >= nd - 1 for nd in slice_ndims
+                ):
+                    logger.warning(
+                        "Not pre-quantizing %s.%s in the scan: gather_dim=%d "
+                        "shards the trailing column axis",
+                        path,
+                        key,
+                        gather_dim,
+                    )
+                    continue
+                in_layer_shapes = [n in layer_shapes for n in names]
+                target_prefix = None
+                if any(in_layer_shapes):
+                    if not all(in_layer_shapes) or gather_dim != 0:
+                        logger.warning(
+                            "Not pre-quantizing %s.%s in the scan: flattened "
+                            "weights must all be flattened with gather_dim=0",
+                            path,
+                            key,
+                        )
+                        continue
+                    prefixes = {layer_shapes[n][:-1] for n in names}
+                    if len(prefixes) != 1:
+                        logger.warning(
+                            "Not pre-quantizing %s.%s in the scan: flattened "
+                            "weights have mismatched leading shapes %s",
+                            path,
+                            key,
+                            sorted(prefixes),
+                        )
+                        continue
+                    target_prefix = next(iter(prefixes))
                 prefix = f"{path}.{key}" if path else key
-                plan.append((prefix, names, specs[0], mod.scan_prequantize))
+                plan.append(
+                    (prefix, names, specs[0], mod.scan_prequantize, target_prefix)
+                )
         if plan:
             logger.info(
                 "Scan body quantizes and gathers FP8: %s",
@@ -974,8 +1018,9 @@ class LayerStack:
         Like the plain body in ``run`` -- make every row whole with
         ``gather_slice``, run the layer, return a scalar y -- but each group in
         ``prequant`` is also quantized from this rank's shard, gathered in FP8,
-        and passed in as ``<prefix>_q`` / ``<prefix>_scale``. The BF16 gathers
-        stay for their gradient routing.
+        reshaped back to its unflattened leading dims when flattened, and passed
+        in as ``<prefix>_q`` / ``<prefix>_scale``. The BF16 gathers stay for
+        their gradient routing.
         """
 
         def scan_body(carry, slices):
@@ -985,11 +1030,19 @@ class LayerStack:
                 )
                 for name in self.names
             }
-            for prefix, names, spec, quantize in prequant:
+            for prefix, names, spec, quantize, target_prefix in prequant:
                 shard = torch.cat(
                     [slices[_mangle(n)].detach() for n in names], dim=-1
                 )
-                q, scale = quantize(shard, functools.partial(gather_like, spec=spec))
+                all_gather = functools.partial(gather_like, spec=spec)
+                reduce_amax = (
+                    functools.partial(reduce_max_like, spec=spec)
+                    if spec is not None
+                    else None
+                )
+                q, scale = quantize(shard, all_gather, reduce_amax)
+                if target_prefix is not None:
+                    q = q.view((*target_prefix, q.shape[-1]))
                 params[f"{prefix}_q"] = q
                 params[f"{prefix}_scale"] = scale
             out = body(carry, params)

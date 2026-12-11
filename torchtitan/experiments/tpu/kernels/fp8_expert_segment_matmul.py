@@ -60,6 +60,18 @@ def _resolve(tiling: Tiling, k_dim: int, n_dim: int) -> Tiling:
     return tm, tk if tk > 0 else k_dim, tn if tn > 0 else n_dim
 
 
+def _clamp_v1_drhs_tk(tk: int, k_dim: int, m_rows: int) -> int:
+    """Keep tokamax v1 tgmm's subchannel_iters = max(1, tk // M) == 1."""
+    if tk < 2 * m_rows:
+        return tk
+    limit = 2 * m_rows - 1
+    for cand in range((min(tk, limit) // 128) * 128, 0, -128):
+        if k_dim % cand == 0:
+            return cand
+    aligned = (limit // 128) * 128
+    return aligned if aligned > 0 else max(1, m_rows)
+
+
 def quantize_operands(
     lhs: jax.Array, rhs: jax.Array
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
@@ -149,6 +161,8 @@ def fp8_gmm_bwd_quantized(
     drhs_dout, drhs_dout_scale = _quantize(
         jnp.where(routed, dout_f32 * lhs_scale, 0.0), BWD_DTYPE, 0
     )
+    drhs_tm, drhs_tk, drhs_tn = _resolve(drhs_tiling, k_dim, n_dim)
+    drhs_tk = _clamp_v1_drhs_tk(drhs_tk, k_dim, dout.shape[0])
     grad_rhs = call_named(
         tokamax_gmm.tgmm,
         "fp8_moe_tgmm_drhs",
@@ -158,7 +172,7 @@ def fp8_gmm_bwd_quantized(
         precision=_PRECISION,
         # Store in the weight's dtype; autograd would cast to it anyway.
         out_dtype=rhs_dtype,
-        tiling=_resolve(drhs_tiling, k_dim, n_dim),
+        tiling=(drhs_tm, drhs_tk, drhs_tn),
         num_actual_groups=num_groups,
         interpret=interpret,
     )
@@ -692,20 +706,30 @@ def _weight_quant_fp8(w: jax.Array, amax: jax.Array) -> jax.Array:
 
 
 def prequantize_weight_shard(
-    shard: torch.Tensor, all_gather
+    shard: torch.Tensor, all_gather, reduce_amax=None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantizes this rank's weight shard and gathers the FP8 layer.
 
     Args:
-      shard: ``[E_local, K, N]`` this rank's experts of one layer (any float).
-      all_gather: gathers a tensor along dim 0 across the FSDP group.
+      shard: This rank's shard of one layer's expert weight (e.g.
+        ``[E_local, K_shard, N]`` or flattened ``[M_shard, N]``, any float).
+      all_gather: Gathers the quantized shard across the FSDP shard group along
+        its sharded non-column axis.
+      reduce_amax: Optional callable reducing a ``[1, N]`` FP32 column absmax
+        across the FSDP shard group to ``[1, N]``. When omitted, falls back to
+        ``all_gather(local_amax).amax(dim=0, keepdim=True)`` (which assumes
+        ``all_gather`` gathers along dim 0).
 
     Returns:
-      ``(rhs_q [E, K, N] float8_e4m3fn, rhs_scale [1, N] FP32)``, identical to
+      ``(rhs_q float8_e4m3fn, rhs_scale [1, N] FP32)``, identical to
       quantizing the gathered weight with `quantize_operands`.
     """
     shard = shard.detach()
-    amax = all_gather(_weight_col_amax(shard)).amax(dim=0, keepdim=True)
+    local_amax = _weight_col_amax(shard)
+    if reduce_amax is not None:
+        amax = reduce_amax(local_amax)
+    else:
+        amax = all_gather(local_amax).amax(dim=0, keepdim=True)
     rhs_q = all_gather(_weight_quant_fp8(shard, amax))
     rhs_scale = torch.clamp(
         amax / float(jnp.finfo(FWD_DTYPE).max), min=fp8_scale.MIN_SCALE

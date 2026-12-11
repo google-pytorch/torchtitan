@@ -202,6 +202,22 @@ class TestShardDimPicker(unittest.TestCase):
             torch.equal(shard.grad, grad_out.chunk(ranks, dim=2)[0] * ranks)
         )
 
+    def test_native_tpu_ag_dim_alignment_is_dtype_aware(self):
+        # 8-bit FP8 tensors pack 32 rows per TPU sublane tile, so [32, 112, 4096]
+        # (112 % 32 == 16) is aligned for BF16/FP32 (% 8) but not for FP8 (% 32).
+        self.assertTrue(
+            scan_fsdp._is_native_tpu_ag_dim_aligned((32, 112, 4096), 1, itemsize=2)
+        )
+        self.assertFalse(
+            scan_fsdp._is_native_tpu_ag_dim_aligned((32, 112, 4096), 1, itemsize=1)
+        )
+        self.assertTrue(
+            scan_fsdp._is_native_tpu_ag_dim_aligned((16, 224, 4096), 1, itemsize=1)
+        )
+        self.assertTrue(
+            scan_fsdp._is_native_tpu_ag_dim_aligned((32, 32, 7168), 1, itemsize=1)
+        )
+
     def test_mixed_precision_reduces_every_hop_in_reduce_dtype(self):
         # `param_dtype=bf16, reduce_dtype=f32`, with f32 and bf16 master
         # weights. Each hop is its own autograd Function, and autograd casts a

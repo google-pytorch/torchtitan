@@ -477,6 +477,177 @@ class Fp8ExpertSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
         for got, ref in zip(grads, want_grads):
             torch.testing.assert_close(got.cpu(), ref.cpu(), rtol=0, atol=0)
 
+    def test_stale_nan_tail_rows_do_not_poison_grads(self):
+        # Under EP (Ring-of-Experts with roe_zero_pad_tail=False, capped/drop
+        # buffers) or M-tile padding, rows past sum(group_sizes) can hold stale
+        # garbage (including NaN/Inf/huge floats). Neither the valid outputs nor
+        # any weight gradient may be affected.
+        torch.manual_seed(11)
+        valid_sizes = (0, 73, 41, 98, 0, 44)  # sum = 256, padded M = 512
+        valid_count = sum(valid_sizes)
+        m, k, f, d = 512, 256, 256, 256
+        sizes = torch.tensor(valid_sizes, dtype=torch.int32)
+        dev = self.accelerator_device
+
+        lhs_clean = torch.randn(m, k, dtype=torch.bfloat16)
+        lhs_clean[valid_count:] = 0.0
+        w1 = torch.randn(len(valid_sizes), k, f, dtype=torch.bfloat16) * 0.05
+        w3 = torch.randn(len(valid_sizes), k, f, dtype=torch.bfloat16) * 0.05
+        w2 = torch.randn(len(valid_sizes), f, d, dtype=torch.bfloat16) * 0.05
+        dout_clean = torch.randn(m, d, dtype=torch.bfloat16)
+        dout_clean[valid_count:] = 0.0
+
+        lhs_dirty = lhs_clean.clone()
+        lhs_dirty[valid_count : valid_count + 64] = float("nan")
+        lhs_dirty[valid_count + 64 : valid_count + 128] = float("inf")
+        lhs_dirty[valid_count + 128 :] = 1e30
+        dout_dirty = dout_clean.clone()
+        dout_dirty[valid_count : valid_count + 64] = float("nan")
+        dout_dirty[valid_count + 64 : valid_count + 128] = -float("inf")
+        dout_dirty[valid_count + 128 :] = 1e30
+
+        def run(x_in, dy_in):
+            x, a, b, c = self._to_dev(x_in, w1, w3, w2, grad=True)
+            s = sizes.to(dev)
+            gu = fp8_esm.fp8_paired_segment_matmul_pallas_2d(
+                x, a, b, s, split=False, **_TILINGS
+            )
+            out = fp8_esm.fp8_swiglu_segment_matmul_pallas_2d(
+                gu, c, s, **_TILINGS
+            )
+            grads = torch.autograd.grad(out, (x, a, b, c), dy_in.to(dev))
+            return out, grads
+
+        clean_out, clean_grads = run(lhs_clean, dout_clean)
+        dirty_out, dirty_grads = run(lhs_dirty, dout_dirty)
+
+        torch.testing.assert_close(
+            dirty_out[:valid_count].cpu(),
+            clean_out[:valid_count].cpu(),
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            dirty_grads[0][:valid_count].cpu(),
+            clean_grads[0][:valid_count].cpu(),
+            rtol=0,
+            atol=0,
+        )
+        for got_dw, ref_dw in zip(dirty_grads[1:], clean_grads[1:]):
+            self.assertTrue(torch.isfinite(got_dw.float()).all())
+            torch.testing.assert_close(got_dw.cpu(), ref_dw.cpu(), rtol=0, atol=0)
+
+    def test_padding_mask_tail_stays_finite(self):
+        # At EP=1 with padding_mask_T, padded tokens route to a sentinel expert
+        # leaving sum(group_sizes) < M and zero dout on tail rows while v1 GMM
+        # leaves gate_up[valid_count:] uninitialized.
+        torch.manual_seed(12)
+        valid_sizes = (64, 0, 128, 64)  # sum = 256 < M = 512
+        valid_count = sum(valid_sizes)
+        m, f, d = 512, 256, 256
+        gu = torch.randn(m, 2 * f, dtype=torch.bfloat16)
+        gu[valid_count:] = float("nan")
+        w2 = torch.randn(len(valid_sizes), f, d, dtype=torch.bfloat16) * 0.05
+        dout = torch.randn(m, d, dtype=torch.bfloat16)
+        dout[valid_count:] = 0.0
+        sizes = torch.tensor(valid_sizes, dtype=torch.int32)
+        dev = self.accelerator_device
+
+        gu_d, w2_d = self._to_dev(gu, w2, grad=True)
+        out = fp8_esm.fp8_swiglu_segment_matmul_pallas_2d(
+            gu_d, w2_d, sizes.to(dev), **_TILINGS
+        )
+        d_gu, d_w2 = torch.autograd.grad(out, (gu_d, w2_d), dout.to(dev))
+        self.assertTrue(torch.isfinite(out[:valid_count].float()).all())
+        self.assertTrue(torch.isfinite(d_gu[:valid_count].float()).all())
+        self.assertTrue(torch.isfinite(d_w2.float()).all())
+
+    def test_all_zero_group_sizes_stays_finite(self):
+        # An EP rank that receives zero tokens for every local expert must
+        # produce exact all-zero, finite weight gradients even with NaN inputs.
+        torch.manual_seed(13)
+        m, k, n = 256, 256, 256
+        lhs = torch.full((m, k), float("nan"), dtype=torch.bfloat16)
+        rhs = torch.randn(4, k, n, dtype=torch.bfloat16) * 0.05
+        dout = torch.full((m, n), float("nan"), dtype=torch.bfloat16)
+        sizes = torch.zeros(4, dtype=torch.int32)
+        dev = self.accelerator_device
+
+        lhs_d, rhs_d = self._to_dev(lhs, rhs, grad=True)
+        out = fp8_esm.fp8_segment_matmul_pallas_2d(
+            lhs_d, rhs_d, sizes.to(dev), **_TILINGS
+        )
+        _, drhs = torch.autograd.grad(out, (lhs_d, rhs_d), dout.to(dev))
+        self.assertTrue(torch.isfinite(drhs.float()).all())
+        torch.testing.assert_close(
+            drhs.cpu(), torch.zeros_like(rhs), rtol=0, atol=0
+        )
+
+    def test_small_m_with_large_drhs_tk_clamps_cleanly(self):
+        # Small chunks or tests can have drhs_tk >= 2 * M, which would otherwise
+        # trip tokamax v1 tgmm's subchannel_iters != 1 check.
+        lhs, rhs, dout, sizes = self._operands(
+            k=1024, n=256, group_sizes=(0, 64, 64, 128)
+        )
+        lhs_d, rhs_d = self._to_dev(lhs, rhs, grad=True)
+        dev = self.accelerator_device
+        out = fp8_esm.fp8_segment_matmul_pallas_2d(
+            lhs_d,
+            rhs_d,
+            sizes.to(dev),
+            fwd_tiling=(128, 0, 0),
+            dlhs_tiling=(128, 0, 0),
+            drhs_tiling=(128, 1024, 0),
+        )
+        dlhs, drhs = torch.autograd.grad(out, (lhs_d, rhs_d), dout.to(dev))
+        self.assertTrue(torch.isfinite(dlhs.float()).all())
+        self.assertTrue(torch.isfinite(drhs.float()).all())
+
+    def test_prequantize_weight_shard_with_gather_dim_1_and_flattened(self):
+        # Case B (EP > 1 at 512 ranks): sharded along K (gather_dim=1), where
+        # column amax must be reduced across ranks separately from gathering K.
+        torch.manual_seed(14)
+        w = torch.randn(4, 256, 128, dtype=torch.bfloat16) * 0.05
+        (w_d,) = self._to_dev(w)
+        want_q, want_scale = fp8_esm.prequantize_weight_shard(w_d, lambda t: t)
+
+        shard0, shard1 = w_d[:, :128, :].contiguous(), w_d[:, 128:, :].contiguous()
+        # Simulate two ranks holding distinct K halves (dim=1) of the weight.
+        amax_full = torch.maximum(
+            fp8_esm._weight_col_amax(shard0), fp8_esm._weight_col_amax(shard1)
+        )
+        peer_q = fp8_esm._weight_quant_fp8(shard1, amax_full)
+        q_dim1, s_dim1 = fp8_esm.prequantize_weight_shard(
+            shard0,
+            lambda t: torch.cat([t, peer_q], dim=1),
+            reduce_amax=lambda a: torch.maximum(
+                a, fp8_esm._weight_col_amax(shard1)
+            ),
+        )
+        torch.testing.assert_close(s_dim1.cpu(), want_scale.cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(
+            q_dim1.cpu().float(), want_q.cpu().float(), rtol=0, atol=0
+        )
+
+        # Case A (EP=1 flattened 2D): [E*K, N] sharded along dim=0, then viewed.
+        w_flat = w_d.reshape(-1, 128)
+        f0, f1 = w_flat[:512].contiguous(), w_flat[512:].contiguous()
+        peer_flat_q = fp8_esm._weight_quant_fp8(f1, amax_full)
+        q_flat, s_flat = fp8_esm.prequantize_weight_shard(
+            f0,
+            lambda t: torch.cat([t, peer_flat_q], dim=0),
+            reduce_amax=lambda a: torch.maximum(
+                a, fp8_esm._weight_col_amax(f1)
+            ),
+        )
+        torch.testing.assert_close(s_flat.cpu(), want_scale.cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(
+            q_flat.view(4, 256, 128).cpu().float(),
+            want_q.cpu().float(),
+            rtol=0,
+            atol=0,
+        )
+
 
 if __name__ == "__main__":
     absltest.main()

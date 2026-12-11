@@ -343,7 +343,9 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
 
     with torch.device("meta"):
       model = self._qwen3_graph_config(config).model_spec.model.build()
-
+    self.assertEqual(
+        [stack.n_layers for stack in model.layers.stacks], [1, n_layers - 1]
+    )
     self.assertEqual(
         [stack.expert_holder is not None for stack in model.layers.stacks],
         [True, True],
@@ -1309,6 +1311,75 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertLen(moes, len(model_config.layers) - num_dense_layers)
     for moe in moes:
       self.assertIsInstance(moe, TpuDiscardedTokenCounterMoE.Config)
+
+  @parameterized.named_parameters(
+      ("proxy_v6e8", "deepseek_v3_671b_proxy_scan_fp8_experts", 1, 3, 32, -1, 1, False),
+      ("proxy_4x4x4", "deepseek_v3_671b_proxy_scan_4x4x4_fp8_experts", 1, 7, 256, 128, 1, True),
+      ("proxy_ep8_4x4x4", "deepseek_v3_671b_proxy_scan_ep8_4x4x4_fp8_experts", 1, 7, 256, 128, 8, True),
+      ("full_4x4x8", "deepseek_v3_671b_fsdp_scan_4x4x8_fp8_experts", 3, 58, 256, 256, 1, True),
+      ("full_4x8x8", "deepseek_v3_671b_fsdp_scan_4x8x8_fp8_experts", 3, 58, 256, 512, 1, True),
+      ("full_ep8_4x8x8", "deepseek_v3_671b_fsdp_scan_ep8_4x8x8_fp8_experts", 3, 58, 256, 512, 8, True),
+  )
+  def test_deepseek_v3_671b_fp8_expert_recipes(
+      self,
+      recipe: str,
+      num_dense_layers: int,
+      num_moe_layers: int,
+      num_experts: int,
+      fsdp_degree: int,
+      ep_degree: int,
+      fused_lhs_quant: bool,
+  ) -> None:
+    config = getattr(deepseek_v3_config_registry, recipe)()
+    assert config.model_spec is not None
+    model_config = config.model_spec.model
+    self.assertTrue(config.compile.use_scan_layers)
+    self.assertEqual(
+        config.compile.scan_segment_lengths, (num_dense_layers, num_moe_layers)
+    )
+    self.assertEqual(
+        (
+            config.parallelism.data_parallel_shard_degree,
+            config.parallelism.expert_parallel_degree,
+        ),
+        (fsdp_degree, ep_degree),
+    )
+    experts = [
+        e for _, e, _, _ in model_config.traverse(TpuGroupedExperts.Config)
+    ]
+    self.assertLen(experts, num_moe_layers)
+    for e in experts:
+      self.assertEqual(e.num_experts, num_experts)
+      self.assertTrue(e.use_fp8_grouped_mm)
+      self.assertTrue(e.fp8_gather_quantized_weights)
+      self.assertEqual(e.fp8_w13_fused_lhs_quant, fused_lhs_quant)
+      # Every non-zero K/N tile must be a 128-aligned exact divisor of D=7168,
+      # F=2048, or 2F=4096.
+      for (tm, tk, tn), (k_dim, n_dim) in zip(
+          e.fp8_w13_tilings, ((7168, 4096), (4096, 7168), (7168, 4096))
+      ):
+        self.assertEqual(tm % 128, 0)
+        if tk:
+          self.assertEqual(tk % 128, 0)
+          self.assertEqual(k_dim % tk, 0)
+        if tn:
+          self.assertEqual(tn % 128, 0)
+          self.assertEqual(n_dim % tn, 0)
+      for (tm, tk, tn), (k_dim, n_dim) in zip(
+          e.fp8_w2_tilings, ((2048, 7168), (7168, 2048), (2048, 7168))
+      ):
+        self.assertEqual(tm % 128, 0)
+        if tk:
+          self.assertEqual(tk % 128, 0)
+          self.assertEqual(k_dim % tk, 0)
+        if tn:
+          self.assertEqual(tn % 128, 0)
+          self.assertEqual(n_dim % tn, 0)
+    if ep_degree > 1:
+      self.assertFalse(config.compile.compile_grad_norm)
+      self.assertEqual(config.tpu_config.ep_transport, "auto")
+      self.assertEqual(config.tpu_config.ep_capacity_factor, 2.0)
+      self.assertEqual(config.tpu_config.ep_token_chunks, 1)
 
   def test_fsdp_only_recipe_uses_fused_adamw_and_attention_tuning(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()

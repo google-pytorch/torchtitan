@@ -14,22 +14,25 @@ and cluster setup, and the
   AdamW), with `fsdp_reshard_after_forward = "always"`.
 - **8,192 tokens per rank:** 2 sequences of 4,096 tokens
   (`max_context_length = 4096`), 16,384 tokens per chip.
-- **Periodic layer scan:** each layer's output saved
-  (`compile.save_regions = ("layer_output",)`), small scan all-gathers and
-  reduce-scatters bucketed (16 MiB inputs/outputs, 64 MiB buckets).
+- **Periodic layer scan:** each layer's output and Splash attention outputs
+  saved (`compile.save_regions = ("layer_output", "attention.inner_attention")`),
+  small scan all-gathers and reduce-scatters bucketed (16 MiB inputs/outputs,
+  64 MiB buckets).
 - **EP = 16 with Ring-of-Experts, capacity factor 1.05, balanced routing:**
   every token's top-k experts are assigned round-robin, so no route is
   dropped (the closest TorchTitan setting to MaxText's synthetic routing; for
   framework comparisons, not for training). One 8,192-token chunk per rank
   through the 2-microbatch SparseCore || TensorCore MoE pipeline
   (`TT_SCAN_MOE_PIPELINE=3`, `TT_SCAN_MOE_PIPELINE_BARRIERS=2`).
-- **Kernels:** `gmm_v2` / `tgmm_v2` experts with separate w1/w3, and the fused
-  Conv1D + GatedDeltaNet kernel with its Pallas causal-conv1d backward
-  (`TT_FUSED_GDN=1`, `TT_FUSED_GDN_PALLAS_CONV_BWD=1`). The fused GDN kernel
-  needs `gdn_decoupled_conv1d`; launch with `TT_FUSED_GDN=0` to use Tokamax's
+- **Kernels:** `gmm_v2` / `tgmm_v2` experts with fused `w13`
+  (`use_fused_w13 = True`), and the fused Conv1D + GatedDeltaNet kernel with
+  its Pallas causal-conv1d backward (`TT_FUSED_GDN=1`,
+  `TT_FUSED_GDN_PALLAS_CONV_BWD=1`). The fused GDN kernel needs
+  `gdn_decoupled_conv1d`; launch with `TT_FUSED_GDN=0` to use Tokamax's
   GatedDeltaNet instead.
-- **Expert all-gathers** anchored under GatedDeltaNet / Splash in the forward
-  (`compile.scan_expert_all_gathers_under_attn`, 200 MiB size fallback).
+- **Expert all-gather anchoring off**
+  (`compile.scan_expert_all_gathers_under_attn = False`): anchoring under all
+  3 GatedDeltaNet + 1 Splash layers per scan period adds ~100 ms/step on 397B.
 - **MaxText's SparseCore collective flags**, without the SparseCore
   gather/scatter/sort offload settings, and with the latency-hiding layer
   scheduler off (`xla_tpu_enable_latency_hiding_layer_scheduler`): 2% faster
@@ -43,10 +46,16 @@ set in the launch environment win.
 ## Measured numbers
 
 Measured on TPU7x 4x4x8 (128 chips, 256 ranks), median of steps 10-20 of a
-22-step run: **3.19 s/step**, **5,136 tokens/s/chip**, **23.3% MFU**, **44.5 GiB
-HBM**. With the layer scheduler on, the step was 3.27 s (5,010 tokens/s/chip,
-22.8% MFU, 42.7 GiB). With the real router (no forced balance, layer scheduler
-on) the step was 3.58 s/step (20.8% MFU).
+22-step run on `main`:
+
+- **Standalone recipe:** **3.170 s/step**, **5,168 tokens/s/chip**,
+  **23.51% MFU**, **45.4 GiB HBM**.
+- **With Dual-SparseCore pinning (#355):** **3.000 s/step**,
+  **5,461 tokens/s/chip**, **24.80% MFU**, **45.4 GiB HBM**.
+- **With Dual-SC (#355) + `gated_delta.core` save region (#361):**
+  **2.970 s/step**, **5,516 tokens/s/chip**, **25.12% MFU**, **91.4 GiB HBM**.
+- Earlier real-router reference (no forced balance, layer scheduler on,
+  separate w1/w3, no Splash save or Dual-SC): 3.58 s/step (20.8% MFU).
 
 `qwen35_moe_397b_4k_ep16_dropless_benchmark` keeps the previous dropless
 graph-split setup (real router, no capacity factor, 8 token chunks): 10.55%

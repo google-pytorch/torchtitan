@@ -16,7 +16,7 @@ import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, cast, Generic, TypeAlias, TypeVar
+from typing import Any, cast, Generic, Literal, TypeAlias, TypeVar
 
 import torch
 import torch.distributed as dist
@@ -741,6 +741,7 @@ class _BucketPlanningContext(Generic[_ItemT]):
     items: tuple[_ItemT, ...]
     group: _RedistributionGroup
     name: str
+    owner_assignment: Literal["balanced", "contiguous"] = "balanced"
 
 
 @dataclass(slots=True)
@@ -1297,6 +1298,7 @@ def _build_bucket_plans(
                 items=bucket,
                 group=_redistribution_group(spec.mesh),
                 name=spec.name,
+                owner_assignment=spec.owner_assignment,
             )
         )
     contexts = tuple(contexts_list)

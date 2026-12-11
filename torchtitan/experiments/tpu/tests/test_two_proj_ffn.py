@@ -288,3 +288,13 @@ def test_fused_linear_init_repr_is_by_value():
   assert repr(first) == repr(second)
   other = _make_fused_linear_init(torch.nn.init.ones_, torch.nn.init.zeros_)
   assert repr(first) != repr(other)
+
+
+def test_packed_ffn_load_state_dict_ignores_missing_bias_param():
+  upstream, packed = _build_upstream_and_two_proj(bias=False, packed=True)
+  state_dict = {
+      **upstream.state_dict(),
+      "w13.bias": torch.zeros(2, HIDDEN_DIM),
+  }
+  incompatible = packed.load_state_dict(state_dict, strict=False)
+  assert incompatible.unexpected_keys == ["w13.bias"]

@@ -235,7 +235,9 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
       if tensor is None:
         continue
       # `_parameters`, not attribute access: SimpleFSDP gathers on the latter.
-      if tensor.ndim == module.w13._parameters[param_name].ndim + 1:
+      if (
+          param := module.w13._parameters.get(param_name)
+      ) is not None and tensor.ndim == param.ndim + 1:
         state_dict[key] = _gather_dims_01(tensor).flatten(0, 1)
 
   def _w13_forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

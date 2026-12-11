@@ -4,7 +4,7 @@ Qwen3.8 checkpoints use the Qwen3.5 architecture: upstream
 ``torchtitan.models.qwen3_8`` is a version-specific registry over
 ``torchtitan.models.qwen3_5``. Likewise, this package is a registry over the
 upstream ``qwen3_8`` flavors that applies the Qwen3.5 TPU lane
-(``experiments/tpu/qwen3_5``, ``to_tpu_model_spec``): TPU GatedDeltaNet and
+(``experiments/tpu/qwen3_5``, ``to_tpu_model_config``): TPU GatedDeltaNet and
 document-masked SDPA modules, no vision encoder, SimpleFSDP-aware
 parallelization. It imports the Qwen3.5 TPU package because it is the same
 model, not a different one.
@@ -18,13 +18,13 @@ import dataclasses
 
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import,g-bad-import-order
-from torchtitan.experiments.tpu.qwen3_5 import to_tpu_model_spec
+from torchtitan.experiments.tpu.qwen3_5 import to_tpu_model_config
+from torchtitan.experiments.tpu.qwen3_5.model import TpuQwen35Model
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.qwen3_5 import Qwen35Model
 import torchtitan.models.qwen3_8 as upstream_qwen3_8
 from torchtitan.models.qwen3_8 import qwen3_8_configs
 from torchtitan.config.transform import ModelConfigConverter
-from torchtitan.protocols.model_spec import ModelSpec
 
 __all__ = [
     "model_registry",
@@ -107,8 +107,8 @@ def model_registry(
     converters: list[ModelConfigConverter.Config] | None = None,
     num_layers: int | None = None,
     num_experts: int | None = None,
-) -> ModelSpec:
-  """Returns a TPU ``ModelSpec`` for a text-only Qwen3.8 flavor.
+) -> TpuQwen35Model.Config:
+  """Returns a TPU ``TpuQwen35Model.Config`` for a text-only Qwen3.8 flavor.
 
   Args:
     flavor: An upstream Qwen3.8 flavor (``debugmodel``, ``debugmodel_moe``,
@@ -127,24 +127,24 @@ def model_registry(
         "Qwen3.8 on TPU supports only attn_backend='sdpa', got "
         f"{attn_backend!r}"
     )
-  model_spec = upstream_qwen3_8.model_registry(
+  model_config = upstream_qwen3_8.model_registry(
       flavor, seq_len=seq_len, attn_backend="sdpa", converters=converters
   )
-  # `to_tpu_model_spec` turns off the expert-bias balancer because HF
+  # `to_tpu_model_config` turns off the expert-bias balancer because HF
   # checkpoints carry no `expert_bias`. Keep upstream's: its Qwen3.8 recipes
   # train with it.
   balance_coeffs = [
       moe.load_balance_coeff
-      for _, moe, _, _ in model_spec.model.traverse(MoE.Config)
+      for _, moe, _, _ in model_config.traverse(MoE.Config)
   ]
-  model_spec = to_tpu_model_spec(model_spec)
+  tpu_config = to_tpu_model_config(model_config)
   for (_, moe, _, _), coeff in zip(
-      model_spec.model.traverse(MoE.Config), balance_coeffs, strict=True
+      tpu_config.traverse(MoE.Config), balance_coeffs, strict=True
   ):
     moe.load_balance_coeff = coeff
   if num_layers is not None or num_experts is not None:
-    scaled_down(model_spec.model, num_layers=num_layers, num_experts=num_experts)
-  return model_spec
+    scaled_down(tpu_config, num_layers=num_layers, num_experts=num_experts)
+  return tpu_config
 
 
 from .config_registry import *  # pylint: disable=wildcard-import,g-import-not-at-top,g-bad-import-order

@@ -192,7 +192,7 @@ def patch_vllm_for_tpu(vllm_args_path: str) -> None:
 
 @ray.remote
 class RayVLLMGenerator:
-    def __init__(self, config, *, model_spec, model_path, compile_config, max_num_seqs, dump_folder=None, **kwargs):
+    def __init__(self, config, *, model_config, model_path, compile_config, max_num_seqs, dump_folder=None, **kwargs):
         import sys
         # Prevent RecursionError during TorchDynamo AOT tracing on driver/worker
         sys.setrecursionlimit(50000)
@@ -218,7 +218,7 @@ class RayVLLMGenerator:
 
         # Teleport configs to Ray workers using VLLM_ARGS_PATH file
         with open(VLLM_ARGS_PATH, "wb") as f:
-            pickle.dump((model_spec, compile_config, config), f)
+            pickle.dump((model_config, compile_config, config), f)
 
         # [TPU HACK] Monkey patch VLLMGenerator to support Ray weight transfer in engine loop
         import torchtitan.rl.generator as gen_mod
@@ -282,7 +282,7 @@ class RayVLLMGenerator:
 
         self.generator = VLLMGenerator(
             config,
-            model_spec=model_spec,
+            model_config=model_config,
             model_path=model_path,
             compile_config=compile_config,
             max_num_seqs=max_num_seqs,

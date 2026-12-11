@@ -53,12 +53,12 @@ def _placed_671b(world: int):
   dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=world)
   try:
     mesh = init_device_mesh("cpu", (world,), mesh_dim_names=("fsdp",))
-    spec = model_registry(
+    model_config = model_registry(
         "671B",
         converters=config_registry._tpu_moe_converters(),  # pylint: disable=protected-access
     )
     with torch.device("meta"):
-      model = spec.model.build()
+      model = model_config.build()
     parallel_dims = _FakeParallelDims(mesh, world)
     configure_deepseek_v3_simple_fsdp_shard_dims(model, parallel_dims)
     yield apply_simple_fsdp(

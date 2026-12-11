@@ -89,6 +89,12 @@ class TPUTrainer(torchtitan.train.Trainer):
           .build()
           .convert(model_spec.model)
       )
+      if isinstance(job_config, tpu_job_config_module.TPUTrainerConfig):
+        from torchtitan.experiments.tpu.profiling.mfu_flops import maybe_apply_mfu_flops_mode  # pylint: disable=g-import-not-at-top
+
+        model = maybe_apply_mfu_flops_mode(
+            model, job_config.tpu_config.mfu_flops_mode
+        )
       job_config.model_spec = dataclasses.replace(
           model_spec,
           model=model,

@@ -1824,7 +1824,7 @@ def roe_compute_routing(
     return _roe_routing_metadata_scores_tpu(
         ids_flat_M.contiguous(),
         ep_rank_1.contiguous(),
-        scores_flat_M.contiguous(),
+        scores_flat_M.detach().contiguous(),
         num_experts,
         ep_size,
         top_k,

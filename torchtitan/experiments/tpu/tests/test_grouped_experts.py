@@ -96,12 +96,11 @@ def test_model_converter_preserves_config_fields():
 def test_fsdp_recipe_preserves_global_aux_contract_and_selects_tpu_experts():
     config = qwen3_moe_30b_fsdp_only_full_ac_profile()
 
-    assert config.model_spec is not None
-    assert config.model_spec.flavor == "30B-A3B-global-aux"
+    assert config.model is not None
     assert config.metrics.enable_moe_routing
     assert config.training.mixed_precision_reduce == "float32"
     assert config.optimizer.param_groups[0].optimizer_kwargs["lr"] == 3e-4
-    experts = list(config.model_spec.model.traverse(TpuGroupedExperts.Config))
+    experts = list(config.model.traverse(TpuGroupedExperts.Config))
     assert len(experts) == 48
     assert all(expert.use_pallas_grouped_mm for _, expert, _, _ in experts)
     assert all(
@@ -303,7 +302,7 @@ def test_paired_grouped_mm_forwards_tgmm_tile_k(fused_dinput):
 )
 def test_paired_grouped_mm_fused_dinput_override(entry, want):
     """``override.imports`` reaches every TPU expert config; default is off."""
-    model = qwen3_moe_30b_fsdp_only_full_ac_benchmark().model_spec.model
+    model = qwen3_moe_30b_fsdp_only_full_ac_benchmark().model
 
     def values():
         return [

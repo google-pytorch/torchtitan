@@ -224,12 +224,15 @@ def _call_tgmm_v2(
     num_actual_groups: int,
     tile_info: tokamax_gmm_v2.TileSizes | None,
     preferred_element_type: jnp.dtype,
+    partial_sum: jax.Array | None = None,
 ) -> jax.Array:
   kwargs: dict[str, object] = dict(
       preferred_element_type=preferred_element_type,
   )
   if tile_info is not None:
     kwargs["tile_info"] = tile_info
+  if partial_sum is not None:
+    kwargs["partial_sum"] = partial_sum
   return tokamax_tgmm_v2.tgmm_v2(
       lhs, rhs, group_sizes, num_actual_groups=num_actual_groups, **kwargs
   )
@@ -340,6 +343,8 @@ def _gmm_v2_swiglu_bwd_impl(
     w2: jax.Array,
     group_sizes: jax.Array,
     row_scale: jax.Array | None,
+    *,
+    dw13_accum: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
   size_m, d_model = x.shape
   f_dim = w2.shape[1]
@@ -488,6 +493,7 @@ def _gmm_v2_swiglu_bwd_impl(
       num_actual_groups=num_groups,
       tile_info=tgmm_w13,
       preferred_element_type=w13.dtype,
+      partial_sum=dw13_accum,
   )
 
   if fuse_dw2 and hidden_rf is None:
@@ -585,6 +591,23 @@ def _gmm_v2_swiglu_scaled_bwd(
   return dx, dw13, dw2, d_row_scale
 
 
+@pallas.jax_op("tt_experts::gmm_v2_swiglu_scaled_bwd_accum")
+def _gmm_v2_swiglu_scaled_bwd_accum(
+    dout: jax.Array,
+    x: jax.Array,
+    w13: jax.Array,
+    w2: jax.Array,
+    group_sizes: jax.Array,
+    row_scale: jax.Array,
+    dw13_accum: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  dx, dw13, dw2, d_row_scale = _gmm_v2_swiglu_bwd_impl(
+      dout, x, w13, w2, group_sizes, row_scale, dw13_accum=dw13_accum
+  )
+  assert d_row_scale is not None
+  return dx, dw13, dw2, d_row_scale
+
+
 def _setup_scaled_context(ctx, inputs, output):
   del output
   x, w13, w2, group_sizes, row_scale = inputs
@@ -641,6 +664,21 @@ def _gmm_v2_swiglu_bwd(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
   dx, dw13, dw2, _ = _gmm_v2_swiglu_bwd_impl(
       dout, x, w13, w2, group_sizes, row_scale=None
+  )
+  return dx, dw13, dw2
+
+
+@pallas.jax_op("tt_experts::gmm_v2_swiglu_bwd_accum")
+def _gmm_v2_swiglu_bwd_accum(
+    dout: jax.Array,
+    x: jax.Array,
+    w13: jax.Array,
+    w2: jax.Array,
+    group_sizes: jax.Array,
+    dw13_accum: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  dx, dw13, dw2, _ = _gmm_v2_swiglu_bwd_impl(
+      dout, x, w13, w2, group_sizes, row_scale=None, dw13_accum=dw13_accum
   )
   return dx, dw13, dw2
 

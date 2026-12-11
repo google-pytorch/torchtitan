@@ -154,6 +154,83 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     # on FP8 experts alone must work on earlier TPUs too.
     self.assertFalse(_fp8_experts_config().fp8_w13_fused_lhs_quant)
 
+  def test_quantize_token_all_gather_config_and_pre_lhs_padding(self):
+    from dataclasses import dataclass
+    from torchtitan.experiments.tpu.components.expert_parallel import (
+        use_expert_parallel,
+    )
+    from torchtitan.experiments.tpu.components.token_dispatcher import (
+        TpuAllToAllTokenDispatcher,
+        TpuRoutedExperts,
+    )
+    from torchtitan.protocols.module import Module
+
+    @dataclass(kw_only=True)
+    class _ToyModelCfg(Module.Config):
+      routed: TpuRoutedExperts.Config
+
+    # FP8 experts + quantize_token_all_gather=True succeeds.
+    fp8_model = _ToyModelCfg(
+        routed=TpuRoutedExperts.Config(
+            inner_experts=_fp8_experts_config(),
+            token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+                num_experts=4, top_k=2
+            ),
+        )
+    )
+    use_expert_parallel(
+        fp8_model, ep_degree=2, quantize_token_all_gather=True
+    )
+    self.assertTrue(
+        fp8_model.routed.token_dispatcher.ep_quantize_token_all_gather
+    )
+
+    # BF16 experts + quantize_token_all_gather=True raises ValueError.
+    bf16_model = _ToyModelCfg(
+        routed=TpuRoutedExperts.Config(
+            inner_experts=TpuGroupedExperts.Config(
+                dim=256,
+                hidden_dim=128,
+                num_experts=4,
+                use_pallas_grouped_mm=True,
+                use_fp8_grouped_mm=False,
+            ),
+            token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+                num_experts=4, top_k=2
+            ),
+        )
+    )
+    with self.assertRaisesRegex(ValueError, "use_fp8_grouped_mm"):
+      use_expert_parallel(
+          bf16_model, ep_degree=2, quantize_token_all_gather=True
+      )
+
+    # Pre-quantized LHS pads lhs_q_RD and lhs_scale_R alongside x_RD.
+    experts = TpuGroupedExperts(_fp8_experts_config())
+    seen = {}
+
+    def fake_fp8_forward(
+        x, w1, w2, w3, sizes, row_scale_R=None, lhs_q_RD=None, lhs_scale_R=None
+    ):
+      del w1, w2, w3, sizes, row_scale_R
+      seen["x_rows"] = x.shape[0]
+      seen["lhs_q_shape"] = tuple(lhs_q_RD.shape)
+      seen["lhs_scale_shape"] = tuple(lhs_scale_R.shape)
+      return torch.zeros(x.shape[0], 256, dtype=torch.bfloat16)
+
+    x = torch.randn(512, 256, dtype=torch.bfloat16)
+    lhs_q = torch.zeros(512, 256, dtype=torch.int8)
+    lhs_scale = torch.ones(512, 1, dtype=torch.float32)
+    sizes = torch.full((4,), 128, dtype=torch.int32)
+    with mock.patch.object(
+        experts, "_fp8_experts_forward", side_effect=fake_fp8_forward
+    ):
+      out = experts(x, sizes, lhs_q_RD=lhs_q, lhs_scale_R=lhs_scale)
+    self.assertEqual(out.shape, (512, 256))
+    self.assertEqual(seen["x_rows"], 1024)
+    self.assertEqual(seen["lhs_q_shape"], (1024, 256))
+    self.assertEqual(seen["lhs_scale_shape"], (1024, 1))
+
 
 if __name__ == "__main__":
   absltest.main()

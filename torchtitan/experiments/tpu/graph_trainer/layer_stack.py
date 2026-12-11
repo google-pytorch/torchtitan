@@ -162,6 +162,66 @@ def _pipeline_barrier_tie(
     return _PipelineBarrierBidirectional.apply(*tensors)
 
 
+class _PipelineBarrierWithCarrier(torch.autograd.Function):
+    """Pipeline barrier for a quantized ``(x_q, x_scale, carrier)`` dispatch.
+
+    Forward ties ``x_q``, ``x_scale`` and ``tensors`` (the int8/FP32 token
+    gathers are marked non-differentiable). ``carrier`` is a storage-free
+    gradient stand-in (``_EpGradReduceScatterCarrier``): it passes through the
+    forward untouched, since a forward barrier would materialize it, and with
+    ``mode >= 2`` its gradient joins the mirrored backward barrier, so the EP
+    reduce-scatter it feeds stays in the dispatch stage.
+    """
+
+    @staticmethod
+    def forward(ctx, mode, carrier, *tensors):
+        ctx.mode = mode
+        if len(tensors) >= 2 and _can_emit_tpu_barrier(tensors[0]):
+            out = tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
+        else:
+            out = tensors
+        non_diff = [o for t, o in zip(tensors, out) if not t.requires_grad]
+        if non_diff:
+            ctx.mark_non_differentiable(*non_diff)
+        return (carrier.view_as(carrier), *out)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        grads = list(grads)
+        if ctx.mode >= 2:
+            active_idx = [
+                i for i, g in enumerate(grads) if isinstance(g, torch.Tensor)
+            ]
+            if len(active_idx) >= 2 and _can_emit_tpu_barrier(
+                grads[active_idx[0]]
+            ):
+                tied = list(
+                    torch.tpu.ops.optimization_barrier(
+                        [grads[i] for i in active_idx]
+                    )
+                )
+                for idx, val in zip(active_idx, tied):
+                    grads[idx] = val
+        return (None, *grads)
+
+
+def _pipeline_barrier_tie_dispatch(
+    mode: int, x_all: Any, *rest: torch.Tensor
+) -> tuple[Any, ...]:
+    """`_pipeline_barrier_tie` for a dispatch stage's gathered tokens.
+
+    ``x_all`` is the BF16 all-gather output, or the quantized
+    ``(x_q, x_scale, carrier)`` tuple of ``ep_quantize_token_all_gather``.
+    """
+    if not isinstance(x_all, tuple):
+        return _pipeline_barrier_tie(mode, x_all, *rest)
+    if mode <= 0:
+        return (x_all, *rest)
+    x_q, x_scale, carrier = x_all
+    tied = _PipelineBarrierWithCarrier.apply(mode, carrier, x_q, x_scale, *rest)
+    return ((tied[1], tied[2], tied[0]), *tied[3:])
+
+
 @dataclasses.dataclass(frozen=True)
 class _MoePipelinePlan:
     mode: int
@@ -500,7 +560,7 @@ def _run_moe_pipelined_layers(
                 )
             )
             if plan.barriers > 0:
-                x_all_a, scores_all_a, normed_b = _pipeline_barrier_tie(
+                x_all_a, scores_all_a, normed_b = _pipeline_barrier_tie_dispatch(
                     plan.barriers, x_all_a, scores_all_a, normed_b
                 )
             # Stage 3: mb1 pure-SC Dispatch AG || mb0 pure-TC (routing+gather+GMM+reduce)
@@ -515,7 +575,7 @@ def _run_moe_pipelined_layers(
                 experts_params=experts_params,
             )
             if plan.barriers > 0:
-                x_all_b, scores_all_b, partial_a = _pipeline_barrier_tie(
+                x_all_b, scores_all_b, partial_a = _pipeline_barrier_tie_dispatch(
                     plan.barriers, x_all_b, scores_all_b, partial_a
                 )
             # Stage 4: mb0 pure-SC Combine RS || mb1 pure-TC (routing+gather+GMM+reduce)

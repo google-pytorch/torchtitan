@@ -626,6 +626,8 @@ class TpuGraphTrainer(GraphTrainer):
                         module=model,
                         prepare_inputs=self._prepare_trace_inputs,
                         prepare_call_inputs=self._prepare_trace_call_inputs,
+                        # A Python stack per node is ~25-30% of the trace.
+                        record_stack_traces=False,
                     )(
                         inputs,
                         labels,
@@ -756,6 +758,7 @@ class TpuGraphTrainer(GraphTrainer):
                 self._traced_step = minimal_fx_tracer(
                     fwd_bwd_adamw,
                     module=model,
+                    record_stack_traces=False,
                 )(
                     inputs,
                     labels,

@@ -41,8 +41,10 @@ from torchtitan.tools.logging import logger
 __all__ = [
     "ScanFSDPSpec",
     "configure_simple_fsdp_shard_dims",
+    "gather_like",
     "gather_slice",
     "plan_stacked_gathers",
+    "reduce_max_like",
 ]
 
 
@@ -136,17 +138,21 @@ def _resolve_tpu_group(group: Any, tag: str = "") -> tuple[int, str] | None:
         return None
 
 
-def _is_native_tpu_ag_dim_aligned(shape: tuple[int, ...], gather_dim: int) -> bool:
+def _is_native_tpu_ag_dim_aligned(
+    shape: tuple[int, ...], gather_dim: int, itemsize: int = 2
+) -> bool:
     """Checks TPU SparseCore tile alignment for native non-leading all-gather.
 
     Only targets large 3-D expert weight shards ``[E, D_shard, F]`` (``gather_dim=1``)
     so tiny 4-D params like ``conv1d`` weights ``[1, 2, 1, 4]`` stay on the
     ``funcol`` path where ``bucket_all_gathers`` packs them into a single async AG.
+    8-bit tensors (FP8) pack 32 rows per sublane tile on TPU; wider dtypes use 8.
     """
+    sublane = 32 if itemsize == 1 else 8
     return (
         len(shape) == 3
         and gather_dim == 1
-        and shape[1] % 8 == 0
+        and shape[1] % sublane == 0
         and shape[2] % 128 == 0
         and shape[0] * shape[1] * shape[2] >= 1024 * 1024
     )
@@ -188,7 +194,9 @@ def _movedim_all_gather_tensor(
         gather_dim != 0
         and os.environ.get("TT_SCAN_NATIVE_AG_DIM", "0") == "1"
         and self.device.type == "tpu"
-        and _is_native_tpu_ag_dim_aligned(tuple(self.shape), gather_dim)
+        and _is_native_tpu_ag_dim_aligned(
+            tuple(self.shape), gather_dim, self.element_size()
+        )
         and hasattr(getattr(torch.ops, "tpu", None), "_all_gather_dim")
     ):
         resolved = _resolve_tpu_group(group, tag)
@@ -266,12 +274,21 @@ funcol.reduce_scatter_tensor = _movedim_reduce_scatter_tensor
 def gather_like(x: torch.Tensor, spec: ScanFSDPSpec) -> torch.Tensor:
     """All-gathers ``x`` as ``gather_slice`` gathers a sharded layer, no grad.
 
-    For tensors derived from a shard -- e.g. its FP8 bits or per-column
-    amax -- that must be gathered across the same group along the same axis.
-    Takes the already-resolved ``spec.group``, like ``gather_slice``, since the
-    body must not resolve group names itself.
+    For tensors derived from a shard -- e.g. its FP8 bits -- that must be
+    gathered across the same group along ``spec.gather_dim``. Takes the
+    already-resolved ``spec.group``, like ``gather_slice``, since the body must
+    not resolve group names itself.
     """
     return _movedim_all_gather_tensor(x, spec.gather_dim, spec.group)
+
+
+def reduce_max_like(x: torch.Tensor, spec: ScanFSDPSpec) -> torch.Tensor:
+    """All-reduces ``x`` with elementwise max across ``spec.group``, no grad.
+
+    Used for per-column FP8 absmax scales ``[1, N]`` whose reduction axis is
+    independent of ``spec.gather_dim``.
+    """
+    return funcol.wait_tensor(funcol.all_reduce(x, "max", spec.group))
 
 
 def gather_slice(shard: torch.Tensor, spec: ScanFSDPSpec | None) -> torch.Tensor:

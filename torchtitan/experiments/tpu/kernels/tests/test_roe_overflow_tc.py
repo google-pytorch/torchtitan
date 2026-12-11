@@ -271,6 +271,108 @@ class RoEOverflowTailTpuTest(base_device_test.BaseAcceleratorDeviceTest):
       self.assertTrue(torch.isfinite(got_cpu).all(), name)
       self.assertLess(_relative_l2_error(got_cpu, want), 2e-2, name)
 
+  @parameterized.named_parameters(
+      ("no_overflow", "none", False),
+      ("several_windows", "several", False),
+      ("several_windows_sinks", "several", True),
+  )
+  def test_prequantized_fp8_weights_match_dequantized_reference(
+      self, windows, with_sinks
+  ):
+    """Pre-quantized FP8 overflow tail dequantizes in-loop and ignores BF16 weights."""
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels.roe_overflow_tc import (
+        roe_overflow_tail,
+    )
+
+    dev = self.accelerator_device
+    c = _case(0, windows=windows)
+    x_bf16 = c["x_all"].bfloat16()
+    partial_bf16 = c["partial"].bfloat16()
+    w1, w3, w2 = [c[k].bfloat16() for k in ("w1", "w3", "w2")]
+    grad_out = torch.randn(
+        partial_bf16.shape, generator=torch.Generator().manual_seed(1)
+    ).bfloat16()
+
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    w13_f = torch.cat([w1, w3], dim=-1).float()
+    w13_scale = (
+        (w13_f.abs().amax(dim=(0, 1)) / fp8_max).clamp(min=1e-12).reshape(1, -1)
+    )
+    w13_q = (w13_f / w13_scale.reshape(1, 1, -1)).to(torch.float8_e4m3fn)
+    w2_f = w2.float()
+    w2_scale = (
+        (w2_f.abs().amax(dim=(0, 1)) / fp8_max).clamp(min=1e-12).reshape(1, -1)
+    )
+    w2_q = (w2_f / w2_scale.reshape(1, 1, -1)).to(torch.float8_e4m3fn)
+
+    # NaN-filled BF16 dummy weights prove the TPU op never reads BF16 values.
+    nan_weights = [torch.full_like(w, float("nan")) for w in (w1, w3, w2)]
+    leaves = [
+        t.to(dev).requires_grad_()
+        for t in (partial_bf16, x_bf16, c["scores"], *nan_weights)
+    ]
+    sinks = (
+        [
+            torch.zeros(w.shape, dtype=torch.float32, device=dev).requires_grad_()
+            for w in (w1, w3, w2)
+        ]
+        if with_sinks
+        else []
+    )
+    prequant = (
+        w13_q.to(dev),
+        w13_scale.to(dev),
+        w2_q.to(dev),
+        w2_scale.to(dev),
+    )
+    out = roe_overflow_tail(
+        leaves[0],
+        _routing(c, leaves[1], leaves[2], dev),
+        tuple(leaves[3:]),
+        "silu",
+        weight_grad_sinks=tuple(sinks) if with_sinks else None,
+        prequantized_weights=prequant,
+    )
+    grads = torch.autograd.grad(
+        out, leaves + sinks, grad_out.to(dev), allow_unused=True
+    )
+    out_cpu = out.detach().cpu()
+    self.assertTrue(torch.isfinite(out_cpu.float()).all())
+    if windows == "none":
+      torch.testing.assert_close(out_cpu, partial_bf16, rtol=0, atol=0)
+      for g_t in grads[1:]:
+        if g_t is not None:
+          self.assertFalse(g_t.detach().cpu().float().any())
+      return
+
+    w1_dq, w3_dq = (w13_q.float() * w13_scale.reshape(1, 1, -1)).chunk(2, dim=-1)
+    w2_dq = w2_q.float() * w2_scale.reshape(1, 1, -1)
+    ref_leaves = [
+        t.float().requires_grad_()
+        for t in (partial_bf16, x_bf16, c["scores"], w1_dq, w3_dq, w2_dq)
+    ]
+    ref = overflow_tail_reference(
+        ref_leaves[0],
+        _routing(c, ref_leaves[1], ref_leaves[2], "cpu"),
+        tuple(ref_leaves[3:]),
+        "silu",
+    )
+    ref_grads = torch.autograd.grad(ref, ref_leaves, grad_out.float())
+    self.assertLess(_relative_l2_error(out_cpu, ref.detach()), 2e-2)
+    dw_got = grads[6:] if with_sinks else grads[3:6]
+    if with_sinks:
+      for g_w in grads[3:6]:
+        self.assertIsNone(g_w)
+    for name, got, want in zip(
+        ("d_partial", "dx", "d_scores", "dw1", "dw3", "dw2"),
+        (*grads[:3], *dw_got),
+        ref_grads,
+    ):
+      got_cpu = got.detach().cpu()
+      self.assertTrue(torch.isfinite(got_cpu.float()).all(), name)
+      self.assertLess(_relative_l2_error(got_cpu, want), 2e-2, name)
+
 
 if __name__ == "__main__":
   absltest.main()

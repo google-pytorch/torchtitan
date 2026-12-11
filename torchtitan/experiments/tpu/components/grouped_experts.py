@@ -482,11 +482,6 @@ class TpuGroupedExperts(GroupedExperts):
         EP path passes its per-chunk view so the gradients accumulate with the
         chunk-0 experts'); otherwise ``unshard_weights`` runs here.
         """
-        if self.use_fp8_grouped_mm:
-            raise NotImplementedError(
-                "ep_overflow_mode='chunked' does not support"
-                " use_fp8_grouped_mm=True."
-            )
         if not self.use_pallas_grouped_mm:
             w1_EFD, w2_EDF, w3_EFD = (
                 pre_unsharded_weights
@@ -573,6 +568,23 @@ class TpuGroupedExperts(GroupedExperts):
         )
 
         return prequantize_weight_shard(shard, all_gather)
+
+    def overflow_tail_prequantized_weights(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """``(w13_q, w13_scale, w2_q, w2_scale)`` when FP8 scan gathers are live.
+
+        Lets ``ep_overflow_mode="chunked"`` dequantize the pre-quantized FP8
+        weights inside its overflow loop instead of reading the BF16 weights
+        in forward, keeping the BF16 forward all-gathers dead for XLA DCE.
+        """
+        if not self.use_fp8_grouped_mm:
+            return None
+        w13_q, w13_scale = self._prequantized("fp8_w13")
+        w2_q, w2_scale = self._prequantized("fp8_w2")
+        if w13_q is None or w2_q is None:
+            return None
+        return w13_q, w13_scale, w2_q, w2_scale
 
     def _prequantized(
         self, key: str

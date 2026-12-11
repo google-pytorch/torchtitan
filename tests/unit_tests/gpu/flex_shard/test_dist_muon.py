@@ -26,8 +26,8 @@ from torchtitan.components.optimizer.utils import (
 from torchtitan.distributed.flex_shard import (
     BlockShard,
     BucketConfig,
-    build_dist_muon,
     ComputeLayout,
+    DistMuon,
     Owned,
 )
 from torchtitan.distributed.flex_shard.dist_muon import (
@@ -76,7 +76,7 @@ class TestDistMuon(DTensorTestBase):
         ):
             redistributed_fqn = "layers.0.redistributed"
             local_blocks_fqn = "layers.0.local_blocks"
-            return build_dist_muon(
+            return DistMuon(
                 [
                     {
                         "params": [redistributed, local_blocks],
@@ -88,14 +88,16 @@ class TestDistMuon(DTensorTestBase):
                         shardings_by_mesh_axis={
                             "dp_shard": Owned(),
                         },
+                        compute_dtype=torch.bfloat16,
                     ),
                     local_blocks_fqn: ComputeLayout(
                         shardings_by_mesh_axis={
                             "dp_shard": BlockShard(
                                 dim=0,
-                                block_size=matrix_rows,
+                                block_sizes=(matrix_rows,),
                             )
                         },
+                        compute_dtype=torch.bfloat16,
                     ),
                 },
                 bucket_configs=[
@@ -281,7 +283,7 @@ class TestDistMuonInitialExpertStorageContract(DTensorTestBase):
         fqn = "layers.0.routed_experts.inner_experts.w1_EFD"
 
         def make_optimizer(param, shard_order_by_tensor_dim):
-            return build_dist_muon(
+            return DistMuon(
                 [{"params": [param], "param_names": [fqn]}],
                 lr=lr,
                 weight_decay=weight_decay,
@@ -295,6 +297,7 @@ class TestDistMuonInitialExpertStorageContract(DTensorTestBase):
                             "ep": Shard(0),
                         },
                         shard_order_by_tensor_dim=shard_order_by_tensor_dim,
+                        compute_dtype=torch.bfloat16,
                     )
                 },
                 bucket_configs=[BucketConfig(patterns=(fqn,))],

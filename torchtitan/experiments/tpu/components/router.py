@@ -44,7 +44,7 @@ class _DistinctRowGather(torch.autograd.Function):
 
   The backward builds the ``(T, E)`` gradient as a sum of ``K`` one-hot
   ``where`` masks on the VPU instead of the scatter-add XLA emits for
-  ``gather``'s VJP. With ``one_hot_fwd`` the forward is ``_one_hot_select``
+  ``gather``'s VJP. With ``vpu_gather_fwd`` the forward is ``_one_hot_select``
   instead of a ``gather``. The name refers to the router's top-k ids, which are
   distinct per row; duplicate ids in a row are still handled (their masks add
   up, as in scatter-add).
@@ -52,11 +52,14 @@ class _DistinctRowGather(torch.autograd.Function):
 
   @staticmethod
   def forward(
-      ctx, scores_TE: torch.Tensor, idx_TK: torch.Tensor, one_hot_fwd: bool
+      ctx,
+      scores_TE: torch.Tensor,
+      idx_TK: torch.Tensor,
+      vpu_gather_fwd: bool = False,
   ) -> torch.Tensor:
     ctx.save_for_backward(idx_TK)
     ctx.num_experts = scores_TE.shape[-1]
-    if one_hot_fwd:
+    if vpu_gather_fwd:
       return _one_hot_select(scores_TE, idx_TK)
     return scores_TE.gather(dim=-1, index=idx_TK)
 

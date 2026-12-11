@@ -514,9 +514,9 @@ def test_router_one_hot_select_matches_gather():
     ref_in = scores.clone().requires_grad_()
     ref = ref_in.gather(-1, idx)
     ref.backward(grad)
-    for one_hot_fwd in (False, True):
+    for vpu_gather_fwd in (False, True):
         x = scores.clone().requires_grad_()
-        out = tpu_router._DistinctRowGather.apply(x, idx, one_hot_fwd)
+        out = tpu_router._DistinctRowGather.apply(x, idx, vpu_gather_fwd)
         out.backward(grad)
         assert torch.equal(out, ref)
         assert torch.equal(x.grad, ref_in.grad)

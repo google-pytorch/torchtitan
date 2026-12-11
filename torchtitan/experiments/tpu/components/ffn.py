@@ -271,10 +271,6 @@ class TpuTwoProjFeedForwardConverter(ModelConfigConverter):
     self.packed = config.packed
 
   def convert(self, model_config):
-    # The packed row order would depend on the TP degree, and optimizer moments
-    # are not repacked on load, so keep upstream's layout under TP.
-    if self.tp_degree > 1:
-      return model_config
     target_cls = (
         TpuPackedFeedForward.Config
         if self.packed

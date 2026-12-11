@@ -54,6 +54,7 @@ from typing import Any
 
 import torch
 from torch import nn
+from torch._higher_order_ops.scan import scan_op
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
 from torch.func import functional_call
@@ -2338,6 +2339,12 @@ def _apply_stacked_layers(
                 "scanned decoder layers need the scan backward patch and it did"
                 " not install; the warning above says which case this is."
             )
+        # Let scan run under torch.autocast("tpu"), as PyTorch already does for
+        # CUDA; autocast still casts the ops inside the body. Remove once
+        # PyTorch's HOP fallthrough list includes AutocastPrivateUse1.
+        autocast_tpu = torch._C.DispatchKey.AutocastPrivateUse1
+        if autocast_tpu not in scan_op.py_kernels:
+            scan_op.fallthrough(autocast_tpu)
 
     # Only a rewritten model calls its layers container. A stock `Decoder`
     # loops over the layers directly, so it would ignore the stacks and

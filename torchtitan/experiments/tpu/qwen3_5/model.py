@@ -115,9 +115,9 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
       attention_masks: Qwen35AttentionMaskDict | None,
       positions: torch.Tensor | None = None,
       *,
+      padding_mask: torch.Tensor | None = None,
       full_positions: torch.Tensor | None = None,
       full_segment_ids: torch.Tensor | None = None,
-      padding_mask: torch.Tensor | None = None,
   ) -> torch.Tensor:
     layer_mask = (
         attention_masks[self.attn_mask_key]
@@ -141,10 +141,7 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
 
     h_TD = self.ffn_norm(x_TD)
     if self.moe_enabled:
-      moe_kwargs = (
-          {"padding_mask_T": padding_mask} if padding_mask is not None else {}
-      )
-      x_TD = x_TD + self.moe(h_TD, **moe_kwargs)
+      x_TD = x_TD + self.moe(h_TD, padding_mask_T=padding_mask)
     else:
       x_TD = x_TD + self.feed_forward(h_TD)
     return x_TD
@@ -183,9 +180,9 @@ class TpuQwen35Model(Qwen35Model):
       *,
       attention_masks: Any = None,
       positions: torch.Tensor | None = None,
+      padding_mask: torch.Tensor | None = None,
       cp_full_positions: torch.Tensor | None = None,
       cp_full_segment_ids: torch.Tensor | None = None,
-      padding_mask: torch.Tensor | None = None,
       **kwargs,
   ):
     """``Qwen35Model.forward`` plus CP document-boundary and MoE padding inputs.
@@ -204,9 +201,11 @@ class TpuQwen35Model(Qwen35Model):
         ``cp_shard``). Used by the full-attention layers.
       padding_mask: Optional bool mask, true for padding tokens of this rank,
         ``[T]`` or ``[B, L]`` (flattened). Passed to the MoE layers as
-        ``padding_mask_T``: they route padding to no expert, so the grouped
-        matmuls skip the padded tail, and zero the padded rows. EP=1, or
-        EP>1 with the TPU Ring-of-Experts transport; other EP transports raise
+        ``padding_mask_T``: they drop padding from the router's expert counts
+        and aux loss, as upstream. With ``MoE.Config.skip_padding_tokens`` they
+        also route padding to no expert, so the grouped matmuls skip the padded
+        tail, and zero the padded rows: EP=1, or EP>1 with the TPU
+        Ring-of-Experts transport; other EP transports raise
         NotImplementedError. Under Ring-of-Experts EP, padded tokens are still
         all-gathered and reduce-scattered; only their expert compute and
         overflow work is skipped.
@@ -231,12 +230,10 @@ class TpuQwen35Model(Qwen35Model):
           unsupported
           or cp_full_positions is not None
           or cp_full_segment_ids is not None
-          or padding_mask is not None
       ):
         raise NotImplementedError(
             "stacked/scanned Qwen3.5 layers support text-only batches without"
-            " context parallelism or padding masks; got"
-            f" {unsupported or 'CP/padding inputs'}."
+            f" context parallelism; got {unsupported or 'CP inputs'}."
         )
       with spmd_local_context("dp"):
         x = (
@@ -250,20 +247,22 @@ class TpuQwen35Model(Qwen35Model):
             {"dp": spmd.V, "cp": spmd.V, "tp": spmd.R},
             spmd.PartitionSpec(("dp", "cp"), None),
         )
-      x = self.layers(x, attention_masks, positions)
+      # Every batch carries a padding mask since the upstream merge (the
+      # collator always emits one); the MoE layers drop padding from the
+      # router's expert counts and aux loss, as in the unstacked forward.
+      x = self.layers(x, attention_masks, positions, padding_mask=padding_mask)
       x = self.norm(x) if self.norm is not None else x
       if self._skip_lm_head:
         return x
       return self.lm_head(x) if self.lm_head is not None else x
-    if (
-        cp_full_positions is None
-        and cp_full_segment_ids is None
-        and padding_mask is None
-    ):
+    if cp_full_positions is None and cp_full_segment_ids is None:
+      # Upstream's forward takes ``padding_mask`` itself, multimodal batches
+      # included, so only the CP inputs need the text-only path below.
       return super().forward(
           tokens,
           attention_masks=attention_masks,
           positions=positions,
+          padding_mask=padding_mask,
           **kwargs,
       )
     unsupported = sorted(
@@ -271,11 +270,10 @@ class TpuQwen35Model(Qwen35Model):
     )
     if unsupported:
       raise NotImplementedError(
-          "cp_full_positions / cp_full_segment_ids / padding_mask support"
-          f" text-only batches; got {unsupported}."
+          "cp_full_positions / cp_full_segment_ids support text-only batches;"
+          f" got {unsupported}."
       )
-    # Text-only `Qwen35Model.forward` that also passes the CP and padding_mask
-    # inputs.
+    # Text-only `Qwen35Model.forward` that also passes the CP inputs.
     with spmd_local_context("dp"):
       x = (
           self.tok_embeddings(tokens)
@@ -293,9 +291,9 @@ class TpuQwen35Model(Qwen35Model):
           x,
           attention_masks,
           positions,
+          padding_mask=padding_mask,
           full_positions=cp_full_positions,
           full_segment_ids=cp_full_segment_ids,
-          padding_mask=padding_mask,
       )
     x = self.norm(x) if self.norm is not None else x
     if self._skip_lm_head:
@@ -320,7 +318,10 @@ class TpuQwen35Model(Qwen35Model):
           max_context_length=max_context_length,
       )
     batch: dict[str, Any] = dict(input_dict)
-    padding_mask = batch.pop("padding_mask", None)
+    # Kept in the batch, as upstream does: `decoder_input_sharding()` has an
+    # entry for it, so it is CP-sharded with the tokens and reaches `forward`,
+    # where the MoE router excludes padding from its counts.
+    padding_mask = batch.get("padding_mask")
     if batch.pop("mrope_positions", None) is not None:
       # TPU: CP shards text tokens only; vision tokens would need scattering
       # into the sequence before sharding.

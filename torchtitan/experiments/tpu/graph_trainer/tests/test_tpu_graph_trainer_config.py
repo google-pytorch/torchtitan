@@ -9,6 +9,9 @@
 import contextlib
 import dataclasses
 import enum
+import importlib
+import inspect
+import pathlib
 import typing
 from types import SimpleNamespace
 from unittest import mock
@@ -27,7 +30,12 @@ from torch.nn.attention.flex_attention import (
 )
 import torch.utils._pytree as pytree
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
-from torchtitan.config import CompileConfig, apply_overrides
+from torchtitan.config import (
+    CompileConfig,
+    OverrideConfig,
+    TORCH_DTYPE_MAP,
+    apply_overrides,
+)
 from torchtitan.config.manager import ConfigManager
 from torchtitan.experiments.graph_trainer import common_utils
 from torchtitan.experiments.graph_trainer import make_fx_tracer
@@ -36,6 +44,7 @@ from torchtitan.experiments.jax.jax_job_config import JaxJobConfig
 from torchtitan.experiments.graph_trainer import llama3 as llama3_gt
 from torchtitan.experiments.graph_trainer import qwen3 as qwen3_gt
 from torchtitan.experiments.graph_trainer.qwen3.model import GraphTrainerQwen3Model
+import torchtitan.experiments.tpu as tpu_package
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.graph_trainer.config import (
     GraphSplitterConfig,
@@ -46,6 +55,9 @@ from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
     EXPERT_STACK_ATTR,
 )
 from torchtitan.experiments.tpu.graph_trainer.graph_split import GraphSplitter
+from torchtitan.experiments.tpu.graph_trainer.passes.reduce_scatter_allreduce import (
+    matching_parameter_patterns,
+)
 from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     construct_tpu_pass_pipeline,
 )
@@ -108,12 +120,18 @@ from torchtitan.experiments.tpu.overrides.real_rope import (
     TpuRealArithmeticComplexRoPE,
 )
 from torchtitan.experiments.tpu.overrides.discarded_token_counter import (
+    TpuDiscardedTokenCounterDeepSeekV3Router,
     TpuDiscardedTokenCounterMoE,
+    TpuDiscardedTokenCounterRouter,
 )
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
 from torchtitan.experiments.tpu.components.qkv import TpuPackedQKVLinear
 from torchtitan.experiments.tpu.deepseek_v3 import (
     config_registry as deepseek_v3_config_registry,
+)
+from torchtitan.experiments.tpu.deepseek_v3.mla_attention import TpuMLAAttention
+from torchtitan.experiments.tpu.distributed.cp_attention import (
+    validate_tpu_context_parallel,
 )
 from torchtitan.experiments.tpu.qwen3 import config_registry as qwen3_config_registry
 from torchtitan.experiments.tpu.qwen3.config_registry import (
@@ -151,6 +169,57 @@ from torchtitan.models.common.moe import MoE, MoELoadBalanceAuxLoss
 from torchtitan.models.llama3.config_registry import (
     model_registry as llama3_model_registry,
 )
+
+
+def _tpu_graph_recipes():
+  """Yields ``(name, recipe)`` for every TPU GraphTrainer registry recipe.
+
+  Scans every ``config_registry.py`` under ``torchtitan/experiments/tpu`` whose
+  source names ``TpuGraphTrainer``: only its config has the TPU graph compile
+  options, and the other registries are not imported. A recipe is a public
+  function defined in the registry that can be called without arguments, which
+  is how ``ConfigManager`` calls it.
+  """
+  root = pathlib.Path(tpu_package.__file__).parent
+  for path in sorted(root.rglob("config_registry.py")):
+    if "TpuGraphTrainer" not in path.read_text():
+      continue
+    module_name = ".".join(
+        (tpu_package.__name__, *path.relative_to(root).with_suffix("").parts)
+    )
+    module = importlib.import_module(module_name)
+    for name, fn in inspect.getmembers(module, inspect.isfunction):
+      if name.startswith("_") or fn.__module__ != module_name:
+        continue
+      if any(
+          parameter.default is parameter.empty
+          and parameter.kind
+          not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)
+          for parameter in inspect.signature(fn).parameters.values()
+      ):
+        continue
+      yield f"{module_name}.{name}", fn
+
+
+def _full_world_fsdp_size(config) -> int:
+  """The world size a full-world FSDP recipe's token budgets are written for.
+
+  The all-reduce rewrite requires full-world FSDP, so every device is one
+  data-parallel rank. The recipes that use it set the global token budget to
+  one microbatch per rank, with no gradient accumulation.
+  """
+  training = config.training
+  world_size, remainder = divmod(
+      training.num_tokens_per_train_step,
+      training.num_tokens_per_microbatch_per_dp_rank,
+  )
+  if remainder or world_size < 2:
+    raise ValueError(
+        "Cannot tell the recipe's world size from its token budgets: "
+        f"{training.num_tokens_per_train_step} per step, "
+        f"{training.num_tokens_per_microbatch_per_dp_rank} per rank"
+    )
+  return world_size
 
 
 class TpuGraphTrainerConfigTest(parameterized.TestCase):
@@ -1196,14 +1265,99 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
             base.compile,
             fsdp_barrier_policy="interleave",
             fsdp_allreduce_slice_parameter_patterns=(
-                "layers.*.feed_forward.w1.weight",
-                "layers.*.feed_forward.w3.weight",
+                "layers.*.feed_forward.w13_packed.weight",
             ),
-            fsdp_allreduce_slice_max_input_bytes=25600 * 5120 * 4,
+            fsdp_allreduce_slice_max_input_bytes=51200 * 5120 * 4,
         ),
     )
     self.assertEqual(config.libtpu_init_flags, base.libtpu_init_flags)
+    self.assertEqual(_full_world_fsdp_size(config), 512)
     self._qwen3_graph_config(config)
+
+  def _check_allreduce_slice_patterns(self, config) -> None:
+    """Checks a recipe's all-reduce patterns as the pass does at compile time.
+
+    ``apply_selected_reduce_scatter_allreduce_pass`` raises if a pattern
+    selects no parameter gradient, if a selected gradient exceeds the byte
+    limit in the reduction dtype, or if its dimension zero is not sharded over
+    the world. This checks the same three things on the parameters of the model
+    the recipe builds, without a device.
+    """
+    self.assertIsInstance(config, TpuGraphTrainer.Config)
+    patterns = config.compile.fsdp_allreduce_slice_parameter_patterns
+    max_input_bytes = config.compile.fsdp_allreduce_slice_max_input_bytes
+    world_size = _full_world_fsdp_size(config)
+
+    # The model config TpuGraphTrainer builds: its model transforms, then the
+    # recipe's overrides. Modules patched in after the build
+    # (`workarounds.apply_patches`) are not reproduced here.
+    apply_tpu_graph_trainer_model_transforms(config)
+    if config.override.imports:
+      apply_overrides(config.override, config)
+    assert config.model_spec is not None
+    with torch.device("meta"):
+      model = config.model_spec.model.build()
+    # The trainer names each gradient after its trainable parameter.
+    parameters = {
+        name: parameter
+        for name, parameter in model.named_parameters(remove_duplicate=False)
+        if parameter.requires_grad
+    }
+    patterns_by_name = {
+        name: matching_parameter_patterns(name, patterns) for name in parameters
+    }
+    matched = {
+        pattern for matches in patterns_by_name.values() for pattern in matches
+    }
+    self.assertEqual(
+        [pattern for pattern in patterns if pattern not in matched],
+        [],
+        "patterns that select no parameter of the built model",
+    )
+
+    reduce_dtype = TORCH_DTYPE_MAP[config.training.mixed_precision_reduce]
+    element_size = torch.finfo(reduce_dtype).bits // 8
+    input_bytes = {
+        name: parameters[name].numel() * element_size
+        for name, matches in patterns_by_name.items()
+        if matches
+    }
+    self.assertEqual(
+        {
+            name: size
+            for name, size in input_bytes.items()
+            if size > max_input_bytes
+        },
+        {},
+        f"selected gradients larger than the {max_input_bytes}-byte limit",
+    )
+    self.assertEqual(
+        {
+            name: tuple(parameters[name].shape)
+            for name in input_bytes
+            if parameters[name].shape[0] % world_size
+        },
+        {},
+        f"selected gradients whose dimension zero does not divide {world_size}",
+    )
+
+  def test_allreduce_slice_patterns_select_reducible_parameters(self) -> None:
+    """Every recipe that sets all-reduce patterns passes the pass's checks."""
+    checked = []
+    for name, recipe in _tpu_graph_recipes():
+      with self.subTest(recipe=name):
+        config = recipe()
+        compile_config = getattr(config, "compile", None)
+        if not getattr(
+            compile_config, "fsdp_allreduce_slice_parameter_patterns", ()
+        ):
+          continue
+        checked.append(name)
+        self._check_allreduce_slice_patterns(config)
+    # The scan found the recipes, including the one pinned above.
+    self.assertIn(
+        f"{qwen3_config_registry.__name__}.{qwen3_32b_4x8x8.__name__}", checked
+    )
 
   @parameterized.named_parameters(
       # (recipe, dense layers, MoE layers, routed experts, FSDP degree,
@@ -1297,6 +1451,38 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     split = config.compile.graph_split
     self.assertEqual(split.backward_partition_mode, "by_layer")
     self.assertEqual(config.compile.memory_policy, "full_and_offload")
+
+  def test_deepseek_v3_671b_mla_recipes_use_mla_attention(self) -> None:
+    # TpuMLAAttentionConverter skips any Attention.Config subclass without a
+    # warning, so a recipe change could leave an `_mla` recipe on Tokamax.
+    recipes = sorted(
+        name
+        for name in dir(deepseek_v3_config_registry)
+        if name.startswith("deepseek_v3_671b_") and name.endswith("_mla")
+    )
+    self.assertEqual(
+        recipes,
+        [
+            "deepseek_v3_671b_fsdp_scan_4x8x8_mla",
+            "deepseek_v3_671b_proxy_scan_mla",
+        ],
+    )
+    for recipe in recipes:
+      with self.subTest(recipe=recipe):
+        config = getattr(deepseek_v3_config_registry, recipe)()
+        assert config.model_spec is not None
+        self.assertEqual(
+            {type(layer.attention) for layer in config.model_spec.model.layers},
+            {TpuMLAAttention.Config},
+        )
+
+  def test_deepseek_v3_671b_mla_recipe_refuses_context_parallel(self) -> None:
+    config = deepseek_v3_config_registry.deepseek_v3_671b_proxy_scan_mla()
+    config.parallelism.context_parallel_degree = 2
+    with self.assertRaisesRegex(
+        NotImplementedError, "parallelism.context_parallel_degree=1"
+    ):
+      validate_tpu_context_parallel(config.model_spec.model, config.parallelism)
 
   @parameterized.parameters(
       ("deepseek_v3_671b_proxy_scan", "deepseek_v3_671b_proxy"),
@@ -1511,6 +1697,50 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
             for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config)
         )
     )
+    # The counter is the router's, so the router is what stops writing it.
+    for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config):
+      self.assertIs(type(moe.router), TpuDiscardedTokenCounterRouter.Config)
+
+  @parameterized.named_parameters(
+      (
+          "deepseek_v3_proxy_scan",
+          deepseek_v3_config_registry,
+          "deepseek_v3_671b_proxy_scan",
+          TpuDiscardedTokenCounterDeepSeekV3Router,
+      ),
+      (
+          "deepseek_v3_fsdp_scan",
+          deepseek_v3_config_registry,
+          "deepseek_v3_671b_fsdp_scan_4x4x8",
+          TpuDiscardedTokenCounterDeepSeekV3Router,
+      ),
+      (
+          "qwen3_ep_testmodel",
+          qwen3_config_registry,
+          "graph_trainer_qwen3_moe_testmodel",
+          TpuDiscardedTokenCounterRouter,
+      ),
+  )
+  def test_scan_recipes_discard_the_router_token_counter(
+      self, registry, recipe: str, router_cls: type
+  ) -> None:
+    """Under scan no router of these recipes may write `tokens_per_expert_E`."""
+    config = getattr(registry, recipe)()
+    override = (
+        "torchtitan.experiments.tpu.overrides.discarded_token_counter"
+        ".tpu_discarded_token_counter"
+    )
+    self.assertIn(override, config.override.imports)
+
+    assert config.model_spec is not None
+    model_config = config.model_spec.model
+    # Only this override: the test is about which router each MoE ends up with.
+    apply_overrides(OverrideConfig(imports=[override]), model_config)
+    moes = list(model_config.traverse(MoE.Config))
+    self.assertNotEmpty(moes)
+    for _, moe, _, _ in moes:
+      self.assertIs(type(moe), TpuDiscardedTokenCounterMoE.Config)
+      self.assertIs(type(moe.router), router_cls.Config)
 
   def test_235b_splitter_uses_global_aux_loss(self) -> None:
     config = qwen3_moe_235b_fsdp_activation_offload_4x4x4()
@@ -2310,9 +2540,9 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
   def test_scan_is_refused_at_model_build(self) -> None:
     """Gemma 4's sliding and global layers cannot share a stack.
 
-    Layer 0 is sliding while layer 5 is global ``K=V`` (with a larger
-    ``head_dim`` and ``k_eq_v=True``), so ``check_layers_are_stackable``
-    refuses the model when ``build()`` constructs the scan stack.
+    Layer 0 is sliding (``QKVLinear``) while layer 5 is global ``K=V``
+    (``QKVLinearKeqV`` with a larger ``head_dim``), so
+    ``check_layers_are_stackable`` refuses the model when ``build()`` constructs the scan stack.
     """
     graph_config = graph_trainer_gemma4_debugmodel()
     graph_config.compile.use_scan_layers = True

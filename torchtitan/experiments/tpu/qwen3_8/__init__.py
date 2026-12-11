@@ -23,7 +23,7 @@ from torchtitan.models.common.moe import MoE
 from torchtitan.models.qwen3_5 import Qwen35Model
 import torchtitan.models.qwen3_8 as upstream_qwen3_8
 from torchtitan.models.qwen3_8 import qwen3_8_configs
-from torchtitan.protocols.model import ModelConfigConverter
+from torchtitan.config.transform import ModelConfigConverter
 from torchtitan.protocols.model_spec import ModelSpec
 
 __all__ = [

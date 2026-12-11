@@ -39,12 +39,15 @@ from torchtitan.experiments.tpu.examples.gemma4.infra.parallelize import (
     configure_gemma4_simple_fsdp_shard_dims,
 )
 from torchtitan.experiments.tpu.examples.gemma4.model import (
-    FusedQKVLinearKeqV,
+    QKVLinearKeqV,
     fused_qk_param_init,
     Gemma4Attention,
     Gemma4Model,
     Gemma4RoPE,
     SlidingWindowScaledDotProductAttention,
+)
+from torchtitan.experiments.tpu.examples.gemma4.sharding import (
+    set_gemma4_sharding_config,
 )
 from torchtitan.experiments.tpu.examples.gemma4.state_dict_adapter import (
     Gemma4StateDictAdapter,
@@ -63,8 +66,11 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
 )
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 from torchtitan.experiments.tpu.tpu_job_config import SplashAttentionKernelConfig
+from torchtitan.distributed.spmd_types import _per_axis_types
+from torchtitan.models.common.decoder_sharding import token_id_placement
+from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.attention import (
-    FusedQKVLinear,
+    QKVLinear,
     ScaledDotProductInnerAttention,
     segment_ids_from_positions,
 )
@@ -309,6 +315,62 @@ class TestTpuGroupedExpertsActivation(BaseDeviceTest):
       self.assertEqual(mock_spmd_safe.call_count, expected_calls)
 
 
+class TestGemma4MoEPaddingMaskSharding(parameterized.TestCase):
+  """A Gemma 4 MoE block moves ``padding_mask`` onto the MoE's token layout."""
+
+  @parameterized.parameters(False, True)
+  def test_moe_blocks_declare_padding_mask_sharding(self, enable_sp):
+    model_config = gemma4_moe_testmodel().model_spec.model
+    set_gemma4_sharding_config(
+        model_config, enable_sp=enable_sp, enable_ep=False
+    )
+
+    moe_layers = [layer for layer in model_config.layers if layer.moe is not None]
+    self.assertNotEmpty(moe_layers)
+    for layer in moe_layers:
+      sharding = layer.sharding_config
+      # The mask enters TP-replicated. With sequence parallelism it leaves on
+      # the TP-sharded token axis; without, it stays as it entered.
+      self.assertEqual(
+          _per_axis_types(sharding.in_src_shardings["padding_mask"]),
+          _per_axis_types(token_id_placement()),
+      )
+      self.assertEqual(
+          _per_axis_types(sharding.in_dst_shardings["padding_mask"]),
+          _per_axis_types(token_id_placement(enable_sp=enable_sp)),
+      )
+      self.assertEqual(
+          _per_axis_types(sharding.in_dst_shardings["padding_mask"])
+          == _per_axis_types(sharding.in_src_shardings["padding_mask"]),
+          not enable_sp,
+      )
+      # The block's own state sharding is kept.
+      self.assertIn("layer_scalar", sharding.state_shardings)
+
+  def test_moe_rejects_skip_padding_tokens(self):
+    """`Gemma4MoE.forward` does not implement the inherited padding skip."""
+    model_config = gemma4_moe_testmodel().model_spec.model
+    moe_config = next(
+        layer.moe for layer in model_config.layers if layer.moe is not None
+    )
+    self.assertFalse(moe_config.skip_padding_tokens)
+    moe_config.skip_padding_tokens = True
+    with self.assertRaisesRegex(ValueError, "skip_padding_tokens"):
+      moe_config.build()
+
+  def test_dense_blocks_declare_no_padding_mask_sharding(self):
+    model_config = gemma4_debugmodel().model_spec.model
+    set_gemma4_sharding_config(model_config, enable_sp=True, enable_ep=False)
+
+    self.assertNotEmpty(model_config.layers)
+    for layer in model_config.layers:
+      self.assertIsNone(layer.moe)
+      sharding = layer.sharding_config
+      self.assertNotIn("padding_mask", sharding.in_src_shardings or {})
+      self.assertNotIn("padding_mask", sharding.in_dst_shardings or {})
+      self.assertIn("layer_scalar", sharding.state_shardings)
+
+
 class TestGemma4StateDictAdapter(absltest.TestCase):
   """Tests HF <-> TorchTitan state_dict conversion for Gemma 4."""
 
@@ -407,8 +469,8 @@ class TestGemma4StateDictAdapter(absltest.TestCase):
     """
     config = _build_flavor_config("testmodel", enable_weight_tying=False)
     qkv_types = [type(layer.attention.qkv_linear) for layer in config.layers]
-    self.assertIn(FusedQKVLinear.Config, qkv_types)
-    self.assertIn(FusedQKVLinearKeqV.Config, qkv_types)
+    self.assertIn(QKVLinear.Config, qkv_types)
+    self.assertIn(QKVLinearKeqV.Config, qkv_types)
 
     torch.manual_seed(0)
     model = config.build()
@@ -492,8 +554,8 @@ class TestFusedQKVLinearKeqV(absltest.TestCase):
   _HEAD_DIM = 8
   _OUT = (_N_HEADS + _N_KV_HEADS) * _HEAD_DIM  # 48
 
-  def _build(self, with_bias: bool = False) -> FusedQKVLinearKeqV:
-    module = FusedQKVLinearKeqV.Config(
+  def _build(self, with_bias: bool = False) -> QKVLinearKeqV:
+    module = QKVLinearKeqV.Config(
         head_dim=self._HEAD_DIM,
         n_heads=self._N_HEADS,
         n_kv_heads=self._N_KV_HEADS,
@@ -508,7 +570,7 @@ class TestFusedQKVLinearKeqV(absltest.TestCase):
 
   def test_rejects_wrong_out_features(self):
     with self.assertRaisesRegex(ValueError, "n_heads \\+ n_kv_heads"):
-      FusedQKVLinearKeqV.Config(
+      QKVLinearKeqV.Config(
           head_dim=self._HEAD_DIM,
           n_heads=self._N_HEADS,
           n_kv_heads=self._N_KV_HEADS,
@@ -603,12 +665,12 @@ class TestFusedQKVLinearKeqV(absltest.TestCase):
 
     config = _build_flavor_config("testmodel")
     sliding, global_kv = config.layers[0], config.layers[1]
-    self.assertIs(type(sliding.attention.qkv_linear), FusedQKVLinear.Config)
+    self.assertIs(type(sliding.attention.qkv_linear), QKVLinear.Config)
     self.assertIsInstance(
         sliding.attention.qkv_linear.wqkv.param_init["weight"], _FusedQKVInit
     )
     self.assertIs(
-        type(global_kv.attention.qkv_linear), FusedQKVLinearKeqV.Config
+        type(global_kv.attention.qkv_linear), QKVLinearKeqV.Config
     )
     self.assertIsInstance(
         global_kv.attention.qkv_linear.wqkv.param_init["weight"], _FusedQKInit
@@ -731,7 +793,7 @@ class TestGemma4SdpaSlidingWindow(parameterized.TestCase):
         v_norm=RMSNorm.Config(
             normalized_shape=head_dim, eps=1e-6, elementwise_affine=False
         ),
-        qkv_linear=FusedQKVLinear.Config(
+        qkv_linear=QKVLinear.Config(
             head_dim=head_dim,
             n_heads=4,
             n_kv_heads=2,
@@ -824,7 +886,7 @@ class TestGemma4SdpaSlidingWindow(parameterized.TestCase):
         v_norm=RMSNorm.Config(
             normalized_shape=head_dim, eps=1e-6, elementwise_affine=False
         ),
-        qkv_linear=FusedQKVLinear.Config(
+        qkv_linear=QKVLinear.Config(
             head_dim=head_dim,
             n_heads=4,
             n_kv_heads=2,
@@ -1063,9 +1125,12 @@ class TestGemma4HFReferenceParity(BaseDeviceTest):
     hf_grads_in_tt_keys = adapter.from_hf(raw_hf_grads)
     # HF has separate q/k/v grads; fold them into the fused wqkv layout with
     # the same merge the load hook applies to weights (wq/wk only on K=V).
+    # Likewise gate/up grads into the fused w13 layout.
     for name, module in tt_model.named_modules():
-      if isinstance(module, FusedQKVLinear):
+      if isinstance(module, QKVLinear):
         module._merge_qkv_on_load(module, hf_grads_in_tt_keys, f"{name}.")
+      elif isinstance(module, FeedForward):
+        module._merge_w13_on_load(module, hf_grads_in_tt_keys, f"{name}.")
     # When weights are tied, both models accumulate the embedding + lm_head
     # gradient into the single shared parameter (tok_embeddings.weight in TT).
     if tt_config.enable_weight_tying:

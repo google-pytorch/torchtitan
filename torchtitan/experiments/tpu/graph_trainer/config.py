@@ -7,6 +7,7 @@
 """Configuration and validation owned by TPU GraphTrainer."""
 
 import dataclasses
+import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -41,7 +42,8 @@ from torchtitan.experiments.tpu.components.layer_loop import builds_layer_loop
 from torchtitan.experiments.tpu.components.remat_regions import LAYER_OUTPUT
 
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
   from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
@@ -776,6 +778,25 @@ def apply_tpu_graph_trainer_model_transforms(
     raise ValueError(
         "compile.scan_expert_all_gathers_under_attn requires "
         "--compile.use-scan-layers and compile.enable_passes"
+    )
+
+  # Under scan layers, use TpuSingleProjPackedFeedForward (one w13 GEMM over
+  # contiguous [w1; w3] rows + output chunk) instead of splitting w13.weight
+  # into two F.linears, which regressed scan step time. Non-scan keeps the
+  # two-projection TpuPackedFeedForward.
+  # TODO(#195): remove TpuPackedFeedForward and this converter call.
+  if config.model_spec is not None:
+    from torchtitan.experiments.tpu.components.ffn import TpuPackedFeedForwardConverter  # pylint: disable=g-import-not-at-top
+
+    tp_degree = max(1, config.parallelism.tensor_parallel_degree)
+    config.model_spec = dataclasses.replace(
+        config.model_spec,
+        model=TpuPackedFeedForwardConverter.Config(
+            tp_degree=tp_degree,
+            single_projection=compile_config.use_scan_layers,
+        )
+        .build()
+        .convert(config.model_spec.model),
     )
 
   if not compile_config.use_scan_layers:

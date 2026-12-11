@@ -1342,3 +1342,153 @@ def test_ragged_dispatch_produces_row_scale_under_moe_ep_dispatch():
     routed_out_node, _, row_scale_node = output_node.args[0]
     assert routed_out_node in ep_disp_nodes
     assert row_scale_node in ep_disp_nodes
+
+
+def test_pack_routing_all_gather_chunked_ep_matches_unpacked():
+    """pack_routing_all_gather=True packs EP routing AGs once across chunks."""
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+    from torchtitan.experiments.tpu.testing.roe_reference import (
+        ReferenceRoETokenDispatcher,
+    )
+
+    ep_size = 2
+    num_chunks = 2
+    num_tokens = 6
+    num_experts = 4
+    top_k = 2
+    t_chunk = num_tokens // num_chunks
+
+    def _run(pack_routing_all_gather: bool):
+        routed = TpuRoutedExperts.Config(
+            inner_experts=GroupedExperts.Config(
+                dim=8, hidden_dim=12, num_experts=2
+            ),
+            token_dispatcher=ReferenceRoETokenDispatcher.Config(
+                num_experts=num_experts,
+                top_k=top_k,
+                ep_transport="ring_of_experts",
+            ),
+            scale_before_down_proj=True,
+            num_token_chunks=num_chunks,
+            pack_routing_all_gather=pack_routing_all_gather,
+        ).build()
+        routed.inner_experts = _StubExperts()
+        mesh = mock.Mock()
+        mesh.size.return_value = ep_size
+        mesh.get_local_rank.return_value = 0
+        mesh.get_group.return_value = None
+        routed.token_dispatcher.ep_mesh = mesh
+        routed.register_buffer(
+            "_ep_local_rank", torch.tensor([0]), persistent=False
+        )
+        routed.token_dispatcher.bind_ep_rank_holder(routed)
+
+        g = torch.Generator().manual_seed(17)
+        x = torch.randn(num_tokens, 8, generator=g).bfloat16().requires_grad_()
+        scores = (
+            0.1 + torch.rand(num_tokens, top_k, generator=g)
+        ).requires_grad_()
+        ids = torch.randint(0, num_experts, (num_tokens, top_k), generator=g)
+        counts = torch.bincount(ids.reshape(-1), minlength=num_experts)
+
+        ag_shapes: list[tuple[int, ...]] = []
+        rs_shapes: list[tuple[int, ...]] = []
+        dispatched_pre_ids: list[torch.Tensor | None] = []
+        dispatched_pre_scores: list[torch.Tensor | None] = []
+
+        def _fake_gather(tensor, _mesh, _pg):
+            ag_shapes.append(tuple(tensor.shape))
+            if tensor.dtype in (torch.int32, torch.int64):
+                rank1 = (tensor.detach() + 1) % num_experts
+            else:
+                rank1 = tensor.detach() * 0.5
+            return torch.cat([tensor.detach(), rank1], dim=0)
+
+        def _fake_scatter(tensor, _mesh, _pg):
+            rs_shapes.append(tuple(tensor.shape))
+            return tensor.detach().reshape(ep_size, -1, *tensor.shape[1:]).sum(0)
+
+        orig_dispatch = routed.token_dispatcher.dispatch
+
+        def _spy_dispatch(*args, **kwargs):
+            dispatched_pre_ids.append(kwargs.get("pre_gathered_ids_GK"))
+            dispatched_pre_scores.append(kwargs.get("pre_gathered_scores_GK"))
+            return orig_dispatch(*args, **kwargs)
+
+        params = list(routed.inner_experts.parameters())
+        with (
+            mock.patch.object(td, "_ep_all_gather_impl", _fake_gather),
+            mock.patch.object(td, "_ep_reduce_scatter_sum_impl", _fake_scatter),
+            mock.patch.object(
+                routed.token_dispatcher, "dispatch", side_effect=_spy_dispatch
+            ),
+        ):
+            out = routed(x, scores, ids, counts)
+            fwd_ag_shapes = list(ag_shapes)
+            fwd_rs_count = len(rs_shapes)
+            grads = torch.autograd.grad(out.float().sum(), [x, scores, *params])
+            bwd_rs_shapes = rs_shapes[fwd_rs_count:]
+        return (
+            out,
+            grads,
+            fwd_ag_shapes,
+            bwd_rs_shapes,
+            dispatched_pre_ids,
+            dispatched_pre_scores,
+            ids,
+            scores,
+        )
+
+    (
+        out_unpacked,
+        grads_unpacked,
+        fwd_ag_unpacked,
+        bwd_rs_unpacked,
+        pre_ids_unpacked,
+        pre_scores_unpacked,
+        _,
+        _,
+    ) = _run(False)
+    (
+        out_packed,
+        grads_packed,
+        fwd_ag_packed,
+        bwd_rs_packed,
+        pre_ids_packed,
+        pre_scores_packed,
+        ids,
+        scores,
+    ) = _run(True)
+
+    # Unpacked runs 3 AGs per chunk (ids, x, scores) = 6; packed runs 2 full
+    # routing AGs (ids, scores) + 1 x AG per chunk = 4.
+    assert len(fwd_ag_unpacked) == 6
+    assert len(fwd_ag_packed) == 4
+    assert fwd_ag_packed[:2] == [(num_tokens, top_k), (num_tokens, top_k)]
+    assert fwd_ag_packed[2:] == [(t_chunk, 8)] * num_chunks
+
+    # Backward reduce-scatters scores once across all chunks instead of per chunk.
+    assert len(bwd_rs_unpacked) == 4
+    assert len(bwd_rs_packed) == 3
+    assert (ep_size * num_tokens, top_k) in bwd_rs_packed
+
+    # Packed slices pre-gathered routing tensors per chunk as [ep_size * t_chunk, K].
+    assert pre_ids_unpacked == [None, None]
+    assert pre_scores_unpacked == [None, None]
+    for c in range(num_chunks):
+        ids_c = ids[c * t_chunk : (c + 1) * t_chunk].to(torch.int32)
+        expected_ids_c = torch.cat([ids_c, (ids_c + 1) % num_experts], dim=0)
+        scores_c = scores.detach()[c * t_chunk : (c + 1) * t_chunk]
+        expected_scores_c = torch.cat([scores_c, scores_c * 0.5], dim=0)
+        assert pre_ids_packed[c] is not None
+        assert pre_scores_packed[c] is not None
+        torch.testing.assert_close(
+            pre_ids_packed[c], expected_ids_c, rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            pre_scores_packed[c].detach(), expected_scores_c, rtol=0, atol=0
+        )
+
+    torch.testing.assert_close(out_packed, out_unpacked, rtol=0, atol=0)
+    for g_packed, g_unpacked in zip(grads_packed, grads_unpacked, strict=True):
+        torch.testing.assert_close(g_packed, g_unpacked, rtol=0, atol=0)

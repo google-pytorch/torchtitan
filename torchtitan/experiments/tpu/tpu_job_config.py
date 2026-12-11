@@ -62,6 +62,9 @@ class TPUConfig:
   ep_max_inflight_chunks: int | None = None
   # False sums each layer's cross-chunk expert dWeights in BF16 instead of FP32.
   ep_chunk_dw_fp32: bool | None = None
+  # True all-gathers Ring-of-Experts top-k expert ids and routing scores once
+  # per layer across EP instead of once per token chunk.
+  ep_pack_routing_all_gather: bool | None = None
   # False switches paired W1+W3 Pallas grouped matmuls to unpaired under EP.
   ep_paired_grouped_mm: bool | None = None
   # True runs the Ring-of-Experts token all-gather and combine reduce-scatter
@@ -334,6 +337,12 @@ class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config):
       default_factory=tpu_flags.FlagMap
   )
   extra_libtpu_init_flags: tpu_flags.FlagMap = dataclasses.field(
+      default_factory=tpu_flags.FlagMap
+  )
+  # Runtime environment defaults applied at trainer launch (via
+  # ``tpu_flags.apply_init_flags`` using ``setdefault``), not inside config
+  # factories, so instantiating recipes in tests never mutates ``os.environ``.
+  env_vars: tpu_flags.FlagMap = dataclasses.field(
       default_factory=tpu_flags.FlagMap
   )
   conformer: ConformerConfig = dataclasses.field(

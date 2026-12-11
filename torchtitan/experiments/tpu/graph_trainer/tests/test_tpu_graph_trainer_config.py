@@ -1012,7 +1012,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       (
           "scan",
           "tpu_selective",
-          ("moe.routing",),
+          ("feed_forward.w2",),
           {},
           True,
           "use-scan-layers",
@@ -3016,6 +3016,44 @@ class ForeachGradAccumulationTest(absltest.TestCase):
           )
         self.assertEqual(foreach.call_count, int(enabled))
         self.assertEqual(per_param.call_count, int(not enabled))
+
+  def test_dual_sc_collectives_config_validation_and_pipeline(self) -> None:
+    config = graph_trainer_qwen3_debugmodel()
+    config.compile.dual_sc_collectives.enabled = True
+    config.compile.dual_sc_collectives.pin_ops = ("ag", "ep_rs")
+    config.compile.dual_sc_collectives.fsdp_group_sizes = (64, 1024)
+    apply_tpu_graph_trainer_model_transforms(config)
+
+    passes = construct_tpu_pass_pipeline(
+        typing.cast(typing.Any, SimpleNamespace(num_static_inputs=0)),
+        config,
+    )
+    self.assertEqual(
+        getattr(passes[-1], "func", passes[-1]).__name__,
+        "tpu_backend_compile_pass",
+    )
+    self.assertIs(
+        passes[-1].keywords["dual_sc_config"],
+        config.compile.dual_sc_collectives,
+    )
+
+    bad_ep = graph_trainer_qwen3_debugmodel()
+    bad_ep.compile.dual_sc_collectives.ep_group_size = 1
+    with self.assertRaisesRegex(ValueError, "ep_group_size"):
+      apply_tpu_graph_trainer_model_transforms(bad_ep)
+
+    bad_ops = graph_trainer_qwen3_debugmodel()
+    bad_ops.compile.dual_sc_collectives.enabled = True
+    bad_ops.compile.dual_sc_collectives.pin_ops = ()
+    bad_ops.compile.dual_sc_collectives.offload_small_ep_rs = False
+    with self.assertRaisesRegex(ValueError, "pin_ops"):
+      apply_tpu_graph_trainer_model_transforms(bad_ops)
+
+    bad_split = graph_trainer_qwen3_debugmodel()
+    bad_split.compile.dual_sc_collectives.enabled = True
+    bad_split.compile.graph_split.enabled = True
+    with self.assertRaisesRegex(ValueError, "graph_split"):
+      apply_tpu_graph_trainer_model_transforms(bad_split)
 
 
 if __name__ == "__main__":

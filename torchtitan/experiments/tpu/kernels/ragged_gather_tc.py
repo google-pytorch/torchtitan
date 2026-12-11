@@ -1803,7 +1803,8 @@ def roe_compute_routing(
 ) -> tuple[torch.Tensor, ...]:
   """Computes Ring-of-Experts Pallas TC routing metadata on TPU.
 
-  Returns a 7-tuple of ``int32`` tensors for this rank's ``[cap]`` window:
+  Returns ``int32`` tensors for this rank's ``[cap]`` window (plus one FP32
+  tensor with ``scores_flat_M``, see below):
     - ``local_group_sizes_e``: ``[E_local]`` routed slots per local expert.
     - ``token_ids_sorted_cap``: ``[cap]`` global token ids in sorted slot order.
     - ``window_slot_order_cap``: ``[cap]`` flat slot indices in ``[0, M)``.

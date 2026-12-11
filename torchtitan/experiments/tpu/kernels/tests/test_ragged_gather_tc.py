@@ -124,23 +124,33 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
     # 1) Packed <= 32-bit path (pos_bits=6, key_bits=3 -> 9 <= 32).
     rng = np.random.default_rng(0)
     keys_small = rng.integers(0, 8, size=64, dtype=np.int32)
-    sorted_k, sorted_p = ragged_gather_tc.packed_stable_sort(
-        jnp.asarray(keys_small), max_key=7
+    payload_small = rng.standard_normal(64).astype(np.float32)
+    sorted_k, sorted_p, sorted_pl = ragged_gather_tc.packed_stable_sort(
+        jnp.asarray(keys_small), max_key=7, payload=jnp.asarray(payload_small)
     )
     expected_p = np.argsort(keys_small, kind="stable")
     np.testing.assert_array_equal(np.asarray(sorted_p), expected_p)
     np.testing.assert_array_equal(np.asarray(sorted_k), keys_small[expected_p])
+    np.testing.assert_array_equal(
+        np.asarray(sorted_pl), payload_small[expected_p]
+    )
 
     # 2) Wide > 32-bit fallback (pos_bits=6, key_bits=29 -> 35 > 32).
     max_wide = (1 << 28) + 7
     palette = np.array([0, 13, 1 << 27, max_wide], dtype=np.int32)
     keys_wide = palette[rng.integers(0, len(palette), size=48)]
-    sorted_wk, sorted_wp = ragged_gather_tc.packed_stable_sort(
-        jnp.asarray(keys_wide), max_key=int(max_wide)
+    payload_wide = rng.standard_normal(48).astype(np.float32)
+    sorted_wk, sorted_wp, sorted_wpl = ragged_gather_tc.packed_stable_sort(
+        jnp.asarray(keys_wide),
+        max_key=int(max_wide),
+        payload=jnp.asarray(payload_wide),
     )
     expected_wp = np.argsort(keys_wide, kind="stable")
     np.testing.assert_array_equal(np.asarray(sorted_wp), expected_wp)
     np.testing.assert_array_equal(np.asarray(sorted_wk), keys_wide[expected_wp])
+    np.testing.assert_array_equal(
+        np.asarray(sorted_wpl), payload_wide[expected_wp]
+    )
 
     with self.assertRaisesRegex(ValueError, "block_size .* must be > top_k"):
       ragged_gather_tc._ragged_gather_reduce_tc_layout(

@@ -102,6 +102,19 @@ def _routed_rows(num_rows: int, group_sizes: jax.Array) -> jax.Array:
     return (jnp.arange(num_rows, dtype=jnp.int32) < count)[:, None]
 
 
+def _quantize_dweight_dout(
+    dout_f32: jax.Array, lhs_scale: jax.Array, routed: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """dW's ``dY * x_scale`` in e5m2 with one scale per column over the routed rows.
+
+    ``dout_f32`` is already zero past the routed count, but a stale row's
+    ``lhs_scale`` can be inf/NaN and ``0 * inf`` is NaN, so the product is
+    masked again before the per-column absmax. Only this mask keeps those rows
+    out on every backend: CPU's max skips NaN, TPU's propagates it.
+    """
+    return _quantize(jnp.where(routed, dout_f32 * lhs_scale, 0.0), BWD_DTYPE, 0)
+
+
 def fp8_gmm_bwd_quantized(
     dout: jax.Array,
     lhs_q: jax.Array,
@@ -145,9 +158,8 @@ def fp8_gmm_bwd_quantized(
 
     # dW = X.T @ dY contracts over tokens, along which X is scaled: fold X's row
     # scale into dY, then give dY one scale per column.
-    # Masked again after the product: a stale row's lhs_scale can be inf/NaN.
-    drhs_dout, drhs_dout_scale = _quantize(
-        jnp.where(routed, dout_f32 * lhs_scale, 0.0), BWD_DTYPE, 0
+    drhs_dout, drhs_dout_scale = _quantize_dweight_dout(
+        dout_f32, lhs_scale, routed
     )
     grad_rhs = call_named(
         tokamax_gmm.tgmm,

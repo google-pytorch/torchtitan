@@ -110,6 +110,32 @@ class Fp8RowsPastRoutedCountTest(parameterized.TestCase):
                       jnp.array(_SIZES, jnp.int32))
     self.assert_bit_exact(stale[2], clean[2], "drhs")
 
+  @parameterized.parameters(jnp.nan, jnp.inf)
+  def test_dweight_dout_masks_a_bad_tail_scale(self, bad):
+    # Checks the masked dY directly: through the whole GEMM a NaN tail is also
+    # hidden on CPU by max skipping NaN and by the TGMM masking rows outside
+    # the groups, so only TPU would catch a missing mask there.
+    _, dout, _, _ = _data()
+    valid = sum(_SIZES)
+    routed = fp8._routed_rows(_ROWS, jnp.array(_SIZES, jnp.int32))
+    dout_f32 = _with_tail(dout.astype(jnp.float32), 0.0)
+    good_scale = jax.random.uniform(
+        jax.random.key(5), (_ROWS, 1), jnp.float32, 0.05, 1.0
+    )
+    bad_scale = good_scale.at[valid:].set(bad)
+    q, scale = fp8._quantize_dweight_dout(dout_f32, bad_scale, routed)
+    want_q, want_scale = fp8._quantize_dweight_dout(
+        dout_f32, good_scale, routed
+    )
+    q32 = q.astype(jnp.float32)
+    self.assertTrue(bool(jnp.isfinite(q32).all()), "dY has non-finite rows")
+    self.assertTrue(bool(jnp.isfinite(scale).all()), "dY scale is non-finite")
+    self.assertEqual(float(jnp.abs(q32[valid:]).max()), 0.0)
+    np.testing.assert_array_equal(
+        np.asarray(q32), np.asarray(want_q.astype(jnp.float32))
+    )
+    np.testing.assert_array_equal(np.asarray(scale), np.asarray(want_scale))
+
   @parameterized.parameters(False, True)
   def test_swiglu_w2_with_row_scale_ignores_a_nan_tail(self, fused):
     k, f = 128, 128

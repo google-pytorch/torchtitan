@@ -49,6 +49,7 @@ def use_expert_parallel(
     roe_sorted_row_scales: bool | None = None,
     router_vpu_gather: bool | None = None,
     quantize_token_all_gather: bool | None = None,
+    quantize_ragged_all_to_all: bool | None = None,
 ) -> None:
   """Configures a MoE model config for expert parallelism on TPU.
 
@@ -126,6 +127,11 @@ def use_expert_parallel(
       ``"ragged_all_to_all"`` raises when the dispatcher is built). Experts
       with ``fp8_w13_fused_lhs_quant`` get a warning: W1/W3 then use the
       gathered rows' per-row scales, not GMM v2's per-512-K-block ones.
+    quantize_ragged_all_to_all: Optional override for quantizing the tokens
+      row-wise to ``float8_e4m3fn`` before the ``ragged_all_to_all`` dispatch
+      and feeding them to the FP8 W1/W3 GEMM
+      (``TpuAllToAllTokenDispatcher.Config.ep_quantize_ragged_all_to_all``).
+      Needs ``use_fp8_grouped_mm`` on the routed experts (raises otherwise).
   """
   if ep_degree > 1 and router_vpu_gather is not None:
     for _, router, parent, field_name in list(
@@ -224,21 +230,33 @@ def use_expert_parallel(
           derive_kwargs["ep_quantize_token_all_gather"] = (
               quantize_token_all_gather
           )
+        if quantize_ragged_all_to_all is not None:
+          derive_kwargs["ep_quantize_ragged_all_to_all"] = (
+              quantize_ragged_all_to_all
+          )
         ep_dispatcher = torchtitan.config.derive(
             dispatcher,
             TpuAllToAllTokenDispatcher.Config,
             **derive_kwargs,
         )
         if (
-            ep_dispatcher.ep_quantize_token_all_gather
+            (
+                ep_dispatcher.ep_quantize_token_all_gather
+                or ep_dispatcher.ep_quantize_ragged_all_to_all
+            )
             and isinstance(parent, TpuRoutedExperts.Config)
             and not (
                 isinstance(parent.inner_experts, TpuGroupedExperts.Config)
                 and parent.inner_experts.use_fp8_grouped_mm
             )
         ):
+          flag_name = (
+              "ep_quantize_token_all_gather"
+              if ep_dispatcher.ep_quantize_token_all_gather
+              else "ep_quantize_ragged_all_to_all"
+          )
           raise ValueError(
-              "ep_quantize_token_all_gather requires use_fp8_grouped_mm=True"
+              f"{flag_name} requires use_fp8_grouped_mm=True"
               " on TpuGroupedExperts"
           )
         if (
@@ -304,6 +322,9 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       router_vpu_gather=getattr(tpu_cfg, "ep_router_vpu_gather", None),
       quantize_token_all_gather=getattr(
           tpu_cfg, "ep_quantize_token_all_gather", None
+      ),
+      quantize_ragged_all_to_all=getattr(
+          tpu_cfg, "ep_quantize_ragged_all_to_all", None
       ),
   )
 

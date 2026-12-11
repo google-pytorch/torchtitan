@@ -1504,6 +1504,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertLen(moes, len(model_config.layers) - num_dense_layers)
     for moe in moes:
       self.assertIsInstance(moe, TpuDiscardedTokenCounterMoE.Config)
+
   @parameterized.named_parameters(
       ("proxy_v6e8", "deepseek_v3_671b_proxy_scan"),
       ("full_4x4x8", "deepseek_v3_671b_fsdp_scan_4x4x8"),

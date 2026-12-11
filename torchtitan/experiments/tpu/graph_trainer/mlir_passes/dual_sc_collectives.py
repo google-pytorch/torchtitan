@@ -108,13 +108,14 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import json
+import logging
 import math
 import re
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from torchtitan.tools.logging import logger
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
   from torchtitan.experiments.tpu.graph_trainer.config import (

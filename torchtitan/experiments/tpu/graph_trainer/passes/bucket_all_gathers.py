@@ -28,6 +28,7 @@ bit-for-bit.
 from __future__ import annotations
 
 import contextlib
+import logging
 import operator
 from collections import defaultdict
 
@@ -36,7 +37,8 @@ from torch._guards import detect_fake_mode
 from torch import fx
 
 from torchtitan.experiments.graph_trainer.common_utils import _get_layer_id
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 
 _ALL_GATHER = torch.ops._c10d_functional.all_gather_into_tensor.default

@@ -7,6 +7,7 @@ Uses torch_tpu._internal.pallas.custom_jax_kernel() to bridge JAX -> PyTorch.
 import dataclasses
 import functools
 import hashlib
+import logging
 import math
 import os
 import typing
@@ -34,7 +35,8 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
 )
 from torchtitan.models.common.attention import segment_ids_from_positions
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 custom_jax_kernel = pallas.custom_jax_kernel
 

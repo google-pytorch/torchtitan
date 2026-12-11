@@ -443,6 +443,7 @@ def test_dispatch_options_override_sets_config():
         TPU_MOE_DISPATCH_OPTIONS_OVERRIDE,
         TPU_MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE,
     )
+    from torchtitan.models.common.activation import Sigmoid
     from torchtitan.models.common.linear import RouterGateLinear
     from torchtitan.models.common.moe import TokenChoiceTopKRouter
 
@@ -457,6 +458,7 @@ def test_dispatch_options_override_sets_config():
             num_experts=4,
             top_k=2,
             gate=RouterGateLinear.Config(in_features=8, out_features=4),
+            score_func=Sigmoid.Config(),
         ),
     )
     apply_overrides(
@@ -510,8 +512,8 @@ def test_local_dispatch_padding_mask_sentinel(reuse_inverse):
     x = torch.randn(6, 4, dtype=torch.bfloat16, generator=generator)
     x.requires_grad_()
     expert_ids = torch.randint(0, num_experts, (6, top_k), generator=generator)
-    # The router's padding_mask_T handling: padded routes get the sentinel expert
-    # id num_experts + 1 and a zero score.
+    # `MoE.forward` with `skip_padding_tokens`: padded routes get the sentinel
+    # expert id num_experts + 1 and a zero score.
     expert_ids = torch.where(is_real.reshape(-1, 1), expert_ids, num_experts + 1)
     scores = torch.rand(6, top_k, generator=generator)
     scores = torch.where(is_real.reshape(-1, 1), scores, 0.0)
@@ -651,6 +653,7 @@ def test_accepts_padding_sentinel_unmocked_constraints():
 
 
 def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
+    from torchtitan.models.common.activation import Sigmoid
     from torchtitan.models.common.config_utils import (
         make_moe_config,
         make_router_config,
@@ -660,12 +663,13 @@ def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
         AllToAllTokenDispatcher,
     )
 
-    moe = make_moe_config(
+    moe_config = make_moe_config(
         num_experts=16,
         router=make_router_config(
             dim=128,
             num_experts=16,
             gate_param_init={"weight": torch.nn.init.zeros_},
+            score_func=Sigmoid.Config(),
             top_k=10,
         ),
         routed_experts=RoutedExperts.Config(
@@ -676,11 +680,34 @@ def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
                 num_experts=16, top_k=10, ep_transport="auto"
             ),
         ),
-    ).build()
-    dispatcher = moe.routed_experts.token_dispatcher
-    dispatcher.ep_mesh = _FakeEpMesh()
+    )
     x = torch.randn(4, 128)
     padding_mask_T = torch.tensor([False, False, True, True])
+
+    # Without `skip_padding_tokens` (the default) the mask only drops padding
+    # from the router's counts: no padding-sentinel check, no sentinel ids,
+    # and padded rows are still computed.
+    counting = moe_config.build()
+    counting.routed_experts.token_dispatcher.ep_mesh = _FakeEpMesh()
+    with (
+        mock.patch.object(
+            TpuAllToAllTokenDispatcher, "accepts_padding_sentinel"
+        ) as accepts_mock,
+        mock.patch.object(
+            counting.routed_experts, "forward", return_value=torch.ones_like(x)
+        ) as routed_fwd,
+    ):
+        out = counting(x, padding_mask_T=padding_mask_T)
+        accepts_mock.assert_not_called()
+        _, _, topk_expert_ids_TK, _ = routed_fwd.call_args.args
+        assert torch.all(topk_expert_ids_TK < 16)
+        assert torch.all(out != 0)
+
+    # The rest runs with the padding skip, which is opt-in.
+    moe_config.skip_padding_tokens = True
+    moe = moe_config.build()
+    dispatcher = moe.routed_experts.token_dispatcher
+    dispatcher.ep_mesh = _FakeEpMesh()
 
     # Without padding_mask_T (default), the padding-sentinel check is skipped.
     with (
@@ -731,12 +758,13 @@ def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
 
     # Plain AllToAllTokenDispatcher (no accepts_padding_sentinel) rejects with
     # a generic dispatcher error carrying no TPU-specific text.
-    plain_moe = make_moe_config(
+    plain_config = make_moe_config(
         num_experts=16,
         router=make_router_config(
             dim=128,
             num_experts=16,
             gate_param_init={"weight": torch.nn.init.zeros_},
+            score_func=Sigmoid.Config(),
             top_k=10,
         ),
         routed_experts=RoutedExperts.Config(
@@ -747,7 +775,9 @@ def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
                 num_experts=16, top_k=10
             ),
         ),
-    ).build()
+    )
+    plain_config.skip_padding_tokens = True
+    plain_moe = plain_config.build()
     plain_moe.routed_experts.token_dispatcher.ep_mesh = _FakeEpMesh()
     with pytest.raises(
         NotImplementedError,

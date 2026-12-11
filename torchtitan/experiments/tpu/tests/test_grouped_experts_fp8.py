@@ -6,8 +6,8 @@ from absl.testing import absltest
 import torch
 import spmd_types as spmd
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
+from torchtitan.models.common.decoder_sharding import dense_param_placement
 from torchtitan.models.common.moe import GroupedExperts
-from torchtitan.models.common.moe_sharding import expert_param_placement_dense
 from torchtitan.protocols.sharding import ShardingConfig
 
 
@@ -91,7 +91,7 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
             fp8_gather_quantized_weights=True,
         )
     )
-    weight = expert_param_placement_dense(tp_placement=spmd.R)
+    weight = dense_param_placement(tp=spmd.R)
     experts._sharding_config = ShardingConfig(
         state_shardings={n: weight for n in ("w1_EFD", "w2_EDF", "w3_EFD")}
     )

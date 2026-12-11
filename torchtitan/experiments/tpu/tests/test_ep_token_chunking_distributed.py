@@ -25,7 +25,9 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
     TpuRoutedExperts,
     collect_ep_drop_stat_tensors,
+    collect_ep_load_stat_tensors,
     configure_ep_drop_stats,
+    configure_ep_load_stats,
 )
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.distributed import distributed
@@ -57,6 +59,14 @@ class _CountingRaggedSwiGLUExperts(torch.nn.Module):
     def unshard_weights(self):
         self.unshard_calls += 1
         return self.w1_EDF, self.w2_EFD, self.w3_EDF
+
+    def overflow_tail_weights(self, pre_unsharded_weights=None):
+        w1, w2, w3 = (
+            pre_unsharded_weights
+            if pre_unsharded_weights is not None
+            else (self.w1_EDF, self.w2_EFD, self.w3_EDF)
+        )
+        return w1, w3, w2
 
     def forward(
         self,
@@ -931,6 +941,284 @@ class ChunkedEpCapacityFactorTest(parameterized.TestCase):
             device_type.AcceleratorDeviceType.CPU,
             _run_chunked_ep_capacity_overflow,
         )
+
+
+def _run_ep_load_stats(device, rank, world_size):
+    # The routing of _run_chunked_ep_capacity_overflow: 2 ranks, 4 experts
+    # (2/rank), top_k=2, 8 tokens/rank. Chunk 0 (tokens 0..3 and 8..11) sends
+    # all 16 routes to expert 0 on rank 0; chunk 1 sends 10 to expert 1 on
+    # rank 0 and 6 to expert 2 on rank 1.
+    num_experts, top_k, tokens_per_rank, dim, hidden = 4, 2, 8, 8, 12
+    local_e = num_experts // world_size
+    torch.manual_seed(404)
+    w1_full = 0.2 * torch.randn(num_experts, dim, hidden, device=device)
+    w3_full = 0.2 * torch.randn(num_experts, dim, hidden, device=device)
+    w2_full = 0.2 * torch.randn(num_experts, hidden, dim, device=device)
+    global_x = torch.randn(tokens_per_rank * world_size, dim, device=device)
+    global_scores = 0.1 + torch.rand(
+        tokens_per_rank * world_size, top_k, device=device
+    )
+    global_ids = torch.zeros(
+        (tokens_per_rank * world_size, top_k), dtype=torch.long, device=device
+    )
+    global_ids[4:8, 0] = 1
+    global_ids[4:8, 1] = 2
+    global_ids[12:16, 0] = 1
+    global_ids[12:14, 1] = 1
+    global_ids[14:16, 1] = 2
+
+    s = rank * tokens_per_rank
+    e = s + tokens_per_rank
+    local_ids = global_ids[s:e]
+    local_counts = _tokens_per_expert(local_ids, num_experts)
+    ep_mesh = init_device_mesh(device.type, (world_size,), mesh_dim_names=("ep",))
+    # [routed, balanced] rows of each rank's most-loaded chunk. Two chunks of 4
+    # tokens (balanced 4 * 2 = 8): rank 0's worst chunk gets 16 routes, rank
+    # 1's 6. One chunk (balanced 16): rank 0 gets 16 + 10, rank 1 gets 6. The
+    # counts are taken before the capacity cap, so a cap doesn't change them.
+    expected = {
+        1: [26, 16] if rank == 0 else [6, 16],
+        2: [16, 8] if rank == 0 else [6, 8],
+    }
+
+    cases = [
+        (transport, num_chunks, capacity_factor, "drop")
+        for transport in ("ring_of_experts", "ragged_all_to_all")
+        for num_chunks in (1, 2)
+        for capacity_factor in (None, 0.75)
+    ] + [
+        # Chunked overflow moves routes past cap to the tail (dropped=0);
+        # load stats must still report the same pre-cap routed count.
+        ("ring_of_experts", num_chunks, 0.75, "chunked")
+        for num_chunks in (1, 2)
+    ]
+    for transport, num_chunks, capacity_factor, overflow_mode in cases:
+        case = (transport, num_chunks, capacity_factor, overflow_mode)
+        routed = TpuRoutedExperts.Config(
+            inner_experts=GroupedExperts.Config(
+                dim=dim, hidden_dim=hidden, num_experts=local_e
+            ),
+            token_dispatcher=ReferenceRoETokenDispatcher.Config(
+                num_experts=num_experts,
+                top_k=top_k,
+                ep_transport=transport,
+                ep_capacity_factor=capacity_factor,
+                ep_overflow_mode=overflow_mode,
+            ),
+            scale_before_down_proj=True,
+            num_token_chunks=num_chunks,
+            max_inflight_chunks=2,
+        ).build()
+        routed.inner_experts = _CountingRaggedSwiGLUExperts(
+            w1_full[rank * local_e : (rank + 1) * local_e].clone(),
+            w3_full[rank * local_e : (rank + 1) * local_e].clone(),
+            w2_full[rank * local_e : (rank + 1) * local_e].clone(),
+        )
+        # Off until a trainer turns it on.
+        assert routed.collect_ep_load_stats is False
+        routed.token_dispatcher.ep_mesh = ep_mesh
+        routed.register_buffer(
+            "_ep_local_rank",
+            torch.tensor([rank], dtype=torch.long, device=device),
+            persistent=False,
+        )
+        routed.token_dispatcher.bind_ep_rank_holder(routed)
+        routed._ep_mesh = ep_mesh  # As TpuRoutedExperts.parallelize does.
+        assert configure_ep_load_stats([routed], enabled=True), case
+
+        with torch.no_grad():
+            routed(
+                global_x[s:e], global_scores[s:e], local_ids, local_counts
+            )
+        stats = collect_ep_load_stat_tensors([routed])
+        assert stats[0].tolist() == [expected[num_chunks]], (case, stats)
+        # Turned off, nothing is collected.
+        assert not configure_ep_load_stats([routed], enabled=False)
+        assert collect_ep_load_stat_tensors([routed]) == []
+
+
+def _run_ep_load_stats_stacked(device, rank, world_size):
+    """EP=2 CPU parity of stacked (segmented & periodic) vs unstacked load stats."""
+    from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+        LayerStack,
+        LayerStackHolder,
+        StackedLayers,
+    )
+
+    num_experts, top_k, tokens_per_rank, dim = 4, 2, 8, 8
+    local_e = num_experts // world_size
+    ep_mesh = init_device_mesh(device.type, (world_size,), mesh_dim_names=("ep",))
+
+    class _DenseLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = torch.nn.Linear(dim, dim, bias=False)
+
+        def forward(self, x):
+            return x + 0.1 * self.proj(x)
+
+    class _MoeLayer(torch.nn.Module):
+        def __init__(self, hidden_dim, transport, capacity_factor):
+            super().__init__()
+            self.gate = torch.nn.Linear(dim, num_experts, bias=False)
+            self.routed = TpuRoutedExperts.Config(
+                inner_experts=GroupedExperts.Config(
+                    dim=dim, hidden_dim=hidden_dim, num_experts=local_e
+                ),
+                token_dispatcher=ReferenceRoETokenDispatcher.Config(
+                    num_experts=num_experts,
+                    top_k=top_k,
+                    ep_transport=transport,
+                    ep_capacity_factor=capacity_factor,
+                ),
+                scale_before_down_proj=True,
+                num_token_chunks=2,
+                max_inflight_chunks=2,
+            ).build()
+            self.routed.inner_experts = _CountingRaggedSwiGLUExperts(
+                torch.empty(local_e, dim, hidden_dim, device=device),
+                torch.empty(local_e, dim, hidden_dim, device=device),
+                torch.empty(local_e, hidden_dim, dim, device=device),
+            )
+            self.routed.token_dispatcher.ep_mesh = ep_mesh
+            self.routed.register_buffer(
+                "_ep_local_rank",
+                torch.tensor([rank], dtype=torch.long, device=device),
+                persistent=False,
+            )
+            self.routed.token_dispatcher.bind_ep_rank_holder(self.routed)
+            self.routed._ep_mesh = ep_mesh
+
+        def forward(self, x):
+            logits = self.gate(x)
+            scores, ids = torch.topk(torch.softmax(logits, dim=-1), top_k, dim=-1)
+            counts = _tokens_per_expert(ids, num_experts)
+            return x + self.routed(x, scores, ids, counts)
+
+    class _MiniDecoder(torch.nn.Module):
+        def __init__(self, layers_dict):
+            super().__init__()
+            self.layers = torch.nn.ModuleDict(layers_dict)
+
+        def init_states(self, **_kwargs):
+            pass
+
+        def forward(self, x):
+            if isinstance(self.layers, StackedLayers):
+                return self.layers(x)
+            for layer in self.layers.values():
+                x = layer(x)
+            return x
+
+    def _build_pair(layout, transport, capacity_factor):
+        def _make_layers():
+            if layout == "segmented":
+                # 1 dense + 3 MoE layers (DSv3-like).
+                return {
+                    "0": _DenseLayer(),
+                    "1": _MoeLayer(12, transport, capacity_factor),
+                    "2": _MoeLayer(12, transport, capacity_factor),
+                    "3": _MoeLayer(12, transport, capacity_factor),
+                }
+            # Periodic period=2: alternating MoE widths (Qwen3.5-like).
+            return {
+                "0": _MoeLayer(8, transport, capacity_factor),
+                "1": _MoeLayer(12, transport, capacity_factor),
+                "2": _MoeLayer(8, transport, capacity_factor),
+                "3": _MoeLayer(12, transport, capacity_factor),
+            }
+
+        torch.manual_seed(777)
+        unstacked = _MiniDecoder(_make_layers()).to(device)
+        with torch.no_grad():
+            for p in unstacked.parameters():
+                p.normal_(std=0.2)
+        stacked = _MiniDecoder(_make_layers()).to(device)
+        stacked.load_state_dict(unstacked.state_dict())
+
+        seg_lens = (1, 3) if layout == "segmented" else (4,)
+        keys = list(stacked.layers.keys())
+        stacks, start = [], 0
+        for idx, length in enumerate(seg_lens):
+            seg = torch.nn.ModuleDict(
+                {k: stacked.layers[k] for k in keys[start : start + length]}
+            )
+            start += length
+            holder = LayerStackHolder()
+            setattr(stacked, f"layer_stacks_{idx}", holder)
+            stack = LayerStack(seg, holder)
+            stack.unregister_and_allocate()
+            with stack.unrolled():
+                # Copy initialized per-layer weights into the stack storage.
+                for k, mod in seg.items():
+                    mod.load_state_dict(unstacked.layers[k].state_dict())
+            stacks.append(stack)
+        stacked.layers = StackedLayers(stacked.layers, stacks, use_scan=False)
+        return unstacked, stacked
+
+    torch.manual_seed(123 + rank)
+    x = torch.randn(tokens_per_rank, dim, device=device)
+
+    for layout in ("segmented", "periodic"):
+        for transport in ("ring_of_experts", "ragged_all_to_all"):
+            for capacity_factor in (None, 0.75):
+                case = (layout, transport, capacity_factor)
+                unstacked, stacked = _build_pair(layout, transport, capacity_factor)
+                assert configure_ep_load_stats([unstacked], enabled=True), case
+                assert configure_ep_load_stats([stacked], enabled=True), case
+                with torch.no_grad():
+                    y_ref = unstacked(x)
+                    y_stk = stacked(x)
+                torch.testing.assert_close(y_stk, y_ref, rtol=1e-5, atol=1e-5)
+                (ref_stats,) = collect_ep_load_stat_tensors([unstacked])
+                (stk_stats,) = collect_ep_load_stat_tensors([stacked])
+                assert stk_stats.dtype == torch.int32, case
+                assert stk_stats.tolist() == ref_stats.tolist(), (
+                    case,
+                    stk_stats.tolist(),
+                    ref_stats.tolist(),
+                )
+                expected_n_moe = 3 if layout == "segmented" else 4
+                assert stk_stats.shape == (expected_n_moe, 2), case
+                if layout == "segmented":
+                    # Dense segment records nothing.
+                    assert stacked.layers.stacks[0]._last_ep_load_stats_L2 is None
+                # Flag off collects nothing.
+                assert not configure_ep_load_stats([stacked], enabled=False)
+                with torch.no_grad():
+                    y_off = stacked(x)
+                torch.testing.assert_close(y_off, y_ref, rtol=1e-5, atol=1e-5)
+                assert collect_ep_load_stat_tensors([stacked]) == []
+
+
+class EpLoadStatsTest(parameterized.TestCase):
+    """Multi-process EP load stats (the required capacity factor's input)."""
+
+    def test_ep_load_stats_count_routes_before_the_cap(self):
+        distributed.run_distributed(
+            2,
+            device_type.AcceleratorDeviceType.CPU,
+            _run_ep_load_stats,
+        )
+
+    def test_ep_load_stats_stacked_segmented_and_periodic(self):
+        distributed.run_distributed(
+            2,
+            device_type.AcceleratorDeviceType.CPU,
+            _run_ep_load_stats_stacked,
+        )
+
+    def test_layers_without_ep_record_nothing(self):
+        routed = TpuRoutedExperts.Config(
+            inner_experts=GroupedExperts.Config(dim=8, hidden_dim=12, num_experts=4),
+            token_dispatcher=ReferenceRoETokenDispatcher.Config(
+                num_experts=4, top_k=2
+            ),
+        ).build()
+        assert not routed.ep_load_stats_supported
+        assert not configure_ep_load_stats([routed], enabled=True)
+        assert routed.collect_ep_load_stats is False
+        assert collect_ep_load_stat_tensors([routed]) == []
 
 
 if __name__ == "__main__":

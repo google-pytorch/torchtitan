@@ -7,6 +7,9 @@ import torch
 import spmd_types as spmd
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
 from torchtitan.models.common.moe import GroupedExperts
+from torchtitan.models.common.moe_sharding import DP_REPLICATE
+from torchtitan.models.common.moe_sharding import EFSDP
+from torchtitan.models.common.moe_sharding import EP
 from torchtitan.models.common.moe_sharding import expert_param_placement_dense
 from torchtitan.models.common.moe_sharding import expert_param_placement_sparse
 from torchtitan.protocols.sharding import ShardingConfig
@@ -207,6 +210,87 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     self.assertEqual(seen["rows"], 512)
     with self.assertRaisesRegex(ValueError, "use_gmm_v2"):
       TpuGroupedExperts(_fp8_experts_config(use_gmm_v2=True))
+
+  def test_fp8_fused_w13_config_prequant_and_state_dict_roundtrip(self):
+    # `use_fused_w13=True` is allowed with `use_fp8_grouped_mm=True`, exposes
+    # single-param `fp8_w13: ("w13_ED2F",)` prequantization, and round-trips
+    # canonical `w1_EFD`/`w3_EFD`/`w2_EDF` state dicts cleanly.
+    cfg = _fp8_experts_config(
+        use_kernel_native_weight_layout=True,
+        use_fused_w13=True,
+        fp8_gather_quantized_weights=True,
+        fp8_use_gmm_v2=True,
+    )
+    experts = TpuGroupedExperts(cfg)
+    self.assertTrue(experts.use_fused_w13)
+    self.assertTrue(hasattr(experts, "w13_ED2F"))
+    self.assertFalse(hasattr(experts, "w1_EDF"))
+    self.assertEqual(
+        experts.scan_prequantize_groups(),
+        {"fp8_w13": ("w13_ED2F",), "fp8_w2": ("w2_EFD",)},
+    )
+    with torch.no_grad():
+      experts.w13_ED2F.copy_(torch.randn_like(experts.w13_ED2F))
+      experts.w2_EFD.copy_(torch.randn_like(experts.w2_EFD))
+
+    # Save canonical state dict and verify load back into both fused and paired.
+    sd = experts.state_dict()
+    self.assertEqual(set(sd.keys()), {"w1_EFD", "w2_EDF", "w3_EFD"})
+
+    reloaded = TpuGroupedExperts(cfg)
+    reloaded.load_state_dict(sd)
+    torch.testing.assert_close(reloaded.w13_ED2F, experts.w13_ED2F)
+    torch.testing.assert_close(reloaded.w2_EFD, experts.w2_EFD)
+
+    paired = TpuGroupedExperts(
+        _fp8_experts_config(
+            use_kernel_native_weight_layout=True,
+            use_fused_w13=False,
+            fp8_gather_quantized_weights=True,
+            fp8_use_gmm_v2=True,
+        )
+    )
+    paired.load_state_dict(sd)
+    torch.testing.assert_close(
+        torch.cat([paired.w1_EDF, paired.w3_EDF], dim=-1), experts.w13_ED2F
+    )
+    torch.testing.assert_close(paired.w2_EFD, experts.w2_EFD)
+
+    # Optimizer state keyed on live fused parameters round-trips cleanly.
+    opt = torch.optim.AdamW(experts.parameters(), lr=1e-3)
+    (experts.w13_ED2F.sum() + experts.w2_EFD.sum()).backward()
+    opt.step()
+    opt_sd = opt.state_dict()
+    opt2 = torch.optim.AdamW(reloaded.parameters(), lr=1e-3)
+    opt2.load_state_dict(opt_sd)
+    self.assertEqual(len(opt2.state), 2)
+
+    # Sharding config maps w1_EFD/w3_EFD -> w13_ED2F + replicated FP8 buffers.
+    sparse_weight = expert_param_placement_sparse()
+    experts._sharding_config = ShardingConfig(
+        state_shardings={
+            n: sparse_weight for n in ("w1_EFD", "w2_EDF", "w3_EFD")
+        }
+    )
+    seen = {}
+
+    def fake_distribute(module, parallel_dims):
+      del parallel_dims
+      seen["states"] = dict(module._sharding_config.state_shardings)
+
+    with mock.patch.object(
+        GroupedExperts, "_distribute_states", fake_distribute
+    ):
+      experts._distribute_states(None)
+    self.assertIn("w13_ED2F", seen["states"])
+    self.assertIn("w2_EFD", seen["states"])
+    self.assertNotIn("w1_EDF", seen["states"])
+    self.assertNotIn("w3_EDF", seen["states"])
+    expected_buf = spmd.SpmdType(
+        {DP_REPLICATE: spmd.R, EFSDP: spmd.R, EP: spmd.R}
+    )
+    for key in ("fp8_w13_q", "fp8_w13_scale", "fp8_w2_q", "fp8_w2_scale"):
+      self.assertEqual(seen["states"][key], expected_buf)
 
 
 if __name__ == "__main__":

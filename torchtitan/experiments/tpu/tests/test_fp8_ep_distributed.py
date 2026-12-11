@@ -81,6 +81,11 @@ def _build_fp8_routed_experts(
     num_token_chunks: int = 1,
     scale_before_down_proj: bool = False,
     fp8_use_gmm_v2: bool = False,
+    use_fused_w13: bool = False,
+    prequantize_local_weights: bool = False,
+    roe_3d_tokens: bool | None = None,
+    fp8_fuse_dw_accum: bool = False,
+    fp8_fused_w13_fwd: bool = False,
 ) -> TpuRoutedExperts:
     local_e = num_experts // ep_mesh.size() if ep_mesh is not None else num_experts
     tilings = ((0, 0, 0), (0, 0, 0), (0, 0, 0)) if fp8_use_gmm_v2 else _FP8_TILINGS
@@ -95,6 +100,10 @@ def _build_fp8_routed_experts(
         fp8_w2_tilings=tilings,
         fp8_w13_fused_lhs_quant=False,
         fp8_use_gmm_v2=fp8_use_gmm_v2,
+        use_fused_w13=use_fused_w13,
+        fp8_gather_quantized_weights=prequantize_local_weights,
+        fp8_fuse_dw_accum=fp8_fuse_dw_accum,
+        fp8_fused_w13_fwd=fp8_fused_w13_fwd,
     )
     dispatcher_cfg = TpuAllToAllTokenDispatcher.Config(
         num_experts=num_experts,
@@ -102,6 +111,7 @@ def _build_fp8_routed_experts(
         ep_transport=ep_transport,
         ep_capacity_factor=ep_capacity_factor,
         roe_zero_pad_tail=False,
+        roe_3d_tokens=roe_3d_tokens,
         fuse_route_score_backward=not scale_before_down_proj,
     )
     routed = TpuRoutedExperts.Config(
@@ -115,9 +125,33 @@ def _build_fp8_routed_experts(
     start_e = ep_rank * local_e if ep_mesh is not None else 0
     end_e = start_e + local_e
     with torch.no_grad():
-        routed.inner_experts.w1_EDF.copy_(w1_full[start_e:end_e])
-        routed.inner_experts.w2_EFD.copy_(w2_full[start_e:end_e])
-        routed.inner_experts.w3_EDF.copy_(w3_full[start_e:end_e])
+        if use_fused_w13:
+            w13_local = torch.cat(
+                [w1_full[start_e:end_e], w3_full[start_e:end_e]], dim=-1
+            )
+            routed.inner_experts.w13_ED2F.copy_(w13_local)
+            routed.inner_experts.w2_EFD.copy_(w2_full[start_e:end_e])
+        else:
+            routed.inner_experts.w1_EDF.copy_(w1_full[start_e:end_e])
+            routed.inner_experts.w2_EFD.copy_(w2_full[start_e:end_e])
+            routed.inner_experts.w3_EDF.copy_(w3_full[start_e:end_e])
+        if prequantize_local_weights:
+            w13_src = (
+                routed.inner_experts.w13_ED2F
+                if use_fused_w13
+                else torch.cat(
+                    [routed.inner_experts.w1_EDF, routed.inner_experts.w3_EDF],
+                    dim=-1,
+                )
+            )
+            w13_q, w13_s = fp8_esm.prequantize_weight_shard(w13_src, lambda t: t)
+            w2_q, w2_s = fp8_esm.prequantize_weight_shard(
+                routed.inner_experts.w2_EFD, lambda t: t
+            )
+            routed.inner_experts.register_buffer("fp8_w13_q", w13_q, persistent=False)
+            routed.inner_experts.register_buffer("fp8_w13_scale", w13_s, persistent=False)
+            routed.inner_experts.register_buffer("fp8_w2_q", w2_q, persistent=False)
+            routed.inner_experts.register_buffer("fp8_w2_scale", w2_s, persistent=False)
 
     if ep_mesh is not None:
         routed.token_dispatcher.ep_mesh = ep_mesh
@@ -685,6 +719,254 @@ class Fp8EpDistributedTest(base_distributed_device_test.BaseDistributedDeviceTes
 
     def test_prequantized_fp8_gather_flattened_and_ep_gather_dim_1(self):
         self._on_devices(_run_prequantized_fp8_gather_cases)
+
+    def test_fp8_fused_w13_merged_mlp_ep_parity_and_compiled(self):
+        self._on_devices(_run_fp8_fused_w13_merged_mlp_ep_parity)
+
+
+def _run_fp8_fused_w13_merged_mlp_ep_parity(device, rank, world_size):
+    """Fused W13 + merged fp8_moe_mlp_pallas_2d matches separate W1/W3 on EP=2.
+
+    Covers balanced, skewed (zero-row rank), chunked 3D RoE, and torch.compile.
+    """
+    del rank
+    ep_size = 2
+    mesh = init_device_mesh(
+        device.type, (world_size // ep_size, ep_size), mesh_dim_names=("dp", "ep")
+    )
+    ep_mesh = mesh["ep"]
+    ep_rank = ep_mesh.get_local_rank()
+    ep_group = ep_mesh.get_group()
+
+    num_experts, top_k, dim, hidden_dim = 8, 2, 256, 256
+    tokens_per_rank = 128
+    total_tokens = tokens_per_rank * ep_size
+
+    torch.manual_seed(7001)
+    w1_full = (
+        torch.randn(num_experts, dim, hidden_dim, dtype=torch.bfloat16, device=device)
+        * 0.05
+    )
+    w2_full = (
+        torch.randn(num_experts, hidden_dim, dim, dtype=torch.bfloat16, device=device)
+        * 0.05
+    )
+    w3_full = (
+        torch.randn(num_experts, dim, hidden_dim, dtype=torch.bfloat16, device=device)
+        * 0.05
+    )
+    global_x = torch.randn(total_tokens, dim, dtype=torch.bfloat16, device=device)
+    global_scores = (
+        0.1 + torch.rand(total_tokens, top_k, dtype=torch.float32, device=device)
+    )
+    global_grad_out = torch.randn(total_tokens, dim, dtype=torch.bfloat16, device=device)
+    sl = slice(ep_rank * tokens_per_rank, (ep_rank + 1) * tokens_per_rank)
+
+    def step(mod, x_in, scores_in, ids_in, counts_in, dy_in, fused_w13: bool):
+        out = mod(x_in, scores_in, ids_in, counts_in)
+        if fused_w13:
+            w_params = (mod.inner_experts.w13_ED2F, mod.inner_experts.w2_EFD)
+        else:
+            w_params = (
+                mod.inner_experts.w1_EDF,
+                mod.inner_experts.w3_EDF,
+                mod.inner_experts.w2_EFD,
+            )
+        grads = torch.autograd.grad(out, (x_in, scores_in, *w_params), dy_in)
+        if fused_w13:
+            return out, grads[0], grads[1], grads[2], grads[3]
+        return (
+            out,
+            grads[0],
+            grads[1],
+            torch.cat([grads[2], grads[3]], dim=-1),
+            grads[4],
+        )
+
+    for label, chunks, mode, use_compile, fused_w13_fwd in (
+        ("balanced_eager", 1, "balanced", False, False),
+        ("balanced_chunked_compiled", 2, "balanced", True, False),
+        ("balanced_chunked_fused_fwd_compiled", 2, "balanced", True, True),
+        ("skewed_zero_row", 1, "skewed", False, True),
+    ):
+        torch.manual_seed(7010)
+        if mode == "skewed":
+            global_ids = torch.randint(
+                0, num_experts // ep_size, (total_tokens, top_k), device=device
+            )
+        else:
+            global_ids = torch.randint(
+                0, num_experts, (total_tokens, top_k), device=device
+            )
+        local_ids = global_ids[sl]
+        local_counts = torch.bincount(local_ids.reshape(-1), minlength=num_experts)
+
+        def build(fused_w13: bool, fused_fwd: bool = False):
+            return _build_fp8_routed_experts(
+                num_experts=num_experts,
+                top_k=top_k,
+                dim=dim,
+                hidden_dim=hidden_dim,
+                ep_transport="ring_of_experts",
+                ep_mesh=ep_mesh,
+                ep_rank=ep_rank,
+                device=device,
+                w1_full=w1_full,
+                w2_full=w2_full,
+                w3_full=w3_full,
+                num_token_chunks=chunks,
+                scale_before_down_proj=True,
+                fp8_use_gmm_v2=True,
+                use_fused_w13=fused_w13,
+                prequantize_local_weights=True,
+                roe_3d_tokens=True,
+                fp8_fused_w13_fwd=fused_fwd,
+            )
+
+        mod_fused = build(fused_w13=True, fused_fwd=fused_w13_fwd)
+        mod_sep = build(fused_w13=False, fused_fwd=False)
+        x_f = global_x[sl].detach().clone().requires_grad_(True)
+        s_f = global_scores[sl].detach().clone().requires_grad_(True)
+        x_s = global_x[sl].detach().clone().requires_grad_(True)
+        s_s = global_scores[sl].detach().clone().requires_grad_(True)
+
+        runner = torch.compile(step, backend="tpu") if use_compile else step
+        got = runner(mod_fused, x_f, s_f, local_ids, local_counts, global_grad_out[sl], True)
+        want = step(mod_sep, x_s, s_s, local_ids, local_counts, global_grad_out[sl], False)
+
+        tol = 3e-2 if fused_w13_fwd else 2e-2
+        for name, g, w in zip(("out", "dx", "dscores", "dw13", "dw2"), got, want):
+            assert torch.isfinite(g.float()).all(), f"{label} {name} non-finite"
+            err = _rel_err(g, w)
+            assert err < tol, f"{label} {name} rel_err={err:.4f} >= {tol}"
+        if mode == "skewed" and ep_rank == 1:
+            torch.testing.assert_close(
+                got[3].cpu(), torch.zeros_like(got[3].cpu()), rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                got[4].cpu(), torch.zeros_like(got[4].cpu()), rtol=0, atol=0
+            )
+
+    # Also verify `apply_fuse_fp8_moe_dw_accum_pass` folds both dW13 and dW2
+    # FP32 chunk-accum chains on an AOT-traced 2-chunk EP=2 backward graph and
+    # executes `tgmm_v2(..., partial_sum=...)` on TPU with full gradient parity.
+    from torch._functorch.aot_autograd import aot_function
+    from torchtitan.experiments.tpu.graph_trainer.passes.fuse_fp8_moe_dw_accum import (
+        apply_fuse_fp8_moe_dw_accum_pass,
+    )
+
+    torch.manual_seed(7010)
+    global_ids = torch.randint(0, num_experts, (total_tokens, top_k), device=device)
+    local_ids = global_ids[sl]
+    local_counts = torch.bincount(local_ids.reshape(-1), minlength=num_experts)
+    mod_accum = _build_fp8_routed_experts(
+        num_experts=num_experts,
+        top_k=top_k,
+        dim=dim,
+        hidden_dim=hidden_dim,
+        ep_transport="ring_of_experts",
+        ep_mesh=ep_mesh,
+        ep_rank=ep_rank,
+        device=device,
+        w1_full=w1_full,
+        w2_full=w2_full,
+        w3_full=w3_full,
+        num_token_chunks=2,
+        scale_before_down_proj=True,
+        fp8_use_gmm_v2=True,
+        use_fused_w13=True,
+        prequantize_local_weights=True,
+        roe_3d_tokens=True,
+        fp8_fuse_dw_accum=True,
+        fp8_fused_w13_fwd=True,
+    )
+    mod_ref = _build_fp8_routed_experts(
+        num_experts=num_experts,
+        top_k=top_k,
+        dim=dim,
+        hidden_dim=hidden_dim,
+        ep_transport="ring_of_experts",
+        ep_mesh=ep_mesh,
+        ep_rank=ep_rank,
+        device=device,
+        w1_full=w1_full,
+        w2_full=w2_full,
+        w3_full=w3_full,
+        num_token_chunks=2,
+        scale_before_down_proj=True,
+        fp8_use_gmm_v2=True,
+        use_fused_w13=True,
+        prequantize_local_weights=True,
+        roe_3d_tokens=True,
+        fp8_fuse_dw_accum=False,
+        fp8_fused_w13_fwd=True,
+    )
+    bwd_op_counts: dict[str, int] = {}
+
+    def _bw_compiler(gm, example_inputs):
+        del example_inputs
+        apply_fuse_fp8_moe_dw_accum_pass(gm)
+        names = [
+            n.target.name()
+            for n in gm.graph.nodes
+            if n.op == "call_function"
+            and isinstance(n.target, torch._ops.OpOverload)
+        ]
+        bwd_op_counts["base"] = names.count("tt_experts::fp8_moe_mlp_fused_bwd")
+        bwd_op_counts["accum"] = names.count(
+            "tt_experts::fp8_moe_mlp_fused_bwd_accum"
+        )
+        return gm
+
+    # Trace through functional_call passing every tensor (params, buffers,
+    # routing ids/counts) explicitly so AOTAutograd sees only FakeTensors.
+    from torch.func import functional_call
+
+    param_names = list(dict(mod_accum.named_parameters()).keys())
+    buf_items = list(mod_accum.named_buffers())
+    buf_names = [k for k, _ in buf_items]
+    buf_tensors = [v for _, v in buf_items]
+
+    def _fn(x_in, s_in, ids_in, counts_in, w13_in, w2_in, *bufs_in):
+        state: dict[str, torch.Tensor] = {}
+        for name in param_names:
+            if name == "inner_experts.w13_ED2F":
+                state[name] = w13_in
+            elif name == "inner_experts.w2_EFD":
+                state[name] = w2_in
+        for name, val in zip(buf_names, bufs_in):
+            state[name] = val
+        return functional_call(mod_accum, state, (x_in, s_in, ids_in, counts_in))
+
+    compiled_fn = aot_function(
+        _fn, fw_compiler=lambda gm, _: gm, bw_compiler=_bw_compiler
+    )
+    x_a = global_x[sl].detach().clone().requires_grad_(True)
+    s_a = global_scores[sl].detach().clone().requires_grad_(True)
+    w13_a = mod_accum.inner_experts.w13_ED2F.detach().clone().requires_grad_(True)
+    w2_a = mod_accum.inner_experts.w2_EFD.detach().clone().requires_grad_(True)
+    out_a = compiled_fn(
+        x_a, s_a, local_ids, local_counts, w13_a, w2_a, *buf_tensors
+    )
+    dx_a, ds_a, dw13_a, dw2_a = torch.autograd.grad(
+        out_a, (x_a, s_a, w13_a, w2_a), global_grad_out[sl]
+    )
+    assert bwd_op_counts == {"base": 1, "accum": 1}, (
+        f"Expected 1 base + 1 accum op after pass, got {bwd_op_counts}"
+    )
+
+    x_r = global_x[sl].detach().clone().requires_grad_(True)
+    s_r = global_scores[sl].detach().clone().requires_grad_(True)
+    want_a = step(mod_ref, x_r, s_r, local_ids, local_counts, global_grad_out[sl], True)
+    for name, g, w in zip(
+        ("out", "dx", "dscores", "dw13", "dw2"),
+        (out_a, dx_a, ds_a, dw13_a, dw2_a),
+        want_a,
+    ):
+        assert torch.isfinite(g.float()).all(), f"partial_sum {name} non-finite"
+        err = _rel_err(g, w)
+        assert err < 2e-2, f"partial_sum {name} rel_err={err:.4f} >= 0.02"
+    dist.barrier(group=ep_group)
 
 
 if __name__ == "__main__":

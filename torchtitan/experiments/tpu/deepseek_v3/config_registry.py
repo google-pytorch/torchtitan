@@ -29,6 +29,9 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuTokenDispatcherConverter,
 )
 from torchtitan.experiments.tpu.deepseek_v3 import model_registry
+from torchtitan.experiments.tpu.deepseek_v3.mla_attention import (
+    TpuMLAAttentionConverter,
+)
 from torchtitan.experiments.tpu.graph_trainer.config import (
     GraphSplitterConfig,
     TpuGraphTrainerCompileConfig,
@@ -542,4 +545,31 @@ def deepseek_v3_671b_fsdp_scan_4x8x8() -> TpuGraphTrainer.Config:
   """``deepseek_v3_671b_fsdp_4x8x8`` with its layers run as two scans."""
   config = deepseek_v3_671b_fsdp_4x8x8()
   _scan_dense_then_moe_layers(config)
+  return config
+
+
+def _use_mla_splash_kernel(config: TPUTrainerConfig) -> None:
+  """Run MLA attention on the packed-q MLA Splash kernel (TpuMLAAttention).
+
+  The kernel reads ``wq_b`` / ``wkv_b`` outputs as they are and ropes q_pe
+  in VMEM, so the q/k concat, k_pe broadcast and [B, H, S, D] transposes the
+  Tokamax path needs are gone. Same parameters and state dict.
+  """
+  assert config.model_spec is not None
+  config.model_spec.model = TpuMLAAttentionConverter(
+      TpuMLAAttentionConverter.Config()
+  ).convert(config.model_spec.model)
+
+
+def deepseek_v3_671b_proxy_scan_mla() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_scan`` (TPU v6e-8) with the MLA Splash kernel."""
+  config = deepseek_v3_671b_proxy_scan()
+  _use_mla_splash_kernel(config)
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_4x8x8_mla() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x8x8`` with the MLA Splash kernel."""
+  config = deepseek_v3_671b_fsdp_scan_4x8x8()
+  _use_mla_splash_kernel(config)
   return config

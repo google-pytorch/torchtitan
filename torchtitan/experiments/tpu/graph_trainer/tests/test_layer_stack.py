@@ -1124,7 +1124,7 @@ class TestDeepSeekV3(unittest.TestCase):
 
         ``sequence_aux_coeff`` adds the ``*_scan_aux`` recipes' router aux loss
         (``_enable_sequence_aux_loss``) at that weight, with the batch size
-        their parallelize hook sets: ``TOKENS`` is two sequences.
+        their ``update_from_config`` sets: ``TOKENS`` is two sequences.
         """
         config = deepseek_v3_registry(
             "debugmodel",
@@ -1253,41 +1253,47 @@ class TestDeepSeekV3(unittest.TestCase):
     def test_scan_aux_recipe_takes_an_optimizer_step(self):
         """The ``*_scan_aux`` recipes' optimizer hook steps with the aux loss.
 
-        Upstream DeepSeek-V3's hook zeroes every ``AuxLoss.instance_acc``
-        before the step, a buffer ``MoELoadBalanceAuxLoss`` does not have.
+        The aux loss must change the router gradient of the scanned model,
+        and the recipe's hook must take a step with it.
         """
         config = self._config(sequence_aux_coeff=0.01)
+        lengths = self._segment_lengths(config)
         model = _build(
+            stacked=True, scan=True, config=config, segment_lengths=lengths
+        )
+        no_aux = _build(
             stacked=True,
             scan=True,
-            config=config,
-            segment_lengths=self._segment_lengths(config),
+            config=self._config(),
+            segment_lengths=lengths,
         )
+        no_aux.load_state_dict(copy.deepcopy(model.state_dict()))
         tokens = torch.randint(0, model.config.vocab_size, (TOKENS,))
-        model(tokens).sum().backward()
-        parallel_dims = ParallelDims(
-            dp_replicate=1, dp_shard=1, cp=1, tp=1, pp=1, ep=1, world_size=1
+        gate = "moe.router.gate.weight"
+        gates = []
+        for m in (model, no_aux):
+            m(tokens).sum().backward()
+            gates.append(
+                m.layers.stacks[1].holder_of(gate)._parameters[
+                    gate.replace(".", "__")
+                ]
+            )
+        gate_stack, no_aux_gate_stack = gates
+        self.assertFalse(
+            torch.equal(
+                gate_stack.grad.to_local(), no_aux_gate_stack.grad.to_local()
+            )
         )
-        upstream_spec = deepseek_v3_config_registry.deepseek_v3_671b_proxy_scan()
-        aux_spec = deepseek_v3_config_registry.deepseek_v3_671b_proxy_scan_aux()
-
-        upstream_optimizers = OptimizersContainer(
-            default_adamw(), model_parts=[model]
-        )
-        upstream_spec.model_spec.post_optimizer_build_fn(
-            upstream_optimizers, [model], parallel_dims
-        )
-        with self.assertRaisesRegex(AttributeError, "instance_acc"):
-            upstream_optimizers.step()
 
         optimizers = OptimizersContainer(default_adamw(), model_parts=[model])
+        aux_spec = deepseek_v3_config_registry.deepseek_v3_671b_proxy_scan_aux()
         aux_spec.model_spec.post_optimizer_build_fn(
-            optimizers, [model], parallel_dims
+            optimizers,
+            [model],
+            ParallelDims(
+                dp_replicate=1, dp_shard=1, cp=1, tp=1, pp=1, ep=1, world_size=1
+            ),
         )
-        gate = "moe.router.gate.weight"
-        gate_stack = model.layers.stacks[1].holder_of(gate)._parameters[
-            gate.replace(".", "__")
-        ]
         before = gate_stack.detach().clone()
         optimizers.step()
         self.assertFalse(torch.equal(gate_stack.detach(), before))

@@ -561,27 +561,6 @@ def _scan_dense_then_moe_layers(config: TpuGraphTrainer.Config) -> None:
   config.metrics.enable_moe_routing = False
 
 
-def deepseek_v3_671b_proxy_scan_aux() -> TpuGraphTrainer.Config:
-  """``deepseek_v3_671b_proxy_scan`` with the sequence-wise aux loss."""
-  config = deepseek_v3_671b_proxy_scan()
-  _enable_sequence_aux_loss(config)
-  return config
-
-
-def deepseek_v3_671b_fsdp_scan_aux_4x4x8() -> TpuGraphTrainer.Config:
-  """``deepseek_v3_671b_fsdp_scan_4x4x8`` with the sequence-wise aux loss."""
-  config = deepseek_v3_671b_fsdp_scan_4x4x8()
-  _enable_sequence_aux_loss(config)
-  return config
-
-
-def deepseek_v3_671b_fsdp_scan_aux_4x8x8() -> TpuGraphTrainer.Config:
-  """``deepseek_v3_671b_fsdp_scan_4x8x8`` with the sequence-wise aux loss."""
-  config = deepseek_v3_671b_fsdp_scan_4x8x8()
-  _enable_sequence_aux_loss(config)
-  return config
-
-
 def deepseek_v3_671b_proxy_scan() -> TpuGraphTrainer.Config:
   """``deepseek_v3_671b_proxy`` (TPU v6e-8) with its layers run as scans."""
   config = deepseek_v3_671b_proxy()
@@ -610,6 +589,27 @@ def deepseek_v3_671b_fsdp_scan_4x8x8() -> TpuGraphTrainer.Config:
   """``deepseek_v3_671b_fsdp_4x8x8`` with its layers run as two scans."""
   config = deepseek_v3_671b_fsdp_4x8x8()
   _scan_dense_then_moe_layers(config)
+  return config
+
+
+def deepseek_v3_671b_proxy_scan_aux() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_scan`` with the sequence-wise aux loss."""
+  config = deepseek_v3_671b_proxy_scan()
+  _enable_sequence_aux_loss(config)
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_aux_4x4x8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x4x8`` with the sequence-wise aux loss."""
+  config = deepseek_v3_671b_fsdp_scan_4x4x8()
+  _enable_sequence_aux_loss(config)
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_aux_4x8x8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x8x8`` with the sequence-wise aux loss."""
+  config = deepseek_v3_671b_fsdp_scan_4x8x8()
+  _enable_sequence_aux_loss(config)
   return config
 
 

@@ -29,8 +29,6 @@ from torchtitan.config import (
 from torchtitan.components.optimizer.optimizer import (
     register_moe_load_balancing_hook,
 )
-from torchtitan.config.configs import TrainingConfig
-from torchtitan.distributed import ParallelDims
 from torchtitan.config.manager import ConfigManager
 from torchtitan.experiments.graph_trainer import common_utils
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
@@ -62,7 +60,7 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     TpuGraphTrainer,
 )
 from torchtitan.experiments.tpu.graph_trainer.deepseek_v3 import (
-    set_moe_aux_loss_batch_size,
+    TpuGraphTrainerDeepSeekV3Config,
 )
 from torchtitan.experiments.tpu.graph_trainer.gemma4 import (
     model_registry as tpu_gemma4_graph_registry,
@@ -1544,35 +1542,33 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         re.sub(r" at 0x[0-9a-f]+", "", repr(base)),
     )
 
-  @parameterized.named_parameters(
-      # (num_tokens_per_train_step, global batch size in sequences)
-      ("one_accumulation_step", -1, 8 * 2),
-      ("four_accumulation_steps", 4 * 8 * 2 * 4096, 4 * 8 * 2),
-  )
-  def test_deepseek_v3_parallelize_sets_the_aux_loss_batch_size(
-      self, num_tokens_per_train_step: int, global_batch_size: int
+  def test_deepseek_v3_update_from_config_sets_the_aux_loss_batch_size(
+      self,
   ) -> None:
-    """The batch size ``Trainer.__init__`` would pass a Qwen3 model."""
-    aux_loss = MoELoadBalanceAuxLoss.Config(
-        type="sequence_wise", top_k=8, coeff=0.01
-    )
-    model = nn.ModuleList([aux_loss.build(), nn.Linear(2, 2), aux_loss.build()])
-    training = TrainingConfig(
-        num_tokens_per_microbatch_per_dp_rank=2 * 4096,
-        num_tokens_per_train_step=num_tokens_per_train_step,
-        max_context_length=4096,
-    )
-    parallel_dims = ParallelDims(
-        dp_replicate=2, dp_shard=-1, cp=1, tp=1, pp=1, ep=1, world_size=8
+    """The batch size ``Trainer.__init__`` passes reaches every aux loss."""
+    config = deepseek_v3_config_registry.deepseek_v3_671b_proxy_scan_aux()
+    model_config = config.model_spec.model
+    self.assertIsInstance(model_config, TpuGraphTrainerDeepSeekV3Config)
+
+    model_config.update_from_config(
+        config=config, global_batch_size=32, local_global_batch_size=8
     )
 
-    set_moe_aux_loss_batch_size(
-        model, training=training, parallel_dims=parallel_dims
-    )
+    aux_losses = [
+        moe.router.aux_loss
+        for _, moe, _, _ in model_config.traverse(MoE.Config)
+    ]
+    self.assertTrue(aux_losses)
+    for aux_loss in aux_losses:
+      self.assertEqual(aux_loss.global_batch_size, 32)
+      self.assertEqual(aux_loss.seq_len, config.training.max_context_length)
 
-    for module in (model[0], model[2]):
-      self.assertEqual(module.global_batch_size, global_batch_size)
-      self.assertEqual(module.seq_len, 4096)
+  def test_deepseek_v3_update_from_config_needs_the_aux_loss_batch_size(
+      self,
+  ) -> None:
+    config = deepseek_v3_config_registry.deepseek_v3_671b_proxy_scan_aux()
+    with self.assertRaisesRegex(ValueError, "global_batch_size"):
+      config.model_spec.model.update_from_config(config=config)
 
   def test_fsdp_only_recipe_uses_fused_adamw_and_attention_tuning(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()

@@ -865,6 +865,9 @@ class TpuGraphTrainer(GraphTrainer):
         goodput.wrap_checkpointer(
             getattr(self.engine, "checkpointer", None),
             get_step=lambda: self.engine.num_completed_steps,
+            # maybe_wait_for_staging() runs in optimizer_step() before
+            # num_completed_steps increments for the current step.
+            get_staging_step=lambda: self.engine.num_completed_steps + 1,
         )
         validator = getattr(self, "validator", None)
         if validator is not None and hasattr(validator, "validate"):

@@ -31,6 +31,10 @@ import torch.nn.functional as F
 from torchtitan.config.configurable import Configurable
 from torchtitan.config.override import override
 from torchtitan.experiments.tpu.components import unflatten_shim
+from torchtitan.experiments.tpu.components.remat_regions import (
+    annotate_region,
+    GATED_DELTA_IN_PROJ,
+)
 
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import
@@ -814,12 +818,26 @@ class TpuGatedDeltaNet(GatedDeltaNet):
           device=x_TD.device,
       )
 
-    query_TC = self.in_proj_q(x_TD)
-    key_TC = self.in_proj_k(x_TD)
-    value_TC = self.in_proj_v(x_TD)
-    gate_TC = self.in_proj_z(x_TD)
-    a_TH = self.in_proj_a(x_TD)
-    b_TH = self.in_proj_b(x_TD)
+    # The region lets a scan body's memory policy keep the input projections.
+    # Read weights outside the region so an FSDP all-gather on parameter access
+    # is never tagged (saving it would keep every layer's whole weight). Keep
+    # custom Linear subclasses on their own `forward`.
+    projs = (
+        self.in_proj_q,
+        self.in_proj_k,
+        self.in_proj_v,
+        self.in_proj_z,
+        self.in_proj_a,
+        self.in_proj_b,
+    )
+    if all(type(m).forward is torch.nn.Linear.forward for m in projs):
+      wbs = [(m.weight, m.bias) for m in projs]
+      with annotate_region(GATED_DELTA_IN_PROJ):
+        query_TC, key_TC, value_TC, gate_TC, a_TH, b_TH = (
+            F.linear(x_TD, w, b) for w, b in wbs
+        )
+    else:
+      query_TC, key_TC, value_TC, gate_TC, a_TH, b_TH = (m(x_TD) for m in projs)
     position_kwargs = {}
     if self.reset_at_documents:
       position_kwargs["positions"] = positions

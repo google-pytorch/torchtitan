@@ -202,7 +202,6 @@ class DualScPinConfig:
   pin_rs: bool = True
   pin_ep_rs: bool = False
   offload_small_ep_rs: bool = False
-  small_ep_rs_max_bytes: int | None = None
   layout_pin: str = "off"
   layout_pin_min_bytes: int = 2 * 1024 * 1024
 
@@ -211,11 +210,6 @@ class DualScPinConfig:
       raise ValueError(
           f"layout_pin must be one of {_LAYOUT_PIN_MODES}, got "
           f"{self.layout_pin!r}"
-      )
-    if self.small_ep_rs_max_bytes is not None and self.small_ep_rs_max_bytes < 0:
-      raise ValueError(
-          "small_ep_rs_max_bytes must be >= 0, got "
-          f"{self.small_ep_rs_max_bytes}"
       )
 
   @classmethod
@@ -231,7 +225,6 @@ class DualScPinConfig:
         pin_rs="rs" in ops,
         pin_ep_rs="ep_rs" in ops,
         offload_small_ep_rs=config.offload_small_ep_rs,
-        small_ep_rs_max_bytes=getattr(config, "small_ep_rs_max_bytes", None),
         layout_pin=config.layout_pin,
         layout_pin_min_bytes=config.layout_pin_min_bytes,
     )
@@ -1073,16 +1066,11 @@ def _rewrite_dual_sc_collectives_ir(
     # Small EP f32 router-score reduce-scatter (e.g. f32[65536,10] -> f32[4096,10])
     # otherwise falls back to a synchronous TensorCore barrier. Outlining with
     # sparseoffload bypasses XLA's size check so it runs asynchronously on SC.
-    small_ep_rs_limit = (
-        pin_config.small_ep_rs_max_bytes
-        if pin_config.small_ep_rs_max_bytes is not None
-        else pin_config.min_bytes
-    )
     is_small_ep_rs = (
         can_small_ep_rs
         and is_ep
         and dtype == "f32"
-        and max_bytes < small_ep_rs_limit
+        and max_bytes < pin_config.min_bytes
     )
 
     if is_small_ep_rs:

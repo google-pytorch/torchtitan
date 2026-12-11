@@ -657,7 +657,6 @@ class DualScMlirPassTest(unittest.TestCase):
       only_bf16 = False
       pin_ops = ("ag", "ep_rs")
       offload_small_ep_rs = True
-      small_ep_rs_max_bytes = 4 * 1024 * 1024
       fsdp_group_sizes_auto = True
       layout_pin = "outer"
       layout_pin_min_bytes = 4096
@@ -671,14 +670,11 @@ class DualScMlirPassTest(unittest.TestCase):
     self.assertFalse(pin_cfg.pin_rs)
     self.assertTrue(pin_cfg.pin_ep_rs)
     self.assertTrue(pin_cfg.offload_small_ep_rs)
-    self.assertEqual(pin_cfg.small_ep_rs_max_bytes, 4 * 1024 * 1024)
     self.assertTrue(pin_cfg.fsdp_group_sizes_auto)
     self.assertEqual(pin_cfg.layout_pin, "outer")
     self.assertEqual(pin_cfg.layout_pin_min_bytes, 4096)
     with self.assertRaisesRegex(ValueError, "layout_pin"):
       _MOD.DualScPinConfig(layout_pin="inner")
-    with self.assertRaisesRegex(ValueError, "small_ep_rs_max_bytes"):
-      _MOD.DualScPinConfig(small_ep_rs_max_bytes=-1)
 
   def test_resolve_da_rejects_partial_subgroup_without_full_partition(self):
     mlir = (
@@ -1144,51 +1140,6 @@ class DualScLayoutPinTest(unittest.TestCase):
             if "@LayoutConstraint" in ln
         )
       self.assertEqual(ours, jax_line)
-
-  def test_small_ep_rs_max_bytes_overrides_min_bytes(self):
-    # f32[65536, 10] -> f32[4096, 10] has max_bytes = 2,621,440 (~2.5 MiB),
-    # above the default min_bytes = 256 KiB.
-    ep_rg = ", ".join(str(i) for i in range(16))
-    mlir = (
-        "module @test {\n"
-        "  func.func public @main(%arg0: tensor<65536x10xf32>) -> tensor<4096x10xf32> {\n"
-        '    %0 = "stablehlo.reduce_scatter"(%arg0) <{channel_handle = '
-        "#stablehlo.channel_handle<handle = 1, type = 1>, "
-        f"replica_groups = dense<[[{ep_rg}]]> : tensor<1x16xi64>, "
-        "scatter_dimension = 0 : i64, use_global_device_ids}> ({\n"
-        "    ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):\n"
-        "      %sum = stablehlo.add %lhs, %rhs : tensor<f32>\n"
-        "      stablehlo.return %sum : tensor<f32>\n"
-        "    }) : (tensor<65536x10xf32>) -> tensor<4096x10xf32>\n"
-        "    return %0 : tensor<4096x10xf32>\n"
-        "  }\n"
-        "}\n"
-    )
-    # Default small_ep_rs_max_bytes=None falls back to min_bytes (256 KiB) -> skipped.
-    _, stats_default = _MOD.rewrite_mlir_dual_sc_collectives(
-        mlir,
-        config=_MOD.DualScPinConfig(
-            ep_group_size=16,
-            min_bytes=256 * 1024,
-            offload_small_ep_rs=True,
-        ),
-    )
-    self.assertEqual(stats_default["sc_small_ep_rs"], 0)
-    self.assertEqual(stats_default["skipped_small_or_dtype"], 1)
-
-    # Separate small_ep_rs_max_bytes = 4 MiB offloads it while keeping min_bytes = 256 KiB.
-    rewritten, stats_custom = _MOD.rewrite_mlir_dual_sc_collectives(
-        mlir,
-        config=_MOD.DualScPinConfig(
-            ep_group_size=16,
-            min_bytes=256 * 1024,
-            offload_small_ep_rs=True,
-            small_ep_rs_max_bytes=4 * 1024 * 1024,
-        ),
-    )
-    self.assertEqual(stats_custom["sc_small_ep_rs"], 1)
-    self.assertIn("tt_sc_sm_ep_rs_0", rewritten)
-    _parse_and_verify(rewritten)
 
 
 if __name__ == "__main__":

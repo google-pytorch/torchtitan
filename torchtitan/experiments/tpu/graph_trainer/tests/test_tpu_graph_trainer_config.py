@@ -3021,14 +3021,11 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     self.assertEqual(defaults.layout_pin, "off")
     self.assertFalse(defaults.fsdp_group_sizes_auto)
     self.assertEqual(defaults.layout_pin_min_bytes, 2 * 1024 * 1024)
-    self.assertIsNone(defaults.small_ep_rs_max_bytes)
 
     config = graph_trainer_qwen3_debugmodel()
     config.compile.dual_sc_collectives.enabled = True
     config.compile.dual_sc_collectives.fsdp_group_sizes_auto = True
     config.compile.dual_sc_collectives.layout_pin = "outer"
-    config.compile.dual_sc_collectives.offload_small_ep_rs = True
-    config.compile.dual_sc_collectives.small_ep_rs_max_bytes = 4 * 1024 * 1024
     apply_tpu_graph_trainer_model_transforms(config)
 
     bad_mode = graph_trainer_qwen3_debugmodel()
@@ -3042,11 +3039,6 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     bad_bytes.compile.dual_sc_collectives.layout_pin_min_bytes = -1
     with self.assertRaisesRegex(ValueError, "layout_pin_min_bytes"):
       apply_tpu_graph_trainer_model_transforms(bad_bytes)
-
-    bad_small_ep = graph_trainer_qwen3_debugmodel()
-    bad_small_ep.compile.dual_sc_collectives.small_ep_rs_max_bytes = -1
-    with self.assertRaisesRegex(ValueError, "small_ep_rs_max_bytes"):
-      apply_tpu_graph_trainer_model_transforms(bad_small_ep)
 
 
 if __name__ == "__main__":

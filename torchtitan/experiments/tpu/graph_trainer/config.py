@@ -108,16 +108,10 @@ class DualSparseCoreConfig:
   # reduce-scatters), and/or ``"ep_rs"`` (EP reduce-scatters on SC0 only,
   # leaving FSDP reduce-scatters unpinned across both SparseCores).
   pin_ops: tuple[DualScPinOp, ...] = ("ag", "rs")
-  # Offload small (< ``small_ep_rs_max_bytes``, defaulting to ``min_bytes``)
-  # ``f32`` EP reduce-scatters (e.g. router score gradients) asynchronously
-  # onto SparseCore with mutable core_ids ``[0, 1]`` so XLA does not fall back
-  # to a synchronous TensorCore barrier.
+  # Offload small (< ``min_bytes``) ``f32`` EP reduce-scatters (e.g. router
+  # score gradients) asynchronously onto SparseCore with mutable core_ids
+  # ``[0, 1]`` so XLA does not fall back to a synchronous TensorCore barrier.
   offload_small_ep_rs: bool = False
-  # Upper bound in bytes (exclusive, max of input/output) for
-  # ``offload_small_ep_rs``; ``None`` falls back to ``min_bytes``. Useful when
-  # the ``f32`` router-score reduce-scatter exceeds ``min_bytes`` (e.g. 2.6 MiB
-  # vs 256 KiB).
-  small_ep_rs_max_bytes: int | None = None
   # Pin row-major layouts around outlined collectives with
   # ``stablehlo.custom_call @LayoutConstraint`` so XLA does not insert relayout
   # copies at the SparseCore call boundary: ``"outer"`` wraps the call operand
@@ -386,14 +380,6 @@ def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:
     raise ValueError(
         "compile.dual_sc_collectives.layout_pin_min_bytes must be >= 0, got "
         f"{dual_sc.layout_pin_min_bytes}"
-    )
-  if (
-      dual_sc.small_ep_rs_max_bytes is not None
-      and dual_sc.small_ep_rs_max_bytes < 0
-  ):
-    raise ValueError(
-        "compile.dual_sc_collectives.small_ep_rs_max_bytes must be >= 0, got "
-        f"{dual_sc.small_ep_rs_max_bytes}"
     )
   if not dual_sc.enabled:
     return

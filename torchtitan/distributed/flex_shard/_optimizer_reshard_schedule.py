@@ -8,8 +8,10 @@
 
 from __future__ import annotations
 
+import collections
 import fnmatch
 import hashlib
+import itertools
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -669,6 +671,32 @@ class _PackedSpan:
         return self.region.numel
 
 
+# Ragged all-to-all buffers are viewed as [rows, 128]; shared by the planner
+# and the concat runtime.
+_RAGGED_ROW_WIDTH = 128
+
+
+@dataclass(frozen=True, slots=True)
+class _RaggedAllToAllLayout:
+    """One participant's static ragged all-to-all layout, in rows of
+    ``_RAGGED_ROW_WIDTH`` elements.
+
+    Lists are indexed by position in the process group (not global rank).
+    Segments are packed in position order, each rounded up to whole tiles.
+    ``output_offsets[j]`` is where this participant's segment starts in
+    participant ``j``'s output, as the ragged all-to-all expects from the
+    sender. ``input_rows`` / ``output_rows`` are the largest volume any
+    participant sends / receives, so every rank uses the same buffer shapes.
+    """
+
+    input_offsets: tuple[int, ...]
+    send_sizes: tuple[int, ...]
+    output_offsets: tuple[int, ...]
+    recv_sizes: tuple[int, ...]
+    input_rows: int
+    output_rows: int
+
+
 @dataclass(frozen=True, slots=True)
 class _PackedAllToAllSchedule:
     process_group: dist.ProcessGroup
@@ -679,10 +707,19 @@ class _PackedAllToAllSchedule:
     output_split_sizes: list[int]
     input_spans_by_parameter: tuple[tuple[_PackedSpan, ...], ...]
     output_spans_by_parameter: tuple[tuple[_PackedSpan, ...], ...]
+    ragged: _RaggedAllToAllLayout | None = None
     input_buffer_numel: int = field(init=False)
     output_buffer_numel: int = field(init=False)
 
     def __post_init__(self) -> None:
+        if self.ragged is not None:
+            object.__setattr__(
+                self, "input_buffer_numel", self.ragged.input_rows * _RAGGED_ROW_WIDTH
+            )
+            object.__setattr__(
+                self, "output_buffer_numel", self.ragged.output_rows * _RAGGED_ROW_WIDTH
+            )
+            return
         object.__setattr__(self, "input_buffer_numel", sum(self.input_split_sizes))
         object.__setattr__(self, "output_buffer_numel", sum(self.output_split_sizes))
         if (
@@ -782,8 +819,14 @@ def _build_packed_all_to_all_schedule(
     direction: _RedistributionDirection,
     process_group: dist.ProcessGroup,
     local_participant: int,
+    ragged: bool = False,
 ) -> _PackedAllToAllSchedule:
-    """Build this participant's packed all-to-all schedule from route plans."""
+    """Build this participant's packed all-to-all schedule from route plans.
+
+    With ``ragged``, each (source, destination) pair's payload is rounded up
+    to a multiple of 8 rows at static offsets, and the schedule carries the ragged
+    all-to-all layout (``_RaggedAllToAllLayout``).
+    """
     participants = redistribution_plans[0].participants
     routes_by_parameter = tuple(direction.routes(plan) for plan in redistribution_plans)
     transfers_by_parameter = tuple(
@@ -791,10 +834,20 @@ def _build_packed_all_to_all_schedule(
         for routes in routes_by_parameter
     )
 
+    ragged_layout = None
+    input_starts: list[int] | None = None
+    output_starts: list[int] | None = None
+    if ragged:
+        ragged_layout, input_starts, output_starts = _ragged_all_to_all_layout(
+            transfers_by_parameter, participants, local_participant
+        )
+
     input_split_sizes = []
     input_spans = []
     input_cursor = 0
-    for destination in participants:
+    for peer_index, destination in enumerate(participants):
+        if input_starts is not None:
+            input_cursor = input_starts[peer_index]
         split_start = input_cursor
         for parameter_index, transfers in enumerate(transfers_by_parameter):
             for (
@@ -814,7 +867,9 @@ def _build_packed_all_to_all_schedule(
     output_split_sizes = []
     output_spans = []
     output_cursor = 0
-    for source in participants:
+    for peer_index, source in enumerate(participants):
+        if output_starts is not None:
+            output_cursor = output_starts[peer_index]
         split_start = output_cursor
         for parameter_index, transfers in enumerate(transfers_by_parameter):
             for (
@@ -848,6 +903,89 @@ def _build_packed_all_to_all_schedule(
         output_spans_by_parameter=_packed_spans_by_parameter(
             output_spans, len(redistribution_plans)
         ),
+        ragged=ragged_layout,
+    )
+
+
+def _ragged_all_to_all_layout(
+    transfers_by_parameter: tuple[
+        tuple[tuple[int, int, _TensorRegion, _TensorRegion], ...], ...
+    ],
+    pg_ranks: tuple[int, ...],
+    rank: int,
+) -> tuple[_RaggedAllToAllLayout, list[int], list[int]]:
+    """This rank's ragged all-to-all layout.
+
+    ``pg_ranks`` are the global ranks of the exchange's process group in
+    group-rank order, and ``rank`` is this process's global rank.
+
+    Every rank derives it from the same global (source, destination) payload
+    sizes, so no communication is needed. Also returns the element offsets of
+    this rank's send segments (by destination) and receive segments (by
+    source).
+    """
+    # Elements each (source, destination) pair exchanges, summed over the
+    # bucket's parameters, for every pair in the group (not just this rank's).
+    pair_numel: collections.Counter[tuple[int, int]] = collections.Counter()
+    for transfers in transfers_by_parameter:
+        for source, destination, source_region, _region in transfers:
+            # Every region a multiple of 128 elements keeps every span on row
+            # boundaries, so the runtime packs [rows, 128] pieces with no
+            # relayout. TODO: support other sizes (e.g. gpt-oss's 2880).
+            if source_region.numel % _RAGGED_ROW_WIDTH:
+                raise ValueError(
+                    "the ragged all-to-all needs every exchanged region to be a "
+                    f"multiple of {_RAGGED_ROW_WIDTH} elements, got a region of "
+                    f"shape {tuple(source_region.shape)}"
+                )
+            pair_numel[source, destination] += source_region.numel
+    # Each pair's segment is rounded up to a multiple of 8 rows (one 32-bit
+    # (8, 128) TPU tile).
+    tile_rows = 8
+    tile_numel = tile_rows * _RAGGED_ROW_WIDTH
+    # Lists below are indexed by group rank (position in ``pg_ranks``).
+    group_rank = {global_rank: index for index, global_rank in enumerate(pg_ranks)}
+    num = len(pg_ranks)
+    local_group_rank = group_rank[rank]
+    send_sizes = [0] * num
+    recv_sizes = [0] * num
+    sent_rows = [0] * num
+    received_rows = [0] * num
+    # Where this rank's segment starts in each destination's output: the rows
+    # that destination receives from sources ordered before this rank.
+    output_offsets = [0] * num
+    for (source, destination), numel in pair_numel.items():
+        tiles = (numel + tile_numel - 1) // tile_numel  # ceil to whole tiles
+        rows = tiles * tile_rows
+        source_group_rank = group_rank[source]
+        destination_group_rank = group_rank[destination]
+        sent_rows[source_group_rank] += rows
+        received_rows[destination_group_rank] += rows
+        if source_group_rank < local_group_rank:
+            output_offsets[destination_group_rank] += rows
+        if source_group_rank == local_group_rank:
+            send_sizes[destination_group_rank] = rows
+        if destination_group_rank == local_group_rank:
+            recv_sizes[source_group_rank] = rows
+    # Exclusive cumsums: where each segment starts in this rank's send buffer
+    # (by destination) and receive buffer (by source).
+    send_offsets = list(itertools.accumulate(send_sizes, initial=0))[:-1]
+    recv_offsets = list(itertools.accumulate(recv_sizes, initial=0))[:-1]
+    layout = _RaggedAllToAllLayout(
+        input_offsets=tuple(send_offsets),
+        send_sizes=tuple(send_sizes),
+        output_offsets=tuple(output_offsets),
+        recv_sizes=tuple(recv_sizes),
+        # Every rank uses the largest volume any rank sends / receives, so all
+        # ranks have the same buffer shapes.
+        input_rows=max(sent_rows),
+        output_rows=max(received_rows),
+    )
+    # The caller packs and unpacks the flat buffers: segment starts in elements.
+    return (
+        layout,
+        [offset * _RAGGED_ROW_WIDTH for offset in send_offsets],
+        [offset * _RAGGED_ROW_WIDTH for offset in recv_offsets],
     )
 
 
@@ -1123,6 +1261,7 @@ def _build_bucket_plans(
         Sequence[Sequence[_RedistributionPlan | None]],
     ],
     get_compute_dtype: Callable[[_ItemT], torch.dtype],
+    ragged: bool = False,
 ) -> _BucketPlanningResult[_ItemT]:
     """Build ordered optimizer bucket plans with and without redistribution.
 
@@ -1247,12 +1386,14 @@ def _build_bucket_plans(
             direction=_RedistributionDirection.STORAGE_TO_COMPUTE,
             process_group=group.process_group,
             local_participant=group.local_participant,
+            ragged=ragged,
         )
         compute_to_storage_schedule = _build_packed_all_to_all_schedule(
             redistribution_plans_tuple,
             direction=_RedistributionDirection.COMPUTE_TO_STORAGE,
             process_group=group.process_group,
             local_participant=group.local_participant,
+            ragged=ragged,
         )
         plans.append(
             _RedistributionBucketPlan(

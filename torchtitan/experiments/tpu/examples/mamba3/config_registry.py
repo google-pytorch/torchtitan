@@ -13,7 +13,6 @@ from torchtitan.distributed import activation_checkpoint
 from torchtitan.experiments.tpu import tpu_job_config
 from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
 from . import model
-from . import parallelize
 
 
 def _2_7b(ssm_backend: str = "pallas", **kwargs) -> model.Mamba3Config:

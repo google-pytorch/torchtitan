@@ -62,7 +62,6 @@ from torchtitan.experiments.tpu.graph_trainer.gemma4 import (
 from torchtitan.experiments.tpu.graph_trainer.qwen3 import (
     MaxTextTpuGraphTrainerQwen3Model,
     model_registry as tpu_qwen3_graph_registry,
-    parallelize_qwen3 as tpu_graph_parallelize_qwen3,
 )
 from torchtitan.experiments.tpu.examples import gemma4 as tpu_gemma4
 from torchtitan.experiments.tpu.examples.gemma4 import Gemma4Model

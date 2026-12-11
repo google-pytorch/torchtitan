@@ -9,11 +9,10 @@
 import dataclasses
 import logging
 from dataclasses import dataclass, field
-from typing import Annotated, TYPE_CHECKING, Any, Literal
+from typing import Annotated, TYPE_CHECKING, Literal
 
 import tyro
 
-from torch import nn
 from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     GraphTrainerMemoryPolicy,

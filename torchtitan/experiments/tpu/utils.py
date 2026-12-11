@@ -15,7 +15,6 @@ from torchtitan.components.checkpointer.utils import canonical_fqn
 
 if TYPE_CHECKING:
     from torchtitan.components.optimizer import OptimizersContainer
-    from torchtitan.distributed import ParallelDims
 
 
 __all__ = [

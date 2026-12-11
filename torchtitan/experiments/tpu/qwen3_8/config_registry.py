@@ -8,8 +8,6 @@ libtpu flags and run on TPU v6e and TPU7x alike. The `*_tpu7x` proxies, which
 target TPU7x, add TPU7x flags (``_TPU7X_FLAGS``).
 """
 
-import dataclasses
-
 from torchtitan.components.optimizer.optimizer import default_adamw
 from torchtitan.config.configs import ParallelismConfig
 from torchtitan.distributed.activation_checkpoint import FullAC

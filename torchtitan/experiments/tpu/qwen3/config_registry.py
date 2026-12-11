@@ -5,7 +5,6 @@
 # LICENSE file in the root directory of this source tree.
 
 import copy
-import dataclasses
 from functools import partial
 import os
 from typing import Literal, cast

@@ -28,7 +28,6 @@ Wraps upstream ``torchtitan.models.qwen3_5`` for the TPU lane
 * Parallelizes with ``infra.parallelize.parallelize_qwen3_5``.
 """
 
-import dataclasses
 from functools import partial
 import math
 
@@ -48,7 +47,6 @@ from torchtitan.experiments.tpu.qwen3_5.gated_delta import (
     TpuInnerGatedDeltaNet,
     TpuRMSNormGated,
 )
-from torchtitan.experiments.tpu.qwen3_5.infra.parallelize import parallelize_qwen3_5
 from torchtitan.experiments.tpu.qwen3_5.model import TpuQwen35Attention, TpuQwen35Model, TpuQwen35TransformerBlock
 import torchtitan.models.qwen3_5 as upstream_qwen3_5
 from torchtitan.models.qwen3_5 import Qwen35Model, qwen3_5_configs

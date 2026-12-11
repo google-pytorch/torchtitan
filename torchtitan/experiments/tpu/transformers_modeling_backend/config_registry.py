@@ -43,7 +43,6 @@ from torchtitan.hf_datasets.text_datasets import DATASETS
 
 from .job_config import TPUTransformersBackendConfig
 from .model import as_tpu_model_config
-from .parallelize import parallelize_hf_transformers_tpu
 
 # Like the backend's "full_moe", but takes its architecture from the
 # checkpoint instead of pinning one. "full_moe" sets dim/n_layers/n_heads/

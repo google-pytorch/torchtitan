@@ -47,7 +47,6 @@ from torchtitan.experiments.tpu.tpu_job_config import (
     LossKernelConfig,
     SplashAttentionKernelConfig,
     TPUConfig,
-    TPUTrainerConfig,
 )
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.deepseek_v3.model import DeepSeekV3Model

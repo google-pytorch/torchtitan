@@ -19,9 +19,6 @@ from absl.testing import parameterized
 import torch
 from torchtitan.config import ParallelismConfig, TrainingConfig
 from torchtitan.config.manager import ConfigManager
-from torchtitan.experiments.graph_trainer.qwen3.model import (
-    GraphTrainerQwen3Model,
-)
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components import expert_parallel
 from torchtitan.experiments.tpu.components.token_dispatcher import (

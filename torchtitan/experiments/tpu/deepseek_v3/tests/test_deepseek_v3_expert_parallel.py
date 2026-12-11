@@ -15,9 +15,6 @@ from absl.testing import parameterized
 from torch import nn
 from torchtitan.config import ParallelismConfig, TrainingConfig
 from torchtitan.config.manager import ConfigManager
-from torchtitan.experiments.graph_trainer.deepseek_v3.model import (
-    GraphTrainerDeepSeekV3Model,
-)
 from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
     TpuRoutedExperts,

@@ -21,7 +21,6 @@ from torchtitan.experiments.tpu.tpu_job_config import (
     TpuTrainerCompileConfig,
 )
 import torchtitan.experiments.tpu.conformer as tpu_conformer
-from torchtitan.experiments.tpu.conformer.infra.parallelize import parallelize_conformer
 from torchtitan.distributed.activation_checkpoint import FullAC
 
 

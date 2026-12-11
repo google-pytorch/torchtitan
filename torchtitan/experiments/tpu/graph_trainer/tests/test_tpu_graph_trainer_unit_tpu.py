@@ -1,6 +1,5 @@
 """Unit tests for TpuGraphTrainer (tracing, loss override, and config wiring)."""
 
-import contextlib
 import copy
 from types import SimpleNamespace
 import typing

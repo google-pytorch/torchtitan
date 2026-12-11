@@ -530,7 +530,7 @@ class DistMuon(Optimizer):
             ):
                 changed_parameter_storage_fqn = compute_layout.fqn
 
-            grad = compute_layout.param.grad
+            grad = self._gradient_in_parameter_layout(compute_layout)
             if grad is None:
                 missing_gradients.append(compute_layout.fqn)
             elif not isinstance(grad, DTensor) or not self._has_storage_layout(
@@ -568,6 +568,39 @@ class DistMuon(Optimizer):
             for compute_layout, grad in gradients:
                 self._momentum(compute_layout, grad)
             self._first_step_validated = True
+
+    @staticmethod
+    def _gradient_in_parameter_layout(
+        compute_layout: _ParameterComputeLayout,
+    ) -> Tensor | None:
+        """The parameter's gradient, copied into its contiguous local layout
+        when the local gradient is a non-contiguous view of it.
+
+        A SimpleFSDP parameter sharded on dim 1 (e.g. K3 routed experts whose
+        local expert count does not divide expert FSDP) gets its
+        reduce-scattered gradient from the compiled TPU step as a permuted,
+        non-contiguous view of a dim-0-scattered buffer; DistMuon requires the
+        parameter's exact storage layout. DTensor.contiguous() would be a
+        no-op here: the gradient's global stride already equals the
+        parameter's, only its local shard is permuted.
+        """
+        param = compute_layout.param
+        grad = param.grad
+        if (
+            isinstance(grad, DTensor)
+            and not grad.to_local().is_contiguous()
+            and param.to_local().is_contiguous()
+        ):
+            grad = DTensor.from_local(
+                grad.to_local().contiguous(),
+                grad.device_mesh,
+                grad.placements,
+                run_check=False,
+                shape=param.shape,
+                stride=param.stride(),
+            )
+            param.grad = grad
+        return grad
 
     @staticmethod
     def _has_storage_layout(
@@ -813,10 +846,15 @@ def _validate_matrix_batch_storage_placements(
                 "requires Shard, _StridedShard, or Replicate placements"
             )
         sharded_placement = cast(Shard | _StridedShard, placement)
-        if sharded_placement.dim % param.ndim != 0:
+        # Dim-1 (column) shards of a 2-D parameter are gathered into whole
+        # row blocks by the transport (e.g. MLA wkv_a [576, D] at FSDP 128,
+        # where 576 does not divide the degree).
+        if sharded_placement.dim % param.ndim != 0 and not (
+            param.ndim == 2 and type(sharded_placement) is Shard
+        ):
             raise ValueError(
                 f"Muon parameter {fqn!r} with matrix-batch storage "
-                "requires shards along tensor dimension 0"
+                "requires shards along tensor dimension 0 or 1"
             )
 
 
@@ -925,11 +963,16 @@ def _resolve_storage_to_compute_redistribution_requirement(
                 f"non-replicated axes: {nonreplicated_other_mesh_axes}"
             )
 
-        if len(active_block_shard_mesh_axes) != 1 or (
-            type(param.placements[active_block_shard_mesh_axes[0]]) is _StridedShard
+        if (
+            len(active_block_shard_mesh_axes) != 1
+            or type(param.placements[active_block_shard_mesh_axes[0]]) is _StridedShard
+            or _is_shard_on_dim(
+                param.placements[active_block_shard_mesh_axes[0]], 1, param.ndim
+            )
         ):
-            # Several axes, or strided rows that never match sequential compute
-            # blocks, always redistribute over every active axis.
+            # Several axes, strided rows that never match sequential compute
+            # blocks, or column shards always redistribute over every active
+            # axis.
             redistribution_storage_mesh_axes = active_block_shard_mesh_axes
         else:
             redistribution_storage_mesh_axis = active_block_shard_mesh_axes[0]

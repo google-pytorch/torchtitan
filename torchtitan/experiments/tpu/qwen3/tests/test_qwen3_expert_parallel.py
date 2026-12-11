@@ -33,9 +33,8 @@ from torchtitan.experiments.tpu.graph_trainer.config import (
 )
 from torchtitan.experiments.tpu.graph_trainer.qwen3 import (
     MaxTextTpuGraphTrainerQwen3Model,
-    TpuGraphTrainerQwen3Config,
+    TpuGraphTrainerQwen3Model,
     model_registry as tpu_graph_qwen3_registry,
-    parallelize_qwen3 as tpu_graph_parallelize_qwen3,
 )
 import torchtitan.experiments.tpu.qwen3 as tpu_qwen3
 from torchtitan.experiments.tpu.qwen3 import config_registry
@@ -131,7 +130,7 @@ def _upstream_update(model_config, job_config):
 
 _EP_CONFIG_CLASSES = [
     dict(testcase_name="tpu", config_cls=TpuQwen3Config),
-    dict(testcase_name="graph_trainer", config_cls=TpuGraphTrainerQwen3Config),
+    dict(testcase_name="graph_trainer", config_cls=TpuGraphTrainerQwen3Model.Config),
 ]
 
 
@@ -179,25 +178,25 @@ class Qwen3ExpertParallelWiringTest(parameterized.TestCase):
 
   def test_registries_return_the_ep_configs(self):
     self.assertIsInstance(
-        tpu_qwen3.model_registry("30B-A3B").model, TpuQwen3Config
+        tpu_qwen3.model_registry("30B-A3B"), TpuQwen3Config
     )
     self.assertIsInstance(
-        tpu_graph_qwen3_registry("30B-A3B").model, TpuGraphTrainerQwen3Config
+        tpu_graph_qwen3_registry("30B-A3B"), TpuGraphTrainerQwen3Model.Config
     )
     self.assertIsInstance(
-        config_registry.qwen3_moe_testmodel().model_spec.model, TpuQwen3Config
+        config_registry.qwen3_moe_testmodel(), TpuQwen3Config
     )
     # The FLOPs wrappers keep the EP wiring.
     self.assertTrue(issubclass(MaxTextQwen3Config, TpuQwen3Config))
     self.assertTrue(
         issubclass(
-            MaxTextTpuGraphTrainerQwen3Model.Config, TpuGraphTrainerQwen3Config
+            MaxTextTpuGraphTrainerQwen3Model.Config, TpuGraphTrainerQwen3Model.Config
         )
     )
     # They still build the upstream modules.
     self.assertIs(TpuQwen3Config._owner, Qwen3Model)
     self.assertIs(MaxTextQwen3Config._owner, Qwen3Model)
-    self.assertIs(TpuGraphTrainerQwen3Config._owner, GraphTrainerQwen3Model)
+    self.assertIs(TpuGraphTrainerQwen3Model.Config._owner, TpuGraphTrainerQwen3Model)
 
   @parameterized.named_parameters(_EP_CONFIG_CLASSES)
   def test_ep1_leaves_the_config_as_upstream_does(self, config_cls):
@@ -245,7 +244,7 @@ class Qwen3ExpertParallelWiringTest(parameterized.TestCase):
         # The recipe's compiled gradient norm supports only EP = 1.
         "--compile.no-compile_grad_norm",
     ])
-    model_config = config.model_spec.model
+    model_config = config.model
 
     model_config.update_from_config(config=config, **_BATCH_KWARGS)
 
@@ -258,7 +257,7 @@ class Qwen3ExpertParallelWiringTest(parameterized.TestCase):
 
   def test_maxtext_recipe_keeps_ep_wiring_and_maxtext_flops(self):
     config = config_registry.qwen3_moe_30b_fsdp_only_maxtext_benchmark()
-    model_config = config.model_spec.model
+    model_config = config.model
     self.assertIsInstance(model_config, MaxTextTpuGraphTrainerQwen3Model.Config)
     config.parallelism.expert_parallel_degree = 4
 
@@ -278,7 +277,7 @@ class Qwen3ExpertParallelWiringTest(parameterized.TestCase):
 def _resolved(recipe):
   """A recipe and its model config after `update_from_config`."""
   config = recipe()
-  model_config = config.model_spec.model
+  model_config = config.model
   model_config.update_from_config(config=config, **_BATCH_KWARGS)
   return config, model_config
 
@@ -297,7 +296,7 @@ class Qwen3ExistingRecipesTest(parameterized.TestCase):
     config = recipe()
     self.assertEqual(config.parallelism.expert_parallel_degree, 128)
     self.assertEqual(config.tpu_config.ep_transport, "all_to_all")
-    model_config = config.model_spec.model
+    model_config = config.model
     before = copy.deepcopy(model_config)
     reference = _upstream_update(model_config, config)
 
@@ -342,7 +341,7 @@ class Qwen3ExistingRecipesTest(parameterized.TestCase):
   def test_ep1_recipe_resolves_as_upstream(self, recipe):
     config = recipe()
     self.assertEqual(config.parallelism.expert_parallel_degree, 1)
-    model_config = config.model_spec.model
+    model_config = config.model
     reference = _upstream_update(model_config, config)
 
     model_config.update_from_config(config=config, **_BATCH_KWARGS)
@@ -379,8 +378,7 @@ class Qwen3EpRecipesTest(parameterized.TestCase):
     )
     self.assertEqual(config.parallelism.expert_parallel_degree, 1)
     self.assertIsNone(config.tpu_config.ep_transport)
-    self.assertIsInstance(model_config, TpuGraphTrainerQwen3Config)
-    self.assertIs(config.model_spec.parallelize_fn, tpu_graph_parallelize_qwen3)
+    self.assertIsInstance(model_config, TpuGraphTrainerQwen3Model.Config)
     self.assertLen(model_config.layers, 3)
     split = config.compile.graph_split
     self.assertTrue(split.enabled)
@@ -409,7 +407,7 @@ class Qwen3EpRecipesTest(parameterized.TestCase):
     self.assertIsNone(config.tpu_config.ep_token_chunks)
     config.__post_init__()
     apply_tpu_graph_trainer_model_transforms(config)
-    model_config = config.model_spec.model
+    model_config = config.model
     model_config.update_from_config(config=config, **_BATCH_KWARGS)
     for dispatcher in _dispatchers(model_config):
       self.assertEqual(dispatcher.ep_transport, "auto")
@@ -425,8 +423,7 @@ class Qwen3EpRecipesTest(parameterized.TestCase):
       self, recipe, ep_degree, num_token_chunks, num_layers, dp_shard
   ):
     config, model_config = _resolved(recipe)
-    self.assertIsInstance(model_config, TpuGraphTrainerQwen3Config)
-    self.assertIs(config.model_spec.parallelize_fn, tpu_graph_parallelize_qwen3)
+    self.assertIsInstance(model_config, TpuGraphTrainerQwen3Model.Config)
     self.assertLen(model_config.layers, num_layers)
 
     parallelism = config.parallelism

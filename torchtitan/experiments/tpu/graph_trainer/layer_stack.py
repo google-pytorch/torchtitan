@@ -1986,6 +1986,25 @@ def _stacked_model_class(
             segment_lengths=segment_lengths,
         )
 
+    def parallelize(self, **kwargs):
+        if use_scan:
+            from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (  # pylint: disable=g-import-not-at-top
+                configure_simple_fsdp_shard_dims,
+            )
+
+            shard_expert_stacks(
+                self,
+                parallel_dims=kwargs.get("parallel_dims"),
+                training=kwargs.get("training"),
+            )
+            configure_simple_fsdp_shard_dims(self, kwargs.get("parallel_dims"))
+        model = base.parallelize(self, **kwargs)
+        if use_scan:
+            for holder in model.modules():
+                if hasattr(holder, "build_split_meshes"):
+                    holder.build_split_meshes()
+        return model
+
     def get_nparams_and_flops(
         self, model: nn.Module, seq_len: int
     ) -> tuple[int, int]:
@@ -2012,6 +2031,7 @@ def _stacked_model_class(
         name,
         config_body={"get_nparams_and_flops": get_nparams_and_flops},
         __init__=__init__,
+        parallelize=parallelize,
     )
 
 

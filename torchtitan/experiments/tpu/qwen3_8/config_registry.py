@@ -65,9 +65,9 @@ def _use_ragged_ep_transport(
   instead grew to fit every route reached 8x its initial size at 8 layers on
   the TPU7x proxies from random initialization and doubled the step time.
   """
-  assert cfg.model_spec is not None
+  assert cfg.model is not None
   dispatchers = list(
-      cfg.model_spec.model.traverse(TpuAllToAllTokenDispatcher.Config)
+      cfg.model.traverse(TpuAllToAllTokenDispatcher.Config)
   )
   if not dispatchers:
     raise ValueError("Expected TpuAllToAllTokenDispatcher (_TPU_MOE_CONVERTERS)")
@@ -78,7 +78,7 @@ def _use_ragged_ep_transport(
 def qwen38_debugmodel() -> TPUTrainerConfig:
   """Debug config for hybrid Qwen3.8 (dense) on TPU (= `qwen35_debugmodel`)."""
   cfg = qwen35_recipes.qwen35_debugmodel()
-  cfg.model_spec = model_registry("debugmodel", seq_len=256)
+  cfg.model = model_registry("debugmodel", seq_len=256)
   return cfg
 
 
@@ -89,7 +89,7 @@ def qwen38_moe_debugmodel() -> TPUTrainerConfig:
   balancer (`load_balance_coeff`), as upstream's `qwen38_debugmodel_moe`.
   """
   cfg = qwen38_debugmodel()
-  cfg.model_spec = model_registry(
+  cfg.model = model_registry(
       "debugmodel_moe", seq_len=256, converters=_TPU_MOE_CONVERTERS
   )
   return cfg
@@ -131,7 +131,7 @@ def _qwen38_2_4t_base(
   """
   cfg = qwen38_moe_debugmodel()
   cfg.hf_assets_path = "./tests/assets/tokenizer"
-  cfg.model_spec = model_registry(
+  cfg.model = model_registry(
       "2.4T-A95B",
       seq_len=max_seq_len or seq_len,
       converters=_TPU_MOE_CONVERTERS,
@@ -182,8 +182,8 @@ def _use_tpu7x_expert_tiles(cfg: TPUTrainerConfig) -> None:
   (unpaired) variant so the explicit 512x2048x1024 tiles stay within TPU7x's
   scoped VMEM limit.
   """
-  assert cfg.model_spec is not None
-  expert_configs = list(cfg.model_spec.model.traverse(TpuGroupedExperts.Config))
+  assert cfg.model is not None
+  expert_configs = list(cfg.model.traverse(TpuGroupedExperts.Config))
   if not expert_configs:
     raise ValueError("Expected TpuGroupedExperts (_TPU_MOE_CONVERTERS)")
   for _, experts, _, _ in expert_configs:
@@ -292,16 +292,10 @@ def qwen38_2_4t_a95b_scan_tpu7x():
       cfg.libtpu_init_flags, _TPU7X_FLAGS
   )
   _use_tpu7x_expert_tiles(cfg)
-  for _, moe, _, _ in cfg.model_spec.model.traverse(MoE.Config):
+  for _, moe, _, _ in cfg.model.traverse(MoE.Config):
     moe.load_balance_coeff = None
-  spec = cfg.model_spec
   graph_config = TpuGraphTrainer.Config.from_tpu_trainer_config(
-      cfg,
-      lambda flavor: dataclasses.replace(
-          spec,
-          parallelize_fn=gt_qwen3_5.parallelize_qwen3_5,
-          pipelining_fn=None,
-      ),
+      cfg, gt_qwen3_5.TpuGraphTrainerQwen35Model.Config
   )
   graph_config.compile = TpuGraphTrainerCompileConfig(
       enable=True,
@@ -426,14 +420,14 @@ def _qwen38_bf16_champ(
   for name in ("kv", "kv_compute", "q_dkv", "kv_dkv", "kv_dkv_compute"):
     setattr(splash, f"sa_block_{name}", 1024)
 
-  for _, experts, _, _ in base.model_spec.model.traverse(
+  for _, experts, _, _ in base.model.traverse(
       TpuGroupedExperts.Config
   ):
     experts.use_kernel_native_weight_layout = True
     experts.use_gmm_v2 = True
     experts.use_fused_w13 = True
 
-  for _, moe, _, _ in base.model_spec.model.traverse(MoE.Config):
+  for _, moe, _, _ in base.model.traverse(MoE.Config):
     moe.load_balance_coeff = None
     # The default, stated because the MoE pipelining (`TT_SCAN_MOE_PIPELINE`)
     # depends on it: with the padding skip on, `LayerStack` turns the pipeline
@@ -441,7 +435,7 @@ def _qwen38_bf16_champ(
     # expert counts.
     moe.skip_padding_tokens = False
 
-  for _, dispatcher, _, _ in base.model_spec.model.traverse(
+  for _, dispatcher, _, _ in base.model.traverse(
       TpuAllToAllTokenDispatcher.Config
   ):
     dispatcher.ep_transport = "ring_of_experts"
@@ -449,20 +443,14 @@ def _qwen38_bf16_champ(
     dispatcher.ep_overflow_mode = "drop"
     dispatcher.fuse_route_score_backward = False
 
-  for _, routed, _, _ in base.model_spec.model.traverse(
+  for _, routed, _, _ in base.model.traverse(
       TpuRoutedExperts.Config
   ):
     routed.scale_before_down_proj = True
     routed.pack_routing_all_gather = True
 
-  spec = base.model_spec
   cfg = TpuGraphTrainer.Config.from_tpu_trainer_config(
-      base,
-      lambda flavor: dataclasses.replace(
-          spec,
-          parallelize_fn=gt_qwen3_5.parallelize_qwen3_5,
-          pipelining_fn=None,
-      ),
+      base, gt_qwen3_5.TpuGraphTrainerQwen35Model.Config
   )
   cfg.parallelism.expert_parallel_degree = ep
   cfg.parallelism.fsdp_reshard_after_forward = "always"
@@ -543,7 +531,7 @@ def _qwen38_bf16_champ(
 
   if balanced:
     cfg.debug.moe_force_load_balance = True
-    for _, router, _, _ in cfg.model_spec.model.traverse(
+    for _, router, _, _ in cfg.model.traverse(
         TokenChoiceTopKRouter.Config
     ):
       router._debug_force_load_balance = True  # pylint: disable=protected-access

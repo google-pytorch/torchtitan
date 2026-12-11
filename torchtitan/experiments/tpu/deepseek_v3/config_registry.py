@@ -14,6 +14,7 @@ from torchtitan.config.configs import (
     ParallelismConfig,
     TrainingConfig,
 )
+from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
 from torchtitan.distributed.activation_checkpoint import SelectiveAC
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components.datasets import (
@@ -37,7 +38,7 @@ from torchtitan.experiments.tpu.graph_trainer.config import (
     TpuGraphTrainerCompileConfig,
 )
 from torchtitan.experiments.tpu.graph_trainer.deepseek_v3 import (
-    model_registry as graph_trainer_model_registry,
+    TpuGraphTrainerDeepSeekV3Model,
 )
 from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     TpuGraphTrainer,
@@ -123,8 +124,8 @@ def _disable_expert_bias_balancer(config: TPUTrainerConfig) -> None:
   computed locally with no collective) stays on. This is a numerics change
   against upstream: recipes that call this are labelled as such.
   """
-  assert config.model_spec is not None
-  for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config):
+  assert config.model is not None
+  for _, moe, _, _ in config.model.traverse(MoE.Config):
     moe.load_balance_coeff = None
 
 
@@ -134,7 +135,7 @@ def deepseek_v3_debugmodel() -> TPUTrainerConfig:
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       metrics=MetricsProcessor.Config(log_freq=1),
-      model_spec=model_registry("debugmodel", attn_backend="sdpa"),
+      model=model_registry("debugmodel", attn_backend="sdpa"),
       dataloader=c4_test_dataloader(),
       optimizer=default_adamw(lr=8e-4, implementation="foreach"),
       lr_scheduler=LRSchedulersContainer.Config(
@@ -159,7 +160,7 @@ def deepseek_v3_debugmodel() -> TPUTrainerConfig:
 def graph_trainer_deepseek_v3_debugmodel() -> TpuGraphTrainer.Config:
   """DeepSeek-v3 debug model using TPU GraphTrainer."""
   config = TpuGraphTrainer.Config.from_tpu_trainer_config(
-      deepseek_v3_debugmodel(), graph_trainer_model_registry
+      deepseek_v3_debugmodel(), TpuGraphTrainerDeepSeekV3Model.Config
   )
   config.compile = TpuGraphTrainerCompileConfig(
       enable=True,
@@ -176,13 +177,11 @@ def _with_tpu_kernels(config: TPUTrainerConfig) -> None:
   across documents as they do under the plain ``sdpa`` backend. Every query
   head has its own K/V head here, so there is nothing to stack.
   """
-  assert config.model_spec is not None
-  config.model_spec = model_registry(
-      config.model_spec.flavor,
-      seq_len=config.training.max_context_length,
-      attn_backend="sdpa",
-      converters=_tpu_moe_converters(),
-  )
+  assert config.model is not None
+  model = config.model
+  for converter in _tpu_moe_converters():
+    model = converter.build().convert(model)
+  config.model = model
   _disable_expert_bias_balancer(config)
   config.parallelism = ParallelismConfig(
       use_simple_fsdp=True,
@@ -226,7 +225,7 @@ def graph_trainer_deepseek_v3_debugmodel_tokamax() -> TpuGraphTrainer.Config:
   0.0.47); split, each layer compiles.
   """
   config = TpuGraphTrainer.Config.from_tpu_trainer_config(
-      deepseek_v3_debugmodel_tokamax(), graph_trainer_model_registry
+      deepseek_v3_debugmodel_tokamax(), TpuGraphTrainerDeepSeekV3Model.Config
   )
   config.parallelism.fsdp_reshard_after_forward = "always"
   config.compile = TpuGraphTrainerCompileConfig(
@@ -300,7 +299,7 @@ def _deepseek_v3_671b_fsdp(
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       metrics=MetricsProcessor.Config(log_freq=1),
-      model_spec=model_registry("671B", seq_len=4096),
+      model=model_registry("671B", seq_len=4096),
       dataloader=c4_test_dataloader(),
       optimizer=default_adamw(lr=2.2e-4, implementation="fused"),
       # Upstream 671B schedule (models/deepseek_v3/config_registry.py:271).
@@ -336,7 +335,7 @@ def _deepseek_v3_671b_fsdp(
       expert_parallel_degree=1,
       fsdp_reshard_after_forward="always",
   )
-  model_config = cast(DeepSeekV3Model.Config, base.model_spec.model)
+  model_config = cast(DeepSeekV3Model.Config, base.model)
   # 671B's layers 0-2 are dense, 3-60 MoE: keep the last dense layers and the
   # first MoE layers.
   first_layer = _NUM_DENSE_LAYERS_671B - num_dense_layers
@@ -363,7 +362,7 @@ def _deepseek_v3_671b_fsdp(
     experts.pallas_grouped_mm_w2_transposed_tgmm_tiling = (256, 0, 1024)
 
   config = TpuGraphTrainer.Config.from_tpu_trainer_config(
-      base, graph_trainer_model_registry
+      base, TpuGraphTrainerDeepSeekV3Model.Config
   )
   config.compile = TpuGraphTrainerCompileConfig(
       enable=True,
@@ -495,7 +494,7 @@ def _scan_dense_then_moe_layers(config: TpuGraphTrainer.Config) -> None:
   scan (MaxText's ``remat_policy=custom``, ``decoder_layer_input=offload``),
   no graph split, and no writes from the scan body to module state.
   """
-  model_config = cast(DeepSeekV3Model.Config, config.model_spec.model)
+  model_config = cast(DeepSeekV3Model.Config, config.model)
   num_dense_layers = sum(layer.moe is None for layer in model_config.layers)
   config.compile.use_scan_layers = True
   config.compile.scan_segment_lengths = (
@@ -555,10 +554,10 @@ def _use_mla_splash_kernel(config: TPUTrainerConfig) -> None:
   in VMEM, so the q/k concat, k_pe broadcast and [B, H, S, D] transposes the
   Tokamax path needs are gone. Same parameters and state dict.
   """
-  assert config.model_spec is not None
-  config.model_spec.model = TpuMLAAttentionConverter(
+  assert config.model is not None
+  config.model = TpuMLAAttentionConverter(
       TpuMLAAttentionConverter.Config()
-  ).convert(config.model_spec.model)
+  ).convert(config.model)
 
 
 def deepseek_v3_671b_proxy_scan_mla() -> TpuGraphTrainer.Config:

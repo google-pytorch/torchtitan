@@ -128,7 +128,7 @@ try:
         # and on-device materialization dynamically on TPU if TP > 1.
         original_init = vllm_wrapper.TorchTitanVLLMModelWrapper.__init__
 
-        def patched_init(self, *, model_spec, vllm_config, **kwargs):
+        def patched_init(self, *, model_config, vllm_config, **kwargs):
             """Modified constructor supporting meta device instantiation on TPUs.
             
             This prevents initial OOM (Out Of Memory) issues by initializing the
@@ -146,7 +146,7 @@ try:
             tp_enabled = vllm_config.parallel_config.tensor_parallel_size > 1
             if tp_enabled:
                 import torch
-                model_class = model_spec.model.__class__
+                model_class = model_config.__class__
                 original_build = model_class.build
                 
                 # 1. Intercept the build method to instantiate model parameters on "meta" device.
@@ -157,30 +157,31 @@ try:
                 model_class.build = patched_build
 
                 # 2. Intercept the parallelization step to shard first, then materialize.
-                original_parallelize = model_spec.parallelize_fn
-                def patched_parallelize(*p_args, **p_kwargs):
+                model_owner = model_config._owner
+                original_parallelize = model_owner.parallelize
+                def patched_parallelize(self_model, *p_args, **p_kwargs):
                     # Shard the meta-device model representation.
-                    sharded_model = original_parallelize(*p_args, **p_kwargs)
+                    sharded_model = original_parallelize(self_model, *p_args, **p_kwargs)
                     device = vllm_config.device_config.device
                     # Materialize empty (uninitialized) tensor storage on the actual TPU device.
                     sharded_model = sharded_model.to_empty(device=device)
                     # Build and instantiate Rotary Position Embeddings (RoPE) for TPU.
-                    extended_rope = model_spec.model.rope.build()
+                    extended_rope = model_config.rope.build()
                     sharded_model.freqs_cis = extended_rope.cache.to(
                         device=device,
                         dtype=sharded_model.tok_embeddings.weight.dtype
                     )
                     return sharded_model
 
-                model_spec.parallelize_fn = patched_parallelize
+                model_owner.parallelize = patched_parallelize
 
                 try:
-                    return original_init(self, model_spec=model_spec, vllm_config=vllm_config, **kwargs)
+                    return original_init(self, model_config=model_config, vllm_config=vllm_config, **kwargs)
                 finally:
                     model_class.build = original_build
-                    model_spec.parallelize_fn = original_parallelize
+                    model_owner.parallelize = original_parallelize
             else:
-                return original_init(self, model_spec=model_spec, vllm_config=vllm_config, **kwargs)
+                return original_init(self, model_config=model_config, vllm_config=vllm_config, **kwargs)
 
         vllm_wrapper.TorchTitanVLLMModelWrapper.__init__ = patched_init
 

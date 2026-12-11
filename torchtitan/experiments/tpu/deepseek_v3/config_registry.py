@@ -580,18 +580,20 @@ _DSV3_671B_FP8_W2_TILINGS_TPU7X = (
 
 
 # Explicit TPU7x gmm_v2 / tgmm_v2 tilings for DeepSeek-V3 671B (D=7168, F=2048,
-# 2F=4096). Tokamax's auto-tiler picks (256, 7168, 2048) with triple-buffered
-# LHS/RHS for fused-lhs W13 forward, overflowing TPU7x's 57.6 MiB scoped VMEM
-# by 301 KiB; explicit exact-divisor tiles use double buffering
-# (`lhs_buffer_count=2, rhs_buffer_count=2`) to stay within scoped VMEM.
+# 2F=4096). All K/N tiles are exact 128-aligned divisors of D=7168 / F=2048.
+# The four gmm_v2 calls use tm=768 (`bucket_base=256`, 3x fewer expert weight
+# loads than tm=256 and fewer dispatch buckets than bucket_base=128), while the
+# two tgmm_v2 calls stay at tm=512 (`bucket_base=128`) to preserve 6.3-7.1 MiB
+# scoped-VMEM headroom with in-place `partial_sum` double-buffering
+# (50.5 / 51.25 MiB < 57.6 MiB) without bucket-rounding waste across 256 experts.
 _DSV3_671B_FP8_V2_W13_TILINGS_TPU7X = (
-    (256, 7168, 2048),
-    (256, 4096, 3584),
+    (768, 3584, 2048),
+    (768, 2048, 3584),
     (512, 1792, 2048),
 )
 _DSV3_671B_FP8_V2_W2_TILINGS_TPU7X = (
-    (256, 2048, 3584),
-    (256, 7168, 2048),
+    (768, 2048, 3584),
+    (768, 3584, 2048),
     (512, 1024, 3584),
 )
 
@@ -608,9 +610,21 @@ def _with_fp8_experts(
     ],
     use_gmm_v2: bool = False,
     scale_before_down_proj: bool = True,
+    use_fused_w13: bool = True,
+    overlap_expert_ag_under_attn: bool = True,
+    fuse_dw_accum: bool | None = None,
+    fused_w13_fwd: bool | None = None,
 ) -> TpuGraphTrainer.Config:
   """Enables FP8 routed-expert GEMMs and pre-quantized FP8 scan gathers."""
   assert config.model_spec is not None
+  if fuse_dw_accum is None:
+    fuse_dw_accum = use_gmm_v2 and use_fused_w13
+  if fused_w13_fwd is None:
+    is_full_remat = config.compile.memory_policy in (
+        "full_and_offload",
+        "full_and_scan_offload",
+    )
+    fused_w13_fwd = use_gmm_v2 and use_fused_w13 and is_full_remat
   for _, experts, _, _ in config.model_spec.model.traverse(
       TpuGroupedExperts.Config
   ):
@@ -620,6 +634,12 @@ def _with_fp8_experts(
     experts.fp8_w13_fused_lhs_quant = fused_lhs_quant
     experts.fp8_gather_quantized_weights = True
     experts.fp8_use_gmm_v2 = use_gmm_v2
+    experts.use_fused_w13 = use_fused_w13
+    experts.fp8_fuse_dw_accum = fuse_dw_accum
+    experts.fp8_fused_w13_fwd = fused_w13_fwd
+    experts.fp8_dx_first_bwd_barrier = (
+        use_gmm_v2 and use_fused_w13 and config.parallelism.expert_parallel_degree > 1
+    )
   for _, routed, _, _ in config.model_spec.model.traverse(
       TpuRoutedExperts.Config
   ):
@@ -628,6 +648,9 @@ def _with_fp8_experts(
       TpuAllToAllTokenDispatcher.Config
   ):
     dispatcher.fuse_route_score_backward = not scale_before_down_proj
+  if overlap_expert_ag_under_attn and config.compile.use_scan_layers:
+    config.compile.scan_expert_all_gathers_under_attn = True
+    config.compile.scan_expert_all_gathers_under_attn_bwd = True
   return config
 
 
@@ -662,6 +685,7 @@ def _with_ep_scan(
     num_token_chunks: int = 2,
     ep_roe_3d_tokens: bool = True,
     scale_before_down_proj: bool = True,
+    pack_routing_all_gather: bool = True,
 ) -> TpuGraphTrainer.Config:
   """Configures a scanned DeepSeek-V3 recipe for TPU expert parallelism."""
   enable_expert_parallel(config, ep_degree=ep_degree)
@@ -670,13 +694,27 @@ def _with_ep_scan(
   config.tpu_config.ep_token_chunks = num_token_chunks
   config.tpu_config.ep_roe_3d_tokens = ep_roe_3d_tokens
   config.tpu_config.ep_scale_before_down_proj = scale_before_down_proj
+  config.tpu_config.ep_pack_routing_all_gather = pack_routing_all_gather
+  assert config.model_spec is not None
+  for _, routed, _, _ in config.model_spec.model.traverse(
+      TpuRoutedExperts.Config
+  ):
+    routed.pack_routing_all_gather = pack_routing_all_gather
+  for _, experts, _, _ in config.model_spec.model.traverse(
+      TpuGroupedExperts.Config
+  ):
+    if (
+        ep_degree > 1
+        and experts.use_fp8_grouped_mm
+        and experts.fp8_use_gmm_v2
+        and experts.use_fused_w13
+    ):
+      experts.fp8_dx_first_bwd_barrier = True
   config.libtpu_init_flags = tpu_flags.merge_flags(
       config.libtpu_init_flags,
       _DSV3_671B_EP_SPARSECORE_FLAGS,
   )
   return config
-
-
 
 
 def deepseek_v3_671b_proxy_scan_fp8_experts() -> TpuGraphTrainer.Config:

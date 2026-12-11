@@ -1069,9 +1069,20 @@ class LayerStack:
                         continue
                     target_prefix = next(iter(prefixes))
                 prefix = f"{path}.{key}" if path else key
-                plan.append(
-                    (prefix, names, specs[0], mod.scan_prequantize, target_prefix)
-                )
+                local_amax_fn = getattr(mod, "scan_prequantize_local_amax", None)
+                from_amax_fn = getattr(mod, "scan_prequantize_from_amax", None)
+                if not (callable(local_amax_fn) and callable(from_amax_fn)):
+                    local_amax_fn = None
+                    from_amax_fn = None
+                plan.append((
+                    prefix,
+                    names,
+                    specs[0],
+                    mod.scan_prequantize,
+                    target_prefix,
+                    local_amax_fn,
+                    from_amax_fn,
+                ))
         if plan:
             logger.info(
                 "Scan body quantizes and gathers FP8: %s",
@@ -1088,6 +1099,11 @@ class LayerStack:
         reshaped back to its unflattened leading dims when flattened, and passed
         in as ``<prefix>_q`` / ``<prefix>_scale``. The BF16 gathers stay for
         their gradient routing.
+
+        When two or more prequant groups share the same FSDP shard spec and
+        expose ``scan_prequantize_local_amax`` / ``scan_prequantize_from_amax``,
+        their local column absmax vectors are concatenated into a single
+        ``reduce_max_like`` all-reduce per scan layer.
         """
 
         def scan_body(carry, slices):
@@ -1097,17 +1113,62 @@ class LayerStack:
                 )
                 for name in self.names
             }
-            for prefix, names, spec, quantize, target_prefix in prequant:
-                shard = torch.cat(
-                    [slices[_mangle(n)].detach() for n in names], dim=-1
+
+            # Group entries that can coalesce their column-amax all-reduce
+            # across the same sharded FSDP process group.
+            coalesce_buckets: dict[tuple[str, int, bool], list[int]] = {}
+            shards: list[torch.Tensor] = []
+            for idx, item in enumerate(prequant):
+                prefix, names, spec, _, _ = item[:5]
+                local_amax_fn = item[5] if len(item) > 5 else None
+                from_amax_fn = item[6] if len(item) > 6 else None
+                del prefix
+                shard = (
+                    slices[_mangle(names[0])].detach()
+                    if len(names) == 1
+                    else torch.cat(
+                        [slices[_mangle(n)].detach() for n in names], dim=-1
+                    )
                 )
+                shards.append(shard)
+                if (
+                    spec is not None
+                    and spec.sharded
+                    and local_amax_fn is not None
+                    and from_amax_fn is not None
+                ):
+                    key = (spec.group_name, id(spec.group), spec.sharded)
+                    coalesce_buckets.setdefault(key, []).append(idx)
+
+            reduced_amaxes: dict[int, torch.Tensor] = {}
+            for indices in coalesce_buckets.values():
+                if len(indices) < 2:
+                    continue
+                local_amaxes = [
+                    prequant[i][5](shards[i]) for i in indices
+                ]
+                widths = [a.shape[-1] for a in local_amaxes]
+                combined = torch.cat(local_amaxes, dim=-1)
+                reduced = reduce_max_like(combined, spec=prequant[indices[0]][2])
+                for i, amax_i in zip(indices, reduced.split(widths, dim=-1)):
+                    reduced_amaxes[i] = amax_i
+
+            for idx, item in enumerate(prequant):
+                prefix, _, spec, quantize, target_prefix = item[:5]
+                from_amax_fn = item[6] if len(item) > 6 else None
+                shard = shards[idx]
                 all_gather = functools.partial(gather_like, spec=spec)
-                reduce_amax = (
-                    functools.partial(reduce_max_like, spec=spec)
-                    if spec is not None
-                    else None
-                )
-                q, scale = quantize(shard, all_gather, reduce_amax)
+                if idx in reduced_amaxes:
+                    q, scale = from_amax_fn(
+                        shard, reduced_amaxes[idx], all_gather
+                    )
+                else:
+                    reduce_amax = (
+                        functools.partial(reduce_max_like, spec=spec)
+                        if spec is not None
+                        else None
+                    )
+                    q, scale = quantize(shard, all_gather, reduce_amax)
                 if target_prefix is not None:
                     q = q.view((*target_prefix, q.shape[-1]))
                 params[f"{prefix}_q"] = q

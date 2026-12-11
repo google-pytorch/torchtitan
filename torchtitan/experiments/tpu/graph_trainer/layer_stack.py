@@ -1475,45 +1475,20 @@ class LayerStack:
 
         `_plan_prequantized_gathers` for a periodic stack: each position's
         template opts in on its own, with that position's stacks (hybrid models
-        such as Qwen3.5 have an MoE in every position). The same conditions
-        apply: every weight of a group is sharded whole on its first per-layer
-        axis by one group (under EP, the expert-FSDP group of the EP-local
-        experts) and was not flattened; otherwise that module quantizes the
-        gathered weight itself.
+        such as Qwen3.5 have an MoE in every position). Groups are chosen by
+        the same `_prequantize_groups` planner.
         """
         key_of = {(position, name): key for position, name, key in self.entries}
-        plan = []
-        for position, template in enumerate(templates):
-            for path, mod in template.named_modules():
-                groups_fn = getattr(mod, "scan_prequantize_groups", None)
-                if groups_fn is None:
-                    continue
-                for key, weights in groups_fn().items():
-                    names = [f"{path}.{w}" if path else w for w in weights]
-                    keys = [key_of.get((position, n)) for n in names]
-                    specs = [self.fsdp_plan.get(k) if k else None for k in keys]
-                    ok = all(
-                        k is not None
-                        and k not in layer_shapes
-                        and s is not None
-                        and s.sharded
-                        and s.gather_dim == 0
-                        and s.group_name == specs[0].group_name
-                        for k, s in zip(keys, specs)
-                    )
-                    if not ok:
-                        logger.warning(
-                            "Not pre-quantizing position %d %s.%s in the scan: "
-                            "its weights aren't all sharded on their first axis",
-                            position,
-                            path,
-                            key,
-                        )
-                        continue
-                    prefix = f"{path}.{key}" if path else key
-                    plan.append(
-                        (position, prefix, keys, specs[0], mod.scan_prequantize)
-                    )
+        plan = [
+            (position, prefix, keys, spec, quantize)
+            for position, template in enumerate(templates)
+            for prefix, _, keys, spec, quantize in self._prequantize_groups(
+                template,
+                key_for=lambda n, p=position: key_of.get((p, n)),
+                flattened=lambda n, k: k in layer_shapes,
+                where=f"position {position} ",
+            )
+        ]
         if plan:
             logger.info(
                 "Scan body quantizes and gathers FP8: %s",
@@ -1538,43 +1513,64 @@ class LayerStack:
             params[f"{prefix}_scale"] = scale
         return extra
 
-    def _plan_prequantized_gathers(self, template: nn.Module, layer_shapes):
-        """``(buffer prefix, layer param names, spec, quantize)`` per group.
+    def _prequantize_groups(self, template, *, key_for, flattened, where=""):
+        """``(buffer prefix, layer param names, stack keys, spec, quantize)``.
 
-        A submodule of the template opts in with ``scan_prequantize_groups()``
+        The one planner for the FP8 pre-quantized gathers of both scans. A
+        submodule of ``template`` opts in with ``scan_prequantize_groups()``
         (buffer prefix -> weight names) and ``scan_prequantize(shard,
-        all_gather)``. A group is used only when every weight in it is sharded
-        whole along the gathered axis 0 (its first per-layer axis) by one
-        group and was not flattened; otherwise the module quantizes the
+        all_gather)``. A group is used only when every weight in it has a
+        stack (``key_for(name)`` is not None) that is sharded whole along the
+        gathered axis 0 (its first per-layer axis) by one group (under EP, the
+        expert-FSDP group of the EP-local experts) and was not flattened
+        (``flattened(name, key)``); otherwise the module quantizes the
         gathered weight itself.
         """
-        plan = []
+        groups = []
         for path, mod in template.named_modules():
             groups_fn = getattr(mod, "scan_prequantize_groups", None)
             if groups_fn is None:
                 continue
             for key, weights in groups_fn().items():
                 names = [f"{path}.{w}" if path else w for w in weights]
-                specs = [self.fsdp_plan.get(_mangle(n)) for n in names]
+                keys = [key_for(n) for n in names]
+                specs = [self.fsdp_plan.get(k) if k else None for k in keys]
                 ok = all(
-                    n in self.names
-                    and n not in layer_shapes
+                    k is not None
+                    and not flattened(n, k)
                     and s is not None
                     and s.sharded
                     and s.gather_dim == 0
                     and s.group_name == specs[0].group_name
-                    for n, s in zip(names, specs)
+                    for n, k, s in zip(names, keys, specs)
                 )
                 if not ok:
                     logger.warning(
-                        "Not pre-quantizing %s.%s in the scan: its weights "
+                        "Not pre-quantizing %s%s.%s in the scan: its weights "
                         "aren't all sharded on their first axis",
+                        where,
                         path,
                         key,
                     )
                     continue
                 prefix = f"{path}.{key}" if path else key
-                plan.append((prefix, names, specs[0], mod.scan_prequantize))
+                groups.append((prefix, names, keys, specs[0], mod.scan_prequantize))
+        return groups
+
+    def _plan_prequantized_gathers(self, template: nn.Module, layer_shapes):
+        """``(buffer prefix, layer param names, spec, quantize)`` per group.
+
+        The groups `_prequantize_groups` picks for the single-template scan.
+        """
+        names = set(self.names)
+        plan = [
+            (prefix, group_names, spec, quantize)
+            for prefix, group_names, _, spec, quantize in self._prequantize_groups(
+                template,
+                key_for=lambda n: _mangle(n) if n in names else None,
+                flattened=lambda n, k: n in layer_shapes,
+            )
+        ]
         if plan:
             logger.info(
                 "Scan body quantizes and gathers FP8: %s",

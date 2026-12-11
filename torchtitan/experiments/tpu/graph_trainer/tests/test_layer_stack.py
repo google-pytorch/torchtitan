@@ -2175,6 +2175,39 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
                 )
                 self.assertNotIn(0, [p[0] for p in plan], name)
 
+    def test_single_template_and_periodic_plans_agree(self):
+        # Both scans pick groups with one planner, so a layout one accepts
+        # (or skips) is accepted (or skipped) by the other.
+        names = ["moe.w1", "moe.w3"]
+        for name, spec, flattened in (
+            ("sharded", self._spec(), False),
+            ("unsharded", self._spec(sharded=False), False),
+            ("gather_dim", self._spec(gather_dim=1), False),
+            ("flattened", self._spec(), True),
+        ):
+            with self.subTest(name):
+                periodic = self._stack(
+                    {key: spec for _, _, key in self._stack({}).entries}
+                )
+                got_periodic = periodic._plan_periodic_prequantized_gathers(
+                    self._templates(),
+                    {"p0__moe__w1": (4, 2)} if flattened else {},
+                )
+                single = LayerStack(nn.ModuleDict(), holder=None)
+                single.names = names
+                single.fsdp_plan = {"moe__w1": spec, "moe__w3": spec}
+                got_single = single._plan_prequantized_gathers(
+                    self._templates()[0],
+                    {"moe.w1": (4, 2)} if flattened else {},
+                )
+                self.assertEqual(
+                    [(prefix, ns) for prefix, ns, _, _ in got_single],
+                    [("moe.fp8_w13", names)] if name == "sharded" else [],
+                )
+                self.assertEqual(
+                    0 in [p[0] for p in got_periodic], name == "sharded"
+                )
+
     def test_row_quantizes_each_position_from_its_own_shards(self):
         specs = {key: self._spec() for _, _, key in self._stack({}).entries}
         stack = self._stack(specs)

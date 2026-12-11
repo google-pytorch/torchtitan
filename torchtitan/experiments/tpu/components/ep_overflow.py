@@ -170,6 +170,42 @@ def overflow_tail_reference(
   return out
 
 
+class _StraightThroughWeight(torch.autograd.Function):
+  """Forward returns ``dq_w``; backward routes gradients straight to ``dummy_w``."""
+
+  @staticmethod
+  def forward(ctx, dummy_w, dq_w):
+    ctx.dtype = dummy_w.dtype
+    return dq_w
+
+  @staticmethod
+  def backward(ctx, grad_out):
+    return grad_out.to(ctx.dtype), None
+
+
+def _dequantize_straight_through(
+    weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    prequantized_weights: tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+    ],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """FP8-dequantized ``(w1, w3, w2)`` whose backward routes straight to ``weights``."""
+  w1, w3, w2 = weights
+  w13_q, w13_scale, w2_q, w2_scale = prequantized_weights
+  w13_dq = (
+      w13_q.float() * w13_scale.float().reshape(1, 1, -1)
+  ).to(w1.dtype)
+  w1_dq, w3_dq = w13_dq.chunk(2, dim=-1)
+  w2_dq = (
+      w2_q.float() * w2_scale.float().reshape(1, 1, -1)
+  ).to(w2.dtype)
+  return (
+      _StraightThroughWeight.apply(w1, w1_dq),
+      _StraightThroughWeight.apply(w3, w3_dq),
+      _StraightThroughWeight.apply(w2, w2_dq),
+  )
+
+
 def overflow_tail(
     partial_G: torch.Tensor,
     routing: EpOverflowRouting,
@@ -177,6 +213,9 @@ def overflow_tail(
     activation: str = "silu",
     weight_grad_sinks: (
         tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+    ) = None,
+    prequantized_weights: (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
     ) = None,
 ) -> torch.Tensor:
   """Adds the Ring-of-Experts routes past ``cap`` to the partial combine.
@@ -189,6 +228,11 @@ def overflow_tail(
   tail's weight gradients in FP32 instead of ``weights``; see
   ``roe_overflow_tc._RoEOverflowTail``. The reference ignores them (its
   gradients reach the same accumulators through ``weights``).
+
+  ``prequantized_weights``: optional ``(w13_q, w13_scale, w2_q, w2_scale)``
+  from FP8 pre-quantized scan gathers. On TPU they are dequantized inside each
+  overflow iteration and ``weights`` are used only to route backward gradients,
+  keeping the BF16 forward all-gathers dead for XLA DCE.
   """
   if partial_G.device.type == "tpu":
     # pylint: disable=g-import-not-at-top
@@ -197,9 +241,24 @@ def overflow_tail(
     )
 
     return roe_overflow_tail(
-        partial_G, routing, weights, activation, weight_grad_sinks
+        partial_G,
+        routing,
+        weights,
+        activation,
+        weight_grad_sinks,
+        prequantized_weights=prequantized_weights,
     )
+  if prequantized_weights is not None:
+    weights = _dequantize_straight_through(weights, prequantized_weights)
   return overflow_tail_reference(partial_G, routing, weights, activation)
+
+
+def overflow_tail_prequantized_weights(
+    inner_experts: torch.nn.Module,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+  """``(w13_q, w13_scale, w2_q, w2_scale)`` if ``inner_experts`` has live FP8 weights."""
+  fn = getattr(inner_experts, "overflow_tail_prequantized_weights", None)
+  return fn() if callable(fn) else None
 
 
 def overflow_tail_weights(
@@ -239,6 +298,7 @@ __all__ = [
     "EpOverflowRouting",
     "overflow_route_count",
     "overflow_tail",
+    "overflow_tail_prequantized_weights",
     "overflow_tail_reference",
     "overflow_tail_weights",
 ]

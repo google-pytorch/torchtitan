@@ -25,6 +25,11 @@ class TPUConfig:
   # through the end of training. Both boundaries must be metric log steps.
   enable_mfu_benchmark: bool = False
   mfu_benchmark_start_step: int = 5
+  # FLOP-counting convention for MFU / TFLOPs reporting. "default" keeps each
+  # model's upstream `get_nparams_and_flops()`; "maxtext" opts into MaxText's
+  # `calculate_tflops_training_per_device` formula (Qwen3, Qwen3.5, Qwen3.8,
+  # DeepSeek-V3) for apples-to-apples MFU comparisons.
+  mfu_flops_mode: Literal["default", "maxtext"] = "default"
   # Disable Automatic Mixed Precision (AMP), so all training is done in uniform
   # precision.
   enable_amp: bool = True

@@ -1133,6 +1133,7 @@ def _resolve_muon_redistribution_plans(
             group=context.group,
             cumulative_loads=initial_loads,
             ns_steps_by_group=ns_steps_by_group,
+            owner_assignment=context.owner_assignment,
         )
         cumulative_loads_by_participants[participants] = cumulative_loads
         plans = []
@@ -1226,6 +1227,7 @@ def _assign_balanced_compute_regions(
     group: _RedistributionGroup,
     cumulative_loads: Sequence[int],
     ns_steps_by_group: Sequence[int],
+    owner_assignment: Literal["balanced", "contiguous"] = "balanced",
 ) -> tuple[tuple[tuple[_ComputeRegionMapping, ...], ...], tuple[int, ...]]:
     """Balance complete compute chunks against fixed work in one bucket.
 
@@ -1289,15 +1291,25 @@ def _assign_balanced_compute_regions(
         for position, load in enumerate(bucket_loads)
     ]
     assignments: list[list[_ComputeRegionMapping]] = [[] for _layout in compute_layouts]
-    for job in sorted(
-        jobs, key=lambda entry: (-entry.cost, -entry.num_bytes, entry.stable_key)
-    ):
-        *_key, position = min(
-            (load, -stored_numel, num_bytes, cumulative, position)
-            for position, ((load, num_bytes, cumulative), stored_numel) in enumerate(
-                zip(loads, job.stored_numel_by_position, strict=True)
-            )
+    if owner_assignment == "contiguous":
+        # Participant i takes the i-th contiguous range of chunks in
+        # (FQN, chunk index) order, so its chunks come from few parameters.
+        ordered_jobs = sorted(jobs, key=lambda entry: entry.stable_key)
+    else:
+        ordered_jobs = sorted(
+            jobs, key=lambda entry: (-entry.cost, -entry.num_bytes, entry.stable_key)
         )
+    for job_index, job in enumerate(ordered_jobs):
+        if owner_assignment == "contiguous":
+            position = job_index * num_participants // len(ordered_jobs)
+        else:
+            *_key, position = min(
+                (load, -stored_numel, num_bytes, cumulative, position)
+                for position, (
+                    (load, num_bytes, cumulative),
+                    stored_numel,
+                ) in enumerate(zip(loads, job.stored_numel_by_position, strict=True))
+            )
         assignments[job.item_index].append((participants[position], job.region))
         load, num_bytes, cumulative = loads[position]
         loads[position] = (

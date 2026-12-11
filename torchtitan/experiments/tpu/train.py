@@ -218,7 +218,7 @@ def _fit_rope_to_context(model_config: Any, max_context_length: int) -> None:
   if model_config is None or max_context_length <= 0:
     return
   for _, rope, parent, attr in model_config.traverse(RoPE.Config):
-    if parent is None or rope.max_context_length <= max_context_length:
+    if parent is None or rope.max_context_length == max_context_length:
       continue
     new_rope = dataclasses.replace(rope, max_context_length=max_context_length)
     if isinstance(parent, list):

@@ -46,6 +46,10 @@ _MAX_INFLIGHT_KEY = "ep_max_inflight_chunks"
 # Set on each chunk's `_ChunkWeight` (`TpuRoutedExperts._forward_ep`).
 _CHUNK_WEIGHT_KEY = "ep_chunk_weight"
 _DEFAULT_MAX_INFLIGHT_CHUNKS = 2
+# Set on each chunk's dispatch (`TokenDispatcher` `@annotate_fn({"EP": "dispatch"})`).
+_EP_STAGE_KEY = "EP"
+_EP_DISPATCH = "dispatch"
+_SCAN = torch.ops.higher_order.scan
 
 
 def _chunk_idx(node: torch.fx.Node) -> int | None:
@@ -60,6 +64,24 @@ def _max_inflight_chunks(node: torch.fx.Node) -> int:
     if not isinstance(custom, dict):
         return _DEFAULT_MAX_INFLIGHT_CHUNKS
     return max(1, int(custom.get(_MAX_INFLIGHT_KEY, _DEFAULT_MAX_INFLIGHT_CHUNKS)))
+
+
+def _from_first_dispatch(chunk_nodes: list[torch.fx.Node]) -> list[torch.fx.Node]:
+    """The chunk's nodes from its first dispatch node on.
+
+    Nodes before the dispatch can be work shared by all chunks that only
+    carries one chunk's annotation: in the scan backward body, all chunks use
+    one set of views of the unsharded expert weight, annotated as chunk 0's and
+    placed where the first chunk to run (the last one) needs them. Counting
+    them would make chunk 0 start before every other chunk, so its barrier
+    would be skipped.
+    Without a dispatch annotation the chunk is kept whole.
+    """
+    for idx, node in enumerate(chunk_nodes):
+        custom = node.meta.get("custom")
+        if isinstance(custom, dict) and custom.get(_EP_STAGE_KEY) == _EP_DISPATCH:
+            return chunk_nodes[idx:]
+    return chunk_nodes
 
 
 def _reads_shared_chunk_weight(node: torch.fx.Node) -> bool:
@@ -83,12 +105,12 @@ def _reads_shared_chunk_weight(node: torch.fx.Node) -> bool:
     )
 
 
-def apply_ep_chunk_barrier_pass(
+def _apply_ep_chunk_barriers_to_graph(
     gm: torch.fx.GraphModule,
-    example_inputs: Any = None,
-) -> torch.fx.GraphModule:
-    """Insert ``_optimization_barrier`` to cap live MoE EP sequence chunks."""
-    del example_inputs
+    *,
+    in_scan_body: bool = False,
+) -> tuple[int, int]:
+    """Insert chunk barriers into a single FX GraphModule (top-level or scan body)."""
     graph = gm.graph
     nodes = list(graph.nodes)
     order = {node: idx for idx, node in enumerate(nodes)}
@@ -113,7 +135,9 @@ def apply_ep_chunk_barrier_pass(
         layer_id = _get_layer_id(node)
         if cidx is not None:
             if layer_id < 0:
-                continue
+                if not in_scan_body:
+                    continue
+                layer_id = 0
             key = (layer_id, _is_backward_node(node))
             by_layer_phase[key][cidx].append(node)
             node_key[node] = key
@@ -131,7 +155,7 @@ def apply_ep_chunk_barrier_pass(
         node_key[node] = key
 
     if not by_layer_phase:
-        return gm
+        return 0, 0
 
     plans: list[
         tuple[
@@ -144,7 +168,7 @@ def apply_ep_chunk_barrier_pass(
 
     for (layer_id, is_bwd), chunk_map in by_layer_phase.items():
         ordered_chunks = sorted(
-            chunk_map.values(),
+            (_from_first_dispatch(grp) for grp in chunk_map.values()),
             key=lambda grp: order[grp[0]],
         )
         max_inflight = _max_inflight_chunks(ordered_chunks[0][0])
@@ -213,7 +237,7 @@ def apply_ep_chunk_barrier_pass(
             plans.append((is_bwd, first_curr, entry_users, prev_exits_unique))
 
     if not plans:
-        return gm
+        return 0, 0
 
     n_fwd_barriers = 0
     n_bwd_barriers = 0
@@ -259,11 +283,78 @@ def apply_ep_chunk_barrier_pass(
 
     graph.lint()
     gm.recompile()
-    logger.info(
-        "[insert_ep_chunk_barriers] inserted %d forward + %d backward chunk barriers",
-        n_fwd_barriers,
-        n_bwd_barriers,
+    return n_fwd_barriers, n_bwd_barriers
+
+
+def _scan_bodies(gm: torch.fx.GraphModule) -> list[torch.fx.GraphModule]:
+    """The unique body graph modules of ``higher_order.scan`` calls in ``gm``."""
+    bodies = []
+    visited: set[int] = set()
+    for node in gm.graph.nodes:
+        if node.op != "call_function" or node.target is not _SCAN or not node.args:
+            continue
+        body = node.args[0]
+        if isinstance(body, torch.fx.Node) and body.op == "get_attr":
+            body = getattr(gm, str(body.target), None)
+        if isinstance(body, torch.fx.GraphModule) and id(body) not in visited:
+            visited.add(id(body))
+            bodies.append(body)
+    return bodies
+
+
+def _warn_if_backward_chunks_unannotated(
+    graphs: list[torch.fx.GraphModule],
+) -> None:
+    """Warns when forward chunks are annotated but no backward chunk is.
+
+    The backward chunks then get no barriers, so all of them can be live at
+    once. The usual cause is a re-trace that drops node annotations, as the
+    scan backward body did before ``scan_backward_patch`` kept them.
+    """
+    phases = {
+        _is_backward_node(node)
+        for gm in graphs
+        for node in gm.graph.nodes
+        if node.op == "call_function" and _chunk_idx(node) is not None
+    }
+    if phases == {False}:
+        logger.warning(
+            "[insert_ep_chunk_barriers] found forward EP chunks but no "
+            "backward ones in %d graph(s): backward chunks are unbounded. "
+            "Check that the backward graph keeps the '%s' annotation.",
+            len(graphs),
+            _CHUNK_IDX_KEY,
+        )
+
+
+def apply_ep_chunk_barrier_pass(
+    gm: torch.fx.GraphModule,
+    example_inputs: Any = None,
+) -> torch.fx.GraphModule:
+    """Insert ``_optimization_barrier`` to cap live MoE EP sequence chunks.
+
+    Applies to both the top-level graph (graph-split / unrolled layers) and
+    every ``torch.ops.higher_order.scan`` body subgraph (scanned layers).
+    """
+    del example_inputs
+    bodies = _scan_bodies(gm)
+    n_fwd_barriers, n_bwd_barriers = _apply_ep_chunk_barriers_to_graph(
+        gm, in_scan_body=False
     )
+    for body_gm in bodies:
+        body_fwd, body_bwd = _apply_ep_chunk_barriers_to_graph(
+            body_gm, in_scan_body=True
+        )
+        n_fwd_barriers += body_fwd
+        n_bwd_barriers += body_bwd
+
+    _warn_if_backward_chunks_unannotated([gm, *bodies])
+    if n_fwd_barriers or n_bwd_barriers:
+        logger.info(
+            "[insert_ep_chunk_barriers] inserted %d forward + %d backward chunk barriers",
+            n_fwd_barriers,
+            n_bwd_barriers,
+        )
     return gm
 
 

@@ -52,6 +52,7 @@ import torch
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor.placement_types import _StridedShard
 from torch.func import functional_call
 
 from torchtitan.config import derive
@@ -294,6 +295,11 @@ class LayerStackHolder(Module):
             return rem == 0 and dim2_len % ranks_per_entry == 0
 
         for name, param in list(self._parameters.items()):
+            if isinstance(param, DTensor):
+                # Already distributed by another parallelism (e.g. expert
+                # stacks sharded over (efsdp, ep) before dense FSDP planning);
+                # flattening would need a redistribute, so leave it as is.
+                continue
             # Flattened by an earlier call (`layer_shapes` is only set below).
             if name in self.layer_shapes:
                 if not can_flatten(*self.layer_shapes[name][:2]):
@@ -308,10 +314,6 @@ class LayerStackHolder(Module):
                 or param.dim() < 3
                 or not can_flatten(*param.shape[1:3])
             ):
-                continue
-            if isinstance(param, DTensor):
-                # Already distributed by another parallelism; flattening would
-                # need a redistribute, so leave it as is.
                 continue
             logger.info(
                 "Flattening %s from %s to %s to shard it over %d ranks",
@@ -349,8 +351,9 @@ class LayerStackHolder(Module):
         """Creates the meshes ``as_layer_shape`` uses.
 
         For each flattened stack, splits the shard axis of its FSDP mesh into
-        ``(A, ranks // A)``. This creates process groups, so all ranks must call
-        it at the same point; call it right after ``apply_simple_fsdp``.
+        ``(A, ranks // A)`` (or ``(A // ep, efsdp // (A // ep))`` for EP stacks
+        on ``(..., efsdp, ep)``). This creates process groups, so all ranks must
+        call it at the same point; call it right after ``apply_simple_fsdp``.
         """
         for name, shape in self.layer_shapes.items():
             param = self._parameters.get(name)
@@ -359,15 +362,35 @@ class LayerStackHolder(Module):
             mesh, dim1_len = param.device_mesh, shape[0]
             if (mesh, dim1_len) in self.split_meshes:
                 continue
-            ranks_per_entry = mesh.size(mesh.ndim - 1) // dim1_len
-            axis = (mesh.mesh_dim_names or ("dp",))[-1]
-            base = f"{axis}_{dim1_len}x{ranks_per_entry}"
-            # pylint: disable-next=protected-access
-            self.split_meshes[(mesh, dim1_len)] = mesh._unflatten(
-                mesh.ndim - 1,
-                (dim1_len, ranks_per_entry),
-                (f"{base}_outer", f"{base}_inner"),
+            is_ep = (
+                mesh.ndim >= 2
+                and mesh.mesh_dim_names is not None
+                and mesh.mesh_dim_names[-1] == "ep"
+                and isinstance(param.placements[-1], Shard)
             )
+            if is_ep:
+                ep_size = mesh.size(mesh.ndim - 1)
+                fsdp_axis = mesh.ndim - 2
+                local_dim1_len = dim1_len // ep_size
+                ranks_per_entry = mesh.size(fsdp_axis) // local_dim1_len
+                axis = (mesh.mesh_dim_names or ("efsdp", "ep"))[fsdp_axis]
+                base = f"{axis}_{local_dim1_len}x{ranks_per_entry}"
+                # pylint: disable-next=protected-access
+                self.split_meshes[(mesh, dim1_len)] = mesh._unflatten(
+                    fsdp_axis,
+                    (local_dim1_len, ranks_per_entry),
+                    (f"{base}_outer", f"{base}_inner"),
+                )
+            else:
+                ranks_per_entry = mesh.size(mesh.ndim - 1) // dim1_len
+                axis = (mesh.mesh_dim_names or ("dp",))[-1]
+                base = f"{axis}_{dim1_len}x{ranks_per_entry}"
+                # pylint: disable-next=protected-access
+                self.split_meshes[(mesh, dim1_len)] = mesh._unflatten(
+                    mesh.ndim - 1,
+                    (dim1_len, ranks_per_entry),
+                    (f"{base}_outer", f"{base}_inner"),
+                )
 
     def as_layer_shape(self, name: str, layer: torch.Tensor) -> torch.Tensor:
         """Returns ``layer``, one layer of stack ``name``, in its original shape.
@@ -377,17 +400,62 @@ class LayerStackHolder(Module):
         initialization and the state-dict hooks; the scan body reshapes plain
         tensors instead (see ``LayerStack.run``).
 
-        A sharded layer is an ``[A*B, ...]`` DTensor with ``Shard(0)``. When
-        ``A`` is smaller than the mesh, no placement on a 1-D mesh describes it
-        as ``[A, B, ...]``. Splitting the shard axis into ``(A, ranks // A)``
-        describes the same local data as ``(Shard(0), Shard(1))``, without the
-        copy that ``redistribute`` would make.
+        A sharded layer is an ``[A*B, ...]`` DTensor with ``Shard(0)`` (or
+        ``(_StridedShard(0, split_factor=ep), Shard(0))`` on ``(..., efsdp, ep)``).
+        When ``A`` is smaller than the mesh, splitting the FSDP shard axis into
+        ``(A_local, ranks_per_entry)`` describes the same local data without a
+        ``redistribute`` copy.
         """
         shape = self.layer_shapes.get(name)
         if shape is None:
             return layer
         if not isinstance(layer, DTensor):
             return layer.view(shape)
+        mesh, (dim1_len, dim2_len) = layer.device_mesh, shape[:2]
+        is_ep = (
+            mesh.ndim >= 2
+            and mesh.mesh_dim_names is not None
+            and mesh.mesh_dim_names[-1] == "ep"
+            and isinstance(layer.placements[-1], Shard)
+        )
+        if is_ep:
+            *outer, efsdp_p, ep_p = layer.placements
+            ep_size = mesh.size(mesh.ndim - 1)
+            efsdp_size = mesh.size(mesh.ndim - 2)
+            if (
+                ep_p != Shard(0)
+                or not isinstance(efsdp_p, _StridedShard)
+                or efsdp_p.dim != 0
+                or efsdp_p.split_factor != ep_size
+            ):
+                raise ValueError(
+                    "expected (_StridedShard(0, split_factor=ep), Shard(0)) on "
+                    f"(efsdp, ep), got {layer.placements}"
+                )
+            if dim1_len % ep_size:
+                raise ValueError(
+                    f"ep={ep_size} does not divide dim1={dim1_len} of {list(shape)}"
+                )
+            local_dim1_len = dim1_len // ep_size
+            ranks_per_entry = efsdp_size // local_dim1_len
+            if efsdp_size % local_dim1_len or dim2_len % ranks_per_entry:
+                raise ValueError(
+                    f"efsdp={efsdp_size} x ep={ep_size} don't split "
+                    f"{list(shape)} by whole entries"
+                )
+            if (mesh, dim1_len) not in self.split_meshes:
+                raise RuntimeError(
+                    f"no split mesh for {name}; call build_split_meshes() on every "
+                    "rank right after apply_simple_fsdp"
+                )
+            return DTensor.from_local(
+                layer.to_local().view(1, dim2_len // ranks_per_entry, *shape[2:]),
+                self.split_meshes[(mesh, dim1_len)],
+                (*outer, _StridedShard(0, split_factor=ep_size), Shard(1), Shard(0)),
+                run_check=False,
+                shape=shape,
+                stride=torch.empty(shape, device="meta").stride(),
+            )
         # SimpleFSDP shards on the last mesh axis. Earlier axes, such as HSDP's
         # replicate axis, are kept as they are.
         *outer, last = layer.placements
@@ -396,7 +464,6 @@ class LayerStackHolder(Module):
                 f"expected SimpleFSDP's Shard(0) on the last mesh axis, got "
                 f"{layer.placements}"
             )
-        mesh, (dim1_len, dim2_len) = layer.device_mesh, shape[:2]
         ranks = mesh.size(mesh.ndim - 1)
         ranks_per_entry = ranks // dim1_len
         if ranks % dim1_len or dim2_len % ranks_per_entry:
@@ -1051,6 +1118,28 @@ class LayerStack:
 
         return scan_body
 
+    def _effective_layer_shapes(self, *, use_scan: bool) -> dict[str, torch.Size]:
+        """Per-layer shapes for flattened stacks (EP-local when scanned under EP)."""
+        layer_shapes: dict[str, torch.Size] = {}
+        for name in self.names:
+            holder = self.holder_of(name)
+            mangled = _mangle(name)
+            if mangled not in holder.layer_shapes:
+                continue
+            shape = holder.layer_shapes[mangled]
+            param = holder._parameters.get(mangled)
+            if (
+                use_scan
+                and isinstance(param, DTensor)
+                and param.device_mesh.mesh_dim_names is not None
+                and param.device_mesh.mesh_dim_names[-1] == "ep"
+                and isinstance(param.placements[-1], Shard)
+            ):
+                ep_size = param.device_mesh.size(-1)
+                shape = torch.Size((shape[0] // ep_size, *shape[1:]))
+            layer_shapes[name] = shape
+        return layer_shapes
+
     def run(
         self,
         h: torch.Tensor,
@@ -1086,13 +1175,11 @@ class LayerStack:
             )
         template = self.template
         # Original per-layer shape of each flattened stack, by per-layer name.
-        # The body views a gathered layer back to it. Stacks that weren't
-        # flattened aren't listed and pass through as they are.
-        layer_shapes = {
-            name: self.holder_of(name).layer_shapes[_mangle(name)]
-            for name in self.names
-            if _mangle(name) in self.holder_of(name).layer_shapes
-        }
+        # The body views a gathered layer back to it. Under EP + scan,
+        # `gather_slice` gathers only `efsdp` (not `ep`), so a stack sharded
+        # on `ep` has `shape[0] // ep_size` local experts in the body. Stacks
+        # that weren't flattened aren't listed and pass through as they are.
+        layer_shapes = self._effective_layer_shapes(use_scan=use_scan)
         # Ensure every flattened stack in the holder maps to a layer parameter.
         # Otherwise, it would enter `body` still flattened without being reshaped.
         unmatched = {
@@ -1260,24 +1347,38 @@ def _shard_expert_holder(
   from torchtitan.models.common.moe_sharding import DP_REPLICATE, EFSDP, EP
   # pylint: enable=g-import-not-at-top
 
-  # `expert_param_placement_sparse` with the expert axis moved to dim 1.
-  layout = SpmdType({DP_REPLICATE: spmd.R, EFSDP: spmd.R, EP: spmd.S(1)})
-  num_experts = None
-  for name, param in list(holder._parameters.items()):
-    if param is None:
-      continue
-    num_experts = param.shape[1]
-    holder._spmd_distribute_state(
-        parallel_dims, name, param, layout, is_param=True
-    )
   replicate = parallel_dims.dp_replicate_enabled
   edp_mesh = parallel_dims.get_optional_mesh(
       ["dp_replicate", "efsdp"] if replicate else ["efsdp"]
   )
-  assert edp_mesh is not None and num_experts is not None
-  # As `apply_simple_fsdp`: the expert axis while efsdp x ep fits in it, else
-  # the next one.
-  shard_dim = 1 if edp_mesh["efsdp"].size() * parallel_dims.ep <= num_experts else 2
+  assert edp_mesh is not None
+  efsdp_size = edp_mesh["efsdp"].size()
+  total_expert_ranks = efsdp_size * parallel_dims.ep
+
+  # When efsdp * ep > num_experts (e.g. 64 * 8 = 512 > 256 on TPU7x 4x8x8),
+  # sharding dim 2 (`gather_dim=1`) keeps dim 0 = E_local as the major axis,
+  # forcing SparseCore 3D non-major reduce-scatter to run ~9x slower per byte
+  # than 2D major-dim RS. Flatten `[L, E, K, N] -> [L, E*K, N]` before EP/eFSDP
+  # sharding when possible so both EP and eFSDP split contiguous dim-1 blocks.
+  if hasattr(holder, "flatten_for"):
+    holder.flatten_for(total_expert_ranks)
+
+  # `expert_param_placement_sparse` with the expert axis moved to dim 1.
+  layout = SpmdType({DP_REPLICATE: spmd.R, EFSDP: spmd.R, EP: spmd.S(1)})
+  dim1_sizes = []
+  for name, param in list(holder._parameters.items()):
+    if param is None:
+      continue
+    dim1_sizes.append(param.shape[1])
+    holder._spmd_distribute_state(
+        parallel_dims, name, param, layout, is_param=True
+    )
+  assert dim1_sizes
+  # As `apply_simple_fsdp`: dim 1 while efsdp x ep divides it (either
+  # `efsdp * ep <= num_experts` or flattened above), else dim 2.
+  shard_dim = (
+      1 if all(s % total_expert_ranks == 0 for s in dim1_sizes) else 2
+  )
   data_parallel(
       holder,
       edp_mesh,
@@ -1290,11 +1391,12 @@ def _shard_expert_holder(
       non_dp_mesh=parallel_dims.get_optional_mesh("ep"),
   )
   logger.info(
-      "Sharded %d routed-expert stacks over ep=%d (dim 1) and efsdp=%d (dim %d)",
+      "Sharded %d routed-expert stacks over ep=%d (dim 1) and efsdp=%d (dim %d%s)",
       len(holder._parameters),
       parallel_dims.ep,
-      edp_mesh["efsdp"].size(),
+      efsdp_size,
       shard_dim,
+      ", flattened" if getattr(holder, "layer_shapes", None) else "",
   )
 
 

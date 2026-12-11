@@ -39,6 +39,7 @@ from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
     _optimization_barrier,
 )
 from torchtitan.models.common.moe import _tokens_per_expert, GroupedExperts
+from torchtitan.tools.logging import logger
 
 
 class _CountingRaggedSwiGLUExperts(torch.nn.Module):
@@ -458,11 +459,15 @@ class ChunkedRoutedExpertsTest(parameterized.TestCase):
             routed(torch.randn(8, 8), *_stub_inputs(8))
 
 
-def _tag(node, val, *, fqn=None, chunk=None, bwd=False, chunk_weight=False):
+def _tag(
+    node, val, *, fqn=None, chunk=None, bwd=False, chunk_weight=False, ep_stage=None
+):
     node.meta["val"] = val
     custom = {}
     if fqn is not None:
         custom["module_fqn"] = fqn
+    if ep_stage is not None:
+        custom["EP"] = ep_stage
     if chunk is not None:
         custom["ep_chunk_idx"] = chunk
         custom["ep_max_inflight_chunks"] = 2
@@ -475,8 +480,16 @@ def _tag(node, val, *, fqn=None, chunk=None, bwd=False, chunk_weight=False):
     return node
 
 
-def _chunked_moe_graph(num_layers=2, num_chunks=4, rows=2, dim=4):
-    """A joint graph shaped like chunked MoE layers with FP32 dW accumulation."""
+def _chunked_moe_graph(
+    num_layers=2, num_chunks=4, rows=2, dim=4, shared_backward_weight=False
+):
+    """A joint graph shaped like chunked MoE layers with FP32 dW accumulation.
+
+    With ``shared_backward_weight``, each chunk's slice is its dispatch, and
+    each layer's backward starts with one weight view that every chunk uses
+    but that carries chunk 0's annotation, as in the scan backward body.
+    """
+    stage = "dispatch" if shared_backward_weight else None
     aten = torch.ops.aten
     graph = torch.fx.Graph()
 
@@ -510,6 +523,7 @@ def _chunked_moe_graph(num_layers=2, num_chunks=4, rows=2, dim=4):
                 bf16(rows, dim),
                 fqn=fqn,
                 chunk=c,
+                ep_stage=stage,
             )
             w_c = _tag(
                 graph.call_function(aten.alias.default, (w_unsharded,)),
@@ -539,6 +553,14 @@ def _chunked_moe_graph(num_layers=2, num_chunks=4, rows=2, dim=4):
             bwd=True,
         )
         acc = None
+        if shared_backward_weight:
+            w_shared = _tag(
+                graph.call_function(aten.alias.default, (weights[layer],)),
+                bf16(dim, dim),
+                fqn=fqn,
+                chunk=0,
+                bwd=True,
+            )
         for c in reversed(range(num_chunks)):
             g_c = _tag(
                 graph.call_function(aten.slice.Tensor, (g, 0, c * rows, (c + 1) * rows)),
@@ -546,6 +568,7 @@ def _chunked_moe_graph(num_layers=2, num_chunks=4, rows=2, dim=4):
                 fqn=fqn,
                 chunk=c,
                 bwd=True,
+                ep_stage=stage,
             )
             g_c_t = _tag(
                 graph.call_function(aten.t.default, (g_c,)),
@@ -561,6 +584,14 @@ def _chunked_moe_graph(num_layers=2, num_chunks=4, rows=2, dim=4):
                 chunk=c,
                 bwd=True,
             )
+            if shared_backward_weight:
+                dw_c = _tag(
+                    graph.call_function(aten.add.Tensor, (dw_c, w_shared)),
+                    bf16(dim, dim),
+                    fqn=fqn,
+                    chunk=c,
+                    bwd=True,
+                )
             dw_c_fp32 = _tag(
                 graph.call_function(
                     aten._to_copy.default, (dw_c,), {"dtype": torch.float32}
@@ -642,6 +673,64 @@ class EpChunkBarrierPassTest(parameterized.TestCase):
         # Barriers are identities on CPU: the outputs are unchanged.
         for got, want in zip(gm(*inputs), expected):
             torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+    def _scan_of(self, body):
+        """A graph whose only op is a `higher_order.scan` over ``body``."""
+        root = torch.nn.Module()
+        root.body = body
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        scan = graph.call_function(
+            torch.ops.higher_order.scan, (graph.get_attr("body"), [x], [x], [])
+        )
+        graph.output(scan)
+        return torch.fx.GraphModule(root, graph)
+
+    def _barriers(self, gm):
+        return [
+            n
+            for n in gm.graph.nodes
+            if n.op == "call_function" and n.target is _optimization_barrier
+        ]
+
+    def test_ep_chunk_barrier_pass_bounds_chunks_in_scan_body(self):
+        num_layers, num_chunks = 2, 4
+        gm = apply_ep_chunk_barrier_pass(
+            self._scan_of(_chunked_moe_graph(num_layers, num_chunks))
+        )
+        barriers = self._barriers(gm.body)
+        bwd = [b for b in barriers if b.meta.get("autograd_backward")]
+        # layers * (C - W) barriers per phase, with W = 2.
+        assert len(barriers) - len(bwd) == num_layers * (num_chunks - 2)
+        assert len(bwd) == num_layers * (num_chunks - 2)
+        assert not self._barriers(gm)
+
+    def test_ep_chunk_barrier_pass_ignores_shared_nodes_before_dispatch(self):
+        """A shared weight view tagged chunk 0 does not cost chunk 0 its barrier."""
+        num_layers, num_chunks = 2, 4
+        gm = apply_ep_chunk_barrier_pass(
+            _chunked_moe_graph(num_layers, num_chunks, shared_backward_weight=True)
+        )
+        bwd = [b for b in self._barriers(gm) if b.meta.get("autograd_backward")]
+        assert len(bwd) == num_layers * (num_chunks - 2)
+
+    def test_ep_chunk_barrier_pass_leaves_unchunked_scan_body_alone(self):
+        """EP 1 runs no chunk loop, so its scan body has no chunk annotations."""
+        body = _chunked_moe_graph()
+        for node in body.graph.nodes:
+            node.meta.get("custom", {}).pop("ep_chunk_idx", None)
+        num_nodes = len(body.graph.nodes)
+        gm = apply_ep_chunk_barrier_pass(self._scan_of(body))
+        assert len(gm.body.graph.nodes) == num_nodes
+
+    def test_ep_chunk_barrier_pass_warns_on_unannotated_backward_chunks(self):
+        body = _chunked_moe_graph()
+        for node in body.graph.nodes:
+            if node.meta.get("autograd_backward"):
+                node.meta.get("custom", {}).pop("ep_chunk_idx", None)
+        with self.assertLogs(logger, "WARNING") as logs:
+            apply_ep_chunk_barrier_pass(self._scan_of(body))
+        assert "backward chunks are unbounded" in logs.output[0]
 
 
 class _AllGather(torch.autograd.Function):
@@ -806,6 +895,132 @@ class Zero3EpChunkBarrierTest(parameterized.TestCase):
             if a.meta["val"].dtype != torch.float32
         ]
         assert not bad_args, bad_args
+
+    def test_scan_body_chunk_barriers(self):
+        """Chunk barriers are inserted inside higher_order.scan body subgraphs."""
+        from torchtitan.experiments.graph_trainer.common_utils import (
+            _is_backward_node,
+        )
+
+        num_chunks = 4
+        body_gm = _trace_gathered_chunked_step(num_chunks)
+        # Wrap the chunked step inside a top-level graph that invokes it via
+        # `torch.ops.higher_order.scan`, mirroring scanned MoE layers.
+        outer_graph = torch.fx.Graph()
+        x = outer_graph.placeholder("x")
+        xs = outer_graph.placeholder("xs")
+        body_attr = outer_graph.get_attr("scan_body")
+        scan_out = outer_graph.call_function(
+            torch.ops.higher_order.scan, args=(body_attr, [x], [xs], ())
+        )
+        outer_graph.output(scan_out)
+        outer_mod = torch.nn.Module()
+        outer_mod.scan_body = body_gm
+        outer_gm = torch.fx.GraphModule(outer_mod, outer_graph)
+
+        apply_ep_chunk_barrier_pass(outer_gm)
+
+        barriers = [
+            n
+            for n in outer_gm.scan_body.graph.nodes
+            if n.op == "call_function" and n.target is _optimization_barrier
+        ]
+        fwd = [b for b in barriers if not _is_backward_node(b)]
+        bwd = [b for b in barriers if _is_backward_node(b)]
+        assert len(fwd) == len(bwd) == num_chunks - 2, (len(fwd), len(bwd))
+
+    def test_real_scan_with_remat_and_backward_patch_barriers(self):
+        """Real scan_with_remat_policy + scan_backward_patch keeps bwd barriers."""
+        from torch._guards import tracing, TracingContext
+        from torch._higher_order_ops.scan import ScanAutogradImpl
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.proxy_tensor import make_fx
+        from torch.fx.traceback import annotate, preserve_node_meta
+        from torchtitan.experiments.graph_trainer.common_utils import (
+            _is_backward_node,
+        )
+        from torchtitan.experiments.graph_trainer.make_fx_tracer import (
+            _copy_fwd_metadata_to_bw_nodes,
+        )
+        from torchtitan.experiments.tpu.components import scan_backward_patch
+        from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
+            scan_with_remat_policy,
+        )
+
+        self.addCleanup(
+            setattr,
+            ScanAutogradImpl,
+            "call_backward",
+            ScanAutogradImpl.call_backward,
+        )
+        self.addCleanup(
+            setattr,
+            scan_backward_patch,
+            "_UPSTREAM_CALL_BACKWARD",
+            scan_backward_patch._UPSTREAM_CALL_BACKWARD,
+        )
+        self.addCleanup(torch._dynamo.reset)
+        self.assertTrue(
+            scan_backward_patch.apply_scan_reverse_backward_patch()
+        )
+        num_chunks = 4
+
+        def layer_body(h, w):
+            # Split tokens into `num_chunks` annotated chunks, mirroring
+            # `TpuRoutedExperts._forward_ep` inside a scanned MoE layer.
+            chunks = torch.chunk(h, num_chunks, dim=0)
+            outs = []
+            for cidx, chunk in enumerate(chunks):
+                with annotate({
+                    "ep_chunk_idx": cidx,
+                    "ep_max_inflight_chunks": 2,
+                }):
+                    y = torch.relu(chunk @ w) @ w.T
+                outs.append(y)
+            out = h + torch.cat(outs, dim=0)
+            return out, out.new_zeros(())
+
+        def step(h, ws):
+            h_out, _ = scan_with_remat_policy(layer_body, h, ws)
+            loss = h_out.square().sum()
+            grads = torch.autograd.grad(loss, (h, ws))
+            return loss, grads[0], grads[1]
+
+        fake_mode = FakeTensorMode()
+        ctx = TracingContext(fake_mode)
+        with (
+            fake_mode,
+            tracing(ctx),
+            preserve_node_meta(),
+            torch.autograd.set_multithreading_enabled(False),
+        ):
+            h = torch.randn(16, 8, requires_grad=True)
+            ws = torch.randn(2, 8, 8, requires_grad=True)
+            gm = make_fx(step, record_stack_traces=False)(h, ws)
+        _copy_fwd_metadata_to_bw_nodes(gm)
+        apply_ep_chunk_barrier_pass(gm)
+
+        scan_nodes = list(
+            gm.graph.find_nodes(
+                op="call_function", target=torch.ops.higher_order.scan
+            )
+        )
+        self.assertGreaterEqual(len(scan_nodes), 2, scan_nodes)
+        fwd_total = 0
+        bwd_total = 0
+        for scan_node in scan_nodes:
+            body_gm = getattr(gm, str(scan_node.args[0].target))
+            barriers = [
+                n
+                for n in body_gm.graph.nodes
+                if n.op == "call_function" and n.target is _optimization_barrier
+            ]
+            f_cnt = sum(1 for b in barriers if not _is_backward_node(b))
+            b_cnt = sum(1 for b in barriers if _is_backward_node(b))
+            fwd_total += f_cnt
+            bwd_total += b_cnt
+        self.assertEqual(fwd_total, num_chunks - 2)
+        self.assertEqual(bwd_total, num_chunks - 2)
 
 
 class DefaultNumTokenChunksTest(parameterized.TestCase):

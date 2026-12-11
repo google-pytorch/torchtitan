@@ -915,17 +915,20 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
   moved from the graph splitter to the periodic layer scan, with the real
   router and a 1.05 capacity factor:
 
-  - Scan with each layer's output saved (#269), weights resharded after
-    forward, reduce-scatter (#270) and all-gather (#294) bucketing of small
-    collectives (16 MiB inputs/outputs, 64 MiB buckets), in-graph fused AdamW.
+  - Scan with each layer's output and Splash attention outputs saved
+    (`save_regions=("layer_output", "attention.inner_attention")`), weights
+    resharded after forward, reduce-scatter (#270) and all-gather (#294)
+    bucketing of small collectives (16 MiB inputs/outputs, 64 MiB buckets),
+    in-graph fused AdamW, and the latency-hiding layer scheduler off.
   - One 8,192-token chunk per rank through the 2-microbatch MoE pipeline
     (`_397B_4K_SCAN_ENV`).
-  - `gmm_v2` / `tgmm_v2` experts (#301) with separate w1/w3, route-score
+  - `gmm_v2` / `tgmm_v2` experts (#301) with fused `w13`, route-score
     backward fusion off and the router scale applied before the down
     projection; the fused Conv1D + GatedDeltaNet kernel (#302).
 
   Measured on TPU7x-4x4x8 (128 chips) with the real router: 3.58 s/step,
-  20.8% MFU, 45.0 GiB HBM (with the layer scheduler still on).
+  20.8% MFU, 45.0 GiB HBM (earlier baseline with the layer scheduler on,
+  separate w1/w3, and without Splash save or Dual-SC).
   """
   for key, value in _397B_4K_SCAN_ENV.items():
     os.environ.setdefault(key, value)
@@ -938,17 +941,14 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
       mode="aot_fx_trace",
       use_scan_layers=True,
       memory_policy="tpu_selective",
-      save_regions=("layer_output",),
+      save_regions=("layer_output", "attention.inner_attention"),
       enable_passes=True,
       scan_bucket_reduce_scatter_max_input_bytes=16 * 1024**2,
       scan_bucket_all_gather_max_output_bytes=16 * 1024**2,
       scan_bucket_all_gather_max_bucket_bytes=64 * 1024**2,
-      # Expert weight all-gathers anchored under GatedDeltaNet / Splash in the
-      # forward only (#313). 397B experts are 256 MiB each at EP 16; the
-      # 200 MiB size fallback matches them and no dense weight.
-      scan_expert_all_gathers_under_attn=True,
-      scan_expert_all_gathers_under_attn_bwd=False,
-      scan_expert_all_gathers_under_attn_min_bytes=200 * 1024**2,
+      # Anchoring expert weight all-gathers under all 3 GDN + 1 Splash layers
+      # adds ~100 ms/step on 397B; leave disabled.
+      scan_expert_all_gathers_under_attn=False,
       optimizer_compile="in_graph",
       compile_grad_norm=False,
   )
@@ -966,7 +966,7 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
   ):
     experts.use_kernel_native_weight_layout = True
     experts.use_gmm_v2 = True
-    experts.use_fused_w13 = False
+    experts.use_fused_w13 = True
   for _, dispatcher, _, _ in cfg.model_spec.model.traverse(
       TpuAllToAllTokenDispatcher.Config
   ):
@@ -987,8 +987,9 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   training. See `qwen35_moe_397b_4k_ep16_dropless_benchmark` for dropless EP
   with the real router.
 
-  Measured on TPU7x-4x4x8 (128 chips): 3.19 s/step (5,136 tokens/s/chip),
-  23.3% MFU, 44.5 GiB HBM.
+  Measured on TPU7x-4x4x8 (128 chips) on `main`: 3.020 s/step (5,425
+  tokens/s/chip, 24.64% MFU, 46.2 GiB HBM) with Dual-SC pinning (#355) and
+  separate w1/w3; fused w13 saves a further ~20 ms/step and ~0.5 GiB HBM.
   """
   cfg = _qwen35_moe_397b_4k_ep16_scan()
   cfg.debug.moe_force_load_balance = True

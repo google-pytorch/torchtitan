@@ -2511,16 +2511,14 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertEqual(cfg.parallelism.fsdp_reshard_after_forward, "always")
     self.assertTrue(cfg.compile.use_scan_layers)
     self.assertEqual(cfg.compile.memory_policy, "tpu_selective")
-    self.assertEqual(cfg.compile.save_regions, ("layer_output",))
+    self.assertEqual(
+        cfg.compile.save_regions, ("layer_output", "attention.inner_attention")
+    )
     self.assertEqual(cfg.compile.optimizer_compile, "in_graph")
     self.assertEqual(
         cfg.compile.scan_bucket_all_gather_max_bucket_bytes, 64 * 1024**2
     )
-    self.assertTrue(cfg.compile.scan_expert_all_gathers_under_attn)
-    self.assertFalse(cfg.compile.scan_expert_all_gathers_under_attn_bwd)
-    self.assertEqual(
-        cfg.compile.scan_expert_all_gathers_under_attn_min_bytes, 200 * 1024**2
-    )
+    self.assertFalse(cfg.compile.scan_expert_all_gathers_under_attn)
     self.assertEqual(cfg.tpu_config.ep_capacity_factor, 1.05)
     self.assertEqual(cfg.tpu_config.ep_token_chunks, 1)
     self.assertEqual(cfg.tpu_config.ep_roe_reduce_block_size, 1792)
@@ -2546,7 +2544,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     for e in experts:
       self.assertTrue(e.use_gmm_v2)
       self.assertTrue(e.use_kernel_native_weight_layout)
-      self.assertFalse(e.use_fused_w13)
+      self.assertTrue(e.use_fused_w13)
     for _, dispatcher, _, _ in cfg.model_spec.model.traverse(
         TpuAllToAllTokenDispatcher.Config
     ):

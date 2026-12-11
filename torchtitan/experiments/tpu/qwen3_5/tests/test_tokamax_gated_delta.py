@@ -1059,7 +1059,7 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
   ):
     """``causal_conv1d`` config reaches the fused path's Pallas conv (CPU)."""
     seq_len = 16
-    config = qwen3_5_tpu.model_registry("debugmodel", seq_len=seq_len).model
+    config = qwen3_5_tpu.model_registry("debugmodel", seq_len=seq_len)
     delta_cfg = config.layers[0].delta_net
     inner_cfg = delta_cfg.inner_gated_delta_net
     inner_cfg.causal_conv1d = gated_delta.PallasCausalConv1d.Config(

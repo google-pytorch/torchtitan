@@ -100,8 +100,7 @@ qwen3_configs = {
 # recipes), so this only swaps the model config for `TpuQwen3Config`.
 def model_registry(flavor: str, **kwargs):
   """Upstream's Qwen3 ``model_registry``, with a ``TpuQwen3Config`` (TPU EP)."""
-  spec = qwen3_models.model_registry(flavor, **kwargs)
-  spec.model = TpuQwen3Config.from_qwen3(spec.model)
-  return spec
+  config = qwen3_models.model_registry(flavor, **kwargs)
+  return TpuQwen3Config.from_qwen3(config)
 
 from .config_registry import *

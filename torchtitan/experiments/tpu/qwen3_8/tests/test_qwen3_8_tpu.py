@@ -365,10 +365,9 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
 
   def test_scaled_down(self):
     """`scaled_down` keeps the width and sets every expert count."""
-    spec = qwen3_8_tpu.model_registry(
+    model = qwen3_8_tpu.model_registry(
         "2.4T-A95B", seq_len=4096, num_layers=4, num_experts=64
     )
-    model = spec.model
     self.assertEqual(len(model.layers), 4)
     self.assertEqual(
         [layer.attention is not None for layer in model.layers],
@@ -392,9 +391,7 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
 
   def test_2_4t_a95b_flavor(self):
     """2.4T-A95B shapes and parameter counts, built on the meta device."""
-    spec = qwen3_8_tpu.model_registry("2.4T-A95B", seq_len=4096)
-    self.assertEqual(spec.name, "qwen3_8")
-    config = spec.model
+    config = qwen3_8_tpu.model_registry("2.4T-A95B", seq_len=4096)
     self.assertIsNone(config.vision_encoder)
     self.assertLen(config.layers, 92)
     self.assertEqual(sum(l.attention is not None for l in config.layers), 23)

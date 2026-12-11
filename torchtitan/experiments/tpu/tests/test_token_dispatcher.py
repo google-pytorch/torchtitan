@@ -785,11 +785,18 @@ def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
     )
     plain_config.skip_padding_tokens = True
     plain_moe = plain_config.build()
-    plain_moe.routed_experts.token_dispatcher.ep_mesh = _FakeEpMesh()
-    with pytest.raises(
-        NotImplementedError,
-        match=r"EP dispatcher 'AllToAllTokenDispatcher' does not support padding_mask_T",
-    ) as exc_info:
+    with (
+        mock.patch.object(
+            AllToAllTokenDispatcher,
+            "ep_mesh",
+            new_callable=mock.PropertyMock,
+            return_value=_FakeEpMesh(),
+        ),
+        pytest.raises(
+            NotImplementedError,
+            match=r"EP dispatcher 'AllToAllTokenDispatcher' does not support padding_mask_T",
+        ) as exc_info,
+    ):
         plain_moe(x, padding_mask_T=padding_mask_T)
     assert "tpu_config" not in str(exc_info.value)
     assert "transport" not in str(exc_info.value)

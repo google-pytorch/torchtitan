@@ -139,7 +139,8 @@ def _traced_trainer(
   trainer._ep_drop_stats_enabled = False
   # The only config field the fwd+bwd step reads.
   trainer.config = SimpleNamespace(
-      compile=SimpleNamespace(foreach_grad_accum=foreach_grad_accum)
+      compile=SimpleNamespace(foreach_grad_accum=foreach_grad_accum),
+      debug=SimpleNamespace(spmd_typechecking=False),
   )
   return trainer
 

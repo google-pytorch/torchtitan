@@ -657,7 +657,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     )
     self.assertEqual(conv_configs(cfg), [(True, False)] * 30)
 
-    model_cfg = qwen3_5_tpu.model_registry("debugmodel", seq_len=64).model
+    model_cfg = qwen3_5_tpu.model_registry("debugmodel", seq_len=64)
     gdn_cfg = model_cfg.layers[0].delta_net
     gdn_cfg.inner_gated_delta_net = dataclasses.replace(
         gdn_cfg.inner_gated_delta_net,

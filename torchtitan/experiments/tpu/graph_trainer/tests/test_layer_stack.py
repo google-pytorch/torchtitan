@@ -1202,7 +1202,7 @@ class TestQwen35(unittest.TestCase):
             dist.destroy_process_group()
 
     def _config(self):
-        config = tpu_qwen3_5.model_registry("debugmodel", seq_len=TOKENS).model
+        config = tpu_qwen3_5.model_registry("debugmodel", seq_len=TOKENS)
         config.enable_weight_tying = False
         vocab_size = 256
         config.vocab_size = vocab_size

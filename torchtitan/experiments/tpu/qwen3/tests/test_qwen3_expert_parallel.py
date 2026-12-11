@@ -178,7 +178,7 @@ class Qwen3ExpertParallelWiringTest(parameterized.TestCase):
 
   def test_registries_return_the_ep_configs(self):
     self.assertIsInstance(
-        tpu_qwen3.model_registry("30B-A3B").model, TpuQwen3Config
+        tpu_qwen3.model_registry("30B-A3B"), TpuQwen3Config
     )
     self.assertIsInstance(
         tpu_graph_qwen3_registry("30B-A3B").model, TpuGraphTrainerQwen3Model.Config

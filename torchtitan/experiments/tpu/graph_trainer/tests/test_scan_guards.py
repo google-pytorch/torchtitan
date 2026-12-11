@@ -76,6 +76,34 @@ class ParallelismTest(unittest.TestCase):
         self.assertIn("--parallelism.data-parallel-replicate-degree=2", message)
         self.assertIn("--parallelism.expert-parallel-degree=2", message)
 
+    def test_cp_refusal_names_the_opt_in(self):
+        with self.assertRaises(ValueError) as caught:
+            check_scan_parallelism(_parallelism(cp=2))
+        self.assertIn("--tpu_config.scan_allow_cp", str(caught.exception))
+
+    def test_allow_cp_lets_cp_through(self):
+        check_scan_parallelism(_parallelism(cp=2), allow_cp=True)
+        # The Qwen3.5-397B layout: EP inside FSDP, plus CP.
+        check_scan_parallelism(_parallelism(cp=2, ep=4), allow_cp=True)
+
+    def test_allow_cp_still_refuses_tp_and_pp(self):
+        for arg, kind in (("tp", "tensor"), ("pp", "pipeline")):
+            with self.subTest(kind=kind):
+                with self.assertRaises(ValueError) as caught:
+                    check_scan_parallelism(
+                        _parallelism(cp=2, **{arg: 2}), allow_cp=True
+                    )
+                message = str(caught.exception)
+                self.assertIn(f"--parallelism.{kind}-parallel-degree=2", message)
+                self.assertNotIn("context-parallel", message)
+                self.assertNotIn("scan_allow_cp", message)
+
+    def test_allow_cp_still_refuses_hsdp_with_ep(self):
+        with self.assertRaises(ValueError):
+            check_scan_parallelism(
+                _parallelism(cp=2, ep=2, dp_replicate=2), allow_cp=True
+            )
+
 
 class WasAppliedTest(unittest.TestCase):
 

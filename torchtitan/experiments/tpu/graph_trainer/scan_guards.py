@@ -18,7 +18,9 @@ __all__ = [
 ]
 
 
-def check_scan_parallelism(parallelism: ParallelismConfig) -> None:
+def check_scan_parallelism(
+    parallelism: ParallelismConfig, *, allow_cp: bool = False
+) -> None:
     """Reject parallelism combinations the scan body's gather cannot handle.
 
     The in-body gather assumes each stacked weight is sharded on at most one
@@ -32,12 +34,18 @@ def check_scan_parallelism(parallelism: ParallelismConfig) -> None:
     config is where scan is decided, and that happens before anything is built.
     Only ``data_parallel_shard_degree`` is allowed to be negative, so the
     degrees checked here are already exact numbers.
+
+    ``allow_cp`` (``--tpu_config.scan_allow_cp``) lets CP through. CP shards
+    the sequence, not the weights: the ``fsdp`` (and ``efsdp``) mesh already
+    folds ``cp`` in, so the in-body gather still sees one data-parallel
+    axis. What CP does need is a model whose attention runs CP correctly
+    inside the scan body, which is why it stays opt-in.
     """
     conflicts = [
         f"--parallelism.{kind}-parallel-degree={degree}"
         for kind, degree in (
             ("tensor", parallelism.tensor_parallel_degree),
-            ("context", parallelism.context_parallel_degree),
+            ("context", 1 if allow_cp else parallelism.context_parallel_degree),
             ("pipeline", parallelism.pipeline_parallel_degree),
         )
         if degree > 1
@@ -47,6 +55,12 @@ def check_scan_parallelism(parallelism: ParallelismConfig) -> None:
             "--compile.use-scan-layers does not support TP/CP/PP, "
             f"but this run sets {', '.join(conflicts)}. Drop the flag, or set "
             "those degrees to 1."
+            + (
+                ""
+                if allow_cp
+                else " For CP only, --tpu_config.scan_allow_cp opts in for "
+                "models whose layers support CP under scan."
+            )
         )
     if (
         parallelism.expert_parallel_degree > 1

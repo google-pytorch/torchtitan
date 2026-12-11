@@ -774,7 +774,10 @@ def apply_tpu_graph_trainer_model_transforms(
       )
     return
 
-  check_scan_parallelism(config.parallelism)
+  check_scan_parallelism(
+      config.parallelism,
+      allow_cp=bool(getattr(config.tpu_config, "scan_allow_cp", False)),
+  )
   assert config.model_spec is not None
   orig_parallelize_fn = config.model_spec.parallelize_fn
   assert orig_parallelize_fn is not None

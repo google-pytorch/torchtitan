@@ -4,6 +4,7 @@ Wraps Tokamax's splash_attention_kernel for use with PyTorch tensors on TPU.
 Uses torch_tpu._internal.pallas.pallas.jax_op to bridge JAX -> PyTorch.
 """
 
+import dataclasses
 import functools
 import logging
 import math
@@ -16,6 +17,10 @@ import numpy as np
 import torch
 # torch_tpu Pallas bridge
 from torch_tpu._internal import pallas
+from torchtitan.experiments.tpu.components.remat_regions import (
+    ATTENTION_INNER_ATTENTION,
+    annotate_region,
+)
 from torchtitan.experiments.tpu.distributed.headtail import (
     make_cp_segment_ids,
     make_headtail_splash_mask,
@@ -74,6 +79,13 @@ class TokamaxConfig:
   num_stacked_q_heads: int = 1
   use_batch_loop_fwd: bool = False
   use_transposed_bwd: bool = False
+  # Tokamax SplashConfig knobs; None / False keeps the Tokamax default (the
+  # field is then not passed to SplashConfig at all).
+  dq_reduction_steps: Optional[int] = None
+  use_experimental_scheduler: bool = False
+  # Experimental scheduler for the forward only.
+  fwd_use_experimental_scheduler: bool = False
+  dkv_reuse_scaled_q: bool = False
 
   @classmethod
   def update(cls, **kwargs):
@@ -104,6 +116,10 @@ def _make_splash_attention_fn(
     kv_seq_len: int | None = None,
     num_stacked_q_heads: int = 1,
     use_batch_loop_fwd: bool = False,
+    dq_reduction_steps: int | None = None,
+    use_experimental_scheduler: bool = False,
+    fwd_use_experimental_scheduler: bool = False,
+    dkv_reuse_scaled_q: bool = False,
 ):
   """Create JAX splash attention forward and backward functions using Tokamax.
 
@@ -131,6 +147,15 @@ def _make_splash_attention_fn(
     else:
       raise ValueError(f"Unknown layout: {layout_str}")
 
+  # Passed to SplashConfig only when set, so the defaults keep Tokamax's.
+  extra_cfg_kwargs = {}
+  if dq_reduction_steps is not None:
+    extra_cfg_kwargs["dq_reduction_steps"] = dq_reduction_steps
+  if use_experimental_scheduler:
+    extra_cfg_kwargs["use_experimental_scheduler"] = True
+  if dkv_reuse_scaled_q:
+    extra_cfg_kwargs["dkv_reuse_scaled_q"] = True
+
   config = splash_attention_kernel.SplashConfig(
       block_q=min(block_q, q_seq_len),
       block_kv=min(block_kv, kv_seq_len),
@@ -149,6 +174,7 @@ def _make_splash_attention_fn(
       k_layout=_get_layout(k_layout),
       v_layout=_get_layout(v_layout),
       num_stacked_q_heads=num_stacked_q_heads,
+      **extra_cfg_kwargs,
   )
   if cp_size > 1 and (
       getattr(config, "qk_diag_skip", False)
@@ -200,6 +226,10 @@ def _make_splash_attention_fn(
         cp_rank,
     )
 
+  fwd_config = config
+  if fwd_use_experimental_scheduler:
+    fwd_config = dataclasses.replace(config, use_experimental_scheduler=True)
+
   @jax.jit
   def splash_fn(q, k, v, segment_ids=None, cp_rank=None):
     """Forward: returns (out, logsumexp) for the whole batch."""
@@ -221,7 +251,7 @@ def _make_splash_attention_fn(
           sinks=None,
           mask_value=_mask_value,
           is_mqa=is_mqa,
-          config=config,
+          config=fwd_config,
           save_residuals=True,
           mask_function=_mask_function,
           fwd_mask_sparsity=_fwd_mask_sparsity,
@@ -336,6 +366,10 @@ def jax_attention_fwd(
     num_stacked_q_heads: int,
     use_batch_loop_fwd: bool,
     use_transposed_bwd: bool,
+    dq_reduction_steps: int | None,
+    use_experimental_scheduler: bool,
+    fwd_use_experimental_scheduler: bool,
+    dkv_reuse_scaled_q: bool,
 ) -> tuple[jax.Array, jax.Array]:
   """Forward attention in JAX using Pallas.
 
@@ -384,6 +418,10 @@ def jax_attention_fwd(
       v_layout=v_layout,
       num_stacked_q_heads=num_stacked_q_heads,
       use_batch_loop_fwd=use_batch_loop_fwd,
+      dq_reduction_steps=dq_reduction_steps,
+      use_experimental_scheduler=use_experimental_scheduler,
+      fwd_use_experimental_scheduler=fwd_use_experimental_scheduler,
+      dkv_reuse_scaled_q=dkv_reuse_scaled_q,
   )
 
   # Apply scaling inside the compiled JAX pipeline
@@ -483,6 +521,10 @@ def jax_attention_bwd(
     num_stacked_q_heads: int,
     use_batch_loop_fwd: bool,
     use_transposed_bwd: bool,
+    dq_reduction_steps: int | None,
+    use_experimental_scheduler: bool,
+    fwd_use_experimental_scheduler: bool,
+    dkv_reuse_scaled_q: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
   """Backward attention in JAX calling direct Pallas kernel backward.
 
@@ -550,6 +592,10 @@ def jax_attention_bwd(
       v_layout=v_layout,
       num_stacked_q_heads=num_stacked_q_heads,
       use_batch_loop_fwd=use_batch_loop_fwd,
+      dq_reduction_steps=dq_reduction_steps,
+      use_experimental_scheduler=use_experimental_scheduler,
+      fwd_use_experimental_scheduler=fwd_use_experimental_scheduler,
+      dkv_reuse_scaled_q=dkv_reuse_scaled_q,
   )
 
   default_scale = 1.0 / math.sqrt(q.shape[-1])
@@ -606,6 +652,10 @@ _KERNEL_CONFIG_FIELDS = (
     "num_stacked_q_heads",
     "use_batch_loop_fwd",
     "use_transposed_bwd",
+    "dq_reduction_steps",
+    "use_experimental_scheduler",
+    "fwd_use_experimental_scheduler",
+    "dkv_reuse_scaled_q",
 )
 
 
@@ -748,15 +798,17 @@ def splash_sdpa(
 
   local_window_size_val = local_window_size if local_window_size is not None else -1
 
-  out, _ = splash_op(
-      q,
-      k,
-      v,
-      segment_ids,
-      cp_rank,
-      is_causal,
-      local_window_size_val,
-      scale,
-      *_kernel_config_args(),
-  )
+  # The region lets a scan body's memory policy keep the output and LSE.
+  with annotate_region(ATTENTION_INNER_ATTENTION):
+    out, _ = splash_op(
+        q,
+        k,
+        v,
+        segment_ids,
+        cp_rank,
+        is_causal,
+        local_window_size_val,
+        scale,
+        *_kernel_config_args(),
+    )
   return out

@@ -56,6 +56,7 @@ from torchtitan.config.transform import ModelConfigConverter
 
 __all__ = [
     "model_registry",
+    "to_tpu_model_config",
     "qwen3_5_configs",
     "use_tpu_modules",
 ]
@@ -116,13 +117,19 @@ def model_registry(
         "Qwen3.5 on TPU supports only attn_backend='sdpa', got "
         f"{attn_backend!r}"
     )
-  config = upstream_qwen3_5.model_registry(
-      flavor,
-      seq_len=seq_len,
-      attn_backend="sdpa",
-      converters=converters,
+  return to_tpu_model_config(
+      upstream_qwen3_5.model_registry(
+          flavor,
+          seq_len=seq_len,
+          attn_backend="sdpa",
+          converters=converters,
+      )
   )
-  return use_tpu_modules(config)
+
+
+def to_tpu_model_config(model_config: Qwen35Model.Config) -> TpuQwen35Model.Config:
+  """Returns ``model_config`` with TPU modules and ``TpuQwen35Model.Config``."""
+  return use_tpu_modules(model_config)
 
 
 from .config_registry import *  # pylint: disable=wildcard-import,g-import-not-at-top,g-bad-import-order

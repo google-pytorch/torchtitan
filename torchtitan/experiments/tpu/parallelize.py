@@ -25,11 +25,16 @@ def tpu_parallelize_fn(model: BaseModel) -> Callable[..., Any] | None:
   HF backend use their own ``parallelize`` unchanged.
   """
   # pylint: disable=g-import-not-at-top
+  from torchtitan.models.deepseek_v3 import DeepSeekV3Model
   from torchtitan.models.llama3 import Llama3Model
   from torchtitan.models.muse_glimmer import MuseGlimmerModel
   from torchtitan.models.qwen3 import Qwen3Model
   from torchtitan.models.qwen3_5.model import Qwen35Model
 
+  if isinstance(model, DeepSeekV3Model):
+    from torchtitan.experiments.tpu.deepseek_v3.infra.parallelize import parallelize_deepseekv3
+
+    return parallelize_deepseekv3
   if isinstance(model, Llama3Model):
     from torchtitan.experiments.tpu.llama3.infra.parallelize import parallelize_llama
 

@@ -17,7 +17,7 @@ from torchtitan.experiments.tpu.components.qkv import (
     TpuPackedQKVLinear,
 )
 from torchtitan.models.common.attention import QKVLinear, ScaledDotProductInnerAttention
-from torchtitan.models.common.config_utils import make_gqa_config
+from torchtitan.models.common.config_utils import _FusedQKVInit, make_gqa_config
 from torchtitan.models.common.rope import CosSinRoPE
 
 DIM = 16
@@ -62,6 +62,16 @@ def _assert_state_equal(actual, expected):
       torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
     else:
       assert actual[key] == expected[key]
+
+
+def test_fused_qkv_init_repr_is_by_value():
+  """Two configs from one recipe print the same (recipe tests compare reprs)."""
+  first = _FusedQKVInit(torch.nn.init.normal_, N_HEADS, N_KV_HEADS, HEAD_DIM)
+  second = _FusedQKVInit(torch.nn.init.normal_, N_HEADS, N_KV_HEADS, HEAD_DIM)
+  assert first is not second
+  assert repr(first) == repr(second)
+  other = _FusedQKVInit(torch.nn.init.normal_, N_HEADS, N_HEADS, HEAD_DIM)
+  assert repr(first) != repr(other)
 
 
 def test_converter_validates_supported_config():

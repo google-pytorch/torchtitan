@@ -55,6 +55,12 @@ from torchtitan.protocols.module import Module
 DEFAULT_DEBUG_MODEL_SEQ_LEN = 2048
 
 
+# Fork divergence from upstream pytorch/torchtitan: upstream builds this
+# initializer and the fused-QKV one (`_FusedQKVInit` below) as closures. Here
+# they are top-level classes, so that model configs carrying them can be
+# pickled, with a `__repr__` by value, so that two configs built by the same
+# recipe print the same. Keep both when merging upstream.
+# TODO: upstream this so the divergence goes away.
 class _FusedLinearInit:
     """Initializer for a stacked ``[2, F, D]`` gate/up linear weight.
 
@@ -65,6 +71,13 @@ class _FusedLinearInit:
     def __init__(self, gate_init: Callable, up_init: Callable) -> None:
         self.gate_init = gate_init
         self.up_init = up_init
+
+    def __repr__(self) -> str:
+        # By value, so that two configs built by the same recipe print the same.
+        return (
+            f"{type(self).__name__}(gate_init={self.gate_init!r}, "
+            f"up_init={self.up_init!r})"
+        )
 
     def __call__(self, t: torch.Tensor) -> None:
         if not isinstance(t, DTensor):
@@ -155,6 +168,14 @@ class _FusedQKVInit:
         self.n_kv_heads = n_kv_heads
         self.head_dim = head_dim
         self.heads_per_kv = n_heads // n_kv_heads
+
+    def __repr__(self) -> str:
+        # By value, as `_FusedLinearInit`.
+        return (
+            f"{type(self).__name__}(base_init={self.base_init!r}, "
+            f"n_heads={self.n_heads}, n_kv_heads={self.n_kv_heads}, "
+            f"head_dim={self.head_dim})"
+        )
 
     def __call__(self, t):
         n_heads = self.n_heads

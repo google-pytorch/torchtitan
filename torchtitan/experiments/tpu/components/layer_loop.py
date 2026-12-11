@@ -18,6 +18,7 @@ from torchtitan.models.common.attention import (
     segment_ids_from_positions,
 )
 from torchtitan.models.common.decoder import Decoder
+from torchtitan.models.deepseek_v3.mtp import MTPDecoder
 from torchtitan.protocols.module import ModuleDict
 
 
@@ -90,9 +91,18 @@ def _forward(
     return output
 
 
+def _declares_layer_loop(model_cls: type) -> bool:
+    """A model whose own ``forward`` hands a ``TpuLayerLoop`` its layers.
+
+    For models that do not run the stock ``Decoder.forward`` (Qwen3.5's adds
+    multimodal and CP inputs) and so cannot take ``_forward``.
+    """
+    return getattr(model_cls, "runs_tpu_layer_loop", False)
+
+
 def runs_layer_loop(model: torch.nn.Module) -> bool:
     """Whether ``model`` hands its layers to ``model.layers`` to run."""
-    return type(model).forward is _forward
+    return type(model).forward is _forward or _declares_layer_loop(type(model))
 
 
 def builds_layer_loop(model_config: Decoder.Config) -> bool:
@@ -100,7 +110,8 @@ def builds_layer_loop(model_config: Decoder.Config) -> bool:
 
     Lets a caller check the rewrite landed without building the model.
     """
-    return model_config._owner.forward is _forward
+    owner = model_config._owner
+    return owner.forward is _forward or _declares_layer_loop(owner)
 
 
 def model_subclass(
@@ -141,15 +152,46 @@ def tpu_model_class(config_cls: type) -> type:
     which is also why it cannot go on a recipe -- ``experiments/tpu/train.py``
     rebuilds the model config in the graph-trainer class.
 
+    An ``MTPDecoder`` (DeepSeek-V3) is accepted too, for configs with no MTP
+    layers only: its ``forward`` then is ``Decoder.forward``
+    (``models/deepseek_v3/mtp.py``, the ``mtp_layers is None`` branch). A model
+    built with MTP layers raises at construction.
+
     One class per config class, cached.
     """
     model_cls = config_cls._owner
-    if model_cls.forward is _forward:
-        return model_cls  # already rewritten
+    if model_cls.forward is _forward or _declares_layer_loop(model_cls):
+        return model_cls  # already rewritten, or runs the container itself
+    name = f"Tpu{model_cls.__name__}"
+    if issubclass(model_cls, MTPDecoder) and model_cls.forward is MTPDecoder.forward:
+        return model_subclass(
+            model_cls,
+            config_cls,
+            name,
+            forward=_forward,
+            __init__=_refuse_mtp_layers(model_cls),
+        )
     if not issubclass(model_cls, Decoder) or model_cls.forward is not Decoder.forward:
         raise TypeError(
             f"{model_cls.__name__} is not a Decoder running the stock forward"
         )
-    return model_subclass(
-        model_cls, config_cls, f"Tpu{model_cls.__name__}", forward=_forward
-    )
+    return model_subclass(model_cls, config_cls, name, forward=_forward)
+
+
+def _refuse_mtp_layers(model_cls: type):
+    """``model_cls.__init__``, raising if the model has MTP layers.
+
+    ``_forward`` runs the main decoder only; the MTP layers would get no input
+    and no loss, and train nothing, without an error.
+    """
+
+    def __init__(self, *args, **kwargs):
+        model_cls.__init__(self, *args, **kwargs)
+        if self.mtp_layers is not None:
+            raise ValueError(
+                f"{model_cls.__name__} has {len(self.mtp_layers)} MTP layers, "
+                "which the TPU layer loop (and so --compile.use-scan-layers) "
+                "does not run; set num_mtp_layers=0"
+            )
+
+    return __init__

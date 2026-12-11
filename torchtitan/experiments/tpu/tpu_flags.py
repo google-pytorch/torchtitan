@@ -9,10 +9,6 @@ of the environment as it loads.
 
 Their override precedence is as follows:
 
-  0. Parallelism defaults: under expert parallelism on libtpu older than
-     0.0.51, ``expert_parallel_libtpu_flags`` (``TENSORCORE_RAGGED_ALL_TO_ALL``).
-     They sit under the config's set, so replacing that set leaves them in
-     place; ``!flag`` in the CLI layer drops one.
   1. Config: the whole set a recipe declares. Setting ``--libtpu-init-flags`` or
      ``--xla-flags`` on the command line replaces that set.
   2. CLI: ``--extra-libtpu-init-flags`` and ``--extra-xla-flags`` add flags the
@@ -27,10 +23,8 @@ only make sense together are the named bundles below, composed with
 ``merge_flags``.
 """
 
-import importlib.metadata
 import logging
 import os
-import re
 from typing import Iterable, Mapping, MutableMapping
 
 import tyro
@@ -120,12 +114,10 @@ def apply_init_flags(
 ) -> None:
   """Applies a config's flags, before any TPU device is used.
 
-  Exports ``LIBTPU_INIT_ARGS`` and ``XLA_FLAGS`` for a ``libtpu.so`` to parse.
-  The consumer latches their values while the first program is compiled, so
-  flags applied after that point are silently ignored.
-
-  ``LIBTPU_INIT_ARGS`` also gets ``expert_parallel_libtpu_flags``, under the
-  config's own flags.
+  Exports ``LIBTPU_INIT_ARGS``, ``XLA_FLAGS``, and any recipe ``env_vars``
+  defaults (via ``setdefault``) before a ``libtpu.so`` loads. The consumer
+  latches their values while the first program is compiled, so flags applied
+  after that point are silently ignored.
 
   Args:
     config: The trainer config carrying the four flag fields.
@@ -138,10 +130,7 @@ def apply_init_flags(
     environ = os.environ
   _apply_flags(
       "LIBTPU_INIT_ARGS",
-      # Under the config's flags, so a recipe that sets the same flag wins.
-      merge_flags(
-          expert_parallel_libtpu_flags(config), config.libtpu_init_flags
-      ),
+      config.libtpu_init_flags,
       config.extra_libtpu_init_flags,
       environ,
   )
@@ -151,75 +140,9 @@ def apply_init_flags(
       config.extra_xla_flags,
       environ,
   )
-
-
-def expert_parallel_libtpu_flags(config) -> FlagMap:
-  """The libtpu flags a config gets for ``expert_parallel_degree > 1``.
-
-  ``TENSORCORE_RAGGED_ALL_TO_ALL`` while the installed libtpu needs it (see
-  ``libtpu_needs_tensorcore_ragged_all_to_all``). Empty without expert
-  parallelism, or for a config with no ``parallelism``.
-  """
-  parallelism = getattr(config, "parallelism", None)
-  if getattr(parallelism, "expert_parallel_degree", 1) <= 1:
-    return FlagMap()
-  if not libtpu_needs_tensorcore_ragged_all_to_all(_installed_libtpu_version()):
-    return FlagMap()
-  return merge_flags(TENSORCORE_RAGGED_ALL_TO_ALL)
-
-
-# The first libtpu release whose SparseCore all-to-all and ragged-all-to-all
-# support TPU subslice programs (see TENSORCORE_RAGGED_ALL_TO_ALL).
-_FIRST_SUBSLICE_SPARSECORE_A2A_LIBTPU = (0, 0, 51)
-
-
-def _installed_libtpu_version() -> str | None:
-  """The installed ``libtpu`` package's version, or None if there is none."""
-  try:
-    return importlib.metadata.version("libtpu")
-  except importlib.metadata.PackageNotFoundError:
-    return None
-
-
-def libtpu_needs_tensorcore_ragged_all_to_all(version: str | None) -> bool:
-  """Whether expert parallelism must keep ragged-all-to-all on the TensorCore.
-
-  True for libtpu releases before 0.0.51 and their pre-releases
-  (``0.0.51.dev...``, ``0.0.51rc1``), and for an unknown or unparsable version,
-  where the TensorCore lowering is the safe choice.
-  """
-  match = re.match(r"(\d+)\.(\d+)\.(\d+)(.*)", version or "")
-  if match is None:
-    return True
-  release = tuple(int(part) for part in match.groups()[:3])
-  if release != _FIRST_SUBSLICE_SPARSECORE_A2A_LIBTPU:
-    return release < _FIRST_SUBSLICE_SPARSECORE_A2A_LIBTPU
-  return re.match(r"\.?(dev|a|b|rc)", match.group(4)) is not None
-
-
-def apply_expert_parallel_init_flags(
-    config,
-    *,
-    environ: MutableMapping[str, str] | None = None,
-) -> None:
-  """Applies only ``expert_parallel_libtpu_flags``; the environment still wins.
-
-  For launchers that start the trainer without ``apply_init_flags``, and so
-  without a recipe's flags, such as the distributed test harness: they still
-  need the expert-parallel defaults to run EP the way training does.
-
-  Args:
-    config: The trainer config; only ``parallelism`` is read.
-    environ: The environment to render into, ``os.environ`` by default.
-  """
-  if environ is None:
-    environ = os.environ
-  _apply_flags(
-      "LIBTPU_INIT_ARGS",
-      expert_parallel_libtpu_flags(config),
-      FlagMap(),
-      environ,
-  )
+  for name, value in getattr(config, "env_vars", {}).items():
+    if value != REMOVE:
+      environ.setdefault(name, value)
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +237,9 @@ LAYER_SCHEDULER_FOR_DEPENDENT_COLLECTIVES: FlagMap = {
 # the ragged all-to-all: it halts the SparseCore sequencer on small
 # `ragged_all_to_all` tensors.
 EP_GATHER_COPY_ON_TENSORCORE: FlagMap = {
-    "xla_tpu_enable_offloading_gather_to_sparsecore": "false",
+    "xla_tpu_offload_gather_to_sparsecore": "false",
+    "xla_tpu_enable_offloading_scatter_to_sparsecore": "disabled",
+    "xla_tpu_enable_offloading_sort_to_sparsecore": "false",
     "xla_tpu_enable_offloading_copy_to_sparsecore": "false",
 }
 
@@ -325,23 +250,52 @@ TPU7X_THROUGHPUT_P_STATE: FlagMap = {
     "xla_tpu_dvfs_p_state": "7",
 }
 
+# MaxText's Qwen3.5-397B-A17B SparseCore collective flags (`compile_xla_flags`
+# in maxtext `qwen3.5-397b-a17b-lineage.yml`) without its three gather/scatter
+# offload flags, and without the eight it shares with the EP recipes' bundles.
+# Retunes SparseCore collective offload (hierarchical reduce-scatter and
+# all-reduce, 250 KB offload thresholds, concurrent SparseCore offload) and the
+# scheduler. Measured on the 397B 4K EP 16 recipe (TPU7x-4x4x8, libtpu 0.0.51):
+# 4.24 -> 4.10 s/step at the same peak HBM. It also changes the BF16 gradient
+# reduction's rounding: losses and gradient norms then track the FP32-reduce
+# run (step-1 gradient norm 25.75 in both, 26.50 without these flags).
+MAXTEXT_SPARSECORE_COLLECTIVES: FlagMap = {
+    "xla_tpu_use_tc_device_shape_on_sc": "true",
+    "xla_sc_disable_megacore_partitioning": "true",
+    "xla_tpu_enable_sparse_core_collective_offload_nd_reduce_scatter": "true",
+    "xla_tpu_enable_sparse_core_collective_offload_all_reduce": "true",
+    "xla_tpu_enable_sparse_core_collective_offload_ragged_all_to_all": "false",
+    "xla_tpu_enable_async_ragged_all_to_all": "false",
+    "xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes": "250000",
+    "xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes": "250000",
+    "xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes": "2000000",
+    "xla_tpu_enable_all_experimental_scheduler_features": "true",
+    "xla_tpu_nd_short_transfer_max_chunks": "2048",
+    "xla_tpu_use_single_sparse_core_for_all_gather_offload": "false",
+    "xla_tpu_use_single_sparse_core_for_all_reduce_offload": "false",
+    "xla_tpu_enable_concurrent_sparse_core_offloading": "true",
+    "xla_tpu_aggressive_opt_barrier_removal": "false",
+    "xla_tpu_enable_sublane_major_scaling_bitcast_fusion": "false",
+    "xla_tpu_disable_sparse_core_collective_offload_remover": "true",
+    "xla_tpu_sparse_core_reduce_scatter_latency_multiplier": "6",
+    "xla_tpu_pcie_bandwidth_multiplier": "0.05",
+    "xla_tpu_enable_sparse_core_hierarchical_reduce_scatter": "true",
+    "xla_tpu_enable_sparse_core_hierarchical_all_reduce": "true",
+    "xla_tpu_enable_reduce_scatter_span_buffer_utilization_optimization": (
+        "true"
+    ),
+    "xla_tpu_enable_sparse_core_reduce_scatter_padding": "true",
+    "xla_sc_tile_tasks_prefetch_ahead": "4",
+    "xla_tpu_scheduler_percent_shared_memory_limit": "112",
+    "xla_jf_rematerialization_percent_shared_memory_limit": "86",
+    "xla_tpu_autofdo": "false",
+}
+
 # Avoid the distributed hangs the enhanced launch barrier causes (b/477673365).
 # torch_tpu already forces this off for distributed runs when the flag is
 # absent; recipes benchmarked with it set explicitly keep it explicit.
 DISABLE_ENHANCED_LAUNCH_BARRIER: FlagMap = {
     "xla_tpu_use_enhanced_launch_barrier": "false",
-}
-
-# Keep ragged-all-to-all on the TensorCore. libtpu offloads it to the SparseCore
-# by default on TPU7x only. torch_tpu compiles an expert-parallel group whose
-# devices form a box of chips smaller than the slice as a TPU subslice program,
-# and libtpu before 0.0.51 doesn't support subslice programs in its SparseCore
-# all-to-all and ragged-all-to-all: every such group away from the slice origin
-# halts or hangs its SparseCores. v5e and v6e already use the TensorCore
-# lowering. expert_parallel_libtpu_flags adds this under expert parallelism on
-# libtpu older than 0.0.51.
-TENSORCORE_RAGGED_ALL_TO_ALL: FlagMap = {
-    "xla_tpu_enable_sparse_core_collective_offload_ragged_all_to_all": "false",
 }
 
 

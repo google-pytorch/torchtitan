@@ -956,6 +956,8 @@ class CPQwen35ConfigTest(parameterized.TestCase):
       ("qwen35_moe_35b_split_tokamax_benchmark_allgather_cp2", "headtail"),
       ("qwen35_moe_35b_split_tokamax_benchmark_ulysses_cp2", None),
       ("qwen35_moe_35b_split_tokamax_benchmark_ulysses_cp2_agrs", None),
+      ("qwen35_moe_397b_64k_ulysses_cp2", None),
+      ("qwen35_moe_397b_64k_allgather_cp2", "headtail"),
   )
   def test_recipes_convert_every_layer(self, recipe, load_balancer):
     cfg = getattr(config_registry, recipe)()
@@ -979,6 +981,32 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     )
     for _, attn, _, _ in attentions:
       self.assertTrue(issubclass(attn.inner_attention._owner, mixin))
+
+  @parameterized.parameters(
+      "qwen35_moe_397b_64k_ulysses_cp2", "qwen35_moe_397b_64k_allgather_cp2"
+  )
+  def test_397b_64k_recipes(self, recipe):
+    cfg = getattr(config_registry, recipe)()
+    self.assertEqual(cfg.training.max_context_length, 65536)
+    self.assertEqual(cfg.training.num_tokens_per_microbatch_per_dp_rank, 65536)
+    self.assertEqual(cfg.parallelism.expert_parallel_degree, 4)
+    self.assertEqual(cfg.tpu_config.ep_token_chunks, 8)
+    # Dropless: no capacity cap, so no route is dropped.
+    self.assertIsNone(cfg.tpu_config.ep_capacity_factor)
+    self.assertIsNone(cfg.tpu_config.ep_chunk_dw_fp32)
+    splash = cfg.splash_attention_kernel
+    self.assertTrue(splash.use_tokamax_splash_attention_kernel)
+    self.assertEqual(splash.sa_num_stacked_q_heads, 16)
+    self.assertTrue(splash.sa_use_fused_bwd_kernel)
+    self.assertEqual(splash.sa_block_q, 128)
+    self.assertEqual(splash.sa_block_kv_compute, 1024)
+    graph_split = cfg.compile.graph_split
+    self.assertEqual(graph_split.forward_layers_per_executable, 2)
+    self.assertEqual(graph_split.backward_layers_per_executable, 2)
+    self.assertEqual(graph_split.backward_partition_mode, "fsdp_pipeline")
+    cp_gated_delta.validate_gated_delta_context_parallel(
+        cfg.model, cfg.parallelism
+    )
 
   def _cp_config(self, *, gated_delta_lb="unset", cp=2, strategy="ulysses"):
     cfg = config_registry.qwen35_debugmodel()
@@ -1020,10 +1048,19 @@ class CPQwen35ConfigTest(parameterized.TestCase):
           cfg.model, cfg.parallelism
       )
 
-  def test_rejects_expert_parallelism(self):
+  def test_allows_expert_parallelism_with_simple_fsdp(self):
     cfg = self._cp_config(gated_delta_lb=None)
     cfg.parallelism.expert_parallel_degree = 2
-    with self.assertRaisesRegex(NotImplementedError, "expert parallelism"):
+    cfg.parallelism.use_simple_fsdp = True
+    cp_gated_delta.validate_gated_delta_context_parallel(
+        cfg.model, cfg.parallelism
+    )
+
+  def test_rejects_expert_parallelism_without_simple_fsdp(self):
+    cfg = self._cp_config(gated_delta_lb=None)
+    cfg.parallelism.expert_parallel_degree = 2
+    cfg.parallelism.use_simple_fsdp = False
+    with self.assertRaisesRegex(NotImplementedError, "SimpleFSDP"):
       cp_gated_delta.validate_gated_delta_context_parallel(
           cfg.model, cfg.parallelism
       )
@@ -1205,6 +1242,49 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     torch.testing.assert_close(extra["cp_full_positions"], tokens % _SEQ_LEN)
     # cp_shard's segment_ids as an explicit input, for the attention layers.
     self.assertIs(extra["cp_full_segment_ids"], full_seg)
+
+  def test_tpu_model_cp_keeps_padding_mask(self):
+    """Under CP the padding mask is CP-sharded and reaches the forward kwargs."""
+    cfg = _small_vocab(config_registry.qwen35_debugmodel_allgather_cp2())
+    with torch.device("cpu"):
+      model = cfg.model.build()
+    owner = cfg.model.first_full_attention_backend._owner
+    tokens = torch.arange(2 * _SEQ_LEN)
+    # The tail of the second sequence is padding.
+    padding_mask = tokens >= 2 * _SEQ_LEN - 3
+    batch = {
+        "input": tokens,
+        "labels": tokens,
+        "positions": tokens % _SEQ_LEN,
+        "padding_mask": padding_mask,
+    }
+
+    def shard(input_dict, input_shardings, *unused_args):
+      # cp_shard shards the tensors that have an input sharding.
+      self.assertIn("padding_mask", input_shardings)
+      self.assertIs(input_dict["padding_mask"], padding_mask)
+      return {
+          k: v.chunk(2)[1] if isinstance(v, torch.Tensor) else v
+          for k, v in input_dict.items()
+      }
+
+    with mock.patch.object(
+        owner, "cp_shard", side_effect=shard
+    ) as cp_shard, mock.patch(
+        "torchtitan.experiments.tpu.qwen3_5.model.annotate_input_spmd_types",
+        side_effect=lambda dims, b, s: b,
+    ):
+      _, _, extra = model.preprocess_inputs(
+          batch,
+          parallel_dims=mock.Mock(cp_enabled=True),
+          parallelism=cfg.parallelism,
+      )
+    cp_shard.assert_called_once()
+    # `forward(..., padding_mask=...)` gets this rank's shard of the mask.
+    self.assertTrue(torch.equal(extra["padding_mask"], padding_mask.chunk(2)[1]))
+    self.assertTrue(extra["padding_mask"].any())
+    # The caller's batch is left as it was.
+    self.assertIs(batch["padding_mask"], padding_mask)
 
   @parameterized.named_parameters(
       ("without_positions", "positions", None, ValueError, "RoPE positions"),

@@ -6,10 +6,13 @@
 
 """Expert parallelism helpers for TPU.
 
-Provides `use_expert_parallel` to configure a model's MoE layers for TPU EP.
+Model configs call `use_expert_parallel` (through
+`use_expert_parallel_from_config`); recipes call `enable_expert_parallel` and
+`tune_expert_parallel`.
 """
 
 import torchtitan.config
+from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
 from torchtitan.experiments.tpu.components.token_dispatcher import TpuAllToAllTokenDispatcher, TpuRoutedExperts
 from torchtitan.models.common.moe import RoutedExperts
@@ -30,10 +33,14 @@ def use_expert_parallel(
     ep_transport: str | None = None,
     scale_before_down_proj: bool | None = None,
     ep_capacity_factor: float | None = None,
+    ep_overflow_mode: str | None = None,
     num_token_chunks: int | None = None,
     max_inflight_chunks: int | None = None,
     accumulate_chunk_weight_grads_fp32: bool | None = None,
+    pack_routing_all_gather: bool | None = None,
     paired_grouped_mm: bool | None = None,
+    roe_3d_tokens: bool | None = None,
+    roe_reduce_block_size: int | None = None,
 ) -> None:
   """Configures a MoE model config for expert parallelism on TPU.
 
@@ -70,6 +77,10 @@ def use_expert_parallel(
       rounded up to a multiple of 1024 (the all-gather and reduce-scatter
       stay full size). ``None`` preserves any factor set on the dispatcher
       (default ``None``, dropless worst-case buffer).
+    ep_overflow_mode: Optional ``"drop"`` or ``"chunked"``: what happens
+      to routes past ``ep_capacity_factor``'s capacity. ``"chunked"`` runs
+      them in extra capacity-sized windows (Ring-of-Experts only), so no
+      route is dropped. ``None`` keeps the dispatcher's mode (``"drop"``).
     num_token_chunks: Optional override for the number of sequence chunks per
       MoE layer on ``TpuRoutedExperts``.
     max_inflight_chunks: Optional override for the maximum simultaneously live
@@ -77,10 +88,19 @@ def use_expert_parallel(
     accumulate_chunk_weight_grads_fp32: Optional override for summing the
       chunked expert weight gradients across token chunks in FP32 (the
       ``TpuRoutedExperts`` default) instead of the weight dtype.
+    pack_routing_all_gather: Optional override for all-gathering Ring-of-Experts
+      top-k expert ids and routing scores once per layer across EP instead of
+      once per token chunk.
     paired_grouped_mm: ``False`` switches paired Pallas grouped matmuls to the
       unpaired kernels under EP; ``None`` or ``True`` leaves the recipe's
       choice. The paired kernel skips rows past the routed count like the
       unpaired ones, so it is safe on EP's static-size receive buffers.
+    roe_3d_tokens: Optional override for running the Ring-of-Experts token
+      all-gather and combine reduce-scatter on the 3D ``[T, D // 128, 128]``
+      token view (``TpuAllToAllTokenDispatcher.Config.roe_3d_tokens``):
+      ``True`` / ``False`` force the 3D / 2D view; ``None`` preserves the
+      dispatcher's setting (by default automatic: 3D when ``D // 128`` is a
+      multiple of the dtype's packed sublane tile).
   """
   if ep_degree > 1:
     # TpuRoutedExperts binds the EP rank buffer in `parallelize`.
@@ -111,6 +131,8 @@ def use_expert_parallel(
         ep_experts.accumulate_chunk_weight_grads_fp32 = (
             accumulate_chunk_weight_grads_fp32
         )
+      if pack_routing_all_gather is not None:
+        ep_experts.pack_routing_all_gather = pack_routing_all_gather
       # Routing weights before W2 pass `row_scale_R`, which only the Pallas
       # grouped matmuls accept (stock `GroupedExperts` has no such argument).
       # Fail at config time, not in the first forward, and leave the kernel
@@ -151,6 +173,12 @@ def use_expert_parallel(
         derive_kwargs = {"ep_transport": chosen_transport}
         if ep_capacity_factor is not None:
           derive_kwargs["ep_capacity_factor"] = ep_capacity_factor
+        if ep_overflow_mode is not None:
+          derive_kwargs["ep_overflow_mode"] = ep_overflow_mode
+        if roe_3d_tokens is not None:
+          derive_kwargs["roe_3d_tokens"] = roe_3d_tokens
+        if roe_reduce_block_size is not None:
+          derive_kwargs["roe_reduce_block_size"] = roe_reduce_block_size
         ep_dispatcher = torchtitan.config.derive(
             dispatcher,
             TpuAllToAllTokenDispatcher.Config,
@@ -164,3 +192,108 @@ def use_expert_parallel(
           parent[field_name] = ep_dispatcher
         else:
           setattr(parent, field_name, ep_dispatcher)
+
+
+def use_expert_parallel_from_config(model_config, config) -> None:
+  """Calls `use_expert_parallel` with a job config's EP settings.
+
+  Passes `config.parallelism.expert_parallel_degree` and every
+  `config.tpu_config.ep_*` field. Called from a model config's
+  `update_from_config`, so the EP command-line flags work on any recipe.
+  A no-op at EP = 1.
+  """
+  tpu_cfg = getattr(config, "tpu_config", None)
+  use_expert_parallel(
+      model_config,
+      ep_degree=config.parallelism.expert_parallel_degree,
+      ep_transport=getattr(tpu_cfg, "ep_transport", None),
+      scale_before_down_proj=getattr(
+          tpu_cfg, "ep_scale_before_down_proj", None
+      ),
+      ep_capacity_factor=getattr(tpu_cfg, "ep_capacity_factor", None),
+      ep_overflow_mode=getattr(tpu_cfg, "ep_overflow_mode", None),
+      num_token_chunks=getattr(tpu_cfg, "ep_token_chunks", None),
+      max_inflight_chunks=getattr(tpu_cfg, "ep_max_inflight_chunks", None),
+      accumulate_chunk_weight_grads_fp32=getattr(
+          tpu_cfg, "ep_chunk_dw_fp32", None
+      ),
+      pack_routing_all_gather=getattr(
+          tpu_cfg, "ep_pack_routing_all_gather", None
+      ),
+      paired_grouped_mm=getattr(tpu_cfg, "ep_paired_grouped_mm", None),
+      roe_3d_tokens=getattr(tpu_cfg, "ep_roe_3d_tokens", None),
+      roe_reduce_block_size=getattr(tpu_cfg, "ep_roe_reduce_block_size", None),
+  )
+
+
+def enable_expert_parallel(cfg, *, ep_degree: int) -> None:
+  """Sets what a TpuGraphTrainer recipe needs to run expert parallelism.
+
+  Sets the EP degree and turns off the compiled gradient norm (it needs a
+  single mesh; the experts live on `(efsdp, ep)`) and FSDP
+  all-reduce-plus-slice (full-world FSDP only). The model config then applies
+  TPU EP with each dispatcher's transport, or `auto`. On the command line the
+  same is `--parallelism.expert_parallel_degree` plus
+  `--compile.no-compile_grad_norm`. `tune_expert_parallel` adds the tuned
+  settings.
+
+  Args:
+    cfg: The `TpuGraphTrainer.Config` recipe to update in place.
+    ep_degree: Must divide the number of routed experts and of FSDP ranks.
+  """
+  cfg.parallelism.expert_parallel_degree = ep_degree
+  cfg.compile.compile_grad_norm = False
+  cfg.compile.fsdp_allreduce_slice_parameter_patterns = ()
+  cfg.compile.fsdp_allreduce_slice_max_input_bytes = 0
+
+
+def tune_expert_parallel(cfg, *, num_token_chunks: int | None = None) -> None:
+  """Adds the tuned EP settings to a graph-split recipe.
+
+  For a recipe that `enable_expert_parallel` has set up:
+
+  - `ep_transport="auto"`: Ring-of-Experts while EP <= top_k, else the ragged
+    all-to-all. Dropless, with the real router.
+  - Routing weights applied before W2 (needs the Pallas grouped matmuls).
+  - `num_token_chunks` chunks per MoE layer: each chunk's dropless expert
+    buffer is 1/C of the layer's, and chunks overlap exchange with compute.
+  - `DEFER_AND_FUSE` eager mode (unless set), to fuse the eager grad norm.
+  - One layer per executable with `by_layer` (a recipe may switch to
+    `fsdp_pipeline` afterwards; it works with EP).
+  - SparseCore offload for the EP and expert-FSDP collectives, gathers and
+    copies on the TensorCore.
+
+  `--parallelism.expert_parallel_degree` changes the EP degree but not the
+  chunk count; pass `--tpu_config.ep_token_chunks` with it.
+
+  Args:
+    cfg: The `TpuGraphTrainer.Config` recipe to update in place.
+    num_token_chunks: Chunks per MoE layer, or `None` for
+      `default_num_token_chunks` of the EP degree.
+
+  Raises:
+    ValueError: If the recipe does not use the graph splitter.
+  """
+  graph_split = cfg.compile.graph_split
+  if not graph_split.enabled:
+    raise ValueError("tune_expert_parallel needs a graph-split recipe")
+  if not cfg.tpu_config.eager_mode:
+    cfg.tpu_config.eager_mode = "DEFER_AND_FUSE"
+  cfg.tpu_config.ep_transport = "auto"
+  cfg.tpu_config.ep_scale_before_down_proj = True
+  cfg.tpu_config.ep_token_chunks = (
+      default_num_token_chunks(cfg.parallelism.expert_parallel_degree)
+      if num_token_chunks is None
+      else num_token_chunks
+  )
+  graph_split.forward_layers_per_executable = 1
+  graph_split.backward_layers_per_executable = 1
+  graph_split.backward_partition_mode = "by_layer"
+  graph_split.pipeline_kinds = None
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags,
+      tpu_flags.SPARSECORE_COLLECTIVE_OFFLOAD,
+      tpu_flags.SPARSECORE_REDUCE_SCATTER_V2,
+      tpu_flags.LAYER_SCHEDULER_FOR_DEPENDENT_COLLECTIVES,
+      tpu_flags.EP_GATHER_COPY_ON_TENSORCORE,
+  )

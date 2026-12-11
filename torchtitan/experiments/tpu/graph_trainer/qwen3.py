@@ -15,6 +15,9 @@ from torchtitan.experiments.graph_trainer.qwen3 import (
     model_registry as graph_trainer_model_registry,
 )
 from torchtitan.experiments.graph_trainer.qwen3.model import GraphTrainerQwen3Model
+from torchtitan.experiments.tpu.components.expert_parallel import (
+    use_expert_parallel_from_config,
+)
 from torchtitan.experiments.tpu.graph_trainer.simple_fsdp import (
     install_tpu_replicate_computation,
 )
@@ -35,7 +38,13 @@ class TpuGraphTrainerQwen3Model(GraphTrainerQwen3Model):
 
     @dataclass(kw_only=True, slots=True)
     class Config(GraphTrainerQwen3Model.Config):
-        pass
+        """GraphTrainer counterpart of `qwen3.model.TpuQwen3Config` (TPU EP)."""
+
+        def update_from_config(self, *, config, **kwargs) -> None:
+            GraphTrainerQwen3Model.Config.update_from_config(
+                self, config=config, **kwargs
+            )
+            use_expert_parallel_from_config(self, config)
 
     def parallelize(
         self,
@@ -57,7 +66,7 @@ class MaxTextTpuGraphTrainerQwen3Model(TpuGraphTrainerQwen3Model):
 
     The GraphTrainer counterpart of ``MaxTextQwen3Config``. The TPU GraphTrainer
     config conversion switches to it when the recipe's model config is a
-    ``MaxTextQwen3Config``; see ``with_maxtext_flops``.
+    ``MaxTextQwen3Config``; see ``with_maxtext_flops``. Keeps the TPU EP wiring.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -88,7 +97,21 @@ def parallelize_qwen3(
     parallel_dims: ParallelDims,
     **kwargs,
 ) -> nn.Module:
-    """Apply the TPU uneven-FSDP policy before setup."""
+    """Apply the TPU uneven-FSDP policy before setup.
+
+    With EP token chunking, also tags ``unshard_weights`` with module FQNs
+    (as Qwen3.5 does), since SimpleFSDP buckets its all-gathers by FQN.
+    """
+    if parallel_dims.ep_enabled and any(
+        getattr(module, "num_token_chunks", 1) > 1 for module in model.modules()
+    ):
+        # Imported here: `graph_trainer.qwen3_5` imports the Qwen3.5 package
+        # and its recipes, which only EP needs.
+        from torchtitan.experiments.tpu.graph_trainer.qwen3_5 import (  # pylint: disable=g-import-not-at-top
+            annotate_expert_unshard_fqns,
+        )
+
+        annotate_expert_unshard_fqns(model)
     configure_qwen_simple_fsdp_shard_dims(model, parallel_dims)
     model = graph_trainer_parallelize_qwen3(
         model,
@@ -121,6 +144,7 @@ def model_registry(
         **{
             field.name: getattr(base, field.name)
             for field in dataclasses.fields(base)
+            if field.init
         }
     )
 

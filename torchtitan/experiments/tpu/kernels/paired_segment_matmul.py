@@ -4,7 +4,10 @@ Calling grouped matmul separately for W1 and W3 reloads the same routed-token
 rows and walks the same expert metadata twice. This kernel keeps the canonical
 weights and outputs separate while sharing that work in forward and dWeight.
 dInput keeps two grouped matmuls, but the second adds into the first's output
-in place instead of materializing a second routed-row tensor, bit-exactly.
+in place instead of materializing a second routed-row tensor, bit-exactly
+(opt-in ``fused_dinput=True``, i.e.
+``TpuGroupedExperts.Config.pallas_paired_grouped_mm_fused_dinput``, fuses both
+into one kernel when the weights fit in VMEM).
 
 The implementation intentionally targets the BF16 Qwen TPU path. It uses full
 N tiles and requires the row count (routed rows plus padding) to be a multiple
@@ -13,6 +16,8 @@ two BF16 output slabs in VMEM, so at large ``K x N`` (Qwen3-235B: 4096 x 1536
 is 105 MB) it tiles K with ``tgmm_tile_k``; the K slabs are independent, each
 re-reads the dOutput rows once.
 """
+
+import logging
 
 import jax
 import jax.numpy as jnp
@@ -23,7 +28,10 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas.ops.tpu.megablox import ops as gmm_ops
 from jax.experimental.pallas.ops.tpu.megablox.gmm import gmm as megablox_gmm
 from torch_tpu._internal import pallas
+from torchtitan.experiments.tpu.kernels import pallas_vmem
 from torchtitan.experiments.tpu.kernels.pallas_naming import call_named
+
+logger = logging.getLogger(__name__)
 
 
 # Keep the paired kernel on MegaBlox's exact metadata and boundary-mask
@@ -264,12 +272,145 @@ def _accumulate_dinput(dout, rhs, existing, group_sizes, *, tile_m):
     )(group_metadata, group_offset, dout, rhs, existing)
 
 
-def _dinput(dout1, dout3, rhs1, rhs3, group_sizes, *, tile_m):
+def _paired_dinput_fits(dout1, rhs1, *, tile_m) -> bool:
+    """Whether ``_paired_dinput``'s double-buffered blocks fit in scoped VMEM.
+
+    The kernel keeps whole ``(k, n)`` expert weights resident (no k/n tiling):
+    two ``(tile_m, n)`` dOutput tiles, two ``(k, n)`` weights and one
+    ``(tile_m, k)`` output, each double-buffered, plus FP32 partials. This is
+    an approximate estimate (Mosaic's actual allocation may differ), so it
+    must fit in 75% of the ``pallas_vmem.vmem_limit_bytes()`` the kernel
+    requests, leaving a 25% margin.
+    """
+    _, n = dout1.shape
+    k = rhs1.shape[1]
+    itemsize = jnp.dtype(dout1.dtype).itemsize
+    blocks = 2 * (2 * tile_m * n + 2 * k * n + tile_m * k) * itemsize
+    partials = 3 * tile_m * k * 4
+    return blocks + partials <= (3 * pallas_vmem.vmem_limit_bytes()) // 4
+
+
+_warned_paired_dinput_fallback = False
+
+
+def _warn_paired_dinput_fallback(dout1, rhs1, *, tile_m) -> None:
+    """Logs once that ``fused_dinput=True`` fell back to the two-step path."""
+    global _warned_paired_dinput_fallback
+    if _warned_paired_dinput_fallback:
+        return
+    _warned_paired_dinput_fallback = True
+    logger.warning(
+        "pallas_paired_grouped_mm_fused_dinput: the fused dInput kernel's "
+        "blocks do not fit in VMEM (tile_m=%d, n=%d, k=%d); using the "
+        "two-step dInput instead.",
+        tile_m,
+        dout1.shape[1],
+        rhs1.shape[1],
+    )
+
+
+def _paired_dinput(dout1, dout3, rhs1, rhs3, group_sizes, *, tile_m):
+    """Fused ``bf16(bf16(dout1 @ rhs1^T) + bf16(dout3 @ rhs3^T))``.
+
+    Same rounding as ``_dinput``'s two-step path, so results are bit-identical;
+    it reads the dOutput rows and writes dInput once instead of twice.
+    """
+    m, n = dout1.shape
+    groups, k, _ = rhs1.shape
+    group_metadata, num_active_tiles = _metadata(
+        group_sizes,
+        m=m,
+        tile_m=tile_m,
+        groups=groups,
+        visit_empty_groups=False,
+    )
+    group_offset = jnp.array([0], dtype=jnp.int32)
+
+    def kernel(group_metadata, group_offset, dout1, dout3, rhs1, rhs3, out):
+        del group_offset
+        _, _, m_tile_ids = group_metadata
+        grid_id = pl.program_id(1)
+        prev_grid_id = jnp.where(grid_id > 0, grid_id - 1, 0)
+        first_visit = jnp.logical_or(
+            grid_id == 0, m_tile_ids[grid_id] != m_tile_ids[prev_grid_id]
+        )
+
+        @pl.when(first_visit)
+        def _zero_out():
+            out[...] = jnp.zeros_like(out)
+
+        g1 = lax.dot_general(
+            dout1[...],
+            rhs1[...],
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        g3 = lax.dot_general(
+            dout3[...],
+            rhs3[...],
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        # Round each term to the output dtype first, as the two-step path does.
+        acc = g1.astype(out.dtype).astype(jnp.float32)
+        acc = acc + g3.astype(out.dtype).astype(jnp.float32)
+        mask = _get_store_mask(
+            grid_id=grid_id,
+            group_metadata=group_metadata,
+            tm=tile_m,
+            tn=k,
+        )
+        # `_zero_out` cleared the tile on its first visit and each row belongs
+        # to one group, so rows where `mask` is True are still zero here.
+        current = out[...].astype(jnp.float32)
+        out[...] = lax.select(mask[...], acc, current).astype(out.dtype)
+
+    def row_indices(n_i, grid_id, k_i, group_metadata, group_offset):
+        del n_i, k_i, group_offset
+        return group_metadata[2][grid_id], 0
+
+    def rhs_indices(n_i, grid_id, k_i, group_metadata, group_offset):
+        del n_i, k_i, group_offset
+        return group_metadata[1][grid_id], 0, 0
+
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((m, k), dout1.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=[
+                pl.BlockSpec((tile_m, n), row_indices),
+                pl.BlockSpec((tile_m, n), row_indices),
+                pl.BlockSpec((None, k, n), rhs_indices),
+                pl.BlockSpec((None, k, n), rhs_indices),
+            ],
+            out_specs=pl.BlockSpec((tile_m, k), row_indices),
+            grid=(1, num_active_tiles, 1),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel", "arbitrary", "arbitrary"),
+            vmem_limit_bytes=pallas_vmem.vmem_limit_bytes(),
+        ),
+        name="moe_gmm_w13_dgrad",
+    )(group_metadata, group_offset, dout1, dout3, rhs1, rhs3)
+
+
+def _dinput(
+    dout1, dout3, rhs1, rhs3, group_sizes, *, tile_m, fused_dinput=False
+):
     """dInput = dout1 @ W1^T + dout3 @ W3^T, the second term added in place.
 
     Both terms are rounded to BF16 before the add, exactly as when two MegaBlox
     GMMs produced them and XLA added the outputs, so the result is bit-identical.
+    ``fused_dinput=True`` fuses both terms into ``_paired_dinput`` when its
+    blocks fit in VMEM.
     """
+    if fused_dinput:
+        if _paired_dinput_fits(dout1, rhs1, tile_m=tile_m):
+            return _paired_dinput(
+                dout1, dout3, rhs1, rhs3, group_sizes, tile_m=tile_m
+            )
+        _warn_paired_dinput_fallback(dout1, rhs1, tile_m=tile_m)
     k, n = rhs1.shape[1:]
     grad_lhs = call_named(
         megablox_gmm,
@@ -451,8 +592,9 @@ def _paired_grouped_mm_fwd(
     tile_m: int,
     tgmm_tile_m: int,
     tgmm_tile_k: int,
+    fused_dinput: bool,
 ) -> tuple[jax.Array, jax.Array]:
-    del tgmm_tile_m, tgmm_tile_k
+    del tgmm_tile_m, tgmm_tile_k, fused_dinput
     return _paired_forward(lhs, rhs1, rhs3, group_sizes, tile_m=tile_m)
 
 
@@ -467,9 +609,16 @@ def _paired_grouped_mm_bwd(
     tile_m: int,
     tgmm_tile_m: int,
     tgmm_tile_k: int,
+    fused_dinput: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     grad_lhs = _dinput(
-        dout1, dout3, rhs1, rhs3, group_sizes, tile_m=tile_m
+        dout1,
+        dout3,
+        rhs1,
+        rhs3,
+        group_sizes,
+        tile_m=tile_m,
+        fused_dinput=fused_dinput,
     )
     grad_rhs1, grad_rhs3 = _paired_dweight(
         lhs, dout1, dout3, group_sizes, tile_m=tgmm_tile_m, tile_k=tgmm_tile_k
@@ -479,11 +628,21 @@ def _paired_grouped_mm_bwd(
 
 def _setup_context(ctx, inputs, output):
     del output
-    lhs, rhs1, rhs3, group_sizes, tile_m, tgmm_tile_m, tgmm_tile_k = inputs
+    (
+        lhs,
+        rhs1,
+        rhs3,
+        group_sizes,
+        tile_m,
+        tgmm_tile_m,
+        tgmm_tile_k,
+        fused_dinput,
+    ) = inputs
     ctx.save_for_backward(lhs, rhs1, rhs3, group_sizes)
     ctx.tile_m = tile_m
     ctx.tgmm_tile_m = tgmm_tile_m
     ctx.tgmm_tile_k = tgmm_tile_k
+    ctx.fused_dinput = fused_dinput
 
 
 def _backward(ctx, grad_output1, grad_output3):
@@ -498,8 +657,9 @@ def _backward(ctx, grad_output1, grad_output3):
         ctx.tile_m,
         ctx.tgmm_tile_m,
         ctx.tgmm_tile_k,
+        ctx.fused_dinput,
     )
-    return grad_lhs, grad_rhs1, grad_rhs3, None, None, None, None
+    return grad_lhs, grad_rhs1, grad_rhs3, None, None, None, None, None
 
 
 _paired_grouped_mm_fwd.register_autograd(_backward, setup_context=_setup_context)
@@ -514,6 +674,7 @@ def paired_segment_matmul_pallas_2d(
     tile_m: int = 1024,
     tgmm_tile_m: int = 128,
     tgmm_tile_k: int = 0,
+    fused_dinput: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply two equal-shaped expert projections while sharing lhs loads.
 
@@ -523,14 +684,23 @@ def paired_segment_matmul_pallas_2d(
     ``sum(group_sizes)`` are skipped and left unwritten. Rows past
     ``sum(group_sizes)`` add nothing to dWeight, and their dInput rows are
     unspecified. ``tgmm_tile_k`` (0 = full K) tiles the dWeight kernel's K
-    dimension to bound its VMEM footprint.
+    dimension to bound its VMEM footprint. ``fused_dinput`` computes dInput
+    with one paired kernel instead of two grouped matmuls when the expert
+    weights fit in VMEM (bit-identical; falls back to two otherwise).
     """
     if rhs1.shape != rhs3.shape:
         raise ValueError("Paired grouped matmul weights must have equal shapes")
     if group_sizes.dtype != torch.int32:
         group_sizes = group_sizes.to(torch.int32)
     return _paired_grouped_mm_fwd(
-        lhs, rhs1, rhs3, group_sizes, tile_m, tgmm_tile_m, tgmm_tile_k
+        lhs,
+        rhs1,
+        rhs3,
+        group_sizes,
+        tile_m,
+        tgmm_tile_m,
+        tgmm_tile_k,
+        fused_dinput,
     )
 
 

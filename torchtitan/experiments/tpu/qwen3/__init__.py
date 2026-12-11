@@ -5,10 +5,11 @@ from .infra.parallelize import parallelize_qwen3
 
 from torchtitan.models.qwen3.model import Qwen3Model
 
-from .model import MaxTextQwen3Config
+from .model import MaxTextQwen3Config, TpuQwen3Config
 
 __all__ = [
     "MaxTextQwen3Config",
+    "TpuQwen3Config",
     "parallelize_qwen3",
     "qwen3_configs",
     "model_registry",
@@ -96,7 +97,11 @@ qwen3_configs = {
 
 # The TPU lane used to special-case 8B here to build separate Q/K/V projections;
 # it now takes upstream's fused QKV (packed by TpuPackedQKVConverter in the
-# recipes), so the upstream registry is used as is.
-model_registry = qwen3_models.model_registry
+# recipes), so this only swaps the model config for `TpuQwen3Config`.
+def model_registry(flavor: str, **kwargs):
+  """Upstream's Qwen3 ``model_registry``, with a ``TpuQwen3Config`` (TPU EP)."""
+  spec = qwen3_models.model_registry(flavor, **kwargs)
+  spec.model = TpuQwen3Config.from_qwen3(spec.model)
+  return spec
 
 from .config_registry import *

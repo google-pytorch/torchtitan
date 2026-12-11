@@ -4,14 +4,18 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import dataclasses
+
 import torchtitan.models.common as common_models
 import torchtitan.models.deepseek_v3 as deepseek_v3_models
-def parallelize_deepseekv3(model, **kwargs):
-  return model.parallelize(**kwargs)
+from torchtitan.experiments.tpu.deepseek_v3.infra.parallelize import parallelize_deepseekv3
+from torchtitan.experiments.tpu.deepseek_v3.model import TpuDeepSeekV3Config
 
 __all__ = [
+    "TpuDeepSeekV3Config",
     "parallelize_deepseekv3",
     "deepseekv3_configs",
+    "model_registry",
 ]
 
 
@@ -154,6 +158,38 @@ def _upstream_flavor(flavor: str, attn_backend: str):
       moe_comm_backend="standard",
       seq_len=max_context_length,
   )
+
+
+def model_registry(
+    flavor: str,
+    *,
+    seq_len: int | None = None,
+    attn_backend: str = "sdpa",
+    converters: list | None = None,
+) -> TpuDeepSeekV3Config:
+  """Upstream's DeepSeek-V3 spec, built for TPU.
+
+  Differs from ``torchtitan.models.deepseek_v3.model_registry`` in two ways:
+  attention defaults to ``"sdpa"``, whose ``ScaledDotProductInnerAttention``
+  the Splash / Tokamax patch replaces (TPU has no flex attention lowering),
+  and the parallelizer is the TPU one, which adds the SimpleFSDP path.
+
+  Args:
+    flavor: An upstream flavor (``debugmodel``, ``16B``, ``236B``, ``671B``).
+    seq_len: Context length; defaults to the flavor's maximum.
+    attn_backend: Upstream attention backend name.
+    converters: Model config converters (e.g. the TPU MoE converters).
+
+  Returns:
+    The model spec.
+  """
+  config = deepseek_v3_models.model_registry(
+      flavor,
+      seq_len=seq_len,
+      attn_backend=attn_backend,
+      converters=converters,
+  )
+  return TpuDeepSeekV3Config.from_dsv3(config)
 
 
 deepseekv3_configs = {

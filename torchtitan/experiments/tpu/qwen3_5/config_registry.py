@@ -987,9 +987,9 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   training. See `qwen35_moe_397b_4k_ep16_dropless_benchmark` for dropless EP
   with the real router.
 
-  Measured on TPU7x-4x4x8 (128 chips) on `main`: 3.020 s/step (5,425
-  tokens/s/chip, 24.64% MFU, 46.2 GiB HBM) with Dual-SC pinning (#355) and
-  separate w1/w3; fused w13 saves a further ~20 ms/step and ~0.5 GiB HBM.
+  Measured on TPU7x-4x4x8 (128 chips) on `main`: 3.170 s/step (5,168
+  tokens/s/chip, 23.51% MFU, 45.4 GiB HBM) standalone, and 3.000 s/step
+  (5,461 tokens/s/chip, 24.80% MFU, 45.4 GiB HBM) with Dual-SC pinning (#355).
   """
   cfg = _qwen35_moe_397b_4k_ep16_scan()
   cfg.debug.moe_force_load_balance = True

@@ -32,6 +32,7 @@ from torchtitan.config.manager import ConfigManager
 from torchtitan.config.override import apply_overrides
 from torchtitan.config.override import OverrideConfig
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
+from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.experiments.tpu.testing import base_device_test
 from torchtitan.experiments.tpu.testing import test_utils
 from torchtitan.experiments.tpu import tpu_flags
@@ -343,6 +344,11 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         if param.grad is not None
     }
     expected_tt_grads = adapter.from_hf(hf_grads)
+    # HF has separate gate/up grads; fold them into the fused w13 layout with
+    # the same merge the load hook applies to weights (upstream 150c4f73).
+    for name, module in tt_model.named_modules():
+      if isinstance(module, FeedForward):
+        module._merge_w13_on_load(module, expected_tt_grads, f"{name}.")
     if tt_config.enable_weight_tying:
       expected_tt_grads.pop("lm_head.weight", None)
 
@@ -2742,6 +2748,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         RoutedExperts,
         TokenChoiceTopKRouter,
     )
+    from torchtitan.models.common.activation import Sigmoid
     from torchtitan.models.common.linear import RouterGateLinear
     from torchtitan.models.common.token_dispatcher import LocalTokenDispatcher
 
@@ -2764,6 +2771,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         num_experts=4,
         top_k=2,
         gate=RouterGateLinear.Config(in_features=16, out_features=4),
+        score_func=Sigmoid.Config(),
     )
     self.assertFalse(router_cfg.build().vpu_gather_bwd)
     router_cfg.vpu_gather_bwd = True
@@ -2784,10 +2792,13 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     moe_cfg = MoE.Config(
         num_experts=4,
         load_balance_coeff=1e-3,
+        # The padding skip (sentinel expert id, zeroed rows) is opt-in.
+        skip_padding_tokens=True,
         router=TokenChoiceTopKRouter.Config(
             num_experts=4,
             top_k=2,
             gate=RouterGateLinear.Config(in_features=16, out_features=4),
+            score_func=Sigmoid.Config(),
         ),
         routed_experts=RoutedExperts.Config(
             inner_experts=GroupedExperts.Config(
@@ -2804,7 +2815,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     with torch.no_grad():
       for p in moe.parameters():
         p.normal_(0.0, 0.1)
-    moe.tokens_per_expert_E.zero_()
+    moe.router.tokens_per_expert_E.zero_()
     x = torch.randn(6, 16, requires_grad=True)
     padding_mask = torch.tensor([False, False, False, False, True, True])
     with self.assertRaisesRegex(ValueError, "dtype bool"):
@@ -2812,15 +2823,40 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     out = moe(x, padding_mask_T=padding_mask)
     self.assertEqual(float(out[4:].abs().max().item()), 0.0)
     # 4 valid tokens * top_k=2 = 8 routed assignments (2 padded tokens skipped).
-    self.assertEqual(float(moe.tokens_per_expert_E.sum().item()), 8.0)
+    self.assertEqual(float(moe.router.tokens_per_expert_E.sum().item()), 8.0)
     out.sum().backward()
     self.assertEqual(float(x.grad[4:].abs().max().item()), 0.0)
     # Padding must not perturb the real tokens (upstream LocalTokenDispatcher
     # on CPU; the TPU dispatcher and _ScaleRouteWeights are not exercised).
-    moe.tokens_per_expert_E.zero_()
+    moe.router.tokens_per_expert_E.zero_()
     ref = moe(x.detach()[:4])
     torch.testing.assert_close(out[:4].detach(), ref.detach())
-    self.assertEqual(float(moe.tokens_per_expert_E.sum().item()), 8.0)
+    self.assertEqual(float(moe.router.tokens_per_expert_E.sum().item()), 8.0)
+
+    # Without the opt-in the mask only drops padding from the counts: padded
+    # rows are still dispatched and computed, as upstream does.
+    moe_cfg.skip_padding_tokens = False
+    counting = moe_cfg.build().train()
+    counting.load_state_dict(moe.state_dict())
+    counting.router.tokens_per_expert_E.zero_()
+    counted = counting(x.detach(), padding_mask_T=padding_mask)
+    self.assertEqual(
+        float(counting.router.tokens_per_expert_E.sum().item()), 8.0
+    )
+    self.assertGreater(float(counted[4:].abs().max().item()), 0.0)
+    torch.testing.assert_close(counted[:4], ref.detach())
+    # A mask with one entry per token but another shape is reshaped to the
+    # token axis, with or without the opt-in.
+    counting.router.tokens_per_expert_E.zero_()
+    reshaped = counting(x.detach(), padding_mask_T=padding_mask.view(2, 3))
+    torch.testing.assert_close(reshaped, counted, rtol=0, atol=0)
+    self.assertEqual(
+        float(counting.router.tokens_per_expert_E.sum().item()), 8.0
+    )
+    with self.assertRaisesRegex(ValueError, "one entry per token"):
+      counting(x.detach(), padding_mask_T=padding_mask[:5])
+    with self.assertRaisesRegex(ValueError, "dtype bool"):
+      counting(x.detach(), padding_mask_T=padding_mask.int())
 
   def test_moe_recipe_uses_tpu_router(self):
     """The TPU MoE converters select the TPU router, with the VPU gather off."""

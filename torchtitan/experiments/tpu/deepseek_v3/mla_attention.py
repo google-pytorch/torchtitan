@@ -22,6 +22,7 @@ import spmd_types as spmd
 import torch
 
 from torchtitan.config import derive
+from torchtitan.config.transform import ModelConfigConverter
 from torchtitan.experiments.tpu.components.unflatten_shim import (
     get_unflatten_seq_len,
 )
@@ -31,7 +32,6 @@ from torchtitan.experiments.tpu.distributed.cp_attention import (
 from torchtitan.models.common.attention import AttentionMasksType
 from torchtitan.models.common.rope import ComplexRoPE
 from torchtitan.models.deepseek_v3.model import Attention
-from torchtitan.protocols.model import ModelConfigConverter
 
 
 class TpuMLAAttention(Attention):

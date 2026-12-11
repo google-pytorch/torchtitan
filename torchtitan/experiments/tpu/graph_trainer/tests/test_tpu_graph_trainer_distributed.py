@@ -13,7 +13,7 @@ import torch
 import torch.multiprocessing as mp
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
-from torchtitan.components import metrics
+from torchtitan.observability import metrics
 from torchtitan.experiments.graph_trainer import make_fx_tracer
 from torchtitan.experiments.graph_trainer.simple_fsdp import data_parallel
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
@@ -390,7 +390,7 @@ class TpuGraphTrainerDistributedTest(
       # 128-token sliding window, so the sliding layers actually mask; the
       # token budget keeps 4 sequences per rank. Plain SDPA: Splash/tokamax
       # parity on Gemma 4 is its own PR. No scan case: the sliding (head_dim
-      # 32, FusedQKVLinear) and global (head_dim 64, FusedQKVLinearKeqV)
+      # 32, QKVLinear) and global (head_dim 64, QKVLinearKeqV)
       # layers cannot be stacked. No TP case: the wrapper is SimpleFSDP/HSDP
       # only.
       dict(

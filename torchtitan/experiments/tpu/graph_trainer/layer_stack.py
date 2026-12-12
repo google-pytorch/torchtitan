@@ -85,6 +85,7 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
     LAYER_OUTPUT,
 )
+from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.moe import MoE
 from torchtitan.protocols.module import Module
@@ -755,6 +756,24 @@ def check_layers_are_stackable(layers: nn.ModuleDict, period: int = 1) -> None:
                 "(https://github.com/google-pytorch/torchtitan/issues/22); "
                 "drop --compile.use-scan-layers, or set "
                 "load_balance_coeff to None."
+            )
+        # `AuxLoss.inject` adds the logged value to the loss's `instance_acc`
+        # buffer in the forward, and a scan body cannot write a tensor it
+        # closed over (`MoELoadBalanceAuxLoss` drops the buffer for this
+        # reason, models/common/moe.py:203-208).
+        logging_aux_losses = sorted(
+            {
+                type(m).__name__
+                for m in layer.modules()
+                if isinstance(m, AuxLoss) and "instance_acc" in m._buffers
+            }
+        )
+        if logging_aux_losses:
+            raise ValueError(
+                f"layer {key} holds {logging_aux_losses}, which log their value "
+                "by writing a buffer in the forward, and a scan body cannot "
+                "write a buffer. Drop --compile.use-scan-layers, or turn the "
+                "loss off (DeepSeek-V3.2: indexer_loss=None)."
             )
         got = specs[i]
         if got != template:

@@ -81,10 +81,9 @@ def _forbid_position_all_gathers():
 
 @contextlib.contextmanager
 def _patched_cp(ranks: _Ranks, traced: bool):
-  """``_emulated_cp_group`` plus the CP group lookup of ``cp_gated_delta``."""
-  with _emulated_cp_group(ranks, traced), mock.patch.object(
-      cp_gated_delta, "spmd_mesh_group", lambda axis: ranks.group()
-  ):
+  """``_emulated_cp_group``, which also patches the CP group lookup the
+  GatedDeltaNet shares with the CP attention (``module_cp_group``)."""
+  with _emulated_cp_group(ranks, traced):
     yield
 
 
@@ -274,7 +273,7 @@ class CompiledCPGatedDeltaNetTest(parameterized.TestCase):
     _reset_cp_state(self)
     self.enter_context(
         mock.patch.object(
-            cp_gated_delta, "spmd_mesh_group", lambda axis: dist.group.WORLD
+            cp_attention, "spmd_mesh_group", lambda axis: dist.group.WORLD
         )
     )
 
@@ -410,8 +409,13 @@ class CompiledCPGatedDeltaNetTest(parameterized.TestCase):
 
 
 def _cp_parallel_dims(rank: int, mesh: bool = True):
-  """``parallel_dims`` with CP on, and a CP mesh at ``rank`` if ``mesh``."""
-  cp_mesh = types.SimpleNamespace(get_local_rank=lambda: rank)
+  """``parallel_dims`` with CP on, and a CP mesh at ``rank`` if ``mesh``.
+
+  The mesh's group is the default process group (``module_cp_group``).
+  """
+  cp_mesh = types.SimpleNamespace(
+      get_local_rank=lambda: rank, get_group=lambda: dist.group.WORLD
+  )
   dims = types.SimpleNamespace(cp_enabled=True)
   if mesh:
     dims.get_optional_mesh = lambda name: cp_mesh if name == "cp" else None
@@ -820,9 +824,6 @@ class CompiledAllGatherReduceScatterGatedDeltaNetTest(parameterized.TestCase):
     self.enter_context(
         mock.patch.object(cp_attention, "spmd_mesh_group", world)
     )
-    self.enter_context(
-        mock.patch.object(cp_gated_delta, "spmd_mesh_group", world)
-    )
 
   @parameterized.parameters(None, "headtail")
   def test_one_graph_one_wait_per_collective(self, load_balancer):
@@ -895,7 +896,7 @@ class AllGatherReduceScatterChecksTest(absltest.TestCase):
     # The checks run before the group is used.
     self.enter_context(
         mock.patch.object(
-            cp_gated_delta, "spmd_mesh_group", lambda axis: object()
+            cp_attention, "spmd_mesh_group", lambda axis: object()
         )
     )
     model_cfg = GatedDeltaNetContextParallelTransform(

@@ -553,16 +553,19 @@ def deepseek_v3_671b_fsdp_scan_4x8x8() -> TpuGraphTrainer.Config:
   return config
 
 
-def _use_mla_splash_kernel(config: TPUTrainerConfig) -> None:
+def _use_mla_splash_kernel(
+    config: TPUTrainerConfig, save_output_fp8: bool = False
+) -> None:
   """Run MLA attention on the packed-q MLA Splash kernel (TpuMLAAttention).
 
   The kernel reads ``wq_b`` / ``wkv_b`` outputs as they are and ropes q_pe
   in VMEM, so the q/k concat, k_pe broadcast and [B, H, S, D] transposes the
   Tokamax path needs are gone. Same parameters and state dict.
+  ``save_output_fp8``: see ``TpuMLAAttention.Config``.
   """
   assert config.model_spec is not None
   config.model_spec.model = TpuMLAAttentionConverter(
-      TpuMLAAttentionConverter.Config()
+      TpuMLAAttentionConverter.Config(save_output_fp8=save_output_fp8)
   ).convert(config.model_spec.model)
 
 
@@ -570,6 +573,20 @@ def deepseek_v3_671b_proxy_scan_mla() -> TpuGraphTrainer.Config:
   """``deepseek_v3_671b_proxy_scan`` (TPU v6e-8) with the MLA Splash kernel."""
   config = deepseek_v3_671b_proxy_scan()
   _use_mla_splash_kernel(config)
+  return config
+
+
+def deepseek_v3_671b_proxy_scan_mla_attn_fp8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_scan_mla`` saving the attention output in e4m3.
+
+  Each layer keeps the MLA kernel's output (e4m3, one scale per token and
+  head) and LSE for backward instead of replaying the Splash forward; the rest
+  of the layer is still recomputed from its offloaded input.
+  """
+  config = deepseek_v3_671b_proxy_scan()
+  _use_mla_splash_kernel(config, save_output_fp8=True)
+  config.compile.memory_policy = "tpu_selective_and_offload"
+  config.compile.save_regions = ("attention.inner_attention",)
   return config
 
 

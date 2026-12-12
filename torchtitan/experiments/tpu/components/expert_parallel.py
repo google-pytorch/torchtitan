@@ -108,15 +108,20 @@ def use_expert_parallel(
       through the Ring-of-Experts routing sort
       (``TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales``); ``None``
       preserves the dispatcher's setting.
-    router_vpu_gather: ``True`` selects the routers' top-k scores with VPU
-      masks in both passes (``TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd``);
-      ``None`` or ``False`` leaves the routers unchanged.
+    router_vpu_gather: Optional override for selecting the routers' top-k
+      scores with VPU masks (``TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd``,
+      which implies the backward one): ``True`` / ``False`` force it on / off;
+      ``None`` preserves the recipe's routers.
   """
-  if ep_degree > 1 and router_vpu_gather:
+  if ep_degree > 1 and router_vpu_gather is not None:
     for _, router, parent, field_name in list(
         model_config.traverse(TokenChoiceTopKRouter.Config)
     ):
-      replacement = to_tpu_router_config(router, vpu_gather_fwd=True)
+      if not router_vpu_gather and not getattr(router, "vpu_gather_fwd", False):
+        continue  # Already off; keep the router's type.
+      replacement = to_tpu_router_config(
+          router, vpu_gather_fwd=router_vpu_gather
+      )
       if isinstance(parent, list):
         parent[field_name] = replacement
       else:

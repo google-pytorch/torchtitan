@@ -551,6 +551,13 @@ def test_use_expert_parallel_sets_router_vpu_gather():
     router = root.router.build()
     assert router.vpu_gather_fwd and router.vpu_gather_bwd
 
+    # `False` overrides a recipe that turned it on; `None` keeps the recipe's.
+    use_expert_parallel(root, ep_degree=2, router_vpu_gather=None)
+    assert root.router.vpu_gather_fwd
+    use_expert_parallel(root, ep_degree=2, router_vpu_gather=False)
+    assert isinstance(root.router, TpuTokenChoiceTopKRouter.Config)
+    assert not root.router.vpu_gather_fwd
+
 
 @pytest.mark.parametrize("reuse_inverse", [False, True])
 def test_local_dispatch_padding_mask_sentinel(reuse_inverse):

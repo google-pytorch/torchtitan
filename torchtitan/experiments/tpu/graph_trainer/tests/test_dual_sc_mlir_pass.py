@@ -10,7 +10,9 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -655,6 +657,9 @@ class DualScMlirPassTest(unittest.TestCase):
       only_bf16 = False
       pin_ops = ("ag", "ep_rs")
       offload_small_ep_rs = True
+      fsdp_group_sizes_auto = True
+      layout_pin = "outer"
+      layout_pin_min_bytes = 4096
 
     pin_cfg = _MOD.DualScPinConfig.from_config(_FakeConfig())
     self.assertEqual(pin_cfg.ep_group_size, 16)
@@ -665,6 +670,11 @@ class DualScMlirPassTest(unittest.TestCase):
     self.assertFalse(pin_cfg.pin_rs)
     self.assertTrue(pin_cfg.pin_ep_rs)
     self.assertTrue(pin_cfg.offload_small_ep_rs)
+    self.assertTrue(pin_cfg.fsdp_group_sizes_auto)
+    self.assertEqual(pin_cfg.layout_pin, "outer")
+    self.assertEqual(pin_cfg.layout_pin_min_bytes, 4096)
+    with self.assertRaisesRegex(ValueError, "layout_pin"):
+      _MOD.DualScPinConfig(layout_pin="inner")
 
   def test_resolve_da_rejects_partial_subgroup_without_full_partition(self):
     mlir = (
@@ -687,6 +697,449 @@ class DualScMlirPassTest(unittest.TestCase):
     )
     self.assertFalse(da_info["verified"])
     self.assertEqual(resolved_mlir, mlir)
+
+
+def _rg_attr(rows) -> str:
+  body = ", ".join("[" + ", ".join(str(x) for x in r) + "]" for r in rows)
+  return f"dense<[{body}]> : tensor<{len(rows)}x{len(rows[0])}xi64>"
+
+
+def _collective_lines(kind, res, arg, in_ty, out_ty, dim, rows, handle) -> str:
+  if kind == "ag":
+    return (
+        f'    {res} = "stablehlo.all_gather"({arg}) <{{all_gather_dim = {dim} '
+        ": i64, channel_handle = #stablehlo.channel_handle<handle = "
+        f"{handle}, type = 1>, replica_groups = {_rg_attr(rows)}, "
+        f"use_global_device_ids}}> : ({in_ty}) -> {out_ty}\n"
+    )
+  return (
+      f'    {res} = "stablehlo.reduce_scatter"({arg}) <{{'
+      f"channel_handle = #stablehlo.channel_handle<handle = {handle}, "
+      f"type = 1>, replica_groups = {_rg_attr(rows)}, "
+      f"scatter_dimension = {dim} : i64, use_global_device_ids}}> ({{\n"
+      "    ^bb0(%x: tensor<bf16>, %y: tensor<bf16>):\n"
+      "      %z = stablehlo.add %x, %y : tensor<bf16>\n"
+      "      stablehlo.return %z : tensor<bf16>\n"
+      f"    }}) : ({in_ty}) -> {out_ty}\n"
+  )
+
+
+def _module(ops) -> str:
+  """Builds ``@main`` from ``(kind, in_ty, out_ty, dim, rows)``; arg i -> %i."""
+  args = ", ".join(f"%a{i}: {op[1]}" for i, op in enumerate(ops))
+  outs = ", ".join(op[2] for op in ops)
+  body = "".join(
+      _collective_lines(kind, f"%{i}", f"%a{i}", in_ty, out_ty, dim, rg, i + 1)
+      for i, (kind, in_ty, out_ty, dim, rg) in enumerate(ops)
+  )
+  rets = ", ".join(f"%{i}" for i in range(len(ops)))
+  return (
+      "module @test {\n"
+      f"  func.func public @main({args}) -> ({outs}) {{\n"
+      f"{body}"
+      f"    return {rets} : {outs}\n"
+      "  }\n"
+      "}\n"
+  )
+
+
+def _is_layout_constraint(ir, op) -> bool:
+  return (
+      op.name == "stablehlo.custom_call"
+      and ir.StringAttr(op.attributes["call_target_name"]).value
+      == "LayoutConstraint"
+  )
+
+
+def _summarize_calls(rewritten: str) -> dict[int, tuple[str, bool, list[str]]]:
+  """Maps ``@main`` arg index -> (callee, caller-side pinned, helper op names).
+
+  Helper op names list ``LayoutConstraint`` for pinning custom_calls.
+  """
+  ir, func, ctx, module = _parse_and_verify(rewritten)
+  with ctx:
+    funcs = _funcs_by_name(ir, func, module)
+    main = funcs["main"]
+    main_args = list(main.entry_block.arguments)
+    main_ops = [op.operation for op in main.entry_block.operations]
+    out = {}
+    for i, op in enumerate(main_ops):
+      if op.name != "func.call":
+        continue
+      callee = ir.FlatSymbolRefAttr(op.attributes["callee"]).value
+      call_in = op.operands[0]
+      pinned = False
+      if call_in not in main_args:
+        lc_in = getattr(call_in.owner, "operation", call_in.owner)
+        assert _is_layout_constraint(ir, lc_in)
+        call_in = lc_in.operands[0]
+        nxt = main_ops[i + 1]
+        assert _is_layout_constraint(ir, nxt)
+        assert nxt.operands[0] == op.results[0]
+        pinned = True
+      helper_ops = [
+          "LayoutConstraint" if _is_layout_constraint(ir, h.operation)
+          else h.operation.name
+          for h in funcs[callee].entry_block.operations
+      ]
+      out[main_args.index(call_in)] = (callee, pinned, helper_ops)
+    return out
+
+
+# 256 ranks = efsdp 16 x ep 16 (e.g. 128 TPU7x chips): EP groups are rows of the
+# rank grid, expert-FSDP groups are its columns.
+_EP_ROWS = [[16 * r + c for c in range(16)] for r in range(16)]
+_EFSDP_ROWS = [[16 * r + c for r in range(16)] for c in range(16)]
+_EP_EFSDP_OPS = [
+    ("ag", "tensor<64x1024xbf16>", "tensor<1024x1024xbf16>", 0, _EP_ROWS),
+    ("ag", "tensor<64x1024xbf16>", "tensor<1024x1024xbf16>", 0, _EFSDP_ROWS),
+    ("rs", "tensor<1024x1024xbf16>", "tensor<64x1024xbf16>", 0, _EP_ROWS),
+    ("rs", "tensor<1024x1024xbf16>", "tensor<64x1024xbf16>", 0, _EFSDP_ROWS),
+]
+
+
+_EXPECTED_CALLEES = {
+    0: "tt_sc0_ag_0",
+    1: "tt_sc1_ag_1",
+    2: "tt_sc0_rs_2",
+    3: "tt_sc1_rs_3",
+}
+
+
+def _fake_meshes(ep: int = 16, efsdp: int = 16, dp_shard: int = 256):
+  w = ep * efsdp
+  return {
+      "sparse": SimpleNamespace(
+          mesh=np.arange(w).reshape(1, 1, efsdp, ep),
+          mesh_dim_names=("pp", "dp_replicate", "efsdp", "ep"),
+      ),
+      "dense": SimpleNamespace(
+          mesh=np.arange(w).reshape(1, 1, dp_shard, 1, w // dp_shard),
+          mesh_dim_names=("pp", "dp_replicate", "dp_shard", "cp", "tp"),
+      ),
+  }
+
+
+def _routing(stats) -> tuple[int, int, int, int]:
+  return (stats["sc0_ag"], stats["sc1_ag"], stats["sc0_rs"], stats["sc1_rs"])
+
+
+class DualScEpEfsdpDisambiguationTest(unittest.TestCase):
+
+  def test_derive_mesh_groups(self):
+    groups = _MOD._derive_mesh_groups(_fake_meshes(), list(range(256)))
+    self.assertEqual(
+        groups.ep_replica_groups, frozenset(frozenset(r) for r in _EP_ROWS)
+    )
+    self.assertEqual(groups.fsdp_group_sizes, frozenset({16, 256}))
+
+    # EP groups are expressed in the given partition coordinates.
+    shifted = [(r - 1) % 256 for r in range(256)]
+    groups = _MOD._derive_mesh_groups(_fake_meshes(), shifted)
+    self.assertIn(frozenset(range(15)) | {255}, groups.ep_replica_groups)
+
+    # No EP axis (ep=1): no EP groups, efsdp=world is still an FSDP size.
+    groups = _MOD._derive_mesh_groups(
+        _fake_meshes(ep=1, efsdp=8, dp_shard=8), list(range(8))
+    )
+    self.assertIsNone(groups.ep_replica_groups)
+    self.assertEqual(groups.fsdp_group_sizes, frozenset({8}))
+
+    groups = _MOD._derive_mesh_groups({}, list(range(8)))
+    self.assertIsNone(groups.ep_replica_groups)
+    self.assertEqual(groups.fsdp_group_sizes, frozenset({8}))
+
+  def test_ep16_efsdp16_routes_by_replica_groups(self):
+    mlir = _module(_EP_EFSDP_OPS)
+    cfg = _MOD.DualScPinConfig(
+        ep_group_size=16, fsdp_group_sizes=frozenset({16, 256}), min_bytes=1024
+    )
+    mesh_groups = _MOD.DualScMeshGroups(
+        ep_replica_groups=frozenset(frozenset(r) for r in _EP_ROWS)
+    )
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir, config=cfg, mesh_groups=mesh_groups
+    )
+    self.assertEqual(_routing(stats), (1, 1, 1, 1))
+    self.assertEqual(stats["ep_sized_non_ep"], 2)
+    calls = _summarize_calls(rewritten)
+    self.assertEqual(
+        {i: c[0] for i, c in calls.items()},
+        _EXPECTED_CALLEES,
+    )
+
+    # Expert-FSDP collectives whose size is not an FSDP size stay unpinned
+    # instead of falling into SC0 with EP traffic.
+    cfg_default_sizes = _MOD.DualScPinConfig(ep_group_size=16, min_bytes=1024)
+    _, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir, config=cfg_default_sizes, mesh_groups=mesh_groups
+    )
+    self.assertEqual(_routing(stats), (1, 0, 1, 0))
+    self.assertEqual(stats["skipped_unmatched_group"], 2)
+
+    # pin_ep_rs only pins the EP reduce-scatter, not the same-size eFSDP one.
+    cfg_ep_rs = _MOD.DualScPinConfig(
+        ep_group_size=16,
+        fsdp_group_sizes=frozenset({16}),
+        min_bytes=1024,
+        pin_rs=False,
+        pin_ep_rs=True,
+    )
+    _, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir, config=cfg_ep_rs, mesh_groups=mesh_groups
+    )
+    self.assertEqual(_routing(stats), (1, 1, 1, 0))
+
+  def test_ep16_efsdp16_without_ep_groups_falls_back_to_size_rule(self):
+    mlir = _module(_EP_EFSDP_OPS)
+    cfg = _MOD.DualScPinConfig(
+        ep_group_size=16, fsdp_group_sizes=frozenset({16}), min_bytes=1024
+    )
+    for mesh_groups in (None, _MOD.DualScMeshGroups()):
+      _, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+          mlir, config=cfg, mesh_groups=mesh_groups
+      )
+      self.assertEqual(_routing(stats), (2, 0, 2, 0))
+      self.assertEqual(stats["ep_sized_non_ep"], 0)
+
+  def test_fsdp_group_sizes_auto(self):
+    mlir = _module(_EP_EFSDP_OPS)
+    mesh_groups = _MOD._derive_mesh_groups(_fake_meshes(), list(range(256)))
+    auto_cfg = _MOD.DualScPinConfig(
+        ep_group_size=16,
+        fsdp_group_sizes=frozenset({8}),
+        fsdp_group_sizes_auto=True,
+        min_bytes=1024,
+    )
+    _, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir, config=auto_cfg, mesh_groups=mesh_groups
+    )
+    self.assertEqual(_routing(stats), (1, 1, 1, 1))
+
+    # Without automatic sizes, the configured sizes (no 16) apply.
+    fixed_cfg = _MOD.DualScPinConfig(
+        ep_group_size=16, fsdp_group_sizes=frozenset({8}), min_bytes=1024
+    )
+    _, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir, config=fixed_cfg, mesh_groups=mesh_groups
+    )
+    self.assertEqual(_routing(stats), (1, 0, 1, 0))
+
+    # Automatic sizes fall back to fsdp_group_sizes when none were derived.
+    fallback_cfg = _MOD.DualScPinConfig(
+        ep_group_size=16,
+        fsdp_group_sizes=frozenset({16}),
+        fsdp_group_sizes_auto=True,
+        min_bytes=1024,
+    )
+    _, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir,
+        config=fallback_cfg,
+        mesh_groups=_MOD.DualScMeshGroups(
+            ep_replica_groups=mesh_groups.ep_replica_groups
+        ),
+    )
+    self.assertEqual(_routing(stats), (1, 1, 1, 1))
+
+  def test_rewrite_mlir_module_classifies_in_remapped_coordinates(self):
+    # Partition p is rank p (candidate DA = rank_to_dev); the default DA is
+    # shifted by one device, so remapping moves every replica group and the EP
+    # groups must be compared in the remapped coordinates.
+    w = 256
+    rank_to_dev = [1000 + r for r in range(w)]
+    default_da = [1000 + (q + 1) % w for q in range(w)]
+    dev_to_q = {d: q for q, d in enumerate(default_da)}
+
+    def _phys(rows):
+      return frozenset(tuple(rank_to_dev[r] for r in row) for row in rows)
+
+    runtime_inputs = (
+        default_da,
+        [("WORLD", rank_to_dev)],
+        {16: [_phys(_EP_ROWS), _phys(_EFSDP_ROWS)]},
+        {16: {next(iter(_phys(_EP_ROWS))), next(iter(_phys(_EFSDP_ROWS)))}},
+        _MOD._derive_mesh_groups(
+            _fake_meshes(), [dev_to_q[d] for d in rank_to_dev]
+        ),
+    )
+    cfg = _MOD.DualScPinConfig(
+        ep_group_size=16,
+        fsdp_group_sizes=frozenset({8}),
+        fsdp_group_sizes_auto=True,
+        min_bytes=1024,
+    )
+    with mock.patch.object(
+        _MOD, "_collect_runtime_da_inputs", return_value=runtime_inputs
+    ):
+      rewritten, da_info, stats = _MOD.rewrite_mlir_module(
+          _module(_EP_EFSDP_OPS), config=cfg
+      )
+    self.assertTrue(da_info["verified"])
+    self.assertFalse(da_info["identity"])
+    self.assertEqual(da_info["remapped_rg"], 4)
+    self.assertEqual(_routing(stats), (1, 1, 1, 1))
+    calls = _summarize_calls(rewritten)
+    self.assertEqual(
+        {i: c[0] for i, c in calls.items()},
+        _EXPECTED_CALLEES,
+    )
+
+
+_EP16 = [list(range(16))]
+# (kind, in_ty, out_ty, collective dim, replica groups).
+_LAYOUT_OPS = [
+    # 0: pinned (gather dim 0, 16 MiB out).
+    ("ag", "tensor<64x8x1024xbf16>", "tensor<1024x8x1024xbf16>", 0, _EP16),
+    # 1: pinned (gather dim 1, leading dim 1, exactly 2 MiB out).
+    ("ag", "tensor<1x64x1024xbf16>", "tensor<1x1024x1024xbf16>", 1, _EP16),
+    # 2: skip leading dims (dim 0 = 2 before gather dim 1).
+    ("ag", "tensor<2x64x1024xbf16>", "tensor<2x1024x1024xbf16>", 1, _EP16),
+    # 3: skip rank (rank 2).
+    ("ag", "tensor<64x1024xbf16>", "tensor<1024x1024xbf16>", 0, _EP16),
+    # 4: skip tiling (minor dim 1000 % 128 != 0).
+    ("ag", "tensor<64x8x1000xbf16>", "tensor<1024x8x1000xbf16>", 0, _EP16),
+    # 5: skip bytes (1 MiB < 2 MiB).
+    ("ag", "tensor<4x8x1024xbf16>", "tensor<64x8x1024xbf16>", 0, _EP16),
+    # 6: pinned reduce_scatter (scatter dim 0).
+    ("rs", "tensor<1024x8x1024xbf16>", "tensor<64x8x1024xbf16>", 0, _EP16),
+    # 7: pinned rank-4 gather (dim 1, leading dim 1).
+    ("ag", "tensor<1x16x16x1024xbf16>", "tensor<1x256x16x1024xbf16>", 1, _EP16),
+    # 8: skip tiling (second-minor dim 4 % 8 != 0).
+    ("ag", "tensor<256x4x1024xbf16>", "tensor<4096x4x1024xbf16>", 0, _EP16),
+]
+_PINNED = (0, 1, 6, 7)
+
+
+def _layout_cfg(**kw):
+  return _MOD.DualScPinConfig(
+      ep_group_size=16, fsdp_group_sizes=frozenset({8}), min_bytes=1024, **kw
+  )
+
+
+class DualScLayoutPinTest(unittest.TestCase):
+
+  def _assert_layout_stats(self, stats):
+    self.assertEqual((stats["sc0_ag"], stats["sc0_rs"]), (8, 1))
+    self.assertEqual(stats["layout_pinned"], 4)
+    self.assertEqual(stats["layout_skip_leading_dims"], 1)
+    self.assertEqual(stats["layout_skip_rank"], 1)
+    self.assertEqual(stats["layout_skip_tiling"], 2)
+    self.assertEqual(stats["layout_skip_bytes"], 1)
+    self.assertEqual(stats["layout_skip_dtype"], 0)
+    self.assertEqual(stats["layout_skip_dynamic"], 0)
+    self.assertEqual(stats["layout_skip_unparsed_dim"], 0)
+
+  def test_layout_pin_both(self):
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        _module(_LAYOUT_OPS), config=_layout_cfg(layout_pin="both")
+    )
+    self._assert_layout_stats(stats)
+    self.assertEqual(rewritten.count("@LayoutConstraint("), 16)
+    calls = _summarize_calls(rewritten)
+    self.assertEqual(len(calls), len(_LAYOUT_OPS))
+    for idx, (_, pinned, helper_ops) in calls.items():
+      coll = "stablehlo." + (
+          "all_gather" if _LAYOUT_OPS[idx][0] == "ag" else "reduce_scatter"
+      )
+      with self.subTest(op=idx):
+        self.assertEqual(pinned, idx in _PINNED)
+        if idx in _PINNED:
+          self.assertEqual(
+              helper_ops,
+              ["LayoutConstraint", coll, "LayoutConstraint", "func.return"],
+          )
+        else:
+          self.assertEqual(helper_ops, [coll, "func.return"])
+    self.assertIn(
+        "operand_layouts = [dense<[0, 1, 2, 3]> : tensor<4xindex>], "
+        "result_layouts = [dense<[3, 2, 1, 0]> : tensor<4xindex>]} : "
+        "(tensor<1x256x16x1024xbf16>) -> tensor<1x256x16x1024xbf16>",
+        rewritten,
+    )
+
+  def test_layout_pin_outer(self):
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        _module(_LAYOUT_OPS), config=_layout_cfg(layout_pin="outer")
+    )
+    self._assert_layout_stats(stats)
+    self.assertEqual(rewritten.count("@LayoutConstraint("), 8)
+    for idx, (_, pinned, helper_ops) in _summarize_calls(rewritten).items():
+      with self.subTest(op=idx):
+        self.assertEqual(pinned, idx in _PINNED)
+        self.assertNotIn("LayoutConstraint", helper_ops)
+
+  def test_layout_pin_min_bytes(self):
+    _, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        _module(_LAYOUT_OPS),
+        config=_layout_cfg(layout_pin="outer", layout_pin_min_bytes=1024),
+    )
+    self.assertEqual(stats["layout_pinned"], 5)
+    self.assertEqual(stats["layout_skip_bytes"], 0)
+
+  def test_layout_pin_off_is_unchanged(self):
+    mlir = _module(_LAYOUT_OPS)
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir, config=_layout_cfg()
+    )
+    self.assertNotIn("LayoutConstraint", rewritten)
+    self.assertFalse(any(k.startswith("layout_") for k in stats))
+    self.assertEqual((stats["sc0_ag"], stats["sc0_rs"]), (8, 1))
+    for _, pinned, helper_ops in _summarize_calls(rewritten).values():
+      self.assertFalse(pinned)
+      self.assertNotIn("LayoutConstraint", helper_ops)
+    self.assertEqual(
+        rewritten,
+        _MOD.rewrite_mlir_dual_sc_collectives(
+            mlir, config=_layout_cfg(layout_pin="off")
+        )[0],
+    )
+
+  def test_layout_constraint_matches_jax_lowering(self):
+    try:
+      import jax  # pylint: disable=g-import-not-at-top
+      import jax.numpy as jnp  # pylint: disable=g-import-not-at-top
+      from jax.experimental.layout import Layout, with_layout_constraint  # pylint: disable=g-import-not-at-top
+    except ImportError:
+      self.skipTest("jax with_layout_constraint unavailable")
+
+    ir, _func, jm = _MOD._import_mlir()
+    for shape in ((4, 8, 128), (1, 2, 8, 128)):
+      rank = len(shape)
+      ty = "tensor<" + "x".join(str(d) for d in shape) + "xbf16>"
+
+      def _constrain(x, rank=rank):
+        return with_layout_constraint(
+            x, Layout(major_to_minor=tuple(range(rank)))
+        )
+
+      jax_text = (
+          jax.jit(_constrain).lower(jnp.zeros(shape, jnp.bfloat16)).as_text()
+      )
+      jax_line = next(
+          ln.strip()
+          for ln in jax_text.splitlines()
+          if "@LayoutConstraint" in ln
+      )
+
+      with jm.make_ir_context(), ir.Location.unknown():
+        module = ir.Module.parse(
+            f"func.func @main(%arg0: {ty}) -> {ty} {{\n"
+            f"  return %arg0 : {ty}\n"
+            "}\n"
+        )
+        main = module.body.operations[0]
+        ret = list(main.regions[0].blocks[0].operations)[-1]
+        arg0 = main.regions[0].blocks[0].arguments[0]
+        with ir.InsertionPoint(ret):
+          constrained = _MOD._layout_constraint(ir, arg0)
+        ret.operation.replace_uses_of_with(arg0, constrained)
+        module.operation.verify()
+        ours = next(
+            ln.strip()
+            for ln in str(module).splitlines()
+            if "@LayoutConstraint" in ln
+        )
+      self.assertEqual(ours, jax_line)
 
 
 if __name__ == "__main__":

@@ -62,6 +62,10 @@ from torchtitan.experiments.tpu.tpu_job_config import SplashAttentionKernelConfi
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 from torchtitan.experiments.tpu.workarounds import use_cpu_safe_histc_patch
 from torchtitan.models.common.attention import segment_ids_from_positions
+from torchtitan.experiments.tpu.components.router import TpuTokenChoiceTopKRouter
+from torchtitan.models.common.aux_loss import AuxLoss
+from torchtitan.models.common.moe import MicrobatchWiseLoadBalanceLoss
+from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.moe import RoutedExperts
 from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
 from torchtitan.models.qwen3_5.model import Qwen35Model
@@ -2478,6 +2482,78 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         self.assertNotEmpty(dispatchers)
         for dispatcher in dispatchers:
           self.assertIsNone(dispatcher.ep_capacity_factor)
+
+  def test_397b_4k_aux_loss_recipe(self):
+    """The aux-loss recipe only adds the router aux loss to all 60 MoEs."""
+    base = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
+    cfg = config_registry.qwen35_moe_397b_4k_ep16_aux_loss_benchmark()
+    base_moes = [c for _, c, _, _ in base.model_spec.model.traverse(MoE.Config)]
+    moes = [c for _, c, _, _ in cfg.model_spec.model.traverse(MoE.Config)]
+    self.assertLen(base_moes, 60)
+    self.assertLen(moes, 60)
+    for moe in base_moes:
+      self.assertIsNone(moe.router.aux_loss)
+    for moe in moes:
+      self.assertIsNone(moe.load_balance_coeff)
+      self.assertIsInstance(moe.router, TpuTokenChoiceTopKRouter.Config)
+      self.assertIsInstance(
+          moe.router.aux_loss, MicrobatchWiseLoadBalanceLoss.Config
+      )
+      self.assertEqual(moe.router.aux_loss.coeff, 1e-3)
+    custom = config_registry.qwen35_moe_397b_4k_ep16_aux_loss_benchmark(
+        aux_loss_coeff=1e-2
+    )
+    self.assertEqual(
+        {
+            c.router.aux_loss.coeff
+            for _, c, _, _ in custom.model_spec.model.traverse(MoE.Config)
+        },
+        {1e-2},
+    )
+    # The graph trainer's model transforms and config update accept it and
+    # keep the aux loss on every router.
+    apply_tpu_graph_trainer_model_transforms(cfg)
+    cfg.model_spec.model.update_from_config(
+        config=cfg, global_batch_size=1, local_global_batch_size=1
+    )
+    routers = [
+        c
+        for _, c, _, _ in cfg.model_spec.model.traverse(
+            TpuTokenChoiceTopKRouter.Config
+        )
+    ]
+    self.assertLen(routers, 60)
+    for router in routers:
+      self.assertIsInstance(
+          router.aux_loss, MicrobatchWiseLoadBalanceLoss.Config
+      )
+
+    # Everything else matches the base recipe.
+    cfg = config_registry.qwen35_moe_397b_4k_ep16_aux_loss_benchmark()
+    for _, moe, _, _ in cfg.model_spec.model.traverse(MoE.Config):
+      moe.router.aux_loss = None
+    self.assertEqual(repr(cfg), repr(base))
+
+  def test_397b_4k_aux_loss_recipe_keeps_state_dict(self):
+    """The aux loss adds no checkpointed state: the HF format is unchanged."""
+    base = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
+    cfg = config_registry.qwen35_moe_397b_4k_ep16_aux_loss_benchmark()
+    # Building AuxLoss modules counts them in a class-level registry; restore
+    # it so other tests see no extra metric group members.
+    group_counts = AuxLoss._group_counts  # pylint: disable=protected-access
+    with torch.device("meta"), mock.patch.dict(group_counts):
+      base_model = base.model_spec.model.build()
+      model = cfg.model_spec.model.build()
+    aux_losses = [
+        m
+        for m in model.modules()
+        if isinstance(m, MicrobatchWiseLoadBalanceLoss)
+    ]
+    self.assertLen(aux_losses, 60)
+    self.assertEqual(
+        {k: v.shape for k, v in model.state_dict().items()},
+        {k: v.shape for k, v in base_model.state_dict().items()},
+    )
 
   def test_397b_4k_maxtext_sc_flags_recipe_only_adds_flags(self):
     base = config_registry.qwen35_moe_397b_4k_ep16_benchmark()

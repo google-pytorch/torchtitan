@@ -54,6 +54,7 @@ from torchtitan.experiments.tpu.tpu_job_config import (
     TpuTrainerCompileConfig,
 )
 from torchtitan.models.common.attention import BaseAttention
+from torchtitan.models.common.moe import MicrobatchWiseLoadBalanceLoss, MoE
 
 _TPU_MOE_CONVERTERS = [
     TpuTokenDispatcherConverter.Config(),
@@ -885,6 +886,52 @@ def qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark() -> (
   cfg.libtpu_init_flags = tpu_flags.merge_flags(
       cfg.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
   )
+  return cfg
+
+
+def qwen35_moe_397b_4k_ep16_aux_loss_benchmark(
+    aux_loss_coeff: float = 1e-3,
+) -> TpuGraphTrainer.Config:
+  """`qwen35_moe_397b_4k_ep16_benchmark` with an MoE load-balancing aux loss.
+
+  Sets `MicrobatchWiseLoadBalanceLoss` (what upstream `make_moe_config`
+  installs for `aux_loss_coeff`) on every router and keeps the expert-bias
+  balancer off (`load_balance_coeff=None`, as `to_tpu_model_spec` sets it).
+  Unlike the bias balancer, the aux loss needs no buffer written back from
+  the compiled graph and adds no parameter or buffer, so the HF checkpoint
+  format is unchanged.
+
+  With the real router (no `--debug.moe_force_load_balance`) the loss evens
+  out the expert load, which shrinks the overflow work of the dropless
+  chunked EP path. Measured on TPU7x, 30 steps, steps 15-28 averaged, all
+  with `--tpu_config.ep_token_chunks=2 --tpu_config.ep_capacity_factor=1.25
+  --tpu_config.ep_overflow_mode=chunked --tpu_config.ep_chunk_dw_fp32=False
+  --tpu_config.ep_overflow_pallas_gather=True`, 0 dropped routes:
+
+  * 32 chips (2x4x4), EP 8, ZeRO-3 (`fsdp_reshard_after_forward=always`,
+    `pipeline_kinds ag rs`): 11.919 s/step, 6.25% MFU with this recipe vs.
+    12.879 s/step (5.78% MFU) without the aux loss (-7.5%); overflow routes
+    at step 25 drop from 53.9 M to 33.2 M.
+  * 128 chips (4x4x8), EP 16, ZeRO-2 (recipe defaults): 10.507 s/step,
+    7.10% MFU.
+
+  Args:
+    aux_loss_coeff: `MicrobatchWiseLoadBalanceLoss` coefficient (> 0).
+
+  Returns:
+    The recipe config.
+  """
+  cfg = qwen35_moe_397b_4k_ep16_benchmark()
+  assert cfg.model_spec is not None
+  n = 0
+  for _, moe, _, _ in cfg.model_spec.model.traverse(MoE.Config):
+    moe.load_balance_coeff = None
+    moe.router.aux_loss = MicrobatchWiseLoadBalanceLoss.Config(
+        coeff=aux_loss_coeff
+    )
+    n += 1
+  if n == 0:
+    raise ValueError("Expected MoE layers in cfg.model_spec.model")
   return cfg
 
 

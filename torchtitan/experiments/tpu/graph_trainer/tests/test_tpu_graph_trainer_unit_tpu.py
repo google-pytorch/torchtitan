@@ -133,6 +133,7 @@ def _traced_trainer(
   trainer.train_context = contextlib.nullcontext
   trainer._collect_moe_routing_metrics = False
   trainer._ep_drop_stats_enabled = False
+  trainer._ep_load_stats_enabled = False
   # The only config field the fwd+bwd step reads.
   trainer.config = SimpleNamespace(
       compile=SimpleNamespace(foreach_grad_accum=foreach_grad_accum)

@@ -2272,6 +2272,19 @@ class TpuRoutedExperts(RoutedExperts):
     # With ``ep_overflow_mode="chunked"`` (dropped is always 0): the int32
     # count of this rank's routes the overflow tail ran, i.e. its depth.
     self._last_ep_overflow_count: torch.Tensor | None = None
+    # EP load stats, enabled by ``configure_ep_load_stats`` (dropless too):
+    # each forward's most-loaded token chunk on this rank, as int32
+    # ``[routed_rows, balanced_rows]``. ``routed_rows`` counts the routes to
+    # this rank's experts before any capacity cap, and ``balanced_rows`` is
+    # the chunk's even share, its tokens times top_k. A plain attribute for
+    # the same reason as the drop stats.
+    self.collect_ep_load_stats = False
+    self._last_ep_load_stats_2: torch.Tensor | None = None
+    # Optional sink buffer injected via ``functional_call`` inside a
+    # ``LayerStack`` scan/loop body so the body writes into a fresh local
+    # tensor and returns it as a scan output without mutating ``self``.
+    # ``None`` by default (omitted by ``named_buffers()`` and ``state_dict()``).
+    self.register_buffer("_ep_load_stats_out_2", None, persistent=False)
     if config.num_token_chunks < 1:
       raise ValueError(
           f"num_token_chunks must be >= 1, got {config.num_token_chunks}"
@@ -2396,6 +2409,11 @@ class TpuRoutedExperts(RoutedExperts):
         is not None
     )
 
+  @property
+  def ep_load_stats_supported(self) -> bool:
+    """Whether this layer's TPU EP transport can record load stats."""
+    return getattr(self, "_ep_mesh", None) is not None
+
   def _update_ep_drop_stats(
       self, dropped_count: torch.Tensor, num_tokens: int
   ) -> None:
@@ -2446,6 +2464,50 @@ class TpuRoutedExperts(RoutedExperts):
         overflow_activation=activation,
         overflow_weight_grad_sinks=sinks,
     )
+
+  def ep_load_stats_from_metadata(
+      self,
+      chunk_metadata: list[TpuEpDispatchMetadata],
+      chunk_tokens: int,
+  ) -> torch.Tensor:
+    """Returns int32 ``[routed_rows, balanced_rows]`` for the worst chunk.
+
+    ``valid_count + dropped_count`` (plus ``overflow_route_count`` when
+    ``ep_overflow_mode="chunked"`` routes overflow through the tail) is the
+    routes this rank's experts received from a chunk before any capacity cap,
+    on both static-shape transports and whether or not the buffer is capped.
+    The chunks have equal sizes, so they share one balanced share,
+    ``chunk_tokens * top_k``.
+    """
+    with torch.no_grad():
+      chunk_routed = []
+      for metadata in chunk_metadata:
+        routed = (metadata.valid_count + metadata.dropped_count).to(
+            torch.int32
+        ).reshape(())
+        if metadata.overflow is not None:
+          routed = routed + overflow_route_count(metadata.overflow)
+        chunk_routed.append(routed)
+      routed_rows = torch.stack(chunk_routed).amax()
+      balanced_rows = torch.full_like(
+          routed_rows, chunk_tokens * self.token_dispatcher.top_k
+      )
+      return torch.stack([routed_rows, balanced_rows])
+
+  def _update_ep_load_stats(
+      self,
+      chunk_metadata: list[TpuEpDispatchMetadata],
+      chunk_tokens: int,
+  ) -> None:
+    """Records the most-loaded chunk's ``[routed_rows, balanced_rows]``."""
+    stats_2 = self.ep_load_stats_from_metadata(chunk_metadata, chunk_tokens)
+    if self._ep_load_stats_out_2 is not None:
+      with torch.no_grad():
+        self._ep_load_stats_out_2.copy_(
+            stats_2.to(self._ep_load_stats_out_2.dtype)
+        )
+    else:
+      self._last_ep_load_stats_2 = stats_2
 
   def _ep_num_chunks(self, num_tokens: int, ep_size: int) -> int:
     """Returns the token chunks for a TPU EP forward of ``num_tokens`` tokens.
@@ -2566,6 +2628,7 @@ class TpuRoutedExperts(RoutedExperts):
       x_TD: torch.Tensor,
       *,
       experts_params: dict[str, torch.Tensor] | None = None,
+      metadata_out: list[Any] | None = None,
   ) -> torch.Tensor | None:
     """Pure-TC RoE stage: routing + gather + grouped-experts GMM + unsort-reduce."""
     routed_input_RD, num_tokens_per_expert_e, metadata = (
@@ -2573,6 +2636,8 @@ class TpuRoutedExperts(RoutedExperts):
             x_all_GD, scores_all_GK, ids_all_GK, x_TD
         )
     )
+    if metadata_out is not None:
+      metadata_out.append(metadata)
     routed_output_RD = self.ep_experts_stage(
         routed_input_RD,
         num_tokens_per_expert_e,
@@ -2693,15 +2758,20 @@ class TpuRoutedExperts(RoutedExperts):
     Only ``num_chunks > 1`` unshards the expert weights once for all chunks,
     sums the chunks' weight gradients in FP32, tags each chunk for
     ``insert_ep_chunk_barriers``, counts each chunk's tokens per expert and
-    records the dropped routes summed over the chunks.
+    records the dropped routes summed over the chunks. With load stats on,
+    either path also records the most-loaded chunk's routed rows.
     """
     if num_chunks == 1:
-      out_TD, _ = self._ep_dispatch_experts_combine(
+      out_TD, metadata = self._ep_dispatch_experts_combine(
           x_TD,
           topk_scores_TK,
           topk_expert_ids_TK,
           num_local_tokens_per_expert_E,
       )
+      if self.collect_ep_load_stats and isinstance(
+          metadata, TpuEpDispatchMetadata
+      ):
+        self._update_ep_load_stats([metadata], x_TD.shape[0])
       return out_TD
 
     if isinstance(self.inner_experts, FSDPModule):
@@ -2774,6 +2844,7 @@ class TpuRoutedExperts(RoutedExperts):
     out_chunks: list[torch.Tensor] = []
     dropped_chunks: list[torch.Tensor] = []
     overflow_chunks: list[torch.Tensor] = []
+    load_chunks: list[TpuEpDispatchMetadata] = []
     # Sum the chunks' dropped routes eagerly, and when tracing only if this
     # layer returns drop stats from the step (dropless graphs are unchanged).
     record_eager_drops = isinstance(
@@ -2825,6 +2896,10 @@ class TpuRoutedExperts(RoutedExperts):
           dropped_chunks.append(metadata_c.dropped_count)
           if metadata_c.overflow is not None:
             overflow_chunks.append(overflow_route_count(metadata_c.overflow))
+        if self.collect_ep_load_stats and isinstance(
+            metadata_c, TpuEpDispatchMetadata
+        ):
+          load_chunks.append(metadata_c)
         out_chunks.append(out_c)
     if dropped_chunks and isinstance(
         self.token_dispatcher, TpuAllToAllTokenDispatcher
@@ -2841,6 +2916,8 @@ class TpuRoutedExperts(RoutedExperts):
       self.token_dispatcher._record_dropped_count(
           x_TD, dropped_sum, overflow_sum
       )
+    if load_chunks:
+      self._update_ep_load_stats(load_chunks, x_chunks[0].shape[0])
     return torch.cat(out_chunks, dim=0)
 
   def forward(
@@ -2865,6 +2942,12 @@ class TpuRoutedExperts(RoutedExperts):
           num_local_tokens_per_expert_E,
       )
       return torch.zeros_like(x_TD)
+    if self.collect_ep_load_stats and self._ep_load_stats_out_2 is None:
+      # Cleared first, like the drop stats below, so a path that doesn't
+      # record makes collect_ep_load_stat_tensors raise instead of reporting
+      # a stale count. Skipped inside a LayerStack scan/loop body, where
+      # ``_ep_load_stats_out_2`` receives the counts without mutating ``self``.
+      self._last_ep_load_stats_2 = None
     if not self.collect_ep_drop_stats:
       return self._forward_impl(
           x_TD, topk_scores_TK, topk_expert_ids_TK, num_local_tokens_per_expert_E
@@ -3037,6 +3120,113 @@ def collect_ep_overflow_stat_tensors(
   return [torch.stack(counts)] if counts else []
 
 
+def _ep_load_stat_modules(
+    model_parts: list[torch.nn.Module],
+) -> list[TpuRoutedExperts]:
+  return [
+      module
+      for part in model_parts
+      for module in part.modules()
+      if isinstance(module, TpuRoutedExperts) and module.ep_load_stats_supported
+  ]
+
+
+def _walk_ep_load_stat_sources(
+    module: torch.nn.Module,
+    stacked_layers_cls: type,
+    seen: set[int],
+):
+  """Yields ``StackedLayers`` or standalone ``TpuRoutedExperts`` in order.
+
+  Stops at ``StackedLayers`` because its child layers do not run individually;
+  each ``LayerStack`` records its segment's stats on itself instead.
+  """
+  mod_id = id(module)
+  if mod_id in seen:
+    return
+  seen.add(mod_id)
+  if isinstance(module, stacked_layers_cls):
+    yield module
+    return
+  if isinstance(module, TpuRoutedExperts):
+    yield module
+    return
+  for child in module.children():
+    yield from _walk_ep_load_stat_sources(child, stacked_layers_cls, seen)
+
+
+def configure_ep_load_stats(
+    model_parts: list[torch.nn.Module], enabled: bool
+) -> bool:
+  """Turns per-layer EP load stats on or off for TPU EP transports.
+
+  Off by default, and independent of the capacity factor: dropless layers
+  record them too. Works for both unstacked and stacked/scanned layers. A
+  trainer that reads them turns them on before its first step, and a traced
+  step must then return ``collect_ep_load_stat_tensors`` as an output.
+  Returns whether any layer now records them.
+  """
+  from torchtitan.experiments.tpu.graph_trainer.layer_stack import (  # pylint: disable=g-import-not-at-top
+      StackedLayers,
+  )
+
+  modules = _ep_load_stat_modules(model_parts)
+  for module in modules:
+    module.collect_ep_load_stats = enabled
+    module._last_ep_load_stats_2 = None  # pylint: disable=protected-access
+  for part in model_parts:
+    for module in part.modules():
+      if isinstance(module, StackedLayers):
+        for stack in module.stacks:
+          stack._last_ep_load_stats_L2 = None  # pylint: disable=protected-access
+  return enabled and bool(modules)
+
+
+def collect_ep_load_stat_tensors(
+    model_parts: list[torch.nn.Module],
+) -> list[torch.Tensor]:
+  """Returns ``[stats_L2]``, each recording layer's ``[routed, balanced]`` rows.
+
+  Int32 counts from this rank's latest forward, one row per layer in module
+  order (including stacked/scanned segments and periodic blocks), or ``[]``
+  when no layer records them: the routes its experts received in its
+  most-loaded token chunk before any capacity cap, and that chunk's balanced
+  share (its tokens times top_k). ``routed / balanced`` is the smallest
+  ``ep_capacity_factor`` that would have dropped none of them, so the layer's
+  factor is the max over the ranks holding distinct tokens. Inside a traced
+  step, return the result as a graph output, as for
+  ``collect_ep_drop_stat_tensors``.
+  """
+  from torchtitan.experiments.tpu.graph_trainer.layer_stack import (  # pylint: disable=g-import-not-at-top
+      StackedLayers,
+  )
+
+  chunks: list[torch.Tensor] = []
+  seen: set[int] = set()
+  for part in model_parts:
+    for source in _walk_ep_load_stat_sources(part, StackedLayers, seen):
+      if isinstance(source, StackedLayers):
+        for stack in source.stacks:
+          if not stack.has_recording_ep_load_stats():
+            continue
+          seg_stats = stack._last_ep_load_stats_L2  # pylint: disable=protected-access
+          if seg_stats is None:
+            raise RuntimeError(
+                "EP load stats are enabled, but a stacked EP MoE segment's"
+                " latest forward did not record them"
+            )
+          chunks.append(seg_stats)
+      elif source.ep_load_stats_supported and source.collect_ep_load_stats:
+        layer_stats = source._last_ep_load_stats_2  # pylint: disable=protected-access
+        if layer_stats is None:
+          raise RuntimeError(
+              "EP load stats are enabled, but an EP MoE layer's latest forward"
+              " did not record them"
+          )
+        chunks.append(layer_stats.unsqueeze(0))
+  return [torch.cat(chunks, dim=0)] if chunks else []
+
+
 class TpuRoutedExpertsConverter(ModelConfigConverter):
   """Select ``TpuRoutedExperts`` for the standard routed-experts block."""
 
@@ -3162,8 +3352,10 @@ __all__ = [
     "TpuRoutedExpertsConverter",
     "TpuTokenDispatcherConverter",
     "collect_ep_drop_stat_tensors",
+    "collect_ep_load_stat_tensors",
     "collect_ep_overflow_stat_tensors",
     "configure_ep_drop_stats",
+    "configure_ep_load_stats",
     "ep_capacity_bounded",
     "local_reorder",
     "scale_route_weights",

@@ -26,6 +26,7 @@ from torch.distributed.tensor import DTensor, Shard
 from torchtitan.components.optimizer.optimizer import (
     default_adamw,
     OptimizersContainer,
+    register_moe_load_balancing_hook,
 )
 from torchtitan.config import (
     apply_overrides,
@@ -106,8 +107,8 @@ def _moe_config(num_experts: int):
     """A 2-layer qwen3 MoE with ``num_experts`` experts, stackable.
 
     Few experts, so that a small mesh already exceeds them and ``flatten_for``
-    has something to flatten. Load balancing is off because stacking refuses
-    it, and weight tying is off for the reason ``TestQwen3._build`` gives.
+    has something to flatten. Load balancing is off as in the scan recipes,
+    and weight tying is off for the reason ``TestQwen3._build`` gives.
     """
     config = dataclasses.replace(
         _config(qwen3_registry), enable_weight_tying=False
@@ -918,11 +919,24 @@ class TestStackable(unittest.TestCase):
         with torch.device("meta"):
             return config.build()
 
-    def test_moe_layers_are_refused(self):
-        """An MoE's load-balancing buffers are per-layer, and buffers aren't
-        stacked, so every layer would route off layer 0's."""
-        with self.assertRaisesRegex(ValueError, "MoE"):
-            check_layers_are_stackable(self._moe_model(1e-3).layers)
+    def test_moe_layers_with_load_balancing_are_stackable(self):
+        """`LayerStack.run` passes each layer its own balancer buffers, so
+        they may differ, unlike every other buffer."""
+        layers = self._moe_model(1e-3).to_empty(device="cpu").layers
+        with torch.no_grad():
+            for i, layer in enumerate(layers.values()):
+                # Real values, or the check skips them as meta. Every other
+                # buffer equal, as it is after init.
+                for buffer in layer.buffers():
+                    buffer.zero_()
+                layer.moe.expert_bias_E.fill_(i)
+                layer.moe.router.tokens_per_expert_E.fill_(i)
+        check_layers_are_stackable(layers)
+
+    def test_moe_layers_with_load_balancing_and_a_period_are_refused(self):
+        """`_run_periodic` does not pass per-layer balancer buffers."""
+        with self.assertRaisesRegex(ValueError, "load balancing.*period > 1"):
+            check_layers_are_stackable(self._moe_model(1e-3).layers, period=2)
 
     def test_moe_layers_without_load_balancing_are_stackable(self):
         """With no coefficient there is no `expert_bias_E`, and nothing reads
@@ -1115,8 +1129,13 @@ class TestDeepSeekV3(unittest.TestCase):
         if dist.is_initialized():
             dist.destroy_process_group()
 
-    def _config(self, num_mtp_layers: int = 0):
-        """The debug model, set up as the TPU DeepSeek-V3 scan recipes are."""
+    def _config(
+        self, num_mtp_layers: int = 0, load_balance_coeff: float | None = None
+    ):
+        """The debug model, set up as the TPU DeepSeek-V3 scan recipes are.
+
+        ``load_balance_coeff`` turns the expert-bias balancer on.
+        """
         config = deepseek_v3_registry(
             "debugmodel",
             seq_len=TOKENS,
@@ -1125,9 +1144,9 @@ class TestDeepSeekV3(unittest.TestCase):
         ).model
         for layer in config.layers:
             if layer.moe is not None:
-                # Stacking refuses the balancer. The recipes run with no
-                # balancer and no aux loss (`_set_moe_to_deepseek_v3_routing`).
-                layer.moe.load_balance_coeff = None
+                # The recipes run with no balancer and no aux loss
+                # (`_set_moe_to_deepseek_v3_routing`).
+                layer.moe.load_balance_coeff = load_balance_coeff
                 layer.moe.router.aux_loss = None
         apply_overrides(
             OverrideConfig(
@@ -1156,13 +1175,21 @@ class TestDeepSeekV3(unittest.TestCase):
         outputs = [model(tokens) for model in (plain, scanned)]
         for output in outputs:
             output.sum().backward()
-        # Relative Frobenius norm, with `TestQwen3`'s MoE bounds: the bf16
-        # experts leave host-dependent differences (up to ~2e-2 on some hosts),
-        # while a broken scan is off by O(1).
-        output_error = ((outputs[1] - outputs[0]).norm() / outputs[0].norm()).item()
-        self.assertLess(output_error, 1e-2)
+        self._assert_output_and_grads_match(plain, scanned, outputs, lengths)
 
-        stacks = scanned.layers.stacks
+    def _assert_output_and_grads_match(
+        self, plain, stacked, outputs, lengths, output_bound=1e-2, grad_bound=5e-2
+    ):
+        """``stacked``'s output and every layer's weight gradients, vs ``plain``.
+
+        Relative Frobenius norm. The default bounds are `TestQwen3`'s MoE
+        bounds: the bf16 experts leave host-dependent differences (up to ~2e-2
+        on some hosts), while a broken scan is off by O(1).
+        """
+        output_error = ((outputs[1] - outputs[0]).norm() / outputs[0].norm()).item()
+        self.assertLess(output_error, output_bound)
+
+        stacks = stacked.layers.stacks
         rows = [(stacks[0], i) for i in range(lengths[0])] + [
             (stacks[1], i) for i in range(lengths[1])
         ]
@@ -1175,7 +1202,78 @@ class TestDeepSeekV3(unittest.TestCase):
                 holder = stack.holder_of(name)
                 got = holder._parameters[name.replace(".", "__")].grad[row]
                 error = ((got.to_local() - want).norm() / want.norm()).item()
-                self.assertLess(error, 5e-2, f"layers.{key}.{name}")
+                self.assertLess(error, grad_bound, f"layers.{key}.{name}")
+
+    def test_stacked_layers_match_the_loop_with_the_balancer(self):
+        """Each layer routes off its own bias and counts into its own counter.
+
+        Against the unstacked model, for the stacked loop and the scan: token
+        counts per layer and the bias after the upstream optimizer pre-hook
+        exactly (counts are integers in fp32, and the hook is the same eager
+        code on the same counts), output to 1e-4 and gradients to 1e-3. Each layer's bias is distinct and
+        larger than the router's sigmoid scores (0 to 1), so it decides the
+        top-k: running every layer with layer 0's bias, or counting into one
+        counter, changes the counts.
+        """
+        coeff = 1e-3  # Upstream's default (`MoE.Config.load_balance_coeff`).
+        lengths = self._segment_lengths(self._config())
+
+        def build(**kwargs):
+            config = self._config(load_balance_coeff=coeff)
+            return _build(config=config, segment_lengths=lengths, **kwargs)
+
+        # Never run, only copied from, so every arm starts from its state.
+        source = build(stacked=False)
+        with torch.no_grad():
+            for layer in source.layers.values():
+                if layer.moe_enabled:
+                    layer.moe.expert_bias_E.normal_()
+        tokens = torch.randint(0, source.config.vocab_size, (TOKENS,))
+        parallel_dims = ParallelDims(
+            dp_replicate=1, dp_shard=1, cp=1, tp=1, pp=1, ep=1, world_size=1
+        )
+
+        def moes(model):
+            return [l.moe for l in model.layers.values() if l.moe_enabled]
+
+        def train_step(model):
+            """Forward and backward, then the hook; returns (output, counts, bias)."""
+            output = model(tokens)
+            output.sum().backward()
+            counts = [moe.router.tokens_per_expert_E.clone() for moe in moes(model)]
+            optimizers = OptimizersContainer(default_adamw(), model_parts=[model])
+            register_moe_load_balancing_hook(optimizers, [model], parallel_dims)
+            optimizers.step()
+            bias = [moe.expert_bias_E.clone() for moe in moes(model)]
+            return output, counts, bias
+
+        for arm, scan in (("loop", False), ("scan", True)):
+            with self.subTest(arm):
+                plain, model = build(stacked=False), build(stacked=True, scan=scan)
+                for m in (plain, model):
+                    m.load_state_dict(copy.deepcopy(source.state_dict()))
+                want_output, want_counts, want_bias = train_step(plain)
+                output, counts, bias = train_step(model)
+                # Not vacuous: the layers route differently.
+                self.assertGreater(len({tuple(c.tolist()) for c in want_counts}), 1)
+                for i in range(len(want_counts)):
+                    torch.testing.assert_close(
+                        counts[i], want_counts[i], rtol=0, atol=0, msg=f"counts {i}"
+                    )
+                    torch.testing.assert_close(
+                        bias[i], want_bias[i], rtol=0, atol=0, msg=f"bias {i}"
+                    )
+                # Tighter than `test_scan_matches_the_loop`: measured 1.3e-7
+                # (output) and 2.1e-4 (worst grad, an expert weight) on a v6e
+                # host, the same in 3 runs.
+                self._assert_output_and_grads_match(
+                    plain,
+                    model,
+                    (want_output, output),
+                    lengths,
+                    output_bound=1e-4,
+                    grad_bound=1e-3,
+                )
 
     def test_mtp_layers_are_refused(self):
         """The layer loop runs the main decoder only, so MTP would train nothing."""

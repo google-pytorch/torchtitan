@@ -319,6 +319,14 @@ class IndexerLoss(AuxLoss):
     super().__init__(config)
     self.sparse = config.sparse
 
+  @property
+  def metric_name(self) -> str:
+    # Fixed, not ``AuxLoss``'s class-derived name: SimpleFSDP swaps in a
+    # renamed subclass (graph_trainer/simple_fsdp.py:238) after
+    # ``AuxLoss.__init__`` registered the metric, so the step's value would
+    # land under a name the logger never reads.
+    return "indexer_loss"
+
   def per_query_sum(
       self,
       score: torch.Tensor,

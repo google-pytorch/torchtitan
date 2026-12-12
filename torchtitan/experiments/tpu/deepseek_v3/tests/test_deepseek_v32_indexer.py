@@ -225,6 +225,12 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
       for name, param in with_loss.indexer.named_parameters():
         self.assertGreater(param.grad.abs().sum().item(), 0.0, f"{sparse=} {name}")
 
+  def test_indexer_loss_metric_name_survives_a_renamed_subclass(self):
+    loss = IndexerLoss(IndexerLoss.Config(coeff=1.0))
+    # What SimpleFSDP does to every wrapped module (simple_fsdp.py:238).
+    loss.__class__ = type("SimpleFSDPIndexerLoss_0", (IndexerLoss,), {})
+    self.assertEqual(loss.metric_name, "indexer_loss")
+
   def test_indexer_loss_refuses_the_mla_kernel(self):
     config = dataclasses.replace(
         self.attention_config,

@@ -1,4 +1,4 @@
-"""Tests for goodput recording and monitoring in the TPU graph trainer."""
+"""Tests for goodput recording and monitoring in the TPU trainers."""
 
 import dataclasses
 import inspect
@@ -689,6 +689,100 @@ class MonitorTest(_GoodputTestCase):
       with goodput.maybe_monitor_goodput(self._config(), "/tmp/tb"):
         pass
     self.monitoring_lib.GoodputMonitor.assert_not_called()
+
+
+class TPUTrainerHooksTest(_GoodputTestCase):
+  """The goodput hooks of the regular TPUTrainer (train.py)."""
+
+  def setUp(self):
+    super().setUp()
+    from torchtitan.experiments.tpu import train as train_module  # pylint: disable=g-import-not-at-top
+
+    self.base = train_module.torchtitan.train.Trainer
+    # Skips the heavy Trainer.__init__; the hooks only use `step`,
+    # `checkpointer` and `validator`.
+    self.trainer = train_module.TPUTrainer.__new__(train_module.TPUTrainer)
+    self.trainer.step = 0
+    goodput.initialize(
+        goodput.GoodputConfig(enable_goodput_recording=True, job_name="run")
+    )
+
+  def test_init_distributed_records_tpu_init_then_starts_preparation(self):
+    order = mock.Mock()
+    order.attach_mock(self.recorder.record_tpu_init_start_time, "init_start")
+    order.attach_mock(self.recorder.record_tpu_init_end_time, "init_end")
+    order.attach_mock(
+        self.recorder.record_training_preparation_start_time, "prep_start"
+    )
+    base_init = mock.Mock(return_value="parallel_dims")
+    order.attach_mock(base_init, "base_init")
+    with mock.patch.object(self.base, "init_distributed", base_init):
+      self.assertEqual(self.trainer.init_distributed(), "parallel_dims")
+    self.assertEqual(
+        order.mock_calls,
+        [
+            mock.call.init_start(),
+            mock.call.base_init(),
+            mock.call.init_end(),
+            mock.call.prep_start(),
+        ],
+    )
+
+  def test_batch_generator_records_each_fetch(self):
+    with mock.patch.object(
+        self.base, "batch_generator", return_value=iter([1, 2])
+    ):
+      self.assertEqual(list(self.trainer.batch_generator(None)), [1, 2])
+    # One start per fetch, including the final one that hits StopIteration.
+    self.assertEqual(self.recorder.record_data_loading_start_time.call_count, 3)
+    self.assertEqual(self.recorder.record_data_loading_end_time.call_count, 2)
+
+  def test_train_step_records_step_start_first_and_ends_preparation(self):
+    goodput.start_training_preparation()
+    order = mock.Mock()
+    order.attach_mock(self.recorder.record_step_start_time, "step_start")
+    base_step = mock.Mock()
+    order.attach_mock(base_step, "base_step")
+    with mock.patch.object(self.base, "train_step", base_step):
+      self.trainer.step = 1
+      self.trainer.train_step("data")
+      self.trainer.step = 2
+      self.trainer.train_step("data")
+    self.assertEqual(
+        order.mock_calls,
+        [
+            mock.call.step_start(1),
+            mock.call.base_step("data"),
+            mock.call.step_start(2),
+            mock.call.base_step("data"),
+        ],
+    )
+    self.recorder.record_training_preparation_end_time.assert_called_once()
+
+  def test_wraps_checkpointer_and_validator(self):
+    self.trainer.checkpointer = _FakeCheckpointer()
+    validator = mock.Mock()
+    original_validate = validator.validate
+    self.trainer.validator = validator
+    self.trainer._wrap_goodput_badput()  # pylint: disable=protected-access
+    self.assertTrue(self.trainer.checkpointer.save(5))
+    self.recorder.record_checkpoint_save_stats.assert_called_once()
+    validator.validate("model", 5)
+    original_validate.assert_called_once_with("model", 5)
+    self.recorder.record_custom_badput_event_start_time.assert_called_once_with(
+        custom_badput_event_type=goodput.EVAL_BADPUT
+    )
+
+  def test_nothing_is_wrapped_when_goodput_is_off(self):
+    goodput.shutdown()
+    fake = _FakeCheckpointer()
+    self.trainer.checkpointer = fake
+    validator = mock.Mock()
+    original_validate = validator.validate
+    self.trainer.validator = validator
+    self.trainer._wrap_goodput_badput()  # pylint: disable=protected-access
+    self.assertNotIn("save", vars(fake))
+    self.assertIs(validator.validate, original_validate)
 
 
 class CommandLineTest(absltest.TestCase):

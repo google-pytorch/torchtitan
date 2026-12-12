@@ -7,6 +7,9 @@ SimpleFSDP policy, as ``graph_trainer/qwen3.py`` does for Qwen3:
   divides the FSDP degree (``configure_deepseek_v3_simple_fsdp_shard_dims``).
 * After it, the split meshes are built and the TPU collectives for non-leading
   shards are installed.
+* A router ``MoELoadBalanceAuxLoss`` gets its reduction meshes, which
+  upstream DeepSeek-V3 does not set (its batch size is set in
+  ``TpuGraphTrainerDeepSeekV3Config.update_from_config``).
 """
 
 import dataclasses
@@ -33,6 +36,11 @@ from torchtitan.experiments.tpu.deepseek_v3.infra.parallelize import (
 from torchtitan.experiments.tpu.graph_trainer.simple_fsdp import (
     install_tpu_replicate_computation,
 )
+from torchtitan.models.common import config_utils
+from torchtitan.models.common.moe import (
+    configure_moe_aux_loss_reduction,
+    MoELoadBalanceAuxLoss,
+)
 from torchtitan.protocols.model_spec import ModelSpec
 
 
@@ -48,6 +56,26 @@ class TpuGraphTrainerDeepSeekV3Config(GraphTrainerDeepSeekV3Model.Config):
         self, config=config, **kwargs
     )
     use_expert_parallel_from_config(self, config)
+    # Same as Qwen3's `update_from_config` (models/qwen3/model.py); upstream
+    # DeepSeek-V3's does not set the aux loss's batch size.
+    if config_utils.moe_load_balance_aux_loss_configs(self.layers):
+      missing = [
+          name
+          for name in ("local_global_batch_size", "global_batch_size")
+          if kwargs.get(name) is None
+      ]
+      if missing:
+        raise ValueError(
+            "MoELoadBalanceAuxLoss is configured, so update_from_config needs"
+            f" {' and '.join(missing)} (in samples, as Trainer passes them)."
+        )
+      config_utils.update_moe_aux_loss_configs(
+          self.layers,
+          pp_enabled=config.parallelism.pipeline_parallel_degree > 1,
+          local_global_batch_size=kwargs["local_global_batch_size"],
+          global_batch_size=kwargs["global_batch_size"],
+          seq_len=config.training.max_context_length,
+      )
 
 
 def parallelize_deepseekv3(
@@ -73,6 +101,9 @@ def parallelize_deepseekv3(
     )
 
     annotate_expert_unshard_fqns(model)
+  # Only with an aux loss: it reads the meshes even when it has none to wire.
+  if any(isinstance(m, MoELoadBalanceAuxLoss) for m in model.modules()):
+    configure_moe_aux_loss_reduction(model, parallel_dims)
   configure_deepseek_v3_simple_fsdp_shard_dims(model, parallel_dims)
   model = graph_trainer_parallelize_deepseekv3(
       model,

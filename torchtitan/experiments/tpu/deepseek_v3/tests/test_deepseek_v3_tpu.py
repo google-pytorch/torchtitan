@@ -7,17 +7,25 @@ Attention) as well as full model testing.
 """
 
 from typing import Tuple
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 from torch import nn
 import torchtitan.experiments.tpu.deepseek_v3 as deepseek_v3_tpu
+from torchtitan.experiments.tpu.components.router import (
+    TpuDeepSeekV3Router,
+    _DistinctRowGather,
+)
 from torchtitan.experiments.tpu.testing import base_device_test
 from torchtitan.experiments.tpu.testing import test_utils
 from torchtitan.experiments.tpu.workarounds import use_cpu_safe_histc_patch
+from torchtitan.models.common.activation import Sigmoid
+from torchtitan.models.common.linear import RouterGateLinear
 from torchtitan.models.common.rope import RoPE
 from torchtitan.models.deepseek_v3.model import Attention, DeepSeekV3Model, DeepSeekV3TransformerBlock
+from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
 
 
 def _get_model_config(model_name: str = "testmodel") -> DeepSeekV3Model.Config:
@@ -286,6 +294,66 @@ class DeepseekV3Test(base_device_test.BaseAcceleratorDeviceTest):
           rtol=param_rtol,
           check_name=f"TransformerBlock Param Grad: {name}",
       )
+
+  def test_tpu_router_vpu_gather_matches_deepseek_v3_router(self):
+    """``TpuDeepSeekV3Router`` with ``vpu_gather_fwd`` routes as upstream.
+
+    Its MRO takes DeepSeek-V3's group-limited ``_select_experts`` and the TPU
+    ``_gather_topk_scores``. Bitwise: the one-hot select and its backward add
+    one selected value to zeros per element.
+    """
+    num_tokens, dim, num_experts, top_k = 64, 32, 16, 4
+    num_groups, num_limited_groups = 4, 2
+    router_kwargs = dict(
+        num_experts=num_experts,
+        top_k=top_k,
+        gate=RouterGateLinear.Config(in_features=dim, out_features=num_experts),
+        score_func=Sigmoid.Config(),
+        route_norm=True,
+        num_expert_groups=num_groups,
+        num_limited_groups=num_limited_groups,
+    )
+    upstream = DeepSeekV3Router.Config(**router_kwargs).build()
+    with torch.no_grad():
+      upstream.gate.weight.normal_()
+    tpu = TpuDeepSeekV3Router.Config(
+        **router_kwargs, vpu_gather_fwd=True
+    ).build()
+    tpu.load_state_dict(upstream.state_dict())
+    x = torch.randn(num_tokens, dim)
+    grad_scores = torch.randn(num_tokens, top_k)
+
+    results = []
+    for router in (upstream, tpu):
+      router = router.to(self.accelerator_device)
+      x_device = x.to(self.accelerator_device).requires_grad_()
+      with mock.patch.object(
+          _DistinctRowGather, "apply", wraps=_DistinctRowGather.apply
+      ) as gather:
+        scores, expert_ids, _ = router(x_device)
+      scores.backward(grad_scores.to(self.accelerator_device))
+      results.append((
+          gather.call_count,
+          scores.detach().cpu(),
+          expert_ids.cpu(),
+          x_device.grad.cpu(),
+          router.gate.weight.grad.cpu(),
+      ))
+
+    (upstream_calls, *upstream_out), (tpu_calls, *tpu_out) = results
+    self.assertEqual(upstream_calls, 0)
+    # Ignored off TPU.
+    self.assertEqual(tpu_calls, int(self.accelerator_device.type == "tpu"))
+    for name, expected, actual in zip(
+        ("scores", "expert_ids", "x_grad", "gate_grad"), upstream_out, tpu_out
+    ):
+      self.assertTrue(torch.equal(expected, actual), name)
+    # Group-limited routing is on: each token's experts span at most
+    # `num_limited_groups` groups.
+    groups = upstream_out[1] // (num_experts // num_groups)
+    self.assertLessEqual(
+        max(len(set(row.tolist())) for row in groups), num_limited_groups
+    )
 
   @parameterized.named_parameters(*FULL_MODEL_TEST_CONFIGS)
   def test_deepseek_complete_model_training_steps_cpu_device_parity(

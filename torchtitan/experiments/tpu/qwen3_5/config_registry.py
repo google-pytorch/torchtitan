@@ -307,6 +307,25 @@ def qwen35_moe_debugmodel_pallas_gmm() -> TPUTrainerConfig:
   return cfg
 
 
+def qwen35_moe_debugmodel_fp8_experts() -> TPUTrainerConfig:
+  """`qwen35_moe_debugmodel_pallas_gmm` with every expert GEMM in FP8.
+
+  The tokamax FP8 GMM/TGMM (`use_fp8_grouped_mm`) on 256-row tiles with full
+  K and N, which fit the debug model's D = F = 256. For the EP parity tests of
+  the FP8 experts, including routing weights before W2.
+  """
+  cfg = qwen35_moe_debugmodel_pallas_gmm()
+  assert cfg.model_spec is not None
+  tiles = ((256, 0, 0), (256, 0, 0), (256, 0, 0))
+  for _, experts, _, _ in cfg.model_spec.model.traverse(
+      TpuGroupedExperts.Config
+  ):
+    experts.use_fp8_grouped_mm = True
+    experts.fp8_w13_tilings = tiles
+    experts.fp8_w2_tilings = tiles
+  return cfg
+
+
 def qwen35_moe_debugmodel_tpu_moe_kernels() -> TPUTrainerConfig:
   """Debug config for 4-layer hybrid Qwen3.5 MoE with the TPU MoE kernels.
 

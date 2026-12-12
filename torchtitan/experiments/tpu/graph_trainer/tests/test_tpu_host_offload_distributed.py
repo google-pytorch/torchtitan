@@ -126,24 +126,25 @@ def _check_attention_saved_and_offload_engaged(gm):
 def _train_and_check(config, check):
   """Trains, then checks the graph the trainer produced.
 
-  `start_trainer` builds the trainer and drops it, so the only way to reach
-  `_traced_step` is to catch the instance on its way past.
+  `start_trainer` builds the trainer, trains and closes it, and `close()` drops
+  the traced step, so the graph is caught on its way past, just before close.
   """
   captured = []
-  original = TpuGraphTrainer.train
+  original = TpuGraphTrainer.close
 
-  def train(self, *args, **kwargs):
-    captured.append(self)
+  def close(self, *args, **kwargs):
+    if self._traced_step is not None:  # pylint: disable=protected-access
+      captured.append(self._traced_step.gm)  # pylint: disable=protected-access
     return original(self, *args, **kwargs)
 
-  TpuGraphTrainer.train = train
+  TpuGraphTrainer.close = close
   try:
     torchtitan.experiments.tpu.train.start_trainer(config)
   finally:
-    TpuGraphTrainer.train = original
+    TpuGraphTrainer.close = original
 
-  assert captured, "the graph trainer never ran"
-  check(captured[0]._traced_step.gm)  # pylint: disable=protected-access
+  assert captured, "the graph trainer never traced a step"
+  check(captured[0])
 
 
 # Module level, not closures: the workers are spawned, so whatever is passed as

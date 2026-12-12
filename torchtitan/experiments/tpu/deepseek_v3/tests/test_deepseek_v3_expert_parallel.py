@@ -27,11 +27,11 @@ import torchtitan.experiments.tpu.deepseek_v3 as tpu_deepseek_v3
 from torchtitan.experiments.tpu.deepseek_v3 import config_registry
 from torchtitan.experiments.tpu.deepseek_v3.model import TpuDeepSeekV3Config
 from torchtitan.experiments.tpu.graph_trainer import deepseek_v3 as tpu_graph
-from torchtitan.experiments.tpu.overrides.discarded_token_counter import (
-    TpuDiscardedTokenCounterTpuDeepSeekV3Router,
-)
 from torchtitan.experiments.tpu.graph_trainer.config import (
     apply_tpu_graph_trainer_model_transforms,
+)
+from torchtitan.experiments.tpu.overrides.discarded_token_counter import (
+    TpuDiscardedTokenCounterTpuDeepSeekV3Router,
 )
 from torchtitan.experiments.tpu.tpu_job_config import TPUConfig
 from torchtitan.models.common.moe import RoutedExperts, TokenChoiceTopKRouter
@@ -261,6 +261,7 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
     routers = [
         r for _, r, _, _ in model_config.traverse(TokenChoiceTopKRouter.Config)
     ]
+    # The proxy has `num_moe_layers=7` (config_registry.py:441).
     self.assertLen(routers, 7)
     self.assertLen(upstream_routers, 7)
     for router, upstream in zip(routers, upstream_routers):
@@ -291,6 +292,7 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
             TokenChoiceTopKRouter.Config
         )
     ]
+    # The scan proxy wraps the `num_moe_layers=7` proxy (config_registry.py:441).
     self.assertLen(routers, 7)
     for router in routers:
       self.assertIs(

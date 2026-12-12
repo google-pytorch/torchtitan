@@ -14,6 +14,7 @@ from absl.testing import parameterized
 import torch
 from torch import nn
 import torchtitan.experiments.tpu.deepseek_v3 as deepseek_v3_tpu
+from torchtitan.experiments.tpu.components import router as tpu_router
 from torchtitan.experiments.tpu.components.router import (
     TpuDeepSeekV3Router,
     _DistinctRowGather,
@@ -329,11 +330,13 @@ class DeepseekV3Test(base_device_test.BaseAcceleratorDeviceTest):
       x_device = x.to(self.accelerator_device).requires_grad_()
       with mock.patch.object(
           _DistinctRowGather, "apply", wraps=_DistinctRowGather.apply
-      ) as gather:
+      ) as gather, mock.patch.object(
+          tpu_router, "_one_hot_select", wraps=tpu_router._one_hot_select
+      ) as select:
         scores, expert_ids, _ = router(x_device)
       scores.backward(grad_scores.to(self.accelerator_device))
       results.append((
-          gather.call_count,
+          (gather.call_count, select.call_count),
           scores.detach().cpu(),
           expert_ids.cpu(),
           x_device.grad.cpu(),
@@ -341,9 +344,10 @@ class DeepseekV3Test(base_device_test.BaseAcceleratorDeviceTest):
       ))
 
     (upstream_calls, *upstream_out), (tpu_calls, *tpu_out) = results
-    self.assertEqual(upstream_calls, 0)
-    # Ignored off TPU.
-    self.assertEqual(tpu_calls, int(self.accelerator_device.type == "tpu"))
+    self.assertEqual(upstream_calls, (0, 0))
+    # Ignored off TPU. On TPU the flag must reach the one-hot select.
+    on_tpu = int(self.accelerator_device.type == "tpu")
+    self.assertEqual(tpu_calls, (on_tpu, on_tpu))
     for name, expected, actual in zip(
         ("scores", "expert_ids", "x_grad", "gate_grad"), upstream_out, tpu_out
     ):

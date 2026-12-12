@@ -516,7 +516,11 @@ def test_router_one_hot_select_matches_gather():
     ref.backward(grad)
     for vpu_gather_fwd in (False, True):
         x = scores.clone().requires_grad_()
-        out = tpu_router._DistinctRowGather.apply(x, idx, vpu_gather_fwd)
+        with mock.patch.object(
+            tpu_router, "_one_hot_select", wraps=tpu_router._one_hot_select
+        ) as select:
+            out = tpu_router._DistinctRowGather.apply(x, idx, vpu_gather_fwd)
+        assert select.call_count == int(vpu_gather_fwd)
         out.backward(grad)
         assert torch.equal(out, ref)
         assert torch.equal(x.grad, ref_in.grad)

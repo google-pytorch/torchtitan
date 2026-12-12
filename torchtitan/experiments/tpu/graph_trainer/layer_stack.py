@@ -1900,6 +1900,12 @@ def _apply_stacked_layers(
                 "scanned decoder layers need the scan backward patch and it did"
                 " not install; the warning above says which case this is."
             )
+        # So scan also traces under TPU autocast (verl runs the step that way).
+        from torchtitan.experiments.tpu.components.scan_autocast_patch import (  # pylint: disable=g-import-not-at-top
+            apply_scan_autocast_fallthrough_patch,
+        )
+
+        apply_scan_autocast_fallthrough_patch()
 
     # Only a rewritten model calls its layers container. A stock `Decoder`
     # loops over the layers directly, so it would ignore the stacks and

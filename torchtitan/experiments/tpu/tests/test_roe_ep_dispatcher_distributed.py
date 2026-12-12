@@ -287,6 +287,7 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
         num_out_tokens,
         cap,
         reduce_block_size,
+        scores_flat_M=None,
     ):
         del num_out_tokens, reduce_block_size
         e = num_experts // ep_size
@@ -302,7 +303,7 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
             [0, count], dtype=torch.int32, device=ids_flat_M.device
         )
         empty = ids_flat_M.new_zeros(0, dtype=torch.int32)
-        return (
+        tables = (
             group_sizes_e,
             token_ids_sorted_cap,
             window_slot_order_cap,
@@ -310,6 +311,13 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
             empty,
             empty,
             ids_flat_M.new_zeros(1, dtype=torch.int32),
+        )
+        if scores_flat_M is None:
+            return tables
+        return tables + (
+            roe_gather_row_scales(
+                scores_flat_M.float(), window_slot_order_cap, start_count_2
+            ),
         )
 
     def roe_compute_routing_with_overflow(*args, **kwargs):
@@ -400,6 +408,16 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
         valid = _valid_rows(scales.shape[0], start_count_2).squeeze(-1)
         return torch.where(valid, scales, torch.zeros_like(scales))
 
+    def roe_row_scales_from_window(
+        scores_flat_M, window_scores_cap, window_slot_order_cap, start_count_2
+    ):
+        # Values from the routing's window scores; gradient as the gather's.
+        layouts.append(("row_scales_from_window", ()))
+        gathered = roe_gather_row_scales(
+            scores_flat_M, window_slot_order_cap, start_count_2
+        ).float()
+        return window_scores_cap + (gathered - gathered.detach())
+
     for fn in (
         roe_3d_tokens_unpadded,
         safe_gather_block_size,
@@ -411,6 +429,7 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
         roe_unsort_combine,
         roe_unsort_reduce,
         roe_gather_row_scales,
+        roe_row_scales_from_window,
     ):
         setattr(fake, fn.__name__, fn)
     return fake
@@ -454,13 +473,14 @@ def _run_roe_3d_vs_2d_tokens(
 
         return mock.Mock(apply=apply)
 
-    def run(roe_3d_tokens):
+    def run(roe_3d_tokens, roe_sorted_row_scales=False):
         layouts = []
         dispatcher = _CpuRoETokenDispatcher.Config(
             num_experts=num_experts,
             top_k=top_k,
             ep_transport="ring_of_experts",
             roe_3d_tokens=roe_3d_tokens,
+            roe_sorted_row_scales=roe_sorted_row_scales,
         ).build()
         if scale_before_down_proj:
             dispatcher.enable_row_scale_dispatch()
@@ -505,10 +525,13 @@ def _run_roe_3d_vs_2d_tokens(
         # The EP all-gather moves the rank-local tokens in the kernels' layout
         # (then the scores), the gather kernel reads the all-gathered buffer
         # in it, and combine reduce-scatters the reduce kernel's output in it.
+        # With `roe_sorted_row_scales`, the row scales come from the routing.
+        sorted_scales = [("row_scales_from_window", ())] * roe_sorted_row_scales
         assert layouts == [
             ("ag", _token_shape(tokens_per_rank, dim, tokens_3d)),
             ("ag", (tokens_per_rank, top_k)),
             ("gather", _token_shape(g, dim, tokens_3d)),
+            *sorted_scales,
             ("reduce", _token_shape(g, dim, tokens_3d)),
             ("rs", _token_shape(g, dim, tokens_3d)),
         ], layouts
@@ -520,6 +543,12 @@ def _run_roe_3d_vs_2d_tokens(
     # Pure layout change through the dispatcher's reshapes and collectives
     # (the fakes compute both layouts alike): bit-identical results.
     for got in ((out_2d, dx_2d, dscores_2d), (out_auto, dx_auto, dscores_auto)):
+        torch.testing.assert_close(got[0], out_3d, rtol=0, atol=0)
+        torch.testing.assert_close(got[1], dx_3d, rtol=0, atol=0)
+        torch.testing.assert_close(got[2], dscores_3d, rtol=0, atol=0)
+    if scale_before_down_proj:
+        # Row scales from the routing sort: same values and gradients.
+        got = run(True, roe_sorted_row_scales=True)
         torch.testing.assert_close(got[0], out_3d, rtol=0, atol=0)
         torch.testing.assert_close(got[1], dx_3d, rtol=0, atol=0)
         torch.testing.assert_close(got[2], dscores_3d, rtol=0, atol=0)
@@ -1224,6 +1253,17 @@ class UseExpertParallelTransportTest(parameterized.TestCase):
         use_expert_parallel(cfg, ep_degree=2, roe_3d_tokens=override)
         assert cfg.routed.token_dispatcher.roe_3d_tokens is expected
         assert cfg.routed.token_dispatcher.build().roe_3d_tokens is expected
+
+    @parameterized.parameters((None, False), (True, True), (False, False))
+    def test_use_expert_parallel_sets_roe_sorted_row_scales(
+        self, override, expected
+    ):
+        cfg = _routed_model_cfg(
+            TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)
+        )
+        use_expert_parallel(cfg, ep_degree=2, roe_sorted_row_scales=override)
+        dispatcher = cfg.routed.token_dispatcher.build()
+        assert dispatcher.roe_sorted_row_scales is expected
 
     def test_unset_ep_transport_runs_upstream_all_to_all(self):
         config = TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)

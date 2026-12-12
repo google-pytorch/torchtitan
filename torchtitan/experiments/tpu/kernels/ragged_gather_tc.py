@@ -199,32 +199,49 @@ def _ragged_gather_reduce_tc_layout(
 
 
 def packed_stable_sort(
-    key: jax.Array, max_key: int
-) -> tuple[jax.Array, jax.Array]:
-  """Stable sort of ``arange(len(key))`` by non-negative ``key <= max_key``."""
+    key: jax.Array, max_key: int, payload: jax.Array | None = None
+) -> tuple[jax.Array, ...]:
+  """Stable sort of ``arange(len(key))`` by non-negative ``key <= max_key``.
+
+  Returns ``(sorted_key, sorted_positions)``, plus ``payload[sorted_positions]``
+  when ``payload`` is given: the payload rides along as a second sort operand,
+  which is cheaper than gathering it afterwards (XLA lowers a 1-D index gather
+  to a slow TensorCore loop or a SparseCore offload).
+  """
   n = key.shape[0]
   positions = jnp.arange(n, dtype=jnp.int32)
+  extra = () if payload is None else (payload,)
   if n <= 1:
-    return key.astype(jnp.int32), positions
+    return (key.astype(jnp.int32), positions, *extra)
   pos_bits = max(1, (n - 1).bit_length())
   key_bits = max(1, int(max_key).bit_length())
   if pos_bits + key_bits > 32:
-    sorted_key, sorted_positions = jax.lax.sort(
-        (key.astype(jnp.int32), positions), num_keys=1, is_stable=True
+    return tuple(
+        jax.lax.sort(
+            (key.astype(jnp.int32), positions, *extra),
+            num_keys=1,
+            is_stable=True,
+        )
     )
-    return sorted_key, sorted_positions
   shift = jnp.uint32(pos_bits)
   packed_key = (key.astype(jnp.uint32) << shift) | positions.astype(jnp.uint32)
-  sorted_packed = jax.lax.sort(packed_key, is_stable=False)
+  # Packed keys are unique, so an unstable sort is stable on `key`.
+  sorted_packed, *sorted_extra = jax.lax.sort(
+      (packed_key, *extra), num_keys=1, is_stable=False
+  )
   sorted_positions = (sorted_packed & jnp.uint32((1 << pos_bits) - 1)).astype(
       jnp.int32
   )
-  return (sorted_packed >> shift).astype(jnp.int32), sorted_positions
+  return (
+      (sorted_packed >> shift).astype(jnp.int32),
+      sorted_positions,
+      *sorted_extra,
+  )
 
 
 def _sort_slots_by_expert(
-    ids_flat_M: jax.Array, num_experts: int
-) -> tuple[jax.Array, jax.Array]:
+    ids_flat_M: jax.Array, num_experts: int, payload_M: jax.Array | None = None
+) -> tuple[jax.Array, ...]:
   """Stable sort of the routed slots by expert id, padding routes last.
 
   An MoE that skips padding tokens (``MoE.Config.skip_padding_tokens``) marks
@@ -235,10 +252,11 @@ def _sort_slots_by_expert(
   an id of ``num_experts + 1`` can carry past the 32-bit packed key (e.g. 512
   experts and ``2**22 < M <= 2**23`` slots), wrapping a padding route onto
   expert 1.
-  Real ids (``< num_experts``) sort exactly as before.
+  Real ids (``< num_experts``) sort exactly as before. ``payload_M`` (e.g.
+  the routes' scores) is returned in the same sorted order.
   """
   key_M = jnp.minimum(ids_flat_M.astype(jnp.int32), jnp.int32(num_experts))
-  return packed_stable_sort(key_M, num_experts)
+  return packed_stable_sort(key_M, num_experts, payload_M)
 
 
 def _sorted_expert_offsets(
@@ -1203,6 +1221,7 @@ def _roe_window_routing_metadata(
     cap: int,
     reduce_block_size: int,
     with_overflow: bool = False,
+    scores_flat_M: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
   """Ring-of-Experts routing keeping only this shard's ``[cap]`` window.
 
@@ -1226,9 +1245,15 @@ def _roe_window_routing_metadata(
     ``slot_order_M[start + j * cap : start + (j + 1) * cap]``.
 
   The first seven outputs are identical in both modes.
+
+  With ``scores_flat_M``, an output after the first seven holds the FP32
+  scores of the window's slots (``scores_flat_M[window_slot_order_cap]``, 0
+  past ``count``), carried through the expert sort instead of gathered.
   """
-  sorted_experts_M, slot_order_M = _sort_slots_by_expert(
-      ids_flat_M, num_experts
+  sorted_experts_M, slot_order_M, *sorted_scores = _sort_slots_by_expert(
+      ids_flat_M,
+      num_experts,
+      None if scores_flat_M is None else scores_flat_M.astype(jnp.float32),
   )
   group_offsets_Ep1 = _sorted_expert_offsets(sorted_experts_M, num_experts)
   shard_idx = ep_rank_1[0].astype(jnp.int32)
@@ -1274,6 +1299,12 @@ def _roe_window_routing_metadata(
       meta.tokens,
       meta.blocks,
   )
+  if sorted_scores:
+    valid_cap = jnp.arange(cap, dtype=jnp.int32) < count
+    window_scores_cap = jax.lax.dynamic_slice_in_dim(
+        jnp.pad(sorted_scores[0], (0, cap)), start, cap, axis=0
+    )
+    outputs += (jnp.where(valid_cap, window_scores_cap, 0.0),)
   if not with_overflow:
     return outputs
   unclamped_group_sizes_e = jnp.diff(local_offsets_ep1).astype(jnp.int32)
@@ -1351,6 +1382,31 @@ def _roe_routing_metadata_with_overflow_tpu(
       cap=cap,
       reduce_block_size=reduce_block_size,
       with_overflow=True,
+  )
+
+
+@pallas.jax_op("tt_moe::roe_routing_metadata_scores")
+def _roe_routing_metadata_scores_tpu(
+    ids_flat_M: jax.Array,
+    ep_rank_1: jax.Array,
+    scores_flat_M: jax.Array,
+    num_experts: int,
+    ep_size: int,
+    top_k: int,
+    num_out_tokens: int,
+    cap: int,
+    reduce_block_size: int,
+) -> tuple[jax.Array, ...]:
+  return _roe_window_routing_metadata(
+      ids_flat_M,
+      ep_rank_1,
+      num_experts=num_experts,
+      ep_size=ep_size,
+      top_k=top_k,
+      num_out_tokens=num_out_tokens,
+      cap=cap,
+      reduce_block_size=reduce_block_size,
+      scores_flat_M=scores_flat_M,
   )
 
 
@@ -1698,6 +1754,38 @@ _roe_row_scale_fwd.register_autograd(
 )
 
 
+@pallas.jax_op("tt_moe::roe_row_scale_from_window_fwd")
+def _roe_row_scale_from_window_fwd(
+    scores_flat_M: jax.Array,
+    window_scores_cap: jax.Array,
+    window_slot_order_cap: jax.Array,
+    start_count_2: jax.Array,
+) -> jax.Array:
+  # `scores_flat_M` is an input only so autograd routes its gradient here;
+  # the routing sort already permuted its values into `window_scores_cap`.
+  del scores_flat_M, window_slot_order_cap, start_count_2
+  return window_scores_cap.astype(jnp.float32)
+
+
+def _roe_row_scale_from_window_setup_context(ctx, inputs, output):
+  del output
+  scores_flat_M, _, window_slot_order_cap, start_count_2 = inputs
+  ctx.save_for_backward(window_slot_order_cap, start_count_2)
+  ctx.num_slots = scores_flat_M.shape[0]
+  ctx.scores_dtype = scores_flat_M.dtype
+
+
+def _roe_row_scale_from_window_backward(ctx, grad_row_scale_R):
+  grad_scores, _, _ = _roe_row_scale_backward(ctx, grad_row_scale_R)
+  return grad_scores, None, None, None
+
+
+_roe_row_scale_from_window_fwd.register_autograd(
+    _roe_row_scale_from_window_backward,
+    setup_context=_roe_row_scale_from_window_setup_context,
+)
+
+
 # --- Public PyTorch Entrypoints ---
 
 
@@ -1711,18 +1799,12 @@ def roe_compute_routing(
     num_out_tokens: int,
     cap: int,
     reduce_block_size: int,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-]:
+    scores_flat_M: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, ...]:
   """Computes Ring-of-Experts Pallas TC routing metadata on TPU.
 
-  Returns a 7-tuple of ``int32`` tensors for this rank's ``[cap]`` window:
+  Returns ``int32`` tensors for this rank's ``[cap]`` window (plus one FP32
+  tensor with ``scores_flat_M``, see below):
     - ``local_group_sizes_e``: ``[E_local]`` routed slots per local expert.
     - ``token_ids_sorted_cap``: ``[cap]`` global token ids in sorted slot order.
     - ``window_slot_order_cap``: ``[cap]`` flat slot indices in ``[0, M)``.
@@ -1730,11 +1812,26 @@ def roe_compute_routing(
     - ``src_rows``: ``[slots_len]`` compacted source row indices for reduce.
     - ``tokens``: ``[slots_len]`` compacted output token indices for reduce.
     - ``blocks``: ``[1 + 4 * max_blocks]`` VMEM block table for reduce.
+
+  With ``scores_flat_M`` (``[M]``, no gradient), an eighth FP32 tensor holds
+  the window's scores for ``roe_row_scales_from_window``.
   """
   if ids_flat_M.dtype != torch.int32:
     ids_flat_M = ids_flat_M.to(torch.int32)
   if ep_rank_1.dtype != torch.int32:
     ep_rank_1 = ep_rank_1.to(torch.int32)
+  if scores_flat_M is not None:
+    return _roe_routing_metadata_scores_tpu(
+        ids_flat_M.contiguous(),
+        ep_rank_1.contiguous(),
+        scores_flat_M.detach().contiguous(),
+        num_experts,
+        ep_size,
+        top_k,
+        num_out_tokens,
+        cap,
+        reduce_block_size,
+    )
   return _roe_routing_metadata_tpu(
       ids_flat_M.contiguous(),
       ep_rank_1.contiguous(),
@@ -2022,12 +2119,32 @@ def roe_gather_row_scales(
   )
 
 
+def roe_row_scales_from_window(
+    scores_flat_M: torch.Tensor,
+    window_scores_cap: torch.Tensor,
+    window_slot_order_cap: torch.Tensor,
+    start_count_2: torch.Tensor,
+) -> torch.Tensor:
+  """``roe_gather_row_scales`` given the window's scores from routing.
+
+  Same values and backward; ``window_scores_cap`` is ``roe_compute_routing``'s
+  eighth output, so the forward needs no index gather.
+  """
+  return _roe_row_scale_from_window_fwd(
+      scores_flat_M.contiguous(),
+      window_scores_cap.contiguous(),
+      window_slot_order_cap.contiguous(),
+      start_count_2.contiguous(),
+  )
+
+
 __all__ = [
     "SCALE_DSCORE_BLOCK_ROWS",
     "roe_3d_tokens_unpadded",
     "roe_compute_routing",
     "roe_gather_out_2d",
     "roe_gather_row_scales",
+    "roe_row_scales_from_window",
     "roe_sort_gather",
     "roe_unsort_combine",
     "roe_unsort_reduce",

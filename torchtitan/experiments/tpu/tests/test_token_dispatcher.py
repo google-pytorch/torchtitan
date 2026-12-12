@@ -497,6 +497,72 @@ def test_dispatch_options_override_sets_config():
     assert not root.router.vpu_gather_bwd
 
 
+def test_router_one_hot_select_matches_gather():
+    """``vpu_gather_fwd``'s one-hot forward and VPU backward equal ``gather``'s.
+
+    Bitwise: every one-hot row sum adds one selected value to zeros.
+    """
+    from torchtitan.experiments.tpu.components import router as tpu_router
+
+    torch.manual_seed(0)
+    num_tokens, num_experts, top_k = 64, 32, 8
+    scores = torch.rand(num_tokens, num_experts)
+    idx = torch.stack(
+        [torch.randperm(num_experts)[:top_k] for _ in range(num_tokens)]
+    )
+    grad = torch.randn(num_tokens, top_k)
+    ref_in = scores.clone().requires_grad_()
+    ref = ref_in.gather(-1, idx)
+    ref.backward(grad)
+    for vpu_gather_fwd in (False, True):
+        x = scores.clone().requires_grad_()
+        with mock.patch.object(
+            tpu_router, "_one_hot_select", wraps=tpu_router._one_hot_select
+        ) as select:
+            out = tpu_router._DistinctRowGather.apply(x, idx, vpu_gather_fwd)
+        assert select.call_count == int(vpu_gather_fwd)
+        out.backward(grad)
+        assert torch.equal(out, ref)
+        assert torch.equal(x.grad, ref_in.grad)
+
+
+def test_use_expert_parallel_sets_router_vpu_gather():
+    from torchtitan.config.configurable import Configurable
+    from torchtitan.experiments.tpu.components.expert_parallel import (
+        use_expert_parallel,
+    )
+    from torchtitan.experiments.tpu.components.router import (
+        TpuTokenChoiceTopKRouter,
+    )
+    from torchtitan.models.common.activation import Sigmoid
+    from torchtitan.models.common.linear import RouterGateLinear
+    from torchtitan.models.common.moe import TokenChoiceTopKRouter
+
+    @dataclasses.dataclass(kw_only=True, slots=True)
+    class Root(Configurable.Config):
+        router: TokenChoiceTopKRouter.Config
+
+    root = Root(
+        router=TokenChoiceTopKRouter.Config(
+            num_experts=4,
+            top_k=2,
+            gate=RouterGateLinear.Config(in_features=8, out_features=4),
+            score_func=Sigmoid.Config(),
+        )
+    )
+    use_expert_parallel(root, ep_degree=2, router_vpu_gather=True)
+    assert isinstance(root.router, TpuTokenChoiceTopKRouter.Config)
+    router = root.router.build()
+    assert router.vpu_gather_fwd and router.vpu_gather_bwd
+
+    # `False` overrides a recipe that turned it on; `None` keeps the recipe's.
+    use_expert_parallel(root, ep_degree=2, router_vpu_gather=None)
+    assert root.router.vpu_gather_fwd
+    use_expert_parallel(root, ep_degree=2, router_vpu_gather=False)
+    assert isinstance(root.router, TpuTokenChoiceTopKRouter.Config)
+    assert not root.router.vpu_gather_fwd
+
+
 @pytest.mark.parametrize("reuse_inverse", [False, True])
 def test_local_dispatch_padding_mask_sentinel(reuse_inverse):
     num_experts, top_k = 3, 2

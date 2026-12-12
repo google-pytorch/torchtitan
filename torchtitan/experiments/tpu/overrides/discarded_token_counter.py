@@ -17,7 +17,10 @@ import logging
 import torch
 
 from torchtitan.config import derive, override
-from torchtitan.experiments.tpu.components.router import TpuTokenChoiceTopKRouter
+from torchtitan.experiments.tpu.components.router import (
+    TpuDeepSeekV3Router,
+    TpuTokenChoiceTopKRouter,
+)
 from torchtitan.models.common.moe import MoE, TokenChoiceTopKRouter
 from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
 
@@ -82,12 +85,29 @@ class TpuDiscardedTokenCounterTpuRouter(
     pass
 
 
+class TpuDiscardedTokenCounterTpuDeepSeekV3Router(
+    _DiscardedTokenCounterMixin, TpuDeepSeekV3Router
+):
+  """`TpuDeepSeekV3Router` that discards its token counter.
+
+  For DeepSeek-V3 with `--tpu_config.ep_router_vpu_gather`, which swaps in the
+  TPU router before this override runs.
+  """
+
+  @dataclass(kw_only=True, slots=True)
+  class Config(TpuDeepSeekV3Router.Config):
+    pass
+
+
 # Router config type -> its counter-discarding replacement. Exact types only: a
 # subclass may read the counter or change how it is written.
 _DISCARDING_ROUTER_CONFIGS = {
     TokenChoiceTopKRouter.Config: TpuDiscardedTokenCounterRouter.Config,
     TpuTokenChoiceTopKRouter.Config: TpuDiscardedTokenCounterTpuRouter.Config,
     DeepSeekV3Router.Config: TpuDiscardedTokenCounterDeepSeekV3Router.Config,
+    TpuDeepSeekV3Router.Config: (
+        TpuDiscardedTokenCounterTpuDeepSeekV3Router.Config
+    ),
 }
 
 
@@ -139,6 +159,7 @@ __all__ = [
     "TpuDiscardedTokenCounterDeepSeekV3Router",
     "TpuDiscardedTokenCounterMoE",
     "TpuDiscardedTokenCounterRouter",
+    "TpuDiscardedTokenCounterTpuDeepSeekV3Router",
     "TpuDiscardedTokenCounterTpuRouter",
     "tpu_discarded_token_counter",
 ]

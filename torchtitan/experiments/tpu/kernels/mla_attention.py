@@ -12,9 +12,17 @@ and returns ``o [B, S, H * 128]``, which feeds ``wo`` directly. The backward
 returns dq in q's layout (through the rope), dkv in kv's layout and dk_pe for
 the roped k_pe. Tiles, and fused vs split backward, follow the shape
 (``mla_splash.forward_tiles`` / ``backward_tiles``).
+
+``mla_attention(..., save_output_fp8=True)`` keeps o for backward in e4m3
+(one FP32 scale per token and head) instead of BF16, so a memory policy that
+saves the Splash forward (save region ``attention.inner_attention``) stores
+half the bytes. ``wo`` and the Splash backward both read the dequantized o, so
+backward needs neither the BF16 o nor a Splash forward replay.
 """
 
 import jax
+from jax import lax
+import jax.numpy as jnp
 import spmd_types as spmd
 import torch
 from torch_tpu._internal import pallas
@@ -23,7 +31,13 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INNER_ATTENTION,
     annotate_region,
 )
+from torchtitan.experiments.tpu.kernels import fp8_scale
 from torchtitan.experiments.tpu.kernels import mla_splash
+
+# e4m3 with one scale per token and head (over v's 128 dims), as the e4m3
+# operands of MaxText's ``fp8_full`` recipe.
+SAVED_OUTPUT_DTYPE = jnp.float8_e4m3fn
+_V_HEAD_DIM = 128
 
 
 def _jax_mla_fwd(q: jax.Array, kv: jax.Array, k_pe: jax.Array, cos: jax.Array,
@@ -77,6 +91,99 @@ def _backward(ctx, grad_o, grad_lse):
 mla_attn_op.register_autograd(_backward, setup_context=_setup_context)
 
 
+def quantize_output(o: jax.Array) -> tuple[jax.Array, jax.Array]:
+  """``o [B, S, H * 128]`` -> e4m3 bits as int8, scales ``[B, S, H, 1]`` f32."""
+  b, s, v = o.shape
+  o_heads = o.reshape(b, s, v // _V_HEAD_DIM, _V_HEAD_DIM).astype(jnp.float32)
+  amax = jnp.max(jnp.abs(o_heads), axis=-1, keepdims=True)
+  scale = fp8_scale.scale_from_amax(amax, SAVED_OUTPUT_DTYPE)
+  o_q = (o_heads / scale).astype(SAVED_OUTPUT_DTYPE)
+  # int8 carries the e4m3 bits across the torch boundary.
+  return lax.bitcast_convert_type(o_q, jnp.int8).reshape(o.shape), scale
+
+
+def dequantize_output(o_q: jax.Array, scale: jax.Array,
+                      dtype: jnp.dtype) -> jax.Array:
+  """Inverse of ``quantize_output``, back to ``[B, S, H * 128]`` in ``dtype``."""
+  b, s, v = o_q.shape
+  o_heads = lax.bitcast_convert_type(o_q, SAVED_OUTPUT_DTYPE).reshape(
+      b, s, v // _V_HEAD_DIM, _V_HEAD_DIM)
+  # In ``dtype``, not FP32: e4m3 converts to BF16 exactly, the scale's BF16
+  # rounding (2^-9) is far below e4m3's (2^-4), and an FP32 dequantize made XLA
+  # keep an FP32 copy of o per layer (+0.7 GiB peak on a v6e EP 4 proxy).
+  return (o_heads.astype(dtype) * scale.astype(dtype)).reshape(b, s, v)
+
+
+def _jax_mla_fwd_fp8_output(
+    q: jax.Array, kv: jax.Array, k_pe: jax.Array, cos: jax.Array,
+    sin: jax.Array, segment_ids: jax.Array, scale: float, block_q: int,
+    block_kv: int, heads_per_step: int
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  o, lse = _jax_mla_fwd(q, kv, k_pe, cos, sin, segment_ids, scale, block_q,
+                        block_kv, heads_per_step)
+  o_q, o_scale = quantize_output(o)
+  return o_q, o_scale, lse
+
+
+def _jax_mla_output(q: jax.Array, kv: jax.Array, k_pe: jax.Array,
+                    cos: jax.Array, sin: jax.Array, segment_ids: jax.Array,
+                    o_q: jax.Array, o_scale: jax.Array, lse: jax.Array,
+                    scale: float) -> jax.Array:
+  # Takes every Splash backward input, so its autograd can save them.
+  del kv, k_pe, cos, sin, segment_ids, lse, scale
+  return dequantize_output(o_q, o_scale, q.dtype)
+
+
+def _jax_mla_bwd_fp8_output(
+    q: jax.Array, kv: jax.Array, k_pe: jax.Array, cos: jax.Array,
+    sin: jax.Array, segment_ids: jax.Array, o_q: jax.Array,
+    o_scale: jax.Array, lse: jax.Array, do: jax.Array, scale: float,
+    block_q: int, block_kv: int, heads_per_step: int,
+    split: bool) -> tuple[jax.Array, jax.Array, jax.Array]:
+  o = dequantize_output(o_q, o_scale, q.dtype)
+  return _jax_mla_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, scale,
+                      block_q, block_kv, heads_per_step, split)
+
+
+# The Splash forward with o in e4m3. No autograd (called on detached inputs):
+# ``mla_output_op`` owns the backward, so backward reads only this op's
+# outputs (e4m3 o, scales, LSE), never a BF16 o.
+mla_attn_fp8_output_op: torch._library.custom_ops.CustomOpDef = pallas.jax_op(
+    "pallas::mla_splash_attn_fwd_fp8_output", _jax_mla_fwd_fp8_output
+)
+# Dequantizes o. Cheap, so a full-recompute policy reruns it in backward from
+# the saved e4m3 o rather than storing its BF16 output for ``wo``.
+mla_output_op: torch._library.custom_ops.CustomOpDef = pallas.jax_op(
+    "pallas::mla_splash_attn_output", _jax_mla_output
+)
+mla_attn_op_backward_fp8_output: torch._library.custom_ops.CustomOpDef = (
+    pallas.jax_op("pallas::mla_splash_attn_bwd_fp8_output",
+                  _jax_mla_bwd_fp8_output)
+)
+
+
+def _output_setup_context(ctx, inputs, output, **kwargs):
+  del output, kwargs
+  ctx.save_for_backward(*inputs[:9])
+  ctx.scale = inputs[9]
+
+
+def _output_backward(ctx, grad_o):
+  q, kv, k_pe, cos, sin, segment_ids, o_q, o_scale, lse = ctx.saved_tensors
+  tiles = mla_splash.backward_tiles(
+      q.shape[1], o_q.shape[-1] // _V_HEAD_DIM, k_pe.shape[-1],
+      q.dtype.itemsize)
+  with spmd.no_typecheck():
+    dq, dkv, dk_pe = mla_attn_op_backward_fp8_output(
+        q, kv, k_pe, cos, sin, segment_ids, o_q, o_scale, lse,
+        grad_o.contiguous(), ctx.scale, *tiles)
+  return (dq, dkv, dk_pe) + (None,) * 7
+
+
+mla_output_op.register_autograd(
+    _output_backward, setup_context=_output_setup_context)
+
+
 def rope_pair_tables(
     cis: torch.Tensor, batch: int, seq: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -100,15 +207,29 @@ def mla_attention(
     segment_ids: torch.Tensor,
     *,
     scale: float,
+    save_output_fp8: bool = False,
 ) -> torch.Tensor:
   """MLA attention on unsplit projections; see the module docstring."""
   tiles = mla_splash.forward_tiles(
       q.shape[1], kv.shape[-1] // 256, k_pe.shape[-1])
-  inputs = (t.contiguous() for t in (q, kv, k_pe, cos, sin, segment_ids))
-  # The region lets a scan body's memory policy keep the output and LSE.
+  q, kv, k_pe, cos, sin, segment_ids = (
+      t.contiguous() for t in (q, kv, k_pe, cos, sin, segment_ids))
+  if not save_output_fp8:
+    # The region lets a scan body's memory policy keep the output and LSE.
+    with annotate_region(ATTENTION_INNER_ATTENTION):
+      o, _ = mla_attn_op(q, kv, k_pe, cos, sin, segment_ids, scale, *tiles)
+    return o
+  # Detached outside the region, so the region saves only the op's outputs
+  # (e4m3 o, scales, LSE).
+  q_const, kv_const, k_pe_const = q.detach(), kv.detach(), k_pe.detach()
   with annotate_region(ATTENTION_INNER_ATTENTION):
-    o, _ = mla_attn_op(*inputs, scale, *tiles)
-  return o
+    o_q, o_scale, lse = mla_attn_fp8_output_op(
+        q_const, kv_const, k_pe_const, cos, sin, segment_ids, scale, *tiles)
+  # Outside the region: backward reruns this dequantize instead of saving it.
+  return mla_output_op(
+      q, kv, k_pe, cos, sin, segment_ids, o_q, o_scale, lse, scale)
 
 
-__all__ = ["mla_attention", "rope_pair_tables"]
+__all__ = [
+    "dequantize_output", "mla_attention", "quantize_output", "rope_pair_tables"
+]

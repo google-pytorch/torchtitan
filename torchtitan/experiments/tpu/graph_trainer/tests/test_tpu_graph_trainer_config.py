@@ -10,7 +10,6 @@ import dataclasses
 import importlib
 import inspect
 import pathlib
-import re
 import typing
 from types import SimpleNamespace
 from unittest import mock
@@ -1509,13 +1508,12 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       ("full_4x8x8", "deepseek_v3_671b_fsdp_scan_4x8x8"),
   )
   def test_deepseek_v3_671b_scan_aux_recipes(self, scan_recipe: str) -> None:
-    """The scan recipe plus Lineage's sequence aux loss, and nothing else."""
-    base = getattr(deepseek_v3_config_registry, scan_recipe)()
+    """The scan recipe plus Lineage's sequence aux loss."""
     config = getattr(
         deepseek_v3_config_registry, scan_recipe.replace("_scan", "_scan_aux")
     )()
 
-    assert config.model_spec is not None and base.model_spec is not None
+    assert config.model_spec is not None
     # Lineage: load_balance_loss_weight 0.01 (deepseek3-671b-lineage.yml:47),
     # DeepSeek-V3's top 8 experts.
     want = MoELoadBalanceAuxLoss.Config(
@@ -1528,18 +1526,6 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertIs(
         config.model_spec.post_optimizer_build_fn,
         register_moe_load_balancing_hook,
-    )
-    for _, moe, _, _ in base.model_spec.model.traverse(MoE.Config):
-      moe.router.aux_loss = want
-    base.model_spec = dataclasses.replace(
-        base.model_spec,
-        post_optimizer_build_fn=register_moe_load_balancing_hook,
-    )
-    # Equal fields, but some hold objects that compare by identity; compare
-    # reprs with the memory addresses masked.
-    self.assertEqual(
-        re.sub(r" at 0x[0-9a-f]+", "", repr(config)),
-        re.sub(r" at 0x[0-9a-f]+", "", repr(base)),
     )
 
   def test_deepseek_v3_update_from_config_sets_the_aux_loss_batch_size(

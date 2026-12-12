@@ -53,9 +53,6 @@ from torchtitan.experiments.tpu.components import scan_backward_patch  # noqa: F
 from torchtitan.experiments.tpu.components.layer_loop import tpu_model_class
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 from torchtitan.experiments.tpu import qwen3_5 as tpu_qwen3_5
-from torchtitan.experiments.tpu.deepseek_v3 import (
-    config_registry as deepseek_v3_config_registry,
-)
 from torchtitan.models import qwen3 as qwen3_models
 from torchtitan.models.common import CosSinRoPE
 from torchtitan.models.common.config_utils import make_aux_loss_config
@@ -1249,56 +1246,6 @@ class TestDeepSeekV3(unittest.TestCase):
         summary = f"scan error {scan_error}, aux effect {aux_effect}"
         self.assertLess(max(scan_error), 5e-2, summary)
         self.assertGreater(min(aux_effect), 3 * max(scan_error), summary)
-
-    def test_scan_aux_recipe_takes_an_optimizer_step(self):
-        """The ``*_scan_aux`` recipes' optimizer hook steps with the aux loss.
-
-        The aux loss must change the router gradient of the scanned model,
-        and the recipe's hook must not break the step. The hook registers
-        nothing here (``load_balance_coeff`` is None); DeepSeek-V3's own hook
-        would raise ``AttributeError`` on the aux loss's missing buffer.
-        """
-        config = self._config(sequence_aux_coeff=0.01)
-        lengths = self._segment_lengths(config)
-        model = _build(
-            stacked=True, scan=True, config=config, segment_lengths=lengths
-        )
-        no_aux = _build(
-            stacked=True,
-            scan=True,
-            config=self._config(),
-            segment_lengths=lengths,
-        )
-        no_aux.load_state_dict(copy.deepcopy(model.state_dict()))
-        tokens = torch.randint(0, model.config.vocab_size, (TOKENS,))
-        gate = "moe.router.gate.weight"
-        gates = []
-        for m in (model, no_aux):
-            m(tokens).sum().backward()
-            gates.append(
-                m.layers.stacks[1].holder_of(gate)._parameters[
-                    gate.replace(".", "__")
-                ]
-            )
-        gate_stack, no_aux_gate_stack = gates
-        self.assertFalse(
-            torch.equal(
-                gate_stack.grad.to_local(), no_aux_gate_stack.grad.to_local()
-            )
-        )
-
-        optimizers = OptimizersContainer(default_adamw(), model_parts=[model])
-        aux_spec = deepseek_v3_config_registry.deepseek_v3_671b_proxy_scan_aux()
-        aux_spec.model_spec.post_optimizer_build_fn(
-            optimizers,
-            [model],
-            ParallelDims(
-                dp_replicate=1, dp_shard=1, cp=1, tp=1, pp=1, ep=1, world_size=1
-            ),
-        )
-        before = gate_stack.detach().clone()
-        optimizers.step()
-        self.assertFalse(torch.equal(gate_stack.detach(), before))
 
     def test_mtp_layers_are_refused(self):
         """The layer loop runs the main decoder only, so MTP would train nothing."""

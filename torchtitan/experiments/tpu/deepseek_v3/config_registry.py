@@ -275,9 +275,9 @@ def _set_moe_to_deepseek_v3_routing(
   aux loss; these recipes keep both off until each is shown to work on the TPU
   graph path (the bias update has not been tested there). The ``*_scan_aux``
   recipes turn the sequence-wise aux loss back on (``_enable_sequence_aux_loss``).
-  The stock
-  tpu-recipes deepseek3-671b TPU7x recipes also turn groups off, so step times
-  from before groups were on here compare with those, not with these recipes.
+  The stock tpu-recipes deepseek3-671b TPU7x recipes also turn groups off, so
+  step times from before groups were on here compare with those, not with these
+  recipes.
   """
   for _, moe, _, _ in model_config.traverse(MoE.Config):
     moe.num_experts = num_experts
@@ -299,24 +299,13 @@ _SEQUENCE_AUX_LOSS_COEFF_LINEAGE = 0.01
 def _enable_sequence_aux_loss(config: TpuGraphTrainer.Config) -> None:
   """Adds the sequence-wise load-balance aux loss to every MoE router.
 
-  Lineage's Megatron sequence aux loss (deepseek3-671b-lineage.yml:43-47) is
-  the same formula (MaxText dsv3_loss.py:299-307, ``moe.py``
-  ``_sequence_wise_load_balance_loss``). Upstream DeepSeek-V3's own
-  ``MicrobatchWiseLoadBalanceLoss`` cannot run under scan: it accumulates its
-  logged value into a buffer in the forward (``AuxLoss.inject``), which a scan
-  body cannot write. ``MoELoadBalanceAuxLoss`` writes no buffer with the
-  routing metrics off, as the scan recipes have them.
-
-  The model spec's optimizer hook becomes the load-balancing one only, as
-  upstream Qwen3's (``models/qwen3/__init__.py``): DeepSeek-V3's also zeroes
-  every ``AuxLoss.instance_acc`` before each step (``_zero_aux_losses``), and
-  ``MoELoadBalanceAuxLoss`` drops that buffer, so the step would raise
-  ``AttributeError``.
-
-  Limits: the aux loss value is not logged, because its only metric path is
-  the MoE routing metrics, which the scan recipes turn off. ``precompile_main``
-  does not pass the batch sizes the aux loss needs yet (its TODO), so these
-  recipes cannot be precompiled.
+  ``MoELoadBalanceAuxLoss`` runs under scan: with the routing metrics off it
+  writes no buffer in the forward, while DeepSeek-V3's own aux loss does. The
+  optimizer hook is upstream Qwen3's, since DeepSeek-V3's zeroes that buffer
+  and would raise on this loss, which has none.
+  Limits: the value is not logged (routing metrics are off), and
+  ``precompile_main`` does not pass the batch sizes it needs, so these recipes
+  cannot be precompiled.
   """
   assert config.model_spec is not None
   for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config):

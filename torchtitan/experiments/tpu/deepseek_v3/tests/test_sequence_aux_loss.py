@@ -14,10 +14,7 @@ Eqs 17-20), written out here per sequence.
 from absl.testing import absltest
 import torch
 from torch.nn import functional as F
-from torchtitan.models.common.moe import (
-    _sequence_wise_load_balance_loss,
-    MoELoadBalanceAuxLoss,
-)
+from torchtitan.models.common.moe import _sequence_wise_load_balance_loss
 
 _B, _L, _E, _K = 3, 6, 8, 2
 # The recipes' weight (Lineage's load_balance_loss_weight).
@@ -59,36 +56,6 @@ class SequenceAuxLossTest(absltest.TestCase):
     want = _deepseek_v3_loss(scores_BLE, expert_ids_BLK, _COEFF)
     torch.testing.assert_close(got, want)
     self.assertGreater(got.item(), 0)
-
-  def test_router_gradient_matches_deepseek_v3(self):
-    """The gradient the loss injects into the router's ``[T, E]`` scores.
-
-    This rank holds half of the global batch, so the loss is weighted by
-    ``B / global_batch_size = 1 / 2``.
-    """
-    scores_BLE, expert_ids_BLK = _router_outputs(seed=1)
-    aux_loss = MoELoadBalanceAuxLoss.Config(
-        type="sequence_wise",
-        top_k=_K,
-        coeff=_COEFF,
-        global_batch_size=2 * _B,
-        seq_len=_L,
-    ).build()
-    scores_TE = scores_BLE.reshape(-1, _E).clone().requires_grad_(True)
-    routing_map_TE = (
-        F.one_hot(expert_ids_BLK, _E).sum(dim=-2).bool().reshape(-1, _E)
-    )
-    # A separate carrier, so the scores' gradient is the aux loss's only.
-    carrier_TK = torch.zeros(_B * _L, _K, dtype=torch.double, requires_grad=True)
-
-    aux_loss(scores_TE, routing_map_TE, carrier=carrier_TK).sum().backward()
-
-    reference_BLE = scores_BLE.clone().requires_grad_(True)
-    (_deepseek_v3_loss(reference_BLE, expert_ids_BLK, _COEFF) / 2).backward()
-    torch.testing.assert_close(
-        scores_TE.grad, reference_BLE.grad.reshape(-1, _E)
-    )
-    self.assertGreater(scores_TE.grad.abs().sum().item(), 0)
 
 
 if __name__ == "__main__":

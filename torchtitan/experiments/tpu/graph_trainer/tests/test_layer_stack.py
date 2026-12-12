@@ -930,7 +930,7 @@ class TestStackable(unittest.TestCase):
                 for buffer in layer.buffers():
                     buffer.zero_()
                 layer.moe.expert_bias_E.fill_(i)
-                layer.moe.tokens_per_expert_E.fill_(i)
+                layer.moe.router.tokens_per_expert_E.fill_(i)
         check_layers_are_stackable(layers)
 
     def test_moe_layers_with_load_balancing_and_a_period_are_refused(self):
@@ -1240,7 +1240,7 @@ class TestDeepSeekV3(unittest.TestCase):
             """Forward and backward, then the hook; returns (output, counts, bias)."""
             output = model(tokens)
             output.sum().backward()
-            counts = [moe.tokens_per_expert_E.clone() for moe in moes(model)]
+            counts = [moe.router.tokens_per_expert_E.clone() for moe in moes(model)]
             optimizers = OptimizersContainer(default_adamw(), model_parts=[model])
             register_moe_load_balancing_hook(optimizers, [model], parallel_dims)
             optimizers.step()

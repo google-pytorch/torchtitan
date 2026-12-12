@@ -684,10 +684,12 @@ def _is_expert_stack(name: str) -> bool:
     return name.startswith(_EXPERT_STACK_PREFIX)
 
 
-# An MoE's load-balancing state (`MoE.__init__`): the bias steers this layer's
-# routing, and the counter collects this layer's routing for the optimizer
-# pre-hook that updates the bias. Each layer keeps its own; see `LayerStack.run`.
-_BALANCER_BUFFERS = ("expert_bias_E", "tokens_per_expert_E")
+# An MoE's load-balancing state, relative to the MoE: the bias (`MoE.__init__`)
+# steers this layer's routing, and the router's counter
+# (`TokenChoiceTopKRouter.__init__`) collects this layer's routing for the
+# optimizer pre-hook that updates the bias. Each layer keeps its own; see
+# `LayerStack.run`.
+_BALANCER_BUFFERS = ("expert_bias_E", "router.tokens_per_expert_E")
 
 
 def _balanced_moes(layer: nn.Module) -> list[str]:
@@ -1586,8 +1588,9 @@ class LayerStack:
         for path in self.balanced_moes:
             bias = slices[_mangle(f"{path}.expert_bias_E")]
             biases[f"{path}.expert_bias_E"] = bias
-            # Same shape and dtype as the counter buffer (`MoE.__init__`).
-            counts[f"{path}.tokens_per_expert_E"] = torch.zeros_like(bias)
+            # Same shape and dtype as the counter buffer
+            # (`TokenChoiceTopKRouter.__init__`).
+            counts[f"{path}.router.tokens_per_expert_E"] = torch.zeros_like(bias)
         return biases, counts
 
     def run(

@@ -884,6 +884,21 @@ def construct_tpu_transform_passes(
     )
     passes.append(apply_combine_barrier_pass)
     passes.append(apply_ep_chunk_barrier_pass)
+    model_cfg = getattr(config.model_spec, "model", None)
+    if hasattr(model_cfg, "traverse"):
+        from torchtitan.experiments.tpu.components.grouped_experts import (
+            TpuGroupedExperts,
+        )
+
+        if any(
+            experts.fp8_fuse_dw_accum
+            for _, experts, _, _ in model_cfg.traverse(TpuGroupedExperts.Config)
+        ):
+            from torchtitan.experiments.tpu.graph_trainer.passes.fuse_fp8_moe_dw_accum import (
+                apply_fuse_fp8_moe_dw_accum_pass,
+            )
+
+            passes.append(apply_fuse_fp8_moe_dw_accum_pass)
 
     if fsdp_barrier_policy != "none":
         model_config = config.model_spec.model

@@ -188,6 +188,19 @@ class TpuGroupedExperts(GroupedExperts):
         # gmm_v2/tgmm_v2 (dynamic M-bucketing, async zero-init, MegaCore
         # N/K parallelism). Kept separate from BF16 `use_gmm_v2`.
         fp8_use_gmm_v2: bool = False
+        # Fold cross-chunk / cross-microbatch FP8 MoE `dW13` and `dW2` adds
+        # into `tgmm_v2(..., partial_sum=...)` via `fuse_fp8_moe_dw_accum`.
+        fp8_fuse_dw_accum: bool = False
+        # Run forward W13 with `gmm_v2_fusible` (`fuse_act="silu"` + FP32
+        # `* row_scale` epilogue) and W2 with in-kernel LHS quantization on
+        # TPU7x. Recomputes `gate_up` in backward from `(x_q, x_scale)`, so
+        # enable only on full-remat recipes.
+        fp8_fused_w13_fwd: bool = False
+        # Order backward `grad_x` ahead of W2/W13 weight-gradient `tgmm_v2`s
+        # via `optimization_barrier` so EP backward combine `reduce_scatter`
+        # overlaps with both `tgmm_v2`s. Keep False at EP=1 so FSDP weight
+        # gradient `reduce_scatter` is not delayed.
+        fp8_dx_first_bwd_barrier: bool = False
         # Pallas v2 GMM/TGMM via upstream tokamax (packed-group dynamic M
         # tiling, fused act_silu forward). Pair with use_fused_w13=True for a
         # single w13 FSDP all-gather/reduce-scatter per layer.
@@ -203,8 +216,13 @@ class TpuGroupedExperts(GroupedExperts):
             raise ValueError(
                 "use_fused_w13 requires use_kernel_native_weight_layout=True"
             )
-        if config.use_fused_w13 and not config.use_gmm_v2:
-            raise ValueError("use_fused_w13 requires use_gmm_v2=True")
+        if config.use_fused_w13 and not (
+            config.use_gmm_v2 or config.use_fp8_grouped_mm
+        ):
+            raise ValueError(
+                "use_fused_w13 requires use_gmm_v2=True or"
+                " use_fp8_grouped_mm=True"
+            )
         if config.use_gmm_v2:
             if not config.use_pallas_grouped_mm:
                 raise ValueError("use_gmm_v2 requires use_pallas_grouped_mm=True")
@@ -280,6 +298,9 @@ class TpuGroupedExperts(GroupedExperts):
         self.fp8_w13_fused_lhs_quant = config.fp8_w13_fused_lhs_quant
         self.fp8_gather_quantized_weights = config.fp8_gather_quantized_weights
         self.fp8_use_gmm_v2 = config.fp8_use_gmm_v2
+        self.fp8_fuse_dw_accum = config.fp8_fuse_dw_accum
+        self.fp8_fused_w13_fwd = config.fp8_fused_w13_fwd
+        self.fp8_dx_first_bwd_barrier = config.fp8_dx_first_bwd_barrier
         self._native_sharding_applied = False
 
         if self.fp8_gather_quantized_weights:
@@ -564,6 +585,8 @@ class TpuGroupedExperts(GroupedExperts):
         """
         if not self.fp8_gather_quantized_weights:
             return {}
+        if self.use_fused_w13:
+            return {"fp8_w13": ("w13_ED2F",), "fp8_w2": ("w2_EFD",)}
         return {"fp8_w13": ("w1_EDF", "w3_EDF"), "fp8_w2": ("w2_EFD",)}
 
     @staticmethod
@@ -579,6 +602,26 @@ class TpuGroupedExperts(GroupedExperts):
         return prequantize_weight_shard(
             shard, all_gather, reduce_amax=reduce_amax
         )
+
+    @staticmethod
+    def scan_prequantize_local_amax(shard: torch.Tensor) -> torch.Tensor:
+        """``[1, N]`` FP32 local column absmax for coalesced scan amax AR."""
+        from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
+            weight_col_amax,
+        )
+
+        return weight_col_amax(shard)
+
+    @staticmethod
+    def scan_prequantize_from_amax(
+        shard: torch.Tensor, amax: torch.Tensor, all_gather
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantizes ``shard`` using global ``amax [1, N]`` and gathers FP8."""
+        from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
+            quantize_weight_shard_from_amax,
+        )
+
+        return quantize_weight_shard_from_amax(shard, amax, all_gather)
 
     def _prequantized(
         self, key: str
@@ -646,11 +689,17 @@ class TpuGroupedExperts(GroupedExperts):
                 row_scale=row_scale_R,
             ).type_as(x_RD)
 
-        w1_EKN, w2_EKN, w3_EKN = (
+        weights = (
             pre_unsharded_weights
             if pre_unsharded_weights is not None
             else self.unshard_weights()
         )
+        if self.use_fused_w13:
+            w13_EKN, w2_EKN = weights
+            w1_EKN = w3_EKN = None
+        else:
+            w1_EKN, w2_EKN, w3_EKN = weights
+            w13_EKN = None
 
         # Match GroupedExperts: expert compute is BF16 even when the surrounding
         # model is FP32, and the final result is restored to the caller's dtype.
@@ -672,15 +721,7 @@ class TpuGroupedExperts(GroupedExperts):
         # and num_rows, such as the stale tail of a static-size EP receive
         # buffer. A no-op for aligned batches.
         if self.use_fp8_grouped_mm:
-            # The FP8 path runs none of the BF16 kernels; it needs the rows
-            # divisible by the M tile of each of its own forward, dInput and
-            # dWeight GEMMs (the W1/W3 dWeight tile is 1024 by default), and at
-            # least 32 rows for 8-bit sublane alignment when v2 auto-tiling (0)
-            # is used. Its kernels skip the pad rows like the BF16 ones.
-            row_tiles = tuple(
-                max(32, tiling[0])
-                for tiling in (*self.fp8_w13_tilings, *self.fp8_w2_tilings)
-            )
+            row_tiles = self._fp8_row_tiles()
         else:
             row_tiles = (tile_m, max(1, tgmm_tiling[0]), max(1, w2_tgmm_tiling[0]))
         row_align = math.lcm(*row_tiles)
@@ -708,13 +749,18 @@ class TpuGroupedExperts(GroupedExperts):
             # Rows past sum(num_tokens_per_expert_E) -- the pad rows and, under
             # EP, the receive buffer's stale tail -- are undefined in the
             # output and sliced off or ignored by combine.
+            fp8_kwargs: dict[str, torch.Tensor | None] = {
+                "row_scale_R": row_scale_R,
+            }
+            if w13_EKN is not None:
+                fp8_kwargs["w13_EKN"] = w13_EKN
             return self._fp8_experts_forward(
                 x_bf16,
                 w1_EKN,
                 w2_EKN,
                 w3_EKN,
                 num_tokens_per_expert_E,
-                row_scale_R=row_scale_R,
+                **fp8_kwargs,
             )[:num_rows].type_as(x_RD)
         if self.use_pallas_paired_grouped_mm:
             # Every expert kernel gets BF16 weights and returns BF16 dWeights.
@@ -767,14 +813,28 @@ class TpuGroupedExperts(GroupedExperts):
             transpose_rhs=self._use_transposed_w2_rhs,
         )[:num_rows].type_as(x_RD)
 
+    def _fp8_row_tiles(self) -> tuple[int, ...]:
+        """Required row alignment multiples for the active FP8 expert kernels."""
+        if self.fp8_use_gmm_v2:
+            # Tokamax gmm_v2/tgmm_v2 only require 8-bit sublane alignment (32),
+            # and dynamic-grid Pallas quantizers pick a divisor of `rows >= 32`.
+            # Avoiding `lcm(tile_m)` eliminates `F.pad` copies when `tm=768`.
+            return (32,)
+        return tuple(
+            max(32, tiling[0])
+            for tiling in (*self.fp8_w13_tilings, *self.fp8_w2_tilings)
+        )
+
     def _fp8_experts_forward(
         self,
         x_RD: torch.Tensor,
-        w1_EKN: torch.Tensor,
+        w1_EKN: torch.Tensor | None,
         w2_EKN: torch.Tensor,
-        w3_EKN: torch.Tensor,
+        w3_EKN: torch.Tensor | None,
         num_tokens_per_expert_E: torch.Tensor,
         row_scale_R: torch.Tensor | None = None,
+        *,
+        w13_EKN: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """SwiGLU experts with every GEMM on FP8 operands (BF16 in and out).
 
@@ -785,28 +845,69 @@ class TpuGroupedExperts(GroupedExperts):
         # ops, which costs host memory in every process that imports this
         # module even when FP8 is off.
         from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
+            fp8_moe_mlp_pallas_2d,
             fp8_paired_segment_matmul_pallas_2d,
+            fp8_segment_matmul_pallas_2d,
             fp8_swiglu_segment_matmul_pallas_2d,
         )
 
-        fwd_tiling, dlhs_tiling, drhs_tiling = self.fp8_w13_tilings
         w13_q, w13_scale = self._prequantized("fp8_w13")
-        gate_up_RF2 = fp8_paired_segment_matmul_pallas_2d(
-            x_RD,
-            w1_EKN.bfloat16(),
-            w3_EKN.bfloat16(),
-            num_tokens_per_expert_E,
-            fwd_tiling=fwd_tiling,
-            dlhs_tiling=dlhs_tiling,
-            drhs_tiling=drhs_tiling,
-            split=False,
-            fused_lhs_quant=self.fp8_w13_fused_lhs_quant,
-            rhs_q=w13_q,
-            rhs_scale=w13_scale,
-            use_gmm_v2=self.fp8_use_gmm_v2,
-        )
-        fwd_tiling, dlhs_tiling, drhs_tiling = self.fp8_w2_tilings
         w2_q, w2_scale = self._prequantized("fp8_w2")
+        if (
+            w13_EKN is not None
+            and self.fp8_use_gmm_v2
+            and row_scale_R is not None
+            and w13_q is not None
+            and w2_q is not None
+        ):
+            return fp8_moe_mlp_pallas_2d(
+                x_RD,
+                w13_EKN.bfloat16(),
+                w2_EKN.bfloat16(),
+                num_tokens_per_expert_E,
+                row_scale_R,
+                w13_tilings=self.fp8_w13_tilings,
+                w2_tilings=self.fp8_w2_tilings,
+                w13_q=w13_q,
+                w13_scale=w13_scale,
+                w2_q=w2_q,
+                w2_scale=w2_scale,
+                fused_lhs_quant=self.fp8_w13_fused_lhs_quant,
+                fused_w13_fwd=self.fp8_fused_w13_fwd,
+                dx_first_barrier=self.fp8_dx_first_bwd_barrier,
+            )
+
+        fwd_tiling, dlhs_tiling, drhs_tiling = self.fp8_w13_tilings
+        if w13_EKN is not None:
+            gate_up_RF2 = fp8_segment_matmul_pallas_2d(
+                x_RD,
+                w13_EKN.bfloat16(),
+                num_tokens_per_expert_E,
+                fwd_tiling=fwd_tiling,
+                dlhs_tiling=dlhs_tiling,
+                drhs_tiling=drhs_tiling,
+                fused_lhs_quant=self.fp8_w13_fused_lhs_quant,
+                rhs_q=w13_q,
+                rhs_scale=w13_scale,
+                use_gmm_v2=self.fp8_use_gmm_v2,
+            )
+        else:
+            assert w1_EKN is not None and w3_EKN is not None
+            gate_up_RF2 = fp8_paired_segment_matmul_pallas_2d(
+                x_RD,
+                w1_EKN.bfloat16(),
+                w3_EKN.bfloat16(),
+                num_tokens_per_expert_E,
+                fwd_tiling=fwd_tiling,
+                dlhs_tiling=dlhs_tiling,
+                drhs_tiling=drhs_tiling,
+                split=False,
+                fused_lhs_quant=self.fp8_w13_fused_lhs_quant,
+                rhs_q=w13_q,
+                rhs_scale=w13_scale,
+                use_gmm_v2=self.fp8_use_gmm_v2,
+            )
+        fwd_tiling, dlhs_tiling, drhs_tiling = self.fp8_w2_tilings
         return fp8_swiglu_segment_matmul_pallas_2d(
             gate_up_RF2,
             w2_EKN.bfloat16(),

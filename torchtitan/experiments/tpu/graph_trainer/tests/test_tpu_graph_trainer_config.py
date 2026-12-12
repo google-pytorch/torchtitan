@@ -36,6 +36,7 @@ from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
 from torchtitan.experiments.tpu.graph_trainer.graph_split import GraphSplitter
 from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     construct_tpu_pass_pipeline,
+    construct_tpu_transform_passes,
 )
 from torchtitan.experiments.tpu.graph_trainer import (
     tpu_graph_trainer as tpu_graph_trainer_module,
@@ -1353,8 +1354,14 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       self.assertEqual(e.num_experts, num_experts)
       self.assertTrue(e.use_fp8_grouped_mm)
       self.assertTrue(e.fp8_gather_quantized_weights)
+      self.assertTrue(e.use_fused_w13)
       self.assertEqual(e.fp8_w13_fused_lhs_quant, fused_lhs_quant)
       self.assertEqual(e.fp8_use_gmm_v2, fused_lhs_quant)
+      self.assertEqual(e.fp8_fuse_dw_accum, fused_lhs_quant)
+      self.assertEqual(e.fp8_fused_w13_fwd, fused_lhs_quant)
+      self.assertEqual(
+          e.fp8_dx_first_bwd_barrier, fused_lhs_quant and ep_degree > 1
+      )
       # Every non-zero M/K/N tile must be a 128-aligned exact divisor of
       # D=7168, F=2048, or 2F=4096; (0, 0, 0) delegates to v2 auto-tiling.
       for (tm, tk, tn), (k_dim, n_dim) in zip(
@@ -1394,6 +1401,19 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertLen(dispatcher_cfgs, num_moe_layers)
     for d in dispatcher_cfgs:
       self.assertFalse(d.fuse_route_score_backward)
+    self.assertTrue(config.compile.scan_expert_all_gathers_under_attn)
+    self.assertTrue(config.compile.scan_expert_all_gathers_under_attn_bwd)
+    pass_names = [
+        getattr(p, "func", p).__name__
+        for p in construct_tpu_transform_passes(
+            typing.cast(typing.Any, SimpleNamespace(num_static_inputs=0)),
+            config,
+        )
+    ]
+    if fused_lhs_quant:
+      self.assertIn("apply_fuse_fp8_moe_dw_accum_pass", pass_names)
+    else:
+      self.assertNotIn("apply_fuse_fp8_moe_dw_accum_pass", pass_names)
     if ep_degree > 1:
       self.assertFalse(config.compile.compile_grad_norm)
       self.assertEqual(config.tpu_config.ep_transport, "auto")
@@ -1401,6 +1421,10 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       self.assertEqual(config.tpu_config.ep_token_chunks, 2)
       self.assertTrue(config.tpu_config.ep_roe_3d_tokens)
       self.assertTrue(config.tpu_config.ep_scale_before_down_proj)
+      self.assertTrue(config.tpu_config.ep_pack_routing_all_gather)
+      for r in routed_cfgs:
+        self.assertTrue(r.pack_routing_all_gather)
+      self.assertFalse(config.compile.dual_sc_collectives.enabled)
       self.assertEqual(
           config.libtpu_init_flags["xla_tpu_enable_sparse_core_reduce_scatter_v2"],
           "true",

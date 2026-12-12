@@ -1353,6 +1353,81 @@ class TestPrequantizedScanBody(unittest.TestCase):
         )
         self.assertEqual(plan_mismatch, [])
 
+    def test_prequantized_scan_body_coalesces_col_amax(self):
+        # Multiple prequant groups sharing the same sharded ScanFSDPSpec must
+        # coalesce into a single reduce_max_like call.
+        from unittest.mock import patch
+        from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import ScanFSDPSpec
+
+        stack = self._stack()
+        stack.names = ["mlp.w13", "mlp.w2", "attn.wo"]
+        fake_pg = object()
+        spec = ScanFSDPSpec(
+            group_name="efsdp",
+            group=fake_pg,
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.bfloat16,
+            sharded=True,
+            gather_dim=0,
+        )
+        stack.fsdp_plan = {
+            "mlp__w13": spec,
+            "mlp__w2": spec,
+            "attn__wo": None,
+        }
+
+        def local_amax(shard):
+            return shard.abs().amax(dim=0, keepdim=True).float()
+
+        def from_amax(shard, amax, all_gather):
+            del all_gather
+            scale = (amax / 448.0).clamp(min=1e-12)
+            return (shard.float() / scale).to(torch.float8_e4m3fn), scale
+
+        def fallback_quantize(shard, all_gather, reduce_amax=None):
+            raise AssertionError("expected coalesced path, not fallback")
+
+        prequant = [
+            ("mlp.fp8_w13", ["mlp.w13"], spec, fallback_quantize, None, local_amax, from_amax),
+            ("mlp.fp8_w2", ["mlp.w2"], spec, fallback_quantize, None, local_amax, from_amax),
+        ]
+
+        reduce_calls = []
+
+        def fake_reduce_max_like(t, *, spec):
+            reduce_calls.append((tuple(t.shape), spec))
+            return t * 2.0
+
+        seen = {}
+
+        def body(carry, params):
+            seen["w13_scale"] = params["mlp.fp8_w13_scale"]
+            seen["w2_scale"] = params["mlp.fp8_w2_scale"]
+            return carry + params["attn.wo"].sum() + params["mlp.w13"].sum() * 0.0 + params["mlp.w2"].sum() * 0.0
+
+        def fake_gather_slice(t, spec):
+            del spec
+            return t * 1.0
+
+        with (
+            patch("torchtitan.experiments.tpu.graph_trainer.layer_stack.reduce_max_like", side_effect=fake_reduce_max_like),
+            patch("torchtitan.experiments.tpu.graph_trainer.layer_stack.gather_slice", side_effect=fake_gather_slice),
+        ):
+            scan_body = stack._prequantized_scan_body(body, prequant)
+            slices = {
+                "mlp__w13": torch.randn(4, 6),
+                "mlp__w2": torch.randn(4, 10),
+                "attn__wo": torch.randn(4, 4),
+            }
+            carry = torch.zeros(1)
+            scan_body(carry, slices)
+            self.assertEqual(len(reduce_calls), 1)
+            self.assertEqual(reduce_calls[0][0], (1, 16))
+            expected_w13 = (local_amax(slices["mlp__w13"]) * 2.0 / 448.0).clamp(min=1e-12)
+            expected_w2 = (local_amax(slices["mlp__w2"]) * 2.0 / 448.0).clamp(min=1e-12)
+            torch.testing.assert_close(seen["w13_scale"], expected_w13)
+            torch.testing.assert_close(seen["w2_scale"], expected_w2)
+
 
 
 class _Fp8Experts(nn.Module):

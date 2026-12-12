@@ -5,6 +5,7 @@ import contextlib
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 import torch
@@ -888,6 +889,714 @@ class Fp8ExpertSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
         self.assertTrue(torch.isfinite(drhs.float()).all())
         torch.testing.assert_close(
             drhs.cpu(), torch.zeros_like(rhs), rtol=0, atol=0
+        )
+
+    @parameterized.parameters(False, True)
+    def test_fused_w13_single_weight_matches_paired(self, use_gmm_v2):
+        # Single-weight fused W13 (`fp8_segment_matmul_pallas_2d` with
+        # pre-quantized rhs_q/rhs_scale) must match the paired W1/W3 op
+        # identically on forward and gradients without jnp.split on dWeight.
+        torch.manual_seed(41)
+        lhs, w1, _, sizes = self._operands(k=256, n=256)
+        _, w3, _, _ = self._operands(k=256, n=256)
+        w3 = w3.flip(0) * 0.7
+        dout = torch.randn(lhs.shape[0], 512, dtype=torch.bfloat16)
+        dev = self.accelerator_device
+        tilings = (
+            dict(
+                fwd_tiling=(0, 0, 0),
+                dlhs_tiling=(0, 0, 0),
+                drhs_tiling=(0, 0, 0),
+            )
+            if use_gmm_v2
+            else _TILINGS
+        )
+
+        # Paired reference.
+        x_p, a_p, b_p = self._to_dev(lhs, w1, w3, grad=True)
+        s = sizes.to(dev)
+        q13_p, s13_p = fp8_esm.prequantize_weight_shard(
+            torch.cat([a_p, b_p], dim=-1), lambda t: t
+        )
+        out_p = fp8_esm.fp8_paired_segment_matmul_pallas_2d(
+            x_p,
+            a_p,
+            b_p,
+            s,
+            split=False,
+            rhs_q=q13_p,
+            rhs_scale=s13_p,
+            use_gmm_v2=use_gmm_v2,
+            **tilings,
+        )
+        dx_p, da_p, db_p = torch.autograd.grad(
+            out_p, (x_p, a_p, b_p), dout.to(dev)
+        )
+
+        # Fused single-weight W13.
+        w13 = torch.cat([w1, w3], dim=-1)
+        x_f, w13_f = self._to_dev(lhs, w13, grad=True)
+        q13_f, s13_f = fp8_esm.prequantize_weight_shard(w13_f, lambda t: t)
+        out_f = fp8_esm.fp8_segment_matmul_pallas_2d(
+            x_f,
+            w13_f,
+            s,
+            rhs_q=q13_f,
+            rhs_scale=s13_f,
+            use_gmm_v2=use_gmm_v2,
+            **tilings,
+        )
+        dx_f, dw13_f = torch.autograd.grad(out_f, (x_f, w13_f), dout.to(dev))
+
+        torch.testing.assert_close(out_f.cpu(), out_p.cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(dx_f.cpu(), dx_p.cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(
+            dw13_f.cpu(),
+            torch.cat([da_p.cpu(), db_p.cpu()], dim=-1),
+            rtol=0,
+            atol=0,
+        )
+
+    def test_fp8_moe_mlp_matches_separate_ops_with_nan_tail(self):
+        # Merged `fp8_moe_mlp_pallas_2d` (using dynamic-grid Pallas backward
+        # quantization and fused `swiglu_grad_scaled_and_quant`) must match the
+        # separate W13 + SwiGLU-W2 path on valid rows and keep all outputs and
+        # gradients finite when padding tail rows contain NaNs.
+        torch.manual_seed(47)
+        m, k, f = 512, 256, 256
+        valid_sizes = (90, 0, 140, 117)  # 347 active rows (unaligned partial tile)
+        valid_count = sum(valid_sizes)
+        lhs = torch.randn(m, k, dtype=torch.bfloat16)
+        w13 = torch.randn(4, k, 2 * f, dtype=torch.bfloat16) * 0.05
+        w2 = torch.randn(4, f, k, dtype=torch.bfloat16) * 0.05
+        dout = torch.randn(m, k, dtype=torch.bfloat16)
+        row_scale = torch.randn(m, dtype=torch.float32) * 0.5
+        # Poison tail rows past sum(group_sizes) with NaNs.
+        lhs_dirty = lhs.clone()
+        lhs_dirty[valid_count:] = float("nan")
+        dout_dirty = dout.clone()
+        dout_dirty[valid_count:] = float("nan")
+        row_scale[valid_count:] = 0.0
+        sizes = torch.tensor(valid_sizes, dtype=torch.int32)
+        dev = self.accelerator_device
+        auto_tilings = ((0, 0, 0), (0, 0, 0), (0, 0, 0))
+
+        # Reference: separate v1 ops (XLA backward quant path, clean tail zeros).
+        lhs_clean = lhs.clone()
+        lhs_clean[valid_count:] = 0.0
+        dout_clean = dout.clone()
+        dout_clean[valid_count:] = 0.0
+        x_r, w13_r, w2_r, rs_r = self._to_dev(
+            lhs_clean, w13, w2, row_scale, grad=True
+        )
+        s = sizes.to(dev)
+        q13_r, s13_r = fp8_esm.prequantize_weight_shard(w13_r, lambda t: t)
+        q2_r, s2_r = fp8_esm.prequantize_weight_shard(w2_r, lambda t: t)
+        gu_r = fp8_esm.fp8_segment_matmul_pallas_2d(
+            x_r,
+            w13_r,
+            s,
+            rhs_q=q13_r,
+            rhs_scale=s13_r,
+            use_gmm_v2=False,
+            **_TILINGS,
+        )
+        out_r = fp8_esm.fp8_swiglu_segment_matmul_pallas_2d(
+            gu_r,
+            w2_r,
+            s,
+            rhs_q=q2_r,
+            rhs_scale=s2_r,
+            row_scale=rs_r,
+            use_gmm_v2=False,
+            **_TILINGS,
+        )
+        dx_r, dw13_r, dw2_r, drs_r = torch.autograd.grad(
+            out_r, (x_r, w13_r, w2_r, rs_r), dout_clean.to(dev)
+        )
+
+        # Merged fp8_moe_mlp_pallas_2d on NaN-tail inputs.
+        x_m, w13_m, w2_m, rs_m = self._to_dev(
+            lhs_dirty, w13, w2, row_scale, grad=True
+        )
+        q13_m, s13_m = fp8_esm.prequantize_weight_shard(w13_m, lambda t: t)
+        q2_m, s2_m = fp8_esm.prequantize_weight_shard(w2_m, lambda t: t)
+        out_m = fp8_esm.fp8_moe_mlp_pallas_2d(
+            x_m,
+            w13_m,
+            w2_m,
+            s,
+            rs_m,
+            w13_tilings=auto_tilings,
+            w2_tilings=auto_tilings,
+            w13_q=q13_m,
+            w13_scale=s13_m,
+            w2_q=q2_m,
+            w2_scale=s2_m,
+            fused_lhs_quant=False,
+        )
+        dx_m, dw13_m, dw2_m, drs_m = torch.autograd.grad(
+            out_m, (x_m, w13_m, w2_m, rs_m), dout_dirty.to(dev)
+        )
+
+        self.assertTrue(torch.isfinite(out_m[:valid_count].float()).all())
+        self.assertLess(_rel_err(out_m[:valid_count], out_r[:valid_count]), 2e-2)
+        self.assertTrue(torch.isfinite(dx_m[:valid_count].float()).all())
+        self.assertLess(_rel_err(dx_m[:valid_count], dx_r[:valid_count]), 2e-2)
+        self.assertTrue(torch.isfinite(dw13_m.float()).all())
+        self.assertLess(_rel_err(dw13_m, dw13_r), 2e-2)
+        self.assertTrue(torch.isfinite(dw2_m.float()).all())
+        self.assertLess(_rel_err(dw2_m, dw2_r), 2e-2)
+        self.assertTrue(torch.isfinite(drs_m.float()).all())
+        torch.testing.assert_close(
+            drs_m[valid_count:].cpu(),
+            torch.zeros(m - valid_count, dtype=torch.float32),
+            rtol=0,
+            atol=0,
+        )
+        self.assertLess(_rel_err(drs_m[:valid_count], drs_r[:valid_count]), 2e-2)
+        # Zero-token expert receives exact zero weight gradients.
+        torch.testing.assert_close(
+            dw13_m[1].cpu(), torch.zeros_like(dw13_m[1].cpu()), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            dw2_m[1].cpu(), torch.zeros_like(dw2_m[1].cpu()), rtol=0, atol=0
+        )
+
+    def test_fp8_moe_mlp_dsv3_production_shapes_vmem_and_nan_tail(self):
+        # Verify dynamic-grid Pallas backward quantization (_quantize_bwd_operands_pallas
+        # at D=7168 and swiglu_grad_scaled_and_quant at 2F=4096) compiles within
+        # TPU VMEM and produces finite, accurate gradients at DeepSeek-V3 671B dims.
+        torch.manual_seed(53)
+        m, k, f = 4096, 7168, 2048
+        valid_sizes = (913, 0, 1125, 709)  # 2747 active rows across partial tiles
+        valid_count = sum(valid_sizes)
+        dev = self.accelerator_device
+        lhs = torch.randn(m, k, dtype=torch.bfloat16, device=dev)
+        w13 = (
+            torch.randn(4, k, 2 * f, dtype=torch.bfloat16, device=dev) * 0.02
+        ).requires_grad_(True)
+        w2 = (
+            torch.randn(4, f, k, dtype=torch.bfloat16, device=dev) * 0.02
+        ).requires_grad_(True)
+        dout = torch.randn(m, k, dtype=torch.bfloat16, device=dev)
+        row_scale = torch.randn(m, dtype=torch.float32, device=dev) * 0.5
+        lhs[valid_count:] = float("nan")
+        dout[valid_count:] = float("nan")
+        row_scale[valid_count:] = 0.0
+        lhs = lhs.detach().requires_grad_(True)
+        row_scale = row_scale.detach().requires_grad_(True)
+        sizes = torch.tensor(valid_sizes, dtype=torch.int32, device=dev)
+        auto_tilings = ((0, 0, 0), (0, 0, 0), (0, 0, 0))
+
+        q13, s13 = fp8_esm.prequantize_weight_shard(w13, lambda t: t)
+        q2, s2 = fp8_esm.prequantize_weight_shard(w2, lambda t: t)
+        out = fp8_esm.fp8_moe_mlp_pallas_2d(
+            lhs,
+            w13,
+            w2,
+            sizes,
+            row_scale,
+            w13_tilings=auto_tilings,
+            w2_tilings=auto_tilings,
+            w13_q=q13,
+            w13_scale=s13,
+            w2_q=q2,
+            w2_scale=s2,
+            fused_lhs_quant=False,
+        )
+        dx, dw13, dw2, drs = torch.autograd.grad(out, (lhs, w13, w2, row_scale), dout)
+
+        self.assertTrue(torch.isfinite(out[:valid_count].float()).all())
+        self.assertTrue(torch.isfinite(dx[:valid_count].float()).all())
+        self.assertTrue(torch.isfinite(dw13.float()).all())
+        self.assertTrue(torch.isfinite(dw2.float()).all())
+        self.assertTrue(torch.isfinite(drs.float()).all())
+        self.assertGreater(out[:valid_count].float().norm().item(), 0.0)
+        self.assertGreater(dw13[0].float().norm().item(), 0.0)
+        self.assertGreater(dw2[0].float().norm().item(), 0.0)
+        torch.testing.assert_close(
+            drs[valid_count:].cpu(),
+            torch.zeros(m - valid_count, dtype=torch.float32),
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            dw13[1].cpu(), torch.zeros_like(dw13[1].cpu()), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            dw2[1].cpu(), torch.zeros_like(dw2[1].cpu()), rtol=0, atol=0
+        )
+
+    def test_fp8_moe_mlp_bwd_orders_grad_x_before_weight_tgmms(self):
+        # `_fp8_moe_mlp_bwd_impl` must gate both weight-gradient `tgmm_v2`s
+        # behind `grad_x` via `optimization_barrier` so EP backward combine
+        # `reduce_scatter(grad_x)` launches immediately instead of stalling
+        # behind W2/W13 weight-gradient GEMMs.
+        m, k, f, g = 512, 256, 256, 4
+        tiling = (0, 0, 0)
+        args = (
+            jax.ShapeDtypeStruct((m, k), jnp.bfloat16),
+            jax.ShapeDtypeStruct((m, k), jnp.int8),
+            jax.ShapeDtypeStruct((m, 1), jnp.float32),
+            jax.ShapeDtypeStruct((m, 2 * f), jnp.bfloat16),
+            jax.ShapeDtypeStruct((m,), jnp.float32),
+            jax.ShapeDtypeStruct((m, f), jnp.int8),
+            jax.ShapeDtypeStruct((m, 1), jnp.float32),
+            jax.ShapeDtypeStruct((g, k, 2 * f), jnp.int8),
+            jax.ShapeDtypeStruct((1, 2 * f), jnp.float32),
+            jax.ShapeDtypeStruct((g, f, k), jnp.int8),
+            jax.ShapeDtypeStruct((1, k), jnp.float32),
+            jax.ShapeDtypeStruct((g,), jnp.int32),
+        )
+        jaxpr = jax.make_jaxpr(
+            lambda *xs: fp8_esm._fp8_moe_mlp_bwd_impl(
+                *xs, tiling, tiling, tiling, tiling, dx_first_barrier=True
+            )
+        )(*args).jaxpr
+
+        barrier_idxs = [
+            i
+            for i, eqn in enumerate(jaxpr.eqns)
+            if eqn.primitive.name == "optimization_barrier"
+        ]
+        dlhs_idxs = [
+            i
+            for i, eqn in enumerate(jaxpr.eqns)
+            if "fp8_moe_gmm_v2_dlhs" in str(eqn.source_info.name_stack)
+        ]
+        drhs_idxs = [
+            i
+            for i, eqn in enumerate(jaxpr.eqns)
+            if "fp8_moe_tgmm_v2_drhs" in str(eqn.source_info.name_stack)
+        ]
+        self.assertLen(barrier_idxs, 1)
+        self.assertNotEmpty(dlhs_idxs)
+        self.assertNotEmpty(drhs_idxs)
+        barrier_idx = barrier_idxs[0]
+        self.assertLess(max(dlhs_idxs), barrier_idx)
+        self.assertGreater(min(drhs_idxs), barrier_idx)
+
+        # When disabled (EP=1), omit the barrier so FSDP dW RS is not delayed.
+        jaxpr_ep1 = jax.make_jaxpr(
+            lambda *xs: fp8_esm._fp8_moe_mlp_bwd_impl(
+                *xs, tiling, tiling, tiling, tiling, dx_first_barrier=False
+            )
+        )(*args).jaxpr
+        self.assertEmpty(
+            [
+                eqn
+                for eqn in jaxpr_ep1.eqns
+                if eqn.primitive.name == "optimization_barrier"
+            ]
+        )
+
+    @parameterized.named_parameters(
+        ("zero_valid", (0, 0, 0, 0)),
+        ("sub_tile", (7, 0, 0, 0)),
+        ("exact_tile", (128, 0, 0, 0)),
+        ("cross_tile", (91, 0, 145, 37)),
+        ("all_valid", (128, 128, 128, 128)),
+    )
+    def test_quantize_rows_and_vmem_scratch_bwd_quant_nan_tail(
+        self, valid_sizes
+    ):
+        # Verify `_quantize_rows_pallas` and the VMEM-scratch `col_amax`
+        # backward quantizers (`_quantize_bwd_operands_pallas` and
+        # `swiglu_grad_scaled_and_quant`) match XLA references across edge
+        # valid counts including valid==0 and NaN-poisoned stale tails.
+        m, d, f = 512, 256, 256
+        valid = sum(valid_sizes)
+        key = jax.random.PRNGKey(61)
+        k1, k2, k3, k4, k5 = jax.random.split(key, 5)
+        x = jax.random.normal(k1, (m, d), dtype=jnp.bfloat16)
+        dout = jax.random.normal(k2, (m, d), dtype=jnp.bfloat16)
+        gate_up = jax.random.normal(k3, (m, 2 * f), dtype=jnp.bfloat16)
+        d_hidden = jax.random.normal(k4, (m, f), dtype=jnp.bfloat16)
+        row_scale = jax.random.uniform(k5, (m,), dtype=jnp.float32) + 0.1
+        w2_scale = jnp.ones((1, d), dtype=jnp.float32) * 0.25
+        w13_scale = jnp.ones((1, 2 * f), dtype=jnp.float32) * 0.25
+        gs = jnp.array(valid_sizes, dtype=jnp.int32)
+
+        mask_m = jnp.arange(m) < valid
+        x_dirty = jnp.where(mask_m[:, None], x, jnp.nan)
+        dout_dirty = jnp.where(mask_m[:, None], dout, jnp.nan)
+        gu_dirty = jnp.where(mask_m[:, None], gate_up, jnp.nan)
+        dh_dirty = jnp.where(mask_m[:, None], d_hidden, jnp.nan)
+        rs_dirty = jnp.where(mask_m, row_scale, jnp.nan)
+
+        x_q, x_s = jax.jit(fp8_esm._quantize_rows_pallas)(x_dirty, gs)
+        x_clean = jnp.where(mask_m[:, None], x.astype(jnp.float32), 0.0)
+        x_q_ref, x_s_ref = jax.jit(
+            lambda t: fp8_esm._quantize(t, fp8_esm.FWD_DTYPE, axis=1)
+        )(x_clean)
+        if valid > 0:
+            self.assertTrue(bool(jnp.isfinite(x_q[:valid].astype(jnp.float32)).all()))
+            self.assertTrue(bool(jnp.isfinite(x_s[:valid]).all()))
+            np.testing.assert_allclose(
+                np.asarray(x_s[:valid]),
+                np.asarray(x_s_ref[:valid]),
+                rtol=1e-5,
+                atol=1e-6,
+            )
+            np.testing.assert_allclose(
+                np.asarray(x_q[:valid].astype(jnp.float32)),
+                np.asarray(x_q_ref[:valid].astype(jnp.float32)),
+                rtol=0,
+                atol=0,
+            )
+
+        x_s_dirty = jnp.where(mask_m[:, None], x_s_ref, jnp.nan)
+        dlhs_q, dlhs_s, drhs_q, drhs_s = jax.jit(
+            fp8_esm._quantize_bwd_operands_pallas
+        )(dout_dirty, x_s_dirty, w2_scale, gs)
+        dlhs_q_r, dlhs_s_r, drhs_q_r, drhs_s_r = jax.jit(
+            lambda d_, ls_, rs_, g_: fp8_esm._quantize_bwd_dout(
+                d_, ls_, rs_, g_, use_gmm_v2=False, interpret=False
+            )
+        )(dout_dirty, x_s_dirty, w2_scale, gs)
+        self.assertTrue(bool(jnp.isfinite(drhs_s).all()))
+        np.testing.assert_allclose(
+            np.asarray(drhs_s), np.asarray(drhs_s_r), rtol=1e-4, atol=1e-5
+        )
+        if valid > 0:
+            np.testing.assert_allclose(
+                np.asarray(dlhs_s[:valid]),
+                np.asarray(dlhs_s_r[:valid]),
+                rtol=1e-4,
+                atol=1e-5,
+            )
+            np.testing.assert_allclose(
+                np.asarray(drhs_q[:valid].astype(jnp.float32)),
+                np.asarray(drhs_q_r[:valid].astype(jnp.float32)),
+                rtol=1e-2,
+                atol=1e-2,
+            )
+
+        d_rs, w13_dlhs_q, w13_dlhs_s, w13_drhs_q, w13_drhs_s = jax.jit(
+            fp8_esm.swiglu_grad_scaled_and_quant
+        )(gu_dirty, dh_dirty, rs_dirty, w13_scale, x_s_dirty, gs)
+        self.assertTrue(bool(jnp.isfinite(d_rs).all()))
+        self.assertTrue(bool(jnp.isfinite(w13_drhs_s).all()))
+        if valid < m:
+            np.testing.assert_array_equal(
+                np.asarray(d_rs[valid:]),
+                np.zeros(m - valid, dtype=np.float32),
+            )
+        if valid > 0:
+            self.assertTrue(
+                bool(jnp.isfinite(w13_dlhs_q[:valid].astype(jnp.float32)).all())
+            )
+            self.assertTrue(
+                bool(jnp.isfinite(w13_drhs_q[:valid].astype(jnp.float32)).all())
+            )
+            self.assertTrue(bool(jnp.isfinite(w13_dlhs_s[:valid]).all()))
+
+    def test_fp8_moe_mlp_fused_w13_fwd_parity_and_nan_tail(self):
+        # Verify opt-in `fused_w13_fwd=True` (`gmm_v2_fusible` W13 + SiLU +
+        # row_scale on pre-quantized 1-byte `x_q` + fused-lhs W2) matches the
+        # unfused FP8 MLP within FP8 tolerance and handles NaN stale tails.
+        torch.manual_seed(62)
+        m, k, f = 512, 256, 256
+        valid_sizes = (117, 0, 189, 82)  # 388 active rows, 124 stale tail
+        valid_count = sum(valid_sizes)
+        lhs = torch.randn(m, k, dtype=torch.bfloat16)
+        w13 = torch.randn(4, k, 2 * f, dtype=torch.bfloat16) * 0.05
+        w2 = torch.randn(4, f, k, dtype=torch.bfloat16) * 0.05
+        row_scale = torch.rand(m, dtype=torch.float32) + 0.1
+        dout = torch.randn(m, k, dtype=torch.bfloat16)
+        lhs_dirty = lhs.clone()
+        dout_dirty = dout.clone()
+        lhs_dirty[valid_count:] = float("nan")
+        dout_dirty[valid_count:] = float("nan")
+        dev = self.accelerator_device
+        sizes = torch.tensor(valid_sizes, dtype=torch.int32, device=dev)
+        auto_tilings = ((0, 0, 0), (0, 0, 0), (0, 0, 0))
+
+        x_ref, w13_ref, w2_ref, rs_ref = self._to_dev(
+            lhs, w13, w2, row_scale, grad=True
+        )
+        q13_r, s13_r = fp8_esm.prequantize_weight_shard(w13_ref, lambda t: t)
+        q2_r, s2_r = fp8_esm.prequantize_weight_shard(w2_ref, lambda t: t)
+        out_r = fp8_esm.fp8_moe_mlp_pallas_2d(
+            x_ref,
+            w13_ref,
+            w2_ref,
+            sizes,
+            rs_ref,
+            w13_tilings=auto_tilings,
+            w2_tilings=auto_tilings,
+            w13_q=q13_r,
+            w13_scale=s13_r,
+            w2_q=q2_r,
+            w2_scale=s2_r,
+            fused_lhs_quant=False,
+            fused_w13_fwd=False,
+        )
+        dx_r, dw13_r, dw2_r, drs_r = torch.autograd.grad(
+            out_r, (x_ref, w13_ref, w2_ref, rs_ref), dout.to(dev)
+        )
+
+        x_f, w13_f, w2_f, rs_f = self._to_dev(
+            lhs_dirty, w13, w2, row_scale, grad=True
+        )
+        q13_f, s13_f = fp8_esm.prequantize_weight_shard(w13_f, lambda t: t)
+        q2_f, s2_f = fp8_esm.prequantize_weight_shard(w2_f, lambda t: t)
+        out_f = fp8_esm.fp8_moe_mlp_pallas_2d(
+            x_f,
+            w13_f,
+            w2_f,
+            sizes,
+            rs_f,
+            w13_tilings=auto_tilings,
+            w2_tilings=auto_tilings,
+            w13_q=q13_f,
+            w13_scale=s13_f,
+            w2_q=q2_f,
+            w2_scale=s2_f,
+            fused_lhs_quant=False,
+            fused_w13_fwd=True,
+        )
+        dx_f, dw13_f, dw2_f, drs_f = torch.autograd.grad(
+            out_f, (x_f, w13_f, w2_f, rs_f), dout_dirty.to(dev)
+        )
+
+        for name, got, want in (
+            ("out", out_f[:valid_count], out_r[:valid_count]),
+            ("dx", dx_f[:valid_count], dx_r[:valid_count]),
+            ("dw13", dw13_f, dw13_r),
+            ("dw2", dw2_f, dw2_r),
+            ("drs", drs_f[:valid_count], drs_r[:valid_count]),
+        ):
+            self.assertTrue(torch.isfinite(got.float()).all(), name)
+            self.assertLess(_rel_err(got, want), 3e-2, name)
+        torch.testing.assert_close(
+            drs_f[valid_count:].cpu(),
+            torch.zeros(m - valid_count, dtype=torch.float32),
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            dw13_f[1].cpu(), torch.zeros_like(dw13_f[1].cpu()), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            dw2_f[1].cpu(), torch.zeros_like(dw2_f[1].cpu()), rtol=0, atol=0
+        )
+
+    @parameterized.parameters(2, 4, 8)
+    def test_fp8_moe_mlp_bwd_partial_sum_multi_chunk_parity(self, num_chunks):
+        # Verify `tgmm_v2(..., partial_sum=...)` chained across 2/4/8 chunks
+        # (including empty experts) matches separate per-chunk FP32 accumulation.
+        m, k, f, g = 256, 256, 256, 4
+        tiling = (0, 0, 0)
+        key = jax.random.PRNGKey(70 + num_chunks)
+        k_w13, k_w2, key = jax.random.split(key, 3)
+        w13 = jax.random.normal(k_w13, (g, k, 2 * f), jnp.bfloat16) * 0.04
+        w2 = jax.random.normal(k_w2, (g, f, k), jnp.bfloat16) * 0.04
+        w13_q, w13_s = fp8_esm._quantize(w13, fp8_esm.FWD_DTYPE, axis=(0, 1))
+        w2_q, w2_s = fp8_esm._quantize(w2, fp8_esm.FWD_DTYPE, axis=(0, 1))
+        w13_q_i8, w13_s = fp8_esm._to_i8(w13_q), w13_s.reshape(1, -1)
+        w2_q_i8, w2_s = fp8_esm._to_i8(w2_q), w2_s.reshape(1, -1)
+
+        dw13_fp32 = jnp.zeros((g, k, 2 * f), jnp.float32)
+        dw2_fp32 = jnp.zeros((g, f, k), jnp.float32)
+        dw13_psum = None
+        dw2_psum = None
+
+        run_fused_bwd = jax.jit(
+            lambda dout_, xq_, xs_, rs_, gs_, acc13_, acc2_: (
+                fp8_esm._fp8_moe_mlp_fused_bwd_impl(
+                    dout_,
+                    xq_,
+                    xs_,
+                    rs_,
+                    w13_q_i8,
+                    w13_s,
+                    w2_q_i8,
+                    w2_s,
+                    gs_,
+                    tiling,
+                    tiling,
+                    tiling,
+                    tiling,
+                    tiling,
+                    dw13_accum=acc13_,
+                    dw2_accum=acc2_,
+                )
+            )
+        )
+
+        for c in range(num_chunks):
+            key, k1, k2, k3 = jax.random.split(key, 4)
+            x = jax.random.normal(k1, (m, k), jnp.bfloat16)
+            dout = jax.random.normal(k2, (m, k), jnp.bfloat16)
+            rs = jax.random.uniform(k3, (m,), jnp.float32) + 0.1
+            # Alternate empty experts across chunks so partial_sum must preserve
+            # prior chunks' values for zero-row experts.
+            gs = (
+                jnp.array([64, 0, 96, 32], dtype=jnp.int32)
+                if c % 2 == 0
+                else jnp.array([0, 80, 48, 0], dtype=jnp.int32)
+            )
+            xq, xs = jax.jit(fp8_esm._quantize_rows_pallas)(x, gs)
+            xq_i8 = fp8_esm._to_i8(xq)
+
+            _, dw13_c, dw2_c, _ = run_fused_bwd(
+                dout, xq_i8, xs, rs, gs, None, None
+            )
+            dw13_fp32 = dw13_fp32 + dw13_c.astype(jnp.float32)
+            dw2_fp32 = dw2_fp32 + dw2_c.astype(jnp.float32)
+
+            _, dw13_psum, dw2_psum, _ = run_fused_bwd(
+                dout, xq_i8, xs, rs, gs, dw13_psum, dw2_psum
+            )
+
+        assert dw13_psum is not None and dw2_psum is not None
+        dw13_ref = dw13_fp32.astype(jnp.bfloat16)
+        dw2_ref = dw2_fp32.astype(jnp.bfloat16)
+        err13 = float(
+            jnp.linalg.norm((dw13_psum - dw13_ref).astype(jnp.float32))
+            / jnp.linalg.norm(dw13_ref.astype(jnp.float32))
+        )
+        err2 = float(
+            jnp.linalg.norm((dw2_psum - dw2_ref).astype(jnp.float32))
+            / jnp.linalg.norm(dw2_ref.astype(jnp.float32))
+        )
+        self.assertLess(err13, 2e-2)
+        self.assertLess(err2, 2e-2)
+
+    def test_fp8_moe_mlp_dsv3_tuned_tiles_and_partial_sum_vmem(self):
+        # Verify production DeepSeek-V3 671B (D=7168, F=2048) tuned TPU7x tiles
+        # (`tm=768, bucket_base=256` on gmm_v2; `tm=512, bucket_base=256` on
+        # tgmm_v2 WITH in-place `partial_sum`) compile within TPU VMEM and
+        # produce finite, accurate outputs/gradients.
+        m, k, f, g = 2048, 7168, 2048, 4
+        w13_tilings = (
+            (768, 3584, 2048),
+            (768, 2048, 3584),
+            (512, 1792, 2048),
+        )
+        w2_tilings = (
+            (768, 2048, 3584),
+            (768, 3584, 2048),
+            (512, 1024, 3584),
+        )
+        # Verify tile resolution (`bucket_base=256` on tm=768 gmm_v2 + half-N
+        # `fuse_act`, `bucket_base=128` on tm=512 tgmm_v2).
+        t_fwd_fused = fp8_esm._v2_tile_info(
+            w13_tilings[0], m, k, 2 * f, fuse_act=True
+        )
+        self.assertIsNotNone(t_fwd_fused)
+        self.assertEqual(
+            (
+                t_fwd_fused.tile_m,
+                t_fwd_fused.tile_k,
+                t_fwd_fused.tile_n,
+                t_fwd_fused.bucket_base,
+            ),
+            (768, 3584, 1024, 256),
+        )
+        t_drhs = fp8_esm._v2_tile_info(w13_tilings[2], m, k, 2 * f)
+        self.assertIsNotNone(t_drhs)
+        self.assertEqual(t_drhs.bucket_base, 128)
+
+        key = jax.random.PRNGKey(81)
+        k1, k2, k3, k4, k5 = jax.random.split(key, 5)
+        x = jax.random.normal(k1, (m, k), jnp.bfloat16)
+        w13 = jax.random.normal(k2, (g, k, 2 * f), jnp.bfloat16) * 0.02
+        w2 = jax.random.normal(k3, (g, f, k), jnp.bfloat16) * 0.02
+        dout = jax.random.normal(k4, (m, k), jnp.bfloat16)
+        rs = jax.random.uniform(k5, (m,), jnp.float32) + 0.1
+        gs = jnp.array([513, 0, 641, 297], dtype=jnp.int32)
+        valid = int(jnp.sum(gs))
+        w13_q, w13_s = fp8_esm._quantize(w13, fp8_esm.FWD_DTYPE, axis=(0, 1))
+        w2_q, w2_s = fp8_esm._quantize(w2, fp8_esm.FWD_DTYPE, axis=(0, 1))
+        w13_q_i8, w13_s = fp8_esm._to_i8(w13_q), w13_s.reshape(1, -1)
+        w2_q_i8, w2_s = fp8_esm._to_i8(w2_q), w2_s.reshape(1, -1)
+
+        # Only run the 57.6 MiB TPU7x tiles on TPU7x+; on v6e (32 MiB VMEM),
+        # fall back to auto-tiling while still exercising fused fwd + partial_sum.
+        tpu_gen = getattr(pltpu.get_tpu_info(), "generation", 0)
+        if not (isinstance(tpu_gen, int) and tpu_gen >= 7):
+            w13_tilings = ((0, 0, 0), (0, 0, 0), (0, 0, 0))
+            w2_tilings = ((0, 0, 0), (0, 0, 0), (0, 0, 0))
+
+        @jax.jit
+        def fwd_and_accum_bwd(x_in, dout_in, rs_in, gs_in, acc13_in, acc2_in):
+            xq, xs = fp8_esm._quantize_rows_pallas(x_in, gs_in)
+            hidden = fp8_esm._fp8_w13_silu_scaled_fused(
+                xq,
+                xs,
+                w13_q,
+                w13_s,
+                gs_in,
+                rs_in,
+                w13_tilings[0],
+                x_in.dtype,
+            )
+            if fp8_esm.has_fp8_mxu():
+                out = fp8_esm.fp8_gmm_fwd_fused_lhs(
+                    hidden,
+                    w2_q,
+                    w2_s,
+                    gs_in,
+                    x_in.dtype,
+                    tiling=w2_tilings[0],
+                )
+            else:
+                hq, hs = fp8_esm._quantize_rows_pallas(hidden, gs_in)
+                out = fp8_esm.fp8_gmm_fwd_quantized(
+                    hq,
+                    hs,
+                    w2_q,
+                    w2_s,
+                    gs_in,
+                    w2_tilings[0],
+                    x_in.dtype,
+                    use_gmm_v2=True,
+                )
+            dx, dw13, dw2, drs = fp8_esm._fp8_moe_mlp_fused_bwd_impl(
+                dout_in,
+                fp8_esm._to_i8(xq),
+                xs,
+                rs_in,
+                w13_q_i8,
+                w13_s,
+                w2_q_i8,
+                w2_s,
+                gs_in,
+                w13_tilings[0],
+                w13_tilings[1],
+                w13_tilings[2],
+                w2_tilings[1],
+                w2_tilings[2],
+                dw13_accum=acc13_in,
+                dw2_accum=acc2_in,
+            )
+            return out, dx, dw13, dw2, drs
+
+        acc13 = jnp.ones((g, k, 2 * f), jnp.bfloat16) * 0.5
+        acc2 = jnp.ones((g, f, k), jnp.bfloat16) * 0.5
+        out, dx, dw13, dw2, drs = fwd_and_accum_bwd(
+            x, dout, rs, gs, acc13, acc2
+        )
+        self.assertTrue(bool(jnp.isfinite(out[:valid].astype(jnp.float32)).all()))
+        self.assertTrue(bool(jnp.isfinite(dx[:valid].astype(jnp.float32)).all()))
+        self.assertTrue(bool(jnp.isfinite(dw13.astype(jnp.float32)).all()))
+        self.assertTrue(bool(jnp.isfinite(dw2.astype(jnp.float32)).all()))
+        self.assertTrue(bool(jnp.isfinite(drs).all()))
+        # Empty expert 1 must preserve its partial_sum (0.5) unchanged.
+        np.testing.assert_allclose(
+            np.asarray(dw13[1].astype(jnp.float32)),
+            np.full((k, 2 * f), 0.5, dtype=np.float32),
+            rtol=0,
+            atol=0,
+        )
+        np.testing.assert_allclose(
+            np.asarray(dw2[1].astype(jnp.float32)),
+            np.full((f, k), 0.5, dtype=np.float32),
+            rtol=0,
+            atol=0,
         )
 
 

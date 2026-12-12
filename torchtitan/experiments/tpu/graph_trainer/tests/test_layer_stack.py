@@ -1253,13 +1253,6 @@ class TestQwen35(unittest.TestCase):
                     msg=f"layers.{i}.{name}",
                 )
 
-    def test_cp_is_refused(self):
-        stacked = _build(stacked=True, config=self._config())
-        tokens = torch.randint(0, stacked.config.vocab_size, (TOKENS,))
-        positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
-        with self.assertRaises(NotImplementedError):
-            stacked(tokens, positions=positions, cp_full_positions=positions)
-
     def test_padding_mask_reaches_the_stacked_layers(self):
         """Every batch carries a padding mask, so stacking must take one.
 

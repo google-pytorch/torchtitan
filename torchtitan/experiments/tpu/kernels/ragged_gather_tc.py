@@ -1250,6 +1250,12 @@ def _roe_window_routing_metadata(
   scores of the window's slots (``scores_flat_M[window_slot_order_cap]``, 0
   past ``count``), carried through the expert sort instead of gathered.
   """
+  if with_overflow and scores_flat_M is not None:
+    # The scores output would shift the overflow outputs from [7:10] to [8:11].
+    raise ValueError(
+        "with_overflow=True does not support scores_flat_M; pass"
+        " scores_flat_M=None and gather the row scales instead."
+    )
   sorted_experts_M, slot_order_M, *sorted_scores = _sort_slots_by_expert(
       ids_flat_M,
       num_experts,

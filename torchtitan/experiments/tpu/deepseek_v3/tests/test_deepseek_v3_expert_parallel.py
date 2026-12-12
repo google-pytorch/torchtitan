@@ -13,7 +13,7 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 from torch import nn
-from torchtitan.config import ParallelismConfig, TrainingConfig
+from torchtitan.config import apply_overrides, ParallelismConfig, TrainingConfig
 from torchtitan.config.manager import ConfigManager
 from torchtitan.experiments.graph_trainer.deepseek_v3.model import (
     GraphTrainerDeepSeekV3Model,
@@ -27,6 +27,9 @@ import torchtitan.experiments.tpu.deepseek_v3 as tpu_deepseek_v3
 from torchtitan.experiments.tpu.deepseek_v3 import config_registry
 from torchtitan.experiments.tpu.deepseek_v3.model import TpuDeepSeekV3Config
 from torchtitan.experiments.tpu.graph_trainer import deepseek_v3 as tpu_graph
+from torchtitan.experiments.tpu.overrides.discarded_token_counter import (
+    TpuDiscardedTokenCounterTpuDeepSeekV3Router,
+)
 from torchtitan.experiments.tpu.graph_trainer.config import (
     apply_tpu_graph_trainer_model_transforms,
 )
@@ -268,6 +271,33 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
     if router_config_cls is TpuDeepSeekV3Router.Config:
       built = routers[0].build()
       self.assertTrue(built.vpu_gather_fwd and built.vpu_gather_bwd)
+
+  def test_router_vpu_gather_flag_survives_the_scan_recipe_overrides(self):
+    """The scan recipe's discarded-counter override, applied after
+    `update_from_config` as in the trainer, keeps the TPU router's fields."""
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.deepseek_v3",
+        "--config=deepseek_v3_671b_proxy_scan_4x4x4",
+        "--parallelism.expert_parallel_degree=8",
+        "--tpu_config.ep_router_vpu_gather=True",
+        "--compile.no-compile_grad_norm",
+    ])
+    config.model_spec.model.update_from_config(config=config, **_BATCH_KWARGS)
+    apply_overrides(config.override, config)
+
+    routers = [
+        r
+        for _, r, _, _ in config.model_spec.model.traverse(
+            TokenChoiceTopKRouter.Config
+        )
+    ]
+    self.assertLen(routers, 7)
+    for router in routers:
+      self.assertIs(
+          type(router), TpuDiscardedTokenCounterTpuDeepSeekV3Router.Config
+      )
+      self.assertTrue(router.vpu_gather_fwd)
+      self.assertIsNotNone(router.num_expert_groups)
 
 
 class _Chunked(nn.Module):

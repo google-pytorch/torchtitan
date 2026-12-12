@@ -79,7 +79,7 @@ def _case(
   )
 
 
-def _routing(c, x_all, scores, device):
+def _routing(c, x_all, scores, device, pallas_gather=False):
   return EpOverflowRouting(
       x_all_G=x_all,
       scores_flat_M=scores,
@@ -93,6 +93,7 @@ def _routing(c, x_all, scores, device):
           if c["start_offset"]
           else None
       ),
+      pallas_gather=pallas_gather,
   )
 
 
@@ -186,6 +187,70 @@ class RoEOverflowTailTpuTest(base_device_test.BaseAcceleratorDeviceTest):
       got_cpu = got.detach().cpu()
       self.assertTrue(torch.isfinite(got_cpu.float()).all(), name)
       self.assertLess(_relative_l2_error(got_cpu, want), 2e-2, name)
+
+  @parameterized.named_parameters(
+      ("several_windows", "several", 0, False),
+      ("several_windows_start_offset", "several", 384, False),
+      ("several_windows_3d_tokens", "several", 0, True),
+      ("no_windows", "none", 0, False),
+  )
+  def test_pallas_gather_matches_xla_gather(
+      self, windows, start_offset, tokens_3d
+  ):
+    """``pallas_gather`` (``ep_overflow_pallas_gather``) changes no values.
+
+    The Pallas ``ragged_gather_tc`` window gathers are a pure row copy, so
+    the forward and every gradient (with and without FP32 weight-gradient
+    sinks) are bit-identical to the XLA ``jnp.take`` gathers.
+    """
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels.roe_overflow_tc import (
+        roe_overflow_tail,
+    )
+
+    dev = self.accelerator_device
+    c = _case(2, windows=windows, start_offset=start_offset)
+    if windows == "several":
+      self.assertGreater(int(c["count"]), 2 * c["cap"])
+    x_bf16 = c["x_all"].bfloat16()
+    partial_bf16 = c["partial"].bfloat16()
+    if tokens_3d:  # The `roe_3d_tokens` `[G, D // 128, 128]` token view.
+      x_bf16 = x_bf16.reshape(x_bf16.shape[0], -1, 128)
+      partial_bf16 = partial_bf16.reshape(x_bf16.shape)
+    weights = [c[k].bfloat16() for k in ("w1", "w3", "w2")]
+    grad_out = torch.randn(
+        partial_bf16.shape, generator=torch.Generator().manual_seed(3)
+    ).bfloat16()
+
+    def run(pallas_gather, with_sinks):
+      leaves = [
+          t.to(dev).requires_grad_()
+          for t in (partial_bf16, x_bf16, c["scores"], *weights)
+      ]
+      sinks = [
+          torch.zeros(w.shape, dtype=torch.float32, device=dev).requires_grad_()
+          for w in weights
+      ]
+      out = roe_overflow_tail(
+          leaves[0],
+          _routing(c, leaves[1], leaves[2], dev, pallas_gather=pallas_gather),
+          tuple(leaves[3:]),
+          "silu",
+          weight_grad_sinks=tuple(sinks) if with_sinks else None,
+      )
+      wrt = leaves[:3] + (sinks if with_sinks else leaves[3:])
+      grads = torch.autograd.grad(out, wrt, grad_out.to(dev))
+      return [t.detach().cpu() for t in (out, *grads)]
+
+    names = ("out", "d_partial", "dx", "d_scores", "dw1", "dw3", "dw2")
+    for with_sinks in (False, True):
+      want = run(pallas_gather=False, with_sinks=with_sinks)
+      got = run(pallas_gather=True, with_sinks=with_sinks)
+      for name, g, w in zip(names, got, want):
+        self.assertEqual(g.dtype, w.dtype, name)
+        torch.testing.assert_close(
+            g, w, rtol=0, atol=0, msg=f"{name} (sinks={with_sinks})"
+        )
 
   @parameterized.named_parameters(
       ("several_windows", 0),

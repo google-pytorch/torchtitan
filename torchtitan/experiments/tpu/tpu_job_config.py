@@ -56,6 +56,11 @@ class TPUConfig:
   # while loop that runs zero iterations without overflow, so nothing is
   # dropped (ring_of_experts only). None keeps the dispatcher's mode.
   ep_overflow_mode: Literal["drop", "chunked"] | None = None
+  # `ep_overflow_pallas_gather` ("chunked" only): True gathers each overflow
+  # window's token / gradient rows with the Pallas `ragged_gather_tc` kernel
+  # (copies only the valid rows) instead of an XLA gather of the whole window.
+  # Same values. None keeps the dispatcher's setting (default: False).
+  ep_overflow_pallas_gather: bool | None = None
   ep_token_chunks: int | None = None
   ep_max_inflight_chunks: int | None = None
   # False sums each layer's cross-chunk expert dWeights in BF16 instead of FP32.

@@ -925,6 +925,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     #   slots, in a while loop that runs zero iterations without overflow
     #   (`ep_overflow.py`). Ring-of-Experts only.
     ep_overflow_mode: EpOverflowMode = "drop"
+    # `ep_overflow_mode="chunked"` only: gather each overflow window's token
+    # and output-gradient rows with the Pallas `ragged_gather_tc` kernel
+    # (copies only the window's valid rows) instead of an XLA gather of the
+    # whole window (SparseCore-offloaded on TPU, which the TensorCore waits
+    # on). Pure row copy: values are identical. Ignored off TPU.
+    ep_overflow_pallas_gather: bool = False
     roe_gather_block_size: int = 1024
     roe_reduce_block_size: int = 896
     roe_zero_pad_tail: bool = False
@@ -1033,6 +1039,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           f" {config.ep_overflow_mode!r}"
       )
     self.ep_overflow_mode = config.ep_overflow_mode
+    if not isinstance(config.ep_overflow_pallas_gather, bool):
+      raise ValueError(
+          "ep_overflow_pallas_gather must be a bool, got"
+          f" {config.ep_overflow_pallas_gather!r}"
+      )
+    self.ep_overflow_pallas_gather = config.ep_overflow_pallas_gather
     self.roe_gather_block_size = config.roe_gather_block_size
     self.roe_reduce_block_size = config.roe_reduce_block_size
     self.roe_zero_pad_tail = config.roe_zero_pad_tail
@@ -1116,6 +1128,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         cap=cap,
         top_k=self.top_k,
         start_offset=start_offset,
+        pallas_gather=self.ep_overflow_pallas_gather,
     )
 
   def _apply_overflow_tail(

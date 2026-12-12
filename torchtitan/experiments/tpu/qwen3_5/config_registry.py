@@ -1,5 +1,6 @@
 """TPU configuration registry for Qwen3.5 (Dense and MoE) models."""
 
+import copy
 from typing import Literal, TypeVar
 
 from torchtitan.components.checkpointer.dcp import CheckpointManager
@@ -54,6 +55,7 @@ from torchtitan.experiments.tpu.tpu_job_config import (
     TpuTrainerCompileConfig,
 )
 from torchtitan.models.common.attention import BaseAttention
+from torchtitan.models.common.moe import MoE
 
 _TPU_MOE_CONVERTERS = [
     TpuTokenDispatcherConverter.Config(),
@@ -61,6 +63,13 @@ _TPU_MOE_CONVERTERS = [
     TpuRouterConverter.Config(),
 ]
 
+# With the expert-bias balancer off nothing reads the router's
+# `tokens_per_expert` counter, but its forward still adds to it, which a scan
+# body cannot do; as in qwen3/config_registry.py.
+_DISCARDED_TOKEN_COUNTER_OVERRIDE = (
+    "torchtitan.experiments.tpu.overrides.discarded_token_counter"
+    ".tpu_discarded_token_counter"
+)
 FUSED_LOSS_OVERRIDE = (
     "torchtitan.experiments.tpu.overrides.fused_loss.fused_loss_lm_head"
 )
@@ -353,6 +362,68 @@ def qwen35_moe_debugmodel_pallas_experts() -> TPUTrainerConfig:
       TpuGroupedExperts.Config
   ):
     experts.use_pallas_paired_grouped_mm = True
+  return cfg
+
+
+def graph_trainer_qwen35_debugmodel() -> TpuGraphTrainer.Config:
+  """`qwen35_debugmodel` on TpuGraphTrainer, as one step graph.
+
+  Eight layers, two repeats of the 3 GatedDeltaNet + 1 attention period, so
+  `--compile.use_scan_layers` can stack them; the 4-layer MoE debug model is a
+  single period, which period stacking refuses (`LayerStack`). The
+  scan-vs-loop CP test runs it with and without that flag.
+  """
+  # Imported lazily for the reason `_use_graph_split` gives.
+  # pylint: disable=g-import-not-at-top
+  from torchtitan.experiments.tpu.graph_trainer.qwen3_5 import (
+      model_registry as graph_trainer_model_registry,
+  )
+  # pylint: enable=g-import-not-at-top
+
+  cfg = TpuGraphTrainer.Config.from_tpu_trainer_config(
+      qwen35_debugmodel(), graph_trainer_model_registry
+  )
+  cfg.compile = TpuGraphTrainerCompileConfig(enable=True, components=["model"])
+  return cfg
+
+
+def graph_trainer_qwen35_moe_debugmodel_two_periods() -> TpuGraphTrainer.Config:
+  """`qwen35_moe_debugmodel` at 8 layers on TpuGraphTrainer, for scan with EP.
+
+  Two repeats of the 3 GatedDeltaNet + 1 attention period, as
+  `graph_trainer_qwen35_debugmodel` (the 4-layer MoE debug model is a single
+  period). The GatedDeltaNet value heads are 8 of 64 instead of 4 of 128 (the
+  same value width), so `in_proj_a` / `in_proj_b` have 8 rows: an 8-rank FSDP
+  axis then shards them on the same dim per layer and stacked, and the
+  scanned and looped models start from the same weights. The expert-bias
+  balancer is off with its counter discarded, as in
+  `graph_trainer_qwen3_moe_testmodel` (layer stacking cannot carry its
+  per-layer state yet). The scan-vs-loop EP x CP test runs it with and
+  without `--compile.use_scan_layers`.
+  """
+  # Imported lazily for the reason `_use_graph_split` gives.
+  # pylint: disable=g-import-not-at-top
+  from torchtitan.experiments.tpu.graph_trainer.qwen3_5 import (
+      model_registry as graph_trainer_model_registry,
+  )
+  # pylint: enable=g-import-not-at-top
+
+  base = qwen35_moe_debugmodel()
+  model = base.model_spec.model
+  model.layers = model.layers + copy.deepcopy(model.layers)
+  n_value_heads, value_head_dim = 8, 64
+  for _, delta_net, _, _ in model.traverse(TpuGatedDeltaNet.Config):
+    delta_net.value_head_dim = value_head_dim
+    delta_net.in_proj_a.out_features = n_value_heads
+    delta_net.in_proj_b.out_features = n_value_heads
+    delta_net.norm.dim = value_head_dim
+  for _, moe, _, _ in model.traverse(MoE.Config):
+    moe.load_balance_coeff = None
+  cfg = TpuGraphTrainer.Config.from_tpu_trainer_config(
+      base, graph_trainer_model_registry
+  )
+  cfg.compile = TpuGraphTrainerCompileConfig(enable=True, components=["model"])
+  cfg.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)
   return cfg
 
 

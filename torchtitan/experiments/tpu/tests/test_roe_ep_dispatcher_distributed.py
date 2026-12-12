@@ -1254,7 +1254,8 @@ class UseExpertParallelTransportTest(parameterized.TestCase):
         assert cfg.routed.token_dispatcher.roe_3d_tokens is expected
         assert cfg.routed.token_dispatcher.build().roe_3d_tokens is expected
 
-    @parameterized.parameters((None, False), (True, True), (False, False))
+    # None keeps the dispatcher's setting: None (off) by default.
+    @parameterized.parameters((None, None), (True, True), (False, False))
     def test_use_expert_parallel_sets_roe_sorted_row_scales(
         self, override, expected
     ):
@@ -1262,6 +1263,7 @@ class UseExpertParallelTransportTest(parameterized.TestCase):
             TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)
         )
         use_expert_parallel(cfg, ep_degree=2, roe_sorted_row_scales=override)
+        assert cfg.routed.token_dispatcher.roe_sorted_row_scales is expected
         dispatcher = cfg.routed.token_dispatcher.build()
         assert dispatcher.roe_sorted_row_scales is expected
 

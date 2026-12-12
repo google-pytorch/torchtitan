@@ -955,7 +955,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # layer, at 32k tokens per rank in a 256-chip TPU7x DeepSeek-V3 trace).
     # Same values and gradients. `ep_overflow_mode="chunked"` keeps the
     # gather.
-    roe_sorted_row_scales: bool = False
+    # - None (the default): off for now (the gather).
+    # - True / False: always carry the scores / always gather.
+    roe_sorted_row_scales: bool | None = None
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
     # values up to FP32 summation order: combine's argsort orders each token's

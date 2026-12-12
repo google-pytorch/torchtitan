@@ -1254,7 +1254,9 @@ class TestDeepSeekV3(unittest.TestCase):
         """The ``*_scan_aux`` recipes' optimizer hook steps with the aux loss.
 
         The aux loss must change the router gradient of the scanned model,
-        and the recipe's hook must take a step with it.
+        and the recipe's hook must not break the step. The hook registers
+        nothing here (``load_balance_coeff`` is None); DeepSeek-V3's own hook
+        would raise ``AttributeError`` on the aux loss's missing buffer.
         """
         config = self._config(sequence_aux_coeff=0.01)
         lengths = self._segment_lengths(config)

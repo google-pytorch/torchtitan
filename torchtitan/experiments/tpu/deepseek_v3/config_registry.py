@@ -273,7 +273,9 @@ def _set_moe_to_deepseek_v3_routing(
   deepseek3-671b-lineage.yml route. Both also nudge a per-expert bias toward
   balanced load every step (``load_balance_coeff``) and add a load-balancing
   aux loss; these recipes keep both off until each is shown to work on the TPU
-  graph path (the bias update has not been tested there). The stock
+  graph path (the bias update has not been tested there). The ``*_scan_aux``
+  recipes turn the sequence-wise aux loss back on (``_enable_sequence_aux_loss``).
+  The stock
   tpu-recipes deepseek3-671b TPU7x recipes also turn groups off, so step times
   from before groups were on here compare with those, not with these recipes.
   """
@@ -310,6 +312,11 @@ def _enable_sequence_aux_loss(config: TpuGraphTrainer.Config) -> None:
   every ``AuxLoss.instance_acc`` before each step (``_zero_aux_losses``), and
   ``MoELoadBalanceAuxLoss`` drops that buffer, so the step would raise
   ``AttributeError``.
+
+  Limits: the aux loss value is not logged, because its only metric path is
+  the MoE routing metrics, which the scan recipes turn off. ``precompile_main``
+  does not pass the batch sizes the aux loss needs yet (its TODO), so these
+  recipes cannot be precompiled.
   """
   assert config.model_spec is not None
   for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config):

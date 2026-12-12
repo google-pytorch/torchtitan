@@ -1,3 +1,5 @@
+import functools
+import inspect
 import logging
 import math
 from dataclasses import dataclass, replace
@@ -5,6 +7,7 @@ from dataclasses import dataclass, replace
 import torch
 import spmd_types as spmd
 import torch.nn.functional as F
+from torch.distributed.tensor import DTensor
 
 from torchtitan.config import derive, override
 from torchtitan.distributed.spmd_types import spmd_mesh_size
@@ -28,6 +31,25 @@ _CANONICAL_TO_NATIVE_WEIGHT = {
     "w2_EDF": "w2_EFD",
     "w3_EFD": "w3_EDF",
 }
+
+# trunc_normal_ bounds this many std from the mean are never hit: the chance
+# that one draw lands outside is 2 * Phi(-10) ~ 1.5e-23.
+_TRUNC_NORMAL_UNREACHABLE_STDS = 10.0
+
+
+def _trunc_normal_keeps_first_normal_draw() -> bool:
+    """Whether ``trunc_normal_`` with far bounds returns its first ``normal_`` draw."""
+    # torch/nn/init.py _no_grad_trunc_normal_: redraws normal_ (new) or erfinv_ (old).
+    sample = torch.nn.init.trunc_normal_(
+        torch.empty(8), std=0.01, generator=torch.Generator().manual_seed(0)
+    )
+    reference = torch.empty(8).normal_(
+        0.0, 0.01, generator=torch.Generator().manual_seed(0)
+    )
+    return torch.equal(sample, reference)
+
+
+_TRUNC_NORMAL_KEEPS_FIRST_NORMAL_DRAW = _trunc_normal_keeps_first_normal_draw()
 
 
 def _transpose_last_two_dims(
@@ -97,6 +119,41 @@ def _native_weight_sharding(
             state_shardings.pop(canonical_name)
         )
     return replace(config, state_shardings=state_shardings)
+
+
+def _init_expert_param(module: Module, name: str, param: torch.Tensor) -> None:
+    """Run ``module``'s initializer for ``name``, without a mask all-gather.
+
+    torch's ``trunc_normal_`` redraws until ``mask.any()`` is False
+    (torch/nn/init.py ``_no_grad_trunc_normal_``). DTensor cannot reduce
+    ``any`` over a sharded dim (torch/distributed/tensor/_ops/_math_ops.py), so
+    on a sharded expert weight each check all-gathers the whole bool mask to
+    every rank; at 4x8x8 with EP 16 that halted weight init. When
+    ``[a, b]`` is out of reach, the first ``normal_`` draw is kept almost
+    surely (out-of-range chance ~1e-23 per element), so ``normal_`` then
+    ``clamp_`` gives the same values with no collective. Every other
+    initializer, and torch versions that do not rejection-sample, run unchanged.
+    """
+
+    init_fn = (module._param_init or {}).get(name)
+    if (
+        _TRUNC_NORMAL_KEEPS_FIRST_NORMAL_DRAW
+        and isinstance(param, DTensor)
+        and isinstance(init_fn, functools.partial)
+        and init_fn.func is torch.nn.init.trunc_normal_
+    ):
+        bound = inspect.signature(torch.nn.init.trunc_normal_).bind(
+            param, *init_fn.args, **init_fn.keywords
+        )
+        bound.apply_defaults()
+        mean, std, a, b, generator = (
+            bound.arguments[key] for key in ("mean", "std", "a", "b", "generator")
+        )
+        if std > 0 and min(mean - a, b - mean) >= _TRUNC_NORMAL_UNREACHABLE_STDS * std:
+            with torch.no_grad():
+                param.normal_(mean, std, generator=generator).clamp_(a, b)
+            return
+    Module._init_param(module, name, param)
 
 
 class TpuGroupedExperts(GroupedExperts):
@@ -299,15 +356,15 @@ class TpuGroupedExperts(GroupedExperts):
         """Initialize native storage through a canonical contiguous tensor."""
 
         if not self.use_kernel_native_weight_layout:
-            return super()._init_param(name, param)
+            return _init_expert_param(self, name, param)
 
         if name == "w13_ED2F":
             half_f = param.shape[-1] // 2
             w1_part, w3_part = param.split(half_f, dim=-1)
             w1_can = torch.empty_like(w1_part).transpose(-2, -1).contiguous()
             w3_can = torch.empty_like(w3_part).transpose(-2, -1).contiguous()
-            Module._init_param(self, "w1_EFD", w1_can)
-            Module._init_param(self, "w3_EFD", w3_can)
+            _init_expert_param(self, "w1_EFD", w1_can)
+            _init_expert_param(self, "w3_EFD", w3_can)
             with torch.no_grad():
                 param.copy_(
                     torch.cat(
@@ -323,7 +380,7 @@ class TpuGroupedExperts(GroupedExperts):
         }
         canonical_name = native_to_canonical[name]
         canonical = torch.empty_like(param).transpose(-2, -1).contiguous()
-        Module._init_param(self, canonical_name, canonical)
+        _init_expert_param(self, canonical_name, canonical)
         with torch.no_grad():
             param.copy_(canonical.transpose(-2, -1))
 

@@ -1,3 +1,4 @@
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -9,6 +10,11 @@ import pytest
 # torch.distributed.fsdp which imports spmd_types still initializing.
 import torch  # isort: skip
 import spmd_types as spmd
+import torch.distributed as dist
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor.debug import CommDebugMode
+from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from torchtitan.config.override import apply_overrides, OverrideConfig
 from torchtitan.distributed.parallel_dims import MeshAxisName
@@ -41,6 +47,7 @@ def _build_experts(
     use_pallas_grouped_mm=False,
     use_pallas_paired_grouped_mm=False,
     use_kernel_native_weight_layout=False,
+    use_fused_w13=False,
     param_init=None,
 ):
     config = TpuGroupedExperts.Config(
@@ -53,6 +60,8 @@ def _build_experts(
             (128, 0, 0) if use_pallas_paired_grouped_mm else (128, 128, 128)
         ),
         use_kernel_native_weight_layout=use_kernel_native_weight_layout,
+        use_gmm_v2=use_fused_w13,
+        use_fused_w13=use_fused_w13,
         param_init=param_init,
     )
     experts = config.build()
@@ -555,6 +564,108 @@ def test_kernel_native_layout_preserves_initialization_and_state_dict():
     restored.load_state_dict(stock_state)
     for name, value in restored.state_dict().items():
         torch.testing.assert_close(value, stock_state[name], rtol=0, atol=0)
+
+
+@pytest.fixture
+def fake_ep_mesh():
+    dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=2)
+    try:
+        yield init_device_mesh("cpu", (2,), mesh_dim_names=("ep",))
+    finally:
+        dist.destroy_process_group()
+
+
+def _shard_experts(experts, mesh):
+    """Replace each expert weight by this rank's empty Shard(0) piece of it."""
+    for name, param in list(experts.named_parameters()):
+        local = torch.empty(param.shape[0] // mesh.size(), *param.shape[1:])
+        sharded = DTensor.from_local(local, mesh, [Shard(0)], run_check=False)
+        setattr(experts, name, torch.nn.Parameter(sharded))
+
+
+# DeepSeek V3's expert init (models/deepseek_v3 _depth_experts_init): the
+# default bounds a, b = -2, 2 are at least 100 std out.
+_TRUNC_NORMAL_EXPERTS_INIT = {
+    "w1_EFD": partial(torch.nn.init.trunc_normal_, std=0.02),
+    "w2_EDF": partial(torch.nn.init.trunc_normal_, std=0.01),
+    "w3_EFD": partial(torch.nn.init.trunc_normal_, std=0.01),
+}
+
+
+@pytest.mark.parametrize(
+    "native_layout, fused_w13", [(False, False), (True, False), (True, True)]
+)
+def test_sharded_trunc_normal_init_matches_trunc_normal_without_collectives(
+    fake_ep_mesh, native_layout, fused_w13
+):
+    build = partial(
+        _build_experts,
+        use_pallas_grouped_mm=native_layout,
+        use_kernel_native_weight_layout=native_layout,
+        use_fused_w13=fused_w13,
+        param_init=_TRUNC_NORMAL_EXPERTS_INIT,
+    )
+    torch.manual_seed(0)
+    sharded = build(num_experts=4)
+    _shard_experts(sharded, fake_ep_mesh)
+    with CommDebugMode() as comm_mode:
+        sharded.init_states()
+    # trunc_normal_'s mask.any() would all-gather the whole mask.
+    assert comm_mode.get_total_counts() == 0
+
+    # Reference: plain trunc_normal_ on an unsharded tensor of the local shape.
+    torch.manual_seed(0)
+    local = build(num_experts=2)
+    local.init_states()
+    for name, param in local.named_parameters():
+        torch.testing.assert_close(
+            getattr(sharded, name).to_local(), param, rtol=0, atol=0
+        )
+
+
+@pytest.mark.parametrize(
+    "w2_kwargs",
+    [
+        # Reachable bounds: 3 std out.
+        dict(std=0.02, a=-0.06, b=0.06),
+        # std == 0: stock trunc_normal_ raises, so the shortcut must not hide it.
+        dict(std=0.0),
+    ],
+)
+def test_sharded_trunc_normal_init_keeps_trunc_normal_when_shortcut_unsafe(
+    fake_ep_mesh, w2_kwargs
+):
+    param_init = {
+        **_TRUNC_NORMAL_EXPERTS_INIT,
+        "w2_EDF": partial(torch.nn.init.trunc_normal_, **w2_kwargs),
+    }
+    experts = _build_experts(num_experts=4, param_init=param_init)
+    _shard_experts(experts, fake_ep_mesh)
+    with patch.object(
+        torch.nn.init, "_no_grad_trunc_normal_", side_effect=lambda t, *a, **k: t
+    ) as trunc_normal:
+        experts.init_states()
+    trunc_normal.assert_called_once()
+    expected = {"mean": 0.0, "a": -2.0, "b": 2.0, **w2_kwargs}
+    assert trunc_normal.call_args.args[1:] == tuple(
+        expected[key] for key in ("mean", "std", "a", "b")
+    )
+
+
+def test_sharded_trunc_normal_init_keeps_trunc_normal_without_rejection_sampler(
+    fake_ep_mesh,
+):
+    experts = _build_experts(num_experts=4, param_init=_TRUNC_NORMAL_EXPERTS_INIT)
+    _shard_experts(experts, fake_ep_mesh)
+    with patch(
+        "torchtitan.experiments.tpu.components.grouped_experts."
+        "_TRUNC_NORMAL_KEEPS_FIRST_NORMAL_DRAW",
+        False,
+    ), patch.object(
+        torch.nn.init, "_no_grad_trunc_normal_", side_effect=lambda t, *a, **k: t
+    ) as trunc_normal:
+        experts.init_states()
+    assert trunc_normal.call_count == len(_TRUNC_NORMAL_EXPERTS_INIT)
 
 
 def test_kernel_native_layout_checkpoint_hook_order():

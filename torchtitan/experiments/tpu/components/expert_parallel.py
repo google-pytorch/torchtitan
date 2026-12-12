@@ -106,8 +106,9 @@ def use_expert_parallel(
       multiple of the dtype's packed sublane tile).
     roe_sorted_row_scales: Optional override for carrying the routes' scores
       through the Ring-of-Experts routing sort
-      (``TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales``); ``None``
-      preserves the dispatcher's setting.
+      (``TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales``):
+      ``True`` / ``False`` force it on / off; ``None`` preserves the
+      dispatcher's setting (by default off).
     router_vpu_gather: Optional override for selecting the routers' top-k
       scores with VPU masks (``TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd``,
       which implies the backward one): ``True`` / ``False`` force it on / off;

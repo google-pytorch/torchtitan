@@ -290,6 +290,10 @@ def masked_attention(
 
 # Keeps log() finite on keys with zero probability (MaxText utils/globals.py:45).
 _KL_EPS = 1e-8
+# Queries per step of the KL: the teacher's logits are [B, H, chunk, S] f32
+# instead of [B, H, S, S] (upstream SparseIndexerLoss's chunk_size=128,
+# models/deepseek_v4/compressor.py); 256 MiB at H 128, S 4096.
+_KL_QUERY_CHUNK = 128
 
 
 class IndexerLoss(AuxLoss):
@@ -335,22 +339,51 @@ class IndexerLoss(AuxLoss):
       scale: float,
       allowed: torch.Tensor,
       topk_mask: torch.Tensor,
+      topk_lse: torch.Tensor | None = None,
   ) -> torch.Tensor:
     """Sum over queries of the per-query KL; the ``raw_sum`` ``inject`` takes.
 
     Args:
       score: Index scores ``[B, S, S]``.
-      q: MLA queries ``[B, S, H, D]``.
-      k: MLA keys ``[B, S, H, D]``.
+      q: MLA queries ``[B, S, H, D]``, roped.
+      k: MLA keys ``[B, S, H, D]``, roped.
       scale: MLA's softmax scale.
       allowed: Causal/document mask, broadcastable to ``score``.
       topk_mask: The indexer's top-k mask ``[B, S, S]``.
+      topk_lse: Optional log-sum-exp of each head's scaled logits over the
+        top-k keys, ``[B, H, 1, S]``, as the MLA kernel returns it. The sparse
+        stage then skips its own softmax normalization; the dense stage
+        normalizes over all allowed keys, so it does not use it.
     """
     keys = topk_mask if self.sparse else allowed
+    lse = topk_lse if self.sparse else None
+    total = score.new_zeros((), dtype=torch.float32)
+    for start in range(0, score.shape[1], _KL_QUERY_CHUNK):
+      rows = slice(start, start + _KL_QUERY_CHUNK)
+      total = total + self._chunk_sum(
+          score[:, rows], q[:, rows], k, scale, keys[:, rows],
+          None if lse is None else lse[:, :, 0, rows],
+      )
+    return total
+
+  def _chunk_sum(
+      self,
+      score: torch.Tensor,
+      q: torch.Tensor,
+      k: torch.Tensor,
+      scale: float,
+      keys: torch.Tensor,
+      lse: torch.Tensor | None,
+  ) -> torch.Tensor:
+    """``per_query_sum`` for one chunk of queries; ``lse`` is ``[B, H, chunk]``."""
     with spmd.no_typecheck():
       logits = torch.einsum("bthd,bshd->bhts", q.detach(), k.detach()).float()
-      logits = (logits * scale).masked_fill(~keys[:, None], float("-inf"))
-      target = logits.softmax(dim=-1).sum(dim=1)
+      logits = logits * scale
+      if lse is None:
+        probs = logits.masked_fill(~keys[:, None], float("-inf")).softmax(-1)
+      else:
+        probs = (logits - lse[..., None]).exp().masked_fill(~keys[:, None], 0.0)
+      target = probs.sum(dim=1)
       target = target / (target.sum(dim=-1, keepdim=True) + _KL_EPS)
       prediction = score.float().masked_fill(~keys, float("-inf")).softmax(-1)
       kl = target * (torch.log(target + _KL_EPS) - torch.log(prediction + _KL_EPS))
@@ -400,8 +433,7 @@ class DeepSeekV32Attention(Attention):
     ``kernels/mla_attention.py``): reads MLA's projections as they are, with no
     q/k concat, k_pe broadcast, transposes or ``[B, H, S, S]`` scores."""
     indexer_loss: IndexerLoss.Config | None = None
-    """None trains no indexer, as MaxText's ``indexer_loss_scaling_factor: 0``.
-    Needs ``sparse_attention="reference"``."""
+    """None trains no indexer, as MaxText's ``indexer_loss_scaling_factor: 0``."""
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -413,12 +445,6 @@ class DeepSeekV32Attention(Attention):
       raise ValueError(
           f"sparse_attention must be one of {get_args(SparseAttention)}, got "
           f"{config.sparse_attention!r}")
-    if config.indexer_loss is not None and config.sparse_attention != "reference":
-      # The teacher needs MLA's attention probabilities, which the kernel
-      # does not return.
-      raise NotImplementedError(
-          "indexer_loss needs sparse_attention='reference'."
-      )
     if config.sparse_attention == "mla":
       check_mla_kernel_shapes(self, "sparse_attention='mla'")
     self.indexer = config.indexer.build()
@@ -514,13 +540,50 @@ class DeepSeekV32Attention(Attention):
       # backward, which then does not recompute the indexer.
       with annotate_region(ATTENTION_INDEXER_MASK):
         mask_bits = pack_mask_bits(mask)
+    with_loss = sparse and self.indexer_loss is not None
     # The Pallas op has no spmd_types rule: run it unchecked, as
     # TpuMLAAttention.forward does.
     with spmd.no_typecheck():
-      return mla_attention(
+      output = mla_attention(
           q, kv, k_pe, cos, sin, segment_ids, scale=self.softmax_scale,
-          mask_bits=mask_bits,
+          mask_bits=mask_bits, return_lse=with_loss,
       )
+      if not with_loss:
+        return output
+      output, lse = output
+      q_heads, k_heads = self._mla_heads(q, kv, k_pe, cos, sin)
+    kl_sum = self.indexer_loss.per_query_sum(
+        score, q_heads, k_heads, self.softmax_scale, allowed, mask, lse
+    )
+    return self.indexer_loss.inject(kl_sum, carrier=output)
+
+  def _mla_heads(
+      self,
+      q: torch.Tensor,
+      kv: torch.Tensor,
+      k_pe: torch.Tensor,
+      cos: torch.Tensor,
+      sin: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Roped per-head ``(q, k)`` ``[B, S, H, qk_head_dim]`` from ``mla_attention``'s inputs.
+
+    The q and k the kernel attends with: q_pe roped with the pair tables
+    (``mla_splash.mla_reference``), and k = ``[k_nope | k_pe]`` with k_pe
+    shared by every head.
+    """
+    batch, seq, _ = q.shape
+    heads = kv.shape[-1] // (self.qk_nope_head_dim + self.v_head_dim)
+    q_nope, q_pe = q.view(batch, seq, heads, self.qk_head_dim).split(
+        [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+    )
+    pair_swapped = q_pe.unflatten(-1, (-1, 2)).flip(-1).flatten(-2)
+    q_pe = q_pe * cos[:, :, None] + pair_swapped * sin[:, :, None]
+    k_nope = kv.view(batch, seq, heads, -1)[..., : self.qk_nope_head_dim]
+    k_pe = k_pe[:, :, None].expand(-1, -1, heads, -1)
+    return (
+        torch.cat([q_nope, q_pe.to(q_nope.dtype)], dim=-1),
+        torch.cat([k_nope, k_pe], dim=-1),
+    )
 
   def _sparse_attention(
       self,

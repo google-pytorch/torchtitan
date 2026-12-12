@@ -33,6 +33,15 @@ def _build(config):
   return module
 
 
+def _unchunked_kl(score, q, k, scale, keys):
+  """``IndexerLoss.per_query_sum`` over all queries at once, as first written."""
+  logits = torch.einsum("bthd,bshd->bhts", q, k).float() * scale
+  target = logits.masked_fill(~keys[:, None], float("-inf")).softmax(-1).sum(1)
+  target = target / (target.sum(-1, keepdim=True) + 1e-8)
+  prediction = score.float().masked_fill(~keys, float("-inf")).softmax(-1)
+  return (target * ((target + 1e-8).log() - (prediction + 1e-8).log())).sum()
+
+
 class DeepSeekV32IndexerTest(absltest.TestCase):
 
   def setUp(self):
@@ -206,9 +215,51 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     self.assertLess(matched.abs().item(), 1e-4)
     self.assertGreater(unmatched.item(), 0.1)
 
+  def test_kl_matches_the_unchunked_formula(self):
+    # Past two query chunks (the last one partial) and two documents, so the
+    # chunking, the document mask, and both stages' key sets all count.
+    batch, seq_len, heads, head_dim, scale = 1, 296, 2, 8, 0.3
+    segment_ids = torch.zeros(batch, seq_len, dtype=torch.int32)
+    segment_ids[:, 100:] = 1
+    allowed = allowed_keys(seq_len, segment_ids, torch.device("cpu"))
+    score = torch.randn(batch, seq_len, seq_len)
+    topk_mask = self.attention.indexer.topk_mask(score, allowed)
+    q = torch.randn(batch, seq_len, heads, head_dim)
+    k = torch.randn(batch, seq_len, heads, head_dim)
+    for sparse, keys in ((False, allowed), (True, topk_mask)):
+      loss = IndexerLoss(IndexerLoss.Config(coeff=1.0, sparse=sparse))
+      with self.subTest(sparse=sparse):
+        torch.testing.assert_close(
+            loss.per_query_sum(score, q, k, scale, allowed, topk_mask),
+            _unchunked_kl(score, q, k, scale, keys),
+        )
+
+  def test_kl_takes_the_kernels_topk_lse(self):
+    # The MLA kernel's lse (over each query's top-k keys) replaces the sparse
+    # stage's softmax normalization; the dense stage ignores it.
+    batch, seq_len, heads, head_dim, scale = 1, 3 * self.topk, 2, 8, 0.3
+    allowed = allowed_keys(seq_len, None, torch.device("cpu"))
+    score = torch.randn(batch, seq_len, seq_len)
+    topk_mask = self.attention.indexer.topk_mask(score, allowed)
+    q = torch.randn(batch, seq_len, heads, head_dim)
+    k = torch.randn(batch, seq_len, heads, head_dim)
+    logits = torch.einsum("bthd,bshd->bhts", q, k) * scale
+    topk_lse = logits.masked_fill(~topk_mask[:, None], float("-inf")).logsumexp(-1)
+    for sparse in (False, True):
+      loss = IndexerLoss(IndexerLoss.Config(coeff=1.0, sparse=sparse))
+      with self.subTest(sparse=sparse):
+        torch.testing.assert_close(
+            loss.per_query_sum(
+                score, q, k, scale, allowed, topk_mask, topk_lse[:, :, None]
+            ),
+            loss.per_query_sum(score, q, k, scale, allowed, topk_mask),
+        )
+
   def test_indexer_loss_trains_only_the_indexer(self):
     seq_len = 3 * self.topk
     AuxLoss.set_step_denominator(torch.tensor(float(seq_len)))
+    # Class state: later tests must not inherit this step's denominator.
+    self.addCleanup(AuxLoss.set_step_denominator, None)
     x = torch.randn(seq_len, self.attention.dim)
     for sparse in (False, True):
       with_loss = self._with_loss(sparse)
@@ -230,15 +281,6 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     # What SimpleFSDP does to every wrapped module (simple_fsdp.py:238).
     loss.__class__ = type("SimpleFSDPIndexerLoss_0", (IndexerLoss,), {})
     self.assertEqual(loss.metric_name, "indexer_loss")
-
-  def test_indexer_loss_refuses_the_mla_kernel(self):
-    config = dataclasses.replace(
-        self.attention_config,
-        sparse_attention="mla",
-        indexer_loss=IndexerLoss.Config(coeff=1.0),
-    )
-    with self.assertRaisesRegex(NotImplementedError, "sparse_attention='reference'"):
-      config.build()
 
   def test_requires_query_latent(self):
     v3_config = deepseek_v3_tpu.deepseekv3_configs["testmodel_moe"].layers[0].attention

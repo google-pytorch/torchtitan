@@ -122,15 +122,21 @@ def mla_attention(
     *,
     scale: float,
     mask_bits: torch.Tensor | None = None,
-) -> torch.Tensor:
-  """MLA attention on unsplit projections; see the module docstring."""
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+  """MLA attention on unsplit projections; see the module docstring.
+
+  With ``return_lse``, returns ``(o, lse)``: lse is each head's log-sum-exp
+  over the keys a query attends to, ``[B, H, 1, S]`` f32, with no gradient
+  (DeepSeek-V3.2's indexer loss reads it).
+  """
   tiles = mla_splash.forward_tiles(
       q.shape[1], kv.shape[-1] // 256, k_pe.shape[-1])
   inputs = (t.contiguous() for t in (q, kv, k_pe, cos, sin, segment_ids))
   # The region lets a scan body's memory policy keep the output and LSE.
   with annotate_region(ATTENTION_INNER_ATTENTION):
-    o, _ = mla_attn_op(*inputs, mask_bits, scale, *tiles)
-  return o
+    o, lse = mla_attn_op(*inputs, mask_bits, scale, *tiles)
+  return (o, lse.detach()) if return_lse else o
 
 
 __all__ = ["mla_attention", "pack_mask_bits", "rope_pair_tables"]

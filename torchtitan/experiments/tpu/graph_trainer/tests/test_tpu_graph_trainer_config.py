@@ -1508,7 +1508,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       ("full_4x8x8", "deepseek_v3_671b_fsdp_scan_4x8x8"),
   )
   def test_deepseek_v3_671b_scan_aux_recipes(self, scan_recipe: str) -> None:
-    """The scan recipe plus Lineage's sequence aux loss."""
+    """The scan recipe plus DeepSeek-V3's sequence-wise balance loss."""
     config = getattr(
         deepseek_v3_config_registry, scan_recipe.replace("_scan", "_scan_aux")
     )()

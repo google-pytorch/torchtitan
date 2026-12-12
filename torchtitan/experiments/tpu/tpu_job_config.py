@@ -79,7 +79,8 @@ class TPUConfig:
   ep_roe_reduce_block_size: int | None = None
   # True carries the routes' scores through the Ring-of-Experts routing sort
   # instead of index-gathering the window's scores (see
-  # `TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales`).
+  # `TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales`); False forces
+  # the gather. None keeps the dispatcher's setting, by default off.
   ep_roe_sorted_row_scales: bool | None = None
 
 

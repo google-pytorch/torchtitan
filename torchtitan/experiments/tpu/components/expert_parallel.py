@@ -104,8 +104,9 @@ def use_expert_parallel(
       multiple of the dtype's packed sublane tile).
     roe_sorted_row_scales: Optional override for carrying the routes' scores
       through the Ring-of-Experts routing sort
-      (``TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales``); ``None``
-      preserves the dispatcher's setting.
+      (``TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales``):
+      ``True`` / ``False`` force it on / off; ``None`` preserves the
+      dispatcher's setting (by default off).
   """
   if ep_degree > 1:
     # TpuRoutedExperts binds the EP rank buffer in `parallelize`.

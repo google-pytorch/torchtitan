@@ -896,14 +896,19 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
     self.assertFalse(any("local_scalar_dense" in name for name in op_names))
 
   @parameterized.parameters(
-      dict(cap_factor=1.5, rank=0),
-      dict(cap_factor=0.6, rank=1),  # capped
+      dict(cap_factor=1.5, rank=0, scores_dtype=torch.float32),
+      dict(cap_factor=0.6, rank=1, scores_dtype=torch.float32),  # capped
+      dict(cap_factor=1.5, rank=0, scores_dtype=torch.bfloat16),
+      dict(cap_factor=0.6, rank=1, scores_dtype=torch.bfloat16),  # capped
   )
-  def test_roe_row_scales_from_window_matches_gather(self, cap_factor, rank):
+  def test_roe_row_scales_from_window_matches_gather(
+      self, cap_factor, rank, scores_dtype
+  ):
     """``roe_sorted_row_scales`` on vs off: same tables, scales and grads.
 
-    Bitwise: the sort moves the score values without arithmetic, and both
-    backwards are ``_roe_row_scale_bwd``.
+    Bitwise: the sort moves the score values without arithmetic (BF16 scores
+    widen to FP32 exactly), and both backwards are ``_roe_row_scale_bwd``
+    cast back to the scores dtype.
     """
     self._require_tpu()
     dev = self.accelerator_device
@@ -914,7 +919,7 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
     ).to(dev)
     scores = torch.from_numpy(
         rng.random(g_tokens * top_k).astype(np.float32)
-    ).to(dev)
+    ).to(dev, scores_dtype)
     cap = int(np.ceil(cap_factor * g_tokens * top_k / ep_size / 8) * 8)
     kw = dict(
         num_experts=num_experts,
@@ -947,6 +952,7 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
     (dscores_on,) = torch.autograd.grad(scales_on, (scores_on,), grad_R)
     torch.testing.assert_close(scales_on, scales_off, rtol=0, atol=0)
     torch.testing.assert_close(dscores_on, dscores_off, rtol=0, atol=0)
+    self.assertEqual(dscores_on.dtype, scores_dtype)
 
   def test_packed_row_tile_and_2d_gather_selection(self):
     self.assertEqual(ragged_gather_tc._packed_row_tile(4), 8)

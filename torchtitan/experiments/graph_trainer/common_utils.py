@@ -284,6 +284,29 @@ def compute_annotated_loss(
     return loss, metrics
 
 
+def first_grad_per_param(
+    params: Iterable[torch.Tensor],
+    grads: Iterable[torch.Tensor | None],
+) -> tuple[list[torch.Tensor], list[torch.Tensor | None]]:
+    """Keep each parameter once, with the gradient listed under its first name.
+
+    Trainable parameters are listed with ``remove_duplicate=False``, so a tied
+    parameter (e.g. a shared embedding / output weight) appears once per name.
+    ``minimal_fx_tracer`` binds all of its names to one autograd leaf, so the
+    traced step returns its full gradient under every name; accumulating each
+    entry would add that gradient once per name.
+    """
+    seen: set[int] = set()
+    unique_params, unique_grads = [], []
+    for param, grad in zip(params, grads, strict=True):
+        if id(param) in seen:
+            continue
+        seen.add(id(param))
+        unique_params.append(param)
+        unique_grads.append(grad)
+    return unique_params, unique_grads
+
+
 def accumulate_param_grads_(
     params: Iterable[torch.Tensor],
     grads: Iterable[torch.Tensor | None],

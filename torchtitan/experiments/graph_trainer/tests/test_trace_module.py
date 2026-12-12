@@ -20,6 +20,7 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     _maybe_materialize_grad_for_param_layout,
     accumulate_param_grads_,
     compute_parameter_gradients,
+    first_grad_per_param,
     get_simple_fsdp_mesh,
     maybe_register_blockmask_pytree_node,
 )
@@ -1655,6 +1656,112 @@ class TestTraceDTensor(unittest.TestCase):
             if isinstance(actual, (list, tuple)):
                 actual = actual[0]
             torch.testing.assert_close(actual, expected)
+
+
+class TestTiedParameterGradients(unittest.TestCase):
+    """A parameter under two names gets its full gradient once, on CPU."""
+
+    def setUp(self):
+        import torch.distributed as dist
+
+        dist.init_process_group(
+            "gloo", store=dist.HashStore(), rank=0, world_size=1
+        )
+        self.addCleanup(dist.destroy_process_group)
+        from torch.distributed.device_mesh import init_device_mesh
+
+        self.mesh = init_device_mesh("cpu", (1,))
+        torch.manual_seed(0)
+
+    def _tied_model(self, use_dtensor: bool) -> nn.Module:
+        from torch.distributed.tensor import distribute_tensor, Replicate, Shard
+
+        mesh = self.mesh
+
+        class Tied(nn.Module):
+            def __init__(self):
+                super().__init__()
+                weight = torch.randn(64, 16) * 0.1
+                if use_dtensor:
+                    weight = distribute_tensor(weight, mesh, [Shard(0)])
+                weight = nn.Parameter(weight)
+                self.tok_embeddings = nn.Module()
+                self.tok_embeddings.weight = weight
+                self.output = nn.Module()
+                self.output.weight = weight
+
+            def forward(self, tokens):
+                embed, head = self.tok_embeddings.weight, self.output.weight
+                if use_dtensor:
+                    embed = embed.redistribute(placements=[Replicate()]).to_local()
+                    head = head.redistribute(placements=[Replicate()]).to_local()
+                return torch.nn.functional.embedding(tokens, embed) @ head.T
+
+        return Tied()
+
+    def _check_tied_grad(self, use_dtensor: bool) -> None:
+        from torchtitan.experiments.graph_trainer.trainer import make_fwd_bwd_step
+
+        def loss_fn(pred, labels, *, global_valid_tokens):
+            return (
+                nn.functional.cross_entropy(
+                    pred.flatten(0, 1), labels.flatten(), reduction="sum"
+                )
+                / global_valid_tokens
+            )
+
+        model = self._tied_model(use_dtensor)
+        ref = deepcopy(model)
+        tokens = torch.randint(0, 64, (2, 8))
+        labels = torch.randint(0, 64, (2, 8))
+        valid_tokens = torch.tensor(16.0)
+        loss_fn(ref(tokens), labels, global_valid_tokens=valid_tokens).backward()
+
+        traced = minimal_fx_tracer(make_fwd_bwd_step(model, loss_fn), module=model)(
+            tokens, labels, valid_tokens, {}
+        )
+        outputs = run_traced(traced, module=model)(tokens, labels, valid_tokens, {})
+        params = [p for _, p in model.named_parameters(remove_duplicate=False)]
+        self.assertEqual(len(params), 2)
+        accumulate_param_grads_(*first_grad_per_param(params, outputs.grads))
+
+        got, want = model.tok_embeddings.weight.grad, ref.tok_embeddings.weight.grad
+        if use_dtensor:
+            got, want = got.full_tensor(), want.full_tensor()
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-7)
+
+    def test_tied_plain_tensor_grad_matches_eager(self):
+        self._check_tied_grad(use_dtensor=False)
+
+    def test_tied_dtensor_grad_matches_eager(self):
+        """Each name of a tied DTensor binds one traced leaf, as a plain tensor
+        does; it used to be rewrapped per name, splitting the gradient."""
+        self._check_tied_grad(use_dtensor=True)
+
+    def test_distinct_dtensors_sharing_a_local_tensor_stay_distinct(self):
+        import copy
+
+        from torch.distributed.tensor import DTensor, Replicate
+
+        model = nn.Module()
+        model.a = nn.Parameter(
+            DTensor.from_local(torch.ones(4), self.mesh, [Replicate()])
+        )
+        # A shallow copy is a second parameter over the same local tensor.
+        model.b = copy.copy(model.a)
+        self.assertIsNot(model.a, model.b)
+        self.assertIs(model.a._local_tensor, model.b._local_tensor)
+
+        def step():
+            loss = (2 * model.a + 3 * model.b).sum().full_tensor()
+            return compute_parameter_gradients(
+                loss, list(model.named_parameters(remove_duplicate=False))
+            )
+
+        traced = minimal_fx_tracer(step, module=model)()
+        grad_a, grad_b = run_traced(traced, module=model)()
+        torch.testing.assert_close(grad_a.full_tensor(), torch.full((4,), 2.0))
+        torch.testing.assert_close(grad_b.full_tensor(), torch.full((4,), 3.0))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")

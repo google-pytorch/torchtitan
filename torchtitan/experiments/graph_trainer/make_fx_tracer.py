@@ -7,7 +7,7 @@
 import contextlib
 import contextlib
 import copy
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -142,14 +142,38 @@ def _unwrap_subclasses(
     return flat, layouts
 
 
+def _subclass_aliases(args: Sequence[Any]) -> dict[int, int]:
+    """Map each repeated tensor-subclass arg to the index of its first occurrence.
+
+    Module state is flattened once per name, so a tied parameter (e.g.
+    ``tok_embeddings.weight`` / ``lm_head.weight``) appears at two positions
+    as the same object. Identity of the outer object is what makes them one
+    parameter; two distinct subclass objects that happen to wrap the same
+    inner tensor are not aliases.
+    """
+    first: dict[int, int] = {}
+    aliases: dict[int, int] = {}
+    for i, arg in enumerate(args):
+        if isinstance(arg, torch.Tensor) and is_traceable_wrapper_subclass(arg):
+            j = first.setdefault(id(arg), i)
+            if j != i:
+                aliases[i] = j
+    return aliases
+
+
 def _wrap_subclasses(
     flat_tensors: tuple | list,
     num_args: int,
     layouts: dict[int, SubclassLayout],
+    aliases: dict[int, int] | None = None,
 ) -> list:
     """Rewrap plain tensors back into their original subclass types.
 
     Positions not in ``layouts`` are plain tensors (taken one-to-one).
+    A position in ``aliases`` reuses the object rewrapped at its first
+    occurrence (see ``_subclass_aliases``), so a tied subclass parameter is
+    one autograd leaf whose gradient covers every use, as it already is for a
+    tied plain tensor; its own flat tensors are skipped.
     """
     wrapped = []
     idx = 0
@@ -158,7 +182,10 @@ def _wrap_subclasses(
             layout = layouts[i]
             tensors = flat_tensors[idx : idx + layout.num_tensors]
             idx += layout.num_tensors
-            wrapped.append(_wrap_to_subclass(list(tensors), layout.meta))
+            if aliases and i in aliases:
+                wrapped.append(wrapped[aliases[i]])
+            else:
+                wrapped.append(_wrap_to_subclass(list(tensors), layout.meta))
         else:
             wrapped.append(flat_tensors[idx])
             idx += 1
@@ -521,6 +548,7 @@ def minimal_fx_tracer(
                     "supported"
                 )
         unwrapped_args, input_layouts = _unwrap_subclasses(full_args)
+        input_aliases = _subclass_aliases(full_args)
         fake_mode = FakeTensorMode(
             allow_non_fake_inputs=True,
             shape_env=ShapeEnv(),
@@ -560,7 +588,9 @@ def minimal_fx_tracer(
             nonlocal output_layouts, output_spec, num_flat_outputs
             output_layouts = {}
 
-            wrapped = _wrap_subclasses(plain_args, num_full_args, input_layouts)
+            wrapped = _wrap_subclasses(
+                plain_args, num_full_args, input_layouts, input_aliases
+            )
             state_wrapped = wrapped[:num_state_inputs]
             user_flat = wrapped[num_state_inputs + num_mesh_inputs :]
 

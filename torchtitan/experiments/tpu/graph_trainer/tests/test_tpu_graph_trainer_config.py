@@ -121,6 +121,7 @@ from torchtitan.experiments.tpu.deepseek_v3.mla_attention import TpuMLAAttention
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     validate_tpu_context_parallel,
 )
+from torchtitan.experiments.tpu.kernels.fp8_linear import TpuFp8Linear
 from torchtitan.experiments.tpu.qwen3 import config_registry as qwen3_config_registry
 from torchtitan.experiments.tpu.qwen3.config_registry import (
     graph_trainer_qwen3_debugmodel,
@@ -1495,6 +1496,46 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertLen(moes, len(model_config.layers) - num_dense_layers)
     for moe in moes:
       self.assertIsInstance(moe, TpuDiscardedTokenCounterMoE.Config)
+
+  @parameterized.named_parameters(
+      ("proxy_v6e8", "deepseek_v3_671b_proxy_scan"),
+      ("full_4x4x8", "deepseek_v3_671b_fsdp_scan_4x4x8"),
+      ("full_4x8x8", "deepseek_v3_671b_fsdp_scan_4x8x8"),
+  )
+  def test_deepseek_v3_671b_scan_fp8_recipes_swap_only_the_linears(
+      self, bf16_recipe: str
+  ) -> None:
+    # MLA projections, dense FFNs and shared experts become FP8 with a BF16
+    # backward; the router gate and lm_head keep their BF16 config types.
+    def linears(recipe: str) -> dict[str, Linear.Config]:
+      config = getattr(deepseek_v3_config_registry, recipe)()
+      assert config.model_spec is not None
+      return {
+          fqn: linear
+          for fqn, linear, _, _ in config.model_spec.model.traverse(
+              Linear.Config
+          )
+      }
+
+    bf16 = linears(bf16_recipe)
+    fp8 = linears(f"{bf16_recipe}_fp8")
+
+    self.assertFalse(
+        any(isinstance(linear, TpuFp8Linear.Config) for linear in bf16.values())
+    )
+    self.assertEqual(fp8.keys(), bf16.keys())
+    for fqn, linear in fp8.items():
+      if fqn == "lm_head" or fqn.endswith(".router.gate"):
+        self.assertIs(type(linear), type(bf16[fqn]), fqn)
+        continue
+      self.assertIsInstance(linear, TpuFp8Linear.Config, fqn)
+      self.assertFalse(linear.fp8_grad_input, fqn)
+      self.assertFalse(linear.fp8_grad_weight, fqn)
+      self.assertEqual(
+          (linear.in_features, linear.out_features),
+          (bf16[fqn].in_features, bf16[fqn].out_features),
+          fqn,
+      )
 
   def test_fsdp_only_recipe_uses_fused_adamw_and_attention_tuning(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()

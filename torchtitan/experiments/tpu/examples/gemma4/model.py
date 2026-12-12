@@ -374,10 +374,10 @@ class Gemma4Attention(GQAttention):
         sliding_window_size: int | None = None
 
     def __init__(self, config: Config) -> None:
-        if (
-            type(config.inner_attention)
-            is ScaledDotProductInnerAttention.Config
-        ):
+        # Match by `_owner` rather than exact `type(...)` so LoRAConverter's
+        # `FrozenConfig` subclass of `ScaledDotProductInnerAttention.Config`
+        # still gets upgraded to `SlidingWindowScaledDotProductAttention`.
+        if config.inner_attention._owner is ScaledDotProductInnerAttention:
             # Plain ScaledDotProductInnerAttention is causal-only and ignores
             # positions / segment_ids, silently attending across packed-document
             # boundaries on global layers (and only applying the sliding-window

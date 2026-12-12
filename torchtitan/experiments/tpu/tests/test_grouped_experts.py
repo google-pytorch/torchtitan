@@ -623,13 +623,21 @@ def test_sharded_trunc_normal_init_matches_trunc_normal_without_collectives(
         )
 
 
-def test_sharded_trunc_normal_init_with_reachable_bounds_keeps_trunc_normal(
-    fake_ep_mesh,
+@pytest.mark.parametrize(
+    "w2_kwargs",
+    [
+        # Reachable bounds: 3 std out.
+        dict(std=0.02, a=-0.06, b=0.06),
+        # std == 0: stock trunc_normal_ raises, so the shortcut must not hide it.
+        dict(std=0.0),
+    ],
+)
+def test_sharded_trunc_normal_init_keeps_trunc_normal_when_shortcut_unsafe(
+    fake_ep_mesh, w2_kwargs
 ):
-    s = 0.02
     param_init = {
         **_TRUNC_NORMAL_EXPERTS_INIT,
-        "w2_EDF": partial(torch.nn.init.trunc_normal_, std=s, a=-3 * s, b=3 * s),
+        "w2_EDF": partial(torch.nn.init.trunc_normal_, **w2_kwargs),
     }
     experts = _build_experts(num_experts=4, param_init=param_init)
     _shard_experts(experts, fake_ep_mesh)
@@ -638,7 +646,26 @@ def test_sharded_trunc_normal_init_with_reachable_bounds_keeps_trunc_normal(
     ) as trunc_normal:
         experts.init_states()
     trunc_normal.assert_called_once()
-    assert trunc_normal.call_args.args[1:] == (0.0, s, -3 * s, 3 * s)
+    expected = {"mean": 0.0, "a": -2.0, "b": 2.0, **w2_kwargs}
+    assert trunc_normal.call_args.args[1:] == tuple(
+        expected[key] for key in ("mean", "std", "a", "b")
+    )
+
+
+def test_sharded_trunc_normal_init_keeps_trunc_normal_without_rejection_sampler(
+    fake_ep_mesh,
+):
+    experts = _build_experts(num_experts=4, param_init=_TRUNC_NORMAL_EXPERTS_INIT)
+    _shard_experts(experts, fake_ep_mesh)
+    with patch(
+        "torchtitan.experiments.tpu.components.grouped_experts."
+        "_TRUNC_NORMAL_KEEPS_FIRST_NORMAL_DRAW",
+        False,
+    ), patch.object(
+        torch.nn.init, "_no_grad_trunc_normal_", side_effect=lambda t, *a, **k: t
+    ) as trunc_normal:
+        experts.init_states()
+    assert trunc_normal.call_count == len(_TRUNC_NORMAL_EXPERTS_INIT)
 
 
 def test_kernel_native_layout_checkpoint_hook_order():

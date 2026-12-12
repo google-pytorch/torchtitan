@@ -37,6 +37,21 @@ _CANONICAL_TO_NATIVE_WEIGHT = {
 _TRUNC_NORMAL_UNREACHABLE_STDS = 10.0
 
 
+def _trunc_normal_keeps_first_normal_draw() -> bool:
+    """Whether ``trunc_normal_`` with far bounds returns its first ``normal_`` draw."""
+    # torch/nn/init.py _no_grad_trunc_normal_: redraws normal_ (new) or erfinv_ (old).
+    sample = torch.nn.init.trunc_normal_(
+        torch.empty(8), std=0.01, generator=torch.Generator().manual_seed(0)
+    )
+    reference = torch.empty(8).normal_(
+        0.0, 0.01, generator=torch.Generator().manual_seed(0)
+    )
+    return torch.equal(sample, reference)
+
+
+_TRUNC_NORMAL_KEEPS_FIRST_NORMAL_DRAW = _trunc_normal_keeps_first_normal_draw()
+
+
 def _transpose_last_two_dims(
     layout: spmd.SpmdType, *, ndim: int = 3
 ) -> spmd.SpmdType:
@@ -114,14 +129,16 @@ def _init_expert_param(module: Module, name: str, param: torch.Tensor) -> None:
     ``any`` over a sharded dim (torch/distributed/tensor/_ops/_math_ops.py), so
     on a sharded expert weight each check all-gathers the whole bool mask to
     every rank; at 4x8x8 with EP 16 that halted weight init. When
-    ``[a, b]`` is out of reach, the first ``normal_`` draw is always kept, so
-    ``normal_`` then ``clamp_`` gives the same values with no collective.
-    Every other initializer runs unchanged.
+    ``[a, b]`` is out of reach, the first ``normal_`` draw is kept almost
+    surely (out-of-range chance ~1e-23 per element), so ``normal_`` then
+    ``clamp_`` gives the same values with no collective. Every other
+    initializer, and torch versions that do not rejection-sample, run unchanged.
     """
 
     init_fn = (module._param_init or {}).get(name)
     if (
-        isinstance(param, DTensor)
+        _TRUNC_NORMAL_KEEPS_FIRST_NORMAL_DRAW
+        and isinstance(param, DTensor)
         and isinstance(init_fn, functools.partial)
         and init_fn.func is torch.nn.init.trunc_normal_
     ):
@@ -132,7 +149,7 @@ def _init_expert_param(module: Module, name: str, param: torch.Tensor) -> None:
         mean, std, a, b, generator = (
             bound.arguments[key] for key in ("mean", "std", "a", "b", "generator")
         )
-        if min(mean - a, b - mean) >= _TRUNC_NORMAL_UNREACHABLE_STDS * std:
+        if std > 0 and min(mean - a, b - mean) >= _TRUNC_NORMAL_UNREACHABLE_STDS * std:
             with torch.no_grad():
                 param.normal_(mean, std, generator=generator).clamp_(a, b)
             return

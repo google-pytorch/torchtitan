@@ -633,6 +633,66 @@ class OverflowTailTest(_HighestJaxMatmulPrecision):
     for got in tc.overflow_bwd_impl(j(grad_out), *args0, **kw):
       assert not np.asarray(got).any()
 
+  @parameterized.parameters(False, True)
+  def test_jax_bwd_no_tail_zero_grads_keep_output_dtypes(
+      self, fp32_weight_grads
+  ):
+    """``count <= cap`` takes the zero-gradient branch with the tail's dtypes.
+
+    BF16 tokens and weights, FP32 scores (production dtypes). Both
+    ``lax.cond`` branches must return the same dtypes: BF16 weight gradients,
+    or FP32 ones with ``fp32_weight_grads`` (the FP32 weight-gradient sinks
+    path). At ``count == cap`` (no tail window) all gradients are zero; at
+    ``count > cap`` the tail branch runs and the dtypes are unchanged.
+    """
+    try:
+      import jax
+      import numpy as np
+
+      from torchtitan.experiments.tpu.kernels import roe_overflow_tc as tc
+    except ImportError as exc:  # pragma: no cover - env without JAX/torch_tpu
+      self.skipTest(f"needs JAX and torch_tpu: {exc}")
+    jnp = jax.numpy
+    _, x_all, scores, w, slot_order, gs, count, cap, top_k = (
+        _random_overflow_case(0)
+    )
+    self.assertGreater(int(count), cap)
+    bf16 = lambda t: jnp.asarray(t.numpy()).astype(jnp.bfloat16)
+    x_bf16 = bf16(x_all)
+    w_bf16 = [bf16(t) for t in w]
+    grad_out = bf16(
+        torch.randn(x_all.shape, generator=torch.Generator().manual_seed(1))
+    )
+    kw = dict(
+        cap=cap,
+        top_k=top_k,
+        activation="silu",
+        fp32_weight_grads=fp32_weight_grads,
+    )
+    w_dtype = jnp.float32 if fp32_weight_grads else jnp.bfloat16
+    want_dtypes = [jnp.bfloat16, jnp.float32, w_dtype, w_dtype, w_dtype]
+
+    def bwd(c):
+      return jax.jit(lambda *a: tc.overflow_bwd_impl(*a, **kw))(
+          grad_out,
+          x_bf16,
+          jnp.asarray(scores.numpy()),
+          *w_bf16,
+          jnp.asarray(slot_order.numpy()),
+          jnp.asarray(gs.to(torch.int32).numpy()),
+          jnp.asarray([c], dtype=jnp.int32),
+      )
+
+    for got, leaf, dtype in zip(
+        bwd(cap), (x_bf16, scores, *w_bf16), want_dtypes
+    ):
+      self.assertEqual(got.dtype, dtype)
+      self.assertEqual(tuple(got.shape), tuple(leaf.shape))
+      self.assertFalse(np.asarray(got, np.float32).any())
+    tail = bwd(int(count))
+    self.assertEqual([g.dtype for g in tail], want_dtypes)
+    self.assertTrue(np.asarray(tail[2], np.float32).any())
+
   @parameterized.parameters(("silu", 0), ("gelu_tanh", 5))
   def test_tpu_autograd_tail_through_schema_checked_ops(
       self, activation, start_offset

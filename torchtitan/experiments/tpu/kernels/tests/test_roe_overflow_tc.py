@@ -188,15 +188,17 @@ class RoEOverflowTailTpuTest(base_device_test.BaseAcceleratorDeviceTest):
       self.assertLess(_relative_l2_error(got_cpu, want), 2e-2, name)
 
   @parameterized.named_parameters(
-      ("several_windows", 0),
-      ("several_windows_start_offset", 384),
+      ("several_windows", "several", 0),
+      ("several_windows_start_offset", "several", 384),
+      ("no_windows", "none", 0),
   )
-  def test_weight_grad_sinks_get_fp32_grads(self, start_offset):
+  def test_weight_grad_sinks_get_fp32_grads(self, windows, start_offset):
     """With ``weight_grad_sinks`` the FP32 sinks get the weight gradients.
 
     BF16 weights (as with the EP chunk loop's FP32 accumulators): the sinks
     get FP32 gradients matching the FP32 reference, the weights get none, and
-    the token / score gradients match the run without sinks.
+    the token / score gradients match the run without sinks. With no tail
+    window (``count <= cap``) the sinks get FP32 zeros.
     """
     # pylint: disable=g-import-not-at-top
     from torchtitan.experiments.tpu.kernels.roe_overflow_tc import (
@@ -204,8 +206,11 @@ class RoEOverflowTailTpuTest(base_device_test.BaseAcceleratorDeviceTest):
     )
 
     dev = self.accelerator_device
-    c = _case(0, windows="several", start_offset=start_offset)
-    self.assertGreater(int(c["count"]), 2 * c["cap"])
+    c = _case(0, windows=windows, start_offset=start_offset)
+    if windows == "several":
+      self.assertGreater(int(c["count"]), 2 * c["cap"])
+    else:
+      self.assertLessEqual(int(c["count"]), c["cap"])
     x_bf16 = c["x_all"].bfloat16()
     partial_bf16 = c["partial"].bfloat16()
     weights = [c[k].bfloat16() for k in ("w1", "w3", "w2")]
@@ -253,6 +258,13 @@ class RoEOverflowTailTpuTest(base_device_test.BaseAcceleratorDeviceTest):
       )
     for i in range(3, 6):
       self.assertIsNone(grads_sinks[i])
+
+    if windows == "none":
+      for name, got in zip(("dw1", "dw3", "dw2"), grads_sinks[6:]):
+        got_cpu = got.detach().cpu()
+        self.assertEqual(got_cpu.dtype, torch.float32, name)
+        self.assertFalse(got_cpu.any(), name)
+      return
 
     ref_leaves = [
         t.float().requires_grad_()

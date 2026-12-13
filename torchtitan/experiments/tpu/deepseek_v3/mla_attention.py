@@ -43,10 +43,16 @@ class TpuMLAAttention(Attention):
     """Keep o for backward in e4m3 (``kernels.mla_attention``); pair with the
     ``attention.inner_attention`` save region to skip the Splash forward replay
     at half the saved bytes. Rounds ``wo``'s input to e4m3."""
+    fused_output_quant: bool = False
+    """With ``save_output_fp8``: the kernel epilogue writes the e4m3 o and its
+    scales, so the BF16 o is never written and XLA runs no quantize pass."""
 
   def __init__(self, config: Config):
     super().__init__(config)
     self.save_output_fp8 = config.save_output_fp8
+    self.fused_output_quant = config.fused_output_quant
+    if self.fused_output_quant and not self.save_output_fp8:
+      raise ValueError("fused_output_quant needs save_output_fp8=True")
     if self.q_lora_rank == 0:
       raise ValueError("TpuMLAAttention needs q_lora_rank > 0 (wq_a / wq_b)")
     if self.qk_nope_head_dim != 128 or self.v_head_dim != 128:
@@ -105,6 +111,7 @@ class TpuMLAAttention(Attention):
           segment_ids.reshape(batch, seq).to(torch.int32),
           scale=self.softmax_scale,
           save_output_fp8=self.save_output_fp8,
+          fused_output_quant=self.fused_output_quant,
       )
       o_TV = o_BSV.view(num_tokens, -1)
     if spmd.is_type_checking():

@@ -956,7 +956,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # Same values and gradients. `ep_overflow_mode="chunked"` keeps the
     # gather.
     # - None (the default): off for now (the gather).
-    # - True / False: always carry the scores / always gather.
+    # - True / False: carry the scores (within the limits above) / gather.
     roe_sorted_row_scales: bool | None = None
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same

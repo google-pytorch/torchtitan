@@ -20,6 +20,8 @@ half the bytes. ``wo`` and the Splash backward both read the dequantized o, so
 backward needs neither the BF16 o nor a Splash forward replay.
 """
 
+import os
+
 import jax
 from jax import lax
 import jax.numpy as jnp
@@ -119,6 +121,15 @@ def _jax_mla_fwd_fp8_output(
     sin: jax.Array, segment_ids: jax.Array, scale: float, block_q: int,
     block_kv: int, heads_per_step: int
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
+  if os.environ.get("TT_MLA_FUSED_OQ") == "1":
+    # The kernel epilogue quantizes o: no BF16 o in HBM, no XLA quantize pass.
+    o_q, o_scale, lse = mla_splash.mla_splash_fwd(
+        q, kv, k_pe, cos, sin, segment_ids, scale=scale, block_q=block_q,
+        block_kv=block_kv, heads_per_step=heads_per_step,
+        quantize_output=True)
+    o_q = lax.bitcast_convert_type(o_q, jnp.int8)
+    # [B, H, 1, S] -> [B, S, H, 1], quantize_output's scale layout.
+    return o_q, jnp.transpose(o_scale, (0, 3, 1, 2)), lse
   o, lse = _jax_mla_fwd(q, kv, k_pe, cos, sin, segment_ids, scale, block_q,
                         block_kv, heads_per_step)
   o_q, o_scale = quantize_output(o)

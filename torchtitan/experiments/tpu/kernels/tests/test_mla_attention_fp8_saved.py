@@ -3,6 +3,7 @@
 import math
 
 from absl.testing import absltest
+import jax
 import jax.numpy as jnp
 
 from torchtitan.experiments.tpu.kernels import mla_attention
@@ -71,6 +72,39 @@ class MlaAttentionFp8SavedTest(absltest.TestCase):
     # gradient error is bounded by o's e4m3 error.
     for name, g, g_ref in zip(("dq", "dkv", "dk_pe"), grads, grads_ref):
       self.assertLess(_rel_err(g, g_ref), _E4M3_REL_RMS, msg=name)
+
+  def test_fused_epilogue_quantize_matches_unfused(self):
+    # TT_MLA_FUSED_OQ=1: the kernel epilogue writes the same e4m3 o and scales
+    # as quantize_output on the BF16 o.
+    docs, heads, dr = ((100, 300, 112), (512,)), 4, 64
+    q, kv, k_pe, cos, sin, seg, _ = test_mla_splash._inputs(
+        docs, jnp.bfloat16, heads, dr)
+    scale = 1.0 / math.sqrt(128 + dr)
+    tiles = dict(block_q=128, block_kv=128, heads_per_step=2, interpret=True)
+    o, lse = mla_splash.mla_splash_fwd(
+        q, kv, k_pe, cos, sin, seg, scale=scale, **tiles)
+    o_q_ref, scale_ref = mla_attention.quantize_output(o)
+    o_q, o_scale, lse_f = mla_splash.mla_splash_fwd(
+        q, kv, k_pe, cos, sin, seg, scale=scale, quantize_output=True, **tiles)
+    o_q = jax.lax.bitcast_convert_type(o_q, jnp.int8)
+    o_scale = jnp.transpose(o_scale, (0, 3, 1, 2))
+    self.assertEqual(o_q.shape, o_q_ref.shape)
+    self.assertEqual(o_scale.shape, scale_ref.shape)
+    self.assertTrue(bool(jnp.array_equal(lse_f, lse)))
+    if jax.default_backend() == "cpu":
+      self.assertTrue(bool(jnp.array_equal(o_scale, scale_ref)))
+      self.assertTrue(bool(jnp.array_equal(o_q, o_q_ref)))
+      return
+    # On TPU the two kernels can round the BF16 o one ulp apart (seen: 4079 of
+    # 4096 scales differ, max 0.38%), so each scale = amax(o) / 448 may differ by
+    # one BF16 ulp, at most 2**-7 relative; an e4m3 value next to a rounding
+    # boundary then moves by one e4m3 step (seen: 8737 of 524288, max 1).
+    self.assertLessEqual(
+        float(jnp.max(jnp.abs(o_scale - scale_ref) / scale_ref)), 2.0**-7)
+    to_bits = lambda x: jax.lax.bitcast_convert_type(x, jnp.uint8).astype(
+        jnp.int32)
+    steps = jnp.abs(to_bits(o_q) - to_bits(o_q_ref))
+    self.assertLessEqual(int(jnp.max(steps)), 1)
 
 
 if __name__ == "__main__":

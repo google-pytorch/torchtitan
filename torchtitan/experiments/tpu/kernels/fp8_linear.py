@@ -38,6 +38,17 @@ from torchtitan.models.common.linear import Linear
 FWD_DTYPE = jnp.float8_e4m3fn
 BWD_DTYPE = jnp.float8_e5m2
 _ROW_TILE = 256
+# Cap per-tile elements so double-buffered BF16 in + FP8 out + FP32 compute
+# stays ~20 MiB in scoped VMEM (e.g. cols=8192 -> tile_m=256, cols=32768 ->
+# tile_m=64 instead of 80 MiB VMEM OOM on Qwen3.8 attention.wq backward).
+_MAX_TILE_ELEMS = 256 * 8192
+
+
+def _row_tile_m(rows: int, cols: int) -> int:
+    tile_m = min(_ROW_TILE, rows)
+    while tile_m > 8 and tile_m * cols > _MAX_TILE_ELEMS:
+        tile_m //= 2
+    return tile_m
 
 
 def _quantize(
@@ -67,7 +78,7 @@ def row_quantize(
     rows, cols = x.shape
     if col_mult is None:
         col_mult = jnp.ones((1, cols), jnp.float32)
-    tile_m = min(_ROW_TILE, rows)
+    tile_m = _row_tile_m(rows, cols)
     return pl.pallas_call(
         _row_quant_kernel,
         grid=(pl.cdiv(rows, tile_m),),

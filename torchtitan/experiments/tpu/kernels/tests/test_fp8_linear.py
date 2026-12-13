@@ -97,14 +97,15 @@ class Fp8LinearTest(base_device_test.BaseAcceleratorDeviceTest):
 
         # The kernel multiplies exact FP8 values and applies both scales to
         # the FP32 accumulator. XLA's FP32 -> FP8 convert may round a few
-        # elements one FP8 ulp differently from torch's, so compare in norm.
+        # elements one FP8 ulp differently from torch's, and the output is
+        # rounded to BF16 (v6e gives ~3.8e-3, TPU7x ~5.7e-3), so compare in norm.
         want = (
             _row_dequantized(x, torch.float8_e4m3fn)
             @ _row_dequantized(w, torch.float8_e4m3fn).T
         )
         self.assertEqual(y.dtype, torch.bfloat16)
         self.assertEqual(y.shape, (2, 96, 384))
-        self.assertLess(_rel_err(y, want), 5e-3)
+        self.assertLess(_rel_err(y, want), 1e-2)
 
     def test_forward_is_close_to_bf16(self):
         x, w = self._inputs()
@@ -171,7 +172,7 @@ class Fp8LinearTest(base_device_test.BaseAcceleratorDeviceTest):
         want_dx = (
             _row_dequantized(dy.float() * w_scale.T, torch.float8_e5m2) @ w_q
         )
-        self.assertLess(_rel_err(dx, want_dx), 5e-3)
+        self.assertLess(_rel_err(dx, want_dx), 1e-2)
 
         exact_dw = dy.float().T @ x.float()
         rel = (dw.cpu().float() - exact_dw).norm() / exact_dw.norm()

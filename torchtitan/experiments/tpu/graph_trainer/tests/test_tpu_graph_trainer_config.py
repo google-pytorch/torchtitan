@@ -911,7 +911,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       (
           "scan",
           "tpu_selective",
-          ("moe.routing",),
+          ("feed_forward.w2",),
           {},
           True,
           "use-scan-layers",

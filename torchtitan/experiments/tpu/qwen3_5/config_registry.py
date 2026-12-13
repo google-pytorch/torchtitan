@@ -941,7 +941,17 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
       mode="aot_fx_trace",
       use_scan_layers=True,
       memory_policy="tpu_selective",
-      save_regions=("layer_output", "attention.inner_attention"),
+      # Also keep the Ring-of-Experts routing tables (backward skips two
+      # sorts per MoE layer) and the GatedDeltaNet input projections.
+      # TPU7x-4x4x8, FP8 F1+F2+F4a real router: 3.022 -> 2.933 s/step
+      # (-2.9%) for +14 GiB HBM. Adding gated_delta.core instead of
+      # gated_delta.in_proj reaches 2.906 s but at 95% HBM.
+      save_regions=(
+          "layer_output",
+          "attention.inner_attention",
+          "moe.roe_routing",
+          "gated_delta.in_proj",
+      ),
       enable_passes=True,
       scan_bucket_reduce_scatter_max_input_bytes=16 * 1024**2,
       scan_bucket_all_gather_max_output_bytes=16 * 1024**2,

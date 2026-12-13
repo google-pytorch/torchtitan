@@ -229,6 +229,41 @@ class ConvertLinearsTest(absltest.TestCase):
         self.assertIs(type(cfg.wo), Linear.Config)
         self.assertIs(type(cfg.lm_head), Linear.Config)
 
+    def test_row_tile_m_caps_wide_projections_for_vmem(self):
+        self.assertEqual(fp8_linear._row_tile_m(16384, 8192), 256)
+        self.assertEqual(fp8_linear._row_tile_m(16384, 16384), 128)
+        self.assertEqual(fp8_linear._row_tile_m(16384, 32768), 64)
+        self.assertEqual(fp8_linear._row_tile_m(32, 32768), 32)
+
+    def test_scan_prequantize_opt_in_and_convert_flag(self):
+        cfg = _TinyModel.Config(
+            wq=Linear.Config(in_features=8, out_features=16),
+            wo=Linear.Config(in_features=16, out_features=8, bias=True),
+            layers=[Linear.Config(in_features=8, out_features=8)],
+            lm_head=Linear.Config(in_features=8, out_features=32),
+        )
+        cfg = fp8_linear.convert_linears(
+            cfg,
+            filter_fqns=("lm_head",),
+            fp8_grad_weight=True,
+            fp8_gather_quantized_weights=True,
+        )
+        self.assertTrue(cfg.wq.fp8_gather_quantized_weights)
+        mod = fp8_linear.TpuFp8Linear(cfg.wq)
+        self.assertEqual(mod.scan_prequantize_groups(), {"fp8_w": ("weight",)})
+        self.assertEqual(mod._prequantized(), (None, None))
+
+        # Forward-only backward needs BF16 weight, so scan pre-quant stays off.
+        mod_fwd_only = fp8_linear.TpuFp8Linear(
+            fp8_linear.TpuFp8Linear.Config(
+                in_features=8,
+                out_features=16,
+                fp8_grad_input=False,
+                fp8_gather_quantized_weights=True,
+            )
+        )
+        self.assertEqual(mod_fwd_only.scan_prequantize_groups(), {})
+
 
 class _TinyModel(Module):
 

@@ -303,7 +303,8 @@ def _is_ignored_prequant_weight(node: torch.fx.Node) -> bool:
             return False
         op_name = u.target.name().split(".")[0]
         if not (
-            op_name.startswith("tt_experts::fp8_") and op_name.endswith("_pre")
+            op_name.startswith(("tt_experts::fp8_", "tt_fp8::"))
+            and op_name.endswith("_pre")
         ):
             return False
     return True

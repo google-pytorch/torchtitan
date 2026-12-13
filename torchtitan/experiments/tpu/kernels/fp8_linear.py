@@ -64,7 +64,7 @@ def _row_quant_kernel(x_ref, mult_ref, q_ref, scale_ref):
     v = x_ref[...].astype(jnp.float32) * mult_ref[...]
     amax = jnp.max(jnp.abs(v), axis=1, keepdims=True)
     scale = fp8_scale.scale_from_amax(amax, q_ref.dtype)
-    q_ref[...] = (v / scale).astype(q_ref.dtype)
+    q_ref[...] = (v * (1.0 / scale)).astype(q_ref.dtype)
     scale_ref[...] = scale
 
 
@@ -100,6 +100,107 @@ def row_quantize(
     )(x, col_mult.astype(jnp.float32).reshape(1, cols))
 
 
+def _bwd_dy_pass1_kernel(
+    dy_ref, x_scale_ref, w_scale_ref, dx_q_ref, dx_scale_ref, col_amax_ref
+):
+    """One-pass VMEM read of ``dy`` -> row-quant ``dy * w_scale`` + VMEM col_amax of ``dy * x_scale``."""
+    dy_f32 = dy_ref[...].astype(jnp.float32)
+    # 1. Row-wise e5m2 quantization of dy * w_scale for dx = dy @ w.
+    v_dx = dy_f32 * w_scale_ref[...]
+    row_amax = jnp.max(jnp.abs(v_dx), axis=1, keepdims=True)
+    row_scale = fp8_scale.scale_from_amax(row_amax, dx_q_ref.dtype)
+    dx_q_ref[...] = (v_dx * (1.0 / row_scale)).astype(dx_q_ref.dtype)
+    dx_scale_ref[...] = row_scale
+    # 2. Accumulate column absmax of dy * x_scale across tiles in pinned VMEM.
+    v_dw = dy_f32 * x_scale_ref[...]
+    tile_amax = jnp.max(jnp.abs(v_dw), axis=0, keepdims=True)
+    col_amax_ref[...] = jnp.where(
+        pl.program_id(0) == 0,
+        tile_amax,
+        jnp.maximum(col_amax_ref[...], tile_amax),
+    )
+
+
+def _bwd_dy_col_quant_kernel(dy_ref, x_scale_ref, inv_col_scale_ref, dw_q_ref):
+    """Streaming VMEM col-quant of ``dy * x_scale`` using precomputed ``1 / col_scale``."""
+    v_dw = dy_ref[...].astype(jnp.float32) * x_scale_ref[...]
+    dw_q_ref[...] = (v_dw * inv_col_scale_ref[...]).astype(dw_q_ref.dtype)
+
+
+def bwd_dy_quantize(
+    dy: jax.Array,
+    x_scale: jax.Array,
+    w_scale: jax.Array,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Fused 2-pass Pallas quantization of ``dy`` for both ``dx`` and ``dw``.
+
+    Reads ``dy [M, N]`` twice instead of three times and keeps all scale math
+    in VMEM (reciprocal multiply instead of XLA elementwise division):
+      - Pass 1: row-quantizes ``dy * w_scale`` to ``(dx_dy_q, dx_dy_scale)``
+        and accumulates ``col_amax [1, N]`` of ``dy * x_scale`` in pinned VMEM.
+      - Pass 2: col-quantizes ``dy * x_scale`` to ``dw_dy_q`` using ``1 / col_scale``.
+    """
+    dy_2d = _flat(dy)
+    rows, cols = dy_2d.shape
+    x_s_2d = _flat(x_scale).astype(jnp.float32)
+    w_s_2d = w_scale.astype(jnp.float32).reshape(1, cols)
+    # Fall back to exact row_quantize + XLA col_quant when rows isn't a multiple
+    # of tile_m (so partial boundary tiles never pollute col_amax).
+    tile_m = _row_tile_m(rows, cols)
+    if rows % tile_m != 0:
+        dx_dy_q, dx_dy_scale = row_quantize(
+            dy_2d, BWD_DTYPE, col_mult=w_s_2d, interpret=interpret
+        )
+        dw_dy_q, dw_dy_scale = _quantize(
+            dy_2d.astype(jnp.float32) * x_s_2d, BWD_DTYPE, 0
+        )
+        return dx_dy_q, dx_dy_scale, dw_dy_q, dw_dy_scale
+
+    num_tiles = rows // tile_m
+    dx_dy_q, dx_dy_scale, col_amax = pl.pallas_call(
+        _bwd_dy_pass1_kernel,
+        grid=(num_tiles,),
+        in_specs=[
+            pl.BlockSpec((tile_m, cols), lambda i: (i, 0)),
+            pl.BlockSpec((tile_m, 1), lambda i: (i, 0)),
+            pl.BlockSpec((1, cols), lambda i: (0, 0)),
+        ],
+        out_specs=[
+            pl.BlockSpec((tile_m, cols), lambda i: (i, 0)),
+            pl.BlockSpec((tile_m, 1), lambda i: (i, 0)),
+            pl.BlockSpec((1, cols), lambda i: (0, 0)),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((rows, cols), BWD_DTYPE),
+            jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+            jax.ShapeDtypeStruct((1, cols), jnp.float32),
+        ],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
+        interpret=interpret,
+        name="fp8_bwd_dy_row_quant_col_amax",
+    )(dy_2d, x_s_2d, w_s_2d)
+
+    dw_dy_scale = fp8_scale.scale_from_amax(col_amax, BWD_DTYPE)
+    inv_col_scale = (1.0 / dw_dy_scale).astype(jnp.float32)
+
+    dw_dy_q = pl.pallas_call(
+        _bwd_dy_col_quant_kernel,
+        grid=(num_tiles,),
+        in_specs=[
+            pl.BlockSpec((tile_m, cols), lambda i: (i, 0)),
+            pl.BlockSpec((tile_m, 1), lambda i: (i, 0)),
+            pl.BlockSpec((1, cols), lambda i: (0, 0)),
+        ],
+        out_specs=pl.BlockSpec((tile_m, cols), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((rows, cols), BWD_DTYPE),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="fp8_bwd_dy_col_quant",
+    )(dy_2d, x_s_2d, inv_col_scale)
+    return dx_dy_q, dx_dy_scale, dw_dy_q, dw_dy_scale
+
+
 def _dot(lhs, rhs, contract_lhs: int, contract_rhs: int) -> jax.Array:
     return jax.lax.dot_general(
         lhs,
@@ -107,6 +208,19 @@ def _dot(lhs, rhs, contract_lhs: int, contract_rhs: int) -> jax.Array:
         (((contract_lhs,), (contract_rhs,)), ((), ())),
         preferred_element_type=jnp.float32,
     )
+
+
+def fp8_linear_fwd_pre(
+    x: jax.Array, w_q: jax.Array, w_scale: jax.Array, interpret: bool = False
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Forward on pre-quantized ``(w_q: e4m3 [N, K], w_scale: fp32 [N, 1])``."""
+    lead, k = x.shape[:-1], x.shape[-1]
+    x_q, x_scale = row_quantize(
+        x.reshape(-1, k), FWD_DTYPE, interpret=interpret
+    )
+    x_q, x_scale = x_q.reshape(*lead, k), x_scale.reshape(*lead, 1)
+    y = _dot(x_q, w_q, x.ndim - 1, 1) * x_scale * w_scale.reshape(-1)
+    return y.astype(x.dtype), x_q, x_scale
 
 
 def fp8_linear_fwd(
@@ -117,14 +231,9 @@ def fp8_linear_fwd(
     The GEMM keeps x's leading dims so XLA can lay y out for its consumer (a
     flat [M, N] result forced a relayout before the attention head reshape).
     """
-    lead, k = x.shape[:-1], x.shape[-1]
-    x_q, x_scale = row_quantize(
-        x.reshape(-1, k), FWD_DTYPE, interpret=interpret
-    )
-    x_q, x_scale = x_q.reshape(*lead, k), x_scale.reshape(*lead, 1)
     w_q, w_scale = _quantize(w, FWD_DTYPE, axis=1)  # small; XLA is fine
-    y = _dot(x_q, w_q, x.ndim - 1, 1) * x_scale * w_scale.reshape(-1)
-    return y.astype(x.dtype), x_q, x_scale, w_q, w_scale
+    y, x_q, x_scale = fp8_linear_fwd_pre(x, w_q, w_scale, interpret=interpret)
+    return y, x_q, x_scale, w_q, w_scale
 
 
 def _flat(a: jax.Array) -> jax.Array:
@@ -153,13 +262,13 @@ def fp8_linear_bwd(
     w_scale: jax.Array,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    """``(dx, dw)``, both FP8 (MaxText `fp8_full`)."""
-    dx = fp8_linear_dx(dy, w_q, w_scale, interpret=interpret)
-    # dw contracts over tokens, along which x is scaled.
-    dw_q, dw_scale = _quantize(
-        _flat(dy).astype(jnp.float32) * _flat(x_scale), BWD_DTYPE, 0
+    """``(dx, dw)``, both FP8 (MaxText `fp8_full`), using 2-pass Pallas `dy` quant."""
+    dx_dy_q, dx_dy_scale, dw_dy_q, dw_dy_scale = bwd_dy_quantize(
+        dy, x_scale, w_scale, interpret=interpret
     )
-    dw = _dot(dw_q, _flat(x_q), 0, 0) * dw_scale.reshape(-1, 1)
+    dx = (_dot(dx_dy_q, w_q, 1, 0) * dx_dy_scale).astype(dy.dtype)
+    dx = dx.reshape(*dy.shape[:-1], w_q.shape[1])
+    dw = _dot(dw_dy_q, _flat(x_q), 0, 0) * dw_dy_scale.reshape(-1, 1)
     return dx, dw.astype(dy.dtype)
 
 
@@ -176,13 +285,23 @@ def fp8_linear_bwd_hp_dw(
     return dx, dw
 
 
-# FP8 residuals cross the torch boundary bitcast to int8.
+# FP8 residuals cross the torch boundary bitcast to int8 (for x_q/w_q in non-pre
+# ops); pre-quantized scan weights stay e4m3 directly to avoid s8->f8 copies.
 def _to_i8(x: jax.Array) -> jax.Array:
     return jax.lax.bitcast_convert_type(x, jnp.int8)
 
 
 def _from_i8(x: jax.Array) -> jax.Array:
     return jax.lax.bitcast_convert_type(x, FWD_DTYPE)
+
+
+@pallas.jax_op("tt_fp8::linear_weight_quant")
+def _fp8_linear_weight_quant_op(
+    w_shard: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Quantizes one rank's ``[N_shard, K]`` weight shard to ``(e4m3 [N_shard, K], fp32 [N_shard])``."""
+    w_q, w_scale = _quantize(w_shard, FWD_DTYPE, axis=1)
+    return w_q, w_scale.reshape(-1)
 
 
 @pallas.jax_op("tt_fp8::linear")
@@ -204,6 +323,27 @@ def _fp8_linear_bwd_op(
     return fp8_linear_bwd(dy, _from_i8(x_q), x_scale, _from_i8(w_q), w_scale)
 
 
+@pallas.jax_op("tt_fp8::linear_pre")
+def _fp8_linear_pre_op(
+    x: jax.Array, w: jax.Array, w_q: jax.Array, w_scale: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Pre-quantized FP8 linear fwd (``w`` is ignored so XLA DCE drops BF16 AG)."""
+    del w
+    y, x_q, x_scale = fp8_linear_fwd_pre(x, w_q, w_scale)
+    return y, _to_i8(x_q), x_scale
+
+
+@pallas.jax_op("tt_fp8::linear_pre_bwd")
+def _fp8_linear_pre_bwd_op(
+    dy: jax.Array,
+    x_q: jax.Array,
+    x_scale: jax.Array,
+    w_q: jax.Array,
+    w_scale: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    return fp8_linear_bwd(dy, _from_i8(x_q), x_scale, w_q, w_scale)
+
+
 @pallas.jax_op("tt_fp8::linear_hp_dw")
 def _fp8_linear_hp_dw_op(
     x: jax.Array, w: jax.Array
@@ -219,6 +359,22 @@ def _fp8_linear_hp_dw_bwd_op(
     return fp8_linear_bwd_hp_dw(dy, x, _from_i8(w_q), w_scale)
 
 
+@pallas.jax_op("tt_fp8::linear_hp_dw_pre")
+def _fp8_linear_hp_dw_pre_op(
+    x: jax.Array, w: jax.Array, w_q: jax.Array, w_scale: jax.Array
+) -> jax.Array:
+    """Pre-quantized FP8 fwd + BF16 dWeight (``w`` ignored so XLA DCE drops BF16 AG)."""
+    del w
+    return fp8_linear_fwd_pre(x, w_q, w_scale)[0]
+
+
+@pallas.jax_op("tt_fp8::linear_hp_dw_pre_bwd")
+def _fp8_linear_hp_dw_pre_bwd_op(
+    dy: jax.Array, x: jax.Array, w_q: jax.Array, w_scale: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    return fp8_linear_bwd_hp_dw(dy, x, w_q, w_scale)
+
+
 def _setup_context(ctx, inputs, output):
     del inputs
     _, x_q, x_scale, w_q, w_scale = output
@@ -229,6 +385,19 @@ def _setup_context(ctx, inputs, output):
 def _backward(ctx, grad_out, *unused_residual_grads):
     del unused_residual_grads
     return tuple(_fp8_linear_bwd_op(grad_out.contiguous(), *ctx.saved_tensors))
+
+
+def _pre_setup_context(ctx, inputs, output):
+    _, _, w_q, w_scale = inputs
+    _, x_q, x_scale = output
+    ctx.mark_non_differentiable(x_q, x_scale)
+    ctx.save_for_backward(x_q, x_scale, w_q, w_scale)
+
+
+def _pre_backward(ctx, grad_out, *unused_residual_grads):
+    del unused_residual_grads
+    dx, dw = _fp8_linear_pre_bwd_op(grad_out.contiguous(), *ctx.saved_tensors)
+    return dx, dw, None, None
 
 
 def _hp_dw_setup_context(ctx, inputs, output):
@@ -244,9 +413,28 @@ def _hp_dw_backward(ctx, grad_out, *unused_residual_grads):
     )
 
 
+def _hp_dw_pre_setup_context(ctx, inputs, output):
+    del output
+    x, _, w_q, w_scale = inputs
+    ctx.save_for_backward(x, w_q, w_scale)
+
+
+def _hp_dw_pre_backward(ctx, grad_out):
+    dx, dw = _fp8_linear_hp_dw_pre_bwd_op(
+        grad_out.contiguous(), *ctx.saved_tensors
+    )
+    return dx, dw, None, None
+
+
 _fp8_linear_op.register_autograd(_backward, setup_context=_setup_context)
+_fp8_linear_pre_op.register_autograd(
+    _pre_backward, setup_context=_pre_setup_context
+)
 _fp8_linear_hp_dw_op.register_autograd(
     _hp_dw_backward, setup_context=_hp_dw_setup_context
+)
+_fp8_linear_hp_dw_pre_op.register_autograd(
+    _hp_dw_pre_backward, setup_context=_hp_dw_pre_setup_context
 )
 
 
@@ -276,15 +464,38 @@ _fp8_linear_fwd_only_op.register_autograd(
 )
 
 
+def prequantize_linear_weight_shard(
+    shard: torch.Tensor, all_gather, reduce_amax=None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantizes one rank's ``[N_shard, K]`` weight shard and gathers FP8.
+
+    Because linear weights are scaled per output channel (over ``K``) and FSDP
+    shards along ``N`` (``gather_dim == 0``), each rank already owns the full
+    reduction axis for its rows -- no cross-rank amax all-reduce is needed.
+    """
+    del reduce_amax
+    w_q_shard, w_scale_shard = _fp8_linear_weight_quant_op(shard.detach())
+    w_q = all_gather(w_q_shard)
+    w_scale = all_gather(w_scale_shard).reshape(-1, 1)
+    return w_q, w_scale
+
+
 def fp8_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
     fp8_grad_weight: bool = False,
     fp8_grad_input: bool = True,
+    *,
+    w_q: torch.Tensor | None = None,
+    w_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``x @ weight.T`` in FP8 (no bias); see the module docstring."""
     if not fp8_grad_input:
         return _fp8_linear_fwd_only_op(x, weight)
+    if w_q is not None and w_scale is not None:
+        if fp8_grad_weight:
+            return _fp8_linear_pre_op(x, weight, w_q, w_scale)[0]
+        return _fp8_linear_hp_dw_pre_op(x, weight, w_q, w_scale)
     op = _fp8_linear_op if fp8_grad_weight else _fp8_linear_hp_dw_op
     return op(x, weight)[0]
 
@@ -298,6 +509,8 @@ class TpuFp8Linear(Linear):
         """FP8 dWeight as in MaxText; BF16 when False (see module docstring)."""
         fp8_grad_input: bool = True
         """FP8 dInput; when False the whole backward is BF16."""
+        fp8_gather_quantized_weights: bool = False
+        """Pre-quantize FSDP weight shards to e4m3 before scan all-gather."""
 
     def __init__(self, config: Config):
         if config.bias:
@@ -305,14 +518,54 @@ class TpuFp8Linear(Linear):
         super().__init__(config)
         self.fp8_grad_weight = config.fp8_grad_weight
         self.fp8_grad_input = config.fp8_grad_input
+        self.fp8_gather_quantized_weights = config.fp8_gather_quantized_weights
+        if self.fp8_gather_quantized_weights and self.fp8_grad_input:
+            self.register_buffer(
+                "fp8_w_q",
+                torch.empty(0, dtype=torch.float8_e4m3fn),
+                persistent=False,
+            )
+            self.register_buffer(
+                "fp8_w_scale",
+                torch.empty(0, dtype=torch.float32),
+                persistent=False,
+            )
+
+    def scan_prequantize_groups(self) -> dict[str, tuple[str, ...]]:
+        """Opt in to `LayerStack` pre-quantized FP8 scan gathers."""
+        if not (self.fp8_gather_quantized_weights and self.fp8_grad_input):
+            return {}
+        return {"fp8_w": ("weight",)}
+
+    @staticmethod
+    def scan_prequantize(
+        shard: torch.Tensor, all_gather, reduce_amax=None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return prequantize_linear_weight_shard(
+            shard, all_gather, reduce_amax=reduce_amax
+        )
+
+    def _prequantized(
+        self,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        q = getattr(self, "fp8_w_q", None)
+        if q is None or q.numel() == 0:
+            return None, None
+        return q, getattr(self, "fp8_w_scale")
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:  # pylint: disable=redefined-builtin
         weight = self.weight
         # As in `TpuGroupedExperts`: FSDP has already gathered the weight.
         if isinstance(weight, DTensor):
             weight = weight.to_local()
+        w_q, w_scale = self._prequantized()
         return fp8_linear(
-            input, weight, self.fp8_grad_weight, self.fp8_grad_input
+            input,
+            weight,
+            self.fp8_grad_weight,
+            self.fp8_grad_input,
+            w_q=w_q,
+            w_scale=w_scale,
         )
 
 
@@ -321,6 +574,7 @@ def convert_linears(
     filter_fqns: Sequence[str] = (),
     fp8_grad_weight: bool = False,
     fp8_grad_input: bool = True,
+    fp8_gather_quantized_weights: bool = False,
 ):
     """Swaps every bias-free `Linear.Config` not matching `filter_fqns`."""
     for fqn, linear_config, parent, attr in model_config.traverse(
@@ -337,6 +591,7 @@ def convert_linears(
             param_init=linear_config.param_init,
             fp8_grad_weight=fp8_grad_weight,
             fp8_grad_input=fp8_grad_input,
+            fp8_gather_quantized_weights=fp8_gather_quantized_weights,
         )
         if parent is None:
             model_config = new_config
@@ -349,10 +604,13 @@ def convert_linears(
 
 __all__ = [
     "TpuFp8Linear",
+    "bwd_dy_quantize",
     "convert_linears",
     "fp8_linear",
     "fp8_linear_bwd",
     "fp8_linear_bwd_hp_dw",
     "fp8_linear_fwd",
+    "fp8_linear_fwd_pre",
+    "prequantize_linear_weight_shard",
     "row_quantize",
 ]

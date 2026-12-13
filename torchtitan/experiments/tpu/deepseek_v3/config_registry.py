@@ -585,10 +585,10 @@ def _with_fp8_linears(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
   """Runs the MLA projections, dense FFNs and shared experts in FP8.
 
   Each becomes a ``TpuFp8Linear``: e4m3 forward with dynamic row-wise scales,
-  BF16 backward (``kernels/fp8_linear.py``). The backward stays BF16 as in
-  ``qwen3_moe_235b_scan_fp8``, where quantizing dy cost more than the FP8 GEMM
-  saved (#93); not yet measured at DeepSeek's shapes. The router gate stays
-  BF16: FP8 error there can flip top-k picks, for 0.25% of the FLOPs
+  BF16 backward (``kernels/fp8_linear.py``). The backward stays BF16 as #93
+  picks for Qwen3's attention projections, where quantizing dy cost more than
+  the FP8 GEMM saved; not yet measured at DeepSeek's shapes. The router gate
+  stays BF16: FP8 error there can flip top-k picks, for 0.25% of the FLOPs
   (``convert_linears`` skips its ``RouterGateLinear`` anyway; listing it keeps
   the exclusion explicit). lm_head stays BF16: its error lands on the logits,
   and the fused loss override replaces it as a plain ``Linear.Config``. The

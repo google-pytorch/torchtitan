@@ -29,7 +29,7 @@ REMAT_REGION = "remat_region"
 ATTENTION_INNER_ATTENTION = "attention.inner_attention"
 # DeepSeek-V3.2's packed top-k mask (``mask_bits``) that the MLA Splash
 # backward reads. Saving it lets backward skip re-running the indexer (score
-# einsum and top-k), at 1/32 of a bool mask's bytes.
+# einsum and top-k), at 1/8 of a bool mask's bytes.
 ATTENTION_INDEXER_MASK = "attention.indexer_mask"
 # Each MoE layer's routing: the router's top-k expert ids (upstream's
 # ``routing_decision`` region in ``TokenChoiceTopKRouter``) and the

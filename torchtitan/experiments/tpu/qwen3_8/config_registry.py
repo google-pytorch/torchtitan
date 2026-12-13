@@ -602,3 +602,125 @@ def qwen38_2_4t_a95b_bf16_champ_p12_bal():
   return _qwen38_bf16_champ(
       num_layers=12, fsdp_group_sizes=(8, 128), balanced=True
   )
+
+
+# Explicit TPU7x gmm_v2 / tgmm_v2 FP8 tilings for Qwen3.8-2.4T-A95B
+# (D = 8192 = 2 * 4096 = 4 * 2048, F = 2048, 2F = 4096).
+# Every K/N tile is a 128-aligned exact divisor of D and F.
+# Tuple order per weight: (fwd (M, K, N), dlhs (M, N, K), drhs (M, K, N)).
+# gmm_v2 calls use tm=768 (bucket_base=256) to amortize weight loads; tgmm_v2
+# stays at tm=512 (bucket_base=128) to preserve scoped-VMEM headroom with
+# in-place `partial_sum` double-buffering.
+_QWEN38_2_4T_FP8_V2_W13_TILINGS_TPU7X = (
+    (768, 4096, 2048),
+    (768, 2048, 4096),
+    (512, 2048, 2048),
+)
+_QWEN38_2_4T_FP8_V2_W2_TILINGS_TPU7X = (
+    (768, 2048, 4096),
+    (768, 4096, 2048),
+    (512, 1024, 4096),
+)
+
+
+def _with_qwen38_fp8(
+    cfg,
+    *,
+    dense_mode: str = "none",
+    fp8_grad_weight: bool = False,
+    fp8_grad_input: bool = True,
+    fused_w13_fwd: bool = True,
+):
+  """Converts a Qwen3.8 BF16 champion recipe to FP8 experts (+ optional dense FP8).
+
+  Args:
+    cfg: A scanned Qwen3.8 `TpuGraphTrainer.Config` (e.g. `_qwen38_bf16_champ`).
+    dense_mode: Which dense `Linear` modules to convert to `TpuFp8Linear`:
+      - `"none"`: FP8 routed experts only.
+      - `"attn"`: FP8 routed experts + Attention `wq/wk/wv/wo` (convergence-safe).
+      - `"all"`: FP8 routed experts + Attention + GDN (`q/k/v/z/out_proj`) +
+        Shared Expert (`w13/w2`), keeping tiny `in_proj_a`/`in_proj_b`, router
+        & shared-expert gates, and `lm_head` in BF16.
+    fp8_grad_weight: Whether `TpuFp8Linear` runs dWeight in FP8.
+    fp8_grad_input: Whether `TpuFp8Linear` runs dInput in FP8.
+    fused_w13_fwd: Whether to use Tokamax `gmm_v2_fusible` fused W13+SiLU fwd.
+  """
+  if dense_mode not in ("none", "attn", "all"):
+    raise ValueError(f"Unsupported dense_mode={dense_mode!r}")
+  assert cfg.model_spec is not None
+  ep = cfg.parallelism.expert_parallel_degree
+  for _, experts, _, _ in cfg.model_spec.model.traverse(
+      TpuGroupedExperts.Config
+  ):
+    # Disable the BF16 gmm_v2_swiglu shortcut so FP8 experts execute.
+    experts.use_gmm_v2 = False
+    experts.use_fp8_grouped_mm = True
+    experts.fp8_use_gmm_v2 = True
+    experts.use_fused_w13 = True
+    experts.fp8_w13_fused_lhs_quant = True
+    experts.fp8_gather_quantized_weights = True
+    experts.fp8_fuse_dw_accum = True
+    experts.fp8_fused_w13_fwd = fused_w13_fwd
+    experts.fp8_dx_first_bwd_barrier = ep > 1
+    experts.fp8_w13_tilings = _QWEN38_2_4T_FP8_V2_W13_TILINGS_TPU7X
+    experts.fp8_w2_tilings = _QWEN38_2_4T_FP8_V2_W2_TILINGS_TPU7X
+
+  if dense_mode != "none":
+    from torchtitan.experiments.tpu.kernels import fp8_linear
+
+    if dense_mode == "attn":
+      filter_fqns = ("lm_head", "gate", "delta_net", "shared_experts")
+    else:
+      filter_fqns = ("lm_head", "gate", "in_proj_a", "in_proj_b")
+    cfg.model_spec.model = fp8_linear.convert_linears(
+        cfg.model_spec.model,
+        filter_fqns=filter_fqns,
+        fp8_grad_weight=fp8_grad_weight,
+        fp8_grad_input=fp8_grad_input,
+    )
+
+  cfg.tpu_config.mfu_flops_mode = "maxtext"
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_moe_champ_32k_bal():
+  """Full 92L Qwen3.8-2.4T FP8 routed experts (512c, 32K tok/chip, 4K ctx, bal)."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(), dense_mode="none"
+  )
+
+
+def qwen38_2_4t_a95b_fp8_moe_attn_champ_32k_bal():
+  """Full 92L Qwen3.8-2.4T FP8 MoE + Attention (512c, 32K, 4K ctx, bal, Tier A)."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(),
+      dense_mode="attn",
+      fp8_grad_weight=False,
+  )
+
+
+def qwen38_2_4t_a95b_fp8_all_champ_32k_bal():
+  """Full 92L Qwen3.8-2.4T FP8 MoE + heavy dense (512c, 32K, 4K ctx, bal, Tier B)."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(),
+      dense_mode="all",
+      fp8_grad_weight=True,
+  )
+
+
+def qwen38_2_4t_a95b_fp8_all_champ_32k_8k_bal():
+  """Full 92L Qwen3.8-2.4T FP8 MoE + heavy dense (512c, 32K, 8K ctx, bal)."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_8k_bal(),
+      dense_mode="all",
+      fp8_grad_weight=True,
+  )
+
+
+def qwen38_2_4t_a95b_fp8_moe_attn_champ_p12_bal():
+  """12L Qwen3.8-2.4T FP8 MoE + Attention proxy (64 chips, balanced)."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_p12_bal(),
+      dense_mode="attn",
+      fp8_grad_weight=False,
+  )

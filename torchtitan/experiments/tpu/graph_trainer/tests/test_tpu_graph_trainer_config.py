@@ -541,6 +541,29 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertEqual(model.layers.stacks[0].period, 4)
     self.assertEqual(model.layers.save_regions, ("layer_output",))
 
+  @parameterized.named_parameters(
+      ("in_proj", ("layer_output", "gated_delta.in_proj")),
+      ("core", ("layer_output", "gated_delta.core")),
+  )
+  def test_scanning_takes_gated_delta_save_regions(
+      self, regions: tuple[str, ...]
+  ) -> None:
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.qwen3_5.config_registry import (
+        graph_trainer_qwen35_moe_debugmodel,
+    )
+
+    config = graph_trainer_qwen35_moe_debugmodel()
+    config.compile.graph_split.enabled = False
+    config.compile.use_scan_layers = True
+    config.compile.memory_policy = "tpu_selective"
+    config.compile.save_regions = regions
+    config.model_spec.model.layers *= 2
+
+    with torch.device("meta"):
+      model = self._qwen3_graph_config(config).model_spec.model.build()
+    self.assertEqual(model.layers.save_regions, regions)
+
   def test_scan_offload_takes_a_saved_region(self) -> None:
     config = ConfigManager().parse_args([
         "--module=torchtitan.experiments.tpu.qwen3",
@@ -854,6 +877,22 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
           "Unknown",
       ),
       (
+          "gated_delta_in_proj_without_scan",
+          "tpu_selective",
+          ("gated_delta.in_proj",),
+          {},
+          False,
+          "Unknown",
+      ),
+      (
+          "gated_delta_core_without_scan",
+          "tpu_selective",
+          ("gated_delta.core",),
+          {},
+          False,
+          "Unknown",
+      ),
+      (
           "region_in_both_fields",
           "tpu_selective",
           ("attention.inner_attention",),
@@ -872,7 +911,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       (
           "scan",
           "tpu_selective",
-          ("moe.routing",),
+          ("feed_forward.w2",),
           {},
           True,
           "use-scan-layers",

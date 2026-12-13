@@ -2512,7 +2512,13 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertTrue(cfg.compile.use_scan_layers)
     self.assertEqual(cfg.compile.memory_policy, "tpu_selective")
     self.assertEqual(
-        cfg.compile.save_regions, ("layer_output", "attention.inner_attention")
+        cfg.compile.save_regions,
+        (
+            "layer_output",
+            "attention.inner_attention",
+            "moe.roe_routing",
+            "gated_delta.in_proj",
+        ),
     )
     self.assertEqual(cfg.compile.optimizer_compile, "in_graph")
     self.assertEqual(

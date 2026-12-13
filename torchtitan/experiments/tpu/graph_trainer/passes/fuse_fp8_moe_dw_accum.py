@@ -24,6 +24,7 @@ still depends strictly on chunk `k` (preserving `max_inflight`) while leaving
 from __future__ import annotations
 
 import contextlib
+import logging
 import operator
 from typing import Any
 
@@ -34,7 +35,8 @@ import torch.fx as fx
 from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
     _optimization_barrier,
 )
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 _DW13_OUT_IDX = 1
 _DW2_OUT_IDX = 2

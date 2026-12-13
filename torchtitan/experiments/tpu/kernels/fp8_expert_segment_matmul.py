@@ -27,6 +27,7 @@ proper FP8 cast (tokamax's in-kernel quantizer rounds to integers, which is
 meant for int8). FP8 residuals cross the torch boundary bitcast to int8.
 """
 
+import dataclasses
 import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -130,14 +131,19 @@ def _v2_tile_info(
         or (fuse_act and out_n % tn != 0)
     ):
         return None
-    return tokamax_gmm_v2.TileSizes(
+    ts_kwargs = dict(
         tile_m=tm,
         tile_k=tk,
         tile_n=tn,
         bucket_base=bucket_base,
         lhs_buffer_count=2,
-        rhs_buffer_count=2,
     )
+    if any(
+        f.name == "rhs_buffer_count"
+        for f in dataclasses.fields(tokamax_gmm_v2.TileSizes)
+    ):
+        ts_kwargs["rhs_buffer_count"] = 2
+    return tokamax_gmm_v2.TileSizes(**ts_kwargs)
 
 
 def fp8_gmm_fwd_quantized(

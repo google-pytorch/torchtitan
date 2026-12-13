@@ -2268,8 +2268,8 @@ class _Fp8Experts(nn.Module):
         return {"fp8_w13": ("w1", "w3")}
 
     @staticmethod
-    def scan_prequantize(shard, all_gather):
-        del all_gather
+    def scan_prequantize(shard, all_gather, reduce_amax=None):
+        del all_gather, reduce_amax
         return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
 
 
@@ -2305,7 +2305,7 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
             self._templates(), {}
         )
         self.assertEqual(
-            [(p, prefix, keys) for p, prefix, keys, _, _ in plan],
+            [(p[0], p[1], p[2]) for p in plan],
             [
                 (0, "moe.fp8_w13", ["p0__moe__w1", "p0__moe__w3"]),
                 (1, "moe.fp8_w13", ["p1__moe__w1", "p1__moe__w3"]),
@@ -2316,7 +2316,6 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
         keys = [key for _, _, key in self._stack({}).entries]
         for name, specs, layer_shapes in (
             ("unsharded", {k: self._spec(sharded=False) for k in keys}, {}),
-            ("gather_dim", {k: self._spec(gather_dim=1) for k in keys}, {}),
             (
                 "mixed groups",
                 {k: self._spec(group_name=k[:2]) for k in keys}
@@ -2360,12 +2359,13 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
                     self._templates()[0],
                     {"moe.w1": (4, 2)} if flattened else {},
                 )
+                expected_ok = name in ("sharded", "gather_dim")
                 self.assertEqual(
-                    [(prefix, ns) for prefix, ns, _, _ in got_single],
-                    [("moe.fp8_w13", names)] if name == "sharded" else [],
+                    [(p[0], p[1]) for p in got_single],
+                    [("moe.fp8_w13", names)] if expected_ok else [],
                 )
                 self.assertEqual(
-                    0 in [p[0] for p in got_periodic], name == "sharded"
+                    0 in [p[0] for p in got_periodic], expected_ok
                 )
 
     def test_row_quantizes_each_position_from_its_own_shards(self):

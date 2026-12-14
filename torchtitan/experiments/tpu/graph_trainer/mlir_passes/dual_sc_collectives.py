@@ -110,6 +110,7 @@ from dataclasses import dataclass
 import json
 import logging
 import math
+import os
 import re
 from typing import TYPE_CHECKING
 
@@ -201,9 +202,12 @@ class DualScPinConfig:
   pin_ag: bool = True
   pin_rs: bool = True
   pin_ep_rs: bool = False
+  pin_efsdp_rs: bool = False
   offload_small_ep_rs: bool = False
   layout_pin: str = "off"
   layout_pin_min_bytes: int = 2 * 1024 * 1024
+  ep_core_id: int = 0
+  fsdp_core_id: int = 1
 
   def __post_init__(self):
     if self.layout_pin not in _LAYOUT_PIN_MODES:
@@ -211,6 +215,12 @@ class DualScPinConfig:
           f"layout_pin must be one of {_LAYOUT_PIN_MODES}, got "
           f"{self.layout_pin!r}"
       )
+    for name, cid in (
+        ("ep_core_id", self.ep_core_id),
+        ("fsdp_core_id", self.fsdp_core_id),
+    ):
+      if cid not in (0, 1):
+        raise ValueError(f"{name} must be 0 or 1, got {cid!r}")
 
   @classmethod
   def from_config(cls, config: "DualSparseCoreConfig") -> DualScPinConfig:
@@ -224,9 +234,12 @@ class DualScPinConfig:
         pin_ag="ag" in ops,
         pin_rs="rs" in ops,
         pin_ep_rs="ep_rs" in ops,
+        pin_efsdp_rs="efsdp_rs" in ops,
         offload_small_ep_rs=config.offload_small_ep_rs,
         layout_pin=config.layout_pin,
         layout_pin_min_bytes=config.layout_pin_min_bytes,
+        ep_core_id=getattr(config, "ep_core_id", 0),
+        fsdp_core_id=getattr(config, "fsdp_core_id", 1),
     )
 
 
@@ -244,6 +257,7 @@ class DualScMeshGroups:
 
   ep_replica_groups: frozenset[frozenset[int]] | None = None
   fsdp_group_sizes: frozenset[int] = frozenset()
+  efsdp_group_size: int | None = None
 
 
 def _mesh_axis_groups(mesh, axis_name: str) -> list[list[int]] | None:
@@ -275,6 +289,7 @@ def _derive_mesh_groups(
   w = len(rank_to_partition)
   ep_groups = None
   fsdp_sizes = {w} if w > 1 else set()
+  efsdp_size = None
   sparse_mesh = global_meshes.get("sparse")
   dense_mesh = global_meshes.get("dense")
   try:
@@ -286,7 +301,8 @@ def _derive_mesh_groups(
         )
       efsdp_rows = _mesh_axis_groups(sparse_mesh, "efsdp")
       if efsdp_rows and len(efsdp_rows[0]) > 1:
-        fsdp_sizes.add(len(efsdp_rows[0]))
+        efsdp_size = len(efsdp_rows[0])
+        fsdp_sizes.add(efsdp_size)
     if dense_mesh is not None:
       dp_rows = _mesh_axis_groups(dense_mesh, "dp_shard")
       if dp_rows and len(dp_rows[0]) > 1:
@@ -299,7 +315,9 @@ def _derive_mesh_groups(
     )
     return DualScMeshGroups()
   return DualScMeshGroups(
-      ep_replica_groups=ep_groups, fsdp_group_sizes=frozenset(fsdp_sizes)
+      ep_replica_groups=ep_groups,
+      fsdp_group_sizes=frozenset(fsdp_sizes),
+      efsdp_group_size=efsdp_size,
   )
 
 
@@ -925,10 +943,16 @@ def _layout_pin_skip_reason(
     ir, op, max_bytes: int, pin_config: DualScPinConfig
 ) -> str | None:
   """Returns ``None`` if ``op`` qualifies for layout pinning, else why not."""
+  allow_fp8 = os.environ.get("TT_DUAL_SC_LAYOUT_PIN_FP8") == "1"
+  valid_dtypes = (
+      ("bf16", "f8E4M3FN", "f8E4M3FNUZ", "f8E5M2") if allow_fp8 else ("bf16",)
+  )
   dims_list = []
+  elem_type = "bf16"
   for ty in (op.operands[0].type, op.results[0].type):
     rt = ir.RankedTensorType(ty)
-    if str(rt.element_type) != "bf16":
+    elem_type = str(rt.element_type)
+    if elem_type not in valid_dtypes:
       return "layout_skip_dtype"
     dims_list.append([int(d) for d in rt.shape])
   in_dims, out_dims = dims_list
@@ -940,8 +964,9 @@ def _layout_pin_skip_reason(
     return "layout_skip_dynamic"
   if max_bytes < pin_config.layout_pin_min_bytes:
     return "layout_skip_bytes"
-  # Minor dims must be multiples of the (8, 128) TPU tile.
-  if any(dims[-1] % 128 or dims[-2] % 8 for dims in (in_dims, out_dims)):
+  # Minor dims must be multiples of the TPU sublane/lane tile.
+  sublane_align = 16 if elem_type != "bf16" else 8
+  if any(dims[-1] % 128 or dims[-2] % sublane_align for dims in (in_dims, out_dims)):
     return "layout_skip_tiling"
   dim_attr = (
       "all_gather_dim"
@@ -1014,6 +1039,7 @@ def _rewrite_dual_sc_collectives_ir(
   pin_config = _resolve_pin_config(config)
   stats = _empty_stats(pin_config)
   ep_groups = mesh_groups.ep_replica_groups if mesh_groups else None
+  efsdp_size = mesh_groups.efsdp_group_size if mesh_groups else None
   fsdp_sizes = pin_config.fsdp_group_sizes
   if (
       pin_config.fsdp_group_sizes_auto
@@ -1042,6 +1068,7 @@ def _rewrite_dual_sc_collectives_ir(
         op_kind == "reduce_scatter"
         and not pin_config.pin_rs
         and not pin_config.pin_ep_rs
+        and not pin_config.pin_efsdp_rs
         and not can_small_ep_rs
     ):
       continue
@@ -1080,8 +1107,16 @@ def _rewrite_dual_sc_collectives_ir(
       fn_counter += 1
       stats["sc_small_ep_rs"] += 1
     else:
+      is_efsdp_rs = (
+          pin_config.pin_efsdp_rs
+          and not is_ep
+          and efsdp_size is not None
+          and group_size == efsdp_size
+      )
       if op_kind == "reduce_scatter" and not (
-          pin_config.pin_rs or (pin_config.pin_ep_rs and is_ep)
+          pin_config.pin_rs
+          or (pin_config.pin_ep_rs and is_ep)
+          or is_efsdp_rs
       ):
         continue
       if max_bytes < pin_config.min_bytes or (
@@ -1092,16 +1127,29 @@ def _rewrite_dual_sc_collectives_ir(
 
       if not is_ep and group_size == pin_config.ep_group_size:
         stats["ep_sized_non_ep"] += 1
+      ep_rs_override = os.environ.get("TT_DUAL_SC_EP_RS_CORE_ID", "").strip().lower()
       if is_ep:
-        core_id = 0
+        if op_kind == "reduce_scatter" and ep_rs_override == "unpin":
+          continue
+        if op_kind == "reduce_scatter" and ep_rs_override == "both":
+          core_ids = [0, 1]
+          core_id_mutability = True
+          core_id = pin_config.ep_core_id
+        elif op_kind == "reduce_scatter" and ep_rs_override in ("0", "1"):
+          core_id = int(ep_rs_override)
+          core_ids = [core_id]
+          core_id_mutability = False
+        else:
+          core_id = pin_config.ep_core_id
+          core_ids = [core_id]
+          core_id_mutability = False
       elif group_size in fsdp_sizes:
-        core_id = 1
+        core_id = pin_config.fsdp_core_id
+        core_ids = [core_id]
+        core_id_mutability = False
       else:
         stats["skipped_unmatched_group"] += 1
         continue
-
-      core_ids = [core_id]
-      core_id_mutability = False
       tag = "ag" if op_kind == "all_gather" else "rs"
       fn_name = f"tt_sc{core_id}_{tag}_{fn_counter}"
       fn_counter += 1

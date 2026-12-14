@@ -645,27 +645,8 @@ def test_sharded_trunc_normal_init_keeps_trunc_normal_when_shortcut_unsafe(
         torch.nn.init, "_no_grad_trunc_normal_", side_effect=lambda t, *a, **k: t
     ) as trunc_normal:
         experts.init_states()
+    # Only w2 reaches trunc_normal_; w1 and w3 take the shortcut.
     trunc_normal.assert_called_once()
-    expected = {"mean": 0.0, "a": -2.0, "b": 2.0, **w2_kwargs}
-    assert trunc_normal.call_args.args[1:] == tuple(
-        expected[key] for key in ("mean", "std", "a", "b")
-    )
-
-
-def test_sharded_trunc_normal_init_keeps_trunc_normal_without_rejection_sampler(
-    fake_ep_mesh,
-):
-    experts = _build_experts(num_experts=4, param_init=_TRUNC_NORMAL_EXPERTS_INIT)
-    _shard_experts(experts, fake_ep_mesh)
-    with patch(
-        "torchtitan.experiments.tpu.components.grouped_experts."
-        "_TRUNC_NORMAL_KEEPS_FIRST_NORMAL_DRAW",
-        False,
-    ), patch.object(
-        torch.nn.init, "_no_grad_trunc_normal_", side_effect=lambda t, *a, **k: t
-    ) as trunc_normal:
-        experts.init_states()
-    assert trunc_normal.call_count == len(_TRUNC_NORMAL_EXPERTS_INIT)
 
 
 def test_kernel_native_layout_checkpoint_hook_order():

@@ -1649,3 +1649,88 @@ def qwen38_2_4t_a95b_fp8_w8_lin_nolhls_lr1e5_32k_bal():
   for pg in cfg.optimizer.param_groups:
     pg.optimizer_kwargs["lr"] = 1e-5
   return cfg
+
+
+_W9_SC_AR_FLAGS = {
+    "xla_tpu_enable_sparse_core_collective_offload_all_reduce": "true",
+    "xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes": "16384",
+}
+
+
+def qwen38_2_4t_a95b_fp8_w9_lin_nolhls_gdn_anc_32k_bal():
+  """Wave 9a: Lineage v2 + NO-LHLS + GDN anchoring fix + Stage 4 moe_first + SC AR 16KB."""
+  cfg = qwen38_2_4t_a95b_fp8_w8_lin_nolhls_32k_bal()
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags, _W9_SC_AR_FLAGS
+  )
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_SCAN_MOE_STAGE4_ORDER": "moe_first",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w9_lin_lhls_gdn_anc_32k_bal():
+  """Wave 9b: Lineage v2 + LHLS=true + GDN anchoring fix + Stage 4 moe_first + SC AR 16KB."""
+  cfg = qwen38_2_4t_a95b_fp8_w9_lin_nolhls_gdn_anc_32k_bal()
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags,
+      {"xla_tpu_enable_latency_hiding_layer_scheduler": "true"},
+  )
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w9_lin_nolhls_gdn_anc_offlo_32k_bal():
+  """Wave 9c: Wave 9a + layer_output-only offload (drops layer_input offload)."""
+  cfg = qwen38_2_4t_a95b_fp8_w9_lin_nolhls_gdn_anc_32k_bal()
+  cfg.compile.scan_offload = ("layer_output",)
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w9_lin_nolhls_gdn_anc_origs4_32k_bal():
+  """Wave 9d: Wave 9a with orig Stage 4 order (A/B isolating moe_first)."""
+  cfg = qwen38_2_4t_a95b_fp8_w9_lin_nolhls_gdn_anc_32k_bal()
+  cfg.env_vars = {**cfg.env_vars, "TT_SCAN_MOE_STAGE4_ORDER": "orig"}
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w9_lin_nolhls_gdn_anc_v128_32k_bal():
+  """Wave 9e: Wave 9a + TT_FUSED_GDN_MAX_V_HEADS=128 (single-call 128v GDN)."""
+  cfg = qwen38_2_4t_a95b_fp8_w9_lin_nolhls_gdn_anc_32k_bal()
+  cfg.env_vars = {**cfg.env_vars, "TT_FUSED_GDN_MAX_V_HEADS": "128"}
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w9_lin_nolhls_gdn_anc_8k_32k_bal():
+  """Wave 9f: 8K context champion (Lineage v2 + NO-LHLS + GDN anchoring + moe_first + SC AR)."""
+  cfg = qwen38_2_4t_a95b_fp8_w8_lin_nolhls_8k_32k_bal()
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags, _W9_SC_AR_FLAGS
+  )
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_SCAN_MOE_STAGE4_ORDER": "moe_first",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w9_lin_nolhls_gdn_anc_lr1e5_32k_bal():
+  """Wave 9g: 30-step convergence (lr=1e-5) for Wave 9a champion."""
+  cfg = qwen38_2_4t_a95b_fp8_w9_lin_nolhls_gdn_anc_32k_bal()
+  for pg in cfg.optimizer.param_groups:
+    pg.optimizer_kwargs["lr"] = 1e-5
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w9_tierA_nolhls_32k_bal():
+  """Wave 9h: Tier A (fp8_moe_attn) + NO-LHLS + GDN anchoring + SC AR 16KB."""
+  cfg = qwen38_2_4t_a95b_fp8_w4c_tierA_32k_bal()
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags, _W8_NOLHLS_FLAGS, _W9_SC_AR_FLAGS
+  )
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_FUSED_GDN_BWD_LAYOUT": "states",
+      "TT_SCAN_MOE_STAGE4_ORDER": "moe_first",
+  }
+  return cfg

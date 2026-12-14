@@ -742,19 +742,34 @@ def _run_moe_pipelined_layers(
                     plan.barriers, x_all_b, scores_all_b, partial_a
                 )
             # Stage 4: mb0 pure-SC Combine RS || mb1 pure-TC (routing+gather+GMM+reduce)
-            comb_a = routed.ep_combine_rs_stage(partial_a, normed_a)
-            h_a = base_a + comb_a.reshape_as(base_a)
-            partial_b = routed.ep_gather_experts_reduce_stage(
-                x_all_b,
-                scores_all_b,
-                ids_all_b,
-                normed_b,
-                experts_params=experts_params,
-            )
-            if plan.barriers > 0:
-                h_a, partial_b = _pipeline_barrier_tie(
-                    plan.barriers, h_a, partial_b
+            if os.environ.get("TT_SCAN_MOE_STAGE4_ORDER", "orig") == "moe_first":
+                partial_b = routed.ep_gather_experts_reduce_stage(
+                    x_all_b,
+                    scores_all_b,
+                    ids_all_b,
+                    normed_b,
+                    experts_params=experts_params,
                 )
+                comb_a = routed.ep_combine_rs_stage(partial_a, normed_a)
+                h_a = base_a + comb_a.reshape_as(base_a)
+                if plan.barriers > 0:
+                    partial_b, h_a = _pipeline_barrier_tie(
+                        plan.barriers, partial_b, h_a
+                    )
+            else:
+                comb_a = routed.ep_combine_rs_stage(partial_a, normed_a)
+                h_a = base_a + comb_a.reshape_as(base_a)
+                partial_b = routed.ep_gather_experts_reduce_stage(
+                    x_all_b,
+                    scores_all_b,
+                    ids_all_b,
+                    normed_b,
+                    experts_params=experts_params,
+                )
+                if plan.barriers > 0:
+                    h_a, partial_b = _pipeline_barrier_tie(
+                        plan.barriers, h_a, partial_b
+                    )
             if save_outputs and position < len(templates) - 1:
                 with annotate_region(LAYER_OUTPUT):
                     h_a = h_a.clone()

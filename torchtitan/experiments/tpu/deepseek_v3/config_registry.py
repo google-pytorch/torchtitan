@@ -41,6 +41,7 @@ from torchtitan.experiments.tpu.deepseek_v3.mla_attention import (
     TpuMLAAttentionConverter,
 )
 from torchtitan.experiments.tpu.graph_trainer.config import (
+    DualSparseCoreConfig,
     GraphSplitterConfig,
     TpuGraphTrainerCompileConfig,
 )
@@ -896,3 +897,146 @@ def deepseek_v3_671b_fsdp_scan_4x4x8_fp8() -> TpuGraphTrainer.Config:
 def deepseek_v3_671b_fsdp_scan_4x8x8_fp8() -> TpuGraphTrainer.Config:
   """``deepseek_v3_671b_fsdp_scan_4x8x8`` with ``_with_fp8_linears``."""
   return _with_fp8_linears(deepseek_v3_671b_fsdp_scan_4x8x8())
+
+
+# ---- DeepSeek-V3 EP 16 "stack1" (256-chip best, window r-5eb4f: 18.35 s/step,
+# 3,572 tok/s/chip) and its v6e proxy. Every lever is in the recipe, so a run
+# needs only the data paths.
+
+
+def _use_deepseek_v3_lr_warmup(config: TpuGraphTrainer.Config) -> None:
+  """DeepSeek-V3's LR start: warm up to the peak LR over 2000 steps.
+
+  ``total_steps`` keeps the warmup from being clipped to a short run's
+  ``training.steps``. The 2-step warmup spiked the loss at steps 1-3 and
+  collapsed routing onto 8 experts per layer (16-chip EP 16 proxy, 12-08).
+  """
+  config.lr_scheduler.warmup_steps = 2000
+  config.lr_scheduler.total_steps = 2500
+
+
+def _deepseek_v3_scan_ep(
+    config: TpuGraphTrainer.Config, *, ep_degree: int
+) -> TpuGraphTrainer.Config:
+  """A graph-split DeepSeek-V3 recipe at ``ep_degree``, its layers as scans."""
+  enable_expert_parallel(config, ep_degree=ep_degree)
+  tune_expert_parallel(config)
+  _scan_dense_then_moe_layers(config)
+  _use_deepseek_v3_lr_warmup(config)
+  return config
+
+
+# Gathered FP8 expert weights per layer (FP8 counted at its BF16-equivalent
+# size, as `expert_all_gathers_under_splash` compares them): at 256 chips, EP 16
+# (16 local experts) W13 896 MiB and W2 448 MiB; the largest dense projection,
+# BF16 wo, is 224 MiB. 384 MiB anchors both expert gathers and not wo. The v6e
+# proxy at EP 4 (8 local experts) has half: 192 MiB.
+_STACK1_EXPERT_AG_MIN_BYTES_256 = 384 * 1024**2
+_STACK1_EXPERT_AG_MIN_BYTES_PROXY = 192 * 1024**2
+
+
+def _with_stack1(
+    config: TpuGraphTrainer.Config, *, expert_ag_min_bytes: int
+) -> TpuGraphTrainer.Config:
+  """stack1's model and EP/compile levers on a scanned EP recipe.
+
+  Model: FP8 MLA projections / dense FFNs / shared experts (#92, #332), the
+  MLA kernel saving its output in e4m3 (#389), FP8 routed experts on
+  gmm_v2/tgmm_v2 with FP8 weight gathers (#356-#358). EP: Ring-of-Experts at
+  capacity factor 1.5 in 2 chunks, e4m3 token all-gather fed straight to the
+  FP8 W1/W3 GEMM, W2 and the top-k combine fused forward and backward
+  (glue-3/5/6), all under the pure-SC/TC MoE pipeline (#297 mode 3).
+  """
+  _use_mla_splash_kernel(config, save_output_fp8=True)
+  _with_fp8_linears(config)
+  assert config.model_spec is not None
+  for _, experts, _, _ in config.model_spec.model.traverse(
+      TpuGroupedExperts.Config
+  ):
+    experts.use_fp8_grouped_mm = True
+    # The FP8 token rows feed the W1/W3 GEMM directly, so its lhs is not
+    # quantized in-kernel.
+    experts.fp8_w13_fused_lhs_quant = False
+    experts.fp8_gather_quantized_weights = True
+    experts.fp8_use_gmm_v2 = True
+    experts.fp8_w13_tilings = _DSV3_671B_FP8_V2_W13_TILINGS_TPU7X
+    experts.fp8_w2_tilings = _DSV3_671B_FP8_V2_W2_TILINGS_TPU7X
+  config.training.mixed_precision_reduce = "bfloat16"
+  config.optimizer.implementation = "fused_opt_states_bf16"
+  tpu = config.tpu_config
+  tpu.ep_scale_before_down_proj = True
+  tpu.ep_capacity_factor = 1.5
+  tpu.ep_transport = "ring_of_experts"
+  tpu.ep_roe_3d_tokens = True
+  tpu.ep_chunk_dw_fp32 = False
+  tpu.ep_token_chunks = 2
+  tpu.ep_roe_sorted_row_scales = True
+  tpu.ep_router_vpu_gather = True
+  tpu.ep_roe_fp8_tokens = True
+  tpu.ep_roe_fp8_direct = True
+  tpu.ep_roe_fp8_fused_combine = True
+  tpu.ep_roe_fp8_fused_dx_combine = True
+  tpu.ep_roe_fp8_fused_bwd_gather = True
+  config.compile.memory_policy = "tpu_selective_and_offload"
+  config.compile.save_regions = ("attention.inner_attention",)
+  config.compile.scan_expert_all_gathers_under_attn = True
+  config.compile.scan_expert_all_gathers_under_attn_min_bytes = (
+      expert_ag_min_bytes
+  )
+  config.env_vars = tpu_flags.merge_flags(config.env_vars, {
+      # The pure-SC/TC 2-microbatch MoE pipeline with bidirectional barriers.
+      "TT_SCAN_MOE_PIPELINE": "3",
+      "TT_SCAN_MOE_PIPELINE_BARRIERS": "2",
+      "TT_SCAN_NATIVE_AG_DIM": "1",
+      # wkv_a gradient reduce-scatter padded 14 -> 16 rows per rank, and the
+      # short norm-weight all-gathers padded to 128 elements per rank.
+      "TT_SCAN_PAD_UNALIGNED_RS": "1",
+      "TT_SCAN_PAD_UNALIGNED_AG": "1",
+  })
+  return config
+
+
+def deepseek_v3_671b_proxy_scan_ep4_stack1() -> TpuGraphTrainer.Config:
+  """v6e-8 proxy of ``deepseek_v3_671b_fsdp_scan_ep16_4x8x8_stack1`` at EP 4.
+
+  ``deepseek_v3_671b_proxy`` (1 dense + 3 MoE layers, 32 experts) at 8,192
+  tokens per rank, with the 256-chip recipe's model and EP levers (same FP8
+  tiles, D = 7168 and F = 2048 as at 256). No SparseCore pinning on v6e.
+  """
+  config = _deepseek_v3_scan_ep(deepseek_v3_671b_proxy(), ep_degree=4)
+  config.training.num_tokens_per_microbatch_per_dp_rank = 8192
+  return _with_stack1(
+      config, expert_ag_min_bytes=_STACK1_EXPERT_AG_MIN_BYTES_PROXY
+  )
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_stack1() -> TpuGraphTrainer.Config:
+  """DeepSeek-V3 671B on TPU7x 4x8x8 (512 ranks) at EP 16: the stack1 run.
+
+  ``_with_stack1`` plus the expert-bias balancer (coefficient 1e-3, as the
+  DeepSeek-V3 paper), EP and FSDP all-gathers pinned to separate SparseCores
+  (#299), and two extra libtpu flags. 32,768 tokens per rank per microbatch,
+  16M tokens per step.
+  """
+  config = _deepseek_v3_scan_ep(deepseek_v3_671b_fsdp_4x8x8(), ep_degree=16)
+  _with_stack1(config, expert_ag_min_bytes=_STACK1_EXPERT_AG_MIN_BYTES_256)
+  assert config.model_spec is not None
+  for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config):
+    moe.load_balance_coeff = 1e-3
+  config.compile.dual_sc_collectives = DualSparseCoreConfig(
+      enabled=True,
+      pin_ops=("ag",),
+      ep_group_size=16,
+      fsdp_group_sizes=(32,),
+      only_bf16=False,
+      min_bytes=1024**2,
+  )
+  config.libtpu_init_flags = tpu_flags.merge_flags(
+      config.libtpu_init_flags,
+      xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes=16384,
+      xla_tpu_offload_gather_to_sparsecore=tpu_flags.REMOVE,
+  )
+  config.training.num_tokens_per_microbatch_per_dp_rank = 32768
+  config.training.num_tokens_per_train_step = 16777216
+  return config
+

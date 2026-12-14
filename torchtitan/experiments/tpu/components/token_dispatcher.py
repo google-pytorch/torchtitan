@@ -212,7 +212,12 @@ def _ep_all_gather_fp8(
   gathered BF16 view and the scales, for ``_dequantize_rows``. Not
   differentiable.
   """
-  assert operand.shape[1] % 2 == 0, operand.shape
+  if operand.shape[1] % 2:
+    raise ValueError(
+        f"ep_roe_fp8_tokens packs pairs of e4m3 bytes along dim 1, which "
+        f"needs an even size; got token shape {tuple(operand.shape)}. Turn "
+        f"off ep_roe_3d_tokens or ep_roe_fp8_tokens."
+    )
   if operand.device.type == "cpu":  # The JAX ops need TPU tensors.
     q, scale = fp8_token_rows.quantize_rows(operand.detach(), fp8_dtype)
     packed = fp8_token_rows.pack_halves(q)
@@ -236,7 +241,10 @@ def _dequantize_rows(
   if packed.device.type == "cpu":
     q = fp8_token_rows.unpack_halves(packed, fp8_dtype)
     return (q.float() * scale).to(dtype)
-  assert dtype == torch.bfloat16, dtype
+  if dtype != torch.bfloat16:
+    raise ValueError(
+        f"ep_roe_fp8_tokens dequantizes to BF16 on TPU; got tokens in {dtype}."
+    )
   return fp8_token_rows.dequantize_rows_packed(
       packed, scale, fp8_token_rows.FP8_CODE[fp8_dtype]
   )

@@ -150,6 +150,41 @@ class BucketReduceScattersTest(parameterized.TestCase):
             self.assertEqual(row, 1024)
             self.assertEqual(rs.args[0].meta["val"].shape, (group * rows, 1024))
 
+    def test_dense_bucket_takes_small_chunks(self):
+        # dim 64 on 2 ranks: the four norms have 32-element chunks, a and b
+        # 2048. With a 1024-element limit the norms (layer 1) go to one dense
+        # all-reduce and a, b (layer 0) to the reduce-scatter bucket.
+        traced, _, body_gm = _trace(torch.float32)
+        apply_scan_reduce_scatter_bucketing_pass(
+            traced.gm, max_input_bytes=1 << 30, dense_max_chunk_elems=1024
+        )
+        self.assertLen(_reduce_scatters(body_gm), 1)
+        all_reduces = body_gm.graph.find_nodes(
+            op="call_function", target=torch.ops._c10d_functional.all_reduce.default
+        )
+        self.assertLen(all_reduces, 1)
+        (ar,) = all_reduces
+        # Four 64-element norms take one row each, padded to one [8, 1024] tile.
+        self.assertEqual(tuple(ar.meta["val"].shape), (8, 1024))
+        (cat,) = ar.all_input_nodes
+        self.assertIs(cat.target, torch.ops.aten.cat.default)
+        self.assertEqual(cat.args[1], 0)
+
+    def test_dense_single_gradient_stays_in_reduce_scatter_bucket(self):
+        # A 32-element limit is met only by the norms; a 31-element limit by
+        # none, so nothing changes from the plain bucketing.
+        traced, _, body_gm = _trace(torch.float32)
+        apply_scan_reduce_scatter_bucketing_pass(
+            traced.gm, max_input_bytes=1 << 30, dense_max_chunk_elems=31
+        )
+        self.assertLen(_reduce_scatters(body_gm), 2)
+        self.assertEmpty(
+            body_gm.graph.find_nodes(
+                op="call_function",
+                target=torch.ops._c10d_functional.all_reduce.default,
+            )
+        )
+
     def test_bucket_cap_splits_a_layer(self):
         # float32 on 2 ranks: one tile is 2 x [8, 1024] x 4 B = 64 KiB, so no
         # bucket is smaller. At dim 256, a and b are 256 KiB each and the four

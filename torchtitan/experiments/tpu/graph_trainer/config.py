@@ -293,11 +293,15 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # bytes; 0 = one bucket. 512 MiB keeps a Qwen3.5-397B layer's dense grads
   # (256 MiB in bf16) in one bucket and bounds the extra buffer for bigger ones.
   scan_bucket_reduce_scatter_max_bucket_bytes: int = 512 * 1024**2
-  # Without scan: defer every backward parameter-gradient all-reduce and
-  # reduce-scatter whose input is at most this many bytes (norm weights,
+  # Defer every backward parameter-gradient all-reduce and reduce-scatter
+  # whose (per-layer) input is at most this many bytes (norm weights,
   # GatedDeltaNet A_log / dt_bias, the shared-expert gate) to one all-reduce
   # per (group, dtype) at the end of backward, instead of one small collective
-  # per layer. 0 disables. See passes/bucket_small_param_grads.py.
+  # per layer. With scan, the backward scan bodies return those gradients
+  # unreduced and the bucket reduces them after the backward scan; it runs
+  # before scan_bucket_reduce_scatter_*, which buckets what is left. Works
+  # with the in-graph optimizer. 0 disables. See
+  # passes/bucket_small_param_grads.py.
   small_param_grad_bucket_max_input_bytes: int = 0
   # Accumulate microbatch gradients with one grouped ``torch._foreach_add_``
   # per dtype/device instead of one add per parameter.
@@ -492,22 +496,14 @@ def _validate_small_param_grad_bucket(
     )
   if not max_bytes:
     return
-  if not config.compile.enable_passes or config.compile.use_scan_layers:
-    # Scan bodies reduce their layers' gradients themselves; see
-    # scan_bucket_reduce_scatter_max_input_bytes for that path.
+  if not config.compile.enable_passes:
     raise ValueError(
         "compile.small_param_grad_bucket_max_input_bytes requires "
-        "compile.enable_passes and no --compile.use-scan-layers"
+        "compile.enable_passes"
     )
   if not config.parallelism.use_simple_fsdp:
     raise ValueError(
         "compile.small_param_grad_bucket_max_input_bytes requires SimpleFSDP"
-    )
-  if config.compile.optimizer_compile == "in_graph":
-    # The in-graph optimizer reads every gradient, so none could be deferred.
-    raise ValueError(
-        "compile.small_param_grad_bucket_max_input_bytes cannot be combined "
-        "with compile.optimizer_compile='in_graph'"
     )
 
 

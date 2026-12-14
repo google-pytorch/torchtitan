@@ -103,6 +103,7 @@
   "torchtitan.experiments.tpu.qwen3.tests.test_qwen3_tpu": 13,
   "torchtitan.experiments.tpu.qwen3.tests.test_simple_fsdp_sharding": 7,
   "torchtitan.experiments.tpu.qwen3_5.tests.test_ep_parity_distributed": 1178,
+  "torchtitan.experiments.tpu.qwen3_5.tests.test_fp8_ep_parity_distributed": 480,
   "torchtitan.experiments.tpu.qwen3_5.tests.test_qwen3_5_tpu": 52,
   "torchtitan.experiments.tpu.qwen3_5.tests.test_tokamax_gated_delta": 102,
   "torchtitan.experiments.tpu.qwen3_8.tests.test_qwen3_8_tpu": 15,

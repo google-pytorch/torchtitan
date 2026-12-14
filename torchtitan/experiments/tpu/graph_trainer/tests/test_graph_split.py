@@ -262,6 +262,22 @@ class _AttentionMoEToy(_ToyTransformer):
     self.layers = nn.ModuleList(_AttentionMoELayer() for _ in range(n_layers))
 
 
+
+def _fake_fp8_pre_op():
+  """A test-only op named like the pre-quantized FP8 expert ops (``tt_experts::fp8_*_pre``).
+
+  Not one of the real op names: defining a real one here with a fake schema
+  would collide with ``@pallas.jax_op`` when the FP8 kernels are imported
+  later in the same process.
+  """
+  if not hasattr(torch.ops.tt_experts, "fp8_test_only_pre"):
+    torch.library.define(
+        "tt_experts::fp8_test_only_pre",
+        "(Tensor x, Tensor w1_bf16, Tensor w13_q) -> Tensor",
+    )
+  return torch.ops.tt_experts.fp8_test_only_pre.default
+
+
 class GraphSplitTest(absltest.TestCase):
 
   def _build_toy_model(
@@ -1173,14 +1189,9 @@ class GraphSplitTest(absltest.TestCase):
 
   def test_expert_all_gathers_under_splash_skips_dead_prequant_bf16(self):
     """Non-scan path: a BF16 gather read only by fp8_*_pre is not joined."""
-    if not hasattr(torch.ops.tt_experts, "fp8_paired_grouped_mm_pre"):
-      torch.library.define(
-          "tt_experts::fp8_paired_grouped_mm_pre",
-          "(Tensor x, Tensor w1_bf16, Tensor w13_q) -> Tensor",
-      )
     gm, nodes = self._attention_moe_graph(ep_token_gather=False)
     moe, weight = nodes["moe"], nodes["weight_gather"]
-    moe.target = torch.ops.tt_experts.fp8_paired_grouped_mm_pre.default
+    moe.target = _fake_fp8_pre_op()
     moe.args = (moe.args[0], weight, weight)
     under_splash_lib.apply_expert_all_gathers_under_splash(gm)
     self.assertEmpty(
@@ -1302,12 +1313,7 @@ class GraphSplitTest(absltest.TestCase):
     """1-byte FP8 weights use BF16-equivalent size; dead BF16 prequant inputs are skipped."""
     # Register a lightweight custom op matching the tt_experts::fp8_*_pre naming
     # used by pre-quantized FP8 grouped matmuls.
-    if not hasattr(torch.ops.tt_experts, "fp8_paired_grouped_mm_pre"):
-      torch.library.define(
-          "tt_experts::fp8_paired_grouped_mm_pre",
-          "(Tensor x, Tensor w1_bf16, Tensor w13_q) -> Tensor",
-      )
-    fp8_pre_op = torch.ops.tt_experts.fp8_paired_grouped_mm_pre.default
+    fp8_pre_op = _fake_fp8_pre_op()
 
     graph = torch.fx.Graph()
     act = torch.empty(4, 8, dtype=torch.bfloat16)
@@ -1391,12 +1397,7 @@ class GraphSplitTest(absltest.TestCase):
     alias/detach nodes, and tracing can leave views nobody reads. Neither makes
     the BF16 value live. A real reader (here an add) still does.
     """
-    if not hasattr(torch.ops.tt_experts, "fp8_paired_grouped_mm_pre"):
-      torch.library.define(
-          "tt_experts::fp8_paired_grouped_mm_pre",
-          "(Tensor x, Tensor w1_bf16, Tensor w13_q) -> Tensor",
-      )
-    fp8_pre_op = torch.ops.tt_experts.fp8_paired_grouped_mm_pre.default
+    fp8_pre_op = _fake_fp8_pre_op()
 
     def build(extra_reader):
       graph = torch.fx.Graph()

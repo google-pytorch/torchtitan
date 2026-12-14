@@ -681,6 +681,8 @@ def _with_qwen38_fp8(
       "default",
       "keep_attn",
       "no_offload",
+      "save_gdn_core_hbm",
+      "no_offload_save_gdn_core",
       "save_gdn_core_offload",
       "save_gdn_in_proj",
   )
@@ -767,9 +769,20 @@ def _with_qwen38_fp8(
     cfg.compile.scan_offload = ("layer_input", "layer_output")
   elif hbm_mode == "no_offload":
     cfg.compile.memory_policy = "tpu_selective"
-    cfg.compile.scan_offload = ("layer_input",)
+    cfg.compile.scan_offload = ()
     cfg.compile.scan_offload_min_bytes = 0
     cfg.compile.scan_offload_skip_last_layer_output = False
+  elif hbm_mode == "save_gdn_core_hbm":
+    cfg.compile.scan_offload = ("layer_input", "layer_output")
+    if "gated_delta.core" not in cfg.compile.save_regions:
+      cfg.compile.save_regions = (*cfg.compile.save_regions, "gated_delta.core")
+  elif hbm_mode == "no_offload_save_gdn_core":
+    cfg.compile.memory_policy = "tpu_selective"
+    cfg.compile.scan_offload = ()
+    cfg.compile.scan_offload_min_bytes = 0
+    cfg.compile.scan_offload_skip_last_layer_output = False
+    if "gated_delta.core" not in cfg.compile.save_regions:
+      cfg.compile.save_regions = (*cfg.compile.save_regions, "gated_delta.core")
   elif hbm_mode == "save_gdn_core_offload":
     if "gated_delta.core" not in cfg.compile.save_regions:
       cfg.compile.save_regions = (*cfg.compile.save_regions, "gated_delta.core")
@@ -1251,4 +1264,66 @@ def qwen38_2_4t_a95b_fp8_w4c_bwd_ag_lr1e5_32k_bal():
   cfg = qwen38_2_4t_a95b_fp8_w4c_fp8_bwd_ag_32k_bal()
   for pg in cfg.optimizer.param_groups:
     pg.optimizer_kwargs["lr"] = 1e-5
+  return cfg
+
+
+def _w5b_base(hbm_mode: str = "keep_attn"):
+  """Wave 5b base: k1 champion (rmsnorm2dv2 + fp8pin + efsdp_rs) + configurable hbm_mode."""
+  cfg = _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(),
+      dense_mode="all",
+      fp8_grad_weight=True,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      fp8_lm_head=True,
+      fp8_lm_head_block_size=2048,
+      dual_sc_layout_pin="outer",
+      dual_sc_pin_ops=("ag", "ep_rs", "efsdp_rs"),
+      dual_sc_ep_core_id=0,
+      dual_sc_fsdp_core_id=1,
+      fsdp_group_sizes_auto=True,
+      hbm_mode=hbm_mode,
+      scheduler_smem_limit=115,
+  )
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_RMS_NORM_GATED_2D_IO": "1",
+      "TT_DUAL_SC_LAYOUT_PIN_FP8": "1",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w5b_nooff_32k_bal():
+  """Wave 5b: zero host offload (tpu_selective) on k1 champion."""
+  return _w5b_base(hbm_mode="no_offload")
+
+
+def qwen38_2_4t_a95b_fp8_w5b_gdncore_hbm_32k_bal():
+  """Wave 5b: save gated_delta.core in HBM (kills 414ms GDN remat)."""
+  return _w5b_base(hbm_mode="save_gdn_core_hbm")
+
+
+def qwen38_2_4t_a95b_fp8_w5b_nooff_gdncore_32k_bal():
+  """Wave 5b: zero host offload + save gated_delta.core in HBM."""
+  return _w5b_base(hbm_mode="no_offload_save_gdn_core")
+
+
+def qwen38_2_4t_a95b_fp8_w5b_eprs_sc1_32k_bal():
+  """Wave 5b: split EP Combine RS onto SC1 (EP AG on SC0, EP RS on SC1)."""
+  cfg = _w5b_base(hbm_mode="keep_attn")
+  cfg.env_vars = {**cfg.env_vars, "TT_DUAL_SC_EP_RS_CORE_ID": "1"}
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w5b_eprs_both_32k_bal():
+  """Wave 5b: dynamic SC0/SC1 mutability for EP Combine RS."""
+  cfg = _w5b_base(hbm_mode="keep_attn")
+  cfg.env_vars = {**cfg.env_vars, "TT_DUAL_SC_EP_RS_CORE_ID": "both"}
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w5b_combo_32k_bal():
+  """Wave 5b combo: no_offload + save_gdn_core + EP RS on SC1."""
+  cfg = _w5b_base(hbm_mode="no_offload_save_gdn_core")
+  cfg.env_vars = {**cfg.env_vars, "TT_DUAL_SC_EP_RS_CORE_ID": "1"}
   return cfg

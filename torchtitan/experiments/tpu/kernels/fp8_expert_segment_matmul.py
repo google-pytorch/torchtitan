@@ -284,16 +284,22 @@ def _bwd_dlhs_quant_and_col_amax_kernel(
     valid = meta_ref[0]
     last_tile = meta_ref[1] - 1
     pid = pl.program_id(0)
-    row_base = pid * tile_m
-    is_valid_2d = (
-        row_base + jax.lax.broadcasted_iota(jnp.int32, (tile_m, n_dim), 0)
-    ) < valid
-    is_valid_col = (
-        row_base + jax.lax.broadcasted_iota(jnp.int32, (tile_m, 1), 0)
-    ) < valid
-    dout_clean = jnp.where(is_valid_2d, dout_ref[...].astype(jnp.float32), 0.0)
-    lhs_s = jnp.where(
-        is_valid_col, lhs_scale_ref[...].astype(jnp.float32), 0.0
+    dout_f32 = dout_ref[...].astype(jnp.float32)
+    lhs_f32 = lhs_scale_ref[...].astype(jnp.float32)
+
+    def _mask_tail(pair):
+        d, s = pair
+        row_base = pid * tile_m
+        is_valid_2d = (
+            row_base + jax.lax.broadcasted_iota(jnp.int32, (tile_m, n_dim), 0)
+        ) < valid
+        is_valid_col = (
+            row_base + jax.lax.broadcasted_iota(jnp.int32, (tile_m, 1), 0)
+        ) < valid
+        return jnp.where(is_valid_2d, d, 0.0), jnp.where(is_valid_col, s, 0.0)
+
+    dout_clean, lhs_s = jax.lax.cond(
+        pid == last_tile, _mask_tail, lambda pair: pair, (dout_f32, lhs_f32)
     )
     rhs_s = rhs_scale_ref[0:1, :].astype(jnp.float32)
 
@@ -323,49 +329,64 @@ def _bwd_dlhs_quant_and_col_amax_kernel(
 
 
 def _bwd_drhs_quant_kernel(
-    valid_ref,
+    meta_ref,
     dout_ref,
     lhs_scale_ref,
     inv_drhs_scale_ref,
     drhs_q_ref,
 ):
     tile_m, n_dim = dout_ref.shape
-    valid = valid_ref[0]
-    row_base = pl.program_id(0) * tile_m
-    is_valid_2d = (
-        row_base + jax.lax.broadcasted_iota(jnp.int32, (tile_m, n_dim), 0)
-    ) < valid
-    is_valid_col = (
-        row_base + jax.lax.broadcasted_iota(jnp.int32, (tile_m, 1), 0)
-    ) < valid
-    dout_clean = jnp.where(is_valid_2d, dout_ref[...].astype(jnp.float32), 0.0)
-    lhs_s = jnp.where(
-        is_valid_col, lhs_scale_ref[...].astype(jnp.float32), 0.0
+    valid = meta_ref[0]
+    last_tile = meta_ref[1] - 1
+    pid = pl.program_id(0)
+    dout_f32 = dout_ref[...].astype(jnp.float32)
+    lhs_f32 = lhs_scale_ref[...].astype(jnp.float32)
+
+    def _mask_tail(pair):
+        d, s = pair
+        row_base = pid * tile_m
+        is_valid_2d = (
+            row_base + jax.lax.broadcasted_iota(jnp.int32, (tile_m, n_dim), 0)
+        ) < valid
+        is_valid_col = (
+            row_base + jax.lax.broadcasted_iota(jnp.int32, (tile_m, 1), 0)
+        ) < valid
+        return jnp.where(is_valid_2d, d, 0.0), jnp.where(is_valid_col, s, 0.0)
+
+    dout_clean, lhs_s = jax.lax.cond(
+        pid == last_tile, _mask_tail, lambda pair: pair, (dout_f32, lhs_f32)
     )
     inv_s = inv_drhs_scale_ref[0:1, :].astype(jnp.float32)
     drhs_q_ref[...] = (dout_clean * lhs_s * inv_s).astype(BWD_DTYPE)
 
 
 def _bwd_drhs_from_scaled_kernel(
-    valid_ref,
+    meta_ref,
     scaled_dout_ref,
     inv_drhs_scale_ref,
     drhs_q_ref,
 ):
     tile_m, n_dim = scaled_dout_ref.shape
-    valid = valid_ref[0]
-    row_base = pl.program_id(0) * tile_m
-    is_valid_2d = (
-        row_base + jax.lax.broadcasted_iota(jnp.int32, (tile_m, n_dim), 0)
-    ) < valid
-    val = jnp.where(is_valid_2d, scaled_dout_ref[...].astype(jnp.float32), 0.0)
+    valid = meta_ref[0]
+    last_tile = meta_ref[1] - 1
+    pid = pl.program_id(0)
+    val_f32 = scaled_dout_ref[...].astype(jnp.float32)
+
+    def _mask_tail(v):
+        row_base = pid * tile_m
+        is_valid_2d = (
+            row_base + jax.lax.broadcasted_iota(jnp.int32, (tile_m, n_dim), 0)
+        ) < valid
+        return jnp.where(is_valid_2d, v, 0.0)
+
+    val = jax.lax.cond(pid == last_tile, _mask_tail, lambda v: v, val_f32)
     inv_s = inv_drhs_scale_ref[0:1, :].astype(jnp.float32)
     drhs_q_ref[...] = (val * inv_s).astype(BWD_DTYPE)
 
 
 def _bwd_quant_tile_m(rows: int, n_dim: int, *, swiglu: bool = False) -> int:
     """Chooses row tile size so backward-quant Pallas kernels fit TPU VMEM."""
-    cap = 128 if (n_dim >= 4096 if swiglu else n_dim > 4096) else _BWD_QUANT_TILE_M
+    cap = 256 if (n_dim >= 4096 if swiglu else n_dim > 4096) else 512
     tile_m = min(cap, rows)
     while tile_m > 32 and rows % tile_m != 0:
         tile_m //= 2
@@ -462,7 +483,7 @@ def _quantize_bwd_operands_pallas(
         out_shape=jax.ShapeDtypeStruct((rows, n_dim), BWD_DTYPE),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         name="fp8_bwd_drhs_quant",
-    )(valid_1, dout, lhs_scale_2d, inv_drhs_scale_8)
+    )(meta_2, dout, lhs_scale_2d, inv_drhs_scale_8)
     return dlhs_dout, dlhs_dout_scale, drhs_dout, drhs_dout_scale
 
 
@@ -1136,27 +1157,43 @@ def _swiglu_grad_scaled_and_quant_kernel(
     valid = meta_ref[0]
     last_tile = meta_ref[1] - 1
     pid = pl.program_id(0)
-    row_base = pid * tile_m
-    is_valid_f = (
-        row_base + jax.lax.broadcasted_iota(jnp.int32, (tile_m, num_hidden), 0)
-    ) < valid
-    is_valid_col = (
-        row_base + jax.lax.broadcasted_iota(jnp.int32, (tile_m, 1), 0)
-    ) < valid
 
     gu = gate_up_ref[...]
-    gate = jnp.where(is_valid_f, gu[:, :num_hidden].astype(jnp.float32), 0.0)
-    up = jnp.where(is_valid_f, gu[:, num_hidden:].astype(jnp.float32), 0.0)
-    d_h = jnp.where(is_valid_f, d_hidden_ref[...].astype(jnp.float32), 0.0)
-    rs = jnp.where(is_valid_col, row_scale_ref[...].astype(jnp.float32), 0.0)
-    xs = jnp.where(is_valid_col, x_scale_ref[...].astype(jnp.float32), 0.0)
+    gate_f32 = gu[:, :num_hidden].astype(jnp.float32)
+    up_f32 = gu[:, num_hidden:].astype(jnp.float32)
+    d_h_f32 = d_hidden_ref[...].astype(jnp.float32)
+    rs_f32 = row_scale_ref[...].astype(jnp.float32)
+    xs_f32 = x_scale_ref[...].astype(jnp.float32)
+
+    def _mask_tail(vals):
+        g, u, dh, r, x = vals
+        row_base = pid * tile_m
+        is_valid_f = (
+            row_base
+            + jax.lax.broadcasted_iota(jnp.int32, (tile_m, num_hidden), 0)
+        ) < valid
+        is_valid_col = (
+            row_base + jax.lax.broadcasted_iota(jnp.int32, (tile_m, 1), 0)
+        ) < valid
+        return (
+            jnp.where(is_valid_f, g, 0.0),
+            jnp.where(is_valid_f, u, 0.0),
+            jnp.where(is_valid_f, dh, 0.0),
+            jnp.where(is_valid_col, r, 0.0),
+            jnp.where(is_valid_col, x, 0.0),
+        )
+
+    gate, up, d_h, rs, xs = jax.lax.cond(
+        pid == last_tile,
+        _mask_tail,
+        lambda vals: vals,
+        (gate_f32, up_f32, d_h_f32, rs_f32, xs_f32),
+    )
 
     sig = jax.nn.sigmoid(gate)
     silu_g = gate * sig
     hidden = silu_g * up
-    d_rs_ref[...] = jnp.where(
-        is_valid_col, jnp.sum(d_h * hidden, axis=1, keepdims=True), 0.0
-    )
+    d_rs_ref[...] = jnp.sum(d_h * hidden, axis=1, keepdims=True)
 
     d_u = d_h * rs
     d_gate = d_u * up * sig * (1.0 + gate * (1.0 - sig))
@@ -1296,7 +1333,7 @@ def swiglu_grad_scaled_and_quant(
         out_shape=jax.ShapeDtypeStruct((rows, two_f), BWD_DTYPE),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         name="fp8_swiglu_drhs_quant",
-    )(valid_1, d_gu_scaled, inv_drhs_scale_8)
+    )(meta_2, d_gu_scaled, inv_drhs_scale_8)
     return d_row_scale, dlhs_q, dlhs_scale, drhs_q, drhs_scale
 def swiglu_w2_fwd(
     gate_up,
@@ -2143,7 +2180,7 @@ _fp8_swiglu_rs_pre_fwd.register_autograd(
 def _quantize_tokens_rowwise_jax(
     x: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
-    """Row-wise absmax e4m3 quantization: ``(x_q_i8 [T, D] i8, scale [T] f32)``."""
+    """Row-wise absmax e4m3 quantization: ``(x_q [T, D] e4m3, scale [T] f32)``."""
     rows, cols = x.shape
     if rows >= 8 and rows % 8 == 0 and cols % 128 == 0:
         from torchtitan.experiments.tpu.kernels import fp8_linear
@@ -2151,19 +2188,17 @@ def _quantize_tokens_rowwise_jax(
         x_q, x_scale = fp8_linear.row_quantize(x, FWD_DTYPE)
     else:
         x_q, x_scale = _quantize(x, FWD_DTYPE, axis=1)
-    return _to_i8(x_q), x_scale.reshape(-1)
+    return x_q, x_scale.reshape(-1)
 
 
 def quantize_tokens_rowwise(
     x: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantizes ``x [T, D]`` row-wise to ``(int8-bitcast e4m3 [T, D], FP32 scale [T])``.
+    """Quantizes ``x [T, D]`` row-wise to ``(e4m3 [T, D], FP32 scale [T])``.
 
     Squeezes the trailing scale axis to 1D so an EP all-gather of scales avoids
-    TPU ``1 -> 128`` lane padding, and bitcasts the e4m3 bytes to ``int8`` so
-    EP collectives, Pallas gathers, and pipeline barriers stay on 1-byte int8
-    (matching pre-quantized weights). Uses the exact same absmax formula as
-    `_quantize(..., axis=1)` in W1/W3.
+    TPU ``1 -> 128`` lane padding, and keeps native ``float8_e4m3fn`` so TPU
+    avoids ``s8 <-> f8`` bitcast-copy overhead on the gathered token buffer.
     """
     x_det = x.detach()
     if x_det.device.type == "tpu":
@@ -2172,7 +2207,7 @@ def quantize_tokens_rowwise(
     amax = x_f32.abs().amax(dim=-1, keepdim=True)
     fp8_max = float(jnp.finfo(FWD_DTYPE).max)
     scale = torch.clamp(amax / fp8_max, min=fp8_scale.MIN_SCALE)
-    return (x_f32 / scale).to(torch.float8_e4m3fn).view(torch.int8), scale.reshape(-1)
+    return (x_f32 / scale).to(torch.float8_e4m3fn), scale.reshape(-1)
 
 
 def paired_gmm_fwd_pre_lhs(
@@ -3492,7 +3527,7 @@ def _fp8_moe_mlp_lhs_pre_fwd(
         gate_up.dtype,
         use_gmm_v2=True,
     )
-    return out, gate_up, _to_i8(h_q), h_scale_eff
+    return out, gate_up, h_q, h_scale_eff
 
 
 def _moe_mlp_lhs_pre_setup_context(ctx, inputs, output):

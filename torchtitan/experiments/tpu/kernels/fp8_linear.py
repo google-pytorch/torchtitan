@@ -295,6 +295,8 @@ def _to_i8(x: jax.Array) -> jax.Array:
 
 
 def _from_i8(x: jax.Array) -> jax.Array:
+    if x.dtype == FWD_DTYPE:
+        return x
     return jax.lax.bitcast_convert_type(x, FWD_DTYPE)
 
 
@@ -349,7 +351,7 @@ def _fp8_linear_pre_op(
     """Pre-quantized FP8 linear fwd (``w`` is ignored so XLA DCE drops BF16 AG)."""
     del w
     y, x_q, x_scale = fp8_linear_fwd_pre(x, w_q, w_scale)
-    return y, _to_i8(x_q), x_scale
+    return y, x_q, x_scale
 
 
 @pallas.jax_op("tt_fp8::linear_pre_bwd")

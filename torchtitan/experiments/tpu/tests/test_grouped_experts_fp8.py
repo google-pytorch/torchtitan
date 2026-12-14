@@ -262,6 +262,91 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     )
     self.assertTrue(bool((seen["lhs_q"][512:].view(torch.uint8) == 0).all()))
 
+  def test_quantize_token_all_gather_warns_about_fused_lhs_quant(self):
+    from dataclasses import dataclass
+    from torchtitan.experiments.tpu.components import expert_parallel
+    from torchtitan.experiments.tpu.components.token_dispatcher import (
+        TpuAllToAllTokenDispatcher,
+        TpuRoutedExperts,
+    )
+    from torchtitan.protocols.module import Module
+
+    @dataclass(kw_only=True)
+    class _ToyModelCfg(Module.Config):
+      layers: list
+
+    def model(fused_lhs_quant):
+      return _ToyModelCfg(
+          layers=[
+              TpuRoutedExperts.Config(
+                  inner_experts=_fp8_experts_config(
+                      fp8_w13_fused_lhs_quant=fused_lhs_quant
+                  ),
+                  token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+                      num_experts=4, top_k=2
+                  ),
+              )
+              for _ in range(3)
+          ]
+      )
+
+    # With fp8_w13_fused_lhs_quant the pre-quantized rows replace the
+    # in-kernel quantization: one warning for the whole model, no error.
+    with mock.patch.object(expert_parallel.logger, "warning") as warning:
+      cfg = model(fused_lhs_quant=True)
+      expert_parallel.use_expert_parallel(
+          cfg, ep_degree=2, quantize_token_all_gather=True
+      )
+    self.assertEqual(warning.call_count, 1)
+    self.assertIn("fp8_w13_fused_lhs_quant", warning.call_args[0][0])
+    self.assertIn("512", warning.call_args[0][0])
+    for routed in cfg.layers:
+      self.assertTrue(routed.token_dispatcher.ep_quantize_token_all_gather)
+      self.assertTrue(routed.inner_experts.fp8_w13_fused_lhs_quant)
+
+    # Neither the flag alone nor fused_lhs_quant alone warns.
+    for fused_lhs_quant, quantize in ((False, True), (True, False)):
+      with mock.patch.object(expert_parallel.logger, "warning") as warning:
+        expert_parallel.use_expert_parallel(
+            model(fused_lhs_quant=fused_lhs_quant),
+            ep_degree=2,
+            quantize_token_all_gather=quantize,
+        )
+      warning.assert_not_called()
+
+  def test_quantize_token_all_gather_with_non_roe_transport_raises_at_build(self):
+    from dataclasses import dataclass
+    from torchtitan.experiments.tpu.components.expert_parallel import (
+        use_expert_parallel,
+    )
+    from torchtitan.experiments.tpu.components.token_dispatcher import (
+        TpuAllToAllTokenDispatcher,
+        TpuRoutedExperts,
+    )
+    from torchtitan.protocols.module import Module
+
+    @dataclass(kw_only=True)
+    class _ToyModelCfg(Module.Config):
+      routed: TpuRoutedExperts.Config
+
+    for transport in ("all_to_all", "ragged_all_to_all"):
+      cfg = _ToyModelCfg(
+          routed=TpuRoutedExperts.Config(
+              inner_experts=_fp8_experts_config(),
+              token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+                  num_experts=4, top_k=2
+              ),
+          )
+      )
+      use_expert_parallel(
+          cfg,
+          ep_degree=2,
+          ep_transport=transport,
+          quantize_token_all_gather=True,
+      )
+      with self.assertRaisesRegex(ValueError, "Ring-of-Experts token"):
+        cfg.routed.token_dispatcher.build()
+
 
 if __name__ == "__main__":
   absltest.main()

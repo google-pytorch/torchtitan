@@ -173,7 +173,11 @@ class TpuGroupedExperts(GroupedExperts):
         ] = ((512, 0, 0), (512, 0, 0), (512, 768, 0))
         # Quantize the routed rows inside the W1/W3 forward GEMM (tokamax
         # GMM v2) instead of in standalone XLA amax/cast passes. Needs an
-        # FP8 x FP8 MXU (v7x); GMM v2 rejects it on earlier TPUs.
+        # FP8 x FP8 MXU (v7x); GMM v2 rejects it on earlier TPUs. Rows that
+        # arrive pre-quantized from the dispatcher
+        # (`ep_quantize_token_all_gather`) skip it: they are already e4m3 with
+        # one scale per row, and W1/W3 use those instead of GMM v2's
+        # per-512-K-block scales.
         fp8_w13_fused_lhs_quant: bool = False
         # Under the scan's FSDP, quantize each rank's shard of the expert
         # weights (with the global per-column scale) and all-gather FP8
@@ -800,8 +804,8 @@ class TpuGroupedExperts(GroupedExperts):
         ``row_scale_R`` multiplies each hidden row (in FP32, before its FP8
         quantization) ahead of W2, as the BF16 path does. ``lhs_q_RD``
         (``float8_e4m3fn``) and ``lhs_scale_R``, when passed from a quantized
-        token dispatch, skip W1/W3's LHS quantization and use ``x_RD`` only
-        to route dInput.
+        token dispatch, skip W1/W3's LHS quantization (and
+        ``fp8_w13_fused_lhs_quant``) and use ``x_RD`` only to route dInput.
         """
         # Imported lazily: the FP8 kernels pull in tokamax and register custom
         # ops, which costs host memory in every process that imports this

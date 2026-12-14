@@ -185,13 +185,13 @@ class _RoEQuantizedSortGather(torch.autograd.Function):
   """FP8 RoE token gather in forward; BF16 gather-reduce in backward.
 
   ``x_all_q`` (``float8_e4m3fn``) and ``x_all_scale_G`` (FP32) are
-  non-differentiable; the gathered rows stay ``float8_e4m3fn`` too.
-  ``lhs_carrier`` (BF16 ``[cap, D]``) is unread in forward by the
-  pre-quantized-LHS FP8 grouped matmul (so XLA DCE drops its allocation) and
-  carries BF16 ``dInput`` back into ``_roe_gather_bwd``. The resulting
-  gathered-layout gradient goes to ``x_grad_carrier`` (from
-  ``_EpGradReduceScatterCarrier``), whose backward runs the EP
-  reduce-scatter.
+  non-differentiable; the gathered rows stay ``float8_e4m3fn`` too. The routed
+  ``lhs_carrier`` (BF16 ``[cap, D]``) is a zero-stride expanded scalar, like
+  ``x_grad_carrier``: the pre-quantized-LHS FP8 grouped matmul never reads
+  it, so it needs no storage, and it carries BF16 ``dInput`` back into
+  ``_roe_gather_bwd``. The resulting gathered-layout gradient goes to
+  ``x_grad_carrier`` (from ``_EpGradReduceScatterCarrier``), whose backward
+  runs the EP reduce-scatter.
   """
 
   @staticmethod
@@ -230,7 +230,7 @@ class _RoEQuantizedSortGather(torch.autograd.Function):
         x_all_scale_G, token_ids_sorted_cap, start_count_2
     )
     hidden_dim = math.prod(x_grad_carrier.shape[1:])
-    lhs_carrier = x_grad_carrier.new_empty((cap, hidden_dim))
+    lhs_carrier = x_grad_carrier.new_zeros(()).expand(cap, hidden_dim)
     ctx.mark_non_differentiable(routed_q, routed_scale)
     # Autograd would otherwise hand backward zero gradients for the
     # non-differentiable FP8 rows, and torch_tpu cannot build FP8 zeros.
@@ -1150,7 +1150,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # "ring_of_experts" + FP8 grouped experts only: quantize tokens row-wise to
     # e4m3 + 1D FP32 scale before the EP all-gather, gather in e4m3, and pass
     # pre-quantized LHS straight into W1/W3. Backward stays BF16. The rows
-    # stay `float8_e4m3fn` from the quantization to the GEMM.
+    # stay `float8_e4m3fn` from the quantization to the GEMM. Only the
+    # Ring-of-Experts all-gather is quantized, so an explicit
+    # "all_to_all" / "ragged_all_to_all" transport raises, and "auto" warns
+    # once when it resolves to one of them. With `fp8_w13_fused_lhs_quant` on
+    # the experts, W1/W3 take these per-row scales instead of the in-kernel
+    # per-512-K-block ones (see `use_expert_parallel`).
     ep_quantize_token_all_gather: bool = False
 
   def __init__(self, config: Config):
@@ -1196,6 +1201,16 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.ragged_uninitialized_buffers = config.ragged_uninitialized_buffers
     self.ragged_3d_tokens = config.ragged_3d_tokens
     self.ep_quantize_token_all_gather = config.ep_quantize_token_all_gather
+    if self.ep_quantize_token_all_gather and config.ep_transport in (
+        "all_to_all",
+        "ragged_all_to_all",
+    ):
+      raise ValueError(
+          "ep_quantize_token_all_gather quantizes the Ring-of-Experts token"
+          f" all-gather, which ep_transport={config.ep_transport!r} does not"
+          " run; use ep_transport='ring_of_experts' or 'auto'"
+      )
+    self._warned_unquantized_transport = False
     self._scale_before_down_proj = False
     self._ep_rank_holder_ref: weakref.ReferenceType | None = None
     self._ep_local_rank_buf: torch.Tensor | None = None
@@ -2044,6 +2059,32 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     return self.combine_roe_rs(partial_GD, x_TD)
 
   @annotate_fn({"EP": "dispatch"})
+  def _warn_unquantized_token_transport(self, transport: str) -> None:
+    """Warns once that ``transport`` leaves the tokens unquantized.
+
+    ``ep_quantize_token_all_gather`` quantizes only the Ring-of-Experts token
+    all-gather. An explicit non-RoE transport raises at construction, but
+    "auto" picks per shape (RoE needs ``ep_size <= top_k``, a TPU and
+    ``hidden_dim % 128 == 0``), and an unset transport runs upstream's
+    all-to-all, so those dispatch BF16 tokens with only this warning.
+    """
+    if not self.ep_quantize_token_all_gather or (
+        self._warned_unquantized_transport
+    ):
+      return
+    # Dynamo cannot trace the attribute write or the logger call; make_fx and
+    # eager run them as Python.
+    if torch.compiler.is_compiling():
+      return
+    self._warned_unquantized_transport = True
+    logger.warning(
+        "ep_quantize_token_all_gather has no effect: ep_transport=%r resolved"
+        " to %r, which dispatches BF16 tokens; only the Ring-of-Experts token"
+        " all-gather is quantized.",
+        self.ep_transport,
+        transport,
+    )
+
   def dispatch(
       self,
       x_TD: torch.Tensor,
@@ -2079,6 +2120,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       )
       return routed_input_RD, num_local_tokens_per_expert_E, metadata
     if self.ep_mesh is None or self.ep_transport == "all_to_all":
+      if self.ep_mesh is not None:
+        self._warn_unquantized_token_transport("all_to_all")
       return super().dispatch(
           x_TD,
           topk_scores_TK,
@@ -2094,6 +2137,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       )
     ep_size = self.ep_mesh.size()
     resolved_transport = self._resolve_ep_transport(ep_size, x_TD)
+    if resolved_transport != "ring_of_experts":
+      self._warn_unquantized_token_transport(resolved_transport)
 
     if resolved_transport == "ring_of_experts":
       roe_kwargs = {}

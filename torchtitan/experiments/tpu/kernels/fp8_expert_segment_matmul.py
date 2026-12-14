@@ -1436,6 +1436,10 @@ def fp8_paired_segment_matmul_pallas_2d(
     ``lhs_q``/``lhs_scale`` (``float8_e4m3fn`` rows and their per-row FP32
     scales, from `quantize_tokens_rowwise` before the token all-gather)
     replace quantizing ``lhs``; ``lhs`` then only carries the input gradient.
+    ``fused_lhs_quant`` does not apply to them: the rows are already e4m3 with
+    one scale per row over the whole K, the scaling of
+    ``fused_lhs_quant=False``, whereas GMM v2's in-kernel quantizer needs the
+    BF16 rows to take a scale per 512-wide K block.
     """
     if lhs_q is not None:
         if lhs_scale is None:

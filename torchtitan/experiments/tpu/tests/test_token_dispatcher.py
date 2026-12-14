@@ -1644,7 +1644,7 @@ def _quantized_sort_gather(carrier, x_all_q, scale_G, ids, start_count_2):
     )
 
 
-def test_roe_quantized_sort_gather_keeps_float8_rows():
+def test_roe_quantized_sort_gather_keeps_float8_rows_and_a_storage_free_carrier():
     from torchtitan.experiments.tpu.components import token_dispatcher as td
 
     g, d, cap, count = 12, 256, 16, 10
@@ -1660,7 +1660,9 @@ def test_roe_quantized_sort_gather_keeps_float8_rows():
         routed, rows_q, rows_scale = _quantized_sort_gather(
             carrier, x_q, scale, ids, start_count_2
         )
+        # The routed carrier has the routed rows' shape but no storage.
         assert routed.shape == (cap, d)
+        assert routed.stride() == (0, 0)
         assert routed.dtype == torch.bfloat16
         assert routed.requires_grad
         # The gathered rows stay float8_e4m3fn: no int8 anywhere.
@@ -1684,6 +1686,28 @@ def test_roe_quantized_sort_gather_keeps_float8_rows():
     ]
     expected = torch.zeros(g, d).index_add(0, valid_ids, grad[:count].float())
     torch.testing.assert_close(x.grad, expected.to(torch.bfloat16))
+
+
+def test_roe_quantized_sort_gather_without_grad_skips_the_backward():
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    g, d, cap = 8, 128, 8
+    x = torch.randn(g, d, dtype=torch.bfloat16)  # Needs no gradient.
+    carrier = td._EpGradReduceScatterCarrier.apply(x, None, None)
+    assert not carrier.requires_grad
+    calls = []
+    with mock.patch.dict(sys.modules, {_RAGGED_GATHER_TC: _fake_roe_gather_kernels(calls)}):
+        routed, rows_q, _ = _quantized_sort_gather(
+            carrier,
+            torch.randn(g, d).to(torch.float8_e4m3fn),
+            torch.ones(g),
+            torch.arange(cap, dtype=torch.int32),
+            torch.tensor([0, cap], dtype=torch.int32),
+        )
+    assert not routed.requires_grad
+    assert routed.stride() == (0, 0)
+    assert rows_q.dtype == torch.float8_e4m3fn
+    assert [c[0] for c in calls] == ["fwd"]
 
 
 def test_quantize_tokens_rowwise_returns_float8_rows_on_cpu():
@@ -1719,3 +1743,85 @@ def test_pad_fp8_rows_keeps_float8_and_appends_zero_rows():
     assert padded.shape == (16, 256)
     assert torch.equal(padded[:6].view(torch.uint8), x_q.view(torch.uint8))
     assert bool((padded[6:].view(torch.uint8) == 0).all())
+
+
+@pytest.mark.parametrize("ep_transport", ["all_to_all", "ragged_all_to_all"])
+def test_quantize_token_all_gather_rejects_non_roe_transports(ep_transport):
+    config = TpuAllToAllTokenDispatcher.Config(
+        num_experts=8,
+        top_k=2,
+        ep_transport=ep_transport,
+        ep_quantize_token_all_gather=True,
+    )
+    with pytest.raises(ValueError, match="ep_quantize_token_all_gather"):
+        config.build()
+
+
+@pytest.mark.parametrize("ep_transport", [None, "auto", "ring_of_experts"])
+def test_quantize_token_all_gather_accepts_roe_capable_transports(ep_transport):
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=8,
+        top_k=2,
+        ep_transport=ep_transport,
+        ep_quantize_token_all_gather=True,
+    ).build()
+    assert dispatcher.ep_quantize_token_all_gather
+
+
+def test_quantize_token_all_gather_warns_once_on_upstream_all_to_all():
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    # Unset transport, never passed through `use_expert_parallel`: upstream's
+    # all-to-all dispatches BF16 tokens.
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=8, top_k=2, ep_quantize_token_all_gather=True
+    ).build()
+    dispatcher.ep_mesh = _FakeEpMesh(2)
+    x = torch.randn(4, 128)
+    sentinel = object()
+    with (
+        mock.patch.object(
+            AllToAllTokenDispatcher, "dispatch", return_value=sentinel
+        ),
+        mock.patch.object(td.logger, "warning") as warning,
+    ):
+        for _ in range(2):
+            assert dispatcher.dispatch(x, None, None, None) is sentinel
+    assert warning.call_count == 1
+    assert "ep_quantize_token_all_gather has no effect" in warning.call_args[0][0]
+    assert warning.call_args[0][2] == "all_to_all"
+
+
+def test_quantize_token_all_gather_warns_when_auto_picks_ragged():
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=8,
+        top_k=2,
+        ep_transport="auto",
+        ep_quantize_token_all_gather=True,
+    ).build()
+    dispatcher.ep_mesh = _FakeEpMesh(2)
+    holder = torch.nn.Module()
+    dispatcher.bind_ep_rank_holder(holder)
+    x = torch.randn(4, 128)  # On CPU, "auto" cannot pick Ring-of-Experts.
+
+    class _Stop(Exception):
+        pass
+
+    with (
+        mock.patch.object(dispatcher, "_local_reorder", side_effect=_Stop),
+        mock.patch.object(td.logger, "warning") as warning,
+    ):
+        for _ in range(2):
+            with pytest.raises(_Stop):
+                dispatcher.dispatch(x, None, None, None)
+    assert warning.call_count == 1
+    assert warning.call_args[0][1:] == ("auto", "ragged_all_to_all")
+
+    # Without the flag there is nothing to warn about.
+    dispatcher.ep_quantize_token_all_gather = False
+    dispatcher._warned_unquantized_transport = False
+    with mock.patch.object(td.logger, "warning") as warning:
+        dispatcher._warn_unquantized_token_transport("ragged_all_to_all")
+    warning.assert_not_called()

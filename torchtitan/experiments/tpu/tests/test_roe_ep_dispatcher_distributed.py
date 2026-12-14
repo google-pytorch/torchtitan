@@ -608,8 +608,9 @@ def _run_roe_quantized_token_ag(device, rank, world_size, roe_3d_tokens):
     (kernels faked as in ``_run_roe_3d_vs_2d_tokens``) and checks that the
     tokens cross the EP all-gather and the row gather as ``float8_e4m3fn``,
     with no BF16 token all-gather, that the experts get the e4m3 rows and
-    scales of the globally quantized tokens through the metadata, and that
-    the token gradient matches the BF16 dispatch's (the backward stays BF16).
+    scales of the globally quantized tokens through the metadata next to a
+    storage-free routed carrier, and that the token gradient matches the
+    BF16 dispatch's (the backward stays BF16).
     """
     from torchtitan.experiments.tpu.components import token_dispatcher as td
     from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
@@ -678,11 +679,12 @@ def _run_roe_quantized_token_ag(device, rank, world_size, roe_3d_tokens):
     ), gathered
     assert ("gather_q", _token_shape(total_tokens, dim, roe_3d_tokens)) in layouts
     # The experts' rows: float8_e4m3fn, bit-equal to the globally quantized
-    # tokens; the routed carrier has their shape.
+    # tokens; the routed carrier has their shape and no storage.
     assert isinstance(metadata, TpuRoEDispatchMetadata)
     rows_q, rows_scale = metadata.lhs_q_RD, metadata.lhs_scale_R
     assert rows_q.dtype == torch.float8_e4m3fn, rows_q.dtype
     assert tuple(routed.shape) == tuple(rows_q.shape) == (rows_q.shape[0], dim)
+    assert routed.stride() == (0, 0), routed.stride()
     count = int(metadata.valid_count)
     ids = metadata.token_indices_experts_sorted_N[:count].long()
     q_all, scale_all = quantize_tokens_rowwise(global_x)

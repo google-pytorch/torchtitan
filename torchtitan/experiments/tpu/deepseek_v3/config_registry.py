@@ -1113,3 +1113,31 @@ def deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy() -> (
   return _with_fp8_grad_tokens(
       deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm()
   )
+
+
+def _with_fused_output_quant(
+    config: TpuGraphTrainer.Config,
+) -> TpuGraphTrainer.Config:
+  """The MLA kernel writes its output in e4m3 itself (``TT_MLA_FUSED_OQ``)."""
+  config.env_vars = tpu_flags.merge_flags(
+      config.env_vars, {"TT_MLA_FUSED_OQ": "1"}
+  )
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_stack1_fp8bwd_rsm_fp8dy_oq() -> (
+    TpuGraphTrainer.Config
+):
+  """``..._stack1_fp8bwd_rsm_fp8dy`` with ``_with_fused_output_quant``."""
+  return _with_fused_output_quant(
+      deepseek_v3_671b_fsdp_scan_ep16_4x8x8_stack1_fp8bwd_rsm_fp8dy()
+  )
+
+
+def deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy_oq() -> (
+    TpuGraphTrainer.Config
+):
+  """``..._proxy_..._fp8dy`` with ``_with_fused_output_quant``."""
+  return _with_fused_output_quant(
+      deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy()
+  )

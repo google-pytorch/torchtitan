@@ -100,6 +100,10 @@ class TPUConfig:
   # W1/W3 dX GEMM writes straight into token order (fused top-k sum) in the
   # backward. None keeps the dispatcher's setting.
   ep_roe_fp8_fused_dx_combine: bool | None = None
+  # With ep_roe_fp8_direct (packed tokens): gather the routed e4m3 rows with
+  # ragged_gather_unpack_e4m3_tc, which unpacks them in VMEM, so the W1/W3 GEMM
+  # skips its XLA unpack. None keeps the dispatcher's setting.
+  ep_roe_fp8_gather_unpack: bool | None = None
   # With ep_roe_fp8_fused_combine: True fuses the combine's backward row gather
   # into the W2 backward kernel (dY scaled per 256-row tile; changes numerics
   # slightly). None keeps the dispatcher's setting (default: separate gather).

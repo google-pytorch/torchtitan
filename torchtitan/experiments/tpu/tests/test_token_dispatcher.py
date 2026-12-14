@@ -1093,23 +1093,16 @@ def _fp8_chunked_overflow_routed_experts():
   return routed
 
 
-def test_fp8_experts_refuse_chunked_overflow_under_ep_at_parallelize():
-  routed = _fp8_chunked_overflow_routed_experts()
-  with mock.patch(
-      "torchtitan.models.common.moe.RoutedExperts.parallelize"
-  ) as parent_parallelize:
-    with pytest.raises(NotImplementedError, match="ep_overflow_mode='chunked'"):
-      routed.parallelize(_parallel_dims_with_ep(has_ep=True))
-  parent_parallelize.assert_not_called()
-
-
-def test_fp8_experts_allow_chunked_overflow_without_ep_at_parallelize():
-  routed = _fp8_chunked_overflow_routed_experts()
-  with mock.patch(
-      "torchtitan.models.common.moe.RoutedExperts.parallelize"
-  ) as parent_parallelize:
-    routed.parallelize(_parallel_dims_with_ep(has_ep=False))
-  parent_parallelize.assert_called_once()
+def test_fp8_experts_allow_chunked_overflow_under_ep_at_parallelize():
+  # The overflow tail dequantizes the FP8 weights in its loop, so FP8 experts
+  # and the chunked overflow agree on precision under EP.
+  for has_ep in (True, False):
+    routed = _fp8_chunked_overflow_routed_experts()
+    with mock.patch(
+        "torchtitan.models.common.moe.RoutedExperts.parallelize"
+    ) as parent_parallelize:
+      routed.parallelize(_parallel_dims_with_ep(has_ep=has_ep))
+    parent_parallelize.assert_called_once()
 
 
 def test_scale_before_down_proj_allows_ep1_parallelize():

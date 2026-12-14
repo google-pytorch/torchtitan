@@ -1437,3 +1437,35 @@ def qwen38_2_4t_a95b_fp8_w6_lineage_8k_32k_bal():
       "TT_LINEAGE_MOE_ACT_SCALE_LOG2": "-4",
   }
   return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w5b_mtflags_keepattn_32k_bal():
+  """Wave 5b: MaxText concurrent SC flags + unpinned EP RS on keep_attn (78.85 GiB base)."""
+  cfg = _w5b_base(hbm_mode="keep_attn", fp8_bwd_ag=True, maxtext_sc_flags=True)
+  cfg.env_vars = {**cfg.env_vars, "TT_DUAL_SC_EP_RS_CORE_ID": "unpin"}
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w6_lineage_mtflags_keepattn_32k_bal():
+  """Wave 6: Lineage fused gmmv2 MoE + MaxText concurrent SC flags + unpinned EP RS + keep_attn."""
+  cfg = _w5b_base(hbm_mode="keep_attn", fp8_bwd_ag=True, maxtext_sc_flags=True)
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_DUAL_SC_EP_RS_CORE_ID": "unpin",
+      "TT_LINEAGE_MOE_GMMV2": "1",
+      "TT_LINEAGE_MOE_ACT_SCALE_LOG2": "-4",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w6_lineage_offlo_mtflags_32k_bal():
+  """Wave 6: Lineage fused gmmv2 MoE + MaxText SC flags + offload layer_output only (~86 GiB)."""
+  cfg = _w5b_base(hbm_mode="keep_attn", fp8_bwd_ag=True, maxtext_sc_flags=True)
+  cfg.compile.scan_offload = ("layer_output",)
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_DUAL_SC_EP_RS_CORE_ID": "unpin",
+      "TT_LINEAGE_MOE_GMMV2": "1",
+      "TT_LINEAGE_MOE_ACT_SCALE_LOG2": "-4",
+  }
+  return cfg

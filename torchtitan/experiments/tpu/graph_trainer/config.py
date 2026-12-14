@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 GraphTrainerFSDPBarrierPolicy = Literal["none", "prefetch", "interleave"]
 BackwardPartitionMode = Literal["none", "by_layer", "fsdp_pipeline"]
 PipelinedCollective = Literal["ag", "rs"]
-DualScPinOp = Literal["ag", "rs", "ep_rs"]
+DualScPinOp = Literal["ag", "rs", "ep_rs", "efsdp_rs"]
 DualScLayoutPin = Literal["off", "outer", "both"]
 # This extends TPUTrainer's optimizer_compile modes with joint-graph execution.
 TpuGraphTrainerOptimizerCompileMode = Literal[

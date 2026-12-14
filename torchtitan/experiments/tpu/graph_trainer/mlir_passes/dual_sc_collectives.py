@@ -201,6 +201,7 @@ class DualScPinConfig:
   pin_ag: bool = True
   pin_rs: bool = True
   pin_ep_rs: bool = False
+  pin_efsdp_rs: bool = False
   offload_small_ep_rs: bool = False
   layout_pin: str = "off"
   layout_pin_min_bytes: int = 2 * 1024 * 1024
@@ -232,6 +233,7 @@ class DualScPinConfig:
         pin_ag="ag" in ops,
         pin_rs="rs" in ops,
         pin_ep_rs="ep_rs" in ops,
+        pin_efsdp_rs="efsdp_rs" in ops,
         offload_small_ep_rs=config.offload_small_ep_rs,
         layout_pin=config.layout_pin,
         layout_pin_min_bytes=config.layout_pin_min_bytes,
@@ -254,6 +256,7 @@ class DualScMeshGroups:
 
   ep_replica_groups: frozenset[frozenset[int]] | None = None
   fsdp_group_sizes: frozenset[int] = frozenset()
+  efsdp_group_size: int | None = None
 
 
 def _mesh_axis_groups(mesh, axis_name: str) -> list[list[int]] | None:
@@ -285,6 +288,7 @@ def _derive_mesh_groups(
   w = len(rank_to_partition)
   ep_groups = None
   fsdp_sizes = {w} if w > 1 else set()
+  efsdp_size = None
   sparse_mesh = global_meshes.get("sparse")
   dense_mesh = global_meshes.get("dense")
   try:
@@ -296,7 +300,8 @@ def _derive_mesh_groups(
         )
       efsdp_rows = _mesh_axis_groups(sparse_mesh, "efsdp")
       if efsdp_rows and len(efsdp_rows[0]) > 1:
-        fsdp_sizes.add(len(efsdp_rows[0]))
+        efsdp_size = len(efsdp_rows[0])
+        fsdp_sizes.add(efsdp_size)
     if dense_mesh is not None:
       dp_rows = _mesh_axis_groups(dense_mesh, "dp_shard")
       if dp_rows and len(dp_rows[0]) > 1:
@@ -309,7 +314,9 @@ def _derive_mesh_groups(
     )
     return DualScMeshGroups()
   return DualScMeshGroups(
-      ep_replica_groups=ep_groups, fsdp_group_sizes=frozenset(fsdp_sizes)
+      ep_replica_groups=ep_groups,
+      fsdp_group_sizes=frozenset(fsdp_sizes),
+      efsdp_group_size=efsdp_size,
   )
 
 
@@ -1024,6 +1031,7 @@ def _rewrite_dual_sc_collectives_ir(
   pin_config = _resolve_pin_config(config)
   stats = _empty_stats(pin_config)
   ep_groups = mesh_groups.ep_replica_groups if mesh_groups else None
+  efsdp_size = mesh_groups.efsdp_group_size if mesh_groups else None
   fsdp_sizes = pin_config.fsdp_group_sizes
   if (
       pin_config.fsdp_group_sizes_auto
@@ -1052,6 +1060,7 @@ def _rewrite_dual_sc_collectives_ir(
         op_kind == "reduce_scatter"
         and not pin_config.pin_rs
         and not pin_config.pin_ep_rs
+        and not pin_config.pin_efsdp_rs
         and not can_small_ep_rs
     ):
       continue
@@ -1090,8 +1099,16 @@ def _rewrite_dual_sc_collectives_ir(
       fn_counter += 1
       stats["sc_small_ep_rs"] += 1
     else:
+      is_efsdp_rs = (
+          pin_config.pin_efsdp_rs
+          and not is_ep
+          and efsdp_size is not None
+          and group_size == efsdp_size
+      )
       if op_kind == "reduce_scatter" and not (
-          pin_config.pin_rs or (pin_config.pin_ep_rs and is_ep)
+          pin_config.pin_rs
+          or (pin_config.pin_ep_rs and is_ep)
+          or is_efsdp_rs
       ):
         continue
       if max_bytes < pin_config.min_bytes or (

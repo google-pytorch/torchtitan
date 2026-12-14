@@ -1903,6 +1903,73 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                             msg=f"period={period} mode={mode} pos={pos} param={k}",
                         )
 
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_pure_sc_tc_passes_extra_gathered_tensors_to_tc_stage(self):
+        """Mode 3 hands what the AG stage returns past (x, scores, ids) to the TC stage.
+
+        Each AG call divides its tokens by a new power of 2 and returns that
+        power as an extra tensor; the TC stage multiplies by it. The output
+        matches the unpipelined blocks only if each microbatch's extra reaches
+        its own TC stage.
+        """
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+            _run_moe_pipelined_layers,
+        )
+
+        extras_sent, extras_seen = [], []
+
+        def dispatch_ag_with_extra(routed, x_TD, scores_TK, ids_TK):
+            extra = torch.full((), 2.0 ** (len(extras_sent) + 1))
+            extras_sent.append(extra)
+            return x_TD / extra, scores_TK, ids_TK, extra
+
+        def gather_experts_reduce_with_extra(
+            routed, x_all_GD, scores_all_GK, _ids, _x_TD, extra, *, experts_params=None
+        ):
+            extras_seen.append(extra)
+            return routed._apply_routed(
+                x_all_GD * extra, scores_all_GK, experts_params=experts_params
+            )
+
+        block_cls = self._make_generic_moe_block_cls()
+        torch.manual_seed(0)
+        dim = 8
+        templates = [block_cls(dim) for _ in range(2)]
+        layer_params = [
+            {k: v.detach().clone() for k, v in t.named_parameters()}
+            for t in templates
+        ]
+        x = torch.randn(TOKENS, dim)
+        h_ref = x
+        for pos, t in enumerate(templates):
+            h_ref = torch.func.functional_call(t, layer_params[pos], (h_ref,))
+        for t in templates:
+            routed = t.moe.routed_experts
+            routed.ep_dispatch_ag_stage = functools.partial(
+                dispatch_ag_with_extra, routed
+            )
+            routed.ep_gather_experts_reduce_stage = functools.partial(
+                gather_experts_reduce_with_extra, routed
+            )
+        with (
+            set_unflatten_seq_len(SEQ_LEN),
+            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
+        ):
+            plan = _prepare_moe_pipeline(templates, x, ())
+            self.assertTrue(plan.pure_sc_tc)
+            h = _run_moe_pipelined_layers(
+                x, (), templates, lambda pos: layer_params[pos], plan,
+                save_outputs=False,
+            )
+        # 2 layers x 2 microbatches, each TC call with its own AG call's extra.
+        self.assertEqual(len(extras_seen), 4)
+        self.assertEqual(
+            sorted(float(e) for e in extras_seen),
+            sorted(float(e) for e in extras_sent),
+        )
+        torch.testing.assert_close(h, h_ref, rtol=1e-5, atol=1e-5)
+
     @staticmethod
     def _padding_mask() -> torch.Tensor:
         """Padding at the end of each of the two sequences, of different length."""

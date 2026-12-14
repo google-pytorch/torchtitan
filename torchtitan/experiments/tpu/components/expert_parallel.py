@@ -45,6 +45,7 @@ def use_expert_parallel(
     roe_fp8_direct: bool | None = None,
     roe_fp8_fused_combine: bool | None = None,
     roe_fp8_fused_dx_combine: bool | None = None,
+    roe_fp8_gather_unpack: bool | None = None,
     roe_fp8_fused_bwd_gather: bool | None = None,
     roe_fp8_grad_tokens: bool | None = None,
     roe_reduce_block_size: int | None = None,
@@ -132,6 +133,10 @@ def use_expert_parallel(
     roe_fp8_fused_dx_combine: Optional override for fusing the W1/W3 dX GEMM
       and its unsort-reduce
       (``TpuAllToAllTokenDispatcher.Config.roe_fp8_fused_dx_combine``);
+      ``None`` preserves the dispatcher's setting.
+    roe_fp8_gather_unpack: Optional override for gathering the routed e4m3
+      rows with the gather-unpack kernel
+      (``TpuAllToAllTokenDispatcher.Config.roe_fp8_gather_unpack``);
       ``None`` preserves the dispatcher's setting.
     roe_fp8_fused_bwd_gather: Optional override for fusing the combine's
       backward row gather into the W2 backward kernel
@@ -237,6 +242,8 @@ def use_expert_parallel(
           derive_kwargs["roe_fp8_fused_combine"] = roe_fp8_fused_combine
         if roe_fp8_fused_dx_combine is not None:
           derive_kwargs["roe_fp8_fused_dx_combine"] = roe_fp8_fused_dx_combine
+        if roe_fp8_gather_unpack is not None:
+          derive_kwargs["roe_fp8_gather_unpack"] = roe_fp8_gather_unpack
         if roe_fp8_fused_bwd_gather is not None:
           derive_kwargs["roe_fp8_fused_bwd_gather"] = roe_fp8_fused_bwd_gather
         if roe_fp8_grad_tokens is not None:
@@ -294,6 +301,7 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       roe_fp8_fused_dx_combine=getattr(
           tpu_cfg, "ep_roe_fp8_fused_dx_combine", None
       ),
+      roe_fp8_gather_unpack=getattr(tpu_cfg, "ep_roe_fp8_gather_unpack", None),
       roe_fp8_fused_bwd_gather=getattr(
           tpu_cfg, "ep_roe_fp8_fused_bwd_gather", None
       ),

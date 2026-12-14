@@ -14,8 +14,8 @@
 #
 # Modifications: Bridged to PyTorch/TorchTPU via @pallas.jax_op and added
 # weighted gather-reduce, collision-free row-scale gather/scatter,
-# _ragged_scale_and_dscore_tc backward kernels, a 2D-output gather, and a
-# valid-prefix 2D -> 3D repack.
+# _ragged_scale_and_dscore_tc backward kernels, a 2D-output gather, a
+# valid-prefix 2D -> 3D repack, and a packed-e4m3 gather + unpack.
 
 """TensorCore DMA-driven ragged gather / gather-reduce kernels for MoE Ring-of-Experts.
 
@@ -34,6 +34,9 @@ submissions) and bridged to PyTorch/TorchTPU via ``@pallas.jax_op``:
   VMEM and stores it straight into a 2D ``[cap, D]`` buffer, so the expert
   matmuls read the buffer without a full ``[cap, d0, d1] -> [cap, D]`` HBM
   layout copy.
+- ``ragged_gather_unpack_e4m3_tc`` is that 2D gather for the BF16-packed
+  e4m3 tokens, unpacking each block in VMEM and storing e4m3 rows, so no XLA
+  unpack pass reads the gathered buffer again.
 - ``ragged_gather_reduce_tc`` compacts valid slots per output token, optionally
   multiplies each gathered row in VMEM by its FP32 routing weight, and sums in
   FP32 in deterministic buffer order without touching rows ``>= count``.
@@ -609,6 +612,246 @@ def ragged_gather_tc(
   if out_2d and not use_2d_store:
     return res.reshape(max_out_tokens, d_dim)
   return res
+
+
+# `ragged_gather_unpack_e4m3_tc`: rows per index-issue
+# unroll and the alignment of each block's index window.
+_GATHER_UNPACK_ISSUE_UNROLL_LOG2 = 4
+_GATHER_UNPACK_ISSUE_UNROLL = 1 << _GATHER_UNPACK_ISSUE_UNROLL_LOG2
+_GATHER_UNPACK_IDX_ALIGN = 128
+# Largest block: 2048 rows was fastest on one tpu7x core at the DeepSeek-V3
+# 256-chip shapes (2.854 ms vs 2.951 at 1024).
+_GATHER_UNPACK_MAX_BLOCK = 2048
+
+
+def gather_unpack_block_size(cap: int, hidden_dim: int) -> int:
+  """Row block of `ragged_gather_unpack_e4m3_tc` for a ``[cap, hidden_dim]`` output.
+
+  The largest power of two up to `_GATHER_UNPACK_MAX_BLOCK` that divides
+  ``cap``, is a multiple of the e4m3 row tile (32), and whose two packed input
+  and two e4m3 output buffers (``4 * block * hidden_dim`` bytes) fit the
+  generation's VMEM budget (as `safe_gather_block_size`). Raises if none does.
+  """
+  row_tile = _packed_row_tile(1)
+  budget = int(0.875 * pallas_vmem.vmem_limit_bytes())
+  block = _GATHER_UNPACK_MAX_BLOCK
+  while block >= row_tile:
+    if cap % block == 0 and 4 * block * hidden_dim <= budget:
+      return block
+    block //= 2
+  raise ValueError(
+      f"ragged_gather_unpack_e4m3_tc needs a power-of-two row block >= {row_tile}"
+      f" that divides cap {cap} and fits VMEM for hidden_dim {hidden_dim}"
+  )
+
+
+def ragged_gather_unpack_e4m3_tc(
+    x_packed: jax.Array,
+    indices: jax.Array,
+    start: jax.Array | int,
+    num_tokens: jax.Array | int,
+    max_out_tokens: int,
+    block_size: int,
+    *,
+    interpret: object = False,
+) -> jax.Array:
+  """``unpack_e4m3_rows(ragged_gather_tc(x_packed, ..., out_2d=True))`` in one pass.
+
+  ``x_packed`` is BF16 ``[G, D // 256, 128]``, the e4m3 tokens packed by
+  ``token_dispatcher._quantize_rows_packed`` (column ``j`` in the low byte,
+  column ``j + D // 2`` in the high byte with its low 7 bits flipped). Returns
+  e4m3 ``[max_out_tokens, D]``: row ``i < num_tokens`` is the unpacked row
+  ``indices[start + i]``, rows up to the end of the last block are zero, and
+  later rows are not written (undefined, as `ragged_gather_tc`'s).
+
+  A port of a Lean-generated gather-unpack kernel with its shape constants
+  as parameters; the same structure as `ragged_gather_tc`: a dynamic
+  grid of ``cdiv(num_tokens, block_size)`` blocks, double-buffered row DMAs,
+  the next block's gathers issued while this block unpacks in VMEM. One
+  tpu7x core, DeepSeek-V3 256-chip shapes: 2.854 ms vs 5.392 ms for gather +
+  the two XLA unpack fusions, rows bit-identical.
+  ``interpret`` (``False`` or a ``pltpu.InterpretParams``) runs the kernel in
+  the Pallas TPU interpreter, for CPU tests.
+  """
+  if x_packed.dtype != jnp.bfloat16 or x_packed.ndim != 3:
+    raise ValueError(
+        "ragged_gather_unpack_e4m3_tc expects packed BF16 [G, D // 256, 128],"
+        f" got {x_packed.dtype}{list(x_packed.shape)}"
+    )
+  _, dim0, dim1 = x_packed.shape
+  half = dim0 * dim1
+  hidden_dim = 2 * half
+  row_tile = _packed_row_tile(1)
+  if (
+      block_size < row_tile
+      or block_size & (block_size - 1)
+      or max_out_tokens % block_size
+  ):
+    raise ValueError(
+        f"block_size {block_size} must be a power of two >= {row_tile} that"
+        f" divides max_out_tokens {max_out_tokens}"
+    )
+  num_indices = indices.shape[0]
+  # Whole 128-index tiles: the window's HBM -> SMEM copy needs them (as
+  # `ragged_gather_tc`); blocks of 128 rows or more need no rounding.
+  idx_window = (
+      pl.cdiv(block_size, _GATHER_UNPACK_IDX_ALIGN) + 1
+  ) * _GATHER_UNPACK_IDX_ALIGN
+  idx_pad = max((-num_indices) % _GATHER_UNPACK_IDX_ALIGN, idx_window - num_indices)
+  if idx_pad > 0:
+    indices = jnp.pad(indices, (0, idx_pad))
+  max_win_start = indices.shape[0] - idx_window
+  scalars = jnp.stack([
+      jnp.asarray(start, dtype=jnp.int32),
+      jnp.asarray(num_tokens, dtype=jnp.int32),
+  ])
+  num_blocks = jnp.maximum(pl.cdiv(scalars[1], block_size), 1).reshape(1)
+
+  def _rows_in_block(sc_ref, b):
+    return jnp.minimum(jnp.maximum(sc_ref[1] - b * block_size, 0), block_size)
+
+  def _issue_gathers(sc_ref, idx_hbm, x_hbm, idx_smem, gbuf, sems, b, slot):
+    """Starts the row DMAs of block ``b`` into ``gbuf[slot]``."""
+    n = _rows_in_block(sc_ref, b)
+
+    @pl.when(0 < n)
+    def _():
+      row = sc_ref[0] + b * block_size
+      win = pl.multiple_of(
+          jnp.minimum((row >> 7) * _GATHER_UNPACK_IDX_ALIGN, max_win_start),
+          _GATHER_UNPACK_IDX_ALIGN,
+      )
+      idx_copy = pltpu.make_async_copy(
+          idx_hbm.at[pl.ds(win, idx_window)], idx_smem, sems.at[0]
+      )
+      idx_copy.start()
+      idx_copy.wait()
+      off = row - win
+
+      def _issue(i):
+        src = idx_smem[off + i]
+        pltpu.make_async_copy(
+            x_hbm.at[pl.ds(src, 1), pl.ds(0, dim0), pl.ds(0, dim1)],
+            gbuf.at[slot, pl.ds(i, 1), pl.ds(0, dim0), pl.ds(0, dim1)],
+            sems.at[1 + slot],
+        ).start()
+
+      num_full = n >> _GATHER_UNPACK_ISSUE_UNROLL_LOG2
+
+      @pl.loop(0, num_full)
+      def _(c):
+        for u in range(_GATHER_UNPACK_ISSUE_UNROLL):
+          _issue(c * _GATHER_UNPACK_ISSUE_UNROLL + u)
+
+      @pl.loop(num_full * _GATHER_UNPACK_ISSUE_UNROLL, n)
+      def _(i):
+        _issue(i)
+
+  def _out_copy(obuf, o_hbm, sems, b, slot):
+    return pltpu.make_async_copy(
+        obuf.at[slot, pl.ds(0, block_size), pl.ds(0, hidden_dim)],
+        o_hbm.at[
+            pl.ds(pl.multiple_of(b * block_size, block_size), block_size),
+            pl.ds(0, hidden_dim),
+        ],
+        sems.at[3 + slot],
+    )
+
+  def _to_e4m3(byte):
+    """int32 ``byte`` in [0, 256) -> the e4m3 value with those bits."""
+    return jax.lax.bitcast_convert_type(
+        (byte - ((byte & 128) << 1)).astype(jnp.int8), jnp.float8_e4m3fn
+    )
+
+  def _kernel(ng_ref, sc_ref, idx_hbm, x_hbm, o_hbm, idx_smem, gbuf, obuf, sems):
+    b = pl.program_id(0)
+    slot = b & 1
+    ng = ng_ref[0]
+
+    @pl.when(b == 0)
+    def _():
+      _issue_gathers(sc_ref, idx_hbm, x_hbm, idx_smem, gbuf, sems, 0, 0)
+
+    # Wait for this block's row DMAs: one wait per set bit of the row count,
+    # each sized as that many rows.
+    n = _rows_in_block(sc_ref, b)
+    rows = block_size
+    while rows >= 1:
+
+      @pl.when((n & rows) != 0)
+      def _(rows=rows):
+        whole = gbuf.at[slot, pl.ds(0, rows), pl.ds(0, dim0), pl.ds(0, dim1)]
+        pltpu.make_async_copy(whole, whole, sems.at[1 + slot]).wait()
+
+      rows //= 2
+
+    def _unpack(s, carry):
+      r = s * row_tile
+      keep = jax.lax.broadcasted_iota(jnp.int32, (row_tile, 1), 0) < jnp.maximum(
+          n - r, 0
+      )
+      t = jnp.where(
+          keep,
+          gbuf[slot, pl.ds(r, row_tile), pl.ds(0, dim0), pl.ds(0, dim1)].reshape(
+              (row_tile, half)
+          ),
+          jnp.zeros((row_tile, half), jnp.bfloat16),
+      )
+      # BF16 -> FP32 is exact, so the packed 16 bits are bits 16..31.
+      bits = jax.lax.bitcast_convert_type(t.astype(jnp.float32), jnp.int32)
+      lo = (bits >> 16) & 255
+      hi = (bits >> 24) & 255
+      hi = jnp.where((hi & 127) == 0, hi & 128, hi ^ 127)
+      obuf[slot, pl.ds(r, row_tile), pl.ds(0, half)] = _to_e4m3(lo)
+      obuf[slot, pl.ds(r, row_tile), pl.ds(half, half)] = _to_e4m3(hi)
+      return carry
+
+    jax.lax.fori_loop(0, block_size // row_tile, _unpack, 0)
+    _out_copy(obuf, o_hbm, sems, b, slot).start()
+
+    @pl.when(b + 1 < ng)
+    def _():
+      @pl.when(0 < b)
+      def _():
+        _out_copy(obuf, o_hbm, sems, b - 1, 1 - slot).wait()
+
+      _issue_gathers(sc_ref, idx_hbm, x_hbm, idx_smem, gbuf, sems, b + 1, 1 - slot)
+
+    @pl.when(b == ng - 1)
+    def _():
+      @pl.when(0 < b)
+      def _():
+        _out_copy(obuf, o_hbm, sems, b - 1, 1 - slot).wait()
+
+      _out_copy(obuf, o_hbm, sems, b, slot).wait()
+
+  return pl.pallas_call(
+      _kernel,
+      grid_spec=pltpu.PrefetchScalarGridSpec(
+          num_scalar_prefetch=2,
+          grid=(num_blocks[0],),
+          in_specs=[
+              pl.BlockSpec(memory_space=pl.ANY),
+              pl.BlockSpec(memory_space=pl.ANY),
+          ],
+          out_specs=pl.BlockSpec(memory_space=pl.ANY),
+          scratch_shapes=[
+              pltpu.SMEM((idx_window,), jnp.int32),
+              pltpu.VMEM((2, block_size, dim0, dim1), jnp.bfloat16),
+              pltpu.VMEM((2, block_size, hidden_dim), jnp.float8_e4m3fn),
+              pltpu.SemaphoreType.DMA((5,)),
+          ],
+      ),
+      out_shape=jax.ShapeDtypeStruct(
+          (max_out_tokens, hidden_dim), jnp.float8_e4m3fn
+      ),
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=(pltpu.ARBITRARY,),
+          vmem_limit_bytes=pallas_vmem.vmem_limit_bytes(),
+      ),
+      name="ragged_gather_unpack_e4m3_tc",
+      interpret=interpret,
+  )(num_blocks, scalars, indices, x_packed)
 
 
 def ragged_gather_reduce_tc_metadata(
@@ -1463,6 +1706,28 @@ def _roe_gather_fwd(
   return out2d
 
 
+
+@pallas.jax_op("tt_moe::roe_gather_unpack_fwd")
+def _roe_gather_unpack_fwd(
+    q_all_packed: jax.Array,
+    token_ids_sorted_cap: jax.Array,
+    start_count_2: jax.Array,
+    cap: int,
+) -> jax.Array:
+  """`_roe_gather_fwd` of the packed e4m3 tokens and their unpack, as one kernel."""
+  if q_all_packed.ndim == 2:
+    g_tokens, packed_dim = q_all_packed.shape
+    q_all_packed = q_all_packed.reshape(g_tokens, packed_dim // 128, 128)
+  hidden_dim = 2 * q_all_packed.shape[1] * q_all_packed.shape[2]
+  return ragged_gather_unpack_e4m3_tc(
+      q_all_packed,
+      token_ids_sorted_cap,
+      start=start_count_2[0],  # Always 0 for window-sliced tables.
+      num_tokens=start_count_2[1],
+      max_out_tokens=cap,
+      block_size=gather_unpack_block_size(cap, hidden_dim),
+  )
+
 @pallas.jax_op("tt_moe::roe_gather_bwd")
 def _roe_gather_bwd(
     grad_routed_RD: jax.Array,
@@ -1979,6 +2244,25 @@ def roe_sort_gather(
   )
 
 
+
+def roe_sort_gather_unpack_e4m3(
+    q_all_packed: torch.Tensor,
+    token_ids_sorted_cap: torch.Tensor,
+    start_count_2: torch.Tensor,
+    *,
+    cap: int,
+) -> torch.Tensor:
+  """`roe_sort_gather` of the packed e4m3 tokens, returned unpacked as e4m3 ``[cap, D]``.
+
+  ``q_all_packed`` is ``_quantize_rows_packed``'s BF16 view, ``[G, D // 2]`` or
+  ``[G, D // 256, 128]``. Rows ``>= start_count_2[1]`` are zero to the end of
+  the kernel's last block, then undefined. No gradient: the e4m3 rows are a
+  GEMM operand, not an autograd input.
+  """
+  return _roe_gather_unpack_fwd(
+      q_all_packed.contiguous(), token_ids_sorted_cap, start_count_2, cap
+  )
+
 def roe_unsort_combine(
     routed_output_RD: torch.Tensor,
     scores_flat_M: torch.Tensor,
@@ -2146,6 +2430,7 @@ __all__ = [
     "roe_gather_row_scales",
     "roe_row_scales_from_window",
     "roe_sort_gather",
+    "roe_sort_gather_unpack_e4m3",
     "roe_unsort_combine",
     "roe_unsort_reduce",
     "safe_gather_block_size",

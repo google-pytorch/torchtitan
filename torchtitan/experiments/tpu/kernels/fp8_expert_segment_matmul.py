@@ -1075,7 +1075,12 @@ def _paired_direct_gemm(
 ):
     """`_fp8_paired_direct_fwd`'s GEMM and its e4m3 rows as int8 (a plain JAX
     function)."""
-    lhs_q = unpack_e4m3_rows(lhs_packed)
+    # roe_fp8_gather_unpack already hands over e4m3 rows: no unpack then.
+    lhs_q = (
+        lhs_packed.reshape(lhs_packed.shape[0], -1)
+        if lhs_packed.dtype == FWD_DTYPE
+        else unpack_e4m3_rows(lhs_packed)
+    )
     out = fp8_gmm_fwd_quantized(
         lhs_q,
         lhs_scale,

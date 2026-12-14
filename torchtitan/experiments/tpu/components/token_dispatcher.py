@@ -1122,6 +1122,10 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # linear_combine_fwd on dY and W transposed), replacing the dX GEMM +
     # repack + gather-reduce. Each top-k add rounds to BF16.
     roe_fp8_fused_dx_combine: bool = False
+    # With roe_fp8_direct: gather the packed e4m3 tokens with
+    # ragged_gather_unpack_e4m3_tc, which stores e4m3 rows, instead of the
+    # BF16 gather + the GEMM's XLA unpack. Same rows, bit for bit.
+    roe_fp8_gather_unpack: bool = False
     # With roe_fp8_fused_combine: run the combine's backward row gather inside
     # the W2 dgrad kernel (`swiglu_rs_w2_bwd_gather`, kernels from Lineage's
     # gmmv2/linear_bwd_split.py), so the gathered dY rows never round-trip
@@ -1230,6 +1234,15 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           "roe_fp8_fused_dx_combine requires roe_fp8_fused_combine and"
           " roe_fp8_direct"
       )
+    self.roe_fp8_gather_unpack = config.roe_fp8_gather_unpack
+    if self.roe_fp8_gather_unpack:
+      if not self.roe_fp8_direct:
+        raise ValueError("roe_fp8_gather_unpack requires roe_fp8_direct")
+      if self.roe_zero_pad_tail:
+        raise ValueError(
+            "roe_fp8_gather_unpack zeroes rows past the count only to its"
+            " block end; roe_zero_pad_tail needs every tail row zero"
+        )
     self.roe_fp8_fused_bwd_gather = config.roe_fp8_fused_bwd_gather
     if self.roe_fp8_fused_bwd_gather and not self.roe_fp8_fused_combine:
       raise ValueError("roe_fp8_fused_bwd_gather requires roe_fp8_fused_combine")
@@ -1947,6 +1960,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # pylint: disable=g-import-not-at-top
     from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
         roe_sort_gather,
+        roe_sort_gather_unpack_e4m3,
     )
     # pylint: enable=g-import-not-at-top
 
@@ -1968,19 +1982,28 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           "roe_fp8_direct does not support ep_overflow_mode='chunked'"
       )
     with torch.no_grad(), maybe_set_sparse_mesh():
-      q_rows = roe_sort_gather(
-          packed_all,
-          metadata.token_indices_experts_sorted_N,
-          metadata.start_count_2,
-          metadata.src_rows,
-          metadata.tokens,
-          metadata.blocks,
-          cap=routed_input_RD.shape[0],
-          top_k=self.top_k,
-          gather_block_size=metadata.gather_block_size,
-          reduce_block_size=metadata.reduce_block_size,
-          zero_pad_tail=self.roe_zero_pad_tail,
-      )
+      if self.roe_fp8_gather_unpack:
+        # e4m3 rows straight from the gather: the GEMM skips its unpack.
+        q_rows = roe_sort_gather_unpack_e4m3(
+            packed_all,
+            metadata.token_indices_experts_sorted_N,
+            metadata.start_count_2,
+            cap=routed_input_RD.shape[0],
+        )
+      else:
+        q_rows = roe_sort_gather(
+            packed_all,
+            metadata.token_indices_experts_sorted_N,
+            metadata.start_count_2,
+            metadata.src_rows,
+            metadata.tokens,
+            metadata.blocks,
+            cap=routed_input_RD.shape[0],
+            top_k=self.top_k,
+            gather_block_size=metadata.gather_block_size,
+            reduce_block_size=metadata.reduce_block_size,
+            zero_pad_tail=self.roe_zero_pad_tail,
+        )
       # Rows past the routed count get scale 1, so the GEMM never reads a
       # stale scale.
       scale_flat = scale_all.reshape(-1)

@@ -1127,16 +1127,27 @@ def _rewrite_dual_sc_collectives_ir(
 
       if not is_ep and group_size == pin_config.ep_group_size:
         stats["ep_sized_non_ep"] += 1
+      ep_rs_override = os.environ.get("TT_DUAL_SC_EP_RS_CORE_ID", "").strip().lower()
       if is_ep:
-        core_id = pin_config.ep_core_id
+        if op_kind == "reduce_scatter" and ep_rs_override == "both":
+          core_ids = [0, 1]
+          core_id_mutability = True
+          core_id = pin_config.ep_core_id
+        elif op_kind == "reduce_scatter" and ep_rs_override in ("0", "1"):
+          core_id = int(ep_rs_override)
+          core_ids = [core_id]
+          core_id_mutability = False
+        else:
+          core_id = pin_config.ep_core_id
+          core_ids = [core_id]
+          core_id_mutability = False
       elif group_size in fsdp_sizes:
         core_id = pin_config.fsdp_core_id
+        core_ids = [core_id]
+        core_id_mutability = False
       else:
         stats["skipped_unmatched_group"] += 1
         continue
-
-      core_ids = [core_id]
-      core_id_mutability = False
       tag = "ag" if op_kind == "all_gather" else "rs"
       fn_name = f"tt_sc{core_id}_{tag}_{fn_counter}"
       fn_counter += 1

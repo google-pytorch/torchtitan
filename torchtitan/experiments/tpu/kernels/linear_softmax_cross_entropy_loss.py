@@ -194,7 +194,21 @@ def _my_fwd(
     v_block_size,
     soft_cap=None,
     output_multiplier=1.0,
+    use_fp8=False,
 ):
+  if use_fp8:
+    from torchtitan.experiments.tpu.kernels import fp8_linear_ce  # pylint: disable=g-import-not-at-top
+
+    return fp8_linear_ce.fp8_linear_ce_fwd(
+        x,
+        labels,
+        weights,
+        b_block_size=b_block_size,
+        reduction=reduction,
+        soft_cap=soft_cap,
+        output_multiplier=output_multiplier,
+    )
+
   if _has_logit_transform(soft_cap, output_multiplier):
     from torchtitan.experiments.tpu.kernels import linear_softmax_ce_softcap_kernel as softcap_kernel  # pylint: disable=g-import-not-at-top
 
@@ -248,7 +262,23 @@ def _my_bwd(
     v_block_size,
     soft_cap=None,
     output_multiplier=1.0,
+    use_fp8=False,
 ):
+  if use_fp8:
+    from torchtitan.experiments.tpu.kernels import fp8_linear_ce  # pylint: disable=g-import-not-at-top
+
+    return fp8_linear_ce.fp8_linear_ce_bwd(
+        dout,
+        lse,
+        x,
+        labels,
+        weights,
+        b_block_size=b_block_size,
+        reduction=reduction,
+        soft_cap=soft_cap,
+        output_multiplier=output_multiplier,
+    )
+
   # The Torch custom op exposes the reduced loss as a one-element tensor, but
   # Tokamax's backward API consumes its cotangent as a scalar. Whole-graph XLA
   # can fold that distinction away; an executable boundary preserves the
@@ -360,6 +390,7 @@ def _get_loss_op_names(
     soft_cap=None,
     output_multiplier=1.0,
     fwd_block_sizes=None,
+    use_fp8=False,
 ):
   fwd_b, fwd_h, fwd_v = b_block_size, h_block_size, v_block_size
   # The identity XLA reference ignores the tiles, so skip the knob there.
@@ -383,14 +414,16 @@ def _get_loss_op_names(
   if (fwd_b, fwd_h, fwd_v) != (b_block_size, h_block_size, v_block_size):
     # Likewise only extend the key when the forward tiles differ.
     cache_key = cache_key + ("fwd", fwd_b, fwd_h, fwd_v)
+  if use_fp8:
+    cache_key = cache_key + ("fp8",)
   if cache_key in _loss_op_name_cache:
     return _loss_op_name_cache[cache_key]
 
   compiled_fwd = pallas.custom_jax_kernel(
-      _my_fwd, static_argnums=(3, 4, 5, 6, 7, 8, 9)
+      _my_fwd, static_argnums=(3, 4, 5, 6, 7, 8, 9, 10)
   )
   compiled_bwd = pallas.custom_jax_kernel(
-      _my_bwd, static_argnums=(5, 6, 7, 8, 9, 10, 11)
+      _my_bwd, static_argnums=(5, 6, 7, 8, 9, 10, 11, 12)
   )
 
   def fwd_wrapped(x, labels, weights):
@@ -405,6 +438,7 @@ def _get_loss_op_names(
         fwd_v,
         soft_cap,
         output_multiplier,
+        use_fp8,
     )
 
   def bwd_wrapped(dout, lse, x, labels, weights):
@@ -421,6 +455,7 @@ def _get_loss_op_names(
         v_block_size,
         soft_cap,
         output_multiplier,
+        use_fp8,
     )
 
   # Truncate SHA-256 to 16 hex characters (64 bits) for op name readability.
@@ -484,6 +519,7 @@ class TorchLinearLoss(torch.autograd.Function):
       soft_cap=None,
       output_multiplier=1.0,
       fwd_block_sizes=None,
+      use_fp8=False,
   ):
     labels_int32 = labels.to(torch.int32)
 
@@ -496,6 +532,7 @@ class TorchLinearLoss(torch.autograd.Function):
         soft_cap,
         output_multiplier,
         fwd_block_sizes,
+        use_fp8=use_fp8,
     )
     torch_fwd_fn = getattr(torch.ops.pallas, fwd_name)
     loss, lse = torch_fwd_fn(x, labels_int32, weights)
@@ -508,6 +545,7 @@ class TorchLinearLoss(torch.autograd.Function):
     ctx.soft_cap = soft_cap
     ctx.output_multiplier = output_multiplier
     ctx.fwd_block_sizes = fwd_block_sizes
+    ctx.use_fp8 = use_fp8
 
     return loss
 
@@ -529,6 +567,7 @@ class TorchLinearLoss(torch.autograd.Function):
         ctx.soft_cap,
         ctx.output_multiplier,
         ctx.fwd_block_sizes,
+        use_fp8=ctx.use_fp8,
     )
     torch_bwd_fn = getattr(torch.ops.pallas, bwd_name)
     grad_x, grad_w = torch_bwd_fn(grad_output, lse, x, labels, weights)
@@ -537,6 +576,7 @@ class TorchLinearLoss(torch.autograd.Function):
         grad_x,
         None,
         grad_w,
+        None,
         None,
         None,
         None,
@@ -560,6 +600,7 @@ def linear_softmax_cross_entropy_loss(
     soft_cap: float | None = None,
     output_multiplier: float = 1.0,
     fwd_block_sizes: tuple[int, int, int] | None = None,
+    use_fp8: bool = False,
 ) -> torch.Tensor:
   """Linear Softmax Cross-Entropy Loss.
 
@@ -594,8 +635,10 @@ def linear_softmax_cross_entropy_loss(
       ValueError: If a logit transform is combined with a non-Mosaic
         ``implementation``.
   """
-  if _has_logit_transform(soft_cap, output_multiplier) and (
-      implementation != "mosaic_tpu"
+  if (
+      not use_fp8
+      and _has_logit_transform(soft_cap, output_multiplier)
+      and (implementation != "mosaic_tpu")
   ):
     raise ValueError(
         "soft_cap / output_multiplier are only supported with"
@@ -613,4 +656,5 @@ def linear_softmax_cross_entropy_loss(
       soft_cap,
       output_multiplier,
       fwd_block_sizes,
+      use_fp8,
   )

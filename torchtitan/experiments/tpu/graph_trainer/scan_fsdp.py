@@ -120,6 +120,26 @@ def _fold_rows(t: torch.Tensor, k: int) -> torch.Tensor:
     )
 
 
+def _pad_rank_blocks(t: torch.Tensor, group_size: int, shard_rows: int) -> torch.Tensor:
+    """Pads each rank's ``shard_rows``-row block of 2-D ``t`` to a multiple of 8 rows.
+
+    XLA lowers a reduce-scatter whose per-rank output is not a whole number of
+    `(8, 128)` tiles as an all-reduce of the full tensor plus a slice: one
+    synchronous TensorCore op. DeepSeek-V3's ``wkv_a`` gradient bf16[7168, 576]
+    over 512 ranks has 14 rows per rank and costs 9.9 ms per layer that way on
+    TPU7x; with 16 rows per rank it lowers as an async SparseCore reduce-scatter.
+    The zero rows add nothing to the sum, and the caller slices them off.
+    Copies first for the reason given in ``_fold_rows``.
+    """
+    padded_rows = -(-shard_rows // 8) * 8
+    blocks = t.clone(memory_format=torch.contiguous_format).view(
+        group_size, shard_rows, t.shape[1]
+    )
+    return torch.nn.functional.pad(
+        blocks, (0, 0, 0, padded_rows - shard_rows)
+    ).view(group_size * padded_rows, t.shape[1])
+
+
 def _resolve_tpu_group(group: Any, tag: str = "") -> tuple[int, str] | None:
     """Resolves ``(group_size, group_name)`` for TorchTPU dim collectives."""
     if hasattr(group, "group_name") and hasattr(group, "size"):
@@ -226,12 +246,15 @@ def _movedim_reduce_scatter_tensor(
     1. Transposes `scatter_dim` to dim 0 before reduce-scattering and back after.
     2. If a 2-D tensor's per-rank scattered output would have `shard_rows % 8 != 0`,
        folds `cols` into `rows` by `k = 8 // gcd(shard_rows, 8)` before the
-       reduce-scatter and reshapes back after.
+       reduce-scatter and reshapes back after. When `cols` is too narrow to
+       fold and ``TT_SCAN_PAD_UNALIGNED_RS=1``, pads each rank's block with
+       zero rows instead (see `_pad_rank_blocks`).
     """
     if scatter_dim < 0:
         scatter_dim += self.ndim
     t = self.movedim(scatter_dim, 0).contiguous() if scatter_dim != 0 else self
     orig_cols = None
+    unpadded_rows = None
     if t.ndim == 2:
         try:
             group_size = funcol.c10d._get_group_size_by_name(
@@ -249,11 +272,16 @@ def _movedim_reduce_scatter_tensor(
             if t.shape[1] % (k * 128) == 0:
                 orig_cols = t.shape[1]
                 t = _fold_rows(t, k)
+            elif os.environ.get("TT_SCAN_PAD_UNALIGNED_RS", "0") == "1":
+                unpadded_rows = shard_rows
+                t = _pad_rank_blocks(t, group_size, shard_rows)
     out = _orig_reduce_scatter_single(
         t, reduceOp=reduceOp, scatter_dim=0, group=group, tag=tag
     )
     if orig_cols is not None:
         out = out.reshape(-1, orig_cols)
+    if unpadded_rows is not None:
+        out = out[:unpadded_rows]
     return out.movedim(0, scatter_dim) if scatter_dim != 0 else out
 
 

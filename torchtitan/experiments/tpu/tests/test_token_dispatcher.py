@@ -1825,3 +1825,36 @@ def test_quantize_token_all_gather_warns_when_auto_picks_ragged():
     with mock.patch.object(td.logger, "warning") as warning:
         dispatcher._warn_unquantized_token_transport("ragged_all_to_all")
     warning.assert_not_called()
+
+
+def test_dispatch_and_combine_carry_their_ep_annotations():
+    """``dispatch``/``combine`` tag their FX nodes ``EP: dispatch``/``combine``.
+
+    Graph passes (``is_ep_collective``) find the EP collectives by these tags,
+    so they must stay on the methods themselves.
+    """
+    import torch.fx.traceback as fx_traceback
+
+    # Unset transport under EP: both delegate to upstream's all-to-all.
+    dispatcher = TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2).build()
+    dispatcher.ep_mesh = _FakeEpMesh(2)
+    seen = {}
+
+    def record(name):
+        def fn(*args, **kwargs):
+            del args, kwargs
+            seen[name] = fx_traceback.current_meta.get("custom", {}).get("EP")
+            return name
+
+        return fn
+
+    with (
+        mock.patch.object(AllToAllTokenDispatcher, "dispatch", side_effect=record("dispatch")),
+        mock.patch.object(AllToAllTokenDispatcher, "combine", side_effect=record("combine")),
+    ):
+        assert dispatcher.dispatch(None, None, None, None) == "dispatch"
+        assert dispatcher.combine(None, None, None) == "combine"
+    assert seen == {"dispatch": "dispatch", "combine": "combine"}
+    assert not hasattr(
+        TpuAllToAllTokenDispatcher._warn_unquantized_token_transport, "__wrapped__"
+    )

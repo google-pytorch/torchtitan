@@ -2058,7 +2058,6 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     partial_GD = self._roe_unsort_only(routed_output_RD, metadata, x_TD)
     return self.combine_roe_rs(partial_GD, x_TD)
 
-  @annotate_fn({"EP": "dispatch"})
   def _warn_unquantized_token_transport(self, transport: str) -> None:
     """Warns once that ``transport`` leaves the tokens unquantized.
 
@@ -2085,6 +2084,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         transport,
     )
 
+  @annotate_fn({"EP": "dispatch"})
   def dispatch(
       self,
       x_TD: torch.Tensor,

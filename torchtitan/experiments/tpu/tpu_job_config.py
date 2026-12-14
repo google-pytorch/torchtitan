@@ -88,6 +88,10 @@ class TPUConfig:
   # per token (half the bytes), then dequantizes; changes numerics.
   # None keeps the dispatcher's setting (default: BF16).
   ep_roe_fp8_tokens: bool | None = None
+  # With ep_roe_fp8_tokens: the FP8 W1/W3 GEMM takes the all-gathered e4m3
+  # bytes and scales directly instead of dequantizing and re-quantizing
+  # them (bit-identical operands). None keeps the dispatcher's setting.
+  ep_roe_fp8_direct: bool | None = None
   # "fwd" runs W2 and the RoE unsort-reduce as one kernel (FP8 experts,
   # scale_before_down_proj, 3D tokens, TT_SCAN_MOE_PIPELINE=3; each top-k add
   # rounds to BF16, so values change slightly). "fwd_bwd" also fuses the

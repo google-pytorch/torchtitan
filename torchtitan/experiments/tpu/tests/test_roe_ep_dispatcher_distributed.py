@@ -738,11 +738,58 @@ def _run_e4m3_token_all_gather(device, rank, world_size):
     torch.testing.assert_close(local_x.grad, want_grad, rtol=0, atol=0)
 
 
+def _run_roe_ag_keep_fp8(device, rank, world_size):
+    """``dispatch_roe_ag(keep_fp8=True)`` gathers the same scores and ids as
+    the dequantizing call, and tokens that dequantize to its rows."""
+    tokens_per_rank, dim, num_experts, top_k = 4, 256, 4, 2
+    torch.manual_seed(37)
+    global_x = torch.randn(tokens_per_rank * world_size, dim, device=device)
+    global_scores = torch.rand(tokens_per_rank * world_size, top_k, device=device)
+    global_ids = torch.randint(
+        0, num_experts, (tokens_per_rank * world_size, top_k), device=device
+    )
+    s = rank * tokens_per_rank
+    local = (
+        t[s:s + tokens_per_rank]
+        for t in (global_x.to(torch.bfloat16), global_scores, global_ids)
+    )
+    x_TD, scores_TK, ids_TK = local
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=num_experts,
+        top_k=top_k,
+        ep_transport="ring_of_experts",
+        roe_fp8_tokens=True,
+        roe_fp8_direct=True,
+    ).build()
+    dispatcher.ep_mesh = init_device_mesh(
+        device.type, (world_size,), mesh_dim_names=("ep",)
+    )
+
+    x_all_GD, scores_all_GK, ids_all_GK = dispatcher.dispatch_roe_ag(
+        x_TD, scores_TK, ids_TK
+    )
+    packed_all, kept_scores_GK, kept_ids_GK, scale_all = (
+        dispatcher.dispatch_roe_ag(x_TD, scores_TK, ids_TK, keep_fp8=True)
+    )
+    assert torch.equal(kept_ids_GK, ids_all_GK)
+    assert torch.equal(kept_ids_GK, global_ids.to(torch.int32))
+    assert torch.equal(kept_scores_GK, scores_all_GK)
+    dequantized = td._dequantize_rows(
+        packed_all, scale_all, torch.float8_e4m3fn, torch.bfloat16
+    )
+    assert torch.equal(dequantized, x_all_GD)
+
+
 class RoeE4m3TokenAllGatherTest(parameterized.TestCase):
 
     def test_e4m3_token_all_gather_rounds_each_token_once(self):
         distributed.run_distributed(
             2, device_type.AcceleratorDeviceType.CPU, _run_e4m3_token_all_gather
+        )
+
+    def test_keep_fp8_gathers_the_same_scores_ids_and_tokens(self):
+        distributed.run_distributed(
+            2, device_type.AcceleratorDeviceType.CPU, _run_roe_ag_keep_fp8
         )
 
 

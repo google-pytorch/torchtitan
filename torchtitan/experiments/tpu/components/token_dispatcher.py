@@ -1048,6 +1048,13 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # dequantize. Changes the values the experts see (FP8 rounding), so off
     # by default. The routing scores and the backward stay BF16.
     roe_fp8_tokens: bool = False
+    # With roe_fp8_tokens, under the pure-SC/TC MoE pipeline
+    # (TT_SCAN_MOE_PIPELINE=3) and FP8 experts: the FP8 W1/W3 GEMM reads the
+    # all-gathered e4m3 bytes and scales, gathered in expert order, instead of
+    # the dequantized rows it would re-quantize to the same bytes. The
+    # dequantized rows remain only as the autograd input for the backward's
+    # reduce-scatter.
+    roe_fp8_direct: bool = False
     # Under the pure-SC/TC MoE pipeline (TT_SCAN_MOE_PIPELINE=3) with FP8
     # experts, scale_before_down_proj and roe_3d_tokens=True: run W2 and the
     # RoE unsort-reduce as one kernel (Lineage's linear_combine_fwd,
@@ -1143,6 +1150,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_3d_tokens = config.roe_3d_tokens
     self.roe_sorted_row_scales = config.roe_sorted_row_scales
     self.roe_fp8_tokens = config.roe_fp8_tokens
+    self.roe_fp8_direct = config.roe_fp8_direct
+    if self.roe_fp8_direct and not self.roe_fp8_tokens:
+      raise ValueError("roe_fp8_direct requires roe_fp8_tokens")
     self.roe_fp8_fused_combine = config.roe_fp8_fused_combine
     if self.roe_fp8_fused_combine not in get_args(RoeFusedCombineMode):
       raise ValueError(
@@ -1583,8 +1593,17 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       *,
       pre_gathered_ids_GK: torch.Tensor | None = None,
       pre_gathered_scores_GK: torch.Tensor | None = None,
-  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pure-collective RoE dispatch stage: all-gather tokens, scores, and ids."""
+      keep_fp8: bool = False,
+  ) -> tuple[torch.Tensor, ...]:
+    """Pure-collective RoE dispatch stage: all-gather tokens, scores, and ids.
+
+    With ``keep_fp8`` (``roe_fp8_direct``) the tokens stay as all-gathered:
+    returns ``(packed_all, scores_all_GK, ids_all_GK, scale_all)``, the
+    packed e4m3 tokens in the slot of the BF16 ones and their scales last,
+    for ``dispatch_roe_gather_fp8_direct``.
+    """
+    if keep_fp8 and not self.roe_fp8_tokens:
+      raise ValueError("keep_fp8 requires roe_fp8_tokens")
     assert self.ep_mesh is not None
     num_tokens, hidden_dim = x_TD.shape
     if num_tokens == 0:
@@ -1610,7 +1629,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           scores_all_GK = pre_gathered_scores_GK
         else:
           scores_all_GK = _EpAllGather.apply(topk_scores_TK, self.ep_mesh, pg)
-      if self.roe_fp8_tokens:
+      if self.roe_fp8_tokens and not keep_fp8:
         # Outside the save region: backward redoes this cheap step from the
         # saved e4m3 bytes instead of keeping BF16 rows.
         x_all_GD = _DequantizeEpAllGather.apply(
@@ -1623,6 +1642,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           ids_i32_TK = topk_expert_ids_TK.to(torch.int32).contiguous()
           with annotate_region(MOE_ROUTING):
             ids_all_GK = _ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
+    if keep_fp8:
+      return packed_all, scores_all_GK, ids_all_GK, scale_all
     return x_all_GD, scores_all_GK, ids_all_GK
 
   def dispatch_roe_gather(
@@ -1823,6 +1844,79 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           ),
       )
       return routed_input_RD, num_global_tokens_per_local_expert_e, metadata
+
+  def dispatch_roe_gather_fp8_direct(
+      self,
+      packed_all: torch.Tensor,
+      scores_all_GK: torch.Tensor,
+      ids_all_GK: torch.Tensor,
+      x_TD: torch.Tensor,
+      scale_all: torch.Tensor,
+  ) -> tuple[
+      torch.Tensor,
+      torch.Tensor,
+      TpuRoEDispatchMetadata,
+      tuple[torch.Tensor, torch.Tensor],
+  ]:
+    """``dispatch_roe_gather`` plus the FP8 W1/W3 GEMM's operand rows.
+
+    Takes ``dispatch_roe_ag(..., keep_fp8=True)``'s output. The BF16 expert
+    buffer is still built, from the dequantized tokens, but only as the
+    autograd input that routes dX to the reduce-scatter: the GEMM reads
+    ``(q_rows [cap, D // 2] packed, s_rows [cap, 1])`` instead, so XLA drops
+    the forward dequantize and BF16 gather (nothing reads them).
+    """
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+        roe_sort_gather,
+    )
+    # pylint: enable=g-import-not-at-top
+
+    num_tokens, hidden_dim = x_TD.shape
+    x_ep = (
+        x_TD.reshape(num_tokens, hidden_dim // 128, 128)
+        if self._resolve_roe_3d_tokens(hidden_dim, x_TD.element_size())
+        else x_TD
+    )
+    with maybe_set_sparse_mesh():
+      x_all_GD = _DequantizeEpAllGather.apply(
+          packed_all, scale_all, x_ep, self.ep_mesh, self.ep_mesh.get_group()
+      )
+    routed_input_RD, num_tokens_per_expert_e, metadata = (
+        self.dispatch_roe_gather(x_all_GD, scores_all_GK, ids_all_GK, x_TD)
+    )
+    if metadata.overflow is not None:
+      raise NotImplementedError(
+          "roe_fp8_direct does not support ep_overflow_mode='chunked'"
+      )
+    with torch.no_grad(), maybe_set_sparse_mesh():
+      q_rows = roe_sort_gather(
+          packed_all,
+          metadata.token_indices_experts_sorted_N,
+          metadata.start_count_2,
+          metadata.src_rows,
+          metadata.tokens,
+          metadata.blocks,
+          cap=routed_input_RD.shape[0],
+          top_k=self.top_k,
+          gather_block_size=metadata.gather_block_size,
+          reduce_block_size=metadata.reduce_block_size,
+          zero_pad_tail=self.roe_zero_pad_tail,
+      )
+      # Rows past the routed count get scale 1, so the GEMM never reads a
+      # stale scale.
+      scale_flat = scale_all.reshape(-1)
+      ids = metadata.token_indices_experts_sorted_N.clamp(
+          0, scale_flat.numel() - 1
+      )
+      valid = (
+          torch.arange(ids.numel(), device=ids.device, dtype=torch.int32)
+          < metadata.start_count_2[1]
+      )
+      s_rows = torch.where(
+          valid, scale_flat[ids], torch.ones_like(scale_flat[ids])
+      ).reshape(-1, 1)
+    return routed_input_RD, num_tokens_per_expert_e, metadata, (q_rows, s_rows)
 
   def _dispatch_ring_of_experts(
       self,
@@ -2656,16 +2750,21 @@ class TpuRoutedExperts(RoutedExperts):
       *,
       pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
       experts_params: dict[str, torch.Tensor] | None = None,
+      fp8_lhs_rows: tuple[torch.Tensor, torch.Tensor] | None = None,
       fp8_combine: RoeFusedCombine | None = None,
   ) -> torch.Tensor:
     """Runs only the EP grouped-experts stage on already-dispatched tokens.
 
+    ``fp8_lhs_rows`` (``roe_fp8_direct``): the rows' packed e4m3 bytes and
+    scales, which the FP8 experts read instead of quantizing the rows.
     ``fp8_combine`` (``roe_fp8_fused_combine``): the experts return the RoE
     unsort-reduce of their output, not rows.
     """
     expert_kwargs = {}
     if pre_unsharded_weights is not None:
       expert_kwargs["pre_unsharded_weights"] = pre_unsharded_weights
+    if fp8_lhs_rows is not None:
+      expert_kwargs["fp8_lhs_rows"] = fp8_lhs_rows
     if fp8_combine is not None:
       expert_kwargs["fp8_combine"] = fp8_combine
     if self.scale_before_down_proj:
@@ -2713,10 +2812,18 @@ class TpuRoutedExperts(RoutedExperts):
       x_TD: torch.Tensor,
       topk_scores_TK: torch.Tensor,
       topk_expert_ids_TK: torch.Tensor,
-  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pure-SC RoE dispatch AG stage (no TC gather kernel)."""
+  ) -> tuple[torch.Tensor, ...]:
+    """Pure-SC RoE dispatch AG stage (no TC gather kernel).
+
+    Returns ``(x_all_GD, scores_all_GK, ids_all_GK)``, plus the token scales
+    last with ``roe_fp8_direct`` (``x_all_GD`` is then the packed e4m3
+    tokens); ``ep_gather_experts_reduce_stage`` takes them in that order.
+    """
     return self.token_dispatcher.dispatch_roe_ag(
-        x_TD, topk_scores_TK, topk_expert_ids_TK
+        x_TD,
+        topk_scores_TK,
+        topk_expert_ids_TK,
+        keep_fp8=self.token_dispatcher.roe_fp8_direct,
     )
 
   def ep_gather_experts_reduce_stage(
@@ -2725,15 +2832,28 @@ class TpuRoutedExperts(RoutedExperts):
       scores_all_GK: torch.Tensor,
       ids_all_GK: torch.Tensor,
       x_TD: torch.Tensor,
+      scale_all_G: torch.Tensor | None = None,
       *,
       experts_params: dict[str, torch.Tensor] | None = None,
   ) -> torch.Tensor | None:
-    """Pure-TC RoE stage: routing + gather + grouped-experts GMM + unsort-reduce."""
-    routed_input_RD, num_tokens_per_expert_e, metadata = (
-        self.token_dispatcher.dispatch_roe_gather(
-            x_all_GD, scores_all_GK, ids_all_GK, x_TD
-        )
-    )
+    """Pure-TC RoE stage: routing + gather + grouped-experts GMM + unsort-reduce.
+
+    ``scale_all_G`` (``roe_fp8_direct``) marks ``x_all_GD`` as the packed
+    e4m3 tokens, which the FP8 W1/W3 GEMM then reads directly.
+    """
+    fp8_lhs_rows = None
+    if scale_all_G is not None:
+      routed_input_RD, num_tokens_per_expert_e, metadata, fp8_lhs_rows = (
+          self.token_dispatcher.dispatch_roe_gather_fp8_direct(
+              x_all_GD, scores_all_GK, ids_all_GK, x_TD, scale_all_G
+          )
+      )
+    else:
+      routed_input_RD, num_tokens_per_expert_e, metadata = (
+          self.token_dispatcher.dispatch_roe_gather(
+              x_all_GD, scores_all_GK, ids_all_GK, x_TD
+          )
+      )
     fp8_combine = None
     if self.token_dispatcher.roe_fp8_fused_combine != "off":
       if metadata.overflow is not None:
@@ -2753,6 +2873,7 @@ class TpuRoutedExperts(RoutedExperts):
         num_tokens_per_expert_e,
         metadata,
         experts_params=experts_params,
+        fp8_lhs_rows=fp8_lhs_rows,
         fp8_combine=fp8_combine,
     )
     if fp8_combine is not None:

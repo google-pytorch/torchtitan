@@ -131,7 +131,10 @@ def use_expert_parallel(
       row-wise to ``float8_e4m3fn`` before the ``ragged_all_to_all`` dispatch
       and feeding them to the FP8 W1/W3 GEMM
       (``TpuAllToAllTokenDispatcher.Config.ep_quantize_ragged_all_to_all``).
-      Needs ``use_fp8_grouped_mm`` on the routed experts (raises otherwise).
+      Needs ``use_fp8_grouped_mm`` on the routed experts (raises otherwise)
+      and a ragged transport (an explicit ``"all_to_all"`` or
+      ``"ring_of_experts"`` raises when the dispatcher is built; ``"auto"``
+      warns once if it picks Ring-of-Experts).
       Experts with ``fp8_w13_fused_lhs_quant`` get the same warning as for
       ``quantize_token_all_gather``.
   """

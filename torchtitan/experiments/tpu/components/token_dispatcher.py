@@ -1331,6 +1331,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # Backward stays BF16. The rows stay `float8_e4m3fn` from the
     # quantization through the all-to-all to the GEMM, like the quantized
     # Ring-of-Experts all-gather's. `ragged_3d_tokens=True` is not supported.
+    # Only the ragged all-to-all dispatch is quantized, so an explicit
+    # "all_to_all" / "ring_of_experts" transport raises, and "auto" warns
+    # once when it resolves to one of them.
     ep_quantize_ragged_all_to_all: bool = False
 
   def __init__(self, config: Config):
@@ -1387,6 +1390,16 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       )
     self._warned_unquantized_transport = False
     self.ep_quantize_ragged_all_to_all = config.ep_quantize_ragged_all_to_all
+    if self.ep_quantize_ragged_all_to_all and config.ep_transport in (
+        "all_to_all",
+        "ring_of_experts",
+    ):
+      raise ValueError(
+          "ep_quantize_ragged_all_to_all quantizes the ragged_all_to_all token"
+          f" dispatch, which ep_transport={config.ep_transport!r} does not"
+          " run; use ep_transport='ragged_all_to_all' or 'auto'"
+      )
+    self._warned_unquantized_ragged = False
     self._scale_before_down_proj = False
     self._ep_rank_holder_ref: weakref.ReferenceType | None = None
     self._ep_local_rank_buf: torch.Tensor | None = None
@@ -2235,30 +2248,50 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     return self.combine_roe_rs(partial_GD, x_TD)
 
   def _warn_unquantized_token_transport(self, transport: str) -> None:
-    """Warns once that ``transport`` leaves the tokens unquantized.
+    """Warns once per flag that ``transport`` leaves the tokens unquantized.
 
     ``ep_quantize_token_all_gather`` quantizes only the Ring-of-Experts token
-    all-gather. An explicit non-RoE transport raises at construction, but
-    "auto" picks per shape (RoE needs ``ep_size <= top_k``, a TPU and
-    ``hidden_dim % 128 == 0``), and an unset transport runs upstream's
-    all-to-all, so those dispatch BF16 tokens with only this warning.
+    all-gather and ``ep_quantize_ragged_all_to_all`` only the ragged
+    all-to-all dispatch. An explicit transport that runs neither raises at
+    construction, but "auto" picks per shape (RoE needs ``ep_size <= top_k``,
+    a TPU and ``hidden_dim % 128 == 0``), and an unset transport runs
+    upstream's all-to-all, so those dispatch BF16 tokens with only this
+    warning.
     """
-    if not self.ep_quantize_token_all_gather or (
-        self._warned_unquantized_transport
-    ):
+    warn_all_gather = (
+        self.ep_quantize_token_all_gather
+        and transport != "ring_of_experts"
+        and not self._warned_unquantized_transport
+    )
+    warn_ragged = (
+        self.ep_quantize_ragged_all_to_all
+        and transport != "ragged_all_to_all"
+        and not self._warned_unquantized_ragged
+    )
+    if not (warn_all_gather or warn_ragged):
       return
-    # Dynamo cannot trace the attribute write or the logger call; make_fx and
-    # eager run them as Python.
+    # Dynamo cannot trace the attribute writes or the logger call; make_fx
+    # and eager run them as Python.
     if torch.compiler.is_compiling():
       return
-    self._warned_unquantized_transport = True
-    logger.warning(
-        "ep_quantize_token_all_gather has no effect: ep_transport=%r resolved"
-        " to %r, which dispatches BF16 tokens; only the Ring-of-Experts token"
-        " all-gather is quantized.",
-        self.ep_transport,
-        transport,
-    )
+    if warn_all_gather:
+      self._warned_unquantized_transport = True
+      logger.warning(
+          "ep_quantize_token_all_gather has no effect: ep_transport=%r"
+          " resolved to %r, which dispatches BF16 tokens; only the"
+          " Ring-of-Experts token all-gather is quantized.",
+          self.ep_transport,
+          transport,
+      )
+    if warn_ragged:
+      self._warned_unquantized_ragged = True
+      logger.warning(
+          "ep_quantize_ragged_all_to_all has no effect: ep_transport=%r"
+          " resolved to %r; only the ragged_all_to_all token dispatch is"
+          " quantized.",
+          self.ep_transport,
+          transport,
+      )
 
   @annotate_fn({"EP": "dispatch"})
   def dispatch(
@@ -2313,8 +2346,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       )
     ep_size = self.ep_mesh.size()
     resolved_transport = self._resolve_ep_transport(ep_size, x_TD)
-    if resolved_transport != "ring_of_experts":
-      self._warn_unquantized_token_transport(resolved_transport)
+    self._warn_unquantized_token_transport(resolved_transport)
 
     if resolved_transport == "ring_of_experts":
       roe_kwargs = {}

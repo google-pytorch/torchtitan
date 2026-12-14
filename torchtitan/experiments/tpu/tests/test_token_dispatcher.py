@@ -1858,3 +1858,93 @@ def test_dispatch_and_combine_carry_their_ep_annotations():
     assert not hasattr(
         TpuAllToAllTokenDispatcher._warn_unquantized_token_transport, "__wrapped__"
     )
+
+
+@pytest.mark.parametrize("ep_transport", ["all_to_all", "ring_of_experts"])
+def test_quantize_ragged_all_to_all_rejects_non_ragged_transports(ep_transport):
+    config = TpuAllToAllTokenDispatcher.Config(
+        num_experts=8,
+        top_k=2,
+        ep_transport=ep_transport,
+        ep_quantize_ragged_all_to_all=True,
+    )
+    with pytest.raises(ValueError, match="ep_quantize_ragged_all_to_all"):
+        config.build()
+
+
+@pytest.mark.parametrize("ep_transport", [None, "auto", "ragged_all_to_all"])
+def test_quantize_ragged_all_to_all_accepts_ragged_capable_transports(
+    ep_transport,
+):
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=8,
+        top_k=2,
+        ep_transport=ep_transport,
+        ep_quantize_ragged_all_to_all=True,
+    ).build()
+    assert dispatcher.ep_quantize_ragged_all_to_all
+
+
+def test_quantize_ragged_all_to_all_warns_once_on_upstream_all_to_all():
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=8, top_k=2, ep_quantize_ragged_all_to_all=True
+    ).build()
+    dispatcher.ep_mesh = _FakeEpMesh(2)
+    sentinel = object()
+    with (
+        mock.patch.object(
+            AllToAllTokenDispatcher, "dispatch", return_value=sentinel
+        ),
+        mock.patch.object(td.logger, "warning") as warning,
+    ):
+        for _ in range(2):
+            assert dispatcher.dispatch(torch.randn(4, 128), None, None, None) is sentinel
+    assert warning.call_count == 1
+    assert "ep_quantize_ragged_all_to_all has no effect" in warning.call_args[0][0]
+    assert warning.call_args[0][1:] == ("all_to_all", "all_to_all")
+
+
+@pytest.mark.parametrize("roe_can_run,expect_warning", [(True, True), (False, False)])
+def test_quantize_ragged_all_to_all_warns_only_when_auto_picks_roe(
+    roe_can_run, expect_warning
+):
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=8,
+        top_k=2,
+        ep_transport="auto",
+        ep_quantize_ragged_all_to_all=True,
+    ).build()
+    dispatcher.ep_mesh = _FakeEpMesh(2)  # EP 2 <= top_k 2: RoE if it can run.
+    holder = torch.nn.Module()
+    dispatcher.bind_ep_rank_holder(holder)
+    x = torch.randn(4, 128)
+
+    class _Stop(Exception):
+        pass
+
+    with (
+        mock.patch.object(
+            TpuAllToAllTokenDispatcher,
+            "ring_of_experts_unsupported_reason",
+            return_value=None if roe_can_run else "it needs a TPU",
+        ),
+        mock.patch.object(
+            dispatcher, "_dispatch_ring_of_experts", side_effect=_Stop
+        ),
+        mock.patch.object(dispatcher, "_ep_buffer_capacity", side_effect=_Stop),
+        mock.patch.object(td.logger, "warning") as warning,
+    ):
+        for _ in range(2):
+            with pytest.raises(_Stop):
+                dispatcher.dispatch(
+                    x, None, torch.zeros(4, 2, dtype=torch.long), None
+                )
+    if expect_warning:
+        assert warning.call_count == 1
+        assert warning.call_args[0][1:] == ("auto", "ring_of_experts")
+    else:
+        warning.assert_not_called()

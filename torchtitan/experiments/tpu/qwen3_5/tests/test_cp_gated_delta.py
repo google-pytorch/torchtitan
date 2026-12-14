@@ -945,6 +945,49 @@ class AllGatherReduceScatterChecksTest(absltest.TestCase):
       self.module(self.x)
 
 
+class AllGatherReduceScatterGroupTest(absltest.TestCase):
+  """``allgather_reducescatter`` takes the CP group from the saved mesh."""
+
+  def test_uses_the_saved_cp_group_without_spmd_context(self):
+    """No SPMD mesh has a ``cp`` axis in the scan body under EP.
+
+    The inner layer's saved mesh must still give the group; with none the
+    layer would run ``all_to_all`` instead.
+    """
+    model_cfg = GatedDeltaNetContextParallelTransform(
+        load_balancer=None, cp_strategy="allgather_reducescatter"
+    ).transform(config_registry.qwen35_debugmodel().model_spec.model)
+    _, delta_cfg, _, _ = next(
+        iter(model_cfg.traverse(CPTpuGatedDeltaNet.Config))
+    )
+    with torch.device("cpu"):
+      module = delta_cfg.build()
+    group = types.SimpleNamespace(size=lambda: 2)
+    cp_mesh = types.SimpleNamespace(
+        get_local_rank=lambda: 0, get_group=lambda: group
+    )
+    module.parallelize(
+        types.SimpleNamespace(
+            cp_enabled=True,
+            get_optional_mesh=lambda name: cp_mesh if name == "cp" else None,
+        )
+    )
+    self.assertIsNone(
+        cp_attention.spmd_mesh_group(cp_attention.MeshAxisName.CP)
+    )
+    x = torch.randn(4, module.in_proj_q.in_features)
+    with (
+        mock.patch.object(
+            module, "_forward_allgather_reducescatter", return_value=x
+        ) as forward,
+        # The `all_to_all` path, taken without a group.
+        mock.patch.object(TpuGatedDeltaNet, "forward", return_value=x),
+    ):
+      module(x)
+    forward.assert_called_once()
+    self.assertIs(forward.call_args.args[1], group)
+
+
 class CPQwen35ConfigTest(parameterized.TestCase):
   """Recipes, the GatedDeltaNet transform and its validation."""
 

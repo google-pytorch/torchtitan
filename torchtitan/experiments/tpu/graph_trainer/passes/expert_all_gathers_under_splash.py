@@ -293,12 +293,21 @@ _VIEW_NAMES = (
 
 
 def _is_view_op(target: object) -> bool:
-    """Whether ``target`` only views its input: by name, or ``OpOverload.is_view``."""
+    """Whether ``target`` returns one view of its input.
+
+    By name, or ``OpOverload.is_view`` for single-tensor ops. Multi-output views
+    (``split``, ``unbind``, ``chunk``) are excluded: the barrier-placement walk
+    would otherwise wrap their tuple output.
+    """
     if any(v in str(target) for v in _VIEW_NAMES):
         return True
-    return isinstance(target, torch._ops.OpOverload) and bool(
-        getattr(target, "is_view", False)
-    )
+    if not (
+        isinstance(target, torch._ops.OpOverload)
+        and getattr(target, "is_view", False)
+    ):
+        return False
+    returns = target._schema.returns
+    return len(returns) == 1 and str(returns[0].type) == "Tensor"
 
 
 def _is_ignored_prequant_weight(node: torch.fx.Node) -> bool:

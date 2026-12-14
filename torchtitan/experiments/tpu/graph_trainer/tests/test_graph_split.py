@@ -1197,6 +1197,9 @@ class GraphSplitTest(absltest.TestCase):
     ):
       self.assertTrue(under_splash_lib._is_view_op(op), op)
     self.assertFalse(under_splash_lib._is_view_op(torch.ops.aten.add.Tensor))
+    # Multi-output views return a tuple the barrier walk must not wrap.
+    for op in (torch.ops.aten.split.Tensor, torch.ops.aten.unbind.int):
+      self.assertFalse(under_splash_lib._is_view_op(op), op)
 
   @staticmethod
   def _wrap_in_scan(sub_gm: torch.fx.GraphModule) -> torch.fx.GraphModule:

@@ -159,6 +159,7 @@ def apply_expert_all_gathers_under_splash(
 
     order = {node: index for index, node in enumerate(gm.graph.nodes)}
     barriers = 0
+    skipped_prequant = 0
     for layer_copy, weights in gathered.items():
         anchor = splash.get(layer_copy)
         if anchor is None:
@@ -166,6 +167,11 @@ def apply_expert_all_gathers_under_splash(
         # A gather computed from the Splash output (e.g. the MoE token
         # dispatch gather) cannot be joined with it: that would be a cycle.
         weights = [w for w in weights if not _reads(w, anchor, order)]
+        # A BF16 weight read only by a pre-quantized FP8 op stays out, so XLA
+        # DCE can drop its gather (see `_is_ignored_prequant_weight`).
+        live = [w for w in weights if not _is_ignored_prequant_weight(w)]
+        skipped_prequant += len(weights) - len(live)
+        weights = live
         if not weights:
             continue
         values = [anchor, *weights]
@@ -205,6 +211,15 @@ def apply_expert_all_gathers_under_splash(
         barriers += 1
 
     if not barriers:
+        if skipped_prequant:
+            # Every gathered weight was a dead BF16 pre-quantization input:
+            # nothing to join, and nothing misconfigured.
+            logger.info(
+                "expert_all_gathers_under_splash: all %d gathered weights feed"
+                " only pre-quantized FP8 ops; no barriers",
+                skipped_prequant,
+            )
+            return gm
         raise ValueError(
             "expert_all_gathers_under_splash found no layer with both gathered "
             "MoE weights and a Splash attention output"
@@ -277,6 +292,15 @@ _VIEW_NAMES = (
 )
 
 
+def _is_view_op(target: object) -> bool:
+    """Whether ``target`` only views its input: by name, or ``OpOverload.is_view``."""
+    if any(v in str(target) for v in _VIEW_NAMES):
+        return True
+    return isinstance(target, torch._ops.OpOverload) and bool(
+        getattr(target, "is_view", False)
+    )
+
+
 def _is_ignored_prequant_weight(node: torch.fx.Node) -> bool:
     """Whether ``node`` is a BF16 weight kept only for FP8 prequant grad routing.
 
@@ -300,7 +324,7 @@ def _is_ignored_prequant_weight(node: torch.fx.Node) -> bool:
         seen.add(u)
         if u.op != "call_function":
             return False
-        if any(v in str(u.target) for v in _VIEW_NAMES):
+        if _is_view_op(u.target):
             # Follow views to their readers. A view nobody reads (left over
             # from tracing) neither keeps the BF16 value live nor routes it.
             stack.extend(u.users)
@@ -387,7 +411,7 @@ def _apply_to_scan_body(
             only_u = next(iter(cur.users))
             if (
                 only_u.op == "call_function"
-                and any(v in str(only_u.target) for v in _VIEW_NAMES)
+                and _is_view_op(only_u.target)
                 and only_u.users
             ):
                 cur = only_u

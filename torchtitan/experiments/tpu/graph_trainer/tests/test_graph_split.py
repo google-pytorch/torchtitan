@@ -1171,6 +1171,33 @@ class GraphSplitTest(absltest.TestCase):
     under_splash_lib.apply_expert_all_gathers_under_splash(gm)
     self._assert_weight_joined_with_splash(gm, nodes)
 
+  def test_expert_all_gathers_under_splash_skips_dead_prequant_bf16(self):
+    """Non-scan path: a BF16 gather read only by fp8_*_pre is not joined."""
+    if not hasattr(torch.ops.tt_experts, "fp8_paired_grouped_mm_pre"):
+      torch.library.define(
+          "tt_experts::fp8_paired_grouped_mm_pre",
+          "(Tensor x, Tensor w1_bf16, Tensor w13_q) -> Tensor",
+      )
+    gm, nodes = self._attention_moe_graph(ep_token_gather=False)
+    moe, weight = nodes["moe"], nodes["weight_gather"]
+    moe.target = torch.ops.tt_experts.fp8_paired_grouped_mm_pre.default
+    moe.args = (moe.args[0], weight, weight)
+    under_splash_lib.apply_expert_all_gathers_under_splash(gm)
+    self.assertEmpty(
+        [n for n in gm.graph.nodes if n.target is _optimization_barrier]
+    )
+    self.assertEqual(list(weight.users), [moe])
+
+  def test_view_ops_are_recognized_by_is_view(self):
+    # `transpose` matches by name; `unfold` and `as_strided` only via is_view.
+    for op in (
+        torch.ops.aten.transpose.int,
+        torch.ops.aten.unfold.default,
+        torch.ops.aten.as_strided.default,
+    ):
+      self.assertTrue(under_splash_lib._is_view_op(op), op)
+    self.assertFalse(under_splash_lib._is_view_op(torch.ops.aten.add.Tensor))
+
   @staticmethod
   def _wrap_in_scan(sub_gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
     outer_graph = torch.fx.Graph()

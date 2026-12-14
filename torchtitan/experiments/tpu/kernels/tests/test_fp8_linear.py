@@ -264,6 +264,38 @@ class ConvertLinearsTest(absltest.TestCase):
         )
         self.assertEqual(mod_fwd_only.scan_prequantize_groups(), {})
 
+    def test_prequantized_buffer_sharding_placements(self):
+        import spmd_types as spmd
+        from torchtitan.protocols.sharding import ShardingConfig
+
+        weight_layout = spmd.SpmdType(
+            {"dp_shard": spmd.R, "cp": spmd.R},
+            spmd.PartitionSpec("tp", None),
+        )
+        sharding = ShardingConfig(state_shardings={"weight": weight_layout})
+        cfg = _TinyModel.Config(
+            wq=Linear.Config(
+                in_features=8, out_features=16, sharding_config=sharding
+            ),
+            wo=Linear.Config(in_features=16, out_features=8, bias=True),
+            layers=[Linear.Config(in_features=8, out_features=8)],
+            lm_head=Linear.Config(in_features=8, out_features=32),
+        )
+        cfg = fp8_linear.convert_linears(
+            cfg,
+            filter_fqns=("lm_head",),
+            fp8_gather_quantized_weights=True,
+        )
+        self.assertIs(cfg.wq.sharding_config, sharding)
+        mod = cfg.wq.build()
+        updated = mod._with_prequantized_placements(sharding)
+        want = spmd.SpmdType(
+            {"dp_shard": spmd.R, "cp": spmd.R, "tp": spmd.R}
+        )
+        self.assertEqual(updated.state_shardings["fp8_w_q"], want)
+        self.assertEqual(updated.state_shardings["fp8_w_scale"], want)
+        self.assertEqual(updated.state_shardings["weight"], weight_layout)
+
 
 class _TinyModel(Module):
 

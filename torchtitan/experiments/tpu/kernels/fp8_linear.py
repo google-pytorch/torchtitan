@@ -29,11 +29,14 @@ import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+import spmd_types as spmd
 import torch
 from torch.distributed.tensor import DTensor
 from torch_tpu._internal import pallas
+from torchtitan.distributed.spmd_types import _per_axis_types
 from torchtitan.experiments.tpu.kernels import fp8_scale
 from torchtitan.models.common.linear import Linear
+from torchtitan.protocols.sharding import ShardingConfig
 
 FWD_DTYPE = jnp.float8_e4m3fn
 BWD_DTYPE = jnp.float8_e5m2
@@ -531,6 +534,39 @@ class TpuFp8Linear(Linear):
                 persistent=False,
             )
 
+    def _with_prequantized_placements(
+        self, config: ShardingConfig
+    ) -> ShardingConfig:
+        """``config`` plus replicated placements for the pre-quantized buffers.
+
+        ``Module._distribute_states`` requires a placement for every buffer.
+        The placeholder buffers stay empty and replicated; ``LayerStack.run``
+        swaps each scanned layer's gathered FP8 weight and scale in.
+        """
+        state_shardings = dict(config.state_shardings)
+        ref = state_shardings.get("weight")
+        if ref is None:
+            ref = next(iter(state_shardings.values()), None)
+        if ref is not None:
+            placement = spmd.SpmdType(
+                {axis.value: spmd.R for axis in _per_axis_types(ref)}
+            )
+            for key in self.scan_prequantize_groups():
+                for suffix in ("_q", "_scale"):
+                    state_shardings.setdefault(f"{key}{suffix}", placement)
+        return dataclasses.replace(config, state_shardings=state_shardings)
+
+    def _distribute_states(self, parallel_dims) -> None:
+        if (
+            self.fp8_gather_quantized_weights
+            and self.fp8_grad_input
+            and self._sharding_config is not None
+        ):
+            self._sharding_config = self._with_prequantized_placements(
+                self._sharding_config
+            )
+        super()._distribute_states(parallel_dims)
+
     def scan_prequantize_groups(self) -> dict[str, tuple[str, ...]]:
         """Opt in to `LayerStack` pre-quantized FP8 scan gathers."""
         if not (self.fp8_gather_quantized_weights and self.fp8_grad_input):
@@ -589,6 +625,7 @@ def convert_linears(
             out_features=linear_config.out_features,
             bias=False,
             param_init=linear_config.param_init,
+            sharding_config=linear_config.sharding_config,
             fp8_grad_weight=fp8_grad_weight,
             fp8_grad_input=fp8_grad_input,
             fp8_gather_quantized_weights=fp8_gather_quantized_weights,

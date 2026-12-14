@@ -234,7 +234,14 @@ class TpuPackedFeedForwardConverter(ModelConfigConverter):
           type(config).__qualname__ != "Gemma4FeedForward.Config"
       ):
         continue
-      if type(config.w13) is not Linear.Config:
+      # TpuFp8Linear is a bias-free Linear with one FP8 scale per weight row and
+      # per input row, so moving rows into [w1; w3] keeps every scale. Only the
+      # single projection calls the Linear itself; TpuPackedFeedForward's two
+      # F.linears would drop FP8.
+      if type(config.w13) is not Linear.Config and not (
+          self.single_projection
+          and type(config.w13).__qualname__ == "TpuFp8Linear.Config"
+      ):
         continue
       replacement = derive(config, target_cls)
       if parent is None:

@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 GraphTrainerFSDPBarrierPolicy = Literal["none", "prefetch", "interleave"]
 BackwardPartitionMode = Literal["none", "by_layer", "fsdp_pipeline"]
 PipelinedCollective = Literal["ag", "rs"]
-DualScPinOp = Literal["ag", "rs", "ep_rs"]
+DualScPinOp = Literal["ag", "rs", "ep_rs", "efsdp_rs"]
 DualScLayoutPin = Literal["off", "outer", "both"]
 # This extends TPUTrainer's optimizer_compile modes with joint-graph execution.
 TpuGraphTrainerOptimizerCompileMode = Literal[
@@ -121,6 +121,12 @@ class DualSparseCoreConfig:
   layout_pin: DualScLayoutPin = "off"
   # Minimum tensor byte size (max of input/output) for ``layout_pin``.
   layout_pin_min_bytes: int = 2 * 1024 * 1024
+  # SparseCore index (0 or 1) for EP collectives (default SC0) and FSDP
+  # collectives (default SC1). Swapping to (1, 0) isolates latency-sensitive EP
+  # collectives on SC1 from single-core Pallas SparseCore kernels (which always
+  # run on SC0).
+  ep_core_id: int = 0
+  fsdp_core_id: int = 1
 
 
 @dataclass(kw_only=True, slots=True)
@@ -372,7 +378,7 @@ def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:
         "compile.dual_sc_collectives.min_bytes must be >= 0, got "
         f"{dual_sc.min_bytes}"
     )
-  valid_ops = {"ag", "rs", "ep_rs"}
+  valid_ops = {"ag", "rs", "ep_rs", "efsdp_rs"}
   invalid_ops = [op for op in dual_sc.pin_ops if op not in valid_ops]
   if invalid_ops:
     raise ValueError(
@@ -817,16 +823,24 @@ def apply_tpu_graph_trainer_model_transforms(
   # TODO(#195): remove TpuPackedFeedForward and this converter call.
   if config.model_spec is not None:
     from torchtitan.experiments.tpu.components.ffn import TpuPackedFeedForwardConverter  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.profiling.mfu_flops import maybe_apply_mfu_flops_mode  # pylint: disable=g-import-not-at-top
 
     tp_degree = max(1, config.parallelism.tensor_parallel_degree)
-    config.model_spec = dataclasses.replace(
-        config.model_spec,
-        model=TpuPackedFeedForwardConverter.Config(
+    model = (
+        TpuPackedFeedForwardConverter.Config(
             tp_degree=tp_degree,
             single_projection=compile_config.use_scan_layers,
         )
         .build()
-        .convert(config.model_spec.model),
+        .convert(config.model_spec.model)
+    )
+    # Apply before `with_tpu_stacked_layers` so the stacked/scanned config
+    # preserves MaxText FLOP accounting when reconstructing an unstacked meta
+    # model.
+    model = maybe_apply_mfu_flops_mode(model, config.tpu_config.mfu_flops_mode)
+    config.model_spec = dataclasses.replace(
+        config.model_spec,
+        model=model,
     )
 
   if not compile_config.use_scan_layers:

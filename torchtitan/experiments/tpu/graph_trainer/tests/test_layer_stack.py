@@ -1310,7 +1310,8 @@ class TestPrequantizedScanBody(unittest.TestCase):
         stack = self._stack()
         seen = {}
 
-        def quantize(shard, all_gather):
+        def quantize(shard, all_gather, reduce_amax=None):
+            del all_gather, reduce_amax
             seen["shard"] = shard
             return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
 
@@ -1318,7 +1319,7 @@ class TestPrequantizedScanBody(unittest.TestCase):
             seen["params"] = params
             return carry + 1
 
-        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize)]
+        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize, None)]
         scan_body = stack._prequantized_scan_body(body, prequant)
         w1, w3 = torch.randn(2, 3), torch.randn(2, 5)
         out, y = scan_body(torch.zeros(2), {"mlp__w1": w1, "mlp__w3": w3})
@@ -1334,6 +1335,90 @@ class TestPrequantizedScanBody(unittest.TestCase):
         self.assertIs(params["mlp.w3"], w3)
         # The group's shards are quantized together, concatenated on the last axis.
         torch.testing.assert_close(seen["shard"], torch.cat([w1, w3], dim=-1))
+
+    def _plan_with_holder(self, shapes, gather_dim, layer_shapes=None):
+        holder = LayerStackHolder()
+        for name, shape in shapes.items():
+            holder.register_parameter(
+                name.replace(".", "__"), nn.Parameter(torch.zeros(shape))
+            )
+        stack = LayerStack(nn.ModuleDict(), holder=holder)
+        stack.names = list(shapes)
+        fake_pg = object()
+        stack.fsdp_plan = {
+            name.replace(".", "__"): ScanFSDPSpec(
+                group_name="fsdp",
+                group=fake_pg,
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.bfloat16,
+                sharded=True,
+                gather_dim=gather_dim,
+            )
+            for name in shapes
+        }
+
+        class FakeExperts(nn.Module):
+            @staticmethod
+            def scan_prequantize_groups():
+                return {"fp8_w13": ("w1", "w3")}
+
+            @staticmethod
+            def scan_prequantize(shard, all_gather, reduce_amax=None):
+                del all_gather, reduce_amax
+                return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
+
+        template = nn.ModuleDict({"mlp": FakeExperts()})
+        return stack, stack._plan_prequantized_gathers(template, layer_shapes or {})
+
+    def test_prequantized_plan_accepts_flattened_and_reshapes_to_3d(self):
+        # Case A (EP=1, 512 ranks): [L, E*K, N] flattened with gather_dim=0.
+        stack, plan = self._plan_with_holder(
+            {"mlp.w1": (2, 12, 3), "mlp.w3": (2, 12, 5)},
+            gather_dim=0,
+            layer_shapes={"mlp.w1": (4, 3, 3), "mlp.w3": (4, 3, 5)},
+        )
+        self.assertEqual(len(plan), 1)
+        self.assertEqual(plan[0][4], (4, 3))
+
+        seen = {}
+        def quantize(shard, all_gather, reduce_amax=None):
+            del all_gather, reduce_amax
+            return shard.to(torch.float8_e4m3fn), torch.ones(1, shard.shape[-1])
+
+        def body(carry, params):
+            seen["q_shape"] = tuple(params["mlp.fp8_w13_q"].shape)
+            return carry
+
+        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize, (4, 3))]
+        stack.fsdp_plan = {}
+        scan_body = stack._prequantized_scan_body(body, prequant)
+        scan_body(torch.zeros(1), {"mlp__w1": torch.randn(12, 3), "mlp__w3": torch.randn(12, 5)})
+        self.assertEqual(seen["q_shape"], (4, 3, 8))
+
+    def test_prequantized_plan_accepts_ep_gather_dim_1_and_rejects_column_axis(self):
+        # Case B (EP>1, 512 ranks): [L, E_local, K_shard, N] with gather_dim=1.
+        _, plan_dim1 = self._plan_with_holder(
+            {"mlp.w1": (2, 4, 8, 3), "mlp.w3": (2, 4, 8, 5)},
+            gather_dim=1,
+        )
+        self.assertEqual(len(plan_dim1), 1)
+        self.assertIsNone(plan_dim1[0][4])
+
+        # Trailing column axis (gather_dim=2 for 3D slice) must be rejected.
+        _, plan_col = self._plan_with_holder(
+            {"mlp.w1": (2, 4, 8, 3), "mlp.w3": (2, 4, 8, 5)},
+            gather_dim=2,
+        )
+        self.assertEqual(plan_col, [])
+
+        # Mismatched flattened leading dimensions must be rejected.
+        _, plan_mismatch = self._plan_with_holder(
+            {"mlp.w1": (2, 12, 3), "mlp.w3": (2, 12, 5)},
+            gather_dim=0,
+            layer_shapes={"mlp.w1": (4, 3, 3), "mlp.w3": (3, 4, 5)},
+        )
+        self.assertEqual(plan_mismatch, [])
+
 
 
 class TestPeriodicMoePipeline(unittest.TestCase):
@@ -2108,8 +2193,8 @@ class _Fp8Experts(nn.Module):
         return {"fp8_w13": ("w1", "w3")}
 
     @staticmethod
-    def scan_prequantize(shard, all_gather):
-        del all_gather
+    def scan_prequantize(shard, all_gather, reduce_amax=None):
+        del all_gather, reduce_amax
         return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
 
 
@@ -2126,8 +2211,17 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
             gather_dim=gather_dim,
         )
 
+    @staticmethod
+    def _holder(keys):
+        """Stacks of two [4, 2] layers, so the planner sees each slice's rank."""
+        holder = LayerStackHolder()
+        for key in keys:
+            holder.register_parameter(key, nn.Parameter(torch.zeros(2, 4, 2)))
+        return holder
+
     def _stack(self, specs):
-        stack = LayerStack(nn.ModuleDict(), holder=None)
+        keys = [f"p{pos}__moe__{w}" for pos in range(2) for w in ("w1", "w3")]
+        stack = LayerStack(nn.ModuleDict(), holder=self._holder(keys))
         stack.entries = [
             (pos, f"moe.{w}", f"p{pos}__moe__{w}")
             for pos in range(2)
@@ -2145,7 +2239,7 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
             self._templates(), {}
         )
         self.assertEqual(
-            [(p, prefix, keys) for p, prefix, keys, _, _ in plan],
+            [(p, prefix, keys) for p, prefix, keys, *_ in plan],
             [
                 (0, "moe.fp8_w13", ["p0__moe__w1", "p0__moe__w3"]),
                 (1, "moe.fp8_w13", ["p1__moe__w1", "p1__moe__w3"]),
@@ -2193,7 +2287,9 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
                     self._templates(),
                     {"p0__moe__w1": (4, 2)} if flattened else {},
                 )
-                single = LayerStack(nn.ModuleDict(), holder=None)
+                single = LayerStack(
+                    nn.ModuleDict(), holder=self._holder(["moe__w1", "moe__w3"])
+                )
                 single.names = names
                 single.fsdp_plan = {"moe__w1": spec, "moe__w3": spec}
                 got_single = single._plan_prequantized_gathers(
@@ -2201,7 +2297,7 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
                     {"moe.w1": (4, 2)} if flattened else {},
                 )
                 self.assertEqual(
-                    [(prefix, ns) for prefix, ns, _, _ in got_single],
+                    [(prefix, ns) for prefix, ns, *_ in got_single],
                     [("moe.fp8_w13", names)] if name == "sharded" else [],
                 )
                 self.assertEqual(

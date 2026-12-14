@@ -341,8 +341,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             self.pp_has_first_stage = True
             self.pp_has_last_stage = True
 
+        metrics_cfg = getattr(config, "metrics", None)
         self._collect_moe_routing_metrics = configure_moe_routing_metrics(
-            self.model_parts, config.metrics.enable_moe_routing
+            self.model_parts,
+            bool(getattr(metrics_cfg, "enable_moe_routing", False)),
         )
 
         with dist_utils.get_spmd_context(parallel_dims=self.parallel_dims):

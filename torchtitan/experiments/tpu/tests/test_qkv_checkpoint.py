@@ -136,6 +136,14 @@ class TpuPackedQKVCheckpointDTensorTest(DTensorOpTestBase):
         TpuPackedQKVLinear._merge_qkv_on_load(src, logical_sd, "")  # pylint: disable=protected-access
         self.assertEqual(logical_sd["wqkv_packed.weight"].placements, p)
         self.assertIs(wrapper.state_dict(), sd)
+        with torch.no_grad():
+          src.wqkv_packed.weight.to_local().add_(10.0)
+        refreshed = wrapper.state_dict()
+        self.assertIs(refreshed, sd)
+        _assert_eq(
+            refreshed["wqkv.weight"].full_tensor(),
+            _interleaved(full_w + 10.0),
+        )
 
     # k_eq_v=True packs [Q; K] only and exposes interleaved [Q; K] wqkv.
     mesh = init_device_mesh("cpu", (2, 2))

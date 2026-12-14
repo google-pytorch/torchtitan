@@ -161,11 +161,12 @@ def patch_vllm_for_tpu(vllm_args_path: str) -> None:
                         ms_spec,
                         parallelism=gen_config.parallelism,
                         compile_config=c_config,
-                        checkpoint_config=gen_config.checkpoint,
+                        checkpointer_config=gen_config.checkpointer,
                         override=gen_config.override,
                     )
                 except Exception as e:
                     logger.error(f"Failed to load TorchTitan args: {e}")
+                    raise
             
             # [TPU HACK]: Restore TPU Pallas attention backend in worker process after register_to_vllm imports attention.py
             try:

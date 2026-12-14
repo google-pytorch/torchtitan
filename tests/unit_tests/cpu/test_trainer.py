@@ -1001,3 +1001,124 @@ def test_hsdp_does_not_toggle_requires_all_reduce_under_cuda_graphs():
         disable_cuda_graphs=False,
     )
     assert flags == []
+
+
+def test_trainer_fake_backend_uses_ngpu_for_world_size(monkeypatch):
+    import os
+    from torchtitan.distributed.parallel_dims import ParallelDims
+
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.setenv("NGPU", "4")
+
+    seen: list[int] = []
+    real_from_config = ParallelDims.from_config
+
+    def spy_from_config(parallelism, world_size):
+        seen.append(world_size)
+        return real_from_config(parallelism, world_size)
+
+    class _StopInit(Exception):
+        pass
+
+    model_cfg = MagicMock()
+    model_cfg.update_from_config.side_effect = _StopInit
+    cfg = SimpleNamespace(
+        model=model_cfg,
+        parallelism=SimpleNamespace(
+            data_parallel_replicate_degree=1,
+            data_parallel_shard_degree=-1,
+            tensor_parallel_degree=1,
+            context_parallel_degree=1,
+            pipeline_parallel_degree=1,
+            expert_parallel_degree=1,
+            expert_tensor_parallel_degree=1,
+        ),
+        comm=SimpleNamespace(mode="fake_backend"),
+        training=SimpleNamespace(
+            max_context_length=16,
+            num_tokens_per_microbatch_per_dp_rank=16,
+            num_tokens_per_train_step=-1,
+        ),
+    )
+
+    with patch.object(ParallelDims, "from_config", side_effect=spy_from_config):
+        with pytest.raises(_StopInit):
+            Trainer(cast(Any, cfg))
+
+    assert seen == [4]
+
+
+def test_training_engine_allows_config_without_metrics():
+    class _StopAfterMetrics(Exception):
+        pass
+
+    fake_model = MagicMock()
+    fake_model.parallelize.return_value = fake_model
+    fake_model.to_empty.side_effect = _StopAfterMetrics
+    cfg = SimpleNamespace(
+        model=SimpleNamespace(
+            build=lambda: fake_model,
+            get_nparams_and_flops=lambda *_: (0, 0),
+        ),
+        parallelism=SimpleNamespace(
+            pp_enabled=False,
+            fsdp_reshard_after_forward="default",
+            tensor_parallel_degree=1,
+            context_parallel_degree=1,
+            pipeline_parallel_degree=1,
+            expert_parallel_degree=1,
+        ),
+        comm=SimpleNamespace(init_timeout_seconds=10, trace_buf_size=0),
+        training=SimpleNamespace(
+            dtype="float32",
+            enable_cpu_offload=False,
+            compile=SimpleNamespace(enable=False),
+            max_context_length=16,
+            num_tokens_per_microbatch_per_dp_rank=16,
+            num_tokens_per_train_step=-1,
+        ),
+        compile=SimpleNamespace(enable=False),
+        activation_checkpoint=SimpleNamespace(mode="none"),
+        parallel_dims=None,
+        loss=SimpleNamespace(build=lambda **kwargs: MagicMock()),
+        debug=SimpleNamespace(seed=None, deterministic=False),
+        checkpoint=SimpleNamespace(enable=False),
+        # Intentionally omit `metrics` (as RLTrainer.Config does).
+    )
+
+    engine = object.__new__(TrainingEngine)
+    with (
+        patch("torchtitan.training_engine.init_distributed"),
+        patch(
+            "torchtitan.training_engine.ParallelDims.from_config",
+            return_value=MagicMock(
+                pp_enabled=False,
+                dp_enabled=False,
+                cp_enabled=False,
+                tp_enabled=False,
+                world_mesh=MagicMock(),
+                get_optional_mesh=lambda *_: None,
+            ),
+        ),
+        patch(
+            "torchtitan.training_engine.dist_utils.get_device_info",
+            return_value=("cpu", torch.device("cpu")),
+        ),
+        patch(
+            "torchtitan.training_engine.dist_utils.set_determinism",
+        ),
+        patch(
+            "torchtitan.training_engine.configure_moe_routing_metrics",
+            return_value=False,
+        ) as mock_moe_metrics,
+    ):
+        with pytest.raises(_StopAfterMetrics):
+            TrainingEngine.__init__(
+                engine,
+                cast(Any, cfg),
+                model_config=cfg.model,
+                max_num_documents=None,
+                output_dir="",
+            )
+
+    mock_moe_metrics.assert_called_once_with([fake_model], False)

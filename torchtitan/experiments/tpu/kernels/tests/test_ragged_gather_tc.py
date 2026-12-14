@@ -1693,6 +1693,28 @@ class RoeWindowRoutingTest(parameterized.TestCase):
     ref[:count] = np.asarray(scores)[np.asarray(base[2][:count])]
     np.testing.assert_array_equal(np.asarray(with_scores[7]), ref)
 
+  def test_window_scores_with_overflow_raises(self):
+    """Scores with overflow outputs would shift the overflow outputs."""
+    num_experts, ep_size, top_k, g_tokens = 32, 4, 4, 64
+    rng = np.random.default_rng(0)
+    ids = jnp.asarray(_make_ids(rng, g_tokens, num_experts, top_k).reshape(-1))
+    scores = jnp.zeros((g_tokens * top_k,), jnp.float32)
+    with self.assertRaisesRegex(
+        ValueError, "with_overflow=True does not support scores_flat_M"
+    ):
+      ragged_gather_tc._roe_window_routing_metadata(
+          ids,
+          jnp.asarray([0], jnp.int32),
+          num_experts=num_experts,
+          ep_size=ep_size,
+          top_k=top_k,
+          num_out_tokens=g_tokens,
+          cap=64,
+          reduce_block_size=48,
+          with_overflow=True,
+          scores_flat_M=scores,
+      )
+
   def test_window_zero_count_and_empty(self):
     """Handles count == 0 (start == M) and m == 0 without OOB slices."""
     num_experts, ep_size, top_k, g_tokens = 32, 4, 4, 64

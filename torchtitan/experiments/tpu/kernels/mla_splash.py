@@ -108,6 +108,7 @@ _DIAG_BAND = 256
 # plane of a 128-lane int32 word block, so a block covers 32 * 128 keys.
 _BITS_PER_WORD = 32
 _KEYS_PER_WORD_BLOCK = _BITS_PER_WORD * NUM_LANES
+KEYS_PER_WORD_BLOCK = _KEYS_PER_WORD_BLOCK
 
 
 def _num_causal_tiles(s, block_q, block_kv):
@@ -524,15 +525,18 @@ def _tile_grads_by_kind(i, j, kind, *args, diag_bands, block_q, block_kv,
         masked=True, bands=_bwd_diag_bands(d, block_q, block_kv)))
 
 
-def _bwd_kernel(
+def _bwd_kernel_impl(
     b_ref, qi_ref, kj_ref, kind_ref, rs_ref, re_ref, bs_ref, ql_ref,
     q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, mask_ref,
     lse_ref, d_ref, do_ref, dkv_ref, dk_pe_ref, dq_ref,
     dk_scr, dv_scr, dq_scr, qpk_scr, kpk_scr,
     *, scale, block_q, block_kv, heads, dn, dr, diag_bands,
+    teacher_in_ref=None, teacher_out_ref=None, teacher_scr=None,
+    total_heads=None, aliased_teacher=False,
 ):
   """Fused backward over grid (head group, kv-major live tile t)."""
   del b_ref
+  g = pl.program_id(0)
   t = pl.program_id(1)
   i, j, kind = qi_ref[t], kj_ref[t], kind_ref[t]
   q_rows = pl.ds(pl.multiple_of(i * block_q, block_q), block_q)
@@ -551,11 +555,34 @@ def _bwd_kernel(
     dk_scr[...] = jnp.zeros_like(dk_scr)
     dv_scr[...] = jnp.zeros_like(dv_scr)
 
+  if teacher_out_ref is not None:
+    inv_h = jnp.float32(1.0 / float(total_heads))
+    if teacher_scr is not None:
+      @pl.when(kind != 0)
+      def _init_teacher_scr():
+        teacher_scr[...] = jnp.zeros_like(teacher_scr)
+    elif aliased_teacher:
+      @pl.when((g == 0) & (kind != 0))
+      def _init_teacher():
+        teacher_out_ref[...] = jnp.zeros_like(teacher_out_ref)
+
+      @pl.when((g > 0) & (kind != 0))
+      def _keep_teacher():
+        teacher_out_ref[...] = teacher_in_ref[...]
+    else:
+      @pl.when(kind != 0)
+      def _init_teacher_na():
+        teacher_out_ref[...] = jnp.zeros_like(teacher_out_ref)
+
   def q_view(h):
     qpk_scr[:, :dq_head] = q_ref[:, dq_head * h:dq_head * (h + 1)]
     return qpk_scr
 
   def on_head(h, rows, cols, p_t, ds_t, do_t, q_h):
+    if teacher_scr is not None:
+      teacher_scr[rows, cols] += p_t * inv_h
+    elif teacher_out_ref is not None:
+      teacher_out_ref[rows, cols] += p_t * inv_h
     dv_scr[h, rows] += jnp.dot(p_t.astype(do_t.dtype), do_t,
                                preferred_element_type=jnp.float32)
     dk_scr[h, rows] += jnp.dot(ds_t, q_h[cols],
@@ -570,6 +597,22 @@ def _bwd_kernel(
   _tile_grads_by_kind(i, j, kind, *args, diag_bands=diag_bands,
                       block_q=block_q, block_kv=block_kv, heads=heads, dn=dn,
                       dr=dr, on_head=on_head)
+
+  if teacher_scr is not None:
+    if aliased_teacher:
+      @pl.when((g == 0) & (kind != 0))
+      def _store_teacher_first():
+        teacher_out_ref[...] = teacher_scr[...].astype(teacher_out_ref.dtype)
+
+      @pl.when((g > 0) & (kind != 0))
+      def _store_teacher_accum():
+        teacher_out_ref[...] = (
+            teacher_in_ref[...].astype(jnp.float32) + teacher_scr[...]
+        ).astype(teacher_out_ref.dtype)
+    else:
+      @pl.when(kind != 0)
+      def _store_teacher_na():
+        teacher_out_ref[...] = teacher_scr[...].astype(teacher_out_ref.dtype)
 
   @pl.when(re_ref[t] == 1)
   def _store_dkv():
@@ -586,15 +629,32 @@ def _bwd_kernel(
                         sin_ref, h, dn, dr, scale)
 
 
-def _bwd_dkv_kernel(
+def _bwd_kernel(
+    b_ref, qi_ref, kj_ref, kind_ref, rs_ref, re_ref, bs_ref, ql_ref,
+    q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, mask_ref,
+    lse_ref, d_ref, do_ref, dkv_ref, dk_pe_ref, dq_ref,
+    dk_scr, dv_scr, dq_scr, qpk_scr, kpk_scr,
+    **kwargs,
+):
+  _bwd_kernel_impl(
+      b_ref, qi_ref, kj_ref, kind_ref, rs_ref, re_ref, bs_ref, ql_ref,
+      q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref,
+      mask_ref, lse_ref, d_ref, do_ref, dkv_ref, dk_pe_ref, dq_ref,
+      dk_scr, dv_scr, dq_scr, qpk_scr, kpk_scr, **kwargs)
+
+
+def _bwd_dkv_kernel_impl(
     b_ref, qi_ref, kj_ref, kind_ref, rs_ref, re_ref, bs_ref, ql_ref,
     q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, mask_ref,
     lse_ref, d_ref, do_ref, dkv_ref, dk_pe_ref,
     dk_scr, dv_scr, qpk_scr, kpk_scr,
     *, scale, block_q, block_kv, heads, dn, dr, diag_bands,
+    teacher_in_ref=None, teacher_out_ref=None, teacher_scr=None,
+    total_heads=None, aliased_teacher=False,
 ):
   """Split backward, dK/dV half: grid (head group, kv-major live tile t)."""
   del b_ref, bs_ref, ql_ref, cos_ref, sin_ref, scale
+  g = pl.program_id(0)
   t = pl.program_id(1)
   i, j, kind = qi_ref[t], kj_ref[t], kind_ref[t]
   pe = slice(NUM_LANES, NUM_LANES + dr)
@@ -607,11 +667,34 @@ def _bwd_dkv_kernel(
     _zero_pad_lanes(qpk_scr, NUM_LANES + dr)
     _zero_pad_lanes(kpk_scr, NUM_LANES + dr)
 
+  if teacher_out_ref is not None:
+    inv_h = jnp.float32(1.0 / float(total_heads))
+    if teacher_scr is not None:
+      @pl.when(kind != 0)
+      def _init_teacher_scr():
+        teacher_scr[...] = jnp.zeros_like(teacher_scr)
+    elif aliased_teacher:
+      @pl.when((g == 0) & (kind != 0))
+      def _init_teacher():
+        teacher_out_ref[...] = jnp.zeros_like(teacher_out_ref)
+
+      @pl.when((g > 0) & (kind != 0))
+      def _keep_teacher():
+        teacher_out_ref[...] = teacher_in_ref[...]
+    else:
+      @pl.when(kind != 0)
+      def _init_teacher_na():
+        teacher_out_ref[...] = jnp.zeros_like(teacher_out_ref)
+
   def q_view(h):
     qpk_scr[:, :dq_head] = q_ref[:, dq_head * h:dq_head * (h + 1)]
     return qpk_scr
 
   def on_head(h, rows, cols, p_t, ds_t, do_t, q_h):
+    if teacher_scr is not None:
+      teacher_scr[rows, cols] += p_t * inv_h
+    elif teacher_out_ref is not None:
+      teacher_out_ref[rows, cols] += p_t * inv_h
     dv_scr[h, rows] += jnp.dot(p_t.astype(do_t.dtype), do_t,
                                preferred_element_type=jnp.float32)
     dk_scr[h, rows] += jnp.dot(ds_t, q_h[cols],
@@ -623,6 +706,22 @@ def _bwd_dkv_kernel(
                       block_q=block_q, block_kv=block_kv, heads=heads, dn=dn,
                       dr=dr, on_head=on_head)
 
+  if teacher_scr is not None:
+    if aliased_teacher:
+      @pl.when((g == 0) & (kind != 0))
+      def _store_teacher_first():
+        teacher_out_ref[...] = teacher_scr[...].astype(teacher_out_ref.dtype)
+
+      @pl.when((g > 0) & (kind != 0))
+      def _store_teacher_accum():
+        teacher_out_ref[...] = (
+            teacher_in_ref[...].astype(jnp.float32) + teacher_scr[...]
+        ).astype(teacher_out_ref.dtype)
+    else:
+      @pl.when(kind != 0)
+      def _store_teacher_na():
+        teacher_out_ref[...] = teacher_scr[...].astype(teacher_out_ref.dtype)
+
   @pl.when(re_ref[t] == 1)
   def _store():
     for h in range(heads):
@@ -630,6 +729,57 @@ def _bwd_dkv_kernel(
       dkv_ref[:, kb:kb + NUM_LANES] = dk_scr[h, :, :NUM_LANES].astype(dkv_ref.dtype)
       dkv_ref[:, kb + NUM_LANES:kb + 2 * NUM_LANES] = dv_scr[h].astype(dkv_ref.dtype)
     dk_pe_ref[...] = sum(dk_scr[h, :, pe] for h in range(heads))
+
+
+def _bwd_dkv_kernel(
+    b_ref, qi_ref, kj_ref, kind_ref, rs_ref, re_ref, bs_ref, ql_ref,
+    q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, mask_ref,
+    lse_ref, d_ref, do_ref, dkv_ref, dk_pe_ref,
+    dk_scr, dv_scr, qpk_scr, kpk_scr,
+    **kwargs,
+):
+  _bwd_dkv_kernel_impl(
+      b_ref, qi_ref, kj_ref, kind_ref, rs_ref, re_ref, bs_ref, ql_ref,
+      q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref,
+      mask_ref, lse_ref, d_ref, do_ref, dkv_ref, dk_pe_ref,
+      dk_scr, dv_scr, qpk_scr, kpk_scr, **kwargs)
+
+
+def _make_bwd_teacher_kernel(
+    *, is_fused: bool, total_heads: int, aliased_teacher: bool,
+    has_teacher_scr: bool, **kernel_args,
+):
+  """Wraps ``_bwd_kernel_impl`` / ``_bwd_dkv_kernel_impl`` with teacher refs."""
+  n_pref = len(_SCHEDULE_KEYS)
+  n_base_in = 11  # q, cos, sin, kv, k_pe, seg_q, seg_kv, mask_bits, lse, d, do
+  n_out_base = 3 if is_fused else 2
+
+  def _kern(*refs):
+    pref = refs[:n_pref]
+    idx = n_pref
+    base_in = refs[idx:idx + n_base_in]
+    idx += n_base_in
+    teacher_in_ref = refs[idx]
+    idx += 1
+    base_out = refs[idx:idx + n_out_base]
+    idx += n_out_base
+    teacher_out_ref = refs[idx]
+    idx += 1
+    scratch = refs[idx:]
+    if has_teacher_scr:
+      teacher_scr = scratch[-1]
+      scratch = scratch[:-1]
+    else:
+      teacher_scr = None
+    impl = _bwd_kernel_impl if is_fused else _bwd_dkv_kernel_impl
+    impl(
+        *pref, *base_in, *base_out, *scratch,
+        teacher_in_ref=teacher_in_ref, teacher_out_ref=teacher_out_ref,
+        teacher_scr=teacher_scr, total_heads=total_heads,
+        aliased_teacher=aliased_teacher, **kernel_args,
+    )
+
+  return _kern
 
 
 def _bwd_dq_kernel(
@@ -718,7 +868,8 @@ def _round_up(x, m):
   return -(-x // m) * m
 
 
-def _fused_bwd_vmem_bytes(s, block_q, block_kv, heads, dr, itemsize):
+def _fused_bwd_vmem_bytes(s, block_q, block_kv, heads, dr, itemsize,
+                          *, has_teacher=False, teacher_itemsize=4):
   """VMEM of the fused backward: S-resident terms plus double-buffered tiles."""
   q_w = _round_up(heads * (NUM_LANES + dr), NUM_LANES)
   resident = (heads * s * 2 * NUM_LANES * 4      # dq scratch, f32
@@ -728,8 +879,14 @@ def _fused_bwd_vmem_bytes(s, block_q, block_kv, heads, dr, itemsize):
                + block_q * heads * NUM_LANES * itemsize         # do
                + block_kv * NUM_LANES * 4                       # dk_pe
                + 2 * block_q * NUM_LANES * 4)                   # cos, sin
+  if has_teacher:
+    # Double-buffered in + out teacher tiles for aliased in-place accumulation.
+    tiles += 4 * block_q * block_kv * teacher_itemsize
   scratch = (heads * block_kv * 3 * NUM_LANES * 4                # dk, dv
              + (block_q + block_kv) * 2 * NUM_LANES * itemsize)  # packed q, k
+  if has_teacher and teacher_itemsize < 4:
+    # f32 per-step head accumulator scratch avoids per-head bf16 rounding bias.
+    scratch += block_q * block_kv * 4
   return resident + tiles + scratch
 
 
@@ -792,14 +949,38 @@ def forward_tiles(s, heads, dr):
   return _fit_block(s, 1024), _fit_block(s, 1024), _heads_per_step(heads, dr, 4)
 
 
-def backward_tiles(s, heads, dr, itemsize=2):
+def backward_tiles(s, heads, dr, itemsize=2, *, has_teacher=False,
+                   teacher_itemsize=4):
   """``(block_q, block_kv, heads_per_step, split)`` for ``mla_splash_bwd``.
 
   The fused backward at 4 heads x 1024 / 512 when it fits, else at 2 heads x
-  1024 / 1024, else the split backward at 4 heads x 1024 / 1024 (the fastest
-  of each on TPU7x for S 2K-32K, H 128).
+  1024 / 1024, else the split backward at 4 heads x 1024 / 1024 (with
+  ``block_kv`` capped at 512 when ``has_teacher=True`` so double-buffered
+  teacher tiles stay well within VMEM).
   """
   cap = _vmem_capacity_bytes() or _DEFAULT_VMEM_BYTES
+  if has_teacher:
+    for most, bq, bkv in (
+        (4, 1024, 512),
+        (4, 512, 512),
+        (2, 1024, 512),
+        (2, 512, 512),
+    ):
+      try:
+        hp = _heads_per_step(heads, dr, most)
+      except ValueError:  # Cannot pack q, e.g. 2 heads at Dr 32 / 96.
+        continue
+      bq, bkv = _fit_block(s, bq), _fit_block(s, bkv)
+      est = (
+          _fused_bwd_vmem_bytes(s, bq, bkv, hp, dr, itemsize,
+                                has_teacher=True,
+                                teacher_itemsize=teacher_itemsize)
+          + 4 * bq * bkv * 4  # live f32 s/p/dp/ds + teacher RMW temporaries
+      )
+      if est <= _VMEM_LIMIT_FRACTION * cap:
+        return bq, bkv, hp, False
+    return (_fit_block(s, 1024), _fit_block(s, 512),
+            _heads_per_step(heads, dr, 4), True)
   for most, bq, bkv in ((4, 1024, 512), (2, 1024, 1024)):
     try:
       hp = _heads_per_step(heads, dr, most)
@@ -961,11 +1142,14 @@ def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
 
 @functools.partial(
     jax.jit, static_argnames=("scale", "block_q", "block_kv", "heads_per_step",
-                                "split", "diag_skip", "interpret"))
+                                "split", "diag_skip", "return_teacher",
+                                "teacher_dtype", "_aliased_teacher",
+                                "interpret"))
 def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
                    scale, mask_bits=None, block_q=1024, block_kv=1024,
                    heads_per_step=2, split=None, diag_skip=True,
-                   interpret=False):
+                   return_teacher=False, teacher_dtype=jnp.float32,
+                   _aliased_teacher=None, interpret=False):
   """Backward of ``mla_splash_fwd``.
 
   Args:
@@ -977,13 +1161,16 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
       forward; with ``diag_skip``, kv bands of diagonal tiles run on only the
       q suffix that sees them.
     split: Use the two-kernel backward (dK/dV, then dQ) instead of the fused
-      one. ``None`` picks the fused kernel when ``_fused_bwd_vmem_bytes`` is
-      at most 80% of VMEM, and the split one otherwise.
+      one. ``None`` picks the fused kernel when ``_fused_bwd_vmem_bytes`` fits
+      the VMEM budget, and the split one otherwise.
+    return_teacher: If True, also accumulates and returns the head-averaged
+      attention distribution ``teacher_kv [B, S_kv, S_q]`` (kv-major) of dtype
+      ``teacher_dtype`` with zero extra QK matmuls.
+    teacher_dtype: Dtype of the returned ``teacher_kv`` buffer (default f32).
 
   Returns:
-    ``(dq, dkv, dk_pe)``: dq in q's packed layout, already passed back through
-    the rope; dkv in kv's layout; dk_pe ``[B, S, Dr]`` for the roped k_pe,
-    summed over heads.
+    ``(dq, dkv, dk_pe)`` when ``return_teacher=False``, or
+    ``(dq, dkv, dk_pe, teacher_kv)`` when ``return_teacher=True``.
   """
   dr = k_pe.shape[-1]
   heads = heads_per_step
@@ -995,10 +1182,20 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
                  do.reshape(b, s, h, NUM_LANES).astype(jnp.float32),
                  o.reshape(b, s, h, NUM_LANES).astype(jnp.float32))[:, :, None, :]
   cap = _vmem_capacity_bytes()
+  teacher_itemsize = jnp.dtype(teacher_dtype).itemsize
   if split is None:
-    split = cap is not None and _fused_bwd_vmem_bytes(
-        s, block_q, block_kv, heads, dr,
-        q.dtype.itemsize) > _FUSED_BWD_VMEM_BUDGET * cap
+    if return_teacher:
+      est = (
+          _fused_bwd_vmem_bytes(s, block_q, block_kv, heads, dr,
+                                q.dtype.itemsize, has_teacher=True,
+                                teacher_itemsize=teacher_itemsize)
+          + 4 * block_q * block_kv * 4
+      )
+      split = cap is not None and est > _VMEM_LIMIT_FRACTION * cap
+    else:
+      split = cap is not None and _fused_bwd_vmem_bytes(
+          s, block_q, block_kv, heads, dr,
+          q.dtype.itemsize) > _FUSED_BWD_VMEM_BUDGET * cap
   params = pltpu.CompilerParams(
       dimension_semantics=("parallel", "arbitrary"),
       vmem_limit_bytes=(None if cap is None
@@ -1051,6 +1248,105 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
   kv_grid = (h // heads, _grid_steps(num_kv_major, kv_sched, interpret))
   kv_steps = kv_sched["b"].shape[0]
   kv_prefetch = tuple(kv_sched[k] for k in _SCHEDULE_KEYS)
+
+  if return_teacher:
+    # Strict lower bound on live tiles per head-group pass (always-kept diagonal
+    # tiles >= max(nq, nk) per example). Require >= 4 so aliased HBM write->read
+    # across head groups has sufficient pipeline separation; fall back to a
+    # non-aliased [B, G, S, S] reduction for tiny shapes and interpret mode.
+    use_aliased = (
+        (not interpret) and (b * max(s // block_q, s // block_kv) >= 4)
+        if _aliased_teacher is None
+        else bool(_aliased_teacher)
+    )
+    if use_aliased:
+      teacher_init = jnp.zeros((b, s, s), dtype=teacher_dtype)
+      teacher_spec = pl.BlockSpec(
+          (None, block_kv, block_q), _sched_spec(lambda g, b_, i, j: (b_, j, i)))
+      teacher_shape = jax.ShapeDtypeStruct((b, s, s), teacher_dtype)
+      teacher_params = pltpu.CompilerParams(
+          dimension_semantics=("arbitrary", "arbitrary"),
+          vmem_limit_bytes=(None if cap is None
+                            else int(_VMEM_LIMIT_FRACTION * cap)))
+    else:
+      teacher_init = jnp.zeros((b, h // heads, s, s), dtype=teacher_dtype)
+      teacher_spec = pl.BlockSpec(
+          (None, None, block_kv, block_q),
+          _sched_spec(lambda g, b_, i, j: (b_, g, j, i)))
+      teacher_shape = jax.ShapeDtypeStruct((b, h // heads, s, s), teacher_dtype)
+      teacher_params = params
+
+    # Count only non-None operand leaves so input_output_aliases is exact for
+    # both dense (mask_bits=None) and sparse (mask_bits=Array) calls.
+    teacher_in_idx = len(jax.tree_util.tree_leaves((*kv_prefetch, *operands)))
+    t_operands = operands + (teacher_init,)
+    t_in_specs = in_specs + [teacher_spec]
+    has_teacher_scr = jnp.dtype(teacher_dtype) != jnp.float32
+    t_extra_scratch = (
+        [pltpu.VMEM((block_kv, block_q), jnp.float32)] if has_teacher_scr else []
+    )
+
+    if not split:
+      bwd_fn = _make_bwd_teacher_kernel(
+          is_fused=True, total_heads=h, aliased_teacher=use_aliased,
+          has_teacher_scr=has_teacher_scr, **kernel_args)
+      dkv, dk_pe_h, dq, teacher_raw = pl.pallas_call(
+          bwd_fn,
+          grid_spec=pltpu.PrefetchScalarGridSpec(
+              num_scalar_prefetch=len(_SCHEDULE_KEYS), grid=kv_grid,
+              in_specs=t_in_specs,
+              out_specs=dkv_out_specs + [
+                  pl.BlockSpec((None, s, qw), _sched_spec(lambda g, b_, i, j: (b_, 0, g))),
+                  teacher_spec],
+              scratch_shapes=dkv_scratch + [
+                  pltpu.VMEM((heads, s, width), jnp.float32),
+                  pltpu.VMEM((block_q, width), q.dtype),
+                  pltpu.VMEM((block_kv, width), q.dtype)] + t_extra_scratch),
+          out_shape=dkv_shapes + [jax.ShapeDtypeStruct(q.shape, q.dtype), teacher_shape],
+          input_output_aliases={teacher_in_idx: 3},
+          compiler_params=teacher_params, cost_estimate=cost(kv_steps, 8),
+          interpret=interpret, name="mla_splash_bwd_teacher",
+      )(*kv_prefetch, *t_operands)
+    else:
+      dkv_fn = _make_bwd_teacher_kernel(
+          is_fused=False, total_heads=h, aliased_teacher=use_aliased,
+          has_teacher_scr=has_teacher_scr, **kernel_args)
+      dkv, dk_pe_h, teacher_raw = pl.pallas_call(
+          dkv_fn,
+          grid_spec=pltpu.PrefetchScalarGridSpec(
+              num_scalar_prefetch=len(_SCHEDULE_KEYS), grid=kv_grid,
+              in_specs=t_in_specs, out_specs=dkv_out_specs + [teacher_spec],
+              scratch_shapes=dkv_scratch + [
+                  pltpu.VMEM((block_q, width), q.dtype),
+                  pltpu.VMEM((block_kv, width), q.dtype)] + t_extra_scratch),
+          out_shape=dkv_shapes + [teacher_shape],
+          input_output_aliases={teacher_in_idx: 2},
+          compiler_params=teacher_params, cost_estimate=cost(kv_steps, 6),
+          interpret=interpret, name="mla_splash_bwd_dkv_teacher",
+      )(*kv_prefetch, *t_operands)
+      num_q_major, q_sched = _schedule(segment_ids, block_q, block_kv,
+                                       kv_major=False, diag_bands=diag_bands,
+                                       mask_bits=mask_bits)
+      dq = pl.pallas_call(
+          functools.partial(_bwd_dq_kernel, **kernel_args),
+          grid_spec=pltpu.PrefetchScalarGridSpec(
+              num_scalar_prefetch=len(_SCHEDULE_KEYS),
+              grid=(h // heads, _grid_steps(num_q_major, q_sched, interpret)),
+              in_specs=in_specs,
+              out_specs=pl.BlockSpec((None, block_q, qw), _sched_spec(lambda g, b_, i, j: (b_, i, g))),
+              scratch_shapes=[pltpu.VMEM((heads, block_q, width), jnp.float32),
+                              pltpu.VMEM((heads, block_q, width), q.dtype),
+                              pltpu.VMEM((block_kv, width), q.dtype)]),
+          out_shape=jax.ShapeDtypeStruct(q.shape, q.dtype),
+          compiler_params=params, cost_estimate=cost(q_sched["b"].shape[0], 5),
+          interpret=interpret, name="mla_splash_bwd_dq",
+      )(*(q_sched[k] for k in _SCHEDULE_KEYS), *operands)
+    teacher_kv = (
+        teacher_raw
+        if use_aliased
+        else jnp.sum(teacher_raw.astype(jnp.float32), axis=1).astype(teacher_dtype)
+    )
+    return dq, dkv, dk_pe_h.sum(axis=1).astype(k_pe.dtype), teacher_kv
 
   if not split:
     # Matmul lanes per tile and head: QK^T 256, dV 128, dP 128, dK 256, dQ 256.
@@ -1145,3 +1441,13 @@ def _reference_unpacked(q_nope, q_pe, kv, k_pe, segment_ids, *, scale,
   p = jnp.exp(logits - lse[..., None])
   o = jnp.einsum("bhqk,bkhd->bqhd", p, v).reshape(b, s, h * NUM_LANES)
   return o, lse[:, :, None, :]
+
+
+# Public aliases for downstream kernels reusing the tile scheduler and bit-mask
+# unpackers without reaching into private helpers.
+causal_doc_mask = _causal_doc_mask
+find_bounds = _find_bounds
+grid_steps = _grid_steps
+mask_bits_tile = _mask_bits_tile
+schedule = _schedule
+vmem_capacity_bytes = _vmem_capacity_bytes

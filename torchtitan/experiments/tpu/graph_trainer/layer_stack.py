@@ -154,11 +154,84 @@ class _PipelineBarrierBidirectional(torch.autograd.Function):
         return grads
 
 
+class _PipelineBarrierWithCarriers(torch.autograd.Function):
+    """Pipeline barrier supporting one or more storage-free backward carriers.
+
+    ``carriers`` (the first ``num_carriers`` tensor args) pass through forward
+    untouched via ``view_as`` so forward barriers never materialize them, while
+    ``tensors`` join the forward ``optimization_barrier``. With ``mode >= 2``,
+    every active gradient across both ``carriers`` and ``tensors`` joins the
+    mirrored backward ``optimization_barrier``.
+    """
+
+    @staticmethod
+    def forward(ctx, mode: int, num_carriers: int, *args: torch.Tensor):
+        ctx.mode = mode
+        ctx.num_carriers = num_carriers
+        carriers = args[:num_carriers]
+        tensors = args[num_carriers:]
+        if len(tensors) >= 2 and _can_emit_tpu_barrier(tensors[0]):
+            out = tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
+        else:
+            out = tensors
+        non_diff = [o for t, o in zip(tensors, out) if not t.requires_grad]
+        if non_diff:
+            ctx.mark_non_differentiable(*non_diff)
+        return tuple(c.view_as(c) for c in carriers) + out
+
+    @staticmethod
+    def backward(ctx, *grads):
+        grads = list(grads)
+        if ctx.mode >= 2:
+            active_idx = [
+                i for i, g in enumerate(grads) if isinstance(g, torch.Tensor)
+            ]
+            if len(active_idx) >= 2 and _can_emit_tpu_barrier(
+                grads[active_idx[0]]
+            ):
+                tied = list(
+                    torch.tpu.ops.optimization_barrier(
+                        [grads[i] for i in active_idx]
+                    )
+                )
+                for idx, val in zip(active_idx, tied):
+                    grads[idx] = val
+        return (None, None, *grads)
+
+
 def _pipeline_barrier_tie(
-    mode: int, *tensors: torch.Tensor
-) -> tuple[torch.Tensor, ...]:
+    mode: int, *tensors: Any
+) -> tuple[Any, ...]:
     if mode <= 0 or len(tensors) < 2:
         return tensors
+    # Support FP8-bwd combine tuple `(partial_GD, grad_q_carrier, grad_s_carrier)`.
+    if any(isinstance(t, tuple) for t in tensors):
+        carriers: list[torch.Tensor] = []
+        fwd_tensors: list[torch.Tensor] = []
+        layout: list[tuple[str, int, int]] = []
+        for t in tensors:
+            if isinstance(t, tuple):
+                p_gd, gq, gs = t
+                c0 = len(carriers)
+                carriers.extend((gq, gs))
+                f0 = len(fwd_tensors)
+                fwd_tensors.append(p_gd)
+                layout.append(("combine", f0, c0))
+            else:
+                f0 = len(fwd_tensors)
+                fwd_tensors.append(t)
+                layout.append(("tensor", f0, -1))
+        n_c = len(carriers)
+        tied = _PipelineBarrierWithCarriers.apply(
+            mode, n_c, *carriers, *fwd_tensors
+        )
+        res = []
+        for kind, f0, c0 in layout:
+            if kind == "combine":
+                res.append((tied[n_c + f0], tied[c0], tied[c0 + 1]))
+            else:
+                res.append(tied[n_c + f0])
+        return tuple(res)
     if mode == 1:
         return _PipelineBarrierFwd.apply(*tensors)
     return _PipelineBarrierBidirectional.apply(*tensors)
@@ -208,20 +281,52 @@ class _PipelineBarrierWithCarrier(torch.autograd.Function):
 
 
 def _pipeline_barrier_tie_dispatch(
-    mode: int, x_all: Any, *rest: torch.Tensor
+    mode: int, x_all: Any, *rest: Any
 ) -> tuple[Any, ...]:
     """`_pipeline_barrier_tie` for a dispatch stage's gathered tokens.
 
     ``x_all`` is the BF16 all-gather output, or the quantized
     ``(x_q, x_scale, carrier)`` tuple of ``ep_quantize_token_all_gather``.
+    Any item in ``rest`` may also be a combine FP8-bwd tuple
+    ``(partial_GD, grad_q_carrier, grad_s_carrier)``.
     """
     if not isinstance(x_all, tuple):
         return _pipeline_barrier_tie(mode, x_all, *rest)
     if mode <= 0:
         return (x_all, *rest)
     x_q, x_scale, carrier = x_all
-    tied = _PipelineBarrierWithCarrier.apply(mode, carrier, x_q, x_scale, *rest)
-    return ((tied[1], tied[2], tied[0]), *tied[3:])
+    if not any(isinstance(r, tuple) for r in rest):
+        tied = _PipelineBarrierWithCarrier.apply(
+            mode, carrier, x_q, x_scale, *rest
+        )
+        return ((tied[1], tied[2], tied[0]), *tied[3:])
+    carriers: list[torch.Tensor] = [carrier]
+    fwd_tensors: list[torch.Tensor] = [x_q, x_scale]
+    layout: list[tuple[str, int, int]] = []
+    for r in rest:
+        if isinstance(r, tuple):
+            p_gd, gq, gs = r
+            c0 = len(carriers)
+            carriers.extend((gq, gs))
+            f0 = len(fwd_tensors)
+            fwd_tensors.append(p_gd)
+            layout.append(("combine", f0, c0))
+        else:
+            f0 = len(fwd_tensors)
+            fwd_tensors.append(r)
+            layout.append(("tensor", f0, -1))
+    n_c = len(carriers)
+    tied = _PipelineBarrierWithCarriers.apply(
+        mode, n_c, *carriers, *fwd_tensors
+    )
+    out_x_all = (tied[n_c], tied[n_c + 1], tied[0])
+    out_rest = []
+    for kind, f0, c0 in layout:
+        if kind == "combine":
+            out_rest.append((tied[n_c + f0], tied[c0], tied[c0 + 1]))
+        else:
+            out_rest.append(tied[n_c + f0])
+    return (out_x_all, *out_rest)
 
 
 @dataclasses.dataclass(frozen=True)

@@ -289,6 +289,9 @@ def ragged_gather_tc(
     block_size: int = 1024,
     *,
     out_2d: bool = False,
+    row_scales: jax.Array | None = None,
+    out_dtype: jnp.dtype | None = None,
+    interpret: bool = False,
 ) -> jax.Array:
   """Gathers ``out[i] = x[indices[start + i]]`` for ``i < num_tokens`` on TC.
 
@@ -299,25 +302,37 @@ def ragged_gather_tc(
   final block zeroed) and DMA-stored directly to 2D ``[max_out_tokens, D]``
   HBM, avoiding a full ``[max_out_tokens, dim0, dim1] -> [max_out_tokens, D]``
   HBM layout copy.
+
+  When ``row_scales`` (1D FP32 ``[max_out_tokens]``) is also given, each row
+  tile is dequantized in VMEM as ``(slab.astype(f32) * row_scales).astype(out_dtype)``
+  before storing to 2D HBM, avoiding an extra HBM dequantization pass.
   """
   if max_out_tokens <= 0:
     raise ValueError(f"max_out_tokens must be positive, got {max_out_tokens}.")
   num_indices = indices.shape[0]
   _, dim0, dim1 = x.shape
   d_dim = dim0 * dim1
+  eff_out_dtype = x.dtype if out_dtype is None else jnp.dtype(out_dtype)
+  use_dequant = row_scales is not None
   block_size = min(block_size, max_out_tokens)
-  row_tile = _packed_row_tile(jnp.dtype(x.dtype).itemsize)
+  in_row_tile = _packed_row_tile(jnp.dtype(x.dtype).itemsize)
+  out_row_tile = _packed_row_tile(jnp.dtype(eff_out_dtype).itemsize)
+  row_tile = max(in_row_tile, out_row_tile)
   use_2d_store = (
       out_2d
       and max_out_tokens >= row_tile
       and max_out_tokens % row_tile == 0
       and block_size >= row_tile
       and block_size % row_tile == 0
+      and (
+          not use_dequant
+          or (max_out_tokens % 1024 == 0 and block_size % 1024 == 0)
+      )
   )
   if num_indices == 0 or (isinstance(num_tokens, int) and num_tokens == 0):
     if out_2d:
-      return jnp.empty((max_out_tokens, d_dim), dtype=x.dtype)
-    return jnp.empty((max_out_tokens, dim0, dim1), dtype=x.dtype)
+      return jnp.empty((max_out_tokens, d_dim), dtype=eff_out_dtype)
+    return jnp.empty((max_out_tokens, dim0, dim1), dtype=eff_out_dtype)
 
   num_buffers = _RAGGED_GATHER_TC_NUM_BUFFERS
   num_full_blocks = max_out_tokens // block_size
@@ -331,8 +346,32 @@ def ragged_gather_tc(
     indices = jnp.pad(indices, (0, idx_pad))
   max_win_start = indices.shape[0] - idx_window
 
+  use_fused_dequant = use_2d_store and use_dequant
+  scales_2d = (
+      row_scales.astype(jnp.float32).reshape(max_out_tokens // 128, 128)
+      if use_fused_dequant
+      else None
+  )
+
   def _ragged_gather_kernel(*kernel_args):
-    if use_2d_store:
+    if use_fused_dequant:
+      (
+          scalars_smem_ref,
+          idx_hbm_ref,
+          x_hbm_ref,
+          scales_hbm_ref,
+          o_hbm_ref,
+          vmem_ref,
+          out_vmem_ref,
+          scales_raw_vmem_ref,
+          scales_col_vmem_ref,
+          idx_smem_ref,
+          idx_sem,
+          data_recv_sem,
+          data_send_sem,
+          scales_sem,
+      ) = kernel_args
+    elif use_2d_store:
       (
           scalars_smem_ref,
           idx_hbm_ref,
@@ -345,6 +384,10 @@ def ragged_gather_tc(
           data_recv_sem,
           data_send_sem,
       ) = kernel_args
+      scales_hbm_ref = None
+      scales_raw_vmem_ref = None
+      scales_col_vmem_ref = None
+      scales_sem = None
     else:
       (
           scalars_smem_ref,
@@ -358,6 +401,10 @@ def ragged_gather_tc(
           data_send_sem,
       ) = kernel_args
       out_vmem_ref = None
+      scales_hbm_ref = None
+      scales_raw_vmem_ref = None
+      scales_col_vmem_ref = None
+      scales_sem = None
 
     block_idx = pl.program_id(0)
     buf_idx = block_idx % num_buffers
@@ -441,6 +488,17 @@ def ragged_gather_tc(
           @pl.when(step_valid > 0)
           def _():
             _fetch_indices()
+            if use_fused_dequant:
+              assert scales_hbm_ref is not None
+              assert scales_raw_vmem_ref is not None
+              assert scales_sem is not None
+              pltpu.make_async_copy(
+                  scales_hbm_ref.at[
+                      pl.ds(pl.multiple_of(base // 128, 8), length // 128), :
+                  ],
+                  scales_raw_vmem_ref.at[b_idx, pl.ds(0, length // 128), :],
+                  scales_sem.at[b_idx],
+              ).start()
 
           _over_valid_rows("data_start")
         elif action == "copy_out_start":
@@ -450,15 +508,42 @@ def ragged_gather_tc(
 
             @pl.when(step_valid > 0)
             def _repack_and_send_2d():
+              if use_fused_dequant:
+                assert scales_hbm_ref is not None
+                assert scales_raw_vmem_ref is not None
+                assert scales_col_vmem_ref is not None
+                assert scales_sem is not None
+                pltpu.make_async_copy(
+                    scales_hbm_ref.at[
+                        pl.ds(pl.multiple_of(base // 128, 8), length // 128), :
+                    ],
+                    scales_raw_vmem_ref.at[b_idx, pl.ds(0, length // 128), :],
+                    scales_sem.at[b_idx],
+                ).wait()
+                scales_col_vmem_ref[b_idx, pl.ds(0, length), :] = (
+                    scales_raw_vmem_ref[
+                        b_idx, pl.ds(0, length // 128), :
+                    ].reshape(length, 1)
+                )
+
+              def _convert_tile(r):
+                slab = vmem_ref[b_idx, pl.ds(r, row_tile), :, :].reshape(
+                    row_tile, d_dim
+                )
+                if use_fused_dequant:
+                  assert scales_col_vmem_ref is not None
+                  s_tile = scales_col_vmem_ref[b_idx, pl.ds(r, row_tile), :]
+                  return (slab.astype(jnp.float32) * s_tile).astype(
+                      eff_out_dtype
+                  )
+                return slab
+
               @pl.when(step_valid == length)
               def _full():
                 @pl.loop(0, length // row_tile)
                 def _(s):
                   r = pl.multiple_of(s * row_tile, row_tile)
-                  slab = vmem_ref[b_idx, pl.ds(r, row_tile), :, :]
-                  out_vmem_ref[b_idx, pl.ds(r, row_tile), :] = slab.reshape(
-                      row_tile, d_dim
-                  )
+                  out_vmem_ref[b_idx, pl.ds(r, row_tile), :] = _convert_tile(r)
 
               @pl.when(step_valid < length)
               def _partial():
@@ -467,32 +552,27 @@ def ragged_gather_tc(
                 @pl.loop(0, n_full)
                 def _(s):
                   r = pl.multiple_of(s * row_tile, row_tile)
-                  slab = vmem_ref[b_idx, pl.ds(r, row_tile), :, :]
-                  out_vmem_ref[b_idx, pl.ds(r, row_tile), :] = slab.reshape(
-                      row_tile, d_dim
-                  )
+                  out_vmem_ref[b_idx, pl.ds(r, row_tile), :] = _convert_tile(r)
 
                 rem_r = step_valid - n_full * row_tile
 
                 @pl.when(rem_r > 0)
                 def _():
                   r = pl.multiple_of(n_full * row_tile, row_tile)
-                  slab_2d = vmem_ref[b_idx, pl.ds(r, row_tile), :, :].reshape(
-                      row_tile, d_dim
-                  )
+                  slab_2d = _convert_tile(r)
                   mask = (
                       jax.lax.broadcasted_iota(jnp.int32, (row_tile, d_dim), 0)
                       < rem_r
                   )
                   out_vmem_ref[b_idx, pl.ds(r, row_tile), :] = jax.lax.select(
-                      mask, slab_2d, jnp.zeros((row_tile, d_dim), x.dtype)
+                      mask, slab_2d, jnp.zeros((row_tile, d_dim), eff_out_dtype)
                   )
 
                 @pl.loop(pl.cdiv(step_valid, row_tile), length // row_tile)
                 def _(s):
                   r = pl.multiple_of(s * row_tile, row_tile)
                   out_vmem_ref[b_idx, pl.ds(r, row_tile), :] = jnp.zeros(
-                      (row_tile, d_dim), x.dtype
+                      (row_tile, d_dim), eff_out_dtype
                   )
 
               pltpu.make_async_copy(
@@ -568,8 +648,34 @@ def ragged_gather_tc(
   num_steps = pl.cdiv(
       num_tokens if isinstance(num_tokens, int) else scalars[1], block_size
   )
-  if use_2d_store:
+  if use_fused_dequant:
+    out_shape = jax.ShapeDtypeStruct((max_out_tokens, d_dim), eff_out_dtype)
+    in_specs = [
+        pl.BlockSpec(memory_space=pltpu.SMEM),
+        pl.BlockSpec(memory_space=pltpu.HBM),
+        pl.BlockSpec(memory_space=pltpu.HBM),
+        pl.BlockSpec(memory_space=pltpu.HBM),
+    ]
+    scratch_shapes = [
+        pltpu.VMEM((num_buffers, block_size, dim0, dim1), x.dtype),
+        pltpu.VMEM((num_buffers, block_size, d_dim), eff_out_dtype),
+        pltpu.VMEM((num_buffers, block_size // 128, 128), jnp.float32),
+        pltpu.VMEM((num_buffers, block_size, 1), jnp.float32),
+        pltpu.SMEM((idx_window,), indices.dtype),
+        pltpu.SemaphoreType.DMA(()),
+        pltpu.SemaphoreType.DMA((num_buffers,)),
+        pltpu.SemaphoreType.DMA((num_buffers,)),
+        pltpu.SemaphoreType.DMA((num_buffers,)),
+    ]
+    call_args = (scalars, indices, x, scales_2d)
+    kernel_name = "ragged_gather_tc_2d_dequant"
+  elif use_2d_store:
     out_shape = jax.ShapeDtypeStruct((max_out_tokens, d_dim), x.dtype)
+    in_specs = [
+        pl.BlockSpec(memory_space=pltpu.SMEM),
+        pl.BlockSpec(memory_space=pltpu.HBM),
+        pl.BlockSpec(memory_space=pltpu.HBM),
+    ]
     scratch_shapes = [
         pltpu.VMEM((num_buffers, block_size, dim0, dim1), x.dtype),
         pltpu.VMEM((num_buffers, block_size, d_dim), x.dtype),
@@ -578,9 +684,15 @@ def ragged_gather_tc(
         pltpu.SemaphoreType.DMA((num_buffers,)),
         pltpu.SemaphoreType.DMA((num_buffers,)),
     ]
+    call_args = (scalars, indices, x)
     kernel_name = "ragged_gather_tc_2d"
   else:
     out_shape = jax.ShapeDtypeStruct((max_out_tokens, dim0, dim1), x.dtype)
+    in_specs = [
+        pl.BlockSpec(memory_space=pltpu.SMEM),
+        pl.BlockSpec(memory_space=pltpu.HBM),
+        pl.BlockSpec(memory_space=pltpu.HBM),
+    ]
     scratch_shapes = [
         pltpu.VMEM((num_buffers, block_size, dim0, dim1), x.dtype),
         pltpu.SMEM((idx_window,), indices.dtype),
@@ -588,25 +700,29 @@ def ragged_gather_tc(
         pltpu.SemaphoreType.DMA((num_buffers,)),
         pltpu.SemaphoreType.DMA((num_buffers,)),
     ]
+    call_args = (scalars, indices, x)
     kernel_name = "ragged_gather_tc"
 
   res = pl.pallas_call(
       _ragged_gather_kernel,
       out_shape=out_shape,
       grid=(num_steps,),
-      in_specs=[
-          pl.BlockSpec(memory_space=pltpu.SMEM),
-          pl.BlockSpec(memory_space=pltpu.HBM),
-          pl.BlockSpec(memory_space=pltpu.HBM),
-      ],
+      in_specs=in_specs,
       out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
       scratch_shapes=scratch_shapes,
       compiler_params=pltpu.CompilerParams(
           dimension_semantics=(pltpu.ARBITRARY,),
           vmem_limit_bytes=pallas_vmem.vmem_limit_bytes(),
       ),
+      interpret=interpret,
       name=kernel_name,
-  )(scalars, indices, x)
+  )(*call_args)
+  if use_dequant and not use_fused_dequant:
+    res_2d = res.reshape(max_out_tokens, d_dim)
+    res_2d = (
+        res_2d.astype(jnp.float32) * row_scales.astype(jnp.float32)[:, None]
+    ).astype(eff_out_dtype)
+    return res_2d if out_2d else res_2d.reshape(max_out_tokens, dim0, dim1)
   if out_2d and not use_2d_store:
     return res.reshape(max_out_tokens, d_dim)
   return res
@@ -1464,6 +1580,71 @@ def _roe_gather_fwd(
       block_size=gather_block_size,
   )
   out2d = out3d.reshape(cap, d_dim)
+  if zero_pad_tail:
+    valid = jnp.arange(cap, dtype=jnp.int32) < start_count_2[1]
+    out2d = jnp.where(valid[:, None], out2d, jnp.zeros((), out2d.dtype))
+  return out2d
+
+
+@pallas.jax_op("tt_moe::roe_gather_fwd_fp8_dequant")
+def _roe_gather_fwd_fp8_dequant(
+    x_all_q_GD: jax.Array,
+    x_all_scale_G: jax.Array,
+    token_ids_sorted_cap: jax.Array,
+    start_count_2: jax.Array,
+    cap: int,
+    gather_block_size: int,
+    zero_pad_tail: bool,
+) -> jax.Array:
+  """Gathers 1-byte FP8 tokens and dequantizes per row in VMEM to BF16."""
+  if x_all_q_GD.ndim == 3:
+    g_tokens, dim0, dim1 = x_all_q_GD.shape
+    d_dim = dim0 * dim1
+    x3d = x_all_q_GD
+  else:
+    g_tokens, d_dim = x_all_q_GD.shape
+    x3d = x_all_q_GD.reshape(g_tokens, d_dim // 128, 128)
+  scales_cap = _sc_gather_1d(x_all_scale_G, token_ids_sorted_cap, start_count_2)
+  if scales_cap is None:
+    valid = jnp.arange(cap, dtype=jnp.int32) < start_count_2[1]
+    safe_ids = jnp.clip(token_ids_sorted_cap, 0, max(g_tokens - 1, 0))
+    scales_cap = jnp.where(
+        valid, x_all_scale_G.astype(jnp.float32)[safe_ids], 0.0
+    )
+  out_itemsize = 2  # bfloat16 output
+  if roe_gather_out_2d(cap, 1, zero_pad_tail) and cap % 1024 == 0:
+    eff_block = min(
+        gather_block_size,
+        safe_gather_block_size(
+            hidden_dim=d_dim,
+            itemsize=out_itemsize,
+            requested_block_size=gather_block_size,
+            out_2d=True,
+        ),
+    )
+    eff_block = (eff_block // 1024) * 1024 if eff_block >= 1024 else eff_block
+    return ragged_gather_tc(
+        x3d,
+        token_ids_sorted_cap,
+        start=start_count_2[0],
+        num_tokens=start_count_2[1],
+        max_out_tokens=cap,
+        block_size=eff_block,
+        out_2d=True,
+        row_scales=scales_cap,
+        out_dtype=jnp.bfloat16,
+    )
+  out2d = ragged_gather_tc(
+      x3d,
+      token_ids_sorted_cap,
+      start=start_count_2[0],
+      num_tokens=start_count_2[1],
+      max_out_tokens=cap,
+      block_size=gather_block_size,
+      out_2d=True,
+      row_scales=scales_cap,
+      out_dtype=jnp.bfloat16,
+  )
   if zero_pad_tail:
     valid = jnp.arange(cap, dtype=jnp.int32) < start_count_2[1]
     out2d = jnp.where(valid[:, None], out2d, jnp.zeros((), out2d.dtype))
@@ -2328,6 +2509,106 @@ def roe_unsort_reduce(
   With ``out_3d`` the result stays in the ``[G, D // 128, 128]`` layout.
   """
   return _RoEUnsortReduce.apply(
+      routed_output_RD,
+      token_ids_sorted_cap,
+      start_count_2,
+      src_rows,
+      tokens,
+      blocks,
+      num_out_tokens,
+      top_k,
+      gather_block_size,
+      reduce_block_size,
+      out_3d,
+  )
+
+
+class _RoEUnsortReduceFp8Bwd(torch.autograd.Function):
+  """Unweighted gather-reduce whose backward consumes 1-byte FP8 gathered grads.
+
+  Forward computes ``partial_GD`` identically to ``_RoEUnsortReduce`` (marked
+  non-differentiable) and also emits two storage-free expanded carriers:
+  ``grad_q_carrier`` (``float8_e5m2``, same shape as ``partial_GD``) and
+  ``grad_s_carrier`` (``float32[G]``). In backward, ``_EpReduceScatterFp8Bwd``
+  all-gathers 1-byte ``e5m2`` token gradients + FP32 row scales into those
+  carriers, and backward here gathers + dequantizes them in VMEM.
+  """
+
+  @staticmethod
+  def forward(
+      ctx,
+      routed_output_RD: torch.Tensor,
+      token_ids_sorted_cap: torch.Tensor,
+      start_count_2: torch.Tensor,
+      src_rows: torch.Tensor,
+      tokens: torch.Tensor,
+      blocks: torch.Tensor,
+      num_out_tokens: int,
+      top_k: int,
+      gather_block_size: int,
+      reduce_block_size: int,
+      out_3d: bool,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ctx.save_for_backward(token_ids_sorted_cap, start_count_2)
+    ctx.cap = routed_output_RD.shape[0]
+    ctx.gather_block_size = gather_block_size
+    partial_GD = _roe_gather_bwd(
+        routed_output_RD.contiguous(),
+        start_count_2,
+        src_rows,
+        tokens,
+        blocks,
+        token_ids_sorted_cap.shape[0],
+        num_out_tokens,
+        top_k,
+        reduce_block_size,
+        out_3d,
+    )
+    ctx.mark_non_differentiable(partial_GD)
+    grad_q_carrier = routed_output_RD.new_zeros(
+        (), dtype=torch.float8_e5m2
+    ).expand(partial_GD.shape)
+    grad_s_carrier = routed_output_RD.new_zeros(
+        (), dtype=torch.float32
+    ).expand((num_out_tokens,))
+    return partial_GD, grad_q_carrier, grad_s_carrier
+
+  @staticmethod
+  def backward(
+      ctx,
+      _grad_partial_GD: torch.Tensor | None,
+      grad_q_GD: torch.Tensor,
+      grad_s_G: torch.Tensor,
+  ):
+    token_ids_sorted_cap, start_count_2 = ctx.saved_tensors
+    grad_routed_RD = _roe_gather_fwd_fp8_dequant(
+        grad_q_GD.contiguous(),
+        grad_s_G.contiguous(),
+        token_ids_sorted_cap,
+        start_count_2,
+        ctx.cap,
+        ctx.gather_block_size,
+        False,
+    )
+    return (grad_routed_RD,) + (None,) * 10
+
+
+def roe_unsort_reduce_fp8_bwd(
+    routed_output_RD: torch.Tensor,
+    token_ids_sorted_cap: torch.Tensor,
+    start_count_2: torch.Tensor,
+    src_rows: torch.Tensor,
+    tokens: torch.Tensor,
+    blocks: torch.Tensor,
+    *,
+    num_out_tokens: int,
+    top_k: int,
+    gather_block_size: int = 1024,
+    reduce_block_size: int = 896,
+    out_3d: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """Like ``roe_unsort_reduce`` with 1-byte ``e5m2`` backward EP gather."""
+  return _RoEUnsortReduceFp8Bwd.apply(
       routed_output_RD,
       token_ids_sorted_cap,
       start_count_2,

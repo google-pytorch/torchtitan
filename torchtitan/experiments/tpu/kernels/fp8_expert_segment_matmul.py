@@ -2227,6 +2227,40 @@ def quantize_tokens_rowwise(
     return (x_f32 / scale).to(torch.float8_e4m3fn), scale.reshape(-1)
 
 
+@pallas.jax_op("tt_experts::quantize_grads_rowwise")
+def _quantize_grads_rowwise_jax(
+    x: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Row-wise absmax e5m2 quantization: ``(g_q [T, D] e5m2, scale [T] f32)``."""
+    rows, cols = x.shape
+    if rows >= 8 and rows % 8 == 0 and cols % 128 == 0:
+        from torchtitan.experiments.tpu.kernels import fp8_linear
+
+        g_q, g_scale = fp8_linear.row_quantize(x, BWD_DTYPE)
+    else:
+        g_q, g_scale = _quantize(x, BWD_DTYPE, axis=1)
+    return g_q, g_scale.reshape(-1)
+
+
+def quantize_grads_rowwise(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantizes ``x [T, D]`` row-wise to ``(e5m2 [T, D], FP32 scale [T])``.
+
+    Used for 1-byte FP8 backward EP token-grad all-gather (``TT_FP8_BWD_TOKEN_AG``):
+    cuts backward EP all-gather ICI bytes and backward gather HBM reads in half
+    while preserving exact per-row ``float8_e5m2`` dynamic range.
+    """
+    x_det = x.detach()
+    if x_det.device.type == "tpu":
+        return _quantize_grads_rowwise_jax(x_det.contiguous())
+    x_f32 = x_det.float()
+    amax = x_f32.abs().amax(dim=-1, keepdim=True)
+    fp8_max = float(jnp.finfo(BWD_DTYPE).max)
+    scale = torch.clamp(amax / fp8_max, min=fp8_scale.MIN_SCALE)
+    return (x_f32 / scale).to(torch.float8_e5m2), scale.reshape(-1)
+
+
 def paired_gmm_fwd_pre_lhs(
     lhs_q: jax.Array,
     lhs_scale: jax.Array,

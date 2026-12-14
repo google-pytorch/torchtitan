@@ -29,6 +29,7 @@ bounds on each).
 from dataclasses import dataclass, replace
 import logging
 import math
+import os
 from typing import Any, Literal, get_args
 import weakref
 
@@ -357,6 +358,59 @@ class _EpReduceScatter(torch.autograd.Function):
       return None, None, None
     grad_in = _ep_all_gather_impl(grad_out, ctx.ep_mesh, ctx.pg)
     return grad_in, None, None
+
+
+def _fp8_bwd_token_ag_enabled() -> bool:
+  return os.environ.get("TT_FP8_BWD_TOKEN_AG", "0") == "1"
+
+
+class _EpReduceScatterFp8Bwd(torch.autograd.Function):
+  """EP ``reduce_scatter(sum, dim=0)`` with 1-byte ``e5m2`` backward all-gather.
+
+  Forward reduce-scatters ``partial_GD`` in BF16 identically to
+  ``_EpReduceScatter``. Backward row-quantizes the rank-local ``grad_out`` to
+  ``(float8_e5m2, float32 scale)`` and all-gathers both over EP into the two
+  storage-free carriers returned by ``_RoEUnsortReduceFp8Bwd``, halving the
+  backward EP all-gather traffic and downstream gather HBM reads.
+  """
+
+  @staticmethod
+  def forward(
+      ctx,
+      partial_GD: torch.Tensor,
+      grad_q_carrier: torch.Tensor,
+      grad_s_carrier: torch.Tensor,
+      ep_mesh,
+      pg,
+  ) -> torch.Tensor:
+    del grad_s_carrier
+    ctx.set_materialize_grads(False)
+    ctx.ep_mesh = ep_mesh
+    ctx.pg = pg
+    ctx.q_shape = grad_q_carrier.shape
+    return _ep_reduce_scatter_sum_impl(partial_GD, ep_mesh, pg)
+
+  @staticmethod
+  @once_differentiable
+  def backward(ctx, grad_out: torch.Tensor | None):
+    if grad_out is None or not (
+        ctx.needs_input_grad[1] or ctx.needs_input_grad[2]
+    ):
+      return None, None, None, None, None
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels import fp8_expert_segment_matmul
+    # pylint: enable=g-import-not-at-top
+
+    local_t = grad_out.shape[0]
+    grad_2d = grad_out.reshape(local_t, -1)
+    g_q_2d, g_s_T = fp8_expert_segment_matmul.quantize_grads_rowwise(grad_2d)
+    if len(ctx.q_shape) == 3:
+      g_q = g_q_2d.reshape(local_t, ctx.q_shape[1], ctx.q_shape[2])
+    else:
+      g_q = g_q_2d
+    g_all_q = _ep_all_gather_impl(g_q, ctx.ep_mesh, ctx.pg)
+    g_all_s = _ep_all_gather_impl(g_s_T, ctx.ep_mesh, ctx.pg)
+    return None, g_all_q, g_all_s, None, None
 
 
 def _receive_buffer(
@@ -1985,11 +2039,31 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
         roe_unsort_combine,
         roe_unsort_reduce,
+        roe_unsort_reduce_fp8_bwd,
     )
     # pylint: enable=g-import-not-at-top
 
     with maybe_set_sparse_mesh():
       if metadata.row_scale_applied:
+        if (
+            _fp8_bwd_token_ag_enabled()
+            and metadata.overflow is None
+            and routed_output_RD.device.type == "tpu"
+            and routed_output_RD.dtype == torch.bfloat16
+        ):
+          return roe_unsort_reduce_fp8_bwd(
+              routed_output_RD,
+              metadata.token_indices_experts_sorted_N,
+              metadata.start_count_2,
+              metadata.src_rows,
+              metadata.tokens,
+              metadata.blocks,
+              num_out_tokens=metadata.num_global_tokens,
+              top_k=self.top_k,
+              gather_block_size=metadata.gather_block_size,
+              reduce_block_size=metadata.reduce_block_size,
+              out_3d=metadata.tokens_3d,
+          )
         partial_GD = roe_unsort_reduce(
             routed_output_RD,
             metadata.token_indices_experts_sorted_N,
@@ -2024,7 +2098,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
 
   def combine_roe_rs(
       self,
-      partial_GD: torch.Tensor | None,
+      partial_GD: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
       x_TD: torch.Tensor,
   ) -> torch.Tensor:
     """Pure-collective RoE combine stage: reduce-scatter pre-reduced `[G, D]`."""
@@ -2036,6 +2110,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # that layout and reshape only this rank's tokens back.
     with maybe_set_sparse_mesh():
       pg = self.ep_mesh.get_group()
+      if isinstance(partial_GD, tuple):
+        p_gd, grad_q_carrier, grad_s_carrier = partial_GD
+        out_TD = _EpReduceScatterFp8Bwd.apply(
+            p_gd, grad_q_carrier, grad_s_carrier, self.ep_mesh, pg
+        )
+        return out_TD.reshape(x_TD.shape)
       out_TD = _EpReduceScatter.apply(partial_GD, self.ep_mesh, pg)
       return out_TD.reshape(x_TD.shape)
 

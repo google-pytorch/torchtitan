@@ -896,14 +896,19 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
     self.assertFalse(any("local_scalar_dense" in name for name in op_names))
 
   @parameterized.parameters(
-      dict(cap_factor=1.5, rank=0),
-      dict(cap_factor=0.6, rank=1),  # capped
+      dict(cap_factor=1.5, rank=0, scores_dtype=torch.float32),
+      dict(cap_factor=0.6, rank=1, scores_dtype=torch.float32),  # capped
+      dict(cap_factor=1.5, rank=0, scores_dtype=torch.bfloat16),
+      dict(cap_factor=0.6, rank=1, scores_dtype=torch.bfloat16),  # capped
   )
-  def test_roe_row_scales_from_window_matches_gather(self, cap_factor, rank):
+  def test_roe_row_scales_from_window_matches_gather(
+      self, cap_factor, rank, scores_dtype
+  ):
     """``roe_sorted_row_scales`` on vs off: same tables, scales and grads.
 
-    Bitwise: the sort moves the score values without arithmetic, and both
-    backwards are ``_roe_row_scale_bwd``.
+    Bitwise: the sort moves the score values without arithmetic (BF16 scores
+    widen to FP32 exactly), and both backwards are ``_roe_row_scale_bwd``
+    cast back to the scores dtype.
     """
     self._require_tpu()
     dev = self.accelerator_device
@@ -914,7 +919,7 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
     ).to(dev)
     scores = torch.from_numpy(
         rng.random(g_tokens * top_k).astype(np.float32)
-    ).to(dev)
+    ).to(dev, scores_dtype)
     cap = int(np.ceil(cap_factor * g_tokens * top_k / ep_size / 8) * 8)
     kw = dict(
         num_experts=num_experts,
@@ -947,6 +952,7 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
     (dscores_on,) = torch.autograd.grad(scales_on, (scores_on,), grad_R)
     torch.testing.assert_close(scales_on, scales_off, rtol=0, atol=0)
     torch.testing.assert_close(dscores_on, dscores_off, rtol=0, atol=0)
+    self.assertEqual(dscores_on.dtype, scores_dtype)
 
   def test_packed_row_tile_and_2d_gather_selection(self):
     self.assertEqual(ragged_gather_tc._packed_row_tile(4), 8)
@@ -1686,6 +1692,28 @@ class RoeWindowRoutingTest(parameterized.TestCase):
     ref = np.zeros((cap,), np.float32)
     ref[:count] = np.asarray(scores)[np.asarray(base[2][:count])]
     np.testing.assert_array_equal(np.asarray(with_scores[7]), ref)
+
+  def test_window_scores_with_overflow_raises(self):
+    """Scores with overflow outputs would shift the overflow outputs."""
+    num_experts, ep_size, top_k, g_tokens = 32, 4, 4, 64
+    rng = np.random.default_rng(0)
+    ids = jnp.asarray(_make_ids(rng, g_tokens, num_experts, top_k).reshape(-1))
+    scores = jnp.zeros((g_tokens * top_k,), jnp.float32)
+    with self.assertRaisesRegex(
+        ValueError, "with_overflow=True does not support scores_flat_M"
+    ):
+      ragged_gather_tc._roe_window_routing_metadata(
+          ids,
+          jnp.asarray([0], jnp.int32),
+          num_experts=num_experts,
+          ep_size=ep_size,
+          top_k=top_k,
+          num_out_tokens=g_tokens,
+          cap=64,
+          reduce_block_size=48,
+          with_overflow=True,
+          scores_flat_M=scores,
+      )
 
   def test_window_zero_count_and_empty(self):
     """Handles count == 0 (start == M) and m == 0 without OOB slices."""

@@ -81,6 +81,9 @@ class TPUConfig:
   # instead of index-gathering the window's scores (see
   # `TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales`).
   ep_roe_sorted_row_scales: bool | None = None
+  # True selects every router's top-k scores with VPU masks in both passes
+  # instead of an index gather (`TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd`).
+  ep_router_vpu_gather: bool | None = None
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

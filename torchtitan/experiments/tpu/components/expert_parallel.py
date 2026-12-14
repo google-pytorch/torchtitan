@@ -14,8 +14,9 @@ Model configs call `use_expert_parallel` (through
 import torchtitan.config
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
+from torchtitan.experiments.tpu.components.router import to_tpu_router_config
 from torchtitan.experiments.tpu.components.token_dispatcher import TpuAllToAllTokenDispatcher, TpuRoutedExperts
-from torchtitan.models.common.moe import RoutedExperts
+from torchtitan.models.common.moe import RoutedExperts, TokenChoiceTopKRouter
 from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
 
 
@@ -42,6 +43,7 @@ def use_expert_parallel(
     roe_3d_tokens: bool | None = None,
     roe_reduce_block_size: int | None = None,
     roe_sorted_row_scales: bool | None = None,
+    router_vpu_gather: bool | None = None,
 ) -> None:
   """Configures a MoE model config for expert parallelism on TPU.
 
@@ -106,7 +108,24 @@ def use_expert_parallel(
       through the Ring-of-Experts routing sort
       (``TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales``); ``None``
       preserves the dispatcher's setting.
+    router_vpu_gather: Optional override for selecting the routers' top-k
+      scores with VPU masks (``TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd``,
+      which implies the backward one): ``True`` / ``False`` force it on / off;
+      ``None`` preserves the recipe's routers.
   """
+  if ep_degree > 1 and router_vpu_gather is not None:
+    for _, router, parent, field_name in list(
+        model_config.traverse(TokenChoiceTopKRouter.Config)
+    ):
+      if not router_vpu_gather and not getattr(router, "vpu_gather_fwd", False):
+        continue  # Already off; keep the router's type.
+      replacement = to_tpu_router_config(
+          router, vpu_gather_fwd=router_vpu_gather
+      )
+      if isinstance(parent, list):
+        parent[field_name] = replacement
+      else:
+        setattr(parent, field_name, replacement)
   if ep_degree > 1:
     # TpuRoutedExperts binds the EP rank buffer in `parallelize`.
     for _, experts, parent, field_name in list(
@@ -233,6 +252,7 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       roe_sorted_row_scales=getattr(
           tpu_cfg, "ep_roe_sorted_row_scales", None
       ),
+      router_vpu_gather=getattr(tpu_cfg, "ep_router_vpu_gather", None),
   )
 
 

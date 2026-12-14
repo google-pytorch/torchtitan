@@ -63,10 +63,7 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     MOE_ROE_ROUTING,
     MOE_ROUTING,
 )
-from torchtitan.experiments.tpu.components.router import (
-    TpuTokenChoiceTopKRouter,
-    to_tpu_router_config,
-)
+from torchtitan.experiments.tpu.components.router import to_tpu_router_config
 from torchtitan.models.common.moe import (
     _tokens_per_expert,
     RoutedExperts,
@@ -3147,7 +3144,7 @@ def tpu_moe_dispatch_options(
 )
 def tpu_moe_router_vpu_gather_bwd(
     cfg: TokenChoiceTopKRouter.Config, *, enabled: bool = True
-) -> TpuTokenChoiceTopKRouter.Config:
+) -> TokenChoiceTopKRouter.Config:
   """Sets ``vpu_gather_bwd`` on the TPU router config.
 
   An upstream ``TokenChoiceTopKRouter.Config`` (a recipe without
@@ -3158,7 +3155,7 @@ def tpu_moe_router_vpu_gather_bwd(
     enabled: See ``TpuTokenChoiceTopKRouter.Config.vpu_gather_bwd``.
 
   Returns:
-    A ``TpuTokenChoiceTopKRouter.Config`` copy of ``cfg`` with the field set.
+    The TPU router config: a copy of ``cfg`` with the field set.
   """
   return to_tpu_router_config(cfg, vpu_gather_bwd=enabled)
 

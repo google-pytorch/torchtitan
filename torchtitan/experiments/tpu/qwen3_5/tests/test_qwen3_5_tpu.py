@@ -2758,7 +2758,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     idx = torch.topk(scores1.detach(), k=3, dim=-1).indices
     grad_out = torch.randn(16, 3, dtype=torch.float32)
 
-    y1 = _DistinctRowGather.apply(scores1, idx)
+    y1 = _DistinctRowGather.apply(scores1, idx, False)
     y2 = scores2.gather(dim=-1, index=idx)
     torch.testing.assert_close(y1, y2)
     y1.backward(grad_out)

@@ -13,11 +13,12 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 from torch import nn
-from torchtitan.config import ParallelismConfig, TrainingConfig
+from torchtitan.config import apply_overrides, ParallelismConfig, TrainingConfig
 from torchtitan.config.manager import ConfigManager
 from torchtitan.experiments.graph_trainer.deepseek_v3.model import (
     GraphTrainerDeepSeekV3Model,
 )
+from torchtitan.experiments.tpu.components.router import TpuDeepSeekV3Router
 from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
     TpuRoutedExperts,
@@ -29,11 +30,15 @@ from torchtitan.experiments.tpu.graph_trainer import deepseek_v3 as tpu_graph
 from torchtitan.experiments.tpu.graph_trainer.config import (
     apply_tpu_graph_trainer_model_transforms,
 )
+from torchtitan.experiments.tpu.overrides.discarded_token_counter import (
+    TpuDiscardedTokenCounterTpuDeepSeekV3Router,
+)
 from torchtitan.experiments.tpu.tpu_job_config import TPUConfig
-from torchtitan.models.common.moe import RoutedExperts
+from torchtitan.models.common.moe import RoutedExperts, TokenChoiceTopKRouter
 from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
 from torchtitan.models import deepseek_v3 as upstream_deepseek_v3
 from torchtitan.models.deepseek_v3 import DeepSeekV3Model
+from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
 
 _BATCH_KWARGS = dict(global_batch_size=8, local_global_batch_size=8)
 
@@ -228,6 +233,73 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
 
     config.__post_init__()
     apply_tpu_graph_trainer_model_transforms(config)
+
+  @parameterized.parameters(
+      ("True", TpuDeepSeekV3Router.Config),
+      ("False", DeepSeekV3Router.Config),
+  )
+  def test_router_vpu_gather_flag_keeps_the_deepseek_v3_router(
+      self, flag, router_config_cls
+  ):
+    """True swaps in the TPU DeepSeek-V3 router, False keeps upstream's; group
+    routing stays."""
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.deepseek_v3",
+        "--config=deepseek_v3_671b_proxy_4x4x4",
+        "--parallelism.expert_parallel_degree=8",
+        f"--tpu_config.ep_router_vpu_gather={flag}",
+        "--compile.no-compile_grad_norm",
+    ])
+    model_config = config.model_spec.model
+    upstream_routers = [
+        copy.deepcopy(r)
+        for _, r, _, _ in model_config.traverse(DeepSeekV3Router.Config)
+    ]
+
+    model_config.update_from_config(config=config, **_BATCH_KWARGS)
+
+    routers = [
+        r for _, r, _, _ in model_config.traverse(TokenChoiceTopKRouter.Config)
+    ]
+    # The proxy has `num_moe_layers=7` (config_registry.py:441).
+    self.assertLen(routers, 7)
+    self.assertLen(upstream_routers, 7)
+    for router, upstream in zip(routers, upstream_routers):
+      self.assertIs(type(router), router_config_cls)
+      self.assertIsNotNone(upstream.num_expert_groups)
+      self.assertEqual(router.num_expert_groups, upstream.num_expert_groups)
+      self.assertEqual(router.num_limited_groups, upstream.num_limited_groups)
+    if router_config_cls is TpuDeepSeekV3Router.Config:
+      built = routers[0].build()
+      self.assertTrue(built.vpu_gather_fwd and built.vpu_gather_bwd)
+
+  def test_router_vpu_gather_flag_survives_the_scan_recipe_overrides(self):
+    """The scan recipe's discarded-counter override, applied after
+    `update_from_config` as in the trainer, keeps the TPU router's fields."""
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.deepseek_v3",
+        "--config=deepseek_v3_671b_proxy_scan_4x4x4",
+        "--parallelism.expert_parallel_degree=8",
+        "--tpu_config.ep_router_vpu_gather=True",
+        "--compile.no-compile_grad_norm",
+    ])
+    config.model_spec.model.update_from_config(config=config, **_BATCH_KWARGS)
+    apply_overrides(config.override, config)
+
+    routers = [
+        r
+        for _, r, _, _ in config.model_spec.model.traverse(
+            TokenChoiceTopKRouter.Config
+        )
+    ]
+    # The scan proxy wraps the `num_moe_layers=7` proxy (config_registry.py:441).
+    self.assertLen(routers, 7)
+    for router in routers:
+      self.assertIs(
+          type(router), TpuDiscardedTokenCounterTpuDeepSeekV3Router.Config
+      )
+      self.assertTrue(router.vpu_gather_fwd)
+      self.assertIsNotNone(router.num_expert_groups)
 
 
 class _Chunked(nn.Module):

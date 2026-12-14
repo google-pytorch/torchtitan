@@ -281,7 +281,8 @@ def _prepare_moe_pipeline(
 
     ``args`` and ``kwargs`` are the layers' positional and keyword inputs after
     the hidden state. A ``padding_mask`` among them does not turn the pipeline
-    off: each microbatch gets its own part of it.
+    off: each microbatch gets its own part of it. Context parallelism's
+    ``full_positions`` / ``full_segment_ids`` do (Qwen3.5 passes them).
     """
     pipeline_mode = int(os.environ.get("TT_SCAN_MOE_PIPELINE", "0"))
     if pipeline_mode < 1:
@@ -312,6 +313,11 @@ def _prepare_moe_pipeline(
     if any(
         a is not None and not isinstance(a, torch.Tensor) for a in layer_inputs
     ):
+        return None
+    # The CP inputs hold every CP rank's tokens, not this rank's, so
+    # `_split_pipeline_arg` would hand each microbatch all of them.
+    cp_inputs = ("full_positions", "full_segment_ids")
+    if any((kwargs or {}).get(name) is not None for name in cp_inputs):
         return None
 
     routed_specs: list[tuple[str, nn.Module]] = []

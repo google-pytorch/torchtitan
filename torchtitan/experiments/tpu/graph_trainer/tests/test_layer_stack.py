@@ -1718,6 +1718,39 @@ class TestPeriodicMoePipeline(unittest.TestCase):
             )
 
     @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_cp_inputs_disable_moe_pipeline(self):
+        """Qwen3.5's whole-sequence CP inputs cannot be split: gate it off.
+
+        Under CP 2 this rank holds ``TOKENS`` of ``2 * TOKENS`` tokens; each
+        microbatch would get all of them.
+        """
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+        )
+
+        block_cls = self._make_generic_moe_block_cls()
+        x = torch.randn(TOKENS, 8)
+        positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
+        full_positions = torch.arange(SEQ_LEN).repeat(2 * TOKENS // SEQ_LEN)
+        with (
+            set_unflatten_seq_len(SEQ_LEN),
+            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "1"}),
+        ):
+            self.assertIsNotNone(
+                _prepare_moe_pipeline([block_cls(8)], x, (None, positions))
+            )
+            for name in ("full_positions", "full_segment_ids"):
+                self.assertIsNone(
+                    _prepare_moe_pipeline(
+                        [block_cls(8)],
+                        x,
+                        (None, positions),
+                        {name: full_positions},
+                    ),
+                    msg=name,
+                )
+
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
     def test_pipeline_safety_guards(self):
         """Safety guards reject unsupported overflow, post-MoE, mask, aux-loss, and shape cases."""
         from torchtitan.experiments.tpu.graph_trainer.layer_stack import (

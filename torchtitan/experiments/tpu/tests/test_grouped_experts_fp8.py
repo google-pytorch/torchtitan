@@ -8,6 +8,7 @@ import spmd_types as spmd
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
 from torchtitan.models.common.moe import GroupedExperts
 from torchtitan.models.common.moe_sharding import expert_param_placement_dense
+from torchtitan.models.common.moe_sharding import expert_param_placement_sparse
 from torchtitan.protocols.sharding import ShardingConfig
 
 
@@ -67,8 +68,8 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
       experts.parallelize(ParallelDimsWithEp())
     parent.assert_called_once()
 
-  def test_prequantized_gathers_reject_ep(self):
-    # Their placeholder buffers get dense placements; EP needs its own.
+  def test_prequantized_gathers_accept_ep(self):
+    # The scan gathers EP-local experts over expert-FSDP only.
     experts = TpuGroupedExperts(
         _fp8_experts_config(
             use_kernel_native_weight_layout=True,
@@ -82,10 +83,31 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
       def get_optional_mesh(name):
         return object() if name == "ep" else None
 
-    with self.assertRaisesRegex(
-        NotImplementedError, "fp8_gather_quantized_weights"
-    ):
+    with mock.patch.object(GroupedExperts, "parallelize") as parent:
       experts.parallelize(ParallelDimsWithEp())
+    parent.assert_called_once()
+
+  def test_prequantized_placeholders_follow_the_weights_mesh_family(self):
+    # EP-sharded (sparse-family) weights give the placeholders a replicated
+    # sparse-family placement, so they distribute on the same mesh.
+    experts = TpuGroupedExperts(
+        _fp8_experts_config(
+            use_kernel_native_weight_layout=True,
+            fp8_gather_quantized_weights=True,
+        )
+    )
+    weight = expert_param_placement_sparse()
+    config = experts._with_prequantized_placements(
+        ShardingConfig(
+            state_shardings={n: weight for n in ("w1_EDF", "w2_EFD", "w3_EDF")}
+        )
+    )
+    for name in ("fp8_w13_q", "fp8_w13_scale", "fp8_w2_q", "fp8_w2_scale"):
+      placement = config.state_shardings[name]
+      self.assertEqual(list(placement.local_type), list(weight.local_type))
+      self.assertTrue(
+          all(t == spmd.R for t in placement.local_type.values()), name
+      )
 
   def test_fp8_rows_are_padded_to_the_fp8_m_tiles(self):
     # The BF16 tiles of qwen3_moe_235b_scan align rows to 512, but the FP8

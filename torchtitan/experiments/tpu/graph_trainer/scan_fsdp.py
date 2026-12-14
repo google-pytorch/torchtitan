@@ -125,14 +125,17 @@ def _fold_rows(t: torch.Tensor, k: int) -> torch.Tensor:
     )
 
 
-def _pad_rank_blocks(t: torch.Tensor, group_size: int, shard_rows: int) -> torch.Tensor:
+def _pad_rank_blocks(
+    t: torch.Tensor, *, group_size: int, shard_rows: int
+) -> torch.Tensor:
     """Pads each rank's ``shard_rows``-row block of 2-D ``t`` to a multiple of 8 rows.
 
-    XLA lowers a reduce-scatter whose per-rank output is not a whole number of
-    `(8, 128)` tiles as an all-reduce of the full tensor plus a slice: one
-    synchronous TensorCore op. DeepSeek-V3's ``wkv_a`` gradient bf16[7168, 576]
-    over 512 ranks has 14 rows per rank and costs 9.9 ms per layer that way on
-    TPU7x; with 16 rows per rank it lowers as an async SparseCore reduce-scatter.
+    XLA lowers a reduce-scatter whose per-rank output rows are not a multiple
+    of 8 (and whose columns are too few to fold, see ``_fold_rows``) as an
+    all-reduce of the full tensor plus a slice: one synchronous TensorCore op.
+    DeepSeek-V3's ``wkv_a`` gradient bf16[7168, 576] over 512 ranks has 14 rows
+    per rank and costs 9.9 ms per layer that way on TPU7x; with 16 rows per rank
+    it lowers as an async SparseCore reduce-scatter.
     The zero rows add nothing to the sum, and the caller slices them off.
     Copies first for the reason given in ``_fold_rows``.
     """
@@ -185,7 +188,7 @@ def _movedim_all_gather_tensor(
 ) -> torch.Tensor:
     """TPU-friendly drop-in replacement for `funcol.all_gather_single` / `all_gather_tensor`.
 
-    Addresses two TPU performance issues in PyTorch's default all-gather:
+    Addresses three TPU performance issues in PyTorch's default all-gather:
 
     1. Gathering on `gather_dim > 0`:
        - Problem: PyTorch's default `funcol` implementation splits the output
@@ -265,7 +268,7 @@ def _movedim_reduce_scatter_tensor(
 ) -> torch.Tensor:
     """TPU-friendly drop-in replacement for `funcol.reduce_scatter_single` / `reduce_scatter_tensor`.
 
-    The backward counterpart of `_movedim_all_gather_tensor`, applying the same
+    The backward counterpart of `_movedim_all_gather_tensor`, applying its first
     two fixes:
     1. Transposes `scatter_dim` to dim 0 before reduce-scattering and back after.
     2. If a 2-D tensor's per-rank scattered output would have `shard_rows % 8 != 0`,
@@ -298,7 +301,9 @@ def _movedim_reduce_scatter_tensor(
                 t = _fold_rows(t, k)
             elif os.environ.get("TT_SCAN_PAD_UNALIGNED_RS", "0") == "1":
                 unpadded_rows = shard_rows
-                t = _pad_rank_blocks(t, group_size, shard_rows)
+                t = _pad_rank_blocks(
+                    t, group_size=group_size, shard_rows=shard_rows
+                )
     out = _orig_reduce_scatter_single(
         t, reduceOp=reduceOp, scatter_dim=0, group=group, tag=tag
     )

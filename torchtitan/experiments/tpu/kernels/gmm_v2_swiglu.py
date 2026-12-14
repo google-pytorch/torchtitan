@@ -93,6 +93,19 @@ def _make_tile_sizes(
   return tokamax_gmm_v2.TileSizes(**kwargs)
 
 
+def _divisor_tile(size: int, cap: int, quantum: int = 256) -> int:
+  """Largest multiple of ``quantum`` that is <= ``cap`` and divides ``size``.
+
+  Keeps every tile along D exact (no masked partial tile) for hidden sizes such
+  as 7168 = 7 * 1024, where the power-of-two caps 4096 / 2048 do not divide.
+  Falls back to ``min(cap, size)`` if no multiple of ``quantum`` divides.
+  """
+  for tile in range(min(cap, size) // quantum * quantum, 0, -quantum):
+    if size % tile == 0:
+      return tile
+  return min(cap, size)
+
+
 def _resolve_tiles(
     size_m: int, d_model: int, f_dim: int
 ) -> tuple[
@@ -102,26 +115,42 @@ def _resolve_tiles(
     tokamax_gmm_v2.TileSizes | None,
     tokamax_gmm_v2.TileSizes | None,
     tokamax_gmm_v2.TileSizes | None,
+    tokamax_gmm_v2.TileSizes | None,
 ]:
-  """Select tuned TPU7x tiles for Qwen3.8 shapes, else let Tokamax auto-tile."""
+  """Select tuned TPU7x tiles for large MoE shapes, else let Tokamax auto-tile.
+
+  Tuned for Qwen3.8 (D=8192, F=2048), Qwen3.5-397B-A17B (D=4096, F=1024) and
+  DeepSeek-V3 (D=7168, F=2048). Tokamax's auto-tiling does not account for the
+  fused SwiGLU backward epilogue: at D=4096, F=1024 it picks a w2 dgrad tile
+  (1024, 4096, 1024) that needs ~72 MB of TPU7x's 64 MiB VMEM. At F=1024 the w13
+  forward/remat tile is (D-tile 2048, 1024) instead of (D-tile 4096, 512).
+  Tiles along D use the largest multiple of 256 under the cap that divides D
+  (4096 -> 3584, 2048 -> 1792 at D=7168), so D=4096 / 8192 keep their tiles.
+
+  Returns ``(w13_fwd, w13_remat, w2_fwd, w2_dgrad, w13_dgrad, tgmm_w13,
+  tgmm_w2)``; all ``None`` to auto-tile.
+  """
   if (
       _is_tpu7x_or_newer()
       and size_m >= 768
       and d_model >= 4096
-      and f_dim >= 2048
-      and f_dim % 2048 == 0
-      and d_model % 4096 == 0
+      and d_model % 1024 == 0
+      and ((f_dim >= 2048 and f_dim % 2048 == 0) or f_dim == 1024)
   ):
+    if f_dim < 2048:
+      w13_tk, w13_tn = _divisor_tile(d_model, 2048), 1024
+    else:
+      w13_tk, w13_tn = _divisor_tile(d_model, 4096), 512
     w13_fwd = _make_tile_sizes(
         tile_m=768,
-        tile_k=4096,
-        tile_n=512,
+        tile_k=w13_tk,
+        tile_n=w13_tn,
         bucket_base=256,
         rhs_buffer_count=2,
     )
     w13_remat = _make_tile_sizes(
         tile_m=768,
-        tile_k=4096,
+        tile_k=w13_tk,
         tile_n=min(1024, 2 * f_dim),
         bucket_base=256,
         rhs_buffer_count=2,
@@ -129,14 +158,14 @@ def _resolve_tiles(
     w2_fwd = _make_tile_sizes(
         tile_m=768,
         tile_k=min(2048, f_dim),
-        tile_n=min(2048, d_model),
+        tile_n=_divisor_tile(d_model, 2048),
         bucket_base=256,
     )
     # Full-row tile_n=f_dim (up to 2048) lets the fused SwiGLU backward
     # epilogue reduce d_row_scale over all F columns inside VMEM.
     w2_dgrad = _make_tile_sizes(
         tile_m=512,
-        tile_k=min(2048, d_model),
+        tile_k=_divisor_tile(d_model, 2048),
         tile_n=min(2048, f_dim),
         bucket_base=256,
         rhs_buffer_count=2,
@@ -144,19 +173,27 @@ def _resolve_tiles(
     w13_dgrad = _make_tile_sizes(
         tile_m=768,
         tile_k=min(4096, 2 * f_dim),
-        tile_n=1024,
+        tile_n=_divisor_tile(d_model, 1024),
         bucket_base=256,
     )
-    tgmm = _make_tile_sizes(
+    # dW13 = x^T @ d[gate | up]: K = D, N = 2F.
+    tgmm_w13 = _make_tile_sizes(
         tile_m=768,
-        tile_k=1024,
+        tile_k=_divisor_tile(d_model, 1024),
         tile_n=2048,
         bucket_base=256,
     )
-    return w13_fwd, w13_remat, w2_fwd, w2_dgrad, w13_dgrad, tgmm
+    # dW2 = hidden^T @ dout: K = F, N = D.
+    tgmm_w2 = _make_tile_sizes(
+        tile_m=768,
+        tile_k=1024,
+        tile_n=_divisor_tile(d_model, 2048),
+        bucket_base=256,
+    )
+    return w13_fwd, w13_remat, w2_fwd, w2_dgrad, w13_dgrad, tgmm_w13, tgmm_w2
   # For smaller proxy/test shapes or earlier TPU generations, fall back to
   # Tokamax's built-in VMEM-aware tiling heuristic.
-  return None, None, None, None, None, None
+  return None, None, None, None, None, None, None
 
 
 def _call_gmm_v2(
@@ -307,7 +344,7 @@ def _gmm_v2_swiglu_bwd_impl(
   size_m, d_model = x.shape
   f_dim = w2.shape[1]
   num_groups = w13.shape[0]
-  _, w13_remat, _, w2_dgrad, w13_dgrad, tgmm_tile = _resolve_tiles(
+  _, w13_remat, _, w2_dgrad, w13_dgrad, tgmm_w13, tgmm_w2 = _resolve_tiles(
       size_m, d_model, f_dim
   )
 
@@ -324,7 +361,7 @@ def _gmm_v2_swiglu_bwd_impl(
   fuse_dgrad, num_lanes = _can_fuse_dgrad_w2_swiglu(
       size_m, f_dim, dout.dtype, w2_dgrad, has_row_scale=row_scale is not None
   )
-  fuse_dw2 = _can_fuse_dw2_prologue(size_m, f_dim, x.dtype, tgmm_tile)
+  fuse_dw2 = _can_fuse_dw2_prologue(size_m, f_dim, x.dtype, tgmm_w2)
   scale_m1 = (
       row_scale.astype(jnp.float32).reshape(size_m, 1)
       if row_scale is not None
@@ -449,7 +486,7 @@ def _gmm_v2_swiglu_bwd_impl(
       dgate_up_r2f,
       group_sizes,
       num_actual_groups=num_groups,
-      tile_info=tgmm_tile,
+      tile_info=tgmm_w13,
       preferred_element_type=w13.dtype,
   )
 
@@ -457,8 +494,8 @@ def _gmm_v2_swiglu_bwd_impl(
     gate_bf16 = pre_act_r2f[:, :f_dim]
     up_bf16 = pre_act_r2f[:, f_dim:]
     tgmm_kwargs: dict[str, object] = dict(preferred_element_type=w2.dtype)
-    if tgmm_tile is not None:
-      tgmm_kwargs["tile_info"] = tgmm_tile
+    if tgmm_w2 is not None:
+      tgmm_kwargs["tile_info"] = tgmm_w2
 
     if scale_m1 is not None:
 
@@ -502,7 +539,7 @@ def _gmm_v2_swiglu_bwd_impl(
         dout,
         group_sizes,
         num_actual_groups=num_groups,
-        tile_info=tgmm_tile,
+        tile_info=tgmm_w2,
         preferred_element_type=w2.dtype,
     )
 
@@ -519,7 +556,7 @@ def _gmm_v2_swiglu_scaled_fwd(
 ) -> jax.Array:
   size_m, d_model = x.shape
   f_dim = w2.shape[1]
-  w13_fwd, _, w2_fwd, _, _, _ = _resolve_tiles(size_m, d_model, f_dim)
+  w13_fwd, _, w2_fwd, *_ = _resolve_tiles(size_m, d_model, f_dim)
   hidden_rf = _call_w13_silu_scaled_fused(
       x, w13, group_sizes, row_scale, tile_info=w13_fwd
   )
@@ -576,7 +613,7 @@ def _gmm_v2_swiglu_fwd(
 ) -> jax.Array:
   size_m, d_model = x.shape
   f_dim = w2.shape[1]
-  w13_fwd, _, w2_fwd, _, _, _ = _resolve_tiles(size_m, d_model, f_dim)
+  w13_fwd, _, w2_fwd, *_ = _resolve_tiles(size_m, d_model, f_dim)
   act_rf = _call_gmm_v2(
       x,
       w13,

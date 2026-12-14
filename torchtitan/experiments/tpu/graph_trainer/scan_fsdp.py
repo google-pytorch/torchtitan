@@ -103,10 +103,13 @@ class ScanFSDPSpec:
 
 
 _orig_all_gather_single = funcol.all_gather_single
-# Per-rank length a short 1-D all-gather shard is padded to. On TPU7x at 512
-# ranks, 1-D shards of 3, 14 and 16 elements compile to a synchronous
-# all-reduce; 128 compiles to an async SparseCore all-gather.
+# A 1-D all-gather shard whose length is not a multiple of this is padded up to
+# one (e.g. 14 -> 128, 200 -> 256). On TPU7x at 512 ranks, 1-D shards of 3, 14
+# and 16 elements compile to a synchronous all-reduce; 128 compiles to an async
+# SparseCore all-gather.
 _ALIGNED_1D_SHARD_LEN = 128
+# Row tile a reduce-scatter's per-rank block must fill (the same 8 as the fold).
+_SUBLANE_ROWS = 8
 _orig_reduce_scatter_single = funcol.reduce_scatter_single
 
 
@@ -138,7 +141,7 @@ def _pad_rank_blocks(
     The zero rows add nothing to the sum, and the caller slices them off.
     Copies first for the reason given in ``_fold_rows``.
     """
-    padded_rows = -(-shard_rows // 8) * 8
+    padded_rows = -(-shard_rows // _SUBLANE_ROWS) * _SUBLANE_ROWS
     blocks = t.clone(memory_format=torch.contiguous_format).view(
         group_size, shard_rows, t.shape[1]
     )

@@ -698,6 +698,15 @@ def _with_qwen38_fp8(
     experts.fp8_w13_tilings = _QWEN38_2_4T_FP8_V2_W13_TILINGS_TPU7X
     experts.fp8_w2_tilings = _QWEN38_2_4T_FP8_V2_W2_TILINGS_TPU7X
 
+  from torchtitan.experiments.tpu.components.router import (  # pylint: disable=g-import-not-at-top
+      TpuTokenChoiceTopKRouter,
+  )
+
+  for _, router, _, _ in cfg.model_spec.model.traverse(
+      TpuTokenChoiceTopKRouter.Config
+  ):
+    router.vpu_gather_bwd = True
+
   if quantize_token_all_gather:
     cfg.tpu_config.ep_quantize_token_all_gather = True
     for _, dispatcher, _, _ in cfg.model_spec.model.traverse(

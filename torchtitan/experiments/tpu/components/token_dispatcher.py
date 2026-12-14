@@ -304,6 +304,14 @@ def _gather_roe_token_scales(
   if cap == 0 or g == 0:
     return x_all_scale_G.new_zeros((cap, 1), dtype=torch.float32)
   with torch.no_grad():
+    if x_all_scale_G.device.type == "tpu" and cap >= 1024:
+      from torchtitan.experiments.tpu.kernels import ragged_gather_tc  # pylint: disable=g-import-not-at-top
+
+      return ragged_gather_tc.roe_gather_1d(
+          x_all_scale_G.float().contiguous(),
+          token_ids_sorted_cap.to(torch.int32).contiguous(),
+          start_count_2.to(torch.int32).contiguous(),
+      ).unsqueeze(-1)
     valid = (
         torch.arange(cap, dtype=torch.int32, device=x_all_scale_G.device)
         < start_count_2[1]

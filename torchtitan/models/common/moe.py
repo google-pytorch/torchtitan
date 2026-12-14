@@ -681,7 +681,7 @@ class TokenChoiceTopKRouter(Module):
             ).reshape(num_tokens, self.top_k)
             % self.num_experts
         )
-        topk_scores_TK = scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
+        topk_scores_TK = self._gather_topk_scores(scores_TE, topk_expert_ids_TK)
         return topk_expert_ids_TK, topk_scores_TK
 
     def _select_experts(

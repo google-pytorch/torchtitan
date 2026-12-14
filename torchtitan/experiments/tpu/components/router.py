@@ -32,7 +32,22 @@ class _DistinctRowGather(torch.autograd.Function):
   ) -> torch.Tensor:
     ctx.save_for_backward(idx_TK)
     ctx.num_experts = scores_TE.shape[-1]
-    return scores_TE.gather(dim=-1, index=idx_TK)
+    # VPU one-hot select avoids XLA's slow TensorCore gather_fusion when
+    # xla_tpu_offload_gather_to_sparsecore=false (~666 ms -> <5 ms on 92L).
+    idx_i32 = idx_TK.to(torch.int32)
+    cols_1E = torch.arange(
+        scores_TE.shape[-1], device=scores_TE.device, dtype=torch.int32
+    ).unsqueeze(0)
+    out_TK = torch.stack(
+        [
+            torch.where(
+                idx_i32[:, k : k + 1] == cols_1E, scores_TE, 0.0
+            ).sum(dim=-1)
+            for k in range(idx_i32.shape[1])
+        ],
+        dim=-1,
+    )
+    return out_TK.to(scores_TE.dtype)
 
   @staticmethod
   @spmd.no_typecheck()

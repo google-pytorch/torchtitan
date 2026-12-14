@@ -1693,6 +1693,223 @@ _roe_unsort_fwd.register_autograd(
 )
 
 
+def _try_sc_info():
+  """Returns ``(plsc, info)`` when SparseCore Pallas lowering is available."""
+  try:
+    from jax.experimental.pallas import tpu_sc as plsc  # pylint: disable=g-import-not-at-top
+    info = plsc.get_sparse_core_info()
+    return plsc, info
+  except Exception:  # pylint: disable=broad-except
+    return None, None
+
+
+def _sc_gather_1d(
+    table_M: jax.Array,
+    indices_cap: jax.Array,
+    start_count_2: jax.Array,
+    *,
+    chunk: int = 65536,
+) -> jax.Array | None:
+  """SparseCore VMEM chunked 1D gather ``where(i < count, table[clip(idx)], 0)``.
+
+  Replaces XLA's slow TensorCore scalar ``gather_fusion`` (when
+  ``xla_tpu_offload_gather_to_sparsecore=false``) with 16-subcore hardware
+  ``plsc.load_gather`` over 256 KiB VMEM chunks (~5 us vs ~8 ms/layer).
+  Returns ``None`` when the shape or device cannot use SparseCore Pallas.
+  """
+  cap = indices_cap.shape[0]
+  table_len = table_M.shape[0]
+  if cap < 1024 or table_len == 0:
+    return None
+  plsc, info = _try_sc_info()
+  if plsc is None or info is None:
+    return None
+  n_sub = int(info.num_subcores)
+  lanes = int(info.num_lanes)
+  per_sub = ((cap + n_sub - 1) // n_sub + lanes - 1) // lanes * lanes
+  # Keep chunk (256 KiB) + i_vm + o_vm comfortably inside 512 KiB SC VMEM.
+  if per_sub > 16384 or (chunk * 4 + 2 * per_sub * 4 + lanes * 4) > int(
+      info.vmem_capacity_bytes
+  ):
+    return None
+
+  n_chunks = (table_len + chunk - 1) // chunk
+  pad_table = n_chunks * chunk
+  table_f32 = table_M.astype(jnp.float32)
+  if pad_table > table_len:
+    table_f32 = jnp.pad(table_f32, (0, pad_table - table_len))
+  pad_cap = per_sub * n_sub
+  idx_i32 = indices_cap.astype(jnp.int32)
+  if pad_cap > cap:
+    idx_i32 = jnp.pad(idx_i32, (0, pad_cap - cap))
+  count_v_in = jnp.full((lanes,), start_count_2[1], dtype=jnp.int32)
+  mesh = plsc.VectorSubcoreMesh(
+      core_axis_name="core", subcore_axis_name="subcore", num_cores=1
+  )
+
+  @pl.kernel(
+      out_type=jax.ShapeDtypeStruct((pad_cap,), jnp.float32),
+      mesh=mesh,
+      scratch_types=[
+          pltpu.VMEM((chunk,), jnp.float32),
+          pltpu.VMEM((per_sub,), jnp.int32),
+          pltpu.VMEM((per_sub,), jnp.float32),
+          pltpu.VMEM((lanes,), jnp.int32),
+      ],
+      name=f"sc_gather_1d_t{table_len}_c{cap}",
+  )
+  def kernel(t_hbm, i_hbm, sc_hbm, o_hbm, t_vm, i_vm, o_vm, sc_vm):
+    sub = jax.lax.axis_index("subcore")
+    pltpu.sync_copy(sc_hbm, sc_vm)
+    count_v = sc_vm[...]
+    base = sub * per_sub
+    pltpu.sync_copy(i_hbm.at[pl.ds(base, per_sub)], i_vm)
+    zeros = jnp.zeros((lanes,), dtype=jnp.float32)
+
+    def _zero_body(k, _):
+      o_vm[pl.ds(k * lanes, lanes)] = zeros
+
+    jax.lax.fori_loop(0, per_sub // lanes, _zero_body, None)
+    iota_lane = jnp.arange(lanes, dtype=jnp.int32)
+
+    def _chunk_body(c, _):
+      c_lo = c * chunk
+      pltpu.sync_copy(t_hbm.at[pl.ds(c_lo, chunk)], t_vm)
+
+      def _elem_body(k, _):
+        pos = k * lanes
+        raw_ids = jnp.clip(i_vm[pl.ds(pos, lanes)], 0, table_len - 1)
+        local_ids = raw_ids - c_lo
+        in_chunk = (
+            (local_ids >= 0)
+            & (local_ids < chunk)
+            & ((base + pos + iota_lane) < count_v)
+        )
+        safe_local = jnp.where(in_chunk, local_ids, 0)
+        vals = plsc.load_gather(t_vm, [safe_local], mask=in_chunk)
+        prev = o_vm[pl.ds(pos, lanes)]
+        o_vm[pl.ds(pos, lanes)] = jnp.where(in_chunk, vals, prev)
+
+      jax.lax.fori_loop(0, per_sub // lanes, _elem_body, None)
+
+    jax.lax.fori_loop(0, n_chunks, _chunk_body, None)
+    pltpu.sync_copy(o_vm, o_hbm.at[pl.ds(base, per_sub)])
+
+  return kernel(table_f32, idx_i32, count_v_in)[:cap]
+
+
+def _sc_scatter_1d(
+    grad_cap: jax.Array,
+    indices_cap: jax.Array,
+    start_count_2: jax.Array,
+    num_slots: int,
+    *,
+    chunk: int = 65536,
+    tile: int = 1024,
+) -> jax.Array | None:
+  """SparseCore VMEM chunked 1D scatter for unique active slot indices."""
+  cap = indices_cap.shape[0]
+  if cap < 1024 or num_slots == 0:
+    return None
+  plsc, info = _try_sc_info()
+  if plsc is None or info is None:
+    return None
+  n_sub = int(info.num_subcores)
+  lanes = int(info.num_lanes)
+  if (chunk * 4 + 2 * tile * 4 + lanes * 4) > int(info.vmem_capacity_bytes):
+    return None
+
+  n_chunks = (num_slots + chunk - 1) // chunk
+  chunks_per_sub = (n_chunks + n_sub - 1) // n_sub
+  pad_slots = chunks_per_sub * n_sub * chunk
+  pad_cap = ((cap + tile - 1) // tile) * tile
+  idx_i32 = indices_cap.astype(jnp.int32)
+  grad_f32 = grad_cap.astype(jnp.float32)
+  if pad_cap > cap:
+    idx_i32 = jnp.pad(idx_i32, (0, pad_cap - cap))
+    grad_f32 = jnp.pad(grad_f32, (0, pad_cap - cap))
+  count_v_in = jnp.full((lanes,), start_count_2[1], dtype=jnp.int32)
+  mesh = plsc.VectorSubcoreMesh(
+      core_axis_name="core", subcore_axis_name="subcore", num_cores=1
+  )
+
+  @pl.kernel(
+      out_type=jax.ShapeDtypeStruct((pad_slots,), jnp.float32),
+      mesh=mesh,
+      scratch_types=[
+          pltpu.VMEM((chunk,), jnp.float32),
+          pltpu.VMEM((tile,), jnp.int32),
+          pltpu.VMEM((tile,), jnp.float32),
+          pltpu.VMEM((lanes,), jnp.int32),
+      ],
+      name=f"sc_scatter_1d_s{num_slots}_c{cap}",
+  )
+  def kernel(g_hbm, i_hbm, sc_hbm, o_hbm, t_vm, i_vm, g_vm, sc_vm):
+    sub = jax.lax.axis_index("subcore")
+    pltpu.sync_copy(sc_hbm, sc_vm)
+    count_v = sc_vm[...]
+    zeros = jnp.zeros((lanes,), dtype=jnp.float32)
+    iota_lane = jnp.arange(lanes, dtype=jnp.int32)
+
+    def _my_chunk_body(ci, _):
+      c = sub * chunks_per_sub + ci
+      c_lo = c * chunk
+
+      def _zero_body(k, _):
+        t_vm[pl.ds(k * lanes, lanes)] = zeros
+
+      jax.lax.fori_loop(0, chunk // lanes, _zero_body, None)
+
+      def _tile_body(ti, _):
+        off = ti * tile
+        pltpu.sync_copy(i_hbm.at[pl.ds(off, tile)], i_vm)
+        pltpu.sync_copy(g_hbm.at[pl.ds(off, tile)], g_vm)
+
+        def _lane_body(k, _):
+          pos = k * lanes
+          raw_ids = jnp.clip(i_vm[pl.ds(pos, lanes)], 0, num_slots - 1)
+          local_ids = raw_ids - c_lo
+          in_chunk = (
+              (local_ids >= 0)
+              & (local_ids < chunk)
+              & ((off + pos + iota_lane) < count_v)
+          )
+          safe_local = jnp.where(in_chunk, local_ids, 0)
+          plsc.store_scatter(
+              t_vm, [safe_local], g_vm[pl.ds(pos, lanes)], mask=in_chunk
+          )
+
+        jax.lax.fori_loop(0, tile // lanes, _lane_body, None)
+
+      jax.lax.fori_loop(0, pad_cap // tile, _tile_body, None)
+      pltpu.sync_copy(t_vm, o_hbm.at[pl.ds(c_lo, chunk)])
+
+    jax.lax.fori_loop(0, chunks_per_sub, _my_chunk_body, None)
+
+  return kernel(grad_f32, idx_i32, count_v_in)[:num_slots]
+
+
+@pallas.jax_op("tt_moe::roe_gather_1d")
+def roe_gather_1d(
+    table_M: jax.Array,
+    indices_cap: jax.Array,
+    start_count_2: jax.Array,
+) -> jax.Array:
+  """Non-differentiable 1D gather with count mask, SC-accelerated on TPU."""
+  cap = indices_cap.shape[0]
+  m = table_M.shape[0]
+  if cap == 0 or m == 0:
+    return jnp.zeros((cap,), dtype=jnp.float32)
+  sc_out = _sc_gather_1d(table_M, indices_cap, start_count_2)
+  if sc_out is not None:
+    return sc_out
+  count = start_count_2[1]
+  iota_cap = jnp.arange(cap, dtype=jnp.int32)
+  valid_cap = iota_cap < count
+  slot_R = jnp.clip(indices_cap, 0, m - 1)
+  return jnp.where(valid_cap, table_M.astype(jnp.float32)[slot_R], 0.0)
+
+
 @pallas.jax_op("tt_moe::roe_row_scale_fwd")
 def _roe_row_scale_fwd(
     scores_flat_M: jax.Array,
@@ -1703,6 +1920,9 @@ def _roe_row_scale_fwd(
   m = scores_flat_M.shape[0]
   if cap == 0 or m == 0:
     return jnp.zeros((cap,), dtype=jnp.float32)
+  sc_out = _sc_gather_1d(scores_flat_M, window_slot_order_cap, start_count_2)
+  if sc_out is not None:
+    return sc_out
   count = start_count_2[1]
   iota_cap = jnp.arange(cap, dtype=jnp.int32)
   valid_cap = iota_cap < count
@@ -1720,6 +1940,11 @@ def _roe_row_scale_bwd(
   cap = window_slot_order_cap.shape[0]
   if cap == 0 or num_slots == 0:
     return jnp.zeros((num_slots,), dtype=jnp.float32)
+  sc_out = _sc_scatter_1d(
+      grad_row_scale_R, window_slot_order_cap, start_count_2, num_slots
+  )
+  if sc_out is not None:
+    return sc_out
   count = start_count_2[1]
   iota_cap = jnp.arange(cap, dtype=jnp.int32)
   valid_cap = iota_cap < count

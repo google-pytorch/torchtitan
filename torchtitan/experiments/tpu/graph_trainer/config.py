@@ -112,6 +112,10 @@ class DualSparseCoreConfig:
   # score gradients) asynchronously onto SparseCore with mutable core_ids
   # ``[0, 1]`` so XLA does not fall back to a synchronous TensorCore barrier.
   offload_small_ep_rs: bool = False
+  # Fold each small f32 EP reduce-scatter (router-score gradients) into the
+  # next large bf16 EP reduce-scatter's SparseCore call on SC0, so both run as
+  # one SparseCore program (MaxText Lineage DeepSeek-V3 router). Experimental.
+  group_small_ep_rs: bool = False
   # Pin row-major layouts around outlined collectives with
   # ``stablehlo.custom_call @LayoutConstraint`` so XLA does not insert relayout
   # copies at the SparseCore call boundary: ``"outer"`` wraps the call operand

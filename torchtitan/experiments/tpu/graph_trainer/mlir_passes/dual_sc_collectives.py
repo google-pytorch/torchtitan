@@ -202,6 +202,7 @@ class DualScPinConfig:
   pin_rs: bool = True
   pin_ep_rs: bool = False
   offload_small_ep_rs: bool = False
+  group_small_ep_rs: bool = False
   layout_pin: str = "off"
   layout_pin_min_bytes: int = 2 * 1024 * 1024
 
@@ -225,6 +226,7 @@ class DualScPinConfig:
         pin_rs="rs" in ops,
         pin_ep_rs="ep_rs" in ops,
         offload_small_ep_rs=config.offload_small_ep_rs,
+        group_small_ep_rs=getattr(config, "group_small_ep_rs", False),
         layout_pin=config.layout_pin,
         layout_pin_min_bytes=config.layout_pin_min_bytes,
     )
@@ -897,6 +899,7 @@ def _empty_stats(pin_config: DualScPinConfig) -> dict[str, int]:
       "sc1_ag": 0,
       "sc1_rs": 0,
       "sc_small_ep_rs": 0,
+      "sc0_grouped_small_ep_rs": 0,
       "ep_sized_non_ep": 0,
       "skipped_small_or_dtype": 0,
       "skipped_unmatched_group": 0,
@@ -1003,6 +1006,143 @@ def _layout_constraint(ir, value):
   return op.results[0]
 
 
+def _block_ancestor(op, parent):
+  """``op`` or its ancestor whose parent operation is ``parent``, else None."""
+  cur = op
+  while cur is not None:
+    cur_parent = cur.parent
+    if cur_parent is not None and cur_parent == parent:
+      return cur
+    cur = cur_parent
+  return None
+
+
+def _group_small_ep_rs_ir(
+    ir,
+    func,
+    module,
+    targets,
+    pin_config: DualScPinConfig,
+    ep_groups,
+    stats: dict[str, int],
+    fn_counter: int,
+) -> tuple[list, int]:
+  """Folds each small f32 EP reduce-scatter into the next large EP one.
+
+  MaxText's Lineage DeepSeek-V3 router reduce-scatters the router-score
+  gradients in the same SparseCore program as the combine-backward
+  reduce-scatter of the tokens (``dsv3_router.py``) instead of issuing them as
+  separate offloads. Here a small ``f32`` EP reduce-scatter (e.g. the router
+  scores' ``f32[65536, 10] -> f32[4096, 10]``) is moved to the next large
+  ``bf16`` EP reduce-scatter in the same block, and both are outlined into one
+  helper called on ``SC0``. A pair is formed only if no user of the small
+  result sits before the large op (so the large op cannot depend on it).
+
+  Returns the ops that remain to be handled by the per-op loop, and the
+  updated helper-name counter.
+  """
+
+  def info(op):
+    if op.name != "stablehlo.reduce_scatter":
+      return None
+    if len(op.operands) != 1 or len(op.results) != 1:
+      return None
+    group_size = _replica_group_size(ir, op)
+    if group_size is None:
+      return None
+    i = _tensor_type_nbytes(ir, op.operands[0].type)
+    o = _tensor_type_nbytes(ir, op.results[0].type)
+    if i is None or o is None:
+      return None
+    if not _is_ep_collective(ir, op, group_size, pin_config, ep_groups):
+      return None
+    return max(i[0], o[0]), i[1]
+
+  infos = [info(op) for op in targets]
+  smalls = [
+      k for k, x in enumerate(infos)
+      if x is not None and x[1] == "f32" and x[0] < pin_config.min_bytes
+  ]
+  larges = [
+      k for k, x in enumerate(infos)
+      if x is not None and x[1] == "bf16" and x[0] >= pin_config.min_bytes
+  ]
+  used = set()
+  pairs = []
+  for s in smalls:
+    small = targets[s]
+    parent = small.parent
+    block_ops = None
+    for l in larges:
+      if l in used or l < s:
+        continue
+      large = targets[l]
+      if large.parent != parent:
+        continue
+      if block_ops is None:
+        block_ops = list(small.block.operations)
+      def index(o):
+        for idx, b in enumerate(block_ops):
+          if b.operation == o:
+            return idx
+        return None
+      si, li = index(small), index(large)
+      if si is None or li is None or li <= si:
+        continue
+      ok = True
+      for use in small.results[0].uses:
+        anc = _block_ancestor(use.owner, parent)
+        ai = index(anc) if anc is not None else None
+        if ai is None or ai < li:
+          ok = False
+          break
+      if not ok:
+        continue
+      used.add(l)
+      pairs.append((s, l))
+      break
+
+  removed = set()
+  for s, l in pairs:
+    small, large = targets[s], targets[l]
+    s_in, s_out = small.operands[0], small.results[0]
+    l_in, l_out = large.operands[0], large.results[0]
+    fn_name = f"tt_sc0_rs_grp_{fn_counter}"
+    fn_counter += 1
+    fn_type = ir.FunctionType.get(
+        [l_in.type, s_in.type], [l_out.type, s_out.type]
+    )
+    with ir.InsertionPoint(module.body), large.location:
+      helper = func.FuncOp(fn_name, fn_type, visibility="private")
+      entry = helper.add_entry_block(arg_locs=[large.location, small.location])
+      with ir.InsertionPoint(entry):
+        cl = large.clone()
+        cl.operation.replace_uses_of_with(l_in, entry.arguments[0])
+        cs = small.clone()
+        cs.operation.replace_uses_of_with(s_in, entry.arguments[1])
+        func.ReturnOp([cl.results[0], cs.results[0]])
+    backend_cfg_json = json.dumps(
+        {"sparse_core_config": {"core_ids": [0], "core_id_mutability": False}}
+    )
+    with ir.InsertionPoint(large), large.location:
+      call = func.CallOp(helper, [l_in, s_in])
+      call.operation.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(
+          {
+              "_xla_compute_type": ir.StringAttr.get("sparseoffload"),
+              "backend_config": ir.StringAttr.get(backend_cfg_json),
+          }
+      )
+    l_out.replace_all_uses_with(call.results[0])
+    s_out.replace_all_uses_with(call.results[1])
+    large.erase()
+    small.erase()
+    removed.update((s, l))
+    stats["sc0_rs"] += 1
+    stats["sc0_grouped_small_ep_rs"] += 1
+  remaining = [op for k, op in enumerate(targets) if k not in removed]
+  return remaining, fn_counter
+
+
 def _rewrite_dual_sc_collectives_ir(
     ir,
     func,
@@ -1043,6 +1183,10 @@ def _rewrite_dual_sc_collectives_ir(
   ]
 
   fn_counter = 0
+  if pin_config.group_small_ep_rs:
+    targets, fn_counter = _group_small_ep_rs_ir(
+        ir, func, module, targets, pin_config, ep_groups, stats, fn_counter
+    )
   for op in targets:
     op_kind = (
         "all_gather" if op.name == "stablehlo.all_gather" else "reduce_scatter"

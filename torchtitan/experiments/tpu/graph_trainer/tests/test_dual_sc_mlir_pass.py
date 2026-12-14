@@ -705,6 +705,107 @@ class DualScMlirPassTest(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "layout_pin"):
       _MOD.DualScPinConfig(layout_pin="inner")
 
+  def _grouping_mlir(self, small_user_before_large: bool) -> str:
+    ep_rg = ", ".join(str(i) for i in range(16))
+
+    def rs(name, arg, handle, dtype, in_shape, out_shape):
+      return (
+          f'    {name} = "stablehlo.reduce_scatter"({arg}) <{{'
+          f"channel_handle = #stablehlo.channel_handle<handle = {handle}, type = 1>, "
+          f"replica_groups = dense<[[{ep_rg}]]> : tensor<1x16xi64>, "
+          "scatter_dimension = 0 : i64, use_global_device_ids}> ({\n"
+          f"    ^bb0(%a: tensor<{dtype}>, %b: tensor<{dtype}>):\n"
+          f"      %c = stablehlo.add %a, %b : tensor<{dtype}>\n"
+          f"      stablehlo.return %c : tensor<{dtype}>\n"
+          f"    }}) : (tensor<{in_shape}x{dtype}>) -> tensor<{out_shape}x{dtype}>\n"
+      )
+
+    small = rs("%0", "%arg1", 1, "f32", "1024x10", "64x10")
+    large = rs("%2", "%1", 2, "bf16", "1024x1024", "64x1024")
+    if small_user_before_large:
+      # The large op's input depends on the small result.
+      mid = (
+          "    %s = stablehlo.convert %0 : (tensor<64x10xf32>) -> tensor<64x10xbf16>\n"
+          "    %1 = stablehlo.pad %arg0, %cst, low = [0, 0], high = [0, 0], "
+          "interior = [0, 0] : (tensor<1024x1024xbf16>, tensor<bf16>) -> "
+          "tensor<1024x1024xbf16>\n"
+      )
+      ret_small = "%s"
+      small_ty = "tensor<64x10xbf16>"
+    else:
+      mid = (
+          "    %1 = stablehlo.pad %arg0, %cst, low = [0, 0], high = [0, 0], "
+          "interior = [0, 0] : (tensor<1024x1024xbf16>, tensor<bf16>) -> "
+          "tensor<1024x1024xbf16>\n"
+      )
+      ret_small = "%0"
+      small_ty = "tensor<64x10xf32>"
+    return (
+        "module @test {\n"
+        "  func.func public @main(%arg0: tensor<1024x1024xbf16>, "
+        "%arg1: tensor<1024x10xf32>) -> "
+        f"(tensor<64x1024xbf16>, {small_ty}) {{\n"
+        "    %cst = stablehlo.constant dense<0.0> : tensor<bf16>\n"
+        + small + mid + large +
+        f"    return %2, {ret_small} : tensor<64x1024xbf16>, {small_ty}\n"
+        "  }\n"
+        "}\n"
+    )
+
+  def _grouping_cfg(self, group: bool):
+    return _MOD.DualScPinConfig(
+        ep_group_size=16,
+        fsdp_group_sizes=frozenset({8}),
+        min_bytes=64 * 1024,
+        pin_ag=True,
+        pin_rs=True,
+        group_small_ep_rs=group,
+    )
+
+  def test_group_small_ep_rs_folds_into_large_ep_rs_call(self):
+    mlir = self._grouping_mlir(small_user_before_large=False)
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir, config=self._grouping_cfg(True)
+    )
+    self.assertEqual(stats["sc0_grouped_small_ep_rs"], 1)
+    self.assertEqual(stats["sc0_rs"], 1)
+    ir, func, ctx, module = _parse_and_verify(rewritten)
+    with ctx:
+      funcs = _funcs_by_name(ir, func, module)
+      grouped = [n for n in funcs if n.startswith("tt_sc0_rs_grp_")]
+      self.assertEqual(len(grouped), 1)
+      helper_ops = [op.operation for op in funcs[grouped[0]].entry_block.operations]
+      rs_ops = [op for op in helper_ops if op.name == "stablehlo.reduce_scatter"]
+      self.assertEqual(len(rs_ops), 2)
+      main_ops = [op.operation for op in funcs["main"].entry_block.operations]
+      self.assertFalse(any(op.name == "stablehlo.reduce_scatter" for op in main_ops))
+      calls = [op for op in main_ops if op.name == "func.call"]
+      self.assertEqual(len(calls), 1)
+      self.assertEqual(len(calls[0].results), 2)
+      attrs = ir.DictAttr(calls[0].attributes["mhlo.frontend_attributes"])
+      self.assertEqual(ir.StringAttr(attrs["_xla_compute_type"]).value, "sparseoffload")
+      cfg = json.loads(ir.StringAttr(attrs["backend_config"]).value)
+      self.assertEqual(cfg["sparse_core_config"]["core_ids"], [0])
+
+  def test_group_small_ep_rs_skips_when_large_depends_on_small(self):
+    mlir = self._grouping_mlir(small_user_before_large=True)
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir, config=self._grouping_cfg(True)
+    )
+    self.assertEqual(stats["sc0_grouped_small_ep_rs"], 0)
+    # The large EP reduce-scatter is still pinned on its own; the small one
+    # stays inline (f32, under min_bytes).
+    self.assertEqual(stats["sc0_rs"], 1)
+    _parse_and_verify(rewritten)
+
+  def test_group_small_ep_rs_off_by_default(self):
+    mlir = self._grouping_mlir(small_user_before_large=False)
+    _, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir, config=self._grouping_cfg(False)
+    )
+    self.assertEqual(stats["sc0_grouped_small_ep_rs"], 0)
+    self.assertEqual(stats["sc0_rs"], 1)
+
   def test_resolve_da_rejects_partial_subgroup_without_full_partition(self):
     mlir = (
         "module @test {\n"

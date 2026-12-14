@@ -41,6 +41,7 @@ def use_expert_parallel(
     pack_routing_all_gather: bool | None = None,
     paired_grouped_mm: bool | None = None,
     roe_3d_tokens: bool | None = None,
+    roe_fp8_tokens: bool | None = None,
     roe_fp8_fused_combine: str | None = None,
     roe_reduce_block_size: int | None = None,
     roe_sorted_row_scales: bool | None = None,
@@ -113,6 +114,10 @@ def use_expert_parallel(
       scores with VPU masks (``TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd``,
       which implies the backward one): ``True`` / ``False`` force it on / off;
       ``None`` preserves the recipe's routers.
+    roe_fp8_tokens: Optional override for all-gathering the Ring-of-Experts
+      tokens as e4m3 plus one FP32 scale per token
+      (``TpuAllToAllTokenDispatcher.Config.roe_fp8_tokens``); ``None``
+      preserves the dispatcher's setting.
     roe_fp8_fused_combine: Optional override for fusing W2 and the RoE
       unsort-reduce (``TpuAllToAllTokenDispatcher.Config.roe_fp8_fused_combine``);
       ``None`` preserves the dispatcher's setting.
@@ -205,6 +210,8 @@ def use_expert_parallel(
           derive_kwargs["ep_overflow_mode"] = ep_overflow_mode
         if roe_3d_tokens is not None:
           derive_kwargs["roe_3d_tokens"] = roe_3d_tokens
+        if roe_fp8_tokens is not None:
+          derive_kwargs["roe_fp8_tokens"] = roe_fp8_tokens
         if roe_fp8_fused_combine is not None:
           derive_kwargs["roe_fp8_fused_combine"] = roe_fp8_fused_combine
         if roe_reduce_block_size is not None:
@@ -254,6 +261,7 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       ),
       paired_grouped_mm=getattr(tpu_cfg, "ep_paired_grouped_mm", None),
       roe_3d_tokens=getattr(tpu_cfg, "ep_roe_3d_tokens", None),
+      roe_fp8_tokens=getattr(tpu_cfg, "ep_roe_fp8_tokens", None),
       roe_fp8_fused_combine=getattr(tpu_cfg, "ep_roe_fp8_fused_combine", None),
       roe_reduce_block_size=getattr(tpu_cfg, "ep_roe_reduce_block_size", None),
       roe_sorted_row_scales=getattr(

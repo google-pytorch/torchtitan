@@ -84,6 +84,10 @@ class TPUConfig:
   # True selects every router's top-k scores with VPU masks in both passes
   # instead of an index gather (`TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd`).
   ep_router_vpu_gather: bool | None = None
+  # True all-gathers the Ring-of-Experts tokens as e4m3 plus one FP32 scale
+  # per token (half the bytes), then dequantizes; changes numerics.
+  # None keeps the dispatcher's setting (default: BF16).
+  ep_roe_fp8_tokens: bool | None = None
   # "fwd" runs W2 and the RoE unsort-reduce as one kernel (FP8 experts,
   # scale_before_down_proj, 3D tokens, TT_SCAN_MOE_PIPELINE=3; each top-k add
   # rounds to BF16, so values change slightly). "fwd_bwd" also fuses the

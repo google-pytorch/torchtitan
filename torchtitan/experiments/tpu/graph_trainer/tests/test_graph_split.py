@@ -64,7 +64,7 @@ from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
 from torchtitan.experiments.tpu.graph_trainer import (
     tpu_memory_policy as tpu_memory_policy_lib,
 )
-from torchtitan.experiments.tpu.graph_trainer.tests.test_tpu_memory_policy import (
+from torchtitan.experiments.tpu.graph_trainer.tests.fake_splash_ops import (
     _SplashCore,
     _STOCK_STYLE_SPLASH,
 )

@@ -497,6 +497,72 @@ def test_dispatch_options_override_sets_config():
     assert not root.router.vpu_gather_bwd
 
 
+def test_router_one_hot_select_matches_gather():
+    """``vpu_gather_fwd``'s one-hot forward and VPU backward equal ``gather``'s.
+
+    Bitwise: every one-hot row sum adds one selected value to zeros.
+    """
+    from torchtitan.experiments.tpu.components import router as tpu_router
+
+    torch.manual_seed(0)
+    num_tokens, num_experts, top_k = 64, 32, 8
+    scores = torch.rand(num_tokens, num_experts)
+    idx = torch.stack(
+        [torch.randperm(num_experts)[:top_k] for _ in range(num_tokens)]
+    )
+    grad = torch.randn(num_tokens, top_k)
+    ref_in = scores.clone().requires_grad_()
+    ref = ref_in.gather(-1, idx)
+    ref.backward(grad)
+    for vpu_gather_fwd in (False, True):
+        x = scores.clone().requires_grad_()
+        with mock.patch.object(
+            tpu_router, "_one_hot_select", wraps=tpu_router._one_hot_select
+        ) as select:
+            out = tpu_router._DistinctRowGather.apply(x, idx, vpu_gather_fwd)
+        assert select.call_count == int(vpu_gather_fwd)
+        out.backward(grad)
+        assert torch.equal(out, ref)
+        assert torch.equal(x.grad, ref_in.grad)
+
+
+def test_use_expert_parallel_sets_router_vpu_gather():
+    from torchtitan.config.configurable import Configurable
+    from torchtitan.experiments.tpu.components.expert_parallel import (
+        use_expert_parallel,
+    )
+    from torchtitan.experiments.tpu.components.router import (
+        TpuTokenChoiceTopKRouter,
+    )
+    from torchtitan.models.common.activation import Sigmoid
+    from torchtitan.models.common.linear import RouterGateLinear
+    from torchtitan.models.common.moe import TokenChoiceTopKRouter
+
+    @dataclasses.dataclass(kw_only=True, slots=True)
+    class Root(Configurable.Config):
+        router: TokenChoiceTopKRouter.Config
+
+    root = Root(
+        router=TokenChoiceTopKRouter.Config(
+            num_experts=4,
+            top_k=2,
+            gate=RouterGateLinear.Config(in_features=8, out_features=4),
+            score_func=Sigmoid.Config(),
+        )
+    )
+    use_expert_parallel(root, ep_degree=2, router_vpu_gather=True)
+    assert isinstance(root.router, TpuTokenChoiceTopKRouter.Config)
+    router = root.router.build()
+    assert router.vpu_gather_fwd and router.vpu_gather_bwd
+
+    # `False` overrides a recipe that turned it on; `None` keeps the recipe's.
+    use_expert_parallel(root, ep_degree=2, router_vpu_gather=None)
+    assert root.router.vpu_gather_fwd
+    use_expert_parallel(root, ep_degree=2, router_vpu_gather=False)
+    assert isinstance(root.router, TpuTokenChoiceTopKRouter.Config)
+    assert not root.router.vpu_gather_fwd
+
+
 @pytest.mark.parametrize("reuse_inverse", [False, True])
 def test_local_dispatch_padding_mask_sentinel(reuse_inverse):
     num_experts, top_k = 3, 2
@@ -1027,6 +1093,39 @@ def test_scale_before_down_proj_refuses_expert_parallelism_at_parallelize():
   parent_parallelize.assert_not_called()
 
 
+def _fp8_chunked_overflow_routed_experts():
+  routed = TpuRoutedExperts.Config(
+      inner_experts=GroupedExperts.Config(dim=4, hidden_dim=6, num_experts=4),
+      token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+          num_experts=4,
+          top_k=2,
+          ep_transport="ring_of_experts",
+          ep_overflow_mode="chunked",
+      ),
+  ).build()
+  routed.inner_experts.use_fp8_grouped_mm = True
+  return routed
+
+
+def test_fp8_experts_refuse_chunked_overflow_under_ep_at_parallelize():
+  routed = _fp8_chunked_overflow_routed_experts()
+  with mock.patch(
+      "torchtitan.models.common.moe.RoutedExperts.parallelize"
+  ) as parent_parallelize:
+    with pytest.raises(NotImplementedError, match="ep_overflow_mode='chunked'"):
+      routed.parallelize(_parallel_dims_with_ep(has_ep=True))
+  parent_parallelize.assert_not_called()
+
+
+def test_fp8_experts_allow_chunked_overflow_without_ep_at_parallelize():
+  routed = _fp8_chunked_overflow_routed_experts()
+  with mock.patch(
+      "torchtitan.models.common.moe.RoutedExperts.parallelize"
+  ) as parent_parallelize:
+    routed.parallelize(_parallel_dims_with_ep(has_ep=False))
+  parent_parallelize.assert_called_once()
+
+
 def test_scale_before_down_proj_allows_ep1_parallelize():
   routed = _row_scaled_routed_experts()
   with mock.patch(
@@ -1329,7 +1428,7 @@ def test_ragged_dispatch_produces_row_scale_under_moe_ep_dispatch():
     def _fake_gather_counts(local_counts, pg, ep_size):
         return torch.cat([local_counts] * ep_size)
 
-    def _fake_ragged_a2a(x_nd, r_static, *args):
+    def _fake_ragged_a2a(x_nd, r_static, *args, **kwargs):
         if x_nd.shape[0] >= r_static:
             return x_nd[:r_static]
         pad = x_nd.new_zeros((r_static - x_nd.shape[0], *x_nd.shape[1:]))

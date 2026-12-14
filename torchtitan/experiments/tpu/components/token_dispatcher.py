@@ -180,6 +180,25 @@ def _ep_reduce_scatter_sum_impl(
   )
 
 
+def _ep_all_reduce_max_impl(
+    operand: torch.Tensor,
+    ep_mesh,
+    pg,
+) -> torch.Tensor:
+  """All-reduces ``operand`` with ``max`` over ``ep_mesh`` (no grad)."""
+  src = operand.detach().contiguous()
+  if ep_mesh is None or ep_mesh.size() <= 1:
+    return src
+  from torch.distributed import _functional_collectives as funcol
+
+  group = pg if pg is not None else ep_mesh
+  return funcol.wait_tensor(funcol.all_reduce(src, "max", group))
+
+
+def _lineage_moe_enabled() -> bool:
+  return os.environ.get("TT_LINEAGE_MOE_GMMV2", "0") == "1"
+
+
 class _RoEQuantizedSortGather(torch.autograd.Function):
   """FP8 RoE token gather in forward; BF16 gather-reduce in backward.
 
@@ -403,6 +422,22 @@ class _EpReduceScatterFp8Bwd(torch.autograd.Function):
 
     local_t = grad_out.shape[0]
     grad_2d = grad_out.reshape(local_t, -1)
+    if _lineage_moe_enabled():
+      from torchtitan.experiments.tpu.kernels.lineage_moe_op import (
+          quantize_tokens_pertensor,
+      )
+
+      local_amax = grad_2d.detach().abs().amax().float().reshape(1, 1)
+      global_amax = _ep_all_reduce_max_impl(local_amax, ctx.ep_mesh, ctx.pg)
+      g_q_2d, g_s_11 = quantize_tokens_pertensor(
+          grad_2d, global_amax, is_bwd=True
+      )
+      if len(ctx.q_shape) == 3:
+        g_q = g_q_2d.reshape(local_t, ctx.q_shape[1], ctx.q_shape[2])
+      else:
+        g_q = g_q_2d
+      g_all_q = _ep_all_gather_impl(g_q, ctx.ep_mesh, ctx.pg)
+      return None, g_all_q, g_s_11, None, None
     g_q_2d, g_s_T = fp8_expert_segment_matmul.quantize_grads_rowwise(grad_2d)
     if len(ctx.q_shape) == 3:
       g_q = g_q_2d.reshape(local_t, ctx.q_shape[1], ctx.q_shape[2])
@@ -1716,26 +1751,46 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             else x_TD
         )
         if self.ep_quantize_token_all_gather:
-          # pylint: disable=g-import-not-at-top
-          from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
-              quantize_tokens_rowwise,
-          )
-          # pylint: enable=g-import-not-at-top
-
-          q_tokens_3d = self._resolve_roe_3d_tokens(hidden_dim, 1)
-          with torch.no_grad():
-            x_q_TD, x_scale_T = quantize_tokens_rowwise(x_TD)
-            x_q_ep = (
-                x_q_TD.reshape(num_tokens, hidden_dim // 128, 128)
-                if q_tokens_3d
-                else x_q_TD
+          if _lineage_moe_enabled():
+            from torchtitan.experiments.tpu.kernels.lineage_moe_op import (
+                quantize_tokens_pertensor,
             )
-            x_all_q = _ep_all_gather_impl(x_q_ep, self.ep_mesh, pg)
-            x_all_scale_G = _ep_all_gather_impl(x_scale_T, self.ep_mesh, pg)
-          x_grad_carrier = _EpGradReduceScatterCarrier.apply(
-              x_ep, self.ep_mesh, pg
-          )
-          x_all_GD = (x_all_q, x_all_scale_G, x_grad_carrier)
+
+            with torch.no_grad():
+              local_amax = x_TD.detach().abs().amax().float().reshape(1, 1)
+              global_amax = _ep_all_reduce_max_impl(
+                  local_amax, self.ep_mesh, pg
+              )
+              x_q_TD, x_scale_11 = quantize_tokens_pertensor(
+                  x_TD, global_amax, is_bwd=False
+              )
+              x_q_ep = x_q_TD.reshape(num_tokens, hidden_dim // 128, 128)
+              x_all_q = _ep_all_gather_impl(x_q_ep, self.ep_mesh, pg)
+            x_grad_carrier = _EpGradReduceScatterCarrier.apply(
+                x_ep, self.ep_mesh, pg
+            )
+            x_all_GD = (x_all_q, x_scale_11, x_grad_carrier)
+          else:
+            # pylint: disable=g-import-not-at-top
+            from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
+                quantize_tokens_rowwise,
+            )
+            # pylint: enable=g-import-not-at-top
+
+            q_tokens_3d = self._resolve_roe_3d_tokens(hidden_dim, 1)
+            with torch.no_grad():
+              x_q_TD, x_scale_T = quantize_tokens_rowwise(x_TD)
+              x_q_ep = (
+                  x_q_TD.reshape(num_tokens, hidden_dim // 128, 128)
+                  if q_tokens_3d
+                  else x_q_TD
+              )
+              x_all_q = _ep_all_gather_impl(x_q_ep, self.ep_mesh, pg)
+              x_all_scale_G = _ep_all_gather_impl(x_scale_T, self.ep_mesh, pg)
+            x_grad_carrier = _EpGradReduceScatterCarrier.apply(
+                x_ep, self.ep_mesh, pg
+            )
+            x_all_GD = (x_all_q, x_all_scale_G, x_grad_carrier)
         else:
           x_all_GD = _EpAllGather.apply(x_ep, self.ep_mesh, pg)
         if pre_gathered_scores_GK is not None:
@@ -1757,6 +1812,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       scores_all_GK: torch.Tensor,
       ids_all_GK: torch.Tensor,
       x_TD: torch.Tensor,
+      *,
+      skip_token_gather: bool = False,
   ) -> tuple[torch.Tensor, torch.Tensor, TpuRoEDispatchMetadata]:
     """Pure-TC RoE dispatch stage: routing table + Pallas ragged gather."""
     assert self.ep_mesh is not None
@@ -1899,7 +1956,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
 
       lhs_q_RD = None
       lhs_scale_R = None
-      if self.ep_quantize_token_all_gather:
+      if skip_token_gather:
+        routed_input_RD = (
+            x_all_GD[2] if isinstance(x_all_GD, tuple) else x_all_GD
+        )
+        x_all_GD = None
+      elif self.ep_quantize_token_all_gather:
         if use_overflow:
           raise NotImplementedError(
               "ep_quantize_token_all_gather does not yet support"
@@ -2911,8 +2973,61 @@ class TpuRoutedExperts(RoutedExperts):
       x_TD: torch.Tensor,
       *,
       experts_params: dict[str, torch.Tensor] | None = None,
-  ) -> torch.Tensor | None:
+  ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Pure-TC RoE stage: routing + gather + grouped-experts GMM + unsort-reduce."""
+    if (
+        _lineage_moe_enabled()
+        and isinstance(x_all_GD, tuple)
+        and self.scale_before_down_proj
+        and experts_params is not None
+        and "w13_ED2F" in experts_params
+        and "w2_EFD" in experts_params
+        and "fp8_w13_q" in experts_params
+        and "fp8_w2_q" in experts_params
+        and experts_params["fp8_w13_q"].numel() > 0
+        and experts_params["fp8_w2_q"].numel() > 0
+        and x_TD.device.type == "tpu"
+    ):
+      x_all_q, x_scale_11, x_grad_carrier = x_all_GD
+      _, num_tokens_per_expert_e, metadata = (
+          self.token_dispatcher.dispatch_roe_gather(
+              x_all_GD,
+              scores_all_GK,
+              ids_all_GK,
+              x_TD,
+              skip_token_gather=True,
+          )
+      )
+      if metadata.num_global_tokens == 0:
+        return None
+      from torchtitan.experiments.tpu.kernels.lineage_moe_op import (
+          lineage_moe_stage,
+      )
+
+      with maybe_set_sparse_mesh():
+        return lineage_moe_stage(
+            x_grad_carrier,
+            experts_params["w13_ED2F"],
+            experts_params["w2_EFD"],
+            metadata.row_scale_R,
+            x_all_q=x_all_q,
+            x_scale=x_scale_11,
+            w13_q=experts_params["fp8_w13_q"],
+            w13_scale=experts_params["fp8_w13_scale"],
+            w2_q=experts_params["fp8_w2_q"],
+            w2_scale=experts_params["fp8_w2_scale"],
+            group_sizes=num_tokens_per_expert_e,
+            token_ids_sorted_cap=metadata.token_indices_experts_sorted_N,
+            start_count_2=metadata.start_count_2,
+            src_rows=metadata.src_rows,
+            tokens=metadata.tokens,
+            blocks=metadata.blocks,
+            cap=metadata.token_indices_experts_sorted_N.shape[0],
+            num_out_tokens=metadata.num_global_tokens,
+            top_k=self.token_dispatcher.top_k,
+            reduce_block_size=metadata.reduce_block_size,
+        )
+
     routed_input_RD, num_tokens_per_expert_e, metadata = (
         self.token_dispatcher.dispatch_roe_gather(
             x_all_GD, scores_all_GK, ids_all_GK, x_TD

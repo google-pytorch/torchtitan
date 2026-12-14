@@ -1369,3 +1369,71 @@ def qwen38_2_4t_a95b_fp8_w5b_combo_32k_bal():
   cfg = _w5b_base(hbm_mode="no_offload_save_gdn_core", maxtext_sc_flags=True)
   cfg.env_vars = {**cfg.env_vars, "TT_DUAL_SC_EP_RS_CORE_ID": "unpin"}
   return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w6_lineage_32k_bal():
+  """Wave 6a: Lineage fused gmmv2 MoE bridge (gather_gate_gmm + linear_combine_fwd + linear_bwd_split + gate_bwd_fused)."""
+  cfg = _w5b_base(hbm_mode="keep_attn", fp8_bwd_ag=True, maxtext_sc_flags=False)
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_LINEAGE_MOE_GMMV2": "1",
+      "TT_LINEAGE_MOE_ACT_SCALE_LOG2": "-4",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w6_lineage_nooff_32k_bal():
+  """Wave 6b: Lineage fused gmmv2 MoE bridge + zero host offload (tpu_selective)."""
+  cfg = _w5b_base(hbm_mode="no_offload", fp8_bwd_ag=True, maxtext_sc_flags=False)
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_LINEAGE_MOE_GMMV2": "1",
+      "TT_LINEAGE_MOE_ACT_SCALE_LOG2": "-4",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w6_lineage_mtflags_32k_bal():
+  """Wave 6c: Lineage fused gmmv2 MoE bridge + MaxText concurrent SC flags + unpinned EP RS + no_offload."""
+  cfg = _w5b_base(hbm_mode="no_offload", fp8_bwd_ag=True, maxtext_sc_flags=True)
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_DUAL_SC_EP_RS_CORE_ID": "unpin",
+      "TT_LINEAGE_MOE_GMMV2": "1",
+      "TT_LINEAGE_MOE_ACT_SCALE_LOG2": "-4",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w6_lineage_mtflags_gdncore_32k_bal():
+  """Wave 6d: Lineage fused gmmv2 MoE bridge + MaxText SC flags + no_offload + save_gdn_core."""
+  cfg = _w5b_base(
+      hbm_mode="no_offload_save_gdn_core", fp8_bwd_ag=True, maxtext_sc_flags=True
+  )
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_DUAL_SC_EP_RS_CORE_ID": "unpin",
+      "TT_LINEAGE_MOE_GMMV2": "1",
+      "TT_LINEAGE_MOE_ACT_SCALE_LOG2": "-4",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w6_lineage_lr1e5_32k_bal():
+  """Wave 6 convergence check (lr=1e-5): Lineage fused gmmv2 MoE bridge."""
+  cfg = qwen38_2_4t_a95b_fp8_w6_lineage_mtflags_32k_bal()
+  for pg in cfg.optimizer.param_groups:
+    pg.optimizer_kwargs["lr"] = 1e-5
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w6_lineage_8k_32k_bal():
+  """Wave 6 8K context champion: Lineage fused gmmv2 MoE bridge + keep_attn."""
+  cfg = qwen38_2_4t_a95b_fp8_w4c_8k_32k_bal()
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_DUAL_SC_LAYOUT_PIN_FP8": "1",
+      "TT_LINEAGE_MOE_GMMV2": "1",
+      "TT_LINEAGE_MOE_ACT_SCALE_LOG2": "-4",
+  }
+  return cfg

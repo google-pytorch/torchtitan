@@ -28,6 +28,7 @@ meant for int8). FP8 residuals cross the torch boundary bitcast to int8.
 """
 
 import dataclasses
+import os
 import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -1529,8 +1530,11 @@ def _weight_quant_fp8(w: jax.Array, amax: jax.Array) -> jax.Array:
 
 
 def weight_col_amax(shard: torch.Tensor) -> torch.Tensor:
-    """Returns ``[1, N]`` FP32 local column absmax of ``shard[..., N]``."""
-    return _weight_col_amax(shard.detach())
+    """Returns ``[1, N]`` FP32 local column absmax (or per-tensor for Lineage MoE)."""
+    col_amax = _weight_col_amax(shard.detach())
+    if os.environ.get("TT_LINEAGE_MOE_GMMV2", "0") == "1":
+        return col_amax.amax(dim=-1, keepdim=True).expand_as(col_amax).contiguous()
+    return col_amax
 
 
 def quantize_weight_shard_from_amax(

@@ -1541,6 +1541,7 @@ def swiglu_rs_w2_bwd_gather(
     rhs_q,
     rhs_scale,
     group_sizes,
+    grad_scale=None,
 ):
     """`swiglu_rs_w2_bwd` of the rows ``grad_out[token_indices[start + m]]``,
     with the row gather fused in (`linear_bwd_gather`, from Lineage's
@@ -1550,7 +1551,18 @@ def swiglu_rs_w2_bwd_gather(
     `swiglu_rs_w2_bwd` on `_roe_gather_fwd`'s rows, but dY is quantized to e5m2
     with one power-of-two scale per 256-row tile (as Lineage's dgrad) instead
     of one scale per row (dX) and per column (dW).
+
+    With ``grad_scale`` (``[N, 1, 1]`` FP32), ``grad_out`` is the e5m2 token
+    rows ``[N, e5m2_dy_rows(D), 128]`` and token ``n`` is
+    ``bf16(grad_out[n] * grad_scale[n])``, dequantized inside the dgrad kernel.
     """
+    dy_row_scale = None
+    if grad_scale is not None:
+        # Each sorted row's token scale. Rows past the routed count are never
+        # read; clipping keeps their (any) token in range.
+        rows = start + jnp.arange(gate_up.shape[0], dtype=jnp.int32)
+        tokens = jnp.take(token_indices, rows, mode="clip")
+        dy_row_scale = jnp.take(grad_scale.reshape(-1), tokens, mode="clip")[:, None]
     d_gate_up, ds, dy_q, tile_exps = linear_bwd_gather.linear_bwd_dgrad_rs(
         grad_out,
         token_indices,
@@ -1561,6 +1573,7 @@ def swiglu_rs_w2_bwd_gather(
         gate_up,
         row_scale.reshape(-1, 1),
         h_scale,
+        dy_row_scale=dy_row_scale,
     )
     # h_scale is folded into dy_q, so the saved e4m3 h is used as is.
     grad_rhs = linear_bwd_gather.linear_bwd_wgrad(
@@ -1570,7 +1583,7 @@ def swiglu_rs_w2_bwd_gather(
         group_sizes,
         act_scale=1.0,
         dgrad_tile_rows=linear_bwd_gather.DEFAULT_DGRAD_TILES.tile_rows,
-        dw_dtype=grad_out.dtype,
+        dw_dtype=jnp.bfloat16,
     )
     ds = jnp.where(_routed_rows(ds.shape[0], group_sizes), ds, 0.0)
     return d_gate_up, ds.reshape(row_scale.shape).astype(row_scale.dtype), grad_rhs
@@ -1706,6 +1719,35 @@ def _fp8_swiglu_rs_gather_bwd(
     )
 
 
+@pallas.jax_op("tt_experts::fp8_swiglu_rs_gather_e5m2_bwd")
+def _fp8_swiglu_rs_gather_e5m2_bwd(
+    grad_rows: jax.Array,
+    grad_scale: jax.Array,
+    token_indices: jax.Array,
+    start_count: jax.Array,
+    gate_up: jax.Array,
+    row_scale: jax.Array,
+    h_q: jax.Array,
+    h_scale: jax.Array,
+    rhs_q: jax.Array,
+    rhs_scale: jax.Array,
+    group_sizes: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    return swiglu_rs_w2_bwd_gather(
+        grad_rows,
+        token_indices,
+        start_count[0],
+        gate_up,
+        row_scale,
+        h_q,
+        h_scale,
+        rhs_q,
+        rhs_scale,
+        group_sizes,
+        grad_scale=grad_scale,
+    )
+
+
 def _swiglu_rs_setup_context(ctx, inputs, output):
     gate_up, row_scale, _, group_sizes, fused_quant, *tilings = inputs
     _, h_q, h_scale, rhs_q, rhs_scale = output
@@ -1798,6 +1840,17 @@ def _fp8_swiglu_rs_combine_fwd(
     """
     del rhs, gather_block, fused_bwd_gather, dlhs_tm, dlhs_tk, dlhs_tn, drhs_tm, drhs_tk, drhs_tn
     del use_gmm_v2
+    return _swiglu_rs_combine(
+        gate_up, row_scale, rhs_q, rhs_scale, group_sizes, token_indices,
+        start_count, sorted_tokens, num_out_tokens, fused_quant,
+    )
+
+
+def _swiglu_rs_combine(
+    gate_up, row_scale, rhs_q, rhs_scale, group_sizes, token_indices,
+    start_count, sorted_tokens, num_out_tokens, fused_quant,
+):
+    """`_fp8_swiglu_rs_combine_fwd`'s computation (a plain JAX function)."""
     h_q, h_scale = swiglu_rs_quantize(
         gate_up, row_scale, bool(fused_quant), group_sizes=group_sizes
     )
@@ -1853,6 +1906,76 @@ def _swiglu_rs_combine_backward(ctx, grad_out, *unused_residual_grads):
 
 _fp8_swiglu_rs_combine_fwd.register_autograd(
     _swiglu_rs_combine_backward, setup_context=_swiglu_rs_combine_setup_context
+)
+
+
+@pallas.jax_op("tt_experts::fp8_swiglu_rs_combine_e5m2_grad")
+def _fp8_swiglu_rs_combine_e5m2_grad_fwd(
+    gate_up: jax.Array,
+    row_scale: jax.Array,
+    rhs: jax.Array,
+    rhs_q: jax.Array,
+    rhs_scale: jax.Array,
+    group_sizes: jax.Array,
+    token_indices: jax.Array,
+    start_count: jax.Array,
+    sorted_tokens: jax.Array,
+    num_out_tokens: int,
+    fused_quant: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """`_fp8_swiglu_rs_combine_fwd` with the fused backward gather, whose
+    output gradient arrives as e5m2 token rows and FP32 scales.
+
+    Returns ``(y, h_q, h_scale, grad_rows, grad_scale)``: ``grad_rows``
+    ``[num_out_tokens, e5m2_dy_rows(D), 128]`` e5m2 and ``grad_scale``
+    ``[num_out_tokens, 1, 1]`` are gradient carriers, zeros that nothing reads
+    (XLA drops them). Their gradients are the e5m2 all-gather of y's gradient
+    (`token_dispatcher._EpReduceScatter`), which the dgrad kernel dequantizes;
+    y itself gets none.
+    """
+    del rhs
+    y, h_q, h_scale = _swiglu_rs_combine(
+        gate_up, row_scale, rhs_q, rhs_scale, group_sizes, token_indices,
+        start_count, sorted_tokens, num_out_tokens, fused_quant,
+    )
+    grad_rows = jnp.zeros(
+        (num_out_tokens, linear_bwd_gather.e5m2_dy_rows(rhs_q.shape[-1]), 128),
+        BWD_DTYPE,
+    )
+    grad_scale = jnp.zeros((num_out_tokens, 1, 1), jnp.float32)
+    return y, h_q, h_scale, grad_rows, grad_scale
+
+
+def _swiglu_rs_combine_e5m2_grad_setup_context(ctx, inputs, output):
+    (gate_up, row_scale, _, rhs_q, rhs_scale, group_sizes, token_indices,
+     start_count, *_) = inputs
+    _, h_q, h_scale, _, _ = output
+    ctx.mark_non_differentiable(h_q, h_scale)
+    ctx.save_for_backward(
+        gate_up, row_scale, h_q, h_scale, rhs_q, rhs_scale, group_sizes,
+        token_indices, start_count,
+    )
+
+
+def _swiglu_rs_combine_e5m2_grad_backward(
+    ctx, grad_y, grad_h_q, grad_h_scale, grad_rows, grad_scale
+):
+    del grad_y, grad_h_q, grad_h_scale  # dY comes as grad_rows / grad_scale.
+    (gate_up, row_scale, h_q, h_scale, rhs_q, rhs_scale, group_sizes,
+     token_indices, start_count) = ctx.saved_tensors
+    d_gate_up, d_row_scale, grad_rhs = _fp8_swiglu_rs_gather_e5m2_bwd(
+        grad_rows.contiguous(), grad_scale.contiguous(), token_indices,
+        start_count, gate_up, row_scale, h_q, h_scale, rhs_q, rhs_scale,
+        group_sizes,
+    )
+    # gate_up, row_scale, rhs, rhs_q, rhs_scale, group_sizes, token_indices,
+    # start_count, sorted_tokens, num_out_tokens, fused_quant.
+    return (d_gate_up, d_row_scale, grad_rhs) + (None,) * 8
+
+
+_fp8_swiglu_rs_combine_e5m2_grad_fwd.register_autograd(
+    _swiglu_rs_combine_e5m2_grad_backward,
+    setup_context=_swiglu_rs_combine_e5m2_grad_setup_context,
 )
 
 
@@ -2067,7 +2190,8 @@ def fp8_swiglu_combine_pallas_2d(
     drhs_tiling: Tiling = (512, 0, 0),
     use_gmm_v2: bool = False,
     fused_bwd_gather: bool = False,
-) -> torch.Tensor:
+    fp8_grad_tokens: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """`fp8_swiglu_segment_matmul_pallas_2d` (``row_scale`` and pre-quantized
     W2 only) followed by `roe_unsort_reduce`, as one fused W2 + top-k combine.
 
@@ -2077,10 +2201,32 @@ def fp8_swiglu_combine_pallas_2d(
     with ``fused_bwd_gather`` it runs `swiglu_rs_w2_bwd_gather` instead (the
     gather inside the W2 dgrad kernel, dY scaled per 256-row tile; the tilings
     are then unused).
+
+    ``fp8_grad_tokens`` (needs ``fused_bwd_gather``) also returns the two
+    gradient carriers of `_fp8_swiglu_rs_combine_e5m2_grad_fwd`: the backward
+    then takes dY as their gradients, e5m2 rows and scales, and dequantizes
+    them inside the dgrad kernel.
     """
     if fused_bwd_gather:
         # Fail here, not one step later in the backward.
         _check_bwd_gather_shapes(rhs_q.shape[1], rhs_q.shape[2])
+    if fp8_grad_tokens:
+        if not fused_bwd_gather:
+            raise ValueError("fp8_grad_tokens needs fused_bwd_gather")
+        y, _, _, grad_rows, grad_scale = _fp8_swiglu_rs_combine_e5m2_grad_fwd(
+            gate_up,
+            row_scale.float(),
+            rhs,
+            rhs_q,
+            rhs_scale,
+            _int32(group_sizes),
+            token_indices,
+            start_count,
+            sorted_tokens,
+            num_out_tokens,
+            int(fused_quant),
+        )
+        return y, grad_rows, grad_scale
     y, *_ = _fp8_swiglu_rs_combine_fwd(
         gate_up,
         row_scale.float(),

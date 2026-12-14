@@ -46,6 +46,7 @@ def use_expert_parallel(
     roe_fp8_fused_combine: bool | None = None,
     roe_fp8_fused_dx_combine: bool | None = None,
     roe_fp8_fused_bwd_gather: bool | None = None,
+    roe_fp8_grad_tokens: bool | None = None,
     roe_reduce_block_size: int | None = None,
     roe_sorted_row_scales: bool | None = None,
     router_vpu_gather: bool | None = None,
@@ -136,6 +137,9 @@ def use_expert_parallel(
       backward row gather into the W2 backward kernel
       (``TpuAllToAllTokenDispatcher.Config.roe_fp8_fused_bwd_gather``);
       ``None`` preserves the dispatcher's setting.
+    roe_fp8_grad_tokens: Optional override of
+      ``TpuAllToAllTokenDispatcher.Config.roe_fp8_grad_tokens``; ``None``
+      preserves the dispatcher's setting.
   """
   if ep_degree > 1 and router_vpu_gather is not None:
     for _, router, parent, field_name in list(
@@ -235,6 +239,8 @@ def use_expert_parallel(
           derive_kwargs["roe_fp8_fused_dx_combine"] = roe_fp8_fused_dx_combine
         if roe_fp8_fused_bwd_gather is not None:
           derive_kwargs["roe_fp8_fused_bwd_gather"] = roe_fp8_fused_bwd_gather
+        if roe_fp8_grad_tokens is not None:
+          derive_kwargs["roe_fp8_grad_tokens"] = roe_fp8_grad_tokens
         if roe_reduce_block_size is not None:
           derive_kwargs["roe_reduce_block_size"] = roe_reduce_block_size
         if roe_sorted_row_scales is not None:
@@ -291,6 +297,7 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       roe_fp8_fused_bwd_gather=getattr(
           tpu_cfg, "ep_roe_fp8_fused_bwd_gather", None
       ),
+      roe_fp8_grad_tokens=getattr(tpu_cfg, "ep_roe_fp8_grad_tokens", None),
       roe_reduce_block_size=getattr(tpu_cfg, "ep_roe_reduce_block_size", None),
       roe_sorted_row_scales=getattr(
           tpu_cfg, "ep_roe_sorted_row_scales", None

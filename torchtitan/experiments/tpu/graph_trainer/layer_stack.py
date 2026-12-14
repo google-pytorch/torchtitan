@@ -154,6 +154,20 @@ class _PipelineBarrierBidirectional(torch.autograd.Function):
         return grads
 
 
+def _split_partial(partial):
+    """The partial sum and its gradient carriers (roe_fp8_grad_tokens).
+
+    Barriers take only the sum: one would materialize the carriers, whose
+    forward value nothing computes."""
+    if isinstance(partial, tuple):
+        return partial[0], partial[1:]
+    return partial, ()
+
+
+def _join_partial(partial_sum, carriers):
+    return (partial_sum, *carriers) if carriers else partial_sum
+
+
 def _pipeline_barrier_tie(
     mode: int, *tensors: torch.Tensor
 ) -> tuple[torch.Tensor, ...]:
@@ -519,10 +533,12 @@ def _run_moe_pipelined_layers(
                 *extra_a,
                 experts_params=experts_params,
             )
+            partial_a, carriers_a = _split_partial(partial_a)
             if plan.barriers > 0:
                 x_all_b, scores_all_b, partial_a = _pipeline_barrier_tie(
                     plan.barriers, x_all_b, scores_all_b, partial_a
                 )
+            partial_a = _join_partial(partial_a, carriers_a)
             # Stage 4: mb0 pure-SC Combine RS || mb1 pure-TC (routing+gather+GMM+reduce)
             comb_a = routed.ep_combine_rs_stage(partial_a, normed_a)
             h_a = base_a + comb_a.reshape_as(base_a)
@@ -535,9 +551,11 @@ def _run_moe_pipelined_layers(
                 experts_params=experts_params,
             )
             if plan.barriers > 0:
+                partial_b, carriers_b = _split_partial(partial_b)
                 h_a, partial_b = _pipeline_barrier_tie(
                     plan.barriers, h_a, partial_b
                 )
+                partial_b = _join_partial(partial_b, carriers_b)
             if save_outputs and position < len(templates) - 1:
                 with annotate_region(LAYER_OUTPUT):
                     h_a = h_a.clone()

@@ -270,6 +270,10 @@ _VIEW_NAMES = (
     "expand",
     "clone",
     "_to_copy",
+    # `_ChunkWeight.apply` (ep_token_chunks >= 2) hands each chunk an alias or
+    # a detached view of the gathered weight.
+    "alias",
+    "detach",
 )
 
 
@@ -296,7 +300,9 @@ def _is_ignored_prequant_weight(node: torch.fx.Node) -> bool:
         seen.add(u)
         if u.op != "call_function":
             return False
-        if any(v in str(u.target) for v in _VIEW_NAMES) and u.users:
+        if any(v in str(u.target) for v in _VIEW_NAMES):
+            # Follow views to their readers. A view nobody reads (left over
+            # from tracing) neither keeps the BF16 value live nor routes it.
             stack.extend(u.users)
             continue
         if not isinstance(u.target, torch._ops.OpOverload):

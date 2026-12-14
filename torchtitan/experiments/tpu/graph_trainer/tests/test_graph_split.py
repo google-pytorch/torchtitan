@@ -1354,6 +1354,40 @@ class GraphSplitTest(absltest.TestCase):
     self.assertNotIn(w_bf16, barrier.args)
     self.assertNotIn(wq_bf16, barrier.args)
 
+  def test_prequant_bf16_weight_through_alias_detach_and_dead_views(self):
+    """A BF16 weight read only by fp8_*_pre is ignored through alias/detach views.
+
+    `_ChunkWeight.apply` (ep_token_chunks >= 2) reaches the FP8 op through
+    alias/detach nodes, and tracing can leave views nobody reads. Neither makes
+    the BF16 value live. A real reader (here an add) still does.
+    """
+    if not hasattr(torch.ops.tt_experts, "fp8_paired_grouped_mm_pre"):
+      torch.library.define(
+          "tt_experts::fp8_paired_grouped_mm_pre",
+          "(Tensor x, Tensor w1_bf16, Tensor w13_q) -> Tensor",
+      )
+    fp8_pre_op = torch.ops.tt_experts.fp8_paired_grouped_mm_pre.default
+
+    def build(extra_reader):
+      graph = torch.fx.Graph()
+      x = graph.placeholder("x")
+      x.meta["val"] = torch.empty(4, 8, dtype=torch.bfloat16)
+      w = graph.placeholder("w_bf16")
+      w.meta["val"] = torch.empty(8, 1024, dtype=torch.bfloat16)
+      wq = graph.placeholder("w_fp8")
+      wq.meta["val"] = torch.empty(8, 1024, dtype=torch.float8_e4m3fn)
+      alias = graph.call_function(torch.ops.aten.alias.default, args=(w,))
+      detach = graph.call_function(torch.ops.aten.detach.default, args=(alias,))
+      graph.call_function(torch.ops.aten.view.default, args=(w, [8192]))
+      out = graph.call_function(fp8_pre_op, args=(x, detach, wq))
+      if extra_reader:
+        out = graph.call_function(torch.ops.aten.add.Tensor, args=(out, w))
+      graph.output((out,))
+      return w
+
+    self.assertTrue(under_splash_lib._is_ignored_prequant_weight(build(False)))
+    self.assertFalse(under_splash_lib._is_ignored_prequant_weight(build(True)))
+
   def test_ep_collectives_are_not_classified_as_expert_weights_or_fsdp_ag(self):
     graph = torch.fx.Graph()
     ids_ph = graph.placeholder("saved_ids")

@@ -1164,3 +1164,59 @@ def qwen38_2_4t_a95b_fp8_w3_all_lr1e5_32k_bal():
       scheduler_smem_limit=115,
       lr_override=1e-5,
   )
+
+
+def qwen38_2_4t_a95b_fp8_w4c_rmsnorm2dv2_32k_bal():
+  """Wave 4c: vectorized+fixed rms_norm_gated_2d_io + efsdp_rs + keep_attn."""
+  return qwen38_2_4t_a95b_fp8_w4b_rmsnorm2d_32k_bal()
+
+
+def qwen38_2_4t_a95b_fp8_w4c_fp8pin_32k_bal():
+  """Wave 4c: w4c_rmsnorm2dv2 + standalone TT_DUAL_SC_LAYOUT_PIN_FP8=1."""
+  cfg = qwen38_2_4t_a95b_fp8_w4b_rmsnorm2d_32k_bal()
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_DUAL_SC_LAYOUT_PIN_FP8": "1",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w4c_fp8_bwd_ag_32k_bal():
+  """Wave 4c: w4c_rmsnorm2dv2 + 1-byte e5m2 backward EP token-grad AG."""
+  cfg = qwen38_2_4t_a95b_fp8_w4b_rmsnorm2d_32k_bal()
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_FP8_BWD_TOKEN_AG": "1",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w4c_all_32k_bal():
+  """Wave 4c full: rmsnorm2dv2 + FP8 bwd token AG + FP8 layout pin."""
+  cfg = qwen38_2_4t_a95b_fp8_w4b_rmsnorm2d_32k_bal()
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_FP8_BWD_TOKEN_AG": "1",
+      "TT_DUAL_SC_LAYOUT_PIN_FP8": "1",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w4c_tierA_32k_bal():
+  """Wave 4c Tier A: convergence-safe + rmsnorm2dv2 + FP8 bwd token AG."""
+  cfg = qwen38_2_4t_a95b_fp8_w4b_tierA_32k_bal()
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_FP8_BWD_TOKEN_AG": "1",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w4c_8k_32k_bal():
+  """Wave 4c 8K ctx: rmsnorm2dv2 + FP8 bwd token AG + efsdp_rs + keep_attn."""
+  cfg = qwen38_2_4t_a95b_fp8_w4b_8k_32k_bal()
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_FP8_BWD_TOKEN_AG": "1",
+  }
+  return cfg

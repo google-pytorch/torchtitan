@@ -1043,7 +1043,7 @@ class TpuGraphTrainer(GraphTrainer):
 
             fwd_bwd_adamw = _make_fwd_bwd_adamw_fn(
                 model,
-                loss_fn=self._traced_loss_fn(model),
+                loss_fn=self.loss_fn,
                 param_fqns=param_fqns,
                 beta1=float(betas[0]),
                 beta2=float(betas[1]),
@@ -1090,9 +1090,7 @@ class TpuGraphTrainer(GraphTrainer):
             )
 
         outputs = self._pop_ep_drop_stat_outputs(outputs)
-        self.last_loss_metrics = self._pop_aux_loss_outputs(
-            model, outputs.loss_metrics
-        )
+        self.last_loss_metrics = outputs.loss_metrics
         self._last_grad_norm = outputs.grad_norm
         if self._collect_moe_routing_metrics:
             set_moe_routing_metric_tensors([model], list(outputs.routing_metrics))

@@ -110,6 +110,7 @@ from dataclasses import dataclass
 import json
 import logging
 import math
+import os
 import re
 from typing import TYPE_CHECKING
 
@@ -942,10 +943,16 @@ def _layout_pin_skip_reason(
     ir, op, max_bytes: int, pin_config: DualScPinConfig
 ) -> str | None:
   """Returns ``None`` if ``op`` qualifies for layout pinning, else why not."""
+  allow_fp8 = os.environ.get("TT_DUAL_SC_LAYOUT_PIN_FP8") == "1"
+  valid_dtypes = (
+      ("bf16", "f8E4M3FN", "f8E4M3FNUZ", "f8E5M2") if allow_fp8 else ("bf16",)
+  )
   dims_list = []
+  elem_type = "bf16"
   for ty in (op.operands[0].type, op.results[0].type):
     rt = ir.RankedTensorType(ty)
-    if str(rt.element_type) != "bf16":
+    elem_type = str(rt.element_type)
+    if elem_type not in valid_dtypes:
       return "layout_skip_dtype"
     dims_list.append([int(d) for d in rt.shape])
   in_dims, out_dims = dims_list
@@ -957,8 +964,9 @@ def _layout_pin_skip_reason(
     return "layout_skip_dynamic"
   if max_bytes < pin_config.layout_pin_min_bytes:
     return "layout_skip_bytes"
-  # Minor dims must be multiples of the (8, 128) TPU tile.
-  if any(dims[-1] % 128 or dims[-2] % 8 for dims in (in_dims, out_dims)):
+  # Minor dims must be multiples of the TPU sublane/lane tile.
+  sublane_align = 16 if elem_type != "bf16" else 8
+  if any(dims[-1] % 128 or dims[-2] % sublane_align for dims in (in_dims, out_dims)):
     return "layout_skip_tiling"
   dim_attr = (
       "all_gather_dim"

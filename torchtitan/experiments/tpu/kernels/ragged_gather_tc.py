@@ -48,6 +48,7 @@ d_chunks)``
 
 import dataclasses
 import math
+import os
 
 import jax
 from jax.experimental import pallas as pl
@@ -1717,6 +1718,8 @@ def _sc_gather_1d(
   ``plsc.load_gather`` over 256 KiB VMEM chunks (~5 us vs ~8 ms/layer).
   Returns ``None`` when the shape or device cannot use SparseCore Pallas.
   """
+  if os.environ.get("TT_SC_GATHER_1D", "1") == "0":
+    return None
   cap = indices_cap.shape[0]
   table_len = table_M.shape[0]
   if cap < 1024 or table_len == 0:
@@ -1808,6 +1811,8 @@ def _sc_scatter_1d(
     tile: int = 1024,
 ) -> jax.Array | None:
   """SparseCore VMEM chunked 1D scatter for unique active slot indices."""
+  if os.environ.get("TT_SC_GATHER_1D", "1") == "0":
+    return None
   cap = indices_cap.shape[0]
   if cap < 1024 or num_slots == 0:
     return None

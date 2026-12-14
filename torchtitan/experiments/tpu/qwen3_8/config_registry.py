@@ -959,7 +959,7 @@ def qwen38_2_4t_a95b_fp8_w3_sc_swap_32k_bal():
 
 
 def qwen38_2_4t_a95b_fp8_w3_efsdp_rs_32k_bal():
-  """Wave 3 Tier B full: Dual-SC (ag,ep_rs,efsdp_rs) EP->SC1 / FSDP+EFSDP_RS->SC0."""
+  """Wave 3 Tier B full: Dual-SC (ag,ep_rs,efsdp_rs) EP->SC0 / FSDP+EFSDP_RS->SC1."""
   return _with_qwen38_fp8(
       qwen38_2_4t_a95b_bf16_champ_32k_bal(),
       dense_mode="all",
@@ -970,12 +970,55 @@ def qwen38_2_4t_a95b_fp8_w3_efsdp_rs_32k_bal():
       fp8_lm_head_block_size=2048,
       dual_sc_layout_pin="outer",
       dual_sc_pin_ops=("ag", "ep_rs", "efsdp_rs"),
-      dual_sc_ep_core_id=1,
-      dual_sc_fsdp_core_id=0,
+      dual_sc_ep_core_id=0,
+      dual_sc_fsdp_core_id=1,
       fsdp_group_sizes_auto=True,
       hbm_mode="keep_attn",
       scheduler_smem_limit=115,
   )
+
+
+def qwen38_2_4t_a95b_fp8_w4_efsdp_rs_default_32k_bal():
+  """Wave 4a: Dual-SC (ag,ep_rs,efsdp_rs) EP->SC0/FSDP->SC1 + default HBM."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(),
+      dense_mode="all",
+      fp8_grad_weight=True,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      fp8_lm_head=True,
+      fp8_lm_head_block_size=2048,
+      dual_sc_layout_pin="outer",
+      dual_sc_pin_ops=("ag", "ep_rs", "efsdp_rs"),
+      dual_sc_ep_core_id=0,
+      dual_sc_fsdp_core_id=1,
+      fsdp_group_sizes_auto=True,
+      hbm_mode="default",
+      scheduler_smem_limit=115,
+  )
+
+
+def qwen38_2_4t_a95b_fp8_w4_efsdp_rs_noscg_32k_bal():
+  """Wave 4a A/B: efsdp_rs + XLA native OFFLOAD_GATHER instead of Pallas SC 1D gather."""
+  cfg = qwen38_2_4t_a95b_fp8_w3_efsdp_rs_32k_bal()
+  cfg.env_vars = {**cfg.env_vars, "TT_SC_GATHER_1D": "0"}
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags,
+      {"xla_tpu_offload_gather_to_sparsecore": "true"},
+  )
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w4_efsdp_rs_fp8pin_gdn128_32k_bal():
+  """Wave 4a A/B: efsdp_rs + FP8 layout pinning + 128v GDN (no 2x64v split/concat)."""
+  cfg = qwen38_2_4t_a95b_fp8_w3_efsdp_rs_32k_bal()
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_DUAL_SC_LAYOUT_PIN_FP8": "1",
+      "TT_FUSED_GDN_MAX_V_HEADS": "128",
+      "TT_FUSED_GDN_HEAD_GROUP": "2",
+  }
+  return cfg
 
 
 def qwen38_2_4t_a95b_fp8_w3_gdn_states_32k_bal():

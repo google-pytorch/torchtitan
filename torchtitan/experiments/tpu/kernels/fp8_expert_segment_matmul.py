@@ -1786,7 +1786,13 @@ def fp8_paired_segment_matmul_pallas_2d(
     quantizing lhs; lhs then only carries dX.
     """
     if lhs_rows is not None:
-        assert rhs_q is not None and not fused_lhs_quant
+        if rhs_q is None or fused_lhs_quant:
+            raise ValueError(
+                "ep_roe_fp8_direct feeds pre-quantized token rows to the W1/W3 "
+                "GEMM, which needs scan-prequantized W1/W3 weights "
+                "(fp8_gather_quantized_weights) and fp8_w13_fused_lhs_quant "
+                "off."
+            )
         out, *_ = _fp8_paired_direct_fwd(
             lhs,
             *lhs_rows,

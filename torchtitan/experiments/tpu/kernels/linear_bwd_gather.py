@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Modified 2026-12-13 for the torchtitan DSV3 FP8 expert backward (glue-6), from
+# Modified 2026-12-13 for the torchtitan DSV3 FP8 expert backward, from
 # maxtext 0c5752f51ceef0d31e2b06c5efbe7e41675adef7
 # src/maxtext/experimental/lineage/gmmv2/linear_bwd_split.py. Changes: the
 # dgrad kernel takes torchtitan's dynamic scales instead of static ones (the W2

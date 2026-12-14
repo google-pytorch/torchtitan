@@ -939,7 +939,7 @@ def qwen38_2_4t_a95b_fp8_s2_all_p12_bal():
 
 
 def qwen38_2_4t_a95b_fp8_w3_sc_swap_32k_bal():
-  """Wave 3 Tier B full: Dual-SC (ag,rs) EP->SC1/FSDP->SC0 + native FP8 + fast bwd quant."""
+  """Wave 3 Tier B full: Dual-SC (ag,ep_rs) EP->SC1/FSDP->SC0 + native FP8 + fast bwd quant."""
   return _with_qwen38_fp8(
       qwen38_2_4t_a95b_bf16_champ_32k_bal(),
       dense_mode="all",
@@ -949,7 +949,7 @@ def qwen38_2_4t_a95b_fp8_w3_sc_swap_32k_bal():
       fp8_lm_head=True,
       fp8_lm_head_block_size=2048,
       dual_sc_layout_pin="outer",
-      dual_sc_pin_ops=("ag", "rs"),
+      dual_sc_pin_ops=("ag", "ep_rs"),
       dual_sc_ep_core_id=1,
       dual_sc_fsdp_core_id=0,
       fsdp_group_sizes_auto=True,
@@ -958,8 +958,8 @@ def qwen38_2_4t_a95b_fp8_w3_sc_swap_32k_bal():
   )
 
 
-def qwen38_2_4t_a95b_fp8_w3_sc_noswap_32k_bal():
-  """Wave 3 Tier B full A/B: Dual-SC (ag,rs) EP->SC0/FSDP->SC1."""
+def qwen38_2_4t_a95b_fp8_w3_efsdp_rs_32k_bal():
+  """Wave 3 Tier B full: Dual-SC (ag,ep_rs,efsdp_rs) EP->SC1 / FSDP+EFSDP_RS->SC0."""
   return _with_qwen38_fp8(
       qwen38_2_4t_a95b_bf16_champ_32k_bal(),
       dense_mode="all",
@@ -969,7 +969,34 @@ def qwen38_2_4t_a95b_fp8_w3_sc_noswap_32k_bal():
       fp8_lm_head=True,
       fp8_lm_head_block_size=2048,
       dual_sc_layout_pin="outer",
-      dual_sc_pin_ops=("ag", "rs"),
+      dual_sc_pin_ops=("ag", "ep_rs", "efsdp_rs"),
+      dual_sc_ep_core_id=1,
+      dual_sc_fsdp_core_id=0,
+      fsdp_group_sizes_auto=True,
+      hbm_mode="keep_attn",
+      scheduler_smem_limit=115,
+  )
+
+
+def qwen38_2_4t_a95b_fp8_w3_gdn_states_32k_bal():
+  """Wave 3 Tier B full + GDN bwd_natural_layout=states (v7x transpose fix)."""
+  cfg = qwen38_2_4t_a95b_fp8_w3_sc_swap_32k_bal()
+  cfg.env_vars = {**cfg.env_vars, "TT_FUSED_GDN_BWD_LAYOUT": "states"}
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w3_sc_noswap_32k_bal():
+  """Wave 3 Tier B full A/B: Dual-SC (ag,ep_rs) EP->SC0/FSDP->SC1."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(),
+      dense_mode="all",
+      fp8_grad_weight=True,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      fp8_lm_head=True,
+      fp8_lm_head_block_size=2048,
+      dual_sc_layout_pin="outer",
+      dual_sc_pin_ops=("ag", "ep_rs"),
       dual_sc_ep_core_id=0,
       dual_sc_fsdp_core_id=1,
       fsdp_group_sizes_auto=True,
@@ -987,7 +1014,7 @@ def qwen38_2_4t_a95b_fp8_w3_moe_attn_lr1e5_32k_bal():
       gather_quantized_dense=True,
       quantize_token_all_gather=True,
       dual_sc_layout_pin="outer",
-      dual_sc_pin_ops=("ag", "rs"),
+      dual_sc_pin_ops=("ag", "ep_rs"),
       dual_sc_ep_core_id=1,
       dual_sc_fsdp_core_id=0,
       fsdp_group_sizes_auto=True,
@@ -1008,7 +1035,7 @@ def qwen38_2_4t_a95b_fp8_w3_all_lr1e5_32k_bal():
       fp8_lm_head=True,
       fp8_lm_head_block_size=2048,
       dual_sc_layout_pin="outer",
-      dual_sc_pin_ops=("ag", "rs"),
+      dual_sc_pin_ops=("ag", "ep_rs"),
       dual_sc_ep_core_id=1,
       dual_sc_fsdp_core_id=0,
       fsdp_group_sizes_auto=True,

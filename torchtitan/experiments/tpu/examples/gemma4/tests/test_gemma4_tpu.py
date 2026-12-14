@@ -415,6 +415,34 @@ class TestGemma4StateDictAdapter(absltest.TestCase):
     for k in tt_sd:
       torch.testing.assert_close(roundtrip_sd[k], tt_sd[k])
 
+  def test_packed_qkv_keqv_state_dict_roundtrip(self):
+    from torchtitan.experiments.tpu.components.qkv import TpuPackedQKVConverter
+
+    config = TpuPackedQKVConverter.Config().build().convert(
+        _build_flavor_config("testmodel")
+    )
+    with torch.device("meta"):
+      model = config.build()
+    tt_sd = {
+        k: torch.randn(v.shape, dtype=torch.float32)
+        for k, v in model.state_dict().items()
+    }
+    if config.enable_weight_tying:
+      tt_sd["lm_head.weight"] = tt_sd["tok_embeddings.weight"]
+
+    adapter = Gemma4StateDictAdapter(config, hf_assets_path=None)
+    hf_sd = adapter.to_hf(tt_sd)
+
+    self.assertIn("model.language_model.layers.1.self_attn.k_proj.weight", hf_sd)
+    self.assertNotIn(
+        "model.language_model.layers.1.self_attn.v_proj.weight", hf_sd
+    )
+
+    roundtrip_sd = adapter.from_hf(hf_sd)
+    self.assertEqual(set(roundtrip_sd.keys()), set(tt_sd.keys()))
+    for k in tt_sd:
+      torch.testing.assert_close(roundtrip_sd[k], tt_sd[k])
+
   def test_moe_state_dict_roundtrip_and_vision_skip(self):
     config = _build_flavor_config("testmodel_moe")
     with torch.device("meta"):

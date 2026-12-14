@@ -12,41 +12,43 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Settings for the PR review bot (tpu-oss-review-bot). Every value below is
-# the bot's default except `code_review_instructions`.
-# REVIEW.md in this folder is the guide the bot follows.
+# Settings for the PR review bot (tpu-oss-review-bot). REVIEW.md in this
+# folder is the guide the bot follows.
 #
-# Format: one `setting: value` per line. A list goes on one line, separated
-# by commas, in double quotes ("a, b"), not as a YAML list. An empty value
-# is an empty list. `#` starts a comment. Keep the file valid YAML. Edits
-# take effect once they merge into main.
+# This file uses the nested schema to expose options like
+# `max_changed_files: 500` (`limits`, `paths.exclude`, `triggers.automatic`).
 
-# Where nits (optional polish) go: summary, inline or off.
-nits: summary
+triggers:
+  # Review ready PRs automatically when a human reviewer is requested.
+  automatic:
+    enabled: true
+    require_human_reviewer: true
+    skip_if_human_reviewed: false
+    # Additional title keywords that skip automatic reviews.
+    title_keywords_to_skip: []
+  # Review again after each new push (respecting limits.cooldown_minutes).
+  re_review_on_push: true
 
-# Where questions (things the bot could not confirm) go: summary, inline or off.
-questions: summary
+comments:
+  # Where nits (optional polish) and questions (unconfirmed items) go:
+  # summary, inline or off.
+  nits: summary
+  questions: summary
+  # Most inline comments in one review: 0 to 30.
+  max_inline_comments: 15
+  # Problem labels that get inline comments.
+  inline_labels: [blocking, should-fix]
 
-# Most inline comments in one review: 0 to 30.
-max_inline_comments: 15
+paths:
+  # Files the bot does not review: glob patterns.
+  exclude: []
+  # Code rules files; empty skips AGENTS.md.
+  code_review_instructions: []
 
-# Problem labels that get inline comments: "blocking, should-fix" or "blocking".
-inline_labels: "blocking, should-fix"
-
-# Files the bot does not review: glob patterns.
-ignore_paths:
-
-# Shortest time between two reviews of one PR: 15 to 1440 minutes.
-cooldown_minutes: 60
-
-# Review ready PRs automatically when a human reviewer is requested: on or off.
-automatic_reviews: on
-
-# Review again after each new push (respecting cooldown_minutes): on or off.
-re_review_on_push: on
-
-# Additional title keywords that skip automatic reviews.
-title_keywords_to_skip:
-
-# Code rules files (leave empty to skip AGENTS.md).
-code_review_instructions:
+limits:
+  # Shortest time between two reviews of one PR, in minutes.
+  cooldown_minutes: 60
+  max_changed_files: 500
+  max_changed_lines: 100000
+  max_turns: 50
+  per_review_budget_usd: 20.0

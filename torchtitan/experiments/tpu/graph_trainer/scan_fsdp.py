@@ -105,6 +105,11 @@ class ScanFSDPSpec:
 
 
 _orig_all_gather_single = funcol.all_gather_single
+# Per-rank length a 1-D all-gather shard is padded to under
+# `TT_SCAN_PAD_UNALIGNED_AG=1`. On TPU7x at 512 ranks, 1-D shards of 3, 14 and
+# 16 elements compile to a synchronous all-reduce; 128 compiles to an async
+# SparseCore all-gather.
+_ALIGNED_1D_SHARD_LEN = 128
 _orig_reduce_scatter_single = funcol.reduce_scatter_single
 
 
@@ -120,6 +125,29 @@ def _fold_rows(t: torch.Tensor, k: int) -> torch.Tensor:
     return t.clone(memory_format=torch.contiguous_format).view(
         t.shape[0] * k, t.shape[1] // k
     )
+
+
+def _pad_rank_blocks(
+    t: torch.Tensor, *, group_size: int, shard_rows: int
+) -> torch.Tensor:
+    """Pads each rank's ``shard_rows``-row block of 2-D ``t`` to a multiple of 8 rows.
+
+    XLA lowers a reduce-scatter whose per-rank output rows are not a multiple
+    of 8 (and whose columns are too few to fold, see ``_fold_rows``) as an
+    all-reduce of the full tensor plus a slice: one synchronous TensorCore op.
+    DeepSeek-V3's ``wkv_a`` gradient bf16[7168, 576] over 512 ranks has 14 rows
+    per rank and costs 9.9 ms per layer that way on TPU7x; with 16 rows per rank
+    it lowers as an async SparseCore reduce-scatter.
+    The zero rows add nothing to the sum, and the caller slices them off.
+    Copies first for the reason given in ``_fold_rows``.
+    """
+    padded_rows = -(-shard_rows // 8) * 8
+    blocks = t.clone(memory_format=torch.contiguous_format).view(
+        group_size, shard_rows, t.shape[1]
+    )
+    return torch.nn.functional.pad(
+        blocks, (0, 0, 0, padded_rows - shard_rows)
+    ).view(group_size * padded_rows, t.shape[1])
 
 
 def _resolve_tpu_group(group: Any, tag: str = "") -> tuple[int, str] | None:
@@ -166,7 +194,7 @@ def _movedim_all_gather_tensor(
 ) -> torch.Tensor:
     """TPU-friendly drop-in replacement for `funcol.all_gather_single` / `all_gather_tensor`.
 
-    Addresses two TPU performance issues in PyTorch's default all-gather:
+    Addresses three TPU performance issues in PyTorch's default all-gather:
 
     1. Gathering on `gather_dim > 0`:
        - Problem: PyTorch's default `funcol` implementation splits the output
@@ -187,6 +215,14 @@ def _movedim_all_gather_tensor(
        - Solution: Reshape `[rows, cols]` into `[rows * k, cols // k]` before
          the all-gather so the row count is a multiple of 8, then reshape back
          to `[-1, cols]` afterward.
+
+    3. Short 1-D shards (e.g. DeepSeek-V3 norm weights: 14, 3 and 1 elements
+       per rank at 512 ranks):
+       - Problem: XLA lowers the all-gather as a synchronous all-reduce of the
+         whole tensor (0.18 s/step for the attention norms at 256 chips).
+       - Solution: with ``TT_SCAN_PAD_UNALIGNED_AG=1``, pad each shard with
+         zeros to a multiple of `_ALIGNED_1D_SHARD_LEN`, gather, and drop each
+         rank's padding.
     """
     if gather_dim < 0:
         gather_dim += self.ndim
@@ -214,9 +250,20 @@ def _movedim_all_gather_tensor(
         if t.shape[1] % (k * 128) == 0:
             orig_cols = t.shape[1]
             t = _fold_rows(t, k)
+    unpadded_len = None
+    if (
+        t.ndim == 1
+        and t.shape[0] % _ALIGNED_1D_SHARD_LEN != 0
+        and os.environ.get("TT_SCAN_PAD_UNALIGNED_AG", "0") == "1"
+    ):
+        unpadded_len = t.shape[0]
+        padded_len = -(-unpadded_len // _ALIGNED_1D_SHARD_LEN) * _ALIGNED_1D_SHARD_LEN
+        t = torch.nn.functional.pad(t, (0, padded_len - unpadded_len))
     out = _orig_all_gather_single(t, gather_dim=0, group=group, tag=tag)
     if orig_cols is not None:
         out = out.reshape(-1, orig_cols)
+    if unpadded_len is not None:
+        out = out.reshape(-1, t.shape[0])[:, :unpadded_len].reshape(-1)
     return out.movedim(0, gather_dim) if gather_dim != 0 else out
 
 
@@ -229,12 +276,14 @@ def _movedim_reduce_scatter_tensor(
 ) -> torch.Tensor:
     """TPU-friendly drop-in replacement for `funcol.reduce_scatter_single` / `reduce_scatter_tensor`.
 
-    The backward counterpart of `_movedim_all_gather_tensor`, applying the same
+    The backward counterpart of `_movedim_all_gather_tensor`, applying its first
     two fixes:
     1. Transposes `scatter_dim` to dim 0 before reduce-scattering and back after.
     2. If a 2-D tensor's per-rank scattered output would have `shard_rows % 8 != 0`,
        folds `cols` into `rows` by `k = 8 // gcd(shard_rows, 8)` before the
-       reduce-scatter and reshapes back after.
+       reduce-scatter and reshapes back after. When `cols` is too narrow to
+       fold and ``TT_SCAN_PAD_UNALIGNED_RS=1``, pads each rank's block with
+       zero rows instead (see `_pad_rank_blocks`).
     """
     if scatter_dim < 0:
         scatter_dim += self.ndim
@@ -265,6 +314,7 @@ def _movedim_reduce_scatter_tensor(
                     )
     t = self.movedim(scatter_dim, 0).contiguous() if scatter_dim != 0 else self
     orig_cols = None
+    unpadded_rows = None
     if t.ndim == 2:
         try:
             group_size = funcol.c10d._get_group_size_by_name(
@@ -282,11 +332,18 @@ def _movedim_reduce_scatter_tensor(
             if t.shape[1] % (k * 128) == 0:
                 orig_cols = t.shape[1]
                 t = _fold_rows(t, k)
+            elif os.environ.get("TT_SCAN_PAD_UNALIGNED_RS", "0") == "1":
+                unpadded_rows = shard_rows
+                t = _pad_rank_blocks(
+                    t, group_size=group_size, shard_rows=shard_rows
+                )
     out = _orig_reduce_scatter_single(
         t, reduceOp=reduceOp, scatter_dim=0, group=group, tag=tag
     )
     if orig_cols is not None:
         out = out.reshape(-1, orig_cols)
+    if unpadded_rows is not None:
+        out = out[:unpadded_rows]
     return out.movedim(0, scatter_dim) if scatter_dim != 0 else out
 
 

@@ -42,6 +42,7 @@ def use_expert_parallel(
     roe_3d_tokens: bool | None = None,
     roe_reduce_block_size: int | None = None,
     roe_sorted_row_scales: bool | None = None,
+    roe_lane_dense_routing: bool | None = None,
 ) -> None:
   """Configures a MoE model config for expert parallelism on TPU.
 
@@ -105,6 +106,10 @@ def use_expert_parallel(
     roe_sorted_row_scales: Optional override for carrying the routes' scores
       through the Ring-of-Experts routing sort
       (``TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales``); ``None``
+      preserves the dispatcher's setting.
+    roe_lane_dense_routing: Optional override for all-gathering the routing
+      ids and scores as lane-dense views
+      (``TpuAllToAllTokenDispatcher.Config.roe_lane_dense_routing``); ``None``
       preserves the dispatcher's setting.
   """
   if ep_degree > 1:
@@ -186,6 +191,8 @@ def use_expert_parallel(
           derive_kwargs["roe_reduce_block_size"] = roe_reduce_block_size
         if roe_sorted_row_scales is not None:
           derive_kwargs["roe_sorted_row_scales"] = roe_sorted_row_scales
+        if roe_lane_dense_routing is not None:
+          derive_kwargs["roe_lane_dense_routing"] = roe_lane_dense_routing
         ep_dispatcher = torchtitan.config.derive(
             dispatcher,
             TpuAllToAllTokenDispatcher.Config,
@@ -232,6 +239,9 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       roe_reduce_block_size=getattr(tpu_cfg, "ep_roe_reduce_block_size", None),
       roe_sorted_row_scales=getattr(
           tpu_cfg, "ep_roe_sorted_row_scales", None
+      ),
+      roe_lane_dense_routing=getattr(
+          tpu_cfg, "ep_roe_lane_dense_routing", None
       ),
   )
 

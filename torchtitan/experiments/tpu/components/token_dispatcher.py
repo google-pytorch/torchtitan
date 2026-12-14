@@ -216,6 +216,33 @@ class _EpReduceScatter(torch.autograd.Function):
     return grad_in, None, None
 
 
+def _lane_dense_ep_all_gather(
+    x_TK: torch.Tensor, ep_mesh, pg, *, differentiable: bool
+) -> torch.Tensor:
+  """EP ``all_gather(dim=0)`` of a narrow ``[T, K]`` routing array, lane-dense.
+
+  ``[T, K]`` with small ``K`` (e.g. top-10 ids or scores) pads every row to 128
+  lanes on TPU, so its collective moves ~``128 / K`` times the bytes. Gathering
+  the ``[T * K / 128, 128]`` view instead moves the same values densely: rank
+  ``r``'s rows are its ``T * K`` contiguous elements, so the gathered
+  ``[G * T * K / 128, 128]`` reshapes back to ``[G * T, K]`` in rank order.
+  With ``differentiable``, the backward is the matching lane-dense
+  reduce-scatter. Falls back to the plain gather when ``T * K`` is not a
+  multiple of 128.
+  """
+  num_tokens, k = x_TK.shape
+  if (num_tokens * k) % 128:
+    if differentiable:
+      return _EpAllGather.apply(x_TK, ep_mesh, pg)
+    return _ep_all_gather_impl(x_TK, ep_mesh, pg)
+  x_R = x_TK.contiguous().reshape(num_tokens * k // 128, 128)
+  if differentiable:
+    y_R = _EpAllGather.apply(x_R, ep_mesh, pg)
+  else:
+    y_R = _ep_all_gather_impl(x_R, ep_mesh, pg)
+  return y_R.reshape(-1, k)
+
+
 def _receive_buffer(
     src: torch.Tensor, output_rows: int, uninitialized: bool
 ) -> torch.Tensor:
@@ -956,6 +983,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # Same values and gradients. `ep_overflow_mode="chunked"` keeps the
     # gather.
     roe_sorted_row_scales: bool = False
+    # All-gather the narrow [T, top_k] routing ids and scores as lane-dense
+    # [T * top_k / 128, 128] views (``_lane_dense_ep_all_gather``): a [T, 10]
+    # array pads to 128 lanes, so its gather (and the scores' reduce-scatter in
+    # backward) moves ~12.8x the bytes. Same values.
+    roe_lane_dense_routing: bool = False
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
     # values up to FP32 summation order: combine's argsort orders each token's
@@ -1038,6 +1070,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_zero_pad_tail = config.roe_zero_pad_tail
     self.roe_3d_tokens = config.roe_3d_tokens
     self.roe_sorted_row_scales = config.roe_sorted_row_scales
+    self.roe_lane_dense_routing = config.roe_lane_dense_routing
     self.reuse_inverse_perm = config.reuse_inverse_perm
     self.bf16_combine = config.bf16_combine
     self.ragged_uninitialized_buffers = config.ragged_uninitialized_buffers
@@ -1491,14 +1524,24 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         if pre_gathered_scores_GK is not None:
           scores_all_GK = pre_gathered_scores_GK
         else:
-          scores_all_GK = _EpAllGather.apply(topk_scores_TK, self.ep_mesh, pg)
+          if self.roe_lane_dense_routing:
+            scores_all_GK = _lane_dense_ep_all_gather(
+                topk_scores_TK, self.ep_mesh, pg, differentiable=True
+            )
+          else:
+            scores_all_GK = _EpAllGather.apply(topk_scores_TK, self.ep_mesh, pg)
       if pre_gathered_ids_GK is not None:
         ids_all_GK = pre_gathered_ids_GK
       else:
         with torch.no_grad():
           ids_i32_TK = topk_expert_ids_TK.to(torch.int32).contiguous()
           with annotate_region(MOE_ROUTING):
-            ids_all_GK = _ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
+            if self.roe_lane_dense_routing:
+              ids_all_GK = _lane_dense_ep_all_gather(
+                  ids_i32_TK, self.ep_mesh, pg, differentiable=False
+              )
+            else:
+              ids_all_GK = _ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
     return x_all_GD, scores_all_GK, ids_all_GK
 
   def dispatch_roe_gather(
@@ -2782,15 +2825,21 @@ class TpuRoutedExperts(RoutedExperts):
     ):
       with maybe_set_sparse_mesh():
         pg = ep_mesh.get_group()
+        lane_dense = getattr(self.token_dispatcher, "roe_lane_dense_routing", False)
         with torch.no_grad(), annotate_region(MOE_ROUTING):
-          ids_all_full = _ep_all_gather_impl(
-              topk_expert_ids_TK.to(torch.int32).contiguous(),
-              ep_mesh,
-              pg,
+          ids_i32 = topk_expert_ids_TK.to(torch.int32).contiguous()
+          ids_all_full = (
+              _lane_dense_ep_all_gather(ids_i32, ep_mesh, pg, differentiable=False)
+              if lane_dense
+              else _ep_all_gather_impl(ids_i32, ep_mesh, pg)
           ).reshape(ep_size, num_chunks, t_chunk, -1)
         with annotate_region(MOE_EP_DISPATCH):
-          scores_all_full = _EpAllGather.apply(
-              topk_scores_TK, ep_mesh, pg
+          scores_all_full = (
+              _lane_dense_ep_all_gather(
+                  topk_scores_TK, ep_mesh, pg, differentiable=True
+              )
+              if lane_dense
+              else _EpAllGather.apply(topk_scores_TK, ep_mesh, pg)
           ).reshape(ep_size, num_chunks, t_chunk, -1)
 
     out_chunks: list[torch.Tensor] = []

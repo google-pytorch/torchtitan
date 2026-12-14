@@ -469,8 +469,7 @@ class TestMoE(unittest.TestCase):
 
     def test_set_moe_sharding_config_ep_off_replicated_inner_experts(self):
         moe_config = make_moe_config(
-            dim=16,
-            hidden_dim=8,
+            num_experts=4,
             router=make_router_config(
                 dim=16,
                 num_experts=4,
@@ -530,7 +529,7 @@ class TestMoE(unittest.TestCase):
                 dump_folder="",
             )
             self.assertIsInstance(
-                model.layers[0].moe.routed_experts.inner_experts.mlp1_weight_EGD,
+                model.layers["0"].moe.routed_experts.inner_experts.mlp1_weight_EGD,
                 DTensor,
             )
         finally:

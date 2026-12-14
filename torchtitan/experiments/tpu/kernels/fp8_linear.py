@@ -35,6 +35,7 @@ from torch.distributed.tensor import DTensor
 from torch_tpu._internal import pallas
 from torchtitan.distributed.spmd_types import _per_axis_types
 from torchtitan.experiments.tpu.kernels import fp8_scale
+from torchtitan.experiments.tpu.kernels import pallas_vmem
 from torchtitan.models.common.linear import Linear
 from torchtitan.protocols.sharding import ShardingConfig
 
@@ -45,6 +46,10 @@ _ROW_TILE = 256
 # stays ~20 MiB in scoped VMEM (e.g. cols=8192 -> tile_m=256, cols=32768 ->
 # tile_m=64 instead of 80 MiB VMEM OOM on Qwen3.8 attention.wq backward).
 _MAX_TILE_ELEMS = 256 * 8192
+
+
+def _quant_vmem_limit_bytes() -> int:
+    return int(0.75 * pallas_vmem.vmem_limit_bytes())
 
 
 def _row_tile_m(rows: int, cols: int) -> int:
@@ -97,37 +102,59 @@ def row_quantize(
             jax.ShapeDtypeStruct((rows, cols), qdtype),
             jax.ShapeDtypeStruct((rows, 1), jnp.float32),
         ],
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=_quant_vmem_limit_bytes(),
+        ),
         interpret=interpret,
         name="fp8_row_quantize",
     )(x, col_mult.astype(jnp.float32).reshape(1, cols))
 
 
 def _bwd_dy_pass1_kernel(
-    dy_ref, x_scale_ref, w_scale_ref, dx_q_ref, dx_scale_ref, col_amax_ref
+    dy_ref,
+    x_scale_ref,
+    w_scale_ref,
+    dx_q_ref,
+    dx_scale_ref,
+    col_amax_ref,
+    amax_scratch_ref,
+    *,
+    num_tiles: int,
 ):
     """One-pass VMEM read of ``dy`` -> row-quant ``dy * w_scale`` + VMEM col_amax of ``dy * x_scale``."""
+    tile_m = dy_ref.shape[0]
+    pid = pl.program_id(0)
     dy_f32 = dy_ref[...].astype(jnp.float32)
     # 1. Row-wise e5m2 quantization of dy * w_scale for dx = dy @ w.
-    v_dx = dy_f32 * w_scale_ref[...]
+    v_dx = dy_f32 * w_scale_ref[0:1, :]
     row_amax = jnp.max(jnp.abs(v_dx), axis=1, keepdims=True)
     row_scale = fp8_scale.scale_from_amax(row_amax, dx_q_ref.dtype)
     dx_q_ref[...] = (v_dx * (1.0 / row_scale)).astype(dx_q_ref.dtype)
     dx_scale_ref[...] = row_scale
-    # 2. Accumulate column absmax of dy * x_scale across tiles in pinned VMEM.
-    v_dw = dy_f32 * x_scale_ref[...]
-    tile_amax = jnp.max(jnp.abs(v_dw), axis=0, keepdims=True)
-    col_amax_ref[...] = jnp.where(
-        pl.program_id(0) == 0,
-        tile_amax,
-        jnp.maximum(col_amax_ref[...], tile_amax),
-    )
+    # 2. Accumulate sublane-aligned (8, cols) absmax of dy * x_scale in VMEM scratch.
+    v_dw_abs = jnp.abs(dy_f32 * x_scale_ref[...])
+    acc = v_dw_abs[0:8, :]
+    for k in range(1, tile_m // 8):
+        acc = jnp.maximum(acc, v_dw_abs[k * 8 : (k + 1) * 8, :])
+
+    @pl.when(pid == 0)
+    def _init():
+        amax_scratch_ref[...] = acc
+
+    @pl.when(pid > 0)
+    def _upd():
+        amax_scratch_ref[...] = jnp.maximum(amax_scratch_ref[...], acc)
+
+    @pl.when(pid == num_tiles - 1)
+    def _store():
+        col_amax_ref[...] = amax_scratch_ref[...]
 
 
 def _bwd_dy_col_quant_kernel(dy_ref, x_scale_ref, inv_col_scale_ref, dw_q_ref):
     """Streaming VMEM col-quant of ``dy * x_scale`` using precomputed ``1 / col_scale``."""
     v_dw = dy_ref[...].astype(jnp.float32) * x_scale_ref[...]
-    dw_q_ref[...] = (v_dw * inv_col_scale_ref[...]).astype(dw_q_ref.dtype)
+    dw_q_ref[...] = (v_dw * inv_col_scale_ref[0:1, :]).astype(dw_q_ref.dtype)
 
 
 def bwd_dy_quantize(
@@ -141,7 +168,7 @@ def bwd_dy_quantize(
     Reads ``dy [M, N]`` twice instead of three times and keeps all scale math
     in VMEM (reciprocal multiply instead of XLA elementwise division):
       - Pass 1: row-quantizes ``dy * w_scale`` to ``(dx_dy_q, dx_dy_scale)``
-        and accumulates ``col_amax [1, N]`` of ``dy * x_scale`` in pinned VMEM.
+        and accumulates ``col_amax [8, N]`` of ``dy * x_scale`` in pinned VMEM.
       - Pass 2: col-quantizes ``dy * x_scale`` to ``dw_dy_q`` using ``1 / col_scale``.
     """
     dy_2d = _flat(dy)
@@ -151,7 +178,7 @@ def bwd_dy_quantize(
     # Fall back to exact row_quantize + XLA col_quant when rows isn't a multiple
     # of tile_m (so partial boundary tiles never pollute col_amax).
     tile_m = _row_tile_m(rows, cols)
-    if rows % tile_m != 0:
+    if rows % tile_m != 0 or tile_m < 8 or tile_m % 8 != 0:
         dx_dy_q, dx_dy_scale = row_quantize(
             dy_2d, BWD_DTYPE, col_mult=w_s_2d, interpret=interpret
         )
@@ -161,31 +188,42 @@ def bwd_dy_quantize(
         return dx_dy_q, dx_dy_scale, dw_dy_q, dw_dy_scale
 
     num_tiles = rows // tile_m
-    dx_dy_q, dx_dy_scale, col_amax = pl.pallas_call(
-        _bwd_dy_pass1_kernel,
-        grid=(num_tiles,),
-        in_specs=[
-            pl.BlockSpec((tile_m, cols), lambda i: (i, 0)),
-            pl.BlockSpec((tile_m, 1), lambda i: (i, 0)),
-            pl.BlockSpec((1, cols), lambda i: (0, 0)),
-        ],
-        out_specs=[
-            pl.BlockSpec((tile_m, cols), lambda i: (i, 0)),
-            pl.BlockSpec((tile_m, 1), lambda i: (i, 0)),
-            pl.BlockSpec((1, cols), lambda i: (0, 0)),
-        ],
+    w_s_8 = jnp.repeat(w_s_2d, 8, axis=0)
+    dx_dy_q, dx_dy_scale, col_amax_8 = pl.pallas_call(
+        lambda *refs: _bwd_dy_pass1_kernel(*refs, num_tiles=num_tiles),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(num_tiles,),
+            in_specs=[
+                pl.BlockSpec((tile_m, cols), lambda i: (i, 0)),
+                pl.BlockSpec((tile_m, 1), lambda i: (i, 0)),
+                pl.BlockSpec((8, cols), lambda i: (0, 0)),
+            ],
+            out_specs=[
+                pl.BlockSpec((tile_m, cols), lambda i: (i, 0)),
+                pl.BlockSpec((tile_m, 1), lambda i: (i, 0)),
+                pl.BlockSpec((8, cols), lambda i: (0, 0)),
+            ],
+            scratch_shapes=[pltpu.VMEM((8, cols), jnp.float32)],
+        ),
         out_shape=[
             jax.ShapeDtypeStruct((rows, cols), BWD_DTYPE),
             jax.ShapeDtypeStruct((rows, 1), jnp.float32),
-            jax.ShapeDtypeStruct((1, cols), jnp.float32),
+            jax.ShapeDtypeStruct((8, cols), jnp.float32),
         ],
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=_quant_vmem_limit_bytes(),
+        ),
         interpret=interpret,
         name="fp8_bwd_dy_row_quant_col_amax",
-    )(dy_2d, x_s_2d, w_s_2d)
+    )(dy_2d, x_s_2d, w_s_8)
 
+    col_amax = jnp.max(col_amax_8, axis=0, keepdims=True)
     dw_dy_scale = fp8_scale.scale_from_amax(col_amax, BWD_DTYPE)
-    inv_col_scale = (1.0 / dw_dy_scale).astype(jnp.float32)
+    inv_col_scale_8 = jnp.repeat(
+        (1.0 / dw_dy_scale).astype(jnp.float32), 8, axis=0
+    )
 
     dw_dy_q = pl.pallas_call(
         _bwd_dy_col_quant_kernel,
@@ -193,14 +231,17 @@ def bwd_dy_quantize(
         in_specs=[
             pl.BlockSpec((tile_m, cols), lambda i: (i, 0)),
             pl.BlockSpec((tile_m, 1), lambda i: (i, 0)),
-            pl.BlockSpec((1, cols), lambda i: (0, 0)),
+            pl.BlockSpec((8, cols), lambda i: (0, 0)),
         ],
         out_specs=pl.BlockSpec((tile_m, cols), lambda i: (i, 0)),
         out_shape=jax.ShapeDtypeStruct((rows, cols), BWD_DTYPE),
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=_quant_vmem_limit_bytes(),
+        ),
         interpret=interpret,
         name="fp8_bwd_dy_col_quant",
-    )(dy_2d, x_s_2d, inv_col_scale)
+    )(dy_2d, x_s_2d, inv_col_scale_8)
     return dx_dy_q, dx_dy_scale, dw_dy_q, dw_dy_scale
 
 

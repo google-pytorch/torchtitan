@@ -38,6 +38,7 @@ from tokamax._src.ops.ragged_dot import pallas_mosaic_tpu_kernel as tokamax_gmm
 import torch
 from torch_tpu._internal import pallas
 from torchtitan.experiments.tpu.kernels import fp8_scale
+from torchtitan.experiments.tpu.kernels import pallas_vmem
 from torchtitan.experiments.tpu.kernels.pallas_naming import call_named
 
 try:
@@ -55,6 +56,10 @@ BWD_DTYPE = jnp.float8_e5m2
 _PRECISION = (jax.lax.Precision.DEFAULT, jax.lax.Precision.DEFAULT)
 
 Tiling = tuple[int, int, int]
+
+
+def _quant_vmem_limit_bytes() -> int:
+    return int(0.75 * pallas_vmem.vmem_limit_bytes())
 
 
 def _quantize(
@@ -265,7 +270,10 @@ def _quantize_rows_pallas(
             jax.ShapeDtypeStruct((rows, k_dim), FWD_DTYPE),
             jax.ShapeDtypeStruct((rows, 1), jnp.float32),
         ],
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=_quant_vmem_limit_bytes(),
+        ),
         name="fp8_row_quantize",
     )(valid_1, x)
 
@@ -457,7 +465,8 @@ def _quantize_bwd_operands_pallas(
             jax.ShapeDtypeStruct((8, n_dim), jnp.float32),
         ],
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary",)
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=_quant_vmem_limit_bytes(),
         ),
         name="fp8_bwd_dlhs_quant_and_amax",
     )(meta_2, dout, lhs_scale_2d, rhs_scale_8)
@@ -481,7 +490,10 @@ def _quantize_bwd_operands_pallas(
             out_specs=pl.BlockSpec((tile_m, n_dim), lambda i, _: (i, 0)),
         ),
         out_shape=jax.ShapeDtypeStruct((rows, n_dim), BWD_DTYPE),
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=_quant_vmem_limit_bytes(),
+        ),
         name="fp8_bwd_drhs_quant",
     )(meta_2, dout, lhs_scale_2d, inv_drhs_scale_8)
     return dlhs_dout, dlhs_dout_scale, drhs_dout, drhs_dout_scale
@@ -1303,7 +1315,8 @@ def swiglu_grad_scaled_and_quant(
             jax.ShapeDtypeStruct((rows, two_f), gate_up.dtype),
         ],
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary",)
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=_quant_vmem_limit_bytes(),
         ),
         name="fp8_swiglu_grad_scaled_quant",
     )(meta_2, gate_up, d_hidden, row_scale_2d, w13_scale_8, x_scale_2d)
@@ -1331,7 +1344,10 @@ def swiglu_grad_scaled_and_quant(
             out_specs=pl.BlockSpec((tile_m, two_f), lambda i, _: (i, 0)),
         ),
         out_shape=jax.ShapeDtypeStruct((rows, two_f), BWD_DTYPE),
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=_quant_vmem_limit_bytes(),
+        ),
         name="fp8_swiglu_drhs_quant",
     )(meta_2, d_gu_scaled, inv_drhs_scale_8)
     return d_row_scale, dlhs_q, dlhs_scale, drhs_q, drhs_scale
@@ -1840,7 +1856,8 @@ def swiglu_rs_quantize(
             ),
             out_shape=out_shape,
             compiler_params=pltpu.CompilerParams(
-                dimension_semantics=("parallel",)
+                dimension_semantics=("parallel",),
+                vmem_limit_bytes=_quant_vmem_limit_bytes(),
             ),
             name="fp8_swiglu_rs_quantize",
         )(gate_up, s)

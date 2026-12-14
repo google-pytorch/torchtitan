@@ -24,6 +24,7 @@ from torchtitan.experiments.tpu.examples.gemma4.model import GeGLU, Gemma4FeedFo
 from torchtitan.experiments.tpu.graph_trainer.config import (
     apply_tpu_graph_trainer_model_transforms,
 )
+from torchtitan.experiments.tpu.kernels.fp8_linear import TpuFp8Linear
 from torchtitan.experiments.tpu.qwen3.config_registry import (
     graph_trainer_qwen3_debugmodel,
 )
@@ -132,6 +133,22 @@ def test_converter_validates_and_filters_configs():
       gate=Linear.Config(in_features=DIM, out_features=1),
   )
   assert converter.convert(sigmoid_cfg) is sigmoid_cfg
+
+  # TpuFp8Linear w13 (DeepSeek-V3's FP8 recipes) is converted to the single
+  # projection, which calls it, and stays FP8. The two-projection variant runs
+  # F.linear on the weight, so it leaves the config alone.
+  fp8_cfg = replace(
+      config,
+      w13=TpuFp8Linear.Config(in_features=DIM, out_features=2 * HIDDEN_DIM),
+  )
+  assert converter.convert(fp8_cfg) is fp8_cfg
+  single_converter = TpuPackedFeedForwardConverter.Config(
+      single_projection=True
+  ).build()
+  fp8_converted = single_converter.convert(copy.deepcopy(fp8_cfg))
+  assert isinstance(fp8_converted, TpuSingleProjPackedFeedForward.Config)
+  assert type(fp8_converted.w13) is TpuFp8Linear.Config
+  assert isinstance(fp8_converted.build().w13_packed, TpuFp8Linear)
 
   # Non-Linear w13 (e.g., dist_gemm or Float8Linear) is left alone.
   async_cfg = replace(

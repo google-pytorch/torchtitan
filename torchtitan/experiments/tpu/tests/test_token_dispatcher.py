@@ -1110,19 +1110,19 @@ def _fp8_chunked_overflow_routed_experts():
 def test_fp8_experts_refuse_chunked_overflow_under_ep_at_parallelize():
   routed = _fp8_chunked_overflow_routed_experts()
   with mock.patch(
-      "torchtitan.models.common.moe.RoutedExperts.parallelize"
+      "torchtitan.models.common.moe.RoutedExperts._parallelize"
   ) as parent_parallelize:
     with pytest.raises(NotImplementedError, match="ep_overflow_mode='chunked'"):
-      routed.parallelize(_parallel_dims_with_ep(has_ep=True))
+      routed._parallelize(_parallel_dims_with_ep(has_ep=True))
   parent_parallelize.assert_not_called()
 
 
 def test_fp8_experts_allow_chunked_overflow_without_ep_at_parallelize():
   routed = _fp8_chunked_overflow_routed_experts()
   with mock.patch(
-      "torchtitan.models.common.moe.RoutedExperts.parallelize"
+      "torchtitan.models.common.moe.RoutedExperts._parallelize"
   ) as parent_parallelize:
-    routed.parallelize(_parallel_dims_with_ep(has_ep=False))
+    routed._parallelize(_parallel_dims_with_ep(has_ep=False))
   parent_parallelize.assert_called_once()
 
 

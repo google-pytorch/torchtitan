@@ -698,6 +698,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         """Override applying the TPU pipeline graph passes."""
         from torchtitan.experiments.graph_trainer.common_utils import (
             accumulate_param_grads_,
+            maybe_register_blockmask_pytree_node,
         )
         from torchtitan.experiments.graph_trainer.make_fx_tracer import (
             run_traced,

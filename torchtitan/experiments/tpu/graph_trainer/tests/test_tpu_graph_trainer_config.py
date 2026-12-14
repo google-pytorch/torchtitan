@@ -3060,13 +3060,12 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     params = tuple(p for p in model.parameters() if p.requires_grad)
 
     def build_stub(max_traced_shapes: int, pass_pipeline: str = "none"):
-      trainer = object.__new__(TpuGraphTrainer)
+      trainer = object.__new__(tpu_graph_trainer_module.TpuGraphTrainingEngine)
       trainer._traced_step = None
       trainer._graph_runner = None
       trainer._trace_cache = {}
       trainer._collect_moe_routing_metrics = False
       trainer._ep_drop_stats_enabled = False
-      trainer.train_context = contextlib.nullcontext
       trainer.parallel_dims = None
       trainer.loss_fn = (
           lambda pred, labels, *, global_valid_tokens: pred.sum()
@@ -3081,7 +3080,8 @@ class ForeachGradAccumulationTest(absltest.TestCase):
               enable_passes=False,
               pass_pipeline=pass_pipeline,
               max_traced_shapes=max_traced_shapes,
-          )
+          ),
+          debug=SimpleNamespace(spmd_typechecking=False),
       )
       return trainer
 
@@ -3089,17 +3089,19 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     x4 = torch.randn(4, 4)
     y4 = torch.zeros(4, 3)
     vt = torch.tensor(4.0)
-    loss4 = t1._make_fx_forward_backward_step(model, x4, y4, vt, params, {})
+    loss4 = t1._make_fx_forward_backward_microbatch(model, x4, y4, vt, params, {})
     self.assertEqual(loss4.ndim, 0)
     self.assertLen(t1._trace_cache, 1)
     # Different token value with the same shape hits the single cached trace.
-    t1._make_fx_forward_backward_step(model, x4, y4, torch.tensor(8.0), params, {})
+    t1._make_fx_forward_backward_microbatch(
+        model, x4, y4, torch.tensor(8.0), params, {}
+    )
     self.assertLen(t1._trace_cache, 1)
     # A second shape fails when max_traced_shapes=1.
     x6 = torch.randn(6, 4)
     y6 = torch.zeros(6, 3)
     with self.assertRaisesRegex(RuntimeError, "max_traced_shapes=1"):
-      t1._make_fx_forward_backward_step(model, x6, y6, vt, params, {})
+      t1._make_fx_forward_backward_microbatch(model, x6, y6, vt, params, {})
 
     # With max_traced_shapes=2, both shapes trace once and reuse on alternating calls.
     t2 = build_stub(max_traced_shapes=2)
@@ -3107,15 +3109,19 @@ class ForeachGradAccumulationTest(absltest.TestCase):
         "torchtitan.experiments.graph_trainer.make_fx_tracer.minimal_fx_tracer",
         wraps=make_fx_tracer.minimal_fx_tracer,
     ) as trace_spy:
-      t2._make_fx_forward_backward_step(model, x4, y4, vt, params, {})
-      t2._make_fx_forward_backward_step(model, x6, y6, vt, params, {})
-      t2._make_fx_forward_backward_step(model, x4, y4, torch.tensor(2.0), params, {})
-      t2._make_fx_forward_backward_step(model, x6, y6, torch.tensor(3.0), params, {})
+      t2._make_fx_forward_backward_microbatch(model, x4, y4, vt, params, {})
+      t2._make_fx_forward_backward_microbatch(model, x6, y6, vt, params, {})
+      t2._make_fx_forward_backward_microbatch(
+          model, x4, y4, torch.tensor(2.0), params, {}
+      )
+      t2._make_fx_forward_backward_microbatch(
+          model, x6, y6, torch.tensor(3.0), params, {}
+      )
     self.assertEqual(trace_spy.call_count, 2)
     self.assertLen(t2._trace_cache, 2)
 
     # close() drops every cached graph and the active one.
-    with mock.patch.object(tpu_graph_trainer_module.GraphTrainer, "close"):
+    with mock.patch.object(tpu_graph_trainer_module.GraphTrainingEngine, "close"):
       t2.close()
     self.assertEmpty(t2._trace_cache)
     self.assertIsNone(t2._traced_step)
@@ -3144,13 +3150,12 @@ class ForeachGradAccumulationTest(absltest.TestCase):
 
     model = MaskedLinear()
     params = tuple(p for p in model.parameters() if p.requires_grad)
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(tpu_graph_trainer_module.TpuGraphTrainingEngine)
     trainer._traced_step = None
     trainer._graph_runner = None
     trainer._trace_cache = {}
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
-    trainer.train_context = contextlib.nullcontext
     trainer.parallel_dims = None
     trainer.loss_fn = (
         lambda pred, labels, *, global_valid_tokens: pred.sum()
@@ -3165,7 +3170,8 @@ class ForeachGradAccumulationTest(absltest.TestCase):
             enable_passes=False,
             pass_pipeline="none",
             max_traced_shapes=1,
-        )
+        ),
+        debug=SimpleNamespace(spmd_typechecking=False),
     )
 
     # Start as a fresh process would: BlockMask not yet a pytree node.
@@ -3179,7 +3185,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     ) as trace_spy:
       for step in range(3):
         doc_ids = torch.arange(256) // (64 + 32 * step)  # new data, same shape
-        trainer._make_fx_forward_backward_step(
+        trainer._make_fx_forward_backward_microbatch(
             model, x, y, vt, params, {"attention_masks": fresh_block_mask(doc_ids)}
         )
     self.assertIn(BlockMask, pytree.SUPPORTED_NODES)
@@ -3196,7 +3202,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     class Mode(enum.Enum):
       TRAIN = 1
 
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(tpu_graph_trainer_module.TpuGraphTrainingEngine)
     trainer._traced_step = None
     trainer._graph_runner = None
     trainer._trace_cache = {}
@@ -3228,7 +3234,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
 
   def test_trace_cache_miss_error_names_only_changed_leaves(self) -> None:
     """The cap error lists the changed leaves by path, not the whole cache key."""
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(tpu_graph_trainer_module.TpuGraphTrainingEngine)
     trainer._traced_step = None
     trainer._graph_runner = None
     trainer._trace_cache = {}
@@ -3266,7 +3272,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
       def __eq__(self, other):
         return isinstance(other, StepOptions)
 
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(tpu_graph_trainer_module.TpuGraphTrainingEngine)
     x = torch.zeros(4, 4)
     with self.assertRaisesRegex(
         TypeError, r"input leaf extra_kwargs\['opts'\] of type .*StepOptions cannot be part"
@@ -3275,7 +3281,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
 
   def test_trace_cache_key_includes_stride_requires_grad_and_placements(self) -> None:
     """Inputs with the same shape and dtype but a different layout get their own graph."""
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(tpu_graph_trainer_module.TpuGraphTrainingEngine)
     trainer._traced_step = None
     trainer._graph_runner = None
     trainer._trace_cache = {}
@@ -3340,26 +3346,30 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     class Loaded(Exception):
       pass
 
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(tpu_graph_trainer_module.TpuGraphTrainingEngine)
     trainer._traced_step = None
     trainer._graph_runner = None
     trainer._trace_cache = {}
+    trainer.parallel_dims = None
     trainer.config = SimpleNamespace(
         compile=TpuGraphTrainerCompileConfig(
             enable=False,
             enable_passes=False,
             pass_pipeline="none",
             precompile_artifact_dir="/tmp/precompiled",
-        )
+        ),
+        debug=SimpleNamespace(spmd_typechecking=False),
     )
     model = nn.Linear(4, 3, bias=False)
     x, y, vt = torch.randn(4, 4), torch.zeros(4, 3), torch.tensor(4.0)
     extra_kwargs = {"positions": torch.arange(4)}
     with mock.patch.object(
-        TpuGraphTrainer, "_load_precompiled_fx_trace", side_effect=Loaded
+        tpu_graph_trainer_module.TpuGraphTrainingEngine,
+        "_load_precompiled_fx_trace",
+        side_effect=Loaded,
     ) as load:
       with self.assertRaises(Loaded):
-        trainer._make_fx_forward_backward_step(
+        trainer._make_fx_forward_backward_microbatch(
             model, x, y, vt, list(model.parameters()), extra_kwargs
         )
     load.assert_called_once()

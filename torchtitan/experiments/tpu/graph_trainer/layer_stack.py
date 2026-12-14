@@ -1488,11 +1488,28 @@ class LayerStack:
         homogeneous layers.
         """
         templates = list(self.layers.values())[: self.period]
-        layer_shapes = {
-            key: self.holder_of(name).layer_shapes[key]
-            for _, name, key in self.entries
-            if key in self.holder_of(name).layer_shapes
-        }
+        layer_shapes: dict[str, torch.Size] = {}
+        for _, name, key in self.entries:
+            holder = self.holder_of(name)
+            if key not in holder.layer_shapes:
+                continue
+            shape = holder.layer_shapes[key]
+            param = holder._parameters.get(key)
+            if (
+                use_scan
+                and isinstance(param, DTensor)
+                and param.device_mesh.mesh_dim_names is not None
+            ):
+                for dim_i, dim_name in enumerate(
+                    param.device_mesh.mesh_dim_names
+                ):
+                    if dim_name == "ep" and isinstance(
+                        param.placements[dim_i], Shard
+                    ):
+                        ep_size = param.device_mesh.size(dim_i)
+                        shape = torch.Size((shape[0] // ep_size, *shape[1:]))
+                        break
+            layer_shapes[key] = shape
         unmatched = {
             n for holder in self.holders() for n in holder.layer_shapes
         } - set(layer_shapes)

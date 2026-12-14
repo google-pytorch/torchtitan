@@ -1,16 +1,19 @@
-"""Absorbed MQA-mode SparseMLA forward & backward Pallas TPU kernels & Torch ops.
+"""Absorbed MQA-mode SparseMLA + Single-Pass Fused KL Pallas TPU kernels & Torch ops.
 
 Wraps the vendored Apache-2.0 Tokamax TPU7x training SparseMLA stack:
   - Bitonic / radix union-metadata construction with optional SparseCore
     metadata compaction (``sc_compact``).
-  - SparseCore multi-stream indirect gather into ``[c_kv | k_rope]`` packed
-    rows.
-  - TensorCore streaming online-softmax forward (``fwd_staged``) and streaming
-    backward (``bwd_staged``) with deterministic fenced SparseCore scatter-add
-    (``sc_scatter_add_det_inplace``) and PyTorch autograd registration.
+  - SparseCore multi-stream indirect gather into ``[c_kv | k_rope]`` (or
+    piggybacked ``[c_kv | k_rope | k_idx]``) packed rows.
+  - TensorCore streaming online-softmax forward (``fwd_staged``), backward
+    (``bwd_staged``), and single-pass fused SparseMLA + Indexer KL backward
+    (``bwd_staged_joint_kl``) with zero teacher HBM materialization and
+    deterministic fenced SparseCore scatter-add.
 """
 
 from __future__ import annotations
+
+from typing import Any
 
 import jax
 from jax import lax
@@ -77,10 +80,11 @@ def _resolve_num_chunks(
     d_rope: int,
     *,
     for_bwd: bool = True,
+    d_idx: int = 0,
     max_unique_keys: int | None = None,
 ) -> int:
   nb = t_len // qb
-  _, w_pad = fwd_k.packed_row_width(d_nope, d_rope)
+  _, w_pad = fwd_k.packed_row_width(d_nope, d_rope + d_idx)
   if for_bwd:
     dlw = vjp_k.dl_row_width(d_nope, d_rope)
     row_bytes = max(dlw * 4, w_pad * 4)
@@ -407,6 +411,576 @@ def sparse_mla_absorbed_bwd_jax(
   return dqn, dqr, dckv, dkr
 
 
+_DK_IDX_SCATTER_BATCH = 2
+
+
+def _indexer_kl_bwd_metas_xla(
+    qn_blk: jax.Array,       # [NB, QB * H, D_nope]
+    qr_blk: jax.Array,       # [NB, QB * H, D_rope]
+    ckv_i: jax.Array,        # [S, D_nope]
+    kr_i: jax.Array,         # [S, D_rope]
+    lse_blk: jax.Array,      # [NB, QB * H, 1]
+    qi_i: jax.Array,         # [T, H_idx, D_idx]
+    ki_i: jax.Array,         # [S, D_idx]
+    wi_i: jax.Array,         # [T, H_idx]
+    lseq_i: jax.Array,       # [T]
+    metas: tuple[Any, ...],
+    *,
+    scale: float,
+    kl_scale: float,
+    qb: int,
+    h: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Pure-JAX Indexer KL backward over UnionMeta for tiny unaligned shapes."""
+  t, h_idx, d_idx = qi_i.shape
+  s = ckv_i.shape[0]
+  nb = t // qb
+  nb_c = nb // len(metas)
+  d_nope = ckv_i.shape[1]
+  d_rope = kr_i.shape[1]
+  qn_4d = qn_blk.reshape(nb, qb, h, d_nope).astype(jnp.float32)
+  qr_4d = qr_blk.reshape(nb, qb, h, d_rope).astype(jnp.float32)
+  lse_3d = vjp_k.safe_lse(lse_blk).reshape(nb, qb, h).astype(jnp.float32)
+  qi_4d = qi_i.reshape(nb, qb, h_idx, d_idx).astype(jnp.float32)
+  wi_3d = wi_i.reshape(nb, qb, h_idx).astype(jnp.float32)
+  lseq_2d = jnp.where(jnp.isfinite(lseq_i), lseq_i, jnp.float32(0.0)).reshape(
+      nb, qb
+  )
+  ckv_f = ckv_i.astype(jnp.float32)
+  kr_f = kr_i.astype(jnp.float32)
+  ki_f = ki_i.astype(jnp.float32)
+  dq_acc = jnp.zeros((nb, qb, h_idx, d_idx), dtype=jnp.float32)
+  dw_acc = jnp.zeros((nb, qb, h_idx), dtype=jnp.float32)
+  dk_acc = jnp.zeros((s, d_idx), dtype=jnp.float32)
+  r_iota = jnp.arange(qb, dtype=jnp.int32)[None, :, None]
+  inv_h = jnp.float32(1.0 / float(h))
+
+  for ci, cm in enumerate(metas):
+    cap, seg = cm.num_seg_cap, cm.seg
+    rows = jnp.clip(cm.x_rows.reshape(cap, seg), 0, s - 1)
+    live = (jnp.arange(cap, dtype=jnp.int32) < cm.num_seg)[:, None, None]
+    sel = live & (((cm.x_mem >> r_iota) & jnp.int32(1)) == jnp.int32(1))
+    blks = cm.seg_group + ci * nb_c
+
+    z = (
+        jnp.einsum("crhd,csd->crhs", qn_4d[blks], ckv_f[rows], precision=lax.Precision.HIGHEST)
+        + jnp.einsum("crhd,csd->crhs", qr_4d[blks], kr_f[rows], precision=lax.Precision.HIGHEST)
+    ) * jnp.float32(scale)
+    sel_h = sel[:, :, None, :]
+    p = jnp.where(
+        sel_h,
+        jnp.exp(jnp.where(sel_h, z - lse_3d[blks][..., None], jnp.float32(0.0))),
+        jnp.float32(0.0),
+    )
+    teacher = jnp.sum(p, axis=2) * inv_h  # [cap, qb, seg]
+
+    qi_s, wi_s, ki_s = qi_4d[blks], wi_3d[blks], ki_f[rows]
+    idx_logits = jnp.einsum(
+        "crhd,csd->crhs", qi_s, ki_s, precision=lax.Precision.HIGHEST
+    )
+    pos = idx_logits > jnp.float32(0.0)
+    relu = jnp.where(pos, idx_logits, jnp.float32(0.0))
+    score = jnp.sum(relu * wi_s[..., None], axis=2)
+    q_prob = jnp.where(
+        sel,
+        jnp.exp(jnp.where(sel, score - lseq_2d[blks][..., None], jnp.float32(0.0))),
+        jnp.float32(0.0),
+    )
+    gs = jnp.where(sel, jnp.float32(kl_scale) * (q_prob - teacher), jnp.float32(0.0))
+    dw_seg = jnp.sum(relu * gs[:, :, None, :], axis=-1)
+    dlog = jnp.where(pos, gs[:, :, None, :] * wi_s[..., None], jnp.float32(0.0))
+    dqi_seg = jnp.einsum(
+        "crhs,csd->crhd", dlog, ki_s, precision=lax.Precision.HIGHEST
+    )
+    dki_seg = jnp.einsum(
+        "crhs,crhd->csd", dlog, qi_s, precision=lax.Precision.HIGHEST
+    )
+    dq_acc = dq_acc.at[blks].add(dqi_seg)
+    dw_acc = dw_acc.at[blks].add(dw_seg)
+    dk_acc = dk_acc.at[rows.reshape(-1)].add(dki_seg.reshape(-1, d_idx))
+
+  return (
+      dq_acc.reshape(t, h_idx, d_idx).astype(qi_i.dtype),
+      dk_acc.astype(ki_i.dtype),
+      dw_acc.reshape(t, h_idx).astype(wi_i.dtype),
+  )
+
+
+def _run_joint_kl_bwd_seq(
+    qn_i: jax.Array,
+    qr_i: jax.Array,
+    ckv_i: jax.Array,
+    kr_i: jax.Array,
+    qi_i: jax.Array,
+    ki_i: jax.Array,
+    wi_i: jax.Array,
+    idx_i: jax.Array,
+    lseq_i: jax.Array,
+    o_i: jax.Array,
+    lse_i: jax.Array,
+    do_i: jax.Array,
+    *,
+    scale: float,
+    kl_scale: float,
+    qb: int,
+    seg: int,
+    num_chunks: int,
+    subt_bwd: int,
+    use_sc: bool,
+    use_sparse_core: bool | None,
+    use_bitonic: bool,
+    max_unique_keys: int | None,
+    precomputed_metas: tuple[Any, ...] | None = None,
+    interpret: bool,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  """Runs single-sequence (or batch-packed) joint SparseMLA + Indexer KL bwd."""
+  t, h, d_nope = qn_i.shape
+  s = ckv_i.shape[0]
+  d_rope = kr_i.shape[1]
+  h_idx, d_idx = qi_i.shape[1], qi_i.shape[2]
+  d_tot = d_nope + d_rope
+  dlw = vjp_k.dl_row_width(d_nope, d_rope)
+  nb = t // qb
+  nb_c = nb // num_chunks
+  m_rows = qb * h
+
+  scatter_key_tile = min(2048, fwd_k.align_up(s, 128))
+  if use_sc:
+    _, ncores, nsub = vjp_k._sc_geometry()  # pylint: disable=protected-access
+    scatter_key_tile = max(nsub, (scatter_key_tile // nsub) * nsub)
+    s_pad = fwd_k.align_up(s, scatter_key_tile * ncores)
+  else:
+    s_pad = s
+
+  use_fused_joint = ((qb * h_idx) % 8 == 0) and (d_idx % 128 == 0)
+
+  if precomputed_metas is not None:
+    metas = precomputed_metas
+  else:
+    meta = fwd_k.build_training_meta(
+        idx_i,
+        s,
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        use_bitonic=use_bitonic,
+        build_x_keys=use_sc,
+        max_unique_keys=max_unique_keys,
+        use_sc_compact=_should_use_sc_compact(
+            t, use_sparse_core=use_sparse_core, interpret=interpret
+        ),
+        interpret=interpret,
+    )
+    metas = meta.metas
+    if use_sc:
+      metas = vjp_k.attach_bwd_meta(metas, s, key_tile=scatter_key_tile)
+
+  qn_blk = qn_i.reshape(nb, m_rows, d_nope)
+  qr_blk = qr_i.reshape(nb, m_rows, d_rope)
+  do_blk = do_i.reshape(nb, m_rows, d_nope).astype(jnp.bfloat16)
+  lse_blk = lse_i.reshape(nb, m_rows, 1).astype(jnp.float32)
+  delta_blk = jnp.sum(
+      do_i.astype(jnp.float32) * o_i.astype(jnp.float32), axis=-1
+  ).reshape(nb, m_rows, 1)
+  lseq_blk = jnp.broadcast_to(
+      lseq_i.astype(jnp.float32).reshape(nb, qb, 1), (nb, qb, 128)
+  )
+
+  if not use_fused_joint:
+    # Pure-JAX fallback for tiny unaligned shapes where (qb * h_idx) % 8 != 0
+    # or d_idx % 128 != 0.
+    cap0 = metas[0].num_seg_cap
+    tm_wrap = fwd_k.TrainingMeta(
+        metas=metas,
+        overflow=jnp.zeros((len(metas),), dtype=jnp.bool_),
+        max_needed=jnp.asarray(cap0, dtype=jnp.int32),
+        cap=cap0,
+    )
+    dqn, dqr, dckv, dkr, _ = vjp_k.sparse_mla_bwd_single(
+        qn_i,
+        ckv_i,
+        kr_i,
+        idx_i,
+        o_i,
+        lse_i,
+        do_i,
+        q_rope=qr_i,
+        sm_scale=float(scale),
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        cap=cap0,
+        subt_bwd=subt_bwd,
+        scatter_key_tile=scatter_key_tile,
+        use_sparse_core=use_sparse_core,
+        meta=tm_wrap,
+        interpret=interpret,
+    )
+    assert dqr is not None and dkr is not None
+    dqi, dki, dwi = _indexer_kl_bwd_metas_xla(
+        qn_blk,
+        qr_blk,
+        ckv_i,
+        kr_i,
+        lse_blk,
+        qi_i,
+        ki_i,
+        wi_i,
+        lseq_i,
+        metas,
+        scale=scale,
+        kl_scale=kl_scale,
+        qb=qb,
+        h=h,
+    )
+    return dqn, dqr, dckv, dkr, dqi, dki, dwi
+
+  # Single packed input [c_kv | k_rope | k_idx] -> ZERO second SC gather.
+  # Zero-copy q-major q_idx/w_idx -> ZERO HBM transpose copies.
+  # Separate dl [DLW=640] (4-slot SC scatter) + batched dk_idx [128] scatter.
+  inflight = 2
+  stage_slots = len(metas) > inflight
+  free_stage: dict[int, jax.Array] = {}
+  dq_mla_full: tuple[jax.Array, jax.Array] | None = None
+  dq_idx_full: jax.Array | None = None
+  dw_idx_full: jax.Array | None = None
+  dq_tok: jax.Array | None = None
+  dkv_tok: jax.Array | None = None
+  dk_idx_tok: jax.Array | None = None
+  dkv_hist: list[jax.Array] = []
+
+  q_idx_qm = qi_i.reshape(nb, qb * h_idx, d_idx)
+  w_idx_qm = wi_i.astype(jnp.float32).reshape(nb, qb * h_idx, 1)
+  packed_joint = fwd_k.pack_latent_with_indexer_padded(ckv_i, kr_i, ki_i)
+  load_slots_mla = vjp_k.default_scatter_load_slots(
+      dlw, key_tile=scatter_key_tile, rows_per_desc=16
+  )
+  load_slots_idx = vjp_k.default_scatter_load_slots(
+      d_idx, key_tile=scatter_key_tile, rows_per_desc=16
+  )
+  dkv_acc: jax.Array | None = (
+      jnp.zeros((s_pad, dlw), dtype=jnp.float32) if use_sc else None
+  )
+  dk_idx_acc: jax.Array | None = (
+      jnp.zeros((s_pad, d_idx), dtype=jnp.float32) if use_sc else None
+  )
+  dki_batch: list[tuple[jax.Array, jax.Array, jax.Array]] = []
+
+  for ci, chunk_meta in enumerate(metas):
+    blk_off = ci * nb_c
+    rows_idx = chunk_meta.x_rows
+    if inflight > 0 and ci >= inflight + 1 and dkv_hist:
+      rows_idx = vjp_k.after(rows_idx, dkv_hist[ci - inflight - 1])
+    slot = (
+        free_stage.pop(ci - inflight)
+        if stage_slots and ci >= inflight
+        else None
+    )
+    staged_joint = fwd_k.stage_latent_rows(
+        packed_joint,
+        rows_idx,
+        chunk_meta.num_seg * seg,
+        out=slot,
+        use_sparse_core=use_sparse_core,
+    )
+    prev_all = (
+        None
+        if dq_mla_full is None
+        else (dq_mla_full[0], dq_mla_full[1], dq_idx_full, dw_idx_full)
+    )
+    bwd_res = vjp_k.bwd_staged_joint_kl(
+        qn_blk,
+        qr_blk,
+        staged_joint,
+        chunk_meta,
+        lse_blk,
+        delta_blk,
+        do_blk,
+        q_idx_qm,
+        w_idx_qm,
+        lseq_blk,
+        d_nope=d_nope,
+        d_rope=d_rope,
+        h_idx=h_idx,
+        d_idx=d_idx,
+        sm_scale=float(scale),
+        kl_scale=float(kl_scale),
+        subt=subt_bwd,
+        blk_off=blk_off,
+        prev=prev_all,
+        dep=dq_tok,
+        pass_staged=stage_slots,
+        interpret=interpret,
+    )
+    if stage_slots:
+      (
+          dq_mla_full,
+          dl_i,
+          dq_idx_full,
+          dw_idx_full,
+          dk_idx_part,
+          free_stage[ci],
+      ) = bwd_res
+    else:
+      dq_mla_full, dl_i, dq_idx_full, dw_idx_full, dk_idx_part = bwd_res
+    dq_tok = dq_mla_full[0][blk_off : blk_off + 1, :1, :1]
+
+    keys_i = vjp_k.scatter_rows(chunk_meta, s)
+    if use_sc:
+      assert dkv_acc is not None and dk_idx_acc is not None
+      assert chunk_meta.x_ranges_fine is not None
+      dkv_acc = vjp_k.sc_scatter_add_det_inplace(
+          [dl_i],
+          [keys_i],
+          [chunk_meta.x_ranges_fine],
+          dkv_acc,
+          key_tile=scatter_key_tile,
+          rows_per_desc=16,
+          load_slots=load_slots_mla,
+          deps=() if dkv_tok is None else (dkv_tok,),
+          fence=True,
+      )
+      dkv_tok = dkv_acc[:1, :1]
+      dkv_hist.append(dkv_tok)
+      dki_batch.append((dk_idx_part, keys_i, chunk_meta.x_ranges_fine))
+      if len(dki_batch) >= _DK_IDX_SCATTER_BATCH or ci == len(metas) - 1:
+        dk_idx_acc = vjp_k.sc_scatter_add_det_inplace(
+            [p[0] for p in dki_batch],
+            [p[1] for p in dki_batch],
+            [p[2] for p in dki_batch],
+            dk_idx_acc,
+            key_tile=scatter_key_tile,
+            rows_per_desc=16,
+            load_slots=load_slots_idx,
+            deps=() if dk_idx_tok is None else (dk_idx_tok,),
+            fence=True,
+        )
+        dk_idx_tok = dk_idx_acc[:1, :1]
+        dki_batch.clear()
+    else:
+      dkv_chunk = vjp_k.reduce_dl_xla(dl_i, keys_i, chunk_meta, s, d_tot)
+      dkv_acc = dkv_chunk if dkv_acc is None else (dkv_acc + dkv_chunk)
+      dki_chunk = vjp_k.reduce_dl_xla(
+          dk_idx_part, keys_i, chunk_meta, s, d_idx
+      )
+      dk_idx_acc = (
+          dki_chunk if dk_idx_acc is None else (dk_idx_acc + dki_chunk)
+      )
+
+  assert dq_mla_full is not None and dkv_acc is not None
+  assert dq_idx_full is not None and dw_idx_full is not None
+  assert dk_idx_acc is not None
+  return (
+      dq_mla_full[0].reshape(t, h, d_nope),
+      dq_mla_full[1].reshape(t, h, d_rope),
+      dkv_acc[:s, :d_nope].astype(ckv_i.dtype),
+      dkv_acc[:s, d_nope:d_tot].astype(kr_i.dtype),
+      dq_idx_full.reshape(t, h_idx, d_idx),
+      dk_idx_acc[:s, :d_idx].astype(ki_i.dtype),
+      dw_idx_full.reshape(t, h_idx).astype(wi_i.dtype),
+  )
+
+
+def sparse_mla_absorbed_joint_kl_bwd_jax(
+    q_nope: jax.Array,       # [B, T, H, D_nope] bf16
+    q_rope: jax.Array,       # [B, T, H, D_rope] bf16
+    c_kv: jax.Array,         # [B, S, D_nope] bf16
+    k_rope: jax.Array,       # [B, S, D_rope] bf16
+    q_idx: jax.Array,        # [B, T, H_idx, D_idx] bf16
+    k_idx: jax.Array,        # [B, S, D_idx] bf16
+    w_idx: jax.Array,        # [B, T, H_idx] f32
+    topk_indices: jax.Array, # [B, T, K] int32
+    lse_q: jax.Array,        # [B, T] f32
+    o_latent: jax.Array,     # [B, T, H, D_nope] bf16
+    lse: jax.Array,          # [B, T, H] f32
+    do_latent: jax.Array,    # [B, T, H, D_nope] bf16
+    scale: float,
+    kl_scale: float,
+    qb: int,
+    seg: int,
+    *,
+    topk_is_sorted: bool = True,
+    use_sparse_core: bool | None = None,
+    interpret: bool = False,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  """Single-pass fused SparseMLA + Indexer KL backward returning 7 grads.
+
+  Shares ONE ``UnionMeta``, ONE packed ``[c_kv | k_rope | k_idx]`` gather, and
+  ONE TensorCore streaming pass (``bwd_staged_joint_kl``) with zero teacher HBM
+  materialization and batched ``dk_idx`` SparseCore scatter-add.
+  """
+  b, t, h, d_nope = q_nope.shape
+  s = c_kv.shape[1]
+  d_rope = k_rope.shape[2]
+  h_idx, d_idx = q_idx.shape[2], q_idx.shape[3]
+  k_top = topk_indices.shape[2]
+  subt_bwd = _select_subt_bwd(qb, h, seg)
+  use_sc = (
+      fwd_k.has_sparse_core() if use_sparse_core is None else use_sparse_core
+  )
+  use_bitonic = topk_is_sorted and (interpret or pltpu.is_tpu_device())
+  use_fused_w = ((h_idx * qb) % 8 == 0) and (d_idx % 128 == 0)
+
+  if _should_pack_batch(b, s, qb, for_bwd=True):
+    t_flat, s_flat = b * t, b * s
+    num_chunks = _resolve_num_chunks(
+        t_flat,
+        s_flat,
+        qb,
+        k_top,
+        seg,
+        d_nope,
+        d_rope,
+        for_bwd=True,
+        d_idx=d_idx if use_fused_w else 0,
+        max_unique_keys=s,
+    )
+    dqn, dqr, dckv, dkr, dqi, dki, dwi = _run_joint_kl_bwd_seq(
+        q_nope.reshape(t_flat, h, d_nope),
+        q_rope.reshape(t_flat, h, d_rope),
+        c_kv.reshape(s_flat, d_nope),
+        k_rope.reshape(s_flat, d_rope),
+        q_idx.reshape(t_flat, h_idx, d_idx),
+        k_idx.reshape(s_flat, d_idx),
+        w_idx.reshape(t_flat, h_idx),
+        _pack_batch_topk(topk_indices, s),
+        lse_q.reshape(t_flat),
+        o_latent.reshape(t_flat, h, d_nope),
+        lse.reshape(t_flat, h),
+        do_latent.reshape(t_flat, h, d_nope),
+        scale=scale,
+        kl_scale=kl_scale,
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        subt_bwd=subt_bwd,
+        use_sc=use_sc,
+        use_sparse_core=use_sparse_core,
+        use_bitonic=use_bitonic,
+        max_unique_keys=s,
+        interpret=interpret,
+    )
+    return (
+        dqn.reshape(b, t, h, d_nope),
+        dqr.reshape(b, t, h, d_rope),
+        dckv.reshape(b, s, d_nope),
+        dkr.reshape(b, s, d_rope),
+        dqi.reshape(b, t, h_idx, d_idx),
+        dki.reshape(b, s, d_idx),
+        dwi.reshape(b, t, h_idx),
+    )
+
+  num_chunks = _resolve_num_chunks(
+      t,
+      s,
+      qb,
+      k_top,
+      seg,
+      d_nope,
+      d_rope,
+      for_bwd=True,
+      d_idx=d_idx if use_fused_w else 0,
+  )
+
+  def _run_one(
+      qn_i,
+      qr_i,
+      ckv_i,
+      kr_i,
+      qi_i,
+      ki_i,
+      wi_i,
+      idx_i,
+      lseq_i,
+      o_i,
+      lse_i,
+      do_i,
+      metas_i=None,
+  ):
+    return _run_joint_kl_bwd_seq(
+        qn_i,
+        qr_i,
+        ckv_i,
+        kr_i,
+        qi_i,
+        ki_i,
+        wi_i,
+        idx_i,
+        lseq_i,
+        o_i,
+        lse_i,
+        do_i,
+        scale=scale,
+        kl_scale=kl_scale,
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        subt_bwd=subt_bwd,
+        use_sc=use_sc,
+        use_sparse_core=use_sparse_core,
+        use_bitonic=use_bitonic,
+        max_unique_keys=None,
+        precomputed_metas=metas_i,
+        interpret=interpret,
+    )
+
+  if b == 1:
+    res = _run_one(
+        q_nope[0],
+        q_rope[0],
+        c_kv[0],
+        k_rope[0],
+        q_idx[0],
+        k_idx[0],
+        w_idx[0],
+        topk_indices[0],
+        lse_q[0],
+        o_latent[0],
+        lse[0],
+        do_latent[0],
+    )
+    return tuple(x[None] for x in res)
+
+  # Run per-sequence inside lax.scan with lazy metadata construction so only
+  # one sequence's UnionMeta, dq_mla, dl, and dki scratch buffers are live in
+  # HBM at once while enabling SparseCore compaction (non-vmap).
+  _, outs = lax.scan(
+      lambda _, item: (None, _run_one(*item)),
+      None,
+      (
+          q_nope,
+          q_rope,
+          c_kv,
+          k_rope,
+          q_idx,
+          k_idx,
+          w_idx,
+          topk_indices,
+          lse_q,
+          o_latent,
+          lse,
+          do_latent,
+      ),
+  )
+  return outs
+
+
 # -----------------------------------------------------------------------------
 # PyTorch jax_op registration & autograd wrapper.
 # -----------------------------------------------------------------------------
@@ -455,6 +1029,73 @@ def _jax_sparse_mla_bwd_only(
   )
 
 
+def _jax_sparse_mla_joint_fwd(
+    q_nope: jax.Array,
+    q_rope: jax.Array,
+    c_kv: jax.Array,
+    k_rope: jax.Array,
+    q_idx: jax.Array,
+    k_idx: jax.Array,
+    w_idx: jax.Array,
+    topk_indices: jax.Array,
+    lse_q: jax.Array,
+    scale: float,
+    kl_scale: float,
+    qb: int,
+    seg: int,
+) -> tuple[jax.Array, jax.Array]:
+  del q_idx, k_idx, w_idx, lse_q, kl_scale
+  return sparse_mla_absorbed_fwd_jax(
+      q_nope, q_rope, c_kv, k_rope, topk_indices, scale, qb, seg
+  )
+
+
+def _jax_sparse_mla_joint_kl_bwd(
+    q_nope: jax.Array,
+    q_rope: jax.Array,
+    c_kv: jax.Array,
+    k_rope: jax.Array,
+    q_idx: jax.Array,
+    k_idx: jax.Array,
+    w_idx: jax.Array,
+    topk_indices: jax.Array,
+    lse_q: jax.Array,
+    o_latent: jax.Array,
+    lse: jax.Array,
+    do_latent: jax.Array,
+    scale: float,
+    kl_scale: float,
+    qb: int,
+    seg: int,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  return sparse_mla_absorbed_joint_kl_bwd_jax(
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      q_idx,
+      k_idx,
+      w_idx,
+      topk_indices,
+      lse_q,
+      o_latent,
+      lse,
+      do_latent,
+      scale,
+      kl_scale,
+      qb,
+      seg,
+  )
+
+
 sparse_mla_absorbed_fwd_op: torch._library.custom_ops.CustomOpDef = (
     pallas.jax_op(
         "pallas::sparse_mla_absorbed_fwd", _jax_sparse_mla_absorbed_fwd
@@ -462,6 +1103,135 @@ sparse_mla_absorbed_fwd_op: torch._library.custom_ops.CustomOpDef = (
 )
 sparse_mla_bwd_only_op: torch._library.custom_ops.CustomOpDef = pallas.jax_op(
     "pallas::sparse_mla_absorbed_bwd_only", _jax_sparse_mla_bwd_only
+)
+sparse_mla_joint_fwd_op: torch._library.custom_ops.CustomOpDef = pallas.jax_op(
+    "pallas::sparse_mla_absorbed_joint_fwd", _jax_sparse_mla_joint_fwd
+)
+sparse_mla_joint_kl_bwd_op: torch._library.custom_ops.CustomOpDef = (
+    pallas.jax_op(
+        "pallas::sparse_mla_absorbed_joint_kl_bwd", _jax_sparse_mla_joint_kl_bwd
+    )
+)
+
+
+def _joint_setup_context(ctx, inputs, output, **kwargs):
+  del kwargs
+  (
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      q_idx,
+      k_idx,
+      w_idx,
+      topk_indices,
+      lse_q,
+      scale,
+      kl_scale,
+      qb,
+      seg,
+  ) = inputs
+  o_latent, lse = output
+  ctx.save_for_backward(
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      q_idx,
+      k_idx,
+      w_idx,
+      topk_indices,
+      lse_q,
+      o_latent,
+      lse,
+  )
+  ctx.meta = (scale, kl_scale, qb, seg)
+
+
+def _joint_backward(ctx, grad_o, grad_lse):
+  del grad_lse
+  (
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      q_idx,
+      k_idx,
+      w_idx,
+      topk_indices,
+      lse_q,
+      o_latent,
+      lse,
+  ) = ctx.saved_tensors
+  scale, kl_scale, qb, seg = ctx.meta
+  grad_o_c = grad_o.contiguous()
+  with spmd.no_typecheck():
+    if kl_scale > 0.0:
+      dq_n, dq_r, dc_kv, dk_r, dq_i, dk_i, dw_i = sparse_mla_joint_kl_bwd_op(
+          q_nope,
+          q_rope,
+          c_kv,
+          k_rope,
+          q_idx,
+          k_idx,
+          w_idx,
+          topk_indices,
+          lse_q,
+          o_latent,
+          lse,
+          grad_o_c,
+          scale,
+          kl_scale,
+          qb,
+          seg,
+      )
+      return (
+          dq_n,
+          dq_r,
+          dc_kv,
+          dk_r,
+          dq_i,
+          dk_i,
+          dw_i,
+          None,
+          None,
+          None,
+          None,
+          None,
+          None,
+      )
+    dq_n, dq_r, dc_kv, dk_r = sparse_mla_bwd_only_op(
+        q_nope,
+        q_rope,
+        c_kv,
+        k_rope,
+        topk_indices,
+        o_latent,
+        lse,
+        grad_o_c,
+        scale,
+        qb,
+        seg,
+    )
+  return (
+      dq_n,
+      dq_r,
+      dc_kv,
+      dk_r,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+  )
+
+
+sparse_mla_joint_fwd_op.register_autograd(
+    _joint_backward, setup_context=_joint_setup_context
 )
 
 
@@ -565,6 +1335,74 @@ def sparse_mla_absorbed(
   return o_latent
 
 
+def sparse_mla_absorbed_joint(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    c_kv: torch.Tensor,
+    k_rope: torch.Tensor,
+    q_idx: torch.Tensor | None,
+    k_idx: torch.Tensor | None,
+    w_idx: torch.Tensor | None,
+    topk_indices: torch.Tensor,
+    lse_q: torch.Tensor | None,
+    *,
+    scale: float,
+    kl_scale: float = 0.0,
+    qb: int | None = None,
+    seg: int | None = None,
+) -> torch.Tensor:
+  """Absorbed SparseMLA + optional single-pass fused KL backward returning ``o_latent``."""
+  t, h, d_nope = q_nope.shape[1], q_nope.shape[2], q_nope.shape[3]
+  s = c_kv.shape[1]
+  d_rope = k_rope.shape[2]
+  k_top = topk_indices.shape[2]
+  eff_qb, eff_seg = select_sparse_mla_config(
+      t,
+      h,
+      k_top,
+      d_nope,
+      d_rope,
+      num_keys=s,
+      qb_override=qb,
+      seg_override=seg,
+  )
+  with spmd.no_typecheck():
+    if (
+        kl_scale <= 0.0
+        or q_idx is None
+        or k_idx is None
+        or w_idx is None
+        or lse_q is None
+    ):
+      o_latent, _ = sparse_mla_absorbed_fwd_op(
+          q_nope.contiguous(),
+          q_rope.contiguous(),
+          c_kv.contiguous(),
+          k_rope.contiguous(),
+          topk_indices.contiguous(),
+          float(scale),
+          int(eff_qb),
+          int(eff_seg),
+      )
+      return o_latent
+    o_latent, _ = sparse_mla_joint_fwd_op(
+        q_nope.contiguous(),
+        q_rope.contiguous(),
+        c_kv.contiguous(),
+        k_rope.contiguous(),
+        q_idx.contiguous(),
+        k_idx.contiguous(),
+        w_idx.float().contiguous(),
+        topk_indices.contiguous(),
+        lse_q.contiguous(),
+        float(scale),
+        float(kl_scale),
+        int(eff_qb),
+        int(eff_seg),
+    )
+  return o_latent
+
+
 __all__ = [
     "select_sparse_mla_config",
     "sparse_mla_absorbed",
@@ -572,5 +1410,9 @@ __all__ = [
     "sparse_mla_absorbed_fwd",
     "sparse_mla_absorbed_fwd_jax",
     "sparse_mla_absorbed_fwd_op",
+    "sparse_mla_absorbed_joint",
+    "sparse_mla_absorbed_joint_kl_bwd_jax",
     "sparse_mla_bwd_only_op",
+    "sparse_mla_joint_fwd_op",
+    "sparse_mla_joint_kl_bwd_op",
 ]

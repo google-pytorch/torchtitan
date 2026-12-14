@@ -278,13 +278,13 @@ def graph_trainer_qwen3_moe_testmodel() -> TpuGraphTrainer.Config:
     dispatcher.ep_transport = "ragged_all_to_all"
   base.model = model
   # The GraphTrainer Qwen3 registry has no `testmodel_moe` flavor: keep this
-  # config, with the GraphTrainer model class.
-  from torchtitan.experiments.graph_trainer.qwen3.model import (  # pylint: disable=g-import-not-at-top
-      GraphTrainerQwen3Model,
+  # config, with the TPU GraphTrainer model class.
+  from torchtitan.experiments.tpu.graph_trainer.qwen3 import (  # pylint: disable=g-import-not-at-top
+      TpuGraphTrainerQwen3Model,
   )
 
   cfg = TpuGraphTrainer.Config.from_tpu_trainer_config(
-      base, GraphTrainerQwen3Model.Config
+      base, TpuGraphTrainerQwen3Model.Config
   )
   cfg.compile = TpuGraphTrainerCompileConfig(enable=True, components=["model"])
   cfg.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)

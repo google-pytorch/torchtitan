@@ -68,11 +68,13 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     TpuGraphTrainer,
 )
 from torchtitan.experiments.tpu.graph_trainer.gemma4 import (
+    TpuGraphTrainerGemma4Model,
     model_registry as tpu_gemma4_graph_registry,
     parallelize_gemma4 as graph_trainer_parallelize_gemma4,
 )
 from torchtitan.experiments.tpu.graph_trainer.qwen3 import (
     MaxTextTpuGraphTrainerQwen3Model,
+    TpuGraphTrainerQwen3Model,
     model_registry as tpu_qwen3_graph_registry,
 )
 from torchtitan.experiments.tpu.examples import gemma4 as tpu_gemma4
@@ -2487,7 +2489,7 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
   )
   def test_recipe_flavor_resolves_through_the_graph_trainer(self, flavor):
     model_cfg = tpu_gemma4_graph_registry(flavor)
-    self.assertIsInstance(model_cfg, Gemma4Model.Config)
+    self.assertIsInstance(model_cfg, TpuGraphTrainerGemma4Model.Config)
 
   @parameterized.parameters(gemma4_debugmodel, gemma4_moe_debug)
   def test_graph_config_keeps_the_recipe_model(self, recipe) -> None:
@@ -2507,7 +2509,7 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
 
     assert graph_config.model is not None
     graph_model_config = graph_config.model
-    self.assertIsInstance(graph_model_config, Gemma4Model.Config)
+    self.assertIsInstance(graph_model_config, TpuGraphTrainerGemma4Model.Config)
     self.assertFalse(graph_model_config.enable_weight_tying)
     # Checkpoint adapter and the MoE load-balancing hook come from the model class.
     self.assertIs(
@@ -3417,6 +3419,75 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     bad_split.compile.graph_split.enabled = True
     with self.assertRaisesRegex(ValueError, "graph_split"):
       apply_tpu_graph_trainer_model_transforms(bad_split)
+
+  def test_qwen3_moe_testmodel_uses_tpu_graph_trainer_model(self) -> None:
+    from torchtitan.experiments.tpu.qwen3.config_registry import (
+        graph_trainer_qwen3_moe_testmodel,
+    )
+
+    config = graph_trainer_qwen3_moe_testmodel()
+    self.assertIsInstance(config.model, TpuGraphTrainerQwen3Model.Config)
+
+
+class InstallTpuParallelizeTest(absltest.TestCase):
+  """CPU tests for `install_tpu_parallelize` one-shot wrapper."""
+
+  def test_install_tpu_parallelize_dispatches_and_cleans_up(self) -> None:
+    from torchtitan.experiments.tpu.parallelize import install_tpu_parallelize
+    from torchtitan.experiments.tpu.qwen3.config_registry import qwen3_debugmodel
+    from torchtitan.models.qwen3.model import Qwen3Model
+
+    cfg = qwen3_debugmodel()
+    with torch.device("meta"):
+      model = cfg.model.build()
+
+    with (
+        mock.patch(
+            "torchtitan.experiments.tpu.qwen3.infra.parallelize.parallelize_qwen3",
+            return_value=model,
+        ) as mock_tpu_par,
+        mock.patch(
+            "torchtitan.experiments.tpu.workarounds.apply_patches"
+        ) as mock_patches,
+    ):
+      install_tpu_parallelize(model, cfg, tpu_compile_mode="layer")
+      self.assertIn("parallelize", model.__dict__)
+      out = model.parallelize(
+          parallel_dims=None,
+          training=cfg.training,
+          parallelism=cfg.parallelism,
+          compile_config=cfg.compile,
+          ac_config=cfg.activation_checkpoint,
+          dump_folder="",
+      )
+    self.assertIs(out, model)
+    mock_patches.assert_called_once_with(model, cfg)
+    mock_tpu_par.assert_called_once()
+    self.assertEqual(mock_tpu_par.call_args.kwargs["tpu_compile_mode"], "layer")
+    self.assertNotIn("parallelize", model.__dict__)
+
+    with (
+        mock.patch.object(
+            Qwen3Model, "parallelize", return_value=model
+        ) as mock_cls_par,
+        mock.patch(
+            "torchtitan.experiments.tpu.workarounds.apply_patches"
+        ) as mock_patches,
+    ):
+      install_tpu_parallelize(model, cfg, tpu_compile_mode=None)
+      out = model.parallelize(
+          parallel_dims=None,
+          training=cfg.training,
+          parallelism=cfg.parallelism,
+          compile_config=cfg.compile,
+          ac_config=cfg.activation_checkpoint,
+          dump_folder="",
+      )
+    self.assertIs(out, model)
+    mock_patches.assert_called_once_with(model, cfg)
+    mock_cls_par.assert_called_once()
+    self.assertNotIn("tpu_compile_mode", mock_cls_par.call_args.kwargs)
+    self.assertNotIn("parallelize", model.__dict__)
 
 
 if __name__ == "__main__":

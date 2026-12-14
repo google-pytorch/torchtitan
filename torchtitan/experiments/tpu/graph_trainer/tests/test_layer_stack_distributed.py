@@ -595,7 +595,7 @@ def periodic_moe_pipeline_matches_unpipelined(device, rank, world_size):
     assert shard_expert_stacks(
         model, parallel_dims=parallel_dims, training=training
     )
-    model.parallelize(parallel_dims)
+    model._parallelize(parallel_dims)
     model = apply_qwen3_5_simple_fsdp(
         model, parallel_dims=parallel_dims, training=training
     )

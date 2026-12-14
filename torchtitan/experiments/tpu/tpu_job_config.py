@@ -81,6 +81,9 @@ class TPUConfig:
   # instead of index-gathering the window's scores (see
   # `TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales`).
   ep_roe_sorted_row_scales: bool | None = None
+  # True all-gathers the routing ids and scores as lane-dense views (see
+  # `TpuAllToAllTokenDispatcher.Config.roe_lane_dense_routing`).
+  ep_roe_lane_dense_routing: bool | None = None
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

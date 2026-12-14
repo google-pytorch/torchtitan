@@ -217,16 +217,20 @@ def _read_dense_int_matrix(ir, attr) -> np.ndarray | None:
 
 
 def _iter_op_attributes(op) -> Iterator[tuple[str, object]]:
-  """Yields ``(name, attr)`` pairs across ``jaxlib.mlir`` binding versions."""
+  """Yields ``(name, attr)`` pairs across ``jaxlib.mlir`` binding versions.
+
+  Skips attributes the bindings cannot cast to a Python type, such as a
+  complex ``DenseElementsAttr`` constant (e.g. a RoPE ``freqs_cis`` buffer);
+  ``attrs.items()`` raises ``TypeError`` on those. They carry no device IDs.
+  """
   attrs = op.attributes
-  if hasattr(attrs, "items"):
-    yield from attrs.items()
-    return
   for entry in attrs:
-    if isinstance(entry, str):
-      yield entry, attrs[entry]
-    else:
-      yield entry.name, entry.attr
+    name = entry if isinstance(entry, str) else entry.name
+    try:
+      attr = attrs[entry] if isinstance(entry, str) else entry.attr
+    except TypeError:
+      continue
+    yield name, attr
 
 
 def _iter_dict_attr(dict_attr) -> Iterator[tuple[str, object]]:

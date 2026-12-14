@@ -1220,3 +1220,35 @@ def qwen38_2_4t_a95b_fp8_w4c_8k_32k_bal():
       "TT_FP8_BWD_TOKEN_AG": "1",
   }
   return cfg
+
+
+def qwen38_2_4t_a95b_bf16_champ_lr1e5_32k_bal():
+  """BF16 32K champion with lr=1e-5 for apples-to-apples 30-step convergence."""
+  cfg = qwen38_2_4t_a95b_bf16_champ_32k_bal()
+  for pg in cfg.optimizer.param_groups:
+    pg.optimizer_kwargs["lr"] = 1e-5
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w4c_tierB_lr1e5_32k_bal():
+  """Wave 4c Tier B champion (rmsnorm2dv2 + efsdp_rs + keep_attn) with lr=1e-5."""
+  cfg = qwen38_2_4t_a95b_fp8_w4c_rmsnorm2dv2_32k_bal()
+  for pg in cfg.optimizer.param_groups:
+    pg.optimizer_kwargs["lr"] = 1e-5
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w4c_tierA_lr1e5_32k_bal():
+  """Wave 4c Tier A champion (fp8_moe_attn + rmsnorm2dv2 + efsdp_rs) with lr=1e-5."""
+  cfg = qwen38_2_4t_a95b_fp8_w4b_tierA_32k_bal()
+  for pg in cfg.optimizer.param_groups:
+    pg.optimizer_kwargs["lr"] = 1e-5
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w4c_bwd_ag_lr1e5_32k_bal():
+  """Wave 4c Tier B + FP8 bwd token AG (fused VMEM dequant) with lr=1e-5."""
+  cfg = qwen38_2_4t_a95b_fp8_w4c_fp8_bwd_ag_32k_bal()
+  for pg in cfg.optimizer.param_groups:
+    pg.optimizer_kwargs["lr"] = 1e-5
+  return cfg

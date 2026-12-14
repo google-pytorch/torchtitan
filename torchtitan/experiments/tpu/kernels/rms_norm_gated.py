@@ -308,50 +308,64 @@ def supports(x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor) -> bool:
 
 
 def _tile_th(t_dim: int, h_dim: int, dim: int, *dtypes) -> tuple[int, int]:
-  """Picks ``(tile_t, tile_h)`` multiples of 8 keeping each tile <= 512 KiB."""
+  """Picks ``(tile_t, tile_h)`` multiples of 8 keeping each tile <= 1 MiB."""
   elem_bytes = max(jnp.dtype(dt).itemsize for dt in dtypes)
-  tile_h = 32
+  tile_h = 64
   while tile_h > 8 and (h_dim % tile_h != 0 or tile_h > h_dim):
     tile_h //= 2
   tile_t = 16
   while tile_t > 8 and (
       t_dim % tile_t != 0
       or tile_t > t_dim
-      or tile_t * tile_h * dim * elem_bytes > 512 * 1024
+      or tile_t * tile_h * dim * elem_bytes > 1024 * 1024
   ):
     tile_t //= 2
   return tile_t, tile_h
 
 
 def _fwd_2d_io_kernel(eps, tile_t, tile_h, dim, x_ref, g_ref, w_ref, o_ref):
-  w = w_ref[...]
+  w = w_ref[...].reshape(1, 1, dim)
   for tb in range(0, tile_t, 8):
     for hb in range(0, tile_h, 8):
       x_htd = jnp.transpose(
           x_ref[pl.ds(tb, 8), pl.ds(hb, 8), :], (1, 0, 2)
       ).astype(jnp.float32)
+      g_htd = jnp.stack(
+          [
+              g_ref[pl.ds(tb, 8), pl.ds((hb + k) * dim, dim)]
+              for k in range(8)
+          ],
+          axis=0,
+      ).astype(jnp.float32)
+      rstd = jax.lax.rsqrt(
+          jnp.mean(x_htd * x_htd, axis=-1, keepdims=True) + eps
+      )
+      normed = (w * (x_htd * rstd)).astype(o_ref.dtype).astype(jnp.float32)
+      silu, _ = _silu_and_grad(g_htd)
+      out_htd = (normed * silu).astype(o_ref.dtype)
       for k in range(8):
-        col_off = (hb + k) * dim
-        x_td = x_htd[k]
-        rstd = jax.lax.rsqrt(
-            jnp.mean(x_td * x_td, axis=-1, keepdims=True) + eps
-        )
-        normed = (w * (x_td * rstd)).astype(o_ref.dtype).astype(jnp.float32)
-        g_td = g_ref[pl.ds(tb, 8), pl.ds(col_off, dim)].astype(jnp.float32)
-        silu, _ = _silu_and_grad(g_td)
-        o_ref[pl.ds(tb, 8), pl.ds(col_off, dim)] = (normed * silu).astype(
-            o_ref.dtype
-        )
+        o_ref[pl.ds(tb, 8), pl.ds((hb + k) * dim, dim)] = out_htd[k]
 
 
 def _bwd_2d_io_kernel(
-    eps, tile_t, tile_h, dim, x_ref, g_ref, w_ref, dy_ref, dx_ref, dg_ref, dw_ref
+    eps,
+    tile_t,
+    tile_h,
+    dim,
+    grid_t,
+    grid_h,
+    x_ref,
+    g_ref,
+    w_ref,
+    dy_ref,
+    dx_ref,
+    dg_ref,
+    dw_ref,
+    dw_scratch_ref,
 ):
-  w = w_ref[...]
-
-  @pl.when((pl.program_id(0) == 0) & (pl.program_id(1) == 0))
-  def _():
-    dw_ref[...] = jnp.zeros_like(dw_ref)
+  w = w_ref[...].reshape(1, 1, dim)
+  it = pl.program_id(0)
+  ih = pl.program_id(1)
 
   dw_acc = jnp.zeros((1, dim), jnp.float32)
   for tb in range(0, tile_t, 8):
@@ -359,29 +373,52 @@ def _bwd_2d_io_kernel(
       x_htd = jnp.transpose(
           x_ref[pl.ds(tb, 8), pl.ds(hb, 8), :], (1, 0, 2)
       ).astype(jnp.float32)
-      dx_chunks = []
+      g_htd = jnp.stack(
+          [
+              g_ref[pl.ds(tb, 8), pl.ds((hb + k) * dim, dim)]
+              for k in range(8)
+          ],
+          axis=0,
+      ).astype(jnp.float32)
+      dy_htd = jnp.stack(
+          [
+              dy_ref[pl.ds(tb, 8), pl.ds((hb + k) * dim, dim)]
+              for k in range(8)
+          ],
+          axis=0,
+      ).astype(jnp.float32)
+      rstd = jax.lax.rsqrt(
+          jnp.mean(x_htd * x_htd, axis=-1, keepdims=True) + eps
+      )
+      n = x_htd * rstd
+      scaled = (w * n).astype(x_ref.dtype).astype(jnp.float32)
+      silu, dsilu = _silu_and_grad(g_htd)
+      dg_htd = (dy_htd * scaled * dsilu).astype(dg_ref.dtype)
       for k in range(8):
-        col_off = (hb + k) * dim
-        x_td = x_htd[k]
-        g_td = g_ref[pl.ds(tb, 8), pl.ds(col_off, dim)].astype(jnp.float32)
-        dy_td = dy_ref[pl.ds(tb, 8), pl.ds(col_off, dim)].astype(jnp.float32)
-        rstd = jax.lax.rsqrt(
-            jnp.mean(x_td * x_td, axis=-1, keepdims=True) + eps
-        )
-        n = x_td * rstd
-        scaled = (w * n).astype(x_ref.dtype).astype(jnp.float32)
-        silu, dsilu = _silu_and_grad(g_td)
-        dg_ref[pl.ds(tb, 8), pl.ds(col_off, dim)] = (
-            dy_td * scaled * dsilu
-        ).astype(dg_ref.dtype)
-        d_scaled = dy_td * silu
-        dw_acc = dw_acc + jnp.sum(d_scaled * n, axis=0, keepdims=True)
-        dn = d_scaled * w
-        dx_td = rstd * (dn - n * jnp.mean(dn * n, axis=-1, keepdims=True))
-        dx_chunks.append(dx_td.astype(dx_ref.dtype))
-      dx_htd = jnp.stack(dx_chunks, axis=0)
+        dg_ref[pl.ds(tb, 8), pl.ds((hb + k) * dim, dim)] = dg_htd[k]
+      d_scaled = dy_htd * silu
+      dw_acc = dw_acc + jnp.sum(d_scaled * n, axis=(0, 1)).reshape(1, dim)
+      dn = d_scaled * w
+      dx_htd = (
+          rstd * (dn - n * jnp.mean(dn * n, axis=-1, keepdims=True))
+      ).astype(dx_ref.dtype)
       dx_ref[pl.ds(tb, 8), pl.ds(hb, 8), :] = jnp.transpose(dx_htd, (1, 0, 2))
-  dw_ref[...] += dw_acc
+
+  is_first = (it == 0) & (ih == 0)
+  is_last = (it == grid_t - 1) & (ih == grid_h - 1)
+  dw_acc_8 = jnp.broadcast_to(dw_acc, (8, dim))
+
+  @pl.when(is_first)
+  def _init_dw():
+    dw_scratch_ref[...] = dw_acc_8
+
+  @pl.when(~is_first)
+  def _accum_dw():
+    dw_scratch_ref[...] = dw_scratch_ref[...] + dw_acc_8
+
+  @pl.when(is_last)
+  def _store_dw():
+    dw_ref[...] = dw_scratch_ref[0:1, :]
 
 
 def rms_norm_gated_2d_io_fwd_jax(
@@ -426,20 +463,27 @@ def rms_norm_gated_2d_io_bwd_jax(
   tile_t, tile_h = _tile_th(
       t_dim, h_dim, dim, x.dtype, gate_2d.dtype, dy_2d.dtype
   )
+  grid_t, grid_h = t_dim // tile_t, h_dim // tile_h
   return pl.pallas_call(
-      lambda *refs: _bwd_2d_io_kernel(eps, tile_t, tile_h, dim, *refs),
-      grid=(t_dim // tile_t, h_dim // tile_h),
-      in_specs=[
-          pl.BlockSpec((tile_t, tile_h, dim), lambda it, ih: (it, ih, 0)),
-          pl.BlockSpec((tile_t, tile_h * dim), lambda it, ih: (it, ih)),
-          pl.BlockSpec((1, dim), lambda it, ih: (0, 0)),
-          pl.BlockSpec((tile_t, tile_h * dim), lambda it, ih: (it, ih)),
-      ],
-      out_specs=[
-          pl.BlockSpec((tile_t, tile_h, dim), lambda it, ih: (it, ih, 0)),
-          pl.BlockSpec((tile_t, tile_h * dim), lambda it, ih: (it, ih)),
-          pl.BlockSpec((1, dim), lambda it, ih: (0, 0)),
-      ],
+      lambda *refs: _bwd_2d_io_kernel(
+          eps, tile_t, tile_h, dim, grid_t, grid_h, *refs
+      ),
+      grid_spec=pltpu.PrefetchScalarGridSpec(
+          num_scalar_prefetch=0,
+          grid=(grid_t, grid_h),
+          in_specs=[
+              pl.BlockSpec((tile_t, tile_h, dim), lambda it, ih: (it, ih, 0)),
+              pl.BlockSpec((tile_t, tile_h * dim), lambda it, ih: (it, ih)),
+              pl.BlockSpec((1, dim), lambda it, ih: (0, 0)),
+              pl.BlockSpec((tile_t, tile_h * dim), lambda it, ih: (it, ih)),
+          ],
+          out_specs=[
+              pl.BlockSpec((tile_t, tile_h, dim), lambda it, ih: (it, ih, 0)),
+              pl.BlockSpec((tile_t, tile_h * dim), lambda it, ih: (it, ih)),
+              pl.BlockSpec((1, dim), lambda it, ih: (0, 0)),
+          ],
+          scratch_shapes=[pltpu.VMEM((8, dim), jnp.float32)],
+      ),
       out_shape=[
           jax.ShapeDtypeStruct(x.shape, x.dtype),
           jax.ShapeDtypeStruct(gate_2d.shape, gate_2d.dtype),

@@ -235,8 +235,8 @@ class DualScPinConfig:
         offload_small_ep_rs=config.offload_small_ep_rs,
         layout_pin=config.layout_pin,
         layout_pin_min_bytes=config.layout_pin_min_bytes,
-        ep_core_id=config.ep_core_id,
-        fsdp_core_id=config.fsdp_core_id,
+        ep_core_id=getattr(config, "ep_core_id", 0),
+        fsdp_core_id=getattr(config, "fsdp_core_id", 1),
     )
 
 

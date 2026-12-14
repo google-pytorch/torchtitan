@@ -388,6 +388,8 @@ def start_trainer(
       # variants can use the upstream-native ``config.build()`` construction
       # path.
       trainer = trainer_cls(train_config)
+      from torchtitan.experiments.tpu.graph_trainer import post_sched_pass  # pylint: disable=g-import-not-at-top
+      post_sched_pass.maybe_register(trainer)  # No-op unless TT_MAO_PASS=1.
       # Asked of the built model rather than wrapped around `parallelize_fn`:
       # graph-trainer recipes already carry their graph-specific model spec and
       # parallelize_fn, so the regular trainer wrapper above is not installed.

@@ -928,6 +928,20 @@ def construct_tpu_transform_passes(
                 ),
             )
         )
+    small_grad_bytes = config.compile.small_param_grad_bucket_max_input_bytes
+    if small_grad_bytes > 0:
+        # Before scan reduce-scatter bucketing: it takes the scan bodies'
+        # small gradient reductions out, and that pass buckets what is left.
+        from torchtitan.experiments.tpu.graph_trainer.passes.bucket_small_param_grads import (
+            apply_small_param_grad_bucketing_pass,
+        )
+
+        passes.append(
+            functools.partial(
+                apply_small_param_grad_bucketing_pass,
+                max_input_bytes=small_grad_bytes,
+            )
+        )
     bucket_bytes = config.compile.scan_bucket_reduce_scatter_max_input_bytes
     if bucket_bytes > 0:
         from torchtitan.experiments.tpu.graph_trainer.passes.bucket_reduce_scatters import (
@@ -975,18 +989,6 @@ def construct_tpu_transform_passes(
                 min_bytes=(
                     config.compile.scan_expert_all_gathers_under_attn_min_bytes
                 ),
-            )
-        )
-    small_grad_bytes = config.compile.small_param_grad_bucket_max_input_bytes
-    if small_grad_bytes > 0:
-        from torchtitan.experiments.tpu.graph_trainer.passes.bucket_small_param_grads import (
-            apply_small_param_grad_bucketing_pass,
-        )
-
-        passes.append(
-            functools.partial(
-                apply_small_param_grad_bucketing_pass,
-                max_input_bytes=small_grad_bytes,
             )
         )
     return passes

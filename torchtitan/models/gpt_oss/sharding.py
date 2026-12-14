@@ -18,6 +18,7 @@ from torchtitan.models.common.decoder_sharding import (
     set_gqa_inner_attention_local_spmd,
 )
 from torchtitan.models.common.moe_sharding import (
+    _expert_param_placement_dense_replicated,
     expert_param_placement_sparse,
     set_moe_block_padding_mask_sharding,
     set_moe_sharding_config,
@@ -119,15 +120,19 @@ def _set_gpt_oss_layer_sharding(
             enable_ep=enable_ep,
             enable_sp=enable_sp,
         )
-        if enable_ep:
-            layer_cfg.moe.routed_experts.inner_experts.sharding_config = ShardingConfig(
-                state_shardings={
-                    name: expert_param_placement_sparse()
-                    for name in (
-                        "mlp1_weight_EGD",
-                        "mlp1_bias_EG",
-                        "mlp2_weight_EDF",
-                        "mlp2_bias_ED",
-                    )
-                }
-            )
+        placement = (
+            expert_param_placement_sparse()
+            if enable_ep
+            else _expert_param_placement_dense_replicated()
+        )
+        layer_cfg.moe.routed_experts.inner_experts.sharding_config = ShardingConfig(
+            state_shardings={
+                name: placement
+                for name in (
+                    "mlp1_weight_EGD",
+                    "mlp1_bias_EG",
+                    "mlp2_weight_EDF",
+                    "mlp2_bias_ED",
+                )
+            }
+        )

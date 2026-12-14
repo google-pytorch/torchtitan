@@ -173,9 +173,16 @@ class Trainer(Configurable):
         # `models/qwen3/model.py`) needs batch sizes counted in samples, which
         # depend on the DP degree. The engine builds the mesh later, so resolve
         # the degrees from the config here (no mesh needed).
-        dims = ParallelDims.from_config(
-            config.parallelism, int(os.environ.get("WORLD_SIZE", "1"))
-        )
+        if config.comm.mode == "fake_backend":
+            ngpu_str = os.environ.get("NGPU")
+            if ngpu_str is None:
+                raise ValueError(
+                    f"NGPU environment variable must be set when using comm_mode={config.comm.mode}"
+                )
+            world_size = int(ngpu_str)
+        else:
+            world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        dims = ParallelDims.from_config(config.parallelism, world_size)
         dp_degree = dims.dp_replicate * dims.dp_shard
         max_context_length = config.training.max_context_length
         local_global_batch_size = (

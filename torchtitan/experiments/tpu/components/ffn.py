@@ -101,7 +101,7 @@ def _save_w13_placements(tensor: DTensor) -> tuple[Placement, ...]:
   has_dim1 = any(getattr(p, "dim", None) == 1 for p in tensor.placements)
   return tuple(
       Shard(1)
-      if isinstance(p, Shard) and p.dim == 0 and not has_dim1
+      if type(p) is Shard and p.dim == 0 and not has_dim1
       else Replicate()
       if getattr(p, "dim", None) == 0
       else p

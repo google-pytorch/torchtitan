@@ -131,6 +131,30 @@ def safe_gather_block_size(
   return max(1, min(requested_block_size, max_fit))
 
 
+def safe_gather_dequant_block_size(
+    hidden_dim: int,
+    in_itemsize: int,
+    out_itemsize: int,
+    requested_block_size: int = 1024,
+) -> int:
+  """Clamps ``gather_block_size`` for fused 2D-store FP8->BF16 dequant gather.
+
+  Uses exact ``in_itemsize + out_itemsize`` VMEM bytes per token (e.g. 1 + 2 =
+  3 B/elem = 24 KiB/token at D=8192) plus 1 MiB reserved for row-scale tiles,
+  allowing ``block_size = 1024`` (~49 MiB) on 64 MiB TPU7x VMEM.
+  """
+  vmem_budget = int(0.875 * pallas_vmem.vmem_limit_bytes()) - (1024 * 1024)
+  token_bytes = _token_vmem_bytes(hidden_dim, in_itemsize) + _token_vmem_bytes(
+      hidden_dim, out_itemsize
+  )
+  max_fit = max(0, vmem_budget) // (_RAGGED_GATHER_TC_NUM_BUFFERS * token_bytes)
+  if max_fit >= 1024:
+    max_fit = (max_fit // 1024) * 1024
+  elif max_fit >= 128:
+    max_fit = (max_fit // 128) * 128
+  return max(1, min(requested_block_size, max_fit))
+
+
 def roe_gather_out_2d(cap: int, itemsize: int, zero_pad_tail: bool) -> bool:
   """Whether the Ring-of-Experts gathers store straight into a 2D ``[cap, D]`` buffer.
 
@@ -520,7 +544,7 @@ def ragged_gather_tc(
                     scales_raw_vmem_ref.at[b_idx, pl.ds(0, length // 128), :],
                     scales_sem.at[b_idx],
                 ).wait()
-                scales_col_vmem_ref[b_idx, pl.ds(0, length), :] = (
+                scales_col_vmem_ref[pl.ds(0, length), :] = (
                     scales_raw_vmem_ref[
                         b_idx, pl.ds(0, length // 128), :
                     ].reshape(length, 1)
@@ -532,7 +556,7 @@ def ragged_gather_tc(
                 )
                 if use_fused_dequant:
                   assert scales_col_vmem_ref is not None
-                  s_tile = scales_col_vmem_ref[b_idx, pl.ds(r, row_tile), :]
+                  s_tile = scales_col_vmem_ref[pl.ds(r, row_tile), :]
                   return (slab.astype(jnp.float32) * s_tile).astype(
                       eff_out_dtype
                   )
@@ -660,7 +684,7 @@ def ragged_gather_tc(
         pltpu.VMEM((num_buffers, block_size, dim0, dim1), x.dtype),
         pltpu.VMEM((num_buffers, block_size, d_dim), eff_out_dtype),
         pltpu.VMEM((num_buffers, block_size // 128, 128), jnp.float32),
-        pltpu.VMEM((num_buffers, block_size, 1), jnp.float32),
+        pltpu.VMEM((block_size, 1), jnp.float32),
         pltpu.SMEM((idx_window,), indices.dtype),
         pltpu.SemaphoreType.DMA(()),
         pltpu.SemaphoreType.DMA((num_buffers,)),
@@ -719,9 +743,11 @@ def ragged_gather_tc(
   )(*call_args)
   if use_dequant and not use_fused_dequant:
     res_2d = res.reshape(max_out_tokens, d_dim)
-    res_2d = (
-        res_2d.astype(jnp.float32) * row_scales.astype(jnp.float32)[:, None]
-    ).astype(eff_out_dtype)
+    valid = jnp.arange(max_out_tokens, dtype=jnp.int32) < num_tokens
+    res_f32 = jnp.where(valid[:, None], res_2d.astype(jnp.float32), 0.0)
+    res_2d = (res_f32 * row_scales.astype(jnp.float32)[:, None]).astype(
+        eff_out_dtype
+    )
     return res_2d if out_2d else res_2d.reshape(max_out_tokens, dim0, dim1)
   if out_2d and not use_2d_store:
     return res.reshape(max_out_tokens, d_dim)
@@ -1612,17 +1638,14 @@ def _roe_gather_fwd_fp8_dequant(
         valid, x_all_scale_G.astype(jnp.float32)[safe_ids], 0.0
     )
   out_itemsize = 2  # bfloat16 output
-  if roe_gather_out_2d(cap, 1, zero_pad_tail) and cap % 1024 == 0:
-    eff_block = min(
-        gather_block_size,
-        safe_gather_block_size(
-            hidden_dim=d_dim,
-            itemsize=out_itemsize,
-            requested_block_size=gather_block_size,
-            out_2d=True,
-        ),
+  in_itemsize = jnp.dtype(x_all_q_GD.dtype).itemsize
+  if roe_gather_out_2d(cap, in_itemsize, zero_pad_tail) and cap % 1024 == 0:
+    eff_block = safe_gather_dequant_block_size(
+        hidden_dim=d_dim,
+        in_itemsize=in_itemsize,
+        out_itemsize=out_itemsize,
+        requested_block_size=max(gather_block_size, 1024),
     )
-    eff_block = (eff_block // 1024) * 1024 if eff_block >= 1024 else eff_block
     return ragged_gather_tc(
         x3d,
         token_ids_sorted_cap,

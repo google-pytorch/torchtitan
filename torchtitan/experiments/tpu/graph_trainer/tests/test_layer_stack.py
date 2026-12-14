@@ -1432,6 +1432,37 @@ class TestPrequantizedScanBody(unittest.TestCase):
         # The group's shards are quantized together, concatenated on the last axis.
         torch.testing.assert_close(seen["shard"], torch.cat([w1, w3], dim=-1))
 
+    def test_prequantized_body_passes_balancer_state(self):
+        stack = self._stack()
+        stack.balanced_moes = ["moe"]
+        seen = {}
+
+        def quantize(shard, all_gather):
+            return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
+
+        def body(carry, params):
+            seen["params"] = params
+            return carry + 1
+
+        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize)]
+        scan_body = stack._prequantized_scan_body(body, prequant)
+        bias = torch.randn(4)
+        slices = {
+            "mlp__w1": torch.randn(2, 3),
+            "mlp__w3": torch.randn(2, 5),
+            "moe__expert_bias_E": bias,
+        }
+        _, y = scan_body(torch.zeros(2), slices)
+
+        params = seen["params"]
+        # The row's bias goes in as is; the counter starts from fresh zeros.
+        self.assertIs(params["moe.expert_bias_E"], bias)
+        counts = params["moe.router.tokens_per_expert_E"]
+        torch.testing.assert_close(counts, torch.zeros(4))
+        # y is the counts the body wrote into, not the scalar placeholder.
+        self.assertEqual(set(y), {"moe.router.tokens_per_expert_E"})
+        self.assertIs(y["moe.router.tokens_per_expert_E"], counts)
+
 
 class TestPeriodicMoePipeline(unittest.TestCase):
     """Gating and safety checks for periodic 2-microbatch MoE pipelining."""

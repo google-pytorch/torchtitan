@@ -300,6 +300,64 @@ class _EpReduceScatter(torch.autograd.Function):
     return grad_in, None, None
 
 
+def _ep_all_gather_e5m2_rows(
+    operand: torch.Tensor, ep_mesh, pg
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """All-gathers each row of ``operand`` as plain e5m2 plus one FP32 scale.
+
+  Dim 1 of a 3D ``operand`` is padded to the FP8 row tile (32; D = 7168 gives
+  56) and stays padded: the SparseCore all-gather output then keeps layout
+  {2,1,0} (an unaligned dim 1 comes out {2,0,1} and XLA copies the buffer
+  back), and the dgrad kernel (`linear_bwd_gather.linear_bwd_dgrad_rs`) reads
+  whole tiles, so slicing the padding off would copy the whole buffer.
+  """
+  q, scale = fp8_token_rows.quantize_rows(operand.detach(), torch.float8_e5m2)
+  pad = -q.shape[1] % 32 if q.dim() == 3 else 0
+  if pad:
+    # Padded as bytes: torch_tpu cannot lower constant_pad_nd on float8.
+    q = F.pad(q.view(torch.uint8), (0, 0, 0, pad)).view(torch.float8_e5m2)
+  if q.device.type == "cpu":  # gloo has no float8 all-gather
+    rows = _ep_all_gather_impl(q.view(torch.uint8), ep_mesh, pg)
+    rows = rows.view(torch.float8_e5m2)
+  else:
+    rows = _ep_all_gather_impl(q, ep_mesh, pg)
+  return rows, _ep_all_gather_impl(scale, ep_mesh, pg)
+
+
+class _EpReduceScatterE5m2GradCarriers(torch.autograd.Function):
+  """``_EpReduceScatter`` whose gradient goes to the fused combine's carriers.
+
+  ``grad_rows`` and ``grad_scale`` come from `fp8_swiglu_combine_pallas_2d`
+  with ``fp8_grad_tokens``: their forward values are never read; their
+  gradients are dY all-gathered as e5m2 rows (dim 1 padded) and scales
+  (``_ep_all_gather_e5m2_rows``), not dequantized, because the combine's
+  dgrad kernel dequantizes them itself. ``operand`` gets no gradient.
+  """
+
+  @staticmethod
+  def forward(
+      ctx,
+      operand: torch.Tensor,
+      ep_mesh,
+      pg,
+      grad_rows: torch.Tensor,
+      grad_scale: torch.Tensor,
+  ) -> torch.Tensor:
+    del grad_rows, grad_scale
+    ctx.set_materialize_grads(False)
+    ctx.ep_mesh = ep_mesh
+    ctx.pg = pg
+    return _ep_reduce_scatter_sum_impl(operand, ep_mesh, pg)
+
+  @staticmethod
+  @once_differentiable
+  def backward(ctx, grad_out: torch.Tensor | None):
+    if grad_out is None or not ctx.needs_input_grad[3]:
+      return None, None, None, None, None
+    rows_all, scale_all = _ep_all_gather_e5m2_rows(grad_out, ctx.ep_mesh, ctx.pg)
+    return None, None, None, rows_all, scale_all
+
+
 def _receive_buffer(
     src: torch.Tensor, output_rows: int, uninitialized: bool
 ) -> torch.Tensor:
@@ -1070,6 +1128,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # HBM. dY is quantized to e5m2 per 256-row tile (power-of-two scale)
     # instead of per row / per column, so gradients change slightly.
     roe_fp8_fused_bwd_gather: bool = False
+    # With roe_fp8_fused_bwd_gather, the combine reduce-scatter's backward
+    # all-gathers dY as e5m2 rows with one FP32 scale per row (half the bytes
+    # of BF16) and the W2 dgrad kernel dequantizes them itself. Changes the
+    # gradients (FP8 rounding), so off by default.
+    roe_fp8_grad_tokens: bool = False
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
     # values up to FP32 summation order: combine's argsort orders each token's
@@ -1170,6 +1233,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_fp8_fused_bwd_gather = config.roe_fp8_fused_bwd_gather
     if self.roe_fp8_fused_bwd_gather and not self.roe_fp8_fused_combine:
       raise ValueError("roe_fp8_fused_bwd_gather requires roe_fp8_fused_combine")
+    self.roe_fp8_grad_tokens = config.roe_fp8_grad_tokens
+    if self.roe_fp8_grad_tokens and not self.roe_fp8_fused_bwd_gather:
+      raise ValueError("roe_fp8_grad_tokens requires roe_fp8_fused_bwd_gather")
     self.reuse_inverse_perm = config.reuse_inverse_perm
     self.bf16_combine = config.bf16_combine
     self.ragged_uninitialized_buffers = config.ragged_uninitialized_buffers
@@ -2026,10 +2092,23 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
 
   def combine_roe_rs(
       self,
-      partial_GD: torch.Tensor | None,
+      partial_GD: torch.Tensor | tuple[torch.Tensor, ...] | None,
       x_TD: torch.Tensor,
   ) -> torch.Tensor:
-    """Pure-collective RoE combine stage: reduce-scatter pre-reduced `[G, D]`."""
+    """Pure-collective RoE combine stage: reduce-scatter pre-reduced `[G, D]`.
+
+    ``partial_GD`` may be the partial followed by its two gradient carriers
+    (roe_fp8_grad_tokens; see ``_EpReduceScatterE5m2GradCarriers``).
+    """
+    if isinstance(partial_GD, tuple):
+      partial_GD, grad_rows, grad_scale = partial_GD
+      assert self.ep_mesh is not None
+      with maybe_set_sparse_mesh():
+        pg = self.ep_mesh.get_group()
+        out_TD = _EpReduceScatterE5m2GradCarriers.apply(
+            partial_GD, self.ep_mesh, pg, grad_rows, grad_scale
+        )
+        return out_TD.reshape(x_TD.shape)
     if partial_GD is None:
       return x_TD.new_zeros(x_TD.shape)
     assert self.ep_mesh is not None
@@ -2887,6 +2966,7 @@ class TpuRoutedExperts(RoutedExperts):
               else None
           ),
           self.token_dispatcher.roe_fp8_fused_bwd_gather,
+          self.token_dispatcher.roe_fp8_grad_tokens,
       )
     routed_output_RD = self.ep_experts_stage(
         routed_input_RD,

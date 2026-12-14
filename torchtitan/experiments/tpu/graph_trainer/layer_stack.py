@@ -1535,7 +1535,8 @@ class LayerStack:
                 names = [f"{path}.{w}" if path else w for w in weights]
                 keys = [key_for(n) for n in names]
                 specs = [self.fsdp_plan.get(k) if k else None for k in keys]
-                ok = all(
+                # An empty group would pass `all` vacuously and index specs[0].
+                ok = bool(names) and all(
                     k is not None
                     and not flattened(n, k)
                     and s is not None

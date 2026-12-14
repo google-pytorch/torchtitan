@@ -492,6 +492,7 @@ class TestMoE(unittest.TestCase):
                 num_experts=4,
                 top_k=2,
                 param_init={},
+                comm_backend="standard",
             ),
         )
         set_moe_sharding_config(moe_config, enable_ep=False, enable_sp=False)
@@ -523,7 +524,7 @@ class TestMoE(unittest.TestCase):
             )
         try:
             parallel_dims = ParallelDims.from_config(cfg.parallelism, 1)
-            parallel_dims.build_mesh("cpu")
+            parallel_dims.build_mesh()
             with torch.device("meta"):
                 model = cfg.model.build()
             model.parallelize(

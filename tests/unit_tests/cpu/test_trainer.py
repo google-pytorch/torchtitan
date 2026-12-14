@@ -1044,7 +1044,10 @@ def test_training_engine_allows_config_without_metrics():
     class _StopAfterMetrics(Exception):
         pass
 
-    fake_model = MagicMock()
+    class _FakeModel(MagicMock):
+        state_dict_adapter_cls = None
+
+    fake_model = _FakeModel()
     fake_model.parallelize.return_value = fake_model
     fake_model.to_empty.side_effect = _StopAfterMetrics
     model_cfg = SimpleNamespace(

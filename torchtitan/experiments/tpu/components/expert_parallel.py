@@ -132,6 +132,8 @@ def use_expert_parallel(
       and feeding them to the FP8 W1/W3 GEMM
       (``TpuAllToAllTokenDispatcher.Config.ep_quantize_ragged_all_to_all``).
       Needs ``use_fp8_grouped_mm`` on the routed experts (raises otherwise).
+      Experts with ``fp8_w13_fused_lhs_quant`` get the same warning as for
+      ``quantize_token_all_gather``.
   """
   if ep_degree > 1 and router_vpu_gather is not None:
     for _, router, parent, field_name in list(
@@ -259,23 +261,31 @@ def use_expert_parallel(
               f"{flag_name} requires use_fp8_grouped_mm=True"
               " on TpuGroupedExperts"
           )
+        quantized_flag = (
+            "ep_quantize_token_all_gather"
+            if ep_dispatcher.ep_quantize_token_all_gather
+            else "ep_quantize_ragged_all_to_all"
+            if ep_dispatcher.ep_quantize_ragged_all_to_all
+            else None
+        )
         if (
-            ep_dispatcher.ep_quantize_token_all_gather
+            quantized_flag is not None
             and isinstance(parent, TpuRoutedExperts.Config)
             and getattr(parent.inner_experts, "fp8_w13_fused_lhs_quant", False)
             and not warned_fused_lhs
         ):
-          # A warning, not an error: the quantized gather already removes the
-          # standalone quantization passes over the routed rows that
+          # A warning, not an error: the quantized dispatch already removes
+          # the standalone quantization passes over the routed rows that
           # fp8_w13_fused_lhs_quant exists to remove, and per-row scales are
           # the FP8 experts' default (fused_lhs_quant=False) numerics. FP8
           # recipes that turn fused_lhs_quant on keep working with the flag.
           warned_fused_lhs = True
           logger.warning(
-              "ep_quantize_token_all_gather with fp8_w13_fused_lhs_quant:"
-              " W1/W3 take the all-gathered e4m3 rows with one scale per row"
-              " (as with fp8_w13_fused_lhs_quant=False) instead of quantizing"
-              " BF16 rows in-kernel with a scale per 512-wide K block."
+              "%s with fp8_w13_fused_lhs_quant: W1/W3 take the dispatched"
+              " e4m3 rows with one scale per row (as with"
+              " fp8_w13_fused_lhs_quant=False) instead of quantizing BF16 rows"
+              " in-kernel with a scale per 512-wide K block.",
+              quantized_flag,
           )
         if isinstance(parent, TpuRoutedExperts.Config) and (
             parent.scale_before_down_proj

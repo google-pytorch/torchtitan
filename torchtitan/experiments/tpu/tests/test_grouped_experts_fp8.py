@@ -300,9 +300,21 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     self.assertEqual(warning.call_count, 1)
     self.assertIn("fp8_w13_fused_lhs_quant", warning.call_args[0][0])
     self.assertIn("512", warning.call_args[0][0])
+    self.assertEqual(warning.call_args[0][1], "ep_quantize_token_all_gather")
     for routed in cfg.layers:
       self.assertTrue(routed.token_dispatcher.ep_quantize_token_all_gather)
       self.assertTrue(routed.inner_experts.fp8_w13_fused_lhs_quant)
+
+    # The quantized ragged all-to-all dispatch takes the same rows.
+    with mock.patch.object(expert_parallel.logger, "warning") as warning:
+      expert_parallel.use_expert_parallel(
+          model(fused_lhs_quant=True),
+          ep_degree=2,
+          ep_transport="ragged_all_to_all",
+          quantize_ragged_all_to_all=True,
+      )
+    self.assertEqual(warning.call_count, 1)
+    self.assertEqual(warning.call_args[0][1], "ep_quantize_ragged_all_to_all")
 
     # Neither the flag alone nor fused_lhs_quant alone warns.
     for fused_lhs_quant, quantize in ((False, True), (True, False)):

@@ -1778,6 +1778,32 @@ def fp8_swiglu_segment_matmul_pallas_2d(
     return out
 
 
+def _check_bwd_gather_shapes(size_f: int, size_d: int) -> None:
+    """Raise if `swiglu_rs_w2_bwd_gather`'s kernels (default tiles) cannot take
+    W2 ``[E, F, D]``; mirrors the checks in `linear_bwd_dgrad_rs` and
+    `linear_bwd_wgrad`."""
+    lanes = linear_bwd_gather.LANES
+    dgrad = linear_bwd_gather.DEFAULT_DGRAD_TILES
+    tile_k = min(dgrad.tile_k, size_d)
+    tile_d0 = tile_k // lanes
+    tile_n = min(dgrad.tile_n, size_f)
+    tile_d = min(linear_bwd_gather.DEFAULT_WGRAD_TILES.tile_d, size_d)
+    if (
+        size_d % tile_k
+        or tile_d0 % 2
+        or (tile_d0 % 8 and tile_k != size_d)
+        or size_f % tile_n
+        or tile_n % lanes
+        or size_d % tile_d
+        or tile_d % lanes
+        or size_f % linear_bwd_gather._ZERO_ROWS
+    ):
+        raise ValueError(
+            f"fused_bwd_gather does not support W2 with F={size_f}, D={size_d}"
+            f" (dgrad tile_n {tile_n}, tile_k {tile_k}; wgrad tile_d {tile_d})."
+        )
+
+
 def fp8_swiglu_combine_pallas_2d(
     gate_up: torch.Tensor,
     rhs: torch.Tensor,
@@ -1807,6 +1833,9 @@ def fp8_swiglu_combine_pallas_2d(
     gather inside the W2 dgrad kernel, dY scaled per 256-row tile; the tilings
     are then unused).
     """
+    if fused_bwd_gather:
+        # Fail here, not one step later in the backward.
+        _check_bwd_gather_shapes(rhs_q.shape[1], rhs_q.shape[2])
     y, *_ = _fp8_swiglu_rs_combine_fwd(
         gate_up,
         row_scale.float(),

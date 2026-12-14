@@ -399,7 +399,7 @@ def _indexer_score_chunk_kernel(
     k_ref,          # [bkv, D] matching q.dtype
     seg_k_ref,      # [1, bkv] i32
     pos_k_ref,      # [1, bkv] i32
-    *tail_refs,     # optional k_scale_ref [1, bkv] f32, then out_score_ref [bq, bkv] f32
+    *tail_refs,     # optional seg_q_hi_ref [bq, 1] i32, optional k_scale_ref [1, bkv] f32, then out_score_ref [bq, bkv] f32
     h_idx: int,
     d_idx: int,
     bq: int,
@@ -407,13 +407,21 @@ def _indexer_score_chunk_kernel(
     causal: bool,
     has_k_scale: bool,
     use_transposed_w: bool,
+    has_seg_q_hi: bool = False,
 ) -> None:
   """Computes one ``[bq, bkv]`` causal+doc masked Lightning Indexer score tile."""
+  idx_tail = 0
+  if has_seg_q_hi:
+    seg_q_hi_ref = tail_refs[idx_tail]
+    idx_tail += 1
+  else:
+    seg_q_hi_ref = None
   if has_k_scale:
-    k_scale_ref, out_score_ref = tail_refs
+    k_scale_ref = tail_refs[idx_tail]
+    idx_tail += 1
   else:
     k_scale_ref = None
-    (out_score_ref,) = tail_refs
+  out_score_ref = tail_refs[idx_tail]
 
   qi = pl.program_id(0)
   kj = pl.program_id(1)
@@ -473,13 +481,29 @@ def _indexer_score_chunk_kernel(
       assert k_scale_ref is not None
       score_tile = score_tile * k_scale_ref[...]
 
-    valid = seg_q_ref[...] == seg_k_ref[...]
+    seg_q_lo = seg_q_ref[...]
+    seg_k_v = seg_k_ref[...]
+    if has_seg_q_hi:
+      assert seg_q_hi_ref is not None
+      seg_q_hi = seg_q_hi_ref[...]
+      valid = (seg_k_v >= seg_q_lo) & (seg_k_v <= seg_q_hi)
+    else:
+      seg_q_hi = seg_q_lo
+      valid = seg_q_lo == seg_k_v
     if causal:
       valid = valid & (pos_q_ref[...] >= pos_k_ref[...])
     # Canonicalize -0.0 -> +0.0 so bitwise SparseCore top-k treats +/-0.0 identically.
     score_canon = jnp.where(
         score_tile == jnp.float32(0.0), jnp.float32(0.0), score_tile
     )
+    if has_seg_q_hi:
+      # On a multi-doc boundary block (seg_q_hi > seg_q_lo), force-select the
+      # <= (block_size - 1) new-document intra-block keys so every token in the
+      # newer document retains its causal self-key without starving the older doc.
+      boost = valid & (seg_q_hi > seg_q_lo) & (seg_k_v > seg_q_lo)
+      score_canon = jnp.where(
+          boost, jnp.float32(jnp.finfo(jnp.float32).max), score_canon
+      )
     out_score_ref[...] = jnp.where(valid, score_canon, jnp.float32(-jnp.inf))
 
   @pl.when(~active)
@@ -545,6 +569,7 @@ def indexer_score_chunk_pallas(
     bq: int,
     bkv: int,
     causal: bool = True,
+    seg_q_hi_col: jax.Array | None = None,  # [q_chunk, 1] i32
     k_scale_row: jax.Array | None = None,  # [1, S] f32
     vmem_limit_bytes: int | None = None,
     interpret: bool = False,
@@ -554,11 +579,15 @@ def indexer_score_chunk_pallas(
   n_q = q_chunk // bq
   s, d_idx = k_seq.shape
   n_kv = s // bkv
+  has_seg_q_hi = seg_q_hi_col is not None
   has_k_scale = k_scale_row is not None
 
-  q_seg_blks = seg_q_col.reshape(n_q, bq)
-  q_seg_min = jnp.min(q_seg_blks, axis=-1)
-  q_seg_max = jnp.max(q_seg_blks, axis=-1)
+  q_seg_lo_blks = seg_q_col.reshape(n_q, bq)
+  q_seg_min = jnp.min(q_seg_lo_blks, axis=-1)
+  q_seg_hi_blks = (
+      seg_q_hi_col.reshape(n_q, bq) if has_seg_q_hi else q_seg_lo_blks
+  )
+  q_seg_max = jnp.max(q_seg_hi_blks, axis=-1)
   if causal:
     q_pos_max = jnp.max(pos_q_col.reshape(n_q, bq), axis=-1)
   else:
@@ -601,6 +630,10 @@ def indexer_score_chunk_pallas(
       pl.BlockSpec((1, bkv), lambda qi, kj, qt, kt: (0, _kv_idx(qi, kj, qt, kt))),
   ]
   extra_inputs: list[jax.Array] = []
+  if has_seg_q_hi:
+    assert seg_q_hi_col is not None
+    in_specs.append(pl.BlockSpec((bq, 1), lambda qi, kj, *_: (qi, 0)))
+    extra_inputs.append(seg_q_hi_col)
   if has_k_scale:
     assert k_scale_row is not None
     in_specs.append(
@@ -625,6 +658,7 @@ def indexer_score_chunk_pallas(
       causal=causal,
       has_k_scale=has_k_scale,
       use_transposed_w=use_transposed_w,
+      has_seg_q_hi=has_seg_q_hi,
   )
 
   if vmem_limit_bytes is None:
@@ -764,6 +798,7 @@ def indexer_topk_fwd_chunked_pallas(
     *,
     topk: int,
     k_segment_ids: jax.Array | None = None,
+    q_segment_ids_hi: jax.Array | None = None,
     q_positions: jax.Array | None = None,
     k_positions: jax.Array | None = None,
     k_scale: jax.Array | None = None,
@@ -858,6 +893,11 @@ def indexer_topk_fwd_chunked_pallas(
   q_chunks = q_in.reshape(b * n_qc, qc, h_idx * d_idx)
   w_chunks = w_in.reshape(b * n_qc, qc, h_idx)
   seg_q_chunks = q_seg.reshape(b * n_qc, qc, 1)
+  seg_q_hi_chunks = (
+      None
+      if q_segment_ids_hi is None
+      else q_segment_ids_hi.astype(jnp.int32).reshape(b * n_qc, qc, 1)
+  )
   pos_q_chunks = q_pos.reshape(b * n_qc, qc, 1)
 
   k_seg_blks = k_seg.reshape(b, n_kv, bkv)
@@ -879,7 +919,12 @@ def indexer_topk_fwd_chunked_pallas(
     bi = ci // n_qc
     q_seg_blks = seg_q_chunks[ci].reshape(n_q, bq)
     q_seg_min = jnp.min(q_seg_blks, axis=-1)
-    q_seg_max = jnp.max(q_seg_blks, axis=-1)
+    q_seg_hi_blks = (
+        q_seg_blks
+        if seg_q_hi_chunks is None
+        else seg_q_hi_chunks[ci].reshape(n_q, bq)
+    )
+    q_seg_max = jnp.max(q_seg_hi_blks, axis=-1)
     live_mat = (k_seg_max_all[bi][None, :] >= q_seg_min[:, None]) & (
         k_seg_min_all[bi][None, :] <= q_seg_max[:, None]
     )
@@ -902,6 +947,7 @@ def indexer_topk_fwd_chunked_pallas(
   def _score_chunk(ci: jax.Array | int) -> jax.Array:
     bi = ci // n_qc
     k_sc_row = None if k_sc_in is None else k_sc_in[bi][None, :]
+    seg_q_hi_c = None if seg_q_hi_chunks is None else seg_q_hi_chunks[ci]
     return indexer_score_chunk_pallas(
         q_chunks[ci],
         w_chunks[ci],
@@ -917,6 +963,7 @@ def indexer_topk_fwd_chunked_pallas(
         bq=bq,
         bkv=bkv,
         causal=causal,
+        seg_q_hi_col=seg_q_hi_c,
         k_scale_row=k_sc_row,
         vmem_limit_bytes=eff_vmem,
         interpret=interpret,
@@ -1606,6 +1653,7 @@ def indexer_topk_fwd_pallas(
     *,
     topk: int,
     k_segment_ids: jax.Array | None = None,
+    q_segment_ids_hi: jax.Array | None = None,
     q_positions: jax.Array | None = None,
     k_positions: jax.Array | None = None,
     k_scale: jax.Array | None = None,
@@ -1696,6 +1744,113 @@ def indexer_topk_fwd_pallas(
   )
 
 
+def indexer_block_shared_topk_fwd_pallas(
+    q: jax.Array,             # [B, T, H_idx, D_idx]
+    k: jax.Array,             # [B, S, D_idx]
+    w: jax.Array,             # [B, T, H_idx]
+    segment_ids: jax.Array,   # [B, T] int32
+    *,
+    topk: int,
+    block_size: int,
+    k_segment_ids: jax.Array | None = None,
+    q_positions: jax.Array | None = None,
+    k_positions: jax.Array | None = None,
+    use_fp8: bool = False,
+    causal: bool = True,
+    q_chunk_size: int | None = None,
+    block_q: int = 256,
+    block_kv: int | None = None,
+    use_sc_topk: bool | None = None,
+    vmem_limit_bytes: int | None = None,
+    interpret: bool = False,
+) -> jax.Array:
+  """Pooled-query Block-Shared Lightning Indexer returning ``[B, T//block_size, K]``.
+
+  Pools ``(q, w)`` across every contiguous ``block_size`` query group before
+  computing relevance scores and SparseCore Top-K (cutting TC score ops and SC
+  Top-K rows by ``block_size``x). On multi-document boundary blocks
+  (``qs_hi > qs_lo``), keys from newer documents in the block are
+  force-prioritized during top-k selection so every token in the newer document
+  retains its causal self-key; per-query causal/doc masking inside downstream
+  attention prevents any cross-document leakage.
+  """
+  if block_size < 2 or block_size > 32 or (block_size & (block_size - 1)) != 0:
+    raise ValueError(
+        f"block_size must be a power of 2 in [2, 32], got {block_size}."
+    )
+  if q.ndim != 4:
+    raise ValueError(f"Expected 4D q [B, T, H, D], got {q.shape}.")
+  b, t, h_idx, d_idx = q.shape
+  s = k.shape[1]
+  if t % block_size != 0:
+    raise ValueError(
+        f"Query length T ({t}) must be divisible by block_size ({block_size})."
+    )
+  nb = t // block_size
+  q_pos = (
+      jnp.broadcast_to(jnp.arange(t, dtype=jnp.int32)[None, :], (b, t))
+      if q_positions is None
+      else q_positions.astype(jnp.int32)
+  )
+  k_pos = (
+      jnp.broadcast_to(jnp.arange(s, dtype=jnp.int32)[None, :], (b, s))
+      if k_positions is None
+      else k_positions.astype(jnp.int32)
+  )
+  q_seg = segment_ids.astype(jnp.int32)
+  k_seg = q_seg if k_segment_ids is None else k_segment_ids.astype(jnp.int32)
+
+  q_pool = jnp.mean(
+      q.reshape(b, nb, block_size, h_idx, d_idx).astype(jnp.float32), axis=2
+  ).astype(q.dtype)
+  w_pool = jnp.mean(
+      w.reshape(b, nb, block_size, h_idx).astype(jnp.float32), axis=2
+  )
+  qp_max = jnp.max(q_pos.reshape(b, nb, block_size), axis=2)
+  qs_blk = q_seg.reshape(b, nb, block_size)
+  qs_lo = jnp.min(qs_blk, axis=2)
+  qs_hi = jnp.max(qs_blk, axis=2)
+
+  # Pad pooled rows up to a valid Mosaic sublane multiple (8 for bf16/f32, 32
+  # for fp8) on tiny unit-test shapes where T // block_size < min_sublanes.
+  min_sublanes = 32 if use_fp8 else 8
+  pad_nb = ((nb + min_sublanes - 1) // min_sublanes) * min_sublanes
+  if pad_nb > nb:
+    p = pad_nb - nb
+    q_pool = jnp.pad(q_pool, ((0, 0), (0, p), (0, 0), (0, 0)))
+    w_pool = jnp.pad(w_pool, ((0, 0), (0, p), (0, 0)))
+    qp_max = jnp.pad(qp_max, ((0, 0), (0, p)), constant_values=jnp.int32(-1))
+    qs_lo = jnp.pad(qs_lo, ((0, 0), (0, p)), constant_values=jnp.int32(-2))
+    qs_hi = jnp.pad(qs_hi, ((0, 0), (0, p)), constant_values=jnp.int32(-2))
+
+  eff_sc = (
+      _can_use_sc_topk(s, topk, interpret=interpret, use_sparse_core=True)
+      if use_sc_topk is None
+      else use_sc_topk
+  )
+  topk_block, _ = indexer_topk_fwd_chunked_pallas(
+      q_pool,
+      k,
+      w_pool,
+      qs_lo,
+      topk=topk,
+      k_segment_ids=k_seg,
+      q_segment_ids_hi=qs_hi,
+      q_positions=qp_max,
+      k_positions=k_pos,
+      use_fp8=use_fp8,
+      causal=causal,
+      q_chunk_size=q_chunk_size,
+      block_q=min(block_q, pad_nb),
+      block_kv=block_kv,
+      return_scores=False,
+      use_sc_topk=eff_sc,
+      vmem_limit_bytes=vmem_limit_bytes,
+      interpret=interpret,
+  )
+  return topk_block[:, :nb, :]
+
+
 # -----------------------------------------------------------------------------
 # PyTorch jax_op registration & detached forward wrapper.
 # -----------------------------------------------------------------------------
@@ -1755,6 +1910,36 @@ def _jax_indexer_topk_cp_detached(
   )
 
 
+def _jax_indexer_block_shared_topk(
+    q_idx: jax.Array,
+    k_idx: jax.Array,
+    w_idx: jax.Array,
+    q_segment_ids: jax.Array,
+    k_segment_ids: jax.Array,
+    q_positions: jax.Array,
+    k_positions: jax.Array,
+    topk: int,
+    block_size: int,
+    block_q: int,
+    block_kv: int,
+    use_fp8: bool,
+) -> jax.Array:
+  return indexer_block_shared_topk_fwd_pallas(
+      q_idx,
+      k_idx,
+      w_idx,
+      q_segment_ids,
+      topk=topk,
+      block_size=block_size,
+      k_segment_ids=k_segment_ids,
+      q_positions=q_positions,
+      k_positions=k_positions,
+      use_fp8=use_fp8,
+      block_q=block_q,
+      block_kv=block_kv,
+  )
+
+
 indexer_topk_detached_op: torch._library.custom_ops.CustomOpDef = pallas.jax_op(
     "pallas::lightning_indexer_topk_detached", _jax_indexer_topk_detached
 )
@@ -1762,6 +1947,12 @@ indexer_topk_cp_detached_op: torch._library.custom_ops.CustomOpDef = (
     pallas.jax_op(
         "pallas::lightning_indexer_topk_cp_detached",
         _jax_indexer_topk_cp_detached,
+    )
+)
+indexer_block_shared_topk_op: torch._library.custom_ops.CustomOpDef = (
+    pallas.jax_op(
+        "pallas::lightning_indexer_block_shared_topk",
+        _jax_indexer_block_shared_topk,
     )
 )
 
@@ -1841,12 +2032,72 @@ def tpu_indexer_topk_detached(
     )
 
 
+def tpu_indexer_block_shared_topk_detached(
+    q_idx: torch.Tensor,
+    k_idx: torch.Tensor,
+    w_idx: torch.Tensor,
+    segment_ids: torch.Tensor,
+    *,
+    topk: int,
+    block_size: int,
+    k_segment_ids: torch.Tensor | None = None,
+    q_positions: torch.Tensor | None = None,
+    k_positions: torch.Tensor | None = None,
+    use_fp8: bool = False,
+    block_q: int = 256,
+    block_kv: int | None = None,
+) -> torch.Tensor:
+  """Detached pooled-query Block-Shared Indexer returning ``topk_block``."""
+  b, t_len = q_idx.shape[0], q_idx.shape[1]
+  s_len = k_idx.shape[1]
+  nb = t_len // block_size
+  bq = min(block_q, max(8, nb))
+  eff_bkv = (
+      (1024 if s_len >= 8192 and s_len % 1024 == 0 else min(512, s_len))
+      if block_kv is None
+      else min(block_kv, s_len)
+  )
+  k_seg = segment_ids if k_segment_ids is None else k_segment_ids
+  q_pos = (
+      torch.arange(t_len, device=q_idx.device, dtype=torch.int32)
+      .unsqueeze(0)
+      .expand(b, t_len)
+      if q_positions is None
+      else q_positions
+  )
+  k_pos = (
+      torch.arange(s_len, device=k_idx.device, dtype=torch.int32)
+      .unsqueeze(0)
+      .expand(b, s_len)
+      if k_positions is None
+      else k_positions
+  )
+  with torch.no_grad(), spmd.no_typecheck():
+    return indexer_block_shared_topk_op(
+        q_idx.detach().contiguous(),
+        k_idx.detach().contiguous(),
+        w_idx.detach().float().contiguous(),
+        segment_ids.detach().to(torch.int32).contiguous(),
+        k_seg.detach().to(torch.int32).contiguous(),
+        q_pos.detach().to(torch.int32).contiguous(),
+        k_pos.detach().to(torch.int32).contiguous(),
+        int(topk),
+        int(block_size),
+        int(bq),
+        int(eff_bkv),
+        bool(use_fp8),
+    )
+
+
 __all__ = [
+    "indexer_block_shared_topk_fwd_pallas",
+    "indexer_block_shared_topk_op",
     "indexer_score_chunk_pallas",
     "indexer_topk_cp_detached_op",
     "indexer_topk_detached_op",
     "indexer_topk_fwd_chunked_pallas",
     "indexer_topk_fwd_pallas",
+    "tpu_indexer_block_shared_topk_detached",
     "tpu_indexer_topk_detached",
 ]
 

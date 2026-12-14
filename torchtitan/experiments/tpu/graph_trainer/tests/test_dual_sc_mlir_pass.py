@@ -758,6 +758,47 @@ class DualScMlirPassTest(unittest.TestCase):
       cfg = json.loads(ir.StringAttr(attrs["backend_config"]).value)
       self.assertEqual(cfg["sparse_core_config"]["core_ids"], [0])
 
+  def test_group_small_ep_rs_keeps_layout_pins(self):
+    # Rank-3 [1, 1024, 1024] operand so the large op qualifies for layout_pin.
+    ep_rg = ", ".join(str(i) for i in range(16))
+
+    def rs(name, arg, handle, dtype, in_shape, out_shape):
+      return (
+          f'    {name} = "stablehlo.reduce_scatter"({arg}) <{{'
+          f"channel_handle = #stablehlo.channel_handle<handle = {handle}, type = 1>, "
+          f"replica_groups = dense<[[{ep_rg}]]> : tensor<1x16xi64>, "
+          "scatter_dimension = 1 : i64, use_global_device_ids}> ({\n"
+          f"    ^bb0(%a: tensor<{dtype}>, %b: tensor<{dtype}>):\n"
+          f"      %c = stablehlo.add %a, %b : tensor<{dtype}>\n"
+          f"      stablehlo.return %c : tensor<{dtype}>\n"
+          f"    }}) : (tensor<{in_shape}x{dtype}>) -> tensor<{out_shape}x{dtype}>\n"
+      )
+
+    mlir = (
+        "module @test {\n"
+        "  func.func public @main(%arg0: tensor<1x2048x1024xbf16>, "
+        "%arg1: tensor<1x1024x10xf32>) -> "
+        "(tensor<1x128x1024xbf16>, tensor<1x64x10xf32>) {\n"
+        + rs("%0", "%arg1", 1, "f32", "1x1024x10", "1x64x10")
+        + rs("%1", "%arg0", 2, "bf16", "1x2048x1024", "1x128x1024")
+        + "    return %1, %0 : tensor<1x128x1024xbf16>, tensor<1x64x10xf32>\n"
+        "  }\n"
+        "}\n"
+    )
+    cfg = _MOD.DualScPinConfig(
+        ep_group_size=16,
+        fsdp_group_sizes=frozenset({8}),
+        min_bytes=64 * 1024,
+        group_small_ep_rs=True,
+        layout_pin="outer",
+        layout_pin_min_bytes=1024,
+    )
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(mlir, config=cfg)
+    self.assertEqual(stats["sc0_grouped_small_ep_rs"], 1)
+    self.assertEqual(stats["layout_pinned"], 1)
+    self.assertEqual(rewritten.count("@LayoutConstraint"), 2)
+    _parse_and_verify(rewritten)
+
   def test_group_small_ep_rs_skips_when_large_depends_on_small(self):
     mlir = self._grouping_mlir(small_user_before_large=True)
     rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(

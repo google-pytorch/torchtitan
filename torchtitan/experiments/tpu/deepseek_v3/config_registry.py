@@ -1173,3 +1173,27 @@ def deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy_oq_mao() -> (
   return _with_max_async_overlap(
       deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy_oq()
   )
+
+
+def _with_gather_unpack(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
+  """The routed e4m3 tokens gathered and unpacked by one kernel."""
+  config.tpu_config.ep_roe_fp8_gather_unpack = True
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_stack1_fp8bwd_rsm_fp8dy_oq_mao_gu() -> (
+    TpuGraphTrainer.Config
+):
+  """``..._stack1_fp8bwd_rsm_fp8dy_oq_mao`` with ``_with_gather_unpack``."""
+  return _with_gather_unpack(
+      deepseek_v3_671b_fsdp_scan_ep16_4x8x8_stack1_fp8bwd_rsm_fp8dy_oq_mao()
+  )
+
+
+def deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy_oq_mao_gu() -> (
+    TpuGraphTrainer.Config
+):
+  """``..._proxy_..._fp8dy_oq_mao`` with ``_with_gather_unpack``."""
+  return _with_gather_unpack(
+      deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy_oq_mao()
+  )

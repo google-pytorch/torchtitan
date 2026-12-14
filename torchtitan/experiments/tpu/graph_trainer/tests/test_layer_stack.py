@@ -1308,18 +1308,20 @@ class TestQwen35(unittest.TestCase):
 
         tokens = torch.randint(0, stacked.config.vocab_size, (TOKENS,))
         positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
+        # Its own tensor, so forwarding `positions` in its place fails.
+        cp_full_positions = positions.clone()
         segment_ids = segment_ids_from_positions(positions)
         with set_unflatten_seq_len(SEQ_LEN):
             stacked(
                 tokens,
                 positions=positions,
-                cp_full_positions=positions,
+                cp_full_positions=cp_full_positions,
                 cp_full_segment_ids=segment_ids,
             )
 
         self.assertEqual(len(seen), len(stacked.layers))
         for full_positions, full_segment_ids in seen:
-            self.assertIs(full_positions, positions)
+            self.assertIs(full_positions, cp_full_positions)
             self.assertIs(full_segment_ids, segment_ids)
 
 
@@ -1732,22 +1734,31 @@ class TestPeriodicMoePipeline(unittest.TestCase):
         x = torch.randn(TOKENS, 8)
         positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
         full_positions = torch.arange(SEQ_LEN).repeat(2 * TOKENS // SEQ_LEN)
+        cp_inputs = {
+            "full_positions": full_positions,
+            "full_segment_ids": segment_ids_from_positions(full_positions),
+        }
         with (
             set_unflatten_seq_len(SEQ_LEN),
             patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "1"}),
         ):
+            # Without CP, TpuQwen35Model.forward passes both as None.
             self.assertIsNotNone(
-                _prepare_moe_pipeline([block_cls(8)], x, (None, positions))
+                _prepare_moe_pipeline(
+                    [block_cls(8)],
+                    x,
+                    (None, positions),
+                    dict.fromkeys(cp_inputs),
+                )
             )
-            for name in ("full_positions", "full_segment_ids"):
+            # Each alone, and both together as Qwen3.5 passes them.
+            for names in (*((name,) for name in cp_inputs), tuple(cp_inputs)):
+                kwargs = {name: cp_inputs[name] for name in names}
                 self.assertIsNone(
                     _prepare_moe_pipeline(
-                        [block_cls(8)],
-                        x,
-                        (None, positions),
-                        {name: full_positions},
+                        [block_cls(8)], x, (None, positions), kwargs
                     ),
-                    msg=name,
+                    msg=names,
                 )
 
     @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")

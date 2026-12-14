@@ -24,7 +24,9 @@ single dInput GEMM instead of two GEMMs and an add.
 All scales are absmax, computed in FP32 and applied by the kernels to their
 FP32 accumulators. Quantization happens in XLA outside the kernels, with a
 proper FP8 cast (tokamax's in-kernel quantizer rounds to integers, which is
-meant for int8). FP8 residuals cross the torch boundary bitcast to int8.
+meant for int8). FP8 residuals cross the torch boundary bitcast to int8;
+pre-quantized weights and token rows stay e4m3 typed, since on TPU the
+s8 -> f8 bitcast back is a real copy.
 """
 
 import jax
@@ -34,6 +36,7 @@ import jax.numpy as jnp
 from tokamax._src.ops.gmm_v2 import gmm_v2 as tokamax_gmm_v2
 from tokamax._src.ops.ragged_dot import pallas_mosaic_tpu_kernel as tokamax_gmm
 import torch
+import torch.nn.functional as F
 from torch_tpu._internal import pallas
 from torchtitan.experiments.tpu.kernels import fp8_scale
 from torchtitan.experiments.tpu.kernels.pallas_naming import call_named
@@ -1159,11 +1162,17 @@ _fp8_swiglu_rs_pre_fwd.register_autograd(
 
 
 # ---------------------------------------------------------------------------
-# Pre-quantized token activations (F4a: quantized RoE token all-gather).
-# Tokens are quantized row-wise to e4m3 + 1D FP32 scale before the EP
-# all-gather, gathered in e4m3, and fed directly into W1/W3 without redoing
-# per-row LHS quantization. `lhs_carrier` is ignored in forward (so XLA DCEs
-# it) and carries the BF16 dInput gradient back to the RoE gather backward.
+# Pre-quantized token activations (quantized Ring-of-Experts token
+# all-gather). Tokens are quantized row-wise to e4m3 + 1D FP32 scale before
+# the EP all-gather, gathered in e4m3, and fed directly into W1/W3 without
+# redoing per-row LHS quantization. `lhs_carrier` is ignored in forward (so XLA
+# DCEs it) and carries the BF16 dInput gradient back to the RoE gather
+# backward.
+#
+# Like the pre-quantized weights, the token rows stay `float8_e4m3fn` typed
+# from the quantization to the GEMM: on TPU an s8 -> f8 bitcast-convert is a
+# real copy of the rows, not a no-op. `_from_i8` still accepts int8-bitcast
+# rows.
 # ---------------------------------------------------------------------------
 
 
@@ -1171,21 +1180,21 @@ _fp8_swiglu_rs_pre_fwd.register_autograd(
 def _quantize_tokens_rowwise_jax(
     x: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
-    """Row-wise absmax e4m3 quantization: ``(x_q_i8 [T, D] i8, scale [T] f32)``."""
+    """Row-wise absmax e4m3: ``(x_q [T, D] e4m3, scale [T] FP32)``."""
     x_q, x_scale = _quantize(x, FWD_DTYPE, axis=1)
-    return _to_i8(x_q), x_scale.reshape(-1)
+    return x_q, x_scale.reshape(-1)
 
 
 def quantize_tokens_rowwise(
     x: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantizes ``x [T, D]`` row-wise to ``(int8-bitcast e4m3 [T, D], FP32 scale [T])``.
+    """Quantizes ``x [T, D]`` row-wise to e4m3 ``[T, D]`` and FP32 scales ``[T]``.
 
     Squeezes the trailing scale axis to 1D so an EP all-gather of scales avoids
-    TPU ``1 -> 128`` lane padding, and bitcasts the e4m3 bytes to ``int8`` so
-    EP collectives, Pallas gathers, and pipeline barriers stay on 1-byte int8
-    (matching pre-quantized weights). Uses the exact same absmax formula as
-    `_quantize(..., axis=1)` in W1/W3.
+    TPU ``1 -> 128`` lane padding. The rows stay ``float8_e4m3fn`` through the
+    EP all-gather, the Ring-of-Experts row gather, and into the W1/W3 GEMM, as
+    the pre-quantized weights do (see the comment above). Uses the exact same
+    absmax formula as `_quantize(..., axis=1)` in W1/W3.
     """
     x_det = x.detach()
     if x_det.device.type == "tpu":
@@ -1194,7 +1203,28 @@ def quantize_tokens_rowwise(
     amax = x_f32.abs().amax(dim=-1, keepdim=True)
     fp8_max = float(jnp.finfo(FWD_DTYPE).max)
     scale = torch.clamp(amax / fp8_max, min=fp8_scale.MIN_SCALE)
-    return (x_f32 / scale).to(torch.float8_e4m3fn).view(torch.int8), scale.reshape(-1)
+    return (x_f32 / scale).to(torch.float8_e4m3fn), scale.reshape(-1)
+
+
+@pallas.jax_op("tt_experts::pad_rows")
+def _pad_rows_jax(x: jax.Array, pad_rows: int) -> jax.Array:
+    """``x`` with ``pad_rows`` zero rows appended on axis 0, in x's dtype."""
+    return jnp.pad(x, ((0, pad_rows),) + ((0, 0),) * (x.ndim - 1))
+
+
+def pad_fp8_rows(x: torch.Tensor, pad_rows: int) -> torch.Tensor:
+    """Appends ``pad_rows`` zero rows to an FP8 (or any) tensor, same dtype.
+
+    torch_tpu cannot build an FP8 scalar constant, so ``F.pad`` and
+    ``new_zeros`` fail on ``float8_e4m3fn`` TPU tensors. On TPU the pad runs in
+    JAX instead (a copy, as ``F.pad`` would be), so the rows never take an
+    int8 round trip. Off TPU, ``F.pad`` handles FP8.
+    """
+    if pad_rows <= 0:
+        return x
+    if x.device.type == "tpu":
+        return _pad_rows_jax(x.contiguous(), pad_rows)
+    return F.pad(x, (0, 0) * (x.ndim - 1) + (0, pad_rows))
 
 
 def paired_gmm_fwd_pre_lhs(
@@ -1403,7 +1433,8 @@ def fp8_paired_segment_matmul_pallas_2d(
     picks its own forward tiling). ``rhs_q``/``rhs_scale``, from
     `prequantize_weight_shard` on ``[a | b]``, replace quantizing ``[a | b]``;
     ``rhs_a``/``rhs_b`` then only carry the weight gradients. Similarly,
-    ``lhs_q``/``lhs_scale``, from `quantize_tokens_rowwise` (pre-all-gather),
+    ``lhs_q``/``lhs_scale`` (``float8_e4m3fn`` rows and their per-row FP32
+    scales, from `quantize_tokens_rowwise` before the token all-gather)
     replace quantizing ``lhs``; ``lhs`` then only carries the input gradient.
     """
     if lhs_q is not None:
@@ -1533,8 +1564,10 @@ __all__ = [
     "fp8_paired_segment_matmul_pallas_2d",
     "fp8_segment_matmul_pallas_2d",
     "fp8_swiglu_segment_matmul_pallas_2d",
+    "pad_fp8_rows",
     "prequantize_weight_shard",
     "quantize_operands",
+    "quantize_tokens_rowwise",
     "swiglu_rs_grad",
     "swiglu_rs_quantize",
 ]

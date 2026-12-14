@@ -709,7 +709,13 @@ class TpuGroupedExperts(GroupedExperts):
                 if lhs_scale_R is None:
                     raise ValueError("lhs_q_RD requires lhs_scale_R")
                 if pad_rows:
-                    lhs_q_RD = F.pad(lhs_q_RD, (0, 0, 0, pad_rows))
+                    # `F.pad` cannot pad float8_e4m3fn rows on TPU, and a
+                    # bitcast to int8 and back would copy them twice.
+                    from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
+                        pad_fp8_rows,
+                    )
+
+                    lhs_q_RD = pad_fp8_rows(lhs_q_RD, pad_rows)
                     lhs_scale_R = F.pad(
                         lhs_scale_R.reshape(-1, 1), (0, 0, 0, pad_rows)
                     )
@@ -792,9 +798,10 @@ class TpuGroupedExperts(GroupedExperts):
         """SwiGLU experts with every GEMM on FP8 operands (BF16 in and out).
 
         ``row_scale_R`` multiplies each hidden row (in FP32, before its FP8
-        quantization) ahead of W2, as the BF16 path does. ``lhs_q_RD`` and
-        ``lhs_scale_R``, when passed from a quantized token dispatch, skip
-        W1/W3's LHS quantization and use ``x_RD`` only to route dInput.
+        quantization) ahead of W2, as the BF16 path does. ``lhs_q_RD``
+        (``float8_e4m3fn``) and ``lhs_scale_R``, when passed from a quantized
+        token dispatch, skip W1/W3's LHS quantization and use ``x_RD`` only
+        to route dInput.
         """
         # Imported lazily: the FP8 kernels pull in tokamax and register custom
         # ops, which costs host memory in every process that imports this

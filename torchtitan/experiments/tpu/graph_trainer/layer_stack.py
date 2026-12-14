@@ -165,17 +165,21 @@ def _pipeline_barrier_tie(
 class _PipelineBarrierWithCarrier(torch.autograd.Function):
     """Pipeline barrier for a quantized ``(x_q, x_scale, carrier)`` dispatch.
 
-    Forward ties ``x_q``, ``x_scale`` and ``tensors`` (the int8/FP32 token
-    gathers are marked non-differentiable). ``carrier`` is a storage-free
-    gradient stand-in (``_EpGradReduceScatterCarrier``): it passes through the
-    forward untouched, since a forward barrier would materialize it, and with
+    Forward ties ``x_q``, ``x_scale`` and ``tensors`` (the
+    ``float8_e4m3fn``/FP32 token gathers are marked non-differentiable).
+    ``carrier`` is a storage-free gradient stand-in
+    (``_EpGradReduceScatterCarrier``): it passes through the forward
+    untouched, since a forward barrier would materialize it, and with
     ``mode >= 2`` its gradient joins the mirrored backward barrier, so the EP
-    reduce-scatter it feeds stays in the dispatch stage.
+    reduce-scatter it feeds stays in the dispatch stage. Gradients are not
+    materialized: the token rows' would be FP8 zeros, which torch_tpu cannot
+    build, and the backward barrier ties only real gradients.
     """
 
     @staticmethod
     def forward(ctx, mode, carrier, *tensors):
         ctx.mode = mode
+        ctx.set_materialize_grads(False)
         if len(tensors) >= 2 and _can_emit_tpu_barrier(tensors[0]):
             out = tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
         else:

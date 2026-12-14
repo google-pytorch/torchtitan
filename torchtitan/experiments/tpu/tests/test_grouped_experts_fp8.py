@@ -227,7 +227,8 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
           bf16_model, ep_degree=2, quantize_token_all_gather=True
       )
 
-    # Pre-quantized LHS pads lhs_q_RD and lhs_scale_R alongside x_RD.
+    # Pre-quantized LHS pads lhs_q_RD and lhs_scale_R alongside x_RD, and
+    # the rows stay float8_e4m3fn (zero pad rows) on their way to the GEMM.
     experts = TpuGroupedExperts(_fp8_experts_config())
     seen = {}
 
@@ -236,12 +237,13 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     ):
       del w1, w2, w3, sizes, row_scale_R
       seen["x_rows"] = x.shape[0]
+      seen["lhs_q"] = lhs_q_RD
       seen["lhs_q_shape"] = tuple(lhs_q_RD.shape)
       seen["lhs_scale_shape"] = tuple(lhs_scale_R.shape)
       return torch.zeros(x.shape[0], 256, dtype=torch.bfloat16)
 
     x = torch.randn(512, 256, dtype=torch.bfloat16)
-    lhs_q = torch.zeros(512, 256, dtype=torch.int8)
+    lhs_q = torch.randn(512, 256).to(torch.float8_e4m3fn)
     lhs_scale = torch.ones(512, 1, dtype=torch.float32)
     sizes = torch.full((4,), 128, dtype=torch.int32)
     with mock.patch.object(
@@ -252,6 +254,13 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     self.assertEqual(seen["x_rows"], 1024)
     self.assertEqual(seen["lhs_q_shape"], (1024, 256))
     self.assertEqual(seen["lhs_scale_shape"], (1024, 1))
+    self.assertEqual(seen["lhs_q"].dtype, torch.float8_e4m3fn)
+    self.assertTrue(
+        torch.equal(
+            seen["lhs_q"][:512].view(torch.uint8), lhs_q.view(torch.uint8)
+        )
+    )
+    self.assertTrue(bool((seen["lhs_q"][512:].view(torch.uint8) == 0).all()))
 
 
 if __name__ == "__main__":

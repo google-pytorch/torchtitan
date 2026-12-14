@@ -2393,7 +2393,7 @@ class TestPipelineBarrierDispatch(unittest.TestCase):
         carrier = _EpGradReduceScatterCarrier.apply(x, None, None)
         self.assertEqual(carrier.shape, x.shape)
         self.assertEqual(carrier.stride(), (0, 0, 0))  # storage-free
-        x_q = torch.zeros(8, 512, dtype=torch.int8)
+        x_q = torch.randn(8, 512).to(torch.float8_e4m3fn)
         x_scale = torch.ones(8)
         scores = torch.randn(8, 2, requires_grad=True)
         normed = torch.randn(8, 512, requires_grad=True)
@@ -2404,7 +2404,8 @@ class TestPipelineBarrierDispatch(unittest.TestCase):
             self.assertFalse(q2.requires_grad)
             self.assertFalse(s2.requires_grad)
             self.assertTrue(c2.requires_grad)
-            self.assertTrue(torch.equal(q2, x_q))
+            self.assertEqual(q2.dtype, torch.float8_e4m3fn)
+            self.assertTrue(torch.equal(q2.view(torch.uint8), x_q.view(torch.uint8)))
             g = torch.randn(8, 4, 128, dtype=torch.bfloat16)
             x.grad = scores.grad = normed.grad = None
             torch.autograd.backward(

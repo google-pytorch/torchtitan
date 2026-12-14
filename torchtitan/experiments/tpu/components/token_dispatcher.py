@@ -137,6 +137,12 @@ def _ep_all_gather_impl(
       )
     return torch.tpu.ops.all_gather_dim(src, 0, group=pg)
   if pg is not None and not _is_tracing(src):
+    if src.element_size() == 1 and src.is_floating_point():
+      # Gloo has no FP8 collectives; gather the bytes (CPU views are free).
+      gathered = _wait(
+          all_gather_single(src.view(torch.uint8), gather_dim=0, group=ep_mesh)
+      )
+      return gathered.view(src.dtype)
     return _wait(all_gather_single(src, gather_dim=0, group=ep_mesh))
   raise NotImplementedError(
       "Ring-of-Experts EP all_gather needs a TPU process group with"
@@ -178,12 +184,14 @@ def _ep_reduce_scatter_sum_impl(
 class _RoEQuantizedSortGather(torch.autograd.Function):
   """FP8 RoE token gather in forward; BF16 gather-reduce in backward.
 
-  ``x_all_q`` (``int8``-bitcast ``float8_e4m3fn``) and ``x_all_scale_G`` (FP32)
-  are non-differentiable. ``lhs_carrier`` (BF16 ``[cap, D]``) is unread in
-  forward by the pre-quantized-LHS FP8 grouped matmul (so XLA DCE drops its
-  allocation) and carries BF16 ``dInput`` back into ``_roe_gather_bwd``. The
-  resulting gathered-layout gradient goes to ``x_grad_carrier`` (from
-  ``_EpGradReduceScatterCarrier``), whose backward runs the EP reduce-scatter.
+  ``x_all_q`` (``float8_e4m3fn``) and ``x_all_scale_G`` (FP32) are
+  non-differentiable; the gathered rows stay ``float8_e4m3fn`` too.
+  ``lhs_carrier`` (BF16 ``[cap, D]``) is unread in forward by the
+  pre-quantized-LHS FP8 grouped matmul (so XLA DCE drops its allocation) and
+  carries BF16 ``dInput`` back into ``_roe_gather_bwd``. The resulting
+  gathered-layout gradient goes to ``x_grad_carrier`` (from
+  ``_EpGradReduceScatterCarrier``), whose backward runs the EP
+  reduce-scatter.
   """
 
   @staticmethod
@@ -224,6 +232,9 @@ class _RoEQuantizedSortGather(torch.autograd.Function):
     hidden_dim = math.prod(x_grad_carrier.shape[1:])
     lhs_carrier = x_grad_carrier.new_empty((cap, hidden_dim))
     ctx.mark_non_differentiable(routed_q, routed_scale)
+    # Autograd would otherwise hand backward zero gradients for the
+    # non-differentiable FP8 rows, and torch_tpu cannot build FP8 zeros.
+    ctx.set_materialize_grads(False)
     ctx.save_for_backward(start_count_2, src_rows, tokens, blocks)
     ctx.num_indices = token_ids_sorted_cap.shape[0]
     ctx.num_out_tokens = x_all_q.shape[0]
@@ -692,8 +703,8 @@ class TpuEpDispatchMetadata:
       tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
   ) = None
   # ``ep_quantize_token_all_gather=True`` only: pre-quantized routed tokens
-  # (``int8``-bitcast ``float8_e4m3fn [cap, D]``) and their per-row FP32 scales
-  # ``[cap, 1]`` gathered alongside the FP8 Ring-of-Experts dispatch.
+  # (``float8_e4m3fn [cap, D]``) and their per-row FP32 scales ``[cap, 1]``
+  # gathered alongside the FP8 Ring-of-Experts dispatch.
   lhs_q_RD: torch.Tensor | None = None
   lhs_scale_R: torch.Tensor | None = None
 
@@ -1138,7 +1149,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     ragged_3d_tokens: bool | None = None
     # "ring_of_experts" + FP8 grouped experts only: quantize tokens row-wise to
     # e4m3 + 1D FP32 scale before the EP all-gather, gather in e4m3, and pass
-    # pre-quantized LHS straight into W1/W3. Backward stays BF16.
+    # pre-quantized LHS straight into W1/W3. Backward stays BF16. The rows
+    # stay `float8_e4m3fn` from the quantization to the GEMM.
     ep_quantize_token_all_gather: bool = False
 
   def __init__(self, config: Config):
@@ -1620,11 +1632,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     """Pure-collective RoE dispatch stage: all-gather tokens, scores, and ids.
 
     With ``ep_quantize_token_all_gather`` the tokens are quantized row-wise
-    and gathered as ``(x_all_q, x_all_scale_G, x_grad_carrier)``: int8-bitcast
-    e4m3 rows, their FP32 scales, and a storage-free ``[G, ...]`` BF16 stand-in
-    whose gradient is reduce-scattered back to ``x_TD``. The carrier keeps the
-    backward reduce-scatter in this stage, where the 2-microbatch MoE pipeline
-    ties it, instead of inside the gather kernel's backward.
+    and gathered as ``(x_all_q, x_all_scale_G, x_grad_carrier)``:
+    ``float8_e4m3fn`` rows, their FP32 scales, and a storage-free ``[G, ...]``
+    BF16 stand-in whose gradient is reduce-scattered back to ``x_TD``. The
+    carrier keeps the backward reduce-scatter in this stage, where the
+    2-microbatch MoE pipeline ties it, instead of inside the gather kernel's
+    backward.
     """
     assert self.ep_mesh is not None
     num_tokens, hidden_dim = x_TD.shape

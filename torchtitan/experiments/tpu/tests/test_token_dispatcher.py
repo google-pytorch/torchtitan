@@ -1,4 +1,6 @@
 import dataclasses
+import sys
+import types
 from unittest import mock
 
 import pytest
@@ -1591,3 +1593,129 @@ def test_pack_routing_all_gather_chunked_ep_matches_unpacked():
     torch.testing.assert_close(out_packed, out_unpacked, rtol=0, atol=0)
     for g_packed, g_unpacked in zip(grads_packed, grads_unpacked, strict=True):
         torch.testing.assert_close(g_packed, g_unpacked, rtol=0, atol=0)
+
+
+_RAGGED_GATHER_TC = "torchtitan.experiments.tpu.kernels.ragged_gather_tc"
+
+
+def _fake_roe_gather_kernels(calls: list) -> types.ModuleType:
+    """Pure-PyTorch ``_roe_gather_fwd``/``_roe_gather_bwd`` for CPU tests.
+
+    The forward copies the routed rows bit for bit in the input's dtype and
+    zeroes the rows past the count; the backward index-adds the valid rows'
+    gradient back to their tokens, read from ``tokens`` (this fake's routing
+    passes the sorted token ids there). ``calls`` records each call's input
+    dtype and shape.
+    """
+    fake = types.ModuleType(_RAGGED_GATHER_TC)
+
+    def _roe_gather_fwd(
+        x_all, token_ids_sorted_cap, start_count_2, cap, block, zero_pad_tail
+    ):
+        del block, zero_pad_tail
+        calls.append(("fwd", x_all.dtype, tuple(x_all.shape)))
+        rows = x_all.reshape(x_all.shape[0], -1)[token_ids_sorted_cap.long()]
+        valid = (torch.arange(cap) < start_count_2[1]).unsqueeze(-1)
+        return torch.where(valid, rows, torch.zeros_like(rows))
+
+    def _roe_gather_bwd(
+        grad, start_count_2, src_rows, tokens, blocks, num_indices,
+        num_out_tokens, top_k, reduce_block, out_3d,
+    ):
+        del src_rows, blocks, num_indices, top_k, reduce_block, out_3d
+        calls.append(("bwd", grad.dtype, tuple(grad.shape)))
+        valid = (torch.arange(grad.shape[0]) < start_count_2[1]).unsqueeze(-1)
+        rows = torch.where(valid, grad.float(), torch.zeros(()))
+        out = rows.new_zeros(num_out_tokens, grad.shape[-1])
+        return out.index_add(0, tokens.long(), rows).to(grad.dtype)
+
+    fake._roe_gather_fwd = _roe_gather_fwd
+    fake._roe_gather_bwd = _roe_gather_bwd
+    return fake
+
+
+def _quantized_sort_gather(carrier, x_all_q, scale_G, ids, start_count_2):
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    empty = torch.zeros(0, dtype=torch.int32)
+    return td._RoEQuantizedSortGather.apply(
+        carrier, x_all_q, scale_G, ids, start_count_2, empty, ids, empty,
+        ids.shape[0], 2, 32, 32, False, False,
+    )
+
+
+def test_roe_quantized_sort_gather_keeps_float8_rows():
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    g, d, cap, count = 12, 256, 16, 10
+    torch.manual_seed(3)
+    x = torch.randn(g, d, dtype=torch.bfloat16, requires_grad=True)
+    carrier = td._EpGradReduceScatterCarrier.apply(x, None, None)
+    x_q = torch.randn(g, d).to(torch.float8_e4m3fn)
+    scale = torch.rand(g) + 0.5
+    ids = torch.randint(0, g, (cap,), dtype=torch.int32)
+    start_count_2 = torch.tensor([0, count], dtype=torch.int32)
+    calls = []
+    with mock.patch.dict(sys.modules, {_RAGGED_GATHER_TC: _fake_roe_gather_kernels(calls)}):
+        routed, rows_q, rows_scale = _quantized_sort_gather(
+            carrier, x_q, scale, ids, start_count_2
+        )
+        assert routed.shape == (cap, d)
+        assert routed.dtype == torch.bfloat16
+        assert routed.requires_grad
+        # The gathered rows stay float8_e4m3fn: no int8 anywhere.
+        assert rows_q.dtype == torch.float8_e4m3fn
+        assert not rows_q.requires_grad and not rows_scale.requires_grad
+        valid_ids = ids[:count].long()
+        assert torch.equal(
+            rows_q[:count].view(torch.uint8), x_q[valid_ids].view(torch.uint8)
+        )
+        assert bool((rows_q[count:].view(torch.uint8) == 0).all())
+        assert rows_scale.shape == (cap, 1)
+        torch.testing.assert_close(
+            rows_scale[:count, 0], scale[valid_ids], rtol=0, atol=0
+        )
+        assert bool((rows_scale[count:] == 0).all())
+        grad = torch.randn(cap, d, dtype=torch.bfloat16)
+        routed.backward(grad)
+    assert calls == [
+        ("fwd", torch.float8_e4m3fn, (g, d)),
+        ("bwd", torch.bfloat16, (cap, d)),
+    ]
+    expected = torch.zeros(g, d).index_add(0, valid_ids, grad[:count].float())
+    torch.testing.assert_close(x.grad, expected.to(torch.bfloat16))
+
+
+def test_quantize_tokens_rowwise_returns_float8_rows_on_cpu():
+    fp8 = pytest.importorskip(
+        "torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul"
+    )
+    torch.manual_seed(4)
+    x = torch.randn(6, 256, dtype=torch.bfloat16) * 3
+    x[2] = 0  # An all-zero row gets the floored scale.
+    x_q, scale = fp8.quantize_tokens_rowwise(x)
+    assert x_q.dtype == torch.float8_e4m3fn
+    assert x_q.shape == x.shape
+    assert scale.dtype == torch.float32
+    assert scale.shape == (6,)
+    want = torch.clamp(
+        x.float().abs().amax(dim=-1) / torch.finfo(torch.float8_e4m3fn).max,
+        min=fp8.fp8_scale.MIN_SCALE,
+    )
+    torch.testing.assert_close(scale, want, rtol=0, atol=0)
+    deq = x_q.float() * scale.unsqueeze(-1)
+    assert float((deq - x.float()).norm() / x.float().norm()) < 0.05
+    assert bool((x_q[2].float() == 0).all())
+
+
+def test_pad_fp8_rows_keeps_float8_and_appends_zero_rows():
+    fp8 = pytest.importorskip(
+        "torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul"
+    )
+    x_q = torch.randn(6, 256).to(torch.float8_e4m3fn)
+    assert fp8.pad_fp8_rows(x_q, 0) is x_q
+    padded = fp8.pad_fp8_rows(x_q, 10)
+    assert padded.dtype == torch.float8_e4m3fn
+    assert padded.shape == (16, 256)
+    assert torch.equal(padded[:6].view(torch.uint8), x_q.view(torch.uint8))
+    assert bool((padded[6:].view(torch.uint8) == 0).all())

@@ -84,6 +84,10 @@ class TPUConfig:
   # True selects every router's top-k scores with VPU masks in both passes
   # instead of an index gather (`TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd`).
   ep_router_vpu_gather: bool | None = None
+  # True runs W2 and the RoE unsort-reduce as one kernel (FP8 experts,
+  # scale_before_down_proj, 3D tokens; same sums). None keeps the dispatcher's
+  # setting (default: separate).
+  ep_roe_fp8_fused_combine: bool | None = None
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

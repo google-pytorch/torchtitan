@@ -103,10 +103,9 @@ class ScanFSDPSpec:
 
 
 _orig_all_gather_single = funcol.all_gather_single
-# Per-rank length a 1-D all-gather shard is padded to under
-# `TT_SCAN_PAD_UNALIGNED_AG=1`. On TPU7x at 512 ranks, 1-D shards of 3, 14 and
-# 16 elements compile to a synchronous all-reduce; 128 compiles to an async
-# SparseCore all-gather.
+# Per-rank length a short 1-D all-gather shard is padded to. On TPU7x at 512
+# ranks, 1-D shards of 3, 14 and 16 elements compile to a synchronous
+# all-reduce; 128 compiles to an async SparseCore all-gather.
 _ALIGNED_1D_SHARD_LEN = 128
 _orig_reduce_scatter_single = funcol.reduce_scatter_single
 
@@ -214,9 +213,8 @@ def _movedim_all_gather_tensor(
        per rank at 512 ranks):
        - Problem: XLA lowers the all-gather as a synchronous all-reduce of the
          whole tensor (0.18 s/step for the attention norms at 256 chips).
-       - Solution: with ``TT_SCAN_PAD_UNALIGNED_AG=1``, pad each shard with
-         zeros to a multiple of `_ALIGNED_1D_SHARD_LEN`, gather, and drop each
-         rank's padding.
+       - Solution: pad each shard with zeros to a multiple of
+         `_ALIGNED_1D_SHARD_LEN`, gather, and drop each rank's padding.
     """
     if gather_dim < 0:
         gather_dim += self.ndim
@@ -243,11 +241,7 @@ def _movedim_all_gather_tensor(
             orig_cols = t.shape[1]
             t = _fold_rows(t, k)
     unpadded_len = None
-    if (
-        t.ndim == 1
-        and t.shape[0] % _ALIGNED_1D_SHARD_LEN != 0
-        and os.environ.get("TT_SCAN_PAD_UNALIGNED_AG", "0") == "1"
-    ):
+    if t.ndim == 1 and t.shape[0] % _ALIGNED_1D_SHARD_LEN != 0:
         unpadded_len = t.shape[0]
         padded_len = -(-unpadded_len // _ALIGNED_1D_SHARD_LEN) * _ALIGNED_1D_SHARD_LEN
         t = torch.nn.functional.pad(t, (0, padded_len - unpadded_len))
@@ -274,8 +268,8 @@ def _movedim_reduce_scatter_tensor(
     2. If a 2-D tensor's per-rank scattered output would have `shard_rows % 8 != 0`,
        folds `cols` into `rows` by `k = 8 // gcd(shard_rows, 8)` before the
        reduce-scatter and reshapes back after. When `cols` is too narrow to
-       fold and ``TT_SCAN_PAD_UNALIGNED_RS=1``, pads each rank's block with
-       zero rows instead (see `_pad_rank_blocks`).
+       fold, pads each rank's block with zero rows instead (see
+       `_pad_rank_blocks`).
     """
     if scatter_dim < 0:
         scatter_dim += self.ndim
@@ -299,7 +293,7 @@ def _movedim_reduce_scatter_tensor(
             if t.shape[1] % (k * 128) == 0:
                 orig_cols = t.shape[1]
                 t = _fold_rows(t, k)
-            elif os.environ.get("TT_SCAN_PAD_UNALIGNED_RS", "0") == "1":
+            else:
                 unpadded_rows = shard_rows
                 t = _pad_rank_blocks(
                     t, group_size=group_size, shard_rows=shard_rows

@@ -1,6 +1,5 @@
 """Unit tests for scan_fsdp's funcol monkey-patch."""
 
-import os
 import unittest
 from unittest import mock
 from absl.testing import absltest
@@ -40,7 +39,7 @@ class TestFuncolMovedim(unittest.TestCase):
             self.assertEqual(mock_rs.call_args.kwargs["scatter_dim"], 0)
             self.assertEqual(out.shape, (2, 3, 4))
 
-    def _reduce_scatter_wkv_a_grad(self, rank, pad):
+    def _reduce_scatter_wkv_a_grad(self, rank):
         """Scatters a DeepSeek-V3 ``wkv_a`` gradient [576, 7168] on dim 1 over 512 ranks.
 
         14 rows per rank, and 576 columns are too few to fold. Returns the
@@ -55,9 +54,7 @@ class TestFuncolMovedim(unittest.TestCase):
             sent.append(x)
             return x.view(group_size, -1, cols)[rank]
 
-        env = {"TT_SCAN_PAD_UNALIGNED_RS": "1" if pad else "0"}
         with (
-            mock.patch.dict(os.environ, env),
             mock.patch.object(funcol, "_resolve_group", return_value="fsdp"),
             mock.patch.object(
                 funcol.c10d, "_get_group_size_by_name", return_value=group_size
@@ -74,19 +71,14 @@ class TestFuncolMovedim(unittest.TestCase):
 
     def test_reduce_scatter_pads_unaligned_rank_blocks(self):
         for rank in (0, 1, 511):
-            grad, sent, out, expected = self._reduce_scatter_wkv_a_grad(rank, pad=True)
+            grad, sent, out, expected = self._reduce_scatter_wkv_a_grad(rank)
             # Every rank's block grows from 14 to 16 rows: its own rows, then zeros.
             blocks = sent.view(512, 16, 576)
             self.assertTrue(torch.equal(blocks[:, :14], grad.t().reshape(512, 14, 576)))
             self.assertTrue(torch.equal(blocks[:, 14:], torch.zeros(512, 2, 576)))
             self.assertTrue(torch.equal(out, expected))
 
-    def test_reduce_scatter_unaligned_without_pad_flag_is_unchanged(self):
-        _, sent, out, expected = self._reduce_scatter_wkv_a_grad(3, pad=False)
-        self.assertEqual(sent.shape, (7168, 576))
-        self.assertTrue(torch.equal(out, expected))
-
-    def _all_gather_norm_shard(self, pad):
+    def _all_gather_norm_shard(self):
         """Gathers a 14-element norm shard over 512 ranks that all hold ``shard``.
 
         Returns the tensor handed to the collective, the result, and the
@@ -99,25 +91,18 @@ class TestFuncolMovedim(unittest.TestCase):
             sent.append(x)
             return torch.cat([x] * 512)
 
-        env = {"TT_SCAN_PAD_UNALIGNED_AG": "1" if pad else "0"}
-        with (
-            mock.patch.dict(os.environ, env),
-            mock.patch.object(scan_fsdp, "_orig_all_gather_single", side_effect=gather),
+        with mock.patch.object(
+            scan_fsdp, "_orig_all_gather_single", side_effect=gather
         ):
             out = funcol.all_gather_tensor(shard, gather_dim=0, group="fsdp")
         return shard, sent[0], out, torch.cat([shard] * 512)
 
     def test_all_gather_pads_short_1d_shards(self):
-        shard, sent, out, expected = self._all_gather_norm_shard(pad=True)
+        shard, sent, out, expected = self._all_gather_norm_shard()
         # The shard grows from 14 to 128 elements: its own values, then zeros.
         self.assertEqual(sent.shape, (128,))
         self.assertTrue(torch.equal(sent[:14], shard))
         self.assertTrue(torch.equal(sent[14:], torch.zeros(114)))
-        self.assertTrue(torch.equal(out, expected))
-
-    def test_all_gather_short_1d_shard_without_pad_flag_is_unchanged(self):
-        shard, sent, out, expected = self._all_gather_norm_shard(pad=False)
-        self.assertIs(sent, shard)
         self.assertTrue(torch.equal(out, expected))
 
     def test_dim_zero_passes_through_without_transpose(self):

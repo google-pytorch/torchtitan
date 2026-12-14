@@ -1059,6 +1059,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # round-trip HBM. The top-k sum rounds to BF16 after each add (not one
     # FP32 sum), so values change slightly; the backward is unchanged.
     roe_fp8_fused_combine: bool = False
+    # With roe_fp8_fused_combine and roe_fp8_direct: the backward's W1/W3 dX
+    # GEMM writes straight into the window's token order (Lineage
+    # linear_combine_fwd on dY and W transposed), replacing the dX GEMM +
+    # repack + gather-reduce. Each top-k add rounds to BF16.
+    roe_fp8_fused_dx_combine: bool = False
     # With roe_fp8_fused_combine: run the combine's backward row gather inside
     # the W2 dgrad kernel (`swiglu_rs_w2_bwd_gather`, kernels from Lineage's
     # gmmv2/linear_bwd_split.py), so the gathered dY rows never round-trip
@@ -1154,6 +1159,14 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_fp8_fused_combine = config.roe_fp8_fused_combine
     if self.roe_fp8_fused_combine and self.roe_3d_tokens is not True:
       raise ValueError("roe_fp8_fused_combine requires roe_3d_tokens=True")
+    self.roe_fp8_fused_dx_combine = config.roe_fp8_fused_dx_combine
+    if self.roe_fp8_fused_dx_combine and not (
+        self.roe_fp8_fused_combine and self.roe_fp8_direct
+    ):
+      raise ValueError(
+          "roe_fp8_fused_dx_combine requires roe_fp8_fused_combine and"
+          " roe_fp8_direct"
+      )
     self.roe_fp8_fused_bwd_gather = config.roe_fp8_fused_bwd_gather
     if self.roe_fp8_fused_bwd_gather and not self.roe_fp8_fused_combine:
       raise ValueError("roe_fp8_fused_bwd_gather requires roe_fp8_fused_combine")
@@ -1853,6 +1866,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       torch.Tensor,
       TpuRoEDispatchMetadata,
       tuple[torch.Tensor, torch.Tensor],
+      torch.Tensor,
   ]:
     """``dispatch_roe_gather`` plus the FP8 W1/W3 GEMM's operand rows.
 
@@ -1860,7 +1874,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     buffer is still built, from the dequantized tokens, but only as the
     autograd input that routes dX to the reduce-scatter: the GEMM reads
     ``(q_rows [cap, D // 2] packed, s_rows [cap, 1])`` instead, so XLA drops
-    the forward dequantize and BF16 gather (nothing reads them).
+    the forward dequantize and BF16 gather (nothing reads them). Also
+    returns the dequantized tokens, the dX target of
+    ``roe_fp8_fused_dx_combine``.
     """
     # pylint: disable=g-import-not-at-top
     from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
@@ -1912,7 +1928,13 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       s_rows = torch.where(
           valid, scale_flat[ids], torch.ones_like(scale_flat[ids])
       ).reshape(-1, 1)
-    return routed_input_RD, num_tokens_per_expert_e, metadata, (q_rows, s_rows)
+    return (
+        routed_input_RD,
+        num_tokens_per_expert_e,
+        metadata,
+        (q_rows, s_rows),
+        x_all_GD,
+    )
 
   def _dispatch_ring_of_experts(
       self,
@@ -2830,11 +2852,16 @@ class TpuRoutedExperts(RoutedExperts):
     e4m3 tokens, which the FP8 W1/W3 GEMM then reads directly.
     """
     fp8_lhs_rows = None
+    x_bf16_GD = None
     if scale_all_G is not None:
-      routed_input_RD, num_tokens_per_expert_e, metadata, fp8_lhs_rows = (
-          self.token_dispatcher.dispatch_roe_gather_fp8_direct(
-              x_all_GD, scores_all_GK, ids_all_GK, x_TD, scale_all_G
-          )
+      (
+          routed_input_RD,
+          num_tokens_per_expert_e,
+          metadata,
+          fp8_lhs_rows,
+          x_bf16_GD,
+      ) = self.token_dispatcher.dispatch_roe_gather_fp8_direct(
+          x_all_GD, scores_all_GK, ids_all_GK, x_TD, scale_all_G
       )
     else:
       routed_input_RD, num_tokens_per_expert_e, metadata = (
@@ -2854,6 +2881,11 @@ class TpuRoutedExperts(RoutedExperts):
           metadata.tokens,
           metadata.num_global_tokens,
           metadata.gather_block_size,
+          (
+              x_bf16_GD
+              if self.token_dispatcher.roe_fp8_fused_dx_combine
+              else None
+          ),
           self.token_dispatcher.roe_fp8_fused_bwd_gather,
       )
     routed_output_RD = self.ep_experts_stage(

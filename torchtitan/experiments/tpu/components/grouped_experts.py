@@ -119,6 +119,9 @@ class RoeFusedCombine(NamedTuple):
     sorted_tokens: torch.Tensor
     num_out_tokens: int
     gather_block_size: int
+    # The window's dequantized BF16 tokens
+    # [G, D // 128, 128] that W1/W3's dX goes to (`roe_fp8_fused_dx_combine`).
+    dx_tokens: torch.Tensor | None = None
     fused_bwd_gather: bool = False
 
 
@@ -837,21 +840,48 @@ class TpuGroupedExperts(GroupedExperts):
 
         fwd_tiling, dlhs_tiling, drhs_tiling = self.fp8_w13_tilings
         w13_q, w13_scale = self._prequantized("fp8_w13")
-        gate_up_RF2 = fp8_paired_segment_matmul_pallas_2d(
-            x_RD,
-            w1_EKN.bfloat16(),
-            w3_EKN.bfloat16(),
-            num_tokens_per_expert_E,
-            fwd_tiling=fwd_tiling,
-            dlhs_tiling=dlhs_tiling,
-            drhs_tiling=drhs_tiling,
-            split=False,
-            fused_lhs_quant=self.fp8_w13_fused_lhs_quant,
-            rhs_q=w13_q,
-            rhs_scale=w13_scale,
-            use_gmm_v2=self.fp8_use_gmm_v2,
-            lhs_rows=fp8_lhs_rows,
-        )
+        if fp8_combine is not None and fp8_combine.dx_tokens is not None:
+            from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
+                fp8_paired_direct_dxc_pallas_2d,
+            )
+
+            if w13_q is None or fp8_lhs_rows is None:
+                raise ValueError(
+                    "the fused dX combine needs pre-quantized FP8 weights and"
+                    " the fp8_direct rows"
+                )
+            gate_up_RF2 = fp8_paired_direct_dxc_pallas_2d(
+                fp8_combine.dx_tokens,
+                fp8_lhs_rows,
+                w1_EKN.bfloat16(),
+                w3_EKN.bfloat16(),
+                w13_q,
+                w13_scale,
+                num_tokens_per_expert_E,
+                fp8_combine.token_indices,
+                fp8_combine.start_count,
+                fp8_combine.sorted_tokens,
+                fwd_tiling=fwd_tiling,
+                dlhs_tiling=dlhs_tiling,
+                drhs_tiling=drhs_tiling,
+                use_gmm_v2=self.fp8_use_gmm_v2,
+            )
+        else:
+            gate_up_RF2 = fp8_paired_segment_matmul_pallas_2d(
+                x_RD,
+                w1_EKN.bfloat16(),
+                w3_EKN.bfloat16(),
+                num_tokens_per_expert_E,
+                fwd_tiling=fwd_tiling,
+                dlhs_tiling=dlhs_tiling,
+                drhs_tiling=drhs_tiling,
+                split=False,
+                fused_lhs_quant=self.fp8_w13_fused_lhs_quant,
+                rhs_q=w13_q,
+                rhs_scale=w13_scale,
+                use_gmm_v2=self.fp8_use_gmm_v2,
+                lhs_rows=fp8_lhs_rows,
+            )
         fwd_tiling, dlhs_tiling, drhs_tiling = self.fp8_w2_tilings
         w2_q, w2_scale = self._prequantized("fp8_w2")
         if fp8_combine is not None:

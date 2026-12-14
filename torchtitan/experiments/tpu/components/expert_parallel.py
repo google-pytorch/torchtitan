@@ -44,6 +44,7 @@ def use_expert_parallel(
     roe_fp8_tokens: bool | None = None,
     roe_fp8_direct: bool | None = None,
     roe_fp8_fused_combine: bool | None = None,
+    roe_fp8_fused_dx_combine: bool | None = None,
     roe_fp8_fused_bwd_gather: bool | None = None,
     roe_reduce_block_size: int | None = None,
     roe_sorted_row_scales: bool | None = None,
@@ -126,6 +127,10 @@ def use_expert_parallel(
       preserves the dispatcher's setting.
     roe_fp8_fused_combine: Optional override for fusing W2 and the RoE
       unsort-reduce (``TpuAllToAllTokenDispatcher.Config.roe_fp8_fused_combine``);
+      ``None`` preserves the dispatcher's setting.
+    roe_fp8_fused_dx_combine: Optional override for fusing the W1/W3 dX GEMM
+      and its unsort-reduce
+      (``TpuAllToAllTokenDispatcher.Config.roe_fp8_fused_dx_combine``);
       ``None`` preserves the dispatcher's setting.
     roe_fp8_fused_bwd_gather: Optional override for fusing the combine's
       backward row gather into the W2 backward kernel
@@ -226,6 +231,8 @@ def use_expert_parallel(
           derive_kwargs["roe_fp8_direct"] = roe_fp8_direct
         if roe_fp8_fused_combine is not None:
           derive_kwargs["roe_fp8_fused_combine"] = roe_fp8_fused_combine
+        if roe_fp8_fused_dx_combine is not None:
+          derive_kwargs["roe_fp8_fused_dx_combine"] = roe_fp8_fused_dx_combine
         if roe_fp8_fused_bwd_gather is not None:
           derive_kwargs["roe_fp8_fused_bwd_gather"] = roe_fp8_fused_bwd_gather
         if roe_reduce_block_size is not None:
@@ -278,6 +285,9 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       roe_fp8_tokens=getattr(tpu_cfg, "ep_roe_fp8_tokens", None),
       roe_fp8_direct=getattr(tpu_cfg, "ep_roe_fp8_direct", None),
       roe_fp8_fused_combine=getattr(tpu_cfg, "ep_roe_fp8_fused_combine", None),
+      roe_fp8_fused_dx_combine=getattr(
+          tpu_cfg, "ep_roe_fp8_fused_dx_combine", None
+      ),
       roe_fp8_fused_bwd_gather=getattr(
           tpu_cfg, "ep_roe_fp8_fused_bwd_gather", None
       ),

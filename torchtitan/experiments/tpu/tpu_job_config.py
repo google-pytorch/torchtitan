@@ -96,6 +96,10 @@ class TPUConfig:
   # scale_before_down_proj, 3D tokens; each top-k add rounds to BF16, so values
   # change slightly). None keeps the dispatcher's setting (default: separate).
   ep_roe_fp8_fused_combine: bool | None = None
+  # With ep_roe_fp8_fused_combine and fp8_direct, the
+  # W1/W3 dX GEMM writes straight into token order (fused top-k sum) in the
+  # backward. None keeps the dispatcher's setting.
+  ep_roe_fp8_fused_dx_combine: bool | None = None
   # With ep_roe_fp8_fused_combine: True fuses the combine's backward row gather
   # into the W2 backward kernel (dY scaled per 256-row tile; changes numerics
   # slightly). None keeps the dispatcher's setting (default: separate gather).

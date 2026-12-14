@@ -1087,3 +1087,29 @@ def deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm() -> (
 ):
   """``deepseek_v3_671b_proxy_scan_ep4_stack1`` with ``_with_fp8bwd_rsm``."""
   return _with_fp8bwd_rsm(deepseek_v3_671b_proxy_scan_ep4_stack1())
+
+
+def _with_fp8_grad_tokens(
+    config: TpuGraphTrainer.Config,
+) -> TpuGraphTrainer.Config:
+  """All-gathers the combine's dY as e5m2 rows for the W2 dgrad kernel."""
+  config.tpu_config.ep_roe_fp8_grad_tokens = True
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_stack1_fp8bwd_rsm_fp8dy() -> (
+    TpuGraphTrainer.Config
+):
+  """``..._stack1_fp8bwd_rsm`` with ``_with_fp8_grad_tokens``."""
+  return _with_fp8_grad_tokens(
+      deepseek_v3_671b_fsdp_scan_ep16_4x8x8_stack1_fp8bwd_rsm()
+  )
+
+
+def deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy() -> (
+    TpuGraphTrainer.Config
+):
+  """``..._proxy_scan_ep4_stack1_fp8bwd_rsm`` with ``_with_fp8_grad_tokens``."""
+  return _with_fp8_grad_tokens(
+      deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm()
+  )

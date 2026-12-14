@@ -630,6 +630,12 @@ def _with_qwen38_fp8(
     fp8_grad_weight: bool = False,
     fp8_grad_input: bool = True,
     fused_w13_fwd: bool = True,
+    gather_quantized_dense: bool = False,
+    quantize_token_all_gather: bool = False,
+    fp8_lm_head: bool = False,
+    dual_sc_layout_pin: str | None = None,
+    fsdp_group_sizes_auto: bool = False,
+    hbm_mode: str = "default",
 ):
   """Converts a Qwen3.8 BF16 champion recipe to FP8 experts (+ optional dense FP8).
 
@@ -644,9 +650,36 @@ def _with_qwen38_fp8(
     fp8_grad_weight: Whether `TpuFp8Linear` runs dWeight in FP8.
     fp8_grad_input: Whether `TpuFp8Linear` runs dInput in FP8.
     fused_w13_fwd: Whether to use Tokamax `gmm_v2_fusible` fused W13+SiLU fwd.
+    gather_quantized_dense: Pre-quantize `TpuFp8Linear` FSDP shards before
+      scan all-gather (New PR A).
+    quantize_token_all_gather: Enable 1-byte FP8 Ring-of-Experts token
+      all-gather feeding fused W13 MoE directly (`#363` + New PR B).
+    fp8_lm_head: Enable chunked FP8 linear CE loss (New PR C).
+    dual_sc_layout_pin: Optional Dual-SC row-major layout pin (`#355`:
+      `"off"`, `"outer"`, `"both"`).
+    fsdp_group_sizes_auto: Derive Dual-SC FSDP group sizes automatically from
+      the active mesh (`#355`), making recipes portable across 64c/512c/1024c.
+    hbm_mode: Selective remat / host-offload policy for FP8 HBM reclaim:
+      - `"default"`: keep champion's selective + host offload.
+      - `"keep_attn"`: keep `attention.inner_attention` in HBM (only offload
+        `layer_input` and `layer_output`).
+      - `"no_offload"`: drop host offload (`tpu_selective`).
+      - `"save_gdn_core_offload"`: add `gated_delta.core` (`#361`) to both
+        `save_regions` and `scan_offload` to skip 69 GDN fwd replays in bwd.
+      - `"save_gdn_in_proj"`: add `gated_delta.in_proj` (`#361`) to
+        `save_regions` (for BF16 GDN projections in `fp8_moe_attn`).
   """
   if dense_mode not in ("none", "attn", "all"):
     raise ValueError(f"Unsupported dense_mode={dense_mode!r}")
+  valid_hbm_modes = (
+      "default",
+      "keep_attn",
+      "no_offload",
+      "save_gdn_core_offload",
+      "save_gdn_in_proj",
+  )
+  if hbm_mode not in valid_hbm_modes:
+    raise ValueError(f"Unsupported hbm_mode={hbm_mode!r}")
   assert cfg.model_spec is not None
   ep = cfg.parallelism.expert_parallel_degree
   for _, experts, _, _ in cfg.model_spec.model.traverse(
@@ -665,6 +698,13 @@ def _with_qwen38_fp8(
     experts.fp8_w13_tilings = _QWEN38_2_4T_FP8_V2_W13_TILINGS_TPU7X
     experts.fp8_w2_tilings = _QWEN38_2_4T_FP8_V2_W2_TILINGS_TPU7X
 
+  if quantize_token_all_gather:
+    cfg.tpu_config.ep_quantize_token_all_gather = True
+    for _, dispatcher, _, _ in cfg.model_spec.model.traverse(
+        TpuAllToAllTokenDispatcher.Config
+    ):
+      dispatcher.ep_quantize_token_all_gather = True
+
   if dense_mode != "none":
     from torchtitan.experiments.tpu.kernels import fp8_linear
 
@@ -677,7 +717,35 @@ def _with_qwen38_fp8(
         filter_fqns=filter_fqns,
         fp8_grad_weight=fp8_grad_weight,
         fp8_grad_input=fp8_grad_input,
+        fp8_gather_quantized_weights=gather_quantized_dense,
     )
+
+  if fp8_lm_head and hasattr(cfg.loss, "use_fp8"):
+    cfg.loss.use_fp8 = True
+
+  if fsdp_group_sizes_auto:
+    cfg.compile.dual_sc_collectives.fsdp_group_sizes_auto = True
+  if dual_sc_layout_pin is not None:
+    cfg.compile.dual_sc_collectives.layout_pin = dual_sc_layout_pin
+
+  if hbm_mode == "keep_attn":
+    cfg.compile.scan_offload = ("layer_input", "layer_output")
+  elif hbm_mode == "no_offload":
+    cfg.compile.memory_policy = "tpu_selective"
+    cfg.compile.scan_offload = ("layer_input",)
+    cfg.compile.scan_offload_min_bytes = 0
+    cfg.compile.scan_offload_skip_last_layer_output = False
+  elif hbm_mode == "save_gdn_core_offload":
+    if "gated_delta.core" not in cfg.compile.save_regions:
+      cfg.compile.save_regions = (*cfg.compile.save_regions, "gated_delta.core")
+    if "gated_delta.core" not in cfg.compile.scan_offload:
+      cfg.compile.scan_offload = (*cfg.compile.scan_offload, "gated_delta.core")
+  elif hbm_mode == "save_gdn_in_proj":
+    if "gated_delta.in_proj" not in cfg.compile.save_regions:
+      cfg.compile.save_regions = (
+          *cfg.compile.save_regions,
+          "gated_delta.in_proj",
+      )
 
   cfg.tpu_config.mfu_flops_mode = "maxtext"
   return cfg
@@ -723,4 +791,113 @@ def qwen38_2_4t_a95b_fp8_moe_attn_champ_p12_bal():
       qwen38_2_4t_a95b_bf16_champ_p12_bal(),
       dense_mode="attn",
       fp8_grad_weight=False,
+  )
+
+
+def qwen38_2_4t_a95b_fp8_s2_moe_attn_32k_bal():
+  """Wave 2 Tier A (convergence-safe): FP8 MoE + Attn + New PR A + New PR B."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(),
+      dense_mode="attn",
+      fp8_grad_weight=False,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      fsdp_group_sizes_auto=True,
+  )
+
+
+def qwen38_2_4t_a95b_fp8_s2_all_bf16lm_32k_bal():
+  """Wave 2 Tier B (BF16 LM head): FP8 MoE + Heavy Dense + New PR A + New PR B."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(),
+      dense_mode="all",
+      fp8_grad_weight=True,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      fp8_lm_head=False,
+      fsdp_group_sizes_auto=True,
+  )
+
+
+def qwen38_2_4t_a95b_fp8_s2_all_32k_bal():
+  """Wave 2 Tier B full: New PR A (dense prequant) + B (FP8 RoE AG) + C (FP8 LM head)."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(),
+      dense_mode="all",
+      fp8_grad_weight=True,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      fp8_lm_head=True,
+      fsdp_group_sizes_auto=True,
+  )
+
+
+def qwen38_2_4t_a95b_fp8_s2_all_keepattn_32k_bal():
+  """Wave 2 Tier B full + keep attention outputs in HBM + Dual-SC outer layout pin."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(),
+      dense_mode="all",
+      fp8_grad_weight=True,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      fp8_lm_head=True,
+      dual_sc_layout_pin="outer",
+      fsdp_group_sizes_auto=True,
+      hbm_mode="keep_attn",
+  )
+
+
+def qwen38_2_4t_a95b_fp8_s2_all_gdncore_32k_bal():
+  """Wave 2 Tier B full + save & offload gated_delta.core (#361) + Dual-SC pin."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(),
+      dense_mode="all",
+      fp8_grad_weight=True,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      fp8_lm_head=True,
+      dual_sc_layout_pin="outer",
+      fsdp_group_sizes_auto=True,
+      hbm_mode="save_gdn_core_offload",
+  )
+
+
+def qwen38_2_4t_a95b_fp8_s2_all_nooff_32k_bal():
+  """Wave 2 Tier B full + zero host offload (tpu_selective) + Dual-SC pin."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(),
+      dense_mode="all",
+      fp8_grad_weight=True,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      fp8_lm_head=True,
+      dual_sc_layout_pin="outer",
+      fsdp_group_sizes_auto=True,
+      hbm_mode="no_offload",
+  )
+
+
+def qwen38_2_4t_a95b_fp8_s2_all_32k_8k_bal():
+  """Wave 2 Tier B full at 8K context (512c/1024c, 32K tok/chip, balanced)."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_8k_bal(),
+      dense_mode="all",
+      fp8_grad_weight=True,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      fp8_lm_head=True,
+      fsdp_group_sizes_auto=True,
+  )
+
+
+def qwen38_2_4t_a95b_fp8_s2_all_p12_bal():
+  """12L 64-chip proxy of Wave 2 Tier B full."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_p12_bal(),
+      dense_mode="all",
+      fp8_grad_weight=True,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      fp8_lm_head=True,
+      fsdp_group_sizes_auto=True,
   )

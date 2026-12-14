@@ -819,6 +819,57 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
       templates[0].moe.skip_padding_tokens = True
       self.assertIsNone(plan())
 
+  @parameterized.parameters(
+      "qwen38_2_4t_a95b_fp8_moe_champ_32k_bal",
+      "qwen38_2_4t_a95b_fp8_moe_attn_champ_32k_bal",
+      "qwen38_2_4t_a95b_fp8_all_champ_32k_bal",
+      "qwen38_2_4t_a95b_fp8_all_champ_32k_8k_bal",
+      "qwen38_2_4t_a95b_fp8_s2_moe_attn_32k_bal",
+      "qwen38_2_4t_a95b_fp8_s2_all_bf16lm_32k_bal",
+      "qwen38_2_4t_a95b_fp8_s2_all_32k_bal",
+      "qwen38_2_4t_a95b_fp8_s2_all_keepattn_32k_bal",
+      "qwen38_2_4t_a95b_fp8_s2_all_gdncore_32k_bal",
+      "qwen38_2_4t_a95b_fp8_s2_all_nooff_32k_bal",
+      "qwen38_2_4t_a95b_fp8_s2_all_32k_8k_bal",
+      "qwen38_2_4t_a95b_fp8_s2_all_p12_bal",
+  )
+  def test_fp8_recipes_validate_and_build_scan_stack(self, recipe: str):
+    from torchtitan.experiments.tpu.graph_trainer.config import (
+        apply_tpu_graph_trainer_model_transforms,
+    )
+    from torchtitan.experiments.tpu.kernels.fp8_linear import TpuFp8Linear
+
+    cfg = ConfigManager().parse_args([
+        "--module",
+        "torchtitan.experiments.tpu.qwen3_8",
+        "--config",
+        recipe,
+    ])
+    self.assertEqual(cfg.tpu_config.mfu_flops_mode, "maxtext")
+    for _, experts, _, _ in cfg.model_spec.model.traverse(
+        TpuGroupedExperts.Config
+    ):
+      self.assertFalse(experts.use_gmm_v2)
+      self.assertTrue(experts.use_fp8_grouped_mm)
+      self.assertTrue(experts.fp8_use_gmm_v2)
+      self.assertTrue(experts.use_fused_w13)
+      self.assertTrue(experts.fp8_gather_quantized_weights)
+      self.assertTrue(experts.fp8_fuse_dw_accum)
+    if "_s2_" in recipe:
+      self.assertTrue(cfg.tpu_config.ep_quantize_token_all_gather)
+      self.assertTrue(cfg.compile.dual_sc_collectives.fsdp_group_sizes_auto)
+      fp8_linears = list(cfg.model_spec.model.traverse(TpuFp8Linear.Config))
+      self.assertNotEmpty(fp8_linears)
+      for _, lin, _, _ in fp8_linears:
+        self.assertTrue(lin.fp8_gather_quantized_weights)
+    # Verify stacked meta build succeeds cleanly.
+    qwen3_8_tpu.scaled_down(cfg.model_spec.model, num_layers=8)
+    apply_tpu_graph_trainer_model_transforms(cfg)
+    with torch.device("meta"):
+      model = cfg.model_spec.model.build()
+    (stack,) = model.layers.stacks
+    self.assertEqual(stack.period, 4)
+
 
 if __name__ == "__main__":
   absltest.main()

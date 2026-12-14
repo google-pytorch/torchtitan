@@ -90,6 +90,9 @@ class TPUConfig:
   # True quantizes tokens row-wise to e4m3 + FP32 scale before the
   # Ring-of-Experts all-gather and feeds them directly to FP8 experts.
   ep_quantize_token_all_gather: bool | None = None
+  # True all-gathers the routing ids and scores as lane-dense views (see
+  # `TpuAllToAllTokenDispatcher.Config.roe_lane_dense_routing`).
+  ep_roe_lane_dense_routing: bool | None = None
   # TpuGraphTrainer only. True logs each MoE layer's required EP capacity
   # factor on every metrics step: the smallest `ep_capacity_factor` that would
   # have dropped no route in that step. That is the most-loaded token chunk's

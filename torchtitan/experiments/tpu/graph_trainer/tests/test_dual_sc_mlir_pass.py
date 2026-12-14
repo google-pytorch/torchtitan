@@ -759,7 +759,7 @@ class DualScMlirPassTest(unittest.TestCase):
         min_bytes=64 * 1024,
         pin_ag=True,
         pin_rs=True,
-        group_small_ep_rs=group,
+        group_small_ep_collectives=group,
     )
 
   def test_group_small_ep_rs_folds_into_large_ep_rs_call(self):
@@ -818,7 +818,7 @@ class DualScMlirPassTest(unittest.TestCase):
         ep_group_size=16,
         fsdp_group_sizes=frozenset({8}),
         min_bytes=64 * 1024,
-        group_small_ep_rs=True,
+        group_small_ep_collectives=True,
         layout_pin="outer",
         layout_pin_min_bytes=1024,
     )
@@ -827,6 +827,53 @@ class DualScMlirPassTest(unittest.TestCase):
     self.assertEqual(stats["layout_pinned"], 1)
     self.assertEqual(rewritten.count("@LayoutConstraint"), 2)
     _parse_and_verify(rewritten)
+
+  def test_group_small_ep_ag_joins_token_all_gather(self):
+    # Token all-gather (bf16, large) followed by the routing scores (f32) and
+    # ids (i32) all-gathers, all read after the last one: one SC0 call.
+    ep_rg = ", ".join(str(i) for i in range(16))
+
+    def ag(name, arg, handle, dtype, in_shape, out_shape):
+      return (
+          f'    {name} = "stablehlo.all_gather"({arg}) <{{all_gather_dim = 0 : i64, '
+          f"channel_handle = #stablehlo.channel_handle<handle = {handle}, type = 1>, "
+          f"replica_groups = dense<[[{ep_rg}]]> : tensor<1x16xi64>, "
+          "use_global_device_ids}> : "
+          f"(tensor<{in_shape}x{dtype}>) -> tensor<{out_shape}x{dtype}>\n"
+      )
+
+    mlir = (
+        "module @test {\n"
+        "  func.func public @main(%arg0: tensor<64x1024xbf16>, "
+        "%arg1: tensor<64x10xf32>, %arg2: tensor<64x10xi32>) -> "
+        "(tensor<1024x1024xbf16>, tensor<1024x10xf32>, tensor<1024x10xi32>) {\n"
+        + ag("%0", "%arg0", 1, "bf16", "64x1024", "1024x1024")
+        + ag("%1", "%arg1", 2, "f32", "64x10", "1024x10")
+        + ag("%2", "%arg2", 3, "i32", "64x10", "1024x10")
+        + "    return %0, %1, %2 : tensor<1024x1024xbf16>, tensor<1024x10xf32>, "
+        "tensor<1024x10xi32>\n"
+        "  }\n"
+        "}\n"
+    )
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir, config=self._grouping_cfg(True)
+    )
+    self.assertEqual(stats["sc0_grouped_small_ep_ag"], 2)
+    self.assertEqual(stats["sc0_ag"], 1)
+    ir, func, ctx, module = _parse_and_verify(rewritten)
+    with ctx:
+      funcs = _funcs_by_name(ir, func, module)
+      grouped = [n for n in funcs if n.startswith("tt_sc0_ag_grp_")]
+      self.assertEqual(len(grouped), 1)
+      helper_ops = [op.operation for op in funcs[grouped[0]].entry_block.operations]
+      self.assertEqual(
+          len([op for op in helper_ops if op.name == "stablehlo.all_gather"]), 3
+      )
+      main_ops = [op.operation for op in funcs["main"].entry_block.operations]
+      self.assertFalse(any(op.name == "stablehlo.all_gather" for op in main_ops))
+      calls = [op for op in main_ops if op.name == "func.call"]
+      self.assertEqual(len(calls), 1)
+      self.assertEqual(len(calls[0].results), 3)
 
   def test_group_small_ep_rs_skips_when_large_depends_on_small(self):
     mlir = self._grouping_mlir(small_user_before_large=True)

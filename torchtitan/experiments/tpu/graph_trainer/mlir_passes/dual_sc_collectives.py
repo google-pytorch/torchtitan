@@ -202,7 +202,7 @@ class DualScPinConfig:
   pin_rs: bool = True
   pin_ep_rs: bool = False
   offload_small_ep_rs: bool = False
-  group_small_ep_rs: bool = False
+  group_small_ep_collectives: bool = False
   layout_pin: str = "off"
   layout_pin_min_bytes: int = 2 * 1024 * 1024
 
@@ -226,7 +226,9 @@ class DualScPinConfig:
         pin_rs="rs" in ops,
         pin_ep_rs="ep_rs" in ops,
         offload_small_ep_rs=config.offload_small_ep_rs,
-        group_small_ep_rs=getattr(config, "group_small_ep_rs", False),
+        group_small_ep_collectives=getattr(
+            config, "group_small_ep_collectives", False
+        ),
         layout_pin=config.layout_pin,
         layout_pin_min_bytes=config.layout_pin_min_bytes,
     )
@@ -899,6 +901,7 @@ def _empty_stats(pin_config: DualScPinConfig) -> dict[str, int]:
       "sc1_ag": 0,
       "sc1_rs": 0,
       "sc_small_ep_rs": 0,
+      "sc0_grouped_small_ep_ag": 0,
       "sc0_grouped_small_ep_rs": 0,
       "ep_sized_non_ep": 0,
       "skipped_small_or_dtype": 0,
@@ -1017,7 +1020,10 @@ def _block_ancestor(op, parent):
   return None
 
 
-def _group_small_ep_rs_ir(
+_GROUP_SMALL_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _group_small_ep_collectives_ir(
     ir,
     func,
     module,
@@ -1027,24 +1033,24 @@ def _group_small_ep_rs_ir(
     stats: dict[str, int],
     fn_counter: int,
 ) -> tuple[list, int]:
-  """Folds each small f32 EP reduce-scatter into the next large EP one.
+  """Puts small EP collectives in the SparseCore call of a large EP one.
 
-  MaxText's Lineage DeepSeek-V3 router reduce-scatters the router-score
-  gradients in the same SparseCore program as the combine-backward
-  reduce-scatter of the tokens (``dsv3_router.py``) instead of issuing them as
-  separate offloads. Here a small ``f32`` EP reduce-scatter (e.g. the router
-  scores' ``f32[65536, 10] -> f32[4096, 10]``) is moved to the next large
-  ``bf16`` EP reduce-scatter in the same block, and both are outlined into one
-  helper called on ``SC0``. A pair is formed only if no user of the small
-  result sits before the large op (so the large op cannot depend on it).
+  MaxText's Lineage DeepSeek-V3 router issues several collectives in one
+  SparseCore program (e.g. the router-score gradients with the combine-backward
+  reduce-scatter of the tokens, and the routing ids/scores with the token
+  all-gather) instead of separate offloads. Here each large ``bf16`` EP
+  all-gather / reduce-scatter (at least ``min_bytes``) takes the small EP
+  collectives of the same kind in the same block that sit between it and the
+  neighbouring large ones: routing arrays that are not ``bf16`` (``f32``
+  scores, ``i32`` ids) or under ``min_bytes``, up to 16 MiB. The group is
+  outlined into one helper called on ``SC0`` at the last member's position.
+  A member joins only if none of its results' users (nor the large one's) sit
+  before that position, so no member depends on another.
 
-  Returns the ops that remain to be handled by the per-op loop, and the
-  updated helper-name counter.
+  Returns the ops left for the per-op loop and the updated name counter.
   """
 
   def info(op):
-    if op.name != "stablehlo.reduce_scatter":
-      return None
     if len(op.operands) != 1 or len(op.results) != 1:
       return None
     group_size = _replica_group_size(ir, op)
@@ -1056,107 +1062,140 @@ def _group_small_ep_rs_ir(
       return None
     if not _is_ep_collective(ir, op, group_size, pin_config, ep_groups):
       return None
-    return max(i[0], o[0]), i[1]
+    kind = "ag" if op.name == "stablehlo.all_gather" else "rs"
+    nbytes = max(i[0], o[0])
+    dtype = i[1]
+    if dtype == "bf16" and nbytes >= pin_config.min_bytes:
+      return kind, "large"
+    if nbytes <= _GROUP_SMALL_MAX_BYTES and (
+        dtype != "bf16" or nbytes < pin_config.min_bytes
+    ):
+      return kind, "small"
+    return None
 
   infos = [info(op) for op in targets]
-  smalls = [
-      k for k, x in enumerate(infos)
-      if x is not None and x[1] == "f32" and x[0] < pin_config.min_bytes
-  ]
-  larges = [
-      k for k, x in enumerate(infos)
-      if x is not None and x[1] == "bf16" and x[0] >= pin_config.min_bytes
-  ]
-  used = set()
-  pairs = []
-  for s in smalls:
-    small = targets[s]
-    parent = small.parent
-    block_ops = None
-    for l in larges:
-      if l in used or l < s:
-        continue
-      large = targets[l]
-      if large.parent != parent:
-        continue
-      if block_ops is None:
-        block_ops = list(small.block.operations)
-      def index(o):
-        for idx, b in enumerate(block_ops):
-          if b.operation == o:
-            return idx
-        return None
-      si, li = index(small), index(large)
-      if si is None or li is None or li <= si:
-        continue
-      ok = True
-      for use in small.results[0].uses:
-        anc = _block_ancestor(use.owner, parent)
-        ai = index(anc) if anc is not None else None
-        if ai is None or ai < li:
-          ok = False
-          break
-      if not ok:
-        continue
-      used.add(l)
-      pairs.append((s, l))
-      break
+  # [parent op, kind, member indices]; ops are compared, not hashed.
+  buckets = []
+  for k, x in enumerate(infos):
+    if x is None:
+      continue
+    parent = targets[k].parent
+    for bucket in buckets:
+      if bucket[0] == parent and bucket[1] == x[0]:
+        bucket[2].append(k)
+        break
+    else:
+      buckets.append([parent, x[0], [k]])
 
   removed = set()
-  for s, l in pairs:
-    small, large = targets[s], targets[l]
-    s_in, s_out = small.operands[0], small.results[0]
-    l_in, l_out = large.operands[0], large.results[0]
-    fn_name = f"tt_sc0_rs_grp_{fn_counter}"
-    fn_counter += 1
-    fn_type = ir.FunctionType.get(
-        [l_in.type, s_in.type], [l_out.type, s_out.type]
-    )
-    with ir.InsertionPoint(module.body), large.location:
-      helper = func.FuncOp(fn_name, fn_type, visibility="private")
-      entry = helper.add_entry_block(arg_locs=[large.location, small.location])
-      with ir.InsertionPoint(entry):
-        cl = large.clone()
-        cl.operation.replace_uses_of_with(l_in, entry.arguments[0])
-        cs = small.clone()
-        cs.operation.replace_uses_of_with(s_in, entry.arguments[1])
-        func.ReturnOp([cl.results[0], cs.results[0]])
-    backend_cfg_json = json.dumps(
-        {"sparse_core_config": {"core_ids": [0], "core_id_mutability": False}}
-    )
-    # Keep the large op's row-major layout pins, as the per-op path does:
-    # without them XLA inserts relayout copies at the SparseCore call.
-    pin_outer = False
-    if pin_config.layout_pin != "off":
-      l_bytes = max(
-          _tensor_type_nbytes(ir, l_in.type)[0],
-          _tensor_type_nbytes(ir, l_out.type)[0],
+  for parent, kind, members in buckets:
+    block_ops = list(targets[members[0]].block.operations)
+
+    def index(o):
+      for idx, b in enumerate(block_ops):
+        if b.operation == o:
+          return idx
+      return None
+
+    def first_use(op):
+      best = None
+      for result in op.results:
+        for use in result.uses:
+          anc = _block_ancestor(use.owner, parent)
+          ai = index(anc) if anc is not None else None
+          if ai is None:
+            return -1
+          best = ai if best is None else min(best, ai)
+      return best if best is not None else len(block_ops)
+
+    pos = {k: index(targets[k]) for k in members}
+    if any(v is None for v in pos.values()):
+      continue
+    members.sort(key=pos.__getitem__)
+    larges = [k for k in members if infos[k][1] == "large"]
+    used = set()
+    for li, l in enumerate(larges):
+      lo = pos[larges[li - 1]] if li else -1
+      hi = pos[larges[li + 1]] if li + 1 < len(larges) else len(block_ops)
+      cands = [
+          k for k in members
+          if infos[k][1] == "small" and k not in used and lo < pos[k] < hi
+      ]
+      l_first = first_use(targets[l])
+      chosen = [k for k in cands if pos[k] < l_first]
+      while True:
+        p_last = max([pos[l]] + [pos[k] for k in chosen])
+        keep = [k for k in chosen if first_use(targets[k]) > p_last]
+        if l_first <= p_last:
+          # The large op is read before the last member: keep only members
+          # before that read.
+          keep = [k for k in keep if pos[k] < l_first]
+        if keep == chosen:
+          break
+        chosen = keep
+      if not chosen:
+        continue
+      group = sorted([l] + chosen, key=pos.__getitem__)
+      ops = [targets[k] for k in group]
+      last = ops[-1]
+      ins = [op.operands[0] for op in ops]
+      outs = [op.results[0] for op in ops]
+      fn_name = f"tt_sc0_{kind}_grp_{fn_counter}"
+      fn_counter += 1
+      fn_type = ir.FunctionType.get(
+          [v.type for v in ins], [v.type for v in outs]
       )
-      skip_reason = _layout_pin_skip_reason(ir, large, l_bytes, pin_config)
-      if skip_reason is None:
-        pin_outer = True
-        stats["layout_pinned"] += 1
-      else:
-        stats[skip_reason] += 1
-    with ir.InsertionPoint(large), large.location:
-      call_in = _layout_constraint(ir, l_in) if pin_outer else l_in
-      call = func.CallOp(helper, [call_in, s_in])
-      call.operation.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(
-          {
-              "_xla_compute_type": ir.StringAttr.get("sparseoffload"),
-              "backend_config": ir.StringAttr.get(backend_cfg_json),
-          }
+      with ir.InsertionPoint(module.body), last.location:
+        helper = func.FuncOp(fn_name, fn_type, visibility="private")
+        entry = helper.add_entry_block(arg_locs=[op.location for op in ops])
+        with ir.InsertionPoint(entry):
+          cloned = []
+          for op, v, arg in zip(ops, ins, entry.arguments):
+            c = op.clone()
+            c.operation.replace_uses_of_with(v, arg)
+            cloned.append(c.results[0])
+          func.ReturnOp(cloned)
+      large = targets[l]
+      l_slot = group.index(l)
+      # Keep the large op's row-major layout pins, as the per-op path does:
+      # without them XLA inserts relayout copies at the SparseCore call.
+      pin_outer = False
+      if pin_config.layout_pin != "off":
+        l_bytes = max(
+            _tensor_type_nbytes(ir, large.operands[0].type)[0],
+            _tensor_type_nbytes(ir, large.results[0].type)[0],
+        )
+        skip_reason = _layout_pin_skip_reason(ir, large, l_bytes, pin_config)
+        if skip_reason is None:
+          pin_outer = True
+          stats["layout_pinned"] += 1
+        else:
+          stats[skip_reason] += 1
+      backend_cfg_json = json.dumps(
+          {"sparse_core_config": {"core_ids": [0], "core_id_mutability": False}}
       )
-      large_out = call.results[0]
-      if pin_outer:
-        large_out = _layout_constraint(ir, large_out)
-    l_out.replace_all_uses_with(large_out)
-    s_out.replace_all_uses_with(call.results[1])
-    large.erase()
-    small.erase()
-    removed.update((s, l))
-    stats["sc0_rs"] += 1
-    stats["sc0_grouped_small_ep_rs"] += 1
+      with ir.InsertionPoint(last), last.location:
+        call_ins = list(ins)
+        if pin_outer:
+          call_ins[l_slot] = _layout_constraint(ir, call_ins[l_slot])
+        call = func.CallOp(helper, call_ins)
+        call.operation.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(
+            {
+                "_xla_compute_type": ir.StringAttr.get("sparseoffload"),
+                "backend_config": ir.StringAttr.get(backend_cfg_json),
+            }
+        )
+        call_outs = list(call.results)
+        if pin_outer:
+          call_outs[l_slot] = _layout_constraint(ir, call_outs[l_slot])
+      for v, new_v in zip(outs, call_outs):
+        v.replace_all_uses_with(new_v)
+      for op in reversed(ops):
+        op.erase()
+      used.update(chosen)
+      removed.update(group)
+      stats[f"sc0_{kind}"] += 1
+      stats[f"sc0_grouped_small_ep_{kind}"] += len(chosen)
   remaining = [op for k, op in enumerate(targets) if k not in removed]
   return remaining, fn_counter
 
@@ -1201,8 +1240,8 @@ def _rewrite_dual_sc_collectives_ir(
   ]
 
   fn_counter = 0
-  if pin_config.group_small_ep_rs:
-    targets, fn_counter = _group_small_ep_rs_ir(
+  if pin_config.group_small_ep_collectives:
+    targets, fn_counter = _group_small_ep_collectives_ir(
         ir, func, module, targets, pin_config, ep_groups, stats, fn_counter
     )
   for op in targets:

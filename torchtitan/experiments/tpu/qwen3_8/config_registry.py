@@ -633,9 +633,15 @@ def _with_qwen38_fp8(
     gather_quantized_dense: bool = False,
     quantize_token_all_gather: bool = False,
     fp8_lm_head: bool = False,
+    fp8_lm_head_block_size: int | None = None,
     dual_sc_layout_pin: str | None = None,
+    dual_sc_pin_ops: tuple[str, ...] | None = None,
+    dual_sc_ep_core_id: int | None = None,
+    dual_sc_fsdp_core_id: int | None = None,
     fsdp_group_sizes_auto: bool = False,
     hbm_mode: str = "default",
+    scheduler_smem_limit: int | None = None,
+    lr_override: float | None = None,
 ):
   """Converts a Qwen3.8 BF16 champion recipe to FP8 experts (+ optional dense FP8).
 
@@ -731,11 +737,31 @@ def _with_qwen38_fp8(
 
   if fp8_lm_head and hasattr(cfg.loss, "use_fp8"):
     cfg.loss.use_fp8 = True
+  if fp8_lm_head_block_size is not None and hasattr(cfg.loss, "b_block_size"):
+    cfg.loss.b_block_size = fp8_lm_head_block_size
 
   if fsdp_group_sizes_auto:
     cfg.compile.dual_sc_collectives.fsdp_group_sizes_auto = True
   if dual_sc_layout_pin is not None:
     cfg.compile.dual_sc_collectives.layout_pin = dual_sc_layout_pin
+  if dual_sc_pin_ops is not None:
+    cfg.compile.dual_sc_collectives.pin_ops = dual_sc_pin_ops
+  if dual_sc_ep_core_id is not None:
+    cfg.compile.dual_sc_collectives.ep_core_id = dual_sc_ep_core_id
+  if dual_sc_fsdp_core_id is not None:
+    cfg.compile.dual_sc_collectives.fsdp_core_id = dual_sc_fsdp_core_id
+  if scheduler_smem_limit is not None:
+    cfg.libtpu_init_flags = tpu_flags.merge_flags(
+        cfg.libtpu_init_flags,
+        {
+            "xla_tpu_scheduler_percent_shared_memory_limit": str(
+                scheduler_smem_limit
+            )
+        },
+    )
+  if lr_override is not None:
+    for pg in cfg.optimizer.param_groups:
+      pg.optimizer_kwargs["lr"] = lr_override
 
   if hbm_mode == "keep_attn":
     cfg.compile.scan_offload = ("layer_input", "layer_output")
@@ -909,4 +935,84 @@ def qwen38_2_4t_a95b_fp8_s2_all_p12_bal():
       quantize_token_all_gather=True,
       fp8_lm_head=True,
       fsdp_group_sizes_auto=True,
+  )
+
+
+def qwen38_2_4t_a95b_fp8_w3_sc_swap_32k_bal():
+  """Wave 3 Tier B full: Dual-SC (ag,rs) EP->SC1/FSDP->SC0 + native FP8 + fast bwd quant."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(),
+      dense_mode="all",
+      fp8_grad_weight=True,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      fp8_lm_head=True,
+      fp8_lm_head_block_size=2048,
+      dual_sc_layout_pin="outer",
+      dual_sc_pin_ops=("ag", "rs"),
+      dual_sc_ep_core_id=1,
+      dual_sc_fsdp_core_id=0,
+      fsdp_group_sizes_auto=True,
+      hbm_mode="keep_attn",
+      scheduler_smem_limit=115,
+  )
+
+
+def qwen38_2_4t_a95b_fp8_w3_sc_noswap_32k_bal():
+  """Wave 3 Tier B full A/B: Dual-SC (ag,rs) EP->SC0/FSDP->SC1."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(),
+      dense_mode="all",
+      fp8_grad_weight=True,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      fp8_lm_head=True,
+      fp8_lm_head_block_size=2048,
+      dual_sc_layout_pin="outer",
+      dual_sc_pin_ops=("ag", "rs"),
+      dual_sc_ep_core_id=0,
+      dual_sc_fsdp_core_id=1,
+      fsdp_group_sizes_auto=True,
+      hbm_mode="keep_attn",
+      scheduler_smem_limit=115,
+  )
+
+
+def qwen38_2_4t_a95b_fp8_w3_moe_attn_lr1e5_32k_bal():
+  """Wave 3 Tier A (convergence-safe) with lr=1e-5."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(),
+      dense_mode="attn",
+      fp8_grad_weight=False,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      dual_sc_layout_pin="outer",
+      dual_sc_pin_ops=("ag", "rs"),
+      dual_sc_ep_core_id=1,
+      dual_sc_fsdp_core_id=0,
+      fsdp_group_sizes_auto=True,
+      hbm_mode="keep_attn",
+      scheduler_smem_limit=115,
+      lr_override=1e-5,
+  )
+
+
+def qwen38_2_4t_a95b_fp8_w3_all_lr1e5_32k_bal():
+  """Wave 3 Tier B full with lr=1e-5 for convergence check."""
+  return _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(),
+      dense_mode="all",
+      fp8_grad_weight=True,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      fp8_lm_head=True,
+      fp8_lm_head_block_size=2048,
+      dual_sc_layout_pin="outer",
+      dual_sc_pin_ops=("ag", "rs"),
+      dual_sc_ep_core_id=1,
+      dual_sc_fsdp_core_id=0,
+      fsdp_group_sizes_auto=True,
+      hbm_mode="keep_attn",
+      scheduler_smem_limit=115,
+      lr_override=1e-5,
   )

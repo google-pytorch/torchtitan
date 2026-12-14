@@ -1170,6 +1170,44 @@ class OverflowTailTest(_HighestJaxMatmulPrecision):
                 to_torch(got), to_torch(want), rtol=0, atol=0, msg=name
             )
 
+  def test_fp8_prequantized_overflow_loop_is_under_overflow_cond(self):
+    """The FP8 impls run their loop, and so the dequant, only on overflow.
+
+    XLA may hoist the loop-invariant dequantization out of the while body;
+    under the ``count > cap`` cond it then still runs only on overflow.
+    """
+    try:
+      import jax
+
+      from torchtitan.experiments.tpu.kernels import roe_overflow_tc as tc
+    except ImportError as exc:  # pragma: no cover
+      self.skipTest(f"needs JAX and torch_tpu: {exc}")
+    jnp = jax.numpy
+    e, d, f, g, top_k, cap = 2, 16, 16, 12, 2, 8
+    m = g * top_k
+    args = (
+        jnp.zeros((g, d), jnp.bfloat16),
+        jnp.zeros((g, d), jnp.bfloat16),
+        jnp.zeros((m,), jnp.float32),
+        jnp.zeros((e, d, 2 * f), jnp.float8_e4m3fn),
+        jnp.ones((1, 2 * f), jnp.float32),
+        jnp.zeros((e, f, d), jnp.float8_e4m3fn),
+        jnp.ones((1, d), jnp.float32),
+        jnp.arange(m, dtype=jnp.int32),
+        jnp.asarray([10, 10], dtype=jnp.int32),
+        jnp.asarray([20], dtype=jnp.int32),
+    )
+    for impl in (tc.overflow_fwd_pre_impl, tc.overflow_bwd_pre_impl):
+      with self.subTest(impl.__name__):
+        jaxpr = jax.make_jaxpr(
+            lambda *a, impl=impl: impl(
+                *a, cap=cap, top_k=top_k, activation="silu"
+            )
+        )(*args).jaxpr
+        top = [eqn.primitive.name for eqn in jaxpr.eqns]
+        self.assertIn("cond", top)
+        self.assertNotIn("while", top)
+
   def test_fp8_prequantized_overflow_tail_cpu_matches_reference(self):
     """CPU ``overflow_tail`` on FP8 weights matches the reference on them.
 

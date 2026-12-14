@@ -176,21 +176,35 @@ def _gather_rows(x_all, tok, valid, cap):
   return jnp.where(valid[:, None], rows, jnp.zeros((), rows.dtype))
 
 
-def _run_windows(body, init, count, *, cap, fori, max_windows):
+def _run_windows(
+    body, init, count, *, cap, fori, max_windows, skip_without_overflow=False
+):
   """Folds ``body(start, carry)`` over windows ``start = cap, 2 cap, ...``.
 
   ``fori=False`` (production): a ``lax.while_loop`` while ``start < count``
   (dynamic trip count). ``fori=True`` (test-only): a ``lax.fori_loop`` over
   ``max_windows`` windows, each a ``lax.cond`` that skips windows starting at
   or past ``count``.
+
+  ``skip_without_overflow`` puts the ``while_loop`` under a ``lax.cond`` on
+  ``count > cap``. Same result (the loop runs zero iterations otherwise), but
+  anything XLA hoists out of the loop body as loop-invariant -- such as the
+  pre-quantized path's FP8 dequantization -- lands in the taken branch, so a
+  step without overflow does not pay for it.
   """
   if not fori:
-    _, out = lax.while_loop(
-        lambda c: c[0] < count,
-        lambda c: (c[0] + cap, body(c[0], c[1])),
-        (jnp.int32(cap), init),
-    )
-    return out
+
+    def loop(carry):
+      _, out = lax.while_loop(
+          lambda c: c[0] < count,
+          lambda c: (c[0] + cap, body(c[0], c[1])),
+          (jnp.int32(cap), carry),
+      )
+      return out
+
+    if skip_without_overflow:
+      return lax.cond(count > cap, loop, lambda c: c, init)
+    return loop(init)
 
   def fbody(i, carry):
     start = (i + 1) * cap
@@ -208,31 +222,29 @@ def _opts(activation, use_pallas, interpret, tiles):
   )
 
 
-def overflow_fwd_impl(
+def _overflow_fwd(
     partial,
     x_all,
     scores_flat_M,
-    w1,
-    w3,
-    w2,
+    weights_fn,
     slot_order_M,
     group_sizes_e,
     count,
     *,
-    cap: int,
-    top_k: int,
-    activation: str,
-    start_offset=0,
-    use_pallas: bool = False,
-    interpret: bool = False,
-    fori: bool = False,
-    max_windows: int = 0,
-    tiles: tuple[int, int, int] = (0, 0, 0),
+    cap,
+    top_k,
+    activation,
+    start_offset,
+    use_pallas,
+    interpret,
+    fori,
+    max_windows,
+    tiles,
+    skip_without_overflow=False,
 ):
-  """``partial`` plus the expert outputs of sorted slots ``[cap, count)``.
+  """Shared body of ``overflow_fwd_impl`` and ``overflow_fwd_pre_impl``.
 
-  ``interpret``, ``fori``, ``max_windows`` and ``tiles`` are test-only (the
-  jax_op passes none of them).
+  ``weights_fn()`` returns ``(w1, w3, w2)`` and is called inside each window.
   """
   opts = _opts(activation, use_pallas, interpret, tiles)
   num_rows = partial.shape[0]
@@ -242,6 +254,7 @@ def overflow_fwd_impl(
   scores_f32 = scores_flat_M.astype(_F32)
 
   def body(start, acc):
+    w1, w3, w2 = weights_fn()
     slots, valid, tok, gs = _window_tables(
         slot_pad,
         group_sizes_e,
@@ -259,40 +272,44 @@ def overflow_fwd_impl(
     return acc.at[dst].add(y.reshape((cap,) + acc.shape[1:]), mode="drop")
 
   return _run_windows(
-      body, partial, count, cap=cap, fori=fori, max_windows=max_windows
+      body,
+      partial,
+      count,
+      cap=cap,
+      fori=fori,
+      max_windows=max_windows,
+      skip_without_overflow=skip_without_overflow,
   )
 
 
-def overflow_bwd_impl(
+def _overflow_bwd(
     grad_out,
     x_all,
     scores_flat_M,
-    w1,
-    w3,
-    w2,
+    weights_fn,
+    weight_shapes,
+    weight_dtypes,
     slot_order_M,
     group_sizes_e,
     count,
     *,
-    cap: int,
-    top_k: int,
-    activation: str,
-    start_offset=0,
-    use_pallas: bool = False,
-    interpret: bool = False,
-    fori: bool = False,
-    max_windows: int = 0,
-    tiles: tuple[int, int, int] = (0, 0, 0),
-    fp32_weight_grads: bool = False,
+    cap,
+    top_k,
+    activation,
+    start_offset,
+    use_pallas,
+    interpret,
+    fori,
+    max_windows,
+    tiles,
+    fp32_weight_grads,
+    skip_without_overflow=False,
 ):
-  """``(d x_all, d scores_flat_M, d w1, d w3, d w2)`` of the overflow tail.
+  """Shared body of ``overflow_bwd_impl`` and ``overflow_bwd_pre_impl``.
 
-  With ``fp32_weight_grads`` the weight gradients are returned in FP32 (the
-  window sum, not rounded), for a caller that adds them straight into an FP32
-  accumulator; otherwise in the weights' dtype.
-
-  ``interpret``, ``fori``, ``max_windows`` and ``tiles`` are test-only (the
-  jax_op passes none of them).
+  ``weights_fn()`` returns ``(w1, w3, w2)`` and is called inside each window.
+  The weight gradients have ``weight_shapes`` and, unless
+  ``fp32_weight_grads``, ``weight_dtypes``.
   """
   opts = _opts(activation, use_pallas, interpret, tiles)
   num_rows = x_all.shape[0]
@@ -304,6 +321,7 @@ def overflow_bwd_impl(
 
   def body(start, carry):
     dx, ds, dw1, dw3, dw2 = carry
+    w1, w3, w2 = weights_fn()
     slots, valid, tok, gs = _window_tables(
         slot_pad,
         group_sizes_e,
@@ -342,25 +360,133 @@ def overflow_bwd_impl(
 
   # Row, score and weight gradients accumulate across windows in FP32 and
   # are cast once at the end.
+  w1_shape, w3_shape, w2_shape = weight_shapes
   init = (
       jnp.zeros(x_all.shape, _F32),
       jnp.zeros((m,), _F32),
-      jnp.zeros(w1.shape, _F32),
-      jnp.zeros(w3.shape, _F32),
-      jnp.zeros(w2.shape, _F32),
+      jnp.zeros(w1_shape, _F32),
+      jnp.zeros(w3_shape, _F32),
+      jnp.zeros(w2_shape, _F32),
   )
   dx, ds, dw1, dw3, dw2 = _run_windows(
-      body, init, count, cap=cap, fori=fori, max_windows=max_windows
+      body,
+      init,
+      count,
+      cap=cap,
+      fori=fori,
+      max_windows=max_windows,
+      skip_without_overflow=skip_without_overflow,
   )
   if not fp32_weight_grads:
-    dw1 = dw1.astype(w1.dtype)
-    dw3 = dw3.astype(w3.dtype)
-    dw2 = dw2.astype(w2.dtype)
+    w1_dtype, w3_dtype, w2_dtype = weight_dtypes
+    dw1 = dw1.astype(w1_dtype)
+    dw3 = dw3.astype(w3_dtype)
+    dw2 = dw2.astype(w2_dtype)
   return dx.astype(x_all.dtype), ds.astype(scores_flat_M.dtype), dw1, dw3, dw2
 
 
+def overflow_fwd_impl(
+    partial,
+    x_all,
+    scores_flat_M,
+    w1,
+    w3,
+    w2,
+    slot_order_M,
+    group_sizes_e,
+    count,
+    *,
+    cap: int,
+    top_k: int,
+    activation: str,
+    start_offset=0,
+    use_pallas: bool = False,
+    interpret: bool = False,
+    fori: bool = False,
+    max_windows: int = 0,
+    tiles: tuple[int, int, int] = (0, 0, 0),
+):
+  """``partial`` plus the expert outputs of sorted slots ``[cap, count)``.
+
+  ``interpret``, ``fori``, ``max_windows`` and ``tiles`` are test-only (the
+  jax_op passes none of them).
+  """
+  return _overflow_fwd(
+      partial,
+      x_all,
+      scores_flat_M,
+      lambda: (w1, w3, w2),
+      slot_order_M,
+      group_sizes_e,
+      count,
+      cap=cap,
+      top_k=top_k,
+      activation=activation,
+      start_offset=start_offset,
+      use_pallas=use_pallas,
+      interpret=interpret,
+      fori=fori,
+      max_windows=max_windows,
+      tiles=tiles,
+  )
+
+
+def overflow_bwd_impl(
+    grad_out,
+    x_all,
+    scores_flat_M,
+    w1,
+    w3,
+    w2,
+    slot_order_M,
+    group_sizes_e,
+    count,
+    *,
+    cap: int,
+    top_k: int,
+    activation: str,
+    start_offset=0,
+    use_pallas: bool = False,
+    interpret: bool = False,
+    fori: bool = False,
+    max_windows: int = 0,
+    tiles: tuple[int, int, int] = (0, 0, 0),
+    fp32_weight_grads: bool = False,
+):
+  """``(d x_all, d scores_flat_M, d w1, d w3, d w2)`` of the overflow tail.
+
+  With ``fp32_weight_grads`` the weight gradients are returned in FP32 (the
+  window sum, not rounded), for a caller that adds them straight into an FP32
+  accumulator; otherwise in the weights' dtype.
+
+  ``interpret``, ``fori``, ``max_windows`` and ``tiles`` are test-only (the
+  jax_op passes none of them).
+  """
+  return _overflow_bwd(
+      grad_out,
+      x_all,
+      scores_flat_M,
+      lambda: (w1, w3, w2),
+      (w1.shape, w3.shape, w2.shape),
+      (w1.dtype, w3.dtype, w2.dtype),
+      slot_order_M,
+      group_sizes_e,
+      count,
+      cap=cap,
+      top_k=top_k,
+      activation=activation,
+      start_offset=start_offset,
+      use_pallas=use_pallas,
+      interpret=interpret,
+      fori=fori,
+      max_windows=max_windows,
+      tiles=tiles,
+      fp32_weight_grads=fp32_weight_grads,
+  )
+
+
 def _dequantize_fp8_weights(w13_q, w13_scale, w2_q, w2_scale):
-  """Dequantize pre-quantized e4m3 expert weights to BF16 inside the loop."""
+  """Dequantize pre-quantized e4m3 expert weights to BF16."""
   w13 = (
       w13_q.astype(_F32) * w13_scale.astype(_F32).reshape(1, 1, -1)
   ).astype(jnp.bfloat16)
@@ -393,38 +519,30 @@ def overflow_fwd_pre_impl(
     max_windows: int = 0,
     tiles: tuple[int, int, int] = (0, 0, 0),
 ):
-  """``overflow_fwd_impl`` using pre-quantized FP8 weights dequantized in-loop.
+  """``overflow_fwd_impl`` on pre-quantized FP8 weights, dequantized in-loop.
 
-  Dequantization happens inside each loop iteration so zero overflow pays zero
-  dequantization cost and the BF16 forward weights stay unused (dead for DCE).
+  Each window dequantizes the weights itself, and the loop sits under a
+  ``lax.cond`` on overflow (see ``_run_windows``), so a step without overflow
+  never dequantizes and the BF16 forward weights stay unused (dead for DCE).
   """
-  opts = _opts(activation, use_pallas, interpret, tiles)
-  num_rows = partial.shape[0]
-  slot_pad = jnp.pad(slot_order_M.astype(jnp.int32), (0, cap))
-  count = count.reshape(()).astype(jnp.int32)
-  start_offset = jnp.asarray(start_offset, dtype=jnp.int32).reshape(())
-  scores_f32 = scores_flat_M.astype(_F32)
-
-  def body(start, acc):
-    w1, w3, w2 = _dequantize_fp8_weights(w13_q, w13_scale, w2_q, w2_scale)
-    slots, valid, tok, gs = _window_tables(
-        slot_pad,
-        group_sizes_e,
-        count,
-        start,
-        start_offset=start_offset,
-        cap=cap,
-        top_k=top_k,
-    )
-    rows = _gather_rows(x_all, tok, valid, cap)
-    w_rows = jnp.where(valid, scores_f32[jnp.where(valid, slots, 0)], 0.0)
-    y = _window_core(rows, w_rows, w1, w3, w2, gs, valid, opts)
-    y = jnp.where(valid[:, None], y, 0.0).astype(acc.dtype)
-    dst = jnp.where(valid, tok, num_rows)  # Out of range: dropped.
-    return acc.at[dst].add(y.reshape((cap,) + acc.shape[1:]), mode="drop")
-
-  return _run_windows(
-      body, partial, count, cap=cap, fori=fori, max_windows=max_windows
+  return _overflow_fwd(
+      partial,
+      x_all,
+      scores_flat_M,
+      lambda: _dequantize_fp8_weights(w13_q, w13_scale, w2_q, w2_scale),
+      slot_order_M,
+      group_sizes_e,
+      count,
+      cap=cap,
+      top_k=top_k,
+      activation=activation,
+      start_offset=start_offset,
+      use_pallas=use_pallas,
+      interpret=interpret,
+      fori=fori,
+      max_windows=max_windows,
+      tiles=tiles,
+      skip_without_overflow=True,
   )
 
 
@@ -451,71 +569,39 @@ def overflow_bwd_pre_impl(
     tiles: tuple[int, int, int] = (0, 0, 0),
     fp32_weight_grads: bool = False,
 ):
-  """``overflow_bwd_impl`` using pre-quantized FP8 weights dequantized in-loop."""
-  opts = _opts(activation, use_pallas, interpret, tiles)
-  num_rows = x_all.shape[0]
-  m = scores_flat_M.shape[0]
+  """``overflow_bwd_impl`` on pre-quantized FP8 weights, dequantized in-loop.
+
+  The weight gradients are BF16 (the dequantized weights' dtype) unless
+  ``fp32_weight_grads``.
+  """
   num_experts, dim, two_f = w13_q.shape
   hidden_dim = two_f // 2
-  slot_pad = jnp.pad(slot_order_M.astype(jnp.int32), (0, cap))
-  count = count.reshape(()).astype(jnp.int32)
-  start_offset = jnp.asarray(start_offset, dtype=jnp.int32).reshape(())
-  scores_f32 = scores_flat_M.astype(_F32)
-
-  def body(start, carry):
-    dx, ds, dw1, dw3, dw2 = carry
-    w1, w3, w2 = _dequantize_fp8_weights(w13_q, w13_scale, w2_q, w2_scale)
-    slots, valid, tok, gs = _window_tables(
-        slot_pad,
-        group_sizes_e,
-        count,
-        start,
-        start_offset=start_offset,
-        cap=cap,
-        top_k=top_k,
-    )
-    rows = _gather_rows(x_all, tok, valid, cap)
-    w_rows = jnp.where(valid, scores_f32[jnp.where(valid, slots, 0)], 0.0)
-    gy = jnp.take(grad_out, tok, axis=0).reshape(cap, -1).astype(_F32)
-    gy = jnp.where(valid[:, None], gy, 0.0)
-    _, vjp = jax.vjp(
-        lambda r, w, a, b, c: _window_core(r, w, a, b, c, gs, valid, opts),
-        rows,
-        w_rows,
-        w1,
-        w3,
-        w2,
-    )
-    d_rows, d_w_rows, d1, d3, d2 = vjp(gy)
-    d_rows = jnp.where(valid[:, None], d_rows, 0.0).astype(_F32)
-    dst = jnp.where(valid, tok, num_rows)
-    dx = dx.at[dst].add(d_rows.reshape((cap,) + dx.shape[1:]), mode="drop")
-    ds = ds.at[jnp.where(valid, slots, m)].add(
-        jnp.where(valid, d_w_rows, 0.0), mode="drop"
-    )
-    return (
-        dx,
-        ds,
-        dw1 + d1.astype(_F32),
-        dw3 + d3.astype(_F32),
-        dw2 + d2.astype(_F32),
-    )
-
-  init = (
-      jnp.zeros(x_all.shape, _F32),
-      jnp.zeros((m,), _F32),
-      jnp.zeros((num_experts, dim, hidden_dim), _F32),
-      jnp.zeros((num_experts, dim, hidden_dim), _F32),
-      jnp.zeros((num_experts, hidden_dim, dim), _F32),
+  return _overflow_bwd(
+      grad_out,
+      x_all,
+      scores_flat_M,
+      lambda: _dequantize_fp8_weights(w13_q, w13_scale, w2_q, w2_scale),
+      (
+          (num_experts, dim, hidden_dim),
+          (num_experts, dim, hidden_dim),
+          (num_experts, hidden_dim, dim),
+      ),
+      (jnp.bfloat16,) * 3,
+      slot_order_M,
+      group_sizes_e,
+      count,
+      cap=cap,
+      top_k=top_k,
+      activation=activation,
+      start_offset=start_offset,
+      use_pallas=use_pallas,
+      interpret=interpret,
+      fori=fori,
+      max_windows=max_windows,
+      tiles=tiles,
+      fp32_weight_grads=fp32_weight_grads,
+      skip_without_overflow=True,
   )
-  dx, ds, dw1, dw3, dw2 = _run_windows(
-      body, init, count, cap=cap, fori=fori, max_windows=max_windows
-  )
-  if not fp32_weight_grads:
-    dw1 = dw1.astype(jnp.bfloat16)
-    dw3 = dw3.astype(jnp.bfloat16)
-    dw2 = dw2.astype(jnp.bfloat16)
-  return dx.astype(x_all.dtype), ds.astype(scores_flat_M.dtype), dw1, dw3, dw2
 
 
 def _roe_overflow_fwd_jax(

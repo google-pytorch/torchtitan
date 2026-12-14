@@ -307,6 +307,22 @@ def _fp8_linear_weight_quant_op(
     return w_q, w_scale.reshape(-1)
 
 
+@pallas.jax_op("tt_fp8::linear_weight_row_amax")
+def _fp8_linear_weight_row_amax_op(w_shard: jax.Array) -> jax.Array:
+    """Returns ``[1, N]`` FP32 local row absmax of ``[N, K_shard]``."""
+    return jnp.max(jnp.abs(w_shard), axis=1).astype(jnp.float32).reshape(1, -1)
+
+
+@pallas.jax_op("tt_fp8::linear_weight_quant_from_amax")
+def _fp8_linear_weight_quant_from_amax_op(
+    w_shard: jax.Array, amax: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Quantizes ``[N, K_shard]`` using global ``amax [1, N]``."""
+    scale = fp8_scale.scale_from_amax(amax.reshape(-1, 1), FWD_DTYPE)
+    w_q = (w_shard.astype(jnp.float32) / scale).astype(FWD_DTYPE)
+    return w_q, scale
+
+
 @pallas.jax_op("tt_fp8::linear")
 def _fp8_linear_op(
     x: jax.Array, w: jax.Array
@@ -467,16 +483,42 @@ _fp8_linear_fwd_only_op.register_autograd(
 )
 
 
+def linear_weight_row_amax(shard: torch.Tensor) -> torch.Tensor:
+    """Returns ``[1, N]`` FP32 local row absmax of ``[N, K_shard]``."""
+    return _fp8_linear_weight_row_amax_op(shard.detach())
+
+
+def quantize_linear_weight_shard_from_amax(
+    shard: torch.Tensor, amax: torch.Tensor, all_gather
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantizes ``[N, K_shard]`` using global ``amax [1, N]`` and gathers FP8."""
+    w_q_shard, w_scale = _fp8_linear_weight_quant_from_amax_op(
+        shard.detach(), amax
+    )
+    return all_gather(w_q_shard), w_scale
+
+
 def prequantize_linear_weight_shard(
     shard: torch.Tensor, all_gather, reduce_amax=None
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantizes one rank's ``[N_shard, K]`` weight shard and gathers FP8.
+    """Quantizes one rank's weight shard and gathers FP8.
 
-    Because linear weights are scaled per output channel (over ``K``) and FSDP
-    shards along ``N`` (``gather_dim == 0``), each rank already owns the full
-    reduction axis for its rows -- no cross-rank amax all-reduce is needed.
+    - ``gather_dim == 0`` (``[N_shard, K]``): each rank owns full ``K`` for its
+      rows, so no cross-rank amax all-reduce is needed; both ``w_q`` and
+      ``w_scale`` are gathered along dim 0.
+    - ``gather_dim == 1`` (``[N, K_shard]``): ``K`` is sharded, so per-row
+      absmax is reduced via ``reduce_amax`` across the FSDP group and ``w_q``
+      is gathered along dim 1.
     """
-    del reduce_amax
+    spec = getattr(all_gather, "keywords", {}).get("spec")
+    if spec is not None and spec.gather_dim == 1:
+        local_amax = linear_weight_row_amax(shard)
+        if reduce_amax is None:
+            raise ValueError(
+                "prequantize_linear_weight_shard(gather_dim=1) requires reduce_amax"
+            )
+        amax = reduce_amax(local_amax)
+        return quantize_linear_weight_shard_from_amax(shard, amax, all_gather)
     w_q_shard, w_scale_shard = _fp8_linear_weight_quant_op(shard.detach())
     w_q = all_gather(w_q_shard)
     w_scale = all_gather(w_scale_shard).reshape(-1, 1)
@@ -567,11 +609,27 @@ class TpuFp8Linear(Linear):
             )
         super()._distribute_states(parallel_dims)
 
+    scan_prequantize_supports_trailing_dim = True
+
+    @staticmethod
+    def scan_prequantize_needs_amax_for_dim(gather_dim: int) -> bool:
+        return gather_dim == 1
+
     def scan_prequantize_groups(self) -> dict[str, tuple[str, ...]]:
         """Opt in to `LayerStack` pre-quantized FP8 scan gathers."""
         if not (self.fp8_gather_quantized_weights and self.fp8_grad_input):
             return {}
         return {"fp8_w": ("weight",)}
+
+    @staticmethod
+    def scan_prequantize_local_amax(shard: torch.Tensor) -> torch.Tensor:
+        return linear_weight_row_amax(shard)
+
+    @staticmethod
+    def scan_prequantize_from_amax(
+        shard: torch.Tensor, amax: torch.Tensor, all_gather
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return quantize_linear_weight_shard_from_amax(shard, amax, all_gather)
 
     @staticmethod
     def scan_prequantize(

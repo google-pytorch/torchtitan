@@ -1768,8 +1768,17 @@ class LayerStack:
                     holder = self.holder_of(n)
                     if holder is not None and k in holder._parameters:
                         slice_ndims.append(holder._parameters[k].ndim - 1)
+                supports_trailing = bool(
+                    getattr(mod, "scan_prequantize_supports_trailing_dim", False)
+                )
                 if slice_ndims and any(
-                    gather_dim < 0 or gather_dim >= nd - 1 for nd in slice_ndims
+                    gather_dim < 0
+                    or (
+                        gather_dim >= nd
+                        if supports_trailing
+                        else gather_dim >= nd - 1
+                    )
+                    for nd in slice_ndims
                 ):
                     logger.warning(
                         "Not pre-quantizing %s%s.%s in the scan: gather_dim=%d "
@@ -1805,8 +1814,19 @@ class LayerStack:
                         continue
                     target_prefix = next(iter(prefixes))
                 prefix = f"{path}.{key}" if path else key
-                local_amax_fn = getattr(mod, "scan_prequantize_local_amax", None)
-                from_amax_fn = getattr(mod, "scan_prequantize_from_amax", None)
+                needs_amax = getattr(
+                    mod, "scan_prequantize_needs_amax_for_dim", lambda _d: True
+                )(gather_dim)
+                local_amax_fn = (
+                    getattr(mod, "scan_prequantize_local_amax", None)
+                    if needs_amax
+                    else None
+                )
+                from_amax_fn = (
+                    getattr(mod, "scan_prequantize_from_amax", None)
+                    if needs_amax
+                    else None
+                )
                 if not (callable(local_amax_fn) and callable(from_amax_fn)):
                     local_amax_fn = None
                     from_amax_fn = None

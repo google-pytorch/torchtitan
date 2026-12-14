@@ -1,5 +1,5 @@
-"""The fused dY row gather in the FP8 W2 backward (`fp8_swiglu_combine_pallas_2d(fused_bwd_gather=True)`, Lineage's
-`linear_bwd_gather`) against the separate gather + W2 / SwiGLU backward.
+"""The fused dY row gather in the FP8 W2 backward (`fp8_swiglu_combine_pallas_2d(fused_bwd_gather=True)`,
+`linear_bwd_gather`, from Lineage's gmmv2/linear_bwd_split.py) against the separate gather + W2 / SwiGLU backward.
 
 The forward is unchanged (y bitwise equal). The fused backward quantizes dY per 256-row tile instead of per row / per
 column, so both backwards' gradients are compared to an FP32 autograd reference of the same BF16 inputs: the fused errors
@@ -17,7 +17,7 @@ from torchtitan.experiments.tpu.testing import base_device_test
 
 _TILING = (128, 0, 0)
 # The fused backward changes only the e5m2 scale granularity of dY; its gradient error vs FP32 matches the separate
-# gather's (gmb8 at DSV3 shapes: 5.92e-2 vs 5.91e-2). 1.25x leaves room for rounding noise at test shapes.
+# gather's (measured at DeepSeek-V3 shapes: 5.92e-2 vs 5.91e-2). 1.25x leaves room for rounding noise at test shapes.
 _BWD_GATHER_ERR_RATIO = 1.25
 
 

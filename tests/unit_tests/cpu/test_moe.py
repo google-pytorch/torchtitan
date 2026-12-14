@@ -525,9 +525,8 @@ class TestMoE(unittest.TestCase):
             parallel_dims = ParallelDims.from_config(cfg.parallelism, 1)
             parallel_dims.build_mesh("cpu")
             with torch.device("meta"):
-                model = cfg.model_spec.model.build()
-            cfg.model_spec.parallelize_fn(
-                model,
+                model = cfg.model.build()
+            model.parallelize(
                 parallel_dims=parallel_dims,
                 training=cfg.training,
                 parallelism=cfg.parallelism,

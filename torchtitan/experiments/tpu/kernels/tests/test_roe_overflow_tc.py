@@ -364,6 +364,8 @@ class RoEOverflowTailTpuTest(base_device_test.BaseAcceleratorDeviceTest):
     if with_sinks:
       for g_w in grads[3:6]:
         self.assertIsNone(g_w)
+      for name, g_s in zip(("dw1", "dw3", "dw2"), dw_got):
+        self.assertEqual(g_s.dtype, torch.float32, name)
     for name, got, want in zip(
         ("d_partial", "dx", "d_scores", "dw1", "dw3", "dw2"),
         (*grads[:3], *dw_got),

@@ -455,6 +455,19 @@ def _assert_close_rel(np, got, want, tol):
   assert err <= tol * scale, f"relative error {err / scale:.3g} > {tol}"
 
 
+def _quantize_e4m3_cols(w):
+  """``(e4m3 w, FP32 scale [1, N])`` with one scale per last-axis column."""
+  fp8_max = torch.finfo(torch.float8_e4m3fn).max
+  scale = (w.abs().amax(dim=(0, 1)) / fp8_max).clamp(min=1e-12)
+  scale = scale.reshape(1, -1)
+  return (w / scale.reshape(1, 1, -1)).to(torch.float8_e4m3fn), scale
+
+
+def _dequantize_e4m3_cols(q, scale):
+  """FP32 ``q * scale``, written apart from the code the tests check."""
+  return q.float() * scale.reshape(1, 1, -1)
+
+
 _SCHEMA_LIB = None
 
 
@@ -1050,146 +1063,187 @@ class OverflowTailTest(_HighestJaxMatmulPrecision):
       self.assertIs(got, want)
 
   def test_fp8_prequantized_overflow_impl_matches_dequantized_reference(self):
-    """In-loop FP8 dequant matches overflow_fwd/bwd_impl on dequantized BF16 weights."""
-    import jax.numpy as jnp
-    from torchtitan.experiments.tpu.kernels import roe_overflow_tc as tc
+    """The FP8 impls match the BF16 impls on independently dequantized weights.
 
+    The reference weights are dequantized here in PyTorch, not with
+    ``_dequantize_fp8_weights``, so a dropped scale or a W1/W3 swap fails.
+    """
+    try:
+      import jax
+      import numpy as np
+
+      from torchtitan.experiments.tpu.kernels import roe_overflow_tc as tc
+    except ImportError as exc:  # pragma: no cover
+      self.skipTest(f"needs JAX and torch_tpu: {exc}")
+    jnp = jax.numpy
     torch.manual_seed(7)
     e, d, f, g, top_k = 2, 16, 16, 12, 2
     m = g * top_k
-    partial = torch.randn(g, d, dtype=torch.bfloat16)
-    x_all = torch.randn(g, d, dtype=torch.bfloat16)
-    scores = torch.rand(m, dtype=torch.float32)
-    w1 = torch.randn(e, d, f, dtype=torch.bfloat16) * 0.1
-    w3 = torch.randn(e, d, f, dtype=torch.bfloat16) * 0.1
-    w2 = torch.randn(e, f, d, dtype=torch.bfloat16) * 0.1
-    grad_out = torch.randn(g, d, dtype=torch.bfloat16)
-
-    # Column-wise e4m3 quantization matching prequantize_weight_shard.
-    fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
-    w13_cat = torch.cat([w1, w3], dim=-1).float()
-    w13_scale = (w13_cat.abs().amax(dim=(0, 1), keepdim=True) / fp8_max).clamp(
-        min=1e-12
-    ).reshape(1, 2 * f)
-    w13_q_jnp = (
-        jnp.asarray(w13_cat.numpy()) / jnp.asarray(w13_scale.numpy()).reshape(1, 1, -1)
-    ).astype(jnp.float8_e4m3fn)
-    w2_f = w2.float()
-    w2_scale = (w2_f.abs().amax(dim=(0, 1), keepdim=True) / fp8_max).clamp(
-        min=1e-12
-    ).reshape(1, d)
-    w2_q_jnp = (
-        jnp.asarray(w2_f.numpy()) / jnp.asarray(w2_scale.numpy()).reshape(1, 1, -1)
-    ).astype(jnp.float8_e4m3fn)
-
-    w1_dq, w3_dq, w2_dq = tc._dequantize_fp8_weights(
-        w13_q_jnp, jnp.asarray(w13_scale.numpy()), w2_q_jnp, jnp.asarray(w2_scale.numpy())
+    partial = torch.randn(g, d).bfloat16()
+    x_all = torch.randn(g, d).bfloat16()
+    scores = torch.rand(m)
+    grad_out = torch.randn(g, d).bfloat16()
+    w13_q, w13_scale = _quantize_e4m3_cols(torch.randn(e, d, 2 * f) * 0.1)
+    w2_q, w2_scale = _quantize_e4m3_cols(torch.randn(e, f, d) * 0.1)
+    # The BF16 weights the FP8 impls should see: W13 dequantized and split
+    # at F (W1 first), W2 dequantized, both rounded to BF16.
+    w13_dq = _dequantize_e4m3_cols(w13_q, w13_scale).bfloat16()
+    ref_weights = (
+        w13_dq[..., :f],
+        w13_dq[..., f:],
+        _dequantize_e4m3_cols(w2_q, w2_scale).bfloat16(),
     )
+    jnp_dtype = {
+        torch.bfloat16: jnp.bfloat16,
+        torch.float8_e4m3fn: jnp.float8_e4m3fn,
+        torch.float32: jnp.float32,
+    }
+
+    def j(t):
+      # Through FP32, which holds BF16 and e4m3 values exactly.
+      return jnp.asarray(t.float().numpy()).astype(jnp_dtype[t.dtype])
+
+    def to_torch(a):
+      return torch.from_numpy(np.asarray(a.astype(jnp.float32)))
+
+    prequantized = tuple(j(t) for t in (w13_q, w13_scale, w2_q, w2_scale))
+    ref_w = tuple(j(t) for t in ref_weights)
     slot_order = jnp.arange(m, dtype=jnp.int32)
-    p_jnp = jnp.asarray(partial.float().numpy()).astype(jnp.bfloat16)
-    x_jnp = jnp.asarray(x_all.float().numpy()).astype(jnp.bfloat16)
-    s_jnp = jnp.asarray(scores.numpy())
-    gy_jnp = jnp.asarray(grad_out.float().numpy()).astype(jnp.bfloat16)
 
     for label, gs_vals, cap in (
         ("no_overflow", [4, 4], 8),
         ("two_windows", [10, 10], 8),
     ):
       with self.subTest(label):
-        gs = jnp.asarray(gs_vals, dtype=jnp.int32)
-        cnt = jnp.asarray([sum(gs_vals)], dtype=jnp.int32)
+        tail = (
+            slot_order,
+            jnp.asarray(gs_vals, dtype=jnp.int32),
+            jnp.asarray([sum(gs_vals)], dtype=jnp.int32),
+        )
+        kw = dict(cap=cap, top_k=top_k, activation="silu")
         out_pre = tc.overflow_fwd_pre_impl(
-            p_jnp, x_jnp, s_jnp,
-            w13_q_jnp, jnp.asarray(w13_scale.numpy()),
-            w2_q_jnp, jnp.asarray(w2_scale.numpy()),
-            slot_order, gs, cnt, cap=cap, top_k=top_k, activation="silu",
+            j(partial),
+            j(x_all),
+            j(scores),
+            *prequantized,
+            *tail,
+            **kw,
         )
         out_ref = tc.overflow_fwd_impl(
-            p_jnp, x_jnp, s_jnp, w1_dq, w3_dq, w2_dq,
-            slot_order, gs, cnt, cap=cap, top_k=top_k, activation="silu",
+            j(partial),
+            j(x_all),
+            j(scores),
+            *ref_w,
+            *tail,
+            **kw,
         )
         torch.testing.assert_close(
-            torch.from_numpy(out_pre.astype(jnp.float32).__array__().copy()),
-            torch.from_numpy(out_ref.astype(jnp.float32).__array__().copy()),
-            rtol=0, atol=0,
+            to_torch(out_pre), to_torch(out_ref), rtol=0, atol=0
         )
         if label == "no_overflow":
           torch.testing.assert_close(
-              torch.from_numpy(out_pre.astype(jnp.float32).__array__().copy()),
-              partial.float(),
-              rtol=0, atol=0,
+              to_torch(out_pre), partial.float(), rtol=0, atol=0
           )
         for fp32_wg in (False, True):
           bwd_pre = tc.overflow_bwd_pre_impl(
-              gy_jnp, x_jnp, s_jnp,
-              w13_q_jnp, jnp.asarray(w13_scale.numpy()),
-              w2_q_jnp, jnp.asarray(w2_scale.numpy()),
-              slot_order, gs, cnt, cap=cap, top_k=top_k, activation="silu",
+              j(grad_out),
+              j(x_all),
+              j(scores),
+              *prequantized,
+              *tail,
               fp32_weight_grads=fp32_wg,
+              **kw,
           )
           bwd_ref = tc.overflow_bwd_impl(
-              gy_jnp, x_jnp, s_jnp, w1_dq, w3_dq, w2_dq,
-              slot_order, gs, cnt, cap=cap, top_k=top_k, activation="silu",
+              j(grad_out),
+              j(x_all),
+              j(scores),
+              *ref_w,
+              *tail,
               fp32_weight_grads=fp32_wg,
+              **kw,
           )
-          for got, want in zip(bwd_pre, bwd_ref):
-            self.assertEqual(got.dtype, want.dtype)
+          names = ("dx", "d_scores", "dw1", "dw3", "dw2")
+          for name, got, want in zip(names, bwd_pre, bwd_ref):
+            self.assertEqual(got.dtype, want.dtype, name)
             torch.testing.assert_close(
-                torch.from_numpy(got.astype(jnp.float32).__array__().copy()),
-                torch.from_numpy(want.astype(jnp.float32).__array__().copy()),
-                rtol=0, atol=0,
+                to_torch(got), to_torch(want), rtol=0, atol=0, msg=name
             )
 
-  def test_fp8_prequantized_overflow_tail_cpu_ignores_bf16_values(self):
-    """CPU overflow_tail with prequantized_weights ignores NaN dummy BF16 weights."""
+  def test_fp8_prequantized_overflow_tail_cpu_matches_reference(self):
+    """CPU ``overflow_tail`` on FP8 weights matches the reference on them.
+
+    The reference runs ``overflow_tail_reference`` on FP32 leaves dequantized
+    here (``q * scale``, W13 split at F). The BF16 weights passed alongside
+    the FP8 ones are NaN, so the forward must not read them, and their
+    gradients must match the reference's dequantized-weight gradients.
+    """
     from torchtitan.experiments.tpu.components.ep_overflow import (
-        EpOverflowRouting,
         overflow_tail,
     )
 
     torch.manual_seed(11)
     e, d, f, g, top_k, cap = 2, 8, 8, 6, 2, 4
     m = g * top_k
-    partial = torch.randn(g, d, dtype=torch.float32, requires_grad=True)
-    x_all = torch.randn(g, d, dtype=torch.float32, requires_grad=True)
-    scores = torch.rand(m, dtype=torch.float32, requires_grad=True)
-    w1_real = torch.randn(e, d, f, dtype=torch.float32) * 0.1
-    w3_real = torch.randn(e, d, f, dtype=torch.float32) * 0.1
-    w2_real = torch.randn(e, f, d, dtype=torch.float32) * 0.1
-    fp8_max = torch.finfo(torch.float8_e4m3fn).max
-    w13_cat = torch.cat([w1_real, w3_real], dim=-1)
-    w13_scale = (w13_cat.abs().amax(dim=(0, 1)) / fp8_max).clamp(min=1e-12).reshape(1, 2 * f)
-    w13_q = (w13_cat / w13_scale.reshape(1, 1, -1)).to(torch.float8_e4m3fn)
-    w2_scale = (w2_real.abs().amax(dim=(0, 1)) / fp8_max).clamp(min=1e-12).reshape(1, d)
-    w2_q = (w2_real / w2_scale.reshape(1, 1, -1)).to(torch.float8_e4m3fn)
+    w13_q, w13_scale = _quantize_e4m3_cols(torch.randn(e, d, 2 * f) * 0.1)
+    w2_q, w2_scale = _quantize_e4m3_cols(torch.randn(e, f, d) * 0.1)
+    # The CPU path dequantizes to the BF16 weights' dtype; round the same way.
+    w13_dq = _dequantize_e4m3_cols(w13_q, w13_scale).bfloat16().float()
+    ref_weights = (
+        w13_dq[..., :f],
+        w13_dq[..., f:],
+        _dequantize_e4m3_cols(w2_q, w2_scale).bfloat16().float(),
+    )
+    nan_weights = tuple(
+        torch.full(shape, float("nan"), dtype=torch.bfloat16)
+        for shape in ((e, d, f), (e, d, f), (e, f, d))
+    )
+    activations = (torch.randn(g, d), torch.randn(g, d), torch.rand(m))
+    grad_out = torch.randn(g, d)
 
-    # NaN dummy BF16 weights: must be unread in forward, and still receive finite grads!
-    w1_nan = torch.full((e, d, f), float("nan"), dtype=torch.bfloat16, requires_grad=True)
-    w3_nan = torch.full((e, d, f), float("nan"), dtype=torch.bfloat16, requires_grad=True)
-    w2_nan = torch.full((e, f, d), float("nan"), dtype=torch.bfloat16, requires_grad=True)
-    routing = EpOverflowRouting(
-        x_all_G=x_all,
-        scores_flat_M=scores,
-        slot_order_M=torch.arange(m, dtype=torch.int32),
-        group_sizes_e=torch.tensor([5, 5], dtype=torch.int32),
-        count_total=torch.tensor(10, dtype=torch.int32),
-        cap=cap,
-        top_k=top_k,
-    )
-    out = overflow_tail(
-        partial,
-        routing,
-        (w1_nan, w3_nan, w2_nan),
-        "silu",
-        prequantized_weights=(w13_q, w13_scale, w2_q, w2_scale),
-    )
-    self.assertTrue(torch.isfinite(out).all())
-    grads = torch.autograd.grad(
-        out, (partial, x_all, scores, w1_nan, w3_nan, w2_nan), torch.ones_like(out)
-    )
-    for g_t in grads:
-      self.assertTrue(torch.isfinite(g_t.float()).all())
-    self.assertTrue(any(g_t.float().abs().max().item() > 0 for g_t in grads[3:]))
+    def run(weights, prequantized_weights):
+      leaves = [
+          t.clone().requires_grad_() for t in (*activations, *weights)
+      ]
+      routing = EpOverflowRouting(
+          x_all_G=leaves[1],
+          scores_flat_M=leaves[2],
+          slot_order_M=torch.arange(m, dtype=torch.int32),
+          group_sizes_e=torch.tensor([5, 5], dtype=torch.int32),
+          count_total=torch.tensor(10, dtype=torch.int32),
+          cap=cap,
+          top_k=top_k,
+      )
+      if prequantized_weights is None:
+        out = overflow_tail_reference(
+            leaves[0], routing, tuple(leaves[3:]), "silu"
+        )
+      else:
+        out = overflow_tail(
+            leaves[0],
+            routing,
+            tuple(leaves[3:]),
+            "silu",
+            prequantized_weights=prequantized_weights,
+        )
+      return out, torch.autograd.grad(out, leaves, grad_out)
+
+    out, grads = run(nan_weights, (w13_q, w13_scale, w2_q, w2_scale))
+    ref_out, ref_grads = run(ref_weights, None)
+    torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+    names = ("d_partial", "dx", "d_scores", "dw1", "dw3", "dw2")
+    for name, got, want in zip(names[:3], grads[:3], ref_grads[:3]):
+      torch.testing.assert_close(got, want, rtol=0, atol=0, msg=name)
+    # The BF16 weights get BF16 gradients, summed over windows in BF16.
+    for name, got, want in zip(names[3:], grads[3:], ref_grads[3:]):
+      self.assertEqual(got.dtype, torch.bfloat16, name)
+      torch.testing.assert_close(
+          got.float(),
+          want.bfloat16().float(),
+          rtol=1.6e-2,
+          atol=1e-3,
+          msg=name,
+      )
 
   def test_invalid_overflow_mode_raises(self):
     with self.assertRaisesRegex(ValueError, "ep_overflow_mode"):

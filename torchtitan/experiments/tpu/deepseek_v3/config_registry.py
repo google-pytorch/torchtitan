@@ -1040,3 +1040,50 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_stack1() -> TpuGraphTrainer.Config:
   config.training.num_tokens_per_train_step = 16777216
   return config
 
+
+
+def _with_fp8_linear_backward(
+    config: TpuGraphTrainer.Config,
+) -> TpuGraphTrainer.Config:
+  """Turns on FP8 dInput and dWeight on every ``TpuFp8Linear`` (MaxText ``fp8_full``).
+
+  ``_with_fp8_linears`` keeps the backward BF16; at DeepSeek-V3's shapes FP8
+  halves the dense backward MXU time.
+  """
+  assert config.model_spec is not None
+  for _, linear, _, _ in config.model_spec.model.traverse(
+      fp8_linear.TpuFp8Linear.Config
+  ):
+    linear.fp8_grad_input = True
+    linear.fp8_grad_weight = True
+  return config
+
+
+# Schedules the SparseCore reduce-scatters as slower than XLA's default model,
+# so they start earlier (measured with the FP8 dense backward at 256 chips).
+_SPARSECORE_RS_LATENCY_FLAGS = {
+    "xla_tpu_sparse_core_reduce_scatter_latency_multiplier": 6,
+}
+
+
+def _with_fp8bwd_rsm(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
+  """``_with_fp8_linear_backward`` + the SC reduce-scatter latency multiplier."""
+  _with_fp8_linear_backward(config)
+  config.libtpu_init_flags = tpu_flags.merge_flags(
+      config.libtpu_init_flags, _SPARSECORE_RS_LATENCY_FLAGS
+  )
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_stack1_fp8bwd_rsm() -> (
+    TpuGraphTrainer.Config
+):
+  """``..._stack1`` with ``_with_fp8bwd_rsm``."""
+  return _with_fp8bwd_rsm(deepseek_v3_671b_fsdp_scan_ep16_4x8x8_stack1())
+
+
+def deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm() -> (
+    TpuGraphTrainer.Config
+):
+  """``deepseek_v3_671b_proxy_scan_ep4_stack1`` with ``_with_fp8bwd_rsm``."""
+  return _with_fp8bwd_rsm(deepseek_v3_671b_proxy_scan_ep4_stack1())

@@ -79,8 +79,11 @@ def _build_fp8_routed_experts(
     w3_full: torch.Tensor,
     ep_capacity_factor: float | None = None,
     num_token_chunks: int = 1,
+    scale_before_down_proj: bool = False,
+    fp8_use_gmm_v2: bool = False,
 ) -> TpuRoutedExperts:
     local_e = num_experts // ep_mesh.size() if ep_mesh is not None else num_experts
+    tilings = ((0, 0, 0), (0, 0, 0), (0, 0, 0)) if fp8_use_gmm_v2 else _FP8_TILINGS
     experts_cfg = TpuGroupedExperts.Config(
         dim=dim,
         hidden_dim=hidden_dim,
@@ -88,9 +91,10 @@ def _build_fp8_routed_experts(
         use_pallas_grouped_mm=True,
         use_kernel_native_weight_layout=True,
         use_fp8_grouped_mm=True,
-        fp8_w13_tilings=_FP8_TILINGS,
-        fp8_w2_tilings=_FP8_TILINGS,
+        fp8_w13_tilings=tilings,
+        fp8_w2_tilings=tilings,
         fp8_w13_fused_lhs_quant=False,
+        fp8_use_gmm_v2=fp8_use_gmm_v2,
     )
     dispatcher_cfg = TpuAllToAllTokenDispatcher.Config(
         num_experts=num_experts,
@@ -98,12 +102,12 @@ def _build_fp8_routed_experts(
         ep_transport=ep_transport,
         ep_capacity_factor=ep_capacity_factor,
         roe_zero_pad_tail=False,
-        fuse_route_score_backward=True,
+        fuse_route_score_backward=not scale_before_down_proj,
     )
     routed = TpuRoutedExperts.Config(
         inner_experts=experts_cfg,
         token_dispatcher=dispatcher_cfg,
-        scale_before_down_proj=False,
+        scale_before_down_proj=scale_before_down_proj,
         num_token_chunks=num_token_chunks,
         accumulate_chunk_weight_grads_fp32=True,
     ).build().to(device=device, dtype=torch.bfloat16)
@@ -134,6 +138,8 @@ def _run_fp8_ep_transport_parity(
     ep_transport: str,
     mode: str = "balanced",
     ep_capacity_factor: float | None = None,
+    scale_before_down_proj: bool = False,
+    fp8_use_gmm_v2: bool = False,
 ):
     ep_size = 2
     assert world_size % ep_size == 0
@@ -191,6 +197,8 @@ def _run_fp8_ep_transport_parity(
         w2_full=w2_full,
         w3_full=w3_full,
         ep_capacity_factor=ep_capacity_factor,
+        scale_before_down_proj=scale_before_down_proj,
+        fp8_use_gmm_v2=fp8_use_gmm_v2,
     )
     out_ep = routed_ep(local_x, local_scores, local_ids, local_counts)
     out_ep.backward(global_grad_out[sl])
@@ -229,6 +237,8 @@ def _run_fp8_ep_transport_parity(
         w1_full=w1_full,
         w2_full=w2_full,
         w3_full=w3_full,
+        scale_before_down_proj=scale_before_down_proj,
+        fp8_use_gmm_v2=fp8_use_gmm_v2,
     )
     out_ref = routed_ref(ref_x, ref_scores, global_ids, global_counts)
     out_ref.backward(global_grad_out)
@@ -385,7 +395,7 @@ def _run_prequantized_fp8_gather_cases(device, rank, world_size):
     torch.testing.assert_close(s13.cpu(), want_s13.cpu(), rtol=0, atol=0)
     torch.testing.assert_close(q13_3d.cpu().float(), want_q13.cpu().float(), rtol=0, atol=0)
 
-    # --- Case B: EP=2, efsdp=4, efsdp * ep = 8 > num_experts=4 -> gather_dim=1 ---
+    # --- Case B1: EP=2, efsdp=4, efsdp * ep = 8 > num_experts=4 (divisible) -> flattened 2D gather_dim=0 ---
     pdims = ParallelDims(
         dp_replicate=1,
         dp_shard=world_size,
@@ -396,15 +406,21 @@ def _run_prequantized_fp8_gather_cases(device, rank, world_size):
         world_size=world_size,
     )
     expert_holder = LayerStackHolder()
-    expert_holder.register_parameter("moe__experts__w1_EDF", nn.Parameter(w1_ref.clone()))
-    expert_holder.register_parameter("moe__experts__w3_EDF", nn.Parameter(w3_ref.clone()))
-    expert_holder.register_parameter("moe__experts__w2_EFD", nn.Parameter(w2_ref.clone()))
+    expert_holder.register_parameter(
+        "moe__routed_experts__inner_experts__w1_EDF", nn.Parameter(w1_ref.clone())
+    )
+    expert_holder.register_parameter(
+        "moe__routed_experts__inner_experts__w3_EDF", nn.Parameter(w3_ref.clone())
+    )
+    expert_holder.register_parameter(
+        "moe__routed_experts__inner_experts__w2_EFD", nn.Parameter(w2_ref.clone())
+    )
 
     stack = LayerStack(nn.ModuleDict(), holder=LayerStackHolder(), expert_holder=expert_holder)
     stack.names = [
-        "moe.experts.w1_EDF",
-        "moe.experts.w3_EDF",
-        "moe.experts.w2_EFD",
+        "moe.routed_experts.inner_experts.w1_EDF",
+        "moe.routed_experts.inner_experts.w3_EDF",
+        "moe.routed_experts.inner_experts.w2_EFD",
     ]
     model = nn.Module()
     model.layers = StackedLayers(nn.ModuleDict(), [stack], use_scan=True)
@@ -416,12 +432,28 @@ def _run_prequantized_fp8_gather_cases(device, rank, world_size):
         ),
     )
     assert sharded
+    assert set(expert_holder.layer_shapes) == {
+        "moe__routed_experts__inner_experts__w1_EDF",
+        "moe__routed_experts__inner_experts__w3_EDF",
+        "moe__routed_experts__inner_experts__w2_EFD",
+    }
+    # Subsequent dense-FSDP flatten_for call on an already-sharded holder must be a no-op.
+    expert_holder.flatten_for(world_size)
+    expert_holder.build_split_meshes()
+    # Verify as_layer_shape reconstructs exact per-layer [E, K, N] DTensor view.
+    w1_layer0 = expert_holder.as_layer_shape(
+        "moe__routed_experts__inner_experts__w1_EDF",
+        expert_holder._parameters["moe__routed_experts__inner_experts__w1_EDF"][0],
+    )
+    assert tuple(w1_layer0.shape) == (num_experts, d_model, f_dim)
+    torch.testing.assert_close(w1_layer0.full_tensor().cpu(), w1_ref[0].cpu(), rtol=0, atol=0)
+
     plan_b = plan_stacked_gathers(expert_holder)
     for key, spec in plan_b.items():
-        assert spec.sharded and spec.gather_dim == 1, f"Case B {key}: {spec}"
+        assert spec.sharded and spec.gather_dim == 0, f"Case B1 {key}: {spec}"
 
-    # Verify LayerStack._plan_prequantized_gathers accepts Case B (gather_dim=1)
-    # and _prequantized_scan_body reproduces EP-local full-weight quantization.
+    # Verify LayerStack._plan_prequantized_gathers accepts flattened EP (gather_dim=0)
+    # with EP-local shapes and _prequantized_scan_body reproduces exact EP-local weights.
     stack.fsdp_plan = plan_b
     experts_template = TpuGroupedExperts.Config(
         dim=d_model,
@@ -434,8 +466,13 @@ def _run_prequantized_fp8_gather_cases(device, rank, world_size):
     ).build()
     template = nn.Module()
     template.moe = nn.Module()
-    template.moe.experts = experts_template
-    prequant = stack._plan_prequantized_gathers(template, {})
+    template.moe.routed_experts = nn.Module()
+    template.moe.routed_experts.inner_experts = experts_template
+    eff_shapes_b1 = stack._effective_layer_shapes(use_scan=True)
+    assert eff_shapes_b1["moe.routed_experts.inner_experts.w1_EDF"] == torch.Size(
+        (num_experts // 2, d_model, f_dim)
+    )
+    prequant = stack._plan_prequantized_gathers(template, eff_shapes_b1)
     assert len(prequant) == 2, f"Expected fp8_w13 and fp8_w2 in plan, got {prequant}"
 
     ep_rank = pdims.get_mesh("ep").get_local_rank()
@@ -461,26 +498,101 @@ def _run_prequantized_fp8_gather_cases(device, rank, world_size):
         w2_ref[0, e_sl], lambda t: t
     )
     torch.testing.assert_close(
-        captured["moe.experts.fp8_w13_scale"].cpu(), want_ep_s13.cpu(), rtol=0, atol=0
+        captured["moe.routed_experts.inner_experts.fp8_w13_scale"].cpu(),
+        want_ep_s13.cpu(),
+        rtol=0,
+        atol=0,
     )
     torch.testing.assert_close(
-        captured["moe.experts.fp8_w13_q"].cpu().float(),
+        captured["moe.routed_experts.inner_experts.fp8_w13_q"].cpu().float(),
         want_ep_q13.cpu().float(),
         rtol=0,
         atol=0,
     )
     torch.testing.assert_close(
-        captured["moe.experts.fp8_w2_scale"].cpu(), want_ep_s2.cpu(), rtol=0, atol=0
+        captured["moe.routed_experts.inner_experts.fp8_w2_scale"].cpu(),
+        want_ep_s2.cpu(),
+        rtol=0,
+        atol=0,
     )
     torch.testing.assert_close(
-        captured["moe.experts.fp8_w2_q"].cpu().float(),
+        captured["moe.routed_experts.inner_experts.fp8_w2_q"].cpu().float(),
         want_ep_q2.cpu().float(),
         rtol=0,
         atol=0,
     )
 
+    # --- Case B2: EP=2, efsdp=4, efsdp * ep = 8 does NOT divide num_experts=6 -> unflattened gather_dim=1 ---
+    num_experts_uneven = 6
+    torch.manual_seed(9002)
+    w1_u = torch.randn(n_layers, num_experts_uneven, d_model, f_dim, dtype=torch.bfloat16, device=device) * 0.05
+    w3_u = torch.randn(n_layers, num_experts_uneven, d_model, f_dim, dtype=torch.bfloat16, device=device) * 0.05
+    w2_u = torch.randn(n_layers, num_experts_uneven, f_dim, d_model, dtype=torch.bfloat16, device=device) * 0.05
+    holder_u = LayerStackHolder()
+    holder_u.register_parameter(
+        "moe__routed_experts__inner_experts__w1_EDF", nn.Parameter(w1_u.clone())
+    )
+    holder_u.register_parameter(
+        "moe__routed_experts__inner_experts__w3_EDF", nn.Parameter(w3_u.clone())
+    )
+    holder_u.register_parameter(
+        "moe__routed_experts__inner_experts__w2_EFD", nn.Parameter(w2_u.clone())
+    )
+    stack_u = LayerStack(nn.ModuleDict(), holder=LayerStackHolder(), expert_holder=holder_u)
+    stack_u.names = [
+        "moe.routed_experts.inner_experts.w1_EDF",
+        "moe.routed_experts.inner_experts.w3_EDF",
+        "moe.routed_experts.inner_experts.w2_EFD",
+    ]
+    model_u = nn.Module()
+    model_u.layers = StackedLayers(nn.ModuleDict(), [stack_u], use_scan=True)
+    assert shard_expert_stacks(
+        model_u,
+        parallel_dims=pdims,
+        training=TrainingConfig(mixed_precision_param="bfloat16", mixed_precision_reduce="bfloat16"),
+    )
+    assert not holder_u.layer_shapes
+    plan_u = plan_stacked_gathers(holder_u)
+    for key, spec in plan_u.items():
+        assert spec.sharded and spec.gather_dim == 1, f"Case B2 {key}: {spec}"
+    stack_u.fsdp_plan = plan_u
+    tmpl_u = nn.Module()
+    tmpl_u.moe = nn.Module()
+    tmpl_u.moe.routed_experts = nn.Module()
+    tmpl_u.moe.routed_experts.inner_experts = TpuGroupedExperts.Config(
+        dim=d_model,
+        hidden_dim=f_dim,
+        num_experts=num_experts_uneven,
+        use_pallas_grouped_mm=True,
+        use_kernel_native_weight_layout=True,
+        use_fp8_grouped_mm=True,
+        fp8_gather_quantized_weights=True,
+    ).build()
+    prequant_u = stack_u._plan_prequantized_gathers(tmpl_u, {})
+    assert len(prequant_u) == 2
+    cap_u = {}
+    scan_body_u = stack_u._prequantized_scan_body(lambda c, p: (cap_u.update(p), c)[1], prequant_u)
+    slices_u = {k: p.to_local()[0] for k, p in holder_u._parameters.items()}
+    scan_body_u(torch.zeros(1, device=device), slices_u)
+    e_sl_u = slice(ep_rank * 3, (ep_rank + 1) * 3)
+    want_uq13, want_us13 = fp8_esm.prequantize_weight_shard(
+        torch.cat([w1_u[0, e_sl_u], w3_u[0, e_sl_u]], dim=-1), lambda t: t
+    )
+    torch.testing.assert_close(
+        cap_u["moe.routed_experts.inner_experts.fp8_w13_scale"].cpu(),
+        want_us13.cpu(),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        cap_u["moe.routed_experts.inner_experts.fp8_w13_q"].cpu().float(),
+        want_uq13.cpu().float(),
+        rtol=0,
+        atol=0,
+    )
+
     # Also verify the prequantized scan body (including reduce_max_like
-    # all_reduce("max") and gather_like(dim=1)) traces and executes inside
+    # all_reduce("max") and gather_like(dim=0)) traces and executes inside
     # torch.ops.higher_order.scan under torch.compile(backend="tpu").
     from torch._higher_order_ops.scan import scan as hop_scan  # pylint: disable=g-import-not-at-top
 
@@ -491,7 +603,7 @@ def _run_prequantized_fp8_gather_cases(device, rank, world_size):
 
     def scan_body_for_compile(carry, layer_slices):
         def inner(c, params):
-            return c + params["moe.experts.fp8_w13_scale"].sum()
+            return c + params["moe.routed_experts.inner_experts.fp8_w13_scale"].sum()
 
         sb = stack._prequantized_scan_body(inner, prequant)
         return sb(carry, layer_slices)
@@ -536,6 +648,17 @@ class Fp8EpDistributedTest(base_distributed_device_test.BaseDistributedDeviceTes
                 _run_fp8_ep_transport_parity,
                 ep_transport="ring_of_experts",
                 mode="skewed",
+            )
+        )
+
+    def test_fp8_roe_ep_scale_before_down_proj_and_v2_matches_ep1(self):
+        self._on_devices(
+            functools.partial(
+                _run_fp8_ep_transport_parity,
+                ep_transport="ring_of_experts",
+                mode="balanced",
+                scale_before_down_proj=True,
+                fp8_use_gmm_v2=True,
             )
         )
 

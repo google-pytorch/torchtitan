@@ -175,6 +175,38 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     # GMM v2 in-kernel quantization needs an FP8 x FP8 MXU (v7x), so turning
     # on FP8 experts alone must work on earlier TPUs too.
     self.assertFalse(_fp8_experts_config().fp8_w13_fused_lhs_quant)
+    self.assertFalse(_fp8_experts_config().fp8_use_gmm_v2)
+
+  def test_fp8_use_gmm_v2_config_and_keeps_bf16_guard(self):
+    # `fp8_use_gmm_v2` enables Tokamax gmm_v2/tgmm_v2 for FP8 experts with
+    # (0, 0, 0) auto-tilings (only 32-row sublane floor, no 1024-row padding),
+    # while BF16 `use_gmm_v2` remains mutually exclusive with FP8 experts.
+    auto = ((0, 0, 0), (0, 0, 0), (0, 0, 0))
+    experts = TpuGroupedExperts(
+        _fp8_experts_config(
+            fp8_use_gmm_v2=True,
+            fp8_w13_tilings=auto,
+            fp8_w2_tilings=auto,
+        )
+    )
+    self.assertTrue(experts.fp8_use_gmm_v2)
+    seen = {}
+
+    def fake_fp8_forward(x, w1, w2, w3, sizes, row_scale_R=None):
+      del w1, w2, w3, sizes, row_scale_R
+      seen["rows"] = x.shape[0]
+      return torch.zeros(x.shape[0], 256, dtype=torch.bfloat16)
+
+    with mock.patch.object(
+        experts, "_fp8_experts_forward", side_effect=fake_fp8_forward
+    ):
+      experts(
+          torch.randn(512, 256, dtype=torch.bfloat16),
+          torch.full((4,), 128, dtype=torch.int32),
+      )
+    self.assertEqual(seen["rows"], 512)
+    with self.assertRaisesRegex(ValueError, "use_gmm_v2"):
+      TpuGroupedExperts(_fp8_experts_config(use_gmm_v2=True))
 
 
 if __name__ == "__main__":

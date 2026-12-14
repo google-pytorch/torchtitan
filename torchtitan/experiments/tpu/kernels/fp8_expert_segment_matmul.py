@@ -1116,9 +1116,9 @@ _fp8_paired_direct_fwd.register_autograd(
 
 
 # The dX GEMM contracts over 2F (4096 for DeepSeek-V3): two whole [2F, D] e4m3
-# weights do not fit VMEM (jackoh-gmb4-1144: 69.3 of 63.9 MB), so stream them.
+# weights do not fit VMEM (69.3 of 63.9 MB), so stream them.
 # tile_n 3584 (half of D = 7168) was fastest on tpu7x, 6.816 ms vs 7.402 (1024)
-# and 8.475 (512) per DeepSeek-V3 chunk (jackoh-gmb7-0121).
+# and 8.475 (512) per DeepSeek-V3 chunk.
 _DX_COMBINE_TILES = LinearCombineTiles(tile_n=3584, stream_w=True)
 
 
@@ -1146,7 +1146,7 @@ def _fp8_paired_direct_dxc_fwd(
     drhs_tn: int,
     use_gmm_v2: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """RUN-ONLY (ds-6k-glue-5): `_fp8_paired_direct_fwd` whose dX goes to the
+    """`_fp8_paired_direct_fwd` whose dX goes to the
     RoE window's tokens, not the sorted rows.
 
     ``x_tokens`` (BF16 ``[G, D // 128, 128]``, the dequantized all-gathered
@@ -1190,7 +1190,7 @@ def _fp8_paired_direct_dxc_bwd(
     dX = dY @ W.T with W's column scale folded into dY, quantized e5m2 per row
     (as `fp8_gmm_bwd_quantized`), then `linear_combine_fwd` against W read
     as is with ``transpose_w`` (weight scale 1). Each top-k add rounds to BF16
-    (not one FP32 sum), as glue-3's forward combine. dW is
+    (not one FP32 sum), as in the fused W2 combine's forward. dW is
     `_fp8_paired_grouped_mm_bwd`'s (its unused dX GEMM is dead code here).
     """
     _, grad_rhs = _bwd_from_residuals(
@@ -2119,11 +2119,18 @@ def fp8_paired_direct_dxc_pallas_2d(
     drhs_tiling: Tiling = (512, 0, 0),
     use_gmm_v2: bool = False,
 ) -> torch.Tensor:
-    """RUN-ONLY (ds-6k-glue-5): `fp8_paired_segment_matmul_pallas_2d`
-    (``lhs_rows``, pre-quantized ``[a | b]``, ``split=False``) whose dX goes to
-    ``dx_tokens`` (the window's BF16 tokens ``[G, D // 128, 128]``) in token
-    order, through one fused dX GEMM + top-k sum. Returns ``[M, 2N]``.
+    """`fp8_paired_segment_matmul_pallas_2d` (``lhs_rows``, pre-quantized
+    ``[a | b]``, ``split=False``) whose dX goes to ``dx_tokens`` (the window's
+    BF16 tokens ``[G, D // 128, 128]``) in token order, through one fused dX
+    GEMM + top-k sum. Returns ``[M, 2N]``.
     """
+    size_d = dx_tokens.shape[1] * dx_tokens.shape[2]
+    if size_d % min(_DX_COMBINE_TILES.tile_n, size_d):
+        # Fail here, not one step later in the backward's linear_combine_fwd.
+        raise ValueError(
+            f"the fused dX combine needs D divisible by its tile_n "
+            f"{_DX_COMBINE_TILES.tile_n}; got D={size_d}."
+        )
     rows, scale = lhs_rows
     out, *_ = _fp8_paired_direct_dxc_fwd(
         dx_tokens,

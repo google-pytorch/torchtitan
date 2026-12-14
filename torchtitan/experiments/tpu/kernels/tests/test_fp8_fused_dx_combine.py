@@ -1,7 +1,7 @@
-"""RUN-ONLY (ds-6k-glue-5): the fused W1/W3 dX combine matches the dX GEMM + RoE sort-gather backward.
+"""The fused W1/W3 dX combine matches the dX GEMM + RoE sort-gather backward.
 
-glue-3: dX rows = dG @ W13^T, then the sort-gather's backward (repack + gather-reduce, FP32 top-k sum) to token order.
-glue-5: one linear_combine_fwd on dG and W13^T, each top-k add rounded to BF16. The forward and dW are the same code,
+Reference: dX rows = dG @ W13^T, then the sort-gather's backward (repack + gather-reduce, FP32 top-k sum) to token order.
+Fused: one linear_combine_fwd on dG and W13^T, each top-k add rounded to BF16. The forward and dW are the same code,
 so gate_up, dW1 and dW3 must match exactly; dX is compared to an FP32 sum of the same BF16 dX rows (fused within 2x of
 the unfused error).
 """

@@ -29,6 +29,7 @@ def pallas_cross_entropy_loss(
     soft_cap: float | None = None,
     output_multiplier: float = 1.0,
     fwd_block_sizes: tuple[int, int, int] | None = None,
+    use_fp8: bool = False,
 ) -> torch.Tensor:
   """Compute sum-reduced linear cross entropy without materializing logits.
 
@@ -103,6 +104,7 @@ def pallas_cross_entropy_loss(
       soft_cap=soft_cap,
       output_multiplier=output_multiplier,
       fwd_block_sizes=fwd_block_sizes,
+      use_fp8=use_fp8,
   )
   return loss_sum - ignored.sum().to(loss_sum.dtype) * math.log(weights.shape[-1])
 
@@ -147,6 +149,8 @@ class PallasCrossEntropyLoss(components_loss.BaseLoss):
     ones (e.g. ``(1024, 1024, 4096)``). The backward re-tiles the forward's
     unpadded LSE residual, so the batch tile may differ too.
     """
+    use_fp8: bool = False
+    """Run the chunked LM-head linear projection and backward GEMMs in FP8."""
 
   def __init__(
       self,
@@ -164,6 +168,7 @@ class PallasCrossEntropyLoss(components_loss.BaseLoss):
         soft_cap=config.soft_cap,
         output_multiplier=config.output_multiplier,
         fwd_block_sizes=config.fwd_block_sizes,
+        use_fp8=config.use_fp8,
     )
     self.implementation = config.implementation
     self.b_block_size = config.b_block_size
@@ -172,6 +177,7 @@ class PallasCrossEntropyLoss(components_loss.BaseLoss):
     self.soft_cap = config.soft_cap
     self.output_multiplier = config.output_multiplier
     self.fwd_block_sizes = config.fwd_block_sizes
+    self.use_fp8 = config.use_fp8
     self._maybe_compile(compile_config)
 
 

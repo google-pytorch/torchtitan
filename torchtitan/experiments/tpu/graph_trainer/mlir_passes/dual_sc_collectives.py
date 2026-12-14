@@ -1124,15 +1124,33 @@ def _group_small_ep_rs_ir(
     backend_cfg_json = json.dumps(
         {"sparse_core_config": {"core_ids": [0], "core_id_mutability": False}}
     )
+    # Keep the large op's row-major layout pins, as the per-op path does:
+    # without them XLA inserts relayout copies at the SparseCore call.
+    pin_outer = False
+    if pin_config.layout_pin != "off":
+      l_bytes = max(
+          _tensor_type_nbytes(ir, l_in.type)[0],
+          _tensor_type_nbytes(ir, l_out.type)[0],
+      )
+      skip_reason = _layout_pin_skip_reason(ir, large, l_bytes, pin_config)
+      if skip_reason is None:
+        pin_outer = True
+        stats["layout_pinned"] += 1
+      else:
+        stats[skip_reason] += 1
     with ir.InsertionPoint(large), large.location:
-      call = func.CallOp(helper, [l_in, s_in])
+      call_in = _layout_constraint(ir, l_in) if pin_outer else l_in
+      call = func.CallOp(helper, [call_in, s_in])
       call.operation.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(
           {
               "_xla_compute_type": ir.StringAttr.get("sparseoffload"),
               "backend_config": ir.StringAttr.get(backend_cfg_json),
           }
       )
-    l_out.replace_all_uses_with(call.results[0])
+      large_out = call.results[0]
+      if pin_outer:
+        large_out = _layout_constraint(ir, large_out)
+    l_out.replace_all_uses_with(large_out)
     s_out.replace_all_uses_with(call.results[1])
     large.erase()
     small.erase()

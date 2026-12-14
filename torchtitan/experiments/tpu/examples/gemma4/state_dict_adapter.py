@@ -8,7 +8,7 @@ import torch
 
 from torch.distributed.tensor import DTensor, Replicate
 
-from torchtitan.experiments.tpu.examples.gemma4.model import Gemma4Model, QKVLinearKeqV
+from torchtitan.models.common.attention import QKVLinear
 from torchtitan.protocols.state_dict_adapter import StateDictAdapter
 
 # Non-text towers of the multimodal checkpoint, with any leading "model." removed.
@@ -165,13 +165,14 @@ class Gemma4StateDictAdapter(StateDictAdapter):
     def _keqv_prefixes(self):
         """``(prefix, head_dim, heads_per_kv)`` of every K=V projection."""
         for fqn, config, _parent, _ in self.model_config.traverse(
-            QKVLinearKeqV.Config
+            QKVLinear.Config
         ):
-            yield (
-                f"{fqn}." if fqn else "",
-                config.head_dim,
-                config.n_heads // config.n_kv_heads,
-            )
+            if getattr(config, "k_eq_v", False):
+                yield (
+                    f"{fqn}." if fqn else "",
+                    config.head_dim,
+                    config.n_heads // config.n_kv_heads,
+                )
 
     def to_hf(self, state_dict: dict[str, Any]) -> dict[str, Any]:
         """Convert from a TorchTitan Gemma4 state dict to a HuggingFace state dict."""

@@ -262,7 +262,7 @@ class GraphTrainingEngine(TrainingEngine):
 
             with sl.log_trace_span("preprocess_inputs"):
                 inputs, labels, extra_kwargs = cast(BaseModel, model).preprocess_inputs(
-                    microbatch.to_input_dict(self.device, non_blocking=True),
+                    TrainingEngine._to_device(self, microbatch),
                     parallel_dims=self.parallel_dims,
                     parallelism=self.config.parallelism,
                 )

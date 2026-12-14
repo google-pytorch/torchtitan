@@ -182,6 +182,49 @@ def _ep_reduce_scatter_sum_impl(
   )
 
 
+def ep_all_gather_fp8_rows(
+    x: torch.Tensor,
+    ep_mesh,
+    pg,
+    *,
+    fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+    rows_3d: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Quantizes each row of ``x [T, D]`` to FP8 and all-gathers it over EP.
+
+  Returns ``(q_all, scale_all)``: ``q_all`` is ``[ep * T, D]`` in
+  ``fp8_dtype``, or ``[ep * T, D // 128, 128]`` with ``rows_3d`` (the
+  Ring-of-Experts gather kernels' 3D token layout), and ``scale_all`` is FP32
+  ``[ep * T]``, with ``x[i] ~= q[i] * scale[i]`` (``quantize_tokens_rowwise``).
+  Half the bytes of a BF16 all-gather.
+
+  ``fp8_dtype`` is ``torch.float8_e4m3fn`` for tokens (the FP8 token
+  all-gather of ``ep_quantize_token_all_gather``) or ``torch.float8_e5m2``
+  for gradients, e.g. an EP all-gather of the combine's ``dY``. The rows stay
+  in their FP8 dtype end to end, so a kernel reading them needs no
+  ``s8 -> f8`` bitcast, which on TPU is a real copy. The scales travel as a
+  1D vector so their gather has no ``1 -> 128`` lane padding.
+
+  Not differentiable: runs under ``torch.no_grad`` and returns tensors that
+  do not require grad. A caller that needs a gradient for ``x`` routes it
+  separately (``_EpGradReduceScatterCarrier``).
+  """
+  # pylint: disable=g-import-not-at-top
+  from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
+      quantize_tokens_rowwise,
+  )
+  # pylint: enable=g-import-not-at-top
+
+  num_tokens, hidden_dim = x.shape
+  with torch.no_grad():
+    q, scale = quantize_tokens_rowwise(x, fp8_dtype)
+    if rows_3d:
+      q = q.reshape(num_tokens, hidden_dim // 128, 128)
+    q_all = _ep_all_gather_impl(q, ep_mesh, pg)
+    scale_all = _ep_all_gather_impl(scale, ep_mesh, pg)
+  return q_all, scale_all
+
+
 class _RoEQuantizedSortGather(torch.autograd.Function):
   """FP8 RoE token gather in forward; BF16 gather-reduce in backward.
 
@@ -1703,22 +1746,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             else x_TD
         )
         if self.ep_quantize_token_all_gather:
-          # pylint: disable=g-import-not-at-top
-          from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
-              quantize_tokens_rowwise,
+          x_all_q, x_all_scale_G = ep_all_gather_fp8_rows(
+              x_TD,
+              self.ep_mesh,
+              pg,
+              rows_3d=self._resolve_roe_3d_tokens(hidden_dim, 1),
           )
-          # pylint: enable=g-import-not-at-top
-
-          q_tokens_3d = self._resolve_roe_3d_tokens(hidden_dim, 1)
-          with torch.no_grad():
-            x_q_TD, x_scale_T = quantize_tokens_rowwise(x_TD)
-            x_q_ep = (
-                x_q_TD.reshape(num_tokens, hidden_dim // 128, 128)
-                if q_tokens_3d
-                else x_q_TD
-            )
-            x_all_q = _ep_all_gather_impl(x_q_ep, self.ep_mesh, pg)
-            x_all_scale_G = _ep_all_gather_impl(x_scale_T, self.ep_mesh, pg)
           x_grad_carrier = _EpGradReduceScatterCarrier.apply(
               x_ep, self.ep_mesh, pg
           )
@@ -3697,6 +3730,7 @@ __all__ = [
     "collect_ep_overflow_stat_tensors",
     "configure_ep_drop_stats",
     "configure_ep_load_stats",
+    "ep_all_gather_fp8_rows",
     "ep_capacity_bounded",
     "local_reorder",
     "scale_route_weights",

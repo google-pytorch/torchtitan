@@ -740,5 +740,34 @@ class Fp8ExpertSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
         )
 
 
+    @parameterized.parameters(torch.float8_e4m3fn, torch.float8_e5m2)
+    def test_quantize_tokens_rowwise_on_device_matches_cpu(self, fp8_dtype):
+        """The device quantizer (a JAX op on TPU) matches the CPU formula.
+
+        Rows come back in ``fp8_dtype``: e4m3 for tokens, e5m2 for gradients
+        (e.g. an all-gathered dY). Scales match to an FP32 ulp and every FP8
+        code to one step, in case the device rounds ``amax / fmax`` or
+        ``x / scale`` differently; off TPU both sides run the same code.
+        """
+        torch.manual_seed(5)
+        decades = torch.logspace(-3, 3, 64).unsqueeze(-1)
+        x = (torch.randn(64, 512) * decades).to(torch.bfloat16)
+        x[3] = 0  # An all-zero row gets the floored scale.
+        want_q, want_scale = fp8_esm.quantize_tokens_rowwise(x, fp8_dtype)
+        got_q, got_scale = fp8_esm.quantize_tokens_rowwise(
+            x.to(self.accelerator_device), fp8_dtype
+        )
+        self.assertEqual(got_q.dtype, fp8_dtype)
+        self.assertEqual(tuple(got_q.shape), (64, 512))
+        self.assertEqual(tuple(got_scale.shape), (64,))
+        torch.testing.assert_close(
+            got_scale.cpu(), want_scale, rtol=2.4e-7, atol=0
+        )
+        got_codes = got_q.cpu().view(torch.uint8).int()
+        want_codes = want_q.view(torch.uint8).int()
+        self.assertLessEqual(int((got_codes - want_codes).abs().max()), 1)
+        self.assertTrue(bool((got_codes[3] == 0).all()))
+
+
 if __name__ == "__main__":
     absltest.main()

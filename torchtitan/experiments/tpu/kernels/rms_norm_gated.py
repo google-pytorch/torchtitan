@@ -9,9 +9,13 @@ block of rows in VMEM per pass, so each pass reads its inputs and writes its
 outputs once. Numerics follow ``RMSNormGated.forward``.
 """
 
+import os
+
 import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+import os
+
 import jax.numpy as jnp
 # pyformat: disable
 # With torch_tpu, torch must be imported before spmd_types to avoid a circular
@@ -301,6 +305,322 @@ def supports(x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor) -> bool:
     return False
   rows = x.numel() // dim
   return rows > 0 and rows % _BLOCK_ROWS == 0
+
+
+def _tile_th(t_dim: int, h_dim: int, dim: int, *dtypes) -> tuple[int, int]:
+  """Picks ``(tile_t, tile_h)`` multiples of 8 keeping each tile <= 512 KiB."""
+  elem_bytes = max(jnp.dtype(dt).itemsize for dt in dtypes)
+  tile_h = 32
+  while tile_h > 8 and (h_dim % tile_h != 0 or tile_h > h_dim):
+    tile_h //= 2
+  tile_t = 16
+  while tile_t > 8 and (
+      t_dim % tile_t != 0
+      or tile_t > t_dim
+      or tile_t * tile_h * dim * elem_bytes > 512 * 1024
+  ):
+    tile_t //= 2
+  return tile_t, tile_h
+
+
+def _fwd_2d_io_kernel(eps, tile_t, tile_h, dim, x_ref, g_ref, w_ref, o_ref):
+  w = w_ref[...]
+  for tb in range(0, tile_t, 8):
+    for hb in range(0, tile_h, 8):
+      x_htd = jnp.transpose(
+          x_ref[pl.ds(tb, 8), pl.ds(hb, 8), :], (1, 0, 2)
+      ).astype(jnp.float32)
+      for k in range(8):
+        col_off = (hb + k) * dim
+        x_td = x_htd[k]
+        rstd = jax.lax.rsqrt(
+            jnp.mean(x_td * x_td, axis=-1, keepdims=True) + eps
+        )
+        normed = (w * (x_td * rstd)).astype(o_ref.dtype).astype(jnp.float32)
+        g_td = g_ref[pl.ds(tb, 8), pl.ds(col_off, dim)].astype(jnp.float32)
+        silu, _ = _silu_and_grad(g_td)
+        o_ref[pl.ds(tb, 8), pl.ds(col_off, dim)] = (normed * silu).astype(
+            o_ref.dtype
+        )
+
+
+def _bwd_2d_io_kernel(
+    eps, tile_t, tile_h, dim, x_ref, g_ref, w_ref, dy_ref, dx_ref, dg_ref, dw_ref
+):
+  w = w_ref[...]
+
+  @pl.when((pl.program_id(0) == 0) & (pl.program_id(1) == 0))
+  def _():
+    dw_ref[...] = jnp.zeros_like(dw_ref)
+
+  dw_acc = jnp.zeros((1, dim), jnp.float32)
+  for tb in range(0, tile_t, 8):
+    for hb in range(0, tile_h, 8):
+      x_htd = jnp.transpose(
+          x_ref[pl.ds(tb, 8), pl.ds(hb, 8), :], (1, 0, 2)
+      ).astype(jnp.float32)
+      dx_chunks = []
+      for k in range(8):
+        col_off = (hb + k) * dim
+        x_td = x_htd[k]
+        g_td = g_ref[pl.ds(tb, 8), pl.ds(col_off, dim)].astype(jnp.float32)
+        dy_td = dy_ref[pl.ds(tb, 8), pl.ds(col_off, dim)].astype(jnp.float32)
+        rstd = jax.lax.rsqrt(
+            jnp.mean(x_td * x_td, axis=-1, keepdims=True) + eps
+        )
+        n = x_td * rstd
+        scaled = (w * n).astype(x_ref.dtype).astype(jnp.float32)
+        silu, dsilu = _silu_and_grad(g_td)
+        dg_ref[pl.ds(tb, 8), pl.ds(col_off, dim)] = (
+            dy_td * scaled * dsilu
+        ).astype(dg_ref.dtype)
+        d_scaled = dy_td * silu
+        dw_acc = dw_acc + jnp.sum(d_scaled * n, axis=0, keepdims=True)
+        dn = d_scaled * w
+        dx_td = rstd * (dn - n * jnp.mean(dn * n, axis=-1, keepdims=True))
+        dx_chunks.append(dx_td.astype(dx_ref.dtype))
+      dx_htd = jnp.stack(dx_chunks, axis=0)
+      dx_ref[pl.ds(tb, 8), pl.ds(hb, 8), :] = jnp.transpose(dx_htd, (1, 0, 2))
+  dw_ref[...] += dw_acc
+
+
+def rms_norm_gated_2d_io_fwd_jax(
+    x: jax.Array,
+    gate_2d: jax.Array,
+    w: jax.Array,
+    eps: float,
+    interpret: bool = False,
+) -> jax.Array:
+  """Gated RMSNorm from ``x [T, H, D]`` and ``gate_2d [T, H*D]`` -> ``[T, H*D]``."""
+  t_dim, h_dim, dim = x.shape
+  tile_t, tile_h = _tile_th(t_dim, h_dim, dim, x.dtype, gate_2d.dtype)
+  return pl.pallas_call(
+      lambda *refs: _fwd_2d_io_kernel(eps, tile_t, tile_h, dim, *refs),
+      grid=(t_dim // tile_t, h_dim // tile_h),
+      in_specs=[
+          pl.BlockSpec((tile_t, tile_h, dim), lambda it, ih: (it, ih, 0)),
+          pl.BlockSpec((tile_t, tile_h * dim), lambda it, ih: (it, ih)),
+          pl.BlockSpec((1, dim), lambda it, ih: (0, 0)),
+      ],
+      out_specs=pl.BlockSpec((tile_t, tile_h * dim), lambda it, ih: (it, ih)),
+      out_shape=jax.ShapeDtypeStruct(gate_2d.shape, x.dtype),
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=("parallel", "parallel"),
+          vmem_limit_bytes=_vmem_limit_bytes(),
+      ),
+      interpret=interpret,
+      name="rms_norm_gated_2d_io_fwd",
+  )(x, gate_2d, w)
+
+
+def rms_norm_gated_2d_io_bwd_jax(
+    x: jax.Array,
+    gate_2d: jax.Array,
+    w: jax.Array,
+    dy_2d: jax.Array,
+    eps: float,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Backward for ``rms_norm_gated_2d_io_fwd_jax`` returning ``(dx_3d, dg_2d, dw)``."""
+  t_dim, h_dim, dim = x.shape
+  tile_t, tile_h = _tile_th(
+      t_dim, h_dim, dim, x.dtype, gate_2d.dtype, dy_2d.dtype
+  )
+  return pl.pallas_call(
+      lambda *refs: _bwd_2d_io_kernel(eps, tile_t, tile_h, dim, *refs),
+      grid=(t_dim // tile_t, h_dim // tile_h),
+      in_specs=[
+          pl.BlockSpec((tile_t, tile_h, dim), lambda it, ih: (it, ih, 0)),
+          pl.BlockSpec((tile_t, tile_h * dim), lambda it, ih: (it, ih)),
+          pl.BlockSpec((1, dim), lambda it, ih: (0, 0)),
+          pl.BlockSpec((tile_t, tile_h * dim), lambda it, ih: (it, ih)),
+      ],
+      out_specs=[
+          pl.BlockSpec((tile_t, tile_h, dim), lambda it, ih: (it, ih, 0)),
+          pl.BlockSpec((tile_t, tile_h * dim), lambda it, ih: (it, ih)),
+          pl.BlockSpec((1, dim), lambda it, ih: (0, 0)),
+      ],
+      out_shape=[
+          jax.ShapeDtypeStruct(x.shape, x.dtype),
+          jax.ShapeDtypeStruct(gate_2d.shape, gate_2d.dtype),
+          jax.ShapeDtypeStruct((1, dim), jnp.float32),
+      ],
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=("arbitrary", "arbitrary"),
+          vmem_limit_bytes=_vmem_limit_bytes(),
+      ),
+      interpret=interpret,
+      name="rms_norm_gated_2d_io_bwd",
+  )(x, gate_2d, w, dy_2d)
+
+
+@pallas.jax_op("tt_qwen35::rms_norm_gated_2d_io_fwd")
+def _fwd_2d_io_op(
+    x: jax.Array, gate_2d: jax.Array, w: jax.Array, eps: float
+) -> jax.Array:
+  return rms_norm_gated_2d_io_fwd_jax(x, gate_2d, w, eps)
+
+
+@pallas.jax_op("tt_qwen35::rms_norm_gated_2d_io_bwd")
+def _bwd_2d_io_op(
+    x: jax.Array,
+    gate_2d: jax.Array,
+    w: jax.Array,
+    dy_2d: jax.Array,
+    eps: float,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  return rms_norm_gated_2d_io_bwd_jax(x, gate_2d, w, dy_2d, eps)
+
+
+def _setup_context_2d_io(ctx, inputs, output):
+  del output
+  ctx.set_materialize_grads(False)
+  x, gate_2d, w, eps = inputs
+  ctx.save_for_backward(x, gate_2d, w)
+  ctx.eps = eps
+
+
+def _backward_2d_io(ctx, dy_2d):
+  need_dx, need_dg, need_dw, _ = ctx.needs_input_grad
+  if dy_2d is None or not (need_dx or need_dg or need_dw):
+    return None, None, None, None
+  x, gate_2d, w = ctx.saved_tensors
+  dx, dg, dw = _bwd_2d_io_op(x, gate_2d, w, dy_2d.contiguous(), ctx.eps)
+  return (
+      dx if need_dx else None,
+      dg if need_dg else None,
+      dw.reshape(w.shape) if need_dw else None,
+      None,
+  )
+
+
+_fwd_2d_io_op.register_autograd(
+    _backward_2d_io, setup_context=_setup_context_2d_io
+)
+
+
+def _native_rms_norm_gated_2d_io(
+    x: torch.Tensor, gate_2d: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+  return _native_rms_norm_gated(
+      x, gate_2d.view(x.shape), weight, eps
+  ).reshape(gate_2d.shape)
+
+
+class _RmsNormGated2dIoSpmdFn(torch.autograd.Function):
+  """SPMD wrapper for ``rms_norm_gated_2d_io`` avoiding 2D<->3D HBM copies."""
+
+  @staticmethod
+  def forward(
+      ctx,
+      x: torch.Tensor,
+      gate_2d: torch.Tensor,
+      weight: torch.Tensor,
+      eps: float,
+  ) -> torch.Tensor:
+    ctx.set_materialize_grads(False)
+    ctx.weight_shape = weight.shape
+    ctx.weight_dtype = weight.dtype
+    ctx.eps = float(eps)
+    dim = x.shape[-1]
+    with spmd.no_typecheck():
+      x_c = x.contiguous()
+      g_c = gate_2d.contiguous()
+      w_2d = weight.to(torch.float32).reshape(1, dim).contiguous()
+      out_2d = _fwd_2d_io_op(x_c, g_c, w_2d, ctx.eps)
+    ctx.save_for_backward(x_c, g_c, w_2d)
+    return out_2d
+
+  @staticmethod
+  def backward(ctx, dy_2d):
+    need_dx, need_dg, need_dw, _ = ctx.needs_input_grad
+    if dy_2d is None or not (need_dx or need_dg or need_dw):
+      return None, None, None, None
+    x_c, g_c, w_2d = ctx.saved_tensors
+    with spmd.no_typecheck():
+      dx, dg, dw_2d = _bwd_2d_io_op(
+          x_c, g_c, w_2d, dy_2d.contiguous(), ctx.eps
+      )
+      dw = (
+          dw_2d.reshape(ctx.weight_shape).to(ctx.weight_dtype)
+          if need_dw
+          else None
+      )
+    return (
+        dx if need_dx else None,
+        dg if need_dg else None,
+        dw,
+        None,
+    )
+
+
+spmd.register_decomposition(
+    _RmsNormGated2dIoSpmdFn, _native_rms_norm_gated_2d_io
+)
+
+
+def supports_2d_io(
+    x: torch.Tensor, gate_2d: torch.Tensor, weight: torch.Tensor
+) -> bool:
+  """Whether ``(x [T, H, D], gate_2d [T, H*D], weight [D])`` fit 2D-IO Pallas."""
+  if (
+      isinstance(x, DTensor)
+      or isinstance(gate_2d, DTensor)
+      or isinstance(weight, DTensor)
+  ):
+    return False
+  if _is_spmd_type_checking():
+    x_ps = spmd.get_partition_spec(x)
+    if x_ps is not None and len(x_ps) >= 2 and (
+        x_ps[-1] is not None or x_ps[-2] is not None
+    ):
+      return False
+    g_ps = spmd.get_partition_spec(gate_2d)
+    if g_ps is not None and len(g_ps) >= 1 and g_ps[-1] is not None:
+      return False
+    w_ps = spmd.get_partition_spec(weight)
+    if w_ps is not None and len(w_ps) >= 1 and w_ps[0] is not None:
+      return False
+  if (
+      x.device.type != "tpu"
+      or gate_2d.device != x.device
+      or weight.device != x.device
+  ):
+    return False
+  if (
+      x.dtype not in _SUPPORTED_DTYPES
+      or gate_2d.dtype not in _SUPPORTED_DTYPES
+      or weight.dtype not in _SUPPORTED_DTYPES
+  ):
+    return False
+  if x.ndim != 3 or gate_2d.ndim != 2:
+    return False
+  t_dim, h_dim, dim = x.shape
+  if gate_2d.shape != (t_dim, h_dim * dim) or weight.shape != (dim,):
+    return False
+  if dim != _BLOCK_DIM or h_dim < 8 or h_dim % 8 != 0 or t_dim < 8 or t_dim % 8 != 0:
+    return False
+  return True
+
+
+def rms_norm_gated_2d_io(
+    x: torch.Tensor, gate_2d: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+  """Zero-copy ``RMSNormGated`` for ``x [T, H, D]`` and ``gate_2d [T, H*D]`` -> ``[T, H*D]``."""
+  if not supports_2d_io(x, gate_2d, weight):
+    raise ValueError(
+        "Unsupported inputs for Pallas rms_norm_gated_2d_io:"
+        f" x={tuple(x.shape)} ({x.dtype}, {x.device}),"
+        f" gate_2d={tuple(gate_2d.shape)} ({gate_2d.dtype}, {gate_2d.device}),"
+        f" weight={tuple(weight.shape)} ({weight.dtype}, {weight.device})"
+    )
+  if eps < 0:
+    raise ValueError(f"eps must be non-negative, got {eps}")
+  if _is_spmd_type_checking():
+    return _RmsNormGated2dIoSpmdFn.apply(x, gate_2d, weight, float(eps))
+  dim = x.shape[-1]
+  w = weight.to(torch.float32).reshape(1, dim).contiguous()
+  return _fwd_2d_io_op(x.contiguous(), gate_2d.contiguous(), w, float(eps))
 
 
 def rms_norm_gated(

@@ -625,6 +625,12 @@ class TpuGroupedExperts(GroupedExperts):
         fuses the RoE unsort-reduce into W2: the result is then the combined
         ``[num_out_tokens, D // 128, 128]`` partial sum, not rows.
         """
+        if fp8_combine is not None and not self.use_fp8_grouped_mm:
+            # Every other path returns rows, which the caller would then
+            # reduce-scatter as if they were the combined partial sum.
+            raise ValueError(
+                "ep_roe_fp8_fused_combine needs FP8 experts (use_fp8_grouped_mm)."
+            )
         # The Qwen TPU recipe uses Pallas because native torch._grouped_mm mode-2
         # dWeight is incorrect at M=4096. See
         # https://github.com/google-pytorch/torch_tpu/issues/2668.
@@ -739,7 +745,7 @@ class TpuGroupedExperts(GroupedExperts):
                 fp8_combine=fp8_combine,
             )
             if fp8_combine is not None:
-                return out
+                return out.type_as(x_RD)
             return out[:num_rows].type_as(x_RD)
         if self.use_pallas_paired_grouped_mm:
             # Every expert kernel gets BF16 weights and returns BF16 dWeights.

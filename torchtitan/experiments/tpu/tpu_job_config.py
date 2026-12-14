@@ -85,8 +85,8 @@ class TPUConfig:
   # instead of an index gather (`TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd`).
   ep_router_vpu_gather: bool | None = None
   # True runs W2 and the RoE unsort-reduce as one kernel (FP8 experts,
-  # scale_before_down_proj, 3D tokens; same sums). None keeps the dispatcher's
-  # setting (default: separate).
+  # scale_before_down_proj, 3D tokens; each top-k add rounds to BF16, so values
+  # change slightly). None keeps the dispatcher's setting (default: separate).
   ep_roe_fp8_fused_combine: bool | None = None
 
 

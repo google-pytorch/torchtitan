@@ -10,6 +10,7 @@ from absl.testing import absltest
 import torch
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.kernels import fp8_expert_segment_matmul as fp8_esm
+from torchtitan.experiments.tpu.kernels import fp8_token_rows
 from torchtitan.experiments.tpu.kernels import ragged_gather_tc
 from torchtitan.experiments.tpu.testing import base_device_test
 
@@ -24,7 +25,8 @@ class Fp8FusedDxCombineTest(base_device_test.BaseAcceleratorDeviceTest):
     dev = self.accelerator_device
     torch.manual_seed(17)
     num_experts, ep_size, top_k = 16, 2, 4
-    num_tokens, d_dim, f_dim, cap = 640, 4096, 256, 2048
+    # D = 7168 (DeepSeek-V3): the dX combine's tile_n (3584) must divide it.
+    num_tokens, d_dim, f_dim, cap = 640, 7168, 256, 2048
     block = 128
     ids = torch.rand(num_tokens, num_experts).argsort(dim=1)[:, :top_k]
     routing = ragged_gather_tc.roe_compute_routing(
@@ -37,14 +39,17 @@ class Fp8FusedDxCombineTest(base_device_test.BaseAcceleratorDeviceTest):
     local = num_experts // ep_size
     scale = 224.0 / torch.finfo(torch.float8_e4m3fn).max
     x = torch.randn(num_tokens, d_dim // 128, 128)
-    x_q = (x / scale).clamp(-448, 448).to(torch.float8_e4m3fn).to(dev)
-    x_tok = (x_q.float() * scale).to(torch.bfloat16)
+    x_q = (x / scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+    x_tok = (x_q.float() * scale).to(torch.bfloat16).to(dev)
+    # The all-gathered token rows: the e4m3 bytes packed as BF16, 128 lanes.
+    x_packed = fp8_token_rows.pack_halves(x_q.reshape(num_tokens, d_dim))
+    x_packed = x_packed.reshape(num_tokens, -1, 128).to(dev)
     gather = lambda t: ragged_gather_tc.roe_sort_gather(
         t, token_ids, start_count, src_rows, tokens, blocks, cap=cap,
         top_k=top_k, gather_block_size=block, reduce_block_size=block,
     )
     with torch.no_grad():
-      q_rows = gather(x_q)
+      q_rows = gather(x_packed)
     s_rows = torch.full((cap, 1), scale, device=dev, dtype=torch.float32)
     w1 = (torch.randn(local, d_dim, f_dim) * 0.02).to(torch.bfloat16).to(dev)
     w3 = (torch.randn(local, d_dim, f_dim) * 0.02).to(torch.bfloat16).to(dev)

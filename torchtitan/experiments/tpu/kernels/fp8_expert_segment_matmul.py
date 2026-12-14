@@ -38,6 +38,7 @@ import torch
 from torch_tpu._internal import pallas
 from torchtitan.experiments.tpu.kernels import fp8_scale
 from torchtitan.experiments.tpu.kernels import linear_bwd_gather
+from torchtitan.experiments.tpu.kernels.linear_combine_fwd import Tiles as LinearCombineTiles
 from torchtitan.experiments.tpu.kernels.linear_combine_fwd import linear_combine_fwd
 from torchtitan.experiments.tpu.kernels.pallas_naming import call_named
 from torchtitan.experiments.tpu.kernels.ragged_gather_tc import _roe_gather_fwd
@@ -1114,6 +1115,13 @@ _fp8_paired_direct_fwd.register_autograd(
 )
 
 
+# The dX GEMM contracts over 2F (4096 for DeepSeek-V3): two whole [2F, D] e4m3
+# weights do not fit VMEM (jackoh-gmb4-1144: 69.3 of 63.9 MB), so stream them.
+# tile_n 3584 (half of D = 7168) was fastest on tpu7x, 6.816 ms vs 7.402 (1024)
+# and 8.475 (512) per DeepSeek-V3 chunk (jackoh-gmb7-0121).
+_DX_COMBINE_TILES = LinearCombineTiles(tile_n=3584, stream_w=True)
+
+
 @pallas.jax_op("tt_experts::fp8_paired_grouped_mm_direct_dxc")
 def _fp8_paired_direct_dxc_fwd(
     x_tokens: jax.Array,
@@ -1180,8 +1188,8 @@ def _fp8_paired_direct_dxc_bwd(
     """``(dX in token order [G, D // 128, 128], dW_a, dW_b)``.
 
     dX = dY @ W.T with W's column scale folded into dY, quantized e5m2 per row
-    (as `fp8_gmm_bwd_quantized`), then `linear_combine_fwd` against W
-    transposed to ``[E, N, K]`` (weight scale 1). Each top-k add rounds to BF16
+    (as `fp8_gmm_bwd_quantized`), then `linear_combine_fwd` against W read
+    as is with ``transpose_w`` (weight scale 1). Each top-k add rounds to BF16
     (not one FP32 sum), as glue-3's forward combine. dW is
     `_fp8_paired_grouped_mm_bwd`'s (its unused dX GEMM is dead code here).
     """
@@ -1196,12 +1204,12 @@ def _fp8_paired_direct_dxc_bwd(
     routed = _routed_rows(dout.shape[0], group_sizes)
     dout_f32 = jnp.where(routed, dout.astype(jnp.float32), 0.0)
     dx_q, dx_scale = _quantize(dout_f32 * rhs_scale, BWD_DTYPE, 1)
-    w_t = jnp.swapaxes(_from_i8(rhs_q), 1, 2)
-    num_out_tokens = x_tokens.shape[0]
+    w_q = _from_i8(rhs_q)  # [E, K, N]: contracted over N with transpose_w.
     dx = linear_combine_fwd(
-        dx_q, dx_scale, w_t, jnp.ones((1, w_t.shape[2]), jnp.float32),
+        dx_q, dx_scale, w_q, jnp.ones((1, w_q.shape[1]), jnp.float32),
         group_sizes, token_indices, start_count[0], sorted_tokens,
-        num_out_tokens=num_out_tokens,
+        num_out_tokens=x_tokens.shape[0], tiles=_DX_COMBINE_TILES,
+        transpose_w=True,
     )
     return dx.reshape(x_tokens.shape).astype(x_tokens.dtype), grad_a, grad_b
 

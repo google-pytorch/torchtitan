@@ -1469,3 +1469,76 @@ def qwen38_2_4t_a95b_fp8_w6_lineage_offlo_mtflags_32k_bal():
       "TT_LINEAGE_MOE_ACT_SCALE_LOG2": "-4",
   }
   return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w7_lineage_v2_32k_bal():
+  """Wave 7: Lineage gmmv2 v2 (dw_acc + hoisted pure-SC quantize + amax_after + act_scale=0.5)."""
+  cfg = _w5b_base(hbm_mode="keep_attn", fp8_bwd_ag=True, maxtext_sc_flags=False)
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_LINEAGE_MOE_GMMV2": "1",
+      "TT_LINEAGE_MOE_ACT_SCALE_LOG2": "-1",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w7_lineage_v2_offlo_32k_bal():
+  """Wave 7: Lineage gmmv2 v2 + layer_output-only offload (drops layer_input offload)."""
+  cfg = qwen38_2_4t_a95b_fp8_w7_lineage_v2_32k_bal()
+  cfg.compile.scan_offload = ("layer_output",)
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w7_lineage_v2_nooff_32k_bal():
+  """Wave 7: Lineage gmmv2 v2 + zero host offload (unlocked by -6 GiB dw_acc)."""
+  cfg = _w5b_base(hbm_mode="no_offload", fp8_bwd_ag=True, maxtext_sc_flags=False)
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_LINEAGE_MOE_GMMV2": "1",
+      "TT_LINEAGE_MOE_ACT_SCALE_LOG2": "-1",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w7_lineage_v2_bar0_32k_bal():
+  """Wave 7: Lineage gmmv2 v2 + TT_SCAN_MOE_PIPELINE_BARRIERS=0."""
+  cfg = qwen38_2_4t_a95b_fp8_w7_lineage_v2_32k_bal()
+  cfg.env_vars = {**cfg.env_vars, "TT_SCAN_MOE_PIPELINE_BARRIERS": "0"}
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w7_lineage_v2_bar1_32k_bal():
+  """Wave 7: Lineage gmmv2 v2 + TT_SCAN_MOE_PIPELINE_BARRIERS=1 (fwd-only)."""
+  cfg = qwen38_2_4t_a95b_fp8_w7_lineage_v2_32k_bal()
+  cfg.env_vars = {**cfg.env_vars, "TT_SCAN_MOE_PIPELINE_BARRIERS": "1"}
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w7_lineage_v2_static_dy_32k_bal():
+  """Wave 7: Lineage gmmv2 v2 + static dy_scale (no bwd dy all_reduce)."""
+  cfg = qwen38_2_4t_a95b_fp8_w7_lineage_v2_32k_bal()
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_LINEAGE_MOE_STATIC_DY_SCALE": "0.0005",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w7_lineage_v2_8k_32k_bal():
+  """Wave 7 8K context: Lineage gmmv2 v2."""
+  cfg = qwen38_2_4t_a95b_fp8_w4c_8k_32k_bal()
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_DUAL_SC_LAYOUT_PIN_FP8": "1",
+      "TT_LINEAGE_MOE_GMMV2": "1",
+      "TT_LINEAGE_MOE_ACT_SCALE_LOG2": "-1",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w7_lineage_v2_lr1e5_32k_bal():
+  """Wave 7 convergence check (lr=1e-5): Lineage gmmv2 v2."""
+  cfg = qwen38_2_4t_a95b_fp8_w7_lineage_v2_32k_bal()
+  for pg in cfg.optimizer.param_groups:
+    pg.optimizer_kwargs["lr"] = 1e-5
+  return cfg

@@ -52,6 +52,10 @@ _OP_STATE: dict[str, tuple[str, bool, bool]] = {
     "tt_experts::fp8_moe_mlp_fused_bwd_accum_w13": ("fused", True, False),
     "tt_experts::fp8_moe_mlp_fused_bwd_accum_w2": ("fused", False, True),
     "tt_experts::fp8_moe_mlp_fused_bwd_accum": ("fused", True, True),
+    "tt_moe::lineage_moe_bwd": ("lineage", False, False),
+    "tt_moe::lineage_moe_bwd_accum_w13": ("lineage", True, False),
+    "tt_moe::lineage_moe_bwd_accum_w2": ("lineage", False, True),
+    "tt_moe::lineage_moe_bwd_accum": ("lineage", True, True),
 }
 
 _STATE_TO_ATTR: dict[tuple[str, bool, bool], str] = {
@@ -61,6 +65,9 @@ _STATE_TO_ATTR: dict[tuple[str, bool, bool], str] = {
     ("fused", True, False): "fp8_moe_mlp_fused_bwd_accum_w13",
     ("fused", False, True): "fp8_moe_mlp_fused_bwd_accum_w2",
     ("fused", True, True): "fp8_moe_mlp_fused_bwd_accum",
+    ("lineage", True, False): "lineage_moe_bwd_accum_w13",
+    ("lineage", False, True): "lineage_moe_bwd_accum_w2",
+    ("lineage", True, True): "lineage_moe_bwd_accum",
 }
 
 
@@ -201,6 +208,10 @@ def _resolve_upgraded_op(
             return None
         new_state = (family, has_w13, True)
     attr = _STATE_TO_ATTR[new_state]
+    if family == "lineage":
+        from torchtitan.experiments.tpu.kernels import lineage_moe_op  # noqa: F401  # pylint: disable=g-import-not-at-top,unused-import
+
+        return getattr(torch.ops.tt_moe, attr).default, has_w13, has_w2
     return getattr(torch.ops.tt_experts, attr).default, has_w13, has_w2
 
 

@@ -110,10 +110,14 @@ class _PipelineBarrierFwd(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        del ctx
         if len(tensors) >= 2 and _can_emit_tpu_barrier(tensors[0]):
-            return tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
-        return tensors
+            out = tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
+        else:
+            out = tensors
+        non_diff = [o for t, o in zip(tensors, out) if not t.requires_grad]
+        if non_diff:
+            ctx.mark_non_differentiable(*non_diff)
+        return out
 
     @staticmethod
     def backward(
@@ -128,10 +132,14 @@ class _PipelineBarrierBidirectional(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        del ctx
         if len(tensors) >= 2 and _can_emit_tpu_barrier(tensors[0]):
-            return tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
-        return tensors
+            out = tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
+        else:
+            out = tensors
+        non_diff = [o for t, o in zip(tensors, out) if not t.requires_grad]
+        if non_diff:
+            ctx.mark_non_differentiable(*non_diff)
+        return out
 
     @staticmethod
     def backward(
@@ -652,27 +660,75 @@ def _run_moe_pipelined_layers(
         base_a, normed_a, scores_a, ids_a, counts_a = _run_attn_route_intercept(
             template, layer_params, routed, h_a, args_a, kwargs_a
         )
+        pre_q_a = (
+            routed.ep_prepare_dispatch_tokens(normed_a)
+            if plan.pure_sc_tc and hasattr(routed, "ep_prepare_dispatch_tokens")
+            else None
+        )
         if plan.barriers > 0:
-            h_b, normed_a = _pipeline_barrier_tie(plan.barriers, h_b, normed_a)
+            if pre_q_a is not None:
+                h_b, normed_a, q_a_tok, q_a_s = _pipeline_barrier_tie(
+                    plan.barriers, h_b, normed_a, pre_q_a[0], pre_q_a[1]
+                )
+                pre_q_a = (q_a_tok, q_a_s)
+            else:
+                h_b, normed_a = _pipeline_barrier_tie(
+                    plan.barriers, h_b, normed_a
+                )
 
         if plan.pure_sc_tc:
             # Pure-SC || pure-TC 4-phase schedule:
             # Stage 2: mb0 pure-SC Dispatch AG || mb1 Attn + Router + Shared
-            x_all_a, scores_all_a, ids_all_a = routed.ep_dispatch_ag_stage(
-                normed_a, scores_a, ids_a
+            x_all_a, scores_all_a, ids_all_a = (
+                routed.ep_dispatch_ag_stage(
+                    normed_a, scores_a, ids_a, pre_quantized_x=pre_q_a
+                )
+                if pre_q_a is not None
+                else routed.ep_dispatch_ag_stage(normed_a, scores_a, ids_a)
             )
             base_b, normed_b, scores_b, ids_b, counts_b = (
                 _run_attn_route_intercept(
                     template, layer_params, routed, h_b, args_b, kwargs_b
                 )
             )
-            if plan.barriers > 0:
-                x_all_a, scores_all_a, normed_b = _pipeline_barrier_tie_dispatch(
-                    plan.barriers, x_all_a, scores_all_a, normed_b
+            pre_q_b = (
+                routed.ep_prepare_dispatch_tokens(
+                    normed_b,
+                    amax_after=(pre_q_a[1] if pre_q_a is not None else None),
                 )
+                if hasattr(routed, "ep_prepare_dispatch_tokens")
+                else None
+            )
+            if plan.barriers > 0:
+                if pre_q_b is not None:
+                    (
+                        x_all_a,
+                        scores_all_a,
+                        normed_b,
+                        q_b_tok,
+                        q_b_s,
+                    ) = _pipeline_barrier_tie_dispatch(
+                        plan.barriers,
+                        x_all_a,
+                        scores_all_a,
+                        normed_b,
+                        pre_q_b[0],
+                        pre_q_b[1],
+                    )
+                    pre_q_b = (q_b_tok, q_b_s)
+                else:
+                    x_all_a, scores_all_a, normed_b = (
+                        _pipeline_barrier_tie_dispatch(
+                            plan.barriers, x_all_a, scores_all_a, normed_b
+                        )
+                    )
             # Stage 3: mb1 pure-SC Dispatch AG || mb0 pure-TC (routing+gather+GMM+reduce)
-            x_all_b, scores_all_b, ids_all_b = routed.ep_dispatch_ag_stage(
-                normed_b, scores_b, ids_b
+            x_all_b, scores_all_b, ids_all_b = (
+                routed.ep_dispatch_ag_stage(
+                    normed_b, scores_b, ids_b, pre_quantized_x=pre_q_b
+                )
+                if pre_q_b is not None
+                else routed.ep_dispatch_ag_stage(normed_b, scores_b, ids_b)
             )
             partial_a = routed.ep_gather_experts_reduce_stage(
                 x_all_a,

@@ -427,8 +427,12 @@ class _EpReduceScatterFp8Bwd(torch.autograd.Function):
           quantize_tokens_pertensor,
       )
 
-      local_amax = grad_2d.detach().abs().amax().float().reshape(1, 1)
-      global_amax = _ep_all_reduce_max_impl(local_amax, ctx.ep_mesh, ctx.pg)
+      static_dy = float(os.environ.get("TT_LINEAGE_MOE_STATIC_DY_SCALE", "0"))
+      if static_dy > 0.0:
+        global_amax = grad_2d.new_full((1, 1), static_dy * 57344.0, dtype=torch.float32)
+      else:
+        local_amax = grad_2d.detach().abs().amax().float().reshape(1, 1)
+        global_amax = _ep_all_reduce_max_impl(local_amax, ctx.ep_mesh, ctx.pg)
       g_q_2d, g_s_11 = quantize_tokens_pertensor(
           grad_2d, global_amax, is_bwd=True
       )
@@ -1713,6 +1717,48 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         metadata,
     )
 
+  def prepare_roe_fp8_tokens(
+      self,
+      x_TD: torch.Tensor,
+      *,
+      amax_after: torch.Tensor | None = None,
+  ) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Pre-quantizes tokens (per-tensor EP amax + FP8 cast) before the SC barrier.
+
+    Keeping the scalar EP ``all_reduce(MAX)`` + quantization in the preceding TC
+    phase prevents XLA from coalescing microbatch A and B's scalar AllReduces
+    across the barrier and lets SC0 launch token ``all_gather`` at t=0.
+    """
+    if (
+        not _lineage_moe_enabled()
+        or not self.ep_quantize_token_all_gather
+        or self.ep_mesh is None
+        or x_TD.shape[0] == 0
+        or x_TD.device.type != "tpu"
+    ):
+      return None
+    from torchtitan.experiments.tpu.kernels.lineage_moe_op import (
+        quantize_tokens_pertensor,
+    )
+
+    num_tokens, hidden_dim = x_TD.shape
+    with maybe_set_sparse_mesh():
+      pg = self.ep_mesh.get_group()
+      with torch.no_grad():
+        local_amax = x_TD.detach().abs().amax().float().reshape(1, 1)
+        if amax_after is not None:
+          # Zero-valued data dep prevents XLA AllReduceCombiner from merging
+          # mb0 and mb1's scalar EP pmax reductions into a single barrier.
+          local_amax = local_amax + (
+              amax_after.detach().float().reshape(1, 1) * 0.0
+          )
+        global_amax = _ep_all_reduce_max_impl(local_amax, self.ep_mesh, pg)
+        x_q_TD, x_scale_11 = quantize_tokens_pertensor(
+            x_TD, global_amax, is_bwd=False
+        )
+        x_q_ep = x_q_TD.reshape(num_tokens, hidden_dim // 128, 128)
+    return x_q_ep, x_scale_11
+
   def dispatch_roe_ag(
       self,
       x_TD: torch.Tensor,
@@ -1721,6 +1767,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       *,
       pre_gathered_ids_GK: torch.Tensor | None = None,
       pre_gathered_scores_GK: torch.Tensor | None = None,
+      pre_quantized_x: tuple[torch.Tensor, torch.Tensor] | None = None,
   ) -> tuple[
       torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
       torch.Tensor,
@@ -1752,20 +1799,25 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         )
         if self.ep_quantize_token_all_gather:
           if _lineage_moe_enabled():
-            from torchtitan.experiments.tpu.kernels.lineage_moe_op import (
-                quantize_tokens_pertensor,
-            )
+            if pre_quantized_x is not None:
+              x_q_ep, x_scale_11 = pre_quantized_x
+              with torch.no_grad():
+                x_all_q = _ep_all_gather_impl(x_q_ep, self.ep_mesh, pg)
+            else:
+              from torchtitan.experiments.tpu.kernels.lineage_moe_op import (
+                  quantize_tokens_pertensor,
+              )
 
-            with torch.no_grad():
-              local_amax = x_TD.detach().abs().amax().float().reshape(1, 1)
-              global_amax = _ep_all_reduce_max_impl(
-                  local_amax, self.ep_mesh, pg
-              )
-              x_q_TD, x_scale_11 = quantize_tokens_pertensor(
-                  x_TD, global_amax, is_bwd=False
-              )
-              x_q_ep = x_q_TD.reshape(num_tokens, hidden_dim // 128, 128)
-              x_all_q = _ep_all_gather_impl(x_q_ep, self.ep_mesh, pg)
+              with torch.no_grad():
+                local_amax = x_TD.detach().abs().amax().float().reshape(1, 1)
+                global_amax = _ep_all_reduce_max_impl(
+                    local_amax, self.ep_mesh, pg
+                )
+                x_q_TD, x_scale_11 = quantize_tokens_pertensor(
+                    x_TD, global_amax, is_bwd=False
+                )
+                x_q_ep = x_q_TD.reshape(num_tokens, hidden_dim // 128, 128)
+                x_all_q = _ep_all_gather_impl(x_q_ep, self.ep_mesh, pg)
             x_grad_carrier = _EpGradReduceScatterCarrier.apply(
                 x_ep, self.ep_mesh, pg
             )
@@ -2954,15 +3006,33 @@ class TpuRoutedExperts(RoutedExperts):
         routed_output_RD, combine_metadata, x_TD
     )
 
+  def ep_prepare_dispatch_tokens(
+      self,
+      x_TD: torch.Tensor,
+      *,
+      amax_after: torch.Tensor | None = None,
+  ) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Optional TC token pre-quantization before the SC dispatch barrier."""
+    if hasattr(self.token_dispatcher, "prepare_roe_fp8_tokens"):
+      return self.token_dispatcher.prepare_roe_fp8_tokens(
+          x_TD, amax_after=amax_after
+      )
+    return None
+
   def ep_dispatch_ag_stage(
       self,
       x_TD: torch.Tensor,
       topk_scores_TK: torch.Tensor,
       topk_expert_ids_TK: torch.Tensor,
+      *,
+      pre_quantized_x: tuple[torch.Tensor, torch.Tensor] | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pure-SC RoE dispatch AG stage (no TC gather kernel)."""
     return self.token_dispatcher.dispatch_roe_ag(
-        x_TD, topk_scores_TK, topk_expert_ids_TK
+        x_TD,
+        topk_scores_TK,
+        topk_expert_ids_TK,
+        pre_quantized_x=pre_quantized_x,
     )
 
   def ep_gather_experts_reduce_stage(

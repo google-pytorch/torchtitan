@@ -305,6 +305,8 @@ def _lineage_moe_bwd_jax(
     top_k: int,
     reduce_block_size: int,
     act_scale_log2: int,
+    dw13_acc: jax.Array | None = None,
+    dw2_acc: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
   expert_mlp, linear_combine_fwd, linear_bwd_split, gate_bwd_fused = (
       _load_lineage_gmmv2()
@@ -361,7 +363,7 @@ def _lineage_moe_bwd_jax(
       act_scale=act_scale,
       dy_scale=dy_s,
       dgrad_tile_rows=dgrad_tiles.tile_rows,
-      dw_acc=None,
+      dw_acc=dw2_acc,
       dw_dtype=jnp.bfloat16,
       tiles=wgrad_tiles,
   )
@@ -395,7 +397,7 @@ def _lineage_moe_bwd_jax(
       dw_scale=x_s,
       dgate_tile_exps=dgrad.grad_gate_tile_exps,
       dgrad_tile_rows=dgrad_tiles.tile_rows,
-      dw_acc=None,
+      dw_acc=dw13_acc,
       dw_dtype=jnp.bfloat16,
       tiles=gate_bwd_tiles,
   )
@@ -425,6 +427,103 @@ def _lineage_moe_bwd_jax(
   return grad_x_all, dw13, dw2, dcoeffs
 
 
+def _lineage_moe_bwd_accum_w13_jax(
+    dy_all_q: jax.Array,
+    dy_scale: jax.Array,
+    x_all_q: jax.Array,
+    x_scale: jax.Array,
+    w13_q: jax.Array,
+    w13_scale: jax.Array,
+    w2_q: jax.Array,
+    w2_scale: jax.Array,
+    bank: jax.Array,
+    coeffs: jax.Array,
+    group_sizes: jax.Array,
+    token_ids: jax.Array,
+    start_count_2: jax.Array,
+    src_rows: jax.Array,
+    tokens: jax.Array,
+    blocks: jax.Array,
+    cap: int,
+    num_out_tokens: int,
+    top_k: int,
+    reduce_block_size: int,
+    act_scale_log2: int,
+    dw13_acc: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  return _lineage_moe_bwd_jax(
+      dy_all_q, dy_scale, x_all_q, x_scale, w13_q, w13_scale, w2_q, w2_scale,
+      bank, coeffs, group_sizes, token_ids, start_count_2, src_rows, tokens,
+      blocks, cap, num_out_tokens, top_k, reduce_block_size, act_scale_log2,
+      dw13_acc=dw13_acc,
+  )
+
+
+def _lineage_moe_bwd_accum_w2_jax(
+    dy_all_q: jax.Array,
+    dy_scale: jax.Array,
+    x_all_q: jax.Array,
+    x_scale: jax.Array,
+    w13_q: jax.Array,
+    w13_scale: jax.Array,
+    w2_q: jax.Array,
+    w2_scale: jax.Array,
+    bank: jax.Array,
+    coeffs: jax.Array,
+    group_sizes: jax.Array,
+    token_ids: jax.Array,
+    start_count_2: jax.Array,
+    src_rows: jax.Array,
+    tokens: jax.Array,
+    blocks: jax.Array,
+    cap: int,
+    num_out_tokens: int,
+    top_k: int,
+    reduce_block_size: int,
+    act_scale_log2: int,
+    dw2_acc: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  return _lineage_moe_bwd_jax(
+      dy_all_q, dy_scale, x_all_q, x_scale, w13_q, w13_scale, w2_q, w2_scale,
+      bank, coeffs, group_sizes, token_ids, start_count_2, src_rows, tokens,
+      blocks, cap, num_out_tokens, top_k, reduce_block_size, act_scale_log2,
+      dw2_acc=dw2_acc,
+  )
+
+
+def _lineage_moe_bwd_accum_jax(
+    dy_all_q: jax.Array,
+    dy_scale: jax.Array,
+    x_all_q: jax.Array,
+    x_scale: jax.Array,
+    w13_q: jax.Array,
+    w13_scale: jax.Array,
+    w2_q: jax.Array,
+    w2_scale: jax.Array,
+    bank: jax.Array,
+    coeffs: jax.Array,
+    group_sizes: jax.Array,
+    token_ids: jax.Array,
+    start_count_2: jax.Array,
+    src_rows: jax.Array,
+    tokens: jax.Array,
+    blocks: jax.Array,
+    cap: int,
+    num_out_tokens: int,
+    top_k: int,
+    reduce_block_size: int,
+    act_scale_log2: int,
+    dw13_acc: jax.Array,
+    dw2_acc: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  return _lineage_moe_bwd_jax(
+      dy_all_q, dy_scale, x_all_q, x_scale, w13_q, w13_scale, w2_q, w2_scale,
+      bank, coeffs, group_sizes, token_ids, start_count_2, src_rows, tokens,
+      blocks, cap, num_out_tokens, top_k, reduce_block_size, act_scale_log2,
+      dw13_acc=dw13_acc, dw2_acc=dw2_acc,
+  )
+
+
 _lineage_gather_gate_glu_op = pallas.jax_op(
     "tt_moe::lineage_gather_gate_glu", _lineage_gather_gate_glu_jax
 )
@@ -433,6 +532,15 @@ _lineage_linear_combine_op = pallas.jax_op(
 )
 _lineage_moe_bwd_op = pallas.jax_op(
     "tt_moe::lineage_moe_bwd", _lineage_moe_bwd_jax
+)
+_lineage_moe_bwd_accum_w13_op = pallas.jax_op(
+    "tt_moe::lineage_moe_bwd_accum_w13", _lineage_moe_bwd_accum_w13_jax
+)
+_lineage_moe_bwd_accum_w2_op = pallas.jax_op(
+    "tt_moe::lineage_moe_bwd_accum_w2", _lineage_moe_bwd_accum_w2_jax
+)
+_lineage_moe_bwd_accum_op = pallas.jax_op(
+    "tt_moe::lineage_moe_bwd_accum", _lineage_moe_bwd_accum_jax
 )
 
 

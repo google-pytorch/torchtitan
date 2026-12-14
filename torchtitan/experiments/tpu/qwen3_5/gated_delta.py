@@ -24,6 +24,7 @@ axis as one stream. This module provides the TPU replacements:
 """
 
 import logging
+import os
 from dataclasses import dataclass, field, replace
 
 import torch
@@ -846,9 +847,21 @@ class TpuGatedDeltaNet(GatedDeltaNet):
         # unless document resets are disabled (pretraining).
         **position_kwargs,
     )
-    gate_THV = gate_TC.view(num_tokens, -1, self.value_head_dim)
-    output_THV = self.norm(output_THV, gate_THV)
-    out_TD = output_THV.reshape(num_tokens, -1)
+    if (
+        os.environ.get("TT_RMS_NORM_GATED_2D_IO") == "1"
+        and rms_norm_gated is not None
+        and isinstance(self.norm, TpuRMSNormGated)
+        and rms_norm_gated.supports_2d_io(
+            output_THV, gate_TC, self.norm.weight
+        )
+    ):
+      out_TD = rms_norm_gated.rms_norm_gated_2d_io(
+          output_THV, gate_TC, self.norm.weight, self.norm.eps
+      )
+    else:
+      gate_THV = gate_TC.view(num_tokens, -1, self.value_head_dim)
+      output_THV = self.norm(output_THV, gate_THV)
+      out_TD = output_THV.reshape(num_tokens, -1)
     return self.out_proj(out_TD)
 
 

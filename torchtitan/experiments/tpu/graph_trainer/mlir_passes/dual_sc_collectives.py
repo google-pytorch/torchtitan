@@ -204,6 +204,8 @@ class DualScPinConfig:
   offload_small_ep_rs: bool = False
   layout_pin: str = "off"
   layout_pin_min_bytes: int = 2 * 1024 * 1024
+  ep_core_id: int = 0
+  fsdp_core_id: int = 1
 
   def __post_init__(self):
     if self.layout_pin not in _LAYOUT_PIN_MODES:
@@ -211,6 +213,12 @@ class DualScPinConfig:
           f"layout_pin must be one of {_LAYOUT_PIN_MODES}, got "
           f"{self.layout_pin!r}"
       )
+    for name, cid in (
+        ("ep_core_id", self.ep_core_id),
+        ("fsdp_core_id", self.fsdp_core_id),
+    ):
+      if cid not in (0, 1):
+        raise ValueError(f"{name} must be 0 or 1, got {cid!r}")
 
   @classmethod
   def from_config(cls, config: "DualSparseCoreConfig") -> DualScPinConfig:
@@ -227,6 +235,8 @@ class DualScPinConfig:
         offload_small_ep_rs=config.offload_small_ep_rs,
         layout_pin=config.layout_pin,
         layout_pin_min_bytes=config.layout_pin_min_bytes,
+        ep_core_id=config.ep_core_id,
+        fsdp_core_id=config.fsdp_core_id,
     )
 
 
@@ -1093,9 +1103,9 @@ def _rewrite_dual_sc_collectives_ir(
       if not is_ep and group_size == pin_config.ep_group_size:
         stats["ep_sized_non_ep"] += 1
       if is_ep:
-        core_id = 0
+        core_id = pin_config.ep_core_id
       elif group_size in fsdp_sizes:
-        core_id = 1
+        core_id = pin_config.fsdp_core_id
       else:
         stats["skipped_unmatched_group"] += 1
         continue

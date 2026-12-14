@@ -121,6 +121,12 @@ class DualSparseCoreConfig:
   layout_pin: DualScLayoutPin = "off"
   # Minimum tensor byte size (max of input/output) for ``layout_pin``.
   layout_pin_min_bytes: int = 2 * 1024 * 1024
+  # SparseCore index (0 or 1) for EP collectives (default SC0) and FSDP
+  # collectives (default SC1). Swapping to (1, 0) isolates latency-sensitive EP
+  # collectives on SC1 from single-core Pallas SparseCore kernels (which always
+  # run on SC0).
+  ep_core_id: int = 0
+  fsdp_core_id: int = 1
 
 
 @dataclass(kw_only=True, slots=True)

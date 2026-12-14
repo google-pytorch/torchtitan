@@ -1210,10 +1210,10 @@ class TestDeepSeekV3(unittest.TestCase):
         Against the unstacked model, for the stacked loop and the scan: token
         counts per layer and the bias after the upstream optimizer pre-hook
         exactly (counts are integers in fp32, and the hook is the same eager
-        code on the same counts), output to 1e-4 and gradients to 1e-3. Each layer's bias is distinct and
-        larger than the router's sigmoid scores (0 to 1), so it decides the
-        top-k: running every layer with layer 0's bias, or counting into one
-        counter, changes the counts.
+        code on the same counts), output to 1e-4 and gradients to 1e-3. Each
+        layer's bias is distinct and larger than the router's sigmoid scores
+        (0 to 1), so it decides the top-k: running every layer with layer 0's
+        bias, or counting into one counter, changes the counts.
         """
         coeff = 1e-3  # Upstream's default (`MoE.Config.load_balance_coeff`).
         lengths = self._segment_lengths(self._config())

@@ -60,6 +60,7 @@ from torchtitan.experiments.tpu.components.ep_overflow import (
 )
 from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
 from torchtitan.experiments.tpu.kernels.route_score import route_score_grad
+from torchtitan.experiments.tpu.kernels import fp8_token_rows
 from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
     MOE_EP_DISPATCH,
@@ -195,6 +196,81 @@ class _EpAllGather(torch.autograd.Function):
       return None, None, None
     grad_in = _ep_reduce_scatter_sum_impl(grad_out, ctx.ep_mesh, ctx.pg)
     return grad_in, None, None
+
+
+def _ep_all_gather_fp8(
+    operand: torch.Tensor, fp8_dtype: torch.dtype, ep_mesh, pg
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """All-gathers each row of ``operand`` as FP8 plus one FP32 scale.
+
+  Half the bytes of a BF16 all-gather, as Lineage's FP8 token all-gather
+  (MaxText Lineage ``dsv3_sparse_layer.py``). The FP8 bytes travel packed as
+  BF16 (``fp8_token_rows.quantize_rows_packed`` explains why). Returns the
+  gathered BF16 view and the scales, for ``_dequantize_rows``. Not
+  differentiable.
+  """
+  assert operand.shape[1] % 2 == 0, operand.shape
+  if operand.device.type == "cpu":  # The JAX ops need TPU tensors.
+    q, scale = fp8_token_rows.quantize_rows(operand.detach(), fp8_dtype)
+    packed = fp8_token_rows.pack_halves(q)
+  else:
+    packed, scale = fp8_token_rows.quantize_rows_packed(
+        operand.detach(), fp8_token_rows.FP8_CODE[fp8_dtype]
+    )
+  return (
+      _ep_all_gather_impl(packed, ep_mesh, pg),
+      _ep_all_gather_impl(scale, ep_mesh, pg),
+  )
+
+
+def _dequantize_rows(
+    packed: torch.Tensor,
+    scale: torch.Tensor,
+    fp8_dtype: torch.dtype,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+  """Inverse of ``_ep_all_gather_fp8``'s quantization, on its packed rows."""
+  if packed.device.type == "cpu":
+    q = fp8_token_rows.unpack_halves(packed, fp8_dtype)
+    return (q.float() * scale).to(dtype)
+  assert dtype == torch.bfloat16, dtype
+  return fp8_token_rows.dequantize_rows_packed(
+      packed, scale, fp8_token_rows.FP8_CODE[fp8_dtype]
+  )
+
+
+class _DequantizeEpAllGather(torch.autograd.Function):
+  """Dequantizes ``_ep_all_gather_fp8``'s output, with ``_EpAllGather``'s VJP.
+
+  ``operand`` is the all-gather's input, taken only so its gradient (the BF16
+  reduce-scatter of ``grad_out``) has somewhere to go: the rounding is
+  straight-through. Kept apart from the gather so a scan body that saves
+  ``moe.ep_dispatch`` keeps the e4m3 bytes, not the dequantized rows.
+  """
+
+  @staticmethod
+  def forward(
+      ctx,
+      packed_all: torch.Tensor,
+      scale_all: torch.Tensor,
+      operand: torch.Tensor,
+      ep_mesh,
+      pg,
+  ) -> torch.Tensor:
+    ctx.set_materialize_grads(False)
+    ctx.ep_mesh = ep_mesh
+    ctx.pg = pg
+    return _dequantize_rows(
+        packed_all, scale_all, torch.float8_e4m3fn, operand.dtype
+    )
+
+  @staticmethod
+  @once_differentiable
+  def backward(ctx, grad_out: torch.Tensor | None):
+    if grad_out is None or not ctx.needs_input_grad[2]:
+      return None, None, None, None, None
+    grad_in = _ep_reduce_scatter_sum_impl(grad_out, ctx.ep_mesh, ctx.pg)
+    return None, None, grad_in, None, None
 
 
 class _EpReduceScatter(torch.autograd.Function):
@@ -956,6 +1032,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # Same values and gradients. `ep_overflow_mode="chunked"` keeps the
     # gather.
     roe_sorted_row_scales: bool = False
+    # "ring_of_experts" only: all-gather the tokens as e4m3 with one FP32
+    # scale per token (`_ep_all_gather_fp8`), half the bytes of BF16, then
+    # dequantize. Changes the values the experts see (FP8 rounding), so off
+    # by default. The routing scores and the backward stay BF16.
+    roe_fp8_tokens: bool = False
     # Under the pure-SC/TC MoE pipeline (TT_SCAN_MOE_PIPELINE=3) with FP8
     # experts, scale_before_down_proj and roe_3d_tokens=True: run W2 and the
     # RoE unsort-reduce as one kernel (Lineage's linear_combine_fwd,
@@ -1051,6 +1132,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_zero_pad_tail = config.roe_zero_pad_tail
     self.roe_3d_tokens = config.roe_3d_tokens
     self.roe_sorted_row_scales = config.roe_sorted_row_scales
+    self.roe_fp8_tokens = config.roe_fp8_tokens
     self.roe_fp8_fused_combine = config.roe_fp8_fused_combine
     if self.roe_fp8_fused_combine and self.roe_3d_tokens is not True:
       raise ValueError("roe_fp8_fused_combine requires roe_3d_tokens=True")
@@ -1506,11 +1588,22 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             if tokens_3d
             else x_TD
         )
-        x_all_GD = _EpAllGather.apply(x_ep, self.ep_mesh, pg)
+        if self.roe_fp8_tokens:
+          packed_all, scale_all = _ep_all_gather_fp8(
+              x_ep, torch.float8_e4m3fn, self.ep_mesh, pg
+          )
+        else:
+          x_all_GD = _EpAllGather.apply(x_ep, self.ep_mesh, pg)
         if pre_gathered_scores_GK is not None:
           scores_all_GK = pre_gathered_scores_GK
         else:
           scores_all_GK = _EpAllGather.apply(topk_scores_TK, self.ep_mesh, pg)
+      if self.roe_fp8_tokens:
+        # Outside the save region: backward redoes this cheap step from the
+        # saved e4m3 bytes instead of keeping BF16 rows.
+        x_all_GD = _DequantizeEpAllGather.apply(
+            packed_all, scale_all, x_ep, self.ep_mesh, pg
+        )
       if pre_gathered_ids_GK is not None:
         ids_all_GK = pre_gathered_ids_GK
       else:

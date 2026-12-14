@@ -37,6 +37,7 @@ from torch.fx.experimental.proxy_tensor import make_fx
 
 from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
+from torchtitan.experiments.tpu.components import token_dispatcher as td
 from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
     TpuRaggedDispatchMetadata,
@@ -695,6 +696,53 @@ def _run_auto_ep_transport(device, rank, world_size, top_k, expect_roe):
     torch.testing.assert_close(local_scores.grad, ref_scores.grad[s:e])
 
 
+def _run_e4m3_token_all_gather(device, rank, world_size):
+    tokens_per_rank, dim = 4, 256
+    torch.manual_seed(31)
+    global_x = torch.randn(
+        tokens_per_rank * world_size, dim // 128, 128, device=device
+    ).to(torch.bfloat16)
+    global_x[1] = 0  # an all-zero token must not turn into NaN
+    s = rank * tokens_per_rank
+    local_x = global_x[s:s + tokens_per_rank].clone().requires_grad_()
+    mesh = init_device_mesh(device.type, (world_size,), mesh_dim_names=("ep",))
+
+    q_all, scale_all = td._ep_all_gather_fp8(
+        local_x, torch.float8_e4m3fn, mesh, mesh.get_group()
+    )
+    # Packed BF16 view of the e4m3 bytes: the halves of dim 1 share an element.
+    assert q_all.dtype == torch.bfloat16
+    assert q_all.shape[1:] == (local_x.shape[1] // 2, local_x.shape[2])
+    gathered = td._DequantizeEpAllGather.apply(
+        q_all, scale_all, local_x, mesh, mesh.get_group()
+    )
+
+    # Reference: each token rounded to e4m3 with its own absmax scale.
+    amax = global_x.float().abs().amax(dim=(1, 2), keepdim=True)
+    scale = (amax / 448.0).clamp(min=torch.finfo(torch.float32).tiny)
+    want = ((global_x.float() / scale).to(torch.float8_e4m3fn).float() * scale)
+    torch.testing.assert_close(gathered, want.to(torch.bfloat16), rtol=0, atol=0)
+    assert torch.equal(gathered[1], torch.zeros_like(gathered[1]))
+    # e4m3 keeps 3 mantissa bits: at most 2^-4 relative error per element.
+    err = (gathered.float() - global_x.float()).abs()
+    assert bool((err <= global_x.float().abs() * 2**-4 + 1e-30).all())
+
+    # Backward is the BF16 all-gather's: reduce-scatter of the gradient.
+    torch.manual_seed(300)
+    grad = torch.randn_like(gathered)  # the same on every rank
+    gathered.backward(grad)
+    want_grad = grad[s:s + tokens_per_rank] * world_size
+    torch.testing.assert_close(local_x.grad, want_grad, rtol=0, atol=0)
+
+
+class RoeE4m3TokenAllGatherTest(parameterized.TestCase):
+
+    def test_e4m3_token_all_gather_rounds_each_token_once(self):
+        distributed.run_distributed(
+            2, device_type.AcceleratorDeviceType.CPU, _run_e4m3_token_all_gather
+        )
+
+
 class AutoEpTransportParityTest(parameterized.TestCase):
 
     @parameterized.parameters(
@@ -1253,6 +1301,15 @@ class UseExpertParallelTransportTest(parameterized.TestCase):
         use_expert_parallel(cfg, ep_degree=2, roe_3d_tokens=override)
         assert cfg.routed.token_dispatcher.roe_3d_tokens is expected
         assert cfg.routed.token_dispatcher.build().roe_3d_tokens is expected
+
+    @parameterized.parameters((None, False), (True, True), (False, False))
+    def test_use_expert_parallel_sets_roe_fp8_tokens(self, override, expected):
+        cfg = _routed_model_cfg(
+            TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)
+        )
+        use_expert_parallel(cfg, ep_degree=2, roe_fp8_tokens=override)
+        assert cfg.routed.token_dispatcher.roe_fp8_tokens is expected
+        assert cfg.routed.token_dispatcher.build().roe_fp8_tokens is expected
 
     @parameterized.parameters((None, False), (True, True), (False, False))
     def test_use_expert_parallel_sets_roe_sorted_row_scales(

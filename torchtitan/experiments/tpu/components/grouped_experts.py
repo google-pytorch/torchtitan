@@ -914,6 +914,8 @@ class TpuGroupedExperts(GroupedExperts):
                 fused_lhs_quant=self.fp8_w13_fused_lhs_quant,
                 fused_w13_fwd=self.fp8_fused_w13_fwd,
                 dx_first_barrier=self.fp8_dx_first_bwd_barrier,
+                lhs_q=lhs_q_RD,
+                lhs_scale=lhs_scale_R,
             )
 
         fwd_tiling, dlhs_tiling, drhs_tiling = self.fp8_w13_tilings
@@ -945,6 +947,8 @@ class TpuGroupedExperts(GroupedExperts):
                 rhs_q=w13_q,
                 rhs_scale=w13_scale,
                 use_gmm_v2=self.fp8_use_gmm_v2,
+                lhs_q=lhs_q_RD,
+                lhs_scale=lhs_scale_R,
             )
         fwd_tiling, dlhs_tiling, drhs_tiling = self.fp8_w2_tilings
         return fp8_swiglu_segment_matmul_pallas_2d(

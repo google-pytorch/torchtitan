@@ -369,6 +369,51 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     self.assertEqual(seen["lhs_q_shape"], (1024, 256))
     self.assertEqual(seen["lhs_scale_shape"], (1024, 1))
 
+  def test_fused_w13_moe_mlp_forwards_prequantized_lhs(self):
+    # Gluing #363 (quantized RoE token AG) with #368 (fused W13 + gmm_v2):
+    # TpuGroupedExperts passes lhs_q_RD and lhs_scale_R into
+    # fp8_moe_mlp_pallas_2d when w13_EKN, row_scale_R, and pre-quantized
+    # weights are present.
+    from torchtitan.experiments.tpu.kernels import fp8_expert_segment_matmul as fp8m
+
+    cfg = _fp8_experts_config()
+    cfg.use_kernel_native_weight_layout = True
+    cfg.use_fused_w13 = True
+    cfg.fp8_use_gmm_v2 = True
+    cfg.fp8_fused_w13_fwd = True
+    cfg.fp8_gather_quantized_weights = True
+    experts = TpuGroupedExperts(cfg)
+    m, d, f, e = 1024, cfg.dim, cfg.hidden_dim, cfg.num_experts
+    x = torch.randn(m, d, dtype=torch.bfloat16)
+    lhs_q = torch.zeros(m, d, dtype=torch.int8)
+    lhs_scale = torch.ones(m, dtype=torch.float32)
+    row_scale = torch.ones(m, dtype=torch.float32)
+    sizes = torch.full((e,), m // e, dtype=torch.int32)
+    experts.fp8_w13_q = torch.zeros(e, d, 2 * f, dtype=torch.int8)
+    experts.fp8_w13_scale = torch.ones(1, 2 * f, dtype=torch.float32)
+    experts.fp8_w2_q = torch.zeros(e, f, d, dtype=torch.int8)
+    experts.fp8_w2_scale = torch.ones(1, d, dtype=torch.float32)
+
+    captured = {}
+
+    def fake_moe_mlp(*args, **kwargs):
+      captured["args"] = args
+      captured["kwargs"] = kwargs
+      return torch.zeros(m, d, dtype=torch.bfloat16)
+
+    with mock.patch.object(fp8m, "fp8_moe_mlp_pallas_2d", side_effect=fake_moe_mlp):
+      out = experts(
+          x,
+          sizes,
+          row_scale_R=row_scale,
+          lhs_q_RD=lhs_q,
+          lhs_scale_R=lhs_scale,
+      )
+    self.assertEqual(out.shape, (m, d))
+    self.assertIs(captured["kwargs"]["lhs_q"], lhs_q)
+    self.assertIs(captured["kwargs"]["lhs_scale"], lhs_scale)
+    self.assertTrue(captured["kwargs"]["fused_w13_fwd"])
+
 
 if __name__ == "__main__":
   absltest.main()

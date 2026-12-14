@@ -2144,7 +2144,13 @@ def _quantize_tokens_rowwise_jax(
     x: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
     """Row-wise absmax e4m3 quantization: ``(x_q_i8 [T, D] i8, scale [T] f32)``."""
-    x_q, x_scale = _quantize(x, FWD_DTYPE, axis=1)
+    rows, cols = x.shape
+    if rows >= 8 and rows % 8 == 0 and cols % 128 == 0:
+        from torchtitan.experiments.tpu.kernels import fp8_linear
+
+        x_q, x_scale = fp8_linear.row_quantize(x, FWD_DTYPE)
+    else:
+        x_q, x_scale = _quantize(x, FWD_DTYPE, axis=1)
     return _to_i8(x_q), x_scale.reshape(-1)
 
 
@@ -3408,6 +3414,295 @@ _fp8_moe_mlp_fused_pre_fwd.register_autograd(
 )
 
 
+@pallas.jax_op("tt_experts::fp8_moe_mlp_lhs_pre")
+def _fp8_moe_mlp_lhs_pre_fwd(
+    lhs_carrier: jax.Array,
+    lhs_q: jax.Array,
+    lhs_scale: jax.Array,
+    w13: jax.Array,
+    w2: jax.Array,
+    row_scale: jax.Array,
+    w13_q: jax.Array,
+    w13_scale: jax.Array,
+    w2_q: jax.Array,
+    w2_scale: jax.Array,
+    group_sizes: jax.Array,
+    dx_first_barrier: int,
+    w13_fwd_tm: int,
+    w13_fwd_tk: int,
+    w13_fwd_tn: int,
+    w13_dlhs_tm: int,
+    w13_dlhs_tk: int,
+    w13_dlhs_tn: int,
+    w13_drhs_tm: int,
+    w13_drhs_tk: int,
+    w13_drhs_tn: int,
+    w2_fwd_tm: int,
+    w2_fwd_tk: int,
+    w2_fwd_tn: int,
+    w2_dlhs_tm: int,
+    w2_dlhs_tk: int,
+    w2_dlhs_tn: int,
+    w2_drhs_tm: int,
+    w2_drhs_tk: int,
+    w2_drhs_tn: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Merged W13 + SwiGLU + row_scale + W2 on pre-quantized LHS and weights."""
+    del (
+        w13,
+        w2,
+        dx_first_barrier,
+        w13_dlhs_tm,
+        w13_dlhs_tk,
+        w13_dlhs_tn,
+        w13_drhs_tm,
+        w13_drhs_tk,
+        w13_drhs_tn,
+        w2_dlhs_tm,
+        w2_dlhs_tk,
+        w2_dlhs_tn,
+        w2_drhs_tm,
+        w2_drhs_tk,
+        w2_drhs_tn,
+    )
+    w13_q_f8 = _from_i8(w13_q)
+    w2_q_f8 = _from_i8(w2_q)
+    x_q_f8 = _from_i8(lhs_q)
+    x_scale_2d = lhs_scale.reshape(-1, 1)
+    gate_up = fp8_gmm_fwd_quantized(
+        x_q_f8,
+        x_scale_2d,
+        w13_q_f8,
+        w13_scale,
+        group_sizes,
+        (w13_fwd_tm, w13_fwd_tk, w13_fwd_tn),
+        lhs_carrier.dtype,
+        use_gmm_v2=True,
+    )
+    h_q, h_scale_eff = swiglu_rs_quantize(
+        gate_up, row_scale, fused=True, group_sizes=group_sizes
+    )
+    out = fp8_gmm_fwd_quantized(
+        h_q,
+        h_scale_eff,
+        w2_q_f8,
+        w2_scale,
+        group_sizes,
+        (w2_fwd_tm, w2_fwd_tk, w2_fwd_tn),
+        gate_up.dtype,
+        use_gmm_v2=True,
+    )
+    return out, gate_up, _to_i8(h_q), h_scale_eff
+
+
+def _moe_mlp_lhs_pre_setup_context(ctx, inputs, output):
+    (
+        _,
+        lhs_q,
+        lhs_scale,
+        _,
+        _,
+        row_scale,
+        w13_q,
+        w13_scale,
+        w2_q,
+        w2_scale,
+        group_sizes,
+        *static,
+    ) = inputs
+    _, gate_up, h_q, h_scale_eff = output
+    ctx.mark_non_differentiable(gate_up, h_q, h_scale_eff)
+    ctx.save_for_backward(
+        lhs_q,
+        lhs_scale.reshape(-1, 1),
+        gate_up,
+        row_scale,
+        h_q,
+        h_scale_eff,
+        w13_q,
+        w13_scale,
+        w2_q,
+        w2_scale,
+        group_sizes,
+    )
+    ctx.num_static = len(static)
+    # static = (dx_first_barrier, w13_fwd(3), w13_dlhs(3), w13_drhs(3), w2_fwd(3), w2_dlhs(3), w2_drhs(3))
+    ctx.bwd_tilings = (static[0], *static[4:10], *static[13:19])
+
+
+def _moe_mlp_lhs_pre_backward(ctx, grad_out, *unused):
+    del unused
+    grad_x, grad_w13, grad_w2, d_row_scale = _fp8_moe_mlp_bwd(
+        grad_out, *ctx.saved_tensors, *ctx.bwd_tilings
+    )
+    # lhs_carrier, lhs_q, lhs_scale, w13, w2, row_scale, w13_q, w13_scale,
+    # w2_q, w2_scale, group_sizes, static
+    return (
+        grad_x,
+        None,
+        None,
+        grad_w13,
+        grad_w2,
+        d_row_scale,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ) + (None,) * ctx.num_static
+
+
+_fp8_moe_mlp_lhs_pre_fwd.register_autograd(
+    _moe_mlp_lhs_pre_backward, setup_context=_moe_mlp_lhs_pre_setup_context
+)
+
+
+@pallas.jax_op("tt_experts::fp8_moe_mlp_fused_lhs_pre")
+def _fp8_moe_mlp_fused_lhs_pre_fwd(
+    lhs_carrier: jax.Array,
+    lhs_q: jax.Array,
+    lhs_scale: jax.Array,
+    w13: jax.Array,
+    w2: jax.Array,
+    row_scale: jax.Array,
+    w13_q: jax.Array,
+    w13_scale: jax.Array,
+    w2_q: jax.Array,
+    w2_scale: jax.Array,
+    group_sizes: jax.Array,
+    fused_lhs: int,
+    dx_first_barrier: int,
+    w13_fwd_tm: int,
+    w13_fwd_tk: int,
+    w13_fwd_tn: int,
+    w13_dlhs_tm: int,
+    w13_dlhs_tk: int,
+    w13_dlhs_tn: int,
+    w13_drhs_tm: int,
+    w13_drhs_tk: int,
+    w13_drhs_tn: int,
+    w2_fwd_tm: int,
+    w2_fwd_tk: int,
+    w2_fwd_tn: int,
+    w2_dlhs_tm: int,
+    w2_dlhs_tk: int,
+    w2_dlhs_tn: int,
+    w2_drhs_tm: int,
+    w2_drhs_tk: int,
+    w2_drhs_tn: int,
+) -> jax.Array:
+    """Fused-forward W13+SiLU+row_scale + W2 on pre-quantized LHS and weights."""
+    del (
+        w13,
+        w2,
+        dx_first_barrier,
+        w13_dlhs_tm,
+        w13_dlhs_tk,
+        w13_dlhs_tn,
+        w13_drhs_tm,
+        w13_drhs_tk,
+        w13_drhs_tn,
+        w2_dlhs_tm,
+        w2_dlhs_tk,
+        w2_dlhs_tn,
+        w2_drhs_tm,
+        w2_drhs_tk,
+        w2_drhs_tn,
+    )
+    w13_q_f8 = _from_i8(w13_q)
+    w2_q_f8 = _from_i8(w2_q)
+    x_q_f8 = _from_i8(lhs_q)
+    x_scale_2d = lhs_scale.reshape(-1, 1)
+    hidden_rf = _fp8_w13_silu_scaled_fused(
+        x_q_f8,
+        x_scale_2d,
+        w13_q_f8,
+        w13_scale,
+        group_sizes,
+        row_scale,
+        (w13_fwd_tm, w13_fwd_tk, w13_fwd_tn),
+        lhs_carrier.dtype,
+    )
+    if fused_lhs and has_fp8_mxu():
+        return fp8_gmm_fwd_fused_lhs(
+            hidden_rf,
+            w2_q_f8,
+            w2_scale,
+            group_sizes,
+            lhs_carrier.dtype,
+            tiling=(w2_fwd_tm, w2_fwd_tk, w2_fwd_tn),
+        )
+    h_q, h_scale = _quantize_rows_pallas(hidden_rf, group_sizes)
+    return fp8_gmm_fwd_quantized(
+        h_q,
+        h_scale,
+        w2_q_f8,
+        w2_scale,
+        group_sizes,
+        (w2_fwd_tm, w2_fwd_tk, w2_fwd_tn),
+        lhs_carrier.dtype,
+        use_gmm_v2=True,
+    )
+
+
+def _moe_mlp_fused_lhs_pre_setup_context(ctx, inputs, output):
+    del output
+    (
+        _,
+        lhs_q,
+        lhs_scale,
+        _,
+        _,
+        row_scale,
+        w13_q,
+        w13_scale,
+        w2_q,
+        w2_scale,
+        group_sizes,
+        *static,
+    ) = inputs
+    ctx.save_for_backward(
+        lhs_q,
+        lhs_scale.reshape(-1, 1),
+        row_scale,
+        w13_q,
+        w13_scale,
+        w2_q,
+        w2_scale,
+        group_sizes,
+    )
+    ctx.num_static = len(static)
+    # static = (fused_lhs, dx_first_barrier, w13_fwd(3), w13_dlhs(3), w13_drhs(3), w2_fwd(3), w2_dlhs(3), w2_drhs(3))
+    ctx.bwd_tilings = (static[1], *static[2:11], *static[14:20])
+
+
+def _moe_mlp_fused_lhs_pre_backward(ctx, grad_out):
+    grad_x, grad_w13, grad_w2, d_row_scale = _fp8_moe_mlp_fused_bwd(
+        grad_out, *ctx.saved_tensors, *ctx.bwd_tilings
+    )
+    # lhs_carrier, lhs_q, lhs_scale, w13, w2, row_scale, w13_q, w13_scale,
+    # w2_q, w2_scale, group_sizes, static
+    return (
+        grad_x,
+        None,
+        None,
+        grad_w13,
+        grad_w2,
+        d_row_scale,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ) + (None,) * ctx.num_static
+
+
+_fp8_moe_mlp_fused_lhs_pre_fwd.register_autograd(
+    _moe_mlp_fused_lhs_pre_backward,
+    setup_context=_moe_mlp_fused_lhs_pre_setup_context,
+)
+
+
 def fp8_moe_mlp_pallas_2d(
     lhs: torch.Tensor,
     w13: torch.Tensor,
@@ -3424,8 +3719,15 @@ def fp8_moe_mlp_pallas_2d(
     fused_lhs_quant: bool = True,
     fused_w13_fwd: bool = False,
     dx_first_barrier: bool = False,
+    lhs_q: torch.Tensor | None = None,
+    lhs_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Merged FP8 v2 MoE MLP ``((silu(gate) * up) * row_scale) @ W2``."""
+    """Merged FP8 v2 MoE MLP ``((silu(gate) * up) * row_scale) @ W2``.
+
+    When ``lhs_q`` and ``lhs_scale`` (from pre-all-gather
+    `quantize_tokens_rowwise`) are provided, forward skips LHS quantization
+    and uses ``lhs`` only to route the BF16 input gradient.
+    """
     sizes = _int32(group_sizes)
     rs_1d = row_scale.reshape(-1)
     tilings_flat = (
@@ -3436,13 +3738,50 @@ def fp8_moe_mlp_pallas_2d(
         *w2_tilings[1],
         *w2_tilings[2],
     )
-    if (
+    use_fused = (
         fused_w13_fwd
         and _HAS_GMM_FUSER
         and lhs.shape[0] % 32 == 0
         and lhs.shape[1] % 128 == 0
         and (w13.shape[2] // 2) % 128 == 0
-    ):
+    )
+    if lhs_q is not None:
+        if lhs_scale is None:
+            raise ValueError("lhs_q requires lhs_scale")
+        if use_fused:
+            return _fp8_moe_mlp_fused_lhs_pre_fwd(
+                lhs,
+                lhs_q,
+                lhs_scale,
+                w13,
+                w2,
+                rs_1d,
+                w13_q,
+                w13_scale,
+                w2_q,
+                w2_scale,
+                sizes,
+                int(fused_lhs_quant),
+                int(dx_first_barrier),
+                *tilings_flat,
+            )
+        out, *_ = _fp8_moe_mlp_lhs_pre_fwd(
+            lhs,
+            lhs_q,
+            lhs_scale,
+            w13,
+            w2,
+            rs_1d,
+            w13_q,
+            w13_scale,
+            w2_q,
+            w2_scale,
+            sizes,
+            int(dx_first_barrier),
+            *tilings_flat,
+        )
+        return out
+    if use_fused:
         out, *_ = _fp8_moe_mlp_fused_pre_fwd(
             lhs,
             w13,

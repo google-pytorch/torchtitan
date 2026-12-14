@@ -86,6 +86,40 @@ class TestFuncolMovedim(unittest.TestCase):
         self.assertEqual(sent.shape, (7168, 576))
         self.assertTrue(torch.equal(out, expected))
 
+    def _all_gather_norm_shard(self, pad):
+        """Gathers a 14-element norm shard over 512 ranks that all hold ``shard``.
+
+        Returns the tensor handed to the collective, the result, and the
+        expected 7168-element norm weight.
+        """
+        shard = torch.randn(14)
+        sent = []
+
+        def gather(x, gather_dim, group, tag=""):
+            sent.append(x)
+            return torch.cat([x] * 512)
+
+        env = {"TT_SCAN_PAD_UNALIGNED_AG": "1" if pad else "0"}
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(scan_fsdp, "_orig_all_gather_single", side_effect=gather),
+        ):
+            out = funcol.all_gather_tensor(shard, gather_dim=0, group="fsdp")
+        return shard, sent[0], out, torch.cat([shard] * 512)
+
+    def test_all_gather_pads_short_1d_shards(self):
+        shard, sent, out, expected = self._all_gather_norm_shard(pad=True)
+        # The shard grows from 14 to 128 elements: its own values, then zeros.
+        self.assertEqual(sent.shape, (128,))
+        self.assertTrue(torch.equal(sent[:14], shard))
+        self.assertTrue(torch.equal(sent[14:], torch.zeros(114)))
+        self.assertTrue(torch.equal(out, expected))
+
+    def test_all_gather_short_1d_shard_without_pad_flag_is_unchanged(self):
+        shard, sent, out, expected = self._all_gather_norm_shard(pad=False)
+        self.assertIs(sent, shard)
+        self.assertTrue(torch.equal(out, expected))
+
     def test_dim_zero_passes_through_without_transpose(self):
         t = torch.arange(12).reshape(3, 4).float()
         with mock.patch.object(scan_fsdp, "_orig_all_gather_single") as mock_ag:

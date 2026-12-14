@@ -1141,3 +1141,35 @@ def deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy_oq() -> (
   return _with_fused_output_quant(
       deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy()
   )
+
+
+def _with_max_async_overlap(
+    config: TpuGraphTrainer.Config,
+) -> TpuGraphTrainer.Config:
+  """Lineage's max-async-overlap pass on the step and its compiled sub-graphs."""
+  config.env_vars = tpu_flags.merge_flags(
+      config.env_vars,
+      {
+          "TT_MAO_PASS": "1",
+          "TT_MAO_MODULES": "forward_to_copy,build_mlir_compile_mlir",
+      },
+  )
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_stack1_fp8bwd_rsm_fp8dy_oq_mao() -> (
+    TpuGraphTrainer.Config
+):
+  """``..._stack1_fp8bwd_rsm_fp8dy_oq`` with ``_with_max_async_overlap``."""
+  return _with_max_async_overlap(
+      deepseek_v3_671b_fsdp_scan_ep16_4x8x8_stack1_fp8bwd_rsm_fp8dy_oq()
+  )
+
+
+def deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy_oq_mao() -> (
+    TpuGraphTrainer.Config
+):
+  """``..._proxy_..._fp8dy_oq`` with ``_with_max_async_overlap``."""
+  return _with_max_async_overlap(
+      deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy_oq()
+  )

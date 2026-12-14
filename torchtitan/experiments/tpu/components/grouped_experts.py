@@ -477,10 +477,6 @@ class TpuGroupedExperts(GroupedExperts):
                 "ep_overflow_mode='chunked' does not support"
                 " use_fp8_grouped_mm=True."
             )
-        if lhs_q_RD is not None and not self.use_fp8_grouped_mm:
-            raise ValueError(
-                "Pre-quantized LHS (lhs_q_RD) requires use_fp8_grouped_mm=True"
-            )
         if not self.use_pallas_grouped_mm:
             w1_EFD, w2_EDF, w3_EFD = (
                 pre_unsharded_weights

@@ -2303,3 +2303,108 @@ def test_bf16_packed_wire_plugs_in_with_the_same_rows(roe_3d_tokens):
     assert [c[0] for c in packed.calls] == ["all_gather", "gather_rows"]
     assert packed.calls[0] == ("all_gather", roe_3d_tokens)
     assert packed.calls[1][1] == torch.bfloat16
+
+
+class _RecordingGatherBwd(RoEFp8TokenGather):
+    """Default forward; ``gather_bwd`` records its inputs, returns ``result``."""
+
+    def __init__(self, result):
+        self.result = result
+        self.seen = []
+
+    def gather_bwd(self, grad_routed_RD, args):
+        self.seen.append((grad_routed_RD, args))
+        return self.result
+
+
+def test_quantized_sort_gather_uses_a_custom_backward():
+    from torchtitan.experiments.tpu.components.token_dispatcher import (
+        RoEGatherBwdArgs,
+    )
+
+    token_grad = torch.arange(12 * 256, dtype=torch.float32).reshape(12, 256)
+    custom = _RecordingGatherBwd(token_grad.bfloat16())
+    _, _, x_grad, calls, (_, _, ids, grad) = _run_quantized_sort_gather(custom)
+
+    # The custom backward replaced `_roe_gather_bwd`, got the routed rows'
+    # gradient and the routing tables, and its output is what reaches x
+    # (through the EP reduce-scatter).
+    assert "bwd" not in [c[0] for c in calls]
+    [(seen_grad, args)] = custom.seen
+    assert isinstance(args, RoEGatherBwdArgs)
+    assert torch.equal(seen_grad, grad) and seen_grad.is_contiguous()
+    assert torch.equal(args.start_count_2, torch.tensor([0, 6], dtype=torch.int32))
+    assert args.src_rows is ids or torch.equal(args.src_rows, ids)
+    assert args[4:] == (8, 12, 2, 16, False)
+    token_grad = token_grad.bfloat16()
+    torch.testing.assert_close(x_grad, token_grad[:6] + token_grad[6:])
+
+
+class _FusedDxStub(torch.autograd.Function):
+    """Stand-in for experts whose fused dX GEMM writes dX in token order.
+
+    Takes the routed rows (``lhs_carrier``) and the token carrier, returns a
+    dummy output, and in backward sends ``token_grad`` to the token carrier
+    and ``routed_grad`` (``None`` or zeros) to the routed rows.
+    """
+
+    @staticmethod
+    def forward(ctx, lhs_carrier, token_carrier, token_grad, routed_grad):
+        ctx.token_grad = token_grad
+        ctx.routed_grad = routed_grad
+        return token_grad.new_zeros(1)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        del grad_out
+        return ctx.routed_grad, ctx.token_grad, None, None
+
+
+@pytest.mark.parametrize("routed_grad", ["none", "zeros"])
+def test_token_order_dx_with_a_skipping_backward(routed_grad):
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    calls = []
+    x = _fp8_tokens().requires_grad_()
+    with mock.patch.object(td, "_ep_all_gather_impl", _fake_ep_all_gather()):
+        x_all_q, x_scale_G = td.ep_all_gather_fp8_rows(x, object(), None)
+    ids = torch.tensor([3, 0, 7, 7, 11, 5, 0, 0], dtype=torch.int32)
+    token_grad = torch.randn(12, 256, generator=torch.Generator().manual_seed(9))
+    token_grad = token_grad.bfloat16()
+    skip = _RecordingGatherBwd(None)
+    mesh = mock.Mock()
+    mesh.size.return_value = 2
+    scatter = lambda g, mesh, pg: g.reshape(2, 6, *g.shape[1:]).sum(0)
+    with (
+        mock.patch.dict(sys.modules, {_RAGGED_GATHER_TC: _recording_roe_gather_kernels(calls)}),
+        mock.patch.object(td, "_ep_reduce_scatter_sum_impl", scatter),
+    ):
+        carrier = td._EpGradReduceScatterCarrier.apply(x, mesh, None)
+        lhs_carrier, _, _ = td._RoEQuantizedSortGather.apply(
+            carrier,
+            x_all_q,
+            x_scale_G,
+            ids,
+            torch.tensor([0, 6], dtype=torch.int32),
+            ids,
+            ids.new_zeros(1),
+            ids.new_zeros(1),
+            skip,
+            8,
+            2,
+            1024,
+            16,
+            False,
+            False,
+        )
+        routed = None
+        if routed_grad == "zeros":
+            routed = torch.zeros(8, 256, dtype=torch.bfloat16)
+        _FusedDxStub.apply(lhs_carrier, carrier, token_grad, routed).sum().backward()
+    # The token-order dX reached x through the carrier's reduce-scatter, and
+    # the routed rows were not reduced: no `_roe_gather_bwd` call. With no
+    # routed-row gradient the gather's backward is skipped outright; with
+    # one, the custom `gather_bwd` sees it and drops it.
+    assert "bwd" not in [c[0] for c in calls]
+    assert len(skip.seen) == (routed_grad == "zeros")
+    torch.testing.assert_close(x.grad, token_grad[:6] + token_grad[6:])

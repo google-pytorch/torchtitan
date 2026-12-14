@@ -82,20 +82,27 @@ class MlaAttentionFp8SavedTest(absltest.TestCase):
     docs, heads, dr = ((100, 300, 112), (512,)), 4, 64
     q, kv, k_pe, cos, sin, seg, _ = test_mla_splash._inputs(
         docs, jnp.bfloat16, heads, dr)
-    args = (q, kv, k_pe, cos, sin, seg, 1.0 / math.sqrt(128 + dr), 128, 128, 2)
+    b, s = seg.shape
+    mask = jax.random.bernoulli(jax.random.PRNGKey(7), 0.5, (b, s, s))
+    mask = mask | jnp.eye(s, dtype=bool)[None]
+    mask_bits = mla_splash.pack_mask_bits(mask)
     splash_fwd = mla_splash.mla_splash_fwd
     if jax.default_backend() == "cpu":
       splash_fwd = functools.partial(splash_fwd, interpret=True)
-    with mock.patch.object(
-        mla_splash, "mla_splash_fwd", wraps=splash_fwd) as spy:
-      fused = mla_attention._jax_mla_fwd_fp8_output(*args, True)
-      # Both paths give the same bits, so check the fused kernel ran.
-      self.assertTrue(spy.call_args.kwargs.get("quantize_output"))
-      unfused = mla_attention._jax_mla_fwd_fp8_output(*args, False)
-    for name, x, ref in zip(("o_q", "o_scale", "lse"), fused, unfused):
-      self.assertEqual(x.shape, ref.shape, msg=name)
-      self.assertEqual(x.dtype, ref.dtype, msg=name)
-      self.assertTrue(bool(jnp.array_equal(x, ref)), msg=name)
+    for mb in (None, mask_bits):
+      args = (
+          q, kv, k_pe, cos, sin, seg, mb, 1.0 / math.sqrt(128 + dr), 128, 128, 2
+      )
+      with mock.patch.object(
+          mla_splash, "mla_splash_fwd", wraps=splash_fwd) as spy:
+        fused = mla_attention._jax_mla_fwd_fp8_output(*args, True)
+        # Both paths give the same bits, so check the fused kernel ran.
+        self.assertTrue(spy.call_args.kwargs.get("quantize_output"))
+        unfused = mla_attention._jax_mla_fwd_fp8_output(*args, False)
+      for name, x, ref in zip(("o_q", "o_scale", "lse"), fused, unfused):
+        self.assertEqual(x.shape, ref.shape, msg=name)
+        self.assertEqual(x.dtype, ref.dtype, msg=name)
+        self.assertTrue(bool(jnp.array_equal(x, ref)), msg=name)
 
 
 if __name__ == "__main__":

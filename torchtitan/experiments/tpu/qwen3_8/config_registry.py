@@ -1734,3 +1734,77 @@ def qwen38_2_4t_a95b_fp8_w9_tierA_nolhls_32k_bal():
       "TT_SCAN_MOE_STAGE4_ORDER": "moe_first",
   }
   return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w10_s4bwd0_32k_bal():
+  """Wave 10a: Wave 9a + DEFER_PREQB (unblocks Stage 2 EP_AG) + Stage 4 fwd-only barrier (unblocks bwd dy_mb0 EP_AG)."""
+  cfg = qwen38_2_4t_a95b_fp8_w9_lin_nolhls_gdn_anc_32k_bal()
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_SCAN_MOE_DEFER_PREQB": "1",
+      "TT_SCAN_MOE_STAGE4_BARRIER": "1",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w10_s4nobar_32k_bal():
+  """Wave 10b: Wave 9a + DEFER_PREQB + Stage 4 barrier=0 (tests Stage 4 EP_RS(mb0) || mb1 MoE overlap)."""
+  cfg = qwen38_2_4t_a95b_fp8_w9_lin_nolhls_gdn_anc_32k_bal()
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_SCAN_MOE_DEFER_PREQB": "1",
+      "TT_SCAN_MOE_STAGE4_BARRIER": "0",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w10_s4bwd0_offlo_32k_bal():
+  """Wave 10c: Wave 10a + layer_output-only offload."""
+  cfg = qwen38_2_4t_a95b_fp8_w10_s4bwd0_32k_bal()
+  cfg.compile.scan_offload = ("layer_output",)
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w10_s4nobar_offlo_32k_bal():
+  """Wave 10d: Wave 10b + layer_output-only offload."""
+  cfg = qwen38_2_4t_a95b_fp8_w10_s4nobar_32k_bal()
+  cfg.compile.scan_offload = ("layer_output",)
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w10_s4bwd0_8k_32k_bal():
+  """Wave 10e: 8K ctx + DEFER_PREQB + Stage 4 barrier=1."""
+  cfg = qwen38_2_4t_a95b_fp8_w9_lin_nolhls_gdn_anc_8k_32k_bal()
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_SCAN_MOE_DEFER_PREQB": "1",
+      "TT_SCAN_MOE_STAGE4_BARRIER": "1",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w10_s4nobar_8k_32k_bal():
+  """Wave 10f: 8K ctx + DEFER_PREQB + Stage 4 barrier=0."""
+  cfg = qwen38_2_4t_a95b_fp8_w9_lin_nolhls_gdn_anc_8k_32k_bal()
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_SCAN_MOE_DEFER_PREQB": "1",
+      "TT_SCAN_MOE_STAGE4_BARRIER": "0",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w10_s4bwd0_lr1e5_32k_bal():
+  """Wave 10g: 30-step convergence (lr=1e-5) for Wave 10a."""
+  cfg = qwen38_2_4t_a95b_fp8_w10_s4bwd0_32k_bal()
+  for pg in cfg.optimizer.param_groups:
+    pg.optimizer_kwargs["lr"] = 1e-5
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w10_s4nobar_lr1e5_32k_bal():
+  """Wave 10h: 30-step convergence (lr=1e-5) for Wave 10b."""
+  cfg = qwen38_2_4t_a95b_fp8_w10_s4nobar_32k_bal()
+  for pg in cfg.optimizer.param_groups:
+    pg.optimizer_kwargs["lr"] = 1e-5
+  return cfg

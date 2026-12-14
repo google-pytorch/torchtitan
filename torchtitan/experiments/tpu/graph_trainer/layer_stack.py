@@ -691,12 +691,16 @@ def _run_moe_pipelined_layers(
                     template, layer_params, routed, h_b, args_b, kwargs_b
                 )
             )
+            defer_preqb = os.environ.get("TT_SCAN_MOE_DEFER_PREQB", "0") == "1"
             pre_q_b = (
                 routed.ep_prepare_dispatch_tokens(
                     normed_b,
                     amax_after=(pre_q_a[1] if pre_q_a is not None else None),
                 )
-                if hasattr(routed, "ep_prepare_dispatch_tokens")
+                if (
+                    not defer_preqb
+                    and hasattr(routed, "ep_prepare_dispatch_tokens")
+                )
                 else None
             )
             if plan.barriers > 0:
@@ -722,6 +726,8 @@ def _run_moe_pipelined_layers(
                             plan.barriers, x_all_a, scores_all_a, normed_b
                         )
                     )
+            if defer_preqb and hasattr(routed, "ep_prepare_dispatch_tokens"):
+                pre_q_b = routed.ep_prepare_dispatch_tokens(normed_b)
             # Stage 3: mb1 pure-SC Dispatch AG || mb0 pure-TC (routing+gather+GMM+reduce)
             x_all_b, scores_all_b, ids_all_b = (
                 routed.ep_dispatch_ag_stage(
@@ -742,6 +748,8 @@ def _run_moe_pipelined_layers(
                     plan.barriers, x_all_b, scores_all_b, partial_a
                 )
             # Stage 4: mb0 pure-SC Combine RS || mb1 pure-TC (routing+gather+GMM+reduce)
+            s4_bar_env = os.environ.get("TT_SCAN_MOE_STAGE4_BARRIER", "")
+            s4_barriers = int(s4_bar_env) if s4_bar_env else plan.barriers
             if os.environ.get("TT_SCAN_MOE_STAGE4_ORDER", "orig") == "moe_first":
                 partial_b = routed.ep_gather_experts_reduce_stage(
                     x_all_b,
@@ -752,9 +760,9 @@ def _run_moe_pipelined_layers(
                 )
                 comb_a = routed.ep_combine_rs_stage(partial_a, normed_a)
                 h_a = base_a + comb_a.reshape_as(base_a)
-                if plan.barriers > 0:
+                if s4_barriers > 0:
                     partial_b, h_a = _pipeline_barrier_tie(
-                        plan.barriers, partial_b, h_a
+                        s4_barriers, partial_b, h_a
                     )
             else:
                 comb_a = routed.ep_combine_rs_stage(partial_a, normed_a)
@@ -766,9 +774,9 @@ def _run_moe_pipelined_layers(
                     normed_b,
                     experts_params=experts_params,
                 )
-                if plan.barriers > 0:
+                if s4_barriers > 0:
                     h_a, partial_b = _pipeline_barrier_tie(
-                        plan.barriers, h_a, partial_b
+                        s4_barriers, h_a, partial_b
                     )
             if save_outputs and position < len(templates) - 1:
                 with annotate_region(LAYER_OUTPUT):

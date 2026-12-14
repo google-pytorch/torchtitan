@@ -1,9 +1,18 @@
 """Unit tests for TPU workarounds in torchtitan.experiments.tpu.workarounds."""
 
+import dataclasses
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
+from torchtitan.components.lora import LoRAConverter
+from torchtitan.config import apply_overrides
+from torchtitan.config import OverrideConfig
 from torchtitan.experiments.tpu import workarounds
+from torchtitan.experiments.tpu.overrides import fused_loss
+from torchtitan.models.common import Linear
+from torchtitan.models.muse_glimmer.model import SoftCappedLinear
+from torchtitan.protocols.module import Module
 
 
 class WorkaroundsTest(parameterized.TestCase):
@@ -154,7 +163,6 @@ class WorkaroundsTest(parameterized.TestCase):
     from torchtitan.experiments.tpu.overrides.fused_loss import (
         fused_loss_lm_head,
     )
-    from torchtitan.models.common import Linear
 
     torch.manual_seed(0)
     linear_config = Linear.Config(
@@ -225,6 +233,94 @@ class WorkaroundsTest(parameterized.TestCase):
         rtol=1e-5,
         atol=1e-5,
     )
+
+  def test_fused_loss_overrides_handle_lora_frozen_and_reject_subclasses(self):
+    """Fused-loss overrides preserve LoRA freezing and reject other subclasses."""
+
+    class _DummyModel(Module):
+      @dataclasses.dataclass(kw_only=True, slots=True)
+      class Config(Module.Config):
+        proj: Linear.Config
+        lm_head: Linear.Config
+
+      def __init__(self, config: Config):
+        super().__init__()
+        self.proj = config.proj.build()
+        self.lm_head = config.lm_head.build()
+
+    @dataclasses.dataclass(kw_only=True, slots=True)
+    class _DummySpec(Module.Config):
+      model: Module.Config
+
+    @dataclasses.dataclass(kw_only=True, slots=True)
+    class _DummyRoot(Module.Config):
+      model_spec: _DummySpec
+
+    soft_capped_override = (
+        "torchtitan.experiments.tpu.overrides.fused_loss."
+        "fused_loss_soft_capped_lm_head"
+    )
+    for lm_head_cfg, ov_import, expected_cap in (
+        (
+            Linear.Config(in_features=4, out_features=8, bias=False),
+            "torchtitan.experiments.tpu.overrides.fused_loss.fused_loss_lm_head",
+            None,
+        ),
+        (
+            SoftCappedLinear.Config(
+                in_features=4,
+                out_features=8,
+                bias=False,
+                output_soft_cap_temp=30.0,
+                output_multiplier=1.0,
+            ),
+            soft_capped_override,
+            30.0,
+        ),
+    ):
+      model_cfg = _DummyModel.Config(
+          proj=Linear.Config(in_features=4, out_features=4, bias=False),
+          lm_head=lm_head_cfg,
+      )
+      lora_model_cfg = LoRAConverter(
+          LoRAConverter.Config(rank=2, alpha=4.0, target_modules=["proj"])
+      ).convert(model_cfg)
+      root = _DummyRoot(model_spec=_DummySpec(model=lora_model_cfg))
+      apply_overrides(OverrideConfig(imports=[ov_import]), root)
+
+      built = root.model_spec.model.build()
+      self.assertIsInstance(built.lm_head, fused_loss.FusedLossLinearWrapper)
+      self.assertEqual(built.lm_head.soft_cap, expected_cap)
+      self.assertFalse(built.lm_head.weight.requires_grad)
+
+    # LoRA-adapted lm_head and mismatched SoftCappedLinear must fail loudly.
+    lora_all = LoRAConverter(
+        LoRAConverter.Config(rank=2, alpha=4.0, target_modules=["lm_head"])
+    ).convert(
+        _DummyModel.Config(
+            proj=Linear.Config(in_features=4, out_features=4, bias=False),
+            lm_head=Linear.Config(in_features=4, out_features=8, bias=False),
+        )
+    )
+    with self.assertRaisesRegex(ValueError, "incompatible"):
+      fused_loss.fused_loss_lm_head(lora_all.lm_head)
+
+    soft_cap_head = SoftCappedLinear.Config(
+        in_features=4, out_features=8, bias=False, output_soft_cap_temp=30.0
+    )
+    with self.assertRaisesRegex(ValueError, "incompatible"):
+      fused_loss.fused_loss_lm_head(soft_cap_head)
+
+    lora_soft_cap = LoRAConverter(
+        LoRAConverter.Config(rank=2, alpha=4.0, target_modules=["lm_head"])
+    ).convert(
+        _DummyModel.Config(
+            proj=Linear.Config(in_features=4, out_features=4, bias=False),
+            lm_head=soft_cap_head,
+        )
+    )
+    with self.assertRaisesRegex(ValueError, "incompatible"):
+      fused_loss.fused_loss_soft_capped_lm_head(lora_soft_cap.lm_head)
 
   def test_pallas_loss_linear_patches_output_and_output_transform(self):
     """Key preservation must also hold for `output` / `output_transform`."""

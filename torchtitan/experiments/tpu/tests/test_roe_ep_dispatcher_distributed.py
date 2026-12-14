@@ -1254,8 +1254,7 @@ class UseExpertParallelTransportTest(parameterized.TestCase):
         assert cfg.routed.token_dispatcher.roe_3d_tokens is expected
         assert cfg.routed.token_dispatcher.build().roe_3d_tokens is expected
 
-    # None keeps the dispatcher's setting: None (off) by default.
-    @parameterized.parameters((None, None), (True, True), (False, False))
+    @parameterized.parameters((None, False), (True, True), (False, False))
     def test_use_expert_parallel_sets_roe_sorted_row_scales(
         self, override, expected
     ):

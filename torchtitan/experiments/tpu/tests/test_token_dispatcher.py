@@ -1858,3 +1858,144 @@ def test_dispatch_and_combine_carry_their_ep_annotations():
     assert not hasattr(
         TpuAllToAllTokenDispatcher._warn_unquantized_token_transport, "__wrapped__"
     )
+
+
+def _fake_ep_all_gather(calls=None, ep_size=2):
+    """Stand-in for ``_ep_all_gather_impl``: ``ep_size`` copies along dim 0."""
+
+    def gather(x, mesh, pg):
+        del mesh, pg
+        if calls is not None:
+            calls.append((tuple(x.shape), x.dtype))
+        return torch.cat([_bits(x.detach())] * ep_size).view(x.dtype)
+
+    return gather
+
+
+def _bits(t):
+    """FP8 tensors as their raw bytes, for bit-exact compares; others as is."""
+    return t.view(torch.uint8) if t.dtype.itemsize == 1 else t
+
+
+def _fp8_tokens(num_tokens=6, hidden_dim=256, seed=11):
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randn(num_tokens, hidden_dim, generator=g)
+    # Rows spanning several decades, plus an all-zero row (scale floor).
+    x = x * torch.logspace(-3, 3, num_tokens).unsqueeze(-1)
+    x[1] = 0
+    return x.bfloat16()
+
+
+@pytest.mark.parametrize("rows_3d", [False, True])
+def test_ep_all_gather_fp8_rows_default_is_the_e4m3_token_all_gather(rows_3d):
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+    from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
+        quantize_tokens_rowwise,
+    )
+
+    x = _fp8_tokens().requires_grad_()
+    calls = []
+    with mock.patch.object(td, "_ep_all_gather_impl", _fake_ep_all_gather(calls)):
+        q_all, scale_all = td.ep_all_gather_fp8_rows(x, object(), None, rows_3d=rows_3d)
+
+    # The default format is today's token all-gather: float8_e4m3fn rows from
+    # `quantize_tokens_rowwise`, then their 1D FP32 scales, bit for bit.
+    q, scale = quantize_tokens_rowwise(x)
+    if rows_3d:
+        q = q.reshape(6, 2, 128)
+    assert calls == [(tuple(q.shape), torch.float8_e4m3fn), ((6,), torch.float32)]
+    assert q_all.dtype == torch.float8_e4m3fn
+    assert torch.equal(_bits(q_all), torch.cat([_bits(q), _bits(q)]))
+    assert torch.equal(scale_all, torch.cat([scale, scale]))
+    assert not q_all.requires_grad and not scale_all.requires_grad
+    expected_scale = (
+        x.detach().float().abs().amax(-1) / torch.finfo(torch.float8_e4m3fn).max
+    ).clamp(min=torch.finfo(torch.float32).tiny)
+    assert torch.equal(scale, expected_scale)
+
+
+def test_ep_all_gather_fp8_rows_e5m2_round_trips():
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    x = _fp8_tokens()
+    with mock.patch.object(td, "_ep_all_gather_impl", _fake_ep_all_gather()):
+        q_all, scale_all = td.ep_all_gather_fp8_rows(
+            x, object(), None, fp8_dtype=torch.float8_e5m2
+        )
+        q_e4m3, _ = td.ep_all_gather_fp8_rows(x, object(), None)
+
+    assert q_all.dtype == torch.float8_e5m2 and q_all.shape == (12, 256)
+    assert scale_all.dtype == torch.float32 and scale_all.shape == (12,)
+    xf = x.float()
+    scale = (xf.abs().amax(-1) / torch.finfo(torch.float8_e5m2).max).clamp(
+        min=torch.finfo(torch.float32).tiny
+    )
+    assert torch.equal(scale_all[:6], scale)
+    # The bytes are e5m2's, not e4m3's.
+    expected_q = (xf / scale.unsqueeze(-1)).to(torch.float8_e5m2)
+    assert torch.equal(_bits(q_all[:6]), _bits(expected_q))
+    assert q_e4m3.dtype == torch.float8_e4m3fn
+    assert not torch.equal(_bits(q_all), _bits(q_e4m3))
+    # Round trip within e5m2's rounding: half an ulp of a 2-bit mantissa
+    # (2^-3 relative) for normals, half the subnormal step (2^-17 * scale).
+    deq = q_all.float() * scale_all.unsqueeze(-1)
+    bound = 2.0**-3 * xf.abs() + 2.0**-17 * scale.unsqueeze(-1)
+    assert torch.all((deq[:6] - xf).abs() <= bound)
+    assert torch.equal(deq[6:], deq[:6])
+    assert torch.all(deq[1] == 0)
+
+
+def test_quantize_tokens_rowwise_rejects_other_dtypes():
+    from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
+        quantize_tokens_rowwise,
+    )
+
+    with pytest.raises(ValueError, match="float8_e5m2"):
+        quantize_tokens_rowwise(torch.zeros(2, 128), torch.int8)
+
+
+def _quantized_roe_dispatcher(**overrides):
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=4,
+        top_k=2,
+        ep_transport="ring_of_experts",
+        ep_quantize_token_all_gather=True,
+        **overrides,
+    ).build()
+    mesh = mock.Mock()
+    mesh.size.return_value = 2
+    mesh.get_group.return_value = None
+    dispatcher.ep_mesh = mesh
+    return dispatcher
+
+
+@pytest.mark.parametrize("roe_3d_tokens", [False, True])
+def test_dispatch_roe_ag_quantized_token_all_gather_unchanged(roe_3d_tokens):
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+    from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
+        quantize_tokens_rowwise,
+    )
+
+    dispatcher = _quantized_roe_dispatcher(roe_3d_tokens=roe_3d_tokens)
+    x = _fp8_tokens().requires_grad_()
+    scores = torch.rand(6, 2, requires_grad=True)
+    ids = torch.randint(0, 4, (6, 2))
+    calls = []
+    with mock.patch.object(td, "_ep_all_gather_impl", _fake_ep_all_gather(calls)):
+        (x_all_q, x_scale_G, carrier), scores_all, ids_all = (
+            dispatcher.dispatch_roe_ag(x, scores, ids)
+        )
+
+    # Same collectives, in the same order, on the same bytes as the inline
+    # quantize + all-gather that `ep_all_gather_fp8_rows` replaced.
+    q, scale = quantize_tokens_rowwise(x)
+    q_ep = q.reshape(6, 2, 128) if roe_3d_tokens else q
+    assert calls[:2] == [
+        (tuple(q_ep.shape), torch.float8_e4m3fn),
+        ((6,), torch.float32),
+    ]
+    assert torch.equal(_bits(x_all_q), torch.cat([_bits(q_ep), _bits(q_ep)]))
+    assert torch.equal(x_scale_G, torch.cat([scale, scale]))
+    assert carrier.shape == ((12, 2, 128) if roe_3d_tokens else (12, 256))
+    assert carrier.requires_grad
+    assert scores_all.shape == (12, 2) and ids_all.shape == (12, 2)

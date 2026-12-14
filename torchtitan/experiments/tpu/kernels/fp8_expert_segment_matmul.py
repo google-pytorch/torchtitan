@@ -1321,11 +1321,12 @@ def swiglu_rs_w2_bwd_gather(
     group_sizes,
 ):
     """`swiglu_rs_w2_bwd` of the rows ``grad_out[token_indices[start + m]]``,
-    with the row gather fused in (Lineage's `linear_bwd_gather`).
+    with the row gather fused in (`linear_bwd_gather`, from Lineage's
+    gmmv2/linear_bwd_split.py).
 
     ``grad_out`` is ``[N, D // 128, 128]`` BF16. Same outputs as
     `swiglu_rs_w2_bwd` on `_roe_gather_fwd`'s rows, but dY is quantized to e5m2
-    with one power-of-two scale per 256-row tile (`linear_bwd_gather`) instead
+    with one power-of-two scale per 256-row tile (as Lineage's dgrad) instead
     of one scale per row (dX) and per column (dW).
     """
     d_gate_up, ds, dy_q, tile_exps = linear_bwd_gather.linear_bwd_dgrad_rs(

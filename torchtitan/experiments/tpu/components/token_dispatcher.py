@@ -964,8 +964,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # FP32 sum), so values change slightly; the backward is unchanged.
     roe_fp8_fused_combine: bool = False
     # With roe_fp8_fused_combine: run the combine's backward row gather inside
-    # the W2 dgrad kernel (Lineage's linear_bwd_gather,
-    # `swiglu_rs_w2_bwd_gather`), so the gathered dY rows never round-trip
+    # the W2 dgrad kernel (`swiglu_rs_w2_bwd_gather`, kernels from Lineage's
+    # gmmv2/linear_bwd_split.py), so the gathered dY rows never round-trip
     # HBM. dY is quantized to e5m2 per 256-row tile (power-of-two scale)
     # instead of per row / per column, so gradients change slightly.
     roe_fp8_fused_bwd_gather: bool = False

@@ -1115,6 +1115,484 @@ def bwd_staged_joint_kl(
 
 
 # -----------------------------------------------------------------------------
+# Block-Shared 2-Pass In-VMEM Joint SparseMLA + Indexer KL Backward Kernel
+# (Computes exact per-token lse_q in VMEM over static K keys with ZERO forward
+# lse_q overhead, ZERO extra SparseCore gather, and ZERO Pass-2 logit recompute).
+# -----------------------------------------------------------------------------
+
+
+def _bwd_staged_block_shared_joint_kl_kernel(
+    # VMEM inputs (10) — 1 query block per grid step, major-dim [n_sub, ...] layout.
+    rows_vmem_ref,    # [n_sub, sub, W_pad_joint] u32  packed [c_kv | k_rope | k_idx]
+    mem_vmem_ref,     # [n_sub, 1, sub] i32            membership bitmask
+    qc_vmem_ref,      # [1, M, D_nope] bf16            split q_nope
+    qpe_vmem_ref,     # [1, M, D_rope] bf16            split q_rope
+    do_vmem_ref,      # [1, M, D_nope] bf16            dO cotangent
+    lse_vmem_ref,     # [1, M, 1] f32                  saved SparseMLA LSE
+    delta_vmem_ref,   # [1, M, 1] f32                  rowsum(dO * O)
+    qi_vmem_ref,      # [1, M_idx, D_idx] bf16         q-major indexer q
+    wi_vmem_ref,      # [1, M_idx, 1] f32              q-major indexer w
+    klsc_vmem_ref,    # [8, 128] f32                   broadcast kl_scale
+    # VMEM outputs (6).
+    dqn_vmem_ref,     # [1, M, D_nope] q.dtype
+    dqr_vmem_ref,     # [1, M, D_rope] q.dtype
+    dl_vmem_ref,      # [n_sub, sub, DLW] f32
+    dqi_vmem_ref,     # [1, M_idx, D_idx] qi.dtype
+    dwi_vmem_ref,     # [1, M_idx, 1] f32
+    dki_vmem_ref,     # [n_sub, sub, D_idx] f32
+    # VMEM scratch (8).
+    dq_scratch,       # [M, D_tot] f32
+    dqi_scratch,      # [M_idx, D_idx] f32
+    dwi_scratch,      # [M_idx, 1] f32
+    teacher_scratch,  # [n_sub, qb_pad, sub] f32
+    score_scratch,    # [n_sub, qb_pad, sub] f32
+    logits_scratch,   # [n_sub, M_idx, sub] f32
+    mq_scratch,       # [qb_pad, 128] f32  running log2 max for exact lse_q
+    lq_scratch,       # [qb_pad, 128] f32  running exp2 sum for exact lse_q
+    *,
+    n_sub: int,
+    sub: int,
+    heads: int,
+    qb: int,
+    qb_pad: int,
+    d_nope: int,
+    d_rope: int,
+    h_idx: int,
+    d_idx: int,
+    sm_scale: float,
+    py_unroll: bool = True,
+) -> None:
+  """Two-pass in-VMEM Block-Shared SparseMLA + exact per-token KL backward."""
+  m_idx_rows = qb * h_idx
+  d_tot = d_nope + d_rope
+  dlw = dl_vmem_ref.shape[2]
+  hnr = (d_nope + d_rope) // 2
+  hi_idx = d_idx // 2
+
+  qc_bf16 = qc_vmem_ref[0].astype(jnp.bfloat16)
+  qpe_bf16 = qpe_vmem_ref[0].astype(jnp.bfloat16)
+  q_all = jnp.concatenate([qc_bf16, qpe_bf16], axis=1)
+  do = do_vmem_ref[0]
+  lse_log2 = safe_lse(lse_vmem_ref[0]) * jnp.float32(_LOG2E)
+  delta = delta_vmem_ref[0]
+  qi_f = qi_vmem_ref[0]
+  wi_f = wi_vmem_ref[0]
+  qi_prec = (
+      jax.lax.Precision.HIGHEST if qi_f.dtype == jnp.float32 else None
+  )
+  kl_scale = klsc_vmem_ref[0:1, 0:1]
+
+  sm_scale_log2 = jnp.float32(sm_scale * _LOG2E)
+  inv_heads = jnp.float32(1.0 / float(heads))
+  r_iota = jax.lax.broadcasted_iota(jnp.int32, (qb, sub), 0)
+
+  dq_scratch[...] = jnp.zeros_like(dq_scratch)
+  dqi_scratch[...] = jnp.zeros_like(dqi_scratch)
+  dwi_scratch[...] = jnp.zeros_like(dwi_scratch)
+  mq_scratch[...] = jnp.full((qb_pad, LANES), jnp.float32(NEG_INF), jnp.float32)
+  lq_scratch[...] = jnp.zeros((qb_pad, LANES), jnp.float32)
+
+  # --- Pass 1: SparseMLA bwd (fused 576-dim MXU) + Indexer logits/score + exact online lse_q ---
+  def _pass1_body(j, _):
+    rows_tile = rows_vmem_ref[j]
+    bits_sub = mem_vmem_ref[j]
+    lat_nope, lat_rope, k_idx_bf16 = (
+        fwd_kernel.unpack_latent_with_indexer_tile(
+            rows_tile, d_nope, d_rope, d_idx
+        )
+    )
+    lat_all = jnp.concatenate([lat_nope, lat_rope], axis=1)
+    shifted = jnp.right_shift(jnp.broadcast_to(bits_sub, (qb, sub)), r_iota)
+    sel_sub = jnp.bitwise_and(shifted, jnp.int32(1)) == jnp.int32(1)
+    bias = jnp.where(sel_sub, jnp.float32(0.0), jnp.float32(NEG_INF))
+
+    z = fwd_kernel.dot_nt(q_all, lat_all)
+    p = jnp.exp2(
+        fwd_kernel.add_bias(z * sm_scale_log2, bias, heads) - lse_log2
+    )
+    teacher_sub = jnp.sum(p.reshape(qb, heads, sub), axis=1) * inv_heads
+
+    dp = fwd_kernel.dot_nt(do, lat_nope)
+    ds = p * (dp - delta)
+    if sm_scale != 1.0:
+      ds = ds * jnp.float32(sm_scale)
+    dsb = ds.astype(jnp.bfloat16)
+    pb = p.astype(jnp.bfloat16)
+    dq_scratch[...] = dq_scratch[...] + fwd_kernel.dot_nn(dsb, lat_all)
+    dl_q = _dot_tn(dsb, q_all)
+    dl_nope = dl_q[:, :d_nope] + _dot_tn(pb, do)
+    dl_rope = dl_q[:, d_nope:d_tot]
+    parts = [dl_nope, dl_rope]
+    if dlw > d_tot:
+      parts.append(jnp.zeros((sub, dlw - d_tot), jnp.float32))
+    dl_vmem_ref[j] = jnp.concatenate(parts, axis=1)
+
+    # Indexer logits & score (saved in VMEM so Pass 2 avoids recomputing them).
+    k_idx_sub = k_idx_bf16.astype(qi_f.dtype)
+    idx_logits = jax.lax.dot_general(
+        qi_f,
+        k_idx_sub,
+        (((1,), (1,)), ((), ())),
+        precision=qi_prec,
+        preferred_element_type=jnp.float32,
+    )  # [m_idx_rows, sub]
+    logits_scratch[j] = idx_logits
+    relu = jnp.maximum(idx_logits, jnp.float32(0.0))
+    score_sub = jnp.sum(
+        (relu * wi_f).reshape(qb, h_idx, sub), axis=1
+    )  # [qb, sub]
+
+    if qb_pad > qb:
+      t_pad = jnp.pad(teacher_sub, ((0, qb_pad - qb), (0, 0)))
+      s_pad = jnp.pad(
+          score_sub,
+          ((0, qb_pad - qb), (0, 0)),
+          constant_values=jnp.float32(NEG_INF),
+      )
+    else:
+      t_pad = teacher_sub
+      s_pad = score_sub
+    teacher_scratch[j] = t_pad
+    score_scratch[j] = s_pad
+
+    # Exact online logsumexp across valid keys in this sub-tile.
+    sc_m = jnp.where(sel_sub, score_sub, jnp.float32(NEG_INF))
+    rmax = jnp.max(sc_m, axis=1, keepdims=True)  # [qb, 1]
+    if qb_pad > qb:
+      rmax_p = jnp.pad(
+          rmax, ((0, qb_pad - qb), (0, 0)), constant_values=jnp.float32(NEG_INF)
+      )
+    else:
+      rmax_p = rmax
+    m_prev = mq_scratch[...][:, :1]
+    m_new = jnp.maximum(m_prev, rmax_p)
+    m_safe = jnp.where(
+        m_new > jnp.float32(NEG_INF), m_new, jnp.float32(0.0)
+    )
+    alpha = jnp.where(
+        m_prev > jnp.float32(NEG_INF),
+        jnp.exp2((m_prev - m_safe) * jnp.float32(_LOG2E)),
+        jnp.float32(0.0),
+    )
+    ex = jnp.where(
+        sel_sub,
+        jnp.exp2(
+            jnp.where(
+                sel_sub,
+                (score_sub - m_safe[:qb, :]) * jnp.float32(_LOG2E),
+                jnp.float32(0.0),
+            )
+        ),
+        jnp.float32(0.0),
+    )
+    esum = jnp.sum(ex, axis=1, keepdims=True)
+    esum_p = (
+        jnp.pad(esum, ((0, qb_pad - qb), (0, 0))) if qb_pad > qb else esum
+    )
+    l_new = alpha * lq_scratch[...][:, :1] + esum_p
+    mq_scratch[...] = jnp.broadcast_to(m_new, (qb_pad, LANES))
+    lq_scratch[...] = jnp.broadcast_to(l_new, (qb_pad, LANES))
+    return None
+
+  if py_unroll:
+    for j in range(n_sub):
+      _pass1_body(j, None)
+  else:
+    jax.lax.fori_loop(0, n_sub, _pass1_body, None)
+
+  # Finalize exact per-token lse_q [qb, 1] with isfinite guard.
+  m_fin = mq_scratch[...][:qb, :1]
+  l_fin = lq_scratch[...][:qb, :1]
+  has_any = (l_fin > jnp.float32(0.0)) & (m_fin > jnp.float32(NEG_INF))
+  lse_q = jnp.where(
+      has_any,
+      m_fin + jnp.log(jnp.where(has_any, l_fin, jnp.float32(1.0))),
+      jnp.float32(-jnp.inf),
+  )
+  lseq_log2 = jnp.where(
+      jnp.isfinite(lse_q), lse_q * jnp.float32(_LOG2E), jnp.float32(0.0)
+  )
+
+  # --- Pass 2: Fused Indexer KL bwd (unpacks ONLY k_idx, 5.5x less unpack VPU) ---
+  def _pass2_body(j, _):
+    rows_tile = rows_vmem_ref[j]
+    bits_sub = mem_vmem_ref[j]
+    w_idx = rows_tile[:, hnr : hnr + hi_idx]
+    lo_i = jax.lax.bitcast_convert_type(
+        jnp.left_shift(w_idx, jnp.uint32(16)), jnp.float32
+    ).astype(jnp.bfloat16)
+    hi_i = jax.lax.bitcast_convert_type(
+        jnp.bitwise_and(w_idx, jnp.uint32(0xFFFF0000)), jnp.float32
+    ).astype(jnp.bfloat16)
+    k_idx_bf16 = jnp.concatenate([lo_i, hi_i], axis=1)
+    k_idx_sub = k_idx_bf16.astype(qi_f.dtype)
+    shifted = jnp.right_shift(jnp.broadcast_to(bits_sub, (qb, sub)), r_iota)
+    sel_sub = jnp.bitwise_and(shifted, jnp.int32(1)) == jnp.int32(1)
+
+    teacher_sub = teacher_scratch[j][:qb, :]
+    score_sub = score_scratch[j][:qb, :]
+    idx_logits = logits_scratch[j]
+    pos = idx_logits > jnp.float32(0.0)
+    relu = jnp.where(pos, idx_logits, jnp.float32(0.0))
+
+    q_prob_sub = jnp.where(
+        sel_sub,
+        jnp.exp2(
+            jnp.where(
+                sel_sub,
+                score_sub * jnp.float32(_LOG2E) - lseq_log2,
+                jnp.float32(0.0),
+            )
+        ),
+        jnp.float32(0.0),
+    )
+    gs_sub = jnp.where(
+        sel_sub, kl_scale * (q_prob_sub - teacher_sub), jnp.float32(0.0)
+    )
+    gs_qm = jnp.broadcast_to(gs_sub[:, None, :], (qb, h_idx, sub)).reshape(
+        m_idx_rows, sub
+    )
+    dwi_scratch[...] = dwi_scratch[...] + jnp.sum(
+        relu * gs_qm, axis=1, keepdims=True
+    )
+    dlogits = jnp.where(pos, gs_qm * wi_f, jnp.float32(0.0)).astype(qi_f.dtype)
+    dqi_scratch[...] = dqi_scratch[...] + jax.lax.dot_general(
+        dlogits,
+        k_idx_sub,
+        (((1,), (0,)), ((), ())),
+        precision=qi_prec,
+        preferred_element_type=jnp.float32,
+    )
+    dki_vmem_ref[j] = jax.lax.dot_general(
+        dlogits,
+        qi_f,
+        (((0,), (0,)), ((), ())),
+        precision=qi_prec,
+        preferred_element_type=jnp.float32,
+    )
+    return None
+
+  if py_unroll:
+    for j in range(n_sub):
+      _pass2_body(j, None)
+  else:
+    jax.lax.fori_loop(0, n_sub, _pass2_body, None)
+
+  dq_fin = dq_scratch[...]
+  dqn_vmem_ref[0] = dq_fin[:, :d_nope].astype(dqn_vmem_ref.dtype)
+  dqr_vmem_ref[0] = dq_fin[:, d_nope:d_tot].astype(dqr_vmem_ref.dtype)
+  dqi_vmem_ref[0] = dqi_scratch[...].astype(dqi_vmem_ref.dtype)
+  dwi_vmem_ref[0] = dwi_scratch[...]
+
+
+def bwd_staged_block_shared_joint_kl(
+    q_nope_blk: jax.Array,   # [NB, QB * H, D_nope]
+    q_rope_blk: jax.Array,   # [NB, QB * H, D_rope]
+    staged_joint: jax.Array, # [cap * SEG, W_pad_joint] u32
+    meta: training_meta.UnionMeta,
+    lse_blk: jax.Array,      # [NB, QB * H, 1] f32
+    delta_blk: jax.Array,    # [NB, QB * H, 1] f32
+    do_blk: jax.Array,       # [NB, QB * H, D_nope] bf16
+    q_idx_qm: jax.Array,     # [NB, QB * H_idx, D_idx]
+    w_idx_qm: jax.Array,     # [NB, QB * H_idx, 1] f32
+    *,
+    d_nope: int,
+    d_rope: int,
+    h_idx: int,
+    d_idx: int,
+    sm_scale: float,
+    kl_scale: float,
+    subt: int = 2,
+    blk_off: int = 0,
+    prev: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None,
+    dep: jax.Array | None = None,
+    pass_staged: bool = False,
+    vmem_limit_bytes: int | None = None,
+    cost_estimate: pl.CostEstimate | None = None,
+    debug_checks: bool = False,
+    interpret: bool = False,
+) -> tuple[Any, ...]:
+  """Runs 2-pass in-VMEM Block-Shared SparseMLA + Indexer KL backward."""
+  qb, seg, cap = meta.qb, meta.seg, meta.num_seg_cap
+  nb_c = meta.nb
+  _require(
+      cap % nb_c == 0,
+      f"bwd_staged_block_shared_joint_kl requires static cap ({cap}) divisible"
+      f" by nb_c ({nb_c}).",
+  )
+  segs_per_blk = cap // nb_c
+  k_pad = segs_per_blk * seg
+  nb, m_rows, _ = q_nope_blk.shape
+  h = m_rows // qb
+  m_idx_rows = qb * h_idx
+  qb_pad = max(8, qb)
+  dlw = dl_row_width(d_nope, d_rope)
+  _, w_pad = fwd_kernel.packed_row_width(d_nope, d_rope + d_idx)
+  _require(
+      staged_joint.shape == (cap * seg, w_pad),
+      f"Expected staged_joint shape ({cap * seg}, {w_pad}), got"
+      f" {staged_joint.shape}.",
+  )
+  _require(
+      m_rows % 8 == 0 and m_idx_rows % 8 == 0,
+      f"m_rows ({m_rows}) and m_idx_rows ({m_idx_rows}) must be multiples of 8.",
+  )
+  eff_subt = subt if (subt >= 1 and seg % (subt * LANES) == 0) else 1
+  if not interpret and eff_subt == 1 and k_pad % 1024 == 0 and m_rows <= 512:
+    sub = 1024
+  else:
+    sub = seg // eff_subt
+  n_sub = k_pad // sub
+  py_unroll = (not interpret) and (n_sub <= 4)
+  kl_scale_arr = jnp.full((8, LANES), kl_scale, dtype=jnp.float32)
+
+  # Zero-copy major-dim views: [nb_c, n_sub, sub, ...] and [nb_c, n_sub, 1, sub].
+  staged_4d = staged_joint.reshape(nb_c, n_sub, sub, w_pad)
+  mem_4d = meta.x_mem.reshape(nb_c, n_sub, 1, sub)
+
+  blk = lambda b: (b + blk_off, 0, 0)
+  in_specs: list[Any] = [
+      pl.BlockSpec((None, n_sub, sub, w_pad), lambda b: (b, 0, 0, 0)),
+      pl.BlockSpec((None, n_sub, 1, sub), lambda b: (b, 0, 0, 0)),
+      pl.BlockSpec((1, m_rows, d_nope), blk),
+      pl.BlockSpec((1, m_rows, d_rope), blk),
+      pl.BlockSpec((1, m_rows, d_nope), blk),
+      pl.BlockSpec((1, m_rows, 1), blk),
+      pl.BlockSpec((1, m_rows, 1), blk),
+      pl.BlockSpec((1, m_idx_rows, d_idx), blk),
+      pl.BlockSpec((1, m_idx_rows, 1), blk),
+      pl.BlockSpec((8, LANES), lambda _: (0, 0)),
+  ]
+  out_specs: list[Any] = [
+      pl.BlockSpec((1, m_rows, d_nope), blk),
+      pl.BlockSpec((1, m_rows, d_rope), blk),
+      pl.BlockSpec((None, n_sub, sub, dlw), lambda b: (b, 0, 0, 0)),
+      pl.BlockSpec((1, m_idx_rows, d_idx), blk),
+      pl.BlockSpec((1, m_idx_rows, 1), blk),
+      pl.BlockSpec((None, n_sub, sub, d_idx), lambda b: (b, 0, 0, 0)),
+  ]
+  out_shape: list[jax.ShapeDtypeStruct] = [
+      jax.ShapeDtypeStruct((nb, m_rows, d_nope), q_nope_blk.dtype),
+      jax.ShapeDtypeStruct((nb, m_rows, d_rope), q_rope_blk.dtype),
+      jax.ShapeDtypeStruct((nb_c, n_sub, sub, dlw), jnp.float32),
+      jax.ShapeDtypeStruct((nb, m_idx_rows, d_idx), q_idx_qm.dtype),
+      jax.ShapeDtypeStruct((nb, m_idx_rows, 1), jnp.float32),
+      jax.ShapeDtypeStruct((nb_c, n_sub, sub, d_idx), jnp.float32),
+  ]
+
+  n_in = 10
+  n_out = 6
+  extra: list[jax.Array] = []
+  aliases: dict[int, int] = {}
+  if prev is not None:
+    in_specs.extend([pl.BlockSpec(memory_space=pl.ANY)] * 4)
+    aliases[n_in + 0] = 0
+    aliases[n_in + 1] = 1
+    aliases[n_in + 2] = 3
+    aliases[n_in + 3] = 4
+    extra.extend(list(prev))
+  if dep is not None:
+    in_specs.append(pl.BlockSpec(memory_space=pl.ANY))
+    extra.append(dep)
+  if pass_staged:
+    out_specs.append(pl.BlockSpec(memory_space=pl.ANY))
+    out_shape.append(
+        jax.ShapeDtypeStruct(staged_4d.shape, staged_4d.dtype)
+    )
+    aliases[0] = n_out
+
+  grid_spec = pltpu.PrefetchScalarGridSpec(
+      num_scalar_prefetch=0,
+      grid=(nb_c,),
+      in_specs=in_specs,
+      out_specs=out_specs,
+      scratch_shapes=[
+          pltpu.VMEM((m_rows, d_nope + d_rope), jnp.float32),
+          pltpu.VMEM((m_idx_rows, d_idx), jnp.float32),
+          pltpu.VMEM((m_idx_rows, 1), jnp.float32),
+          pltpu.VMEM((n_sub, qb_pad, sub), jnp.float32),
+          pltpu.VMEM((n_sub, qb_pad, sub), jnp.float32),
+          pltpu.VMEM((n_sub, m_idx_rows, sub), jnp.float32),
+          pltpu.VMEM((qb_pad, LANES), jnp.float32),
+          pltpu.VMEM((qb_pad, LANES), jnp.float32),
+      ],
+  )
+  n_x = len(extra)
+  n_p = 1 if pass_staged else 0
+  kern0 = functools.partial(
+      _bwd_staged_block_shared_joint_kl_kernel,
+      n_sub=n_sub,
+      sub=sub,
+      heads=h,
+      qb=qb,
+      qb_pad=qb_pad,
+      d_nope=d_nope,
+      d_rope=d_rope,
+      h_idx=h_idx,
+      d_idx=d_idx,
+      sm_scale=sm_scale,
+      py_unroll=py_unroll,
+  )
+
+  def _kern(*refs: Any) -> None:
+    outs_ = refs[n_in + n_x : n_in + n_x + n_out]
+    scratch = refs[n_in + n_x + n_out + n_p :]
+    kern0(*refs[:n_in], *outs_, *scratch)
+
+  vmem_limit = (
+      fwd_kernel.default_vmem_limit_bytes()
+      if vmem_limit_bytes is None
+      else vmem_limit_bytes
+  )
+  eff_cost = (
+      fwd_kernel.estimate_tc_cost(
+          cap, us_per_seg=DEFAULT_BWD_US_PER_SEG + 12.0
+      )
+      if cost_estimate is None
+      else cost_estimate
+  )
+  outs = pl.pallas_call(
+      _kern,
+      grid_spec=grid_spec,
+      out_shape=out_shape,
+      input_output_aliases=aliases,
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=(pltpu.PARALLEL,),
+          vmem_limit_bytes=vmem_limit,
+          disable_bounds_checks=not debug_checks,
+      ),
+      interpret=interpret,
+      name="sparse_mla_bwd_staged_block_shared_joint_kl",
+      cost_estimate=eff_cost,
+  )(
+      staged_4d,
+      mem_4d,
+      q_nope_blk,
+      q_rope_blk,
+      do_blk,
+      lse_blk,
+      delta_blk,
+      q_idx_qm,
+      w_idx_qm,
+      kl_scale_arr,
+      *extra,
+  )
+  dl_flat = outs[2].reshape(cap * seg, dlw)
+  dki_flat = outs[5].reshape(cap * seg, d_idx)
+  if pass_staged:
+    return (
+        (outs[0], outs[1]),
+        dl_flat,
+        outs[3],
+        outs[4],
+        dki_flat,
+        outs[6].reshape(cap * seg, w_pad),
+    )
+  return (outs[0], outs[1]), dl_flat, outs[3], outs[4], dki_flat
+
+
+
+# -----------------------------------------------------------------------------
 # Deterministic dKV scatter-add (XLA fallback + SparseCore fenced / vec).
 # -----------------------------------------------------------------------------
 

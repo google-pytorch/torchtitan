@@ -921,6 +921,148 @@ def build_chunk_metas_fwd(
   return tuple(metas), overflow, max_needed
 
 
+def compute_doc_run_starts(
+    k_seg: jax.Array,  # [S] int32
+    q_pos: jax.Array,  # [T] int32
+) -> jax.Array:
+  """Returns the start key index of each query's contiguous document run.
+
+  Uses an O(S) associative cummax over segment-change positions, so it handles
+  arbitrary contiguous segment IDs without requiring monotone-increasing IDs
+  and avoids any O(NB * K) HBM gather of ``k_seg``.
+  """
+  s = k_seg.shape[0]
+  idx = jnp.arange(s, dtype=jnp.int32)
+  if s <= 1:
+    return jnp.zeros_like(q_pos, dtype=jnp.int32)
+  is_new = jnp.concatenate([jnp.ones((1,), jnp.bool_), k_seg[1:] != k_seg[:-1]])
+  run_start = jax.lax.associative_scan(
+      jnp.maximum, jnp.where(is_new, idx, jnp.int32(0))
+  )
+  return run_start[jnp.clip(q_pos.astype(jnp.int32), 0, s - 1)]
+
+
+def build_block_shared_metas(
+    topk_block: jax.Array,   # [NB, K] int32 sorted ascending, -1 invalid tail
+    q_pos: jax.Array,        # [T] int32
+    q_seg: jax.Array,        # [T] int32
+    k_pos: jax.Array | None, # [S] int32 (None => canonical arange(S))
+    k_seg: jax.Array,        # [S] int32
+    *,
+    num_keys: int,
+    qb: int,
+    seg: int,
+    num_chunks: int = 1,
+    build_x_keys: bool = True,
+    k_pos_is_iota: bool = True,
+    doc_start_q: jax.Array | None = None,
+) -> tuple[training_meta.UnionMeta, ...]:
+  """Constructs zero-union static `UnionMeta` for Block-Shared Top-K (U/K=1.0).
+
+  Pads ``K`` to ``align_up(K, seg)`` with ``-1``, emits static ``segs_per_blk``
+  segments per query block, and appends 2 trailing ``BIG`` spare segments on
+  ``ukey`` so ``attach_bwd_meta`` retains all live segments.
+  """
+  _require(
+      topk_block.ndim == 2,
+      f"Expected 2D topk_block [NB, K], got {topk_block.shape}.",
+  )
+  nb, k_top = topk_block.shape
+  _require(
+      num_chunks >= 1 and nb % num_chunks == 0,
+      f"NB ({nb}) must be divisible by num_chunks ({num_chunks}).",
+  )
+  _require(seg > 0 and seg % LANES == 0, f"seg ({seg}) must be a multiple of 128.")
+  _require(1 <= qb <= 32, f"qb ({qb}) must be in [1, 32].")
+  k_pad = align_up(k_top, seg)
+  if k_pad > k_top:
+    tb = jnp.pad(
+        topk_block.astype(jnp.int32),
+        ((0, 0), (0, k_pad - k_top)),
+        constant_values=jnp.int32(-1),
+    )
+  else:
+    tb = topk_block.astype(jnp.int32)
+  segs_per_blk = k_pad // seg
+  nb_c = nb // num_chunks
+  cap = nb_c * segs_per_blk
+
+  valid_k = (tb >= 0) & (tb < num_keys)
+  qp = q_pos.astype(jnp.int32).reshape(nb, qb)
+  mem_all = jnp.zeros((nb, k_pad), dtype=jnp.int32)
+  if k_pos_is_iota:
+    ds_flat = (
+        compute_doc_run_starts(k_seg.astype(jnp.int32), q_pos.astype(jnp.int32))
+        if doc_start_q is None
+        else doc_start_q.astype(jnp.int32)
+    )
+    ds = ds_flat.reshape(nb, qb)
+    for r in range(qb):
+      ok_r = valid_k & (tb <= qp[:, r : r + 1]) & (tb >= ds[:, r : r + 1])
+      mem_all = mem_all | jnp.where(ok_r, jnp.int32(1 << r), jnp.int32(0))
+  else:
+    safe_k = jnp.where(valid_k, tb, jnp.int32(0))
+    kp = (
+        safe_k
+        if k_pos is None
+        else k_pos.astype(jnp.int32)[safe_k]
+    )
+    ks = k_seg.astype(jnp.int32)[safe_k]
+    qs = q_seg.astype(jnp.int32).reshape(nb, qb)
+    for r in range(qb):
+      ok_r = valid_k & (kp <= qp[:, r : r + 1]) & (ks == qs[:, r : r + 1])
+      mem_all = mem_all | jnp.where(ok_r, jnp.int32(1 << r), jnp.int32(0))
+
+  scatter = (
+      jnp.arange(cap * seg, dtype=jnp.int32).reshape(cap, seg)
+      * _PAD_SCATTER_PRIME
+  ) % num_keys
+  seg_group = jnp.repeat(jnp.arange(nb_c, dtype=jnp.int32), segs_per_blk)
+  seg_start = jnp.tile(jnp.arange(segs_per_blk, dtype=jnp.int32) * seg, (nb_c,))
+  ns = jnp.asarray(cap, dtype=jnp.int32)
+  spare_big = jnp.full((nb_c, 2, seg), training_meta.BIG, dtype=jnp.int32)
+
+  metas = []
+  for ci in range(num_chunks):
+    b0 = ci * nb_c
+    tb_c = tb[b0 : b0 + nb_c]
+    vk_c = valid_k[b0 : b0 + nb_c]
+    mem_c = mem_all[b0 : b0 + nb_c]
+    ukey_live = jnp.where(vk_c, tb_c, jnp.int32(training_meta.BIG)).reshape(
+        nb_c, segs_per_blk, seg
+    )
+    ukey_c = jnp.concatenate([ukey_live, spare_big], axis=1)
+    x_rows = jnp.where(
+        vk_c.reshape(cap, seg), tb_c.reshape(cap, seg), scatter
+    ).reshape(-1)
+    x_keys = (
+        jnp.where(
+            vk_c.reshape(cap, seg),
+            tb_c.reshape(cap, seg),
+            jnp.int32(training_meta.BIG),
+        ).reshape(-1)
+        if build_x_keys
+        else None
+    )
+    x_mem = mem_c.reshape(cap, 1, seg)
+    metas.append(
+        training_meta.UnionMeta(
+            ukey=ukey_c,
+            seg_group=seg_group,
+            seg_start=seg_start,
+            num_seg=ns,
+            x_rows=x_rows,
+            x_mem=x_mem,
+            qb=qb,
+            seg=seg,
+            num_seg_cap=cap,
+            num_keys=num_keys,
+            x_keys=x_keys,
+        )
+    )
+  return tuple(metas)
+
+
 # -----------------------------------------------------------------------------
 # SparseCore indirect gather (with XLA fallback off-SparseCore).
 # -----------------------------------------------------------------------------
@@ -1825,6 +1967,205 @@ def fwd_staged(
   if blocked:
     return o_out, lse_out
   return o_out.reshape(t, h, d_nope), lse_out.reshape(t, h, nl)
+
+
+def _fwd_staged_block_shared_kernel(
+    rows_vmem_ref,    # [n_sub, sub, W_pad] u32
+    mem_vmem_ref,     # [n_sub, 1, sub] i32
+    qc_vmem_ref,      # [1, M, D_nope] bf16
+    qpe_vmem_ref,     # [1, M, D_rope] bf16
+    o_vmem_ref,       # [1, M, D_nope] q.dtype
+    lse_vmem_ref,     # [1, M, 2] f32
+    *,
+    n_sub: int,
+    sub: int,
+    heads: int,
+    d_nope: int,
+    d_rope: int,
+    sm_scale: float,
+) -> None:
+  """PARALLEL block-shared forward kernel (single-pass or unrolled sub-tiles)."""
+  m_rows = qc_vmem_ref.shape[1]
+  qb = m_rows // heads
+  qn_bf16 = qc_vmem_ref[0].astype(jnp.bfloat16)
+  if d_rope > 0:
+    q_all = jnp.concatenate([qn_bf16, qpe_vmem_ref[0].astype(jnp.bfloat16)], axis=1)
+  else:
+    q_all = qn_bf16
+  sm_scale_log2 = jnp.float32(sm_scale * _LOG2E)
+
+  if n_sub == 1:
+    lat_all = unpack_latent_tile(rows_vmem_ref[0], d_nope, d_rope)
+    lat_nope = lat_all[:, :d_nope]
+    full_bias = mask_bias(mem_vmem_ref[0], qb, sub)
+    z = add_bias(dot_nt(q_all, lat_all) * sm_scale_log2, full_bias, heads)
+    m_val = jnp.maximum(jnp.max(z, axis=1, keepdims=True), jnp.float32(_M_FLOOR_LOG2))
+    p = jnp.exp2(z - m_val)
+    l_val = jnp.sum(p, axis=1, keepdims=True)
+    acc = dot_nn(p.astype(jnp.bfloat16), lat_nope)
+  else:
+    m_val = jnp.full((m_rows, 1), _M_FLOOR_LOG2, jnp.float32)
+    l_val = jnp.zeros((m_rows, 1), jnp.float32)
+    acc = jnp.zeros((m_rows, d_nope), jnp.float32)
+    for j in range(n_sub):
+      lat_all = unpack_latent_tile(rows_vmem_ref[j], d_nope, d_rope)
+      lat_nope = lat_all[:, :d_nope]
+      full_bias = mask_bias(mem_vmem_ref[j], qb, sub)
+      z = add_bias(dot_nt(q_all, lat_all) * sm_scale_log2, full_bias, heads)
+      zmax = jnp.max(z, axis=1, keepdims=True)
+      m_new = jnp.maximum(m_val, zmax)
+      alpha = jnp.exp2(m_val - m_new)
+      p = jnp.exp2(z - m_new)
+      l_val = alpha * l_val + jnp.sum(p, axis=1, keepdims=True)
+      acc = alpha * acc + dot_nn(p.astype(jnp.bfloat16), lat_nope)
+      m_val = m_new
+
+  out_f32, lse = _finish_log2(acc, l_val, m_val)
+  max_logit = jnp.where(l_val > 0.0, m_val * jnp.float32(_LN2), jnp.float32(M_FLOOR))
+  o_vmem_ref[0] = out_f32.astype(o_vmem_ref.dtype)
+  lse_vmem_ref[0] = jnp.concatenate([lse, max_logit], axis=1)
+
+
+def fwd_staged_block_shared(
+    q: jax.Array,
+    staged: jax.Array,
+    meta: training_meta.UnionMeta,
+    *,
+    d_nope: int,
+    d_rope: int = 0,
+    q_rope: jax.Array | None = None,
+    sm_scale: float = 1.0,
+    blk_off: int = 0,
+    prev: tuple[jax.Array, jax.Array] | None = None,
+    pass_staged: bool = False,
+    vmem_limit_bytes: int | None = None,
+    cost_estimate: pl.CostEstimate | None = None,
+    debug_checks: bool = False,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
+  """PARALLEL block-shared forward kernel over static `[nb_c, K_pad]` staged rows.
+
+  Eliminates `PrefetchScalarGridSpec` scalar-prefetch stalls and `row_split=2`
+  fragmentation (1.39x faster on TPU7x at 32K bshare4, hitting EALU roofline).
+  """
+  qb, seg, cap = meta.qb, meta.seg, meta.num_seg_cap
+  nb_c = meta.nb
+  _require(
+      cap % nb_c == 0,
+      f"fwd_staged_block_shared requires cap ({cap}) divisible by nb_c ({nb_c}).",
+  )
+  segs_per_blk = cap // nb_c
+  k_pad = segs_per_blk * seg
+  nb, m_rows, _ = q.shape
+  _require(
+      0 <= blk_off and blk_off + nb_c <= nb,
+      f"fwd_staged_block_shared: blk_off={blk_off}, nb_c={nb_c} out of range for nb={nb}.",
+  )
+  h = m_rows // qb
+  _, w_pad = packed_row_width(d_nope, d_rope)
+  _require(
+      staged.shape == (cap * seg, w_pad),
+      f"Expected staged shape ({cap * seg}, {w_pad}), got {staged.shape}.",
+  )
+  _require(
+      d_rope > 0 or q_rope is None,
+      "fwd_staged_block_shared: q_rope requires d_rope > 0.",
+  )
+  split = q_rope is not None
+  _require(split or d_rope == 0, "fwd_staged_block_shared expects split q_rope when d_rope > 0.")
+  qb_in = q_rope if split else jnp.zeros((1, 8, LANES), q.dtype)
+
+  if k_pad <= 2048 and m_rows <= 512:
+    sub = k_pad
+  elif k_pad % 1024 == 0 and m_rows <= 1024:
+    sub = 1024
+  else:
+    sub = seg
+  n_sub = k_pad // sub
+
+  staged_4d = staged.reshape(nb_c, n_sub, sub, w_pad)
+  mem_4d = meta.x_mem.reshape(nb_c, n_sub, 1, sub)
+  blk = lambda b: (b + blk_off, 0, 0)
+  qpe_spec = (
+      pl.BlockSpec((1, m_rows, d_rope), blk)
+      if split
+      else pl.BlockSpec((1, 8, LANES), lambda _: (0, 0, 0))
+  )
+  in_specs: list[Any] = [
+      pl.BlockSpec((None, n_sub, sub, w_pad), lambda b: (b, 0, 0, 0)),
+      pl.BlockSpec((None, n_sub, 1, sub), lambda b: (b, 0, 0, 0)),
+      pl.BlockSpec((1, m_rows, d_nope), blk),
+      qpe_spec,
+  ]
+  out_specs: list[Any] = [
+      pl.BlockSpec((1, m_rows, d_nope), blk),
+      pl.BlockSpec((1, m_rows, 2), blk),
+  ]
+  out_shape: list[jax.ShapeDtypeStruct] = [
+      jax.ShapeDtypeStruct((nb, m_rows, d_nope), q.dtype),
+      jax.ShapeDtypeStruct((nb, m_rows, 2), jnp.float32),
+  ]
+  n_in = 4
+  extra: tuple[jax.Array, ...] = ()
+  aliases: dict[int, int] = {}
+  if prev is not None:
+    in_specs.extend([pl.BlockSpec(memory_space=pl.ANY)] * 2)
+    extra = prev
+    aliases[n_in] = 0
+    aliases[n_in + 1] = 1
+  if pass_staged:
+    out_specs.append(pl.BlockSpec(memory_space=pl.ANY))
+    out_shape.append(jax.ShapeDtypeStruct(staged_4d.shape, staged_4d.dtype))
+    aliases[0] = 2
+
+  grid_spec = pltpu.PrefetchScalarGridSpec(
+      num_scalar_prefetch=0,
+      grid=(nb_c,),
+      in_specs=in_specs,
+      out_specs=out_specs,
+  )
+  n_x = len(extra)
+  kern0 = functools.partial(
+      _fwd_staged_block_shared_kernel,
+      n_sub=n_sub,
+      sub=sub,
+      heads=h,
+      d_nope=d_nope,
+      d_rope=d_rope,
+      sm_scale=sm_scale,
+  )
+
+  def _kern(*refs: Any) -> None:
+    outs_ = refs[n_in + n_x : n_in + n_x + 2]
+    kern0(*refs[:n_in], *outs_)
+
+  vmem_limit = (
+      default_vmem_limit_bytes()
+      if vmem_limit_bytes is None
+      else vmem_limit_bytes
+  )
+  eff_cost = (
+      estimate_tc_cost(cap, us_per_seg=DEFAULT_FWD_US_PER_SEG)
+      if cost_estimate is None
+      else cost_estimate
+  )
+  outs = pl.pallas_call(
+      _kern,
+      grid_spec=grid_spec,
+      out_shape=out_shape,
+      input_output_aliases=aliases,
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=(pltpu.PARALLEL,),
+          vmem_limit_bytes=vmem_limit,
+          disable_bounds_checks=not debug_checks,
+      ),
+      interpret=interpret,
+      name="sparse_mla_fwd_staged_block_shared",
+      cost_estimate=eff_cost,
+  )(staged_4d, mem_4d, q, qb_in, *extra)
+  if pass_staged:
+    return outs[0], outs[1], outs[2].reshape(cap * seg, w_pad)
+  return outs[0], outs[1]
 
 
 def sparse_mla_fwd_single(

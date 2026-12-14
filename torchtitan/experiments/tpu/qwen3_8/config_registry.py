@@ -769,7 +769,7 @@ def _with_qwen38_fp8(
     cfg.compile.scan_offload = ("layer_input", "layer_output")
   elif hbm_mode == "no_offload":
     cfg.compile.memory_policy = "tpu_selective"
-    cfg.compile.scan_offload = ()
+    cfg.compile.scan_offload = ("layer_input",)
     cfg.compile.scan_offload_min_bytes = 0
     cfg.compile.scan_offload_skip_last_layer_output = False
   elif hbm_mode == "save_gdn_core_hbm":
@@ -778,7 +778,7 @@ def _with_qwen38_fp8(
       cfg.compile.save_regions = (*cfg.compile.save_regions, "gated_delta.core")
   elif hbm_mode == "no_offload_save_gdn_core":
     cfg.compile.memory_policy = "tpu_selective"
-    cfg.compile.scan_offload = ()
+    cfg.compile.scan_offload = ("layer_input",)
     cfg.compile.scan_offload_min_bytes = 0
     cfg.compile.scan_offload_skip_last_layer_output = False
     if "gated_delta.core" not in cfg.compile.save_regions:

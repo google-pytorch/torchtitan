@@ -20,7 +20,7 @@
 # (resident in VMEM), applied to each f32 GMM tile before the bf16 rounding.
 # Imports: `relayout` is the unmodified copy `lineage_relayout`, and the fp8
 # check of `gmmv2_kernel.is_fp8` is inlined (`_is_fp8`).
-# Modified 2026-12-13 (RUN-ONLY ds-6k-glue-5): `Tiles.stream_w` keeps one
+# Modified 2026-12-13: `Tiles.stream_w` keeps one
 # expert weight buffer in VMEM and streams the next expert's weight into it one
 # tile_n column block at a time, as the current expert's last visit frees each
 # block, instead of double-buffering whole [F, D] weights. For the W1/W3 dX GEMM

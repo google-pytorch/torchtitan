@@ -42,6 +42,7 @@ def use_expert_parallel(
     paired_grouped_mm: bool | None = None,
     roe_3d_tokens: bool | None = None,
     roe_fp8_fused_combine: bool | None = None,
+    roe_fp8_fused_bwd_gather: bool | None = None,
     roe_reduce_block_size: int | None = None,
     roe_sorted_row_scales: bool | None = None,
     router_vpu_gather: bool | None = None,
@@ -115,6 +116,10 @@ def use_expert_parallel(
       ``None`` preserves the recipe's routers.
     roe_fp8_fused_combine: Optional override for fusing W2 and the RoE
       unsort-reduce (``TpuAllToAllTokenDispatcher.Config.roe_fp8_fused_combine``);
+      ``None`` preserves the dispatcher's setting.
+    roe_fp8_fused_bwd_gather: Optional override for fusing the combine's
+      backward row gather into the W2 backward kernel
+      (``TpuAllToAllTokenDispatcher.Config.roe_fp8_fused_bwd_gather``);
       ``None`` preserves the dispatcher's setting.
   """
   if ep_degree > 1 and router_vpu_gather is not None:
@@ -207,6 +212,8 @@ def use_expert_parallel(
           derive_kwargs["roe_3d_tokens"] = roe_3d_tokens
         if roe_fp8_fused_combine is not None:
           derive_kwargs["roe_fp8_fused_combine"] = roe_fp8_fused_combine
+        if roe_fp8_fused_bwd_gather is not None:
+          derive_kwargs["roe_fp8_fused_bwd_gather"] = roe_fp8_fused_bwd_gather
         if roe_reduce_block_size is not None:
           derive_kwargs["roe_reduce_block_size"] = roe_reduce_block_size
         if roe_sorted_row_scales is not None:
@@ -255,6 +262,9 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       paired_grouped_mm=getattr(tpu_cfg, "ep_paired_grouped_mm", None),
       roe_3d_tokens=getattr(tpu_cfg, "ep_roe_3d_tokens", None),
       roe_fp8_fused_combine=getattr(tpu_cfg, "ep_roe_fp8_fused_combine", None),
+      roe_fp8_fused_bwd_gather=getattr(
+          tpu_cfg, "ep_roe_fp8_fused_bwd_gather", None
+      ),
       roe_reduce_block_size=getattr(tpu_cfg, "ep_roe_reduce_block_size", None),
       roe_sorted_row_scales=getattr(
           tpu_cfg, "ep_roe_sorted_row_scales", None

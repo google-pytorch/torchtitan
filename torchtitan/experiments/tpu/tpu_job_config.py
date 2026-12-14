@@ -88,6 +88,10 @@ class TPUConfig:
   # scale_before_down_proj, 3D tokens; each top-k add rounds to BF16, so values
   # change slightly). None keeps the dispatcher's setting (default: separate).
   ep_roe_fp8_fused_combine: bool | None = None
+  # With ep_roe_fp8_fused_combine: True fuses the combine's backward row gather
+  # into the W2 backward kernel (dY scaled per 256-row tile; changes numerics
+  # slightly). None keeps the dispatcher's setting (default: separate gather).
+  ep_roe_fp8_fused_bwd_gather: bool | None = None
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

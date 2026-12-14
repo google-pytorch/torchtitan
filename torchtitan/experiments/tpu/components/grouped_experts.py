@@ -110,7 +110,8 @@ class RoeFusedCombine(NamedTuple):
     ``token_indices``/``start_count``/``sorted_tokens`` are the RoE window's
     sorted tokens, row start and count, and ascending tokens; the output has
     ``num_out_tokens`` rows. ``gather_block_size`` is the backward's row
-    gather block (`roe_unsort_reduce`'s).
+    gather block (`roe_unsort_reduce`'s). ``fused_bwd_gather`` fuses that
+    gather into the W2 backward kernel (`swiglu_rs_w2_bwd_gather`).
     """
 
     token_indices: torch.Tensor
@@ -118,6 +119,7 @@ class RoeFusedCombine(NamedTuple):
     sorted_tokens: torch.Tensor
     num_out_tokens: int
     gather_block_size: int
+    fused_bwd_gather: bool = False
 
 
 class TpuGroupedExperts(GroupedExperts):
@@ -860,6 +862,7 @@ class TpuGroupedExperts(GroupedExperts):
                 fp8_combine.sorted_tokens,
                 num_out_tokens=fp8_combine.num_out_tokens,
                 gather_block_size=fp8_combine.gather_block_size,
+                fused_bwd_gather=fp8_combine.fused_bwd_gather,
                 dlhs_tiling=dlhs_tiling,
                 drhs_tiling=drhs_tiling,
                 use_gmm_v2=self.fp8_use_gmm_v2,

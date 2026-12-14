@@ -963,6 +963,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # round-trip HBM. The top-k sum rounds to BF16 after each add (not one
     # FP32 sum), so values change slightly; the backward is unchanged.
     roe_fp8_fused_combine: bool = False
+    # With roe_fp8_fused_combine: run the combine's backward row gather inside
+    # the W2 dgrad kernel (Lineage's linear_bwd_gather,
+    # `swiglu_rs_w2_bwd_gather`), so the gathered dY rows never round-trip
+    # HBM. dY is quantized to e5m2 per 256-row tile (power-of-two scale)
+    # instead of per row / per column, so gradients change slightly.
+    roe_fp8_fused_bwd_gather: bool = False
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
     # values up to FP32 summation order: combine's argsort orders each token's
@@ -1048,6 +1054,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_fp8_fused_combine = config.roe_fp8_fused_combine
     if self.roe_fp8_fused_combine and self.roe_3d_tokens is not True:
       raise ValueError("roe_fp8_fused_combine requires roe_3d_tokens=True")
+    self.roe_fp8_fused_bwd_gather = config.roe_fp8_fused_bwd_gather
+    if self.roe_fp8_fused_bwd_gather and not self.roe_fp8_fused_combine:
+      raise ValueError("roe_fp8_fused_bwd_gather requires roe_fp8_fused_combine")
     self.reuse_inverse_perm = config.reuse_inverse_perm
     self.bf16_combine = config.bf16_combine
     self.ragged_uninitialized_buffers = config.ragged_uninitialized_buffers
@@ -2624,6 +2633,7 @@ class TpuRoutedExperts(RoutedExperts):
           metadata.tokens,
           metadata.num_global_tokens,
           metadata.gather_block_size,
+          self.token_dispatcher.roe_fp8_fused_bwd_gather,
       )
     routed_output_RD = self.ep_experts_stage(
         routed_input_RD,

@@ -723,9 +723,12 @@ def _run_e4m3_token_all_gather(device, rank, world_size):
     want = ((global_x.float() / scale).to(torch.float8_e4m3fn).float() * scale)
     torch.testing.assert_close(gathered, want.to(torch.bfloat16), rtol=0, atol=0)
     assert torch.equal(gathered[1], torch.zeros_like(gathered[1]))
-    # e4m3 keeps 3 mantissa bits: at most 2^-4 relative error per element.
+    # e4m3 keeps 3 mantissa bits: at most 2^-4 relative error per element,
+    # plus half the subnormal step (2^-9 * scale) for elements below
+    # 2^-6 * scale, which e4m3 stores as subnormals.
     err = (gathered.float() - global_x.float()).abs()
-    assert bool((err <= global_x.float().abs() * 2**-4 + 1e-30).all())
+    bound = global_x.float().abs() * 2**-4 + scale * 2**-10
+    assert bool((err <= bound).all())
 
     # Backward is the BF16 all-gather's: reduce-scatter of the gradient.
     torch.manual_seed(300)

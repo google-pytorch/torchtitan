@@ -467,6 +467,74 @@ class TestMoE(unittest.TestCase):
         self.assertNotIn("Ring-of-Experts", msg)
         self.assertNotIn("transport", msg)
 
+    def test_set_moe_sharding_config_ep_off_replicated_inner_experts(self):
+        moe_config = make_moe_config(
+            dim=16,
+            hidden_dim=8,
+            router=make_router_config(
+                dim=16,
+                num_experts=4,
+                gate_param_init={"weight": nn.init.zeros_},
+                score_func=Sigmoid.Config(),
+                top_k=2,
+            ),
+            routed_experts=make_routed_experts_config(
+                dim=16,
+                hidden_dim=8,
+                num_experts=4,
+                top_k=2,
+                param_init={},
+            ),
+        )
+        set_moe_sharding_config(moe_config, enable_ep=False, enable_sp=False)
+        state_shardings = (
+            moe_config.routed_experts.inner_experts.sharding_config.state_shardings
+        )
+        self.assertEqual(set(state_shardings), {"w1_EFD", "w2_EDF", "w3_EFD"})
+        for placement in state_shardings.values():
+            self.assertEqual(
+                _per_axis_types(placement),
+                {
+                    MeshAxisName.DP: spmd.R,
+                    MeshAxisName.CP: spmd.R,
+                    MeshAxisName.TP: spmd.R,
+                },
+            )
+
+    def test_gpt_oss_debug_model_parallelizes_with_ep1(self):
+        import torch.distributed as dist
+        from torch.distributed.tensor import DTensor
+        from torchtitan.distributed.parallel_dims import ParallelDims
+        from torchtitan.models.gpt_oss.config_registry import gpt_oss_debugmodel
+
+        cfg = gpt_oss_debugmodel(seq_len=32)
+        created_group = not dist.is_initialized()
+        if created_group:
+            dist.init_process_group(
+                "gloo", store=dist.HashStore(), rank=0, world_size=1
+            )
+        try:
+            parallel_dims = ParallelDims.from_config(cfg.parallelism, 1)
+            parallel_dims.build_mesh("cpu")
+            with torch.device("meta"):
+                model = cfg.model_spec.model.build()
+            cfg.model_spec.parallelize_fn(
+                model,
+                parallel_dims=parallel_dims,
+                training=cfg.training,
+                parallelism=cfg.parallelism,
+                compile_config=cfg.compile,
+                ac_config=cfg.activation_checkpoint,
+                dump_folder="",
+            )
+            self.assertIsInstance(
+                model.layers[0].moe.routed_experts.inner_experts.mlp1_weight_EGD,
+                DTensor,
+            )
+        finally:
+            if created_group:
+                dist.destroy_process_group()
+
 
 if __name__ == "__main__":
     unittest.main()

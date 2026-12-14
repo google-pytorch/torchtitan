@@ -32,9 +32,10 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     seen = {}
 
     def fake_fp8_forward(
-        x, w1, w2, w3, sizes, row_scale_R=None, fp8_combine=None
+        x, w1, w2, w3, sizes, row_scale_R=None, fp8_lhs_rows=None,
+        fp8_combine=None,
     ):
-      assert fp8_combine is None
+      assert fp8_lhs_rows is None and fp8_combine is None
       del w1, w2, w3, sizes
       seen["row_scale"] = row_scale_R
       return torch.zeros(x.shape[0], 256, dtype=torch.bfloat16)
@@ -127,9 +128,10 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     seen = {}
 
     def fake_fp8_forward(
-        x, w1, w2, w3, sizes, row_scale_R=None, fp8_combine=None
+        x, w1, w2, w3, sizes, row_scale_R=None, fp8_lhs_rows=None,
+        fp8_combine=None,
     ):
-      assert fp8_combine is None
+      assert fp8_lhs_rows is None and fp8_combine is None
       del w1, w2, w3, row_scale_R
       seen["rows"], seen["sizes"] = x.shape[0], sizes.tolist()
       seen["tail"] = x[512:].float().abs().max().item()
@@ -199,9 +201,10 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     seen = {}
 
     def fake_fp8_forward(
-        x, w1, w2, w3, sizes, row_scale_R=None, fp8_combine=None
+        x, w1, w2, w3, sizes, row_scale_R=None, fp8_lhs_rows=None,
+        fp8_combine=None,
     ):
-      assert fp8_combine is None
+      assert fp8_lhs_rows is None and fp8_combine is None
       del w1, w2, w3, sizes, row_scale_R
       seen["rows"] = x.shape[0]
       return torch.zeros(x.shape[0], 256, dtype=torch.bfloat16)

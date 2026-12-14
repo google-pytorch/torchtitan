@@ -1020,6 +1020,88 @@ _fp8_paired_pre_fwd.register_autograd(
 )
 
 
+def unpack_e4m3_rows(packed: jax.Array) -> jax.Array:
+    """``token_dispatcher._quantize_rows_packed``'s BF16 view -> e4m3 ``[M, K]``.
+
+    ``packed [M, K // 2]`` (any trailing shape with that size) holds row
+    column ``j`` in its low byte and column ``j + K // 2`` in its high byte,
+    with the high byte's low 7 bits flipped (see `_quantize_rows_packed`).
+    """
+    u16 = jax.lax.bitcast_convert_type(packed.reshape(packed.shape[0], -1), jnp.uint16)
+    hi = u16 >> 8
+    hi = jnp.where((hi & 0x7F) == 0, hi & 0x80, hi ^ 0x7F)
+    halves = [(u16 & 0xFF).astype(jnp.uint8), hi.astype(jnp.uint8)]
+    return jax.lax.bitcast_convert_type(jnp.concatenate(halves, axis=1), FWD_DTYPE)
+
+
+@pallas.jax_op("tt_experts::fp8_paired_grouped_mm_direct")
+def _fp8_paired_direct_fwd(
+    lhs: jax.Array,
+    lhs_packed: jax.Array,
+    lhs_scale: jax.Array,
+    rhs_a: jax.Array,
+    rhs_b: jax.Array,
+    rhs_q: jax.Array,
+    rhs_scale: jax.Array,
+    group_sizes: jax.Array,
+    fwd_tm: int,
+    fwd_tk: int,
+    fwd_tn: int,
+    dlhs_tm: int,
+    dlhs_tk: int,
+    dlhs_tn: int,
+    drhs_tm: int,
+    drhs_tk: int,
+    drhs_tn: int,
+    use_gmm_v2: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`_fp8_paired_pre_fwd` on lhs given as its e4m3 bytes and row scales.
+
+    ``lhs`` is not read: it is only the autograd input that dX goes to.
+    ``(lhs_packed, lhs_scale)`` are what `_quantize(lhs, axis=1)` would give
+    (bit-identical: ``lhs`` is their dequantization, same absmax formula).
+    """
+    del lhs, rhs_a, rhs_b, dlhs_tm, dlhs_tk, dlhs_tn, drhs_tm, drhs_tk, drhs_tn
+    lhs_q = unpack_e4m3_rows(lhs_packed)
+    out = fp8_gmm_fwd_quantized(
+        lhs_q,
+        lhs_scale,
+        _from_i8(rhs_q),
+        rhs_scale,
+        group_sizes,
+        (fwd_tm, fwd_tk, fwd_tn),
+        jnp.bfloat16,
+        use_gmm_v2=bool(use_gmm_v2),
+    )
+    return out, _to_i8(lhs_q), lhs_scale
+
+
+def _paired_direct_setup_context(ctx, inputs, output):
+    _, _, _, _, _, rhs_q, rhs_scale, group_sizes, *static = inputs
+    _, lhs_q, lhs_scale = output
+    ctx.mark_non_differentiable(lhs_q, lhs_scale)
+    ctx.save_for_backward(lhs_q, lhs_scale, rhs_q, rhs_scale, group_sizes)
+    ctx.num_static = len(static)
+    # Drop the forward tiling.
+    ctx.bwd_tilings = tuple(static[3:])
+
+
+def _paired_direct_backward(ctx, grad_out, *unused_residual_grads):
+    del unused_residual_grads
+    grad_lhs, grad_a, grad_b = _fp8_paired_grouped_mm_bwd(
+        grad_out, *ctx.saved_tensors, *ctx.bwd_tilings
+    )
+    # lhs, lhs_packed, lhs_scale, rhs_a, rhs_b, rhs_q, rhs_scale, group_sizes.
+    return (grad_lhs, None, None, grad_a, grad_b, None, None, None) + (
+        None,
+    ) * ctx.num_static
+
+
+_fp8_paired_direct_fwd.register_autograd(
+    _paired_direct_backward, setup_context=_paired_direct_setup_context
+)
+
+
 @pallas.jax_op("tt_experts::fp8_swiglu_grouped_mm_pre")
 def _fp8_swiglu_pre_fwd(
     gate_up: jax.Array,
@@ -1690,6 +1772,7 @@ def fp8_paired_segment_matmul_pallas_2d(
     rhs_q: torch.Tensor | None = None,
     rhs_scale: torch.Tensor | None = None,
     use_gmm_v2: bool = False,
+    lhs_rows: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
     """``(lhs @ rhs_a, lhs @ rhs_b)`` per expert as one FP8 GEMM over ``[a | b]``.
 
@@ -1698,8 +1781,23 @@ def fp8_paired_segment_matmul_pallas_2d(
     ``fused_lhs_quant`` the forward GEMM quantizes lhs in-kernel (GMM v2).
     ``rhs_q``/``rhs_scale``, from `prequantize_weight_shard` on ``[a | b]``,
     replace quantizing ``[a | b]``; ``rhs_a``/``rhs_b`` then only carry the
-    weight gradients.
+    weight gradients. ``lhs_rows`` (pre-quantized weights only), lhs's packed
+    e4m3 bytes and FP32 row scales from the token all-gather, replaces
+    quantizing lhs; lhs then only carries dX.
     """
+    if lhs_rows is not None:
+        assert rhs_q is not None and not fused_lhs_quant
+        out, *_ = _fp8_paired_direct_fwd(
+            lhs,
+            *lhs_rows,
+            rhs_a,
+            rhs_b,
+            rhs_q,
+            rhs_scale,
+            _int32(group_sizes),
+            *_static(fwd_tiling, dlhs_tiling, drhs_tiling, use_gmm_v2),
+        )
+        return out.chunk(2, dim=-1) if split else out
     if rhs_q is not None:
         out, *_ = _fp8_paired_pre_fwd(
             lhs,

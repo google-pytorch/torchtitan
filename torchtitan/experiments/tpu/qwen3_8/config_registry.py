@@ -1021,6 +1021,84 @@ def qwen38_2_4t_a95b_fp8_w4_efsdp_rs_fp8pin_gdn128_32k_bal():
   return cfg
 
 
+def qwen38_2_4t_a95b_fp8_w4b_rmsnorm2d_32k_bal():
+  """Wave 4b: efsdp_rs + keep_attn + rms_norm_gated_2d_io + 48 MiB FP8 quant VMEM."""
+  cfg = qwen38_2_4t_a95b_fp8_w3_efsdp_rs_32k_bal()
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_RMS_NORM_GATED_2D_IO": "1",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w4b_barriers0_32k_bal():
+  """Wave 4b: rmsnorm2d + 48 MiB VMEM + TT_SCAN_MOE_PIPELINE_BARRIERS=0 (unlock EP/GDN overlap)."""
+  cfg = qwen38_2_4t_a95b_fp8_w4b_rmsnorm2d_32k_bal()
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_SCAN_MOE_PIPELINE_BARRIERS": "0",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w4b_barriers1_32k_bal():
+  """Wave 4b: rmsnorm2d + 48 MiB VMEM + TT_SCAN_MOE_PIPELINE_BARRIERS=1 (fwd-only barriers)."""
+  cfg = qwen38_2_4t_a95b_fp8_w4b_rmsnorm2d_32k_bal()
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_SCAN_MOE_PIPELINE_BARRIERS": "1",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w4b_tierA_32k_bal():
+  """Wave 4b Tier A (convergence-safe): efsdp_rs + keep_attn + rmsnorm2d + 48 MiB VMEM."""
+  cfg = _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_bal(),
+      dense_mode="attn",
+      fp8_grad_weight=False,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      dual_sc_layout_pin="outer",
+      dual_sc_pin_ops=("ag", "ep_rs", "efsdp_rs"),
+      dual_sc_ep_core_id=0,
+      dual_sc_fsdp_core_id=1,
+      fsdp_group_sizes_auto=True,
+      hbm_mode="keep_attn",
+      scheduler_smem_limit=115,
+  )
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_RMS_NORM_GATED_2D_IO": "1",
+  }
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w4b_8k_32k_bal():
+  """Wave 4b 8K context champion: efsdp_rs + keep_attn + rmsnorm2d + 48 MiB VMEM."""
+  cfg = _with_qwen38_fp8(
+      qwen38_2_4t_a95b_bf16_champ_32k_8k_bal(),
+      dense_mode="all",
+      fp8_grad_weight=True,
+      gather_quantized_dense=True,
+      quantize_token_all_gather=True,
+      fp8_lm_head=True,
+      fp8_lm_head_block_size=2048,
+      dual_sc_layout_pin="outer",
+      dual_sc_pin_ops=("ag", "ep_rs", "efsdp_rs"),
+      dual_sc_ep_core_id=0,
+      dual_sc_fsdp_core_id=1,
+      fsdp_group_sizes_auto=True,
+      hbm_mode="keep_attn",
+      scheduler_smem_limit=115,
+  )
+  cfg.env_vars = {
+      **cfg.env_vars,
+      "TT_RMS_NORM_GATED_2D_IO": "1",
+  }
+  return cfg
+
+
 def qwen38_2_4t_a95b_fp8_w3_gdn_states_32k_bal():
   """Wave 3 Tier B full + GDN bwd_natural_layout=states (v7x transpose fix)."""
   cfg = qwen38_2_4t_a95b_fp8_w3_sc_swap_32k_bal()

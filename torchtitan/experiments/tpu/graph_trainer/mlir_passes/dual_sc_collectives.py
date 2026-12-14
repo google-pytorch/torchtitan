@@ -1129,6 +1129,8 @@ def _rewrite_dual_sc_collectives_ir(
         stats["ep_sized_non_ep"] += 1
       ep_rs_override = os.environ.get("TT_DUAL_SC_EP_RS_CORE_ID", "").strip().lower()
       if is_ep:
+        if op_kind == "reduce_scatter" and ep_rs_override == "unpin":
+          continue
         if op_kind == "reduce_scatter" and ep_rs_override == "both":
           core_ids = [0, 1]
           core_id_mutability = True

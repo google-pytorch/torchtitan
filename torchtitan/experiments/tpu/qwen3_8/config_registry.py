@@ -1267,8 +1267,8 @@ def qwen38_2_4t_a95b_fp8_w4c_bwd_ag_lr1e5_32k_bal():
   return cfg
 
 
-def _w5b_base(hbm_mode: str = "keep_attn"):
-  """Wave 5b base: k1 champion (rmsnorm2dv2 + fp8pin + efsdp_rs) + configurable hbm_mode."""
+def _w5b_base(hbm_mode: str = "keep_attn", *, fp8_bwd_ag: bool = True, maxtext_sc_flags: bool = False):
+  """Wave 5b base: w1_w5a champion (16.87s, 78.85 GiB) + configurable hbm/SC flags."""
   cfg = _with_qwen38_fp8(
       qwen38_2_4t_a95b_bf16_champ_32k_bal(),
       dense_mode="all",
@@ -1283,18 +1283,46 @@ def _w5b_base(hbm_mode: str = "keep_attn"):
       dual_sc_fsdp_core_id=1,
       fsdp_group_sizes_auto=True,
       hbm_mode=hbm_mode,
-      scheduler_smem_limit=115,
+      scheduler_smem_limit=94 if maxtext_sc_flags else 115,
   )
-  cfg.env_vars = {
+  env = {
       **cfg.env_vars,
       "TT_RMS_NORM_GATED_2D_IO": "1",
       "TT_DUAL_SC_LAYOUT_PIN_FP8": "1",
   }
+  if fp8_bwd_ag:
+    env["TT_FP8_BWD_TOKEN_AG"] = "1"
+  cfg.env_vars = env
+  if maxtext_sc_flags:
+    cfg.libtpu_init_flags = tpu_flags.merge_flags(
+        cfg.libtpu_init_flags,
+        {
+            "xla_tpu_enable_sparse_core_collective_offload_all_gather": "true",
+            "xla_tpu_enable_sparse_core_collective_offload_2d_all_gather": "true",
+            "xla_tpu_enable_sparse_core_collective_offload_reduce_scatter": "true",
+            "xla_tpu_enable_sparse_core_collective_offload_nd_reduce_scatter": "true",
+            "xla_tpu_enable_sparse_core_collective_offload_all_reduce": "true",
+            "xla_tpu_enable_concurrent_sparse_core_offloading": "true",
+            "xla_tpu_use_single_sparse_core_for_all_gather_offload": "false",
+            "xla_tpu_use_single_sparse_core_for_reduce_scatter_offload": "false",
+            "xla_tpu_use_single_sparse_core_for_all_reduce_offload": "false",
+            "xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes": "250000",
+            "xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes": "250000",
+            "xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes": "2000000",
+            "xla_tpu_enable_sparse_core_reduce_scatter_v2": "true",
+            "xla_tpu_enable_sparse_core_hierarchical_reduce_scatter": "true",
+            "xla_tpu_enable_sparse_core_hierarchical_all_reduce": "true",
+            "xla_tpu_disable_sparse_core_collective_offload_remover": "true",
+            "xla_tpu_overlap_compute_collective_tc": "true",
+            "xla_tpu_scoped_vmem_limit_kib": "65472",
+            "xla_jf_rematerialization_percent_shared_memory_limit": "100",
+        },
+    )
   return cfg
 
 
 def qwen38_2_4t_a95b_fp8_w5b_nooff_32k_bal():
-  """Wave 5b: zero host offload (tpu_selective) on k1 champion."""
+  """Wave 5b: zero host offload (tpu_selective) on w1_w5a champion (16.87s)."""
   return _w5b_base(hbm_mode="no_offload")
 
 
@@ -1322,8 +1350,22 @@ def qwen38_2_4t_a95b_fp8_w5b_eprs_both_32k_bal():
   return cfg
 
 
-def qwen38_2_4t_a95b_fp8_w5b_combo_32k_bal():
-  """Wave 5b combo: no_offload + save_gdn_core + EP RS on SC1."""
-  cfg = _w5b_base(hbm_mode="no_offload_save_gdn_core")
+def qwen38_2_4t_a95b_fp8_w5b_mtflags_unpin_32k_bal():
+  """Wave 5b: MaxText concurrent SC flags + unpinned EP RS + zero host offload."""
+  cfg = _w5b_base(hbm_mode="no_offload", maxtext_sc_flags=True)
+  cfg.env_vars = {**cfg.env_vars, "TT_DUAL_SC_EP_RS_CORE_ID": "unpin"}
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w5b_mtflags_sc1_32k_bal():
+  """Wave 5b: MaxText concurrent SC flags + EP RS on SC1 + zero host offload + save_gdn_core."""
+  cfg = _w5b_base(hbm_mode="no_offload_save_gdn_core", maxtext_sc_flags=True)
   cfg.env_vars = {**cfg.env_vars, "TT_DUAL_SC_EP_RS_CORE_ID": "1"}
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w5b_combo_32k_bal():
+  """Wave 5b combo: MaxText concurrent SC flags + unpinned EP RS + no_offload + save_gdn_core."""
+  cfg = _w5b_base(hbm_mode="no_offload_save_gdn_core", maxtext_sc_flags=True)
+  cfg.env_vars = {**cfg.env_vars, "TT_DUAL_SC_EP_RS_CORE_ID": "unpin"}
   return cfg

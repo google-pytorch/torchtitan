@@ -1542,3 +1542,110 @@ def qwen38_2_4t_a95b_fp8_w7_lineage_v2_lr1e5_32k_bal():
   for pg in cfg.optimizer.param_groups:
     pg.optimizer_kwargs["lr"] = 1e-5
   return cfg
+
+
+_W8_NOLHLS_FLAGS = {
+    # Disable latency_hiding_layer_scheduler: LHLS trapped EP RS/AG call-done
+    # onto single MoE ops (exposing ~2.76 s/step in v1_w7_lineage_v2 & w1_w5a).
+    "xla_tpu_enable_latency_hiding_layer_scheduler": "false",
+    "xla_tpu_sparse_core_all_gather_latency_multiplier": "6",
+    "xla_tpu_sparse_core_reduce_scatter_latency_multiplier": "6",
+    "xla_tpu_enable_sparse_core_offload_queuing_in_lhs": "true",
+    "xla_tpu_enable_sparse_core_collective_aggregator": "true",
+    "xla_tpu_enable_ici_rs_pipelining": "true",
+    "xla_tpu_enable_3d_reduce_scatter_decomposer": "false",
+    "xla_tpu_aggressive_opt_barrier_removal": "false",
+    "xla_tpu_scoped_vmem_limit_kib": "65472",
+    "xla_tpu_enable_sublane_major_scaling_bitcast_fusion": "false",
+    "xla_tpu_disable_sparse_core_collective_offload_remover": "true",
+}
+
+
+def qwen38_2_4t_a95b_fp8_w8_lin_nolhls_32k_bal():
+  """Wave 8a: Lineage gmmv2 v2 + NO-LHLS + lat=6/6 + GDN bwd_layout=states."""
+  cfg = qwen38_2_4t_a95b_fp8_w7_lineage_v2_32k_bal()
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags, _W8_NOLHLS_FLAGS
+  )
+  cfg.env_vars = {**cfg.env_vars, "TT_FUSED_GDN_BWD_LAYOUT": "states"}
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w8_lin_nolhls_offlo_32k_bal():
+  """Wave 8b: Lineage gmmv2 v2 + NO-LHLS + layer_output-only offload."""
+  cfg = qwen38_2_4t_a95b_fp8_w8_lin_nolhls_32k_bal()
+  cfg.compile.scan_offload = ("layer_output",)
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w8_lin_nolhls_nooff_32k_bal():
+  """Wave 8c: Lineage gmmv2 v2 + NO-LHLS + zero host offload (smem=92, remat=100)."""
+  cfg = qwen38_2_4t_a95b_fp8_w7_lineage_v2_nooff_32k_bal()
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags,
+      _W8_NOLHLS_FLAGS,
+      {
+          "xla_tpu_scheduler_percent_shared_memory_limit": "92",
+          "xla_jf_rematerialization_percent_shared_memory_limit": "100",
+      },
+  )
+  cfg.env_vars = {**cfg.env_vars, "TT_FUSED_GDN_BWD_LAYOUT": "states"}
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w8_w5a_nolhls_32k_bal():
+  """Wave 8d: w1_w5a (non-Lineage champ) + NO-LHLS + lat=6/6 + GDN states."""
+  cfg = _w5b_base(hbm_mode="keep_attn", fp8_bwd_ag=True, maxtext_sc_flags=False)
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags, _W8_NOLHLS_FLAGS
+  )
+  cfg.env_vars = {**cfg.env_vars, "TT_FUSED_GDN_BWD_LAYOUT": "states"}
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w8_lin_nolhls_conc_32k_bal():
+  """Wave 8e: Lineage v2 + NO-LHLS + concurrent dual-SC (keeping 16KB min & EP->SC0)."""
+  cfg = qwen38_2_4t_a95b_fp8_w8_lin_nolhls_32k_bal()
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags,
+      {
+          "xla_tpu_enable_concurrent_sparse_core_offloading": "true",
+          "xla_tpu_use_single_sparse_core_for_all_gather_offload": "false",
+          "xla_tpu_use_single_sparse_core_for_reduce_scatter_offload": "false",
+          "xla_tpu_use_single_sparse_core_for_all_reduce_offload": "false",
+          "xla_tpu_scheduler_percent_shared_memory_limit": "92",
+          "xla_jf_rematerialization_percent_shared_memory_limit": "100",
+      },
+  )
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w8_lin_nolhls_smem92_32k_bal():
+  """Wave 8f: Lineage v2 + NO-LHLS + Lineage smem=92 / remat=100."""
+  cfg = qwen38_2_4t_a95b_fp8_w8_lin_nolhls_32k_bal()
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags,
+      {
+          "xla_tpu_scheduler_percent_shared_memory_limit": "92",
+          "xla_jf_rematerialization_percent_shared_memory_limit": "100",
+      },
+  )
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w8_lin_nolhls_8k_32k_bal():
+  """Wave 8g: 8K context Lineage v2 + NO-LHLS + lat=6/6 + GDN states."""
+  cfg = qwen38_2_4t_a95b_fp8_w7_lineage_v2_8k_32k_bal()
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags, _W8_NOLHLS_FLAGS
+  )
+  cfg.env_vars = {**cfg.env_vars, "TT_FUSED_GDN_BWD_LAYOUT": "states"}
+  return cfg
+
+
+def qwen38_2_4t_a95b_fp8_w8_lin_nolhls_lr1e5_32k_bal():
+  """Wave 8h: 30-step convergence (lr=1e-5) Lineage v2 + NO-LHLS."""
+  cfg = qwen38_2_4t_a95b_fp8_w8_lin_nolhls_32k_bal()
+  for pg in cfg.optimizer.param_groups:
+    pg.optimizer_kwargs["lr"] = 1e-5
+  return cfg

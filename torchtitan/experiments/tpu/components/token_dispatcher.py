@@ -84,6 +84,9 @@ logger = logging.getLogger(__name__)
 EpTransport = Literal[
     "all_to_all", "ragged_all_to_all", "ring_of_experts", "auto"
 ]
+# `roe_fp8_fused_combine`: "off"; "fwd" fuses W2 with the RoE unsort-reduce;
+# "fwd_bwd" also fuses the combine's backward row gather into W2's dgrad.
+RoeFusedCombineMode = Literal["off", "fwd", "fwd_bwd"]
 
 
 def _is_tracing(tensor: torch.Tensor) -> bool:
@@ -961,8 +964,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # RoE unsort-reduce as one kernel (Lineage's linear_combine_fwd,
     # `fp8_swiglu_combine_pallas_2d`), so the expert output rows never
     # round-trip HBM. The top-k sum rounds to BF16 after each add (not one
-    # FP32 sum), so values change slightly; the backward is unchanged.
-    roe_fp8_fused_combine: bool = False
+    # FP32 sum), so values change slightly; the backward is unchanged ("fwd").
+    roe_fp8_fused_combine: RoeFusedCombineMode = "off"
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
     # values up to FP32 summation order: combine's argsort orders each token's
@@ -1046,7 +1049,17 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_3d_tokens = config.roe_3d_tokens
     self.roe_sorted_row_scales = config.roe_sorted_row_scales
     self.roe_fp8_fused_combine = config.roe_fp8_fused_combine
-    if self.roe_fp8_fused_combine and self.roe_3d_tokens is not True:
+    if self.roe_fp8_fused_combine not in get_args(RoeFusedCombineMode):
+      raise ValueError(
+          "roe_fp8_fused_combine must be one of"
+          f" {get_args(RoeFusedCombineMode)}, got {self.roe_fp8_fused_combine!r}"
+      )
+    if self.roe_fp8_fused_combine == "fwd_bwd":
+      raise ValueError(
+          "roe_fp8_fused_combine='fwd_bwd' needs the fused backward row gather,"
+          " which this build does not have; use 'fwd'"
+      )
+    if self.roe_fp8_fused_combine != "off" and self.roe_3d_tokens is not True:
       raise ValueError("roe_fp8_fused_combine requires roe_3d_tokens=True")
     self.reuse_inverse_perm = config.reuse_inverse_perm
     self.bf16_combine = config.bf16_combine
@@ -1845,6 +1858,14 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           | TpuEpDispatchMetadata
       ),
   ]:
+    if self.roe_fp8_fused_combine != "off":
+      # Only the pure-SparseCore/TensorCore pipeline's TC stage
+      # (`ep_gather_experts_reduce_stage`) fuses the combine; every path that
+      # comes here would silently run the separate W2 and combine.
+      raise ValueError(
+          "roe_fp8_fused_combine runs only under the MoE pipeline's pure"
+          " SparseCore/TensorCore mode (TT_SCAN_MOE_PIPELINE=3)"
+      )
     if self.ep_mesh is None and self.reuse_inverse_perm:
       # `reuse_inverse_perm`: carry the inverse permutation to combine.
       (
@@ -2613,7 +2634,7 @@ class TpuRoutedExperts(RoutedExperts):
         )
     )
     fp8_combine = None
-    if self.token_dispatcher.roe_fp8_fused_combine:
+    if self.token_dispatcher.roe_fp8_fused_combine != "off":
       if metadata.overflow is not None:
         raise NotImplementedError(
             "roe_fp8_fused_combine does not support ep_overflow_mode='chunked'"

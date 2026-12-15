@@ -41,7 +41,7 @@ def use_expert_parallel(
     pack_routing_all_gather: bool | None = None,
     paired_grouped_mm: bool | None = None,
     roe_3d_tokens: bool | None = None,
-    roe_fp8_fused_combine: bool | None = None,
+    roe_fp8_fused_combine: str | None = None,
     roe_reduce_block_size: int | None = None,
     roe_sorted_row_scales: bool | None = None,
     router_vpu_gather: bool | None = None,

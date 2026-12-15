@@ -1497,18 +1497,20 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       "tpu_config.ep_roe_3d_tokens": True,
       "tpu_config.ep_chunk_dw_fp32": False,
       "tpu_config.ep_scale_before_down_proj": True,
+      "compile.graph_split.enabled": False,
   }
 
   @parameterized.named_parameters(
-      ("tpu7x_4x8x8", "deepseek_v3_671b_fsdp_scan_ep16_4x8x8", 16),
-      ("v6e_proxy", "deepseek_v3_671b_proxy_scan_ep", 8),
+      ("tpu7x_4x8x8", "deepseek_v3_671b_fsdp_scan_ep16_4x8x8", 16, (3, 58)),
+      ("v6e_proxy", "deepseek_v3_671b_proxy_scan_ep", 8, (1, 3)),
   )
   def test_deepseek_v3_scan_ep_recipe_switches(
-      self, recipe: str, ep_degree: int
+      self, recipe: str, ep_degree: int, scan_segment_lengths: tuple[int, int]
   ) -> None:
     config = getattr(deepseek_v3_config_registry, recipe)()
 
     self.assertEqual(config.parallelism.expert_parallel_degree, ep_degree)
+    self.assertEqual(config.compile.scan_segment_lengths, scan_segment_lengths)
     for path, value in self._DSV3_SCAN_EP_SWITCHES.items():
       self.assertEqual(operator.attrgetter(path)(config), value, msg=path)
     assert config.model_spec is not None

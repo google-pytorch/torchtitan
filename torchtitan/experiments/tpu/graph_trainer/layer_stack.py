@@ -493,8 +493,12 @@ def _run_moe_pipelined_layers(
         if plan.pure_sc_tc:
             # Pure-SC || pure-TC 4-phase schedule:
             # Stage 2: mb0 pure-SC Dispatch AG || mb1 Attn + Router + Shared
-            x_all_a, scores_all_a, ids_all_a = routed.ep_dispatch_ag_stage(
-                normed_a, scores_a, ids_a
+            # `extra`: what the AG stage gathers beyond tokens, scores and ids
+            # (the e4m3 token scales with `roe_fp8_direct`), for the TC stage.
+            # The barriers tie it with the tokens so its gather stays in this
+            # stage.
+            x_all_a, scores_all_a, ids_all_a, *extra_a = (
+                routed.ep_dispatch_ag_stage(normed_a, scores_a, ids_a)
             )
             base_b, normed_b, scores_b, ids_b, counts_b = (
                 _run_attn_route_intercept(
@@ -502,23 +506,28 @@ def _run_moe_pipelined_layers(
                 )
             )
             if plan.barriers > 0:
-                x_all_a, scores_all_a, normed_b = _pipeline_barrier_tie(
-                    plan.barriers, x_all_a, scores_all_a, normed_b
+                x_all_a, scores_all_a, normed_b, *extra_a = (
+                    _pipeline_barrier_tie(
+                        plan.barriers, x_all_a, scores_all_a, normed_b, *extra_a
+                    )
                 )
             # Stage 3: mb1 pure-SC Dispatch AG || mb0 pure-TC (routing+gather+GMM+reduce)
-            x_all_b, scores_all_b, ids_all_b = routed.ep_dispatch_ag_stage(
-                normed_b, scores_b, ids_b
+            x_all_b, scores_all_b, ids_all_b, *extra_b = (
+                routed.ep_dispatch_ag_stage(normed_b, scores_b, ids_b)
             )
             partial_a = routed.ep_gather_experts_reduce_stage(
                 x_all_a,
                 scores_all_a,
                 ids_all_a,
                 normed_a,
+                *extra_a,
                 experts_params=experts_params,
             )
             if plan.barriers > 0:
-                x_all_b, scores_all_b, partial_a = _pipeline_barrier_tie(
-                    plan.barriers, x_all_b, scores_all_b, partial_a
+                x_all_b, scores_all_b, partial_a, *extra_b = (
+                    _pipeline_barrier_tie(
+                        plan.barriers, x_all_b, scores_all_b, partial_a, *extra_b
+                    )
                 )
             # Stage 4: mb0 pure-SC Combine RS || mb1 pure-TC (routing+gather+GMM+reduce)
             comb_a = routed.ep_combine_rs_stage(partial_a, normed_a)
@@ -528,6 +537,7 @@ def _run_moe_pipelined_layers(
                 scores_all_b,
                 ids_all_b,
                 normed_b,
+                *extra_b,
                 experts_params=experts_params,
             )
             if plan.barriers > 0:

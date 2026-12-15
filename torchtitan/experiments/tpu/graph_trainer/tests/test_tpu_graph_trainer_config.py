@@ -3600,6 +3600,66 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     self.assertIs(compile_pass.func, tpu_backend_pass.tpu_backend_compile_pass)
     self.assertIs(compile_pass.keywords["dual_sc_config"], dual_sc)
 
+  def test_load_checkpoint_registers_in_graph_optimizer_buffers(self) -> None:
+    import tempfile
+    import torch.distributed.checkpoint as dcp
+    from torchtitan.components.checkpointer.base import ModelWrapper
+
+    def make_engine():
+      model = nn.Linear(4, 3, bias=False)
+      engine = object.__new__(TpuGraphTrainingEngine)
+      engine._optimizer_in_graph = True
+      engine._opt_state_registered = False
+      engine.model_parts = [model]
+      engine.device = torch.device("cpu")
+      engine.lr_schedulers = SimpleNamespace(
+          schedulers=[SimpleNamespace(get_last_lr=lambda: [1e-3])]
+      )
+      engine.config = SimpleNamespace(
+          checkpointer=SimpleNamespace(load_step=-1)
+      )
+      return engine, model
+
+    src_engine, src_model = make_engine()
+    src_engine._register_optimizer_buffers()
+    src_model._optstate_weight_exp_avg.fill_(2.5)
+    src_model._optstate_weight_exp_avg_sq.fill_(0.75)
+    src_model._optstate_step.fill_(3.0)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      dcp.save(
+          {"model": ModelWrapper(src_model)},
+          checkpoint_id=tmpdir,
+          no_dist=True,
+      )
+
+      dst_engine, dst_model = make_engine()
+
+      def fake_load(step=-1):
+        del step
+        dcp.load(
+            {"model": ModelWrapper(dst_model)},
+            checkpoint_id=tmpdir,
+            no_dist=True,
+        )
+        return True
+
+      dst_engine.checkpointer = SimpleNamespace(load=fake_load)
+      self.assertFalse(dst_engine._opt_state_registered)
+      self.assertTrue(dst_engine.load_checkpoint())
+      self.assertTrue(dst_engine._opt_state_registered)
+      torch.testing.assert_close(
+          dst_model._optstate_step, torch.tensor(3.0)
+      )
+      torch.testing.assert_close(
+          dst_model._optstate_weight_exp_avg,
+          torch.full_like(dst_model.weight, 2.5),
+      )
+      torch.testing.assert_close(
+          dst_model._optstate_weight_exp_avg_sq,
+          torch.full_like(dst_model.weight, 0.75),
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

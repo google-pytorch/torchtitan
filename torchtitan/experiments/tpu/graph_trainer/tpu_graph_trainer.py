@@ -601,6 +601,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         self._optstate_fqn_to_canonical = fqn_to_canonical
         self._opt_state_registered = True
 
+    def load_checkpoint(self) -> bool:
+        if self._optimizer_in_graph:
+            self._register_optimizer_buffers()
+        return super().load_checkpoint()
+
     def forward_step(
         self,
         *,

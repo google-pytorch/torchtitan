@@ -63,10 +63,7 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     MOE_ROE_ROUTING,
     MOE_ROUTING,
 )
-from torchtitan.experiments.tpu.components.router import (
-    TpuTokenChoiceTopKRouter,
-    to_tpu_router_config,
-)
+from torchtitan.experiments.tpu.components.router import to_tpu_router_config
 from torchtitan.models.common.moe import (
     _tokens_per_expert,
     RoutedExperts,
@@ -947,6 +944,16 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     #   outweigh the padding.
     # - True / False: always the 3D / 2D view.
     roe_3d_tokens: bool | None = None
+    # "ring_of_experts" with `scale_before_down_proj` only: carry the routes'
+    # scores through the routing's expert sort instead of gathering the
+    # window's `[cap]` scores from the `[EP * T * K]` all-gathered scores.
+    # XLA lowers that 1-D index gather to a SparseCore offload, queued with
+    # the EP collectives, or a TensorCore loop (4.9-5.8 ms each, 4 per MoE
+    # layer, at 32k tokens per rank in a 256-chip TPU7x DeepSeek-V3 trace).
+    # Same values and gradients. `ep_overflow_mode="chunked"` keeps the
+    # gather.
+    # Off by default (the gather) until measured on smaller EP and v6e.
+    roe_sorted_row_scales: bool = False
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
     # values up to FP32 summation order: combine's argsort orders each token's
@@ -1028,6 +1035,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_reduce_block_size = config.roe_reduce_block_size
     self.roe_zero_pad_tail = config.roe_zero_pad_tail
     self.roe_3d_tokens = config.roe_3d_tokens
+    self.roe_sorted_row_scales = config.roe_sorted_row_scales
     self.reuse_inverse_perm = config.reuse_inverse_perm
     self.bf16_combine = config.bf16_combine
     self.ragged_uninitialized_buffers = config.ragged_uninitialized_buffers
@@ -1507,6 +1515,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         roe_compute_routing_with_overflow,
         roe_gather_out_2d,
         roe_gather_row_scales,
+        roe_row_scales_from_window,
         roe_sort_gather,
         safe_gather_block_size,
         safe_reduce_block_size,
@@ -1568,6 +1577,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         use_overflow = is_capped and self.ep_overflow_mode == "chunked"
         overflow_tables = None
         overflow_start = None
+        window_scores = ()
         routing_kwargs = dict(
             num_experts=self.num_experts,
             ep_size=ep_size,
@@ -1603,6 +1613,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             )
             overflow_start = overflow_start_count_2[0]
           else:
+            if self.roe_sorted_row_scales and self._scale_before_down_proj:
+              routing_kwargs["scores_flat_M"] = scores_all_GK.reshape(-1)
             (
                 num_global_tokens_per_local_expert_e,
                 token_ids_sorted_cap,
@@ -1611,6 +1623,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
                 src_rows,
                 tokens,
                 blocks,
+                *window_scores,
             ) = roe_compute_routing(
                 ids_all_GK.reshape(-1), rank_idx_i32, **routing_kwargs
             )
@@ -1646,7 +1659,14 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           zero_pad_tail=self.roe_zero_pad_tail,
       )
       row_scale_R = None
-      if self._scale_before_down_proj:
+      if self._scale_before_down_proj and window_scores:
+        row_scale_R = roe_row_scales_from_window(
+            scores_all_GK.reshape(-1),
+            window_scores[0],
+            window_slot_order_cap,
+            start_count_2,
+        )
+      elif self._scale_before_down_proj:
         row_scale_R = roe_gather_row_scales(
             scores_all_GK.reshape(-1),
             window_slot_order_cap,
@@ -3125,7 +3145,7 @@ def tpu_moe_dispatch_options(
 )
 def tpu_moe_router_vpu_gather_bwd(
     cfg: TokenChoiceTopKRouter.Config, *, enabled: bool = True
-) -> TpuTokenChoiceTopKRouter.Config:
+) -> TokenChoiceTopKRouter.Config:
   """Sets ``vpu_gather_bwd`` on the TPU router config.
 
   An upstream ``TokenChoiceTopKRouter.Config`` (a recipe without
@@ -3136,7 +3156,7 @@ def tpu_moe_router_vpu_gather_bwd(
     enabled: See ``TpuTokenChoiceTopKRouter.Config.vpu_gather_bwd``.
 
   Returns:
-    A ``TpuTokenChoiceTopKRouter.Config`` copy of ``cfg`` with the field set.
+    The TPU router config: a copy of ``cfg`` with the field set.
   """
   return to_tpu_router_config(cfg, vpu_gather_bwd=enabled)
 

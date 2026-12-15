@@ -5,11 +5,15 @@ from absl.testing import parameterized
 import torch
 from torch import nn
 
-from torchtitan.experiments.tpu.components.router import TpuTokenChoiceTopKRouter
+from torchtitan.experiments.tpu.components.router import (
+    TpuDeepSeekV3Router,
+    TpuTokenChoiceTopKRouter,
+)
 from torchtitan.experiments.tpu.overrides.discarded_token_counter import (
     TpuDiscardedTokenCounterDeepSeekV3Router,
     TpuDiscardedTokenCounterMoE,
     TpuDiscardedTokenCounterRouter,
+    TpuDiscardedTokenCounterTpuDeepSeekV3Router,
     TpuDiscardedTokenCounterTpuRouter,
     tpu_discarded_token_counter,
 )
@@ -112,6 +116,8 @@ class TpuDiscardedTokenCounterMoETest(parameterized.TestCase):
       # The TPU router of `TpuRouterConverter`, which the Qwen3.5 and Qwen3.8
       # MoE recipes use.
       (TpuTokenChoiceTopKRouter, TpuDiscardedTokenCounterTpuRouter),
+      # DeepSeek-V3 under `--tpu_config.ep_router_vpu_gather`.
+      (TpuDeepSeekV3Router, TpuDiscardedTokenCounterTpuDeepSeekV3Router),
   )
   def test_router_counter_is_discarded_for_each_router(
       self, router_cls, discarding_cls
@@ -143,6 +149,7 @@ class TpuDiscardedTokenCounterMoETest(parameterized.TestCase):
           TokenChoiceTopKRouter,
           DeepSeekV3Router,
           TpuTokenChoiceTopKRouter,
+          TpuDeepSeekV3Router,
       ),
       aux_loss=(False, True),
   )

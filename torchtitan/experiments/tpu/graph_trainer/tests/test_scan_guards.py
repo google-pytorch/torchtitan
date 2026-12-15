@@ -49,7 +49,6 @@ class ParallelismTest(unittest.TestCase):
     def test_context_parallel_is_allowed(self):
         # SimpleFSDP folds cp into the one fsdp axis the gather handles.
         check_scan_parallelism(_parallelism(cp=4))
-        check_scan_parallelism(_parallelism(cp=2, dp_replicate=2))
         check_scan_parallelism(_parallelism(cp=2, ep=2))
 
     def test_each_degree_names_its_own_flag(self):
@@ -81,6 +80,13 @@ class ParallelismTest(unittest.TestCase):
         message = str(caught.exception)
         self.assertIn("--parallelism.data-parallel-replicate-degree=2", message)
         self.assertIn("--parallelism.expert-parallel-degree=2", message)
+
+    def test_hsdp_with_cp_is_refused(self):
+        with self.assertRaises(ValueError) as caught:
+            check_scan_parallelism(_parallelism(cp=2, dp_replicate=2))
+        message = str(caught.exception)
+        self.assertIn("--parallelism.data-parallel-replicate-degree=2", message)
+        self.assertIn("--parallelism.context-parallel-degree=2", message)
 
 
 class WasAppliedTest(unittest.TestCase):

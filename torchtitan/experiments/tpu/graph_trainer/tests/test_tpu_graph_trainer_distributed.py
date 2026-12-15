@@ -736,34 +736,21 @@ class TpuGraphTrainerDistributedTest(
               cp_degree=4,
               loss_rtol=_MOE_LOSS_RTOL,
           ),
-          # dp_replicate 2 x dp_shard 2 x cp 2: the stacks sit on a
-          # (dp_replicate, fsdp) mesh, with cp folded into fsdp only.
-          dict(
-              testcase_name="llama3_hsdp_all_gather",
-              module="torchtitan.experiments.tpu.llama3",
-              config="graph_trainer_llama3_debugmodel",
-              strategy="all_gather",
-              data_parallel_replicate_degree=2,
-              args=[
-                  "--training.max_context_length=256",
-                  "--training.num_tokens_per_microbatch_per_dp_rank=1024",
-              ],
-          ),
       ]
       + [
           # Hybrid layers as period stacks (3 GatedDeltaNet + 1 attention),
           # both getting the whole sequence's document boundaries under CP.
           # Splash, as `test_train_distributed`'s Qwen3.5 CP cases on TPU.
-          # dp_replicate 2 leaves an fsdp axis of 4, which the GatedDeltaNet's
-          # 4-row weights (`in_proj_a`, `in_proj_b`) divide: on 8 the stacked
-          # and per-layer weights shard on different dims and initialize to
-          # different values, so the arms would not start from the same model.
+          # The scan starts from the loop's weights: on an fsdp axis of 8 the
+          # GatedDeltaNet's 4-row weights (`in_proj_a`, `in_proj_b`) shard on
+          # different dims stacked and per layer, and initialize to different
+          # values. HSDP, which avoided that, is refused under scan with CP.
           dict(
               testcase_name=f"qwen3_5_{strategy}",
               module="torchtitan.experiments.tpu.qwen3_5",
               config="graph_trainer_qwen35_debugmodel",
               strategy=strategy,
-              data_parallel_replicate_degree=2,
+              start_scan_from_loop=True,
               args=[
                   "--splash_attention_kernel.use_splash_attention_kernel",
                   "--training.max_context_length=256",
@@ -811,7 +798,7 @@ class TpuGraphTrainerDistributedTest(
       + [
           # The scan starts from the loop's weights: the stacked init of the
           # 1-row `shared_experts.gate` differs from the per-layer one (a
-          # separate bug), and HSDP, which avoided that above, refuses EP.
+          # separate bug), and HSDP, which avoided that, refuses EP.
           # Loss bound 2e-4: all_gather spiked to 1.09e-4 at step 5 and was
           # back to 7e-6 at step 6, likely a top-k near tie flipping.
           dict(

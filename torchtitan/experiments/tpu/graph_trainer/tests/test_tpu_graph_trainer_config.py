@@ -3681,6 +3681,28 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
         message,
     )
     self.assertIn("per_layer=[2.00,0.75]", message)
+    # Lower median of [2.00, 0.75].
+    self.assertIn("median_layer=0.7500", message)
+
+  def test_unrecorded_load_stats_raise(self):
+    # A scan sink buffer left at its -1 sentinel: layer 0 never recorded.
+    trainer = SimpleNamespace(
+        _ep_load_stats_enabled=True,
+        _ep_load_stats_L2=torch.tensor([[-1, -1], [6, 8]], dtype=torch.int32),
+        parallel_dims=SimpleNamespace(
+            ep_enabled=False, get_optional_mesh=lambda name: None
+        ),
+        step=1,
+    )
+    with mock.patch.object(
+        tpu_graph_trainer_module,
+        "_dist_max_tensor",
+        side_effect=lambda x, mesh=None, extra_pg=None: x,
+    ):
+      with self.assertRaisesRegex(RuntimeError, r"MoE layer\(s\) \[0\]"):
+        TpuGraphTrainer._maybe_log_ep_load_stats(
+            typing.cast(typing.Any, trainer)
+        )
 
   def test_load_stats_off_logs_nothing(self):
     trainer = SimpleNamespace(_ep_load_stats_enabled=False)

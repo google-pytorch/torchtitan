@@ -2771,7 +2771,8 @@ class TpuRoutedExperts(RoutedExperts):
     routes this rank's experts received from a chunk before any capacity cap,
     on both static-shape transports and whether or not the buffer is capped.
     The chunks have equal sizes, so they share one balanced share,
-    ``chunk_tokens * top_k``.
+    ``chunk_tokens * top_k``. Public because
+    ``LayerStack._run_moe_pipelined_layers`` calls it directly.
     """
     with torch.no_grad():
       chunk_routed = []

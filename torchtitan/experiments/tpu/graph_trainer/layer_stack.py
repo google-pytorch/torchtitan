@@ -544,8 +544,10 @@ def _bind_ep_load_stat_buffers(
     A scan body may only write tensors it allocated itself; passing a fresh
     buffer through ``functional_call`` lets ``TpuRoutedExperts`` record its
     ``[routed, balanced]`` counts without mutating any captured module.
+    The buffers start at -1, so a layer that never records stays negative
+    and the trainer rejects it instead of logging a factor of 0.
     """
-    bufs = [torch.zeros(2, dtype=dtype, device=device) for _ in paths]
+    bufs = [torch.full((2,), -1, dtype=dtype, device=device) for _ in paths]
     if not bufs:
         return params, bufs
     merged = dict(params)
@@ -1345,7 +1347,8 @@ class LayerStack:
         # here; see `scan_fsdp`.
         self.fsdp_plan: dict[str, ScanFSDPSpec] = {}
         # Latest forward's per-layer EP load stats (int32 `[L_seg_moe, 2]`),
-        # populated by `run()` when `log_required_ep_capacity_factor` is on.
+        # populated by `run()` when the template layers set
+        # `collect_ep_load_stats`.
         self._last_ep_load_stats_L2: torch.Tensor | None = None
 
     def has_recording_ep_load_stats(self) -> bool:

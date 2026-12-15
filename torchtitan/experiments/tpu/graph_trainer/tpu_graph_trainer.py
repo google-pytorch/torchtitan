@@ -556,9 +556,7 @@ class TpuGraphTrainer(GraphTrainer):
             configure_ep_load_stats,
         )
 
-        if not getattr(
-            config.tpu_config, "log_required_ep_capacity_factor", False
-        ):
+        if not config.tpu_config.log_required_ep_capacity_factor:
             return False
         unavailable = self._ep_step_stats_unavailable(
             config, allow_stacked=True
@@ -698,6 +696,7 @@ class TpuGraphTrainer(GraphTrainer):
         holding distinct tokens (the ranks the drop stats sum over).
         Ring-of-Experts also rounds its buffer up to 1024 rows, so it can keep
         a few more. With gradient accumulation it covers the last microbatch.
+        ``median_layer`` is the lower median for an even layer count.
         Returns the max-reduced int64 ``[n_moe_layers, 2]`` ``[routed,
         balanced]`` rows on the CPU, or ``None`` when they aren't collected.
         """
@@ -730,6 +729,13 @@ class TpuGraphTrainer(GraphTrainer):
                 )
                 .cpu()
                 .to(torch.int64)
+            )
+        if (global_L2 < 0).any():
+            # The scan sink buffers start at -1 (see layer_stack).
+            missing = (global_L2 < 0).any(dim=1).nonzero().flatten().tolist()
+            raise RuntimeError(
+                "EP load stats were not recorded for MoE layer(s) "
+                f"{missing}; a stacked or scanned layer skipped its stats."
             )
         factor_L = global_L2[:, 0].to(torch.float64) / global_L2[:, 1].to(
             torch.float64

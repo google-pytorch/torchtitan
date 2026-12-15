@@ -1464,7 +1464,7 @@ class TestPrequantizedScanBody(unittest.TestCase):
         self.assertEqual(set(y), {"moe.router.tokens_per_expert_E"})
         self.assertIs(y["moe.router.tokens_per_expert_E"], counts)
 
-    def test_prequantized_body_returns_the_rows_ep_load_stats(self):
+    def test_prequantized_body_passes_ep_load_stats_as_y(self):
         # With `log_required_ep_capacity_factor`, `run`'s body returns
         # (carry, [n_moe, 2] stats); the FP8 body must pass the stats through
         # as the scan's y instead of a scalar, and still add the FP8 weights.
@@ -2861,7 +2861,7 @@ class TestPipelineBarrierDispatch(unittest.TestCase):
 
 @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
 class TestScanEpLoadStats(unittest.TestCase):
-    """Layer-scan parity for ``log_required_ep_capacity_factor`` (PR #280)."""
+    """Layer-scan parity for ``log_required_ep_capacity_factor``."""
 
     def setUp(self):
         torch._dynamo.reset()
@@ -3371,8 +3371,27 @@ class TestScanEpLoadStats(unittest.TestCase):
                         self.assertTrue(
                             configure_ep_load_stats([scanned], enabled=True)
                         )
+                        # Each layer's routed expert ids, [16, top_k].
+                        ref_ids: dict[int, torch.Tensor] = {}
+
+                        def _save_ids(i):
+                            def hook(_module, _args, out):
+                                ref_ids[i] = out[1].detach()
+
+                            return hook
+
+                        hooks = [
+                            layer.moe.router.register_forward_hook(
+                                _save_ids(int(k))
+                            )
+                            for k, layer in unstacked.layers.items()
+                        ]
                         x_ref = x_base.clone().requires_grad_(True)
-                        y_ref = unstacked(x_ref)
+                        try:
+                            y_ref = unstacked(x_ref)
+                        finally:
+                            for hook in hooks:
+                                hook.remove()
                         (y_ref * grad_out).sum().backward()
 
                         x_scn = x_base.clone().requires_grad_(True)
@@ -3400,11 +3419,21 @@ class TestScanEpLoadStats(unittest.TestCase):
                             scn_stats.shape, (len(layer_specs), 2), msg=msg
                         )
                         self.assertEqual(scn_stats.dtype, torch.int32, msg=msg)
-                        for routed, balanced in scn_stats.tolist():
-                            cap = expected_balanced
-                            self.assertEqual(balanced, cap, msg=msg)
-                            self.assertGreaterEqual(routed, 0, msg=msg)
-                            self.assertLessEqual(routed, cap, msg=msg)
+                        # Routed = the most local-expert routes (ids < 2 of
+                        # 4 experts on rank 0) in any microbatch/subchunk,
+                        # which split the flat tokens contiguously.
+                        pieces = 4 if mode == "2" else 2
+                        want = [
+                            [
+                                max(
+                                    int((piece < 2).sum())
+                                    for piece in ref_ids[i].chunk(pieces, dim=0)
+                                ),
+                                expected_balanced,
+                            ]
+                            for i in sorted(ref_ids)
+                        ]
+                        self.assertEqual(scn_stats.tolist(), want, msg=msg)
         finally:
             torch._dynamo.reset()
             dynamo_config.skip_fwd_side_effects_in_bwd_under_checkpoint = (

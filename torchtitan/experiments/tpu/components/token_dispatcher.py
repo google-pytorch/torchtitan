@@ -53,6 +53,7 @@ from torchtitan.experiments.tpu.components.ep_overflow import (
     EpOverflowRouting,
     overflow_route_count,
     overflow_tail,
+    overflow_tail_prequantized_weights,
     overflow_tail_weights,
 )
 from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
@@ -556,6 +557,12 @@ class TpuEpDispatchMetadata:
   # to them directly instead of rounding them to the weights' dtype first.
   overflow_weight_grad_sinks: (
       tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+  ) = None
+  # Optional ``(w13_q, w13_scale, w2_q, w2_scale)`` from FP8 pre-quantized scan
+  # weight gathers so the overflow loop dequantizes inside the while_loop and
+  # never reads the BF16 forward weights.
+  overflow_prequantized_weights: (
+      tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
   ) = None
 
 
@@ -1134,6 +1141,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         metadata.overflow_weights,
         metadata.overflow_activation,
         metadata.overflow_weight_grad_sinks,
+        prequantized_weights=metadata.overflow_prequantized_weights,
     )
 
   def _resolve_roe_3d_tokens(self, hidden_dim: int, itemsize: int) -> bool:
@@ -2367,19 +2375,6 @@ class TpuRoutedExperts(RoutedExperts):
       reason = dispatcher.ring_of_experts_unsupported_reason(mesh_device_type)
       if reason is not None:
         raise ValueError(_ring_of_experts_unavailable_message(reason))
-    # The chunked overflow tail runs the BF16 overflow weights, not the FP8
-    # path, so the two halves of one layer would disagree on precision.
-    if (
-        ep_mesh is not None
-        and isinstance(dispatcher, TpuAllToAllTokenDispatcher)
-        and dispatcher.ep_overflow_mode == "chunked"
-        and getattr(self.inner_experts, "use_fp8_grouped_mm", False)
-    ):
-      raise NotImplementedError(
-          "use_fp8_grouped_mm with ep_overflow_mode='chunked' is not supported"
-          " under expert parallelism yet; use ep_overflow_mode='drop' or"
-          " ep_capacity_factor=None (dropless)"
-      )
     super().parallelize(parallel_dims)
     if ep_mesh is not None and callable(getattr(ep_mesh, "get_local_rank", None)):
       if ep_transport in ("ragged_all_to_all", "ring_of_experts", "auto"):
@@ -2465,6 +2460,9 @@ class TpuRoutedExperts(RoutedExperts):
         overflow_weights=weights,
         overflow_activation=activation,
         overflow_weight_grad_sinks=sinks,
+        overflow_prequantized_weights=overflow_tail_prequantized_weights(
+            self.inner_experts
+        ),
     )
 
   def _ep_num_chunks(self, num_tokens: int, ep_size: int) -> int:

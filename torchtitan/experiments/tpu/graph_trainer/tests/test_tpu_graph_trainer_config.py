@@ -1481,6 +1481,8 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
   ) -> None:
     registry = deepseek_v3_config_registry
     config = registry.deepseek_v3_671b_proxy_scan_mla_attn_fp8()
+    self.assertTrue(config.compile.use_scan_layers)
+    apply_tpu_graph_trainer_model_transforms(config)
     assert config.model_spec is not None
     attentions = [layer.attention for layer in config.model_spec.model.layers]
     self.assertEqual({type(a) for a in attentions}, {TpuMLAAttention.Config})

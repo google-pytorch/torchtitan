@@ -199,16 +199,39 @@ class _EpAllGather(torch.autograd.Function):
 
 
 def _ep_all_gather_fp8(
-    operand: torch.Tensor, fp8_dtype: torch.dtype, ep_mesh, pg
+    operand: torch.Tensor,
+    fp8_dtype: torch.dtype,
+    ep_mesh,
+    pg,
+    plain: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
   """All-gathers each row of ``operand`` as FP8 plus one FP32 scale.
 
   Half the bytes of a BF16 all-gather, as Lineage's FP8 token all-gather
   (MaxText Lineage ``dsv3_sparse_layer.py``). The FP8 bytes travel packed as
   BF16 (``fp8_token_rows.quantize_rows_packed`` explains why). Returns the
-  gathered BF16 view and the scales, for ``_dequantize_rows``. Not
-  differentiable.
+  gathered rows (the BF16 view, or float8 with ``plain``) and the scales, for
+  ``_dequantize_rows``. Not differentiable.
+
+  ``plain`` all-gathers the FP8 rows themselves, as Lineage does: XLA
+  offloads float8 all-gathers to the SparseCore (unlike uint8), and an
+  unpadded e4m3 ``[N, 56, 128]`` result lands in layout {2,1,0}, where the
+  packed ``[N, 28, 128]`` BF16 view lands {2,0,1} and XLA copies the whole
+  buffer back (deviceless tpu7x compile). On TPU the rows are quantized in
+  one Pallas pass (``fp8_token_rows.token_rows_quantize``). Same bytes and
+  scales.
   """
+  if plain:
+    if operand.device.type != "cpu":
+      q, scale = fp8_token_rows.quantize_rows_kernel(
+          operand.detach(), fp8_token_rows.FP8_CODE[fp8_dtype], 1
+      )
+    else:
+      q, scale = fp8_token_rows.quantize_rows(operand.detach(), fp8_dtype)
+    return (
+        _ep_all_gather_float8(q, ep_mesh, pg),
+        _ep_all_gather_impl(scale, ep_mesh, pg),
+    )
   if operand.shape[1] % 2:
     raise ValueError(
         f"ep_roe_fp8_tokens packs pairs of e4m3 bytes along dim 1, which "
@@ -228,13 +251,22 @@ def _ep_all_gather_fp8(
   )
 
 
+def _ep_all_gather_float8(q: torch.Tensor, ep_mesh, pg) -> torch.Tensor:
+  """``_ep_all_gather_impl`` of FP8 rows (gloo has no float8 all-gather)."""
+  if q.device.type != "cpu":
+    return _ep_all_gather_impl(q, ep_mesh, pg)
+  return _ep_all_gather_impl(q.view(torch.uint8), ep_mesh, pg).view(q.dtype)
+
+
 def _dequantize_rows(
     packed: torch.Tensor,
     scale: torch.Tensor,
     fp8_dtype: torch.dtype,
     dtype: torch.dtype,
 ) -> torch.Tensor:
-  """Inverse of ``_ep_all_gather_fp8``'s quantization, on its packed rows."""
+  """Inverse of ``_ep_all_gather_fp8``'s quantization (packed or plain rows)."""
+  if packed.dtype == fp8_dtype:  # plain rows
+    return (packed.float() * scale).to(dtype)
   if packed.device.type == "cpu":
     q = fp8_token_rows.unpack_halves(packed, fp8_dtype)
     return (q.float() * scale).to(dtype)
@@ -301,7 +333,7 @@ class _EpReduceScatter(torch.autograd.Function):
 
 
 def _ep_all_gather_e5m2_rows(
-    operand: torch.Tensor, ep_mesh, pg
+    operand: torch.Tensor, ep_mesh, pg, quant_kernel: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
   """All-gathers each row of ``operand`` as plain e5m2 plus one FP32 scale.
 
@@ -310,18 +342,23 @@ def _ep_all_gather_e5m2_rows(
   {2,1,0} (an unaligned dim 1 comes out {2,0,1} and XLA copies the buffer
   back), and the dgrad kernel (`linear_bwd_gather.linear_bwd_dgrad_rs`) reads
   whole tiles, so slicing the padding off would copy the whole buffer.
+  ``quant_kernel``: quantize and pad in the one-pass Pallas kernel on TPU.
   """
-  q, scale = fp8_token_rows.quantize_rows(operand.detach(), torch.float8_e5m2)
-  pad = -q.shape[1] % 32 if q.dim() == 3 else 0
+  if quant_kernel and operand.device.type != "cpu":
+    q, scale = fp8_token_rows.quantize_rows_kernel(
+        operand.detach(), fp8_token_rows.FP8_CODE[torch.float8_e5m2], 32
+    )
+    pad = 0
+  else:
+    q, scale = fp8_token_rows.quantize_rows(operand.detach(), torch.float8_e5m2)
+    pad = -q.shape[1] % 32 if q.dim() == 3 else 0
   if pad:
     # Padded as bytes: torch_tpu cannot lower constant_pad_nd on float8.
     q = F.pad(q.view(torch.uint8), (0, 0, 0, pad)).view(torch.float8_e5m2)
-  if q.device.type == "cpu":  # gloo has no float8 all-gather
-    rows = _ep_all_gather_impl(q.view(torch.uint8), ep_mesh, pg)
-    rows = rows.view(torch.float8_e5m2)
-  else:
-    rows = _ep_all_gather_impl(q, ep_mesh, pg)
-  return rows, _ep_all_gather_impl(scale, ep_mesh, pg)
+  return (
+      _ep_all_gather_float8(q, ep_mesh, pg),
+      _ep_all_gather_impl(scale, ep_mesh, pg),
+  )
 
 
 class _EpReduceScatterE5m2GradCarriers(torch.autograd.Function):
@@ -342,20 +379,24 @@ class _EpReduceScatterE5m2GradCarriers(torch.autograd.Function):
       pg,
       grad_rows: torch.Tensor,
       grad_scale: torch.Tensor,
+      quant_kernel: bool = False,
   ) -> torch.Tensor:
     del grad_rows, grad_scale
     ctx.set_materialize_grads(False)
     ctx.ep_mesh = ep_mesh
     ctx.pg = pg
+    ctx.quant_kernel = quant_kernel
     return _ep_reduce_scatter_sum_impl(operand, ep_mesh, pg)
 
   @staticmethod
   @once_differentiable
   def backward(ctx, grad_out: torch.Tensor | None):
     if grad_out is None or not ctx.needs_input_grad[3]:
-      return None, None, None, None, None
-    rows_all, scale_all = _ep_all_gather_e5m2_rows(grad_out, ctx.ep_mesh, ctx.pg)
-    return None, None, None, rows_all, scale_all
+      return None, None, None, None, None, None
+    rows_all, scale_all = _ep_all_gather_e5m2_rows(
+        grad_out, ctx.ep_mesh, ctx.pg, ctx.quant_kernel
+    )
+    return None, None, None, rows_all, scale_all, None
 
 
 def _receive_buffer(
@@ -1126,6 +1167,13 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # ragged_gather_unpack_e4m3_tc, which stores e4m3 rows, instead of the
     # BF16 gather + the GEMM's XLA unpack. Same rows, bit for bit.
     roe_fp8_gather_unpack: bool = False
+    # With roe_fp8_tokens: all-gather the e4m3 token rows as float8, not as
+    # their BF16-packed view (`_ep_all_gather_fp8`'s `plain`), and quantize
+    # them (and, with roe_fp8_grad_tokens, the e5m2 dY rows) in one Pallas
+    # pass (fp8_token_rows.token_rows_quantize) instead of XLA's upcast,
+    # relayout, amax and pack ops. Same values; replaces roe_fp8_gather_unpack
+    # (no packed rows to unpack).
+    roe_fp8_plain_tokens: bool = False
     # With roe_fp8_fused_combine: run the combine's backward row gather inside
     # the W2 dgrad kernel (`swiglu_rs_w2_bwd_gather`, kernels from Lineage's
     # gmmv2/linear_bwd_split.py), so the gathered dY rows never round-trip
@@ -1243,6 +1291,14 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             "roe_fp8_gather_unpack zeroes rows past the count only to its"
             " block end; roe_zero_pad_tail needs every tail row zero"
         )
+    self.roe_fp8_plain_tokens = config.roe_fp8_plain_tokens
+    if self.roe_fp8_plain_tokens and not self.roe_fp8_tokens:
+      raise ValueError("roe_fp8_plain_tokens requires roe_fp8_tokens")
+    if self.roe_fp8_plain_tokens and self.roe_fp8_gather_unpack:
+      raise ValueError(
+          "roe_fp8_plain_tokens gathers e4m3 rows already; turn off"
+          " roe_fp8_gather_unpack (it unpacks the packed view)"
+      )
     self.roe_fp8_fused_bwd_gather = config.roe_fp8_fused_bwd_gather
     if self.roe_fp8_fused_bwd_gather and not self.roe_fp8_fused_combine:
       raise ValueError("roe_fp8_fused_bwd_gather requires roe_fp8_fused_combine")
@@ -1687,8 +1743,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
 
     With ``keep_fp8`` (``roe_fp8_direct``) the tokens stay as all-gathered:
     returns ``(packed_all, scores_all_GK, ids_all_GK, scale_all)``, the
-    packed e4m3 tokens in the slot of the BF16 ones and their scales last,
-    for ``dispatch_roe_gather_fp8_direct``.
+    e4m3 tokens (packed, or plain with ``roe_fp8_plain_tokens``) in the slot
+    of the BF16 ones and their scales last, for
+    ``dispatch_roe_gather_fp8_direct``.
     """
     if keep_fp8 and not self.roe_fp8_tokens:
       raise ValueError("keep_fp8 requires roe_fp8_tokens")
@@ -1709,7 +1766,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         )
         if self.roe_fp8_tokens:
           packed_all, scale_all = _ep_all_gather_fp8(
-              x_ep, torch.float8_e4m3fn, self.ep_mesh, pg
+              x_ep,
+              torch.float8_e4m3fn,
+              self.ep_mesh,
+              pg,
+              self.roe_fp8_plain_tokens,
           )
         else:
           x_all_GD = _EpAllGather.apply(x_ep, self.ep_mesh, pg)
@@ -1952,8 +2013,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     Takes ``dispatch_roe_ag(..., keep_fp8=True)``'s output. The BF16 expert
     buffer is still built, from the dequantized tokens, but only as the
     autograd input that routes dX to the reduce-scatter: the GEMM reads
-    ``(q_rows [cap, D // 2] packed, s_rows [cap, 1])`` instead, so XLA drops
-    the forward dequantize and BF16 gather (nothing reads them). Also
+    ``(q_rows, s_rows [cap, 1])`` (packed ``[cap, D // 2]``, or e4m3 rows)
+    instead, so XLA drops the forward dequantize and BF16 gather (nothing
+    reads them). Also
     returns the dequantized tokens, the dX target of
     ``roe_fp8_fused_dx_combine``.
     """
@@ -2129,7 +2191,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       with maybe_set_sparse_mesh():
         pg = self.ep_mesh.get_group()
         out_TD = _EpReduceScatterE5m2GradCarriers.apply(
-            partial_GD, self.ep_mesh, pg, grad_rows, grad_scale
+            partial_GD,
+            self.ep_mesh,
+            pg,
+            grad_rows,
+            grad_scale,
+            self.roe_fp8_plain_tokens,
         )
         return out_TD.reshape(x_TD.shape)
     if partial_GD is None:

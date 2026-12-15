@@ -39,10 +39,14 @@ class TpuMLAAttention(Attention):
 
   @dataclass(kw_only=True, slots=True)
   class Config(Attention.Config):
-    pass
+    save_output_fp8: bool = False
+    """Keep o for backward in e4m3 (``kernels.mla_attention``); pair with the
+    ``attention.inner_attention`` save region to skip the Splash forward replay
+    at half the saved bytes. Rounds ``wo``'s input to e4m3."""
 
   def __init__(self, config: Config):
     super().__init__(config)
+    self.save_output_fp8 = config.save_output_fp8
     if self.q_lora_rank == 0:
       raise ValueError("TpuMLAAttention needs q_lora_rank > 0 (wq_a / wq_b)")
     if self.qk_nope_head_dim != 128 or self.v_head_dim != 128:
@@ -100,6 +104,7 @@ class TpuMLAAttention(Attention):
           sin_BSR,
           segment_ids.reshape(batch, seq).to(torch.int32),
           scale=self.softmax_scale,
+          save_output_fp8=self.save_output_fp8,
       )
       o_TV = o_BSV.view(num_tokens, -1)
     if spmd.is_type_checking():
@@ -123,10 +128,11 @@ class TpuMLAAttentionConverter(ModelConfigConverter):
 
   @dataclass(kw_only=True, slots=True)
   class Config(ModelConfigConverter.Config):
-    pass
+    save_output_fp8: bool = False
+    """``TpuMLAAttention.Config.save_output_fp8`` for every block."""
 
   def __init__(self, config: Config):
-    pass
+    self.save_output_fp8 = config.save_output_fp8
 
   def convert(self, model_config):
     for _, config, parent, field_name in list(
@@ -134,7 +140,8 @@ class TpuMLAAttentionConverter(ModelConfigConverter):
     ):
       if type(config) is not Attention.Config:
         continue
-      replacement = derive(config, TpuMLAAttention.Config)
+      replacement = derive(
+          config, TpuMLAAttention.Config, save_output_fp8=self.save_output_fp8)
       if parent is None:
         model_config = replacement
       elif isinstance(parent, list):

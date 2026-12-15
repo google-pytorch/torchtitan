@@ -1479,6 +1479,29 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
             {TpuMLAAttention.Config},
         )
 
+  def test_deepseek_v3_671b_proxy_scan_mla_attn_fp8_saves_e4m3_output(
+      self,
+  ) -> None:
+    registry = deepseek_v3_config_registry
+    config = registry.deepseek_v3_671b_proxy_scan_mla_attn_fp8()
+    self.assertTrue(config.compile.use_scan_layers)
+    apply_tpu_graph_trainer_model_transforms(config)
+    assert config.model_spec is not None
+    attentions = [layer.attention for layer in config.model_spec.model.layers]
+    self.assertEqual({type(a) for a in attentions}, {TpuMLAAttention.Config})
+    self.assertTrue(all(a.save_output_fp8 for a in attentions))
+    self.assertEqual(config.compile.memory_policy, "tpu_selective_and_offload")
+    self.assertEqual(
+        config.compile.save_regions, ("attention.inner_attention",)
+    )
+    # The `_mla` recipes keep the BF16 output.
+    base = registry.deepseek_v3_671b_proxy_scan_mla()
+    assert base.model_spec is not None
+    self.assertFalse(
+        any(layer.attention.save_output_fp8
+            for layer in base.model_spec.model.layers)
+    )
+
   def test_deepseek_v3_671b_mla_recipe_refuses_context_parallel(self) -> None:
     config = deepseek_v3_config_registry.deepseek_v3_671b_proxy_scan_mla()
     config.parallelism.context_parallel_degree = 2

@@ -19,6 +19,7 @@ Note there are 2 ways of compiling the optimizer graph on TPU:
 
 from __future__ import annotations
 
+import base64
 import collections
 import contextlib
 import dataclasses
@@ -28,6 +29,7 @@ from dataclasses import dataclass, field
 import logging
 import os
 from typing import Any, cast, NamedTuple
+import zlib
 
 import torch
 import torch.utils._pytree as pytree
@@ -905,6 +907,18 @@ class TpuGraphTrainer(GraphTrainer):
             f"{digest.get('top0.1_share_median', 0.0):.3f} "
             f"{persistence}"
         )
+        if getattr(self.config.tpu_config, "log_ep_expert_load_counts", False):
+            # One compact line for runs whose dump folder is not kept (e.g.
+            # cluster pods): zlib-compressed int32 [n_moe_layers, E], base64.
+            payload = base64.b64encode(
+                zlib.compress(
+                    global_LE.to(torch.int32).numpy().tobytes(), level=9
+                )
+            ).decode("ascii")
+            logger.info(
+                f"[ep_expert_load_counts] step={self.step} ep={ep_size} "
+                f"shape={global_LE.shape[0]}x{num_experts} int32_zlib_b64={payload}"
+            )
         if not torch.distributed.is_initialized() or (
             torch.distributed.get_rank() == 0
         ):

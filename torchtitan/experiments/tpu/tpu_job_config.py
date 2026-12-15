@@ -107,6 +107,10 @@ class TPUConfig:
   # extra `[L_moe, 2 + num_experts]` int32 output, but only logging steps
   # sync with the host. 0 (the default) is off and leaves the step unchanged.
   log_ep_expert_load_freq: int = 0
+  # With `log_ep_expert_load_freq`: also log the job-wide per-expert counts
+  # as one `[ep_expert_load_counts]` line (zlib-compressed int32
+  # `[L_moe, num_experts]`, base64), for runs whose dump folder is not kept.
+  log_ep_expert_load_counts: bool = False
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

@@ -6,6 +6,7 @@
 
 """Tests for TPU GraphTrainer config conversion."""
 
+import base64
 import contextlib
 import dataclasses
 import enum
@@ -16,6 +17,7 @@ import pathlib
 import tempfile
 import typing
 from types import SimpleNamespace
+import zlib
 from unittest import mock
 
 from absl.testing import absltest
@@ -3855,7 +3857,10 @@ class TpuGraphTrainerEpExpertLoadTest(parameterized.TestCase):
           parallel_dims=SimpleNamespace(
               ep_enabled=True, get_optional_mesh=meshes.__getitem__
           ),
-          config=SimpleNamespace(dump_folder=tmp),
+          config=SimpleNamespace(
+              dump_folder=tmp,
+              tpu_config=SimpleNamespace(log_ep_expert_load_counts=True),
+          ),
           step=10,
       )
       sums = []
@@ -3878,8 +3883,19 @@ class TpuGraphTrainerEpExpertLoadTest(parameterized.TestCase):
         )
         # The group sum spans the EP mesh, the global sum the loss mesh.
         self.assertEqual(sums, [ep_mesh, None])
-        (message,), _ = info_mock.call_args
+        messages = [call.args[0] for call in info_mock.call_args_list]
+        message = next(m for m in messages if m.startswith("[ep_expert_load] "))
         self.assertIn("[ep_expert_load] step=10 ep=4 layers=2 experts=8", message)
+        counts_line = next(
+            m for m in messages if m.startswith("[ep_expert_load_counts] ")
+        )
+        self.assertIn("step=10 ep=4 shape=2x8 ", counts_line)
+        payload = counts_line.split("int32_zlib_b64=")[1]
+        decoded = torch.frombuffer(
+            bytearray(zlib.decompress(base64.b64decode(payload))),
+            dtype=torch.int32,
+        ).reshape(2, 8)
+        self.assertEqual(decoded.tolist(), counts.tolist())
         # Layer 0, contiguous: rank 0 holds 60 of 90 routes, 60 / 22.5.
         # Maxima go through a float32 all-reduce over the EP groups.
         self.assertAlmostEqual(digest["contiguous_max"], 60 / 22.5, places=5)
@@ -3900,7 +3916,11 @@ class TpuGraphTrainerEpExpertLoadTest(parameterized.TestCase):
         )
         self.assertAlmostEqual(digest["spearman_prev_median"], 1.0)
         self.assertIn("balanced_stale_max", digest)
-        (message,), _ = info_mock.call_args
+        message = next(
+            call.args[0]
+            for call in info_mock.call_args_list
+            if call.args[0].startswith("[ep_expert_load] step=20")
+        )
         self.assertIn("spearman_prev=", message)
 
   def test_expert_load_flag_without_ep_layers_stays_off(self):

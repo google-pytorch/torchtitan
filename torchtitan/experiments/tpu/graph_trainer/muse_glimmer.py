@@ -47,7 +47,12 @@ def parallelize_muse_glimmer(
         "TPU GraphTrainer Muse Glimmer supports SimpleFSDP/HSDP only; TP and"
         " PP are not supported."
     )
-  configure_muse_glimmer_simple_fsdp_shard_dims(model, parallel_dims)
+  parallelism = kwargs.get("parallelism")
+  configure_muse_glimmer_simple_fsdp_shard_dims(
+      model,
+      parallel_dims,
+      min_param_bytes=getattr(parallelism, "fsdp_min_param_bytes", 0),
+  )
   return graph_trainer_parallelize_muse_glimmer(
       model,
       training=training,

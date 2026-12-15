@@ -129,6 +129,18 @@ class ParallelismConfig:
     use_simple_fsdp: bool = False
     """Whether to use SimpleFSDP for data parallelism."""
 
+    fsdp_min_param_bytes: int = 0
+    """
+    SimpleFSDP only: parameters strictly smaller than this many bytes stay
+    replicated across the FSDP shard axis instead of being sharded (avoiding
+    sub-tile forward all-gathers and backward reduce-scatters on norms,
+    biases, and short conv kernels). For stacked layer parameters under
+    ``--compile.use-scan-layers``, the threshold is compared against one
+    layer's parameter size so scan and unstacked models replicate the same
+    logical parameters. 0 disables (existing behavior: only parameters whose
+    shard dim is smaller than the mesh stay replicated).
+    """
+
     enable_tpu_topo_mesh: bool = False
     """
     Whether to use the topology-aware mesh for TPU devices.
@@ -283,6 +295,11 @@ class ParallelismConfig:
     """
 
     def __post_init__(self):
+        if self.fsdp_min_param_bytes < 0:
+            raise ValueError(
+                "parallelism.fsdp_min_param_bytes must be >= 0, got "
+                f"{self.fsdp_min_param_bytes}"
+            )
         if self.context_parallel_load_balancer == "":
             raise ValueError(
                 "context_parallel_load_balancer cannot be an empty string. "

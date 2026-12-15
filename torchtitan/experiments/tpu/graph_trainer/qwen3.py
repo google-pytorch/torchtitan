@@ -99,7 +99,12 @@ def parallelize_qwen3(
         )
 
         annotate_expert_unshard_fqns(model)
-    configure_qwen_simple_fsdp_shard_dims(model, parallel_dims)
+    parallelism = kwargs.get("parallelism")
+    configure_qwen_simple_fsdp_shard_dims(
+        model,
+        parallel_dims,
+        min_param_bytes=getattr(parallelism, "fsdp_min_param_bytes", 0),
+    )
     model = graph_trainer_parallelize_qwen3(
         model,
         training=training,

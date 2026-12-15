@@ -37,7 +37,10 @@ def parallelize_muse_glimmer(
     model.parallelize(parallel_dims)
 
     parallelized_model = apply_simple_fsdp(
-        model, parallel_dims=parallel_dims, training=training
+        model,
+        parallel_dims=parallel_dims,
+        training=training,
+        min_param_bytes=parallelism.fsdp_min_param_bytes,
     )
     parallelized_model = apply_compile(
         parallelized_model,

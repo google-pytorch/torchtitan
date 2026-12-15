@@ -851,6 +851,27 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "SimpleFSDP"):
       self._qwen3_graph_config(config)
 
+  def test_fsdp_min_param_bytes_validation(self) -> None:
+    config = qwen3_8b()
+    config.parallelism.fsdp_min_param_bytes = 64 * 1024
+    self._qwen3_graph_config(config)
+
+    config_scan = qwen3_8b()
+    config_scan.compile.use_scan_layers = True
+    config_scan.parallelism.fsdp_min_param_bytes = 64 * 1024
+    self._qwen3_graph_config(config_scan)
+
+    bad_neg = qwen3_8b()
+    bad_neg.parallelism.fsdp_min_param_bytes = -1
+    with self.assertRaisesRegex(ValueError, "fsdp_min_param_bytes"):
+      self._qwen3_graph_config(bad_neg)
+
+    bad_fsdp = qwen3_8b()
+    bad_fsdp.parallelism.use_simple_fsdp = False
+    bad_fsdp.parallelism.fsdp_min_param_bytes = 64 * 1024
+    with self.assertRaisesRegex(ValueError, "SimpleFSDP"):
+      self._qwen3_graph_config(bad_fsdp)
+
   def test_scan_offload_warns_that_the_budget_is_ignored(self) -> None:
     config = qwen3_8b()
     config.compile.use_scan_layers = True

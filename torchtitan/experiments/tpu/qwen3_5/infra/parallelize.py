@@ -29,6 +29,7 @@ def apply_qwen3_5_simple_fsdp(
     *,
     parallel_dims: torchtitan.distributed.ParallelDims,
     training: torchtitan.config.TrainingConfig,
+    min_param_bytes: int = 0,
 ) -> nn.Module:
   """Applies SimpleFSDP to Qwen3.5, using ``edp_mesh`` for routed experts.
 
@@ -96,12 +97,14 @@ def apply_qwen3_5_simple_fsdp(
           mp_policy=mp_policy,
           shard_dim=experts_shard_dim,
           non_dp_mesh=non_dp_mesh,
+          min_param_bytes=min_param_bytes,
       )
 
   return apply_simple_fsdp(
       model,
       parallel_dims=parallel_dims,
       training=training,
+      min_param_bytes=min_param_bytes,
   )
 
 
@@ -260,11 +263,14 @@ def parallelize_qwen3_5(
   )
   if parallelism.use_simple_fsdp:
     # TPU: SimpleFSDP instead of FSDP2, on shard dims that divide the mesh.
-    configure_simple_fsdp_shard_dims(model, parallel_dims)
+    configure_simple_fsdp_shard_dims(
+        model, parallel_dims, min_param_bytes=parallelism.fsdp_min_param_bytes
+    )
     model = apply_qwen3_5_simple_fsdp(
         model,
         parallel_dims=parallel_dims,
         training=training,
+        min_param_bytes=parallelism.fsdp_min_param_bytes,
     )
 
   if tpu_compile_mode == "fullgraph" and compile_config.enable:

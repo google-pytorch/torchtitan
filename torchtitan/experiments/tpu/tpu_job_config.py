@@ -104,6 +104,12 @@ class TPUConfig:
   # ragged_gather_unpack_e4m3_tc, which unpacks them in VMEM, so the W1/W3 GEMM
   # skips its XLA unpack. None keeps the dispatcher's setting.
   ep_roe_fp8_gather_unpack: bool | None = None
+  # With ep_roe_fp8_tokens: all-gather the e4m3 tokens as float8, not as their
+  # BF16-packed view, and quantize them (and, with ep_roe_fp8_grad_tokens, the
+  # e5m2 dY rows) in one Pallas pass instead of XLA's upcast, relayout, amax
+  # and pack ops (same values; needs ep_roe_fp8_gather_unpack off). None keeps
+  # the dispatcher's setting.
+  ep_roe_fp8_plain_tokens: bool | None = None
   # With ep_roe_fp8_fused_combine: True fuses the combine's backward row gather
   # into the W2 backward kernel (dY scaled per 256-row tile; changes numerics
   # slightly). None keeps the dispatcher's setting (default: separate gather).

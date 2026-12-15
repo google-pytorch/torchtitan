@@ -38,6 +38,7 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
 from torchtitan.experiments.tpu.components import token_dispatcher as td
+from torchtitan.experiments.tpu.kernels import fp8_token_rows
 from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
     TpuRaggedDispatchMetadata,
@@ -780,7 +781,50 @@ def _run_roe_ag_keep_fp8(device, rank, world_size):
     assert torch.equal(dequantized, x_all_GD)
 
 
+def _run_e4m3_token_all_gather_plain(device, rank, world_size):
+    tokens_per_rank, dim = 4, 7168
+    torch.manual_seed(33)
+    global_x = torch.randn(
+        tokens_per_rank * world_size, dim // 128, 128, device=device
+    ).to(torch.bfloat16)
+    global_x[1] = 0  # an all-zero token must not turn into NaN
+    s = rank * tokens_per_rank
+    local_x = global_x[s:s + tokens_per_rank].clone().requires_grad_()
+    mesh = init_device_mesh(device.type, (world_size,), mesh_dim_names=("ep",))
+    pg = mesh.get_group()
+
+    q_all, scale_all = td._ep_all_gather_fp8(
+        local_x, torch.float8_e4m3fn, mesh, pg, plain=True
+    )
+    # The e4m3 rows themselves, unpadded, in the 3D token layout.
+    assert q_all.dtype == torch.float8_e4m3fn
+    assert q_all.shape == global_x.shape
+    want_q, want_scale = fp8_token_rows.quantize_rows(
+        global_x, torch.float8_e4m3fn
+    )
+    assert torch.equal(q_all.view(torch.uint8), want_q.view(torch.uint8))
+    torch.testing.assert_close(scale_all, want_scale, rtol=0, atol=0)
+    # Same tokens as the packed carrier after the dequantize.
+    packed_all, packed_scale = td._ep_all_gather_fp8(
+        local_x, torch.float8_e4m3fn, mesh, pg
+    )
+    gathered = td._DequantizeEpAllGather.apply(
+        q_all, scale_all, local_x, mesh, pg
+    )
+    want = td._dequantize_rows(
+        packed_all, packed_scale, torch.float8_e4m3fn, torch.bfloat16
+    )
+    torch.testing.assert_close(gathered, want, rtol=0, atol=0)
+
+
 class RoeE4m3TokenAllGatherTest(parameterized.TestCase):
+
+    def test_plain_e4m3_token_all_gather_matches_packed(self):
+        distributed.run_distributed(
+            2,
+            device_type.AcceleratorDeviceType.CPU,
+            _run_e4m3_token_all_gather_plain,
+        )
 
     def test_e4m3_token_all_gather_rounds_each_token_once(self):
         distributed.run_distributed(

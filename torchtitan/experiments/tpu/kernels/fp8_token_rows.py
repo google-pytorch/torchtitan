@@ -12,10 +12,18 @@ offloads BF16 all-gathers to the SparseCore, but runs a uint8 one
 synchronously on the TensorCore and rejects it when pinned to a SparseCore
 (``sparse_core_collective_offload.cc``). ``pack_halves`` / ``unpack_halves``
 are the torch (CPU) twins of the JAX ops, with the same bytes.
+``token_rows_quantize`` writes plain FP8 rows in one Pallas pass instead, for
+the float8 all-gather of ``ep_roe_fp8_plain_tokens``.
 """
 
+import functools
+import math
+
 import jax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+import numpy as np
 import torch
 from torch_tpu._internal import pallas
 
@@ -55,6 +63,78 @@ def quantize_rows_packed(x: jax.Array, code: int) -> tuple[jax.Array, jax.Array]
       ((flipped & 0x7F) == 0x7F) & (lo >= 0x80), flipped & 0x80, flipped
   )
   return jax.lax.bitcast_convert_type(lo | (hi << 8), jnp.bfloat16), scale
+
+
+# Tokens per grid step: the f32 temporaries of a [tm, 7168] block stay well
+# inside scoped VMEM.
+_TOKEN_TILE = 64
+
+
+def _token_rows_kernel(x_ref, q_ref, scale_ref, *, qd):
+  # ``quantize_rows``'s math, on [tm, D] rows.
+  x = x_ref[...].astype(jnp.float32)
+  amax = jnp.max(jnp.abs(x), axis=1, keepdims=True)
+  # XLA turns ``amax / fmax`` into this product; Mosaic would divide.
+  inv_fmax = np.float32(1.0) / np.float32(jnp.finfo(qd).max)
+  scale = jnp.maximum(amax * inv_fmax, jnp.finfo(jnp.float32).tiny)
+  scale_ref[...] = scale.reshape(scale_ref.shape)
+  v = (x / scale).reshape((x.shape[0],) + _x_rest(q_ref, x.shape[1]))
+  if v.shape != q_ref.shape:
+    # Zero rows appended in f32 (8-row tiles; 56 rows are aligned), so the FP8
+    # store is one aligned write.
+    pad = (v.shape[0], q_ref.shape[1] - v.shape[1]) + v.shape[2:]
+    v = jnp.concatenate([v, jnp.zeros(pad, v.dtype)], axis=1)
+  q_ref[...] = v.astype(qd)
+
+
+def _x_rest(q_ref, d: int) -> tuple[int, ...]:
+  """x's per-token shape in the kernel: ``q_ref``'s, without dim 1 padding."""
+  if q_ref.ndim == 2:
+    return (d,)
+  return (d // q_ref.shape[2], q_ref.shape[2])
+
+
+def token_rows_quantize(
+    x: jax.Array, qd: jnp.dtype, *, pad_to: int = 1, interpret: bool = False
+) -> tuple[jax.Array, jax.Array]:
+  """Absmax FP8 per row of ``x [N, ...]`` in one Pallas pass: ``(q, scale)``.
+
+  ``q`` is plain ``qd`` rows, with dim 1 of a 3-D ``x`` zero-padded to a
+  multiple of ``pad_to``; ``scale`` is FP32 ``[N, 1, ...]``. Same bytes as
+  ``quantize_rows`` compiled by XLA (+ the pad). The kernel reads the rows
+  2-D, the layout the token producer writes, so XLA adds no relayout.
+  """
+  n, rest = x.shape[0], x.shape[1:]
+  q_rows = rest[0]
+  if len(rest) == 2:
+    q_rows += -rest[0] % pad_to
+  q_rest = (q_rows,) + rest[1:]
+  tm = min(_TOKEN_TILE, n)
+  zeros = (0,) * len(rest)
+  return pl.pallas_call(
+      functools.partial(_token_rows_kernel, qd=qd),
+      grid=(pl.cdiv(n, tm),),
+      in_specs=[pl.BlockSpec((tm, math.prod(rest)), lambda i: (i, 0))],
+      out_specs=[
+          pl.BlockSpec((tm,) + q_rest, lambda i: (i,) + zeros),
+          pl.BlockSpec((tm,) + (1,) * len(rest), lambda i: (i,) + zeros),
+      ],
+      out_shape=[
+          jax.ShapeDtypeStruct((n,) + q_rest, qd),
+          jax.ShapeDtypeStruct((n,) + (1,) * len(rest), jnp.float32),
+      ],
+      compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+      interpret=interpret,
+      name="token_rows_quantize",
+  )(x.reshape(n, -1))
+
+
+@pallas.jax_op("tt_ep::quantize_rows_kernel")
+def quantize_rows_kernel(
+    x: jax.Array, code: int, pad_to: int
+) -> tuple[jax.Array, jax.Array]:
+  """``token_rows_quantize`` on TPU tensors (see there)."""
+  return token_rows_quantize(x, _JAX_FP8[code], pad_to=pad_to)
 
 
 @pallas.jax_op("tt_ep::dequantize_rows_packed")

@@ -11,7 +11,9 @@ import dataclasses
 import enum
 import importlib
 import inspect
+import os
 import pathlib
+import tempfile
 import typing
 from types import SimpleNamespace
 from unittest import mock
@@ -3727,7 +3729,9 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
         _ep_step_stats_unavailable=lambda config, **kwargs: None,
     )
     config = SimpleNamespace(
-        tpu_config=SimpleNamespace(log_required_ep_capacity_factor=flag)
+        tpu_config=SimpleNamespace(
+            log_required_ep_capacity_factor=flag, log_ep_expert_load_freq=0
+        )
     )
     with mock.patch.object(
         tpu_graph_trainer_module.logger, "warning"
@@ -3790,6 +3794,143 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
         "--config=graph_trainer_qwen3_debugmodel",
     ])
     self.assertFalse(default.tpu_config.log_required_ep_capacity_factor)
+
+
+class TpuGraphTrainerEpExpertLoadTest(parameterized.TestCase):
+  """``tpu_config.log_ep_expert_load_freq``: per-expert load summaries."""
+
+  def test_pop_sums_expert_counts_over_microbatches(self):
+    trainer = SimpleNamespace(
+        _ep_load_stats_enabled=True,
+        _ep_load_stats_L2=None,
+        _ep_expert_load_freq=5,
+        _ep_expert_counts_LE=None,
+    )
+    pop = lambda out: TpuGraphTrainer._pop_ep_load_stat_outputs(  # pylint: disable=g-long-lambda
+        typing.cast(typing.Any, trainer), out
+    )
+    mb1 = torch.tensor([[6, 8, 1, 2, 3, 2]], dtype=torch.int32)
+    mb2 = torch.tensor([[7, 8, 4, 0, 0, 4]], dtype=torch.int32)
+    self.assertEqual(pop(("out1", mb1)), "out1")
+    self.assertEqual(pop(("out2", mb2)), "out2")
+    # The [routed, balanced] rows are the last microbatch's; counts sum.
+    self.assertEqual(trainer._ep_load_stats_L2.tolist(), mb2.tolist())
+    self.assertEqual(trainer._ep_expert_counts_LE.tolist(), [[5, 2, 3, 6]])
+    # Without counts (capacity-factor logging only) nothing accumulates.
+    trainer._ep_expert_counts_LE = None
+    pop(("out", mb1[:, :2]))
+    self.assertIsNone(trainer._ep_expert_counts_LE)
+
+  def test_capacity_factor_log_ignores_expert_count_columns(self):
+    trainer = SimpleNamespace(
+        _ep_load_stats_enabled=True,
+        _ep_load_stats_L2=torch.tensor(
+            [[16, 8, 9, 9, 9, 5]], dtype=torch.int32
+        ),
+        parallel_dims=SimpleNamespace(
+            ep_enabled=False, get_optional_mesh=lambda name: None
+        ),
+        step=2,
+    )
+    with mock.patch.object(tpu_graph_trainer_module.logger, "info"):
+      global_L2 = TpuGraphTrainer._maybe_log_ep_load_stats(
+          typing.cast(typing.Any, trainer)
+      )
+    self.assertEqual(global_L2.tolist(), [[16, 8]])
+
+  def test_expert_load_summary_log_and_dump(self):
+    # Two MoE layers, 8 experts, EP=4 (2 experts per rank). Layer 0's two
+    # hot experts share rank 0 under the contiguous placement; layer 1 is
+    # nearly balanced (not constant, so its rank correlation is defined).
+    counts = torch.tensor(
+        [[30, 30, 5, 5, 5, 5, 5, 5], [12, 11, 10, 10, 10, 10, 9, 8]],
+        dtype=torch.int32,
+    )
+    ep_mesh = SimpleNamespace(size=lambda: 4)
+    meshes = {"ep": ep_mesh, "loss": None, "tp": None}
+    with tempfile.TemporaryDirectory() as tmp:
+      trainer = SimpleNamespace(
+          _ep_expert_counts_LE=counts,
+          _ep_expert_load_tracker=None,
+          parallel_dims=SimpleNamespace(
+              ep_enabled=True, get_optional_mesh=meshes.__getitem__
+          ),
+          config=SimpleNamespace(dump_folder=tmp),
+          step=10,
+      )
+      sums = []
+
+      def fake_sum(x, mesh=None, extra_pg=None):
+        sums.append(mesh)
+        return x
+
+      with mock.patch.object(
+          tpu_graph_trainer_module.dist_utils, "dist_sum_tensor", fake_sum
+      ), mock.patch.object(
+          tpu_graph_trainer_module,
+          "_dist_max_tensor",
+          side_effect=lambda x, mesh=None, extra_pg=None: x,
+      ), mock.patch.object(
+          tpu_graph_trainer_module.logger, "info"
+      ) as info_mock:
+        digest = TpuGraphTrainer._maybe_log_ep_expert_load(
+            typing.cast(typing.Any, trainer)
+        )
+        # The group sum spans the EP mesh, the global sum the loss mesh.
+        self.assertEqual(sums, [ep_mesh, None])
+        (message,), _ = info_mock.call_args
+        self.assertIn("[ep_expert_load] step=10 ep=4 layers=2 experts=8", message)
+        # Layer 0, contiguous: rank 0 holds 60 of 90 routes, 60 / 22.5.
+        # Maxima go through a float32 all-reduce over the EP groups.
+        self.assertAlmostEqual(digest["contiguous_max"], 60 / 22.5, places=5)
+        self.assertAlmostEqual(
+            digest["balanced_oracle_max"], 35 / 22.5, places=5
+        )
+        self.assertIn("replicated_oracle_max", digest)
+        self.assertNotIn("spearman_prev_median", digest)
+        saved = torch.load(os.path.join(tmp, "ep_expert_load", "step_0000010.pt"))
+        self.assertEqual(saved["ep"], 4)
+        self.assertEqual(saved["global_LE"].tolist(), counts.tolist())
+        self.assertEqual(saved["group_LE"].tolist(), counts.tolist())
+
+        # A second logged step reports persistence against the first.
+        trainer.step = 20
+        digest = TpuGraphTrainer._maybe_log_ep_expert_load(
+            typing.cast(typing.Any, trainer)
+        )
+        self.assertAlmostEqual(digest["spearman_prev_median"], 1.0)
+        self.assertIn("balanced_stale_max", digest)
+        (message,), _ = info_mock.call_args
+        self.assertIn("spearman_prev=", message)
+
+  def test_expert_load_flag_without_ep_layers_stays_off(self):
+    trainer = SimpleNamespace(
+        model_parts=[nn.Linear(2, 2)],
+        _ep_step_stats_unavailable=lambda config, **kwargs: None,
+    )
+    config = SimpleNamespace(
+        tpu_config=SimpleNamespace(
+            log_required_ep_capacity_factor=False, log_ep_expert_load_freq=10
+        )
+    )
+    with mock.patch.object(
+        tpu_graph_trainer_module.logger, "warning"
+    ) as warning_mock:
+      enabled = TpuGraphTrainer._configure_ep_load_stats(
+          typing.cast(typing.Any, trainer), typing.cast(typing.Any, config)
+      )
+    self.assertFalse(enabled)
+    self.assertEqual(trainer._ep_expert_load_freq, 0)
+    (message,), _ = warning_mock.call_args
+    self.assertIn("log_ep_expert_load_freq", message)
+
+  def test_expert_load_flag_is_cli_addressable(self):
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3",
+        "--config=graph_trainer_qwen3_debugmodel",
+        "--tpu_config.log_ep_expert_load_freq=25",
+    ])
+    self.assertEqual(config.tpu_config.log_ep_expert_load_freq, 25)
 
 
 if __name__ == "__main__":

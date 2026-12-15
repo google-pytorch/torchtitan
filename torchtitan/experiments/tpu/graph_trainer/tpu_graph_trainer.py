@@ -454,6 +454,12 @@ class TpuGraphTrainer(GraphTrainer):
         # return each MoE layer's most-loaded token chunk, logged on metrics
         # steps as the required capacity factor.
         self._ep_load_stats_L2: torch.Tensor | None = None
+        # `tpu_config.log_ep_expert_load_freq`: the load stats also carry each
+        # MoE layer's routes per expert, summed here over the step's
+        # microbatches and summarized every `freq` steps
+        # (`_ep_expert_load_freq`, set by `_configure_ep_load_stats`).
+        self._ep_expert_counts_LE: torch.Tensor | None = None
+        self._ep_expert_load_tracker = None
         self._ep_load_stats_enabled = self._configure_ep_load_stats(config)
 
         self._wrap_goodput_badput()
@@ -497,6 +503,8 @@ class TpuGraphTrainer(GraphTrainer):
     ) -> None:
         """Run the in-graph optimizer loop when that execution mode is selected."""
         goodput.record_step_start(self.step)
+        # Per-expert counts are summed over this step's microbatches only.
+        self._ep_expert_counts_LE = None
         if not self._optimizer_in_graph:
             super().train_step(data_iterator)
         else:
@@ -506,10 +514,19 @@ class TpuGraphTrainer(GraphTrainer):
         if self.step in (1, 5, self.config.training.steps):
             self._maybe_log_ep_drop_stats()
         # Metrics steps already wait for the device to log the loss.
-        if self._ep_load_stats_enabled and self.metrics_processor.should_log(
-            self.step
+        if (
+            self._ep_load_stats_enabled
+            and getattr(self, "_log_required_ep_capacity_factor", True)
+            and self.metrics_processor.should_log(self.step)
         ):
             self._maybe_log_ep_load_stats()
+        expert_load_freq = getattr(self, "_ep_expert_load_freq", 0)
+        if (
+            self._ep_load_stats_enabled
+            and expert_load_freq > 0
+            and self.step % expert_load_freq == 0
+        ):
+            self._maybe_log_ep_expert_load()
 
     def _ep_step_stats_unavailable(
         self, config: Config, *, allow_stacked: bool = False
@@ -552,29 +569,40 @@ class TpuGraphTrainer(GraphTrainer):
         return configure_ep_drop_stats(self.model_parts, enabled=True)
 
     def _configure_ep_load_stats(self, config: Config) -> bool:
-        """Turns on EP load stats for ``log_required_ep_capacity_factor``.
+        """Turns on EP load stats for the EP load logging flags.
 
-        Returns whether they are collected, and warns when the flag is set but
-        they can't be.
+        ``log_required_ep_capacity_factor`` needs each layer's
+        ``[routed, balanced]`` rows; ``log_ep_expert_load_freq`` also its
+        routes per expert. Returns whether they are collected, and warns when
+        a flag is set but they can't be.
         """
         from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
             configure_ep_load_stats,
         )
 
-        if not config.tpu_config.log_required_ep_capacity_factor:
+        self._log_required_ep_capacity_factor = bool(
+            config.tpu_config.log_required_ep_capacity_factor
+        )
+        self._ep_expert_load_freq = max(
+            int(config.tpu_config.log_ep_expert_load_freq or 0), 0
+        )
+        want_counts = self._ep_expert_load_freq > 0
+        if not (self._log_required_ep_capacity_factor or want_counts):
             return False
         unavailable = self._ep_step_stats_unavailable(
             config, allow_stacked=True
         )
         if unavailable is None and not configure_ep_load_stats(
-            self.model_parts, enabled=True
+            self.model_parts, enabled=True, expert_counts=want_counts
         ):
             unavailable = "no MoE layer runs a TPU EP transport"
         if unavailable is not None:
             logger.warning(
-                "[ep_load] tpu_config.log_required_ep_capacity_factor is set, "
-                f"but EP load stats are unavailable: {unavailable}"
+                "[ep_load] tpu_config.log_required_ep_capacity_factor or "
+                "log_ep_expert_load_freq is set, but EP load stats are "
+                f"unavailable: {unavailable}"
             )
+            self._ep_expert_load_freq = 0
             return False
         return True
 
@@ -690,6 +718,19 @@ class TpuGraphTrainer(GraphTrainer):
         if not self._ep_load_stats_enabled:
             return outputs
         outputs, self._ep_load_stats_L2 = outputs
+        stats = self._ep_load_stats_L2
+        if (
+            getattr(self, "_ep_expert_load_freq", 0) > 0
+            and stats is not None
+            and stats.shape[-1] > 2
+        ):
+            # Summed on the device: no host sync until the logging step.
+            counts_LE = stats[:, 2:]
+            self._ep_expert_counts_LE = (
+                counts_LE
+                if self._ep_expert_counts_LE is None
+                else self._ep_expert_counts_LE + counts_LE
+            )
         return outputs
 
     def _maybe_log_ep_load_stats(self) -> torch.Tensor | None:
@@ -716,6 +757,8 @@ class TpuGraphTrainer(GraphTrainer):
             )
 
             (local_L2,) = collect_ep_load_stat_tensors(self.model_parts)
+        # Columns past the first two are the per-expert counts, if collected.
+        local_L2 = local_L2[:, :2]
         with torch.no_grad():
             # Every EP rank sees its own experts' load, so the max spans the
             # same ranks as the drop-stat sum (see _maybe_log_ep_drop_stats).
@@ -755,6 +798,129 @@ class TpuGraphTrainer(GraphTrainer):
             f"per_layer=[{per_layer}]"
         )
         return global_L2
+
+    def _maybe_log_ep_expert_load(self) -> dict[str, float] | None:
+        """Logs how hot the experts were in the last step, and dumps the counts.
+
+        Sums each MoE layer's routes per expert over this step's microbatches
+        and over one EP group (the routes that group's ranks process) and over
+        every rank holding distinct tokens (the job), then summarizes them
+        with ``ep_placement.ExpertLoadTracker``: concentration, the busiest
+        rank's load over the mean under the contiguous, strided, balanced
+        (permutation) and replicated placements, and persistence against the
+        previous logged step. Imbalances are maxed over the EP groups. Rank 0
+        also saves both ``[n_moe_layers, E]`` histograms to
+        ``<dump_folder>/ep_expert_load/step_<step>.pt`` for offline analysis.
+        Returns the logged digest (``None`` when nothing is collected).
+        """
+        from torchtitan.experiments.tpu.components.ep_placement import (  # pylint: disable=g-import-not-at-top
+            ExpertLoadTracker,
+        )
+
+        local_LE = self._ep_expert_counts_LE
+        if local_LE is None:
+            # Untraced step: the forward left the last microbatch's stats on
+            # the MoE layers.
+            from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
+                collect_ep_load_stat_tensors,
+            )
+
+            stats = collect_ep_load_stat_tensors(self.model_parts)
+            if not stats or stats[0].shape[-1] <= 2:
+                return None
+            local_LE = stats[0][:, 2:]
+        ep_mesh = self.parallel_dims.get_optional_mesh("ep")
+        ep_size = ep_mesh.size() if ep_mesh is not None else 1
+        num_experts = local_LE.shape[-1]
+        if num_experts % ep_size != 0:
+            logger.warning(
+                f"[ep_expert_load] {num_experts} experts do not divide over "
+                f"ep={ep_size}; not summarizing"
+            )
+            return None
+        with torch.no_grad():
+            # Same token-holding ranks as the drop-stat sum.
+            loss_mesh = self.parallel_dims.get_optional_mesh("loss")
+            tp_mesh = (
+                self.parallel_dims.get_optional_mesh("tp")
+                if self.parallel_dims.ep_enabled
+                else None
+            )
+            extra_pg = tp_mesh.get_group() if tp_mesh is not None else None
+            local = local_LE.detach().to(torch.int64)
+            group_LE = dist_utils.dist_sum_tensor(local, ep_mesh).cpu()
+            global_LE = dist_utils.dist_sum_tensor(
+                local, loss_mesh, extra_pg=extra_pg
+            ).cpu()
+        if self._ep_expert_load_tracker is None:
+            # One redundant slot per rank: the smallest replication budget.
+            self._ep_expert_load_tracker = ExpertLoadTracker(
+                ep=ep_size, num_redundant=ep_size if ep_size > 1 else 0
+            )
+        _, digest = self._ep_expert_load_tracker.update(group_LE, global_LE)
+        # Worst EP group: max-reduce the per-group maxima.
+        max_keys = sorted(
+            k
+            for k in digest
+            if k.endswith("_max") and not k.startswith("spearman")
+        )
+        if max_keys:
+            with torch.no_grad():
+                worst = _dist_max_tensor(
+                    torch.tensor(
+                        [digest[k] for k in max_keys],
+                        dtype=torch.float32,
+                        device=local_LE.device,
+                    ),
+                    loss_mesh,
+                    extra_pg=extra_pg,
+                ).cpu()
+            digest.update(zip(max_keys, worst.tolist()))
+
+        def fmt(name: str) -> str:
+            mx, med = digest.get(f"{name}_max"), digest.get(f"{name}_median")
+            if mx is None:
+                return ""
+            return f"{name}={mx:.3f}/{med:.3f} "
+
+        persistence = ""
+        if "spearman_prev_median" in digest:
+            persistence = (
+                f"spearman_prev={digest['spearman_prev_median']:.3f}"
+                f"/{digest['spearman_prev_min']:.3f} "
+                f"top5%_jaccard_prev={digest['top_jaccard_prev_median']:.3f}"
+            )
+        logger.info(
+            f"[ep_expert_load] step={self.step} ep={ep_size} "
+            f"layers={global_LE.shape[0]} experts={num_experts} "
+            "(imbalance max/median over layers) "
+            f"{fmt('contiguous')}{fmt('strided')}{fmt('balanced_oracle')}"
+            f"{fmt('balanced_stale')}{fmt('replicated_oracle')}"
+            f"{fmt('hottest_x_ep')}"
+            f"layers_hottest_over_rank_share="
+            f"{int(digest.get('layers_hottest_over_rank_share', 0))} "
+            f"top1%/5%/10%_share="
+            f"{digest.get('top0.01_share_median', 0.0):.3f}/"
+            f"{digest.get('top0.05_share_median', 0.0):.3f}/"
+            f"{digest.get('top0.1_share_median', 0.0):.3f} "
+            f"{persistence}"
+        )
+        if not torch.distributed.is_initialized() or (
+            torch.distributed.get_rank() == 0
+        ):
+            dump_dir = os.path.join(self.config.dump_folder, "ep_expert_load")
+            os.makedirs(dump_dir, exist_ok=True)
+            torch.save(
+                {
+                    "step": self.step,
+                    "ep": ep_size,
+                    "group_LE": group_LE.to(torch.int32),
+                    "global_LE": global_LE.to(torch.int32),
+                    "digest": dict(digest),
+                },
+                os.path.join(dump_dir, f"step_{self.step:07d}.pt"),
+            )
+        return digest
 
     def _register_optimizer_buffers(self) -> None:
         """Register persistent optstate buffers for the in-graph optimizer."""

@@ -96,6 +96,17 @@ class TPUConfig:
   # buffer would overflow. Not an `ep_*` field: those configure the EP layers
   # (`use_expert_parallel_from_config`), and this only logs.
   log_required_ep_capacity_factor: bool = False
+  # TpuGraphTrainer only. N > 0 logs how hot the experts were every N steps
+  # (`[ep_expert_load]`): each MoE layer's routes per expert, summed over the
+  # step's microbatches and over one EP group or the whole job, summarized as
+  # expert concentration, the busiest EP rank's load over the mean under the
+  # contiguous, strided, balanced (permuted) and replicated expert placements,
+  # and step-to-step persistence of the hot experts (see
+  # `components/ep_placement.py`). Rank 0 also saves the per-expert counts to
+  # `<dump_folder>/ep_expert_load/step_<step>.pt`. Every step then returns an
+  # extra `[L_moe, 2 + num_experts]` int32 output, but only logging steps
+  # sync with the host. 0 (the default) is off and leaves the step unchanged.
+  log_ep_expert_load_freq: int = 0
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

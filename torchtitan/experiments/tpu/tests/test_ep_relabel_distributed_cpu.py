@@ -222,6 +222,27 @@ def _run_ep_exchange(device, rank, world_size):
       ep=world_size,
   )
   assert torch.equal(out, full[rank * per : (rank + 1) * per])
+  # Uneven contiguous ranges along dim 1 of a stacked [L, E, D] tensor, in
+  # a rank order that differs from slot order (as EP x efsdp shards can).
+  sizes = [2 + (i % 2) for i in range(world_size)]
+  order = list(reversed(range(world_size)))
+  ranges, lo = [None] * world_size, 0
+  for i in order:
+    ranges[i] = (lo, sizes[i])
+    lo += sizes[i]
+  stacked = torch.arange(3 * lo * 2, dtype=torch.float32).reshape(3, lo, 2)
+  my_lo, my_n = ranges[rank]
+  for seed in range(3):
+    src = torch.randperm(lo, generator=torch.Generator().manual_seed(seed))
+    out = rl.exchange_rows(
+        stacked[:, my_lo : my_lo + my_n].clone(),
+        src,
+        ranges=ranges,
+        index=rank,
+        dim=1,
+    )
+    want = stacked[:, src][:, my_lo : my_lo + my_n]
+    assert torch.equal(out, want), (seed, rank)
 
 
 def _run_ep_moe_relabel(device, rank, world_size):

@@ -26,8 +26,9 @@ What this module provides:
   to routing groups (DeepSeek's group-limited routing picks groups by
   contiguous expert-id blocks, so an expert must stay in its group's block).
 - ``permute_expert_rows_``: the move for a tensor that holds every expert.
-- ``exchange_expert_rows``: the move for a tensor sharded over EP on its expert
-  dim (each rank holds slots ``[r * E/ep, (r + 1) * E/ep)``): one uneven
+- ``exchange_rows`` / ``exchange_expert_rows``: the move for a tensor sharded
+  on its expert dim (any contiguous slot range per rank, e.g. EP x expert-FSDP
+  shards of a stacked ``[L, E, ...]`` parameter along dim 1): one uneven
   all-to-all that sends only the rows that change rank.
 - ``relabel_moe_``: applies one permutation to a ``MoE`` module (router gate,
   per-expert bias and counters, routed experts) and to the optimizer state of
@@ -51,6 +52,7 @@ from torchtitan.experiments.tpu.components.ep_placement import (
 __all__ = [
     "align_to_current_ranks",
     "exchange_expert_rows",
+    "exchange_rows",
     "group_balanced_placement",
     "moe_expert_tensors",
     "permute_expert_rows_",
@@ -172,63 +174,78 @@ def permute_expert_rows_(
   return tensor
 
 
-def exchange_expert_rows(
+def exchange_rows(
     local: torch.Tensor,
     src: torch.Tensor,
     *,
-    rank: int,
-    ep: int,
+    ranges: list[tuple[int, int]],
+    index: int,
     group: dist.ProcessGroup | None = None,
+    dim: int = 0,
 ) -> torch.Tensor:
-  """New local shard of an EP-sharded per-expert tensor after relabeling.
+  """New local shard of a per-expert tensor sharded along ``dim``.
 
-  ``local`` is this rank's ``[E / ep, ...]`` rows (slots
-  ``[rank * E/ep, (rank + 1) * E/ep)``). Rows that keep their rank are copied
-  locally; the rest move in one uneven ``all_to_all_single`` over ``group``
-  (every rank must call this with the same ``src``). Returns a new tensor.
+  ``ranges[i] = (lo, n)``: group rank ``i`` holds slots ``[lo, lo + n)``
+  (disjoint, covering every slot); this rank is ``index`` and ``local`` holds
+  its ``n`` rows along ``dim``. After relabeling, new slot ``s`` holds old
+  slot ``src[s]``. Rows that stay on this rank are copied locally; the rest
+  move in one uneven ``all_to_all_single`` over ``group`` (every rank of the
+  group calls this with the same ``src`` and ``ranges``). Returns a new
+  tensor.
   """
-  per_rank = local.shape[0]
+  world = len(ranges)
   src_list = src.to(torch.int64).flatten().tolist()
-  if len(src_list) != per_rank * ep:
-    raise ValueError(
-        f"src has {len(src_list)} slots, expected {per_rank} x ep={ep}"
-    )
-  my_lo = rank * per_rank
-  # Rows this rank sends, grouped by destination rank in destination-slot
-  # order, and where each received row goes.
+  owner_of = [-1] * len(src_list)
+  for i, (lo, n) in enumerate(ranges):
+    for s in range(lo, lo + n):
+      if owner_of[s] >= 0:
+        raise ValueError(f"slot {s} is held by ranks {owner_of[s]} and {i}")
+      owner_of[s] = i
+  if min(owner_of, default=0) < 0:
+    raise ValueError("ranges do not cover every slot")
+  my_lo, my_n = ranges[index]
+  x = local.movedim(dim, 0)
+  if x.shape[0] != my_n:
+    raise ValueError(f"local has {x.shape[0]} rows along dim {dim}, not {my_n}")
+  # Rows this rank sends, grouped by destination in destination-slot order.
   send_rows: list[int] = []
-  send_counts = [0] * ep
-  for dst in range(ep):
-    for j in range(per_rank):
-      s_old = src_list[dst * per_rank + j]
-      if dst != rank and my_lo <= s_old < my_lo + per_rank:
-        send_rows.append(s_old - my_lo)
+  send_counts = [0] * world
+  for dst, (lo, n) in enumerate(ranges):
+    if dst == index:
+      continue
+    for s_new in range(lo, lo + n):
+      if owner_of[src_list[s_new]] == index:
+        send_rows.append(src_list[s_new] - my_lo)
         send_counts[dst] += 1
+  # Where received rows go (grouped by source rank), and the local copies.
   recv_slots: list[int] = []
-  recv_counts = [0] * ep
+  recv_counts = [0] * world
   keep_new, keep_old = [], []
-  for owner in range(ep):
-    for j in range(per_rank):
+  for owner in range(world):
+    for j in range(my_n):
       s_old = src_list[my_lo + j]
-      if s_old // per_rank != owner:
+      if owner_of[s_old] != owner:
         continue
-      if owner == rank:
+      if owner == index:
         keep_new.append(j)
         keep_old.append(s_old - my_lo)
       else:
         recv_slots.append(j)
         recv_counts[owner] += 1
-  out = torch.empty_like(local)
+  dev = local.device
+  out = torch.empty_like(x)
   if keep_new:
-    idx_new = torch.tensor(keep_new, dtype=torch.int64, device=local.device)
-    idx_old = torch.tensor(keep_old, dtype=torch.int64, device=local.device)
-    out.index_copy_(0, idx_new, local.index_select(0, idx_old))
-  if ep > 1:
+    out.index_copy_(
+        0,
+        torch.tensor(keep_new, dtype=torch.int64, device=dev),
+        x.index_select(0, torch.tensor(keep_old, dtype=torch.int64, device=dev)),
+    )
+  if world > 1:
     # Every rank joins the collective, even with nothing to send or receive.
-    send = local.index_select(
-        0, torch.tensor(send_rows, dtype=torch.int64, device=local.device)
+    send = x.index_select(
+        0, torch.tensor(send_rows, dtype=torch.int64, device=dev)
     ).contiguous()
-    recv = local.new_empty((sum(recv_counts),) + tuple(local.shape[1:]))
+    recv = x.new_empty((sum(recv_counts),) + tuple(x.shape[1:]))
     dist.all_to_all_single(
         recv,
         send,
@@ -238,11 +255,33 @@ def exchange_expert_rows(
     )
     if recv_slots:
       out.index_copy_(
-          0,
-          torch.tensor(recv_slots, dtype=torch.int64, device=local.device),
-          recv,
+          0, torch.tensor(recv_slots, dtype=torch.int64, device=dev), recv
       )
-  return out
+  return out.movedim(0, dim).contiguous()
+
+
+def exchange_expert_rows(
+    local: torch.Tensor,
+    src: torch.Tensor,
+    *,
+    rank: int,
+    ep: int,
+    group: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+  """``exchange_rows`` for an EP-sharded tensor: rank ``r`` holds slots
+  ``[r * E/ep, (r + 1) * E/ep)`` along dim 0."""
+  per_rank = local.shape[0]
+  if src.numel() != per_rank * ep:
+    raise ValueError(
+        f"src has {src.numel()} slots, expected {per_rank} x ep={ep}"
+    )
+  return exchange_rows(
+      local,
+      src,
+      ranges=[(r * per_rank, per_rank) for r in range(ep)],
+      index=rank,
+      group=group,
+  )
 
 
 def moe_expert_tensors(moe: torch.nn.Module) -> dict[str, torch.Tensor]:

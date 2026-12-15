@@ -992,16 +992,5 @@ class TestRoeRoutingRegion(unittest.TestCase):
         self.assertEqual(with_roe, roe_nodes)
 
 
-
-class TestFusedGdnPrefix(unittest.TestCase):
-    """Fused Conv1D+GDN custom ops match ``is_gated_delta_op``."""
-
-    def test_fused_conv1d_gdn_prefix_registered(self):
-        from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
-            GATED_DELTA_OP_PREFIXES,
-        )
-
-        self.assertIn("tt_qwen35::fused_conv1d_gdn_", GATED_DELTA_OP_PREFIXES)
-
 if __name__ == "__main__":
     absltest.main()

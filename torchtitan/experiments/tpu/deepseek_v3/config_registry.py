@@ -654,6 +654,4 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8() -> TpuGraphTrainer.Config:
       # this recipe uses Ring-of-Experts instead.
       xla_tpu_offload_gather_to_sparsecore=tpu_flags.REMOVE,
   )
-  config.training.num_tokens_per_microbatch_per_dp_rank = 32768
-  config.training.num_tokens_per_train_step = 16777216
   return config

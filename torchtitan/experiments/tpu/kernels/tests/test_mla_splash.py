@@ -53,16 +53,20 @@ def _inputs(docs, dtype, heads=4, dr=64):
 
 def _runtime_mask(seg):
   """A random keep-mask ``[B, S, S]`` in which each query keeps its document's
-  first key, plus edge cases. Example 0: no query keeps keys 128-255 (a kv
-  block without kept keys), queries 256-383 keep only that first key. Example
-  1: queries 256-511 keep every allowed key in 0-255 (tiles that keep every
-  key), and queries 384-511 none in 256-511 (dropped tiles off the diagonal)."""
-  pos = jnp.arange(seg.shape[1])
+  first key, plus edge cases, in quarters of S (128 at S 512). Example 0: no
+  query keeps keys in quarter 1 (a kv block without kept keys), queries in
+  quarter 2 keep only that first key. Example 1: queries in the second half
+  keep every allowed key in the first half (tiles that keep every key), and
+  queries in quarter 3 none in the second half (dropped tiles off the
+  diagonal)."""
+  s = seg.shape[1]
+  q1, q2, q3 = s // 4, s // 2, 3 * s // 4
+  pos = jnp.arange(s)
   allowed = (pos[:, None] >= pos[None, :]) & (seg[:, :, None] == seg[:, None, :])
   first_key = jnp.argmax(allowed, axis=-1)
   keep = jax.random.bernoulli(jax.random.PRNGKey(5), 0.5, allowed.shape)
-  keep = keep.at[0, :, 128:256].set(False).at[0, 256:384].set(False)
-  keep = keep.at[1, 256:, :256].set(True).at[1, 384:, 256:].set(False)
+  keep = keep.at[0, :, q1:q2].set(False).at[0, q2:q3].set(False)
+  keep = keep.at[1, q2:, :q2].set(True).at[1, q3:, q2:].set(False)
   keep |= pos == first_key[..., None]
   return keep & allowed
 
@@ -129,23 +133,23 @@ class MlaSplashTest(parameterized.TestCase):
                  heads_per_step=heads_per_step, diag_skip=diag_skip,
                  interpret=True, mask_bits=mla_splash.pack_mask_bits(keep))
 
-    o, lse = mla_splash.mla_splash_fwd(
-        q, kv, k_pe, cos, sin, seg, scale=scale, **tiles)
-    grads = mla_splash.mla_splash_bwd(
-        q, kv, k_pe, cos, sin, seg, o, lse, do, scale=scale, split=split,
-        **tiles)
-
-    o_ref, lse_ref = mla_splash.mla_reference(
-        q, kv, k_pe, cos, sin, seg, scale=scale, mask=keep)
-
     def loss(q_, kv_, k_pe_):
       o_, _ = mla_splash.mla_reference(
           q_, kv_, k_pe_, cos, sin, seg, scale=scale, mask=keep)
       return jnp.sum(o_ * do.astype(jnp.float32))
 
-    grads_ref = jax.grad(loss, argnums=(0, 1, 2))(
-        q.astype(jnp.float32), kv.astype(jnp.float32),
-        k_pe.astype(jnp.float32))
+    # As in test_matches_reference: true f32 dots on a TPU host too.
+    with jax.default_matmul_precision("highest"):
+      o, lse = mla_splash.mla_splash_fwd(
+          q, kv, k_pe, cos, sin, seg, scale=scale, **tiles)
+      grads = mla_splash.mla_splash_bwd(
+          q, kv, k_pe, cos, sin, seg, o, lse, do, scale=scale, split=split,
+          **tiles)
+      o_ref, lse_ref = mla_splash.mla_reference(
+          q, kv, k_pe, cos, sin, seg, scale=scale, mask=keep)
+      grads_ref = jax.grad(loss, argnums=(0, 1, 2))(
+          q.astype(jnp.float32), kv.astype(jnp.float32),
+          k_pe.astype(jnp.float32))
 
     self.assertLess(_rel_err(o, o_ref), tol)
     self.assertLess(_rel_err(lse, lse_ref), tol)
@@ -182,14 +186,50 @@ class MlaSplashTest(parameterized.TestCase):
     bits = (words[..., (k // 4096) * 128 + k % 128] >> ((k // 128) % 32)) & 1
     np.testing.assert_array_equal(bits.astype(bool), np.asarray(keep))
 
-  @parameterized.parameters(
-      dict(kv_major=False, block_q=128, block_kv=128),
-      dict(kv_major=True, block_q=256, block_kv=128),
-      dict(kv_major=True, block_q=128, block_kv=256),
+  @parameterized.product(
+      tiles=((1024, 1024), (1024, 512), (512, 256), (256, 128)),
+      kv_rows=(False, True),
   )
-  def test_mask_schedule_lists_kept_tiles(self, kv_major, block_q, block_kv):
+  def test_mask_bits_tile_reads_its_keys(self, tiles, kv_rows):
+    # What a kernel tile reads, at S 8192 (two word blocks): the word block
+    # picked by _mask_bits_spec's index map, unpacked by _mask_bits_tile at
+    # the tile's bit offset in that block.
+    block_q, block_kv = tiles
+    b, s = 2, 8192
+    keep = jax.random.bernoulli(
+        jax.random.PRNGKey(4), 0.5, (b, 2 * block_q, s))
+    words = mla_splash.pack_mask_bits(keep)
+    index_map = mla_splash._mask_bits_spec(words, block_q, block_kv).index_map
+    for ex in range(b):
+      for i in range(2):
+        for j in range(s // block_kv):
+          ex_, i_, w = index_map(0, 0, jnp.array([ex]), jnp.array([i]),
+                                 jnp.array([j]))
+          tile_words = words[ex_, i_ * block_q:(i_ + 1) * block_q,
+                             w * 128:(w + 1) * 128]
+          got = mla_splash._mask_bits_tile(tile_words, j, block_kv,
+                                           kv_rows=kv_rows)
+          want = keep[ex, i * block_q:(i + 1) * block_q,
+                      j * block_kv:(j + 1) * block_kv]
+          np.testing.assert_array_equal(
+              got, want.T if kv_rows else want, err_msg=f"{ex=} {i=} {j=}")
+
+  @parameterized.parameters(
+      dict(kv_major=False, block_q=128, block_kv=128, s=512),
+      dict(kv_major=True, block_q=256, block_kv=128, s=512),
+      dict(kv_major=True, block_q=128, block_kv=256, s=512),
+      # Two word blocks: tiles past key 4096 read the second.
+      dict(kv_major=False, block_q=1024, block_kv=1024, s=8192),
+      dict(kv_major=True, block_q=1024, block_kv=512, s=8192),
+  )
+  def test_mask_schedule_lists_kept_tiles(self, kv_major, block_q, block_kv,
+                                          s):
     docs = ((100, 300, 112), (512,))
-    seg = _inputs(docs, jnp.float32)[5]
+    seg = jnp.stack([
+        jnp.repeat(jnp.arange(len(d)), jnp.array(d) * (s // _S),
+                   total_repeat_length=s)
+        for d in docs
+    ]).astype(jnp.int32)
     keep = _runtime_mask(seg)
     num_active, sched = mla_splash._schedule(
         seg, block_q, block_kv, kv_major=kv_major, diag_bands=False,
@@ -200,12 +240,12 @@ class MlaSplashTest(parameterized.TestCase):
     # key or the kv block's first query; no element mask iff every pair is
     # causal, same-document and kept.
     seg, keep = np.asarray(seg), np.asarray(keep)
-    pos = np.arange(_S)
+    pos = np.arange(s)
     expected, dropped = [], 0
     for b in range(_B):
       allowed = (pos[:, None] >= pos[None, :]) & (seg[b][:, None] == seg[b][None, :])
-      for i in range(_S // block_q):
-        for j in range(_S // block_kv):
+      for i in range(s // block_q):
+        for j in range(s // block_kv):
           rows = slice(i * block_q, (i + 1) * block_q)
           cols = slice(j * block_kv, (j + 1) * block_kv)
           first_query = i == j * block_kv // block_q
@@ -225,11 +265,13 @@ class MlaSplashTest(parameterized.TestCase):
 
   def test_rejects_bad_mask_bits(self):
     q, kv, k_pe, cos, sin, seg, _ = _inputs(((512,), (512,)), jnp.float32)
-    with self.assertRaisesRegex(ValueError, "mask_bits must be int32"):
-      mla_splash.mla_splash_fwd(q, kv, k_pe, cos, sin, seg, scale=1.0,
-                                mask_bits=jnp.zeros((_B, _S, 16), jnp.int32),
-                                block_q=128, block_kv=128, heads_per_step=2,
-                                interpret=True)
+    for mask_bits in (jnp.zeros((_B, _S, 16), jnp.int32),
+                      jnp.zeros((_B, _S, 128), jnp.uint32)):
+      with self.assertRaisesRegex(ValueError, "mask_bits must be int32"):
+        mla_splash.mla_splash_fwd(q, kv, k_pe, cos, sin, seg, scale=1.0,
+                                  mask_bits=mask_bits, block_q=128,
+                                  block_kv=128, heads_per_step=2,
+                                  interpret=True)
 
   @parameterized.parameters(
       dict(kv_major=False, block_q=128, block_kv=128, diag_bands=True),

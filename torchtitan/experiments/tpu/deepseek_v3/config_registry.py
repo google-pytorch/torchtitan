@@ -1197,3 +1197,33 @@ def deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy_oq_mao_gu() -> (
   return _with_gather_unpack(
       deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy_oq_mao()
   )
+
+
+def _with_plain_tokens(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
+  """The e4m3 tokens all-gathered as float8 rows, not their BF16-packed view.
+
+  The packed view's all-gather output needs a relayout copy before the
+  gather (4 per MoE layer at 256 chips); plain e4m3 rows need none. The
+  gather-unpack kernel has nothing to unpack then, so it goes off.
+  """
+  config.tpu_config.ep_roe_fp8_plain_tokens = True
+  config.tpu_config.ep_roe_fp8_gather_unpack = False
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_stack1_fp8bwd_rsm_fp8dy_oq_mao_gu_plain() -> (
+    TpuGraphTrainer.Config
+):
+  """``..._oq_mao_gu`` with ``_with_plain_tokens``."""
+  return _with_plain_tokens(
+      deepseek_v3_671b_fsdp_scan_ep16_4x8x8_stack1_fp8bwd_rsm_fp8dy_oq_mao_gu()
+  )
+
+
+def deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy_oq_mao_gu_plain() -> (
+    TpuGraphTrainer.Config
+):
+  """``..._proxy_..._oq_mao_gu`` with ``_with_plain_tokens``."""
+  return _with_plain_tokens(
+      deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy_oq_mao_gu()
+  )

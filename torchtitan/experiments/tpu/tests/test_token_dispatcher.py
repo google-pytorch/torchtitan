@@ -1948,3 +1948,193 @@ def test_quantize_ragged_all_to_all_warns_only_when_auto_picks_roe(
         assert warning.call_args[0][1:] == ("auto", "ring_of_experts")
     else:
         warning.assert_not_called()
+
+
+def test_quantized_ragged_dispatch_compiles_fullgraph(monkeypatch):
+    """Quantized ragged dispatch compiles under ``fullgraph=True`` without duplicate-input errors."""
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    class _Ep2Mesh(_FakeEpMesh):
+        def get_group(self):
+            return None
+
+        def get_local_rank(self):
+            return 0
+
+    class _DispatchModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("_ep_local_rank", torch.zeros((1,), dtype=torch.long))
+            self.dispatcher = TpuAllToAllTokenDispatcher.Config(
+                num_experts=4,
+                top_k=2,
+                ep_transport="ragged_all_to_all",
+                ep_quantize_ragged_all_to_all=True,
+            ).build()
+            self.dispatcher.ep_mesh = _Ep2Mesh(2)
+            self.dispatcher.bind_ep_rank_holder(self)
+
+        def forward(self, x, scores, expert_ids, counts):
+            routed, _, meta = self.dispatcher.dispatch(x, scores, expert_ids, counts)
+            return routed, meta.lhs_q_RD, meta.lhs_scale_R
+
+    def fake_a2a(
+        operand,
+        output_rows,
+        input_offsets,
+        send_sizes,
+        output_offsets,
+        recv_sizes,
+        ep_mesh,
+        pg,
+        uninitialized_output=False,
+    ):
+        del input_offsets, send_sizes, output_offsets, recv_sizes, ep_mesh, pg, uninitialized_output
+        if output_rows <= operand.shape[0]:
+            return operand[:output_rows]
+        pad = operand.new_zeros((output_rows - operand.shape[0], *operand.shape[1:]))
+        return torch.cat([operand, pad], dim=0)
+
+    mod = _DispatchModule()
+    x = torch.randn(4, 16, dtype=torch.bfloat16, requires_grad=True)
+    scores = torch.rand(4, 2, dtype=torch.bfloat16, requires_grad=True)
+    expert_ids = torch.tensor([[0, 1], [2, 3], [0, 2], [1, 3]], dtype=torch.long)
+    counts = torch.bincount(expert_ids.reshape(-1), minlength=4).to(torch.int32)
+
+    monkeypatch.setattr(
+        mod.dispatcher,
+        "_gather_expert_counts",
+        lambda local, pg, ep: torch.cat([local, local]),
+    )
+    monkeypatch.setattr(td, "_ragged_all_to_all_impl", fake_a2a)
+    compiled = torch.compile(mod, fullgraph=True, backend="aot_eager")
+    routed, lhs_q, lhs_scale = compiled(x, scores, expert_ids, counts)
+    routed.sum().backward()
+
+    assert lhs_q.dtype == torch.float8_e4m3fn
+    assert lhs_scale.dtype == torch.float32
+    assert x.grad is not None and x.grad.shape == x.shape
+
+
+@pytest.mark.parametrize("bf16_combine", [False, True])
+def test_quantized_ragged_bf16_combine_controls_bwd_fp32(
+    monkeypatch, bf16_combine
+):
+    """``_RaggedQuantizedDispatch`` backward upcasts to FP32 iff ``bf16_combine=False``."""
+    from types import SimpleNamespace
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    def fake_a2a(
+        operand,
+        output_rows,
+        input_offsets,
+        send_sizes,
+        output_offsets,
+        recv_sizes,
+        ep_mesh,
+        pg,
+        uninitialized_output=False,
+    ):
+        del input_offsets, send_sizes, output_offsets, recv_sizes, ep_mesh, pg, uninitialized_output
+        return operand[:output_rows]
+
+    monkeypatch.setattr(td, "_ragged_all_to_all_impl", fake_a2a)
+    inv = torch.arange(6, dtype=torch.long)
+    zeros = torch.zeros(2, dtype=torch.int32)
+    ctx = SimpleNamespace(
+        saved_tensors=(inv, zeros, zeros, zeros, zeros),
+        needs_input_grad=(True, False),
+        input_shape=(3, 4),
+        score_shape=(3, 2),
+        num_routed=6,
+        ep_mesh=None,
+        pg=None,
+        top_k=2,
+        bf16_combine=bf16_combine,
+        bwd_uninitialized_output=False,
+    )
+
+    def bwd_grad(g):
+        return td._RaggedQuantizedDispatch.backward(
+            ctx, g, None, None, None, None
+        )[0]
+
+    g = torch.randn(6, 4, dtype=torch.bfloat16)
+    assert _has_fp32_values(bwd_grad, g) == (not bf16_combine)
+
+
+@pytest.mark.parametrize(
+    "uninit,cap,want_fwd,want_bwd",
+    [
+        (False, None, False, False),
+        (True, None, True, True),
+        (True, 1.0, True, False),
+    ],
+)
+def test_quantized_ragged_forwards_uninitialized_buffers(
+    uninit, cap, want_fwd, want_bwd
+):
+    """``ragged_uninitialized_buffers`` flows through quantized ragged dispatch and backward."""
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    class _Ep2Mesh(_FakeEpMesh):
+        def get_group(self):
+            return None
+
+        def get_local_rank(self):
+            return 0
+
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=4,
+        top_k=2,
+        ep_transport="ragged_all_to_all",
+        ep_capacity_factor=cap,
+        ep_quantize_ragged_all_to_all=True,
+        ragged_uninitialized_buffers=uninit,
+    ).build()
+    dispatcher.ep_mesh = _Ep2Mesh(2)
+    holder = torch.nn.Module()
+    holder.register_buffer("_ep_local_rank", torch.zeros((1,), dtype=torch.long))
+    dispatcher.bind_ep_rank_holder(holder)
+
+    seen_uninit = []
+
+    def fake_a2a(
+        operand,
+        output_rows,
+        input_offsets,
+        send_sizes,
+        output_offsets,
+        recv_sizes,
+        ep_mesh,
+        pg,
+        uninitialized_output=False,
+    ):
+        del input_offsets, send_sizes, output_offsets, recv_sizes, ep_mesh, pg
+        seen_uninit.append((operand.dtype, uninitialized_output))
+        if output_rows <= operand.shape[0]:
+            return operand[:output_rows]
+        pad = operand.new_zeros((output_rows - operand.shape[0], *operand.shape[1:]))
+        return torch.cat([operand, pad], dim=0)
+
+    x = torch.randn(4, 16, dtype=torch.bfloat16, requires_grad=True)
+    scores = torch.rand(4, 2, dtype=torch.bfloat16, requires_grad=True)
+    expert_ids = torch.tensor([[0, 1], [2, 3], [0, 2], [1, 3]], dtype=torch.long)
+    counts = torch.bincount(expert_ids.reshape(-1), minlength=4).to(torch.int32)
+
+    with (
+        mock.patch.object(
+            dispatcher,
+            "_gather_expert_counts",
+            side_effect=lambda local, pg, ep: torch.cat([local, local]),
+        ),
+        mock.patch.object(td, "_ragged_all_to_all_impl", side_effect=fake_a2a),
+    ):
+        routed, _, _ = dispatcher.dispatch(x, scores, expert_ids, counts)
+        routed.sum().backward()
+
+    assert seen_uninit == [
+        (torch.float8_e4m3fn, want_fwd),
+        (torch.float32, want_fwd),
+        (torch.bfloat16, want_bwd),
+    ]

@@ -22,14 +22,15 @@ class EmptyRowsTest(absltest.TestCase):
     self.assertEqual(out.dtype, jnp.bfloat16)
 
   def test_lowers_to_allocate_buffer_on_tpu(self):
-    like = jax.ShapeDtypeStruct((16, 7168), jnp.bfloat16)
-    exported = jax.export.export(
-        jax.jit(lambda x: empty_rows._empty_rows_jax(x, 256)),
-        platforms=("tpu",),
-    )(like)
-    text = exported.mlir_module()
-    self.assertIn("AllocateBuffer", text)
-    self.assertNotIn("stablehlo.broadcast", text)
+    for dtype in (jnp.bfloat16, jnp.float8_e4m3fn):
+      like = jax.ShapeDtypeStruct((16, 7168), dtype)
+      exported = jax.export.export(
+          jax.jit(lambda x: empty_rows._empty_rows_jax(x, 256)),
+          platforms=("tpu",),
+      )(like)
+      text = exported.mlir_module()
+      self.assertIn("AllocateBuffer", text)
+      self.assertNotIn("stablehlo.broadcast", text)
 
   def test_zero_rows_are_zero_fp8(self):
     # The FP8 receive buffer of the quantized ragged all-to-all dispatch.

@@ -698,10 +698,11 @@ class _RaggedQuantizedDispatch(torch.autograd.Function):
   and never materializes a BF16 `[N, D]` send buffer in forward. ``lhs_q_RD``
   (``float8_e4m3fn``, exchanged as such) and ``lhs_scale_R`` (FP32
   ``[r_static, 1]``) are non-differentiable; their receive rows that no rank
-  sends are zero. ``lhs_carrier_RD`` (BF16 ``[r_static, D]``) is a zero-stride
-  expanded scalar: ``tt_experts::fp8_paired_lhs_grouped_mm*`` never reads it,
-  so it needs no storage, and it carries BF16 ``dInput`` back into the BF16
-  reverse ``ragged_all_to_all`` and token-major reduction into ``x_TD``.
+  sends are zero, or undefined with ``fwd_uninitialized_output``.
+  ``lhs_carrier_RD`` (BF16 ``[r_static, D]``) is a zero-stride expanded scalar:
+  ``tt_experts::fp8_paired_lhs_grouped_mm*`` never reads it, so it needs no
+  storage, and it carries BF16 ``dInput`` back into the BF16 reverse
+  ``ragged_all_to_all`` and token-major reduction into ``x_TD``.
   Gradients are not materialized: the FP8 rows' would be FP8 zeros, which
   torch_tpu cannot build.
   """
@@ -727,6 +728,8 @@ class _RaggedQuantizedDispatch(torch.autograd.Function):
       pg,
       top_k: int,
       bf16_combine: bool,
+      fwd_uninitialized_output: bool = False,
+      bwd_uninitialized_output: bool = False,
   ) -> tuple[
       torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
   ]:
@@ -746,6 +749,7 @@ class _RaggedQuantizedDispatch(torch.autograd.Function):
         fwd_recv_sizes,
         ep_mesh,
         pg,
+        fwd_uninitialized_output,
     )
     lhs_scale_R = _ragged_all_to_all_impl(
         routed_scale_N1,
@@ -756,6 +760,7 @@ class _RaggedQuantizedDispatch(torch.autograd.Function):
         fwd_recv_sizes,
         ep_mesh,
         pg,
+        fwd_uninitialized_output,
     )
     lhs_carrier_RD = x_TD.new_zeros(()).expand(output_rows, x_TD.shape[1])
     topk_scores_sorted_N = torch.index_select(
@@ -776,6 +781,7 @@ class _RaggedQuantizedDispatch(torch.autograd.Function):
     ctx.pg = pg
     ctx.top_k = top_k
     ctx.bf16_combine = bf16_combine
+    ctx.bwd_uninitialized_output = bwd_uninitialized_output
     return (
         lhs_carrier_RD,
         lhs_q_RD,
@@ -812,6 +818,7 @@ class _RaggedQuantizedDispatch(torch.autograd.Function):
           bwd_recv_sizes,
           ctx.ep_mesh,
           ctx.pg,
+          ctx.bwd_uninitialized_output,
       )
       grad_x_TD = torch.index_select(grad_routed_ND, 0, inverse_N)
       if ctx.bf16_combine and grad_routed_ND.dtype == torch.bfloat16:
@@ -830,7 +837,7 @@ class _RaggedQuantizedDispatch(torch.autograd.Function):
       grad_scores_TK = torch.index_select(
           grad_scores_N, 0, inverse_N
       ).reshape(ctx.score_shape)
-    return (grad_x_TD, grad_scores_TK) + (None,) * 16
+    return (grad_x_TD, grad_scores_TK) + (None,) * 18
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -2544,6 +2551,22 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         with annotate_region(MOE_EP_DISPATCH):
           with torch.no_grad():
             x_q_TD, x_scale_T = quantize_tokens_rowwise(x_TD)
+          # Combine sizes reuse dispatch tensors (e.g. comb_recv_sizes is
+          # disp_send_sizes), and torch.compile rejects an autograd.Function
+          # that receives the same tensor twice ("duplicate tensor input").
+          size_args = _clone_repeated_tensors(
+              x_TD,
+              [
+                  disp_input_offsets,
+                  disp_send_sizes,
+                  disp_output_offsets,
+                  disp_recv_sizes,
+                  comb_input_offsets,
+                  comb_send_sizes,
+                  comb_output_offsets,
+                  comb_recv_sizes,
+              ],
+          )
           (
               routed_input_RD,
               lhs_q_RD,
@@ -2557,18 +2580,13 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
               x_scale_T,
               permutation_N,
               r_static,
-              disp_input_offsets,
-              disp_send_sizes,
-              disp_output_offsets,
-              disp_recv_sizes,
-              comb_input_offsets,
-              comb_send_sizes,
-              comb_output_offsets,
-              comb_recv_sizes,
+              *size_args,
               self.ep_mesh,
               pg,
               self.top_k,
               self.bf16_combine,
+              uninit_expert_rows,
+              uninit_routed_rows,
           )
           row_scale_R = None
           if self._scale_before_down_proj:

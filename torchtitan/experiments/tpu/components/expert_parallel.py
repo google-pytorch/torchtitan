@@ -244,26 +244,6 @@ def use_expert_parallel(
             TpuAllToAllTokenDispatcher.Config,
             **derive_kwargs,
         )
-        if (
-            (
-                ep_dispatcher.ep_quantize_token_all_gather
-                or ep_dispatcher.ep_quantize_ragged_all_to_all
-            )
-            and isinstance(parent, TpuRoutedExperts.Config)
-            and not (
-                isinstance(parent.inner_experts, TpuGroupedExperts.Config)
-                and parent.inner_experts.use_fp8_grouped_mm
-            )
-        ):
-          flag_name = (
-              "ep_quantize_token_all_gather"
-              if ep_dispatcher.ep_quantize_token_all_gather
-              else "ep_quantize_ragged_all_to_all"
-          )
-          raise ValueError(
-              f"{flag_name} requires use_fp8_grouped_mm=True"
-              " on TpuGroupedExperts"
-          )
         quantized_flag = (
             "ep_quantize_token_all_gather"
             if ep_dispatcher.ep_quantize_token_all_gather
@@ -271,6 +251,18 @@ def use_expert_parallel(
             if ep_dispatcher.ep_quantize_ragged_all_to_all
             else None
         )
+        if (
+            quantized_flag is not None
+            and isinstance(parent, TpuRoutedExperts.Config)
+            and not (
+                isinstance(parent.inner_experts, TpuGroupedExperts.Config)
+                and parent.inner_experts.use_fp8_grouped_mm
+            )
+        ):
+          raise ValueError(
+              f"{quantized_flag} requires use_fp8_grouped_mm=True"
+              " on TpuGroupedExperts"
+          )
         if (
             quantized_flag is not None
             and isinstance(parent, TpuRoutedExperts.Config)

@@ -426,7 +426,8 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
 
     mesh = _FakeMesh()
     torch.manual_seed(7)
-    num_tokens, top_k, hidden_dim, num_experts = 12, 2, 128, 4
+    # top_k=3 so BF16 accumulation and FP32-then-round actually differ.
+    num_tokens, top_k, hidden_dim, num_experts = 12, 3, 128, 4
     num_routed = num_tokens * top_k
     output_rows = num_routed + 8  # includes unrouted tail rows
     expert_ids = torch.randint(0, num_experts, (num_tokens, top_k))
@@ -435,15 +436,15 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     )
     offsets = torch.cumsum(counts, dim=0) - counts
 
+    x_base = torch.randn(num_tokens, hidden_dim, dtype=torch.bfloat16)
+    scores_base = torch.randn(num_tokens, top_k, dtype=torch.bfloat16)
+    grad_out_RD = torch.randn(output_rows, hidden_dim, dtype=torch.bfloat16)
+    grad_scores_N = torch.randn(num_routed, dtype=torch.bfloat16)
     for bf16_combine in (False, True):
-      x_ref = torch.randn(
-          num_tokens, hidden_dim, dtype=torch.bfloat16, requires_grad=True
-      )
-      scores_ref = torch.randn(
-          num_tokens, top_k, dtype=torch.bfloat16, requires_grad=True
-      )
-      x_q_in = x_ref.detach().clone().requires_grad_(True)
-      scores_q_in = scores_ref.detach().clone().requires_grad_(True)
+      x_ref = x_base.clone().requires_grad_(True)
+      scores_ref = scores_base.clone().requires_grad_(True)
+      x_q_in = x_base.clone().requires_grad_(True)
+      scores_q_in = scores_base.clone().requires_grad_(True)
 
       routed_ref_ND, tok_idx_ref, scores_sorted_ref = local_reorder(
           x_ref, scores_ref, expert_ids, top_k, bf16_combine=bf16_combine
@@ -517,8 +518,6 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
       self.assertFalse(lhs_q_RD.requires_grad)
       self.assertFalse(lhs_scale_R.requires_grad)
 
-      grad_out_RD = torch.randn(output_rows, hidden_dim, dtype=torch.bfloat16)
-      grad_scores_N = torch.randn(num_routed, dtype=torch.bfloat16)
       torch.autograd.backward(
           [dispatched_ref_RD, scores_sorted_ref], [grad_out_RD, grad_scores_N]
       )

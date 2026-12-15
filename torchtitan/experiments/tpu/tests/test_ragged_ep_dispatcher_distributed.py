@@ -268,7 +268,7 @@ def _test_quantized_ragged_keeps_float8_rows(
     The quantized dispatch must deliver, next to a storage-free routed
     carrier, the e4m3 rows and scales of the rows the BF16 dispatch delivers
     (same routing, same receive layout), with zero rows nobody sends, and the
-    same token gradient through a linear combine (the backward stays BF16).
+    same combine output, token gradients, and routing-score gradients.
     """
     from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
         quantize_tokens_rowwise,
@@ -285,6 +285,10 @@ def _test_quantized_ragged_keeps_float8_rows(
     counts = torch.bincount(expert_ids.reshape(-1), minlength=num_experts)
     torch.manual_seed(100 + rank)
     grad_out = torch.randn(tokens, dim, device=device).to(torch.bfloat16)
+    torch.manual_seed(200 + rank)
+    fake_expert_scale = torch.randn(
+        world_size * tokens * top_k, dim, device=device
+    ).to(torch.bfloat16)
 
     def run(quantize):
         dispatcher = TpuAllToAllTokenDispatcher.Config(
@@ -300,15 +304,20 @@ def _test_quantized_ragged_keeps_float8_rows(
         holder = _RankHolder(rank, device)
         dispatcher.bind_ep_rank_holder(holder)
         x_in = x.clone().requires_grad_()
+        scores_in = scores.clone().requires_grad_()
         routed, counts_e, metadata = dispatcher.dispatch(
-            x_in, scores.clone().requires_grad_(), expert_ids, counts
+            x_in, scores_in, expert_ids, counts
         )
-        combined = dispatcher.combine(routed * 2.0, metadata, x_in)
+        # Same forward values for combine (so score gradients are non-zero and
+        # directly comparable) while keeping the identity gradient into routed.
+        fake_out = fake_expert_scale[: routed.shape[0]]
+        expert_out = (routed - routed.detach()) + fake_out
+        combined = dispatcher.combine(expert_out, metadata, x_in)
         combined.backward(grad_out)
-        return routed, counts_e, metadata, x_in.grad
+        return routed, counts_e, metadata, combined, x_in.grad, scores_in.grad
 
-    ref_routed, ref_counts, _, ref_dx = run(False)
-    routed, counts_e, metadata, dx = run(True)
+    ref_routed, ref_counts, _, ref_combined, ref_dx, ref_ds = run(False)
+    routed, counts_e, metadata, combined, dx, ds = run(True)
     torch.testing.assert_close(counts_e, ref_counts, rtol=0, atol=0)
     assert routed.shape == ref_routed.shape, (routed.shape, ref_routed.shape)
     assert routed.stride() == (0, 0), routed.stride()
@@ -324,7 +333,9 @@ def _test_quantized_ragged_keeps_float8_rows(
     )
     assert bool((q_bytes[valid:] == 0).all())
     assert bool((rows_scale[valid:] == 0).all())
-    torch.testing.assert_close(dx, ref_dx)
+    torch.testing.assert_close(combined, ref_combined, rtol=0, atol=0)
+    torch.testing.assert_close(dx, ref_dx, rtol=0, atol=0)
+    torch.testing.assert_close(ds, ref_ds, rtol=0, atol=0)
 
 
 class RaggedEpDispatcherDistributedTest(parameterized.TestCase):

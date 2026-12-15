@@ -159,6 +159,7 @@ def apply_expert_all_gathers_under_splash(
 
     order = {node: index for index, node in enumerate(gm.graph.nodes)}
     barriers = 0
+    skipped_prequant = 0
     for layer_copy, weights in gathered.items():
         anchor = splash.get(layer_copy)
         if anchor is None:
@@ -166,6 +167,11 @@ def apply_expert_all_gathers_under_splash(
         # A gather computed from the Splash output (e.g. the MoE token
         # dispatch gather) cannot be joined with it: that would be a cycle.
         weights = [w for w in weights if not _reads(w, anchor, order)]
+        # A BF16 weight read only by a pre-quantized FP8 op stays out, so XLA
+        # DCE can drop its gather (see `_is_ignored_prequant_weight`).
+        live = [w for w in weights if not _is_ignored_prequant_weight(w)]
+        skipped_prequant += len(weights) - len(live)
+        weights = live
         if not weights:
             continue
         values = [anchor, *weights]
@@ -205,6 +211,15 @@ def apply_expert_all_gathers_under_splash(
         barriers += 1
 
     if not barriers:
+        if skipped_prequant:
+            # Every gathered weight was a dead BF16 pre-quantization input:
+            # nothing to join, and nothing misconfigured.
+            logger.info(
+                "expert_all_gathers_under_splash: all %d gathered weights feed"
+                " only pre-quantized FP8 ops; no barriers",
+                skipped_prequant,
+            )
+            return gm
         raise ValueError(
             "expert_all_gathers_under_splash found no layer with both gathered "
             "MoE weights and a Splash attention output"
@@ -253,7 +268,84 @@ def _is_large_weight_all_gather(
         return False
     if ".moe." in fqn:
         return True
-    return val.numel() * val.element_size() >= min_bytes
+    # FP8 weights (1 byte/elem) hold the same parameter count at half the bytes
+    # of BF16 (2 bytes/elem): compare 1-byte FP8 at its BF16-equivalent size so
+    # e.g. a 128 MiB e4m3 W2 gather still clears a 200 MiB BF16 threshold
+    # without catching 128 MiB BF16 attention projections.
+    effective_bytes = val.numel() * max(2, val.element_size())
+    return effective_bytes >= min_bytes
+
+
+_VIEW_NAMES = (
+    "view",
+    "reshape",
+    "transpose",
+    "permute",
+    "slice",
+    "expand",
+    "clone",
+    "_to_copy",
+    # `_ChunkWeight.apply` (ep_token_chunks >= 2) hands each chunk an alias or
+    # a detached view of the gathered weight.
+    "alias",
+    "detach",
+)
+
+
+def _is_view_op(target: object) -> bool:
+    """Whether ``target`` returns one view of its input.
+
+    By name, or ``OpOverload.is_view`` for single-tensor ops. Multi-output views
+    (``split``, ``unbind``, ``chunk``) are excluded: the barrier-placement walk
+    would otherwise wrap their tuple output.
+    """
+    if any(v in str(target) for v in _VIEW_NAMES):
+        return True
+    if not (
+        isinstance(target, torch._ops.OpOverload)
+        and getattr(target, "is_view", False)
+    ):
+        return False
+    returns = target._schema.returns
+    return len(returns) == 1 and str(returns[0].type) == "Tensor"
+
+
+def _is_ignored_prequant_weight(node: torch.fx.Node) -> bool:
+    """Whether ``node`` is a BF16 weight kept only for FP8 prequant grad routing.
+
+    Pre-quantized FP8 expert ops (``tt_experts::fp8_*_pre``) take both the
+    gathered e4m3 weight and the BF16 gathered weight, ignoring the BF16 value
+    so XLA DCE drops its forward all-gather. Putting that BF16 weight into an
+    optimization barrier alongside a live anchor would keep the BF16 all-gather
+    alive.
+    """
+    val = node.meta.get("val")
+    if not (isinstance(val, torch.Tensor) and val.element_size() > 1):
+        return False
+    if not node.users:
+        return False
+    seen: set[torch.fx.Node] = set()
+    stack = list(node.users)
+    while stack:
+        u = stack.pop()
+        if u in seen:
+            continue
+        seen.add(u)
+        if u.op != "call_function":
+            return False
+        if _is_view_op(u.target):
+            # Follow views to their readers. A view nobody reads (left over
+            # from tracing) neither keeps the BF16 value live nor routes it.
+            stack.extend(u.users)
+            continue
+        if not isinstance(u.target, torch._ops.OpOverload):
+            return False
+        op_name = u.target.name().split(".")[0]
+        if not (
+            op_name.startswith("tt_experts::fp8_") and op_name.endswith("_pre")
+        ):
+            return False
+    return True
 
 
 def _is_gdn_backward_op(target: object) -> bool:
@@ -321,16 +413,6 @@ def _apply_to_scan_body(
     # precedes its first non-view consumer (the MoE GMM op consuming w1/w3/w2).
     # Unwrap single-user view chains so the barrier output feeds the post-anchor
     # MoE consumers directly.
-    _view_names = (
-        "view",
-        "reshape",
-        "transpose",
-        "permute",
-        "slice",
-        "expand",
-        "clone",
-        "_to_copy",
-    )
     by_anchor: dict[int, list[torch.fx.Node]] = defaultdict(list)
     for w in large_ags:
         cur = w
@@ -338,12 +420,14 @@ def _apply_to_scan_body(
             only_u = next(iter(cur.users))
             if (
                 only_u.op == "call_function"
-                and any(v in str(only_u.target) for v in _view_names)
+                and _is_view_op(only_u.target)
                 and only_u.users
             ):
                 cur = only_u
             else:
                 break
+        if _is_ignored_prequant_weight(cur):
+            continue
         first_use = min((order[u] for u in cur.users if u in order), default=-1)
         best_idx = -1
         for idx, anc in enumerate(anchors):

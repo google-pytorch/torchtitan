@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import enum
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 import logging
@@ -28,6 +29,7 @@ import os
 from typing import Any, cast, NamedTuple
 
 import torch
+import torch.utils._pytree as pytree
 from torch import nn
 from torch.distributed.tensor import DTensor, Replicate
 
@@ -59,6 +61,7 @@ from torchtitan.experiments.tpu.graph_trainer.graph_split import (
 from torchtitan.experiments.tpu.graph_trainer.mfu_benchmark import MfuBenchmark
 from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     PASS_PIPELINE_REGISTRY,
+    construct_tpu_forward_pass_pipeline,
     construct_tpu_transform_passes,
     register as register_tpu_pipeline,
 )
@@ -67,6 +70,171 @@ from torchtitan.experiments.tpu.utils import with_split_optimizers_by_mesh
 from torchtitan.protocols.model_spec import ModelSpec
 
 logger = logging.getLogger(__name__)
+
+
+_TRACE_CACHE_KEY_ARGS = ("inputs", "labels", "global_valid_tokens", "extra_kwargs")
+
+
+# Non-tensor values allowed in the trace cache key: compared by value, or singletons
+# (dtype, device, enum members), so an equal value hits the cache on every step.
+_PLAIN_KEY_TYPES = (bool, int, float, str, type(None), torch.dtype, torch.device, enum.Enum)
+
+
+class FwdOutputs(NamedTuple):
+    """Outputs of the traced forward-only step (``make_fwd_step``)."""
+
+    loss: torch.Tensor
+    # Whatever the loss function returned next to the loss, e.g. per-token
+    # log-probs for an RL old-log-prob or reference pass.
+    loss_metrics: Any
+
+
+def make_fwd_step(model, loss_fn):
+    """Return a plain function that traces the model forward and the loss, without backward.
+
+    For passes that only need the loss function's outputs (e.g. RL old-log-prob
+    or reference-model log-probs, or validation). It runs under
+    ``torch.no_grad()``, so the traced graph has no autograd and keeps no
+    activations for a backward. MoE routing metrics are not collected: they
+    describe the training step's batch.
+    """
+    from torchtitan.experiments.graph_trainer.common_utils import (
+        compute_annotated_loss,
+    )
+
+    def fwd_step(inputs, labels, global_valid_tokens, extra_kwargs):
+        with torch.no_grad():
+            pred = model(inputs, **extra_kwargs)
+            loss, loss_metrics = compute_annotated_loss(
+                loss_fn,
+                pred,
+                labels,
+                {"global_valid_tokens": global_valid_tokens},
+            )
+        return FwdOutputs(loss, loss_metrics)
+
+    return fwd_step
+
+
+def forward_cache_key(cache_tag: Any, input_key: Any) -> Any:
+    """Trace-cache key of a forward-only step; never equal to a training step's key."""
+    return ("forward", cache_tag, input_key)
+
+
+def _leaf_cache_signature(leaf: Any) -> Any:
+    if isinstance(leaf, torch.Tensor):
+        # Everything the trace depends on: make_fx fakeifies inputs with their
+        # strides and requires_grad, and minimal_fx_tracer unwraps a DTensor to
+        # its local shard and stores its layout. A DTensor's shape is global, so
+        # its mesh and placements must be keyed too.
+        signature = (
+            torch.Tensor,
+            tuple(leaf.shape),
+            leaf.dtype,
+            leaf.device.type,
+            tuple(leaf.stride()),
+            leaf.requires_grad,
+        )
+        if isinstance(leaf, DTensor):
+            signature += (leaf.device_mesh, tuple(leaf.placements))
+        return signature
+    if not isinstance(leaf, _PLAIN_KEY_TYPES):
+        # Anything else (e.g. an options object or a closure rebuilt every step)
+        # may compare by identity, so equal inputs would miss the cache each step.
+        raise TypeError(f"{type(leaf).__qualname__} is not a plain value type")
+    # Key by value, not by hash(leaf): the dict compares keys with ==, so values
+    # whose hashes collide (e.g. hash(-1) == hash(-2)) still get separate traces.
+    return (type(leaf), leaf)
+
+
+def _flatten_with_path_text(tree: Any) -> tuple[list[tuple[str, Any]], Any]:
+    """``([(readable path, leaf), ...], spec)`` of ``tree``; ``leaf #i`` paths if keys are unavailable."""
+    try:
+        flat, spec = pytree.tree_flatten_with_path(tree)
+        return [
+            (_TRACE_CACHE_KEY_ARGS[path[0].idx] + pytree.keystr(path[1:]), leaf)
+            for path, leaf in flat
+        ], spec
+    except Exception:  # a custom pytree node registered without key support
+        flat, spec = pytree.tree_flatten(tree)
+        return [(f"leaf #{index}", leaf) for index, leaf in enumerate(flat)], spec
+
+
+def _format_leaf_signature(signature: Any) -> str:
+    if signature[0] is torch.Tensor:
+        _, shape, dtype, _device, stride, requires_grad, *dtensor = signature
+        text = f"shape {tuple(shape)} {str(dtype).removeprefix('torch.')}"
+        # Only the parts that differ from a plain contiguous input, to keep it short.
+        if stride != _contiguous_stride(shape):
+            text += f" stride {stride}"
+        if requires_grad:
+            text += " requires_grad"
+        if dtensor:
+            mesh, placements = dtensor
+            names = f" {mesh.mesh_dim_names}" if mesh.mesh_dim_names else ""
+            text += (
+                f" mesh {tuple(mesh.shape)}{names}"
+                f" placements ({', '.join(repr(p) for p in placements)})"
+            )
+        return text
+    return repr(signature[1])[:60]
+
+
+def _contiguous_stride(shape: tuple[int, ...]) -> tuple[int, ...]:
+    stride, step = [], 1
+    for size in reversed(shape):
+        stride.append(step)
+        step *= max(size, 1)
+    return tuple(reversed(stride))
+
+
+class _TraceCacheKey(NamedTuple):
+    """``TpuGraphTrainer._trace_cache_key``: compares and hashes as a plain tuple.
+
+    ``leaves`` holds ``(readable path, signature)`` per input leaf. Paths follow
+    from ``spec``, so they never make equal inputs miss; they let a cache miss
+    name the changed leaves without recomputing anything.
+    """
+
+    spec: Any
+    leaves: tuple[tuple[str, Any], ...]
+
+
+def _key_summary(key: Any) -> list[tuple[str, str]] | None:
+    """``[(path, short signature), ...]`` of the ``_TraceCacheKey`` in ``key``.
+
+    Callers may wrap the key (e.g. ``(tag, key)`` for a forward-only step, or a
+    subclass adding a slot length), so nested tuples are searched.
+    """
+    if isinstance(key, _TraceCacheKey):
+        return [(path, _format_leaf_signature(sig)) for path, sig in key.leaves]
+    if isinstance(key, tuple):
+        for part in key:
+            summary = _key_summary(part)
+            if summary is not None:
+                return summary
+    return None
+
+
+def _describe_key_change(
+    new: list[tuple[str, str]] | None, old: list[tuple[str, str]] | None
+) -> str:
+    """What differs between two input summaries (``[(path, short signature), ...]``).
+
+    E.g. ``extra_kwargs['attention_masks'].max_q: 1530 -> 1700``; for the first
+    graph, the inputs themselves. Used instead of the full key, whose pytree
+    structure and values can be kilobytes long.
+    """
+    if new is None:
+        return "new inputs"
+    if old is None:
+        return ", ".join(f"{path} {sig}" for path, sig in new)
+    if [path for path, _ in new] != [path for path, _ in old]:
+        return "input structure changed"
+    changed = [f"{path}: {o} -> {n}" for (path, n), (_, o) in zip(new, old) if n != o]
+    return "; ".join(changed) or (
+        "inputs unchanged (a caller-added part of the key changed, e.g. a row-slot length)"
+    )
 
 
 class TpuGraphTrainer(GraphTrainer):
@@ -180,6 +348,13 @@ class TpuGraphTrainer(GraphTrainer):
 
         super().__init__(config)
 
+        # Trace cache for aot_fx_trace: _trace_cache_key(...) -> traced step, at
+        # most compile.max_traced_shapes entries. XLA compiles static shapes, so
+        # each input signature gets its own executable. _select_active_trace
+        # makes an entry the active trace (self._traced_step, run with
+        # run_traced; the TPU paths never use GraphTrainer's _graph_runner), and
+        # _cache_active_trace saves it.
+        self._trace_cache: dict[Any, Any] = {}
         if config.compile.dual_sc_collectives.enabled:
             from torchtitan.experiments.tpu.graph_trainer.mlir_passes.dual_sc_collectives import (  # pylint: disable=g-import-not-at-top
                 register_parallel_meshes,
@@ -579,6 +754,255 @@ class TpuGraphTrainer(GraphTrainer):
                 global_valid_tokens=global_valid_tokens,
             )
 
+    def forward_step(
+        self,
+        *,
+        input_dict: dict[str, Any],
+        global_valid_tokens: torch.Tensor,
+        loss_fn: Any = None,
+        cache_tag: Any = None,
+    ) -> torch.Tensor:
+        """Run the traced model forward and loss without backward (``aot_fx_trace`` only).
+
+        For passes that need only the loss function's outputs, e.g. RL
+        old-log-prob or reference-model log-probs, read from
+        ``self.last_loss_metrics`` afterwards. Gradients, the optimizer,
+        ``ntokens_seen``, the EP drop stats and the MoE routing metrics are
+        untouched: they stay those of the last training step.
+
+        ``loss_fn`` defaults to ``self.loss_fn``. It is traced into the graph,
+        which is cached per input signature and ``cache_tag`` in the same
+        trace cache as the training step (forward entries count towards
+        ``compile.max_traced_shapes``). The cache key does not include
+        ``loss_fn`` itself, so a custom ``loss_fn`` needs a ``cache_tag`` that
+        names it and changes whenever it would trace differently (e.g. its
+        constants); ``cache_tag=None`` is reserved for ``self.loss_fn``.
+        """
+        from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
+        from torchtitan.protocols.model import BaseModel
+
+        if loss_fn is not None and cache_tag is None:
+            raise ValueError(
+                "forward_step(loss_fn=...) needs a cache_tag: the loss is traced "
+                "into the cached graph, and an untagged custom loss would reuse "
+                "the graph cached for another loss function"
+            )
+        if self.parallel_dims.pp_enabled or self.config.compile.mode != "aot_fx_trace":
+            raise NotImplementedError(
+                "forward_step needs compile.mode=aot_fx_trace without pipeline parallelism"
+            )
+        if self.config.compile.precompile_artifact_dir:
+            raise NotImplementedError(
+                "forward_step does not support compile.precompile_artifact_dir"
+            )
+        assert len(self.model_parts) == 1
+        model = self.model_parts[0]
+        with set_unflatten_seq_len(self.config.training.max_context_length):
+            inputs, labels, extra_kwargs = cast(BaseModel, model).preprocess_inputs(
+                input_dict,
+                parallel_dims=self.parallel_dims,
+                parallelism=self.config.parallelism,
+            )
+            return self._make_fx_forward_step(
+                model,
+                inputs,
+                labels,
+                global_valid_tokens,
+                extra_kwargs,
+                loss_fn=self.loss_fn if loss_fn is None else loss_fn,
+                cache_tag=cache_tag,
+            )
+
+    def _make_fx_forward_step(
+        self,
+        model: nn.Module,
+        inputs: torch.Tensor,
+        labels: Any,
+        global_valid_tokens: torch.Tensor,
+        extra_kwargs: dict[str, Any],
+        *,
+        loss_fn: Any,
+        cache_tag: Any = None,
+    ) -> torch.Tensor:
+        """Trace (once per cache key), compile with the TPU forward pass pipeline, and run the forward step."""
+        from torchtitan.experiments.graph_trainer.make_fx_tracer import (
+            minimal_fx_tracer,
+            run_traced,
+        )
+        from torchtitan.experiments.graph_trainer.passes import apply_graph_passes
+        from torchtitan.experiments.graph_trainer.remove_noop_passes import (
+            remove_parameter_gradient_markers_pass,
+        )
+
+        # The forward-only step ignores compile.graph_split and always compiles the
+        # whole forward as one executable, even when the training step is split:
+        # GraphSplitter partitions a joint forward/backward graph (it first splits
+        # off the backward and always runs it), and the forward-only graph has no
+        # backward or saved activations, so its unsplit peak memory stays well
+        # below a training step's.
+        # TODO: per-layer forward-only executables (reuse split_forward_graph_by_layer
+        # and tpu_backend_compile_partitioned_pass with a forward-only wrapper) if
+        # the unsplit forward's compile time or parameter all-gather memory becomes
+        # a problem on large models.
+        cache_key = forward_cache_key(
+            cache_tag,
+            self._trace_cache_key(inputs, labels, global_valid_tokens, extra_kwargs),
+        )
+        if self._select_active_trace(cache_key):
+            fwd_fn = make_fwd_step(model, loss_fn)
+            trace_context = dist_utils.get_spmd_context(
+                parallel_dims=self.parallel_dims,
+                spmd_typechecking=False,
+            )
+            with self.train_context(), trace_context():
+                self._traced_step = minimal_fx_tracer(
+                    fwd_fn,
+                    module=model,
+                    prepare_inputs=self._prepare_trace_inputs,
+                    prepare_call_inputs=self._prepare_trace_call_inputs,
+                )(inputs, labels, global_valid_tokens, extra_kwargs)
+            if self.config.compile.enable_passes:
+                # apply_tpu_graph_trainer_model_transforms requires
+                # compile.pass_pipeline == "tpu", so the forward pipeline is the
+                # TPU one.
+                self._traced_step.gm = apply_graph_passes(
+                    self._traced_step.gm,
+                    self._traced_step.example_inputs,
+                    construct_tpu_forward_pass_pipeline(self._traced_step, self.config),
+                    compile_config=self.config.compile,
+                )
+            else:
+                self._traced_step.gm = remove_parameter_gradient_markers_pass(
+                    self._traced_step.gm, self._traced_step.example_inputs
+                )
+            self._cache_active_trace(cache_key)
+        with self.train_context():
+            outputs = run_traced(self._traced_step, module=model)(
+                inputs, labels, global_valid_tokens, extra_kwargs
+            )
+        if not isinstance(outputs, FwdOutputs):
+            raise RuntimeError(
+                "The traced forward step did not return FwdOutputs (got "
+                f"{type(outputs).__name__})"
+            )
+        self.last_loss_metrics = outputs.loss_metrics
+        return outputs.loss
+
+    def _trace_cache_key(
+        self,
+        inputs: torch.Tensor | tuple[torch.Tensor, ...],
+        labels: Any,
+        global_valid_tokens: torch.Tensor,
+        extra_kwargs: dict[str, Any],
+    ) -> Any:
+        """Cache key for the traced step: pytree structure plus per-leaf signatures.
+
+        Keyed per step input: tensors by shape, dtype, device type, stride and
+        requires_grad, plus mesh and placements for a DTensor (whose shape is
+        global); plain values (``_PLAIN_KEY_TYPES``) by value. Module parameters,
+        buffers and optimizer state are not keyed: their shapes and sharding are
+        fixed once the model is parallelized, and the traced graph reads them
+        from the module at every call.
+
+        Plain values are baked into the traced graph as constants (make_fx
+        specializes on Python numbers; it has no traced-scalar mode like JAX),
+        so each distinct value is its own graph and counts toward
+        ``compile.max_traced_shapes``. A value that changes every step (e.g. a
+        per-batch maximum sequence length) uses up the cap quickly: pass it as
+        a 0-d tensor if the model only uses it in tensor ops (keyed by shape
+        and dtype, read at run time), or pad it to a constant (e.g. the
+        sequence length) if an op needs it as a Python value.
+        """
+        from torchtitan.experiments.graph_trainer.common_utils import (
+            maybe_register_blockmask_pytree_node,
+        )
+
+        # Register flex-attention's BlockMask before flattening, as the trace does:
+        # otherwise the first step's key holds the BlockMask as one opaque leaf
+        # (compared by identity) and every later key, computed after the trace
+        # registered it, has a different structure and never matches.
+        maybe_register_blockmask_pytree_node()
+        tree = (inputs, labels, global_valid_tokens, extra_kwargs)
+        leaves, spec = _flatten_with_path_text(tree)
+        sigs = []
+        for path, leaf in leaves:
+            try:
+                sig = _leaf_cache_signature(leaf)
+            except TypeError as e:
+                raise TypeError(
+                    f"TpuGraphTrainer trace cache key: input leaf {path} of type "
+                    f"{type(leaf).__qualname__} cannot be part of the trace cache "
+                    "key: only tensors and plain values (bool, int, float, str, "
+                    "None, torch.dtype, torch.device, enum) can. Pass it as a "
+                    "tensor or plain value, or register its type as a pytree node."
+                ) from e
+            sigs.append((path, sig))
+        return _TraceCacheKey(spec, tuple(sigs))
+
+    def _select_active_trace(self, cache_key: Any) -> bool:
+        """Make the cached trace for ``cache_key`` the active trace.
+
+        Returns False on a hit (the active trace is ready to run). On a miss,
+        resets the active trace to None and returns True so the caller traces
+        and compiles; the existing cache entries are kept.
+
+        Misses are handled lazily: the step that first needs a new signature
+        stalls for a full trace + XLA compile, and an exceeded
+        ``compile.max_traced_shapes`` is only reported at that step.
+
+        TODO: optionally warm the cache at init. Given caller-provided example
+        inputs per expected signature, trace + lower each with StaticCompiler
+        without executing it (so parameters and in-graph optimizer state are
+        untouched), store them here, and fail at launch if they exceed
+        max_traced_shapes. Pair with per-key precompile artifacts so
+        restarts skip tracing as well.
+        """
+        cache = getattr(self, "_trace_cache", None)
+        if cache is None:
+            # Bare object.__new__ test stubs bypass __init__ and pre-populate _traced_step.
+            return getattr(self, "_traced_step", None) is None
+        entry = cache.get(cache_key)
+        if entry is not None:
+            self._traced_step = entry
+            return False
+        max_shapes = int(getattr(self.config.compile, "max_traced_shapes", 1))
+        # Formatted only on a miss: what differs from the last traced inputs.
+        change = _describe_key_change(
+            _key_summary(cache_key),
+            _key_summary(getattr(self, "_last_traced_key", None)),
+        )
+        if len(cache) >= max_shapes:
+            raise RuntimeError(
+                f"TpuGraphTrainer already cached {len(cache)} graph(s) "
+                f"(compile.max_traced_shapes={max_shapes}) and these inputs need a "
+                f"new one: {change}. Tensor shapes and non-tensor input values "
+                "are part of the traced graph: keep non-tensor values constant "
+                "(e.g. pad a per-batch maximum length to the sequence length), or "
+                "raise --compile.max_traced_shapes / bucket inputs into fewer shapes."
+            )
+        logger.info(
+            "TpuGraphTrainer tracing a new graph (%d/%d): %s",
+            len(cache) + 1,
+            max_shapes,
+            change,
+        )
+        self._traced_step = None
+        return True
+
+    def _cache_active_trace(self, cache_key: Any) -> None:
+        """Save the active trace under ``cache_key`` once it has been traced."""
+        cache = getattr(self, "_trace_cache", None)
+        if cache is not None and self._traced_step is not None:
+            cache[cache_key] = self._traced_step
+            self._last_traced_key = cache_key
+
+    def close(self) -> None:
+        super().close()
+        if hasattr(self, "_trace_cache"):
+            self._trace_cache.clear()
+        self._traced_step = None
+        self._last_traced_key = None
+
     def _make_fx_forward_backward_step(
         self,
         model: nn.Module,
@@ -591,7 +1015,6 @@ class TpuGraphTrainer(GraphTrainer):
         """Override of GraphTrainer._make_fx_forward_backward_step applying TPU pipeline graph passes."""
         from torchtitan.experiments.graph_trainer.common_utils import (
             accumulate_param_grads_,
-            maybe_register_blockmask_pytree_node,
         )
         from torchtitan.experiments.graph_trainer.make_fx_tracer import (
             run_traced,
@@ -604,9 +1027,15 @@ class TpuGraphTrainer(GraphTrainer):
         from torchtitan.experiments.graph_trainer.remove_noop_passes import (
             remove_parameter_gradient_markers_pass,
         )
-        if self._traced_step is None:
+        cache_key = self._trace_cache_key(
+            inputs, labels, global_valid_tokens, extra_kwargs
+        )
+        if self._select_active_trace(cache_key):
             if self.config.compile.precompile_artifact_dir:
-                self._load_precompiled_fx_trace(model)
+                self._load_precompiled_fx_trace(
+                    model,
+                    (inputs, labels, global_valid_tokens, extra_kwargs),
+                )
             else:
                 fwd_bwd_fn = make_fwd_bwd_step(
                     model,
@@ -615,7 +1044,6 @@ class TpuGraphTrainer(GraphTrainer):
                 )
                 if self._ep_drop_stats_enabled:
                     fwd_bwd_fn = _with_ep_drop_stat_outputs(fwd_bwd_fn, model)
-                maybe_register_blockmask_pytree_node()
                 trace_context = dist_utils.get_spmd_context(
                     parallel_dims=self.parallel_dims,
                     spmd_typechecking=False,
@@ -659,6 +1087,7 @@ class TpuGraphTrainer(GraphTrainer):
                 self._traced_step.gm = self._graph_splitter.split_and_compile(
                     self._traced_step
                 )
+            self._cache_active_trace(cache_key)
         with self.train_context():
             outputs = run_traced(self._traced_step, module=model)(
                 inputs,
@@ -700,9 +1129,6 @@ class TpuGraphTrainer(GraphTrainer):
         global_valid_tokens: torch.Tensor,
     ) -> torch.Tensor:
         """TPU/PJRT addition: lowers and runs joint forward, backward, and AdamW optimizer FX graph step."""
-        from torchtitan.experiments.graph_trainer.common_utils import (
-            maybe_register_blockmask_pytree_node,
-        )
         from torchtitan.experiments.graph_trainer.make_fx_tracer import (
             run_traced,
             minimal_fx_tracer,
@@ -725,8 +1151,10 @@ class TpuGraphTrainer(GraphTrainer):
             labels[0].numel() if isinstance(labels, tuple) else labels.numel()
         )
 
-        if self._traced_step is None:
-            maybe_register_blockmask_pytree_node()
+        cache_key = self._trace_cache_key(
+            inputs, labels, global_valid_tokens, extra_kwargs
+        )
+        if self._select_active_trace(cache_key):
             param_fqns = list(self._optstate_param_fqns)
             betas = tuple(self.optimizers.optimizers[0].param_groups[0]["betas"])
             wd = float(self.optimizers.optimizers[0].param_groups[0]["weight_decay"])
@@ -772,6 +1200,7 @@ class TpuGraphTrainer(GraphTrainer):
                 passes,
                 compile_config=self.config.compile,
             )
+            self._cache_active_trace(cache_key)
 
         with self.train_context():
             outputs = run_traced(self._traced_step, module=model)(

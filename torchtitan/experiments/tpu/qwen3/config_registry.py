@@ -1464,9 +1464,8 @@ def _with_fp8_experts(cfg: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
     # Each rank quantizes its FSDP shard of the expert weights and the scan
     # body all-gathers FP8 instead of BF16.
     experts.fp8_gather_quantized_weights = True
-  # The FP8 fused SwiGLU + W2 op cannot apply the routing scores before W2, so
-  # keep the score multiply after the experts, with its backward in one FP32
-  # fusion.
+  # The FP8 experts support scale_before_down_proj, but this recipe keeps the
+  # score multiply after the experts, with its backward in one FP32 fusion.
   for _, routed, _, _ in cfg.model_spec.model.traverse(TpuRoutedExperts.Config):
     routed.scale_before_down_proj = False
   for _, dispatcher, _, _ in cfg.model_spec.model.traverse(

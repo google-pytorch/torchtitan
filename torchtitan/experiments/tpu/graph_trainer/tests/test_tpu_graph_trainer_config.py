@@ -6,7 +6,9 @@
 
 """Tests for TPU GraphTrainer config conversion."""
 
+import contextlib
 import dataclasses
+import enum
 import importlib
 import inspect
 import pathlib
@@ -18,6 +20,15 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 from torch import nn
+import torch.distributed as dist
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.nn.attention.flex_attention import (
+    _MaskModWrapper,
+    BlockMask,
+    create_block_mask,
+)
+import torch.utils._pytree as pytree
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 from torchtitan.config import (
     CompileConfig,
@@ -30,6 +41,7 @@ from torchtitan.components.optimizer.optimizer import (
 )
 from torchtitan.config.manager import ConfigManager
 from torchtitan.experiments.graph_trainer import common_utils
+from torchtitan.experiments.graph_trainer import make_fx_tracer
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
 from torchtitan.experiments.jax.jax_job_config import JaxJobConfig
 from torchtitan.experiments.graph_trainer import llama3 as llama3_gt
@@ -38,6 +50,7 @@ from torchtitan.experiments.graph_trainer.qwen3.model import GraphTrainerQwen3Mo
 import torchtitan.experiments.tpu as tpu_package
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.graph_trainer.config import (
+    DualSparseCoreConfig,
     GraphSplitterConfig,
     TpuGraphTrainerCompileConfig,
     apply_tpu_graph_trainer_model_transforms,
@@ -52,10 +65,12 @@ from torchtitan.experiments.tpu.graph_trainer.passes.reduce_scatter_allreduce im
 from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     construct_tpu_pass_pipeline,
 )
+from torchtitan.experiments.tpu.graph_trainer import tpu_backend_pass
 from torchtitan.experiments.tpu.graph_trainer import (
     tpu_graph_trainer as tpu_graph_trainer_module,
 )
 from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
+    FwdOutputs,
     TpuGraphTrainer,
 )
 from torchtitan.experiments.tpu.graph_trainer.deepseek_v3 import (
@@ -531,6 +546,20 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     config.compile.mode = mode
 
     apply_tpu_graph_trainer_model_transforms(config)
+
+  @parameterized.named_parameters(
+      ("zero", 0, None, "must be >= 1"),
+      ("with_precompile", 2, "/tmp/artifact", "does not support"),
+  )
+  def test_max_traced_shapes_validation(
+      self, max_traced_shapes: int, artifact_dir, error: str
+  ) -> None:
+    config = graph_trainer_qwen3_debugmodel()
+    config.compile.max_traced_shapes = max_traced_shapes
+    config.compile.precompile_artifact_dir = artifact_dir
+
+    with self.assertRaisesRegex(ValueError, error):
+      apply_tpu_graph_trainer_model_transforms(config)
 
   @parameterized.named_parameters(
       ("scan", "use_scan_layers", True),
@@ -3038,6 +3067,321 @@ class ForeachGradAccumulationTest(absltest.TestCase):
         self.assertEqual(foreach.call_count, int(enabled))
         self.assertEqual(per_param.call_count, int(not enabled))
 
+  def test_multi_shape_trace_cache_reuses_and_bounds_shapes(self) -> None:
+    model = nn.Linear(4, 3, bias=False)
+    params = tuple(p for p in model.parameters() if p.requires_grad)
+
+    def build_stub(max_traced_shapes: int, pass_pipeline: str = "none"):
+      trainer = object.__new__(TpuGraphTrainer)
+      trainer._traced_step = None
+      trainer._graph_runner = None
+      trainer._trace_cache = {}
+      trainer._collect_moe_routing_metrics = False
+      trainer._ep_drop_stats_enabled = False
+      trainer.train_context = contextlib.nullcontext
+      trainer.parallel_dims = None
+      trainer.loss_fn = (
+          lambda pred, labels, *, global_valid_tokens: pred.sum()
+          / global_valid_tokens
+      )
+      trainer._graph_splitter = SimpleNamespace(enabled=False)
+      trainer._prepare_trace_inputs = None
+      trainer._prepare_trace_call_inputs = None
+      trainer.config = SimpleNamespace(
+          compile=TpuGraphTrainerCompileConfig(
+              enable=False,
+              enable_passes=False,
+              pass_pipeline=pass_pipeline,
+              max_traced_shapes=max_traced_shapes,
+          )
+      )
+      return trainer
+
+    t1 = build_stub(max_traced_shapes=1)
+    x4 = torch.randn(4, 4)
+    y4 = torch.zeros(4, 3)
+    vt = torch.tensor(4.0)
+    loss4 = t1._make_fx_forward_backward_step(model, x4, y4, vt, params, {})
+    self.assertEqual(loss4.ndim, 0)
+    self.assertLen(t1._trace_cache, 1)
+    # Different token value with the same shape hits the single cached trace.
+    t1._make_fx_forward_backward_step(model, x4, y4, torch.tensor(8.0), params, {})
+    self.assertLen(t1._trace_cache, 1)
+    # A second shape fails when max_traced_shapes=1.
+    x6 = torch.randn(6, 4)
+    y6 = torch.zeros(6, 3)
+    with self.assertRaisesRegex(RuntimeError, "max_traced_shapes=1"):
+      t1._make_fx_forward_backward_step(model, x6, y6, vt, params, {})
+
+    # With max_traced_shapes=2, both shapes trace once and reuse on alternating calls.
+    t2 = build_stub(max_traced_shapes=2)
+    with mock.patch(
+        "torchtitan.experiments.graph_trainer.make_fx_tracer.minimal_fx_tracer",
+        wraps=make_fx_tracer.minimal_fx_tracer,
+    ) as trace_spy:
+      t2._make_fx_forward_backward_step(model, x4, y4, vt, params, {})
+      t2._make_fx_forward_backward_step(model, x6, y6, vt, params, {})
+      t2._make_fx_forward_backward_step(model, x4, y4, torch.tensor(2.0), params, {})
+      t2._make_fx_forward_backward_step(model, x6, y6, torch.tensor(3.0), params, {})
+    self.assertEqual(trace_spy.call_count, 2)
+    self.assertLen(t2._trace_cache, 2)
+
+    # close() drops every cached graph and the active one.
+    with mock.patch.object(tpu_graph_trainer_module.GraphTrainer, "close"):
+      t2.close()
+    self.assertEmpty(t2._trace_cache)
+    self.assertIsNone(t2._traced_step)
+
+  def test_trace_cache_reuses_graph_for_fresh_flex_block_masks(self) -> None:
+    """A BlockMask rebuilt every step (fresh mask_mod closure) keeps the same cache key.
+
+    The first key must be computed after BlockMask is a registered pytree node,
+    as the trace does; otherwise step 1 keys the mask as one identity leaf and
+    step 2's flattened key never matches (max_traced_shapes=1 then raises).
+    """
+
+    class MaskedLinear(nn.Module):
+      def __init__(self) -> None:
+        super().__init__()
+        self.proj = nn.Linear(4, 3, bias=False)
+
+      def forward(self, x, attention_masks=None):
+        return self.proj(x)
+
+    def fresh_block_mask(doc_ids: torch.Tensor) -> BlockMask:
+      def mask_mod(b, h, q_idx, kv_idx):  # a new closure on every call
+        return doc_ids[q_idx] == doc_ids[kv_idx]
+
+      return create_block_mask(mask_mod, None, None, 256, 256, device="cpu")
+
+    model = MaskedLinear()
+    params = tuple(p for p in model.parameters() if p.requires_grad)
+    trainer = object.__new__(TpuGraphTrainer)
+    trainer._traced_step = None
+    trainer._graph_runner = None
+    trainer._trace_cache = {}
+    trainer._collect_moe_routing_metrics = False
+    trainer._ep_drop_stats_enabled = False
+    trainer.train_context = contextlib.nullcontext
+    trainer.parallel_dims = None
+    trainer.loss_fn = (
+        lambda pred, labels, *, global_valid_tokens: pred.sum()
+        / global_valid_tokens
+    )
+    trainer._graph_splitter = SimpleNamespace(enabled=False)
+    trainer._prepare_trace_inputs = None
+    trainer._prepare_trace_call_inputs = None
+    trainer.config = SimpleNamespace(
+        compile=TpuGraphTrainerCompileConfig(
+            enable=False,
+            enable_passes=False,
+            pass_pipeline="none",
+            max_traced_shapes=1,
+        )
+    )
+
+    # Start as a fresh process would: BlockMask not yet a pytree node.
+    for node_type in (BlockMask, _MaskModWrapper):
+      if node_type in pytree.SUPPORTED_NODES:
+        pytree._deregister_pytree_node(node_type)
+    x, y, vt = torch.randn(4, 4), torch.zeros(4, 3), torch.tensor(4.0)
+    with mock.patch(
+        "torchtitan.experiments.graph_trainer.make_fx_tracer.minimal_fx_tracer",
+        wraps=make_fx_tracer.minimal_fx_tracer,
+    ) as trace_spy:
+      for step in range(3):
+        doc_ids = torch.arange(256) // (64 + 32 * step)  # new data, same shape
+        trainer._make_fx_forward_backward_step(
+            model, x, y, vt, params, {"attention_masks": fresh_block_mask(doc_ids)}
+        )
+    self.assertIn(BlockMask, pytree.SUPPORTED_NODES)
+    self.assertEqual(trace_spy.call_count, 1)
+    self.assertLen(trainer._trace_cache, 1)
+
+  def test_trace_cache_key_accepts_only_tensors_and_plain_values(self) -> None:
+    """Non-tensor leaves must be plain values; others raise at the first step with their path."""
+
+    class StepOptions:  # no __eq__ / __hash__: compared by identity
+      def __init__(self, k: int) -> None:
+        self.k = k
+
+    class Mode(enum.Enum):
+      TRAIN = 1
+
+    trainer = object.__new__(TpuGraphTrainer)
+    trainer._traced_step = None
+    trainer._graph_runner = None
+    trainer._trace_cache = {}
+    trainer.config = SimpleNamespace(compile=SimpleNamespace(max_traced_shapes=2))
+    x, vt = torch.zeros(4, 4), torch.tensor(1.0)
+
+    def step(extra_kwargs):
+      key = trainer._trace_cache_key(x, x, vt, extra_kwargs)
+      missed = trainer._select_active_trace(key)
+      if missed:
+        trainer._traced_step = f"graph {len(trainer._trace_cache)}"
+        trainer._cache_active_trace(key)
+      return missed
+
+    plain = {"dtype": torch.bfloat16, "device": torch.device("cpu"), "mode": Mode.TRAIN,
+             "n": 3, "scale": 0.5, "flag": True, "name": "a", "opt": None}
+    self.assertTrue(step(dict(plain)))
+    self.assertFalse(step(dict(plain)))  # equal plain values hit on every step
+    self.assertTrue(step({**plain, "dtype": torch.float32}))  # a real change is a new graph
+    self.assertLen(trainer._trace_cache, 2)
+
+    for value, type_name in ((StepOptions(4), "StepOptions"), (lambda v: v, "function")):
+      with self.assertRaisesRegex(
+          TypeError,
+          rf"input leaf extra_kwargs\['opts'\] of type .*{type_name} cannot be part of the trace cache key",
+      ):
+        step({"opts": value})
+    self.assertLen(trainer._trace_cache, 2)
+
+  def test_trace_cache_miss_error_names_only_changed_leaves(self) -> None:
+    """The cap error lists the changed leaves by path, not the whole cache key."""
+    trainer = object.__new__(TpuGraphTrainer)
+    trainer._traced_step = None
+    trainer._graph_runner = None
+    trainer._trace_cache = {}
+    trainer.config = SimpleNamespace(compile=SimpleNamespace(max_traced_shapes=1))
+    vt = torch.tensor(1.0)
+
+    def step(x, extra_kwargs):
+      key = trainer._trace_cache_key(x, x, vt, extra_kwargs)
+      if trainer._select_active_trace(key):
+        trainer._traced_step = "graph"
+        trainer._cache_active_trace(key)
+
+    step(torch.zeros(4, 4), {"max_q": 1530, "positions": torch.zeros(4)})
+    # A per-batch scalar change (as VarlenMetadata.max_q) names the leaf and both values.
+    with self.assertRaises(RuntimeError) as ctx:
+      step(torch.zeros(4, 4), {"max_q": 1700, "positions": torch.zeros(4)})
+    message = str(ctx.exception)
+    self.assertIn("extra_kwargs['max_q']: 1530 -> 1700", message)
+    self.assertIn("keep non-tensor values constant", message)
+    self.assertNotIn("TreeSpec", message)
+    self.assertLess(len(message), 600)
+    # A shape change names the tensors and their shapes.
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"inputs: shape \(4, 4\) float32 -> shape \(6, 4\) float32; "
+        r"labels: shape \(4, 4\) float32 -> shape \(6, 4\) float32",
+    ):
+      step(torch.zeros(6, 4), {"max_q": 1530, "positions": torch.zeros(4)})
+    # Different structure (a new kwarg) is reported as such.
+    with self.assertRaisesRegex(RuntimeError, r"input structure changed"):
+      step(torch.zeros(4, 4), {"max_q": 1530, "positions": torch.zeros(4), "extra": 1})
+
+  def test_trace_cache_key_reports_unhashable_leaf(self) -> None:
+    class StepOptions:  # defines __eq__ without __hash__, so it is unhashable
+      def __eq__(self, other):
+        return isinstance(other, StepOptions)
+
+    trainer = object.__new__(TpuGraphTrainer)
+    x = torch.zeros(4, 4)
+    with self.assertRaisesRegex(
+        TypeError, r"input leaf extra_kwargs\['opts'\] of type .*StepOptions cannot be part"
+    ):
+      trainer._trace_cache_key(x, x, torch.tensor(1.0), {"opts": StepOptions()})
+
+  def test_trace_cache_key_includes_stride_requires_grad_and_placements(self) -> None:
+    """Inputs with the same shape and dtype but a different layout get their own graph."""
+    trainer = object.__new__(TpuGraphTrainer)
+    trainer._traced_step = None
+    trainer._graph_runner = None
+    trainer._trace_cache = {}
+    trainer.config = SimpleNamespace(compile=SimpleNamespace(max_traced_shapes=1))
+    vt = torch.tensor(1.0)
+
+    def step(x):
+      key = trainer._trace_cache_key(x, x, vt, {})
+      if trainer._select_active_trace(key):
+        trainer._traced_step = "graph"
+        trainer._cache_active_trace(key)
+      return key
+
+    contiguous = torch.zeros(8, 4)
+    key = step(contiguous)
+    self.assertEqual(step(torch.zeros(8, 4)), key)  # same layout hits
+    for other, expected in (
+        (torch.zeros(4, 8).t(), r"stride \(1, 8\)"),
+        (torch.zeros(8, 4, requires_grad=True), r"requires_grad"),
+    ):
+      with self.assertRaisesRegex(RuntimeError, rf"inputs: shape \(8, 4\) float32 -> .*{expected}"):
+        step(other)
+
+    created_group = not dist.is_initialized()
+    if created_group:
+      dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+      mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("dp",))
+      sharded = DTensor.from_local(contiguous, mesh, [Shard(0)], run_check=False)
+      replicated = DTensor.from_local(contiguous, mesh, [Replicate()], run_check=False)
+      self.assertEqual(tuple(sharded.shape), tuple(replicated.shape))
+      self.assertNotEqual(
+          trainer._trace_cache_key(sharded, sharded, vt, {}),
+          trainer._trace_cache_key(replicated, replicated, vt, {}),
+      )
+      self.assertEqual(
+          trainer._trace_cache_key(sharded, sharded, vt, {}),
+          trainer._trace_cache_key(
+              DTensor.from_local(torch.ones(8, 4), mesh, [Shard(0)], run_check=False),
+              sharded, vt, {},
+          ),
+      )
+      key = trainer._trace_cache_key(sharded, sharded, vt, {})
+      self.assertIn(
+          "mesh (1,) ('dp',) placements (Shard(dim=0))",
+          tpu_graph_trainer_module._key_summary(key)[0][1],
+      )
+      # The summary is found inside caller-wrapped keys too, e.g. (tag, key).
+      self.assertEqual(
+          tpu_graph_trainer_module._key_summary(("fwd", (4096, key))),
+          tpu_graph_trainer_module._key_summary(key),
+      )
+    finally:
+      if created_group:
+        dist.destroy_process_group()
+
+  def test_precompiled_trace_load_gets_runtime_args(self) -> None:
+    """With compile.precompile_artifact_dir set, the TPU step loads the artifact
+    with the step inputs, as GraphTrainer._load_precompiled_fx_trace requires.
+    """
+
+    class Loaded(Exception):
+      pass
+
+    trainer = object.__new__(TpuGraphTrainer)
+    trainer._traced_step = None
+    trainer._graph_runner = None
+    trainer._trace_cache = {}
+    trainer.config = SimpleNamespace(
+        compile=TpuGraphTrainerCompileConfig(
+            enable=False,
+            enable_passes=False,
+            pass_pipeline="none",
+            precompile_artifact_dir="/tmp/precompiled",
+        )
+    )
+    model = nn.Linear(4, 3, bias=False)
+    x, y, vt = torch.randn(4, 4), torch.zeros(4, 3), torch.tensor(4.0)
+    extra_kwargs = {"positions": torch.arange(4)}
+    with mock.patch.object(
+        TpuGraphTrainer, "_load_precompiled_fx_trace", side_effect=Loaded
+    ) as load:
+      with self.assertRaises(Loaded):
+        trainer._make_fx_forward_backward_step(
+            model, x, y, vt, list(model.parameters()), extra_kwargs
+        )
+    load.assert_called_once()
+    self.assertIs(load.call_args.args[0], model)
+    self.assertEqual(len(load.call_args.args), 2)
+    runtime_args = load.call_args.args[1]
+    self.assertLen(runtime_args, 4)
+    for got, want in zip(runtime_args, (x, y, vt, extra_kwargs)):
+      self.assertIs(got, want)
+
   def test_dual_sc_collectives_config_validation_and_pipeline(self) -> None:
     config = graph_trainer_qwen3_debugmodel()
     config.compile.dual_sc_collectives.enabled = True
@@ -3075,6 +3419,170 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     bad_split.compile.graph_split.enabled = True
     with self.assertRaisesRegex(ValueError, "graph_split"):
       apply_tpu_graph_trainer_model_transforms(bad_split)
+
+  def test_forward_step_traces_without_backward_and_shares_the_cache(
+      self,
+  ) -> None:
+    """forward_step: loss + loss metrics without gradients, cached next to the training step."""
+    model = nn.Linear(4, 3, bias=False)
+    params = tuple(p for p in model.parameters() if p.requires_grad)
+    trainer = object.__new__(TpuGraphTrainer)
+    trainer._traced_step = None
+    trainer._graph_runner = None
+    trainer._trace_cache = {}
+    trainer._collect_moe_routing_metrics = False
+    trainer._ep_drop_stats_enabled = False
+    trainer.train_context = contextlib.nullcontext
+    trainer.parallel_dims = None
+    trainer.loss_fn = (
+        lambda pred, labels, *, global_valid_tokens: pred.sum()
+        / global_valid_tokens
+    )
+    trainer._graph_splitter = SimpleNamespace(enabled=False)
+    trainer._prepare_trace_inputs = None
+    trainer._prepare_trace_call_inputs = None
+    trainer.config = SimpleNamespace(
+        compile=TpuGraphTrainerCompileConfig(
+            enable=False,
+            enable_passes=False,
+            pass_pipeline="none",
+            max_traced_shapes=3,
+        )
+    )
+
+    def log_prob_loss(pred, labels, *, global_valid_tokens):
+      return pred.sum() * 0.0, {"out": pred}
+
+    x4, y4 = torch.randn(4, 4), torch.zeros(4, 3)
+    vt = torch.tensor(4.0)
+    loss = trainer._make_fx_forward_step(
+        model, x4, y4, vt, {}, loss_fn=log_prob_loss, cache_tag="lp"
+    )
+    torch.testing.assert_close(loss, torch.tensor(0.0))
+    torch.testing.assert_close(trainer.last_loss_metrics["out"], model(x4).detach())
+    self.assertFalse(trainer.last_loss_metrics["out"].requires_grad)
+    self.assertTrue(all(p.grad is None for p in model.parameters()))
+    self.assertLen(trainer._trace_cache, 1)
+
+    # The training step with the same inputs gets its own entry.
+    trainer._make_fx_forward_backward_step(model, x4, y4, vt, params, {})
+    self.assertLen(trainer._trace_cache, 2)
+    self.assertIsNotNone(model.weight.grad)
+
+    with mock.patch(
+        "torchtitan.experiments.graph_trainer.make_fx_tracer.minimal_fx_tracer",
+        wraps=make_fx_tracer.minimal_fx_tracer,
+    ) as trace_spy:
+      # Same inputs and tag: reused. Another tag: traced again.
+      trainer._make_fx_forward_step(
+          model, x4, y4, torch.tensor(9.0), {}, loss_fn=log_prob_loss, cache_tag="lp"
+      )
+      self.assertEqual(trace_spy.call_count, 0)
+      trainer._make_fx_forward_step(
+          model, x4, y4, vt, {}, loss_fn=log_prob_loss, cache_tag="other"
+      )
+      self.assertEqual(trace_spy.call_count, 1)
+    self.assertLen(trainer._trace_cache, 3)
+    torch.testing.assert_close(trainer.last_loss_metrics["out"], model(x4).detach())
+
+    # With compile.graph_split enabled, forward_step ignores it: it compiles the
+    # whole forward unsplit and never calls the splitter.
+    trainer.config.compile.max_traced_shapes = 4
+    splitter = mock.Mock(enabled=True)
+    trainer._graph_splitter = splitter
+    x5 = torch.randn(5, 4)
+    trainer._make_fx_forward_step(
+        model, x5, torch.zeros(5, 3), vt, {}, loss_fn=log_prob_loss, cache_tag="lp"
+    )
+    torch.testing.assert_close(trainer.last_loss_metrics["out"], model(x5).detach())
+    splitter.split_and_compile.assert_not_called()
+    self.assertLen(trainer._trace_cache, 4)
+
+  def test_forward_step_leaves_moe_routing_metrics_untouched(self) -> None:
+    """With MoE routing metrics on, forward_step neither collects nor writes them back."""
+    self.assertEqual(FwdOutputs._fields, ("loss", "loss_metrics"))
+    model = nn.Linear(4, 3, bias=False)
+    trainer = object.__new__(TpuGraphTrainer)
+    trainer._traced_step = None
+    trainer._graph_runner = None
+    trainer._trace_cache = {}
+    trainer._collect_moe_routing_metrics = True
+    trainer._ep_drop_stats_enabled = False
+    trainer.train_context = contextlib.nullcontext
+    trainer.parallel_dims = None
+    trainer._graph_splitter = SimpleNamespace(enabled=False)
+    trainer._prepare_trace_inputs = None
+    trainer._prepare_trace_call_inputs = None
+    trainer.config = SimpleNamespace(
+        compile=TpuGraphTrainerCompileConfig(
+            enable=False, enable_passes=False, pass_pipeline="none"
+        )
+    )
+
+    def log_prob_loss(pred, labels, *, global_valid_tokens):
+      return pred.sum() * 0.0, {"out": pred}
+
+    with (
+        mock.patch.object(
+            tpu_graph_trainer_module, "collect_moe_routing_metric_tensors"
+        ) as collect,
+        mock.patch.object(
+            tpu_graph_trainer_module, "set_moe_routing_metric_tensors"
+        ) as set_back,
+    ):
+      for _ in range(2):  # trace + run, then a cached run
+        trainer._make_fx_forward_step(
+            model,
+            torch.randn(4, 4),
+            torch.zeros(4, 3),
+            torch.tensor(4.0),
+            {},
+            loss_fn=log_prob_loss,
+        )
+    collect.assert_not_called()
+    set_back.assert_not_called()
+
+  def test_forward_step_requires_cache_tag_with_custom_loss(self) -> None:
+    """A custom loss_fn without a cache_tag would share the default loss's cache slot."""
+    trainer = object.__new__(TpuGraphTrainer)
+    # pp_enabled makes forward_step stop right after the cache_tag check.
+    trainer.parallel_dims = SimpleNamespace(pp_enabled=True)
+    trainer.config = SimpleNamespace(compile=SimpleNamespace(mode="aot_fx_trace"))
+    kwargs = dict(input_dict={}, global_valid_tokens=torch.tensor(1.0))
+
+    def custom_loss(pred, labels, *, global_valid_tokens):
+      return pred.sum()
+
+    with self.assertRaisesRegex(ValueError, "needs a cache_tag"):
+      trainer.forward_step(**kwargs, loss_fn=custom_loss)
+    # With a tag, or with the default loss and no tag, the check passes.
+    for extra in (dict(loss_fn=custom_loss, cache_tag="custom"), {}):
+      with self.assertRaises(NotImplementedError):
+        trainer.forward_step(**kwargs, **extra)
+
+  def test_forward_pass_pipeline_has_no_backward_schedules(self) -> None:
+    dual_sc = DualSparseCoreConfig()
+    config = SimpleNamespace(
+        compile=SimpleNamespace(
+            memory_policy="tpu_selective",
+            fsdp_barrier_policy="interleave",
+            enable_remat_barriers=True,
+            dual_sc_collectives=dual_sc,
+        )
+    )
+    passes = tpu_backend_pass.construct_tpu_forward_pass_pipeline(None, config)
+    names = [getattr(p, "__name__", type(p).__name__) for p in passes]
+    self.assertEqual(passes[-1], tpu_backend_pass.tpu_backend_compile_pass)
+    self.assertNotIn("selective_activation_remat_pass", names)
+    self.assertFalse(any("remat" in name or "fsdp" in name for name in names))
+
+    # Dual-SparseCore pinning applies to the forward-only graph as in training.
+    dual_sc.enabled = True
+    compile_pass = tpu_backend_pass.construct_tpu_forward_pass_pipeline(
+        None, config
+    )[-1]
+    self.assertIs(compile_pass.func, tpu_backend_pass.tpu_backend_compile_pass)
+    self.assertIs(compile_pass.keywords["dual_sc_config"], dual_sc)
 
 
 if __name__ == "__main__":

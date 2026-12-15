@@ -339,7 +339,6 @@ ROE_ROUTING_REGION = SaveRegion(name=MOE_ROE_ROUTING, select=select_roe_routing)
 GATED_DELTA_OP_PREFIXES: tuple[str, ...] = (
     "tt_qwen35::gated_delta",
     "tt_qwen35::tokamax_gdn_",
-    "tt_qwen35::fused_conv1d_gdn_",
 )
 
 

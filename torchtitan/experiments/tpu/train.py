@@ -311,6 +311,14 @@ def start_trainer(
     from torchtitan.models.flux.trainer import FluxTrainer
     _apply_flux_img_size(train_config)
     trainer_cls = FluxTrainer
+  elif model_name == "lingbot_va":
+    # LingBotVATrainer owns its train_step, like FluxTrainer.
+    if train_config.compile.compile_grad_norm:
+      raise ValueError(
+          "compile.compile_grad_norm does not support LingBotVATrainer"
+      )
+    from torchtitan.models.lingbot_va.trainer import LingBotVATrainer
+    trainer_cls = LingBotVATrainer
   elif is_graph_trainer:
     trainer_cls = TpuGraphTrainer
   else:

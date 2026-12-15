@@ -137,10 +137,14 @@ def pack_mask_bits(mask):
   b, s, s_kv = mask.shape
   groups = pl.cdiv(s_kv, _KEYS_PER_WORD_BLOCK)
   mask = jnp.pad(mask, ((0, 0), (0, 0), (0, groups * _KEYS_PER_WORD_BLOCK - s_kv)))
-  planes = mask.reshape(b, s, groups, _BITS_PER_WORD, NUM_LANES).astype(jnp.uint32)
-  shifts = jnp.arange(_BITS_PER_WORD, dtype=jnp.uint32)[:, None]
+  planes = mask.reshape(b, s, groups, _BITS_PER_WORD, NUM_LANES)
+  bit_values = jnp.left_shift(
+      jnp.uint32(1), jnp.arange(_BITS_PER_WORD, dtype=jnp.uint32))[:, None]
+  # A select, not a uint32 convert: XLA on TPU fuses it into the sum instead
+  # of writing a 4-byte-per-key copy of the mask (512 MiB at S 8192).
   # Distinct bits, so the sum is their OR.
-  words = jnp.sum(planes << shifts, axis=3, dtype=jnp.uint32)
+  words = jnp.sum(jnp.where(planes, bit_values, jnp.uint32(0)), axis=3,
+                  dtype=jnp.uint32)
   return jax.lax.bitcast_convert_type(words, jnp.int32).reshape(
       b, s, groups * NUM_LANES)
 

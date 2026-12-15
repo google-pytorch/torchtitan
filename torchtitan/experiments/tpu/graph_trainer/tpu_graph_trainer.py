@@ -20,6 +20,7 @@ Note there are 2 ways of compiling the optimizer graph on TPU:
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import enum
 from collections.abc import Callable, Iterator, Sequence
@@ -123,6 +124,39 @@ def make_fwd_step(model, loss_fn):
 def forward_cache_key(cache_tag: Any, input_key: Any) -> Any:
     """Trace-cache key of a forward-only step; never equal to a training step's key."""
     return ("forward", cache_tag, input_key)
+
+
+@contextlib.contextmanager
+def _forward_only_trace_mode(model: nn.Module) -> Iterator[None]:
+    """Trace a forward-only graph in eval mode and without EP drop-stat collection.
+
+    Eval mode, as TorchTitan's validator runs forward-only passes: a forward-only
+    pass has no backward or optimizer step, so the training-only bookkeeping that
+    modules run when ``training`` is set (the MoE router's load-balancing counter
+    and aux loss, QK-clip statistics, the scanned layer stack's gradient checks,
+    and module attributes those branches set) must not be traced. EP drop stats
+    are recorded whenever ``collect_ep_drop_stats`` is set, whatever the mode, and
+    would leave trace-time tensors on the modules, so that is turned off too. Both
+    are restored right after tracing; the traced graph does not read them at run
+    time, so the forward graph is the same whatever the caller's
+    ``model.training``. Models whose training-mode forward computes differently
+    (e.g. Kimi K3's quantile-balanced router, dropout) produce eval-mode outputs.
+    """
+    modules = list(model.modules())
+    training = [module.training for module in modules]
+    drop_stat_modules = [
+        module for module in modules if getattr(module, "collect_ep_drop_stats", False)
+    ]
+    try:
+        model.eval()
+        for module in drop_stat_modules:
+            module.collect_ep_drop_stats = False
+        yield
+    finally:
+        for module, was_training in zip(modules, training):
+            module.training = was_training
+        for module in drop_stat_modules:
+            module.collect_ep_drop_stats = True
 
 
 def _leaf_cache_signature(leaf: Any) -> Any:
@@ -649,6 +683,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             )
         assert len(self.model_parts) == 1
         model = self.model_parts[0]
+        if self._optimizer_in_graph:
+            # The in-graph optimizer's state buffers are module state, i.e. graph
+            # inputs: register them before a forward-only trace so its inputs do
+            # not change when the first training step registers them.
+            self._register_optimizer_buffers()
         with set_unflatten_seq_len(self.config.training.max_context_length):
             inputs, labels, extra_kwargs = cast(BaseModel, model).preprocess_inputs(
                 input_dict,
@@ -706,7 +745,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 parallel_dims=self.parallel_dims,
                 spmd_typechecking=False,
             )
-            with self.train_context(), trace_context():
+            with self.train_context(), trace_context(), _forward_only_trace_mode(model):
                 self._traced_step = minimal_fx_tracer(
                     fwd_fn,
                     module=model,

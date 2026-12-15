@@ -781,9 +781,12 @@ class TestSplashAttentionRegion(unittest.TestCase):
             ("pallas::splash_attn_fwd_0123456789abcdef", True),
             ("pallas::tokamax_splash_attn_fwd", True),
             ("pallas::mla_splash_attn_fwd", True),
+            ("pallas::mla_splash_attn_fwd_fp8_output", True),
             ("pallas::splash_attn_bwd_0123456789abcdef", False),
             ("pallas::tokamax_splash_attn_bwd", False),
             ("pallas::mla_splash_attn_bwd", False),
+            ("pallas::mla_splash_attn_bwd_fp8_output", False),
+            ("pallas::mla_splash_attn_output", False),
             ("pallas::splash_attn_fwd_0123", False),
             ("other::tokamax_splash_attn_fwd", False),
         ):
@@ -804,6 +807,35 @@ class TestSplashAttentionRegion(unittest.TestCase):
             with self.subTest(lse_shape=shape):
                 lse = torch.empty(shape, dtype=torch.float32, device="meta")
                 self.assertFalse(policy_lib._is_splash_output((output, lse)))
+
+    def test_mla_fp8_output_shapes(self) -> None:
+        from torchtitan.experiments.tpu.graph_trainer import (
+            tpu_memory_policy as policy_lib,
+        )
+
+        # save_output_fp8: e4m3 o as int8 (batch, seq, heads * 128), FP32
+        # scales (batch, seq, heads, 1), LSE (batch, heads, 1, seq).
+        o_q = torch.empty(2, 8, 4 * 128, dtype=torch.int8, device="meta")
+        o_scale = torch.empty(2, 8, 4, 1, dtype=torch.float32, device="meta")
+        lse = torch.empty(2, 4, 1, 8, dtype=torch.float32, device="meta")
+        value = (o_q, o_scale, lse)
+        self.assertTrue(policy_lib._is_fp8_output_splash_output(value))
+        self.assertFalse(policy_lib._is_splash_output(value))
+        # A wrong dtype, scales / LSE for another batch or seq, or an o width
+        # other than heads * 128.
+        bad = {
+            "bf16_o": (o_q.to(torch.bfloat16), o_scale, lse),
+            "bf16_scale": (o_q, o_scale.to(torch.bfloat16), lse),
+            "bf16_lse": (o_q, o_scale, lse.to(torch.bfloat16)),
+            "width": (o_q[..., : 4 * 64], o_scale, lse),
+            "scale_seq": (o_q, o_scale[:, :4], lse),
+            "lse_batch": (o_q, o_scale, lse[:1]),
+            "one_scale_per_token": (o_q, o_scale[:, :, :1], lse),
+            "lse_not_singleton": (o_q, o_scale, lse.expand(2, 4, 2, 8)),
+        }
+        for name, value in bad.items():
+            with self.subTest(case=name):
+                self.assertFalse(policy_lib._is_fp8_output_splash_output(value))
 
     def test_selects_both_layouts_once_per_layer(self) -> None:
         torch.manual_seed(0)
@@ -843,6 +875,34 @@ class TestSplashAttentionRegion(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "does not return"):
             select_splash_attention(gm)
+
+    def test_selects_fp8_output_splash(self) -> None:
+        # Unrolled tpu_selective: a Splash forward returning the MLA kernel's
+        # save_output_fp8 (e4m3 o, scales, LSE) triple is saved. The selector
+        # checks the value, not which Splash op returned it, so the test op
+        # stands in for pallas::mla_splash_attn_fwd_fp8_output (needs torch_tpu).
+        o_q = torch.empty(2, 8, 4 * 128, dtype=torch.int8, device="meta")
+        o_scale = torch.empty(2, 8, 4, 1, dtype=torch.float32, device="meta")
+        lse = torch.empty(2, 4, 1, 8, dtype=torch.float32, device="meta")
+        for name, value, selected in (
+            ("fp8_output", (o_q, o_scale, lse), True),
+            ("bf16_scale", (o_q, o_scale.to(torch.bfloat16), lse), False),
+        ):
+            with self.subTest(case=name):
+                graph = torch.fx.Graph()
+                x = graph.placeholder("x")
+                splash = graph.call_function(
+                    torch.ops.pallas.splash_attn_fwd_0123456789abcdef.default,
+                    args=(x, x, x),
+                )
+                splash.meta["val"] = value
+                graph.output(splash)
+                gm = torch.fx.GraphModule(nn.Module(), graph)
+                if selected:
+                    self.assertEqual(select_splash_attention(gm), [splash])
+                else:
+                    with self.assertRaisesRegex(ValueError, "does not return"):
+                        select_splash_attention(gm)
 
     def test_gated_delta_save_region(self) -> None:
         from torchtitan.experiments.tpu.graph_trainer import (

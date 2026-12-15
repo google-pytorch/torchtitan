@@ -992,6 +992,7 @@ class TpuGraphTrainerDistributedTest(
                 "--parallelism.expert_parallel_degree=4",
                 "--tpu_config.ep_token_chunks=4",
                 "--tpu_config.ep_transport=ring_of_experts",
+                "--tpu_config.ep_roe_3d_tokens=True",
             ],
         ),
     ):

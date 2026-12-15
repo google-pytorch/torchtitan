@@ -57,6 +57,14 @@ from torchtitan.experiments.tpu.components.ep_overflow import (
 )
 from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
 from torchtitan.experiments.tpu.kernels.route_score import route_score_grad
+from torchtitan.experiments.tpu.components.expert_shuffle import (
+    EXPERT_PERMUTATION_ALGORITHMS,
+    ExpertPermutationAlgorithm,
+    next_expert_permutation,
+    remap_group_sizes,
+    remap_selected_experts,
+    shuffle_expert_weights,
+)
 from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
     MOE_EP_DISPATCH,
@@ -2534,6 +2542,30 @@ def end_routed_experts_capture(prev: list[Any] | None) -> None:
   _ACTIVE_ROUTED_CAPTURE = prev
 
 
+# Trace-time logical expert-load capture slot ``list[torch.Tensor]`` used by
+# LayerStack's scan body so no module attribute is mutated inside a
+# checkpointed/scanned HOP. Set and restored symmetrically around a single
+# traced scan body so no side effect escapes.
+_ACTIVE_EXPERT_LOAD_CAPTURE: list[torch.Tensor] | None = None
+
+
+def begin_ep_expert_load_capture() -> (
+    tuple[list[torch.Tensor], list[torch.Tensor] | None]
+):
+  """Start capturing logical expert loads inside a traced scan body."""
+  global _ACTIVE_EXPERT_LOAD_CAPTURE
+  prev = _ACTIVE_EXPERT_LOAD_CAPTURE
+  slot: list[torch.Tensor] = []
+  _ACTIVE_EXPERT_LOAD_CAPTURE = slot
+  return slot, prev
+
+
+def end_ep_expert_load_capture(prev: list[torch.Tensor] | None) -> None:
+  """Restore the previous logical expert-load capture slot."""
+  global _ACTIVE_EXPERT_LOAD_CAPTURE
+  _ACTIVE_EXPERT_LOAD_CAPTURE = prev
+
+
 class TpuRoutedExperts(RoutedExperts):
   """Routed experts that can apply the routing scores before W2.
 
@@ -2554,6 +2586,7 @@ class TpuRoutedExperts(RoutedExperts):
     max_inflight_chunks: int = 2
     accumulate_chunk_weight_grads_fp32: bool = True
     pack_routing_all_gather: bool = False
+    expert_permutation: ExpertPermutationAlgorithm = "none"
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -2580,6 +2613,16 @@ class TpuRoutedExperts(RoutedExperts):
         config.accumulate_chunk_weight_grads_fp32
     )
     self.pack_routing_all_gather = config.pack_routing_all_gather
+    if config.expert_permutation not in EXPERT_PERMUTATION_ALGORITHMS:
+      raise ValueError(
+          f"expert_permutation must be one of {EXPERT_PERMUTATION_ALGORITHMS},"
+          f" got {config.expert_permutation!r}"
+      )
+    self.expert_permutation: ExpertPermutationAlgorithm = (
+        config.expert_permutation
+    )
+    self.collect_ep_expert_loads = False
+    self._last_logical_tokens_per_expert_E: torch.Tensor | None = None
     self._warned_chunk_snap: set[tuple[int, int]] = set()
     self.scale_before_down_proj = config.scale_before_down_proj
     if not self.scale_before_down_proj:
@@ -2608,6 +2651,16 @@ class TpuRoutedExperts(RoutedExperts):
       )
       self._ep_local_rank = torch.tensor(
           [int(ep_mesh.get_local_rank())], dtype=torch.long
+      ).to(device=target_dev)
+    if "_expert_perm_E" in self._buffers:
+      target_dev = (
+          buffer_device
+          if buffer_device is not None
+          else self._expert_perm_E.device
+      )
+      self._expert_perm_E = torch.arange(
+          self.token_dispatcher.num_experts,
+          dtype=torch.int32,
       ).to(device=target_dev)
 
   def parallelize(self, parallel_dims) -> None:
@@ -2669,6 +2722,16 @@ class TpuRoutedExperts(RoutedExperts):
         )
         self.register_buffer("_ep_local_rank", rank_buf, persistent=False)
         dispatcher.bind_ep_rank_holder(self)
+        if self.expert_permutation != "none":
+          num_experts = self.token_dispatcher.num_experts
+          perm_buf = (
+              torch.empty((num_experts,), dtype=torch.int32, device="meta")
+              if param_dev.type == "meta"
+              else torch.arange(num_experts, dtype=torch.int32).to(
+                  device=param_dev
+              )
+          )
+          self.register_buffer("_expert_perm_E", perm_buf, persistent=False)
         if isinstance(dispatcher, TpuAllToAllTokenDispatcher) and not getattr(
             self.inner_experts, "use_pallas_grouped_mm", False
         ):
@@ -2854,6 +2917,12 @@ class TpuRoutedExperts(RoutedExperts):
       topk_expert_ids_TK: torch.Tensor,
   ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pure-SC RoE dispatch AG stage (no TC gather kernel)."""
+    if self.expert_permutation != "none":
+      raise NotImplementedError(
+          "ep_expert_permutation is not yet supported with the 2-microbatch"
+          " MoE pipeline; disable scan_moe_pipeline or set"
+          " ep_expert_permutation='none'"
+      )
     return self.token_dispatcher.dispatch_roe_ag(
         x_TD, topk_scores_TK, topk_expert_ids_TK
     )
@@ -3000,12 +3069,64 @@ class TpuRoutedExperts(RoutedExperts):
     ``insert_ep_chunk_barriers``, counts each chunk's tokens per expert and
     records the dropped routes summed over the chunks.
     """
+    ep_mesh = getattr(self.token_dispatcher, "ep_mesh", None)
+    ep_size = ep_mesh.size() if ep_mesh is not None else 1
+
+    # Record logical expert token counts before any physical permutation so
+    # dynamic LPT updates always observe logical expert popularity.
+    if self.collect_ep_expert_loads:
+      with torch.no_grad():
+        logical_loads = num_local_tokens_per_expert_E.detach().to(torch.int32)
+        if _ACTIVE_EXPERT_LOAD_CAPTURE is not None:
+          _ACTIVE_EXPERT_LOAD_CAPTURE.append(logical_loads)
+        else:
+          self._last_logical_tokens_per_expert_E = logical_loads
+
+    unsharded_weights = None
+    if self.expert_permutation != "none" and ep_mesh is not None and ep_size > 1:
+      if isinstance(self.inner_experts, FSDPModule):
+        raise NotImplementedError(
+            "ep_expert_permutation shuffles unsharded expert weights across EP"
+            " and requires SimpleFSDP (--parallelism.use_simple_fsdp)."
+        )
+      if not hasattr(self.inner_experts, "unshard_weights"):
+        raise NotImplementedError(
+            "ep_expert_permutation requires inner_experts.unshard_weights()."
+        )
+      perm = getattr(self, "_expert_perm_E", None)
+      if perm is None:
+        perm = torch.arange(
+            self.token_dispatcher.num_experts,
+            dtype=torch.int32,
+            device=topk_expert_ids_TK.device,
+        )
+      with torch.no_grad(), annotate_region(MOE_ROUTING):
+        topk_expert_ids_TK = remap_selected_experts(topk_expert_ids_TK, perm)
+        num_local_tokens_per_expert_E = remap_group_sizes(
+            num_local_tokens_per_expert_E, perm
+        )
+      with maybe_set_sparse_mesh():
+        pg = ep_mesh.get_group()
+        shard_index = (
+            self._ep_local_rank
+            if "_ep_local_rank" in self._buffers
+            else int(ep_mesh.get_local_rank())
+        )
+        unsharded_weights = shuffle_expert_weights(
+            self.inner_experts.unshard_weights(),
+            perm,
+            ep_mesh=ep_mesh,
+            pg=pg,
+            shard_index=shard_index,
+        )
+
     if num_chunks == 1:
       out_TD, _ = self._ep_dispatch_experts_combine(
           x_TD,
           topk_scores_TK,
           topk_expert_ids_TK,
           num_local_tokens_per_expert_E,
+          pre_unsharded_weights=unsharded_weights,
       )
       return out_TD
 
@@ -3022,14 +3143,16 @@ class TpuRoutedExperts(RoutedExperts):
     )
     needs_chunk_counts = not is_roe
 
-    unsharded_weights = None
     weight_grad_accumulators = None
-    if hasattr(self.inner_experts, "unshard_weights"):
+    if unsharded_weights is not None or hasattr(
+        self.inner_experts, "unshard_weights"
+    ):
       # Unshard the SimpleFSDP expert parameters once, outside the chunk loop
       # (`TpuGroupedExperts.unshard_weights` explains how its all-gathers keep
       # the experts' `module_fqn` for SimpleFSDP bucketing).
       with maybe_set_sparse_mesh():
-        unsharded_weights = self.inner_experts.unshard_weights()
+        if unsharded_weights is None:
+          unsharded_weights = self.inner_experts.unshard_weights()
         # Sum the chunks' weight gradients in FP32 without an FP32 copy of
         # the weights: every chunk reads the unsharded weight itself (so
         # backward saves it once) through a `_ChunkWeight` that routes its
@@ -3054,8 +3177,6 @@ class TpuRoutedExperts(RoutedExperts):
     ids_all_full = None
     scores_all_full = None
     t_chunk = x_TD.shape[0] // num_chunks
-    ep_mesh = getattr(self.token_dispatcher, "ep_mesh", None)
-    ep_size = ep_mesh.size() if ep_mesh is not None else 1
     if (
         is_roe
         and self.pack_routing_all_gather
@@ -3340,6 +3461,142 @@ def collect_ep_overflow_stat_tensors(
       )
     counts.append(count)
   return [torch.stack(counts)] if counts else []
+
+
+def _ep_permuted_stacks(model_parts: list[torch.nn.Module]) -> list[Any]:
+  """Returns ``LayerStack``s carrying per-layer expert-permutation entries."""
+  stacks = []
+  for part in model_parts:
+    for module in part.modules():
+      mod_stacks = getattr(module, "stacks", None)
+      if not mod_stacks:
+        continue
+      for stack in mod_stacks:
+        if getattr(stack, "_expert_perm_entries", None):
+          stacks.append(stack)
+  return stacks
+
+
+def _ep_permuted_modules(
+    model_parts: list[torch.nn.Module],
+) -> list[TpuRoutedExperts]:
+  """Returns unstacked ``TpuRoutedExperts`` with ``expert_permutation != 'none'``."""
+  stacked_mods = {
+      id(mod)
+      for stack in _ep_permuted_stacks(model_parts)
+      for mod in stack.layers.modules()
+  }
+  return [
+      module
+      for part in model_parts
+      for module in part.modules()
+      if isinstance(module, TpuRoutedExperts)
+      and module.expert_permutation != "none"
+      and id(module) not in stacked_mods
+  ]
+
+
+def configure_ep_expert_permutation_load_collection(
+    model_parts: list[torch.nn.Module], *, enabled: bool
+) -> bool:
+  """Turns logical expert-load recording on or off for permuted MoE layers."""
+  stacks = _ep_permuted_stacks(model_parts)
+  for stack in stacks:
+    stack._collect_scan_expert_loads = enabled
+    stack._last_scan_expert_loads = None
+    for _, _, _, mod in stack._expert_perm_entries:
+      mod.collect_ep_expert_loads = enabled
+      mod._last_logical_tokens_per_expert_E = None
+  modules = _ep_permuted_modules(model_parts)
+  for module in modules:
+    module.collect_ep_expert_loads = enabled
+    module._last_logical_tokens_per_expert_E = None  # pylint: disable=protected-access
+  return (bool(stacks) or bool(modules)) and enabled
+
+
+def collect_ep_expert_load_tensors(
+    model_parts: list[torch.nn.Module],
+) -> list[torch.Tensor]:
+  """Returns ``[loads_LE]`` int32 logical token counts from permuted MoE layers."""
+  parts: list[torch.Tensor] = []
+  for stack in _ep_permuted_stacks(model_parts):
+    if not stack._collect_scan_expert_loads:
+      continue
+    ys = stack._last_scan_expert_loads
+    if ys is None:
+      raise RuntimeError(
+          "EP expert permutation is enabled, but a stacked MoE segment's latest"
+          " forward did not record its logical expert loads"
+      )
+    # ys has shape [n_rows, num_moe_in_period, E] -> flatten to [n_rows * M, E].
+    parts.append(ys.reshape(-1, ys.shape[-1]).to(torch.int32))
+  unstacked = []
+  for module in _ep_permuted_modules(model_parts):
+    if not module.collect_ep_expert_loads:
+      continue
+    layer_loads = module._last_logical_tokens_per_expert_E  # pylint: disable=protected-access
+    if layer_loads is None:
+      raise RuntimeError(
+          "EP expert permutation is enabled, but a MoE layer's latest forward"
+          " did not record its logical expert loads"
+      )
+    unstacked.append(layer_loads)
+  if unstacked:
+    parts.append(torch.stack(unstacked, dim=0))
+  return [torch.cat(parts, dim=0)] if parts else []
+
+
+def update_ep_expert_permutations(
+    model_parts: list[torch.nn.Module],
+    global_loads_LE: torch.Tensor,
+    *,
+    ep_size: int,
+) -> None:
+  """Updates each permuted layer's ``_expert_perm_E`` (stacked or unstacked)."""
+  if ep_size <= 1:
+    return
+  stacks = _ep_permuted_stacks(model_parts)
+  modules = _ep_permuted_modules(model_parts)
+  expected_rows = sum(
+      stack.n_rows * len(stack._expert_perm_entries) for stack in stacks
+  ) + len(modules)
+  if expected_rows == 0:
+    return
+  if global_loads_LE.shape[0] != expected_rows:
+    raise ValueError(
+        f"Expected {expected_rows} rows in global_loads_LE, got"
+        f" {tuple(global_loads_LE.shape)}"
+    )
+  offset = 0
+  with torch.no_grad():
+    for stack in stacks:
+      num_entries = len(stack._expert_perm_entries)
+      n_rows = stack.n_rows
+      seg = global_loads_LE[offset : offset + n_rows * num_entries].reshape(
+          n_rows, num_entries, -1
+      )
+      offset += n_rows * num_entries
+      for idx, (_, _, buf_key, mod) in enumerate(stack._expert_perm_entries):
+        new_perms = next_expert_permutation(
+            mod.expert_permutation, seg[:, idx, :], num_shards=ep_size
+        )
+        if new_perms is not None:
+          buf = stack.holder._buffers[buf_key]
+          buf.copy_(new_perms.to(device=buf.device, dtype=buf.dtype))
+    for i, module in enumerate(modules):
+      new_perm = next_expert_permutation(
+          module.expert_permutation, global_loads_LE[offset + i], num_shards=ep_size
+      )
+      if new_perm is not None:
+        buf = module._buffers.get("_expert_perm_E")
+        if buf is None:
+          module.register_buffer(
+              "_expert_perm_E",
+              new_perm.to(dtype=torch.int32),
+              persistent=False,
+          )
+        else:
+          buf.copy_(new_perm.to(device=buf.device, dtype=buf.dtype))
 
 
 class TpuRoutedExpertsConverter(ModelConfigConverter):

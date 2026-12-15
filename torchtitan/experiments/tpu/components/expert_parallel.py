@@ -43,6 +43,7 @@ def use_expert_parallel(
     max_inflight_chunks: int | None = None,
     accumulate_chunk_weight_grads_fp32: bool | None = None,
     pack_routing_all_gather: bool | None = None,
+    expert_permutation: str | None = None,
     paired_grouped_mm: bool | None = None,
     roe_3d_tokens: bool | None = None,
     roe_reduce_block_size: int | None = None,
@@ -99,6 +100,10 @@ def use_expert_parallel(
     pack_routing_all_gather: Optional override for all-gathering Ring-of-Experts
       top-k expert ids and routing scores once per layer across EP instead of
       once per token chunk.
+    expert_permutation: Optional dynamic expert-permutation algorithm
+      (``"none"`` or ``"lpt"``) on ``TpuRoutedExperts``. When ``"lpt"``,
+      routed expert weights are shuffled across EP via ``ragged_all_to_all``
+      using per-layer LPT permutations updated from observed expert loads.
     paired_grouped_mm: ``False`` switches paired Pallas grouped matmuls to the
       unpaired kernels under EP; ``None`` or ``True`` leaves the recipe's
       choice. The paired kernel skips rows past the routed count like the
@@ -171,6 +176,8 @@ def use_expert_parallel(
         )
       if pack_routing_all_gather is not None:
         ep_experts.pack_routing_all_gather = pack_routing_all_gather
+      if expert_permutation is not None:
+        ep_experts.expert_permutation = expert_permutation
       # Routing weights before W2 pass `row_scale_R`, which only the Pallas
       # grouped matmuls accept (stock `GroupedExperts` has no such argument).
       # Fail at config time, not in the first forward, and leave the kernel
@@ -295,6 +302,7 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       pack_routing_all_gather=getattr(
           tpu_cfg, "ep_pack_routing_all_gather", None
       ),
+      expert_permutation=getattr(tpu_cfg, "ep_expert_permutation", None),
       paired_grouped_mm=getattr(tpu_cfg, "ep_paired_grouped_mm", None),
       roe_3d_tokens=getattr(tpu_cfg, "ep_roe_3d_tokens", None),
       roe_reduce_block_size=getattr(tpu_cfg, "ep_roe_reduce_block_size", None),

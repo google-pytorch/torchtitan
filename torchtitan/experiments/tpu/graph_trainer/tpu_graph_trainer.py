@@ -411,6 +411,13 @@ class TpuGraphTrainer(GraphTrainer):
         # `ep_overflow_mode="chunked"` layers: routes their overflow tail ran.
         self._ep_overflow_L: torch.Tensor | None = None
         self._ep_drop_stats_enabled = self._configure_ep_drop_stats(config)
+        # Dynamic EP expert permutation (e.g. LPT): compiled steps return each
+        # MoE layer's logical expert loads so `_expert_perm_E` updates in place
+        # between steps with no graph recompilation.
+        self._ep_expert_loads_LE: torch.Tensor | None = None
+        self._ep_expert_perm_enabled = self._configure_ep_expert_permutation(
+            config
+        )
 
         self._wrap_goodput_badput()
 
@@ -461,6 +468,7 @@ class TpuGraphTrainer(GraphTrainer):
             self._mfu_benchmark.record(self.step, self.ntokens_seen)
         if self.step in (1, 5, self.config.training.steps):
             self._maybe_log_ep_drop_stats()
+        self._maybe_update_ep_expert_permutations()
 
     def _configure_ep_drop_stats(self, config: Config) -> bool:
         """Turns on dropped-route counts when any MoE layer is capacity-bounded.
@@ -494,6 +502,70 @@ class TpuGraphTrainer(GraphTrainer):
             )
             return False
         return configure_ep_drop_stats(self.model_parts, enabled=True)
+
+    def _configure_ep_expert_permutation(self, config: Config) -> bool:
+        """Turns on logical expert-load collection when any MoE layer permutes."""
+        from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
+            configure_ep_expert_permutation_load_collection,
+        )
+
+        if not self.parallel_dims.ep_enabled or self.parallel_dims.ep <= 1:
+            return False
+        return configure_ep_expert_permutation_load_collection(
+            self.model_parts, enabled=True
+        )
+
+    def _pop_ep_expert_load_outputs(self, outputs: Any) -> Any:
+        if not getattr(self, "_ep_expert_perm_enabled", False):
+            return outputs
+        outputs, self._ep_expert_loads_LE = outputs
+        return outputs
+
+    def _maybe_update_ep_expert_permutations(self) -> None:
+        """Updates per-layer ``_expert_perm_E`` buffers from the latest step's loads."""
+        if not getattr(self, "_ep_expert_perm_enabled", False):
+            return
+        from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
+            collect_ep_expert_load_tensors,
+            update_ep_expert_permutations,
+        )
+
+        local_LE = getattr(self, "_ep_expert_loads_LE", None)
+        if local_LE is None:
+            collected = collect_ep_expert_load_tensors(self.model_parts)
+            if not collected:
+                return
+            (local_LE,) = collected
+        with torch.no_grad():
+            loss_mesh = self.parallel_dims.get_optional_mesh("loss")
+            tp_mesh = (
+                self.parallel_dims.get_optional_mesh("tp")
+                if self.parallel_dims.ep_enabled
+                else None
+            )
+            global_LE = dist_utils.dist_sum_tensor(
+                local_LE.detach().to(torch.int64),
+                loss_mesh,
+                extra_pg=tp_mesh.get_group() if tp_mesh is not None else None,
+            ).cpu()
+            update_ep_expert_permutations(
+                self.model_parts,
+                global_LE,
+                ep_size=int(self.parallel_dims.ep),
+            )
+            if self.step == 1:
+                ep_size = int(self.parallel_dims.ep)
+                num_layers, num_experts = global_LE.shape
+                if num_experts % ep_size == 0:
+                    shard_loads = global_LE.reshape(num_layers, ep_size, -1).sum(dim=-1)
+                    mean_load = shard_loads.to(torch.float64).mean(dim=-1).clamp_min(1.0)
+                    max_imbal = float((shard_loads.max(dim=-1).values / mean_load).max().item())
+                    logger.info(
+                        f"[ep_expert_perm] step={self.step} updated {num_layers} MoE "
+                        f"layers (ep={ep_size}, E={num_experts}, pre-LPT max "
+                        f"shard imbalance={max_imbal:.3f}x)"
+                    )
+        self._ep_expert_loads_LE = None
 
     def _pop_ep_drop_stat_outputs(self, outputs: Any) -> Any:
         """Unwraps ``_with_ep_drop_stat_outputs``'s ``(outputs, stats, overflow)``.
@@ -1044,6 +1116,8 @@ class TpuGraphTrainer(GraphTrainer):
                 )
                 if self._ep_drop_stats_enabled:
                     fwd_bwd_fn = _with_ep_drop_stat_outputs(fwd_bwd_fn, model)
+                if getattr(self, "_ep_expert_perm_enabled", False):
+                    fwd_bwd_fn = _with_ep_expert_load_outputs(fwd_bwd_fn, model)
                 trace_context = dist_utils.get_spmd_context(
                     parallel_dims=self.parallel_dims,
                     spmd_typechecking=False,
@@ -1095,6 +1169,7 @@ class TpuGraphTrainer(GraphTrainer):
                 global_valid_tokens,
                 extra_kwargs,
             )
+        outputs = self._pop_ep_expert_load_outputs(outputs)
         outputs = self._pop_ep_drop_stat_outputs(outputs)
         self.last_loss_metrics = outputs.loss_metrics
         if self._collect_moe_routing_metrics:
@@ -1175,6 +1250,10 @@ class TpuGraphTrainer(GraphTrainer):
             )
             if self._ep_drop_stats_enabled:
                 fwd_bwd_adamw = _with_ep_drop_stat_outputs(fwd_bwd_adamw, model)
+            if getattr(self, "_ep_expert_perm_enabled", False):
+                fwd_bwd_adamw = _with_ep_expert_load_outputs(
+                    fwd_bwd_adamw, model
+                )
 
             trace_context = dist_utils.get_spmd_context(
                 parallel_dims=self.parallel_dims,
@@ -1210,6 +1289,7 @@ class TpuGraphTrainer(GraphTrainer):
                 extra_kwargs,
             )
 
+        outputs = self._pop_ep_expert_load_outputs(outputs)
         outputs = self._pop_ep_drop_stat_outputs(outputs)
         self.last_loss_metrics = outputs.loss_metrics
         self._last_grad_norm = outputs.grad_norm
@@ -1300,6 +1380,22 @@ def _with_ep_drop_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
         return outputs, stats_L2, overflow
 
     return step_with_ep_drop_stats
+
+
+def _with_ep_expert_load_outputs(step_fn: Callable, model: nn.Module) -> Callable:
+    """Returns ``step_fn`` with per-layer logical expert loads as an extra output."""
+    from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
+        collect_ep_expert_load_tensors,
+    )
+
+    def step_with_ep_expert_loads(
+        inputs, labels, global_valid_tokens, extra_kwargs
+    ):
+        outputs = step_fn(inputs, labels, global_valid_tokens, extra_kwargs)
+        (loads_LE,) = collect_ep_expert_load_tensors([model])
+        return outputs, loads_LE
+
+    return step_with_ep_expert_loads
 
 
 _GRAD_CLIP_EPS = 1e-6

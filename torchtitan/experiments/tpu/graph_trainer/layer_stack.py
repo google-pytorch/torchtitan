@@ -61,7 +61,9 @@ from torch.func import functional_call
 from torchtitan.config import derive
 from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuEpDispatchMetadata,
+    begin_ep_expert_load_capture,
     begin_routed_experts_capture,
+    end_ep_expert_load_capture,
     end_routed_experts_capture,
 )
 from torchtitan.experiments.tpu.components.unflatten_shim import (
@@ -1212,6 +1214,12 @@ class LayerStack:
         # scan body only ever sees plain tensors. Filled on the first scan, not
         # here; see `scan_fsdp`.
         self.fsdp_plan: dict[str, ScanFSDPSpec] = {}
+        # Dynamic EP expert-permutation state (when any template's
+        # `TpuRoutedExperts` has `expert_permutation != "none"`):
+        # `(position, f"{submod_fqn}._expert_perm_E", holder_buf_key, module)`.
+        self._expert_perm_entries: list[tuple[int, str, str, nn.Module]] = []
+        self._collect_scan_expert_loads: bool = False
+        self._last_scan_expert_loads: torch.Tensor | None = None
 
     def _key(self, position: int, name: str) -> str:
         """Stack name of per-layer parameter ``name`` at ``position``."""
@@ -1309,6 +1317,48 @@ class LayerStack:
         # it.
         for _, _, _, mod, attr in self._period_slots():
             del mod._parameters[attr]
+        # Register per-layer stacked expert-permutation buffers on `self.holder`
+        # for any template `TpuRoutedExperts` with `expert_permutation != "none"`.
+        for position, template in enumerate(templates):
+            for submod_fqn, submod in template.named_modules():
+                if getattr(submod, "expert_permutation", "none") != "none":
+                    dispatcher = getattr(submod, "token_dispatcher", None)
+                    num_experts = getattr(dispatcher, "num_experts", None)
+                    if num_experts is None:
+                        continue
+                    buf_key = f"_stacked_expert_perm_{len(self._expert_perm_entries)}"
+                    first_p = next(iter(self.holder._parameters.values()), None)
+                    is_meta = first_p is not None and first_p.is_meta
+                    if is_meta:
+                        stacked_perm = torch.empty(
+                            (self.n_rows, num_experts),
+                            dtype=torch.int32,
+                            device="meta",
+                        )
+                    else:
+                        dev = first_p.device if first_p is not None else torch.device("cpu")
+                        stacked_perm = (
+                            torch.arange(num_experts, dtype=torch.int32)
+                            .unsqueeze(0)
+                            .expand(self.n_rows, -1)
+                            .contiguous()
+                            .to(device=dev)
+                        )
+                    self.holder.register_buffer(
+                        buf_key, stacked_perm, persistent=False
+                    )
+                    perm_fqn = (
+                        f"{submod_fqn}._expert_perm_E"
+                        if submod_fqn
+                        else "_expert_perm_E"
+                    )
+                    self._expert_perm_entries.append(
+                        (position, perm_fqn, buf_key, submod)
+                    )
+        if self._expert_perm_entries:
+            # Trace-time logical expert-load capture sets and restores a
+            # module-level slot symmetrically inside checkpointed scan bodies.
+            torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
         self._unregistered = True
 
     # -- the two layouts ---------------------------------------------------
@@ -1419,6 +1469,20 @@ class LayerStack:
         def init_states(**kwargs):
             with self.unrolled():
                 inner(**kwargs)
+            # Re-initialize stacked expert-permutation buffers to identity
+            # after `to_empty` materializes meta tensors on device.
+            for _, _, buf_key, _ in self._expert_perm_entries:
+                buf = self.holder._buffers.get(buf_key)
+                if buf is not None and not buf.is_meta:
+                    num_experts = buf.shape[1]
+                    ident = (
+                        torch.arange(num_experts, dtype=torch.int32)
+                        .unsqueeze(0)
+                        .expand(self.n_rows, -1)
+                        .contiguous()
+                        .to(device=buf.device)
+                    )
+                    self.holder._buffers[buf_key] = ident
 
         def attach(*args):
             self._attach_views()
@@ -1515,6 +1579,9 @@ class LayerStack:
                 }
                 if extra:
                     layer_params.update(extra.get(position, {}))
+                for perm_pos, perm_fqn, buf_key, _ in self._expert_perm_entries:
+                    if perm_pos == position and buf_key in params:
+                        layer_params[perm_fqn] = params[buf_key]
                 carry = functional_call(
                     template, layer_params, (carry, *args), kwargs
                 )
@@ -1530,8 +1597,19 @@ class LayerStack:
                 key: getattr(self.holder_of(name), key)
                 for _, name, key in self.entries
             }
+            for _, _, buf_key, _ in self._expert_perm_entries:
+                stacks[buf_key] = self.holder._buffers[buf_key]
+            row_loads: list[torch.Tensor] = []
             for row in range(self.n_rows):
-                h = body(h, {key: stack[row] for key, stack in stacks.items()})
+                h, y = self._run_body_capturing_expert_loads(
+                    lambda row=row: body(
+                        h, {key: stack[row] for key, stack in stacks.items()}
+                    )
+                )
+                if self._collect_scan_expert_loads and self._expert_perm_entries:
+                    row_loads.append(y)
+            if row_loads:
+                self._last_scan_expert_loads = torch.stack(row_loads, dim=0)
             return h
 
         if not self.fsdp_plan:
@@ -1551,25 +1629,52 @@ class LayerStack:
         for _, name, key in self.entries:
             param = self.holder_of(name)._parameters[key]
             xs[key] = param.to_local() if isinstance(param, DTensor) else param
+        for _, _, buf_key, _ in self._expert_perm_entries:
+            xs[buf_key] = self.holder._buffers[buf_key]
 
         def scan_body(carry, slices):
-            out = body(
-                carry,
-                {
-                    key: gather_slice(slices[key], self.fsdp_plan.get(key))
-                    for key in slices
-                },
-                self._periodic_prequantized(slices, prequant),
+            return self._run_body_capturing_expert_loads(
+                lambda: body(
+                    carry,
+                    {
+                        key: gather_slice(slices[key], self.fsdp_plan.get(key))
+                        for key in slices
+                    },
+                    self._periodic_prequantized(slices, prequant),
+                )
             )
-            # A scalar y, for the reason given in `run`.
-            return out, out.new_zeros(())
 
         # The remat policy and the EP mesh window as in `run`.
         with _scan_spmd_mesh_window():
-            carry, _ = scan_with_remat_policy(
+            carry, ys = scan_with_remat_policy(
                 scan_body, h, xs, frozenset(save_regions)
             )
+        if self._collect_scan_expert_loads and self._expert_perm_entries:
+            self._last_scan_expert_loads = ys
         return carry
+
+    def _run_body_capturing_expert_loads(
+        self, fn: Callable[[], torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not (self._collect_scan_expert_loads and self._expert_perm_entries):
+            out = fn()
+            return out, out.new_zeros(())
+        slot, prev = begin_ep_expert_load_capture()
+        try:
+            out = fn()
+        finally:
+            end_ep_expert_load_capture(prev)
+        if len(slot) != len(self._expert_perm_entries):
+            raise RuntimeError(
+                "EP expert permutation expected"
+                f" {len(self._expert_perm_entries)} logical expert-load"
+                f" captures in scan body, got {len(slot)}"
+            )
+        # PyTorch's `scan` autograd passes tangents for every output of the scan
+        # body, while `prepare_fw_with_masks_all_requires_grad` only includes
+        # floating-point outputs in `outs_to_grad`. Return the detached integer
+        # counts as float32 (exact up to 2**24) and cast back outside `scan`.
+        return out, torch.stack(slot, dim=0).to(torch.float32)
 
     def _plan_periodic_prequantized_gathers(self, templates, layer_shapes):
         """``(position, buffer prefix, stack keys, spec, quantize)`` per group.
@@ -1704,9 +1809,12 @@ class LayerStack:
                 q, scale = quantize(shard, functools.partial(gather_like, spec=spec))
                 params[f"{prefix}_q"] = q
                 params[f"{prefix}_scale"] = scale
-            out = body(carry, params)
-            # A scalar y, for the reason given in the plain body in ``run``.
-            return out, out.new_zeros(())
+            for _, perm_fqn, buf_key, _ in self._expert_perm_entries:
+                if buf_key in slices:
+                    params[perm_fqn] = slices[buf_key]
+            return self._run_body_capturing_expert_loads(
+                lambda: body(carry, params)
+            )
 
         return scan_body
 
@@ -1828,27 +1936,24 @@ class LayerStack:
                 xs[_mangle(name)] = (
                     param.to_local() if isinstance(param, DTensor) else param
                 )
+            for _, _, buf_key, _ in self._expert_perm_entries:
+                xs[buf_key] = self.holder._buffers[buf_key]
 
             def scan_body(carry, slices):
                 # `scan` hands the body row i of every stack, under the same
                 # keys, and `gather_slice` makes each row whole.
-                out = body(
-                    carry,
-                    {
-                        name: gather_slice(
-                            slices[_mangle(name)], self.fsdp_plan.get(_mangle(name))
-                        )
-                        for name in self.names
-                    },
+                params = {
+                    name: gather_slice(
+                        slices[_mangle(name)], self.fsdp_plan.get(_mangle(name))
+                    )
+                    for name in self.names
+                }
+                for _, perm_fqn, buf_key, _ in self._expert_perm_entries:
+                    if buf_key in slices:
+                        params[perm_fqn] = slices[buf_key]
+                return self._run_body_capturing_expert_loads(
+                    lambda: body(carry, params)
                 )
-                # A `scan` body returns (next_carry, y), and `scan` stacks the y
-                # of every iteration into one `[n_layers, ...]` output. We only
-                # want the last hidden state, which is the carry. Returning `out`
-                # as y as well would stack all n_layers of them -- for llama3-70B
-                # that is 80 x the full activation -- and then throw the whole
-                # thing away. `scan` does not accept a body with no y, so return
-                # a scalar and drop it.
-                return out, out.new_zeros(())
 
             # Opt-in FP8 path: modules that define `scan_prequantize_groups`
             # get their weights quantized per shard and gathered in FP8. With
@@ -1863,16 +1968,30 @@ class LayerStack:
             # gone. See `scan_remat_policy`.
             # The EP mesh window: see `_scan_spmd_mesh_window`.
             with _scan_spmd_mesh_window():
-                carry, _ = scan_with_remat_policy(
+                carry, ys = scan_with_remat_policy(
                     scan_body, h, xs, frozenset(save_regions)
                 )
+            if self._collect_scan_expert_loads and self._expert_perm_entries:
+                self._last_scan_expert_loads = ys
             return carry
 
         stacks = {
             _mangle(n): getattr(self.holder_of(n), _mangle(n)) for n in self.names
         }
+        for _, _, buf_key, _ in self._expert_perm_entries:
+            stacks[buf_key] = self.holder._buffers[buf_key]
+        row_loads: list[torch.Tensor] = []
         for i in range(self.n_layers):
-            h = body(h, {n: stacks[_mangle(n)][i] for n in self.names})
+            row_params = {n: stacks[_mangle(n)][i] for n in self.names}
+            for _, perm_fqn, buf_key, _ in self._expert_perm_entries:
+                row_params[perm_fqn] = stacks[buf_key][i]
+            h, y = self._run_body_capturing_expert_loads(
+                lambda row_params=row_params: body(h, row_params)
+            )
+            if self._collect_scan_expert_loads and self._expert_perm_entries:
+                row_loads.append(y)
+        if row_loads:
+            self._last_scan_expert_loads = torch.stack(row_loads, dim=0)
         return h
 
 

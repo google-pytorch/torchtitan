@@ -87,6 +87,10 @@ class TPUConfig:
   # True quantizes tokens row-wise to e4m3 + FP32 scale before the
   # Ring-of-Experts all-gather and feeds them directly to FP8 experts.
   ep_quantize_token_all_gather: bool | None = None
+  # Per-layer dynamic expert permutation algorithm across EP ("none" or "lpt").
+  # "lpt" shuffles routed expert weights via ragged_all_to_all using per-layer
+  # Longest-Processing-Time permutations updated from observed expert loads.
+  ep_expert_permutation: Literal["none", "lpt"] | None = None
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

@@ -1400,6 +1400,18 @@ class UseExpertParallelTransportTest(parameterized.TestCase):
         dispatcher = cfg.routed.token_dispatcher.build()
         assert dispatcher.roe_sorted_row_scales is expected
 
+    @parameterized.parameters((None, False), (True, True), (False, False))
+    def test_use_expert_parallel_sets_roe_pack_routing_metadata(
+        self, override, expected
+    ):
+        cfg = _routed_model_cfg(
+            TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)
+        )
+        use_expert_parallel(cfg, ep_degree=2, roe_pack_routing_metadata=override)
+        assert cfg.routed.token_dispatcher.roe_pack_routing_metadata is expected
+        dispatcher = cfg.routed.token_dispatcher.build()
+        assert dispatcher.roe_pack_routing_metadata is expected
+
     def test_unset_ep_transport_runs_upstream_all_to_all(self):
         config = TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)
         assert config.ep_transport is None
@@ -1673,6 +1685,47 @@ def _run_ep_capacity_forced_overflow(device, rank, world_size, scale_before_w2):
         torch.testing.assert_close(roe_t, ra2a_t, rtol=1e-5, atol=1e-5)
 
 
+def _run_roe_pack_routing_metadata_parity(device, rank: int, world_size: int):
+    ep_mesh = init_device_mesh(device.type, (world_size,), mesh_dim_names=("ep",))
+    num_tokens, hidden_dim, num_experts, top_k = 16, 128, 512, 10
+    for score_dtype in (torch.float32, torch.bfloat16):
+        g = torch.Generator().manual_seed(100 + rank)
+        x_base = torch.randn(num_tokens, hidden_dim, generator=g).bfloat16()
+        scores_base = (0.1 + torch.rand(num_tokens, top_k, generator=g)).to(score_dtype)
+        # Include expert ids > 256 (above bf16 exact integer range).
+        ids = torch.randint(0, num_experts, (num_tokens, top_k), generator=g)
+        grad_out_x = torch.randn(world_size * num_tokens, hidden_dim, generator=g).bfloat16()
+        grad_out_s = torch.randn(world_size * num_tokens, top_k, generator=g).to(score_dtype)
+
+        results = {}
+        for pack_meta in (False, True):
+            disp = TpuAllToAllTokenDispatcher.Config(
+                num_experts=num_experts,
+                top_k=top_k,
+                ep_transport="ring_of_experts",
+                roe_3d_tokens=False,
+                roe_pack_routing_metadata=pack_meta,
+            ).build()
+            disp.ep_mesh = ep_mesh
+            x = x_base.clone().requires_grad_(True)
+            scores = scores_base.clone().requires_grad_(True)
+            x_all, scores_all, ids_all = disp.dispatch_roe_ag(x, scores, ids)
+            torch.autograd.backward(
+                [x_all, scores_all], [grad_out_x, grad_out_s]
+            )
+            results[pack_meta] = (
+                x_all.detach(),
+                scores_all.detach(),
+                ids_all.detach(),
+                x.grad.detach(),
+                scores.grad.detach(),
+            )
+
+        for t0, t1 in zip(results[False], results[True], strict=True):
+            assert t0.dtype == t1.dtype, (t0.dtype, t1.dtype)
+            assert torch.equal(t0, t1), (score_dtype, (t0.float() - t1.float()).abs().max())
+
+
 class EpCapacityForcedOverflowTest(parameterized.TestCase):
 
     @parameterized.parameters(False, True)
@@ -1685,6 +1738,13 @@ class EpCapacityForcedOverflowTest(parameterized.TestCase):
             device_type.AcceleratorDeviceType.CPU,
             _run_ep_capacity_forced_overflow,
             scale_before_w2,
+        )
+
+    def test_roe_pack_routing_metadata_distributed_parity(self):
+        distributed.run_distributed(
+            2,
+            device_type.AcceleratorDeviceType.CPU,
+            _run_roe_pack_routing_metadata_parity,
         )
 
 

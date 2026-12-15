@@ -47,6 +47,7 @@ def use_expert_parallel(
     roe_3d_tokens: bool | None = None,
     roe_reduce_block_size: int | None = None,
     roe_sorted_row_scales: bool | None = None,
+    roe_pack_routing_metadata: bool | None = None,
     router_vpu_gather: bool | None = None,
     quantize_token_all_gather: bool | None = None,
 ) -> None:
@@ -113,6 +114,10 @@ def use_expert_parallel(
       through the Ring-of-Experts routing sort
       (``TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales``); ``None``
       preserves the dispatcher's setting.
+    roe_pack_routing_metadata: Optional override for packing Ring-of-Experts
+      routing weights and expert ids into a single ``float32 [T, 2 * K]`` EP
+      all-gather (``TpuAllToAllTokenDispatcher.Config.roe_pack_routing_metadata``);
+      ``None`` preserves the dispatcher's setting.
     router_vpu_gather: Optional override for selecting the routers' top-k
       scores with VPU masks (``TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd``,
       which implies the backward one): ``True`` / ``False`` force it on / off;
@@ -220,6 +225,8 @@ def use_expert_parallel(
           derive_kwargs["roe_reduce_block_size"] = roe_reduce_block_size
         if roe_sorted_row_scales is not None:
           derive_kwargs["roe_sorted_row_scales"] = roe_sorted_row_scales
+        if roe_pack_routing_metadata is not None:
+          derive_kwargs["roe_pack_routing_metadata"] = roe_pack_routing_metadata
         if quantize_token_all_gather is not None:
           derive_kwargs["ep_quantize_token_all_gather"] = (
               quantize_token_all_gather
@@ -300,6 +307,9 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       roe_reduce_block_size=getattr(tpu_cfg, "ep_roe_reduce_block_size", None),
       roe_sorted_row_scales=getattr(
           tpu_cfg, "ep_roe_sorted_row_scales", None
+      ),
+      roe_pack_routing_metadata=getattr(
+          tpu_cfg, "ep_roe_pack_routing_metadata", None
       ),
       router_vpu_gather=getattr(tpu_cfg, "ep_router_vpu_gather", None),
       quantize_token_all_gather=getattr(

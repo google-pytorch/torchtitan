@@ -1858,3 +1858,184 @@ def test_dispatch_and_combine_carry_their_ep_annotations():
     assert not hasattr(
         TpuAllToAllTokenDispatcher._warn_unquantized_token_transport, "__wrapped__"
     )
+
+
+def test_pack_routing_for_all_gather_roundtrip_and_validation():
+    """``pack_routing_for_all_gather`` / ``unpack_routing`` are bit-exact and validate inputs."""
+    from torchtitan.experiments.tpu.components.token_dispatcher import (
+        pack_routing_for_all_gather,
+        unpack_routing,
+    )
+
+    g = torch.Generator().manual_seed(0)
+    # Includes -1 and odd expert ids up to 4095 (> 256, beyond bf16 integer precision).
+    ids_i32 = (torch.randperm(2 * 64 * 10, generator=g) % 4097 - 1).reshape(
+        2, 64, 10
+    ).to(torch.int32)
+    for w_dtype in (torch.float32, torch.bfloat16, torch.float16):
+        weights = torch.rand(2, 64, 10, generator=g, dtype=torch.float32).to(w_dtype)
+        for id_dtype in (torch.int32, torch.int64):
+            ids = ids_i32.to(id_dtype)
+            packed = pack_routing_for_all_gather(weights, ids)
+            assert packed.dtype == torch.float32
+            assert packed.shape == (2, 64, 20)
+            assert packed.is_contiguous()
+            got_w, got_ids = unpack_routing(packed, w_dtype, id_dtype)
+            assert got_w.dtype == w_dtype
+            assert got_ids.dtype == id_dtype
+            assert torch.equal(got_ids, ids)
+            assert torch.equal(
+                got_w.contiguous().view(torch.uint8),
+                weights.contiguous().view(torch.uint8),
+            )
+
+    with pytest.raises(ValueError, match="float32/bfloat16/float16"):
+        pack_routing_for_all_gather(
+            torch.zeros(4, 2, dtype=torch.float64),
+            torch.zeros(4, 2, dtype=torch.int32),
+        )
+    with pytest.raises(ValueError, match="matching shapes"):
+        pack_routing_for_all_gather(
+            torch.zeros(4, 2, dtype=torch.float32),
+            torch.zeros(4, 3, dtype=torch.int32),
+        )
+    with pytest.raises(ValueError, match="even"):
+        unpack_routing(torch.zeros(4, 3, dtype=torch.float32), torch.float32, torch.int32)
+
+
+def test_roe_pack_routing_metadata_dispatch_ag_and_chunked_parity():
+    """``roe_pack_routing_metadata=True`` halves routing AGs and keeps backward RS narrow."""
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+    from torchtitan.experiments.tpu.testing.roe_reference import (
+        ReferenceRoETokenDispatcher,
+    )
+
+    ep_size = 2
+    num_tokens = 6
+    num_experts = 4
+    top_k = 2
+
+    def _fake_gather(ag_shapes):
+        def _fn(tensor, _mesh, _pg):
+            ag_shapes.append((tuple(tensor.shape), tensor.dtype))
+            # Rank 1 has distinct values; keep packed ids valid in [0, num_experts).
+            t = tensor.detach()
+            if t.dtype in (torch.int32, torch.int64):
+                rank1 = (t + 1) % num_experts
+            elif t.ndim == 2 and t.shape[1] == 2 * top_k and t.dtype == torch.float32:
+                rank1 = torch.cat(
+                    [t[:, :top_k] * 0.5, ((t[:, top_k:] + 1) % num_experts)],
+                    dim=-1,
+                )
+            else:
+                rank1 = t * 0.5
+            return torch.cat([t, rank1], dim=0)
+        return _fn
+
+    def _fake_scatter(rs_shapes):
+        def _fn(tensor, _mesh, _pg):
+            rs_shapes.append((tuple(tensor.shape), tensor.dtype))
+            return tensor.detach().reshape(ep_size, -1, *tensor.shape[1:]).sum(0)
+        return _fn
+
+    # 1) Direct dispatch_roe_ag: 2 AGs (x + packed routing) instead of 3;
+    #    backward score RS stays (ep_size * T, top_k), not (ep_size * T, 2 * top_k).
+    def _run_dispatch_ag(pack_meta: bool, score_dtype: torch.dtype):
+        disp = TpuAllToAllTokenDispatcher.Config(
+            num_experts=num_experts,
+            top_k=top_k,
+            ep_transport="ring_of_experts",
+            roe_3d_tokens=False,
+            roe_pack_routing_metadata=pack_meta,
+        ).build()
+        mesh = mock.Mock()
+        mesh.size.return_value = ep_size
+        mesh.get_group.return_value = None
+        disp.ep_mesh = mesh
+
+        g = torch.Generator().manual_seed(11)
+        x = torch.randn(num_tokens, 8, generator=g).bfloat16().requires_grad_()
+        scores = (0.1 + torch.rand(num_tokens, top_k, generator=g)).to(
+            score_dtype
+        ).requires_grad_()
+        ids = torch.randint(0, num_experts, (num_tokens, top_k), generator=g)
+
+        ag_shapes: list[tuple[tuple[int, ...], torch.dtype]] = []
+        rs_shapes: list[tuple[tuple[int, ...], torch.dtype]] = []
+        with (
+            mock.patch.object(td, "_ep_all_gather_impl", _fake_gather(ag_shapes)),
+            mock.patch.object(
+                td, "_ep_reduce_scatter_sum_impl", _fake_scatter(rs_shapes)
+            ),
+        ):
+            x_all, sc_all, id_all = disp.dispatch_roe_ag(x, scores, ids)
+            loss = (x_all.float().sum() + (sc_all.float() * (id_all.float() + 1.0)).sum())
+            gx, gsc = torch.autograd.grad(loss, [x, scores])
+        return x_all, sc_all, id_all, gx, gsc, ag_shapes, rs_shapes
+
+    for score_dtype in (torch.float32, torch.bfloat16):
+        x0, s0, i0, gx0, gs0, ag0, rs0 = _run_dispatch_ag(False, score_dtype)
+        x1, s1, i1, gx1, gs1, ag1, rs1 = _run_dispatch_ag(True, score_dtype)
+        assert torch.equal(x0, x1)
+        assert torch.equal(s0, s1)
+        assert torch.equal(i0, i1)
+        assert torch.equal(gx0, gx1)
+        assert torch.equal(gs0, gs1)
+        assert len(ag0) == 3
+        assert len(ag1) == 2
+        assert ag1[1] == ((num_tokens, 2 * top_k), torch.float32)
+        assert rs1 == rs0
+        assert ((ep_size * num_tokens, top_k), score_dtype) in rs1
+
+    # 2) Chunked TpuRoutedExperts with pack_routing_all_gather=True:
+    #    1 pre-gathered packed routing AG instead of 2; identical outputs/grads.
+    def _run_chunked(pack_meta: bool):
+        routed = TpuRoutedExperts.Config(
+            inner_experts=GroupedExperts.Config(dim=8, hidden_dim=12, num_experts=2),
+            token_dispatcher=ReferenceRoETokenDispatcher.Config(
+                num_experts=num_experts,
+                top_k=top_k,
+                ep_transport="ring_of_experts",
+                roe_pack_routing_metadata=pack_meta,
+            ),
+            scale_before_down_proj=True,
+            num_token_chunks=2,
+            pack_routing_all_gather=True,
+        ).build()
+        routed.inner_experts = _StubExperts()
+        mesh = mock.Mock()
+        mesh.size.return_value = ep_size
+        mesh.get_local_rank.return_value = 0
+        mesh.get_group.return_value = None
+        routed.token_dispatcher.ep_mesh = mesh
+        routed.register_buffer("_ep_local_rank", torch.tensor([0]), persistent=False)
+        routed.token_dispatcher.bind_ep_rank_holder(routed)
+
+        g = torch.Generator().manual_seed(23)
+        x = torch.randn(num_tokens, 8, generator=g).bfloat16().requires_grad_()
+        scores = (0.1 + torch.rand(num_tokens, top_k, generator=g)).requires_grad_()
+        ids = torch.randint(0, num_experts, (num_tokens, top_k), generator=g)
+        counts = torch.bincount(ids.reshape(-1), minlength=num_experts)
+
+        ag_shapes: list[tuple[tuple[int, ...], torch.dtype]] = []
+        rs_shapes: list[tuple[tuple[int, ...], torch.dtype]] = []
+        params = list(routed.inner_experts.parameters())
+        with (
+            mock.patch.object(td, "_ep_all_gather_impl", _fake_gather(ag_shapes)),
+            mock.patch.object(
+                td, "_ep_reduce_scatter_sum_impl", _fake_scatter(rs_shapes)
+            ),
+        ):
+            out = routed(x, scores, ids, counts)
+            fwd_ag = list(ag_shapes)
+            grads = torch.autograd.grad(out.float().sum(), [x, scores, *params])
+        return out, grads, fwd_ag, rs_shapes
+
+    out0, grads0, ag0, rs0 = _run_chunked(False)
+    out1, grads1, ag1, rs1 = _run_chunked(True)
+    assert torch.equal(out0, out1)
+    for g0, g1 in zip(grads0, grads1, strict=True):
+        assert torch.equal(g0, g1)
+    assert len(ag0) - len(ag1) == 1
+    assert ag1[0] == ((num_tokens, 2 * top_k), torch.float32)
+    assert rs1 == rs0

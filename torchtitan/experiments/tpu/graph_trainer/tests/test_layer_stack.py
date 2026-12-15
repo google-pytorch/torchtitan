@@ -1908,16 +1908,18 @@ class TestPeriodicMoePipeline(unittest.TestCase):
         """Mode 3 hands what the AG stage returns past (x, scores, ids) to the TC stage.
 
         Each AG call divides its tokens by a new power of 2 and returns that
-        power as an extra tensor; the TC stage multiplies by it. The output
-        matches the unpipelined blocks only if each microbatch's extra reaches
-        its own TC stage.
+        power as an extra tensor; the TC stage multiplies by it. The output and
+        gradients match the unpipelined blocks only if each microbatch's extra
+        reaches its own TC stage. With barriers on, each extra also goes
+        through a barrier, so its gather stays in its stage.
         """
+        from torchtitan.experiments.tpu.graph_trainer import layer_stack
         from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
             _prepare_moe_pipeline,
             _run_moe_pipelined_layers,
         )
 
-        extras_sent, extras_seen = [], []
+        extras_sent, extras_seen, extras_tied = [], [], []
 
         def dispatch_ag_with_extra(routed, x_TD, scores_TK, ids_TK):
             extra = torch.full((), 2.0 ** (len(extras_sent) + 1))
@@ -1932,18 +1934,28 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                 x_all_GD * extra, scores_all_GK, experts_params=experts_params
             )
 
+        barrier_tie = layer_stack._pipeline_barrier_tie
+
+        def recording_barrier_tie(mode, *tensors):
+            extras_tied.extend(
+                t for t in tensors if any(t is e for e in extras_sent)
+            )
+            return barrier_tie(mode, *tensors)
+
         block_cls = self._make_generic_moe_block_cls()
         torch.manual_seed(0)
         dim = 8
         templates = [block_cls(dim) for _ in range(2)]
-        layer_params = [
-            {k: v.detach().clone() for k, v in t.named_parameters()}
+        x = torch.randn(TOKENS, dim)
+        x_ref = x.clone().requires_grad_()
+        params_ref = [
+            {k: v.detach().clone().requires_grad_() for k, v in t.named_parameters()}
             for t in templates
         ]
-        x = torch.randn(TOKENS, dim)
-        h_ref = x
+        h_ref = x_ref
         for pos, t in enumerate(templates):
-            h_ref = torch.func.functional_call(t, layer_params[pos], (h_ref,))
+            h_ref = torch.func.functional_call(t, params_ref[pos], (h_ref,))
+        h_ref.sum().backward()
         for t in templates:
             routed = t.moe.routed_experts
             routed.ep_dispatch_ag_stage = functools.partial(
@@ -1952,23 +1964,58 @@ class TestPeriodicMoePipeline(unittest.TestCase):
             routed.ep_gather_experts_reduce_stage = functools.partial(
                 gather_experts_reduce_with_extra, routed
             )
-        with (
-            set_unflatten_seq_len(SEQ_LEN),
-            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
-        ):
-            plan = _prepare_moe_pipeline(templates, x, ())
-            self.assertTrue(plan.pure_sc_tc)
-            h = _run_moe_pipelined_layers(
-                x, (), templates, lambda pos: layer_params[pos], plan,
-                save_outputs=False,
-            )
-        # 2 layers x 2 microbatches, each TC call with its own AG call's extra.
-        self.assertEqual(len(extras_seen), 4)
-        self.assertEqual(
-            sorted(float(e) for e in extras_seen),
-            sorted(float(e) for e in extras_sent),
-        )
-        torch.testing.assert_close(h, h_ref, rtol=1e-5, atol=1e-5)
+        for barriers in ("0", "2"):
+            with self.subTest(barriers=barriers):
+                extras_sent.clear()
+                extras_seen.clear()
+                extras_tied.clear()
+                x_pp = x.clone().requires_grad_()
+                params_pp = [
+                    {k: v.detach().clone().requires_grad_() for k, v in p.items()}
+                    for p in params_ref
+                ]
+                with (
+                    set_unflatten_seq_len(SEQ_LEN),
+                    patch.dict(
+                        os.environ,
+                        {
+                            "TT_SCAN_MOE_PIPELINE": "3",
+                            "TT_SCAN_MOE_PIPELINE_BARRIERS": barriers,
+                        },
+                    ),
+                    patch.object(
+                        layer_stack, "_pipeline_barrier_tie", recording_barrier_tie
+                    ),
+                ):
+                    plan = _prepare_moe_pipeline(templates, x_pp, ())
+                    self.assertTrue(plan.pure_sc_tc)
+                    h = _run_moe_pipelined_layers(
+                        x_pp, (), templates, lambda pos: params_pp[pos], plan,
+                        save_outputs=False,
+                    )
+                h.sum().backward()
+                # Mode 3 calls AG and TC in the same order: L0-mb0, L0-mb1,
+                # L1-mb0, L1-mb1.
+                sent = [float(e) for e in extras_sent]
+                self.assertEqual(sent, [2.0, 4.0, 8.0, 16.0])
+                self.assertEqual([float(e) for e in extras_seen], sent)
+                self.assertEqual(
+                    [float(e) for e in extras_tied],
+                    sent if barriers == "2" else [],
+                )
+                torch.testing.assert_close(h, h_ref, rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(
+                    x_pp.grad, x_ref.grad, rtol=1e-5, atol=1e-5
+                )
+                for pos in range(len(templates)):
+                    for k, v in params_pp[pos].items():
+                        torch.testing.assert_close(
+                            v.grad,
+                            params_ref[pos][k].grad,
+                            rtol=1e-5,
+                            atol=1e-5,
+                            msg=f"barriers={barriers} pos={pos} param={k}",
+                        )
 
     @staticmethod
     def _padding_mask() -> torch.Tensor:

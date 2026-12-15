@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 def configure_deepseek_v3_simple_fsdp_shard_dims(
     model: nn.Module,
     parallelism_context: torchtitan.distributed.ParallelismContext,
+    *,
+    min_param_bytes: int = 0,
 ) -> None:
   """Pick SimpleFSDP shard axes that divide the FSDP degree.
 
@@ -41,7 +43,9 @@ def configure_deepseek_v3_simple_fsdp_shard_dims(
   fsdp_degree = parallelism_context.dp_shard * parallelism_context.cp
   if fsdp_degree <= 1:
     return
-  configure_qwen_simple_fsdp_shard_dims(model, parallelism_context)
+  configure_qwen_simple_fsdp_shard_dims(
+      model, parallelism_context, min_param_bytes=min_param_bytes
+  )
 
   moved = []
   for fqn, module in model.named_modules():
@@ -146,9 +150,14 @@ def parallelize_deepseekv3(
   if use_simple_fsdp:
     # After upstream has installed its wrappers, before SimpleFSDP picks the
     # parameter shard axes.
-    configure_deepseek_v3_simple_fsdp_shard_dims(model, parallelism_context)
+    configure_deepseek_v3_simple_fsdp_shard_dims(
+        model, parallelism_context, min_param_bytes=parallelism.fsdp_min_param_bytes
+    )
     model = apply_simple_fsdp(
-        model, parallelism_context=parallelism_context, training=training
+        model,
+        parallelism_context=parallelism_context,
+        training=training,
+        min_param_bytes=parallelism.fsdp_min_param_bytes,
     )
     # Creates process groups, so every rank runs it here, right after sharding.
     for holder in model.modules():

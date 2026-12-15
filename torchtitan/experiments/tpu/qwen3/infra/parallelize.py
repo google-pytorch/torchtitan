@@ -71,11 +71,14 @@ def parallelize_qwen3(
 
     # Configure expert sharding after upstream parallelization has installed
     # any wrappers, but before SimpleFSDP selects parameter shard dimensions.
-    configure_qwen_simple_fsdp_shard_dims(model, parallelism_context)
+    configure_qwen_simple_fsdp_shard_dims(
+        model, parallelism_context, min_param_bytes=parallelism.fsdp_min_param_bytes
+    )
     model = apply_simple_fsdp(
         model,
         parallelism_context=parallelism_context,
         training=training,
+        min_param_bytes=parallelism.fsdp_min_param_bytes,
     )
     # Creates process groups, so every rank runs it here, right after sharding.
     for holder in model.modules():

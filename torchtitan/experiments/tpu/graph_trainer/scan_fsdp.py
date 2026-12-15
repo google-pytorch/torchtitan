@@ -556,6 +556,8 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
 def configure_simple_fsdp_shard_dims(
     model: nn.Module,
     parallelism_context: Any,
+    *,
+    min_param_bytes: int = 0,
 ) -> list[str]:
     """Picks SimpleFSDP shard axes that divide evenly, for any decoder model.
 
@@ -582,9 +584,10 @@ def configure_simple_fsdp_shard_dims(
     # per stack -- dim 1 of a stack is one axis further in than dim 1 of a layer.
     for holder in model.modules():
         if hasattr(holder, "plan_shard_dims"):
+            kw = {"min_param_bytes": min_param_bytes} if min_param_bytes > 0 else {}
             if hasattr(holder, "flatten_for"):
-                holder.flatten_for(fsdp_degree)
-            holder._fsdp_shard_dim = holder.plan_shard_dims(fsdp_degree)
+                holder.flatten_for(fsdp_degree, **kw)
+            holder._fsdp_shard_dim = holder.plan_shard_dims(fsdp_degree, **kw)
 
     hidden_axis_modules: list[str] = []
     for module_fqn in ("tok_embeddings", "lm_head"):
@@ -592,6 +595,11 @@ def configure_simple_fsdp_shard_dims(
         if module is None or not hasattr(module, "weight"):
             continue
         weight = module.weight
+        if (
+            min_param_bytes > 0
+            and weight.numel() * weight.element_size() < min_param_bytes
+        ):
+            continue
         if weight.shape[0] % fsdp_degree == 0:
             continue
         if weight.ndim != 2 or (

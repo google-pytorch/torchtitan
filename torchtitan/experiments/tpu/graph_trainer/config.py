@@ -715,6 +715,21 @@ def maybe_use_maxtext_flops(
     graph_config.model = with_maxtext_flops(graph_config.model)  # type: ignore[arg-type]
 
 
+def _validate_fsdp_min_param_bytes(
+    config: "TpuGraphTrainer.Config",
+) -> None:
+  min_bytes = config.parallelism.fsdp_min_param_bytes
+  if min_bytes < 0:
+    raise ValueError(
+        "parallelism.fsdp_min_param_bytes must be >= 0, got "
+        f"{min_bytes}"
+    )
+  if min_bytes and not config.parallelism.use_simple_fsdp:
+    raise ValueError(
+        "parallelism.fsdp_min_param_bytes requires SimpleFSDP"
+    )
+
+
 def apply_tpu_graph_trainer_model_transforms(
     config: "TpuGraphTrainer.Config",
 ) -> None:
@@ -725,6 +740,7 @@ def apply_tpu_graph_trainer_model_transforms(
   afterward. TpuGraphTrainer calls this once, before its base class builds the
   model, so ``compile.use_scan_layers`` can select the scanned model class.
   """
+  _validate_fsdp_min_param_bytes(config)
   _validate_fsdp_allreduce_slice(config)
   _validate_small_param_grad_bucket(config)
   _validate_graph_split(config)

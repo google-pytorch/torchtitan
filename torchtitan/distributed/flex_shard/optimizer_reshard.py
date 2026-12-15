@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -286,19 +286,33 @@ class ComputeLayout:
 
 @dataclass(frozen=True, slots=True)
 class BucketConfig:
-    """Ordered optimizer-work bucket selected by canonical FQN patterns."""
+    """Ordered optimizer-work bucket selected by canonical FQN patterns.
+
+    ``owner_assignment`` picks which participant computes each compute chunk
+    that needs redistribution. ``"balanced"`` balances estimated compute cost,
+    preferring ranks that already store the chunk. ``"contiguous"`` gives
+    participant ``i`` the ``i``-th contiguous range of chunks in
+    (FQN, chunk index) order, so a rank's chunks come from few parameters.
+    """
 
     patterns: tuple[str, ...]
     name: str = ""
+    owner_assignment: Literal["balanced", "contiguous"] = "balanced"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "patterns", tuple(self.patterns))
+        if self.owner_assignment not in ("balanced", "contiguous"):
+            raise ValueError(
+                "owner_assignment must be 'balanced' or 'contiguous', got "
+                f"{self.owner_assignment!r}"
+            )
 
     def _bind(self, mesh: DeviceMesh | None) -> _BucketSpec:
         return _BucketSpec(
             patterns=self.patterns,
             mesh=mesh,
             name=self.name,
+            owner_assignment=self.owner_assignment,
         )
 
 
@@ -310,12 +324,13 @@ class _BucketSpec:
     match exactly one bucket, and sequence order controls execution order.
     ``mesh`` is the bucket's exact one-dimensional communication mesh, or
     ``None`` when every matched parameter is already compute-ready. ``name`` is
-    diagnostic metadata only.
+    diagnostic metadata only. ``owner_assignment`` is ``BucketConfig``'s.
     """
 
     patterns: tuple[str, ...]
     mesh: DeviceMesh | None
     name: str = ""
+    owner_assignment: Literal["balanced", "contiguous"] = "balanced"
 
     def __post_init__(self) -> None:
         if self.mesh is not None and self.mesh.ndim != 1:

@@ -487,6 +487,11 @@ def use_tokamax_splash_attention_patch(model: nn.Module, sa_config: Any) -> None
         _windowed += 1
       else:
         _causal += 1
+    elif cls_name == "TokamaxSplashInnerAttention":
+      # Kimi K3's MLA calls splash_op itself; it needs only the TokamaxConfig
+      # update above.
+      _patched += 1
+      _causal += 1
 
   if _patched == 0:
     all_classes = sorted(list({type(m).__name__ for _, m in model.named_modules()}))

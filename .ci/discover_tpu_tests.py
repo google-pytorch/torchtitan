@@ -277,6 +277,12 @@ def discover_tests():
         else:
             categorized_tests[category].append(module)
 
+    # EXPERIMENT ONLY, DO NOT MERGE: run just the re-enabled module in the
+    # distributed lane so the trial does not occupy every TPU runner.
+    categorized_tests["distributed"] = [
+        m for m in categorized_tests["distributed"]
+        if m.endswith("graph_trainer.tests.test_layer_stack_distributed")
+    ]
     # Sort for deterministic behavior
     for category in categorized_tests:
         categorized_tests[category].sort()

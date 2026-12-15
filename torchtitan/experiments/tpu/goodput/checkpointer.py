@@ -1,7 +1,8 @@
 """Checkpoint save/restore badput for TorchTitan's DCP checkpointer.
 
-Writes checkpoint entries in the shape Orbax writes, so they land in the
-library's native `UNPRODUCTIVE_CHECKPOINT_SAVE_TIME` / `_RESTORE_TIME` buckets.
+Records checkpoint saves and restores through the recorder's public checkpoint
+API, which writes the entries Orbax writes, so they land in the library's
+native `UNPRODUCTIVE_CHECKPOINT_SAVE_TIME` / `_RESTORE_TIME` buckets.
 Use `wrap_checkpointer()`; `GoodputCheckpointer` is an implementation detail.
 """
 
@@ -70,32 +71,30 @@ def _record_save(
     checkpointer_blocking_secs: float,
     synchronous: bool,
 ) -> None:
-  """Records one blocking checkpoint save, in the shape Orbax writes.
+  """Records one blocking checkpoint save, with its breakdown.
 
-  The library's checkpoint calculator reads these keys (all of them are
-  required by ml-goodput-measurement 0.2.3) and reports their total as
-  `UNPRODUCTIVE_CHECKPOINT_SAVE_TIME`. It averages entries with the same step,
-  so each step must get at most one entry.
+  The library reports the total as `UNPRODUCTIVE_CHECKPOINT_SAVE_TIME`. It
+  averages entries with the same step, so each step must get at most one
+  entry.
   """
   total = wait_for_prev_secs + get_old_steps_secs + checkpointer_blocking_secs
   if total <= 0:
     return
-  goodput.write_log_entry({
-      "event_type": "save",
-      "step": int(step),
-      "directory": directory,
-      "synchronous": synchronous,
-      "checkpoint_manager_blocking_start_time": start_time,
-      "checkpoint_manager_blocking_duration_secs": total,
-      "wait_for_prev_start_time": start_time,
-      "wait_for_prev_duration_secs": wait_for_prev_secs,
-      "get_old_steps_start_time": start_time + wait_for_prev_secs,
-      "get_old_steps_duration_secs": get_old_steps_secs,
-      "checkpointer_blocking_start_time": (
+  goodput.record_checkpoint_save(
+      step=int(step),
+      directory=directory,
+      synchronous=synchronous,
+      checkpoint_manager_blocking_start_time=start_time,
+      checkpoint_manager_blocking_duration_secs=total,
+      wait_for_prev_start_time=start_time,
+      wait_for_prev_duration_secs=wait_for_prev_secs,
+      get_old_steps_start_time=start_time + wait_for_prev_secs,
+      get_old_steps_duration_secs=get_old_steps_secs,
+      checkpointer_blocking_start_time=(
           start_time + wait_for_prev_secs + get_old_steps_secs
       ),
-      "checkpointer_blocking_duration_secs": checkpointer_blocking_secs,
-  })
+      checkpointer_blocking_duration_secs=checkpointer_blocking_secs,
+  )
 
 
 def _record_restore(
@@ -104,15 +103,12 @@ def _record_restore(
   """Records one checkpoint restore (`UNPRODUCTIVE_CHECKPOINT_RESTORE_TIME`)."""
   if duration_secs <= 0:
     return
-  goodput.write_log_entry({
-      "event_type": "restore",
-      "step": int(step),
-      "directory": directory,
-      "checkpoint_manager_start_time": start_time,
-      "checkpoint_manager_duration_secs": duration_secs,
-      "checkpointer_start_time": start_time,
-      "checkpointer_duration_secs": duration_secs,
-  })
+  goodput.record_checkpoint_restore(
+      step=int(step),
+      directory=directory,
+      checkpoint_manager_start_time=start_time,
+      checkpoint_manager_duration_secs=duration_secs,
+  )
 
 
 def _async_mode_name(checkpointer: Any) -> str:
@@ -216,10 +212,8 @@ class GoodputCheckpointer:
       return False
     try:
       # The final save (`last_step=True`) is recorded like any other; it falls
-      # in the last step's window, which counts once `job_end_time` is read.
-      # TODO: if `job_end_time` is not readable yet at the monitor's final
-      # query, ml-goodput-measurement 0.2.3 still subtracts this save, so
-      # productive time comes out low by its duration.
+      # in the last step's window, and is subtracted from productive time only
+      # once that step is complete, i.e. once `job_end_time` is read.
       return bool(should_save(curr_step, last_step))
     except TypeError as e:
       # `_should_save` is private upstream API; if its signature changes, skip

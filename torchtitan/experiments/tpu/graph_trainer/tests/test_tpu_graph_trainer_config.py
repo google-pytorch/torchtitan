@@ -1543,10 +1543,9 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     )()
 
     assert config.model_spec is not None
-    # Lineage: load_balance_loss_weight 0.01 (deepseek3-671b-lineage.yml:47),
-    # DeepSeek-V3's top 8 experts.
+    # Upstream DeepSeek-V3's aux_loss_coeff 1e-3 and top 8 experts.
     want = MoELoadBalanceAuxLoss.Config(
-        type="sequence_wise", top_k=8, coeff=0.01
+        type="sequence_wise", top_k=8, coeff=1e-3
     )
     moes = [moe for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config)]
     self.assertTrue(moes)

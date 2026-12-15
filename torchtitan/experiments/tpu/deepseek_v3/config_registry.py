@@ -291,16 +291,16 @@ def _set_moe_to_deepseek_v3_routing(
     moe.routed_experts.token_dispatcher.num_experts = num_experts
 
 
-# Sequence-wise balance loss weight: 0.01 as in MaxText Lineage's yml
-# (load_balance_loss_weight, deepseek3-671b-lineage.yml:43-47).
-_SEQUENCE_AUX_LOSS_COEFF_LINEAGE = 0.01
+# Sequence-wise balance loss weight: upstream DeepSeek-V3's aux_loss_coeff.
+# (The DeepSeek-V3 paper uses 1e-4; MaxText Lineage uses 0.01.)
+_SEQUENCE_AUX_LOSS_COEFF = 1e-3
 
 
 def _enable_sequence_aux_loss(config: TpuGraphTrainer.Config) -> None:
   """Adds DeepSeek-V3's sequence-wise balance loss to every MoE router.
 
   This is DeepSeek-V3's loss (Eqs 17-20), counting each token's actual
-  group-limited expert picks; coeff 0.01 as in MaxText Lineage's yml. It is
+  group-limited expert picks; coeff 1e-3 as in upstream DeepSeek-V3. It is
   not Lineage's loss: Lineage counts a plain top-k with no group limit.
 
   ``MoELoadBalanceAuxLoss`` runs under scan: with the routing metrics off it
@@ -316,7 +316,7 @@ def _enable_sequence_aux_loss(config: TpuGraphTrainer.Config) -> None:
     moe.router.aux_loss = MoELoadBalanceAuxLoss.Config(
         type="sequence_wise",
         top_k=moe.router.top_k,
-        coeff=_SEQUENCE_AUX_LOSS_COEFF_LINEAGE,
+        coeff=_SEQUENCE_AUX_LOSS_COEFF,
     )
   config.model_spec = dataclasses.replace(
       config.model_spec,

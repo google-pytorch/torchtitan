@@ -17,8 +17,8 @@ from torch.nn import functional as F
 from torchtitan.models.common.moe import _sequence_wise_load_balance_loss
 
 _B, _L, _E, _K = 3, 6, 8, 2
-# The recipes' weight (Lineage's load_balance_loss_weight).
-_COEFF = 0.01
+# The recipes' weight (upstream DeepSeek-V3's aux_loss_coeff).
+_COEFF = 1e-3
 
 
 def _deepseek_v3_loss(scores_BLE, expert_ids_BLK, coeff):

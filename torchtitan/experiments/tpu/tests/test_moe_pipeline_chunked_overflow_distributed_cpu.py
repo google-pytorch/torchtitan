@@ -29,6 +29,7 @@ import torch.nn.functional as F
 
 from torchtitan.experiments.tpu.components import token_dispatcher as td
 from torchtitan.experiments.tpu.components.ep_overflow import (
+    _dequantize_straight_through,
     overflow_route_count,
 )
 from torchtitan.experiments.tpu.components.token_dispatcher import (
@@ -131,6 +132,60 @@ class _UnshardingSwiGLUExperts(_SwiGLUExperts):
     )
 
 
+class _PrequantSwiGLUExperts(_UnshardingSwiGLUExperts):
+  """Experts reading FP8 pre-quantized weights, like FP8 ``TpuGroupedExperts``.
+
+  The ``fp8_w13_*`` / ``fp8_w2_*`` buffers are empty placeholders that the
+  scan body fills per layer through ``experts_params`` (as
+  ``fp8_gather_quantized_weights`` does). When filled, ``forward`` runs on
+  their dequantized values, and ``overflow_tail_prequantized_weights`` hands
+  them to the overflow tail; gradients go straight to the BF16 weights.
+  """
+
+  def __init__(self, *args):
+    super().__init__(*args)
+    for key in ("fp8_w13", "fp8_w2"):
+      self.register_buffer(
+          f"{key}_q", torch.empty(0, dtype=torch.float8_e4m3fn), persistent=False
+      )
+      self.register_buffer(
+          f"{key}_scale", torch.empty(0, dtype=torch.float32), persistent=False
+      )
+
+  def overflow_tail_prequantized_weights(self):
+    if self.fp8_w13_q.numel() == 0:
+      return None
+    return self.fp8_w13_q, self.fp8_w13_scale, self.fp8_w2_q, self.fp8_w2_scale
+
+  def overflow_tail_weights(self, pre_unsharded_weights=None):
+    # The BF16 weights, as `TpuGroupedExperts` returns them: the tail matches
+    # the dequantized forward only if it also gets the pre-quantized weights.
+    return _UnshardingSwiGLUExperts._weights(self, pre_unsharded_weights)
+
+  def _weights(self, pre_unsharded_weights):
+    weights = super()._weights(pre_unsharded_weights)
+    prequant = self.overflow_tail_prequantized_weights()
+    if prequant is None:
+      return weights
+    return _dequantize_straight_through(weights, prequant)
+
+  def prequantized(self) -> dict[str, torch.Tensor]:
+    """Per-column e4m3 quantization of the weights, keyed like the buffers."""
+
+    def quantize(w):
+      scale = (w.detach().abs().amax(dim=(0, 1)) / 448.0).clamp_min(1e-12)
+      return (w.detach() / scale).to(torch.float8_e4m3fn), scale.reshape(1, -1)
+
+    w13_q, w13_scale = quantize(torch.cat([self.w1_EDF, self.w3_EDF], dim=-1))
+    w2_q, w2_scale = quantize(self.w2_EFD)
+    return {
+        "fp8_w13_q": w13_q,
+        "fp8_w13_scale": w13_scale,
+        "fp8_w2_q": w2_q,
+        "fp8_w2_scale": w2_scale,
+    }
+
+
 class _SkewedRouter(nn.Module):
   """Softmax top-k router whose logits favor rank 0's experts.
 
@@ -188,6 +243,7 @@ def _build_block(
     scale_before_w2,
     unsharding,
     layer_seed,
+    fp8_prequant=False,
 ):
   local_e = _NUM_EXPERTS // world_size
   gen = torch.Generator().manual_seed(1000 + layer_seed)
@@ -212,6 +268,8 @@ def _build_block(
       scale_before_down_proj=scale_before_w2,
   ).build()
   experts_cls = _UnshardingSwiGLUExperts if unsharding else _SwiGLUExperts
+  if fp8_prequant:
+    experts_cls = _PrequantSwiGLUExperts
   routed.inner_experts = experts_cls(
       w1[es:ee].clone(), w3[es:ee].clone(), w2[es:ee].clone()
   )
@@ -246,7 +304,14 @@ def _grads(blocks):
 
 
 def _run_pipeline_chunked_overflow(
-    device, rank, world_size, mode, period, scale_before_w2, unsharding
+    device,
+    rank,
+    world_size,
+    mode,
+    period,
+    scale_before_w2,
+    unsharding,
+    fp8_prequant=False,
 ):
   torch.manual_seed(7 + rank)
   x = torch.randn(_TOKENS_PER_RANK, _DIM, device=device)
@@ -262,12 +327,29 @@ def _run_pipeline_chunked_overflow(
             scale_before_w2=scale_before_w2,
             unsharding=unsharding,
             layer_seed=pos,
+            fp8_prequant=fp8_prequant,
         )
         for pos in range(period)
     ]
 
-  # Reference: unpipelined and dropless.
+  inner_prefix = "moe.routed_experts.inner_experts."
+
+  def prequant_of(block):
+    if not fp8_prequant:
+      return {}
+    inner = block.moe.routed_experts.inner_experts
+    return {f"{inner_prefix}{k}": v for k, v in inner.prequantized().items()}
+
+  # Reference: unpipelined and dropless. With FP8 pre-quantized weights the
+  # reference experts hold them in their own buffers.
   ref_blocks = build(None)
+  for block in ref_blocks:
+    for name, value in prequant_of(block).items():
+      setattr(
+          block.moe.routed_experts.inner_experts,
+          name[len(inner_prefix):],
+          value,
+      )
   x_ref = x.clone().requires_grad_()
   h = x_ref
   for block in ref_blocks:
@@ -277,8 +359,15 @@ def _run_pipeline_chunked_overflow(
   ref_dx = x_ref.grad.clone()
   ref_grads = _grads(ref_blocks)
 
-  # Pipelined with a capacity that overflows (cap = 0.5 * T_mb * top_k).
+  # Pipelined with a capacity that overflows (cap = 0.5 * T_mb * top_k). The
+  # FP8 pre-quantized weights reach the experts only through
+  # `experts_params`, as the scan body passes them; the module's own buffers
+  # stay empty, so a tail that missed them would run the BF16 weights.
   blocks = build(0.5)
+  layer_params = [
+      {**dict(block.named_parameters()), **prequant_of(block)}
+      for block in blocks
+  ]
   windows = []
   real_tail = td.overflow_tail
 
@@ -301,11 +390,15 @@ def _run_pipeline_chunked_overflow(
         x_test,
         (),
         blocks,
-        lambda pos: dict(blocks[pos].named_parameters()),
+        lambda pos: layer_params[pos],
         plan,
         save_outputs=False,
     )
   (out * grad_out).sum().backward()
+  if fp8_prequant:
+    for block in blocks:
+      inner = block.moe.routed_experts.inner_experts
+      assert inner.fp8_w13_q.numel() == 0, "experts_params must be unbound"
 
   # Every dispatch ran the tail (it is a no-op without overflow), and rank 0
   # (the hot experts) overflowed.
@@ -322,7 +415,10 @@ def _run_pipeline_chunked_overflow(
       assert inner.unshard_calls == dispatches_per_layer, inner.unshard_calls
 
   tol = dict(rtol=1e-5, atol=1e-5)
-  msg = f"mode={mode} period={period} scale_before_w2={scale_before_w2}"
+  msg = (
+      f"mode={mode} period={period} scale_before_w2={scale_before_w2}"
+      f" fp8_prequant={fp8_prequant}"
+  )
   torch.testing.assert_close(out, ref_out, **tol, msg=msg)
   torch.testing.assert_close(x_test.grad, ref_dx, **tol, msg=msg)
   for pos, (got, want) in enumerate(zip(_grads(blocks), ref_grads)):
@@ -355,6 +451,19 @@ class PipelineChunkedOverflowParityTest(parameterized.TestCase):
         period,
         scale_before_w2,
         unsharding,
+    )
+
+  @parameterized.parameters((3, 1), (3, 2), (1, 1))
+  def test_fp8_prequantized_weights_reach_the_overflow_tail(self, mode, period):
+    distributed.run_distributed(
+        2,
+        device_type.AcceleratorDeviceType.CPU,
+        _run_pipeline_chunked_overflow,
+        mode,
+        period,
+        True,  # scale_before_w2
+        True,  # unsharding
+        True,  # fp8_prequant
     )
 
 

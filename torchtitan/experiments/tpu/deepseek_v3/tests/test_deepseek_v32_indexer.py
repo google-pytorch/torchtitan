@@ -403,6 +403,247 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     (y * g).sum().backward()
     torch.testing.assert_close(x.grad, g / 256.0)
 
+  def _absorbed_attention_config(
+      self,
+      *,
+      topk: int = 16,
+      indexer_loss: IndexerLoss.Config | None = None,
+      index_share_block_size: int = 1,
+  ) -> DeepSeekV32Attention.Config:
+    """Builds a small valid sparse_attention='absorbed' config (qk_rope_head_dim=64)."""
+    import torchtitan.models.common as common_models  # pylint: disable=g-import-not-at-top
+    import torchtitan.models.deepseek_v3 as deepseek_v3_models  # pylint: disable=g-import-not-at-top
+
+    rope = common_models.ComplexRoPE.Config(
+        dim=64, max_context_length=128, theta=10000.0,
+        scaling="yarn", rope_factor=40.0, beta_fast=32.0, beta_slow=1.0,
+        original_seq_len=128,
+    )
+    layers = deepseek_v3_models._build_dsv3_layers(
+        n_layers=1, n_dense_layers=1, dim=128, n_heads=4, q_lora_rank=64,
+        kv_lora_rank=256, qk_nope_head_dim=128, qk_rope_head_dim=64,
+        v_head_dim=128, mscale=0.70, dense_hidden_dim=256, moe_hidden_dim=128,
+        num_experts=4, num_shared_experts=1, router_top_k=2,
+        router_score_func=common_models.Softmax.Config(), attn_backend="sdpa",
+        moe_comm_backend="standard", non_blocking_capacity_factor=None,
+        rope=rope,
+    )
+    return deepseek_v3_tpu.indexer_attention(
+        layers[0].attention,
+        num_index_heads=4,
+        index_head_dim=64,
+        topk=topk,
+        sparse_attention="absorbed",
+        indexer_loss=indexer_loss,
+        index_share_block_size=index_share_block_size,
+    )
+
+  def test_absorbed_sparse_mla_matches_reference_forward_and_backward(self):
+    torch.manual_seed(7)
+    loss_cfg = IndexerLoss.Config(coeff=1e-2, sparse=True, log_metric=False)
+    abs_cfg = self._absorbed_attention_config(topk=16, indexer_loss=loss_cfg)
+    ref_cfg = dataclasses.replace(abs_cfg, sparse_attention="reference")
+    abs_mod = _build(abs_cfg)
+    ref_mod = _build(ref_cfg)
+    ref_mod.load_state_dict(abs_mod.state_dict())
+
+    seq_len = 48
+    x = torch.randn(seq_len, abs_mod.dim)
+    positions = torch.cat([torch.arange(24), torch.arange(24)])
+    grad_out = torch.randn(seq_len, abs_mod.dim)
+    AuxLoss.set_step_denominator(torch.tensor(float(seq_len)))
+    self.addCleanup(AuxLoss.set_step_denominator, None)
+
+    x_ref = x.clone().requires_grad_(True)
+    y_ref = ref_mod(x_ref, None, positions=positions)
+    y_ref.backward(grad_out)
+
+    x_abs = x.clone().requires_grad_(True)
+    y_abs = abs_mod(x_abs, None, positions=positions)
+    y_abs.backward(grad_out)
+
+    torch.testing.assert_close(y_abs, y_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(x_abs.grad, x_ref.grad, atol=1e-4, rtol=1e-4)
+    for name, p_ref in ref_mod.named_parameters():
+      p_abs = dict(abs_mod.named_parameters())[name]
+      self.assertIsNotNone(p_abs.grad, name)
+      torch.testing.assert_close(p_abs.grad, p_ref.grad, atol=1e-4, rtol=1e-4)
+
+  def test_absorbed_block_shared_runs_forward_and_backward(self):
+    torch.manual_seed(11)
+    loss_cfg = IndexerLoss.Config(coeff=1e-2, sparse=True, log_metric=False)
+    mod = _build(
+        self._absorbed_attention_config(
+            topk=16, indexer_loss=loss_cfg, index_share_block_size=4
+        )
+    )
+    seq_len = 48
+    x = torch.randn(seq_len, mod.dim, requires_grad=True)
+    positions = torch.cat([torch.arange(24), torch.arange(24)])
+    AuxLoss.set_step_denominator(torch.tensor(float(seq_len)))
+    self.addCleanup(AuxLoss.set_step_denominator, None)
+    y = mod(x, None, positions=positions)
+    y.sum().backward()
+    self.assertTrue(torch.isfinite(y).all())
+    self.assertTrue(torch.isfinite(x.grad).all())
+    self.assertGreater(mod.indexer.wq_b.weight.grad.abs().max().item(), 0.0)
+
+  def test_absorbed_validation_and_cp_validator(self):
+    base = self._absorbed_attention_config(topk=16)
+    with self.assertRaisesRegex(ValueError, "index_share_block_size > 1"):
+      dataclasses.replace(
+          base, sparse_attention="reference", index_share_block_size=4
+      ).build()
+    with self.assertRaisesRegex(ValueError, "indexer_loss.sparse=True"):
+      dataclasses.replace(
+          base,
+          indexer_loss=IndexerLoss.Config(coeff=1e-4, sparse=False, log_metric=False),
+      ).build()
+    with self.assertRaisesRegex(ValueError, "log_metric=False"):
+      dataclasses.replace(
+          base,
+          indexer_loss=IndexerLoss.Config(coeff=1e-4, sparse=True, log_metric=True),
+      ).build()
+    # CP validator allows sparse_attention='absorbed' recipes.
+    cp_cfg = config_registry.deepseek_v32_671b_proxy_32k_cp8_absorbed()
+    validate_tpu_context_parallel(cp_cfg.model_spec.model, cp_cfg.parallelism)
+    # Still rejects sparse_attention='mla' with CP > 1.
+    mla_cfg = config_registry.deepseek_v32_671b_proxy_scan_mla()
+    mla_cfg.parallelism.context_parallel_degree = 2
+    with self.assertRaisesRegex(NotImplementedError, "sparse_attention='absorbed'"):
+      validate_tpu_context_parallel(mla_cfg.model_spec.model, mla_cfg.parallelism)
+
+  def test_resolve_cp_group_prefers_saved_mesh_over_spmd_context(self):
+    """_resolve_cp_group uses inner_attention._cp_rank_mesh even outside a CP SPMD mesh."""
+    from types import SimpleNamespace
+    from torchtitan.experiments.tpu.deepseek_v3.indexer import _resolve_cp_group  # pylint: disable=g-import-not-at-top
+
+    fake_group = SimpleNamespace(size=lambda: 4)
+    fake_mesh = SimpleNamespace(get_group=lambda: fake_group)
+    inner = SimpleNamespace(_cp_rank_mesh=fake_mesh)
+    self.assertIs(_resolve_cp_group(inner), fake_group)
+    # Size-1 saved mesh returns None (no active CP).
+    size1_group = SimpleNamespace(size=lambda: 1)
+    inner1 = SimpleNamespace(_cp_rank_mesh=SimpleNamespace(get_group=lambda: size1_group))
+    self.assertIsNone(_resolve_cp_group(inner1))
+
+  def test_absorbed_sparse_mla_under_layer_stack_scan_grads(self):
+    """Under LayerStack scan, no-KL yields non-None zero indexer grads and KL matches loop."""
+    from torch import nn
+    from torchtitan.experiments.tpu.graph_trainer.layer_stack import (  # pylint: disable=g-import-not-at-top
+        LayerStack,
+        LayerStackHolder,
+    )
+
+    class _AttnOnlyLayer(nn.Module):
+      def __init__(self, attn_cfg):
+        super().__init__()
+        self.attention = _build(attn_cfg)
+
+      def forward(self, h, attention_masks=None, positions=None, segment_ids=None):
+        return h + self.attention(h, attention_masks, positions=positions, segment_ids=segment_ids)
+
+    torch.manual_seed(17)
+    seq_len = 48
+    positions = torch.cat([torch.arange(24), torch.arange(24)])
+    AuxLoss.set_step_denominator(torch.tensor(float(seq_len)))
+    self.addCleanup(AuxLoss.set_step_denominator, None)
+
+    for with_kl in (False, True):
+      with self.subTest(with_kl=with_kl):
+        loss_cfg = (
+            IndexerLoss.Config(coeff=1e-2, sparse=True, log_metric=False)
+            if with_kl
+            else None
+        )
+        attn_cfg = self._absorbed_attention_config(topk=16, indexer_loss=loss_cfg)
+        # ComplexRoPE uses view_as_complex which scan rejects; production scan
+        # recipes install _REAL_ROPE_OVERRIDE (CosSinRoPE).
+        import torchtitan.models.common as common_models  # pylint: disable=g-import-not-at-top
+        attn_cfg = dataclasses.replace(
+            attn_cfg,
+            rope=common_models.CosSinRoPE.Config(
+                dim=64, max_context_length=128, theta=10000.0,
+            ),
+        )
+        layers_scan = nn.ModuleDict(
+            {str(i): _AttnOnlyLayer(attn_cfg) for i in range(2)}
+        )
+        layers_loop = nn.ModuleDict(
+            {str(i): _AttnOnlyLayer(attn_cfg) for i in range(2)}
+        )
+        layers_loop.load_state_dict(layers_scan.state_dict())
+
+        holder_scan = LayerStackHolder()
+        stack_scan = LayerStack(layers_scan, holder_scan)
+        stack_scan.unregister_and_allocate()
+        with torch.no_grad():
+          for name, p in holder_scan.named_parameters():
+            p.normal_(0.0, 0.02)
+        # Sync exact stacked weights into loop model.
+        for i in range(2):
+          for name, p in layers_loop[str(i)].named_parameters():
+            key = name.replace(".", "__")
+            with torch.no_grad():
+              p.copy_(holder_scan._parameters[key][i])
+
+        x_base = torch.randn(seq_len, attn_cfg.dim)
+        g_out = torch.randn_like(x_base)
+        x_loop = x_base.clone().requires_grad_(True)
+        h_loop = x_loop
+        for i in range(2):
+          h_loop = layers_loop[str(i)](h_loop, None, positions)
+        (h_loop * g_out).sum().backward()
+
+        x_scan = x_base.clone().requires_grad_(True)
+        h_scan = stack_scan.run(x_scan, None, positions, use_scan=True)
+        (h_scan * g_out).sum().backward()
+
+        torch.testing.assert_close(h_scan, h_loop, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(x_scan.grad, x_loop.grad, atol=1e-4, rtol=1e-4)
+        for key, param in holder_scan.named_parameters():
+          self.assertIsNotNone(param.grad, f"missing grad for {key}")
+          if "indexer" in key and not with_kl:
+            self.assertEqual(param.grad.abs().max().item(), 0.0, key)
+          elif "indexer" in key and with_kl:
+            self.assertGreater(param.grad.abs().max().item(), 0.0, key)
+          want = torch.stack(
+              [dict(layers_loop[str(i)].named_parameters())[key.replace("__", ".")].grad for i in range(2)],
+              dim=0,
+          )
+          torch.testing.assert_close(param.grad, want, atol=1e-4, rtol=1e-4, msg=key)
+
+  def test_absorbed_cp_missing_or_misaligned_unflatten_seq_len_raises(self):
+    """CP absorbed forward rejects unset or misaligned unflatten_seq_len."""
+    from types import SimpleNamespace
+    from torchtitan.experiments.tpu.components.unflatten_shim import (  # pylint: disable=g-import-not-at-top
+        set_unflatten_seq_len,
+    )
+    from torchtitan.experiments.tpu.distributed.cp_attention import (  # pylint: disable=g-import-not-at-top
+        KVAllGatherCPScaledDotProductInnerAttention,
+    )
+
+    mod = _build(self._absorbed_attention_config(topk=16))
+    fake_cp_inner = KVAllGatherCPScaledDotProductInnerAttention.Config().build()
+    fake_cp_inner._cp_rank_mesh = SimpleNamespace(
+        get_group=lambda: SimpleNamespace(size=lambda: 2)
+    )
+    mod.inner_attention = fake_cp_inner
+
+    x = torch.randn(192, mod.dim)
+    positions = torch.arange(192)
+
+    with self.assertRaisesRegex(ValueError, "unflatten_seq_len"):
+      mod(x, None, positions=positions)
+
+    with set_unflatten_seq_len(255):
+      with self.assertRaisesRegex(ValueError, "divisible by cp"):
+        mod(x, None, positions=positions)
+
+    with set_unflatten_seq_len(256):
+      with self.assertRaisesRegex(ValueError, "divisible by full_seq // cp"):
+        mod(x, None, positions=positions)
+
 
 if __name__ == "__main__":
   absltest.main()

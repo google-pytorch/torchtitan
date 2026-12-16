@@ -20,7 +20,11 @@ from typing import Any, Literal, get_args
 
 import spmd_types as spmd
 import torch
+from torch.distributed.tensor import DTensor
 
+from torchtitan.config import TORCH_DTYPE_MAP
+from torchtitan.distributed.parallel_dims import MeshAxisName
+from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INDEXER_MASK,
     annotate_region,
@@ -34,7 +38,10 @@ from torchtitan.experiments.tpu.deepseek_v3.mla_attention import (
     mla_kernel_inputs,
 )
 from torchtitan.experiments.tpu.distributed.cp_attention import (
+    KVAllGatherCPInnerAttention,
+    cp_all_gather_with_grad,
     register_tpu_cp_validator,
+    reorder_sequence,
 )
 from torchtitan.models.common.attention import segment_ids_from_positions
 from torchtitan.models.common.aux_loss import AuxLoss, _AuxLossInjection
@@ -52,8 +59,27 @@ INDEXER_NUM_HEADS = 64
 INDEXER_HEAD_DIM = 128
 INDEXER_TOPK = 2048
 
-SparseAttention = Literal["reference", "mla"]
+SparseAttention = Literal["reference", "mla", "absorbed"]
 ThresholdSearch = Literal["sort", "bits"]
+
+
+def _use_tpu_pallas_ops(tensor: torch.Tensor) -> bool:
+  return tensor.device.type == "tpu"
+
+
+def _resolve_cp_group(inner_attention: Any) -> Any:
+  """Returns the CP process group from a saved CP mesh or active SPMD mesh.
+
+  Mirrors ``cp_attention.module_cp_group`` so ``DeepSeekV32Attention`` finds
+  its CP group inside ``scan`` bodies even when ``_scan_spmd_mesh_window``
+  activates the EP sparse mesh (which has no ``cp`` axis), while staying
+  compatible with bases predating ``module_cp_group``.
+  """
+  mesh = getattr(inner_attention, "_cp_rank_mesh", None)
+  if mesh is not None:
+    group = mesh.get_group()
+    return group if group.size() > 1 else None
+  return spmd_mesh_group(MeshAxisName.CP)
 
 
 def _split_sequences(t: torch.Tensor, flat_ndim: int) -> torch.Tensor:
@@ -149,6 +175,8 @@ class Indexer(Module):
       x: torch.Tensor,
       q_latent: torch.Tensor,
       positions: torch.Tensor | None = None,
+      *,
+      seq_len: int | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Indexer projections: ``q [B, S, H, D]``, ``k [B, S, D]``, ``weights [B, S, H]``.
 
@@ -156,6 +184,9 @@ class Indexer(Module):
       x: Attention input ``[T, dim]``.
       q_latent: MLA's normalized query latent ``[T, q_lora_rank]``.
       positions: Optional position ids ``[T]``.
+      seq_len: Optional explicit local sequence length (e.g. ``S // cp`` under
+        context parallelism, where ``num_tokens = B * q_seq`` may collide with
+        the full unflatten sequence length ``S``).
     """
     # Stop-gradient: the LM loss must not train the indexer, and the indexer
     # loss must not train the layers below it (attention_mla.py:347-349).
@@ -170,9 +201,16 @@ class Indexer(Module):
     q, k = self._apply_partial_rope(q, k, positions)
     weights = self.weights_proj(x) * self.weights_scale
 
-    q = _split_sequences(q, flat_ndim=3)
-    k = _split_sequences(k.squeeze(1), flat_ndim=2)
-    weights = _split_sequences(weights, flat_ndim=2)
+    if seq_len is not None:
+      batch = num_tokens // seq_len
+      with spmd.no_typecheck():
+        q = q.view(batch, seq_len, self.num_index_heads, self.index_head_dim)
+        k = k.squeeze(1).view(batch, seq_len, self.index_head_dim)
+        weights = weights.view(batch, seq_len, self.num_index_heads)
+    else:
+      q = _split_sequences(q, flat_ndim=3)
+      k = _split_sequences(k.squeeze(1), flat_ndim=2)
+      weights = _split_sequences(weights, flat_ndim=2)
     return q, k, weights
 
   def _apply_partial_rope(
@@ -488,7 +526,11 @@ class DeepSeekV32Attention(Attention):
     """``reference``: ``masked_attention``, any device, ``[B, H, S, S]`` memory.
     ``mla``: the MLA Splash kernel under the packed mask (TPU,
     ``kernels/mla_attention.py``): reads MLA's projections as they are, with no
-    q/k concat, k_pe broadcast, transposes or ``[B, H, S, S]`` scores."""
+    q/k concat, k_pe broadcast, transposes or ``[B, H, S, S]`` scores.
+    ``absorbed``: O(S*K) Absorbed MQA SparseMLA Pallas kernels
+    (``kernels/indexer_pallas.py``, ``kernels/sparse_mla_pallas.py``) with
+    Absorbed-Latent head-tail Context Parallelism for long sequences
+    (32K-128K+)."""
     indexer_loss: IndexerLoss.Config | None = None
     """None trains no indexer, as MaxText's ``indexer_loss_scaling_factor: 0``."""
     use_pallas_kl_bwd: bool = False
@@ -502,6 +544,16 @@ class DeepSeekV32Attention(Attention):
     fp32 ``lse_q`` directly without materializing ``[B, S, S]`` scores.
     Requires ``sparse_attention='mla'`` and, when ``indexer_loss`` is enabled,
     ``use_pallas_kl_bwd=True``."""
+    sparse_mla_qb: int | None = None
+    """Optional query-block override for ``sparse_attention="absorbed"``."""
+    sparse_mla_seg: int | None = None
+    """Optional KV segment-size override for ``sparse_attention="absorbed"``."""
+    cp_reduce_dtype: str = "float32"
+    """Backward reduce-scatter dtype for Absorbed-Latent CP all-gather."""
+    index_share_block_size: int = 1
+    """Opt-in pooled-query Block-Shared Top-K group size (1, 2, 4, or 8) for
+    ``sparse_attention="absorbed"``. 1 runs exact per-query DeepSeek-V3.2
+    top-k."""
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -513,6 +565,20 @@ class DeepSeekV32Attention(Attention):
       raise ValueError(
           f"sparse_attention must be one of {get_args(SparseAttention)}, got "
           f"{config.sparse_attention!r}")
+    if config.cp_reduce_dtype not in TORCH_DTYPE_MAP:
+      raise ValueError(
+          f"cp_reduce_dtype must be one of {sorted(TORCH_DTYPE_MAP)}, got "
+          f"{config.cp_reduce_dtype!r}"
+      )
+    if config.index_share_block_size not in (1, 2, 4, 8):
+      raise ValueError(
+          "index_share_block_size must be in (1, 2, 4, 8), got "
+          f"{config.index_share_block_size}"
+      )
+    if config.index_share_block_size > 1 and config.sparse_attention != "absorbed":
+      raise ValueError(
+          "index_share_block_size > 1 requires sparse_attention='absorbed'."
+      )
     if config.use_pallas_kl_bwd:
       if config.sparse_attention != "mla":
         raise ValueError(
@@ -540,10 +606,38 @@ class DeepSeekV32Attention(Attention):
         )
     if config.sparse_attention == "mla":
       check_mla_kernel_shapes(self, "sparse_attention='mla'")
+    elif config.sparse_attention == "absorbed":
+      if self.qk_nope_head_dim != 128 or self.v_head_dim != 128:
+        raise ValueError(
+            "sparse_attention='absorbed' needs qk_nope_head_dim == v_head_dim "
+            f"== 128, got {self.qk_nope_head_dim} / {self.v_head_dim}."
+        )
+      if self.kv_lora_rank % 256 != 0 or self.qk_rope_head_dim % 64 != 0:
+        raise ValueError(
+            "sparse_attention='absorbed' requires kv_lora_rank % 256 == 0 and "
+            f"qk_rope_head_dim % 64 == 0, got ({self.kv_lora_rank}, "
+            f"{self.qk_rope_head_dim})."
+        )
+      if config.indexer_loss is not None:
+        if not config.indexer_loss.sparse:
+          raise ValueError(
+              "sparse_attention='absorbed' with indexer_loss requires "
+              "indexer_loss.sparse=True."
+          )
+        if config.indexer_loss.log_metric:
+          raise ValueError(
+              "sparse_attention='absorbed' with indexer_loss requires "
+              "indexer_loss.log_metric=False (fused KL backward injects "
+              "gradients directly without materializing a forward scalar)."
+          )
     self.indexer = config.indexer.build()
     self.sparse_attention = config.sparse_attention
     self.use_pallas_kl_bwd = config.use_pallas_kl_bwd
     self.use_pallas_mask_bits_indexer = config.use_pallas_mask_bits_indexer
+    self.sparse_mla_qb = config.sparse_mla_qb
+    self.sparse_mla_seg = config.sparse_mla_seg
+    self.cp_reduce_dtype = TORCH_DTYPE_MAP[config.cp_reduce_dtype]
+    self.index_share_block_size = config.index_share_block_size
     self.indexer_loss = (
         config.indexer_loss.build() if config.indexer_loss is not None else None
     )
@@ -557,8 +651,16 @@ class DeepSeekV32Attention(Attention):
   ):
     q_latent = self.q_norm(self.wq_a(x))
     # Up to topk keys per sequence, every query keeps all its keys: V3.
-    sparse = (get_unflatten_seq_len() or x.shape[0]) > self.indexer.topk
-    if self.sparse_attention == "mla":
+    cp_group = _resolve_cp_group(self.inner_attention)
+    cp = 1 if cp_group is None else cp_group.size()
+    full_seq = get_unflatten_seq_len() or (x.shape[0] * cp)
+    sparse = full_seq > self.indexer.topk
+    if self.sparse_attention == "absorbed":
+      output = self._absorbed_sparse_mla(
+          x, q_latent, attention_masks, positions, segment_ids,
+          cp_group=cp_group, sparse=sparse,
+      )
+    elif self.sparse_attention == "mla":
       output = self._mla_attention(
           x, q_latent, attention_masks, positions, segment_ids, sparse=sparse
       )
@@ -573,8 +675,12 @@ class DeepSeekV32Attention(Attention):
             q, k, v, attention_masks=attention_masks, scale=self.softmax_scale,
             positions=positions, segment_ids=segment_ids,
         )
-    # Zero gradients on every path; IndexerLoss adds its own on the sparse one.
-    output = _ZeroGradients.apply(output, *self.indexer.parameters())
+    # Inject zero gradients only when IndexerLoss is inactive; otherwise
+    # IndexerLoss / fused KL already differentiates every indexer parameter,
+    # and adding a redundant zeros_like breaks FSDP gradient-reduction
+    # classification in GraphSplitter (fsdp_pipeline).
+    if not (sparse and self.indexer_loss is not None):
+      output = _ZeroGradients.apply(output, *self.indexer.parameters())
     return self.wo(output.contiguous().view(x.shape[0], -1))
 
   def _project_qkv(
@@ -605,6 +711,443 @@ class DeepSeekV32Attention(Attention):
       k_nope, v = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
       k = torch.cat([k_nope, k_pe.expand(-1, k_nope.size(1), -1)], dim=-1)
     return q, k, v
+
+  def _absorbed_sparse_mla(
+      self,
+      x: torch.Tensor,
+      q_latent: torch.Tensor,
+      attention_masks,
+      positions: torch.Tensor | None,
+      segment_ids: torch.Tensor | None,
+      *,
+      cp_group: Any,
+      sparse: bool,
+  ) -> torch.Tensor:
+    """Absorbed O(S*K) SparseMLA + fused KL + Absorbed-Latent head-tail CP.
+
+    Packs compressed KV latents ``[c_kv_norm | k_pe | k_idx]`` (704 bf16 dims
+    at 671B, 46.5x smaller than expanded KV) into a single
+    ``cp_all_gather_with_grad`` issued ahead of the ``q_abs`` projection for
+    compute/comm overlap, restores contiguous sequence order, and runs the
+    Absorbed SparseMLA + Indexer Pallas kernels (or exact PyTorch reference on
+    CPU).
+    """
+    if attention_masks is not None:
+      raise ValueError(
+          "sparse_attention='absorbed' takes segment_ids, not attention_masks."
+      )
+    x_type = (
+        (spmd.get_local_type(x), spmd.get_partition_spec(x))
+        if spmd.is_type_checking() and spmd.has_local_type(x)
+        else None
+    )
+    num_tokens = x.shape[0]
+    cp = 1 if cp_group is None else cp_group.size()
+    cp_active = cp > 1
+    if cp_active:
+      if not isinstance(self.inner_attention, KVAllGatherCPInnerAttention):
+        raise NotImplementedError(
+            "DeepSeekV32Attention CP uses head-tail KV all-gather and requires "
+            "inner_attention to be a KVAllGatherCPInnerAttention (apply "
+            f"ContextParallelTransform); got {type(self.inner_attention).__name__}."
+        )
+      if positions is None:
+        raise ValueError(
+            "sparse_attention='absorbed' with CP requires per-token positions."
+        )
+      full_seq = get_unflatten_seq_len()
+      if full_seq is None:
+        raise ValueError(
+            "sparse_attention='absorbed' with CP requires unflatten_seq_len "
+            "to be set so batch and per-rank sequence length are unambiguous "
+            f"(got num_tokens={num_tokens}, cp={cp})."
+        )
+      if full_seq % cp != 0:
+        raise ValueError(
+            f"sparse_attention='absorbed' CP requires full_seq ({full_seq}) "
+            f"divisible by cp ({cp})."
+        )
+      q_seq = full_seq // cp
+      if num_tokens % q_seq != 0:
+        raise ValueError(
+            f"sparse_attention='absorbed' CP requires num_tokens ({num_tokens}) "
+            f"divisible by full_seq // cp ({q_seq})."
+        )
+      batch = num_tokens // q_seq
+      kv_seq = full_seq
+      if kv_seq % (2 * cp) != 0:
+        raise ValueError(
+            f"Head-tail CP requires kv_seq ({kv_seq}) divisible by 2 * cp ({2 * cp})."
+        )
+      chunk_size = kv_seq // (2 * cp)
+      if (
+          self.index_share_block_size > 1
+          and chunk_size % self.index_share_block_size != 0
+      ):
+        raise ValueError(
+            "Head-tail CP with Block-Shared Top-K requires chunk_size "
+            f"({chunk_size} = kv_seq // (2*cp)) divisible by "
+            f"index_share_block_size ({self.index_share_block_size}) so no "
+            "query block straddles the head/tail boundary."
+        )
+      if q_seq % 8 != 0 or kv_seq % 128 != 0:
+        raise ValueError(
+            f"sparse_attention='absorbed' CP requires q_seq % 8 == 0 and "
+            f"kv_seq % 128 == 0, got q_seq={q_seq}, kv_seq={kv_seq}."
+        )
+      full_seg = getattr(positions, "_cp_full_segment_ids", None)
+      if segment_ids is not None and segment_ids.numel() == batch * kv_seq:
+        k_seg_BS = segment_ids.reshape(batch, kv_seq).to(torch.int32).contiguous()
+      elif full_seg is not None and full_seg.numel() == batch * kv_seq:
+        k_seg_BS = full_seg.reshape(batch, kv_seq).to(torch.int32).contiguous()
+      else:
+        k_seg_BS = (
+            self.inner_attention._full_sequence_segment_ids_all_gather(  # pylint: disable=protected-access
+                positions.reshape(-1), cp_group, batch, q_seq
+            )
+            .to(torch.int32)
+            .contiguous()
+        )
+      cp_rank = self.inner_attention._get_cp_rank_tensor(x.device, cp_group)  # pylint: disable=protected-access
+      with spmd.no_typecheck():
+        offs = torch.arange(chunk_size, device=x.device, dtype=torch.int32)
+        first_pos = cp_rank.to(torch.int32) * chunk_size + offs
+        second_pos = (2 * cp - 1 - cp_rank.to(torch.int32)) * chunk_size + offs
+        q_pos_1d = torch.cat([first_pos, second_pos], dim=0)
+        q_pos_BT = q_pos_1d.unsqueeze(0).expand(batch, q_seq).contiguous()
+        k_pos_BS = (
+            torch.arange(kv_seq, device=x.device, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(batch, kv_seq)
+            .contiguous()
+        )
+        q_seg_BT = torch.gather(k_seg_BS, 1, q_pos_BT.long()).contiguous()
+    else:
+      q_seq = get_unflatten_seq_len() or (
+          segment_ids.shape[-1] if segment_ids is not None else num_tokens
+      )
+      if num_tokens % q_seq != 0:
+        raise ValueError(
+            f"{num_tokens} tokens do not split into sequences of {q_seq}."
+        )
+      kv_seq = q_seq
+      batch = num_tokens // q_seq
+      if (
+          self.index_share_block_size > 1
+          and q_seq % self.index_share_block_size != 0
+      ):
+        raise ValueError(
+            f"Block-Shared Top-K requires q_seq ({q_seq}) divisible by "
+            f"index_share_block_size ({self.index_share_block_size})."
+        )
+      if segment_ids is None and positions is not None:
+        segment_ids = segment_ids_from_positions(positions)
+      if segment_ids is None:
+        q_seg_BT = torch.zeros((batch, q_seq), dtype=torch.int32, device=x.device)
+      else:
+        q_seg_BT = segment_ids.reshape(batch, q_seq).to(torch.int32).contiguous()
+      k_seg_BS = None
+      q_pos_BT = None
+      k_pos_BS = None
+
+    expected_rows = self.n_heads * (self.qk_nope_head_dim + self.v_head_dim)
+    # Read self.wkv_b.weight ONCE so SimpleFSDP triggers a single all-gather.
+    wkv_b_w = self.wkv_b.weight
+    if isinstance(wkv_b_w, DTensor):
+      wkv_b_w = wkv_b_w.to_local()
+    if wkv_b_w.shape[0] != expected_rows:
+      raise NotImplementedError(
+          "sparse_attention='absorbed' currently requires tp == 1 "
+          f"(expected wkv_b.weight rows {expected_rows}, got {wkv_b_w.shape[0]})."
+      )
+    wkv_b_3d = wkv_b_w.view(
+        self.n_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank
+    )
+    w_uk, w_uv = torch.split(
+        wkv_b_3d, [self.qk_nope_head_dim, self.v_head_dim], dim=1
+    )
+
+    q_TQ = self.wq_b(q_latent)
+    with spmd.local():
+      q_THD = q_TQ.view(num_tokens, self.n_heads, self.qk_head_dim)
+    q_nope_TH, q_pe_TH = torch.split(
+        q_THD, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+    )
+    kv_a_TL = self.wkv_a(x)
+    c_kv_TC, k_pe_TR = torch.split(
+        kv_a_TL, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+    )
+    q_pe_TH, k_pe_T1 = self.rope(q_pe_TH, k_pe_TR.unsqueeze(1), positions)
+    k_pe_TR = k_pe_T1.squeeze(1)
+    c_kv_norm_TC = self.kv_norm(c_kv_TC)
+
+    q_idx, k_idx, w_idx = self.indexer(x, q_latent, positions, seq_len=q_seq)
+    packed_ag: torch.Tensor | None = None
+    if cp_active:
+      # Issue single packed latent all-gather ahead of q_abs matmul for overlap.
+      with spmd.no_typecheck():
+        packed_local = torch.cat(
+            [
+                c_kv_norm_TC,
+                k_pe_TR.type_as(c_kv_norm_TC),
+                k_idx.reshape(num_tokens, self.indexer.index_head_dim).type_as(
+                    c_kv_norm_TC
+                ),
+            ],
+            dim=-1,
+        )
+      if spmd.is_type_checking() and spmd.has_local_type(c_kv_norm_TC):
+        spmd.assert_type(
+            packed_local,
+            spmd.get_local_type(c_kv_norm_TC),
+            spmd.get_partition_spec(c_kv_norm_TC),
+        )
+      packed_ag = cp_all_gather_with_grad(
+          packed_local, cp_group, dim=0, reduce_dtype=self.cp_reduce_dtype
+      )
+
+    with spmd.no_typecheck():
+      q_nope = q_nope_TH.view(batch, q_seq, self.n_heads, self.qk_nope_head_dim)
+      q_pe = q_pe_TH.view(
+          batch, q_seq, self.n_heads, self.qk_rope_head_dim
+      ).type_as(q_nope)
+      q_abs = torch.einsum("bshd,hdc->bshc", q_nope, w_uk.type_as(q_nope))
+
+    with_loss = (
+        sparse and self.indexer_loss is not None and torch.is_grad_enabled()
+    )
+
+    def _run_core() -> torch.Tensor:
+      if cp_active:
+        assert packed_ag is not None
+        packed_bs = (
+            packed_ag.reshape(cp, batch, q_seq, -1)
+            .movedim(0, 1)
+            .reshape(batch, kv_seq, -1)
+        )
+        packed_bs = reorder_sequence(
+            packed_bs, cp_size=cp, seq_dim=1, to_contiguous=True
+        )
+        c_kv_norm_BS, k_pe_BSR, k_idx_BS = torch.split(
+            packed_bs,
+            [
+                self.kv_lora_rank,
+                self.qk_rope_head_dim,
+                self.indexer.index_head_dim,
+            ],
+            dim=-1,
+        )
+        k_pe_BSR = k_pe_BSR.to(k_pe_TR.dtype)
+        k_idx_BS = k_idx_BS.to(k_idx.dtype)
+      else:
+        c_kv_norm_BS = c_kv_norm_TC.view(batch, kv_seq, self.kv_lora_rank)
+        k_pe_BSR = k_pe_TR.view(batch, kv_seq, self.qk_rope_head_dim)
+        k_idx_BS = k_idx
+
+      block_size = self.index_share_block_size
+      eff_k_seg = q_seg_BT if k_seg_BS is None else k_seg_BS
+      eff_q_pos = (
+          torch.arange(q_seq, device=q_abs.device, dtype=torch.int32)
+          .unsqueeze(0)
+          .expand(batch, q_seq)
+          if q_pos_BT is None
+          else q_pos_BT
+      )
+      eff_k_pos = (
+          torch.arange(kv_seq, device=q_abs.device, dtype=torch.int32)
+          .unsqueeze(0)
+          .expand(batch, kv_seq)
+          if k_pos_BS is None
+          else k_pos_BS
+      )
+
+      if _use_tpu_pallas_ops(q_abs):
+        from torchtitan.experiments.tpu.kernels.indexer_pallas import (  # pylint: disable=g-import-not-at-top
+            tpu_indexer_block_shared_topk_detached,
+            tpu_indexer_topk_detached,
+        )
+        from torchtitan.experiments.tpu.kernels.sparse_mla_pallas import (  # pylint: disable=g-import-not-at-top
+            sparse_mla_absorbed_joint,
+            sparse_mla_block_shared_joint,
+        )
+
+        if with_loss:
+          assert self.indexer_loss is not None
+          denom = AuxLoss._step_denominator
+          if denom is None:
+            raise ValueError(
+                "AuxLoss.set_step_denominator() must be called with the "
+                "step's global valid-token count before the first forward."
+            )
+          q_idx_k = _ScaleGradByDenom.apply(q_idx, denom)
+          k_idx_k = _ScaleGradByDenom.apply(k_idx_BS, denom)
+          w_idx_k = _ScaleGradByDenom.apply(w_idx, denom)
+          kl_scale = float(self.indexer_loss.coeff)
+        else:
+          q_idx_k, k_idx_k, w_idx_k = q_idx, k_idx_BS, w_idx
+          kl_scale = 0.0
+
+        if block_size > 1:
+          topk_block = tpu_indexer_block_shared_topk_detached(
+              q_idx,
+              k_idx_BS,
+              w_idx,
+              q_seg_BT,
+              topk=self.indexer.topk,
+              block_size=block_size,
+              k_segment_ids=k_seg_BS,
+              q_positions=q_pos_BT,
+              k_positions=k_pos_BS,
+          )
+          return sparse_mla_block_shared_joint(
+              q_abs,
+              q_pe,
+              c_kv_norm_BS,
+              k_pe_BSR,
+              q_idx_k,
+              k_idx_k,
+              w_idx_k,
+              topk_block,
+              eff_q_pos,
+              q_seg_BT,
+              eff_k_seg,
+              scale=self.softmax_scale,
+              block_size=block_size,
+              kl_scale=kl_scale,
+              seg=self.sparse_mla_seg,
+          )
+
+        topk_indices, lse_q = tpu_indexer_topk_detached(
+            q_idx,
+            k_idx_BS,
+            w_idx,
+            q_seg_BT,
+            topk=self.indexer.topk,
+            k_segment_ids=k_seg_BS,
+            q_positions=q_pos_BT,
+            k_positions=k_pos_BS,
+        )
+        return sparse_mla_absorbed_joint(
+            q_abs,
+            q_pe,
+            c_kv_norm_BS,
+            k_pe_BSR,
+            q_idx_k,
+            k_idx_k,
+            w_idx_k,
+            topk_indices,
+            lse_q,
+            scale=self.softmax_scale,
+            kl_scale=kl_scale,
+            qb=self.sparse_mla_qb,
+            seg=self.sparse_mla_seg,
+        )
+
+      return self._absorbed_sparse_mla_reference(
+          q_abs,
+          q_pe,
+          c_kv_norm_BS,
+          k_pe_BSR,
+          q_idx,
+          k_idx_BS,
+          w_idx,
+          q_seg_BT,
+          eff_k_seg,
+          eff_q_pos,
+          eff_k_pos,
+          block_size=block_size,
+          with_loss=with_loss,
+      )
+
+    with spmd.no_typecheck():
+      o_latent = _run_core()
+      o_bshd = torch.einsum("bshc,hdc->bshd", o_latent, w_uv.type_as(o_latent))
+      o_tv = o_bshd.reshape(num_tokens, -1)
+    if x_type is not None:
+      spmd.assert_type(o_tv, *x_type)
+    return o_tv
+
+  def _absorbed_sparse_mla_reference(
+      self,
+      q_abs: torch.Tensor,
+      q_pe: torch.Tensor,
+      c_kv_norm: torch.Tensor,
+      k_pe: torch.Tensor,
+      q_idx: torch.Tensor,
+      k_idx: torch.Tensor,
+      w_idx: torch.Tensor,
+      q_seg: torch.Tensor,
+      k_seg: torch.Tensor,
+      q_pos: torch.Tensor,
+      k_pos: torch.Tensor,
+      *,
+      block_size: int,
+      with_loss: bool,
+  ) -> torch.Tensor:
+    """CPU/reference fp32 implementation of Absorbed SparseMLA (+ Block-Shared + KL)."""
+    b, t, h, _ = q_abs.shape
+    s = c_kv_norm.shape[1]
+    valid = (q_pos[:, :, None] >= k_pos[:, None, :]) & (
+        q_seg[:, :, None] == k_seg[:, None, :]
+    )
+    idx_score = torch.einsum(
+        "bthd,bsd->btsh", q_idx.float(), k_idx.float()
+    ).relu()
+    idx_score = torch.einsum("btsh,bth->bts", idx_score, w_idx.float())
+    with torch.no_grad():
+      if block_size > 1:
+        nb = t // block_size
+        q_pool = (
+            q_idx.reshape(b, nb, block_size, q_idx.shape[2], -1)
+            .float()
+            .mean(dim=2)
+            .to(q_idx.dtype)
+            .float()
+        )
+        w_pool = w_idx.reshape(b, nb, block_size, -1).float().mean(dim=2)
+        qp_max = q_pos.reshape(b, nb, block_size).max(dim=2).values
+        qs_blk = q_seg.reshape(b, nb, block_size)
+        qs_lo = qs_blk.min(dim=2).values
+        qs_hi = qs_blk.max(dim=2).values
+        blk_logits = torch.einsum("bnhd,bsd->bnhs", q_pool, k_idx.float()).relu()
+        blk_score = (blk_logits * w_pool.unsqueeze(-1)).sum(dim=2)
+        blk_valid = (
+            (k_seg[:, None, :] >= qs_lo[:, :, None])
+            & (k_seg[:, None, :] <= qs_hi[:, :, None])
+            & (k_pos[:, None, :] <= qp_max[:, :, None])
+        )
+        f32_max = torch.finfo(torch.float32).max
+        boost = (
+            blk_valid
+            & (qs_hi > qs_lo)[:, :, None]
+            & (k_seg[:, None, :] > qs_lo[:, :, None])
+        )
+        blk_score = torch.where(boost, torch.full_like(blk_score, f32_max), blk_score)
+        blk_keep = self.indexer.topk_mask(blk_score, blk_valid)
+        keep = blk_keep.repeat_interleave(block_size, dim=1) & valid
+      else:
+        keep = self.indexer.topk_mask(idx_score, valid)
+
+    logits = (
+        torch.einsum("bqhc,bkc->bhqk", q_abs.float(), c_kv_norm.float())
+        + torch.einsum("bqhr,bkr->bhqk", q_pe.float(), k_pe.float())
+    ) * self.softmax_scale
+    mask_4d = keep.unsqueeze(1)
+    logits = logits.masked_fill(~mask_4d, float("-inf"))
+    lse = torch.logsumexp(logits, dim=-1)
+    lse_safe = torch.where(torch.isfinite(lse), lse, 0.0)
+    probs = torch.where(mask_4d, torch.exp(logits - lse_safe[..., None]), 0.0)
+    o_latent = torch.einsum("bhqk,bkc->bqhc", probs, c_kv_norm.float()).type_as(q_abs)
+    if with_loss:
+      assert self.indexer_loss is not None
+      teacher = probs.detach().sum(dim=1)
+      teacher = teacher / (teacher.sum(dim=-1, keepdim=True) + _KL_EPS)
+      pred = idx_score.masked_fill(~keep, float("-inf")).softmax(dim=-1)
+      kl_sum = (
+          teacher * (torch.log(teacher + _KL_EPS) - torch.log(pred + _KL_EPS))
+      ).sum()
+      o_latent = self.indexer_loss.inject(kl_sum, carrier=o_latent)
+    return o_latent
 
   def _mla_attention(
       self,
@@ -794,10 +1337,13 @@ class DeepSeekV32Attention(Attention):
 
 @register_tpu_cp_validator
 def validate_v32_context_parallel(model: Any, parallelism: Any) -> None:
-  """Rejects CP: the indexer scores and the top-k mask see only local keys."""
+  """Rejects CP unless DeepSeekV32Attention uses ``sparse_attention='absorbed'``."""
   if parallelism.context_parallel_degree > 1 and any(
-      model.traverse(DeepSeekV32Attention.Config)):
+      cfg.sparse_attention != "absorbed"
+      for _, cfg, _, _ in model.traverse(DeepSeekV32Attention.Config)
+  ):
     raise NotImplementedError(
-        "DeepSeekV32Attention (DeepSeek-V3.2's indexer) does not support "
-        "context parallelism: its index scores and top-k mask would cover only "
-        "each rank's local keys. Set parallelism.context_parallel_degree=1.")
+        "DeepSeekV32Attention supports context parallelism only with "
+        "sparse_attention='absorbed' (its 'reference' and 'mla' modes score "
+        "only each rank's local keys). Set sparse_attention='absorbed' or "
+        "parallelism.context_parallel_degree=1.")

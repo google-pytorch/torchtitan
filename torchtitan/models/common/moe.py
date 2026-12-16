@@ -546,6 +546,8 @@ class RoutedExperts(Module):
 
     def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
         del buffer_device
+        if getattr(self.token_dispatcher, "ep_mesh", None) is None:
+            return
         self.token_dispatcher.init_buffer()
 
     def forward(

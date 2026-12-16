@@ -785,7 +785,8 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
 
     def init_buffer(self) -> None:
         """Eagerly create the DeepEP buffer."""
-        assert self.ep_mesh is not None
+        if self.ep_mesh is None:
+            return
         assert self.hidden_dim is not None
 
         from torchtitan.distributed.deepep.deepep import get_buffer
@@ -904,7 +905,8 @@ class HybridEPTokenDispatcher(BaseEPTokenDispatcher):
 
     def init_buffer(self) -> None:
         """Eagerly create the HybridEP buffer."""
-        assert self.ep_mesh is not None
+        if self.ep_mesh is None:
+            return
         assert self.hidden_dim is not None
 
         if self.num_max_tokens_per_rank is None:

@@ -607,6 +607,44 @@ class TestMoeDetection(unittest.TestCase):
                 f"Layer {i}: expected moe_enabled={expected_moe}",
             )
 
+    def test_hf_transformer_model_init_states_inits_routed_experts_buffers(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        import torch.nn as nn
+
+        from torchtitan.experiments.transformers_modeling_backend.model import (
+            HFTransformerModel,
+        )
+        from torchtitan.models.common.config_utils import make_routed_experts_config
+        from torchtitan.models.common.moe import RoutedExperts
+
+        routed = RoutedExperts(
+            make_routed_experts_config(
+                dim=16,
+                hidden_dim=32,
+                num_experts=4,
+                top_k=2,
+            )
+        )
+        routed.token_dispatcher.ep_mesh = MagicMock()
+        routed.token_dispatcher.init_buffer = MagicMock()
+
+        inner_model = nn.Module()
+        inner_model.routed = routed
+        inner_model.config = SimpleNamespace(pruned_heads=None)
+        inner_model._init_weights = lambda m: None
+        inner_model.tie_weights = lambda: None
+
+        hf_model = object.__new__(HFTransformerModel)
+        nn.Module.__init__(hf_model)
+        hf_model.model = inner_model
+        hf_model.tok_embeddings = nn.Identity()
+        hf_model.lm_head = nn.Identity()
+
+        hf_model.init_weights()
+        routed.token_dispatcher.init_buffer.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

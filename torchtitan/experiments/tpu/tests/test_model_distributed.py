@@ -73,9 +73,8 @@ def _run_model_distributed(
   ):
     model = model_args.build()
   logging.info("Parallelizing model")
+  from torchtitan.experiments.tpu.parallelize import tpu_parallelize_fn  # pylint: disable=g-import-not-at-top
   from torchtitan.models.flux import FluxModel  # pylint: disable=g-import-not-at-top
-  from torchtitan.models.llama3 import Llama3Model  # pylint: disable=g-import-not-at-top
-  from torchtitan.models.qwen3 import Qwen3Model  # pylint: disable=g-import-not-at-top
 
   parallelize_kwargs = dict(
       parallel_dims=parallel_dims,
@@ -85,14 +84,9 @@ def _run_model_distributed(
       ac_config=train_config.activation_checkpoint,
       dump_folder=train_config.dump_folder,
   )
-  if isinstance(model, Llama3Model):
-    from torchtitan.experiments.tpu.llama3.infra.parallelize import parallelize_llama  # pylint: disable=g-import-not-at-top
-
-    model = parallelize_llama(model, **parallelize_kwargs)
-  elif isinstance(model, Qwen3Model):
-    from torchtitan.experiments.tpu.qwen3.infra.parallelize import parallelize_qwen3  # pylint: disable=g-import-not-at-top
-
-    model = parallelize_qwen3(model, **parallelize_kwargs)
+  tpu_fn = tpu_parallelize_fn(model)
+  if tpu_fn is not None:
+    model = tpu_fn(model, **parallelize_kwargs)
   else:
     model = model.parallelize(**parallelize_kwargs)
   logging.info("Calling model.to_empty()")

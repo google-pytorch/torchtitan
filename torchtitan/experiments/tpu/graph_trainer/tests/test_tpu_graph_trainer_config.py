@@ -1929,7 +1929,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     config = recipe()
     assert config.model is not None
     self.assertIsInstance(
-        config.model, GraphTrainerQwen3Model.Config
+        config.model, TpuGraphTrainerQwen3Model.Config
     )
 
   def test_235b_scan_recipe_packs_qkv(self) -> None:

@@ -1472,6 +1472,14 @@ class HFTransformerModel(BaseModel):
         finally:
             hf_init.copy_ = hf_copy
 
+        # Swapped Titan RoutedExperts modules rely on _init_self_buffers to
+        # initialize their token-dispatcher buffers (e.g. DeepEP/HybridEP).
+        from torchtitan.models.common.moe import RoutedExperts
+
+        for module in self.model.modules():
+            if isinstance(module, RoutedExperts):
+                module._init_self_buffers(buffer_device=buffer_device)
+
         # HF rotary embeddings compute their `inv_freq` buffer in __init__, not in
         # `_init_weights`. With meta-device init + `to_empty()`, that buffer is
         # left uninitialized (zeros), which silently disables RoPE (no positional

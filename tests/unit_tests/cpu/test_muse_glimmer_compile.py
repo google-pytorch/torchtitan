@@ -11,6 +11,7 @@ import torch.nn as nn
 
 from torchtitan.config import CompileConfig
 from torchtitan.models.common.multimodal import MultimodalModel
+from torchtitan.models.muse_glimmer.model import MuseGlimmerModel
 
 
 class _DummyVisionEncoder(nn.Module):
@@ -29,7 +30,7 @@ class _DummyVisionAdapter(nn.Module):
 
 
 class _DummyMuseGlimmer(nn.Module):
-    multimodal_encoder_fqns = ("vision_encoder",)
+    multimodal_encoder_fqns = MuseGlimmerModel.multimodal_encoder_fqns
 
     def __init__(self) -> None:
         super().__init__()

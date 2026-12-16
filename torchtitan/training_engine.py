@@ -269,6 +269,11 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         self._initialize_forward_backward()
 
     def _build_model(self) -> BaseModel:
+        """Build the model from ``self.model_config``.
+
+        Fork divergence from upstream pytorch/torchtitan: a method, so TPU
+        engines can install their parallelize override before initialization.
+        """
         return self.model_config.build()
 
     def _initialize_model(

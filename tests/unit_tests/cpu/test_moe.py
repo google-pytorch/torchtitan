@@ -543,6 +543,29 @@ class TestMoE(unittest.TestCase):
             if created_group:
                 dist.destroy_process_group()
 
+    def test_routed_experts_init_states_skips_buffer_when_ep_mesh_is_none(self):
+        from torchtitan.models.common.moe import RoutedExperts
+        from torchtitan.models.common.token_dispatcher import (
+            DeepEPTokenDispatcher,
+            HybridEPTokenDispatcher,
+        )
+
+        DeepEPTokenDispatcher.init_buffer(SimpleNamespace(ep_mesh=None))
+        HybridEPTokenDispatcher.init_buffer(SimpleNamespace(ep_mesh=None))
+
+        cfg = make_routed_experts_config(
+            dim=16,
+            hidden_dim=32,
+            num_experts=4,
+            top_k=2,
+        )
+        routed = RoutedExperts(cfg)
+        init_buf = mock.MagicMock()
+        routed.token_dispatcher.ep_mesh = None
+        routed.token_dispatcher.init_buffer = init_buf
+        routed.init_states()
+        init_buf.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

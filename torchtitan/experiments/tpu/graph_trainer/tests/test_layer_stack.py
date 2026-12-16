@@ -145,8 +145,8 @@ def _hybrid_config():
     for i in (2, 5):
         ff = config.layers[i].feed_forward
         hidden = ff.w2.in_features // 2
-        # w13 holds the gate and up projections: 2 * hidden rows.
-        ff.w13.out_features = 2 * hidden
+        # w13 has num_linears=2, so out_features is the per-projection size.
+        ff.w13.out_features = hidden
         ff.w2.in_features = hidden
     return config
 
@@ -351,7 +351,8 @@ class TestLayerStack(unittest.TestCase):
         """
         holder = getattr(_build(stacked=True), STACK_ATTR)
         for name, stack in holder.named_parameters(recurse=False):
-            self.assertEqual(stack.placements, (Shard(1),), name)
+            expected_dim = 2 if "__w13__" in name else 1
+            self.assertEqual(stack.placements, (Shard(expected_dim),), name)
 
     def test_forward_matches_unrolled(self):
         model = _build(stacked=False)
@@ -737,8 +738,8 @@ def _mixed_config():
         ffn = layer.feed_forward
         layer.feed_forward = dataclasses.replace(
             ffn,
-            # w13 holds the gate and up projections: 2 * hidden rows.
-            w13=dataclasses.replace(ffn.w13, out_features=2 * _MIXED_HIDDEN_DIM),
+            # w13 has num_linears=2, so out_features is the per-projection size.
+            w13=dataclasses.replace(ffn.w13, out_features=_MIXED_HIDDEN_DIM),
             w2=dataclasses.replace(ffn.w2, in_features=_MIXED_HIDDEN_DIM),
         )
     return config

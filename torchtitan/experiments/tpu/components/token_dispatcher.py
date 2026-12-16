@@ -358,6 +358,11 @@ class _EpReduceScatter(torch.autograd.Function):
     return grad_in, None, None
 
 
+def _is_fp8(t: torch.Tensor) -> bool:
+  """Whether ``t`` holds 1-byte floats (the quantized token rows)."""
+  return t.is_floating_point() and t.element_size() == 1
+
+
 def _receive_buffer(
     src: torch.Tensor, output_rows: int, uninitialized: bool
 ) -> torch.Tensor:
@@ -371,6 +376,12 @@ def _receive_buffer(
   """
   shape = (output_rows, *src.shape[1:])
   if not uninitialized:
+    if src.device.type == "tpu" and _is_fp8(src) and output_rows > 0:
+      # torch_tpu cannot build FP8 zeros (`new_zeros` fails on float8).
+      # pylint: disable=g-import-not-at-top
+      from torchtitan.experiments.tpu.kernels.empty_rows import zero_rows
+
+      return zero_rows(src, output_rows)
     return src.new_zeros(shape)
   if src.device.type == "tpu" and output_rows > 0:
     # pylint: disable=g-import-not-at-top
@@ -404,6 +415,21 @@ def _ragged_all_to_all_impl(
   ``uninitialized_output`` (see ``_receive_buffer``).
   """
   src = operand.detach().contiguous()
+  if src.device.type != "tpu" and _is_fp8(src):
+    # The CPU reference below all-gathers over gloo, which has no FP8
+    # collectives; exchange the bytes (CPU views are free). On TPU the
+    # ragged all-to-all takes FP8 as is.
+    return _ragged_all_to_all_impl(
+        src.view(torch.uint8),
+        output_rows,
+        input_offsets,
+        send_sizes,
+        output_offsets,
+        recv_sizes,
+        ep_mesh,
+        pg,
+        uninitialized_output,
+    ).view(src.dtype)
   output = _receive_buffer(src, output_rows, uninitialized_output)
   if src.shape[0] == 0 or output_rows == 0:
     return output
@@ -663,6 +689,155 @@ def _in_tiles(sizes: torch.Tensor, tile: int) -> torch.Tensor:
   if tile == 1:
     return sizes
   return torch.div(sizes, tile, rounding_mode="floor")
+
+
+class _RaggedQuantizedDispatch(torch.autograd.Function):
+  """FP8 local reorder + ragged_all_to_all in forward; BF16 reverse A2A + reduce in backward.
+
+  Quantizes tokens once before sorting (`top_k`x less work than after sorting)
+  and never materializes a BF16 `[N, D]` send buffer in forward. ``lhs_q_RD``
+  (``float8_e4m3fn``, exchanged as such) and ``lhs_scale_R`` (FP32
+  ``[r_static, 1]``) are non-differentiable; their receive rows that no rank
+  sends are zero, or undefined with ``fwd_uninitialized_output``.
+  ``lhs_carrier_RD`` (BF16 ``[r_static, D]``) is a zero-stride expanded scalar:
+  ``tt_experts::fp8_paired_lhs_grouped_mm*`` never reads it, so it needs no
+  storage, and it carries BF16 ``dInput`` back into the BF16 reverse
+  ``ragged_all_to_all`` and token-major reduction into ``x_TD``.
+  Gradients are not materialized: the FP8 rows' would be FP8 zeros, which
+  torch_tpu cannot build.
+  """
+
+  @staticmethod
+  def forward(
+      ctx,
+      x_TD: torch.Tensor,
+      topk_scores_TK: torch.Tensor,
+      x_q_TD: torch.Tensor,
+      x_scale_T: torch.Tensor,
+      permutation_N: torch.Tensor,
+      output_rows: int,
+      fwd_input_offsets: torch.Tensor,
+      fwd_send_sizes: torch.Tensor,
+      fwd_output_offsets: torch.Tensor,
+      fwd_recv_sizes: torch.Tensor,
+      bwd_input_offsets: torch.Tensor,
+      bwd_send_sizes: torch.Tensor,
+      bwd_output_offsets: torch.Tensor,
+      bwd_recv_sizes: torch.Tensor,
+      ep_mesh,
+      pg,
+      top_k: int,
+      bf16_combine: bool,
+      fwd_uninitialized_output: bool = False,
+      bwd_uninitialized_output: bool = False,
+  ) -> tuple[
+      torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+  ]:
+    ctx.set_materialize_grads(False)
+    inverse_N = torch.argsort(permutation_N)
+    token_indices_N = permutation_N // top_k
+    routed_q_ND = torch.index_select(x_q_TD, 0, token_indices_N)
+    routed_scale_N1 = torch.index_select(x_scale_T, 0, token_indices_N).unsqueeze(
+        -1
+    )
+    lhs_q_RD = _ragged_all_to_all_impl(
+        routed_q_ND,
+        output_rows,
+        fwd_input_offsets,
+        fwd_send_sizes,
+        fwd_output_offsets,
+        fwd_recv_sizes,
+        ep_mesh,
+        pg,
+        fwd_uninitialized_output,
+    )
+    lhs_scale_R = _ragged_all_to_all_impl(
+        routed_scale_N1,
+        output_rows,
+        fwd_input_offsets,
+        fwd_send_sizes,
+        fwd_output_offsets,
+        fwd_recv_sizes,
+        ep_mesh,
+        pg,
+        fwd_uninitialized_output,
+    )
+    lhs_carrier_RD = x_TD.new_zeros(()).expand(output_rows, x_TD.shape[1])
+    topk_scores_sorted_N = torch.index_select(
+        topk_scores_TK.reshape(-1), 0, permutation_N
+    )
+    ctx.mark_non_differentiable(lhs_q_RD, lhs_scale_R, token_indices_N)
+    ctx.save_for_backward(
+        inverse_N,
+        bwd_input_offsets,
+        bwd_send_sizes,
+        bwd_output_offsets,
+        bwd_recv_sizes,
+    )
+    ctx.input_shape = x_TD.shape
+    ctx.score_shape = topk_scores_TK.shape
+    ctx.num_routed = permutation_N.shape[0]
+    ctx.ep_mesh = ep_mesh
+    ctx.pg = pg
+    ctx.top_k = top_k
+    ctx.bf16_combine = bf16_combine
+    ctx.bwd_uninitialized_output = bwd_uninitialized_output
+    return (
+        lhs_carrier_RD,
+        lhs_q_RD,
+        lhs_scale_R,
+        token_indices_N,
+        topk_scores_sorted_N,
+    )
+
+  @staticmethod
+  @once_differentiable
+  def backward(
+      ctx,
+      grad_routed_RD: torch.Tensor | None,
+      _unused_q: torch.Tensor | None,
+      _unused_scale: torch.Tensor | None,
+      _unused_tok_idx: torch.Tensor | None,
+      grad_scores_N: torch.Tensor | None,
+  ):
+    (
+        inverse_N,
+        bwd_input_offsets,
+        bwd_send_sizes,
+        bwd_output_offsets,
+        bwd_recv_sizes,
+    ) = ctx.saved_tensors
+    grad_x_TD = None
+    if grad_routed_RD is not None and ctx.needs_input_grad[0]:
+      grad_routed_ND = _ragged_all_to_all_impl(
+          grad_routed_RD,
+          ctx.num_routed,
+          bwd_input_offsets,
+          bwd_send_sizes,
+          bwd_output_offsets,
+          bwd_recv_sizes,
+          ctx.ep_mesh,
+          ctx.pg,
+          ctx.bwd_uninitialized_output,
+      )
+      grad_x_TD = torch.index_select(grad_routed_ND, 0, inverse_N)
+      if ctx.bf16_combine and grad_routed_ND.dtype == torch.bfloat16:
+        grad_x_TD = grad_x_TD.reshape(
+            ctx.input_shape[0], ctx.top_k, ctx.input_shape[1]
+        ).sum(dim=1)
+      else:
+        grad_x_TD = (
+            grad_x_TD.float()
+            .reshape(ctx.input_shape[0], ctx.top_k, ctx.input_shape[1])
+            .sum(dim=1)
+            .to(grad_routed_ND.dtype)
+        )
+    grad_scores_TK = None
+    if grad_scores_N is not None and ctx.needs_input_grad[1]:
+      grad_scores_TK = torch.index_select(
+          grad_scores_N, 0, inverse_N
+      ).reshape(ctx.score_shape)
+    return (grad_x_TD, grad_scores_TK) + (None,) * 18
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1157,6 +1332,16 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # the experts, W1/W3 take these per-row scales instead of the in-kernel
     # per-512-K-block ones (see `use_expert_parallel`).
     ep_quantize_token_all_gather: bool = False
+    # "ragged_all_to_all" + FP8 grouped experts only: quantize tokens once
+    # row-wise to e4m3 + FP32 scale before local reorder and
+    # ragged_all_to_all, feeding pre-quantized LHS straight into W1/W3.
+    # Backward stays BF16. The rows stay `float8_e4m3fn` from the
+    # quantization through the all-to-all to the GEMM, like the quantized
+    # Ring-of-Experts all-gather's. `ragged_3d_tokens=True` is not supported.
+    # Only the ragged all-to-all dispatch is quantized, so an explicit
+    # "all_to_all" / "ring_of_experts" transport raises, and "auto" warns
+    # once when it resolves to one of them.
+    ep_quantize_ragged_all_to_all: bool = False
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -1211,6 +1396,17 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           " run; use ep_transport='ring_of_experts' or 'auto'"
       )
     self._warned_unquantized_transport = False
+    self.ep_quantize_ragged_all_to_all = config.ep_quantize_ragged_all_to_all
+    if self.ep_quantize_ragged_all_to_all and config.ep_transport in (
+        "all_to_all",
+        "ring_of_experts",
+    ):
+      raise ValueError(
+          "ep_quantize_ragged_all_to_all quantizes the ragged_all_to_all token"
+          f" dispatch, which ep_transport={config.ep_transport!r} does not"
+          " run; use ep_transport='ragged_all_to_all' or 'auto'"
+      )
+    self._warned_unquantized_ragged = False
     self._scale_before_down_proj = False
     self._ep_rank_holder_ref: weakref.ReferenceType | None = None
     self._ep_local_rank_buf: torch.Tensor | None = None
@@ -2059,30 +2255,50 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     return self.combine_roe_rs(partial_GD, x_TD)
 
   def _warn_unquantized_token_transport(self, transport: str) -> None:
-    """Warns once that ``transport`` leaves the tokens unquantized.
+    """Warns once per flag that ``transport`` leaves the tokens unquantized.
 
     ``ep_quantize_token_all_gather`` quantizes only the Ring-of-Experts token
-    all-gather. An explicit non-RoE transport raises at construction, but
-    "auto" picks per shape (RoE needs ``ep_size <= top_k``, a TPU and
-    ``hidden_dim % 128 == 0``), and an unset transport runs upstream's
-    all-to-all, so those dispatch BF16 tokens with only this warning.
+    all-gather and ``ep_quantize_ragged_all_to_all`` only the ragged
+    all-to-all dispatch. An explicit transport that runs neither raises at
+    construction, but "auto" picks per shape (RoE needs ``ep_size <= top_k``,
+    a TPU and ``hidden_dim % 128 == 0``), and an unset transport runs
+    upstream's all-to-all, so those dispatch BF16 tokens with only this
+    warning.
     """
-    if not self.ep_quantize_token_all_gather or (
-        self._warned_unquantized_transport
-    ):
+    warn_all_gather = (
+        self.ep_quantize_token_all_gather
+        and transport != "ring_of_experts"
+        and not self._warned_unquantized_transport
+    )
+    warn_ragged = (
+        self.ep_quantize_ragged_all_to_all
+        and transport != "ragged_all_to_all"
+        and not self._warned_unquantized_ragged
+    )
+    if not (warn_all_gather or warn_ragged):
       return
-    # Dynamo cannot trace the attribute write or the logger call; make_fx and
-    # eager run them as Python.
+    # Dynamo cannot trace the attribute writes or the logger call; make_fx
+    # and eager run them as Python.
     if torch.compiler.is_compiling():
       return
-    self._warned_unquantized_transport = True
-    logger.warning(
-        "ep_quantize_token_all_gather has no effect: ep_transport=%r resolved"
-        " to %r, which dispatches BF16 tokens; only the Ring-of-Experts token"
-        " all-gather is quantized.",
-        self.ep_transport,
-        transport,
-    )
+    if warn_all_gather:
+      self._warned_unquantized_transport = True
+      logger.warning(
+          "ep_quantize_token_all_gather has no effect: ep_transport=%r"
+          " resolved to %r, which dispatches BF16 tokens; only the"
+          " Ring-of-Experts token all-gather is quantized.",
+          self.ep_transport,
+          transport,
+      )
+    if warn_ragged:
+      self._warned_unquantized_ragged = True
+      logger.warning(
+          "ep_quantize_ragged_all_to_all has no effect: ep_transport=%r"
+          " resolved to %r; only the ragged_all_to_all token dispatch is"
+          " quantized.",
+          self.ep_transport,
+          transport,
+      )
 
   @annotate_fn({"EP": "dispatch"})
   def dispatch(
@@ -2137,8 +2353,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       )
     ep_size = self.ep_mesh.size()
     resolved_transport = self._resolve_ep_transport(ep_size, x_TD)
-    if resolved_transport != "ring_of_experts":
-      self._warn_unquantized_token_transport(resolved_transport)
+    self._warn_unquantized_token_transport(resolved_transport)
 
     if resolved_transport == "ring_of_experts":
       roe_kwargs = {}
@@ -2154,13 +2369,23 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       )
 
     e = self.num_experts // ep_size
-    (
-        routed_input_ND,
-        token_indices_experts_sorted_N,
-        topk_scores_experts_sorted_N,
-    ) = self._local_reorder(x_TD, topk_scores_TK, topk_expert_ids_TK)
-
-    num_routed = routed_input_ND.shape[0]
+    if self.ep_quantize_ragged_all_to_all:
+      num_routed = topk_expert_ids_TK.numel()
+      routed_input_ND = None
+      token_indices_experts_sorted_N = None
+      topk_scores_experts_sorted_N = None
+      with annotate_region(MOE_ROUTING):
+        permutation_N = torch.argsort(
+            topk_expert_ids_TK.reshape(-1), stable=True
+        )
+    else:
+      (
+          routed_input_ND,
+          token_indices_experts_sorted_N,
+          topk_scores_experts_sorted_N,
+      ) = self._local_reorder(x_TD, topk_scores_TK, topk_expert_ids_TK)
+      num_routed = routed_input_ND.shape[0]
+      permutation_N = None
     worst_case_rows = ep_size * max(num_routed, 1)
     r_static = self._ep_buffer_capacity(num_routed, ep_size)
     is_capped = r_static < worst_case_rows
@@ -2172,7 +2397,15 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       )
     # `ragged_3d_tokens`: send tile-aligned (rank, expert) segments of
     # `send_rows` padded rows, in units of `tile` rows (dropless only).
-    tile = self._ragged_tile_rows(x_TD, is_capped, num_routed)
+    if self.ep_quantize_ragged_all_to_all:
+      if self.ragged_3d_tokens:
+        raise NotImplementedError(
+            "ep_quantize_ragged_all_to_all does not support"
+            " ragged_3d_tokens=True yet"
+        )
+      tile = 1
+    else:
+      tile = self._ragged_tile_rows(x_TD, is_capped, num_routed)
     send_rows = num_routed
     if tile > 1:
       send_rows = _tile_padded_rows(num_routed, self.num_experts, tile)
@@ -2305,45 +2538,115 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       uninit_expert_rows, uninit_routed_rows = (
           self._uninitialized_receive_rows(is_capped)
       )
-      dim = routed_input_ND.shape[-1]
-      scores_N = topk_scores_experts_sorted_N
-      if tile > 1:
-        routed_input_ND = _PadRows.apply(routed_input_ND, tile_src_P, tile_pos_N)
-        scores_N = _PadRows.apply(scores_N, tile_src_P, tile_pos_N)
-      a2a_sizes = [
-          _in_tiles(t, tile)
-          for t in (
-              disp_input_offsets,
-              disp_send_sizes,
-              disp_output_offsets,
-              disp_recv_sizes,
-              comb_input_offsets,
-              comb_send_sizes,
-              comb_output_offsets,
-              comb_recv_sizes,
+      lhs_q_RD = None
+      lhs_scale_R = None
+      if self.ep_quantize_ragged_all_to_all:
+        # One-row all-to-all units (`tile == 1`), so the offsets are in rows.
+        # pylint: disable=g-import-not-at-top
+        from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
+            quantize_tokens_rowwise,
+        )
+        # pylint: enable=g-import-not-at-top
+
+        with annotate_region(MOE_EP_DISPATCH):
+          with torch.no_grad():
+            x_q_TD, x_scale_T = quantize_tokens_rowwise(x_TD)
+          # Combine sizes reuse dispatch tensors (e.g. comb_recv_sizes is
+          # disp_send_sizes), and torch.compile rejects an autograd.Function
+          # that receives the same tensor twice ("duplicate tensor input").
+          size_args = _clone_repeated_tensors(
+              x_TD,
+              [
+                  disp_input_offsets,
+                  disp_send_sizes,
+                  disp_output_offsets,
+                  disp_recv_sizes,
+                  comb_input_offsets,
+                  comb_send_sizes,
+                  comb_output_offsets,
+                  comb_recv_sizes,
+              ],
           )
-      ]
-      with annotate_region(MOE_EP_DISPATCH):
-        routed_input_RD = self._ragged_all_to_all(
-            routed_input_ND.reshape(-1, tile, dim)
-            if tile > 1
-            else routed_input_ND,
-            r_static // tile,
-            *a2a_sizes,
-            pg,
-            fwd_uninitialized_output=uninit_expert_rows,
-            bwd_uninitialized_output=uninit_routed_rows,
-        ).reshape(r_static, dim)
-        row_scale_R = None
-        if self._scale_before_down_proj:
-          row_scale_R = self._ragged_all_to_all(
-              scores_N.reshape(-1, tile),
+          (
+              routed_input_RD,
+              lhs_q_RD,
+              lhs_scale_R,
+              token_indices_experts_sorted_N,
+              topk_scores_experts_sorted_N,
+          ) = _RaggedQuantizedDispatch.apply(
+              x_TD,
+              topk_scores_TK,
+              x_q_TD,
+              x_scale_T,
+              permutation_N,
+              r_static,
+              *size_args,
+              self.ep_mesh,
+              pg,
+              self.top_k,
+              self.bf16_combine,
+              uninit_expert_rows,
+              uninit_routed_rows,
+          )
+          row_scale_R = None
+          if self._scale_before_down_proj:
+            row_scale_R = self._ragged_all_to_all(
+                topk_scores_experts_sorted_N.unsqueeze(-1),
+                r_static,
+                disp_input_offsets,
+                disp_send_sizes,
+                disp_output_offsets,
+                disp_recv_sizes,
+                comb_input_offsets,
+                comb_send_sizes,
+                comb_output_offsets,
+                comb_recv_sizes,
+                pg,
+                fwd_uninitialized_output=uninit_expert_rows,
+                bwd_uninitialized_output=uninit_routed_rows,
+            ).squeeze(-1)
+      else:
+        dim = routed_input_ND.shape[-1]
+        scores_N = topk_scores_experts_sorted_N
+        if tile > 1:
+          routed_input_ND = _PadRows.apply(
+              routed_input_ND, tile_src_P, tile_pos_N
+          )
+          scores_N = _PadRows.apply(scores_N, tile_src_P, tile_pos_N)
+        a2a_sizes = [
+            _in_tiles(t, tile)
+            for t in (
+                disp_input_offsets,
+                disp_send_sizes,
+                disp_output_offsets,
+                disp_recv_sizes,
+                comb_input_offsets,
+                comb_send_sizes,
+                comb_output_offsets,
+                comb_recv_sizes,
+            )
+        ]
+        with annotate_region(MOE_EP_DISPATCH):
+          routed_input_RD = self._ragged_all_to_all(
+              routed_input_ND.reshape(-1, tile, dim)
+              if tile > 1
+              else routed_input_ND,
               r_static // tile,
               *a2a_sizes,
               pg,
               fwd_uninitialized_output=uninit_expert_rows,
               bwd_uninitialized_output=uninit_routed_rows,
-          ).reshape(r_static)
+          ).reshape(r_static, dim)
+          row_scale_R = None
+          if self._scale_before_down_proj:
+            row_scale_R = self._ragged_all_to_all(
+                scores_N.reshape(-1, tile),
+                r_static // tile,
+                *a2a_sizes,
+                pg,
+                fwd_uninitialized_output=uninit_expert_rows,
+                bwd_uninitialized_output=uninit_routed_rows,
+            ).reshape(r_static)
 
     metadata = TpuRaggedDispatchMetadata(
         token_indices_experts_sorted_N=token_indices_experts_sorted_N,
@@ -2364,6 +2667,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         ragged_tile_rows=tile,
         tile_pos_N=tile_pos_N,
         tile_src_P=tile_src_P,
+        lhs_q_RD=lhs_q_RD,
+        lhs_scale_R=lhs_scale_R,
     )
     return routed_input_RD, num_global_tokens_per_local_expert_e, metadata
 

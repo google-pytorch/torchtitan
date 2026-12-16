@@ -49,6 +49,7 @@ def use_expert_parallel(
     roe_sorted_row_scales: bool | None = None,
     router_vpu_gather: bool | None = None,
     quantize_token_all_gather: bool | None = None,
+    quantize_ragged_all_to_all: bool | None = None,
 ) -> None:
   """Configures a MoE model config for expert parallelism on TPU.
 
@@ -126,6 +127,16 @@ def use_expert_parallel(
       ``"ragged_all_to_all"`` raises when the dispatcher is built). Experts
       with ``fp8_w13_fused_lhs_quant`` get a warning: W1/W3 then use the
       gathered rows' per-row scales, not GMM v2's per-512-K-block ones.
+    quantize_ragged_all_to_all: Optional override for quantizing the tokens
+      row-wise to ``float8_e4m3fn`` before the ``ragged_all_to_all`` dispatch
+      and feeding them to the FP8 W1/W3 GEMM
+      (``TpuAllToAllTokenDispatcher.Config.ep_quantize_ragged_all_to_all``).
+      Needs ``use_fp8_grouped_mm`` on the routed experts (raises otherwise)
+      and a ragged transport (an explicit ``"all_to_all"`` or
+      ``"ring_of_experts"`` raises when the dispatcher is built; ``"auto"``
+      warns once if it picks Ring-of-Experts).
+      Experts with ``fp8_w13_fused_lhs_quant`` get the same warning as for
+      ``quantize_token_all_gather``.
   """
   if ep_degree > 1 and router_vpu_gather is not None:
     for _, router, parent, field_name in list(
@@ -224,13 +235,24 @@ def use_expert_parallel(
           derive_kwargs["ep_quantize_token_all_gather"] = (
               quantize_token_all_gather
           )
+        if quantize_ragged_all_to_all is not None:
+          derive_kwargs["ep_quantize_ragged_all_to_all"] = (
+              quantize_ragged_all_to_all
+          )
         ep_dispatcher = torchtitan.config.derive(
             dispatcher,
             TpuAllToAllTokenDispatcher.Config,
             **derive_kwargs,
         )
+        quantized_flag = (
+            "ep_quantize_token_all_gather"
+            if ep_dispatcher.ep_quantize_token_all_gather
+            else "ep_quantize_ragged_all_to_all"
+            if ep_dispatcher.ep_quantize_ragged_all_to_all
+            else None
+        )
         if (
-            ep_dispatcher.ep_quantize_token_all_gather
+            quantized_flag is not None
             and isinstance(parent, TpuRoutedExperts.Config)
             and not (
                 isinstance(parent.inner_experts, TpuGroupedExperts.Config)
@@ -238,26 +260,27 @@ def use_expert_parallel(
             )
         ):
           raise ValueError(
-              "ep_quantize_token_all_gather requires use_fp8_grouped_mm=True"
+              f"{quantized_flag} requires use_fp8_grouped_mm=True"
               " on TpuGroupedExperts"
           )
         if (
-            ep_dispatcher.ep_quantize_token_all_gather
+            quantized_flag is not None
             and isinstance(parent, TpuRoutedExperts.Config)
             and getattr(parent.inner_experts, "fp8_w13_fused_lhs_quant", False)
             and not warned_fused_lhs
         ):
-          # A warning, not an error: the quantized gather already removes the
-          # standalone quantization passes over the routed rows that
+          # A warning, not an error: the quantized dispatch already removes
+          # the standalone quantization passes over the routed rows that
           # fp8_w13_fused_lhs_quant exists to remove, and per-row scales are
           # the FP8 experts' default (fused_lhs_quant=False) numerics. FP8
           # recipes that turn fused_lhs_quant on keep working with the flag.
           warned_fused_lhs = True
           logger.warning(
-              "ep_quantize_token_all_gather with fp8_w13_fused_lhs_quant:"
-              " W1/W3 take the all-gathered e4m3 rows with one scale per row"
-              " (as with fp8_w13_fused_lhs_quant=False) instead of quantizing"
-              " BF16 rows in-kernel with a scale per 512-wide K block."
+              "%s with fp8_w13_fused_lhs_quant: W1/W3 take the dispatched"
+              " e4m3 rows with one scale per row (as with"
+              " fp8_w13_fused_lhs_quant=False) instead of quantizing BF16 rows"
+              " in-kernel with a scale per 512-wide K block.",
+              quantized_flag,
           )
         if isinstance(parent, TpuRoutedExperts.Config) and (
             parent.scale_before_down_proj
@@ -304,6 +327,9 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       router_vpu_gather=getattr(tpu_cfg, "ep_router_vpu_gather", None),
       quantize_token_all_gather=getattr(
           tpu_cfg, "ep_quantize_token_all_gather", None
+      ),
+      quantize_ragged_all_to_all=getattr(
+          tpu_cfg, "ep_quantize_ragged_all_to_all", None
       ),
   )
 

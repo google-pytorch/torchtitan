@@ -29,6 +29,14 @@ from torchtitan.experiments.tpu.distributed import distributed
 from torchtitan.models.common.moe import GroupedExperts
 
 
+class _FakeEpMesh:
+    def __init__(self, size: int):
+        self._size = size
+
+    def size(self):
+        return self._size
+
+
 class _RankHolder(torch.nn.Module):
     """Stands in for the TpuRoutedExperts that owns the EP rank buffer."""
 
@@ -252,6 +260,84 @@ def _test_3d_tokens_match_2d(device, rank, world_size, ep_size, mode, poison):
     torch.testing.assert_close(ds, flat_ds, rtol=0, atol=0)
 
 
+def _test_quantized_ragged_keeps_float8_rows(
+    device, rank, world_size, mode, capacity_factor
+):
+    """``ep_quantize_ragged_all_to_all`` sends float8_e4m3fn rows.
+
+    The quantized dispatch must deliver, next to a storage-free routed
+    carrier, the e4m3 rows and scales of the rows the BF16 dispatch delivers
+    (same routing, same receive layout), with zero rows nobody sends, and the
+    same combine output, token gradients, and routing-score gradients.
+    """
+    from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
+        quantize_tokens_rowwise,
+    )
+
+    tokens, num_experts, top_k, dim = 10, 8, 2, 16
+    torch.manual_seed(42 + rank)
+    x = torch.randn(tokens, dim, device=device).to(torch.bfloat16)
+    scores = torch.rand(tokens, top_k, device=device)
+    if mode == "skewed":
+        expert_ids = torch.randint(0, 2, (tokens, top_k), device=device)
+    else:
+        expert_ids = torch.randint(0, num_experts, (tokens, top_k), device=device)
+    counts = torch.bincount(expert_ids.reshape(-1), minlength=num_experts)
+    torch.manual_seed(100 + rank)
+    grad_out = torch.randn(tokens, dim, device=device).to(torch.bfloat16)
+    torch.manual_seed(200 + rank)
+    fake_expert_scale = torch.randn(
+        world_size * tokens * top_k, dim, device=device
+    ).to(torch.bfloat16)
+
+    def run(quantize):
+        dispatcher = TpuAllToAllTokenDispatcher.Config(
+            num_experts=num_experts,
+            top_k=top_k,
+            ep_transport="ragged_all_to_all",
+            ep_capacity_factor=capacity_factor,
+            ep_quantize_ragged_all_to_all=quantize,
+        ).build()
+        dispatcher.ep_mesh = init_device_mesh(
+            device.type, (world_size,), mesh_dim_names=("ep",)
+        )
+        holder = _RankHolder(rank, device)
+        dispatcher.bind_ep_rank_holder(holder)
+        x_in = x.clone().requires_grad_()
+        scores_in = scores.clone().requires_grad_()
+        routed, counts_e, metadata = dispatcher.dispatch(
+            x_in, scores_in, expert_ids, counts
+        )
+        # Same forward values for combine (so score gradients are non-zero and
+        # directly comparable) while keeping the identity gradient into routed.
+        fake_out = fake_expert_scale[: routed.shape[0]]
+        expert_out = (routed - routed.detach()) + fake_out
+        combined = dispatcher.combine(expert_out, metadata, x_in)
+        combined.backward(grad_out)
+        return routed, counts_e, metadata, combined, x_in.grad, scores_in.grad
+
+    ref_routed, ref_counts, _, ref_combined, ref_dx, ref_ds = run(False)
+    routed, counts_e, metadata, combined, dx, ds = run(True)
+    torch.testing.assert_close(counts_e, ref_counts, rtol=0, atol=0)
+    assert routed.shape == ref_routed.shape, (routed.shape, ref_routed.shape)
+    assert routed.stride() == (0, 0), routed.stride()
+    rows_q, rows_scale = metadata.lhs_q_RD, metadata.lhs_scale_R
+    assert rows_q.dtype == torch.float8_e4m3fn, rows_q.dtype
+    assert rows_q.shape == ref_routed.shape
+    valid = int(counts_e.sum().item())
+    want_q, want_scale = quantize_tokens_rowwise(ref_routed[:valid])
+    q_bytes = rows_q.view(torch.uint8)
+    assert torch.equal(q_bytes[:valid], want_q.view(torch.uint8))
+    torch.testing.assert_close(
+        rows_scale[:valid, 0], want_scale, rtol=0, atol=0
+    )
+    assert bool((q_bytes[valid:] == 0).all())
+    assert bool((rows_scale[valid:] == 0).all())
+    torch.testing.assert_close(combined, ref_combined, rtol=0, atol=0)
+    torch.testing.assert_close(dx, ref_dx, rtol=0, atol=0)
+    torch.testing.assert_close(ds, ref_ds, rtol=0, atol=0)
+
+
 class RaggedEpDispatcherDistributedTest(parameterized.TestCase):
 
     @parameterized.parameters(
@@ -265,6 +351,39 @@ class RaggedEpDispatcherDistributedTest(parameterized.TestCase):
             ep_size,
             mode,
         )
+
+    @parameterized.parameters(
+        (2, "random", None), (2, "skewed", None), (4, "random", None),
+        (2, "skewed", 1.0),
+    )
+    def test_quantized_ragged_keeps_float8_rows(
+        self, ep_size, mode, capacity_factor
+    ):
+        distributed.run_distributed(
+            ep_size,
+            device_type.AcceleratorDeviceType.CPU,
+            _test_quantized_ragged_keeps_float8_rows,
+            mode,
+            capacity_factor,
+        )
+
+    def test_quantized_ragged_rejects_3d_tokens(self):
+        dispatcher = TpuAllToAllTokenDispatcher.Config(
+            num_experts=8,
+            top_k=2,
+            ep_transport="ragged_all_to_all",
+            ragged_3d_tokens=True,
+            ep_quantize_ragged_all_to_all=True,
+        ).build()
+        dispatcher.ep_mesh = _FakeEpMesh(2)
+        holder = _RankHolder(0)
+        dispatcher.bind_ep_rank_holder(holder)
+        x = torch.randn(4, 128)
+        ids = torch.randint(0, 8, (4, 2))
+        with self.assertRaisesRegex(NotImplementedError, "ragged_3d_tokens"):
+            dispatcher.dispatch(
+                x, torch.rand(4, 2), ids, torch.bincount(ids.reshape(-1), minlength=8)
+            )
 
     def test_config_rejects_unknown_transport(self):
         with self.assertRaisesRegex(ValueError, "ep_transport must be"):

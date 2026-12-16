@@ -406,6 +406,7 @@ def _indexer_score_chunk_kernel(
     bkv: int,
     causal: bool,
     has_k_scale: bool,
+    use_transposed_w: bool,
 ) -> None:
   """Computes one ``[bq, bkv]`` causal+doc masked Lightning Indexer score tile."""
   if has_k_scale:
@@ -421,31 +422,53 @@ def _indexer_score_chunk_kernel(
   @pl.when(active)
   def _compute():
     k_tile = k_ref[...]
-    w_tile = w_ref[...].astype(jnp.float32)
-    w_iota = lax.broadcasted_iota(jnp.int32, w_tile.shape, 1)
     prec = lax.Precision.HIGHEST if k_tile.dtype == jnp.float32 else None
 
-    # Dual accumulators let Mosaic overlap both TPU7x MXUs across heads.
-    acc0 = jnp.zeros((bq, bkv), dtype=jnp.float32)
-    acc1 = jnp.zeros((bq, bkv), dtype=jnp.float32)
-    for h in range(h_idx):
-      q_h = q_ref[:, h * d_idx : (h + 1) * d_idx]
-      logits_h = lax.dot_general(
-          q_h,
-          k_tile,
-          (((1,), (1,)), ((), ())),
-          precision=prec,
-          preferred_element_type=jnp.float32,
-      )  # [bq, bkv]
-      term = _column(w_tile, h, w_iota) * jnp.maximum(
-          logits_h, jnp.float32(0.0)
-      )
-      if (h & 1) == 0:
-        acc0 = acc0 + term
-      else:
-        acc1 = acc1 + term
+    if use_transposed_w:
+      # Compute transposed [bkv, bq] scores so w_ref[h] ([1, bq]) is directly
+      # lane-aligned (eliminating H cross-lane _column reductions) and pay only
+      # one [bkv, bq] -> [bq, bkv] transpose after accumulating all H heads.
+      acc0 = jnp.zeros((bkv, bq), dtype=jnp.float32)
+      acc1 = jnp.zeros((bkv, bq), dtype=jnp.float32)
+      for h in range(h_idx):
+        q_h = q_ref[:, h * d_idx : (h + 1) * d_idx]
+        logits_t = lax.dot_general(
+            k_tile,
+            q_h,
+            (((1,), (1,)), ((), ())),
+            precision=prec,
+            preferred_element_type=jnp.float32,
+        )  # [bkv, bq]
+        term = w_ref[h] * jnp.maximum(logits_t, jnp.float32(0.0))
+        if (h & 1) == 0:
+          acc0 = acc0 + term
+        else:
+          acc1 = acc1 + term
+      score_tile = (acc0 + acc1).T  # [bq, bkv]
+    else:
+      w_tile = w_ref[...].astype(jnp.float32)
+      w_iota = lax.broadcasted_iota(jnp.int32, w_tile.shape, 1)
+      # Dual accumulators let Mosaic overlap both TPU7x MXUs across heads.
+      acc0 = jnp.zeros((bq, bkv), dtype=jnp.float32)
+      acc1 = jnp.zeros((bq, bkv), dtype=jnp.float32)
+      for h in range(h_idx):
+        q_h = q_ref[:, h * d_idx : (h + 1) * d_idx]
+        logits_h = lax.dot_general(
+            q_h,
+            k_tile,
+            (((1,), (1,)), ((), ())),
+            precision=prec,
+            preferred_element_type=jnp.float32,
+        )  # [bq, bkv]
+        term = _column(w_tile, h, w_iota) * jnp.maximum(
+            logits_h, jnp.float32(0.0)
+        )
+        if (h & 1) == 0:
+          acc0 = acc0 + term
+        else:
+          acc1 = acc1 + term
+      score_tile = acc0 + acc1
 
-    score_tile = acc0 + acc1
     if has_k_scale:
       assert k_scale_ref is not None
       score_tile = score_tile * k_scale_ref[...]
@@ -483,11 +506,15 @@ def _select_score_bq(
   bq = (bq // min_sublanes) * min_sublanes
   while bq >= min_sublanes:
     if t % bq == 0:
+      use_transposed_w = (bq % LANES == 0) and (bkv % LANES == 0)
+      # (h_idx, 1, bq) VMEM pads the singleton sublane dim to 8 sublanes.
+      w_bytes = (2 * h_idx * 8 * bq * 4) if use_transposed_w else (2 * bq * h_idx * 4)
+      tile_mult = 6 if use_transposed_w else 5
       vmem_est = (
           2 * bq * h_idx * d_idx * itemsize
-          + 2 * bq * h_idx * 4
+          + w_bytes
           + 2 * bkv * d_idx * itemsize
-          + 5 * bq * bkv * 4
+          + tile_mult * bq * bkv * 4
       )
       if vmem_est <= vmem_limit_bytes:
         return bq
@@ -556,9 +583,17 @@ def indexer_score_chunk_pallas(
     hi = qt[qi * _Q_FIELDS + _Q_HI_KV]
     return jnp.where(live, kj, jnp.where(kj > hi, hi, lo))
 
+  use_transposed_w = (bq % LANES == 0) and (bkv % LANES == 0)
+  if use_transposed_w:
+    w_in = jnp.swapaxes(w_chunk_2d.astype(jnp.float32), 0, 1)[:, None, :]
+    w_spec = pl.BlockSpec((h_idx, 1, bq), lambda qi, kj, *_: (0, 0, qi))
+  else:
+    w_in = w_chunk_2d.astype(jnp.float32)
+    w_spec = pl.BlockSpec((bq, h_idx), lambda qi, kj, *_: (qi, 0))
+
   in_specs: list[Any] = [
       pl.BlockSpec((bq, h_idx * d_idx), lambda qi, kj, *_: (qi, 0)),
-      pl.BlockSpec((bq, h_idx), lambda qi, kj, *_: (qi, 0)),
+      w_spec,
       pl.BlockSpec((bq, 1), lambda qi, kj, *_: (qi, 0)),
       pl.BlockSpec((bq, 1), lambda qi, kj, *_: (qi, 0)),
       pl.BlockSpec((bkv, d_idx), lambda qi, kj, qt, kt: (_kv_idx(qi, kj, qt, kt), 0)),
@@ -589,6 +624,7 @@ def indexer_score_chunk_pallas(
       bkv=bkv,
       causal=causal,
       has_k_scale=has_k_scale,
+      use_transposed_w=use_transposed_w,
   )
 
   if vmem_limit_bytes is None:
@@ -611,7 +647,7 @@ def indexer_score_chunk_pallas(
       q_table,
       kv_table,
       q_chunk_2d,
-      w_chunk_2d,
+      w_in,
       seg_q_col,
       pos_q_col,
       k_seq,

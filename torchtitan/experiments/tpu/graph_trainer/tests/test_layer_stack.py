@@ -338,7 +338,8 @@ class TestLayerStack(unittest.TestCase):
         """
         holder = getattr(_build(stacked=True), STACK_ATTR)
         for name, stack in holder.named_parameters(recurse=False):
-            self.assertEqual(stack.placements, (Shard(1),), name)
+            expected_dim = 2 if "__w13__" in name else 1
+            self.assertEqual(stack.placements, (Shard(expected_dim),), name)
 
     def test_forward_matches_unrolled(self):
         model = _build(stacked=False)

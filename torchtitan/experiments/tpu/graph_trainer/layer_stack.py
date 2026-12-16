@@ -544,16 +544,26 @@ def _bind_ep_load_stat_buffers(
     params: dict[str, torch.Tensor],
     device: torch.device,
     dtype: torch.dtype,
+    template: nn.Module,
 ) -> tuple[dict[str, torch.Tensor], list[torch.Tensor]]:
     """Allocates fresh per-MoE sink buffers and binds them into ``params``.
 
     A scan body may only write tensors it allocated itself; passing a fresh
     buffer through ``functional_call`` lets ``TpuRoutedExperts`` record its
-    ``[routed, balanced]`` counts without mutating any captured module.
-    The buffers start at -1, so a layer that never records stays negative
-    and the trainer rejects it instead of logging a factor of 0.
+    ``[routed, balanced]`` counts (plus its per-expert route counts, when it
+    collects them: ``ep_load_stats_width``) without mutating any captured
+    module. The buffers start at -1, so a layer that never records stays
+    negative and the trainer rejects it instead of logging a factor of 0.
     """
-    bufs = [torch.full((2,), -1, dtype=dtype, device=device) for _ in paths]
+    bufs = [
+        torch.full(
+            (template.get_submodule(path).ep_load_stats_width,),
+            -1,
+            dtype=dtype,
+            device=device,
+        )
+        for path in paths
+    ]
     if not bufs:
         return params, bufs
     merged = dict(params)
@@ -692,7 +702,9 @@ def _run_moe_pipelined_layers(
             if metas_sc_tc is not None:
                 layer_stats.append(
                     routed.ep_load_stats_from_metadata(
-                        metas_sc_tc, normed_a.numel() // normed_a.shape[-1]
+                        metas_sc_tc,
+                        normed_a.numel() // normed_a.shape[-1],
+                        counts_a + counts_b,
                     )
                 )
             if plan.barriers > 0:
@@ -765,6 +777,7 @@ def _run_moe_pipelined_layers(
                     routed.ep_load_stats_from_metadata(
                         [disp_a0[2], disp_a1[2], disp_b0[2], disp_b1[2]],
                         na0.numel() // na0.shape[-1],
+                        counts_a + counts_b,
                     )
                 )
             pending_b = (routed, h_b0, out_b1, disp_b1[2], nb1, bb1)
@@ -807,6 +820,7 @@ def _run_moe_pipelined_layers(
                 routed.ep_load_stats_from_metadata(
                     [disp_a[2], disp_b[2]],
                     normed_a.numel() // normed_a.shape[-1],
+                    counts_a + counts_b,
                 )
             )
         pending_b = (routed, None, routed_out_b, disp_b[2], normed_b, base_b)
@@ -1686,6 +1700,7 @@ class LayerStack:
                         layer_params,
                         carry.device,
                         load_dtype,
+                        template,
                     )
                     period_bufs.extend(pos_bufs)
                 carry = functional_call(
@@ -1713,7 +1728,7 @@ class LayerStack:
                     )
                     rows_stats.append(row_stats)
                 self._last_ep_load_stats_L2 = torch.stack(rows_stats).reshape(
-                    -1, 2
+                    -1, rows_stats[0].shape[-1]
                 )
                 return h
             for row in range(self.n_rows):
@@ -1757,7 +1772,9 @@ class LayerStack:
                 scan_body, h, xs, frozenset(save_regions)
             )
         if has_load_stats:
-            self._last_ep_load_stats_L2 = ys.reshape(-1, 2).to(torch.int32)
+            self._last_ep_load_stats_L2 = ys.reshape(-1, ys.shape[-1]).to(
+                torch.int32
+            )
         return carry
 
     def _plan_periodic_prequantized_gathers(self, templates, layer_shapes):
@@ -2023,7 +2040,7 @@ class LayerStack:
                 return pipelined_out
             if has_load_stats:
                 params, bufs = _bind_ep_load_stat_buffers(
-                    load_stat_paths, params, carry.device, load_dtype
+                    load_stat_paths, params, carry.device, load_dtype, template
                 )
                 out = functional_call(template, params, (carry, *args), kwargs)
                 return out, torch.stack(bufs)
@@ -2126,9 +2143,9 @@ class LayerStack:
                 for layer, row in zip(self.layers.values(), rows, strict=True):
                     layer.get_buffer(name).add_(row)
             if stats_ys is not None:
-                self._last_ep_load_stats_L2 = stats_ys.reshape(-1, 2).to(
-                    torch.int32
-                )
+                self._last_ep_load_stats_L2 = stats_ys.reshape(
+                    -1, stats_ys.shape[-1]
+                ).to(torch.int32)
             return carry
 
         stacks = {
@@ -2149,7 +2166,9 @@ class LayerStack:
                 h, row_stats = h
                 rows_stats.append(row_stats)
         if has_load_stats:
-            self._last_ep_load_stats_L2 = torch.stack(rows_stats).reshape(-1, 2)
+            self._last_ep_load_stats_L2 = torch.stack(rows_stats).reshape(
+                -1, rows_stats[0].shape[-1]
+            )
         return h
 
 

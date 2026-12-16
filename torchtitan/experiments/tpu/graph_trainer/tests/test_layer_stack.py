@@ -3162,6 +3162,7 @@ class TestScanEpLoadStats(unittest.TestCase):
         class _SimpleRouter(nn.Module):
             def __init__(self):
                 super().__init__()
+                self.num_experts = num_experts
                 self.gate = nn.Linear(dim, num_experts, bias=False)
 
             def forward(
@@ -3177,8 +3178,9 @@ class TestScanEpLoadStats(unittest.TestCase):
                 scores, ids = torch.topk(
                     torch.softmax(logits, dim=-1), top_k, dim=-1
                 )
-                counts = _tokens_per_expert(ids, num_experts)
-                return scores, ids, counts
+                # No routing map: `MoE.forward` counts the routes per expert
+                # from the ids (`_tokens_per_expert`).
+                return scores, ids, None
 
         class _StockMoeWrapper(MoE):
             def __init__(self, hidden_dim: int):
@@ -3573,6 +3575,109 @@ class TestScanEpLoadStats(unittest.TestCase):
         finally:
             torch._dynamo.reset()
             dynamo_config.skip_fwd_side_effects_in_bwd_under_checkpoint = (
+                prev_skip
+            )
+
+    def test_ep_expert_counts_in_every_scan_body(self):
+        """``expert_counts=True`` appends each layer's routes per expert.
+
+        Segmented and periodic scans, the unscanned stack loop and the
+        2-microbatch pipeline (modes 1/2/3, which sum both microbatches'
+        router counts) all return the unstacked layers' rows bit for bit:
+        ``[routed, balanced]`` as without counts, then ``E`` counts summing to
+        the layer's ``tokens * top_k`` routes.
+        """
+        from torchtitan.experiments.tpu.components.token_dispatcher import (
+            collect_ep_load_stat_tensors,
+            configure_ep_load_stats,
+        )
+
+        num_experts, top_k = 4, 2
+        prev_skip = (
+            torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint
+        )
+        torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
+        cases = [
+            # (name, layer_specs, segments, x shape, stock MoE, pipeline mode)
+            ("segmented", [("dense", 12), ("moe", 12), ("moe", 12)], (1, 2),
+             (16, 8), False, "0"),
+            ("periodic", [("dense", 8), ("moe", 12), ("dense", 8), ("moe", 12)],
+             (4,), (16, 8), False, "0"),
+        ] + [
+            (f"pipeline{mode}", [("moe", 8), ("moe", 12), ("moe", 8), ("moe", 12)],
+             (4,), (4, 4, 8), True, mode)
+            for mode in ("1", "2", "3")
+        ]
+        try:
+            for name, specs, segments, shape, stock, mode in cases:
+                torch._dynamo.reset()
+                torch.manual_seed(404)
+                x_base = torch.randn(*shape)
+                grad_out = torch.randn(*shape)
+                num_tokens = x_base.numel() // x_base.shape[-1]
+                n_moe = sum(kind == "moe" for kind, _ in specs)
+                with patch.dict(
+                    os.environ,
+                    {
+                        "TT_SCAN_MOE_PIPELINE": mode,
+                        "TT_SCAN_MOE_PIPELINE_BARRIERS": "0",
+                    },
+                ):
+                    unstacked, stacked, scanned = self._build_scan_decoder_pair(
+                        specs,
+                        segment_lengths=segments,
+                        num_experts=num_experts,
+                        top_k=top_k,
+                        use_stock_moe=stock,
+                    )
+                    rows = {}
+                    for label, m in (
+                        ("unstacked", unstacked),
+                        ("stacked", stacked),
+                        ("scanned", scanned),
+                    ):
+                        for counts in (False, True):
+                            self.assertTrue(
+                                configure_ep_load_stats(
+                                    [m], enabled=True, expert_counts=counts
+                                )
+                            )
+                            x = x_base.clone().requires_grad_(True)
+                            (m(x) * grad_out).sum().backward()
+                            (rows[label, counts],) = collect_ep_load_stat_tensors(
+                                [m]
+                            )
+                msg = name
+                ref = rows["unstacked", True]
+                self.assertEqual(ref.shape, (n_moe, 2 + num_experts), msg=msg)
+                self.assertEqual(
+                    ref[:, 2:].sum(dim=1).tolist(),
+                    [num_tokens * top_k] * n_moe,
+                    msg=msg,
+                )
+                for label in ("unstacked", "stacked", "scanned"):
+                    with_counts = rows[label, True]
+                    self.assertEqual(with_counts.dtype, torch.int32, msg=msg)
+                    self.assertEqual(
+                        with_counts[:, :2].tolist(),
+                        rows[label, False].tolist(),
+                        msg=f"{msg} {label}",
+                    )
+                    if mode == "0":
+                        # Pipelined scans balance per microbatch; compare the
+                        # counts only.
+                        self.assertEqual(
+                            with_counts.tolist(), ref.tolist(), msg=f"{msg} {label}"
+                        )
+                    else:
+                        self.assertEqual(
+                            with_counts[:, 2:].tolist(),
+                            ref[:, 2:].tolist(),
+                            msg=f"{msg} {label}",
+                        )
+        finally:
+            torch._dynamo.reset()
+            torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = (
                 prev_skip
             )
 

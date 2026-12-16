@@ -639,6 +639,9 @@ def _deepseek_v3_scan_ep(
   tpu = config.tpu_config
   tpu.ep_transport = "ring_of_experts"
   tpu.ep_capacity_factor = 2.0
+  # The drop counter is off under scan; this logs each MoE layer's required
+  # capacity factor, the only signal that the 2.0 cap drops routes.
+  tpu.log_required_ep_capacity_factor = True
   tpu.ep_token_chunks = 2
   tpu.ep_roe_3d_tokens = True
   tpu.ep_chunk_dw_fp32 = False

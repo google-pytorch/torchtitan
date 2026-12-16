@@ -3466,7 +3466,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     self.assertLen(trainer._trace_cache, 4)
 
   def test_forward_step_traces_in_eval_mode_without_training_side_effects(self) -> None:
-    """The forward graph is traced in eval mode and without EP drop stats; flags are restored."""
+    """The forward graph is traced in eval mode and without EP step stats; flags are restored."""
 
     class TrainingOnlyCounter(nn.Module):
       """Like the MoE router: a load-balancing counter updated only in training mode."""
@@ -3476,10 +3476,13 @@ class ForeachGradAccumulationTest(absltest.TestCase):
         self.proj = nn.Linear(4, 3, bias=False)
         self.register_buffer("tokens_seen", torch.zeros(()))
         self.collect_ep_drop_stats = True
-        self.seen_flags: list[tuple[bool, bool]] = []
+        self.collect_ep_load_stats = True
+        self.seen_flags: list[tuple[bool, bool, bool]] = []
 
       def forward(self, x):
-        self.seen_flags.append((self.training, self.collect_ep_drop_stats))
+        self.seen_flags.append(
+            (self.training, self.collect_ep_drop_stats, self.collect_ep_load_stats)
+        )
         if self.training:
           with torch.no_grad():
             self.tokens_seen.add_(x.shape[0])
@@ -3513,9 +3516,10 @@ class ForeachGradAccumulationTest(absltest.TestCase):
       trainer._make_fx_forward_step(model, x, y, vt, {}, loss_fn=log_prob_loss, cache_tag="lp")
       self.assertEqual(model.training, caller_mode == "train")  # caller's mode restored
       self.assertTrue(model.collect_ep_drop_stats)
-    # Traced once, in eval mode with drop stats off; the cached graph serves both
-    # caller modes, and the training-only counter was never updated.
-    self.assertEqual(model.seen_flags, [(False, False)])
+      self.assertTrue(model.collect_ep_load_stats)
+    # Traced once, in eval mode with drop and load stats off; the cached graph
+    # serves both caller modes, and the training-only counter was never updated.
+    self.assertEqual(model.seen_flags, [(False, False, False)])
     self.assertLen(trainer._trace_cache, 1)
     self.assertEqual(float(model.tokens_seen), 0.0)
     torch.testing.assert_close(trainer.last_loss_metrics["out"], model.proj(x).detach())

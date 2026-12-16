@@ -124,35 +124,40 @@ def forward_cache_key(cache_tag: Any, input_key: Any) -> Any:
 
 @contextlib.contextmanager
 def _forward_only_trace_mode(model: nn.Module) -> Iterator[None]:
-    """Trace a forward-only graph in eval mode and without EP drop-stat collection.
+    """Trace a forward-only graph in eval mode and without EP step-stat collection.
 
     Eval mode, as TorchTitan's validator runs forward-only passes: a forward-only
     pass has no backward or optimizer step, so the training-only bookkeeping that
     modules run when ``training`` is set (the MoE router's load-balancing counter
     and aux loss, QK-clip statistics, the scanned layer stack's gradient checks,
-    and module attributes those branches set) must not be traced. EP drop stats
-    are recorded whenever ``collect_ep_drop_stats`` is set, whatever the mode, and
-    would leave trace-time tensors on the modules, so that is turned off too. Both
-    are restored right after tracing; the traced graph does not read them at run
-    time, so the forward graph is the same whatever the caller's
-    ``model.training``. Models whose training-mode forward computes differently
+    and module attributes those branches set) must not be traced. EP drop and
+    load stats are recorded whenever ``collect_ep_drop_stats`` /
+    ``collect_ep_load_stats`` is set, whatever the mode, and would leave
+    trace-time tensors on the modules (and a load-stats scan output), so those
+    are turned off too. All are restored right after tracing; the traced graph
+    does not read them at run time, so the forward graph is the same whatever
+    the caller's ``model.training``. Models whose training-mode forward computes differently
     (e.g. Kimi K3's quantile-balanced router, dropout) produce eval-mode outputs.
     """
     modules = list(model.modules())
     training = [module.training for module in modules]
-    drop_stat_modules = [
-        module for module in modules if getattr(module, "collect_ep_drop_stats", False)
+    stat_flags = ("collect_ep_drop_stats", "collect_ep_load_stats")
+    stat_modules = [
+        (module, flag)
+        for module in modules
+        for flag in stat_flags
+        if getattr(module, flag, False)
     ]
     try:
         model.eval()
-        for module in drop_stat_modules:
-            module.collect_ep_drop_stats = False
+        for module, flag in stat_modules:
+            setattr(module, flag, False)
         yield
     finally:
         for module, was_training in zip(modules, training):
             module.training = was_training
-        for module in drop_stat_modules:
-            module.collect_ep_drop_stats = True
+        for module, flag in stat_modules:
+            setattr(module, flag, True)
 
 
 def _leaf_cache_signature(leaf: Any) -> Any:

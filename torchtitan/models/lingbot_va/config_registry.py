@@ -4,6 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import os
+
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.loss import MSELoss
 from torchtitan.components.optimizer import default_adamw, LRSchedulersContainer
@@ -62,7 +64,8 @@ def lingbot_va_robotwin() -> LingBotVATrainer.Config:
     batch of 32 to 64, reached with
     ``--lingbot_va.gradient_accumulation_steps``.
     """
-    transformer_path = "assets/hf/lingbot-va-base/transformer"
+    # The checkpointer requires an absolute path (or a remote URI).
+    transformer_path = os.path.abspath("assets/hf/lingbot-va-base/transformer")
     return LingBotVATrainer.Config(
         hf_assets_path=transformer_path,
         loss=MSELoss.Config(),

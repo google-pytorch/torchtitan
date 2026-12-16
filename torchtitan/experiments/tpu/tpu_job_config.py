@@ -4,9 +4,10 @@ import dataclasses
 from typing import Literal
 
 import torchtitan.config
-from torchtitan.experiments.tpu.goodput import config as goodput_config
 from torchtitan.experiments.tpu import tpu_flags
+from torchtitan.experiments.tpu.checkpointer import mtc_config
 from torchtitan.experiments.tpu.distributed.cp_attention import validate_tpu_context_parallel
+from torchtitan.experiments.tpu.goodput import config as goodput_config
 import torchtitan.trainer
 
 
@@ -401,6 +402,9 @@ class TPUTrainerConfig(BaseTPUTrainerConfig):
   goodput: goodput_config.GoodputConfig = dataclasses.field(
       default_factory=goodput_config.GoodputConfig
   )
+  mtc: mtc_config.MTCConfig = dataclasses.field(
+      default_factory=mtc_config.MTCConfig
+  )
 
   def __post_init__(self):
     super(TPUTrainerConfig, self).__post_init__()
@@ -432,3 +436,4 @@ class TPUTrainerConfig(BaseTPUTrainerConfig):
     # configuration (i.e. --job.dump_folder=...) to override this parameter.
     if not self.dump_folder:
       self.dump_folder = "/tmp/outputs"
+    self.mtc.validate(self.checkpoint, parallelism_config=self.parallelism)

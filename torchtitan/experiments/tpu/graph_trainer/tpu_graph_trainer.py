@@ -46,6 +46,7 @@ from torchtitan.experiments.graph_trainer.configs import (
 )
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 from torchtitan.experiments.tpu import goodput
+from torchtitan.experiments.tpu.checkpointer import mtc_dcp
 from torchtitan.experiments.tpu import workarounds
 from torchtitan.experiments.tpu.compiled_optimizers.separate_graph import (
     apply_compiled_optimizer,
@@ -385,7 +386,10 @@ class TpuGraphTrainer(GraphTrainer):
 
         set_global_vocab_size(config.loss, config.model_spec.model)
 
-        super().__init__(config)
+        with mtc_dcp.defer_checkpointer_if_mtc(config) as mtc_enabled:
+            super().__init__(config)
+        if mtc_enabled:
+            mtc_dcp.build_trainer_mtc_checkpointer(self)
 
         # Trace cache for aot_fx_trace: _trace_cache_key(...) -> traced step, at
         # most compile.max_traced_shapes entries. XLA compiles static shapes, so

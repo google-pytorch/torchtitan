@@ -57,6 +57,7 @@ from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_s
 from torchtitan.experiments.tpu import qwen3_5 as tpu_qwen3_5
 from torchtitan.models import qwen3 as qwen3_models
 from torchtitan.models.common import CosSinRoPE
+from torchtitan.models.common.attention import segment_ids_from_positions
 from torchtitan.models.common.config_utils import make_aux_loss_config
 from torchtitan.models.deepseek_v3 import model_registry as deepseek_v3_registry
 from torchtitan.models.llama3 import model_registry
@@ -1352,13 +1353,6 @@ class TestQwen35(unittest.TestCase):
                     msg=f"layers.{i}.{name}",
                 )
 
-    def test_cp_is_refused(self):
-        stacked = _build(stacked=True, config=self._config())
-        tokens = torch.randint(0, stacked.config.vocab_size, (TOKENS,))
-        positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
-        with self.assertRaises(NotImplementedError):
-            stacked(tokens, positions=positions, cp_full_positions=positions)
-
     def test_padding_mask_reaches_the_stacked_layers(self):
         """Every batch carries a padding mask, so stacking must take one.
 
@@ -1388,6 +1382,46 @@ class TestQwen35(unittest.TestCase):
         for got in seen:
             self.assertIsNotNone(got)
             torch.testing.assert_close(got, padding_mask)
+
+    def test_cp_inputs_reach_the_stacked_layers(self):
+        """Every stacked layer gets the CP inputs by keyword, as in the loop.
+
+        Without them the CP layers all-gather positions in every layer, with
+        the same result, so a parity test would not catch a dropped input.
+        """
+        stacked = _build(stacked=True, config=self._config())
+        self.assertEqual(stacked.layers.stacks[0].period, 4)
+        seen = []
+
+        def record_and_drop(module, args, kwargs):
+            # Records the CP inputs, then drops them: these layers are not
+            # the CP ones, whose inner modules take them.
+            del module
+            seen.append(
+                (kwargs.pop("full_positions"), kwargs.pop("full_segment_ids"))
+            )
+            return args, kwargs
+
+        for layer in stacked.layers.values():
+            layer.register_forward_pre_hook(record_and_drop, with_kwargs=True)
+
+        tokens = torch.randint(0, stacked.config.vocab_size, (TOKENS,))
+        positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
+        # Its own tensor, so forwarding `positions` in its place fails.
+        cp_full_positions = positions.clone()
+        segment_ids = segment_ids_from_positions(positions)
+        with set_unflatten_seq_len(SEQ_LEN):
+            stacked(
+                tokens,
+                positions=positions,
+                cp_full_positions=cp_full_positions,
+                cp_full_segment_ids=segment_ids,
+            )
+
+        self.assertEqual(len(seen), len(stacked.layers))
+        for full_positions, full_segment_ids in seen:
+            self.assertIs(full_positions, cp_full_positions)
+            self.assertIs(full_segment_ids, segment_ids)
 
 
 class TestPrequantizedScanBody(unittest.TestCase):
@@ -1906,6 +1940,48 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                     [block_cls(8, override_moe_fwd=True)], x, ()
                 )
             )
+
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_cp_inputs_disable_moe_pipeline(self):
+        """Qwen3.5's whole-sequence CP inputs cannot be split: gate it off.
+
+        Under CP 2 this rank holds ``TOKENS`` of ``2 * TOKENS`` tokens; each
+        microbatch would get all of them.
+        """
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+        )
+
+        block_cls = self._make_generic_moe_block_cls()
+        x = torch.randn(TOKENS, 8)
+        positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
+        full_positions = torch.arange(SEQ_LEN).repeat(2 * TOKENS // SEQ_LEN)
+        cp_inputs = {
+            "full_positions": full_positions,
+            "full_segment_ids": segment_ids_from_positions(full_positions),
+        }
+        with (
+            set_unflatten_seq_len(SEQ_LEN),
+            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "1"}),
+        ):
+            # Without CP, TpuQwen35Model.forward passes both as None.
+            self.assertIsNotNone(
+                _prepare_moe_pipeline(
+                    [block_cls(8)],
+                    x,
+                    (None, positions),
+                    dict.fromkeys(cp_inputs),
+                )
+            )
+            # Each alone, and both together as Qwen3.5 passes them.
+            for names in (*((name,) for name in cp_inputs), tuple(cp_inputs)):
+                kwargs = {name: cp_inputs[name] for name in names}
+                self.assertIsNone(
+                    _prepare_moe_pipeline(
+                        [block_cls(8)], x, (None, positions), kwargs
+                    ),
+                    msg=names,
+                )
 
     @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
     def test_pipeline_safety_guards(self):

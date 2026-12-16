@@ -1206,11 +1206,14 @@ class TestDeepSeekV3(unittest.TestCase):
                 want = param.grad.to_local()
                 # The routed experts sit on the segment's expert holder.
                 holder = stack.holder_of(name)
-                got = holder._parameters[name.replace(".", "__")].grad[row]
+                grad = holder._parameters[name.replace(".", "__")].grad
                 if not want.any():
-                    # V3.2's untrained indexer: zero, not merely close.
-                    torch.testing.assert_close(got.to_local(), want)
+                    # V3.2's untrained indexer: zero, not merely close. The
+                    # stacked loop never touches it, so its .grad stays None.
+                    if grad is not None:
+                        torch.testing.assert_close(grad[row].to_local(), want)
                     continue
+                got = grad[row]
                 error = ((got.to_local() - want).norm() / want.norm()).item()
                 self.assertLess(error, grad_bound, f"layers.{key}.{name}")
 

@@ -553,16 +553,19 @@ def deepseek_v3_671b_fsdp_scan_4x8x8() -> TpuGraphTrainer.Config:
   return config
 
 
-def _use_mla_splash_kernel(config: TPUTrainerConfig) -> None:
+def _use_mla_splash_kernel(
+    config: TPUTrainerConfig, save_output_fp8: bool = False
+) -> None:
   """Run MLA attention on the packed-q MLA Splash kernel (TpuMLAAttention).
 
   The kernel reads ``wq_b`` / ``wkv_b`` outputs as they are and ropes q_pe
   in VMEM, so the q/k concat, k_pe broadcast and [B, H, S, D] transposes the
   Tokamax path needs are gone. Same parameters and state dict.
+  ``save_output_fp8``: see ``TpuMLAAttention.Config``.
   """
   assert config.model_spec is not None
   config.model_spec.model = TpuMLAAttentionConverter(
-      TpuMLAAttentionConverter.Config()
+      TpuMLAAttentionConverter.Config(save_output_fp8=save_output_fp8)
   ).convert(config.model_spec.model)
 
 
@@ -573,8 +576,57 @@ def deepseek_v3_671b_proxy_scan_mla() -> TpuGraphTrainer.Config:
   return config
 
 
+def deepseek_v3_671b_proxy_scan_mla_attn_fp8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_scan_mla`` saving the attention output in e4m3.
+
+  Each layer keeps the MLA kernel's output (e4m3, one scale per token and
+  head) and LSE for backward instead of replaying the Splash forward; the rest
+  of the layer is still recomputed from its offloaded input.
+  """
+  config = deepseek_v3_671b_proxy_scan()
+  _use_mla_splash_kernel(config, save_output_fp8=True)
+  config.compile.memory_policy = "tpu_selective_and_offload"
+  config.compile.save_regions = ("attention.inner_attention",)
+  return config
+
+
 def deepseek_v3_671b_fsdp_scan_4x8x8_mla() -> TpuGraphTrainer.Config:
   """``deepseek_v3_671b_fsdp_scan_4x8x8`` with the MLA Splash kernel."""
   config = deepseek_v3_671b_fsdp_scan_4x8x8()
   _use_mla_splash_kernel(config)
+  return config
+
+
+def graph_trainer_deepseek_v3_debugmodel_tokamax_no_aux_loss() -> (
+    TpuGraphTrainer.Config
+):
+  """``graph_trainer_deepseek_v3_debugmodel_tokamax`` without the router aux loss.
+
+  The layer-loop reference for ``graph_trainer_deepseek_v3_debugmodel_tokamax_scan``,
+  which has to drop the loss, so both train on the same objective.
+  """
+  config = graph_trainer_deepseek_v3_debugmodel_tokamax()
+  # The aux loss enters `spmd_local_context("dp")` (models/common/moe.py),
+  # which pushes onto a module-level mesh stack: a side effect a scan body
+  # rejects, with or without CP. The 671B scan recipes drop it too
+  # (`_set_moe_to_deepseek_v3_routing`).
+  for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config):
+    moe.router.aux_loss = None
+  return config
+
+
+def graph_trainer_deepseek_v3_debugmodel_tokamax_scan() -> (
+    TpuGraphTrainer.Config
+):
+  """``graph_trainer_deepseek_v3_debugmodel_tokamax`` run as two scans.
+
+  Its dense layer and its MoE layers, as the 671B scan recipes, and without
+  the aux loss, as those recipes route (``_set_moe_to_deepseek_v3_routing``).
+  """
+  config = graph_trainer_deepseek_v3_debugmodel_tokamax()
+  _scan_dense_then_moe_layers(config)
+  # The aux loss enters a DP-local mesh in the router, and a scan body cannot
+  # push onto the mesh stack.
+  for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config):
+    moe.router.aux_loss = None
   return config

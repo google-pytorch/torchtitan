@@ -218,7 +218,12 @@ class TestReferenceTables(absltest.TestCase):
             schedule = flow_matching.FlowMatchSchedule(float(shift))
             self.assertTrue(torch.equal(schedule.sigmas, want["sigmas"]))
             self.assertTrue(torch.equal(schedule.timesteps, want["timesteps"]))
-            self.assertTrue(torch.equal(schedule.weights, want["weights"]))
+            # exp() rounds differently by host CPU, and subtracting the minimum
+            # amplifies it: measured up to 4.5e-6 relative on another host.
+            torch.testing.assert_close(schedule.weights, want["weights"], rtol=1e-5, atol=1e-6)
+        # The two shifts are different tables, so the check is not vacuous.
+        tables = list(self.ref["schedules"].values())
+        self.assertGreater((tables[0]["sigmas"] - tables[1]["sigmas"]).abs().max(), 0.1)
 
     def test_action_processing_equals_reference(self):
         want = self.ref["actions"]

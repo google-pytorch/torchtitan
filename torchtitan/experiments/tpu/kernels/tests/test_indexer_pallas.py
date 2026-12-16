@@ -233,6 +233,71 @@ class LightningIndexerPallasTest(unittest.TestCase):
     self.assertEqual(lse_fp8.shape, (b, s))
     self.assertTrue(bool(jnp.all(jnp.isfinite(lse_fp8))))
 
+  def test_transposed_w_bq128_exact_and_fp8_parity(self):
+    """Verifies bq>=128 transposed-w path (fp32 exact + use_fp8 k_scale)."""
+    rng = np.random.default_rng(77)
+    b, s, h_idx, d_idx, topk = 2, 256, 4, 128, 32
+    q = rng.standard_normal((b, s, h_idx, d_idx)).astype(np.float32) * 0.25
+    k = rng.standard_normal((b, s, d_idx)).astype(np.float32) * 0.25
+    w = rng.standard_normal((b, s, h_idx)).astype(np.float32) * 0.3
+    seg = np.zeros((b, s), dtype=np.int32)
+    seg[0, 128:] = 1
+    seg[1, 96:200] = 1
+    seg[1, 200:] = 2
+
+    ref_idx, ref_lse, ref_sc = _ref_indexer_topk(q, k, w, seg, topk=topk)
+    idx_t, lse_t, sc_t = indexer_pallas.indexer_topk_fwd_chunked_pallas(
+        jnp.asarray(q),
+        jnp.asarray(k),
+        jnp.asarray(w),
+        jnp.asarray(seg),
+        topk=topk,
+        q_chunk_size=128,
+        block_q=128,
+        block_kv=128,
+        return_scores=True,
+        use_sc_topk=False,
+        interpret=True,
+    )
+    np.testing.assert_array_equal(np.asarray(idx_t), ref_idx)
+    np.testing.assert_allclose(np.asarray(lse_t), ref_lse, atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(
+        np.where(ref_idx >= 0, np.asarray(sc_t), 0.0),
+        np.where(ref_idx >= 0, ref_sc, 0.0),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+    # Also check use_fp8=True (exercises k_scale_ref after .T) at bq=128 vs bq=64.
+    idx_f128, lse_f128 = indexer_pallas.indexer_topk_fwd_chunked_pallas(
+        jnp.asarray(q, jnp.bfloat16),
+        jnp.asarray(k, jnp.bfloat16),
+        jnp.asarray(w),
+        jnp.asarray(seg),
+        topk=topk,
+        use_fp8=True,
+        q_chunk_size=128,
+        block_q=128,
+        block_kv=128,
+        use_sc_topk=False,
+        interpret=True,
+    )
+    idx_f64, lse_f64 = indexer_pallas.indexer_topk_fwd_chunked_pallas(
+        jnp.asarray(q, jnp.bfloat16),
+        jnp.asarray(k, jnp.bfloat16),
+        jnp.asarray(w),
+        jnp.asarray(seg),
+        topk=topk,
+        use_fp8=True,
+        q_chunk_size=128,
+        block_q=64,
+        block_kv=128,
+        use_sc_topk=False,
+        interpret=True,
+    )
+    np.testing.assert_array_equal(np.asarray(idx_f128), np.asarray(idx_f64))
+    np.testing.assert_allclose(np.asarray(lse_f128), np.asarray(lse_f64), atol=1e-5, rtol=1e-5)
+
   def test_custom_op_registration(self):
     """Verifies PyTorch custom ops are registered under the expected names."""
     self.assertTrue(hasattr(indexer_pallas, "indexer_topk_detached_op"))

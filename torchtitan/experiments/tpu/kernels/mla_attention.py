@@ -117,8 +117,17 @@ def dequantize_output(o_q: jax.Array, scale: jax.Array,
 def _jax_mla_fwd_fp8_output(
     q: jax.Array, kv: jax.Array, k_pe: jax.Array, cos: jax.Array,
     sin: jax.Array, segment_ids: jax.Array, scale: float, block_q: int,
-    block_kv: int, heads_per_step: int
+    block_kv: int, heads_per_step: int, fused_output_quant: bool
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
+  if fused_output_quant:
+    # The kernel epilogue quantizes o: no BF16 o in HBM, no XLA quantize pass.
+    o_q, o_scale, lse = mla_splash.mla_splash_fwd(
+        q, kv, k_pe, cos, sin, segment_ids, scale=scale, block_q=block_q,
+        block_kv=block_kv, heads_per_step=heads_per_step,
+        quantize_output=True)
+    o_q = lax.bitcast_convert_type(o_q, jnp.int8)
+    # [B, H, 1, S] -> [B, S, H, 1], quantize_output's scale layout.
+    return o_q, jnp.transpose(o_scale, (0, 3, 1, 2)), lse
   o, lse = _jax_mla_fwd(q, kv, k_pe, cos, sin, segment_ids, scale, block_q,
                         block_kv, heads_per_step)
   o_q, o_scale = quantize_output(o)
@@ -208,8 +217,13 @@ def mla_attention(
     *,
     scale: float,
     save_output_fp8: bool = False,
+    fused_output_quant: bool = False,
 ) -> torch.Tensor:
-  """MLA attention on unsplit projections; see the module docstring."""
+  """MLA attention on unsplit projections; see the module docstring.
+
+  ``fused_output_quant`` (with ``save_output_fp8``): the Splash forward's
+  epilogue writes the e4m3 o and its scales, so no BF16 o reaches HBM.
+  """
   tiles = mla_splash.forward_tiles(
       q.shape[1], kv.shape[-1] // 256, k_pe.shape[-1])
   q, kv, k_pe, cos, sin, segment_ids = (
@@ -224,7 +238,8 @@ def mla_attention(
   q_const, kv_const, k_pe_const = q.detach(), kv.detach(), k_pe.detach()
   with annotate_region(ATTENTION_INNER_ATTENTION):
     o_q, o_scale, lse = mla_attn_fp8_output_op(
-        q_const, kv_const, k_pe_const, cos, sin, segment_ids, scale, *tiles)
+        q_const, kv_const, k_pe_const, cos, sin, segment_ids, scale, *tiles,
+        fused_output_quant)
   # Outside the region: backward reruns this dequantize instead of saving it.
   return mla_output_op(
       q, kv, k_pe, cos, sin, segment_ids, o_q, o_scale, lse, scale)

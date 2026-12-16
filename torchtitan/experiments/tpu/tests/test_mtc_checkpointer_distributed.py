@@ -295,7 +295,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
     cfg = tyro.cli(
         tpu_job_config.TPUTrainerConfig,
         default=tpu_job_config.TPUTrainerConfig(
-            model_spec=None,
+            model=None,
             checkpointer=checkpointer.CheckpointManager.Config(),
         ),
         args=[
@@ -415,7 +415,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
     """Verifies TPUTrainerConfig rejects MTC when enable_tpu_topo_mesh=False."""
     with self.assertRaisesRegex(ValueError, "enable_tpu_topo_mesh=True"):
       tpu_job_config.TPUTrainerConfig(
-          model_spec=None,
+          model=None,
           parallelism=titan_configs.ParallelismConfig(
               data_parallel_replicate_degree=1,
               enable_tpu_topo_mesh=False,
@@ -427,7 +427,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
       )
 
     cfg = tpu_job_config.TPUTrainerConfig(
-        model_spec=None,
+        model=None,
         parallelism=titan_configs.ParallelismConfig(
             data_parallel_replicate_degree=1,
             enable_tpu_topo_mesh=True,
@@ -495,7 +495,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
     pdims.dp_enabled = False
 
     cfg = tpu_job_config.TPUTrainerConfig(
-        model_spec=None,
+        model=None,
         parallelism=titan_configs.ParallelismConfig(
             data_parallel_replicate_degree=1,
             enable_tpu_topo_mesh=True,
@@ -565,7 +565,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
       mtc_mgr.close()
 
     disabled_cfg = tpu_job_config.TPUTrainerConfig(
-        model_spec=None,
+        model=None,
         checkpointer=checkpointer.CheckpointManager.Config(),
     )
     with mtc_dcp.defer_checkpointer_if_mtc(disabled_cfg) as mtc_enabled:
@@ -1136,7 +1136,7 @@ class GrainDataLoaderReseedTest(absltest.TestCase):
     pdims = _FakeParallelDims(torch.arange(1).reshape(1, 1, 1, 1, 1))
     pdims.dp_enabled = False
     trainer_cfg = tpu_job_config.TPUTrainerConfig(
-        model_spec=None,
+        model=None,
         training=titan_configs.TrainingConfig(
             max_context_length=8,
             num_tokens_per_microbatch_per_dp_rank=16,

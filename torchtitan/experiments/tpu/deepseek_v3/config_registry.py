@@ -603,7 +603,8 @@ def graph_trainer_deepseek_v3_debugmodel_tokamax_no_aux_loss() -> (
   # which pushes onto a module-level mesh stack: a side effect a scan body
   # rejects, with or without CP. The 671B scan recipes drop it too
   # (`_set_moe_to_deepseek_v3_routing`).
-  for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config):
+  assert config.model is not None
+  for _, moe, _, _ in config.model.traverse(MoE.Config):
     moe.router.aux_loss = None
   return config
 
@@ -620,6 +621,7 @@ def graph_trainer_deepseek_v3_debugmodel_tokamax_scan() -> (
   _scan_dense_then_moe_layers(config)
   # The aux loss enters a DP-local mesh in the router, and a scan body cannot
   # push onto the mesh stack.
-  for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config):
+  assert config.model is not None
+  for _, moe, _, _ in config.model.traverse(MoE.Config):
     moe.router.aux_loss = None
   return config

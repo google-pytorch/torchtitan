@@ -956,7 +956,7 @@ class AllGatherReduceScatterGroupTest(absltest.TestCase):
     """
     model_cfg = GatedDeltaNetContextParallelTransform(
         load_balancer=None, cp_strategy="allgather_reducescatter"
-    ).transform(config_registry.qwen35_debugmodel().model_spec.model)
+    ).transform(config_registry.qwen35_debugmodel().model)
     _, delta_cfg, _, _ = next(
         iter(model_cfg.traverse(CPTpuGatedDeltaNet.Config))
     )

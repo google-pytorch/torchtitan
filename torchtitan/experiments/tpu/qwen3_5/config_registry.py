@@ -404,7 +404,8 @@ def graph_trainer_qwen35_moe_debugmodel_two_periods() -> TpuGraphTrainer.Config:
   # pylint: enable=g-import-not-at-top
 
   base = qwen35_moe_debugmodel()
-  model = base.model_spec.model
+  assert base.model is not None
+  model = base.model
   model.layers = model.layers + copy.deepcopy(model.layers)
   n_value_heads, value_head_dim = 8, 64
   for _, delta_net, _, _ in model.traverse(TpuGatedDeltaNet.Config):

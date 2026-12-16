@@ -608,7 +608,6 @@ class TestMoeDetection(unittest.TestCase):
             )
 
     def test_hf_transformer_model_init_states_inits_routed_experts_buffers(self):
-        from types import SimpleNamespace
         from unittest.mock import MagicMock, PropertyMock, patch
 
         import torch.nn as nn
@@ -625,23 +624,22 @@ class TestMoeDetection(unittest.TestCase):
                 hidden_dim=32,
                 num_experts=4,
                 top_k=2,
-                param_init={},
+                param_init={
+                    "w1_EFD": nn.init.zeros_,
+                    "w2_EDF": nn.init.zeros_,
+                    "w3_EFD": nn.init.zeros_,
+                },
                 comm_backend="standard",
             )
         )
         routed.token_dispatcher.init_buffer = MagicMock()
 
-        inner_model = nn.Module()
-        inner_model.routed = routed
-        inner_model.config = SimpleNamespace(pruned_heads=None)
-        inner_model._init_weights = lambda m: None
-        inner_model.tie_weights = lambda: None
+        inner_model, _ = _create_tiny_qwen3moe_model(num_hidden_layers=1)
+        inner_model.model.layers[0].mlp.experts = routed
 
         hf_model = object.__new__(HFTransformerModel)
         nn.Module.__init__(hf_model)
         hf_model.model = inner_model
-        hf_model.tok_embeddings = nn.Identity()
-        hf_model.lm_head = nn.Identity()
 
         with patch.object(
             type(routed.token_dispatcher),

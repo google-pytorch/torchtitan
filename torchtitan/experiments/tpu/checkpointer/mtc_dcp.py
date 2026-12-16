@@ -983,12 +983,7 @@ def build_trainer_mtc_checkpointer(trainer: Any) -> MTCCheckpointManager:
   """Builds and installs `MTCCheckpointManager` on an initialized TPU trainer."""
   config = trainer.config
   engine = trainer.engine
-  model_spec = config.model_spec
-  sd_adapter = (
-      model_spec.state_dict_adapter(engine.model_config, config.hf_assets_path)
-      if model_spec is not None and model_spec.state_dict_adapter
-      else None
-  )
+  sd_adapter = getattr(engine, "state_dict_adapter", None)
   parallel_dims = engine.parallel_dims
   if parallel_dims.dp_enabled:
     dp_mesh = parallel_dims.get_mesh("dp")

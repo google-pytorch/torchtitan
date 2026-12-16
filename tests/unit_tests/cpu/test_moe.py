@@ -202,7 +202,11 @@ class TestMoE(unittest.TestCase):
                 hidden_dim=8,
                 num_experts=num_experts,
                 top_k=top_k,
-                param_init={},
+                param_init={
+                "w1_EFD": nn.init.zeros_,
+                "w2_EDF": nn.init.zeros_,
+                "w3_EFD": nn.init.zeros_,
+            },
                 comm_backend="standard",
             ),
         ).build()
@@ -446,7 +450,11 @@ class TestMoE(unittest.TestCase):
                 hidden_dim=8,
                 num_experts=num_experts,
                 top_k=top_k,
-                param_init={},
+                param_init={
+                "w1_EFD": nn.init.zeros_,
+                "w2_EDF": nn.init.zeros_,
+                "w3_EFD": nn.init.zeros_,
+            },
                 comm_backend="standard",
             ),
         )
@@ -490,7 +498,11 @@ class TestMoE(unittest.TestCase):
                 hidden_dim=8,
                 num_experts=4,
                 top_k=2,
-                param_init={},
+                param_init={
+                "w1_EFD": nn.init.zeros_,
+                "w2_EDF": nn.init.zeros_,
+                "w3_EFD": nn.init.zeros_,
+            },
                 comm_backend="standard",
             ),
         )
@@ -558,7 +570,11 @@ class TestMoE(unittest.TestCase):
             hidden_dim=32,
             num_experts=4,
             top_k=2,
-            param_init={},
+            param_init={
+                "w1_EFD": nn.init.zeros_,
+                "w2_EDF": nn.init.zeros_,
+                "w3_EFD": nn.init.zeros_,
+            },
             comm_backend="standard",
         )
         routed = RoutedExperts(cfg)

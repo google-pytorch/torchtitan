@@ -712,7 +712,7 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
     self.set_local_attention(None)
 
   def _parallelize(self, parallel_dims: Any) -> None:
-    super()._parallelize(parallel_dims)  # pyrefly: ignore[missing-attribute]  # pyrefly: ignore[missing-attribute]
+    super()._parallelize(parallel_dims)  # pyrefly: ignore[missing-attribute]
     register_cp_rank_buffer(self, parallel_dims)
 
   def _init_self_buffers(

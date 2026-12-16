@@ -88,7 +88,8 @@ Known differences:
 
 - The dense-mask kernel keeps the full `heads x L x L` score matrix, so memory
   grows quadratically with the sequence length. The longest RoboTwin sample
-  is about 18.5k tokens; the longest one trained so far is 11.7k.
+  is about 18.5k tokens; buckets above 43 frames (11.7k tokens) have not been
+  run.
 - The reference pads the sequence to a multiple of 128 for FlexAttention's
   blocks; padding is masked out there and not needed here.
 - Random numbers (timesteps, noise, chunk and window sizes) are drawn on the

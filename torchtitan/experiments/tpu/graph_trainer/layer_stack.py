@@ -888,6 +888,11 @@ def _balanced_moes(layer: nn.Module) -> list[str]:
 _EP_LOAD_STATS_Y = "_ep_load_stats"
 
 
+def _periodic_bias_key(position: int, path: str) -> str:
+    """``_run_periodic``'s scan key for position ``position``'s bias stack."""
+    return f"_balancer_bias_p{position}__{_mangle(path)}"
+
+
 def _scan_row_y(
     out: torch.Tensor,
     counts: dict[str, torch.Tensor],
@@ -957,8 +962,8 @@ def check_layers_are_stackable(layers: nn.ModuleDict, period: int = 1) -> None:
 
     Buffers aren't stacked at all -- every layer runs with its position's
     template -- so they have to agree on *value* too, not just shape. The
-    exception is an MoE's load-balancing state, which ``LayerStack.run``
-    passes per layer.
+    exception is an MoE's load-balancing state, which ``LayerStack.run`` (and
+    ``_run_periodic``, for a period > 1) passes per layer.
 
     ``layers`` is all of ``model.layers``, or one segment of it (see
     ``segment_lengths`` in :func:`with_tpu_stacked_layers`), so the first layer
@@ -975,18 +980,6 @@ def check_layers_are_stackable(layers: nn.ModuleDict, period: int = 1) -> None:
         first_idx = i % period
         first_key = items[first_idx][0]
         template, first_buffers = specs[first_idx], buffers[first_idx]
-        # `LayerStack.run` passes each layer its own balancer buffers only for
-        # period 1; `_run_periodic` would run every layer with its position
-        # template's.
-        if period > 1 and _balanced_moes(layer):
-            raise ValueError(
-                f"layer {key} holds an MoE with load balancing on, and stacking "
-                "supports MoE load balancing only for homogeneous layers, not "
-                "a period > 1 "
-                "(https://github.com/google-pytorch/torchtitan/issues/22); "
-                "drop --compile.use-scan-layers, or set "
-                "load_balance_coeff to None."
-            )
         got = specs[i]
         if got != template:
             # key=str: torch.dtype is not orderable.
@@ -1630,6 +1623,10 @@ class LayerStack:
         moe_pipeline_plan = _prepare_moe_pipeline(templates, h, args, kwargs)
         load_stat_paths_by_pos = [_ep_load_stat_paths(t) for t in templates]
         has_load_stats = any(load_stat_paths_by_pos)
+        # MoEs with the expert-bias balancer on, by position. As in `run`, each
+        # layer routes off its own bias and counts into its own counter.
+        balanced_by_pos = [_balanced_moes(t) for t in templates]
+        layers = list(self.layers.values())
         # `torch._higher_order_ops.scan` autograd requires floating-point `y`
         # outputs alongside a differentiating carry; float32 represents integer
         # route counts up to 2**24 exactly, and we cast back to int32 outside
@@ -1700,24 +1697,40 @@ class LayerStack:
                 return carry, torch.stack(period_bufs)
             return carry
 
+        def row_balancer(row: int) -> dict[int, dict[str, torch.Tensor]]:
+            """Each position's own balancer buffers for one row (loop path)."""
+            return {
+                position: {
+                    f"{path}.{b}": layers[row * self.period + position].get_buffer(
+                        f"{path}.{b}"
+                    )
+                    for path in paths
+                    for b in _BALANCER_BUFFERS
+                }
+                for position, paths in enumerate(balanced_by_pos)
+                if paths
+            }
+
         if not use_scan:
             stacks = {
                 key: getattr(self.holder_of(name), key)
                 for _, name, key in self.entries
             }
-            if has_load_stats:
-                rows_stats = []
-                for row in range(self.n_rows):
-                    h, row_stats = body(
-                        h, {key: stack[row] for key, stack in stacks.items()}
-                    )
+            rows_stats = []
+            for row in range(self.n_rows):
+                out = body(
+                    h,
+                    {key: stack[row] for key, stack in stacks.items()},
+                    row_balancer(row),
+                )
+                if has_load_stats:
+                    out, row_stats = out
                     rows_stats.append(row_stats)
+                h = out
+            if has_load_stats:
                 self._last_ep_load_stats_L2 = torch.stack(rows_stats).reshape(
                     -1, 2
                 )
-                return h
-            for row in range(self.n_rows):
-                h = body(h, {key: stack[row] for key, stack in stacks.items()})
             return h
 
         if not self.fsdp_plan:
@@ -1737,27 +1750,64 @@ class LayerStack:
         for _, name, key in self.entries:
             param = self.holder_of(name)._parameters[key]
             xs[key] = param.to_local() if isinstance(param, DTensor) else param
+        # Each balanced MoE's biases, one `[n_rows, E]` stack per position and
+        # path, keyed apart from the parameter stacks.
+        bias_keys = {
+            (position, path): _periodic_bias_key(position, path)
+            for position, paths in enumerate(balanced_by_pos)
+            for path in paths
+        }
+        for (position, path), key in bias_keys.items():
+            xs[key] = torch.stack(
+                [
+                    layers[row * self.period + position].get_buffer(
+                        f"{path}.expert_bias_E"
+                    )
+                    for row in range(self.n_rows)
+                ]
+            )
 
         def scan_body(carry, slices):
             gathered = {
                 key: gather_slice(slices[key], self.fsdp_plan.get(key))
-                for key in slices
+                for _, _, key in self.entries
             }
             extra = self._periodic_prequantized(slices, prequant)
-            if has_load_stats:
-                out, period_stats = body(carry, gathered, extra)
-                return out, period_stats
+            # The row's biases, and fresh zeros for its counters: a scan body
+            # may only write tensors it allocated (see `_row_balancer_state`).
+            counts = {}
+            for (position, path), key in bias_keys.items():
+                bias = slices[key]
+                count = torch.zeros_like(bias)
+                extra.setdefault(position, {}).update(
+                    {
+                        f"{path}.expert_bias_E": bias,
+                        f"{path}.router.tokens_per_expert_E": count,
+                    }
+                )
+                counts[key] = count
+            row_stats = None
             out = body(carry, gathered, extra)
-            # A scalar y, for the reason given in `run`.
-            return out, out.new_zeros(())
+            if has_load_stats:
+                out, row_stats = out
+            # A scalar y for the reason given in `run`, or the row's balancer
+            # counts and/or EP load stats (`_scan_row_y`).
+            return out, _scan_row_y(out, counts, row_stats)
 
         # The remat policy and the EP mesh window as in `run`.
         with _scan_spmd_mesh_window():
             carry, ys = scan_with_remat_policy(
                 scan_body, h, xs, frozenset(save_regions)
             )
-        if has_load_stats:
-            self._last_ep_load_stats_L2 = ys.reshape(-1, 2).to(torch.int32)
+        counts_ys, stats_ys = _split_scan_ys(ys, has_load_stats)
+        # Outside the scan, as in `run`: only the forward's counts land here.
+        for (position, path), key in bias_keys.items():
+            for row, count in enumerate(counts_ys[key]):
+                layers[row * self.period + position].get_buffer(
+                    f"{path}.router.tokens_per_expert_E"
+                ).add_(count)
+        if stats_ys is not None:
+            self._last_ep_load_stats_L2 = stats_ys.reshape(-1, 2).to(torch.int32)
         return carry
 
     def _plan_periodic_prequantized_gathers(self, templates, layer_shapes):

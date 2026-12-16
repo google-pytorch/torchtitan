@@ -804,6 +804,28 @@ class TpuGraphTrainer(GraphTrainer):
         self._optstate_fqn_to_canonical = fqn_to_canonical
         self._opt_state_registered = True
 
+    def _run_optimizer_step_pre_hooks(self) -> None:
+        """Runs the optimizers container's step pre-hooks, as ``step()`` would.
+
+        The in-graph step updates the parameters inside the traced graph and
+        never calls ``OptimizersContainer.step()``, so its step pre-hooks would
+        never run. They hold eager per-step work that isn't part of the update:
+        the MoE expert-bias balancer (``register_moe_load_balancing_hook``)
+        nudges each layer's ``expert_bias_E`` from the ``tokens_per_expert_E``
+        counts this step accumulated and resets them. Run once per step, after
+        every microbatch, where eager ``step()`` runs them. A hook that returns
+        new ``(args, kwargs)`` can't apply to the traced update, so it is
+        rejected.
+        """
+        optimizers = getattr(self, "optimizers", None)
+        hooks = getattr(optimizers, "_optimizer_step_pre_hooks", None)
+        for hook in list((hooks or {}).values()):
+            if hook(optimizers, (), {}) is not None:
+                raise RuntimeError(
+                    "an optimizer step pre-hook returned new step arguments, "
+                    "which the in-graph optimizer step can't apply"
+                )
+
     def _train_step_optimizer_in_graph(
         self,
         data_iterator: Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]],
@@ -858,6 +880,7 @@ class TpuGraphTrainer(GraphTrainer):
             )
             accumulated_losses.append(loss.detach())
 
+        self._run_optimizer_step_pre_hooks()
         self.lr_schedulers.step()
         loss = torch.sum(torch.stack(accumulated_losses))
 

@@ -20,6 +20,7 @@ from torchtitan.components.data.types import TrainingMicrobatch
 from torchtitan.config.configurable import Configurable
 from torchtitan.experiments.tpu import gmain
 from torchtitan.experiments.tpu import goodput
+from torchtitan.experiments.tpu.checkpointer import mtc_dcp
 from torchtitan.experiments.tpu.components.grad_norm import CompiledGradNorm
 import torchtitan.experiments.tpu.profiling.profiler_workaround as profiler_workaround
 import torchtitan.experiments.tpu.deepseek_v3   # trigger model registration
@@ -253,7 +254,10 @@ class TPUTrainer(torchtitan.trainer.Trainer):
           .build()
           .convert(model_config)
       )
-    super().__init__(job_config)
+    with mtc_dcp.defer_checkpointer_if_mtc(job_config) as mtc_enabled:
+      super().__init__(job_config)
+    if mtc_enabled:
+      mtc_dcp.build_trainer_mtc_checkpointer(self)
 
 
 def _with_tpu_model_patches(
@@ -405,6 +409,8 @@ def start_trainer(
     # FluxTrainer owns a separate train_step and bypasses the TPU integration.
     if train_config.compile.compile_grad_norm:
       raise ValueError("compile.compile_grad_norm does not support FluxTrainer")
+    if train_config.mtc.enable:
+      raise ValueError("Multi-Tier Checkpointing does not support FluxTrainer")
     from torchtitan.models.flux.trainer import FluxTrainer
     _apply_flux_img_size(train_config)
     trainer_cls = _with_tpu_model_patches(FluxTrainer)

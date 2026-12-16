@@ -69,6 +69,7 @@ __all__ = [
     "cp_all_to_all",
     "cp_rank_tensor",
     "init_cp_rank_buffer",
+    "module_cp_group",
     "module_cp_rank",
     "register_cp_rank_buffer",
     "cp_reduce_scatter",
@@ -76,6 +77,7 @@ __all__ = [
     "register_tpu_cp_reverter",
     "register_tpu_cp_validator",
     "reorder_sequence",
+    "save_cp_mesh",
     "tpu_cp_inner_attention",
     "tpu_cp_load_balancer",
     "validate_tpu_context_parallel",
@@ -173,6 +175,19 @@ def cp_rank_tensor(device: torch.device | str, group: Any) -> torch.Tensor:
 _CP_RANK_BUFFER = "_cp_rank"
 
 
+def save_cp_mesh(module: torch.nn.Module, parallel_dims: Any) -> None:
+  """Saves the CP mesh on ``module``, for ``module_cp_group`` and its rank.
+
+  Called from ``parallelize`` when CP is on. ``spmd_mesh_group`` cannot find
+  the ``cp`` axis everywhere the module runs: the trainers run
+  ``init_weights`` before entering the SPMD context, and a scan with expert
+  parallelism runs its body under the EP sparse mesh, which has no ``cp``
+  axis (``_scan_spmd_mesh_window`` in graph_trainer/layer_stack.py).
+  """
+  get_mesh = getattr(parallel_dims, "get_optional_mesh", None)
+  module._cp_rank_mesh = get_mesh("cp") if callable(get_mesh) else None
+
+
 def register_cp_rank_buffer(
     module: torch.nn.Module, parallel_dims: Any
 ) -> None:
@@ -186,14 +201,11 @@ def register_cp_rank_buffer(
   trainer's ``make_fx`` trace, which lifts parameters and buffers but records
   other captured tensors as constants: every CP rank runs the same program.
 
-  The CP mesh is saved on ``module`` here because the trainers run
-  ``init_weights`` before entering the SPMD context, where
-  ``spmd_mesh_group`` still returns ``None``.
+  Also saves the CP mesh on ``module`` (``save_cp_mesh``).
   """
   if not parallel_dims.cp_enabled:
     return
-  get_mesh = getattr(parallel_dims, "get_optional_mesh", None)
-  module._cp_rank_mesh = get_mesh("cp") if callable(get_mesh) else None
+  save_cp_mesh(module, parallel_dims)
   module.register_buffer(
       _CP_RANK_BUFFER, torch.zeros(1, dtype=torch.int32), persistent=False
   )
@@ -207,6 +219,20 @@ def _module_cp_rank_index(module: torch.nn.Module) -> int | None:
     return int(mesh.get_local_rank())
   group = spmd_mesh_group(MeshAxisName.CP)
   return None if group is None else int(group.rank())
+
+
+def module_cp_group(module: torch.nn.Module) -> Any:
+  """``module``'s CP group, from its saved CP mesh or the active SPMD mesh.
+
+  The saved mesh wins whenever there is one, so a CP layer runs its CP
+  collectives even where no SPMD mesh has a ``cp`` axis (the scan body under
+  EP). ``None`` for a CP group of one, as ``spmd_mesh_group``.
+  """
+  mesh = getattr(module, "_cp_rank_mesh", None)
+  if mesh is None:
+    return spmd_mesh_group(MeshAxisName.CP)
+  group = mesh.get_group()
+  return group if group.size() > 1 else None
 
 
 def init_cp_rank_buffer(
@@ -593,6 +619,11 @@ class UlyssesCPInnerAttention(_TPUCPInnerAttention):
       input_dict["attention_masks"] = attention_masks
     return input_dict
 
+  def parallelize(self, parallel_dims: Any) -> None:
+    super().parallelize(parallel_dims)  # pyrefly: ignore[missing-attribute]
+    if parallel_dims.cp_enabled:
+      save_cp_mesh(self, parallel_dims)
+
   def local_forward(self, q_THK, k_THK, v_THV, **kwargs) -> torch.Tensor:
     """The wrapped single-device inner attention."""
     if isinstance(self, ScaledDotProductInnerAttention) and (
@@ -626,7 +657,7 @@ class UlyssesCPInnerAttention(_TPUCPInnerAttention):
           "Ulysses CP supports out_transform only with VarlenInnerAttention"
           " and no attention kernel plugged in."
       )
-    group = spmd_mesh_group(MeshAxisName.CP)
+    group = module_cp_group(self)
     if group is None:
       raise RuntimeError("CP attention requires an active CP mesh axis.")
     cp = group.size()
@@ -970,7 +1001,7 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
             " (tests, tiny models)."
         )
       local_attn = self.local_forward
-    group = spmd_mesh_group(MeshAxisName.CP)
+    group = module_cp_group(self)
     if group is None:
       raise RuntimeError("CP attention requires an active CP mesh axis.")
     cp = group.size()

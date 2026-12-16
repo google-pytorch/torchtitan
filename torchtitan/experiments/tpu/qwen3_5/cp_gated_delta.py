@@ -49,14 +49,13 @@ import torch.nn.functional as F
 # pyformat: enable
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.config.transform import convert_config_type, ModelConfigTransform
-from torchtitan.distributed.parallel_dims import MeshAxisName
-from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.experiments.tpu.components.unflatten_shim import get_unflatten_seq_len
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     cp_all_gather,
     cp_all_gather_with_grad,
     cp_all_to_all,
     init_cp_rank_buffer,
+    module_cp_group,
     module_cp_rank,
     register_cp_rank_buffer,
     cp_reduce_scatter,
@@ -297,7 +296,7 @@ class CPTpuInnerGatedDeltaNet(TpuInnerGatedDeltaNet):
     Returns:
       The token-sharded ``(T / cp, H, V)`` output.
     """
-    group = spmd_mesh_group(MeshAxisName.CP)
+    group = module_cp_group(self)
     if group is None:
       # Running the single-device module here would silently compute the
       # causal convolution and recurrence on each rank's token shard. As the
@@ -305,8 +304,9 @@ class CPTpuInnerGatedDeltaNet(TpuInnerGatedDeltaNet):
       # recipe reverts the layer first (revert_tpu_context_parallel).
       raise RuntimeError(
           "CPTpuInnerGatedDeltaNet requires an active CP mesh axis of size > 1"
-          " (spmd_mesh_group('cp') is None). For a cp == 1 run of a CP recipe,"
-          " call revert_tpu_context_parallel on the model config."
+          " (none saved by parallelize, none in the SPMD mesh). For a cp == 1"
+          " run of a CP recipe, call revert_tpu_context_parallel on the model"
+          " config."
       )
     cp = group.size()
     _check_heads_divisible(
@@ -444,7 +444,9 @@ class CPTpuGatedDeltaNet(TpuGatedDeltaNet):
       full_positions: torch.Tensor | None = None,
   ) -> torch.Tensor:
     """``TpuGatedDeltaNet.forward`` with the configured CP strategy."""
-    group = spmd_mesh_group(MeshAxisName.CP)
+    # The CP mesh is saved on the CP inner layer, which the transform always
+    # installs (`GatedDeltaNetContextParallelTransform`).
+    group = module_cp_group(self.inner_gated_delta_net)
     if self.cp_strategy == "all_to_all" or group is None:
       return super().forward(
           x_TD, attention_masks, positions, full_positions=full_positions

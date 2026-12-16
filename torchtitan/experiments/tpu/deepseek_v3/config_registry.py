@@ -588,3 +588,38 @@ def deepseek_v3_671b_fsdp_scan_4x8x8_mla() -> TpuGraphTrainer.Config:
   config = deepseek_v3_671b_fsdp_scan_4x8x8()
   _use_mla_splash_kernel(config)
   return config
+
+
+def graph_trainer_deepseek_v3_debugmodel_tokamax_no_aux_loss() -> (
+    TpuGraphTrainer.Config
+):
+  """``graph_trainer_deepseek_v3_debugmodel_tokamax`` without the router aux loss.
+
+  The layer-loop reference for ``graph_trainer_deepseek_v3_debugmodel_tokamax_scan``,
+  which has to drop the loss, so both train on the same objective.
+  """
+  config = graph_trainer_deepseek_v3_debugmodel_tokamax()
+  # The aux loss enters `spmd_local_context("dp")` (models/common/moe.py),
+  # which pushes onto a module-level mesh stack: a side effect a scan body
+  # rejects, with or without CP. The 671B scan recipes drop it too
+  # (`_set_moe_to_deepseek_v3_routing`).
+  for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config):
+    moe.router.aux_loss = None
+  return config
+
+
+def graph_trainer_deepseek_v3_debugmodel_tokamax_scan() -> (
+    TpuGraphTrainer.Config
+):
+  """``graph_trainer_deepseek_v3_debugmodel_tokamax`` run as two scans.
+
+  Its dense layer and its MoE layers, as the 671B scan recipes, and without
+  the aux loss, as those recipes route (``_set_moe_to_deepseek_v3_routing``).
+  """
+  config = graph_trainer_deepseek_v3_debugmodel_tokamax()
+  _scan_dense_then_moe_layers(config)
+  # The aux loss enters a DP-local mesh in the router, and a scan body cannot
+  # push onto the mesh stack.
+  for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config):
+    moe.router.aux_loss = None
+  return config

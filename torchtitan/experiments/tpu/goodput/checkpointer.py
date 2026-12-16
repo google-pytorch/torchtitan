@@ -218,7 +218,9 @@ class GoodputCheckpointer:
   def _directory(self) -> str:
     return str(getattr(self._checkpointer, "folder", ""))
 
-  def _is_recorded_save(self, curr_step: int, last_step: bool) -> bool:
+  def _is_recorded_save(
+      self, curr_step: int, last_step: bool, **kwargs: Any
+  ) -> bool:
     """Whether this `save()` call writes a checkpoint that is recorded."""
     checkpointer = self._checkpointer
     should_save = getattr(checkpointer, "_should_save", None)
@@ -234,8 +236,10 @@ class GoodputCheckpointer:
       # TODO: if `job_end_time` is not readable yet at the monitor's final
       # query, ml-goodput-measurement 0.2.3 still subtracts this save, so
       # productive time comes out low by its duration.
-      return bool(should_save(curr_step, last_step))
+      return bool(should_save(curr_step, last_step, **kwargs))
     except TypeError as e:
+      if kwargs.get("backup"):
+        return True
       # `_should_save` is private upstream API; if its signature changes, skip
       # recording instead of breaking the save (test_goodput checks it).
       if not self._warned_should_save:
@@ -248,16 +252,19 @@ class GoodputCheckpointer:
         )
       return False
 
-  def _save(self, curr_step: int, last_step: bool = False) -> Any:
+  def _save(
+      self, curr_step: int, last_step: bool = False, **kwargs: Any
+  ) -> Any:
     """Wraps `save()`: records one save entry on a saving step."""
     checkpointer = self._checkpointer
     save = self._original["save"]
-    if not self._is_recorded_save(curr_step, last_step):
-      return save(curr_step, last_step)
+    call_kwargs = {"backup": True} if kwargs.get("backup") else {}
+    if not self._is_recorded_save(curr_step, last_step, **call_kwargs):
+      return save(curr_step, last_step, **call_kwargs)
     start = _utc_now()
     self._save_timing = {"wait_for_prev": 0.0, "get_old_steps": 0.0}
     try:
-      result = save(curr_step, last_step)
+      result = save(curr_step, last_step, **call_kwargs)
       timing = self._save_timing
     finally:
       self._save_timing = None

@@ -1496,6 +1496,66 @@ class TestPrequantizedScanBody(unittest.TestCase):
             {"mlp.w1", "mlp.w3", "mlp.fp8_w13_q", "mlp.fp8_w13_scale"},
         )
 
+    def test_prequantized_body_returns_balancer_counts_and_ep_load_stats(self):
+        # Both on: y carries the row's token counts and its EP load stats.
+        from torchtitan.experiments.tpu.graph_trainer import layer_stack as ls
+
+        stack = self._stack()
+        stack.balanced_moes = ["moe"]
+        stats = torch.tensor([[12.0, 8.0]])
+
+        def quantize(shard, all_gather):
+            return shard.to(torch.float8_e4m3fn), shard.abs().amax(
+                0, keepdim=True
+            )
+
+        def body(carry, params):
+            params["moe.router.tokens_per_expert_E"].add_(1.0)
+            return carry + 1, stats
+
+        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize)]
+        scan_body = stack._prequantized_scan_body(
+            body, prequant, has_load_stats=True
+        )
+        slices = {
+            "mlp__w1": torch.randn(2, 3),
+            "mlp__w3": torch.randn(2, 5),
+            "moe__expert_bias_E": torch.randn(4),
+        }
+        out, y = scan_body(torch.zeros(2), slices)
+
+        torch.testing.assert_close(out, torch.ones(2))
+        self.assertEqual(
+            set(y), {"moe.router.tokens_per_expert_E", ls._EP_LOAD_STATS_Y}
+        )
+        torch.testing.assert_close(
+            y["moe.router.tokens_per_expert_E"], torch.ones(4)
+        )
+        self.assertIs(y[ls._EP_LOAD_STATS_Y], stats)
+        # After the scan, the stats split back out from the counts.
+        counts, split_stats = ls._split_scan_ys(y, has_load_stats=True)
+        self.assertEqual(set(counts), {"moe.router.tokens_per_expert_E"})
+        self.assertIs(split_stats, stats)
+
+    def test_scan_row_y_keeps_single_feature_ys(self):
+        from torchtitan.experiments.tpu.graph_trainer import layer_stack as ls
+
+        out = torch.zeros(2)
+        counts = {"moe.router.tokens_per_expert_E": torch.ones(4)}
+        stats = torch.tensor([[3.0, 8.0]])
+        self.assertEqual(ls._scan_row_y(out, {}, None).shape, ())
+        self.assertIs(ls._scan_row_y(out, counts, None), counts)
+        self.assertIs(ls._scan_row_y(out, {}, stats), stats)
+        split_counts, split_stats = ls._split_scan_ys(stats, True)
+        self.assertEqual(split_counts, {})
+        self.assertIs(split_stats, stats)
+        split_counts, split_stats = ls._split_scan_ys(counts, False)
+        self.assertIs(split_counts, counts)
+        self.assertIsNone(split_stats)
+        split_counts, split_stats = ls._split_scan_ys(out, False)
+        self.assertEqual(split_counts, {})
+        self.assertIsNone(split_stats)
+
 
 class TestPeriodicMoePipeline(unittest.TestCase):
     """Gating and safety checks for periodic 2-microbatch MoE pipelining."""

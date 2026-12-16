@@ -935,10 +935,16 @@ class TestStackable(unittest.TestCase):
                 layer.moe.router.tokens_per_expert_E.fill_(i)
         check_layers_are_stackable(layers)
 
-    def test_moe_layers_with_load_balancing_and_a_period_are_refused(self):
-        """`_run_periodic` does not pass per-layer balancer buffers."""
-        with self.assertRaisesRegex(ValueError, "load balancing.*period > 1"):
-            check_layers_are_stackable(self._moe_model(1e-3).layers, period=2)
+    def test_moe_layers_with_load_balancing_and_a_period_are_stackable(self):
+        """`_run_periodic` passes each layer its own balancer buffers too."""
+        layers = self._moe_model(1e-3).to_empty(device="cpu").layers
+        with torch.no_grad():
+            for i, layer in enumerate(layers.values()):
+                for buffer in layer.buffers():
+                    buffer.zero_()
+                layer.moe.expert_bias_E.fill_(i)
+                layer.moe.router.tokens_per_expert_E.fill_(i)
+        check_layers_are_stackable(layers, period=2)
 
     def test_moe_layers_without_load_balancing_are_stackable(self):
         """With no coefficient there is no `expert_bias_E`, and nothing reads
@@ -1352,6 +1358,102 @@ class TestQwen35(unittest.TestCase):
                     atol=1e-3,
                     msg=f"layers.{i}.{name}",
                 )
+
+    def test_periodic_stack_matches_the_loop_with_the_balancer(self):
+        """Period-4 stacking: each layer routes off its own bias and counts
+        into its own counter.
+
+        As `TestDeepSeekV3.test_stacked_layers_match_the_loop_with_the_balancer`
+        for homogeneous layers, against the unstacked model, for the stacked
+        loop and the scan: per-layer token counts and the bias after the
+        upstream optimizer pre-hook exactly, output to 1e-4 and weight
+        gradients to 1e-3. Each layer's bias is distinct and larger than the
+        router's softmax scores (0 to 1), so it decides the top-k: running a
+        layer with its position template's bias, or counting into one counter,
+        changes the counts.
+        """
+        coeff = 1e-3  # Upstream's default (`MoE.Config.load_balance_coeff`).
+
+        def config():
+            config = tpu_qwen3_5.model_registry(
+                "debugmodel_moe", seq_len=TOKENS
+            ).model
+            config.enable_weight_tying = False
+            config.vocab_size = 256
+            config.tok_embeddings.num_embeddings = 256
+            config.lm_head.out_features = 256
+            # Two periods of its 3:1 GatedDeltaNet / attention pattern, the
+            # fewest the periodic stack scans (the flavor has one).
+            config.layers = [*config.layers, *copy.deepcopy(config.layers)]
+            for layer in config.layers:
+                if layer.moe is not None:
+                    layer.moe.load_balance_coeff = coeff
+            return config
+
+        def moes(model):
+            return [l.moe for l in model.layers.values() if l.moe_enabled]
+
+        # Never run, only copied from, so every arm starts from its state.
+        source = _build(stacked=False, config=config())
+        with torch.no_grad():
+            for moe in moes(source):
+                moe.expert_bias_E.normal_()
+        tokens = torch.randint(0, source.config.vocab_size, (TOKENS,))
+        positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
+        parallel_dims = ParallelDims(
+            dp_replicate=1, dp_shard=1, cp=1, tp=1, pp=1, ep=1, world_size=1
+        )
+
+        def train_step(model):
+            """Forward and backward, then the hook; returns (output, counts, bias)."""
+            with set_unflatten_seq_len(SEQ_LEN):
+                output = model(tokens, positions=positions)
+            output.sum().backward()
+            counts = [moe.router.tokens_per_expert_E.clone() for moe in moes(model)]
+            optimizers = OptimizersContainer(default_adamw(), model_parts=[model])
+            register_moe_load_balancing_hook(optimizers, [model], parallel_dims)
+            optimizers.step()
+            bias = [moe.expert_bias_E.clone() for moe in moes(model)]
+            return output, counts, bias
+
+        for arm, scan in (("loop", False), ("scan", True)):
+            with self.subTest(arm):
+                plain = _build(stacked=False, config=config())
+                model = _build(stacked=True, scan=scan, config=config())
+                stack = model.layers.stacks[0]
+                self.assertEqual(stack.period, 4)
+                for m in (plain, model):
+                    m.load_state_dict(copy.deepcopy(source.state_dict()))
+                want_output, want_counts, want_bias = train_step(plain)
+                output, counts, bias = train_step(model)
+                # Not vacuous: the layers route differently.
+                self.assertGreater(len({tuple(c.tolist()) for c in want_counts}), 1)
+                self.assertEqual(len(counts), len(want_counts))
+                for i in range(len(want_counts)):
+                    torch.testing.assert_close(
+                        counts[i], want_counts[i], rtol=0, atol=0, msg=f"counts {i}"
+                    )
+                    torch.testing.assert_close(
+                        bias[i], want_bias[i], rtol=0, atol=0, msg=f"bias {i}"
+                    )
+                torch.testing.assert_close(
+                    output, want_output, rtol=1e-4, atol=1e-4
+                )
+                # The optimizer step leaves the gradients in place. Relative
+                # Frobenius norm, as `TestDeepSeekV3`'s balancer test: the
+                # grouped experts reorder their sums in the scan (measured
+                # 4.5e-4 worst, a routed-expert weight, on the Cloud Build
+                # CPU image).
+                for i, layer in enumerate(plain.layers.values()):
+                    row, pos = divmod(i, stack.period)
+                    for name, param in layer.named_parameters():
+                        key = stack._key(pos, name)  # pylint: disable=protected-access
+                        got = stack.holder_of(name)._parameters[key].grad[row]
+                        want = param.grad.to_local()
+                        error = (
+                            (got.to_local() - want).norm() / want.norm()
+                        ).item()
+                        self.assertLess(error, 1e-3, f"{arm} layers.{i}.{name}")
 
     def test_padding_mask_reaches_the_stacked_layers(self):
         """Every batch carries a padding mask, so stacking must take one.

@@ -30,6 +30,10 @@ from torch.nn.attention.flex_attention import (
 )
 import torch.utils._pytree as pytree
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
+from torchtitan.components.optimizer.optimizer import (
+    default_adamw,
+    OptimizersContainer,
+)
 from torchtitan.config import (
     CompileConfig,
     OverrideConfig,
@@ -3790,6 +3794,76 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
         "--config=graph_trainer_qwen3_debugmodel",
     ])
     self.assertFalse(default.tpu_config.log_required_ep_capacity_factor)
+
+
+class InGraphOptimizerStepPreHooksTest(absltest.TestCase):
+  """The in-graph step runs the optimizers' step pre-hooks once per step."""
+
+  def _trainer(self, events, grad_accum):
+    trainer = object.__new__(TpuGraphTrainer)
+    trainer._register_optimizer_buffers = mock.Mock()
+    scheduler = mock.Mock()
+    scheduler.get_last_lr.return_value = [1e-3]
+    trainer.lr_schedulers = SimpleNamespace(
+        schedulers=[scheduler], step=lambda: events.append("lr_step")
+    )
+    trainer.parallel_dims = SimpleNamespace(
+        dp_enabled=False, dp_cp_enabled=False
+    )
+    trainer.model_parts = [SimpleNamespace(_optstate_lr=torch.tensor(0.0))]
+    trainer.metrics_processor = mock.Mock()
+    trainer.metrics_processor.should_log.return_value = False
+    trainer.gradient_accumulation_steps = grad_accum
+    trainer.device = torch.device("cpu")
+    trainer.step = 1
+
+    def forward_backward_step(*, input_dict, global_valid_tokens):
+      del input_dict, global_valid_tokens
+      events.append("fwd_bwd")
+      return torch.tensor(1.0)
+
+    trainer.forward_backward_step = forward_backward_step
+    return trainer
+
+  def test_runs_container_pre_hooks_after_the_microbatches(self):
+    events = []
+    trainer = self._trainer(events, grad_accum=2)
+    # A real container, so the hook lands where `step()` would read it.
+    trainer.optimizers = OptimizersContainer(
+        default_adamw(), model_parts=[nn.Linear(2, 2)]
+    )
+    trainer.optimizers.register_step_pre_hook(
+        lambda optimizer, args, kwargs: events.append(
+            ("pre_hook", optimizer is trainer.optimizers, args, kwargs)
+        )
+    )
+    batch = (
+        {"input": torch.zeros(1, 4, dtype=torch.int64)},
+        torch.zeros(1, 4, dtype=torch.int64),
+    )
+    with mock.patch(
+        "torchtitan.models.common.aux_loss.AuxLoss.set_step_denominator"
+    ):
+      trainer._train_step_optimizer_in_graph(iter([batch, batch]))
+    self.assertEqual(
+        events,
+        ["fwd_bwd", "fwd_bwd", ("pre_hook", True, (), {}), "lr_step"],
+    )
+
+  def test_rejects_a_hook_that_returns_new_step_arguments(self):
+    trainer = object.__new__(TpuGraphTrainer)
+    trainer.optimizers = OptimizersContainer(
+        default_adamw(), model_parts=[nn.Linear(2, 2)]
+    )
+    trainer.optimizers.register_step_pre_hook(
+        lambda optimizer, args, kwargs: ((), {"closure": None})
+    )
+    with self.assertRaisesRegex(RuntimeError, "in-graph optimizer step"):
+      trainer._run_optimizer_step_pre_hooks()
+
+  def test_no_optimizers_is_a_no_op(self):
+    trainer = object.__new__(TpuGraphTrainer)
+    trainer._run_optimizer_step_pre_hooks()
 
 
 if __name__ == "__main__":

@@ -107,26 +107,30 @@ class _RecordLosses:
         json.dump(history, f)
 
 
-class _RecordEpDropStats:
-  """Runs the trainer, saving rank 0's losses and logged EP drop counts.
+class _RecordEpStats:
+  """Runs the trainer, saving rank 0's losses and logged EP stats.
 
-  Wraps ``TpuGraphTrainer._maybe_log_ep_drop_stats``, which returns the
-  batch-mesh sum it logged, so the record is what the run reported. A
-  module-level class for the same pickling reason as ``_RecordLosses``.
+  Wraps ``TpuGraphTrainer._maybe_log_ep_drop_stats`` and
+  ``_maybe_log_ep_load_stats``, which return what they logged (the batch-mesh
+  sum of the drop counts, and the max-reduced ``[routed, balanced]`` rows), so
+  the record is what the run reported. A module-level class for the same
+  pickling reason as ``_RecordLosses``.
   """
 
   def __init__(self, output_path: str):
     self.output_path = output_path
-    self.__name__ = "_RecordEpDropStats"
-    self.__qualname__ = "_RecordEpDropStats"
+    self.__name__ = "_RecordEpStats"
+    self.__qualname__ = "_RecordEpStats"
 
   def __call__(self, config):
     from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import TpuGraphTrainer  # pylint: disable=g-import-not-at-top
 
     losses = []
     drop_stats = []
+    load_stats = []
     original_log = metrics.MetricsProcessor.log
     original_drop_stats = TpuGraphTrainer._maybe_log_ep_drop_stats
+    original_load_stats = TpuGraphTrainer._maybe_log_ep_load_stats
 
     def log(processor, step, global_avg_loss, global_max_loss, *args, **kwargs):
       losses.append([step, global_avg_loss])
@@ -140,15 +144,31 @@ class _RecordEpDropStats:
         drop_stats.append([trainer.step, stats.tolist()])
       return stats
 
+    def log_load_stats(trainer):
+      stats = original_load_stats(trainer)
+      if stats is not None:
+        load_stats.append([trainer.step, stats.tolist()])
+      return stats
+
     with mock.patch.object(metrics.MetricsProcessor, "log", log):
       with mock.patch.object(
           TpuGraphTrainer, "_maybe_log_ep_drop_stats", log_drop_stats
       ):
-        torchtitan.experiments.tpu.train.start_trainer(config)
+        with mock.patch.object(
+            TpuGraphTrainer, "_maybe_log_ep_load_stats", log_load_stats
+        ):
+          torchtitan.experiments.tpu.train.start_trainer(config)
 
     if int(os.environ.get("RANK", "0")) == 0:
       with open(self.output_path, "w") as f:
-        json.dump({"losses": losses, "ep_drop_stats": drop_stats}, f)
+        json.dump(
+            {
+                "losses": losses,
+                "ep_drop_stats": drop_stats,
+                "ep_load_stats": load_stats,
+            },
+            f,
+        )
 
 
 # EP=2 flags shared by the Qwen3.5 MoE GraphTrainer EP tests.
@@ -766,7 +786,8 @@ class TpuGraphTrainerDistributedTest(
       # 4 token chunks, each capped separately at int(256 * 0.5) = 128 rows, so
       # at least half drop; the stats carry the sum over chunks. (Ring-of-Experts
       # would round each chunk's cap up to 1024 rows, above the chunk's 512-row
-      # worst case, and drop nothing.)
+      # worst case, and drop nothing.) Also logs the required capacity factor,
+      # per chunk, which must count the dropped routes too.
       dict(
           testcase_name="ragged_chunk4_half",
           extra_args=[
@@ -775,12 +796,14 @@ class TpuGraphTrainerDistributedTest(
               "--tpu_config.ep_capacity_factor=0.5",
           ],
           drops="at_least_half",
+          load_chunks=4,
       ),
-      # Dropless: nothing is collected.
-      dict(testcase_name="dropless", extra_args=[], drops=None),
+      # Dropless: no drop counts are collected. Also logs the required capacity
+      # factor (Ring-of-Experts, one token chunk).
+      dict(testcase_name="dropless", extra_args=[], drops=None, load_chunks=1),
   )
   def test_qwen3_5_moe_graph_trainer_ep2_capacity_reports_drops(
-      self, extra_args, drops
+      self, extra_args, drops, load_chunks=None
   ):
     """Capacity-bounded EP=2 reports every MoE layer's drops from the step.
 
@@ -788,11 +811,24 @@ class TpuGraphTrainerDistributedTest(
     output. A capacity-bounded run must count every rank's routes on every
     layer at steps 1 and 2; a dropless run must not collect them at all.
     Per rank: 512 tokens * top_k 2 = 1024 routes, worst case 2 * 1024 rows.
+
+    With ``load_chunks``, the run also sets
+    ``tpu_config.log_required_ep_capacity_factor`` and logs on both steps. Each
+    MoE layer then reports its most-loaded token chunk's routes to one rank,
+    max-reduced over the ranks, and the chunk's balanced share. The two ranks'
+    routes add up to twice the share, so the max is at least the share and at
+    most the EP=2 worst case, twice it, whether or not the buffer kept them.
+    Without ``load_chunks``, nothing is collected.
     """
     tokens_per_rank = 512  # _train_args' per-rank token budget.
+    if load_chunks is not None:
+      extra_args = extra_args + [
+          "--metrics.log_freq=1",
+          "--tpu_config.log_required_ep_capacity_factor",
+      ]
     path = os.path.join(self.create_tempdir().full_path, "record.json")
     self._train_qwen3_5_moe(
-        _RecordEpDropStats(path),
+        _RecordEpStats(path),
         _QWEN35_MOE_EP2 + ["--training.steps=2"] + extra_args,
     )
     with open(path) as f:
@@ -801,6 +837,18 @@ class TpuGraphTrainerDistributedTest(
 
     for step, loss in record["losses"]:
       self.assertTrue(math.isfinite(loss), msg=f"step {step}")
+    if load_chunks is None:
+      self.assertEqual(record["ep_load_stats"], [])
+    else:
+      self.assertEqual([step for step, _ in record["ep_load_stats"]], [1, 2])
+      balanced = tokens_per_rank // load_chunks * 2  # top_k 2
+      for step, rows in record["ep_load_stats"]:
+        msg = f"step {step} load"
+        self.assertNotEmpty(rows, msg=msg)
+        for routed, balanced_rows in rows:
+          self.assertEqual(balanced_rows, balanced, msg=msg)
+          self.assertGreaterEqual(routed, balanced, msg=msg)
+          self.assertLessEqual(routed, 2 * balanced, msg=msg)
     if drops is None:
       self.assertEqual(record["ep_drop_stats"], [])
       return

@@ -1602,8 +1602,9 @@ def test_roe_fp8_fused_combine_mode_is_checked():
     for bad in ("on", True):
         with pytest.raises(ValueError, match="must be one of"):
             build(roe_fp8_fused_combine=bad, roe_3d_tokens=True)
-    with pytest.raises(ValueError, match="fused backward row gather"):
-        build(roe_fp8_fused_combine="fwd_bwd", roe_3d_tokens=True)
+    assert build(
+        roe_fp8_fused_combine="fwd_bwd", roe_3d_tokens=True
+    ).roe_fp8_fused_combine == "fwd_bwd"
     with pytest.raises(ValueError, match="roe_3d_tokens=True"):
         build(roe_fp8_fused_combine="fwd")
     assert build().roe_fp8_fused_combine == "off"

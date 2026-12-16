@@ -2171,6 +2171,172 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                 prev_skip
             )
 
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_moe_pipeline_cp_headtail_segment_ids_parity(self):
+        """Under KVAllGather CP, 2-MB MoE pipeline splits local tokens and full segment_ids in interleaved order."""
+        from types import SimpleNamespace
+        from torchtitan.experiments.tpu.components.unflatten_shim import (
+            get_unflatten_seq_len,
+        )
+        from torchtitan.experiments.tpu.distributed.cp_attention import (
+            KVAllGatherCPInnerAttention,
+            UlyssesCPInnerAttention,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+            _run_moe_pipelined_layers,
+        )
+
+        class _FakeCPMesh:
+            def __init__(self, size: int):
+                self._group = SimpleNamespace(size=lambda: size)
+
+            def get_group(self):
+                return self._group
+
+        class _FakeKVAllGatherCP(KVAllGatherCPInnerAttention, nn.Module):
+            def __init__(self, cp: int):
+                nn.Module.__init__(self)
+                self._cp_rank_mesh = _FakeCPMesh(cp)
+
+        class _FakeUlyssesCP(UlyssesCPInnerAttention, nn.Module):
+            def __init__(self, cp: int):
+                nn.Module.__init__(self)
+                self._cp_rank_mesh = _FakeCPMesh(cp)
+
+        base_block_cls = self._make_generic_moe_block_cls()
+
+        class _DocSensitiveCPBlock(base_block_cls):
+            """Depends on per-sequence full segment_ids so any sequence mis-pairing changes output."""
+
+            def __init__(self, dim: int, cp: int):
+                super().__init__(dim)
+                self.inner_attention = _FakeKVAllGatherCP(cp)
+                self.cp = cp
+
+            def forward(
+                self,
+                x: torch.Tensor,
+                attention_masks=None,
+                positions: torch.Tensor | None = None,
+                segment_ids: torch.Tensor | None = None,
+                *,
+                padding_mask: torch.Tensor | None = None,
+            ) -> torch.Tensor:
+                del attention_masks
+                full_seq = get_unflatten_seq_len()
+                assert full_seq is not None
+                local_seq = full_seq // self.cp
+                bsz = x.shape[0] // local_seq
+                assert segment_ids is not None
+                seg_2d = segment_ids.reshape(bsz, full_seq).float()
+                pos_2d = positions.reshape(bsz, local_seq).float()
+                # Sequence-specific scale from each sequence's own full segment_ids + local positions.
+                seq_weight = (seg_2d.mean(dim=1, keepdim=True) + 0.1 * pos_2d).reshape(-1, 1)
+                h = x + self.attn_proj(x) * seq_weight
+                return h + self.moe(h, padding_mask_T=padding_mask)
+
+        torch.manual_seed(7)
+        dim, cp, bsz, full_seq = 8, 2, 4, 16
+        local_seq = full_seq // cp
+        tokens = bsz * local_seq
+        block = _DocSensitiveCPBlock(dim, cp=cp)
+        params = {k: v.detach().clone().requires_grad_(True) for k, v in block.named_parameters()}
+        x_ref = torch.randn(tokens, dim, requires_grad=True)
+        grad_out = torch.randn(tokens, dim)
+        positions = torch.arange(tokens, dtype=torch.int64)
+        # Distinct packed-document patterns per sequence (seqs 0,1,2,3 all differ).
+        seg_2d = torch.tensor(
+            [
+                [0] * 16,
+                [0] * 4 + [1] * 12,
+                [0] * 2 + [1] * 5 + [2] * 9,
+                [0] * 1 + [1] * 3 + [2] * 4 + [3] * 8,
+            ],
+            dtype=torch.int32,
+        )
+        seg_1d = seg_2d.reshape(-1)
+        pad_mask = torch.zeros(tokens, dtype=torch.bool)
+        pad_mask[local_seq - 1 :: local_seq] = True
+
+        for seg_name, seg_tensor in (("folded_1d", seg_1d), ("2d", seg_2d)):
+            params_ref = {k: v.detach().clone().requires_grad_(True) for k, v in params.items()}
+            x_r = x_ref.detach().clone().requires_grad_(True)
+            with set_unflatten_seq_len(full_seq):
+                y_ref = torch.func.functional_call(
+                    block, params_ref, (x_r, None, positions, seg_tensor), {"padding_mask": pad_mask}
+                )
+            (y_ref * grad_out).sum().backward()
+            ref_dx = x_r.grad.clone()
+            ref_grads = {k: v.grad.clone() for k, v in params_ref.items()}
+
+            for mode in ("1", "3"):
+                params_t = {k: v.detach().clone().requires_grad_(True) for k, v in params.items()}
+                x_t = x_ref.detach().clone().requires_grad_(True)
+                with (
+                    set_unflatten_seq_len(full_seq),
+                    patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": mode}),
+                ):
+                    plan = _prepare_moe_pipeline(
+                        [block],
+                        x_t.detach(),
+                        (None, positions, seg_tensor),
+                        {"padding_mask": pad_mask},
+                    )
+                    self.assertIsNotNone(plan, msg=f"{seg_name} mode={mode}")
+                    self.assertEqual(plan.cp_degree, cp)
+                    self.assertEqual(plan.seq_len, local_seq)
+                    self.assertEqual(plan.full_seq_len, full_seq)
+                    y_pipe = _run_moe_pipelined_layers(
+                        x_t,
+                        (None, positions, seg_tensor),
+                        [block],
+                        lambda _pos: params_t,
+                        plan,
+                        save_outputs=False,
+                        kwargs={"padding_mask": pad_mask},
+                    )
+                torch.testing.assert_close(
+                    y_pipe, y_ref.detach(), rtol=1e-5, atol=1e-5,
+                    msg=f"{seg_name} mode={mode}",
+                )
+                (y_pipe * grad_out).sum().backward()
+                torch.testing.assert_close(x_t.grad, ref_dx, rtol=1e-5, atol=1e-5)
+                for k in params_t:
+                    torch.testing.assert_close(
+                        params_t[k].grad, ref_grads[k], rtol=1e-5, atol=1e-5,
+                        msg=f"{seg_name} mode={mode} param={k}",
+                    )
+
+        # Also check cp=1 with legacy 2-D (bsz, seq_len) segment_ids.
+        blk_cp1 = _DocSensitiveCPBlock(dim, cp=1)
+        seg_cp1 = seg_2d[:, :local_seq].contiguous()
+        with (
+            set_unflatten_seq_len(local_seq),
+            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "1"}),
+        ):
+            plan_cp1 = _prepare_moe_pipeline(
+                [blk_cp1], x_ref.detach(), (None, positions, seg_cp1)
+            )
+            self.assertIsNotNone(plan_cp1)
+            self.assertEqual(plan_cp1.arg_split_modes, ("keep", "local", "full_2d"))
+
+        # Odd/single local sequence (B=1) and Ulysses CP must gate off cleanly.
+        with (
+            set_unflatten_seq_len(full_seq),
+            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
+        ):
+            self.assertIsNone(
+                _prepare_moe_pipeline(
+                    [block], torch.randn(local_seq, dim), (None, positions[:local_seq], seg_1d[:full_seq])
+                )
+            )
+            ulysses_blk = base_block_cls(dim)
+            ulysses_blk.inner_attention = _FakeUlyssesCP(cp=2)
+            self.assertIsNone(
+                _prepare_moe_pipeline([ulysses_blk], x_ref.detach(), ())
+            )
+
 
 class _Fp8Experts(nn.Module):
     """Opts in to pre-quantized gathers like FP8 `TpuGroupedExperts`."""

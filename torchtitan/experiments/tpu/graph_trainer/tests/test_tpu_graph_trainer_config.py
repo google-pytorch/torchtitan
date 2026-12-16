@@ -3961,8 +3961,11 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
         )
     )
     # Precompiled steps remain unavailable for both.
-    precomp_cfg = SimpleNamespace(
-        compile=SimpleNamespace(precompile_artifact_dir="/tmp/precomp")
+    precomp_trainer = SimpleNamespace(
+        model_parts=[stacked],
+        config=SimpleNamespace(
+            compile=SimpleNamespace(precompile_artifact_dir="/tmp/precomp")
+        ),
     )
     precomp_trainer = SimpleNamespace(model_parts=[stacked], config=precomp_cfg)
     for allow_stacked in (False, True):

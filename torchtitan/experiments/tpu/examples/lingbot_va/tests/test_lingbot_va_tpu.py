@@ -1,12 +1,272 @@
-import unittest
+"""Tests of the LingBot-VA port.
 
+The reference-parity tests compare against ``lingbot_va_reference.pt``, which
+``dump_lingbot_va_reference.py`` writes by running the reference repository;
+the provenance is stored in the file. Run with ``--device=tpu`` or
+``--device=cpu``.
+"""
+
+import os
+
+from absl import logging
+from absl.testing import absltest
 import numpy as np
 import torch
 
 from torchtitan.experiments.tpu.examples.lingbot_va import model_registry
 from torchtitan.experiments.tpu.examples.lingbot_va import datasets, flow_matching
 from torchtitan.experiments.tpu.examples.lingbot_va.mask import build_attention_masks, token_ids
-from torchtitan.experiments.tpu.examples.lingbot_va.model import apply_rotary_emb
+from torchtitan.experiments.tpu.examples.lingbot_va.model import LingBotVAModel, apply_rotary_emb
+from torchtitan.experiments.tpu.examples.lingbot_va.state_dict_adapter import (
+    LingBotVAStateDictAdapter,
+)
+from torchtitan.experiments.tpu.testing import test_utils
+from torchtitan.experiments.tpu.testing.base_device_test import BaseAcceleratorDeviceTest
+
+_FIXTURE = os.path.join(os.path.dirname(__file__), "lingbot_va_reference.pt")
+# Bounds of the parity test.
+_OUTPUT_TOL = 1e-4  # atol and rtol of the predictions
+_LOSS_TOL = 1e-5
+_GRAD_REL_TOL = 1e-4  # per-tensor relative L2
+_GRAD_SMALL_NORM = 1e-4  # below this reference norm, compare absolutely
+_GRAD_ABS_TOL = 1e-6
+
+
+def _load_fixture() -> dict:
+    return torch.load(_FIXTURE, map_location="cpu", weights_only=True)
+
+
+def _gradient_errors(
+    gradients: dict[str, torch.Tensor], reference: dict[str, torch.Tensor]
+) -> tuple[dict[str, float], float]:
+    """Per-tensor gradient check.
+
+    Returns the tensors out of bounds with their error, and the largest
+    relative L2 error over the tensors that are compared relatively.
+    """
+    failures, worst_relative = {}, 0.0
+    for name, ref in reference.items():
+        ref = ref.double()
+        diff = torch.linalg.vector_norm(gradients[name].double() - ref).item()
+        ref_norm = torch.linalg.vector_norm(ref).item()
+        if ref_norm < _GRAD_SMALL_NORM:
+            if diff > _GRAD_ABS_TOL:
+                failures[name] = diff
+            continue
+        relative = diff / ref_norm
+        worst_relative = max(worst_relative, relative)
+        if relative > _GRAD_REL_TOL:
+            failures[name] = relative
+    return failures, worst_relative
+
+
+class TestLingBotVAReferenceParity(BaseAcceleratorDeviceTest):
+    """One forward and backward pass against the reference implementation."""
+
+    def setUp(self):
+        super().setUp()
+        previous = torch.get_float32_matmul_precision()
+        torch.set_float32_matmul_precision("highest")
+        self.addCleanup(torch.set_float32_matmul_precision, previous)
+        self.ref = _load_fixture()
+
+    def _build_model(self) -> LingBotVAModel:
+        config = dict(self.ref["model_config"])
+        config["patch_size"] = tuple(config["patch_size"])
+        model_config = LingBotVAModel.Config(**config)
+        model = LingBotVAModel(model_config)
+        adapter = LingBotVAStateDictAdapter(model_config, None)
+        result = model.load_state_dict(
+            adapter.from_hf(self.ref["state_dict"]), strict=False
+        )
+        self.assertEmpty(result.missing_keys)
+        self.assertEmpty(result.unexpected_keys)
+        return model.to(self.accelerator_device)
+
+    def _run(self, model: LingBotVAModel, chunk_size: int, window_size: int):
+        """Returns predictions, (video, action) losses and CPU gradients."""
+        ref, device = self.ref, self.accelerator_device
+        inputs = {k: v.to(device) for k, v in ref["inputs"].items()}
+        patch_size = tuple(model.patch_size)
+        latent_shape = tuple(inputs["noisy_latents"].shape)
+        action_shape = tuple(inputs["noisy_actions"].shape)
+        masks = build_attention_masks(
+            latent_shape, action_shape, patch_size, chunk_size, window_size,
+            text_tokens_per_sample=inputs["text_emb"].shape[1], device=device,
+        )  # fmt: skip
+        model.zero_grad(set_to_none=True)
+        latent_pred, action_pred = model(
+            inputs["noisy_latents"], inputs["cond_latents"],
+            inputs["noisy_actions"], inputs["cond_actions"], inputs["text_emb"],
+            inputs["latent_timesteps"], inputs["latent_cond_timesteps"],
+            inputs["action_timesteps"], inputs["action_cond_timesteps"], *masks,
+        )  # fmt: skip
+
+        def weights(shift: float, timesteps: torch.Tensor) -> torch.Tensor:
+            schedule = flow_matching.FlowMatchSchedule(shift).to(device)
+            ids = (schedule.timesteps[None] - timesteps.reshape(-1, 1)).abs().argmin(1)
+            return schedule.weights[ids].reshape(timesteps.shape)
+
+        latent_loss = flow_matching.frame_weighted_mse(
+            flow_matching.unpatchify(latent_pred, latent_shape, patch_size),
+            inputs["latent_target"],
+            weights(5.0, inputs["latent_timesteps"]),
+            None,
+        )
+        _, _, num_frames, per_frame, last = action_shape
+        action_loss = flow_matching.frame_weighted_mse(
+            action_pred.unflatten(1, (num_frames, per_frame, last)).permute(0, 4, 1, 2, 3),
+            inputs["action_target"],
+            weights(1.0, inputs["action_timesteps"]),
+            inputs["actions_mask"],
+        )
+        (latent_loss + action_loss).backward()
+        gradients = {
+            name: param.grad.detach().float().cpu()
+            for name, param in model.named_parameters()
+            if param.grad is not None
+        }
+        return (
+            latent_pred.detach().float().cpu(),
+            action_pred.detach().float().cpu(),
+            latent_loss.detach().float().cpu(),
+            action_loss.detach().float().cpu(),
+            gradients,
+        )
+
+    def test_forward_loss_and_gradients_match_reference(self):
+        ref = self.ref
+        latent_pred, action_pred, latent_loss, action_loss, gradients = self._run(
+            self._build_model(), ref["chunk_size"], ref["window_size"]
+        )
+        for name, got, want in (
+            ("video prediction", latent_pred, ref["latent_pred"]),
+            ("action prediction", action_pred, ref["action_pred"]),
+        ):
+            test_utils.check_equivalence(
+                got.reshape(want.shape), want, atol=_OUTPUT_TOL, rtol=_OUTPUT_TOL, check_name=name
+            )
+        test_utils.check_equivalence(
+            latent_loss, ref["latent_loss"], atol=_LOSS_TOL, rtol=_LOSS_TOL, check_name="video loss"
+        )
+        test_utils.check_equivalence(
+            action_loss, ref["action_loss"], atol=_LOSS_TOL, rtol=_LOSS_TOL, check_name="action loss"
+        )
+
+        self.assertEqual(set(gradients), set(ref["gradients"]))
+        failures, worst_relative = _gradient_errors(gradients, ref["gradients"])
+        self.assertEmpty(failures)
+        logging.info(
+            "measured: max |output diff| %.3e / %.3e, |loss diff| %.3e / %.3e, "
+            "worst gradient relative L2 %.3e over %d tensors",
+            (latent_pred.reshape(ref["latent_pred"].shape) - ref["latent_pred"]).abs().max(),
+            (action_pred.reshape(ref["action_pred"].shape) - ref["action_pred"]).abs().max(),
+            (latent_loss - ref["latent_loss"]).abs(),
+            (action_loss - ref["action_loss"]).abs(),
+            worst_relative,
+            len(gradients),
+        )
+
+    def test_gradient_check_rejects_wrong_gradients(self):
+        """Negative controls: the gradient check must be able to fail."""
+        ref_gradients = self.ref["gradients"]
+        passing, _ = _gradient_errors(ref_gradients, ref_gradients)
+        self.assertEmpty(passing)
+        zeroed = {name: torch.zeros_like(g) for name, g in ref_gradients.items()}
+        flipped = {name: -g for name, g in ref_gradients.items()}
+        for wrong in (zeroed, flipped):
+            failures, _ = _gradient_errors(wrong, ref_gradients)
+            self.assertLen(failures, len(ref_gradients))
+
+    def test_another_attention_mask_does_not_match(self):
+        """Negative control: the parity bounds detect a different mask."""
+        ref = self.ref
+        latent_pred, _, _, _, gradients = self._run(self._build_model(), 3, 0)
+        want = ref["latent_pred"]
+        self.assertGreater(
+            (latent_pred.reshape(want.shape) - want).abs().max().item(), 100 * _OUTPUT_TOL
+        )
+        failures, _ = _gradient_errors(gradients, ref["gradients"])
+        self.assertNotEmpty(failures)
+
+
+class TestReferenceTables(absltest.TestCase):
+    """Masks, schedules and action processing against the reference dump."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.ref = _load_fixture()
+
+    def test_attention_masks_equal_reference(self):
+        inputs = self.ref["inputs"]
+        for setting, want in self.ref["masks"].items():
+            chunk, window = (int(v) for v in setting.split(","))
+            mask, cross = build_attention_masks(
+                tuple(inputs["noisy_latents"].shape), tuple(inputs["noisy_actions"].shape),
+                tuple(self.ref["model_config"]["patch_size"]), chunk, window,
+                text_tokens_per_sample=inputs["text_emb"].shape[1],
+            )  # fmt: skip
+            self.assertTrue(torch.equal(mask, want["self"]), setting)
+            self.assertTrue(torch.equal(cross, want["cross"]), setting)
+        # The settings are different masks, so equality above is not vacuous.
+        dumped = [m["self"] for m in self.ref["masks"].values()]
+        self.assertFalse(torch.equal(dumped[0], dumped[1]))
+
+    def test_schedules_equal_reference(self):
+        for shift, want in self.ref["schedules"].items():
+            schedule = flow_matching.FlowMatchSchedule(float(shift))
+            self.assertTrue(torch.equal(schedule.sigmas, want["sigmas"]))
+            self.assertTrue(torch.equal(schedule.timesteps, want["timesteps"]))
+            self.assertTrue(torch.equal(schedule.weights, want["weights"]))
+
+    def test_action_processing_equals_reference(self):
+        want = self.ref["actions"]
+        actions, mask = datasets.process_actions(
+            want["raw"].numpy(), want["frame_ids"], want["start_frame"],
+            datasets.robotwin_data_config(),
+        )  # fmt: skip
+        self.assertTrue(torch.equal(mask, want["mask"].reshape(mask.shape)))
+        torch.testing.assert_close(
+            actions, want["processed"].reshape(actions.shape).to(actions.dtype), atol=1e-6, rtol=0
+        )
+
+
+class TestStateDictAndFlavors(absltest.TestCase):
+    def test_state_dict_round_trip(self):
+        model_config = model_registry("debug").model
+        model = model_config.build()
+        model.init_weights()  # parameters are uninitialized memory before this
+        adapter = LingBotVAStateDictAdapter(model_config, None)
+        state_dict = model.state_dict()
+        restored = adapter.from_hf(adapter.to_hf(state_dict))
+        self.assertEqual(list(restored), list(state_dict))
+        for name, tensor in state_dict.items():
+            self.assertTrue(torch.equal(restored[name], tensor), name)
+        result = model.load_state_dict(restored, strict=False)
+        self.assertEmpty(result.missing_keys)
+        self.assertEmpty(result.unexpected_keys)
+
+    def test_from_hf_drops_the_unused_convolution(self):
+        model_config = model_registry("debug").model
+        model = model_config.build()
+        adapter = LingBotVAStateDictAdapter(model_config, None)
+        released = dict(model.state_dict())
+        released["patch_embedding.weight"] = torch.zeros(1)
+        released["patch_embedding.bias"] = torch.zeros(1)
+        self.assertEqual(set(adapter.from_hf(released)), set(model.state_dict()))
+
+    def test_flavors(self):
+        # Sizes of transformer/config.json in robbyant/lingbot-va-base.
+        base = model_registry("base").model
+        self.assertEqual(base.num_layers, 30)
+        self.assertEqual(base.num_attention_heads * base.attention_head_dim, 3072)
+        self.assertEqual(base.ffn_dim, 14336)
+        with torch.device("meta"):
+            model = base.build()
+        self.assertEqual(sum(p.numel() for p in model.parameters()), 5_088_872_670)
+        debug = model_registry("debug").model
+        self.assertEqual((debug.in_channels, debug.action_dim, debug.text_dim), (48, 30, 4096))
 
 PATCH = (1, 2, 2)
 LATENT_SHAPE = (2, 48, 4, 4, 4)  # B, C, F, H, W -> 4 video tokens per frame
@@ -32,7 +292,7 @@ def brute_force_mask(chunk: int, window: int) -> torch.Tensor:
     return mask
 
 
-class TestAttentionMask(unittest.TestCase):
+class TestAttentionMask(absltest.TestCase):
     def test_matches_pairwise_rule(self):
         for chunk, window in [(1, 4), (2, 1), (3, 64), (4, 0)]:
             mask, _ = build_attention_masks(
@@ -70,16 +330,7 @@ class TestAttentionMask(unittest.TestCase):
         self.assertIsNone(cross)
 
 
-class TestFlowMatching(unittest.TestCase):
-    def test_schedule_endpoints_and_shift(self):
-        unshifted = flow_matching.FlowMatchSchedule(1.0)
-        self.assertEqual(unshifted.sigmas[0].item(), 1.0)
-        self.assertAlmostEqual(unshifted.sigmas[500].item(), 0.5, places=6)
-        shifted = flow_matching.FlowMatchSchedule(5.0)
-        # sigma' = shift * sigma / (1 + (shift - 1) * sigma) at sigma = 0.5
-        self.assertAlmostEqual(shifted.sigmas[500].item(), 2.5 / 3.0, places=6)
-        self.assertAlmostEqual(shifted.weights.sum().item(), 1000.0, places=1)
-
+class TestFlowMatching(absltest.TestCase):
     def test_add_noise_interpolates_per_frame(self):
         gen = torch.Generator().manual_seed(0)
         data = torch.randn(2, 3, 5, 2, 2)
@@ -139,7 +390,7 @@ class TestFlowMatching(unittest.TestCase):
         self.assertAlmostEqual(loss.item(), 1.5, places=4)
 
 
-class TestModel(unittest.TestCase):
+class TestModel(absltest.TestCase):
     def test_rotation_matches_complex_multiplication(self):
         x = torch.randn(7, 2, 8)
         angles = torch.randn(7, 4)
@@ -186,7 +437,7 @@ class TestModel(unittest.TestCase):
         self.assertFalse(torch.allclose(latent_changed[1], latent_out[1]))
 
 
-class TestPadding(unittest.TestCase):
+class TestPadding(absltest.TestCase):
     def _batch(self, num_frames: int) -> dict[str, torch.Tensor]:
         gen = torch.Generator().manual_seed(1)
         mask = torch.zeros(30, num_frames, 2, 1, dtype=torch.bool)
@@ -300,7 +551,7 @@ class TestPadding(unittest.TestCase):
             self.assertEqual(sorted(train.segments + held.segments), sorted(every.segments))
 
 
-class TestActions(unittest.TestCase):
+class TestActions(absltest.TestCase):
     def test_layout_normalization_and_mask(self):
         cfg = datasets.robotwin_data_config()
         rng = np.random.default_rng(0)
@@ -347,4 +598,4 @@ class TestActions(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    absltest.main()

@@ -27,12 +27,14 @@ read; `videos/` is not.
 ## Usage
 
 ```bash
-# Tiny model on random data, no assets needed.
-MODULE=torchtitan.experiments.tpu.examples.lingbot_va CONFIG=lingbot_va_debugmodel NGPU=1 ./run_train.sh
+# Tiny model on random data, no assets needed. One process per TPU chip.
+python -m torch.distributed.run --nproc_per_node=8 -m torchtitan.experiments.tpu.train \
+    --module=torchtitan.experiments.tpu.examples.lingbot_va --config=lingbot_va_debugmodel
 
-# The reference's robotwin_train recipe.
-MODULE=torchtitan.experiments.tpu.examples.lingbot_va CONFIG=lingbot_va_robotwin ./run_train.sh \
-    --lingbot_va.gradient_accumulation_steps 2
+# The reference's robotwin_train recipe, from the released checkpoint.
+python -m torch.distributed.run --nproc_per_node=8 -m torchtitan.experiments.tpu.train \
+    --module=torchtitan.experiments.tpu.examples.lingbot_va --config=lingbot_va_robotwin \
+    --checkpoint.load_only --lingbot_va.gradient_accumulation_steps 2
 ```
 
 Each rank processes one sample per forward pass, because samples differ in
@@ -94,3 +96,17 @@ Known differences:
   blocks; padding is masked out there and not needed here.
 - Random numbers (timesteps, noise, chunk and window sizes) are drawn on the
   host from a seeded generator, so they do not match the reference's stream.
+
+## Tests
+
+```bash
+python -m torchtitan.experiments.tpu.examples.lingbot_va.tests.test_lingbot_va_tpu --device=tpu  # or cpu
+python -m torchtitan.experiments.tpu.tests.test_train_distributed --num_devices=8 --device=tpu \
+    TrainDistributedTest.test_train_distributed_lingbot_va_fsdp \
+    TrainDistributedTest.test_train_distributed_lingbot_va_simplefsdp
+```
+
+The parity test compares one forward and backward pass with tensors dumped
+from the reference repository (`tests/lingbot_va_reference.pt`, written by
+`tests/dump_lingbot_va_reference.py`, which records what it changes in the
+reference to run it on a CPU in float32).

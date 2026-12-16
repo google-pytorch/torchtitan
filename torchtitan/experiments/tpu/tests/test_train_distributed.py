@@ -774,6 +774,33 @@ class TrainDistributedTest(
               device_type.AcceleratorDeviceType.CUDA,
           ],
       ),
+      # lingbot_va (video-action flow matching; random latents, no assets).
+      # The token budget is restated: default_args sizes it for a 128-token
+      # text context, and this trainer takes one 2448-token sample per pass.
+      dict(
+          testcase_name="lingbot_va_fsdp",
+          module="torchtitan.experiments.tpu.examples.lingbot_va",
+          config="lingbot_va_debugmodel",
+          data_parallel_shard_degree=-1,
+          tensor_parallel_degree=1,
+          args=[
+              "--parallelism.no-use_simple_fsdp",
+              "--training.max_context_length=2448",
+              "--training.num_tokens_per_microbatch_per_dp_rank=2448",
+          ],
+      ),
+      dict(
+          testcase_name="lingbot_va_simplefsdp",
+          module="torchtitan.experiments.tpu.examples.lingbot_va",
+          config="lingbot_va_debugmodel",
+          data_parallel_shard_degree=-1,
+          tensor_parallel_degree=1,
+          args=[
+              "--parallelism.use_simple_fsdp",
+              "--training.max_context_length=2448",
+              "--training.num_tokens_per_microbatch_per_dp_rank=2448",
+          ],
+      ),
   ])
   def test_train_distributed(
       self,

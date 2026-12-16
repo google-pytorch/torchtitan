@@ -385,6 +385,9 @@ class RandomLatentDataLoader(BaseDataLoader):
         text_dim: int = 4096
         seed: int = 0
         num_cached_batches: int = 4
+        dataset_path: str = ""
+        dataset: str = ""
+        """Unused. The shared end-to-end test passes both to every model."""
 
     def __init__(self, config: Config, *, dp_rank: int = 0, **kwargs):
         del kwargs

@@ -11,14 +11,15 @@ from .model import LingBotVAModel
 logger = logging.getLogger(__name__)
 
 _INDEX_FILE = "diffusion_pytorch_model.safetensors.index.json"
+_UNUSED_PREFIX = "patch_embedding."
 
 
 class LingBotVAStateDictAdapter(StateDictAdapter):
     """Adapter for the ``transformer/`` folder of a released LingBot-VA checkpoint.
 
     The model keeps the checkpoint's parameter names, so both directions are
-    the identity. The released files also hold an unused ``patch_embedding``
-    convolution; it is never requested, so loading skips it.
+    the identity, except that ``from_hf`` drops the unused ``patch_embedding``
+    convolution that the released files also hold.
     """
 
     def __init__(self, model_config: LingBotVAModel.Config, hf_assets_path: str | None):
@@ -31,11 +32,15 @@ class LingBotVAStateDictAdapter(StateDictAdapter):
                 # File names look like `diffusion_pytorch_model-00001-of-00003...`.
                 key: int(re.search(r"\d+", file_name).group(0))
                 for key, file_name in weight_map.items()
-                if not key.startswith("patch_embedding.")
+                if not key.startswith(_UNUSED_PREFIX)
             }
 
     def to_hf(self, state_dict: dict[str, Any]) -> dict[str, Any]:
         return dict(state_dict)
 
     def from_hf(self, hf_state_dict: dict[str, Any]) -> dict[str, Any]:
-        return dict(hf_state_dict)
+        return {
+            key: value
+            for key, value in hf_state_dict.items()
+            if not key.startswith(_UNUSED_PREFIX)
+        }

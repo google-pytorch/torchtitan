@@ -18,10 +18,15 @@ import math
 import typing
 from dataclasses import dataclass
 
+import torchtitan.experiments.tpu.rl_nc_ray  # Ensure mock runs first
+
+# Fail fast before the ray / torchtitan.rl imports below, which no longer
+# resolve (see DEPRECATION_MESSAGE).
+if __name__ == "__main__":
+    raise RuntimeError(torchtitan.experiments.tpu.rl_nc_ray.DEPRECATION_MESSAGE)
+
 import ray
 import ray.util.scheduling_strategies
-
-import torchtitan.experiments.tpu.rl_nc_ray  # Ensure mock runs first
 
 from torchtitan.config.manager import ConfigManager
 from torchtitan.experiments.rl.controller import Controller

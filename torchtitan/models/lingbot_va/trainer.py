@@ -21,6 +21,7 @@ import spmd_types as spmd
 import torch
 
 from torchtitan.components.data.loader import DataloaderExhaustedError
+from torchtitan.components.tokenizer import BaseTokenizer
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
 from torchtitan.models.lingbot_va.flow_matching import (
@@ -66,9 +67,34 @@ def sequence_length(batch: dict[str, torch.Tensor], patch_size: tuple[int, int, 
     return 2 * B * (video + actions)
 
 
+class NoTokenizer(BaseTokenizer):
+    """Placeholder: text is read as cached text-encoder embeddings, never tokenized."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(BaseTokenizer.Config):
+        pass
+
+    def __init__(self, config: Config, *, tokenizer_path: str = "", **kwargs):
+        del config, tokenizer_path, kwargs
+        super().__init__()
+
+    def encode(self, *args, **kwargs) -> list[int]:
+        raise NotImplementedError("LingBot-VA trains on cached text embeddings.")
+
+    def decode(self, *args, **kwargs) -> str:
+        raise NotImplementedError("LingBot-VA trains on cached text embeddings.")
+
+    def get_vocab_size(self) -> int:
+        return 0
+
+
 class LingBotVATrainer(Trainer):
     @dataclass(kw_only=True, slots=True)
     class Config(TPUTrainerConfig):
+        # hf_assets_path holds the transformer checkpoint, not tokenizer files.
+        tokenizer: NoTokenizer.Config = (  # pyrefly: ignore [bad-override]
+            field(default_factory=NoTokenizer.Config)
+        )
         lingbot_va: LingBotVAConfig = field(default_factory=LingBotVAConfig)
 
     def __init__(self, config: Config):

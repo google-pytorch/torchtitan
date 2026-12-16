@@ -63,6 +63,7 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuEpDispatchMetadata,
     begin_routed_experts_capture,
     end_routed_experts_capture,
+    TpuRoutedExperts,
 )
 from torchtitan.experiments.tpu.components.unflatten_shim import (
     get_unflatten_seq_len,
@@ -521,6 +522,41 @@ def _run_attn_route_intercept(
     return base_mb, normed_mb, scores_mb, ids_mb, counts_mb
 
 
+def _ep_load_stat_paths(template: nn.Module) -> list[str]:
+    """Paths of the ``TpuRoutedExperts`` in ``template`` that record load."""
+    return [
+        path
+        for path, mod in template.named_modules()
+        if isinstance(mod, TpuRoutedExperts)
+        and mod.ep_load_stats_supported
+        and mod.collect_ep_load_stats
+    ]
+
+
+def _bind_ep_load_stat_buffers(
+    paths: list[str],
+    params: dict[str, torch.Tensor],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[dict[str, torch.Tensor], list[torch.Tensor]]:
+    """Allocates fresh per-MoE sink buffers and binds them into ``params``.
+
+    A scan body may only write tensors it allocated itself; passing a fresh
+    buffer through ``functional_call`` lets ``TpuRoutedExperts`` record its
+    ``[routed, balanced]`` counts without mutating any captured module.
+    The buffers start at -1, so a layer that never records stays negative
+    and the trainer rejects it instead of logging a factor of 0.
+    """
+    bufs = [torch.full((2,), -1, dtype=dtype, device=device) for _ in paths]
+    if not bufs:
+        return params, bufs
+    merged = dict(params)
+    for path, buf in zip(paths, bufs):
+        key = f"{path}._ep_load_stats_out_2" if path else "_ep_load_stats_out_2"
+        merged[key] = buf
+    return merged, bufs
+
+
 def _run_moe_pipelined_layers(
     carry: torch.Tensor,
     args: tuple[Any, ...],
@@ -530,11 +566,14 @@ def _run_moe_pipelined_layers(
     *,
     save_outputs: bool,
     kwargs: dict[str, Any] | None = None,
-) -> torch.Tensor:
+    collect_load_stats: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Model-agnostic 2-microbatch MoE pipelined execution over ``templates``.
 
     ``kwargs`` are the layers' keyword inputs (e.g. ``padding_mask``); like
-    ``args``, per-token tensors among them are split per microbatch.
+    ``args``, per-token tensors among them are split per microbatch. When
+    ``collect_load_stats`` is True, also returns the ``[n_recording, 2]``
+    int32 ``[routed, balanced]`` max across microbatches/subchunks per layer.
     """
     seq_len = plan.seq_len
     leading_size = carry.shape[0]
@@ -551,10 +590,17 @@ def _run_moe_pipelined_layers(
         )
 
     pending_b = None
+    layer_stats: list[torch.Tensor] = []
     for position, template in enumerate(templates):
         layer_params = params_for_pos(position)
         routed_prefix, routed = plan.routed_specs[position]
         experts_params = _inner_experts_params_for(layer_params, routed_prefix)
+        record_pos_load = (
+            collect_load_stats
+            and isinstance(routed, TpuRoutedExperts)
+            and routed.ep_load_stats_supported
+            and routed.collect_ep_load_stats
+        )
 
         # Stage 1: prev mb1 Combine RS || mb0 Attn + Router + Shared
         if pending_b is not None:
@@ -607,6 +653,10 @@ def _run_moe_pipelined_layers(
                     plan.barriers, x_all_a, scores_all_a, normed_b
                 )
             # Stage 3: mb1 pure-SC Dispatch AG || mb0 pure-TC (routing+gather+GMM+reduce)
+            metas_sc_tc: list[Any] | None = [] if record_pos_load else None
+            stage_meta_kwargs = (
+                {"metadata_out": metas_sc_tc} if metas_sc_tc is not None else {}
+            )
             x_all_b, scores_all_b, ids_all_b = routed.ep_dispatch_ag_stage(
                 normed_b, scores_b, ids_b
             )
@@ -616,6 +666,7 @@ def _run_moe_pipelined_layers(
                 ids_all_a,
                 normed_a,
                 experts_params=experts_params,
+                **stage_meta_kwargs,
             )
             if plan.barriers > 0:
                 x_all_b, scores_all_b, partial_a = _pipeline_barrier_tie_dispatch(
@@ -630,7 +681,14 @@ def _run_moe_pipelined_layers(
                 ids_all_b,
                 normed_b,
                 experts_params=experts_params,
+                **stage_meta_kwargs,
             )
+            if metas_sc_tc is not None:
+                layer_stats.append(
+                    routed.ep_load_stats_from_metadata(
+                        metas_sc_tc, normed_a.numel() // normed_a.shape[-1]
+                    )
+                )
             if plan.barriers > 0:
                 h_a, partial_b = _pipeline_barrier_tie(
                     plan.barriers, h_a, partial_b
@@ -696,6 +754,13 @@ def _run_moe_pipelined_layers(
             out_b1 = routed.ep_experts_stage(
                 *disp_b1, experts_params=experts_params
             )
+            if record_pos_load:
+                layer_stats.append(
+                    routed.ep_load_stats_from_metadata(
+                        [disp_a0[2], disp_a1[2], disp_b0[2], disp_b1[2]],
+                        na0.numel() // na0.shape[-1],
+                    )
+                )
             pending_b = (routed, h_b0, out_b1, disp_b1[2], nb1, bb1)
             continue
 
@@ -731,6 +796,13 @@ def _run_moe_pipelined_layers(
         if save_outputs and position < len(templates) - 1:
             with annotate_region(LAYER_OUTPUT):
                 h_a = h_a.clone()
+        if record_pos_load:
+            layer_stats.append(
+                routed.ep_load_stats_from_metadata(
+                    [disp_a[2], disp_b[2]],
+                    normed_a.numel() // normed_a.shape[-1],
+                )
+            )
         pending_b = (routed, None, routed_out_b, disp_b[2], normed_b, base_b)
 
     if pending_b is not None:
@@ -756,7 +828,10 @@ def _run_moe_pipelined_layers(
             if prev_h_b0 is not None
             else h_b_tail
         )
-    return _merge_microbatches(h_a, h_b, seq_len)
+    merged = _merge_microbatches(h_a, h_b, seq_len)
+    if collect_load_stats:
+        return merged, torch.stack(layer_stats)
+    return merged
 
 
 __all__ = [
@@ -800,6 +875,40 @@ def _balanced_moes(layer: nn.Module) -> list[str]:
         for path, m in layer.named_modules()
         if isinstance(m, MoE) and m.load_balance_coeff is not None
     ]
+
+
+# The y key of a scan row's EP load stats when the row also returns its
+# balancer token counts (keyed by buffer name, so no clash).
+_EP_LOAD_STATS_Y = "_ep_load_stats"
+
+
+def _scan_row_y(
+    out: torch.Tensor,
+    counts: dict[str, torch.Tensor],
+    row_stats: torch.Tensor | None,
+):
+    """A scan row's y: its balancer counts and/or EP load stats, or a scalar.
+
+    Just the stats tensor when there are no counts, and just a scalar when
+    there is neither, so the y is unchanged when only one feature is on.
+    """
+    if row_stats is None:
+        return counts or out.new_zeros(())
+    if not counts:
+        return row_stats
+    return {**counts, _EP_LOAD_STATS_Y: row_stats}
+
+
+def _split_scan_ys(
+    ys, has_load_stats: bool
+) -> tuple[dict[str, torch.Tensor], torch.Tensor | None]:
+    """Splits stacked ``_scan_row_y`` outputs into (counts, load stats)."""
+    if not has_load_stats:
+        return (ys if isinstance(ys, dict) else {}), None
+    if isinstance(ys, dict):
+        counts = dict(ys)
+        return counts, counts.pop(_EP_LOAD_STATS_Y)
+    return {}, ys
 
 
 # `register_parameter` rejects names with a dot in them, so a per-layer FQN like
@@ -1237,6 +1346,15 @@ class LayerStack:
         # scan body only ever sees plain tensors. Filled on the first scan, not
         # here; see `scan_fsdp`.
         self.fsdp_plan: dict[str, ScanFSDPSpec] = {}
+        # Latest forward's per-layer EP load stats (int32 `[L_seg_moe, 2]`),
+        # populated by `run()` when the template layers set
+        # `collect_ep_load_stats`.
+        self._last_ep_load_stats_L2: torch.Tensor | None = None
+
+    def has_recording_ep_load_stats(self) -> bool:
+        """Whether any template layer in this stack records EP load stats."""
+        templates = list(self.layers.values())[: self.period]
+        return any(_ep_load_stat_paths(t) for t in templates)
 
     def _key(self, position: int, name: str) -> str:
         """Stack name of per-layer parameter ``name`` at ``position``."""
@@ -1504,6 +1622,15 @@ class LayerStack:
             by_position.setdefault(position, []).append((name, key))
         save_outputs = use_scan and LAYER_OUTPUT in save_regions
         moe_pipeline_plan = _prepare_moe_pipeline(templates, h, args, kwargs)
+        load_stat_paths_by_pos = [_ep_load_stat_paths(t) for t in templates]
+        has_load_stats = any(load_stat_paths_by_pos)
+        # `torch._higher_order_ops.scan` autograd requires floating-point `y`
+        # outputs alongside a differentiating carry; float32 represents integer
+        # route counts up to 2**24 exactly, and we cast back to int32 outside
+        # the scan.
+        load_dtype = torch.float32 if use_scan else torch.int32
+        if has_load_stats:
+            self._last_ep_load_stats_L2 = None
 
         def body(carry, params, extra=None):
             if moe_pipeline_plan is not None:
@@ -1520,7 +1647,7 @@ class LayerStack:
                         layer_params.update(extra.get(position, {}))
                     return layer_params
 
-                return _run_moe_pipelined_layers(
+                pipelined_out = _run_moe_pipelined_layers(
                     carry,
                     args,
                     templates,
@@ -1528,8 +1655,14 @@ class LayerStack:
                     moe_pipeline_plan,
                     save_outputs=save_outputs,
                     kwargs=kwargs,
+                    collect_load_stats=has_load_stats,
                 )
+                if has_load_stats:
+                    carry_out, period_stats = pipelined_out
+                    return carry_out, period_stats.to(load_dtype)
+                return pipelined_out
 
+            period_bufs: list[torch.Tensor] = []
             for position, template in enumerate(templates):
                 layer_params = {
                     name: (
@@ -1541,6 +1674,14 @@ class LayerStack:
                 }
                 if extra:
                     layer_params.update(extra.get(position, {}))
+                if has_load_stats and load_stat_paths_by_pos[position]:
+                    layer_params, pos_bufs = _bind_ep_load_stat_buffers(
+                        load_stat_paths_by_pos[position],
+                        layer_params,
+                        carry.device,
+                        load_dtype,
+                    )
+                    period_bufs.extend(pos_bufs)
                 carry = functional_call(
                     template, layer_params, (carry, *args), kwargs
                 )
@@ -1549,6 +1690,8 @@ class LayerStack:
                     # starts the next layer from it, not from a replay.
                     with annotate_region(LAYER_OUTPUT):
                         carry = carry.clone()
+            if has_load_stats:
+                return carry, torch.stack(period_bufs)
             return carry
 
         if not use_scan:
@@ -1556,6 +1699,17 @@ class LayerStack:
                 key: getattr(self.holder_of(name), key)
                 for _, name, key in self.entries
             }
+            if has_load_stats:
+                rows_stats = []
+                for row in range(self.n_rows):
+                    h, row_stats = body(
+                        h, {key: stack[row] for key, stack in stacks.items()}
+                    )
+                    rows_stats.append(row_stats)
+                self._last_ep_load_stats_L2 = torch.stack(rows_stats).reshape(
+                    -1, 2
+                )
+                return h
             for row in range(self.n_rows):
                 h = body(h, {key: stack[row] for key, stack in stacks.items()})
             return h
@@ -1579,22 +1733,25 @@ class LayerStack:
             xs[key] = param.to_local() if isinstance(param, DTensor) else param
 
         def scan_body(carry, slices):
-            out = body(
-                carry,
-                {
-                    key: gather_slice(slices[key], self.fsdp_plan.get(key))
-                    for key in slices
-                },
-                self._periodic_prequantized(slices, prequant),
-            )
+            gathered = {
+                key: gather_slice(slices[key], self.fsdp_plan.get(key))
+                for key in slices
+            }
+            extra = self._periodic_prequantized(slices, prequant)
+            if has_load_stats:
+                out, period_stats = body(carry, gathered, extra)
+                return out, period_stats
+            out = body(carry, gathered, extra)
             # A scalar y, for the reason given in `run`.
             return out, out.new_zeros(())
 
         # The remat policy and the EP mesh window as in `run`.
         with _scan_spmd_mesh_window():
-            carry, _ = scan_with_remat_policy(
+            carry, ys = scan_with_remat_policy(
                 scan_body, h, xs, frozenset(save_regions)
             )
+        if has_load_stats:
+            self._last_ep_load_stats_L2 = ys.reshape(-1, 2).to(torch.int32)
         return carry
 
     def _plan_periodic_prequantized_gathers(self, templates, layer_shapes):
@@ -1706,15 +1863,17 @@ class LayerStack:
             )
         return plan
 
-    def _prequantized_scan_body(self, body, prequant):
+    def _prequantized_scan_body(
+        self, body, prequant, *, has_load_stats: bool = False
+    ):
         """``run``'s scan body, plus each layer's pre-quantized FP8 weights.
 
         Like the plain body in ``run`` -- make every row whole with
         ``gather_slice``, add the row's balancer state, run the layer, return
-        its token counts or a scalar as y -- but each group in
-        ``prequant`` is also quantized from this rank's shard, gathered in FP8,
-        and passed in as ``<prefix>_q`` / ``<prefix>_scale``. The BF16 gathers
-        stay for their gradient routing.
+        ``_scan_row_y`` (its token counts and/or EP load stats, or a scalar)
+        -- but each group in ``prequant`` is also quantized from this rank's
+        shard, gathered in FP8, and passed in as ``<prefix>_q`` /
+        ``<prefix>_scale``. The BF16 gathers stay for their gradient routing.
         """
 
         def scan_body(carry, slices):
@@ -1733,8 +1892,11 @@ class LayerStack:
                 params[f"{prefix}_scale"] = scale
             biases, counts = self._row_balancer_state(slices)
             out = body(carry, {**params, **biases, **counts})
+            row_stats = None
+            if has_load_stats:
+                out, row_stats = out
             # As in the plain body in ``run``.
-            return out, counts or out.new_zeros(())
+            return out, _scan_row_y(out, counts, row_stats)
 
         return scan_body
 
@@ -1821,6 +1983,12 @@ class LayerStack:
             )
 
         moe_pipeline_plan = _prepare_moe_pipeline([template], h, args, kwargs)
+        load_stat_paths = _ep_load_stat_paths(template)
+        has_load_stats = bool(load_stat_paths)
+        # Same float32 scan-output rule as `_run_periodic`.
+        load_dtype = torch.float32 if use_scan else torch.int32
+        if has_load_stats:
+            self._last_ep_load_stats_L2 = None
 
         def body(carry, params):
             # The first layer's module stands in for every layer, one row at a
@@ -1833,7 +2001,7 @@ class LayerStack:
                 for n, t in params.items()
             }
             if moe_pipeline_plan is not None:
-                return _run_moe_pipelined_layers(
+                pipelined_out = _run_moe_pipelined_layers(
                     carry,
                     args,
                     [template],
@@ -1841,7 +2009,18 @@ class LayerStack:
                     moe_pipeline_plan,
                     save_outputs=False,
                     kwargs=kwargs,
+                    collect_load_stats=has_load_stats,
                 )
+                if has_load_stats:
+                    carry_out, row_stats = pipelined_out
+                    return carry_out, row_stats.to(load_dtype)
+                return pipelined_out
+            if has_load_stats:
+                params, bufs = _bind_ep_load_stat_buffers(
+                    load_stat_paths, params, carry.device, load_dtype
+                )
+                out = functional_call(template, params, (carry, *args), kwargs)
+                return out, torch.stack(bufs)
             return functional_call(template, params, (carry, *args), kwargs)
 
         # One [n_layers, *shape] stack per parameter, keyed by its mangled
@@ -1902,22 +2081,27 @@ class LayerStack:
                 }
                 biases, counts = self._row_balancer_state(slices)
                 out = body(carry, {**params, **biases, **counts})
+                row_stats = None
+                if has_load_stats:
+                    out, row_stats = out
                 # A `scan` body returns (next_carry, y), and `scan` stacks the y
                 # of every iteration into one `[n_layers, ...]` output. We only
                 # want the last hidden state, which is the carry. Returning `out`
                 # as y as well would stack all n_layers of them -- for llama3-70B
                 # that is 80 x the full activation -- and then throw the whole
                 # thing away. `scan` does not accept a body with no y, so return
-                # a scalar and drop it -- or, with load balancing on, the row's
-                # token counts.
-                return out, counts or out.new_zeros(())
+                # a scalar and drop it -- or the row's balancer token counts
+                # and/or EP load stats (see `_scan_row_y`).
+                return out, _scan_row_y(out, counts, row_stats)
 
             # Opt-in FP8 path: modules that define `scan_prequantize_groups`
             # get their weights quantized per shard and gathered in FP8. With
             # no such module, `prequant` is empty and the body above runs as is.
             prequant = self._plan_prequantized_gathers(template, layer_shapes)
             if prequant:
-                scan_body = self._prequantized_scan_body(body, prequant)
+                scan_body = self._prequantized_scan_body(
+                    body, prequant, has_load_stats=has_load_stats
+                )
 
             # The policy picks what the body saves for backward, by region.
             # Left alone, the partitioner would save the gathered weight, and
@@ -1928,18 +2112,23 @@ class LayerStack:
                 carry, ys = scan_with_remat_policy(
                     scan_body, h, xs, frozenset(save_regions)
                 )
+            counts_ys, stats_ys = _split_scan_ys(ys, has_load_stats)
             # Outside the scan, so a plain write to each layer's own counter.
             # Only the forward's counts land here: backward's recompute counts
             # into its own zeros, so nothing is counted twice.
-            if self.balanced_moes:
-                for name, rows in ys.items():
-                    for layer, row in zip(self.layers.values(), rows, strict=True):
-                        layer.get_buffer(name).add_(row)
+            for name, rows in counts_ys.items():
+                for layer, row in zip(self.layers.values(), rows, strict=True):
+                    layer.get_buffer(name).add_(row)
+            if stats_ys is not None:
+                self._last_ep_load_stats_L2 = stats_ys.reshape(-1, 2).to(
+                    torch.int32
+                )
             return carry
 
         stacks = {
             _mangle(n): getattr(self.holder_of(n), _mangle(n)) for n in self.names
         }
+        rows_stats = []
         for i, layer in enumerate(self.layers.values()):
             # Layer i's own balancer buffers, so its routing reads its bias and
             # its counts land in its counter.
@@ -1950,6 +2139,11 @@ class LayerStack:
             }
             params = {n: stacks[_mangle(n)][i] for n in self.names}
             h = body(h, {**params, **balancer})
+            if has_load_stats:
+                h, row_stats = h
+                rows_stats.append(row_stats)
+        if has_load_stats:
+            self._last_ep_load_stats_L2 = torch.stack(rows_stats).reshape(-1, 2)
         return h
 
 

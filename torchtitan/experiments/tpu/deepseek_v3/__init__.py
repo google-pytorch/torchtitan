@@ -176,6 +176,10 @@ def indexer_attention(
     indexer_loss: IndexerLoss.Config | None = None,
     use_pallas_kl_bwd: bool = False,
     use_pallas_mask_bits_indexer: bool = False,
+    sparse_mla_qb: int | None = None,
+    sparse_mla_seg: int | None = None,
+    cp_reduce_dtype: str = "float32",
+    index_share_block_size: int = 1,
 ) -> DeepSeekV32Attention.Config:
   """A V3 MLA config plus a lightning indexer (V3.2's attention).
 
@@ -215,6 +219,10 @@ def indexer_attention(
       sparse_attention=sparse_attention, indexer_loss=indexer_loss,
       use_pallas_kl_bwd=use_pallas_kl_bwd,
       use_pallas_mask_bits_indexer=use_pallas_mask_bits_indexer,
+      sparse_mla_qb=sparse_mla_qb,
+      sparse_mla_seg=sparse_mla_seg,
+      cp_reduce_dtype=cp_reduce_dtype,
+      index_share_block_size=index_share_block_size,
   )
 
 

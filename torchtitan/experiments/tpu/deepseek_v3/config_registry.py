@@ -16,6 +16,10 @@ from torchtitan.config.configs import (
     ParallelismConfig,
     TrainingConfig,
 )
+from torchtitan.config.transform import (
+    ContextParallelTransform,
+    apply_transforms,
+)
 from torchtitan.distributed.activation_checkpoint import SelectiveAC
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components.datasets import (
@@ -36,6 +40,10 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
 from torchtitan.experiments.tpu.deepseek_v3 import model_registry, with_indexer
 from torchtitan.experiments.tpu.deepseek_v3.mla_attention import (
     TpuMLAAttentionConverter,
+)
+from torchtitan.experiments.tpu.distributed.cp_attention import (
+    KVAllGatherCPScaledDotProductInnerAttention,
+    tpu_cp_load_balancer,
 )
 from torchtitan.experiments.tpu.graph_trainer.config import (
     GraphSplitterConfig,
@@ -294,6 +302,7 @@ def _deepseek_v3_671b_fsdp(
     num_experts: int,
     seqs_per_rank: int,
     num_dense_layers: int = 1,
+    seq_len: int = 4096,
 ) -> TpuGraphTrainer.Config:
   """DeepSeek-V3 671B with ``num_dense_layers`` dense and ``num_moe_layers`` MoE layers.
 
@@ -304,11 +313,14 @@ def _deepseek_v3_671b_fsdp(
   Random weights, test tokenizer and the local C4 sample, so it runs without
   assets.
   """
+  import dataclasses  # pylint: disable=g-import-not-at-top
+  from torchtitan.models.common.rope import ComplexRoPE  # pylint: disable=g-import-not-at-top
+
   base = TPUTrainerConfig(
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       metrics=MetricsProcessor.Config(log_freq=1),
-      model_spec=model_registry("671B", seq_len=4096),
+      model_spec=model_registry("671B", seq_len=min(seq_len, 4096)),
       dataloader=c4_test_dataloader(),
       optimizer=default_adamw(lr=2.2e-4, implementation="fused"),
       # Upstream 671B schedule (models/deepseek_v3/config_registry.py:271).
@@ -325,8 +337,8 @@ def _deepseek_v3_671b_fsdp(
           min_lr_factor=0.1,
       ),
       training=TrainingConfig(
-          max_context_length=4096,
-          num_tokens_per_microbatch_per_dp_rank=seqs_per_rank * 4096,
+          max_context_length=min(seq_len, 4096),
+          num_tokens_per_microbatch_per_dp_rank=seqs_per_rank * seq_len,
           steps=20,
       ),
       checkpoint=CheckpointManager.Config(enable=False),
@@ -336,6 +348,13 @@ def _deepseek_v3_671b_fsdp(
       loss_kernel=LossKernelConfig(use_loss_kernel=False),
   )
   _with_tpu_kernels(base)
+  base.training.max_context_length = seq_len
+  if seq_len > base.model_spec.max_context_length:
+    base.model_spec = dataclasses.replace(
+        base.model_spec, max_context_length=seq_len
+    )
+  for _, rope, _, _ in base.model_spec.model.traverse(ComplexRoPE.Config):
+    rope.max_context_length = max(rope.max_context_length, seq_len)
   _enable_pallas_cross_entropy(base)
   base.parallelism = ParallelismConfig(
       use_simple_fsdp=True,
@@ -415,21 +434,29 @@ def deepseek_v3_671b_proxy() -> TpuGraphTrainer.Config:
 
 
 def _scale_to_tpu7x_slice(
-    config: TpuGraphTrainer.Config, num_ranks: int
+    config: TpuGraphTrainer.Config,
+    num_ranks: int,
+    *,
+    cp_degree: int = 1,
+    hierarchical_rs: bool = True,
 ) -> None:
-  """FSDP over all ``num_ranks`` TensorCores of a TPU7x slice, one microbatch.
+  """FSDP (x optional CP) over all ``num_ranks`` TensorCores of a TPU7x slice.
 
   Hierarchical n-D reduce-scatter lowering, as in the Qwen3-235B 4x4x4 recipe.
   """
-  config.parallelism.data_parallel_shard_degree = num_ranks
+  if num_ranks % cp_degree != 0:
+    raise ValueError(
+        f"num_ranks ({num_ranks}) must be divisible by cp_degree ({cp_degree})."
+    )
+  dp_degree = num_ranks // cp_degree
+  config.parallelism.data_parallel_shard_degree = dp_degree
   config.training.num_tokens_per_train_step = (
-      num_ranks * config.training.num_tokens_per_microbatch_per_dp_rank
+      dp_degree * config.training.num_tokens_per_microbatch_per_dp_rank
   )
-  config.libtpu_init_flags = tpu_flags.merge_flags(
-      config.libtpu_init_flags,
-      _DSV3_671B_OFFLOAD_FLAGS,
-      tpu_flags.HIERARCHICAL_REDUCE_SCATTER,
-  )
+  flag_bundles = [config.libtpu_init_flags, _DSV3_671B_OFFLOAD_FLAGS]
+  if hierarchical_rs:
+    flag_bundles.append(tpu_flags.HIERARCHICAL_REDUCE_SCATTER)
+  config.libtpu_init_flags = tpu_flags.merge_flags(*flag_bundles)
   # bf16 gradient reduce-scatter (as MaxText): one MoE layer's expert gradients
   # are 42 GiB in fp32.
   config.training.mixed_precision_reduce = "bfloat16"
@@ -729,3 +756,132 @@ def deepseek_v32_671b_proxy_8k_mla_kl_pallas() -> TpuGraphTrainer.Config:
       use_pallas_mask_bits_indexer=True,
   )
   return config
+
+
+def _enable_v32_absorbed_cp(
+    config: TpuGraphTrainer.Config,
+    *,
+    cp_degree: int,
+    enable_kl: bool = True,
+    index_share_block_size: int = 1,
+) -> TpuGraphTrainer.Config:
+  """Configures DeepSeek-V3.2 Absorbed SparseMLA + head-tail CP (full_and_offload)."""
+  from torchtitan.experiments.tpu.deepseek_v3.indexer import IndexerLoss  # pylint: disable=g-import-not-at-top
+  from torchtitan.models.common.rope import CosSinRoPE  # pylint: disable=g-import-not-at-top
+
+  model_config = cast(DeepSeekV3Model.Config, config.model_spec.model)
+  seq_len = config.training.max_context_length
+  indexer_loss = (
+      IndexerLoss.Config(coeff=1e-4, sparse=True, log_metric=False)
+      if enable_kl
+      else None
+  )
+  with_indexer(
+      model_config,
+      sparse_attention="absorbed",
+      indexer_loss=indexer_loss,
+      index_share_block_size=index_share_block_size,
+  )
+  for _, rope, _, _ in model_config.traverse(CosSinRoPE.Config):
+    rope.max_context_length = max(rope.max_context_length, seq_len)
+  # Absorbed SparseMLA calls our Pallas kernels directly (not Tokamax Splash);
+  # disable the Splash patch and Splash-anchored pass before CP validation.
+  config.splash_attention_kernel = SplashAttentionKernelConfig(
+      use_splash_attention_kernel=False,
+      use_tokamax_splash_attention_kernel=False,
+  )
+  config.compile.graph_split.expert_all_gathers_under_splash = False
+  # Use standard Latency-Hiding Scheduler (keeping SC AG & SC RS offload on):
+  # avoids the 3-chunk SparseCore scatter sawtooth stall under custom Pallas
+  # SparseCore gather/scatter kernels (-25.6 ms/L scatter wait in 6L XProf).
+  config.libtpu_init_flags = tpu_flags.merge_flags(
+      config.libtpu_init_flags,
+      {
+          "xla_tpu_enable_latency_hiding_layer_scheduler": False,
+          "xla_tpu_enable_sparse_core_collective_aggregator": False,
+      },
+  )
+  if _REAL_ROPE_OVERRIDE not in config.override.imports:
+    config.override.imports.append(_REAL_ROPE_OVERRIDE)
+  config.parallelism.context_parallel_degree = cp_degree
+  config.parallelism.context_parallel_load_balancer = tpu_cp_load_balancer(
+      "all_gather"
+  )
+  return apply_transforms(
+      config,
+      [
+          ContextParallelTransform(
+              inner_attention=KVAllGatherCPScaledDotProductInnerAttention
+          )
+      ],
+  )
+
+
+def deepseek_v32_671b_proxy_32k_cp8_absorbed() -> TpuGraphTrainer.Config:
+  """4L 8-rank TPU7x 32K CP=8 Exact Absorbed SparseMLA proxy (full_and_offload)."""
+  config = _deepseek_v3_671b_fsdp(
+      num_moe_layers=3, num_experts=32, seqs_per_rank=1, seq_len=32768
+  )
+  _scale_to_tpu7x_slice(config, num_ranks=8, cp_degree=8, hierarchical_rs=False)
+  return _enable_v32_absorbed_cp(config, cp_degree=8)
+
+
+def deepseek_v32_671b_proxy_32k_cp8_bshare4() -> TpuGraphTrainer.Config:
+  """4L 8-rank TPU7x 32K CP=8 Block-Shared (qb=4) Absorbed SparseMLA proxy (full_and_offload)."""
+  config = _deepseek_v3_671b_fsdp(
+      num_moe_layers=3, num_experts=32, seqs_per_rank=1, seq_len=32768
+  )
+  _scale_to_tpu7x_slice(config, num_ranks=8, cp_degree=8, hierarchical_rs=False)
+  return _enable_v32_absorbed_cp(config, cp_degree=8, index_share_block_size=4)
+
+
+def deepseek_v32_671b_fsdp_4x8x8_32k_cp8_absorbed() -> TpuGraphTrainer.Config:
+  """61L 671B on 4x8x8 (dp=64, cp=8), B=8 S=32K, Exact Absorbed (full_and_offload)."""
+  config = _deepseek_v3_671b_fsdp(
+      num_dense_layers=_NUM_DENSE_LAYERS_671B,
+      num_moe_layers=_NUM_MOE_LAYERS_671B,
+      num_experts=_NUM_ROUTED_EXPERTS_671B,
+      seqs_per_rank=8,
+      seq_len=32768,
+  )
+  _scale_to_tpu7x_slice(config, num_ranks=512, cp_degree=8)
+  return _enable_v32_absorbed_cp(config, cp_degree=8)
+
+
+def deepseek_v32_671b_fsdp_4x8x8_32k_cp8_bshare4() -> TpuGraphTrainer.Config:
+  """61L 671B on 4x8x8 (dp=64, cp=8), B=8 S=32K, Block-Shared qb=4 (full_and_offload)."""
+  config = _deepseek_v3_671b_fsdp(
+      num_dense_layers=_NUM_DENSE_LAYERS_671B,
+      num_moe_layers=_NUM_MOE_LAYERS_671B,
+      num_experts=_NUM_ROUTED_EXPERTS_671B,
+      seqs_per_rank=8,
+      seq_len=32768,
+  )
+  _scale_to_tpu7x_slice(config, num_ranks=512, cp_degree=8)
+  return _enable_v32_absorbed_cp(config, cp_degree=8, index_share_block_size=4)
+
+
+def deepseek_v32_671b_fsdp_4x8x8_128k_cp8_absorbed() -> TpuGraphTrainer.Config:
+  """61L 671B on 4x8x8 (dp=64, cp=8), B=2 S=128K (32K/rank), Exact Absorbed (full_and_offload)."""
+  config = _deepseek_v3_671b_fsdp(
+      num_dense_layers=_NUM_DENSE_LAYERS_671B,
+      num_moe_layers=_NUM_MOE_LAYERS_671B,
+      num_experts=_NUM_ROUTED_EXPERTS_671B,
+      seqs_per_rank=2,
+      seq_len=131072,
+  )
+  _scale_to_tpu7x_slice(config, num_ranks=512, cp_degree=8)
+  return _enable_v32_absorbed_cp(config, cp_degree=8)
+
+
+def deepseek_v32_671b_fsdp_4x8x8_128k_cp8_bshare8() -> TpuGraphTrainer.Config:
+  """61L 671B on 4x8x8 (dp=64, cp=8), B=2 S=128K (32K/rank), Block-Shared qb=8 (full_and_offload)."""
+  config = _deepseek_v3_671b_fsdp(
+      num_dense_layers=_NUM_DENSE_LAYERS_671B,
+      num_moe_layers=_NUM_MOE_LAYERS_671B,
+      num_experts=_NUM_ROUTED_EXPERTS_671B,
+      seqs_per_rank=2,
+      seq_len=131072,
+  )
+  _scale_to_tpu7x_slice(config, num_ranks=512, cp_degree=8)
+  return _enable_v32_absorbed_cp(config, cp_degree=8, index_share_block_size=8)

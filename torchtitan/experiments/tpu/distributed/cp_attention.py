@@ -459,6 +459,16 @@ def reorder_sequence(
         f"Sequence length ({seq_len}) must be divisible by"
         f" 2 * cp_size ({2 * cp_size})."
     )
+  indices = headtail_chunk_order(cp_size)
+  if to_contiguous:
+    # Inverse permutation: the head-tail index of each contiguous chunk.
+    indices = sorted(range(2 * cp_size), key=indices.__getitem__)
+  # Static slice + concatenate lowers to a single contiguous HBM copy in XLA
+  # instead of dynamic gather/scatter while-loops from torch.index_select
+  # (saves ~9-13 ms/layer on 32K/128K CP=8 Absorbed SparseMLA).
+  if cp_size <= 32:
+    chunks = torch.chunk(tensor, 2 * cp_size, dim=seq_dim)
+    return torch.cat([chunks[i] for i in indices], dim=seq_dim)
   chunk_size = seq_len // (2 * cp_size)
   orig_shape = list(tensor.shape)
   new_shape = (
@@ -467,10 +477,6 @@ def reorder_sequence(
       + orig_shape[seq_dim + 1 :]
   )
   reshaped = tensor.reshape(new_shape)
-  indices = headtail_chunk_order(cp_size)
-  if to_contiguous:
-    # Inverse permutation: the head-tail index of each contiguous chunk.
-    indices = sorted(range(2 * cp_size), key=indices.__getitem__)
   idx_tensor = torch.tensor(indices, dtype=torch.long, device=tensor.device)
   reordered = torch.index_select(reshaped, seq_dim, idx_tensor)
   return reordered.reshape(orig_shape)

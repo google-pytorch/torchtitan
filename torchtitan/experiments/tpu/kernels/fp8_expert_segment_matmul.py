@@ -37,6 +37,7 @@ from tokamax._src.ops.ragged_dot import pallas_mosaic_tpu_kernel as tokamax_gmm
 import torch
 from torch_tpu._internal import pallas
 from torchtitan.experiments.tpu.kernels import fp8_scale
+from torchtitan.experiments.tpu.kernels import linear_bwd_gather
 from torchtitan.experiments.tpu.kernels.linear_combine_fwd import linear_combine_fwd
 from torchtitan.experiments.tpu.kernels.pallas_naming import call_named
 from torchtitan.experiments.tpu.kernels.ragged_gather_tc import _roe_gather_fwd
@@ -1307,6 +1308,52 @@ def swiglu_rs_w2_bwd(
     return d_gate_up, ds.reshape(row_scale.shape).astype(row_scale.dtype), grad_rhs
 
 
+def swiglu_rs_w2_bwd_gather(
+    grad_out,
+    token_indices,
+    start,
+    gate_up,
+    row_scale,
+    h_q,
+    h_scale,
+    rhs_q,
+    rhs_scale,
+    group_sizes,
+):
+    """`swiglu_rs_w2_bwd` of the rows ``grad_out[token_indices[start + m]]``,
+    with the row gather fused in (`linear_bwd_gather`, from Lineage's
+    gmmv2/linear_bwd_split.py).
+
+    ``grad_out`` is ``[N, D // 128, 128]`` BF16. Same outputs as
+    `swiglu_rs_w2_bwd` on `_roe_gather_fwd`'s rows, but dY is quantized to e5m2
+    with one power-of-two scale per 256-row tile (as Lineage's dgrad) instead
+    of one scale per row (dX) and per column (dW).
+    """
+    d_gate_up, ds, dy_q, tile_exps = linear_bwd_gather.linear_bwd_dgrad_rs(
+        grad_out,
+        token_indices,
+        start,
+        _from_i8(rhs_q),
+        rhs_scale,
+        group_sizes,
+        gate_up,
+        row_scale.reshape(-1, 1),
+        h_scale,
+    )
+    # h_scale is folded into dy_q, so the saved e4m3 h is used as is.
+    grad_rhs = linear_bwd_gather.linear_bwd_wgrad(
+        _from_i8(h_q),
+        dy_q,
+        tile_exps,
+        group_sizes,
+        act_scale=1.0,
+        dgrad_tile_rows=linear_bwd_gather.DEFAULT_DGRAD_TILES.tile_rows,
+        dw_dtype=grad_out.dtype,
+    )
+    ds = jnp.where(_routed_rows(ds.shape[0], group_sizes), ds, 0.0)
+    return d_gate_up, ds.reshape(row_scale.shape).astype(row_scale.dtype), grad_rhs
+
+
 @pallas.jax_op("tt_experts::fp8_swiglu_rs_grouped_mm")
 def _fp8_swiglu_rs_fwd(
     gate_up: jax.Array,
@@ -1410,6 +1457,33 @@ def _fp8_swiglu_rs_bwd(
     )
 
 
+@pallas.jax_op("tt_experts::fp8_swiglu_rs_gather_bwd")
+def _fp8_swiglu_rs_gather_bwd(
+    grad_out: jax.Array,
+    token_indices: jax.Array,
+    start_count: jax.Array,
+    gate_up: jax.Array,
+    row_scale: jax.Array,
+    h_q: jax.Array,
+    h_scale: jax.Array,
+    rhs_q: jax.Array,
+    rhs_scale: jax.Array,
+    group_sizes: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    return swiglu_rs_w2_bwd_gather(
+        grad_out,
+        token_indices,
+        start_count[0],
+        gate_up,
+        row_scale,
+        h_q,
+        h_scale,
+        rhs_q,
+        rhs_scale,
+        group_sizes,
+    )
+
+
 def _swiglu_rs_setup_context(ctx, inputs, output):
     gate_up, row_scale, _, group_sizes, fused_quant, *tilings = inputs
     _, h_q, h_scale, rhs_q, rhs_scale = output
@@ -1479,6 +1553,7 @@ def _fp8_swiglu_rs_combine_fwd(
     num_out_tokens: int,
     fused_quant: int,
     gather_block: int,
+    fused_bwd_gather: int,
     dlhs_tm: int,
     dlhs_tk: int,
     dlhs_tn: int,
@@ -1496,9 +1571,10 @@ def _fp8_swiglu_rs_combine_fwd(
     `ragged_gather_reduce_tc` (FP32 top-k sum, one rounding), each add into
     ``y`` rounds to BF16 (read-modify-write per expert). ``token_indices``/``start_count``/
     ``sorted_tokens`` are the RoE window's sorted tokens, row start and count,
-    and ascending tokens (`roe_unsort_reduce`'s metadata).
+    and ascending tokens (`roe_unsort_reduce`'s metadata). ``fused_bwd_gather``
+    selects the backward (see `_swiglu_rs_combine_backward`).
     """
-    del rhs, gather_block, dlhs_tm, dlhs_tk, dlhs_tn, drhs_tm, drhs_tk, drhs_tn
+    del rhs, gather_block, fused_bwd_gather, dlhs_tm, dlhs_tk, dlhs_tn, drhs_tm, drhs_tk, drhs_tn
     del use_gmm_v2
     h_q, h_scale = swiglu_rs_quantize(
         gate_up, row_scale, bool(fused_quant), group_sizes=group_sizes
@@ -1513,7 +1589,8 @@ def _fp8_swiglu_rs_combine_fwd(
 
 def _swiglu_rs_combine_setup_context(ctx, inputs, output):
     (gate_up, row_scale, _, rhs_q, rhs_scale, group_sizes, token_indices,
-     start_count, _, _, fused_quant, gather_block, *tilings) = inputs
+     start_count, _, _, fused_quant, gather_block, fused_bwd_gather,
+     *tilings) = inputs
     _, h_q, h_scale = output
     ctx.mark_non_differentiable(h_q, h_scale)
     ctx.save_for_backward(
@@ -1521,7 +1598,8 @@ def _swiglu_rs_combine_setup_context(ctx, inputs, output):
         token_indices, start_count,
     )
     ctx.gather_block = gather_block
-    ctx.num_static = 3 + len(tilings)
+    ctx.fused_bwd_gather = bool(fused_bwd_gather)
+    ctx.num_static = 4 + len(tilings)
     ctx.bwd_static = (fused_quant, *tilings)
 
 
@@ -1529,6 +1607,12 @@ def _swiglu_rs_combine_backward(ctx, grad_out, *unused_residual_grads):
     del unused_residual_grads
     (gate_up, row_scale, h_q, h_scale, rhs_q, rhs_scale, group_sizes,
      token_indices, start_count) = ctx.saved_tensors
+    if ctx.fused_bwd_gather:
+        d_gate_up, d_row_scale, grad_rhs = _fp8_swiglu_rs_gather_bwd(
+            grad_out.contiguous(), token_indices, start_count, gate_up,
+            row_scale, h_q, h_scale, rhs_q, rhs_scale, group_sizes,
+        )
+        return (d_gate_up, d_row_scale, grad_rhs) + (None,) * (6 + ctx.num_static)
     # The unsort-reduce's transpose (`_RoEUnsortReduce.backward`): each sorted
     # row's output gradient is its token's.
     d_out = _roe_gather_fwd(
@@ -1541,7 +1625,7 @@ def _swiglu_rs_combine_backward(ctx, grad_out, *unused_residual_grads):
     )
     # gate_up, row_scale, rhs, rhs_q, rhs_scale, group_sizes, token_indices,
     # start_count, sorted_tokens + num_out_tokens, fused_quant, gather_block,
-    # tiling ints, use_gmm_v2.
+    # fused_bwd_gather, tiling ints, use_gmm_v2.
     return (d_gate_up, d_row_scale, grad_rhs) + (None,) * (6 + ctx.num_static)
 
 
@@ -1695,6 +1779,32 @@ def fp8_swiglu_segment_matmul_pallas_2d(
     return out
 
 
+def _check_bwd_gather_shapes(size_f: int, size_d: int) -> None:
+    """Raise if `swiglu_rs_w2_bwd_gather`'s kernels (default tiles) cannot take
+    W2 ``[E, F, D]``; mirrors the checks in `linear_bwd_dgrad_rs` and
+    `linear_bwd_wgrad`."""
+    lanes = linear_bwd_gather.LANES
+    dgrad = linear_bwd_gather.DEFAULT_DGRAD_TILES
+    tile_k = min(dgrad.tile_k, size_d)
+    tile_d0 = tile_k // lanes
+    tile_n = min(dgrad.tile_n, size_f)
+    tile_d = min(linear_bwd_gather.DEFAULT_WGRAD_TILES.tile_d, size_d)
+    if (
+        size_d % tile_k
+        or tile_d0 % 2
+        or (tile_d0 % 8 and tile_k != size_d)
+        or size_f % tile_n
+        or tile_n % lanes
+        or size_d % tile_d
+        or tile_d % lanes
+        or size_f % linear_bwd_gather._ZERO_ROWS
+    ):
+        raise ValueError(
+            f"fused_bwd_gather does not support W2 with F={size_f}, D={size_d}"
+            f" (dgrad tile_n {tile_n}, tile_k {tile_k}; wgrad tile_d {tile_d})."
+        )
+
+
 def fp8_swiglu_combine_pallas_2d(
     gate_up: torch.Tensor,
     rhs: torch.Tensor,
@@ -1712,14 +1822,21 @@ def fp8_swiglu_combine_pallas_2d(
     dlhs_tiling: Tiling = (512, 0, 0),
     drhs_tiling: Tiling = (512, 0, 0),
     use_gmm_v2: bool = False,
+    fused_bwd_gather: bool = False,
 ) -> torch.Tensor:
     """`fp8_swiglu_segment_matmul_pallas_2d` (``row_scale`` and pre-quantized
     W2 only) followed by `roe_unsort_reduce`, as one fused W2 + top-k combine.
 
     Returns this rank's ``[num_out_tokens, D // 128, 128]`` partial sum. The
     backward gathers the output gradient's rows (``gather_block_size``) and
-    runs the W2 / SwiGLU backward of `fp8_swiglu_segment_matmul_pallas_2d`.
+    runs the W2 / SwiGLU backward of `fp8_swiglu_segment_matmul_pallas_2d`;
+    with ``fused_bwd_gather`` it runs `swiglu_rs_w2_bwd_gather` instead (the
+    gather inside the W2 dgrad kernel, dY scaled per 256-row tile; the tilings
+    are then unused).
     """
+    if fused_bwd_gather:
+        # Fail here, not one step later in the backward.
+        _check_bwd_gather_shapes(rhs_q.shape[1], rhs_q.shape[2])
     y, *_ = _fp8_swiglu_rs_combine_fwd(
         gate_up,
         row_scale.float(),
@@ -1733,6 +1850,7 @@ def fp8_swiglu_combine_pallas_2d(
         num_out_tokens,
         int(fused_quant),
         gather_block_size,
+        int(fused_bwd_gather),
         *dlhs_tiling,
         *drhs_tiling,
         int(use_gmm_v2),
@@ -1754,4 +1872,5 @@ __all__ = [
     "quantize_operands",
     "swiglu_rs_grad",
     "swiglu_rs_quantize",
+    "swiglu_rs_w2_bwd_gather",
 ]

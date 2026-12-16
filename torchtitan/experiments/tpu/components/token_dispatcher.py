@@ -965,6 +965,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # `fp8_swiglu_combine_pallas_2d`), so the expert output rows never
     # round-trip HBM. The top-k sum rounds to BF16 after each add (not one
     # FP32 sum), so values change slightly; the backward is unchanged ("fwd").
+    # "fwd_bwd" also runs the combine's backward row gather inside the W2 dgrad
+    # kernel (`swiglu_rs_w2_bwd_gather`, kernels from Lineage's
+    # gmmv2/linear_bwd_split.py), so the gathered dY rows never round-trip
+    # HBM. dY is quantized to e5m2 per 256-row tile (power-of-two scale)
+    # instead of per row / per column, so gradients change slightly.
     roe_fp8_fused_combine: RoeFusedCombineMode = "off"
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
@@ -1053,11 +1058,6 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       raise ValueError(
           "roe_fp8_fused_combine must be one of"
           f" {get_args(RoeFusedCombineMode)}, got {self.roe_fp8_fused_combine!r}"
-      )
-    if self.roe_fp8_fused_combine == "fwd_bwd":
-      raise ValueError(
-          "roe_fp8_fused_combine='fwd_bwd' needs the fused backward row gather,"
-          " which this build does not have; use 'fwd'"
       )
     if self.roe_fp8_fused_combine != "off" and self.roe_3d_tokens is not True:
       raise ValueError("roe_fp8_fused_combine requires roe_3d_tokens=True")
@@ -2645,6 +2645,7 @@ class TpuRoutedExperts(RoutedExperts):
           metadata.tokens,
           metadata.num_global_tokens,
           metadata.gather_block_size,
+          self.token_dispatcher.roe_fp8_fused_combine == "fwd_bwd",
       )
     routed_output_RD = self.ep_experts_stage(
         routed_input_RD,

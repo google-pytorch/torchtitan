@@ -81,6 +81,8 @@ import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from torchtitan.experiments.tpu.kernels import fp8_scale
+
 NUM_LANES = 128
 _MASK_VALUE = -0.7 * float(jnp.finfo(jnp.float32).max)
 _LOG2E = 1.4426950408889634
@@ -278,11 +280,19 @@ def _bwd_diag_bands(d, block_q, block_kv):
 def _fwd_kernel(
     b_ref, qi_ref, kj_ref, kind_ref, rs_ref, re_ref, bs_ref, ql_ref,
     q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref,
-    o_ref, lse_ref,
-    m_scr, l_scr, acc_scr, q_scr, k_scr,
-    *, scale, block_q, block_kv, heads, dn, dr, diag_bands,
+    o_ref, lse_ref, *refs,
+    scale, block_q, block_kv, heads, dn, dr, diag_bands, quantize_output,
 ):
-  """Forward over grid (head group, q-major live tile t)."""
+  """Forward over grid (head group, q-major live tile t).
+
+  With ``quantize_output``, o is written as e4m3 with one FP32 scale per token
+  and head (``oscale_ref``), the same math as ``mla_attention.quantize_output``
+  applied to the BF16 o.
+  """
+  if quantize_output:
+    oscale_ref, m_scr, l_scr, acc_scr, q_scr, k_scr = refs
+  else:
+    m_scr, l_scr, acc_scr, q_scr, k_scr = refs
   del b_ref, bs_ref, ql_ref
   t = pl.program_id(1)
   i, j, kind = qi_ref[t], kj_ref[t], kind_ref[t]
@@ -386,7 +396,18 @@ def _fwd_kernel(
   def _finalize():
     for h in range(heads):
       l = l_scr[h]
-      o_ref[:, h * NUM_LANES:(h + 1) * NUM_LANES] = (acc_scr[h] / l).astype(o_ref.dtype)
+      o_h = acc_scr[h] / l
+      if quantize_output:
+        # Round to q's dtype first, as the unfused path quantizes the BF16 o.
+        o_h = o_h.astype(q_ref.dtype).astype(jnp.float32)
+        amax = jnp.max(jnp.abs(o_h), axis=-1, keepdims=True)
+        o_scale = fp8_scale.scale_from_amax(amax, o_ref.dtype)
+        o_ref[:, h * NUM_LANES:(h + 1) * NUM_LANES] = (
+            o_h / o_scale).astype(o_ref.dtype)
+        oscale_ref[h] = jnp.transpose(
+            jnp.broadcast_to(o_scale, (o_scale.shape[0], NUM_LANES)))[:1, :]
+      else:
+        o_ref[:, h * NUM_LANES:(h + 1) * NUM_LANES] = o_h.astype(o_ref.dtype)
       lse_ref[h] = jnp.transpose((m_scr[h] + jnp.log2(l)) * _LN2)[:1, :]
 
 
@@ -769,10 +790,10 @@ def _grid_steps(num_active, sched, interpret):
 
 @functools.partial(
     jax.jit, static_argnames=("scale", "block_q", "block_kv", "heads_per_step",
-                                "diag_skip", "interpret"))
+                                "diag_skip", "interpret", "quantize_output"))
 def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
                    block_q=1024, block_kv=1024, heads_per_step=4,
-                   diag_skip=True, interpret=False):
+                   diag_skip=True, interpret=False, quantize_output=False):
   """Causal, document-masked MLA attention on packed q (see module docstring).
 
   Args:
@@ -790,10 +811,13 @@ def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
       ``_DIAG_BAND`` rows, when ``block_kv`` divides ``block_q`` (else they run
       as other masked tiles). Same math up to summation order.
     interpret: Run in Pallas interpret mode (CPU).
+    quantize_output: Write o in e4m3 plus scales in the kernel epilogue.
 
   Returns:
     ``(o, lse)``: o ``[B, S, H * 128]`` (feeds ``wo``) and the log-sum-exp
-    ``[B, H, 1, S]`` f32 for the backward.
+    ``[B, H, 1, S]`` f32 for the backward. With ``quantize_output``,
+    ``(o_q, o_scale, lse)``: o_q e4m3 and o_scale ``[B, H, 1, S]`` f32, one
+    scale per token and head.
   """
   dr = k_pe.shape[-1]
   heads = heads_per_step
@@ -819,6 +843,10 @@ def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
   ]
   out_shape = [jax.ShapeDtypeStruct((b, s, h * NUM_LANES), q.dtype),
                jax.ShapeDtypeStruct((b, h, 1, s), jnp.float32)]
+  if quantize_output:
+    out_specs.append(out_specs[1])
+    out_shape = [jax.ShapeDtypeStruct((b, s, h * NUM_LANES), jnp.float8_e4m3fn),
+                 out_shape[1], out_shape[1]]
   operands = (q, cos, sin, kv, k_pe, segment_ids[:, :, None],
               segment_ids[:, None, :])
   tile_heads = sched["b"].shape[0] * h
@@ -828,10 +856,10 @@ def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
       bytes_accessed=sum(x.size * x.dtype.itemsize for x in operands)
       + sum(int(np.prod(o.shape)) * o.dtype.itemsize for o in out_shape))
   cap = _vmem_capacity_bytes()
-  return pl.pallas_call(
+  outs = pl.pallas_call(
       functools.partial(_fwd_kernel, scale=scale, block_q=block_q,
                         block_kv=block_kv, heads=heads, dn=dn, dr=dr,
-                        diag_bands=diag_bands),
+                        diag_bands=diag_bands, quantize_output=quantize_output),
       grid_spec=pltpu.PrefetchScalarGridSpec(
           num_scalar_prefetch=len(_SCHEDULE_KEYS),
           grid=(h // heads, _grid_steps(num_active, sched, interpret)),
@@ -850,6 +878,10 @@ def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
                             else int(_VMEM_LIMIT_FRACTION * cap))),
       cost_estimate=cost, interpret=interpret, name="mla_splash_fwd",
   )(*(sched[k] for k in _SCHEDULE_KEYS), *operands)
+  if quantize_output:
+    o_q, lse, o_scale = outs  # kernel output order: o, lse, scale
+    return o_q, o_scale, lse
+  return outs
 
 
 @functools.partial(

@@ -320,6 +320,77 @@ def _gather_roe_token_scales(
     return torch.where(valid, scales, scales.new_zeros(())).unsqueeze(-1)
 
 
+def pack_routing_for_all_gather(
+    weights: torch.Tensor, ids: torch.Tensor
+) -> torch.Tensor:
+  """Packs ``[..., K]`` routing weights and expert ids into one ``float32 [..., 2 * K]`` tensor.
+
+  Exact for all expert ids in ``[-1, 2**24)`` (``float32`` represents integers
+  up to ``2**24`` exactly) and for ``float32``, ``bfloat16``, and ``float16``
+  routing weights. Inverted by :func:`unpack_routing`.
+  """
+  if weights.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+    raise ValueError(
+        "pack_routing_for_all_gather supports float32/bfloat16/float16 weights,"
+        f" got {weights.dtype}"
+    )
+  if weights.shape != ids.shape:
+    raise ValueError(
+        "pack_routing_for_all_gather expects matching shapes for weights and"
+        f" ids, got {tuple(weights.shape)} vs {tuple(ids.shape)}"
+    )
+  return torch.cat(
+      [weights.to(torch.float32), ids.to(torch.float32)], dim=-1
+  ).contiguous()
+
+
+def unpack_routing(
+    packed: torch.Tensor,
+    weights_dtype: torch.dtype,
+    ids_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Unpacks routing weights and expert ids from :func:`pack_routing_for_all_gather`."""
+  if packed.shape[-1] % 2 != 0:
+    raise ValueError(
+        f"packed routing tensor last dim must be even, got {tuple(packed.shape)}"
+    )
+  k = packed.shape[-1] // 2
+  return packed[..., :k].to(weights_dtype), packed[..., k:].to(ids_dtype)
+
+
+class _PackedRoutingEpAllGather(torch.autograd.Function):
+  """Single EP ``all_gather(dim=0)`` for ``(scores, ids)``, reducing only ``scores`` in backward."""
+
+  @staticmethod
+  def forward(
+      ctx,
+      weights: torch.Tensor,
+      ids: torch.Tensor,
+      ep_mesh,
+      pg,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    ctx.set_materialize_grads(False)
+    ctx.ep_mesh = ep_mesh
+    ctx.pg = pg
+    packed = pack_routing_for_all_gather(weights.detach(), ids.detach())
+    gathered = _ep_all_gather_impl(packed, ep_mesh, pg)
+    gathered_weights, gathered_ids = unpack_routing(
+        gathered, weights.dtype, torch.int32
+    )
+    ctx.mark_non_differentiable(gathered_ids)
+    return gathered_weights, gathered_ids
+
+  @staticmethod
+  @once_differentiable
+  def backward(
+      ctx, grad_weights: torch.Tensor | None, _grad_ids: torch.Tensor | None
+  ):
+    if grad_weights is None or not ctx.needs_input_grad[0]:
+      return None, None, None, None
+    grad_in = _ep_reduce_scatter_sum_impl(grad_weights, ctx.ep_mesh, ctx.pg)
+    return grad_in, None, None, None
+
+
 class _EpAllGather(torch.autograd.Function):
   """Differentiable EP ``all_gather(dim=0)`` with ``reduce_scatter(sum, dim=0)`` VJP."""
 
@@ -1104,6 +1175,13 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # gather.
     # Off by default (the gather) until measured on smaller EP and v6e.
     roe_sorted_row_scales: bool = False
+    # "ring_of_experts" only: pack ``[T, K]`` routing weights and expert ids
+    # into a single ``float32 [T, 2 * K]`` EP all-gather (halving forward
+    # routing collective launches and reducing sub-128-lane padding by 2x).
+    # Backward still reduce-scatters only the ``[G, K]`` routing score
+    # gradients. Exact for ``float32``/``bfloat16``/``float16`` weights and
+    # expert ids in ``[-1, 2**24)``. Off by default.
+    roe_pack_routing_metadata: bool = False
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
     # values up to FP32 summation order: combine's argsort orders each token's
@@ -1196,6 +1274,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_zero_pad_tail = config.roe_zero_pad_tail
     self.roe_3d_tokens = config.roe_3d_tokens
     self.roe_sorted_row_scales = config.roe_sorted_row_scales
+    self.roe_pack_routing_metadata = config.roe_pack_routing_metadata
     self.reuse_inverse_perm = config.reuse_inverse_perm
     self.bf16_combine = config.bf16_combine
     self.ragged_uninitialized_buffers = config.ragged_uninitialized_buffers
@@ -1692,11 +1771,26 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           x_all_GD = (x_all_q, x_all_scale_G, x_grad_carrier)
         else:
           x_all_GD = _EpAllGather.apply(x_ep, self.ep_mesh, pg)
-        if pre_gathered_scores_GK is not None:
+        if (
+            self.roe_pack_routing_metadata
+            and pre_gathered_scores_GK is None
+            and pre_gathered_ids_GK is None
+        ):
+          scores_all_GK = None
+        elif pre_gathered_scores_GK is not None:
           scores_all_GK = pre_gathered_scores_GK
         else:
           scores_all_GK = _EpAllGather.apply(topk_scores_TK, self.ep_mesh, pg)
-      if pre_gathered_ids_GK is not None:
+      if (
+          self.roe_pack_routing_metadata
+          and pre_gathered_scores_GK is None
+          and pre_gathered_ids_GK is None
+      ):
+        with annotate_region(MOE_ROUTING):
+          scores_all_GK, ids_all_GK = _PackedRoutingEpAllGather.apply(
+              topk_scores_TK, topk_expert_ids_TK, self.ep_mesh, pg
+          )
+      elif pre_gathered_ids_GK is not None:
         ids_all_GK = pre_gathered_ids_GK
       else:
         with torch.no_grad():
@@ -3136,16 +3230,28 @@ class TpuRoutedExperts(RoutedExperts):
     ):
       with maybe_set_sparse_mesh():
         pg = ep_mesh.get_group()
-        with torch.no_grad(), annotate_region(MOE_ROUTING):
-          ids_all_full = _ep_all_gather_impl(
-              topk_expert_ids_TK.to(torch.int32).contiguous(),
-              ep_mesh,
-              pg,
-          ).reshape(ep_size, num_chunks, t_chunk, -1)
-        with annotate_region(MOE_EP_DISPATCH):
-          scores_all_full = _EpAllGather.apply(
-              topk_scores_TK, ep_mesh, pg
-          ).reshape(ep_size, num_chunks, t_chunk, -1)
+        if getattr(self.token_dispatcher, "roe_pack_routing_metadata", False):
+          with annotate_region(MOE_ROUTING):
+            scores_all_flat, ids_all_flat = _PackedRoutingEpAllGather.apply(
+                topk_scores_TK, topk_expert_ids_TK, ep_mesh, pg
+            )
+            scores_all_full = scores_all_flat.reshape(
+                ep_size, num_chunks, t_chunk, -1
+            )
+            ids_all_full = ids_all_flat.reshape(
+                ep_size, num_chunks, t_chunk, -1
+            )
+        else:
+          with torch.no_grad(), annotate_region(MOE_ROUTING):
+            ids_all_full = _ep_all_gather_impl(
+                topk_expert_ids_TK.to(torch.int32).contiguous(),
+                ep_mesh,
+                pg,
+            ).reshape(ep_size, num_chunks, t_chunk, -1)
+          with annotate_region(MOE_EP_DISPATCH):
+            scores_all_full = _EpAllGather.apply(
+                topk_scores_TK, ep_mesh, pg
+            ).reshape(ep_size, num_chunks, t_chunk, -1)
 
     out_chunks: list[torch.Tensor] = []
     dropped_chunks: list[torch.Tensor] = []

@@ -1561,8 +1561,8 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     config = registry.deepseek_v3_671b_proxy_scan_mla_attn_fp8()
     self.assertTrue(config.compile.use_scan_layers)
     apply_tpu_graph_trainer_model_transforms(config)
-    assert config.model_spec is not None
-    attentions = [layer.attention for layer in config.model_spec.model.layers]
+    assert config.model is not None
+    attentions = [layer.attention for layer in config.model.layers]
     self.assertEqual({type(a) for a in attentions}, {TpuMLAAttention.Config})
     self.assertTrue(all(a.save_output_fp8 for a in attentions))
     self.assertEqual(config.compile.memory_policy, "tpu_selective_and_offload")
@@ -1571,10 +1571,10 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     )
     # The `_mla` recipes keep the BF16 output.
     base = registry.deepseek_v3_671b_proxy_scan_mla()
-    assert base.model_spec is not None
+    assert base.model is not None
     self.assertFalse(
         any(layer.attention.save_output_fp8
-            for layer in base.model_spec.model.layers)
+            for layer in base.model.layers)
     )
 
   def test_deepseek_v3_671b_mla_recipe_refuses_context_parallel(self) -> None:
@@ -3570,6 +3570,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._trace_cache = {}
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
+    trainer._ep_load_stats_enabled = False
     trainer.train_context = contextlib.nullcontext
     trainer.parallel_dims = None
     trainer._graph_splitter = SimpleNamespace(enabled=False)
@@ -3854,7 +3855,7 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
         parallel_dims=SimpleNamespace(
             ep_enabled=ep_enabled, get_optional_mesh=meshes.__getitem__
         ),
-        step=3,
+        num_completed_steps=3,
     )
     with mock.patch.object(
         tpu_graph_trainer_module,
@@ -3863,7 +3864,7 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
     ) as max_mock, mock.patch.object(
         tpu_graph_trainer_module.logger, "info"
     ) as info_mock:
-      global_L2 = TpuGraphTrainer._maybe_log_ep_load_stats(
+      global_L2 = TpuGraphTrainingEngine._maybe_log_ep_load_stats(
           typing.cast(typing.Any, trainer)
       )
     max_mock.assert_called_once()
@@ -3891,7 +3892,7 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
         parallel_dims=SimpleNamespace(
             ep_enabled=False, get_optional_mesh=lambda name: None
         ),
-        step=1,
+        num_completed_steps=1,
     )
     with mock.patch.object(
         tpu_graph_trainer_module,
@@ -3899,14 +3900,14 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
         side_effect=lambda x, mesh=None, extra_pg=None: x,
     ):
       with self.assertRaisesRegex(RuntimeError, r"MoE layer\(s\) \[0\]"):
-        TpuGraphTrainer._maybe_log_ep_load_stats(
+        TpuGraphTrainingEngine._maybe_log_ep_load_stats(
             typing.cast(typing.Any, trainer)
         )
 
   def test_load_stats_off_logs_nothing(self):
     trainer = SimpleNamespace(_ep_load_stats_enabled=False)
     self.assertIsNone(
-        TpuGraphTrainer._maybe_log_ep_load_stats(
+        TpuGraphTrainingEngine._maybe_log_ep_load_stats(
             typing.cast(typing.Any, trainer)
         )
     )
@@ -3917,18 +3918,19 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
 
   @parameterized.named_parameters(("_off", False), ("_on", True))
   def test_flag_without_ep_layers_stays_off(self, flag):
-    trainer = SimpleNamespace(
-        model_parts=[nn.Linear(2, 2)],
-        _ep_step_stats_unavailable=lambda config, **kwargs: None,
-    )
     config = SimpleNamespace(
         tpu_config=SimpleNamespace(log_required_ep_capacity_factor=flag)
+    )
+    trainer = SimpleNamespace(
+        model_parts=[nn.Linear(2, 2)],
+        config=config,
+        _ep_step_stats_unavailable=lambda **kwargs: None,
     )
     with mock.patch.object(
         tpu_graph_trainer_module.logger, "warning"
     ) as warning_mock:
-      enabled = TpuGraphTrainer._configure_ep_load_stats(
-          typing.cast(typing.Any, trainer), typing.cast(typing.Any, config)
+      enabled = TpuGraphTrainingEngine._configure_ep_load_stats(
+          typing.cast(typing.Any, trainer)
       )
     self.assertFalse(enabled)
     if flag:
@@ -3943,19 +3945,18 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
     stacked = layer_stack.StackedLayers(
         nn.ModuleDict({"0": nn.Linear(2, 2)}), [], use_scan=True
     )
-    trainer = SimpleNamespace(model_parts=[stacked])
     cfg = SimpleNamespace(compile=SimpleNamespace(precompile_artifact_dir=""))
+    trainer = SimpleNamespace(model_parts=[stacked], config=cfg)
     # Drop stats still refuse stacked layers; load stats allow them.
     self.assertIn(
         "stacked layers",
-        TpuGraphTrainer._ep_step_stats_unavailable(
-            typing.cast(typing.Any, trainer), typing.cast(typing.Any, cfg)
+        TpuGraphTrainingEngine._ep_step_stats_unavailable(
+            typing.cast(typing.Any, trainer)
         ),
     )
     self.assertIsNone(
-        TpuGraphTrainer._ep_step_stats_unavailable(
+        TpuGraphTrainingEngine._ep_step_stats_unavailable(
             typing.cast(typing.Any, trainer),
-            typing.cast(typing.Any, cfg),
             allow_stacked=True,
         )
     )
@@ -3963,12 +3964,12 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
     precomp_cfg = SimpleNamespace(
         compile=SimpleNamespace(precompile_artifact_dir="/tmp/precomp")
     )
+    precomp_trainer = SimpleNamespace(model_parts=[stacked], config=precomp_cfg)
     for allow_stacked in (False, True):
       self.assertIn(
           "precompiled",
-          TpuGraphTrainer._ep_step_stats_unavailable(
-              typing.cast(typing.Any, trainer),
-              typing.cast(typing.Any, precomp_cfg),
+          TpuGraphTrainingEngine._ep_step_stats_unavailable(
+              typing.cast(typing.Any, precomp_trainer),
               allow_stacked=allow_stacked,
           ),
       )

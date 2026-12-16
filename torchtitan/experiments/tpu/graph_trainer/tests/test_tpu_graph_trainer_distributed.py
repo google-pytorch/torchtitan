@@ -144,10 +144,10 @@ class _RecordEpStats:
         drop_stats.append([engine.num_completed_steps, stats.tolist()])
       return stats
 
-    def log_load_stats(trainer):
-      stats = original_load_stats(trainer)
+    def log_load_stats(engine):
+      stats = original_load_stats(engine)
       if stats is not None:
-        load_stats.append([trainer.step, stats.tolist()])
+        load_stats.append([engine.num_completed_steps, stats.tolist()])
       return stats
 
     with mock.patch.object(metrics.MetricsProcessor, "log", log):
@@ -155,7 +155,7 @@ class _RecordEpStats:
           TpuGraphTrainingEngine, "_maybe_log_ep_drop_stats", log_drop_stats
       ):
         with mock.patch.object(
-            TpuGraphTrainer, "_maybe_log_ep_load_stats", log_load_stats
+            TpuGraphTrainingEngine, "_maybe_log_ep_load_stats", log_load_stats
         ):
           torchtitan.experiments.tpu.train.start_trainer(config)
 

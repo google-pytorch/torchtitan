@@ -20,6 +20,7 @@ Note there are 2 ways of compiling the optimizer graph on TPU:
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import enum
 from collections.abc import Callable, Iterator, Sequence
@@ -61,6 +62,7 @@ from torchtitan.experiments.tpu.graph_trainer.graph_split import (
 from torchtitan.experiments.tpu.graph_trainer.mfu_benchmark import MfuBenchmark
 from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     PASS_PIPELINE_REGISTRY,
+    construct_tpu_forward_pass_pipeline,
     construct_tpu_transform_passes,
     register as register_tpu_pipeline,
 )
@@ -77,6 +79,85 @@ _TRACE_CACHE_KEY_ARGS = ("inputs", "labels", "global_valid_tokens", "extra_kwarg
 # Non-tensor values allowed in the trace cache key: compared by value, or singletons
 # (dtype, device, enum members), so an equal value hits the cache on every step.
 _PLAIN_KEY_TYPES = (bool, int, float, str, type(None), torch.dtype, torch.device, enum.Enum)
+
+
+class FwdOutputs(NamedTuple):
+    """Outputs of the traced forward-only step (``make_fwd_step``)."""
+
+    loss: torch.Tensor
+    # Whatever the loss function returned next to the loss, e.g. per-token
+    # log-probs for an RL old-log-prob or reference pass.
+    loss_metrics: Any
+
+
+def make_fwd_step(model, loss_fn):
+    """Return a plain function that traces the model forward and the loss, without backward.
+
+    For passes that only need the loss function's outputs (e.g. RL old-log-prob
+    or reference-model log-probs, or validation). It runs under
+    ``torch.no_grad()``, so the traced graph has no autograd and keeps no
+    activations for a backward. MoE routing metrics are not collected: they
+    describe the training step's batch.
+    """
+    from torchtitan.experiments.graph_trainer.common_utils import (
+        compute_annotated_loss,
+    )
+
+    def fwd_step(inputs, labels, global_valid_tokens, extra_kwargs):
+        with torch.no_grad():
+            pred = model(inputs, **extra_kwargs)
+            loss, loss_metrics = compute_annotated_loss(
+                loss_fn,
+                pred,
+                labels,
+                {"global_valid_tokens": global_valid_tokens},
+            )
+        return FwdOutputs(loss, loss_metrics)
+
+    return fwd_step
+
+
+def forward_cache_key(cache_tag: Any, input_key: Any) -> Any:
+    """Trace-cache key of a forward-only step; never equal to a training step's key."""
+    return ("forward", cache_tag, input_key)
+
+
+@contextlib.contextmanager
+def _forward_only_trace_mode(model: nn.Module) -> Iterator[None]:
+    """Trace a forward-only graph in eval mode and without EP step-stat collection.
+
+    Eval mode, as TorchTitan's validator runs forward-only passes: a forward-only
+    pass has no backward or optimizer step, so the training-only bookkeeping that
+    modules run when ``training`` is set (the MoE router's load-balancing counter
+    and aux loss, QK-clip statistics, the scanned layer stack's gradient checks,
+    and module attributes those branches set) must not be traced. EP drop and
+    load stats are recorded whenever ``collect_ep_drop_stats`` /
+    ``collect_ep_load_stats`` is set, whatever the mode, and would leave
+    trace-time tensors on the modules (and a load-stats scan output), so those
+    are turned off too. All are restored right after tracing; the traced graph
+    does not read them at run time, so the forward graph is the same whatever
+    the caller's ``model.training``. Models whose training-mode forward computes differently
+    (e.g. Kimi K3's quantile-balanced router, dropout) produce eval-mode outputs.
+    """
+    modules = list(model.modules())
+    training = [module.training for module in modules]
+    stat_flags = ("collect_ep_drop_stats", "collect_ep_load_stats")
+    stat_modules = [
+        (module, flag)
+        for module in modules
+        for flag in stat_flags
+        if getattr(module, flag, False)
+    ]
+    try:
+        model.eval()
+        for module, flag in stat_modules:
+            setattr(module, flag, False)
+        yield
+    finally:
+        for module, was_training in zip(modules, training):
+            module.training = was_training
+        for module, flag in stat_modules:
+            setattr(module, flag, True)
 
 
 def _leaf_cache_signature(leaf: Any) -> Any:
@@ -369,6 +450,11 @@ class TpuGraphTrainer(GraphTrainer):
         # `ep_overflow_mode="chunked"` layers: routes their overflow tail ran.
         self._ep_overflow_L: torch.Tensor | None = None
         self._ep_drop_stats_enabled = self._configure_ep_drop_stats(config)
+        # `tpu_config.log_required_ep_capacity_factor`: compiled steps also
+        # return each MoE layer's most-loaded token chunk, logged on metrics
+        # steps as the required capacity factor.
+        self._ep_load_stats_L2: torch.Tensor | None = None
+        self._ep_load_stats_enabled = self._configure_ep_load_stats(config)
 
         self._wrap_goodput_badput()
 
@@ -419,6 +505,29 @@ class TpuGraphTrainer(GraphTrainer):
             self._mfu_benchmark.record(self.step, self.ntokens_seen)
         if self.step in (1, 5, self.config.training.steps):
             self._maybe_log_ep_drop_stats()
+        # Metrics steps already wait for the device to log the loss.
+        if self._ep_load_stats_enabled and self.metrics_processor.should_log(
+            self.step
+        ):
+            self._maybe_log_ep_load_stats()
+
+    def _ep_step_stats_unavailable(
+        self, config: Config, *, allow_stacked: bool = False
+    ) -> str | None:
+        """Why a compiled step can't return per-layer EP stats, or ``None``."""
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (  # pylint: disable=g-import-not-at-top
+            StackedLayers,
+        )
+
+        if config.compile.precompile_artifact_dir:
+            return "a precompiled step does not return them"
+        if not allow_stacked and any(
+            isinstance(module, StackedLayers)
+            for part in self.model_parts
+            for module in part.modules()
+        ):
+            return "stacked layers all run through layer 0's modules"
+        return None
 
     def _configure_ep_drop_stats(self, config: Config) -> bool:
         """Turns on dropped-route counts when any MoE layer is capacity-bounded.
@@ -430,21 +539,10 @@ class TpuGraphTrainer(GraphTrainer):
             configure_ep_drop_stats,
             ep_capacity_bounded,
         )
-        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (  # pylint: disable=g-import-not-at-top
-            StackedLayers,
-        )
 
         if not ep_capacity_bounded(self.model_parts):
             return False
-        unavailable = None
-        if config.compile.precompile_artifact_dir:
-            unavailable = "a precompiled step does not return them"
-        elif any(
-            isinstance(module, StackedLayers)
-            for part in self.model_parts
-            for module in part.modules()
-        ):
-            unavailable = "stacked layers all run through layer 0's modules"
+        unavailable = self._ep_step_stats_unavailable(config)
         if unavailable is not None:
             logger.warning(
                 "[ep_capacity] EP is capacity-bounded, but dropped-route stats "
@@ -452,6 +550,33 @@ class TpuGraphTrainer(GraphTrainer):
             )
             return False
         return configure_ep_drop_stats(self.model_parts, enabled=True)
+
+    def _configure_ep_load_stats(self, config: Config) -> bool:
+        """Turns on EP load stats for ``log_required_ep_capacity_factor``.
+
+        Returns whether they are collected, and warns when the flag is set but
+        they can't be.
+        """
+        from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
+            configure_ep_load_stats,
+        )
+
+        if not config.tpu_config.log_required_ep_capacity_factor:
+            return False
+        unavailable = self._ep_step_stats_unavailable(
+            config, allow_stacked=True
+        )
+        if unavailable is None and not configure_ep_load_stats(
+            self.model_parts, enabled=True
+        ):
+            unavailable = "no MoE layer runs a TPU EP transport"
+        if unavailable is not None:
+            logger.warning(
+                "[ep_load] tpu_config.log_required_ep_capacity_factor is set, "
+                f"but EP load stats are unavailable: {unavailable}"
+            )
+            return False
+        return True
 
     def _pop_ep_drop_stat_outputs(self, outputs: Any) -> Any:
         """Unwraps ``_with_ep_drop_stat_outputs``'s ``(outputs, stats, overflow)``.
@@ -555,6 +680,80 @@ class TpuGraphTrainer(GraphTrainer):
                 f"max_layer_overflow={float(overflow_rates.max().item()):.4f}% "
                 f"(moe_layer={int(overflow_rates.argmax().item())})"
             )
+        return global_L2
+
+    def _pop_ep_load_stat_outputs(self, outputs: Any) -> Any:
+        """Unwraps ``_with_ep_load_stat_outputs``'s ``(outputs, stats)`` pair.
+
+        Keeps the stats for logging and returns the step's own outputs.
+        """
+        if not self._ep_load_stats_enabled:
+            return outputs
+        outputs, self._ep_load_stats_L2 = outputs
+        return outputs
+
+    def _maybe_log_ep_load_stats(self) -> torch.Tensor | None:
+        """Logs each MoE layer's required EP capacity factor for the last step.
+
+        A layer's factor is the smallest ``ep_capacity_factor`` that would have
+        dropped none of its routes: its most-loaded token chunk's routes to one
+        rank's experts over the chunk's balanced share, maxed over the ranks
+        holding distinct tokens (the ranks the drop stats sum over).
+        Ring-of-Experts also rounds its buffer up to 1024 rows, so it can keep
+        a few more. With gradient accumulation it covers the last microbatch.
+        ``median_layer`` is the lower median for an even layer count.
+        Returns the max-reduced int64 ``[n_moe_layers, 2]`` ``[routed,
+        balanced]`` rows on the CPU, or ``None`` when they aren't collected.
+        """
+        if not self._ep_load_stats_enabled:
+            return None
+        local_L2 = self._ep_load_stats_L2
+        if local_L2 is None:
+            # Untraced step (compile.mode is not aot_fx_trace): the forward
+            # left the stats on the MoE layers.
+            from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
+                collect_ep_load_stat_tensors,
+            )
+
+            (local_L2,) = collect_ep_load_stat_tensors(self.model_parts)
+        with torch.no_grad():
+            # Every EP rank sees its own experts' load, so the max spans the
+            # same ranks as the drop-stat sum (see _maybe_log_ep_drop_stats).
+            # Row counts fit int32, a safe all-reduce max on every backend.
+            loss_mesh = self.parallel_dims.get_optional_mesh("loss")
+            tp_mesh = (
+                self.parallel_dims.get_optional_mesh("tp")
+                if self.parallel_dims.ep_enabled
+                else None
+            )
+            global_L2 = (
+                _dist_max_tensor(
+                    local_L2.detach().to(torch.int32),
+                    loss_mesh,
+                    extra_pg=tp_mesh.get_group() if tp_mesh is not None else None,
+                )
+                .cpu()
+                .to(torch.int64)
+            )
+        if (global_L2 < 0).any():
+            # The scan sink buffers start at -1 (see layer_stack).
+            missing = (global_L2 < 0).any(dim=1).nonzero().flatten().tolist()
+            raise RuntimeError(
+                "EP load stats were not recorded for MoE layer(s) "
+                f"{missing}; a stacked or scanned layer skipped its stats."
+            )
+        factor_L = global_L2[:, 0].to(torch.float64) / global_L2[:, 1].to(
+            torch.float64
+        ).clamp_min(1.0)
+        max_layer_idx = int(factor_L.argmax().item())
+        per_layer = ",".join(f"{factor:.2f}" for factor in factor_L.tolist())
+        logger.info(
+            f"[ep_load] step={self.step} "
+            f"required_capacity_factor={float(factor_L[max_layer_idx]):.4f} "
+            f"(moe_layer={max_layer_idx}) "
+            f"median_layer={float(factor_L.median()):.4f} "
+            f"per_layer=[{per_layer}]"
+        )
         return global_L2
 
     def _register_optimizer_buffers(self) -> None:
@@ -712,6 +911,145 @@ class TpuGraphTrainer(GraphTrainer):
                 global_valid_tokens=global_valid_tokens,
             )
 
+    def forward_step(
+        self,
+        *,
+        input_dict: dict[str, Any],
+        global_valid_tokens: torch.Tensor,
+        loss_fn: Any = None,
+        cache_tag: Any = None,
+    ) -> torch.Tensor:
+        """Run the traced model forward and loss without backward (``aot_fx_trace`` only).
+
+        For passes that need only the loss function's outputs, e.g. RL
+        old-log-prob or reference-model log-probs, read from
+        ``self.last_loss_metrics`` afterwards. Gradients, the optimizer,
+        ``ntokens_seen``, the EP drop and load stats and the MoE routing
+        metrics are untouched: they stay those of the last training step.
+
+        ``loss_fn`` defaults to ``self.loss_fn``. It is traced into the graph,
+        which is cached per input signature and ``cache_tag`` in the same
+        trace cache as the training step (forward entries count towards
+        ``compile.max_traced_shapes``). The cache key does not include
+        ``loss_fn`` itself, so a custom ``loss_fn`` needs a ``cache_tag`` that
+        names it and changes whenever it would trace differently (e.g. its
+        constants); ``cache_tag=None`` is reserved for ``self.loss_fn``.
+        """
+        from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
+        from torchtitan.protocols.model import BaseModel
+
+        if loss_fn is not None and cache_tag is None:
+            raise ValueError(
+                "forward_step(loss_fn=...) needs a cache_tag: the loss is traced "
+                "into the cached graph, and an untagged custom loss would reuse "
+                "the graph cached for another loss function"
+            )
+        if self.parallel_dims.pp_enabled or self.config.compile.mode != "aot_fx_trace":
+            raise NotImplementedError(
+                "forward_step needs compile.mode=aot_fx_trace without pipeline parallelism"
+            )
+        if self.config.compile.precompile_artifact_dir:
+            raise NotImplementedError(
+                "forward_step does not support compile.precompile_artifact_dir"
+            )
+        assert len(self.model_parts) == 1
+        model = self.model_parts[0]
+        if self._optimizer_in_graph:
+            # The in-graph optimizer's state buffers are module state, i.e. graph
+            # inputs: register them before a forward-only trace so its inputs do
+            # not change when the first training step registers them.
+            self._register_optimizer_buffers()
+        with set_unflatten_seq_len(self.config.training.max_context_length):
+            inputs, labels, extra_kwargs = cast(BaseModel, model).preprocess_inputs(
+                input_dict,
+                parallel_dims=self.parallel_dims,
+                parallelism=self.config.parallelism,
+            )
+            return self._make_fx_forward_step(
+                model,
+                inputs,
+                labels,
+                global_valid_tokens,
+                extra_kwargs,
+                loss_fn=self.loss_fn if loss_fn is None else loss_fn,
+                cache_tag=cache_tag,
+            )
+
+    def _make_fx_forward_step(
+        self,
+        model: nn.Module,
+        inputs: torch.Tensor,
+        labels: Any,
+        global_valid_tokens: torch.Tensor,
+        extra_kwargs: dict[str, Any],
+        *,
+        loss_fn: Any,
+        cache_tag: Any = None,
+    ) -> torch.Tensor:
+        """Trace (once per cache key), compile with the TPU forward pass pipeline, and run the forward step."""
+        from torchtitan.experiments.graph_trainer.make_fx_tracer import (
+            minimal_fx_tracer,
+            run_traced,
+        )
+        from torchtitan.experiments.graph_trainer.passes import apply_graph_passes
+        from torchtitan.experiments.graph_trainer.remove_noop_passes import (
+            remove_parameter_gradient_markers_pass,
+        )
+
+        # The forward-only step ignores compile.graph_split and always compiles the
+        # whole forward as one executable, even when the training step is split:
+        # GraphSplitter partitions a joint forward/backward graph (it first splits
+        # off the backward and always runs it), and the forward-only graph has no
+        # backward or saved activations, so its unsplit peak memory stays well
+        # below a training step's.
+        # TODO: per-layer forward-only executables (reuse split_forward_graph_by_layer
+        # and tpu_backend_compile_partitioned_pass with a forward-only wrapper) if
+        # the unsplit forward's compile time or parameter all-gather memory becomes
+        # a problem on large models.
+        cache_key = forward_cache_key(
+            cache_tag,
+            self._trace_cache_key(inputs, labels, global_valid_tokens, extra_kwargs),
+        )
+        if self._select_active_trace(cache_key):
+            fwd_fn = make_fwd_step(model, loss_fn)
+            trace_context = dist_utils.get_spmd_context(
+                parallel_dims=self.parallel_dims,
+                spmd_typechecking=False,
+            )
+            with self.train_context(), trace_context(), _forward_only_trace_mode(model):
+                self._traced_step = minimal_fx_tracer(
+                    fwd_fn,
+                    module=model,
+                    prepare_inputs=self._prepare_trace_inputs,
+                    prepare_call_inputs=self._prepare_trace_call_inputs,
+                )(inputs, labels, global_valid_tokens, extra_kwargs)
+            if self.config.compile.enable_passes:
+                # apply_tpu_graph_trainer_model_transforms requires
+                # compile.pass_pipeline == "tpu", so the forward pipeline is the
+                # TPU one.
+                self._traced_step.gm = apply_graph_passes(
+                    self._traced_step.gm,
+                    self._traced_step.example_inputs,
+                    construct_tpu_forward_pass_pipeline(self._traced_step, self.config),
+                    compile_config=self.config.compile,
+                )
+            else:
+                self._traced_step.gm = remove_parameter_gradient_markers_pass(
+                    self._traced_step.gm, self._traced_step.example_inputs
+                )
+            self._cache_active_trace(cache_key)
+        with self.train_context():
+            outputs = run_traced(self._traced_step, module=model)(
+                inputs, labels, global_valid_tokens, extra_kwargs
+            )
+        if not isinstance(outputs, FwdOutputs):
+            raise RuntimeError(
+                "The traced forward step did not return FwdOutputs (got "
+                f"{type(outputs).__name__})"
+            )
+        self.last_loss_metrics = outputs.loss_metrics
+        return outputs.loss
+
     def _trace_cache_key(
         self,
         inputs: torch.Tensor | tuple[torch.Tensor, ...],
@@ -868,6 +1206,8 @@ class TpuGraphTrainer(GraphTrainer):
                 )
                 if self._ep_drop_stats_enabled:
                     fwd_bwd_fn = _with_ep_drop_stat_outputs(fwd_bwd_fn, model)
+                if self._ep_load_stats_enabled:
+                    fwd_bwd_fn = _with_ep_load_stat_outputs(fwd_bwd_fn, model)
                 trace_context = dist_utils.get_spmd_context(
                     parallel_dims=self.parallel_dims,
                     spmd_typechecking=False,
@@ -919,6 +1259,8 @@ class TpuGraphTrainer(GraphTrainer):
                 global_valid_tokens,
                 extra_kwargs,
             )
+        # The load-stat wrapper is the outer one, so it unwraps first.
+        outputs = self._pop_ep_load_stat_outputs(outputs)
         outputs = self._pop_ep_drop_stat_outputs(outputs)
         self.last_loss_metrics = outputs.loss_metrics
         if self._collect_moe_routing_metrics:
@@ -999,6 +1341,8 @@ class TpuGraphTrainer(GraphTrainer):
             )
             if self._ep_drop_stats_enabled:
                 fwd_bwd_adamw = _with_ep_drop_stat_outputs(fwd_bwd_adamw, model)
+            if self._ep_load_stats_enabled:
+                fwd_bwd_adamw = _with_ep_load_stat_outputs(fwd_bwd_adamw, model)
 
             trace_context = dist_utils.get_spmd_context(
                 parallel_dims=self.parallel_dims,
@@ -1034,6 +1378,8 @@ class TpuGraphTrainer(GraphTrainer):
                 extra_kwargs,
             )
 
+        # The load-stat wrapper is the outer one, so it unwraps first.
+        outputs = self._pop_ep_load_stat_outputs(outputs)
         outputs = self._pop_ep_drop_stat_outputs(outputs)
         self.last_loss_metrics = outputs.loss_metrics
         self._last_grad_norm = outputs.grad_norm
@@ -1124,6 +1470,45 @@ def _with_ep_drop_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
         return outputs, stats_L2, overflow
 
     return step_with_ep_drop_stats
+
+
+def _with_ep_load_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
+    """Returns ``step_fn`` with the MoE layers' EP load stats as an extra output.
+
+    The same ``(outputs, stats)`` nesting as ``_with_ep_drop_stat_outputs``;
+    ``TpuGraphTrainer._pop_ep_load_stat_outputs`` unwraps it.
+    """
+    from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
+        collect_ep_load_stat_tensors,
+    )
+
+    def step_with_ep_load_stats(inputs, labels, global_valid_tokens, extra_kwargs):
+        outputs = step_fn(inputs, labels, global_valid_tokens, extra_kwargs)
+        (stats_L2,) = collect_ep_load_stat_tensors([model])
+        return outputs, stats_L2
+
+    return step_with_ep_load_stats
+
+
+def _dist_max_tensor(
+    x: torch.Tensor,
+    mesh: Any,
+    extra_pg: Any = None,
+) -> torch.Tensor:
+    """Max-reduces ``x`` over ``extra_pg``, then ``mesh``, keeping it on device.
+
+    The max counterpart of ``dist_utils.dist_sum_tensor``; no reduction when
+    both are ``None``.
+    """
+    from torch.distributed import _functional_collectives as funcol  # pylint: disable=g-import-not-at-top
+
+    if extra_pg is None and mesh is None:
+        return x
+    if extra_pg is not None:
+        x = funcol.all_reduce(x, reduceOp="MAX", group=extra_pg)
+    if mesh is not None:
+        x = funcol.all_reduce(x, reduceOp="MAX", group=mesh)
+    return funcol.wait_tensor(x)
 
 
 _GRAD_CLIP_EPS = 1e-6

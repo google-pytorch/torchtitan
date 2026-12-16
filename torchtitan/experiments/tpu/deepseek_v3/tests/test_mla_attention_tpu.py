@@ -6,6 +6,7 @@ The upstream module runs its SDPA path on CPU in fp32 as the reference.
 """
 
 from functools import partial
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -15,6 +16,7 @@ from torchtitan.config import derive
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 from torchtitan.experiments.tpu.deepseek_v3.mla_attention import TpuMLAAttention
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
+from torchtitan.experiments.tpu.kernels import mla_attention as mla_kernels
 from torchtitan.experiments.tpu.testing import base_device_test
 from torchtitan.models.common.attention import segment_ids_from_positions
 from torchtitan.models.common.rope import ComplexRoPE
@@ -38,15 +40,19 @@ class TpuMLAAttentionTest(base_device_test.BaseAcceleratorDeviceTest):
 
   @parameterized.named_parameters(
       # Measured on v6e: 3.9e-3 (output) to 7.7e-3 (grads), so 2.6x headroom.
-      ("bf16_saved_output", False, 0.0, 2e-2),
+      ("bf16_saved_output", False, False, 0.0, 2e-2),
       # e4m3 rounds wo's input (3 mantissa bits: at most 2**-4 relative, about
       # 2**-4 / sqrt(3) = 3.6% RMS). Measured on v6e: 2.6e-2 (output) and
       # 1.9e-2 to 2.8e-2 (grads), under the 5e-2 bound; the 1e-2 floor sits
       # between that and the BF16 path's 3.9e-3.
-      ("e4m3_saved_output", True, 1e-2, 5e-2),
+      ("e4m3_saved_output", True, False, 1e-2, 5e-2),
+      # The kernel epilogue writes the same e4m3 o (bitwise, see
+      # test_mla_attention_fp8_saved.py), so the same bounds hold.
+      ("e4m3_saved_output_fused", True, True, 1e-2, 5e-2),
   )
   def test_matches_upstream_attention(
-      self, save_output_fp8, min_output_error, max_rel_error
+      self, save_output_fp8, fused_output_quant, min_output_error,
+      max_rel_error,
   ):
     """Forward output and parameter gradients, B 2, S 256, H 2, Dr 64."""
     if self.accelerator_device_type != device_type.AcceleratorDeviceType.TPU:
@@ -81,8 +87,14 @@ class TpuMLAAttentionTest(base_device_test.BaseAcceleratorDeviceTest):
     )
     attention_cpu = config.build()
     attention_cpu.init_states(buffer_device=torch.device("cpu"))
+    if fused_output_quant:
+      with self.assertRaisesRegex(ValueError, "needs save_output_fp8"):
+        derive(config, TpuMLAAttention.Config, fused_output_quant=True).build()
     attention_device = derive(
-        config, TpuMLAAttention.Config, save_output_fp8=save_output_fp8
+        config,
+        TpuMLAAttention.Config,
+        save_output_fp8=save_output_fp8,
+        fused_output_quant=fused_output_quant,
     ).build()
     attention_device.init_states(buffer_device=torch.device("cpu"))
     attention_device.load_state_dict(attention_cpu.state_dict())
@@ -93,7 +105,10 @@ class TpuMLAAttentionTest(base_device_test.BaseAcceleratorDeviceTest):
     x_cpu, x_device = self._create_input_tensor_cpu_device(
         (batch * seq_len, dim), requires_grad=True
     )
-    with set_unflatten_seq_len(seq_len):
+    fp8_op = mla_kernels.mla_attn_fp8_output_op
+    with set_unflatten_seq_len(seq_len), mock.patch.object(
+        mla_kernels, "mla_attn_fp8_output_op", wraps=fp8_op
+    ) as fp8_op_spy:
       out_cpu = attention_cpu(x_cpu, None, positions_cpu)
       out_device = attention_device(
           x_device,
@@ -101,6 +116,10 @@ class TpuMLAAttentionTest(base_device_test.BaseAcceleratorDeviceTest):
           positions_cpu.to(self.accelerator_device),
           segment_ids_cpu.to(self.accelerator_device),
       )
+    if save_output_fp8:
+      # Fails if TpuMLAAttention or mla_attention drops the flag: both paths
+      # give the same bits, so the error bounds cannot tell them apart.
+      self.assertEqual(fp8_op_spy.call_args.args[-1], fused_output_quant)
     grad_out_cpu, grad_out_device = self._create_input_tensor_cpu_device(
         out_cpu.shape
     )

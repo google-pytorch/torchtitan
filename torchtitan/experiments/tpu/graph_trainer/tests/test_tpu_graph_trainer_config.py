@@ -3005,6 +3005,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._traced_step = object()
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
+    trainer._ep_load_stats_enabled = False
     trainer.train_context = mock.MagicMock()
     for enabled in (False, True):
       with self.subTest(foreach_grad_accum=enabled):
@@ -3041,6 +3042,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
       trainer._trace_cache = {}
       trainer._collect_moe_routing_metrics = False
       trainer._ep_drop_stats_enabled = False
+      trainer._ep_load_stats_enabled = False
       trainer.train_context = contextlib.nullcontext
       trainer.parallel_dims = None
       trainer.loss_fn = (
@@ -3125,6 +3127,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._trace_cache = {}
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
+    trainer._ep_load_stats_enabled = False
     trainer.train_context = contextlib.nullcontext
     trainer.parallel_dims = None
     trainer.loss_fn = (
@@ -3395,6 +3398,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._trace_cache = {}
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
+    trainer._ep_load_stats_enabled = False
     trainer.train_context = contextlib.nullcontext
     trainer.parallel_dims = None
     trainer.loss_fn = (
@@ -3461,6 +3465,86 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     splitter.split_and_compile.assert_not_called()
     self.assertLen(trainer._trace_cache, 4)
 
+  def test_forward_step_traces_in_eval_mode_without_training_side_effects(self) -> None:
+    """The forward graph is traced in eval mode and without EP step stats; flags are restored."""
+
+    class TrainingOnlyCounter(nn.Module):
+      """Like the MoE router: a load-balancing counter updated only in training mode."""
+
+      def __init__(self) -> None:
+        super().__init__()
+        self.proj = nn.Linear(4, 3, bias=False)
+        self.register_buffer("tokens_seen", torch.zeros(()))
+        self.collect_ep_drop_stats = True
+        self.collect_ep_load_stats = True
+        self.seen_flags: list[tuple[bool, bool, bool]] = []
+
+      def forward(self, x):
+        self.seen_flags.append(
+            (self.training, self.collect_ep_drop_stats, self.collect_ep_load_stats)
+        )
+        if self.training:
+          with torch.no_grad():
+            self.tokens_seen.add_(x.shape[0])
+        return self.proj(x)
+
+    model = TrainingOnlyCounter()
+    model.train()
+    trainer = object.__new__(TpuGraphTrainer)
+    trainer._traced_step = None
+    trainer._graph_runner = None
+    trainer._trace_cache = {}
+    trainer._collect_moe_routing_metrics = False
+    trainer._ep_drop_stats_enabled = False
+    trainer.train_context = contextlib.nullcontext
+    trainer.parallel_dims = None
+    trainer._graph_splitter = SimpleNamespace(enabled=False)
+    trainer._prepare_trace_inputs = None
+    trainer._prepare_trace_call_inputs = None
+    trainer.config = SimpleNamespace(
+        compile=TpuGraphTrainerCompileConfig(
+            enable=False, enable_passes=False, pass_pipeline="none", max_traced_shapes=2
+        )
+    )
+
+    def log_prob_loss(pred, labels, *, global_valid_tokens):
+      return pred.sum() * 0.0, {"out": pred}
+
+    x, y, vt = torch.randn(4, 4), torch.zeros(4, 3), torch.tensor(4.0)
+    for caller_mode in ("train", "eval", "train"):
+      getattr(model, caller_mode)()
+      trainer._make_fx_forward_step(model, x, y, vt, {}, loss_fn=log_prob_loss, cache_tag="lp")
+      self.assertEqual(model.training, caller_mode == "train")  # caller's mode restored
+      self.assertTrue(model.collect_ep_drop_stats)
+      self.assertTrue(model.collect_ep_load_stats)
+    # Traced once, in eval mode with drop and load stats off; the cached graph
+    # serves both caller modes, and the training-only counter was never updated.
+    self.assertEqual(model.seen_flags, [(False, False, False)])
+    self.assertLen(trainer._trace_cache, 1)
+    self.assertEqual(float(model.tokens_seen), 0.0)
+    torch.testing.assert_close(trainer.last_loss_metrics["out"], model.proj(x).detach())
+
+  def test_forward_step_registers_in_graph_optimizer_buffers_first(self) -> None:
+    """With optimizer_compile='in_graph', forward_step registers the optstate buffers before tracing."""
+    model = SimpleNamespace(preprocess_inputs=lambda input_dict, **_: (input_dict["input"], (), {}))
+    trainer = object.__new__(TpuGraphTrainer)
+    trainer.parallel_dims = SimpleNamespace(pp_enabled=False)
+    trainer.config = SimpleNamespace(
+        compile=SimpleNamespace(mode="aot_fx_trace", precompile_artifact_dir=None),
+        training=SimpleNamespace(max_context_length=8),
+        parallelism=None,
+    )
+    trainer.model_parts = [model]
+    trainer.loss_fn = None
+    calls = []
+    trainer._register_optimizer_buffers = lambda: calls.append("register")
+    trainer._make_fx_forward_step = lambda *a, **kw: calls.append("trace") or torch.tensor(0.0)
+    for in_graph, expected in ((True, ["register", "trace"]), (False, ["trace"])):
+      calls.clear()
+      trainer._optimizer_in_graph = in_graph
+      trainer.forward_step(input_dict={"input": torch.zeros(4)}, global_valid_tokens=torch.tensor(1.0))
+      self.assertEqual(calls, expected)
+
   def test_forward_step_leaves_moe_routing_metrics_untouched(self) -> None:
     """With MoE routing metrics on, forward_step neither collects nor writes them back."""
     self.assertEqual(FwdOutputs._fields, ("loss", "loss_metrics"))
@@ -3471,6 +3555,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._trace_cache = {}
     trainer._collect_moe_routing_metrics = True
     trainer._ep_drop_stats_enabled = False
+    trainer._ep_load_stats_enabled = False
     trainer.train_context = contextlib.nullcontext
     trainer.parallel_dims = None
     trainer._graph_splitter = SimpleNamespace(enabled=False)
@@ -3546,6 +3631,165 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     )[-1]
     self.assertIs(compile_pass.func, tpu_backend_pass.tpu_backend_compile_pass)
     self.assertIs(compile_pass.keywords["dual_sc_config"], dual_sc)
+
+
+class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ("_single_rank", False, False, False),
+      ("_ep_dp_cp", True, True, False),
+      ("_ep_tp", True, True, True),
+      # tp without EP holds the same tokens: the max must not span tp.
+      ("_tp_without_ep", True, False, True),
+  )
+  def test_load_stats_max_over_token_holding_ranks(
+      self, has_loss_mesh, ep_enabled, has_tp_mesh
+  ):
+    loss_mesh = object() if has_loss_mesh else None
+    tp_group = object()
+    tp_mesh = (
+        SimpleNamespace(get_group=lambda: tp_group) if has_tp_mesh else None
+    )
+    meshes = {"loss": loss_mesh, "tp": tp_mesh}
+    trainer = SimpleNamespace(
+        _ep_load_stats_enabled=True,
+        # Layer 0's worst chunk sends 16 routes to one rank, twice its
+        # balanced 8; layer 1's sends 6.
+        _ep_load_stats_L2=torch.tensor([[16, 8], [6, 8]], dtype=torch.int32),
+        parallel_dims=SimpleNamespace(
+            ep_enabled=ep_enabled, get_optional_mesh=meshes.__getitem__
+        ),
+        step=3,
+    )
+    with mock.patch.object(
+        tpu_graph_trainer_module,
+        "_dist_max_tensor",
+        side_effect=lambda x, mesh=None, extra_pg=None: x,
+    ) as max_mock, mock.patch.object(
+        tpu_graph_trainer_module.logger, "info"
+    ) as info_mock:
+      global_L2 = TpuGraphTrainer._maybe_log_ep_load_stats(
+          typing.cast(typing.Any, trainer)
+      )
+    max_mock.assert_called_once()
+    args, kwargs = max_mock.call_args
+    self.assertIs(args[1], loss_mesh)
+    self.assertIs(
+        kwargs["extra_pg"], tp_group if ep_enabled and has_tp_mesh else None
+    )
+    self.assertEqual(global_L2.dtype, torch.int64)
+    self.assertEqual(global_L2.tolist(), [[16, 8], [6, 8]])
+    (message,), _ = info_mock.call_args
+    self.assertIn(
+        "[ep_load] step=3 required_capacity_factor=2.0000 (moe_layer=0)",
+        message,
+    )
+    self.assertIn("per_layer=[2.00,0.75]", message)
+    # Lower median of [2.00, 0.75].
+    self.assertIn("median_layer=0.7500", message)
+
+  def test_unrecorded_load_stats_raise(self):
+    # A scan sink buffer left at its -1 sentinel: layer 0 never recorded.
+    trainer = SimpleNamespace(
+        _ep_load_stats_enabled=True,
+        _ep_load_stats_L2=torch.tensor([[-1, -1], [6, 8]], dtype=torch.int32),
+        parallel_dims=SimpleNamespace(
+            ep_enabled=False, get_optional_mesh=lambda name: None
+        ),
+        step=1,
+    )
+    with mock.patch.object(
+        tpu_graph_trainer_module,
+        "_dist_max_tensor",
+        side_effect=lambda x, mesh=None, extra_pg=None: x,
+    ):
+      with self.assertRaisesRegex(RuntimeError, r"MoE layer\(s\) \[0\]"):
+        TpuGraphTrainer._maybe_log_ep_load_stats(
+            typing.cast(typing.Any, trainer)
+        )
+
+  def test_load_stats_off_logs_nothing(self):
+    trainer = SimpleNamespace(_ep_load_stats_enabled=False)
+    self.assertIsNone(
+        TpuGraphTrainer._maybe_log_ep_load_stats(
+            typing.cast(typing.Any, trainer)
+        )
+    )
+
+  def test_dist_max_tensor_without_groups_is_a_no_op(self):
+    x = torch.tensor([3, 1])
+    self.assertIs(tpu_graph_trainer_module._dist_max_tensor(x, None), x)
+
+  @parameterized.named_parameters(("_off", False), ("_on", True))
+  def test_flag_without_ep_layers_stays_off(self, flag):
+    trainer = SimpleNamespace(
+        model_parts=[nn.Linear(2, 2)],
+        _ep_step_stats_unavailable=lambda config, **kwargs: None,
+    )
+    config = SimpleNamespace(
+        tpu_config=SimpleNamespace(log_required_ep_capacity_factor=flag)
+    )
+    with mock.patch.object(
+        tpu_graph_trainer_module.logger, "warning"
+    ) as warning_mock:
+      enabled = TpuGraphTrainer._configure_ep_load_stats(
+          typing.cast(typing.Any, trainer), typing.cast(typing.Any, config)
+      )
+    self.assertFalse(enabled)
+    if flag:
+      (message,), _ = warning_mock.call_args
+      self.assertIn("no MoE layer runs a TPU EP transport", message)
+    else:
+      warning_mock.assert_not_called()
+
+  def test_ep_step_stats_unavailable_allows_stacked_only_for_load_stats(self):
+    from torchtitan.experiments.tpu.graph_trainer import layer_stack
+
+    stacked = layer_stack.StackedLayers(
+        nn.ModuleDict({"0": nn.Linear(2, 2)}), [], use_scan=True
+    )
+    trainer = SimpleNamespace(model_parts=[stacked])
+    cfg = SimpleNamespace(compile=SimpleNamespace(precompile_artifact_dir=""))
+    # Drop stats still refuse stacked layers; load stats allow them.
+    self.assertIn(
+        "stacked layers",
+        TpuGraphTrainer._ep_step_stats_unavailable(
+            typing.cast(typing.Any, trainer), typing.cast(typing.Any, cfg)
+        ),
+    )
+    self.assertIsNone(
+        TpuGraphTrainer._ep_step_stats_unavailable(
+            typing.cast(typing.Any, trainer),
+            typing.cast(typing.Any, cfg),
+            allow_stacked=True,
+        )
+    )
+    # Precompiled steps remain unavailable for both.
+    precomp_cfg = SimpleNamespace(
+        compile=SimpleNamespace(precompile_artifact_dir="/tmp/precomp")
+    )
+    for allow_stacked in (False, True):
+      self.assertIn(
+          "precompiled",
+          TpuGraphTrainer._ep_step_stats_unavailable(
+              typing.cast(typing.Any, trainer),
+              typing.cast(typing.Any, precomp_cfg),
+              allow_stacked=allow_stacked,
+          ),
+      )
+
+  def test_flag_is_cli_addressable(self):
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3",
+        "--config=graph_trainer_qwen3_debugmodel",
+        "--tpu_config.log_required_ep_capacity_factor",
+    ])
+    self.assertTrue(config.tpu_config.log_required_ep_capacity_factor)
+    default = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3",
+        "--config=graph_trainer_qwen3_debugmodel",
+    ])
+    self.assertFalse(default.tpu_config.log_required_ep_capacity_factor)
 
 
 if __name__ == "__main__":

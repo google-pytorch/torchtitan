@@ -81,10 +81,9 @@ def _forbid_position_all_gathers():
 
 @contextlib.contextmanager
 def _patched_cp(ranks: _Ranks, traced: bool):
-  """``_emulated_cp_group`` plus the CP group lookup of ``cp_gated_delta``."""
-  with _emulated_cp_group(ranks, traced), mock.patch.object(
-      cp_gated_delta, "spmd_mesh_group", lambda axis: ranks.group()
-  ):
+  """``_emulated_cp_group``, which also patches the CP group lookup the
+  GatedDeltaNet shares with the CP attention (``module_cp_group``)."""
+  with _emulated_cp_group(ranks, traced):
     yield
 
 
@@ -274,7 +273,7 @@ class CompiledCPGatedDeltaNetTest(parameterized.TestCase):
     _reset_cp_state(self)
     self.enter_context(
         mock.patch.object(
-            cp_gated_delta, "spmd_mesh_group", lambda axis: dist.group.WORLD
+            cp_attention, "spmd_mesh_group", lambda axis: dist.group.WORLD
         )
     )
 
@@ -410,8 +409,13 @@ class CompiledCPGatedDeltaNetTest(parameterized.TestCase):
 
 
 def _cp_parallel_dims(rank: int, mesh: bool = True):
-  """``parallel_dims`` with CP on, and a CP mesh at ``rank`` if ``mesh``."""
-  cp_mesh = types.SimpleNamespace(get_local_rank=lambda: rank)
+  """``parallel_dims`` with CP on, and a CP mesh at ``rank`` if ``mesh``.
+
+  The mesh's group is the default process group (``module_cp_group``).
+  """
+  cp_mesh = types.SimpleNamespace(
+      get_local_rank=lambda: rank, get_group=lambda: dist.group.WORLD
+  )
   dims = types.SimpleNamespace(cp_enabled=True)
   if mesh:
     dims.get_optional_mesh = lambda name: cp_mesh if name == "cp" else None
@@ -820,9 +824,6 @@ class CompiledAllGatherReduceScatterGatedDeltaNetTest(parameterized.TestCase):
     self.enter_context(
         mock.patch.object(cp_attention, "spmd_mesh_group", world)
     )
-    self.enter_context(
-        mock.patch.object(cp_gated_delta, "spmd_mesh_group", world)
-    )
 
   @parameterized.parameters(None, "headtail")
   def test_one_graph_one_wait_per_collective(self, load_balancer):
@@ -895,7 +896,7 @@ class AllGatherReduceScatterChecksTest(absltest.TestCase):
     # The checks run before the group is used.
     self.enter_context(
         mock.patch.object(
-            cp_gated_delta, "spmd_mesh_group", lambda axis: object()
+            cp_attention, "spmd_mesh_group", lambda axis: object()
         )
     )
     model_cfg = GatedDeltaNetContextParallelTransform(
@@ -942,6 +943,49 @@ class AllGatherReduceScatterChecksTest(absltest.TestCase):
     )
     with self.assertRaisesRegex(ValueError, "slices in_proj_q"):
       self.module(self.x)
+
+
+class AllGatherReduceScatterGroupTest(absltest.TestCase):
+  """``allgather_reducescatter`` takes the CP group from the saved mesh."""
+
+  def test_uses_the_saved_cp_group_without_spmd_context(self):
+    """No SPMD mesh has a ``cp`` axis in the scan body under EP.
+
+    The inner layer's saved mesh must still give the group; with none the
+    layer would run ``all_to_all`` instead.
+    """
+    model_cfg = GatedDeltaNetContextParallelTransform(
+        load_balancer=None, cp_strategy="allgather_reducescatter"
+    ).transform(config_registry.qwen35_debugmodel().model_spec.model)
+    _, delta_cfg, _, _ = next(
+        iter(model_cfg.traverse(CPTpuGatedDeltaNet.Config))
+    )
+    with torch.device("cpu"):
+      module = delta_cfg.build()
+    group = types.SimpleNamespace(size=lambda: 2)
+    cp_mesh = types.SimpleNamespace(
+        get_local_rank=lambda: 0, get_group=lambda: group
+    )
+    module.parallelize(
+        types.SimpleNamespace(
+            cp_enabled=True,
+            get_optional_mesh=lambda name: cp_mesh if name == "cp" else None,
+        )
+    )
+    self.assertIsNone(
+        cp_attention.spmd_mesh_group(cp_attention.MeshAxisName.CP)
+    )
+    x = torch.randn(4, module.in_proj_q.in_features)
+    with (
+        mock.patch.object(
+            module, "_forward_allgather_reducescatter", return_value=x
+        ) as forward,
+        # The `all_to_all` path, taken without a group.
+        mock.patch.object(TpuGatedDeltaNet, "forward", return_value=x),
+    ):
+      module(x)
+    forward.assert_called_once()
+    self.assertIs(forward.call_args.args[1], group)
 
 
 class CPQwen35ConfigTest(parameterized.TestCase):

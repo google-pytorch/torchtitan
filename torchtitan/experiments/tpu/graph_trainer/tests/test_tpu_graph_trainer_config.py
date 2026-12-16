@@ -3881,8 +3881,8 @@ class TpuGraphTrainerEpExpertLoadTest(parameterized.TestCase):
         digest = TpuGraphTrainer._maybe_log_ep_expert_load(
             typing.cast(typing.Any, trainer)
         )
-        # The group sum spans the EP mesh, the global sum the loss mesh.
-        self.assertEqual(sums, [ep_mesh, None])
+        # One slotted sum over the loss mesh; nothing over the EP group.
+        self.assertEqual(sums, [None])
         messages = [call.args[0] for call in info_mock.call_args_list]
         message = next(m for m in messages if m.startswith("[ep_expert_load] "))
         self.assertIn("[ep_expert_load] step=10 ep=4 layers=2 experts=8", message)

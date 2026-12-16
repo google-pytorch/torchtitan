@@ -849,11 +849,9 @@ class TpuGraphTrainer(GraphTrainer):
                 else None
             )
             extra_pg = tp_mesh.get_group() if tp_mesh is not None else None
-            local = local_LE.detach().to(torch.int64)
-            group_LE = dist_utils.dist_sum_tensor(local, ep_mesh).cpu()
-            global_LE = dist_utils.dist_sum_tensor(
-                local, loss_mesh, extra_pg=extra_pg
-            ).cpu()
+            group_LE, global_LE = _ep_group_and_global_sums(
+                local_LE.detach(), ep_mesh, loss_mesh, extra_pg
+            )
         if self._ep_expert_load_tracker is None:
             # One redundant slot per rank: the smallest replication budget.
             self._ep_expert_load_tracker = ExpertLoadTracker(
@@ -1668,6 +1666,50 @@ def _with_ep_load_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
         return outputs, stats_L2
 
     return step_with_ep_load_stats
+
+
+def _ep_group_and_global_sums(
+    local_LE: torch.Tensor,
+    ep_mesh: Any,
+    loss_mesh: Any,
+    extra_pg: Any = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sums ``local_LE`` over this rank's EP group and over every rank.
+
+    Uses only collectives over ``loss_mesh`` (and ``extra_pg``), never over the
+    EP group itself. On TPU, an eager all-reduce over the EP process group
+    between compiled steps corrupts the next step's backward when the scan's
+    2-microbatch MoE pipeline is on: the grad norm jumps ~300x and stays there.
+    So each EP group gets a slot keyed by its lowest global rank: a max-reduce
+    of a one-hot ``[world]`` vector finds the groups present, then one int32
+    sum of the ``[n_groups, L, E]`` slots gives every group's counts at once.
+    Counts fit int32, a safe all-reduce on every backend. Assumes each EP group
+    lies within ``loss_mesh``'s ranks, as the drop-stat sums do.
+
+    Returns int64 CPU ``(group_LE, global_LE)``.
+    """
+    local = local_LE.to(torch.int32)
+    distributed = torch.distributed
+    if ep_mesh is not None and distributed.is_initialized():
+        key = min(distributed.get_process_group_ranks(ep_mesh.get_group()))
+        world = distributed.get_world_size()
+    else:
+        key, world = 0, 1
+    present = torch.zeros(world, dtype=torch.int32, device=local.device)
+    present[key] = 1
+    present = _dist_max_tensor(present, loss_mesh, extra_pg=extra_pg).cpu()
+    keys = present.nonzero().flatten().tolist()
+    slot = keys.index(key)
+    slots = torch.zeros(
+        (len(keys), *local.shape), dtype=torch.int32, device=local.device
+    )
+    slots[slot] = local
+    slots = (
+        dist_utils.dist_sum_tensor(slots, loss_mesh, extra_pg=extra_pg)
+        .cpu()
+        .to(torch.int64)
+    )
+    return slots[slot], slots.sum(dim=0)
 
 
 def _dist_max_tensor(

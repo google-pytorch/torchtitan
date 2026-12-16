@@ -71,7 +71,12 @@ def parallelize_qwen3(
     # Apply simple_fsdp unconditionally. The `fsdp` mesh always exists with a
     # real backend (see ParallelDims._mesh_exist), even at degree 1, so that
     # MixedPrecisionPolicy's param_dtype cast still applies in single-GPU runs.
-    model = apply_simple_fsdp(model, parallel_dims=parallel_dims, training=training)
+    model = apply_simple_fsdp(
+        model,
+        parallel_dims=parallel_dims,
+        training=training,
+        min_param_bytes=parallelism.fsdp_min_param_bytes,
+    )
     maybe_apply_ep_overlap_eager_chunking(model, compile_config)
 
     # Apply compilation based on mode

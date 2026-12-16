@@ -125,6 +125,8 @@ def _parallelize_gemma4(
 def configure_gemma4_simple_fsdp_shard_dims(
     model: nn.Module,
     parallel_dims: torchtitan.distributed.ParallelDims,
+    *,
+    min_param_bytes: int = 0,
 ) -> None:
   """Use divisible hidden axes for uneven Gemma4 parameters under SimpleFSDP."""
   fsdp_degree = parallel_dims.dp_shard
@@ -132,8 +134,11 @@ def configure_gemma4_simple_fsdp_shard_dims(
     return
 
   stacks = [m for m in model.modules() if hasattr(m, "plan_shard_dims")]
+  kw = {"min_param_bytes": min_param_bytes} if min_param_bytes > 0 else {}
   for holder in stacks:
-    holder._fsdp_shard_dim = holder.plan_shard_dims(fsdp_degree)
+    if hasattr(holder, "flatten_for"):
+      holder.flatten_for(fsdp_degree, **kw)
+    holder._fsdp_shard_dim = holder.plan_shard_dims(fsdp_degree, **kw)
 
   hidden_axis_modules: list[str] = []
   for module_fqn in ("tok_embeddings", "lm_head"):
@@ -242,11 +247,14 @@ def parallelize_gemma4(
         training=training,
     )
 
-    configure_gemma4_simple_fsdp_shard_dims(model, parallel_dims)
+    configure_gemma4_simple_fsdp_shard_dims(
+        model, parallel_dims, min_param_bytes=parallelism.fsdp_min_param_bytes
+    )
     model = apply_simple_fsdp(
         model,
         parallel_dims=parallel_dims,
         training=training,
+        min_param_bytes=parallelism.fsdp_min_param_bytes,
     )
     if ac_config is not None:
       _apply_ac_gemma4(model, ac_config, dump_folder=dump_folder)

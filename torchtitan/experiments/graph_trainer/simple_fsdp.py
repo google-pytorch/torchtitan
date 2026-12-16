@@ -429,14 +429,17 @@ def data_parallel(
     device_mesh: DeviceMesh,
     mode: str = "replicate",
     mp_policy: MixedPrecisionPolicy | None = None,
-    shard_dim: int | dict[str, int] = 0,
+    shard_dim: int | dict[str, int | None] = 0,
     # Model-parallel (TP/EP) mesh used to construct DTensor parameters on the
     # full mesh.
     # TODO: Unify this with device_mesh as a global data- and model-parallel mesh.
     non_dp_mesh: DeviceMesh | None = None,
     ignored_params: set[nn.Parameter] | None = None,
+    min_param_bytes: int = 0,
 ) -> nn.Module:
     """Shard ``model`` and install the data-parallel parametrization."""
+    if min_param_bytes < 0:
+        raise ValueError(f"min_param_bytes must be >= 0, got {min_param_bytes}")
     # A dict `shard_dim` names an axis per parameter, for a module whose
     # parameters do not all divide on the same one. It has no single axis to
     # build `param_sharding` from, so the tuples below carry a placeholder:
@@ -476,11 +479,12 @@ def data_parallel(
                 continue
 
         param_non_dp_mesh_types = {}
+        param_actual_sharding: dict[str, tuple[Placement, ...]] = {}
 
         for p_name, p in params_dict.items():
             if p is not None and p.numel() > 0:
                 dim = shard_dim[p_name] if isinstance(shard_dim, dict) else shard_dim
-                if isinstance(p, DTensor) and dim != template_dim:
+                if isinstance(p, DTensor) and dim is not None and dim != template_dim:
                     # Under EP/TP, `ReplicateComputation` re-wraps the parameter
                     # with `param_sharding`, which carries `template_dim` and so
                     # would drop this axis.
@@ -494,15 +498,24 @@ def data_parallel(
                     non_dp_mesh,
                 )
                 param_non_dp_mesh_types[p_name] = non_dp_mesh_types
-                # Check if the parameter is smaller than the device mesh dimension.
-                # If so, replicate it instead of sharding it.
+                # Replicate parameters whose caller marked them replicated
+                # (dim is None), whose total size is below min_param_bytes, or
+                # whose shard dim is smaller than the device mesh dimension.
+                replicate_small = dim is None or (
+                    min_param_bytes > 0
+                    and p.numel() * p.element_size() < min_param_bytes
+                )
                 actual_sharding = [
-                    Shard(dim) if isinstance(pl, Shard) else pl for pl in param_sharding
+                    (Replicate() if replicate_small else Shard(dim))
+                    if isinstance(pl, Shard)
+                    else pl
+                    for pl in param_sharding
                 ]
                 for i, placement in enumerate(actual_sharding):
                     if isinstance(placement, Shard) and p.shape[placement.dim] < device_mesh.size(i):
                         actual_sharding[i] = Replicate()
                 actual_sharding = tuple(actual_sharding)
+                param_actual_sharding[p_name] = actual_sharding
 
                 distribute_tensor_func = (
                     _distribute_dtensor if isinstance(p, DTensor) else distribute_tensor
@@ -535,7 +548,7 @@ def data_parallel(
             lambda param_name: ReplicateComputation(
                 param_fqn=(f"{module_fqn}.{param_name}" if module_fqn else param_name),
                 device_mesh=device_mesh,
-                param_sharding=param_sharding,
+                param_sharding=param_actual_sharding.get(param_name, param_sharding),
                 mode=mode,
                 mp_policy=mp_policy,
                 non_dp_mesh_types=param_non_dp_mesh_types.get(param_name, {}),

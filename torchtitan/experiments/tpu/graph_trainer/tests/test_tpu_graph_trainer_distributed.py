@@ -1117,6 +1117,100 @@ class TpuGraphTrainerDistributedTest(
           msg=f"step {step}",
       )
 
+  def _small_param_grad_bucketing_losses(self, train, base_args):
+    """Losses with and without small parameter-gradient bucketing.
+
+    Three steps, so two optimizer updates on the deferred gradients count.
+    """
+    tempdir = self.create_tempdir().full_path
+    losses = {}
+    for arm, extra in (
+        ("base", []),
+        ("bucketed", ["--compile.small_param_grad_bucket_max_input_bytes=65536"]),
+    ):
+      path = os.path.join(tempdir, f"{arm}.json")
+      train(
+          _RecordLosses(path),
+          ["--training.steps=3", "--debug.seed=0"] + base_args + extra,
+      )
+      with open(path) as f:
+        losses[arm] = {int(k): v for k, v in json.load(f)}
+    logging.info("small parameter-gradient bucketing losses: %s", losses)
+    return losses
+
+  def _assert_small_param_grad_bucketing_matches(self, losses):
+    # FP32 parameters and reductions; deferring only reorders the adds inside
+    # the collectives. A dropped, unreduced or mis-sliced gradient moves the
+    # loss by percent after an optimizer step.
+    self.assertEqual(sorted(losses["bucketed"]), [1, 2, 3])
+    for step in (1, 2, 3):
+      self.assertTrue(math.isfinite(losses["bucketed"][step]))
+      self.assertAlmostEqual(
+          losses["bucketed"][step],
+          losses["base"][step],
+          delta=abs(losses["base"][step]) * 1e-5,
+          msg=f"step {step}",
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="by_layer",
+          mode_args=["--compile.graph_split.backward_partition_mode=by_layer"],
+      ),
+      dict(
+          testcase_name="fsdp_pipeline_rs",
+          mode_args=[
+              "--compile.graph_split.backward_partition_mode=fsdp_pipeline",
+              "--compile.graph_split.pipeline_kinds",
+              "rs",
+          ],
+      ),
+  )
+  def test_qwen3_5_moe_small_param_grad_bucketing_matches_baseline(
+      self, mode_args
+  ):
+    """Graph split: one end-of-backward bucket trains as per-layer reductions.
+
+    Qwen3.5's GatedDeltaNet layers carry the tiny parameters the pass is for
+    (A_log, dt_bias, the gated norm, short conv kernels, norms).
+    """
+    losses = self._small_param_grad_bucketing_losses(
+        self._train_qwen3_5_moe, mode_args
+    )
+    self._assert_small_param_grad_bucketing_matches(losses)
+
+  def test_scan_small_param_grad_bucketing_matches_baseline(self):
+    """Scan with the in-graph optimizer, as the 397B scan recipe runs it.
+
+    The backward scan body hands its small gradients out unreduced; the
+    bucket reduces them after the scan, and scan reduce-scatter bucketing
+    takes what is left in the body.
+    """
+
+    def train(start_trainer, extra_args):
+      self._test_train_distributed(
+          config_args=_train_args(
+              "torchtitan.experiments.tpu.qwen3",
+              "graph_trainer_qwen3_debugmodel",
+          )
+          + extra_args,
+          data_parallel_shard_degree=-1,
+          tensor_parallel_degree=1,
+          start_trainer=start_trainer,  # pyrefly: ignore[bad-argument-type]
+          enable_compile=True,
+      )
+
+    losses = self._small_param_grad_bucketing_losses(
+        train,
+        [
+            "--parallelism.use_simple_fsdp",
+            "--compile.use_scan_layers",
+            "--compile.optimizer_compile=in_graph",
+            "--compile.scan_bucket_reduce_scatter_max_input_bytes=16777216",
+        ],
+    )
+    self._assert_small_param_grad_bucketing_matches(losses)
+
   @parameterized.named_parameters(
       # Ragged all-to-all caps at int(1024 * 0.5) = 512 rows, half the balanced
       # load, so at least half the routes drop.

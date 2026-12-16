@@ -296,6 +296,113 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
         )
     )
 
+  def test_pallas_flag_validation(self):
+    with self.assertRaisesRegex(ValueError, "sparse_attention='mla'"):
+      dataclasses.replace(
+          self.attention_config, sparse_attention="reference", use_pallas_kl_bwd=True
+      ).build()
+    with self.assertRaisesRegex(ValueError, "indexer_loss.sparse=True"):
+      dataclasses.replace(
+          self.attention_config,
+          sparse_attention="mla",
+          indexer_loss=IndexerLoss.Config(coeff=1e-4, sparse=False, log_metric=False),
+          use_pallas_kl_bwd=True,
+      ).build()
+    with self.assertRaisesRegex(ValueError, "log_metric=False"):
+      dataclasses.replace(
+          self.attention_config,
+          sparse_attention="mla",
+          indexer_loss=IndexerLoss.Config(coeff=1e-4, sparse=True, log_metric=True),
+          use_pallas_kl_bwd=True,
+      ).build()
+    with self.assertRaisesRegex(ValueError, "sparse_attention='mla'"):
+      dataclasses.replace(
+          self.attention_config,
+          sparse_attention="reference",
+          use_pallas_mask_bits_indexer=True,
+      ).build()
+    with self.assertRaisesRegex(ValueError, "use_pallas_kl_bwd=True"):
+      dataclasses.replace(
+          self.attention_config,
+          sparse_attention="mla",
+          indexer_loss=IndexerLoss.Config(coeff=1e-4, sparse=True, log_metric=False),
+          use_pallas_kl_bwd=False,
+          use_pallas_mask_bits_indexer=True,
+      ).build()
+    # No-KL mode with use_pallas_mask_bits_indexer=True is valid.
+    attn_no_kl = dataclasses.replace(
+        self.attention_config,
+        sparse_attention="mla",
+        indexer_loss=None,
+        use_pallas_kl_bwd=False,
+        use_pallas_mask_bits_indexer=True,
+    ).build()
+    self.assertTrue(attn_no_kl.use_pallas_mask_bits_indexer)
+
+  def test_mask_bits_indexer_unsupported_shape_logs_warning_and_falls_back(self):
+    from unittest import mock  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.deepseek_v3 import indexer as idx_mod  # pylint: disable=g-import-not-at-top
+
+    attn = dataclasses.replace(
+        self.attention_config,
+        sparse_attention="mla",
+        indexer_loss=None,
+        use_pallas_mask_bits_indexer=True,
+    ).build()
+    b, s = 1, 32  # S=32 > topk=16 (sparse) but not a multiple of 128 -> fallback
+    x = torch.randn(b * s, self.attention_config.dim)
+    q_latent = torch.randn(b * s, self.attention_config.q_lora_rank)
+    fake_q = torch.randn(b, s, self.attention_config.n_heads * (128 + 64))
+    fake_kv = torch.randn(b, s, self.attention_config.n_heads * (128 + 128))
+    fake_k_pe = torch.randn(b, s, 64)
+    fake_cos = torch.ones(b, s, 64)
+    fake_sin = torch.zeros(b, s, 64)
+    fake_seg = torch.zeros(b, s, dtype=torch.int32)
+    fake_out = torch.zeros(b, s, self.attention_config.n_heads * 128)
+    with (
+        mock.patch.object(
+            idx_mod,
+            "mla_kernel_inputs",
+            return_value=(fake_q, fake_kv, fake_k_pe, fake_cos, fake_sin, fake_seg),
+        ),
+        mock.patch(
+            "torchtitan.experiments.tpu.kernels.mla_attention.pack_mask_bits",
+            return_value=torch.zeros(b, s, 128, dtype=torch.int32),
+        ) as mock_pack,
+        mock.patch(
+            "torchtitan.experiments.tpu.kernels.mla_attention.mla_attention",
+            return_value=fake_out,
+        ),
+        self.assertLogs(idx_mod.logger, level="WARNING") as cm,
+    ):
+      out = attn._mla_attention(x, q_latent, None, None, None, sparse=True)
+    self.assertEqual(out.shape, fake_out.shape)
+    mock_pack.assert_called_once()
+    self.assertTrue(any("falling back to XLA bit-search" in m for m in cm.output))
+
+  def test_indexer_loss_log_metric_false_is_scan_safe(self):
+    from torchtitan.experiments.tpu.deepseek_v3.indexer import _ScaleGradByDenom  # pylint: disable=g-import-not-at-top
+    from torchtitan.models.common.aux_loss import AuxLoss, _zero_aux_losses  # pylint: disable=g-import-not-at-top
+
+    before_counts = dict(AuxLoss._group_counts)
+    loss = IndexerLoss(IndexerLoss.Config(coeff=1e-4, sparse=True, log_metric=False))
+    self.assertNotIn("instance_acc", loss._buffers)
+    self.assertEqual(dict(AuxLoss._group_counts), before_counts)
+    loss._init_self_buffers()
+    self.assertNotIn("instance_acc", loss._buffers)
+    # Optimizer step pre-hook must skip AuxLoss instances without instance_acc.
+    _zero_aux_losses([loss])
+    self.assertEqual(AuxLoss.group_acc, {})
+
+    # Verify _ScaleGradByDenom divides backward gradient by denom accurately.
+    x = torch.randn(4, 8, requires_grad=True)
+    denom = torch.tensor(256.0)
+    y = _ScaleGradByDenom.apply(x, denom)
+    torch.testing.assert_close(y, x)
+    g = torch.randn_like(x)
+    (y * g).sum().backward()
+    torch.testing.assert_close(x.grad, g / 256.0)
+
 
 if __name__ == "__main__":
   absltest.main()

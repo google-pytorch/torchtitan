@@ -178,7 +178,7 @@ ROUTING_REGION = SaveRegion(name=MOE_ROUTING, select=select_routing)
 # (``kernels/mla_attention.py``) registers ``pallas::mla_splash_attn_fwd``.
 _SPLASH_FORWARD_OP_NAME = re.compile(
     r"pallas::(?:splash_attn_fwd_[0-9a-f]{16}|tokamax_splash_attn_fwd"
-    r"|mla_splash_attn_fwd)"
+    r"|mla_splash_attn_fwd|mla_sparse_expanded_joint_fwd)"
 )
 
 

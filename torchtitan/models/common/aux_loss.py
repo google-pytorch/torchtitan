@@ -228,7 +228,7 @@ def _zero_aux_losses(model_parts) -> None:
     AuxLoss.group_acc.clear()
     for part in model_parts:
         for module in part.modules():
-            if isinstance(module, AuxLoss):
+            if isinstance(module, AuxLoss) and "instance_acc" in module._buffers:
                 key = (module.reduce_mesh, module.metric_name)
                 if key not in AuxLoss.group_acc:
                     AuxLoss.group_acc[key] = torch.zeros_like(module.instance_acc)

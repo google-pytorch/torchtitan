@@ -42,7 +42,8 @@ def _run(module, device, x, grad_out, positions, segment_ids):
 
 
 def _relative_error(actual, expected):
-  return ((actual - expected).abs().max() / expected.abs().max()).item()
+  a, e = actual.float(), expected.float()
+  return ((a - e).abs().max() / e.abs().max()).item()
 
 
 class DeepSeekV32MlaKernelTest(base_device_test.BaseAcceleratorDeviceTest):
@@ -126,6 +127,55 @@ class DeepSeekV32MlaKernelTest(base_device_test.BaseAcceleratorDeviceTest):
           torch.testing.assert_close(
               got_grads[name], plain_grads[name], msg=f"{sparse=} {name}"
           )
+
+  def test_pallas_kl_bwd_matches_reference(self):
+    """Bit-search top-k + 2D Pallas Indexer KL backward (torchtitan#432) matches reference."""
+    # Pallas f32 2D KL kernel uses lax.Precision.HIGHEST; match that on the
+    # TPU reference so bf16-pass f32 matmuls do not flip top-k ties.
+    prev_prec = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    self.addCleanup(torch.set_float32_matmul_precision, prev_prec)
+
+    doc_lens = (384, 128)
+    s_len = sum(doc_lens)
+    positions = torch.cat([torch.arange(n) for n in doc_lens])
+    segment_ids = torch.cat([torch.full((n,), i) for i, n in enumerate(doc_lens)])
+    x = torch.randn(s_len, self.reference.dim)
+    grad_out = torch.randn(s_len, self.reference.dim)
+
+    v3_config = deepseek_v3_tpu.deepseekv3_configs["671B"].layers[0].attention
+    loss_cfg = IndexerLoss.Config(coeff=1.0, sparse=True, log_metric=False)
+    ref_cfg = deepseek_v3_tpu.indexer_attention(
+        v3_config,
+        topk=128,
+        threshold_search="bits",
+        sparse_attention="reference",
+        indexer_loss=loss_cfg,
+    )
+    ref_mod = _build(ref_cfg)
+    pallas_cfg = dataclasses.replace(
+        ref_cfg,
+        sparse_attention="mla",
+        use_pallas_kl_bwd=True,
+    )
+    pallas_mod = _build(pallas_cfg)
+    pallas_mod.load_state_dict(ref_mod.state_dict())
+
+    AuxLoss.set_step_denominator(torch.tensor(float(s_len)))
+    self.addCleanup(AuxLoss.set_step_denominator, None)
+
+    want_out, want_dx, want_grads, _ = _run(
+        ref_mod, self.accelerator_device, x, grad_out, positions, segment_ids
+    )
+    got_out, got_dx, got_grads, _ = _run(
+        pallas_mod, self.accelerator_device, x, grad_out, positions, segment_ids
+    )
+    self.assertLess(_relative_error(got_out, want_out), _TOLERANCE, "out")
+    self.assertLess(_relative_error(got_dx, want_dx), _TOLERANCE, "dx")
+    for name, expected in want_grads.items():
+      self.assertLess(
+          _relative_error(got_grads[name], expected), _TOLERANCE, name
+      )
 
 
 if __name__ == "__main__":

@@ -1872,3 +1872,40 @@ def test_dispatch_and_combine_carry_their_ep_annotations():
     assert not hasattr(
         TpuAllToAllTokenDispatcher._warn_unquantized_token_transport, "__wrapped__"
     )
+
+
+def test_tpu_all_to_all_ep_mesh_fallback_pinning_and_clear():
+    """``TpuAllToAllTokenDispatcher.ep_mesh`` falls back to SPMD unless pinned."""
+    from types import SimpleNamespace
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+    from torchtitan.models.common.moe import GroupedExperts, RoutedExperts
+
+    routed = TpuRoutedExperts.Config(
+        inner_experts=GroupedExperts.Config(dim=8, hidden_dim=12, num_experts=2),
+        token_dispatcher=TpuAllToAllTokenDispatcher.Config(num_experts=4, top_k=2),
+    ).build()
+    dispatcher = routed.token_dispatcher
+    ambient_mesh = _FakeEpMesh(2)
+    pinned_mesh = _FakeEpMesh(4)
+
+    with mock.patch.object(
+        td, "spmd_sparse_mesh", return_value={"ep": ambient_mesh}
+    ):
+        assert dispatcher.ep_mesh is ambient_mesh
+
+    parallel_dims = SimpleNamespace(
+        ep_enabled=True,
+        get_optional_mesh=lambda name: pinned_mesh if name == "ep" else None,
+    )
+    with (
+        mock.patch.object(td, "spmd_sparse_mesh", return_value=None),
+        mock.patch.object(RoutedExperts, "_parallelize", return_value=routed),
+    ):
+        routed._parallelize(parallel_dims)
+        assert dispatcher.ep_mesh is pinned_mesh
+
+    dispatcher.ep_mesh = None
+    with mock.patch.object(
+        td, "spmd_sparse_mesh", return_value={"ep": ambient_mesh}
+    ):
+        assert dispatcher.ep_mesh is ambient_mesh

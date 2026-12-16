@@ -69,6 +69,7 @@ from torchtitan.experiments.tpu.graph_trainer import (
 from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     FwdOutputs,
     TpuGraphTrainer,
+    TpuGraphTrainingEngine,
 )
 from torchtitan.experiments.tpu.graph_trainer.gemma4 import (
     TpuGraphTrainerGemma4Model,
@@ -3059,7 +3060,6 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
     trainer.parallel_dims = None
-    trainer.train_context = mock.MagicMock()
     for enabled in (False, True):
       with self.subTest(foreach_grad_accum=enabled):
         trainer.config = SimpleNamespace(
@@ -3097,7 +3097,6 @@ class ForeachGradAccumulationTest(absltest.TestCase):
       trainer._collect_moe_routing_metrics = False
       trainer._ep_drop_stats_enabled = False
       trainer._ep_load_stats_enabled = False
-      trainer.train_context = contextlib.nullcontext
       trainer.parallel_dims = None
       trainer.loss_fn = (
           lambda pred, labels, *, global_valid_tokens: pred.sum()
@@ -3473,7 +3472,6 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
-    trainer.train_context = contextlib.nullcontext
     trainer.parallel_dims = None
     trainer.loss_fn = (
         lambda pred, labels, *, global_valid_tokens: pred.sum()
@@ -3488,7 +3486,8 @@ class ForeachGradAccumulationTest(absltest.TestCase):
             enable_passes=False,
             pass_pipeline="none",
             max_traced_shapes=3,
-        )
+        ),
+        debug=SimpleNamespace(spmd_typechecking=False),
     )
 
     def log_prob_loss(pred, labels, *, global_valid_tokens):
@@ -3571,7 +3570,6 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
-    trainer.train_context = contextlib.nullcontext
     trainer.parallel_dims = None
     trainer._graph_splitter = SimpleNamespace(enabled=False)
     trainer._prepare_trace_inputs = None
@@ -3579,7 +3577,8 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer.config = SimpleNamespace(
         compile=TpuGraphTrainerCompileConfig(
             enable=False, enable_passes=False, pass_pipeline="none", max_traced_shapes=2
-        )
+        ),
+        debug=SimpleNamespace(spmd_typechecking=False),
     )
 
     def log_prob_loss(pred, labels, *, global_valid_tokens):
@@ -3631,7 +3630,6 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._collect_moe_routing_metrics = True
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
-    trainer.train_context = contextlib.nullcontext
     trainer.parallel_dims = None
     trainer._graph_splitter = SimpleNamespace(enabled=False)
     trainer._prepare_trace_inputs = None
@@ -3639,7 +3637,8 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer.config = SimpleNamespace(
         compile=TpuGraphTrainerCompileConfig(
             enable=False, enable_passes=False, pass_pipeline="none"
-        )
+        ),
+        debug=SimpleNamespace(spmd_typechecking=False),
     )
 
     def log_prob_loss(pred, labels, *, global_valid_tokens):
@@ -3967,7 +3966,6 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
             compile=SimpleNamespace(precompile_artifact_dir="/tmp/precomp")
         ),
     )
-    precomp_trainer = SimpleNamespace(model_parts=[stacked], config=precomp_cfg)
     for allow_stacked in (False, True):
       self.assertIn(
           "precompiled",

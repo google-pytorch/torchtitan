@@ -558,12 +558,19 @@ class TestMoE(unittest.TestCase):
             hidden_dim=32,
             num_experts=4,
             top_k=2,
+            param_init={},
+            comm_backend="standard",
         )
         routed = RoutedExperts(cfg)
         init_buf = mock.MagicMock()
-        routed.token_dispatcher.ep_mesh = None
         routed.token_dispatcher.init_buffer = init_buf
-        routed.init_states()
+        with mock.patch.object(
+            type(routed.token_dispatcher),
+            "ep_mesh",
+            new_callable=mock.PropertyMock,
+            return_value=None,
+        ):
+            routed.init_states()
         init_buf.assert_not_called()
 
 

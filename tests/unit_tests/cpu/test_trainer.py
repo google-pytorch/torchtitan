@@ -874,10 +874,9 @@ def test_initialize_model_constructs_state_dict_adapter_from_cls():
         state_dict_adapter_cls = adapter_cls_mock
 
     fake_model = _FakeModel()
-    fake_model.to_empty.side_effect = _StopAfterAdapter
     model_cfg = SimpleNamespace(
         build=lambda: fake_model,
-        get_nparams_and_flops=lambda m, seq_len: (1, 1),
+        get_nparams_and_flops=MagicMock(side_effect=_StopAfterAdapter),
     )
     cfg = SimpleNamespace(
         model=model_cfg,

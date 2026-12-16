@@ -870,11 +870,13 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         )
         if self._select_active_trace(cache_key):
             fwd_fn = make_fwd_step(model, loss_fn)
-            trace_context = dist_utils.get_spmd_context(
-                parallel_dims=self.parallel_dims,
-                spmd_typechecking=False,
-            )
-            with self.train_context(), trace_context(), _forward_only_trace_mode(model):
+            with (
+                dist_utils.get_spmd_context(
+                    parallel_dims=self.parallel_dims,
+                    spmd_typechecking=False,
+                ),
+                _forward_only_trace_mode(model),
+            ):
                 self._traced_step = minimal_fx_tracer(
                     fwd_fn,
                     module=model,
@@ -896,7 +898,10 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                     self._traced_step.gm, self._traced_step.example_inputs
                 )
             self._cache_active_trace(cache_key)
-        with self.train_context():
+        with dist_utils.get_spmd_context(
+            parallel_dims=self.parallel_dims,
+            spmd_typechecking=self.config.debug.spmd_typechecking,
+        ):
             outputs = run_traced(self._traced_step, module=model)(
                 inputs, labels, global_valid_tokens, extra_kwargs
             )

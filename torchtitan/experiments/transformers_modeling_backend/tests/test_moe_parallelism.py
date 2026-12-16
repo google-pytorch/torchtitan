@@ -609,7 +609,7 @@ class TestMoeDetection(unittest.TestCase):
 
     def test_hf_transformer_model_init_states_inits_routed_experts_buffers(self):
         from types import SimpleNamespace
-        from unittest.mock import MagicMock
+        from unittest.mock import MagicMock, PropertyMock, patch
 
         import torch.nn as nn
 
@@ -625,9 +625,10 @@ class TestMoeDetection(unittest.TestCase):
                 hidden_dim=32,
                 num_experts=4,
                 top_k=2,
+                param_init={},
+                comm_backend="standard",
             )
         )
-        routed.token_dispatcher.ep_mesh = MagicMock()
         routed.token_dispatcher.init_buffer = MagicMock()
 
         inner_model = nn.Module()
@@ -642,7 +643,13 @@ class TestMoeDetection(unittest.TestCase):
         hf_model.tok_embeddings = nn.Identity()
         hf_model.lm_head = nn.Identity()
 
-        hf_model.init_weights()
+        with patch.object(
+            type(routed.token_dispatcher),
+            "ep_mesh",
+            new_callable=PropertyMock,
+            return_value=MagicMock(),
+        ):
+            hf_model.init_weights()
         routed.token_dispatcher.init_buffer.assert_called_once_with()
 
 

@@ -24,6 +24,7 @@ import torchtitan.experiments.tpu.profiling.profiler_workaround as profiler_work
 import torchtitan.experiments.tpu.deepseek_v3   # trigger model registration
 import torchtitan.experiments.tpu.flux  # trigger model registration
 import torchtitan.experiments.tpu.examples.gemma4  # trigger model registration
+import torchtitan.experiments.tpu.examples.lingbot_va  # trigger model registration
 from torchtitan.experiments.tpu.graph_trainer.scan_guards import check_scan_was_applied
 from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     TpuGraphTrainer,
@@ -317,6 +318,14 @@ def start_trainer(
     from torchtitan.models.flux.trainer import FluxTrainer
     _apply_flux_img_size(train_config)
     trainer_cls = FluxTrainer
+  elif model_name == "lingbot_va":
+    # LingBotVATrainer owns its train_step, like FluxTrainer.
+    if train_config.compile.compile_grad_norm:
+      raise ValueError(
+          "compile.compile_grad_norm does not support LingBotVATrainer"
+      )
+    from torchtitan.experiments.tpu.examples.lingbot_va.trainer import LingBotVATrainer
+    trainer_cls = LingBotVATrainer
   elif is_graph_trainer:
     trainer_cls = TpuGraphTrainer
   else:

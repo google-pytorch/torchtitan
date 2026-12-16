@@ -60,6 +60,7 @@ from torch.func import functional_call
 
 from torchtitan.config import derive
 from torchtitan.experiments.tpu.components.token_dispatcher import (
+    TpuEpDispatchMetadata,
     begin_routed_experts_capture,
     end_routed_experts_capture,
 )
@@ -160,6 +161,108 @@ def _pipeline_barrier_tie(
     if mode == 1:
         return _PipelineBarrierFwd.apply(*tensors)
     return _PipelineBarrierBidirectional.apply(*tensors)
+
+
+class _PipelineBarrierWithCarrier(torch.autograd.Function):
+    """Pipeline barrier for quantized tokens and their gradient carrier.
+
+    Forward ties ``x_q``, ``x_scale`` and the rest of ``tensors`` (the
+    ``float8_e4m3fn``/FP32 token gathers are marked non-differentiable).
+    ``carrier`` is a storage-free gradient stand-in (the dispatch stage's
+    ``_EpGradReduceScatterCarrier``, or the routed carrier of the quantized
+    Ring-of-Experts gather): it passes through the forward untouched, since a
+    forward barrier would materialize it, and with ``mode >= 2`` its gradient
+    joins the mirrored backward barrier, so the backward collective or
+    gather-reduce it feeds stays in its stage. A carrier that does not
+    require grad stays that way (its passthrough is non-differentiable).
+    Gradients are not materialized: the token rows' would be FP8 zeros,
+    which torch_tpu cannot build, and the backward barrier ties only real
+    gradients.
+    """
+
+    @staticmethod
+    def forward(ctx, mode, carrier, *tensors):
+        ctx.mode = mode
+        ctx.set_materialize_grads(False)
+        if len(tensors) >= 2 and _can_emit_tpu_barrier(tensors[0]):
+            out = tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
+        else:
+            out = tensors
+        carrier_out = carrier.view_as(carrier)
+        non_diff = [o for t, o in zip(tensors, out) if not t.requires_grad]
+        if not carrier.requires_grad:
+            non_diff.append(carrier_out)
+        if non_diff:
+            ctx.mark_non_differentiable(*non_diff)
+        return (carrier_out, *out)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        grads = list(grads)
+        if ctx.mode >= 2:
+            active_idx = [
+                i for i, g in enumerate(grads) if isinstance(g, torch.Tensor)
+            ]
+            if len(active_idx) >= 2 and _can_emit_tpu_barrier(
+                grads[active_idx[0]]
+            ):
+                tied = list(
+                    torch.tpu.ops.optimization_barrier(
+                        [grads[i] for i in active_idx]
+                    )
+                )
+                for idx, val in zip(active_idx, tied):
+                    grads[idx] = val
+        return (None, *grads)
+
+
+def _pipeline_barrier_tie_dispatch(
+    mode: int, x_all: Any, *rest: torch.Tensor
+) -> tuple[Any, ...]:
+    """`_pipeline_barrier_tie` for a dispatch stage's gathered tokens.
+
+    ``x_all`` is the BF16 all-gather output, or the quantized
+    ``(x_q, x_scale, carrier)`` tuple of ``ep_quantize_token_all_gather``.
+    """
+    if not isinstance(x_all, tuple):
+        return _pipeline_barrier_tie(mode, x_all, *rest)
+    if mode <= 0:
+        return (x_all, *rest)
+    x_q, x_scale, carrier = x_all
+    tied = _PipelineBarrierWithCarrier.apply(mode, carrier, x_q, x_scale, *rest)
+    return ((tied[1], tied[2], tied[0]), *tied[3:])
+
+
+def _pipeline_barrier_tie_routed(
+    mode: int, disp: tuple[Any, ...], *rest: torch.Tensor
+) -> tuple[Any, ...]:
+    """`_pipeline_barrier_tie` for an ``ep_dispatch_stage`` output.
+
+    ``disp`` is ``(routed, counts, metadata)``. The BF16 dispatch's routed
+    rows are tied as before. A quantized Ring-of-Experts dispatch
+    (``ep_quantize_token_all_gather``) instead returns a storage-free routed
+    carrier, and the experts read the ``float8_e4m3fn`` rows and their scales
+    from the metadata (``lhs_q_RD``/``lhs_scale_R``).
+    Tying the carrier would materialize it and leave the rows the GEMM reads
+    untied, so this ties the rows and scales, passes the carrier through, and
+    rebuilds the metadata around the tied rows. With ``mode >= 2`` the
+    carrier's gradient (the routed rows' BF16 ``dInput``) joins the backward
+    barrier, as the BF16 rows' gradient does.
+    """
+    if mode <= 0:
+        return (disp, *rest)
+    routed, *others = disp
+    meta = others[-1] if others else None
+    if not (
+        isinstance(meta, TpuEpDispatchMetadata) and meta.lhs_q_RD is not None
+    ):
+        routed, *rest = _pipeline_barrier_tie(mode, routed, *rest)
+        return ((routed, *others), *rest)
+    carrier, x_q, x_scale, *rest = _PipelineBarrierWithCarrier.apply(
+        mode, routed, meta.lhs_q_RD, meta.lhs_scale_R, *rest
+    )
+    meta = dataclasses.replace(meta, lhs_q_RD=x_q, lhs_scale_R=x_scale)
+    return ((carrier, *others[:-1], meta), *rest)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -500,7 +603,7 @@ def _run_moe_pipelined_layers(
                 )
             )
             if plan.barriers > 0:
-                x_all_a, scores_all_a, normed_b = _pipeline_barrier_tie(
+                x_all_a, scores_all_a, normed_b = _pipeline_barrier_tie_dispatch(
                     plan.barriers, x_all_a, scores_all_a, normed_b
                 )
             # Stage 3: mb1 pure-SC Dispatch AG || mb0 pure-TC (routing+gather+GMM+reduce)
@@ -515,7 +618,7 @@ def _run_moe_pipelined_layers(
                 experts_params=experts_params,
             )
             if plan.barriers > 0:
-                x_all_b, scores_all_b, partial_a = _pipeline_barrier_tie(
+                x_all_b, scores_all_b, partial_a = _pipeline_barrier_tie_dispatch(
                     plan.barriers, x_all_b, scores_all_b, partial_a
                 )
             # Stage 4: mb0 pure-SC Combine RS || mb1 pure-TC (routing+gather+GMM+reduce)
@@ -602,20 +705,18 @@ def _run_moe_pipelined_layers(
             template, layer_params, routed, h_b, args_b, kwargs_b
         )
         if plan.barriers > 0:
-            disp_a_x, normed_b = _pipeline_barrier_tie(
-                plan.barriers, disp_a[0], normed_b
+            disp_a, normed_b = _pipeline_barrier_tie_routed(
+                plan.barriers, disp_a, normed_b
             )
-            disp_a = (disp_a_x, *disp_a[1:])
         # Stage 3: mb1 Dispatch AG || mb0 MoE GMMs
         disp_b = routed.ep_dispatch_stage(normed_b, scores_b, ids_b, counts_b)
         routed_out_a = routed.ep_experts_stage(
             *disp_a, experts_params=experts_params
         )
         if plan.barriers > 0:
-            disp_b_x, routed_out_a = _pipeline_barrier_tie(
-                plan.barriers, disp_b[0], routed_out_a
+            disp_b, routed_out_a = _pipeline_barrier_tie_routed(
+                plan.barriers, disp_b, routed_out_a
             )
-            disp_b = (disp_b_x, *disp_b[1:])
         # Stage 4: mb0 Combine RS || mb1 MoE GMMs
         h_a = base_a + routed.ep_combine_stage(
             routed_out_a, disp_a[2], normed_a
@@ -1188,13 +1289,15 @@ class LayerStack:
             torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
         check_layers_are_stackable(self.layers, self.period)
         templates = list(self.layers.values())[: self.period]
+        default_shard_dims: dict[LayerStackHolder, dict[str, int]] = {}
         for position, template in enumerate(templates):
             for name, p in template.named_parameters():
                 if position == 0:
                     self.names.append(name)
                 key = self._key(position, name)
                 self.entries.append((position, name, key))
-                self.holder_of(name).register_parameter(
+                holder = self.holder_of(name)
+                holder.register_parameter(
                     key,
                     nn.Parameter(
                         torch.empty(
@@ -1203,6 +1306,17 @@ class LayerStack:
                         requires_grad=p.requires_grad,
                     ),
                 )
+                mod = template
+                for part in name.split(".")[:-1]:
+                    mod = getattr(mod, part)
+                # Stacked linears ([L, num_linears, F, D]) keep num_linears on dim 1;
+                # skip it so SimpleFSDP shards F instead of replicating when
+                # num_linears < world_size (unless configure_simple_fsdp_shard_dims overrides).
+                default_shard_dims.setdefault(holder, {})[key] = (
+                    2 if getattr(mod, "num_linears", 1) > 1 else 1
+                )
+        for holder, dims in default_shard_dims.items():
+            holder._fsdp_shard_dim = dims
         # Row i of the stack is now the only copy. `layers.i.attention.wq.weight`
         # no longer resolves to a parameter, and nothing walking the tree finds
         # it.

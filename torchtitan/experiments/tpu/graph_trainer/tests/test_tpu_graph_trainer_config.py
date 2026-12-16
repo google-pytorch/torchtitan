@@ -47,6 +47,7 @@ from torchtitan.experiments.graph_trainer.qwen3.model import GraphTrainerQwen3Mo
 import torchtitan.experiments.tpu as tpu_package
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.graph_trainer.config import (
+    DualSparseCoreConfig,
     GraphSplitterConfig,
     TpuGraphTrainerCompileConfig,
     apply_tpu_graph_trainer_model_transforms,
@@ -61,10 +62,12 @@ from torchtitan.experiments.tpu.graph_trainer.passes.reduce_scatter_allreduce im
 from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     construct_tpu_pass_pipeline,
 )
+from torchtitan.experiments.tpu.graph_trainer import tpu_backend_pass
 from torchtitan.experiments.tpu.graph_trainer import (
     tpu_graph_trainer as tpu_graph_trainer_module,
 )
 from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
+    FwdOutputs,
     TpuGraphTrainer,
 )
 from torchtitan.experiments.tpu.graph_trainer.gemma4 import (
@@ -1550,6 +1553,29 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
             {type(layer.attention) for layer in config.model.layers},
             {TpuMLAAttention.Config},
         )
+
+  def test_deepseek_v3_671b_proxy_scan_mla_attn_fp8_saves_e4m3_output(
+      self,
+  ) -> None:
+    registry = deepseek_v3_config_registry
+    config = registry.deepseek_v3_671b_proxy_scan_mla_attn_fp8()
+    self.assertTrue(config.compile.use_scan_layers)
+    apply_tpu_graph_trainer_model_transforms(config)
+    assert config.model_spec is not None
+    attentions = [layer.attention for layer in config.model_spec.model.layers]
+    self.assertEqual({type(a) for a in attentions}, {TpuMLAAttention.Config})
+    self.assertTrue(all(a.save_output_fp8 for a in attentions))
+    self.assertEqual(config.compile.memory_policy, "tpu_selective_and_offload")
+    self.assertEqual(
+        config.compile.save_regions, ("attention.inner_attention",)
+    )
+    # The `_mla` recipes keep the BF16 output.
+    base = registry.deepseek_v3_671b_proxy_scan_mla()
+    assert base.model_spec is not None
+    self.assertFalse(
+        any(layer.attention.save_output_fp8
+            for layer in base.model_spec.model.layers)
+    )
 
   def test_deepseek_v3_671b_mla_recipe_refuses_context_parallel(self) -> None:
     config = deepseek_v3_config_registry.deepseek_v3_671b_proxy_scan_mla()
@@ -3427,6 +3453,306 @@ class ForeachGradAccumulationTest(absltest.TestCase):
 
     config = graph_trainer_qwen3_moe_testmodel()
     self.assertIsInstance(config.model, TpuGraphTrainerQwen3Model.Config)
+
+  def test_forward_step_traces_without_backward_and_shares_the_cache(
+      self,
+  ) -> None:
+    """forward_step: loss + loss metrics without gradients, cached next to the training step."""
+    model = nn.Linear(4, 3, bias=False)
+    params = tuple(p for p in model.parameters() if p.requires_grad)
+    trainer = object.__new__(TpuGraphTrainingEngine)
+    trainer._traced_step = None
+    trainer._graph_runner = None
+    trainer._trace_cache = {}
+    trainer._collect_moe_routing_metrics = False
+    trainer._ep_drop_stats_enabled = False
+    trainer.train_context = contextlib.nullcontext
+    trainer.parallel_dims = None
+    trainer.loss_fn = (
+        lambda pred, labels, *, global_valid_tokens: pred.sum()
+        / global_valid_tokens
+    )
+    trainer._graph_splitter = SimpleNamespace(enabled=False)
+    trainer._prepare_trace_inputs = None
+    trainer._prepare_trace_call_inputs = None
+    trainer.config = SimpleNamespace(
+        compile=TpuGraphTrainerCompileConfig(
+            enable=False,
+            enable_passes=False,
+            pass_pipeline="none",
+            max_traced_shapes=3,
+        )
+    )
+
+    def log_prob_loss(pred, labels, *, global_valid_tokens):
+      return pred.sum() * 0.0, {"out": pred}
+
+    x4, y4 = torch.randn(4, 4), torch.zeros(4, 3)
+    vt = torch.tensor(4.0)
+    loss = trainer._make_fx_forward_step(
+        model, x4, y4, vt, {}, loss_fn=log_prob_loss, cache_tag="lp"
+    )
+    torch.testing.assert_close(loss, torch.tensor(0.0))
+    torch.testing.assert_close(trainer.last_loss_metrics["out"], model(x4).detach())
+    self.assertFalse(trainer.last_loss_metrics["out"].requires_grad)
+    self.assertTrue(all(p.grad is None for p in model.parameters()))
+    self.assertLen(trainer._trace_cache, 1)
+
+    # The training step with the same inputs gets its own entry.
+    trainer._make_fx_forward_backward_microbatch(model, x4, y4, vt, params, {})
+    self.assertLen(trainer._trace_cache, 2)
+    self.assertIsNotNone(model.weight.grad)
+
+    with mock.patch(
+        "torchtitan.experiments.graph_trainer.make_fx_tracer.minimal_fx_tracer",
+        wraps=make_fx_tracer.minimal_fx_tracer,
+    ) as trace_spy:
+      # Same inputs and tag: reused. Another tag: traced again.
+      trainer._make_fx_forward_step(
+          model, x4, y4, torch.tensor(9.0), {}, loss_fn=log_prob_loss, cache_tag="lp"
+      )
+      self.assertEqual(trace_spy.call_count, 0)
+      trainer._make_fx_forward_step(
+          model, x4, y4, vt, {}, loss_fn=log_prob_loss, cache_tag="other"
+      )
+      self.assertEqual(trace_spy.call_count, 1)
+    self.assertLen(trainer._trace_cache, 3)
+    torch.testing.assert_close(trainer.last_loss_metrics["out"], model(x4).detach())
+
+    # With compile.graph_split enabled, forward_step ignores it: it compiles the
+    # whole forward unsplit and never calls the splitter.
+    trainer.config.compile.max_traced_shapes = 4
+    splitter = mock.Mock(enabled=True)
+    trainer._graph_splitter = splitter
+    x5 = torch.randn(5, 4)
+    trainer._make_fx_forward_step(
+        model, x5, torch.zeros(5, 3), vt, {}, loss_fn=log_prob_loss, cache_tag="lp"
+    )
+    torch.testing.assert_close(trainer.last_loss_metrics["out"], model(x5).detach())
+    splitter.split_and_compile.assert_not_called()
+    self.assertLen(trainer._trace_cache, 4)
+
+  def test_forward_step_traces_in_eval_mode_without_training_side_effects(self) -> None:
+    """The forward graph is traced in eval mode and without EP drop stats; flags are restored."""
+
+    class TrainingOnlyCounter(nn.Module):
+      """Like the MoE router: a load-balancing counter updated only in training mode."""
+
+      def __init__(self) -> None:
+        super().__init__()
+        self.proj = nn.Linear(4, 3, bias=False)
+        self.register_buffer("tokens_seen", torch.zeros(()))
+        self.collect_ep_drop_stats = True
+        self.seen_flags: list[tuple[bool, bool]] = []
+
+      def forward(self, x):
+        self.seen_flags.append((self.training, self.collect_ep_drop_stats))
+        if self.training:
+          with torch.no_grad():
+            self.tokens_seen.add_(x.shape[0])
+        return self.proj(x)
+
+    model = TrainingOnlyCounter()
+    model.train()
+    trainer = object.__new__(TpuGraphTrainingEngine)
+    trainer._traced_step = None
+    trainer._graph_runner = None
+    trainer._trace_cache = {}
+    trainer._collect_moe_routing_metrics = False
+    trainer._ep_drop_stats_enabled = False
+    trainer.train_context = contextlib.nullcontext
+    trainer.parallel_dims = None
+    trainer._graph_splitter = SimpleNamespace(enabled=False)
+    trainer._prepare_trace_inputs = None
+    trainer._prepare_trace_call_inputs = None
+    trainer.config = SimpleNamespace(
+        compile=TpuGraphTrainerCompileConfig(
+            enable=False, enable_passes=False, pass_pipeline="none", max_traced_shapes=2
+        )
+    )
+
+    def log_prob_loss(pred, labels, *, global_valid_tokens):
+      return pred.sum() * 0.0, {"out": pred}
+
+    x, y, vt = torch.randn(4, 4), torch.zeros(4, 3), torch.tensor(4.0)
+    for caller_mode in ("train", "eval", "train"):
+      getattr(model, caller_mode)()
+      trainer._make_fx_forward_step(model, x, y, vt, {}, loss_fn=log_prob_loss, cache_tag="lp")
+      self.assertEqual(model.training, caller_mode == "train")  # caller's mode restored
+      self.assertTrue(model.collect_ep_drop_stats)
+    # Traced once, in eval mode with drop stats off; the cached graph serves both
+    # caller modes, and the training-only counter was never updated.
+    self.assertEqual(model.seen_flags, [(False, False)])
+    self.assertLen(trainer._trace_cache, 1)
+    self.assertEqual(float(model.tokens_seen), 0.0)
+    torch.testing.assert_close(trainer.last_loss_metrics["out"], model.proj(x).detach())
+
+  def test_forward_step_registers_in_graph_optimizer_buffers_first(self) -> None:
+    """With optimizer_compile='in_graph', forward_step registers the optstate buffers before tracing."""
+    model = SimpleNamespace(preprocess_inputs=lambda input_dict, **_: (input_dict["input"], (), {}))
+    trainer = object.__new__(TpuGraphTrainingEngine)
+    trainer.parallel_dims = SimpleNamespace(pp_enabled=False)
+    trainer.config = SimpleNamespace(
+        compile=SimpleNamespace(mode="aot_fx_trace", precompile_artifact_dir=None),
+        training=SimpleNamespace(max_context_length=8),
+        parallelism=None,
+    )
+    trainer.model_parts = [model]
+    trainer.loss_fn = None
+    calls = []
+    trainer._register_optimizer_buffers = lambda: calls.append("register")
+    trainer._make_fx_forward_step = lambda *a, **kw: calls.append("trace") or torch.tensor(0.0)
+    for in_graph, expected in ((True, ["register", "trace"]), (False, ["trace"])):
+      calls.clear()
+      trainer._optimizer_in_graph = in_graph
+      trainer.forward_step(input_dict={"input": torch.zeros(4)}, global_valid_tokens=torch.tensor(1.0))
+      self.assertEqual(calls, expected)
+
+  def test_forward_step_leaves_moe_routing_metrics_untouched(self) -> None:
+    """With MoE routing metrics on, forward_step neither collects nor writes them back."""
+    self.assertEqual(FwdOutputs._fields, ("loss", "loss_metrics"))
+    model = nn.Linear(4, 3, bias=False)
+    trainer = object.__new__(TpuGraphTrainingEngine)
+    trainer._traced_step = None
+    trainer._graph_runner = None
+    trainer._trace_cache = {}
+    trainer._collect_moe_routing_metrics = True
+    trainer._ep_drop_stats_enabled = False
+    trainer.train_context = contextlib.nullcontext
+    trainer.parallel_dims = None
+    trainer._graph_splitter = SimpleNamespace(enabled=False)
+    trainer._prepare_trace_inputs = None
+    trainer._prepare_trace_call_inputs = None
+    trainer.config = SimpleNamespace(
+        compile=TpuGraphTrainerCompileConfig(
+            enable=False, enable_passes=False, pass_pipeline="none"
+        )
+    )
+
+    def log_prob_loss(pred, labels, *, global_valid_tokens):
+      return pred.sum() * 0.0, {"out": pred}
+
+    with (
+        mock.patch.object(
+            tpu_graph_trainer_module, "collect_moe_routing_metric_tensors"
+        ) as collect,
+        mock.patch.object(
+            tpu_graph_trainer_module, "set_moe_routing_metric_tensors"
+        ) as set_back,
+    ):
+      for _ in range(2):  # trace + run, then a cached run
+        trainer._make_fx_forward_step(
+            model,
+            torch.randn(4, 4),
+            torch.zeros(4, 3),
+            torch.tensor(4.0),
+            {},
+            loss_fn=log_prob_loss,
+        )
+    collect.assert_not_called()
+    set_back.assert_not_called()
+
+  def test_forward_step_requires_cache_tag_with_custom_loss(self) -> None:
+    """A custom loss_fn without a cache_tag would share the default loss's cache slot."""
+    trainer = object.__new__(TpuGraphTrainingEngine)
+    # pp_enabled makes forward_step stop right after the cache_tag check.
+    trainer.parallel_dims = SimpleNamespace(pp_enabled=True)
+    trainer.config = SimpleNamespace(compile=SimpleNamespace(mode="aot_fx_trace"))
+    kwargs = dict(input_dict={}, global_valid_tokens=torch.tensor(1.0))
+
+    def custom_loss(pred, labels, *, global_valid_tokens):
+      return pred.sum()
+
+    with self.assertRaisesRegex(ValueError, "needs a cache_tag"):
+      trainer.forward_step(**kwargs, loss_fn=custom_loss)
+    # With a tag, or with the default loss and no tag, the check passes.
+    for extra in (dict(loss_fn=custom_loss, cache_tag="custom"), {}):
+      with self.assertRaises(NotImplementedError):
+        trainer.forward_step(**kwargs, **extra)
+
+  def test_forward_pass_pipeline_has_no_backward_schedules(self) -> None:
+    dual_sc = DualSparseCoreConfig()
+    config = SimpleNamespace(
+        compile=SimpleNamespace(
+            memory_policy="tpu_selective",
+            fsdp_barrier_policy="interleave",
+            enable_remat_barriers=True,
+            dual_sc_collectives=dual_sc,
+        )
+    )
+    passes = tpu_backend_pass.construct_tpu_forward_pass_pipeline(None, config)
+    names = [getattr(p, "__name__", type(p).__name__) for p in passes]
+    self.assertEqual(passes[-1], tpu_backend_pass.tpu_backend_compile_pass)
+    self.assertNotIn("selective_activation_remat_pass", names)
+    self.assertFalse(any("remat" in name or "fsdp" in name for name in names))
+
+    # Dual-SparseCore pinning applies to the forward-only graph as in training.
+    dual_sc.enabled = True
+    compile_pass = tpu_backend_pass.construct_tpu_forward_pass_pipeline(
+        None, config
+    )[-1]
+    self.assertIs(compile_pass.func, tpu_backend_pass.tpu_backend_compile_pass)
+    self.assertIs(compile_pass.keywords["dual_sc_config"], dual_sc)
+
+  def test_load_checkpoint_registers_in_graph_optimizer_buffers(self) -> None:
+    import tempfile
+    import torch.distributed.checkpoint as dcp
+    from torchtitan.components.checkpointer.base import ModelWrapper
+
+    def make_engine():
+      model = nn.Linear(4, 3, bias=False)
+      engine = object.__new__(TpuGraphTrainingEngine)
+      engine._optimizer_in_graph = True
+      engine._opt_state_registered = False
+      engine.model_parts = [model]
+      engine.device = torch.device("cpu")
+      engine.lr_schedulers = SimpleNamespace(
+          schedulers=[SimpleNamespace(get_last_lr=lambda: [1e-3])]
+      )
+      engine.config = SimpleNamespace(
+          checkpointer=SimpleNamespace(load_step=-1)
+      )
+      return engine, model
+
+    src_engine, src_model = make_engine()
+    src_engine._register_optimizer_buffers()
+    src_model._optstate_weight_exp_avg.fill_(2.5)
+    src_model._optstate_weight_exp_avg_sq.fill_(0.75)
+    src_model._optstate_step.fill_(3.0)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      dcp.save(
+          {"model": ModelWrapper(src_model)},
+          checkpoint_id=tmpdir,
+          no_dist=True,
+      )
+
+      dst_engine, dst_model = make_engine()
+
+      def fake_load(step=-1):
+        del step
+        dcp.load(
+            {"model": ModelWrapper(dst_model)},
+            checkpoint_id=tmpdir,
+            no_dist=True,
+        )
+        return True
+
+      dst_engine.checkpointer = SimpleNamespace(load=fake_load)
+      self.assertFalse(dst_engine._opt_state_registered)
+      self.assertTrue(dst_engine.load_checkpoint())
+      self.assertTrue(dst_engine._opt_state_registered)
+      torch.testing.assert_close(
+          dst_model._optstate_step, torch.tensor(3.0)
+      )
+      torch.testing.assert_close(
+          dst_model._optstate_weight_exp_avg,
+          torch.full_like(dst_model.weight, 2.5),
+      )
+      torch.testing.assert_close(
+          dst_model._optstate_weight_exp_avg_sq,
+          torch.full_like(dst_model.weight, 0.75),
+      )
 
 
 class InstallTpuParallelizeTest(absltest.TestCase):

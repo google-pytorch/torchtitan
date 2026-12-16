@@ -977,20 +977,53 @@ def construct_tpu_transform_passes(
     return passes
 
 
+def _tpu_compile_pass(config: "GraphTrainer.Config") -> Callable:
+    """The terminal compile pass, with Dual-SparseCore pinning when enabled."""
+    if config.compile.dual_sc_collectives.enabled:
+        return functools.partial(
+            tpu_backend_compile_pass,
+            dual_sc_config=config.compile.dual_sc_collectives,
+        )
+    return tpu_backend_compile_pass
+
+
 def construct_tpu_pass_pipeline(
     traced_result: "TracedResult",
     config: "GraphTrainer.Config",
 ) -> list[Callable]:
     """Build the normal unsplit pipeline: joint transforms, then compilation."""
-    compile_pass: Callable = tpu_backend_compile_pass
-    if config.compile.dual_sc_collectives.enabled:
-        compile_pass = functools.partial(
-            tpu_backend_compile_pass,
-            dual_sc_config=config.compile.dual_sc_collectives,
-        )
     return [
         *construct_tpu_transform_passes(traced_result, config),
-        compile_pass,
+        _tpu_compile_pass(config),
+    ]
+
+
+def construct_tpu_forward_pass_pipeline(
+    traced_result: "TracedResult",
+    config: "GraphTrainer.Config",
+) -> list[Callable]:
+    """Pipeline for a forward-only graph (``make_fwd_step``).
+
+    There is no backward, so the memory policy / rematerialization and the
+    FSDP backward schedules (reduce-scatter deadlines) do not apply. The EP
+    barrier passes and the terminal compiler run as in the training pipeline,
+    including Dual-SparseCore pinning when enabled (the forward still has the
+    FSDP weight all-gathers and the EP collectives); the compiler donates no
+    inputs, so the live parameters stay intact.
+    """
+    del traced_result
+    from torchtitan.experiments.tpu.graph_trainer.passes.insert_combine_barriers import (
+        apply_combine_barrier_pass,
+    )
+    from torchtitan.experiments.tpu.graph_trainer.passes.insert_ep_chunk_barriers import (
+        apply_ep_chunk_barrier_pass,
+    )
+
+    return [
+        remove_parameter_gradient_markers_pass,
+        apply_combine_barrier_pass,
+        apply_ep_chunk_barrier_pass,
+        _tpu_compile_pass(config),
     ]
 
 
@@ -1010,6 +1043,7 @@ __all__ = [
     "tpu_backend_compile_partitioned_pass",
     "construct_tpu_transform_passes",
     "construct_tpu_pass_pipeline",
+    "construct_tpu_forward_pass_pipeline",
     "register",
     "PASS_PIPELINE_REGISTRY",
 ]

@@ -86,6 +86,9 @@ class TPUConfig:
   # True selects every router's top-k scores with VPU masks in both passes
   # instead of an index gather (`TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd`).
   ep_router_vpu_gather: bool | None = None
+  # True quantizes tokens row-wise to e4m3 + FP32 scale before the
+  # Ring-of-Experts all-gather and feeds them directly to FP8 experts.
+  ep_quantize_token_all_gather: bool | None = None
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

@@ -338,7 +338,8 @@ class TestLayerStack(unittest.TestCase):
         """
         holder = getattr(_build(stacked=True), STACK_ATTR)
         for name, stack in holder.named_parameters(recurse=False):
-            self.assertEqual(stack.placements, (Shard(1),), name)
+            expected_dim = 2 if "__w13__" in name else 1
+            self.assertEqual(stack.placements, (Shard(expected_dim),), name)
 
     def test_forward_matches_unrolled(self):
         model = _build(stacked=False)
@@ -1907,6 +1908,140 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                         )
 
     @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_moe_pipeline_with_quantized_dispatch_matches_and_skips_carrier(self):
+        """Modes 1 and 2 on a quantized token dispatch (FP8 rows in metadata).
+
+        The dispatch stage returns what ``ep_quantize_token_all_gather`` does:
+        a storage-free routed carrier, and the rows the experts read in
+        ``metadata.lhs_q_RD``/``lhs_scale_R``. Here the "quantization" is the
+        identity, so every mode must match the unpipelined block exactly,
+        and with barriers no forward barrier may tie a zero-stride tensor
+        (the carrier) while the rows the experts read are tied.
+        """
+        from torchtitan.experiments.tpu.components.token_dispatcher import (
+            TpuEpDispatchMetadata,
+            _EpGradReduceScatterCarrier,
+        )
+        from torchtitan.experiments.tpu.graph_trainer import layer_stack
+
+        class _StraightThrough(torch.autograd.Function):
+            """Reads ``rows``; sends their gradient to ``carrier``."""
+
+            @staticmethod
+            def forward(ctx, carrier, rows):
+                del ctx, carrier
+                return rows.clone()
+
+            @staticmethod
+            def backward(ctx, grad):
+                del ctx
+                return grad, None
+
+        dispatched_rows = []
+
+        def quantized_dispatch_stage(self, x_TD, scores_TK, ids_TK, counts_E):
+            carrier = _EpGradReduceScatterCarrier.apply(x_TD, None, None)
+            rows = x_TD.detach().clone()
+            dispatched_rows.append(rows)
+            meta = TpuEpDispatchMetadata(
+                token_indices_experts_sorted_N=ids_TK,
+                valid_count=counts_E.sum(),
+                dropped_count=counts_E.new_zeros(()),
+                # Carries the scores to the fake experts.
+                row_scale_R=scores_TK,
+                lhs_q_RD=rows,
+                lhs_scale_R=torch.ones(rows.shape[0], 1),
+            )
+            return carrier, counts_E, meta
+
+        def quantized_experts_stage(
+            self, carrier, _counts_e, meta, *, experts_params=None
+        ):
+            assert carrier.stride() == (0, 0), carrier.stride()
+            rows = _StraightThrough.apply(
+                carrier, meta.lhs_q_RD * meta.lhs_scale_R
+            )
+            return self._apply_routed(
+                rows, meta.row_scale_R, experts_params=experts_params
+            )
+
+        block_cls = self._make_generic_moe_block_cls()
+        torch.manual_seed(0)
+        dim = 8
+        templates = [block_cls(dim) for _ in range(2)]
+        for t in templates:
+            routed = t.moe.routed_experts
+            routed.ep_dispatch_stage = quantized_dispatch_stage.__get__(routed)
+            routed.ep_experts_stage = quantized_experts_stage.__get__(routed)
+        layer_param_list = [
+            {k: v.detach().clone().requires_grad_(True) for k, v in t.named_parameters()}
+            for t in templates
+        ]
+        x_ref = torch.randn(TOKENS, dim, requires_grad=True)
+        grad_out = torch.randn(TOKENS, dim)
+        h_ref = x_ref
+        for pos, t in enumerate(templates):
+            h_ref = torch.func.functional_call(t, layer_param_list[pos], (h_ref,))
+        (h_ref * grad_out).sum().backward()
+        ref_grads = [
+            {k: v.grad.clone() for k, v in lp.items()} for lp in layer_param_list
+        ]
+
+        for mode, barriers in (("1", "0"), ("1", "1"), ("1", "2"), ("2", "0")):
+            dispatched_rows.clear()
+            calls = []
+            lp_test = [
+                {k: v.detach().clone().requires_grad_(True) for k, v in lp.items()}
+                for lp in layer_param_list
+            ]
+            x_test = x_ref.detach().clone().requires_grad_(True)
+            with (
+                set_unflatten_seq_len(SEQ_LEN),
+                patch.dict(
+                    os.environ,
+                    {
+                        "TT_SCAN_MOE_PIPELINE": mode,
+                        "TT_SCAN_MOE_PIPELINE_BARRIERS": barriers,
+                    },
+                ),
+                patch.object(
+                    layer_stack, "_can_emit_tpu_barrier", return_value=True
+                ),
+                TestPipelineBarrierDispatch._recording_barrier(calls),
+            ):
+                plan = layer_stack._prepare_moe_pipeline(templates, x_test, ())
+                self.assertIsNotNone(plan)
+                h_test = layer_stack._run_moe_pipelined_layers(
+                    x_test, (), templates, lambda pos: lp_test[pos], plan,
+                    save_outputs=False,
+                )
+                n_fwd = len(calls)
+                (h_test * grad_out).sum().backward()
+            msg = f"mode={mode} barriers={barriers}"
+            torch.testing.assert_close(h_test, h_ref, rtol=1e-5, atol=1e-5, msg=msg)
+            torch.testing.assert_close(
+                x_test.grad, x_ref.grad, rtol=1e-5, atol=1e-5, msg=msg
+            )
+            for pos in range(len(templates)):
+                for k in lp_test[pos]:
+                    torch.testing.assert_close(
+                        lp_test[pos][k].grad, ref_grads[pos][k],
+                        rtol=1e-5, atol=1e-5, msg=f"{msg} pos={pos} param={k}",
+                    )
+            fwd_tied = [t for call in calls[:n_fwd] for t in call]
+            self.assertTrue(
+                all(0 not in t.stride() for t in fwd_tied if t.ndim), msg
+            )
+            if mode == "1" and barriers != "0":
+                # Each layer's two dispatches (one per microbatch) had their
+                # rows tied, not their carriers.
+                self.assertEqual(len(dispatched_rows), 2 * len(templates), msg)
+                for rows in dispatched_rows:
+                    self.assertTrue(any(t is rows for t in fwd_tied), msg)
+            else:
+                self.assertEqual(calls, [], msg)
+
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
     def test_moe_pipeline_counts_padding_as_the_unpipelined_moe_does(self):
         """The router's counter drops padding; the dispatch counts keep it.
 
@@ -2364,6 +2499,196 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
                 extra[pos]["moe.fp8_w13_q"].float(),
                 want.to(torch.float8_e4m3fn).float(),
             )
+
+
+class TestPipelineBarrierDispatch(unittest.TestCase):
+    """`_pipeline_barrier_tie_dispatch` on BF16 and quantized dispatch outputs."""
+
+    def test_bf16_dispatch_matches_plain_tie(self):
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _pipeline_barrier_tie_dispatch,
+        )
+
+        x = torch.randn(8, 16, requires_grad=True)
+        s = torch.randn(8, 2, requires_grad=True)
+        out = _pipeline_barrier_tie_dispatch(2, x, s)
+        self.assertEqual(len(out), 2)
+        self.assertTrue(torch.equal(out[0], x))
+        self.assertTrue(torch.equal(out[1], s))
+
+    def test_quantized_dispatch_routes_carrier_gradient(self):
+        from torchtitan.experiments.tpu.components.token_dispatcher import (
+            _EpGradReduceScatterCarrier,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _pipeline_barrier_tie_dispatch,
+        )
+
+        x = torch.randn(8, 4, 128, dtype=torch.bfloat16, requires_grad=True)
+        carrier = _EpGradReduceScatterCarrier.apply(x, None, None)
+        self.assertEqual(carrier.shape, x.shape)
+        self.assertEqual(carrier.stride(), (0, 0, 0))  # storage-free
+        x_q = torch.randn(8, 512).to(torch.float8_e4m3fn)
+        x_scale = torch.ones(8)
+        scores = torch.randn(8, 2, requires_grad=True)
+        normed = torch.randn(8, 512, requires_grad=True)
+        for mode in (0, 1, 2):
+            (q2, s2, c2), sc2, nb2 = _pipeline_barrier_tie_dispatch(
+                mode, (x_q, x_scale, carrier), scores, normed
+            )
+            self.assertFalse(q2.requires_grad)
+            self.assertFalse(s2.requires_grad)
+            self.assertTrue(c2.requires_grad)
+            self.assertEqual(q2.dtype, torch.float8_e4m3fn)
+            self.assertTrue(torch.equal(q2.view(torch.uint8), x_q.view(torch.uint8)))
+            g = torch.randn(8, 4, 128, dtype=torch.bfloat16)
+            x.grad = scores.grad = normed.grad = None
+            torch.autograd.backward(
+                [c2, sc2.sum(), nb2.sum()], [g, None, None]
+            )
+            # With no EP mesh the carrier's reduce-scatter is the identity.
+            self.assertTrue(torch.equal(x.grad, g))
+            self.assertTrue(torch.equal(scores.grad, torch.ones_like(scores)))
+            self.assertTrue(torch.equal(normed.grad, torch.ones_like(normed)))
+
+    def test_carrier_barrier_keeps_a_non_grad_carrier_non_differentiable(self):
+        from torchtitan.experiments.tpu.components.token_dispatcher import (
+            _EpGradReduceScatterCarrier,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _pipeline_barrier_tie_dispatch,
+        )
+
+        # Tokens that need no gradient give a carrier that needs none; the
+        # barrier must not turn it into one that does because the other tied
+        # tensors (the scores) need gradients.
+        x = torch.randn(8, 512, dtype=torch.bfloat16)
+        carrier = _EpGradReduceScatterCarrier.apply(x, None, None)
+        self.assertFalse(carrier.requires_grad)
+        x_q = torch.randn(8, 512).to(torch.float8_e4m3fn)
+        scores = torch.randn(8, 2, requires_grad=True)
+        for mode in (1, 2):
+            (q2, _, c2), sc2 = _pipeline_barrier_tie_dispatch(
+                mode, (x_q, torch.ones(8), carrier), scores
+            )
+            self.assertFalse(c2.requires_grad)
+            self.assertEqual(c2.stride(), (0, 0))
+            self.assertFalse(q2.requires_grad)
+            self.assertTrue(sc2.requires_grad)
+            sc2.sum().backward()
+            self.assertTrue(torch.equal(scores.grad, torch.ones_like(scores)))
+            scores.grad = None
+
+    @staticmethod
+    def _recording_barrier(calls):
+        """Stand-in for ``torch.tpu.ops.optimization_barrier`` that records."""
+
+        def optimization_barrier(tensors):
+            calls.append(list(tensors))
+            return list(tensors)
+
+        return patch.object(
+            torch,
+            "tpu",
+            new=type("tpu", (), {"ops": type("ops", (), {
+                "optimization_barrier": staticmethod(optimization_barrier)
+            })}),
+            create=True,
+        )
+
+    def _quantized_disp(self, rows=16, dim=256):
+        from torchtitan.experiments.tpu.components.token_dispatcher import (
+            TpuEpDispatchMetadata,
+            _EpGradReduceScatterCarrier,
+        )
+
+        x = torch.randn(rows, dim, dtype=torch.bfloat16, requires_grad=True)
+        carrier = _EpGradReduceScatterCarrier.apply(x, None, None)
+        meta = TpuEpDispatchMetadata(
+            token_indices_experts_sorted_N=torch.arange(rows),
+            valid_count=torch.tensor(rows),
+            dropped_count=torch.tensor(0),
+            lhs_q_RD=torch.randn(rows, dim).to(torch.float8_e4m3fn),
+            lhs_scale_R=torch.rand(rows, 1) + 0.5,
+        )
+        return x, (carrier, torch.full((4,), rows // 4), meta)
+
+    def test_routed_barrier_ties_quantized_rows_not_the_carrier(self):
+        """Pipeline mode 1 ties the e4m3 rows the GEMM reads, never the carrier."""
+        from torchtitan.experiments.tpu.graph_trainer import layer_stack
+
+        for mode in (1, 2):
+            x, disp = self._quantized_disp()
+            carrier, counts, meta = disp
+            normed = torch.randn(16, 256, requires_grad=True)
+            calls = []
+            with (
+                patch.object(layer_stack, "_can_emit_tpu_barrier", return_value=True),
+                self._recording_barrier(calls),
+            ):
+                (c2, counts2, meta2), normed2 = (
+                    layer_stack._pipeline_barrier_tie_routed(mode, disp, normed)
+                )
+                # Forward: one barrier over the rows, their scales and the
+                # rest; the storage-free carrier is not among them.
+                self.assertEqual(len(calls), 1)
+                tied = calls[0]
+                self.assertIs(tied[0], meta.lhs_q_RD)
+                self.assertIs(tied[1], meta.lhs_scale_R)
+                self.assertIs(tied[2], normed)
+                self.assertTrue(all(0 not in t.stride() for t in tied))
+                # The metadata carries the tied rows; the carrier and counts
+                # pass through, the carrier still storage-free.
+                self.assertIsNot(meta2, meta)
+                self.assertEqual(meta2.lhs_q_RD.dtype, torch.float8_e4m3fn)
+                self.assertFalse(meta2.lhs_q_RD.requires_grad)
+                self.assertFalse(meta2.lhs_scale_R.requires_grad)
+                self.assertIs(counts2, counts)
+                self.assertEqual(c2.stride(), (0, 0))
+                self.assertTrue(c2.requires_grad)
+                g = torch.randn(16, 256, dtype=torch.bfloat16)
+                torch.autograd.backward([c2, normed2.sum()], [g, None])
+            # Backward: mode 2 ties the carrier's gradient with normed's.
+            self.assertEqual(len(calls), 2 if mode == 2 else 1)
+            if mode == 2:
+                self.assertEqual(len(calls[1]), 2)
+                self.assertTrue(torch.equal(calls[1][0], g))
+            self.assertTrue(torch.equal(x.grad, g))
+            self.assertTrue(torch.equal(normed.grad, torch.ones_like(normed)))
+
+    def test_routed_barrier_ties_bf16_routed_rows_as_before(self):
+        from torchtitan.experiments.tpu.components.token_dispatcher import (
+            TpuEpDispatchMetadata,
+        )
+        from torchtitan.experiments.tpu.graph_trainer import layer_stack
+
+        routed = torch.randn(16, 256, requires_grad=True)
+        meta = TpuEpDispatchMetadata(
+            token_indices_experts_sorted_N=torch.arange(16),
+            valid_count=torch.tensor(16),
+            dropped_count=torch.tensor(0),
+        )
+        normed = torch.randn(16, 256, requires_grad=True)
+        calls = []
+        with (
+            patch.object(layer_stack, "_can_emit_tpu_barrier", return_value=True),
+            self._recording_barrier(calls),
+        ):
+            (r2, _, meta2), _ = layer_stack._pipeline_barrier_tie_routed(
+                1, (routed, None, meta), normed
+            )
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][0], routed)
+        self.assertIs(calls[0][1], normed)
+        self.assertIs(meta2, meta)
+        self.assertTrue(torch.equal(r2, routed))
+        # Mode 0 is a no-op.
+        disp = (routed, None, meta)
+        out_disp, out_normed = layer_stack._pipeline_barrier_tie_routed(
+            0, disp, normed
+        )
+        self.assertIs(out_disp, disp)
+        self.assertIs(out_normed, normed)
 
 
 if __name__ == "__main__":

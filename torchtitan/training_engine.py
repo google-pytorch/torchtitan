@@ -545,9 +545,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                     [] if self.pp_has_last_stage else None
                 )
                 for microbatch in microbatch_group:
-                    input_dict = microbatch.to_input_dict(
-                        self.device, non_blocking=True
-                    )
+                    input_dict = TrainingEngine._to_device(self, microbatch)
                     with sl.log_trace_span("preprocess_inputs"):
                         inputs_mb, labels_mb, extra_kwargs_mb = self.model_parts[
                             0

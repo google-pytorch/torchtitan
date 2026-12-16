@@ -20,6 +20,7 @@ Note there are 2 ways of compiling the optimizer graph on TPU:
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import enum
 from collections.abc import Callable, Iterator, Sequence
@@ -64,6 +65,7 @@ from torchtitan.experiments.tpu.graph_trainer.graph_split import (
 from torchtitan.experiments.tpu.graph_trainer.mfu_benchmark import MfuBenchmark
 from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     PASS_PIPELINE_REGISTRY,
+    construct_tpu_forward_pass_pipeline,
     construct_tpu_transform_passes,
     register as register_tpu_pipeline,
 )
@@ -81,6 +83,80 @@ _TRACE_CACHE_KEY_ARGS = ("inputs", "labels", "global_valid_tokens", "extra_kwarg
 # Non-tensor values allowed in the trace cache key: compared by value, or singletons
 # (dtype, device, enum members), so an equal value hits the cache on every step.
 _PLAIN_KEY_TYPES = (bool, int, float, str, type(None), torch.dtype, torch.device, enum.Enum)
+
+
+class FwdOutputs(NamedTuple):
+    """Outputs of the traced forward-only step (``make_fwd_step``)."""
+
+    loss: torch.Tensor
+    # Whatever the loss function returned next to the loss, e.g. per-token
+    # log-probs for an RL old-log-prob or reference pass.
+    loss_metrics: Any
+
+
+def make_fwd_step(model, loss_fn):
+    """Return a plain function that traces the model forward and the loss, without backward.
+
+    For passes that only need the loss function's outputs (e.g. RL old-log-prob
+    or reference-model log-probs, or validation). It runs under
+    ``torch.no_grad()``, so the traced graph has no autograd and keeps no
+    activations for a backward. MoE routing metrics are not collected: they
+    describe the training step's batch.
+    """
+    from torchtitan.experiments.graph_trainer.common_utils import (
+        compute_annotated_loss,
+    )
+
+    def fwd_step(inputs, labels, global_valid_tokens, extra_kwargs):
+        with torch.no_grad():
+            pred = model(inputs, **extra_kwargs)
+            loss, loss_metrics = compute_annotated_loss(
+                loss_fn,
+                pred,
+                labels,
+                {"global_valid_tokens": global_valid_tokens},
+            )
+        return FwdOutputs(loss, loss_metrics)
+
+    return fwd_step
+
+
+def forward_cache_key(cache_tag: Any, input_key: Any) -> Any:
+    """Trace-cache key of a forward-only step; never equal to a training step's key."""
+    return ("forward", cache_tag, input_key)
+
+
+@contextlib.contextmanager
+def _forward_only_trace_mode(model: nn.Module) -> Iterator[None]:
+    """Trace a forward-only graph in eval mode and without EP drop-stat collection.
+
+    Eval mode, as TorchTitan's validator runs forward-only passes: a forward-only
+    pass has no backward or optimizer step, so the training-only bookkeeping that
+    modules run when ``training`` is set (the MoE router's load-balancing counter
+    and aux loss, QK-clip statistics, the scanned layer stack's gradient checks,
+    and module attributes those branches set) must not be traced. EP drop stats
+    are recorded whenever ``collect_ep_drop_stats`` is set, whatever the mode, and
+    would leave trace-time tensors on the modules, so that is turned off too. Both
+    are restored right after tracing; the traced graph does not read them at run
+    time, so the forward graph is the same whatever the caller's
+    ``model.training``. Models whose training-mode forward computes differently
+    (e.g. Kimi K3's quantile-balanced router, dropout) produce eval-mode outputs.
+    """
+    modules = list(model.modules())
+    training = [module.training for module in modules]
+    drop_stat_modules = [
+        module for module in modules if getattr(module, "collect_ep_drop_stats", False)
+    ]
+    try:
+        model.eval()
+        for module in drop_stat_modules:
+            module.collect_ep_drop_stats = False
+        yield
+    finally:
+        for module, was_training in zip(modules, training):
+            module.training = was_training
+        for module in drop_stat_modules:
+            module.collect_ep_drop_stats = True
 
 
 def _leaf_cache_signature(leaf: Any) -> Any:
@@ -570,6 +646,150 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         self._optstate_param_fqns = param_fqns
         self._optstate_fqn_to_canonical = fqn_to_canonical
         self._opt_state_registered = True
+
+    def load_checkpoint(self) -> bool:
+        if self._optimizer_in_graph:
+            self._register_optimizer_buffers()
+        return super().load_checkpoint()
+
+    def forward_step(
+        self,
+        *,
+        input_dict: dict[str, Any],
+        global_valid_tokens: torch.Tensor,
+        loss_fn: Any = None,
+        cache_tag: Any = None,
+    ) -> torch.Tensor:
+        """Run the traced model forward and loss without backward (``aot_fx_trace`` only).
+
+        For passes that need only the loss function's outputs, e.g. RL
+        old-log-prob or reference-model log-probs, read from
+        ``self.last_loss_metrics`` afterwards. Gradients, the optimizer,
+        ``ntokens_seen``, the EP drop stats and the MoE routing metrics are
+        untouched: they stay those of the last training step.
+
+        ``loss_fn`` defaults to ``self.loss_fn``. It is traced into the graph,
+        which is cached per input signature and ``cache_tag`` in the same
+        trace cache as the training step (forward entries count towards
+        ``compile.max_traced_shapes``). The cache key does not include
+        ``loss_fn`` itself, so a custom ``loss_fn`` needs a ``cache_tag`` that
+        names it and changes whenever it would trace differently (e.g. its
+        constants); ``cache_tag=None`` is reserved for ``self.loss_fn``.
+        """
+        from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
+        from torchtitan.protocols.model import BaseModel
+
+        if loss_fn is not None and cache_tag is None:
+            raise ValueError(
+                "forward_step(loss_fn=...) needs a cache_tag: the loss is traced "
+                "into the cached graph, and an untagged custom loss would reuse "
+                "the graph cached for another loss function"
+            )
+        if self.parallel_dims.pp_enabled or self.config.compile.mode != "aot_fx_trace":
+            raise NotImplementedError(
+                "forward_step needs compile.mode=aot_fx_trace without pipeline parallelism"
+            )
+        if self.config.compile.precompile_artifact_dir:
+            raise NotImplementedError(
+                "forward_step does not support compile.precompile_artifact_dir"
+            )
+        assert len(self.model_parts) == 1
+        model = self.model_parts[0]
+        if self._optimizer_in_graph:
+            # The in-graph optimizer's state buffers are module state, i.e. graph
+            # inputs: register them before a forward-only trace so its inputs do
+            # not change when the first training step registers them.
+            self._register_optimizer_buffers()
+        with set_unflatten_seq_len(self.config.training.max_context_length):
+            inputs, labels, extra_kwargs = cast(BaseModel, model).preprocess_inputs(
+                input_dict,
+                parallel_dims=self.parallel_dims,
+                parallelism=self.config.parallelism,
+            )
+            return self._make_fx_forward_step(
+                model,
+                inputs,
+                labels,
+                global_valid_tokens,
+                extra_kwargs,
+                loss_fn=self.loss_fn if loss_fn is None else loss_fn,
+                cache_tag=cache_tag,
+            )
+
+    def _make_fx_forward_step(
+        self,
+        model: nn.Module,
+        inputs: torch.Tensor,
+        labels: Any,
+        global_valid_tokens: torch.Tensor,
+        extra_kwargs: dict[str, Any],
+        *,
+        loss_fn: Any,
+        cache_tag: Any = None,
+    ) -> torch.Tensor:
+        """Trace (once per cache key), compile with the TPU forward pass pipeline, and run the forward step."""
+        from torchtitan.experiments.graph_trainer.make_fx_tracer import (
+            minimal_fx_tracer,
+            run_traced,
+        )
+        from torchtitan.experiments.graph_trainer.passes import apply_graph_passes
+        from torchtitan.experiments.graph_trainer.remove_noop_passes import (
+            remove_parameter_gradient_markers_pass,
+        )
+
+        # The forward-only step ignores compile.graph_split and always compiles the
+        # whole forward as one executable, even when the training step is split:
+        # GraphSplitter partitions a joint forward/backward graph (it first splits
+        # off the backward and always runs it), and the forward-only graph has no
+        # backward or saved activations, so its unsplit peak memory stays well
+        # below a training step's.
+        # TODO: per-layer forward-only executables (reuse split_forward_graph_by_layer
+        # and tpu_backend_compile_partitioned_pass with a forward-only wrapper) if
+        # the unsplit forward's compile time or parameter all-gather memory becomes
+        # a problem on large models.
+        cache_key = forward_cache_key(
+            cache_tag,
+            self._trace_cache_key(inputs, labels, global_valid_tokens, extra_kwargs),
+        )
+        if self._select_active_trace(cache_key):
+            fwd_fn = make_fwd_step(model, loss_fn)
+            trace_context = dist_utils.get_spmd_context(
+                parallel_dims=self.parallel_dims,
+                spmd_typechecking=False,
+            )
+            with self.train_context(), trace_context(), _forward_only_trace_mode(model):
+                self._traced_step = minimal_fx_tracer(
+                    fwd_fn,
+                    module=model,
+                    prepare_inputs=self._prepare_trace_inputs,
+                    prepare_call_inputs=self._prepare_trace_call_inputs,
+                )(inputs, labels, global_valid_tokens, extra_kwargs)
+            if self.config.compile.enable_passes:
+                # apply_tpu_graph_trainer_model_transforms requires
+                # compile.pass_pipeline == "tpu", so the forward pipeline is the
+                # TPU one.
+                self._traced_step.gm = apply_graph_passes(
+                    self._traced_step.gm,
+                    self._traced_step.example_inputs,
+                    construct_tpu_forward_pass_pipeline(self._traced_step, self.config),
+                    compile_config=self.config.compile,
+                )
+            else:
+                self._traced_step.gm = remove_parameter_gradient_markers_pass(
+                    self._traced_step.gm, self._traced_step.example_inputs
+                )
+            self._cache_active_trace(cache_key)
+        with self.train_context():
+            outputs = run_traced(self._traced_step, module=model)(
+                inputs, labels, global_valid_tokens, extra_kwargs
+            )
+        if not isinstance(outputs, FwdOutputs):
+            raise RuntimeError(
+                "The traced forward step did not return FwdOutputs (got "
+                f"{type(outputs).__name__})"
+            )
+        self.last_loss_metrics = outputs.loss_metrics
+        return outputs.loss
 
     def _trace_cache_key(
         self,

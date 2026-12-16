@@ -8,6 +8,7 @@ import torch
 
 from torch.distributed.tensor import DTensor, Replicate
 
+from torchtitan.experiments.tpu.examples.gemma4.model import Gemma4Model
 from torchtitan.models.common.attention import QKVLinear
 from torchtitan.protocols.state_dict_adapter import StateDictAdapter
 

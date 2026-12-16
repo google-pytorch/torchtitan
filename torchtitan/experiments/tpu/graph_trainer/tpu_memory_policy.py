@@ -174,10 +174,11 @@ ROUTING_REGION = SaveRegion(name=MOE_ROUTING, select=select_routing)
 # ``pallas::splash_attn_fwd_<16 hex digits>``; Tokamax Splash
 # (``kernels/tokamax_splash_attention.py``) registers
 # ``pallas::tokamax_splash_attn_fwd``; the DeepSeek MLA kernel
-# (``kernels/mla_attention.py``) registers ``pallas::mla_splash_attn_fwd``.
+# (``kernels/mla_attention.py``) registers ``pallas::mla_splash_attn_fwd``, and
+# ``pallas::mla_splash_attn_fwd_fp8_output`` when o is kept in e4m3.
 _SPLASH_FORWARD_OP_NAME = re.compile(
     r"pallas::(?:splash_attn_fwd_[0-9a-f]{16}|tokamax_splash_attn_fwd"
-    r"|mla_splash_attn_fwd)"
+    r"|mla_splash_attn_fwd(?:_fp8_output)?)"
 )
 
 
@@ -189,6 +190,31 @@ def is_splash_forward_op_name(name: str) -> bool:
 def _is_splash_forward_op(target: object) -> bool:
     return isinstance(target, torch._ops.OpOverload) and is_splash_forward_op_name(
         target.name()
+    )
+
+
+def _is_fp8_output_splash_output(value: object) -> bool:
+    """Whether ``value`` is the MLA kernel's (e4m3 o, scales, LSE) triple.
+
+    ``kernels/mla_attention.py``: o ``[B, S, H * 128]`` as int8 bits, FP32
+    scales ``[B, S, H, 1]`` and FP32 LSE ``[B, H, 1, S]``.
+    """
+    if not (isinstance(value, (tuple, list)) and len(value) == 3):
+        return False
+    if not all(isinstance(v, torch.Tensor) for v in value):
+        return False
+    o_q, o_scale, lse = value
+    if not (o_q.ndim == 3 and o_scale.ndim == 4 and lse.ndim == 4):
+        return False
+    batch, seq, width = o_q.shape
+    heads = lse.shape[1]
+    return (
+        o_q.dtype == torch.int8
+        and o_scale.dtype == torch.float32
+        and lse.dtype == torch.float32
+        and tuple(o_scale.shape) == (batch, seq, heads, 1)
+        and tuple(lse.shape) == (batch, heads, 1, seq)
+        and width == heads * 128
     )
 
 
@@ -244,10 +270,12 @@ def select_splash_attention(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
     for node in _forward_call_nodes(gm):
         if not _is_splash_forward_op(node.target):
             continue
-        if not _is_splash_output(node.meta.get("val")):
+        value = node.meta.get("val")
+        if not (_is_splash_output(value) or _is_fp8_output_splash_output(value)):
             raise ValueError(
                 f"Splash forward {node.name} ({node.target}) does not return a "
-                "Splash (BF16 output, FP32 LSE) pair (see _is_splash_output); update "
+                "Splash output and FP32 LSE (see _is_splash_output and "
+                "_is_fp8_output_splash_output); update "
                 "select_splash_attention for this kernel."
             )
         nodes.append(node)

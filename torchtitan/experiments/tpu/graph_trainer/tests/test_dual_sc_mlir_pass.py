@@ -617,6 +617,35 @@ class DualScMlirPassTest(unittest.TestCase):
     self.assertEqual(info_rep["remapped_rg"], 1)
     _parse_and_verify(out_rep)
 
+  def test_resolve_da_skips_complex_constants(self):
+    # A complex constant (e.g. DeepSeek-V3's RoPE freqs_cis buffer) carries no
+    # device IDs; the bindings cannot cast it to a Python attribute type.
+    complex_constant_mlir = (
+        "module @test {\n"
+        "  func.func public @main(%arg0: tensor<64x128xbf16>) -> "
+        "(tensor<128x128xbf16>, tensor<2x2xcomplex<f32>>) {\n"
+        "    %c = stablehlo.constant dense<(1.0,2.0)> : "
+        "tensor<2x2xcomplex<f32>>\n"
+        '    %0 = "stablehlo.all_gather"(%arg0) <{all_gather_dim = 0 : i64, '
+        "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, "
+        "replica_groups = dense<[[0, 1], [2, 3]]> : tensor<2x2xi64>, "
+        "use_global_device_ids}> : (tensor<64x128xbf16>) -> tensor<128x128xbf16>\n"
+        "    return %0, %c : tensor<128x128xbf16>, tensor<2x2xcomplex<f32>>\n"
+        "  }\n"
+        "}\n"
+    )
+    out, info = _MOD.resolve_and_remap_device_assignment(
+        complex_constant_mlir,
+        default_da=[10, 20, 30, 40],
+        candidates=[("shifted", [30, 40, 10, 20])],
+        expected_subgroups_by_gs={2: [frozenset({(30, 40), (10, 20)})]},
+        my_pg_groups_by_gs={2: {(30, 40)}},
+    )
+    self.assertTrue(info["verified"])
+    self.assertFalse(info["identity"])
+    self.assertEqual(info["remapped_rg"], 1)
+    _parse_and_verify(out)
+
   def test_rewrite_mlir_module_single_pass(self):
     ep_rg = ", ".join(str(i) for i in range(16))
     mlir = (

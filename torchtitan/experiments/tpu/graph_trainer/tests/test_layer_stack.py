@@ -20,7 +20,7 @@ import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
 from torch import fx, nn
 from torch._functorch import partitioners
-from torch._higher_order_ops.scan import ScanAutogradImpl
+from torch._higher_order_ops.scan import scan_op, ScanAutogradImpl
 from torch.distributed.tensor import DTensor, Shard
 
 from torchtitan.components.optimizer.optimizer import (
@@ -262,6 +262,17 @@ class TestLayerStack(unittest.TestCase):
     def tearDown(self):
         if dist.is_initialized():
             dist.destroy_process_group()
+
+    def test_scan_build_skips_tpu_autocast(self):
+        """A scanned model makes `scan` fall through TorchTPU's autocast key."""
+        key = torch._C.DispatchKey.AutocastPrivateUse1
+        saved = scan_op.non_fallthrough_keys
+        scan_op.non_fallthrough_keys = saved.add(key)  # PyTorch's default
+        try:
+            _build(stacked=True, scan=True)
+            self.assertFalse(scan_op.non_fallthrough_keys.has(key))
+        finally:
+            scan_op.non_fallthrough_keys = saved
 
     def test_state_dict_is_identical(self):
         """Checkpoints stay in the unrolled format, down to the bits.
@@ -3575,6 +3586,45 @@ class TestScanEpLoadStats(unittest.TestCase):
             dynamo_config.skip_fwd_side_effects_in_bwd_under_checkpoint = (
                 prev_skip
             )
+
+
+class TestScanUnderAutocast(unittest.TestCase):
+    """Why the fallthrough is needed, and that autocast still casts the body.
+
+    CPU stands in for TPU: ``AutocastCPU`` is made a non-fallthrough key of
+    ``scan``, which is what ``AutocastPrivateUse1`` is by default.
+    """
+
+    def test_scan_needs_the_fallthrough_and_the_body_is_still_cast(self):
+        key = torch._C.DispatchKey.AutocastCPU
+        saved = scan_op.non_fallthrough_keys
+        scan_op.non_fallthrough_keys = saved.add(key)
+        weight = torch.eye(4)
+
+        def body(carry, x):
+            y = torch.nn.functional.linear(x, weight)  # autocast casts this
+            return carry + y, y
+
+        from torch._higher_order_ops.scan import scan as scan_fn
+
+        run = torch.compile(
+            lambda c, xs: scan_fn(body, c, xs), backend="eager", fullgraph=True
+        )
+        init, xs = torch.zeros(4), torch.ones(3, 4)
+        try:
+            torch._dynamo.reset()
+            with self.assertRaises(Exception):
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    run(init, xs)
+            scan_op.fallthrough(key)  # what _apply_stacked_layers does for TPU
+            torch._dynamo.reset()
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                out, ys = run(init, xs)
+            self.assertEqual(ys.dtype, torch.bfloat16)
+            torch.testing.assert_close(out, torch.full((4,), 3.0))
+        finally:
+            scan_op.non_fallthrough_keys = saved
+            torch._dynamo.reset()
 
 
 if __name__ == "__main__":

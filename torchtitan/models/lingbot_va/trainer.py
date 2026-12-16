@@ -24,14 +24,9 @@ from torchtitan.components.data.loader import DataloaderExhaustedError
 from torchtitan.components.tokenizer import BaseTokenizer
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
-from torchtitan.models.lingbot_va.flow_matching import (
-    add_noise,
-    FlowMatchSchedule,
-    frame_weighted_mse,
-    unpatchify,
-)
-from torchtitan.models.lingbot_va.mask import build_attention_masks
-from torchtitan.models.lingbot_va.model import LingBotVAModel, TEXT_TOKENS_PER_SAMPLE
+from torchtitan.models.lingbot_va.flow_matching import FlowMatchSchedule
+from torchtitan.models.lingbot_va.model import LingBotVAModel
+from torchtitan.models.lingbot_va.objective import denoising_losses, prepare_batch
 from torchtitan.trainer import Trainer
 
 logger = logging.getLogger(__name__)
@@ -60,11 +55,12 @@ class LingBotVAConfig:
 
 
 def sequence_length(batch: dict[str, torch.Tensor], patch_size: tuple[int, int, int]) -> int:
-    """Tokens the model processes for a batch: noisy and clean video and actions."""
-    B, _, num_frames, height, width = batch["latents"].shape
-    video = (num_frames // patch_size[0]) * (height // patch_size[1]) * (width // patch_size[2])
-    actions = batch["actions"].shape[2] * batch["actions"].shape[3] * batch["actions"].shape[4]
-    return 2 * B * (video + actions)
+    """Real (non-padding) tokens of a batch: noisy and clean video and actions."""
+    _, _, _, height, width = batch["latents"].shape
+    video = (height // patch_size[1]) * (width // patch_size[2])
+    actions = batch["actions"].shape[3] * batch["actions"].shape[4]
+    frames = int(batch["num_frames"].sum()) // patch_size[0]
+    return 2 * frames * (video + actions)
 
 
 class NoTokenizer(BaseTokenizer):
@@ -157,65 +153,19 @@ class LingBotVATrainer(Trainer):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Noises one batch, runs the model and returns (video, action) losses."""
         cfg = self.config.lingbot_va
-        latents = batch["latents"].to(self.device)
-        actions = batch["actions"].to(self.device)
-        actions_mask = batch["actions_mask"].to(self.device)
-        text_emb = batch["text_emb"].to(self.device)
-
-        with torch.no_grad():
-            video = add_noise(
-                latents,
-                self.latent_schedule,
-                noisy_cond_prob=cfg.noisy_cond_prob,
-                mask=None,
-                generator=self.noise_generator,
-            )
-            action = add_noise(
-                actions,
-                self.action_schedule,
-                noisy_cond_prob=0.0,
-                mask=actions_mask,
-                generator=self.noise_generator,
-            )
-            self_attn_mask, cross_attn_mask = build_attention_masks(
-                latents.shape,
-                actions.shape,
-                self.patch_size,
-                chunk_size=self._randint(cfg.min_chunk_size, cfg.max_chunk_size),
-                window_size=self._randint(cfg.min_window_size, cfg.max_window_size),
-                text_tokens_per_sample=TEXT_TOKENS_PER_SAMPLE,
-                device=self.device,
-            )
-
-        model = self.model_parts[0]
+        noised = prepare_batch(
+            batch,
+            patch_size=self.patch_size,
+            latent_schedule=self.latent_schedule,
+            action_schedule=self.action_schedule,
+            noisy_cond_prob=cfg.noisy_cond_prob,
+            chunk_size=self._randint(cfg.min_chunk_size, cfg.max_chunk_size),
+            window_size=self._randint(cfg.min_window_size, cfg.max_window_size),
+            generator=self.noise_generator,
+            device=self.device,
+        )
         with self.train_context():
-            latent_pred, action_pred = model(
-                video.noisy,
-                video.cond,
-                action.noisy,
-                action.cond,
-                text_emb,
-                video.timesteps,
-                video.cond_timesteps,
-                action.timesteps,
-                action.cond_timesteps,
-                self_attn_mask,
-                cross_attn_mask,
-            )
-            latent_loss = frame_weighted_mse(
-                unpatchify(latent_pred, latents.shape, self.patch_size),
-                video.target,
-                video.weights,
-                mask=None,
-            )
-            # [B, tokens, action_dim] -> [B, action_dim, F, N, 1]
-            action_pred = action_pred.unflatten(
-                1, (actions.shape[2], actions.shape[3], actions.shape[4])
-            ).permute(0, 4, 1, 2, 3)
-            action_loss = frame_weighted_mse(
-                action_pred, action.target, action.weights, mask=actions_mask
-            )
-        return latent_loss, action_loss
+            return denoising_losses(self.model_parts[0], noised, self.patch_size)
 
     def train_step(self, data_iterator: Iterator[dict[str, Any]]):
         self.optimizers.zero_grad()

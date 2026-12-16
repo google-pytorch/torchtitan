@@ -64,6 +64,7 @@ def build_attention_masks(
     window_size: Tensor | int,
     *,
     text_tokens_per_sample: int,
+    num_valid_frames: Tensor | None = None,
     device: torch.device | str = "cpu",
 ) -> tuple[Tensor, Tensor | None]:
     """Block-causal self-attention mask and per-sample cross-attention mask.
@@ -79,6 +80,10 @@ def build_attention_masks(
 
     ``chunk_size`` and ``window_size`` may be 0-dim tensors, so that changing
     them per step does not change the traced computation.
+
+    ``num_valid_frames`` (``[B]``) marks latent frames at or past it as padding.
+    Real tokens never attend padding, so their outputs do not depend on it; a
+    padding token attends only itself, which keeps its attention row non-empty.
 
     Returns:
         ``[L, L]`` bool self-attention mask (True = may attend), and the
@@ -101,6 +106,12 @@ def build_attention_masks(
     same_sample = seq_ids[:, None] == seq_ids[None, :]
     in_window = (q_block - k_block).abs() <= window_size
     allowed = allowed & same_sample & in_window
+    if num_valid_frames is not None:
+        valid = (frame_ids // 2) < num_valid_frames.to(device)[seq_ids]
+        diagonal = torch.eye(valid.shape[0], dtype=torch.bool, device=device)
+        allowed = (allowed & valid[:, None] & valid[None, :]) | (
+            diagonal & ~valid[:, None]
+        )
 
     batch_size = latent_shape[0]
     if batch_size == 1:

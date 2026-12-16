@@ -19,6 +19,10 @@ Every batch holds one sample, because samples differ in length:
 - ``text_emb``: ``[1, T, text_dim]`` text-encoder output.
 - ``actions``: ``[1, action_dim, F, actions_per_frame, 1]`` float32.
 - ``actions_mask``: same shape as ``actions``, True for valid channels.
+- ``num_frames``: ``[1]`` int64, the number of real latent frames. With
+  ``frame_buckets`` set, a sample is zero-padded along ``F`` to the smallest
+  bucket that holds it (or cut to the largest), so that only a few distinct
+  shapes reach the accelerator.
 """
 
 import json
@@ -165,10 +169,49 @@ def assemble_latents(per_camera: list[dict[str, Any]], env_type: str) -> torch.T
     return canvas.permute(3, 0, 1, 2)
 
 
+def pad_to_bucket(
+    sample: dict[str, torch.Tensor], frame_buckets: list[int]
+) -> dict[str, torch.Tensor]:
+    """Pads (or cuts) a sample along latent frames and records its real length.
+
+    The sample is zero-padded to the smallest bucket that holds it. One longer
+    than the largest bucket is cut to it, dropping its last frames.
+    """
+    num_frames = sample["latents"].shape[1]
+    target = num_frames
+    if frame_buckets:
+        fitting = [b for b in sorted(frame_buckets) if b >= num_frames]
+        target = fitting[0] if fitting else max(frame_buckets)
+    out = dict(sample)
+    for key in ("latents", "actions", "actions_mask"):
+        value = sample[key][:, :target]
+        if target > num_frames:
+            pad = value.new_zeros((value.shape[0], target - num_frames, *value.shape[2:]))
+            value = torch.cat([value, pad], dim=1)
+        out[key] = value
+    out["num_frames"] = torch.tensor(min(num_frames, target), dtype=torch.int64)
+    return out
+
+
 class LatentEpisodeDataset:
     """All (episode, action segment) pairs with cached latents under one root."""
 
-    def __init__(self, dataset_path: str, cfg: RobotDataConfig, empty_emb: torch.Tensor):
+    def __init__(
+        self,
+        dataset_path: str,
+        cfg: RobotDataConfig,
+        empty_emb: torch.Tensor,
+        *,
+        holdout_every: int = 0,
+        split: str = "train",
+    ):
+        """Args:
+        holdout_every: if positive, every ``holdout_every``-th segment (in
+            sorted order) is held out: ``split="eval"`` keeps only those and
+            ``split="train"`` drops them. 0 keeps everything.
+        """
+        if split not in ("train", "eval"):
+            raise ValueError(f"split must be 'train' or 'eval', got {split!r}")
         self.cfg = cfg
         self.empty_emb = empty_emb
         # (repo root, chunk size, episode index, start frame, end frame)
@@ -194,6 +237,12 @@ class LatentEpisodeDataset:
                     )
                     if all(os.path.exists(p) for p in self._latent_paths(item)):
                         self.segments.append(item)
+        if holdout_every > 0:
+            self.segments = [
+                item
+                for position, item in enumerate(self.segments)
+                if (position % holdout_every == 0) == (split == "eval")
+            ]
         if not self.segments:
             raise ValueError(f"No segments with cached latents under {dataset_path}")
 
@@ -210,7 +259,10 @@ class LatentEpisodeDataset:
     def __len__(self) -> int:
         return len(self.segments)
 
-    def load(self, index: int, rng: np.random.Generator) -> dict[str, torch.Tensor]:
+    def load(
+        self, index: int, rng: np.random.Generator | None
+    ) -> dict[str, torch.Tensor]:
+        """Loads one segment. ``rng`` drives prompt dropout; None disables it."""
         import pyarrow.parquet as pq  # pylint: disable=g-import-not-at-top
 
         item = self.segments[index]
@@ -220,7 +272,7 @@ class LatentEpisodeDataset:
             for path in self._latent_paths(item)
         ]
         text_emb = cameras[0]["text_emb"]
-        if rng.random() < self.cfg.cfg_prob:
+        if rng is not None and rng.random() < self.cfg.cfg_prob:
             text_emb = self.empty_emb
 
         parquet = os.path.join(
@@ -256,6 +308,10 @@ class LatentDataLoader(BaseDataLoader):
         shuffle: bool = True
         num_workers: int = 8
         prefetch: int = 16
+        frame_buckets: list[int] = field(default_factory=list)
+        """Latent-frame counts to pad samples to; empty keeps native lengths."""
+        holdout_every: int = 0
+        """If positive, every n-th segment is held out of training for evaluation."""
 
     def __init__(self, config: Config, *, dp_world_size: int = 1, dp_rank: int = 0, **kwargs):
         del kwargs
@@ -266,7 +322,13 @@ class LatentDataLoader(BaseDataLoader):
             config.dataset_path, "empty_emb.pt"
         )
         empty_emb = torch.load(empty_emb_path, map_location="cpu", weights_only=False)
-        self.dataset = LatentEpisodeDataset(config.dataset_path, config.robot, empty_emb)
+        self.dataset = LatentEpisodeDataset(
+            config.dataset_path,
+            config.robot,
+            empty_emb,
+            holdout_every=config.holdout_every,
+            split="train",
+        )
         self._epoch = 0
         self._position = 0
         self._pool = ThreadPoolExecutor(max_workers=config.num_workers)
@@ -283,7 +345,7 @@ class LatentDataLoader(BaseDataLoader):
 
     def _load(self, epoch: int, index: int) -> dict[str, torch.Tensor]:
         rng = np.random.default_rng([self.config.seed, epoch, index])
-        sample = self.dataset.load(index, rng)
+        sample = pad_to_bucket(self.dataset.load(index, rng), self.config.frame_buckets)
         return {key: value[None] for key, value in sample.items()}
 
     def __iter__(self) -> Iterator[dict[str, torch.Tensor]]:
@@ -354,6 +416,7 @@ class RandomLatentDataLoader(BaseDataLoader):
                     "text_emb": text_emb.to(torch.bfloat16),
                     "actions": actions * actions_mask,
                     "actions_mask": actions_mask,
+                    "num_frames": torch.tensor([config.num_frames], dtype=torch.int64),
                 }
             )
 

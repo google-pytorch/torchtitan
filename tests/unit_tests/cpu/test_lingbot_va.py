@@ -192,6 +192,120 @@ class TestModel(unittest.TestCase):
         self.assertFalse(torch.allclose(latent_changed[1], latent_out[1]))
 
 
+class TestPadding(unittest.TestCase):
+    def _batch(self, num_frames: int) -> dict[str, torch.Tensor]:
+        gen = torch.Generator().manual_seed(1)
+        mask = torch.zeros(30, num_frames, 2, 1, dtype=torch.bool)
+        mask[:16] = True
+        return {
+            "latents": torch.randn(48, num_frames, 4, 4, generator=gen),
+            "text_emb": torch.randn(512, 4096, generator=gen),
+            "actions": torch.randn(30, num_frames, 2, 1, generator=gen) * mask,
+            "actions_mask": mask,
+        }
+
+    def test_pad_and_cut(self):
+        sample = self._batch(3)
+        padded = datasets.pad_to_bucket(sample, [2, 5, 8])
+        self.assertEqual(padded["latents"].shape[1], 5)
+        self.assertEqual(int(padded["num_frames"]), 3)
+        self.assertTrue(torch.equal(padded["latents"][:, :3], sample["latents"]))
+        self.assertTrue((padded["latents"][:, 3:] == 0).all())
+        self.assertFalse(padded["actions_mask"][:, 3:].any())
+        cut = datasets.pad_to_bucket(sample, [2])
+        self.assertEqual(cut["latents"].shape[1], 2)
+        self.assertEqual(int(cut["num_frames"]), 2)
+        same = datasets.pad_to_bucket(sample, [])
+        self.assertEqual(same["latents"].shape[1], 3)
+
+    def test_padding_does_not_change_real_tokens_or_the_loss(self):
+        from torchtitan.models.lingbot_va.mask import build_attention_masks as masks
+
+        torch.manual_seed(0)
+        model = model_registry("debug").model.build()
+        model.init_weights()
+        real, padded_frames = 3, 5
+        latent_shape, action_shape = (1, 48, real, 4, 4), (1, 30, real, 2, 1)
+
+        def inputs(num_frames):
+            gen = torch.Generator().manual_seed(2)
+            def grow(x):  # zero-pad along the frame dimension
+                pad = x.new_zeros((*x.shape[:2], num_frames - real, *x.shape[3:]))
+                return torch.cat([x, pad], dim=2)
+            tensors = [torch.randn(latent_shape, generator=gen) for _ in range(2)]
+            tensors += [torch.randn(action_shape, generator=gen) for _ in range(2)]
+            times = [torch.rand(1, real, generator=gen) * 1000 for _ in range(4)]
+            text = torch.randn(1, 512, 4096, generator=gen)
+            times = [torch.cat([t, torch.zeros(1, num_frames - real)], dim=1) for t in times]
+            return [grow(t) for t in tensors] + [text] + times
+
+        with torch.no_grad():
+            base = model(*inputs(real), *masks(latent_shape, action_shape, PATCH, 1, 4, text_tokens_per_sample=512))
+            pad_masks = masks(
+                (1, 48, padded_frames, 4, 4), (1, 30, padded_frames, 2, 1), PATCH, 1, 4,
+                text_tokens_per_sample=512, num_valid_frames=torch.tensor([real]),
+            )
+            padded = model(*inputs(padded_frames), *pad_masks)
+        self.assertTrue(torch.isfinite(padded[0]).all() and torch.isfinite(padded[1]).all())
+        torch.testing.assert_close(padded[0][:, : real * 4], base[0], atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(padded[1][:, : real * 2], base[1], atol=1e-5, rtol=1e-4)
+
+        # The loss ignores padded frames.
+        pred, target = torch.randn(1, 2, 5, 1, 1), torch.randn(1, 2, 5, 1, 1)
+        weights = torch.rand(1, 5)
+        valid = torch.tensor([[True, True, True, False, False]])
+        expected = flow_matching.frame_weighted_mse(
+            pred[:, :, :3], target[:, :, :3], weights[:, :3], None
+        )
+        got = flow_matching.frame_weighted_mse(pred, target, weights, None, frame_valid=valid)
+        torch.testing.assert_close(got, expected)
+
+    def test_noise_does_not_depend_on_padding(self):
+        from torchtitan.models.lingbot_va.objective import prepare_batch
+
+        def noised(buckets):
+            sample = datasets.pad_to_bucket(self._batch(3), buckets)
+            return prepare_batch(
+                {k: v[None] for k, v in sample.items()},
+                patch_size=PATCH,
+                latent_schedule=flow_matching.FlowMatchSchedule(5.0),
+                action_schedule=flow_matching.FlowMatchSchedule(1.0),
+                noisy_cond_prob=0.0, chunk_size=1, window_size=4,
+                generator=torch.Generator().manual_seed(7), device=torch.device("cpu"),
+            )  # fmt: skip
+
+        plain, padded = noised([]), noised([5])
+        for a, b in zip(plain.model_inputs[:4], padded.model_inputs[:4]):
+            self.assertEqual(b.shape[2], 5)
+            self.assertTrue(torch.equal(a, b[:, :, :3]))
+            self.assertTrue((b[:, :, 3:] == 0).all())
+        for a, b in zip(plain.model_inputs[5:9], padded.model_inputs[5:9]):
+            self.assertTrue(torch.equal(a, b[:, :3]))
+        self.assertEqual(padded.frame_valid.tolist(), [[True, True, True, False, False]])
+
+    def test_holdout_split_is_a_partition(self):
+        import json, os, tempfile
+
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(f"{root}/task/meta")
+            cam_keys = datasets.robotwin_data_config().obs_cam_keys
+            with open(f"{root}/task/meta/info.json", "w") as f:
+                json.dump({"chunks_size": 1000}, f)
+            with open(f"{root}/task/meta/episodes.jsonl", "w") as f:
+                for episode in range(7):
+                    f.write(json.dumps({"episode_index": episode, "action_config": [{"start_frame": 0, "end_frame": 9}]}) + "\n")
+                    for key in cam_keys:
+                        os.makedirs(f"{root}/task/latents/chunk-000/{key}", exist_ok=True)
+                        open(f"{root}/task/latents/chunk-000/{key}/episode_{episode:06d}_0_9.pth", "w").close()
+            cfg = datasets.robotwin_data_config()
+            every = datasets.LatentEpisodeDataset(root, cfg, None)
+            train = datasets.LatentEpisodeDataset(root, cfg, None, holdout_every=3, split="train")
+            held = datasets.LatentEpisodeDataset(root, cfg, None, holdout_every=3, split="eval")
+            self.assertEqual(len(every), 7)
+            self.assertEqual([s[2] for s in held.segments], [0, 3, 6])
+            self.assertEqual(sorted(train.segments + held.segments), sorted(every.segments))
+
+
 class TestActions(unittest.TestCase):
     def test_layout_normalization_and_mask(self):
         cfg = datasets.robotwin_data_config()

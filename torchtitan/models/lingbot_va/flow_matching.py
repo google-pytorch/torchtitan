@@ -71,6 +71,7 @@ def add_noise(
     noisy_cond_prob: float,
     mask: Tensor | None,
     generator: torch.Generator | None,
+    num_real_frames: int | None = None,
 ) -> NoisedGroup:
     """Noises ``data`` with an independent timestep per latent frame.
 
@@ -80,7 +81,15 @@ def add_noise(
 
     Random numbers are drawn on the host from ``generator`` so that a run is
     reproducible independently of the accelerator.
+
+    Frames at or past ``num_real_frames`` are padding: nothing is drawn for
+    them and every output is zero there, so the random numbers a sample gets
+    do not depend on how far it was padded.
     """
+    padded_frames = data.shape[2]
+    if num_real_frames is not None and num_real_frames < padded_frames:
+        data = data[:, :, :num_real_frames]
+        mask = mask[:, :, :num_real_frames] if mask is not None else None
     B, _, num_frames, _, _ = data.shape
     device = data.device
 
@@ -111,13 +120,20 @@ def add_noise(
         mask = mask.to(data.dtype)
         noisy, target, cond = noisy * mask, target * mask, cond * mask
 
+    def pad_frames(x: Tensor, dim: int) -> Tensor:
+        if padded_frames == num_frames:
+            return x
+        shape = list(x.shape)
+        shape[dim] = padded_frames - num_frames
+        return torch.cat([x, x.new_zeros(shape)], dim=dim)
+
     return NoisedGroup(
-        noisy=noisy,
-        cond=cond,
-        target=target,
-        timesteps=timesteps[None].repeat(B, 1),
-        cond_timesteps=cond_timesteps[None].repeat(B, 1),
-        weights=schedule.weights[ids][None].repeat(B, 1),
+        noisy=pad_frames(noisy, 2),
+        cond=pad_frames(cond, 2),
+        target=pad_frames(target, 2),
+        timesteps=pad_frames(timesteps[None].repeat(B, 1), 1),
+        cond_timesteps=pad_frames(cond_timesteps[None].repeat(B, 1), 1),
+        weights=pad_frames(schedule.weights[ids][None].repeat(B, 1), 1),
     )
 
 
@@ -135,7 +151,11 @@ def unpatchify(
 
 
 def frame_weighted_mse(
-    pred: Tensor, target: Tensor, weights_BF: Tensor, mask: Tensor | None
+    pred: Tensor,
+    target: Tensor,
+    weights_BF: Tensor,
+    mask: Tensor | None,
+    frame_valid: Tensor | None = None,
 ) -> Tensor:
     """Mean over frames of the per-frame (optionally masked) mean squared error.
 
@@ -143,6 +163,8 @@ def frame_weighted_mse(
         pred, target: ``[B, C, F, H, W]``.
         weights_BF: ``[B, F]`` loss weight of each frame.
         mask: ``[B, C, F, H, W]`` validity mask, or None for all valid.
+        frame_valid: ``[B, F]`` bool; False frames (padding) are left out of
+            the mean. None means every frame counts.
     """
     loss = F.mse_loss(pred.float(), target.float(), reduction="none")
     loss = loss * weights_BF[:, None, :, None, None]
@@ -152,4 +174,7 @@ def frame_weighted_mse(
         count = mask.float()
         loss = loss * count
     per_frame = loss.sum(dim=(1, 3, 4)) / (count.sum(dim=(1, 3, 4)) + 1e-6)
-    return per_frame.mean()
+    if frame_valid is None:
+        return per_frame.mean()
+    frame_valid = frame_valid.to(per_frame.dtype)
+    return (per_frame * frame_valid).sum() / frame_valid.sum()

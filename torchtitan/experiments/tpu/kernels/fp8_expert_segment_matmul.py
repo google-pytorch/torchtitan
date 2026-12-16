@@ -1185,25 +1185,54 @@ def _quantize_tokens_rowwise_jax(
     return x_q, x_scale.reshape(-1)
 
 
+# A separate op rather than a dtype argument, so the e4m3 op above (the
+# token all-gather's) keeps its exact registration and trace.
+@pallas.jax_op("tt_experts::quantize_tokens_rowwise_e5m2")
+def _quantize_tokens_rowwise_e5m2_jax(
+    x: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Row-wise absmax e5m2: ``(x_q [T, D] e5m2, scale [T] FP32)``."""
+    x_q, x_scale = _quantize(x, BWD_DTYPE, axis=1)
+    return x_q, x_scale.reshape(-1)
+
+
+# The FP8 formats `quantize_tokens_rowwise` takes: e4m3 for forward operands
+# (tokens), e5m2 for gradients (e.g. dY), as in the GEMMs above.
+_TOKEN_FP8_DTYPES = {
+    torch.float8_e4m3fn: (FWD_DTYPE, _quantize_tokens_rowwise_jax),
+    torch.float8_e5m2: (BWD_DTYPE, _quantize_tokens_rowwise_e5m2_jax),
+}
+
+
 def quantize_tokens_rowwise(
     x: torch.Tensor,
+    fp8_dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantizes ``x [T, D]`` row-wise to e4m3 ``[T, D]`` and FP32 scales ``[T]``.
+    """Quantizes ``x [T, D]`` row-wise to FP8 ``[T, D]`` and FP32 scales ``[T]``.
 
     Squeezes the trailing scale axis to 1D so an EP all-gather of scales avoids
-    TPU ``1 -> 128`` lane padding. The rows stay ``float8_e4m3fn`` through the
-    EP all-gather, the Ring-of-Experts row gather, and into the W1/W3 GEMM, as
-    the pre-quantized weights do (see the comment above). Uses the exact same
-    absmax formula as `_quantize(..., axis=1)` in W1/W3.
+    TPU ``1 -> 128`` lane padding. ``fp8_dtype`` is ``torch.float8_e4m3fn``
+    (tokens, the default) or ``torch.float8_e5m2`` (gradients, whose range
+    matters more than their precision), and the rows come back in it. The
+    e4m3 token rows stay ``float8_e4m3fn`` through the EP all-gather, the
+    Ring-of-Experts row gather, and into the W1/W3 GEMM, as the pre-quantized
+    weights do (see the comment above). Uses the exact same absmax formula as
+    `_quantize(..., axis=1)` in W1/W3.
     """
+    if fp8_dtype not in _TOKEN_FP8_DTYPES:
+        raise ValueError(
+            "quantize_tokens_rowwise takes torch.float8_e4m3fn or"
+            f" torch.float8_e5m2, got {fp8_dtype}"
+        )
+    jax_dtype, jax_quantize = _TOKEN_FP8_DTYPES[fp8_dtype]
     x_det = x.detach()
     if x_det.device.type == "tpu":
-        return _quantize_tokens_rowwise_jax(x_det.contiguous())
+        return jax_quantize(x_det.contiguous())
     x_f32 = x_det.float()
     amax = x_f32.abs().amax(dim=-1, keepdim=True)
-    fp8_max = float(jnp.finfo(FWD_DTYPE).max)
+    fp8_max = float(jnp.finfo(jax_dtype).max)
     scale = torch.clamp(amax / fp8_max, min=fp8_scale.MIN_SCALE)
-    return (x_f32 / scale).to(torch.float8_e4m3fn), scale.reshape(-1)
+    return (x_f32 / scale).to(fp8_dtype), scale.reshape(-1)
 
 
 @pallas.jax_op("tt_experts::pad_rows")

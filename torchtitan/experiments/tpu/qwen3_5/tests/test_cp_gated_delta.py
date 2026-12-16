@@ -966,12 +966,12 @@ class AllGatherReduceScatterGroupTest(absltest.TestCase):
     cp_mesh = types.SimpleNamespace(
         get_local_rank=lambda: 0, get_group=lambda: group
     )
-    module.parallelize(
-        types.SimpleNamespace(
-            cp_enabled=True,
-            get_optional_mesh=lambda name: cp_mesh if name == "cp" else None,
-        )
+    pdims = types.SimpleNamespace(
+        cp_enabled=True,
+        get_optional_mesh=lambda name: cp_mesh if name == "cp" else None,
     )
+    module._parallelize(pdims)
+    module.inner_gated_delta_net._parallelize(pdims)
     self.assertIsNone(
         cp_attention.spmd_mesh_group(cp_attention.MeshAxisName.CP)
     )

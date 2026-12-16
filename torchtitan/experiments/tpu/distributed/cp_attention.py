@@ -619,8 +619,8 @@ class UlyssesCPInnerAttention(_TPUCPInnerAttention):
       input_dict["attention_masks"] = attention_masks
     return input_dict
 
-  def parallelize(self, parallel_dims: Any) -> None:
-    super().parallelize(parallel_dims)  # pyrefly: ignore[missing-attribute]
+  def _parallelize(self, parallel_dims: Any) -> None:
+    super()._parallelize(parallel_dims)  # pyrefly: ignore[missing-attribute]
     if parallel_dims.cp_enabled:
       save_cp_mesh(self, parallel_dims)
 
@@ -712,7 +712,7 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
     self.set_local_attention(None)
 
   def _parallelize(self, parallel_dims: Any) -> None:
-    super()._parallelize(parallel_dims)  # pyrefly: ignore[missing-attribute]
+    super()._parallelize(parallel_dims)  # pyrefly: ignore[missing-attribute]  # pyrefly: ignore[missing-attribute]
     register_cp_rank_buffer(self, parallel_dims)
 
   def _init_self_buffers(

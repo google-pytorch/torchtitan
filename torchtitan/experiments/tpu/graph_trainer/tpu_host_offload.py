@@ -27,6 +27,7 @@ on device at once.
 
 import logging
 import operator
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -46,6 +47,9 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     LAYER_OUTPUT,
     REMAT_REGION,
 )
+
+if TYPE_CHECKING:
+    from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 
 logger = logging.getLogger(__name__)
 

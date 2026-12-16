@@ -2,12 +2,24 @@
 
 """Routes ``model.parallelize(...)`` through the TPU parallelization steps.
 
-Upstream models own their parallelization lifecycle (``BaseModel.parallelize``)
-and the training engine calls it right after it builds the model. The TPU
-recipes build upstream model classes, so the TPU steps around that lifecycle
-are installed on the built model instance here: the model patches
-(``workarounds.apply_patches``) and, for the regular trainer, the per-family
-wrappers that add ``spmd_safe``, SimpleFSDP and the TPU compile modes.
+Upstream #4810 moved parallelization ownership onto ``BaseModel.parallelize``
+and removed ``ModelSpec.parallelize_fn``. This file serves two roles:
+
+1. Pre-parallelize patching (all TPU models): ``install_tpu_parallelize`` runs
+   ``workarounds.apply_patches`` right before parallelization, outside the
+   meta-device context.
+2. Temporary regular-trainer bridge: ``TpuGraphTrainer`` models already use
+   ``TpuGraphTrainer*Model`` subclasses that override ``parallelize()``, whereas
+   the 5 regular-trainer families still instantiate upstream model classes.
+   ``tpu_parallelize_fn`` routes them to their existing TPU wrappers (and passes
+   ``tpu_compile_mode``) to avoid adding 5 new ``Tpu*Model`` subclasses here.
+
+TODO(jeremiahhsu): Remove ``tpu_parallelize_fn`` and ``_takes_tpu_compile_mode``
+once synced past upstream pytorch/torchtitan#4894 (``LocalCompileConfig`` for
+TPU compile options) and pytorch/torchtitan#5842 (``StorageShardingConfig`` /
+``parallelism.storage_sharding`` on ``ParallelismContext`` from #4905 for TPU
+parallelisms). Also move ``workarounds.apply_patches`` into a smaller
+pre-parallelize hook outside this file.
 """
 
 from collections.abc import Callable
@@ -21,8 +33,8 @@ def tpu_parallelize_fn(model: BaseModel) -> Callable[..., Any] | None:
   """Returns the regular-trainer TPU parallelize wrapper for ``model``, if any.
 
   The wrappers call back into the model class's ``parallelize``. Gemma4 owns
-  its TPU lifecycle in ``Gemma4Model.parallelize``; DeepSeek-V3, Flux and the
-  HF backend use their own ``parallelize`` unchanged.
+  its TPU lifecycle in ``Gemma4Model.parallelize``; Flux and the HF backend use
+  their own ``parallelize`` unchanged.
   """
   # pylint: disable=g-import-not-at-top
   from torchtitan.models.deepseek_v3 import DeepSeekV3Model

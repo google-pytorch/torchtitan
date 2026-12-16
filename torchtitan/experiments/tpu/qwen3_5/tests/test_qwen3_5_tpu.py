@@ -2701,14 +2701,15 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertNotIn(
         "xla_tpu_enable_latency_hiding_layer_scheduler", bal.libtpu_init_flags
     )
-    self.assertEqual(
-        cfg.libtpu_init_flags,
-        {
-            name: value
-            for name, value in sc_flags.libtpu_init_flags.items()
-            if name not in config_registry._397B_4K_SCAN_DROPPED_FLAGS
-        },
-    )
+    expected_flags = {
+        name: value
+        for name, value in sc_flags.libtpu_init_flags.items()
+        if name not in config_registry._397B_4K_SCAN_DROPPED_FLAGS
+    }
+    expected_flags[
+        "xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes"
+    ] = "65536"
+    self.assertEqual(cfg.libtpu_init_flags, expected_flags)
     experts = [
         e for _, e, _, _ in cfg.model_spec.model.traverse(TpuGroupedExperts.Config)
     ]

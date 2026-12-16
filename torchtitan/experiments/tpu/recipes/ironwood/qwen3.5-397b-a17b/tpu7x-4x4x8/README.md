@@ -34,9 +34,13 @@ and cluster setup, and the
   (`compile.scan_expert_all_gathers_under_attn = False`): anchoring under all
   3 GatedDeltaNet + 1 Splash layers per scan period adds ~100 ms/step on 397B.
 - **MaxText's SparseCore collective flags**, without the SparseCore
-  gather/scatter/sort offload settings, and with the latency-hiding layer
-  scheduler off (`xla_tpu_enable_latency_hiding_layer_scheduler`): 2% faster
-  at the same losses.
+  gather/scatter/sort offload settings, with the latency-hiding layer
+  scheduler off (`xla_tpu_enable_latency_hiding_layer_scheduler`, 2% faster
+  at the same losses), and with
+  `xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes = 65536` (so
+  128 KiB per-rank dense gradient shards at 256 chips / 512 ranks stay
+  offloaded to SparseCore instead of falling back to synchronous TensorCore
+  reduce-scatters, saving ~300 ms/step at 256 chips and neutral at 128 chips).
 - **Tokamax Splash Attention:** all 16 query heads per KV head stacked, fused
   backward kernel, `sa_block_q = 128`, KV/dKV blocks `1024`.
 

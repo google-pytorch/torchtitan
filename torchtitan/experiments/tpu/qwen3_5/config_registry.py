@@ -1062,6 +1062,13 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
     dispatcher.fuse_route_score_backward = False
   for name in _397B_4K_SCAN_DROPPED_FLAGS:
     cfg.libtpu_init_flags.pop(name, None)
+  # Lower the SparseCore reduce-scatter offload floor from 250 KB to 64 KiB:
+  # on 256 chips (512 ranks), 150 dense gradient shards (e.g. bf16[16,4096],
+  # 128 KiB) otherwise fall back to synchronous TensorCore reduce-scatters
+  # (+300 ms/step at 256c; neutral at 128c).
+  cfg.libtpu_init_flags[
+      "xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes"
+  ] = "65536"
   return cfg
 
 

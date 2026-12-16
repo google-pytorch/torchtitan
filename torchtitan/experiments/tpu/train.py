@@ -9,6 +9,7 @@
 import contextlib
 import dataclasses
 import json
+import logging
 from typing import Any, cast
 
 import os
@@ -17,6 +18,7 @@ import torch.distributed as dist
 from torchtitan.config.configurable import Configurable
 from torchtitan.experiments.tpu import gmain
 from torchtitan.experiments.tpu import goodput
+from torchtitan.experiments.tpu.checkpointer import mtc_dcp
 from torchtitan.experiments.tpu.components.grad_norm import CompiledGradNorm
 import torchtitan.experiments.tpu.profiling.profiler_workaround as profiler_workaround
 import torchtitan.experiments.tpu.deepseek_v3   # trigger model registration
@@ -33,8 +35,10 @@ import torchtitan.experiments.tpu.qwen3_5  # trigger model registration
 import torchtitan.experiments.tpu.qwen3_8  # trigger model registration
 import torchtitan.experiments.tpu.tpu_job_config as tpu_job_config_module
 from torchtitan.experiments.tpu.utils import with_split_optimizers_by_mesh
-from torchtitan.tools.logging import init_logger, logger
+from torchtitan.observability.logging import init_logger
 import torchtitan.train
+
+logger = logging.getLogger(__name__)
 
 
 class TPUTrainer(torchtitan.train.Trainer):
@@ -69,13 +73,34 @@ class TPUTrainer(torchtitan.train.Trainer):
     # runs this hook before it builds the LR schedulers.
     model_spec = getattr(job_config, "model_spec", None)
     if model_spec is not None:
+      # TODO(#195): remove TpuPackedFeedForward and this converter call.
+      # Upstream pytorch/torchtitan#4808 stores w13 stacked as [2, F, D] with
+      # contiguous gate/up halves, which lands with PR #195; re-check dense
+      # step time there before deleting.
+      from torchtitan.experiments.tpu.components.ffn import TpuPackedFeedForwardConverter  # pylint: disable=g-import-not-at-top
+
+      parallelism = getattr(job_config, "parallelism", None)
+      tp_degree = (
+          max(1, parallelism.tensor_parallel_degree)
+          if parallelism is not None
+          else 1
+      )
+      model = (
+          TpuPackedFeedForwardConverter.Config(tp_degree=tp_degree)
+          .build()
+          .convert(model_spec.model)
+      )
       job_config.model_spec = dataclasses.replace(
           model_spec,
+          model=model,
           post_optimizer_build_fn=with_split_optimizers_by_mesh(
               model_spec.post_optimizer_build_fn
           ),
       )
-    super().__init__(job_config)
+    with mtc_dcp.defer_checkpointer_if_mtc(job_config) as mtc_enabled:
+      super().__init__(job_config)
+    if mtc_enabled:
+      mtc_dcp.build_trainer_mtc_checkpointer(self)
 
     self._compiled_grad_norm: CompiledGradNorm | None = None
     if isinstance(job_config, tpu_job_config_module.TPUTrainerConfig):
@@ -287,6 +312,8 @@ def start_trainer(
     # FluxTrainer owns a separate train_step and bypasses the TPU integration.
     if train_config.compile.compile_grad_norm:
       raise ValueError("compile.compile_grad_norm does not support FluxTrainer")
+    if train_config.mtc.enable:
+      raise ValueError("Multi-Tier Checkpointing does not support FluxTrainer")
     from torchtitan.models.flux.trainer import FluxTrainer
     _apply_flux_img_size(train_config)
     trainer_cls = FluxTrainer

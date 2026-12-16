@@ -21,7 +21,7 @@ from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch.multiprocessing as mp
-from torchtitan.components import metrics
+from torchtitan.observability import metrics
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
 import torchtitan.experiments.tpu.train
 

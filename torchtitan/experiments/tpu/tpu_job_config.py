@@ -4,9 +4,10 @@ import dataclasses
 from typing import Literal
 
 import torchtitan.config
-from torchtitan.experiments.tpu.goodput import config as goodput_config
 from torchtitan.experiments.tpu import tpu_flags
+from torchtitan.experiments.tpu.checkpointer import mtc_config
 from torchtitan.experiments.tpu.distributed.cp_attention import validate_tpu_context_parallel
+from torchtitan.experiments.tpu.goodput import config as goodput_config
 import torchtitan.trainer
 
 
@@ -77,6 +78,25 @@ class TPUConfig:
   ep_roe_3d_tokens: bool | None = None
   # Override the Ring-of-Experts gather-reduce token block size.
   ep_roe_reduce_block_size: int | None = None
+  # True carries the routes' scores through the Ring-of-Experts routing sort
+  # instead of index-gathering the window's scores (see
+  # `TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales`).
+  ep_roe_sorted_row_scales: bool | None = None
+  # True selects every router's top-k scores with VPU masks in both passes
+  # instead of an index gather (`TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd`).
+  ep_router_vpu_gather: bool | None = None
+  # True quantizes tokens row-wise to e4m3 + FP32 scale before the
+  # Ring-of-Experts all-gather and feeds them directly to FP8 experts.
+  ep_quantize_token_all_gather: bool | None = None
+  # TpuGraphTrainer only. True logs each MoE layer's required EP capacity
+  # factor on every metrics step: the smallest `ep_capacity_factor` that would
+  # have dropped no route in that step. That is the most-loaded token chunk's
+  # routes to one rank's experts over the chunk's balanced share `T * top_k`,
+  # maxed over the ranks, before Ring-of-Experts rounds the buffer up to 1024
+  # rows. Works dropless too, so a dropless run shows how often a capped
+  # buffer would overflow. Not an `ep_*` field: those configure the EP layers
+  # (`use_expert_parallel_from_config`), and this only logs.
+  log_required_ep_capacity_factor: bool = False
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]
@@ -382,6 +402,9 @@ class TPUTrainerConfig(BaseTPUTrainerConfig):
   goodput: goodput_config.GoodputConfig = dataclasses.field(
       default_factory=goodput_config.GoodputConfig
   )
+  mtc: mtc_config.MTCConfig = dataclasses.field(
+      default_factory=mtc_config.MTCConfig
+  )
 
   def __post_init__(self):
     super(TPUTrainerConfig, self).__post_init__()
@@ -413,3 +436,4 @@ class TPUTrainerConfig(BaseTPUTrainerConfig):
     # configuration (i.e. --job.dump_folder=...) to override this parameter.
     if not self.dump_folder:
       self.dump_folder = "/tmp/outputs"
+    self.mtc.validate(self.checkpoint, parallelism_config=self.parallelism)

@@ -28,6 +28,7 @@ gets one bucket. Each bucket is issued right after its last input.
 from __future__ import annotations
 
 import contextlib
+import logging
 import operator
 from collections import defaultdict
 
@@ -39,7 +40,8 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     _get_layer_id,
     _is_backward_node,
 )
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 
 _REDUCE_SCATTER = torch.ops._c10d_functional.reduce_scatter_tensor.default

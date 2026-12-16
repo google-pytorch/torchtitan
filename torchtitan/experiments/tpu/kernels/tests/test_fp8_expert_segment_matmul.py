@@ -432,17 +432,27 @@ class Fp8ExpertSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
             q2.cpu().float(), want_q2.cpu().float(), rtol=0, atol=0
         )
 
-    @parameterized.parameters(False, True)
-    def test_prequantized_weights_match(self, fused_lhs_quant):
+    @parameterized.product(
+        fused_lhs_quant=(False, True), with_row_scale=(False, True)
+    )
+    def test_prequantized_weights_match(self, fused_lhs_quant, with_row_scale):
+        # with_row_scale covers the scale_before_down_proj path, where the
+        # prequantized W2 goes through `_fp8_swiglu_rs_pre_fwd`.
         lhs, rhs_a, dout, sizes = self._operands(k=512)
         rhs_b = rhs_a.flip(0) * 0.5
         w2 = rhs_a.transpose(1, 2).contiguous()[:, :256] * 0.5
         dev = self.accelerator_device
         dout2 = torch.randn(lhs.shape[0], w2.shape[-1], dtype=torch.bfloat16)
+        scores = torch.rand(lhs.shape[0], dtype=torch.float32) + 0.25
 
         def run(prequantize):
             x, a, b, w = self._to_dev(lhs, rhs_a, rhs_b, w2, grad=True)
+            inputs = [x, a, b, w]
             kwargs13, kwargs2 = {}, {}
+            if with_row_scale:
+                (rs,) = self._to_dev(scores, grad=True)
+                inputs.append(rs)
+                kwargs2["row_scale"] = rs
             if prequantize:
                 # One rank: the "all-gather" is the identity.
                 q13, s13 = fp8_esm.prequantize_weight_shard(
@@ -451,7 +461,7 @@ class Fp8ExpertSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
                 q2, s2 = fp8_esm.prequantize_weight_shard(w, lambda t: t)
                 self.assertEqual(q13.dtype, torch.float8_e4m3fn)
                 kwargs13 = dict(rhs_q=q13, rhs_scale=s13)
-                kwargs2 = dict(rhs_q=q2, rhs_scale=s2)
+                kwargs2.update(rhs_q=q2, rhs_scale=s2)
             gate_up = fp8_esm.fp8_paired_segment_matmul_pallas_2d(
                 x,
                 a,
@@ -465,7 +475,7 @@ class Fp8ExpertSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
             out = fp8_esm.fp8_swiglu_segment_matmul_pallas_2d(
                 gate_up, w, sizes.to(dev), **kwargs2, **_TILINGS
             )
-            grads = torch.autograd.grad(out, (x, a, b, w), dout2.to(dev))
+            grads = torch.autograd.grad(out, inputs, dout2.to(dev))
             return out, grads
 
         with _skip_if_no_fp8_mxu(self):
@@ -475,6 +485,56 @@ class Fp8ExpertSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
         # FP8 weight as quantizing the gathered weight.
         torch.testing.assert_close(out.cpu(), want.cpu(), rtol=0, atol=0)
         for got, ref in zip(grads, want_grads):
+            torch.testing.assert_close(got.cpu(), ref.cpu(), rtol=0, atol=0)
+
+    @parameterized.parameters(False, True)
+    def test_float8_token_rows_match_quantizing_in_op(self, prequantize_weights):
+        """``float8_e4m3fn`` rows quantized before the token all-gather.
+
+        `quantize_tokens_rowwise` gives e4m3 rows that stay e4m3, also through
+        `pad_fp8_rows` (the experts pad them to the M tiles), and the paired
+        GEMM on them matches quantizing the BF16 rows in the op bit for bit,
+        with and without pre-quantized weights.
+        """
+        lhs, rhs_a, _, sizes = self._operands(k=512)
+        rhs_b = rhs_a.flip(0) * 0.5
+        m, pad = lhs.shape[0], 128
+        dev = self.accelerator_device
+        dout = torch.randn(m + pad, 2 * rhs_a.shape[-1], dtype=torch.bfloat16)
+
+        def run(pre_lhs):
+            x, a, b = self._to_dev(
+                F.pad(lhs, (0, 0, 0, pad)), rhs_a, rhs_b, grad=True
+            )
+            kwargs = {}
+            if prequantize_weights:
+                # One rank: the "all-gather" is the identity.
+                q, scale = fp8_esm.prequantize_weight_shard(
+                    torch.cat([a, b], dim=-1), lambda t: t
+                )
+                kwargs.update(rhs_q=q, rhs_scale=scale)
+            if pre_lhs:
+                x_q, x_scale = fp8_esm.quantize_tokens_rowwise(x[:m])
+                self.assertEqual(x_q.dtype, torch.float8_e4m3fn)
+                x_q = fp8_esm.pad_fp8_rows(x_q, pad)
+                self.assertEqual(x_q.dtype, torch.float8_e4m3fn)
+                self.assertEqual(tuple(x_q.shape), (m + pad, lhs.shape[1]))
+                x_scale = F.pad(x_scale.reshape(-1, 1), (0, 0, 0, pad))
+                kwargs.update(lhs_q=x_q, lhs_scale=x_scale)
+            out = fp8_esm.fp8_paired_segment_matmul_pallas_2d(
+                x, a, b, sizes.to(dev), split=False, **kwargs, **_TILINGS
+            )
+            grads = torch.autograd.grad(out, (x, a, b), dout.to(dev))
+            return out, grads
+
+        out, grads = run(pre_lhs=True)
+        want, want_grads = run(pre_lhs=False)
+        # Rows past sum(sizes) are undefined in the output and dInput.
+        torch.testing.assert_close(out.cpu()[:m], want.cpu()[:m], rtol=0, atol=0)
+        torch.testing.assert_close(
+            grads[0].cpu()[:m], want_grads[0].cpu()[:m], rtol=0, atol=0
+        )
+        for got, ref in zip(grads[1:], want_grads[1:]):
             torch.testing.assert_close(got.cpu(), ref.cpu(), rtol=0, atol=0)
 
 

@@ -19,6 +19,7 @@ graph.
 """
 
 import dataclasses
+import logging
 import math
 import os
 from typing import Any
@@ -35,8 +36,7 @@ from torch import nn
 from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.distributed.tensor.placement_types import _StridedShard
 
-from torchtitan.tools.logging import logger
-
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "ScanFSDPSpec",

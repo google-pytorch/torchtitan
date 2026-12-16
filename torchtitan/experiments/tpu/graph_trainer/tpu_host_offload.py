@@ -25,6 +25,7 @@ first backward user, which is the backward scan node, so all rows would land
 on device at once.
 """
 
+import logging
 import operator
 
 import torch
@@ -45,7 +46,8 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     LAYER_OUTPUT,
     REMAT_REGION,
 )
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 _SCAN_HOP = torch.ops.higher_order.scan
 # The ``compile.scan_offload`` name of the saved carry.

@@ -7,6 +7,7 @@
 """Configuration and validation owned by TPU GraphTrainer."""
 
 import dataclasses
+import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -41,7 +42,8 @@ from torchtitan.experiments.tpu.components.layer_loop import builds_layer_loop
 from torchtitan.experiments.tpu.components.remat_regions import LAYER_OUTPUT
 
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
   from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
@@ -304,6 +306,20 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # With the above: split a layer's all-gather bucket into buckets of at most
   # this many gathered bytes; 0 = one bucket.
   scan_bucket_all_gather_max_bucket_bytes: int = 512 * 1024**2
+  # ``aot_fx_trace`` only: how many distinct step input signatures (pytree
+  # structure plus tensor shapes / dtypes and non-tensor values) to trace,
+  # compile and keep. XLA compiles static shapes, so each signature is its own
+  # executable. 1 keeps single-shape behavior and rejects a new shape; callers
+  # with a few shape buckets (e.g. RL micro-batch lengths) raise it. Non-tensor
+  # input values count too: each distinct value is a separate graph. Each new
+  # signature is traced and compiled lazily at the first step that needs it,
+  # so that step stalls for a full trace + XLA compile, and a cap that is too
+  # low fails only when that signature first appears.
+  # With optimizer_compile='in_graph', each traced shape recompiles the
+  # optimizer; prefer 'separate_graph' for many shapes.
+  # TODO: optionally warm the cache at init from caller-provided example inputs
+  # (see TpuGraphTrainer._select_active_trace).
+  max_traced_shapes: int = 1
   # With scan: join each layer's MoE expert weight all-gathers with its
   # preceding GDN/Splash output via an optimization barrier so the gathers
   # overlap with attention/GDN compute.
@@ -387,6 +403,24 @@ def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
     raise ValueError(
         "fsdp all-reduce-plus-slice currently requires full-world FSDP "
         "with DP-replicate/TP/CP/PP/EP degrees all equal to 1"
+    )
+
+def _validate_max_traced_shapes(config: "TpuGraphTrainer.Config") -> None:
+  compile_config = config.compile
+  if compile_config.max_traced_shapes < 1:
+    raise ValueError(
+        "compile.max_traced_shapes must be >= 1, got "
+        f"{compile_config.max_traced_shapes}"
+    )
+  if compile_config.precompile_artifact_dir and compile_config.max_traced_shapes > 1:
+    # TODO: allow this once a precompile artifact records the input signature
+    # it was traced for, so each cache miss loads only a matching artifact and
+    # traces other signatures in-process (google-pytorch/torchtitan#335). Then
+    # store one artifact per trace cache key, plus the compiled TPU executable,
+    # so restarts skip the XLA compile as well.
+    raise ValueError(
+        "compile.max_traced_shapes > 1 does not support "
+        "compile.precompile_artifact_dir"
     )
 
 
@@ -602,6 +636,7 @@ def apply_tpu_graph_trainer_model_transforms(
   """
   _validate_fsdp_allreduce_slice(config)
   _validate_graph_split(config)
+  _validate_max_traced_shapes(config)
   _validate_dual_sc_collectives(config)
 
   compile_config = config.compile
@@ -743,6 +778,25 @@ def apply_tpu_graph_trainer_model_transforms(
     raise ValueError(
         "compile.scan_expert_all_gathers_under_attn requires "
         "--compile.use-scan-layers and compile.enable_passes"
+    )
+
+  # Under scan layers, use TpuSingleProjPackedFeedForward (one w13 GEMM over
+  # contiguous [w1; w3] rows + output chunk) instead of splitting w13.weight
+  # into two F.linears, which regressed scan step time. Non-scan keeps the
+  # two-projection TpuPackedFeedForward.
+  # TODO(#195): remove TpuPackedFeedForward and this converter call.
+  if config.model_spec is not None:
+    from torchtitan.experiments.tpu.components.ffn import TpuPackedFeedForwardConverter  # pylint: disable=g-import-not-at-top
+
+    tp_degree = max(1, config.parallelism.tensor_parallel_degree)
+    config.model_spec = dataclasses.replace(
+        config.model_spec,
+        model=TpuPackedFeedForwardConverter.Config(
+            tp_degree=tp_degree,
+            single_projection=compile_config.use_scan_layers,
+        )
+        .build()
+        .convert(config.model_spec.model),
     )
 
   if not compile_config.use_scan_layers:

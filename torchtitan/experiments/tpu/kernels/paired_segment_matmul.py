@@ -17,6 +17,8 @@ is 105 MB) it tiles K with ``tgmm_tile_k``; the K slabs are independent, each
 re-reads the dOutput rows once.
 """
 
+import logging
+
 import jax
 import jax.numpy as jnp
 import torch
@@ -28,7 +30,8 @@ from jax.experimental.pallas.ops.tpu.megablox.gmm import gmm as megablox_gmm
 from torch_tpu._internal import pallas
 from torchtitan.experiments.tpu.kernels import pallas_vmem
 from torchtitan.experiments.tpu.kernels.pallas_naming import call_named
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 
 # Keep the paired kernel on MegaBlox's exact metadata and boundary-mask

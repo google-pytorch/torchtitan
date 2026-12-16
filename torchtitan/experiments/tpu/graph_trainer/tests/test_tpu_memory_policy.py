@@ -77,108 +77,24 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     local_reorder,
     stable_grouped_reduce,
 )
+from torchtitan.experiments.tpu.graph_trainer.tests.fake_splash_ops import (
+    _splash_cores,
+)
+from torchtitan.models.common.activation import Softmax
 from torchtitan.models.common.linear import RouterGateLinear
 from torchtitan.models.common.moe import TokenChoiceTopKRouter
+from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
 
 _TOKENS = 8
 _DIM = 8
 _EXPERTS = 4
 _TOP_K = 2
-_HEADS = 2
 
 
 def _parallelism(reshard_after_forward: str) -> SimpleNamespace:
     return SimpleNamespace(
         fsdp_reshard_after_forward=reshard_after_forward,
         pipeline_parallel_degree=1,
-    )
-
-
-def _register_splash_like_op(name: str, model_layout: bool):
-    """Register ``pallas::<name>``: (q, k, v) -> (output, LSE), like Splash.
-
-    Like the real kernels, backward is a separate op that reads the saved
-    output and LSE. The LSE is (batch, heads, seq); the output keeps the
-    input layout, which is (batch, heads, seq, dim) for stock Splash and
-    (batch, seq, heads, dim) for Tokamax.
-    """
-
-    def lse_of(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
-        lse = (q.float() * k.float()).sum(-1)
-        return lse.transpose(1, 2).contiguous() if model_layout else lse
-
-    @torch.library.custom_op(f"pallas::{name}", mutates_args=())
-    def forward(
-        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return q * k + v, lse_of(q, k)
-
-    @forward.register_fake
-    def _(q, k, v):
-        return torch.empty_like(q), lse_of(q, k)
-
-    backward_name = name.replace("_fwd", "_bwd")
-
-    @torch.library.custom_op(f"pallas::{backward_name}", mutates_args=())
-    def backward_op(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        output: torch.Tensor,
-        lse: torch.Tensor,
-        grad_output: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        del v, output, lse
-        return grad_output * k, grad_output * q, grad_output.clone()
-
-    @backward_op.register_fake
-    def _(q, k, v, output, lse, grad_output):
-        return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-
-    def setup_context(ctx, inputs, output):
-        ctx.save_for_backward(*inputs, *output)
-
-    def backward(ctx, grad_output, grad_lse):
-        del grad_lse
-        return backward_op(*ctx.saved_tensors, grad_output)
-
-    forward.register_autograd(backward, setup_context=setup_context)
-    return forward
-
-
-_STOCK_STYLE_SPLASH = _register_splash_like_op(
-    "splash_attn_fwd_0123456789abcdef", model_layout=False
-)
-# Same stock-style name pattern; returns Tokamax's model layout.
-_MODEL_LAYOUT_SPLASH = _register_splash_like_op(
-    "splash_attn_fwd_fedcba9876543210", model_layout=True
-)
-
-
-class _SplashCore:
-    """Calls a Splash-like op the way ``layers.N.attention`` does."""
-
-    def __init__(self, op, model_layout: bool) -> None:
-        self.op = op
-        self.model_layout = model_layout
-
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        tokens, dim = x.shape
-        heads = x.reshape(1, tokens, _HEADS, dim // _HEADS)
-        if not self.model_layout:
-            heads = heads.transpose(1, 2)
-        output, _ = self.op(heads, heads * 0.5, heads)
-        if not self.model_layout:
-            output = output.transpose(1, 2)
-        return output.reshape(tokens, dim)
-
-
-def _splash_cores():
-    """Layers 0 and 2 use kernel layout, layer 1 model layout."""
-    return (
-        _SplashCore(_STOCK_STYLE_SPLASH, model_layout=False),
-        _SplashCore(_MODEL_LAYOUT_SPLASH, model_layout=True),
-        _SplashCore(_STOCK_STYLE_SPLASH, model_layout=False),
     )
 
 
@@ -219,15 +135,23 @@ def _router(num_expert_groups: int | None) -> TokenChoiceTopKRouter:
     """Upstream's router: softmax top-2 of 4 experts, optionally in 2 groups.
 
     With groups, the router keeps the best of 2 groups and then takes the
-    top-2 of its experts, so it runs three top-ks in all.
+    top-2 of its experts, so it runs three top-ks in all. Upstream aa41c3de
+    moved node-limited routing to ``DeepSeekV3Router``.
     """
-    return TokenChoiceTopKRouter.Config(
+    if num_expert_groups is None:
+        return TokenChoiceTopKRouter.Config(
+            num_experts=_EXPERTS,
+            gate=RouterGateLinear.Config(in_features=_DIM, out_features=_EXPERTS),
+            top_k=_TOP_K,
+            score_func=Softmax.Config(),
+        ).build()
+    return DeepSeekV3Router.Config(
         num_experts=_EXPERTS,
         gate=RouterGateLinear.Config(in_features=_DIM, out_features=_EXPERTS),
         num_expert_groups=num_expert_groups,
-        num_limited_groups=None if num_expert_groups is None else 1,
+        num_limited_groups=1,
         top_k=_TOP_K,
-        score_func="softmax",
+        score_func=Softmax.Config(),
     ).build()
 
 
@@ -856,13 +780,62 @@ class TestSplashAttentionRegion(unittest.TestCase):
         for name, expected in (
             ("pallas::splash_attn_fwd_0123456789abcdef", True),
             ("pallas::tokamax_splash_attn_fwd", True),
+            ("pallas::mla_splash_attn_fwd", True),
+            ("pallas::mla_splash_attn_fwd_fp8_output", True),
             ("pallas::splash_attn_bwd_0123456789abcdef", False),
             ("pallas::tokamax_splash_attn_bwd", False),
+            ("pallas::mla_splash_attn_bwd", False),
+            ("pallas::mla_splash_attn_bwd_fp8_output", False),
+            ("pallas::mla_splash_attn_output", False),
             ("pallas::splash_attn_fwd_0123", False),
             ("other::tokamax_splash_attn_fwd", False),
         ):
             with self.subTest(name=name):
                 self.assertEqual(is_splash_forward_op_name(name), expected)
+
+    def test_mla_output_and_lse_shapes(self) -> None:
+        from torchtitan.experiments.tpu.graph_trainer import (
+            tpu_memory_policy as policy_lib,
+        )
+
+        # The MLA kernel: output (batch, seq, heads * 128), LSE (batch, heads, 1, seq).
+        output = torch.empty(2, 8, 4 * 128, dtype=torch.bfloat16, device="meta")
+        lse = torch.empty(2, 4, 1, 8, dtype=torch.float32, device="meta")
+        self.assertTrue(policy_lib._is_splash_output((output, lse)))
+        # Batch, seq or the singleton dim does not match the output.
+        for shape in ((1, 4, 1, 8), (2, 4, 1, 16), (2, 4, 8, 1)):
+            with self.subTest(lse_shape=shape):
+                lse = torch.empty(shape, dtype=torch.float32, device="meta")
+                self.assertFalse(policy_lib._is_splash_output((output, lse)))
+
+    def test_mla_fp8_output_shapes(self) -> None:
+        from torchtitan.experiments.tpu.graph_trainer import (
+            tpu_memory_policy as policy_lib,
+        )
+
+        # save_output_fp8: e4m3 o as int8 (batch, seq, heads * 128), FP32
+        # scales (batch, seq, heads, 1), LSE (batch, heads, 1, seq).
+        o_q = torch.empty(2, 8, 4 * 128, dtype=torch.int8, device="meta")
+        o_scale = torch.empty(2, 8, 4, 1, dtype=torch.float32, device="meta")
+        lse = torch.empty(2, 4, 1, 8, dtype=torch.float32, device="meta")
+        value = (o_q, o_scale, lse)
+        self.assertTrue(policy_lib._is_fp8_output_splash_output(value))
+        self.assertFalse(policy_lib._is_splash_output(value))
+        # A wrong dtype, scales / LSE for another batch or seq, or an o width
+        # other than heads * 128.
+        bad = {
+            "bf16_o": (o_q.to(torch.bfloat16), o_scale, lse),
+            "bf16_scale": (o_q, o_scale.to(torch.bfloat16), lse),
+            "bf16_lse": (o_q, o_scale, lse.to(torch.bfloat16)),
+            "width": (o_q[..., : 4 * 64], o_scale, lse),
+            "scale_seq": (o_q, o_scale[:, :4], lse),
+            "lse_batch": (o_q, o_scale, lse[:1]),
+            "one_scale_per_token": (o_q, o_scale[:, :, :1], lse),
+            "lse_not_singleton": (o_q, o_scale, lse.expand(2, 4, 2, 8)),
+        }
+        for name, value in bad.items():
+            with self.subTest(case=name):
+                self.assertFalse(policy_lib._is_fp8_output_splash_output(value))
 
     def test_selects_both_layouts_once_per_layer(self) -> None:
         torch.manual_seed(0)
@@ -902,6 +875,34 @@ class TestSplashAttentionRegion(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "does not return"):
             select_splash_attention(gm)
+
+    def test_selects_fp8_output_splash(self) -> None:
+        # Unrolled tpu_selective: a Splash forward returning the MLA kernel's
+        # save_output_fp8 (e4m3 o, scales, LSE) triple is saved. The selector
+        # checks the value, not which Splash op returned it, so the test op
+        # stands in for pallas::mla_splash_attn_fwd_fp8_output (needs torch_tpu).
+        o_q = torch.empty(2, 8, 4 * 128, dtype=torch.int8, device="meta")
+        o_scale = torch.empty(2, 8, 4, 1, dtype=torch.float32, device="meta")
+        lse = torch.empty(2, 4, 1, 8, dtype=torch.float32, device="meta")
+        for name, value, selected in (
+            ("fp8_output", (o_q, o_scale, lse), True),
+            ("bf16_scale", (o_q, o_scale.to(torch.bfloat16), lse), False),
+        ):
+            with self.subTest(case=name):
+                graph = torch.fx.Graph()
+                x = graph.placeholder("x")
+                splash = graph.call_function(
+                    torch.ops.pallas.splash_attn_fwd_0123456789abcdef.default,
+                    args=(x, x, x),
+                )
+                splash.meta["val"] = value
+                graph.output(splash)
+                gm = torch.fx.GraphModule(nn.Module(), graph)
+                if selected:
+                    self.assertEqual(select_splash_attention(gm), [splash])
+                else:
+                    with self.assertRaisesRegex(ValueError, "does not return"):
+                        select_splash_attention(gm)
 
     def test_gated_delta_save_region(self) -> None:
         from torchtitan.experiments.tpu.graph_trainer import (
@@ -1050,17 +1051,6 @@ class TestRoeRoutingRegion(unittest.TestCase):
         with_roe = select_saves(traced.gm, regions, {})
         self.assertEqual(with_roe, roe_nodes)
 
-
-
-class TestFusedGdnPrefix(unittest.TestCase):
-    """Fused Conv1D+GDN custom ops match ``is_gated_delta_op``."""
-
-    def test_fused_conv1d_gdn_prefix_registered(self):
-        from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
-            GATED_DELTA_OP_PREFIXES,
-        )
-
-        self.assertIn("tt_qwen35::fused_conv1d_gdn_", GATED_DELTA_OP_PREFIXES)
 
 if __name__ == "__main__":
     absltest.main()

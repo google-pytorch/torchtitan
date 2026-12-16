@@ -45,13 +45,14 @@ def cpu_reference_config(cfg):
   """Single-device CPU reference: EP = 1 (the device run's EP is kept in args).
 
   Also runs the experts on native ``torch._grouped_mm``: the Pallas grouped
-  matmuls are TPU-only.
+  matmuls (and their FP8 variant) are TPU-only.
   """
   cfg.parallelism.expert_parallel_degree = 1
   for _, experts, _, _ in cfg.model_spec.model.traverse(
       TpuGroupedExperts.Config
   ):
     experts.use_pallas_grouped_mm = False
+    experts.use_fp8_grouped_mm = False
   return cfg
 
 

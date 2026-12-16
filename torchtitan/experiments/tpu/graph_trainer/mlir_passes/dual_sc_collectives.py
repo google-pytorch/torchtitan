@@ -94,13 +94,14 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 import json
+import logging
 import math
 import re
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from torchtitan.tools.logging import logger
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
   from torchtitan.experiments.tpu.graph_trainer.config import (
@@ -244,6 +245,13 @@ def _attr_to_str(ir, attr) -> str:
     return str(attr)
 
 
+_SHARDING_ATTR_NAMES = (
+    "mhlo.sharding",
+    "sdy.sharding",
+    "sdy.sharding_per_value",
+)
+
+
 def _attr_has_explicit_sharding(ir, attr_name: str, attr) -> bool:
   """Returns True if a sharding attribute encodes explicit device assignments."""
   if attr_name == "mhlo.sharding":
@@ -269,8 +277,13 @@ def _find_unremapped_device_id_dependency_ir(
         ) or _CUSTOM_CALL_DEVICE_ATTR_RE.search(_attr_to_str(ir, attr)):
           return f"custom_call:{attr_name}"
 
-    for attr_name, attr in _iter_op_attributes(op):
-      if _attr_has_explicit_sharding(ir, attr_name, attr):
+    # Look up the sharding attributes by name instead of iterating all of
+    # them: reading every attribute casts large constants too, and the
+    # bindings cannot cast complex ones (e.g. a RoPE ``freqs_cis`` buffer).
+    for attr_name in _SHARDING_ATTR_NAMES:
+      if attr_name in op.attributes and _attr_has_explicit_sharding(
+          ir, attr_name, op.attributes[attr_name]
+      ):
         return f"attr:{attr_name}"
 
     for array_attr_name in ("arg_attrs", "res_attrs"):

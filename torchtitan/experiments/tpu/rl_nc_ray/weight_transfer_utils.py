@@ -23,6 +23,8 @@ from torch.distributed.tensor import DTensor, Replicate
 import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
 
+from torchtitan.experiments.tpu.utils import merge_into_fused_parameters
+
 logger = logging.getLogger(__name__)
 
 # --- GLOBAL CONFIGURATION / CONSTANTS ---
@@ -489,12 +491,9 @@ def load_weights_on_driver(vllm_model, state_dict_data: dict) -> None:
     if tok_key and not lm_key:
         state_dict[tok_key.replace("tok_embeddings", "lm_head")] = state_dict[tok_key]
 
-    # Merge QKV weights for FusedQKVLinear modules
-    from torchtitan.models.common.attention import FusedQKVLinear
-    for name, module in vllm_model.model.named_modules():
-        if isinstance(module, FusedQKVLinear):
-            prefix = name + "." if name else ""
-            FusedQKVLinear._merge_qkv_on_load(module, state_dict, prefix)
+    # Merge logical wq/wk/wv and w1/w3 entries into the fused parameters
+    # (wqkv, w13), as load_initial_hf_weights_on_cpu does.
+    state_dict = merge_into_fused_parameters(vllm_model.model, state_dict)
 
     target_sd = dict(vllm_model.named_parameters())
     

@@ -6,6 +6,7 @@
 
 """TPU-only GraphTrainer memory policies."""
 
+import logging
 import operator
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -42,7 +43,8 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     MOE_ROUTING,
     REMAT_REGION,
 )
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -171,9 +173,12 @@ ROUTING_REGION = SaveRegion(name=MOE_ROUTING, select=select_routing)
 # (``kernels/splash_attention.py``) registers one op per kernel configuration,
 # ``pallas::splash_attn_fwd_<16 hex digits>``; Tokamax Splash
 # (``kernels/tokamax_splash_attention.py``) registers
-# ``pallas::tokamax_splash_attn_fwd``.
+# ``pallas::tokamax_splash_attn_fwd``; the DeepSeek MLA kernel
+# (``kernels/mla_attention.py``) registers ``pallas::mla_splash_attn_fwd``, and
+# ``pallas::mla_splash_attn_fwd_fp8_output`` when o is kept in e4m3.
 _SPLASH_FORWARD_OP_NAME = re.compile(
-    r"pallas::(?:splash_attn_fwd_[0-9a-f]{16}|tokamax_splash_attn_fwd)"
+    r"pallas::(?:splash_attn_fwd_[0-9a-f]{16}|tokamax_splash_attn_fwd"
+    r"|mla_splash_attn_fwd(?:_fp8_output)?)"
 )
 
 
@@ -188,16 +193,54 @@ def _is_splash_forward_op(target: object) -> bool:
     )
 
 
-def _is_splash_output(value: object) -> bool:
-    """Whether ``value`` is a (4-D BF16 output, 3-D FP32 LSE) pair.
+def _is_fp8_output_splash_output(value: object) -> bool:
+    """Whether ``value`` is the MLA kernel's (e4m3 o, scales, LSE) triple.
 
-    The LSE is (batch, heads, seq) for both kernels. Stock Splash returns the
-    output in kernel layout (batch, heads, seq, head_dim); Tokamax returns it
-    in model layout (batch, seq, heads, head_dim).
+    ``kernels/mla_attention.py``: o ``[B, S, H * 128]`` as int8 bits, FP32
+    scales ``[B, S, H, 1]`` and FP32 LSE ``[B, H, 1, S]``.
+    """
+    if not (isinstance(value, (tuple, list)) and len(value) == 3):
+        return False
+    if not all(isinstance(v, torch.Tensor) for v in value):
+        return False
+    o_q, o_scale, lse = value
+    if not (o_q.ndim == 3 and o_scale.ndim == 4 and lse.ndim == 4):
+        return False
+    batch, seq, width = o_q.shape
+    heads = lse.shape[1]
+    return (
+        o_q.dtype == torch.int8
+        and o_scale.dtype == torch.float32
+        and lse.dtype == torch.float32
+        and tuple(o_scale.shape) == (batch, seq, heads, 1)
+        and tuple(lse.shape) == (batch, heads, 1, seq)
+        and width == heads * 128
+    )
+
+
+def _is_splash_output(value: object) -> bool:
+    """Whether ``value`` is a Splash (BF16 output, FP32 LSE) pair.
+
+    Stock and Tokamax Splash: 4-D output and (batch, heads, seq) LSE. Stock
+    Splash returns the output in kernel layout (batch, heads, seq, head_dim);
+    Tokamax returns it in model layout (batch, seq, heads, head_dim). The MLA
+    kernel returns (batch, seq, heads * head_dim) and a (batch, heads, 1, seq)
+    LSE.
     """
     if not (isinstance(value, (tuple, list)) and len(value) == 2):
         return False
     output, lse = value
+    if (
+        isinstance(output, torch.Tensor)
+        and isinstance(lse, torch.Tensor)
+        and output.ndim == 3
+        and lse.ndim == 4
+        and output.dtype == torch.bfloat16
+        and lse.dtype == torch.float32
+    ):
+        return (lse.shape[0], lse.shape[3]) == tuple(output.shape[:2]) and (
+            lse.shape[2] == 1
+        )
     if not (
         isinstance(output, torch.Tensor)
         and isinstance(lse, torch.Tensor)
@@ -227,10 +270,12 @@ def select_splash_attention(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
     for node in _forward_call_nodes(gm):
         if not _is_splash_forward_op(node.target):
             continue
-        if not _is_splash_output(node.meta.get("val")):
+        value = node.meta.get("val")
+        if not (_is_splash_output(value) or _is_fp8_output_splash_output(value)):
             raise ValueError(
                 f"Splash forward {node.name} ({node.target}) does not return a "
-                "(4-D BF16 output, 3-D FP32 LSE) pair; update "
+                "Splash output and FP32 LSE (see _is_splash_output and "
+                "_is_fp8_output_splash_output); update "
                 "select_splash_attention for this kernel."
             )
         nodes.append(node)
@@ -322,7 +367,6 @@ ROE_ROUTING_REGION = SaveRegion(name=MOE_ROE_ROUTING, select=select_roe_routing)
 GATED_DELTA_OP_PREFIXES: tuple[str, ...] = (
     "tt_qwen35::gated_delta",
     "tt_qwen35::tokamax_gdn_",
-    "tt_qwen35::fused_conv1d_gdn_",
 )
 
 

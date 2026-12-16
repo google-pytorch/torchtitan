@@ -7,7 +7,7 @@
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.loss import MSELoss
 from torchtitan.components.optimizer import default_adamw, LRSchedulersContainer
-from torchtitan.config import TrainingConfig
+from torchtitan.config import ParallelismConfig, TrainingConfig
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.experiments.tpu.tpu_job_config import TPUConfig
 from torchtitan.models.lingbot_va.datasets import (
@@ -42,6 +42,8 @@ def lingbot_va_debugmodel() -> LingBotVATrainer.Config:
             disable_cuda_graphs=True,
         ),
         dataloader=RandomLatentDataLoader.Config(),
+        # SimpleFSDP is the data-parallel path the TPU recipes use.
+        parallelism=ParallelismConfig(use_simple_fsdp=True),
         activation_checkpoint=FullAC.Config(),
         checkpoint=CheckpointManager.Config(enable=False),
     )
@@ -80,6 +82,8 @@ def lingbot_va_robotwin() -> LingBotVATrainer.Config:
             dataset_path="assets/hf/robotwin-clean-and-aug-lerobot",
         ),
         lingbot_va=LingBotVAConfig(),
+        # SimpleFSDP is the data-parallel path the TPU recipes use.
+        parallelism=ParallelismConfig(use_simple_fsdp=True),
         activation_checkpoint=FullAC.Config(),
         checkpoint=CheckpointManager.Config(
             enable=True,

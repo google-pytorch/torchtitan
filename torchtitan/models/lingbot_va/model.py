@@ -21,6 +21,7 @@ tokens, D model width, H heads.
 
 import math
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 import torch.nn.functional as F
@@ -36,9 +37,25 @@ from torchtitan.protocols.module import Module, ModuleList
 TEXT_TOKENS_PER_SAMPLE = 512
 
 
+# Explicit initializers for every parameter. Without them, initialization falls
+# back to ``reset_parameters()``, which reads parameters through attribute
+# access; under SimpleFSDP that returns a gathered copy, so the stored
+# parameter would stay uninitialized. Training starts from the released
+# checkpoint, so these only matter for random-init runs.
+_LINEAR_INIT = {"weight": partial(nn.init.normal_, std=0.02), "bias": nn.init.zeros_}
+_NORM_INIT = {"weight": nn.init.ones_, "bias": nn.init.zeros_}
+
+
+def _scale_shift_init(param: nn.Parameter) -> None:
+    nn.init.normal_(param, std=param.shape[-1] ** -0.5)
+
+
 def _linear(in_features: int, out_features: int) -> Linear:
     return Linear.Config(
-        in_features=in_features, out_features=out_features, bias=True
+        in_features=in_features,
+        out_features=out_features,
+        bias=True,
+        param_init=_LINEAR_INIT,
     ).build()
 
 
@@ -251,7 +268,10 @@ class WanAttention(Module):
         # Index 1 is the reference's Dropout(0.0); kept so keys stay `to_out.0.*`.
         self.to_out = ModuleList([_linear(dim, dim), Identity.Config().build()])
         norm_cfg = RMSNorm.Config(
-            normalized_shape=dim, eps=config.eps, elementwise_affine=True
+            normalized_shape=dim,
+            eps=config.eps,
+            elementwise_affine=True,
+            param_init={"weight": nn.init.ones_},
         )
         self.norm_q = norm_cfg.build()
         self.norm_k = norm_cfg.build()
@@ -336,7 +356,10 @@ class WanTransformerBlock(Module):
         self.attn2 = attn_cfg.build()
         self.norm2 = (
             FP32LayerNorm.Config(
-                normalized_shape=dim, eps=config.eps, elementwise_affine=True
+                normalized_shape=dim,
+                eps=config.eps,
+                elementwise_affine=True,
+                param_init=_NORM_INIT,
             ).build()
             if config.cross_attn_norm
             else Identity.Config().build()
@@ -344,10 +367,7 @@ class WanTransformerBlock(Module):
         self.ffn = FeedForward.Config(dim=dim, inner_dim=config.ffn_dim).build()
         self.norm3 = FP32LayerNorm.Config(normalized_shape=dim, eps=config.eps).build()
         self.scale_shift_table = nn.Parameter(torch.empty(1, 6, dim))
-
-    def reset_parameters(self) -> None:
-        dim = self.scale_shift_table.shape[-1]
-        nn.init.normal_(self.scale_shift_table, std=dim**-0.5)
+        self._param_init = {"scale_shift_table": _scale_shift_init}
 
     def forward(
         self,
@@ -471,10 +491,7 @@ class LingBotVAModel(BaseModel):
         self.proj_out = _linear(dim, config.out_channels * math.prod(self.patch_size))
         self.action_proj_out = _linear(dim, config.action_dim)
         self.scale_shift_table = nn.Parameter(torch.empty(1, 2, dim))
-
-    def reset_parameters(self) -> None:
-        dim = self.scale_shift_table.shape[-1]
-        nn.init.normal_(self.scale_shift_table, std=dim**-0.5)
+        self._param_init = {"scale_shift_table": _scale_shift_init}
 
     def patchify(self, latents_BCFHW: Tensor) -> Tensor:
         """``[B, C, F, H, W]`` to ``[B * tokens, C * prod(patch)]``."""

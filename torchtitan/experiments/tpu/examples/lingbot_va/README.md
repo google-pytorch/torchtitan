@@ -28,10 +28,10 @@ read; `videos/` is not.
 
 ```bash
 # Tiny model on random data, no assets needed.
-MODULE=lingbot_va CONFIG=lingbot_va_debugmodel NGPU=1 ./run_train.sh
+MODULE=torchtitan.experiments.tpu.examples.lingbot_va CONFIG=lingbot_va_debugmodel NGPU=1 ./run_train.sh
 
 # The reference's robotwin_train recipe.
-MODULE=lingbot_va CONFIG=lingbot_va_robotwin ./run_train.sh \
+MODULE=torchtitan.experiments.tpu.examples.lingbot_va CONFIG=lingbot_va_robotwin ./run_train.sh \
     --lingbot_va.gradient_accumulation_steps 2
 ```
 
@@ -62,7 +62,7 @@ sample's identity, so results from different devices or checkpoints compare
 sample by sample:
 
 ```bash
-python -m torchtitan.models.lingbot_va.eval \
+python -m torchtitan.experiments.tpu.examples.lingbot_va.eval \
     --checkpoint assets/hf/lingbot-va-base/transformer \
     --dataset assets/hf/robotwin-clean-and-aug-lerobot \
     --holdout-every 10 --num-samples 8 --out eval_cpu.json

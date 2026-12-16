@@ -1,9 +1,3 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-# All rights reserved.
-#
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
-
 import os
 
 from torchtitan.components.checkpointer import CheckpointManager
@@ -12,11 +6,11 @@ from torchtitan.components.optimizer import default_adamw, LRSchedulersContainer
 from torchtitan.config import ParallelismConfig, TrainingConfig
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.experiments.tpu.tpu_job_config import TPUConfig
-from torchtitan.models.lingbot_va.datasets import (
+from torchtitan.experiments.tpu.examples.lingbot_va.datasets import (
     LatentDataLoader,
     RandomLatentDataLoader,
 )
-from torchtitan.models.lingbot_va.trainer import LingBotVAConfig, LingBotVATrainer
+from torchtitan.experiments.tpu.examples.lingbot_va.trainer import LingBotVAConfig, LingBotVATrainer
 from torchtitan.observability.metrics import MetricsProcessor
 
 from . import model_registry

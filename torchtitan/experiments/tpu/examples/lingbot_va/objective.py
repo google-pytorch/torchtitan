@@ -1,9 +1,3 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-# All rights reserved.
-#
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
-
 """The LingBot-VA denoising objective, shared by training and evaluation."""
 
 from dataclasses import dataclass
@@ -11,14 +5,14 @@ from dataclasses import dataclass
 import torch
 from torch import nn, Tensor
 
-from torchtitan.models.lingbot_va.flow_matching import (
+from torchtitan.experiments.tpu.examples.lingbot_va.flow_matching import (
     add_noise,
     FlowMatchSchedule,
     frame_weighted_mse,
     unpatchify,
 )
-from torchtitan.models.lingbot_va.mask import build_attention_masks
-from torchtitan.models.lingbot_va.model import TEXT_TOKENS_PER_SAMPLE
+from torchtitan.experiments.tpu.examples.lingbot_va.mask import build_attention_masks
+from torchtitan.experiments.tpu.examples.lingbot_va.model import TEXT_TOKENS_PER_SAMPLE
 
 
 @dataclass

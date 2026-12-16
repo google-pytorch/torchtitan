@@ -1,9 +1,3 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-# All rights reserved.
-#
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
-
 """LingBot-VA: a video-action flow-matching transformer initialized from Wan2.2.
 
 Reference implementation: https://github.com/Robbyant/lingbot-va
@@ -16,7 +10,7 @@ from torchtitan.config.transform import (
 from torchtitan.protocols.model_spec import ModelSpec
 
 from .model import LingBotVAModel
-from .parallelize import parallelize_lingbot_va
+from .infra.parallelize import parallelize_lingbot_va
 from .state_dict_adapter import LingBotVAStateDictAdapter
 
 __all__ = ["LingBotVAModel", "lingbot_va_configs", "parallelize_lingbot_va"]

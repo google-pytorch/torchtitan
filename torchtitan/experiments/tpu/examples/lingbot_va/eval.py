@@ -1,9 +1,3 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-# All rights reserved.
-#
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
-
 """Fixed-seed evaluation loss for LingBot-VA.
 
 Every held-out sample is noised with timesteps and noise drawn from a
@@ -14,7 +8,7 @@ comparable sample by sample.
 
 Run as a script to evaluate a checkpoint on the host CPU in float32:
 
-    python -m torchtitan.models.lingbot_va.eval \
+    python -m torchtitan.experiments.tpu.examples.lingbot_va.eval \
         --checkpoint assets/hf/lingbot-va-base/transformer \
         --dataset assets/hf/robotwin-clean-and-aug-lerobot \
         --holdout-every 10 --num-samples 8 --out eval_cpu.json
@@ -30,13 +24,13 @@ import zlib
 import torch
 from torch import nn
 
-from torchtitan.models.lingbot_va.datasets import (
+from torchtitan.experiments.tpu.examples.lingbot_va.datasets import (
     LatentEpisodeDataset,
     pad_to_bucket,
     robotwin_data_config,
 )
-from torchtitan.models.lingbot_va.flow_matching import FlowMatchSchedule
-from torchtitan.models.lingbot_va.objective import denoising_losses, prepare_batch
+from torchtitan.experiments.tpu.examples.lingbot_va.flow_matching import FlowMatchSchedule
+from torchtitan.experiments.tpu.examples.lingbot_va.objective import denoising_losses, prepare_batch
 
 
 def sample_id(dataset: LatentEpisodeDataset, index: int, dataset_path: str) -> str:
@@ -125,7 +119,7 @@ def load_released_checkpoint(model: nn.Module, checkpoint_dir: str) -> None:
 
 
 def main() -> None:
-    from torchtitan.models.lingbot_va import model_registry  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.examples.lingbot_va import model_registry  # pylint: disable=g-import-not-at-top
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", required=True)

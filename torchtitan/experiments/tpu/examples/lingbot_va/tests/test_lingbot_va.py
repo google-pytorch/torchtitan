@@ -1,18 +1,12 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-# All rights reserved.
-#
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
-
 import unittest
 
 import numpy as np
 import torch
 
-from torchtitan.models.lingbot_va import model_registry
-from torchtitan.models.lingbot_va import datasets, flow_matching
-from torchtitan.models.lingbot_va.mask import build_attention_masks, token_ids
-from torchtitan.models.lingbot_va.model import apply_rotary_emb
+from torchtitan.experiments.tpu.examples.lingbot_va import model_registry
+from torchtitan.experiments.tpu.examples.lingbot_va import datasets, flow_matching
+from torchtitan.experiments.tpu.examples.lingbot_va.mask import build_attention_masks, token_ids
+from torchtitan.experiments.tpu.examples.lingbot_va.model import apply_rotary_emb
 
 PATCH = (1, 2, 2)
 LATENT_SHAPE = (2, 48, 4, 4, 4)  # B, C, F, H, W -> 4 video tokens per frame
@@ -219,7 +213,7 @@ class TestPadding(unittest.TestCase):
         self.assertEqual(same["latents"].shape[1], 3)
 
     def test_padding_does_not_change_real_tokens_or_the_loss(self):
-        from torchtitan.models.lingbot_va.mask import build_attention_masks as masks
+        from torchtitan.experiments.tpu.examples.lingbot_va.mask import build_attention_masks as masks
 
         torch.manual_seed(0)
         model = model_registry("debug").model.build()
@@ -261,7 +255,7 @@ class TestPadding(unittest.TestCase):
         torch.testing.assert_close(got, expected)
 
     def test_noise_does_not_depend_on_padding(self):
-        from torchtitan.models.lingbot_va.objective import prepare_batch
+        from torchtitan.experiments.tpu.examples.lingbot_va.objective import prepare_batch
 
         def noised(buckets):
             sample = datasets.pad_to_bucket(self._batch(3), buckets)

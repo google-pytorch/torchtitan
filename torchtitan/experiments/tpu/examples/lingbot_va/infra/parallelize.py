@@ -1,9 +1,3 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-# All rights reserved.
-#
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
-
 import logging
 from typing import Any
 
@@ -37,7 +31,7 @@ from torchtitan.experiments.graph_trainer.simple_fsdp import (
 from torchtitan.experiments.graph_trainer.simple_fsdp import (
     MixedPrecisionPolicy as SimpleFSDPMixedPrecisionPolicy,
 )
-from torchtitan.models.lingbot_va.model import LingBotVAModel
+from torchtitan.experiments.tpu.examples.lingbot_va.model import LingBotVAModel
 
 logger = logging.getLogger(__name__)
 

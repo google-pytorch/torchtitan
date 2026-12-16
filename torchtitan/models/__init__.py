@@ -12,7 +12,6 @@ _supported_models = frozenset(
         "gpt_oss",
         "kimi_k2_7",
         "kimi_k3",
-        "lingbot_va",
         "llama3",
         "muse_glimmer",
         "qwen3",

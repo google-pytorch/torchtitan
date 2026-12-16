@@ -1,9 +1,3 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-# All rights reserved.
-#
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
-
 """Full-parameter supervised fine-tuning of LingBot-VA.
 
 Ports the training step of ``wan_va/train.py`` from
@@ -24,9 +18,9 @@ from torchtitan.components.data.loader import DataloaderExhaustedError
 from torchtitan.components.tokenizer import BaseTokenizer
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
-from torchtitan.models.lingbot_va.flow_matching import FlowMatchSchedule
-from torchtitan.models.lingbot_va.model import LingBotVAModel
-from torchtitan.models.lingbot_va.objective import denoising_losses, prepare_batch
+from torchtitan.experiments.tpu.examples.lingbot_va.flow_matching import FlowMatchSchedule
+from torchtitan.experiments.tpu.examples.lingbot_va.model import LingBotVAModel
+from torchtitan.experiments.tpu.examples.lingbot_va.objective import denoising_losses, prepare_batch
 from torchtitan.trainer import Trainer
 
 logger = logging.getLogger(__name__)

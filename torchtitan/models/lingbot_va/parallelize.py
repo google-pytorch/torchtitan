@@ -12,6 +12,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     checkpoint_wrapper as ptd_checkpoint_wrapper,
 )
 from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard, MixedPrecisionPolicy
+from torch.distributed.tensor import Shard
 
 from torchtitan.config import (
     CompileConfig,
@@ -107,6 +108,14 @@ def parallelize_lingbot_va(
     }
     if dp_mesh_dims is not None:
         fsdp_config["dp_mesh_dims"] = dp_mesh_dims
+    # FSDP shards along dim 0 by default. The [1, n, dim] scale_shift_table
+    # parameters would leave all ranks but one with an empty shard, which the
+    # fused optimizer step on TPU rejects ("Donation requested for invalid
+    # buffer"), so shard those along their last dimension instead.
+    num_ranks = dp_mesh.size()
+    fsdp_config["shard_placement_fn"] = (
+        lambda param: Shard(param.ndim - 1) if param.shape[0] < num_ranks else None
+    )
     if training.enable_cpu_offload:
         fsdp_config["offload_policy"] = CPUOffloadPolicy()
     for block in model.blocks:

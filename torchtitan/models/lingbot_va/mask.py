@@ -98,8 +98,9 @@ def build_attention_masks(
         | (~q_clean & k_clean & (k_block < q_block))
         | (~q_clean & ~k_clean & (k_block == q_block))
     )
-    allowed &= seq_ids[:, None] == seq_ids[None, :]
-    allowed &= (q_block - k_block).abs() <= window_size
+    same_sample = seq_ids[:, None] == seq_ids[None, :]
+    in_window = (q_block - k_block).abs() <= window_size
+    allowed = allowed & same_sample & in_window
 
     batch_size = latent_shape[0]
     if batch_size == 1:

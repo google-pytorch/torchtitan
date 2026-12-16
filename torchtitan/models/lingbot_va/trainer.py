@@ -197,8 +197,7 @@ class LingBotVATrainer(Trainer):
         parallel_dims = self.parallel_dims
         accumulation = self.config.lingbot_va.gradient_accumulation_steps
 
-        latent_loss = torch.zeros((), device=self.device)
-        action_loss = torch.zeros((), device=self.device)
+        latent_losses, action_losses = [], []
         for _ in range(accumulation):
             batch = next(data_iterator)
             latent, action = self.compute_losses(batch)
@@ -207,8 +206,10 @@ class LingBotVATrainer(Trainer):
             loss = (latent + action) / (accumulation * self.dp_degree)
             with spmd.no_typecheck():
                 loss.backward()
-            latent_loss += latent.detach() / accumulation
-            action_loss += action.detach() / accumulation
+            latent_losses.append(latent.detach())
+            action_losses.append(action.detach())
+        latent_loss = torch.stack(latent_losses).mean()
+        action_loss = torch.stack(action_losses).mean()
 
         grad_norm = dist_utils.clip_grad_norm_(
             [p for m in self.model_parts for p in m.parameters()],

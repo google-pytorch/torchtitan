@@ -1223,6 +1223,53 @@ class TestDeepSeekV32(TestDeepSeekV3):
                 segment_lengths=self._segment_lengths(config),
             )
 
+    def test_indexer_loss_without_metric_logging_scans(self):
+        """IndexerLoss(log_metric=False) drops instance_acc and scans cleanly."""
+        from torchtitan.models.common.aux_loss import AuxLoss
+
+        def _cfg():
+            cfg = self._config()
+            for layer in cfg.layers:
+                layer.attention = dataclasses.replace(
+                    layer.attention,
+                    indexer_loss=IndexerLoss.Config(
+                        coeff=1.0, sparse=True, log_metric=False
+                    ),
+                )
+            return cfg
+
+        AuxLoss.set_step_denominator(torch.tensor(float(TOKENS)))
+        self.addCleanup(AuxLoss.set_step_denominator, None)
+        cfg = _cfg()
+        lengths = self._segment_lengths(cfg)
+        plain = _build(stacked=False, config=cfg)
+        scanned = _build(
+            stacked=True, scan=True, config=_cfg(), segment_lengths=lengths
+        )
+        scanned.load_state_dict(copy.deepcopy(plain.state_dict()))
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+        outputs = [model(tokens) for model in (plain, scanned)]
+        for output in outputs:
+            output.sum().backward()
+        output_error = ((outputs[1] - outputs[0]).norm() / outputs[0].norm()).item()
+        self.assertLess(output_error, 1e-2)
+        stacks = scanned.layers.stacks
+        rows = [(stacks[0], i) for i in range(lengths[0])] + [
+            (stacks[1], i) for i in range(lengths[1])
+        ]
+        for (key, layer), (stack, row) in zip(
+            plain.layers.items(), rows, strict=True
+        ):
+            for name, param in layer.named_parameters():
+                if "indexer." not in name:
+                    continue
+                want = param.grad.to_local()
+                self.assertGreater(want.abs().sum().item(), 0.0, f"layers.{key}.{name}")
+                holder = stack.holder_of(name)
+                got = holder._parameters[name.replace(".", "__")].grad[row].to_local()
+                error = ((got - want).norm() / want.norm()).item()
+                self.assertLess(error, 5e-2, f"layers.{key}.{name}")
+
 
 @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
 class TestQwen35(unittest.TestCase):

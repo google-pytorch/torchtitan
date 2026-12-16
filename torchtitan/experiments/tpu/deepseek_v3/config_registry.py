@@ -619,3 +619,113 @@ def deepseek_v32_671b_fsdp_scan_4x8x8_mla() -> TpuGraphTrainer.Config:
   config = deepseek_v3_671b_fsdp_scan_4x8x8()
   _add_v32_indexer(config)
   return config
+
+
+def _add_v32_pallas_short_ctx(
+    config: TpuGraphTrainer.Config,
+    *,
+    seq_len: int = 4096,
+    enable_kl: bool = True,
+    use_pallas_kl_bwd: bool = True,
+    use_pallas_mask_bits_indexer: bool = False,
+) -> None:
+  """Configures DeepSeek-V3.2 short-context (4K/8K) with 2D Pallas KL."""
+  from torchtitan.experiments.tpu.deepseek_v3.indexer import IndexerLoss  # pylint: disable=g-import-not-at-top
+  from torchtitan.models.common.rope import ComplexRoPE, CosSinRoPE  # pylint: disable=g-import-not-at-top
+
+  model_config = cast(DeepSeekV3Model.Config, config.model_spec.model)
+  config.training.max_context_length = seq_len
+  for _, rope, _, _ in model_config.traverse(ComplexRoPE.Config):
+    rope.max_context_length = max(rope.max_context_length, seq_len)
+  indexer_loss = (
+      IndexerLoss.Config(coeff=1e-4, sparse=True, log_metric=False)
+      if enable_kl
+      else None
+  )
+  with_indexer(
+      model_config,
+      sparse_attention="mla",
+      threshold_search="bits",
+      indexer_loss=indexer_loss,
+      use_pallas_kl_bwd=enable_kl and use_pallas_kl_bwd,
+      use_pallas_mask_bits_indexer=use_pallas_mask_bits_indexer,
+  )
+  for _, rope, _, _ in model_config.traverse(CosSinRoPE.Config):
+    rope.max_context_length = max(rope.max_context_length, seq_len)
+  config.compile.memory_policy = "tpu_selective_and_offload"
+  config.compile.save_regions = (ATTENTION_INDEXER_MASK,)
+
+
+def deepseek_v32_671b_fsdp_scan_4x8x8_mla_kl_xla() -> TpuGraphTrainer.Config:
+  """61L 4K DeepSeek-V3.2 + XLA KL baseline (scan-compatible, log_metric=False)."""
+  config = deepseek_v3_671b_fsdp_scan_4x8x8()
+  _add_v32_pallas_short_ctx(
+      config, seq_len=4096, enable_kl=True, use_pallas_kl_bwd=False,
+  )
+  return config
+
+
+def deepseek_v32_671b_fsdp_scan_4x8x8_mla_kl_pallas() -> TpuGraphTrainer.Config:
+  """61L 4K DeepSeek-V3.2 + pure-TC mask_bits indexer + 2D Pallas KL backward."""
+  config = deepseek_v3_671b_fsdp_scan_4x8x8()
+  _add_v32_pallas_short_ctx(
+      config,
+      seq_len=4096,
+      enable_kl=True,
+      use_pallas_kl_bwd=True,
+      use_pallas_mask_bits_indexer=True,
+  )
+  return config
+
+
+def deepseek_v32_671b_fsdp_scan_4x8x8_8k_mla_kl_xla() -> TpuGraphTrainer.Config:
+  """61L 8K DeepSeek-V3.2 + XLA KL baseline (B=4/rank, scan-compatible)."""
+  config = deepseek_v3_671b_fsdp_scan_4x8x8()
+  _add_v32_pallas_short_ctx(
+      config, seq_len=8192, enable_kl=True, use_pallas_kl_bwd=False,
+  )
+  return config
+
+
+def deepseek_v32_671b_fsdp_scan_4x8x8_8k_mla_kl_pallas() -> TpuGraphTrainer.Config:
+  """61L 8K DeepSeek-V3.2 + pure-TC mask_bits indexer + 2D Pallas KL backward."""
+  config = deepseek_v3_671b_fsdp_scan_4x8x8()
+  _add_v32_pallas_short_ctx(
+      config,
+      seq_len=8192,
+      enable_kl=True,
+      use_pallas_kl_bwd=True,
+      use_pallas_mask_bits_indexer=True,
+  )
+  return config
+
+
+def deepseek_v32_671b_proxy_4k_mla_kl_pallas() -> TpuGraphTrainer.Config:
+  """4L 8-rank TPU7x 4K DeepSeek-V3.2 + pure-TC mask_bits + 2D Pallas KL proxy."""
+  config = _deepseek_v3_671b_fsdp(num_moe_layers=3, num_experts=32, seqs_per_rank=8)
+  _scale_to_tpu7x_slice(config, num_ranks=8)
+  _scan_dense_then_moe_layers(config)
+  _add_v32_pallas_short_ctx(
+      config,
+      seq_len=4096,
+      enable_kl=True,
+      use_pallas_kl_bwd=True,
+      use_pallas_mask_bits_indexer=True,
+  )
+  return config
+
+
+def deepseek_v32_671b_proxy_8k_mla_kl_pallas() -> TpuGraphTrainer.Config:
+  """4L 8-rank TPU7x 8K DeepSeek-V3.2 + pure-TC mask_bits + 2D Pallas KL proxy."""
+  config = _deepseek_v3_671b_fsdp(num_moe_layers=3, num_experts=32, seqs_per_rank=4)
+  config.training.num_tokens_per_microbatch_per_dp_rank = 4 * 8192
+  _scale_to_tpu7x_slice(config, num_ranks=8)
+  _scan_dense_then_moe_layers(config)
+  _add_v32_pallas_short_ctx(
+      config,
+      seq_len=8192,
+      enable_kl=True,
+      use_pallas_kl_bwd=True,
+      use_pallas_mask_bits_indexer=True,
+  )
+  return config

@@ -781,9 +781,11 @@ class TestSplashAttentionRegion(unittest.TestCase):
             ("pallas::splash_attn_fwd_0123456789abcdef", True),
             ("pallas::tokamax_splash_attn_fwd", True),
             ("pallas::mla_splash_attn_fwd", True),
+            ("pallas::mla_sparse_expanded_joint_fwd", True),
             ("pallas::splash_attn_bwd_0123456789abcdef", False),
             ("pallas::tokamax_splash_attn_bwd", False),
             ("pallas::mla_splash_attn_bwd", False),
+            ("pallas::mla_sparse_expanded_joint_kl_bwd", False),
             ("pallas::splash_attn_fwd_0123", False),
             ("other::tokamax_splash_attn_fwd", False),
         ):

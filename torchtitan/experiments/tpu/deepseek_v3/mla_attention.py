@@ -107,10 +107,20 @@ class TpuMLAAttention(Attention):
 
   @dataclass(kw_only=True, slots=True)
   class Config(Attention.Config):
-    pass
+    save_output_fp8: bool = False
+    """Keep o for backward in e4m3 (``kernels.mla_attention``); pair with the
+    ``attention.inner_attention`` save region to skip the Splash forward replay
+    at half the saved bytes. Rounds ``wo``'s input to e4m3."""
+    fused_output_quant: bool = False
+    """With ``save_output_fp8``: the kernel epilogue writes the e4m3 o and its
+    scales, so the BF16 o is never written and XLA runs no quantize pass."""
 
   def __init__(self, config: Config):
     super().__init__(config)
+    self.save_output_fp8 = config.save_output_fp8
+    self.fused_output_quant = config.fused_output_quant
+    if self.fused_output_quant and not self.save_output_fp8:
+      raise ValueError("fused_output_quant needs save_output_fp8=True")
     if self.q_lora_rank == 0:
       raise ValueError("TpuMLAAttention needs q_lora_rank > 0 (wq_a / wq_b)")
     check_mla_kernel_shapes(self, "TpuMLAAttention")
@@ -133,7 +143,12 @@ class TpuMLAAttention(Attention):
     # output its type for wo (as upstream Attention asserts its q view's type,
     # models/deepseek_v3/model.py).
     with spmd.no_typecheck():
-      o_BSV = mla_attention(*inputs, scale=self.softmax_scale)
+      o_BSV = mla_attention(
+          *inputs,
+          scale=self.softmax_scale,
+          save_output_fp8=self.save_output_fp8,
+          fused_output_quant=self.fused_output_quant,
+      )
       o_TV = o_BSV.view(x.shape[0], -1)
     if spmd.is_type_checking():
       spmd.assert_type(o_TV, spmd.V, spmd.PartitionSpec(("dp", "cp"), "tp"))
@@ -156,10 +171,11 @@ class TpuMLAAttentionConverter(ModelConfigConverter):
 
   @dataclass(kw_only=True, slots=True)
   class Config(ModelConfigConverter.Config):
-    pass
+    save_output_fp8: bool = False
+    """``TpuMLAAttention.Config.save_output_fp8`` for every block."""
 
   def __init__(self, config: Config):
-    pass
+    self.save_output_fp8 = config.save_output_fp8
 
   def convert(self, model_config):
     for _, config, parent, field_name in list(
@@ -167,7 +183,8 @@ class TpuMLAAttentionConverter(ModelConfigConverter):
     ):
       if type(config) is not Attention.Config:
         continue
-      replacement = derive(config, TpuMLAAttention.Config)
+      replacement = derive(
+          config, TpuMLAAttention.Config, save_output_fp8=self.save_output_fp8)
       if parent is None:
         model_config = replacement
       elif isinstance(parent, list):

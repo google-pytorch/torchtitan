@@ -253,23 +253,6 @@ def graph_trainer_deepseek_v3_debugmodel_tokamax() -> TpuGraphTrainer.Config:
   return config
 
 
-def graph_trainer_deepseek_v3_debugmodel_tokamax_scan() -> (
-    TpuGraphTrainer.Config
-):
-  """``graph_trainer_deepseek_v3_debugmodel_tokamax`` run as two scans.
-
-  Its dense layer and its MoE layers, as the 671B scan recipes, and without
-  the aux loss, as those recipes route (``_set_moe_to_deepseek_v3_routing``).
-  """
-  config = graph_trainer_deepseek_v3_debugmodel_tokamax()
-  _scan_dense_then_moe_layers(config)
-  # The aux loss enters a DP-local mesh in the router, and a scan body cannot
-  # push onto the mesh stack.
-  for _, moe, _, _ in config.model_spec.model.traverse(MoE.Config):
-    moe.router.aux_loss = None
-  return config
-
-
 # DeepSeek-V3 671B's depth and routed-expert count (``model_registry("671B")``).
 _NUM_DENSE_LAYERS_671B = 3
 _NUM_MOE_LAYERS_671B = 58

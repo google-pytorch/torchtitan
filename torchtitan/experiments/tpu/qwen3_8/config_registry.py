@@ -11,6 +11,7 @@ target TPU7x, add TPU7x flags (``_TPU7X_FLAGS``).
 from torchtitan.components.optim.optimizer import default_adamw
 from torchtitan.config import derive
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
@@ -152,7 +153,7 @@ def _qwen38_2_4t_base(
   cfg.parallelism = ParallelismConfig(
       data_parallel_shard_degree=-1,
       expert_parallel_degree=expert_parallel_degree,
-      fsdp_reshard_after_forward="always",
+      storage_sharding=FullyShardConfig(reshard_after_forward="always"),
       use_simple_fsdp=True,
   )
   _use_ragged_ep_transport(cfg, capacity_factor=2.0)
@@ -460,7 +461,7 @@ def _qwen38_bf16_champ(
       base, gt_qwen3_5.TpuGraphTrainerQwen35Model.Config
   )
   cfg.parallelism.expert_parallel_degree = ep
-  cfg.parallelism.fsdp_reshard_after_forward = "always"
+  cfg.parallelism.storage_sharding.reshard_after_forward = "always"
   cfg.compile = TpuGraphTrainerCompileConfig(
       enable=True,
       components=["model"],

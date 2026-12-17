@@ -14,6 +14,7 @@ from torchtitan.components.optim.optimizer import default_adamw
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.configs import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
@@ -227,7 +228,7 @@ def graph_trainer_deepseek_v3_debugmodel_tokamax() -> TpuGraphTrainer.Config:
   config = TpuGraphTrainer.Config.from_tpu_trainer_config(
       deepseek_v3_debugmodel_tokamax(), TpuGraphTrainerDeepSeekV3Model.Config
   )
-  config.parallelism.fsdp_reshard_after_forward = "always"
+  config.parallelism.storage_sharding.reshard_after_forward = "always"
   config.compile = TpuGraphTrainerCompileConfig(
       enable=True,
       components=["model"],
@@ -335,7 +336,7 @@ def _deepseek_v3_671b_fsdp(
       enable_tpu_topo_mesh=True,
       data_parallel_shard_degree=-1,
       expert_parallel_degree=1,
-      fsdp_reshard_after_forward="always",
+      storage_sharding=FullyShardConfig(reshard_after_forward="always"),
   )
   model_config = cast(DeepSeekV3Model.Config, base.model)
   # 671B's layers 0-2 are dense, 3-60 MoE: keep the last dense layers and the

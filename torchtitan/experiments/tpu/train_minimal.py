@@ -102,7 +102,7 @@ class TrainerMinimal:
     if world_size > 1:
       dist_utils.init_distributed(
           job_config.comm,
-          enable_cpu_backend=job_config.parallelism.fsdp_enable_cpu_offloading,
+          enable_cpu_backend=job_config.parallelism.storage_sharding.enable_cpu_offloading,
           base_folder=job_config.dump_folder,
       )
     else:

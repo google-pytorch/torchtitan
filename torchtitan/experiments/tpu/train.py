@@ -180,14 +180,14 @@ class TpuTrainingEngine(TrainingEngine):
       self,
       *,
       microbatch_groups: list[list[TrainingMicrobatch]],
-      global_valid_tokens: int | torch.Tensor,
+      **kwargs: Any,
   ):
     from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len  # pylint: disable=g-import-not-at-top
 
     with set_unflatten_seq_len(self.config.model.max_context_length):
       return super().forward_backward(
           microbatch_groups=microbatch_groups,
-          global_valid_tokens=global_valid_tokens,
+          **kwargs,
       )
 
   def _non_pp_forward_backward_microbatch(
@@ -213,9 +213,8 @@ class TpuTrainingEngine(TrainingEngine):
     from torch_tpu._internal.sync import synchronize  # pylint: disable=g-import-not-at-top
 
     assert len(self.model_parts) == 1
-    with dist_utils.get_spmd_context(
-        parallel_dims=self.parallel_dims,
-        spmd_typechecking=self.config.debug.spmd_typechecking,
+    with self.parallelism_context.activate_spmd(
+        typechecking=self.config.debug.spmd_typechecking,
     ):
       pred = self.model_parts[0](inputs, **model_kwargs)
       loss, self.loss_metrics = self.loss_fn(

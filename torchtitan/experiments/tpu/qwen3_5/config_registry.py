@@ -14,6 +14,7 @@ from torchtitan.config.configs import (
     TrainingConfig,
 )
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.config.transform import ContextParallelTransform, apply_transforms
 from torchtitan.distributed.activation_remat import (
     DefaultActivationRematConfig,
@@ -221,7 +222,7 @@ def _use_graph_split(
   cfg = TpuGraphTrainer.Config.from_tpu_trainer_config(
       base_cfg, graph_trainer_model_registry
   )
-  cfg.parallelism.fsdp_reshard_after_forward = "always"
+  cfg.parallelism.storage_sharding.reshard_after_forward = "always"
   cfg.compile = TpuGraphTrainerCompileConfig(
       enable=True,
       components=["model"],
@@ -505,7 +506,7 @@ precision=PrecisionConfig(reduce_dtype="float32"),
       dataloader=TPUGrainDataLoader.Config(dataset="c4"),
       parallelism=ParallelismConfig(
           expert_parallel_degree=1,
-          fsdp_reshard_after_forward="always",
+          storage_sharding=FullyShardConfig(reshard_after_forward="always"),
           use_simple_fsdp=True,
       ),
       comm=CommConfig(train_timeout_seconds=600),
@@ -924,7 +925,7 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 8192
   _configure_397b_tokamax_splash(cfg)
   cfg.parallelism.expert_parallel_degree = 16
-  cfg.parallelism.fsdp_reshard_after_forward = "never"
+  cfg.parallelism.storage_sharding.reshard_after_forward = "never"
   cfg.tpu_config.ep_transport = "ring_of_experts"
   # Dropless (ep_capacity_factor None) with 1,024-token chunks (see above).
   cfg.tpu_config.ep_token_chunks = 8

@@ -713,9 +713,9 @@ def test_grouped_linears_to_tpu_experts_converts_and_guards():
             in_features=16,
             out_features=32,
             group_size=4,
-            param_init={
-                "weight": fused_grouped_gate_up_param_init(w1_init, w3_init)
-            },
+            param_init=fused_grouped_gate_up_param_init(
+                {"w1_EFD": w1_init, "w3_EFD": w3_init}
+            ),
             sharding_config=ShardingConfig(state_shardings={"weight": ep_layout}),
         ),
         w2=GroupedLinear.Config(

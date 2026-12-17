@@ -526,6 +526,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
           model_parts=[_TinyModel()],
           optimizers=_FakeOptimizers(),
           lr_schedulers=_FakeSchedulers(),
+          ema=None,
           states={},
           sd_adapter=None,
       )

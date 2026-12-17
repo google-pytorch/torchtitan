@@ -3602,7 +3602,9 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     """With optimizer_compile='in_graph', forward_step registers the optstate buffers before tracing."""
     model = SimpleNamespace(preprocess_inputs=lambda input_dict, **_: (input_dict["input"], (), {}))
     trainer = object.__new__(TpuGraphTrainingEngine)
-    trainer.parallel_dims = SimpleNamespace(pp_enabled=False)
+    trainer.parallel_dims = SimpleNamespace(
+        pp_enabled=False, activate_spmd=contextlib.nullcontext
+    )
     trainer.config = SimpleNamespace(
         compile=SimpleNamespace(mode="aot_fx_trace", precompile_artifact_dir=None),
         training=SimpleNamespace(max_context_length=8),

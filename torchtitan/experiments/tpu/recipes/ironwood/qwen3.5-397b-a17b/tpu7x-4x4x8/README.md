@@ -1,40 +1,45 @@
-# Qwen3.5-397B-A17B with expert parallelism on TPU7x 4x4x8
+# Qwen3.5-397B-A17B with expert parallelism on TPU7x (4x4x8 / 4x8x8)
 
-This recipe runs a Qwen3.5-397B-A17B (60 layers, 512 routed experts, top-10)
-4K-context pretraining benchmark with expert parallelism (EP) on 256 TPU cores
-(128 chips, 32 hosts): `qwen35_moe_397b_4k_ep16_benchmark` in
-`torchtitan/experiments/tpu/qwen3_5/config_registry.py`. See the TPU
-[README](../../../../README.md) for Cluster Toolkit (`gcluster`) installation
-and cluster setup, and the
-[2x4x4 recipe](../tpu7x-2x4x4/README.md) for the shared 397B-A17B EP baseline.
+This directory covers the Qwen3.5-397B-A17B (60 layers, 512 routed experts,
+top-10) 4K-context pretraining benchmarks with expert parallelism (EP = 16,
+Ring-of-Experts, 16,384 tokens/chip) on TPU7x 4x4x8 (128 chips, 256 ranks) and
+4x8x8 (256 chips, 512 ranks).
 
-## Settings
+All recipes live in `torchtitan/experiments/tpu/qwen3_5/config_registry.py`.
 
-- **Pure BF16 with ZeRO-2:** BF16 parameters, gradients and AdamW state, with
-  `fsdp_reshard_after_forward = "never"`.
-- **8,192 tokens per rank:** 2 sequences of 4,096 tokens
-  (`max_context_length = 4096`).
-- **Dropless EP = 16 with Ring-of-Experts:** `ep_transport = "ring_of_experts"`
-  and `ep_capacity_factor = None` in **8 token chunks** of 1,024 tokens
-  (worst-case `16 * 1,024 * 10 = 163,840` rows per chunk, zero dropped tokens).
-- **Reduce block size 1792** (`tpu_config.ep_roe_reduce_block_size`, set by
-  the config): `2 * 896` (`14 * 128`) vs. the 896 default, which halves the
-  block count in `ragged_gather_reduce_tc` while staying under TPU7x's 64 MiB
-  VMEM ceiling at `D = 4096` BF16.
-- **Saved regions:** `compile.save_regions = ("attention.inner_attention",
-  "moe.roe_routing")`.
-- **Graph split & scheduling:** 1 forward/backward layer per executable with
-  `fsdp_pipeline` (`pipeline_kinds = ("rs",)`),
-  `forward_prefetch_parameter_gathers = True`, and
-  `xla_latency_hiding_scheduler_rerun = 2`.
-- **Tokamax Splash Attention:** all 16 query heads per KV head stacked, fused
-  backward kernel, `sa_block_q = 128`, KV/dKV blocks `1024`.
+## Recipes
 
-## Measured numbers
+| Recipe | Mode | MoE kernels | Routing |
+|---|---|---|---|
+| `qwen35_moe_397b_4k_ep16_benchmark` | BF16 scan (#344) | `gmm_v2` / `tgmm_v2` | Forced balance, CF 1.05 |
+| `qwen35_moe_397b_4k_ep16_fp8_moe_attn_benchmark` | Pure-OSS `fp8_moe_attn` | Tokamax FP8 `gmm_v2` (#368) | Forced balance, CF 1.05 |
+| `qwen35_moe_397b_4k_ep16_fp8_all_benchmark` | Pure-OSS `fp8_all` | Tokamax FP8 `gmm_v2` (#368) | Forced balance, CF 1.05 |
+| `qwen35_moe_397b_4k_ep16_fp8_lineage_moe_attn_benchmark` | `fp8_moe_attn` (recommended training) | Fused FP8 `gmmv2` bridge (#418) | Forced balance, CF 1.05 |
+| `qwen35_moe_397b_4k_ep16_fp8_lineage_moe_attn_router_benchmark` | `fp8_moe_attn` (real router) | Fused FP8 `gmmv2` bridge (#418) | Real router, CF 1.05 |
+| `qwen35_moe_397b_4k_ep16_fp8_lineage_all_benchmark` | `fp8_all` (champion) | Fused FP8 `gmmv2` bridge (#418) | Forced balance, CF 1.05 |
+| `qwen35_moe_397b_4k_ep16_dropless_benchmark` | BF16 graph-split dropless | Paired GMM | Real router, dropless |
 
-Measured dropless on TPU7x 4x4x8 (128 chips, 256 ranks): **10.55% MFU**,
-**7.06 s/step**, **94.42 GiB HBM** (recovering full dropless EP 16 throughput
-requires bounded-capacity overflow chunking).
+## Key FP8 stack settings
+
+- **Periodic layer scan + selective remat:** `save_regions=("layer_output", "attention.inner_attention", "gated_delta.core")` (+ `"gated_delta.in_proj"` in `fp8_moe_attn`; dropped in `fp8_all` where GDN `in_proj_*` are `TpuFp8Linear`).
+- **FP8-aware Dual-SparseCore pinning (#355 + #415):** EP on SC0 (`core_id=0`), FSDP on SC1 (`core_id=1`), `fsdp_group_sizes_auto=True`, `only_bf16=False`, `pin_ops=("ag", "ep_rs", "efsdp_rs")`, `layout_pin="outer"`, `TT_DUAL_SC_LAYOUT_PIN_FP8=1`.
+- **2-microbatch MoE pipeline + Wave 10 (#297, #413):** `TT_SCAN_MOE_PIPELINE=3`, `TT_SCAN_MOE_PIPELINE_BARRIERS=2`, `TT_SCAN_MOE_STAGE4_ORDER=moe_first`, `TT_SCAN_MOE_DEFER_PREQB=1`, `TT_SCAN_MOE_STAGE4_BARRIER=0`, `scan_expert_all_gathers_under_attn[_bwd]=True`.
+- **Scan reduce-scatter dense bucketing (#452):** `scan_bucket_reduce_scatter_dense_max_chunk_elems=16384` (−40 ms vs bucketing off at 256c, 0 extra HBM).
+- **256c + 128c XLA flag tuning:** `xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes=65536` (−300 ms at 256c; neutral at 128c) and `xla_tpu_enable_ici_rs_pipelining` **omitted** (enabling it regresses 397B by +110 ms at 128c / +140 ms at 256c).
+- **Wrapper-only external MoE bridge (#418):** strictly wrapper-only (zero internal kernel files included); `TT_LINEAGE_MOE_397B_TILES=1` selects the `(D=4096, F=1024)` TPU7x tiles.
+
+## Measured numbers (16,384 tokens/chip, 4K context, EP = 16)
+
+| Config | Chips | Med s/step | tok/s/chip | MFU | Peak HBM |
+|---|---:|---:|---:|---:|---:|
+| BF16 scan standalone (`#344`) | 128 | 3.170 s | 5,168 | 23.51% | 45.37 GiB |
+| BF16 scan + Dual-SC (`#355`) | 128 | 3.000 s | 5,461 | 24.80% | 45.36 GiB |
+| Pure-OSS `fp8_moe_attn` | 256 | 2.550 s | 6,425 | 29.18% | 84.74 GiB |
+| Pure-OSS `fp8_all` | 256 | 2.500 s | 6,554 | 29.81% | 75.98 GiB |
+| Lineage `fp8_moe_attn` (real router, CF 1.05) | 256 | 2.480 s | 6,606 | 30.03% | 84.08 GiB |
+| Lineage `fp8_moe_attn` (forced balance) | 256 | 2.390 s | 6,855 | 31.23% | 89.21 GiB |
+| **Lineage `fp8_all` (champion, 128c)** | **128** | **2.340 s** | **7,002** | **31.80%** | **86.35 GiB** |
+| **Lineage `fp8_all` (champion, 256c)** | **256** | **2.340 s** | **7,002** | **31.78%** | **76.28 GiB** |
 
 ## Training command
 
@@ -43,13 +48,13 @@ export PROJECT_ID=YOUR_PROJECT_ID
 export ZONE=YOUR_ZONE
 export CLUSTER_NAME=YOUR_CLUSTER_NAME
 export WORKLOAD_IMAGE=YOUR_TORCHTITAN_IMAGE
-export WORKLOAD_NAME="qwen35-397b-4k-ep16-$(date +%H%M%S)"
+export WORKLOAD_NAME="qwen35-397b-4k-fp8-$(date +%H%M%S)"
 
 gcluster job submit \
   --name "$WORKLOAD_NAME" \
   --cluster "$CLUSTER_NAME" \
   --compute-type tpu7x \
-  --topology 4x4x8 \
+  --topology 4x8x8 \
   --num-slices 1 \
   --location "$ZONE" \
   --project "$PROJECT_ID" \
@@ -58,13 +63,13 @@ gcluster job submit \
   --env="PYTHONUNBUFFERED=1" \
   --env="WORKERS_0_HOSTNAME=${WORKLOAD_NAME}-main-job-0-0.${WORKLOAD_NAME}" \
   --command "torchrun \
-    --nnodes=32 \
+    --nnodes=64 \
     --nproc_per_node=8 \
     --rdzv_backend=static \
     --rdzv_endpoint=\$WORKERS_0_HOSTNAME:29501 \
     --node_rank=\$TPU_WORKER_ID \
     -m torchtitan.experiments.tpu.train \
     --module=torchtitan.experiments.tpu.qwen3_5 \
-    --config=qwen35_moe_397b_4k_ep16_benchmark \
-    --training.steps=20"
+    --config=qwen35_moe_397b_4k_ep16_fp8_lineage_all_benchmark \
+    --training.steps=22"
 ```

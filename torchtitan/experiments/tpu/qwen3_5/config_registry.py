@@ -26,6 +26,7 @@ from torchtitan.experiments.tpu.distributed.cp_attention import (
     tpu_cp_load_balancer,
 )
 from torchtitan.experiments.tpu.graph_trainer.config import (
+    DualSparseCoreConfig,
     GraphSplitterConfig,
     TpuGraphTrainerCompileConfig,
     TpuGraphTrainerMemoryPolicy,
@@ -39,7 +40,10 @@ from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExpertsConverter,
 )
 from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
-from torchtitan.experiments.tpu.components.router import TpuRouterConverter
+from torchtitan.experiments.tpu.components.router import (
+    TpuRouterConverter,
+    TpuTokenChoiceTopKRouter,
+)
 from torchtitan.experiments.tpu.qwen3_5 import model_registry
 from torchtitan.experiments.tpu.qwen3_5.cp_gated_delta import GatedDeltaNetCPStrategy, GatedDeltaNetContextParallelTransform, ReduceDtype
 from torchtitan.experiments.tpu.qwen3_5.gated_delta import TpuGatedDeltaNet
@@ -54,6 +58,12 @@ from torchtitan.experiments.tpu.tpu_job_config import (
     TpuTrainerCompileConfig,
 )
 from torchtitan.models.common.attention import BaseAttention
+from torchtitan.models.common.moe import TokenChoiceTopKRouter
+
+_DISCARDED_TOKEN_COUNTER_OVERRIDE = (
+    "torchtitan.experiments.tpu.overrides.discarded_token_counter"
+    ".tpu_discarded_token_counter"
+)
 
 _TPU_MOE_CONVERTERS = [
     TpuTokenDispatcherConverter.Config(),
@@ -831,8 +841,8 @@ def _configure_397b_tokamax_splash(
     setattr(splash, f"sa_block_{name}", 1024)
 
 
-def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
-  """397B-A17B, 4K context, 8K tokens/rank, EP 16 Ring-of-Experts on 4x4x8.
+def qwen35_moe_397b_4k_ep16_dropless_benchmark() -> TpuGraphTrainer.Config:
+  """397B-A17B, 4K context, 8K tokens/rank, dropless EP 16 RoE on 4x4x8.
 
   Matches the TPU7x-4x4x8 (128 chips, 256 ranks) pure-BF16 benchmark setting:
   ``max_context_length = 4096``, ``num_tokens_per_microbatch_per_dp_rank =
@@ -876,16 +886,317 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
 def qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark() -> (
     TpuGraphTrainer.Config
 ):
-  """`qwen35_moe_397b_4k_ep16_benchmark` with MaxText's SparseCore flags.
+  """`qwen35_moe_397b_4k_ep16_dropless_benchmark` with MaxText's SC flags.
 
   Opt-in: `tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES` also changes the
   gradient reduction's rounding (towards the FP32-reduce run).
   """
-  cfg = qwen35_moe_397b_4k_ep16_benchmark()
+  cfg = qwen35_moe_397b_4k_ep16_dropless_benchmark()
   cfg.libtpu_init_flags = tpu_flags.merge_flags(
       cfg.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
   )
   return cfg
+
+
+# Runtime switches of the scan stack for the 397B 4K scan recipes, exported via
+# `config.env_vars` (`tpu_flags.apply_tpu_flags` uses `setdefault`, so a value
+# set in the launch environment wins).
+_397B_4K_SCAN_ENV = {
+    "TT_SCAN_MOE_PIPELINE": "3",
+    "TT_SCAN_MOE_PIPELINE_BARRIERS": "2",
+    "TT_SCAN_NATIVE_AG_DIM": "0",
+    "TT_FUSED_GDN": "1",
+    "TT_FUSED_GDN_PALLAS_CONV_BWD": "1",
+}
+
+_397B_4K_SCAN_DROPPED_FLAGS = (
+    "xla_tpu_offload_gather_to_sparsecore",
+    "xla_tpu_enable_offloading_scatter_to_sparsecore",
+    "xla_tpu_enable_offloading_sort_to_sparsecore",
+    "xla_tpu_enable_latency_hiding_layer_scheduler",
+)
+
+
+def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
+  """397B-A17B, 4K context, 16,384 tokens/chip, EP 16, on the periodic scan."""
+  cfg = qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark()
+  cfg.env_vars = tpu_flags.merge_flags(cfg.env_vars, _397B_4K_SCAN_ENV)
+  cfg.parallelism.fsdp_reshard_after_forward = "always"
+  cfg.compile = TpuGraphTrainerCompileConfig(
+      enable=True,
+      components=["model"],
+      mode="aot_fx_trace",
+      use_scan_layers=True,
+      memory_policy="tpu_selective",
+      save_regions=("layer_output", "attention.inner_attention"),
+      enable_passes=True,
+      scan_bucket_reduce_scatter_max_input_bytes=16 * 1024**2,
+      scan_bucket_all_gather_max_output_bytes=16 * 1024**2,
+      scan_bucket_all_gather_max_bucket_bytes=64 * 1024**2,
+      scan_expert_all_gathers_under_attn=False,
+      optimizer_compile="in_graph",
+      compile_grad_norm=False,
+  )
+  if _DISCARDED_TOKEN_COUNTER_OVERRIDE not in cfg.override.imports:
+    cfg.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)
+  cfg.tpu_config.ep_transport = "ring_of_experts"
+  cfg.tpu_config.ep_roe_3d_tokens = True
+  cfg.tpu_config.ep_token_chunks = 1
+  cfg.tpu_config.ep_capacity_factor = 1.05
+  cfg.tpu_config.ep_chunk_dw_fp32 = False
+  cfg.tpu_config.ep_scale_before_down_proj = True
+  cfg.optimizer.implementation = "fused"
+  assert cfg.model_spec is not None
+  for _, experts, _, _ in cfg.model_spec.model.traverse(
+      TpuGroupedExperts.Config
+  ):
+    experts.use_kernel_native_weight_layout = True
+    experts.use_gmm_v2 = True
+    experts.use_fused_w13 = True
+  for _, dispatcher, _, _ in cfg.model_spec.model.traverse(
+      TpuAllToAllTokenDispatcher.Config
+  ):
+    dispatcher.fuse_route_score_backward = False
+  for name in _397B_4K_SCAN_DROPPED_FLAGS:
+    cfg.libtpu_init_flags.pop(name, None)
+  cfg.libtpu_init_flags[
+      "xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes"
+  ] = "65536"
+  return cfg
+
+
+def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
+  """397B-A17B, 4K context, 16,384 tokens/chip, EP 16 BF16 scan benchmark."""
+  cfg = _qwen35_moe_397b_4k_ep16_scan()
+  cfg.debug.moe_force_load_balance = True
+  assert cfg.model_spec is not None
+  for _, router, _, _ in cfg.model_spec.model.traverse(
+      TokenChoiceTopKRouter.Config
+  ):
+    router._debug_force_load_balance = True  # pylint: disable=protected-access
+  return cfg
+
+
+# TPU7x FP8 gmm_v2 / tgmm_v2 tilings for Qwen3.5-397B (D=4096, F=1024, 2F=2048):
+# (fwd (M, K, N), dlhs (M, N, K), drhs (M, K, N)). drhs tile_m=512 fits the
+# 57.6 MiB scoped VMEM budget.
+_QWEN35_397B_FP8_V2_W13_TILINGS_TPU7X = (
+    (768, 1024, 2048),
+    (768, 2048, 2048),
+    (512, 2048, 2048),
+)
+_QWEN35_397B_FP8_V2_W2_TILINGS_TPU7X = (
+    (768, 1024, 2048),
+    (768, 2048, 1024),
+    (512, 1024, 2048),
+)
+
+_QWEN35_397B_FP8_CHAMP_ENV = {
+    "TT_RMS_NORM_GATED_2D_IO": "1",
+    "TT_FUSED_GDN_BWD_LAYOUT": "states",
+    "TT_DUAL_SC_LAYOUT_PIN_FP8": "1",
+    "TT_FP8_BWD_TOKEN_AG": "1",
+    "TT_SCAN_MOE_STAGE4_ORDER": "moe_first",
+    "TT_SCAN_MOE_DEFER_PREQB": "1",
+    "TT_SCAN_MOE_STAGE4_BARRIER": "0",
+}
+
+# Tuned TPU7x XLA flags for Qwen3.5-397B FP8 on 128c (4x4x8) and 256c (4x8x8).
+# Note: `xla_tpu_enable_ici_rs_pipelining` is intentionally omitted — enabling
+# it regresses 397B by +110 ms at 128c and +140 ms at 256c (+1.33 GiB HBM).
+_QWEN35_397B_FP8_CHAMP_FLAGS = {
+    "xla_tpu_enable_latency_hiding_layer_scheduler": "false",
+    "xla_tpu_sparse_core_all_gather_latency_multiplier": "6",
+    "xla_tpu_sparse_core_reduce_scatter_latency_multiplier": "6",
+    "xla_tpu_enable_sparse_core_offload_queuing_in_lhs": "true",
+    "xla_tpu_enable_sparse_core_collective_aggregator": "true",
+    "xla_tpu_enable_3d_reduce_scatter_decomposer": "false",
+    "xla_tpu_aggressive_opt_barrier_removal": "false",
+    "xla_tpu_scoped_vmem_limit_kib": "65472",
+    "xla_tpu_enable_sublane_major_scaling_bitcast_fusion": "false",
+    "xla_tpu_disable_sparse_core_collective_offload_remover": "true",
+    "xla_tpu_overlap_compute_collective_tc": "true",
+    "xla_tpu_scheduler_percent_shared_memory_limit": "94",
+    "xla_jf_rematerialization_percent_shared_memory_limit": "100",
+    "xla_tpu_enable_sparse_core_collective_offload_all_reduce": "true",
+    "xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes": "16384",
+    "xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes": "65536",
+}
+
+
+def _with_qwen35_397b_fp8_champ(
+    *,
+    dense_mode: Literal["attn", "all"],
+    fp8_lm_head: bool = False,
+    lineage_moe: bool = False,
+    force_load_balance: bool = True,
+) -> TpuGraphTrainer.Config:
+  """Qwen3.5-397B-A17B 4K EP16 scan recipe on the FP8 + Dual-SC stack (#419).
+
+  Combines the #344 scan base, #355/#415 FP8-aware Dual-SC pinning, #361
+  ``gated_delta.core`` save region, #452 dense RS bucketing
+  (``dense_max_chunk_elems=16384``), #368/#412-#417 FP8 kernels, and optional
+  #418 wrapper-only fused FP8 MoE bridge (``lineage_moe=True``).
+  """
+  cfg = (
+      qwen35_moe_397b_4k_ep16_benchmark()
+      if force_load_balance
+      else _qwen35_moe_397b_4k_ep16_scan()
+  )
+  assert cfg.model_spec is not None
+  cfg.training.steps = 22
+
+  for _, experts, _, _ in cfg.model_spec.model.traverse(
+      TpuGroupedExperts.Config
+  ):
+    experts.use_gmm_v2 = False
+    experts.use_fp8_grouped_mm = True
+    experts.fp8_use_gmm_v2 = True
+    experts.use_fused_w13 = True
+    experts.fp8_w13_fused_lhs_quant = True
+    experts.fp8_gather_quantized_weights = True
+    experts.fp8_fuse_dw_accum = True
+    experts.fp8_fused_w13_fwd = True
+    experts.fp8_dx_first_bwd_barrier = True
+    experts.fp8_w13_tilings = _QWEN35_397B_FP8_V2_W13_TILINGS_TPU7X
+    experts.fp8_w2_tilings = _QWEN35_397B_FP8_V2_W2_TILINGS_TPU7X
+
+  for _, router, _, _ in cfg.model_spec.model.traverse(
+      TpuTokenChoiceTopKRouter.Config
+  ):
+    router.vpu_gather_bwd = True
+
+  cfg.tpu_config.ep_quantize_token_all_gather = True
+  for _, dispatcher, _, _ in cfg.model_spec.model.traverse(
+      TpuAllToAllTokenDispatcher.Config
+  ):
+    dispatcher.ep_quantize_token_all_gather = True
+
+  # In `dense_mode == "all"`, GDN `in_proj_*` become `TpuFp8Linear` rather than
+  # BF16 `aten.mm`, so `gated_delta.in_proj` is included only for `attn` mode.
+  save_regions = [
+      "layer_output",
+      "attention.inner_attention",
+      "gated_delta.core",
+  ]
+  if dense_mode != "all":
+    save_regions.append("gated_delta.in_proj")
+  cfg.compile.save_regions = tuple(save_regions)
+  cfg.compile.scan_bucket_reduce_scatter_dense_max_chunk_elems = 16384
+  # Under FP8 + Dual-SC, anchoring expert weight AGs under GDN/Splash saves
+  # ~90 ms/step (unlike BF16).
+  cfg.compile.scan_expert_all_gathers_under_attn = True
+  cfg.compile.scan_expert_all_gathers_under_attn_bwd = True
+  cfg.compile.dual_sc_collectives = DualSparseCoreConfig(
+      enabled=True,
+      ep_group_size=cfg.parallelism.expert_parallel_degree,
+      fsdp_group_sizes_auto=True,
+      min_bytes=1024 * 1024,
+      only_bf16=False,
+      pin_ops=("ag", "ep_rs", "efsdp_rs"),
+      offload_small_ep_rs=True,
+      layout_pin="outer",
+      ep_core_id=0,
+      fsdp_core_id=1,
+  )
+  cfg.env_vars = tpu_flags.merge_flags(
+      cfg.env_vars, _QWEN35_397B_FP8_CHAMP_ENV
+  )
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags, _QWEN35_397B_FP8_CHAMP_FLAGS
+  )
+  cfg.libtpu_init_flags.pop("xla_tpu_enable_ici_rs_pipelining", None)
+
+  from torchtitan.experiments.tpu.kernels import fp8_linear  # pylint: disable=g-import-not-at-top
+
+  if dense_mode == "attn":
+    filter_fqns = ("lm_head", "gate", "delta_net", "shared_experts")
+  else:
+    filter_fqns = ("lm_head", "gate", "in_proj_a", "in_proj_b")
+  cfg.model_spec.model = fp8_linear.convert_linears(
+      cfg.model_spec.model,
+      filter_fqns=filter_fqns,
+      fp8_grad_weight=True,
+      fp8_grad_input=True,
+      fp8_gather_quantized_weights=True,
+  )
+
+  if fp8_lm_head:
+    if not isinstance(cfg.loss, PallasCrossEntropyLoss.Config):
+      raise ValueError(
+          f"Expected PallasCrossEntropyLoss.Config for fp8_lm_head, got {type(cfg.loss)}"
+      )
+    cfg.loss.use_fp8 = True
+    cfg.loss.b_block_size = 2048
+
+  if lineage_moe:
+    cfg.env_vars = tpu_flags.merge_flags(
+        cfg.env_vars,
+        {
+            "TT_LINEAGE_MOE_GMMV2": "1",
+            "TT_LINEAGE_MOE_ACT_SCALE_LOG2": "-1",
+            "TT_LINEAGE_MOE_397B_TILES": "1",
+        },
+    )
+
+  return cfg
+
+
+def qwen35_moe_397b_4k_ep16_fp8_moe_attn_benchmark() -> TpuGraphTrainer.Config:
+  """Pure-OSS FP8 MoE + Attention (`fp8_moe_attn`) Qwen3.5-397B 4K benchmark.
+
+  Measured on TPU7x-4x8x8 (256 chips, forced balance, CF 1.05): 2.550 s/step
+  (6,425 tokens/s/chip, 29.18% MFU, 84.74 GiB HBM).
+  """
+  return _with_qwen35_397b_fp8_champ(dense_mode="attn")
+
+
+def qwen35_moe_397b_4k_ep16_fp8_all_benchmark() -> TpuGraphTrainer.Config:
+  """Pure-OSS FP8 all-dense + LM head (`fp8_all`) Qwen3.5-397B 4K benchmark.
+
+  Measured on TPU7x-4x8x8 (256 chips, forced balance, CF 1.05): 2.500 s/step
+  (6,554 tokens/s/chip, 29.81% MFU, 75.98 GiB HBM).
+  """
+  return _with_qwen35_397b_fp8_champ(dense_mode="all", fp8_lm_head=True)
+
+
+def qwen35_moe_397b_4k_ep16_fp8_lineage_moe_attn_benchmark() -> (
+    TpuGraphTrainer.Config
+):
+  """FP8 MoE + Attention (`fp8_moe_attn`) with #418 fused FP8 MoE bridge.
+
+  Recommended training precision mode (keeps GDN and LM head in BF16).
+  Measured on TPU7x-4x8x8 (256 chips, forced balance, CF 1.05): 2.390 s/step
+  (6,855 tokens/s/chip, 31.23% MFU, 89.21 GiB HBM).
+  """
+  return _with_qwen35_397b_fp8_champ(dense_mode="attn", lineage_moe=True)
+
+
+def qwen35_moe_397b_4k_ep16_fp8_lineage_moe_attn_router_benchmark() -> (
+    TpuGraphTrainer.Config
+):
+  """Real-router (CF 1.05) `fp8_moe_attn` recipe with #418 fused FP8 MoE bridge.
+
+  Measured on TPU7x-4x8x8 (256 chips, real router, CF 1.05): 2.480 s/step
+  (6,606 tokens/s/chip, 30.03% MFU, 84.08 GiB HBM).
+  """
+  return _with_qwen35_397b_fp8_champ(
+      dense_mode="attn", lineage_moe=True, force_load_balance=False
+  )
+
+
+def qwen35_moe_397b_4k_ep16_fp8_lineage_all_benchmark() -> (
+    TpuGraphTrainer.Config
+):
+  """FP8 all-dense + LM head (`fp8_all`) with #418 fused FP8 MoE bridge.
+
+  Measured on TPU7x (forced balance, CF 1.05, 16,384 tokens/chip):
+  - 4x4x8 (128 chips): 2.340 s/step (7,002 tokens/s/chip, 31.80% MFU, 86.35 GiB)
+  - 4x8x8 (256 chips): 2.340 s/step (7,002 tokens/s/chip, 31.78% MFU, 76.28 GiB)
+  """
+  return _with_qwen35_397b_fp8_champ(
+      dense_mode="all", fp8_lm_head=True, lineage_moe=True
+  )
 
 
 def qwen35_moe_35b_split_tokamax_benchmark_allgather_cp2() -> (

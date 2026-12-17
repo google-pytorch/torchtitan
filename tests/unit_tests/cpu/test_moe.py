@@ -7,7 +7,6 @@
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest import mock
 from unittest.mock import call, patch
 
 import spmd_types as spmd
@@ -28,13 +27,13 @@ from torchtitan.models.common.config_utils import (
 from torchtitan.models.common.decoder_sharding import token_id_placement
 from torchtitan.models.common.linear import (
     ColumnParallelLinear,
-    Linear,
     RouterGateLinear,
-    RowParallelLinear,
+    SharedExpertRowParallelLinear,
 )
 from torchtitan.models.common.moe import (
     MicrobatchWiseLoadBalanceLoss,
     MoE,
+    RoundRobinTokenChoiceTopKRouter,
     TokenChoiceTopKRouter,
 )
 from torchtitan.models.common.moe_sharding import (
@@ -124,6 +123,21 @@ class TestMoE(unittest.TestCase):
                 gate=RouterGateLinear.Config(in_features=4, out_features=4),
             )
 
+    def test_round_robin_router_balances_assignments(self):
+        router = RoundRobinTokenChoiceTopKRouter.Config(
+            num_experts=4,
+            gate=RouterGateLinear.Config(in_features=4, out_features=4),
+            score_func=Sigmoid.Config(),
+            top_k=2,
+        ).build()
+
+        _, topk_expert_ids_TK, _ = router(torch.randn(4, 4))
+
+        torch.testing.assert_close(
+            topk_expert_ids_TK,
+            torch.tensor([[0, 1], [2, 3], [0, 1], [2, 3]]),
+        )
+
     def test_routed_experts_use_configured_activation(self):
         """Routed experts build and execute their configured binary activation."""
         activation_fn = SiTUGLU.Config(beta=4.0, linear_beta=25.0)
@@ -133,7 +147,6 @@ class TestMoE(unittest.TestCase):
             num_experts=2,
             top_k=1,
             param_init={},
-            comm_backend="standard",
         )
         config.activation_fn = activation_fn
         experts = config.build()
@@ -152,7 +165,6 @@ class TestMoE(unittest.TestCase):
                 num_experts=2,
                 top_k=1,
                 param_init={},
-                comm_backend="standard",
             ),
             output_postprocess=RMSNorm.Config(normalized_shape=4),
         )
@@ -291,12 +303,7 @@ class TestMoE(unittest.TestCase):
                 hidden_dim=8,
                 num_experts=num_experts,
                 top_k=top_k,
-                param_init={
-                "w1_EFD": nn.init.zeros_,
-                "w2_EDF": nn.init.zeros_,
-                "w3_EFD": nn.init.zeros_,
-            },
-                comm_backend="standard",
+                param_init={},
             ),
         ).build()
         with torch.no_grad():
@@ -382,12 +389,9 @@ class TestMoE(unittest.TestCase):
             router(x_TD, padding_mask_T=torch.zeros(3, dtype=torch.bool))
 
     def test_padding_mask_enters_moe_replicated_and_router_sharded(self):
-        for enable_ep, enable_sp in ((False, False), (True, False), (True, True)):
-            with self.subTest(enable_ep=enable_ep, enable_sp=enable_sp):
-                moe_config = _moe_sharding_config(
-                    enable_ep=enable_ep,
-                    enable_sp=enable_sp,
-                )
+        for enable_sp in (False, True):
+            with self.subTest(enable_sp=enable_sp):
+                moe_config = _moe_sharding_config(enable_sp=enable_sp)
                 assert moe_config.in_src_shardings is not None
                 self.assertIsNone(moe_config.in_dst_shardings)
                 self.assertEqual(
@@ -395,46 +399,34 @@ class TestMoE(unittest.TestCase):
                     _per_axis_types(token_id_placement()),
                 )
 
-                router_config = _router_sharding_config(
-                    enable_ep=enable_ep,
-                    enable_sp=enable_sp,
-                )
+                router_config = _router_sharding_config()
                 router_inputs = router_config.in_src_shardings
                 assert router_inputs is not None
                 self.assertIsNone(router_config.in_dst_shardings)
                 self.assertEqual(
                     _per_axis_types(router_inputs["x_TD"])[MeshAxisName.TP],
-                    spmd.S(0) if enable_ep else spmd.R,
+                    spmd.S(0),
                 )
                 self.assertEqual(
                     _per_axis_types(router_inputs["padding_mask_T"]),
-                    _per_axis_types(token_id_placement(enable_sp=enable_ep)),
+                    _per_axis_types(token_id_placement(enable_sp=True)),
                 )
 
-    def test_shared_expert_w2_type_follows_sequence_parallelism(self):
-        for enable_sp, expected_w2_type in (
-            (False, Linear.Config),
-            (True, RowParallelLinear.Config),
-        ):
-            with self.subTest(enable_sp=enable_sp):
-                config = make_shared_expert_ffn_config(
-                    dim=4,
-                    hidden_dim=8,
-                    enable_sp=enable_sp,
-                    w1_param_init={},
-                    w2w3_param_init={},
-                )
+    def test_shared_expert_uses_runtime_sp_aware_output_projection(self):
+        config = make_shared_expert_ffn_config(
+            dim=4,
+            hidden_dim=8,
+            w1_param_init={},
+            w2w3_param_init={},
+        )
 
-                self.assertIs(type(config.w13), ColumnParallelLinear.Config)
-                self.assertIs(type(config.w2), expected_w2_type)
-                self.assertEqual(config.w13.num_linears, 2)
+        self.assertIs(type(config.w13), ColumnParallelLinear.Config)
+        self.assertIs(type(config.w2), SharedExpertRowParallelLinear.Config)
+        self.assertEqual(config.w13.num_linears, 2)
 
     def test_common_shared_expert_input_gather_is_owned_by_w13(self):
-        moe_config = _moe_sharding_config(enable_ep=True, enable_sp=True)
-        shared_config, w13_config, _ = _shared_experts_sharding_configs(
-            enable_ep=True,
-            enable_sp=True,
-        )
+        moe_config = _moe_sharding_config(enable_sp=True)
+        shared_config, w13_config, _ = _shared_experts_sharding_configs(enable_sp=True)
 
         assert moe_config.in_src_shardings is not None
         assert shared_config.in_src_shardings is not None
@@ -550,18 +542,14 @@ class TestMoE(unittest.TestCase):
             moe._maybe_shard_routed_branch_inputs_across_tp(x_TD, None)
 
     def test_expert_branch_layouts_before_moe_boundary(self):
-        for enable_ep, enable_sp, expected, expected_routed in (
-            (False, False, spmd.R, spmd.R),
-            (True, False, spmd.P, spmd.S(0)),
-            (True, True, spmd.S(0), spmd.S(0)),
+        for enable_sp, expected in (
+            (False, spmd.P),
+            (True, spmd.S(0)),
         ):
-            with self.subTest(enable_ep=enable_ep, enable_sp=enable_sp):
-                shared, _w13, w2 = _shared_experts_sharding_configs(
-                    enable_ep=enable_ep, enable_sp=enable_sp
-                )
+            with self.subTest(enable_sp=enable_sp):
+                shared, _w13, w2 = _shared_experts_sharding_configs(enable_sp=enable_sp)
                 routed, _w13, _w2 = _routed_experts_sharding_configs(
-                    enable_ep=enable_ep,
-                    enable_sp=enable_sp,
+                    enable_ep=True,
                 )
 
                 shared_output = shared.out_src_shardings
@@ -580,7 +568,7 @@ class TestMoE(unittest.TestCase):
                 self.assertIsNone(w2.out_dst_shardings)
                 self.assertEqual(
                     _per_axis_types(routed_output).get(MeshAxisName.TP),
-                    expected_routed,
+                    spmd.S(0),
                 )
                 self.assertIsNone(routed.out_dst_shardings)
 
@@ -644,9 +632,6 @@ class TestMoE(unittest.TestCase):
                 ),
             )
 
-        def tp_type(layout):
-            return _per_axis_types(layout)[MeshAxisName.TP]
-
         moe_config = make_config()
         set_moe_sharding_config(
             moe_config,
@@ -654,222 +639,9 @@ class TestMoE(unittest.TestCase):
             enable_sp=False,
         )
 
-        root = moe_config.sharding_config
-        assert root is not None
-        self.assertIsNone(root.in_dst_shardings)
-        self.assertEqual(tp_type(root.out_src_shardings), spmd.I)
-        self.assertIsNone(root.out_dst_shardings)
-
-        shared = moe_config.shared_experts
-        assert shared.sharding_config.in_src_shardings is not None
-        self.assertEqual(tp_type(shared.sharding_config.in_src_shardings["x"]), spmd.R)
-        self.assertEqual(
-            tp_type(shared.w13.sharding_config.state_shardings["weight"]), spmd.S(1)
-        )
-        self.assertEqual(
-            tp_type(shared.w13.sharding_config.out_src_shardings), spmd.S(2)
-        )
-        self.assertEqual(
-            tp_type(shared.w2.sharding_config.state_shardings["weight"]), spmd.S(1)
-        )
-        self.assertEqual(tp_type(shared.w2.sharding_config.out_src_shardings), spmd.R)
-        self.assertIsNone(shared.w2.sharding_config.out_dst_shardings)
-
         routed = moe_config.routed_experts
-        assert routed.sharding_config.in_src_shardings is not None
-        self.assertIsNone(routed.sharding_config.in_dst_shardings)
-        for name in ("x_TD", "topk_scores_TK", "topk_expert_ids_TK"):
-            self.assertEqual(
-                tp_type(routed.sharding_config.in_src_shardings[name]), spmd.R
-            )
-        self.assertEqual(
-            tp_type(
-                routed.sharding_config.in_src_shardings["num_local_tokens_per_expert_E"]
-            ),
-            spmd.R,
-        )
-        self.assertEqual(tp_type(routed.sharding_config.out_src_shardings), spmd.R)
-        self.assertIsNone(routed.sharding_config.out_dst_shardings)
-        # Fork: EP-disabled routed experts carry replicated dense placements so
-        # their weights are DTensors under spmd_types FSDP (dp_mesh_dims),
-        # rather than upstream's None (plain tensors).
-        for grouped in (routed.w13, routed.w2):
-            placement = grouped.sharding_config.state_shardings["weight"]
-            self.assertEqual(tp_type(placement), spmd.R)
-            self.assertIsNone(grouped.sharding_config.in_src_shardings)
-            self.assertIsNone(grouped.sharding_config.out_src_shardings)
-
-    def test_padding_mask_generic_ep_dispatcher_error(self):
-        num_experts = 2
-        dim = 4
-        top_k = 1
-        moe_config = make_moe_config(
-            num_experts=num_experts,
-            router=make_router_config(
-                dim=dim,
-                num_experts=num_experts,
-                gate_param_init={"weight": nn.init.zeros_},
-                score_func=Sigmoid.Config(),
-                top_k=top_k,
-            ),
-            routed_experts=make_routed_experts_config(
-                dim=dim,
-                hidden_dim=8,
-                num_experts=num_experts,
-                top_k=top_k,
-                param_init={
-                "w1_EFD": nn.init.zeros_,
-                "w2_EDF": nn.init.zeros_,
-                "w3_EFD": nn.init.zeros_,
-            },
-                comm_backend="standard",
-            ),
-        )
-        # The padding skip (sentinel expert id), which EP dispatchers must
-        # support, is opt-in.
-        moe_config.skip_padding_tokens = True
-        moe = moe_config.build()
-
-        x_TD = torch.randn(4, dim)
-        padding_mask_T = torch.tensor([False, False, True, True])
-        with (
-            mock.patch.object(
-                type(moe.routed_experts.token_dispatcher),
-                "ep_mesh",
-                new_callable=mock.PropertyMock,
-                return_value=object(),
-            ),
-            self.assertRaises(NotImplementedError) as ctx,
-        ):
-            moe(x_TD, padding_mask_T=padding_mask_T)
-
-        msg = str(ctx.exception)
-        self.assertIn("EP dispatcher 'AllToAllTokenDispatcher'", msg)
-        self.assertIn("padding_mask_T", msg)
-        self.assertNotIn("tpu_config", msg)
-        self.assertNotIn("Ring-of-Experts", msg)
-        self.assertNotIn("transport", msg)
-
-    def test_set_moe_sharding_config_ep_off_replicated_inner_experts(self):
-        moe_config = make_moe_config(
-            num_experts=4,
-            router=make_router_config(
-                dim=16,
-                num_experts=4,
-                gate_param_init={"weight": nn.init.zeros_},
-                score_func=Sigmoid.Config(),
-                top_k=2,
-            ),
-            routed_experts=make_routed_experts_config(
-                dim=16,
-                hidden_dim=8,
-                num_experts=4,
-                top_k=2,
-                param_init={
-                "w1_EFD": nn.init.zeros_,
-                "w2_EDF": nn.init.zeros_,
-                "w3_EFD": nn.init.zeros_,
-            },
-                comm_backend="standard",
-            ),
-        )
-        set_moe_sharding_config(moe_config, enable_ep=False, enable_sp=False)
-        # Upstream's routed experts are the ``w13`` / ``w2`` GroupedLinears.
-        for grouped in (moe_config.routed_experts.w13, moe_config.routed_experts.w2):
-            state_shardings = grouped.sharding_config.state_shardings
-            self.assertEqual(set(state_shardings), {"weight"})
-            self.assertEqual(
-                _per_axis_types(state_shardings["weight"]),
-                {
-                    MeshAxisName.DP: spmd.R,
-                    MeshAxisName.CP: spmd.R,
-                    MeshAxisName.TP: spmd.R,
-                },
-            )
-        # Fork ``inner_experts`` branch also receives replicated placements.
-        from torchtitan.models.common.moe import GroupedExperts
-
-        moe_config.routed_experts.inner_experts = GroupedExperts.Config(
-            dim=16, hidden_dim=8, num_experts=4
-        )
-        set_moe_sharding_config(moe_config, enable_ep=False, enable_sp=False)
-        inner_shardings = (
-            moe_config.routed_experts.inner_experts.sharding_config.state_shardings
-        )
-        self.assertEqual(set(inner_shardings), {"w1_EFD", "w2_EDF", "w3_EFD"})
-
-    def test_gpt_oss_debug_model_parallelizes_with_ep1(self):
-        import torch.distributed as dist
-        from torch.distributed.tensor import DTensor
-        from torchtitan.distributed.parallelism_context import (
-            DistributedTopology,
-            ParallelismContext,
-        )
-        from torchtitan.models.gpt_oss.config_registry import gpt_oss_debugmodel
-
-        cfg = gpt_oss_debugmodel(seq_len=32)
-        created_group = not dist.is_initialized()
-        if created_group:
-            dist.init_process_group(
-                "gloo", store=dist.HashStore(), rank=0, world_size=1
-            )
-        try:
-            parallelism_context = ParallelismContext.from_config(
-                cfg.parallelism, DistributedTopology(world_size=1)
-            )
-            parallelism_context.build_mesh()
-            cfg.model.update_from_config(config=cfg)
-            with torch.device("meta"):
-                model = cfg.model.build()
-            model = model.parallelize(
-                parallelism_context=parallelism_context,
-                training=cfg.training,
-                parallelism=cfg.parallelism,
-                compile_config=cfg.compile,
-                ac_config=cfg.activation_checkpoint,
-                dump_folder="",
-            )
-            routed = model.layers["0"].moe.routed_experts
-            for grouped in (routed.w13, routed.w2):
-                self.assertIsInstance(grouped.weight, DTensor)
-                self.assertIsInstance(grouped.bias, DTensor)
-        finally:
-            if created_group:
-                dist.destroy_process_group()
-
-    def test_routed_experts_init_states_skips_buffer_when_ep_mesh_is_none(self):
-        from torchtitan.models.common.moe import RoutedExperts
-        from torchtitan.models.common.token_dispatcher import (
-            DeepEPTokenDispatcher,
-            HybridEPTokenDispatcher,
-        )
-
-        DeepEPTokenDispatcher.init_buffer(SimpleNamespace(ep_mesh=None))
-        HybridEPTokenDispatcher.init_buffer(SimpleNamespace(ep_mesh=None))
-
-        cfg = make_routed_experts_config(
-            dim=16,
-            hidden_dim=32,
-            num_experts=4,
-            top_k=2,
-            param_init={
-                "w1_EFD": nn.init.zeros_,
-                "w2_EDF": nn.init.zeros_,
-                "w3_EFD": nn.init.zeros_,
-            },
-            comm_backend="standard",
-        )
-        routed = RoutedExperts(cfg)
-        init_buf = mock.MagicMock()
-        routed.token_dispatcher.init_buffer = init_buf
-        with mock.patch.object(
-            type(routed.token_dispatcher),
-            "ep_mesh",
-            new_callable=mock.PropertyMock,
-            return_value=None,
-        ):
-            routed.init_states()
-        init_buf.assert_not_called()
+        self.assertIsNone(routed.w13.sharding_config)
+        self.assertIsNone(routed.w2.sharding_config)
 
 
 if __name__ == "__main__":

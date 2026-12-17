@@ -630,12 +630,19 @@ def test_ep_combine_delegates_to_standard_dispatcher():
     dispatcher = TpuAllToAllTokenDispatcher.Config(
         num_experts=2, top_k=2
     ).build()
-    dispatcher.ep_mesh = object()
     expected = torch.tensor([1.0])
 
-    with mock.patch.object(
-        AllToAllTokenDispatcher, "combine", return_value=expected
-    ) as combine:
+    with (
+        mock.patch.object(
+            TpuAllToAllTokenDispatcher,
+            "ep_mesh",
+            new_callable=mock.PropertyMock,
+            return_value=object(),
+        ),
+        mock.patch.object(
+            AllToAllTokenDispatcher, "combine", return_value=expected
+        ) as combine,
+    ):
         actual = dispatcher.combine(
             torch.empty(0), mock.sentinel.metadata, torch.empty(0)
         )
@@ -846,11 +853,18 @@ def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
     )
     plain_config.skip_padding_tokens = True
     plain_moe = plain_config.build()
-    plain_moe.routed_experts.token_dispatcher.ep_mesh = _FakeEpMesh()
-    with pytest.raises(
-        NotImplementedError,
-        match=r"EP dispatcher 'AllToAllTokenDispatcher' does not support padding_mask_T",
-    ) as exc_info:
+    with (
+        mock.patch.object(
+            AllToAllTokenDispatcher,
+            "ep_mesh",
+            new_callable=mock.PropertyMock,
+            return_value=_FakeEpMesh(),
+        ),
+        pytest.raises(
+            NotImplementedError,
+            match=r"EP dispatcher 'AllToAllTokenDispatcher' does not support padding_mask_T",
+        ) as exc_info,
+    ):
         plain_moe(x, padding_mask_T=padding_mask_T)
     assert "tpu_config" not in str(exc_info.value)
     assert "transport" not in str(exc_info.value)
@@ -1074,10 +1088,10 @@ def _parallel_dims_with_ep(has_ep):
 def test_scale_before_down_proj_refuses_expert_parallelism_at_parallelize():
   routed = _row_scaled_routed_experts()
   with mock.patch(
-      "torchtitan.models.common.moe.RoutedExperts.parallelize"
+      "torchtitan.models.common.moe.RoutedExperts._parallelize"
   ) as parent_parallelize:
     with pytest.raises(ValueError, match="expert_parallel_degree=1"):
-      routed.parallelize(_parallel_dims_with_ep(has_ep=True))
+      routed._parallelize(_parallel_dims_with_ep(has_ep=True))
   parent_parallelize.assert_not_called()
 
 
@@ -1098,28 +1112,28 @@ def _fp8_chunked_overflow_routed_experts():
 def test_fp8_experts_refuse_chunked_overflow_under_ep_at_parallelize():
   routed = _fp8_chunked_overflow_routed_experts()
   with mock.patch(
-      "torchtitan.models.common.moe.RoutedExperts.parallelize"
+      "torchtitan.models.common.moe.RoutedExperts._parallelize"
   ) as parent_parallelize:
     with pytest.raises(NotImplementedError, match="ep_overflow_mode='chunked'"):
-      routed.parallelize(_parallel_dims_with_ep(has_ep=True))
+      routed._parallelize(_parallel_dims_with_ep(has_ep=True))
   parent_parallelize.assert_not_called()
 
 
 def test_fp8_experts_allow_chunked_overflow_without_ep_at_parallelize():
   routed = _fp8_chunked_overflow_routed_experts()
   with mock.patch(
-      "torchtitan.models.common.moe.RoutedExperts.parallelize"
+      "torchtitan.models.common.moe.RoutedExperts._parallelize"
   ) as parent_parallelize:
-    routed.parallelize(_parallel_dims_with_ep(has_ep=False))
+    routed._parallelize(_parallel_dims_with_ep(has_ep=False))
   parent_parallelize.assert_called_once()
 
 
 def test_scale_before_down_proj_allows_ep1_parallelize():
   routed = _row_scaled_routed_experts()
   with mock.patch(
-      "torchtitan.models.common.moe.RoutedExperts.parallelize"
+      "torchtitan.models.common.moe.RoutedExperts._parallelize"
   ) as parent_parallelize:
-    routed.parallelize(_parallel_dims_with_ep(has_ep=False))
+    routed._parallelize(_parallel_dims_with_ep(has_ep=False))
   parent_parallelize.assert_called_once()
 
 
@@ -1137,9 +1151,9 @@ def test_scale_before_down_proj_allows_tpu_ep_transports_at_parallelize(
       scale_before_down_proj=True,
   ).build()
   with mock.patch(
-      "torchtitan.models.common.moe.RoutedExperts.parallelize"
+      "torchtitan.models.common.moe.RoutedExperts._parallelize"
   ) as parent_parallelize:
-    routed.parallelize(_parallel_dims_with_ep(has_ep=True))
+    routed._parallelize(_parallel_dims_with_ep(has_ep=True))
   parent_parallelize.assert_called_once()
 
 
@@ -1858,3 +1872,40 @@ def test_dispatch_and_combine_carry_their_ep_annotations():
     assert not hasattr(
         TpuAllToAllTokenDispatcher._warn_unquantized_token_transport, "__wrapped__"
     )
+
+
+def test_tpu_all_to_all_ep_mesh_fallback_pinning_and_clear():
+    """``TpuAllToAllTokenDispatcher.ep_mesh`` falls back to SPMD unless pinned."""
+    from types import SimpleNamespace
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+    from torchtitan.models.common.moe import GroupedExperts, RoutedExperts
+
+    routed = TpuRoutedExperts.Config(
+        inner_experts=GroupedExperts.Config(dim=8, hidden_dim=12, num_experts=2),
+        token_dispatcher=TpuAllToAllTokenDispatcher.Config(num_experts=4, top_k=2),
+    ).build()
+    dispatcher = routed.token_dispatcher
+    ambient_mesh = _FakeEpMesh(2)
+    pinned_mesh = _FakeEpMesh(4)
+
+    with mock.patch.object(
+        td, "spmd_sparse_mesh", return_value={"ep": ambient_mesh}
+    ):
+        assert dispatcher.ep_mesh is ambient_mesh
+
+    parallel_dims = SimpleNamespace(
+        ep_enabled=True,
+        get_optional_mesh=lambda name: pinned_mesh if name == "ep" else None,
+    )
+    with (
+        mock.patch.object(td, "spmd_sparse_mesh", return_value=None),
+        mock.patch.object(RoutedExperts, "_parallelize", return_value=routed),
+    ):
+        routed._parallelize(parallel_dims)
+        assert dispatcher.ep_mesh is pinned_mesh
+
+    dispatcher.ep_mesh = None
+    with mock.patch.object(
+        td, "spmd_sparse_mesh", return_value={"ep": ambient_mesh}
+    ):
+        assert dispatcher.ep_mesh is ambient_mesh

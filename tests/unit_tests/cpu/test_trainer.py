@@ -4,8 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import contextlib
 import weakref
-from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -134,7 +134,9 @@ def test_microbatch_generator_preserves_labels() -> None:
     assert trainer.metrics_processor.ntokens_since_last_log == 1
 
 
-def test_pp_forward_backward_microbatch_returns_sentinel_without_last_stage():
+def test_pp_forward_backward_microbatch_returns_sentinel_without_last_stage(
+    monkeypatch,
+):
     sentinel = torch.full((1,), -1.0)
     trainer = cast(
         TrainingEngine,
@@ -142,7 +144,6 @@ def test_pp_forward_backward_microbatch_returns_sentinel_without_last_stage():
             pp_has_first_stage=False,
             pp_has_last_stage=False,
             pp_schedule=SimpleNamespace(step=lambda **kwargs: None),
-            train_context=nullcontext,
             model_parts=[
                 SimpleNamespace(
                     preprocess_inputs=lambda input_dict, **kw: (
@@ -160,6 +161,7 @@ def test_pp_forward_backward_microbatch_returns_sentinel_without_last_stage():
             config=SimpleNamespace(
                 parallelism="PARA",
                 dataloader=SimpleNamespace(max_num_documents=None),
+                debug=SimpleNamespace(spmd_typechecking=False),
                 training=SimpleNamespace(
                     disable_cuda_graphs=True,
                     max_context_length=2048,
@@ -175,6 +177,10 @@ def test_pp_forward_backward_microbatch_returns_sentinel_without_last_stage():
         ),
     )
     _bind_pp_forward_backward_body(trainer)
+    monkeypatch.setattr(
+        "torchtitan.training_engine.dist_utils.get_spmd_context",
+        lambda **kwargs: contextlib.nullcontext(),
+    )
 
     loss = TrainingEngine.forward_backward_microbatch(
         trainer,
@@ -187,7 +193,9 @@ def test_pp_forward_backward_microbatch_returns_sentinel_without_last_stage():
     torch.testing.assert_close(loss, sentinel)
 
 
-def test_pp_forward_backward_microbatch_releases_consumed_loss_graphs() -> None:
+def test_pp_forward_backward_microbatch_releases_consumed_loss_graphs(
+    monkeypatch,
+) -> None:
     activation_refs: list[weakref.ReferenceType[torch.Tensor]] = []
     loss_refs: list[weakref.ReferenceType[torch.Tensor]] = []
     loss_containers: list[list[torch.Tensor]] = []
@@ -211,7 +219,6 @@ def test_pp_forward_backward_microbatch_releases_consumed_loss_graphs() -> None:
             pp_has_first_stage=True,
             pp_has_last_stage=True,
             pp_schedule=SimpleNamespace(step=schedule_step),
-            train_context=nullcontext,
             model_parts=[
                 SimpleNamespace(
                     preprocess_inputs=lambda input_dict, **kw: (
@@ -228,6 +235,7 @@ def test_pp_forward_backward_microbatch_releases_consumed_loss_graphs() -> None:
             preprocess_inputs_kwargs={},
             config=SimpleNamespace(
                 parallelism="PARA",
+                debug=SimpleNamespace(spmd_typechecking=False),
                 training=SimpleNamespace(
                     disable_cuda_graphs=True,
                     max_context_length=2048,
@@ -242,6 +250,10 @@ def test_pp_forward_backward_microbatch_releases_consumed_loss_graphs() -> None:
         ),
     )
     _bind_pp_forward_backward_body(trainer)
+    monkeypatch.setattr(
+        "torchtitan.training_engine.dist_utils.get_spmd_context",
+        lambda **kwargs: contextlib.nullcontext(),
+    )
 
     reporting_loss = TrainingEngine.forward_backward_microbatch(
         trainer,
@@ -798,6 +810,7 @@ def test_loading_checkpoint_rearms_replay_schedule():
 def test_initialize_preserves_phase_order():
     events = []
     model_mem_stats = object()
+    sd_sentinel = object()
     engine = cast(
         TrainingEngine,
         SimpleNamespace(
@@ -819,16 +832,13 @@ def test_initialize_preserves_phase_order():
             _initialize_forward_backward=MagicMock(
                 side_effect=lambda: events.append("forward_backward")
             ),
+            state_dict_adapter=sd_sentinel,
         ),
     )
-    model_spec = MagicMock()
-    sd_adapter = MagicMock()
-
     TrainingEngine.initialize(
         engine,
-        model_spec,
         compile_config=None,
-        sd_adapter=sd_adapter,
+        hf_assets_path="",
         create_seed_checkpoint=True,
     )
 
@@ -841,16 +851,62 @@ def test_initialize_preserves_phase_order():
     ]
     assert engine.model_device_mem_stats is model_mem_stats
     engine._initialize_model.assert_called_once_with(
-        model_spec,
         compile_config=None,
+        hf_assets_path="",
         create_seed_checkpoint=True,
     )
-    engine._initialize_optimizer.assert_called_once_with(model_spec)
+    engine._initialize_optimizer.assert_called_once_with()
     engine._initialize_checkpointer.assert_called_once_with(
         dataloader=None,
-        sd_adapter=sd_adapter,
+        sd_adapter=engine.state_dict_adapter,
     )
     engine._initialize_forward_backward.assert_called_once_with()
+
+
+def test_initialize_model_constructs_state_dict_adapter_from_cls():
+    class _StopAfterAdapter(Exception):
+        pass
+
+    adapter_sentinel = object()
+    adapter_cls_mock = MagicMock(return_value=adapter_sentinel)
+
+    class _FakeModel(MagicMock):
+        state_dict_adapter_cls = adapter_cls_mock
+
+    fake_model = _FakeModel()
+    model_cfg = SimpleNamespace(
+        build=lambda: fake_model,
+        get_nparams_and_flops=MagicMock(side_effect=_StopAfterAdapter),
+    )
+    cfg = SimpleNamespace(
+        model=model_cfg,
+        parallelism=SimpleNamespace(pp_enabled=False),
+        training=SimpleNamespace(
+            dtype="float32",
+            enable_cpu_offload=False,
+            max_context_length=16,
+        ),
+        activation_checkpoint=SimpleNamespace(mode="none"),
+        loss=SimpleNamespace(build=lambda **kwargs: MagicMock()),
+    )
+
+    engine = object.__new__(TrainingEngine)
+    engine.config = cast(Any, cfg)
+    engine.model_config = cast(Any, model_cfg)
+    engine.parallel_dims = cast(Any, SimpleNamespace(pp_enabled=False))
+    engine.device = torch.device("cpu")
+    engine.output_dir = ""
+
+    with pytest.raises(_StopAfterAdapter):
+        TrainingEngine._initialize_model(
+            engine,
+            compile_config=None,
+            hf_assets_path="/tmp/hf",
+            create_seed_checkpoint=True,
+        )
+
+    adapter_cls_mock.assert_called_once_with(model_cfg, "/tmp/hf")
+    assert engine.state_dict_adapter is adapter_sentinel
 
 
 def test_compute_training_performance_metrics():
@@ -1014,7 +1070,7 @@ def test_trainer_fake_backend_uses_ngpu_for_world_size(monkeypatch):
     model_cfg = MagicMock()
     model_cfg.update_from_config.side_effect = _StopInit
     cfg = SimpleNamespace(
-        model_spec=SimpleNamespace(model=model_cfg),
+        model=model_cfg,
         parallelism=ParallelismConfig(),
         comm=SimpleNamespace(mode="fake_backend"),
         training=SimpleNamespace(
@@ -1035,18 +1091,18 @@ def test_training_engine_allows_config_without_metrics():
     class _StopAfterMetrics(Exception):
         pass
 
-    fake_model = MagicMock()
+    class _FakeModel(MagicMock):
+        state_dict_adapter_cls = None
+
+    fake_model = _FakeModel()
+    fake_model.parallelize.return_value = fake_model
     fake_model.to_empty.side_effect = _StopAfterMetrics
     model_cfg = SimpleNamespace(
         build=lambda: fake_model,
         get_nparams_and_flops=lambda m, seq_len: (1, 1),
     )
     cfg = SimpleNamespace(
-        model_spec=SimpleNamespace(
-            model=model_cfg,
-            parallelize_fn=MagicMock(return_value=fake_model),
-            pipelining_fn=None,
-        ),
+        model=model_cfg,
         parallelism=SimpleNamespace(pp_enabled=False),
         training=SimpleNamespace(
             dtype="float32",
@@ -1071,7 +1127,7 @@ def test_training_engine_allows_config_without_metrics():
     ) as mock_moe_metrics:
         with pytest.raises(_StopAfterMetrics):
             engine._initialize_model(
-                cast(Any, cfg.model_spec), compile_config=None
+                compile_config=None, hf_assets_path=""
             )
 
     mock_moe_metrics.assert_called_once_with([fake_model], False)

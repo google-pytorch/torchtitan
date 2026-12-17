@@ -150,6 +150,22 @@ class BaseModel(Module, ABC):
             configure_moe_aux_loss_reduction(self, parallelism_context)
             if ac_config is not None:
                 ac_config.build(dump_folder=dump_folder).apply(self)
+            # Fork divergence from upstream pytorch/torchtitan: the TPU compile
+            # config carries an ``enable`` switch and per-component list
+            # upstream's CompileConfig used to have (#4895 removed
+            # TransformerBlock compilation from upstream).
+            if (
+                compile_config is not None
+                and getattr(compile_config, "enable", False)
+                and "model" in getattr(compile_config, "components", ())
+            ):
+                from torchtitan.experiments.tpu.components.compile import apply_compile
+
+                apply_compile(
+                    self,
+                    compile_config=compile_config,
+                    parallelism_context=parallelism_context,
+                )
             if not skip_dp:
                 self._apply_fsdp(
                     parallelism_context=parallelism_context,

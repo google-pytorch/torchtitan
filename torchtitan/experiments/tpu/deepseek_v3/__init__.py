@@ -174,7 +174,7 @@ def model_registry(
   Returns:
     The model spec.
   """
-  config = deepseek_v3_models.model_registry(
+  config = deepseek_v3_models.build_model_config(
       flavor,
       seq_len=seq_len,
       attn_backend=attn_backend,

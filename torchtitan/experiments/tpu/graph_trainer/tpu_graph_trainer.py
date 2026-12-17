@@ -1278,6 +1278,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 global_valid_tokens,
                 extra_kwargs,
             )
+        # The load-stat wrapper is the outer one, so it unwraps first. Must run
+        # before the precompiled-list/tuple check below so the (outputs, stats)
+        # wrapper tuple is not misread as [loss, *grads].
+        outputs = self._pop_ep_load_stat_outputs(outputs)
+        outputs = self._pop_ep_drop_stat_outputs(outputs)
         if isinstance(outputs, (list, tuple)) and not isinstance(outputs, FwdBwdOutputs):
             # precompile_main traces graph_builder.make_fwd_bwd_step: [loss, *grads].
             if self._collect_moe_routing_metrics:
@@ -1288,9 +1293,6 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             outputs = FwdBwdOutputs(
                 loss=loss, grads=grads, routing_metrics=(), loss_metrics={}
             )
-        # The load-stat wrapper is the outer one, so it unwraps first.
-        outputs = self._pop_ep_load_stat_outputs(outputs)
-        outputs = self._pop_ep_drop_stat_outputs(outputs)
         self.last_loss_metrics = outputs.loss_metrics
         if self._collect_moe_routing_metrics:
             set_moe_routing_metric_tensors([model], list(outputs.routing_metrics))

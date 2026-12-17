@@ -189,12 +189,19 @@ def _is_plain_linear(module: torch.nn.Module) -> bool:
   """
   if not isinstance(module, torch.nn.Linear):
     return False
-  if type(module) is torch.nn.Linear or type(module) is Linear:
+  forward = type(module).forward
+  if getattr(module, "num_linears", 1) != 1:
+    return False
+  # Upstream's ``Linear.forward`` only flattens/unflattens stacked weights
+  # (``num_linears > 1``); a single projection is a plain ``F.linear``.
+  # Check ``forward`` rather than ``type(module)`` so SimpleFSDP's dynamic
+  # wrapper subclasses (which inherit ``forward`` unchanged) still match.
+  if forward is torch.nn.Linear.forward or forward is Linear.forward:
     return True
   # Upstream's TP projections (#4704) only add collectives around the same
   # ``F.linear`` when a TP group is active; without TP they are plain.
   return (
-      type(module) in (ColumnParallelLinear, RowParallelLinear)
+      forward in (ColumnParallelLinear.forward, RowParallelLinear.forward)
       and spmd_mesh_size(MeshAxisName.TP) == 1
   )
 

@@ -194,6 +194,24 @@ def parallelize_hf_transformers(
     if ac_config is not None:
         ac_config.build(dump_folder=dump_folder).apply(model)
 
+    # Fork divergence from upstream pytorch/torchtitan: the TPU compile config
+    # carries an ``enable`` switch and per-component list upstream's
+    # CompileConfig used to have (#4895 removed TransformerBlock compilation
+    # from upstream).
+    compile_config = kwargs.get("compile_config")
+    if (
+        compile_config is not None
+        and getattr(compile_config, "enable", False)
+        and "model" in getattr(compile_config, "components", ())
+    ):
+        from torchtitan.experiments.tpu.components.compile import apply_compile
+
+        apply_compile(
+            model,
+            compile_config=compile_config,
+            parallelism_context=parallelism_context,
+        )
+
     if skip_dp:  # the caller supplies its own data-parallel wrapping
         return model
 

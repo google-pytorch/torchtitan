@@ -11,10 +11,13 @@
 ``fused_swiglu`` replaces every ``SwiGLU`` activation selected by the override
 framework, including dense feed-forwards, dist-GEMM feed-forwards, and grouped
 experts. Projection implementations remain unchanged.
+
+TODO(acisseJZhong): Revisit deprecating this override once DistMoE provides its
+own fused SwiGLU and DeepEP/HybridEP are retired. Local compile can then cover
+dense feed-forwards and the reference expert-parallel dispatcher.
 """
 
 from dataclasses import dataclass
-from typing import Any
 
 import spmd_types as spmd
 import torch
@@ -23,11 +26,12 @@ import triton.language as tl
 
 from torchtitan.config import derive, override
 from torchtitan.models.common.activation import BinaryActivationFn, SwiGLU
+from torchtitan.tools.utils import device_type
 
 __all__ = [
     "FusedSwiGLU",
     "fused_swiglu",
-    "silu_and_mul_backward_kernel",
+    "silu_and_mul_backward_kernel_",
     "silu_and_mul_forward_kernel",
     "silu_and_mul_op",
 ]
@@ -43,7 +47,7 @@ def _silu_and_mul_forward_kernel(
     up,
     out,
     offsets,
-    NUM_ROWS: tl.constexpr,
+    NUM_ROWS,  # Not constexpr: routed row counts change every step.
     NUM_COLS: tl.constexpr,
     NUM_OFFSETS: tl.constexpr,
     HAS_OFFSETS: tl.constexpr,
@@ -91,10 +95,8 @@ def _silu_and_mul_backward_kernel(
     grad_out,
     gate,
     up,
-    grad_gate,
-    grad_up,
     offsets,
-    NUM_ROWS: tl.constexpr,
+    NUM_ROWS,  # Not constexpr: routed row counts change every step.
     NUM_COLS: tl.constexpr,
     NUM_OFFSETS: tl.constexpr,
     HAS_OFFSETS: tl.constexpr,
@@ -104,14 +106,14 @@ def _silu_and_mul_backward_kernel(
     GATE_COL_STRIDE: tl.constexpr,
     UP_ROW_STRIDE: tl.constexpr,
     UP_COL_STRIDE: tl.constexpr,
-    GRAD_GATE_ROW_STRIDE: tl.constexpr,
-    GRAD_GATE_COL_STRIDE: tl.constexpr,
-    GRAD_UP_ROW_STRIDE: tl.constexpr,
-    GRAD_UP_COL_STRIDE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ) -> None:
-    """Backward for ``_silu_and_mul_forward_kernel`` over defined rows."""
+    """Backward for ``_silu_and_mul_forward_kernel`` over defined rows.
+
+    Stores the gradients over ``gate`` and ``up``: each program loads its tiles
+    before storing, and tiles do not overlap.
+    """
     row_start = tl.program_id(0).to(tl.int64) * BLOCK_M
     row_limit = NUM_ROWS
     if HAS_OFFSETS:
@@ -146,29 +148,26 @@ def _silu_and_mul_backward_kernel(
     silu_grad = sigmoid * (1.0 + gate_values * (1.0 - sigmoid))
 
     tl.store(
-        grad_gate
-        + rows[:, None] * GRAD_GATE_ROW_STRIDE
-        + cols[None, :] * GRAD_GATE_COL_STRIDE,
+        gate + rows[:, None] * GATE_ROW_STRIDE + cols[None, :] * GATE_COL_STRIDE,
         grad_values * up_values * silu_grad,
         mask=mask,
     )
     tl.store(
-        grad_up
-        + rows[:, None] * GRAD_UP_ROW_STRIDE
-        + cols[None, :] * GRAD_UP_COL_STRIDE,
+        up + rows[:, None] * UP_ROW_STRIDE + cols[None, :] * UP_COL_STRIDE,
         grad_values * silu,
         mask=mask,
     )
 
 
 def silu_and_mul_forward_kernel(
-    gate: torch.Tensor,
-    up: torch.Tensor,
+    gate_up: torch.Tensor,
     offsets: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute ``silu(gate) * up`` with optional grouped_mm row offsets."""
+    """Compute ``silu(gate) * up`` from ``gate_up [R, 2, F]``, with optional row offsets."""
     if offsets is not None and offsets.numel() == 0:
         raise ValueError("offsets must be non-empty when provided.")
+    # Strided views: the kernel reads both halves of gate_up in place.
+    gate, up = gate_up.unbind(-2)
     out = torch.empty_like(gate, memory_format=torch.contiguous_format)
 
     block_m = _SILU_AND_MUL_BLOCK_M
@@ -196,16 +195,15 @@ def silu_and_mul_forward_kernel(
     return out
 
 
-def silu_and_mul_backward_kernel(
+def silu_and_mul_backward_kernel_(
     grad_out: torch.Tensor,
-    gate: torch.Tensor,
-    up: torch.Tensor,
+    gate_up: torch.Tensor,
     offsets: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> None:
+    """Overwrite ``gate_up [R, 2, F]`` with its gradient."""
     if offsets is not None and offsets.numel() == 0:
         raise ValueError("offsets must be non-empty when provided.")
-    grad_gate = torch.empty_like(gate, memory_format=torch.contiguous_format)
-    grad_up = torch.empty_like(up, memory_format=torch.contiguous_format)
+    gate, up = gate_up.unbind(-2)
 
     block_m = _SILU_AND_MUL_BLOCK_M
     block_n = min(_MAX_BLOCK_N, triton.next_power_of_2(gate.shape[1]))
@@ -214,8 +212,6 @@ def silu_and_mul_backward_kernel(
         grad_out,
         gate,
         up,
-        grad_gate,
-        grad_up,
         offsets if offsets is not None else gate,
         NUM_ROWS=gate.shape[0],
         NUM_COLS=gate.shape[1],
@@ -227,91 +223,82 @@ def silu_and_mul_backward_kernel(
         GATE_COL_STRIDE=gate.stride(1),
         UP_ROW_STRIDE=up.stride(0),
         UP_COL_STRIDE=up.stride(1),
-        GRAD_GATE_ROW_STRIDE=grad_gate.stride(0),
-        GRAD_GATE_COL_STRIDE=grad_gate.stride(1),
-        GRAD_UP_ROW_STRIDE=grad_up.stride(0),
-        GRAD_UP_COL_STRIDE=grad_up.stride(1),
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         num_warps=8,
     )
-    return grad_gate, grad_up
 
 
 @torch.library.custom_op(
     "torchtitan::silu_and_mul",
     mutates_args=(),
-    device_types="cuda",
+    device_types=device_type,
 )
 def silu_and_mul_op(
-    gate: torch.Tensor,
-    up: torch.Tensor,
+    gate_up: torch.Tensor,
     offsets: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute ``silu(gate) * up`` over optionally offset-limited rows."""
-    return silu_and_mul_forward_kernel(gate, up, offsets)
+    """Compute ``silu(gate) * up`` from ``gate_up [R, 2, F]``, with optional row offsets."""
+    return silu_and_mul_forward_kernel(gate_up, offsets)
 
 
 @silu_and_mul_op.register_fake
 def silu_and_mul_op_fake(
-    gate: torch.Tensor,
-    up: torch.Tensor,
+    gate_up: torch.Tensor,
     offsets: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return torch.empty_like(gate, memory_format=torch.contiguous_format)
+    return gate_up.new_empty(gate_up.shape[0], gate_up.shape[2])
 
 
 @torch.library.custom_op(
-    "torchtitan::silu_and_mul_backward",
-    mutates_args=(),
-    device_types="cuda",
+    "torchtitan::silu_and_mul_backward_",
+    mutates_args=("gate_up",),
+    device_types=device_type,
 )
-def silu_and_mul_backward_op(
+def silu_and_mul_backward_op_(
     grad_out: torch.Tensor,
-    gate: torch.Tensor,
-    up: torch.Tensor,
+    gate_up: torch.Tensor,
     offsets: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute gradients for ``torchtitan::silu_and_mul``."""
-    return silu_and_mul_backward_kernel(grad_out, gate, up, offsets)
+) -> None:
+    """Overwrite ``gate_up`` with its gradient for ``torchtitan::silu_and_mul``."""
+    silu_and_mul_backward_kernel_(grad_out, gate_up, offsets)
 
 
-@silu_and_mul_backward_op.register_fake
+@silu_and_mul_backward_op_.register_fake
 def silu_and_mul_backward_op_fake(
     grad_out: torch.Tensor,
-    gate: torch.Tensor,
-    up: torch.Tensor,
+    gate_up: torch.Tensor,
     offsets: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return (
-        torch.empty_like(gate, memory_format=torch.contiguous_format),
-        torch.empty_like(up, memory_format=torch.contiguous_format),
-    )
+) -> None:
+    return None
 
 
 def silu_and_mul_autograd_backward(ctx, grad_out):
     if ctx.has_offsets:
-        gate, up, offsets = ctx.saved_tensors
+        gate_up, offsets = ctx.saved_tensors
     else:
-        gate, up = ctx.saved_tensors
+        (gate_up,) = ctx.saved_tensors
         offsets = None
-    grad_gate, grad_up = silu_and_mul_backward_op(
-        grad_out,
-        gate,
-        up,
-        offsets,
-    )
-    return grad_gate, grad_up, None
+    # Saves a [R, 2, F] buffer. Nothing reads gate_up after this: its producer,
+    # w13, needs only its input and weight for backward.
+    silu_and_mul_backward_op_(grad_out, gate_up, offsets)
+    return gate_up, None
 
 
 def silu_and_mul_setup_context(ctx, inputs, output):
-    gate, up = inputs[:2]
-    offsets = inputs[2] if len(inputs) > 2 else None
+    gate_up = inputs[0]
+    if gate_up.is_leaf and gate_up.requires_grad:
+        raise ValueError(
+            "torchtitan::silu_and_mul overwrites gate_up with its gradient in "
+            "backward, so gate_up must be an autograd intermediate such as "
+            "w13's output, not a leaf tensor."
+        )
+    offsets = inputs[1] if len(inputs) > 1 else None
     ctx.has_offsets = offsets is not None
     if offsets is None:
-        ctx.save_for_backward(gate, up)
+        ctx.save_for_backward(gate_up)
     else:
-        ctx.save_for_backward(gate, up, offsets)
+        ctx.save_for_backward(gate_up, offsets)
 
 
 silu_and_mul_op.register_autograd(
@@ -320,7 +307,16 @@ silu_and_mul_op.register_autograd(
 
 
 class FusedSwiGLU(BinaryActivationFn):
-    """SwiGLU activation implemented by the fused Triton operation."""
+    """SwiGLU activation implemented by the fused Triton operation.
+
+    Backward overwrites ``gate_up`` with its gradient instead of allocating a
+    new ``[T, 2, F]`` tensor. So ``gate_up`` must be ``w13``'s output, whose
+    backward needs only its input and weight, and no other op may save it:
+    saved-tensor hooks (remat, activation offload) skip autograd's version
+    check, so a second saver would silently read the gradient. For the same
+    reason ``gate_up`` can't be backpropagated through twice
+    (``retain_graph=True``).
+    """
 
     @dataclass(kw_only=True, slots=True)
     class Config(BinaryActivationFn.Config):
@@ -330,35 +326,35 @@ class FusedSwiGLU(BinaryActivationFn):
         pass
 
     def __call__(
-        self,
-        gate: torch.Tensor,
-        up: torch.Tensor,
-        **kwargs: Any,
+        self, gate_up: torch.Tensor, *, offsets: torch.Tensor | None = None
     ) -> torch.Tensor:
-        offsets = kwargs.get("offsets")
+        # Eager: the compiler can't fuse into the Triton op, so the base's compiled
+        # region would only add graphs.
         if offsets is not None:
-            return silu_and_mul_op(gate, up, offsets)
-        return _silu_and_mul_2d(gate, up)
+            return silu_and_mul_op(gate_up, offsets)
+        return _silu_and_mul_dense(gate_up)
+
+    def _activation_fn(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        # Only satisfies the abstract base: the __call__ above never calls it.
+        return torch.nn.functional.silu(gate) * up
 
 
-def _silu_and_mul_2d(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+def _silu_and_mul_dense(gate_up: torch.Tensor) -> torch.Tensor:
     # TODO(pianpwk): Migrate this local_map workaround to a custom op SPMD
     # propagation rule registration system.
+    gate_up_type = (
+        {"dp": spmd.V, "cp": spmd.V, "tp": spmd.V},
+        spmd.PartitionSpec(("dp", "cp"), None, "tp"),
+    )
     activation_type = (
         {"dp": spmd.V, "cp": spmd.V, "tp": spmd.V},
         spmd.PartitionSpec(("dp", "cp"), "tp"),
     )
-    return spmd.local_map(
-        in_types=(activation_type, activation_type),
-        out_types=activation_type,
-    )(
-        lambda gate, up: silu_and_mul_op(
-            gate.reshape(-1, gate.shape[-1]),
-            up.reshape(-1, up.shape[-1]),
-        ).reshape(gate.shape)
-    )(
-        gate, up
-    )
+    return spmd.local_map(in_types=(gate_up_type,), out_types=activation_type)(
+        lambda gate_up: silu_and_mul_op(
+            gate_up.reshape(-1, *gate_up.shape[-2:])
+        ).reshape(*gate_up.shape[:-2], gate_up.shape[-1])
+    )(gate_up)
 
 
 @override(

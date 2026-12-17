@@ -31,10 +31,10 @@ from torchtitan.components.checkpointer import (
     EMA,
     LR_SCHEDULER,
     MODEL,
+    ModelWrapper,
     OPTIMIZER,
     TRAIN_STATE,
 )
-from torchtitan.components.data.loader import BaseDataLoader
 from torchtitan.components.optim import (  # noqa: N811
     EMA as EMAContainer,
     LRSchedulersContainer,
@@ -42,9 +42,9 @@ from torchtitan.components.optim import (  # noqa: N811
 )
 from torchtitan.experiments.torchft.manager import TorchFTManager
 from torchtitan.experiments.torchft.optimizer import TorchFTOptimizersContainer
-from torchtitan.protocols.state_dict_adapter import BaseStateDictAdapter
+from torchtitan.models.base.state_dict_adapter import BaseStateDictAdapter
 from torchtitan.tools import filesystem
-from torchtitan.tools.utils import GarbageCollection
+from torchtitan.tools.garbage_collector import GarbageCollector
 
 
 logger = logging.getLogger(__name__)
@@ -82,12 +82,11 @@ class TorchFTCheckpointManager(CheckpointManager):
         self,
         config: Config,
         *,
-        dataloader: BaseDataLoader | None,
         model_parts: list[nn.Module],
         optimizers: OptimizersContainer,
         lr_schedulers: LRSchedulersContainer,
         ema: EMAContainer | None,
-        states: dict[str, Any],
+        extra_states: dict[str, Any],
         sd_adapter: BaseStateDictAdapter | None,
         base_folder: str = "",
         ft_manager: TorchFTManager | None = None,
@@ -95,12 +94,11 @@ class TorchFTCheckpointManager(CheckpointManager):
         # Initialize the base checkpoint manager (without FT)
         super().__init__(
             config,
-            dataloader=dataloader,
             model_parts=model_parts,
             optimizers=optimizers,
             lr_schedulers=lr_schedulers,
             ema=ema,
-            states=states,
+            extra_states=extra_states,
             sd_adapter=sd_adapter,
             base_folder=base_folder,
         )
@@ -120,14 +118,38 @@ class TorchFTCheckpointManager(CheckpointManager):
             )
 
         if self.ft_manager:
+            assert ft_manager is not None
+            model_state = self.states[MODEL]
+            assert isinstance(model_state, ModelWrapper)
+            assert isinstance(optimizers, TorchFTOptimizersContainer)
             optimizers.init_cache_state_dict()
 
+            # zero_grad() starts the quorum, and with an async quorum TorchFT
+            # calls state_dict() on its quorum thread while the training thread
+            # runs the forward and backward. model.state_dict() would run FSDP2's
+            # pre-save hook there, which reshards the parameters they use. So
+            # the training thread snapshots the model state right before each
+            # quorum starts. Semi-sync training (LocalSGD, DiLoCo) starts the
+            # quorum from its own sync hooks, outside zero_grad(), and the
+            # training thread waits for it there, so it reads model.state_dict()
+            # when asked.
+            recovery_model_state: dict[str, Any] | None = None
+            if ft_manager.use_async_quorum:
+                recovery_model_state = model_state.snapshot_state_dict()
+
+                def snapshot_model_state() -> None:
+                    nonlocal recovery_model_state
+                    recovery_model_state = model_state.snapshot_state_dict()
+
+                optimizers.register_pre_quorum_hook(snapshot_model_state)
+
             def state_dict():
-                assert isinstance(optimizers, TorchFTOptimizersContainer)
                 optimizers._refresh_cached_state_dict()
                 ret = {}
                 for k, v in self.states.items():
-                    if k in {MODEL, OPTIMIZER, LR_SCHEDULER, TRAIN_STATE, EMA}:
+                    if k == MODEL and recovery_model_state is not None:
+                        ret[k] = recovery_model_state
+                    elif k in {MODEL, OPTIMIZER, LR_SCHEDULER, TRAIN_STATE, EMA}:
                         ret[k] = v.state_dict()
                 return ret
 
@@ -138,13 +160,17 @@ class TorchFTCheckpointManager(CheckpointManager):
 
             # pyrefly: ignore [missing-attribute]
             self.ft_manager.set_state_dict_fns(load_state_dict, state_dict)
-            assert ft_manager is not None
             self.ft_replica_id = ft_manager.replica_id
 
         # FT may need staging even without async_with_pinned_mem
         if self.enable_ft_dataloader_checkpoints:
+            if DATALOADER not in extra_states:
+                raise ValueError(
+                    "fault-tolerant dataloader checkpointing requires "
+                    f"extra_states[{DATALOADER!r}]"
+                )
             self.enable_staging = True
-            self.ft_states = {DATALOADER: dataloader}
+            self.ft_states = {DATALOADER: extra_states[DATALOADER]}
 
             # FT needs gloo pg for async dataloader checkpoints
             if self.pg is None:
@@ -156,19 +182,14 @@ class TorchFTCheckpointManager(CheckpointManager):
         if self.enable_ft_dataloader_checkpoints:
             self._ft_save(curr_step)
 
-        if not self.enable_ft_dataloader_checkpoints or (
-            self.ft_manager
-            # pyrefly: ignore [missing-attribute]
-            and self.ft_manager.participating_rank() == 0
-        ):
+        if self._is_checkpoint_owner():
             return super()._save(curr_step, last_step)
-        if self.enable_ft_dataloader_checkpoints:
-            assert self.ft_manager is not None
-            logger.info(
-                "Replica %d doesn't save checkpoint.",
-                # pyrefly: ignore [missing-attribute]
-                self.ft_manager.participating_rank(),
-            )
+        assert self.ft_manager is not None
+        logger.info(
+            "Replica %s doesn't save the full checkpoint.",
+            # pyrefly: ignore [missing-attribute]
+            self.ft_manager.participating_rank(),
+        )
         # The per-replica dataloader checkpoint above is a side channel, not the
         # checkpoint this return value describes, so a replica that skipped the
         # full save reports False.
@@ -182,22 +203,23 @@ class TorchFTCheckpointManager(CheckpointManager):
         from_hf: bool,
         from_quantized: bool,
     ) -> None:
+        # The dataloader comes from the per-replica checkpoint instead, and only
+        # when this load includes it (not excluded, not a model-only load).
+        load_ft_dataloader = bool(self.enable_ft_dataloader_checkpoints) and (
+            DATALOADER in states
+        )
+        if load_ft_dataloader:
+            states = {k: v for k, v in states.items() if k != DATALOADER}
         super()._load_checkpoint(
             states,
             checkpoint_id,
             from_hf=from_hf,
             from_quantized=from_quantized,
         )
-        if self.enable_ft_dataloader_checkpoints and not from_hf:
+        if load_ft_dataloader and not from_hf:
             load_step = self._parse_step(checkpoint_id.rsplit("/", 1)[-1])
             if load_step is not None:
                 self._ft_load(load_step)
-
-    def _states_to_load(self, model_only: bool) -> dict[str, Any]:
-        states = super()._states_to_load(model_only)
-        if self.enable_ft_dataloader_checkpoints:
-            states.pop(DATALOADER, None)
-        return states
 
     def _wait_for_saving(self) -> None:
         # _ft_save() always uses AsyncMode.ASYNC (regardless of self.async_mode),
@@ -212,13 +234,15 @@ class TorchFTCheckpointManager(CheckpointManager):
         if self.async_mode != AsyncMode.ASYNC_WITH_PINNED_MEM:
             self.save_future = None
 
+    def _is_checkpoint_owner(self) -> bool:
+        if self.ft_manager is None:
+            return True
+        # A missing participating rank does not grant checkpoint ownership.
+        # pyrefly: ignore [missing-attribute]
+        return self.ft_manager.participating_rank() == 0
+
     def _should_purge(self) -> bool:
-        if not super()._should_purge():
-            return False
-        if self.enable_ft_dataloader_checkpoints:
-            # pyrefly: ignore [missing-attribute]
-            return bool(self.ft_manager and self.ft_manager.participating_rank() == 0)
-        return True
+        return super()._should_purge() and self._is_checkpoint_owner()
 
     def _ft_folder(self) -> str:
         return filesystem.join(self.folder, f"ft-replicat-{self.ft_replica_id}")
@@ -250,7 +274,7 @@ class TorchFTCheckpointManager(CheckpointManager):
             from_hf=False,
             from_quantized=False,
         )
-        GarbageCollection.collect("GC collection for checkpoint loading.")
+        GarbageCollector.collect("GC collection for checkpoint loading.")
         logger.info(
             f"Finished loading the torchft checkpoint in "
             f"{time.monotonic() - begin:.2f} seconds."

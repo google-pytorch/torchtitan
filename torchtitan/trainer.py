@@ -5,37 +5,43 @@
 # LICENSE file in the root directory of this source tree.
 
 import copy
-import dataclasses
 import json
 import logging
 import os as os
 import time
 from collections.abc import Iterable, Iterator
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any
 
 import torch
-from torch.distributed.elastic.multiprocessing.errors import record
 
+from torchtitan.components.checkpointer import DATALOADER
 from torchtitan.components.data.loader import BaseDataLoader, DataloaderExhaustedError
+
+from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.components.data.types import TrainingMicrobatch
+from torchtitan.components.loss import combine_loss_metrics
 from torchtitan.components.optim.optimizer import get_moe_load_balancing_metrics
 from torchtitan.components.tokenizer import BaseTokenizer, HuggingFaceTokenizer
-from torchtitan.components.validate import BaseValidator, Validator
-from torchtitan.config import apply_overrides, Configurable
+from torchtitan.components.validator import BaseValidator, Validator
+from torchtitan.config import (
+    apply_overrides,
+    Configurable,
+    OverrideConfig,
+    PrecisionConfig,
+)
+from torchtitan.config.format import format_config
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import (
     DistributedTopology,
     ParallelismContext,
     utils as dist_utils,
 )
-from torchtitan.distributed.cuda_graph import cuda_graphs_supported
-from torchtitan.distributed.local_compile import LocalCompileConfig
+from torchtitan.models.base.model import BaseModel
 from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
+from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.metrics import ensure_pp_loss_visible, MetricsProcessor
-from torchtitan.protocols.model import BaseModel
 from torchtitan.training_engine import TrainingEngine
 
 
@@ -132,6 +138,9 @@ class Trainer(Configurable):
 
         model: BaseModel.Config
 
+        precision: PrecisionConfig = field(default_factory=PrecisionConfig)
+        """Parameter, compute, and gradient-reduction dtypes of the model."""
+
         hf_assets_path: str = "./tests/assets/tokenizer"
         """
         Path to HF assets folder. This folder contains local copies of Hugging Face assets,
@@ -145,31 +154,32 @@ class Trainer(Configurable):
         tokenizer: BaseTokenizer.Config = field(
             default_factory=HuggingFaceTokenizer.Config
         )
+        vision_processor: VisionProcessor.Config | None = None
+        """The model's image and video preprocessing, e.g.
+        ``VisionProcessor.Config(**QWEN3_5_VISION_PROCESSOR_KWARGS)`` with the
+        settings next to the model's special tokens. Built once and handed to
+        the dataloader, like the tokenizer. None: no image or video inputs."""
         dataloader: BaseDataLoader.Config = field(default_factory=BaseDataLoader.Config)
-        compile: LocalCompileConfig = field(default_factory=LocalCompileConfig)
         validator: Validator.Config | None = None
         dump_folder: str = "./outputs"
 
         create_seed_checkpoint: bool = False
         """Initialize and save an unsharded model-only checkpoint, then exit."""
 
+        override: OverrideConfig = field(default_factory=OverrideConfig)
+        """Registered overrides applied to this config tree when the trainer is
+        constructed."""
+
         def __post_init__(self):
             TrainingEngine.Config.__post_init__(self)
+            if (
+                self.dist_moe_runtime is not None
+                and self.precision.param_dtype != "bfloat16"
+            ):
+                raise ValueError("Dist-MoE requires precision.param_dtype='bfloat16'")
             if self.debug.batch_invariant:
                 raise ValueError(
                     "Batch-invariant mode is not needed in supervised learning."
-                )
-
-            if (
-                not self.training.disable_cuda_graphs
-                and cuda_graphs_supported()
-                and self.parallelism.pipeline_parallel_degree > 1
-                and self.validator is not None
-            ):
-                raise ValueError(
-                    "CUDA graphs with pipeline parallelism do not support "
-                    "validation because validation reinitializes the shared "
-                    "pipeline schedule. Disable validation or CUDA graphs."
                 )
 
             if self.model is not None:
@@ -178,28 +188,20 @@ class Trainer(Configurable):
                     parallelism=self.parallelism,
                     training=self.training,
                     debug=self.debug,
-                    activation_checkpoint=self.activation_checkpoint,
-                    local_compile_config=self.compile,
+                    activation_remat=self.activation_remat,
                     max_num_documents=self.dataloader.max_num_documents,
                 )
-
-        def to_dict(self) -> dict[str, Any]:
-            d = {}
-            for f in dataclasses.fields(self):
-                val = getattr(self, f.name)
-                if hasattr(val, "to_dict"):
-                    d[f.name] = val.to_dict()
-                elif dataclasses.is_dataclass(val):
-                    d[f.name] = asdict(val)
-                else:
-                    d[f.name] = val
-            return d
+            if self.create_seed_checkpoint and (
+                self.checkpointer is None or self.checkpointer.load_only
+            ):
+                raise ValueError(
+                    "create_seed_checkpoint requires a checkpointer with "
+                    "load_only=False."
+                )
 
         def maybe_log(self) -> None:
             if self.debug.print_config:
-                logger.info(
-                    f"Running with configs: {json.dumps(self.to_dict(), indent=2, ensure_ascii=False)}"
-                )
+                logger.info(f"Running with configs: {format_config(self)}")
 
             if self.debug.save_config_file is not None:
                 config_file = os.path.join(
@@ -221,14 +223,13 @@ class Trainer(Configurable):
     engine_cls: type[TrainingEngine] = TrainingEngine
 
     tokenizer: BaseTokenizer
+    vision_processor: VisionProcessor | None
     dataloader: BaseDataLoader
     validator: BaseValidator
     metrics_processor: MetricsProcessor
     gradient_accumulation_steps: int
     num_pp_microbatches: int
 
-    # Enable debug tracing on failure: https://pytorch.org/docs/stable/elastic/errors.html
-    @record
     def __init__(self, config: Config):
         self.config = config
         model_config = copy.deepcopy(config.model)
@@ -238,19 +239,11 @@ class Trainer(Configurable):
         if config.override.imports:
             apply_overrides(config.override, config)
         model_config = config.model
-        validate_model_training_config(
-            model_config,
-            parallelism=config.parallelism,
-            training=config.training,
-            debug=config.debug,
-            activation_checkpoint=config.activation_checkpoint,
-            local_compile_config=config.compile,
-            max_num_documents=config.dataloader.max_num_documents,
-        )
 
         self.engine = self.engine_cls(
             config,
             model_config=model_config,
+            precision=config.precision,
             max_num_documents=config.dataloader.max_num_documents,
             output_dir=config.dump_folder,
         )
@@ -263,8 +256,9 @@ class Trainer(Configurable):
         if parallelism_context.dp_enabled:
             dp_mesh = parallelism_context.get_mesh("dp")
             dp_degree, dp_rank = dp_mesh.size(), dp_mesh.get_local_rank()
+            dp_ranks = torch.distributed.get_process_group_ranks(dp_mesh.get_group())
         else:
-            dp_degree, dp_rank = 1, 0
+            dp_degree, dp_rank, dp_ranks = 1, 0, None
 
         # metrics logging
         self.metrics_processor = config.metrics.build(
@@ -275,6 +269,7 @@ class Trainer(Configurable):
             config_dict=config.to_dict(),
             has_quantization=engine.has_quantization,
         )
+        self._local_num_flops_since_last_log = 0
         color = self.metrics_processor.color
 
         self.num_pp_microbatches = (
@@ -301,6 +296,15 @@ class Trainer(Configurable):
         )
 
         self.tokenizer = config.tokenizer.build(tokenizer_path=config.hf_assets_path)
+        self.vision_processor = (
+            config.vision_processor.build()
+            if config.vision_processor is not None
+            else None
+        )
+        self.build_mrope_positions = (
+            isinstance(config.model, MultimodalModel.Config)
+            and config.model.uses_mrope_positions
+        )
         num_tokens_per_microbatch = (
             config.training.num_tokens_per_microbatch_per_dp_rank
         )
@@ -308,16 +312,24 @@ class Trainer(Configurable):
             dp_world_size=dp_degree,
             dp_rank=dp_rank,
             tokenizer=self.tokenizer,
-            max_context_length=config.training.max_context_length,
+            max_context_length=config.model.max_context_length,
             num_tokens_per_microbatch=num_tokens_per_microbatch,
+            vision_processor=self.vision_processor,
+            build_mrope_positions=self.build_mrope_positions,
+            dp_ranks=dp_ranks,
         )
 
-        engine.initialize(
-            compile_config=config.compile,
-            dataloader=self.dataloader,
-            hf_assets_path=config.hf_assets_path,
-            create_seed_checkpoint=config.create_seed_checkpoint,
-        )
+        try:
+            engine.initialize(
+                extra_states={DATALOADER: self.dataloader},
+                hf_assets_path=config.hf_assets_path,
+                create_seed_checkpoint=config.create_seed_checkpoint,
+            )
+        except Exception:
+            # config.build() cannot return this partially initialized Trainer,
+            # so the outer entrypoint has no object through which to close it.
+            engine.close()
+            raise
 
         if parallelism_context.pp_enabled:
             ensure_pp_loss_visible(
@@ -325,14 +337,14 @@ class Trainer(Configurable):
                 pp_schedule=config.parallelism.pipeline_parallel_schedule,
                 color=color,
             )
-        self.metrics_processor.num_flops_per_token = engine.num_flops_per_token
         self.metrics_processor.optimizers = engine.optim.optimizers
         self.metrics_processor.model_parts = engine.model_parts
 
-        logger.info(
-            "Peak FLOPS used for computing MFU: "
-            f"{self.metrics_processor.gpu_peak_flops:.3e}"
-        )
+        if self.metrics_processor.gpu_peak_flops is not None:
+            logger.info(
+                "Peak FLOPS used for computing MFU: "
+                f"{self.metrics_processor.gpu_peak_flops:.3e}"
+            )
         logger.info(
             f"{engine.device.type.upper()} memory usage for model: "
             f"{engine.model_device_mem_stats.max_reserved_gib:.2f}GiB"
@@ -352,14 +364,18 @@ class Trainer(Configurable):
             )
 
             self.validator = config.validator.build(
+                accelerator_graph_enabled=engine._forward_backward_accelerator_graph_enabled,
+                cuda_graph_annotation_config=config.profiler.maybe_cuda_graph_annotation_config(),
                 parallelism=config.parallelism,
                 dp_world_size=dp_degree,
                 dp_rank=dp_rank,
                 tokenizer=self.tokenizer,
+                vision_processor=self.vision_processor,
+                build_mrope_positions=self.build_mrope_positions,
                 parallelism_context=parallelism_context,
                 loss_fn=engine.loss_fn,
                 metrics_processor=self.metrics_processor,
-                seq_len=config.training.max_context_length,
+                seq_len=config.model.max_context_length,
                 num_tokens_per_microbatch=num_tokens_per_microbatch,
                 pp_schedule=pp_schedule,
                 pp_has_first_stage=pp_has_first_stage,
@@ -371,7 +387,7 @@ class Trainer(Configurable):
             f"{num_tokens_per_dp_rank} tokens per DP rank, "
             f"{num_tokens_per_train_step} tokens per train step, "
             f"gradient accumulation steps {self.gradient_accumulation_steps}, "
-            f"maximum context length {config.training.max_context_length}, "
+            f"maximum context length {config.model.max_context_length}, "
             f"total steps {config.training.steps} "
             f"(warmup {config.optim.lr_scheduler.warmup_steps})"
         )
@@ -410,6 +426,13 @@ class Trainer(Configurable):
         engine = self.engine
         current_step = engine.num_completed_steps + 1
         should_log = self.metrics_processor.should_log(current_step)
+        # Start a new metrics window on the first step after loading and right
+        # after the last log or validation, so it leaves out a checkpoint saved
+        # or a validation run at that step. should_log() above initializes
+        # step_last_log on the first step, so keep this check after it.
+        if self.metrics_processor.step_last_log == engine.num_completed_steps:
+            self.metrics_processor.reset()
+            self._local_num_flops_since_last_log = 0
 
         # Keep these variables local to shorten the code as these are
         # the major variables that are used in the training loop.
@@ -417,97 +440,156 @@ class Trainer(Configurable):
         # All groups form one optimizer step. Each microbatch group forms one
         # complete PP step, or one local forward/backward when PP is disabled.
         microbatch_groups: list[list[TrainingMicrobatch]] = []
-        local_valid_tokens = 0
+        local_loss_token_counts: torch.Tensor | None = None
+        local_routing_token_counts: torch.Tensor | None = None
         for _ in range(self.gradient_accumulation_steps):
             microbatch_group = []
             for _ in range(self.num_pp_microbatches):
                 with sl.log_trace_span("fetching_batch"):
                     microbatch = next(data_iterator)
-                local_valid_tokens += microbatch.num_valid_tokens
+                if local_loss_token_counts is None:
+                    local_loss_token_counts = torch.zeros_like(
+                        microbatch.loss_token_counts
+                    )
+                    local_routing_token_counts = torch.zeros_like(
+                        microbatch.routing_token_counts
+                    )
+                local_loss_token_counts.add_(microbatch.loss_token_counts)
+                assert local_routing_token_counts is not None
+                local_routing_token_counts.add_(microbatch.routing_token_counts)
                 microbatch_group.append(microbatch)
             microbatch_groups.append(microbatch_group)
-        sl.log_trace_scalar({"local_valid_tokens": local_valid_tokens})
-
-        # Keep the global token count on device so loss normalization does not
-        # introduce a CPU synchronization in the training path.
-        local_valid_tokens_tensor = torch.tensor(
-            local_valid_tokens,
-            dtype=torch.int64,
-            device=engine.device,
+        assert local_loss_token_counts is not None
+        assert local_routing_token_counts is not None
+        local_main_loss_token_count = (
+            local_loss_token_counts
+            if local_loss_token_counts.ndim == 0
+            else local_loss_token_counts[0]
         )
-        if parallelism_context.dp_enabled:
-            dp_mesh = parallelism_context.get_mesh("dp")
-            global_valid_tokens = dist_utils.dist_sum_tensor(
-                local_valid_tokens_tensor, dp_mesh
+        sl.log_trace_scalar({"local_valid_tokens": int(local_main_loss_token_count)})
+        num_loss_objectives = local_loss_token_counts.numel()
+        global_token_counts = torch.cat(
+            (
+                local_loss_token_counts.reshape(-1),
+                local_routing_token_counts.reshape(-1),
             )
-        else:
-            global_valid_tokens = local_valid_tokens_tensor
-
+        ).to(engine.device, non_blocking=True)
+        if parallelism_context.dp_enabled:
+            global_token_counts = dist_utils.dist_sum_tensor(
+                global_token_counts, parallelism_context.get_mesh("dp")
+            )
+        global_loss_token_counts = global_token_counts[:num_loss_objectives].reshape(
+            local_loss_token_counts.shape
+        )
+        global_routing_token_counts = global_token_counts[num_loss_objectives:].reshape(
+            local_routing_token_counts.shape
+        )
         forward_backward_result = engine.forward_backward(
             microbatch_groups=microbatch_groups,
-            global_valid_tokens=global_valid_tokens,
+            global_loss_token_counts=global_loss_token_counts,
+            global_routing_token_counts=global_routing_token_counts,
+        )
+        # Emit the previous logged step after this step is queued, so waiting
+        # for its values overlaps with this step on the device.
+        self.metrics_processor.flush()
+        global_main_loss_token_count = (
+            global_loss_token_counts
+            if global_loss_token_counts.ndim == 0
+            else global_loss_token_counts[0]
         )
 
         # Capture the learning rates used by this optimizer update before the
         # scheduler advances in engine.optim_step().
         lr_metrics = engine.optim.lr_schedulers.get_metrics() if should_log else {}
         grad_norm = engine.optim_step()
+        self._local_num_flops_since_last_log += forward_backward_result.num_flops
 
         # log metrics
         if not should_log:
             return
 
         accumulated_loss = forward_backward_result.loss
+        mean_num_flops = self._local_num_flops_since_last_log
 
         with sl.log_trace_span("collect_dist_metrics"):
-            sl.log_trace_scalar({"global_valid_tokens": int(global_valid_tokens)})
+            # Combine loss metrics over microbatches and loss-mesh ranks; under PP,
+            # ranks without the last stage have none.
+            # TODO(#4202): migrate loss-metric collection to the distributed
+            # tensor logging framework once it lands.
+            loss_mesh = parallelism_context.get_optional_mesh("loss")
+            loss_metrics = dict(
+                combine_loss_metrics(
+                    (
+                        microbatch_metrics
+                        for group_metrics in forward_backward_result.loss_metrics
+                        for microbatch_metrics in group_metrics
+                    ),
+                    mesh=loss_mesh,
+                )
+            )
 
             if parallelism_context.dp_cp_enabled:
-                loss_mesh = parallelism_context.get_optional_mesh("loss")
 
                 # For global_avg_loss, we want the average loss across all ranks:
                 # accumulated_loss = local_loss_sum / global_valid_tokens
                 # global_avg_loss = sum(local_loss_sum) / global_valid_tokens
                 #                 = sum(accumulated_loss)
                 #
-                # For global_max_loss, we want the max of local average losses across ranks:
-                # local_avg_loss = local_loss_sum / local_valid_tokens
-                #                = (accumulated_loss * global_valid_tokens) / local_valid_tokens
-                # global_max_loss = max(local_avg_loss)
-                local_avg_loss = (
-                    accumulated_loss * global_valid_tokens / local_valid_tokens
+                # For global_max_loss, we want the max of the DP-local average losses.
+                # local_valid_tokens counts the tokens of the whole CP group, so the
+                # DP-local loss sum also sums over CP:
+                # dp_local_avg_loss = dp_local_loss_sum / local_valid_tokens
+                #                   = sum_cp(accumulated_loss) * global_valid_tokens
+                #                     / local_valid_tokens
+                # global_max_loss = max_dp(dp_local_avg_loss)
+                dp_local_loss = dist_utils.dist_sum_tensor(
+                    accumulated_loss, parallelism_context.get_optional_mesh("cp")
+                )
+                dp_local_avg_loss = (
+                    dp_local_loss
+                    * global_main_loss_token_count
+                    / local_main_loss_token_count
                 )
                 global_avg_loss, global_max_loss, global_ntokens_seen = (
-                    dist_utils.dist_sum(accumulated_loss, loss_mesh),
-                    dist_utils.dist_max(local_avg_loss, loss_mesh),
-                    dist_utils.dist_sum(
-                        torch.tensor(
-                            engine.ntokens_seen,
-                            dtype=torch.int64,
-                            device=engine.device,
+                    dist_utils.dist_sum_tensor(accumulated_loss, loss_mesh),
+                    dist_utils.dist_max_tensor(
+                        dp_local_avg_loss, parallelism_context.get_optional_mesh("dp")
+                    ),
+                    dist_utils.dist_sum_tensor(
+                        torch.tensor(engine.ntokens_seen, dtype=torch.int64).to(
+                            engine.device, non_blocking=True
                         ),
                         loss_mesh,
                     ),
                 )
+                if parallelism_context.dp_enabled:
+                    mean_num_flops = dist_utils.dist_mean_tensor(
+                        torch.tensor(mean_num_flops, dtype=torch.float64).to(
+                            engine.device, non_blocking=True
+                        ),
+                        parallelism_context.get_mesh("dp"),
+                    )
             else:
-                global_avg_loss = global_max_loss = float(accumulated_loss.item())
+                global_avg_loss = global_max_loss = accumulated_loss
                 global_ntokens_seen = engine.ntokens_seen
 
         extra_metrics = {
             "n_tokens_seen": global_ntokens_seen,
             **lr_metrics,
             **collect_aux_loss_metrics(parallelism_context),
+            **loss_metrics,
         }
         extra_metrics.update(get_moe_load_balancing_metrics(engine.model_parts))
-        self.metrics_processor.log(
+        self.metrics_processor.log_async(
             engine.num_completed_steps,
             global_avg_loss,
             global_max_loss,
-            float(grad_norm.item()),
+            grad_norm,
             extra_metrics=extra_metrics,
+            num_flops=mean_num_flops,
+            trace_scalars={"global_valid_tokens": global_main_loss_token_count},
         )
 
-    @record
     def train(self):
         config = self.config
         engine = self.engine
@@ -540,11 +622,10 @@ class Trainer(Configurable):
                         last_step=(engine.num_completed_steps == config.training.steps)
                     )
 
-                    # Run validation if validator is available
-                    if (
-                        self.config.validator is not None
-                        and self.validator.should_validate(engine.num_completed_steps)
+                    if config.validator is not None and self.validator.should_validate(
+                        engine.num_completed_steps
                     ):
+                        self.metrics_processor.flush()
                         self.validator.validate(
                             engine.model_parts, engine.num_completed_steps
                         )
@@ -566,10 +647,15 @@ class Trainer(Configurable):
                             ),
                             parallelism_context=engine.parallelism_context,
                         )
-        finally:
-            # The entry point also calls close() for checkpoint and graph
-            # cleanup; close the profiler here so direct train() callers get
-            # balanced lifecycle handling.
+            self.metrics_processor.flush()
+        except BaseException as e:
+            # Pass the failure so an OOM writes the exit memory snapshot. The
+            # entry point also calls close() for checkpoint and graph cleanup;
+            # close the profiler here so direct train() callers get balanced
+            # lifecycle handling.
+            engine.close_profiler(e)
+            raise
+        else:
             engine.close_profiler()
 
         if torch.distributed.get_rank() == 0:

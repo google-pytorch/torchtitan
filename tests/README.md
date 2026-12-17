@@ -7,22 +7,46 @@ This directory contains tests for the torchtitan project, including unit tests a
 - `unit_tests/cpu/`: Unit tests that run without a GPU
 - `unit_tests/gpu/`: Tests that require GPUs; multi-GPU tests use the
   `multi_gpu` pytest marker
+
+  Both mirror the source tree: a test for `torchtitan/<path>/<module>.py` lives
+  under `unit_tests/{cpu,gpu}/<path>/` (e.g. `models/common/`,
+  `components/data/`, `distributed/flex_shard/`). `recipes/` covers
+  `torchtitan_recipes` (overrides and recipe sanity) and `scripts/` covers
+  `scripts/`. Tests of the trainer as a whole stay at the top level.
 - `rl/unit_tests/cpu/`: RL unit tests that run without a GPU
 - `rl/unit_tests/gpu/`: RL tests that require GPUs; multi-GPU tests use the
   `multi_gpu` pytest marker and each runs under its own `torchrun` launch
-- `rl/integration_tests/`: RL end-to-end runner
-- `integration_tests/`: Contains integration tests that test multiple components together
+- `integration_tests/`: End-to-end tests, one module per suite. Each module
+  holds the suite's run configurations next to the test definitions that name
+  them, so adding a test edits one file.
   - `features.py`: Tests for torchtitan features and composability
-  - `flux.py`: Tests for the FLUX model
+  - `models.py`: Tests for model architectures
+  - `flux.py`: Tests for the FLUX model (training, then image generation)
   - `h100.py`: Tests cases for H100 GPUs
   - `b200.py`: Test cases that require SM100 or SM103 GPUs
-  - `models.py`: Tests for model architectures
+  - `rl.py`: RL end-to-end suites (`rl`, `rl_h100`, `rl_b200`)
+  - `run_tests.py`: The runner for every suite
+  - `hardware_skips/`: Hardware-specific skip list; see
+    [README](integration_tests/hardware_skips/README.md)
 - `assets/`: Contains test assets and fixtures used by the tests
   - `losses/`: Golden loss and gradient norm curves for the numerics guards
   - `tokenizer/`: Tokenizer configuration and vocabulary files for testing
   - `custom_schedule.csv`: Custom PP schedule for testing
 
 ## TorchTitan CI Design
+
+### Draft PRs
+
+A draft PR starts no test job. Lint still runs on drafts, on a GitHub-hosted
+runner. The unit tests start when the PR is marked ready. To run a suite on a
+draft, add its `ciflow/*` label by hand: the `.github/labeler.yml` rules add
+these labels only to ready PRs.
+The GraphTrainer H100 suite is the exception: with `ciflow/h100.8` it still
+starts only once the PR is ready.
+
+`.github/scripts/check_drafts_skip_ci.py` (a pre-commit hook) fails a workflow
+or a `.github/labeler.yml` rule that breaks this. A new workflow that has to run
+on drafts goes in that script's `RUNS_ON_DRAFTS` list.
 
 ### Integration tests (Goal: E2E composability)
 
@@ -59,14 +83,17 @@ into `main`. Scheduled runs also execute the complete suite with Real PG.
   label remains attached.
 - B200 cadence: opt-in pull requests carrying the `ciflow/b200` label and
   pushes affecting Kimi K3 on `main`. The lane uses Real PG and currently runs
-  the Kimi K3 multimodal FSDP test.
+  Kimi K3 multimodal coverage across FSDP, TP, EP, PP, and VPP, plus an
+  FSDP+EP numerical regression.
 
 Feature tests provide depth of infrastructure composability. Fake-PG runs check
 that feature combinations configure, transform, and complete training, while
 Real-PG runs additionally cover real collectives and distributed state. Model
 tests provide width across supported implementations. Their definitions remain
 separate for clarity. Each 8 GPU Real-PG suite runs as its own CI job with an
-independent timeout; the model job also runs the FLUX integration tests.
+independent timeout. The fake-pg job runs the FLUX suite together with
+`features,models`; the real-pg models job runs it in a second `run_tests` call,
+including when the first failed, and the job still fails if either suite failed.
 
 ### Numerics tests (Goal: deterministic regression coverage)
 
@@ -164,7 +191,7 @@ pip install -r requirements.txt
 To run the integration tests:
 
 ```bash
-python -m tests.integration_tests.run_tests <output_dir> [--test_suite TEST_SUITE[,TEST_SUITE...]] [--execution_mode {fake_pg,real_pg}] [--test_scope {all,real_pg_required}] [--test_name TEST_NAME] [--ngpu NGPU]
+python -m tests.integration_tests.run_tests <output_dir> [--test_suite TEST_SUITE[,TEST_SUITE...]] [--execution_mode {fake_pg,real_pg}] [--test_scope {all,real_pg_required}] [--test_name TEST_NAME[,TEST_NAME...]] [--ngpu NGPU]
 ```
 
 Arguments:
@@ -173,16 +200,21 @@ Arguments:
 - `--execution_mode`: (Optional) Run with Fake PG or Real PG (default: `real_pg`)
 - `--test_scope`: (Optional) Run all selected tests or only tests marked
   `use_real_pg=True` (default: `all`)
-- `--test_name`: (Optional) Specific test to run by name (default: "all")
+- `--test_name`: (Optional) Comma-separated test names to run (default: "all")
 - `--ngpu`: (Optional) Number of GPUs to use for testing (default: 8)
 - `--export-numerics`: (Optional) Export results for numerical tests instead of
   comparing against their `golden_numerics_path` files
+- `--hf_assets_path`: (Optional) HF checkpoint exported to configs as
+  `TORCHTITAN_TEST_HF_ASSETS_PATH` (used by RL tests that need real weights)
 
-Each test names the full configurations it runs, one per run, and the runner passes
-them to `run_train.sh` as the `MODULE` and `CONFIG` env vars. The configurations
-live in [torchtitan_recipes/tests](../torchtitan_recipes/tests/), one module per
-test suite. To run something else, add a configuration there and a test entry
-that names it.
+Each test names the full configurations it runs, one per run. By default each
+configuration runs `torchtitan.train` through `run_train.sh`, which receives the
+`MODULE`, `CONFIG` and `ENTRYPOINT` env vars. A test can set `entrypoints` to
+launch another module per configuration (e.g. Flux image generation). RL tests
+use `torchtitan.rl.train`, which places its own processes with Monarch, so the
+runner starts it with `python -m` and runs RL suites sequentially. Suite
+configurations live in the suite module itself; reusable model debug
+configurations live in [torchtitan_recipes/tests](../torchtitan_recipes/tests/).
 
 Examples:
 ```bash
@@ -203,6 +235,9 @@ python -m tests.integration_tests.run_tests test_output --test_suite h100 --exec
 
 # Run B200-only cases with real process groups
 python -m tests.integration_tests.run_tests test_output --test_suite b200 --execution_mode real_pg --ngpu 8
+
+# Run the RL end-to-end suite (requires the RL dependencies)
+python -m tests.integration_tests.run_tests test_output --test_suite rl --ngpu 8
 ```
 
 ### Running Unit Tests
@@ -228,16 +263,45 @@ torchrun --nproc-per-node=2 -m pytest tests/rl/unit_tests/gpu/test_bitwise_parit
 
 The RL CPU and GPU unit workflows (`unit_test_cpu_rl.yaml`, `unit_test_gpu_rl.yaml`) run
 on `main` pushes, every 12 hours, and on PRs with the `ciflow/rl` label, which is added
-automatically to PRs that touch RL code (see `.github/labeler.yml`). When a PR
+automatically to non-draft PRs that touch RL code (see `.github/labeler.yml`). When a PR
 changes `.ci/docker/`, use the existing `ciflow/docker` label to build its image;
 rerun the RL unit job after that image is available.
+
+The H100/B200 RL workflows (`integration_test_rl_h100.yaml`,
+`integration_test_rl_b200.yaml`) share environment setup between standalone GPU
+checks and full GRPO integration:
+
+| Trigger | H100 | B200 |
+| --- | --- | --- |
+| PR tag (`ciflow/rl/*` or `ciflow/b200/*`, respectively) | Standalone checks | Standalone checks |
+| Push to `main` | Standalone checks | No run |
+| Daily at 00:00 UTC on `main` | Standalone checks + GRPO | Standalone checks + GRPO |
+| Daily at 12:00 UTC on `main` | Standalone checks | No run |
+| Manual dispatch | Standalone checks + GRPO | Standalone checks + GRPO |
+
+These workflows still reserve eight-GPU H100/B200 runners. Their GRPO suites
+cover Kimi K3 and DeepSeek V3, plus Dist-MoE on B200; those configurations are
+checked automatically once a day rather than on PR tags or `main` pushes.
+
+Manual runs require repository write access. Select an upstream branch with
+**Run workflow**, or dispatch an upstream branch or tag with the CLI:
+
+```bash
+gh workflow run integration_test_rl_h100.yaml --repo pytorch/torchtitan --ref BRANCH_OR_TAG
+```
+
+For a fork PR, a maintainer must use an upstream branch or tag pointing to the
+desired PR commit, such as its `ciflow/rl/*` or `ciflow/b200/*` tag; the fork branch
+is not available in the upstream branch picker. Manual runs on `main` do not
+cancel scheduled runs; repeated runs on the same non-`main` ref cancel the
+previous run.
 
 ### Running Specific Unit Test Files
 
 To run a specific test file:
 
 ```bash
-pytest -s tests/unit_tests/cpu/test_config_loader.py
+pytest -s tests/unit_tests/cpu/config/test_config_loader.py
 ```
 
 ### Running Specific Test Functions in Unit Tests
@@ -245,5 +309,5 @@ pytest -s tests/unit_tests/cpu/test_config_loader.py
 To run a specific test function:
 
 ```bash
-pytest -s tests/unit_tests/cpu/test_config_loader.py::test_operational_overrides
+pytest -s tests/unit_tests/cpu/config/test_config_loader.py::test_operational_overrides
 ```

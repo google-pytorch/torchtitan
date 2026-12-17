@@ -20,18 +20,16 @@ from torchtitan.distributed.fsdp import (
     resolve_fsdp_mesh,
 )
 from torchtitan.distributed.spmd_types import annotate_replicated_parameters
-from torchtitan.models.flux.configs import FluxEncoderConfig, Inference
-from torchtitan.models.flux.model.autoencoder import load_ae
-from torchtitan.models.flux.model.model import FluxModel
-import os as os
 from torchtitan.experiments.graph_trainer.simple_fsdp import (
     data_parallel as simple_fsdp_data_parallel,
     MixedPrecisionPolicy as SimpleFSDPMixedPrecisionPolicy,
 )
+from torchtitan.models.flux.autoencoder import load_ae
+from torchtitan.models.flux.model import FluxModel
 from torchtitan.models.flux.precomputed_loader import PrecomputedDataloader
 from torchtitan.models.flux.random_loader import RandomDataloader
 from torchtitan.models.flux.tokenizer import FluxTokenizerContainer
-from torchtitan.models.flux.validate import FluxValidator
+from torchtitan.models.flux.validator import FluxValidator, SamplingConfig
 from torchtitan.trainer import Trainer
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
 
@@ -41,6 +39,36 @@ from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
 _LOCAL_TOKENIZER_PATH = "tests/assets/tokenizer"
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(kw_only=True, slots=True)
+class FluxEncoderConfig:
+    """Configuration for Flux encoders (T5 text encoder, CLIP text encoder, and autoencoder)."""
+
+    t5_encoder: str = ""
+    """Override for the T5 text encoder version/path. Empty uses the flavor default."""
+    clip_encoder: str = ""
+    """Override for the CLIP encoder version/path. Empty uses the flavor default."""
+    autoencoder_path: str = "assets/hf/FLUX.1-dev/ae.safetensors"
+    """Autoencoder checkpoint path to load. This should be a local path referring to a safetensors file."""
+    random_init: bool = False
+    """If True, initialize encoders with random weights instead of loading pretrained weights (for testing only)."""
+
+
+@dataclass(kw_only=True, slots=True)
+class Inference:
+    """Inference configuration"""
+
+    save_img_folder: str = "inference_results"
+    """Path to save the inference results"""
+    prompts_path: str = "./torchtitan/models/flux/inference/prompts.txt"
+    """Path to file with newline separated prompts to generate images for"""
+    local_batch_size: int = 2
+    """Batch size for inference"""
+    img_size: int = 256
+    """Image size for inference"""
+    sampling: SamplingConfig = field(default_factory=SamplingConfig)
+    """Sampling configuration for image generation"""
 
 
 class FluxTrainer(Trainer):
@@ -57,6 +85,11 @@ class FluxTrainer(Trainer):
 
         def __post_init__(self) -> None:
             TPUTrainerConfig.__post_init__(self)
+            if self.parallelism.pipeline_parallel_degree > 1:
+                raise ValueError(
+                    "Flux does not support pipeline parallelism. Set "
+                    "parallelism.pipeline_parallel_degree to 1."
+                )
             if (
                 self.parallelism.context_parallel_degree > 1
                 and self.parallelism.context_parallel_load_balancer is not None
@@ -151,7 +184,7 @@ class FluxTrainer(Trainer):
         # the dtype for encoders is torch.float32 (default dtype for Flux Model).
         # Otherwise, we use the same dtype as mixed precision training process.
         self._dtype = (
-            TORCH_DTYPE_MAP[config.training.mixed_precision_param]
+            TORCH_DTYPE_MAP[config.precision.param_dtype]
             if self.engine.parallelism_context.dp_shard_enabled
             else torch.float32
         )
@@ -212,6 +245,16 @@ class FluxTrainer(Trainer):
 
         # The model's preprocess_inputs runs the encoders (or, with
         # precomputed/random embeddings, consumes the encodings as given).
+
+        # Apply FSDP to the T5 model / CLIP model
+        self.t5_encoder, self.clip_encoder = self._parallelize_encoders(
+            t5_model=self.t5_encoder,
+            clip_model=self.clip_encoder,
+            parallelism_context=self.engine.parallelism_context,
+            precision=config.precision,
+            cpu_offload=config.parallelism.storage_sharding.enable_cpu_offloading,
+            symm_mem_scope=config.parallelism.storage_sharding.symm_mem_scope,
+        )
         self.engine.preprocess_inputs_kwargs = {
             "autoencoder": self.autoencoder,
             "clip_encoder": self.clip_encoder,
@@ -235,11 +278,10 @@ class FluxTrainer(Trainer):
         *,
         t5_model,
         clip_model,
-        parallelism_context=None,
-        parallel_dims=None,
-        training,
-        parallelism=None,
-        symm_mem_scope=None,
+        parallelism_context,
+        precision,
+        cpu_offload,
+        symm_mem_scope,
     ):
         if parallelism_context is None:
             parallelism_context = parallel_dims
@@ -264,13 +306,13 @@ class FluxTrainer(Trainer):
             return t5_model, clip_model
 
         mp_policy = MixedPrecisionPolicy(
-            param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
-            reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
+            param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
+            reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
         )
         fsdp_config: dict[str, Any] = {"mesh": dp_mesh, "mp_policy": mp_policy}
         if dp_mesh_dims is not None:
             fsdp_config["dp_mesh_dims"] = dp_mesh_dims
-        if training.enable_cpu_offload:
+        if cpu_offload:
             fsdp_config["offload_policy"] = CPUOffloadPolicy()
 
         hf_module = t5_model.hf_module

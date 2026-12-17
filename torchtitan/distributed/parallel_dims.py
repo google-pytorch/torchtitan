@@ -17,6 +17,7 @@ from torchtitan.distributed.parallelism_context import (
     ParallelDims,
     ParallelismContext,
     init_device_mesh,
+    register_logical_spmd_axes,
     unfold_dp_axes,
     unfold_dp_axis,
 )
@@ -27,6 +28,7 @@ __all__ = [
     "ParallelDims",
     "ParallelismContext",
     "init_device_mesh",
+    "register_logical_spmd_axes",
     "unfold_dp_axes",
     "unfold_dp_axis",
 ]

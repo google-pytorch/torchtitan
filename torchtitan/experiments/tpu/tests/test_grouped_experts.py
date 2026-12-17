@@ -715,6 +715,7 @@ def test_grouped_linears_to_tpu_experts_converts_and_guards():
             in_features=16,
             out_features=32,
             group_size=4,
+            num_linears=2,
             param_init=fused_grouped_gate_up_param_init(
                 {"w1_EFD": w1_init, "w3_EFD": w3_init}
             ),
@@ -749,7 +750,11 @@ def test_grouped_linears_to_tpu_experts_converts_and_guards():
     empty_init_cfg = RoutedExperts.Config(
         token_dispatcher=LocalTokenDispatcher.Config(num_experts=4, top_k=2),
         w13=GroupedLinear.Config(
-            in_features=16, out_features=32, group_size=4, param_init={}
+            in_features=16,
+            out_features=32,
+            group_size=4,
+            num_linears=2,
+            param_init={},
         ),
         w2=GroupedLinear.Config(
             in_features=32, out_features=16, group_size=4, param_init={}
@@ -765,6 +770,7 @@ def test_grouped_linears_to_tpu_experts_converts_and_guards():
             in_features=16,
             out_features=32,
             group_size=4,
+            num_linears=2,
             sharding_config=ShardingConfig(
                 state_shardings={"weight": _dense_tp_placement(spmd.S(1))}
             ),
@@ -781,6 +787,7 @@ def test_grouped_linears_to_tpu_experts_converts_and_guards():
             in_features=16,
             out_features=32,
             group_size=4,
+            num_linears=2,
             param_init={"weight": w1_init},
         ),
         w2=GroupedLinear.Config(in_features=32, out_features=16, group_size=4),

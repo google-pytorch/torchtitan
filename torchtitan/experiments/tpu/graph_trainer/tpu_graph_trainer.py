@@ -46,6 +46,7 @@ from torchtitan.experiments.graph_trainer.configs import (
     to_graph_trainer_config,
 )
 from torchtitan.experiments.graph_trainer.trainer import (
+    FwdBwdOutputs,
     GraphTrainer,
     GraphTrainingEngine,
 )
@@ -447,11 +448,18 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
     ) -> torch.Tensor:
         model = self.model_parts[0]
         params = self._get_trainable_parameters(model)
+        loss_kwargs = dict(loss_kwargs)
+        global_valid_tokens = loss_kwargs.pop("global_valid_tokens")
+        if loss_kwargs:
+            raise ValueError(
+                "TpuGraphTrainingEngine does not support extra loss_kwargs: "
+                f"{sorted(loss_kwargs)}"
+            )
         return self._make_fx_forward_backward_microbatch(
             model,
             inputs,
             labels,
-            loss_kwargs["global_valid_tokens"],
+            global_valid_tokens,
             params,
             model_kwargs,
         )
@@ -482,7 +490,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             raise ValueError(
                 f"Precompiled fx_trace artifact not found at "
                 f"'{compile_config.precompile_artifact_dir}/{_FX_TRACE_ARTIFACT_KEY}'. "
-                f"Run precompile_main with --compile.mode aot_fx_trace first."
+                "Run precompile_main first."
             )
 
         config_fingerprint = compute_config_fingerprint(
@@ -1263,6 +1271,16 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 labels,
                 global_valid_tokens,
                 extra_kwargs,
+            )
+        if not isinstance(outputs, FwdBwdOutputs):
+            # precompile_main traces graph_builder.make_fwd_bwd_step: [loss, *grads].
+            if self._collect_moe_routing_metrics:
+                raise ValueError(
+                    "MoE routing metrics are not returned by a precompiled step"
+                )
+            loss, *grads = outputs
+            outputs = FwdBwdOutputs(
+                loss=loss, grads=grads, routing_metrics=(), loss_metrics={}
             )
         # The load-stat wrapper is the outer one, so it unwraps first.
         outputs = self._pop_ep_load_stat_outputs(outputs)

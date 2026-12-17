@@ -611,6 +611,12 @@ class MTCCheckpointManager(ckpt_dcp.CheckpointManager):
             )
           if ckpt_base.MODEL in load_states:
             load_states[ckpt_base.MODEL].load_state_dict(state_dict)
+          if (
+              ckpt_base.MODEL in load_states
+              and ckpt_base.EMA in self.states
+              and ckpt_base.EMA not in load_states
+          ):
+            self.states[ckpt_base.EMA].load_state_dict({})
           GarbageCollection.collect("GC collection for checkpoint loading.")
         except BaseException as exc:  # pylint: disable=broad-exception-caught
           load_error = exc

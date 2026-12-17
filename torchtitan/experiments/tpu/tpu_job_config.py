@@ -375,7 +375,7 @@ def _FluxModelConfigTypes() -> tuple[type, ...]:  # pylint: disable=invalid-name
   return (FluxModel.Config,)
 
 
-def align_model_context_length(config) -> None:
+def align_model_context_length(config, *, shrink_rope: bool = True) -> None:
   """Sizes the model config to ``training.max_context_length``.
 
   Upstream #4908 requires ``model.max_context_length`` to equal
@@ -383,9 +383,15 @@ def align_model_context_length(config) -> None:
   the flavor). The TPU recipes build upstream flavors at the flavor's full
   context and pick the training length in ``training`` -- including from the
   command line (``--training.max_context_length=32`` in the tests) -- so
-  align the model here and shrink every RoPE cache to it (pre-d771abb0
-  behaviour; a cache built for the flavor's full context ran llama3-70b on
-  tpu7x-2x2x4 out of program HBM). Caches are never grown.
+  align the model here and (when ``shrink_rope=True``) shrink every RoPE cache
+  to it (pre-d771abb0 behaviour; a cache built for the flavor's full context
+  ran llama3-70b on tpu7x-2x2x4 out of program HBM). Caches are never grown.
+
+  ``BaseTPUTrainerConfig.__post_init__`` passes ``shrink_rope=False`` so
+  derived recipes that raise ``training.max_context_length`` after constructing
+  a base config (e.g. ``_qwen3_1_7b_32k`` building from ``qwen3_1_7b``) do not
+  get their RoPE caches permanently clamped to the base recipe's length before
+  trainer startup.
   """
   model_config = config.model
   max_context_length = config.training.max_context_length
@@ -393,6 +399,8 @@ def align_model_context_length(config) -> None:
     return
   if getattr(model_config, "max_context_length", None) is not None:
     model_config.max_context_length = max_context_length
+  if not shrink_rope:
+    return
   from torchtitan.models.common.rope import RoPE  # pylint: disable=g-import-not-at-top
 
   traverse = getattr(model_config, "traverse", None)
@@ -454,7 +462,7 @@ class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config):
     # come before `super()`, which is what calls `_validate_cuda_graphs`.
     self.training.disable_cuda_graphs = True
     if not isinstance(self.model, _FluxModelConfigTypes()):
-      align_model_context_length(self)
+      align_model_context_length(self, shrink_rope=False)
     if (
         self.model is not None
         and self.parallelism.context_parallel_degree > 1

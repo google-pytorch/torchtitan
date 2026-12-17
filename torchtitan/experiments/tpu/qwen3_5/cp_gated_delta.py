@@ -588,7 +588,13 @@ class GatedDeltaNetContextParallelTransform(ModelConfigTransform):
   cp_reduce_dtype: ReduceDtype = "float32"
   """``CPTpuGatedDeltaNet.Config.cp_reduce_dtype``."""
 
-  def transform(self, model: Module.Config) -> Module.Config:
+  def transform(
+      self,
+      model: Module.Config,
+      *,
+      context=None,
+  ) -> Module.Config:
+    del context
     if self.cp_strategy not in _CP_STRATEGIES:
       raise ValueError(
           f"cp_strategy must be one of {_CP_STRATEGIES}, got"

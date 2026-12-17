@@ -787,7 +787,11 @@ class TestMoE(unittest.TestCase):
             hidden_dim=32,
             num_experts=4,
             top_k=2,
-            param_init={},
+            param_init={
+                "w1_EFD": nn.init.zeros_,
+                "w2_EDF": nn.init.zeros_,
+                "w3_EFD": nn.init.zeros_,
+            },
         )
         routed = RoutedExperts(cfg)
         init_buf = mock.MagicMock()

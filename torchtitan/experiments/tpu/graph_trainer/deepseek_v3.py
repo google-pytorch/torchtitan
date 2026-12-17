@@ -16,7 +16,7 @@ from torch import nn
 from torchtitan.config import TrainingConfig
 from torchtitan.distributed import ParallelDims
 from torchtitan.experiments.graph_trainer.deepseek_v3 import (
-    model_registry as graph_trainer_model_registry,
+    build_model_config as graph_trainer_model_registry,
 )
 from torchtitan.experiments.graph_trainer.deepseek_v3.model import (
     GraphTrainerDeepSeekV3Model,
@@ -108,7 +108,7 @@ def parallelize_deepseekv3(
 
 def model_registry(flavor: str) -> TpuGraphTrainerDeepSeekV3Model.Config:
   """Upstream's GraphTrainer DeepSeek-V3 config with TPU EP and parallelizer."""
-  base = graph_trainer_model_registry(flavor, enable_sp=True)
+  base = graph_trainer_model_registry(flavor)
   return TpuGraphTrainerDeepSeekV3Model.Config(
       **{
           field.name: getattr(base, field.name)

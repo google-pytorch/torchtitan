@@ -1979,9 +1979,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     upstream_cfg = self._moe_debug_trainer_config()
     batch_sizes = dict(global_batch_size=1, local_global_batch_size=1)
     tpu_cfg.model.update_from_config(config=tpu_cfg, **batch_sizes)
-    Qwen35Model.Config.update_from_config(
-        upstream_cfg.model, config=upstream_cfg, **batch_sizes
-    )
+    upstream_cfg.model.set_sharding_(upstream_cfg.parallelism)
 
     def without_addresses(config):
       return re.sub(r" at 0x[0-9a-f]+", "", repr(config))

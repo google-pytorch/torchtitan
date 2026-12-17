@@ -1290,7 +1290,12 @@ def test_initialize_model_constructs_state_dict_adapter_from_cls():
     engine = object.__new__(TrainingEngine)
     engine.config = cast(Any, cfg)
     engine.model_config = cast(Any, model_cfg)
-    engine.parallel_dims = cast(Any, SimpleNamespace(pp_enabled=False))
+    import contextlib
+
+    engine.parallel_dims = cast(
+        Any,
+        SimpleNamespace(pp_enabled=False, activate_spmd=contextlib.nullcontext),
+    )
     engine.device = torch.device("cpu")
     engine.output_dir = ""
 

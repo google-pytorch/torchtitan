@@ -34,16 +34,6 @@ __all__ = [
     "resolve_sparse_fsdp_mesh",
 ]
 
-__all__ = [
-    "apply_fsdp_to_decoder",
-    "disable_fsdp_gradient_division",
-    "enable_fsdp_symm_mem",
-    "get_fsdp_reshard_after_forward_policy",
-    "linear_param_shard_placements",
-    "resolve_fsdp_mesh",
-    "resolve_sparse_fsdp_mesh",
-]
-
 logger = logging.getLogger(__name__)
 
 

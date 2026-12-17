@@ -24,7 +24,15 @@ from .override import (
     override,
     OverrideConfig,
 )
-from .parallelism import FSDPSymmMemScope, ParallelismConfig
+def __getattr__(name: str):
+    # Fork divergence from upstream pytorch/torchtitan: lazy-import parallelism
+    # to avoid a circular import when torchtitan.distributed.context_parallel
+    # is imported before torchtitan.config.
+    if name in ("FSDPSymmMemScope", "ParallelismConfig"):
+        from . import parallelism
+
+        return getattr(parallelism, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "ConfigLoader",

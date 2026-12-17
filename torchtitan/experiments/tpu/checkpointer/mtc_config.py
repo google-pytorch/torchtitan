@@ -59,6 +59,11 @@ class MTCConfig:
     if not self.enable:
       return
 
+    if checkpoint_config is None:
+      raise ValueError(
+          "Multi-Tier Checkpointing requires checkpointer to be enabled"
+          " (checkpointer is None)."
+      )
     owner = getattr(checkpoint_config, "_owner", None)
     if (
         not isinstance(checkpoint_config, ckpt_dcp.CheckpointManager.Config)
@@ -82,11 +87,6 @@ class MTCConfig:
           "Multi-Tier Checkpointing requires"
           " --parallelism.enable_tpu_topo_mesh=True so data-parallel replicas"
           " maintain identical shard layouts and reduction order across slices."
-      )
-
-    if not checkpoint_config.enable:
-      raise ValueError(
-          "Multi-Tier Checkpointing requires checkpoint.enable=True."
       )
 
     ramdisk_dir = self.ramdisk_dir.strip()
@@ -148,11 +148,6 @@ class MTCConfig:
           f" checkpoint.load_step={checkpoint_config.load_step}; leave"
           " checkpoint.load_step=-1 so Multi-Tier Checkpointing selects the"
           " checkpoint to restore."
-      )
-    if checkpoint_config.create_seed_checkpoint:
-      raise ValueError(
-          "Multi-Tier Checkpointing does not support"
-          " checkpoint.create_seed_checkpoint=True."
       )
     if checkpoint_config.last_save_in_hf:
       raise ValueError(

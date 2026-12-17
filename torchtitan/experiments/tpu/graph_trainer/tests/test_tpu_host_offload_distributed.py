@@ -133,8 +133,8 @@ def _train_and_check(config, check):
   original = TpuGraphTrainer.close
 
   def close(self, *args, **kwargs):
-    if self._traced_step is not None:  # pylint: disable=protected-access
-      captured.append(self._traced_step.gm)  # pylint: disable=protected-access
+    if self.engine._traced_step is not None:  # pylint: disable=protected-access
+      captured.append(self.engine._traced_step.gm)  # pylint: disable=protected-access
     return original(self, *args, **kwargs)
 
   TpuGraphTrainer.close = close

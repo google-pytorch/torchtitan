@@ -152,7 +152,7 @@ def _qwen38_2_4t_base(
   cfg.activation_checkpoint = FullAC.Config(preserve_rng_state=False)
   cfg.optimizer = default_adamw(lr=3e-4, implementation="foreach")
   cfg.lr_scheduler = qwen35_recipes.qwen35_moe_35b().lr_scheduler
-  cfg.checkpoint.enable = False
+  cfg.checkpointer = None
   return cfg
 
 

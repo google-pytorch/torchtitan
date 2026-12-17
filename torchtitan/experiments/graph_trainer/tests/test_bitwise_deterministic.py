@@ -26,7 +26,6 @@ from tests.utils import hash_gradient, hash_model
 from torch.nn.attention.flex_attention import flex_attention
 
 from torchtitan.components.checkpointer import CheckpointManager
-from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config import DebugConfig, ParallelismConfig, TrainingConfig
@@ -149,7 +148,7 @@ class BitwiseDeterministicBase(unittest.TestCase):
                 steps=NUM_STEPS,
             ),
             parallelism=ParallelismConfig(),
-            checkpointer=CheckpointManager.Config(initial_load_model_only=False),
+            checkpoint=CheckpointManager.Config(initial_load_model_only=False),
             debug=DebugConfig(seed=SEED, deterministic=True),
         )
         self.model_config.update_from_config(config=runtime_config)
@@ -235,16 +234,12 @@ class BitwiseDeterministicBase(unittest.TestCase):
 
         for _ in range(NUM_STEPS):
             optimizer.zero_grad()
-            loss = trainer.engine.forward_backward_microbatch(
-                microbatch_group=[
-                    TokenizedTrainingMicrobatch(
-                        input=self.inputs,
-                        positions=self.positions,
-                        labels=self.labels,
-                        padding_mask=torch.zeros_like(self.labels, dtype=torch.bool),
-                        num_valid_tokens=self.labels.numel(),
-                    )
-                ],
+            loss = trainer.forward_backward_step(
+                input_dict={
+                    "input": self.inputs,
+                    "positions": self.positions,
+                    "labels": self.labels,
+                },
                 global_valid_tokens=global_valid_tokens,
             )
             optimizer.step()
@@ -303,6 +298,7 @@ class BitwiseDeterministicBase(unittest.TestCase):
             config = SimpleNamespace(
                 model_spec=SimpleNamespace(model=self.model_config),
                 compile=GraphTrainerCompileConfig(
+                    enable=True,
                     mode="aot_fx_trace",
                 ),
                 parallelism=SimpleNamespace(
@@ -333,11 +329,12 @@ class BitwiseDeterministicBase(unittest.TestCase):
                 example_inputs=example_inputs,
             )
 
-        # Step 4: Apply load-time passes (CUDA graph)
+        # Step 4: Apply load-time passes (cudagraph)
         if enable_passes:
             load_config = SimpleNamespace(
                 model_spec=SimpleNamespace(model=self.model_config),
                 compile=GraphTrainerCompileConfig(
+                    enable=True,
                     mode="aot_fx_trace",
                     precompile_artifact_dir="precompiled",
                 ),
@@ -606,6 +603,7 @@ class TestDSv3FlexAttnBitwiseDeterministic(BitwiseDeterministicBase):
         maybe_apply_ep_overlap_eager_chunking(
             model,
             GraphTrainerCompileConfig(
+                enable=True,
                 ep_overlap=EpOverlapConfig(
                     enabled=True,
                     strategy="eager",

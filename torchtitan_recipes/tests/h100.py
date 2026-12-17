@@ -6,7 +6,6 @@
 
 """Configurations for the ``h100`` integration test suite."""
 
-from torchtitan.config import CompileConfig
 from torchtitan.config.transform import apply_transforms, ContextParallelTransform
 
 from torchtitan.models.common.cp_attention import KVAllGatherCPFlexInnerAttention
@@ -23,7 +22,7 @@ from torchtitan.trainer import Trainer
 
 def llama3_debugmodel_tp2_asynctp_compile() -> Trainer.Config:
     config = llama3_debugmodel(seq_len=2048)
-    config.compile = CompileConfig()
+    config.compile.enable = True
     config.parallelism.tensor_parallel_degree = 2
     config.compile.enable_async_tensor_parallel = True
     return config
@@ -43,7 +42,7 @@ def llama3_debugmodel_fsdp_symm_mem() -> Trainer.Config:
 
 def llama3_debugmodel_float8_fsdp2_tp2_pp2_asynctp_compile() -> Trainer.Config:
     config = llama3_debugmodel_float8(seq_len=2048)
-    config.compile = CompileConfig()
+    config.compile.enable = True
     config.parallelism.data_parallel_shard_degree = 2
     config.parallelism.tensor_parallel_degree = 2
     config.parallelism.pipeline_parallel_degree = 2
@@ -56,7 +55,7 @@ def llama3_debugmodel_float8_fsdp2_tp2_pp2_asynctp_compile() -> Trainer.Config:
 
 def llama3_debugmodel_float8_hsdp2x2_cp2_compile() -> Trainer.Config:
     config = llama3_debugmodel_float8(seq_len=2048)
-    config.compile = CompileConfig()
+    config.compile.enable = True
     config.parallelism.data_parallel_shard_degree = 2
     config.parallelism.data_parallel_replicate_degree = 2
     config.parallelism.context_parallel_degree = 2
@@ -70,7 +69,8 @@ def deepseek_v3_debugmodel_hybridep_fsdp4_ep2_compile() -> Trainer.Config:
     config = deepseek_v3_debugmodel_hybridep(seq_len=2048)
     config.parallelism.data_parallel_shard_degree = 4
     config.parallelism.expert_parallel_degree = 2
-    config.compile = CompileConfig(components=["model", "loss"])
+    config.compile.enable = True
+    config.compile.components = ["model", "loss"]
     return config
 
 

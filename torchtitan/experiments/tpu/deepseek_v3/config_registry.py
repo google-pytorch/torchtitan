@@ -6,10 +6,12 @@
 
 from typing import cast
 
+from torchtitan.components.checkpointer.dcp import CheckpointManager
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.components.optimizer.lr_scheduler import LRSchedulersContainer
 from torchtitan.components.optimizer.optimizer import default_adamw
+from torchtitan.components.validate import Validator
 from torchtitan.config.configs import (
     ParallelismConfig,
     TrainingConfig,
@@ -151,7 +153,10 @@ def deepseek_v3_debugmodel() -> TPUTrainerConfig:
       parallelism=ParallelismConfig(
           expert_parallel_degree=1,
       ),
-      checkpointer=None,
+      checkpoint=CheckpointManager.Config(
+          interval=10,
+          last_save_model_only=False,
+      ),
       activation_checkpoint=SelectiveAC.Config(),
   )
 
@@ -321,9 +326,9 @@ def _deepseek_v3_671b_fsdp(
           num_tokens_per_microbatch_per_dp_rank=seqs_per_rank * 4096,
           steps=20,
       ),
-      checkpointer=None,
+      checkpoint=CheckpointManager.Config(enable=False),
       profiler=Profiler.Config(enable_profiling=False),
-      validator=None,
+      validator=Validator.Config(enable=False),
       tpu_config=TPUConfig(),
       loss_kernel=LossKernelConfig(use_loss_kernel=False),
   )

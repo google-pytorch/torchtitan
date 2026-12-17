@@ -258,7 +258,10 @@ def _tpu_hf_config(
       ),
       dataloader=_c4_test_loader(),
       metrics=MetricsProcessor.Config(log_freq=1),
-      checkpointer=None,
+      checkpoint=CheckpointManager.Config(
+          interval=10,
+          last_save_model_only=False,
+      ),
       # ``save_attention`` swaps in TPUSelectiveAC, which also keeps the
       # Pallas attention output, as upstream's default set already does for
       # every attention implementation it knows about (SDPA variants, flex).
@@ -351,6 +354,7 @@ def hf_sft_full_max() -> TPUTransformersBackendConfig:
   config.tokenizer = HFBackendTokenizer.Config()
   config.dataloader = TPUGrainDataLoader.Config(dataset="gsm8k")
   config.validator = Validator.Config(
+      enable=True,
       freq=25,
       steps=10,
       dataloader=TPUGrainDataLoader.Config(dataset="gsm8k", dataset_split="test"),
@@ -360,7 +364,8 @@ def hf_sft_full_max() -> TPUTransformersBackendConfig:
       warmup_steps=10, decay_ratio=0.9, decay_type="cosine", min_lr_factor=0.1
   )
   config.training.steps = 100
-  config.checkpointer = CheckpointManager.Config(
+  config.checkpoint = CheckpointManager.Config(
+      enable=True,
       initial_load_in_hf=True,
       interval=1_000_000,
       last_save_model_only=True,
@@ -421,5 +426,4 @@ def as_cpu_reference(config: TPUTransformersBackendConfig) -> TPUTransformersBac
     model_config.fused_loss = False
     config.loss = CrossEntropyLoss.Config()
   config.compile.enable = False
-  config.compile.components = []  # upstream reads components, see TpuTrainerCompileConfig
   return config

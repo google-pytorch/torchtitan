@@ -69,7 +69,7 @@ def annotate_flux_forward_inputs(
     latent_pos_enc: torch.Tensor,
     t5_encodings: torch.Tensor,
     text_pos_enc: torch.Tensor,
-    target: torch.Tensor | None,
+    target: torch.Tensor,
     clip_encodings: torch.Tensor,
     timesteps: torch.Tensor,
 ) -> None:
@@ -82,9 +82,7 @@ def annotate_flux_forward_inputs(
         CP: spmd.R,
     }
 
-    for tensor in (latents, latent_pos_enc, t5_encodings, text_pos_enc):
+    for tensor in (latents, latent_pos_enc, t5_encodings, text_pos_enc, target):
         spmd.assert_type(tensor, sequence_type)
-    if target is not None:
-        spmd.assert_type(target, sequence_type)
     for tensor in (clip_encodings, timesteps):
         spmd.assert_type(tensor, batch_type)

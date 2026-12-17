@@ -123,7 +123,7 @@ class ConfigManager:
             for prefix in (
                 "torchtitan.models",
                 "torchtitan.experiments",
-                "torchtitan.rl.examples",
+                "torchtitan.experiments.rl.examples",
             ):
                 module_path = f"{prefix}.{module_name}.config_registry"
                 try:
@@ -135,7 +135,7 @@ class ConfigManager:
                 raise ImportError(
                     f"Cannot import config_registry for module '{module_name}' "
                     f"from torchtitan.models, torchtitan.experiments, or "
-                    f"torchtitan.rl.examples"
+                    f"torchtitan.experiments.rl.examples"
                 )
         else:
             # Fully qualified module path: try appending .config_registry first,

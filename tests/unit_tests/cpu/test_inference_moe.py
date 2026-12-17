@@ -30,7 +30,7 @@ _E = 4
 _FUSED_SWIGLU = "torchtitan.overrides.fused_swiglu.fused_swiglu"
 _DEEPEP_OVERRIDE = (
     "torchtitan.overrides.moe_token_dispatcher.deepep_override",
-    {"cuda_graph_compatible": True},
+    {"cudagraphable": True},
 )
 
 # The @override decorators register once, at the imports above. Capture the
@@ -98,7 +98,7 @@ class TestInferenceMoEOverrides(unittest.TestCase):
         self.assertIsInstance(
             cfg.routed_experts.token_dispatcher, DeepEPTokenDispatcher.Config
         )
-        self.assertTrue(cfg.routed_experts.token_dispatcher.cuda_graph_compatible)
+        self.assertTrue(cfg.routed_experts.token_dispatcher.cudagraphable)
 
     def test_non_deepep_dispatcher_flip_is_noop(self):
         cfg = _moe_config("standard")
@@ -120,24 +120,20 @@ class TestInferenceMoEOverrides(unittest.TestCase):
             return (
                 type(ge.inner_experts.activation_fn).__qualname__,
                 type(ge.token_dispatcher).__qualname__,
-                ge.token_dispatcher.cuda_graph_compatible,
+                ge.token_dispatcher.cudagraphable,
             )
 
         a = _moe_config("deepep").routed_experts
         a.inner_experts.activation_fn = fused_swiglu(a.inner_experts.activation_fn)
-        a.token_dispatcher = deepep_override(
-            a.token_dispatcher, cuda_graph_compatible=True
-        )
+        a.token_dispatcher = deepep_override(a.token_dispatcher, cudagraphable=True)
 
         b = _moe_config("deepep").routed_experts
-        b.token_dispatcher = deepep_override(
-            b.token_dispatcher, cuda_graph_compatible=True
-        )
+        b.token_dispatcher = deepep_override(b.token_dispatcher, cudagraphable=True)
         b.inner_experts.activation_fn = fused_swiglu(b.inner_experts.activation_fn)
 
         self.assertEqual(summarize(a), summarize(b))
         self.assertIsInstance(a.inner_experts.activation_fn, FusedSwiGLU.Config)
-        self.assertTrue(a.token_dispatcher.cuda_graph_compatible)
+        self.assertTrue(a.token_dispatcher.cudagraphable)
 
     def test_trainer_uses_only_experts_fusion(self):
         cfg = _moe_config("deepep")
@@ -148,7 +144,7 @@ class TestInferenceMoEOverrides(unittest.TestCase):
         self.assertIsInstance(
             cfg.routed_experts.inner_experts.activation_fn, FusedSwiGLU.Config
         )
-        self.assertFalse(cfg.routed_experts.token_dispatcher.cuda_graph_compatible)
+        self.assertFalse(cfg.routed_experts.token_dispatcher.cudagraphable)
 
 
 if __name__ == "__main__":

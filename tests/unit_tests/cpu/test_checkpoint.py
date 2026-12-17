@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import typing
 import unittest
 import uuid
 from concurrent.futures import Future
@@ -24,7 +23,6 @@ import fsspec
 import torch
 import torch.distributed.checkpoint as dist_checkpoint
 import torch.nn as nn
-import tyro
 from torch.distributed.checkpoint.state_dict_saver import AsyncSaveResponse
 from torch.utils.data import DataLoader
 
@@ -142,7 +140,8 @@ def fake_async_save(*args, **kwargs):
 class DummyTrainerConfig:
     def __init__(self, dump_folder):
         self.dump_folder = dump_folder
-        self.checkpointer = CheckpointManager.Config(
+        self.checkpoint = CheckpointManager.Config(
+            enable=True,
             async_mode="disabled",
             folder="test_folder",
             interval=1,
@@ -158,6 +157,7 @@ class DummyTrainerConfig:
 class TestCheckpointManager(unittest.TestCase):
     def test_close_waits_for_async_work_before_releasing_resources(self):
         manager = CheckpointManager.__new__(CheckpointManager)
+        manager.enable = True
         manager.staging_future = mock.sentinel.staging_future
         manager.save_future = mock.sentinel.save_future
 
@@ -195,25 +195,22 @@ class TestCheckpointManager(unittest.TestCase):
             with self.subTest(statement=statement):
                 subprocess.run([sys.executable, "-c", statement], check=True)
 
-    def test_trainer_uses_optional_checkpointer_interface(self):
-        from torchtitan.training_engine import TrainingEngine
+    def test_trainer_uses_checkpoint_interface_with_concrete_default(self):
+        from torchtitan.trainer import Trainer
 
-        annotation = typing.get_type_hints(TrainingEngine.Config, include_extras=True)[
-            "checkpointer"
-        ]
-        self.assertEqual(
-            typing.get_args(annotation)[0], CheckpointManager.Config | None
+        self.assertIs(
+            Trainer.Config.__annotations__["checkpoint"],
+            BaseCheckpointManager.Config,
         )
-        self.assertIn(tyro.conf.AvoidSubcommands, annotation.__metadata__)
-        checkpointer_field = next(
-            field
-            for field in fields(TrainingEngine.Config)
-            if field.name == "checkpointer"
+        checkpoint_field = next(
+            field for field in fields(Trainer.Config) if field.name == "checkpoint"
         )
-        self.assertIsNone(checkpointer_field.default)
+        checkpoint = checkpoint_field.default_factory()
+        self.assertIsInstance(checkpoint, CheckpointManager.Config)
+        self.assertFalse(checkpoint.enable)
 
     def test_purge_exempt_is_built_from_config(self):
-        self.trainer_config.checkpointer.purge_exempt = Function.Config(
+        self.trainer_config.checkpoint.purge_exempt = Function.Config(
             fn=lambda step: step % 2 == 0
         )
         manager = CheckpointManager(
@@ -222,7 +219,7 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -255,6 +252,7 @@ class TestCheckpointManager(unittest.TestCase):
         self.data_loader = FakeDataLoader()
 
         ckpt_cfg = CheckpointManager.Config(
+            enable=True,
             async_mode="DISABLED",
             folder=self.test_folder,
             interval=1,
@@ -266,7 +264,7 @@ class TestCheckpointManager(unittest.TestCase):
             initial_load_model_only=False,
         )
         self.trainer_config = SimpleNamespace(
-            checkpointer=ckpt_cfg,
+            checkpoint=ckpt_cfg,
             dump_folder=self.test_folder,
         )
 
@@ -314,7 +312,7 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -347,7 +345,7 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -388,7 +386,7 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -404,7 +402,7 @@ class TestCheckpointManager(unittest.TestCase):
 
     @mock.patch("torchtitan.components.checkpointer.base.logger")
     def test_load_returns_false_when_no_checkpoint_folder(self, mock_logger):
-        cfg = self.trainer_config.checkpointer
+        cfg = self.trainer_config.checkpoint
         cfg.folder = "nonexistent"
         manager = CheckpointManager(
             dataloader=self.data_loader,
@@ -412,7 +410,7 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -423,7 +421,7 @@ class TestCheckpointManager(unittest.TestCase):
         manager.close()
 
     def test_explicit_load_step_raises_when_checkpoint_folder_missing(self):
-        cfg = self.trainer_config.checkpointer
+        cfg = self.trainer_config.checkpoint
         cfg.folder = "nonexistent"
         manager = CheckpointManager(
             dataloader=self.data_loader,
@@ -431,11 +429,11 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
-        with self.assertRaisesRegex(FileNotFoundError, "checkpointer.load_step=5"):
+        with self.assertRaisesRegex(FileNotFoundError, "--checkpoint.load_step=5"):
             manager.load(step=5)
         manager.close()
 
@@ -448,7 +446,7 @@ class TestCheckpointManager(unittest.TestCase):
             d = os.path.join(ckpt_folder, f"step-{s}")
             os.makedirs(d, exist_ok=True)
             open(os.path.join(d, ".metadata"), "w").close()
-        cfg = self.trainer_config.checkpointer
+        cfg = self.trainer_config.checkpoint
         cfg.folder = "checkpoints"
         manager = CheckpointManager(
             dataloader=self.data_loader,
@@ -456,7 +454,7 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -477,7 +475,7 @@ class TestCheckpointManager(unittest.TestCase):
         initial_load_path = os.path.join(self.base_temp_dir, "initial", "step-100")
         os.makedirs(initial_load_path, exist_ok=True)
 
-        cfg = self.trainer_config.checkpointer
+        cfg = self.trainer_config.checkpoint
         cfg.initial_load_path = initial_load_path
         cfg.initial_load_model_only = True
         manager = CheckpointManager(
@@ -486,7 +484,7 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -508,7 +506,7 @@ class TestCheckpointManager(unittest.TestCase):
     def test_initial_load_path_ignored_when_folder_has_valid_checkpoints(
         self, mock_load, mock_rank, mock_logger
     ):
-        # Resuming from checkpointer.folder is the fault-tolerance path: all
+        # Resuming from checkpoint.folder is the fault-tolerance path: all
         # initial_* options are ignored so a job can keep the same arguments
         # across automatic restarts. Log it so users can see the skip.
         initial_load_path = os.path.join(self.base_temp_dir, "initial", "step-100")
@@ -518,7 +516,7 @@ class TestCheckpointManager(unittest.TestCase):
         os.makedirs(step_dir, exist_ok=True)
         open(os.path.join(step_dir, ".metadata"), "w").close()
 
-        cfg = self.trainer_config.checkpointer
+        cfg = self.trainer_config.checkpoint
         cfg.folder = "checkpoints"
         cfg.initial_load_path = initial_load_path
         cfg.initial_load_model_only = True
@@ -528,7 +526,7 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -557,7 +555,7 @@ class TestCheckpointManager(unittest.TestCase):
         os.makedirs(step_dir, exist_ok=True)
         open(os.path.join(step_dir, ".metadata"), "w").close()
 
-        cfg = self.trainer_config.checkpointer
+        cfg = self.trainer_config.checkpoint
         cfg.folder = "checkpoints"
         cfg.initial_load_in_hf = True
         cfg.initial_load_model_only = True
@@ -567,7 +565,7 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -593,7 +591,7 @@ class TestCheckpointManager(unittest.TestCase):
         ckpt_folder = os.path.join(self.test_folder, "checkpoints")
         os.makedirs(ckpt_folder, exist_ok=True)
 
-        cfg = self.trainer_config.checkpointer
+        cfg = self.trainer_config.checkpoint
         cfg.folder = "checkpoints"
         manager = CheckpointManager(
             dataloader=self.data_loader,
@@ -601,12 +599,12 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
 
-        with self.assertRaisesRegex(FileNotFoundError, "checkpointer.load_step=5"):
+        with self.assertRaisesRegex(FileNotFoundError, "--checkpoint.load_step=5"):
             manager.load(step=5)
 
         mock_load.assert_not_called()
@@ -620,7 +618,7 @@ class TestCheckpointManager(unittest.TestCase):
         Test that save() only triggers on step 1 and multiples of interval, skipping others,
         but respects force flag to override interval.
         """
-        cfg = self.trainer_config.checkpointer
+        cfg = self.trainer_config.checkpoint
         cfg.interval = 3
         cfg.keep_latest_k = 0
         mock_save.side_effect = self.fake_save
@@ -630,7 +628,7 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -657,14 +655,14 @@ class TestCheckpointManager(unittest.TestCase):
         mock_save.side_effect = self.fake_save
         mock_load.side_effect = self.fake_load
         # Phase 1: save model weights only
-        self.trainer_config.checkpointer.last_save_model_only = True
+        self.trainer_config.checkpoint.last_save_model_only = True
         manager1 = CheckpointManager(
             dataloader=self.data_loader,
             model_parts=self.model_parts,
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -672,7 +670,7 @@ class TestCheckpointManager(unittest.TestCase):
         path1 = os.path.join(self.test_folder, "step-1")
         self.assertTrue(os.path.isdir(path1))
         # Phase 2: initial load from step-1
-        cfg = self.trainer_config.checkpointer
+        cfg = self.trainer_config.checkpoint
         cfg.last_save_model_only = False
         cfg.initial_load_model_only = True
         cfg.initial_load_path = path1
@@ -684,7 +682,7 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -736,7 +734,7 @@ class TestCheckpointManager(unittest.TestCase):
         """
         # Configure async mode with pinned memory
         trainer_config = DummyTrainerConfig(dump_folder=self.trainer_config.dump_folder)
-        checkpoint_config = trainer_config.checkpointer
+        checkpoint_config = trainer_config.checkpoint
         checkpoint_config.async_mode = "async_with_pinned_mem"
 
         manager = CheckpointManager(
@@ -784,7 +782,7 @@ class TestCheckpointManager(unittest.TestCase):
         """
         # Configure async mode
         trainer_config = DummyTrainerConfig(dump_folder=self.trainer_config.dump_folder)
-        checkpoint_config = trainer_config.checkpointer
+        checkpoint_config = trainer_config.checkpoint
         checkpoint_config.async_mode = "async"
         states = {"trainer": torch.tensor([0])}
         manager = CheckpointManager(
@@ -814,7 +812,7 @@ class TestCheckpointManager(unittest.TestCase):
     @mock.patch("torchtitan.components.checkpointer.dcp.dist.new_group")
     def test_purge_runs_before_this_step_save_is_issued(self, _mock_new_group):
         trainer_config = DummyTrainerConfig(dump_folder=self.trainer_config.dump_folder)
-        checkpoint_config = trainer_config.checkpointer
+        checkpoint_config = trainer_config.checkpoint
         checkpoint_config.async_mode = "async"
         manager = CheckpointManager(
             dataloader=self.data_loader,
@@ -855,7 +853,7 @@ class TestCheckpointManager(unittest.TestCase):
 
     def test_async_save_logs_duration_when_future_completes(self):
         trainer_config = DummyTrainerConfig(dump_folder=self.trainer_config.dump_folder)
-        checkpoint_config = trainer_config.checkpointer
+        checkpoint_config = trainer_config.checkpoint
         checkpoint_config.async_mode = "async"
         manager = CheckpointManager(
             dataloader=self.data_loader,
@@ -898,7 +896,7 @@ class TestCheckpointManager(unittest.TestCase):
         mock_save.side_effect = self.fake_save
 
         # Test with enable_first_step_checkpoint=False (default case)
-        cfg = self.trainer_config.checkpointer
+        cfg = self.trainer_config.checkpoint
         cfg.interval = 10  # Set interval to 10 so step 1 wouldn't normally trigger save
         cfg.keep_latest_k = 0  # Disable purging to avoid confusion
 
@@ -908,7 +906,7 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -934,7 +932,7 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -971,7 +969,7 @@ class TestCheckpointManager(unittest.TestCase):
         fake_model = FakeModelWithFreqsCis()
         mock_save.side_effect = self.fake_save
 
-        cfg = self.trainer_config.checkpointer
+        cfg = self.trainer_config.checkpoint
         cfg.keep_latest_k = 0  # Disable purging
 
         manager = CheckpointManager(
@@ -980,7 +978,7 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -1008,7 +1006,7 @@ class TestCheckpointManager(unittest.TestCase):
         mock_save.side_effect = self.fake_save
 
         # Configure load_only=True
-        cfg = self.trainer_config.checkpointer
+        cfg = self.trainer_config.checkpoint
         cfg.load_only = True
         cfg.interval = 1  # Set low interval to ensure saves would normally trigger
 
@@ -1018,7 +1016,7 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -1045,7 +1043,7 @@ class TestCheckpointManager(unittest.TestCase):
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -1078,15 +1076,15 @@ class TestCheckpointManager(unittest.TestCase):
             self.assertNotIn("model", state_dict)
             self.assertIn("optimizer", state_dict)
 
-        self.trainer_config.checkpointer.last_save_model_only = True
-        self.trainer_config.checkpointer.initial_load_model_only = False
+        self.trainer_config.checkpoint.last_save_model_only = True
+        self.trainer_config.checkpoint.initial_load_model_only = False
         manager = CheckpointManager(
             dataloader=self.data_loader,
             model_parts=self.model_parts,
             optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             states=self.states,
-            config=self.trainer_config.checkpointer,
+            config=self.trainer_config.checkpoint,
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
@@ -1096,6 +1094,40 @@ class TestCheckpointManager(unittest.TestCase):
         manager.save(curr_step=1)
         manager.save(curr_step=2, last_step=True)
         manager.load(step=1)
+
+    def test_maybe_wait_for_staging_when_checkpoint_disabled(self):
+        """Verify that calling maybe_wait_for_staging succeeds without errors when the manager is disabled."""
+
+        config = CheckpointManager.Config(enable=False)
+        manager = CheckpointManager(
+            config=config,
+            dataloader=self.data_loader,
+            model_parts=self.model_parts,
+            optimizers=self.optimizers,
+            lr_schedulers=self.lr_schedulers,
+            states=self.states,
+            sd_adapter=None,
+            base_folder=self.trainer_config.dump_folder,
+        )
+
+        manager.maybe_wait_for_staging()
+
+    def test_maybe_wait_for_saving_when_checkpoint_disabled(self):
+        """Verify that calling maybe_wait_for_saving succeeds without errors when the manager is disabled."""
+
+        config = CheckpointManager.Config(enable=False)
+        manager = CheckpointManager(
+            config=config,
+            dataloader=self.data_loader,
+            model_parts=self.model_parts,
+            optimizers=self.optimizers,
+            lr_schedulers=self.lr_schedulers,
+            states=self.states,
+            sd_adapter=None,
+            base_folder=self.trainer_config.dump_folder,
+        )
+
+        manager.maybe_wait_for_saving()
 
 
 class TestConfigPostInit(unittest.TestCase):
@@ -1203,7 +1235,7 @@ class TestConfigPostInit(unittest.TestCase):
         # Redundant load_only vs first_step
         CheckpointManager.Config(load_only=True, enable_first_step_checkpoint=True)
         mock_logger.warning.assert_any_call(
-            "checkpointer.load_only is True; enable_first_step_checkpoint will be ignored."
+            "checkpoint.load_only is True; enable_first_step_checkpoint will be ignored."
         )
 
         # model_only=True without a path
@@ -1327,8 +1359,9 @@ class TestFilesystemCheckpointStorage(unittest.TestCase):
 
 
 class TestBaseCheckpointManagerTracing(unittest.TestCase):
-    def _manager(self):
+    def _manager(self, *, enable: bool = True):
         manager = mock.Mock(spec=BaseCheckpointManager)
+        manager.enable = enable
         manager._save.return_value = True
         manager.folder = "/checkpoint"
         # Set by __init__, so spec= does not cover them, but load() reads them.
@@ -1341,7 +1374,7 @@ class TestBaseCheckpointManagerTracing(unittest.TestCase):
         manager._states_to_load.return_value = mock.sentinel.states
         return manager
 
-    def test_save_and_load_trace_backend_hooks(self):
+    def test_enabled_save_and_load_trace_backend_hooks(self):
         events = []
 
         @contextmanager
@@ -1378,6 +1411,17 @@ class TestBaseCheckpointManagerTracing(unittest.TestCase):
             from_hf=False,
             from_quantized=False,
         )
+
+    def test_disabled_save_and_load_do_not_trace_or_call_backend_hooks(self):
+        manager = self._manager(enable=False)
+
+        with mock.patch.object(sl, "log_trace_span") as log_trace_span:
+            self.assertFalse(BaseCheckpointManager.save(manager, curr_step=10))
+            self.assertFalse(BaseCheckpointManager.load(manager, step=10))
+
+        log_trace_span.assert_not_called()
+        manager._save.assert_not_called()
+        manager._load_checkpoint.assert_not_called()
 
     def test_public_save_and_load_disable_grad_before_backend_calls(self):
         manager = self._manager()

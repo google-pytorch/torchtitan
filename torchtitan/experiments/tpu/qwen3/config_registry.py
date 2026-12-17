@@ -15,6 +15,7 @@ from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.components.optimizer.lr_scheduler import LRSchedulersContainer
 from torchtitan.components.optimizer.optimizer import default_adamw
+from torchtitan.components.validate import Validator
 from torchtitan.config.configs import (
     ParallelismConfig,
     TrainingConfig,
@@ -221,9 +222,15 @@ def qwen3_debugmodel() -> TPUTrainerConfig:
       parallelism=ParallelismConfig(
           pipeline_parallel_schedule="Interleaved1F1B"
       ),
-      checkpointer=None,
+      checkpoint=CheckpointManager.Config(
+          interval=10,
+          last_save_model_only=False,
+      ),
       activation_checkpoint=SelectiveAC.Config(),
-      validator=None,
+      validator=Validator.Config(
+          freq=5,
+          steps=10,
+      ),
   )
 
 
@@ -409,7 +416,11 @@ def qwen3_1_7b() -> TPUTrainerConfig:
       parallelism=ParallelismConfig(
           use_simple_fsdp=True,
       ),
-      checkpointer=None,
+      checkpoint=CheckpointManager.Config(
+          enable=False,
+          interval=500,
+          last_save_model_only=False,
+      ),
       activation_checkpoint=FullAC.Config(),
       tpu_config=TPUConfig(
           eager_mode="DEFER_AND_FUSE",
@@ -436,7 +447,11 @@ def qwen3_1_7b() -> TPUTrainerConfig:
       loss_kernel=LossKernelConfig(
           use_loss_kernel=False,
       ),
-      validator=None,
+      validator=Validator.Config(
+          enable=False,
+          freq=5,
+          steps=10,
+      ),
   )
 
 
@@ -470,7 +485,11 @@ def reg_trainer_qwen3_8b() -> TPUTrainerConfig:
           use_simple_fsdp=True,
           enable_tpu_topo_mesh=True,
       ),
-      checkpointer=None,
+      checkpoint=CheckpointManager.Config(
+          enable=False,
+          interval=500,
+          last_save_model_only=False,
+      ),
       activation_checkpoint=FullAC.Config(),
       tpu_config=TPUConfig(
           eager_mode="DEFER_AND_FUSE",
@@ -498,7 +517,11 @@ def reg_trainer_qwen3_8b() -> TPUTrainerConfig:
       loss_kernel=LossKernelConfig(
           use_loss_kernel=True,
       ),
-      validator=None,
+      validator=Validator.Config(
+          enable=False,
+          freq=5,
+          steps=10,
+      ),
   )
 
 
@@ -680,7 +703,11 @@ def qwen3_8b() -> TpuGraphTrainer.Config:
           # explicit while Zero-3 memory/overlap policy is tuned separately.
           fsdp_reshard_after_forward="never",
       ),
-      checkpointer=None,
+      checkpoint=CheckpointManager.Config(
+          enable=False,
+          interval=500,
+          last_save_model_only=False,
+      ),
       # GraphTrainer does not apply this eager AC config; its graph
       # rematerialization policy is selected on the final compile config below.
       activation_checkpoint=SelectiveAC.Config(),
@@ -710,7 +737,11 @@ def qwen3_8b() -> TpuGraphTrainer.Config:
           sa_block_q_dq=1024,
           sa_block_kv_dq=1024,
       ),
-      validator=None,
+      validator=Validator.Config(
+          enable=False,
+          freq=5,
+          steps=10,
+      ),
   )
   _enable_pallas_cross_entropy(config)
   graph_config = TpuGraphTrainer.Config.from_tpu_trainer_config(
@@ -788,7 +819,7 @@ def qwen3_32b_4x8x8() -> TpuGraphTrainer.Config:
   """Qwen3 32B recipe for a tpu7x-4x8x8 slice (512 devices).
 
   At world 512 the gradient shard of the packed w1/w3 parameter
-  (``w13``, [51200, 5120]) is 51200 / 512 = 100 rows. That is not a
+  (``w13_packed``, [51200, 5120]) is 51200 / 512 = 100 rows. That is not a
   multiple of 8, so its reduce-scatter runs on the TensorCore instead of
   SparseCore (~2.5 s/step). All-reduce plus a local slice keeps it on
   SparseCore: 14.33 -> 12.34 s, for +49 GiB peak HBM.
@@ -800,9 +831,9 @@ def qwen3_32b_4x8x8() -> TpuGraphTrainer.Config:
   # and 56 GiB peak HBM.
   cfg.compile.fsdp_barrier_policy = "interleave"
   cfg.compile.fsdp_allreduce_slice_parameter_patterns = (
-      "layers.*.feed_forward.w13.weight",
+      "layers.*.feed_forward.w13_packed.weight",
   )
-  # One FP32 w13 gradient: [2 * 25600, 5120].
+  # One FP32 w13_packed gradient: [2 * 25600, 5120].
   cfg.compile.fsdp_allreduce_slice_max_input_bytes = 51200 * 5120 * 4
   return cfg
 
@@ -867,7 +898,7 @@ def qwen3_moe_30b() -> TpuGraphTrainer.Config:
       sa_block_kv_dq=1024,
   )
   cfg.loss_kernel = LossKernelConfig(use_loss_kernel=False)
-  cfg.validator = None
+  cfg.validator = Validator.Config(enable=False)
   graph_config = TpuGraphTrainer.Config.from_tpu_trainer_config(
       cfg, graph_trainer_model_registry
   )
@@ -959,9 +990,9 @@ def _qwen3_moe_30b_fsdp_only_full_ac() -> TpuGraphTrainer.Config:
   )
   cfg.loss_kernel = LossKernelConfig(use_loss_kernel=False)
   cfg.metrics.log_freq = 1
-  cfg.checkpointer = None
+  cfg.checkpoint = CheckpointManager.Config(enable=False)
   cfg.profiler = Profiler.Config(enable_profiling=False)
-  cfg.validator = None
+  cfg.validator = Validator.Config(enable=False)
   return cfg
 
 

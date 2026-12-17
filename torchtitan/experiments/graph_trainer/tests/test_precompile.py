@@ -522,57 +522,55 @@ class TestPrecompiledFxTraceArtifact(unittest.TestCase):
                 )
 
 
-class TestCudaGraphPass(unittest.TestCase):
-    """Test cuda_graph_pass behavior."""
+class TestCudagraphPass(unittest.TestCase):
+    """Test cudagraph_pass behavior."""
 
     def test_non_graphmodule_raises(self):
-        """cuda_graph_pass rejects non-GraphModule callables (e.g.
+        """cudagraph_pass rejects non-GraphModule callables (e.g.
         OutputCode from full_inductor_compilation)."""
-        from torchtitan.experiments.graph_trainer.passes import cuda_graph_pass
+        from torchtitan.experiments.graph_trainer.passes import cudagraph_pass
 
         def plain_fn(*args):
             return args
 
         with self.assertRaisesRegex(TypeError, "requires a GraphModule"):
-            cuda_graph_pass(plain_fn, (torch.zeros(4),), static_input_indices=[0])
+            cudagraph_pass(plain_fn, (torch.zeros(4),), static_input_indices=[0])
 
     def test_graphmodule_wraps_forward(self):
-        """cuda_graph_pass wraps gm.forward with CUDAGraphWrapper."""
-        from torchtitan.experiments.graph_trainer.passes import cuda_graph_pass
+        """cudagraph_pass wraps gm.forward with CUDAGraphWrapper."""
+        from torchtitan.experiments.graph_trainer.passes import cudagraph_pass
 
         gm = torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
         example_inputs = (torch.zeros(4),)
 
         with patch(
-            "torchtitan.experiments.graph_trainer.cuda_graph.CUDAGraphWrapper"
+            "torchtitan.experiments.graph_trainer.cudagraph.CUDAGraphWrapper"
         ) as MockWrapper:
             mock_instance = MagicMock()
             MockWrapper.return_value = mock_instance
-            result = cuda_graph_pass(gm, example_inputs, static_input_indices=[0])
+            result = cudagraph_pass(gm, example_inputs, static_input_indices=[0])
             self.assertIs(result, gm)
             self.assertIs(gm.forward, mock_instance)
 
 
-class TestCudaGraphFingerprintConsistency(unittest.TestCase):
+class TestCudagraphFingerprintConsistency(unittest.TestCase):
     """Test that save and load paths produce the same fingerprint.
 
     Both paths compute the fingerprint from the original (unmodified)
-    compile_config — CUDA graph stripping in precompile_main happens
+    compile_config — cudagraph stripping in precompile_main happens
     AFTER fingerprint computation, so no manual filtering is needed.
     """
 
-    def test_cuda_graph_included_in_fingerprint(self):
-        """CUDA graph in passes should produce a different fingerprint
-        than without CUDA graph — no filtering is applied."""
+    def test_cudagraph_included_in_fingerprint(self):
+        """Cudagraph in passes should produce a different fingerprint
+        than without cudagraph — no filtering is applied."""
         from torchtitan.experiments.graph_trainer.precompile import (
             compute_config_fingerprint,
         )
 
         dims = _StubParallelDims()
 
-        cfg_with = _StubCompileConfig(
-            passes=["full_inductor_compilation", "cuda_graph"]
-        )
+        cfg_with = _StubCompileConfig(passes=["full_inductor_compilation", "cudagraph"])
         cfg_without = _StubCompileConfig(passes=["full_inductor_compilation"])
 
         fp_with = compute_config_fingerprint(_make_stub_model(), cfg_with, dims)
@@ -589,7 +587,7 @@ class TestCudaGraphFingerprintConsistency(unittest.TestCase):
 
         dims = _StubParallelDims()
 
-        cfg = _StubCompileConfig(passes=["full_inductor_compilation", "cuda_graph"])
+        cfg = _StubCompileConfig(passes=["full_inductor_compilation", "cudagraph"])
 
         fp1 = compute_config_fingerprint(_make_stub_model(), cfg, dims)
         fp2 = compute_config_fingerprint(_make_stub_model(), cfg, dims)

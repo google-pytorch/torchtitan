@@ -6,10 +6,8 @@
 
 """Configurations for the ``models`` integration test suite."""
 
-from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.data import GrainDataLoader
 from torchtitan.components.optimizer import default_adamw
-from torchtitan.config import CompileConfig
 from torchtitan.config.transform import apply_transforms, ContextParallelTransform
 from torchtitan.distributed.activation_checkpoint import RegionAC, SelectiveAC
 
@@ -95,7 +93,7 @@ def deepseek_v3_debugmodel_mtp_fsdp4_ep2_compile() -> Trainer.Config:
     _set_spmd_typechecking(config, typechecking=False)
     config.parallelism.data_parallel_shard_degree = 4
     config.parallelism.expert_parallel_degree = 2
-    config.compile = CompileConfig()
+    config.compile.enable = True
     config.override.imports = [
         "torchtitan.overrides.helion_rope.helion_cos_sin_rope",
         "torchtitan.overrides.helion_rope.helion_complex_rope",
@@ -121,7 +119,6 @@ def deepseek_v3_debugmodel_mtp_cp2() -> Trainer.Config:
 def deepseek_v3_debugmodel_mtp_tp2_cp2() -> Trainer.Config:
     config = deepseek_v3_debugmodel_mtp_cp2()
     config.parallelism.tensor_parallel_degree = 2
-    config.parallelism.expert_parallel_degree = 2
     config.parallelism.enable_sequence_parallel = True
     return config
 
@@ -231,12 +228,6 @@ def qwen3_debugmodel_moe_param_groups_fsdp2_tp2_cp2_ep8() -> Trainer.Config:
     )
 
 
-def qwen3_debugmodel_moe_param_groups_seed() -> Trainer.Config:
-    config = qwen3_debugmodel_moe_param_groups()
-    config.checkpointer = CheckpointManager.Config(export_dtype="float16")
-    return config
-
-
 def qwen3_debugmodel_fsdp2_tp2_cp2() -> Trainer.Config:
     config = qwen3_debugmodel(seq_len=2048)
     _set_spmd_typechecking(config, typechecking=False)
@@ -261,7 +252,7 @@ def qwen3_debugmodel_fsdp2_tp2_cp2_compile_helion_rope() -> Trainer.Config:
     config.parallelism.data_parallel_shard_degree = 2
     config.parallelism.tensor_parallel_degree = 2
     config.parallelism.context_parallel_degree = 2
-    config.compile = CompileConfig()
+    config.compile.enable = True
     config.override.imports = ["torchtitan.overrides.helion_rope.helion_cos_sin_rope"]
     return apply_transforms(
         config,
@@ -317,7 +308,7 @@ def gpt_oss_debugmodel_fsdp4_tp2_ep4_compile() -> Trainer.Config:
     config.parallelism.data_parallel_shard_degree = 4
     config.parallelism.tensor_parallel_degree = 2
     config.parallelism.expert_parallel_degree = 4
-    config.compile = CompileConfig()
+    config.compile.enable = True
     config.training.disable_cuda_graphs = True
     return config
 

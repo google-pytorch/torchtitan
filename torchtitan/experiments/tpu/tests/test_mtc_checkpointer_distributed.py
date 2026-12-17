@@ -255,6 +255,7 @@ def _build_mtc_manager(
   """Builds an `MTCCheckpointManager` with compact test defaults."""
   lws = world_size if local_world_size is None else local_world_size
   ckpt_cfg = checkpointer.CheckpointManager.Config(
+      enable=True,
       async_mode=async_mode,
       interval=interval,
       last_save_model_only=last_save_model_only,
@@ -294,12 +295,10 @@ class MTCConfigValidationTest(parameterized.TestCase):
     """Verifies `--mtc.*` flags parse cleanly via tyro on TPUTrainerConfig."""
     cfg = tyro.cli(
         tpu_job_config.TPUTrainerConfig,
-        default=tpu_job_config.TPUTrainerConfig(
-            model_spec=None,
-            checkpointer=checkpointer.CheckpointManager.Config(),
-        ),
+        default=tpu_job_config.TPUTrainerConfig(model_spec=None),
         args=[
-            "--checkpointer.no-last-save-model-only",
+            "--checkpoint.enable",
+            "--checkpoint.no-last-save-model-only",
             "--parallelism.enable-tpu-topo-mesh",
             "--mtc.enable",
             "--mtc.ramdisk-dir=/dev/shm/mtc",
@@ -319,7 +318,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
     self.assertEqual(cfg.mtc.handshake_timeout_seconds, 90)
 
   def test_default_last_save_model_only_is_allowed(self) -> None:
-    ckpt_cfg = checkpointer.CheckpointManager.Config(interval=5)
+    ckpt_cfg = checkpointer.CheckpointManager.Config(enable=True, interval=5)
     mtc_cfg = _valid_mtc(backup_interval_minutes=30, backup_interval_steps=None)
     mtc_cfg.validate(ckpt_cfg)
     self.assertTrue(ckpt_cfg.last_save_model_only)
@@ -328,19 +327,19 @@ class MTCConfigValidationTest(parameterized.TestCase):
   @parameterized.named_parameters(
       dict(
           testcase_name="checkpoint_disabled",
-          ckpt_kwargs=None,
+          ckpt_kwargs={"enable": False},
           mtc_kwargs={"backup_interval_steps": 5},
-          regex="checkpointer is None",
+          regex="checkpoint.enable=True",
       ),
       dict(
           testcase_name="empty_ramdisk",
-          ckpt_kwargs={"interval": 5},
+          ckpt_kwargs={"enable": True, "interval": 5},
           mtc_kwargs={"ramdisk_dir": "  ", "backup_interval_steps": 5},
           regex="ramdisk_dir must not be empty",
       ),
       dict(
           testcase_name="remote_ramdisk",
-          ckpt_kwargs={"interval": 5},
+          ckpt_kwargs={"enable": True, "interval": 5},
           mtc_kwargs={
               "ramdisk_dir": "gs://bucket/local",
               "backup_interval_steps": 5,
@@ -349,7 +348,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
       ),
       dict(
           testcase_name="neither_backup_interval_set",
-          ckpt_kwargs={"interval": 5},
+          ckpt_kwargs={"enable": True, "interval": 5},
           mtc_kwargs={
               "backup_interval_steps": None,
               "backup_interval_minutes": None,
@@ -358,7 +357,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
       ),
       dict(
           testcase_name="both_backup_intervals_set",
-          ckpt_kwargs={"interval": 5},
+          ckpt_kwargs={"enable": True, "interval": 5},
           mtc_kwargs={
               "backup_interval_steps": 5,
               "backup_interval_minutes": 10,
@@ -367,31 +366,41 @@ class MTCConfigValidationTest(parameterized.TestCase):
       ),
       dict(
           testcase_name="backup_steps_less_than_interval",
-          ckpt_kwargs={"interval": 10},
+          ckpt_kwargs={"enable": True, "interval": 10},
           mtc_kwargs={"backup_interval_steps": 5},
           regex="must be >= checkpoint.interval",
       ),
       dict(
           testcase_name="explicit_load_step_rejected",
-          ckpt_kwargs={"interval": 5, "load_step": 10},
+          ckpt_kwargs={"enable": True, "interval": 5, "load_step": 10},
           mtc_kwargs={"backup_interval_steps": 5},
           regex="checkpoint.load_step=10",
       ),
       dict(
+          testcase_name="create_seed_checkpoint_rejected",
+          ckpt_kwargs={
+              "enable": True,
+              "interval": 5,
+              "create_seed_checkpoint": True,
+          },
+          mtc_kwargs={"backup_interval_steps": 5},
+          regex="create_seed_checkpoint=True",
+      ),
+      dict(
           testcase_name="last_save_in_hf_rejected",
-          ckpt_kwargs={"interval": 5, "last_save_in_hf": True},
+          ckpt_kwargs={"enable": True, "interval": 5, "last_save_in_hf": True},
           mtc_kwargs={"backup_interval_steps": 5},
           regex="last_save_in_hf=True",
       ),
       dict(
           testcase_name="nonpositive_restore_timeout",
-          ckpt_kwargs={"interval": 5},
+          ckpt_kwargs={"enable": True, "interval": 5},
           mtc_kwargs={"backup_interval_steps": 5, "restore_timeout_seconds": 0},
           regex="restore_timeout_seconds must be > 0",
       ),
       dict(
           testcase_name="nonpositive_handshake_timeout",
-          ckpt_kwargs={"interval": 5},
+          ckpt_kwargs={"enable": True, "interval": 5},
           mtc_kwargs={
               "backup_interval_steps": 5,
               "handshake_timeout_seconds": -1,
@@ -403,11 +412,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
       self, ckpt_kwargs: dict[str, Any], mtc_kwargs: dict[str, Any], regex: str
   ) -> None:
     """Verifies invalid MTC or CheckpointManager combinations raise."""
-    ckpt_cfg = (
-        None
-        if ckpt_kwargs is None
-        else checkpointer.CheckpointManager.Config(**ckpt_kwargs)
-    )
+    ckpt_cfg = checkpointer.CheckpointManager.Config(**ckpt_kwargs)
     with self.assertRaisesRegex(ValueError, regex):
       _valid_mtc(**mtc_kwargs).validate(ckpt_cfg)
 
@@ -420,7 +425,8 @@ class MTCConfigValidationTest(parameterized.TestCase):
               data_parallel_replicate_degree=1,
               enable_tpu_topo_mesh=False,
           ),
-          checkpointer=checkpointer.CheckpointManager.Config(
+          checkpoint=checkpointer.CheckpointManager.Config(
+              enable=True,
               interval=5,
           ),
           mtc=_valid_mtc(),
@@ -432,7 +438,8 @@ class MTCConfigValidationTest(parameterized.TestCase):
             data_parallel_replicate_degree=1,
             enable_tpu_topo_mesh=True,
         ),
-        checkpointer=checkpointer.CheckpointManager.Config(
+        checkpoint=checkpointer.CheckpointManager.Config(
+            enable=True,
             interval=5,
         ),
         mtc=_valid_mtc(),
@@ -449,7 +456,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
       class Config(checkpointer.CheckpointManager.Config):
         pass
 
-    custom_cfg = _CustomCheckpointManager.Config(interval=5)
+    custom_cfg = _CustomCheckpointManager.Config(enable=True, interval=5)
     with self.assertRaisesRegex(
         ValueError, "only supported with CheckpointManager"
     ):
@@ -475,7 +482,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
     """Verifies direct MTCCheckpointManager init rejects mtc_config.enable=False."""
     with self.assertRaisesRegex(ValueError, "requires mtc.enable=True"):
       mtc_dcp.MTCCheckpointManager(
-          config=checkpointer.CheckpointManager.Config(interval=5),
+          config=checkpointer.CheckpointManager.Config(enable=True, interval=5),
           mtc_config=mtc_config.MTCConfig(enable=False),
           dataloader=None,
           model_parts=[_TinyModel()],
@@ -500,7 +507,8 @@ class MTCConfigValidationTest(parameterized.TestCase):
             data_parallel_replicate_degree=1,
             enable_tpu_topo_mesh=True,
         ),
-        checkpointer=checkpointer.CheckpointManager.Config(
+        checkpoint=checkpointer.CheckpointManager.Config(
+            enable=True,
             interval=5,
             last_save_model_only=False,
         ),
@@ -508,10 +516,10 @@ class MTCConfigValidationTest(parameterized.TestCase):
     )
     with mtc_dcp.defer_checkpointer_if_mtc(cfg) as mtc_enabled:
       self.assertTrue(mtc_enabled)
-      self.assertIsNotNone(cfg.checkpointer)
+      self.assertTrue(cfg.checkpoint.enable)
       cfg.__post_init__()
       self.assertIsNone(
-          cfg.checkpointer.build(
+          cfg.checkpoint.build(
               dataloader=None,
               model_parts=[_TinyModel()],
               optimizers=_FakeOptimizers(),
@@ -520,7 +528,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
               sd_adapter=None,
           )
       )
-      other_mgr = checkpointer.CheckpointManager.Config().build(
+      other_mgr = checkpointer.CheckpointManager.Config(enable=False).build(
           dataloader=None,
           model_parts=[_TinyModel()],
           optimizers=_FakeOptimizers(),
@@ -529,22 +537,18 @@ class MTCConfigValidationTest(parameterized.TestCase):
           sd_adapter=None,
       )
       self.assertIsInstance(other_mgr, checkpointer.CheckpointManager)
-    self.assertIsNotNone(cfg.checkpointer)
+    self.assertTrue(cfg.checkpoint.enable)
 
-    fake_engine = types.SimpleNamespace(
+    fake_trainer = types.SimpleNamespace(
+        config=cfg,
         model_config=None,
         parallel_dims=pdims,
+        dataloader=_FakeDataLoader(0),
+        tokenizer=None,
         model_parts=[_TinyModel()],
         optimizers=_FakeOptimizers(),
         lr_schedulers=_FakeSchedulers(),
-        output_dir=cfg.dump_folder,
         checkpointer=None,
-    )
-    fake_trainer = types.SimpleNamespace(
-        config=cfg,
-        engine=fake_engine,
-        dataloader=_FakeDataLoader(0),
-        tokenizer=None,
     )
     with mock.patch.dict(
         os.environ,
@@ -558,7 +562,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
     ):
       mtc_mgr = mtc_dcp.build_trainer_mtc_checkpointer(fake_trainer)
     try:
-      self.assertIs(fake_engine.checkpointer, mtc_mgr)
+      self.assertIs(fake_trainer.checkpointer, mtc_mgr)
       self.assertIsInstance(mtc_mgr, mtc_dcp.MTCCheckpointManager)
       self.assertEqual(mtc_mgr._topology.shard_slot, 1)  # pylint: disable=protected-access
     finally:
@@ -566,11 +570,11 @@ class MTCConfigValidationTest(parameterized.TestCase):
 
     disabled_cfg = tpu_job_config.TPUTrainerConfig(
         model_spec=None,
-        checkpointer=checkpointer.CheckpointManager.Config(),
+        checkpoint=checkpointer.CheckpointManager.Config(enable=True),
     )
     with mtc_dcp.defer_checkpointer_if_mtc(disabled_cfg) as mtc_enabled:
       self.assertFalse(mtc_enabled)
-      self.assertIsNotNone(disabled_cfg.checkpointer)
+      self.assertTrue(disabled_cfg.checkpoint.enable)
 
 
 class MTCTopologyTest(parameterized.TestCase):
@@ -1130,7 +1134,7 @@ class GrainDataLoaderReseedTest(absltest.TestCase):
         dp_rank=0,
         tokenizer=tokenizer,
         max_context_length=8,
-        num_tokens_per_microbatch=16,
+        num_tokens_per_batch=16,
     )
     ramdisk = pathlib.Path(self.create_tempdir().full_path)
     pdims = _FakeParallelDims(torch.arange(1).reshape(1, 1, 1, 1, 1))
@@ -1146,44 +1150,41 @@ class GrainDataLoaderReseedTest(absltest.TestCase):
             enable_tpu_topo_mesh=True,
         ),
         dataloader=dl_cfg,
-        checkpointer=checkpointer.CheckpointManager.Config(
+        checkpoint=checkpointer.CheckpointManager.Config(
+            enable=True,
             interval=5,
             last_save_model_only=False,
         ),
         mtc=_valid_mtc(ramdisk_dir=str(ramdisk)),
     )
-    fake_engine = types.SimpleNamespace(
+    fake_trainer = types.SimpleNamespace(
+        config=trainer_cfg,
         model_config=None,
         parallel_dims=pdims,
+        dataloader=initial_loader,
+        tokenizer=tokenizer,
         model_parts=[_TinyModel()],
         optimizers=_FakeOptimizers(),
         lr_schedulers=_FakeSchedulers(),
-        output_dir=trainer_cfg.dump_folder,
         checkpointer=None,
-    )
-    fake_trainer = types.SimpleNamespace(
-        config=trainer_cfg,
-        engine=fake_engine,
-        dataloader=initial_loader,
-        tokenizer=tokenizer,
     )
     mgr = mtc_dcp.build_trainer_mtc_checkpointer(fake_trainer)
     try:
       mgr._reseed_dataloader(25)  # pylint: disable=protected-access
       batches_a = [
-          next(iter(fake_trainer.dataloader)).input.tolist()
+          next(iter(fake_trainer.dataloader))["input"].tolist()
           for _ in range(4)
       ]
       mgr._reseed_dataloader(25)  # pylint: disable=protected-access
       batches_b = [
-          next(iter(fake_trainer.dataloader)).input.tolist()
+          next(iter(fake_trainer.dataloader))["input"].tolist()
           for _ in range(4)
       ]
       self.assertEqual(batches_a, batches_b)
 
       mgr._reseed_dataloader(99)  # pylint: disable=protected-access
       batches_c = [
-          next(iter(fake_trainer.dataloader)).input.tolist()
+          next(iter(fake_trainer.dataloader))["input"].tolist()
           for _ in range(4)
       ]
       self.assertNotEqual(batches_a, batches_c)

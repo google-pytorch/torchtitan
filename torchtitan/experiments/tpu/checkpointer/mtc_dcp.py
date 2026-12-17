@@ -322,9 +322,10 @@ class MTCCheckpointManager(ckpt_dcp.CheckpointManager):
   ) -> None:
     """Initializes `MTCCheckpointManager` without blocking on the handshake."""
     del base_folder
-    if not mtc_config.enable:
+    if config.enable and not mtc_config.enable:
       raise ValueError(
-          "MTCCheckpointManager requires mtc.enable=True."
+          "MTCCheckpointManager requires mtc.enable=True when"
+          " checkpoint.enable=True."
       )
     self._mtc_config = mtc_config
     self._mtc_config.validate(config)
@@ -367,6 +368,8 @@ class MTCCheckpointManager(ckpt_dcp.CheckpointManager):
         sd_adapter=sd_adapter,
         base_folder="",
     )
+    if not self.enable:
+      return
 
     self.folder = self._mtc_config.ramdisk_dir
     self._ramdisk_dir = pathlib.Path(self.folder)
@@ -565,6 +568,8 @@ class MTCCheckpointManager(ckpt_dcp.CheckpointManager):
   @torch.no_grad()
   def load(self, step: int = -1) -> bool:
     """Initializes Multi-Tier Checkpointing and restores if a checkpoint exists."""
+    if not self.enable:
+      return False
     if step != -1:
       raise ValueError(
           "Multi-Tier Checkpointing does not support explicit"
@@ -576,9 +581,7 @@ class MTCCheckpointManager(ckpt_dcp.CheckpointManager):
       loaded = super().load(step=-1)
       if loaded and not self.initial_load_model_only:
         train_state = self.states.get(ckpt_base.TRAIN_STATE)
-        restored_step = getattr(
-            train_state, "num_completed_steps", getattr(train_state, "step", 0)
-        )
+        restored_step = getattr(train_state, "step", 0)
         if isinstance(restored_step, int):
           self._reseed_dataloader(restored_step)
       return loaded
@@ -634,7 +637,7 @@ class MTCCheckpointManager(ckpt_dcp.CheckpointManager):
       last_step: bool = False,
       backup: bool = False,
   ) -> bool:
-    if self.load_only:
+    if not self.enable or self.load_only:
       return False
     if backup:
       return True
@@ -685,6 +688,8 @@ class MTCCheckpointManager(ckpt_dcp.CheckpointManager):
       backup: bool = False,
   ) -> bool:
     """Persists state for `curr_step`, optionally requesting an off-interval backup."""
+    if not self.enable:
+      return False
     with sl.log_trace_span("checkpoint_save"):
       return self._save(curr_step, last_step=last_step, backup=backup)
 
@@ -883,6 +888,8 @@ class MTCCheckpointManager(ckpt_dcp.CheckpointManager):
 
   def maybe_wait_for_saving(self) -> None:
     """Blocks until any in-flight async save and per-host commit finish."""
+    if not self.enable:
+      return
     if (
         getattr(self, "save_future", None) is None
         and getattr(self, "_pending_commit", None) is None
@@ -956,8 +963,7 @@ def defer_checkpointer_if_mtc(config: Any) -> Iterator[bool]:
     is deferred, False otherwise.
   """
   mtc_cfg = getattr(config, "mtc", None)
-  checkpointer_cfg = getattr(config, "checkpointer", None)
-  if mtc_cfg is None or not mtc_cfg.enable or checkpointer_cfg is None:
+  if mtc_cfg is None or not mtc_cfg.enable:
     yield False
     return
   cfg_cls = ckpt_dcp.CheckpointManager.Config
@@ -965,7 +971,7 @@ def defer_checkpointer_if_mtc(config: Any) -> Iterator[bool]:
   orig_build = cfg_cls.build
 
   def _deferred_build(self: Any, **kwargs: Any) -> Any:
-    if self is config.checkpointer:
+    if self is config.checkpoint:
       return None
     return orig_build(self, **kwargs)
 
@@ -982,16 +988,15 @@ def defer_checkpointer_if_mtc(config: Any) -> Iterator[bool]:
 def build_trainer_mtc_checkpointer(trainer: Any) -> MTCCheckpointManager:
   """Builds and installs `MTCCheckpointManager` on an initialized TPU trainer."""
   config = trainer.config
-  engine = trainer.engine
   model_spec = config.model_spec
   sd_adapter = (
-      model_spec.state_dict_adapter(engine.model_config, config.hf_assets_path)
+      model_spec.state_dict_adapter(trainer.model_config, config.hf_assets_path)
       if model_spec is not None and model_spec.state_dict_adapter
       else None
   )
-  parallel_dims = engine.parallel_dims
+  parallel_dims = trainer.parallel_dims
   if parallel_dims.dp_enabled:
-    dp_mesh = parallel_dims.get_mesh("dp")
+    dp_mesh = parallel_dims.get_mesh("batch")
     dp_degree, dp_rank = dp_mesh.size(), dp_mesh.get_local_rank()
   else:
     dp_degree, dp_rank = 1, 0
@@ -1008,23 +1013,23 @@ def build_trainer_mtc_checkpointer(trainer: Any) -> MTCCheckpointManager:
         dp_rank=dp_rank,
         tokenizer=trainer.tokenizer,
         max_context_length=config.training.max_context_length,
-        num_tokens_per_microbatch=config.training.num_tokens_per_microbatch_per_dp_rank,
+        num_tokens_per_batch=config.training.num_tokens_per_microbatch_per_dp_rank,
     )
     trainer.dataloader = new_dl
     return new_dl
 
   checkpointer = MTCCheckpointManager(
-      config=config.checkpointer,
+      config=config.checkpoint,
       mtc_config=config.mtc,
       dataloader=trainer.dataloader,
-      model_parts=engine.model_parts,
-      optimizers=engine.optimizers,
-      lr_schedulers=engine.lr_schedulers,
-      states={"train_state": engine},
+      model_parts=trainer.model_parts,
+      optimizers=trainer.optimizers,
+      lr_schedulers=trainer.lr_schedulers,
+      states={"train_state": trainer},
       sd_adapter=sd_adapter,
-      base_folder=engine.output_dir,
+      base_folder=config.dump_folder,
       parallel_dims=parallel_dims,
       reseed_dataloader=_reseed_dataloader,
   )
-  engine.checkpointer = checkpointer
+  trainer.checkpointer = checkpointer
   return checkpointer

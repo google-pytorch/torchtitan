@@ -305,11 +305,9 @@ class BaseLoss(ABC, Configurable):
         ...
 
     def _maybe_compile(self, compile_config: CompileConfig | None) -> None:
-        # Fork: the TPU compile configs keep an ``enable`` switch (they carry
-        # knobs that apply even when torch.compile is off).
         if (
             compile_config is not None
-            and getattr(compile_config, "enable", True)
+            and compile_config.enable
             and "loss" in compile_config.components
         ):
             logger.info("Compiling the loss function with torch.compile")

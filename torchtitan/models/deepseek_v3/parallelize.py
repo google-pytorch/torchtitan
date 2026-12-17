@@ -24,7 +24,7 @@ def parallelize_deepseekv3(
     parallel_dims: ParallelDims,
     training: TrainingConfig,
     parallelism: ParallelismConfig,
-    compile_config: CompileConfig | None,
+    compile_config: CompileConfig,
     ac_config: ActivationCheckpointingConfig,
     dump_folder: str,
     skip_dp: bool = False,
@@ -32,7 +32,7 @@ def parallelize_deepseekv3(
     model.parallelize(parallel_dims)
 
     model_compile_enabled = (
-        compile_config is not None and "model" in compile_config.components
+        compile_config.enable and "model" in compile_config.components
     )
 
     if ac_config is not None:
@@ -47,7 +47,7 @@ def parallelize_deepseekv3(
 
     # Skip FSDP wrapper for inference. FSDP's forward hooks
     # are incompatible with torch.inference_mode() used by vLLM.
-    # AC and compile are disabled via config (AC mode="none", compile is None).
+    # AC and compile are disabled via config (mode="none", enable=False).
     if skip_dp:
         return model
 

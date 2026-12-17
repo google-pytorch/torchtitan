@@ -157,7 +157,6 @@ class Float8LinearConverter(QuantizationConverter):
                 new_config = Float8Linear.Config(
                     in_features=linear_config.in_features,
                     out_features=linear_config.out_features,
-                    num_linears=linear_config.num_linears,
                     bias=linear_config.bias,
                     param_init=linear_config.param_init,
                     _torchao_config=self.torchao_config,
@@ -200,7 +199,7 @@ class Float8GroupedExpertsConverter(QuantizationConverter):
         if not self.config.model_compile_enabled:
             logger.warning(
                 "Compile is required for high performance float8 MoE training; "
-                "configure CompileConfig in the config registry"
+                "enable it with --compile.enable"
             )
 
     def convert(self, model_config):
@@ -360,7 +359,6 @@ class MXFP8LinearConverter(QuantizationConverter):
             new_config = MXFP8Linear.Config(
                 in_features=config.in_features,
                 out_features=config.out_features,
-                num_linears=config.num_linears,
                 bias=config.bias,
                 param_init=config.param_init,
                 input_activation_format_for_backward=(
@@ -489,7 +487,6 @@ class NVFP4LinearConverter(QuantizationConverter):
                 new_config = NVFP4Linear.Config(
                     in_features=config.in_features,
                     out_features=config.out_features,
-                    num_linears=config.num_linears,
                     bias=config.bias,
                     param_init=config.param_init,
                 )

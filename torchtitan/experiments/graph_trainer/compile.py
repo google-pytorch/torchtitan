@@ -74,7 +74,7 @@ def apply_compile(
         parallel_dims: Parallel dimensions
         dump_folder: Folder for dumping debug graphs
     """
-    if compile_config is None:
+    if not compile_config.enable:
         return model
 
     _maybe_enable_async_tp(
@@ -106,10 +106,10 @@ def apply_compile(
             compile_config,
         )
     elif mode == "aot_fx_trace":
-        # aot_fx_trace traces fwd+loss+bwd together inside a forward/backward microbatch,
+        # aot_fx_trace traces fwd+loss+bwd together inside forward_backward_step,
         # so no model-level wrapping is needed here. If precompile_artifact_dir
         # is set, the precompiled artifact will be loaded lazily in
-        # GraphTrainingEngine._make_fx_forward_backward_microbatch.
+        # GraphTrainer._make_fx_forward_backward_step.
         if compile_config.precompile_artifact_dir:
             logger.info(
                 "aot_fx_trace compile mode: precompiled artifact will be loaded "

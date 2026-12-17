@@ -17,7 +17,9 @@ from torchtitan.experiments.graph_trainer.common_utils import (
 from torchtitan.experiments.tpu.graph_trainer.simple_fsdp import (
     install_tpu_replicate_computation,
 )
+from torchtitan.experiments.tpu.components.compile import apply_compile
 from torchtitan.experiments.tpu.distributed.spmd_utils import apply_spmd_safe
+from torchtitan.experiments.tpu.parallelize import parallelize_without_fsdp
 from torchtitan.distributed.local_compile import LocalCompileConfig
 
 logger = logging.getLogger(__name__)
@@ -26,78 +28,73 @@ logger = logging.getLogger(__name__)
 def parallelize_llama(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims | None = None,
-    parallelism_context: torchtitan.distributed.ParallelDims | None = None,
-    training: torchtitan.config.TrainingConfig,
+    parallel_dims: torchtitan.distributed.parallel_dims.ParallelDims | None = None,
+    parallelism_context: torchtitan.distributed.parallel_dims.ParallelDims | None = None,
+    training: torchtitan.config.TrainingConfig | None = None,
+    precision: torchtitan.config.PrecisionConfig | None = None,
     parallelism: ParallelismConfig,
-    compile_config: LocalCompileConfig,
-    ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointing.Config",
-    dump_folder: str,
+    compile_config: LocalCompileConfig | None = None,
+    local_compile: LocalCompileConfig | None = None,
+    ac_config: "torchtitan.distributed.activation_remat.ActivationRematConfig | None" = None,
+    activation_remat: "torchtitan.distributed.activation_remat.ActivationRematConfig | None" = None,
+    dump_folder: str = "",
     skip_dp: bool = False,
     tpu_compile_mode: str = "layer",
     **kwargs,
 ) -> nn.Module:
-  """Parallelizes the Llama model based on the provided configuration and applies TPU-specific workarounds.
-
-  Args:
-    model: The nn.Module to be parallelized.
-    parallel_dims: Contains the world mesh and other parallelization dimensions.
-    training: Training configuration.
-    parallelism: Parallelism configuration.
-    compile_config: Compile configuration.
-    ac_config: Activation checkpointing configuration.
-    dump_folder: Folder for dumped artifacts.
-    skip_dp: Whether to skip data parallelism wrapping.
-    tpu_compile_mode: TPU compile mode ('layer' or 'fullgraph').
-  """
+  """Parallelizes the Llama model based on the provided configuration and applies TPU-specific workarounds."""
+  del training, kwargs
   if parallel_dims is None:
     parallel_dims = parallelism_context
   assert parallel_dims is not None
+  if precision is None:
+    precision = torchtitan.config.PrecisionConfig()
+  if compile_config is None:
+    compile_config = local_compile if local_compile is not None else LocalCompileConfig()
+  effective_ac = activation_remat if activation_remat is not None else ac_config
   # TODO b/499075866: re-enable CPU offload for TPU torchtitan run.
-  if training.enable_cpu_offload:
+  if parallelism.storage_sharding.enable_cpu_offloading:
     logger.warning(
         "CPU offload is not supported for TPU torchtitan run, setting it to False."
     )
-    training.enable_cpu_offload = False
+    parallelism.storage_sharding.enable_cpu_offloading = False
 
   compile_mode = tpu_compile_mode
+  compile_enabled = bool(getattr(compile_config, "enable", False))
   effective_compile_config = compile_config
-  if compile_mode in ("fullgraph", "aot_fx_trace") and compile_config.enable:
+  if compile_mode in ("fullgraph", "aot_fx_trace") and compile_enabled:
     effective_compile_config = dataclasses.replace(compile_config, enable=False)
 
-  if effective_compile_config.enable and hasattr(model, "layers"):
+  if getattr(effective_compile_config, "enable", False) and hasattr(model, "layers"):
     for layer in model.layers.values():
       apply_spmd_safe(layer)
 
-  if parallelism.use_simple_fsdp:
-    # Apply all other parallelisms but skip data parallelism
-    model.parallelize(
-        ac_config=ac_config,
-        compile_config=effective_compile_config,
-        dump_folder=dump_folder,
-        parallel_dims=parallel_dims,
-        parallelism=parallelism,
-        training=training,
-        skip_dp=True,
-    )
-
-    model = apply_simple_fsdp(
+  if parallelism.use_simple_fsdp or skip_dp:
+    parallelize_without_fsdp(
         model,
-        parallel_dims=parallel_dims,
-        training=training,
+        parallelism_context=parallel_dims,
+        local_compile=effective_compile_config,
+        activation_remat=effective_ac,
     )
-    install_tpu_replicate_computation(model)
+    apply_compile(model, effective_compile_config)
+    if parallelism.use_simple_fsdp and not skip_dp:
+      model = apply_simple_fsdp(
+          model,
+          parallelism_context=parallel_dims,
+          precision=precision,
+      )
+      install_tpu_replicate_computation(model)
   else:
     model.parallelize(
-        ac_config=ac_config,
-        compile_config=effective_compile_config,
+        activation_remat=effective_ac,
+        local_compile=effective_compile_config,
         dump_folder=dump_folder,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallel_dims,
         parallelism=parallelism,
-        training=training,
-        skip_dp=skip_dp,
+        precision=precision,
     )
-  if compile_mode == "fullgraph":
+    apply_compile(model, effective_compile_config)
+  if compile_mode == "fullgraph" and compile_enabled:
     apply_spmd_safe(model)
     model = torch.compile(model, fullgraph=True, backend="tpu")
   return model

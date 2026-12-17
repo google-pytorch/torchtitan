@@ -161,8 +161,9 @@ class RayTPUPolicyTrainer(PolicyTrainer):
             
         # TPU does not support fused AdamW natively, so we fallback to the foreach implementation
         config = args[0] if len(args) > 0 else kwargs.get("config")
-        if config is not None:
-            config.optim.optimizer.implementation = "foreach"
+        if config is not None and hasattr(config.optim.optimizer, "foreach"):
+            config.optim.optimizer.fused = False
+            config.optim.optimizer.foreach = True
             
         super().__init__(*args, **kwargs)
         
@@ -182,7 +183,7 @@ class RayTPUPolicyTrainer(PolicyTrainer):
         device_type: str,
     ):
         from dataclasses import replace
-        from torchtitan.config import apply_overrides, TORCH_DTYPE_MAP
+        from torchtitan.config import apply_overrides, PrecisionConfig, TORCH_DTYPE_MAP
         from torchtitan.tools import utils as titan_utils
 
         target_device = os.environ.get("TORCHTITAN_DEVICE_TYPE", "cpu")
@@ -195,7 +196,7 @@ class RayTPUPolicyTrainer(PolicyTrainer):
         max_seq_len = model_config.max_seq_len
         # Upstream d771abb0 renamed training.seq_len ->
         # training.max_context_length.
-        seq_len = config.training.max_context_length
+        seq_len = config.model.max_context_length
         if seq_len > max_seq_len:
             raise ValueError(
                 f"Training sequence length {seq_len} exceeds "
@@ -210,20 +211,30 @@ class RayTPUPolicyTrainer(PolicyTrainer):
         if config.override.imports:
             apply_overrides(config.override, model_config)
 
+        precision = getattr(config, "precision", None) or PrecisionConfig()
         with torch.device("meta"):
-            with titan_utils.set_default_dtype(TORCH_DTYPE_MAP[config.training.dtype]):
+            with titan_utils.set_default_dtype(TORCH_DTYPE_MAP[precision.dtype]):
                 model = model_config.build()
 
         skip_dp_val = (target_device == "cpu" or not self.parallel_dims.dp_enabled)
-        model = model.parallelize(
-            parallel_dims=self.parallel_dims,
-            training=config.training,
-            parallelism=config.parallelism,
-            compile_config=self.compile_config,
-            ac_config=config.ac_config,
-            dump_folder=config.dump_folder,
-            skip_dp=skip_dp_val,
-        )
+        if skip_dp_val:
+            from torchtitan.experiments.tpu.parallelize import parallelize_without_fsdp
+
+            model = parallelize_without_fsdp(
+                model,
+                parallelism_context=self.parallel_dims,
+                local_compile=self.compile_config,
+                activation_remat=config.ac_config,
+            )
+        else:
+            model = model.parallelize(
+                parallelism_context=self.parallel_dims,
+                precision=precision,
+                parallelism=config.parallelism,
+                local_compile=self.compile_config,
+                activation_remat=config.ac_config,
+                dump_folder=config.dump_folder,
+            )
 
         model.to_empty(device=device_type)
         with torch.no_grad():

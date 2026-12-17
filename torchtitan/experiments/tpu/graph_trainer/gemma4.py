@@ -25,12 +25,10 @@ from dataclasses import dataclass
 
 from torch import nn
 
-from torchtitan.config import TrainingConfig
+from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelDims
-from torchtitan.distributed.activation_checkpoint import (
-    ActivationCheckpointingConfig,
-)
+from torchtitan.distributed.activation_remat import ActivationRematConfig
 from torchtitan.experiments.graph_trainer.common_utils import (
     annotate_module_fqns,
     apply_simple_fsdp,
@@ -44,7 +42,6 @@ from torchtitan.experiments.tpu.examples.gemma4.infra.parallelize import (
     configure_gemma4_simple_fsdp_shard_dims,
 )
 from torchtitan.experiments.tpu.examples.gemma4.model import Gemma4Model
-from torchtitan.models.common.moe import configure_moe_aux_loss_reduction
 
 
 class TpuGraphTrainerGemma4Model(Gemma4Model):
@@ -60,10 +57,12 @@ class TpuGraphTrainerGemma4Model(Gemma4Model):
       parallel_dims: ParallelDims | None = None,
       parallelism_context: ParallelDims | None = None,
       training: TrainingConfig,
+      precision: PrecisionConfig | None = None,
       parallelism: ParallelismConfig,
       compile_config: GraphTrainerCompileConfig,
-      ac_config: ActivationCheckpointingConfig | None = None,
-      dump_folder: str,
+      ac_config: ActivationRematConfig | None = None,
+      activation_remat: ActivationRematConfig | None = None,
+      dump_folder: str = "",
       skip_dp: bool = False,
   ) -> nn.Module:
     if skip_dp:
@@ -73,11 +72,12 @@ class TpuGraphTrainerGemma4Model(Gemma4Model):
     assert parallel_dims is not None
     return parallelize_gemma4(
         self,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallel_dims,
         training=training,
+        precision=precision,
         parallelism=parallelism,
         compile_config=compile_config,
-        ac_config=ac_config,  # type: ignore[arg-type]
+        activation_remat=activation_remat if activation_remat is not None else ac_config,
         dump_folder=dump_folder,
     )
 
@@ -93,22 +93,26 @@ def parallelize_gemma4(
     *,
     parallel_dims: ParallelDims | None = None,
     parallelism_context: ParallelDims | None = None,
-    training: TrainingConfig,
+    training: TrainingConfig | None = None,
+    precision: PrecisionConfig | None = None,
     parallelism: ParallelismConfig,
     compile_config: GraphTrainerCompileConfig,
-    ac_config: ActivationCheckpointingConfig,
-    dump_folder: str,
+    ac_config: ActivationRematConfig | None = None,
+    activation_remat: ActivationRematConfig | None = None,
+    dump_folder: str = "",
 ) -> nn.Module:
   """Applies SimpleFSDP (TPU uneven-dim policy) and graph capture to Gemma 4.
 
-  ``ac_config`` is accepted for the ``parallelize`` protocol but unused: the
-  graph trainer rematerializes its joint graph with ``compile.memory_policy``
-  instead of eager AC wrappers.
+  ``activation_remat`` / ``ac_config`` is accepted for the ``parallelize``
+  protocol but unused: the graph trainer rematerializes its joint graph with
+  ``compile.memory_policy`` instead of eager AC wrappers.
   """
   if parallel_dims is None:
     parallel_dims = parallelism_context
   assert parallel_dims is not None
-  del ac_config
+  if precision is None:
+    precision = PrecisionConfig()
+  del training, ac_config, activation_remat
   unsupported = [
       name
       for name, enabled in (
@@ -137,13 +141,13 @@ def parallelize_gemma4(
 
   model._parallelize(parallel_dims)
 
-  configure_moe_aux_loss_reduction(model, parallel_dims)
-
   # Apply simple_fsdp unconditionally. The `fsdp` mesh always exists with a
   # real backend (see ParallelDims._mesh_exist), even at degree 1, so that
   # MixedPrecisionPolicy's param_dtype cast still applies in single-chip runs.
   configure_gemma4_simple_fsdp_shard_dims(model, parallel_dims)
-  model = apply_simple_fsdp(model, parallel_dims=parallel_dims, training=training)
+  model = apply_simple_fsdp(
+      model, parallelism_context=parallel_dims, precision=precision
+  )
 
   return apply_compile(
       model,

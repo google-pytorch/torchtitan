@@ -7,14 +7,18 @@ from torchtitan.components.checkpointer.dcp import CheckpointManager
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
-from torchtitan.components.optim.optimizer import default_adamw
+from torchtitan.experiments.tpu.components.optim import default_adamw
 from torchtitan.config.configs import (
+    PrecisionConfig,
     CommConfig,
     TrainingConfig,
 )
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import ContextParallelTransform, apply_transforms
-from torchtitan.distributed.activation_checkpoint import FullAC, SelectiveAC
+from torchtitan.distributed.activation_remat import (
+    DefaultActivationRematConfig,
+    FullActivationRematConfig,
+)
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components.datasets import (
     TPUGrainDataLoader,
@@ -238,7 +242,7 @@ def _use_graph_split(
   )
   # torch_tpu's fused AdamW updates every parameter in one program, computing
   # in FP32 and storing in each parameter buffer's dtype.
-  cfg.optim.optimizer.implementation = "fused"
+  cfg.optim.optimizer.fused = True
   return cfg
 
 
@@ -260,7 +264,6 @@ def qwen35_debugmodel() -> TPUTrainerConfig:
       ),
       training=TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=8 * 256,
-          max_context_length=256,
           steps=10,
       ),
       dataloader=c4_test_dataloader(),
@@ -268,7 +271,7 @@ def qwen35_debugmodel() -> TPUTrainerConfig:
           use_simple_fsdp=True,
       ),
       checkpointer=None,
-      activation_checkpoint=SelectiveAC.Config(preserve_rng_state=False),
+      activation_remat=DefaultActivationRematConfig(),
       compile=TpuTrainerCompileConfig(enable=False, backend="tpu"),
       validator=None,
       tpu_config=TPUConfig(enable_amp=False),
@@ -287,7 +290,7 @@ def qwen35_moe_debugmodel() -> TPUTrainerConfig:
 def qwen35_moe_debugmodel_fused_ce() -> TPUTrainerConfig:
   """Debug config for 4-layer hybrid Qwen3.5 MoE with Pallas fused CE loss."""
   cfg = qwen35_moe_debugmodel()
-  cfg.training.max_context_length = 256
+  cfg.model.max_context_length = 256
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 1024
   _enable_pallas_cross_entropy(
       cfg, b_block_size=1024, h_block_size=128, v_block_size=512
@@ -494,11 +497,10 @@ def qwen35_moe_35b(flavor: str = "35B-A3B") -> TPUTrainerConfig:
               min_lr_factor=0.1,
           ),
       ),
-      training=TrainingConfig(
+precision=PrecisionConfig(reduce_dtype="float32"),
+            training=TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=16 * 2048,
-          max_context_length=2048,
           steps=10,
-          mixed_precision_reduce="float32",
       ),
       dataloader=TPUGrainDataLoader.Config(dataset="c4"),
       parallelism=ParallelismConfig(
@@ -507,7 +509,7 @@ def qwen35_moe_35b(flavor: str = "35B-A3B") -> TPUTrainerConfig:
           use_simple_fsdp=True,
       ),
       comm=CommConfig(train_timeout_seconds=600),
-      activation_checkpoint=FullAC.Config(preserve_rng_state=False),
+      activation_remat=FullActivationRematConfig(),
       compile=TpuTrainerCompileConfig(
           enable=False, backend="tpu", compile_grad_norm=True
       ),
@@ -667,9 +669,9 @@ def qwen35_moe_397b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
   rematerialization without EP.
   """
   cfg = qwen35_moe_35b_split_tokamax_benchmark("397B-A17B")
-  cfg.training.dtype = "bfloat16"
-  cfg.training.mixed_precision_param = "bfloat16"
-  cfg.training.mixed_precision_reduce = "bfloat16"
+  cfg.precision.dtype = "bfloat16"
+  cfg.precision.param_dtype = "bfloat16"
+  cfg.precision.reduce_dtype = "bfloat16"
   cfg.training.max_context_length = 8192
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 3 * 8192
   _enable_pallas_cross_entropy(cfg)

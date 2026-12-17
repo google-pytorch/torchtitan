@@ -90,7 +90,7 @@ from torchtitan.experiments.tpu.components.remat_regions import (
 )
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.moe import MoE
-from torchtitan.protocols.module import Module
+from torchtitan.models.base.module import Module
 
 logger = logging.getLogger(__name__)
 
@@ -2168,7 +2168,12 @@ class LayerStack:
 
 
 def shard_expert_stacks(
-    model: nn.Module, *, parallel_dims: Any, training: Any
+    model: nn.Module,
+    *,
+    parallel_dims: Any = None,
+    parallelism_context: Any = None,
+    training: Any = None,
+    precision: Any = None,
 ) -> bool:
   """Shards the routed-expert stacks on the expert meshes, as EP + SimpleFSDP do.
 
@@ -2187,6 +2192,8 @@ def shard_expert_stacks(
     ValueError: if EP is enabled on a stacked model but no routed-expert
       stacks were found under ``_EXPERT_STACK_PREFIX``.
   """
+  if parallel_dims is None:
+    parallel_dims = parallelism_context
   if not getattr(parallel_dims, "ep_enabled", False):
     return False
   if not isinstance(getattr(model, "layers", None), StackedLayers):
@@ -2203,25 +2210,37 @@ def shard_expert_stacks(
         f"{_EXPERT_STACK_PREFIX!r}"
     )
   for holder in holders:
-    _shard_expert_holder(holder, parallel_dims=parallel_dims, training=training)
+    _shard_expert_holder(
+        holder,
+        parallel_dims=parallel_dims,
+        training=training,
+        precision=precision,
+    )
   return True
 
 
 def _shard_expert_holder(
-    holder: nn.Module, *, parallel_dims: Any, training: Any
+    holder: nn.Module,
+    *,
+    parallel_dims: Any,
+    training: Any = None,
+    precision: Any = None,
 ) -> None:
   """Shards one expert holder's stacks over ``ep`` (dim 1), then ``edp_shard``."""
   # pylint: disable=g-import-not-at-top
   import spmd_types as spmd
   from spmd_types import SpmdType
 
-  from torchtitan.config import TORCH_DTYPE_MAP
+  from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
   from torchtitan.experiments.graph_trainer.simple_fsdp import (
       data_parallel,
       MixedPrecisionPolicy,
   )
-  from torchtitan.models.common.moe_sharding import DP_REPLICATE, EDP_SHARD, EP
+  from torchtitan.models.common.moe.sharding import DP_REPLICATE, EDP_SHARD, EP
   # pylint: enable=g-import-not-at-top
+  del training
+  if precision is None:
+    precision = PrecisionConfig()
 
   # `expert_param_placement_sparse` with the expert axis moved to dim 1.
   layout = SpmdType({DP_REPLICATE: spmd.R, EDP_SHARD: spmd.R, EP: spmd.S(1)})
@@ -2246,8 +2265,8 @@ def _shard_expert_holder(
       edp_mesh,
       "hybrid_shard" if replicate else "fully_shard",
       mp_policy=MixedPrecisionPolicy(
-          param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
-          reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
+          param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
+          reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
       ),
       shard_dim=shard_dim,
       non_dp_mesh=parallel_dims.get_optional_mesh("ep"),
@@ -2470,6 +2489,20 @@ def _stacked_model_class(
                     holder.build_split_meshes()
         return model
 
+    def get_parameter_counts(self, model: nn.Module) -> tuple[int, int]:
+        del model
+        unstacked_config = derive(self, base.Config)
+        with torch.device("meta"):
+            unstacked = unstacked_config.build()
+        return unstacked_config.get_parameter_counts(unstacked)
+
+    def build_flops_estimator(self, model: nn.Module, *, seq_len: int):
+        del model
+        unstacked_config = derive(self, base.Config)
+        with torch.device("meta"):
+            unstacked = unstacked_config.build()
+        return unstacked_config.build_flops_estimator(unstacked, seq_len=seq_len)
+
     def get_nparams_and_flops(
         self, model: nn.Module, seq_len: int
     ) -> tuple[int, int]:
@@ -2487,14 +2520,24 @@ def _stacked_model_class(
         unstacked_config = derive(self, base.Config)
         with torch.device("meta"):
             unstacked = unstacked_config.build()
-        return unstacked_config.get_nparams_and_flops(unstacked, seq_len)
+        if hasattr(unstacked_config, "get_nparams_and_flops"):
+            return unstacked_config.get_nparams_and_flops(unstacked, seq_len)
+        total_params, _ = unstacked_config.get_parameter_counts(unstacked)
+        flops_per_token = unstacked_config.build_flops_estimator(
+            unstacked, seq_len=seq_len
+        )({"input": torch.empty(1, 1)})
+        return total_params, flops_per_token
 
     name = f"{'Scanned' if use_scan else 'Stacked'}{base.__name__}"
     return model_subclass(
         base,
         base.Config,
         name,
-        config_body={"get_nparams_and_flops": get_nparams_and_flops},
+        config_body={
+            "get_parameter_counts": get_parameter_counts,
+            "build_flops_estimator": build_flops_estimator,
+            "get_nparams_and_flops": get_nparams_and_flops,
+        },
         __init__=__init__,
         parallelize=parallelize,
     )

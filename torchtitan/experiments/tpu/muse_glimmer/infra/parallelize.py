@@ -20,10 +20,7 @@ from torchtitan.config.parallelism import ParallelismConfig
 import torchtitan.distributed
 from torchtitan.experiments.tpu.components.compile import apply_compile
 from torchtitan.distributed.local_compile import LocalCompileConfig
-from torchtitan.distributed.fsdp import (
-    apply_fsdp_to_decoder,
-    resolve_fsdp_mesh,
-)
+from torchtitan.experiments.tpu.parallelize import apply_storage_sharding_to_decoder
 from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import configure_simple_fsdp_shard_dims
 from torchtitan.experiments.tpu.distributed.spmd_utils import apply_spmd_safe
@@ -39,7 +36,7 @@ _EMBEDDING_FQN = "tok_embeddings.embedding"
 
 def configure_muse_glimmer_simple_fsdp_shard_dims(
     model: nn.Module,
-    parallel_dims: torchtitan.distributed.ParallelDims,
+    parallel_dims: torchtitan.distributed.parallel_dims.ParallelDims,
 ) -> list[str]:
   """Selects SimpleFSDP dim 1 for vocab-sized weights with an uneven dim 0.
 
@@ -101,7 +98,7 @@ def configure_muse_glimmer_simple_fsdp_shard_dims(
 
 
 def _validate_supported(
-    model: nn.Module, parallel_dims: torchtitan.distributed.ParallelDims
+    model: nn.Module, parallel_dims: torchtitan.distributed.parallel_dims.ParallelDims
 ) -> None:
   if getattr(model, "vision_encoder", None) is not None:
     raise NotImplementedError(
@@ -129,96 +126,66 @@ def _validate_supported(
 def parallelize_muse_glimmer(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims | None = None,
-    parallelism_context: torchtitan.distributed.ParallelDims | None = None,
-    training: torchtitan.config.TrainingConfig,
+    parallel_dims: torchtitan.distributed.parallel_dims.ParallelDims | None = None,
+    parallelism_context: torchtitan.distributed.parallel_dims.ParallelDims | None = None,
+    training: torchtitan.config.TrainingConfig | None = None,
+    precision: torchtitan.config.PrecisionConfig | None = None,
     parallelism: ParallelismConfig,
-    compile_config: LocalCompileConfig,
-    ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointingConfig | None",
-    dump_folder: str,
+    compile_config: LocalCompileConfig | None = None,
+    local_compile: LocalCompileConfig | None = None,
+    ac_config: "torchtitan.distributed.activation_remat.ActivationRematConfig | None" = None,
+    activation_remat: "torchtitan.distributed.activation_remat.ActivationRematConfig | None" = None,
+    dump_folder: str = "",
     skip_dp: bool = False,
     tpu_compile_mode: str = "layer",
     **kwargs,
 ) -> nn.Module:
-  """Parallelizes a text-only Muse Glimmer model for TPU.
-
-  Args:
-    model: The ``MuseGlimmerModel`` to parallelize (may be on meta device).
-    parallel_dims: Parallel dimensions for this run.
-    training: Training config (mixed-precision dtypes, CPU offload).
-    parallelism: Parallelism config; ``use_simple_fsdp`` selects SimpleFSDP
-      instead of FSDP2.
-    compile_config: ``torch.compile`` config.
-    ac_config: Activation checkpointing config, or None.
-    dump_folder: Dump folder for AC debugging artifacts.
-    skip_dp: Skip data parallelism (e.g. for inference).
-    tpu_compile_mode: One of ``layer``, ``fullgraph`` or ``aot_fx_trace``.
-    **kwargs: Ignored; accepted for signature compatibility with train.py.
-
-  Returns:
-    The parallelized model.
-  """
-  del kwargs  # Unused.
+  """Parallelizes a text-only Muse Glimmer model for TPU."""
+  del training, dump_folder, kwargs  # Unused.
   if parallel_dims is None:
     parallel_dims = parallelism_context
   assert parallel_dims is not None
+  if precision is None:
+    precision = torchtitan.config.PrecisionConfig()
+  if compile_config is None:
+    compile_config = local_compile if local_compile is not None else LocalCompileConfig()
+  effective_ac = activation_remat if activation_remat is not None else ac_config
   _validate_supported(model, parallel_dims)
 
+  compile_enabled = bool(getattr(compile_config, "enable", False))
   effective_compile_config = compile_config
-  if compile_config.enable and hasattr(model, "layers"):
+  if tpu_compile_mode in ("fullgraph", "aot_fx_trace") and compile_enabled:
+    effective_compile_config = dataclasses.replace(compile_config, enable=False)
+  if getattr(effective_compile_config, "enable", False) and hasattr(model, "layers"):
     for layer in model.layers.values():
       apply_spmd_safe(layer)
-  if tpu_compile_mode in ("fullgraph", "aot_fx_trace") and compile_config.enable:
-    effective_compile_config = dataclasses.replace(compile_config, enable=False)
 
   model._parallelize(parallel_dims)
 
-  if ac_config is not None:
-    ac_config.build(dump_folder=dump_folder).apply(model)
+  if effective_ac is not None:
+    effective_ac.apply(model)
 
-  if (
-      effective_compile_config.enable
-      and "model" in effective_compile_config.components
-  ):
-    apply_compile(
-        model,
-        compile_config=effective_compile_config,
-        parallelism_context=parallel_dims,
-    )
+  apply_compile(
+      model,
+      compile_config=effective_compile_config,
+      parallelism_context=parallel_dims,
+  )
 
   if not skip_dp:
     if parallelism.use_simple_fsdp:
-      # Like the FSDP2 branch below, run even without a DP axis:
-      # `model.parallelize` only annotates the parameters, and the SimpleFSDP
-      # wrapper is what adds the mixed-precision casts and the backward
-      # reductions over the TP axis for replicated / SP-norm weights. The
-      # `fsdp` mesh always exists, even at degree 1 (ParallelDims._mesh_exist).
       configure_muse_glimmer_simple_fsdp_shard_dims(model, parallel_dims)
       model = apply_simple_fsdp(
-          model, parallel_dims=parallel_dims, training=training
+          model, parallelism_context=parallel_dims, precision=precision
       )
     else:
-      # Run FSDP2 even without a DP axis (TP-only / single device):
-      # `model.parallelize` above only annotates the parameters, and
-      # `fully_shard` is what turns them into DTensors on the mesh.
-      dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallel_dims)
-      apply_fsdp_to_decoder(
+      apply_storage_sharding_to_decoder(
           model,
-          dp_mesh,
-          param_dtype=torchtitan.config.TORCH_DTYPE_MAP[
-              training.mixed_precision_param
-          ],
-          reduce_dtype=torchtitan.config.TORCH_DTYPE_MAP[
-              training.mixed_precision_reduce
-          ],
-          pp_enabled=parallel_dims.pp_enabled,
-          cpu_offload=training.enable_cpu_offload,
-          reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-          dp_mesh_dims=dp_mesh_dims,
-          symm_mem_scope=parallelism.fsdp_symm_mem_scope,
+          parallelism_context=parallel_dims,
+          precision=precision,
+          parallelism=parallelism,
       )
 
-  if tpu_compile_mode == "fullgraph" and compile_config.enable:
+  if tpu_compile_mode == "fullgraph" and compile_enabled:
     apply_spmd_safe(model)
     model = torch.compile(model, fullgraph=True, backend="tpu")
   return model

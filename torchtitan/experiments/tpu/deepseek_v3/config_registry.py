@@ -11,11 +11,12 @@ from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.components.optim import Optim
 from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
 from torchtitan.components.optim.optimizer import default_adamw
+from torchtitan.config import PrecisionConfig
 from torchtitan.config.configs import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
-from torchtitan.distributed.activation_checkpoint import SelectiveAC
+from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
 from torchtitan.experiments.tpu import tpu_flags
+from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
 from torchtitan.experiments.tpu.components.datasets import (
     c4_test_dataloader,
 )
@@ -146,14 +147,13 @@ def deepseek_v3_debugmodel() -> TPUTrainerConfig:
       ),
       training=TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=8 * 2048,
-          max_context_length=2048,
           steps=10,
       ),
       parallelism=ParallelismConfig(
           expert_parallel_degree=1,
       ),
       checkpointer=None,
-      activation_checkpoint=SelectiveAC.Config(),
+      activation_remat=DefaultActivationRematConfig(),
   )
 
 
@@ -425,7 +425,7 @@ def _scale_to_tpu7x_slice(
   )
   # bf16 gradient reduce-scatter (as MaxText): one MoE layer's expert gradients
   # are 42 GiB in fp32.
-  config.training.mixed_precision_reduce = "bfloat16"
+  config.precision.reduce_dtype = "bfloat16"
 
 
 def deepseek_v3_671b_proxy_4x4x4() -> TpuGraphTrainer.Config:

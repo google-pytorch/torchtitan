@@ -5,10 +5,10 @@ from dataclasses import dataclass
 
 from torch.fx.traceback import annotate_fn
 import torch.nn as nn
-from torchtitan.config import TrainingConfig
+from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelDims
-from torchtitan.distributed.activation_checkpoint import ActivationCheckpointingConfig
+from torchtitan.distributed.activation_remat import ActivationRematConfig as ActivationCheckpointingConfig
 from torchtitan.experiments.graph_trainer.common_utils import (
     _MODULE_FQN,
     annotate_module_fqns,
@@ -42,11 +42,13 @@ class TpuGraphTrainerQwen35Model(TpuQwen35Model):
       *,
       parallel_dims: ParallelDims | None = None,
       parallelism_context: ParallelDims | None = None,
-      training: TrainingConfig,
+      training: TrainingConfig | None = None,
+      precision: PrecisionConfig | None = None,
       parallelism: ParallelismConfig,
       compile_config: GraphTrainerCompileConfig,
       ac_config: ActivationCheckpointingConfig | None = None,
-      dump_folder: str,
+      activation_remat: ActivationCheckpointingConfig | None = None,
+      dump_folder: str = "",
       skip_dp: bool = False,
   ) -> nn.Module:
     if skip_dp:
@@ -56,11 +58,12 @@ class TpuGraphTrainerQwen35Model(TpuQwen35Model):
     assert parallel_dims is not None
     return parallelize_qwen3_5(
         self,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallel_dims,
         training=training,
+        precision=precision,
         parallelism=parallelism,
         compile_config=compile_config,
-        ac_config=ac_config,  # type: ignore[arg-type]
+        activation_remat=activation_remat if activation_remat is not None else ac_config,
         dump_folder=dump_folder,
     )
 
@@ -91,17 +94,21 @@ def parallelize_qwen3_5(
     *,
     parallel_dims: ParallelDims | None = None,
     parallelism_context: ParallelDims | None = None,
-    training: TrainingConfig,
+    training: TrainingConfig | None = None,
+    precision: PrecisionConfig | None = None,
     parallelism: ParallelismConfig,
     compile_config: GraphTrainerCompileConfig,
-    ac_config: ActivationCheckpointingConfig,
-    dump_folder: str,
+    ac_config: ActivationCheckpointingConfig | None = None,
+    activation_remat: ActivationCheckpointingConfig | None = None,
+    dump_folder: str = "",
 ) -> nn.Module:
   """Applies FQN annotation, SimpleFSDP, and GraphTrainer compile to Qwen3.5."""
-  del ac_config
+  del training, ac_config, activation_remat
   if parallel_dims is None:
     parallel_dims = parallelism_context
   assert parallel_dims is not None
+  if precision is None:
+    precision = PrecisionConfig()
   # CP recipes run the GatedDeltaNet head-parallel (qwen3_5/cp_gated_delta.py;
   # upstream's eager parallelize_qwen3_5 rejects CP because its GatedDeltaNet
   # needs the whole sequence). TP is untested on TPU and the TPU model_registry
@@ -115,17 +122,16 @@ def parallelize_qwen3_5(
         "TPU GraphTrainer Qwen3.5 EP requires SimpleFSDP (use_simple_fsdp=True)."
     )
 
-  if any(layer.moe is not None for layer in model.config.layers):
+  if any(hasattr(layer.feed_forward, "routed_experts") for layer in model.config.layers):
     annotate_moe_ep_regions()
   annotate_module_fqns(model)
   annotate_expert_unshard_fqns(model)
 
   model._parallelize(parallel_dims)
 
-  configure_moe_aux_loss_reduction(model, parallel_dims)
   configure_simple_fsdp_shard_dims(model, parallel_dims)
   model = apply_qwen3_5_simple_fsdp(
-      model, parallel_dims=parallel_dims, training=training
+      model, parallelism_context=parallel_dims, precision=precision
   )  # pyrefly: ignore[bad-assignment]
 
   model = apply_compile(

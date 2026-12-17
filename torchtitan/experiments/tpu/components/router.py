@@ -12,7 +12,8 @@ import spmd_types as spmd
 import torch
 
 from torchtitan.config import derive
-from torchtitan.config.transform import ModelConfigConverter
+from torchtitan.config.configurable import Configurable
+from torchtitan.config.transform import ModelConfigTransform
 from torchtitan.models.common.moe import (
     RoundRobinTokenChoiceTopKRouter,
     TokenChoiceTopKRouter,
@@ -191,15 +192,18 @@ def to_tpu_router_config(
   return derive(cfg, tpu_config, **deltas)
 
 
-class TpuRouterConverter(ModelConfigConverter):
+class TpuRouterConverter(Configurable, ModelConfigTransform):
   """Select ``TpuTokenChoiceTopKRouter`` for the standard top-k router."""
 
   @dataclass(kw_only=True, slots=True)
-  class Config(ModelConfigConverter.Config):
+  class Config(Configurable.Config):
     pass
 
   def __init__(self, config: Config):
     pass
+
+  def transform(self, model):
+    return self.convert(model)
 
   def convert(self, model_config):
     matches = list(model_config.traverse(TokenChoiceTopKRouter.Config))

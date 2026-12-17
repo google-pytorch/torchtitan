@@ -10,7 +10,9 @@ from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.config.parallelism import ParallelismConfig
 import torchtitan.distributed
 from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
+from torchtitan.experiments.tpu.components.compile import apply_compile
 from torchtitan.experiments.tpu.distributed.spmd_utils import apply_spmd_safe
+from torchtitan.experiments.tpu.parallelize import parallelize_without_fsdp
 from torchtitan.experiments.tpu.graph_trainer.simple_fsdp import (
     install_tpu_replicate_computation,
 )
@@ -78,69 +80,66 @@ def parallelize_deepseekv3(
     *,
     parallel_dims: torchtitan.distributed.ParallelDims | None = None,
     parallelism_context: torchtitan.distributed.ParallelDims | None = None,
-    training: torchtitan.config.TrainingConfig,
+    training: torchtitan.config.TrainingConfig | None = None,
+    precision: torchtitan.config.PrecisionConfig | None = None,
     parallelism: ParallelismConfig,
-    compile_config: LocalCompileConfig,
-    ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointingConfig",
-    dump_folder: str,
+    compile_config: LocalCompileConfig | None = None,
+    local_compile: LocalCompileConfig | None = None,
+    ac_config: "torchtitan.distributed.activation_remat.ActivationRematConfig | None" = None,
+    activation_remat: "torchtitan.distributed.activation_remat.ActivationRematConfig | None" = None,
+    dump_folder: str = "",
     skip_dp: bool = False,
     tpu_compile_mode: str = "layer",
     **kwargs,
 ) -> nn.Module:
-  """Parallelizes DeepSeek-V3 for TPU.
-
-  Delegates to the upstream parallelizer. With ``parallelism.use_simple_fsdp``
-  it skips upstream data parallelism and applies SimpleFSDP with the TPU shard
-  axes and collectives instead, as the Qwen3 TPU parallelizer does.
-
-  Args:
-    model: The ``DeepSeekV3Model`` to parallelize (may be on meta device).
-    parallel_dims: Distributed mesh / parallelism dimensions (legacy alias).
-    parallelism_context: Distributed mesh / parallelism context.
-    training: Training config.
-    parallelism: Parallelism config.
-    compile_config: Compile config.
-    ac_config: Activation checkpointing config.
-    dump_folder: Output folder for debug dumps.
-    skip_dp: Whether to skip FSDP wrapping (when SimpleFSDP is used instead).
-    tpu_compile_mode: TPU compilation mode ("layer" or "graph").
-    **kwargs: Forwarded to upstream ``parallelize_deepseekv3``.
-
-  Returns:
-    The parallelized ``DeepSeekV3Model``.
-  """
+  """Parallelizes DeepSeek-V3 for TPU."""
+  del training, kwargs
   if parallel_dims is None:
     parallel_dims = parallelism_context
   assert (
       parallel_dims is not None
   ), "parallel_dims or parallelism_context must be provided"
-  del kwargs  # Unused.
+  if precision is None:
+    precision = torchtitan.config.PrecisionConfig()
+  if compile_config is None:
+    compile_config = local_compile if local_compile is not None else LocalCompileConfig()
+  effective_ac = activation_remat if activation_remat is not None else ac_config
+  compile_enabled = bool(getattr(compile_config, "enable", False))
   effective_compile_config = compile_config
-  if compile_config.enable and hasattr(model, "layers"):
+  if tpu_compile_mode in ("fullgraph", "aot_fx_trace") and compile_enabled:
+    effective_compile_config = dataclasses.replace(compile_config, enable=False)
+  if getattr(effective_compile_config, "enable", False) and hasattr(model, "layers"):
     from torchtitan.models.common.moe import MoE  # pylint: disable=g-import-not-at-top
 
     for layer in model.layers.values():
       if not any(isinstance(m, MoE) for m in layer.modules()):
         apply_spmd_safe(layer)
-  if tpu_compile_mode in ("fullgraph", "aot_fx_trace") and compile_config.enable:
-    effective_compile_config = dataclasses.replace(compile_config, enable=False)
 
   use_simple_fsdp = parallelism.use_simple_fsdp and not skip_dp
-  model.parallelize(
-      parallel_dims=parallel_dims,
-      training=training,
-      parallelism=parallelism,
-      compile_config=effective_compile_config,
-      ac_config=ac_config,
-      dump_folder=dump_folder,
-      skip_dp=skip_dp or use_simple_fsdp,
-  )
+  if skip_dp or use_simple_fsdp:
+    parallelize_without_fsdp(
+        model,
+        parallelism_context=parallel_dims,
+        local_compile=effective_compile_config,
+        activation_remat=effective_ac,
+    )
+    apply_compile(model, effective_compile_config)
+  else:
+    model.parallelize(
+        parallelism_context=parallel_dims,
+        precision=precision,
+        parallelism=parallelism,
+        local_compile=effective_compile_config,
+        activation_remat=effective_ac,
+        dump_folder=dump_folder,
+    )
+    apply_compile(model, effective_compile_config)
   if use_simple_fsdp:
     # After upstream has installed its wrappers, before SimpleFSDP picks the
     # parameter shard axes.
     configure_deepseek_v3_simple_fsdp_shard_dims(model, parallel_dims)
     model = apply_simple_fsdp(
-        model, parallel_dims=parallel_dims, training=training
+        model, parallelism_context=parallel_dims, precision=precision
     )
     # Creates process groups, so every rank runs it here, right after sharding.
     for holder in model.modules():
@@ -148,7 +147,7 @@ def parallelize_deepseekv3(
         holder.build_split_meshes()
     install_tpu_replicate_computation(model)
 
-  if tpu_compile_mode == "fullgraph" and compile_config.enable:
+  if tpu_compile_mode == "fullgraph" and compile_enabled:
     apply_spmd_safe(model)
     model = torch.compile(model, fullgraph=True, backend="tpu")
   return model

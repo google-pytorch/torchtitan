@@ -449,80 +449,75 @@ def start_trainer(
         f"Setting default seed {train_config.debug.seed} to avoid hang on TPU"
     )
 
-  try:
-    with contextlib.ExitStack() as stack:
-      # Started before the trainer touches the TPU; stopped (with a final
-      # flush) last, after the recorder flush registered just below.
-      stack.enter_context(
-          goodput.maybe_monitor_goodput(
-              config=goodput_config,
-              # Default to a subfolder of TorchTitan's metrics folder:
-              # i.e. <dump_folder>/<save_tb_folder>/goodput.
-              default_tensorboard_dir=os.path.join(
-                  train_config.dump_folder, train_config.metrics.save_tb_folder
-              ),
-          )
-      )
-      stack.callback(goodput.shutdown)
-      torchtitan.train._maybe_enable_min_cost_redistribute(  # pylint: disable=protected-access
-          stack,
-          train_config.parallelism,
-      )
-      # TODO: Make TPUTrainerConfig owned by TPUTrainer so all TPU trainer
-      # variants can use the upstream-native ``config.build()`` construction
-      # path.
-      trainer = trainer_cls(train_config)
-      # Asked of the built model rather than checked inside `parallelize`:
-      # graph-trainer models own their graph-specific `parallelize`, which the
-      # regular trainer's family wrappers do not run.
-      for part in trainer.engine.model_parts:
-        check_scan_was_applied(
-            part,
-            use_scan_layers=(
-                train_config.compile.use_scan_layers
-                if is_graph_trainer
-                else False
+  with contextlib.ExitStack() as stack:
+    # Started before the trainer touches the TPU; stopped (with a final
+    # flush) last, after the recorder flush registered just below.
+    stack.enter_context(
+        goodput.maybe_monitor_goodput(
+            config=goodput_config,
+            # Default to a subfolder of TorchTitan's metrics folder:
+            # i.e. <dump_folder>/<save_tb_folder>/goodput.
+            default_tensorboard_dir=os.path.join(
+                train_config.dump_folder, train_config.metrics.save_tb_folder
             ),
         )
-      train_config.maybe_log()
+    )
+    stack.callback(goodput.shutdown)
+    torchtitan.train._maybe_enable_min_cost_redistribute(  # pylint: disable=protected-access
+        stack,
+        train_config.parallelism,
+    )
+    # TODO: Make TPUTrainerConfig owned by TPUTrainer so all TPU trainer
+    # variants can use the upstream-native ``config.build()`` construction
+    # path.
+    trainer = trainer_cls(train_config)
+    # Close the trainer when the stack unwinds, on success or failure. That
+    # is before goodput.shutdown(), so the checkpointer's close can still
+    # record a pending staging wait.
+    stack.callback(trainer.close)
+    # Asked of the built model rather than checked inside `parallelize`:
+    # graph-trainer models own their graph-specific `parallelize`, which the
+    # regular trainer's family wrappers do not run.
+    for part in trainer.engine.model_parts:
+      check_scan_was_applied(
+          part,
+          use_scan_layers=(
+              train_config.compile.use_scan_layers
+              if is_graph_trainer
+              else False
+          ),
+      )
+    train_config.maybe_log()
 
-      if train_config.create_seed_checkpoint:
-        assert int(os.environ["WORLD_SIZE"]) == 1, (
-            "Must create seed checkpoint using a single device, to disable"
-            " sharding."
+    if train_config.create_seed_checkpoint:
+      assert int(os.environ["WORLD_SIZE"]) == 1, (
+          "Must create seed checkpoint using a single device, to disable"
+          " sharding."
+      )
+      assert (
+          train_config.checkpointer is not None
+      ), "Must configure checkpointer when creating a seed checkpoint."
+      trainer.engine.save_checkpoint(last_step=True)
+      logger.info("Created seed checkpoint")
+    else:
+      if rank == 0:
+        logger.info(
+            "Training with config: %s",
+            json.dumps(train_config.to_dict(), indent=2),
         )
-        assert (
-            train_config.checkpointer is not None
-        ), "Must configure checkpointer when creating a seed checkpoint."
-        trainer.engine.save_checkpoint(last_step=True)
-        logger.info("Created seed checkpoint")
-      else:
-        if rank == 0:
-          logger.info(
-              "Training with config: %s",
-              json.dumps(train_config.to_dict(), indent=2),
-          )
-        # TT-UNFLATTEN-SHIM:
-        from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
-        # Upstream d771abb0 renamed training.seq_len ->
-        # training.max_context_length.
-        with set_unflatten_seq_len(train_config.training.max_context_length):
-          trainer.train()
-        # Only a run that finished training ends the goodput job; a crash or
-        # preemption leaves it open so a restart resumes the same job.
-        goodput.record_end(goodput.GoodputEvent.JOB)
-  except Exception:
-    if trainer:
-      trainer.close()
-    raise
-  else:
-    trainer.close()
-    if torch.distributed.is_initialized():
-      torch.distributed.barrier()
-      torch.distributed.destroy_process_group()
-    logger.info("Process group destroyed")
-  finally:
-    goodput.shutdown()
+      # TT-UNFLATTEN-SHIM:
+      from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
+      # Upstream d771abb0 renamed training.seq_len ->
+      # training.max_context_length.
+      with set_unflatten_seq_len(train_config.training.max_context_length):
+        trainer.train()
+      # Only a run that finished training ends the goodput job; a crash or
+      # preemption leaves it open so a restart resumes the same job.
+      goodput.record_end(goodput.GoodputEvent.JOB)
+  if torch.distributed.is_initialized():
+    torch.distributed.barrier()
+    torch.distributed.destroy_process_group()
+  logger.info("Process group destroyed")
 
 
 if __name__ == "__main__":

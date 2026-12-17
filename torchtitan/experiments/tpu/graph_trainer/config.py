@@ -9,9 +9,10 @@
 import dataclasses
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Annotated, TYPE_CHECKING, Literal
 
-from torch import nn
+import tyro
+
 from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     GraphTrainerMemoryPolicy,
@@ -21,11 +22,7 @@ from torchtitan.experiments.tpu.graph_trainer.graph_split_options import (
     check_prefetch_pin_options,
 )
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
-    shard_expert_stacks,
     with_tpu_stacked_layers,
-)
-from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
-    configure_simple_fsdp_shard_dims,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
     SCAN_ONLY_SAVE_REGIONS,
@@ -41,7 +38,10 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
 from torchtitan.experiments.tpu.components.layer_loop import builds_layer_loop
 from torchtitan.experiments.tpu.components.remat_regions import LAYER_OUTPUT
 
-from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
+from torchtitan.experiments.tpu.tpu_job_config import (
+    sync_compile_components,
+    TPUTrainerConfig,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +219,15 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   ``"loss"`` unless a separately compiled loss is intentional.
   """
 
+  # Fork: the TPU compile config carries knobs that apply even when
+  # torch.compile is off; upstream removed ``CompileConfig.enable`` in
+  # ec953b36 and uses ``compile is None`` instead.
+  # TODO: move the TPU graph-trainer controls (pass_pipeline, memory_policy,
+  # optimizer_compile, compile_grad_norm, use_scan_layers, graph_split) out of
+  # this config so it can follow upstream's `compile=None` convention, then
+  # drop `enable`, `enabled_components` and the enable/components sync and
+  # validation.
+  enable: bool = False
   backend: str = "tpu"
   pass_pipeline: str = "tpu"
   memory_policy: TpuGraphTrainerMemoryPolicy = "default"
@@ -334,6 +343,15 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   dual_sc_collectives: DualSparseCoreConfig = field(
       default_factory=DualSparseCoreConfig
   )
+  # ``components`` to restore when ``enable`` is set; maintained by
+  # ``sync_compile_components``, not a user option.
+  enabled_components: Annotated[list[str] | None, tyro.conf.Suppress] = None
+
+  def __post_init__(self) -> None:
+    super(TpuGraphTrainerCompileConfig, self).__post_init__()
+    # Upstream consumers read "compile is not None and <component> in
+    # components"; keep the fork's explicit switch consistent with that.
+    sync_compile_components(self)
 
 
 def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:
@@ -608,8 +626,8 @@ def maybe_use_maxtext_flops(
   GraphTrainer rebuilds the model config in its own class from the field
   values, which drops that class; this re-applies it.
   """
-  model_spec = train_config.model_spec
-  if model_spec is None or model_spec.name != "qwen3":
+  model_cfg = getattr(train_config, "model", None)
+  if model_cfg is None:
     return
   # Imported here: importing the Qwen3 package also imports its recipes.
   # pylint: disable=g-import-not-at-top
@@ -617,11 +635,8 @@ def maybe_use_maxtext_flops(
   from torchtitan.experiments.tpu.qwen3.model import MaxTextQwen3Config
   # pylint: enable=g-import-not-at-top
 
-  if isinstance(model_spec.model, MaxTextQwen3Config):
-    graph_config.model_spec = dataclasses.replace(
-        graph_config.model_spec,
-        model=with_maxtext_flops(graph_config.model_spec.model),
-    )
+  if isinstance(model_cfg, MaxTextQwen3Config):
+    graph_config.model = with_maxtext_flops(graph_config.model)  # type: ignore[arg-type]
 
 
 def apply_tpu_graph_trainer_model_transforms(
@@ -780,23 +795,23 @@ def apply_tpu_graph_trainer_model_transforms(
         "--compile.use-scan-layers and compile.enable_passes"
     )
 
-  # Under scan layers, use TpuSingleProjPackedFeedForward (one w13 GEMM over
-  # contiguous [w1; w3] rows + output chunk) instead of splitting w13.weight
-  # into two F.linears, which regressed scan step time. Non-scan keeps the
-  # two-projection TpuPackedFeedForward.
-  # TODO(#195): remove TpuPackedFeedForward and this converter call.
-  if config.model_spec is not None:
-    from torchtitan.experiments.tpu.components.ffn import TpuPackedFeedForwardConverter  # pylint: disable=g-import-not-at-top
+  # Zero-3 recipes (parameters resharded after forward) use the packed
+  # two-projection FFN, as the regular trainer does; see TpuPackedFeedForward
+  # for the measurements. Zero-2 keeps upstream's FeedForward (qwen3_8b: two
+  # projections cost +3.3% step time and +4.3 GiB), as do scan layers
+  # (185d6b57) and tensor-parallel runs (the packed layout is TP-1 only).
+  if (
+      not compile_config.use_scan_layers
+      and config.model is not None
+      and config.parallelism.fsdp_reshard_after_forward == "always"
+      and config.parallelism.tensor_parallel_degree <= 1
+  ):
+    from torchtitan.experiments.tpu.components.ffn import TpuTwoProjFeedForwardConverter  # pylint: disable=g-import-not-at-top
 
-    tp_degree = max(1, config.parallelism.tensor_parallel_degree)
-    config.model_spec = dataclasses.replace(
-        config.model_spec,
-        model=TpuPackedFeedForwardConverter.Config(
-            tp_degree=tp_degree,
-            single_projection=compile_config.use_scan_layers,
-        )
+    config.model = (
+        TpuTwoProjFeedForwardConverter.Config(packed=True)
         .build()
-        .convert(config.model_spec.model),
+        .convert(config.model)
     )
 
   if not compile_config.use_scan_layers:
@@ -808,41 +823,16 @@ def apply_tpu_graph_trainer_model_transforms(
     return
 
   check_scan_parallelism(config.parallelism)
-  assert config.model_spec is not None
-  orig_parallelize_fn = config.model_spec.parallelize_fn
-  assert orig_parallelize_fn is not None
-
-  def parallelize_fn_with_shard_dims(
-      model: nn.Module, **kwargs: Any
-  ) -> nn.Module:
-    # Under EP the routed-expert stacks go on the expert meshes first; that
-    # leaves them sharded, so the dense planning and `apply_simple_fsdp` skip
-    # them (https://github.com/google-pytorch/torchtitan/issues/25).
-    shard_expert_stacks(
-        model,
-        parallel_dims=kwargs.get("parallel_dims"),
-        training=kwargs.get("training"),
-    )
-    configure_simple_fsdp_shard_dims(model, kwargs.get("parallel_dims"))
-    model = orig_parallelize_fn(model, **kwargs)
-    for holder in model.modules():
-      if hasattr(holder, "build_split_meshes"):
-        holder.build_split_meshes()
-    return model
-
-  config.model_spec = dataclasses.replace(
-      config.model_spec,
-      model=with_tpu_stacked_layers(
-          config.model_spec.model,
-          use_scan=True,
-          save_regions=tuple(compile_config.save_regions)
-          if memory_policy in ("tpu_selective", "tpu_selective_and_offload")
-          else (),
-          segment_lengths=tuple(compile_config.scan_segment_lengths),
-      ),
-      parallelize_fn=parallelize_fn_with_shard_dims,
-  )
-  if not builds_layer_loop(config.model_spec.model):
+  assert config.model is not None
+  config.model = with_tpu_stacked_layers(
+      config.model,
+      use_scan=True,
+      save_regions=tuple(compile_config.save_regions)
+      if memory_policy in ("tpu_selective", "tpu_selective_and_offload")
+      else (),
+      segment_lengths=tuple(compile_config.scan_segment_lengths),
+  )  # type: ignore[arg-type]
+  if not builds_layer_loop(config.model):  # type: ignore[arg-type]
     raise AssertionError("--compile.use-scan-layers did not produce a scan")
 
 

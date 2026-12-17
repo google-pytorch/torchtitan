@@ -8,14 +8,17 @@ libtpu flags and run on TPU v6e and TPU7x alike. The `*_tpu7x` proxies, which
 target TPU7x, add TPU7x flags (``_TPU7X_FLAGS``).
 """
 
-import dataclasses
-
 from torchtitan.components.optim.optimizer import default_adamw
+from torchtitan.config import derive
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
+from torchtitan.experiments.tpu.components.router import (
+    TpuRoundRobinTokenChoiceTopKRouter,
+    TpuTokenChoiceTopKRouter,
+)
 from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
     TpuRoutedExperts,
@@ -536,13 +539,17 @@ def _qwen38_bf16_champ(
   if balanced:
     # Upstream #4908 replaced ``debug.moe_force_load_balance`` /
     # ``_debug_force_load_balance`` with ``RoundRobinTokenChoiceTopKRouter``.
-    router_fields = {f.name for f in dataclasses.fields(TokenChoiceTopKRouter.Config)}
-    for _, router, parent, attr in cfg.model.traverse(
-        TokenChoiceTopKRouter.Config
+    # Keep the TPU router variant when present so VPU gather and the
+    # discarded-token-counter override continue to apply.
+    for _, router, parent, attr in list(
+        cfg.model.traverse(TokenChoiceTopKRouter.Config)
     ):
-      rr_router = RoundRobinTokenChoiceTopKRouter.Config(
-          **{name: getattr(router, name) for name in router_fields}
+      target_cls = (
+          TpuRoundRobinTokenChoiceTopKRouter.Config
+          if isinstance(router, TpuTokenChoiceTopKRouter.Config)
+          else RoundRobinTokenChoiceTopKRouter.Config
       )
+      rr_router = derive(router, target_cls)
       if parent is not None:
         if isinstance(parent, list):
           parent[attr] = rr_router

@@ -567,7 +567,8 @@ def _flux_debug(*, seq_len: int) -> FluxModel.Config:
     )
 
 
-def _flux_test() -> FluxModel.Config:
+def _flux_test(*, seq_len: int = 512) -> FluxModel.Config:
+    del seq_len
     hidden_size = 256
     num_heads = 2
     mlp_ratio = 4.0

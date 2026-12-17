@@ -750,7 +750,7 @@ def _235b_a22b(
     )
 
 
-def _testmodel(attn_backend: str, *, seq_len: int) -> Qwen3Model.Config:
+def _testmodel(attn_backend: str, *, seq_len: int, parallelism: ParallelismConfig | None = None) -> Qwen3Model.Config:
     dim = 128
     head_dim = 16
     n_layers = 3
@@ -761,7 +761,7 @@ def _testmodel(attn_backend: str, *, seq_len: int) -> Qwen3Model.Config:
         dim=dim,
         norm=_qwen3_norm(dim),
         enable_weight_tying=True,
-        tok_embeddings=Embedding.Config(
+        tok_embeddings=VocabParallelEmbedding.Config(
             num_embeddings=vocab_size,
             embedding_dim=dim,
             param_init=_EMBEDDING_SKIP_INIT,
@@ -781,6 +781,11 @@ def _testmodel(attn_backend: str, *, seq_len: int) -> Qwen3Model.Config:
                 dim=head_dim,
                 max_context_length=seq_len,
                 theta=1000000.0,
+            ),
+            enable_sp=(
+                parallelism.enable_sequence_parallel
+                if parallelism is not None
+                else False
             ),
         ),
     )

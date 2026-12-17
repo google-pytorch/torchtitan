@@ -9,12 +9,10 @@ import importlib.util
 import logging
 import os
 from collections.abc import Generator
-from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 
 import psutil
 import torch
-import torch.distributed as dist
 from torch._utils import _get_available_device_type, _get_device_module
 from torch.nn.attention import (
     activate_flash_attention_impl,

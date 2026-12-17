@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import logging
+import os
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -252,6 +253,7 @@ class FluxTrainer(Trainer):
             clip_model=self.clip_encoder,
             parallelism_context=self.engine.parallelism_context,
             precision=config.precision,
+            parallelism=config.parallelism,
             cpu_offload=config.parallelism.storage_sharding.enable_cpu_offloading,
             symm_mem_scope=config.parallelism.storage_sharding.symm_mem_scope,
         )
@@ -282,9 +284,8 @@ class FluxTrainer(Trainer):
         precision,
         cpu_offload,
         symm_mem_scope,
+        parallelism=None,
     ):
-        if parallelism_context is None:
-            parallelism_context = parallel_dims
         dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
         if getattr(parallelism, "use_simple_fsdp", False):
             dp_mode = (
@@ -293,8 +294,8 @@ class FluxTrainer(Trainer):
                 else "fully_shard"
             )
             mp_policy = SimpleFSDPMixedPrecisionPolicy(
-                param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
-                reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
+                param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
+                reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
             )
             t5_model = simple_fsdp_data_parallel(
                 t5_model,

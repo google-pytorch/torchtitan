@@ -12,7 +12,7 @@ import torch
 import torch_remat as remat
 
 from torchtitan.models.common import Linear
-from torchtitan.models.common.moe import _tokens_per_expert, MoE
+from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.nn_modules import RMSNorm
 
 # Shape suffixes:
@@ -72,11 +72,6 @@ class KimiLatentMoE(MoE):
             self.expert_bias_E,
             padding_mask_T=routed_padding_mask_T,
             **router_kwargs,
-        )
-        num_tokens_per_expert_E = (
-            routing_map_TE.sum(dim=0)
-            if routing_map_TE is not None
-            else _tokens_per_expert(expert_ids_TK, self.router.num_experts)
         )
 
         routed_down_TD = self.routed_down(routed_x_TD)

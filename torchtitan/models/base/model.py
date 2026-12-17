@@ -157,9 +157,6 @@ class BaseModel(Module, ABC):
         dump_folder: str,
     ) -> Self:
         """Apply the ordered model-level parallelization lifecycle."""
-        if parallelism_context is None:
-            assert parallel_dims is not None
-            parallelism_context = parallel_dims
         # Bind local implementations early; torch.compile traces on first use.
         local_compile.apply()
         with parallelism_context.activate_spmd():

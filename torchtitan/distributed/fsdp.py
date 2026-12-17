@@ -213,6 +213,13 @@ def decoder_storage_sharding_units(
                         include_unstacked_grouped=True,
                     )
                 )
+                # Fork divergence from upstream pytorch/torchtitan: include
+                # pluggable inner_experts parameters when sharding > num_experts.
+                inner_experts = getattr(moe.routed_experts, "inner_experts", None)
+                if inner_experts is not None:
+                    for param in inner_experts.parameters():
+                        if param.ndim >= 2:
+                            placements[param] = Shard(1)
         blocks.append(
             StorageShardingUnit(
                 [transformer_block],

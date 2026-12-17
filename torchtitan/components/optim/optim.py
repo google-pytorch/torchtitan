@@ -204,14 +204,6 @@ class Optim(Configurable):
 
     def _update(self, loss: torch.Tensor) -> torch.Tensor:
         """Clip gradients, check loss and gradient norm, then update parameters."""
-        grad_norm = self.gradient_clipper.clip_grad_norm_(
-            self.parameters,
-            self.config.max_norm,
-            parallelism_context=self.parallelism_context,
-        )
-
-    def _update(self, loss: torch.Tensor) -> torch.Tensor:
-        """Clip gradients, check loss and gradient norm, then update parameters."""
         # Fork divergence from upstream pytorch/torchtitan: looked up
         # defensively because upstream's unit tests drive this method on
         # SimpleNamespace stubs.

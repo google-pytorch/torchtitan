@@ -6,8 +6,11 @@
 
 from .moe import (
     BatchWiseLoadBalanceLoss,
+    configure_moe_aux_loss_reduction,
+    GroupedExperts,
     MicrobatchWiseLoadBalanceLoss,
     MoE,
+    MoELoadBalanceAuxLoss,
     QuantileBalancedTopKRouter,
     QuantileBalancer,
     register_moe_load_balancing_hook,
@@ -19,8 +22,11 @@ from .moe import (
 
 __all__ = [
     "BatchWiseLoadBalanceLoss",
+    "configure_moe_aux_loss_reduction",
+    "GroupedExperts",
     "MicrobatchWiseLoadBalanceLoss",
     "MoE",
+    "MoELoadBalanceAuxLoss",
     "QuantileBalancedTopKRouter",
     "QuantileBalancer",
     "register_moe_load_balancing_hook",

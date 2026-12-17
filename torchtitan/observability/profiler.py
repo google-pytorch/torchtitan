@@ -177,6 +177,21 @@ class TraceProfiler(Configurable, ABC):
             ]
             if val is not None
         }
+        # Fork divergence from upstream pytorch/torchtitan: attach TPU profiler
+        # experimental_config when profiling on TPU.
+        experimental_config = None
+        if device_type == "tpu":
+            import pathlib  # pylint: disable=g-import-not-at-top
+            from torch_tpu._internal.profiler import (  # pylint: disable=g-import-not-at-top
+                TpuProfilerConfig,
+            )
+
+            tpu_trace_dir = os.path.join(trace_dir, f"rank_{rank}")
+            experimental_config = TpuProfilerConfig(
+                host_tracer_level=2,
+                device_tracer_level=1,
+                run_dir=pathlib.Path(tpu_trace_dir),
+            )
         self._torch_profiler = torch.profiler.profile(
             activities=activities,
             schedule=torch.profiler.schedule(
@@ -189,6 +204,7 @@ class TraceProfiler(Configurable, ABC):
             record_shapes=True,
             # Neuron can link framework events to source lines through the stacks.
             with_stack=device_type == "neuron",
+            experimental_config=experimental_config,
         )
         self._torch_profiler.__enter__()
         self._torch_profiler.step_num = global_step
@@ -218,7 +234,9 @@ class KinetoTraceProfiler(TraceProfiler):
 
     def profile_activities(self) -> list[Any]:
         activities: list[Any] = [torch.profiler.ProfilerActivity.CPU]
-        if torch.cuda.is_available():
+        if device_type == "tpu":
+            activities.append(torch.profiler.ProfilerActivity.TPU)  # type: ignore[attr-defined]
+        elif torch.cuda.is_available():
             activities.append(torch.profiler.ProfilerActivity.CUDA)
         elif torch.xpu.is_available():
             activities.append(torch.profiler.ProfilerActivity.XPU)

@@ -442,11 +442,11 @@ def prepare_context_parallel_input(
 def cp_shard(
     cp_mesh: DeviceMesh,
     inputs: tuple[torch.Tensor, ...],
-    attention_masks: AttentionMasksType | None,
+    attention_masks: Any | None,
     load_balancer_type: str | None = "headtail",
     input_seq_dims: int | tuple[int, ...] = 0,
     ptrr_mask_key: str | None = None,
-) -> tuple[tuple[torch.Tensor, ...], AttentionMasksType | None]:
+) -> tuple[tuple[torch.Tensor, ...], Any | None]:
     if isinstance(input_seq_dims, tuple):
         assert len(input_seq_dims) == len(inputs)
         seq_dims = input_seq_dims

@@ -253,32 +253,6 @@ def parameter_gradient_fqns(node: torch.fx.Node) -> tuple[str, ...]:
     )
 
 
-def compute_parameter_gradients(
-    loss: torch.Tensor,
-    named_parameters: Iterable[tuple[str, torch.Tensor]],
-) -> tuple[torch.Tensor, ...]:
-    """Compute and identify parameter gradients in the traced graph.
-
-    Each gradient is passed through an annotated ``aten.alias`` immediately
-    after ``torch.autograd.grad`` establishes its parameter correspondence.
-    The alias is a view of the same storage, not a copy or device computation,
-    and keeps the identity available even when an optimizer consumes the
-    gradient inside the graph instead of returning it as a graph output.
-    GraphTrainer moves the FQN set onto the underlying gradient node and
-    erases the markers before later graph passes and backend compilation.
-    """
-    named_parameters = tuple(named_parameters)
-    gradients = torch.autograd.grad(
-        loss, tuple(parameter for _, parameter in named_parameters)
-    )
-    return tuple(
-        annotate_parameter_gradient(gradient, parameter_fqn)
-        for (parameter_fqn, _), gradient in zip(
-            named_parameters, gradients, strict=True
-        )
-    )
-
-
 def annotate_parameter_gradient(
     gradient: torch.Tensor,
     parameter_fqn: str,
@@ -646,9 +620,6 @@ def apply_simple_fsdp(
 
     A submodule can carry ``_fsdp_shard_dim`` to be sharded on a different axis.
     """
-    if parallelism_context is None:
-        assert parallel_dims is not None
-        parallelism_context = parallel_dims
     fsdp_mesh = get_simple_fsdp_mesh(parallelism_context)
 
     if parallelism_context.dp_replicate_enabled:

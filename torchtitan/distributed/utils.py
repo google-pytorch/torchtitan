@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Iterable
 import logging
+import math
 import os
 from collections.abc import Iterator
 from datetime import timedelta

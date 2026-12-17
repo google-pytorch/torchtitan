@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import cast, Literal, Protocol
+from typing import Any, cast, Literal, Protocol
 
 import spmd_types as spmd
 
@@ -1450,11 +1450,6 @@ class MoE(FeedForward):
             )
             if routing_map_TE is not None:
                 routing_map_TE = routing_map_TE & keep_T1
-        num_local_tokens_per_expert_E = (
-            routing_map_TE.sum(dim=0)
-            if routing_map_TE is not None
-            else _tokens_per_expert(topk_expert_ids_TK, self.router.num_experts)
-        )
 
         out_TD = self.routed_experts(
             x_in_TD,
@@ -1465,7 +1460,7 @@ class MoE(FeedForward):
         )
         if keep_T1 is not None:
             out_TD = torch.where(keep_T1, out_TD, 0.0)
-        return self._add_shared_experts_and_reduce_across_tp(out_TD, x_TD)
+        return self._add_shared_experts_and_reduce_across_tp(out_TD, shared_x_TD)
 
     def _add_shared_experts_and_reduce_across_tp(
         self, routed_out_TD: torch.Tensor, x_TD: torch.Tensor

@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from dataclasses import dataclass, field, fields
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
@@ -18,6 +18,9 @@ from torchtitan.experiments.graph_trainer.common_utils import (
 )
 from torchtitan.models.base.model import BaseModel
 from torchtitan.trainer import Trainer
+
+if TYPE_CHECKING:
+    from .trainer import GraphTrainer
 
 EpOverlapChunkDim = Literal["batch", "seq"]
 GraphTrainerMemoryPolicy = Literal[

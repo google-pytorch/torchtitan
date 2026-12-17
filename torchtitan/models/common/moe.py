@@ -1224,32 +1224,41 @@ class MoE(Module):
         runs in a local SPMD region. When EP internally sequence-shards tokens
         across TP, the caller must provide a TP-divisible token count.
         """
-        if padding_mask_T is not None:
-            if padding_mask_T.dtype != torch.bool:
-                raise ValueError(
-                    "padding_mask_T must have dtype bool, "
-                    f"got {padding_mask_T.dtype}."
-                )
+        if padding_mask_T is not None and padding_mask_T.dtype != torch.bool:
+            raise ValueError(
+                "padding_mask_T must have dtype bool, "
+                f"got {padding_mask_T.dtype}."
+            )
+        (
+            routed_x_TD,
+            routed_padding_mask_T,
+        ) = self._maybe_shard_routed_branch_inputs_across_tp(x_TD, padding_mask_T)
+        if routed_padding_mask_T is not None:
             # Fork divergence from upstream pytorch/torchtitan: upstream passes
             # the mask to the router as is, which requires the exact shape of
             # the token axes. Here any mask with one entry per token is taken
             # (a flat ``(T,)`` mask for ``(B, L, D)`` input, or ``(B, L)`` for
             # flat input) and reshaped to the token axes. Keep when merging
             # upstream.
-            if padding_mask_T.shape != x_TD.shape[:-1]:
-                num_tokens = x_TD.numel() // x_TD.shape[-1]
-                if padding_mask_T.numel() != num_tokens:
+            if routed_padding_mask_T.shape != routed_x_TD.shape[:-1]:
+                num_tokens = routed_x_TD.numel() // routed_x_TD.shape[-1]
+                if routed_padding_mask_T.numel() != num_tokens:
                     raise ValueError(
-                        f"padding_mask_T {tuple(padding_mask_T.shape)} must "
-                        f"have one entry per token of x_TD {tuple(x_TD.shape)} "
+                        f"padding_mask_T {tuple(routed_padding_mask_T.shape)} must "
+                        f"have one entry per token of x_TD {tuple(routed_x_TD.shape)} "
                         f"({num_tokens} tokens); under TP/CP pass this rank's "
                         "token shard."
                     )
+                routed_padding_mask_T = routed_padding_mask_T.reshape(
+                    routed_x_TD.shape[:-1]
+                )
+        if (
+            padding_mask_T is not None
+            and padding_mask_T.shape != x_TD.shape[:-1]
+        ):
+            num_shared_tokens = x_TD.numel() // x_TD.shape[-1]
+            if padding_mask_T.numel() == num_shared_tokens:
                 padding_mask_T = padding_mask_T.reshape(x_TD.shape[:-1])
-        (
-            routed_x_TD,
-            routed_padding_mask_T,
-        ) = self._maybe_shard_routed_branch_inputs_across_tp(x_TD, padding_mask_T)
 
         # Fork divergence from upstream pytorch/torchtitan (``skip_padding_tokens``):
         # rows to keep when padding is skipped; None when it is not. ``keep_T1``

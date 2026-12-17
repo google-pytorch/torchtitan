@@ -316,18 +316,16 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
         ):
             return optimizer_config
         if implementation == "foreach":
-            replace_kwargs: dict[str, Any] = {
-                "fused": False,
-                "moment_dtype": "parameter",
-            }
+            replace_kwargs: dict[str, Any] = {"fused": False}
+            if optimizer_config.moment_dtype != "bfloat16":
+                replace_kwargs["moment_dtype"] = "parameter"
             if isinstance(optimizer_config, AdamW.Config):
                 replace_kwargs["foreach"] = True
             return dataclasses.replace(optimizer_config, **replace_kwargs)
         if implementation == "for-loop":
-            replace_kwargs = {
-                "fused": False,
-                "moment_dtype": "parameter",
-            }
+            replace_kwargs = {"fused": False}
+            if optimizer_config.moment_dtype != "bfloat16":
+                replace_kwargs["moment_dtype"] = "parameter"
             if isinstance(optimizer_config, AdamW.Config):
                 replace_kwargs["foreach"] = False
             return dataclasses.replace(optimizer_config, **replace_kwargs)

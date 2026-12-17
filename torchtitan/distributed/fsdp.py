@@ -380,6 +380,11 @@ def apply_fsdp_to_decoder(
                     routed_experts,
                     include_unstacked_grouped=True,
                 )
+                inner_experts = getattr(routed_experts, "inner_experts", None)
+                if inner_experts is not None:
+                    for param in inner_experts.parameters():
+                        if param.ndim >= 2:
+                            expert_param_placements[param] = Shard(1)
             else:
                 expert_param_placements = {
                     param: Shard(0) for param in routed_experts.parameters()

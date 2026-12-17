@@ -41,9 +41,9 @@ class TpuGraphTrainerQwen3Model(GraphTrainerQwen3Model):
         """GraphTrainer counterpart of `qwen3.model.TpuQwen3Config` (TPU EP)."""
 
         def update_from_config(self, *, config, **kwargs) -> None:
-            GraphTrainerQwen3Model.Config.update_from_config(
-                self, config=config, **kwargs
-            )
+            del kwargs
+            # Upstream #4908 removed ``GraphTrainerQwen3Model.Config.update_from_config``.
+            self.set_sharding_(config.parallelism)
             use_expert_parallel_from_config(self, config)
 
     def parallelize(

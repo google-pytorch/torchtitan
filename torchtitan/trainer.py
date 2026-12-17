@@ -105,7 +105,6 @@ def prepare_model_config(
             local_global_batch_size=local_global_batch_size,
             global_batch_size=global_batch_size,
         )
-        return
     layers = getattr(model_config, "layers", None)
     if not layers or not moe_load_balance_aux_loss_configs(layers):
         return

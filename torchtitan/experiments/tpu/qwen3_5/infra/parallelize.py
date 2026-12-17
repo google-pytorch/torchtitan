@@ -19,6 +19,7 @@ from torchtitan.tools.utils import device_type
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import
 from torchtitan.experiments.tpu.distributed.spmd_utils import apply_spmd_safe
+from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.multimodal import MultimodalModel
 
@@ -110,7 +111,7 @@ def _parallelize_text_qwen3_5_with_cp(
     parallel_dims: torchtitan.distributed.ParallelDims,
     training: torchtitan.config.TrainingConfig,
     parallelism: ParallelismConfig,
-    compile_config: torchtitan.config.CompileConfig,
+    compile_config: LocalCompileConfig,
     ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointingConfig | None",
     dump_folder: str,
     skip_dp: bool,
@@ -149,7 +150,7 @@ def parallelize_qwen3_5(
     parallelism_context: torchtitan.distributed.ParallelDims | None = None,
     training: torchtitan.config.TrainingConfig,
     parallelism: ParallelismConfig,
-    compile_config: torchtitan.config.CompileConfig,
+    compile_config: LocalCompileConfig,
     ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointingConfig | None",
     dump_folder: str,
     skip_dp: bool = False,

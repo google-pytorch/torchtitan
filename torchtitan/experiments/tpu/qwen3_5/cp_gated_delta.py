@@ -189,6 +189,8 @@ def _is_plain_linear(module: torch.nn.Module) -> bool:
   """
   if not isinstance(module, torch.nn.Linear):
     return False
+  if getattr(module, "num_linears", 1) != 1:
+    return False
   if type(module) is torch.nn.Linear or type(module) is Linear:
     return True
   # Upstream's TP projections (#4704) only add collectives around the same
@@ -456,15 +458,6 @@ class CPTpuGatedDeltaNet(TpuGatedDeltaNet):
       full_positions: torch.Tensor | None = None,
   ) -> torch.Tensor:
     """``TpuGatedDeltaNet.forward`` with the configured CP strategy."""
-    tp_group = spmd_mesh_group(MeshAxisName.TP)
-    if tp_group is not None:
-      x_TD = spmd.redistribute(
-          x_TD,
-          tp_group,
-          src=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
-          dst=spmd.R,
-          backward_options={"op_dtype": x_TD.dtype},
-      )
     # The CP mesh is saved on the CP inner layer, which the transform always
     # installs (`GatedDeltaNetContextParallelTransform`).
     group = module_cp_group(self.inner_gated_delta_net)
@@ -486,6 +479,15 @@ class CPTpuGatedDeltaNet(TpuGatedDeltaNet):
       full_positions: torch.Tensor | None,
   ) -> torch.Tensor:
     """The ``allgather_reducescatter`` strategy (see the class docstring)."""
+    tp_group = spmd_mesh_group(MeshAxisName.TP)
+    if tp_group is not None:
+      x_TD = spmd.redistribute(
+          x_TD,
+          tp_group,
+          src=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
+          dst=spmd.R,
+          backward_options={"op_dtype": x_TD.dtype},
+      )
     inner = self.inner_gated_delta_net
     if not isinstance(inner, CPTpuInnerGatedDeltaNet):
       raise TypeError(

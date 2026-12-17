@@ -27,11 +27,17 @@ import logging
 from dataclasses import dataclass, field, replace
 
 import torch
+import spmd_types as spmd
 import torch.nn.functional as F
 import torch.utils.checkpoint
 
 from torchtitan.config.configurable import Configurable
 from torchtitan.config.override import override
+from torchtitan.distributed.parallel_dims import MeshAxisName
+from torchtitan.distributed.spmd_types import (
+    spmd_dense_sp_enabled,
+    spmd_mesh_group,
+)
 from torchtitan.experiments.tpu.components import unflatten_shim
 
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
@@ -866,6 +872,15 @@ class TpuGatedDeltaNet(GatedDeltaNet):
     Returns:
       The layer output.
     """
+    tp_group = spmd_mesh_group(MeshAxisName.TP)
+    if tp_group is not None:
+      x_TD = spmd.redistribute(
+          x_TD,
+          tp_group,
+          src=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
+          dst=spmd.R,
+          backward_options={"op_dtype": x_TD.dtype},
+      )
     num_tokens = x_TD.shape[0]
     if attention_masks is not None:
       cu_seqlens = attention_masks.cu_seq_q

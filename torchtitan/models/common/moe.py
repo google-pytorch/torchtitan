@@ -1263,7 +1263,8 @@ class MoE(Module):
         # Fork divergence from upstream pytorch/torchtitan (``skip_padding_tokens``):
         # rows to keep when padding is skipped; None when it is not. ``keep_T1``
         # follows the routed (possibly TP-sharded) tokens, ``shared_keep_T1``
-        # the shared-expert input, which stays unsharded.
+        # follows ``shared_x_TD`` (TP-sharded when EP + dense SP are active,
+        # otherwise unsharded).
         keep_T1 = None
         shared_keep_T1 = None
         x_in_TD = routed_x_TD
@@ -1290,7 +1291,14 @@ class MoE(Module):
                     raise NotImplementedError(msg)
             assert routed_padding_mask_T is not None
             keep_T1 = ~routed_padding_mask_T.unsqueeze(-1)
-            shared_keep_T1 = ~padding_mask_T.unsqueeze(-1)
+            x_tp_sharded = (
+                spmd_mesh_group(MeshAxisName.TP) is not None
+                and spmd_sparse_mesh() is not None
+                and spmd_dense_sp_enabled()
+            )
+            shared_keep_T1 = (
+                keep_T1 if x_tp_sharded else ~padding_mask_T.unsqueeze(-1)
+            )
             # Padded tokens route to expert num_experts + 1 below, so the
             # grouped matmuls skip their tail tiles and leave those output
             # rows uninitialized. Zeroing the padded rows of the input and of

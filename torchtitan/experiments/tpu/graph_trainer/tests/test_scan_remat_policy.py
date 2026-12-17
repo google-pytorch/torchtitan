@@ -409,7 +409,7 @@ class TestScanRematPolicy(unittest.TestCase):
 
         cfg = graph_trainer_qwen35_moe_debugmodel()
         gdn_cfgs = [
-            m for _, m, _, _ in cfg.model_spec.model.traverse(TpuGatedDeltaNet.Config)
+            m for _, m, _, _ in cfg.model.traverse(TpuGatedDeltaNet.Config)
         ]
         self.assertTrue(gdn_cfgs)
         mod = gdn_cfgs[0].build()

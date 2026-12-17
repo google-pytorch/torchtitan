@@ -735,10 +735,10 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     config.compile.use_scan_layers = True
     config.compile.memory_policy = "tpu_selective"
     config.compile.save_regions = regions
-    config.model_spec.model.layers *= 2
+    config.model.layers *= 2
 
     with torch.device("meta"):
-      model = self._qwen3_graph_config(config).model_spec.model.build()
+      model = self._qwen3_graph_config(config).model.build()
     self.assertEqual(model.layers.save_regions, regions)
 
   def test_scan_offload_takes_a_saved_region(self) -> None:

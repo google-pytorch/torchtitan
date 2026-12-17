@@ -8,7 +8,7 @@
 
 Note there are 2 ways of compiling the optimizer graph on TPU:
 1. Together with fwd+bwd+loss (when ``optimizer_compile='in_graph'``):
-   TpuGraphTrainer directly traces the fused step,
+   TpuGraphTrainingEngine directly traces the fused step,
    accessing the functional AdamW math and state buffer helpers from
    `torchtitan.experiments.tpu.compiled_optimizers.functional`.
 2. As a separate graph (when ``optimizer_compile='separate_graph'`` on either
@@ -34,6 +34,7 @@ import torch.utils._pytree as pytree
 from torch import nn
 from torch.distributed.tensor import DTensor, Replicate
 
+from torchtitan.components.data.types import TrainingMicrobatch
 from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.components.optimizer.optimizer import (
     collect_moe_routing_metric_tensors,
@@ -44,9 +45,12 @@ from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     to_graph_trainer_config,
 )
-from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
+from torchtitan.experiments.graph_trainer.trainer import (
+    GraphTrainer,
+    GraphTrainingEngine,
+)
 from torchtitan.experiments.tpu import goodput
-from torchtitan.experiments.tpu import workarounds
+from torchtitan.experiments.tpu.checkpointer import mtc_dcp
 from torchtitan.experiments.tpu.compiled_optimizers.separate_graph import (
     apply_compiled_optimizer,
 )
@@ -66,9 +70,11 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     construct_tpu_transform_passes,
     register as register_tpu_pipeline,
 )
+from torchtitan.experiments.tpu.profiling.step_marker import training_step_marker
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
-from torchtitan.experiments.tpu.utils import with_split_optimizers_by_mesh
-from torchtitan.protocols.model_spec import ModelSpec
+from torchtitan.experiments.tpu.parallelize import install_tpu_parallelize
+from torchtitan.experiments.tpu.utils import split_optimizers_by_mesh
+from torchtitan.protocols.model import BaseModel
 
 logger = logging.getLogger(__name__)
 
@@ -276,117 +282,47 @@ def _describe_key_change(
     )
 
 
-class TpuGraphTrainer(GraphTrainer):
-    """Branched specialization of GraphTrainer for TPU/PJRT execution.
+class TpuGraphTrainingEngine(GraphTrainingEngine):
+    """Branched specialization of GraphTrainingEngine for TPU/PJRT execution.
 
-    Core Extensions and Overrides over GraphTrainer:
-    1. __init__:
+    Core Extensions and Overrides over GraphTrainingEngine:
+    1. __init__ / _initialize_*:
        - Registers TPU pass pipeline (PASS_PIPELINE_REGISTRY["tpu"]).
-       - Rejects chunked loss until it can preserve sequential chunk lifetimes.
-       - Splits optimizer param groups by device mesh before the LR
-         schedulers are built (split_optimizers_by_mesh).
-       - Hooks TPU-specific metrics and profiling brackets.
        - Initializes compiled optimizer or optimizer-in-graph state.
-    2. _make_fx_forward_backward_step (Overridden):
-       - Lowers joint fwd+loss+bwd trace applying PASS_PIPELINE_REGISTRY["tpu"] graph passes.
-    3. train_step and forward_backward_step (Overridden conditionally):
-       - Delegates to super() when standard tracing is used.
-       - Uses the fused optimizer path when optimizer_compile='in_graph'.
+    2. _make_fx_forward_backward_microbatch (Overridden):
+       - Lowers joint fwd+loss+bwd trace applying PASS_PIPELINE_REGISTRY["tpu"]
+         graph passes, optionally through GraphSplitter.
+    3. forward_backward_microbatch and optimizer_step (Overridden
+       conditionally):
+       - Delegate to super() when standard tracing is used.
+       - Use the fused optimizer path when optimizer_compile='in_graph': the
+         joint graph already applied AdamW, so optimizer_step only advances
+         the LR scheduler and the step counter.
 
     New TPU/PJRT Methods:
-    - _compiled_optimizer_step: Executes compiled_optimizer groups across meshes.
     - _register_optimizer_buffers: Registers persistent in-graph optstate buffers.
-    - _train_step_optimizer_in_graph and _fwd_bwd_adamw_step: Joint
-      fwd+loss+bwd+opt execution loop.
+    - _fwd_bwd_adamw_microbatch: Joint fwd+loss+bwd+opt execution.
     """
 
-    @dataclass(kw_only=True, slots=True)
-    class Config(GraphTrainer.Config, TPUTrainerConfig):
-        compile: TpuGraphTrainerCompileConfig = field(
-            default_factory=TpuGraphTrainerCompileConfig
-        )
+    config: "TpuGraphTrainer.Config"
 
-        def __post_init__(self) -> None:
-            if not isinstance(self.compile, TpuGraphTrainerCompileConfig):
-                source_compile = self.compile
-                source_fields = {
-                    f.name for f in dataclasses.fields(source_compile)
-                }
-                if isinstance(source_compile, GraphTrainerCompileConfig):
-                    names = {
-                        f.name
-                        for f in dataclasses.fields(TpuGraphTrainerCompileConfig)
-                    } & source_fields
-                else:
-                    names = {"enable", "components", "backend"} & source_fields
-                values = {
-                    name: getattr(source_compile, name) for name in names
-                }
-                # A generic GraphTrainer pipeline cannot lower a TPU graph.
-                values["pass_pipeline"] = "tpu"
-                self.compile = TpuGraphTrainerCompileConfig(**values)
-            super(TpuGraphTrainer.Config, self).__post_init__()
-
-        @classmethod
-        def from_tpu_trainer_config(
-            cls,
-            base_config: TPUTrainerConfig,
-            model_registry: Callable[[str], ModelSpec],
-        ) -> TpuGraphTrainer.Config:
-            """Convert a TPU recipe to the final GraphTrainer config type.
-
-            The upstream converter copies shared job fields, replaces the model
-            spec, and deliberately drops the regular Trainer compile config so
-            this class supplies its GraphTrainer-specific default.
-            """
-            config = cast(
-                TpuGraphTrainer.Config,
-                to_graph_trainer_config(
-                    base_config,
-                    model_registry,
-                    target_cls=cls,
-                ),
-            )
-            maybe_use_maxtext_flops(base_config, config)
-            return config
-
-    def __init__(self, config: Config) -> None:
-        """Override of GraphTrainer.__init__ adding TPU pipeline registration, Pallas loss, and opt-in-graph setup."""
-        if isinstance(config.loss, ChunkedLossWrapper.Config):
-            raise ValueError(
-                "TPU GraphTrainer does not support ChunkedLossWrapper because "
-                "FX unrolls its loop and defeats bounded-memory execution; use "
-                "CrossEntropyLoss or PallasCrossEntropyLoss"
-            )
-        apply_tpu_graph_trainer_model_transforms(config)
-        assert config.model_spec is not None
-        parallelize_fn = config.model_spec.parallelize_fn
-        assert parallelize_fn is not None
-
-        def tpu_graph_parallelize(model, *args, **kwargs):
-            workarounds.apply_patches(model, config)
-            kwargs.pop("tpu_compile_mode", None)
-            return parallelize_fn(model, *args, **kwargs)
-
-        config.model_spec = dataclasses.replace(
-            config.model_spec,
-            parallelize_fn=tpu_graph_parallelize,
-            post_optimizer_build_fn=with_split_optimizers_by_mesh(
-                config.model_spec.post_optimizer_build_fn
-            ),
-        )
-        # Ensure the 'tpu' pass pipeline is registered before GraphTrainer traces/compiles
+    def __init__(
+        self,
+        config: "TpuGraphTrainer.Config",
+        *,
+        model_config: Any,
+        max_num_documents: int | None,
+        output_dir: str,
+    ) -> None:
+        # Ensure the 'tpu' pass pipeline is registered before the engine
+        # validates, traces or compiles anything.
         register_tpu_pipeline()
-
-        # Trainer.__init__ builds `self.loss_fn` from `config.loss`; fill
-        # `global_vocab_size` (spmd_types loss-parallel CE under TP) from the
-        # final model config first, as TPUTrainer.__init__ does.
-        from torchtitan.experiments.tpu.components.loss import set_global_vocab_size  # pylint: disable=g-import-not-at-top
-
-        set_global_vocab_size(config.loss, config.model_spec.model)
-
-        super().__init__(config)
-
+        super().__init__(
+            config,
+            model_config=model_config,
+            max_num_documents=max_num_documents,
+            output_dir=output_dir,
+        )
         # Trace cache for aot_fx_trace: _trace_cache_key(...) -> traced step, at
         # most compile.max_traced_shapes entries. XLA compiles static shapes, so
         # each input signature gets its own executable. _select_active_trace
@@ -404,61 +340,35 @@ class TpuGraphTrainer(GraphTrainer):
                 self.parallel_dims._global_meshes,
                 self.parallel_dims._single_axis_meshes,
             )
-
-        self._optimizer_in_graph = (
-            config.compile.optimizer_compile == "in_graph"
-        )
-        if self._optimizer_in_graph:
-            _check_in_graph_optimizer_grad_accum(
-                self.gradient_accumulation_steps
-            )
-            for opt in self.optimizers.optimizers:
-                for group in opt.param_groups:
-                    group["capturable"] = True
-        self._compiled_grad_norm = (
-            CompiledGradNorm() if config.compile.compile_grad_norm else None
-        )
-
-        # Only dump weight/buffer statistics when debug logging is explicitly enabled per review comment.
-        if logger.isEnabledFor(logging.DEBUG):
-            _dump_weight_stats(self.model_parts)
-
-        if self._optimizer_in_graph:
-            self._opt_state_registered = False
-
+        self._optimizer_in_graph = config.compile.optimizer_compile == "in_graph"
         self._optimizer_separate_graph = (
             config.compile.optimizer_compile == "separate_graph"
+        )
+        self._compiled_grad_norm = (
+            CompiledGradNorm() if config.compile.compile_grad_norm else None
         )
         self._graph_splitter = GraphSplitter.from_trainer_config(
             config,
             optimizer_in_graph=self._optimizer_in_graph,
         )
-        if self._optimizer_separate_graph:
-            apply_compiled_optimizer(self)
-
-        self._mfu_benchmark = None
-        if config.tpu_config.enable_mfu_benchmark:
-            self._mfu_benchmark = MfuBenchmark(
-                self.metrics_processor,
-                start_step=config.tpu_config.mfu_benchmark_start_step,
-                final_step=config.training.steps,
-            )
-
+        self._opt_state_registered = False
+        self._optstate_param_fqns: list[str] = []
+        self._optstate_fqn_to_canonical: dict[str, str] = {}
         # Capacity-bounded EP: compiled steps return each MoE layer's dropped
-        # and total routes as one extra output, kept here for logging.
+        # and total routes as one extra output, kept here for logging. Enabled
+        # once the model is built (``_initialize_model``).
         self._ep_drop_stats_L2: torch.Tensor | None = None
         # `ep_overflow_mode="chunked"` layers: routes their overflow tail ran.
         self._ep_overflow_L: torch.Tensor | None = None
-        self._ep_drop_stats_enabled = self._configure_ep_drop_stats(config)
+        self._ep_drop_stats_enabled = False
+        self._last_grad_norm: torch.Tensor | None = None
         # `tpu_config.log_required_ep_capacity_factor`: compiled steps also
         # return each MoE layer's most-loaded token chunk, logged on metrics
         # steps as the required capacity factor.
         self._ep_load_stats_L2: torch.Tensor | None = None
-        self._ep_load_stats_enabled = self._configure_ep_load_stats(config)
+        self._ep_load_stats_enabled = False
 
-        self._wrap_goodput_badput()
-
-    def init_distributed(self):
+    def _initialize_distributed_runtime(self) -> None:
         """Records process group and device setup as goodput TPU init.
 
         Also starts goodput training preparation, which covers model build,
@@ -467,59 +377,43 @@ class TpuGraphTrainer(GraphTrainer):
         step.
         """
         with goodput.maybe_record(goodput.GoodputEvent.TPU_INIT):
-            parallel_dims = super().init_distributed()
+            super()._initialize_distributed_runtime()
         goodput.start_training_preparation()
-        return parallel_dims
 
-    def batch_generator(self, data_iterable):
-        """Records each blocking batch fetch as goodput data loading."""
-        return goodput.record_data_loading(super().batch_generator(data_iterable))
+    def _build_model(self) -> BaseModel:
+        model = super()._build_model()
+        # TPU model patches, right before the model parallelizes itself.
+        install_tpu_parallelize(model, self.config)
+        return model
 
-    def _wrap_goodput_badput(self) -> None:
-        """Records checkpoint save/restore and eval badput.
-
-        Checkpoint saves and restores go to the library's native checkpoint
-        buckets; eval (validation) is custom badput.
-        """
-        if not goodput.enabled():
-            return
-        goodput.wrap_checkpointer(
-            getattr(self, "checkpointer", None), get_step=lambda: self.step
-        )
-        validator = getattr(self, "validator", None)
-        if validator is not None and hasattr(validator, "validate"):
-            validator.validate = goodput.wrap_with_custom_badput(
-                validator.validate, goodput.EVAL_BADPUT
-            )
-
-    def train_step(
-        self, data_iterator: Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]]
+    def _initialize_model(
+        self,
+        *,
+        compile_config: Any,
+        hf_assets_path: str,
+        create_seed_checkpoint: bool = False,
     ) -> None:
-        """Run the in-graph optimizer loop when that execution mode is selected."""
-        goodput.record_step_start(self.step)
-        if not self._optimizer_in_graph:
-            super().train_step(data_iterator)
-        else:
-            self._train_step_optimizer_in_graph(data_iterator)
-        if self._mfu_benchmark is not None:
-            self._mfu_benchmark.record(self.step, self.ntokens_seen)
-        if self.step in (1, 5, self.config.training.steps):
-            self._maybe_log_ep_drop_stats()
-        # Metrics steps already wait for the device to log the loss.
-        if self._ep_load_stats_enabled and self.metrics_processor.should_log(
-            self.step
-        ):
-            self._maybe_log_ep_load_stats()
+        super()._initialize_model(
+            compile_config=compile_config,
+            hf_assets_path=hf_assets_path,
+            create_seed_checkpoint=create_seed_checkpoint,
+        )
+        # Only dump weight/buffer statistics when debug logging is explicitly
+        # enabled per review comment.
+        if logger.isEnabledFor(logging.DEBUG):
+            _dump_weight_stats(self.model_parts)
+        self._ep_drop_stats_enabled = self._configure_ep_drop_stats()
+        self._ep_load_stats_enabled = self._configure_ep_load_stats()
 
     def _ep_step_stats_unavailable(
-        self, config: Config, *, allow_stacked: bool = False
+        self, *, allow_stacked: bool = False
     ) -> str | None:
         """Why a compiled step can't return per-layer EP stats, or ``None``."""
         from torchtitan.experiments.tpu.graph_trainer.layer_stack import (  # pylint: disable=g-import-not-at-top
             StackedLayers,
         )
 
-        if config.compile.precompile_artifact_dir:
+        if self.config.compile.precompile_artifact_dir:
             return "a precompiled step does not return them"
         if not allow_stacked and any(
             isinstance(module, StackedLayers)
@@ -529,7 +423,77 @@ class TpuGraphTrainer(GraphTrainer):
             return "stacked layers all run through layer 0's modules"
         return None
 
-    def _configure_ep_drop_stats(self, config: Config) -> bool:
+    def _register_optimizer_hooks(self) -> None:
+        super()._register_optimizer_hooks()
+        # Under EP, split optimizer param groups by device mesh, before the
+        # engine builds the LR schedulers and the checkpointer.
+        split_optimizers_by_mesh(self.optimizers)
+
+    def _initialize_optimizer(self) -> None:
+        super()._initialize_optimizer()
+        if self._optimizer_in_graph:
+            for opt in self.optimizers.optimizers:
+                for group in opt.param_groups:
+                    group["capturable"] = True
+        if self._optimizer_separate_graph:
+            apply_compiled_optimizer(self)
+
+    def forward_backward_microbatch(
+        self,
+        *,
+        microbatch_group: list[TrainingMicrobatch],
+        global_valid_tokens: torch.Tensor,
+        accumulation_index: int = 0,
+    ) -> torch.Tensor:
+        """Include AdamW when the in-graph optimizer mode is selected."""
+        from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
+
+        with set_unflatten_seq_len(self.config.training.max_context_length):
+            if not self._optimizer_in_graph:
+                return super().forward_backward_microbatch(
+                    microbatch_group=microbatch_group,
+                    global_valid_tokens=global_valid_tokens,
+                    accumulation_index=accumulation_index,
+                )
+            assert len(microbatch_group) == 1, (
+                "optimizer_compile='in_graph' does not support pipeline "
+                "parallelism."
+            )
+            if microbatch_group[0].loss_kwargs():
+                raise ValueError(
+                    "TpuGraphTrainingEngine does not support per-microbatch "
+                    "loss arguments."
+                )
+            if accumulation_index == 0:
+                # The joint graph reads the learning rate from a model buffer;
+                # refresh it once per optimizer step.
+                self._register_optimizer_buffers()
+                lr = self.lr_schedulers.schedulers[0].get_last_lr()[0]
+                self.model_parts[0]._optstate_lr.fill_(lr)
+            loss = self._fwd_bwd_adamw_microbatch(
+                microbatch=microbatch_group[0],
+                global_valid_tokens=global_valid_tokens,
+            )
+            return loss.detach()
+
+    def optimizer_step(self) -> torch.Tensor:
+        """Advance the schedule when the joint graph already applied AdamW."""
+        if not self._optimizer_in_graph:
+            return super().optimizer_step()
+        # The gradient norm is clipped inside the joint graph; return the saved
+        # pre-clip norm (reduced if DTensor), or zero when clipping is off.
+        if hasattr(self, "checkpointer"):
+            self.checkpointer.maybe_wait_for_staging()
+        self.lr_schedulers.step()
+        self.num_completed_steps += 1
+        grad_norm = self._last_grad_norm
+        if grad_norm is None:
+            return torch.zeros((), device=self.device)
+        if isinstance(grad_norm, DTensor):
+            grad_norm = grad_norm.full_tensor()
+        return grad_norm
+
+    def _configure_ep_drop_stats(self) -> bool:
         """Turns on dropped-route counts when any MoE layer is capacity-bounded.
 
         Returns whether they are collected. Warns when they can't be, since a
@@ -542,7 +506,7 @@ class TpuGraphTrainer(GraphTrainer):
 
         if not ep_capacity_bounded(self.model_parts):
             return False
-        unavailable = self._ep_step_stats_unavailable(config)
+        unavailable = self._ep_step_stats_unavailable()
         if unavailable is not None:
             logger.warning(
                 "[ep_capacity] EP is capacity-bounded, but dropped-route stats "
@@ -551,7 +515,7 @@ class TpuGraphTrainer(GraphTrainer):
             return False
         return configure_ep_drop_stats(self.model_parts, enabled=True)
 
-    def _configure_ep_load_stats(self, config: Config) -> bool:
+    def _configure_ep_load_stats(self) -> bool:
         """Turns on EP load stats for ``log_required_ep_capacity_factor``.
 
         Returns whether they are collected, and warns when the flag is set but
@@ -561,11 +525,9 @@ class TpuGraphTrainer(GraphTrainer):
             configure_ep_load_stats,
         )
 
-        if not config.tpu_config.log_required_ep_capacity_factor:
+        if not self.config.tpu_config.log_required_ep_capacity_factor:
             return False
-        unavailable = self._ep_step_stats_unavailable(
-            config, allow_stacked=True
-        )
+        unavailable = self._ep_step_stats_unavailable(allow_stacked=True)
         if unavailable is None and not configure_ep_load_stats(
             self.model_parts, enabled=True
         ):
@@ -654,7 +616,7 @@ class TpuGraphTrainer(GraphTrainer):
         total_routes = int(global_L2[:, 1].sum().item())
         if total_routes <= 0:
             logger.warning(
-                f"[ep_capacity] step={self.step} recorded no routed tokens"
+                f"[ep_capacity] step={self.num_completed_steps} recorded no routed tokens"
             )
             return global_L2
         layer_rates = dropped_L / routes_L.clamp_min(1.0) * 100.0
@@ -662,7 +624,7 @@ class TpuGraphTrainer(GraphTrainer):
         max_layer_idx = int(layer_rates.argmax().item())
         overall_pct = total_dropped / total_routes * 100.0
         logger.info(
-            f"[ep_capacity] step={self.step} "
+            f"[ep_capacity] step={self.num_completed_steps} "
             f"dropped_routes={total_dropped}/{total_routes} "
             f"({overall_pct:.4f}%) "
             f"max_layer_drop={max_layer_pct:.4f}% (moe_layer={max_layer_idx}) "
@@ -674,7 +636,7 @@ class TpuGraphTrainer(GraphTrainer):
             overflow_routes_L = global_counts[:, 2].to(torch.float64)
             overflow_rates = overflow_routes_L / routes_L.clamp_min(1.0) * 100.0
             logger.info(
-                f"[ep_capacity] step={self.step} "
+                f"[ep_capacity] step={self.num_completed_steps} "
                 f"overflow_routes={int(global_counts[:, 2].sum().item())}"
                 f"/{total_routes} "
                 f"max_layer_overflow={float(overflow_rates.max().item()):.4f}% "
@@ -748,7 +710,7 @@ class TpuGraphTrainer(GraphTrainer):
         max_layer_idx = int(factor_L.argmax().item())
         per_layer = ",".join(f"{factor:.2f}" for factor in factor_L.tolist())
         logger.info(
-            f"[ep_load] step={self.step} "
+            f"[ep_load] step={self.num_completed_steps} "
             f"required_capacity_factor={float(factor_L[max_layer_idx]):.4f} "
             f"(moe_layer={max_layer_idx}) "
             f"median_layer={float(factor_L.median()):.4f} "
@@ -804,112 +766,10 @@ class TpuGraphTrainer(GraphTrainer):
         self._optstate_fqn_to_canonical = fqn_to_canonical
         self._opt_state_registered = True
 
-    def _train_step_optimizer_in_graph(
-        self,
-        data_iterator: Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]],
-    ) -> None:
-        """Run the TPU/PJRT joint fwd+loss+bwd+optimizer training loop."""
-        from torchtitan.components.loss import IGNORE_INDEX
-        from torchtitan.models.common.aux_loss import AuxLoss
-
-        self._register_optimizer_buffers()
-
-        lr = self.lr_schedulers.schedulers[0].get_last_lr()[0]
-        parallel_dims = self.parallel_dims
-
-        model = self.model_parts[0]
-        model._optstate_lr.fill_(lr)
-
-        should_log = self.metrics_processor.should_log(self.step)
-        microbatches = []
-        local_valid_tokens = torch.tensor(0, dtype=torch.int64)
-        for _ in range(self.gradient_accumulation_steps):
-            batch = next(data_iterator)
-            if isinstance(batch, tuple):
-                input_dict, labels = batch
-                input_dict = dict(input_dict)
-                input_dict["labels"] = labels
-            else:
-                input_dict = dict(batch)
-            num_valid = input_dict.pop("num_valid_tokens", None)
-            if num_valid is not None:
-                local_valid_tokens += int(num_valid)
-            else:
-                local_valid_tokens += (input_dict["labels"] != IGNORE_INDEX).sum()
-            microbatches.append(input_dict)
-        local_valid_tokens = local_valid_tokens.to(self.device)
-        if parallel_dims.dp_enabled:
-            batch_mesh = parallel_dims.get_mesh("batch")
-            global_valid_tokens = dist_utils.dist_sum_tensor(
-                local_valid_tokens, batch_mesh
-            )
-        else:
-            global_valid_tokens = local_valid_tokens.float()
-        AuxLoss.set_step_denominator(global_valid_tokens)
-
-        accumulated_losses = []
-        for input_dict in microbatches:
-            for k, v in input_dict.items():
-                if isinstance(v, torch.Tensor):
-                    input_dict[k] = v.to(self.device)
-            loss = self.forward_backward_step(
-                input_dict=input_dict,
-                global_valid_tokens=global_valid_tokens,  # type: ignore[arg-type]
-            )
-            accumulated_losses.append(loss.detach())
-
-        self.lr_schedulers.step()
-        loss = torch.sum(torch.stack(accumulated_losses))
-
-        if not should_log:
-            return
-
-        if parallel_dims.dp_cp_enabled:
-            loss_mesh = parallel_dims.get_optional_mesh("loss")
-            global_avg_loss = dist_utils.dist_sum(loss.detach(), loss_mesh)
-            global_max_loss = global_avg_loss
-        else:
-            global_avg_loss = global_max_loss = float(loss.detach().item())
-
-        # Read only on logging steps, so other steps add no device-to-host sync.
-        grad_norm_t = self._last_grad_norm
-        if grad_norm_t is None:
-            grad_norm = 0.0
-        else:
-            if isinstance(grad_norm_t, DTensor):
-                # Reduce across the mesh if still partial (no-op if already
-                # replicated), matching dist_utils.clip_grad_norm_.
-                grad_norm_t = grad_norm_t.full_tensor()
-            grad_norm = float(grad_norm_t.item())
-
-        self.metrics_processor.log(
-            self.step,
-            global_avg_loss,
-            global_max_loss,
-            grad_norm,
-            extra_metrics={"lr": lr, "n_tokens_seen": self.ntokens_seen},
-        )
-
-    def forward_backward_step(
-        self,
-        *,
-        input_dict: dict[str, Any] | list[dict[str, Any]],
-        global_valid_tokens: torch.Tensor,
-    ) -> torch.Tensor:
-        """Include AdamW when the in-graph optimizer mode is selected."""
-        from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
-
-        with set_unflatten_seq_len(self.config.training.max_context_length):
-            if not self._optimizer_in_graph:
-                return super().forward_backward_step(
-                    input_dict=input_dict,
-                    global_valid_tokens=global_valid_tokens,
-                )
-            assert isinstance(input_dict, dict)
-            return self._fwd_bwd_adamw_step(
-                input_dict=input_dict,
-                global_valid_tokens=global_valid_tokens,
-            )
+    def load_checkpoint(self) -> bool:
+        if self._optimizer_in_graph:
+            self._register_optimizer_buffers()
+        return super().load_checkpoint()
 
     def forward_step(
         self,
@@ -1012,11 +872,13 @@ class TpuGraphTrainer(GraphTrainer):
         )
         if self._select_active_trace(cache_key):
             fwd_fn = make_fwd_step(model, loss_fn)
-            trace_context = dist_utils.get_spmd_context(
-                parallel_dims=self.parallel_dims,
-                spmd_typechecking=False,
-            )
-            with self.train_context(), trace_context(), _forward_only_trace_mode(model):
+            with (
+                dist_utils.get_spmd_context(
+                    parallel_dims=self.parallel_dims,
+                    spmd_typechecking=False,
+                ),
+                _forward_only_trace_mode(model),
+            ):
                 self._traced_step = minimal_fx_tracer(
                     fwd_fn,
                     module=model,
@@ -1038,7 +900,10 @@ class TpuGraphTrainer(GraphTrainer):
                     self._traced_step.gm, self._traced_step.example_inputs
                 )
             self._cache_active_trace(cache_key)
-        with self.train_context():
+        with dist_utils.get_spmd_context(
+            parallel_dims=self.parallel_dims,
+            spmd_typechecking=self.config.debug.spmd_typechecking,
+        ):
             outputs = run_traced(self._traced_step, module=model)(
                 inputs, labels, global_valid_tokens, extra_kwargs
             )
@@ -1165,18 +1030,19 @@ class TpuGraphTrainer(GraphTrainer):
         self._traced_step = None
         self._last_traced_key = None
 
-    def _make_fx_forward_backward_step(
+    def _make_fx_forward_backward_microbatch(
         self,
         model: nn.Module,
-        inputs: torch.Tensor,
-        labels: torch.Tensor,
+        inputs: torch.Tensor | tuple[torch.Tensor, ...],
+        labels: torch.Tensor | tuple[torch.Tensor, ...],
         global_valid_tokens: torch.Tensor,
-        params: list[torch.Tensor],
+        params: tuple[torch.Tensor, ...],
         extra_kwargs: dict[str, Any],
     ) -> torch.Tensor:
-        """Override of GraphTrainer._make_fx_forward_backward_step applying TPU pipeline graph passes."""
+        """Override applying the TPU pipeline graph passes."""
         from torchtitan.experiments.graph_trainer.common_utils import (
             accumulate_param_grads_,
+            maybe_register_blockmask_pytree_node,
         )
         from torchtitan.experiments.graph_trainer.make_fx_tracer import (
             run_traced,
@@ -1208,11 +1074,13 @@ class TpuGraphTrainer(GraphTrainer):
                     fwd_bwd_fn = _with_ep_drop_stat_outputs(fwd_bwd_fn, model)
                 if self._ep_load_stats_enabled:
                     fwd_bwd_fn = _with_ep_load_stat_outputs(fwd_bwd_fn, model)
-                trace_context = dist_utils.get_spmd_context(
+                maybe_register_blockmask_pytree_node()
+                # Unlike upstream's GraphTrainingEngine, tracing honors
+                # `debug.spmd_typechecking`, like the traced run below.
+                with dist_utils.get_spmd_context(
                     parallel_dims=self.parallel_dims,
-                    spmd_typechecking=False,
-                )
-                with self.train_context(), trace_context():
+                    spmd_typechecking=self.config.debug.spmd_typechecking,
+                ):
                     self._traced_step = minimal_fx_tracer(
                         fwd_bwd_fn,
                         module=model,
@@ -1252,7 +1120,10 @@ class TpuGraphTrainer(GraphTrainer):
                     self._traced_step
                 )
             self._cache_active_trace(cache_key)
-        with self.train_context():
+        with dist_utils.get_spmd_context(
+            parallel_dims=self.parallel_dims,
+            spmd_typechecking=self.config.debug.spmd_typechecking,
+        ):
             outputs = run_traced(self._traced_step, module=model)(
                 inputs,
                 labels,
@@ -1288,10 +1159,10 @@ class TpuGraphTrainer(GraphTrainer):
             self.config.training.max_norm,
         )
 
-    def _fwd_bwd_adamw_step(
+    def _fwd_bwd_adamw_microbatch(
         self,
         *,
-        input_dict: dict[str, Any],
+        microbatch: TrainingMicrobatch,
         global_valid_tokens: torch.Tensor,
     ) -> torch.Tensor:
         """TPU/PJRT addition: lowers and runs joint forward, backward, and AdamW optimizer FX graph step."""
@@ -1301,20 +1172,21 @@ class TpuGraphTrainer(GraphTrainer):
         )
         from torchtitan.experiments.graph_trainer.passes import apply_graph_passes
         from torchtitan.protocols.model import BaseModel
-        from typing import cast
 
         assert len(self.model_parts) == 1
         model = self.model_parts[0]
 
+        input_dict = self._to_device(microbatch)
         inputs, labels, extra_kwargs = cast(BaseModel, model).preprocess_inputs(
             input_dict,
             parallel_dims=self.parallel_dims,
             parallelism=self.config.parallelism,
-            max_num_documents=self.dataloader.max_num_documents,
+            max_num_documents=self.max_num_documents,
             max_context_length=self.config.training.max_context_length,
         )
         self.ntokens_seen += (
-            labels[0].numel() if isinstance(labels, tuple) else labels.numel()
+            self.config.training.num_tokens_per_microbatch_per_dp_rank
+            // self.parallel_dims.cp
         )
 
         cache_key = self._trace_cache_key(
@@ -1344,11 +1216,10 @@ class TpuGraphTrainer(GraphTrainer):
             if self._ep_load_stats_enabled:
                 fwd_bwd_adamw = _with_ep_load_stat_outputs(fwd_bwd_adamw, model)
 
-            trace_context = dist_utils.get_spmd_context(
+            with dist_utils.get_spmd_context(
                 parallel_dims=self.parallel_dims,
-                spmd_typechecking=False,
-            )
-            with self.train_context(), trace_context():
+                spmd_typechecking=self.config.debug.spmd_typechecking,
+            ):
                 self._traced_step = minimal_fx_tracer(
                     fwd_bwd_adamw,
                     module=model,
@@ -1370,7 +1241,10 @@ class TpuGraphTrainer(GraphTrainer):
             )
             self._cache_active_trace(cache_key)
 
-        with self.train_context():
+        with dist_utils.get_spmd_context(
+            parallel_dims=self.parallel_dims,
+            spmd_typechecking=self.config.debug.spmd_typechecking,
+        ):
             outputs = run_traced(self._traced_step, module=model)(
                 inputs,
                 labels,
@@ -1455,7 +1329,7 @@ def _with_ep_drop_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
     nested as the first element of an ``(outputs, stats, overflow)`` triple
     (``overflow`` is ``[overflow_L]`` for chunked overflow, else ``[]``), so
     the traced output spec rebuilds them with their field names, and
-    ``TpuGraphTrainer._pop_ep_drop_stat_outputs`` unwraps the triple.
+    ``TpuGraphTrainingEngine._pop_ep_drop_stat_outputs`` unwraps the triple.
     """
     from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
         collect_ep_drop_stat_tensors,
@@ -1472,11 +1346,172 @@ def _with_ep_drop_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
     return step_with_ep_drop_stats
 
 
+class TpuGraphTrainer(GraphTrainer):
+    """Branched specialization of GraphTrainer for TPU/PJRT execution.
+
+    The training loop is upstream's; TPU execution lives in
+    :class:`TpuGraphTrainingEngine`. This class owns the TPU config
+    (``from_tpu_trainer_config``), the pre-build model transforms, the loss
+    vocab-size fill, and the optional MFU benchmark bracket.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(GraphTrainer.Config, TPUTrainerConfig):
+        compile: TpuGraphTrainerCompileConfig = field(
+            default_factory=TpuGraphTrainerCompileConfig
+        )
+
+        def __post_init__(self) -> None:
+            if self.compile is None:
+                # Upstream ``Trainer.Config.compile`` is optional; the graph
+                # trainer always needs its compile policy.
+                self.compile = TpuGraphTrainerCompileConfig()
+            elif not isinstance(self.compile, TpuGraphTrainerCompileConfig):
+                source_compile = self.compile
+                source_fields = {
+                    f.name for f in dataclasses.fields(source_compile)
+                }
+                if isinstance(source_compile, GraphTrainerCompileConfig):
+                    names = {
+                        f.name
+                        for f in dataclasses.fields(TpuGraphTrainerCompileConfig)
+                    } & source_fields
+                else:
+                    names = {
+                        "enable",
+                        "components",
+                        "backend",
+                        "enabled_components",
+                    } & source_fields
+                values = {
+                    name: getattr(source_compile, name) for name in names
+                }
+                if "enable" not in source_fields:
+                    # An upstream compile config has no ``enable``: when it
+                    # is present at all, upstream compiles.
+                    values["enable"] = True
+                # A generic GraphTrainer pipeline cannot lower a TPU graph.
+                values["pass_pipeline"] = "tpu"
+                self.compile = TpuGraphTrainerCompileConfig(**values)
+            super(TpuGraphTrainer.Config, self).__post_init__()
+
+        @classmethod
+        def from_tpu_trainer_config(
+            cls,
+            base_config: TPUTrainerConfig,
+            model_source: type[BaseModel.Config] | Callable[[str], BaseModel.Config],
+        ) -> TpuGraphTrainer.Config:
+            """Convert a TPU recipe to the final GraphTrainer config type.
+
+            The upstream converter copies shared job fields, replaces the model
+            config, and deliberately drops the regular Trainer compile config so
+            this class supplies its GraphTrainer-specific default.
+            """
+            if isinstance(model_source, type):
+                model_config_cls = model_source
+            elif hasattr(model_source, "_model_config_cls"):
+                model_config_cls = getattr(model_source, "_model_config_cls")
+            else:
+                model_config_cls = type(model_source("debugmodel"))
+            config = cast(
+                TpuGraphTrainer.Config,
+                to_graph_trainer_config(
+                    base_config,
+                    model_config_cls,
+                    target_cls=cls,
+                ),
+            )
+            maybe_use_maxtext_flops(base_config, config)
+            return config
+
+    engine_cls = TpuGraphTrainingEngine
+    engine: TpuGraphTrainingEngine
+
+    def __init__(self, config: Config) -> None:
+        """Override of GraphTrainer.__init__ adding TPU model transforms, Pallas loss, and the MFU bracket."""
+        if isinstance(config.loss, ChunkedLossWrapper.Config):
+            raise ValueError(
+                "TPU GraphTrainer does not support ChunkedLossWrapper because "
+                "FX unrolls its loop and defeats bounded-memory execution; use "
+                "CrossEntropyLoss or PallasCrossEntropyLoss"
+            )
+        apply_tpu_graph_trainer_model_transforms(config)
+        assert config.model is not None
+
+        # The engine builds `loss_fn` from `config.loss`; fill
+        # `global_vocab_size` (spmd_types loss-parallel CE under TP) from the
+        # final model config first, as TPUTrainer.__init__ does.
+        from torchtitan.experiments.tpu.components.loss import set_global_vocab_size  # pylint: disable=g-import-not-at-top
+
+        set_global_vocab_size(config.loss, config.model)
+
+        with mtc_dcp.defer_checkpointer_if_mtc(config) as mtc_enabled:
+            super().__init__(config)
+        if mtc_enabled:
+            mtc_dcp.build_trainer_mtc_checkpointer(self)
+
+        if self.engine._optimizer_in_graph:  # pylint: disable=protected-access
+            _check_in_graph_optimizer_grad_accum(self.gradient_accumulation_steps)
+
+        self._mfu_benchmark = None
+        if config.tpu_config.enable_mfu_benchmark:
+            self._mfu_benchmark = MfuBenchmark(
+                self.metrics_processor,
+                start_step=config.tpu_config.mfu_benchmark_start_step,
+                final_step=config.training.steps,
+            )
+        self._wrap_goodput_badput()
+
+    def microbatch_generator(self, data_iterable):
+        """Records each blocking batch fetch as goodput data loading."""
+        return goodput.record_data_loading(
+            super().microbatch_generator(data_iterable)
+        )
+
+    def _wrap_goodput_badput(self) -> None:
+        """Records checkpoint save/restore and eval badput.
+
+        Checkpoint saves and restores go to the library's native checkpoint
+        buckets; eval (validation) is custom badput.
+        """
+        if not goodput.enabled():
+            return
+        goodput.wrap_checkpointer(
+            getattr(self.engine, "checkpointer", None),
+            get_step=lambda: self.engine.num_completed_steps,
+            # maybe_wait_for_staging() runs in optimizer_step() before
+            # num_completed_steps increments for the current step.
+            get_staging_step=lambda: self.engine.num_completed_steps + 1,
+        )
+        validator = getattr(self, "validator", None)
+        if validator is not None and hasattr(validator, "validate"):
+            validator.validate = goodput.wrap_with_custom_badput(
+                validator.validate, goodput.EVAL_BADPUT
+            )
+
+    def train_step(self, data_iterator: Iterator[TrainingMicrobatch]) -> None:
+        goodput.record_step_start(self.engine.num_completed_steps + 1)
+        with training_step_marker(self.engine.num_completed_steps + 1):
+            super().train_step(data_iterator)
+        if self._mfu_benchmark is not None:
+            self._mfu_benchmark.record(
+                self.engine.num_completed_steps, self.engine.ntokens_seen
+            )
+        if self.engine.num_completed_steps in (1, 5, self.config.training.steps):
+            self.engine._maybe_log_ep_drop_stats()  # pylint: disable=protected-access
+        # Metrics steps already wait for the device to log the loss.
+        if (
+            self.engine._ep_load_stats_enabled  # pylint: disable=protected-access
+            and self.metrics_processor.should_log(self.engine.num_completed_steps)
+        ):
+            self.engine._maybe_log_ep_load_stats()  # pylint: disable=protected-access
+
+
 def _with_ep_load_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
     """Returns ``step_fn`` with the MoE layers' EP load stats as an extra output.
 
     The same ``(outputs, stats)`` nesting as ``_with_ep_drop_stat_outputs``;
-    ``TpuGraphTrainer._pop_ep_load_stat_outputs`` unwraps it.
+    ``TpuGraphTrainingEngine._pop_ep_load_stat_outputs`` unwraps it.
     """
     from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
         collect_ep_load_stat_tensors,

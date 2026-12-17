@@ -9,6 +9,7 @@ from absl.testing import absltest
 from torchtitan.components import checkpointer as checkpointer_lib
 from torchtitan.config.manager import custom_registry
 from torchtitan.experiments.tpu import goodput
+from torchtitan.experiments.tpu.checkpointer.mtc_dcp import MTCCheckpointManager
 from torchtitan.experiments.tpu.goodput import checkpointer as goodput_checkpointer
 from torchtitan.experiments.tpu.goodput import goodput as goodput_module
 import tyro
@@ -317,6 +318,29 @@ class CheckpointerTest(_GoodputTestCase):
     self.assertEqual(entry["step"], 7)
     self.assertIn("save_7", checkpointer.calls)
 
+  def test_backup_save_is_forwarded_and_recorded(self):
+    seen_calls = []
+
+    class _BackupCheckpointer(_FakeCheckpointer):
+
+      def _should_save(self, curr_step, last_step=False, backup=False):
+        return backup or super()._should_save(curr_step, last_step)
+
+      def save(self, curr_step, last_step=False, backup=False):
+        seen_calls.append((curr_step, last_step, backup))
+        return super().save(curr_step, last_step=last_step or backup)
+
+    checkpointer = self._wrap(_BackupCheckpointer(interval=10))
+    self.assertTrue(checkpointer.save(3, backup=True))
+    self.assertEqual(seen_calls, [(3, False, True)])
+    (entry,) = self._entries()
+    self.assertEqual(entry["event_type"], "save")
+    self.assertEqual(entry["step"], 3)
+
+    # Without backup=True, step 4 (off-interval) is not saved or recorded.
+    self.assertFalse(checkpointer.save(4))
+    self.assertLen(self._entries(), 1)
+
   def test_pinned_staging_wait_gets_its_own_step(self):
     checkpointer = self._wrap(
         _FakeCheckpointer(async_mode="async_with_pinned_mem")
@@ -400,6 +424,42 @@ class CheckpointerTest(_GoodputTestCase):
         entry["checkpoint_manager_duration_secs"],
         entry["checkpointer_duration_secs"],
     )
+
+  def test_separate_staging_step_folds_into_save_and_keeps_restore_step(self):
+    num_completed_steps = 0
+    fake = _FakeCheckpointer(
+        async_mode="async_with_pinned_mem", interval=1
+    )
+
+    def load(step=-1):
+      del step
+      nonlocal num_completed_steps
+      num_completed_steps = 50
+      return True
+
+    fake.load = load
+    goodput.wrap_checkpointer(
+        fake,
+        get_step=lambda: num_completed_steps,
+        get_staging_step=lambda: num_completed_steps + 1,
+    )
+
+    self.assertTrue(fake.load())
+    fake.save(50)
+    # In optimizer_step() for step 51, maybe_wait_for_staging() runs before
+    # num_completed_steps increments from 50 to 51.
+    with mock.patch.object(
+        goodput_checkpointer, "_utc_now", side_effect=[10.0, 12.5]
+    ):
+      fake.maybe_wait_for_staging()
+    num_completed_steps = 51
+    fake.save(51)
+
+    entries = self._entries()
+    self.assertEqual([e["event_type"] for e in entries], ["restore", "save", "save"])
+    self.assertEqual([e["step"] for e in entries], [50, 50, 51])
+    self.assertEqual(entries[2]["checkpoint_manager_blocking_start_time"], 10.0)
+    self.assertGreaterEqual(entries[2]["wait_for_prev_duration_secs"], 2.5)
 
   def test_no_restore_entry_without_a_checkpoint(self):
     checkpointer = self._wrap(_FakeCheckpointer())
@@ -490,16 +550,19 @@ class CheckpointerTest(_GoodputTestCase):
   def test_real_checkpointer_has_wrapped_api(self):
     # An upstream rename should fail here instead of silently dropping a
     # checkpoint badput bucket at runtime.
-    manager = checkpointer_lib.CheckpointManager
-    for name in goodput_checkpointer.WRAPPED_METHODS:
-      self.assertTrue(callable(getattr(manager, name, None)), name)
-    annotations = {}
-    for cls in reversed(manager.__mro__):
-      annotations.update(getattr(cls, "__annotations__", {}))
-    for name in goodput_checkpointer.READ_ATTRIBUTES:
-      self.assertIn(name, annotations)
-    # `_save` calls `_should_save(curr_step, last_step)`.
-    inspect.signature(manager._should_save).bind(None, 5, False)  # pylint: disable=protected-access
+    for manager in (checkpointer_lib.CheckpointManager, MTCCheckpointManager):
+      for name in goodput_checkpointer.WRAPPED_METHODS:
+        self.assertTrue(callable(getattr(manager, name, None)), name)
+      annotations = {}
+      for cls in reversed(manager.__mro__):
+        annotations.update(getattr(cls, "__annotations__", {}))
+      for name in goodput_checkpointer.READ_ATTRIBUTES:
+        self.assertIn(name, annotations)
+      # `_should_save` binds both (curr_step, last_step) and backup=True.
+      inspect.signature(manager._should_save).bind(None, 5, False)  # pylint: disable=protected-access
+    inspect.signature(MTCCheckpointManager._should_save).bind(
+        None, 5, False, backup=True
+    )  # pylint: disable=protected-access
 
   def test_should_save_signature_change_falls_back_to_plain_save(self):
     fake = _FakeCheckpointer()

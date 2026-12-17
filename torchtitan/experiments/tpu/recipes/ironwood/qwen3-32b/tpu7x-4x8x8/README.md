@@ -20,7 +20,7 @@ export WORKLOAD_IMAGE=YOUR_TORCHTITAN_IMAGE
   [../tpu7x-4x4x4/README.md](../tpu7x-4x4x4/README.md)) with the same local
   batch, launch flags and pure FSDP over all 512 devices, plus two changes.
 - **All-reduce plus slice for the w1/w3 gradient**: w1 and w3 are stored as one
-  packed parameter per layer (`feed_forward.w13_packed.weight`, 51200 x 5120).
+  packed parameter per layer (`feed_forward.w13.weight`, 51200 x 5120).
   At world 512 its gradient shard is 51200 / 512 = 100 rows. That is not a
   multiple of 8, so its reduce-scatter runs on the TensorCore instead of
   SparseCore (~2.5 s per step). The recipe reduces that gradient with an

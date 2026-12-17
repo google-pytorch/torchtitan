@@ -278,7 +278,7 @@ class TestPrepareNativeMoeConfigs(unittest.TestCase):
 
         layer = model.model.layers["0"]
         params = _probe_hf_moe_block(layer.mlp, config)
-        moe_cfg = _build_moe_config(params)
+        moe_cfg = _build_moe_config(params, config)
         self.assertIsNotNone(moe_cfg.shared_experts)
 
     def test_moe_config_build(self):

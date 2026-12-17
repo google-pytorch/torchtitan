@@ -23,7 +23,7 @@ from torch import nn
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import DTensor, Replicate
 
-from torchtitan.components.optimizer import (
+from torchtitan.components.optim import (
     LRSchedulersContainer,
     OptimizersContainer,
     default_adamw,
@@ -320,45 +320,52 @@ class TpuEnginesSplitOptimizersTest(_FakeTwoRankTestCase):
           groups_at_lr_scheduler_build.append(
               len(optimizers.optimizers[0].param_groups)
           )
-          return config.lr_scheduler.build(
+          return config.optim.lr_scheduler.build(
               optimizers=optimizers, training_steps=training_steps
           )
 
-        engine = object.__new__(engine_cls)
-        engine.config = types.SimpleNamespace(
+        from torchtitan.components.optim import Optim
+
+        optim_cfg = types.SimpleNamespace(
             optimizer=types.SimpleNamespace(
-                build=lambda model_parts, optimizers=optimizers: optimizers
+                build=lambda model_parts, enable_cuda_graph=False, optimizers=optimizers: optimizers
             ),
             lr_scheduler=types.SimpleNamespace(build=build_lr_schedulers),
-            training=config.training,
             ema=None,
+            max_norm=1.0,
+            enable_cuda_graph=False,
+        )
+        engine = object.__new__(engine_cls)
+        engine._is_tpu_config = False
+        engine._compiled_grad_norm = None
+        if engine_cls is TpuGraphTrainingEngine:
+          engine._optimizer_in_graph = True
+          engine._optimizer_separate_graph = False
+        engine.config = types.SimpleNamespace(
+            optim=types.SimpleNamespace(
+                build=lambda **kwargs: Optim(optim_cfg, **kwargs)
+            ),
+            training=config.training,
         )
         engine.model_parts = [model]
         engine.parallel_dims = mock.sentinel.parallel_dims
+        engine.pp_has_last_stage = True
         engine.model_cls = types.SimpleNamespace(
             _register_optimizer_hooks=model_hook
         )
 
-        TrainingEngine._initialize_optimizer(engine)
+        engine._initialize_optim()
 
         model_hook.assert_called_once_with(
             optimizers, [model], mock.sentinel.parallel_dims
         )
         self.assertEqual(groups_seen_by_model_hook, [1])
         self.assertEqual(groups_at_lr_scheduler_build, [2])
-        (scheduler,) = engine.lr_schedulers.schedulers
+        (scheduler,) = engine.optim.lr_schedulers.schedulers
         self.assertLen(scheduler.base_lrs, 2)
         for group in optimizer.param_groups:
           self.assertIn("initial_lr", group)
         if engine_cls is TpuGraphTrainingEngine:
-          # The engine's in-graph optimizer path marks every split group
-          # capturable after the base engine built (and split) the optimizers.
-          engine._optimizer_in_graph = True
-          engine._optimizer_separate_graph = False
-          with mock.patch.object(
-              GraphTrainingEngine, "_initialize_optimizer", return_value=None
-          ):
-            engine._initialize_optimizer()
           self.assertTrue(
               all(group["capturable"] for group in optimizer.param_groups)
           )

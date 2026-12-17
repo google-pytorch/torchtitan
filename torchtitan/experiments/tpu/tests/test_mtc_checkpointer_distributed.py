@@ -48,13 +48,12 @@ from torchtitan.components.data import collators as data_collators
 from torchtitan.components.data import dataset as data_dataset
 from torchtitan.components.data import loader as data_loader
 from torchtitan.config import configs as titan_configs
-from torchtitan.config import manager as config_manager
 from torchtitan.config import parallelism as titan_parallelism
+from torchtitan.experiments.tpu import config_manager
 from torchtitan.experiments.tpu import tpu_job_config
 from torchtitan.experiments.tpu.checkpointer import mtc_config
 from torchtitan.experiments.tpu.checkpointer import mtc_dcp
 from torchtitan.experiments.tpu.checkpointer import mtc_init
-import tyro
 
 
 def _free_port() -> int:
@@ -293,13 +292,12 @@ class MTCConfigValidationTest(parameterized.TestCase):
 
   def test_tyro_cli_parses_mtc_flags(self) -> None:
     """Verifies `--mtc.*` flags parse cleanly via tyro on TPUTrainerConfig."""
-    cfg = tyro.cli(
-        tpu_job_config.TPUTrainerConfig,
-        default=tpu_job_config.TPUTrainerConfig(
+    cfg = config_manager.apply_cli_overrides(
+        tpu_job_config.TPUTrainerConfig(
             model=None,
             checkpointer=checkpointer.CheckpointManager.Config(),
         ),
-        args=[
+        [
             "--checkpointer.no-last-save-model-only",
             "--parallelism.enable-tpu-topo-mesh",
             "--mtc.enable",
@@ -309,7 +307,6 @@ class MTCConfigValidationTest(parameterized.TestCase):
             "--mtc.restore-timeout-seconds=120",
             "--mtc.handshake-timeout-seconds=90",
         ],
-        registry=config_manager.custom_registry,
     )
     self.assertTrue(cfg.mtc.enable)
     self.assertEqual(cfg.mtc.ramdisk_dir, "/dev/shm/mtc")
@@ -537,8 +534,11 @@ class MTCConfigValidationTest(parameterized.TestCase):
         model_config=None,
         parallel_dims=pdims,
         model_parts=[_TinyModel()],
-        optimizers=_FakeOptimizers(),
-        lr_schedulers=_FakeSchedulers(),
+        optim=types.SimpleNamespace(
+            optimizers=_FakeOptimizers(),
+            lr_schedulers=_FakeSchedulers(),
+            ema=None,
+        ),
         output_dir=cfg.dump_folder,
         checkpointer=None,
     )
@@ -1169,8 +1169,11 @@ class GrainDataLoaderReseedTest(absltest.TestCase):
         model_config=None,
         parallel_dims=pdims,
         model_parts=[_TinyModel()],
-        optimizers=_FakeOptimizers(),
-        lr_schedulers=_FakeSchedulers(),
+        optim=types.SimpleNamespace(
+            optimizers=_FakeOptimizers(),
+            lr_schedulers=_FakeSchedulers(),
+            ema=None,
+        ),
         output_dir=trainer_cfg.dump_folder,
         checkpointer=None,
     )

@@ -1217,3 +1217,136 @@ def test_pp_gradient_accumulation_finalization_policy(
     assert [
         call.kwargs["finalize_gradients"] for call in pp_forward_backward.call_args_list
     ] == expected_finalize_gradients
+
+
+# Fork divergence from upstream pytorch/torchtitan: regression tests for
+# NGPU world-size resolution, state_dict_adapter_cls, and optional metrics.
+def test_trainer_fake_backend_uses_ngpu_for_world_size(monkeypatch):
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.distributed.parallelism_context import ParallelismContext
+
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.setenv("NGPU", "4")
+
+    seen: list[int] = []
+    real_from_config = ParallelismContext.from_config
+
+    def spy_from_config(parallelism, topology):
+        seen.append(topology.world_size)
+        return real_from_config(parallelism, topology)
+
+    class _StopInit(Exception):
+        pass
+
+    model_cfg = MagicMock()
+    model_cfg.update_from_config.side_effect = _StopInit
+    cfg = SimpleNamespace(
+        model=model_cfg,
+        parallelism=ParallelismConfig(),
+        comm=SimpleNamespace(backend="fake"),
+        training=SimpleNamespace(
+            max_context_length=16,
+            num_tokens_per_microbatch_per_dp_rank=16,
+            num_tokens_per_train_step=-1,
+        ),
+    )
+
+    with patch.object(
+        ParallelismContext, "from_config", side_effect=spy_from_config
+    ):
+        with pytest.raises(_StopInit):
+            Trainer(cast(Any, cfg))
+
+    assert seen == [4]
+
+
+def test_initialize_model_constructs_state_dict_adapter_from_cls():
+    class _StopAfterAdapter(Exception):
+        pass
+
+    adapter_sentinel = object()
+    adapter_cls_mock = MagicMock(return_value=adapter_sentinel)
+
+    class _FakeModel(MagicMock):
+        state_dict_adapter_cls = adapter_cls_mock
+
+    fake_model = _FakeModel()
+    model_cfg = SimpleNamespace(
+        build=lambda: fake_model,
+        get_nparams_and_flops=MagicMock(side_effect=_StopAfterAdapter),
+    )
+    cfg = SimpleNamespace(
+        model=model_cfg,
+        parallelism=SimpleNamespace(pp_enabled=False),
+        training=SimpleNamespace(
+            dtype="float32",
+            enable_cpu_offload=False,
+            max_context_length=16,
+        ),
+        activation_checkpoint=SimpleNamespace(mode="none"),
+        loss=SimpleNamespace(build=lambda **kwargs: MagicMock()),
+    )
+
+    engine = object.__new__(TrainingEngine)
+    engine.config = cast(Any, cfg)
+    engine.model_config = cast(Any, model_cfg)
+    engine.parallel_dims = cast(Any, SimpleNamespace(pp_enabled=False))
+    engine.device = torch.device("cpu")
+    engine.output_dir = ""
+
+    with pytest.raises(_StopAfterAdapter):
+        TrainingEngine._initialize_model(
+            engine,
+            compile_config=LocalCompileConfig(regions=[]),
+            hf_assets_path="/tmp/hf",
+            create_seed_checkpoint=True,
+        )
+
+    adapter_cls_mock.assert_called_once_with(model_cfg, "/tmp/hf")
+    assert engine.state_dict_adapter is adapter_sentinel
+
+
+def test_training_engine_allows_config_without_metrics():
+    class _StopAfterMetrics(Exception):
+        pass
+
+    class _FakeModel(MagicMock):
+        state_dict_adapter_cls = None
+
+    fake_model = _FakeModel()
+    fake_model.parallelize.return_value = fake_model
+    fake_model.to_empty.side_effect = _StopAfterMetrics
+    model_cfg = SimpleNamespace(
+        build=lambda: fake_model,
+        get_nparams_and_flops=lambda m, seq_len: (1, 1),
+    )
+    cfg = SimpleNamespace(
+        model=model_cfg,
+        parallelism=SimpleNamespace(pp_enabled=False),
+        training=SimpleNamespace(
+            dtype="float32",
+            enable_cpu_offload=False,
+            max_context_length=16,
+        ),
+        activation_checkpoint=SimpleNamespace(mode="none"),
+        loss=SimpleNamespace(build=lambda **kwargs: MagicMock()),
+        # Intentionally omit `metrics` (as RLTrainer.Config does).
+    )
+
+    engine = object.__new__(TrainingEngine)
+    engine.config = cast(Any, cfg)
+    engine.model_config = cast(Any, model_cfg)
+    engine.device = torch.device("cpu")
+    engine.output_dir = ""
+    engine.parallel_dims = MagicMock(pp_enabled=False)
+
+    with patch(
+        "torchtitan.training_engine.configure_moe_routing_metrics",
+        return_value=False,
+    ) as mock_moe_metrics:
+        with pytest.raises(_StopAfterMetrics):
+            engine._initialize_model(
+                compile_config=LocalCompileConfig(regions=[]), hf_assets_path=""
+            )
+
+    mock_moe_metrics.assert_called_once_with([fake_model], False)

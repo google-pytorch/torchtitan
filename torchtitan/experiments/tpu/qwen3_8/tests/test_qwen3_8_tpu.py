@@ -22,18 +22,22 @@ from absl.testing import parameterized
 import torch
 import torch.nn.functional as F
 from torchtitan.config import apply_overrides
-from torchtitan.config.manager import ConfigManager
+from torchtitan.experiments.tpu.config_manager import ConfigManager
 from torchtitan.config.override import OverrideConfig
 from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel
 from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExperts,
     TpuGroupedExpertsConverter,
 )
-from torchtitan.experiments.tpu.components.router import TpuTokenChoiceTopKRouter
+from torchtitan.experiments.tpu.components.router import (
+    TpuRoundRobinTokenChoiceTopKRouter,
+    TpuTokenChoiceTopKRouter,
+)
 from torchtitan.experiments.tpu.components.token_dispatcher import TpuAllToAllTokenDispatcher
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.overrides.discarded_token_counter import (
     TpuDiscardedTokenCounterMoE,
+    TpuDiscardedTokenCounterTpuRoundRobinRouter,
     TpuDiscardedTokenCounterTpuRouter,
 )
 from torchtitan.experiments.tpu.qwen3_5 import use_tpu_modules
@@ -740,19 +744,27 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     override = config_registry._DISCARDED_TOKEN_COUNTER_OVERRIDE  # pylint: disable=protected-access
     self.assertIn(override, cfg.override.imports)
     self.assertEqual(cfg.env_vars["TT_SCAN_MOE_PIPELINE"], "3")
-    self.assertEqual(cfg.debug.moe_force_load_balance, balanced)
+    expected_router_cls = (
+        TpuRoundRobinTokenChoiceTopKRouter.Config
+        if balanced
+        else TpuTokenChoiceTopKRouter.Config
+    )
     model_config = cfg.model
     for _, moe, _, _ in model_config.traverse(MoE.Config):
-      self.assertIs(type(moe.router), TpuTokenChoiceTopKRouter.Config)
+      self.assertIs(type(moe.router), expected_router_cls)
 
     apply_overrides(OverrideConfig(imports=[override]), model_config)
 
+    expected_discarding_cls = (
+        TpuDiscardedTokenCounterTpuRoundRobinRouter.Config
+        if balanced
+        else TpuDiscardedTokenCounterTpuRouter.Config
+    )
     moes = list(model_config.traverse(MoE.Config))
     self.assertLen(moes, len(model_config.layers))
     for _, moe, _, _ in moes:
       self.assertIs(type(moe), TpuDiscardedTokenCounterMoE.Config)
-      self.assertIs(type(moe.router), TpuDiscardedTokenCounterTpuRouter.Config)
-      self.assertEqual(moe.router._debug_force_load_balance, balanced)  # pylint: disable=protected-access
+      self.assertIs(type(moe.router), expected_discarding_cls)
       self.assertFalse(moe.skip_padding_tokens)
       self.assertIsNone(moe.load_balance_coeff)
       self.assertIsNone(moe.router.aux_loss)

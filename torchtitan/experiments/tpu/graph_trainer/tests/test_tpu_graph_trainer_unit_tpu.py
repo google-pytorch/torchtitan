@@ -13,7 +13,7 @@ from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 from torch.nn import functional as F
-from torchtitan.config.manager import ConfigManager
+from torchtitan.experiments.tpu.config_manager import ConfigManager
 from torchtitan.experiments.graph_trainer import make_fx_tracer
 from torchtitan.experiments.graph_trainer.common_utils import (
     PARAMETER_GRADIENT_FQNS_META,
@@ -547,19 +547,21 @@ class InGraphTrainStepLoggingTest(parameterized.TestCase):
       ("without_norm", None, 0.0),
   )
   def test_logs_the_step_grad_norm(self, raw_norm, want_norm) -> None:
-    """optimizer_step returns the saved in-graph norm, or 0.0 when None."""
+    """optim_step returns the saved in-graph norm, or 0.0 when None."""
     engine = object.__new__(tpu_graph_trainer.TpuGraphTrainingEngine)
     engine._optimizer_in_graph = True
-    engine.lr_schedulers = SimpleNamespace(step=mock.Mock())
+    engine.optim = SimpleNamespace(
+        lr_schedulers=SimpleNamespace(step=mock.Mock()), ema=None
+    )
     engine.device = torch.device("cpu")
     engine.num_completed_steps = 0
     engine._last_grad_norm = (
         torch.tensor(raw_norm) if raw_norm is not None else None
     )
 
-    grad_norm = engine.optimizer_step()
+    grad_norm = engine.optim_step()
 
-    engine.lr_schedulers.step.assert_called_once()
+    engine.optim.lr_schedulers.step.assert_called_once()
     self.assertEqual(engine.num_completed_steps, 1)
     self.assertEqual(float(grad_norm.item()), want_norm)
 

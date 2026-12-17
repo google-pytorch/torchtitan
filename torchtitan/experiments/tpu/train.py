@@ -23,6 +23,7 @@ from torchtitan.experiments.tpu import goodput
 from torchtitan.experiments.tpu.checkpointer import mtc_dcp
 from torchtitan.experiments.tpu.components.grad_norm import CompiledGradNorm
 import torchtitan.experiments.tpu.profiling.profiler_workaround as profiler_workaround
+from torchtitan.experiments.tpu.profiling.step_marker import training_step_marker
 import torchtitan.experiments.tpu.deepseek_v3   # trigger model registration
 import torchtitan.experiments.tpu.flux  # trigger model registration
 import torchtitan.experiments.tpu.examples.gemma4  # trigger model registration
@@ -258,6 +259,10 @@ class TPUTrainer(torchtitan.trainer.Trainer):
       super().__init__(job_config)
     if mtc_enabled:
       mtc_dcp.build_trainer_mtc_checkpointer(self)
+
+  def train_step(self, data_iterator):
+    with training_step_marker(self.engine.num_completed_steps + 1):
+      return super().train_step(data_iterator)
 
 
 def _with_tpu_model_patches(

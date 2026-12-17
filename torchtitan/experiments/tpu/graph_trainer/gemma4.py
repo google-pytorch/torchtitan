@@ -25,7 +25,8 @@ from dataclasses import dataclass
 
 from torch import nn
 
-from torchtitan.config import ParallelismConfig, TrainingConfig
+from torchtitan.config import TrainingConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelDims
 from torchtitan.distributed.activation_checkpoint import (
     ActivationCheckpointingConfig,
@@ -56,7 +57,8 @@ class TpuGraphTrainerGemma4Model(Gemma4Model):
   def parallelize(
       self,
       *,
-      parallel_dims: ParallelDims,
+      parallel_dims: ParallelDims | None = None,
+      parallelism_context: ParallelDims | None = None,
       training: TrainingConfig,
       parallelism: ParallelismConfig,
       compile_config: GraphTrainerCompileConfig,
@@ -66,6 +68,9 @@ class TpuGraphTrainerGemma4Model(Gemma4Model):
   ) -> nn.Module:
     if skip_dp:
       raise ValueError("GraphTrainer models do not support skip_dp=True.")
+    if parallel_dims is None:
+      parallel_dims = parallelism_context
+    assert parallel_dims is not None
     return parallelize_gemma4(
         self,
         parallel_dims=parallel_dims,
@@ -86,7 +91,8 @@ class TpuGraphTrainerGemma4Model(Gemma4Model):
 def parallelize_gemma4(
     model: nn.Module,
     *,
-    parallel_dims: ParallelDims,
+    parallel_dims: ParallelDims | None = None,
+    parallelism_context: ParallelDims | None = None,
     training: TrainingConfig,
     parallelism: ParallelismConfig,
     compile_config: GraphTrainerCompileConfig,
@@ -99,6 +105,9 @@ def parallelize_gemma4(
   graph trainer rematerializes its joint graph with ``compile.memory_policy``
   instead of eager AC wrappers.
   """
+  if parallel_dims is None:
+    parallel_dims = parallelism_context
+  assert parallel_dims is not None
   del ac_config
   unsupported = [
       name

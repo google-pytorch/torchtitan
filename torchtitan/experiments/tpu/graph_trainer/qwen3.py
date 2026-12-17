@@ -50,9 +50,13 @@ class TpuGraphTrainerQwen3Model(GraphTrainerQwen3Model):
         self,
         *,
         training: TrainingConfig,
-        parallel_dims: ParallelDims,
+        parallel_dims: ParallelDims | None = None,
+        parallelism_context: ParallelDims | None = None,
         **kwargs,
     ) -> nn.Module:
+        if parallel_dims is None:
+            parallel_dims = parallelism_context
+        assert parallel_dims is not None
         return parallelize_qwen3(
             self,
             training=training,
@@ -94,7 +98,8 @@ def parallelize_qwen3(
     model: GraphTrainerQwen3Model,
     *,
     training: TrainingConfig,
-    parallel_dims: ParallelDims,
+    parallel_dims: ParallelDims | None = None,
+    parallelism_context: ParallelDims | None = None,
     **kwargs,
 ) -> nn.Module:
     """Apply the TPU uneven-FSDP policy before setup.
@@ -102,6 +107,9 @@ def parallelize_qwen3(
     With EP token chunking, also tags ``unshard_weights`` with module FQNs
     (as Qwen3.5 does), since SimpleFSDP buckets its all-gathers by FQN.
     """
+    if parallel_dims is None:
+        parallel_dims = parallelism_context
+    assert parallel_dims is not None
     if parallel_dims.ep_enabled and any(
         getattr(module, "num_token_chunks", 1) > 1 for module in model.modules()
     ):

@@ -198,9 +198,15 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         self.loss_metrics = {}
         self._initialize_distributed_runtime()
 
+    # Fork divergence from upstream pytorch/torchtitan: the TPU lane still
+    # reads/writes the pre-#4905 name.
     @property
     def parallel_dims(self) -> ParallelismContext:
         return self.parallelism_context
+
+    @parallel_dims.setter
+    def parallel_dims(self, value: ParallelismContext) -> None:
+        self.parallelism_context = value
 
     def _initialize_distributed_runtime(self) -> None:
         """Initialize the device, distributed meshes, GC, and deterministic RNGs."""
@@ -261,6 +267,11 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         self._initialize_forward_backward()
 
     def _build_model(self) -> BaseModel:
+        """Build the model from ``self.model_config``.
+
+        Fork divergence from upstream pytorch/torchtitan: a method, so TPU
+        engines can install their parallelize override before initialization.
+        """
         return self.model_config.build()
 
     def _initialize_model(
@@ -334,9 +345,9 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             self.pp_has_last_stage = True
 
         metrics_cfg = getattr(config, "metrics", None)
-        enable_moe_routing = bool(getattr(metrics_cfg, "enable_moe_routing", False))
         self._collect_moe_routing_metrics = configure_moe_routing_metrics(
-            self.model_parts, enable_moe_routing
+            self.model_parts,
+            bool(getattr(metrics_cfg, "enable_moe_routing", False)),
         )
 
         with self.parallelism_context.activate_spmd():
@@ -543,9 +554,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                     [] if self.pp_has_last_stage else None
                 )
                 for microbatch in microbatch_group:
-                    input_dict = microbatch.to_input_dict(
-                        self.device, non_blocking=True
-                    )
+                    input_dict = TrainingEngine._to_device(self, microbatch)
                     with (
                         sl.log_trace_span("preprocess_inputs"),
                         self.parallelism_context.activate_spmd(),

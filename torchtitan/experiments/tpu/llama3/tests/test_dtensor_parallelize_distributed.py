@@ -11,7 +11,8 @@ from torch.distributed.tensor.parallel import (
 )
 import torch.nn as nn
 from torchtitan.distributed.activation_checkpoint import SelectiveAC
-from torchtitan.config.configs import ParallelismConfig, TrainingConfig
+from torchtitan.config.configs import TrainingConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.experiments.tpu.tpu_job_config import TpuTrainerCompileConfig
 from torchtitan.distributed.parallel_dims import ParallelDims
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
@@ -69,6 +70,7 @@ def _verify_dtensor_llama3_tp_forward_worker(
       pp=1,
       ep=1,
       world_size=world_size,
+      enable_sequence_parallel=False,
   )
 
   def apply_tp_wrapper(model):
@@ -118,6 +120,7 @@ def _verify_dtensor_llama3_tp_backward_worker(
       pp=1,
       ep=1,
       world_size=world_size,
+      enable_sequence_parallel=False,
   )
 
   def apply_tp_wrapper(model):

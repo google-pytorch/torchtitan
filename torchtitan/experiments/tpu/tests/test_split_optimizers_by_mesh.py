@@ -6,7 +6,7 @@
 
 """Tests for splitting optimizer param groups by device mesh.
 
-Under expert parallelism the routed experts live on an ``(efsdp, ep)`` mesh and
+Under expert parallelism the routed experts live on an ``(edp_shard, ep)`` mesh and
 dense parameters on ``(fsdp,)``. A fake two-rank process group is enough: the
 split only reads each DTensor's mesh, and the optimizer math here is
 rank-local.
@@ -26,7 +26,6 @@ from torch.distributed.tensor import DTensor, Replicate
 from torchtitan.components.optimizer import (
     LRSchedulersContainer,
     OptimizersContainer,
-    ParamGroupConfig,
     default_adamw,
 )
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
@@ -94,7 +93,7 @@ class _FakeTwoRankTestCase(absltest.TestCase):
     dist.init_process_group("fake", rank=0, world_size=2, store=FakeStore())
     cls.dense_mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("fsdp",))
     cls.expert_mesh = init_device_mesh(
-        "cpu", (1, 2), mesh_dim_names=("efsdp", "ep")
+        "cpu", (1, 2), mesh_dim_names=("edp_shard", "ep")
     )
 
   @classmethod
@@ -198,24 +197,25 @@ class SplitOptimizersByMeshTest(_FakeTwoRankTestCase):
   def test_param_names_length_mismatch_raises_before_any_change(self) -> None:
     model = _ep_model(self.dense_mesh, self.expert_mesh)
     # One AdamW with two groups: the first needs a split, the second is bad.
-    config = OptimizersContainer.Config(
-        param_groups=[
-            ParamGroupConfig(
-                pattern=r"^(embed|experts)$",
-                optimizer_name="AdamW",
-                optimizer_kwargs={"lr": 0.1},
-            ),
-            ParamGroupConfig(
-                pattern=r".*",
-                optimizer_name="AdamW",
-                optimizer_kwargs={"lr": 0.2},
-            ),
-        ],
-        implementation="for-loop",
-    )
-    optimizers = config.build(model_parts=[model])
+    # Upstream builds one optimizer per config (#4904), so split the single
+    # group by hand.
+    optimizers = _build_optimizers(model)
     (optimizer,) = optimizers.optimizers
-    first, second = optimizer.param_groups
+    (group,) = optimizer.param_groups
+    by_name = dict(zip(group["param_names"], group["params"], strict=True))
+    first = {
+        **_options(group),
+        "params": [by_name["embed"], by_name["experts"]],
+        "param_names": ["embed", "experts"],
+        "lr": 0.1,
+    }
+    second = {
+        **_options(group),
+        "params": [by_name["norm"]],
+        "param_names": ["norm"],
+        "lr": 0.2,
+    }
+    optimizer.param_groups = [first, second]
     second["param_names"] = []
 
     with self.assertRaisesRegex(
@@ -331,6 +331,7 @@ class TpuEnginesSplitOptimizersTest(_FakeTwoRankTestCase):
             ),
             lr_scheduler=types.SimpleNamespace(build=build_lr_schedulers),
             training=config.training,
+            ema=None,
         )
         engine.model_parts = [model]
         engine.parallel_dims = mock.sentinel.parallel_dims

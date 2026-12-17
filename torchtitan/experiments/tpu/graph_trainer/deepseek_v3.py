@@ -49,9 +49,13 @@ class TpuGraphTrainerDeepSeekV3Model(GraphTrainerDeepSeekV3Model):
       self,
       *,
       training: TrainingConfig,
-      parallel_dims: ParallelDims,
+      parallel_dims: ParallelDims | None = None,
+      parallelism_context: ParallelDims | None = None,
       **kwargs,
   ) -> nn.Module:
+    if parallel_dims is None:
+      parallel_dims = parallelism_context
+    assert parallel_dims is not None
     return parallelize_deepseekv3(
         self,
         training=training,
@@ -64,10 +68,14 @@ def parallelize_deepseekv3(
     model: GraphTrainerDeepSeekV3Model,
     *,
     training: TrainingConfig,
-    parallel_dims: ParallelDims,
+    parallel_dims: ParallelDims | None = None,
+    parallelism_context: ParallelDims | None = None,
     **kwargs,
 ) -> nn.Module:
   """Applies the TPU uneven-FSDP policy around upstream's setup."""
+  if parallel_dims is None:
+    parallel_dims = parallelism_context
+  assert parallel_dims is not None
   if parallel_dims.tp_enabled or parallel_dims.pp_enabled:
     # Upstream's GraphTrainer TP goes through Module.parallelize (spmd_types),
     # which this fork does not use (see graph_trainer/muse_glimmer.py).
@@ -100,7 +108,7 @@ def parallelize_deepseekv3(
 
 def model_registry(flavor: str) -> TpuGraphTrainerDeepSeekV3Model.Config:
   """Upstream's GraphTrainer DeepSeek-V3 config with TPU EP and parallelizer."""
-  base = graph_trainer_model_registry(flavor)
+  base = graph_trainer_model_registry(flavor, enable_sp=True)
   return TpuGraphTrainerDeepSeekV3Model.Config(
       **{
           field.name: getattr(base, field.name)

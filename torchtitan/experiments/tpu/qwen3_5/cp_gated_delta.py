@@ -49,6 +49,8 @@ import torch.nn.functional as F
 # pyformat: enable
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.config.transform import convert_config_type, ModelConfigTransform
+from torchtitan.distributed.parallel_dims import MeshAxisName
+from torchtitan.distributed.spmd_types import spmd_mesh_group, spmd_mesh_size
 from torchtitan.experiments.tpu.components.unflatten_shim import get_unflatten_seq_len
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     cp_all_gather,
@@ -67,7 +69,11 @@ from torchtitan.experiments.tpu.distributed.cp_attention import (
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import
 from torchtitan.experiments.tpu.qwen3_5.gated_delta import TpuGatedDeltaNet, TpuInnerGatedDeltaNet
-from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.linear import (
+    ColumnParallelLinear,
+    Linear,
+    RowParallelLinear,
+)
 from torchtitan.models.qwen3_5.gdn import GatedDeltaNet
 from torchtitan.protocols.module import Module
 
@@ -180,10 +186,17 @@ def _is_plain_linear(module: torch.nn.Module) -> bool:
   if not isinstance(module, torch.nn.Linear):
     return False
   forward = type(module).forward
+  if getattr(module, "num_linears", 1) != 1:
+    return False
   # Upstream's ``Linear.forward`` only flattens/unflattens stacked weights
   # (``num_linears > 1``); a single projection is a plain ``F.linear``.
-  return forward is torch.nn.Linear.forward or (
-      forward is Linear.forward and getattr(module, "num_linears", 1) == 1
+  if forward is torch.nn.Linear.forward or forward is Linear.forward:
+    return True
+  # Upstream's TP projections (#4704) only add collectives around the same
+  # ``F.linear`` when a TP group is active; without TP they are plain.
+  return (
+      forward in (ColumnParallelLinear.forward, RowParallelLinear.forward)
+      and spmd_mesh_size(MeshAxisName.TP) == 1
   )
 
 

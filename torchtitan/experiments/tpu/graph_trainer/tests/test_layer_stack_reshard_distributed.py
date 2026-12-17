@@ -52,7 +52,7 @@ def _layer_loop(config):
 def _build(world_size: int, *, stacked: bool) -> torch.nn.Module:
     """The trainer's build order, at an arbitrary data-parallel width."""
     # ParallelDims reads the accelerator type at import; there is none here.
-    import torchtitan.distributed.parallel_dims as parallel_dims_module
+    import torchtitan.distributed.parallelism_context as parallel_dims_module
 
     parallel_dims_module.device_type = "cpu"
 
@@ -155,7 +155,7 @@ def _flattened_moe_optim_state(world_size: int) -> dict[str, torch.Tensor]:
     are their moments; at 4 ranks nothing is flattened.
     """
     # ParallelDims reads the accelerator type at import; there is none here.
-    import torchtitan.distributed.parallel_dims as parallel_dims_module
+    import torchtitan.distributed.parallelism_context as parallel_dims_module
 
     parallel_dims_module.device_type = "cpu"
     model = test_layer_stack._build(  # pylint: disable=protected-access

@@ -5,7 +5,8 @@ from dataclasses import dataclass
 
 from torch.fx.traceback import annotate_fn
 import torch.nn as nn
-from torchtitan.config import ParallelismConfig, TrainingConfig
+from torchtitan.config import TrainingConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelDims
 from torchtitan.distributed.activation_checkpoint import ActivationCheckpointingConfig
 from torchtitan.experiments.graph_trainer.common_utils import (
@@ -39,7 +40,8 @@ class TpuGraphTrainerQwen35Model(TpuQwen35Model):
   def parallelize(
       self,
       *,
-      parallel_dims: ParallelDims,
+      parallel_dims: ParallelDims | None = None,
+      parallelism_context: ParallelDims | None = None,
       training: TrainingConfig,
       parallelism: ParallelismConfig,
       compile_config: GraphTrainerCompileConfig,
@@ -49,6 +51,9 @@ class TpuGraphTrainerQwen35Model(TpuQwen35Model):
   ) -> nn.Module:
     if skip_dp:
       raise ValueError("GraphTrainer models do not support skip_dp=True.")
+    if parallel_dims is None:
+      parallel_dims = parallelism_context
+    assert parallel_dims is not None
     return parallelize_qwen3_5(
         self,
         parallel_dims=parallel_dims,
@@ -84,7 +89,8 @@ def annotate_expert_unshard_fqns(model: nn.Module) -> None:
 def parallelize_qwen3_5(
     model: Qwen35Model,
     *,
-    parallel_dims: ParallelDims,
+    parallel_dims: ParallelDims | None = None,
+    parallelism_context: ParallelDims | None = None,
     training: TrainingConfig,
     parallelism: ParallelismConfig,
     compile_config: GraphTrainerCompileConfig,
@@ -93,6 +99,9 @@ def parallelize_qwen3_5(
 ) -> nn.Module:
   """Applies FQN annotation, SimpleFSDP, and GraphTrainer compile to Qwen3.5."""
   del ac_config
+  if parallel_dims is None:
+    parallel_dims = parallelism_context
+  assert parallel_dims is not None
   # CP recipes run the GatedDeltaNet head-parallel (qwen3_5/cp_gated_delta.py;
   # upstream's eager parallelize_qwen3_5 rejects CP because its GatedDeltaNet
   # needs the whole sequence). TP is untested on TPU and the TPU model_registry

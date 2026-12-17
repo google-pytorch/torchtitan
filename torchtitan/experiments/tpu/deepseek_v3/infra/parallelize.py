@@ -6,6 +6,7 @@ import logging
 import torch
 from torch import nn
 import torchtitan.config
+from torchtitan.config.parallelism import ParallelismConfig
 import torchtitan.distributed
 from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
 from torchtitan.experiments.tpu.distributed.spmd_utils import apply_spmd_safe
@@ -76,7 +77,7 @@ def parallelize_deepseekv3(
     *,
     parallel_dims: torchtitan.distributed.ParallelDims,
     training: torchtitan.config.TrainingConfig,
-    parallelism: torchtitan.config.ParallelismConfig,
+    parallelism: ParallelismConfig,
     compile_config: torchtitan.config.CompileConfig,
     ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointingConfig",
     dump_folder: str,

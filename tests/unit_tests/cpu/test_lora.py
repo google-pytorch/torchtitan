@@ -53,6 +53,10 @@ GROUPED_LINEAR_LORA_HANDLERS = (GroupedLinearLoRAHandler(),)
 
 def test_qwen35_moe_float8_lora_model_config(monkeypatch):
     pytest.importorskip("torchao")
+    # Fork divergence from upstream pytorch/torchtitan: the Qwen3.5 config
+    # registry imports the multimodal datasets, an optional dependency the TPU
+    # CI image leaves out.
+    pytest.importorskip("torchvision")
     from torchtitan.quantization.float8.experts import _float8_grouped_linear_cache
 
     monkeypatch.setattr(quantization_transform, "has_cuda_capability", lambda *_: True)

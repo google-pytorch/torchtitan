@@ -74,6 +74,7 @@ from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
 from torchtitan.experiments.tpu.parallelize import install_tpu_parallelize
 from torchtitan.experiments.tpu.utils import split_optimizers_by_mesh
 from torchtitan.protocols.model import BaseModel
+from torchtitan.training_engine import TrainingEngine
 
 logger = logging.getLogger(__name__)
 
@@ -366,6 +367,16 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         # steps as the required capacity factor.
         self._ep_load_stats_L2: torch.Tensor | None = None
         self._ep_load_stats_enabled = False
+        # Fork divergence from upstream pytorch/torchtitan: upstream's
+        # GraphTrainingEngine runs PP=1 through ``GraphRuntime`` (#4666). The
+        # TPU engine keeps tracing the whole step itself, so it owns the lazy
+        # trace state and the trace-input hooks upstream dropped.
+        self._traced_step = None
+        self._trainable_params: tuple[torch.Tensor, ...] | None = None
+        # The loss function's metrics from the latest forward_backward_step
+        # (``FwdBwdOutputs.loss_metrics``); with gradient accumulation, the
+        # last microbatch's.
+        self.last_loss_metrics: Any = None
 
     def _initialize_distributed_runtime(self) -> None:
         """Records process group and device setup as goodput TPU init.
@@ -378,6 +389,117 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         with goodput.maybe_record(goodput.GoodputEvent.TPU_INIT):
             super()._initialize_distributed_runtime()
         goodput.start_training_preparation()
+
+    def _initialize_forward_backward(self) -> None:
+        if self.parallelism_context.pp_enabled:
+            super()._initialize_forward_backward()
+            return
+        TrainingEngine._initialize_forward_backward(self)
+
+    def _get_trainable_parameters(
+        self,
+        model: nn.Module,
+    ) -> tuple[torch.Tensor, ...]:
+        if self._trainable_params is None:
+            self._trainable_params = tuple(
+                parameter
+                for _, parameter in model.named_parameters(remove_duplicate=False)
+                if parameter.requires_grad
+            )
+        return self._trainable_params
+
+    def _prepare_trace_inputs(
+        self,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> None:
+        from torchtitan.experiments.graph_trainer.configs import trace_input_preparer_keys
+        from torchtitan.experiments.graph_trainer.registry import TRACE_INPUT_PREPARERS
+
+        for pass_name in trace_input_preparer_keys(self.config.compile):
+            prepare = TRACE_INPUT_PREPARERS.get(pass_name)
+            if prepare is not None:
+                prepare(self.config.compile, args, kwargs)
+
+    def _prepare_trace_call_inputs(
+        self,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        from torchtitan.experiments.graph_trainer.configs import trace_input_preparer_keys
+        from torchtitan.experiments.graph_trainer.registry import TRACE_CALL_INPUT_PREPARERS
+
+        for pass_name in trace_input_preparer_keys(self.config.compile):
+            prepare = TRACE_CALL_INPUT_PREPARERS.get(pass_name)
+            if prepare is not None:
+                prepared = prepare(self.config.compile, args, kwargs)
+                if prepared is not None:
+                    args, kwargs = prepared
+        return args, kwargs
+
+    def _non_pp_forward_backward_body(
+        self,
+        *,
+        inputs: Any,
+        labels: Any,
+        model_kwargs: Any,
+        loss_kwargs: dict[str, Any],
+    ) -> torch.Tensor:
+        model = self.model_parts[0]
+        params = self._get_trainable_parameters(model)
+        return self._make_fx_forward_backward_microbatch(
+            model,
+            inputs,
+            labels,
+            loss_kwargs["global_valid_tokens"],
+            params,
+            model_kwargs,
+        )
+
+    def _load_precompiled_fx_trace(
+        self,
+        model: nn.Module,
+        runtime_args: tuple[Any, ...],
+    ) -> None:
+        """Load a precompiled aot_fx_trace artifact from disk.
+
+        Upstream's GraphTrainingEngine lost this with GraphRuntime (#4666); the
+        TPU engine still runs the traced step itself.
+        """
+        from torchtitan.experiments.graph_trainer.precompile import (
+            _FX_TRACE_ARTIFACT_KEY,
+            compute_config_fingerprint,
+            flatten_runtime_inputs,
+            get_spmd_precompile_meshes,
+            precompile_fx_trace_load,
+        )
+        from torchtitan.experiments.graph_trainer.storage import DiskStorageAdapter
+
+        compile_config = self.config.compile
+        storage = DiskStorageAdapter(compile_config.precompile_artifact_dir)
+
+        if not storage.exists(_FX_TRACE_ARTIFACT_KEY):
+            raise ValueError(
+                f"Precompiled fx_trace artifact not found at "
+                f"'{compile_config.precompile_artifact_dir}/{_FX_TRACE_ARTIFACT_KEY}'. "
+                f"Run precompile_main with --compile.mode aot_fx_trace first."
+            )
+
+        config_fingerprint = compute_config_fingerprint(
+            model, compile_config, self.parallelism_context
+        )
+        precompile_meshes = get_spmd_precompile_meshes(self.parallelism_context)
+
+        self._traced_step = precompile_fx_trace_load(
+            storage,
+            expected_fingerprint=config_fingerprint,
+            example_inputs=flatten_runtime_inputs(
+                model,
+                runtime_args,
+                {},
+                precompile_meshes=precompile_meshes,
+            ),
+        )
 
     def _build_model(self) -> BaseModel:
         model = super()._build_model()
@@ -449,6 +571,13 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
 
         with set_unflatten_seq_len(self.config.training.max_context_length):
             if not self._optimizer_in_graph:
+                if not self.parallelism_context.pp_enabled:
+                    return TrainingEngine.forward_backward_microbatch(
+                        self,
+                        microbatch_group=microbatch_group,
+                        global_valid_tokens=global_valid_tokens,
+                        accumulation_index=accumulation_index,
+                    )
                 return super().forward_backward_microbatch(
                     microbatch_group=microbatch_group,
                     global_valid_tokens=global_valid_tokens,
@@ -583,7 +712,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             # routes for the tokens it sends, so the sum must span every rank
             # that holds distinct tokens: dp_replicate x dp_shard x cp, the
             # `loss` mesh (None when it has size 1). EP can also span tp
-            # (efsdp * ep = dp_shard * cp * tp), and under EP the tp axis
+            # (edp_shard * ep = dp_shard * cp * tp), and under EP the tp axis
             # splits the routed tokens like a sequence split (as for upstream's
             # MoE load-balance counts), so tp is summed too when EP is on.
             # Without that split, tp ranks would hold the same tokens and must
@@ -1619,7 +1748,7 @@ def _make_fwd_bwd_adamw_fn(
         total_norm: torch.Tensor | None = None
         if max_norm is not None and max_norm > 0.0:
             # Gradients may span multiple DeviceMeshes (e.g. dense fsdp vs
-            # expert efsdp×ep). Group per-grad norms by DeviceMesh and reduce
+            # expert edp_shard×ep). Group per-grad norms by DeviceMesh and reduce
             # once per mesh via full_tensor() so aten.stack never mixes
             # distinct meshes and only O(num_meshes) collectives are traced,
             # then re-wrap clip_coef_clamped onto each grad's mesh.

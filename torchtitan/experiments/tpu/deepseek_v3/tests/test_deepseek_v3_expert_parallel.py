@@ -13,7 +13,8 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 from torch import nn
-from torchtitan.config import apply_overrides, ParallelismConfig, TrainingConfig
+from torchtitan.config import apply_overrides, TrainingConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.manager import ConfigManager
 from torchtitan.experiments.tpu.components.router import TpuDeepSeekV3Router
 from torchtitan.experiments.tpu.components.token_dispatcher import (

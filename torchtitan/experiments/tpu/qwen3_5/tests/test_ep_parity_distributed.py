@@ -69,7 +69,7 @@ def cpu_reference_config_torch_grouped_mm(cfg):
 _PARITY_ARGS = [
     # TrainerMinimal (used by the parity harness) builds the optimizer
     # without the model's per-mesh param-group split, and foreach AdamW
-    # can't mix the dense (fsdp) and expert (efsdp, ep) meshes in one group;
+    # can't mix the dense (fsdp) and expert (edp_shard, ep) meshes in one group;
     # the per-parameter loop can.
     "--optimizer.implementation=for-loop",
     "--hf_assets_path=tests/assets/tokenizer",

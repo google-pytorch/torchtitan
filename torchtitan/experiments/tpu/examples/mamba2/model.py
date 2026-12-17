@@ -201,8 +201,8 @@ class Mamba2LM(model_protocol.BaseModel):
     """Verify module protocol compatibility."""
     pass
 
-  def _apply_fsdp(self, *, parallel_dims, training, parallelism) -> None:
-    del parallel_dims, training, parallelism
+  def _apply_fsdp(self, **kwargs) -> None:
+    del kwargs  # parallelism_context / parallel_dims, training, parallelism
 
   def parallelize(self, **kwargs):
     from .parallelize import parallelize_mamba2

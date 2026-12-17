@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import os
@@ -760,7 +761,9 @@ def get_spmd_context(
     spmd_typechecking: bool | None = None,
 ):
     ctx = parallelism_context if parallelism_context is not None else parallel_dims
-    assert ctx is not None, "Either parallelism_context or parallel_dims must be provided"
+    if ctx is None:
+        # No mesh (e.g. unit tests tracing a step without one): run as is.
+        return contextlib.nullcontext()
     if spmd_typechecking is not None:
         typechecking = spmd_typechecking
     return ctx.activate_spmd(typechecking=typechecking)

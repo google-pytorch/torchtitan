@@ -11,7 +11,7 @@ import spmd_types as spmd
 
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import
-from torchtitan.config import ParallelismConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallel_dims import ParallelDims
 from torchtitan.distributed.spmd_types import annotate_input_spmd_types, set_current_spmd_mesh, spmd_local_context
 from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel_from_config
@@ -309,11 +309,17 @@ class TpuQwen35Model(Qwen35Model):
       self,
       input_dict: dict[str, torch.Tensor],
       *,
-      parallel_dims: ParallelDims,
+      parallel_dims: ParallelDims | None = None,
+      parallelism_context: ParallelDims | None = None,
       parallelism: ParallelismConfig,
       max_num_documents: int | None = None,
       max_context_length: int | None = None,
+      **kwargs,
   ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+    del kwargs
+    if parallel_dims is None:
+      parallel_dims = parallelism_context
+    assert parallel_dims is not None
     if not parallel_dims.cp_enabled:
       return super().preprocess_inputs(
           input_dict,
@@ -355,7 +361,7 @@ class TpuQwen35Model(Qwen35Model):
       )
     input_sharding = {**decoder_input_sharding(), **multimodal_input_sharding()}
     # TPU: the CP inner attention shards the inputs (see the class docstring).
-    batch = self._cp_shard_inputs(
+    batch = self._cp_shard(
         batch, input_sharding, parallel_dims, parallelism
     )
     # Unsharded positions and the segment_ids cp_shard computed from them:

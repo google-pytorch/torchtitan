@@ -4,7 +4,7 @@
 ``torch.tpu.topology_aware_mesh`` returns, which is not rank order: on a v6e-8
 it is 1,3,2,0,6,5,7,4. spmd_types builds each mesh axis from a process group's
 sorted global ranks, so on such a mesh the axes of a multi-axis mesh, such as
-dp_replicate and dp_shard or efsdp and ep, come out non-orthogonal, or not a
+dp_replicate and dp_shard or edp_shard and ep, come out non-orthogonal, or not a
 grid at all, and entering that mesh raises on some ranks (b/587033846).
 
 The test covers HSDP, TP and CP, and EP alone and combined with HSDP and with

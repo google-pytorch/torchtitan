@@ -60,7 +60,7 @@ def _models(device, world_size):
     """A plain model and a stacked one, built identically on ``device``."""
     # SimpleFSDP reads this to place its mesh, and a stack is a DTensor, so it
     # has to name the device the weights are actually on.
-    import torchtitan.distributed.parallel_dims as parallel_dims  # pylint: disable=g-import-not-at-top
+    import torchtitan.distributed.parallelism_context as parallel_dims  # pylint: disable=g-import-not-at-top
 
     parallel_dims.device_type = device.type
     plain = _build(stacked=False, device=device, world_size=world_size)
@@ -88,7 +88,7 @@ def flattened_forward_matches_unrolled(device, rank, world_size):
     if world_size < 4 or world_size % 2:
         logging.warning("skipped: 2 experts flatten only on an even mesh of >= 4")
         return
-    import torchtitan.distributed.parallel_dims as parallel_dims  # pylint: disable=g-import-not-at-top
+    import torchtitan.distributed.parallelism_context as parallel_dims  # pylint: disable=g-import-not-at-top
 
     parallel_dims.device_type = device.type
     plain = _build(
@@ -417,7 +417,7 @@ def expert_stacks_checkpoint_roundtrip_with_ep(
     """Unrolled checkpoints round-trip through ``layer_expert_stacks`` at EP > 1.
 
     Loads a perturbed unrolled MoE checkpoint into a stacked model whose
-    routed-expert stacks live on ``(efsdp, ep)``, verifies the saved
+    routed-expert stacks live on ``(edp_shard, ep)``, verifies the saved
     ``state_dict`` matches bit-for-bit, and checks that the in-body
     ``gather_slice`` recovers each EP rank's exact local experts per layer.
 
@@ -426,9 +426,9 @@ def expert_stacks_checkpoint_roundtrip_with_ep(
     """
     del rank
     if world_size < 4 or world_size % 2:
-        logging.warning("skipped: EP=2 with efsdp>=2 needs an even mesh of >= 4")
+        logging.warning("skipped: EP=2 with edp_shard>=2 needs an even mesh of >= 4")
         return
-    import torchtitan.distributed.parallel_dims as parallel_dims_mod  # pylint: disable=g-import-not-at-top
+    import torchtitan.distributed.parallelism_context as parallel_dims_mod  # pylint: disable=g-import-not-at-top
 
     parallel_dims_mod.device_type = device.type
     ep = 2
@@ -466,7 +466,7 @@ def expert_stacks_checkpoint_roundtrip_with_ep(
             p.copy_(torch.randn_like(p))
     want = {k: v.detach().clone() for k, v in plain.state_dict().items()}
 
-    # Stacked model sharded on (efsdp, ep) for routed experts and dp_shard for
+    # Stacked model sharded on (edp_shard, ep) for routed experts and dp_shard for
     # dense stacks, zero-initialized so a no-op load cannot pass.
     with torch.device("meta"):
         stacked = with_tpu_stacked_layers(
@@ -505,7 +505,7 @@ def expert_stacks_checkpoint_roundtrip_with_ep(
         got = got_sd[k].full_tensor() if isinstance(got_sd[k], DTensor) else got_sd[k]
         torch.testing.assert_close(got, expected, rtol=0, atol=0)
 
-    # Verify the in-body gather over efsdp reproduces this EP rank's exact
+    # Verify the in-body gather over edp_shard reproduces this EP rank's exact
     # local experts for every layer.
     *dense_stacks, moe_stack = stacked.layers.stacks
     assert all(stack.expert_holder is None for stack in dense_stacks)
@@ -515,7 +515,7 @@ def expert_stacks_checkpoint_roundtrip_with_ep(
     plan = plan_stacked_gathers(expert_holder)
     for mangled, stack_param in expert_holder._parameters.items():
         layer_fqn = mangled.replace("__", ".")
-        assert stack_param.device_mesh.mesh_dim_names == ("efsdp", "ep"), mangled
+        assert stack_param.device_mesh.mesh_dim_names == ("edp_shard", "ep"), mangled
         local_experts = stack_param.shape[1] // ep
         local_stack = stack_param.to_local()
         for layer_idx in range(local_stack.shape[0]):
@@ -544,7 +544,7 @@ def periodic_moe_pipeline_matches_unpipelined(device, rank, world_size):
         return
 
     # pylint: disable=g-import-not-at-top
-    import torchtitan.distributed.parallel_dims as parallel_dims_mod
+    import torchtitan.distributed.parallelism_context as parallel_dims_mod
     from torchtitan.experiments.tpu import qwen3_5 as tpu_qwen3_5
     from torchtitan.experiments.tpu.components.expert_parallel import (
         use_expert_parallel,

@@ -54,6 +54,16 @@ from torchtitan.quantization.mxfp8.experts import _get_mxfp8_grouped_linear_cls
 from torchtitan.quantization.utils import get_quantized_linear, has_quantization
 
 
+# Fork divergence from upstream pytorch/torchtitan: the TPU CI image's torchao
+# has no MoE-training kernels (``torchao.prototype.moe_training``), so the
+# float8 grouped-linear class is unavailable and the MXFP8 one cannot import
+# its CUTLASS helpers. Skip those tests there instead of failing.
+def _require_moe_training_kernels() -> None:
+    if _get_float8_grouped_linear_cls is None:
+        pytest.skip("torchao MoE-training kernels unavailable")
+    pytest.importorskip("torchao.prototype.moe_training.kernels")
+
+
 class _ScaledLinear(Linear):
     @dataclass(kw_only=True, slots=True)
     class Config(Linear.Config):
@@ -601,6 +611,7 @@ def test_nvfp4_hf_export_strips_buffers(monkeypatch):
 
 def test_quantized_grouped_linear():
     """Quantized grouped linears preserve base and specialized module types."""
+    _require_moe_training_kernels()
     MXFP8GroupedLinear = _get_mxfp8_grouped_linear_cls(GroupedLinear)
     Float8GroupedLinear = _get_float8_grouped_linear_cls(GroupedLinear)
 
@@ -650,6 +661,7 @@ def test_grouped_mm_overrides_keep_the_seam_signature(make_quantized_cls, parent
     That is how the ``B_t`` -> ``weight_EOI`` rename left the MXFP8 override
     behind while the float8 one was updated.
     """
+    _require_moe_training_kernels()
     base = inspect.signature(parent_cls._grouped_mm)
     override = inspect.signature(make_quantized_cls(parent_cls)._grouped_mm)
 
@@ -660,6 +672,8 @@ def test_grouped_mm_overrides_keep_the_seam_signature(make_quantized_cls, parent
 
 def test_mxfp8_grouped_linear_flattens_structured_w13(monkeypatch):
     """MXFP8 receives flattened W13 and returns its structured output."""
+    _require_moe_training_kernels()
+    pytest.importorskip("cutlass.base_dsl._mlir_helpers")
     from torchao.prototype.moe_training import utils as moe_training_utils
 
     captured = {}
@@ -693,7 +707,7 @@ def test_mxfp8_grouped_linear_flattens_structured_w13(monkeypatch):
 
 @pytest.mark.parametrize("parent_cls", [GroupedLinear, GptOssGroupedLinear])
 def test_float8_grouped_linear_checkpoint_state_uses_plain_tensors(parent_cls):
-    pytest.importorskip("torchao")
+    _require_moe_training_kernels()
     from torchtitan.quantization.float8.tensor import (
         _GroupedLinearShardedTensorWithFloat8Compute,
     )
@@ -717,7 +731,7 @@ def test_float8_grouped_linear_checkpoint_state_uses_plain_tensors(parent_cls):
 
 @pytest.mark.filterwarnings("ignore:torch.distributed is disabled")
 def test_float8_grouped_linear_dcp_round_trip_needs_no_safe_globals(tmp_path):
-    pytest.importorskip("torchao")
+    _require_moe_training_kernels()
     float8_cls = _get_float8_grouped_linear_cls(GroupedLinear)
     config = float8_cls.Config(
         group_size=2,

@@ -245,7 +245,7 @@ def _build(
     return model
 
 
-@patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+@patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
 class TestLayerStack(unittest.TestCase):
     def setUp(self):
         # Same reason as `TestQwen3.setUp`: a scan body of a different shape
@@ -745,7 +745,7 @@ def _mixed_config():
     return config
 
 
-@patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+@patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
 class TestSegments(unittest.TestCase):
     """Layers in runs of different shapes: one stack and one scan per run.
 
@@ -958,7 +958,7 @@ class TestStackable(unittest.TestCase):
         check_layers_are_stackable(self._moe_model(None).layers)
 
 
-@patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+@patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
 class TestQwen3(unittest.TestCase):
     """The same two properties on a second model, to pin that none of this is llama3.
 
@@ -1119,7 +1119,7 @@ class TestQwen3(unittest.TestCase):
         self.assertGreater(min(aux_effect), 3 * max(scan_error), summary)
 
 
-@patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+@patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
 class TestDeepSeekV3(unittest.TestCase):
     """DeepSeek-V3: dense layers, then MoE layers, scanned as two segments.
 
@@ -1295,7 +1295,7 @@ class TestDeepSeekV3(unittest.TestCase):
             _build(stacked=False, config=self._config(num_mtp_layers=1))
 
 
-@patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+@patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
 class TestQwen35(unittest.TestCase):
     """Qwen3.5 hybrid (3 GatedDeltaNet + 1 attention) scanned via period stacking."""
 
@@ -1647,7 +1647,7 @@ class TestPeriodicMoePipeline(unittest.TestCase):
             moe.router.aux_loss = None
         return config
 
-    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_gating_falls_back_without_ep_and_on_non_roe_mode3(self):
         """mode=1/3 without EP and mode=3 on ragged_all_to_all fall back cleanly."""
         model = _build(stacked=True, scan=False, config=self._qwen35_moe_config())
@@ -1703,7 +1703,7 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                 for call in spy_fwd.call_args_list:
                     self.assertNotIn("stage", call.kwargs)
 
-    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_skip_padding_tokens_disables_moe_pipeline(self):
         """The padding skip of ``MoE.forward`` is not pipelined: gate it off.
 
@@ -1933,7 +1933,7 @@ class TestPeriodicMoePipeline(unittest.TestCase):
 
         return _GenericMoeBlock
 
-    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_post_routed_override_disables_moe_pipeline(self):
         """MoE subclasses overriding ``MoE.forward`` are cleanly gated off."""
         from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
@@ -1953,7 +1953,7 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                 )
             )
 
-    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_cp_inputs_disable_moe_pipeline(self):
         """Qwen3.5's whole-sequence CP inputs cannot be split: gate it off.
 
@@ -1995,7 +1995,7 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                     msg=names,
                 )
 
-    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_pipeline_safety_guards(self):
         """Safety guards reject unsupported overflow, post-MoE, mask, aux-loss, and shape cases."""
         from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
@@ -2063,7 +2063,7 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                 self.assertIsNone(_prepare_moe_pipeline([blk], torch.randn(6, 8), ()))
                 self.assertIsNotNone(_prepare_moe_pipeline([blk], torch.randn(4, 8), ()))
 
-    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_model_agnostic_generic_moe_block_parity(self):
         """Any MoE block using stock ``MoE.forward`` pipelines without block changes."""
         from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
@@ -2135,7 +2135,7 @@ class TestPeriodicMoePipeline(unittest.TestCase):
         mask[-7:] = True
         return mask
 
-    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_moe_pipeline_honours_the_padding_mask(self):
         """With a ``padding_mask`` keyword the pipeline stays on and matches.
 
@@ -2215,7 +2215,7 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                             msg=f"period={period} mode={mode} pos={pos} param={k}",
                         )
 
-    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_moe_pipeline_with_quantized_dispatch_matches_and_skips_carrier(self):
         """Modes 1 and 2 on a quantized token dispatch (FP8 rows in metadata).
 
@@ -2349,7 +2349,7 @@ class TestPeriodicMoePipeline(unittest.TestCase):
             else:
                 self.assertEqual(calls, [], msg)
 
-    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_moe_pipeline_counts_padding_as_the_unpipelined_moe_does(self):
         """The router's counter drops padding; the dispatch counts keep it.
 
@@ -2415,7 +2415,7 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                 msg=f"mode={mode}",
             )
 
-    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_model_agnostic_fullgraph_scan_checkpoint_parity(self):
         """Model-agnostic MoE pipeline traces cleanly under fullgraph scan + checkpoint."""
         from torch._higher_order_ops.scan import scan
@@ -2702,7 +2702,7 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
         )
         self.assertEqual(plan, [])
 
-    def _spec(self, group_name="efsdp", sharded=True, gather_dim=0):
+    def _spec(self, group_name="edp_shard", sharded=True, gather_dim=0):
         return ScanFSDPSpec(
             group_name=group_name,
             group=object(),

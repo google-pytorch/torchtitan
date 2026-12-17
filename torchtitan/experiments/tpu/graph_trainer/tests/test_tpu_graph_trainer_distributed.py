@@ -685,7 +685,7 @@ class TpuGraphTrainerDistributedTest(
   def test_scan_matches_the_layer_loop_with_expert_parallelism(self):
     """Scan with EP=4 (expert FSDP over 2 ranks) trains as the layer loop does.
 
-    Covers the expert stacks on the (efsdp, ep) meshes, the in-body expert
+    Covers the expert stacks on the (edp_shard, ep) meshes, the in-body expert
     gather and the ragged all-to-all inside the scan body.
     """
     tempdir = self.create_tempdir().full_path

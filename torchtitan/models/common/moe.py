@@ -435,22 +435,23 @@ class RoutedExperts(Module):
         token_dispatcher: LocalTokenDispatcher.Config
         activation_fn: BinaryActivationFn.Config = field(default_factory=SwiGLU.Config)
         output_postprocess: Module.Config | None = None
+        # Fork divergence from upstream pytorch/torchtitan: upstream dropped the
+        # pluggable expert module (#4872). The TPU expert implementations
+        # (TpuGroupedExperts, Pallas, Ring-of-Experts) still plug in here; when
+        # set, ``w13`` / ``w2`` are None. TODO: retire with the TPU converters.
         inner_experts: GroupedExperts.Config | None = None
 
         @property
         def num_experts(self) -> int:
             if self.inner_experts is not None:
-                return self.inner_experts.num_experts
+                # The TPU expert modules may hold only this EP rank's experts;
+                # the dispatcher always carries the global count.
+                return self.token_dispatcher.num_experts
             assert self.w13 is not None
             return self.w13.group_size
 
         def __post_init__(self) -> None:
             if self.inner_experts is not None:
-                if self.token_dispatcher.num_experts != self.inner_experts.num_experts:
-                    raise ValueError(
-                        "token dispatcher and inner_experts must contain the same "
-                        "number of experts"
-                    )
                 return
             if self.w13 is None or self.w2 is None:
                 raise ValueError(

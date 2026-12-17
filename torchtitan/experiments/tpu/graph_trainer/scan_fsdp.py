@@ -425,9 +425,9 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
             and mesh.mesh_dim_names[-1] == "ep"
             and isinstance(param.placements[-1], Shard)
         ):
-            # A routed-expert stack under EP: (efsdp, ep). The body works on
+            # A routed-expert stack under EP: (edp_shard, ep). The body works on
             # this rank's EP-local experts, so the `ep` axis stays local and
-            # only `efsdp` is gathered (see `shard_expert_stacks`).
+            # only `edp_shard` is gathered (see `shard_expert_stacks`).
             fsdp_axis = 0
             replicate_group = None
             replicate_group_name = None
@@ -442,8 +442,8 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
             )
         placement = param.placements[fsdp_axis]
         if fsdp_axis != mesh.ndim - 1 and isinstance(placement, _StridedShard):
-            # efsdp on the expert axis that `ep` already splits: SimpleFSDP
-            # records it as strided over the ep blocks. Each rank's efsdp
+            # edp_shard on the expert axis that `ep` already splits: SimpleFSDP
+            # records it as strided over the ep blocks. Each rank's edp_shard
             # pieces concatenate into its contiguous EP-local experts, so for
             # the body's gather it is a plain Shard of that axis.
             ep_placement = param.placements[-1]
@@ -452,7 +452,7 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
                 or placement.split_factor != mesh.size(mesh.ndim - 1)
             ):
                 raise ValueError(
-                    f"{name} is {placement} on efsdp with {ep_placement} on "
+                    f"{name} is {placement} on edp_shard with {ep_placement} on "
                     "ep, which the scan body's gather does not handle"
                 )
             placement = Shard(placement.dim)

@@ -24,12 +24,10 @@ from torchtitan.models.common.config_utils import (
     _make_fused_linear_init,
     make_ffn_config,
 )
-from torchtitan.models.common.dist_gemm import AsyncColumnParallelLinear
-from torchtitan.models.common.feed_forward import (
-    FeedForward,
-    SigmoidGatedFeedForward,
-)
+from torchtitan.models.common.async_linear import AsyncColumnParallelLinear
+from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.linear import Linear
+from torchtitan.models.qwen3_5.moe import SigmoidGatedFeedForward
 
 DIM = 16
 HIDDEN_DIM = 32
@@ -111,7 +109,7 @@ def test_converter_filters_configs():
   )
   assert converter.convert(sigmoid_cfg) is sigmoid_cfg
 
-  # A non-Linear w13 (e.g. dist_gemm) owns its GEMM and is left alone.
+  # A non-Linear w13 (e.g. async_linear) owns its GEMM and is left alone.
   async_cfg = replace(
       config,
       w13=AsyncColumnParallelLinear.Config(

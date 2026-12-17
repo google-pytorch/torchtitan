@@ -5,6 +5,7 @@ import logging
 import torch
 from torch import nn
 import torchtitan.config
+from torchtitan.config.parallelism import ParallelismConfig
 import torchtitan.distributed
 from torchtitan.distributed.activation_checkpoint import SelectiveAC
 from torchtitan.distributed.compile import _maybe_regional_inductor_backend
@@ -69,7 +70,7 @@ def _parallelize_gemma4(
     *,
     parallel_dims: torchtitan.distributed.ParallelDims,
     training: torchtitan.config.TrainingConfig,
-    parallelism: torchtitan.config.ParallelismConfig,
+    parallelism: ParallelismConfig,
     compile_config: torchtitan.config.CompileConfig,
     ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointing.Config | None",
     dump_folder: str,
@@ -194,9 +195,10 @@ def configure_gemma4_simple_fsdp_shard_dims(
 def parallelize_gemma4(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims,
+    parallel_dims: torchtitan.distributed.ParallelDims | None = None,
+    parallelism_context: torchtitan.distributed.ParallelDims | None = None,
     training: torchtitan.config.TrainingConfig,
-    parallelism: torchtitan.config.ParallelismConfig,
+    parallelism: ParallelismConfig,
     compile_config: torchtitan.config.CompileConfig,
     ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointing.Config | None",
     dump_folder: str,
@@ -205,6 +207,9 @@ def parallelize_gemma4(
     **kwargs,
 ) -> nn.Module:
   """Parallelizes the Gemma4 model, optionally applying Simple FSDP."""
+  if parallel_dims is None:
+    parallel_dims = parallelism_context
+  assert parallel_dims is not None
   if parallel_dims.cp_enabled:
     raise NotImplementedError(
         "Context parallelism is not supported for Gemma4 on TPU yet."

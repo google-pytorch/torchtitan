@@ -6,6 +6,7 @@ import logging
 import torch
 from torch import nn
 import torchtitan.config
+from torchtitan.config.parallelism import ParallelismConfig
 import torchtitan.distributed
 from torch.distributed.fsdp import MixedPrecisionPolicy
 from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
@@ -50,13 +51,13 @@ def apply_qwen3_5_simple_fsdp(
           if (parallel_dims.dp_shard_enabled or parallel_dims.cp_enabled)
           else "replicate"
       )
-      edp_mesh_names = ["dp_replicate", "efsdp"]
+      edp_mesh_names = ["dp_replicate", "edp_shard"]
     else:
       dp_mode = "fully_shard"
-      edp_mesh_names = ["efsdp"]
+      edp_mesh_names = ["edp_shard"]
     edp_mesh = parallel_dims.get_optional_mesh(edp_mesh_names)
     assert edp_mesh is not None
-    efsdp_degree = edp_mesh["efsdp"].size()
+    edp_shard_degree = edp_mesh["edp_shard"].size()
     mp_policy = MixedPrecisionPolicy(
         param_dtype=torchtitan.config.TORCH_DTYPE_MAP[
             training.mixed_precision_param
@@ -71,18 +72,18 @@ def apply_qwen3_5_simple_fsdp(
       if not isinstance(moe, MoE):
         continue
       inner_experts = moe.routed_experts.inner_experts
-      if inner_experts.num_experts % (efsdp_degree * parallel_dims.ep) == 0:
+      if inner_experts.num_experts % (edp_shard_degree * parallel_dims.ep) == 0:
         experts_shard_dim = 0
       else:
         incompatible = [
             f"{name}{tuple(parameter.shape)}"
             for name, parameter in inner_experts.named_parameters(recurse=False)
-            if parameter.ndim != 3 or parameter.shape[1] % efsdp_degree != 0
+            if parameter.ndim != 3 or parameter.shape[1] % edp_shard_degree != 0
         ]
         if incompatible:
           raise ValueError(
               f"Cannot FSDP-shard {module_fqn}.routed_experts.inner_experts on "
-              f"dimension 1 over {efsdp_degree} efsdp ranks; incompatible "
+              f"dimension 1 over {edp_shard_degree} edp_shard ranks; incompatible "
               f"expert parameters: {incompatible}"
           )
         experts_shard_dim = 1
@@ -108,7 +109,7 @@ def _parallelize_text_qwen3_5_with_cp(
     *,
     parallel_dims: torchtitan.distributed.ParallelDims,
     training: torchtitan.config.TrainingConfig,
-    parallelism: torchtitan.config.ParallelismConfig,
+    parallelism: ParallelismConfig,
     compile_config: torchtitan.config.CompileConfig,
     ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointingConfig | None",
     dump_folder: str,
@@ -144,9 +145,10 @@ def _parallelize_text_qwen3_5_with_cp(
 def parallelize_qwen3_5(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims,
+    parallel_dims: torchtitan.distributed.ParallelDims | None = None,
+    parallelism_context: torchtitan.distributed.ParallelDims | None = None,
     training: torchtitan.config.TrainingConfig,
-    parallelism: torchtitan.config.ParallelismConfig,
+    parallelism: ParallelismConfig,
     compile_config: torchtitan.config.CompileConfig,
     ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointingConfig | None",
     dump_folder: str,
@@ -178,6 +180,9 @@ def parallelize_qwen3_5(
     The parallelized model.
   """
   del kwargs  # Unused.
+  if parallel_dims is None:
+    parallel_dims = parallelism_context
+  assert parallel_dims is not None
 
   if (
       parallel_dims.cp_enabled

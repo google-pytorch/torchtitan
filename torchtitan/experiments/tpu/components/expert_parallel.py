@@ -11,8 +11,6 @@ Model configs call `use_expert_parallel` (through
 `tune_expert_parallel`.
 """
 
-import logging
-
 import torchtitan.config
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
@@ -20,8 +18,6 @@ from torchtitan.experiments.tpu.components.router import to_tpu_router_config
 from torchtitan.experiments.tpu.components.token_dispatcher import TpuAllToAllTokenDispatcher, TpuRoutedExperts
 from torchtitan.models.common.moe import RoutedExperts, TokenChoiceTopKRouter
 from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
-
-logger = logging.getLogger(__name__)
 
 
 def default_num_token_chunks(ep_degree: int) -> int:
@@ -48,7 +44,6 @@ def use_expert_parallel(
     roe_reduce_block_size: int | None = None,
     roe_sorted_row_scales: bool | None = None,
     router_vpu_gather: bool | None = None,
-    quantize_token_all_gather: bool | None = None,
 ) -> None:
   """Configures a MoE model config for expert parallelism on TPU.
 
@@ -117,15 +112,6 @@ def use_expert_parallel(
       scores with VPU masks (``TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd``,
       which implies the backward one): ``True`` / ``False`` force it on / off;
       ``None`` preserves the recipe's routers.
-    quantize_token_all_gather: Optional override for quantizing the tokens
-      row-wise to ``float8_e4m3fn`` before the Ring-of-Experts all-gather and
-      feeding them to the FP8 W1/W3 GEMM
-      (``TpuAllToAllTokenDispatcher.Config.ep_quantize_token_all_gather``).
-      Needs ``use_fp8_grouped_mm`` on the routed experts (raises otherwise)
-      and a Ring-of-Experts transport (an explicit ``"all_to_all"`` or
-      ``"ragged_all_to_all"`` raises when the dispatcher is built). Experts
-      with ``fp8_w13_fused_lhs_quant`` get a warning: W1/W3 then use the
-      gathered rows' per-row scales, not GMM v2's per-512-K-block ones.
   """
   if ep_degree > 1 and router_vpu_gather is not None:
     for _, router, parent, field_name in list(
@@ -192,7 +178,6 @@ def use_expert_parallel(
       ):
         group_experts.use_pallas_paired_grouped_mm = False
 
-    warned_fused_lhs = False
     for _, dispatcher, parent, field_name in list(
         model_config.traverse(AllToAllTokenDispatcher.Config)
     ):
@@ -220,45 +205,11 @@ def use_expert_parallel(
           derive_kwargs["roe_reduce_block_size"] = roe_reduce_block_size
         if roe_sorted_row_scales is not None:
           derive_kwargs["roe_sorted_row_scales"] = roe_sorted_row_scales
-        if quantize_token_all_gather is not None:
-          derive_kwargs["ep_quantize_token_all_gather"] = (
-              quantize_token_all_gather
-          )
         ep_dispatcher = torchtitan.config.derive(
             dispatcher,
             TpuAllToAllTokenDispatcher.Config,
             **derive_kwargs,
         )
-        if (
-            ep_dispatcher.ep_quantize_token_all_gather
-            and isinstance(parent, TpuRoutedExperts.Config)
-            and not (
-                isinstance(parent.inner_experts, TpuGroupedExperts.Config)
-                and parent.inner_experts.use_fp8_grouped_mm
-            )
-        ):
-          raise ValueError(
-              "ep_quantize_token_all_gather requires use_fp8_grouped_mm=True"
-              " on TpuGroupedExperts"
-          )
-        if (
-            ep_dispatcher.ep_quantize_token_all_gather
-            and isinstance(parent, TpuRoutedExperts.Config)
-            and getattr(parent.inner_experts, "fp8_w13_fused_lhs_quant", False)
-            and not warned_fused_lhs
-        ):
-          # A warning, not an error: the quantized gather already removes the
-          # standalone quantization passes over the routed rows that
-          # fp8_w13_fused_lhs_quant exists to remove, and per-row scales are
-          # the FP8 experts' default (fused_lhs_quant=False) numerics. FP8
-          # recipes that turn fused_lhs_quant on keep working with the flag.
-          warned_fused_lhs = True
-          logger.warning(
-              "ep_quantize_token_all_gather with fp8_w13_fused_lhs_quant:"
-              " W1/W3 take the all-gathered e4m3 rows with one scale per row"
-              " (as with fp8_w13_fused_lhs_quant=False) instead of quantizing"
-              " BF16 rows in-kernel with a scale per 512-wide K block."
-          )
         if isinstance(parent, TpuRoutedExperts.Config) and (
             parent.scale_before_down_proj
         ):
@@ -302,9 +253,6 @@ def use_expert_parallel_from_config(model_config, config) -> None:
           tpu_cfg, "ep_roe_sorted_row_scales", None
       ),
       router_vpu_gather=getattr(tpu_cfg, "ep_router_vpu_gather", None),
-      quantize_token_all_gather=getattr(
-          tpu_cfg, "ep_quantize_token_all_gather", None
-      ),
   )
 
 
@@ -312,7 +260,7 @@ def enable_expert_parallel(cfg, *, ep_degree: int) -> None:
   """Sets what a TpuGraphTrainer recipe needs to run expert parallelism.
 
   Sets the EP degree and turns off the compiled gradient norm (it needs a
-  single mesh; the experts live on `(efsdp, ep)`) and FSDP
+  single mesh; the experts live on `(edp_shard, ep)`) and FSDP
   all-reduce-plus-slice (full-world FSDP only). The model config then applies
   TPU EP with each dispatcher's transport, or `auto`. On the command line the
   same is `--parallelism.expert_parallel_degree` plus

@@ -12,7 +12,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 from torch import nn
-from torchtitan.distributed.activation_checkpoint import SelectiveAC
+from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
 from torchtitan.experiments.tpu.components import activation_checkpoint as tpu_ac
 
 _DEFAULTS = {"save_pallas_attention": True}
@@ -90,7 +90,7 @@ class _Model(nn.Module):
 
 
 def _save_ops(**flags) -> set:
-  config = tpu_ac.TPUSelectiveAC.Config(**flags)
+  config = tpu_ac.TPUDefaultActivationRematConfig(**flags)
   return tpu_ac.TPUSelectiveAC(config).get_save_ops()
 
 
@@ -105,14 +105,14 @@ class TPUSelectiveACFlagTest(parameterized.TestCase):
     names = {f.name for f in dataclasses.fields(tpu_ac.TPUSelectiveAC.Config)}
     core = {f.name for f in dataclasses.fields(SelectiveAC.Config)}
     self.assertEqual(names - core, set(_FLAGS))
-    config = tpu_ac.TPUSelectiveAC.Config()
+    config = tpu_ac.TPUDefaultActivationRematConfig()
     for flag, default in _DEFAULTS.items():
       self.assertIs(getattr(config, flag), default, msg=flag)
 
   def test_flag_off_is_core_minus_the_collectives(self):
     """The flag off: core ``SelectiveAC``'s save set minus the collectives."""
     off = _save_ops(save_pallas_attention=False)
-    core = SelectiveAC(SelectiveAC.Config()).get_save_ops()
+    core = SelectiveAC(DefaultActivationRematConfig()).get_save_ops()
     self.assertIs(type(off), set)
     self.assertEqual(off, core - _COLLECTIVES)
     self.assertIn(torch.ops.aten.bmm.default, off)
@@ -127,7 +127,7 @@ class TPUSelectiveACFlagTest(parameterized.TestCase):
 
   def test_core_config_given_to_the_policy_saves_the_splash_forward(self):
     """A core config built into ``TPUSelectiveAC`` directly gets the default."""
-    save_ops = tpu_ac.TPUSelectiveAC(SelectiveAC.Config()).get_save_ops()
+    save_ops = tpu_ac.TPUSelectiveAC(DefaultActivationRematConfig()).get_save_ops()
     self.assertEqual(set(save_ops), _save_ops(save_pallas_attention=False))
     self.assertIn(_SPLASH_FWD, save_ops)
 
@@ -164,7 +164,7 @@ class TPUSelectiveACFlagTest(parameterized.TestCase):
     self.assertEqual(set(derived["copy"]), set(save_ops))
 
   def test_build_keeps_every_field(self):
-    config = tpu_ac.TPUSelectiveAC.Config(
+    config = tpu_ac.TPUDefaultActivationRematConfig(
         save_pallas_attention=False,
         preserve_rng_state=False,
         debug=True,
@@ -177,7 +177,7 @@ class TPUSelectiveACFlagTest(parameterized.TestCase):
 
   def test_tpu_selective_ac_config_uses_the_flag_defaults(self):
     converted = tpu_ac.tpu_selective_ac_config(
-        SelectiveAC.Config(preserve_rng_state=False)
+        DefaultActivationRematConfig(preserve_rng_state=False)
     )
     self.assertIs(type(converted), tpu_ac.TPUSelectiveAC.Config)
     self.assertFalse(converted.preserve_rng_state)
@@ -188,7 +188,7 @@ class TPUSelectiveACFlagTest(parameterized.TestCase):
     """Forward + backward of a wrapped block; splash calls during backward."""
     torch.manual_seed(0)
     model = _Model(block_fn())
-    tpu_ac.TPUSelectiveAC(tpu_ac.TPUSelectiveAC.Config(**flags)).apply(model)
+    tpu_ac.TPUSelectiveAC(tpu_ac.TPUDefaultActivationRematConfig(**flags)).apply(model)
     leaf = x.clone().requires_grad_()
     out = model(leaf)
     _CALLS.clear()

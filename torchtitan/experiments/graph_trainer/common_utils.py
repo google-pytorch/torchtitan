@@ -20,7 +20,6 @@ from torch.utils._pytree import (
     register_constant,
     register_dataclass,
     register_pytree_node,
-    tree_leaves,
     tree_map,
 )
 

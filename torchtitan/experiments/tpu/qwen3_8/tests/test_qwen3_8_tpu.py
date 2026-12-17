@@ -578,7 +578,7 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertTrue(cfg.compile.use_scan_layers)
     self.assertTrue(cfg.parallelism.enable_tpu_topo_mesh)
     self.assertEqual(cfg.parallelism.expert_parallel_degree, 16)
-    self.assertEqual(cfg.parallelism.fsdp_reshard_after_forward, "always")
+    self.assertEqual(cfg.parallelism.storage_sharding.reshard_after_forward, "always")
     self.assertEqual(cfg.tpu_config.ep_transport, "ragged_all_to_all")
     self.assertEqual(cfg.tpu_config.ep_token_chunks, 2)
     self.assertIn("xla_tpu_scoped_vmem_limit_kib", cfg.libtpu_init_flags)

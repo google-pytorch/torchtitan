@@ -1895,6 +1895,9 @@ def test_trainer_fake_backend_uses_ngpu_for_world_size(monkeypatch):
 
 
 def test_initialize_model_constructs_state_dict_adapter_from_cls():
+    from torchtitan.config import PrecisionConfig
+    from torchtitan.distributed.local_compile import LocalCompileConfig
+
     class _StopAfterAdapter(Exception):
         pass
 
@@ -1908,30 +1911,32 @@ def test_initialize_model_constructs_state_dict_adapter_from_cls():
     model_cfg = SimpleNamespace(
         build=lambda: fake_model,
         get_nparams_and_flops=MagicMock(side_effect=_StopAfterAdapter),
+        local_compile=LocalCompileConfig(regions=[]),
     )
     cfg = SimpleNamespace(
         model=model_cfg,
-        parallelism=SimpleNamespace(pp_enabled=False),
+        parallelism=SimpleNamespace(
+            pp_enabled=False,
+            storage_sharding=SimpleNamespace(enable_cpu_offloading=False),
+        ),
         training=SimpleNamespace(
-            dtype="float32",
-            enable_cpu_offload=False,
             max_context_length=16,
         ),
-        activation_checkpoint=SimpleNamespace(mode="none"),
+        activation_remat=None,
         loss=SimpleNamespace(build=lambda **kwargs: MagicMock()),
     )
 
     engine = object.__new__(TrainingEngine)
     engine.config = cast(Any, cfg)
     engine.model_config = cast(Any, model_cfg)
-    engine.parallel_dims = cast(Any, SimpleNamespace(pp_enabled=False))
+    engine.precision = PrecisionConfig()
+    engine.parallelism_context = cast(Any, SimpleNamespace(pp_enabled=False))
     engine.device = torch.device("cpu")
     engine.output_dir = ""
 
     with pytest.raises(_StopAfterAdapter):
         TrainingEngine._initialize_model(
             engine,
-            compile_config=LocalCompileConfig(regions=[]),
             hf_assets_path="/tmp/hf",
             create_seed_checkpoint=True,
         )
@@ -1941,6 +1946,9 @@ def test_initialize_model_constructs_state_dict_adapter_from_cls():
 
 
 def test_training_engine_allows_config_without_metrics():
+    from torchtitan.config import PrecisionConfig
+    from torchtitan.distributed.local_compile import LocalCompileConfig
+
     class _StopAfterMetrics(Exception):
         pass
 
@@ -1953,16 +1961,18 @@ def test_training_engine_allows_config_without_metrics():
     model_cfg = SimpleNamespace(
         build=lambda: fake_model,
         get_nparams_and_flops=lambda m, seq_len: (1, 1),
+        local_compile=LocalCompileConfig(regions=[]),
     )
     cfg = SimpleNamespace(
         model=model_cfg,
-        parallelism=SimpleNamespace(pp_enabled=False),
+        parallelism=SimpleNamespace(
+            pp_enabled=False,
+            storage_sharding=SimpleNamespace(enable_cpu_offloading=False),
+        ),
         training=SimpleNamespace(
-            dtype="float32",
-            enable_cpu_offload=False,
             max_context_length=16,
         ),
-        activation_checkpoint=SimpleNamespace(mode="none"),
+        activation_remat=None,
         loss=SimpleNamespace(build=lambda **kwargs: MagicMock()),
         # Intentionally omit `metrics` (as RLTrainer.Config does).
     )
@@ -1970,17 +1980,16 @@ def test_training_engine_allows_config_without_metrics():
     engine = object.__new__(TrainingEngine)
     engine.config = cast(Any, cfg)
     engine.model_config = cast(Any, model_cfg)
+    engine.precision = PrecisionConfig()
     engine.device = torch.device("cpu")
     engine.output_dir = ""
-    engine.parallel_dims = MagicMock(pp_enabled=False)
+    engine.parallelism_context = MagicMock(pp_enabled=False)
 
     with patch(
         "torchtitan.training_engine.configure_moe_routing_metrics",
         return_value=False,
     ) as mock_moe_metrics:
         with pytest.raises(_StopAfterMetrics):
-            engine._initialize_model(
-                compile_config=LocalCompileConfig(regions=[]), hf_assets_path=""
-            )
+            engine._initialize_model(hf_assets_path="")
 
     mock_moe_metrics.assert_called_once_with([fake_model], False)

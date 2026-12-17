@@ -29,8 +29,6 @@ The command-line surface is frozen either way, so annotate a new field with
 from dataclasses import dataclass, field
 from typing import Literal
 
-from .parallelism import ParallelismConfig
-
 
 @dataclass(kw_only=True, slots=True)
 class TrainingConfig:

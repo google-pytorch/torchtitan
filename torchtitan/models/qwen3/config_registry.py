@@ -20,6 +20,7 @@ from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 from torchtitan.components.optimizer import (
     Adam,
     AdamW,
+    default_adamw,
     LRSchedulersContainer,
     OptimizersContainer,
 )

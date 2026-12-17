@@ -142,7 +142,10 @@ def make_fwd_bwd_step(model, loss_fn):
         # annotate_module_fqns won't tag it. Annotate it here so that
         # downstream passes (bucketing, SAC, kernel annotations) can
         # attribute loss nodes in the traced graph.
-        loss = compute_annotated_loss(
+        # Fork divergence from upstream pytorch/torchtitan: the fork's
+        # compute_annotated_loss returns ``(loss, metrics)``; this step does
+        # not return the metrics yet.
+        loss, _ = compute_annotated_loss(
             loss_fn,
             pred,
             labels,

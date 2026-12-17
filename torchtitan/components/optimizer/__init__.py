@@ -6,7 +6,21 @@
 
 from .ema import EMA
 from .lr_scheduler import LRSchedulersContainer
-from .optimizer import Adam, AdamW, BaseOptimizer, DistMuon, OptimizersContainer
+from .optimizer import (
+    Adam,
+    AdamW,
+    BaseOptimizer,
+    DistMuon,
+    OptimizersContainer,
+    ParamGroupConfig,
+    collect_moe_routing_metric_tensors,
+    configure_moe_routing_metrics,
+    default_adamw,
+    get_moe_load_balancing_metrics,
+    register_moe_load_balancing_hook,
+    register_moe_quantile_balancing_hook,
+    set_moe_routing_metric_tensors,
+)
 
 __all__ = [
     "Adam",
@@ -16,4 +30,12 @@ __all__ = [
     "EMA",
     "LRSchedulersContainer",
     "OptimizersContainer",
+    "ParamGroupConfig",
+    "collect_moe_routing_metric_tensors",
+    "configure_moe_routing_metrics",
+    "default_adamw",
+    "get_moe_load_balancing_metrics",
+    "register_moe_load_balancing_hook",
+    "register_moe_quantile_balancing_hook",
+    "set_moe_routing_metric_tensors",
 ]

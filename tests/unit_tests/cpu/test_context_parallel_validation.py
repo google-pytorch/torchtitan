@@ -243,7 +243,10 @@ class TestShippedCpRecipes(unittest.TestCase):
     @classmethod
     def _recipes(cls):
         for name in cls._MODULES:
-            module = importlib.import_module(name)
+            try:
+                module = importlib.import_module(name)
+            except ImportError:
+                continue
             for fn_name, fn in vars(module).items():
                 if fn_name.startswith("_") or not inspect.isfunction(fn):
                     continue

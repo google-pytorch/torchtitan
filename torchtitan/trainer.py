@@ -27,7 +27,11 @@ from torchtitan.config import Configurable
 from torchtitan.config.configs import CompileConfig
 from torchtitan.config.override import apply_overrides
 from torchtitan.config.validation import validate_model_training_config
-from torchtitan.distributed import ParallelDims, utils as dist_utils
+from torchtitan.distributed import (
+    DistributedTopology,
+    ParallelismContext,
+    utils as dist_utils,
+)
 from torchtitan.distributed.cuda_graph import cuda_graphs_supported
 from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
 from torchtitan.observability import structured_logger as sl
@@ -164,8 +168,20 @@ class Trainer(Configurable):
         # `models/qwen3/model.py`) needs batch sizes counted in samples, which
         # depend on the DP degree. The engine builds the mesh later, so resolve
         # the degrees from the config here (no mesh needed).
-        dims = ParallelDims.from_config(
-            config.parallelism, int(os.environ.get("WORLD_SIZE", "1"))
+        # Resolve the logical world size as ``init_distributed`` does: the fake
+        # backends take it from ``NGPU``.
+        if config.comm.backend in {"fake", "real_pp_fake_spmd"}:
+            ngpu_str = os.environ.get("NGPU")
+            if ngpu_str is None:
+                raise ValueError(
+                    "NGPU environment variable must be set when using "
+                    f"comm.backend={config.comm.backend}"
+                )
+            world_size = int(ngpu_str)
+        else:
+            world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        dims = ParallelismContext.from_config(
+            config.parallelism, DistributedTopology(world_size=world_size)
         )
         dp_degree = dims.dp_replicate * dims.dp_shard
         max_context_length = config.training.max_context_length

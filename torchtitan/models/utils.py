@@ -60,6 +60,9 @@ class MoEStateDictAdapter(StateDictAdapter):
                 ".moe.routed_experts.w13.weight",
                 ".moe.routed_experts.w2.weight",
                 ".moe.routed_experts.w3_EFD",
+                ".moe.routed_experts.inner_experts.w1_EFD",
+                ".moe.routed_experts.inner_experts.w2_EDF",
+                ".moe.routed_experts.inner_experts.w3_EFD",
             )
         )
 

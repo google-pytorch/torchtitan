@@ -750,3 +750,18 @@ def _clip_grad_norm_with_ep(
     torch.nn.utils.clip_grads_with_norm_(non_ep_params, max_norm, total_norm, foreach)
 
     return total_norm
+
+
+def get_spmd_context(
+    *,
+    parallelism_context: ParallelismContext | None = None,
+    parallel_dims: ParallelismContext | None = None,
+    typechecking: bool = False,
+    spmd_typechecking: bool | None = None,
+):
+    ctx = parallelism_context if parallelism_context is not None else parallel_dims
+    assert ctx is not None, "Either parallelism_context or parallel_dims must be provided"
+    if spmd_typechecking is not None:
+        typechecking = spmd_typechecking
+    return ctx.activate_spmd(typechecking=typechecking)
+

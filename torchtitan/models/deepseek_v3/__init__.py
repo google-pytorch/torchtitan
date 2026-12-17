@@ -330,11 +330,13 @@ def _build_dsv3_layers(
     *,
     router_num_expert_groups: int | None = None,
     router_num_limited_groups: int | None = None,
+    enable_sp: bool = True,
     **kwargs,
 ) -> list[TransformerBlock.Config]:
     """Thin wrapper: ``build_mla_moe_layers`` with DeepSeek V3's own inits."""
     return build_mla_moe_layers(
         **kwargs,
+        enable_sp=enable_sp,
         linear_init=_LINEAR_INIT,
         norm_init=_NORM_INIT,
         depth_init=_depth_init,
@@ -776,7 +778,7 @@ deepseekv3_configs = {
 def model_registry(
     flavor: str,
     *,
-    enable_sp: bool,
+    enable_sp: bool = True,
     seq_len: int | None = None,
     attn_backend: str = "flex",
     moe_comm_backend: str = "standard",

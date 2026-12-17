@@ -84,7 +84,8 @@ def _wrap_flex_kernel_cp(model: nn.Module, cp_mesh: DeviceMesh) -> None:
 def parallelize_hf_transformers(
     model: nn.Module,
     *,
-    parallelism_context: ParallelismContext,
+    parallelism_context: ParallelismContext | None = None,
+    parallel_dims: ParallelismContext | None = None,
     training: TrainingConfig,
     parallelism: ParallelismConfig,
     compile_config: CompileConfig | None,
@@ -111,6 +112,9 @@ def parallelize_hf_transformers(
     # group_size" from the balancer -- this is a CP+ptrr constraint, independent
     # of PP.
 
+    if parallelism_context is None:
+        assert parallel_dims is not None
+        parallelism_context = parallel_dims
     # 0. Un-tie embedding/lm_head weights for FSDP compatibility.
     # Some models (Gemma4) share the embedding and lm_head weight
     # (tie_word_embeddings=True). FSDP2 cannot handle parameters shared
@@ -153,14 +157,29 @@ def parallelize_hf_transformers(
 
     convert_hf_to_module(model)
 
-    # 3. Set sharding configs on all non-MoE modules (they assume Llama-style
-    # block names; with no TP/EP/CP there is nothing to place, so skip them).
-    # CP needs this pass too: it attaches the flex kernels that step 3b wraps
-    # to all-gather K/V across the CP axis.
-    if parallelism_context.tp_enabled or parallelism_context.ep > 1 or parallelism_context.cp_enabled:
+    # 3. Set sharding configs on all non-MoE modules. They assume Llama-style
+    # block names (`self_attn`, `mlp`); with no TP/EP/CP there is nothing to
+    # place, so architectures without those names (e.g. GPT-2's `attn`) skip
+    # this pass and train under data parallelism only. CP needs this pass too:
+    # it attaches the flex kernels that step 3b wraps to all-gather K/V across
+    # the CP axis.
+    needs_sharding_configs = (
+        parallelism_context.tp_enabled
+        or parallelism_context.ep > 1
+        or parallelism_context.cp_enabled
+    )
+    llama_style_layers = all(
+        hasattr(layer, "self_attn") for layer in model.layers.values()
+    )
+    if needs_sharding_configs or llama_style_layers:
         set_hf_sharding_configs(
             model,
             enable_sp=parallelism_context.tp_enabled,
+        )
+    else:
+        logger.info(
+            "Skipping HF sharding configs: no TP/EP/CP and the decoder layers "
+            "have no `self_attn` (e.g. GPT-2)."
         )
 
     # 3b. Under CP, wrap each flex kernel forward to all-gather k/v across

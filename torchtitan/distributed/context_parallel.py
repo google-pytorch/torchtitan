@@ -19,7 +19,9 @@ from spmd_types import SpmdType
 
 # TODO(acisseJZhong): Move these implementations into TorchTitan to avoid
 # depending on private PyTorch context-parallel APIs.
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor.experimental._attention import (
+    _context_parallel_shard,
     _HeadTailLoadBalancer,
     _PTRRLoadBalancer,
 )
@@ -43,7 +45,10 @@ __all__ = [
     "ContextParallelLoadBalancer",
     "HeadTailCPLoadBalancer",
     "PTRRFlexAttentionCPLoadBalancer",
+    "_cp_shard_dims",
+    "cp_shard",
     "get_cp_input_seq_len",
+    "prepare_context_parallel_input",
     "shard_tensors",
 ]
 
@@ -303,3 +308,144 @@ def shard_tensors(
             dst=spmd.S(seq_dim),
         )
     return input_dict
+
+
+def prepare_context_parallel_input(
+    input_dict: dict[str, Any],
+    input_shardings: dict[str, SpmdType] | None,
+    cp_mesh: DeviceMesh,
+    load_balancer_type: str | None = "headtail",
+    ptrr_mask_key: str | None = None,
+) -> dict[str, Any]:
+    """Shard named tensors and attention masks for Context Parallel."""
+    if input_shardings is not None:
+        shard_dims = _cp_shard_dims(input_shardings)
+    else:
+        shard_dims = {"input": 0, "labels": 0, "positions": 0}
+
+    named: dict[str, torch.Tensor] = {
+        k: v for k, v in input_dict.items() if isinstance(v, torch.Tensor)
+    }
+
+    shard_names = [n for n in shard_dims if n in named]
+    if not shard_names:
+        return input_dict
+    buffers = tuple(named[n] for n in shard_names)
+    seq_dims = tuple(shard_dims[n] for n in shard_names)
+
+    attention_masks = input_dict.get("attention_masks", None)
+    sharded_buffers, attention_masks = cp_shard(
+        cp_mesh,
+        buffers,
+        attention_masks,
+        load_balancer_type,
+        input_seq_dims=seq_dims,
+        ptrr_mask_key=ptrr_mask_key,
+    )
+
+    for n, buf in zip(shard_names, sharded_buffers):
+        input_dict[n] = buf
+    if attention_masks is not None:
+        input_dict["attention_masks"] = attention_masks
+    return input_dict
+
+
+def cp_shard(
+    cp_mesh: DeviceMesh,
+    inputs: tuple[torch.Tensor, ...],
+    attention_masks: AttentionMasksType | None,
+    load_balancer_type: str | None = "headtail",
+    input_seq_dims: int | tuple[int, ...] = 0,
+    ptrr_mask_key: str | None = None,
+) -> tuple[tuple[torch.Tensor, ...], AttentionMasksType | None]:
+    if isinstance(input_seq_dims, tuple):
+        assert len(input_seq_dims) == len(inputs)
+        seq_dims = input_seq_dims
+    else:
+        seq_dims = tuple(input_seq_dims for _ in inputs)
+    seq_len = inputs[0].size(seq_dims[0])
+    cp_world_size = cp_mesh.size(0)
+
+    load_balancer = None
+    if load_balancer_type:
+        match load_balancer_type:
+            case "headtail":
+                load_balancer = _HeadTailLoadBalancer(
+                    seq_len, cp_world_size, cp_mesh.device_type
+                )
+            case "ptrr":
+                if attention_masks is None:
+                    raise ValueError(
+                        "PTRRLoadBalancer requires attention_masks to be a "
+                        "BlockMask or dict[str, BlockMask], but got None"
+                    )
+                if isinstance(attention_masks, dict):
+                    if ptrr_mask_key is None:
+                        raise ValueError(
+                            "PTRRLoadBalancer received a dict[str, BlockMask] "
+                            "but no mask key was specified. Set "
+                            "--parallelism.context_parallel_ptrr_mask_key to "
+                            f"one of: {sorted(attention_masks.keys())}"
+                        )
+                    if ptrr_mask_key not in attention_masks:
+                        raise ValueError(
+                            f"context_parallel_ptrr_mask_key '{ptrr_mask_key}' "
+                            f"is not a key in attention_masks. Available keys: "
+                            f"{sorted(attention_masks.keys())}"
+                        )
+                    ptrr_mask = attention_masks[ptrr_mask_key]
+                else:
+                    ptrr_mask = attention_masks
+                if not isinstance(ptrr_mask, BlockMask):
+                    raise ValueError(
+                        f"PTRRLoadBalancer requires the mask to be a "
+                        f"BlockMask, but got {type(ptrr_mask)}"
+                    )
+                load_balancer = _PTRRLoadBalancer(ptrr_mask, cp_world_size)
+            case _:
+                raise ValueError(
+                    f"Invalid load_balancer_type '{load_balancer_type}'. "
+                    f"Must be one of: 'headtail', 'ptrr', or None"
+                )
+
+    inputs = cast(
+        tuple[torch.Tensor, ...],
+        _context_parallel_shard(
+            mesh=cp_mesh,
+            buffers=inputs,
+            seq_dims=seq_dims,
+            load_balancer=load_balancer,
+        ),
+    )
+
+    MASK_Q_SEQ_DIM = 2
+    if attention_masks is not None:
+        assert isinstance(attention_masks, (BlockMask, dict))
+        masks: list[BlockMask] = []
+        for mask in (
+            [attention_masks]
+            if isinstance(attention_masks, BlockMask)
+            else attention_masks.values()
+        ):
+            if not isinstance(mask, BlockMask):
+                raise ValueError(
+                    "Context parallelism can only shard BlockMask attention "
+                    f"masks, got {type(mask).__name__} in the mask dict."
+                )
+            masks.append(mask)
+        sharded_masks = _context_parallel_shard(
+            mesh=cp_mesh,
+            buffers=masks,
+            seq_dims=(MASK_Q_SEQ_DIM,) * len(masks),
+            load_balancer=load_balancer,
+        )
+        attention_masks = cast(
+            (BlockMask | dict[str, BlockMask]),
+            (
+                sharded_masks[0]
+                if isinstance(attention_masks, BlockMask)
+                else {k: v for k, v in zip(attention_masks.keys(), sharded_masks)}
+            ),
+        )
+
+    return inputs, attention_masks

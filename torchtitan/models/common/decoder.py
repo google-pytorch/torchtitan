@@ -353,7 +353,8 @@ class Decoder(BaseModel):
         self,
         input_dict: dict[str, Any],
         *,
-        parallelism_context: ParallelismContext,
+        parallelism_context: ParallelismContext | None = None,
+        parallel_dims: ParallelismContext | None = None,
         parallelism: ParallelismConfig,
         max_num_documents: int | None = None,
         max_context_length: int | None = None,
@@ -365,6 +366,9 @@ class Decoder(BaseModel):
     ]:
         """Build masks (flex/varlen), CP-shard, SPMD-wrap, and return the batch."""
         del kwargs
+        if parallelism_context is None:
+            assert parallel_dims is not None
+            parallelism_context = parallel_dims
         positions = input_dict.get("positions", None)
         padding_mask = input_dict.get("padding_mask", None)
         if positions is not None:
@@ -405,6 +409,26 @@ class Decoder(BaseModel):
         """Prepare attention metadata and shard model inputs for CP."""
         from torchtitan.distributed import context_parallel
         from torchtitan.models.common.cp_attention import CPInnerAttention
+
+        inner_attention = self.config.first_full_attention_backend
+        first_owner = (
+            inner_attention._owner if inner_attention is not None else None
+        )
+        if first_owner is not None and hasattr(first_owner, "cp_shard"):
+            lb = parallelism.context_parallel_load_balancer
+            if isinstance(lb, context_parallel.HeadTailCPLoadBalancer.Config):
+                lb = "headtail"
+            elif isinstance(
+                lb, context_parallel.PTRRFlexAttentionCPLoadBalancer.Config
+            ):
+                lb = "ptrr"
+            return first_owner.cp_shard(
+                input_dict,
+                input_shardings,
+                parallelism_context.get_mesh("cp"),
+                lb,
+                getattr(parallelism, "context_parallel_ptrr_mask_key", None),
+            )
 
         load_balancer_config = parallelism.context_parallel_load_balancer
         load_balancer = (

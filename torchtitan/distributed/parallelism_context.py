@@ -166,11 +166,9 @@ class ParallelismContext:
     def from_config(
         cls,
         parallelism_config: ParallelismConfig,
-        topology: DistributedTopology | int,
+        topology: DistributedTopology,
     ) -> ParallelismContext:
         """Construct the parallelism context from config and topology."""
-        if isinstance(topology, int):
-            topology = DistributedTopology(world_size=topology)
         return cls(
             dp_replicate=parallelism_config.data_parallel_replicate_degree,
             dp_shard=parallelism_config.data_parallel_shard_degree,
@@ -654,4 +652,7 @@ class ParallelismContext:
         return self.tp * (self.cp * 2)
 
 
+# Fork divergence from upstream pytorch/torchtitan: the TPU lane still uses the
+# pre-#4905 name; keep the alias (and ``torchtitan.distributed.parallel_dims``)
+# until it is renamed.
 ParallelDims = ParallelismContext

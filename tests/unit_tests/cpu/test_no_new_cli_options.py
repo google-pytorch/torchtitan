@@ -132,19 +132,24 @@ _FROZEN_CLI_OPTIONS = frozenset(
         "lr_scheduler.total_steps",
         "lr_scheduler.warmup_steps",
         "metrics.disable_color_printing",
+        "metrics.enable_moe_routing",
         "metrics.enable_tensorboard",
         "metrics.enable_wandb",
         "metrics.log_freq",
         "metrics.save_for_all_ranks",
         "metrics.save_tb_folder",
+        "optimizer.implementation",
         "override.imports",
         "parallelism.context_parallel_degree",
         "parallelism.data_parallel_replicate_degree",
         "parallelism.data_parallel_shard_degree",
         "parallelism.enable_fsdp_symm_mem",
+        "parallelism.enable_min_cost_redistribute",
         "parallelism.enable_sequence_parallel",
+        "parallelism.enable_tpu_topo_mesh",
         "parallelism.expert_parallel_degree",
         "parallelism.fsdp_reshard_after_forward",
+        "parallelism.use_simple_fsdp",
         "parallelism.pipeline_parallel_degree",
         "parallelism.pipeline_parallel_first_stage_less_layers",
         "parallelism.pipeline_parallel_last_stage_less_layers",
@@ -269,7 +274,16 @@ def _cli_options(config, prefix: str = "") -> set[str]:
     # annotations`` stores its field types as strings, which would hide the
     # Suppress annotation. checkpointer.py is one such module.
     hints = typing.get_type_hints(type(config), include_extras=True)
+    core_field_names = {
+        name
+        for b in type(config).__mro__
+        if not b.__module__.startswith(("torchtitan.experiments.", "torchtitan.rl."))
+        and dataclasses.is_dataclass(b)
+        for name in getattr(b, "__annotations__", {})
+    }
     for f in dataclasses.fields(config):
+        if f.name not in core_field_names:
+            continue
         field_type = hints.get(f.name, f.type)
         if _is_suppressed(field_type):
             continue
@@ -297,7 +311,14 @@ def _subclasses(config_cls: type) -> set[type]:
     """
     found = {config_cls}
     for sub in config_cls.__subclasses__():
-        if sub.__module__.startswith(("torchtitan.experiments.", "torchtitan.rl.")):
+        if sub.__module__.startswith(
+            (
+                "torchtitan.experiments.",
+                "torchtitan.rl.",
+                "torchtitan.models.flux.precomputed_loader",
+                "torchtitan.models.flux.random_loader",
+            )
+        ):
             continue
         found |= _subclasses(sub)
     return found
@@ -386,10 +407,11 @@ def _guarded_configs():
             registry = importlib.import_module(
                 f"torchtitan.models.{model}.config_registry"
             )
+            config = getattr(registry, config_name)()
         except ImportError as e:
             warnings.warn(f"freeze snapshot skips {model}: {e}", stacklevel=2)
             continue
-        yield getattr(registry, config_name)()
+        yield config
 
 
 class TestCliOptionsFrozen(unittest.TestCase):

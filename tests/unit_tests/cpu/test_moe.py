@@ -291,7 +291,11 @@ class TestMoE(unittest.TestCase):
                 hidden_dim=8,
                 num_experts=num_experts,
                 top_k=top_k,
-                param_init={},
+                param_init={
+                "w1_EFD": nn.init.zeros_,
+                "w2_EDF": nn.init.zeros_,
+                "w3_EFD": nn.init.zeros_,
+            },
                 comm_backend="standard",
             ),
         ).build()
@@ -686,8 +690,14 @@ class TestMoE(unittest.TestCase):
         )
         self.assertEqual(tp_type(routed.sharding_config.out_src_shardings), spmd.R)
         self.assertIsNone(routed.sharding_config.out_dst_shardings)
-        self.assertIsNone(routed.w13.sharding_config)
-        self.assertIsNone(routed.w2.sharding_config)
+        # Fork: EP-disabled routed experts carry replicated dense placements so
+        # their weights are DTensors under spmd_types FSDP (dp_mesh_dims),
+        # rather than upstream's None (plain tensors).
+        for grouped in (routed.w13, routed.w2):
+            placement = grouped.sharding_config.state_shardings["weight"]
+            self.assertEqual(tp_type(placement), spmd.R)
+            self.assertIsNone(grouped.sharding_config.in_src_shardings)
+            self.assertIsNone(grouped.sharding_config.out_src_shardings)
 
     def test_padding_mask_generic_ep_dispatcher_error(self):
         num_experts = 2
@@ -707,7 +717,11 @@ class TestMoE(unittest.TestCase):
                 hidden_dim=8,
                 num_experts=num_experts,
                 top_k=top_k,
-                param_init={},
+                param_init={
+                "w1_EFD": nn.init.zeros_,
+                "w2_EDF": nn.init.zeros_,
+                "w3_EFD": nn.init.zeros_,
+            },
                 comm_backend="standard",
             ),
         )
@@ -735,6 +749,116 @@ class TestMoE(unittest.TestCase):
         self.assertNotIn("tpu_config", msg)
         self.assertNotIn("Ring-of-Experts", msg)
         self.assertNotIn("transport", msg)
+
+    def test_set_moe_sharding_config_ep_off_replicated_inner_experts(self):
+        moe_config = make_moe_config(
+            num_experts=4,
+            router=make_router_config(
+                dim=16,
+                num_experts=4,
+                gate_param_init={"weight": nn.init.zeros_},
+                score_func=Sigmoid.Config(),
+                top_k=2,
+            ),
+            routed_experts=make_routed_experts_config(
+                dim=16,
+                hidden_dim=8,
+                num_experts=4,
+                top_k=2,
+                param_init={
+                "w1_EFD": nn.init.zeros_,
+                "w2_EDF": nn.init.zeros_,
+                "w3_EFD": nn.init.zeros_,
+            },
+                comm_backend="standard",
+            ),
+        )
+        set_moe_sharding_config(moe_config, enable_ep=False, enable_sp=False)
+        # Upstream's routed experts are the ``w13`` / ``w2`` GroupedLinears.
+        for grouped in (moe_config.routed_experts.w13, moe_config.routed_experts.w2):
+            state_shardings = grouped.sharding_config.state_shardings
+            self.assertEqual(set(state_shardings), {"weight"})
+            self.assertEqual(
+                _per_axis_types(state_shardings["weight"]),
+                {
+                    MeshAxisName.DP: spmd.R,
+                    MeshAxisName.CP: spmd.R,
+                    MeshAxisName.TP: spmd.R,
+                },
+            )
+
+    def test_gpt_oss_debug_model_parallelizes_with_ep1(self):
+        import torch.distributed as dist
+        from torch.distributed.tensor import DTensor
+        from torchtitan.distributed.parallelism_context import (
+            DistributedTopology,
+            ParallelismContext,
+        )
+        from torchtitan.models.gpt_oss.config_registry import gpt_oss_debugmodel
+
+        cfg = gpt_oss_debugmodel(seq_len=32)
+        created_group = not dist.is_initialized()
+        if created_group:
+            dist.init_process_group(
+                "gloo", store=dist.HashStore(), rank=0, world_size=1
+            )
+        try:
+            parallelism_context = ParallelismContext.from_config(
+                cfg.parallelism, DistributedTopology(world_size=1)
+            )
+            parallelism_context.build_mesh()
+            cfg.model.update_from_config(config=cfg)
+            with torch.device("meta"):
+                model = cfg.model.build()
+            model = model.parallelize(
+                parallelism_context=parallelism_context,
+                training=cfg.training,
+                parallelism=cfg.parallelism,
+                compile_config=cfg.compile,
+                ac_config=cfg.activation_checkpoint,
+                dump_folder="",
+            )
+            routed = model.layers["0"].moe.routed_experts
+            for grouped in (routed.w13, routed.w2):
+                self.assertIsInstance(grouped.weight, DTensor)
+                self.assertIsInstance(grouped.bias, DTensor)
+        finally:
+            if created_group:
+                dist.destroy_process_group()
+
+    def test_routed_experts_init_states_skips_buffer_when_ep_mesh_is_none(self):
+        from torchtitan.models.common.moe import RoutedExperts
+        from torchtitan.models.common.token_dispatcher import (
+            DeepEPTokenDispatcher,
+            HybridEPTokenDispatcher,
+        )
+
+        DeepEPTokenDispatcher.init_buffer(SimpleNamespace(ep_mesh=None))
+        HybridEPTokenDispatcher.init_buffer(SimpleNamespace(ep_mesh=None))
+
+        cfg = make_routed_experts_config(
+            dim=16,
+            hidden_dim=32,
+            num_experts=4,
+            top_k=2,
+            param_init={
+                "w1_EFD": nn.init.zeros_,
+                "w2_EDF": nn.init.zeros_,
+                "w3_EFD": nn.init.zeros_,
+            },
+            comm_backend="standard",
+        )
+        routed = RoutedExperts(cfg)
+        init_buf = mock.MagicMock()
+        routed.token_dispatcher.init_buffer = init_buf
+        with mock.patch.object(
+            type(routed.token_dispatcher),
+            "ep_mesh",
+            new_callable=mock.PropertyMock,
+            return_value=None,
+        ):
+            routed.init_states()
+        init_buf.assert_not_called()
 
 
 if __name__ == "__main__":

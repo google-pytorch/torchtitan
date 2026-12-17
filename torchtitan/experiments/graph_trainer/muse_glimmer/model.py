@@ -19,7 +19,15 @@ class GraphTrainerMuseGlimmerModel(GraphTrainerModel, MuseGlimmerModel):
     def __init__(self, config: Config):
         super().__init__(config)
 
-    def parallelize(self, *, parallelism_context, **kwargs):
+    def parallelize(
+        self,
+        *,
+        parallelism_context=None,
+        parallel_dims=None,
+        **kwargs,
+    ):
+        if parallelism_context is None:
+            parallelism_context = parallel_dims
         if parallelism_context.cp_enabled:
             raise ValueError(
                 "Context parallelism is not supported for GraphTrainer MuseGlimmer."

@@ -348,6 +348,39 @@ class TestGemma4MoEPaddingMaskSharding(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "skip_padding_tokens"):
       moe_config.build()
 
+  def test_gemma4_moe_forward_calls_tp_helpers(self):
+    from unittest import mock
+
+    model_config = gemma4_moe_testmodel().model
+    moe_config = next(
+        layer.moe for layer in model_config.layers if layer.moe is not None
+    )
+    moe = moe_config.build()
+    x = torch.randn(2, 4, moe.router.gate.in_features)
+    mask = torch.ones(2, 4, dtype=torch.bool)
+    with (
+        mock.patch.object(
+            moe,
+            "_maybe_shard_routed_branch_inputs_across_tp",
+            wraps=moe._maybe_shard_routed_branch_inputs_across_tp,
+        ) as mock_shard,
+        mock.patch.object(
+            moe,
+            "_maybe_zero_fill_routed_output_to_tp_partial",
+            wraps=moe._maybe_zero_fill_routed_output_to_tp_partial,
+        ) as mock_zero,
+        mock.patch.object(
+            moe,
+            "_maybe_all_reduce_moe_output_across_tp",
+            wraps=moe._maybe_all_reduce_moe_output_across_tp,
+        ) as mock_reduce,
+    ):
+      out = moe(x, padding_mask_T=mask)
+    self.assertEqual(out.shape, x.shape)
+    mock_shard.assert_called_once()
+    mock_zero.assert_called_once()
+    mock_reduce.assert_called_once()
+
   def test_dense_blocks_declare_no_padding_mask_sharding(self):
     model_config = gemma4_debugmodel().model
     set_gemma4_sharding_config(model_config, enable_sp=True, enable_ep=False)

@@ -1877,6 +1877,8 @@ class TestCheckpointManagerEMAResumeFlexibility(unittest.TestCase):
         folder = os.path.join(self.base_temp_dir, "ckpt")
         model = nn.Linear(2, 2)
         manager, ema = self._build_manager(folder, model, with_ema=True)
+        with torch.no_grad():
+            model.weight.add_(1.0)
         ema.step(1)
         manager.save(curr_step=1)
         manager.close()
@@ -1899,6 +1901,8 @@ class TestCheckpointManagerEMAResumeFlexibility(unittest.TestCase):
         folder = os.path.join(self.base_temp_dir, "ckpt")
         model = nn.Linear(2, 2)
         manager, ema = self._build_manager(folder, model, with_ema=True)
+        with torch.no_grad():
+            model.weight.add_(1.0)
         ema.step(1)
         manager.save(curr_step=1)
         manager.close()

@@ -786,6 +786,17 @@ class TestMoE(unittest.TestCase):
                     MeshAxisName.TP: spmd.R,
                 },
             )
+        # Fork ``inner_experts`` branch also receives replicated placements.
+        from torchtitan.models.common.moe import GroupedExperts
+
+        moe_config.routed_experts.inner_experts = GroupedExperts.Config(
+            dim=16, hidden_dim=8, num_experts=4
+        )
+        set_moe_sharding_config(moe_config, enable_ep=False, enable_sp=False)
+        inner_shardings = (
+            moe_config.routed_experts.inner_experts.sharding_config.state_shardings
+        )
+        self.assertEqual(set(inner_shardings), {"w1_EFD", "w2_EDF", "w3_EFD"})
 
     def test_gpt_oss_debug_model_parallelizes_with_ep1(self):
         import torch.distributed as dist

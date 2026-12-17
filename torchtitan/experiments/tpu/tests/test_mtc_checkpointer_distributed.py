@@ -574,6 +574,17 @@ class MTCConfigValidationTest(parameterized.TestCase):
       self.assertFalse(mtc_enabled)
       self.assertIsNotNone(disabled_cfg.checkpointer)
 
+  def test_mtc_init_accepts_ema_kwarg(self):
+    """MTCCheckpointManager.__init__ accepts ema=None and forwards to CheckpointManager."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      mgr = _build_mtc_manager(
+          pathlib.Path(tmpdir), world_size=1, rank=0, local_world_size=1
+      )
+      try:
+        self.assertIsInstance(mgr, mtc_dcp.MTCCheckpointManager)
+      finally:
+        mgr.close()
+
 
 class MTCTopologyTest(parameterized.TestCase):
   """Tests for Multi-Tier Checkpointing HSDP topology derivation."""

@@ -614,7 +614,8 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 # All-reduce HSDP replicas only with the final accumulated gradient.
                 for model_part in self.model_parts:
                     fsdp_root = cast(FSDPModule, model_part)
-                    # Fork: TPU simple-FSDP models are not FSDPModules.
+                    # Fork divergence from upstream pytorch/torchtitan: TPU
+                    # SimpleFSDP models are not FSDPModules.
                     if hasattr(fsdp_root, "set_requires_all_reduce"):
                         fsdp_root.set_requires_all_reduce(is_last_accumulation_step)
 

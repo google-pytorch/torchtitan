@@ -45,7 +45,8 @@ logger = logging.getLogger(__name__)
 def prepare_model_config(
     config: "Trainer.Config", *, dp_degree: int | None = None
 ) -> None:
-    """Fork: run the model config's runtime hooks after ``set_sharding_``.
+    """Fork divergence from upstream pytorch/torchtitan: run the model config's
+    runtime hooks after ``set_sharding_``.
 
     Upstream #4908 removed ``Model.Config.update_from_config``; sharding is now
     set by ``set_sharding_`` and everything else is decided in the recipe. The

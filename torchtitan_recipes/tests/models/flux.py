@@ -45,6 +45,8 @@ from torchtitan.models.flux.utils import (
 )
 from torchtitan.models.flux.validate import FluxValidator
 from torchtitan.observability.metrics import MetricsProcessor
+from torchtitan.experiments.tpu.components.datasets import TPUGrainDataLoader
+from torchtitan.experiments.tpu.tpu_job_config import TPUConfig
 
 # NOTE: Flux needs `img_size` in both `dataset.processor` and to define the `seq_len` of the model
 # There two utils are created to take the img_size defined once in the config.
@@ -80,6 +82,7 @@ def flux_debugmodel() -> FluxTrainer.Config:
         encoder=FluxEncoderConfig(
             autoencoder_path="assets/hf/FLUX.1-dev/ae.safetensors",
         ),
+        tpu_config=TPUConfig(eager_mode="DEFER_AND_FUSE"),
         metrics=MetricsProcessor.Config(log_freq=1),
         model=build_model_config("flux-debug"),
         optim=Optim.Config(
@@ -98,8 +101,8 @@ def flux_debugmodel() -> FluxTrainer.Config:
             steps=10,
             disable_cuda_graphs=True,
         ),
-        dataloader=GrainDataLoader.Config(
-            dataset=training_dataset,
+        dataloader=TPUGrainDataLoader.Config(
+            dataset="cc12m-test",
             collator=FluxCollator.Config(),
             streaming_shuffle_buffer_size=128,
         ),

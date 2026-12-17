@@ -663,7 +663,79 @@ def _671b(
     )
 
 
+def _testmodel(
+    attn_backend: str,
+    num_mtp_layers: int = 0,
+    *,
+    seq_len: int,
+) -> DeepSeekV3Model.Config:
+    dim = 16
+    n_layers = 2
+    vocab_size = 2048
+    n_heads = 8
+    moe_hidden_dim = 16
+    num_shared_experts = 2
+    dense_hidden_dim = 16
+    rope_dim = 16
+    num_experts = 4
+    n_dense_layers = 1
+
+    layers = _build_dsv3_layers(
+        n_layers=n_layers,
+        n_dense_layers=n_dense_layers,
+        dim=dim,
+        n_heads=n_heads,
+        q_lora_rank=0,
+        kv_lora_rank=16,
+        qk_nope_head_dim=16,
+        qk_rope_head_dim=rope_dim,
+        v_head_dim=16,
+        mscale=0.70,
+        dense_hidden_dim=dense_hidden_dim,
+        moe_hidden_dim=moe_hidden_dim,
+        num_experts=num_experts,
+        num_shared_experts=num_shared_experts,
+        router_top_k=3,
+        router_score_func=Sigmoid.Config(),
+        router_route_norm=True,
+        aux_loss_coeff=1e-3,
+        attn_backend=attn_backend,
+        rope=ComplexRoPE.Config(
+            dim=rope_dim,
+            max_context_length=seq_len,
+            theta=10000.0,
+            scaling="yarn",
+            rope_factor=40.0,
+            beta_fast=32.0,
+            beta_slow=1.0,
+            original_seq_len=4096,
+        ),
+    )
+    return DeepSeekV3Model.Config(
+        vocab_size=vocab_size,
+        max_context_length=seq_len,
+        dim=dim,
+        tok_embeddings=Embedding.Config(
+            num_embeddings=vocab_size, embedding_dim=dim, param_init=_EMBEDDING_INIT
+        ),
+        norm=RMSNorm.Config(normalized_shape=dim, eps=1e-6, param_init=_NORM_INIT),
+        lm_head=Linear.Config(
+            in_features=dim,
+            out_features=vocab_size,
+            param_init=_output_linear_init(dim),
+        ),
+        layers=layers,
+        mtp_layers=_build_mtp_layers(
+            # pyrefly: ignore [bad-argument-type]
+            layers[-1],
+            dim=dim,
+            num_mtp_layers=num_mtp_layers,
+        ),
+    )
+
+
 MODEL_FLAVORS = {
+    "testmodel": (_testmodel, 16384),
     "debugmodel": (_debugmodel, 16384),
     "16B": (_16b, 16384),
     "236B": (_236b, 16384),

@@ -50,7 +50,7 @@ def transformers_modeling_backend_debugmodel(
     )
     return Trainer.Config(
         loss=CrossEntropyLoss.Config(global_vocab_size=model_config.vocab_size),
-        hf_assets_path="./tests/assets/tokenizer",
+        hf_assets_path="tests/assets/tokenizer",
         debug=DebugConfig(print_config=True, deterministic=deterministic),
         model=model_config,
         profiler=Profiler.Config(profile_freq=5),
@@ -109,7 +109,7 @@ def transformers_modeling_backend_debugmodel_moe(
     )
     return Trainer.Config(
         loss=CrossEntropyLoss.Config(global_vocab_size=model_config.vocab_size),
-        hf_assets_path="./tests/assets/tokenizer",
+        hf_assets_path="tests/assets/tokenizer",
         debug=DebugConfig(print_config=True, deterministic=deterministic),
         model=model_config,
         profiler=Profiler.Config(profile_freq=5),
@@ -158,7 +158,7 @@ def transformers_modeling_backend_sft_debugmodel(
     )
     return Trainer.Config(
         loss=CrossEntropyLoss.Config(global_vocab_size=model_config.vocab_size),
-        hf_assets_path="./tests/assets/tokenizer",
+        hf_assets_path="tests/assets/tokenizer",
         model=model_config,
         tokenizer=HFBackendTokenizer.Config(),
         optim=Optim.Config(

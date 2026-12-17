@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import torch
@@ -60,6 +61,7 @@ class Optim(Configurable):
         parallelism_context: ParallelismContext,
         training_steps: int,
         pp_has_last_stage: bool,
+        post_optimizer_build: Callable[[OptimizersContainer], None] | None = None,
     ) -> None:
         self.config = config
         self.parallelism_context = parallelism_context
@@ -83,6 +85,11 @@ class Optim(Configurable):
             model_parts=model_parts,
             enable_cuda_graph=enable_cuda_graph,
         )
+        # Fork divergence from upstream pytorch/torchtitan: allow TPU engines to
+        # register model optimizer hooks and split param groups by mesh before
+        # lr_schedulers are constructed (LambdaLR sizes base_lrs per group).
+        if post_optimizer_build is not None:
+            post_optimizer_build(self.optimizers)
         self.lr_schedulers = config.lr_scheduler.build(
             optimizers=self.optimizers,
             training_steps=training_steps,
@@ -112,14 +119,30 @@ class Optim(Configurable):
             self.ema.step(current_step)
         return grad_norm
 
-    def _update(self, loss: torch.Tensor) -> torch.Tensor:
-        """Clip gradients, check loss and gradient norm, then update parameters."""
-        grad_norm = dist_utils.clip_grad_norm_(
+    def clip_grad_norm(self) -> torch.Tensor:
+        """Clip gradients and return the total norm.
+
+        Fork divergence from upstream pytorch/torchtitan: hook replaced by TPU
+        engines with a compiled DTensor-aware gradient norm.
+        """
+        return dist_utils.clip_grad_norm_(
             self.parameters,
             self.config.max_norm,
             foreach=True,
             pp_mesh=self.parallelism_context.get_optional_mesh("pp"),
             ep_enabled=self.parallelism_context.ep_enabled,
+        )
+
+    def _update(self, loss: torch.Tensor) -> torch.Tensor:
+        """Clip gradients, check loss and gradient norm, then update parameters."""
+        # Fork divergence from upstream pytorch/torchtitan: looked up
+        # defensively because upstream's unit tests drive this method on
+        # SimpleNamespace stubs.
+        clip_grad_norm = getattr(self, "clip_grad_norm", None)
+        grad_norm = (
+            clip_grad_norm()
+            if clip_grad_norm is not None
+            else Optim.clip_grad_norm(self)
         )
         loss_is_finite = torch.isfinite(loss).all().to(torch.int32)
         if not self.parallelism_context.pp_enabled or self.pp_has_last_stage:

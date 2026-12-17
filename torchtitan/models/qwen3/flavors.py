@@ -26,6 +26,7 @@ from torchtitan.models.common import (
 )
 from torchtitan.models.common.config_utils import (
     get_attention_config,
+    make_aux_loss_config,
     make_ffn_config,
     make_gqa_config,
     make_moe_config,
@@ -140,6 +141,8 @@ def _build_qwen3_moe_layers(
     top_k: int,
     attn_backend: str,
     rope: RoPE.Config,
+    load_balance_coeff: float | None = 1e-3,
+    global_aux_loss_coeff: float | None = None,
 ) -> list[TransformerBlock.Config]:
     """Build per-layer configs for MoE Qwen3 models."""
     inner_attention = get_attention_config(attn_backend)
@@ -164,6 +167,7 @@ def _build_qwen3_moe_layers(
                 ),
                 moe=make_moe_config(
                     num_experts=num_experts,
+                    load_balance_coeff=load_balance_coeff,
                     router=make_router_config(
                         dim=dim,
                         num_experts=num_experts,
@@ -182,6 +186,13 @@ def _build_qwen3_moe_layers(
                 ),
             )
         )
+    if global_aux_loss_coeff is not None:
+        # Qwen's global-batch load-balance loss (MoELoadBalanceAuxLoss
+        # batch_wise), not make_moe_config's microbatch-wise loss.
+        for layer in layers:
+            layer.moe.router.aux_loss = make_aux_loss_config(
+                type="batch_wise", coeff=global_aux_loss_coeff, top_k=top_k
+            )
     return layers
 
 
@@ -490,6 +501,8 @@ def _30b_a3b(
     attn_backend: str,
     *,
     seq_len: int,
+    load_balance_coeff: float | None = 1e-3,
+    global_aux_loss_coeff: float | None = None,
 ) -> Qwen3Model.Config:
     dim = 2048
     head_dim = 128
@@ -523,7 +536,22 @@ def _30b_a3b(
                 max_context_length=seq_len,
                 theta=1000000.0,
             ),
+            load_balance_coeff=load_balance_coeff,
+            global_aux_loss_coeff=global_aux_loss_coeff,
         ),
+    )
+
+
+def _30b_a3b_global_aux(
+    attn_backend: str,
+    *,
+    seq_len: int,
+) -> Qwen3Model.Config:
+    return _30b_a3b(
+        attn_backend,
+        seq_len=seq_len,
+        load_balance_coeff=None,
+        global_aux_loss_coeff=1e-3,
     )
 
 
@@ -568,7 +596,44 @@ def _235b_a22b(
     )
 
 
+def _testmodel(attn_backend: str, *, seq_len: int) -> Qwen3Model.Config:
+    dim = 128
+    head_dim = 16
+    n_layers = 3
+    vocab_size = 2048
+    return Qwen3Model.Config(
+        vocab_size=vocab_size,
+        max_context_length=seq_len,
+        dim=dim,
+        norm=_qwen3_norm(dim),
+        enable_weight_tying=True,
+        tok_embeddings=Embedding.Config(
+            num_embeddings=vocab_size,
+            embedding_dim=dim,
+            param_init=_EMBEDDING_SKIP_INIT,
+        ),
+        lm_head=Linear.Config(
+            in_features=dim, out_features=vocab_size, param_init=_LINEAR_INIT
+        ),
+        layers=_build_qwen3_layers(
+            n_layers=n_layers,
+            dim=dim,
+            n_heads=8,
+            n_kv_heads=8,
+            head_dim=head_dim,
+            hidden_dim=256,
+            attn_backend=attn_backend,
+            rope=CosSinRoPE.Config(
+                dim=head_dim,
+                max_context_length=seq_len,
+                theta=1000000.0,
+            ),
+        ),
+    )
+
+
 MODEL_FLAVORS = {
+    "testmodel": (_testmodel, 128),
     "debugmodel": (_debugmodel, 4096),
     "0.6B": (_0_6b, 40960),
     "1.7B": (_1_7b, 40960),
@@ -578,6 +643,7 @@ MODEL_FLAVORS = {
     "32B": (_32b, 40960),
     "debugmodel_moe": (_debugmodel_moe, 4096),
     "30B-A3B": (_30b_a3b, 40960),
+    "30B-A3B-global-aux": (_30b_a3b_global_aux, 40960),
     "235B-A22B": (_235b_a22b, 40960),
 }
 

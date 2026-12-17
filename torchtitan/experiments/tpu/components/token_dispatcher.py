@@ -1416,11 +1416,21 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     rank_buf = None
     if holder is not None:
       rank_buf = getattr(holder, "_ep_local_rank", None)
+      # Inside Dynamo (e.g. scan's _hop_compile_and_call under make_fx), x is
+      # a TensorVariable while rank_buf is an outer FakeTensor buffer on holder;
+      # Dynamo lifts the closed-over buffer as a scan input (minimal_fx_tracer
+      # callers must still pass module=, as TpuGraphTrainer does, matching
+      # module_cp_rank in cp_attention.py), and splitting device.type /
+      # device.index avoids Dynamo `device ==` quirks.
       if (
           isinstance(rank_buf, torch.Tensor)
-          and rank_buf.device == x.device
-          and isinstance(rank_buf, torch._subclasses.FakeTensor)
-          == isinstance(x, torch._subclasses.FakeTensor)
+          and rank_buf.device.type == x.device.type
+          and rank_buf.device.index == x.device.index
+          and (
+              torch.compiler.is_compiling()
+              or isinstance(rank_buf, torch._subclasses.FakeTensor)
+              == isinstance(x, torch._subclasses.FakeTensor)
+          )
       ):
         return rank_buf
 

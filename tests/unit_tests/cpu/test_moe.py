@@ -6,6 +6,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import spmd_types as spmd
 
@@ -201,7 +202,11 @@ class TestMoE(unittest.TestCase):
                 hidden_dim=8,
                 num_experts=num_experts,
                 top_k=top_k,
-                param_init={},
+                param_init={
+                "w1_EFD": nn.init.zeros_,
+                "w2_EDF": nn.init.zeros_,
+                "w3_EFD": nn.init.zeros_,
+            },
                 comm_backend="standard",
             ),
         ).build()
@@ -445,7 +450,11 @@ class TestMoE(unittest.TestCase):
                 hidden_dim=8,
                 num_experts=num_experts,
                 top_k=top_k,
-                param_init={},
+                param_init={
+                "w1_EFD": nn.init.zeros_,
+                "w2_EDF": nn.init.zeros_,
+                "w3_EFD": nn.init.zeros_,
+            },
                 comm_backend="standard",
             ),
         )
@@ -453,11 +462,18 @@ class TestMoE(unittest.TestCase):
         # support, is opt-in.
         moe_config.skip_padding_tokens = True
         moe = moe_config.build()
-        moe.routed_experts.token_dispatcher.ep_mesh = object()
 
         x_TD = torch.randn(4, dim)
         padding_mask_T = torch.tensor([False, False, True, True])
-        with self.assertRaises(NotImplementedError) as ctx:
+        with (
+            mock.patch.object(
+                type(moe.routed_experts.token_dispatcher),
+                "ep_mesh",
+                new_callable=mock.PropertyMock,
+                return_value=object(),
+            ),
+            self.assertRaises(NotImplementedError) as ctx,
+        ):
             moe(x_TD, padding_mask_T=padding_mask_T)
 
         msg = str(ctx.exception)
@@ -482,7 +498,11 @@ class TestMoE(unittest.TestCase):
                 hidden_dim=8,
                 num_experts=4,
                 top_k=2,
-                param_init={},
+                param_init={
+                "w1_EFD": nn.init.zeros_,
+                "w2_EDF": nn.init.zeros_,
+                "w3_EFD": nn.init.zeros_,
+            },
                 comm_backend="standard",
             ),
         )
@@ -516,11 +536,10 @@ class TestMoE(unittest.TestCase):
         try:
             parallel_dims = ParallelDims.from_config(cfg.parallelism, 1)
             parallel_dims.build_mesh()
-            cfg.model_spec.model.update_from_config(config=cfg)
+            cfg.model.update_from_config(config=cfg)
             with torch.device("meta"):
-                model = cfg.model_spec.model.build()
-            cfg.model_spec.parallelize_fn(
-                model,
+                model = cfg.model.build()
+            model.parallelize(
                 parallel_dims=parallel_dims,
                 training=cfg.training,
                 parallelism=cfg.parallelism,
@@ -535,6 +554,40 @@ class TestMoE(unittest.TestCase):
         finally:
             if created_group:
                 dist.destroy_process_group()
+
+    def test_routed_experts_init_states_skips_buffer_when_ep_mesh_is_none(self):
+        from torchtitan.models.common.moe import RoutedExperts
+        from torchtitan.models.common.token_dispatcher import (
+            DeepEPTokenDispatcher,
+            HybridEPTokenDispatcher,
+        )
+
+        DeepEPTokenDispatcher.init_buffer(SimpleNamespace(ep_mesh=None))
+        HybridEPTokenDispatcher.init_buffer(SimpleNamespace(ep_mesh=None))
+
+        cfg = make_routed_experts_config(
+            dim=16,
+            hidden_dim=32,
+            num_experts=4,
+            top_k=2,
+            param_init={
+                "w1_EFD": nn.init.zeros_,
+                "w2_EDF": nn.init.zeros_,
+                "w3_EFD": nn.init.zeros_,
+            },
+            comm_backend="standard",
+        )
+        routed = RoutedExperts(cfg)
+        init_buf = mock.MagicMock()
+        routed.token_dispatcher.init_buffer = init_buf
+        with mock.patch.object(
+            type(routed.token_dispatcher),
+            "ep_mesh",
+            new_callable=mock.PropertyMock,
+            return_value=None,
+        ):
+            routed.init_states()
+        init_buf.assert_not_called()
 
 
 if __name__ == "__main__":

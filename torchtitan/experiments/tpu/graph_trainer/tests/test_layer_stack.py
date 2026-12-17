@@ -95,7 +95,7 @@ def _config(registry=model_registry):
     so that stacking is the only difference between them: a stock ``Decoder``
     loops over its layers directly and would ignore the stacks entirely.
     """
-    config = registry("debugmodel", attn_backend="sdpa").model
+    config = registry("debugmodel", attn_backend="sdpa")
     for layer in config.layers:
         layer.attention.rope = dataclasses.replace(
             layer.attention.rope, max_context_length=TOKENS
@@ -927,7 +927,7 @@ class TestStackable(unittest.TestCase):
             )
 
     def _moe_model(self, load_balance_coeff: float | None):
-        config = qwen3_registry("debugmodel_moe", attn_backend="sdpa").model
+        config = qwen3_registry("debugmodel_moe", attn_backend="sdpa")
         for layer in config.layers:
             layer.moe.load_balance_coeff = load_balance_coeff
         with torch.device("meta"):
@@ -1037,7 +1037,7 @@ class TestQwen3(unittest.TestCase):
         )
 
     def _moe_config_with_global_batch_aux_loss(self, coeff):
-        config = qwen3_registry("debugmodel_moe", attn_backend="sdpa").model
+        config = qwen3_registry("debugmodel_moe", attn_backend="sdpa")
         config = dataclasses.replace(config, enable_weight_tying=False)
         for layer in config.layers:
             layer.attention.rope = dataclasses.replace(
@@ -1155,7 +1155,7 @@ class TestDeepSeekV3(unittest.TestCase):
             seq_len=TOKENS,
             attn_backend="sdpa",
             num_mtp_layers=num_mtp_layers,
-        ).model
+        )
         for layer in config.layers:
             if layer.moe is not None:
                 # The recipes run with no balancer and no aux loss
@@ -1314,7 +1314,7 @@ class TestQwen35(unittest.TestCase):
             dist.destroy_process_group()
 
     def _config(self):
-        config = tpu_qwen3_5.model_registry("debugmodel", seq_len=TOKENS).model
+        config = tpu_qwen3_5.model_registry("debugmodel", seq_len=TOKENS)
         config.enable_weight_tying = False
         vocab_size = 256
         config.vocab_size = vocab_size
@@ -1634,7 +1634,7 @@ class TestPeriodicMoePipeline(unittest.TestCase):
         ]
         config = tpu_qwen3_5.model_registry(
             "debugmodel_moe", seq_len=TOKENS, converters=converters
-        ).model
+        )
         config.enable_weight_tying = False
         config.vocab_size = 256
         config.tok_embeddings.num_embeddings = 256

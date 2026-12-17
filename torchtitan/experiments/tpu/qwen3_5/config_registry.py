@@ -1,7 +1,6 @@
 """TPU configuration registry for Qwen3.5 (Dense and MoE) models."""
 
 import copy
-import os
 from typing import Literal, TypeVar
 
 from torchtitan.components.checkpointer.dcp import CheckpointManager
@@ -961,8 +960,9 @@ def qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark() -> (
   return cfg
 
 
-# Runtime switches of the scan stack for the 397B 4K scan recipes, applied with
-# `os.environ.setdefault` so a value set in the launch environment wins.
+# Runtime switches of the scan stack for the 397B 4K scan recipes, exported via
+# `config.env_vars` (`tpu_flags.apply_tpu_flags` uses `setdefault`, so a value
+# set in the launch environment wins).
 _397B_4K_SCAN_ENV = {
     # 2-microbatch pure-SparseCore || pure-TensorCore MoE pipeline (#297/#316)
     # with bidirectional phase barriers.
@@ -1015,10 +1015,8 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
   20.8% MFU, 45.0 GiB HBM (earlier baseline with the layer scheduler on,
   separate w1/w3, and without Splash save or Dual-SC).
   """
-  for key, value in _397B_4K_SCAN_ENV.items():
-    os.environ.setdefault(key, value)
-
   cfg = qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark()
+  cfg.env_vars = tpu_flags.merge_flags(cfg.env_vars, _397B_4K_SCAN_ENV)
   cfg.parallelism.fsdp_reshard_after_forward = "always"
   cfg.compile = TpuGraphTrainerCompileConfig(
       enable=True,
@@ -1046,13 +1044,11 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
   cfg.tpu_config.ep_chunk_dw_fp32 = False
   cfg.tpu_config.ep_scale_before_down_proj = True
   cfg.optimizer.implementation = "fused"
-  for _, experts, _, _ in cfg.model_spec.model.traverse(
-      TpuGroupedExperts.Config
-  ):
+  for _, experts, _, _ in cfg.model.traverse(TpuGroupedExperts.Config):
     experts.use_kernel_native_weight_layout = True
     experts.use_gmm_v2 = True
     experts.use_fused_w13 = True
-  for _, dispatcher, _, _ in cfg.model_spec.model.traverse(
+  for _, dispatcher, _, _ in cfg.model.traverse(
       TpuAllToAllTokenDispatcher.Config
   ):
     dispatcher.fuse_route_score_backward = False
@@ -1085,9 +1081,7 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   """
   cfg = _qwen35_moe_397b_4k_ep16_scan()
   cfg.debug.moe_force_load_balance = True
-  for _, router, _, _ in cfg.model_spec.model.traverse(
-      TokenChoiceTopKRouter.Config
-  ):
+  for _, router, _, _ in cfg.model.traverse(TokenChoiceTopKRouter.Config):
     router._debug_force_load_balance = True  # pylint: disable=protected-access
   return cfg
 

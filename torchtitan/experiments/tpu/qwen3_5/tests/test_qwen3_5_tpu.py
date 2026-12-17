@@ -2652,19 +2652,15 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
 
   def test_397b_4k_recipe(self):
     """The 397B 4K recipe: scan stack, kernels, routing and env knobs."""
-    with mock.patch.dict(os.environ):
-      for key in config_registry._397B_4K_SCAN_ENV:
-        os.environ.pop(key, None)
-      # A value set in the launch environment wins over the recipe's default.
-      os.environ["TT_SCAN_MOE_PIPELINE"] = "0"
-      cfg = config_registry._qwen35_moe_397b_4k_ep16_scan()
-      for key, value in config_registry._397B_4K_SCAN_ENV.items():
-        expected = "0" if key == "TT_SCAN_MOE_PIPELINE" else value
-        self.assertEqual(os.environ[key], expected, msg=key)
-      bal = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
+    cfg = config_registry._qwen35_moe_397b_4k_ep16_scan()
+    for key, value in config_registry._397B_4K_SCAN_ENV.items():
+      self.assertEqual(cfg.env_vars[key], value, msg=key)
+    bal = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
 
     sc_flags = config_registry.qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark()
-    self.assertEqual(cfg.model_spec.flavor, "397B-A17B")
+    reference = qwen3_5_tpu.model_registry("397B-A17B")
+    self.assertEqual(cfg.model.dim, reference.dim)
+    self.assertLen(cfg.model.layers, 60)
     self.assertEqual(cfg.training.max_context_length, 4096)
     self.assertEqual(cfg.training.num_tokens_per_microbatch_per_dp_rank, 8192)
     self.assertEqual(cfg.parallelism.expert_parallel_degree, 16)
@@ -2699,14 +2695,14 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     ] = "65536"
     self.assertEqual(cfg.libtpu_init_flags, expected_flags)
     experts = [
-        e for _, e, _, _ in cfg.model_spec.model.traverse(TpuGroupedExperts.Config)
+        e for _, e, _, _ in cfg.model.traverse(TpuGroupedExperts.Config)
     ]
     self.assertNotEmpty(experts)
     for e in experts:
       self.assertTrue(e.use_gmm_v2)
       self.assertTrue(e.use_kernel_native_weight_layout)
       self.assertTrue(e.use_fused_w13)
-    for _, dispatcher, _, _ in cfg.model_spec.model.traverse(
+    for _, dispatcher, _, _ in cfg.model.traverse(
         TpuAllToAllTokenDispatcher.Config
     ):
       self.assertFalse(dispatcher.fuse_route_score_backward)
@@ -2715,7 +2711,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertTrue(bal.debug.moe_force_load_balance)
     routers = [
         r
-        for _, r, _, _ in bal.model_spec.model.traverse(
+        for _, r, _, _ in bal.model.traverse(
             TokenChoiceTopKRouter.Config
         )
     ]

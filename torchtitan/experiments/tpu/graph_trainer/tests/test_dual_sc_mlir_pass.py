@@ -1142,7 +1142,9 @@ class DualScLayoutPinTest(unittest.TestCase):
         )
 
       jax_text = (
-          jax.jit(_constrain).lower(jnp.zeros(shape, jnp.bfloat16)).as_text()
+          jax.jit(_constrain)
+          .lower(jax.ShapeDtypeStruct(shape, jnp.bfloat16))
+          .as_text()
       )
       jax_line = next(
           ln.strip()
@@ -1172,4 +1174,9 @@ class DualScLayoutPinTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-  unittest.main()
+  try:
+    from absl.testing import absltest  # pylint: disable=g-import-not-at-top
+  except ImportError:
+    unittest.main()
+  else:
+    absltest.main()

@@ -919,7 +919,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         "no AC": (None, 1),
         "FullAC": (FullActivationRematConfig(), 2),
         "SelectiveAC": (DefaultActivationRematConfig(), 2),
-        "TPUSelectiveAC": (TPUDefaultActivationRematConfig(), 2),
+        "TPUSelectiveAC": (TPUSelectiveAC.Config(), 2),
     }
     for name, (ac_config, want_runs) in policies.items():
       with self.subTest(policy=name):
@@ -996,7 +996,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       return q, k, v, g, torch.sigmoid(torch.randn(*shape))
 
     torch.manual_seed(0)
-    for ac_config in (DefaultActivationRematConfig(), TPUDefaultActivationRematConfig()):
+    for ac_config in (DefaultActivationRematConfig(), TPUSelectiveAC.Config()):
       with self.subTest(policy=type(ac_config).__qualname__):
         counts = [
             saved_tensors(

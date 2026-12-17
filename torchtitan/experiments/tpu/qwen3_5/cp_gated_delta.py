@@ -79,7 +79,7 @@ from torchtitan.models.common.linear import (
     RowParallelLinear,
 )
 from torchtitan.models.qwen3_5.gdn import GatedDeltaNet
-from torchtitan.protocols.module import Module
+from torchtitan.models.base.module import Module
 
 __all__ = [
     "CPTpuGatedDeltaNet",

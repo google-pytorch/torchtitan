@@ -27,7 +27,7 @@ import sys
 import types
 from typing import Any
 
-from torchtitan.protocols.model import BaseModel
+from torchtitan.models.base.model import BaseModel
 
 
 def tpu_parallelize_fn(model: BaseModel) -> Callable[..., Any] | None:

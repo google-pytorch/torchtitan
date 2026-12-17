@@ -3007,7 +3007,7 @@ class TestPipelineBarrierDispatch(unittest.TestCase):
         self.assertIs(out_normed, normed)
 
 
-@patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+@patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
 class TestScanEpLoadStats(unittest.TestCase):
     """Layer-scan parity for ``log_required_ep_capacity_factor``."""
 

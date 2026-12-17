@@ -75,7 +75,8 @@ def configure_deepseek_v3_simple_fsdp_shard_dims(
 def parallelize_deepseekv3(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims,
+    parallel_dims: torchtitan.distributed.ParallelDims | None = None,
+    parallelism_context: torchtitan.distributed.ParallelDims | None = None,
     training: torchtitan.config.TrainingConfig,
     parallelism: ParallelismConfig,
     compile_config: torchtitan.config.CompileConfig,
@@ -93,20 +94,25 @@ def parallelize_deepseekv3(
 
   Args:
     model: The ``DeepSeekV3Model`` to parallelize (may be on meta device).
-    parallel_dims: Parallel dimensions for this run.
-    training: Training config (mixed-precision dtypes).
-    parallelism: Parallelism config; ``use_simple_fsdp`` selects SimpleFSDP
-      instead of FSDP2.
-    compile_config: ``torch.compile`` config.
+    parallel_dims: Distributed mesh / parallelism dimensions (legacy alias).
+    parallelism_context: Distributed mesh / parallelism context.
+    training: Training config.
+    parallelism: Parallelism config.
+    compile_config: Compile config.
     ac_config: Activation checkpointing config.
-    dump_folder: Dump folder for AC debugging artifacts.
-    skip_dp: Skip data parallelism.
-    tpu_compile_mode: One of ``layer``, ``fullgraph`` or ``aot_fx_trace``.
-    **kwargs: Ignored; accepted for signature compatibility with train.py.
+    dump_folder: Output folder for debug dumps.
+    skip_dp: Whether to skip FSDP wrapping (when SimpleFSDP is used instead).
+    tpu_compile_mode: TPU compilation mode ("layer" or "graph").
+    **kwargs: Forwarded to upstream ``parallelize_deepseekv3``.
 
   Returns:
-    The parallelized model.
+    The parallelized ``DeepSeekV3Model``.
   """
+  if parallel_dims is None:
+    parallel_dims = parallelism_context
+  assert (
+      parallel_dims is not None
+  ), "parallel_dims or parallelism_context must be provided"
   del kwargs  # Unused.
   effective_compile_config = compile_config
   if compile_config.enable and hasattr(model, "layers"):

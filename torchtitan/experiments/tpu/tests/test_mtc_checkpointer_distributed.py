@@ -49,6 +49,7 @@ from torchtitan.components.data import dataset as data_dataset
 from torchtitan.components.data import loader as data_loader
 from torchtitan.config import configs as titan_configs
 from torchtitan.config import manager as config_manager
+from torchtitan.config import parallelism as titan_parallelism
 from torchtitan.experiments.tpu import tpu_job_config
 from torchtitan.experiments.tpu.checkpointer import mtc_config
 from torchtitan.experiments.tpu.checkpointer import mtc_dcp
@@ -416,7 +417,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "enable_tpu_topo_mesh=True"):
       tpu_job_config.TPUTrainerConfig(
           model=None,
-          parallelism=titan_configs.ParallelismConfig(
+          parallelism=titan_parallelism.ParallelismConfig(
               data_parallel_replicate_degree=1,
               enable_tpu_topo_mesh=False,
           ),
@@ -428,7 +429,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
 
     cfg = tpu_job_config.TPUTrainerConfig(
         model=None,
-        parallelism=titan_configs.ParallelismConfig(
+        parallelism=titan_parallelism.ParallelismConfig(
             data_parallel_replicate_degree=1,
             enable_tpu_topo_mesh=True,
         ),
@@ -496,7 +497,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
 
     cfg = tpu_job_config.TPUTrainerConfig(
         model=None,
-        parallelism=titan_configs.ParallelismConfig(
+        parallelism=titan_parallelism.ParallelismConfig(
             data_parallel_replicate_degree=1,
             enable_tpu_topo_mesh=True,
         ),
@@ -1141,7 +1142,7 @@ class GrainDataLoaderReseedTest(absltest.TestCase):
             max_context_length=8,
             num_tokens_per_microbatch_per_dp_rank=16,
         ),
-        parallelism=titan_configs.ParallelismConfig(
+        parallelism=titan_parallelism.ParallelismConfig(
             data_parallel_replicate_degree=1,
             enable_tpu_topo_mesh=True,
         ),

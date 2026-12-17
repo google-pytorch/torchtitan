@@ -50,7 +50,7 @@ import torch.nn.functional as F
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.config.transform import convert_config_type, ModelConfigTransform
 from torchtitan.distributed.parallel_dims import MeshAxisName
-from torchtitan.distributed.spmd_types import spmd_mesh_group, spmd_mesh_size
+from torchtitan.distributed.spmd_types import spmd_mesh_size
 from torchtitan.experiments.tpu.components.unflatten_shim import get_unflatten_seq_len
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     cp_all_gather,

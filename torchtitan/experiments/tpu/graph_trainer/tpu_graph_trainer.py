@@ -613,7 +613,10 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         if hasattr(self, "checkpointer"):
             self.checkpointer.maybe_wait_for_staging()
         self.lr_schedulers.step()
-        self.num_completed_steps += 1
+        current_step = self.num_completed_steps + 1
+        if getattr(self, "ema", None) is not None:
+            self.ema.step(current_step)
+        self.num_completed_steps = current_step
         grad_norm = self._last_grad_norm
         if grad_norm is None:
             return torch.zeros((), device=self.device)
@@ -947,10 +950,13 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             # inputs: register them before a forward-only trace so its inputs do
             # not change when the first training step registers them.
             self._register_optimizer_buffers()
-        with set_unflatten_seq_len(self.config.training.max_context_length):
+        with (
+            set_unflatten_seq_len(self.config.training.max_context_length),
+            self.parallelism_context.activate_spmd(),
+        ):
             inputs, labels, extra_kwargs = cast(BaseModel, model).preprocess_inputs(
                 input_dict,
-                parallel_dims=self.parallel_dims,
+                parallelism_context=self.parallelism_context,
                 parallelism=self.config.parallelism,
             )
             return self._make_fx_forward_step(
@@ -1305,13 +1311,14 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         model = self.model_parts[0]
 
         input_dict = self._to_device(microbatch)
-        inputs, labels, extra_kwargs = cast(BaseModel, model).preprocess_inputs(
-            input_dict,
-            parallel_dims=self.parallel_dims,
-            parallelism=self.config.parallelism,
-            max_num_documents=self.max_num_documents,
-            max_context_length=self.config.training.max_context_length,
-        )
+        with self.parallelism_context.activate_spmd():
+            inputs, labels, extra_kwargs = cast(BaseModel, model).preprocess_inputs(
+                input_dict,
+                parallelism_context=self.parallelism_context,
+                parallelism=self.config.parallelism,
+                max_num_documents=self.max_num_documents,
+                max_context_length=self.config.training.max_context_length,
+            )
         self.ntokens_seen += (
             self.config.training.num_tokens_per_microbatch_per_dp_rank
             // self.parallel_dims.cp

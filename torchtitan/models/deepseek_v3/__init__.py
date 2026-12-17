@@ -699,6 +699,7 @@ def _testmodel(
     num_mtp_layers: int = 0,
     *,
     seq_len: int,
+    enable_sp: bool = True,
 ) -> DeepSeekV3Model.Config:
     dim = 16
     n_layers = 2
@@ -729,6 +730,7 @@ def _testmodel(
         router_top_k=3,
         router_score_func=Sigmoid.Config(),
         router_route_norm=True,
+        enable_sp=enable_sp,
         aux_loss_coeff=1e-3,
         attn_backend=attn_backend,
         moe_comm_backend=moe_comm_backend,

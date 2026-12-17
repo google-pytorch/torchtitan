@@ -59,7 +59,7 @@ class FluxTrainer(Trainer):
         inference: Inference = field(default_factory=Inference)
 
         def __post_init__(self) -> None:
-            Trainer.Config.__post_init__(self)
+            TPUTrainerConfig.__post_init__(self)
             if (
                 self.parallelism.context_parallel_degree > 1
                 and self.parallelism.context_parallel_load_balancer is not None

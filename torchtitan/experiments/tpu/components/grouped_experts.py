@@ -912,6 +912,10 @@ def grouped_linears_to_tpu_experts(routed_cfg) -> bool:
                 if isinstance(val, dict) and {"w1_EFD", "w3_EFD"} <= val.keys():
                     param_init["w1_EFD"] = val["w1_EFD"]
                     param_init["w3_EFD"] = val["w3_EFD"]
+        if "w1_EFD" not in param_init or "w3_EFD" not in param_init:
+            raise ValueError(
+                f"Unsupported w13.param_init['weight'] initializer: {w13_init!r}"
+            )
     if w2.param_init and "weight" in w2.param_init:
         param_init["w2_EDF"] = w2.param_init["weight"]
     # The grouped linears' ``weight`` placements (EP shards the expert dim 0
@@ -927,6 +931,14 @@ def grouped_linears_to_tpu_experts(routed_cfg) -> bool:
         if w2.sharding_config is not None
         else None
     )
+    if w13_placement is not None and hasattr(w13_placement, "local_type"):
+        if any(
+            isinstance(t, spmd.Shard) and t.dim >= 1
+            for t in w13_placement.local_type.values()
+        ):
+            raise ValueError(
+                f"Unsupported w13 weight sharding on dim >= 1: {w13_placement!r}"
+            )
     if w13_placement is not None or w2_placement is not None:
         sharding_config = ShardingConfig(
             state_shardings={

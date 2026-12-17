@@ -250,7 +250,7 @@ def test_packed_ffn_matches_upstream(bias, shape):
 def test_graph_trainer_packs_only_non_scan_zero3_without_tp():
   def converted(*, reshard: str, use_scan: bool = False, tp: int = 1):
     cfg = graph_trainer_qwen3_debugmodel()
-    cfg.parallelism.fsdp_reshard_after_forward = reshard
+    cfg.parallelism.storage_sharding.reshard_after_forward = reshard
     cfg.parallelism.tensor_parallel_degree = tp
     if use_scan:
       cfg.compile.use_scan_layers = True

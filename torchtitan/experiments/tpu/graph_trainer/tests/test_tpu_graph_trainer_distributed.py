@@ -67,14 +67,14 @@ def _train_args(
   args = [
       f"--module={module}",
       f"--config={config}",
-      f"--optimizer.implementation={optimizer_implementation}",
+      ("--optimizer.fused=true" if optimizer_implementation == "fused" else "--optimizer.foreach=true" if optimizer_implementation == "foreach" else "--optimizer.foreach=false"),
       f"--dataloader.dataset_path={dataset_path}",
       f"--dataloader.dataset={dataset}",
       "--hf_assets_path=tests/assets/tokenizer",
-      "--training.max_context_length=128",
+      "--model.max_context_length=128",
       "--training.steps=3",
-      "--training.mixed_precision_param=float32",
-      "--training.mixed_precision_reduce=float32",
+      "--precision.param_dtype=float32",
+      "--precision.reduce_dtype=float32",
       "--training.num_tokens_per_microbatch_per_dp_rank=512",
   ]
   if use_splash_attention_kernel:
@@ -329,25 +329,45 @@ def in_graph_grad_norm_is_global(device, rank, world_size):
   )
   data_parallel(model, mesh, "fully_shard")
 
-  param_fqns = [name for name, _ in model.named_parameters()]
-  for name in param_fqns:
-    parent_path, _, leaf = name.rpartition(".")
-    parent = model.get_submodule(parent_path)
-    for kind in ("exp_avg", "exp_avg_sq"):
-      parent.register_buffer(
-          f"_optstate_{leaf}_{kind}", torch.zeros_like(parent._parameters[leaf])
-      )
-  model.register_buffer("_optstate_step", torch.zeros((), device=device))
-  model.register_buffer("_optstate_lr", torch.tensor(1e-3, device=device))
-  step = tpu_graph_trainer._make_fwd_bwd_adamw_fn(
+  from types import SimpleNamespace
+  from torchtitan.distributed.utils import clip_grad_norm_
+  from torchtitan.experiments.graph_trainer.spmd_graph_builder import make_fwd_bwd_step
+  from torchtitan.experiments.graph_trainer.traced_optimizer import (
+      TracedOptimizerStep,
+      make_optimizer_capturable,
+  )
+
+  opt = torch.optim.AdamW(
+      model.parameters(), lr=1e-3, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1
+  )
+  make_optimizer_capturable(opt)
+  opt_list = [opt]
+
+  class _OptContainer:
+    _optimizer_step_pre_hooks = {}
+    _optimizer_step_post_hooks = {}
+    def __iter__(self):
+      return iter(opt_list)
+
+  def _update(loss):
+    del loss
+    gn = clip_grad_norm_(optim.parameters, max_norm=1.0)
+    opt.step()
+    return gn
+
+  optim = SimpleNamespace(
+      optimizers=_OptContainer(),
+      parameters=list(model.parameters()),
+      _update=_update,
+  )
+  optimizer_step = TracedOptimizerStep(optim)
+  optimizer_step.initialize_state()
+  step = make_fwd_bwd_step(
       model,
-      loss_fn=_loss_from_pred,
-      param_fqns=param_fqns,
-      beta1=0.9,
-      beta2=0.95,
-      eps=1e-8,
-      weight_decay=0.1,
-      max_norm=1.0,
+      lambda pred, labels, global_loss_token_counts: _loss_from_pred(
+          pred, labels, global_loss_token_counts
+      ),
+      optimizer_step=optimizer_step,
   )
 
   # The same global batch on every rank; each rank takes its own rows.
@@ -356,12 +376,12 @@ def in_graph_grad_norm_is_global(device, rank, world_size):
   tokens = torch.tensor(float(labels.numel()), device=device)
   local_inputs = inputs.chunk(world_size)[rank]
   local_labels = labels.chunk(world_size)[rank]
-  traced = make_fx_tracer.minimal_fx_tracer(step, module=model)(
-      local_inputs, local_labels, tokens, {}
-  )
-  outputs = make_fx_tracer.run_traced(traced, module=model)(
-      local_inputs, local_labels, tokens, {}
-  )
+  traced = make_fx_tracer.minimal_fx_tracer(
+      step, module=model, optimizers=optimizer_step.optimizers
+  )(local_inputs, local_labels, tokens, {})
+  _, grad_norm = make_fx_tracer.run_traced(
+      traced, module=model, optimizers=optimizer_step.optimizers
+  )(local_inputs, local_labels, tokens, {})
 
   _loss_from_pred(reference(inputs), labels, tokens).backward()
   ref_norm = torch.linalg.vector_norm(
@@ -369,10 +389,11 @@ def in_graph_grad_norm_is_global(device, rank, world_size):
           [torch.linalg.vector_norm(p.grad) for p in reference.parameters()]
       )
   )
-  assert not isinstance(outputs.grad_norm, DTensor), type(outputs.grad_norm)
+  if isinstance(grad_norm, DTensor):
+    grad_norm = grad_norm.full_tensor()
   # f32 throughout; the two sides differ only in summation order.
   torch.testing.assert_close(
-      outputs.grad_norm, ref_norm, rtol=1e-5, atol=0
+      grad_norm, ref_norm, rtol=1e-5, atol=0
   )
 
 
@@ -403,26 +424,55 @@ def in_graph_grad_norm_multi_mesh(device, rank, world_size):
 
   meshes = {id(p.device_mesh) for p in model.parameters() if isinstance(p, DTensor)}
   assert len(meshes) == 2, f"expected 2 distinct DeviceMeshes, got {len(meshes)}"
+  orig_meshes = [p.device_mesh for p in model.parameters()]
 
-  param_fqns = [name for name, _ in model.named_parameters()]
-  for name in param_fqns:
-    parent_path, _, leaf = name.rpartition(".")
-    parent = model.get_submodule(parent_path)
-    for kind in ("exp_avg", "exp_avg_sq"):
-      parent.register_buffer(
-          f"_optstate_{leaf}_{kind}", torch.zeros_like(parent._parameters[leaf])
-      )
-  model.register_buffer("_optstate_step", torch.zeros((), device=device))
-  model.register_buffer("_optstate_lr", torch.tensor(1e-3, device=device))
-  step = tpu_graph_trainer._make_fwd_bwd_adamw_fn(
-      model,
-      loss_fn=_loss_from_pred,
-      param_fqns=param_fqns,
-      beta1=0.9,
-      beta2=0.95,
+  from types import SimpleNamespace
+  from torchtitan.distributed.utils import clip_grad_norm_
+  from torchtitan.experiments.graph_trainer.spmd_graph_builder import make_fwd_bwd_step
+  from torchtitan.experiments.graph_trainer.traced_optimizer import (
+      TracedOptimizerStep,
+      make_optimizer_capturable,
+  )
+
+  # Split param groups by mesh (as split_optimizers_by_mesh does in TpuGraphTrainingEngine).
+  groups_by_mesh = {}
+  for p in model.parameters():
+    groups_by_mesh.setdefault(id(p.device_mesh), []).append(p)
+  opt = torch.optim.AdamW(
+      [{"params": ps} for ps in groups_by_mesh.values()],
+      lr=1e-3,
+      betas=(0.9, 0.95),
       eps=1e-8,
       weight_decay=0.1,
-      max_norm=1.0,
+  )
+  make_optimizer_capturable(opt)
+  opt_list = [opt]
+
+  class _OptContainer:
+    _optimizer_step_pre_hooks = {}
+    _optimizer_step_post_hooks = {}
+    def __iter__(self):
+      return iter(opt_list)
+
+  def _update(loss):
+    del loss
+    gn = clip_grad_norm_(optim.parameters, max_norm=1.0)
+    opt.step()
+    return gn
+
+  optim = SimpleNamespace(
+      optimizers=_OptContainer(),
+      parameters=list(model.parameters()),
+      _update=_update,
+  )
+  optimizer_step = TracedOptimizerStep(optim)
+  optimizer_step.initialize_state()
+  step = make_fwd_bwd_step(
+      model,
+      lambda pred, labels, global_loss_token_counts: _loss_from_pred(
+          pred, labels, global_loss_token_counts
+      ),
+      optimizer_step=optimizer_step,
   )
 
   inputs = torch.randint(0, 128, (2 * world_size, 16), device=device)
@@ -430,12 +480,12 @@ def in_graph_grad_norm_multi_mesh(device, rank, world_size):
   tokens = torch.tensor(float(labels.numel()), device=device)
   local_inputs = inputs.chunk(world_size)[rank]
   local_labels = labels.chunk(world_size)[rank]
-  traced = make_fx_tracer.minimal_fx_tracer(step, module=model)(
-      local_inputs, local_labels, tokens, {}
-  )
-  outputs = make_fx_tracer.run_traced(traced, module=model)(
-      local_inputs, local_labels, tokens, {}
-  )
+  traced = make_fx_tracer.minimal_fx_tracer(
+      step, module=model, optimizers=optimizer_step.optimizers
+  )(local_inputs, local_labels, tokens, {})
+  _, grad_norm = make_fx_tracer.run_traced(
+      traced, module=model, optimizers=optimizer_step.optimizers
+  )(local_inputs, local_labels, tokens, {})
 
   _loss_from_pred(reference(inputs), labels, tokens).backward()
   ref_norm = torch.linalg.vector_norm(
@@ -443,15 +493,16 @@ def in_graph_grad_norm_multi_mesh(device, rank, world_size):
           [torch.linalg.vector_norm(p.grad) for p in reference.parameters()]
       )
   )
-  assert not isinstance(outputs.grad_norm, DTensor), type(outputs.grad_norm)
+  if isinstance(grad_norm, DTensor):
+    grad_norm = grad_norm.full_tensor()
   torch.testing.assert_close(
-      outputs.grad_norm, ref_norm, rtol=1e-5, atol=0
+      grad_norm, ref_norm, rtol=1e-5, atol=0
   )
-  for updated, (_, orig) in zip(
-      outputs.params, model.named_parameters(), strict=True
+  for updated, orig_mesh in zip(
+      model.parameters(), orig_meshes, strict=True
   ):
-    assert isinstance(updated, DTensor) and isinstance(orig, DTensor)
-    assert updated.device_mesh == orig.device_mesh
+    assert isinstance(updated, DTensor)
+    assert updated.device_mesh == orig_mesh
 
 
 class TpuGraphTrainerDistributedTest(
@@ -531,7 +582,7 @@ class TpuGraphTrainerDistributedTest(
           tensor_parallel_degree=1,
           args=[
               "--parallelism.use_simple_fsdp",
-              "--training.max_context_length=256",
+              "--model.max_context_length=256",
               "--training.num_tokens_per_microbatch_per_dp_rank=1024",
           ],
       ),
@@ -551,10 +602,10 @@ class TpuGraphTrainerDistributedTest(
           use_splash_attention_kernel=False,
           args=[
               "--parallelism.use_simple_fsdp",
-              "--parallelism.fsdp_reshard_after_forward=always",
+              "--parallelism.storage_sharding.reshard_after_forward=always",
               "--compile.enable_remat_barriers",
               "--compile.fsdp_barrier_policy=interleave",
-              "--training.max_context_length=256",
+              "--model.max_context_length=256",
               "--training.num_tokens_per_microbatch_per_dp_rank=1024",
           ],
       ),
@@ -567,10 +618,10 @@ class TpuGraphTrainerDistributedTest(
           use_splash_attention_kernel=False,
           args=[
               "--parallelism.use_simple_fsdp",
-              "--parallelism.fsdp_reshard_after_forward=always",
+              "--parallelism.storage_sharding.reshard_after_forward=always",
               "--compile.enable_remat_barriers",
               "--compile.fsdp_barrier_policy=interleave",
-              "--training.max_context_length=256",
+              "--model.max_context_length=256",
               "--training.num_tokens_per_microbatch_per_dp_rank=1024",
           ],
       ),
@@ -597,7 +648,7 @@ class TpuGraphTrainerDistributedTest(
           use_splash_attention_kernel=False,
           args=[
               "--parallelism.use_simple_fsdp",
-              "--parallelism.fsdp_reshard_after_forward=always",
+              "--parallelism.storage_sharding.reshard_after_forward=always",
               "--compile.memory_policy=full_and_offload",
               "--compile.graph_split.enabled",
               "--compile.graph_split.forward_layers_per_executable=1",
@@ -605,7 +656,7 @@ class TpuGraphTrainerDistributedTest(
               "--compile.graph_split.backward_partition_mode=by_layer",
               "--compile.graph_split.backward_layers_per_executable=1",
               "--compile.graph_split.cpu_offload_prefetch_executables=1",
-              "--training.max_context_length=256",
+              "--model.max_context_length=256",
               "--training.num_tokens_per_microbatch_per_dp_rank=1024",
           ],
       ),
@@ -969,7 +1020,7 @@ class TpuGraphTrainerDistributedTest(
     module = "torchtitan.experiments.tpu.examples.gemma4"
     # Context 256 > the 128-token sliding window, 4 sequences per rank.
     shape = [
-        "--training.max_context_length=256",
+        "--model.max_context_length=256",
         "--training.num_tokens_per_microbatch_per_dp_rank=1024",
     ]
     layer_compile_args = _train_args(

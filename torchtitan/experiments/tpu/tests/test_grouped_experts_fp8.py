@@ -9,7 +9,7 @@ from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExpe
 from torchtitan.models.common.decoder_sharding import dense_param_placement
 from torchtitan.models.common.moe import GroupedExperts
 from torchtitan.models.common.moe_sharding import expert_param_placement_sparse
-from torchtitan.protocols.sharding import ShardingConfig
+from torchtitan.models.base.sharding import ShardingConfig
 
 
 def _fp8_experts_config(**overrides) -> TpuGroupedExperts.Config:
@@ -185,7 +185,7 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
         TpuAllToAllTokenDispatcher,
         TpuRoutedExperts,
     )
-    from torchtitan.protocols.module import Module
+    from torchtitan.models.base.module import Module
 
     @dataclass(kw_only=True)
     class _ToyModelCfg(Module.Config):
@@ -269,7 +269,7 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
         TpuAllToAllTokenDispatcher,
         TpuRoutedExperts,
     )
-    from torchtitan.protocols.module import Module
+    from torchtitan.models.base.module import Module
 
     @dataclass(kw_only=True)
     class _ToyModelCfg(Module.Config):
@@ -323,7 +323,7 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
         TpuAllToAllTokenDispatcher,
         TpuRoutedExperts,
     )
-    from torchtitan.protocols.module import Module
+    from torchtitan.models.base.module import Module
 
     @dataclass(kw_only=True)
     class _ToyModelCfg(Module.Config):

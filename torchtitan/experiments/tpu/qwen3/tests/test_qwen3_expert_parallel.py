@@ -427,7 +427,7 @@ class Qwen3EpRecipesTest(parameterized.TestCase):
     self.assertEqual(parallelism.data_parallel_shard_degree, dp_shard)
     self.assertTrue(parallelism.use_simple_fsdp)
     self.assertTrue(parallelism.enable_tpu_topo_mesh)
-    self.assertEqual(parallelism.fsdp_reshard_after_forward, "always")
+    self.assertEqual(parallelism.storage_sharding.reshard_after_forward, "always")
 
     tpu_config = config.tpu_config
     self.assertEqual(tpu_config.ep_transport, "auto")

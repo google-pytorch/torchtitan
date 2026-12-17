@@ -346,6 +346,9 @@ class TpuEnginesSplitOptimizersTest(_FakeTwoRankTestCase):
                 build=lambda **kwargs: Optim(optim_cfg, **kwargs)
             ),
             training=config.training,
+            profiler=types.SimpleNamespace(
+                maybe_cuda_graph_annotation_config=lambda: None
+            ),
         )
         engine.model_parts = [model]
         engine.parallel_dims = mock.sentinel.parallel_dims

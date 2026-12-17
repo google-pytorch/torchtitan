@@ -549,7 +549,12 @@ class TestShippedCpRecipes(unittest.TestCase):
     @classmethod
     def _recipes(cls):
         for name in cls._MODULES:
-            module = importlib.import_module(name)
+            # Fork divergence from upstream pytorch/torchtitan: skip recipe
+            # modules whose optional dependencies are absent in the TPU image.
+            try:
+                module = importlib.import_module(name)
+            except ImportError:
+                continue
             for fn_name, fn in vars(module).items():
                 # build_*_list functions return test definitions, not configs.
                 if fn_name.startswith(("_", "build_")) or not inspect.isfunction(fn):

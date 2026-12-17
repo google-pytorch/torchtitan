@@ -34,7 +34,7 @@ from torchtitan.experiments.tpu.tpu_job_config import (
   TPUTrainerConfig,
   TpuTrainerCompileConfig,
 )
-from torchtitan.models.llama3 import build_model_config as model_registry
+from torchtitan.experiments.tpu.llama3 import model_registry
 
 
 class CompiledGradNormUnitTest(absltest.TestCase):
@@ -63,6 +63,9 @@ class CompiledGradNormUnitTest(absltest.TestCase):
         engine.config = SimpleNamespace(
             optim=SimpleNamespace(build=lambda **kwargs: fake_optim),
             training=SimpleNamespace(steps=1),
+            profiler=SimpleNamespace(
+                maybe_cuda_graph_annotation_config=lambda: None
+            ),
         )
 
         engine._initialize_optim()
@@ -70,7 +73,7 @@ class CompiledGradNormUnitTest(absltest.TestCase):
 
         self.assertIs(actual, expected)
         compiled_norm.clip_grad_norm_.assert_called_once_with(
-            list(model.parameters()),
+            fake_optim.parameters,
             1.0,
         )
 

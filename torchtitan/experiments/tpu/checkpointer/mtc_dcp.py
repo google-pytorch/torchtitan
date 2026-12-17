@@ -49,7 +49,7 @@ from torchtitan.experiments.tpu.checkpointer import mtc_init
 from torchtitan.experiments.tpu.checkpointer.time_block import TimeBlock
 from torchtitan.experiments.tpu.distributed import cloud_distributed_utils
 from torchtitan.observability import structured_logger as sl
-from torchtitan.protocols import state_dict_adapter
+from torchtitan.models.base import state_dict_adapter
 from torchtitan.tools.utils import GarbageCollection
 
 logger = logging.getLogger(__name__)

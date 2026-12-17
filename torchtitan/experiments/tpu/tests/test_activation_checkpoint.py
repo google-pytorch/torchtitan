@@ -102,8 +102,8 @@ class TPUSelectiveACFlagTest(parameterized.TestCase):
   """The flag of ``TPUSelectiveAC``."""
 
   def test_flag_defaults(self):
-    names = {f.name for f in dataclasses.fields(tpu_ac.TPUSelectiveAC.Config)}
-    core = {f.name for f in dataclasses.fields(SelectiveAC.Config)}
+    names = {f.name for f in dataclasses.fields(tpu_ac.TPUDefaultActivationRematConfig)}
+    core = {f.name for f in dataclasses.fields(DefaultActivationRematConfig)}
     self.assertEqual(names - core, set(_FLAGS))
     config = tpu_ac.TPUDefaultActivationRematConfig()
     for flag, default in _DEFAULTS.items():
@@ -112,7 +112,7 @@ class TPUSelectiveACFlagTest(parameterized.TestCase):
   def test_flag_off_is_core_minus_the_collectives(self):
     """The flag off: core ``SelectiveAC``'s save set minus the collectives."""
     off = _save_ops(save_pallas_attention=False)
-    core = SelectiveAC(DefaultActivationRematConfig()).get_save_ops()
+    core = DefaultActivationRematConfig().get_save_ops()
     self.assertIs(type(off), set)
     self.assertEqual(off, core - _COLLECTIVES)
     self.assertIn(torch.ops.aten.bmm.default, off)
@@ -179,7 +179,7 @@ class TPUSelectiveACFlagTest(parameterized.TestCase):
     converted = tpu_ac.tpu_selective_ac_config(
         DefaultActivationRematConfig(preserve_rng_state=False)
     )
-    self.assertIs(type(converted), tpu_ac.TPUSelectiveAC.Config)
+    self.assertIs(type(converted), tpu_ac.TPUDefaultActivationRematConfig)
     self.assertFalse(converted.preserve_rng_state)
     for flag, default in _DEFAULTS.items():
       self.assertIs(getattr(converted, flag), default, msg=flag)

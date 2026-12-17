@@ -12,7 +12,7 @@ from torchtitan.components.optim.optimizer import default_adamw
 from torchtitan.config import derive
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.storage_sharding import FullyShardConfig
-from torchtitan.distributed.activation_checkpoint import FullAC
+from torchtitan.distributed.activation_remat import FullActivationRematConfig
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
@@ -157,7 +157,7 @@ def _qwen38_2_4t_base(
       use_simple_fsdp=True,
   )
   _use_ragged_ep_transport(cfg, capacity_factor=2.0)
-  cfg.activation_checkpoint = FullAC.Config(preserve_rng_state=False)
+  cfg.activation_remat = FullActivationRematConfig(preserve_rng_state=False)
   cfg.optim.optimizer = default_adamw(lr=3e-4, implementation="foreach")
   cfg.optim.lr_scheduler = qwen35_recipes.qwen35_moe_35b().optim.lr_scheduler
   cfg.checkpointer = None

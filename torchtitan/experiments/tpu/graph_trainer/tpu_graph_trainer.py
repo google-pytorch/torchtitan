@@ -7,14 +7,16 @@
 """TpuGraphTrainer subclass for TPU with optional optimizer compilation.
 
 Note there are 2 ways of compiling the optimizer graph on TPU:
-1. Together with fwd+bwd+loss (when ``optimizer_compile='in_graph'``):
-   TpuGraphTrainingEngine directly traces the fused step,
-   accessing the functional AdamW math and state buffer helpers from
-   `torchtitan.experiments.tpu.compiled_optimizers.functional`.
+1. Together with fwd+bwd+loss (when ``optimizer_compile='in_graph'`` or
+   ``compile.trace_optimizer_step=True``):
+   TpuGraphTrainingEngine delegates to upstream ``TracedOptimizerStep`` and
+   ``make_optimizer_capturable`` so ``Optim._update`` is traced directly into
+   the joint step via ``minimal_fx_tracer(..., optimizers=...)`` and mutates
+   parameters and optimizer state in place.
 2. As a separate graph (when ``optimizer_compile='separate_graph'`` on either
    TPU trainer): `apply_compiled_optimizer` handles DTensor subclass
    wrapping/unwrapping and compiles `optimizer.step()` as a standalone graph,
-   reusing the same functional AdamW math.
+   reusing `torchtitan.experiments.tpu.compiled_optimizers.functional`.
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ from typing import Any, cast, NamedTuple
 import torch
 import torch.utils._pytree as pytree
 from torch import nn
-from torch.distributed.tensor import DTensor, Replicate
+from torch.distributed.tensor import DTensor
 
 from torchtitan.components.data.types import TrainingMicrobatch
 from torchtitan.components.loss import ChunkedLossWrapper
@@ -46,9 +48,12 @@ from torchtitan.experiments.graph_trainer.configs import (
     to_graph_trainer_config,
 )
 from torchtitan.experiments.graph_trainer.trainer import (
-    FwdBwdOutputs,
     GraphTrainer,
     GraphTrainingEngine,
+)
+from torchtitan.experiments.graph_trainer.traced_optimizer import (
+    TracedOptimizerStep,
+    make_optimizer_capturable,
 )
 from torchtitan.experiments.tpu import goodput
 from torchtitan.experiments.tpu.checkpointer import mtc_dcp
@@ -77,18 +82,27 @@ from torchtitan.experiments.tpu.tpu_job_config import (
 )
 from torchtitan.experiments.tpu.parallelize import install_tpu_parallelize
 from torchtitan.experiments.tpu.utils import split_optimizers_by_mesh
-from torchtitan.protocols.model import BaseModel
-from torchtitan.training_engine import ForwardBackwardResult, TrainingEngine
+from torchtitan.models.base.model import BaseModel
+from torchtitan.training_engine import LossAndMetrics, TrainingEngine
 
 logger = logging.getLogger(__name__)
 
 
-_TRACE_CACHE_KEY_ARGS = ("inputs", "labels", "global_valid_tokens", "extra_kwargs")
+_TRACE_CACHE_KEY_ARGS = ("inputs", "labels", "global_loss_token_counts", "extra_kwargs")
 
 
 # Non-tensor values allowed in the trace cache key: compared by value, or singletons
 # (dtype, device, enum members), so an equal value hits the cache on every step.
 _PLAIN_KEY_TYPES = (bool, int, float, str, type(None), torch.dtype, torch.device, enum.Enum)
+
+
+class FwdBwdOutputs(NamedTuple):
+    """Outputs of the traced forward/backward step when not tracing the optimizer."""
+
+    loss: torch.Tensor
+    grads: Sequence[torch.Tensor | None]
+    routing_metrics: Sequence[torch.Tensor]
+    loss_metrics: Any
 
 
 class FwdOutputs(NamedTuple):
@@ -100,6 +114,74 @@ class FwdOutputs(NamedTuple):
     loss_metrics: Any
 
 
+def _compute_annotated_loss_with_metrics(
+    loss_fn: Any,
+    pred: torch.Tensor,
+    labels: Any,
+    loss_kwargs: dict[str, Any] | None = None,
+) -> tuple[torch.Tensor, Any]:
+    """Compute ``(loss, metrics)`` with GraphTrainer's loss annotation."""
+    from torch.fx.traceback import annotate_fn
+    from torchtitan.experiments.graph_trainer.common_utils import _MODULE_FQN
+
+    annotated_loss_fn = annotate_fn({_MODULE_FQN: "loss"})(loss_fn)
+    result = annotated_loss_fn(pred, labels, **(loss_kwargs or {}))
+    if not isinstance(result, tuple):
+        return result, {}
+    if len(result) != 2:
+        raise ValueError(
+            "GraphTrainer loss functions must return a loss tensor or "
+            "(loss tensor, metrics)."
+        )
+    loss, metrics = result
+    non_tensors = [
+        type(leaf).__name__
+        for leaf in pytree.tree_leaves(metrics)
+        if not isinstance(leaf, torch.Tensor)
+    ]
+    if non_tensors:
+        raise ValueError(
+            "GraphTrainer loss metrics must be tensors, got leaves of type "
+            f"{sorted(set(non_tensors))}."
+        )
+    return loss, metrics
+
+
+def _make_tpu_fwd_bwd_step(
+    model: nn.Module,
+    loss_fn: Any,
+    *,
+    collect_moe_routing_metrics: bool = False,
+):
+    """TPU fwd+bwd trace wrapper returning ``FwdBwdOutputs`` (with loss/routing metrics)."""
+    from torchtitan.experiments.graph_trainer.common_utils import (
+        compute_parameter_gradients,
+    )
+
+    def fwd_bwd_step(inputs, labels, global_loss_token_counts, extra_kwargs):
+        pred = model(inputs, **extra_kwargs)
+        routing_metrics = (
+            collect_moe_routing_metric_tensors([model])
+            if collect_moe_routing_metrics
+            else []
+        )
+        loss, loss_metrics = _compute_annotated_loss_with_metrics(
+            loss_fn,
+            pred,
+            labels,
+            {"global_loss_token_counts": global_loss_token_counts},
+        )
+        named_params = [
+            (name, parameter)
+            for name, parameter in model.named_parameters(remove_duplicate=False)
+            if parameter.requires_grad
+        ]
+        grads = compute_parameter_gradients(loss, named_params)
+        return FwdBwdOutputs(loss, grads, routing_metrics, loss_metrics)
+
+    return fwd_bwd_step
+
+
 def make_fwd_step(model, loss_fn):
     """Return a plain function that traces the model forward and the loss, without backward.
 
@@ -109,18 +191,15 @@ def make_fwd_step(model, loss_fn):
     activations for a backward. MoE routing metrics are not collected: they
     describe the training step's batch.
     """
-    from torchtitan.experiments.graph_trainer.common_utils import (
-        compute_annotated_loss,
-    )
 
-    def fwd_step(inputs, labels, global_valid_tokens, extra_kwargs):
+    def fwd_step(inputs, labels, global_loss_token_counts, extra_kwargs):
         with torch.no_grad():
             pred = model(inputs, **extra_kwargs)
-            loss, loss_metrics = compute_annotated_loss(
+            loss, loss_metrics = _compute_annotated_loss_with_metrics(
                 loss_fn,
                 pred,
                 labels,
-                {"global_valid_tokens": global_valid_tokens},
+                {"global_loss_token_counts": global_loss_token_counts},
             )
         return FwdOutputs(loss, loss_metrics)
 
@@ -292,21 +371,16 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
     Core Extensions and Overrides over GraphTrainingEngine:
     1. __init__ / _initialize_*:
        - Registers TPU pass pipeline (PASS_PIPELINE_REGISTRY["tpu"]).
-       - Initializes compiled optimizer or optimizer-in-graph state.
+       - Splits optimizer param groups by mesh before LR scheduler creation.
+       - For ``optimizer_compile='in_graph'`` (``compile.trace_optimizer_step``),
+         marks optimizers capturable via upstream ``make_optimizer_capturable``
+         and wires ``TracedOptimizerStep`` into ``make_fwd_bwd_step``.
     2. _make_fx_forward_backward_microbatch (Overridden):
-       - Lowers joint fwd+loss+bwd trace applying PASS_PIPELINE_REGISTRY["tpu"]
-         graph passes, optionally through GraphSplitter.
-    3. _preprocess_microbatch_groups / _forward_backward_body / optim_step
-       (Overridden conditionally):
+       - Lowers joint fwd+loss+bwd (and optional ``TracedOptimizerStep``) trace
+         applying PASS_PIPELINE_REGISTRY["tpu"], optionally via GraphSplitter.
+    3. _preprocess_microbatch_groups / _forward_backward_body:
        - Without PP, run upstream's eager TrainingEngine path (the GraphRuntime
          is a GPU construct) with the fx trace as the per-microbatch body.
-       - Use the fused optimizer path when optimizer_compile='in_graph': the
-         joint graph already applied AdamW, so optim_step only advances the LR
-         scheduler and the step counter.
-
-    New TPU/PJRT Methods:
-    - _register_optimizer_buffers: Registers persistent in-graph optstate buffers.
-    - _fwd_bwd_adamw_microbatch: Joint fwd+loss+bwd+opt execution.
     """
 
     config: "TpuGraphTrainer.Config"
@@ -318,15 +392,35 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         model_config: Any,
         max_num_documents: int | None,
         output_dir: str,
+        **kwargs: Any,
     ) -> None:
         # Ensure the 'tpu' pass pipeline is registered before the engine
         # validates, traces or compiles anything.
         register_tpu_pipeline()
+        if (
+            config.compile.optimizer_compile == "separate_graph"
+            and bool(getattr(config.compile, "trace_optimizer_step", False))
+        ):
+            raise ValueError(
+                "compile.trace_optimizer_step=True cannot be combined with "
+                "compile.optimizer_compile='separate_graph'."
+            )
+        self._optimizer_in_graph = (
+            config.compile.optimizer_compile == "in_graph"
+            or bool(getattr(config.compile, "trace_optimizer_step", False))
+        )
+        if self._optimizer_in_graph:
+            config.compile.optimizer_compile = "in_graph"
+            config.compile.trace_optimizer_step = True
+        self._optimizer_separate_graph = (
+            config.compile.optimizer_compile == "separate_graph"
+        )
         super().__init__(
             config,
             model_config=model_config,
             max_num_documents=max_num_documents,
             output_dir=output_dir,
+            **kwargs,
         )
         # Trace cache for aot_fx_trace: _trace_cache_key(...) -> traced step, at
         # most compile.max_traced_shapes entries. XLA compiles static shapes, so
@@ -345,10 +439,6 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 self.parallel_dims._global_meshes,
                 self.parallel_dims._single_axis_meshes,
             )
-        self._optimizer_in_graph = config.compile.optimizer_compile == "in_graph"
-        self._optimizer_separate_graph = (
-            config.compile.optimizer_compile == "separate_graph"
-        )
         self._compiled_grad_norm = (
             CompiledGradNorm() if config.compile.compile_grad_norm else None
         )
@@ -356,9 +446,6 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             config,
             optimizer_in_graph=self._optimizer_in_graph,
         )
-        self._opt_state_registered = False
-        self._optstate_param_fqns: list[str] = []
-        self._optstate_fqn_to_canonical: dict[str, str] = {}
         # Capacity-bounded EP: compiled steps return each MoE layer's dropped
         # and total routes as one extra output, kept here for logging. Enabled
         # once the model is built (``_initialize_model``).
@@ -366,7 +453,6 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         # `ep_overflow_mode="chunked"` layers: routes their overflow tail ran.
         self._ep_overflow_L: torch.Tensor | None = None
         self._ep_drop_stats_enabled = False
-        self._last_grad_norm: torch.Tensor | None = None
         # `tpu_config.log_required_ep_capacity_factor`: compiled steps also
         # return each MoE layer's most-loaded token chunk, logged on metrics
         # steps as the required capacity factor.
@@ -399,6 +485,10 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         if self.parallelism_context.pp_enabled:
             super()._initialize_forward_backward()
             return
+        if self._optimizer_in_graph:
+            optimizer_step = TracedOptimizerStep(self.optim)
+            self.optim._run_update = optimizer_step.recorded_grad_norm
+            self._optimizer_step = optimizer_step
         TrainingEngine._initialize_forward_backward(self)
 
     def _get_trainable_parameters(
@@ -424,7 +514,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         model = self.model_parts[0]
         params = self._get_trainable_parameters(model)
         loss_kwargs = dict(loss_kwargs)
-        global_valid_tokens = loss_kwargs.pop("global_valid_tokens")
+        global_loss_token_counts = loss_kwargs.pop("global_loss_token_counts")
         if loss_kwargs:
             raise ValueError(
                 "TpuGraphTrainingEngine does not support extra loss_kwargs: "
@@ -434,7 +524,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             model,
             inputs,
             labels,
-            global_valid_tokens,
+            global_loss_token_counts,
             params,
             model_kwargs,
         )
@@ -493,14 +583,14 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
     def _initialize_model(
         self,
         *,
-        compile_config: Any,
         hf_assets_path: str,
         create_seed_checkpoint: bool = False,
+        **kwargs: Any,
     ) -> None:
         super()._initialize_model(
-            compile_config=compile_config,
             hf_assets_path=hf_assets_path,
             create_seed_checkpoint=create_seed_checkpoint,
+            **kwargs,
         )
         # Only dump weight/buffer statistics when debug logging is explicitly
         # enabled per review comment.
@@ -541,12 +631,15 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             parallelism_context=self.parallelism_context,
             training_steps=self.config.training.steps,
             pp_has_last_stage=self.pp_has_last_stage,
+            cuda_graph_annotation_config=self.config.profiler.maybe_cuda_graph_annotation_config(),
             post_optimizer_build=self._register_optimizer_hooks,
         )
         if self._optimizer_in_graph:
-            for opt in self.optim.optimizers.optimizers:
-                for group in opt.param_groups:
-                    group["capturable"] = True
+            # Must run after split_optimizers_by_mesh (in post_optimizer_build)
+            # and after LR schedulers are built inside self.config.optim.build
+            # so initial_lr stays a host float for _HostLRScheduler.
+            for opt in self.optim.optimizers:
+                make_optimizer_capturable(opt)
         if self._optimizer_separate_graph:
             apply_compiled_optimizer(self)
         if self._compiled_grad_norm is not None:
@@ -561,86 +654,56 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
     def _preprocess_microbatch_groups(
         self,
         microbatch_groups: list[list[TrainingMicrobatch]],
+        *,
+        global_routing_token_counts: torch.Tensor,
     ) -> list[tuple[Any, ...]]:
         """Preprocess for the TPU fx path; GraphRuntime inputs only under PP."""
         if self.parallelism_context.pp_enabled:
-            return super()._preprocess_microbatch_groups(microbatch_groups)
+            return super()._preprocess_microbatch_groups(
+                microbatch_groups,
+                global_routing_token_counts=global_routing_token_counts,
+            )
         if self._optimizer_in_graph:
-            # The joint AdamW graph preprocesses its own microbatch, so hand the
-            # raw microbatches through.
             if len(microbatch_groups) != 1 or len(microbatch_groups[0]) != 1:
                 raise ValueError(
                     "optimizer_compile='in_graph' does not support pipeline "
                     "parallelism or gradient accumulation."
                 )
-            if microbatch_groups[0][0].loss_kwargs():
-                raise ValueError(
-                    "TpuGraphTrainingEngine does not support per-microbatch "
-                    "loss arguments."
-                )
-            return [(microbatch_groups[0][0],)]
         from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 
         with set_unflatten_seq_len(self.config.training.max_context_length):
             return TrainingEngine._preprocess_microbatch_groups(
-                self, microbatch_groups
+                self,
+                microbatch_groups,
+                global_routing_token_counts=global_routing_token_counts,
             )
 
     def _forward_backward_body(
         self,
         microbatch_groups: list[tuple[Any, ...]],
-        global_valid_tokens: torch.Tensor,
+        global_loss_token_counts: torch.Tensor,
         *,
         defer_fsdp_gradient_reduction: bool,
-    ) -> ForwardBackwardResult:
-        """Run the TPU fx trace (optionally with AdamW inside the graph)."""
+        **kwargs: Any,
+    ) -> LossAndMetrics:
+        """Run the TPU fx trace (optionally with TracedOptimizerStep inside the graph)."""
         if self.parallelism_context.pp_enabled:
             return super()._forward_backward_body(
                 microbatch_groups,
-                global_valid_tokens,
+                global_loss_token_counts,
                 defer_fsdp_gradient_reduction=defer_fsdp_gradient_reduction,
+                **kwargs,
             )
         from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 
         with set_unflatten_seq_len(self.config.training.max_context_length):
-            if not self._optimizer_in_graph:
-                return TrainingEngine._forward_backward_body(
-                    self,
-                    microbatch_groups,
-                    global_valid_tokens,
-                    defer_fsdp_gradient_reduction=defer_fsdp_gradient_reduction,
-                )
-            (microbatch,) = microbatch_groups[0]
-            # The joint graph reads the learning rate from a model buffer;
-            # refresh it once per optimizer step.
-            self._register_optimizer_buffers()
-            lr = self.optim.lr_schedulers.schedulers[0].get_last_lr()[0]
-            self.model_parts[0]._optstate_lr.fill_(lr)
-            loss = self._fwd_bwd_adamw_microbatch(
-                microbatch=microbatch,
-                global_valid_tokens=global_valid_tokens,
+            return TrainingEngine._forward_backward_body(
+                self,
+                microbatch_groups,
+                global_loss_token_counts,
+                defer_fsdp_gradient_reduction=defer_fsdp_gradient_reduction,
+                **kwargs,
             )
-            return ForwardBackwardResult(loss.detach(), [dict(self.loss_metrics)])
-
-    def optim_step(self) -> torch.Tensor:
-        """Advance the schedule when the joint graph already applied AdamW."""
-        if not self._optimizer_in_graph:
-            return super().optim_step()
-        # The gradient norm is clipped inside the joint graph; return the saved
-        # pre-clip norm (reduced if DTensor), or zero when clipping is off.
-        if hasattr(self, "checkpointer"):
-            self.checkpointer.maybe_wait_for_staging()
-        self.optim.lr_schedulers.step()
-        current_step = self.num_completed_steps + 1
-        if getattr(self.optim, "ema", None) is not None:
-            self.optim.ema.step(current_step)
-        self.num_completed_steps = current_step
-        grad_norm = self._last_grad_norm
-        if grad_norm is None:
-            return torch.zeros((), device=self.device)
-        if isinstance(grad_norm, DTensor):
-            grad_norm = grad_norm.full_tensor()
-        return grad_norm
 
     def _configure_ep_drop_stats(self) -> bool:
         """Turns on dropped-route counts when any MoE layer is capacity-bounded.
@@ -867,86 +930,23 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         )
         return global_L2
 
-    def _register_optimizer_buffers(self) -> None:
-        """Register persistent optstate buffers for the in-graph optimizer."""
-        if self._opt_state_registered:
-            return
-        assert len(self.model_parts) == 1, (
-            "optimizer_compile='in_graph' supports exactly one model part."
-        )
-        model = self.model_parts[0]
-        seen_ids: dict[int, str] = {}
-        param_fqns: list[str] = []
-        fqn_to_canonical: dict[str, str] = {}
-        for name, p in model.named_parameters(remove_duplicate=False):
-            if not p.requires_grad:
-                continue
-            pid = id(p)
-            if pid in seen_ids:
-                fqn_to_canonical[name] = seen_ids[pid]
-                continue
-            seen_ids[pid] = name
-            fqn_to_canonical[name] = name
-            param_fqns.append(name)
-            parent_path, _, leaf = name.rpartition(".")
-            parent = model.get_submodule(parent_path) if parent_path else model
-            parent.register_buffer(
-                f"_optstate_{leaf}_exp_avg",
-                torch.zeros_like(p, requires_grad=False),
-                persistent=True,
-            )
-            parent.register_buffer(
-                f"_optstate_{leaf}_exp_avg_sq",
-                torch.zeros_like(p, requires_grad=False),
-                persistent=True,
-            )
-        model.register_buffer(
-            "_optstate_step",
-            torch.zeros((), dtype=torch.float32, device=self.device),
-            persistent=True,
-        )
-        lr0 = float(self.optim.lr_schedulers.schedulers[0].get_last_lr()[0])
-        model.register_buffer(
-            "_optstate_lr",
-            torch.tensor(lr0, dtype=torch.float32, device=self.device),
-            persistent=False,
-        )
-        self._optstate_param_fqns = param_fqns
-        self._optstate_fqn_to_canonical = fqn_to_canonical
-        self._opt_state_registered = True
-
-    def load_checkpoint(self) -> bool:
-        if self._optimizer_in_graph:
-            self._register_optimizer_buffers()
-        return super().load_checkpoint()
-
     def forward_step(
         self,
         *,
         input_dict: dict[str, Any],
-        global_valid_tokens: torch.Tensor,
+        global_loss_token_counts: torch.Tensor | None = None,
+        global_valid_tokens: torch.Tensor | None = None,
         loss_fn: Any = None,
         cache_tag: Any = None,
     ) -> torch.Tensor:
-        """Run the traced model forward and loss without backward (``aot_fx_trace`` only).
-
-        For passes that need only the loss function's outputs, e.g. RL
-        old-log-prob or reference-model log-probs, read from
-        ``self.last_loss_metrics`` afterwards. Gradients, the optimizer,
-        ``ntokens_seen``, the EP drop and load stats and the MoE routing
-        metrics are untouched: they stay those of the last training step.
-
-        ``loss_fn`` defaults to ``self.loss_fn``. It is traced into the graph,
-        which is cached per input signature and ``cache_tag`` in the same
-        trace cache as the training step (forward entries count towards
-        ``compile.max_traced_shapes``). The cache key does not include
-        ``loss_fn`` itself, so a custom ``loss_fn`` needs a ``cache_tag`` that
-        names it and changes whenever it would trace differently (e.g. its
-        constants); ``cache_tag=None`` is reserved for ``self.loss_fn``.
-        """
+        """Run the traced model forward and loss without backward (``aot_fx_trace`` only)."""
         from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
-        from torchtitan.protocols.model import BaseModel
 
+        if global_loss_token_counts is None:
+            global_loss_token_counts = global_valid_tokens
+        assert global_loss_token_counts is not None, (
+            "forward_step requires global_loss_token_counts"
+        )
         if loss_fn is not None and cache_tag is None:
             raise ValueError(
                 "forward_step(loss_fn=...) needs a cache_tag: the loss is traced "
@@ -963,25 +963,21 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             )
         assert len(self.model_parts) == 1
         model = self.model_parts[0]
-        if self._optimizer_in_graph:
-            # The in-graph optimizer's state buffers are module state, i.e. graph
-            # inputs: register them before a forward-only trace so its inputs do
-            # not change when the first training step registers them.
-            self._register_optimizer_buffers()
         with (
             set_unflatten_seq_len(self.config.training.max_context_length),
             self.parallelism_context.activate_spmd(),
         ):
-            inputs, labels, extra_kwargs = cast(BaseModel, model).preprocess_inputs(
+            inputs, labels, extra_kwargs, _ = cast(BaseModel, model).preprocess_inputs(
                 input_dict,
                 parallelism_context=self.parallelism_context,
                 parallelism=self.config.parallelism,
+                max_num_documents=self.max_num_documents,
             )
             return self._make_fx_forward_step(
                 model,
                 inputs,
                 labels,
-                global_valid_tokens,
+                global_loss_token_counts,
                 extra_kwargs,
                 loss_fn=self.loss_fn if loss_fn is None else loss_fn,
                 cache_tag=cache_tag,
@@ -992,7 +988,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         model: nn.Module,
         inputs: torch.Tensor,
         labels: Any,
-        global_valid_tokens: torch.Tensor,
+        global_loss_token_counts: torch.Tensor,
         extra_kwargs: dict[str, Any],
         *,
         loss_fn: Any,
@@ -1008,37 +1004,21 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             remove_parameter_gradient_markers_pass,
         )
 
-        # The forward-only step ignores compile.graph_split and always compiles the
-        # whole forward as one executable, even when the training step is split:
-        # GraphSplitter partitions a joint forward/backward graph (it first splits
-        # off the backward and always runs it), and the forward-only graph has no
-        # backward or saved activations, so its unsplit peak memory stays well
-        # below a training step's.
-        # TODO: per-layer forward-only executables (reuse split_forward_graph_by_layer
-        # and tpu_backend_compile_partitioned_pass with a forward-only wrapper) if
-        # the unsplit forward's compile time or parameter all-gather memory becomes
-        # a problem on large models.
         cache_key = forward_cache_key(
             cache_tag,
-            self._trace_cache_key(inputs, labels, global_valid_tokens, extra_kwargs),
+            self._trace_cache_key(inputs, labels, global_loss_token_counts, extra_kwargs),
         )
         if self._select_active_trace(cache_key):
             fwd_fn = make_fwd_step(model, loss_fn)
             with (
-                dist_utils.get_spmd_context(
-                    parallel_dims=self.parallel_dims,
-                    spmd_typechecking=False,
-                ),
+                self.parallelism_context.activate_spmd(typechecking=False),
                 _forward_only_trace_mode(model),
             ):
                 self._traced_step = minimal_fx_tracer(
                     fwd_fn,
                     module=model,
-                )(inputs, labels, global_valid_tokens, extra_kwargs)
+                )(inputs, labels, global_loss_token_counts, extra_kwargs)
             if self.config.compile.enable_passes:
-                # apply_tpu_graph_trainer_model_transforms requires
-                # compile.pass_pipeline == "tpu", so the forward pipeline is the
-                # TPU one.
                 self._traced_step.gm = apply_graph_passes(
                     self._traced_step.gm,
                     self._traced_step.example_inputs,
@@ -1050,12 +1030,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                     self._traced_step.gm, self._traced_step.example_inputs
                 )
             self._cache_active_trace(cache_key)
-        with dist_utils.get_spmd_context(
-            parallel_dims=self.parallel_dims,
-            spmd_typechecking=self.config.debug.spmd_typechecking,
+        with self.parallelism_context.activate_spmd(
+            typechecking=self.config.debug.spmd_typechecking,
         ):
             outputs = run_traced(self._traced_step, module=model)(
-                inputs, labels, global_valid_tokens, extra_kwargs
+                inputs, labels, global_loss_token_counts, extra_kwargs
             )
         if not isinstance(outputs, FwdOutputs):
             raise RuntimeError(
@@ -1069,7 +1048,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         self,
         inputs: torch.Tensor | tuple[torch.Tensor, ...],
         labels: Any,
-        global_valid_tokens: torch.Tensor,
+        global_loss_token_counts: torch.Tensor,
         extra_kwargs: dict[str, Any],
     ) -> Any:
         """Cache key for the traced step: pytree structure plus per-leaf signatures.
@@ -1099,7 +1078,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         # (compared by identity) and every later key, computed after the trace
         # registered it, has a different structure and never matches.
         maybe_register_blockmask_pytree_node()
-        tree = (inputs, labels, global_valid_tokens, extra_kwargs)
+        tree = (inputs, labels, global_loss_token_counts, extra_kwargs)
         leaves, spec = _flatten_with_path_text(tree)
         sigs = []
         for path, leaf in leaves:
@@ -1185,11 +1164,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         model: nn.Module,
         inputs: torch.Tensor | tuple[torch.Tensor, ...],
         labels: torch.Tensor | tuple[torch.Tensor, ...],
-        global_valid_tokens: torch.Tensor,
+        global_loss_token_counts: torch.Tensor,
         params: tuple[torch.Tensor, ...],
         extra_kwargs: dict[str, Any],
     ) -> torch.Tensor:
-        """Override applying the TPU pipeline graph passes."""
+        """Override applying the TPU pipeline graph passes (and optional TracedOptimizerStep)."""
         from torchtitan.experiments.graph_trainer.common_utils import (
             accumulate_param_grads_,
             maybe_register_blockmask_pytree_node,
@@ -1198,28 +1177,41 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             run_traced,
             minimal_fx_tracer,
         )
-        from torchtitan.experiments.graph_trainer.trainer import make_fwd_bwd_step
+        from torchtitan.experiments.graph_trainer.spmd_graph_builder import (
+            make_fwd_bwd_step,
+        )
         from torchtitan.experiments.graph_trainer.passes import (
             apply_graph_passes,
         )
         from torchtitan.experiments.graph_trainer.remove_noop_passes import (
             remove_parameter_gradient_markers_pass,
         )
+
+        optimizer_step = getattr(self, "_optimizer_step", None)
+        optimizers = optimizer_step.optimizers if optimizer_step is not None else ()
         cache_key = self._trace_cache_key(
-            inputs, labels, global_valid_tokens, extra_kwargs
+            inputs, labels, global_loss_token_counts, extra_kwargs
         )
         if self._select_active_trace(cache_key):
             if self.config.compile.precompile_artifact_dir:
                 self._load_precompiled_fx_trace(
                     model,
-                    (inputs, labels, global_valid_tokens, extra_kwargs),
+                    (inputs, labels, global_loss_token_counts, extra_kwargs),
                 )
             else:
-                fwd_bwd_fn = make_fwd_bwd_step(
-                    model,
-                    self.loss_fn,
-                    collect_moe_routing_metrics=self._collect_moe_routing_metrics,
-                )
+                if optimizer_step is not None:
+                    optimizer_step.initialize_state()
+                    fwd_bwd_fn = make_fwd_bwd_step(
+                        model,
+                        self.loss_fn,
+                        optimizer_step=optimizer_step,
+                    )
+                else:
+                    fwd_bwd_fn = _make_tpu_fwd_bwd_step(
+                        model,
+                        self.loss_fn,
+                        collect_moe_routing_metrics=self._collect_moe_routing_metrics,
+                    )
                 if self._ep_drop_stats_enabled:
                     fwd_bwd_fn = _with_ep_drop_stat_outputs(fwd_bwd_fn, model)
                 if self._ep_load_stats_enabled:
@@ -1227,17 +1219,17 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 maybe_register_blockmask_pytree_node()
                 # Unlike upstream's GraphTrainingEngine, tracing honors
                 # `debug.spmd_typechecking`, like the traced run below.
-                with dist_utils.get_spmd_context(
-                    parallel_dims=self.parallel_dims,
-                    spmd_typechecking=self.config.debug.spmd_typechecking,
+                with self.parallelism_context.activate_spmd(
+                    typechecking=self.config.debug.spmd_typechecking,
                 ):
                     self._traced_step = minimal_fx_tracer(
                         fwd_bwd_fn,
                         module=model,
+                        optimizers=optimizers,
                     )(
                         inputs,
                         labels,
-                        global_valid_tokens,
+                        global_loss_token_counts,
                         extra_kwargs,
                     )
             if self.config.compile.enable_passes:
@@ -1252,7 +1244,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                     pipeline_fn = PASS_PIPELINE_REGISTRY[
                         self.config.compile.pass_pipeline
                     ]
-                    passes = pipeline_fn(self._traced_step, self.config)
+                    passes = pipeline_fn(
+                        self._traced_step,
+                        self.config,
+                        parallelism_context=self.parallelism_context,
+                    )
                 self._traced_step.gm = apply_graph_passes(
                     self._traced_step.gm,
                     self._traced_step.example_inputs,
@@ -1268,16 +1264,25 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                     self._traced_step
                 )
             self._cache_active_trace(cache_key)
-        with dist_utils.get_spmd_context(
-            parallel_dims=self.parallel_dims,
-            spmd_typechecking=self.config.debug.spmd_typechecking,
+        with self.parallelism_context.activate_spmd(
+            typechecking=self.config.debug.spmd_typechecking,
         ):
-            outputs = run_traced(self._traced_step, module=model)(
+            outputs = run_traced(
+                self._traced_step, module=model, optimizers=optimizers
+            )(
                 inputs,
                 labels,
-                global_valid_tokens,
+                global_loss_token_counts,
                 extra_kwargs,
             )
+        # The load-stat wrapper is the outer one, so unwrap EP stats first.
+        outputs = self._pop_ep_load_stat_outputs(outputs)
+        outputs = self._pop_ep_drop_stat_outputs(outputs)
+        if optimizer_step is not None:
+            loss, grad_norm = outputs
+            optimizer_step.record_grad_norm(grad_norm)
+            self.last_loss_metrics = {}
+            return loss
         if not isinstance(outputs, FwdBwdOutputs):
             # precompile_main traces graph_builder.make_fwd_bwd_step: [loss, *grads].
             if self._collect_moe_routing_metrics:
@@ -1288,9 +1293,6 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             outputs = FwdBwdOutputs(
                 loss=loss, grads=grads, routing_metrics=(), loss_metrics={}
             )
-        # The load-stat wrapper is the outer one, so it unwraps first.
-        outputs = self._pop_ep_load_stat_outputs(outputs)
-        outputs = self._pop_ep_drop_stat_outputs(outputs)
         self.last_loss_metrics = outputs.loss_metrics
         if self._collect_moe_routing_metrics:
             set_moe_routing_metric_tensors([model], list(outputs.routing_metrics))
@@ -1305,125 +1307,6 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             )
         else:
             accumulate_param_grads_(uniq_params, uniq_grads)
-
-        return outputs.loss
-
-    def _fwd_bwd_adamw_microbatch(
-        self,
-        *,
-        microbatch: TrainingMicrobatch,
-        global_valid_tokens: torch.Tensor,
-    ) -> torch.Tensor:
-        """TPU/PJRT addition: lowers and runs joint forward, backward, and AdamW optimizer FX graph step."""
-        from torchtitan.experiments.graph_trainer.make_fx_tracer import (
-            run_traced,
-            minimal_fx_tracer,
-        )
-        from torchtitan.experiments.graph_trainer.passes import apply_graph_passes
-        from torchtitan.protocols.model import BaseModel
-
-        assert len(self.model_parts) == 1
-        model = self.model_parts[0]
-
-        input_dict = self._to_device(microbatch)
-        with self.parallelism_context.activate_spmd():
-            inputs, labels, extra_kwargs = cast(BaseModel, model).preprocess_inputs(
-                input_dict,
-                parallelism_context=self.parallelism_context,
-                parallelism=self.config.parallelism,
-                max_num_documents=self.max_num_documents,
-                max_context_length=self.config.training.max_context_length,
-            )
-        self.ntokens_seen += (
-            self.config.training.num_tokens_per_microbatch_per_dp_rank
-            // self.parallel_dims.cp
-        )
-
-        cache_key = self._trace_cache_key(
-            inputs, labels, global_valid_tokens, extra_kwargs
-        )
-        if self._select_active_trace(cache_key):
-            param_fqns = list(self._optstate_param_fqns)
-            optimizer = self.optim.optimizers.optimizers[0]
-            betas = tuple(optimizer.param_groups[0]["betas"])
-            wd = float(optimizer.param_groups[0]["weight_decay"])
-            eps = float(optimizer.param_groups[0]["eps"])
-            max_norm_val = getattr(self.config.optim, "max_norm", None)
-            max_norm = float(max_norm_val) if max_norm_val is not None else None
-
-            fwd_bwd_adamw = _make_fwd_bwd_adamw_fn(
-                model,
-                loss_fn=self.loss_fn,
-                param_fqns=param_fqns,
-                beta1=float(betas[0]),
-                beta2=float(betas[1]),
-                eps=eps,
-                weight_decay=wd,
-                max_norm=max_norm,
-                collect_moe_routing_metrics=self._collect_moe_routing_metrics,
-            )
-            if self._ep_drop_stats_enabled:
-                fwd_bwd_adamw = _with_ep_drop_stat_outputs(fwd_bwd_adamw, model)
-            if self._ep_load_stats_enabled:
-                fwd_bwd_adamw = _with_ep_load_stat_outputs(fwd_bwd_adamw, model)
-
-            with dist_utils.get_spmd_context(
-                parallel_dims=self.parallel_dims,
-                spmd_typechecking=self.config.debug.spmd_typechecking,
-            ):
-                self._traced_step = minimal_fx_tracer(
-                    fwd_bwd_adamw,
-                    module=model,
-                )(
-                    inputs,
-                    labels,
-                    global_valid_tokens,
-                    extra_kwargs,
-                )
-            pipeline_fn = PASS_PIPELINE_REGISTRY[
-                self.config.compile.pass_pipeline
-            ]
-            passes = pipeline_fn(self._traced_step, self.config)
-            self._traced_step.gm = apply_graph_passes(
-                self._traced_step.gm,
-                self._traced_step.example_inputs,
-                passes,
-                compile_config=self.config.compile,
-            )
-            self._cache_active_trace(cache_key)
-
-        with dist_utils.get_spmd_context(
-            parallel_dims=self.parallel_dims,
-            spmd_typechecking=self.config.debug.spmd_typechecking,
-        ):
-            outputs = run_traced(self._traced_step, module=model)(
-                inputs,
-                labels,
-                global_valid_tokens,
-                extra_kwargs,
-            )
-
-        # The load-stat wrapper is the outer one, so it unwraps first.
-        outputs = self._pop_ep_load_stat_outputs(outputs)
-        outputs = self._pop_ep_drop_stat_outputs(outputs)
-        self.last_loss_metrics = outputs.loss_metrics
-        self._last_grad_norm = outputs.grad_norm
-        if self._collect_moe_routing_metrics:
-            set_moe_routing_metric_tensors([model], list(outputs.routing_metrics))
-
-        from torchtitan.experiments.tpu.compiled_optimizers.functional import update_model_and_optstate_buffers
-
-        update_model_and_optstate_buffers(
-            model,
-            self._optstate_param_fqns,
-            outputs.params,
-            outputs.exp_avgs,
-            outputs.exp_avg_sqs,
-        )
-        new_step = outputs.step
-        model._optstate_step.copy_(
-            new_step.detach() if isinstance(new_step, torch.Tensor) else new_step
-        )
 
         return outputs.loss
 
@@ -1697,165 +1580,6 @@ def _dist_max_tensor(
     if mesh is not None:
         x = funcol.all_reduce(x, reduceOp="MAX", group=mesh)
     return funcol.wait_tensor(x)
-
-
-_GRAD_CLIP_EPS = 1e-6
-_GRAD_CLIP_MAX_SCALE = 1.0
-
-
-class FwdBwdAdamWOutputs(NamedTuple):
-    """Outputs of the traced forward, backward and AdamW step (``_make_fwd_bwd_adamw_fn``).
-
-    Flattened in field order in the traced graph and rebuilt by ``run_traced``.
-    """
-
-    loss: torch.Tensor
-    # Updated parameters and optimizer state, in ``param_fqns`` order.
-    params: Sequence[torch.Tensor]
-    exp_avgs: Sequence[torch.Tensor]
-    exp_avg_sqs: Sequence[torch.Tensor]
-    step: torch.Tensor
-    routing_metrics: Sequence[torch.Tensor]
-    # The loss function's metrics (``{}`` for the built-in losses).
-    loss_metrics: Any
-    # Total L2 norm of the gradients before clipping, as the out-of-graph
-    # optimizer path logs it, or ``None`` when clipping is disabled. Always a
-    # plain (globally reduced) ``torch.Tensor`` since gradients may span
-    # multiple DeviceMeshes.
-    grad_norm: torch.Tensor | None
-
-
-def _make_fwd_bwd_adamw_fn(
-    model: nn.Module,
-    *,
-    loss_fn,
-    param_fqns: list[str],
-    beta1: float,
-    beta2: float,
-    eps: float,
-    weight_decay: float,
-    max_norm: float | None = None,
-    collect_moe_routing_metrics: bool = False,
-    capturable: bool = True,
-):
-    from torchtitan.experiments.graph_trainer.common_utils import (
-        compute_annotated_loss,
-        compute_parameter_gradients,
-    )
-    from torchtitan.experiments.tpu.compiled_optimizers.functional import (
-        _get_param_by_fqn,
-        _get_optstate_buffer,
-        functional_adamw_step,
-    )
-
-    def fwd_bwd_adamw(
-        inputs, labels, global_valid_tokens, extra_kwargs
-    ):
-        pred = model(inputs, **extra_kwargs)
-        routing_metrics = (
-            collect_moe_routing_metric_tensors([model])
-            if collect_moe_routing_metrics
-            else []
-        )
-        loss, loss_metrics = compute_annotated_loss(
-            loss_fn,
-            pred,
-            labels,
-            {"global_valid_tokens": global_valid_tokens},
-        )
-
-        canonical_params: list[torch.Tensor] = [
-            _get_param_by_fqn(model, fqn) for fqn in param_fqns
-        ]
-        grads = compute_parameter_gradients(
-            loss, zip(param_fqns, canonical_params, strict=True)
-        )
-
-        total_norm: torch.Tensor | None = None
-        if max_norm is not None and max_norm > 0.0:
-            # Gradients may span multiple DeviceMeshes (e.g. dense fsdp vs
-            # expert edp_shard×ep). Group per-grad norms by DeviceMesh and reduce
-            # once per mesh via full_tensor() so aten.stack never mixes
-            # distinct meshes and only O(num_meshes) collectives are traced,
-            # then re-wrap clip_coef_clamped onto each grad's mesh.
-            norms_by_mesh: dict[int | None, list[torch.Tensor]] = {}
-            for g in grads:
-                key = id(g.device_mesh) if isinstance(g, DTensor) else None
-                norms_by_mesh.setdefault(key, []).append(
-                    torch.linalg.vector_norm(g, dtype=torch.float32)
-                )
-            mesh_norms = []
-            for mesh_grad_norms in norms_by_mesh.values():
-                mn = torch.linalg.vector_norm(
-                    torch.stack(mesh_grad_norms),
-                    2.0,
-                )
-                if isinstance(mn, DTensor):
-                    mn = mn.full_tensor()
-                mesh_norms.append(mn)
-            total_norm = (
-                mesh_norms[0]
-                if len(mesh_norms) == 1
-                else torch.linalg.vector_norm(torch.stack(mesh_norms), 2.0)
-            )
-            clip_coef = max_norm / (total_norm + _GRAD_CLIP_EPS)
-            clip_coef_clamped = torch.clamp(clip_coef, max=_GRAD_CLIP_MAX_SCALE)
-            mesh_clip: dict[int, torch.Tensor] = {}
-            scaled_grads = []
-            for g in grads:
-                if isinstance(g, DTensor):
-                    mesh = g.device_mesh
-                    c = mesh_clip.get(id(mesh))
-                    if c is None:
-                        c = DTensor.from_local(
-                            clip_coef_clamped,
-                            mesh,
-                            tuple(Replicate() for _ in range(mesh.ndim)),
-                        )
-                        mesh_clip[id(mesh)] = c
-                    scaled_grads.append(g * c)
-                else:
-                    scaled_grads.append(g * clip_coef_clamped)
-            grads = tuple(scaled_grads)
-
-        exp_avgs = [
-            _get_optstate_buffer(model, fqn, "exp_avg") for fqn in param_fqns
-        ]
-        exp_avg_sqs = [
-            _get_optstate_buffer(model, fqn, "exp_avg_sq") for fqn in param_fqns
-        ]
-        step_t = model._optstate_step
-        lr_t = model._optstate_lr
-
-        n = len(canonical_params)
-        steps = [step_t for _ in range(n)]
-        new_params, new_eas, new_eass, new_steps = functional_adamw_step(
-            canonical_params,
-            grads,
-            exp_avgs,
-            exp_avg_sqs,
-            steps,
-            lr_t,
-            beta1=beta1,
-            beta2=beta2,
-            eps=eps,
-            weight_decay=weight_decay,
-            maximize=False,
-            foreach=False,
-            capturable=capturable,
-        )
-        return FwdBwdAdamWOutputs(
-            loss,
-            list(new_params),
-            list(new_eas),
-            list(new_eass),
-            new_steps[0],
-            routing_metrics,
-            loss_metrics,
-            total_norm.detach() if total_norm is not None else None,
-        )
-
-    return fwd_bwd_adamw
 
 
 def _accumulate_param_grads_foreach_(

@@ -994,8 +994,11 @@ def _tpu_compile_pass(config: "GraphTrainer.Config") -> Callable:
 def construct_tpu_pass_pipeline(
     traced_result: "TracedResult",
     config: "GraphTrainer.Config",
+    *,
+    parallelism_context: Any = None,
 ) -> list[Callable]:
     """Build the normal unsplit pipeline: joint transforms, then compilation."""
+    del parallelism_context
     return [
         *construct_tpu_transform_passes(traced_result, config),
         _tpu_compile_pass(config),
@@ -1031,15 +1034,15 @@ def construct_tpu_forward_pass_pipeline(
     ]
 
 
-# Global registry dict so both construct_tpu_pass_pipeline and PASS_PIPELINE_REGISTRY["tpu"] work
-PASS_PIPELINE_REGISTRY: dict[str, Callable] = {
-    "tpu": construct_tpu_pass_pipeline
-}
+from torchtitan.experiments.graph_trainer.registry import PASS_PIPELINE_REGISTRY
 
 
 def register() -> None:
-    """Ensure the 'tpu' pipeline is registered."""
+    """Ensure the 'tpu' pipeline is registered in GraphTrainer's registry."""
     PASS_PIPELINE_REGISTRY["tpu"] = construct_tpu_pass_pipeline
+
+
+register()
 
 
 __all__ = [

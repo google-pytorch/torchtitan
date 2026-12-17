@@ -255,7 +255,7 @@ def muse_glimmer_30b_full_logits() -> TpuGraphTrainer.Config:
       _muse_glimmer_30b_base(), graph_trainer_model_registry
   )
   # Zero-3: Zero-2 would keep all ~60 GiB of gathered BF16 weights resident.
-  config.parallelism.fsdp_reshard_after_forward = "always"
+  config.parallelism.storage_sharding.reshard_after_forward = "always"
   config.tpu_config = TPUConfig()
   # GraphTrainer ignores the eager AC config; its graph rematerialization
   # policy is selected here.

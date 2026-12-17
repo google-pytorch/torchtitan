@@ -17,6 +17,7 @@ from torchtitan.components.optim.optimizer import default_adamw
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.configs import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.config.transform import apply_transforms, ContextParallelTransform
 from torchtitan.distributed.activation_remat import FullActivationRematConfig, DefaultActivationRematConfig
 from torchtitan.experiments.tpu import tpu_flags
@@ -323,7 +324,7 @@ def graph_trainer_qwen3_moe_debugmodel() -> TpuGraphTrainer.Config:
     experts.use_kernel_native_weight_layout = True
   _use_global_batch_aux_loss(cfg)
   cfg.parallelism.use_simple_fsdp = True
-  cfg.parallelism.fsdp_reshard_after_forward = "always"
+  cfg.parallelism.storage_sharding.reshard_after_forward = "always"
   # `testmodel_moe` is TPU-only; the registry only supplies the GraphTrainer
   # model class and functions, the values come from `cfg`.
   from torchtitan.experiments.tpu.graph_trainer.qwen3 import (  # pylint: disable=g-import-not-at-top
@@ -600,7 +601,7 @@ def qwen3_8b() -> TpuGraphTrainer.Config:
           enable_tpu_topo_mesh=True,
           # The current best-performing benchmark recipe uses Zero-2. Keep it
           # explicit while Zero-3 memory/overlap policy is tuned separately.
-          fsdp_reshard_after_forward="never",
+          storage_sharding=FullyShardConfig(reshard_after_forward="never"),
       ),
       checkpointer=None,
       # GraphTrainer does not apply this eager AC config; its graph
@@ -650,7 +651,7 @@ def qwen3_8b() -> TpuGraphTrainer.Config:
 def qwen3_8b_zero3() -> TpuGraphTrainer.Config:
   """Qwen3 8B GraphTrainer recipe retaining sharded parameters after forward."""
   cfg = qwen3_8b()
-  cfg.parallelism.fsdp_reshard_after_forward = "always"
+  cfg.parallelism.storage_sharding.reshard_after_forward = "always"
   cfg.compile.memory_policy = "full"
   cfg.compile.enable_remat_barriers = True
   cfg.compile.fsdp_barrier_policy = "interleave"
@@ -811,7 +812,7 @@ def _qwen3_moe_30b_fsdp_only_full_ac() -> TpuGraphTrainer.Config:
       expert_parallel_degree=1,
       # The current best-performing benchmark recipe uses Zero-2. Keep it
       # explicit while Zero-3 memory/overlap policy is tuned separately.
-      fsdp_reshard_after_forward="never",
+      storage_sharding=FullyShardConfig(reshard_after_forward="never"),
   )
   assert cfg.model is not None
   cfg.model = (
@@ -951,7 +952,7 @@ def qwen3_moe_30b_ep_benchmark() -> TpuGraphTrainer.Config:
   """
   cfg = qwen3_moe_30b_fsdp_only_full_ac_benchmark()
   cfg.training.num_tokens_per_train_step = -1
-  cfg.parallelism.fsdp_reshard_after_forward = "always"
+  cfg.parallelism.storage_sharding.reshard_after_forward = "always"
   # Executable boundaries order layer lifetimes, so no remat or FSDP barriers.
   cfg.compile.enable_remat_barriers = False
   cfg.compile.fsdp_barrier_policy = "none"
@@ -1049,7 +1050,7 @@ def _qwen3_moe_235b_fsdp_only() -> TpuGraphTrainer.Config:
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 16 * 4096
   cfg.training.num_tokens_per_train_step = 8192 * 4096
   cfg.training.steps = 15
-  cfg.parallelism.fsdp_reshard_after_forward = "always"
+  cfg.parallelism.storage_sharding.reshard_after_forward = "always"
   cfg.compile.graph_split.enabled = True
   cfg.compile.graph_split.forward_layers_per_executable = 1
   cfg.compile.graph_split.forward_isolate_prefix = True
@@ -1276,7 +1277,7 @@ def qwen3_moe_235b_scan() -> TpuGraphTrainer.Config:
   # 94 layers of 128 experts do not fit without Zero-3 plus offloading, which
   # is also what MaxText does here (`remat_policy=custom`,
   # `decoder_layer_input=offload`).
-  cfg.parallelism.fsdp_reshard_after_forward = "always"
+  cfg.parallelism.storage_sharding.reshard_after_forward = "always"
   cfg.compile.use_scan_layers = True
   cfg.compile.memory_policy = "full_and_scan_offload"
   # The 30B recipe's save regions apply only to tpu_selective.

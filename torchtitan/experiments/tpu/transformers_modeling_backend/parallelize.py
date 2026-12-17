@@ -100,12 +100,12 @@ def parallelize_hf_transformers_tpu(
   assert compile_config is not None
   effective_ac = activation_remat if activation_remat is not None else ac_config
   # TODO b/499075866: re-enable CPU offload for TPU torchtitan run.
-  if parallelism.fsdp_enable_cpu_offloading:
+  if parallelism.storage_sharding.enable_cpu_offloading:
     logger.warning(
         "CPU offload is not supported for TPU torchtitan run, setting it to"
         " False."
     )
-    parallelism.fsdp_enable_cpu_offloading = False
+    parallelism.storage_sharding.enable_cpu_offloading = False
 
   compile_mode = tpu_compile_mode
   effective_compile_config = compile_config

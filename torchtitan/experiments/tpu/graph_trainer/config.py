@@ -739,7 +739,7 @@ def apply_tpu_graph_trainer_model_transforms(
         "compile.fsdp_barrier_prefetch_distance must be positive"
     )
   if (
-      config.parallelism.fsdp_reshard_after_forward == "always"
+      config.parallelism.storage_sharding.reshard_after_forward == "always"
       and not compile_config.use_scan_layers
       and not compile_config.graph_split.enabled
       and compile_config.fsdp_barrier_policy == "none"
@@ -837,7 +837,7 @@ def apply_tpu_graph_trainer_model_transforms(
   if (
       not compile_config.use_scan_layers
       and config.model is not None
-      and config.parallelism.fsdp_reshard_after_forward == "always"
+      and config.parallelism.storage_sharding.reshard_after_forward == "always"
       and config.parallelism.tensor_parallel_degree <= 1
   ):
     from torchtitan.experiments.tpu.components.ffn import TpuTwoProjFeedForwardConverter  # pylint: disable=g-import-not-at-top

@@ -172,7 +172,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
   if world_size > 1:
     dist_utils.init_distributed(
         train_config.comm,
-        enable_cpu_backend=train_config.parallelism.fsdp_enable_cpu_offloading,
+        enable_cpu_backend=train_config.parallelism.storage_sharding.enable_cpu_offloading,
         base_folder=train_config.dump_folder,
     )
     torch.distributed.barrier()
@@ -295,7 +295,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
       model_param_count,
   )
 
-  if train_config.parallelism.fsdp_enable_cpu_offloading:
+  if train_config.parallelism.storage_sharding.enable_cpu_offloading:
     logger.info("Materializing model on CPU for CPU offloading")
     model = model.to_empty(device="cpu")
 
@@ -313,7 +313,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
         "Moving model to device %s before parallelization (SimpleFSDP flow).",
         device,
     )
-    if not train_config.parallelism.fsdp_enable_cpu_offloading:
+    if not train_config.parallelism.storage_sharding.enable_cpu_offloading:
       model = model.to_empty(device=device)
     with torch.no_grad():
       model.init_weights()
@@ -338,7 +338,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
         "Moving model to device %s after parallelization (Standard flow).",
         device,
     )
-    if not train_config.parallelism.fsdp_enable_cpu_offloading:
+    if not train_config.parallelism.storage_sharding.enable_cpu_offloading:
       model = model.to_empty(device=device)
     with torch.no_grad():
       model.init_weights()

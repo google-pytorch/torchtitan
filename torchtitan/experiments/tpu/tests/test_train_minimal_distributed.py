@@ -38,6 +38,8 @@ class TrainMinimalDistributedTest(
 
   @parameterized.named_parameters([
       # deepseek_v3
+      # TODO(jeremiahhsu): b/598290002 - Audit skipped deepseek_v3 train_minimal
+      # tests and consider dropping train_minimal model support.
       dict(
           testcase_name="deepseek_v3_tp",
           module="deepseek_v3",

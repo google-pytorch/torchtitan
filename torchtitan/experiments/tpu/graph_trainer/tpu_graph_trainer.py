@@ -1272,7 +1272,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 global_valid_tokens,
                 extra_kwargs,
             )
-        if not isinstance(outputs, FwdBwdOutputs):
+        if isinstance(outputs, (list, tuple)) and not isinstance(outputs, FwdBwdOutputs):
             # precompile_main traces graph_builder.make_fwd_bwd_step: [loss, *grads].
             if self._collect_moe_routing_metrics:
                 raise ValueError(

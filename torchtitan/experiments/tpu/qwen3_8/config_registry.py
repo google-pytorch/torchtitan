@@ -148,7 +148,7 @@ def _qwen38_2_4t_base(
   cfg.dataloader = c4_test_dataloader()
   cfg.training.max_context_length = seq_len
   cfg.training.num_tokens_per_microbatch_per_dp_rank = seq_len
-  cfg.training.dtype = "bfloat16"
+  cfg.precision.dtype = "bfloat16"
   cfg.parallelism = ParallelismConfig(
       data_parallel_shard_degree=-1,
       expert_parallel_degree=expert_parallel_degree,
@@ -400,7 +400,7 @@ def _qwen38_bf16_champ(
   )
   base.training.max_context_length = 4096
   base.training.num_tokens_per_microbatch_per_dp_rank = 8192  # 16K tok/chip
-  base.training.mixed_precision_reduce = "bfloat16"
+  base.precision.reduce_dtype = "bfloat16"
   base.parallelism.enable_tpu_topo_mesh = True
   base.libtpu_init_flags = tpu_flags.merge_flags(
       base.libtpu_init_flags, _TPU7X_FLAGS

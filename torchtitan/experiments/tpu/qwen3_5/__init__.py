@@ -47,11 +47,15 @@ from torchtitan.experiments.tpu.qwen3_5.gated_delta import (
     TpuInnerGatedDeltaNet,
     TpuRMSNormGated,
 )
+from torchtitan.experiments.tpu.qwen3_5.infra.parallelize import parallelize_qwen3_5
 from torchtitan.experiments.tpu.qwen3_5.model import TpuQwen35Attention, TpuQwen35Model, TpuQwen35TransformerBlock
+from torchtitan.models.common.attention.gdn import GDN as GatedDeltaNet
 import torchtitan.models.qwen3_5 as upstream_qwen3_5
 from torchtitan.models.qwen3_5 import Qwen35Model
 from torchtitan.models.qwen3_5.flavors import MODEL_FLAVORS as qwen3_5_configs
-from torchtitan.config.transform import ModelConfigConverter
+from torchtitan.models.qwen3_5.model import Qwen35Attention
+from typing import Any
+from torchtitan.experiments.tpu.components.attention import apply_tpu_converters
 
 __all__ = [
     "model_registry",
@@ -75,32 +79,36 @@ def use_tpu_modules(config: Qwen35Model.Config) -> TpuQwen35Model.Config:
     A ``TpuQwen35Model.Config`` without a vision encoder.
   """
   for i, layer in enumerate(config.layers):
-    if layer.attention is not None:
+    if isinstance(layer.attention, GatedDeltaNet.Config):
+      layer.attention = derive(
+          layer.attention,
+          TpuGatedDeltaNet.Config,
+          inner_attention=derive(
+              layer.attention.inner_attention,
+              TpuInnerGatedDeltaNet.Config,
+              kernel=TpuGatedDeltaKernel.Config(),
+          ),
+          norm=derive(layer.attention.norm, TpuRMSNormGated.Config),
+      )
+      # TPU: SimpleFSDP-safe init; reset_parameters() inits a gathered copy.
+      for conv in (
+          layer.attention.conv_q,
+          layer.attention.conv_k,
+          layer.attention.conv_v,
+      ):
+        conv.param_init = _CONV1D_INIT
+    elif isinstance(layer.attention, Qwen35Attention.Config):
       layer.attention = derive(
           layer.attention,
           TpuQwen35Attention.Config,
           inner_attention=SlidingWindowScaledDotProductInnerAttention.Config(),
       )
-    if layer.delta_net is not None:
-      layer.delta_net = derive(
-          layer.delta_net,
-          TpuGatedDeltaNet.Config,
-          inner_gated_delta_net=TpuInnerGatedDeltaNet.Config(
-              kernel=TpuGatedDeltaKernel.Config()
-          ),
-          norm=derive(layer.delta_net.norm, TpuRMSNormGated.Config),
-      )
-      # TPU: SimpleFSDP-safe init; reset_parameters() inits a gathered copy.
-      for conv in (
-          layer.delta_net.conv_q,
-          layer.delta_net.conv_k,
-          layer.delta_net.conv_v,
-      ):
-        conv.param_init = _CONV1D_INIT
-    if layer.moe is not None:
-      layer.moe.load_balance_coeff = None
+    if hasattr(layer.feed_forward, "load_balance_coeff"):
+      layer.feed_forward.load_balance_coeff = None
     config.layers[i] = derive(layer, TpuQwen35TransformerBlock.Config)
-  return derive(config, TpuQwen35Model.Config, vision_encoder=None)
+  if hasattr(config, "vision_encoder"):
+    return derive(config, TpuQwen35Model.Config, vision_encoder=None)
+  return derive(config, TpuQwen35Model.Config)
 
 
 def model_registry(
@@ -108,7 +116,8 @@ def model_registry(
     *,
     seq_len: int | None = None,
     attn_backend: str = "sdpa",
-    converters: list[ModelConfigConverter.Config] | None = None,
+    converters: list[Any] | None = None,
+    parallelism=None,
 ) -> Qwen35Model.Config:
   """Returns a TPU ``Qwen35Model.Config`` for a text-only Qwen3.5 flavor."""
   if attn_backend != "sdpa":
@@ -116,14 +125,17 @@ def model_registry(
         "Qwen3.5 on TPU supports only attn_backend='sdpa', got "
         f"{attn_backend!r}"
     )
-  return to_tpu_model_config(
-      upstream_qwen3_5.build_model_config(
-          flavor,
-          seq_len=seq_len,
-          attn_backend="sdpa",
-          converters=converters,
-      )
+  if parallelism is None:
+    from torchtitan.config.parallelism import ParallelismConfig
+    parallelism = ParallelismConfig()
+  config = upstream_qwen3_5.build_model_config(
+      flavor,
+      seq_len=seq_len,
+      attn_backend="flex",
+      parallelism=parallelism,
   )
+  config = apply_tpu_converters(config, converters)
+  return to_tpu_model_config(config)
 
 
 def to_tpu_model_config(model_config: Qwen35Model.Config) -> TpuQwen35Model.Config:

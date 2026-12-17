@@ -57,6 +57,12 @@ class MaxTextQwen3Config(TpuQwen3Config):
     conversion carries it over (``graph_trainer.qwen3.with_maxtext_flops``).
     """
 
+    def build_flops_estimator(self, model: nn.Module, *, seq_len: int):
+        _, flops_per_token = get_maxtext_decoder_nparams_and_flops(
+            self, model, seq_len
+        )
+        return lambda _inputs: flops_per_token
+
     def get_nparams_and_flops(
         self, model: nn.Module, seq_len: int
     ) -> tuple[int, int]:

@@ -14,7 +14,8 @@ import torch.nn.functional as F
 import torch_remat as remat
 
 from torchtitan.config import derive
-from torchtitan.config.transform import ModelConfigConverter
+from torchtitan.config.configurable import Configurable
+from torchtitan.config.transform import ModelConfigTransform
 from torchtitan.distributed.parallel_dims import MeshAxisName, ParallelDims
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.common.decoder_sharding import (
@@ -298,7 +299,7 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
     return F.linear(x, gate_weight, gate_bias), F.linear(x, up_weight, up_bias)
 
 
-class TpuTwoProjFeedForwardConverter(ModelConfigConverter):
+class TpuTwoProjFeedForwardConverter(Configurable, ModelConfigTransform):
   """Select two-projection FeedForwards before model construction.
 
   ``packed`` selects ``TpuPackedFeedForward`` (TP degree 1 only); otherwise the
@@ -306,11 +307,14 @@ class TpuTwoProjFeedForwardConverter(ModelConfigConverter):
   """
 
   @dataclass(kw_only=True, slots=True)
-  class Config(ModelConfigConverter.Config):
+  class Config(Configurable.Config):
     packed: bool = False
 
   def __init__(self, config: Config):
     self.packed = config.packed
+
+  def transform(self, model):
+    return self.convert(model)
 
   def convert(self, model_config):
     target_cls = (

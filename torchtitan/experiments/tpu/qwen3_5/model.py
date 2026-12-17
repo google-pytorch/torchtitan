@@ -12,7 +12,8 @@ import spmd_types as spmd
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.parallel_dims import MeshAxisName, ParallelDims
+from torchtitan.distributed import ParallelDims
+from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import (
     annotate_input_spmd_types,
     set_current_spmd_mesh,
@@ -20,12 +21,18 @@ from torchtitan.distributed.spmd_types import (
     spmd_local_context,
     spmd_mesh_group,
 )
+from torchtitan.experiments.tpu.components.attention import AttentionMasksType
 from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel_from_config
 from torchtitan.experiments.tpu.components.layer_loop import TpuLayerLoop
-from torchtitan.models.common.attention import AttentionMasksType, FlexInnerAttention, VarlenInnerAttention
+from torchtitan.models.common.attention import (
+    AttentionMetadataMap as Qwen35AttentionMaskDict,
+    FlexInnerAttention,
+    VarlenInnerAttention,
+)
 from torchtitan.models.common.decoder_sharding import CP, decoder_input_sharding, DP, SpmdType, TP
+from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
-from torchtitan.models.qwen3_5.model import Qwen35Attention, Qwen35AttentionMaskDict, Qwen35Model, Qwen35TransformerBlock
+from torchtitan.models.qwen3_5.model import Qwen35Attention, Qwen35Model, Qwen35TransformerBlock
 from torchtitan.models.qwen3_5.sharding import annotate_deltanet_cu_seqlens
 
 
@@ -45,7 +52,7 @@ class TpuQwen35Attention(Qwen35Attention):
   def forward(
       self,
       x_TD: torch.Tensor,
-      attention_masks: AttentionMasksType | None,
+      attention_metadata: AttentionMasksType | None,
       positions: torch.Tensor | None = None,
       *,
       full_segment_ids: torch.Tensor | None = None,
@@ -89,7 +96,7 @@ class TpuQwen35Attention(Qwen35Attention):
         xq_THK,
         xk_THK,
         xv_THV,
-        attention_masks=attention_masks,
+        attention_masks=attention_metadata,
         scale=self.scaling,
         enable_gqa=self.enable_gqa,
         # TPU: pass `positions`; SDPA / Splash mask packed documents with it.
@@ -127,18 +134,14 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
   def forward(
       self,
       x_TD: torch.Tensor,
-      attention_masks: Qwen35AttentionMaskDict | None,
+      attention_metadata: Qwen35AttentionMaskDict | None,
       positions: torch.Tensor | None = None,
       *,
       padding_mask: torch.Tensor | None = None,
       full_positions: torch.Tensor | None = None,
       full_segment_ids: torch.Tensor | None = None,
+      aux_loss_denominator: torch.Tensor | None = None,
   ) -> torch.Tensor:
-    layer_mask = (
-        attention_masks[self.attn_mask_key]
-        if attention_masks is not None
-        else None
-    )
     h_TD = self.attention_norm(x_TD)
     # TPU: both layer types get `positions` (upstream: full attention only),
     # and their whole-sequence document boundaries under CP only.
@@ -146,17 +149,21 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
       cp_kwargs = {"full_segment_ids": full_segment_ids}
     else:
       cp_kwargs = {"full_positions": full_positions}
-    h_TD = self.attn(
+    h_TD = self.attention(
         h_TD,
-        layer_mask,
+        attention_metadata,
         positions,
         **{k: v for k, v in cp_kwargs.items() if v is not None},
     )
     x_TD = x_TD + h_TD
 
     h_TD = self.ffn_norm(x_TD)
-    if self.moe_enabled:
-      x_TD = x_TD + self.moe(h_TD, padding_mask_T=padding_mask)
+    if isinstance(self.feed_forward, MoE):
+      x_TD = x_TD + self.feed_forward(
+          h_TD,
+          padding_mask_T=padding_mask,
+          aux_loss_denominator=aux_loss_denominator,
+      )
     else:
       x_TD = x_TD + self.feed_forward(h_TD)
     return x_TD

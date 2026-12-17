@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 from torch import nn
 from torchtitan.config import TrainingConfig
-from torchtitan.distributed import ParallelDims
+from torchtitan.distributed.parallel_dims import ParallelDims
 from torchtitan.experiments.graph_trainer.muse_glimmer.model import GraphTrainerMuseGlimmerModel
 from torchtitan.experiments.tpu import muse_glimmer as tpu_muse_glimmer
 from torchtitan.experiments.tpu.muse_glimmer.infra.parallelize import configure_muse_glimmer_simple_fsdp_shard_dims
@@ -50,7 +50,7 @@ class TpuGraphTrainerMuseGlimmerModel(GraphTrainerMuseGlimmerModel):
     return parallelize_muse_glimmer(
         self,
         training=training,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallel_dims,
         **kwargs,
     )
 
@@ -83,10 +83,16 @@ def parallelize_muse_glimmer(
         " PP are not supported."
     )
   configure_muse_glimmer_simple_fsdp_shard_dims(model, parallel_dims)
+  if "ac_config" in kwargs and "activation_remat" not in kwargs:
+    kwargs["activation_remat"] = kwargs.pop("ac_config")
+  if "precision" not in kwargs:
+    from torchtitan.config import PrecisionConfig  # pylint: disable=g-import-not-at-top
+
+    kwargs["precision"] = PrecisionConfig()
   return GraphTrainerMuseGlimmerModel.parallelize(
       model,
       training=training,
-      parallel_dims=parallel_dims,
+      parallelism_context=parallel_dims,
       **kwargs,
   )
 

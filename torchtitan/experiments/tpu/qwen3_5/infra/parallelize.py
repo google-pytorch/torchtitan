@@ -27,8 +27,10 @@ from torchtitan.models.common.multimodal import MultimodalModel
 def apply_qwen3_5_simple_fsdp(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims,
-    training: torchtitan.config.TrainingConfig,
+    parallel_dims: torchtitan.distributed.ParallelDims | None = None,
+    parallelism_context: torchtitan.distributed.ParallelDims | None = None,
+    training: torchtitan.config.TrainingConfig | None = None,
+    precision: torchtitan.config.PrecisionConfig | None = None,
 ) -> nn.Module:
   """Applies SimpleFSDP to Qwen3.5, using ``edp_mesh`` for routed experts.
 
@@ -45,6 +47,12 @@ def apply_qwen3_5_simple_fsdp(
   reaches this fork in an upstream sync, delete this wrapper and call
   ``apply_simple_fsdp`` directly.
   """
+  del training
+  if parallel_dims is None:
+    parallel_dims = parallelism_context
+  assert parallel_dims is not None
+  if precision is None:
+    precision = torchtitan.config.PrecisionConfig()
   if parallel_dims.ep_enabled:
     if parallel_dims.dp_replicate_enabled:
       dp_mode = (
@@ -60,12 +68,8 @@ def apply_qwen3_5_simple_fsdp(
     assert edp_mesh is not None
     edp_shard_degree = edp_mesh["edp_shard"].size()
     mp_policy = MixedPrecisionPolicy(
-        param_dtype=torchtitan.config.TORCH_DTYPE_MAP[
-            training.mixed_precision_param
-        ],
-        reduce_dtype=torchtitan.config.TORCH_DTYPE_MAP[
-            training.mixed_precision_reduce
-        ],
+        param_dtype=torchtitan.config.TORCH_DTYPE_MAP[precision.param_dtype],
+        reduce_dtype=torchtitan.config.TORCH_DTYPE_MAP[precision.reduce_dtype],
     )
     non_dp_mesh = parallel_dims.get_optional_mesh("ep")
 
@@ -100,8 +104,8 @@ def apply_qwen3_5_simple_fsdp(
 
   return apply_simple_fsdp(
       model,
-      parallel_dims=parallel_dims,
-      training=training,
+      parallelism_context=parallel_dims,
+      precision=precision,
   )
 
 
@@ -109,86 +113,74 @@ def _parallelize_text_qwen3_5_with_cp(
     model: nn.Module,
     *,
     parallel_dims: torchtitan.distributed.ParallelDims,
-    training: torchtitan.config.TrainingConfig,
+    precision: torchtitan.config.PrecisionConfig,
     parallelism: ParallelismConfig,
     compile_config: LocalCompileConfig,
-    ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointingConfig | None",
+    ac_config: "torchtitan.distributed.activation_remat.ActivationRematConfig | None",
     dump_folder: str,
     skip_dp: bool,
 ) -> nn.Module:
-  """``Qwen35Model.parallelize`` for a text-only model, allowing CP.
-
-  Upstream's ``Qwen35Model.parallelize`` rejects context parallelism because
-  its GatedDeltaNet needs the whole sequence; the TPU CP recipes run it
-  head-parallel instead (``cp_gated_delta``) and validate that in
-  ``validate_tpu_context_parallel``. This skips only that check and runs the
-  shared ``MultimodalModel.parallelize`` lifecycle that
-  ``Qwen35Model.parallelize`` delegates to: sharding annotations, the MoE
-  auxiliary-loss mesh check, activation checkpointing, per-block compile and
-  FSDP2 (on the ``(dp_shard, cp)`` mesh).
-  """
+  """``Qwen35Model.parallelize`` for a text-only model, allowing CP."""
   if model.vision_encoder is not None:
     raise NotImplementedError(
         "Qwen3.5 context parallelism on TPU is text-only."
     )
+  if skip_dp:
+    from torchtitan.experiments.tpu.parallelize import parallelize_without_fsdp  # pylint: disable=g-import-not-at-top
+
+    return parallelize_without_fsdp(
+        model,
+        parallelism_context=parallel_dims,
+        local_compile=compile_config,
+        activation_remat=ac_config,
+    )
   return MultimodalModel.parallelize(
       model,  # pyrefly: ignore[bad-argument-type]
-      parallel_dims=parallel_dims,
-      training=training,
+      parallelism_context=parallel_dims,
+      precision=precision,
       parallelism=parallelism,
-      compile_config=compile_config,
-      ac_config=ac_config,
+      local_compile=compile_config,
+      activation_remat=ac_config,
       dump_folder=dump_folder,
-      skip_dp=skip_dp,
   )
 
 
 def parallelize_qwen3_5(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims | None = None,
-    parallelism_context: torchtitan.distributed.ParallelDims | None = None,
-    training: torchtitan.config.TrainingConfig,
+    parallel_dims: torchtitan.distributed.parallel_dims.ParallelDims | None = None,
+    parallelism_context: torchtitan.distributed.parallel_dims.ParallelDims | None = None,
+    training: torchtitan.config.TrainingConfig | None = None,
+    precision: torchtitan.config.PrecisionConfig | None = None,
     parallelism: ParallelismConfig,
-    compile_config: LocalCompileConfig,
-    ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointingConfig | None",
-    dump_folder: str,
+    compile_config: LocalCompileConfig | None = None,
+    local_compile: LocalCompileConfig | None = None,
+    ac_config: "torchtitan.distributed.activation_remat.ActivationRematConfig | None" = None,
+    activation_remat: "torchtitan.distributed.activation_remat.ActivationRematConfig | None" = None,
+    dump_folder: str = "",
     skip_dp: bool = False,
     tpu_compile_mode: str = "layer",
     **kwargs,
 ) -> nn.Module:
-  """Parallelizes a text-only Qwen3.5 model on TPU, optionally with SimpleFSDP.
+  """Parallelizes a text-only Qwen3.5 model on TPU, optionally with SimpleFSDP."""
+  from torchtitan.experiments.tpu.components.compile import apply_compile  # pylint: disable=g-import-not-at-top
+  from torchtitan.experiments.tpu.parallelize import parallelize_without_fsdp  # pylint: disable=g-import-not-at-top
 
-  Delegates to upstream ``parallelize_qwen3_5`` (with context parallelism, to
-  ``_parallelize_text_qwen3_5_with_cp``). With ``--parallelism.use_simple_fsdp``
-  it skips upstream data parallelism and applies SimpleFSDP instead, as
-  ``tpu/qwen3`` does.
-
-  Args:
-    model: The model to parallelize.
-    parallel_dims: Parallel dimensions.
-    training: Training configuration.
-    parallelism: Parallelism configuration.
-    compile_config: Compile configuration.
-    ac_config: Activation checkpointing configuration.
-    dump_folder: Folder for dumped artifacts.
-    skip_dp: Whether to skip data parallelism.
-    tpu_compile_mode: TPU compile mode (``layer``, ``fullgraph`` or
-      ``aot_fx_trace``).
-    **kwargs: Unused.
-
-  Returns:
-    The parallelized model.
-  """
-  del kwargs  # Unused.
+  del training, kwargs
   if parallel_dims is None:
     parallel_dims = parallelism_context
   assert parallel_dims is not None
+  if precision is None:
+    precision = torchtitan.config.PrecisionConfig()
+  if compile_config is None:
+    compile_config = local_compile if local_compile is not None else LocalCompileConfig()
+  effective_ac = activation_remat if activation_remat is not None else ac_config
+  compile_enabled = bool(getattr(compile_config, "enable", False))
 
   if (
       parallel_dims.cp_enabled
       and parallel_dims.dp_shard > 1
-      and not compile_config.enable
+      and not compile_enabled
       and device_type == "tpu"
   ):
     logger.warning(
@@ -197,18 +189,14 @@ def parallelize_qwen3_5(
         " it compiled (--compile.enable, or the TpuGraphTrainer recipes)."
     )
   if parallel_dims.cp_enabled:
-    # TPU: the CP all-to-alls are collectives that core SelectiveAC saves,
-    # which torch-tpu cannot compile; see TPUSelectiveAC (as in tpu/qwen3).
-    ac_config = tpu_selective_ac_config(ac_config)
+    effective_ac = tpu_selective_ac_config(effective_ac)
   effective_compile_config = compile_config
-  if compile_config.enable and hasattr(model, "layers"):
-    # TPU: torch_tpu `spmd_safe` for compiled blocks. Per-block compile wraps
-    # every block, MoE included: without it, SplitCompiler splits a block at
-    # every SimpleFSDP/CP/EP collective, and with CP and EP together the split
-    # blocks give run-to-run different, sometimes non-finite, losses on TPU
-    # (8 of 8 repeated runs bit-identical with it). The whole-model modes keep
-    # MoE blocks unwrapped, including TpuGraphTrainer, which drops
-    # `tpu_compile_mode` and sets `compile.mode="aot_fx_trace"`.
+  if (
+      tpu_compile_mode in ("fullgraph", "aot_fx_trace")
+      and compile_enabled
+  ):
+    effective_compile_config = dataclasses.replace(compile_config, enable=False)
+  if getattr(effective_compile_config, "enable", False) and hasattr(model, "layers"):
     per_block = tpu_compile_mode not in ("fullgraph", "aot_fx_trace") and (
         getattr(compile_config, "mode", None) != "aot_fx_trace"
     )
@@ -216,40 +204,46 @@ def parallelize_qwen3_5(
       has_moe = any(isinstance(m, MoE) for m in layer.modules())
       if not has_moe or per_block:
         apply_spmd_safe(layer)
-  if (
-      tpu_compile_mode in ("fullgraph", "aot_fx_trace")
-      and compile_config.enable
-  ):
-    # TPU: whole-model compile modes replace upstream's per-block compile.
-    effective_compile_config = dataclasses.replace(compile_config, enable=False)
 
-  parallelize = (
-      _parallelize_text_qwen3_5_with_cp
-      if parallel_dims.cp_enabled
-      else type(model).parallelize
-  )
-  parallelize(
-      model,  # pyrefly: ignore[bad-argument-type]
-      ac_config=ac_config,  # pyrefly: ignore[bad-argument-type]
-      compile_config=effective_compile_config,
-      dump_folder=dump_folder,
-      parallel_dims=parallel_dims,
-      parallelism=parallelism,
-      # TPU: SimpleFSDP (below) replaces upstream's FSDP2.
-      skip_dp=skip_dp or parallelism.use_simple_fsdp,
-      training=training,
-  )
-  if parallelism.use_simple_fsdp:
-    # TPU: SimpleFSDP instead of FSDP2, on shard dims that divide the mesh.
+  should_skip_dp = skip_dp or parallelism.use_simple_fsdp
+  if parallel_dims.cp_enabled:
+    _parallelize_text_qwen3_5_with_cp(
+        model,
+        ac_config=effective_ac,
+        compile_config=effective_compile_config,
+        dump_folder=dump_folder,
+        parallel_dims=parallel_dims,
+        parallelism=parallelism,
+        skip_dp=should_skip_dp,
+        precision=precision,
+    )
+  elif should_skip_dp:
+    parallelize_without_fsdp(
+        model,
+        parallelism_context=parallel_dims,
+        local_compile=effective_compile_config,
+        activation_remat=effective_ac,
+    )
+  else:
+    type(model).parallelize(
+        model,  # pyrefly: ignore[bad-argument-type]
+        activation_remat=effective_ac,  # pyrefly: ignore[bad-argument-type]
+        local_compile=effective_compile_config,
+        dump_folder=dump_folder,
+        parallelism_context=parallel_dims,
+        parallelism=parallelism,
+        precision=precision,
+    )
+  apply_compile(model, effective_compile_config)
+  if parallelism.use_simple_fsdp and not skip_dp:
     configure_simple_fsdp_shard_dims(model, parallel_dims)
     model = apply_qwen3_5_simple_fsdp(
         model,
-        parallel_dims=parallel_dims,
-        training=training,
+        parallelism_context=parallel_dims,
+        precision=precision,
     )
 
-  if tpu_compile_mode == "fullgraph" and compile_config.enable:
-    # TPU: compile the whole sharded model once with the torch_tpu backend.
+  if tpu_compile_mode == "fullgraph" and compile_enabled:
     apply_spmd_safe(model)
     model = torch.compile(model, fullgraph=True, backend="tpu")
   return model

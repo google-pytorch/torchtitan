@@ -22,7 +22,8 @@ import spmd_types as spmd
 import torch
 
 from torchtitan.config import derive
-from torchtitan.config.transform import ModelConfigConverter
+from torchtitan.config.configurable import Configurable
+from torchtitan.config.transform import ModelConfigTransform
 from torchtitan.experiments.tpu.components.unflatten_shim import (
     get_unflatten_seq_len,
 )
@@ -130,16 +131,19 @@ def validate_mla_context_parallel(model: Any, parallelism: Any) -> None:
         "parallelism.context_parallel_degree=1, or use a recipe without `_mla`.")
 
 
-class TpuMLAAttentionConverter(ModelConfigConverter):
+class TpuMLAAttentionConverter(Configurable, ModelConfigTransform):
   """Select ``TpuMLAAttention`` for every DeepSeek ``Attention`` block."""
 
   @dataclass(kw_only=True, slots=True)
-  class Config(ModelConfigConverter.Config):
+  class Config(Configurable.Config):
     save_output_fp8: bool = False
     """``TpuMLAAttention.Config.save_output_fp8`` for every block."""
 
   def __init__(self, config: Config):
     self.save_output_fp8 = config.save_output_fp8
+
+  def transform(self, model):
+    return self.convert(model)
 
   def convert(self, model_config):
     for _, config, parent, field_name in list(

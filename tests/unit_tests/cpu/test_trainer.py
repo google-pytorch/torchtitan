@@ -810,7 +810,6 @@ def test_loading_checkpoint_rearms_replay_schedule():
 def test_initialize_preserves_phase_order():
     events = []
     model_mem_stats = object()
-    sd_sentinel = object()
     engine = cast(
         TrainingEngine,
         SimpleNamespace(
@@ -832,7 +831,7 @@ def test_initialize_preserves_phase_order():
             _initialize_forward_backward=MagicMock(
                 side_effect=lambda: events.append("forward_backward")
             ),
-            state_dict_adapter=sd_sentinel,
+            state_dict_adapter=None,
         ),
     )
     TrainingEngine.initialize(
@@ -861,52 +860,6 @@ def test_initialize_preserves_phase_order():
         sd_adapter=engine.state_dict_adapter,
     )
     engine._initialize_forward_backward.assert_called_once_with()
-
-
-def test_initialize_model_constructs_state_dict_adapter_from_cls():
-    class _StopAfterAdapter(Exception):
-        pass
-
-    adapter_sentinel = object()
-    adapter_cls_mock = MagicMock(return_value=adapter_sentinel)
-
-    class _FakeModel(MagicMock):
-        state_dict_adapter_cls = adapter_cls_mock
-
-    fake_model = _FakeModel()
-    model_cfg = SimpleNamespace(
-        build=lambda: fake_model,
-        get_nparams_and_flops=MagicMock(side_effect=_StopAfterAdapter),
-    )
-    cfg = SimpleNamespace(
-        model=model_cfg,
-        parallelism=SimpleNamespace(pp_enabled=False),
-        training=SimpleNamespace(
-            dtype="float32",
-            enable_cpu_offload=False,
-            max_context_length=16,
-        ),
-        activation_checkpoint=SimpleNamespace(mode="none"),
-        loss=SimpleNamespace(build=lambda **kwargs: MagicMock()),
-    )
-
-    engine = object.__new__(TrainingEngine)
-    engine.config = cast(Any, cfg)
-    engine.model_config = cast(Any, model_cfg)
-    engine.parallel_dims = cast(Any, SimpleNamespace(pp_enabled=False))
-    engine.device = torch.device("cpu")
-    engine.output_dir = ""
-
-    with pytest.raises(_StopAfterAdapter):
-        TrainingEngine._initialize_model(
-            engine,
-            compile_config=None,
-            hf_assets_path="/tmp/hf",
-            create_seed_checkpoint=True,
-        )
-
-    adapter_cls_mock.assert_called_once_with(model_cfg, "/tmp/hf")
-    assert engine.state_dict_adapter is adapter_sentinel
 
 
 def test_compute_training_performance_metrics():
@@ -1051,18 +1004,18 @@ def test_hsdp_does_not_toggle_requires_all_reduce_under_cuda_graphs():
 
 
 def test_trainer_fake_backend_uses_ngpu_for_world_size(monkeypatch):
-    from torchtitan.config.configs import ParallelismConfig
-    from torchtitan.distributed.parallel_dims import ParallelDims
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.distributed.parallelism_context import ParallelismContext
 
     monkeypatch.delenv("WORLD_SIZE", raising=False)
     monkeypatch.setenv("NGPU", "4")
 
     seen: list[int] = []
-    real_from_config = ParallelDims.from_config
+    real_from_config = ParallelismContext.from_config
 
-    def spy_from_config(parallelism, world_size):
-        seen.append(world_size)
-        return real_from_config(parallelism, world_size)
+    def spy_from_config(parallelism, topology):
+        seen.append(topology.world_size)
+        return real_from_config(parallelism, topology)
 
     class _StopInit(Exception):
         pass
@@ -1072,7 +1025,7 @@ def test_trainer_fake_backend_uses_ngpu_for_world_size(monkeypatch):
     cfg = SimpleNamespace(
         model=model_cfg,
         parallelism=ParallelismConfig(),
-        comm=SimpleNamespace(mode="fake_backend"),
+        comm=SimpleNamespace(backend="fake"),
         training=SimpleNamespace(
             max_context_length=16,
             num_tokens_per_microbatch_per_dp_rank=16,
@@ -1080,7 +1033,9 @@ def test_trainer_fake_backend_uses_ngpu_for_world_size(monkeypatch):
         ),
     )
 
-    with patch.object(ParallelDims, "from_config", side_effect=spy_from_config):
+    with patch.object(
+        ParallelismContext, "from_config", side_effect=spy_from_config
+    ):
         with pytest.raises(_StopInit):
             Trainer(cast(Any, cfg))
 

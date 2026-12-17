@@ -14,7 +14,7 @@ and removed ``ModelSpec.parallelize_fn``. This file serves two roles:
    ``tpu_parallelize_fn`` routes them to their existing TPU wrappers (and passes
    ``tpu_compile_mode``) to avoid adding 5 new ``Tpu*Model`` subclasses here.
 
-TODO(jeremiahhsu): Remove ``tpu_parallelize_fn`` and ``_takes_tpu_compile_mode``
+TODO(jerryx99): Remove ``tpu_parallelize_fn`` and ``_takes_tpu_compile_mode``
 once synced past upstream pytorch/torchtitan#4894 (``LocalCompileConfig`` for
 TPU compile options) and pytorch/torchtitan#5842 (``StorageShardingConfig`` /
 ``parallelism.storage_sharding`` on ``ParallelismContext`` from #4905 for TPU

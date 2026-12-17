@@ -292,37 +292,19 @@ def compute_annotated_loss(
     pred: torch.Tensor,
     labels: torch.Tensor,
     loss_kwargs: dict[str, Any] | None = None,
-) -> tuple[torch.Tensor, Any]:
-    """Compute ``(loss, metrics)`` with the same FX metadata convention as GraphTrainer.
-
-    ``loss_fn`` follows the loss protocol: it returns ``(loss, metrics)``, or a
-    bare loss tensor, which is treated as ``(loss, {})``. ``metrics`` may be any
-    pytree of tensors (e.g. per-token log-probs for an RL actor update); the
-    traced step returns it as graph outputs, so built-in losses, whose metrics
-    are ``{}``, add no outputs.
-    """
+) -> torch.Tensor:
+    """Compute the loss tensor with the same FX metadata convention as GraphTrainer."""
     annotated_loss_fn = annotate_fn({_MODULE_FQN: "loss"})(loss_fn)
     result = annotated_loss_fn(pred, labels, **(loss_kwargs or {}))
-    if not isinstance(result, tuple):
-        return result, {}
-    if len(result) != 2:
-        raise ValueError(
-            "GraphTrainer loss functions must return a loss tensor or "
-            "(loss tensor, metrics)."
-        )
-    loss, metrics = result
-    non_tensors = [
-        type(leaf).__name__
-        for leaf in tree_leaves(metrics)
-        if not isinstance(leaf, torch.Tensor)
-    ]
-    if non_tensors:
-        # A Python scalar would be baked into the traced graph as a constant.
-        raise ValueError(
-            "GraphTrainer loss metrics must be tensors, got leaves of type "
-            f"{sorted(set(non_tensors))}."
-        )
-    return loss, metrics
+    if isinstance(result, tuple):
+        if len(result) != 2:
+            raise ValueError(
+                "GraphTrainer loss functions must return a loss tensor or "
+                "(loss tensor, metrics)."
+            )
+        loss, _metrics = result
+        return loss
+    return result
 
 
 def accumulate_param_grads_(

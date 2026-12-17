@@ -379,6 +379,17 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
     # Upstream consumers read "compile is not None and <component> in
     # components"; keep the fork's explicit switch consistent with that.
     sync_compile_components(self)
+    # Keep TPU's optimizer_compile="in_graph" and upstream's
+    # trace_optimizer_step (#5626) synchronized.
+    if self.optimizer_compile == "in_graph":
+      self.trace_optimizer_step = True
+    elif self.trace_optimizer_step:
+      if self.optimizer_compile == "separate_graph":
+        raise ValueError(
+            "compile.trace_optimizer_step=True cannot be combined with "
+            "compile.optimizer_compile='separate_graph'."
+        )
+      self.optimizer_compile = "in_graph"
 
 
 def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:

@@ -41,6 +41,7 @@ from torchtitan.experiments.tpu.components.remat_regions import (
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import
 from torchtitan.models.common.attention import VarlenMetadata, segment_ids_from_positions
+from torchtitan.models.common.linear import Linear
 from torchtitan.models.qwen3_5.gdn import GatedDeltaKernel, GatedDeltaNet, InnerGatedDeltaNet, RMSNormGated
 
 logger = logging.getLogger(__name__)
@@ -807,6 +808,18 @@ class GatedDeltaDocumentResets(Configurable):
     self.enabled = config.enabled
 
 
+def _is_plain_linear(module: torch.nn.Module) -> bool:
+  """Whether ``module`` is a plain ``nn.Linear`` that computes ``F.linear``."""
+  if not isinstance(module, torch.nn.Linear):
+    return False
+  forward = type(module).forward
+  # Upstream's ``Linear.forward`` only flattens/unflattens stacked weights
+  # (``num_linears > 1``); a single projection is a plain ``F.linear``.
+  return forward is torch.nn.Linear.forward or (
+      forward is Linear.forward and getattr(module, "num_linears", 1) == 1
+  )
+
+
 class TpuGatedDeltaNet(GatedDeltaNet):
   """``GatedDeltaNet`` that passes ``positions`` to its inner module.
 
@@ -894,7 +907,7 @@ class TpuGatedDeltaNet(GatedDeltaNet):
         self.in_proj_a,
         self.in_proj_b,
     )
-    if all(type(m).forward is torch.nn.Linear.forward for m in projs):
+    if all(_is_plain_linear(m) for m in projs):
       wbs = [(m.weight, m.bias) for m in projs]
       with annotate_region(GATED_DELTA_IN_PROJ):
         query_TC, key_TC, value_TC, gate_TC, a_TH, b_TH = (

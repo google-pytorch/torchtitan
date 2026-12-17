@@ -302,12 +302,9 @@ def run_parity(
       for name, param in hf_model.named_parameters()
       if param.grad is not None
   }
+  # from_hf packs HF's separate gate/up grads into the native stacked w13
+  # layout, exactly as it does for weights (as in the Qwen3.5 test).
   expected = adapter.from_hf(hf_grads)
-  # HF has separate gate/up grads; fold them into the fused w13 layout with
-  # the same merge the load hook applies to weights (as the Qwen3.5 test).
-  for name, module in tt_model.named_modules():
-    if isinstance(module, FeedForward):
-      module._merge_w13_on_load(module, expected, f"{name}.")
   actual = {
       name: param.grad.detach().float().cpu()
       for name, param in tt_model.named_parameters()

@@ -70,6 +70,7 @@ from torchtitan.experiments.tpu.graph_trainer import (
 from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     FwdOutputs,
     TpuGraphTrainer,
+    TpuGraphTrainingEngine,
 )
 from torchtitan.experiments.tpu.graph_trainer.gemma4 import (
     model_registry as tpu_gemma4_graph_registry,
@@ -498,8 +499,9 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
 
     config = JaxJobConfig.derive_from(source)
 
+    # Upstream ec953b36: a present generic CompileConfig means enabled.
     self.assertIs(type(config.compile), CompileConfig)
-    self.assertTrue(config.compile.enable)
+    self.assertFalse(hasattr(config.compile, "enable"))
     self.assertEqual(config.compile.components, ["model"])
     self.assertEqual(config.compile.backend, "tpu")
     self.assertFalse(
@@ -510,12 +512,11 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
   @parameterized.named_parameters(
       (
           "generic",
-          CompileConfig(enable=True, components=["model"], backend="tpu"),
+          CompileConfig(components=["model"], backend="tpu"),
       ),
       (
           "graph",
           GraphTrainerCompileConfig(
-              enable=True,
               components=["model"],
               backend="tpu",
               memory_policy="full",
@@ -531,6 +532,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     )
 
     self.assertIsInstance(config.compile, TpuGraphTrainerCompileConfig)
+    self.assertTrue(config.compile.enable)
     self.assertEqual(config.compile.components, ["model"])
     self.assertEqual(config.compile.backend, "tpu")
     self.assertEqual(config.compile.pass_pipeline, "tpu")
@@ -586,6 +588,80 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertEqual(config.compile.optimizer_compile, "separate_graph")
     self.assertFalse(config.compile.compile_grad_norm)
     self.assertFalse(config.compile.materialize_forward_before_backward)
+
+  @parameterized.parameters(
+      TpuTrainerCompileConfig, TpuGraphTrainerCompileConfig
+  )
+  def test_disabled_compile_keeps_its_components_for_enabling(
+      self, compile_cls
+  ) -> None:
+    # Upstream reads `"model" in compile.components`, so a disabled config
+    # presents none; enabling it must bring back what was asked for.
+    disabled = compile_cls()
+    self.assertFalse(disabled.enable)
+    self.assertEqual(disabled.components, [])
+    self.assertEqual(
+        dataclasses.replace(disabled, enable=True).components,
+        ["model", "loss"],
+    )
+
+    custom = compile_cls(components=["model"])
+    self.assertEqual(custom.components, [])
+    enabled = dataclasses.replace(custom, enable=True)
+    self.assertEqual(enabled.components, ["model"])
+    self.assertEqual(
+        dataclasses.replace(enabled, enable=False).components, []
+    )
+    self.assertEqual(
+        dataclasses.replace(enabled, components=["loss"]).components,
+        ["loss"],
+    )
+
+  @parameterized.parameters(
+      TpuTrainerCompileConfig, TpuGraphTrainerCompileConfig
+  )
+  def test_enable_assigned_after_construction_is_rejected(
+      self, compile_cls
+  ) -> None:
+    # `components` follows `enable` only at construction; the TPU entry points
+    # refuse an enabled config that would compile nothing.
+    from torchtitan.experiments.tpu.tpu_job_config import validate_compile_components  # pylint: disable=g-import-not-at-top
+
+    compile_config = compile_cls()
+    validate_compile_components(compile_config)
+    validate_compile_components(None)
+    compile_config.enable = True
+    self.assertEqual(compile_config.components, [])
+    with self.assertRaisesRegex(ValueError, "compile.components is empty"):
+      validate_compile_components(compile_config)
+    validate_compile_components(dataclasses.replace(compile_cls(), enable=True))
+
+    enabled = compile_cls(enable=True)
+    enabled.enable = False
+    with self.assertRaisesRegex(ValueError, "compile.enable is unset"):
+      validate_compile_components(enabled)
+    validate_compile_components(dataclasses.replace(enabled, enable=False))
+
+  def test_cli_enable_compiles_a_recipe_that_leaves_compile_off(self) -> None:
+    # tyro builds the parsed config from the recipe's default instance, whose
+    # `components` is already empty. `--compile.enable` alone used to yield an
+    # enabled config with no components, i.e. nothing compiled (flux_dev).
+    args = [
+        "--module=torchtitan.experiments.tpu.llama3",
+        "--config=llama3_debugmodel",
+    ]
+    default = ConfigManager().parse_args(args)
+    self.assertFalse(default.compile.enable)
+    self.assertEqual(default.compile.components, [])
+
+    enabled = ConfigManager().parse_args(args + ["--compile.enable"])
+    self.assertTrue(enabled.compile.enable)
+    self.assertEqual(enabled.compile.components, ["model", "loss"])
+
+    model_only = ConfigManager().parse_args(
+        args + ["--compile.enable", "--compile.components", "model"]
+    )
+    self.assertEqual(model_only.compile.components, ["model"])
 
   def test_graph_optimizer_compile_mode_is_cli_addressable(self) -> None:
     config = ConfigManager().parse_args([
@@ -1269,7 +1345,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
             base.compile,
             fsdp_barrier_policy="interleave",
             fsdp_allreduce_slice_parameter_patterns=(
-                "layers.*.feed_forward.w13_packed.weight",
+                "layers.*.feed_forward.w13.weight",
             ),
             fsdp_allreduce_slice_max_input_bytes=51200 * 5120 * 4,
         ),
@@ -2947,14 +3023,14 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
             get_optional_mesh=meshes.__getitem__,
             get_mesh=get_mesh,
         ),
-        step=1,
+        num_completed_steps=1,
     )
     with mock.patch.object(
         tpu_graph_trainer_module.dist_utils,
         "dist_sum_tensor",
         side_effect=lambda x, mesh=None, extra_pg=None: x,
     ) as sum_mock:
-      global_L2 = TpuGraphTrainer._maybe_log_ep_drop_stats(
+      global_L2 = tpu_graph_trainer_module.TpuGraphTrainingEngine._maybe_log_ep_drop_stats(
           typing.cast(typing.Any, trainer)
       )
     sum_mock.assert_called_once()
@@ -2975,7 +3051,7 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
             ep_enabled=True,
             get_optional_mesh=lambda name: None,
         ),
-        step=1,
+        num_completed_steps=1,
     )
     with (
         mock.patch.object(
@@ -2985,7 +3061,7 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
         ) as sum_mock,
         mock.patch.object(tpu_graph_trainer_module, "logger") as log_mock,
     ):
-      global_L2 = TpuGraphTrainer._maybe_log_ep_drop_stats(
+      global_L2 = tpu_graph_trainer_module.TpuGraphTrainingEngine._maybe_log_ep_drop_stats(
           typing.cast(typing.Any, trainer)
       )
     sum_mock.assert_called_once()
@@ -3000,13 +3076,13 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
     )
     stats = torch.zeros(2, 2, dtype=torch.int32)
     overflow = torch.tensor([1, 2], dtype=torch.int32)
-    out = TpuGraphTrainer._pop_ep_drop_stat_outputs(
+    out = tpu_graph_trainer_module.TpuGraphTrainingEngine._pop_ep_drop_stat_outputs(
         typing.cast(typing.Any, trainer), ("outs", stats, [overflow])
     )
     self.assertEqual(out, "outs")
     self.assertIs(trainer._ep_drop_stats_L2, stats)
     self.assertIs(trainer._ep_overflow_L, overflow)
-    TpuGraphTrainer._pop_ep_drop_stat_outputs(
+    tpu_graph_trainer_module.TpuGraphTrainingEngine._pop_ep_drop_stat_outputs(
         typing.cast(typing.Any, trainer), ("outs", stats, [])
     )
     self.assertIsNone(trainer._ep_overflow_L)
@@ -3061,7 +3137,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
         routing_metrics=(),
         grads=(grad,),
     )
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(tpu_graph_trainer_module.TpuGraphTrainingEngine)
     trainer._traced_step = object()
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
@@ -3085,7 +3161,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
                 tpu_graph_trainer_module, "_accumulate_param_grads_foreach_"
             ) as foreach,
         ):
-          trainer._make_fx_forward_backward_step(
+          trainer._make_fx_forward_backward_microbatch(
               nn.Module(), None, None, None, [param], {}
           )
         self.assertEqual(foreach.call_count, int(enabled))
@@ -3096,7 +3172,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     params = tuple(p for p in model.parameters() if p.requires_grad)
 
     def build_stub(max_traced_shapes: int, pass_pipeline: str = "none"):
-      trainer = object.__new__(TpuGraphTrainer)
+      trainer = object.__new__(TpuGraphTrainingEngine)
       trainer._traced_step = None
       trainer._graph_runner = None
       trainer._trace_cache = {}
@@ -3126,17 +3202,17 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     x4 = torch.randn(4, 4)
     y4 = torch.zeros(4, 3)
     vt = torch.tensor(4.0)
-    loss4 = t1._make_fx_forward_backward_step(model, x4, y4, vt, params, {})
+    loss4 = t1._make_fx_forward_backward_microbatch(model, x4, y4, vt, params, {})
     self.assertEqual(loss4.ndim, 0)
     self.assertLen(t1._trace_cache, 1)
     # Different token value with the same shape hits the single cached trace.
-    t1._make_fx_forward_backward_step(model, x4, y4, torch.tensor(8.0), params, {})
+    t1._make_fx_forward_backward_microbatch(model, x4, y4, torch.tensor(8.0), params, {})
     self.assertLen(t1._trace_cache, 1)
     # A second shape fails when max_traced_shapes=1.
     x6 = torch.randn(6, 4)
     y6 = torch.zeros(6, 3)
     with self.assertRaisesRegex(RuntimeError, "max_traced_shapes=1"):
-      t1._make_fx_forward_backward_step(model, x6, y6, vt, params, {})
+      t1._make_fx_forward_backward_microbatch(model, x6, y6, vt, params, {})
 
     # With max_traced_shapes=2, both shapes trace once and reuse on alternating calls.
     t2 = build_stub(max_traced_shapes=2)
@@ -3144,15 +3220,15 @@ class ForeachGradAccumulationTest(absltest.TestCase):
         "torchtitan.experiments.graph_trainer.make_fx_tracer.minimal_fx_tracer",
         wraps=make_fx_tracer.minimal_fx_tracer,
     ) as trace_spy:
-      t2._make_fx_forward_backward_step(model, x4, y4, vt, params, {})
-      t2._make_fx_forward_backward_step(model, x6, y6, vt, params, {})
-      t2._make_fx_forward_backward_step(model, x4, y4, torch.tensor(2.0), params, {})
-      t2._make_fx_forward_backward_step(model, x6, y6, torch.tensor(3.0), params, {})
+      t2._make_fx_forward_backward_microbatch(model, x4, y4, vt, params, {})
+      t2._make_fx_forward_backward_microbatch(model, x6, y6, vt, params, {})
+      t2._make_fx_forward_backward_microbatch(model, x4, y4, torch.tensor(2.0), params, {})
+      t2._make_fx_forward_backward_microbatch(model, x6, y6, torch.tensor(3.0), params, {})
     self.assertEqual(trace_spy.call_count, 2)
     self.assertLen(t2._trace_cache, 2)
 
     # close() drops every cached graph and the active one.
-    with mock.patch.object(tpu_graph_trainer_module.GraphTrainer, "close"):
+    with mock.patch.object(tpu_graph_trainer_module.GraphTrainingEngine, "close"):
       t2.close()
     self.assertEmpty(t2._trace_cache)
     self.assertIsNone(t2._traced_step)
@@ -3181,7 +3257,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
 
     model = MaskedLinear()
     params = tuple(p for p in model.parameters() if p.requires_grad)
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(TpuGraphTrainingEngine)
     trainer._traced_step = None
     trainer._graph_runner = None
     trainer._trace_cache = {}
@@ -3217,7 +3293,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     ) as trace_spy:
       for step in range(3):
         doc_ids = torch.arange(256) // (64 + 32 * step)  # new data, same shape
-        trainer._make_fx_forward_backward_step(
+        trainer._make_fx_forward_backward_microbatch(
             model, x, y, vt, params, {"attention_masks": fresh_block_mask(doc_ids)}
         )
     self.assertIn(BlockMask, pytree.SUPPORTED_NODES)
@@ -3234,7 +3310,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     class Mode(enum.Enum):
       TRAIN = 1
 
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(TpuGraphTrainingEngine)
     trainer._traced_step = None
     trainer._graph_runner = None
     trainer._trace_cache = {}
@@ -3266,7 +3342,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
 
   def test_trace_cache_miss_error_names_only_changed_leaves(self) -> None:
     """The cap error lists the changed leaves by path, not the whole cache key."""
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(TpuGraphTrainingEngine)
     trainer._traced_step = None
     trainer._graph_runner = None
     trainer._trace_cache = {}
@@ -3304,7 +3380,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
       def __eq__(self, other):
         return isinstance(other, StepOptions)
 
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(TpuGraphTrainingEngine)
     x = torch.zeros(4, 4)
     with self.assertRaisesRegex(
         TypeError, r"input leaf extra_kwargs\['opts'\] of type .*StepOptions cannot be part"
@@ -3313,7 +3389,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
 
   def test_trace_cache_key_includes_stride_requires_grad_and_placements(self) -> None:
     """Inputs with the same shape and dtype but a different layout get their own graph."""
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(TpuGraphTrainingEngine)
     trainer._traced_step = None
     trainer._graph_runner = None
     trainer._trace_cache = {}
@@ -3378,7 +3454,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     class Loaded(Exception):
       pass
 
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(TpuGraphTrainingEngine)
     trainer._traced_step = None
     trainer._graph_runner = None
     trainer._trace_cache = {}
@@ -3394,10 +3470,10 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     x, y, vt = torch.randn(4, 4), torch.zeros(4, 3), torch.tensor(4.0)
     extra_kwargs = {"positions": torch.arange(4)}
     with mock.patch.object(
-        TpuGraphTrainer, "_load_precompiled_fx_trace", side_effect=Loaded
+        TpuGraphTrainingEngine, "_load_precompiled_fx_trace", side_effect=Loaded
     ) as load:
       with self.assertRaises(Loaded):
-        trainer._make_fx_forward_backward_step(
+        trainer._make_fx_forward_backward_microbatch(
             model, x, y, vt, list(model.parameters()), extra_kwargs
         )
     load.assert_called_once()
@@ -3452,7 +3528,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     """forward_step: loss + loss metrics without gradients, cached next to the training step."""
     model = nn.Linear(4, 3, bias=False)
     params = tuple(p for p in model.parameters() if p.requires_grad)
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(TpuGraphTrainingEngine)
     trainer._traced_step = None
     trainer._graph_runner = None
     trainer._trace_cache = {}
@@ -3492,7 +3568,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     self.assertLen(trainer._trace_cache, 1)
 
     # The training step with the same inputs gets its own entry.
-    trainer._make_fx_forward_backward_step(model, x4, y4, vt, params, {})
+    trainer._make_fx_forward_backward_microbatch(model, x4, y4, vt, params, {})
     self.assertLen(trainer._trace_cache, 2)
     self.assertIsNotNone(model.weight.grad)
 
@@ -3550,12 +3626,13 @@ class ForeachGradAccumulationTest(absltest.TestCase):
 
     model = TrainingOnlyCounter()
     model.train()
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(TpuGraphTrainingEngine)
     trainer._traced_step = None
     trainer._graph_runner = None
     trainer._trace_cache = {}
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
+    trainer._ep_load_stats_enabled = False
     trainer.train_context = contextlib.nullcontext
     trainer.parallel_dims = None
     trainer._graph_splitter = SimpleNamespace(enabled=False)
@@ -3587,7 +3664,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
   def test_forward_step_registers_in_graph_optimizer_buffers_first(self) -> None:
     """With optimizer_compile='in_graph', forward_step registers the optstate buffers before tracing."""
     model = SimpleNamespace(preprocess_inputs=lambda input_dict, **_: (input_dict["input"], (), {}))
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(TpuGraphTrainingEngine)
     trainer.parallel_dims = SimpleNamespace(pp_enabled=False)
     trainer.config = SimpleNamespace(
         compile=SimpleNamespace(mode="aot_fx_trace", precompile_artifact_dir=None),
@@ -3609,7 +3686,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     """With MoE routing metrics on, forward_step neither collects nor writes them back."""
     self.assertEqual(FwdOutputs._fields, ("loss", "loss_metrics"))
     model = nn.Linear(4, 3, bias=False)
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(TpuGraphTrainingEngine)
     trainer._traced_step = None
     trainer._graph_runner = None
     trainer._trace_cache = {}
@@ -3652,7 +3729,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
 
   def test_forward_step_requires_cache_tag_with_custom_loss(self) -> None:
     """A custom loss_fn without a cache_tag would share the default loss's cache slot."""
-    trainer = object.__new__(TpuGraphTrainer)
+    trainer = object.__new__(TpuGraphTrainingEngine)
     # pp_enabled makes forward_step stop right after the cache_tag check.
     trainer.parallel_dims = SimpleNamespace(pp_enabled=True)
     trainer.config = SimpleNamespace(compile=SimpleNamespace(mode="aot_fx_trace"))
@@ -3692,6 +3769,66 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     self.assertIs(compile_pass.func, tpu_backend_pass.tpu_backend_compile_pass)
     self.assertIs(compile_pass.keywords["dual_sc_config"], dual_sc)
 
+  def test_load_checkpoint_registers_in_graph_optimizer_buffers(self) -> None:
+    import tempfile
+    import torch.distributed.checkpoint as dcp
+    from torchtitan.components.checkpointer.base import ModelWrapper
+
+    def make_engine():
+      model = nn.Linear(4, 3, bias=False)
+      engine = object.__new__(TpuGraphTrainingEngine)
+      engine._optimizer_in_graph = True
+      engine._opt_state_registered = False
+      engine.model_parts = [model]
+      engine.device = torch.device("cpu")
+      engine.lr_schedulers = SimpleNamespace(
+          schedulers=[SimpleNamespace(get_last_lr=lambda: [1e-3])]
+      )
+      engine.config = SimpleNamespace(
+          checkpointer=SimpleNamespace(load_step=-1)
+      )
+      return engine, model
+
+    src_engine, src_model = make_engine()
+    src_engine._register_optimizer_buffers()
+    src_model._optstate_weight_exp_avg.fill_(2.5)
+    src_model._optstate_weight_exp_avg_sq.fill_(0.75)
+    src_model._optstate_step.fill_(3.0)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      dcp.save(
+          {"model": ModelWrapper(src_model)},
+          checkpoint_id=tmpdir,
+          no_dist=True,
+      )
+
+      dst_engine, dst_model = make_engine()
+
+      def fake_load(step=-1):
+        del step
+        dcp.load(
+            {"model": ModelWrapper(dst_model)},
+            checkpoint_id=tmpdir,
+            no_dist=True,
+        )
+        return True
+
+      dst_engine.checkpointer = SimpleNamespace(load=fake_load)
+      self.assertFalse(dst_engine._opt_state_registered)
+      self.assertTrue(dst_engine.load_checkpoint())
+      self.assertTrue(dst_engine._opt_state_registered)
+      torch.testing.assert_close(
+          dst_model._optstate_step, torch.tensor(3.0)
+      )
+      torch.testing.assert_close(
+          dst_model._optstate_weight_exp_avg,
+          torch.full_like(dst_model.weight, 2.5),
+      )
+      torch.testing.assert_close(
+          dst_model._optstate_weight_exp_avg_sq,
+          torch.full_like(dst_model.weight, 0.75),
+      )
+
 
 class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
 
@@ -3719,7 +3856,7 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
         parallel_dims=SimpleNamespace(
             ep_enabled=ep_enabled, get_optional_mesh=meshes.__getitem__
         ),
-        step=3,
+        num_completed_steps=3,
     )
     with mock.patch.object(
         tpu_graph_trainer_module,
@@ -3728,7 +3865,7 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
     ) as max_mock, mock.patch.object(
         tpu_graph_trainer_module.logger, "info"
     ) as info_mock:
-      global_L2 = TpuGraphTrainer._maybe_log_ep_load_stats(
+      global_L2 = TpuGraphTrainingEngine._maybe_log_ep_load_stats(
           typing.cast(typing.Any, trainer)
       )
     max_mock.assert_called_once()
@@ -3756,7 +3893,7 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
         parallel_dims=SimpleNamespace(
             ep_enabled=False, get_optional_mesh=lambda name: None
         ),
-        step=1,
+        num_completed_steps=1,
     )
     with mock.patch.object(
         tpu_graph_trainer_module,
@@ -3764,14 +3901,14 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
         side_effect=lambda x, mesh=None, extra_pg=None: x,
     ):
       with self.assertRaisesRegex(RuntimeError, r"MoE layer\(s\) \[0\]"):
-        TpuGraphTrainer._maybe_log_ep_load_stats(
+        TpuGraphTrainingEngine._maybe_log_ep_load_stats(
             typing.cast(typing.Any, trainer)
         )
 
   def test_load_stats_off_logs_nothing(self):
     trainer = SimpleNamespace(_ep_load_stats_enabled=False)
     self.assertIsNone(
-        TpuGraphTrainer._maybe_log_ep_load_stats(
+        TpuGraphTrainingEngine._maybe_log_ep_load_stats(
             typing.cast(typing.Any, trainer)
         )
     )
@@ -3784,16 +3921,16 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
   def test_flag_without_ep_layers_stays_off(self, flag):
     trainer = SimpleNamespace(
         model_parts=[nn.Linear(2, 2)],
-        _ep_step_stats_unavailable=lambda config, **kwargs: None,
-    )
-    config = SimpleNamespace(
-        tpu_config=SimpleNamespace(log_required_ep_capacity_factor=flag)
+        _ep_step_stats_unavailable=lambda **kwargs: None,
+        config=SimpleNamespace(
+            tpu_config=SimpleNamespace(log_required_ep_capacity_factor=flag)
+        ),
     )
     with mock.patch.object(
         tpu_graph_trainer_module.logger, "warning"
     ) as warning_mock:
-      enabled = TpuGraphTrainer._configure_ep_load_stats(
-          typing.cast(typing.Any, trainer), typing.cast(typing.Any, config)
+      enabled = TpuGraphTrainingEngine._configure_ep_load_stats(
+          typing.cast(typing.Any, trainer)
       )
     self.assertFalse(enabled)
     if flag:
@@ -3808,32 +3945,37 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
     stacked = layer_stack.StackedLayers(
         nn.ModuleDict({"0": nn.Linear(2, 2)}), [], use_scan=True
     )
-    trainer = SimpleNamespace(model_parts=[stacked])
-    cfg = SimpleNamespace(compile=SimpleNamespace(precompile_artifact_dir=""))
+    trainer = SimpleNamespace(
+        model_parts=[stacked],
+        config=SimpleNamespace(
+            compile=SimpleNamespace(precompile_artifact_dir="")
+        ),
+    )
     # Drop stats still refuse stacked layers; load stats allow them.
     self.assertIn(
         "stacked layers",
-        TpuGraphTrainer._ep_step_stats_unavailable(
-            typing.cast(typing.Any, trainer), typing.cast(typing.Any, cfg)
+        TpuGraphTrainingEngine._ep_step_stats_unavailable(
+            typing.cast(typing.Any, trainer)
         ),
     )
     self.assertIsNone(
-        TpuGraphTrainer._ep_step_stats_unavailable(
+        TpuGraphTrainingEngine._ep_step_stats_unavailable(
             typing.cast(typing.Any, trainer),
-            typing.cast(typing.Any, cfg),
             allow_stacked=True,
         )
     )
     # Precompiled steps remain unavailable for both.
-    precomp_cfg = SimpleNamespace(
-        compile=SimpleNamespace(precompile_artifact_dir="/tmp/precomp")
+    precomp_trainer = SimpleNamespace(
+        model_parts=[stacked],
+        config=SimpleNamespace(
+            compile=SimpleNamespace(precompile_artifact_dir="/tmp/precomp")
+        ),
     )
     for allow_stacked in (False, True):
       self.assertIn(
           "precompiled",
-          TpuGraphTrainer._ep_step_stats_unavailable(
-              typing.cast(typing.Any, trainer),
-              typing.cast(typing.Any, precomp_cfg),
+          TpuGraphTrainingEngine._ep_step_stats_unavailable(
+              typing.cast(typing.Any, precomp_trainer),
               allow_stacked=allow_stacked,
           ),
       )

@@ -182,9 +182,14 @@ def with_split_optimizers_by_mesh(
     return post_optimizer_build_and_split_by_mesh
 
 
-# ``load_state_dict`` pre-hooks of the modules that keep several logical
-# parameters in one physical parameter: wq/wk/wv in wqkv, w1/w3 in w13.
-_FUSED_MERGE_HOOKS = ("_merge_qkv_on_load", "_merge_w13_on_load")
+# ``load_state_dict`` pre-hooks of the modules whose checkpoint layout differs
+# from their physical parameter: wq/wk/wv in wqkv, w1/w3 in w13, or stacked
+# [2, F, D] w13 in packed [2F, D] w13.
+_FUSED_MERGE_HOOKS = (
+    "_merge_qkv_on_load",
+    "_merge_w13_on_load",
+    "_flatten_w13_on_load",
+)
 
 
 def merge_into_fused_parameters(

@@ -54,6 +54,7 @@ from typing import Any
 
 import torch
 from torch import nn
+from torch._higher_order_ops.scan import scan_op
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
 from torch.func import functional_call
@@ -1439,13 +1440,15 @@ class LayerStack:
         check_layers_are_stackable(self.layers, self.period)
         self.balanced_moes = _balanced_moes(self.template)
         templates = list(self.layers.values())[: self.period]
+        default_shard_dims: dict[LayerStackHolder, dict[str, int]] = {}
         for position, template in enumerate(templates):
             for name, p in template.named_parameters():
                 if position == 0:
                     self.names.append(name)
                 key = self._key(position, name)
                 self.entries.append((position, name, key))
-                self.holder_of(name).register_parameter(
+                holder = self.holder_of(name)
+                holder.register_parameter(
                     key,
                     nn.Parameter(
                         torch.empty(
@@ -1454,6 +1457,17 @@ class LayerStack:
                         requires_grad=p.requires_grad,
                     ),
                 )
+                mod = template
+                for part in name.split(".")[:-1]:
+                    mod = getattr(mod, part)
+                # Stacked linears ([L, num_linears, F, D]) keep num_linears on dim 1;
+                # skip it so SimpleFSDP shards F instead of replicating when
+                # num_linears < world_size (unless configure_simple_fsdp_shard_dims overrides).
+                default_shard_dims.setdefault(holder, {})[key] = (
+                    2 if getattr(mod, "num_linears", 1) > 1 else 1
+                )
+        for holder, dims in default_shard_dims.items():
+            holder._fsdp_shard_dim = dims
         # Row i of the stack is now the only copy. `layers.i.attention.wq.weight`
         # no longer resolves to a parameter, and nothing walking the tree finds
         # it.
@@ -2344,6 +2358,12 @@ def _apply_stacked_layers(
                 "scanned decoder layers need the scan backward patch and it did"
                 " not install; the warning above says which case this is."
             )
+        # Let scan run under torch.autocast("tpu"), as PyTorch already does for
+        # CUDA; autocast still casts the ops inside the body. Remove once
+        # PyTorch's HOP fallthrough list includes AutocastPrivateUse1.
+        autocast_tpu = torch._C.DispatchKey.AutocastPrivateUse1
+        if autocast_tpu not in scan_op.py_kernels:
+            scan_op.fallthrough(autocast_tpu)
 
     # Only a rewritten model calls its layers container. A stock `Decoder`
     # loops over the layers directly, so it would ignore the stacks and

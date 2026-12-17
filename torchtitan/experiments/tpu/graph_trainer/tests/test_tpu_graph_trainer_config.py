@@ -1615,8 +1615,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertEqual(config.compile.scan_segment_lengths, scan_segment_lengths)
     for path, value in self._DSV3_SCAN_EP_SWITCHES.items():
       self.assertEqual(operator.attrgetter(path)(config), value, msg=path)
-    assert config.model_spec is not None
-    model_config = config.model_spec.model
+    model_config = config.model
     self.assertEqual(
         {type(layer.attention) for layer in model_config.layers},
         {TpuMLAAttention.Config},

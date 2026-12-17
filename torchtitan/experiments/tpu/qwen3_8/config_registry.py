@@ -8,7 +8,9 @@ libtpu flags and run on TPU v6e and TPU7x alike. The `*_tpu7x` proxies, which
 target TPU7x, add TPU7x flags (``_TPU7X_FLAGS``).
 """
 
-from torchtitan.components.optimizer.optimizer import default_adamw
+import dataclasses
+
+from torchtitan.components.optim.optimizer import default_adamw
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.experiments.tpu import tpu_flags
@@ -22,7 +24,11 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
 from torchtitan.experiments.tpu.qwen3_5 import config_registry as qwen35_recipes
 from torchtitan.experiments.tpu.qwen3_8 import model_registry
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
-from torchtitan.models.common.moe import MoE, TokenChoiceTopKRouter
+from torchtitan.models.common.moe import (
+    MoE,
+    RoundRobinTokenChoiceTopKRouter,
+    TokenChoiceTopKRouter,
+)
 
 # The Qwen3.5 TPU MoE converters plus `TpuRoutedExperts`, which binds the
 # EP rank that the ragged EP transport needs (a no-op otherwise, with
@@ -148,8 +154,8 @@ def _qwen38_2_4t_base(
   )
   _use_ragged_ep_transport(cfg, capacity_factor=2.0)
   cfg.activation_checkpoint = FullAC.Config(preserve_rng_state=False)
-  cfg.optimizer = default_adamw(lr=3e-4, implementation="foreach")
-  cfg.lr_scheduler = qwen35_recipes.qwen35_moe_35b().lr_scheduler
+  cfg.optim.optimizer = default_adamw(lr=3e-4, implementation="foreach")
+  cfg.optim.lr_scheduler = qwen35_recipes.qwen35_moe_35b().optim.lr_scheduler
   cfg.checkpointer = None
   return cfg
 
@@ -309,7 +315,7 @@ def qwen38_2_4t_a95b_scan_tpu7x():
     graph_config.tpu_config.eager_mode = "DEFER_AND_FUSE"
   graph_config.tpu_config.ep_transport = "ragged_all_to_all"
   graph_config.tpu_config.ep_token_chunks = 2
-  graph_config.optimizer.implementation = "fused"
+  graph_config.optim.optimizer.implementation = "fused"
   return graph_config
 
 
@@ -495,7 +501,7 @@ def _qwen38_bf16_champ(
   cfg.tpu_config.ep_roe_3d_tokens = True
   cfg.tpu_config.ep_chunk_dw_fp32 = False
   cfg.tpu_config.ep_pack_routing_all_gather = True
-  cfg.optimizer.implementation = "fused"
+  cfg.optim.optimizer.implementation = "fused"
 
   cfg.libtpu_init_flags = tpu_flags.merge_flags(
       cfg.libtpu_init_flags,
@@ -528,11 +534,20 @@ def _qwen38_bf16_champ(
   )
 
   if balanced:
-    cfg.debug.moe_force_load_balance = True
-    for _, router, _, _ in cfg.model.traverse(
+    # Upstream #4908 replaced ``debug.moe_force_load_balance`` /
+    # ``_debug_force_load_balance`` with ``RoundRobinTokenChoiceTopKRouter``.
+    router_fields = {f.name for f in dataclasses.fields(TokenChoiceTopKRouter.Config)}
+    for _, router, parent, attr in cfg.model.traverse(
         TokenChoiceTopKRouter.Config
     ):
-      router._debug_force_load_balance = True  # pylint: disable=protected-access
+      rr_router = RoundRobinTokenChoiceTopKRouter.Config(
+          **{name: getattr(router, name) for name in router_fields}
+      )
+      if parent is not None:
+        if isinstance(parent, list):
+          parent[attr] = rr_router
+        else:
+          setattr(parent, attr, rr_router)
 
   return cfg
 

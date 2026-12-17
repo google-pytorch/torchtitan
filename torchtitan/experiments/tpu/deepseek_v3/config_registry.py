@@ -8,8 +8,9 @@ from typing import cast
 
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.observability.metrics import MetricsProcessor
-from torchtitan.components.optimizer.lr_scheduler import LRSchedulersContainer
-from torchtitan.components.optimizer.optimizer import default_adamw
+from torchtitan.components.optim import Optim
+from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
+from torchtitan.components.optim.optimizer import default_adamw
 from torchtitan.config.configs import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
@@ -134,12 +135,14 @@ def deepseek_v3_debugmodel() -> TPUTrainerConfig:
       metrics=MetricsProcessor.Config(log_freq=1),
       model=model_registry("debugmodel", attn_backend="sdpa"),
       dataloader=c4_test_dataloader(),
-      optimizer=default_adamw(lr=8e-4, implementation="foreach"),
-      lr_scheduler=LRSchedulersContainer.Config(
-          warmup_steps=2,
-          decay_ratio=0.8,
-          decay_type="linear",
-          min_lr_factor=0.0,
+      optim=Optim.Config(
+          optimizer=default_adamw(lr=8e-4, implementation="foreach"),
+          lr_scheduler=LRSchedulersContainer.Config(
+              warmup_steps=2,
+              decay_ratio=0.8,
+              decay_type="linear",
+              min_lr_factor=0.0,
+          ),
       ),
       training=TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=8 * 2048,
@@ -298,19 +301,21 @@ def _deepseek_v3_671b_fsdp(
       metrics=MetricsProcessor.Config(log_freq=1),
       model=model_registry("671B", seq_len=4096),
       dataloader=c4_test_dataloader(),
-      optimizer=default_adamw(lr=2.2e-4, implementation="fused"),
-      # Upstream 671B schedule (models/deepseek_v3/config_registry.py:271).
-      # A 2-step warmup from random init spikes the loss and collapses routing
-      # onto 8 experts per layer.
-      lr_scheduler=LRSchedulersContainer.Config(
-          warmup_steps=2000,
-          # Upstream's training.steps (config_registry.py:279). Short runs keep
-          # the same warmup ramp instead of shrinking it to training.steps
-          # (components/optimizer/lr_scheduler.py:107-112).
-          total_steps=10000,
-          decay_ratio=0.8,
-          decay_type="cosine",
-          min_lr_factor=0.1,
+      optim=Optim.Config(
+          optimizer=default_adamw(lr=2.2e-4, implementation="fused"),
+          # Upstream 671B schedule (torchtitan_recipes/models/deepseek_v3.py).
+          # A 2-step warmup from random init spikes the loss and collapses routing
+          # onto 8 experts per layer.
+          lr_scheduler=LRSchedulersContainer.Config(
+              warmup_steps=2000,
+              # Upstream's training.steps. Short runs keep the same warmup ramp
+              # instead of shrinking it to training.steps
+              # (components/optim/lr_scheduler.py).
+              total_steps=10000,
+              decay_ratio=0.8,
+              decay_type="cosine",
+              min_lr_factor=0.1,
+          ),
       ),
       training=TrainingConfig(
           max_context_length=4096,

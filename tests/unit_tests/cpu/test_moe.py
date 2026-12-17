@@ -951,11 +951,6 @@ class TestMoE(unittest.TestCase):
                     return_value=True,
                 ),
                 patch.object(
-                    moe,
-                    "routed_experts",
-                    wraps=moe.routed_experts,
-                ),
-                patch.object(
                     moe.routed_experts,
                     "forward",
                     return_value=torch.zeros_like(x_TD),

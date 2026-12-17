@@ -702,6 +702,7 @@ def test_grouped_linears_to_tpu_experts_converts_and_guards():
     )
     from torchtitan.models.common.linear import GroupedLinear
     from torchtitan.models.common.moe import RoutedExperts
+    from torchtitan.models.common.token_dispatcher import LocalTokenDispatcher
 
     w1_init = partial(torch.nn.init.normal_, std=0.01)
     w3_init = partial(torch.nn.init.normal_, std=0.02)
@@ -709,6 +710,7 @@ def test_grouped_linears_to_tpu_experts_converts_and_guards():
     ep_layout = spmd.SpmdType({MeshAxisName.EP: spmd.S(0)})
 
     cfg = RoutedExperts.Config(
+        token_dispatcher=LocalTokenDispatcher.Config(num_experts=4, top_k=2),
         w13=GroupedLinear.Config(
             in_features=16,
             out_features=32,
@@ -745,6 +747,7 @@ def test_grouped_linears_to_tpu_experts_converts_and_guards():
 
     # Empty param_init passes without raising.
     empty_init_cfg = RoutedExperts.Config(
+        token_dispatcher=LocalTokenDispatcher.Config(num_experts=4, top_k=2),
         w13=GroupedLinear.Config(
             in_features=16, out_features=32, group_size=4, param_init={}
         ),
@@ -757,6 +760,7 @@ def test_grouped_linears_to_tpu_experts_converts_and_guards():
 
     # Unsupported Shard(1) on w13 raises ValueError.
     bad_shard_cfg = RoutedExperts.Config(
+        token_dispatcher=LocalTokenDispatcher.Config(num_experts=4, top_k=2),
         w13=GroupedLinear.Config(
             in_features=16,
             out_features=32,
@@ -772,6 +776,7 @@ def test_grouped_linears_to_tpu_experts_converts_and_guards():
 
     # Unsupported w13.param_init["weight"] raises ValueError.
     bad_init_cfg = RoutedExperts.Config(
+        token_dispatcher=LocalTokenDispatcher.Config(num_experts=4, top_k=2),
         w13=GroupedLinear.Config(
             in_features=16,
             out_features=32,

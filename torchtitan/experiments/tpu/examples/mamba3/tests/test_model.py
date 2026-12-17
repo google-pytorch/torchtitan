@@ -105,11 +105,13 @@ class Mamba3ModelTest(absltest.TestCase):
     )
 
   def test_model_registry_and_configs(self):
-    cfg = mamba3.model_registry("2.7B")
-    self.assertIsInstance(cfg, model.Mamba3Config)
+    spec = mamba3.model_registry("2.7B")
+    self.assertEqual(spec.name, "mamba3")
+    self.assertEqual(spec.flavor, "2.7B")
 
     cfg_2_7b_256k = mamba3.mamba3_2_7b_256k()
-    self.assertIsInstance(cfg_2_7b_256k.model, model.Mamba3Config)
+    self.assertEqual(cfg_2_7b_256k.model_spec.name, "mamba3")
+    self.assertEqual(cfg_2_7b_256k.model_spec.flavor, "2.7B")
 
 
 if __name__ == "__main__":

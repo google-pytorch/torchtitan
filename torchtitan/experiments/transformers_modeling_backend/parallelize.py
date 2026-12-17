@@ -22,6 +22,7 @@ from torchtitan.config import (
     CompileConfig,
     FSDPSymmMemScope,
     ParallelismConfig,
+    TORCH_DTYPE_MAP,
     TrainingConfig,
 )
 from torchtitan.distributed import ParallelDims
@@ -31,6 +32,8 @@ from torchtitan.distributed.fsdp import (
     disable_fsdp_gradient_division,
     enable_fsdp_symm_mem,
     get_fsdp_reshard_after_forward_policy,
+    resolve_fsdp_mesh,
+    resolve_sparse_fsdp_mesh,
 )
 
 
@@ -102,7 +105,7 @@ def parallelize_hf_transformers(
     1. Build and swap Titan MoE modules (sets _sharding_config on MoE tree)
     2. Convert all remaining HF nn.Modules to Module protocol via __class__ swap
     3. Set ShardingConfig on every module based on its role
-    4. Single model._parallelize(parallel_dims) call -- shards states, wraps forward
+    4. Single model.parallelize(parallel_dims) call — shards states, wraps forward
     5. Apply AC, compile, FSDP as usual
     """
     # Flex attention supports FSDP, TP, CP, and PP (in any combination). Under CP
@@ -168,14 +171,14 @@ def parallelize_hf_transformers(
         )
 
     # 3b. Under CP, wrap each flex kernel forward to all-gather k/v across
-    # the CP axis (on the seq dim). Must run before model._parallelize so the
+    # the CP axis (on the seq dim). Must run before model.parallelize so the
     # wrap is captured inside the local SPMD region and operates on the local
     # (already TP-head-sharded, CP-seq-sharded) tensors.
     if parallel_dims.cp_enabled:
         _wrap_flex_kernel_cp(model, parallel_dims.get_mesh("cp"))
 
     # 4. Single parallelize call -- handles TP, EP, MoE, everything
-    model._parallelize(parallel_dims)
+    model.parallelize(parallel_dims)
 
     model_compile_enabled = (
         compile_config is not None and "model" in compile_config.components
@@ -198,10 +201,22 @@ def parallelize_hf_transformers(
     if skip_dp:  # the caller supplies its own data-parallel wrapping
         return model
 
-    model._apply_fsdp(
-        parallel_dims=parallel_dims,
-        training=training,
-        parallelism=parallelism,
+    dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallel_dims)
+    edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallel_dims)
+
+    apply_fsdp(
+        model,
+        dp_mesh,
+        param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
+        reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
+        pp_enabled=parallel_dims.pp_enabled,
+        cpu_offload=training.enable_cpu_offload,
+        reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
+        symm_mem_scope=parallelism.fsdp_symm_mem_scope,
+        ep_degree=parallel_dims.ep,
+        dp_mod_ep_mesh=edp_mesh,
+        dp_mesh_dims=dp_mesh_dims,
+        edp_mesh_dims=edp_mesh_dims,
     )
 
     if training.enable_cpu_offload:

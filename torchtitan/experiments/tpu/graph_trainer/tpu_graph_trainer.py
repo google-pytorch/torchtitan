@@ -51,6 +51,7 @@ from torchtitan.experiments.graph_trainer.trainer import (
 )
 from torchtitan.experiments.tpu import goodput
 from torchtitan.experiments.tpu.checkpointer import mtc_dcp
+from torchtitan.experiments.tpu import workarounds
 from torchtitan.experiments.tpu.compiled_optimizers.separate_graph import (
     apply_compiled_optimizer,
 )
@@ -71,9 +72,8 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     register as register_tpu_pipeline,
 )
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
-from torchtitan.experiments.tpu.parallelize import install_tpu_parallelize
-from torchtitan.experiments.tpu.utils import split_optimizers_by_mesh
-from torchtitan.protocols.model import BaseModel
+from torchtitan.experiments.tpu.utils import with_split_optimizers_by_mesh
+from torchtitan.protocols.model_spec import ModelSpec
 
 logger = logging.getLogger(__name__)
 
@@ -360,12 +360,12 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         # `ep_overflow_mode="chunked"` layers: routes their overflow tail ran.
         self._ep_overflow_L: torch.Tensor | None = None
         self._ep_drop_stats_enabled = False
-        self._last_grad_norm: torch.Tensor | None = None
         # `tpu_config.log_required_ep_capacity_factor`: compiled steps also
         # return each MoE layer's most-loaded token chunk, logged on metrics
         # steps as the required capacity factor.
         self._ep_load_stats_L2: torch.Tensor | None = None
         self._ep_load_stats_enabled = False
+        self._last_grad_norm: torch.Tensor | None = None
 
     def _initialize_distributed_runtime(self) -> None:
         """Records process group and device setup as goodput TPU init.
@@ -379,22 +379,16 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             super()._initialize_distributed_runtime()
         goodput.start_training_preparation()
 
-    def _build_model(self) -> BaseModel:
-        model = super()._build_model()
-        # TPU model patches, right before the model parallelizes itself.
-        install_tpu_parallelize(model, self.config)
-        return model
-
     def _initialize_model(
         self,
+        model_spec: ModelSpec,
         *,
         compile_config: Any,
-        hf_assets_path: str,
         create_seed_checkpoint: bool = False,
     ) -> None:
         super()._initialize_model(
+            model_spec,
             compile_config=compile_config,
-            hf_assets_path=hf_assets_path,
             create_seed_checkpoint=create_seed_checkpoint,
         )
         # Only dump weight/buffer statistics when debug logging is explicitly
@@ -404,32 +398,8 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         self._ep_drop_stats_enabled = self._configure_ep_drop_stats()
         self._ep_load_stats_enabled = self._configure_ep_load_stats()
 
-    def _ep_step_stats_unavailable(
-        self, *, allow_stacked: bool = False
-    ) -> str | None:
-        """Why a compiled step can't return per-layer EP stats, or ``None``."""
-        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (  # pylint: disable=g-import-not-at-top
-            StackedLayers,
-        )
-
-        if self.config.compile.precompile_artifact_dir:
-            return "a precompiled step does not return them"
-        if not allow_stacked and any(
-            isinstance(module, StackedLayers)
-            for part in self.model_parts
-            for module in part.modules()
-        ):
-            return "stacked layers all run through layer 0's modules"
-        return None
-
-    def _register_optimizer_hooks(self) -> None:
-        super()._register_optimizer_hooks()
-        # Under EP, split optimizer param groups by device mesh, before the
-        # engine builds the LR schedulers and the checkpointer.
-        split_optimizers_by_mesh(self.optimizers)
-
-    def _initialize_optimizer(self) -> None:
-        super()._initialize_optimizer()
+    def _initialize_optimizer(self, model_spec: ModelSpec) -> None:
+        super()._initialize_optimizer(model_spec)
         if self._optimizer_in_graph:
             for opt in self.optimizers.optimizers:
                 for group in opt.param_groups:
@@ -513,6 +483,24 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             )
             return False
         return configure_ep_drop_stats(self.model_parts, enabled=True)
+
+    def _ep_step_stats_unavailable(
+        self, *, allow_stacked: bool = False
+    ) -> str | None:
+        """Why a compiled step can't return per-layer EP stats, or ``None``."""
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (  # pylint: disable=g-import-not-at-top
+            StackedLayers,
+        )
+
+        if self.config.compile.precompile_artifact_dir:
+            return "a precompiled step does not return them"
+        if not allow_stacked and any(
+            isinstance(module, StackedLayers)
+            for part in self.model_parts
+            for module in part.modules()
+        ):
+            return "stacked layers all run through layer 0's modules"
+        return None
 
     def _configure_ep_load_stats(self) -> bool:
         """Turns on EP load stats for ``log_required_ep_capacity_factor``.
@@ -871,13 +859,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         )
         if self._select_active_trace(cache_key):
             fwd_fn = make_fwd_step(model, loss_fn)
-            with (
-                dist_utils.get_spmd_context(
-                    parallel_dims=self.parallel_dims,
-                    spmd_typechecking=False,
-                ),
-                _forward_only_trace_mode(model),
-            ):
+            trace_context = dist_utils.get_spmd_context(
+                parallel_dims=self.parallel_dims,
+                spmd_typechecking=False,
+            )
+            with self.train_context(), trace_context(), _forward_only_trace_mode(model):
                 self._traced_step = minimal_fx_tracer(
                     fwd_fn,
                     module=model,
@@ -899,10 +885,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                     self._traced_step.gm, self._traced_step.example_inputs
                 )
             self._cache_active_trace(cache_key)
-        with dist_utils.get_spmd_context(
-            parallel_dims=self.parallel_dims,
-            spmd_typechecking=self.config.debug.spmd_typechecking,
-        ):
+        with self.train_context():
             outputs = run_traced(self._traced_step, module=model)(
                 inputs, labels, global_valid_tokens, extra_kwargs
             )
@@ -1041,7 +1024,6 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         """Override applying the TPU pipeline graph passes."""
         from torchtitan.experiments.graph_trainer.common_utils import (
             accumulate_param_grads_,
-            maybe_register_blockmask_pytree_node,
         )
         from torchtitan.experiments.graph_trainer.make_fx_tracer import (
             run_traced,
@@ -1073,13 +1055,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                     fwd_bwd_fn = _with_ep_drop_stat_outputs(fwd_bwd_fn, model)
                 if self._ep_load_stats_enabled:
                     fwd_bwd_fn = _with_ep_load_stat_outputs(fwd_bwd_fn, model)
-                maybe_register_blockmask_pytree_node()
-                # Unlike upstream's GraphTrainingEngine, tracing honors
-                # `debug.spmd_typechecking`, like the traced run below.
-                with dist_utils.get_spmd_context(
+                trace_context = dist_utils.get_spmd_context(
                     parallel_dims=self.parallel_dims,
-                    spmd_typechecking=self.config.debug.spmd_typechecking,
-                ):
+                    spmd_typechecking=False,
+                )
+                with self.train_context(), trace_context():
                     self._traced_step = minimal_fx_tracer(
                         fwd_bwd_fn,
                         module=model,
@@ -1119,10 +1099,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                     self._traced_step
                 )
             self._cache_active_trace(cache_key)
-        with dist_utils.get_spmd_context(
-            parallel_dims=self.parallel_dims,
-            spmd_typechecking=self.config.debug.spmd_typechecking,
-        ):
+        with self.train_context():
             outputs = run_traced(self._traced_step, module=model)(
                 inputs,
                 labels,
@@ -1215,10 +1192,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             if self._ep_load_stats_enabled:
                 fwd_bwd_adamw = _with_ep_load_stat_outputs(fwd_bwd_adamw, model)
 
-            with dist_utils.get_spmd_context(
+            trace_context = dist_utils.get_spmd_context(
                 parallel_dims=self.parallel_dims,
-                spmd_typechecking=self.config.debug.spmd_typechecking,
-            ):
+                spmd_typechecking=False,
+            )
+            with self.train_context(), trace_context():
                 self._traced_step = minimal_fx_tracer(
                     fwd_bwd_adamw,
                     module=model,
@@ -1240,10 +1218,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             )
             self._cache_active_trace(cache_key)
 
-        with dist_utils.get_spmd_context(
-            parallel_dims=self.parallel_dims,
-            spmd_typechecking=self.config.debug.spmd_typechecking,
-        ):
+        with self.train_context():
             outputs = run_traced(self._traced_step, module=model)(
                 inputs,
                 labels,
@@ -1345,6 +1320,45 @@ def _with_ep_drop_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
     return step_with_ep_drop_stats
 
 
+def _with_ep_load_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
+    """Returns ``step_fn`` with the MoE layers' EP load stats as an extra output.
+
+    The same ``(outputs, stats)`` nesting as ``_with_ep_drop_stat_outputs``;
+    ``TpuGraphTrainingEngine._pop_ep_load_stat_outputs`` unwraps it.
+    """
+    from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
+        collect_ep_load_stat_tensors,
+    )
+
+    def step_with_ep_load_stats(inputs, labels, global_valid_tokens, extra_kwargs):
+        outputs = step_fn(inputs, labels, global_valid_tokens, extra_kwargs)
+        (stats_L2,) = collect_ep_load_stat_tensors([model])
+        return outputs, stats_L2
+
+    return step_with_ep_load_stats
+
+
+def _dist_max_tensor(
+    x: torch.Tensor,
+    mesh: Any,
+    extra_pg: Any = None,
+) -> torch.Tensor:
+    """Max-reduces ``x`` over ``extra_pg``, then ``mesh``, keeping it on device.
+
+    The max counterpart of ``dist_utils.dist_sum_tensor``; no reduction when
+    both are ``None``.
+    """
+    from torch.distributed import _functional_collectives as funcol  # pylint: disable=g-import-not-at-top
+
+    if extra_pg is None and mesh is None:
+        return x
+    if extra_pg is not None:
+        x = funcol.all_reduce(x, reduceOp="MAX", group=extra_pg)
+    if mesh is not None:
+        x = funcol.all_reduce(x, reduceOp="MAX", group=mesh)
+    return funcol.wait_tensor(x)
+
+
 class TpuGraphTrainer(GraphTrainer):
     """Branched specialization of GraphTrainer for TPU/PJRT execution.
 
@@ -1398,25 +1412,19 @@ class TpuGraphTrainer(GraphTrainer):
         def from_tpu_trainer_config(
             cls,
             base_config: TPUTrainerConfig,
-            model_source: type[BaseModel.Config] | Callable[[str], BaseModel.Config],
+            model_registry: Callable[[str], ModelSpec],
         ) -> TpuGraphTrainer.Config:
             """Convert a TPU recipe to the final GraphTrainer config type.
 
             The upstream converter copies shared job fields, replaces the model
-            config, and deliberately drops the regular Trainer compile config so
+            spec, and deliberately drops the regular Trainer compile config so
             this class supplies its GraphTrainer-specific default.
             """
-            if isinstance(model_source, type):
-                model_config_cls = model_source
-            elif hasattr(model_source, "_model_config_cls"):
-                model_config_cls = getattr(model_source, "_model_config_cls")
-            else:
-                model_config_cls = type(model_source("debugmodel"))
             config = cast(
                 TpuGraphTrainer.Config,
                 to_graph_trainer_config(
                     base_config,
-                    model_config_cls,
+                    model_registry,
                     target_cls=cls,
                 ),
             )
@@ -1435,14 +1443,31 @@ class TpuGraphTrainer(GraphTrainer):
                 "CrossEntropyLoss or PallasCrossEntropyLoss"
             )
         apply_tpu_graph_trainer_model_transforms(config)
-        assert config.model is not None
+        assert config.model_spec is not None
+        parallelize_fn = config.model_spec.parallelize_fn
+        assert parallelize_fn is not None
+
+        def tpu_graph_parallelize(model, *args, **kwargs):
+            workarounds.apply_patches(model, config)
+            kwargs.pop("tpu_compile_mode", None)
+            return parallelize_fn(model, *args, **kwargs)
+
+        # Under EP, split optimizer param groups by device mesh; the engine
+        # runs this hook before it builds the LR schedulers.
+        config.model_spec = dataclasses.replace(
+            config.model_spec,
+            parallelize_fn=tpu_graph_parallelize,
+            post_optimizer_build_fn=with_split_optimizers_by_mesh(
+                config.model_spec.post_optimizer_build_fn
+            ),
+        )
 
         # The engine builds `loss_fn` from `config.loss`; fill
         # `global_vocab_size` (spmd_types loss-parallel CE under TP) from the
         # final model config first, as TPUTrainer.__init__ does.
         from torchtitan.experiments.tpu.components.loss import set_global_vocab_size  # pylint: disable=g-import-not-at-top
 
-        set_global_vocab_size(config.loss, config.model)
+        set_global_vocab_size(config.loss, config.model_spec.model)
 
         with mtc_dcp.defer_checkpointer_if_mtc(config) as mtc_enabled:
             super().__init__(config)
@@ -1503,45 +1528,6 @@ class TpuGraphTrainer(GraphTrainer):
             and self.metrics_processor.should_log(self.engine.num_completed_steps)
         ):
             self.engine._maybe_log_ep_load_stats()  # pylint: disable=protected-access
-
-
-def _with_ep_load_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
-    """Returns ``step_fn`` with the MoE layers' EP load stats as an extra output.
-
-    The same ``(outputs, stats)`` nesting as ``_with_ep_drop_stat_outputs``;
-    ``TpuGraphTrainingEngine._pop_ep_load_stat_outputs`` unwraps it.
-    """
-    from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
-        collect_ep_load_stat_tensors,
-    )
-
-    def step_with_ep_load_stats(inputs, labels, global_valid_tokens, extra_kwargs):
-        outputs = step_fn(inputs, labels, global_valid_tokens, extra_kwargs)
-        (stats_L2,) = collect_ep_load_stat_tensors([model])
-        return outputs, stats_L2
-
-    return step_with_ep_load_stats
-
-
-def _dist_max_tensor(
-    x: torch.Tensor,
-    mesh: Any,
-    extra_pg: Any = None,
-) -> torch.Tensor:
-    """Max-reduces ``x`` over ``extra_pg``, then ``mesh``, keeping it on device.
-
-    The max counterpart of ``dist_utils.dist_sum_tensor``; no reduction when
-    both are ``None``.
-    """
-    from torch.distributed import _functional_collectives as funcol  # pylint: disable=g-import-not-at-top
-
-    if extra_pg is None and mesh is None:
-        return x
-    if extra_pg is not None:
-        x = funcol.all_reduce(x, reduceOp="MAX", group=extra_pg)
-    if mesh is not None:
-        x = funcol.all_reduce(x, reduceOp="MAX", group=mesh)
-    return funcol.wait_tensor(x)
 
 
 _GRAD_CLIP_EPS = 1e-6

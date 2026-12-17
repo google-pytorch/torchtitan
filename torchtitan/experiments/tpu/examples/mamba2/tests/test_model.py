@@ -111,14 +111,15 @@ class Mamba2ModelTest(absltest.TestCase):
     )
 
   def test_model_registry_and_configs(self):
-    cfg = mamba2.model_registry("debugmodel")
-    self.assertIsInstance(cfg, model.Mamba2Config)
+    spec = mamba2.model_registry("debugmodel")
+    self.assertEqual(spec.name, "mamba2")
+    self.assertEqual(spec.flavor, "debugmodel")
 
     debug_trainer_cfg = mamba2.mamba2_debug()
-    self.assertIsInstance(debug_trainer_cfg.model, model.Mamba2Config)
+    self.assertEqual(debug_trainer_cfg.model_spec.name, "mamba2")
 
     cfg_130m = mamba2.mamba2_130m()
-    self.assertIsInstance(cfg_130m.model, model.Mamba2Config)
+    self.assertEqual(cfg_130m.model_spec.flavor, "130M")
 
 
 if __name__ == "__main__":

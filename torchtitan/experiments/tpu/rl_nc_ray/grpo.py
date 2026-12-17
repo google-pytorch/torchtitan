@@ -172,7 +172,7 @@ class RayController(Controller):
                 runtime_env={"env_vars": env_vars}
             ).remote(
                 trainer_config,
-                model_config=config.model,
+                model_spec=config.model_spec,
                 hf_assets_path=config.hf_assets_path,
                 generator_dtype=config.generator.model_dtype,
                 compile_config=config.compile,
@@ -224,7 +224,7 @@ class RayController(Controller):
             }
         ).remote(
             config.generator,
-            model_config=config.model,
+            model_spec=config.model_spec,
             model_path=config.hf_assets_path,
             compile_config=generator_compile_config,
             max_num_seqs=max_num_seqs,

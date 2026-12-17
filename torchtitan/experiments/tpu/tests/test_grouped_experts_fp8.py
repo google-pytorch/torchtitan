@@ -64,8 +64,8 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
       def get_optional_mesh(name):
         return object() if name == "ep" else None
 
-    with mock.patch.object(GroupedExperts, "_parallelize") as parent:
-      experts._parallelize(ParallelDimsWithEp())
+    with mock.patch.object(GroupedExperts, "parallelize") as parent:
+      experts.parallelize(ParallelDimsWithEp())
     parent.assert_called_once()
 
   def test_prequantized_gathers_accept_ep(self):
@@ -83,8 +83,8 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
       def get_optional_mesh(name):
         return object() if name == "ep" else None
 
-    with mock.patch.object(GroupedExperts, "_parallelize") as parent:
-      experts._parallelize(ParallelDimsWithEp())
+    with mock.patch.object(GroupedExperts, "parallelize") as parent:
+      experts.parallelize(ParallelDimsWithEp())
     parent.assert_called_once()
 
   def test_prequantized_placeholders_follow_the_weights_mesh_family(self):

@@ -55,6 +55,7 @@ from torchtitan.observability.metrics import (
 from torchtitan.observability.profiler import Profiler
 from torchtitan.observability.sdc_replayer import ScalarStateAccessor, SDCReplayer
 from torchtitan.protocols import BaseModel
+from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.quantization.utils import has_quantization
 from torchtitan.tools import utils
 
@@ -168,7 +169,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
     config: Config
     device: torch.device
     parallel_dims: ParallelDims
-    model_parts: list[BaseModel]
+    model_parts: list[torch.nn.Module]
     model_config: BaseModel.Config
     output_dir: str
     loss_fn: BaseLoss
@@ -248,39 +249,29 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
     @sl.log_trace_span("initialize")
     def initialize(
         self,
+        model_spec: ModelSpec,
         *,
         compile_config: CompileConfig | None,
-        hf_assets_path: str,
+        sd_adapter: Any | None,
         dataloader: BaseDataLoader | None = None,
         create_seed_checkpoint: bool = False,
     ) -> None:
         """Initialize model execution and the state required to train it."""
         self._initialize_model(
+            model_spec,
             compile_config=compile_config,
-            hf_assets_path=hf_assets_path,
             create_seed_checkpoint=create_seed_checkpoint,
         )
         self.model_device_mem_stats = self.device_memory_monitor.get_peak_stats()
-        self._initialize_optimizer()
-        self._initialize_checkpointer(
-            dataloader=dataloader,
-            sd_adapter=self.state_dict_adapter,
-        )
+        self._initialize_optimizer(model_spec)
+        self._initialize_checkpointer(dataloader=dataloader, sd_adapter=sd_adapter)
         self._initialize_forward_backward()
-
-    def _build_model(self) -> BaseModel:
-        """Build the model from ``self.model_config``.
-
-        Fork divergence from upstream pytorch/torchtitan: a method, so TPU
-        engines can install their parallelize override before initialization.
-        """
-        return self.model_config.build()
 
     def _initialize_model(
         self,
+        model_spec: ModelSpec,
         *,
         compile_config: CompileConfig | None,
-        hf_assets_path: str,
         create_seed_checkpoint: bool = False,
     ) -> None:
         """Build the loss and model execution state."""
@@ -299,14 +290,8 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             torch.device("meta"),
             utils.set_default_dtype(TORCH_DTYPE_MAP[self.config.training.dtype]),
         ):
-            model = self._build_model()
-        self.model_cls = type(model)
-        adapter_cls = type(model).state_dict_adapter_cls
-        self.state_dict_adapter = (
-            adapter_cls(self.model_config, hf_assets_path)
-            if adapter_cls is not None
-            else None
-        )
+            model = self.model_config.build()
+        model.verify_module_protocol()
         (
             self.model_param_count,
             self.num_flops_per_token,
@@ -315,12 +300,18 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         )
         config = self.config
         if self.parallel_dims.pp_enabled:
+            if model_spec.pipelining_fn is None:
+                raise RuntimeError(
+                    f"Pipeline Parallel is enabled but {model_spec.name} "
+                    "does not support pipelining"
+                )
             (
                 self.pp_schedule,
                 self.model_parts,
                 self.pp_has_first_stage,
                 self.pp_has_last_stage,
-            ) = model.pipeline(
+            ) = model_spec.pipelining_fn(
+                model,
                 parallel_dims=self.parallel_dims,
                 training=config.training,
                 parallelism=config.parallelism,
@@ -329,12 +320,14 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 dump_folder=self.output_dir,
                 device=self.device,
                 model_config=self.model_config,
+                parallelize_fn=model_spec.parallelize_fn,
                 loss_fn=self.loss_fn,
             )
             del model
         else:
             if not create_seed_checkpoint:
-                model = model.parallelize(
+                model = model_spec.parallelize_fn(
+                    model,
                     parallel_dims=self.parallel_dims,
                     training=config.training,
                     parallelism=config.parallelism,
@@ -352,12 +345,11 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             bool(getattr(metrics_cfg, "enable_moe_routing", False)),
         )
 
-        with dist_utils.get_spmd_context(parallel_dims=self.parallel_dims):
-            for model_part in self.model_parts:
-                model_part.to_empty(device=init_device)
-                with torch.no_grad():
-                    model_part.init_weights(buffer_device=buffer_device)
-                model_part.train()
+        for model_part in self.model_parts:
+            model_part.to_empty(device=init_device)
+            with torch.no_grad():
+                cast(BaseModel, model_part).init_weights(buffer_device=buffer_device)
+            model_part.train()
 
         if isinstance(self.loss_fn, ChunkedLossWrapper) and (
             not self.parallel_dims.pp_enabled or self.pp_has_last_stage
@@ -377,29 +369,20 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             model_with_lm_head._skip_lm_head = True
 
         logger.info(
-            f"Model {type(self.model_config).__qualname__} size: "
+            f"Model {model_spec.name} {model_spec.flavor} size: "
             f"{self.model_param_count:,} total parameters"
         )
 
-    def _initialize_optimizer(self) -> None:
+    def _initialize_optimizer(self, model_spec: ModelSpec) -> None:
         """Construct optimizers and learning-rate schedulers."""
         self.optimizers = self.config.optimizer.build(model_parts=self.model_parts)
-        self._register_optimizer_hooks()
+        if model_spec.post_optimizer_build_fn is not None:
+            model_spec.post_optimizer_build_fn(
+                self.optimizers, self.model_parts, self.parallel_dims
+            )
         self.lr_schedulers = self.config.lr_scheduler.build(
             optimizers=self.optimizers,
             training_steps=self.config.training.steps,
-        )
-
-    def _register_optimizer_hooks(self) -> None:
-        """Run the model's optimizer hooks, before the LR schedulers are built.
-
-        Fork divergence from upstream pytorch/torchtitan: a method, so the TPU
-        engines can regroup the optimizer param groups at this point.
-        """
-        self.model_cls._register_optimizer_hooks(
-            self.optimizers,
-            self.model_parts,
-            self.parallel_dims,
         )
 
     def _initialize_checkpointer(
@@ -439,6 +422,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             )
 
         self._num_optimizer_steps_since_cuda_graph_init = 0
+        self.train_context = dist_utils.get_spmd_context(
+            parallel_dims=self.parallel_dims,
+            spmd_typechecking=self.config.debug.spmd_typechecking,
+        )
         if self.parallel_dims.pp_enabled:
             self.forward_backward_body_fn = cast(
                 Callable[..., torch.Tensor], self._pp_forward_backward_body
@@ -552,9 +539,9 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 for microbatch in microbatch_group:
                     input_dict = TrainingEngine._to_device(self, microbatch)
                     with sl.log_trace_span("preprocess_inputs"):
-                        inputs_mb, labels_mb, extra_kwargs_mb = self.model_parts[
-                            0
-                        ].preprocess_inputs(
+                        inputs_mb, labels_mb, extra_kwargs_mb = cast(
+                            BaseModel, self.model_parts[0]
+                        ).preprocess_inputs(
                             input_dict,
                             parallel_dims=self.parallel_dims,
                             parallelism=self.config.parallelism,
@@ -590,7 +577,9 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             microbatch = microbatch_group[0]
             input_dict = TrainingEngine._to_device(self, microbatch)
             with sl.log_trace_span("preprocess_inputs"):
-                inputs, labels, extra_kwargs = self.model_parts[0].preprocess_inputs(
+                inputs, labels, extra_kwargs = cast(
+                    BaseModel, self.model_parts[0]
+                ).preprocess_inputs(
                     input_dict,
                     parallel_dims=self.parallel_dims,
                     parallelism=self.config.parallelism,
@@ -634,10 +623,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         model_kwargs: dict[str, Any],
         loss_kwargs: dict[str, Any],
     ) -> torch.Tensor:
-        with dist_utils.get_spmd_context(
-            parallel_dims=self.parallel_dims,
-            spmd_typechecking=self.config.debug.spmd_typechecking,
-        ):
+        with self.train_context():
             pred = self.model_parts[0](inputs, **model_kwargs)
             loss, self.loss_metrics = self.loss_fn(
                 pred,
@@ -657,10 +643,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         model_kwargs: list[dict[str, Any]],
         loss_kwargs: dict[str, Any],
     ) -> torch.Tensor:
-        with dist_utils.get_spmd_context(
-            parallel_dims=self.parallel_dims,
-            spmd_typechecking=self.config.debug.spmd_typechecking,
-        ):
+        with self.train_context():
             losses = [] if self.pp_has_last_stage else None
             self.pp_schedule.step(
                 arg_mbs=inputs,

@@ -28,6 +28,7 @@ Wraps upstream ``torchtitan.models.qwen3_5`` for the TPU lane
 * Parallelizes with ``infra.parallelize.parallelize_qwen3_5``.
 """
 
+import dataclasses
 from functools import partial
 import math
 
@@ -47,15 +48,17 @@ from torchtitan.experiments.tpu.qwen3_5.gated_delta import (
     TpuInnerGatedDeltaNet,
     TpuRMSNormGated,
 )
+from torchtitan.experiments.tpu.qwen3_5.infra.parallelize import parallelize_qwen3_5
 from torchtitan.experiments.tpu.qwen3_5.model import TpuQwen35Attention, TpuQwen35Model, TpuQwen35TransformerBlock
 import torchtitan.models.qwen3_5 as upstream_qwen3_5
 from torchtitan.models.qwen3_5 import Qwen35Model, qwen3_5_configs
 from torchtitan.config.transform import ModelConfigConverter
+from torchtitan.protocols.model_spec import ModelSpec
 
 __all__ = [
     "model_registry",
-    "to_tpu_model_config",
     "qwen3_5_configs",
+    "to_tpu_model_spec",
     "use_tpu_modules",
 ]
 
@@ -108,14 +111,26 @@ def model_registry(
     seq_len: int | None = None,
     attn_backend: str = "sdpa",
     converters: list[ModelConfigConverter.Config] | None = None,
-) -> Qwen35Model.Config:
-  """Returns a TPU ``Qwen35Model.Config`` for a text-only Qwen3.5 flavor."""
+) -> ModelSpec:
+  """Returns a TPU ``ModelSpec`` for a text-only Qwen3.5 flavor.
+
+  Args:
+    flavor: An upstream Qwen3.5 flavor (e.g. ``debugmodel``, ``debugmodel_moe``,
+      ``35B-A3B``).
+    seq_len: Context length; defaults to the flavor's maximum.
+    attn_backend: Only ``"sdpa"``, the document-masked SDPA that the Splash and
+      Tokamax attention patches replace.
+    converters: Optional model-config converters.
+
+  Returns:
+    The model spec, using ``parallelize_qwen3_5``.
+  """
   if attn_backend != "sdpa":
     raise ValueError(
         "Qwen3.5 on TPU supports only attn_backend='sdpa', got "
         f"{attn_backend!r}"
     )
-  return to_tpu_model_config(
+  return to_tpu_model_spec(
       upstream_qwen3_5.model_registry(
           flavor,
           seq_len=seq_len,
@@ -125,9 +140,25 @@ def model_registry(
   )
 
 
-def to_tpu_model_config(model_config: Qwen35Model.Config) -> TpuQwen35Model.Config:
-  """Returns ``model_config`` with TPU modules and ``TpuQwen35Model.Config``."""
-  return use_tpu_modules(model_config)
+def to_tpu_model_spec(model_spec: ModelSpec) -> ModelSpec:
+  """Returns ``model_spec`` with TPU modules and the TPU parallelization.
+
+  Applies to any upstream spec built on ``Qwen35Model`` (``qwen3_5`` and the
+  version-specific ``qwen3_8`` registry) with ``attn_backend="sdpa"``.
+
+  Args:
+    model_spec: An upstream Qwen3.5-architecture model spec.
+
+  Returns:
+    A text-only spec using ``use_tpu_modules`` and ``parallelize_qwen3_5``,
+    without pipelining.
+  """
+  return dataclasses.replace(
+      model_spec,
+      model=use_tpu_modules(model_spec.model),
+      parallelize_fn=parallelize_qwen3_5,
+      pipelining_fn=None,
+  )
 
 
 from .config_registry import *  # pylint: disable=wildcard-import,g-import-not-at-top,g-bad-import-order

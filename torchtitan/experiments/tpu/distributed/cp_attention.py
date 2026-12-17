@@ -619,8 +619,8 @@ class UlyssesCPInnerAttention(_TPUCPInnerAttention):
       input_dict["attention_masks"] = attention_masks
     return input_dict
 
-  def _parallelize(self, parallel_dims: Any) -> None:
-    super()._parallelize(parallel_dims)  # pyrefly: ignore[missing-attribute]
+  def parallelize(self, parallel_dims: Any) -> None:
+    super().parallelize(parallel_dims)  # pyrefly: ignore[missing-attribute]
     if parallel_dims.cp_enabled:
       save_cp_mesh(self, parallel_dims)
 
@@ -711,8 +711,8 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
     # The local attention kernel, plugged in with set_local_attention.
     self.set_local_attention(None)
 
-  def _parallelize(self, parallel_dims: Any) -> None:
-    super()._parallelize(parallel_dims)  # pyrefly: ignore[missing-attribute]
+  def parallelize(self, parallel_dims: Any) -> None:
+    super().parallelize(parallel_dims)  # pyrefly: ignore[missing-attribute]
     register_cp_rank_buffer(self, parallel_dims)
 
   def _init_self_buffers(
@@ -1525,8 +1525,7 @@ def install_tpu_cp_patches() -> None:
       shard = DeviceMesh._concatenate([mesh["dp_replicate"], shard])
     return shard, None
 
-  # `torchtitan.distributed.fsdp` itself (the models' `_apply_fsdp` import the
-  # function from it when called) and any module that bound it at import time.
+  # Model parallelize modules bind the function at import time.
   for name, mod in list(sys.modules.items()):
     if (
         name.startswith("torchtitan.")

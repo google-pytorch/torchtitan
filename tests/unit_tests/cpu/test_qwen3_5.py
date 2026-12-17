@@ -32,30 +32,34 @@ def test_qwen35_registry_keeps_released_flavors() -> None:
 
 @pytest.mark.parametrize("flavor", sorted(qwen3_5_configs))
 def test_qwen35_registry_builds_every_flavor(flavor: str) -> None:
-    config = model_registry(
+    model_spec = model_registry(
         flavor,
         moe_comm_backend=(
             "standard" if flavor == "debugmodel_moe" or "-A" in flavor else None
         ),
     )
 
-    assert isinstance(config, Qwen35Model.Config)
+    assert model_spec.name == "qwen3_5"
+    assert model_spec.flavor == flavor
 
 
 def test_qwen35_is_the_shared_model_implementation() -> None:
-    config = cast(Qwen35Model.Config, model_registry("0.8B"))
-    qwen38_config = qwen3_8_model_registry("27B")
+    model_spec = model_registry("0.8B")
+    config = cast(Qwen35Model.Config, model_spec.model)
+    qwen38_config = qwen3_8_model_registry("27B").model
 
+    assert model_spec.name == "qwen3_5"
+    assert model_spec.flavor == "0.8B"
     assert config.dim == 1024
     assert len(config.layers) == 24
     assert isinstance(qwen38_config, Qwen35Model.Config)
 
 
 def test_qwen35_keeps_small_dense_and_moe_models() -> None:
-    dense_config = cast(Qwen35Model.Config, model_registry("0.8B"))
+    dense_config = cast(Qwen35Model.Config, model_registry("0.8B").model)
     moe_config = cast(
         Qwen35Model.Config,
-        model_registry("35B-A3B", moe_comm_backend="standard"),
+        model_registry("35B-A3B", moe_comm_backend="standard").model,
     )
 
     assert dense_config.dim == 1024
@@ -70,6 +74,8 @@ def test_qwen35_recipes_keep_versioned_hugging_face_paths() -> None:
     large_config = qwen35_27b()
 
     assert small_config.hf_assets_path.endswith("Qwen3.5-0.8B")
-    assert isinstance(small_config.model, Qwen35Model.Config)
+    assert small_config.model_spec is not None
+    assert small_config.model_spec.name == "qwen3_5"
     assert large_config.hf_assets_path.endswith("Qwen3.5-27B")
-    assert isinstance(large_config.model, Qwen35Model.Config)
+    assert large_config.model_spec is not None
+    assert large_config.model_spec.name == "qwen3_5"

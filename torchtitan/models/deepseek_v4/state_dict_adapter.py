@@ -4,17 +4,14 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from __future__ import annotations
-
 import re
-from typing import Any, TYPE_CHECKING
+from typing import Any
 
 import torch
 
 from torchtitan.models.deepseek_v3.state_dict_adapter import DeepSeekV3StateDictAdapter
 
-if TYPE_CHECKING:
-    from .model import DeepSeekV4Model
+from .model import DeepSeekV4Model
 
 
 class DeepSeekV4StateDictAdapter(DeepSeekV3StateDictAdapter):

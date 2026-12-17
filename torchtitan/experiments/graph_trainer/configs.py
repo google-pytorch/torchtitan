@@ -4,7 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from dataclasses import dataclass, field, fields
+from collections.abc import Callable
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Literal
 
 from torchtitan.components.loss import ChunkedLossWrapper
@@ -13,7 +14,7 @@ from torchtitan.distributed.activation_checkpoint import SelectiveAC
 from torchtitan.experiments.graph_trainer.chunked_loss import (
     ChunkedLossWrapperWithParamGrads,
 )
-from torchtitan.protocols.model import BaseModel
+from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
 
 EpOverlapChunkDim = Literal["batch", "seq"]
@@ -254,14 +255,14 @@ def trace_input_preparer_keys(
 
 def to_graph_trainer_config(
     base_config: Trainer.Config,
-    model_config_cls: type[BaseModel.Config],
+    model_registry: Callable[[str], ModelSpec],
     target_cls: Any = None,
 ) -> "GraphTrainer.Config":
     """Convert a base Trainer.Config to a GraphTrainer.Config.
 
-    Copies all fields from the base config and converts its model config to the
-    GraphTrainer model config class. The compile field is removed and left as
-    the GraphTrainer.Config default; callers should explicitly set it.
+    Copies all fields from the base config and replaces the model_spec with one
+    from the graph_trainer model_registry. The compile field is removed and
+    left as the GraphTrainer.Config default; callers should explicitly set it.
     """
     from .trainer import GraphTrainer
 
@@ -269,13 +270,28 @@ def to_graph_trainer_config(
         target_cls = GraphTrainer.Config
 
     d = {f.name: getattr(base_config, f.name) for f in fields(base_config)}
-    graph_model = model_config_cls(
+    flavor = (
+        base_config.model_spec.flavor
+        if hasattr(base_config, "model_spec") and base_config.model_spec is not None
+        else base_config.model.flavor
+    )
+    graph_spec = model_registry(flavor)
+    # Wrap the base model config in the graph_trainer's model config class
+    # (e.g. GraphTrainerQwen3Model.Config) while preserving all field values
+    # (including moe_comm_backend etc.).
+    graph_model_cls = type(graph_spec.model)
+    graph_model = graph_model_cls(
         **{
-            f.name: getattr(base_config.model, f.name)
-            for f in fields(base_config.model)
+            f.name: getattr(base_config.model_spec.model, f.name)
+            for f in fields(base_config.model_spec.model)
         }
     )
-    d["model"] = graph_model
+    d["model_spec"] = replace(
+        base_config.model_spec,
+        parallelize_fn=graph_spec.parallelize_fn,
+        pipelining_fn=graph_spec.pipelining_fn,
+        model=graph_model,
+    )
     d.pop("compile", None)
 
     # graph_trainer uses graph-based SAC instead of eager AC. Override any

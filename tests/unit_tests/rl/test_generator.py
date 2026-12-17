@@ -557,7 +557,7 @@ def test_vllm_uneven_decode_tp_padding():
         )
 
     register_to_vllm(
-        config.model,
+        config.model_spec,
         parallelism=config.generator.parallelism,
         compile_config=config.compile,
         checkpointer_config=None,

@@ -183,7 +183,6 @@ def build_tt_config(
   config = Qwen35Model.Config(
       vocab_size=geometry.vocab_size,
       dim=geometry.dim,
-      max_context_length=seq_len,
       norm=_offset_norm(geometry.dim),
       tok_embeddings=Embedding.Config(
           num_embeddings=geometry.vocab_size,
@@ -366,9 +365,10 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
 
   def test_scaled_down(self):
     """`scaled_down` keeps the width and sets every expert count."""
-    model = qwen3_8_tpu.model_registry(
+    spec = qwen3_8_tpu.model_registry(
         "2.4T-A95B", seq_len=4096, num_layers=4, num_experts=64
     )
+    model = spec.model
     self.assertEqual(len(model.layers), 4)
     self.assertEqual(
         [layer.attention is not None for layer in model.layers],
@@ -392,7 +392,9 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
 
   def test_2_4t_a95b_flavor(self):
     """2.4T-A95B shapes and parameter counts, built on the meta device."""
-    config = qwen3_8_tpu.model_registry("2.4T-A95B", seq_len=4096)
+    spec = qwen3_8_tpu.model_registry("2.4T-A95B", seq_len=4096)
+    self.assertEqual(spec.name, "qwen3_8")
+    config = spec.model
     self.assertIsNone(config.vision_encoder)
     self.assertLen(config.layers, 92)
     self.assertEqual(sum(l.attention is not None for l in config.layers), 23)
@@ -418,9 +420,10 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
         "--config",
         config_name,
     ])
-    self.assertIsNone(cfg.model.vision_encoder)
+    self.assertEqual(cfg.model_spec.name, "qwen3_8")
+    self.assertIsNone(cfg.model_spec.model.vision_encoder)
     self.assertTrue(hasattr(config_registry, config_name))
-    moes = [m for _, m, _, _ in cfg.model.traverse(MoE.Config)]
+    moes = [m for _, m, _, _ in cfg.model_spec.model.traverse(MoE.Config)]
     for moe in moes:
       # Upstream's expert-bias balancer, not a router aux loss.
       self.assertEqual(moe.load_balance_coeff, 1e-3)
@@ -442,7 +445,7 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
         "--parallelism.expert_parallel_degree",
         "2",
     ])
-    model_config = cfg.model
+    model_config = cfg.model_spec.model
     # What `TpuQwen35Model.Config.update_from_config` does with the EP degree.
     use_expert_parallel(
         model_config, ep_degree=cfg.parallelism.expert_parallel_degree
@@ -473,7 +476,7 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
   def test_proxies_hold_the_full_models_experts_per_rank(self, config_name):
     """Proxies keep 8 routed experts per EP rank, as EP=64 on 512 experts."""
     cfg = getattr(config_registry, config_name)()
-    moes = [m for _, m, _, _ in cfg.model.traverse(MoE.Config)]
+    moes = [m for _, m, _, _ in cfg.model_spec.model.traverse(MoE.Config)]
     self.assertNotEmpty(moes)
     for moe in moes:
       self.assertEqual(
@@ -481,7 +484,7 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
       )
       self.assertEqual(moe.router.gate.out_features, moe.num_experts)
     dispatchers = list(
-        cfg.model.traverse(TpuAllToAllTokenDispatcher.Config)
+        cfg.model_spec.model.traverse(TpuAllToAllTokenDispatcher.Config)
     )
     self.assertNotEmpty(dispatchers)
     for _, dispatcher, _, _ in dispatchers:
@@ -540,12 +543,12 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     # A --training.max_context_length override does not resize the model's
     # RoPE table; positions past it fail at run time.
     self.assertGreaterEqual(
-        cfg.model.max_context_length, cfg.training.max_context_length
+        cfg.model_spec.max_context_length, cfg.training.max_context_length
     )
     self.assertIn("xla_tpu_scoped_vmem_limit_kib", cfg.libtpu_init_flags)
     # The XLA grouped matmul overflows TPU7x VMEM at these shapes.
     expert_configs = list(
-        cfg.model.traverse(TpuGroupedExperts.Config)
+        cfg.model_spec.model.traverse(TpuGroupedExperts.Config)
     )
     self.assertNotEmpty(expert_configs)
     for _, experts, _, _ in expert_configs:
@@ -561,7 +564,8 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
         "--config",
         "qwen38_2_4t_a95b_scan_tpu7x",
     ])
-    self.assertEqual(len(cfg.model.layers), 92)
+    self.assertEqual(cfg.model_spec.name, "qwen3_8")
+    self.assertEqual(len(cfg.model_spec.model.layers), 92)
     self.assertTrue(cfg.compile.use_scan_layers)
     self.assertTrue(cfg.parallelism.enable_tpu_topo_mesh)
     self.assertEqual(cfg.parallelism.expert_parallel_degree, 16)
@@ -569,19 +573,19 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertEqual(cfg.tpu_config.ep_transport, "ragged_all_to_all")
     self.assertEqual(cfg.tpu_config.ep_token_chunks, 2)
     self.assertIn("xla_tpu_scoped_vmem_limit_kib", cfg.libtpu_init_flags)
-    moes = list(cfg.model.traverse(MoE.Config))
+    moes = list(cfg.model_spec.model.traverse(MoE.Config))
     self.assertNotEmpty(moes)
     for _, moe, _, _ in moes:
       self.assertIsNone(moe.load_balance_coeff)
     dispatchers = list(
-        cfg.model.traverse(TpuAllToAllTokenDispatcher.Config)
+        cfg.model_spec.model.traverse(TpuAllToAllTokenDispatcher.Config)
     )
     self.assertNotEmpty(dispatchers)
     for _, dispatcher, _, _ in dispatchers:
       self.assertEqual(dispatcher.ep_transport, "ragged_all_to_all")
       self.assertEqual(dispatcher.ep_capacity_factor, 2.0)
     expert_configs = list(
-        cfg.model.traverse(TpuGroupedExperts.Config)
+        cfg.model_spec.model.traverse(TpuGroupedExperts.Config)
     )
     self.assertNotEmpty(expert_configs)
     for _, experts, _, _ in expert_configs:
@@ -596,7 +600,7 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     cfg = config_registry.qwen38_2_4t_a95b_scan_tpu7x()
     override = config_registry._DISCARDED_TOKEN_COUNTER_OVERRIDE  # pylint: disable=protected-access
     self.assertIn(override, cfg.override.imports)
-    model_config = cfg.model
+    model_config = cfg.model_spec.model
     for _, moe, _, _ in model_config.traverse(MoE.Config):
       self.assertIs(type(moe.router), TpuTokenChoiceTopKRouter.Config)
     # Only this override: the others of the recipe need the TPU kernels.
@@ -625,12 +629,12 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     # pylint: enable=g-import-not-at-top
     cfg = config_registry.qwen38_2_4t_a95b_scan_tpu7x()
     # Two periods of the 92 layers: enough to stack, and a small build.
-    qwen3_8_tpu.scaled_down(cfg.model, num_layers=8)
+    qwen3_8_tpu.scaled_down(cfg.model_spec.model, num_layers=8)
     apply_tpu_graph_trainer_model_transforms(cfg)
     override = config_registry._DISCARDED_TOKEN_COUNTER_OVERRIDE  # pylint: disable=protected-access
-    apply_overrides(OverrideConfig(imports=[override]), cfg.model)
+    apply_overrides(OverrideConfig(imports=[override]), cfg.model_spec.model)
     with torch.device("meta"):
-      model = cfg.model.build()
+      model = cfg.model_spec.model.build()
 
     (stack,) = model.layers.stacks
     self.assertTrue(model.layers.use_scan)
@@ -732,7 +736,7 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertIn(override, cfg.override.imports)
     self.assertEqual(cfg.env_vars["TT_SCAN_MOE_PIPELINE"], "3")
     self.assertEqual(cfg.debug.moe_force_load_balance, balanced)
-    model_config = cfg.model
+    model_config = cfg.model_spec.model
     for _, moe, _, _ in model_config.traverse(MoE.Config):
       self.assertIs(type(moe.router), TpuTokenChoiceTopKRouter.Config)
 
@@ -761,7 +765,7 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     from torchtitan.experiments.tpu.graph_trainer import layer_stack
 
     cfg = config_registry.qwen38_2_4t_a95b_bf16_champ_p12()
-    model_config = cfg.model
+    model_config = cfg.model_spec.model
     # One period: 3 GatedDeltaNet layers and 1 attention layer.
     qwen3_8_tpu.scaled_down(model_config, num_layers=4)
     override = config_registry._DISCARDED_TOKEN_COUNTER_OVERRIDE  # pylint: disable=protected-access

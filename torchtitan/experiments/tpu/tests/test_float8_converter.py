@@ -9,6 +9,7 @@ from torchtitan.quantization.float8 import Float8Linear
 from torchtitan.config.transform import Float8LinearConverter
 from torchtitan.experiments.tpu.components.float8_converter import TpuFloat8LinearConverter
 from torchtitan.experiments.tpu.llama3 import config_registry
+from torchtitan.experiments.tpu.llama3.infra.parallelize import parallelize_llama
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.llama3 import model_registry
 
@@ -61,16 +62,16 @@ class TpuFloat8LinearConverterTest(absltest.TestCase):
       ).build()
 
   def test_converts_all_linears_except_filtered(self):
-    model_cfg = model_registry(
+    spec = model_registry(
         "debugmodel",
         attn_backend="sdpa",
         converters=[TpuFloat8LinearConverter.Config(filter_fqns=["lm_head"])],
     )
 
-    fp8, plain = _converted(model_cfg)
+    fp8, plain = _converted(spec.model)
     self.assertEqual(plain, ["lm_head"])
     self.assertNotEmpty(fp8)
-    model = model_cfg.build()
+    model = spec.model.build()
     for fqn in fp8:
       module = model.get_submodule(fqn)
       self.assertIsInstance(module, Float8Linear)
@@ -98,10 +99,11 @@ class TpuFloat8LinearConverterTest(absltest.TestCase):
   def test_llama3_70b_float8_config(self):
     config = config_registry.llama3_70b_float8()
 
-    fp8, plain = _converted(config.model)
+    fp8, plain = _converted(config.model_spec.model)
     self.assertEqual(plain, ["lm_head"])
     # wqkv, wo, w13 and w2 in each of the 80 layers.
     self.assertLen(fp8, 4 * 80)
+    self.assertIs(config.model_spec.parallelize_fn, parallelize_llama)
 
 
 if __name__ == "__main__":

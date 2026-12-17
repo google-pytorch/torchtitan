@@ -1,5 +1,6 @@
 """Unit tests for TpuGraphTrainer (tracing, loss override, and config wiring)."""
 
+import contextlib
 import copy
 from types import SimpleNamespace
 import typing
@@ -129,18 +130,13 @@ def _traced_trainer(
   trainer._traced_step = make_fx_tracer.minimal_fx_tracer(
       fwd_bwd, module=model
   )(inputs, labels, torch.tensor(1.0, device=device), {})
-  # The traced run enters `get_spmd_context`; no mesh, no typechecking here.
-  trainer.parallel_dims = None
-  trainer.config = SimpleNamespace(
-      debug=SimpleNamespace(spmd_typechecking=False)
-  )
+  trainer.train_context = contextlib.nullcontext
   trainer._collect_moe_routing_metrics = False
   trainer._ep_drop_stats_enabled = False
   trainer._ep_load_stats_enabled = False
   # The only config field the fwd+bwd step reads.
   trainer.config = SimpleNamespace(
-      compile=SimpleNamespace(foreach_grad_accum=foreach_grad_accum),
-      debug=SimpleNamespace(spmd_typechecking=False),
+      compile=SimpleNamespace(foreach_grad_accum=foreach_grad_accum)
   )
   return trainer
 
@@ -242,9 +238,9 @@ class TpuGraphTrainerUnitTest(BaseAcceleratorDeviceTest):
         tpu_graph_trainer.TpuGraphTrainer.Config,
         "from_tpu_trainer_config must produce TpuGraphTrainer.Config.",
     )
-    assert self.config.model is not None
-    assert gt_cfg.model is not None
-    self.assertEqual(gt_cfg.model.dim, self.config.model.dim)
+    assert self.config.model_spec is not None
+    assert gt_cfg.model_spec is not None
+    self.assertEqual(gt_cfg.model_spec.name, self.config.model_spec.name)
 
   def test_pallas_ce_loss_override(self) -> None:
     """Verifies build_cross_entropy_loss returns PallasCrossEntropyLoss when use_loss_kernel=True."""

@@ -4,17 +4,14 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from __future__ import annotations
-
 import logging
 import re
-from typing import Any, TYPE_CHECKING
+from typing import Any
 
 from torchtitan.models.common.rope import ComplexRoPE
 from torchtitan.protocols.state_dict_adapter import dtensor_safe, StateDictAdapter
 
-if TYPE_CHECKING:
-    from .model import Llama3Model
+from .model import Llama3Model
 
 
 logger = logging.getLogger(__name__)

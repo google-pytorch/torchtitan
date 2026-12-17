@@ -197,8 +197,7 @@ class _WithContextParallelism:
     load_balancer = tpu_cp_load_balancer(self.strategy)
     config.parallelism.context_parallel_degree = self.cp_degree
     config.parallelism.context_parallel_load_balancer = load_balancer
-    assert config.model is not None
-    inner_attention = config.model.first_full_attention_backend
+    inner_attention = config.model_spec.model.first_full_attention_backend
     cp_inner_attention = tpu_cp_inner_attention(
         inner_attention._owner, self.strategy
     )

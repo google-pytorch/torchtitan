@@ -10,8 +10,7 @@ import pytest
 import torch.nn as nn
 
 from torchtitan.config import CompileConfig
-from torchtitan.models.common.multimodal import MultimodalModel
-from torchtitan.models.muse_glimmer.model import MuseGlimmerModel
+from torchtitan.models.muse_glimmer.parallelize import parallelize_muse_glimmer
 
 
 class _DummyVisionEncoder(nn.Module):
@@ -30,15 +29,13 @@ class _DummyVisionAdapter(nn.Module):
 
 
 class _DummyMuseGlimmer(nn.Module):
-    multimodal_encoder_fqns = MuseGlimmerModel.multimodal_encoder_fqns
-
     def __init__(self) -> None:
         super().__init__()
         self.layers = nn.ModuleList()
         self.vision_encoder = _DummyVisionEncoder()
         self.vision_adapter = _DummyVisionAdapter()
 
-    def _parallelize(self, parallel_dims) -> None:
+    def parallelize(self, parallel_dims) -> None:
         del parallel_dims
 
 
@@ -50,7 +47,7 @@ def test_compile_skips_vision_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
         compiled.append(model)
 
     monkeypatch.setattr(
-        "torchtitan.distributed.compile.apply_compile",
+        "torchtitan.models.muse_glimmer.parallelize.apply_compile",
         fake_apply_compile,
     )
 
@@ -58,7 +55,7 @@ def test_compile_skips_vision_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
     parallel_dims = MagicMock()
     parallel_dims.tp_enabled = False
 
-    MultimodalModel.parallelize(
+    parallelize_muse_glimmer(
         model,
         parallel_dims=parallel_dims,
         training=MagicMock(),

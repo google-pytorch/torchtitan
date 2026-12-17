@@ -7,7 +7,7 @@
 import logging
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import Any, NamedTuple
+from typing import Any, cast, NamedTuple
 
 import torch
 import torch.nn as nn
@@ -261,7 +261,7 @@ class GraphTrainingEngine(TrainingEngine):
             model = self.model_parts[0]
 
             with sl.log_trace_span("preprocess_inputs"):
-                inputs, labels, extra_kwargs = model.preprocess_inputs(
+                inputs, labels, extra_kwargs = cast(BaseModel, model).preprocess_inputs(
                     TrainingEngine._to_device(self, microbatch),
                     parallel_dims=self.parallel_dims,
                     parallelism=self.config.parallelism,
@@ -361,10 +361,11 @@ class GraphTrainingEngine(TrainingEngine):
                     accumulate_gradients=gradient_state is not None,
                     collect_moe_routing_metrics=self._collect_moe_routing_metrics,
                 )
-                with dist_utils.get_spmd_context(
+                trace_context = dist_utils.get_spmd_context(
                     parallel_dims=self.parallel_dims,
                     spmd_typechecking=False,
-                ), log_timer("minimal_fx_tracer"):
+                )
+                with trace_context(), log_timer("minimal_fx_tracer"):
                     self._traced_step = minimal_fx_tracer(
                         fwd_bwd_fn,
                         module=model,
@@ -417,10 +418,7 @@ class GraphTrainingEngine(TrainingEngine):
                 ),
                 runtime_meshes=runtime_meshes,
             )
-        with dist_utils.get_spmd_context(
-            parallel_dims=self.parallel_dims,
-            spmd_typechecking=self.config.debug.spmd_typechecking,
-        ):
+        with self.train_context():
             outputs = self._graph_runner(
                 inputs,
                 labels,

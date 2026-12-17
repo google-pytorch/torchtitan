@@ -82,9 +82,7 @@ def generate() -> None:
         raise ValueError(f"Unknown RL config {args.config!r}")
     config = config_factory()
     gen_config = config.generator
-    model_config = config.model
-    if model_config is None:
-        raise ValueError("RL config must define a model.")
+    model_spec = config.model_spec
     model_path = config.hf_assets_path
     max_num_seqs = args.max_num_seqs
     is_rank0 = os.environ.get("RANK", "0") == "0"
@@ -96,7 +94,7 @@ def generate() -> None:
 
     # Register TorchTitan model with vLLM before engine creation
     register_to_vllm(
-        model_config,
+        model_spec,
         parallelism=gen_config.parallelism,
         compile_config=config.compile,
         checkpointer_config=CheckpointManager.Config(
@@ -107,7 +105,7 @@ def generate() -> None:
     )
     logger.info("Registered TorchTitan model with vLLM")
 
-    attention_backend = model_config.first_full_attention_backend
+    attention_backend = model_spec.model.first_full_attention_backend
     if attention_backend is None:
         raise ValueError("No full-attention layer found in the model spec.")
     if not isinstance(
@@ -153,7 +151,7 @@ def generate() -> None:
         ),
         disable_log_stats=False,
     )
-    engine_kwargs["max_model_len"] = model_config.max_context_length
+    engine_kwargs["max_model_len"] = model_spec.max_context_length
     engine_kwargs["max_num_seqs"] = max_num_seqs
     if gen_config.max_num_batched_tokens is not None:
         engine_kwargs["max_num_batched_tokens"] = gen_config.max_num_batched_tokens

@@ -478,6 +478,9 @@ class RoutedExperts(Module):
         if config.inner_experts is not None:
             self.inner_experts = config.inner_experts.build()
         else:
+            # Plain attribute, so the TPU dispatchers can test for the
+            # pluggable expert module on either layout.
+            self.inner_experts = None
             assert config.w13 is not None and config.w2 is not None
             self.w13 = config.w13.build()
             self.w2 = config.w2.build()
@@ -491,6 +494,8 @@ class RoutedExperts(Module):
 
     def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
         del buffer_device
+        if getattr(self.token_dispatcher, "ep_mesh", None) is None:
+            return
         self.token_dispatcher.init_buffer()
 
     def forward(
@@ -515,7 +520,7 @@ class RoutedExperts(Module):
             topk_expert_ids_TK,
             num_local_tokens_per_expert_E,
         )
-        if getattr(self, "inner_experts", None) is not None:
+        if self.inner_experts is not None:
             with maybe_set_sparse_mesh():
                 routed_output_RD = self.inner_experts(
                     routed_input_RD,

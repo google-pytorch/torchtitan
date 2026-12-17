@@ -17,7 +17,10 @@ from torchtitan.config import derive
 from torchtitan.config.transform import ModelConfigConverter
 from torchtitan.distributed.parallel_dims import MeshAxisName, ParallelDims
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
-from torchtitan.models.common.decoder_sharding import colwise_config
+from torchtitan.models.common.decoder_sharding import (
+    colwise_config,
+    dense_activation_placement,
+)
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.linear import ColumnParallelLinear, Linear
 
@@ -127,7 +130,7 @@ def _save_w13_placements(tensor: DTensor) -> tuple[Placement, ...]:
   has_dim1 = any(getattr(p, "dim", None) == 1 for p in tensor.placements)
   return tuple(
       Shard(1)
-      if isinstance(p, Shard) and p.dim == 0 and not has_dim1
+      if type(p) is Shard and p.dim == 0 and not has_dim1
       else Replicate()
       if getattr(p, "dim", None) == 0
       else p
@@ -208,6 +211,18 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
       raise ValueError(
           "FeedForward w13 requires num_linears=2 for gate/up projections"
       )
+    packed_sharding = None
+    if stacked.sharding_config is not None:
+      # Keep the stacked config's input contract (upstream's
+      # ``stacked_colwise_config(input_layout=...)``).
+      input_layout = (stacked.sharding_config.in_src_shardings or {}).get("input")
+      if input_layout is not None:
+        packed_sharding = colwise_config(input_layout=input_layout)
+      else:
+        packed_sharding = colwise_config(
+            input_layout=dense_activation_placement(tp=spmd.R, cp=spmd.S(0))
+        )
+        packed_sharding.in_src_shardings = None
     self.w13 = replace(
         stacked,
         out_features=2 * stacked.out_features,
@@ -222,9 +237,7 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
         ),
         # The stacked sharding declares a 3-D weight; ``[2F, D]`` is an
         # ordinary column-parallel weight (TP degree 1 only, see above).
-        sharding_config=(
-            None if stacked.sharding_config is None else colwise_config()
-        ),
+        sharding_config=packed_sharding,
     ).build()
     self.w2 = config.w2.build()
     self.activation_fn = config.activation_fn.build()

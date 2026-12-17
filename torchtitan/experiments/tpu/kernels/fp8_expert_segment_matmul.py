@@ -38,6 +38,7 @@ import torch
 from torch_tpu._internal import pallas
 from torchtitan.experiments.tpu.kernels import fp8_scale
 from torchtitan.experiments.tpu.kernels import linear_bwd_gather
+from torchtitan.experiments.tpu.kernels.linear_combine_fwd import Tiles as LinearCombineTiles
 from torchtitan.experiments.tpu.kernels.linear_combine_fwd import linear_combine_fwd
 from torchtitan.experiments.tpu.kernels.pallas_naming import call_named
 from torchtitan.experiments.tpu.kernels.ragged_gather_tc import _roe_gather_fwd
@@ -1062,6 +1063,18 @@ def _fp8_paired_direct_fwd(
     (bit-identical: ``lhs`` is their dequantization, same absmax formula).
     """
     del lhs, rhs_a, rhs_b, dlhs_tm, dlhs_tk, dlhs_tn, drhs_tm, drhs_tk, drhs_tn
+    out, lhs_q = _paired_direct_gemm(
+        lhs_packed, lhs_scale, rhs_q, rhs_scale, group_sizes,
+        (fwd_tm, fwd_tk, fwd_tn), use_gmm_v2,
+    )
+    return out, lhs_q, lhs_scale
+
+
+def _paired_direct_gemm(
+    lhs_packed, lhs_scale, rhs_q, rhs_scale, group_sizes, tiling, use_gmm_v2
+):
+    """`_fp8_paired_direct_fwd`'s GEMM and its e4m3 rows as int8 (a plain JAX
+    function)."""
     lhs_q = unpack_e4m3_rows(lhs_packed)
     out = fp8_gmm_fwd_quantized(
         lhs_q,
@@ -1069,11 +1082,11 @@ def _fp8_paired_direct_fwd(
         _from_i8(rhs_q),
         rhs_scale,
         group_sizes,
-        (fwd_tm, fwd_tk, fwd_tn),
+        tiling,
         jnp.bfloat16,
         use_gmm_v2=bool(use_gmm_v2),
     )
-    return out, _to_i8(lhs_q), lhs_scale
+    return out, _to_i8(lhs_q)
 
 
 def _paired_direct_setup_context(ctx, inputs, output):
@@ -1099,6 +1112,133 @@ def _paired_direct_backward(ctx, grad_out, *unused_residual_grads):
 
 _fp8_paired_direct_fwd.register_autograd(
     _paired_direct_backward, setup_context=_paired_direct_setup_context
+)
+
+
+# The dX GEMM contracts over 2F (4096 for DeepSeek-V3): two whole [2F, D] e4m3
+# weights do not fit VMEM (69.3 of 63.9 MB), so stream them.
+# tile_n 3584 (half of D = 7168) was fastest on tpu7x, 6.816 ms vs 7.402 (1024)
+# and 8.475 (512) per DeepSeek-V3 chunk.
+_DX_COMBINE_TILES = LinearCombineTiles(tile_n=3584, stream_w=True)
+
+
+@pallas.jax_op("tt_experts::fp8_paired_grouped_mm_direct_dxc")
+def _fp8_paired_direct_dxc_fwd(
+    x_tokens: jax.Array,
+    lhs_packed: jax.Array,
+    lhs_scale: jax.Array,
+    rhs_a: jax.Array,
+    rhs_b: jax.Array,
+    rhs_q: jax.Array,
+    rhs_scale: jax.Array,
+    group_sizes: jax.Array,
+    token_indices: jax.Array,
+    start_count: jax.Array,
+    sorted_tokens: jax.Array,
+    fwd_tm: int,
+    fwd_tk: int,
+    fwd_tn: int,
+    dlhs_tm: int,
+    dlhs_tk: int,
+    dlhs_tn: int,
+    drhs_tm: int,
+    drhs_tk: int,
+    drhs_tn: int,
+    use_gmm_v2: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`_fp8_paired_direct_fwd` whose dX goes to the
+    RoE window's tokens, not the sorted rows.
+
+    ``x_tokens`` (BF16 ``[G, D // 128, 128]``, the dequantized all-gathered
+    tokens) is only the autograd input: the backward writes dX straight into
+    token order with `linear_combine_fwd` (dX GEMM + top-k sum in one kernel),
+    replacing the dX GEMM + repack + `ragged_gather_reduce_tc` of the sort-
+    gather's backward. The forward and its saved e4m3 rows are
+    `_fp8_paired_direct_fwd`'s.
+    """
+    del x_tokens, rhs_a, rhs_b, token_indices, start_count, sorted_tokens
+    del dlhs_tm, dlhs_tk, dlhs_tn, drhs_tm, drhs_tk, drhs_tn
+    out, lhs_q = _paired_direct_gemm(
+        lhs_packed, lhs_scale, rhs_q, rhs_scale, group_sizes,
+        (fwd_tm, fwd_tk, fwd_tn), use_gmm_v2,
+    )
+    return out, lhs_q, lhs_scale
+
+
+@pallas.jax_op("tt_experts::fp8_paired_grouped_mm_direct_dxc_bwd")
+def _fp8_paired_direct_dxc_bwd(
+    dout: jax.Array,
+    x_tokens: jax.Array,
+    lhs_q: jax.Array,
+    lhs_scale: jax.Array,
+    rhs_q: jax.Array,
+    rhs_scale: jax.Array,
+    group_sizes: jax.Array,
+    token_indices: jax.Array,
+    start_count: jax.Array,
+    sorted_tokens: jax.Array,
+    dlhs_tm: int,
+    dlhs_tk: int,
+    dlhs_tn: int,
+    drhs_tm: int,
+    drhs_tk: int,
+    drhs_tn: int,
+    use_gmm_v2: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``(dX in token order [G, D // 128, 128], dW_a, dW_b)``.
+
+    dX = dY @ W.T with W's column scale folded into dY, quantized e5m2 per row
+    (as `fp8_gmm_bwd_quantized`), then `linear_combine_fwd` against W read
+    as is with ``transpose_w`` (weight scale 1). Each top-k add rounds to BF16
+    (not one FP32 sum), as in the fused W2 combine's forward. dW is
+    `_fp8_paired_grouped_mm_bwd`'s (its unused dX GEMM is dead code here).
+    """
+    _, grad_rhs = _bwd_from_residuals(
+        (lhs_q, lhs_scale, rhs_q, rhs_scale, group_sizes),
+        dout,
+        (dlhs_tm, dlhs_tk, dlhs_tn),
+        (drhs_tm, drhs_tk, drhs_tn),
+        use_gmm_v2=bool(use_gmm_v2),
+    )
+    grad_a, grad_b = jnp.split(grad_rhs, 2, axis=2)
+    routed = _routed_rows(dout.shape[0], group_sizes)
+    dout_f32 = jnp.where(routed, dout.astype(jnp.float32), 0.0)
+    dx_q, dx_scale = _quantize(dout_f32 * rhs_scale, BWD_DTYPE, 1)
+    w_q = _from_i8(rhs_q)  # [E, K, N]: contracted over N with transpose_w.
+    dx = linear_combine_fwd(
+        dx_q, dx_scale, w_q, jnp.ones((1, w_q.shape[1]), jnp.float32),
+        group_sizes, token_indices, start_count[0], sorted_tokens,
+        num_out_tokens=x_tokens.shape[0], tiles=_DX_COMBINE_TILES,
+        transpose_w=True,
+    )
+    return dx.reshape(x_tokens.shape).astype(x_tokens.dtype), grad_a, grad_b
+
+
+def _paired_direct_dxc_setup_context(ctx, inputs, output):
+    (x_tokens, _, _, _, _, rhs_q, rhs_scale, group_sizes,
+     token_indices, start_count, sorted_tokens, *static) = inputs
+    _, lhs_q, lhs_scale = output
+    ctx.mark_non_differentiable(lhs_q, lhs_scale)
+    ctx.save_for_backward(
+        x_tokens, lhs_q, lhs_scale, rhs_q, rhs_scale, group_sizes,
+        token_indices, start_count, sorted_tokens,
+    )
+    ctx.num_static = len(static)
+    ctx.bwd_tilings = tuple(static[3:])
+
+
+def _paired_direct_dxc_backward(ctx, grad_out, *unused_residual_grads):
+    del unused_residual_grads
+    dx, grad_a, grad_b = _fp8_paired_direct_dxc_bwd(
+        grad_out, *ctx.saved_tensors, *ctx.bwd_tilings
+    )
+    # x_tokens, lhs_packed, lhs_scale, rhs_a, rhs_b, rhs_q, rhs_scale,
+    # group_sizes, token_indices, start_count, sorted_tokens.
+    return (dx, None, None, grad_a, grad_b) + (None,) * (6 + ctx.num_static)
+
+
+_fp8_paired_direct_dxc_fwd.register_autograd(
+    _paired_direct_dxc_backward, setup_context=_paired_direct_dxc_setup_context
 )
 
 
@@ -1962,11 +2102,59 @@ def fp8_swiglu_combine_pallas_2d(
     return y
 
 
+def fp8_paired_direct_dxc_pallas_2d(
+    dx_tokens: torch.Tensor,
+    lhs_rows: tuple[torch.Tensor, torch.Tensor],
+    rhs_a: torch.Tensor,
+    rhs_b: torch.Tensor,
+    rhs_q: torch.Tensor,
+    rhs_scale: torch.Tensor,
+    group_sizes: torch.Tensor,
+    token_indices: torch.Tensor,
+    start_count: torch.Tensor,
+    sorted_tokens: torch.Tensor,
+    *,
+    fwd_tiling: Tiling = (512, 0, 0),
+    dlhs_tiling: Tiling = (512, 0, 0),
+    drhs_tiling: Tiling = (512, 0, 0),
+    use_gmm_v2: bool = False,
+) -> torch.Tensor:
+    """`fp8_paired_segment_matmul_pallas_2d` (``lhs_rows``, pre-quantized
+    ``[a | b]``, ``split=False``) whose dX goes to ``dx_tokens`` (the window's
+    BF16 tokens ``[G, D // 128, 128]``) in token order, through one fused dX
+    GEMM + top-k sum. Returns ``[M, 2N]``.
+    """
+    size_d = dx_tokens.shape[1] * dx_tokens.shape[2]
+    if size_d % min(_DX_COMBINE_TILES.tile_n, size_d):
+        # Fail here, not one step later in the backward's linear_combine_fwd.
+        raise ValueError(
+            f"the fused dX combine needs D divisible by its tile_n "
+            f"{_DX_COMBINE_TILES.tile_n}; got D={size_d}."
+        )
+    rows, scale = lhs_rows
+    out, *_ = _fp8_paired_direct_dxc_fwd(
+        dx_tokens,
+        rows,
+        scale,
+        rhs_a,
+        rhs_b,
+        rhs_q,
+        rhs_scale,
+        _int32(group_sizes),
+        token_indices,
+        start_count,
+        sorted_tokens,
+        *_static(fwd_tiling, dlhs_tiling, drhs_tiling, use_gmm_v2),
+    )
+    return out
+
+
 __all__ = [
     "fp8_gmm_bwd",
     "fp8_gmm_bwd_quantized",
     "fp8_gmm_fwd",
     "fp8_gmm_fwd_quantized",
+    "fp8_paired_direct_dxc_pallas_2d",
     "fp8_paired_segment_matmul_pallas_2d",
     "fp8_segment_matmul_pallas_2d",
     "fp8_swiglu_combine_pallas_2d",

@@ -50,7 +50,11 @@ import torch.nn.functional as F
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.config.transform import convert_config_type, ModelConfigTransform
 from torchtitan.distributed.parallel_dims import MeshAxisName
-from torchtitan.distributed.spmd_types import spmd_mesh_size
+from torchtitan.distributed.spmd_types import (
+    spmd_dense_sp_enabled,
+    spmd_mesh_group,
+    spmd_mesh_size,
+)
 from torchtitan.experiments.tpu.components.unflatten_shim import get_unflatten_seq_len
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     cp_all_gather,
@@ -185,17 +189,12 @@ def _is_plain_linear(module: torch.nn.Module) -> bool:
   """
   if not isinstance(module, torch.nn.Linear):
     return False
-  forward = type(module).forward
-  if getattr(module, "num_linears", 1) != 1:
-    return False
-  # Upstream's ``Linear.forward`` only flattens/unflattens stacked weights
-  # (``num_linears > 1``); a single projection is a plain ``F.linear``.
-  if forward is torch.nn.Linear.forward or forward is Linear.forward:
+  if type(module) is torch.nn.Linear or type(module) is Linear:
     return True
   # Upstream's TP projections (#4704) only add collectives around the same
   # ``F.linear`` when a TP group is active; without TP they are plain.
   return (
-      forward in (ColumnParallelLinear.forward, RowParallelLinear.forward)
+      type(module) in (ColumnParallelLinear, RowParallelLinear)
       and spmd_mesh_size(MeshAxisName.TP) == 1
   )
 
@@ -457,6 +456,15 @@ class CPTpuGatedDeltaNet(TpuGatedDeltaNet):
       full_positions: torch.Tensor | None = None,
   ) -> torch.Tensor:
     """``TpuGatedDeltaNet.forward`` with the configured CP strategy."""
+    tp_group = spmd_mesh_group(MeshAxisName.TP)
+    if tp_group is not None:
+      x_TD = spmd.redistribute(
+          x_TD,
+          tp_group,
+          src=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
+          dst=spmd.R,
+          backward_options={"op_dtype": x_TD.dtype},
+      )
     # The CP mesh is saved on the CP inner layer, which the transform always
     # installs (`GatedDeltaNetContextParallelTransform`).
     group = module_cp_group(self.inner_gated_delta_net)

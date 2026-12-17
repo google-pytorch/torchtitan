@@ -48,10 +48,7 @@ from torchtitan.experiments.tpu.distributed.cp_attention import (
     register_tpu_cp_inner_attention,
 )
 from torchtitan.distributed.parallelism_context import MeshAxisName
-from torchtitan.distributed.spmd_types import (
-    spmd_dense_sp_enabled,
-    spmd_mesh_group,
-)
+from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.common.attention import AttentionMasksType
 from torchtitan.models.common.attention import ScaledDotProductInnerAttention
 from torchtitan.models.common.attention import segment_ids_from_positions
@@ -312,7 +309,7 @@ class TpuMuseGlimmerAttention(Attention):
       x_TD = spmd.redistribute(
           x_TD,
           tp_group,
-          src=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
+          src=spmd.I,
           dst=spmd.R,
           backward_options={"op_dtype": x_TD.dtype},
       )

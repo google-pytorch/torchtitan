@@ -124,6 +124,14 @@ def build_and_swap_native_moe(
             continue
 
         shared_experts = moe_config.shared_experts
+        if shared_experts is not None and hasattr(shared_experts, "w2"):
+            shared_experts.w2 = make_shared_expert_ffn_config(
+                dim=shared_experts.w2.out_features,
+                hidden_dim=shared_experts.w2.in_features,
+                enable_sp=enable_sp,
+                w1_param_init=_LINEAR_INIT,
+                w2w3_param_init=_LINEAR_INIT,
+            ).w2
         if shared_experts is not None and hasattr(shared_experts, "gate"):
             # Avoid loading Qwen3.5's optional model dependencies for other HF
             # architectures handled by this generic experiment.
@@ -542,7 +550,7 @@ def _build_moe_config(params: dict, config) -> MoE.Config:
         ffn_config = make_shared_expert_ffn_config(
             dim=shared_info["dim"],
             hidden_dim=shared_info["hidden_dim"],
-            enable_sp=config.parallelism.enable_sequence_parallel,
+            enable_sp=False,
             w1_param_init=_LINEAR_INIT,
             w2w3_param_init=_LINEAR_INIT,
         )

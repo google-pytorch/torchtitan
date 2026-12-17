@@ -339,7 +339,7 @@ class TrainerMinimal:
           }
           return self.model.preprocess_inputs(
               batch,
-              parallel_dims=self.parallel_dims,
+              parallelism_context=self.parallel_dims,
               parallelism=self.job_config.parallelism,
               max_num_documents=getattr(self.dataloader, "max_num_documents", None),
               max_context_length=seq_len,

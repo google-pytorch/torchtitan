@@ -12,8 +12,14 @@ import spmd_types as spmd
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.parallel_dims import ParallelDims
-from torchtitan.distributed.spmd_types import annotate_input_spmd_types, set_current_spmd_mesh, spmd_local_context
+from torchtitan.distributed.parallel_dims import MeshAxisName, ParallelDims
+from torchtitan.distributed.spmd_types import (
+    annotate_input_spmd_types,
+    set_current_spmd_mesh,
+    spmd_dense_sp_enabled,
+    spmd_local_context,
+    spmd_mesh_group,
+)
 from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel_from_config
 from torchtitan.experiments.tpu.components.layer_loop import TpuLayerLoop
 from torchtitan.models.common.attention import AttentionMasksType, FlexInnerAttention, VarlenInnerAttention
@@ -44,6 +50,15 @@ class TpuQwen35Attention(Qwen35Attention):
       *,
       full_segment_ids: torch.Tensor | None = None,
   ) -> torch.Tensor:
+    tp_group = spmd_mesh_group(MeshAxisName.TP)
+    if tp_group is not None:
+      x_TD = spmd.redistribute(
+          x_TD,
+          tp_group,
+          src=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
+          dst=spmd.R,
+          backward_options={"op_dtype": x_TD.dtype},
+      )
     num_tokens = x_TD.shape[0]
 
     # wq is 2x wider: produces query + gate
@@ -323,7 +338,7 @@ class TpuQwen35Model(Qwen35Model):
     if not parallel_dims.cp_enabled:
       return super().preprocess_inputs(
           input_dict,
-          parallel_dims=parallel_dims,
+          parallelism_context=parallel_dims,
           parallelism=parallelism,
           max_num_documents=max_num_documents,
           max_context_length=max_context_length,

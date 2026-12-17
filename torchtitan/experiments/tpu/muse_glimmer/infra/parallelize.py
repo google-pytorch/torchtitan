@@ -182,7 +182,7 @@ def parallelize_muse_glimmer(
     apply_compile(
         model,
         compile_config=effective_compile_config,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallel_dims,
     )
 
   if not skip_dp:

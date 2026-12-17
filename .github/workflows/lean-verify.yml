@@ -1,0 +1,98 @@
+name: Lean 4 Model Verification
+
+on:
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - "torchtitan/models/**"
+      - "torchtitan/experiments/tpu/qwen3/**"
+      - "torchtitan/experiments/tpu/qwen3_5/**"
+      - "torchtitan/experiments/tpu/llama3/**"
+      - "torchtitan/experiments/tpu/overrides/**"
+      - "lean_proofs/**"
+      - "tests/unit_tests/cpu/test_lean_verify.py"
+      - ".github/workflows/lean-verify.yml"
+  push:
+    branches: [ "main" ]
+    paths:
+      - "torchtitan/models/**"
+      - "torchtitan/experiments/tpu/qwen3/**"
+      - "torchtitan/experiments/tpu/qwen3_5/**"
+      - "torchtitan/experiments/tpu/llama3/**"
+      - "torchtitan/experiments/tpu/overrides/**"
+      - "lean_proofs/**"
+      - "tests/unit_tests/cpu/test_lean_verify.py"
+      - ".github/workflows/lean-verify.yml"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Verification rollout mode (advisory = report-only, gate = blocking, off = skip)"
+        required: false
+        type: choice
+        default: "advisory"
+        options:
+          - "advisory"
+          - "gate"
+          - "off"
+      clean_build:
+        description: "Run `lake clean` before `lake build`"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  lean-verify:
+    name: Lean 4 Forward-Math Equivalence (CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TORCHTITAN_LEAN_MODE: ${{ inputs.mode || 'advisory' }}
+      LEAN_CLEAN_BUILD: ${{ inputs.clean_build != false }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+
+      - name: Install bare Lean 4 toolchain (no Mathlib)
+        if: ${{ env.TORCHTITAN_LEAN_MODE != 'off' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN=$(tr -d '[:space:]' < lean_proofs/lean-toolchain)
+          VERSION="${TOOLCHAIN#leanprover/lean4:}"
+          VER_NUM="${VERSION#v}"
+          echo "Installing bare Lean ${VERSION} (${TOOLCHAIN})..."
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd
+          mkdir -p "$HOME/.local/lean"
+          curl -fsSL "https://github.com/leanprover/lean4/releases/download/${VERSION}/lean-${VER_NUM}-linux.tar.zst" \
+            | tar --zstd -xf - -C "$HOME/.local/lean"
+          echo "$HOME/.local/lean/lean-${VER_NUM}-linux/bin" >> "$GITHUB_PATH"
+
+      - name: Run Lean 4 equivalence proofs and axiom audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          CLEAN_FLAG=""
+          if [ "${LEAN_CLEAN_BUILD}" = "true" ]; then
+            CLEAN_FLAG="--clean"
+          fi
+          python3 lean_proofs/verify.py \
+            --mode "${TORCHTITAN_LEAN_MODE}" \
+            ${CLEAN_FLAG} \
+            --summary-file "${GITHUB_STEP_SUMMARY}"
+
+      - name: Run Lean runner unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest -v tests/unit_tests/cpu/test_lean_verify.py

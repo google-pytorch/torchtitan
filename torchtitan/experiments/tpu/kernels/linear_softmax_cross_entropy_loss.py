@@ -214,12 +214,11 @@ def _my_fwd(
     )
 
   if implementation == "xla":
-    from tokamax._src.ops.linear_softmax_cross_entropy_loss import reference  # pylint: disable=g-import-not-at-top
-
-    loss, lse = reference.linear_softmax_cross_entropy_loss_fwd_reference(
-        x, labels, weights, reduction=reduction
+    loss = tokamax.ops.linear_softmax_cross_entropy_loss(
+        x, labels, weights, reduction=reduction, implementation="xla"
     )
-    return loss, lse
+    # Public op hides lse; _my_bwd recomputes via jax.vjp.
+    return loss, jax.numpy.zeros((x.shape[0],), dtype=jax.numpy.float32)
 
   from tokamax._src.ops.linear_softmax_cross_entropy_loss import pallas_mosaic_tpu_kernel as kernel
 
@@ -280,11 +279,14 @@ def _my_bwd(
     return grad_x.astype(x.dtype), grad_w.astype(weights.dtype)
 
   if implementation == "xla":
-    from tokamax._src.ops.linear_softmax_cross_entropy_loss import reference  # pylint: disable=g-import-not-at-top
-
-    grad_x, grad_w = reference.linear_softmax_cross_entropy_loss_bwd_reference(
-        dout, lse, x, labels, weights, reduction=reduction
+    _, vjp_fn = jax.vjp(
+        lambda x_, w_: tokamax.ops.linear_softmax_cross_entropy_loss(
+            x_, labels, w_, reduction=reduction, implementation="xla"
+        ),
+        x,
+        weights,
     )
+    grad_x, grad_w = vjp_fn(dout)
     # Match the custom-op schema and ordinary linear autograd: Tokamax may
     # accumulate in FP32, but gradients cross this boundary in the input dtype.
     return grad_x.astype(x.dtype), grad_w.astype(weights.dtype)

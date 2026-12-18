@@ -39,6 +39,19 @@ def _one_hot_select(scores_TE: torch.Tensor, idx_TK: torch.Tensor) -> torch.Tens
   )
 
 
+def _routing_map_by_compare(ids_TK: torch.Tensor, num_experts: int) -> torch.Tensor:
+  """The ``(T, E)`` bool routing map of the top-k ids, as one compare + ``any``.
+
+  Equal to ``zeros((T, E), bool).scatter_(-1, ids_TK, True)`` for ids in
+  ``[0, E)``, duplicates included. XLA lowers that ``scatter_`` to a serial
+  scatter fusion on the TensorCore; the compare runs on the VPU.
+  """
+  experts_11E = torch.arange(
+      num_experts, device=ids_TK.device, dtype=ids_TK.dtype
+  ).view(1, 1, -1)
+  return (ids_TK.unsqueeze(-1) == experts_11E).any(dim=-2)
+
+
 class _DistinctRowGather(torch.autograd.Function):
   """Row-wise gather ``scores_TE.gather(-1, idx_TK)`` with a scatter-free VJP.
 
@@ -92,11 +105,23 @@ class TpuTokenChoiceTopKRouter(TokenChoiceTopKRouter):
     """Also select the forward top-k scores with one-hot masks on the VPU
     (``_one_hot_select``) instead of a ``gather``; values are identical.
     Implies ``vpu_gather_bwd``. Ignored off TPU."""
+    vpu_routing_map: bool = False
+    """Build the ``(T, E)`` routing map (made only when an aux loss needs it)
+    with a VPU compare (``_routing_map_by_compare``) instead of the upstream
+    ``scatter_``. The map is identical."""
 
   def __init__(self, config: Config):
     super().__init__(config)
     self.vpu_gather_bwd = config.vpu_gather_bwd or config.vpu_gather_fwd
     self.vpu_gather_fwd = config.vpu_gather_fwd
+    self.vpu_routing_map = config.vpu_routing_map
+
+  def _build_routing_map(
+      self, scores_TE: torch.Tensor, topk_expert_ids_TK: torch.Tensor
+  ) -> torch.Tensor:
+    if not self.vpu_routing_map:
+      return super()._build_routing_map(scores_TE, topk_expert_ids_TK)
+    return _routing_map_by_compare(topk_expert_ids_TK, scores_TE.shape[-1])
 
   def _gather_topk_scores(
       self, scores_TE: torch.Tensor, topk_expert_ids_TK: torch.Tensor
@@ -131,6 +156,7 @@ class TpuDeepSeekV3Router(TpuTokenChoiceTopKRouter, DeepSeekV3Router):
     # bases that both add fields cannot be combined.
     vpu_gather_bwd: bool = False
     vpu_gather_fwd: bool = False
+    vpu_routing_map: bool = False
 
 
 # Upstream router config type -> its TPU router config. Exact types only: other

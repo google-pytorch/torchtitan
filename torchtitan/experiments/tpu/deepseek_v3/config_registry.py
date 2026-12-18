@@ -22,6 +22,7 @@ from torchtitan.experiments.tpu.components.datasets import (
 )
 from torchtitan.experiments.tpu.components.expert_parallel import (
     enable_expert_parallel,
+    tune_expert_parallel,
 )
 from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExperts,
@@ -592,6 +593,65 @@ def deepseek_v3_671b_fsdp_scan_4x8x8_mla() -> TpuGraphTrainer.Config:
   """``deepseek_v3_671b_fsdp_scan_4x8x8`` with the MLA Splash kernel."""
   config = deepseek_v3_671b_fsdp_scan_4x8x8()
   _use_mla_splash_kernel(config)
+  return config
+
+
+def _deepseek_v3_scan_ep(
+    config: TpuGraphTrainer.Config, *, ep_degree: int
+) -> TpuGraphTrainer.Config:
+  """A graph-split DeepSeek-V3 recipe at ``ep_degree``, run as scans.
+
+  EP is set before the scans because ``tune_expert_parallel`` tunes a
+  graph-split recipe; the scans then replace its graph-split settings and keep
+  its EP settings. Only the MoE scan has routed experts. Then the MLA Splash
+  kernel, BF16 gradient reduce and BF16 optimizer states, and Ring-of-Experts
+  at capacity factor 2.0 in 2 token chunks, with 3-D token rows and BF16
+  chunked expert weight gradients.
+  """
+  enable_expert_parallel(config, ep_degree=ep_degree)
+  tune_expert_parallel(config)
+  _scan_dense_then_moe_layers(config)
+  _use_mla_splash_kernel(config)
+  config.training.mixed_precision_reduce = "bfloat16"
+  config.optimizer.implementation = "fused_opt_states_bf16"
+  tpu = config.tpu_config
+  tpu.ep_transport = "ring_of_experts"
+  tpu.ep_capacity_factor = 2.0
+  # The drop counter is off under scan; this logs each MoE layer's required
+  # capacity factor, the only signal that the 2.0 cap drops routes.
+  tpu.log_required_ep_capacity_factor = True
+  tpu.ep_token_chunks = 2
+  tpu.ep_roe_3d_tokens = True
+  tpu.ep_chunk_dw_fp32 = False
+  return config
+
+
+def deepseek_v3_671b_proxy_scan_ep() -> TpuGraphTrainer.Config:
+  """v6e-8 proxy of ``deepseek_v3_671b_fsdp_scan_ep16_4x8x8`` at EP 8.
+
+  ``deepseek_v3_671b_proxy`` (1 dense + 3 MoE layers, 32 experts, 4 per rank)
+  with the same scan and EP settings, to check a change runs on v6e before
+  it runs at 256 chips.
+  """
+  return _deepseek_v3_scan_ep(deepseek_v3_671b_proxy(), ep_degree=8)
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8() -> TpuGraphTrainer.Config:
+  """DeepSeek-V3 671B on TPU7x 4x8x8 (512 ranks) at EP 16, as two scans.
+
+  16 of the 256 routed experts per rank. 32,768 tokens per rank per
+  microbatch, 16M tokens per step. Reduce-scatters of 16 KiB and up run on
+  the SparseCore.
+  """
+  config = _deepseek_v3_scan_ep(deepseek_v3_671b_fsdp_4x8x8(), ep_degree=16)
+  config.libtpu_init_flags = tpu_flags.merge_flags(
+      config.libtpu_init_flags,
+      xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes=16384,
+      # Gathers back on the SparseCore. `tune_expert_parallel` keeps them on
+      # the TensorCore because the ragged all-to-all can halt the SparseCore;
+      # this recipe uses Ring-of-Experts instead.
+      xla_tpu_offload_gather_to_sparsecore=tpu_flags.REMOVE,
+  )
   return config
 
 

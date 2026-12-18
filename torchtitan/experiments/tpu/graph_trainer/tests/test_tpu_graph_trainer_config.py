@@ -11,6 +11,7 @@ import dataclasses
 import enum
 import importlib
 import inspect
+import operator
 import pathlib
 import typing
 from types import SimpleNamespace
@@ -1626,6 +1627,64 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         NotImplementedError, "parallelism.context_parallel_degree=1"
     ):
       validate_tpu_context_parallel(config.model, config.parallelism)
+
+  # The DeepSeek-V3 EP 16 scan recipe and its v6e proxy: each landed step
+  # turns its switches on in both, and adds them here.
+  _DSV3_SCAN_EP_SWITCHES = {
+      "compile.use_scan_layers": True,
+      "training.mixed_precision_reduce": "bfloat16",
+      "optimizer.implementation": "fused_opt_states_bf16",
+      "tpu_config.ep_transport": "ring_of_experts",
+      "tpu_config.ep_capacity_factor": 2.0,
+      "tpu_config.ep_token_chunks": 2,
+      "tpu_config.ep_roe_3d_tokens": True,
+      "tpu_config.ep_chunk_dw_fp32": False,
+      "tpu_config.ep_scale_before_down_proj": True,
+      "compile.graph_split.enabled": False,
+  }
+
+  @parameterized.named_parameters(
+      ("tpu7x_4x8x8", "deepseek_v3_671b_fsdp_scan_ep16_4x8x8", 16, (3, 58)),
+      ("v6e_proxy", "deepseek_v3_671b_proxy_scan_ep", 8, (1, 3)),
+  )
+  def test_deepseek_v3_scan_ep_recipe_switches(
+      self, recipe: str, ep_degree: int, scan_segment_lengths: tuple[int, int]
+  ) -> None:
+    config = getattr(deepseek_v3_config_registry, recipe)()
+
+    self.assertEqual(config.parallelism.expert_parallel_degree, ep_degree)
+    self.assertEqual(config.compile.scan_segment_lengths, scan_segment_lengths)
+    for path, value in self._DSV3_SCAN_EP_SWITCHES.items():
+      self.assertEqual(operator.attrgetter(path)(config), value, msg=path)
+    model_config = config.model
+    self.assertEqual(
+        {type(layer.attention) for layer in model_config.layers},
+        {TpuMLAAttention.Config},
+    )
+    # The routed experts take EP when the trainer builds the model.
+    model_config.update_from_config(config=config)
+    moes = [moe for _, moe, _, _ in model_config.traverse(MoE.Config)]
+    self.assertNotEmpty(moes)
+    for moe in moes:
+      self.assertIs(type(moe.routed_experts), TpuRoutedExperts.Config)
+    if ep_degree == 16:
+      self.assertEqual(
+          config.libtpu_init_flags[
+              "xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes"
+          ],
+          "16384",
+      )
+      self.assertEqual(
+          config.libtpu_init_flags["xla_tpu_offload_gather_to_sparsecore"],
+          tpu_flags.REMOVE,
+      )
+      self.assertEqual(
+          (
+              config.training.num_tokens_per_microbatch_per_dp_rank,
+              config.training.num_tokens_per_train_step,
+          ),
+          (32768, 16777216),
+      )
 
   @parameterized.parameters(
       ("deepseek_v3_671b_proxy_scan", "deepseek_v3_671b_proxy"),

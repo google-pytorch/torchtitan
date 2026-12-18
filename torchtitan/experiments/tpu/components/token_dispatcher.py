@@ -26,6 +26,7 @@ optionally bounds each rank's expert buffer on both ``ragged_all_to_all`` and
 bounds on each).
 """
 
+import contextlib
 from dataclasses import dataclass, replace
 import logging
 import math
@@ -46,6 +47,7 @@ from torch.distributed._functional_collectives import (
 from torch.distributed._composable.fsdp import FSDPModule
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
 from torch.fx.traceback import annotate, annotate_fn
+from torch.nn.utils.stateless import _reparametrize_module
 
 from torchtitan.config import derive, override
 from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh, spmd_sparse_mesh
@@ -2929,13 +2931,86 @@ class TpuRoutedExperts(RoutedExperts):
           routed_input_RD, num_tokens_per_expert_e, **expert_kwargs
       )
 
+  def ep_experts_stage_with_metadata(
+      self,
+      routed_input_RD: torch.Tensor,
+      num_tokens_per_expert_e: torch.Tensor,
+      metadata: Any,
+      *,
+      experts_params: dict[str, torch.Tensor] | None = None,
+  ) -> tuple[torch.Tensor, Any]:
+    """Runs the grouped experts of a pipeline stage and readies combine.
+
+    Returns ``(routed_output_RD, combine_metadata)``: ``metadata`` with
+    ``row_scale_applied`` under ``scale_before_down_proj`` and, when the
+    dispatch has ``ep_overflow_mode="chunked"`` overflow routing, the expert
+    weights its overflow tail runs (``_attach_overflow_weights``). Those are
+    the very unsharded weights the chunk-0 grouped matmuls read (through
+    ``experts_params`` when given, as the layer-stack pipeline does), so both
+    share one weight all-gather and their weight gradients sum, as in
+    ``_ep_dispatch_experts_combine``.
+    """
+    combine_metadata = (
+        replace(metadata, row_scale_applied=True)
+        if self.scale_before_down_proj
+        else metadata
+    )
+    if not (
+        isinstance(metadata, TpuEpDispatchMetadata)
+        and metadata.overflow is not None
+    ):
+      routed_output_RD = self.ep_experts_stage(
+          routed_input_RD,
+          num_tokens_per_expert_e,
+          metadata,
+          experts_params=experts_params,
+      )
+      return routed_output_RD, combine_metadata
+    if isinstance(self.inner_experts, FSDPModule):
+      raise NotImplementedError(
+          "ep_overflow_mode='chunked' needs SimpleFSDP"
+          " (--parallelism.use_simple_fsdp) so chunk 0 and the overflow"
+          " tail share one expert weight all-gather."
+      )
+    # Bind `experts_params` for the whole stage, not just the experts'
+    # forward (as `functional_call` would), so `unshard_weights` and the
+    # tail-weight lookup read the same tensors as the grouped matmuls.
+    params_ctx = (
+        _reparametrize_module(
+            self.inner_experts, experts_params, tie_weights=True
+        )
+        if experts_params is not None
+        else contextlib.nullcontext()
+    )
+    with params_ctx, maybe_set_sparse_mesh():
+      pre_unsharded_weights = (
+          self.inner_experts.unshard_weights()
+          if hasattr(self.inner_experts, "unshard_weights")
+          else None
+      )
+      routed_output_RD = self.ep_experts_stage(
+          routed_input_RD,
+          num_tokens_per_expert_e,
+          metadata,
+          pre_unsharded_weights=pre_unsharded_weights,
+      )
+      combine_metadata = self._attach_overflow_weights(
+          combine_metadata, pre_unsharded_weights
+      )
+    return routed_output_RD, combine_metadata
+
   def ep_combine_stage(
       self,
       routed_output_RD: torch.Tensor,
       metadata: Any,
       x_TD: torch.Tensor,
   ) -> torch.Tensor:
-    """Runs only the EP combine stage (unpermute + RoE/A2A reduce-scatter)."""
+    """Runs only the EP combine stage (unpermute + RoE/A2A reduce-scatter).
+
+    Under ``ep_overflow_mode="chunked"``, ``metadata`` must come from
+    ``ep_experts_stage_with_metadata`` (which attaches the overflow tail's
+    weights), not straight from ``ep_dispatch_stage``.
+    """
     combine_metadata = (
         replace(metadata, row_scale_applied=True)
         if self.scale_before_down_proj
@@ -2966,7 +3041,12 @@ class TpuRoutedExperts(RoutedExperts):
       experts_params: dict[str, torch.Tensor] | None = None,
       metadata_out: list[Any] | None = None,
   ) -> torch.Tensor | None:
-    """Pure-TC RoE stage: routing + gather + grouped-experts GMM + unsort-reduce."""
+    """Pure-TC RoE stage: routing + gather + grouped-experts GMM + unsort-reduce.
+
+    Under ``ep_overflow_mode="chunked"`` the unsort-reduce also runs the
+    overflow tail (the routes past the capped buffer), so the partial sum the
+    reduce-scatter stage receives holds every route and none is dropped.
+    """
     routed_input_RD, num_tokens_per_expert_e, metadata = (
         self.token_dispatcher.dispatch_roe_gather(
             x_all_GD, scores_all_GK, ids_all_GK, x_TD
@@ -2974,16 +3054,11 @@ class TpuRoutedExperts(RoutedExperts):
     )
     if metadata_out is not None:
       metadata_out.append(metadata)
-    routed_output_RD = self.ep_experts_stage(
+    routed_output_RD, combine_metadata = self.ep_experts_stage_with_metadata(
         routed_input_RD,
         num_tokens_per_expert_e,
         metadata,
         experts_params=experts_params,
-    )
-    combine_metadata = (
-        replace(metadata, row_scale_applied=True)
-        if self.scale_before_down_proj
-        else metadata
     )
     return self.token_dispatcher._roe_unsort_only(
         routed_output_RD, combine_metadata, x_TD

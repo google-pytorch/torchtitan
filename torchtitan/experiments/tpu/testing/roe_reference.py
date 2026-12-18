@@ -61,6 +61,12 @@ class ReferenceRoETokenDispatcher(td.TpuAllToAllTokenDispatcher):
     del device_type, hidden_dim
     return None
 
+  def _resolve_roe_3d_tokens(self, hidden_dim: int, itemsize: int) -> bool:
+    # The reference always moves 2D `[T, D]` tokens (also through the
+    # pipeline's staged `dispatch_roe_ag`).
+    del hidden_dim, itemsize
+    return False
+
   def _dispatch_ring_of_experts(
       self,
       x_TD: torch.Tensor,
@@ -70,6 +76,39 @@ class ReferenceRoETokenDispatcher(td.TpuAllToAllTokenDispatcher):
       pre_gathered_ids_GK: torch.Tensor | None = None,
       pre_gathered_scores_GK: torch.Tensor | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor, RoEReferenceDispatchMetadata]:
+    assert self.ep_mesh is not None
+    with maybe_set_sparse_mesh():
+      pg = self.ep_mesh.get_group()
+      with torch.no_grad():
+        if pre_gathered_ids_GK is not None:
+          ids_all_GK = pre_gathered_ids_GK
+        else:
+          ids_i32_TK = topk_expert_ids_TK.to(torch.int32).contiguous()
+          with annotate_region(MOE_ROUTING):
+            # Looked up on the module so tests can patch the collective.
+            ids_all_GK = td._ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
+      with annotate_region(MOE_EP_DISPATCH):
+        x_all_GD = td._EpAllGather.apply(x_TD, self.ep_mesh, pg)
+        if pre_gathered_scores_GK is not None:
+          scores_all_GK = pre_gathered_scores_GK
+        else:
+          scores_all_GK = td._EpAllGather.apply(
+              topk_scores_TK, self.ep_mesh, pg
+          )
+    return self.dispatch_roe_gather(x_all_GD, scores_all_GK, ids_all_GK, x_TD)
+
+  def dispatch_roe_gather(
+      self,
+      x_all_GD: torch.Tensor,
+      scores_all_GK: torch.Tensor,
+      ids_all_GK: torch.Tensor,
+      x_TD: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor, RoEReferenceDispatchMetadata]:
+    """The routing and expert gather of the all-gathered tokens, in PyTorch.
+
+    The reference for the staged (pipelined) Ring-of-Experts path, whose
+    all-gather stage is the production ``dispatch_roe_ag``.
+    """
     assert self.ep_mesh is not None
     ep_size = self.ep_mesh.size()
     e = self.num_experts // ep_size
@@ -81,16 +120,8 @@ class ReferenceRoETokenDispatcher(td.TpuAllToAllTokenDispatcher):
     is_capped = cap < worst_case_cap
 
     with maybe_set_sparse_mesh():
-      pg = self.ep_mesh.get_group()
       with torch.no_grad():
         rank_idx_i32 = self._get_ep_local_rank_tensor(x_TD).to(torch.int32)
-        if pre_gathered_ids_GK is not None:
-          ids_all_GK = pre_gathered_ids_GK
-        else:
-          ids_i32_TK = topk_expert_ids_TK.to(torch.int32).contiguous()
-          with annotate_region(MOE_ROUTING):
-            # Looked up on the module so tests can patch the collective.
-            ids_all_GK = td._ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
         with annotate_region(MOE_ROUTING):
           ids_flat_M = ids_all_GK.reshape(-1)
           rel_ids_M = ids_flat_M - rank_idx_i32 * e
@@ -144,15 +175,6 @@ class ReferenceRoETokenDispatcher(td.TpuAllToAllTokenDispatcher):
                 else None
             ),
         )
-
-      with annotate_region(MOE_EP_DISPATCH):
-        x_all_GD = td._EpAllGather.apply(x_TD, self.ep_mesh, pg)
-        if pre_gathered_scores_GK is not None:
-          scores_all_GK = pre_gathered_scores_GK
-        else:
-          scores_all_GK = td._EpAllGather.apply(
-              topk_scores_TK, self.ep_mesh, pg
-          )
 
       if g_tokens == 0:
         routed_input_RD = x_TD.new_zeros((cap, hidden_dim))
@@ -211,12 +233,30 @@ class ReferenceRoETokenDispatcher(td.TpuAllToAllTokenDispatcher):
       x_TD: torch.Tensor,
   ) -> torch.Tensor:
     assert self.ep_mesh is not None
-    assert isinstance(metadata, RoEReferenceDispatchMetadata), type(metadata)
-    if metadata.num_global_tokens == 0:
+    partial_GD = self._roe_unsort_only(routed_output_RD, metadata, x_TD)
+    if partial_GD is None:
       return x_TD.new_zeros(x_TD.shape)
-
     with maybe_set_sparse_mesh():
       pg = self.ep_mesh.get_group()
+      return td._EpReduceScatter.apply(partial_GD, self.ep_mesh, pg)
+
+  def _roe_unsort_only(
+      self,
+      routed_output_RD: torch.Tensor,
+      metadata: td.TpuEpDispatchMetadata,
+      x_TD: torch.Tensor,
+  ) -> torch.Tensor | None:
+    """Weights, unsorts and reduces to the `[G, D]` partial sum, in PyTorch.
+
+    Includes the chunked overflow tail; the reduce-scatter is the caller's
+    (``combine_roe_rs`` in the staged path). ``None`` without tokens.
+    """
+    del x_TD
+    assert isinstance(metadata, RoEReferenceDispatchMetadata), type(metadata)
+    if metadata.num_global_tokens == 0:
+      return None
+
+    with maybe_set_sparse_mesh():
       total_slots = metadata.local_mask_sorted_M.shape[0]
       if routed_output_RD.shape[0] < total_slots:
         routed_output_MD = torch.nn.functional.pad(
@@ -247,8 +287,7 @@ class ReferenceRoETokenDispatcher(td.TpuAllToAllTokenDispatcher):
           metadata.token_indices_experts_sorted_N,
           self.top_k,
       )
-      partial_GD = self._apply_overflow_tail(partial_GD, metadata)
-      return td._EpReduceScatter.apply(partial_GD, self.ep_mesh, pg)
+      return self._apply_overflow_tail(partial_GD, metadata)
 
 
 def local_routing(

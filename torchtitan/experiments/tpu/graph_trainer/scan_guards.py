@@ -8,7 +8,7 @@ to change.
 
 from torch import nn
 
-from torchtitan.config.configs import ParallelismConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import StackedLayers
 
 
@@ -32,7 +32,7 @@ def check_scan_parallelism(parallelism: ParallelismConfig) -> None:
     does not yet support. HSDP with CP is refused for a torch_tpu bug, not a
     limit of the gather.
 
-    This reads the config rather than the resolved ``ParallelDims`` because the
+    This reads the config rather than the resolved ``ParallelismContext`` because the
     config is where scan is decided, and that happens before anything is built.
     Only ``data_parallel_shard_degree`` is allowed to be negative, so the
     degrees checked here are already exact numbers.
@@ -57,7 +57,7 @@ def check_scan_parallelism(parallelism: ParallelismConfig) -> None:
     ):
         raise ValueError(
             "--compile.use-scan-layers does not support HSDP with expert "
-            "parallelism (3-D (dp_replicate, efsdp, ep) expert mesh), but this "
+            "parallelism (3-D (dp_replicate, edp_shard, ep) expert mesh), but this "
             "run sets "
             f"--parallelism.data-parallel-replicate-degree={parallelism.data_parallel_replicate_degree} "
             f"and --parallelism.expert-parallel-degree={parallelism.expert_parallel_degree}. "

@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 import logging
 
+import spmd_types as spmd
 import torch
 from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.distributed.tensor.placement_types import Placement
@@ -14,12 +15,39 @@ import torch_remat as remat
 
 from torchtitan.config import derive
 from torchtitan.config.transform import ModelConfigConverter
-from torchtitan.distributed.parallel_dims import ParallelDims
-from torchtitan.models.common.decoder_sharding import colwise_config
+from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
+from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
+from torchtitan.models.common.decoder_sharding import (
+    colwise_config,
+    dense_activation_placement,
+)
 from torchtitan.models.common.feed_forward import FeedForward
-from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.linear import ColumnParallelLinear, Linear
 
 logger = logging.getLogger(__name__)
+
+
+def _column_parallel_input(w13: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
+  """``ColumnParallelLinear``'s input preparation, for the two-GEMM paths.
+
+  Upstream (#4704) moved the tensor-parallel input all-gather (sequence
+  parallel) / backward all-reduce into ``ColumnParallelLinear.forward``. The
+  two-projection forwards below read ``w13.weight`` directly instead of calling
+  that forward, so they apply the same redistribute first; without a TP group
+  the input is returned as is.
+  """
+  if not isinstance(w13, ColumnParallelLinear):
+    return x
+  tp_group = spmd_mesh_group(MeshAxisName.TP)
+  if tp_group is None:
+    return x
+  return spmd.redistribute(
+      x,
+      tp_group,
+      src=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
+      dst=spmd.R,
+      backward_options={"op_dtype": x.dtype},
+  )
 
 
 class TpuTwoProjFeedForward(FeedForward):
@@ -56,6 +84,7 @@ class TpuTwoProjFeedForward(FeedForward):
       # local tensors; keep upstream's single projection for DTensor weights.
       gate_TF, up_TF = self.w13(x).unbind(-2)
       return gate_TF, up_TF
+    x = _column_parallel_input(self.w13, x)
     gate_weight, up_weight = weight.unbind(0)
     if bias is None:
       gate_bias = up_bias = None
@@ -182,6 +211,18 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
       raise ValueError(
           "FeedForward w13 requires num_linears=2 for gate/up projections"
       )
+    packed_sharding = None
+    if stacked.sharding_config is not None:
+      # Keep the stacked config's input contract (upstream's
+      # ``stacked_colwise_config(input_layout=...)``).
+      input_layout = (stacked.sharding_config.in_src_shardings or {}).get("input")
+      if input_layout is not None:
+        packed_sharding = colwise_config(input_layout=input_layout)
+      else:
+        packed_sharding = colwise_config(
+            input_layout=dense_activation_placement(tp=spmd.R, cp=spmd.S(0))
+        )
+        packed_sharding.in_src_shardings = None
     self.w13 = replace(
         stacked,
         out_features=2 * stacked.out_features,
@@ -196,22 +237,20 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
         ),
         # The stacked sharding declares a 3-D weight; ``[2F, D]`` is an
         # ordinary column-parallel weight (TP degree 1 only, see above).
-        sharding_config=(
-            None if stacked.sharding_config is None else colwise_config()
-        ),
+        sharding_config=packed_sharding,
     ).build()
     self.w2 = config.w2.build()
     self.activation_fn = config.activation_fn.build()
     self.register_state_dict_post_hook(self._stack_w13_on_save)
     self.register_load_state_dict_pre_hook(self._flatten_w13_on_load)
 
-  def _parallelize(self, parallel_dims: ParallelDims) -> None:
-    if parallel_dims.tp > 1:
+  def _parallelize(self, parallelism_context: ParallelismContext) -> None:
+    if parallelism_context.tp > 1:
       raise ValueError(
           "TpuPackedFeedForward does not support tensor parallelism "
-          f"(parallel_dims.tp={parallel_dims.tp})"
+          f"(parallelism_context.tp={parallelism_context.tp})"
       )
-    super()._parallelize(parallel_dims)
+    super()._parallelize(parallelism_context)
 
   @staticmethod
   def _stack_w13_on_save(module, state_dict, prefix, _local_metadata) -> None:
@@ -248,6 +287,7 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
       # local tensors: one projection, split along the output features.
       gate_TF, up_TF = torch.chunk(self.w13(x), 2, dim=-1)
       return gate_TF, up_TF
+    x = _column_parallel_input(self.w13, x)
     # Split once along dim 0 so autograd concatenates the two gradients back
     # into the packed parameter for a single FSDP reduce-scatter.
     gate_weight, up_weight = torch.chunk(weight, 2, dim=0)
@@ -288,8 +328,10 @@ class TpuTwoProjFeedForwardConverter(ModelConfigConverter):
           type(config).__qualname__ != "Gemma4FeedForward.Config"
       ):
         continue
-      # E.g. dist_gemm or quantized projections own their GEMM.
-      if type(config.w13) is not Linear.Config:
+      # E.g. async_linear or quantized projections own their GEMM. Upstream's
+      # ``ColumnParallelLinear`` (#4704) is a ``Linear`` plus the TP input
+      # redistribute, which the two-GEMM forwards reproduce.
+      if type(config.w13) not in (Linear.Config, ColumnParallelLinear.Config):
         continue
       replacement = derive(config, target_cls)
       num_converted += 1

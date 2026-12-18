@@ -492,7 +492,7 @@ def maybe_validate_multislice_parallelism(parallelism_config) -> None:
   Checks rather than fixes. Quietly setting the degree would mean the config a
   recipe declares is not the config that ran, and a job that is merely slow is
   far more expensive to notice than one that refuses to start. The check runs
-  before ``ParallelDims`` is built, so it costs seconds.
+  before ``ParallelismContext`` is built, so it costs seconds.
 
   "maybe" because it returns immediately on a single-slice job, so it is safe to
   call unconditionally.

@@ -44,7 +44,9 @@ def _set_num_experts(config: object, num_experts: int) -> int:
     return count
   for field in dataclasses.fields(config):
     value = getattr(config, field.name)
-    if field.name == "num_experts" and isinstance(value, int):
+    # Routed experts are GroupedLinear configs upstream (``w13`` / ``w2``),
+    # whose expert count is ``group_size``.
+    if field.name in ("num_experts", "group_size") and isinstance(value, int):
       setattr(config, field.name, num_experts)
       count += 1
     elif dataclasses.is_dataclass(value):
@@ -92,7 +94,8 @@ def scaled_down(
             f"not match num_experts={moe.num_experts}"
         )
       moe.router.gate.out_features = num_experts
-      # MoE, router, inner experts and token dispatcher each carry the count.
+      # MoE, router, token dispatcher and the experts (``inner_experts`` or
+      # the ``w13`` / ``w2`` GroupedLinears) each carry the count.
       if _set_num_experts(moe, num_experts) < 4:
         raise ValueError("Expected num_experts on MoE, router, experts and "
                          "token dispatcher")

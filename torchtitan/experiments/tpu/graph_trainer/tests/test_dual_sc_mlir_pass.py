@@ -840,7 +840,7 @@ def _fake_meshes(ep: int = 16, efsdp: int = 16, dp_shard: int = 256):
   return {
       "sparse": SimpleNamespace(
           mesh=np.arange(w).reshape(1, 1, efsdp, ep),
-          mesh_dim_names=("pp", "dp_replicate", "efsdp", "ep"),
+          mesh_dim_names=("pp", "dp_replicate", "edp_shard", "ep"),
       ),
       "dense": SimpleNamespace(
           mesh=np.arange(w).reshape(1, 1, dp_shard, 1, w // dp_shard),

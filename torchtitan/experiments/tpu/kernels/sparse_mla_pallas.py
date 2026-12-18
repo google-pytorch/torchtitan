@@ -1,0 +1,294 @@
+"""Absorbed MQA-mode SparseMLA forward Pallas TPU kernel & Torch op.
+
+Wraps the vendored Apache-2.0 Tokamax TPU7x training SparseMLA forward stack:
+  - Bitonic / radix union-metadata construction with optional SparseCore
+    metadata compaction (``sc_compact``).
+  - SparseCore multi-stream indirect gather into ``[c_kv | k_rope]`` packed
+    rows.
+  - TensorCore streaming online-softmax forward (``fwd_staged``) over union
+    segments, with automatic batch flattening for compact ``B > 1`` execution.
+"""
+
+from __future__ import annotations
+
+import jax
+from jax import lax
+from jax.experimental.pallas import tpu as pltpu
+import jax.numpy as jnp
+import torch
+from torch_tpu._internal import pallas
+
+# With torch_tpu, torch must be imported before spmd_types to avoid a circular
+# import when torch autoloads torch_tpu -> torch.distributed.fsdp -> spmd_types.
+import spmd_types as spmd
+
+from torchtitan.experiments.tpu.kernels._tokamax_sparse_mla import (
+    training_pallas_mosaic_tpu_kernel as fwd_k,
+)
+
+
+def select_sparse_mla_config(
+    seq_len: int,
+    n_heads: int,
+    topk: int,
+    d_nope: int,
+    d_rope: int,
+    *,
+    num_keys: int | None = None,
+    qb_override: int | None = None,
+    seg_override: int | None = None,
+) -> tuple[int, int]:
+  """Selects valid ``(qb, seg)`` for training SparseMLA.
+
+  For long contexts (``S >= 16384`` with ``H >= 64``), prefers ``qb = 4`` over
+  ``qb = 8`` so block-union bloat ``U / K`` stays low while ``row_split = 2``
+  still hits exact 256-row TPU7x MXU tiles.
+  """
+  del d_nope, d_rope
+  if qb_override is not None and seg_override is not None:
+    return qb_override, seg_override
+  eff_s = seq_len if num_keys is None else num_keys
+  qb_h, seg_h = fwd_k.select_heuristic_qb_seg(seq_len, n_heads, topk)
+  if (
+      qb_override is None
+      and eff_s >= 16384
+      and n_heads >= 64
+      and seq_len % 4 == 0
+      and (4 * n_heads) % 16 == 0
+  ):
+    qb_h = 4
+    seg_h = next(
+        (c for c in fwd_k.SEG_CANDIDATES if c <= max(128, qb_h * topk)), 128
+    )
+  qb = qb_h if qb_override is None else qb_override
+  seg = seg_h if seg_override is None else seg_override
+  return qb, seg
+
+
+def _resolve_num_chunks(
+    t_len: int,
+    s_len: int,
+    qb: int,
+    topk: int,
+    seg: int,
+    d_nope: int,
+    d_rope: int,
+    *,
+    max_unique_keys: int | None = None,
+) -> int:
+  nb = t_len // qb
+  _, w_pad = fwd_k.packed_row_width(d_nope, d_rope)
+  row_bytes = w_pad * 4
+  eff_bound = s_len if max_unique_keys is None else min(s_len, max_unique_keys)
+  nc = fwd_k.min_num_chunks(
+      nb, qb, topk, seg, num_keys=eff_bound, partial_row_bytes=row_bytes
+  )
+  if nc is None:
+    raise ValueError(
+        f"No valid num_chunks for T={t_len}, S={s_len}, qb={qb}, K={topk}, "
+        f"seg={seg}, d_nope={d_nope}, d_rope={d_rope}."
+    )
+  return nc
+
+
+def _should_pack_batch(b: int, s: int, qb: int) -> bool:
+  """Returns True when flattening ``B > 1`` into one sequence stays compact."""
+  if b <= 1:
+    return False
+  s_flat = b * s
+  max_s_flat = 262144
+  r_bits = max(1, (qb - 1).bit_length())
+  return s_flat <= max_s_flat and ((s_flat + 1) << r_bits) < 2**31
+
+
+def _pack_batch_topk(topk_indices: jax.Array, s: int) -> jax.Array:
+  """Offsets valid ``[B, T, K]`` key indices by ``b * S`` and flattens to ``[B*T, K]``."""
+  b, t, k_top = topk_indices.shape
+  b_off = (jnp.arange(b, dtype=jnp.int32) * jnp.int32(s))[:, None, None]
+  valid = (topk_indices >= 0) & (topk_indices < s)
+  return jnp.where(valid, topk_indices + b_off, jnp.int32(-1)).reshape(
+      b * t, k_top
+  )
+
+
+_SC_COMPACT_MIN_T = 16384
+
+
+def _should_use_sc_compact(
+    t_eff: int, *, use_sparse_core: bool | None, interpret: bool
+) -> bool:
+  """Uses SparseCore meta compaction on large non-vmap shapes (T_eff >= 16K)."""
+  if interpret or t_eff < _SC_COMPACT_MIN_T:
+    return False
+  return (
+      fwd_k.has_sparse_core()
+      if use_sparse_core is None
+      else bool(use_sparse_core)
+  )
+
+
+def sparse_mla_absorbed_fwd_jax(
+    q_nope: jax.Array,        # [B, T, H, D_nope] bf16
+    q_rope: jax.Array,        # [B, T, H, D_rope] bf16
+    c_kv: jax.Array,          # [B, S, D_nope] bf16
+    k_rope: jax.Array,        # [B, S, D_rope] bf16
+    topk_indices: jax.Array,  # [B, T, K] int32 (sorted ascending, -1 tail)
+    scale: float,
+    qb: int,
+    seg: int,
+    *,
+    topk_is_sorted: bool = True,
+    use_sparse_core: bool | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+  """Absorbed SparseMLA forward returning ``(o_latent [B, T, H, D_nope], lse [B, T, H])``."""
+  b, t, h, d_nope = q_nope.shape
+  s = c_kv.shape[1]
+  d_rope = k_rope.shape[2]
+  k_top = topk_indices.shape[2]
+  row_split = 2 if qb >= 2 and (qb * h // 2) % 8 == 0 else 1
+  use_bitonic = topk_is_sorted and (interpret or pltpu.is_tpu_device())
+
+  if _should_pack_batch(b, s, qb):
+    t_flat, s_flat = b * t, b * s
+    num_chunks = _resolve_num_chunks(
+        t_flat,
+        s_flat,
+        qb,
+        k_top,
+        seg,
+        d_nope,
+        d_rope,
+        max_unique_keys=s,
+    )
+    o_flat, (lse_flat, _) = fwd_k.sparse_mla_fwd_single(
+        q_nope.reshape(t_flat, h, d_nope),
+        c_kv.reshape(s_flat, d_nope),
+        k_rope.reshape(s_flat, d_rope),
+        _pack_batch_topk(topk_indices, s),
+        q_rope=q_rope.reshape(t_flat, h, d_rope),
+        sm_scale=float(scale),
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        row_split=row_split,
+        use_bitonic_meta=use_bitonic,
+        use_sc_compact=_should_use_sc_compact(
+            t_flat, use_sparse_core=use_sparse_core, interpret=interpret
+        ),
+        use_sparse_core=use_sparse_core,
+        max_unique_keys=s,
+        interpret=interpret,
+    )
+    return o_flat.reshape(b, t, h, d_nope), lse_flat.reshape(b, t, h)
+
+  num_chunks = _resolve_num_chunks(t, s, qb, k_top, seg, d_nope, d_rope)
+  sc_compact_seq = _should_use_sc_compact(
+      t, use_sparse_core=use_sparse_core, interpret=interpret
+  )
+
+  def _run_seq(qn_i, qr_i, ckv_i, kr_i, idx_i):
+    out_i, (lse_i, _) = fwd_k.sparse_mla_fwd_single(
+        qn_i,
+        ckv_i,
+        kr_i,
+        idx_i,
+        q_rope=qr_i,
+        sm_scale=float(scale),
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        row_split=row_split,
+        use_bitonic_meta=use_bitonic,
+        use_sc_compact=sc_compact_seq,
+        use_sparse_core=use_sparse_core,
+        interpret=interpret,
+    )
+    return out_i, lse_i
+
+  if b == 1:
+    o0, lse0 = _run_seq(
+        q_nope[0], q_rope[0], c_kv[0], k_rope[0], topk_indices[0]
+    )
+    return o0[None], lse0[None]
+
+  _, (outs, lses) = lax.scan(
+      lambda _, item: (None, _run_seq(*item)),
+      None,
+      (q_nope, q_rope, c_kv, k_rope, topk_indices),
+  )
+  return outs, lses
+
+
+# -----------------------------------------------------------------------------
+# PyTorch jax_op registration & forward wrapper.
+# -----------------------------------------------------------------------------
+
+
+def _jax_sparse_mla_absorbed_fwd(
+    q_nope: jax.Array,
+    q_rope: jax.Array,
+    c_kv: jax.Array,
+    k_rope: jax.Array,
+    topk_indices: jax.Array,
+    scale: float,
+    qb: int,
+    seg: int,
+) -> tuple[jax.Array, jax.Array]:
+  return sparse_mla_absorbed_fwd_jax(
+      q_nope, q_rope, c_kv, k_rope, topk_indices, scale, qb, seg
+  )
+
+
+sparse_mla_absorbed_fwd_op: torch._library.custom_ops.CustomOpDef = (
+    pallas.jax_op(
+        "pallas::sparse_mla_absorbed_fwd", _jax_sparse_mla_absorbed_fwd
+    )
+)
+
+
+def sparse_mla_absorbed_fwd(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    c_kv: torch.Tensor,
+    k_rope: torch.Tensor,
+    topk_indices: torch.Tensor,
+    *,
+    scale: float,
+    qb: int | None = None,
+    seg: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Absorbed SparseMLA forward returning ``(o_latent, lse)``."""
+  t, h, d_nope = q_nope.shape[1], q_nope.shape[2], q_nope.shape[3]
+  s = c_kv.shape[1]
+  d_rope = k_rope.shape[2]
+  k_top = topk_indices.shape[2]
+  eff_qb, eff_seg = select_sparse_mla_config(
+      t,
+      h,
+      k_top,
+      d_nope,
+      d_rope,
+      num_keys=s,
+      qb_override=qb,
+      seg_override=seg,
+  )
+  with spmd.no_typecheck():
+    return sparse_mla_absorbed_fwd_op(
+        q_nope.contiguous(),
+        q_rope.contiguous(),
+        c_kv.contiguous(),
+        k_rope.contiguous(),
+        topk_indices.contiguous(),
+        float(scale),
+        int(eff_qb),
+        int(eff_seg),
+    )
+
+
+__all__ = [
+    "select_sparse_mla_config",
+    "sparse_mla_absorbed_fwd",
+    "sparse_mla_absorbed_fwd_jax",
+    "sparse_mla_absorbed_fwd_op",
+]

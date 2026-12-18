@@ -707,6 +707,18 @@ class TokenChoiceTopKRouter(Module):
         """
         return scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
 
+    # Fork divergence from upstream pytorch/torchtitan: a hook so the TPU
+    # router can count without ``histc``, which lowers to a serial scatter-add
+    # on TPU. Keep when merging upstream.
+    def _count_tokens_per_expert(
+        self, topk_expert_ids_TK: torch.Tensor
+    ) -> torch.Tensor:
+        """Routes per expert ``(E,)``; ids outside ``[0, E)`` count nowhere.
+
+        A hook for backends that want a different count.
+        """
+        return _tokens_per_expert(topk_expert_ids_TK, self.num_experts)
+
     def forward(
         self,
         x_TD: torch.Tensor,
@@ -797,7 +809,7 @@ class TokenChoiceTopKRouter(Module):
             if routing_map_TE is None:
                 masked_routing_map_TE = None
                 ids_TK = _mask_padded_expert_ids(topk_expert_ids_TK, padding_mask_T)
-                masked_counts_E = _tokens_per_expert(ids_TK, self.num_experts)
+                masked_counts_E = self._count_tokens_per_expert(ids_TK)
             else:
                 masked_routing_map_TE = (
                     routing_map_TE

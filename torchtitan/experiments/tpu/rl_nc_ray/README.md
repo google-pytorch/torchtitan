@@ -1,5 +1,12 @@
 # TPU Non-Colocated RL with Ray
 
+> [!WARNING]
+> **Deprecated and currently non-functional.** This module targets the
+> pre-`TrainingEngine` RL trainer (`PolicyTrainer`) and has not been ported to
+> `torchtitan.rl` after the upstream sync in #195. It is not exercised in CI. If
+> revived, it will be refactored against the rebased upstream RL stack. Last
+> working revision: the commit before #195. Tracking: b/597466580.
+
 This directory contains the Ray-based orchestrator and TPU-specific components to run torchtitan Reinforcement Learning (GRPO) in a non-colocated (decoupled) architecture.
 
 In a non-colocated setup, the Policy Trainer (PyTorch FSDP) and the Rollout Generator (vLLM) run on entirely separate slices of TPU hardware. This avoids out-of-memory errors by ensuring the training weights/gradients and the KV cache do not compete for the same HBM.

@@ -221,6 +221,78 @@ class Fp8RowsPastRoutedCountTest(parameterized.TestCase):
         atol=2e-2, err_msg="d_gate_up",
     )
 
+  def test_pre_lhs_matches_plain_bit_identically(self):
+    """Quantizing tokens before gather + paired_gmm_fwd_pre_lhs is 0-ULP identical."""
+    valid = sum(_SIZES)
+    k_dim, n_dim = 128, 128
+    lhs = jax.random.normal(jax.random.key(10), (_ROWS, k_dim), jnp.float32).astype(
+        jnp.bfloat16
+    )
+    w1 = (
+        jax.random.normal(jax.random.key(11), (len(_SIZES), k_dim, n_dim), jnp.float32).astype(
+            jnp.bfloat16
+        )
+        * 0.1
+    )
+    w3 = (
+        jax.random.normal(jax.random.key(12), (len(_SIZES), k_dim, n_dim), jnp.float32).astype(
+            jnp.bfloat16
+        )
+        * 0.1
+    )
+    dy = jax.random.normal(jax.random.key(13), (_ROWS, 2 * n_dim), jnp.float32).astype(
+        jnp.bfloat16
+    )
+    sizes = jnp.array(_SIZES, jnp.int32)
+
+    # Pre-quantize tokens row-wise (as before RoE AG), with stale NaNs in tail.
+    lhs_dirty = lhs.at[valid:].set(jnp.nan)
+    lhs_q, lhs_scale = fp8._quantize(lhs_dirty, fp8.FWD_DTYPE, axis=1)
+    dy_dirty = dy.at[valid:].set(jnp.nan)
+
+    with _tpu_target():
+      out_pre, rhs_q_i8, rhs_scale = fp8.paired_gmm_fwd_pre_lhs(
+          lhs_q, lhs_scale.reshape(-1), w1, w3, sizes, _TILE, jnp.bfloat16,
+          interpret=True,
+      )
+      dlhs_pre, drhs_pre = fp8.fp8_gmm_bwd_quantized(
+          dy_dirty, lhs_q, lhs_scale, fp8._from_i8(rhs_q_i8), rhs_scale,
+          sizes, _TILE, _TILE, jnp.bfloat16, interpret=True,
+      )
+      rhs = jnp.concatenate([w1, w3], axis=-1)
+      out_ref = fp8.fp8_gmm_fwd(lhs_dirty, rhs, sizes, _TILE, interpret=True)
+      dlhs_ref, drhs_ref = fp8.fp8_gmm_bwd(
+          dy_dirty, lhs_dirty, rhs, sizes, _TILE, _TILE, interpret=True
+      )
+
+    self.assert_bit_exact(out_pre[:valid], out_ref[:valid], "out_pre")
+    self.assert_bit_exact(dlhs_pre[:valid], dlhs_ref[:valid], "dlhs_pre")
+    self.assert_bit_exact(drhs_pre, drhs_ref, "drhs_pre")
+
+
+class ClampV1DrhsTkTest(absltest.TestCase):
+  """CPU tests for `_clamp_v1_drhs_tk` subchannel_iters clamping."""
+
+  def test_no_clamp_when_below_2m(self):
+    self.assertEqual(fp8._clamp_v1_drhs_tk(256, 1024, 256), 256)
+    self.assertEqual(fp8._clamp_v1_drhs_tk(511, 1024, 256), 511)
+
+  def test_clamps_to_largest_128_divisor_below_2m(self):
+    # M=256 -> limit=511 -> candidates 384 (skip), 256 (divides 1024).
+    self.assertEqual(fp8._clamp_v1_drhs_tk(1024, 1024, 256), 256)
+    # M=512 -> limit=1023 -> 896 = 7 * 128 divides D=7168.
+    self.assertEqual(fp8._clamp_v1_drhs_tk(2048, 7168, 512), 896)
+
+  def test_fallback_when_no_128_divisor_fits(self):
+    # K=300 has no 128-multiple divisor -> falls back to 128-aligned <= limit.
+    self.assertEqual(fp8._clamp_v1_drhs_tk(512, 300, 200), 384)
+
+  def test_fallback_when_limit_below_128(self):
+    # M <= 64 -> limit < 128 -> aligned == 0 -> returns max(1, m_rows).
+    self.assertEqual(fp8._clamp_v1_drhs_tk(256, 1024, 32), 32)
+    self.assertEqual(fp8._clamp_v1_drhs_tk(256, 1024, 64), 64)
+    self.assertEqual(fp8._clamp_v1_drhs_tk(128, 1024, 0), 1)
+
 
 if __name__ == "__main__":
   absltest.main()

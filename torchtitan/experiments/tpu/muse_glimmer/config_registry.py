@@ -5,7 +5,6 @@ from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.components.optimizer.lr_scheduler import LRSchedulersContainer
 from torchtitan.components.optimizer.optimizer import default_adamw
-from torchtitan.components.validate import Validator
 from torchtitan.config.configs import ParallelismConfig
 from torchtitan.config.configs import TrainingConfig
 from torchtitan.distributed.activation_checkpoint import SelectiveAC
@@ -61,7 +60,7 @@ def _enable_pallas_cross_entropy(config: TPUTrainerConfig) -> None:
   wrapper only hands ``(hidden, weight.T)`` to the loss and the transform is
   applied inside the fused kernel.
   """
-  lm_head = config.model_spec.model.lm_head
+  lm_head = config.model.lm_head
   config.loss = PallasCrossEntropyLoss.Config(
       soft_cap=lm_head.output_soft_cap_temp,
       output_multiplier=lm_head.output_multiplier,
@@ -89,11 +88,11 @@ def muse_glimmer_debugmodel() -> TPUTrainerConfig:
   # module at the end.
   from torchtitan.experiments.tpu.muse_glimmer import model_registry  # pylint: disable=g-import-not-at-top
 
-  model_spec = model_registry("debugmodel", seq_len=_DEBUGMODEL_CONTEXT_LENGTH)
+  model = model_registry("debugmodel", seq_len=_DEBUGMODEL_CONTEXT_LENGTH)
   return TPUTrainerConfig(
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
-      model_spec=model_spec,
+      model=model,
       optimizer=default_adamw(lr=8e-4),
       lr_scheduler=LRSchedulersContainer.Config(
           warmup_steps=2,
@@ -109,10 +108,7 @@ def muse_glimmer_debugmodel() -> TPUTrainerConfig:
       dataloader=c4_test_dataloader(),
       metrics=MetricsProcessor.Config(log_freq=1),
       parallelism=ParallelismConfig(use_simple_fsdp=True),
-      checkpoint=CheckpointManager.Config(
-          interval=10,
-          last_save_model_only=False,
-      ),
+      checkpointer=None,
       activation_checkpoint=SelectiveAC.Config(),
   )
 
@@ -135,9 +131,9 @@ def graph_trainer_muse_glimmer_debugmodel() -> TpuGraphTrainer.Config:
   config = TpuGraphTrainer.Config.from_tpu_trainer_config(
       muse_glimmer_debugmodel(), graph_trainer_model_registry
   )
-  assert config.model_spec is not None
-  config.model_spec.model = (
-      TpuPackedQKVConverter.Config().build().convert(config.model_spec.model)
+  assert config.model is not None
+  config.model = (
+      TpuPackedQKVConverter.Config().build().convert(config.model)
   )
   config.compile = TpuGraphTrainerCompileConfig(
       enable=True,
@@ -156,7 +152,7 @@ def _muse_glimmer_30b_base() -> TPUTrainerConfig:
   """
   from torchtitan.experiments.tpu.muse_glimmer import model_registry  # pylint: disable=g-import-not-at-top
 
-  model_spec = model_registry(
+  model = model_registry(
       "30B",
       seq_len=_30B_CONTEXT_LENGTH,
       converters=[TpuPackedQKVConverter.Config()],
@@ -166,7 +162,7 @@ def _muse_glimmer_30b_base() -> TPUTrainerConfig:
       # Test tokenizer, like the other TPU recipes; pass the Muse Glimmer
       # tokenizer via --hf_assets_path for meaningful loss values.
       hf_assets_path="./tests/assets/tokenizer",
-      model_spec=model_spec,
+      model=model,
       optimizer=default_adamw(lr=3e-4),
       lr_scheduler=LRSchedulersContainer.Config(warmup_steps=200),
       training=TrainingConfig(
@@ -183,11 +179,7 @@ def _muse_glimmer_30b_base() -> TPUTrainerConfig:
           enable_tpu_topo_mesh=True,
           data_parallel_shard_degree=-1,
       ),
-      checkpoint=CheckpointManager.Config(
-          enable=False,
-          interval=500,
-          last_save_model_only=False,
-      ),
+      checkpointer=None,
       activation_checkpoint=SelectiveAC.Config(),
       # Disable Shardy HLO sharding v3 (default since libtpu 0.0.48), matching
       # the other TPU recipes.
@@ -217,7 +209,7 @@ def _muse_glimmer_30b_base() -> TPUTrainerConfig:
           sa_block_kv_dq=1024,
       ),
       loss_kernel=LossKernelConfig(use_loss_kernel=False),
-      validator=Validator.Config(enable=False),
+      validator=None,
   )
   # Merged into the default, which keeps the diagnostic coordinator off.
   config.libtpu_init_flags = tpu_flags.merge_flags(

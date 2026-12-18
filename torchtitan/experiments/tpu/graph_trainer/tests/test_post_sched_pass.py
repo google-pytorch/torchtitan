@@ -4,6 +4,9 @@ from unittest import mock
 from absl.testing import absltest
 import jax.extend.xla as jex_xla
 
+from torchtitan.experiments.tpu.graph_trainer import (
+    max_async_overlap_transform as mao,
+)
 from torchtitan.experiments.tpu.graph_trainer import post_sched_pass
 
 
@@ -41,6 +44,41 @@ class MaybeRegisterTest(absltest.TestCase):
         return_value=module,
     ):
       self.assertIsNone(transform(b""))
+
+  def _default_transform(self, module_name, async_bodies):
+    """Runs the unfiltered transform; async_bodies: its async loop bodies."""
+    with mock.patch.dict(os.environ):
+      os.environ.pop("TT_MAO_MODULES", None)
+      register = self._register({"TT_MAO_PASS": "1"})
+    transform = register.call_args.args[0]
+    module = mock.Mock()
+    module.name = module_name
+    result = mock.Mock(pairs=(mock.Mock(),) * 2)
+    with mock.patch(
+        "jax._src.lib.hlo.HloModule.from_serialized_hlo_module_proto",
+        return_value=module,
+    ), mock.patch.object(
+        mao, "async_issuing_body_names", return_value=async_bodies
+    ), mock.patch.object(
+        mao, "transform_module", return_value=[("entry", None, result)]
+    ), mock.patch.object(
+        mao, "restamp_send_recv_aggregation", return_value=b"rescheduled"
+    ):
+      return transform(b"")
+
+  def test_default_reschedules_scan_step_module_whatever_its_name(self):
+    # A step module name on main's DeepSeek proxy recipe (no forward_to_copy).
+    name = "tt_jit_export_L282C0_dispatch_fx_node_cat"
+    self.assertEqual(self._default_transform(name, {"b"}), b"rescheduled")
+
+  def test_default_skips_loop_free_module_with_a_step_like_name(self):
+    # A loop-free pass-through module with 2 async pairs. Its name looks like
+    # the best stack's step module, so a name rule picks it.
+    name = (
+        "tt_jit_tpu_backend_pass_L380C0__rewriting_traverse_and_compile_"
+        "traverse_and_compile_compile_mlir_as_strided"
+    )
+    self.assertIsNone(self._default_transform(name, set()))
 
   def test_with_trainer_clears_after_first_step(self):
     trainer = mock.Mock()

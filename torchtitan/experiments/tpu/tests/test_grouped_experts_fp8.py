@@ -6,8 +6,8 @@ from absl.testing import absltest
 import torch
 import spmd_types as spmd
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
+from torchtitan.models.common.decoder_sharding import dense_param_placement
 from torchtitan.models.common.moe import GroupedExperts
-from torchtitan.models.common.moe_sharding import expert_param_placement_dense
 from torchtitan.models.common.moe_sharding import expert_param_placement_sparse
 from torchtitan.protocols.sharding import ShardingConfig
 
@@ -64,8 +64,8 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
       def get_optional_mesh(name):
         return object() if name == "ep" else None
 
-    with mock.patch.object(GroupedExperts, "parallelize") as parent:
-      experts.parallelize(ParallelDimsWithEp())
+    with mock.patch.object(GroupedExperts, "_parallelize") as parent:
+      experts._parallelize(ParallelDimsWithEp())
     parent.assert_called_once()
 
   def test_prequantized_gathers_accept_ep(self):
@@ -83,8 +83,8 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
       def get_optional_mesh(name):
         return object() if name == "ep" else None
 
-    with mock.patch.object(GroupedExperts, "parallelize") as parent:
-      experts.parallelize(ParallelDimsWithEp())
+    with mock.patch.object(GroupedExperts, "_parallelize") as parent:
+      experts._parallelize(ParallelDimsWithEp())
     parent.assert_called_once()
 
   def test_prequantized_placeholders_follow_the_weights_mesh_family(self):
@@ -149,7 +149,7 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
             fp8_gather_quantized_weights=True,
         )
     )
-    weight = expert_param_placement_dense(tp_placement=spmd.R)
+    weight = dense_param_placement(tp=spmd.R)
     experts._sharding_config = ShardingConfig(
         state_shardings={n: weight for n in ("w1_EFD", "w2_EDF", "w3_EFD")}
     )
@@ -175,6 +175,177 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     # GMM v2 in-kernel quantization needs an FP8 x FP8 MXU (v7x), so turning
     # on FP8 experts alone must work on earlier TPUs too.
     self.assertFalse(_fp8_experts_config().fp8_w13_fused_lhs_quant)
+
+  def test_quantize_token_all_gather_config_and_pre_lhs_padding(self):
+    from dataclasses import dataclass
+    from torchtitan.experiments.tpu.components.expert_parallel import (
+        use_expert_parallel,
+    )
+    from torchtitan.experiments.tpu.components.token_dispatcher import (
+        TpuAllToAllTokenDispatcher,
+        TpuRoutedExperts,
+    )
+    from torchtitan.protocols.module import Module
+
+    @dataclass(kw_only=True)
+    class _ToyModelCfg(Module.Config):
+      routed: TpuRoutedExperts.Config
+
+    # FP8 experts + quantize_token_all_gather=True succeeds.
+    fp8_model = _ToyModelCfg(
+        routed=TpuRoutedExperts.Config(
+            inner_experts=_fp8_experts_config(),
+            token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+                num_experts=4, top_k=2
+            ),
+        )
+    )
+    use_expert_parallel(
+        fp8_model, ep_degree=2, quantize_token_all_gather=True
+    )
+    self.assertTrue(
+        fp8_model.routed.token_dispatcher.ep_quantize_token_all_gather
+    )
+
+    # BF16 experts + quantize_token_all_gather=True raises ValueError.
+    bf16_model = _ToyModelCfg(
+        routed=TpuRoutedExperts.Config(
+            inner_experts=TpuGroupedExperts.Config(
+                dim=256,
+                hidden_dim=128,
+                num_experts=4,
+                use_pallas_grouped_mm=True,
+                use_fp8_grouped_mm=False,
+            ),
+            token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+                num_experts=4, top_k=2
+            ),
+        )
+    )
+    with self.assertRaisesRegex(ValueError, "use_fp8_grouped_mm"):
+      use_expert_parallel(
+          bf16_model, ep_degree=2, quantize_token_all_gather=True
+      )
+
+    # Pre-quantized LHS pads lhs_q_RD and lhs_scale_R alongside x_RD, and
+    # the rows stay float8_e4m3fn (zero pad rows) on their way to the GEMM.
+    experts = TpuGroupedExperts(_fp8_experts_config())
+    seen = {}
+
+    def fake_fp8_forward(
+        x, w1, w2, w3, sizes, row_scale_R=None, lhs_q_RD=None, lhs_scale_R=None
+    ):
+      del w1, w2, w3, sizes, row_scale_R
+      seen["x_rows"] = x.shape[0]
+      seen["lhs_q"] = lhs_q_RD
+      seen["lhs_q_shape"] = tuple(lhs_q_RD.shape)
+      seen["lhs_scale_shape"] = tuple(lhs_scale_R.shape)
+      return torch.zeros(x.shape[0], 256, dtype=torch.bfloat16)
+
+    x = torch.randn(512, 256, dtype=torch.bfloat16)
+    lhs_q = torch.randn(512, 256).to(torch.float8_e4m3fn)
+    lhs_scale = torch.ones(512, 1, dtype=torch.float32)
+    sizes = torch.full((4,), 128, dtype=torch.int32)
+    with mock.patch.object(
+        experts, "_fp8_experts_forward", side_effect=fake_fp8_forward
+    ):
+      out = experts(x, sizes, lhs_q_RD=lhs_q, lhs_scale_R=lhs_scale)
+    self.assertEqual(out.shape, (512, 256))
+    self.assertEqual(seen["x_rows"], 1024)
+    self.assertEqual(seen["lhs_q_shape"], (1024, 256))
+    self.assertEqual(seen["lhs_scale_shape"], (1024, 1))
+    self.assertEqual(seen["lhs_q"].dtype, torch.float8_e4m3fn)
+    self.assertTrue(
+        torch.equal(
+            seen["lhs_q"][:512].view(torch.uint8), lhs_q.view(torch.uint8)
+        )
+    )
+    self.assertTrue(bool((seen["lhs_q"][512:].view(torch.uint8) == 0).all()))
+
+  def test_quantize_token_all_gather_warns_about_fused_lhs_quant(self):
+    from dataclasses import dataclass
+    from torchtitan.experiments.tpu.components import expert_parallel
+    from torchtitan.experiments.tpu.components.token_dispatcher import (
+        TpuAllToAllTokenDispatcher,
+        TpuRoutedExperts,
+    )
+    from torchtitan.protocols.module import Module
+
+    @dataclass(kw_only=True)
+    class _ToyModelCfg(Module.Config):
+      layers: list
+
+    def model(fused_lhs_quant):
+      return _ToyModelCfg(
+          layers=[
+              TpuRoutedExperts.Config(
+                  inner_experts=_fp8_experts_config(
+                      fp8_w13_fused_lhs_quant=fused_lhs_quant
+                  ),
+                  token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+                      num_experts=4, top_k=2
+                  ),
+              )
+              for _ in range(3)
+          ]
+      )
+
+    # With fp8_w13_fused_lhs_quant the pre-quantized rows replace the
+    # in-kernel quantization: one warning for the whole model, no error.
+    with mock.patch.object(expert_parallel.logger, "warning") as warning:
+      cfg = model(fused_lhs_quant=True)
+      expert_parallel.use_expert_parallel(
+          cfg, ep_degree=2, quantize_token_all_gather=True
+      )
+    self.assertEqual(warning.call_count, 1)
+    self.assertIn("fp8_w13_fused_lhs_quant", warning.call_args[0][0])
+    self.assertIn("512", warning.call_args[0][0])
+    for routed in cfg.layers:
+      self.assertTrue(routed.token_dispatcher.ep_quantize_token_all_gather)
+      self.assertTrue(routed.inner_experts.fp8_w13_fused_lhs_quant)
+
+    # Neither the flag alone nor fused_lhs_quant alone warns.
+    for fused_lhs_quant, quantize in ((False, True), (True, False)):
+      with mock.patch.object(expert_parallel.logger, "warning") as warning:
+        expert_parallel.use_expert_parallel(
+            model(fused_lhs_quant=fused_lhs_quant),
+            ep_degree=2,
+            quantize_token_all_gather=quantize,
+        )
+      warning.assert_not_called()
+
+  def test_quantize_token_all_gather_with_non_roe_transport_raises_at_build(self):
+    from dataclasses import dataclass
+    from torchtitan.experiments.tpu.components.expert_parallel import (
+        use_expert_parallel,
+    )
+    from torchtitan.experiments.tpu.components.token_dispatcher import (
+        TpuAllToAllTokenDispatcher,
+        TpuRoutedExperts,
+    )
+    from torchtitan.protocols.module import Module
+
+    @dataclass(kw_only=True)
+    class _ToyModelCfg(Module.Config):
+      routed: TpuRoutedExperts.Config
+
+    for transport in ("all_to_all", "ragged_all_to_all"):
+      cfg = _ToyModelCfg(
+          routed=TpuRoutedExperts.Config(
+              inner_experts=_fp8_experts_config(),
+              token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+                  num_experts=4, top_k=2
+              ),
+          )
+      )
+      use_expert_parallel(
+          cfg,
+          ep_degree=2,
+          ep_transport=transport,
+          quantize_token_all_gather=True,
+      )
+      with self.assertRaisesRegex(ValueError, "Ring-of-Experts token"):
+        cfg.routed.token_dispatcher.build()
 
 
 if __name__ == "__main__":

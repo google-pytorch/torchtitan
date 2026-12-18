@@ -66,6 +66,7 @@
   "torchtitan.experiments.tpu.examples.tests.test_dilated_conv_tpu": 7,
   "torchtitan.experiments.tpu.graph_trainer.tests.test_graph_split": 6,
   "torchtitan.experiments.tpu.graph_trainer.tests.test_layer_stack": 21,
+  "torchtitan.experiments.tpu.graph_trainer.tests.test_layer_stack_distributed": 273,
   "torchtitan.experiments.tpu.graph_trainer.tests.test_layer_stack_reshard_distributed": 161,
   "torchtitan.experiments.tpu.graph_trainer.tests.test_reduce_scatter_allreduce": 4,
   "torchtitan.experiments.tpu.graph_trainer.tests.test_remat_schedule": 5,

@@ -4,8 +4,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import dataclasses
-
 import torchtitan.models.common as common_models
 import torchtitan.models.deepseek_v3 as deepseek_v3_models
 from torchtitan.config import derive
@@ -22,7 +20,6 @@ from torchtitan.experiments.tpu.deepseek_v3.infra.parallelize import parallelize
 from torchtitan.experiments.tpu.deepseek_v3.model import TpuDeepSeekV3Config
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import LayerNorm
-from torchtitan.protocols.model_spec import ModelSpec
 
 __all__ = [
     "TpuDeepSeekV3Config",
@@ -85,6 +82,7 @@ def _testmodel(
   )
   # pytype: enable=wrong-keyword-args
   return deepseek_v3_models.DeepSeekV3Model.Config(
+      max_context_length=128,
       vocab_size=vocab_size,
       dim=dim,
       tok_embeddings=common_models.Embedding.Config(
@@ -145,6 +143,7 @@ def _testmodel_moe(
   )
   # pytype: enable=wrong-keyword-args
   return deepseek_v3_models.DeepSeekV3Model.Config(
+      max_context_length=128,
       vocab_size=vocab_size,
       dim=dim,
       tok_embeddings=common_models.Embedding.Config(
@@ -286,7 +285,7 @@ def model_registry(
     seq_len: int | None = None,
     attn_backend: str = "sdpa",
     converters: list | None = None,
-) -> ModelSpec:
+) -> TpuDeepSeekV3Config:
   """Upstream's DeepSeek-V3 spec, built for TPU.
 
   Differs from ``torchtitan.models.deepseek_v3.model_registry`` in two ways:
@@ -303,17 +302,13 @@ def model_registry(
   Returns:
     The model spec.
   """
-  spec = deepseek_v3_models.model_registry(
+  config = deepseek_v3_models.model_registry(
       flavor,
       seq_len=seq_len,
       attn_backend=attn_backend,
       converters=converters,
   )
-  return dataclasses.replace(
-      spec,
-      model=TpuDeepSeekV3Config.from_dsv3(spec.model),
-      parallelize_fn=parallelize_deepseekv3,
-  )
+  return TpuDeepSeekV3Config.from_dsv3(config)
 
 
 deepseekv3_configs = {

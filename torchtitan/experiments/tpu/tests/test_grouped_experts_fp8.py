@@ -6,8 +6,8 @@ from absl.testing import absltest
 import torch
 import spmd_types as spmd
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
+from torchtitan.models.common.decoder_sharding import dense_param_placement
 from torchtitan.models.common.moe import GroupedExperts
-from torchtitan.models.common.moe_sharding import expert_param_placement_dense
 from torchtitan.models.common.moe_sharding import expert_param_placement_sparse
 from torchtitan.protocols.sharding import ShardingConfig
 
@@ -64,8 +64,8 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
       def get_optional_mesh(name):
         return object() if name == "ep" else None
 
-    with mock.patch.object(GroupedExperts, "parallelize") as parent:
-      experts.parallelize(ParallelDimsWithEp())
+    with mock.patch.object(GroupedExperts, "_parallelize") as parent:
+      experts._parallelize(ParallelDimsWithEp())
     parent.assert_called_once()
 
   def test_prequantized_gathers_accept_ep(self):
@@ -83,8 +83,8 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
       def get_optional_mesh(name):
         return object() if name == "ep" else None
 
-    with mock.patch.object(GroupedExperts, "parallelize") as parent:
-      experts.parallelize(ParallelDimsWithEp())
+    with mock.patch.object(GroupedExperts, "_parallelize") as parent:
+      experts._parallelize(ParallelDimsWithEp())
     parent.assert_called_once()
 
   def test_prequantized_placeholders_follow_the_weights_mesh_family(self):
@@ -149,7 +149,7 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
             fp8_gather_quantized_weights=True,
         )
     )
-    weight = expert_param_placement_dense(tp_placement=spmd.R)
+    weight = dense_param_placement(tp=spmd.R)
     experts._sharding_config = ShardingConfig(
         state_shardings={n: weight for n in ("w1_EFD", "w2_EDF", "w3_EFD")}
     )

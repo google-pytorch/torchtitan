@@ -144,12 +144,12 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
 
   def test_refuses_context_parallel(self):
     config = config_registry.deepseek_v3_671b_proxy_scan()
-    deepseek_v3_tpu.with_indexer(config.model_spec.model)
+    deepseek_v3_tpu.with_indexer(config.model)
     config.parallelism.context_parallel_degree = 2
     with self.assertRaisesRegex(
         NotImplementedError, "DeepSeekV32Attention.*context_parallel_degree=1"
     ):
-      validate_tpu_context_parallel(config.model_spec.model, config.parallelism)
+      validate_tpu_context_parallel(config.model, config.parallelism)
 
   def test_short_sequence_runs_as_v3(self):
     # At seq_len <= topk every query keeps all its keys: V3's attention.

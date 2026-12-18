@@ -15,7 +15,6 @@ from torchtitan.experiments.tpu.graph_trainer.simple_fsdp import (
 from torchtitan.experiments.tpu.qwen3_sharding import (
     configure_qwen_simple_fsdp_shard_dims,
 )
-from torchtitan.models.deepseek_v3 import parallelize as dtensor_parallelize
 
 logger = logging.getLogger(__name__)
 
@@ -119,8 +118,7 @@ def parallelize_deepseekv3(
     effective_compile_config = dataclasses.replace(compile_config, enable=False)
 
   use_simple_fsdp = parallelism.use_simple_fsdp and not skip_dp
-  dtensor_parallelize.parallelize_deepseekv3(
-      model,
+  model.parallelize(
       parallel_dims=parallel_dims,
       training=training,
       parallelism=parallelism,

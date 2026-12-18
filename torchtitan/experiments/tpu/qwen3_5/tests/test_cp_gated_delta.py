@@ -52,7 +52,7 @@ _GDN_STRATEGIES = ("all_to_all", "allgather_reducescatter")
 
 def _set_gated_delta(cfg, **fields):
   """Sets ``fields`` on every ``TpuGatedDeltaNet`` config of ``cfg``'s model."""
-  for _, delta_net, _, _ in cfg.model_spec.model.traverse(
+  for _, delta_net, _, _ in cfg.model.traverse(
       TpuGatedDeltaNet.Config
   ):
     for name, value in fields.items():
@@ -81,10 +81,9 @@ def _forbid_position_all_gathers():
 
 @contextlib.contextmanager
 def _patched_cp(ranks: _Ranks, traced: bool):
-  """``_emulated_cp_group`` plus the CP group lookup of ``cp_gated_delta``."""
-  with _emulated_cp_group(ranks, traced), mock.patch.object(
-      cp_gated_delta, "spmd_mesh_group", lambda axis: ranks.group()
-  ):
+  """``_emulated_cp_group``, which also patches the CP group lookup the
+  GatedDeltaNet shares with the CP attention (``module_cp_group``)."""
+  with _emulated_cp_group(ranks, traced):
     yield
 
 
@@ -274,7 +273,7 @@ class CompiledCPGatedDeltaNetTest(parameterized.TestCase):
     _reset_cp_state(self)
     self.enter_context(
         mock.patch.object(
-            cp_gated_delta, "spmd_mesh_group", lambda axis: dist.group.WORLD
+            cp_attention, "spmd_mesh_group", lambda axis: dist.group.WORLD
         )
     )
 
@@ -410,8 +409,13 @@ class CompiledCPGatedDeltaNetTest(parameterized.TestCase):
 
 
 def _cp_parallel_dims(rank: int, mesh: bool = True):
-  """``parallel_dims`` with CP on, and a CP mesh at ``rank`` if ``mesh``."""
-  cp_mesh = types.SimpleNamespace(get_local_rank=lambda: rank)
+  """``parallel_dims`` with CP on, and a CP mesh at ``rank`` if ``mesh``.
+
+  The mesh's group is the default process group (``module_cp_group``).
+  """
+  cp_mesh = types.SimpleNamespace(
+      get_local_rank=lambda: rank, get_group=lambda: dist.group.WORLD
+  )
   dims = types.SimpleNamespace(cp_enabled=True)
   if mesh:
     dims.get_optional_mesh = lambda name: cp_mesh if name == "cp" else None
@@ -501,7 +505,7 @@ def _cp_shard_per_rank(owner, batch, load_balancer, cp):
 
 def _small_vocab(cfg, vocab_size: int = 512):
   """Shrinks the debug model's 248K vocabulary for fast CPU tests."""
-  model = cfg.model_spec.model
+  model = cfg.model
   model.vocab_size = vocab_size
   model.tok_embeddings.num_embeddings = vocab_size
   model.lm_head.out_features = vocab_size
@@ -512,7 +516,7 @@ def _agrs_delta_net_config(load_balancer, n_key_heads, n_value_heads):
   """The debug model's ``allgather_reducescatter`` layer, other head counts."""
   model_cfg = GatedDeltaNetContextParallelTransform(
       load_balancer=load_balancer, cp_strategy="allgather_reducescatter"
-  ).transform(config_registry.qwen35_debugmodel().model_spec.model)
+  ).transform(config_registry.qwen35_debugmodel().model)
   _, cfg, _, _ = next(iter(model_cfg.traverse(CPTpuGatedDeltaNet.Config)))
   key_dim = n_key_heads * cfg.key_head_dim
   value_dim = n_value_heads * cfg.value_head_dim
@@ -700,9 +704,9 @@ class CPQwen35ModelParityTest(parameterized.TestCase):
       _set_gated_delta(ref_cfg, reset_at_documents=False)
       _set_gated_delta(cp_cfg, reset_at_documents=False)
     with torch.device("cpu"):
-      ref_model = ref_cfg.model_spec.model.build()
+      ref_model = ref_cfg.model.build()
       ref_model.init_states(buffer_device=torch.device("cpu"))
-      cp_model = cp_cfg.model_spec.model.build()
+      cp_model = cp_cfg.model.build()
     if out_proj_bias:
       for model in (ref_model, cp_model):
         for module in model.modules():
@@ -721,7 +725,7 @@ class CPQwen35ModelParityTest(parameterized.TestCase):
     positions = _packed_positions(_DOCS)
     ranks = _Ranks(cp)
     # The real cp_shard of the recipe's CP attention.
-    owner = cp_cfg.model_spec.model.first_full_attention_backend._owner
+    owner = cp_cfg.model.first_full_attention_backend._owner
     with set_unflatten_seq_len(_SEQ_LEN):
       shards = _cp_shard_per_rank(
           owner,
@@ -820,9 +824,6 @@ class CompiledAllGatherReduceScatterGatedDeltaNetTest(parameterized.TestCase):
     self.enter_context(
         mock.patch.object(cp_attention, "spmd_mesh_group", world)
     )
-    self.enter_context(
-        mock.patch.object(cp_gated_delta, "spmd_mesh_group", world)
-    )
 
   @parameterized.parameters(None, "headtail")
   def test_one_graph_one_wait_per_collective(self, load_balancer):
@@ -831,7 +832,7 @@ class CompiledAllGatherReduceScatterGatedDeltaNetTest(parameterized.TestCase):
 
     model_cfg = GatedDeltaNetContextParallelTransform(
         load_balancer=load_balancer, cp_strategy="allgather_reducescatter"
-    ).transform(config_registry.qwen35_debugmodel().model_spec.model)
+    ).transform(config_registry.qwen35_debugmodel().model)
     _, delta_cfg, _, _ = next(
         iter(model_cfg.traverse(CPTpuGatedDeltaNet.Config))
     )
@@ -895,12 +896,12 @@ class AllGatherReduceScatterChecksTest(absltest.TestCase):
     # The checks run before the group is used.
     self.enter_context(
         mock.patch.object(
-            cp_gated_delta, "spmd_mesh_group", lambda axis: object()
+            cp_attention, "spmd_mesh_group", lambda axis: object()
         )
     )
     model_cfg = GatedDeltaNetContextParallelTransform(
         load_balancer=None, cp_strategy="allgather_reducescatter"
-    ).transform(config_registry.qwen35_debugmodel().model_spec.model)
+    ).transform(config_registry.qwen35_debugmodel().model)
     _, delta_cfg, _, _ = next(
         iter(model_cfg.traverse(CPTpuGatedDeltaNet.Config))
     )
@@ -944,6 +945,49 @@ class AllGatherReduceScatterChecksTest(absltest.TestCase):
       self.module(self.x)
 
 
+class AllGatherReduceScatterGroupTest(absltest.TestCase):
+  """``allgather_reducescatter`` takes the CP group from the saved mesh."""
+
+  def test_uses_the_saved_cp_group_without_spmd_context(self):
+    """No SPMD mesh has a ``cp`` axis in the scan body under EP.
+
+    The inner layer's saved mesh must still give the group; with none the
+    layer would run ``all_to_all`` instead.
+    """
+    model_cfg = GatedDeltaNetContextParallelTransform(
+        load_balancer=None, cp_strategy="allgather_reducescatter"
+    ).transform(config_registry.qwen35_debugmodel().model)
+    _, delta_cfg, _, _ = next(
+        iter(model_cfg.traverse(CPTpuGatedDeltaNet.Config))
+    )
+    with torch.device("cpu"):
+      module = delta_cfg.build()
+    group = types.SimpleNamespace(size=lambda: 2)
+    cp_mesh = types.SimpleNamespace(
+        get_local_rank=lambda: 0, get_group=lambda: group
+    )
+    module._parallelize(
+        types.SimpleNamespace(
+            cp_enabled=True,
+            get_optional_mesh=lambda name: cp_mesh if name == "cp" else None,
+        )
+    )
+    self.assertIsNone(
+        cp_attention.spmd_mesh_group(cp_attention.MeshAxisName.CP)
+    )
+    x = torch.randn(4, module.in_proj_q.in_features)
+    with (
+        mock.patch.object(
+            module, "_forward_allgather_reducescatter", return_value=x
+        ) as forward,
+        # The `all_to_all` path, taken without a group.
+        mock.patch.object(TpuGatedDeltaNet, "forward", return_value=x),
+    ):
+      module(x)
+    forward.assert_called_once()
+    self.assertIs(forward.call_args.args[1], group)
+
+
 class CPQwen35ConfigTest(parameterized.TestCase):
   """Recipes, the GatedDeltaNet transform and its validation."""
 
@@ -961,7 +1005,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
   )
   def test_recipes_convert_every_layer(self, recipe, load_balancer):
     cfg = getattr(config_registry, recipe)()
-    model = cfg.model_spec.model
+    model = cfg.model
     self.assertEqual(cfg.parallelism.context_parallel_degree, 2)
     self.assertEqual(
         cfg.parallelism.context_parallel_load_balancer, load_balancer
@@ -1005,7 +1049,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     self.assertEqual(graph_split.backward_layers_per_executable, 2)
     self.assertEqual(graph_split.backward_partition_mode, "fsdp_pipeline")
     cp_gated_delta.validate_gated_delta_context_parallel(
-        cfg.model_spec.model, cfg.parallelism
+        cfg.model, cfg.parallelism
     )
 
   def _cp_config(self, *, gated_delta_lb="unset", cp=2, strategy="ulysses"):
@@ -1014,7 +1058,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     cfg.parallelism.context_parallel_load_balancer = tpu_cp_load_balancer(
         strategy
     )
-    inner = cfg.model_spec.model.first_full_attention_backend
+    inner = cfg.model.first_full_attention_backend
     transforms = [
         ContextParallelTransform(
             inner_attention=tpu_cp_inner_attention(inner._owner, strategy)
@@ -1045,7 +1089,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     cfg.parallelism.tensor_parallel_degree = 2
     with self.assertRaisesRegex(NotImplementedError, "tensor parallelism"):
       cp_gated_delta.validate_gated_delta_context_parallel(
-          cfg.model_spec.model, cfg.parallelism
+          cfg.model, cfg.parallelism
       )
 
   def test_allows_expert_parallelism_with_simple_fsdp(self):
@@ -1053,7 +1097,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     cfg.parallelism.expert_parallel_degree = 2
     cfg.parallelism.use_simple_fsdp = True
     cp_gated_delta.validate_gated_delta_context_parallel(
-        cfg.model_spec.model, cfg.parallelism
+        cfg.model, cfg.parallelism
     )
 
   def test_rejects_expert_parallelism_without_simple_fsdp(self):
@@ -1062,14 +1106,14 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     cfg.parallelism.use_simple_fsdp = False
     with self.assertRaisesRegex(NotImplementedError, "SimpleFSDP"):
       cp_gated_delta.validate_gated_delta_context_parallel(
-          cfg.model_spec.model, cfg.parallelism
+          cfg.model, cfg.parallelism
       )
 
   def test_rejects_vision_encoder(self):
     cfg = self._cp_config(gated_delta_lb=None)
-    model = mock.Mock(wraps=cfg.model_spec.model)
+    model = mock.Mock(wraps=cfg.model)
     model.vision_encoder = object()
-    model.traverse = cfg.model_spec.model.traverse
+    model.traverse = cfg.model.traverse
     with self.assertRaisesRegex(NotImplementedError, "text-only"):
       cp_gated_delta.validate_gated_delta_context_parallel(
           model, cfg.parallelism
@@ -1077,7 +1121,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
 
   def test_transform_is_idempotent_and_keeps_the_kernel(self):
     cfg = config_registry.qwen35_debugmodel()
-    model = cfg.model_spec.model
+    model = cfg.model
     for _ in range(2):
       model = GatedDeltaNetContextParallelTransform(
           load_balancer="headtail"
@@ -1091,7 +1135,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
   def test_revert_restores_single_device_gated_delta(self):
     """revert_tpu_context_parallel also reverts the GatedDeltaNet (cp == 1)."""
     cfg = config_registry.qwen35_debugmodel_allgather_cp2()
-    model = cfg.model_spec.model
+    model = cfg.model
     cp_attention.revert_tpu_context_parallel(model)
     delta_nets = list(model.traverse(GatedDeltaNet.Config))
     self.assertNotEmpty(delta_nets)
@@ -1114,7 +1158,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
             )
         ],
     )
-    model = cfg.model_spec.model
+    model = cfg.model
     cp_attention.revert_tpu_context_parallel(model)
     delta_nets = list(model.traverse(GatedDeltaNet.Config))
     self.assertNotEmpty(delta_nets)
@@ -1169,7 +1213,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
 
   def test_transform_strategy_converts_gated_delta_nets(self):
     cfg = config_registry.qwen35_debugmodel()
-    model = cfg.model_spec.model
+    model = cfg.model
     for _ in range(2):
       model = GatedDeltaNetContextParallelTransform(
           load_balancer=None,
@@ -1187,7 +1231,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
       )
 
   def test_transform_overrides_an_earlier_strategy(self):
-    model = config_registry.qwen35_debugmodel().model_spec.model
+    model = config_registry.qwen35_debugmodel().model
     for strategy in ("allgather_reducescatter", "all_to_all"):
       model = GatedDeltaNetContextParallelTransform(
           load_balancer=None, cp_strategy=strategy
@@ -1197,7 +1241,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
 
   def test_transform_default_strategy_keeps_gated_delta_nets(self):
     model = GatedDeltaNetContextParallelTransform(load_balancer=None).transform(
-        config_registry.qwen35_debugmodel().model_spec.model
+        config_registry.qwen35_debugmodel().model
     )
     for _, delta_net, _, _ in model.traverse(GatedDeltaNet.Config):
       self.assertIs(type(delta_net), TpuGatedDeltaNet.Config)
@@ -1206,14 +1250,14 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "strategy"):
       GatedDeltaNetContextParallelTransform(
           load_balancer=None, cp_strategy="ring"
-      ).transform(config_registry.qwen35_debugmodel().model_spec.model)
+      ).transform(config_registry.qwen35_debugmodel().model)
 
   def test_tpu_model_cp_shard_uses_inner_attention(self):
     """TpuQwen35Model shards CP inputs through the CP attention's cp_shard."""
     cfg = _small_vocab(config_registry.qwen35_debugmodel_allgather_cp2())
     with torch.device("cpu"):
-      model = cfg.model_spec.model.build()
-    owner = cfg.model_spec.model.first_full_attention_backend._owner
+      model = cfg.model.build()
+    owner = cfg.model.first_full_attention_backend._owner
     tokens = torch.arange(2 * _SEQ_LEN)
     batch = {"input": tokens, "labels": tokens, "positions": tokens % _SEQ_LEN}
     parallel_dims = mock.Mock(cp_enabled=True)
@@ -1247,8 +1291,8 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     """Under CP the padding mask is CP-sharded and reaches the forward kwargs."""
     cfg = _small_vocab(config_registry.qwen35_debugmodel_allgather_cp2())
     with torch.device("cpu"):
-      model = cfg.model_spec.model.build()
-    owner = cfg.model_spec.model.first_full_attention_backend._owner
+      model = cfg.model.build()
+    owner = cfg.model.first_full_attention_backend._owner
     tokens = torch.arange(2 * _SEQ_LEN)
     # The tail of the second sequence is padding.
     padding_mask = tokens >= 2 * _SEQ_LEN - 3
@@ -1301,7 +1345,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
   ):
     cfg = _small_vocab(config_registry.qwen35_debugmodel_allgather_cp2())
     with torch.device("cpu"):
-      model = cfg.model_spec.model.build()
+      model = cfg.model.build()
     tokens = torch.arange(2 * _SEQ_LEN)
     batch = {"input": tokens, "labels": tokens, "positions": tokens % _SEQ_LEN}
     batch[key] = value

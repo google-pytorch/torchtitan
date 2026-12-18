@@ -15,10 +15,10 @@ from torchtitan.experiments.tpu.kernels.expert_segment_matmul import (
 from torchtitan.experiments.tpu.kernels.paired_segment_matmul import (
     paired_segment_matmul_pallas_2d,
 )
+from torchtitan.models.common.decoder_sharding import dense_param_placement
 from torchtitan.models.common.moe import GroupedExperts
 from torchtitan.models.common.moe_sharding import (
     EP,
-    expert_param_placement_dense,
     expert_param_placement_sparse,
 )
 from torchtitan.protocols.module import Module
@@ -548,7 +548,7 @@ class TpuGroupedExperts(GroupedExperts):
                 sparse, local_type={axis: spmd.R for axis in sparse.local_type}
             )
         else:
-            placement = expert_param_placement_dense(tp_placement=spmd.R)
+            placement = dense_param_placement(tp=spmd.R)
         for key in self.scan_prequantize_groups():
             for suffix in ("_q", "_scale"):
                 state_shardings.setdefault(f"{key}{suffix}", placement)
@@ -568,15 +568,17 @@ class TpuGroupedExperts(GroupedExperts):
 
     @staticmethod
     def scan_prequantize(
-        shard: torch.Tensor, all_gather
+        shard: torch.Tensor, all_gather, reduce_amax=None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """``(e4m3 [E, K, N], FP32 scale [1, N])`` from one shard."""
+        """``(e4m3 weight, FP32 scale [1, N])`` from one shard."""
         # Imported lazily, like the FP8 GEMMs in `_fp8_experts_forward`.
         from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
             prequantize_weight_shard,
         )
 
-        return prequantize_weight_shard(shard, all_gather)
+        return prequantize_weight_shard(
+            shard, all_gather, reduce_amax=reduce_amax
+        )
 
     def _prequantized(
         self, key: str

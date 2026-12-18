@@ -20,7 +20,7 @@ import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
 from torch import fx, nn
 from torch._functorch import partitioners
-from torch._higher_order_ops.scan import ScanAutogradImpl
+from torch._higher_order_ops.scan import scan_op, ScanAutogradImpl
 from torch.distributed.tensor import DTensor, Shard
 
 from torchtitan.components.optimizer.optimizer import (
@@ -58,6 +58,7 @@ from torchtitan.experiments.tpu.deepseek_v3 import deepseekv3_configs as tpu_dee
 from torchtitan.experiments.tpu import qwen3_5 as tpu_qwen3_5
 from torchtitan.models import qwen3 as qwen3_models
 from torchtitan.models.common import CosSinRoPE
+from torchtitan.models.common.attention import segment_ids_from_positions
 from torchtitan.models.common.config_utils import make_aux_loss_config
 from torchtitan.models.deepseek_v3 import model_registry as deepseek_v3_registry
 from torchtitan.models.llama3 import model_registry
@@ -95,7 +96,7 @@ def _config(registry=model_registry):
     so that stacking is the only difference between them: a stock ``Decoder``
     loops over its layers directly and would ignore the stacks entirely.
     """
-    config = registry("debugmodel", attn_backend="sdpa").model
+    config = registry("debugmodel", attn_backend="sdpa")
     for layer in config.layers:
         layer.attention.rope = dataclasses.replace(
             layer.attention.rope, max_context_length=TOKENS
@@ -145,8 +146,8 @@ def _hybrid_config():
     for i in (2, 5):
         ff = config.layers[i].feed_forward
         hidden = ff.w2.in_features // 2
-        # w13 holds the gate and up projections: 2 * hidden rows.
-        ff.w13.out_features = 2 * hidden
+        # w13 has num_linears=2, so out_features is the per-projection size.
+        ff.w13.out_features = hidden
         ff.w2.in_features = hidden
     return config
 
@@ -263,6 +264,17 @@ class TestLayerStack(unittest.TestCase):
         if dist.is_initialized():
             dist.destroy_process_group()
 
+    def test_scan_build_skips_tpu_autocast(self):
+        """A scanned model makes `scan` fall through TorchTPU's autocast key."""
+        key = torch._C.DispatchKey.AutocastPrivateUse1
+        saved = scan_op.non_fallthrough_keys
+        scan_op.non_fallthrough_keys = saved.add(key)  # PyTorch's default
+        try:
+            _build(stacked=True, scan=True)
+            self.assertFalse(scan_op.non_fallthrough_keys.has(key))
+        finally:
+            scan_op.non_fallthrough_keys = saved
+
     def test_state_dict_is_identical(self):
         """Checkpoints stay in the unrolled format, down to the bits.
 
@@ -340,7 +352,8 @@ class TestLayerStack(unittest.TestCase):
         """
         holder = getattr(_build(stacked=True), STACK_ATTR)
         for name, stack in holder.named_parameters(recurse=False):
-            self.assertEqual(stack.placements, (Shard(1),), name)
+            expected_dim = 2 if "__w13__" in name else 1
+            self.assertEqual(stack.placements, (Shard(expected_dim),), name)
 
     def test_forward_matches_unrolled(self):
         model = _build(stacked=False)
@@ -726,8 +739,8 @@ def _mixed_config():
         ffn = layer.feed_forward
         layer.feed_forward = dataclasses.replace(
             ffn,
-            # w13 holds the gate and up projections: 2 * hidden rows.
-            w13=dataclasses.replace(ffn.w13, out_features=2 * _MIXED_HIDDEN_DIM),
+            # w13 has num_linears=2, so out_features is the per-projection size.
+            w13=dataclasses.replace(ffn.w13, out_features=_MIXED_HIDDEN_DIM),
             w2=dataclasses.replace(ffn.w2, in_features=_MIXED_HIDDEN_DIM),
         )
     return config
@@ -915,7 +928,7 @@ class TestStackable(unittest.TestCase):
             )
 
     def _moe_model(self, load_balance_coeff: float | None):
-        config = qwen3_registry("debugmodel_moe", attn_backend="sdpa").model
+        config = qwen3_registry("debugmodel_moe", attn_backend="sdpa")
         for layer in config.layers:
             layer.moe.load_balance_coeff = load_balance_coeff
         with torch.device("meta"):
@@ -1025,7 +1038,7 @@ class TestQwen3(unittest.TestCase):
         )
 
     def _moe_config_with_global_batch_aux_loss(self, coeff):
-        config = qwen3_registry("debugmodel_moe", attn_backend="sdpa").model
+        config = qwen3_registry("debugmodel_moe", attn_backend="sdpa")
         config = dataclasses.replace(config, enable_weight_tying=False)
         for layer in config.layers:
             layer.attention.rope = dataclasses.replace(
@@ -1143,7 +1156,7 @@ class TestDeepSeekV3(unittest.TestCase):
             seq_len=TOKENS,
             attn_backend="sdpa",
             num_mtp_layers=num_mtp_layers,
-        ).model
+        )
         return self._route_as_recipes(config, load_balance_coeff)
 
     def _route_as_recipes(self, config, load_balance_coeff: float | None):
@@ -1331,7 +1344,7 @@ class TestQwen35(unittest.TestCase):
             dist.destroy_process_group()
 
     def _config(self):
-        config = tpu_qwen3_5.model_registry("debugmodel", seq_len=TOKENS).model
+        config = tpu_qwen3_5.model_registry("debugmodel", seq_len=TOKENS)
         config.enable_weight_tying = False
         vocab_size = 256
         config.vocab_size = vocab_size
@@ -1382,13 +1395,6 @@ class TestQwen35(unittest.TestCase):
                     msg=f"layers.{i}.{name}",
                 )
 
-    def test_cp_is_refused(self):
-        stacked = _build(stacked=True, config=self._config())
-        tokens = torch.randint(0, stacked.config.vocab_size, (TOKENS,))
-        positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
-        with self.assertRaises(NotImplementedError):
-            stacked(tokens, positions=positions, cp_full_positions=positions)
-
     def test_padding_mask_reaches_the_stacked_layers(self):
         """Every batch carries a padding mask, so stacking must take one.
 
@@ -1419,6 +1425,46 @@ class TestQwen35(unittest.TestCase):
             self.assertIsNotNone(got)
             torch.testing.assert_close(got, padding_mask)
 
+    def test_cp_inputs_reach_the_stacked_layers(self):
+        """Every stacked layer gets the CP inputs by keyword, as in the loop.
+
+        Without them the CP layers all-gather positions in every layer, with
+        the same result, so a parity test would not catch a dropped input.
+        """
+        stacked = _build(stacked=True, config=self._config())
+        self.assertEqual(stacked.layers.stacks[0].period, 4)
+        seen = []
+
+        def record_and_drop(module, args, kwargs):
+            # Records the CP inputs, then drops them: these layers are not
+            # the CP ones, whose inner modules take them.
+            del module
+            seen.append(
+                (kwargs.pop("full_positions"), kwargs.pop("full_segment_ids"))
+            )
+            return args, kwargs
+
+        for layer in stacked.layers.values():
+            layer.register_forward_pre_hook(record_and_drop, with_kwargs=True)
+
+        tokens = torch.randint(0, stacked.config.vocab_size, (TOKENS,))
+        positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
+        # Its own tensor, so forwarding `positions` in its place fails.
+        cp_full_positions = positions.clone()
+        segment_ids = segment_ids_from_positions(positions)
+        with set_unflatten_seq_len(SEQ_LEN):
+            stacked(
+                tokens,
+                positions=positions,
+                cp_full_positions=cp_full_positions,
+                cp_full_segment_ids=segment_ids,
+            )
+
+        self.assertEqual(len(seen), len(stacked.layers))
+        for full_positions, full_segment_ids in seen:
+            self.assertIs(full_positions, cp_full_positions)
+            self.assertIs(full_segment_ids, segment_ids)
+
 
 class TestPrequantizedScanBody(unittest.TestCase):
     """The opt-in FP8 scan body, and that nothing else gets it."""
@@ -1438,7 +1484,8 @@ class TestPrequantizedScanBody(unittest.TestCase):
         stack = self._stack()
         seen = {}
 
-        def quantize(shard, all_gather):
+        def quantize(shard, all_gather, reduce_amax=None):
+            del all_gather, reduce_amax
             seen["shard"] = shard
             return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
 
@@ -1446,7 +1493,7 @@ class TestPrequantizedScanBody(unittest.TestCase):
             seen["params"] = params
             return carry + 1
 
-        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize)]
+        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize, None)]
         scan_body = stack._prequantized_scan_body(body, prequant)
         w1, w3 = torch.randn(2, 3), torch.randn(2, 5)
         out, y = scan_body(torch.zeros(2), {"mlp__w1": w1, "mlp__w3": w3})
@@ -1468,14 +1515,15 @@ class TestPrequantizedScanBody(unittest.TestCase):
         stack.balanced_moes = ["moe"]
         seen = {}
 
-        def quantize(shard, all_gather):
+        def quantize(shard, all_gather, reduce_amax=None):
+            del all_gather, reduce_amax
             return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
 
         def body(carry, params):
             seen["params"] = params
             return carry + 1
 
-        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize)]
+        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize, None)]
         scan_body = stack._prequantized_scan_body(body, prequant)
         bias = torch.randn(4)
         slices = {
@@ -1501,7 +1549,7 @@ class TestPrequantizedScanBody(unittest.TestCase):
         stack = self._stack()
         seen = {}
 
-        def quantize(shard, all_gather):
+        def quantize(shard, all_gather, reduce_amax=None):
             return shard.to(torch.float8_e4m3fn), shard.abs().amax(
                 0, keepdim=True
             )
@@ -1512,7 +1560,9 @@ class TestPrequantizedScanBody(unittest.TestCase):
             seen["params"] = params
             return carry + 1, stats
 
-        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize)]
+        prequant = [
+            ("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize, None)
+        ]
         scan_body = stack._prequantized_scan_body(
             body, prequant, has_load_stats=True
         )
@@ -1534,7 +1584,7 @@ class TestPrequantizedScanBody(unittest.TestCase):
         stack.balanced_moes = ["moe"]
         stats = torch.tensor([[12.0, 8.0]])
 
-        def quantize(shard, all_gather):
+        def quantize(shard, all_gather, reduce_amax=None):
             return shard.to(torch.float8_e4m3fn), shard.abs().amax(
                 0, keepdim=True
             )
@@ -1543,7 +1593,9 @@ class TestPrequantizedScanBody(unittest.TestCase):
             params["moe.router.tokens_per_expert_E"].add_(1.0)
             return carry + 1, stats
 
-        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize)]
+        prequant = [
+            ("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize, None)
+        ]
         scan_body = stack._prequantized_scan_body(
             body, prequant, has_load_stats=True
         )
@@ -1586,6 +1638,89 @@ class TestPrequantizedScanBody(unittest.TestCase):
         self.assertEqual(split_counts, {})
         self.assertIsNone(split_stats)
 
+    def _plan_with_holder(self, shapes, gather_dim, layer_shapes=None):
+        holder = LayerStackHolder()
+        for name, shape in shapes.items():
+            holder.register_parameter(
+                name.replace(".", "__"), nn.Parameter(torch.zeros(shape))
+            )
+        stack = LayerStack(nn.ModuleDict(), holder=holder)
+        stack.names = list(shapes)
+        fake_pg = object()
+        stack.fsdp_plan = {
+            name.replace(".", "__"): ScanFSDPSpec(
+                group_name="fsdp",
+                group=fake_pg,
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.bfloat16,
+                sharded=True,
+                gather_dim=gather_dim,
+            )
+            for name in shapes
+        }
+
+        class FakeExperts(nn.Module):
+            @staticmethod
+            def scan_prequantize_groups():
+                return {"fp8_w13": ("w1", "w3")}
+
+            @staticmethod
+            def scan_prequantize(shard, all_gather, reduce_amax=None):
+                del all_gather, reduce_amax
+                return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
+
+        template = nn.ModuleDict({"mlp": FakeExperts()})
+        return stack, stack._plan_prequantized_gathers(template, layer_shapes or {})
+
+    def test_prequantized_plan_accepts_flattened_and_reshapes_to_3d(self):
+        # Case A (EP=1, 512 ranks): [L, E*K, N] flattened with gather_dim=0.
+        stack, plan = self._plan_with_holder(
+            {"mlp.w1": (2, 12, 3), "mlp.w3": (2, 12, 5)},
+            gather_dim=0,
+            layer_shapes={"mlp.w1": (4, 3, 3), "mlp.w3": (4, 3, 5)},
+        )
+        self.assertEqual(len(plan), 1)
+        self.assertEqual(plan[0][4], (4, 3))
+
+        seen = {}
+        def quantize(shard, all_gather, reduce_amax=None):
+            del all_gather, reduce_amax
+            return shard.to(torch.float8_e4m3fn), torch.ones(1, shard.shape[-1])
+
+        def body(carry, params):
+            seen["q_shape"] = tuple(params["mlp.fp8_w13_q"].shape)
+            return carry
+
+        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize, (4, 3))]
+        stack.fsdp_plan = {}
+        scan_body = stack._prequantized_scan_body(body, prequant)
+        scan_body(torch.zeros(1), {"mlp__w1": torch.randn(12, 3), "mlp__w3": torch.randn(12, 5)})
+        self.assertEqual(seen["q_shape"], (4, 3, 8))
+
+    def test_prequantized_plan_accepts_ep_gather_dim_1_and_rejects_column_axis(self):
+        # Case B (EP>1, 512 ranks): [L, E_local, K_shard, N] with gather_dim=1.
+        _, plan_dim1 = self._plan_with_holder(
+            {"mlp.w1": (2, 4, 8, 3), "mlp.w3": (2, 4, 8, 5)},
+            gather_dim=1,
+        )
+        self.assertEqual(len(plan_dim1), 1)
+        self.assertIsNone(plan_dim1[0][4])
+
+        # Trailing column axis (gather_dim=2 for 3D slice) must be rejected.
+        _, plan_col = self._plan_with_holder(
+            {"mlp.w1": (2, 4, 8, 3), "mlp.w3": (2, 4, 8, 5)},
+            gather_dim=2,
+        )
+        self.assertEqual(plan_col, [])
+
+        # Mismatched flattened leading dimensions must be rejected.
+        _, plan_mismatch = self._plan_with_holder(
+            {"mlp.w1": (2, 12, 3), "mlp.w3": (2, 12, 5)},
+            gather_dim=0,
+            layer_shapes={"mlp.w1": (4, 3, 3), "mlp.w3": (3, 4, 5)},
+        )
+        self.assertEqual(plan_mismatch, [])
+
 
 class TestPeriodicMoePipeline(unittest.TestCase):
     """Gating and safety checks for periodic 2-microbatch MoE pipelining."""
@@ -1618,7 +1753,7 @@ class TestPeriodicMoePipeline(unittest.TestCase):
         ]
         config = tpu_qwen3_5.model_registry(
             "debugmodel_moe", seq_len=TOKENS, converters=converters
-        ).model
+        )
         config.enable_weight_tying = False
         config.vocab_size = 256
         config.tok_embeddings.num_embeddings = 256
@@ -1936,6 +2071,48 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                     [block_cls(8, override_moe_fwd=True)], x, ()
                 )
             )
+
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_cp_inputs_disable_moe_pipeline(self):
+        """Qwen3.5's whole-sequence CP inputs cannot be split: gate it off.
+
+        Under CP 2 this rank holds ``TOKENS`` of ``2 * TOKENS`` tokens; each
+        microbatch would get all of them.
+        """
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+        )
+
+        block_cls = self._make_generic_moe_block_cls()
+        x = torch.randn(TOKENS, 8)
+        positions = torch.arange(SEQ_LEN).repeat(TOKENS // SEQ_LEN)
+        full_positions = torch.arange(SEQ_LEN).repeat(2 * TOKENS // SEQ_LEN)
+        cp_inputs = {
+            "full_positions": full_positions,
+            "full_segment_ids": segment_ids_from_positions(full_positions),
+        }
+        with (
+            set_unflatten_seq_len(SEQ_LEN),
+            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "1"}),
+        ):
+            # Without CP, TpuQwen35Model.forward passes both as None.
+            self.assertIsNotNone(
+                _prepare_moe_pipeline(
+                    [block_cls(8)],
+                    x,
+                    (None, positions),
+                    dict.fromkeys(cp_inputs),
+                )
+            )
+            # Each alone, and both together as Qwen3.5 passes them.
+            for names in (*((name,) for name in cp_inputs), tuple(cp_inputs)):
+                kwargs = {name: cp_inputs[name] for name in names}
+                self.assertIsNone(
+                    _prepare_moe_pipeline(
+                        [block_cls(8)], x, (None, positions), kwargs
+                    ),
+                    msg=names,
+                )
 
     @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
     def test_pipeline_safety_guards(self):
@@ -2493,8 +2670,8 @@ class _Fp8Experts(nn.Module):
         return {"fp8_w13": ("w1", "w3")}
 
     @staticmethod
-    def scan_prequantize(shard, all_gather):
-        del all_gather
+    def scan_prequantize(shard, all_gather, reduce_amax=None):
+        del all_gather, reduce_amax
         return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
 
 
@@ -2513,8 +2690,8 @@ class _RecordingFp8Experts(nn.Module):
         return {"fp8_w13": ("w1", "w3")}
 
     @staticmethod
-    def scan_prequantize(shard, all_gather):
-        del all_gather
+    def scan_prequantize(shard, all_gather, reduce_amax=None):
+        del all_gather, reduce_amax
         return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
 
     def forward(self, h):
@@ -2635,7 +2812,8 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
                 return {"fp8_none": ()}
 
             @staticmethod
-            def scan_prequantize(shard, all_gather):
+            def scan_prequantize(shard, all_gather, reduce_amax=None):
+                del shard, all_gather, reduce_amax
                 raise AssertionError("an empty group must not be quantized")
 
         stack = self._stack({})
@@ -2673,7 +2851,7 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
             self._templates(), {}
         )
         self.assertEqual(
-            [(p, prefix, keys) for p, prefix, keys, _, _ in plan],
+            [(p, prefix, keys) for p, prefix, keys, *_ in plan],
             [
                 (0, "moe.fp8_w13", ["p0__moe__w1", "p0__moe__w3"]),
                 (1, "moe.fp8_w13", ["p1__moe__w1", "p1__moe__w3"]),
@@ -2729,7 +2907,7 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
                     {"moe.w1": (4, 2)} if flattened else {},
                 )
                 self.assertEqual(
-                    [(prefix, ns) for prefix, ns, _, _ in got_single],
+                    [(prefix, ns) for prefix, ns, *_ in got_single],
                     [("moe.fp8_w13", names)] if name == "sharded" else [],
                 )
                 self.assertEqual(
@@ -3529,6 +3707,45 @@ class TestScanEpLoadStats(unittest.TestCase):
             dynamo_config.skip_fwd_side_effects_in_bwd_under_checkpoint = (
                 prev_skip
             )
+
+
+class TestScanUnderAutocast(unittest.TestCase):
+    """Why the fallthrough is needed, and that autocast still casts the body.
+
+    CPU stands in for TPU: ``AutocastCPU`` is made a non-fallthrough key of
+    ``scan``, which is what ``AutocastPrivateUse1`` is by default.
+    """
+
+    def test_scan_needs_the_fallthrough_and_the_body_is_still_cast(self):
+        key = torch._C.DispatchKey.AutocastCPU
+        saved = scan_op.non_fallthrough_keys
+        scan_op.non_fallthrough_keys = saved.add(key)
+        weight = torch.eye(4)
+
+        def body(carry, x):
+            y = torch.nn.functional.linear(x, weight)  # autocast casts this
+            return carry + y, y
+
+        from torch._higher_order_ops.scan import scan as scan_fn
+
+        run = torch.compile(
+            lambda c, xs: scan_fn(body, c, xs), backend="eager", fullgraph=True
+        )
+        init, xs = torch.zeros(4), torch.ones(3, 4)
+        try:
+            torch._dynamo.reset()
+            with self.assertRaises(Exception):
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    run(init, xs)
+            scan_op.fallthrough(key)  # what _apply_stacked_layers does for TPU
+            torch._dynamo.reset()
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                out, ys = run(init, xs)
+            self.assertEqual(ys.dtype, torch.bfloat16)
+            torch.testing.assert_close(out, torch.full((4,), 3.0))
+        finally:
+            scan_op.non_fallthrough_keys = saved
+            torch._dynamo.reset()
 
 
 if __name__ == "__main__":

@@ -23,10 +23,14 @@ def check_scan_parallelism(parallelism: ParallelismConfig) -> None:
 
     The in-body gather assumes each stacked weight is sharded on at most one
     data-parallel axis (plus ``ep`` for routed experts, which stays local).
-    TP and CP add another shard axis, PP splits up the very layer range the
+    CP is fine: SimpleFSDP folds ``dp_shard`` and ``cp`` into that one
+    ``fsdp`` axis (``get_simple_fsdp_mesh`` in
+    experiments/graph_trainer/common_utils.py), so the gather still sees one
+    axis. TP adds another shard axis, PP splits up the very layer range the
     scan is looping over, and HSDP with EP produces a 3-D
     ``(dp_replicate, efsdp, ep)`` expert mesh that ``plan_stacked_gathers``
-    does not yet support.
+    does not yet support. HSDP with CP is refused for a torch_tpu bug, not a
+    limit of the gather.
 
     This reads the config rather than the resolved ``ParallelDims`` because the
     config is where scan is decided, and that happens before anything is built.
@@ -37,14 +41,13 @@ def check_scan_parallelism(parallelism: ParallelismConfig) -> None:
         f"--parallelism.{kind}-parallel-degree={degree}"
         for kind, degree in (
             ("tensor", parallelism.tensor_parallel_degree),
-            ("context", parallelism.context_parallel_degree),
             ("pipeline", parallelism.pipeline_parallel_degree),
         )
         if degree > 1
     ]
     if conflicts:
         raise ValueError(
-            "--compile.use-scan-layers does not support TP/CP/PP, "
+            "--compile.use-scan-layers does not support TP/PP, "
             f"but this run sets {', '.join(conflicts)}. Drop the flag, or set "
             "those degrees to 1."
         )
@@ -59,6 +62,18 @@ def check_scan_parallelism(parallelism: ParallelismConfig) -> None:
             f"--parallelism.data-parallel-replicate-degree={parallelism.data_parallel_replicate_degree} "
             f"and --parallelism.expert-parallel-degree={parallelism.expert_parallel_degree}. "
             "Drop --compile.use-scan-layers, or set one of those degrees to 1."
+        )
+    if (
+        parallelism.context_parallel_degree > 1
+        and parallelism.data_parallel_replicate_degree > 1
+    ):
+        raise ValueError(
+            "HSDP with context parallel under scan fails to compile on current "
+            "torch_tpu (device assignment mismatch, google-pytorch/torch_tpu#7708), "
+            "but this run sets "
+            f"--parallelism.data-parallel-replicate-degree={parallelism.data_parallel_replicate_degree} "
+            f"and --parallelism.context-parallel-degree={parallelism.context_parallel_degree}. "
+            "Run without --compile.use-scan-layers, or without HSDP."
         )
 
 

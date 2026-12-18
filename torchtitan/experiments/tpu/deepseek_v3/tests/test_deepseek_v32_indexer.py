@@ -83,21 +83,20 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
         self.assertGreaterEqual(row[keep].min().item(), row[dropped].max().item())
 
   def test_topk_mask_breaks_ties_by_key_order(self):
-    # Many equal scores: exactly topk keys, the earliest of the tied ones.
+    # Every key above the k-th score, then the earliest keys tied at it, up to
+    # exactly topk keys.
     seq_len = 3 * self.topk
+    n_above = self.topk // 4
     score = torch.zeros(1, seq_len, seq_len)
-    score[..., ::2] = 1.0
+    score[..., ::2] = 1.0  # tied at the k-th score
+    score[..., -n_above:] = 2.0  # above it
     allowed = allowed_keys(seq_len, None, score.device)
     mask = self.attention.indexer.topk_mask(score, allowed)
     last = mask[0, -1]
     self.assertEqual(last.sum().item(), self.topk)
-    n_high = (seq_len + 1) // 2  # keys 0, 2, 4, ... score 1
     expected = torch.zeros(seq_len, dtype=torch.bool)
-    if n_high >= self.topk:
-      expected[torch.arange(0, seq_len, 2)[: self.topk]] = True
-    else:
-      expected[::2] = True
-      expected[torch.arange(1, seq_len, 2)[: self.topk - n_high]] = True
+    expected[-n_above:] = True
+    expected[torch.arange(0, seq_len, 2)[: self.topk - n_above]] = True
     torch.testing.assert_close(last, expected)
 
   def test_topk_mask_stays_in_document(self):

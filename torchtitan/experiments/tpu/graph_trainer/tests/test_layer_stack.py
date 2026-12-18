@@ -1223,9 +1223,13 @@ class TestDeepSeekV3(unittest.TestCase):
                 grad = holder._parameters[name.replace(".", "__")].grad
                 if not want.any():
                     # V3.2's untrained indexer: zero, not merely close. The
-                    # stacked loop never touches it, so its .grad stays None.
-                    if grad is not None:
-                        torch.testing.assert_close(grad[row].to_local(), want)
+                    # stacked loop never touches it, so its .grad stays None;
+                    # the scan must give zeros (the graph trainer fails on a
+                    # parameter with no gradient).
+                    if grad is None and not stacked.layers.use_scan:
+                        continue
+                    self.assertIsNotNone(grad, f"layers.{key}.{name}")
+                    torch.testing.assert_close(grad[row].to_local(), want)
                     continue
                 got = grad[row]
                 error = ((got.to_local() - want).norm() / want.norm()).item()

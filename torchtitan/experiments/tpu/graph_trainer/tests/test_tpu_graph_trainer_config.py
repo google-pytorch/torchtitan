@@ -1589,7 +1589,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
   _DSV3_SCAN_EP_SWITCHES = {
       "compile.use_scan_layers": True,
       "training.mixed_precision_reduce": "bfloat16",
-      "optimizer.implementation": "fused_opt_states_bf16",
+      "optim.optimizer.implementation": "fused_opt_states_bf16",
       "tpu_config.ep_transport": "ring_of_experts",
       "tpu_config.ep_capacity_factor": 2.0,
       "tpu_config.ep_token_chunks": 2,

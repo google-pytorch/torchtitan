@@ -270,5 +270,29 @@ class Fp8RowsPastRoutedCountTest(parameterized.TestCase):
     self.assert_bit_exact(drhs_pre, drhs_ref, "drhs_pre")
 
 
+class ClampV1DrhsTkTest(absltest.TestCase):
+  """CPU tests for `_clamp_v1_drhs_tk` subchannel_iters clamping."""
+
+  def test_no_clamp_when_below_2m(self):
+    self.assertEqual(fp8._clamp_v1_drhs_tk(256, 1024, 256), 256)
+    self.assertEqual(fp8._clamp_v1_drhs_tk(511, 1024, 256), 511)
+
+  def test_clamps_to_largest_128_divisor_below_2m(self):
+    # M=256 -> limit=511 -> candidates 384 (skip), 256 (divides 1024).
+    self.assertEqual(fp8._clamp_v1_drhs_tk(1024, 1024, 256), 256)
+    # M=512 -> limit=1023 -> 896 = 7 * 128 divides D=7168.
+    self.assertEqual(fp8._clamp_v1_drhs_tk(2048, 7168, 512), 896)
+
+  def test_fallback_when_no_128_divisor_fits(self):
+    # K=300 has no 128-multiple divisor -> falls back to 128-aligned <= limit.
+    self.assertEqual(fp8._clamp_v1_drhs_tk(512, 300, 200), 384)
+
+  def test_fallback_when_limit_below_128(self):
+    # M <= 64 -> limit < 128 -> aligned == 0 -> returns max(1, m_rows).
+    self.assertEqual(fp8._clamp_v1_drhs_tk(256, 1024, 32), 32)
+    self.assertEqual(fp8._clamp_v1_drhs_tk(256, 1024, 64), 64)
+    self.assertEqual(fp8._clamp_v1_drhs_tk(128, 1024, 0), 1)
+
+
 if __name__ == "__main__":
   absltest.main()

@@ -71,6 +71,7 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     construct_tpu_transform_passes,
     register as register_tpu_pipeline,
 )
+from torchtitan.experiments.tpu.profiling.step_marker import training_step_marker
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
 from torchtitan.experiments.tpu.parallelize import install_tpu_parallelize
 from torchtitan.experiments.tpu.utils import split_optimizers_by_mesh
@@ -1644,7 +1645,8 @@ class TpuGraphTrainer(GraphTrainer):
 
     def train_step(self, data_iterator: Iterator[TrainingMicrobatch]) -> None:
         goodput.record_step_start(self.engine.num_completed_steps + 1)
-        super().train_step(data_iterator)
+        with training_step_marker(self.engine.num_completed_steps + 1):
+            super().train_step(data_iterator)
         if self._mfu_benchmark is not None:
             self._mfu_benchmark.record(
                 self.engine.num_completed_steps, self.engine.ntokens_seen

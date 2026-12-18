@@ -2606,7 +2606,6 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       "qwen35_moe_397b_split_tokamax_ep_benchmark",
       "qwen35_moe_397b_64k_ulysses_cp2",
       "qwen35_moe_397b_64k_allgather_cp2",
-      "qwen35_moe_397b_4k_ep16_dropless_benchmark",
   )
 
   def test_ep_recipes_are_dropless(self):
@@ -2635,21 +2634,6 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         for dispatcher in dispatchers:
           self.assertIsNone(dispatcher.ep_capacity_factor)
 
-  def test_397b_4k_maxtext_sc_flags_recipe_only_adds_flags(self):
-    base = config_registry.qwen35_moe_397b_4k_ep16_dropless_benchmark()
-    cfg = config_registry.qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark()
-    self.assertEqual(
-        cfg.libtpu_init_flags,
-        tpu_flags.merge_flags(
-            base.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
-        ),
-    )
-    self.assertNoCommonElements(
-        base.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
-    )
-    cfg.libtpu_init_flags = base.libtpu_init_flags
-    self.assertEqual(repr(cfg), repr(base))
-
   def test_397b_4k_recipe(self):
     """The 397B 4K recipe: scan stack, kernels, routing and env knobs."""
     cfg = config_registry._qwen35_moe_397b_4k_ep16_scan()
@@ -2657,7 +2641,11 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       self.assertEqual(cfg.env_vars[key], value, msg=key)
     bal = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
 
-    sc_flags = config_registry.qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark()
+    base_flags = tpu_flags.merge_flags(
+        config_registry.qwen35_moe_397b_split_tokamax_ep_benchmark().libtpu_init_flags,
+        {"xla_latency_hiding_scheduler_rerun": "2"},
+        tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES,
+    )
     reference = qwen3_5_tpu.model_registry("397B-A17B")
     self.assertEqual(cfg.model.dim, reference.dim)
     self.assertLen(cfg.model.layers, 60)
@@ -2666,6 +2654,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertEqual(cfg.parallelism.expert_parallel_degree, 16)
     self.assertEqual(cfg.parallelism.fsdp_reshard_after_forward, "always")
     self.assertTrue(cfg.compile.use_scan_layers)
+    self.assertFalse(cfg.compile.graph_split.enabled)
     self.assertEqual(cfg.compile.memory_policy, "tpu_selective")
     self.assertEqual(
         cfg.compile.save_regions,
@@ -2684,14 +2673,14 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertEqual(cfg.tpu_config.ep_roe_reduce_block_size, 1792)
     self.assertTrue(cfg.tpu_config.ep_scale_before_down_proj)
     for name in config_registry._397B_4K_SCAN_DROPPED_FLAGS:
-      self.assertIn(name, sc_flags.libtpu_init_flags)
+      self.assertIn(name, base_flags)
       self.assertNotIn(name, cfg.libtpu_init_flags)
     self.assertNotIn(
         "xla_tpu_enable_latency_hiding_layer_scheduler", bal.libtpu_init_flags
     )
     expected_flags = {
         name: value
-        for name, value in sc_flags.libtpu_init_flags.items()
+        for name, value in base_flags.items()
         if name not in config_registry._397B_4K_SCAN_DROPPED_FLAGS
     }
     expected_flags[
@@ -2788,7 +2777,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       self.assertTrue(dispatcher.roe_3d_tokens)
 
     # ep_roe_reduce_block_size plumbs through to TpuAllToAllTokenDispatcher.
-    cfg_4k = config_registry.qwen35_moe_397b_4k_ep16_dropless_benchmark()
+    cfg_4k = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
     self.assertEqual(cfg_4k.tpu_config.ep_roe_reduce_block_size, 1792)
     apply_tpu_graph_trainer_model_transforms(cfg_4k)
     cfg_4k.model.update_from_config(

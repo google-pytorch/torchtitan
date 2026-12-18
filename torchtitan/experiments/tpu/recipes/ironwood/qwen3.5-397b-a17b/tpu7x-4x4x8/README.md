@@ -68,10 +68,6 @@ Measured on TPU7x 4x4x8 (128 chips, 256 ranks), median of steps 10-20 of a
   `gated_delta.in_proj`):** **3.180 s/step**, **5,152 tokens/s/chip**,
   **23.45% MFU**, **45.8 GiB HBM**.
 
-`qwen35_moe_397b_4k_ep16_dropless_benchmark` keeps the previous dropless
-graph-split setup (real router, no capacity factor, 8 token chunks): 10.55%
-MFU, 7.06 s/step, 94.42 GiB HBM.
-
 ## Training command
 
 ```bash

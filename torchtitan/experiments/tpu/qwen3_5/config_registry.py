@@ -904,63 +904,6 @@ def _configure_397b_tokamax_splash(
     setattr(splash, f"sa_block_{name}", 1024)
 
 
-def qwen35_moe_397b_4k_ep16_dropless_benchmark() -> TpuGraphTrainer.Config:
-  """397B-A17B, 4K context, 8K tokens/rank, dropless EP 16 RoE on 4x4x8.
-
-  Matches the TPU7x-4x4x8 (128 chips, 256 ranks) pure-BF16 benchmark setting:
-  ``max_context_length = 4096``, ``num_tokens_per_microbatch_per_dp_rank =
-  8192`` (2 sequences per rank).
-
-  Dropless: no ``ep_capacity_factor``, so each chunk's Ring-of-Experts buffer
-  has the worst-case ``ep_degree * T * top_k`` rows and no route is dropped.
-  The 8,192 tokens per rank run as eight 1,024-token chunks, which keeps that
-  buffer at 163,840 rows (measured dropless on TPU7x-4x4x8: 10.55% MFU,
-  7.06 s/step, 94.42 GiB HBM; recovering full dropless EP 16 throughput
-  requires bounded-capacity overflow chunking).
-  """
-  cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()
-  cfg.training.max_context_length = 4096
-  cfg.training.num_tokens_per_microbatch_per_dp_rank = 8192
-  _configure_397b_tokamax_splash(cfg)
-  cfg.parallelism.expert_parallel_degree = 16
-  cfg.parallelism.fsdp_reshard_after_forward = "never"
-  cfg.tpu_config.ep_transport = "ring_of_experts"
-  # Dropless (ep_capacity_factor None) with 1,024-token chunks (see above).
-  cfg.tpu_config.ep_token_chunks = 8
-  cfg.tpu_config.ep_capacity_factor = None
-  # 2 * 896 (14 * 128) vs. the 896 default: halves block count in
-  # ragged_gather_reduce_tc while staying under TPU7x's 64 MiB VMEM ceiling
-  # at D=4096 BF16.
-  cfg.tpu_config.ep_roe_reduce_block_size = 1792
-  cfg.compile.save_regions = ("attention.inner_attention", "moe.roe_routing")
-  graph_split = cfg.compile.graph_split
-  graph_split.forward_layers_per_executable = 1
-  graph_split.backward_layers_per_executable = 1
-  graph_split.backward_partition_mode = "fsdp_pipeline"
-  graph_split.pipeline_kinds = ("rs",)
-  graph_split.forward_prefetch_parameter_gathers = True
-  cfg.libtpu_init_flags = tpu_flags.merge_flags(
-      cfg.libtpu_init_flags,
-      {"xla_latency_hiding_scheduler_rerun": "2"},
-  )
-  return cfg
-
-
-def qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark() -> (
-    TpuGraphTrainer.Config
-):
-  """`qwen35_moe_397b_4k_ep16_dropless_benchmark` with MaxText's SC flags.
-
-  Opt-in: `tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES` also changes the
-  gradient reduction's rounding (towards the FP32-reduce run).
-  """
-  cfg = qwen35_moe_397b_4k_ep16_dropless_benchmark()
-  cfg.libtpu_init_flags = tpu_flags.merge_flags(
-      cfg.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
-  )
-  return cfg
-
-
 # Runtime switches of the scan stack for the 397B 4K scan recipes, exported via
 # `config.env_vars` (`tpu_flags.apply_tpu_flags` uses `setdefault`, so a value
 # set in the launch environment wins).
@@ -996,10 +939,9 @@ _397B_4K_SCAN_DROPPED_FLAGS = (
 def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
   """397B-A17B, 4K context, 16,384 tokens/chip, EP 16, on the periodic scan.
 
-  `qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark` (all 60 layers, BF16
-  parameters, optimizer state and gradient reduce, EP 16 Ring-of-Experts)
-  moved from the graph splitter to the periodic layer scan, with the real
-  router and a 1.05 capacity factor:
+  All 60 layers, BF16 parameters, optimizer state and gradient reduce, EP 16
+  Ring-of-Experts on the periodic layer scan, with the real router and a 1.05
+  capacity factor:
 
   - Scan with each layer's output, Splash attention outputs, and GatedDeltaNet
     input projections saved
@@ -1018,9 +960,13 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
   Measured on TPU7x-4x4x8 (128 chips) with the real router: 3.180 s/step,
   23.45% MFU, 45.8 GiB HBM (without `gated_delta.in_proj`).
   """
-  cfg = qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark()
-  cfg.env_vars = tpu_flags.merge_flags(cfg.env_vars, _397B_4K_SCAN_ENV)
+  cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()
+  cfg.training.max_context_length = 4096
+  cfg.training.num_tokens_per_microbatch_per_dp_rank = 8192
+  _configure_397b_tokamax_splash(cfg)
+  cfg.parallelism.expert_parallel_degree = 16
   cfg.parallelism.fsdp_reshard_after_forward = "always"
+  cfg.env_vars = tpu_flags.merge_flags(cfg.env_vars, _397B_4K_SCAN_ENV)
   cfg.compile = TpuGraphTrainerCompileConfig(
       enable=True,
       components=["model"],
@@ -1053,6 +999,10 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
   cfg.tpu_config.ep_roe_3d_tokens = True
   cfg.tpu_config.ep_token_chunks = 1
   cfg.tpu_config.ep_capacity_factor = 1.05
+  # 2 * 896 (14 * 128) vs. the 896 default: halves block count in
+  # ragged_gather_reduce_tc while staying under TPU7x's 64 MiB VMEM ceiling
+  # at D=4096 BF16.
+  cfg.tpu_config.ep_roe_reduce_block_size = 1792
   cfg.tpu_config.ep_chunk_dw_fp32 = False
   cfg.tpu_config.ep_scale_before_down_proj = True
   cfg.optimizer.implementation = "fused"
@@ -1064,6 +1014,11 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
       TpuAllToAllTokenDispatcher.Config
   ):
     dispatcher.fuse_route_score_backward = False
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags,
+      {"xla_latency_hiding_scheduler_rerun": "2"},
+      tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES,
+  )
   for name in _397B_4K_SCAN_DROPPED_FLAGS:
     cfg.libtpu_init_flags.pop(name, None)
   # Lower the SparseCore reduce-scatter offload floor from 250 KB to 64 KiB:
@@ -1084,8 +1039,7 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   balanced routing: every token's top-k experts are assigned round-robin, so
   no route passes the 1.05 capacity factor. This is the closest TorchTitan
   setting to MaxText's synthetic routing; for framework comparisons, not for
-  training. See `qwen35_moe_397b_4k_ep16_dropless_benchmark` for dropless EP
-  with the real router.
+  training.
 
   Measured on TPU7x-4x4x8 (128 chips) on `main`: 3.000 s/step (5,461
   tokens/s/chip, 24.85% MFU, 59.1 GiB HBM; 45.4 GiB / 24.80% MFU without

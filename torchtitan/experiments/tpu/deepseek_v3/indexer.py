@@ -104,7 +104,8 @@ class Indexer(Module):
     """Hidden state -> one shared ``index_head_dim`` key."""
     k_norm: LayerNorm.Config
     weights_proj: Linear.Config
-    """Hidden state -> one weight per indexer head."""
+    """Hidden state -> one weight per indexer head; ``with_indexer`` makes it
+    an FP32 ``CastLinear``."""
     rope: RoPE.Config
     """Non-interleaved (rotate-half) RoPE over the first ``rope.dim`` dims,
     unlike MLA's interleaved RoPE on its last dims (attention_mla.py:236-259)."""
@@ -218,11 +219,13 @@ def index_scores(
   """Index scores ``[B, S, S]`` from ``Indexer``'s projections, before any mask.
 
   ``score[b, t, s] = sum_h weights[b, t, h] * relu(q[b, t, h] . k[b, s])``
-  (MaxText attention_mla.py:300-428).
+  (MaxText attention_mla.py:300-428). The head sum is FP32, as MaxText's with
+  its FP32 head weights: BF16 scores (8-bit mantissa) tie near the k-th score,
+  and ``topk_mask`` then keeps the earliest tied keys.
   """
   with spmd.no_typecheck():
     logits = torch.einsum("bthd,bsd->btsh", q, k).relu()
-    return torch.einsum("btsh,bth->bts", logits, weights)
+    return torch.einsum("btsh,bth->bts", logits.float(), weights.float())
 
 
 # Float bit width -> (same-width int view, wider key dtype for _kth_largest).

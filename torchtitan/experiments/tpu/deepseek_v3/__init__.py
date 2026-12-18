@@ -18,7 +18,7 @@ from torchtitan.experiments.tpu.deepseek_v3.indexer import (
 )
 from torchtitan.experiments.tpu.deepseek_v3.infra.parallelize import parallelize_deepseekv3
 from torchtitan.experiments.tpu.deepseek_v3.model import TpuDeepSeekV3Config
-from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.linear import CastLinear, Linear
 from torchtitan.models.common.nn_modules import LayerNorm
 
 __all__ = [
@@ -194,10 +194,13 @@ def indexer_attention(
           eps=_INDEXER_K_NORM_EPS,
           param_init=_LAYER_NORM_INIT,
       ),
-      weights_proj=Linear.Config(
+      # FP32 head weights, as MaxText's (attention_mla.py:171-184), so the
+      # index scores are FP32 too (``index_scores``).
+      weights_proj=CastLinear.Config(
           in_features=attention.dim,
           out_features=num_index_heads,
           param_init=linear_init,
+          compute_dtype="float32",
       ),
       rope=derive(attention.rope, common_models.CosSinRoPE.Config),
       num_index_heads=num_index_heads,

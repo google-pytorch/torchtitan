@@ -354,6 +354,13 @@ class TestScanRematPolicy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "matched no op"):
             _run(_saving(ATTENTION_INNER_ATTENTION), extra=None)
 
+    def test_a_missing_indexer_mask_only_warns(self):
+        """V3.2 at sequences within the top-k builds no mask: a warning, not an error."""
+        want, _ = _run(_legacy)
+        with self.assertWarnsRegex(UserWarning, "attention.indexer_mask"):
+            got, _ = _run(_saving(ATTENTION_INDEXER_MASK))
+        self._check_same_grads(got, want)
+
     def test_refuses_an_unknown_save_region(self):
         with self.assertRaisesRegex(ValueError, "cannot save regions"):
             _run(_saving("feed_forward.w2"))

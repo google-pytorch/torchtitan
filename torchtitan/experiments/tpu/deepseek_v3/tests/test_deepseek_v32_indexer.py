@@ -141,6 +141,37 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
       want += weights[:, :, h, None] * (q[:, :, h] @ k.transpose(1, 2)).relu()
     torch.testing.assert_close(index_scores(q, k, weights), want)
 
+  def test_bf16_indexer_ranks_float32_scores(self):
+    # MaxText's head weights and head sum are FP32 (attention_mla.py:171-184).
+    # Here head 0 gives every key 256 and head 1 adds 0.25 * key: in BF16,
+    # whose values near 256 are 2 apart, keys 5-7 would tie and top-1 keep 5.
+    num_keys = 8
+    q = torch.eye(2).view(1, 1, 2, 2)
+    k = torch.stack(
+        [torch.full((num_keys,), 256.0), 0.25 * torch.arange(num_keys)], dim=-1
+    ).unsqueeze(0)
+    weights = torch.ones(1, 1, 2)
+    score = index_scores(
+        q.bfloat16(), k.bfloat16(), weights.bfloat16()
+    )
+    torch.testing.assert_close(
+        score, (256 + 0.25 * torch.arange(num_keys)).view(1, 1, -1),
+        rtol=0, atol=0,
+    )
+    top1 = dataclasses.replace(self.attention_config.indexer, topk=1).build()
+    allowed = torch.ones(1, 1, num_keys, dtype=torch.bool)
+    self.assertEqual(top1.topk_mask(score, allowed)[0, 0].nonzero().item(), 7)
+
+    # The head weights come out of the BF16 model in FP32.
+    indexer = self.attention.indexer.to(torch.bfloat16)
+    seq_len = 4
+    x = torch.randn(seq_len, self.attention_config.dim, dtype=torch.bfloat16)
+    q_latent = torch.randn(
+        seq_len, self.attention_config.q_lora_rank, dtype=torch.bfloat16
+    )
+    _, _, weights = indexer(x, q_latent)
+    self.assertEqual(weights.dtype, torch.float32)
+
   def test_refuses_context_parallel(self):
     config = config_registry.deepseek_v3_671b_proxy_scan()
     deepseek_v3_tpu.with_indexer(config.model)

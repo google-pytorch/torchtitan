@@ -1187,13 +1187,6 @@ class MoE(Module):
         #       expert_bias_E is updated outside the model in an optimizer step pre hook
         #       to work with gradient accumulation.
         self.load_balance_coeff = config.load_balance_coeff
-        if self.load_balance_coeff is not None and isinstance(
-            self.router.aux_loss, MoELoadBalanceAuxLoss
-        ):
-            raise ValueError(
-                "load_balance_coeff and router.aux_loss (MoELoadBalanceAuxLoss) "
-                "are mutually exclusive"
-            )
         if self.load_balance_coeff is not None:
             assert self.load_balance_coeff > 0.0
             self.register_buffer(

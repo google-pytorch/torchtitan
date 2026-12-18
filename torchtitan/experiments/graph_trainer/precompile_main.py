@@ -122,6 +122,15 @@ def _common_setup(config):
     model_config = copy.deepcopy(config.model)
     model_config.set_sharding_(config.parallelism)
     config.model = model_config
+    # Fork divergence: run model-config runtime hooks (update_from_config and
+    # MoELoadBalanceAuxLoss batch-size wiring) using the logical DP degree
+    # because precompile_main runs single-process (WORLD_SIZE may be 1).
+    from torchtitan.trainer import prepare_model_config
+
+    prepare_model_config(
+        config,
+        dp_degree=parallelism_context.dp_replicate * parallelism_context.dp_shard,
+    )
     if config.override.imports:
         apply_overrides(config.override, config)
     model_config = config.model

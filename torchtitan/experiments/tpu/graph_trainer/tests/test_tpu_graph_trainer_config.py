@@ -525,12 +525,17 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     )
 
     self.assertIsInstance(config.compile, TpuGraphTrainerCompileConfig)
-    self.assertTrue(config.compile.enable)
-    self.assertIn("model", config.compile.components)
-    self.assertEqual(config.compile.backend, "tpu")
+    self.assertEqual(
+        config.compile.backend,
+        "tpu",
+    )
     self.assertEqual(config.compile.pass_pipeline, "tpu")
     if isinstance(compile_config, GraphTrainerCompileConfig):
+      self.assertTrue(config.compile.enable)
+      self.assertIn("model", config.compile.components)
       self.assertEqual(config.compile.memory_policy, "full")
+    else:
+      self.assertFalse(config.compile.enable)
 
   @parameterized.parameters("jit", None)
   def test_plain_non_aot_modes_remain_available(self, mode) -> None:
@@ -1589,7 +1594,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
   _DSV3_SCAN_EP_SWITCHES = {
       "compile.use_scan_layers": True,
       "training.mixed_precision_reduce": "bfloat16",
-      "optimizer.implementation": "fused_opt_states_bf16",
+      "optim.optimizer.implementation": "fused_opt_states_bf16",
       "tpu_config.ep_transport": "ring_of_experts",
       "tpu_config.ep_capacity_factor": 2.0,
       "tpu_config.ep_token_chunks": 2,

@@ -209,6 +209,18 @@ class TpuCompileConfig(LocalCompileConfig):
       raise ValueError("Async TP requires 'model' in compile.components.")
     sync_compile_components(self)
 
+  def apply_model_compile(
+      self, model: Any, *, parallelism_context: Any = None
+  ) -> None:
+    """Applies block-level ``torch.compile`` when enabled for ``"model"``."""
+    from torchtitan.experiments.tpu.components.compile import apply_compile  # pylint: disable=g-import-not-at-top
+
+    apply_compile(
+        model,
+        compile_config=self,
+        parallelism_context=parallelism_context,
+    )
+
 
 @dataclasses.dataclass(kw_only=True, slots=True)
 class TpuTrainerCompileConfig(TpuCompileConfig):

@@ -194,19 +194,13 @@ def parallelize_hf_transformers(
     # carries an ``enable`` switch and per-component list upstream's
     # CompileConfig used to have (#4895 removed TransformerBlock compilation
     # from upstream).
-    compile_config = kwargs.get("compile_config")
-    if (
-        compile_config is not None
-        and getattr(compile_config, "enable", False)
-        and "model" in getattr(compile_config, "components", ())
-    ):
-        from torchtitan.experiments.tpu.components.compile import apply_compile
-
-        apply_compile(
-            model,
-            compile_config=compile_config,
-            parallelism_context=parallelism_context,
-        )
+    # TODO(#467): migrate remaining regular TPUTrainer recipes off per-block
+    # compile and remove this hook.
+    apply_model_compile = getattr(
+        kwargs.get("compile_config"), "apply_model_compile", None
+    )
+    if apply_model_compile is not None:
+        apply_model_compile(model, parallelism_context=parallelism_context)
 
     if skip_dp:  # the caller supplies its own data-parallel wrapping
         return model

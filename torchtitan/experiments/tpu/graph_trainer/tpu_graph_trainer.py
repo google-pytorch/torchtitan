@@ -621,7 +621,12 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 microbatch=microbatch,
                 global_valid_tokens=global_valid_tokens,
             )
-            return ForwardBackwardResult(loss.detach(), [dict(self.loss_metrics)])
+            return ForwardBackwardResult(
+                loss.detach(),
+                [
+                    {k: v.detach().clone() for k, v in self.loss_metrics.items()}
+                ],
+            )
 
     def optim_step(self) -> torch.Tensor:
         """Advance the schedule when the joint graph already applied AdamW."""
@@ -1064,6 +1069,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 f"{type(outputs).__name__})"
             )
         self.last_loss_metrics = outputs.loss_metrics
+        self.loss_metrics = (
+            outputs.loss_metrics
+            if isinstance(outputs.loss_metrics, dict)
+            else {}
+        )
         return outputs.loss
 
     def _trace_cache_key(
@@ -1295,6 +1305,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 loss=loss, grads=grads, routing_metrics=(), loss_metrics={}
             )
         self.last_loss_metrics = outputs.loss_metrics
+        self.loss_metrics = (
+            outputs.loss_metrics
+            if isinstance(outputs.loss_metrics, dict)
+            else {}
+        )
         if self._collect_moe_routing_metrics:
             set_moe_routing_metric_tensors([model], list(outputs.routing_metrics))
 
@@ -1410,6 +1425,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         outputs = self._pop_ep_load_stat_outputs(outputs)
         outputs = self._pop_ep_drop_stat_outputs(outputs)
         self.last_loss_metrics = outputs.loss_metrics
+        self.loss_metrics = (
+            outputs.loss_metrics
+            if isinstance(outputs.loss_metrics, dict)
+            else {}
+        )
         self._last_grad_norm = outputs.grad_norm
         if self._collect_moe_routing_metrics:
             set_moe_routing_metric_tensors([model], list(outputs.routing_metrics))
@@ -1540,9 +1560,12 @@ class TpuGraphTrainer(GraphTrainer):
                 values = {
                     name: getattr(source_compile, name) for name in names
                 }
-                if "enable" not in source_fields:
-                    # An upstream compile config has no ``enable``: when it
-                    # is present at all, upstream compiles.
+                if "enable" not in source_fields and isinstance(
+                    source_compile, GraphTrainerCompileConfig
+                ):
+                    # Upstream GraphTrainerCompileConfig has no ``enable``: when
+                    # present, it compiles. Plain LocalCompileConfig is always
+                    # present by default after #4895 and stays disabled here.
                     values["enable"] = True
                 # A generic GraphTrainer pipeline cannot lower a TPU graph.
                 values["pass_pipeline"] = "tpu"

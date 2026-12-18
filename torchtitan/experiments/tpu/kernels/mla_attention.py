@@ -22,8 +22,12 @@ half the bytes. ``wo`` and the Splash backward both read the dequantized o, so
 backward needs neither the BF16 o nor a Splash forward replay.
 """
 
+import math
+
 import jax
 from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import spmd_types as spmd
 import torch
@@ -33,6 +37,7 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INNER_ATTENTION,
     annotate_region,
 )
+from torchtitan.experiments.tpu.kernels import fp8_linear
 from torchtitan.experiments.tpu.kernels import fp8_scale
 from torchtitan.experiments.tpu.kernels import mla_splash
 
@@ -125,6 +130,83 @@ def dequantize_output(o_q: jax.Array, scale: jax.Array,
   return (o_heads.astype(dtype) * scale.astype(dtype)).reshape(b, s, v)
 
 
+def _requant_kernel(o_q_ref, scale_ref, expand_ref, x_q_ref, x_scale_ref,
+                    o_ref):
+  # One token block: o = bf16(e4m3 o_q * bf16 scale[t, h]) (what
+  # ``dequantize_output`` writes), kept in VMEM, then quantized per token row
+  # as ``fp8_linear.row_quantize`` does. o never goes to HBM.
+  # Per chunk of G heads, the scales are widened to the chunk's lanes on the
+  # MXU: [tm, G] @ 0/1 [G, G * 128]. Each output is one BF16 scale times 1
+  # plus zeros in FP32, so exact. (A per-head loop of lane broadcasts took
+  # 4.71 ms vs 1.80 ms for the XLA dequant + row quant it replaces at
+  # [8192, 16384] on v6e; this takes 1.32 ms.)
+  g = expand_ref.shape[0]
+  width = g * _V_HEAD_DIM
+  s = scale_ref[...].astype(jnp.bfloat16)
+  amax = jnp.zeros((o_ref.shape[0], 1), jnp.float32)
+  for c in range(o_ref.shape[1] // width):  # static
+    cols = slice(c * width, (c + 1) * width)
+    s_c = jnp.dot(s[:, c * g:(c + 1) * g], expand_ref[...],
+                  preferred_element_type=jnp.float32)
+    x = lax.bitcast_convert_type(o_q_ref[:, cols], SAVED_OUTPUT_DTYPE)
+    o_c = (x.astype(jnp.float32) * s_c).astype(jnp.bfloat16)
+    o_ref[:, cols] = o_c
+    amax = jnp.maximum(
+        amax, jnp.max(jnp.abs(o_c.astype(jnp.float32)), axis=1, keepdims=True))
+  x_scale = fp8_scale.scale_from_amax(amax, x_q_ref.dtype)
+  for c in range(o_ref.shape[1] // width):
+    cols = slice(c * width, (c + 1) * width)
+    x_q_ref[:, cols] = (o_ref[:, cols].astype(jnp.float32) / x_scale).astype(
+        x_q_ref.dtype)
+  x_scale_ref[...] = x_scale
+
+
+# Heads per MXU scale-widening chunk (2048 lanes at 128 per head).
+_REQUANT_HEADS_PER_CHUNK = 16
+# Rows per block: scratch o is [tile, H * 128] BF16 (4 MiB at 128 heads).
+_REQUANT_MAX_TILE = 128
+
+
+def requantize_output(o_q: jax.Array, scale: jax.Array,
+                      interpret: bool = False) -> tuple[jax.Array, jax.Array]:
+  """``row_quantize(dequantize_output(o_q, scale, bf16))`` in one Pallas pass.
+
+  ``o_q [B, S, H * 128]`` (int8 e4m3 bits) and ``scale [B, S, H, 1]`` -> e4m3
+  bits as int8 ``[B * S, H * 128]`` and the FP32 row scale ``[B * S, 1]``: what
+  an FP8 ``wo`` would compute from the BF16 o, without o in HBM (6 -> 2 bytes
+  per element moved). Same ops in the same order, so the same bits.
+  """
+  b, s, v = o_q.shape
+  heads = v // _V_HEAD_DIM
+  rows = b * s
+  tile_m = min(fp8_linear._row_tile_m(rows, v), _REQUANT_MAX_TILE)  # pylint: disable=protected-access
+  g = math.gcd(heads, _REQUANT_HEADS_PER_CHUNK)
+  expand = jnp.repeat(jnp.eye(g, dtype=jnp.bfloat16), _V_HEAD_DIM, axis=1)
+  x_q, x_scale = pl.pallas_call(
+      _requant_kernel,
+      grid=(pl.cdiv(rows, tile_m),),
+      in_specs=[
+          pl.BlockSpec((tile_m, v), lambda i: (i, 0)),
+          pl.BlockSpec((tile_m, heads), lambda i: (i, 0)),
+          pl.BlockSpec((g, g * _V_HEAD_DIM), lambda i: (0, 0)),
+      ],
+      out_specs=[
+          pl.BlockSpec((tile_m, v), lambda i: (i, 0)),
+          pl.BlockSpec((tile_m, 1), lambda i: (i, 0)),
+      ],
+      out_shape=[
+          jax.ShapeDtypeStruct((rows, v), fp8_linear.FWD_DTYPE),
+          jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+      ],
+      scratch_shapes=[pltpu.VMEM((tile_m, v), jnp.bfloat16)],
+      compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+      interpret=interpret,
+      name="mla_output_requant",
+  )(o_q.reshape(rows, v), scale.reshape(rows, heads).astype(jnp.float32),
+    expand)
+  return lax.bitcast_convert_type(x_q, jnp.int8), x_scale
+
+
 def _jax_mla_fwd_fp8_output(
     q: jax.Array, kv: jax.Array, k_pe: jax.Array, cos: jax.Array,
     sin: jax.Array, segment_ids: jax.Array, scale: float, block_q: int,
@@ -154,6 +236,11 @@ def _jax_mla_output(q: jax.Array, kv: jax.Array, k_pe: jax.Array,
   return dequantize_output(o_q, o_scale, q.dtype)
 
 
+def _jax_mla_output_requant(o_q: jax.Array,
+                            o_scale: jax.Array) -> tuple[jax.Array, jax.Array]:
+  return requantize_output(o_q, o_scale)
+
+
 def _jax_mla_bwd_fp8_output(
     q: jax.Array, kv: jax.Array, k_pe: jax.Array, cos: jax.Array,
     sin: jax.Array, segment_ids: jax.Array, o_q: jax.Array,
@@ -175,6 +262,11 @@ mla_attn_fp8_output_op: torch._library.custom_ops.CustomOpDef = pallas.jax_op(
 # the saved e4m3 o rather than storing its BF16 output for ``wo``.
 mla_output_op: torch._library.custom_ops.CustomOpDef = pallas.jax_op(
     "pallas::mla_splash_attn_output", _jax_mla_output
+)
+# ``wo``'s FP8 input straight from the saved e4m3 o (``requantize_output``).
+# No autograd: dx reaches ``wo``'s BF16 input, ``mla_output_op``'s output.
+mla_output_requant_op: torch._library.custom_ops.CustomOpDef = pallas.jax_op(
+    "pallas::mla_splash_attn_output_requant", _jax_mla_output_requant
 )
 mla_attn_op_backward_fp8_output: torch._library.custom_ops.CustomOpDef = (
     pallas.jax_op("pallas::mla_splash_attn_bwd_fp8_output",
@@ -240,14 +332,21 @@ def mla_attention(
     mask_bits: torch.Tensor | None = None,
     save_output_fp8: bool = False,
     fused_output_quant: bool = False,
-) -> torch.Tensor:
+    requantize_output: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
   """MLA attention on unsplit projections; see the module docstring.
 
   ``fused_output_quant`` (with ``save_output_fp8``): the Splash forward's
   epilogue writes the e4m3 o and its scales, so no BF16 o reaches HBM.
+
+  ``requantize_output`` (needs ``save_output_fp8``): returns ``(o, o_rq, s)``,
+  o's per-token e4m3 requantization for an FP8 ``wo`` (``requantize_output``
+  above). Only o's gradient is then used, so XLA drops its dequantize.
   """
   if mask_bits is not None and save_output_fp8:
     raise ValueError("mask_bits needs save_output_fp8=False")
+  if requantize_output and not save_output_fp8:
+    raise ValueError("requantize_output needs save_output_fp8")
   tiles = mla_splash.forward_tiles(
       q.shape[1], kv.shape[-1] // 256, k_pe.shape[-1])
   q, kv, k_pe, cos, sin, segment_ids = (
@@ -266,11 +365,14 @@ def mla_attention(
         q_const, kv_const, k_pe_const, cos, sin, segment_ids, scale, *tiles,
         fused_output_quant)
   # Outside the region: backward reruns this dequantize instead of saving it.
-  return mla_output_op(
+  o = mla_output_op(
       q, kv, k_pe, cos, sin, segment_ids, o_q, o_scale, lse, scale)
+  if not requantize_output:
+    return o
+  return (o, *mla_output_requant_op(o_q, o_scale))
 
 
 __all__ = [
     "dequantize_output", "mla_attention", "pack_mask_bits", "quantize_output",
-    "rope_pair_tables",
+    "requantize_output", "rope_pair_tables",
 ]

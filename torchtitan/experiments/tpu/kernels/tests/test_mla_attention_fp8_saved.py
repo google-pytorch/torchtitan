@@ -97,6 +97,31 @@ class MlaAttentionFp8SavedTest(absltest.TestCase):
       self.assertEqual(x.dtype, ref.dtype, msg=name)
       self.assertTrue(bool(jnp.array_equal(x, ref)), msg=name)
 
+  def test_requantize_output_matches_dequantize_then_row_quantize(self):
+    # One pass gives wo the exact FP8 input (values and row scales) that
+    # dequantize_output + fp8_linear.row_quantize give. 400 rows: three full
+    # 128-row blocks (_REQUANT_MAX_TILE) and a partial one. Head magnitudes
+    # differ by up to 2**12, so the row max comes from different heads in
+    # different rows.
+    from torchtitan.experiments.tpu.kernels import fp8_linear  # pylint: disable=g-import-not-at-top
+    b, s, heads = 2, 200, 32  # 2 chunks of 16 heads in the kernel
+    k1, k2 = jax.random.split(jax.random.key(0))
+    o = jax.random.normal(k1, (b, s, heads, 128), jnp.float32)
+    mag = 2.0 ** jax.random.randint(k2, (b, s, heads, 1), -6, 7)
+    o = (o * mag).reshape(b, s, heads * 128).astype(jnp.bfloat16)
+    o_q, o_scale = mla_attention.quantize_output(o)
+    x_q, x_scale = mla_attention.requantize_output(o_q, o_scale, interpret=True)
+    ref_q, ref_scale = fp8_linear.row_quantize(
+        mla_attention.dequantize_output(o_q, o_scale, jnp.bfloat16).reshape(
+            b * s, -1),
+        fp8_linear.FWD_DTYPE, interpret=True)
+    self.assertEqual(x_q.dtype, jnp.int8)
+    self.assertEqual(x_q.shape, (b * s, heads * 128))
+    self.assertEqual(x_scale.shape, (b * s, 1))
+    self.assertTrue(bool(jnp.array_equal(x_scale, ref_scale)))
+    self.assertTrue(bool(jnp.array_equal(
+        x_q, jax.lax.bitcast_convert_type(ref_q, jnp.int8))))
+
 
 if __name__ == "__main__":
   absltest.main()

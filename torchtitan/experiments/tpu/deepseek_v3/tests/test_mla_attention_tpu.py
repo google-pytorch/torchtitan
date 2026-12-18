@@ -16,6 +16,7 @@ from torchtitan.config import derive
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 from torchtitan.experiments.tpu.deepseek_v3.mla_attention import TpuMLAAttention
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
+from torchtitan.experiments.tpu.kernels import fp8_linear
 from torchtitan.experiments.tpu.kernels import mla_attention as mla_kernels
 from torchtitan.experiments.tpu.testing import base_device_test
 from torchtitan.models.common.attention import segment_ids_from_positions
@@ -26,6 +27,36 @@ from torchtitan.models.deepseek_v3 import make_mla_attention_config
 # error in the scale or the rope shows: a 1.5x scale error moves the output by
 # 39% here, by 3% at std 0.02.
 _LINEAR_INIT = {"weight": partial(nn.init.trunc_normal_, std=0.1)}
+
+
+def _mla_config(seq_len: int, dim: int):
+  """DeepSeek-V3's head dims (nope = v = 128, Dr = 64) and yarn rope, so the
+  softmax scale carries the mscale correction; small dim and ranks."""
+  return make_mla_attention_config(
+      layer_id=0,
+      dim=dim,
+      n_heads=2,
+      q_lora_rank=128,
+      kv_lora_rank=128,
+      qk_nope_head_dim=128,
+      qk_rope_head_dim=64,
+      v_head_dim=128,
+      mscale=0.70,
+      attn_backend="sdpa",
+      linear_init=_LINEAR_INIT,
+      norm_init={"weight": nn.init.ones_},
+      depth_init=lambda layer_id: _LINEAR_INIT,
+      rope=ComplexRoPE.Config(
+          dim=64,
+          max_context_length=seq_len,
+          theta=10000.0,
+          scaling="yarn",
+          rope_factor=40.0,
+          beta_fast=32.0,
+          beta_slow=1.0,
+          original_seq_len=4096,
+      ),
+  )
 
 
 class TpuMLAAttentionTest(base_device_test.BaseAcceleratorDeviceTest):
@@ -58,33 +89,7 @@ class TpuMLAAttentionTest(base_device_test.BaseAcceleratorDeviceTest):
     if self.accelerator_device_type != device_type.AcceleratorDeviceType.TPU:
       self.skipTest("The MLA Splash kernel only runs on TPU.")
     batch, seq_len, dim = 2, 256, 256
-    # DeepSeek-V3's head dims (nope = v = 128, Dr = 64) and yarn rope, so the
-    # softmax scale carries the mscale correction; small dim and ranks.
-    config = make_mla_attention_config(
-        layer_id=0,
-        dim=dim,
-        n_heads=2,
-        q_lora_rank=128,
-        kv_lora_rank=128,
-        qk_nope_head_dim=128,
-        qk_rope_head_dim=64,
-        v_head_dim=128,
-        mscale=0.70,
-        attn_backend="sdpa",
-        linear_init=_LINEAR_INIT,
-        norm_init={"weight": nn.init.ones_},
-        depth_init=lambda layer_id: _LINEAR_INIT,
-        rope=ComplexRoPE.Config(
-            dim=64,
-            max_context_length=seq_len,
-            theta=10000.0,
-            scaling="yarn",
-            rope_factor=40.0,
-            beta_fast=32.0,
-            beta_slow=1.0,
-            original_seq_len=4096,
-        ),
-    )
+    config = _mla_config(seq_len, dim)
     attention_cpu = config.build()
     attention_cpu.init_states(buffer_device=torch.device("cpu"))
     if fused_output_quant:
@@ -138,6 +143,60 @@ class TpuMLAAttentionTest(base_device_test.BaseAcceleratorDeviceTest):
           p_device.grad, p_cpu.grad, max_rel_error,
           f"TpuMLAAttention param grad ({name})",
       )
+
+  def test_requant_output_matches_wo_quantizing_o(self):
+    """``requant_output`` gives the FP8 ``wo`` the bits it would make from the
+    dequantized o itself: bitwise the same output and gradients."""
+    if self.accelerator_device_type != device_type.AcceleratorDeviceType.TPU:
+      self.skipTest("The MLA Splash kernel only runs on TPU.")
+    batch, seq_len, dim = 2, 256, 256
+    config = fp8_linear.convert_linears(
+        _mla_config(seq_len, dim), fp8_grad_weight=True
+    )
+    positions = torch.arange(seq_len).repeat(batch)
+    segment_ids = segment_ids_from_positions(positions)
+    # BF16 activations, as in training: the requant kernel's o is BF16.
+    x_cpu = torch.randn(batch * seq_len, dim, dtype=torch.bfloat16)
+    grad_out = torch.randn(batch * seq_len, dim, dtype=torch.bfloat16)
+    requant_op = mla_kernels.mla_output_requant_op
+    xq_op = fp8_linear._fp8_linear_xq_op  # pylint: disable=protected-access
+    results, state = [], None
+    for requant_output in (False, True):
+      attention = derive(
+          config,
+          TpuMLAAttention.Config,
+          save_output_fp8=True,
+          requant_output=requant_output,
+      ).build()
+      attention.init_states(buffer_device=torch.device("cpu"))
+      if state is None:
+        state = attention.state_dict()
+      attention.load_state_dict(state)
+      attention.to(self.accelerator_device)
+      for param in attention.parameters():  # BF16 weights; rope buffers stay
+        param.data = param.data.to(torch.bfloat16)
+      x = x_cpu.to(self.accelerator_device).requires_grad_()
+      with set_unflatten_seq_len(seq_len), mock.patch.object(
+          mla_kernels, "mla_output_requant_op", wraps=requant_op
+      ) as requant_spy, mock.patch.object(
+          fp8_linear, "_fp8_linear_xq_op", wraps=xq_op
+      ) as xq_spy:
+        out = attention(
+            x,
+            None,
+            positions.to(self.accelerator_device),
+            segment_ids.to(self.accelerator_device),
+        )
+        out.backward(grad_out.to(self.accelerator_device))
+      # Fails if the flag is dropped: both paths give the same bits.
+      self.assertEqual(requant_spy.called, requant_output)
+      self.assertEqual(xq_spy.called, requant_output)
+      results.append(
+          [out.cpu(), x.grad.cpu()]
+          + [p.grad.cpu() for p in attention.parameters()]
+      )
+    for want, got in zip(*results):
+      torch.testing.assert_close(got, want, rtol=0, atol=0)
 
   def _check_relative_l2(
       self,

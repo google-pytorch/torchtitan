@@ -315,6 +315,36 @@ class Fp8LinearTest(base_device_test.BaseAcceleratorDeviceTest):
             atol=0,
         )
 
+    def test_x_quantized_matches_quantizing_the_input(self):
+        """``x_quantized`` = the forward's own row quantization of x: same y,
+        dx and dw as the module quantizing x itself."""
+        x, w = self._inputs(lead=(128,))
+        device = self.accelerator_device
+        dy = torch.randn(128, 384, dtype=torch.bfloat16).to(device)
+        module = fp8_linear.TpuFp8Linear(
+            fp8_linear.TpuFp8Linear.Config(
+                in_features=256, out_features=384, fp8_grad_weight=True
+            )
+        ).to(device)
+        with torch.no_grad():
+            module.weight.copy_(w.to(device))
+        _, x_q, x_scale, _, _ = fp8_linear._fp8_linear_op(
+            x.to(device), w.to(device)
+        )
+        outs = []
+        for x_quantized in (None, (x_q, x_scale)):
+            module.zero_grad()
+            x_dev = x.to(device).requires_grad_()
+            y = module(x_dev, x_quantized=x_quantized)
+            (dx,) = torch.autograd.grad(y, (x_dev,), dy, retain_graph=True)
+            y.backward(dy)
+            outs.append((y.cpu(), dx.cpu(), module.weight.grad.cpu()))
+        for name, want, got in zip(("y", "dx", "dw"), *outs):
+            torch.testing.assert_close(got, want, rtol=0, atol=0, msg=name)
+        # The forward reads x_quantized, not x: doubled row scales double y.
+        y2 = module(x.to(device), x_quantized=(x_q, x_scale * 2))
+        torch.testing.assert_close(y2.cpu(), outs[0][0] * 2, rtol=0, atol=0)
+
 
 class ConvertLinearsTest(absltest.TestCase):
 

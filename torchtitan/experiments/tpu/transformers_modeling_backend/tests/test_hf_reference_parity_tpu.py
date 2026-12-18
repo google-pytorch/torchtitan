@@ -91,7 +91,7 @@ def one_step_vs_reference(config_args: list[str], device: torch.device) -> dict:
   valid = microbatch.num_valid_tokens
   batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
   tokens, labels, extra = wrapper.preprocess_inputs(
-      batch, parallelism_context=trainer.parallel_dims, parallelism=config.parallelism
+      batch, parallelism_context=trainer.parallelism_context, parallelism=config.parallelism
   )
   if valid is None:
     valid = (labels != IGNORE_INDEX).sum()

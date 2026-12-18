@@ -235,14 +235,11 @@ class FluxTrainer(Trainer):
         *,
         t5_model,
         clip_model,
-        parallelism_context=None,
-        parallel_dims=None,
+        parallelism_context,
         training,
         parallelism=None,
         symm_mem_scope=None,
     ):
-        if parallelism_context is None:
-            parallelism_context = parallel_dims
         dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
         if getattr(parallelism, "use_simple_fsdp", False):
             dp_mode = (

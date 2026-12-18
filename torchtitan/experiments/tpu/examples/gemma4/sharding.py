@@ -112,17 +112,11 @@ def _set_gemma4_layer_sharding(
             enable_sp=enable_sp,
         )
         moe_in_layout = (
-            (
-                dense_sequence_parallel_placement()
-                if enable_sp
-                else dense_activation_placement(tp=spmd.I, cp=spmd.S(0))
-            )
+            dense_sequence_parallel_placement()
             if enable_ep
             else dense_activation_placement(tp=spmd.R, cp=spmd.S(0))
         )
-        moe_norm_weight_tp = (
-            (spmd.R if enable_sp else spmd.I) if enable_ep else spmd.R
-        )
+        moe_norm_weight_tp = spmd.R
         if layer_cfg.moe.pre_feedforward_layernorm_2 is not None:
             layer_cfg.moe.pre_feedforward_layernorm_2.sharding_config = (
                 ShardingConfig(

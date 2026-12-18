@@ -11,7 +11,7 @@ import torch  # isort: skip
 import spmd_types as spmd
 
 from torchtitan.config.override import apply_overrides, OverrideConfig
-from torchtitan.distributed.parallel_dims import MeshAxisName
+from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.experiments.tpu.components.grouped_experts import (
     _native_weight_sharding,
     _transpose_last_two_dims,
@@ -196,7 +196,7 @@ def test_graph_trainer_parallelize_forwards_to_the_graph_trainer():
     training = SimpleNamespace(
         mixed_precision_param="bfloat16", mixed_precision_reduce="float32"
     )
-    parallel_dims = SimpleNamespace(dp_shard=1, cp=1, ep_enabled=False)
+    parallelism_context = SimpleNamespace(dp_shard=1, cp=1, ep_enabled=False)
 
     with patch.object(
         graph_trainer_qwen3,
@@ -206,7 +206,7 @@ def test_graph_trainer_parallelize_forwards_to_the_graph_trainer():
         result = graph_trainer_qwen3.parallelize_qwen3(
             model,
             training=training,
-            parallel_dims=parallel_dims,
+            parallelism_context=parallelism_context,
             marker="forwarded",
         )
 
@@ -214,7 +214,7 @@ def test_graph_trainer_parallelize_forwards_to_the_graph_trainer():
     delegate.assert_called_once_with(
         model,
         training=training,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         marker="forwarded",
     )
 

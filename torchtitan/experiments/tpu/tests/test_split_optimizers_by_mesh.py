@@ -348,7 +348,7 @@ class TpuEnginesSplitOptimizersTest(_FakeTwoRankTestCase):
             training=config.training,
         )
         engine.model_parts = [model]
-        engine.parallel_dims = mock.sentinel.parallel_dims
+        engine.parallelism_context = mock.sentinel.parallelism_context
         engine.pp_has_last_stage = True
         engine.model_cls = types.SimpleNamespace(
             _register_optimizer_hooks=model_hook
@@ -357,7 +357,7 @@ class TpuEnginesSplitOptimizersTest(_FakeTwoRankTestCase):
         engine._initialize_optim()
 
         model_hook.assert_called_once_with(
-            optimizers, [model], mock.sentinel.parallel_dims
+            optimizers, [model], mock.sentinel.parallelism_context
         )
         self.assertEqual(groups_seen_by_model_hook, [1])
         self.assertEqual(groups_at_lr_scheduler_build, [2])

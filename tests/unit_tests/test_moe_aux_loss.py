@@ -232,11 +232,11 @@ def test_aux_loss_reduction_rejects_token_sharding(meshes, ep_enabled):
     model = nn.ModuleDict(
         {"aux": _global_aux_loss_config().build()}
     )
-    parallel_dims = SimpleNamespace(
+    parallelism_context = SimpleNamespace(
         get_optional_mesh=meshes.get, ep_enabled=ep_enabled
     )
     with pytest.raises(NotImplementedError, match="context parallelism"):
-        moe_module.configure_moe_aux_loss_reduction(model, parallel_dims)
+        moe_module.configure_moe_aux_loss_reduction(model, parallelism_context)
 
 
 def test_aux_loss_reduction_allows_tp_without_ep():
@@ -244,10 +244,10 @@ def test_aux_loss_reduction_allows_tp_without_ep():
     model = nn.ModuleDict(
         {"aux": _global_aux_loss_config().build()}
     )
-    parallel_dims = SimpleNamespace(
+    parallelism_context = SimpleNamespace(
         get_optional_mesh={"tp": object()}.get, ep_enabled=False
     )
-    moe_module.configure_moe_aux_loss_reduction(model, parallel_dims)
+    moe_module.configure_moe_aux_loss_reduction(model, parallelism_context)
     assert model["aux"].tp_mesh is None
 
 

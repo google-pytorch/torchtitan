@@ -83,8 +83,7 @@ def _wrap_flex_kernel_cp(model: nn.Module, cp_mesh: DeviceMesh) -> None:
 def parallelize_hf_transformers(
     model: nn.Module,
     *,
-    parallelism_context: ParallelismContext | None = None,
-    parallel_dims: ParallelismContext | None = None,
+    parallelism_context: ParallelismContext,
     training: TrainingConfig,
     parallelism: ParallelismConfig,
     ac_config: ActivationCheckpointingConfig,
@@ -111,9 +110,6 @@ def parallelize_hf_transformers(
     # group_size" from the balancer -- this is a CP+ptrr constraint, independent
     # of PP.
 
-    if parallelism_context is None:
-        assert parallel_dims is not None
-        parallelism_context = parallel_dims
     # 0. Un-tie embedding/lm_head weights for FSDP compatibility.
     # Some models (Gemma4) share the embedding and lm_head weight
     # (tie_word_embeddings=True). FSDP2 cannot handle parameters shared

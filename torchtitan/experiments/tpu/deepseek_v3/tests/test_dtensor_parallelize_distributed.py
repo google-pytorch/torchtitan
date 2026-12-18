@@ -8,7 +8,7 @@ from torchtitan.distributed.activation_checkpoint import SelectiveAC
 from torchtitan.config.configs import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.experiments.tpu.tpu_job_config import TpuTrainerCompileConfig
-from torchtitan.distributed.parallel_dims import ParallelDims
+from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
 from torchtitan.experiments.tpu.distributed import distributed
 from torchtitan.experiments.tpu.testing import test_utils
@@ -57,7 +57,7 @@ def _verify_dtensor_deepseek_v3_non_moe_tp_forward_worker(
   # Apply histc CPU workaround in worker process. Doesn't propagate from parent.
   use_cpu_safe_histc_patch()
 
-  parallel_dims = ParallelDims(
+  parallelism_context = ParallelismContext(
       dp_shard=1,
       dp_replicate=1,
       cp=1,
@@ -74,7 +74,7 @@ def _verify_dtensor_deepseek_v3_non_moe_tp_forward_worker(
         ac_config=SelectiveAC.Config(),
         compile_config=TpuTrainerCompileConfig(enable=False),
         dump_folder="",
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         parallelism=ParallelismConfig(tensor_parallel_degree=world_size),
         training=TrainingConfig(),
     )
@@ -87,7 +87,7 @@ def _verify_dtensor_deepseek_v3_non_moe_tp_forward_worker(
       model_class=DeepSeekV3Model,
       model_args=_get_deepseek_v3_model_config(),
       parallelism_func=apply_tp_wrapper,
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       input_distribution=InputDistribution.REPLICATE,
       use_meta_init=True,
   )
@@ -102,7 +102,7 @@ def _verify_dtensor_deepseek_v3_tp_backward_worker(
   # Apply histc CPU workaround in worker process. Doesn't propagate from parent.
   use_cpu_safe_histc_patch()
 
-  parallel_dims = ParallelDims(
+  parallelism_context = ParallelismContext(
       dp_shard=1,
       dp_replicate=1,
       cp=1,
@@ -119,7 +119,7 @@ def _verify_dtensor_deepseek_v3_tp_backward_worker(
         ac_config=SelectiveAC.Config(),
         compile_config=TpuTrainerCompileConfig(enable=False),
         dump_folder="",
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         parallelism=ParallelismConfig(tensor_parallel_degree=world_size),
         training=TrainingConfig(),
     )
@@ -132,7 +132,7 @@ def _verify_dtensor_deepseek_v3_tp_backward_worker(
       model_class=DeepSeekV3Model,
       model_args=_get_deepseek_v3_model_config(),
       parallelism_func=apply_tp_wrapper,
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       input_distribution=InputDistribution.REPLICATE,
       use_meta_init=True,
   )
@@ -159,7 +159,7 @@ def _verify_dtensor_deepseek_v3_fsdp_training_loop_worker(
   # Apply histc CPU workaround in worker process. Doesn't propagate from parent.
   use_cpu_safe_histc_patch()
 
-  parallel_dims = ParallelDims(
+  parallelism_context = ParallelismContext(
       dp_shard=world_size,
       dp_replicate=1,
       cp=1,
@@ -175,7 +175,7 @@ def _verify_dtensor_deepseek_v3_fsdp_training_loop_worker(
         ac_config=SelectiveAC.Config(),
         compile_config=TpuTrainerCompileConfig(enable=False),
         dump_folder="",
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         parallelism=ParallelismConfig(data_parallel_shard_degree=world_size),
         training=TrainingConfig(),
     )
@@ -188,7 +188,7 @@ def _verify_dtensor_deepseek_v3_fsdp_training_loop_worker(
       model_class=DeepSeekV3Model,
       model_args=_get_deepseek_v3_model_config(),
       parallelism_func=apply_fsdp_wrapper,
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       input_distribution=InputDistribution.SPLIT_BATCH,
       use_meta_init=True,
   )

@@ -404,8 +404,7 @@ class Qwen35Model(MultimodalModel):
     def parallelize(
         self,
         *,
-        parallelism_context: ParallelismContext | None = None,
-        parallel_dims: ParallelismContext | None = None,
+        parallelism_context: ParallelismContext,
         training: TrainingConfig,
         parallelism: ParallelismConfig,
         compile_config: LocalCompileConfig,
@@ -413,9 +412,6 @@ class Qwen35Model(MultimodalModel):
         dump_folder: str,
         skip_dp: bool = False,
     ) -> Qwen35Model:
-        if parallelism_context is None:
-            assert parallel_dims is not None
-            parallelism_context = parallel_dims
         if parallelism_context.cp_enabled:
             raise NotImplementedError(
                 "Context Parallel is not yet supported for Qwen3.5. "
@@ -437,8 +433,7 @@ class Qwen35Model(MultimodalModel):
         self,
         input_dict: dict[str, Any],
         *,
-        parallelism_context: ParallelismContext | None = None,
-        parallel_dims: ParallelismContext | None = None,
+        parallelism_context: ParallelismContext,
         parallelism: ParallelismConfig,
         max_num_documents: int | None = None,
         max_context_length: int | None = None,
@@ -446,9 +441,6 @@ class Qwen35Model(MultimodalModel):
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
         """Build masks, CP-shard, SPMD-wrap (+ deltanet annotation), and return."""
         del kwargs
-        if parallelism_context is None:
-            assert parallel_dims is not None
-            parallelism_context = parallel_dims
         padding_mask = input_dict.get("padding_mask", None)
 
         # Attention masks are built from the 1D ``positions``.

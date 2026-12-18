@@ -570,9 +570,7 @@ def get_transformer_block_buckets(model) -> list[list[str] | str]:
 
 
 def get_simple_fsdp_mesh(
-    parallelism_context: ParallelismContext | None = None,
-    *,
-    parallel_dims: ParallelismContext | None = None,
+    parallelism_context: ParallelismContext,
 ) -> DeviceMesh:
     """Return the flattened DP-shard/CP mesh used by SimpleFSDP.
 
@@ -580,9 +578,7 @@ def get_simple_fsdp_mesh(
     included) into one ``fsdp`` axis. ``DeviceMesh._flatten`` returns the
     existing mesh when called again with the same dims and name.
     """
-    ctx = parallelism_context if parallelism_context is not None else parallel_dims
-    assert ctx is not None
-    fsdp_mesh = ctx.get_optional_mesh(
+    fsdp_mesh = parallelism_context.get_optional_mesh(
         ["dp_shard", "cp"], include_singleton_axes=True
     )
     assert fsdp_mesh is not None
@@ -592,8 +588,7 @@ def get_simple_fsdp_mesh(
 def apply_simple_fsdp(
     model: nn.Module,
     *,
-    parallelism_context: ParallelismContext | None = None,
-    parallel_dims: ParallelismContext | None = None,
+    parallelism_context: ParallelismContext,
     training: TrainingConfig,
 ) -> nn.Module:
     """Wrap the model (and any MoE experts) with graph_trainer's simple_fsdp.
@@ -603,9 +598,6 @@ def apply_simple_fsdp(
 
     A submodule can carry ``_fsdp_shard_dim`` to be sharded on a different axis.
     """
-    if parallelism_context is None:
-        assert parallel_dims is not None
-        parallelism_context = parallel_dims
     fsdp_mesh = get_simple_fsdp_mesh(parallelism_context)
 
     if parallelism_context.dp_replicate_enabled:

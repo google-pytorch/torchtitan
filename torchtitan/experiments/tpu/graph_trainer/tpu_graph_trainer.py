@@ -71,6 +71,7 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     construct_tpu_transform_passes,
     register as register_tpu_pipeline,
 )
+from torchtitan.experiments.tpu.profiling.step_marker import training_step_marker
 from torchtitan.experiments.tpu.tpu_job_config import (
     align_model_context_length,
     TPUTrainerConfig,
@@ -341,9 +342,9 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             )
 
             register_parallel_meshes(
-                self.parallel_dims.world_mesh,
-                self.parallel_dims._global_meshes,
-                self.parallel_dims._single_axis_meshes,
+                self.parallelism_context.world_mesh,
+                self.parallelism_context._global_meshes,
+                self.parallelism_context._single_axis_meshes,
             )
         self._optimizer_in_graph = config.compile.optimizer_compile == "in_graph"
         self._optimizer_separate_graph = (
@@ -739,10 +740,10 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             # Without that split, tp ranks would hold the same tokens and must
             # not be summed; drop stats only exist under EP. pp stages hold
             # different layers and are not summed.
-            loss_mesh = self.parallel_dims.get_optional_mesh("loss")
+            loss_mesh = self.parallelism_context.get_optional_mesh("loss")
             tp_mesh = (
-                self.parallel_dims.get_optional_mesh("tp")
-                if self.parallel_dims.ep_enabled
+                self.parallelism_context.get_optional_mesh("tp")
+                if self.parallelism_context.ep_enabled
                 else None
             )
             local_counts = local_L2.detach().to(torch.int64)
@@ -831,10 +832,10 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             # Every EP rank sees its own experts' load, so the max spans the
             # same ranks as the drop-stat sum (see _maybe_log_ep_drop_stats).
             # Row counts fit int32, a safe all-reduce max on every backend.
-            loss_mesh = self.parallel_dims.get_optional_mesh("loss")
+            loss_mesh = self.parallelism_context.get_optional_mesh("loss")
             tp_mesh = (
-                self.parallel_dims.get_optional_mesh("tp")
-                if self.parallel_dims.ep_enabled
+                self.parallelism_context.get_optional_mesh("tp")
+                if self.parallelism_context.ep_enabled
                 else None
             )
             global_L2 = (
@@ -953,7 +954,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 "into the cached graph, and an untagged custom loss would reuse "
                 "the graph cached for another loss function"
             )
-        if self.parallel_dims.pp_enabled or self.config.compile.mode != "aot_fx_trace":
+        if self.parallelism_context.pp_enabled or self.config.compile.mode != "aot_fx_trace":
             raise NotImplementedError(
                 "forward_step needs compile.mode=aot_fx_trace without pipeline parallelism"
             )
@@ -1026,7 +1027,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             fwd_fn = make_fwd_step(model, loss_fn)
             with (
                 dist_utils.get_spmd_context(
-                    parallel_dims=self.parallel_dims,
+                    parallelism_context=self.parallelism_context,
                     spmd_typechecking=False,
                 ),
                 _forward_only_trace_mode(model),
@@ -1051,7 +1052,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 )
             self._cache_active_trace(cache_key)
         with dist_utils.get_spmd_context(
-            parallel_dims=self.parallel_dims,
+            parallelism_context=self.parallelism_context,
             spmd_typechecking=self.config.debug.spmd_typechecking,
         ):
             outputs = run_traced(self._traced_step, module=model)(
@@ -1228,7 +1229,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 # Unlike upstream's GraphTrainingEngine, tracing honors
                 # `debug.spmd_typechecking`, like the traced run below.
                 with dist_utils.get_spmd_context(
-                    parallel_dims=self.parallel_dims,
+                    parallelism_context=self.parallelism_context,
                     spmd_typechecking=self.config.debug.spmd_typechecking,
                 ):
                     self._traced_step = minimal_fx_tracer(
@@ -1269,7 +1270,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 )
             self._cache_active_trace(cache_key)
         with dist_utils.get_spmd_context(
-            parallel_dims=self.parallel_dims,
+            parallelism_context=self.parallelism_context,
             spmd_typechecking=self.config.debug.spmd_typechecking,
         ):
             outputs = run_traced(self._traced_step, module=model)(
@@ -1338,7 +1339,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             )
         self.ntokens_seen += (
             self.config.training.num_tokens_per_microbatch_per_dp_rank
-            // self.parallel_dims.cp
+            // self.parallelism_context.cp
         )
 
         cache_key = self._trace_cache_key(
@@ -1370,7 +1371,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 fwd_bwd_adamw = _with_ep_load_stat_outputs(fwd_bwd_adamw, model)
 
             with dist_utils.get_spmd_context(
-                parallel_dims=self.parallel_dims,
+                parallelism_context=self.parallelism_context,
                 spmd_typechecking=self.config.debug.spmd_typechecking,
             ):
                 self._traced_step = minimal_fx_tracer(
@@ -1395,7 +1396,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             self._cache_active_trace(cache_key)
 
         with dist_utils.get_spmd_context(
-            parallel_dims=self.parallel_dims,
+            parallelism_context=self.parallelism_context,
             spmd_typechecking=self.config.debug.spmd_typechecking,
         ):
             outputs = run_traced(self._traced_step, module=model)(
@@ -1647,7 +1648,8 @@ class TpuGraphTrainer(GraphTrainer):
 
     def train_step(self, data_iterator: Iterator[TrainingMicrobatch]) -> None:
         goodput.record_step_start(self.engine.num_completed_steps + 1)
-        super().train_step(data_iterator)
+        with training_step_marker(self.engine.num_completed_steps + 1):
+            super().train_step(data_iterator)
         if self._mfu_benchmark is not None:
             self._mfu_benchmark.record(
                 self.engine.num_completed_steps, self.engine.ntokens_seen

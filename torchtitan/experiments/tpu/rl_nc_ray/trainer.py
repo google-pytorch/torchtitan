@@ -214,9 +214,9 @@ class RayTPUPolicyTrainer(PolicyTrainer):
             with titan_utils.set_default_dtype(TORCH_DTYPE_MAP[config.training.dtype]):
                 model = model_config.build()
 
-        skip_dp_val = (target_device == "cpu" or not self.parallel_dims.dp_enabled)
+        skip_dp_val = (target_device == "cpu" or not self.parallelism_context.dp_enabled)
         model = model.parallelize(
-            parallel_dims=self.parallel_dims,
+            parallelism_context=self.parallelism_context,
             training=config.training,
             parallelism=config.parallelism,
             compile_config=self.compile_config,

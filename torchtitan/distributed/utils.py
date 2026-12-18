@@ -752,15 +752,13 @@ def _clip_grad_norm_with_ep(
 def get_spmd_context(
     *,
     parallelism_context: ParallelismContext | None = None,
-    parallel_dims: ParallelismContext | None = None,
     typechecking: bool = False,
     spmd_typechecking: bool | None = None,
 ):
-    ctx = parallelism_context if parallelism_context is not None else parallel_dims
-    if ctx is None:
+    if parallelism_context is None:
         # No mesh (e.g. unit tests tracing a step without one): run as is.
         return contextlib.nullcontext()
     if spmd_typechecking is not None:
         typechecking = spmd_typechecking
-    return ctx.activate_spmd(typechecking=typechecking)
+    return parallelism_context.activate_spmd(typechecking=typechecking)
 

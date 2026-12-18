@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 from torch import nn
 from torchtitan.config import TrainingConfig
-from torchtitan.distributed import ParallelDims
+from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.deepseek_v3 import (
     build_model_config as graph_trainer_model_registry,
 )
@@ -49,17 +49,14 @@ class TpuGraphTrainerDeepSeekV3Model(GraphTrainerDeepSeekV3Model):
       self,
       *,
       training: TrainingConfig,
-      parallel_dims: ParallelDims | None = None,
-      parallelism_context: ParallelDims | None = None,
+      parallelism_context: ParallelismContext,
       **kwargs,
   ) -> nn.Module:
-    if parallel_dims is None:
-      parallel_dims = parallelism_context
-    assert parallel_dims is not None
+    assert parallelism_context is not None
     return parallelize_deepseekv3(
         self,
         training=training,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         **kwargs,
     )
 
@@ -68,22 +65,19 @@ def parallelize_deepseekv3(
     model: GraphTrainerDeepSeekV3Model,
     *,
     training: TrainingConfig,
-    parallel_dims: ParallelDims | None = None,
-    parallelism_context: ParallelDims | None = None,
+    parallelism_context: ParallelismContext,
     **kwargs,
 ) -> nn.Module:
   """Applies the TPU uneven-FSDP policy around upstream's setup."""
-  if parallel_dims is None:
-    parallel_dims = parallelism_context
-  assert parallel_dims is not None
-  if parallel_dims.tp_enabled or parallel_dims.pp_enabled:
+  assert parallelism_context is not None
+  if parallelism_context.tp_enabled or parallelism_context.pp_enabled:
     # Upstream's GraphTrainer TP goes through Module.parallelize (spmd_types),
     # which this fork does not use (see graph_trainer/muse_glimmer.py).
     raise NotImplementedError(
         "TPU GraphTrainer DeepSeek-V3 supports SimpleFSDP/HSDP only; TP and"
         " PP are not supported."
     )
-  if parallel_dims.ep_enabled:
+  if parallelism_context.ep_enabled:
     # Imported here: `graph_trainer.qwen3_5` imports the Qwen3.5 package and
     # its recipes, which only EP (token chunking / chunked overflow) needs.
     from torchtitan.experiments.tpu.graph_trainer.qwen3_5 import (  # pylint: disable=g-import-not-at-top
@@ -91,11 +85,11 @@ def parallelize_deepseekv3(
     )
 
     annotate_expert_unshard_fqns(model)
-  configure_deepseek_v3_simple_fsdp_shard_dims(model, parallel_dims)
+  configure_deepseek_v3_simple_fsdp_shard_dims(model, parallelism_context)
   model = GraphTrainerDeepSeekV3Model.parallelize(
       model,
       training=training,
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       **kwargs,
   )
   # Creates process groups, so every rank runs it here, right after sharding.

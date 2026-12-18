@@ -55,7 +55,7 @@ def _run_model_distributed(
   torchtitan.trainer.prepare_model_config(train_config)
 
   parallelism_config = train_config.parallelism
-  parallel_dims = torchtitan.distributed.ParallelDims(
+  parallelism_context = torchtitan.distributed.ParallelismContext(
       dp_shard=parallelism_config.data_parallel_shard_degree,
       dp_replicate=parallelism_config.data_parallel_replicate_degree,
       cp=parallelism_config.context_parallel_degree,
@@ -79,7 +79,7 @@ def _run_model_distributed(
   from torchtitan.models.flux import FluxModel  # pylint: disable=g-import-not-at-top
 
   parallelize_kwargs = dict(
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       training=train_config.training,
       parallelism=train_config.parallelism,
       compile_config=train_config.compile,
@@ -109,7 +109,7 @@ def _run_model_distributed(
     model._skip_lm_head = True
 
   train_context = lambda: dist_utils.get_spmd_context(
-      parallel_dims=parallel_dims, spmd_typechecking=False
+      parallelism_context=parallelism_context, spmd_typechecking=False
   )
 
   n_steps = train_config.training.steps

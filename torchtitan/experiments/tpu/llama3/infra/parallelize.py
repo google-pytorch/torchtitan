@@ -26,8 +26,7 @@ logger = logging.getLogger(__name__)
 def parallelize_llama(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims | None = None,
-    parallelism_context: torchtitan.distributed.ParallelDims | None = None,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
     training: torchtitan.config.TrainingConfig,
     parallelism: ParallelismConfig,
     compile_config: LocalCompileConfig,
@@ -41,7 +40,7 @@ def parallelize_llama(
 
   Args:
     model: The nn.Module to be parallelized.
-    parallel_dims: Contains the world mesh and other parallelization dimensions.
+    parallelism_context: Contains the world mesh and other parallelization dimensions.
     training: Training configuration.
     parallelism: Parallelism configuration.
     compile_config: Compile configuration.
@@ -50,9 +49,7 @@ def parallelize_llama(
     skip_dp: Whether to skip data parallelism wrapping.
     tpu_compile_mode: TPU compile mode ('layer' or 'fullgraph').
   """
-  if parallel_dims is None:
-    parallel_dims = parallelism_context
-  assert parallel_dims is not None
+  assert parallelism_context is not None
   # TODO b/499075866: re-enable CPU offload for TPU torchtitan run.
   if training.enable_cpu_offload:
     logger.warning(
@@ -75,7 +72,7 @@ def parallelize_llama(
         ac_config=ac_config,
         compile_config=effective_compile_config,
         dump_folder=dump_folder,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         parallelism=parallelism,
         training=training,
         skip_dp=True,
@@ -83,7 +80,7 @@ def parallelize_llama(
 
     model = apply_simple_fsdp(
         model,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         training=training,
     )
     install_tpu_replicate_computation(model)
@@ -92,7 +89,7 @@ def parallelize_llama(
         ac_config=ac_config,
         compile_config=effective_compile_config,
         dump_folder=dump_folder,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         parallelism=parallelism,
         training=training,
         skip_dp=skip_dp,

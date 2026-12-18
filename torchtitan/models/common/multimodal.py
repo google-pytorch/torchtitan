@@ -34,8 +34,7 @@ class MultimodalModel(Decoder):
     def parallelize(
         self,
         *,
-        parallelism_context: ParallelismContext | None = None,
-        parallel_dims: ParallelismContext | None = None,
+        parallelism_context: ParallelismContext,
         training: TrainingConfig,
         parallelism: ParallelismConfig,
         compile_config: LocalCompileConfig,
@@ -43,9 +42,6 @@ class MultimodalModel(Decoder):
         dump_folder: str,
         skip_dp: bool = False,
     ) -> Self:
-        if parallelism_context is None:
-            assert parallel_dims is not None
-            parallelism_context = parallel_dims
         # Bind local implementations early; torch.compile traces on first use.
         compile_config.apply_local_compile()
         with parallelism_context.activate_spmd():

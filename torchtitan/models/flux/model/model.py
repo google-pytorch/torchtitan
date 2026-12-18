@@ -250,10 +250,14 @@ class FluxModel(BaseModel):
             # config carries an ``enable`` switch and the per-component list
             # upstream's CompileConfig used to have; torch_tpu also requires
             # ``spmd_safe`` for the compiled blocks.
+            # TODO(#467): migrate remaining regular TPUTrainer recipes off
+            # per-block compile and remove this hook.
             if (
                 compile_config is not None
                 and getattr(compile_config, "enable", False)
                 and "model" in getattr(compile_config, "components", ())
+                and getattr(compile_config, "mode", None)
+                not in ("fullgraph", "aot_fx_trace")
             ):
                 from torchtitan.experiments.tpu.distributed.spmd_utils import (
                     apply_spmd_safe,

@@ -164,14 +164,6 @@ DESELECTED_TESTS = (
     # Upstream test; the fork's Qwen3 Config.update_from_config reads
     # config.training, which the test's SimpleNamespace config lacks.
     "tests/unit_tests/cpu/test_expert_parallel.py::TestExpertParallelConfigValidation::test_all_moe_layers_divisible",
-    # Upstream tests; the fork's train_step calls self._clip_grad_norm()
-    # (_GOOGLE_PATCHES), which the tests' SimpleNamespace trainer lacks.
-    "tests/unit_tests/cpu/test_trainer.py::test_train_step_replay_checks_only_first_forward_backward",
-    "tests/unit_tests/cpu/test_trainer.py::test_trainer_accumulates_reused_cuda_graph_losses",
-    "tests/unit_tests/cpu/test_trainer.py::test_pure_fsdp_does_not_toggle_requires_all_reduce",
-    "tests/unit_tests/cpu/test_trainer.py::test_hsdp_skips_replicate_all_reduce_until_last_accum_group",
-    "tests/unit_tests/cpu/test_trainer.py::test_hsdp_keeps_all_reduce_on_single_accum_group",
-    "tests/unit_tests/cpu/test_trainer.py::test_hsdp_does_not_toggle_requires_all_reduce_under_cuda_graphs",
     # Upstream test; the fork passes cache_dir= to load_dataset (copy.bara.sky),
     # so the exact-call assertion fails.
     "tests/unit_tests/cpu/components/data/test_grain_data.py::test_hf_explicit_fields_are_passed_to_load_dataset",

@@ -347,6 +347,17 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 self.parallelism_context._single_axis_meshes,
             )
         self._optimizer_in_graph = config.compile.optimizer_compile == "in_graph"
+        if self._optimizer_in_graph and self.parallelism_context.pp_enabled:
+            raise ValueError(
+                "optimizer_compile='in_graph' does not support pipeline "
+                "parallelism or gradient accumulation."
+            )
+        if self._optimizer_in_graph and config.sdc_replayer is not None:
+            raise ValueError(
+                "sdc_replayer is not supported with "
+                "compile.optimizer_compile='in_graph': the joint graph updates "
+                "the parameters, which SDC replay does not restore."
+            )
         self._optimizer_separate_graph = (
             config.compile.optimizer_compile == "separate_graph"
         )
@@ -564,9 +575,12 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         microbatch_groups: list[list[TrainingMicrobatch]],
     ) -> list[tuple[Any, ...]]:
         """Preprocess for the TPU fx path; GraphRuntime inputs only under PP."""
-        if self.parallelism_context.pp_enabled:
-            return super()._preprocess_microbatch_groups(microbatch_groups)
         if self._optimizer_in_graph:
+            if self.parallelism_context.pp_enabled:
+                raise ValueError(
+                    "optimizer_compile='in_graph' does not support pipeline "
+                    "parallelism or gradient accumulation."
+                )
             # The joint AdamW graph preprocesses its own microbatch, so hand the
             # raw microbatches through.
             if len(microbatch_groups) != 1 or len(microbatch_groups[0]) != 1:
@@ -583,6 +597,8 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 
         with set_unflatten_seq_len(self.config.training.max_context_length):
+            if self.parallelism_context.pp_enabled:
+                return super()._preprocess_microbatch_groups(microbatch_groups)
             return TrainingEngine._preprocess_microbatch_groups(
                 self, microbatch_groups
             )
@@ -595,15 +611,15 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         defer_fsdp_gradient_reduction: bool,
     ) -> ForwardBackwardResult:
         """Run the TPU fx trace (optionally with AdamW inside the graph)."""
-        if self.parallelism_context.pp_enabled:
-            return super()._forward_backward_body(
-                microbatch_groups,
-                global_valid_tokens,
-                defer_fsdp_gradient_reduction=defer_fsdp_gradient_reduction,
-            )
         from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 
         with set_unflatten_seq_len(self.config.training.max_context_length):
+            if self.parallelism_context.pp_enabled:
+                return super()._forward_backward_body(
+                    microbatch_groups,
+                    global_valid_tokens,
+                    defer_fsdp_gradient_reduction=defer_fsdp_gradient_reduction,
+                )
             if not self._optimizer_in_graph:
                 return TrainingEngine._forward_backward_body(
                     self,
@@ -621,7 +637,12 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 microbatch=microbatch,
                 global_valid_tokens=global_valid_tokens,
             )
-            return ForwardBackwardResult(loss.detach(), [dict(self.loss_metrics)])
+            return ForwardBackwardResult(
+                loss.detach(),
+                [
+                    {k: v.detach().clone() for k, v in self.loss_metrics.items()}
+                ],
+            )
 
     def optim_step(self) -> torch.Tensor:
         """Advance the schedule when the joint graph already applied AdamW."""
@@ -1064,6 +1085,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 f"{type(outputs).__name__})"
             )
         self.last_loss_metrics = outputs.loss_metrics
+        self.loss_metrics = (
+            outputs.loss_metrics
+            if isinstance(outputs.loss_metrics, dict)
+            else {}
+        )
         return outputs.loss
 
     def _trace_cache_key(
@@ -1295,6 +1321,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 loss=loss, grads=grads, routing_metrics=(), loss_metrics={}
             )
         self.last_loss_metrics = outputs.loss_metrics
+        self.loss_metrics = (
+            outputs.loss_metrics
+            if isinstance(outputs.loss_metrics, dict)
+            else {}
+        )
         if self._collect_moe_routing_metrics:
             set_moe_routing_metric_tensors([model], list(outputs.routing_metrics))
 
@@ -1410,6 +1441,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         outputs = self._pop_ep_load_stat_outputs(outputs)
         outputs = self._pop_ep_drop_stat_outputs(outputs)
         self.last_loss_metrics = outputs.loss_metrics
+        self.loss_metrics = (
+            outputs.loss_metrics
+            if isinstance(outputs.loss_metrics, dict)
+            else {}
+        )
         self._last_grad_norm = outputs.grad_norm
         if self._collect_moe_routing_metrics:
             set_moe_routing_metric_tensors([model], list(outputs.routing_metrics))
@@ -1540,9 +1576,12 @@ class TpuGraphTrainer(GraphTrainer):
                 values = {
                     name: getattr(source_compile, name) for name in names
                 }
-                if "enable" not in source_fields:
-                    # An upstream compile config has no ``enable``: when it
-                    # is present at all, upstream compiles.
+                if "enable" not in source_fields and isinstance(
+                    source_compile, GraphTrainerCompileConfig
+                ):
+                    # Upstream GraphTrainerCompileConfig has no ``enable``: when
+                    # present, it compiles. Plain LocalCompileConfig is always
+                    # present by default after #4895 and stays disabled here.
                     values["enable"] = True
                 # A generic GraphTrainer pipeline cannot lower a TPU graph.
                 values["pass_pipeline"] = "tpu"

@@ -209,6 +209,18 @@ class TpuCompileConfig(LocalCompileConfig):
       raise ValueError("Async TP requires 'model' in compile.components.")
     sync_compile_components(self)
 
+  def apply_model_compile(
+      self, model: Any, *, parallelism_context: Any = None
+  ) -> None:
+    """Applies block-level ``torch.compile`` when enabled for ``"model"``."""
+    from torchtitan.experiments.tpu.components.compile import apply_compile  # pylint: disable=g-import-not-at-top
+
+    apply_compile(
+        model,
+        compile_config=self,
+        parallelism_context=parallelism_context,
+    )
+
 
 @dataclasses.dataclass(kw_only=True, slots=True)
 class TpuTrainerCompileConfig(TpuCompileConfig):
@@ -383,9 +395,10 @@ def align_model_context_length(config, *, shrink_rope: bool = True) -> None:
   the flavor). The TPU recipes build upstream flavors at the flavor's full
   context and pick the training length in ``training`` -- including from the
   command line (``--training.max_context_length=32`` in the tests) -- so
-  align the model here and (when ``shrink_rope=True``) shrink every RoPE cache
-  to it (pre-d771abb0 behaviour; a cache built for the flavor's full context
-  ran llama3-70b on tpu7x-2x2x4 out of program HBM). Caches are never grown.
+  align the model here and (when ``shrink_rope=True``) resize every RoPE cache
+  to it — shrinking saves HBM (a cache built for the flavor's full context ran
+  llama3-70b on tpu7x-2x2x4 out of program HBM), and growing covers recipes
+  that train longer than the flavor's RoPE cache (#358).
 
   ``BaseTPUTrainerConfig.__post_init__`` passes ``shrink_rope=False`` so
   derived recipes that raise ``training.max_context_length`` after constructing
@@ -407,7 +420,9 @@ def align_model_context_length(config, *, shrink_rope: bool = True) -> None:
   if traverse is None:
     return
   for _, rope, parent, attr in traverse(RoPE.Config):
-    if parent is None or rope.max_context_length <= max_context_length:
+    # Resize both ways: shrink to save HBM, grow for recipes longer than the
+    # flavor's RoPE cache (#358).
+    if parent is None or rope.max_context_length == max_context_length:
       continue
     new_rope = dataclasses.replace(rope, max_context_length=max_context_length)
     if isinstance(parent, list):

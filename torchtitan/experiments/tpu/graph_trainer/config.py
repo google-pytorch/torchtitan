@@ -9,7 +9,7 @@
 import dataclasses
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import Any, Literal, TYPE_CHECKING
 
 from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
@@ -375,6 +375,18 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
 
   def apply_local_compile(self) -> None:
     """No-op matching LocalCompileConfig; TPU lowers without inductor regions."""
+
+  def apply_model_compile(
+      self, model: Any, *, parallelism_context: Any = None
+  ) -> None:
+    """Applies block-level ``torch.compile`` when enabled for ``"model"``."""
+    from torchtitan.experiments.tpu.components.compile import apply_compile  # pylint: disable=g-import-not-at-top
+
+    apply_compile(
+        model,
+        compile_config=self,
+        parallelism_context=parallelism_context,
+    )
 
   def __post_init__(self) -> None:
     post_init = getattr(

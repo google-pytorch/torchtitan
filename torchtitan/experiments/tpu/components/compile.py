@@ -79,31 +79,23 @@ def apply_compile(
 def maybe_regional_inductor_backend(
     model: nn.Module, backend: str
 ) -> str | Callable:
-  """Wraps ``aot_eager`` so inductor-only flex regions are scooped out.
+  """Validates ``backend`` for models that use ``FlexInnerAttention``.
 
-  ``regional_inductor`` lowers just the regions annotated with
-  ``compile_with_inductor`` to inductor while the rest stays in aot_eager.
-  Only applied for ``aot_eager`` on models that use FlexInnerAttention; other
-  non-inductor backends raise rather than silently decomposing flex to eager
-  aten ops.
+  Upstream #4895 removed ``compile_with_inductor`` annotations around
+  ``FlexInnerAttention``, so ``regional_inductor`` on ``aot_eager`` would no
+  longer scoop out flex regions. Require ``'inductor'`` when a model contains
+  ``FlexInnerAttention`` so flex never silently decomposes to eager aten ops.
   """
   from torchtitan.models.common.attention import FlexInnerAttention  # pylint: disable=g-import-not-at-top
 
   uses_flex = any(isinstance(m, FlexInnerAttention) for m in model.modules())
   if not uses_flex or backend == "inductor":
     return backend
-  if backend != "aot_eager":
-    raise ValueError(
-        f"Model uses FlexInnerAttention but compile backend {backend!r} is "
-        "neither 'inductor' nor 'aot_eager'; the flex region would decompose "
-        "to eager aten ops (no Triton kernel). Use 'inductor' or 'aot_eager'."
-    )
-
-  from torch._dynamo.backends.common import aot_autograd  # pylint: disable=g-import-not-at-top
-  from torch.fx.passes.regional_inductor import regional_inductor  # pylint: disable=g-import-not-at-top
-
-  logger.info("regional_inductor is enabled")
-  return aot_autograd(fw_compiler=regional_inductor, bw_compiler=regional_inductor)
+  raise ValueError(
+      f"Model uses FlexInnerAttention but compile backend {backend!r} is "
+      "not 'inductor'; the flex region would decompose to eager aten ops "
+      "(no Triton kernel). Use 'inductor'."
+  )
 
 
 __all__ = [

@@ -829,12 +829,10 @@ class TestMoE(unittest.TestCase):
                         "w2_EDF": nn.init.zeros_,
                         "w3_EFD": nn.init.zeros_,
                     },
-                    comm_backend="standard",
                 ),
                 shared_experts=make_shared_expert_ffn_config(
                     dim=dim,
                     hidden_dim=8,
-                    enable_sp=True,
                     w1_param_init={"weight": nn.init.ones_},
                     w2w3_param_init={"weight": nn.init.ones_},
                 ),

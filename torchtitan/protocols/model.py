@@ -150,17 +150,14 @@ class BaseModel(Module, ABC):
             # config carries an ``enable`` switch and per-component list
             # upstream's CompileConfig used to have (#4895 removed
             # TransformerBlock compilation from upstream).
-            if (
-                compile_config is not None
-                and getattr(compile_config, "enable", False)
-                and "model" in getattr(compile_config, "components", ())
-            ):
-                from torchtitan.experiments.tpu.components.compile import apply_compile
-
-                apply_compile(
-                    self,
-                    compile_config=compile_config,
-                    parallelism_context=parallelism_context,
+            # TODO(#467): migrate remaining regular TPUTrainer recipes off
+            # per-block compile and remove this hook.
+            apply_model_compile = getattr(
+                compile_config, "apply_model_compile", None
+            )
+            if apply_model_compile is not None:
+                apply_model_compile(
+                    self, parallelism_context=parallelism_context
                 )
             if not skip_dp:
                 self._apply_fsdp(

@@ -1046,7 +1046,9 @@ class TrainTeardownTest(_GoodputTestCase):
     with (
         mock.patch.dict(os.environ, {"RANK": "0", "WORLD_SIZE": "1"}),
         mock.patch.object(train_module, "init_logger"),
-        mock.patch.object(train_module, "_fit_rope_to_context"),
+        mock.patch.object(
+            train_module.tpu_job_config_module, "align_model_context_length"
+        ),
         mock.patch.object(train_module, "profiler_workaround"),
         mock.patch.object(workarounds, "raise_dynamo_recompile_limits"),
         mock.patch.object(

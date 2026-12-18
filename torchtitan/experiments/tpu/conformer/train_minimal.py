@@ -227,7 +227,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
           parallelism_context,
           device,
           train_config.debug,
-          distinct_seed_mesh_dims=["pp"],
+          distinct_seed_mesh_axes=["pp"],
       )
 
   materialize_forward_before_backward = (

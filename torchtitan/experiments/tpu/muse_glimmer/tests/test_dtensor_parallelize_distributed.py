@@ -52,6 +52,7 @@ def _parallel_dims(*, world_size: int, tp: int = 1, dp_shard: int = 1) -> Parall
       pp=1,
       ep=1,
       world_size=world_size,
+      enable_sequence_parallel=False,
   )
 
 

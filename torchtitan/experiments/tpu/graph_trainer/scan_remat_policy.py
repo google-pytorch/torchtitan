@@ -55,6 +55,9 @@ SCAN_SAVE_REGIONS = frozenset({
 })
 # The ones only the scan body marks, so the unrolled policy does not know them.
 SCAN_ONLY_SAVE_REGIONS = frozenset({LAYER_OUTPUT})
+# The ones a model may leave out of the body on purpose: DeepSeek-V3.2 builds
+# no top-k mask when its sequences fit in the top-k, and runs as V3.
+_OPTIONAL_SAVE_REGIONS = frozenset({ATTENTION_INDEXER_MASK})
 
 
 def scan_body_policy(
@@ -152,6 +155,13 @@ def scan_with_remat_policy(
     # while it re-traces the body.
     result = _scan_with_static_shapes(checkpointed, init, xs)
     missing = set(save_regions) - saved
+    if skipped := sorted(missing & _OPTIONAL_SAVE_REGIONS):
+        warnings.warn(
+            f"Save region(s) {skipped} matched no op in the scan body, so there "
+            "is nothing to save (e.g. DeepSeek-V3.2 sequences no longer than "
+            "the indexer's top-k run as V3)."
+        )
+        missing -= _OPTIONAL_SAVE_REGIONS
     if missing:
         raise ValueError(
             f"Save region(s) {sorted(missing)} matched no op in the scan body; "

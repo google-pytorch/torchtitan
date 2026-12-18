@@ -16,6 +16,8 @@ from torchtitan.experiments.tpu.deepseek_v3 import config_registry
 from torchtitan.experiments.tpu.deepseek_v3.indexer import (
     DeepSeekV32Attention,
     IndexerLoss,
+    _kth_largest,
+    _order_key,
     allowed_keys,
     index_scores,
     masked_attention,
@@ -129,6 +131,36 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "16- or 32-bit"):
       bits.topk_mask(torch.zeros(1, seq_len, seq_len, dtype=torch.float64), allowed)
 
+  def test_int32_bit_search_matches_int64_search(self):
+    # The search before the sign bit was split out: int64 keys, so adding
+    # 2**31 to the lowest 32-bit key does not overflow.
+    def int64_kth_largest(score, k):
+      key = score.view(torch.int32).to(torch.int64)
+      key = key ^ ((key >> 31) & ((1 << 31) - 1))
+      key = key.masked_fill(score == 0, 0)
+      threshold = torch.full_like(key[..., :1], -(1 << 31))
+      for bit in reversed(range(32)):
+        candidate = threshold + (1 << bit)
+        keep = (key >= candidate).sum(dim=-1, keepdim=True) >= k
+        threshold = torch.where(keep, candidate, threshold)
+      return threshold
+
+    # Rows whose k-th score is negative, zero (either sign), positive, -inf,
+    # or a float32 extreme.
+    k = 4
+    score = torch.randn(64, 16) * 1e3
+    score[1] = -torch.rand(16)
+    score[2, :k] = -0.0
+    score[2, k:] = -1.0
+    score[3] = float("-inf")
+    score[4, :k] = torch.finfo(torch.float32).max
+    score[5, :k] = -torch.finfo(torch.float32).max
+    score[5, k:] = float("-inf")
+    score[6, :k] = torch.finfo(torch.float32).tiny
+    got = _kth_largest(_order_key(score), k, bits=32)
+    self.assertEqual(got.dtype, torch.int32)
+    torch.testing.assert_close(got.long(), int64_kth_largest(score, k))
+
   def test_masked_attention_matches_causal_sdpa(self):
     batch, seq_len, heads, head_dim = 2, 24, 4, 16
     q, k, v = (torch.randn(batch, seq_len, heads, head_dim) for _ in range(3))
@@ -151,6 +183,37 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     for h in range(heads):
       want += weights[:, :, h, None] * (q[:, :, h] @ k.transpose(1, 2)).relu()
     torch.testing.assert_close(index_scores(q, k, weights), want)
+
+  def test_bf16_indexer_ranks_float32_scores(self):
+    # MaxText's head weights and head sum are FP32 (attention_mla.py:171-184).
+    # Here head 0 gives every key 256 and head 1 adds 0.25 * key: in BF16,
+    # whose values near 256 are 2 apart, keys 5-7 would tie and top-1 keep 5.
+    num_keys = 8
+    q = torch.eye(2).view(1, 1, 2, 2)
+    k = torch.stack(
+        [torch.full((num_keys,), 256.0), 0.25 * torch.arange(num_keys)], dim=-1
+    ).unsqueeze(0)
+    weights = torch.ones(1, 1, 2)
+    score = index_scores(
+        q.bfloat16(), k.bfloat16(), weights.bfloat16()
+    )
+    torch.testing.assert_close(
+        score, (256 + 0.25 * torch.arange(num_keys)).view(1, 1, -1),
+        rtol=0, atol=0,
+    )
+    top1 = dataclasses.replace(self.attention_config.indexer, topk=1).build()
+    allowed = torch.ones(1, 1, num_keys, dtype=torch.bool)
+    self.assertEqual(top1.topk_mask(score, allowed)[0, 0].nonzero().item(), 7)
+
+    # The head weights come out of the BF16 model in FP32.
+    indexer = self.attention.indexer.to(torch.bfloat16)
+    seq_len = 4
+    x = torch.randn(seq_len, self.attention_config.dim, dtype=torch.bfloat16)
+    q_latent = torch.randn(
+        seq_len, self.attention_config.q_lora_rank, dtype=torch.bfloat16
+    )
+    _, _, weights = indexer(x, q_latent)
+    self.assertEqual(weights.dtype, torch.float32)
 
   def test_refuses_context_parallel(self):
     config = config_registry.deepseek_v3_671b_proxy_scan()

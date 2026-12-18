@@ -106,7 +106,8 @@ class Indexer(Module):
     """Hidden state -> one shared ``index_head_dim`` key."""
     k_norm: LayerNorm.Config
     weights_proj: Linear.Config
-    """Hidden state -> one weight per indexer head."""
+    """Hidden state -> one weight per indexer head; ``with_indexer`` makes it
+    an FP32 ``CastLinear``."""
     rope: RoPE.Config
     """Non-interleaved (rotate-half) RoPE over the first ``rope.dim`` dims,
     unlike MLA's interleaved RoPE on its last dims (attention_mla.py:236-259)."""
@@ -202,8 +203,9 @@ class Indexer(Module):
       score = score.masked_fill(~allowed, float("-inf"))
       if self.threshold_search == "bits":
         # Same order as the scores, so the same mask (+0 and -0 share a key).
+        bits = score.element_size() * 8
         score = _order_key(score)
-        threshold = _kth_largest(score, self.topk)
+        threshold = _kth_largest(score, self.topk, bits)
       else:
         threshold = score.topk(self.topk, dim=-1).values[..., -1:]
       above = score > threshold
@@ -220,50 +222,57 @@ def index_scores(
   """Index scores ``[B, S, S]`` from ``Indexer``'s projections, before any mask.
 
   ``score[b, t, s] = sum_h weights[b, t, h] * relu(q[b, t, h] . k[b, s])``
-  (MaxText attention_mla.py:300-428).
+  (MaxText attention_mla.py:300-428). The head sum is FP32, as MaxText's with
+  its FP32 head weights: BF16 scores (8-bit mantissa) tie near the k-th score,
+  and ``topk_mask`` then keeps the earliest tied keys.
   """
   with spmd.no_typecheck():
     logits = torch.einsum("bthd,bsd->btsh", q, k).relu()
-    return torch.einsum("btsh,bth->bts", logits, weights)
+    return torch.einsum("btsh,bth->bts", logits.float(), weights.float())
 
 
-# Float bit width -> (same-width int view, wider key dtype for _kth_largest).
-_ORDER_KEY_DTYPES = {16: (torch.int16, torch.int32), 32: (torch.int32, torch.int64)}
+# Float bit width -> the same-width integer type its bits are read as.
+_ORDER_KEY_INT_DTYPES = {16: torch.int16, 32: torch.int32}
 
 
 def _order_key(score: torch.Tensor) -> torch.Tensor:
-  """Integers in the order of the float ``score`` values; +0 and -0 both map to 0.
+  """int32 keys in the order of the float ``score`` values; +0 and -0 both map to 0.
 
   IEEE floats order like their bits read as sign-magnitude integers, so
   flipping the magnitude bits of the negatives gives two's-complement integers
-  in the same order. 16-bit floats give int32 keys, 32-bit floats int64 keys,
-  so ``_kth_largest`` can add up to ``2**bits - 1`` without overflow.
+  in the same order. 16-bit floats are widened to int32 too, so every key has
+  one type: int32 holds 32-bit keys as they are, and TPUs emulate int64.
   """
   bits = score.element_size() * 8
-  if bits not in _ORDER_KEY_DTYPES:
+  if bits not in _ORDER_KEY_INT_DTYPES:
     raise ValueError(
         "threshold_search='bits' needs 16- or 32-bit float scores, got "
         f"{score.dtype}; use threshold_search='sort'."
     )
-  int_dtype, key_dtype = _ORDER_KEY_DTYPES[bits]
-  key = score.view(int_dtype).to(key_dtype)
+  key = score.view(_ORDER_KEY_INT_DTYPES[bits]).to(torch.int32)
   key = key ^ ((key >> (bits - 1)) & ((1 << (bits - 1)) - 1))
   return key.masked_fill(score == 0, 0)
 
 
-def _kth_largest(key: torch.Tensor, k: int) -> torch.Tensor:
+def _kth_largest(key: torch.Tensor, k: int, bits: int) -> torch.Tensor:
   """Each row's ``k``-th largest ``_order_key`` value, ``[..., 1]``, without a sort.
 
   A binary search from the top bit down: keep a bit when at least ``k`` keys
   are still at or above the threshold with it set. One compare-and-count over
-  the row per bit of the original float, each a fused read of the row. On v6e
-  at bf16 [4, 4096, 4096], k = 2048, this takes 3.1 ms where the full sort
-  that ``torch.topk`` lowers to takes 7.6 ms. Needs at least ``k`` keys per row.
+  the row per bit of the original float (``bits``), each a fused read of the
+  row. On v6e at bf16 [4, 4096, 4096], k = 2048, this takes 3.1 ms where the
+  full sort that ``torch.topk`` lowers to takes 7.6 ms. Needs at least ``k``
+  keys per row.
+
+  The sign bit is decided first, as the choice between the lowest key and 0;
+  the lower bits are then OR-ed into a threshold that has them clear, so no
+  step leaves int32, even for 32-bit keys.
   """
-  bits = {torch.int32: 16, torch.int64: 32}[key.dtype]
-  threshold = torch.full_like(key[..., :1], -(1 << (bits - 1)))
-  for bit in reversed(range(bits)):
-    candidate = threshold + (1 << bit)
+  lowest = torch.full_like(key[..., :1], -(1 << (bits - 1)))
+  non_negative = (key >= 0).sum(dim=-1, keepdim=True) >= k
+  threshold = torch.where(non_negative, 0, lowest)
+  for bit in reversed(range(bits - 1)):
+    candidate = threshold | (1 << bit)
     keep = (key >= candidate).sum(dim=-1, keepdim=True) >= k
     threshold = torch.where(keep, candidate, threshold)
   return threshold

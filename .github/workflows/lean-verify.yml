@@ -5,6 +5,7 @@ on:
     branches: [ "main" ]
     paths:
       - "torchtitan/models/**"
+      - "torchtitan/experiments/tpu/components/**"
       - "torchtitan/experiments/tpu/qwen3/**"
       - "torchtitan/experiments/tpu/qwen3_5/**"
       - "torchtitan/experiments/tpu/llama3/**"
@@ -16,6 +17,7 @@ on:
     branches: [ "main" ]
     paths:
       - "torchtitan/models/**"
+      - "torchtitan/experiments/tpu/components/**"
       - "torchtitan/experiments/tpu/qwen3/**"
       - "torchtitan/experiments/tpu/qwen3_5/**"
       - "torchtitan/experiments/tpu/llama3/**"
@@ -49,7 +51,7 @@ permissions:
 
 jobs:
   lean-verify:
-    name: Lean 4 Forward-Math Equivalence (CPU)
+    name: Lean 4 Forward & Backward Equivalence (CPU)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:

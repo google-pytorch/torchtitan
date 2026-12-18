@@ -20,6 +20,7 @@ class RealModel (R : Type) extends Zero R, One R, Add R, Sub R, Neg R, Mul R, Di
   rcos : R → R
   rsin : R → R
   rexp : R → R
+  rrpow : R → R → R
   rsqrt : R → R
   silu : R → R
   sigmoid : R → R
@@ -80,6 +81,7 @@ namespace Real
 def cos {R : Type} [RealModel R] (x : R) : R := RealModel.rcos x
 def sin {R : Type} [RealModel R] (x : R) : R := RealModel.rsin x
 def exp {R : Type} [RealModel R] (x : R) : R := RealModel.rexp x
+def rpow {R : Type} [RealModel R] (x y : R) : R := RealModel.rrpow x y
 end Real
 
 theorem Real.exp_zero {R : Type} [RealModel R] : Real.exp (0 : R) = 1 := RealModel.exp_zero
@@ -527,7 +529,7 @@ theorem triangularSolve_unit_row3 {R : Type} [RealModel R] {N M : Nat} (h3 : 3 <
   simp only [↓reduceIte, finSum_3]
 
 attribute [irreducible] flatRead sliceAxis concatAxis fitAxis gather1d flatten2 padAxis causalConv1d cumsum triangularSolve
-attribute [irreducible] intToReal rsqrt silu sigmoid softplus softmaxLast maskedSoftmaxLast topK Real.cos Real.sin Real.exp
+attribute [irreducible] intToReal rsqrt silu sigmoid softplus softmaxLast maskedSoftmaxLast topK Real.cos Real.sin Real.exp Real.rpow
 
 /-- Non-vacuity witness: `Int` trivially inhabits `RealModel` (with stub ops), proving
     the typeclass is consistent and free of hidden axioms. -/
@@ -547,6 +549,7 @@ def trivialRealModelWitness : RealModel Int where
   rcos := fun _ => 0
   rsin := fun _ => 0
   rexp := fun _ => 1
+  rrpow := fun _ _ => 0
   rsqrt := fun _ => 0
   silu := fun _ => 0
   sigmoid := fun _ => 0

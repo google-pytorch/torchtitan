@@ -9,3 +9,6 @@ import TorchTitanProofs.Qwen35GDNEquiv
 import TorchTitanProofs.Llama3Defs
 import TorchTitanProofs.HfLlama3Defs
 import TorchTitanProofs.Llama3Equiv
+import TorchTitanProofs.BackwardDefs
+import TorchTitanProofs.HfBackwardDefs
+import TorchTitanProofs.BackwardEquiv

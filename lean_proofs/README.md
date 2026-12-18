@@ -1,9 +1,9 @@
-# `lean_proofs`: Formal Forward-Math Equivalence of TorchTitan TPU Models with HuggingFace
+# `lean_proofs`: Formal Forward & Backward Equivalence of TorchTitan TPU Models with HuggingFace
 
 Standalone Lean 4 (`v4.36.0`) proof package verifying that unmodified TorchTitan TPU PyTorch models
-compute the exact same forward math as HuggingFace Transformers (`transformers.models.qwen3`,
-`transformers.models.qwen3_5_moe`, and `transformers.models.llama`) under TorchTitan's
-`StateDictAdapter` weight mappings.
+and custom `torch.autograd.Function` backward passes compute the exact same math as HuggingFace
+Transformers (`transformers.models.qwen3`, `transformers.models.qwen3_5_moe`, and
+`transformers.models.llama`) under TorchTitan's `StateDictAdapter` weight mappings.
 
 ## Key Properties
 
@@ -19,7 +19,7 @@ compute the exact same forward math as HuggingFace Transformers (`transformers.m
   - TorchTitan TPU `TpuGatedDeltaKernel(chunk=4)` vs HF `torch_recurrent_gated_delta_rule`: `max_abs_err = 4.470e-08`
   - Full 2-layer TorchTitan TPU `Llama3Model` (`TpuRealArithmeticComplexRoPE`) vs HF `LlamaForCausalLM`: `max_abs_err = 2.384e-07` (real-cache view bit-identical: `0.000e+00`)
 
-## Verified Theorems (19 Total, Zero `sorry`, Standard Lean Axioms Only)
+## Verified Theorems (25 Total, Zero `sorry`, Standard Lean Axioms Only)
 
 ### 1. TorchTitan Qwen3 (`TorchTitanProofs/Qwen3Equiv.lean` — 7 Theorems)
 
@@ -55,6 +55,17 @@ compute the exact same forward math as HuggingFace Transformers (`transformers.m
 | 18 | `tt_llama3_decoder_layer_eq_hf` | Full `Llama3TransformerBlock` (`RMSNorm(eps=1e-5)` + `GQAttention` + interleaved `w13` SwiGLU) ≡ HF `LlamaDecoderLayer` |
 | 19 | `tt_llama3_causal_lm_eq_hf` | **Full 2-layer `Llama3Model` (untied `lm_head` + `TpuRealArithmeticComplexRoPE`) ≡ HF `LlamaForCausalLM`** |
 
+### 4. TorchTitan TPU Backward Passes & Custom Autograd (`TorchTitanProofs/BackwardEquiv.lean` — 6 Theorems)
+
+| # | Theorem | What It Proves |
+|---|---|---|
+| 20 | `tt_router_gate_linear_bwd_eq_hf` | Hand-written `_RouterGateLinearFunction.backward` (`models/common/linear.py`) ≡ HF `F.linear` autograd backward (`(dx, dw)`) |
+| 21 | `tt_distinct_row_gather_bwd_eq_hf` | Hand-written TPU `_DistinctRowGather.backward` (`experiments/tpu/components/router.py` scatter-free VPU one-hot `where` masks) ≡ HF/PyTorch `gather` `scatter_add` backward under `0 ≤ idx < 8` (surfacing the non-negative index precondition where TPU omits negative-index wrapping; holds even with duplicate indices) |
+| 22 | `tt_llama3_rope_bwd_eq_hf` | TPU `TpuRealArithmeticComplexRoPE` interleaved `(2j, 2j+1)` backward ≡ HF half-split `rotate_half` backward under `Llama3StateDictAdapter._permute` |
+| 23 | `tt_rmsnorm_offset_bwd_eq_hf` | TorchTitan Qwen3.5 `OffsetRMSNorm` backward ≡ HF `Qwen3_5MoeRMSNorm` backward (`(dx, dw)`) |
+| 24 | `tt_causal_conv_silu_bwd_eq_hf` | Hand-written TPU shifted-slice `_CausalConvSilu.backward` (`experiments/tpu/qwen3_5/gated_delta.py` end-padded `dx`/`dw` slices + `silu_backward`) ≡ exact analytical HF `F.silu(F.conv1d)` VJP |
+| 25 | `tt_causal_conv_silu_bwd_adjoint` | **Zero-Mathlib bilinear adjoint (linear VJP) theorem:** `⟨dy_silu, causalConv(x, w)⟩ = ⟨dx, x⟩` and `= ⟨dw, w⟩` directly from ring algebra |
+
 ## Running Verification (3-Mode Rollout)
 
 Verification is controlled by `TORCHTITAN_LEAN_MODE` (default `off`):
@@ -88,7 +99,7 @@ This package separates **checking proofs** from **regenerating model definitions
    - Runs in `.github/workflows/lean-verify.yml` only on PRs touching model files or `lean_proofs/**` (~28s clean build, ~1s warm axiom audit).
    - Verifies all `*Defs.lean` and `*Equiv.lean` files compile with zero `sorry`, zero custom axioms, and standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`) only.
 2. **Regenerating Lean1 (HuggingFace) / Lean2 (TorchTitan) definitions (external translator hook):**
-   - `*Defs.lean` and `Hf*Defs.lean` are emitted by a deterministic PyTorch-to-Lean translator (`mylean/torch`) when onboarding a new model family or updating a model's forward math.
+   - `*Defs.lean` and `Hf*Defs.lean` are emitted by a deterministic PyTorch-to-Lean translator (`mylean/torch`) when onboarding a new model family or updating a model's forward or backward math.
    - Translator contract for plugging in any compatible PyTorch-to-Lean exporter:
      - **Inputs:** unmodified HuggingFace reference module (`Lean1`) and unmodified TorchTitan module (`Lean2`) at a shared tiny config with matching `StateDictAdapter` weights.
      - **Outputs:** deterministic curried `Fin`-indexed Lean 4 definitions targeting `TorchTitanProofs.Prelude` (`[RealModel ℝ]`), accompanied by a live PyTorch eager differential check (`max_abs_err <= 1e-6`).

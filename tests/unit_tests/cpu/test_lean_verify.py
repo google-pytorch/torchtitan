@@ -99,7 +99,7 @@ class TestLeanVerifyRunner(unittest.TestCase):
     def test_proof_package_has_expected_theorems_and_no_forbidden_tokens(self):
         self.assertEqual(lean_verify.scan_forbidden_tokens(PROOF_DIR), [])
         targets = lean_verify.discover_print_axiom_targets(PROOF_DIR)
-        self.assertGreaterEqual(len(targets), 19)
+        self.assertGreaterEqual(len(targets), 25)
 
 
 class TestLeanProofSuite(unittest.TestCase):

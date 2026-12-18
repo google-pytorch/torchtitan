@@ -700,6 +700,25 @@ class TokenChoiceTopKRouter(Module):
         """
         return scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
 
+    # Fork divergence from upstream pytorch/torchtitan: a hook so the TPU
+    # router can build the map without ``scatter_``, a serial scatter on TPU.
+    # Keep when merging upstream.
+    def _build_routing_map(
+        self, scores_TE: torch.Tensor, topk_expert_ids_TK: torch.Tensor
+    ) -> torch.Tensor:
+        """One-hot boolean routing map ``(T, E)`` of the top-k ids.
+
+        Under TP/SP the router outputs are sharded on the token dimension;
+        scatter_ writes along the replicated expert dimension and therefore
+        needs no redistribution. A hook for backends that want a different
+        build.
+        """
+        return torch.zeros_like(scores_TE, dtype=torch.bool).scatter_(
+            -1,
+            topk_expert_ids_TK,
+            True,
+        )
+
     def forward(
         self,
         x_TD: torch.Tensor,
@@ -769,15 +788,9 @@ class TokenChoiceTopKRouter(Module):
         topk_scores_TK = topk_scores_TK * self.route_scale
 
         # Build a one-hot boolean routing map (T, E) marking the experts each
-        # token is routed to. Under TP/SP the router outputs are sharded on the
-        # token dimension; scatter_ writes along the replicated expert
-        # dimension and therefore needs no redistribution.
+        # token is routed to.
         routing_map_TE = (
-            torch.zeros_like(scores_TE, dtype=torch.bool).scatter_(
-                -1,
-                topk_expert_ids_TK,
-                True,
-            )
+            self._build_routing_map(scores_TE, topk_expert_ids_TK)
             if self.build_routing_map
             else None
         )

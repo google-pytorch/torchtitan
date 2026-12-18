@@ -117,6 +117,53 @@ def _bf16_ulp_distance(a, b):
     return np.abs(ordered(a) - ordered(b))
 
 
+class Fp8DoutQuantRoutedTest(parameterized.TestCase):
+    """The backward's Pallas dY quantize equals the XLA one on the routed rows.
+
+    Interpret mode on CPU, compiled on TPU.
+    """
+
+    @parameterized.named_parameters(("n_256", 256), ("n_7168", 7168))
+    def test_matches_xla_on_routed_rows(self, n):
+        # 600 routed rows: two full 256-row blocks, a partial one, then padding.
+        rows, sizes = 1100, jnp.array((0, 300, 37, 263, 0), jnp.int32)
+        count = int(sizes.sum())
+        keys = jax.random.split(jax.random.key(3), 3)
+        dout = jax.random.normal(keys[0], (rows, n), jnp.float32)
+        row_mag = jnp.exp(jax.random.normal(keys[1], (rows, 1)) * 3)
+        dout = (dout * row_mag).astype(jnp.bfloat16)
+        # An all-zero routed row, and a stale NaN padding row.
+        dout = dout.at[5].set(0).at[count + 3].set(jnp.nan)
+        rhs_scale = jnp.abs(jax.random.normal(keys[2], (1, n), jnp.float32)) + 0.5
+        lhs_scale = jnp.full((rows, 1), 0.75, jnp.float32).at[count + 7].set(jnp.inf)
+        got = fp8_esm._quantize_dout_routed(
+            dout, rhs_scale, lhs_scale, sizes,
+            interpret=jax.default_backend() == "cpu",
+        )
+
+        routed = fp8_esm._routed_rows(rows, sizes)
+        dout_f32 = jnp.where(routed, dout.astype(jnp.float32), 0.0)
+        drhs_in = jnp.where(routed, dout_f32 * lhs_scale, 0.0)
+        want = (
+            *fp8_esm._quantize(dout_f32 * rhs_scale, fp8_esm.BWD_DTYPE, 1),
+            *fp8_esm._quantize(drhs_in, fp8_esm.BWD_DTYPE, 0),
+        )
+
+        def bits(x):
+            if x.dtype == fp8_esm.BWD_DTYPE:
+                x = x.view(jnp.uint8)
+            return np.asarray(x)
+
+        names = ("dlhs_dout", "dlhs_scale", "drhs_dout")
+        for name, g, w in zip(names, got[:3], want[:3]):
+            np.testing.assert_array_equal(
+                bits(g)[:count], bits(w)[:count], err_msg=name
+            )
+        np.testing.assert_array_equal(
+            np.asarray(got[3]), np.asarray(want[3]), err_msg="drhs_scale"
+        )
+
+
 class Fp8SwigluKernelTest(base_device_test.BaseAcceleratorDeviceTest):
     """The SwiGLU Pallas kernels, run by JAX directly."""
 

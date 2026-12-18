@@ -27,6 +27,8 @@ proper FP8 cast (tokamax's in-kernel quantizer rounds to integers, which is
 meant for int8). FP8 residuals cross the torch boundary bitcast to int8.
 """
 
+import os
+
 import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -192,6 +194,129 @@ def _quantize_dweight_dout(
     return _quantize(jnp.where(routed, dout_f32 * lhs_scale, 0.0), BWD_DTYPE, 0)
 
 
+# TT_EXPERT_DY_ROUTED_QUANT=1 quantizes the expert backward's dY in two Pallas
+# passes over the routed rows only, instead of XLA passes over the whole
+# capacity buffer. TODO(jackoh): move the env switch to a config field before
+# review (it needs a static op arg through the expert config).
+_DOUT_QUANT_ENV = "TT_EXPERT_DY_ROUTED_QUANT"
+# Rows per block: the fastest of 64 / 128 / 256 on tpu7x at N 4096 and 7168.
+_DOUT_QUANT_ROW_BLOCK = 256
+# Scoped VMEM for both passes; a 256-row block at N 7168 fits in it.
+_DOUT_QUANT_VMEM_LIMIT_BYTES = 48 * 2**20
+
+
+def _quantize_dout_routed(
+    dout: jax.Array,
+    rhs_scale: jax.Array,
+    lhs_scale: jax.Array,
+    group_sizes: jax.Array,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """`fp8_gmm_bwd_quantized`'s two e5m2 quantizes of dY, on the routed rows only.
+
+    Returns ``(dlhs_dout [M, N], dlhs_scale [M, 1], drhs_dout [M, N],
+    drhs_scale [1, N])``, bit-identical to the XLA path on rows below
+    ``sum(group_sizes)``. Rows past it are capacity padding at the end of the
+    buffer: their row blocks are not read or written, so those output rows are
+    undefined (no GEMM reads them: gmm_v2 and tgmm_v2 mask rows outside the
+    groups). Pass 1 takes the per-column amax of ``dY * lhs_scale``; pass 2
+    writes both quantized copies and the row scales.
+    """
+    rows, n_dim = dout.shape
+    block = _DOUT_QUANT_ROW_BLOCK
+    count = jnp.sum(group_sizes.astype(jnp.int32)).reshape(1)
+
+    def row_block(i, count_ref):
+        # Past the routed rows, stay on the last routed block: no DMA, no
+        # write-back.
+        last_routed = jnp.maximum(pl.cdiv(count_ref[0], block) - 1, 0)
+        return jnp.minimum(i, last_routed), 0
+
+    def routed_rows(count_ref):
+        start = pl.program_id(0) * block
+        offsets = jax.lax.broadcasted_iota(jnp.int32, (block, 1), 0)
+        return start + offsets < count_ref[0]
+
+    def col_amax_kernel(count_ref, dout_ref, lhs_scale_ref, amax_ref):
+        @pl.when(pl.program_id(0) == 0)
+        def _():
+            amax_ref[...] = jnp.zeros_like(amax_ref)
+
+        @pl.when(pl.program_id(0) * block < count_ref[0])
+        def _():
+            x = dout_ref[...].astype(jnp.float32) * lhs_scale_ref[...]
+            x = jnp.where(routed_rows(count_ref), x, 0.0)
+            amax_ref[...] = jnp.maximum(
+                amax_ref[...], jnp.max(jnp.abs(x), axis=0, keepdims=True)
+            )
+
+    def quant_kernel(
+        count_ref, dout_ref, rhs_scale_ref, lhs_scale_ref, col_scale_ref,
+        dlhs_ref, dlhs_scale_ref, drhs_ref,
+    ):
+        @pl.when(pl.program_id(0) * block < count_ref[0])
+        def _():
+            routed = routed_rows(count_ref)
+            x = jnp.where(routed, dout_ref[...].astype(jnp.float32), 0.0)
+            xa = x * rhs_scale_ref[...]
+            amax = jnp.max(jnp.abs(xa), axis=1, keepdims=True)
+            scale = fp8_scale.scale_from_amax(amax, BWD_DTYPE)
+            dlhs_ref[...] = (xa / scale).astype(BWD_DTYPE)
+            dlhs_scale_ref[...] = scale
+            xb = jnp.where(routed, x * lhs_scale_ref[...], 0.0)
+            drhs_ref[...] = (xb / col_scale_ref[...]).astype(BWD_DTYPE)
+
+    whole_row = pl.BlockSpec((1, n_dim), lambda i, count_ref: (0, 0))
+    params = pltpu.CompilerParams(
+        dimension_semantics=("arbitrary",),
+        vmem_limit_bytes=_DOUT_QUANT_VMEM_LIMIT_BYTES,
+    )
+    col_amax = pl.pallas_call(
+        col_amax_kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(pl.cdiv(rows, block),),
+            in_specs=[
+                pl.BlockSpec((block, n_dim), row_block),
+                pl.BlockSpec((block, 1), row_block),
+            ],
+            out_specs=whole_row,
+        ),
+        out_shape=jax.ShapeDtypeStruct((1, n_dim), jnp.float32),
+        compiler_params=params,
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="fp8_dout_col_amax",
+    )(count, dout, lhs_scale)
+    col_scale = fp8_scale.scale_from_amax(col_amax, BWD_DTYPE)
+    dlhs_dout, dlhs_scale, drhs_dout = pl.pallas_call(
+        quant_kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(pl.cdiv(rows, block),),
+            in_specs=[
+                pl.BlockSpec((block, n_dim), row_block),
+                whole_row,
+                pl.BlockSpec((block, 1), row_block),
+                whole_row,
+            ],
+            out_specs=[
+                pl.BlockSpec((block, n_dim), row_block),
+                pl.BlockSpec((block, 1), row_block),
+                pl.BlockSpec((block, n_dim), row_block),
+            ],
+        ),
+        out_shape=[
+            jax.ShapeDtypeStruct((rows, n_dim), BWD_DTYPE),
+            jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+            jax.ShapeDtypeStruct((rows, n_dim), BWD_DTYPE),
+        ],
+        compiler_params=params,
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="fp8_dout_quant",
+    )(count, dout, rhs_scale, lhs_scale, col_scale)
+    return dlhs_dout, dlhs_scale, drhs_dout, col_scale
+
+
 def fp8_gmm_bwd_quantized(
     dout: jax.Array,
     lhs_q: jax.Array,
@@ -204,8 +329,14 @@ def fp8_gmm_bwd_quantized(
     rhs_dtype: jnp.dtype,
     interpret: bool = False,
     use_gmm_v2: bool = False,
+    dout_quantized: (
+        tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None
+    ) = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Returns ``(dlhs[M, K], drhs[G, K, N])`` from the forward's FP8 operands.
+
+    ``dout_quantized``: ``_quantize_dout_routed``'s output, used instead of
+    quantizing dY here.
 
     ``group_sizes`` may sum to less than M, as under expert parallelism, where
     the rows past the routed count hold stale data (or uninitialized output of
@@ -215,12 +346,15 @@ def fp8_gmm_bwd_quantized(
     dlhs rows past the routed count are left undefined, as in the forward.
     """
     num_groups, k_dim, n_dim = rhs_q.shape
-    routed = _routed_rows(dout.shape[0], group_sizes)
-    dout_f32 = jnp.where(routed, dout.astype(jnp.float32), 0.0)
+    if dout_quantized is None:
+        routed = _routed_rows(dout.shape[0], group_sizes)
+        dout_f32 = jnp.where(routed, dout.astype(jnp.float32), 0.0)
 
-    # dX = dY @ W.T contracts over N, along which W is scaled: fold W's column
-    # scale into dY so the forward's raw e4m3 W can be used as is.
-    dlhs_dout, dlhs_dout_scale = _quantize(dout_f32 * rhs_scale, BWD_DTYPE, 1)
+        # dX = dY @ W.T contracts over N, along which W is scaled: fold W's
+        # column scale into dY so the forward's raw e4m3 W can be used as is.
+        dlhs_dout, dlhs_dout_scale = _quantize(dout_f32 * rhs_scale, BWD_DTYPE, 1)
+    else:
+        dlhs_dout, dlhs_dout_scale, drhs_dout, drhs_dout_scale = dout_quantized
     if use_gmm_v2:
         dlhs_kwargs: dict[str, object] = dict(
             lhs_scale=dlhs_dout_scale,
@@ -257,9 +391,10 @@ def fp8_gmm_bwd_quantized(
 
     # dW = X.T @ dY contracts over tokens, along which X is scaled: fold X's row
     # scale into dY, then give dY one scale per column.
-    drhs_dout, drhs_dout_scale = _quantize_dweight_dout(
-        dout_f32, lhs_scale, routed
-    )
+    if dout_quantized is None:
+        drhs_dout, drhs_dout_scale = _quantize_dweight_dout(
+            dout_f32, lhs_scale, routed
+        )
     if use_gmm_v2:
         drhs_kwargs: dict[str, object] = dict(
             rhs_scale=drhs_dout_scale.reshape(1, 1, n_dim),
@@ -382,6 +517,7 @@ def _bwd_from_residuals(
     drhs_tiling,
     interpret=False,
     use_gmm_v2=False,
+    dout_quantized=None,
 ):
     lhs_q, lhs_scale, rhs_q, rhs_scale, group_sizes = residuals
     return fp8_gmm_bwd_quantized(
@@ -396,6 +532,7 @@ def _bwd_from_residuals(
         dout.dtype,
         interpret=interpret,
         use_gmm_v2=use_gmm_v2,
+        dout_quantized=dout_quantized,
     )
 
 
@@ -1198,17 +1335,26 @@ def _fp8_paired_direct_dxc_bwd(
     (not one FP32 sum), as in the fused W2 combine's forward. dW is
     `_fp8_paired_grouped_mm_bwd`'s (its unused dX GEMM is dead code here).
     """
+    dout_quantized = None
+    if os.environ.get(_DOUT_QUANT_ENV) == "1":
+        dout_quantized = _quantize_dout_routed(
+            dout, rhs_scale.reshape(1, -1), lhs_scale, group_sizes
+        )
     _, grad_rhs = _bwd_from_residuals(
         (lhs_q, lhs_scale, rhs_q, rhs_scale, group_sizes),
         dout,
         (dlhs_tm, dlhs_tk, dlhs_tn),
         (drhs_tm, drhs_tk, drhs_tn),
         use_gmm_v2=bool(use_gmm_v2),
+        dout_quantized=dout_quantized,
     )
     grad_a, grad_b = jnp.split(grad_rhs, 2, axis=2)
-    routed = _routed_rows(dout.shape[0], group_sizes)
-    dout_f32 = jnp.where(routed, dout.astype(jnp.float32), 0.0)
-    dx_q, dx_scale = _quantize(dout_f32 * rhs_scale, BWD_DTYPE, 1)
+    if dout_quantized is None:
+        routed = _routed_rows(dout.shape[0], group_sizes)
+        dout_f32 = jnp.where(routed, dout.astype(jnp.float32), 0.0)
+        dx_q, dx_scale = _quantize(dout_f32 * rhs_scale, BWD_DTYPE, 1)
+    else:
+        dx_q, dx_scale = dout_quantized[:2]
     w_q = _from_i8(rhs_q)  # [E, K, N]: contracted over N with transpose_w.
     dx = linear_combine_fwd(
         dx_q, dx_scale, w_q, jnp.ones((1, w_q.shape[1]), jnp.float32),

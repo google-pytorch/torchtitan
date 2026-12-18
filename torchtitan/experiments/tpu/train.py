@@ -101,6 +101,17 @@ class TpuTrainingEngine(TrainingEngine):
           and not self.parallel_dims.pp_enabled
       )
 
+  def _initialize_distributed_runtime(self) -> None:
+    """Records process group and device setup as goodput TPU init.
+
+    Also starts goodput training preparation, which covers model build,
+    parallelization and compilation setup. It ends when checkpoint load starts
+    (load is recorded as checkpoint restore), or at the first train step.
+    """
+    with goodput.maybe_record(goodput.GoodputEvent.TPU_INIT):
+      super()._initialize_distributed_runtime()
+    goodput.start_training_preparation()
+
   def _build_model(self) -> BaseModel:
     model = super()._build_model()
     install_tpu_parallelize(
@@ -259,8 +270,37 @@ class TPUTrainer(torchtitan.trainer.Trainer):
       super().__init__(job_config)
     if mtc_enabled:
       mtc_dcp.build_trainer_mtc_checkpointer(self)
+    self._wrap_goodput_badput()
+
+  def microbatch_generator(self, data_iterable):
+    """Records each blocking batch fetch as goodput data loading."""
+    return goodput.record_data_loading(
+        super().microbatch_generator(data_iterable)
+    )
+
+  def _wrap_goodput_badput(self) -> None:
+    """Records checkpoint save/restore and eval badput.
+
+    Checkpoint saves and restores go to the library's native checkpoint
+    buckets; eval (validation) is custom badput.
+    """
+    if not goodput.enabled():
+      return
+    goodput.wrap_checkpointer(
+        getattr(self.engine, "checkpointer", None),
+        get_step=lambda: self.engine.num_completed_steps,
+        # maybe_wait_for_staging() runs in optimizer_step() before
+        # num_completed_steps increments for the current step.
+        get_staging_step=lambda: self.engine.num_completed_steps + 1,
+    )
+    validator = getattr(self, "validator", None)
+    if validator is not None and hasattr(validator, "validate"):
+      validator.validate = goodput.wrap_with_custom_badput(
+          validator.validate, goodput.EVAL_BADPUT
+      )
 
   def train_step(self, data_iterator):
+    goodput.record_step_start(self.engine.num_completed_steps + 1)
     with training_step_marker(self.engine.num_completed_steps + 1):
       return super().train_step(data_iterator)
 
@@ -390,20 +430,18 @@ def start_trainer(
   goodput_config = (
       getattr(train_config, "goodput", None) or goodput.GoodputConfig()
   )
-  if is_graph_trainer:
+  if not is_flux:
     goodput.initialize(goodput_config)
     goodput.record_start(goodput.GoodputEvent.JOB)
   else:
-    # TODO: b/577216307 - instrument TPUTrainer (and FluxTrainer) too, once the
-    # ml-goodput-measurement upgrade lands; until then only TpuGraphTrainer
-    # has the goodput recording hooks.
+    # TODO: b/577216307 - instrument FluxTrainer too; it is upstream's trainer
+    # with its own train loop, so TPUTrainer's goodput hooks do not apply.
     if (
         goodput_config.enable_goodput_recording
         or goodput_config.enable_goodput_monitoring
     ):
       logger.warning(
-          "Goodput is only supported with TpuGraphTrainer (graph-trainer"
-          " configs); goodput is disabled."
+          "Goodput is not supported with FluxTrainer; goodput is disabled."
       )
     goodput_config = dataclasses.replace(
         goodput_config,

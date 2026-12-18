@@ -14,10 +14,15 @@ and cluster setup, and the
   AdamW), with `fsdp_reshard_after_forward = "always"`.
 - **8,192 tokens per rank:** 2 sequences of 4,096 tokens
   (`max_context_length = 4096`), 16,384 tokens per chip.
-- **Periodic layer scan:** each layer's output and Splash attention outputs
-  saved (`compile.save_regions = ("layer_output", "attention.inner_attention")`),
+- **Periodic layer scan:** each layer's output, Splash attention outputs, and
+  GatedDeltaNet input projections saved (`compile.save_regions =
+  ("layer_output", "attention.inner_attention", "gated_delta.in_proj")`),
+  Dual-SparseCore collective pinning (`compile.dual_sc_collectives`: EP on SC0,
+  FSDP on SC1 with auto FSDP group sizes and outer row-major layout pins), and
   small scan all-gathers and reduce-scatters bucketed (16 MiB inputs/outputs,
-  64 MiB buckets).
+  64 MiB buckets). On 128+ chips with `TT_FUSED_GDN=1`, swapping
+  `gated_delta.in_proj` for `gated_delta.core` trades +32 GiB HBM for another
+  ~30 ms/step.
 - **EP = 16 with Ring-of-Experts, capacity factor 1.05, balanced routing:**
   every token's top-k experts are assigned round-robin, so no route is
   dropped (the closest TorchTitan setting to MaxText's synthetic routing; for
@@ -52,14 +57,16 @@ set in the launch environment win.
 Measured on TPU7x 4x4x8 (128 chips, 256 ranks), median of steps 10-20 of a
 22-step run on `main`:
 
-- **Standalone recipe:** **3.170 s/step**, **5,168 tokens/s/chip**,
-  **23.51% MFU**, **45.4 GiB HBM**.
-- **With Dual-SparseCore pinning (#355):** **3.000 s/step**,
-  **5,461 tokens/s/chip**, **24.80% MFU**, **45.4 GiB HBM**.
-- **With Dual-SC (#355) + `gated_delta.core` save region (#361):**
-  **2.970 s/step**, **5,516 tokens/s/chip**, **25.12% MFU**, **91.4 GiB HBM**.
-- Earlier real-router reference (no forced balance, layer scheduler on,
-  separate w1/w3, no Splash save or Dual-SC): 3.58 s/step (20.8% MFU).
+- **Default recipe (Dual-SC + `gated_delta.in_proj`):** **3.000 s/step**,
+  **5,461 tokens/s/chip**, **24.85% MFU**, **59.1 GiB HBM** (`45.4 GiB` /
+  `24.80% MFU` without `gated_delta.in_proj`; `3.170 s/step` / `23.51% MFU`
+  with Dual-SC off).
+- **Swapping `gated_delta.in_proj` for `gated_delta.core`:** **2.970 s/step**,
+  **5,516 tokens/s/chip**, **25.09% MFU**, **91.3 GiB HBM** (requires
+  `TT_FUSED_GDN=1`).
+- **Real router (`--debug.no_moe_force_load_balance`, CF 1.05, without
+  `gated_delta.in_proj`):** **3.180 s/step**, **5,152 tokens/s/chip**,
+  **23.45% MFU**, **45.8 GiB HBM**.
 
 `qwen35_moe_397b_4k_ep16_dropless_benchmark` keeps the previous dropless
 graph-split setup (real router, no capacity factor, 8 token chunks): 10.55%

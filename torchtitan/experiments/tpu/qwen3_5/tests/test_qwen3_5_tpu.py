@@ -2668,8 +2668,12 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertTrue(cfg.compile.use_scan_layers)
     self.assertEqual(cfg.compile.memory_policy, "tpu_selective")
     self.assertEqual(
-        cfg.compile.save_regions, ("layer_output", "attention.inner_attention")
+        cfg.compile.save_regions,
+        ("layer_output", "attention.inner_attention", "gated_delta.in_proj"),
     )
+    self.assertTrue(cfg.compile.dual_sc_collectives.enabled)
+    self.assertTrue(cfg.compile.dual_sc_collectives.fsdp_group_sizes_auto)
+    self.assertEqual(cfg.compile.dual_sc_collectives.layout_pin, "outer")
     self.assertEqual(cfg.compile.optimizer_compile, "in_graph")
     self.assertEqual(
         cfg.compile.scan_bucket_all_gather_max_bucket_bytes, 64 * 1024**2
@@ -2718,6 +2722,8 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertNotEmpty(routers)
     for router in routers:
       self.assertTrue(router._debug_force_load_balance)
+    apply_tpu_graph_trainer_model_transforms(copy.deepcopy(bal))
+
     bal.debug.moe_force_load_balance = False
     for router in routers:
       router._debug_force_load_balance = False

@@ -18,6 +18,8 @@ This module imports only torch, so model code can use it without importing
 the graph trainer.
 """
 
+import contextlib
+import os
 from contextlib import AbstractContextManager
 
 from torch.fx.traceback import annotate
@@ -38,6 +40,35 @@ MOE_ROE_ROUTING = "moe.roe_routing"
 # Expert-parallel activation dispatch outputs (Ring-of-Experts all-gather and
 # ragged_all_to_all dispatch).
 MOE_EP_DISPATCH = "moe.ep_dispatch"
+# The local FP8 token rows + scales that the EP dispatch all-gather sends,
+# saved for the first pipeline chunk only (see `mark_first_pipeline_chunk`) so
+# the backward does not re-quantize them. Scan only.
+MOE_EP_DISPATCH_Q = "moe.ep_dispatch_q"
+# Node meta key marking the first pipeline chunk. A key of its own, so inner
+# regions keep it.
+FIRST_PIPELINE_CHUNK = "tt_first_pipeline_chunk"
+# TODO(jackoh): replace with a config field before review. The tag is applied
+# in model code at trace time, which has no job config.
+_SAVE_DISPATCH_ROWS_ENV = "TT_M1_SAVE_Q"
+
+
+def save_dispatch_rows_enabled() -> bool:
+  """Whether the dispatch rows are tagged for saving (``TT_M1_SAVE_Q=1``)."""
+  return os.environ.get(_SAVE_DISPATCH_ROWS_ENV) == "1"
+
+
+def mark_first_pipeline_chunk() -> AbstractContextManager[None]:
+  """Tags the nodes traced inside as the first pipeline chunk's."""
+  if not save_dispatch_rows_enabled():
+    return contextlib.nullcontext()
+  return annotate({FIRST_PIPELINE_CHUNK: True})
+
+
+def dispatch_rows_region() -> AbstractContextManager[None]:
+  """``MOE_EP_DISPATCH_Q`` around the dispatch rows' quantize, when enabled."""
+  if not save_dispatch_rows_enabled():
+    return contextlib.nullcontext()
+  return annotate_region(MOE_EP_DISPATCH_Q)
 # Each layer's FFN down-projection output (the w2 matmul), which the post-FFN
 # norm backward reads; saving it avoids recomputing that matmul.
 FEED_FORWARD_W2 = "feed_forward.w2"

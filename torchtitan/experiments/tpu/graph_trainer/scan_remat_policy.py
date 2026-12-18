@@ -31,6 +31,8 @@ from torch.utils.checkpoint import (
 from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INNER_ATTENTION,
     LAYER_OUTPUT,
+    FIRST_PIPELINE_CHUNK,
+    MOE_EP_DISPATCH_Q,
     MOE_EXPERT_COUNTS,
     MOE_ROE_ROUTING,
     MOE_ROUTING,
@@ -48,11 +50,12 @@ __all__ = [
 SCAN_SAVE_REGIONS = frozenset({
     ATTENTION_INNER_ATTENTION,
     LAYER_OUTPUT,
+    MOE_EP_DISPATCH_Q,
     MOE_ROUTING,
     MOE_ROE_ROUTING,
 })
 # The ones only the scan body marks, so the unrolled policy does not know them.
-SCAN_ONLY_SAVE_REGIONS = frozenset({LAYER_OUTPUT})
+SCAN_ONLY_SAVE_REGIONS = frozenset({LAYER_OUTPUT, MOE_EP_DISPATCH_Q})
 
 
 def scan_body_policy(
@@ -67,6 +70,9 @@ def scan_body_policy(
     def policy(ctx, op, *args, **kwargs) -> CheckpointPolicy:
         custom = fx.traceback.get_current_meta().get("custom") or {}
         region = custom.get(REMAT_REGION)
+        # The dispatch rows are saved for the first pipeline chunk only.
+        if region == MOE_EP_DISPATCH_Q and not custom.get(FIRST_PIPELINE_CHUNK):
+            region = None
         if region in save:
             if saved is not None:
                 saved.add(region)

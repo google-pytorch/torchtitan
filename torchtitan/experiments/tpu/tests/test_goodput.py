@@ -5,6 +5,7 @@ import dataclasses
 import datetime
 import inspect
 import os
+import time
 from unittest import mock
 
 from absl.testing import absltest
@@ -42,9 +43,6 @@ class _GoodputTestCase(absltest.TestCase):
         )
     )
     self.addCleanup(goodput.shutdown)
-    self.sleep = self.enter_context(
-        mock.patch.object(goodput_module.time, "sleep")
-    )
     self.enter_context(
         mock.patch.object(goodput_module, "_warned_unknown_rank", False)
     )
@@ -847,35 +845,6 @@ class MonitorTest(_GoodputTestCase):
         enable_gcp_goodput_metrics=True
     )
 
-  def test_no_wait_before_final_flush_by_default(self):
-    config = self._config(enable_rolling_window_goodput=True)
-    goodput.initialize(config)
-    with goodput.maybe_monitor_goodput(config, "/tmp/tb"):
-      pass
-    self.sleep.assert_not_called()
-    self.monitor.stop_goodput_uploader.assert_called_once()
-
-  def test_waits_for_last_entries_before_final_flush(self):
-    config = self._config(
-        enable_rolling_window_goodput=True, final_flush_delay_seconds=7
-    )
-    goodput.initialize(config)
-    order = mock.Mock()
-    order.attach_mock(self.sleep, "sleep")
-    order.attach_mock(self.monitor.stop_rolling_window_goodput_uploader, "roll")
-    order.attach_mock(self.monitor.stop_goodput_uploader, "cumulative")
-    with goodput.maybe_monitor_goodput(config, "/tmp/tb"):
-      self.sleep.assert_not_called()
-    self.assertEqual(
-        order.mock_calls,
-        [mock.call.sleep(7), mock.call.roll(), mock.call.cumulative()],
-    )
-
-  def test_no_wait_without_monitor(self):
-    with goodput.maybe_monitor_goodput(goodput.GoodputConfig(), "/tmp/tb"):
-      pass
-    self.sleep.assert_not_called()
-
   def test_default_tensorboard_dir(self):
     config = self._config()
     goodput.initialize(config)
@@ -921,6 +890,72 @@ class MonitorTest(_GoodputTestCase):
     self.monitoring_lib.GoodputMonitor.assert_not_called()
 
 
+class MonitorLifecycleTest(_GoodputTestCase):
+  """Monitor knobs and the bounded flushes at shutdown."""
+
+  def _config(self, **kwargs):
+    return goodput.GoodputConfig(
+        enable_goodput_recording=True,
+        enable_goodput_monitoring=True,
+        job_name="run",
+        **kwargs,
+    )
+
+  def _monitor_kwargs(self, config):
+    goodput.initialize(config)
+    with goodput.maybe_monitor_goodput(config, "/tmp/tb"):
+      pass
+    return self.monitoring_lib.GoodputMonitor.call_args.kwargs
+
+  def test_monitor_gets_default_knobs(self):
+    kwargs = self._monitor_kwargs(self._config())
+    self.assertEqual(kwargs["wait_for_job_end_seconds"], 0.0)
+    self.assertEqual(kwargs["final_flush_timeout_seconds"], 10.0)
+    self.assertEqual(kwargs["min_step_time"], 1.0)
+
+  def test_monitor_gets_configured_knobs(self):
+    kwargs = self._monitor_kwargs(
+        self._config(
+            wait_for_job_end_seconds=5.0,
+            final_flush_timeout_seconds=20.0,
+            min_step_time=0.0,
+        )
+    )
+    self.assertEqual(kwargs["wait_for_job_end_seconds"], 5.0)
+    self.assertEqual(kwargs["final_flush_timeout_seconds"], 20.0)
+    self.assertEqual(kwargs["min_step_time"], 0.0)
+
+  def test_uploaders_stop_right_after_the_block(self):
+    """The library waits for the job end; the trainer itself doesn't sleep."""
+    config = self._config(
+        enable_rolling_window_goodput=True, wait_for_job_end_seconds=5.0
+    )
+    goodput.initialize(config)
+    order = mock.Mock()
+    order.attach_mock(self.monitor.stop_rolling_window_goodput_uploader, "roll")
+    order.attach_mock(self.monitor.stop_goodput_uploader, "cumulative")
+    with mock.patch.object(time, "sleep") as sleep:
+      with goodput.maybe_monitor_goodput(config, "/tmp/tb"):
+        order.block_exit()
+    sleep.assert_not_called()
+    self.assertEqual(
+        order.mock_calls,
+        [mock.call.block_exit(), mock.call.roll(), mock.call.cumulative()],
+    )
+
+  def test_shutdown_flush_uses_default_timeout(self):
+    goodput.initialize(self._config())
+    recorder = self.recorder
+    goodput.shutdown()
+    recorder.flush.assert_called_once_with(timeout_s=10.0)
+
+  def test_shutdown_flush_uses_configured_timeout(self):
+    goodput.initialize(self._config(flush_timeout_seconds=2.5))
+    recorder = self.recorder
+    goodput.shutdown()
+    recorder.flush.assert_called_once_with(timeout_s=2.5)
+
+
 class CommandLineTest(absltest.TestCase):
 
   @dataclasses.dataclass
@@ -948,6 +983,23 @@ class CommandLineTest(absltest.TestCase):
     self.assertEqual(config.goodput.tensorboard_dir, "gs://bucket/tb")
     self.assertTrue(config.goodput.enable_rolling_window_goodput)
     self.assertEqual(config.goodput.rolling_windows_seconds, (60, 300))
+
+  def test_monitor_lifecycle_flags(self):
+    """The monitor and shutdown knobs are settable from the command line."""
+    config = tyro.cli(
+        self._Config,
+        args=[
+            "--goodput.wait-for-job-end-seconds=5",
+            "--goodput.final-flush-timeout-seconds=20",
+            "--goodput.min-step-time=0",
+            "--goodput.flush-timeout-seconds=2.5",
+        ],
+        registry=custom_registry,
+    )
+    self.assertEqual(config.goodput.wait_for_job_end_seconds, 5.0)
+    self.assertEqual(config.goodput.final_flush_timeout_seconds, 20.0)
+    self.assertEqual(config.goodput.min_step_time, 0.0)
+    self.assertEqual(config.goodput.flush_timeout_seconds, 2.5)
 
   def test_goodput_is_part_of_tpu_trainer_config(self):
     from torchtitan.experiments.tpu import tpu_job_config  # pylint: disable=g-import-not-at-top

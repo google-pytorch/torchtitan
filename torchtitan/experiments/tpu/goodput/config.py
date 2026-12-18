@@ -44,10 +44,21 @@ class GoodputConfig:
   # Rolling window sizes, in seconds.
   rolling_windows_seconds: tuple[int, ...] = (3600, 86400)
 
-  # Optional wait at shutdown, after flushing the recorder and before the
-  # monitor's final flush, so Cloud Logging entries written just before
-  # (notably `job_end_time`) are readable by the final query. Off by default so
-  # the application is never blocked on goodput at exit.
-  # TODO: remove once ml-goodput-measurement handles the final-flush wait and
-  # exposes its own timeout / opt-out to the application.
-  final_flush_delay_seconds: float = 0.0
+  # How long, in seconds, the monitor's final upload may wait for the
+  # `job_end_time` entry to become readable from Cloud Logging, so that it
+  # credits the last step. Counts against `final_flush_timeout_seconds`. The
+  # default, 0, doesn't wait.
+  wait_for_job_end_seconds: float = 0.0
+
+  # Longest time, in seconds, the final flush of each goodput uploader may take
+  # at shutdown, including the wait for the job end.
+  final_flush_timeout_seconds: float = 10.0
+
+  # Shortest step time, in seconds, that counts toward the ideal step time
+  # used for step time deviation. Use 0 for models with sub-second steps.
+  # Ignored when `configured_ideal_step_time` is set.
+  min_step_time: float = 1.0
+
+  # Longest time, in seconds, shutdown waits for buffered events to be
+  # written to Cloud Logging.
+  flush_timeout_seconds: float = 10.0

@@ -1716,6 +1716,28 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         DeepSeekV3Model._register_optimizer_hooks.__func__,
     )
 
+  def test_deepseek_v3_optimizer_hooks_run_with_the_sequence_aux_loss(
+      self,
+  ) -> None:
+    """The zero hook skips the ``*_scan_aux`` loss, which has no buffer."""
+    aux_loss = MoELoadBalanceAuxLoss(
+        MoELoadBalanceAuxLoss.Config(
+            type="sequence_wise",
+            top_k=8,
+            coeff=1e-3,
+            global_batch_size=2,
+            seq_len=8,
+        )
+    )
+    hooks = []
+    optimizers = SimpleNamespace(register_step_pre_hook=hooks.append)
+    DeepSeekV3Model._register_optimizer_hooks(
+        optimizers, [nn.Sequential(aux_loss)], None
+    )
+    self.assertTrue(hooks)
+    for hook in hooks:
+      hook()
+
   def test_deepseek_v3_update_from_config_sets_the_aux_loss_batch_size(
       self,
   ) -> None:

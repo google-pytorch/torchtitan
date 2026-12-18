@@ -276,6 +276,10 @@ class _MoePipelinePlan:
     subchunks: int
     seq_len: int | None
     routed_specs: tuple[tuple[str, nn.Module], ...]
+    full_seq_len: int | None = None
+    cp_degree: int = 1
+    arg_split_modes: tuple[str, ...] = ()
+    kwarg_split_modes: tuple[tuple[str, str], ...] = ()
 
 
 def _unwrap_forward_fn(module: nn.Module) -> Callable[..., Any] | None:
@@ -377,6 +381,63 @@ def _find_pipeline_routed_experts(
     return prefix, routed
 
 
+def _detect_pipeline_cp_degree(templates: list[nn.Module]) -> int | None:
+    """Returns consistent KVAllGather CP degree across ``templates``, or None if unsupported."""
+    from torchtitan.experiments.tpu.distributed.cp_attention import (  # pylint: disable=g-import-not-at-top
+        KVAllGatherCPInnerAttention,
+        UlyssesCPInnerAttention,
+        module_cp_group,
+    )
+
+    cp_degrees: set[int] = set()
+    for template in templates:
+        for mod in template.modules():
+            if isinstance(mod, UlyssesCPInnerAttention):
+                group = module_cp_group(mod)
+                if group is not None and group.size() > 1:
+                    return None
+            elif isinstance(mod, KVAllGatherCPInnerAttention):
+                group = module_cp_group(mod)
+                cp_degrees.add(1 if group is None else int(group.size()))
+    if not cp_degrees:
+        return 1
+    if len(cp_degrees) != 1:
+        return None
+    return next(iter(cp_degrees))
+
+
+def _classify_pipeline_arg(
+    arg: Any,
+    *,
+    leading_size: int,
+    local_seq_len: int | None,
+    full_seq_len: int | None,
+    cp_degree: int,
+) -> str | None:
+    """Classifies how one pipeline arg/kwarg splits across 2 microbatches.
+
+    Returns one of ``"keep"``, ``"local"``, ``"full_1d"``, ``"full_2d"``, or
+    ``None`` when the tensor shape cannot be safely split.
+    """
+    if not isinstance(arg, torch.Tensor) or arg.ndim == 0:
+        return "keep"
+    if arg.shape[0] == leading_size:
+        return "local"
+    if local_seq_len is not None and full_seq_len is not None:
+        bsz = leading_size // local_seq_len
+        if (
+            cp_degree > 1
+            and arg.ndim == 1
+            and arg.shape[0] == leading_size * cp_degree
+        ):
+            return "full_1d"
+        if arg.ndim == 2 and arg.shape == (bsz, full_seq_len):
+            return "full_2d"
+        if cp_degree > 1 and arg.numel() == bsz * full_seq_len:
+            return None
+    return "keep"
+
+
 def _prepare_moe_pipeline(
     templates: list[nn.Module],
     h: torch.Tensor,
@@ -387,8 +448,11 @@ def _prepare_moe_pipeline(
 
     ``args`` and ``kwargs`` are the layers' positional and keyword inputs after
     the hidden state. A ``padding_mask`` among them does not turn the pipeline
-    off: each microbatch gets its own part of it. Context parallelism's
-    ``full_positions`` / ``full_segment_ids`` do (Qwen3.5 passes them).
+    off: each microbatch gets its own part of it. Under load-balanced KV
+    all-gather CP, local token tensors split by ``full_seq_len // cp`` while
+    full-sequence ``segment_ids`` (folded 1-D ``[B * S]`` or 2-D ``[B, S]``)
+    split in matching interleaved sequence order. Qwen3.5's ``full_positions`` /
+    ``full_segment_ids`` remain gated off.
     """
     pipeline_mode = int(os.environ.get("TT_SCAN_MOE_PIPELINE", "0"))
     if pipeline_mode < 1:
@@ -399,18 +463,51 @@ def _prepare_moe_pipeline(
     pure_sc_tc = pipeline_mode == 3
     subchunks = 2 if pipeline_mode == 2 else 1
 
-    if h.ndim not in (2, 3) or h.shape[0] == 0:
+    def _reject(reason: str) -> None:
+        logger.info(
+            "LayerStack: 2-Microbatch MoE Pipelining disabled (mode=%d): %s",
+            pipeline_mode,
+            reason,
+        )
         return None
+
+    if h.ndim not in (2, 3) or h.shape[0] == 0:
+        return _reject(f"unsupported hidden shape {tuple(h.shape)}")
+
+    cp_degree = _detect_pipeline_cp_degree(templates)
+    if cp_degree is None:
+        return _reject("unsupported or mixed CP attention mode across templates")
+
+    full_seq_len: int | None = None
     if h.ndim == 2:
-        seq_len = get_unflatten_seq_len()
-        if seq_len is None or seq_len <= 0 or h.shape[0] % (2 * seq_len) != 0:
-            return None
+        full_seq_len = get_unflatten_seq_len()
+        if full_seq_len is None or full_seq_len <= 0:
+            return _reject(f"missing unflatten seq_len ({full_seq_len})")
+        if cp_degree > 1:
+            if full_seq_len % cp_degree != 0:
+                return _reject(
+                    f"seq_len={full_seq_len} not divisible by cp={cp_degree}"
+                )
+            seq_len = full_seq_len // cp_degree
+        else:
+            seq_len = full_seq_len
+        if h.shape[0] % (2 * seq_len) != 0:
+            return _reject(
+                f"leading_size={h.shape[0]} not divisible by "
+                f"2 * local_seq_len={2 * seq_len} (full_seq={full_seq_len}, cp={cp_degree})"
+            )
         if subchunks == 2 and (h.shape[0] < 4 or (h.shape[0] // 2) % 2 != 0):
-            return None
+            return _reject(
+                f"subchunks=2 requires even half tokens >= 2, got leading_size={h.shape[0]}"
+            )
     else:
+        if cp_degree > 1:
+            return _reject(f"3-D hidden state {tuple(h.shape)} unsupported with cp={cp_degree}")
         divisor = 4 if subchunks == 2 else 2
         if h.shape[0] % divisor != 0:
-            return None
+            return _reject(
+                f"3-D batch size {h.shape[0]} not divisible by {divisor}"
+            )
         seq_len = None
 
     # Non-tensor args (e.g. BlockMask, VarlenMetadata, Mapping of attention
@@ -419,27 +516,61 @@ def _prepare_moe_pipeline(
     if any(
         a is not None and not isinstance(a, torch.Tensor) for a in layer_inputs
     ):
-        return None
+        return _reject("non-tensor layer input present")
     # The CP inputs hold every CP rank's tokens, not this rank's, so
     # `_split_pipeline_arg` would hand each microbatch all of them.
     cp_inputs = ("full_positions", "full_segment_ids")
     if any((kwargs or {}).get(name) is not None for name in cp_inputs):
-        return None
+        return _reject("full_positions/full_segment_ids CP kwargs present")
+
+    leading_size = h.shape[0]
+    arg_split_modes: list[str] = []
+    for i, a in enumerate(args):
+        split_mode = _classify_pipeline_arg(
+            a,
+            leading_size=leading_size,
+            local_seq_len=seq_len,
+            full_seq_len=full_seq_len,
+            cp_degree=cp_degree,
+        )
+        if split_mode is None:
+            return _reject(
+                f"unsupported positional arg[{i}] shape {tuple(a.shape)} "
+                f"for cp={cp_degree}, full_seq={full_seq_len}"
+            )
+        arg_split_modes.append(split_mode)
+    kwarg_split_modes: list[tuple[str, str]] = []
+    for name, value in (kwargs or {}).items():
+        split_mode = _classify_pipeline_arg(
+            value,
+            leading_size=leading_size,
+            local_seq_len=seq_len,
+            full_seq_len=full_seq_len,
+            cp_degree=cp_degree,
+        )
+        if split_mode is None:
+            return _reject(
+                f"unsupported kwarg {name!r} shape {tuple(value.shape)} "
+                f"for cp={cp_degree}, full_seq={full_seq_len}"
+            )
+        kwarg_split_modes.append((name, split_mode))
 
     routed_specs: list[tuple[str, nn.Module]] = []
     for t in templates:
         spec = _find_pipeline_routed_experts(t, h, pure_sc_tc=pure_sc_tc)
         if spec is None:
-            return None
+            return _reject("template has no pipeline-eligible TpuRoutedExperts")
         routed_specs.append(spec)
 
     logger.info(
         "LayerStack: model-agnostic 2-Microbatch MoE Pipelining active "
-        "(mode=%d, barriers=%d, shape=%s, seq_len=%s, period=%d, subchunks=%d)",
+        "(mode=%d, barriers=%d, shape=%s, seq_len=%s, full_seq_len=%s, cp=%d, period=%d, subchunks=%d)",
         pipeline_mode,
         pipeline_barriers,
         tuple(h.shape),
         seq_len,
+        full_seq_len,
+        cp_degree,
         len(templates),
         subchunks,
     )
@@ -450,6 +581,10 @@ def _prepare_moe_pipeline(
         subchunks=subchunks,
         seq_len=seq_len,
         routed_specs=tuple(routed_specs),
+        full_seq_len=full_seq_len,
+        cp_degree=cp_degree,
+        arg_split_modes=tuple(arg_split_modes),
+        kwarg_split_modes=tuple(kwarg_split_modes),
     )
 
 
@@ -477,13 +612,19 @@ def _merge_microbatches(
     return torch.cat([h_a, h_b], dim=0)
 
 
-def _split_pipeline_arg(arg: Any, seq_len: int | None, leading_size: int):
-    if (
-        isinstance(arg, torch.Tensor)
-        and arg.ndim >= 1
-        and arg.shape[0] == leading_size
-    ):
-        return _split_for_microbatches(arg, seq_len)
+def _split_pipeline_arg(
+    arg: Any,
+    split_mode: str,
+    *,
+    local_seq_len: int | None,
+    full_seq_len: int | None,
+):
+    if split_mode == "local":
+        return _split_for_microbatches(arg, local_seq_len)
+    if split_mode == "full_1d":
+        return _split_for_microbatches(arg, full_seq_len)
+    if split_mode == "full_2d":
+        return arg.unflatten(0, (-1, 2)).unbind(1)
     return arg, arg
 
 
@@ -584,17 +725,23 @@ def _run_moe_pipelined_layers(
     int32 ``[routed, balanced]`` max across microbatches/subchunks per layer.
     """
     seq_len = plan.seq_len
-    leading_size = carry.shape[0]
+    full_seq_len = plan.full_seq_len
     h_a, h_b = _split_for_microbatches(carry, seq_len)
     args_a, args_b = [], []
-    for a in args:
-        aa, ab = _split_pipeline_arg(a, seq_len, leading_size)
+    for a, split_mode in zip(args, plan.arg_split_modes, strict=True):
+        aa, ab = _split_pipeline_arg(
+            a, split_mode, local_seq_len=seq_len, full_seq_len=full_seq_len
+        )
         args_a.append(aa)
         args_b.append(ab)
     kwargs_a, kwargs_b = {}, {}
+    kw_modes = dict(plan.kwarg_split_modes)
     for name, value in (kwargs or {}).items():
         kwargs_a[name], kwargs_b[name] = _split_pipeline_arg(
-            value, seq_len, leading_size
+            value,
+            kw_modes[name],
+            local_seq_len=seq_len,
+            full_seq_len=full_seq_len,
         )
 
     pending_b = None

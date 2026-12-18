@@ -896,14 +896,19 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
     self.assertFalse(any("local_scalar_dense" in name for name in op_names))
 
   @parameterized.parameters(
-      dict(cap_factor=1.5, rank=0),
-      dict(cap_factor=0.6, rank=1),  # capped
+      dict(cap_factor=1.5, rank=0, scores_dtype=torch.float32),
+      dict(cap_factor=0.6, rank=1, scores_dtype=torch.float32),  # capped
+      dict(cap_factor=1.5, rank=0, scores_dtype=torch.bfloat16),
+      dict(cap_factor=0.6, rank=1, scores_dtype=torch.bfloat16),  # capped
   )
-  def test_roe_row_scales_from_window_matches_gather(self, cap_factor, rank):
+  def test_roe_row_scales_from_window_matches_gather(
+      self, cap_factor, rank, scores_dtype
+  ):
     """``roe_sorted_row_scales`` on vs off: same tables, scales and grads.
 
-    Bitwise: the sort moves the score values without arithmetic, and both
-    backwards are ``_roe_row_scale_bwd``.
+    Bitwise: the sort moves the score values without arithmetic (BF16 scores
+    widen to FP32 exactly), and both backwards are ``_roe_row_scale_bwd``
+    cast back to the scores dtype.
     """
     self._require_tpu()
     dev = self.accelerator_device
@@ -914,7 +919,7 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
     ).to(dev)
     scores = torch.from_numpy(
         rng.random(g_tokens * top_k).astype(np.float32)
-    ).to(dev)
+    ).to(dev, scores_dtype)
     cap = int(np.ceil(cap_factor * g_tokens * top_k / ep_size / 8) * 8)
     kw = dict(
         num_experts=num_experts,
@@ -947,6 +952,7 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
     (dscores_on,) = torch.autograd.grad(scales_on, (scores_on,), grad_R)
     torch.testing.assert_close(scales_on, scales_off, rtol=0, atol=0)
     torch.testing.assert_close(dscores_on, dscores_off, rtol=0, atol=0)
+    self.assertEqual(dscores_on.dtype, scores_dtype)
 
   def test_packed_row_tile_and_2d_gather_selection(self):
     self.assertEqual(ragged_gather_tc._packed_row_tile(4), 8)
@@ -976,6 +982,75 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
           self.assertEqual(
               block_2d % ragged_gather_tc._packed_row_tile(itemsize), 0
           )
+
+  @parameterized.parameters(False, True)
+  def test_roe_gather_keeps_float8_rows_bit_exact(self, zero_pad_tail):
+    """e4m3 token rows gather as ``float8_e4m3fn``, bit-equal to the int8 path.
+
+    ``cap = 1024`` with ``zero_pad_tail=False`` takes the 2D store, which
+    repacks 1-byte floats as their int8 bits in VMEM; ``zero_pad_tail=True``
+    keeps the DMA-only 3D gather and zero-fills the tail in XLA.
+    """
+    self._require_tpu()
+    dev = self.accelerator_device
+    torch.manual_seed(6)
+    num_experts, ep_size, top_k, num_out_tokens, d_dim = 8, 2, 4, 320, 256
+    ids_list = []
+    for t in range(num_out_tokens):
+      if t % 3 == 0:
+        ids_list.append([0, 1, 2, 3])
+      elif t % 3 == 1:
+        ids_list.append([0, 2, 4, 6])
+      else:
+        ids_list.append([1, 3, 5, 7])
+    ids_flat_M = torch.tensor(ids_list, device=dev, dtype=torch.int32).reshape(
+        -1
+    )
+    ep_rank_1 = torch.zeros((1,), device=dev, dtype=torch.int32)
+    cap = 1024
+    self.assertEqual(
+        ragged_gather_tc.roe_gather_out_2d(cap, 1, zero_pad_tail),
+        not zero_pad_tail,
+    )
+    (_, token_ids_sorted_cap, _, start_count_2, *_) = (
+        ragged_gather_tc.roe_compute_routing(
+            ids_flat_M,
+            ep_rank_1,
+            num_experts=num_experts,
+            ep_size=ep_size,
+            top_k=top_k,
+            num_out_tokens=num_out_tokens,
+            cap=cap,
+            reduce_block_size=128,
+        )
+    )
+    start = int(start_count_2[0].item())
+    count = int(start_count_2[1].item())
+    sorted_tokens = token_ids_sorted_cap[start : start + count].long().cpu()
+    block = ragged_gather_tc.safe_gather_block_size(
+        d_dim,
+        1,
+        128,
+        out_2d=ragged_gather_tc.roe_gather_out_2d(cap, 1, zero_pad_tail),
+    )
+    x_q = (torch.randn(num_out_tokens, d_dim) * 4).to(torch.float8_e4m3fn)
+
+    def gather(x):
+      return ragged_gather_tc._roe_gather_fwd(
+          x.to(dev), token_ids_sorted_cap, start_count_2, cap, block,
+          zero_pad_tail,
+      ).cpu()
+
+    got = gather(x_q)
+    self.assertEqual(got.dtype, torch.float8_e4m3fn)
+    got_bits = got.view(torch.uint8)
+    want_bits = x_q.view(torch.uint8)[sorted_tokens]
+    torch.testing.assert_close(got_bits[:count], want_bits, rtol=0, atol=0)
+    # The same bytes as gathering their int8 bitcast.
+    i8_bits = gather(x_q.view(torch.int8)).view(torch.uint8)
+    torch.testing.assert_close(got_bits[:count], i8_bits[:count], rtol=0, atol=0)
+    tail_end = cap if zero_pad_tail else -(-count // block) * block
+    self.assertTrue(bool((got_bits[count:tail_end] == 0).all()))
 
   def test_2d_gather_path_matches_reference_and_ignores_tail_rows(self):
     """cap = 1024 takes the 2D gathers and the valid-prefix 2D -> 3D repack."""
@@ -1686,6 +1761,28 @@ class RoeWindowRoutingTest(parameterized.TestCase):
     ref = np.zeros((cap,), np.float32)
     ref[:count] = np.asarray(scores)[np.asarray(base[2][:count])]
     np.testing.assert_array_equal(np.asarray(with_scores[7]), ref)
+
+  def test_window_scores_with_overflow_raises(self):
+    """Scores with overflow outputs would shift the overflow outputs."""
+    num_experts, ep_size, top_k, g_tokens = 32, 4, 4, 64
+    rng = np.random.default_rng(0)
+    ids = jnp.asarray(_make_ids(rng, g_tokens, num_experts, top_k).reshape(-1))
+    scores = jnp.zeros((g_tokens * top_k,), jnp.float32)
+    with self.assertRaisesRegex(
+        ValueError, "with_overflow=True does not support scores_flat_M"
+    ):
+      ragged_gather_tc._roe_window_routing_metadata(
+          ids,
+          jnp.asarray([0], jnp.int32),
+          num_experts=num_experts,
+          ep_size=ep_size,
+          top_k=top_k,
+          num_out_tokens=g_tokens,
+          cap=64,
+          reduce_block_size=48,
+          with_overflow=True,
+          scores_flat_M=scores,
+      )
 
   def test_window_zero_count_and_empty(self):
     """Handles count == 0 (start == M) and m == 0 without OOB slices."""

@@ -39,10 +39,33 @@ class TpuMLAAttention(Attention):
 
   @dataclass(kw_only=True, slots=True)
   class Config(Attention.Config):
-    pass
+    save_output_fp8: bool = False
+    """Keep o for backward in e4m3 (``kernels.mla_attention``); pair with the
+    ``attention.inner_attention`` save region to skip the Splash forward replay
+    at half the saved bytes. Rounds ``wo``'s input to e4m3."""
+    fused_output_quant: bool = False
+    """With ``save_output_fp8``: the kernel epilogue writes the e4m3 o and its
+    scales, so the BF16 o is never written and XLA runs no quantize pass."""
+    requant_output: bool = False
+    """Feed the FP8 ``wo`` o's per-token e4m3 requantization, made in one
+    Pallas pass from the saved e4m3 o (``requantize_output``), instead of the
+    BF16 dequantized o that ``wo`` quantizes again. Same bits."""
 
   def __init__(self, config: Config):
     super().__init__(config)
+    self.save_output_fp8 = config.save_output_fp8
+    self.fused_output_quant = config.fused_output_quant
+    if self.fused_output_quant and not self.save_output_fp8:
+      raise ValueError("fused_output_quant needs save_output_fp8=True")
+    self.requant_output = config.requant_output
+    if self.requant_output:
+      # pylint: disable-next=g-import-not-at-top
+      from torchtitan.experiments.tpu.kernels.fp8_linear import TpuFp8Linear
+      if not (self.save_output_fp8 and isinstance(self.wo, TpuFp8Linear)
+              and self.wo.fp8_grad_input and self.wo.fp8_grad_weight):
+        raise ValueError(
+            "requant_output needs save_output_fp8 and wo as a TpuFp8Linear "
+            "with fp8_grad_input and fp8_grad_weight")
     if self.q_lora_rank == 0:
       raise ValueError("TpuMLAAttention needs q_lora_rank > 0 (wq_a / wq_b)")
     if self.qk_nope_head_dim != 128 or self.v_head_dim != 128:
@@ -100,11 +123,21 @@ class TpuMLAAttention(Attention):
           sin_BSR,
           segment_ids.reshape(batch, seq).to(torch.int32),
           scale=self.softmax_scale,
+          save_output_fp8=self.save_output_fp8,
+          fused_output_quant=self.fused_output_quant,
+          requantize_output=self.requant_output,
       )
+      x_quantized = None
+      if self.requant_output:
+        o_BSV, *x_quantized = o_BSV
       o_TV = o_BSV.view(num_tokens, -1)
     if spmd.is_type_checking():
       spmd.assert_type(o_TV, spmd.V, spmd.PartitionSpec(("dp", "cp"), "tp"))
-    return self.wo(o_TV)
+    if x_quantized is None:
+      return self.wo(o_TV)
+    # The requant op's int8 rows and scales carry no spmd_types type.
+    with spmd.no_typecheck():
+      return self.wo(o_TV, x_quantized=tuple(x_quantized))
 
 
 @register_tpu_cp_validator
@@ -123,10 +156,11 @@ class TpuMLAAttentionConverter(ModelConfigConverter):
 
   @dataclass(kw_only=True, slots=True)
   class Config(ModelConfigConverter.Config):
-    pass
+    save_output_fp8: bool = False
+    """``TpuMLAAttention.Config.save_output_fp8`` for every block."""
 
   def __init__(self, config: Config):
-    pass
+    self.save_output_fp8 = config.save_output_fp8
 
   def convert(self, model_config):
     for _, config, parent, field_name in list(
@@ -134,7 +168,8 @@ class TpuMLAAttentionConverter(ModelConfigConverter):
     ):
       if type(config) is not Attention.Config:
         continue
-      replacement = derive(config, TpuMLAAttention.Config)
+      replacement = derive(
+          config, TpuMLAAttention.Config, save_output_fp8=self.save_output_fp8)
       if parent is None:
         model_config = replacement
       elif isinstance(parent, list):

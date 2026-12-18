@@ -199,6 +199,18 @@ def _fp8_linear_op(
     return y, _to_i8(x_q), x_scale, _to_i8(w_q), w_scale
 
 
+@pallas.jax_op("tt_fp8::linear_xq")
+def _fp8_linear_xq_op(
+    x: jax.Array, x_q: jax.Array, x_scale: jax.Array, w: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``_fp8_linear_op`` from x's row quantization; x only carries dx."""
+    w_q, w_scale = _quantize(w, FWD_DTYPE, axis=1)
+    x_q = _from_i8(x_q).reshape(x.shape)
+    x_scale = x_scale.reshape(*x.shape[:-1], 1)
+    y = _dot(x_q, w_q, x.ndim - 1, 1) * x_scale * w_scale.reshape(-1)
+    return y.astype(x.dtype), _to_i8(w_q), w_scale
+
+
 @pallas.jax_op("tt_fp8::linear_bwd")
 def _fp8_linear_bwd_op(
     dy: jax.Array,
@@ -254,7 +266,25 @@ def _hp_dw_backward(ctx, grad_out, *unused_residual_grads):
         )
 
 
+def _xq_setup_context(ctx, inputs, output):
+    x, x_q, x_scale, _ = inputs
+    _, w_q, w_scale = output
+    ctx.mark_non_differentiable(w_q, w_scale)
+    ctx.save_for_backward(
+        x_q.view(x.shape), x_scale.view(*x.shape[:-1], 1), w_q, w_scale
+    )
+
+
+def _xq_backward(ctx, grad_out, *unused_residual_grads):
+    del unused_residual_grads
+    dx, dw = _fp8_linear_bwd_op(grad_out.contiguous(), *ctx.saved_tensors)
+    return dx, None, None, dw
+
+
 _fp8_linear_op.register_autograd(_backward, setup_context=_setup_context)
+_fp8_linear_xq_op.register_autograd(
+    _xq_backward, setup_context=_xq_setup_context
+)
 _fp8_linear_hp_dw_op.register_autograd(
     _hp_dw_backward, setup_context=_hp_dw_setup_context
 )
@@ -397,12 +427,28 @@ class TpuFp8Linear(Linear):
         self.fp8_grad_weight = config.fp8_grad_weight
         self.fp8_grad_input = config.fp8_grad_input
 
-    def forward(self, input: torch.Tensor) -> torch.Tensor:  # pylint: disable=redefined-builtin
+    def forward(
+        self,
+        input: torch.Tensor,  # pylint: disable=redefined-builtin
+        *,
+        x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """``x_quantized``: ``(x_q int8 e4m3 bits, x_scale [..., 1])``, the
+        input's per-row quantization made upstream
+        (``TpuMLAAttention.requant_output``); the forward then reads only it,
+        and dx still goes to ``input``. Keyword-only:
+        ``Module._redistribute_inputs`` pops positional parameter names."""
         weight = self.weight
         # Fallback for non-spmd_types FSDP paths where the gathered weight
         # arrives as a DTensor.
         if isinstance(weight, DTensor):
             weight = weight.to_local()
+        if x_quantized is not None:
+            if not (self.fp8_grad_input and self.fp8_grad_weight):
+                raise ValueError(
+                    "x_quantized needs fp8_grad_input and fp8_grad_weight"
+                )
+            return _fp8_linear_xq_op(input, *x_quantized, weight)[0]
         return fp8_linear(
             input, weight, self.fp8_grad_weight, self.fp8_grad_input
         )

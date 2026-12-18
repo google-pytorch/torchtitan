@@ -1,4 +1,6 @@
 import dataclasses
+import sys
+import types
 from unittest import mock
 
 import pytest
@@ -497,6 +499,72 @@ def test_dispatch_options_override_sets_config():
     assert not root.router.vpu_gather_bwd
 
 
+def test_router_one_hot_select_matches_gather():
+    """``vpu_gather_fwd``'s one-hot forward and VPU backward equal ``gather``'s.
+
+    Bitwise: every one-hot row sum adds one selected value to zeros.
+    """
+    from torchtitan.experiments.tpu.components import router as tpu_router
+
+    torch.manual_seed(0)
+    num_tokens, num_experts, top_k = 64, 32, 8
+    scores = torch.rand(num_tokens, num_experts)
+    idx = torch.stack(
+        [torch.randperm(num_experts)[:top_k] for _ in range(num_tokens)]
+    )
+    grad = torch.randn(num_tokens, top_k)
+    ref_in = scores.clone().requires_grad_()
+    ref = ref_in.gather(-1, idx)
+    ref.backward(grad)
+    for vpu_gather_fwd in (False, True):
+        x = scores.clone().requires_grad_()
+        with mock.patch.object(
+            tpu_router, "_one_hot_select", wraps=tpu_router._one_hot_select
+        ) as select:
+            out = tpu_router._DistinctRowGather.apply(x, idx, vpu_gather_fwd)
+        assert select.call_count == int(vpu_gather_fwd)
+        out.backward(grad)
+        assert torch.equal(out, ref)
+        assert torch.equal(x.grad, ref_in.grad)
+
+
+def test_use_expert_parallel_sets_router_vpu_gather():
+    from torchtitan.config.configurable import Configurable
+    from torchtitan.experiments.tpu.components.expert_parallel import (
+        use_expert_parallel,
+    )
+    from torchtitan.experiments.tpu.components.router import (
+        TpuTokenChoiceTopKRouter,
+    )
+    from torchtitan.models.common.activation import Sigmoid
+    from torchtitan.models.common.linear import RouterGateLinear
+    from torchtitan.models.common.moe import TokenChoiceTopKRouter
+
+    @dataclasses.dataclass(kw_only=True, slots=True)
+    class Root(Configurable.Config):
+        router: TokenChoiceTopKRouter.Config
+
+    root = Root(
+        router=TokenChoiceTopKRouter.Config(
+            num_experts=4,
+            top_k=2,
+            gate=RouterGateLinear.Config(in_features=8, out_features=4),
+            score_func=Sigmoid.Config(),
+        )
+    )
+    use_expert_parallel(root, ep_degree=2, router_vpu_gather=True)
+    assert isinstance(root.router, TpuTokenChoiceTopKRouter.Config)
+    router = root.router.build()
+    assert router.vpu_gather_fwd and router.vpu_gather_bwd
+
+    # `False` overrides a recipe that turned it on; `None` keeps the recipe's.
+    use_expert_parallel(root, ep_degree=2, router_vpu_gather=None)
+    assert root.router.vpu_gather_fwd
+    use_expert_parallel(root, ep_degree=2, router_vpu_gather=False)
+    assert isinstance(root.router, TpuTokenChoiceTopKRouter.Config)
+    assert not root.router.vpu_gather_fwd
+
+
 @pytest.mark.parametrize("reuse_inverse", [False, True])
 def test_local_dispatch_padding_mask_sentinel(reuse_inverse):
     num_experts, top_k = 3, 2
@@ -562,12 +630,19 @@ def test_ep_combine_delegates_to_standard_dispatcher():
     dispatcher = TpuAllToAllTokenDispatcher.Config(
         num_experts=2, top_k=2
     ).build()
-    dispatcher.ep_mesh = object()
     expected = torch.tensor([1.0])
 
-    with mock.patch.object(
-        AllToAllTokenDispatcher, "combine", return_value=expected
-    ) as combine:
+    with (
+        mock.patch.object(
+            TpuAllToAllTokenDispatcher,
+            "ep_mesh",
+            new_callable=mock.PropertyMock,
+            return_value=object(),
+        ),
+        mock.patch.object(
+            AllToAllTokenDispatcher, "combine", return_value=expected
+        ) as combine,
+    ):
         actual = dispatcher.combine(
             torch.empty(0), mock.sentinel.metadata, torch.empty(0)
         )
@@ -778,11 +853,18 @@ def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
     )
     plain_config.skip_padding_tokens = True
     plain_moe = plain_config.build()
-    plain_moe.routed_experts.token_dispatcher.ep_mesh = _FakeEpMesh()
-    with pytest.raises(
-        NotImplementedError,
-        match=r"EP dispatcher 'AllToAllTokenDispatcher' does not support padding_mask_T",
-    ) as exc_info:
+    with (
+        mock.patch.object(
+            AllToAllTokenDispatcher,
+            "ep_mesh",
+            new_callable=mock.PropertyMock,
+            return_value=_FakeEpMesh(),
+        ),
+        pytest.raises(
+            NotImplementedError,
+            match=r"EP dispatcher 'AllToAllTokenDispatcher' does not support padding_mask_T",
+        ) as exc_info,
+    ):
         plain_moe(x, padding_mask_T=padding_mask_T)
     assert "tpu_config" not in str(exc_info.value)
     assert "transport" not in str(exc_info.value)
@@ -1006,10 +1088,10 @@ def _parallel_dims_with_ep(has_ep):
 def test_scale_before_down_proj_refuses_expert_parallelism_at_parallelize():
   routed = _row_scaled_routed_experts()
   with mock.patch(
-      "torchtitan.models.common.moe.RoutedExperts.parallelize"
+      "torchtitan.models.common.moe.RoutedExperts._parallelize"
   ) as parent_parallelize:
     with pytest.raises(ValueError, match="expert_parallel_degree=1"):
-      routed.parallelize(_parallel_dims_with_ep(has_ep=True))
+      routed._parallelize(_parallel_dims_with_ep(has_ep=True))
   parent_parallelize.assert_not_called()
 
 
@@ -1030,28 +1112,28 @@ def _fp8_chunked_overflow_routed_experts():
 def test_fp8_experts_refuse_chunked_overflow_under_ep_at_parallelize():
   routed = _fp8_chunked_overflow_routed_experts()
   with mock.patch(
-      "torchtitan.models.common.moe.RoutedExperts.parallelize"
+      "torchtitan.models.common.moe.RoutedExperts._parallelize"
   ) as parent_parallelize:
     with pytest.raises(NotImplementedError, match="ep_overflow_mode='chunked'"):
-      routed.parallelize(_parallel_dims_with_ep(has_ep=True))
+      routed._parallelize(_parallel_dims_with_ep(has_ep=True))
   parent_parallelize.assert_not_called()
 
 
 def test_fp8_experts_allow_chunked_overflow_without_ep_at_parallelize():
   routed = _fp8_chunked_overflow_routed_experts()
   with mock.patch(
-      "torchtitan.models.common.moe.RoutedExperts.parallelize"
+      "torchtitan.models.common.moe.RoutedExperts._parallelize"
   ) as parent_parallelize:
-    routed.parallelize(_parallel_dims_with_ep(has_ep=False))
+    routed._parallelize(_parallel_dims_with_ep(has_ep=False))
   parent_parallelize.assert_called_once()
 
 
 def test_scale_before_down_proj_allows_ep1_parallelize():
   routed = _row_scaled_routed_experts()
   with mock.patch(
-      "torchtitan.models.common.moe.RoutedExperts.parallelize"
+      "torchtitan.models.common.moe.RoutedExperts._parallelize"
   ) as parent_parallelize:
-    routed.parallelize(_parallel_dims_with_ep(has_ep=False))
+    routed._parallelize(_parallel_dims_with_ep(has_ep=False))
   parent_parallelize.assert_called_once()
 
 
@@ -1069,9 +1151,9 @@ def test_scale_before_down_proj_allows_tpu_ep_transports_at_parallelize(
       scale_before_down_proj=True,
   ).build()
   with mock.patch(
-      "torchtitan.models.common.moe.RoutedExperts.parallelize"
+      "torchtitan.models.common.moe.RoutedExperts._parallelize"
   ) as parent_parallelize:
-    routed.parallelize(_parallel_dims_with_ep(has_ep=True))
+    routed._parallelize(_parallel_dims_with_ep(has_ep=True))
   parent_parallelize.assert_called_once()
 
 
@@ -1525,3 +1607,305 @@ def test_pack_routing_all_gather_chunked_ep_matches_unpacked():
     torch.testing.assert_close(out_packed, out_unpacked, rtol=0, atol=0)
     for g_packed, g_unpacked in zip(grads_packed, grads_unpacked, strict=True):
         torch.testing.assert_close(g_packed, g_unpacked, rtol=0, atol=0)
+
+
+_RAGGED_GATHER_TC = "torchtitan.experiments.tpu.kernels.ragged_gather_tc"
+
+
+def _fake_roe_gather_kernels(calls: list) -> types.ModuleType:
+    """Pure-PyTorch ``_roe_gather_fwd``/``_roe_gather_bwd`` for CPU tests.
+
+    The forward copies the routed rows bit for bit in the input's dtype and
+    zeroes the rows past the count; the backward index-adds the valid rows'
+    gradient back to their tokens, read from ``tokens`` (this fake's routing
+    passes the sorted token ids there). ``calls`` records each call's input
+    dtype and shape.
+    """
+    fake = types.ModuleType(_RAGGED_GATHER_TC)
+
+    def _roe_gather_fwd(
+        x_all, token_ids_sorted_cap, start_count_2, cap, block, zero_pad_tail
+    ):
+        del block, zero_pad_tail
+        calls.append(("fwd", x_all.dtype, tuple(x_all.shape)))
+        rows = x_all.reshape(x_all.shape[0], -1)[token_ids_sorted_cap.long()]
+        valid = (torch.arange(cap) < start_count_2[1]).unsqueeze(-1)
+        return torch.where(valid, rows, torch.zeros_like(rows))
+
+    def _roe_gather_bwd(
+        grad, start_count_2, src_rows, tokens, blocks, num_indices,
+        num_out_tokens, top_k, reduce_block, out_3d,
+    ):
+        del src_rows, blocks, num_indices, top_k, reduce_block, out_3d
+        calls.append(("bwd", grad.dtype, tuple(grad.shape)))
+        valid = (torch.arange(grad.shape[0]) < start_count_2[1]).unsqueeze(-1)
+        rows = torch.where(valid, grad.float(), torch.zeros(()))
+        out = rows.new_zeros(num_out_tokens, grad.shape[-1])
+        return out.index_add(0, tokens.long(), rows).to(grad.dtype)
+
+    fake._roe_gather_fwd = _roe_gather_fwd
+    fake._roe_gather_bwd = _roe_gather_bwd
+    return fake
+
+
+def _quantized_sort_gather(carrier, x_all_q, scale_G, ids, start_count_2):
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    empty = torch.zeros(0, dtype=torch.int32)
+    return td._RoEQuantizedSortGather.apply(
+        carrier, x_all_q, scale_G, ids, start_count_2, empty, ids, empty,
+        ids.shape[0], 2, 32, 32, False, False,
+    )
+
+
+def test_roe_quantized_sort_gather_keeps_float8_rows_and_a_storage_free_carrier():
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    g, d, cap, count = 12, 256, 16, 10
+    torch.manual_seed(3)
+    x = torch.randn(g, d, dtype=torch.bfloat16, requires_grad=True)
+    carrier = td._EpGradReduceScatterCarrier.apply(x, None, None)
+    x_q = torch.randn(g, d).to(torch.float8_e4m3fn)
+    scale = torch.rand(g) + 0.5
+    ids = torch.randint(0, g, (cap,), dtype=torch.int32)
+    start_count_2 = torch.tensor([0, count], dtype=torch.int32)
+    calls = []
+    with mock.patch.dict(sys.modules, {_RAGGED_GATHER_TC: _fake_roe_gather_kernels(calls)}):
+        routed, rows_q, rows_scale = _quantized_sort_gather(
+            carrier, x_q, scale, ids, start_count_2
+        )
+        # The routed carrier has the routed rows' shape but no storage.
+        assert routed.shape == (cap, d)
+        assert routed.stride() == (0, 0)
+        assert routed.dtype == torch.bfloat16
+        assert routed.requires_grad
+        # The gathered rows stay float8_e4m3fn: no int8 anywhere.
+        assert rows_q.dtype == torch.float8_e4m3fn
+        assert not rows_q.requires_grad and not rows_scale.requires_grad
+        valid_ids = ids[:count].long()
+        assert torch.equal(
+            rows_q[:count].view(torch.uint8), x_q[valid_ids].view(torch.uint8)
+        )
+        assert bool((rows_q[count:].view(torch.uint8) == 0).all())
+        assert rows_scale.shape == (cap, 1)
+        torch.testing.assert_close(
+            rows_scale[:count, 0], scale[valid_ids], rtol=0, atol=0
+        )
+        assert bool((rows_scale[count:] == 0).all())
+        grad = torch.randn(cap, d, dtype=torch.bfloat16)
+        routed.backward(grad)
+    assert calls == [
+        ("fwd", torch.float8_e4m3fn, (g, d)),
+        ("bwd", torch.bfloat16, (cap, d)),
+    ]
+    expected = torch.zeros(g, d).index_add(0, valid_ids, grad[:count].float())
+    torch.testing.assert_close(x.grad, expected.to(torch.bfloat16))
+
+
+def test_roe_quantized_sort_gather_without_grad_skips_the_backward():
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    g, d, cap = 8, 128, 8
+    x = torch.randn(g, d, dtype=torch.bfloat16)  # Needs no gradient.
+    carrier = td._EpGradReduceScatterCarrier.apply(x, None, None)
+    assert not carrier.requires_grad
+    calls = []
+    with mock.patch.dict(sys.modules, {_RAGGED_GATHER_TC: _fake_roe_gather_kernels(calls)}):
+        routed, rows_q, _ = _quantized_sort_gather(
+            carrier,
+            torch.randn(g, d).to(torch.float8_e4m3fn),
+            torch.ones(g),
+            torch.arange(cap, dtype=torch.int32),
+            torch.tensor([0, cap], dtype=torch.int32),
+        )
+    assert not routed.requires_grad
+    assert routed.stride() == (0, 0)
+    assert rows_q.dtype == torch.float8_e4m3fn
+    assert [c[0] for c in calls] == ["fwd"]
+
+
+def test_quantize_tokens_rowwise_returns_float8_rows_on_cpu():
+    fp8 = pytest.importorskip(
+        "torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul"
+    )
+    torch.manual_seed(4)
+    x = torch.randn(6, 256, dtype=torch.bfloat16) * 3
+    x[2] = 0  # An all-zero row gets the floored scale.
+    x_q, scale = fp8.quantize_tokens_rowwise(x)
+    assert x_q.dtype == torch.float8_e4m3fn
+    assert x_q.shape == x.shape
+    assert scale.dtype == torch.float32
+    assert scale.shape == (6,)
+    want = torch.clamp(
+        x.float().abs().amax(dim=-1) / torch.finfo(torch.float8_e4m3fn).max,
+        min=fp8.fp8_scale.MIN_SCALE,
+    )
+    torch.testing.assert_close(scale, want, rtol=0, atol=0)
+    deq = x_q.float() * scale.unsqueeze(-1)
+    assert float((deq - x.float()).norm() / x.float().norm()) < 0.05
+    assert bool((x_q[2].float() == 0).all())
+
+
+def test_pad_fp8_rows_keeps_float8_and_appends_zero_rows():
+    fp8 = pytest.importorskip(
+        "torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul"
+    )
+    x_q = torch.randn(6, 256).to(torch.float8_e4m3fn)
+    assert fp8.pad_fp8_rows(x_q, 0) is x_q
+    padded = fp8.pad_fp8_rows(x_q, 10)
+    assert padded.dtype == torch.float8_e4m3fn
+    assert padded.shape == (16, 256)
+    assert torch.equal(padded[:6].view(torch.uint8), x_q.view(torch.uint8))
+    assert bool((padded[6:].view(torch.uint8) == 0).all())
+
+
+@pytest.mark.parametrize("ep_transport", ["all_to_all", "ragged_all_to_all"])
+def test_quantize_token_all_gather_rejects_non_roe_transports(ep_transport):
+    config = TpuAllToAllTokenDispatcher.Config(
+        num_experts=8,
+        top_k=2,
+        ep_transport=ep_transport,
+        ep_quantize_token_all_gather=True,
+    )
+    with pytest.raises(ValueError, match="ep_quantize_token_all_gather"):
+        config.build()
+
+
+@pytest.mark.parametrize("ep_transport", [None, "auto", "ring_of_experts"])
+def test_quantize_token_all_gather_accepts_roe_capable_transports(ep_transport):
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=8,
+        top_k=2,
+        ep_transport=ep_transport,
+        ep_quantize_token_all_gather=True,
+    ).build()
+    assert dispatcher.ep_quantize_token_all_gather
+
+
+def test_quantize_token_all_gather_warns_once_on_upstream_all_to_all():
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    # Unset transport, never passed through `use_expert_parallel`: upstream's
+    # all-to-all dispatches BF16 tokens.
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=8, top_k=2, ep_quantize_token_all_gather=True
+    ).build()
+    dispatcher.ep_mesh = _FakeEpMesh(2)
+    x = torch.randn(4, 128)
+    sentinel = object()
+    with (
+        mock.patch.object(
+            AllToAllTokenDispatcher, "dispatch", return_value=sentinel
+        ),
+        mock.patch.object(td.logger, "warning") as warning,
+    ):
+        for _ in range(2):
+            assert dispatcher.dispatch(x, None, None, None) is sentinel
+    assert warning.call_count == 1
+    assert "ep_quantize_token_all_gather has no effect" in warning.call_args[0][0]
+    assert warning.call_args[0][2] == "all_to_all"
+
+
+def test_quantize_token_all_gather_warns_when_auto_picks_ragged():
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    dispatcher = TpuAllToAllTokenDispatcher.Config(
+        num_experts=8,
+        top_k=2,
+        ep_transport="auto",
+        ep_quantize_token_all_gather=True,
+    ).build()
+    dispatcher.ep_mesh = _FakeEpMesh(2)
+    holder = torch.nn.Module()
+    dispatcher.bind_ep_rank_holder(holder)
+    x = torch.randn(4, 128)  # On CPU, "auto" cannot pick Ring-of-Experts.
+
+    class _Stop(Exception):
+        pass
+
+    with (
+        mock.patch.object(dispatcher, "_local_reorder", side_effect=_Stop),
+        mock.patch.object(td.logger, "warning") as warning,
+    ):
+        for _ in range(2):
+            with pytest.raises(_Stop):
+                dispatcher.dispatch(x, None, None, None)
+    assert warning.call_count == 1
+    assert warning.call_args[0][1:] == ("auto", "ragged_all_to_all")
+
+    # Without the flag there is nothing to warn about.
+    dispatcher.ep_quantize_token_all_gather = False
+    dispatcher._warned_unquantized_transport = False
+    with mock.patch.object(td.logger, "warning") as warning:
+        dispatcher._warn_unquantized_token_transport("ragged_all_to_all")
+    warning.assert_not_called()
+
+
+def test_dispatch_and_combine_carry_their_ep_annotations():
+    """``dispatch``/``combine`` tag their FX nodes ``EP: dispatch``/``combine``.
+
+    Graph passes (``is_ep_collective``) find the EP collectives by these tags,
+    so they must stay on the methods themselves.
+    """
+    import torch.fx.traceback as fx_traceback
+
+    # Unset transport under EP: both delegate to upstream's all-to-all.
+    dispatcher = TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2).build()
+    dispatcher.ep_mesh = _FakeEpMesh(2)
+    seen = {}
+
+    def record(name):
+        def fn(*args, **kwargs):
+            del args, kwargs
+            seen[name] = fx_traceback.current_meta.get("custom", {}).get("EP")
+            return name
+
+        return fn
+
+    with (
+        mock.patch.object(AllToAllTokenDispatcher, "dispatch", side_effect=record("dispatch")),
+        mock.patch.object(AllToAllTokenDispatcher, "combine", side_effect=record("combine")),
+    ):
+        assert dispatcher.dispatch(None, None, None, None) == "dispatch"
+        assert dispatcher.combine(None, None, None) == "combine"
+    assert seen == {"dispatch": "dispatch", "combine": "combine"}
+    assert not hasattr(
+        TpuAllToAllTokenDispatcher._warn_unquantized_token_transport, "__wrapped__"
+    )
+
+
+def test_tpu_all_to_all_ep_mesh_fallback_pinning_and_clear():
+    """``TpuAllToAllTokenDispatcher.ep_mesh`` falls back to SPMD unless pinned."""
+    from types import SimpleNamespace
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+    from torchtitan.models.common.moe import GroupedExperts, RoutedExperts
+
+    routed = TpuRoutedExperts.Config(
+        inner_experts=GroupedExperts.Config(dim=8, hidden_dim=12, num_experts=2),
+        token_dispatcher=TpuAllToAllTokenDispatcher.Config(num_experts=4, top_k=2),
+    ).build()
+    dispatcher = routed.token_dispatcher
+    ambient_mesh = _FakeEpMesh(2)
+    pinned_mesh = _FakeEpMesh(4)
+
+    with mock.patch.object(
+        td, "spmd_sparse_mesh", return_value={"ep": ambient_mesh}
+    ):
+        assert dispatcher.ep_mesh is ambient_mesh
+
+    parallel_dims = SimpleNamespace(
+        ep_enabled=True,
+        get_optional_mesh=lambda name: pinned_mesh if name == "ep" else None,
+    )
+    with (
+        mock.patch.object(td, "spmd_sparse_mesh", return_value=None),
+        mock.patch.object(RoutedExperts, "_parallelize", return_value=routed),
+    ):
+        routed._parallelize(parallel_dims)
+        assert dispatcher.ep_mesh is pinned_mesh
+
+    dispatcher.ep_mesh = None
+    with mock.patch.object(
+        td, "spmd_sparse_mesh", return_value={"ep": ambient_mesh}
+    ):
+        assert dispatcher.ep_mesh is ambient_mesh

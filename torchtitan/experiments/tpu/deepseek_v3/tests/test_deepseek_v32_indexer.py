@@ -15,6 +15,8 @@ import torchtitan.experiments.tpu.deepseek_v3 as deepseek_v3_tpu
 from torchtitan.experiments.tpu.deepseek_v3 import config_registry
 from torchtitan.experiments.tpu.deepseek_v3.indexer import (
     DeepSeekV32Attention,
+    _kth_largest,
+    _order_key,
     allowed_keys,
     index_scores,
     masked_attention,
@@ -117,6 +119,36 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
         )
     with self.assertRaisesRegex(ValueError, "16- or 32-bit"):
       bits.topk_mask(torch.zeros(1, seq_len, seq_len, dtype=torch.float64), allowed)
+
+  def test_int32_bit_search_matches_int64_search(self):
+    # The search before the sign bit was split out: int64 keys, so adding
+    # 2**31 to the lowest 32-bit key does not overflow.
+    def int64_kth_largest(score, k):
+      key = score.view(torch.int32).to(torch.int64)
+      key = key ^ ((key >> 31) & ((1 << 31) - 1))
+      key = key.masked_fill(score == 0, 0)
+      threshold = torch.full_like(key[..., :1], -(1 << 31))
+      for bit in reversed(range(32)):
+        candidate = threshold + (1 << bit)
+        keep = (key >= candidate).sum(dim=-1, keepdim=True) >= k
+        threshold = torch.where(keep, candidate, threshold)
+      return threshold
+
+    # Rows whose k-th score is negative, zero (either sign), positive, -inf,
+    # or a float32 extreme.
+    k = 4
+    score = torch.randn(64, 16) * 1e3
+    score[1] = -torch.rand(16)
+    score[2, :k] = -0.0
+    score[2, k:] = -1.0
+    score[3] = float("-inf")
+    score[4, :k] = torch.finfo(torch.float32).max
+    score[5, :k] = -torch.finfo(torch.float32).max
+    score[5, k:] = float("-inf")
+    score[6, :k] = torch.finfo(torch.float32).tiny
+    got = _kth_largest(_order_key(score), k, bits=32)
+    self.assertEqual(got.dtype, torch.int32)
+    torch.testing.assert_close(got.long(), int64_kth_largest(score, k))
 
   def test_masked_attention_matches_causal_sdpa(self):
     batch, seq_len, heads, head_dim = 2, 24, 4, 16

@@ -19,6 +19,13 @@ export WORKLOAD_IMAGE=YOUR_TORCHTITAN_IMAGE
 - **SparseCore Offloading**: This configuration achieves high MFU by utilizing
   SparseCore collective offloading for FSDP, requested through the config's
   `--libtpu-init-flags` and exported before PJRT initialization.
+- **Latency-hiding layer scheduler off**: the command sets
+  `xla_tpu_enable_latency_hiding_layer_scheduler=false` and keeps
+  `xla_tpu_enable_sparse_core_collective_aggregator=true`. On this recipe the
+  layer scheduler costs about 5-6% throughput with no memory benefit (measured
+  on libtpu 0.0.50 and 0.0.51). The aggregator stays on: it is what offloads the
+  FSDP collectives to SparseCore. The reverse combination (aggregator off,
+  scheduler on) fails to compile.
 - **Graph Capture**: The optimizer and backward pass are fully captured into a single XLA graph via `--compile.optimizer_compile=in_graph`.
 - **Splash Attention**: Q/K/V layouts and backward tiles are configured in the `qwen3_8b` model config.
 - **Batch shape**: 6 sequences of 2048 tokens per data-parallel rank. Batch size
@@ -60,15 +67,15 @@ gcluster job submit \
     --parallelism.use_simple_fsdp \
     --parallelism.enable_tpu_topo_mesh \
     --compile.optimizer_compile=in_graph \
-    --libtpu-init-flags='xla_tpu_dvfs_p_state=7 xla_tpu_scoped_vmem_limit_kib=65472 xla_tpu_enable_sparse_core_collective_aggregator=true xla_tpu_enable_latency_hiding_layer_scheduler=true xla_tpu_use_single_sparse_core_for_reduce_scatter_offload=false'"
+    --libtpu-init-flags='xla_tpu_dvfs_p_state=7 xla_tpu_scoped_vmem_limit_kib=65472 xla_tpu_enable_sparse_core_collective_aggregator=true xla_tpu_enable_latency_hiding_layer_scheduler=false xla_tpu_use_single_sparse_core_for_reduce_scatter_offload=false'"
 ```
 
 ## Expected Metrics
 
-With this configuration, you should observe the following metrics around step 30 (as of 10/30/2026):
+With this configuration, you should observe the following metrics around step 30 (as of 12/03/2026, libtpu 0.0.51):
 
-- **TPS (Tokens per second)**: ~12,600
-- **TFLOPS**: ~618
-- **MFU**: ~53.6%
-- **Step Time (time_end_to_end)**: ~0.98s
-- **Memory**: 79.61GiB (82.92%)
+- **TPS (Tokens per second)**: ~13,000
+- **TFLOPS**: ~637
+- **MFU**: ~55.2%
+- **Step Time (time_end_to_end)**: ~0.95s
+- **Memory**: 90.79GiB (94.57%)

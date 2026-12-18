@@ -35,7 +35,7 @@ from torchtitan.config import (
     TORCH_DTYPE_MAP,
 )
 from torchtitan.config.configs import TrainingConfig
-from torchtitan.distributed import ParallelDims
+from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
     check_layers_are_stackable,
@@ -194,7 +194,7 @@ def _build(
     ``segment_lengths`` is passed to the stacking converter, see
     ``with_tpu_stacked_layers``.
     """
-    parallel_dims = ParallelDims(
+    parallelism_context = ParallelismContext(
         dp_replicate=1,
         dp_shard=world_size,
         cp=1,
@@ -224,7 +224,7 @@ def _build(
             holder._fsdp_shard_dim = holder.plan_shard_dims(world_size)  # pylint: disable=protected-access
     model = apply_simple_fsdp(
         model,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         training=training,
     )
     if flatten:
@@ -691,7 +691,7 @@ class TestLayerStack(unittest.TestCase):
         """EP > 1 on a stacked model without routed-expert stacks must fail loudly."""
         with torch.device("meta"):
             model = with_tpu_stacked_layers(_config(), use_scan=False).build()
-        parallel_dims = ParallelDims(
+        parallelism_context = ParallelismContext(
             dp_replicate=1,
             dp_shard=2,
             cp=1,
@@ -705,7 +705,7 @@ class TestLayerStack(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "moe\\.routed_experts\\."):
             shard_expert_stacks(
-                model, parallel_dims=parallel_dims, training=training
+                model, parallelism_context=parallelism_context, training=training
             )
 
 
@@ -1243,7 +1243,7 @@ class TestDeepSeekV3(unittest.TestCase):
                 if layer.moe_enabled:
                     layer.moe.expert_bias_E.normal_()
         tokens = torch.randint(0, source.config.vocab_size, (TOKENS,))
-        parallel_dims = ParallelDims(
+        parallelism_context = ParallelismContext(
             dp_replicate=1, dp_shard=1, cp=1, tp=1, pp=1, ep=1, world_size=1
         )
 
@@ -1256,7 +1256,7 @@ class TestDeepSeekV3(unittest.TestCase):
             output.sum().backward()
             counts = [moe.router.tokens_per_expert_E.clone() for moe in moes(model)]
             optimizers = OptimizersContainer(default_adamw(), model_parts=[model])
-            register_moe_load_balancing_hook(optimizers, [model], parallel_dims)
+            register_moe_load_balancing_hook(optimizers, [model], parallelism_context)
             optimizers.step()
             bias = [moe.expert_bias_E.clone() for moe in moes(model)]
             return output, counts, bias

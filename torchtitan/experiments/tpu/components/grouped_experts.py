@@ -339,7 +339,7 @@ class TpuGroupedExperts(GroupedExperts):
         with torch.no_grad():
             param.copy_(canonical.transpose(-2, -1))
 
-    def _distribute_states(self, parallel_dims) -> None:
+    def _distribute_states(self, parallelism_context) -> None:
         if (
             self.use_kernel_native_weight_layout
             and not self._native_sharding_applied
@@ -353,7 +353,7 @@ class TpuGroupedExperts(GroupedExperts):
             self._sharding_config = self._with_prequantized_placements(
                 self._sharding_config
             )
-        super()._distribute_states(parallel_dims)
+        super()._distribute_states(parallelism_context)
 
     @staticmethod
     def _canonical_weights_on_save(module, state_dict, prefix, local_metadata) -> None:

@@ -513,7 +513,7 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
 
 def configure_simple_fsdp_shard_dims(
     model: nn.Module,
-    parallel_dims: Any,
+    parallelism_context: Any,
 ) -> list[str]:
     """Picks SimpleFSDP shard axes that divide evenly, for any decoder model.
 
@@ -523,15 +523,15 @@ def configure_simple_fsdp_shard_dims(
 
     Args:
         model: The model to configure, before ``apply_simple_fsdp``.
-        parallel_dims: Parallel dimensions; FSDP degree is ``dp_shard * cp``.
+        parallelism_context: Parallel dimensions; FSDP degree is ``dp_shard * cp``.
 
     Returns:
         FQNs of the modules moved to dim 1.
     """
-    if parallel_dims is None:
+    if parallelism_context is None:
         return []
-    fsdp_degree = getattr(parallel_dims, "dp_shard", 1) * getattr(
-        parallel_dims, "cp", 1
+    fsdp_degree = getattr(parallelism_context, "dp_shard", 1) * getattr(
+        parallelism_context, "cp", 1
     )
     if fsdp_degree <= 1:
         return []

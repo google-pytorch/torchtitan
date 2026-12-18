@@ -43,7 +43,7 @@ import torchtitan.trainer
 
 TORCH_DTYPE_MAP = torchtitan.config.TORCH_DTYPE_MAP
 JobConfig = torchtitan.trainer.Trainer.Config
-ParallelDims = torchtitan.distributed.ParallelDims
+ParallelismContext = torchtitan.distributed.ParallelismContext
 logger = logging.getLogger(__name__)
 
 TrainStepCallback = Callable[[int, nn.Module, torch.Tensor, torch.Tensor, torch.Tensor], None]
@@ -110,7 +110,7 @@ class TrainerMinimal:
       distributed_utils.init_single_rank_process_group()
 
     parallelism_config = self.job_config.parallelism
-    self.parallel_dims = ParallelDims(
+    self.parallelism_context = ParallelismContext(
         dp_shard=parallelism_config.data_parallel_shard_degree,
         dp_replicate=parallelism_config.data_parallel_replicate_degree,
         cp=parallelism_config.context_parallel_degree,
@@ -120,7 +120,7 @@ class TrainerMinimal:
         world_size=self.world_size,
     )
 
-    logger.info(f"parallel_dims: {self.parallel_dims}")
+    logger.info(f"parallelism_context: {self.parallelism_context}")
 
     # Workaround if we run without distrubuted training.
     batch_degree, batch_rank = 1, 0
@@ -128,21 +128,21 @@ class TrainerMinimal:
     self.cp_mesh = None
     self.loss_mesh = None
     if world_size > 1:
-      if self.parallel_dims.dp_enabled:
+      if self.parallelism_context.dp_enabled:
         # Upstream ec953b36 removed the "batch" mesh; "dp" folds
         # dp_replicate and dp_shard the same way.
-        self.batch_mesh = self.parallel_dims.get_mesh("dp")
+        self.batch_mesh = self.parallelism_context.get_mesh("dp")
         batch_degree, batch_rank = (
             self.batch_mesh.size(), self.batch_mesh.get_local_rank())
       else:
         batch_degree, batch_rank = 1, 0
-      if self.parallel_dims.cp_enabled:
-        self.cp_mesh = self.parallel_dims.get_mesh("cp")
-      if self.parallel_dims.dp_cp_enabled:
+      if self.parallelism_context.cp_enabled:
+        self.cp_mesh = self.parallelism_context.get_mesh("cp")
+      if self.parallelism_context.dp_cp_enabled:
         # Labels are sharded over DP and CP, so token counts sum over both.
-        self.loss_mesh = self.parallel_dims.get_mesh("loss")
+        self.loss_mesh = self.parallelism_context.get_mesh("loss")
 
-      logger.info(f"world_mesh: {self.parallel_dims.world_mesh}")
+      logger.info(f"world_mesh: {self.parallelism_context.world_mesh}")
 
       seed = job_config.debug.seed or 42
       torch.manual_seed(seed)
@@ -155,7 +155,7 @@ class TrainerMinimal:
       # # Set random seed, and maybe enable deterministic mode
       # # (mainly for debugging, expect perf loss).
       # dist_utils.set_determinism(
-      #     self.parallel_dims,
+      #     self.parallelism_context,
       #     self.device,
       #     job_config.debug,
       #     distinct_seed_mesh_dims=["pp"],
@@ -264,7 +264,7 @@ class TrainerMinimal:
       parallelize = tpu_parallelize_fn(model) or type(model).parallelize
       parallelize(
           model,
-          parallel_dims=self.parallel_dims,
+          parallelism_context=self.parallelism_context,
           training=job_config.training,
           parallelism=job_config.parallelism,
           compile_config=job_config.compile,
@@ -296,7 +296,7 @@ class TrainerMinimal:
     # collectives read, so components such as ChunkedLossWrapper support loss
     # parallelism without the training loop handling it explicitly.
     self.train_context = lambda: dist_utils.get_spmd_context(
-        parallel_dims=self.parallel_dims,
+        parallelism_context=self.parallelism_context,
     )
     self.step_callback = step_callback
 
@@ -339,7 +339,7 @@ class TrainerMinimal:
           }
           return self.model.preprocess_inputs(
               batch,
-              parallelism_context=self.parallel_dims,
+              parallelism_context=self.parallelism_context,
               parallelism=self.job_config.parallelism,
               max_num_documents=getattr(self.dataloader, "max_num_documents", None),
               max_context_length=seq_len,

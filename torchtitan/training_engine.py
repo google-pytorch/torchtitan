@@ -198,16 +198,6 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         self.loss_metrics = {}
         self._initialize_distributed_runtime()
 
-    # Fork divergence from upstream pytorch/torchtitan: the TPU lane still
-    # reads/writes the pre-#4905 name.
-    @property
-    def parallel_dims(self) -> ParallelismContext:
-        return self.parallelism_context
-
-    @parallel_dims.setter
-    def parallel_dims(self, value: ParallelismContext) -> None:
-        self.parallelism_context = value
-
     def _initialize_distributed_runtime(self) -> None:
         """Initialize the device, distributed meshes, GC, and deterministic RNGs."""
         device_module, device_type = utils.device_module, utils.device_type

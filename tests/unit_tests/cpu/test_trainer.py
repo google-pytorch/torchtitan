@@ -904,7 +904,7 @@ def test_initialize_model_constructs_state_dict_adapter_from_cls():
     engine = object.__new__(TrainingEngine)
     engine.config = cast(Any, cfg)
     engine.model_config = cast(Any, model_cfg)
-    engine.parallel_dims = cast(Any, SimpleNamespace(pp_enabled=False))
+    engine.parallelism_context = cast(Any, SimpleNamespace(pp_enabled=False))
     engine.device = torch.device("cpu")
     engine.output_dir = ""
 
@@ -1133,7 +1133,7 @@ def test_training_engine_allows_config_without_metrics():
     engine.model_config = cast(Any, model_cfg)
     engine.device = torch.device("cpu")
     engine.output_dir = ""
-    engine.parallel_dims = MagicMock(pp_enabled=False)
+    engine.parallelism_context = MagicMock(pp_enabled=False)
 
     with patch(
         "torchtitan.training_engine.configure_moe_routing_metrics",

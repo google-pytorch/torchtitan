@@ -135,8 +135,7 @@ class BaseModel(Module, ABC):
     def parallelize(
         self,
         *,
-        parallelism_context: ParallelismContext | None = None,
-        parallel_dims: ParallelismContext | None = None,
+        parallelism_context: ParallelismContext,
         training: TrainingConfig,
         parallelism: ParallelismConfig,
         compile_config: CompileConfig | None,
@@ -145,9 +144,6 @@ class BaseModel(Module, ABC):
         skip_dp: bool = False,
     ) -> Self:
         """Apply the ordered model-level parallelization lifecycle."""
-        if parallelism_context is None:
-            assert parallel_dims is not None
-            parallelism_context = parallel_dims
         with parallelism_context.activate_spmd():
             self._parallelize(parallelism_context)
             from torchtitan.models.common.moe import configure_moe_aux_loss_reduction

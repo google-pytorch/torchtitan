@@ -127,7 +127,6 @@ __all__ = [
     "MeshAxisName",
     "DistributedTopology",
     "ParallelismContext",
-    "ParallelDims",
     "register_logical_spmd_axes",
     "unfold_dp_axis",
     "unfold_dp_axes",
@@ -725,9 +724,3 @@ class ParallelismContext:
         # when load balancing is enabled (by default).
         # https://github.com/pytorch/pytorch/blob/4f62dcc/torch/distributed/tensor/experimental/_attention.py#L1246
         return self.tp * (self.cp * 2)
-
-
-# Fork divergence from upstream pytorch/torchtitan: the TPU lane still uses the
-# pre-#4905 name; keep the alias (and ``torchtitan.distributed.parallel_dims``)
-# until it is renamed.
-ParallelDims = ParallelismContext

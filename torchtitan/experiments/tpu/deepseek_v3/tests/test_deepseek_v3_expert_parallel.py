@@ -311,7 +311,7 @@ class GraphTrainerParallelizeTest(parameterized.TestCase):
   )
   def test_annotates_unshard_when_ep_enabled(self, ep, chunks, annotates):
     model = nn.Sequential(_Chunked(chunks))
-    parallel_dims = SimpleNamespace(
+    parallelism_context = SimpleNamespace(
         ep_enabled=ep, tp_enabled=False, pp_enabled=False
     )
     with (
@@ -330,10 +330,10 @@ class GraphTrainerParallelizeTest(parameterized.TestCase):
         ) as annotate,
     ):
       tpu_graph.parallelize_deepseekv3(
-          model, parallel_dims=parallel_dims, training="training"
+          model, parallelism_context=parallelism_context, training="training"
       )
     upstream.assert_called_once_with(
-        model, parallel_dims=parallel_dims, training="training"
+        model, parallelism_context=parallelism_context, training="training"
     )
     self.assertEqual(annotate.called, annotates)
 

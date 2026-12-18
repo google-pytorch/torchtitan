@@ -321,11 +321,15 @@ class MoELoadBalanceAuxLoss(AuxLoss):
         return _AuxLossInjection.apply(carrier, aux_loss)
 
 
-def configure_moe_aux_loss_reduction(model: nn.Module, parallel_dims) -> None:
-    dp_mesh = parallel_dims.get_optional_mesh("dp")
-    cp_mesh = parallel_dims.get_optional_mesh("cp")
+def configure_moe_aux_loss_reduction(
+    model: nn.Module, parallelism_context
+) -> None:
+    dp_mesh = parallelism_context.get_optional_mesh("dp")
+    cp_mesh = parallelism_context.get_optional_mesh("cp")
     tp_mesh = (
-        parallel_dims.get_optional_mesh("tp") if parallel_dims.ep_enabled else None
+        parallelism_context.get_optional_mesh("tp")
+        if parallelism_context.ep_enabled
+        else None
     )
     aux_losses = [
         m for m in model.modules() if isinstance(m, MoELoadBalanceAuxLoss)

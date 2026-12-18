@@ -2168,7 +2168,7 @@ class LayerStack:
 
 
 def shard_expert_stacks(
-    model: nn.Module, *, parallel_dims: Any, training: Any
+    model: nn.Module, *, parallelism_context: Any, training: Any
 ) -> bool:
   """Shards the routed-expert stacks on the expert meshes, as EP + SimpleFSDP do.
 
@@ -2187,7 +2187,7 @@ def shard_expert_stacks(
     ValueError: if EP is enabled on a stacked model but no routed-expert
       stacks were found under ``_EXPERT_STACK_PREFIX``.
   """
-  if not getattr(parallel_dims, "ep_enabled", False):
+  if not getattr(parallelism_context, "ep_enabled", False):
     return False
   if not isinstance(getattr(model, "layers", None), StackedLayers):
     return False
@@ -2198,17 +2198,17 @@ def shard_expert_stacks(
   ]
   if not holders:
     raise ValueError(
-        f"expert parallelism (ep={parallel_dims.ep}) is enabled on a stacked "
+        f"expert parallelism (ep={parallelism_context.ep}) is enabled on a stacked "
         f"model, but no routed-expert stacks were found under prefix "
         f"{_EXPERT_STACK_PREFIX!r}"
     )
   for holder in holders:
-    _shard_expert_holder(holder, parallel_dims=parallel_dims, training=training)
+    _shard_expert_holder(holder, parallelism_context=parallelism_context, training=training)
   return True
 
 
 def _shard_expert_holder(
-    holder: nn.Module, *, parallel_dims: Any, training: Any
+    holder: nn.Module, *, parallelism_context: Any, training: Any
 ) -> None:
   """Shards one expert holder's stacks over ``ep`` (dim 1), then ``edp_shard``."""
   # pylint: disable=g-import-not-at-top
@@ -2231,16 +2231,16 @@ def _shard_expert_holder(
       continue
     num_experts = param.shape[1]
     holder._spmd_distribute_state(
-        parallel_dims, name, param, layout, is_param=True
+        parallelism_context, name, param, layout, is_param=True
     )
-  replicate = parallel_dims.dp_replicate_enabled
-  edp_mesh = parallel_dims.get_optional_mesh(
+  replicate = parallelism_context.dp_replicate_enabled
+  edp_mesh = parallelism_context.get_optional_mesh(
       ["dp_replicate", "edp_shard"] if replicate else ["edp_shard"]
   )
   assert edp_mesh is not None and num_experts is not None
   # As `apply_simple_fsdp`: the expert axis while edp_shard x ep fits in it, else
   # the next one.
-  shard_dim = 1 if edp_mesh["edp_shard"].size() * parallel_dims.ep <= num_experts else 2
+  shard_dim = 1 if edp_mesh["edp_shard"].size() * parallelism_context.ep <= num_experts else 2
   data_parallel(
       holder,
       edp_mesh,
@@ -2250,12 +2250,12 @@ def _shard_expert_holder(
           reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
       ),
       shard_dim=shard_dim,
-      non_dp_mesh=parallel_dims.get_optional_mesh("ep"),
+      non_dp_mesh=parallelism_context.get_optional_mesh("ep"),
   )
   logger.info(
       "Sharded %d routed-expert stacks over ep=%d (dim 1) and edp_shard=%d (dim %d)",
       len(holder._parameters),
-      parallel_dims.ep,
+      parallelism_context.ep,
       edp_mesh["edp_shard"].size(),
       shard_dim,
   )
@@ -2456,10 +2456,10 @@ def _stacked_model_class(
                 configure_simple_fsdp_shard_dims,
             )
 
-            pdims = kwargs.get("parallel_dims") or kwargs.get("parallelism_context")
+            pdims = kwargs.get("parallelism_context")
             shard_expert_stacks(
                 self,
-                parallel_dims=pdims,
+                parallelism_context=pdims,
                 training=kwargs.get("training"),
             )
             configure_simple_fsdp_shard_dims(self, pdims)

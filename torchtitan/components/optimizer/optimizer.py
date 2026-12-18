@@ -542,34 +542,24 @@ def _iter_moe_layers(
 def register_moe_load_balancing_hook(
     optimizers: Optimizer,
     model_parts: list[nn.Module],
-    parallelism_context: ParallelismContext | None = None,
-    *,
-    parallel_dims: ParallelismContext | None = None,
+    parallelism_context: ParallelismContext,
 ) -> None:
     from torchtitan.models.common.moe import (
         register_moe_load_balancing_hook as _register_moe_load_balancing_hook,
     )
 
-    if parallelism_context is None:
-        parallelism_context = parallel_dims
-    assert parallelism_context is not None
     _register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
 
 
 def register_moe_quantile_balancing_hook(
     optimizers: Optimizer,
     model_parts: list[nn.Module],
-    parallelism_context: ParallelismContext | None = None,
-    *,
-    parallel_dims: ParallelismContext | None = None,
+    parallelism_context: ParallelismContext,
 ) -> None:
     from torchtitan.models.common.moe import (
         register_moe_quantile_balancing_hook as _register_moe_quantile_balancing_hook,
     )
 
-    if parallelism_context is None:
-        parallelism_context = parallel_dims
-    assert parallelism_context is not None
     _register_moe_quantile_balancing_hook(optimizers, model_parts, parallelism_context)
 
 

@@ -39,7 +39,7 @@ import torchtitan.experiments.tpu.profiling.profiler_workaround as profiler_work
 import torchtitan.observability.profiler as torchtitan_profiler
 
 TORCH_DTYPE_MAP = torchtitan.config.TORCH_DTYPE_MAP
-ParallelDims = torchtitan.distributed.ParallelDims
+ParallelismContext = torchtitan.distributed.ParallelismContext
 logger = logging.getLogger(__name__)
 
 
@@ -192,7 +192,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
     pp = train_config.parallelism.pipeline_parallel_degree
     dp_replicate = world_size // (dp_shard * cp * tp * pp)
 
-  parallel_dims = ParallelDims(
+  parallelism_context = ParallelismContext(
       dp_shard=dp_shard,
       dp_replicate=dp_replicate,
       cp=train_config.parallelism.context_parallel_degree,
@@ -201,15 +201,15 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
       ep=train_config.parallelism.expert_parallel_degree,
       world_size=world_size,
   )
-  logger.info("parallel_dims: %s", parallel_dims)
+  logger.info("parallelism_context: %s", parallelism_context)
   train_config.maybe_log()
 
   batch_degree, batch_rank = 1, 0
   if world_size > 1:
-    if parallel_dims.dp_enabled:
+    if parallelism_context.dp_enabled:
       # Upstream ec953b36 removed the "batch" mesh; "dp" folds
       # dp_replicate and dp_shard the same way.
-      batch_mesh = parallel_dims.get_mesh("dp")
+      batch_mesh = parallelism_context.get_mesh("dp")
       batch_degree, batch_rank = (
           batch_mesh.size(),
           batch_mesh.get_local_rank(),
@@ -224,7 +224,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
   else:
     if world_size > 1:
       dist_utils.set_determinism(
-          parallel_dims,
+          parallelism_context,
           device,
           train_config.debug,
           distinct_seed_mesh_dims=["pp"],
@@ -271,7 +271,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
   )
 
   metrics_processor = train_config.metrics.build(
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       device_memory_monitor=metrics.build_device_memory_monitor(),
       dump_folder=train_config.dump_folder,
       pp_schedule=train_config.parallelism.pipeline_parallel_schedule,
@@ -324,7 +324,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
     from torchtitan.experiments.tpu.conformer.infra.parallelize import parallelize_conformer  # pylint: disable=g-import-not-at-top
 
     compiled_model = parallelize_conformer(
-        model, parallel_dims, train_config
+        model, parallelism_context, train_config
     )
     if compiled_model is not None:
       model = compiled_model
@@ -410,7 +410,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
   ntokens_seen = 0
   # Same as Trainer / experiments/tpu/train_minimal.py: sets the process-wide
   # SPMD mesh the spmd_types collectives read around forward/backward.
-  train_context = lambda: dist_utils.get_spmd_context(parallel_dims=parallel_dims)
+  train_context = lambda: dist_utils.get_spmd_context(parallelism_context=parallelism_context)
   with torchtitan_profiler.Profiler(
       train_config.profiler,
       global_step=0,
@@ -430,7 +430,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
         batch = (batch.as_input_dict(), batch.labels)
       metrics_processor.data_loading_times.append(time.perf_counter() - t0)
 
-      if parallel_dims.fsdp_enabled or (
+      if parallelism_context.fsdp_enabled or (
           isinstance(train_config, TPUTrainerConfig)
           and train_config.tpu_config.use_simple_fsdp
       ):

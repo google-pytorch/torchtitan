@@ -391,8 +391,7 @@ class MuseGlimmerModel(MultimodalModel):
     def parallelize(
         self,
         *,
-        parallelism_context: ParallelismContext | None = None,
-        parallel_dims: ParallelismContext | None = None,
+        parallelism_context: ParallelismContext,
         training: TrainingConfig,
         parallelism: ParallelismConfig,
         compile_config: CompileConfig | None,
@@ -400,9 +399,6 @@ class MuseGlimmerModel(MultimodalModel):
         dump_folder: str,
         skip_dp: bool = False,
     ) -> MuseGlimmerModel:
-        if parallelism_context is None:
-            assert parallel_dims is not None
-            parallelism_context = parallel_dims
         if self.vision_encoder is not None and parallelism_context.tp_enabled:
             assert self.vision_encoder.num_heads % parallelism_context.tp == 0, (
                 f"vision num_heads ({self.vision_encoder.num_heads}) must be "
@@ -423,8 +419,7 @@ class MuseGlimmerModel(MultimodalModel):
         self,
         input_dict: dict[str, Any],
         *,
-        parallelism_context: ParallelismContext | None = None,
-        parallel_dims: ParallelismContext | None = None,
+        parallelism_context: ParallelismContext,
         parallelism: ParallelismConfig,
         max_num_documents: int | None = None,
         max_context_length: int | None = None,
@@ -432,9 +427,6 @@ class MuseGlimmerModel(MultimodalModel):
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
         """Build first-stage vision-bank indices and masks, then shard the batch."""
         del kwargs
-        if parallelism_context is None:
-            assert parallel_dims is not None
-            parallelism_context = parallel_dims
         from .sharding import vision_bank_indices_placement
 
         pixel_values = input_dict.get("pixel_values")

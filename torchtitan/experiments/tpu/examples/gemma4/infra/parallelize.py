@@ -68,7 +68,7 @@ def _apply_compile_gemma4(
 def _parallelize_gemma4(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
     training: torchtitan.config.TrainingConfig,
     parallelism: ParallelismConfig,
     compile_config: torchtitan.config.CompileConfig,
@@ -77,7 +77,7 @@ def _parallelize_gemma4(
     skip_dp: bool = False,
 ) -> nn.Module:
   """Apply DTensor/SPMD TP, EP, AC, compile, and FSDP to Gemma4."""
-  if parallel_dims.cp_enabled:
+  if parallelism_context.cp_enabled:
     raise NotImplementedError(
         "Context parallelism is not supported for Gemma4 on TPU yet."
     )
@@ -85,9 +85,9 @@ def _parallelize_gemma4(
       compile_config.enable and "model" in compile_config.components
   )
 
-  model._parallelize(parallel_dims)
+  model._parallelize(parallelism_context)
 
-  configure_moe_aux_loss_reduction(model, parallel_dims)
+  configure_moe_aux_loss_reduction(model, parallelism_context)
 
   if ac_config is not None:
     _apply_ac_gemma4(model, ac_config, dump_folder=dump_folder)
@@ -98,8 +98,8 @@ def _parallelize_gemma4(
   if skip_dp:
     return model
 
-  dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallel_dims)
-  edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallel_dims)
+  dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
+  edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
 
   apply_fsdp_to_decoder(
       model,
@@ -110,10 +110,10 @@ def _parallelize_gemma4(
       reduce_dtype=torchtitan.config.TORCH_DTYPE_MAP[
           training.mixed_precision_reduce
       ],
-      pp_enabled=parallel_dims.pp_enabled,
+      pp_enabled=parallelism_context.pp_enabled,
       cpu_offload=training.enable_cpu_offload,
       reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-      ep_degree=parallel_dims.ep,
+      ep_degree=parallelism_context.ep,
       edp_mesh=edp_mesh,
       dp_mesh_dims=dp_mesh_dims,
       edp_mesh_dims=edp_mesh_dims,
@@ -125,10 +125,10 @@ def _parallelize_gemma4(
 
 def configure_gemma4_simple_fsdp_shard_dims(
     model: nn.Module,
-    parallel_dims: torchtitan.distributed.ParallelDims,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
 ) -> None:
   """Use divisible hidden axes for uneven Gemma4 parameters under SimpleFSDP."""
-  fsdp_degree = parallel_dims.dp_shard
+  fsdp_degree = parallelism_context.dp_shard
   if fsdp_degree <= 1:
     return
 
@@ -152,7 +152,7 @@ def configure_gemma4_simple_fsdp_shard_dims(
     setattr(module, "_fsdp_shard_dim", 1)
     hidden_axis_modules.append(module_fqn)
 
-  if not parallel_dims.ep_enabled:
+  if not parallelism_context.ep_enabled:
     expert_modules = [
         (module_fqn, module)
         for module_fqn, module in model.named_modules()
@@ -195,8 +195,7 @@ def configure_gemma4_simple_fsdp_shard_dims(
 def parallelize_gemma4(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims | None = None,
-    parallelism_context: torchtitan.distributed.ParallelDims | None = None,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
     training: torchtitan.config.TrainingConfig,
     parallelism: ParallelismConfig,
     compile_config: torchtitan.config.CompileConfig,
@@ -207,10 +206,8 @@ def parallelize_gemma4(
     **kwargs,
 ) -> nn.Module:
   """Parallelizes the Gemma4 model, optionally applying Simple FSDP."""
-  if parallel_dims is None:
-    parallel_dims = parallelism_context
-  assert parallel_dims is not None
-  if parallel_dims.cp_enabled:
+  assert parallelism_context is not None
+  if parallelism_context.cp_enabled:
     raise NotImplementedError(
         "Context parallelism is not supported for Gemma4 on TPU yet."
     )
@@ -219,7 +216,7 @@ def parallelize_gemma4(
   if effective_compile_config.enable and hasattr(model, "layers"):
     for layer in model.layers.values():
       has_moe = any(isinstance(m, MoE) for m in layer.modules())
-      if not (has_moe and parallel_dims.ep_enabled):
+      if not (has_moe and parallelism_context.ep_enabled):
         apply_spmd_safe(layer)
 
   if compile_mode in ("fullgraph", "aot_fx_trace") and compile_config.enable:
@@ -241,16 +238,16 @@ def parallelize_gemma4(
             effective_compile_config, enable=False
         ),
         dump_folder=dump_folder,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         parallelism=parallelism,
         skip_dp=True,
         training=training,
     )
 
-    configure_gemma4_simple_fsdp_shard_dims(model, parallel_dims)
+    configure_gemma4_simple_fsdp_shard_dims(model, parallelism_context)
     model = apply_simple_fsdp(
         model,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         training=training,
     )
     if ac_config is not None:
@@ -266,7 +263,7 @@ def parallelize_gemma4(
         ac_config=ac_config,
         compile_config=effective_compile_config,
         dump_folder=dump_folder,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         parallelism=parallelism,
         skip_dp=skip_dp,
         training=training,

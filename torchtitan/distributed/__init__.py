@@ -6,12 +6,10 @@
 
 from torchtitan.distributed.parallelism_context import (
     DistributedTopology,
-    ParallelDims,
     ParallelismContext,
 )
 
 __all__ = [
     "DistributedTopology",
-    "ParallelDims",
     "ParallelismContext",
 ]

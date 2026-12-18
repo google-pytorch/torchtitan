@@ -26,7 +26,7 @@ from torchtitan.models.common.multimodal import MultimodalModel
 def apply_qwen3_5_simple_fsdp(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
     training: torchtitan.config.TrainingConfig,
 ) -> nn.Module:
   """Applies SimpleFSDP to Qwen3.5, using ``edp_mesh`` for routed experts.
@@ -44,18 +44,18 @@ def apply_qwen3_5_simple_fsdp(
   reaches this fork in an upstream sync, delete this wrapper and call
   ``apply_simple_fsdp`` directly.
   """
-  if parallel_dims.ep_enabled:
-    if parallel_dims.dp_replicate_enabled:
+  if parallelism_context.ep_enabled:
+    if parallelism_context.dp_replicate_enabled:
       dp_mode = (
           "hybrid_shard"
-          if (parallel_dims.dp_shard_enabled or parallel_dims.cp_enabled)
+          if (parallelism_context.dp_shard_enabled or parallelism_context.cp_enabled)
           else "replicate"
       )
       edp_mesh_names = ["dp_replicate", "edp_shard"]
     else:
       dp_mode = "fully_shard"
       edp_mesh_names = ["edp_shard"]
-    edp_mesh = parallel_dims.get_optional_mesh(edp_mesh_names)
+    edp_mesh = parallelism_context.get_optional_mesh(edp_mesh_names)
     assert edp_mesh is not None
     edp_shard_degree = edp_mesh["edp_shard"].size()
     mp_policy = MixedPrecisionPolicy(
@@ -66,13 +66,13 @@ def apply_qwen3_5_simple_fsdp(
             training.mixed_precision_reduce
         ],
     )
-    non_dp_mesh = parallel_dims.get_optional_mesh("ep")
+    non_dp_mesh = parallelism_context.get_optional_mesh("ep")
 
     for module_fqn, moe in model.named_modules():
       if not isinstance(moe, MoE):
         continue
       inner_experts = moe.routed_experts.inner_experts
-      if inner_experts.num_experts % (edp_shard_degree * parallel_dims.ep) == 0:
+      if inner_experts.num_experts % (edp_shard_degree * parallelism_context.ep) == 0:
         experts_shard_dim = 0
       else:
         incompatible = [
@@ -99,7 +99,7 @@ def apply_qwen3_5_simple_fsdp(
 
   return apply_simple_fsdp(
       model,
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       training=training,
   )
 
@@ -107,7 +107,7 @@ def apply_qwen3_5_simple_fsdp(
 def _parallelize_text_qwen3_5_with_cp(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
     training: torchtitan.config.TrainingConfig,
     parallelism: ParallelismConfig,
     compile_config: torchtitan.config.CompileConfig,
@@ -132,7 +132,7 @@ def _parallelize_text_qwen3_5_with_cp(
     )
   return MultimodalModel.parallelize(
       model,  # pyrefly: ignore[bad-argument-type]
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       training=training,
       parallelism=parallelism,
       compile_config=compile_config,
@@ -145,8 +145,7 @@ def _parallelize_text_qwen3_5_with_cp(
 def parallelize_qwen3_5(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims | None = None,
-    parallelism_context: torchtitan.distributed.ParallelDims | None = None,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
     training: torchtitan.config.TrainingConfig,
     parallelism: ParallelismConfig,
     compile_config: torchtitan.config.CompileConfig,
@@ -165,7 +164,7 @@ def parallelize_qwen3_5(
 
   Args:
     model: The model to parallelize.
-    parallel_dims: Parallel dimensions.
+    parallelism_context: Parallel dimensions.
     training: Training configuration.
     parallelism: Parallelism configuration.
     compile_config: Compile configuration.
@@ -180,13 +179,11 @@ def parallelize_qwen3_5(
     The parallelized model.
   """
   del kwargs  # Unused.
-  if parallel_dims is None:
-    parallel_dims = parallelism_context
-  assert parallel_dims is not None
+  assert parallelism_context is not None
 
   if (
-      parallel_dims.cp_enabled
-      and parallel_dims.dp_shard > 1
+      parallelism_context.cp_enabled
+      and parallelism_context.dp_shard > 1
       and not compile_config.enable
       and device_type == "tpu"
   ):
@@ -195,7 +192,7 @@ def parallelize_qwen3_5(
         " wrong or non-finite gradients on the current torch_tpu build; run"
         " it compiled (--compile.enable, or the TpuGraphTrainer recipes)."
     )
-  if parallel_dims.cp_enabled:
+  if parallelism_context.cp_enabled:
     # TPU: the CP all-to-alls are collectives that core SelectiveAC saves,
     # which torch-tpu cannot compile; see TPUSelectiveAC (as in tpu/qwen3).
     ac_config = tpu_selective_ac_config(ac_config)
@@ -224,7 +221,7 @@ def parallelize_qwen3_5(
 
   parallelize = (
       _parallelize_text_qwen3_5_with_cp
-      if parallel_dims.cp_enabled
+      if parallelism_context.cp_enabled
       else type(model).parallelize
   )
   parallelize(
@@ -232,7 +229,7 @@ def parallelize_qwen3_5(
       ac_config=ac_config,  # pyrefly: ignore[bad-argument-type]
       compile_config=effective_compile_config,
       dump_folder=dump_folder,
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       parallelism=parallelism,
       # TPU: SimpleFSDP (below) replaces upstream's FSDP2.
       skip_dp=skip_dp or parallelism.use_simple_fsdp,
@@ -240,10 +237,10 @@ def parallelize_qwen3_5(
   )
   if parallelism.use_simple_fsdp:
     # TPU: SimpleFSDP instead of FSDP2, on shard dims that divide the mesh.
-    configure_simple_fsdp_shard_dims(model, parallel_dims)
+    configure_simple_fsdp_shard_dims(model, parallelism_context)
     model = apply_qwen3_5_simple_fsdp(
         model,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         training=training,
     )
 

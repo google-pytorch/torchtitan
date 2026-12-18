@@ -262,7 +262,7 @@ class TestTpuGroupedExpertsActivation(BaseDeviceTest):
     ):
       parallelize_gemma4(
           model,
-          parallel_dims=pdims,
+          parallelism_context=pdims,
           training=cfg.training,
           parallelism=cfg.parallelism,
           compile_config=cfg.compile,
@@ -305,7 +305,7 @@ class TestTpuGroupedExpertsActivation(BaseDeviceTest):
       ):
         gemma4_parallelize.parallelize_gemma4(
             model,
-            parallel_dims=pdims,
+            parallelism_context=pdims,
             training=cfg.training,
             parallelism=cfg.parallelism,
             compile_config=cfg.compile,

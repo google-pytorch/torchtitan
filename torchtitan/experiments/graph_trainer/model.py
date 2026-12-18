@@ -32,8 +32,7 @@ class GraphTrainerModel:
     def parallelize(
         self,
         *,
-        parallelism_context: ParallelismContext | None = None,
-        parallel_dims: ParallelismContext | None = None,
+        parallelism_context: ParallelismContext,
         training: TrainingConfig,
         parallelism: ParallelismConfig,
         compile_config: GraphTrainerCompileConfig,
@@ -42,9 +41,6 @@ class GraphTrainerModel:
         skip_dp: bool = False,
     ):
         del ac_config
-        if parallelism_context is None:
-            assert parallel_dims is not None
-            parallelism_context = parallel_dims
         if skip_dp:
             raise ValueError("GraphTrainer models do not support skip_dp=True.")
         if (

@@ -33,7 +33,7 @@ import torch.utils.checkpoint
 
 from torchtitan.config.configurable import Configurable
 from torchtitan.config.override import override
-from torchtitan.distributed.parallel_dims import MeshAxisName
+from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import (
     spmd_dense_sp_enabled,
     spmd_mesh_group,

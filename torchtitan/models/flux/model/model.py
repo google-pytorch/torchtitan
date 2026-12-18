@@ -192,8 +192,7 @@ class FluxModel(BaseModel):
     def parallelize(
         self,
         *,
-        parallelism_context: ParallelismContext | None = None,
-        parallel_dims: ParallelismContext | None = None,
+        parallelism_context: ParallelismContext,
         training: TrainingConfig,
         parallelism: ParallelismConfig,
         compile_config: CompileConfig | None,
@@ -202,9 +201,6 @@ class FluxModel(BaseModel):
         skip_dp: bool = False,
     ) -> Self:
         """Apply Flux's AC-before-SPMD parallelization lifecycle."""
-        if parallelism_context is None:
-            assert parallel_dims is not None
-            parallelism_context = parallel_dims
         with parallelism_context.activate_spmd():
             if ac_config is not None:
                 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
@@ -342,8 +338,7 @@ class FluxModel(BaseModel):
         self,
         input_dict: dict[str, Any],
         *,
-        parallelism_context: ParallelismContext | None = None,
-        parallel_dims: ParallelismContext | None = None,
+        parallelism_context: ParallelismContext,
         parallelism: ParallelismConfig,
         max_num_documents: int | None = None,
         max_context_length: int | None = None,
@@ -351,9 +346,6 @@ class FluxModel(BaseModel):
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
         """Encode a raw image-text batch and prepare flow-matching inputs."""
         del max_num_documents, max_context_length
-        if parallelism_context is None:
-            assert parallel_dims is not None
-            parallelism_context = parallel_dims
         autoencoder = cast(AutoEncoder | None, kwargs["autoencoder"])
         clip_encoder = cast(FluxEmbedder | None, kwargs["clip_encoder"])
         t5_encoder = cast(FluxEmbedder | None, kwargs["t5_encoder"])

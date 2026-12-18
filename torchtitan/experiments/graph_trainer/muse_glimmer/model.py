@@ -22,12 +22,9 @@ class GraphTrainerMuseGlimmerModel(GraphTrainerModel, MuseGlimmerModel):
     def parallelize(
         self,
         *,
-        parallelism_context=None,
-        parallel_dims=None,
+        parallelism_context,
         **kwargs,
     ):
-        if parallelism_context is None:
-            parallelism_context = parallel_dims
         if parallelism_context.cp_enabled:
             raise ValueError(
                 "Context parallelism is not supported for GraphTrainer MuseGlimmer."

@@ -49,7 +49,7 @@ import torch.nn.functional as F
 # pyformat: enable
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.config.transform import convert_config_type, ModelConfigTransform
-from torchtitan.distributed.parallel_dims import MeshAxisName
+from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import (
     spmd_dense_sp_enabled,
     spmd_mesh_group,
@@ -258,9 +258,9 @@ class CPTpuInnerGatedDeltaNet(TpuInnerGatedDeltaNet):
       )
     self.load_balancer = config.load_balancer
 
-  def _parallelize(self, parallel_dims: Any) -> None:
-    super()._parallelize(parallel_dims)
-    register_cp_rank_buffer(self, parallel_dims)
+  def _parallelize(self, parallelism_context: Any) -> None:
+    super()._parallelize(parallelism_context)
+    register_cp_rank_buffer(self, parallelism_context)
 
   def _init_self_buffers(
       self, *, buffer_device: torch.device | None = None

@@ -23,8 +23,7 @@ from torchtitan.experiments.tpu.distributed.spmd_utils import apply_spmd_safe
 def parallelize_qwen3(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims | None = None,
-    parallelism_context: torchtitan.distributed.ParallelDims | None = None,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
     training: torchtitan.config.TrainingConfig,
     parallelism: ParallelismConfig,
     compile_config: torchtitan.config.CompileConfig,
@@ -40,12 +39,10 @@ def parallelize_qwen3(
   `--parallelism.use_simple_fsdp` is set, it skips upstream Data Parallelism
   and instead applies the TPU-specific Simple FSDP implementation.
   """
-  if parallel_dims is None:
-    parallel_dims = parallelism_context
-  assert parallel_dims is not None
+  assert parallelism_context is not None
   compile_mode = tpu_compile_mode
   effective_compile_config = compile_config
-  if parallel_dims.cp_enabled:
+  if parallelism_context.cp_enabled:
     # Ulysses CP's all-to-alls are collectives that core SelectiveAC saves,
     # which torch-tpu cannot compile; see TPUSelectiveAC.
     ac_config = tpu_selective_ac_config(ac_config)
@@ -66,7 +63,7 @@ def parallelize_qwen3(
         ac_config=ac_config,
         compile_config=effective_compile_config,
         dump_folder=dump_folder,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         parallelism=parallelism,
         skip_dp=True,
         training=training,
@@ -74,10 +71,10 @@ def parallelize_qwen3(
 
     # Configure expert sharding after upstream parallelization has installed
     # any wrappers, but before SimpleFSDP selects parameter shard dimensions.
-    configure_qwen_simple_fsdp_shard_dims(model, parallel_dims)
+    configure_qwen_simple_fsdp_shard_dims(model, parallelism_context)
     model = apply_simple_fsdp(
         model,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         training=training,
     )
     # Creates process groups, so every rank runs it here, right after sharding.
@@ -90,7 +87,7 @@ def parallelize_qwen3(
         ac_config=ac_config,
         compile_config=effective_compile_config,
         dump_folder=dump_folder,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         parallelism=parallelism,
         skip_dp=skip_dp,
         training=training,

@@ -7,12 +7,16 @@ sequences, the masked attention math, and the gradient barrier.
 """
 
 import dataclasses
+from types import SimpleNamespace
 
 from absl.testing import absltest
 import torch
 import torch.nn.functional as F
 import torchtitan.experiments.tpu.deepseek_v3 as deepseek_v3_tpu
 from torchtitan.experiments.tpu.deepseek_v3 import config_registry
+from torchtitan.experiments.tpu.deepseek_v3.infra.parallelize import (
+    parallelize_deepseekv3,
+)
 from torchtitan.experiments.tpu.deepseek_v3.indexer import (
     DeepSeekV32Attention,
     IndexerLoss,
@@ -337,6 +341,34 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
       )
       for name, param in with_loss.indexer.named_parameters():
         self.assertGreater(param.grad.abs().sum().item(), 0.0, f"{sparse=} {name}")
+
+  def test_eval_skips_the_indexer_loss(self):
+    # Validation and forward-only traces run in eval mode with no step
+    # denominator set; the loss must neither raise nor add to the metric.
+    self.assertIsNone(AuxLoss._step_denominator)
+    attention = self._with_loss(sparse=True).eval()
+    attention(torch.randn(3 * self.topk, attention.dim), None)
+    self.assertEqual(attention.indexer_loss.instance_acc.item(), 0.0)
+
+  def test_short_sequence_warns_that_the_indexer_loss_is_off(self):
+    # Up to topk keys the layer runs as V3, with no indexer and no KL
+    # (MaxText attention_mla.py:378-381 also gives the indexer no gradient).
+    attention = self._with_loss(sparse=False)
+    with self.assertWarnsRegex(UserWarning, "indexer_loss"):
+      attention(torch.randn(self.topk, attention.dim), None)
+
+  def test_indexer_loss_refuses_tensor_parallel(self):
+    # Under TP each rank holds n_heads / tp MLA heads, so the KL target would
+    # sum a different subset of heads on each rank.
+    with self.assertRaisesRegex(
+        NotImplementedError, "indexer_loss.*tensor_parallel_degree"
+    ):
+      parallelize_deepseekv3(
+          self._with_loss(sparse=True),
+          parallel_dims=SimpleNamespace(tp_enabled=True),
+          training=None, parallelism=None, compile_config=None,
+          ac_config=None, dump_folder="",
+      )
 
   def test_indexer_loss_metric_name_survives_a_renamed_subclass(self):
     loss = IndexerLoss(IndexerLoss.Config(coeff=1.0))

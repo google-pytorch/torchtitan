@@ -16,6 +16,7 @@ Paper: https://arxiv.org/abs/2512.02556.
 
 from dataclasses import dataclass
 from typing import Any, Literal, get_args
+import warnings
 
 import spmd_types as spmd
 import torch
@@ -391,7 +392,10 @@ class IndexerLoss(AuxLoss):
       if lse is None:
         probs = logits.masked_fill(~keys[:, None], float("-inf")).softmax(-1)
       else:
-        probs = (logits - lse[..., None]).exp().masked_fill(~keys[:, None], 0.0)
+        # Masked first: a dropped key's logit can exceed the top-k lse by more
+        # than exp() can take, which would give an +inf before the mask.
+        logits = logits.masked_fill(~keys[:, None], float("-inf"))
+        probs = (logits - lse[..., None]).exp()
       target = probs.sum(dim=1)
       target = target / (target.sum(dim=-1, keepdim=True) + _KL_EPS)
       prediction = score.float().masked_fill(~keys, float("-inf")).softmax(-1)
@@ -472,6 +476,12 @@ class DeepSeekV32Attention(Attention):
     q_latent = self.q_norm(self.wq_a(x))
     # Up to topk keys per sequence, every query keeps all its keys: V3.
     sparse = (get_unflatten_seq_len() or x.shape[0]) > self.indexer.topk
+    if not sparse and self._indexer_loss_on():
+      warnings.warn(
+          "DeepSeekV32Attention: indexer_loss is off for sequences no longer "
+          f"than the indexer's topk ({self.indexer.topk}): they run as V3, "
+          "with no indexer, so the indexer gets zero gradients."
+      )
     if self.sparse_attention == "mla":
       output = self._mla_attention(
           x, q_latent, attention_masks, positions, segment_ids, sparse=sparse
@@ -490,6 +500,12 @@ class DeepSeekV32Attention(Attention):
     # Zero gradients on every path; IndexerLoss adds its own on the sparse one.
     output = _ZeroGradients.apply(output, *self.indexer.parameters())
     return self.wo(output.contiguous().view(x.shape[0], -1))
+
+  def _indexer_loss_on(self) -> bool:
+    """Whether this forward trains the indexer: only in training, as
+    ``TokenChoiceTopKRouter``'s aux loss (models/common/moe.py); eval and
+    forward-only steps set no ``AuxLoss`` step denominator."""
+    return self.indexer_loss is not None and self.training
 
   def _project_qkv(
       self,
@@ -549,17 +565,19 @@ class DeepSeekV32Attention(Attention):
       # backward, which then does not recompute the indexer.
       with annotate_region(ATTENTION_INDEXER_MASK):
         mask_bits = pack_mask_bits(mask)
-    with_loss = sparse and self.indexer_loss is not None
+    with_loss = sparse and self._indexer_loss_on()
+    # Only the sparse stage normalizes over the kernel's top-k keys.
+    return_lse = with_loss and self.indexer_loss.sparse
     # The Pallas op has no spmd_types rule: run it unchecked, as
     # TpuMLAAttention.forward does.
     with spmd.no_typecheck():
       output = mla_attention(
           q, kv, k_pe, cos, sin, segment_ids, scale=self.softmax_scale,
-          mask_bits=mask_bits, return_lse=with_loss,
+          mask_bits=mask_bits, return_lse=return_lse,
       )
       if not with_loss:
         return output
-      output, lse = output
+      output, lse = output if return_lse else (output, None)
       q_heads, k_heads = self._mla_heads(q, kv, k_pe, cos, sin)
     kl_sum = self.indexer_loss.per_query_sum(
         score, q_heads, k_heads, self.softmax_scale, allowed, mask, lse
@@ -614,7 +632,7 @@ class DeepSeekV32Attention(Attention):
     mask = self.indexer.topk_mask(score, allowed)
     q, k, v = (_split_sequences(t, flat_ndim=3) for t in (q, k, v))
     output = masked_attention(q, k, v, mask, self.softmax_scale)
-    if self.indexer_loss is not None:
+    if self._indexer_loss_on():
       kl_sum = self.indexer_loss.per_query_sum(
           score, q, k, self.softmax_scale, allowed, mask
       )

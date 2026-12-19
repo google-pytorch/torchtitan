@@ -14,10 +14,11 @@ import torch
 import torch.nn.functional as F
 import torchtitan.experiments.tpu.deepseek_v3 as deepseek_v3_tpu
 from torchtitan.experiments.tpu.deepseek_v3 import config_registry
+import torchtitan.experiments.tpu.deepseek_v32 as deepseek_v32_tpu
 from torchtitan.experiments.tpu.deepseek_v3.infra.parallelize import (
     parallelize_deepseekv3,
 )
-from torchtitan.experiments.tpu.deepseek_v3.indexer import (
+from torchtitan.experiments.tpu.deepseek_v32.model import (
     DeepSeekV32Attention,
     IndexerLoss,
     _kth_largest,
@@ -53,7 +54,7 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
   def setUp(self):
     super().setUp()
     torch.manual_seed(0)
-    model_config = deepseek_v3_tpu.deepseekv3_configs["testmodel_v32"]
+    model_config = deepseek_v32_tpu.deepseekv32_configs["testmodel_v32"]
     self.attention_config = model_config.layers[0].attention
     self.attention = _build(self.attention_config)
     self.topk = self.attention.indexer.topk
@@ -221,7 +222,7 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
 
   def test_refuses_context_parallel(self):
     config = config_registry.deepseek_v3_671b_proxy_scan()
-    deepseek_v3_tpu.with_indexer(config.model)
+    deepseek_v32_tpu.with_indexer(config.model)
     config.parallelism.context_parallel_degree = 2
     with self.assertRaisesRegex(
         NotImplementedError, "DeepSeekV32Attention.*context_parallel_degree=1"
@@ -406,10 +407,10 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
   def test_requires_query_latent(self):
     v3_config = deepseek_v3_tpu.deepseekv3_configs["testmodel_moe"].layers[0].attention
     with self.assertRaisesRegex(ValueError, "q_lora_rank"):
-      deepseek_v3_tpu.indexer_attention(v3_config).build()
+      deepseek_v32_tpu.indexer_attention(v3_config).build()
 
   def test_model_builds_v32_attention_in_every_layer(self):
-    model_config = deepseek_v3_tpu.deepseekv3_configs["testmodel_v32"]
+    model_config = deepseek_v32_tpu.deepseekv32_configs["testmodel_v32"]
     self.assertTrue(
         all(
             isinstance(layer.attention, DeepSeekV32Attention.Config)

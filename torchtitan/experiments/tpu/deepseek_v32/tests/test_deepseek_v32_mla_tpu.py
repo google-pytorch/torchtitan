@@ -11,7 +11,8 @@ import dataclasses
 from absl.testing import absltest
 import torch
 import torchtitan.experiments.tpu.deepseek_v3 as deepseek_v3_tpu
-from torchtitan.experiments.tpu.deepseek_v3.indexer import IndexerLoss
+import torchtitan.experiments.tpu.deepseek_v32 as deepseek_v32_tpu
+from torchtitan.experiments.tpu.deepseek_v32.model import IndexerLoss
 from torchtitan.experiments.tpu.testing import base_device_test
 from torchtitan.models.common.aux_loss import AuxLoss
 
@@ -57,7 +58,7 @@ class DeepSeekV32MlaKernelTest(base_device_test.BaseAcceleratorDeviceTest):
     # 128 and Dr in {32, 64, 96, 128}, so testmodel_v32 (Dr 16) does not fit.
     # Top-16 keeps the sequence short and still past topk.
     v3_config = deepseek_v3_tpu.deepseekv3_configs["671B"].layers[0].attention
-    self.reference_config = deepseek_v3_tpu.indexer_attention(v3_config, topk=16)
+    self.reference_config = deepseek_v32_tpu.indexer_attention(v3_config, topk=16)
     self.reference = _build(self.reference_config)
     # Two documents, both longer than topk, so both run the top-k mask.
     # 128 tokens: the kernel tiles the sequence in multiples of 128.

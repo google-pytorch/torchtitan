@@ -589,7 +589,6 @@ class DeepSeekV32Attention(Attention):
     # Imported here: the kernel module needs torch_tpu.
     from torchtitan.experiments.tpu.kernels.mla_attention import (  # pylint: disable=g-import-not-at-top
         mla_attention,
-        pack_mask_bits,
     )
 
     q, kv, k_pe, cos, sin, segment_ids = mla_kernel_inputs(
@@ -597,13 +596,9 @@ class DeepSeekV32Attention(Attention):
     )
     mask_bits = None
     if sparse:
-      score = index_scores(*self.indexer(x, q_latent, positions))
-      allowed = allowed_keys(score.shape[-1], segment_ids, score.device)
-      mask = self.indexer.topk_mask(score, allowed)
-      # `compile.save_regions attention.indexer_mask` keeps these bits for the
-      # backward, which then does not recompute the indexer.
-      with annotate_region(ATTENTION_INDEXER_MASK):
-        mask_bits = pack_mask_bits(mask)
+      mask_bits, score, allowed, mask = self._topk_mask_bits(
+          x, q_latent, positions, segment_ids
+      )
     with_loss = sparse and self._indexer_loss_on()
     # Only the sparse stage normalizes over the kernel's top-k keys.
     return_lse = with_loss and self.indexer_loss.sparse
@@ -622,6 +617,33 @@ class DeepSeekV32Attention(Attention):
         score, q_heads, k_heads, self.softmax_scale, allowed, mask, lse
     )
     return self.indexer_loss.inject(kl_sum, carrier=output)
+
+  def _topk_mask_bits(
+      self,
+      x: torch.Tensor,
+      q_latent: torch.Tensor,
+      positions: torch.Tensor | None,
+      segment_ids: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The top-k mask packed for the MLA kernel: ``(mask_bits, score, allowed, mask)``.
+
+    ``score``, ``allowed`` and ``mask`` (``[B, S, S]``) are what
+    ``IndexerLoss`` reads; a fused indexer kernel that emits ``mask_bits``
+    directly would replace this method.
+    """
+    # Imported here: the kernel module needs torch_tpu.
+    from torchtitan.experiments.tpu.kernels.mla_attention import (  # pylint: disable=g-import-not-at-top
+        pack_mask_bits,
+    )
+
+    score = index_scores(*self.indexer(x, q_latent, positions))
+    allowed = allowed_keys(score.shape[-1], segment_ids, score.device)
+    mask = self.indexer.topk_mask(score, allowed)
+    # `compile.save_regions attention.indexer_mask` keeps these bits for the
+    # backward, which then does not recompute the indexer.
+    with annotate_region(ATTENTION_INDEXER_MASK):
+      mask_bits = pack_mask_bits(mask)
+    return mask_bits, score, allowed, mask
 
   def _mla_heads(
       self,

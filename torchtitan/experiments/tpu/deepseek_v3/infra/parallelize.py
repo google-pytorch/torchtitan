@@ -8,7 +8,6 @@ from torch import nn
 import torchtitan.config
 import torchtitan.distributed
 from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
-from torchtitan.experiments.tpu.deepseek_v3.indexer import IndexerLoss
 from torchtitan.experiments.tpu.distributed.spmd_utils import apply_spmd_safe
 from torchtitan.experiments.tpu.graph_trainer.simple_fsdp import (
     install_tpu_replicate_computation,
@@ -108,6 +107,9 @@ def parallelize_deepseekv3(
     The parallelized model.
   """
   del kwargs  # Unused.
+  # Imported here: the deepseek_v32 package imports this one.
+  from torchtitan.experiments.tpu.deepseek_v32.model import IndexerLoss  # pylint: disable=g-import-not-at-top
+
   if parallel_dims.tp_enabled and any(
       isinstance(m, IndexerLoss) for m in model.modules()
   ):

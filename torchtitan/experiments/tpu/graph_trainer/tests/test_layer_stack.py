@@ -54,8 +54,8 @@ from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import gather_slice
 from torchtitan.experiments.tpu.components import scan_backward_patch  # noqa: F401  pylint: disable=unused-import,g-bad-import-order
 from torchtitan.experiments.tpu.components.layer_loop import tpu_model_class
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
-from torchtitan.experiments.tpu.deepseek_v3 import deepseekv3_configs as tpu_deepseekv3_configs
-from torchtitan.experiments.tpu.deepseek_v3.indexer import IndexerLoss
+from torchtitan.experiments.tpu.deepseek_v32 import deepseekv32_configs as tpu_deepseekv32_configs
+from torchtitan.experiments.tpu.deepseek_v32.model import IndexerLoss
 from torchtitan.experiments.tpu import qwen3_5 as tpu_qwen3_5
 from torchtitan.models import qwen3 as qwen3_models
 from torchtitan.models.common import CosSinRoPE
@@ -1327,7 +1327,7 @@ class TestDeepSeekV32(TestDeepSeekV3):
     ):
         if num_mtp_layers:
             self.skipTest("testmodel_v32 has no MTP layers; TestDeepSeekV3 covers MTP")
-        config = copy.deepcopy(tpu_deepseekv3_configs["testmodel_v32"])
+        config = copy.deepcopy(tpu_deepseekv32_configs["testmodel_v32"])
         return self._route_as_recipes(config, load_balance_coeff)
 
     def test_indexer_loss_is_refused(self):

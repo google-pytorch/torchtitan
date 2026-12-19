@@ -364,7 +364,7 @@ ROE_ROUTING_REGION = SaveRegion(name=MOE_ROE_ROUTING, select=select_roe_routing)
 
 
 def select_indexer_mask(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
-    """Return the DeepSeek-V3.2 packed top-k mask nodes marked in ``indexer.py``."""
+    """Return the DeepSeek-V3.2 packed top-k mask nodes marked in ``deepseek_v32/model.py``."""
     return [
         node
         for node in _forward_call_nodes(gm)

@@ -38,10 +38,11 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuRoutedExpertsConverter,
     TpuTokenDispatcherConverter,
 )
-from torchtitan.experiments.tpu.deepseek_v3 import model_registry, with_indexer
+from torchtitan.experiments.tpu.deepseek_v3 import model_registry
 from torchtitan.experiments.tpu.deepseek_v3.mla_attention import (
     TpuMLAAttentionConverter,
 )
+from torchtitan.experiments.tpu.deepseek_v32 import with_indexer
 from torchtitan.experiments.tpu.graph_trainer.config import (
     GraphSplitterConfig,
     TpuGraphTrainerCompileConfig,

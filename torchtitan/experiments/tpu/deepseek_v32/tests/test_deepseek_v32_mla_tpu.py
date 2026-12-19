@@ -11,6 +11,7 @@ import dataclasses
 from absl.testing import absltest
 import torch
 import torchtitan.experiments.tpu.deepseek_v3 as deepseek_v3_tpu
+import torchtitan.experiments.tpu.deepseek_v32 as deepseek_v32_tpu
 from torchtitan.experiments.tpu.testing import base_device_test
 
 # The MLA Splash kernel vs the reference attention, both f32 on TPU. Measured on
@@ -37,7 +38,7 @@ class DeepSeekV32MlaKernelTest(base_device_test.BaseAcceleratorDeviceTest):
     # 128 and Dr in {32, 64, 96, 128}, so testmodel_v32 (Dr 16) does not fit.
     # Top-16 keeps the sequence short and still past topk.
     v3_config = deepseek_v3_tpu.deepseekv3_configs["671B"].layers[0].attention
-    reference_config = deepseek_v3_tpu.indexer_attention(v3_config, topk=16)
+    reference_config = deepseek_v32_tpu.indexer_attention(v3_config, topk=16)
     mla_config = dataclasses.replace(reference_config, sparse_attention="mla")
     reference = _build(reference_config)
     mla = _build(mla_config)

@@ -43,7 +43,6 @@ class TpuGraphTrainerDeepSeekV3Model(GraphTrainerDeepSeekV3Model):
     def update_from_config(self, *, config, **kwargs) -> None:
       del kwargs
       # Upstream #4908 removed ``GraphTrainerDeepSeekV3Model.Config.update_from_config``.
-      self.set_sharding_(config.parallelism)
       use_expert_parallel_from_config(self, config)
 
   def parallelize(

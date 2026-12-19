@@ -398,21 +398,27 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         # Ensure the 'tpu' pass pipeline is registered before the engine
         # validates, traces or compiles anything.
         register_tpu_pipeline()
-        if (
-            config.compile.optimizer_compile == "separate_graph"
-            and bool(getattr(config.compile, "trace_optimizer_step", False))
-        ):
-            raise ValueError(
-                "compile.trace_optimizer_step=True cannot be combined with "
-                "compile.optimizer_compile='separate_graph'."
+        if hasattr(config.compile, "sync_optimizer_compile"):
+            config.compile.sync_optimizer_compile()
+            self._optimizer_in_graph = (
+                config.compile.optimizer_compile == "in_graph"
             )
-        self._optimizer_in_graph = (
-            config.compile.optimizer_compile == "in_graph"
-            or bool(getattr(config.compile, "trace_optimizer_step", False))
-        )
-        if self._optimizer_in_graph:
-            config.compile.optimizer_compile = "in_graph"
-            config.compile.trace_optimizer_step = True
+        else:
+            if (
+                config.compile.optimizer_compile == "separate_graph"
+                and bool(getattr(config.compile, "trace_optimizer_step", False))
+            ):
+                raise ValueError(
+                    "compile.trace_optimizer_step=True cannot be combined with "
+                    "compile.optimizer_compile='separate_graph'."
+                )
+            self._optimizer_in_graph = (
+                config.compile.optimizer_compile == "in_graph"
+                or bool(getattr(config.compile, "trace_optimizer_step", False))
+            )
+            if self._optimizer_in_graph:
+                config.compile.optimizer_compile = "in_graph"
+                config.compile.trace_optimizer_step = True
         self._optimizer_separate_graph = (
             config.compile.optimizer_compile == "separate_graph"
         )
@@ -672,7 +678,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 )
         from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 
-        with set_unflatten_seq_len(self.config.training.max_context_length):
+        with set_unflatten_seq_len(self.config.model.max_context_length):
             return TrainingEngine._preprocess_microbatch_groups(
                 self,
                 microbatch_groups,
@@ -697,7 +703,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             )
         from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 
-        with set_unflatten_seq_len(self.config.training.max_context_length):
+        with set_unflatten_seq_len(self.config.model.max_context_length):
             return TrainingEngine._forward_backward_body(
                 self,
                 microbatch_groups,
@@ -965,7 +971,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         assert len(self.model_parts) == 1
         model = self.model_parts[0]
         with (
-            set_unflatten_seq_len(self.config.training.max_context_length),
+            set_unflatten_seq_len(self.config.model.max_context_length),
             self.parallelism_context.activate_spmd(),
         ):
             inputs, labels, extra_kwargs, _ = cast(BaseModel, model).preprocess_inputs(
@@ -1076,14 +1082,15 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         sequence length) if an op needs it as a Python value.
         """
         from torchtitan.experiments.graph_trainer.common_utils import (
-            maybe_register_blockmask_pytree_node,
+            maybe_register_attention_metadata_pytree_nodes,
         )
 
-        # Register flex-attention's BlockMask before flattening, as the trace does:
-        # otherwise the first step's key holds the BlockMask as one opaque leaf
-        # (compared by identity) and every later key, computed after the trace
-        # registered it, has a different structure and never matches.
-        maybe_register_blockmask_pytree_node()
+        # Register attention-metadata pytree nodes (e.g. BlockMask) before
+        # flattening, as the trace does: otherwise the first step's key holds
+        # the BlockMask as one opaque leaf (compared by identity) and every
+        # later key, computed after the trace registered it, has a different
+        # structure and never matches.
+        maybe_register_attention_metadata_pytree_nodes()
         tree = (inputs, labels, global_loss_token_counts, extra_kwargs)
         leaves, spec = _flatten_with_path_text(tree)
         sigs = []
@@ -1177,7 +1184,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         """Override applying the TPU pipeline graph passes (and optional TracedOptimizerStep)."""
         from torchtitan.experiments.graph_trainer.common_utils import (
             accumulate_param_grads_,
-            maybe_register_blockmask_pytree_node,
+            maybe_register_attention_metadata_pytree_nodes,
         )
         from torchtitan.experiments.graph_trainer.make_fx_tracer import (
             run_traced,
@@ -1222,7 +1229,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                     fwd_bwd_fn = _with_ep_drop_stat_outputs(fwd_bwd_fn, model)
                 if self._ep_load_stats_enabled:
                     fwd_bwd_fn = _with_ep_load_stat_outputs(fwd_bwd_fn, model)
-                maybe_register_blockmask_pytree_node()
+                maybe_register_attention_metadata_pytree_nodes()
                 # Unlike upstream's GraphTrainingEngine, tracing honors
                 # `debug.spmd_typechecking`, like the traced run below.
                 with self.parallelism_context.activate_spmd(
@@ -1373,7 +1380,7 @@ def _check_in_graph_optimizer_grad_accum(
 def _with_ep_drop_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
     """Returns ``step_fn`` with the MoE layers' EP drop stats as an extra output.
 
-    The step's own outputs (a ``FwdBwdOutputs`` / ``FwdBwdAdamWOutputs``) stay
+    The step's own outputs (a ``FwdBwdOutputs``) stay
     nested as the first element of an ``(outputs, stats, overflow)`` triple
     (``overflow`` is ``[overflow_L]`` for chunked overflow, else ``[]``), so
     the traced output spec rebuilds them with their field names, and
@@ -1495,7 +1502,7 @@ class TpuGraphTrainer(GraphTrainer):
         from torchtitan.experiments.tpu.components.loss import set_global_vocab_size  # pylint: disable=g-import-not-at-top
 
         set_global_vocab_size(config.loss, config.model)
-        # Recipes may set training.max_context_length or the model after
+        # Recipes may set model.max_context_length or the model after
         # construction, past the config's own alignment.
         align_model_context_length(config)
 

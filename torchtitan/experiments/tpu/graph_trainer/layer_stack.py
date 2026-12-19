@@ -708,7 +708,7 @@ def _run_moe_pipelined_layers(
             continue
 
         if plan.subchunks == 2:
-            from torchtitan.models.common.moe import _tokens_per_expert
+            from torchtitan.models.common.moe.moe import _tokens_per_expert
 
             num_experts = counts_a.numel()
             ba0, ba1 = base_a.chunk(2, dim=0)

@@ -149,6 +149,8 @@ DISABLED_TESTS = {
     "tests.rl.unit_tests.cpu.test_launcher",
     # Missing optional dependency vllm
     "tests.rl.unit_tests.cpu.test_vllm_attention",
+    # TODO(jerryx99): Temporary until the nightly TPU CI image rebuilds with
+    # `torch_checkpointing` and the updated `renderers` package.
     # Missing optional dependency torch_checkpointing
     "tests.unit_tests.cpu.components.checkpointer.test_torch_checkpointing",
     "tests.unit_tests.cpu.recipes.test_muse_spark",

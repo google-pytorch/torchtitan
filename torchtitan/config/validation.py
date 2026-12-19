@@ -222,7 +222,7 @@ def validate_model_training_config(
             # Fork divergence from upstream pytorch/torchtitan: EP-disabled
             # routed-expert weights keep a replicated sharding config
             # (spmd_types FSDP needs DTensors; see
-            # moe.sharding._expert_param_placement_dense_replicated) and TPU
+            # moe.sharding.routed_expert_weight_placement) and TPU
             # recipes may run ``GroupedExperts`` (``inner_experts``) instead
             # of ``w13``/``w2``, so upstream's "sharding config present iff
             # EP > 1" check does not apply.

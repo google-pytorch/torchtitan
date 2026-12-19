@@ -23,7 +23,7 @@ import torch.distributed._functional_collectives as funcol
 from torch import fx, nn
 from torch._functorch import partitioners
 from torch._higher_order_ops.scan import scan_op, ScanAutogradImpl
-from torchtitan.config import TORCH_DTYPE_MAP, TrainingConfig
+from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.experiments.tpu.deepseek_v3 import model_registry as deepseek_v3_registry
 from torchtitan.models.common.moe import register_moe_load_balancing_hook
 from torch.distributed.tensor import DTensor, Shard
@@ -713,12 +713,12 @@ class TestLayerStack(unittest.TestCase):
             ep=2,
             world_size=2,
         )
-        training = TrainingConfig(
-            mixed_precision_param="float32", mixed_precision_reduce="float32"
+        precision = PrecisionConfig(
+            param_dtype="float32", reduce_dtype="float32"
         )
         with self.assertRaisesRegex(ValueError, "moe\\.routed_experts\\."):
             shard_expert_stacks(
-                model, parallelism_context=parallelism_context, training=training
+                model, parallelism_context=parallelism_context, precision=precision
             )
 
 
@@ -2481,7 +2481,7 @@ class TestPeriodicMoePipeline(unittest.TestCase):
             _run_moe_pipelined_layers,
         )
         from torchtitan.models.common.activation import Softmax
-        from torchtitan.models.common.linear import RouterGateLinear
+        from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear as RouterGateLinear
         from torchtitan.models.common.moe import TokenChoiceTopKRouter
 
         torch.manual_seed(0)
@@ -3278,7 +3278,8 @@ class TestScanEpLoadStats(unittest.TestCase):
         from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
             StackedLayers,
         )
-        from torchtitan.models.common.moe import _tokens_per_expert, MoE
+        from torchtitan.models.common.moe import MoE
+        from torchtitan.models.common.moe.moe import _tokens_per_expert
 
         make_routed = self._make_traceable_ep_components
 

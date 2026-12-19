@@ -292,14 +292,9 @@ class TPUHFTransformerModel(HFTransformerModel):
 
       from transformers import AutoConfig
 
-      from torchtitan.experiments.transformers_modeling_backend.model import (
-          _REMOTE_CONFIG_DENYLIST,
-      )
-
-      raw, _ = PretrainedConfig.get_config_dict(hf_model_id)
       top_config = AutoConfig.from_pretrained(
           hf_model_id,
-          trust_remote_code=raw.get("model_type", "") not in _REMOTE_CONFIG_DENYLIST,
+          trust_remote_code=False,
       )
       hf_config = getattr(top_config, "text_config", None) or top_config  # the base builds the text tower
       # model_type is a class attribute on HF configs, so the base's vars()

@@ -446,7 +446,7 @@ def test_dispatch_options_override_sets_config():
         TPU_MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE,
     )
     from torchtitan.models.common.activation import Sigmoid
-    from torchtitan.models.common.linear import RouterGateLinear
+    from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear as RouterGateLinear
     from torchtitan.models.common.moe import TokenChoiceTopKRouter
 
     @dataclasses.dataclass(kw_only=True, slots=True)
@@ -537,7 +537,7 @@ def test_use_expert_parallel_sets_router_vpu_gather():
         TpuTokenChoiceTopKRouter,
     )
     from torchtitan.models.common.activation import Sigmoid
-    from torchtitan.models.common.linear import RouterGateLinear
+    from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear as RouterGateLinear
     from torchtitan.models.common.moe import TokenChoiceTopKRouter
 
     @dataclasses.dataclass(kw_only=True, slots=True)
@@ -732,7 +732,7 @@ def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
         make_router_config,
     )
     from torchtitan.models.common.moe import GroupedExperts, RoutedExperts
-    from torchtitan.models.common.token_dispatcher import (
+    from torchtitan.models.common.moe.token_dispatcher import (
         AllToAllTokenDispatcher,
     )
 

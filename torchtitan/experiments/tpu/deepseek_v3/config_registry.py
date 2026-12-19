@@ -325,12 +325,11 @@ def _deepseek_v3_671b_fsdp(
           ),
       ),
       training=TrainingConfig(
-          max_context_length=4096,
           num_tokens_per_microbatch_per_dp_rank=seqs_per_rank * 4096,
           steps=20,
       ),
       checkpointer=None,
-      profiler=Profiler.Config(enable_profiling=False),
+      profiler=Profiler.Config(trace=None),
       validator=None,
       tpu_config=TPUConfig(),
       loss_kernel=LossKernelConfig(use_loss_kernel=False),

@@ -332,8 +332,7 @@ class TestGemma4MoEPaddingMaskSharding(parameterized.TestCase):
       sharding = layer.sharding_config
       # Upstream's MoE shards the mask onto its routed-token layout itself
       # (pytorch/torchtitan#4878); the block declares nothing for it.
-      self.assertNotIn("padding_mask", sharding.in_src_shardings or {})
-      self.assertNotIn("padding_mask", sharding.in_dst_shardings or {})
+      self.assertNotIn("padding_mask", sharding.input_shardings or {})
       # The block's own state sharding is kept.
       self.assertIn("layer_scalar", sharding.state_shardings)
 
@@ -389,8 +388,7 @@ class TestGemma4MoEPaddingMaskSharding(parameterized.TestCase):
     for layer in model_config.layers:
       self.assertIsNone(layer.moe)
       sharding = layer.sharding_config
-      self.assertNotIn("padding_mask", sharding.in_src_shardings or {})
-      self.assertNotIn("padding_mask", sharding.in_dst_shardings or {})
+      self.assertNotIn("padding_mask", sharding.input_shardings or {})
       self.assertIn("layer_scalar", sharding.state_shardings)
 
 

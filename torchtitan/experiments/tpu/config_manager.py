@@ -72,12 +72,19 @@ _FALSE = frozenset({"false", "0", "no", "n", "off"})
 _SUBCOMMAND_RE = re.compile(r"^[A-Za-z_][\w.\-]*:[\w\-]+$")
 
 # Root-level aliases for fields upstream moved (#4913: ``Optim`` owns the
-# optimizer, the LR scheduler, the EMA and the gradient clipping norm).
+# optimizer, the LR scheduler, the EMA and the gradient clipping norm;
+# #5779 moved ``max_context_length`` to ``model``; precision dtypes moved
+# under ``precision``; ``activation_checkpoint`` became ``activation_remat``).
 _ROOT_ALIASES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("optimizer",): ("optim", "optimizer"),
     ("lr_scheduler",): ("optim", "lr_scheduler"),
     ("ema",): ("optim", "ema"),
     ("training", "max_norm"): ("optim", "max_norm"),
+    ("training", "max_context_length"): ("model", "max_context_length"),
+    ("training", "mixed_precision_param"): ("precision", "param_dtype"),
+    ("training", "mixed_precision_reduce"): ("precision", "reduce_dtype"),
+    ("training", "dtype"): ("precision", "dtype"),
+    ("activation_checkpoint",): ("activation_remat",),
 }
 
 # Shorthand ``--module`` names are searched here, in order; the first module

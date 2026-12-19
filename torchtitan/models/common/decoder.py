@@ -151,6 +151,16 @@ class Decoder(BaseModel):
             )
 
         @property
+        def first_full_attention_backend(self) -> Module.Config | None:
+            """Backend config of the first full-attention layer, else None.
+
+            Fork divergence from upstream pytorch/torchtitan: preserved for
+            TPU callers and ``_cp_shard`` after upstream removed the helper.
+            """
+            attention = self.first_full_attention
+            return attention.inner_attention if attention is not None else None
+
+        @property
         def first_feed_forward(self) -> DenseFeedForward.Config | None:
             """First dense feed-forward config, else None."""
             return next(
@@ -450,8 +460,7 @@ class Decoder(BaseModel):
         self,
         input_dict: dict[str, Any],
         *,
-        parallelism_context: ParallelismContext | None = None,
-        parallel_dims: ParallelismContext | None = None,
+        parallelism_context: ParallelismContext,
         parallelism: ParallelismConfig,
         max_num_documents: int | None = None,
         global_routing_token_counts: torch.Tensor | None = None,

@@ -1365,11 +1365,7 @@ def _validate_sequence_lengths(
     model_config: Any | None = None,
 ) -> None:
   """Checks the sequence lengths a strategy can shard (and Splash can tile)."""
-  seq_len = (
-      model_config.max_context_length
-      if model_config is not None and hasattr(model_config, "max_context_length")
-      else training.max_context_length
-  )
+  seq_len = getattr(model_config, "max_context_length", None)
   num_tokens = training.num_tokens_per_microbatch_per_dp_rank
   if strategy == "ulysses":
     # Ulysses shards the folded token stream into cp contiguous pieces.
@@ -1380,18 +1376,22 @@ def _validate_sequence_lengths(
           f" must be divisible by cp ({cp})."
       )
     return
+  if seq_len is None:
+    raise ValueError(
+        "KV all-gather CP validation requires model_config.max_context_length."
+    )
   # KV all-gather cuts every sequence into 2 * cp head-tail chunks.
   if seq_len % (2 * cp):
     raise ValueError(
         "KV all-gather CP splits each sequence into 2 * cp head-tail chunks,"
-        f" so training.max_context_length ({seq_len}) must be divisible by"
+        f" so model.max_context_length ({seq_len}) must be divisible by"
         f" {2 * cp}."
     )
   if num_tokens > seq_len and num_tokens % seq_len:
     raise ValueError(
         "KV all-gather CP shards each sequence separately, so"
         f" training.num_tokens_per_microbatch_per_dp_rank ({num_tokens}) must"
-        f" be a multiple of training.max_context_length ({seq_len})."
+        f" be a multiple of model.max_context_length ({seq_len})."
     )
   if num_tokens < seq_len and num_tokens % (2 * cp):
     raise ValueError(

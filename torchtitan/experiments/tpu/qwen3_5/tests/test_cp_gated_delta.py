@@ -41,10 +41,10 @@ from torchtitan.experiments.tpu.testing.cp_test_utils import reset_cp_state as _
 from torchtitan.experiments.tpu.testing.cp_test_utils import SEQ_LEN as _SEQ_LEN
 from torchtitan.experiments.tpu.testing.cp_test_utils import shard as _shard
 from torchtitan.experiments.tpu.testing.cp_test_utils import unshard as _unshard
-from torchtitan.models.common.attention import BaseAttention
+from torchtitan.models.common.attention import Attention as BaseAttention
 from torchtitan.models.common.decoder_sharding import decoder_input_sharding
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
-from torchtitan.models.qwen3_5.gdn import GatedDeltaNet
+from torchtitan.models.common.attention.gdn import GDN as GatedDeltaNet
 
 _STRATEGIES = ("all_gather", "ulysses")
 _GDN_STRATEGIES = ("all_to_all", "allgather_reducescatter")
@@ -1031,7 +1031,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
   )
   def test_397b_64k_recipes(self, recipe):
     cfg = getattr(config_registry, recipe)()
-    self.assertEqual(cfg.training.max_context_length, 65536)
+    self.assertEqual(cfg.model.max_context_length, 65536)
     self.assertEqual(cfg.training.num_tokens_per_microbatch_per_dp_rank, 65536)
     self.assertEqual(cfg.parallelism.expert_parallel_degree, 4)
     self.assertEqual(cfg.tpu_config.ep_token_chunks, 8)
@@ -1270,7 +1270,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
         "torchtitan.experiments.tpu.qwen3_5.model.annotate_input_spmd_types",
         side_effect=lambda dims, b, s: b,
     ):
-      inputs, labels, extra = model.preprocess_inputs(
+      inputs, labels, extra, _ = model.preprocess_inputs(
           batch,
           parallelism_context=parallelism_context,
           parallelism=cfg.parallelism,
@@ -1318,7 +1318,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
         "torchtitan.experiments.tpu.qwen3_5.model.annotate_input_spmd_types",
         side_effect=lambda dims, b, s: b,
     ):
-      _, _, extra = model.preprocess_inputs(
+      _, _, extra, _ = model.preprocess_inputs(
           batch,
           parallelism_context=mock.Mock(cp_enabled=True),
           parallelism=cfg.parallelism,

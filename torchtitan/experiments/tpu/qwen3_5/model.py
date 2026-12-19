@@ -15,7 +15,6 @@ from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import (
     annotate_input_spmd_types,
-    set_current_spmd_mesh,
     spmd_dense_sp_enabled,
     spmd_local_context,
     spmd_mesh_group,
@@ -32,7 +31,6 @@ from torchtitan.models.common.decoder_sharding import CP, decoder_input_sharding
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 from torchtitan.models.qwen3_5.model import Qwen35Attention, Qwen35Model, Qwen35TransformerBlock
-from torchtitan.models.qwen3_5.sharding import annotate_deltanet_cu_seqlens
 
 
 class TpuQwen35Attention(Qwen35Attention):
@@ -194,7 +192,6 @@ class TpuQwen35Model(Qwen35Model):
     def update_from_config(self, *, config, **kwargs) -> None:
       del kwargs
       # Upstream #4908 removed ``Qwen35Model.Config.update_from_config``.
-      self.set_sharding_(config.parallelism)
       use_expert_parallel_from_config(self, config)
 
   def forward(  # pyrefly: ignore [bad-override]
@@ -337,7 +334,7 @@ class TpuQwen35Model(Qwen35Model):
       max_num_documents: int | None = None,
       max_context_length: int | None = None,
       **kwargs,
-  ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+  ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any], dict[str, Any]]:
     del kwargs
     assert parallelism_context is not None
     if not parallelism_context.cp_enabled:
@@ -400,10 +397,7 @@ class TpuQwen35Model(Qwen35Model):
             partition_spec=spmd.PartitionSpec(DP, *trailing),
         )
     batch = annotate_input_spmd_types(parallelism_context, batch, input_sharding)
-    attention_masks = batch.get("attention_masks")
-    if attention_masks is not None:
-      with set_current_spmd_mesh(parallelism_context.spmd_dense_mesh()):
-        annotate_deltanet_cu_seqlens(attention_masks)
     inputs = batch.pop("input")
     labels = batch.pop("labels")
-    return inputs, labels, batch
+    loss_kwargs = batch.pop("loss_kwargs", {})
+    return inputs, labels, batch, loss_kwargs

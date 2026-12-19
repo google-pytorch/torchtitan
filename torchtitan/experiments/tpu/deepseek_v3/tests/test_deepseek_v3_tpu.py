@@ -23,7 +23,7 @@ from torchtitan.experiments.tpu.testing import base_device_test
 from torchtitan.experiments.tpu.testing import test_utils
 from torchtitan.experiments.tpu.workarounds import use_cpu_safe_histc_patch
 from torchtitan.models.common.activation import Sigmoid
-from torchtitan.models.common.linear import RouterGateLinear
+from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear as RouterGateLinear
 from torchtitan.models.common.rope import RoPE
 from torchtitan.models.deepseek_v3.attention import DeepSeekMLAAttention as Attention
 from torchtitan.models.deepseek_v3.model import DeepSeekV3Model, DeepSeekV3TransformerBlock

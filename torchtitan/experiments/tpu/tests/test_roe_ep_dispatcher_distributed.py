@@ -53,7 +53,7 @@ from torchtitan.experiments.tpu.testing.roe_reference import (
     RoEReferenceDispatchMetadata,
 )
 from torchtitan.models.common.moe import GroupedExperts, RoutedExperts
-from torchtitan.models.common.token_dispatcher import (
+from torchtitan.models.common.moe.token_dispatcher import (
     AllToAllTokenDispatcher,
     LocalDispatchMetadata,
 )

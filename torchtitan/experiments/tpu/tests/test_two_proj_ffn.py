@@ -24,7 +24,7 @@ from torchtitan.models.common.config_utils import (
     _make_fused_linear_init,
     make_ffn_config,
 )
-from torchtitan.models.common.async_linear import AsyncColumnParallelLinear
+from torchtitan.models.common.linear.async_linear import AsyncColumnParallelLinear
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.qwen3_5.moe import SigmoidGatedFeedForward

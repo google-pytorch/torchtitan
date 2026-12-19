@@ -147,7 +147,7 @@ def _qwen38_2_4t_base(
       num_experts=num_experts,
   )
   cfg.dataloader = c4_test_dataloader()
-  cfg.training.max_context_length = seq_len
+  cfg.model.max_context_length = seq_len
   cfg.training.num_tokens_per_microbatch_per_dp_rank = seq_len
   cfg.precision.dtype = "bfloat16"
   cfg.parallelism = ParallelismConfig(
@@ -399,7 +399,7 @@ def _qwen38_bf16_champ(
       seq_len=4096,
       max_seq_len=8192,
   )
-  base.training.max_context_length = 4096
+  base.model.max_context_length = 4096
   base.training.num_tokens_per_microbatch_per_dp_rank = 8192  # 16K tok/chip
   base.precision.reduce_dtype = "bfloat16"
   base.parallelism.enable_tpu_topo_mesh = True
@@ -595,7 +595,7 @@ def qwen38_2_4t_a95b_bf16_champ_32k_bal():
 def qwen38_2_4t_a95b_bf16_champ_32k_8k_bal():
   """Full 92L Pure BF16 champion (512 chips, 32K tok/chip, 8K ctx, balanced): 22.68s (min 22.60s)."""
   cfg = qwen38_2_4t_a95b_bf16_champ_32k_bal()
-  cfg.training.max_context_length = 8192
+  cfg.model.max_context_length = 8192
   return cfg
 
 

@@ -8,7 +8,7 @@ import functools
 
 import torch
 from torch.distributed.tensor import DTensor
-from torchtitan.config import TrainingConfig
+from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.experiments.tpu.tpu_job_config import TpuTrainerCompileConfig
 from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
@@ -75,9 +75,9 @@ def _tp_wrapper(
     # MixedPrecisionPolicy would then cast params to bf16. Keep fp32 so this
     # TP-only test still compares against the fp32 CPU reference at the
     # tolerance it always used.
-    training = TrainingConfig()
-    training.mixed_precision_param = "float32"
-    training.mixed_precision_reduce = "float32"
+    precision = PrecisionConfig(
+        param_dtype="float32", reduce_dtype="float32"
+    )
     # pytype: disable=wrong-arg-types
     model = muse_glimmer_parallelize.parallelize_muse_glimmer(
         model,
@@ -88,7 +88,7 @@ def _tp_wrapper(
         parallelism=ParallelismConfig(
             tensor_parallel_degree=world_size, use_simple_fsdp=use_simple_fsdp
         ),
-        training=training,
+        precision=precision,
     )
     # pytype: enable=wrong-arg-types
     model.register_forward_hook(_gather_dtensor_output)
@@ -205,9 +205,9 @@ def _verify_simple_fsdp_training_loop_worker(
     # MixedPrecisionPolicy would then cast params to bf16. Keep fp32 so this
     # TP-only test still compares against the fp32 CPU reference at the
     # tolerance it always used.
-    training = TrainingConfig()
-    training.mixed_precision_param = "float32"
-    training.mixed_precision_reduce = "float32"
+    precision = PrecisionConfig(
+        param_dtype="float32", reduce_dtype="float32"
+    )
     # pytype: disable=wrong-arg-types
     return muse_glimmer_parallelize.parallelize_muse_glimmer(
         model,
@@ -218,7 +218,7 @@ def _verify_simple_fsdp_training_loop_worker(
         parallelism=ParallelismConfig(
             data_parallel_shard_degree=world_size, use_simple_fsdp=True
         ),
-        training=training,
+        precision=precision,
     )
     # pytype: enable=wrong-arg-types
 

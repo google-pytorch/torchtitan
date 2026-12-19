@@ -37,7 +37,7 @@ from torchtitan.experiments.tpu.kernels import splash_bias_dropout
 from torchtitan.experiments.tpu.kernels import tokamax_splash_attention
 from torchtitan.experiments.tpu.testing import base_device_test
 from torchtitan.experiments.tpu.components.attention import ScaledDotProductInnerAttention
-from torchtitan.models.common.flops import quadratic_attention_flops_per_token
+from torchtitan.models.common.flops import quadratic_attention_flops
 from torchtitan.tools import utils
 
 _RUN_MFU_BENCHMARK = flags.DEFINE_bool(
@@ -446,13 +446,12 @@ class SplashAttentionMfuTest(base_device_test.BaseAcceleratorDeviceTest):
       seconds_per_iter = (time.perf_counter() - start) / timed_iters
       best_seconds_per_iter = min(best_seconds_per_iter, seconds_per_iter)
 
-    flops_per_token = quadratic_attention_flops_per_token(
+    total_flops = batch_size * quadratic_attention_flops(
         num_heads=heads,
         qk_head_dim=head_dim,
         v_head_dim=head_dim,
-        seq_len=seq_len,
+        num_keys=torch.full((seq_len,), seq_len),
     )
-    total_flops = batch_size * seq_len * flops_per_token
     peak_flops = utils.get_peak_flops(device_name)
     achieved_flops = total_flops / best_seconds_per_iter
     mfu = achieved_flops / peak_flops

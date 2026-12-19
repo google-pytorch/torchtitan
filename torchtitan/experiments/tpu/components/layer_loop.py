@@ -17,7 +17,7 @@ import torch
 from torchtitan.models.common.attention import AttentionMetadataMap
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.base.module import ModuleDict
-from torchtitan.models.deepseek_v3.mtp import MTPDecoder
+from torchtitan.models.common.mtp import MTPDecoder
 
 
 __all__ = [

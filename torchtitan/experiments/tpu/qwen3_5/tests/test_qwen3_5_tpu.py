@@ -1985,7 +1985,6 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     upstream_cfg = self._moe_debug_trainer_config()
     batch_sizes = dict(global_batch_size=1, local_global_batch_size=1)
     tpu_cfg.model.update_from_config(config=tpu_cfg, **batch_sizes)
-    upstream_cfg.model.set_sharding_(upstream_cfg.parallelism)
 
     def without_addresses(config):
       return re.sub(r" at 0x[0-9a-f]+", "", repr(config))
@@ -2663,7 +2662,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertEqual(
         cfg_35b.training.num_tokens_per_microbatch_per_dp_rank, 16 * 2048
     )
-    self.assertEqual(cfg_35b.training.dtype, "float32")
+    self.assertEqual(cfg_35b.precision.dtype, "float32")
     model_35b = self._assert_ep_recipe(
         cfg_35b,
         ep_degree=4,
@@ -2678,10 +2677,10 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     cfg_397b = config_registry.qwen35_moe_397b_split_tokamax_ep_benchmark()
     reference = qwen3_5_tpu.model_registry("397B-A17B")
     self.assertEqual(cfg_397b.model.dim, reference.dim)
-    self.assertEqual(cfg_397b.training.dtype, "bfloat16")
-    self.assertEqual(cfg_397b.training.mixed_precision_param, "bfloat16")
-    self.assertEqual(cfg_397b.training.mixed_precision_reduce, "bfloat16")
-    self.assertEqual(cfg_397b.training.max_context_length, 8192)
+    self.assertEqual(cfg_397b.precision.dtype, "bfloat16")
+    self.assertEqual(cfg_397b.precision.param_dtype, "bfloat16")
+    self.assertEqual(cfg_397b.precision.reduce_dtype, "bfloat16")
+    self.assertEqual(cfg_397b.model.max_context_length, 8192)
     self.assertEqual(
         cfg_397b.training.num_tokens_per_microbatch_per_dp_rank, 3 * 8192
     )
@@ -2912,8 +2911,8 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         TokenChoiceTopKRouter,
     )
     from torchtitan.models.common.activation import Sigmoid
-    from torchtitan.models.common.linear import RouterGateLinear
-    from torchtitan.models.common.token_dispatcher import LocalTokenDispatcher
+    from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear as RouterGateLinear
+    from torchtitan.models.common.moe.token_dispatcher import LocalTokenDispatcher
 
     torch.manual_seed(42)
     scores1 = torch.randn(16, 8, dtype=torch.float32, requires_grad=True)

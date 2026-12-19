@@ -91,6 +91,7 @@ def parallelize_hf_transformers(
     local_compile: LocalCompileConfig,
     activation_remat: ActivationRematConfig | None,
     dump_folder: str,
+    skip_dp: bool = False,  # Fork divergence: callers may supply their own DP wrap.
     **kwargs: Any,
 ):
     """Apply parallelism to the HF model using the titan Module protocol.
@@ -165,11 +166,29 @@ def parallelize_hf_transformers(
 
     convert_hf_to_module(model)
 
-    # 3. Set sharding configs on all non-MoE modules
-    set_hf_sharding_configs(
-        model,
-        enable_sp=parallelism_context.tp_enabled,
+    # 3. Set sharding configs on all non-MoE modules.
+    # Fork divergence from upstream pytorch/torchtitan: sharding configs assume
+    # Llama-style block names (`self_attn`, `mlp`); with no TP/EP/CP there is
+    # nothing to place, so architectures without `self_attn` (e.g. GPT-2) skip
+    # this pass and train under data parallelism only.
+    needs_sharding_configs = (
+        parallelism_context.tp_enabled
+        or parallelism_context.ep > 1
+        or parallelism_context.cp_enabled
     )
+    llama_style_layers = all(
+        hasattr(layer, "self_attn") for layer in model.layers
+    )
+    if needs_sharding_configs or llama_style_layers:
+        set_hf_sharding_configs(
+            model,
+            enable_sp=parallelism_context.tp_enabled,
+        )
+    else:
+        logger.info(
+            "Skipping HF sharding configs: no TP/EP/CP and the decoder layers "
+            "have no `self_attn` (e.g. GPT-2)."
+        )
 
     # 3b. Under CP, wrap each flex kernel forward to all-gather k/v across
     # the CP axis (on the seq dim). Must run before model._parallelize so the
@@ -193,6 +212,9 @@ def parallelize_hf_transformers(
     apply_model_compile = getattr(local_compile, "apply_model_compile", None)
     if apply_model_compile is not None:
         apply_model_compile(model, parallelism_context=parallelism_context)
+
+    if skip_dp:  # Fork divergence: the caller supplies its own DP wrapping.
+        return model
 
     model._apply_fsdp(
         parallelism_context=parallelism_context,

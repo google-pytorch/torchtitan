@@ -197,7 +197,7 @@ class TrainDistributedTest(
           # token budget is absolute, so inheriting it here would ask for a
           # sub-1 microbatch. 4 * 1024 preserves the pre-import 4 sequences.
           args=[
-              "--training.dtype=bfloat16",
+              "--precision.dtype=bfloat16",
               "--loss_kernel.use_loss_kernel",
               "--model.max_context_length=1024",
               "--training.num_tokens_per_microbatch_per_dp_rank=4096",
@@ -309,7 +309,7 @@ class TrainDistributedTest(
           # token budget is absolute, so inheriting it here would ask for a
           # sub-1 microbatch. 4 * 1024 preserves the pre-import 4 sequences.
           args=[
-              "--training.dtype=bfloat16",
+              "--precision.dtype=bfloat16",
               "--loss_kernel.use_loss_kernel",
               "--model.max_context_length=1024",
               "--training.num_tokens_per_microbatch_per_dp_rank=4096",
@@ -509,7 +509,7 @@ class TrainDistributedTest(
               "--parallelism.use_simple_fsdp",
               "--compile.components",
               "model",
-              "--training.max_context_length=256",
+              "--model.max_context_length=256",
               "--training.num_tokens_per_microbatch_per_dp_rank=1024",
           ],
           skip_devices=[
@@ -601,7 +601,7 @@ class TrainDistributedTest(
           args=[
               "--parallelism.no-use_simple_fsdp",
               "--parallelism.enable_tpu_topo_mesh",
-              "--training.max_context_length=256",
+              "--model.max_context_length=256",
               "--training.num_tokens_per_microbatch_per_dp_rank=1024",
           ],
           skip_devices=[
@@ -674,7 +674,7 @@ class TrainDistributedTest(
           data_parallel_shard_degree=-1,
           tensor_parallel_degree=1,
           args=[
-              "--training.mixed_precision_param=bfloat16",
+              "--precision.param_dtype=bfloat16",
               "--parallelism.expert_parallel_degree=2",
               "--optimizer.implementation=fused",
               "--compile.no-compile_grad_norm",
@@ -768,7 +768,7 @@ class TrainDistributedTest(
           args=[
               "--splash_attention_kernel.use_splash_attention_kernel",
               # 128 tokens per CP rank, the shortest the Splash kernel takes.
-              "--training.max_context_length=256",
+              "--model.max_context_length=256",
               "--training.num_tokens_per_microbatch_per_dp_rank=512",
           ],
           skip_devices=[
@@ -787,7 +787,7 @@ class TrainDistributedTest(
           args=[
               "--splash_attention_kernel.use_splash_attention_kernel",
               # 128 tokens per CP rank, the shortest the Splash kernel takes.
-              "--training.max_context_length=256",
+              "--model.max_context_length=256",
               "--training.num_tokens_per_microbatch_per_dp_rank=512",
           ],
           skip_devices=[

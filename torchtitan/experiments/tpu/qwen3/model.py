@@ -43,7 +43,6 @@ class TpuQwen3Config(Qwen3Model.Config):
     def update_from_config(self, *, config, **kwargs) -> None:
         del kwargs
         # Upstream #4908 removed ``Qwen3Model.Config.update_from_config``.
-        self.set_sharding_(config.parallelism)
         use_expert_parallel_from_config(self, config)
 
 

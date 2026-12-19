@@ -55,6 +55,11 @@ class GraphTrainerModel:
 
         annotate_graph_trainer_model(self)
         self._parallelize(parallelism_context)
+        # Fork divergence from upstream pytorch/torchtitan: match BaseModel.parallelize
+        # by wiring MoE aux-loss reduction meshes before FSDP wrapping.
+        from torchtitan.models.common.moe import configure_moe_aux_loss_reduction
+
+        configure_moe_aux_loss_reduction(self, parallelism_context)
         model = apply_simple_fsdp(
             self,
             parallelism_context=parallelism_context,

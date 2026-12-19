@@ -455,7 +455,7 @@ def qwen3_30b_a3b_global_aux(seq_len: int | None = None) -> Trainer.Config:
     config.training.num_tokens_per_microbatch_per_dp_rank = 12 * seq_len
     config.training.num_tokens_per_train_step = 768 * seq_len
     config.training.steps = 250
-    config.activation_checkpoint = None
+    config.activation_remat = None
     return config
 
 

@@ -201,6 +201,8 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
       ep=train_config.parallelism.expert_parallel_degree,
       world_size=world_size,
       enable_sequence_parallel=train_config.parallelism.enable_sequence_parallel,
+      enable_tpu_topo_mesh=train_config.parallelism.enable_tpu_topo_mesh,
+      storage_sharding=train_config.parallelism.storage_sharding,
   )
   logger.info("parallelism_context: %s", parallelism_context)
   train_config.maybe_log()
@@ -345,7 +347,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
 
   loss_fn = None  # Handled in train_step
 
-  if not train_config.compile.enable and train_config.profiler.enable_profiling:
+  if not train_config.compile.enable and train_config.profiler.trace is not None:
     model_annotator.wrap_model(model)
 
   trainable_params = [p for p in model.parameters() if p.requires_grad]
@@ -355,12 +357,11 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
       model_param_count,
   )
 
-  if getattr(train_config.optim.optimizer, "fused", False):
+  if getattr(train_config.optim.optimizer, "implementation", None) == "fused":
     logger.warning(
         "Fused optimizer is not supported on TPU, changing to foreach."
     )
-    train_config.optim.optimizer.fused = False
-    train_config.optim.optimizer.foreach = True
+    train_config.optim.optimizer.implementation = "foreach"
 
   from torchtitan.components.optim import OptimizersContainer
 
@@ -394,7 +395,6 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
   ) = model_args.get_nparams_and_flops(
       model, train_config.model.max_context_length
   )
-  metrics_processor.num_flops_per_token = num_flops_per_token
 
   device_name = utils.device_module.get_device_name()
   peak_flops = utils.get_peak_flops(device_name)
@@ -530,13 +530,15 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
             "n_tokens_seen": ntokens_seen,
             "avg_step_time": avg_step_time,
         }
-        metrics_processor.log(
+        metrics_processor.log_async(
             step + 1,
             loss_cpu / step_tokens,
             loss_cpu / step_tokens,
             float("nan"),
             extra_metrics=extra_metrics,
+            num_flops=num_flops_per_token * metrics_processor.ntokens_since_last_log,
         )
+        metrics_processor.flush()
 
   avg_tps = total_tokens / total_time if total_time > 0 else 0.0
   avg_tflops = num_flops_per_token * avg_tps / 1e12

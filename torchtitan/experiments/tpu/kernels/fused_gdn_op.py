@@ -17,6 +17,11 @@ import jax.numpy as jnp
 import torch
 from torch_tpu._internal import pallas
 
+from torchtitan.experiments.tpu.components.remat_regions import (
+    annotate_region,
+    GATED_DELTA_CORE,
+)
+
 try:
   from maxtext.kernels.gdn.gdn_bwd.api import (  # pytype: disable=import-error
       gdn_decoupled_conv1d,
@@ -373,7 +378,10 @@ def fused_conv1d_gdn_torch(
       dt_bias_H.contiguous(),
   )
   if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
-    return _fused_gdn_fwd_res(*tensors, key_head_dim, value_head_dim)[0]
+    # The region lets a scan body's memory policy keep the output and residuals.
+    with annotate_region(GATED_DELTA_CORE):
+      outs = _fused_gdn_fwd_res(*tensors, key_head_dim, value_head_dim)
+    return outs[0]
   return _fused_gdn_fwd(*tensors, key_head_dim, value_head_dim)
 
 

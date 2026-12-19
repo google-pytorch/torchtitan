@@ -7,7 +7,13 @@ from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 import numpy as np
-import torch
+# pyformat: disable
+# With torch_tpu, torch must be imported before spmd_types to avoid a circular
+# import when torch autoloads torch_tpu -> torch.distributed.fsdp -> spmd_types.
+import torch  # isort: skip
+import spmd_types as spmd
+from spmd_types.checker import typecheck as spmd_typecheck
+# pyformat: enable
 from torchtitan.experiments.tpu.testing import base_device_test
 from torchtitan.experiments.tpu.kernels import fp8_linear
 from torchtitan.models.common.linear import Linear
@@ -80,6 +86,30 @@ class Fp8RowQuantizeTest(base_device_test.BaseAcceleratorDeviceTest):
         # Both rows get the floored scale instead of a zero one.
         self.assertEqual(float(scale[3]), torch.finfo(torch.float32).tiny)
         self.assertEqual(float(scale[5]), torch.finfo(torch.float32).tiny)
+
+    def test_wide_rows_cap_tile_m(self):
+        # cols=32768 exercises the tile-cap loop; rows=72 < 256 exercises
+        # halving from _ROW_TILE before min(tile_m, rows) so tile_m=64
+        # (a multiple of 8), with a partial last tile of 8 rows.
+        rows, cols = 72, 32768
+        self.assertEqual(fp8_linear._row_tile_m(rows, cols), 64)
+        keys = jax.random.split(jax.random.key(1), 2)
+        x = jax.random.normal(keys[0], (rows, cols), jnp.bfloat16)
+        col_mult = jax.random.uniform(keys[1], (1, cols), jnp.float32, 0.5, 2.0)
+        v = _to_torch(x) * _to_torch(col_mult)
+        q, scale = fp8_linear.row_quantize(
+            x, jnp.float8_e4m3fn, col_mult=col_mult
+        )
+        self.assertEqual(q.dtype, jnp.float8_e4m3fn)
+        self.assertEqual(scale.shape, (rows, 1))
+        want_scale = v.abs().amax(dim=-1, keepdim=True) / _E4M3_MAX
+        torch.testing.assert_close(
+            _to_torch(scale), want_scale, rtol=1e-6, atol=0
+        )
+        got = _to_torch(q) * _to_torch(scale)
+        self.assertLess(
+            _rel_err(got, _row_dequantized(v, torch.float8_e4m3fn)), 2e-2
+        )
 
 
 class Fp8LinearTest(base_device_test.BaseAcceleratorDeviceTest):
@@ -174,14 +204,101 @@ class Fp8LinearTest(base_device_test.BaseAcceleratorDeviceTest):
         )
         self.assertLess(_rel_err(dx, want_dx), 1e-2)
 
-        exact_dw = dy.float().T @ x.float()
-        rel = (dw.cpu().float() - exact_dw).norm() / exact_dw.norm()
         if fp8_grad_weight:
-            self.assertLess(rel.item(), 0.1)
+            # dw = dy.T @ x with x's row scale folded into column-quantized e5m2 dy.
+            x_amax = x.float().abs().amax(dim=-1, keepdim=True)
+            x_scale = x_amax / _E4M3_MAX
+            x_q = (x.float() / x_scale).to(torch.float8_e4m3fn).float()
+            want_dw = (
+                _row_dequantized((dy.float() * x_scale).T, torch.float8_e5m2)
+                @ x_q
+            )
+            self.assertLess(_rel_err(dw, want_dw), 1e-2)
         else:
+            exact_dw = dy.float().T @ x.float()
             torch.testing.assert_close(
                 dw.cpu().float(), exact_dw, rtol=1e-2, atol=5e-2
             )
+
+    def test_non_contiguous_inputs_match_contiguous(self):
+        x, w = self._inputs(lead=(4, 32))
+        device = self.accelerator_device
+        # Strided x (transposed leading dims) and strided w (column-major).
+        x_nc = x.to(device).transpose(0, 1).detach().requires_grad_()
+        w_nc = w.T.contiguous().to(device).T.detach().requires_grad_()
+        self.assertFalse(x_nc.is_contiguous())
+        self.assertFalse(w_nc.is_contiguous())
+
+        x_c = x_nc.detach().contiguous().requires_grad_()
+        w_c = w_nc.detach().contiguous().requires_grad_()
+        dy = torch.randn(32, 4, 384, dtype=torch.bfloat16).to(device)
+
+        y_nc = fp8_linear.fp8_linear(x_nc, w_nc)
+        dx_nc, dw_nc = torch.autograd.grad(y_nc, (x_nc, w_nc), dy)
+
+        y_c = fp8_linear.fp8_linear(x_c, w_c)
+        dx_c, dw_c = torch.autograd.grad(y_c, (x_c, w_c), dy)
+
+        torch.testing.assert_close(y_nc.cpu(), y_c.cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(dx_nc.cpu(), dx_c.cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(dw_nc.cpu(), dw_c.cpu(), rtol=0, atol=0)
+
+    @parameterized.parameters(
+        (False, False),
+        (False, True),
+        (True, True),
+    )
+    def test_spmd_types_typecheck(self, fp8_grad_weight, fp8_grad_input):
+        dp = spmd.MeshAxis.of(2, 4)
+        tp = spmd.MeshAxis.of(4, 1)
+        dp_n = spmd.normalize_axis(dp)
+        tp_n = spmd.normalize_axis(tp)
+        device = self.accelerator_device
+        x_base, w_base = self._inputs(lead=(64,))
+        dy_base = torch.randn(64, 384, dtype=torch.bfloat16).to(device)
+
+        cases = (
+            # Replicated weight (e.g. CP tokens, MLA wkv_a/wq_a)
+            (
+                {dp: spmd.S(0), tp: spmd.R},
+                {dp: spmd.R, tp: spmd.R},
+                {dp_n: spmd.V, tp_n: spmd.R},
+                spmd.PartitionSpec(dp_n, None),
+            ),
+            # Colwise TP
+            (
+                {dp: spmd.S(0), tp: spmd.R},
+                {dp: spmd.R, tp: spmd.S(0)},
+                {dp_n: spmd.V, tp_n: spmd.V},
+                spmd.PartitionSpec(dp_n, tp_n),
+            ),
+            # Rowwise TP
+            (
+                {dp: spmd.S(0), tp: spmd.S(1)},
+                {dp: spmd.R, tp: spmd.S(1)},
+                {dp_n: spmd.V, tp_n: spmd.P},
+                spmd.PartitionSpec(dp_n, None),
+            ),
+        )
+
+        with spmd.set_current_mesh({"dp": dp, "tp": tp}):
+            for x_type, w_type, want_local, want_ps in cases:
+                x = x_base.to(device).requires_grad_()
+                w = w_base.to(device).requires_grad_()
+                spmd.assert_type(x, x_type)
+                spmd.assert_type(w, w_type)
+                with spmd_typecheck(local=False):
+                    y = fp8_linear.fp8_linear(
+                        x,
+                        w,
+                        fp8_grad_weight=fp8_grad_weight,
+                        fp8_grad_input=fp8_grad_input,
+                    )
+                    self.assertEqual(spmd.get_local_type(y), want_local)
+                    self.assertEqual(spmd.get_partition_spec(y), want_ps)
+                    y.backward(dy_base)
+                self.assertIsNotNone(x.grad)
+                self.assertIsNotNone(w.grad)
 
     def test_module_matches_function(self):
         x, w = self._inputs(lead=(64,))
@@ -209,11 +326,31 @@ class ConvertLinearsTest(absltest.TestCase):
                 )
             )
 
+    def test_stacked_num_linears_is_rejected(self):
+        with self.assertRaises(ValueError):
+            fp8_linear.TpuFp8Linear(
+                fp8_linear.TpuFp8Linear.Config(
+                    in_features=8, out_features=8, num_linears=2
+                )
+            )
+
+    def test_row_tile_m_caps_wide_cols_with_multiple_of_8(self):
+        self.assertEqual(fp8_linear._row_tile_m(300, 256), 256)
+        self.assertEqual(fp8_linear._row_tile_m(300, 32768), 64)
+        self.assertEqual(fp8_linear._row_tile_m(72, 32768), 64)
+        self.assertEqual(fp8_linear._row_tile_m(36, 32768), 36)
+
     def test_converts_only_unfiltered_bias_free_linears(self):
+        param_init = {"weight": torch.nn.init.zeros_}
         cfg = _TinyModel.Config(
-            wq=Linear.Config(in_features=8, out_features=16),
+            wq=Linear.Config(
+                in_features=8, out_features=16, param_init=param_init
+            ),
             wo=Linear.Config(in_features=16, out_features=8, bias=True),
-            layers=[Linear.Config(in_features=8, out_features=8)],
+            layers=[
+                Linear.Config(in_features=8, out_features=8),
+                Linear.Config(in_features=8, out_features=8, num_linears=2),
+            ],
             lm_head=Linear.Config(in_features=8, out_features=32),
         )
         cfg = fp8_linear.convert_linears(
@@ -222,10 +359,12 @@ class ConvertLinearsTest(absltest.TestCase):
 
         self.assertIsInstance(cfg.wq, fp8_linear.TpuFp8Linear.Config)
         self.assertEqual((cfg.wq.in_features, cfg.wq.out_features), (8, 16))
+        self.assertEqual(cfg.wq.param_init, param_init)
         self.assertFalse(cfg.wq.fp8_grad_weight)
         self.assertFalse(cfg.wq.fp8_grad_input)
         self.assertIsInstance(cfg.layers[0], fp8_linear.TpuFp8Linear.Config)
-        # Biased and filtered linears are left alone.
+        # Biased, stacked (num_linears > 1), and filtered linears are left alone.
+        self.assertIs(type(cfg.layers[1]), Linear.Config)
         self.assertIs(type(cfg.wo), Linear.Config)
         self.assertIs(type(cfg.lm_head), Linear.Config)
 

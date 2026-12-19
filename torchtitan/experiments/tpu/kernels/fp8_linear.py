@@ -29,8 +29,14 @@ import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
-import torch
+# pyformat: disable
+# With torch_tpu, torch must be imported before spmd_types to avoid a circular
+# import when torch autoloads torch_tpu -> torch.distributed.fsdp -> spmd_types.
+import torch  # isort: skip
+import spmd_types as spmd
+# pyformat: enable
 from torch.distributed.tensor import DTensor
+import torch.nn.functional as F
 from torch_tpu._internal import pallas
 from torchtitan.experiments.tpu.kernels import fp8_scale
 from torchtitan.models.common.linear import Linear
@@ -45,10 +51,10 @@ _MAX_TILE_ELEMS = 256 * 8192
 
 
 def _row_tile_m(rows: int, cols: int) -> int:
-    tile_m = min(_ROW_TILE, rows)
+    tile_m = _ROW_TILE
     while tile_m > 8 and tile_m * cols > _MAX_TILE_ELEMS:
         tile_m //= 2
-    return tile_m
+    return min(tile_m, rows)
 
 
 def _quantize(
@@ -228,7 +234,10 @@ def _setup_context(ctx, inputs, output):
 
 def _backward(ctx, grad_out, *unused_residual_grads):
     del unused_residual_grads
-    return tuple(_fp8_linear_bwd_op(grad_out.contiguous(), *ctx.saved_tensors))
+    with spmd.no_typecheck():
+        return tuple(
+            _fp8_linear_bwd_op(grad_out.contiguous(), *ctx.saved_tensors)
+        )
 
 
 def _hp_dw_setup_context(ctx, inputs, output):
@@ -239,9 +248,10 @@ def _hp_dw_setup_context(ctx, inputs, output):
 
 def _hp_dw_backward(ctx, grad_out, *unused_residual_grads):
     del unused_residual_grads
-    return tuple(
-        _fp8_linear_hp_dw_bwd_op(grad_out.contiguous(), *ctx.saved_tensors)
-    )
+    with spmd.no_typecheck():
+        return tuple(
+            _fp8_linear_hp_dw_bwd_op(grad_out.contiguous(), *ctx.saved_tensors)
+        )
 
 
 _fp8_linear_op.register_autograd(_backward, setup_context=_setup_context)
@@ -260,10 +270,11 @@ def _fwd_only_setup_context(ctx, inputs, output):
     ctx.save_for_backward(*inputs)
 
 
-def _fwd_only_backward(ctx, grad_out):
+def _bf16_linear_backward(
+    grad_out: torch.Tensor, x: torch.Tensor, w: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
     # Plain BF16 GEMMs: XLA consumes dy in whatever layout it arrives in, while
     # quantizing dy needs a row-major copy plus an extra pass.
-    x, w = ctx.saved_tensors
     dx = grad_out @ w
     dw = grad_out.reshape(-1, grad_out.shape[-1]).t() @ x.reshape(
         -1, x.shape[-1]
@@ -271,9 +282,84 @@ def _fwd_only_backward(ctx, grad_out):
     return dx, dw
 
 
+def _fwd_only_backward(ctx, grad_out):
+    x, w = ctx.saved_tensors
+    return _bf16_linear_backward(grad_out, x, w)
+
+
 _fp8_linear_fwd_only_op.register_autograd(
     _fwd_only_backward, setup_context=_fwd_only_setup_context
 )
+
+
+@torch._dynamo.assume_constant_result
+def _is_spmd_type_checking() -> bool:
+    return spmd.is_type_checking()
+
+
+def _native_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    fp8_grad_weight: bool,
+    fp8_grad_input: bool,
+) -> torch.Tensor:
+    del fp8_grad_weight, fp8_grad_input
+    return F.linear(x, weight)
+
+
+class _Fp8LinearSpmdFn(torch.autograd.Function):
+    """``fp8_linear`` wrapper registered with ``spmd.register_decomposition``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        fp8_grad_weight: bool,
+        fp8_grad_input: bool,
+    ) -> torch.Tensor:
+        ctx.set_materialize_grads(False)
+        ctx.fp8_grad_weight = fp8_grad_weight
+        ctx.fp8_grad_input = fp8_grad_input
+        with spmd.no_typecheck():
+            x, weight = x.contiguous(), weight.contiguous()
+            if not fp8_grad_input:
+                ctx.save_for_backward(x, weight)
+                return _fp8_linear_fwd_only_op(x, weight)
+            if fp8_grad_weight:
+                y, x_q, x_scale, w_q, w_scale = _fp8_linear_op(x, weight)
+                ctx.save_for_backward(x_q, x_scale, w_q, w_scale)
+                return y
+            y, w_q, w_scale = _fp8_linear_hp_dw_op(x, weight)
+            ctx.save_for_backward(x, w_q, w_scale)
+            return y
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        need_dx, need_dw, _, _ = ctx.needs_input_grad
+        if grad_out is None or not (need_dx or need_dw):
+            return None, None, None, None
+        with spmd.no_typecheck():
+            if not ctx.fp8_grad_input:
+                x, w = ctx.saved_tensors
+                dx, dw = _bf16_linear_backward(grad_out, x, w)
+            elif ctx.fp8_grad_weight:
+                dx, dw = _fp8_linear_bwd_op(
+                    grad_out.contiguous(), *ctx.saved_tensors
+                )
+            else:
+                dx, dw = _fp8_linear_hp_dw_bwd_op(
+                    grad_out.contiguous(), *ctx.saved_tensors
+                )
+        return (
+            dx if need_dx else None,
+            dw if need_dw else None,
+            None,
+            None,
+        )
+
+
+spmd.register_decomposition(_Fp8LinearSpmdFn, _native_linear)
 
 
 def fp8_linear(
@@ -283,6 +369,11 @@ def fp8_linear(
     fp8_grad_input: bool = True,
 ) -> torch.Tensor:
     """``x @ weight.T`` in FP8 (no bias); see the module docstring."""
+    if _is_spmd_type_checking():
+        return _Fp8LinearSpmdFn.apply(
+            x, weight, fp8_grad_weight, fp8_grad_input
+        )
+    x, weight = x.contiguous(), weight.contiguous()
     if not fp8_grad_input:
         return _fp8_linear_fwd_only_op(x, weight)
     op = _fp8_linear_op if fp8_grad_weight else _fp8_linear_hp_dw_op
@@ -302,13 +393,16 @@ class TpuFp8Linear(Linear):
     def __init__(self, config: Config):
         if config.bias:
             raise ValueError("TpuFp8Linear does not support bias.")
+        if config.num_linears != 1:
+            raise ValueError("TpuFp8Linear does not support num_linears != 1.")
         super().__init__(config)
         self.fp8_grad_weight = config.fp8_grad_weight
         self.fp8_grad_input = config.fp8_grad_input
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:  # pylint: disable=redefined-builtin
         weight = self.weight
-        # As in `TpuGroupedExperts`: FSDP has already gathered the weight.
+        # Fallback for non-spmd_types FSDP paths where the gathered weight
+        # arrives as a DTensor.
         if isinstance(weight, DTensor):
             weight = weight.to_local()
         return fp8_linear(
@@ -328,13 +422,18 @@ def convert_linears(
     ):
         if type(linear_config) is not Linear.Config:  # pylint: disable=unidiomatic-typecheck
             continue
-        if linear_config.bias or any(f in fqn for f in filter_fqns):
+        if (
+            linear_config.bias
+            or linear_config.num_linears != 1
+            or any(f in fqn for f in filter_fqns)
+        ):
             continue
         new_config = TpuFp8Linear.Config(
             in_features=linear_config.in_features,
             out_features=linear_config.out_features,
             bias=False,
             param_init=linear_config.param_init,
+            sharding_config=linear_config.sharding_config,
             fp8_grad_weight=fp8_grad_weight,
             fp8_grad_input=fp8_grad_input,
         )

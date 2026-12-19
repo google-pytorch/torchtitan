@@ -24,7 +24,9 @@ single dInput GEMM instead of two GEMMs and an add.
 All scales are absmax, computed in FP32 and applied by the kernels to their
 FP32 accumulators. Quantization happens in XLA outside the kernels, with a
 proper FP8 cast (tokamax's in-kernel quantizer rounds to integers, which is
-meant for int8). FP8 residuals cross the torch boundary bitcast to int8.
+meant for int8). FP8 residuals cross the torch boundary bitcast to int8;
+pre-quantized weights and token rows stay e4m3 typed, since on TPU the
+s8 -> f8 bitcast back is a real copy.
 """
 
 import jax
@@ -34,6 +36,7 @@ import jax.numpy as jnp
 from tokamax._src.ops.gmm_v2 import gmm_v2 as tokamax_gmm_v2
 from tokamax._src.ops.ragged_dot import pallas_mosaic_tpu_kernel as tokamax_gmm
 import torch
+import torch.nn.functional as F
 from torch_tpu._internal import pallas
 from torchtitan.experiments.tpu.kernels import fp8_scale
 from torchtitan.experiments.tpu.kernels.pallas_naming import call_named
@@ -58,6 +61,18 @@ def _resolve(tiling: Tiling, k_dim: int, n_dim: int) -> Tiling:
     """Zero-valued K/N tiles select the full dimension."""
     tm, tk, tn = tiling
     return tm, tk if tk > 0 else k_dim, tn if tn > 0 else n_dim
+
+
+def _clamp_v1_drhs_tk(tk: int, k_dim: int, m_rows: int) -> int:
+    """Keep tokamax v1 tgmm's subchannel_iters = max(1, tk // M) == 1."""
+    if tk < 2 * m_rows:
+        return tk
+    limit = 2 * m_rows - 1
+    for cand in range((min(tk, limit) // 128) * 128, 0, -128):
+        if k_dim % cand == 0:
+            return cand
+    aligned = (limit // 128) * 128
+    return aligned if aligned > 0 else max(1, m_rows)
 
 
 def quantize_operands(
@@ -161,6 +176,8 @@ def fp8_gmm_bwd_quantized(
     drhs_dout, drhs_dout_scale = _quantize_dweight_dout(
         dout_f32, lhs_scale, routed
     )
+    drhs_tm, drhs_tk, drhs_tn = _resolve(drhs_tiling, k_dim, n_dim)
+    drhs_tk = _clamp_v1_drhs_tk(drhs_tk, k_dim, dout.shape[0])
     grad_rhs = call_named(
         tokamax_gmm.tgmm,
         "fp8_moe_tgmm_drhs",
@@ -170,7 +187,7 @@ def fp8_gmm_bwd_quantized(
         precision=_PRECISION,
         # Store in the weight's dtype; autograd would cast to it anyway.
         out_dtype=rhs_dtype,
-        tiling=_resolve(drhs_tiling, k_dim, n_dim),
+        tiling=(drhs_tm, drhs_tk, drhs_tn),
         num_actual_groups=num_groups,
         interpret=interpret,
     )
@@ -704,20 +721,30 @@ def _weight_quant_fp8(w: jax.Array, amax: jax.Array) -> jax.Array:
 
 
 def prequantize_weight_shard(
-    shard: torch.Tensor, all_gather
+    shard: torch.Tensor, all_gather, reduce_amax=None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantizes this rank's weight shard and gathers the FP8 layer.
 
     Args:
-      shard: ``[E_local, K, N]`` this rank's experts of one layer (any float).
-      all_gather: gathers a tensor along dim 0 across the FSDP group.
+      shard: This rank's shard of one layer's expert weight (e.g.
+        ``[E_local, K_shard, N]`` or flattened ``[M_shard, N]``, any float).
+      all_gather: Gathers the quantized shard across the FSDP shard group along
+        its sharded non-column axis.
+      reduce_amax: Optional callable reducing a ``[1, N]`` FP32 column absmax
+        across the FSDP shard group to ``[1, N]``. When omitted, falls back to
+        ``all_gather(local_amax).amax(dim=0, keepdim=True)`` (which assumes
+        ``all_gather`` gathers along dim 0).
 
     Returns:
-      ``(rhs_q [E, K, N] float8_e4m3fn, rhs_scale [1, N] FP32)``, identical to
+      ``(rhs_q float8_e4m3fn, rhs_scale [1, N] FP32)``, identical to
       quantizing the gathered weight with `quantize_operands`.
     """
     shard = shard.detach()
-    amax = all_gather(_weight_col_amax(shard)).amax(dim=0, keepdim=True)
+    local_amax = _weight_col_amax(shard)
+    if reduce_amax is not None:
+        amax = reduce_amax(local_amax)
+    else:
+        amax = all_gather(local_amax).amax(dim=0, keepdim=True)
     rhs_q = all_gather(_weight_quant_fp8(shard, amax))
     rhs_scale = torch.clamp(
         amax / float(jnp.finfo(FWD_DTYPE).max), min=fp8_scale.MIN_SCALE
@@ -1158,6 +1185,216 @@ _fp8_swiglu_rs_pre_fwd.register_autograd(
 )
 
 
+# ---------------------------------------------------------------------------
+# Pre-quantized token activations (quantized Ring-of-Experts token
+# all-gather). Tokens are quantized row-wise to e4m3 + 1D FP32 scale before
+# the EP all-gather, gathered in e4m3, and fed directly into W1/W3 without
+# redoing per-row LHS quantization. `lhs_carrier` is ignored in forward (so XLA
+# DCEs it) and carries the BF16 dInput gradient back to the RoE gather
+# backward.
+#
+# Like the pre-quantized weights, the token rows stay `float8_e4m3fn` typed
+# from the quantization to the GEMM: on TPU an s8 -> f8 bitcast-convert is a
+# real copy of the rows, not a no-op. `_from_i8` still accepts int8-bitcast
+# rows.
+# ---------------------------------------------------------------------------
+
+
+@pallas.jax_op("tt_experts::quantize_tokens_rowwise")
+def _quantize_tokens_rowwise_jax(
+    x: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Row-wise absmax e4m3: ``(x_q [T, D] e4m3, scale [T] FP32)``."""
+    x_q, x_scale = _quantize(x, FWD_DTYPE, axis=1)
+    return x_q, x_scale.reshape(-1)
+
+
+def quantize_tokens_rowwise(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantizes ``x [T, D]`` row-wise to e4m3 ``[T, D]`` and FP32 scales ``[T]``.
+
+    Squeezes the trailing scale axis to 1D so an EP all-gather of scales avoids
+    TPU ``1 -> 128`` lane padding. The rows stay ``float8_e4m3fn`` through the
+    EP all-gather, the Ring-of-Experts row gather, and into the W1/W3 GEMM, as
+    the pre-quantized weights do (see the comment above). Uses the exact same
+    absmax formula as `_quantize(..., axis=1)` in W1/W3.
+    """
+    x_det = x.detach()
+    if x_det.device.type == "tpu":
+        return _quantize_tokens_rowwise_jax(x_det.contiguous())
+    x_f32 = x_det.float()
+    amax = x_f32.abs().amax(dim=-1, keepdim=True)
+    fp8_max = float(jnp.finfo(FWD_DTYPE).max)
+    scale = torch.clamp(amax / fp8_max, min=fp8_scale.MIN_SCALE)
+    return (x_f32 / scale).to(torch.float8_e4m3fn), scale.reshape(-1)
+
+
+@pallas.jax_op("tt_experts::pad_rows")
+def _pad_rows_jax(x: jax.Array, pad_rows: int) -> jax.Array:
+    """``x`` with ``pad_rows`` zero rows appended on axis 0, in x's dtype."""
+    return jnp.pad(x, ((0, pad_rows),) + ((0, 0),) * (x.ndim - 1))
+
+
+def pad_fp8_rows(x: torch.Tensor, pad_rows: int) -> torch.Tensor:
+    """Appends ``pad_rows`` zero rows to an FP8 (or any) tensor, same dtype.
+
+    torch_tpu cannot build an FP8 scalar constant, so ``F.pad`` and
+    ``new_zeros`` fail on ``float8_e4m3fn`` TPU tensors. On TPU the pad runs in
+    JAX instead (a copy, as ``F.pad`` would be), so the rows never take an
+    int8 round trip. Off TPU, ``F.pad`` handles FP8.
+    """
+    if pad_rows <= 0:
+        return x
+    if x.device.type == "tpu":
+        return _pad_rows_jax(x.contiguous(), pad_rows)
+    return F.pad(x, (0, 0) * (x.ndim - 1) + (0, pad_rows))
+
+
+def paired_gmm_fwd_pre_lhs(
+    lhs_q: jax.Array,
+    lhs_scale: jax.Array,
+    rhs_a: jax.Array,
+    rhs_b: jax.Array,
+    group_sizes: jax.Array,
+    tiling: Tiling,
+    out_dtype: jnp.dtype,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Paired W1/W3 forward on pre-quantized ``(lhs_q, lhs_scale)``."""
+    rhs = jnp.concatenate([rhs_a, rhs_b], axis=-1)
+    rhs_q, rhs_scale = _quantize(rhs, FWD_DTYPE, axis=(0, 1))
+    rhs_scale = rhs_scale.reshape(1, -1)
+    out = fp8_gmm_fwd_quantized(
+        _from_i8(lhs_q),
+        lhs_scale.reshape(-1, 1),
+        rhs_q,
+        rhs_scale,
+        group_sizes,
+        tiling,
+        out_dtype,
+        interpret=interpret,
+    )
+    return out, _to_i8(rhs_q), rhs_scale
+
+
+@pallas.jax_op("tt_experts::fp8_paired_lhs_grouped_mm")
+def _fp8_paired_lhs_fwd(
+    lhs_carrier: jax.Array,
+    lhs_q: jax.Array,
+    lhs_scale: jax.Array,
+    rhs_a: jax.Array,
+    rhs_b: jax.Array,
+    group_sizes: jax.Array,
+    fwd_tm: int,
+    fwd_tk: int,
+    fwd_tn: int,
+    dlhs_tm: int,
+    dlhs_tk: int,
+    dlhs_tn: int,
+    drhs_tm: int,
+    drhs_tk: int,
+    drhs_tn: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Paired W1/W3 GEMM on pre-quantized LHS; ignores ``lhs_carrier`` in fwd."""
+    del dlhs_tm, dlhs_tk, dlhs_tn, drhs_tm, drhs_tk, drhs_tn
+    return paired_gmm_fwd_pre_lhs(
+        lhs_q,
+        lhs_scale,
+        rhs_a,
+        rhs_b,
+        group_sizes,
+        (fwd_tm, fwd_tk, fwd_tn),
+        lhs_carrier.dtype,
+    )
+
+
+def _paired_lhs_setup_context(ctx, inputs, output):
+    _, lhs_q, lhs_scale, _, _, group_sizes, *tilings = inputs
+    _, rhs_q, rhs_scale = output
+    ctx.mark_non_differentiable(rhs_q, rhs_scale)
+    ctx.save_for_backward(
+        lhs_q, lhs_scale.reshape(-1, 1), rhs_q, rhs_scale, group_sizes
+    )
+    ctx.num_static = len(tilings)
+    ctx.bwd_tilings = tuple(tilings[3:])
+
+
+def _paired_lhs_backward(ctx, grad_out, *unused_residual_grads):
+    del unused_residual_grads
+    grad_lhs, grad_a, grad_b = _fp8_paired_grouped_mm_bwd(
+        grad_out, *ctx.saved_tensors, *ctx.bwd_tilings
+    )
+    # lhs_carrier, lhs_q, lhs_scale, rhs_a, rhs_b, group_sizes, static ints.
+    return (grad_lhs, None, None, grad_a, grad_b, None) + (
+        None,
+    ) * ctx.num_static
+
+
+_fp8_paired_lhs_fwd.register_autograd(
+    _paired_lhs_backward, setup_context=_paired_lhs_setup_context
+)
+
+
+@pallas.jax_op("tt_experts::fp8_paired_lhs_grouped_mm_pre")
+def _fp8_paired_lhs_pre_fwd(
+    lhs_carrier: jax.Array,
+    lhs_q: jax.Array,
+    lhs_scale: jax.Array,
+    rhs_a: jax.Array,
+    rhs_b: jax.Array,
+    rhs_q: jax.Array,
+    rhs_scale: jax.Array,
+    group_sizes: jax.Array,
+    fwd_tm: int,
+    fwd_tk: int,
+    fwd_tn: int,
+    dlhs_tm: int,
+    dlhs_tk: int,
+    dlhs_tn: int,
+    drhs_tm: int,
+    drhs_tk: int,
+    drhs_tn: int,
+) -> jax.Array:
+    """Paired W1/W3 GEMM on pre-quantized LHS and RHS; ignores carrier & BF16 RHS."""
+    del rhs_a, rhs_b, dlhs_tm, dlhs_tk, dlhs_tn, drhs_tm, drhs_tk, drhs_tn
+    return fp8_gmm_fwd_quantized(
+        _from_i8(lhs_q),
+        lhs_scale.reshape(-1, 1),
+        _from_i8(rhs_q),
+        rhs_scale,
+        group_sizes,
+        (fwd_tm, fwd_tk, fwd_tn),
+        lhs_carrier.dtype,
+    )
+
+
+def _paired_lhs_pre_setup_context(ctx, inputs, output):
+    del output
+    _, lhs_q, lhs_scale, _, _, rhs_q, rhs_scale, group_sizes, *tilings = inputs
+    ctx.save_for_backward(
+        lhs_q, lhs_scale.reshape(-1, 1), rhs_q, rhs_scale, group_sizes
+    )
+    ctx.num_static = len(tilings)
+    ctx.bwd_tilings = tuple(tilings[3:])
+
+
+def _paired_lhs_pre_backward(ctx, grad_out):
+    grad_lhs, grad_a, grad_b = _fp8_paired_grouped_mm_bwd(
+        grad_out, *ctx.saved_tensors, *ctx.bwd_tilings
+    )
+    # lhs_carrier, lhs_q, lhs_scale, rhs_a, rhs_b, rhs_q, rhs_scale,
+    # group_sizes, static ints.
+    return (grad_lhs, None, None, grad_a, grad_b, None, None, None) + (
+        None,
+    ) * ctx.num_static
+
+
+_fp8_paired_lhs_pre_fwd.register_autograd(
+    _paired_lhs_pre_backward, setup_context=_paired_lhs_pre_setup_context
+)
+
+
 def _static(fwd: Tiling, dlhs: Tiling, drhs: Tiling) -> tuple[int, ...]:
     static = (*fwd, *dlhs, *drhs)
     assert len(static) == 9, static
@@ -1209,6 +1446,8 @@ def fp8_paired_segment_matmul_pallas_2d(
     fused_lhs_quant: bool = False,
     rhs_q: torch.Tensor | None = None,
     rhs_scale: torch.Tensor | None = None,
+    lhs_q: torch.Tensor | None = None,
+    lhs_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
     """``(lhs @ rhs_a, lhs @ rhs_b)`` per expert as one FP8 GEMM over ``[a | b]``.
 
@@ -1217,8 +1456,41 @@ def fp8_paired_segment_matmul_pallas_2d(
     ``fused_lhs_quant`` the forward GEMM quantizes lhs in-kernel (GMM v2, which
     picks its own forward tiling). ``rhs_q``/``rhs_scale``, from
     `prequantize_weight_shard` on ``[a | b]``, replace quantizing ``[a | b]``;
-    ``rhs_a``/``rhs_b`` then only carry the weight gradients.
+    ``rhs_a``/``rhs_b`` then only carry the weight gradients. Similarly,
+    ``lhs_q``/``lhs_scale`` (``float8_e4m3fn`` rows and their per-row FP32
+    scales, from `quantize_tokens_rowwise` before the token all-gather)
+    replace quantizing ``lhs``; ``lhs`` then only carries the input gradient.
+    ``fused_lhs_quant`` does not apply to them: the rows are already e4m3 with
+    one scale per row over the whole K, the scaling of
+    ``fused_lhs_quant=False``, whereas GMM v2's in-kernel quantizer needs the
+    BF16 rows to take a scale per 512-wide K block.
     """
+    if lhs_q is not None:
+        if lhs_scale is None:
+            raise ValueError("lhs_q requires lhs_scale")
+        if rhs_q is not None:
+            out = _fp8_paired_lhs_pre_fwd(
+                lhs,
+                lhs_q,
+                lhs_scale,
+                rhs_a,
+                rhs_b,
+                rhs_q,
+                rhs_scale,
+                _int32(group_sizes),
+                *_static(fwd_tiling, dlhs_tiling, drhs_tiling),
+            )
+        else:
+            out, *_ = _fp8_paired_lhs_fwd(
+                lhs,
+                lhs_q,
+                lhs_scale,
+                rhs_a,
+                rhs_b,
+                _int32(group_sizes),
+                *_static(fwd_tiling, dlhs_tiling, drhs_tiling),
+            )
+        return out.chunk(2, dim=-1) if split else out
     if rhs_q is not None:
         out, *_ = _fp8_paired_pre_fwd(
             lhs,
@@ -1320,8 +1592,10 @@ __all__ = [
     "fp8_paired_segment_matmul_pallas_2d",
     "fp8_segment_matmul_pallas_2d",
     "fp8_swiglu_segment_matmul_pallas_2d",
+    "pad_fp8_rows",
     "prequantize_weight_shard",
     "quantize_operands",
+    "quantize_tokens_rowwise",
     "swiglu_rs_grad",
     "swiglu_rs_quantize",
 ]

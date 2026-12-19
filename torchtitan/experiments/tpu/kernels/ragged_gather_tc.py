@@ -306,6 +306,26 @@ def ragged_gather_tc(
   d_dim = dim0 * dim1
   block_size = min(block_size, max_out_tokens)
   row_tile = _packed_row_tile(jnp.dtype(x.dtype).itemsize)
+  # The 2D store repacks 1-byte floats (the e4m3 tokens of a quantized
+  # all-gather) as their int8 bits, so Mosaic runs the same reshape, select
+  # and zero fill as for int8 and only loads and stores FP8. The bitcasts are
+  # in-register; an XLA bitcast-convert around the kernel would copy the rows.
+  x_dtype = jnp.dtype(x.dtype)
+  if x_dtype.itemsize == 1 and jnp.issubdtype(x_dtype, jnp.floating):
+    vec_dtype = jnp.dtype(jnp.int8)
+  else:
+    vec_dtype = x_dtype
+
+  def _bits(v):
+    if v.dtype == vec_dtype:
+      return v
+    return jax.lax.bitcast_convert_type(v, vec_dtype)
+
+  def _unbits(v):
+    if v.dtype == x_dtype:
+      return v
+    return jax.lax.bitcast_convert_type(v, x_dtype)
+
   use_2d_store = (
       out_2d
       and max_out_tokens >= row_tile
@@ -454,9 +474,9 @@ def ragged_gather_tc(
                 @pl.loop(0, length // row_tile)
                 def _(s):
                   r = pl.multiple_of(s * row_tile, row_tile)
-                  slab = vmem_ref[b_idx, pl.ds(r, row_tile), :, :]
-                  out_vmem_ref[b_idx, pl.ds(r, row_tile), :] = slab.reshape(
-                      row_tile, d_dim
+                  slab = _bits(vmem_ref[b_idx, pl.ds(r, row_tile), :, :])
+                  out_vmem_ref[b_idx, pl.ds(r, row_tile), :] = _unbits(
+                      slab.reshape(row_tile, d_dim)
                   )
 
               @pl.when(step_valid < length)
@@ -466,9 +486,9 @@ def ragged_gather_tc(
                 @pl.loop(0, n_full)
                 def _(s):
                   r = pl.multiple_of(s * row_tile, row_tile)
-                  slab = vmem_ref[b_idx, pl.ds(r, row_tile), :, :]
-                  out_vmem_ref[b_idx, pl.ds(r, row_tile), :] = slab.reshape(
-                      row_tile, d_dim
+                  slab = _bits(vmem_ref[b_idx, pl.ds(r, row_tile), :, :])
+                  out_vmem_ref[b_idx, pl.ds(r, row_tile), :] = _unbits(
+                      slab.reshape(row_tile, d_dim)
                   )
 
                 rem_r = step_valid - n_full * row_tile
@@ -476,22 +496,24 @@ def ragged_gather_tc(
                 @pl.when(rem_r > 0)
                 def _():
                   r = pl.multiple_of(n_full * row_tile, row_tile)
-                  slab_2d = vmem_ref[b_idx, pl.ds(r, row_tile), :, :].reshape(
-                      row_tile, d_dim
-                  )
+                  slab_2d = _bits(
+                      vmem_ref[b_idx, pl.ds(r, row_tile), :, :]
+                  ).reshape(row_tile, d_dim)
                   mask = (
                       jax.lax.broadcasted_iota(jnp.int32, (row_tile, d_dim), 0)
                       < rem_r
                   )
-                  out_vmem_ref[b_idx, pl.ds(r, row_tile), :] = jax.lax.select(
-                      mask, slab_2d, jnp.zeros((row_tile, d_dim), x.dtype)
+                  out_vmem_ref[b_idx, pl.ds(r, row_tile), :] = _unbits(
+                      jax.lax.select(
+                          mask, slab_2d, jnp.zeros((row_tile, d_dim), vec_dtype)
+                      )
                   )
 
                 @pl.loop(pl.cdiv(step_valid, row_tile), length // row_tile)
                 def _(s):
                   r = pl.multiple_of(s * row_tile, row_tile)
-                  out_vmem_ref[b_idx, pl.ds(r, row_tile), :] = jnp.zeros(
-                      (row_tile, d_dim), x.dtype
+                  out_vmem_ref[b_idx, pl.ds(r, row_tile), :] = _unbits(
+                      jnp.zeros((row_tile, d_dim), vec_dtype)
                   )
 
               pltpu.make_async_copy(
@@ -1250,6 +1272,12 @@ def _roe_window_routing_metadata(
   scores of the window's slots (``scores_flat_M[window_slot_order_cap]``, 0
   past ``count``), carried through the expert sort instead of gathered.
   """
+  if with_overflow and scores_flat_M is not None:
+    # The scores output would shift the overflow outputs from [7:10] to [8:11].
+    raise ValueError(
+        "with_overflow=True does not support scores_flat_M; pass"
+        " scores_flat_M=None and gather the row scales instead."
+    )
   sorted_experts_M, slot_order_M, *sorted_scores = _sort_slots_by_expert(
       ids_flat_M,
       num_experts,

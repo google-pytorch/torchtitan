@@ -28,14 +28,20 @@ from dataclasses import dataclass, field, replace
 
 import torch
 import torch.nn.functional as F
+import torch.utils.checkpoint
 
 from torchtitan.config.configurable import Configurable
 from torchtitan.config.override import override
 from torchtitan.experiments.tpu.components import unflatten_shim
+from torchtitan.experiments.tpu.components.remat_regions import (
+    annotate_region,
+    GATED_DELTA_IN_PROJ,
+)
 
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import
 from torchtitan.models.common.attention import VarlenMetadata, segment_ids_from_positions
+from torchtitan.models.common.linear import Linear
 from torchtitan.models.qwen3_5.gdn import GatedDeltaKernel, GatedDeltaNet, InnerGatedDeltaNet, RMSNormGated
 
 logger = logging.getLogger(__name__)
@@ -270,8 +276,9 @@ def chunked_gated_delta(
   Work within each chunk is expressed as batched matrix multiplications over
   all chunks at once, with the UT transform as one batched triangular solve;
   only the inter-chunk state recurrence is sequential over
-  ``seq_len / chunk_size`` steps, and each step is three matmuls. Applies Q/K
-  L2 normalization and ``1 / sqrt(key_head_dim)`` query scaling in fp32.
+  ``seq_len / chunk_size`` steps, and each step is three matmuls
+  (``_chunk_recurrence``, checkpointed under torch.compile). Applies Q/K L2
+  normalization and ``1 / sqrt(key_head_dim)`` query scaling in fp32.
 
   With ``segment_ids``, the state restarts from zero at the first token of
   every document, as in upstream's ``cu_seqlens`` kernels, through masks of
@@ -373,16 +380,76 @@ def chunked_gated_delta(
   k_decayed_t = (k * update_decay.unsqueeze(-1)).transpose(-1, -2)
   chunk_decay = chunk_decay.unsqueeze(-1)
 
-  state = torch.zeros(bs, n_heads, d_k, d_v, dtype=q.dtype, device=q.device)
+  loop_inputs = (wq, u, qk, k_decayed_t, chunk_decay)
+  if _checkpoint_chunk_loop():
+    # Backward re-runs the loop from its five inputs instead of receiving
+    # tensors of every chunk. The loop has no random ops.
+    out = torch.utils.checkpoint.checkpoint(
+        _chunk_recurrence,
+        *loop_inputs,
+        use_reentrant=False,
+        preserve_rng_state=False,
+    )
+  else:
+    out = _chunk_recurrence(*loop_inputs)
+  out = out.reshape(bs, n_heads, -1, d_v)[:, :, :seq_len]
+  return out.transpose(1, 2).contiguous().to(out_dtype)
+
+
+def _checkpoint_chunk_loop() -> bool:
+  """Whether ``chunked_gated_delta`` checkpoints its chunk loop.
+
+  Only while torch.compile traces a forward that needs gradients. Compiled
+  under selective AC, the loop's matmul outputs would otherwise go from the
+  forward graph to the backward graph, a few more with every chunk: the policy
+  saves matmul outputs, and the gated RMSNorm after the recurrence reads its
+  output in backward. With the checkpoint, the backward re-runs the loop from
+  its five inputs instead. Compiled without AC the same happens; compiled
+  under full AC nothing changes.
+
+  Not in eager mode: there selective AC's policy still caches the matmul
+  outputs inside a checkpoint, and full AC already re-runs the whole block, so
+  the checkpoint would add one more run of the loop and save nothing. Not
+  under GraphTrainer's make_fx capture either, which is not torch.compile and
+  applies its own memory policy to the captured step.
+  """
+  return torch.compiler.is_compiling() and torch.is_grad_enabled()
+
+
+def _chunk_recurrence(
+    wq: torch.Tensor,
+    u: torch.Tensor,
+    qk: torch.Tensor,
+    k_decayed_t: torch.Tensor,
+    chunk_decay: torch.Tensor,
+) -> torch.Tensor:
+  """The inter-chunk state recurrence of ``chunked_gated_delta``.
+
+  For each chunk, with ``S`` the state entering it (zero for the first one):
+  ``v_new = U - W S``, the output ``exp(g) Q S + QK v_new`` and the next state
+  ``S * chunk_decay + K^T v_new``. Rows ``[:chunk]`` of ``wq`` are ``W`` and
+  rows ``[chunk:]`` are ``exp(g) Q``, so one matmul gives both products with
+  ``S``.
+
+  Args:
+    wq: ``(bs, n_heads, num_chunks, 2 * chunk, d_k)``.
+    u: ``(bs, n_heads, num_chunks, chunk, d_v)``.
+    qk: ``(bs, n_heads, num_chunks, chunk, chunk)``, causal.
+    k_decayed_t: ``(bs, n_heads, num_chunks, d_k, chunk)``.
+    chunk_decay: ``(bs, n_heads, num_chunks, 1, 1)``.
+
+  Returns:
+    ``(bs, n_heads, num_chunks, chunk, d_v)`` output.
+  """
+  bs, n_heads, num_chunks, chunk, d_v = u.shape
+  state = wq.new_zeros(bs, n_heads, wq.shape[-1], d_v)
   outs = []
   for i in range(num_chunks):
     wq_state = wq[:, :, i] @ state
     v_new = u[:, :, i] - wq_state[..., :chunk, :]
     outs.append(wq_state[..., chunk:, :] + qk[:, :, i] @ v_new)
     state = state * chunk_decay[:, :, i] + k_decayed_t[:, :, i] @ v_new
-
-  out = torch.stack(outs, dim=2).reshape(bs, n_heads, -1, d_v)[:, :, :seq_len]
-  return out.transpose(1, 2).contiguous().to(out_dtype)
+  return torch.stack(outs, dim=2)
 
 
 def per_row_segment_ids(
@@ -741,6 +808,18 @@ class GatedDeltaDocumentResets(Configurable):
     self.enabled = config.enabled
 
 
+def _is_plain_linear(module: torch.nn.Module) -> bool:
+  """Whether ``module`` is a plain ``nn.Linear`` that computes ``F.linear``."""
+  if not isinstance(module, torch.nn.Linear):
+    return False
+  forward = type(module).forward
+  # Upstream's ``Linear.forward`` only flattens/unflattens stacked weights
+  # (``num_linears > 1``); a single projection is a plain ``F.linear``.
+  return forward is torch.nn.Linear.forward or (
+      forward is Linear.forward and getattr(module, "num_linears", 1) == 1
+  )
+
+
 class TpuGatedDeltaNet(GatedDeltaNet):
   """``GatedDeltaNet`` that passes ``positions`` to its inner module.
 
@@ -816,12 +895,26 @@ class TpuGatedDeltaNet(GatedDeltaNet):
           device=x_TD.device,
       )
 
-    query_TC = self.in_proj_q(x_TD)
-    key_TC = self.in_proj_k(x_TD)
-    value_TC = self.in_proj_v(x_TD)
-    gate_TC = self.in_proj_z(x_TD)
-    a_TH = self.in_proj_a(x_TD)
-    b_TH = self.in_proj_b(x_TD)
+    # The region lets a scan body's memory policy keep the input projections.
+    # Read weights outside the region so an FSDP all-gather on parameter access
+    # is never tagged (saving it would keep every layer's whole weight). Keep
+    # custom Linear subclasses on their own `forward`.
+    projs = (
+        self.in_proj_q,
+        self.in_proj_k,
+        self.in_proj_v,
+        self.in_proj_z,
+        self.in_proj_a,
+        self.in_proj_b,
+    )
+    if all(_is_plain_linear(m) for m in projs):
+      wbs = [(m.weight, m.bias) for m in projs]
+      with annotate_region(GATED_DELTA_IN_PROJ):
+        query_TC, key_TC, value_TC, gate_TC, a_TH, b_TH = (
+            F.linear(x_TD, w, b) for w, b in wbs
+        )
+    else:
+      query_TC, key_TC, value_TC, gate_TC, a_TH, b_TH = (m(x_TD) for m in projs)
     position_kwargs = {}
     if self.reset_at_documents:
       position_kwargs["positions"] = positions

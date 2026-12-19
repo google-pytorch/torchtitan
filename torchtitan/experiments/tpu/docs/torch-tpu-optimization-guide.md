@@ -718,7 +718,7 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuTokenDispatcherConverter,
 )
 
-cfg.model_spec = model_registry(
+cfg.model = model_registry(
     "30B-A3B-global-aux",
     attn_backend="sdpa",
     converters=[
@@ -727,7 +727,7 @@ cfg.model_spec = model_registry(
     ],
 )
 
-model_config = cfg.model_spec.model
+model_config = cfg.model
 for _, experts, _, _ in model_config.traverse(TpuGroupedExperts.Config):
     experts.use_pallas_grouped_mm = True
     experts.use_pallas_paired_grouped_mm = True

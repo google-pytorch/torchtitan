@@ -226,14 +226,10 @@ class TpuQwen35Model(Qwen35Model):
           for k, v in kwargs.items()
           if v is not None and k != "special_tokens"
       )
-      if (
-          unsupported
-          or cp_full_positions is not None
-          or cp_full_segment_ids is not None
-      ):
+      if unsupported:
         raise NotImplementedError(
-            "stacked/scanned Qwen3.5 layers support text-only batches without"
-            f" context parallelism; got {unsupported or 'CP inputs'}."
+            "stacked/scanned Qwen3.5 layers support text-only batches;"
+            f" got {unsupported}."
         )
       with spmd_local_context("dp"):
         x = (
@@ -250,7 +246,16 @@ class TpuQwen35Model(Qwen35Model):
       # Every batch carries a padding mask since the upstream merge (the
       # collator always emits one); the MoE layers drop padding from the
       # router's expert counts and aux loss, as in the unstacked forward.
-      x = self.layers(x, attention_masks, positions, padding_mask=padding_mask)
+      # The CP inputs are the same tensors for every layer, so a scan body
+      # closes over them.
+      x = self.layers(
+          x,
+          attention_masks,
+          positions,
+          padding_mask=padding_mask,
+          full_positions=cp_full_positions,
+          full_segment_ids=cp_full_segment_ids,
+      )
       x = self.norm(x) if self.norm is not None else x
       if self._skip_lm_head:
         return x

@@ -4,8 +4,6 @@ from functools import partial
 
 import torch.nn as nn
 
-from torchtitan.components.optimizer import register_moe_load_balancing_hook
-from torchtitan.distributed.pipeline_parallel import pipeline_llm
 from torchtitan.experiments.tpu.examples.gemma4.infra.parallelize import (
     parallelize_gemma4,
 )
@@ -27,7 +25,6 @@ from torchtitan.config.transform import (
     ModelConfigConverter,
     validate_converter_compatibility,
 )
-from torchtitan.protocols.model_spec import ModelSpec
 
 from .model import (
     QKVLinearKeqV,
@@ -273,7 +270,8 @@ def _build_gemma4_layers(
                 feed_forward=Gemma4FeedForward.Config(
                     w13=Linear.Config(
                         in_features=dim,
-                        out_features=2 * hidden_dim,
+                        out_features=hidden_dim,
+                        num_linears=2,
                         # Gate (w1) and up (w3) slices keep their separate
                         # initializers inside the fused parameter.
                         param_init=fused_gate_up_param_init(
@@ -583,7 +581,7 @@ def model_registry(
     enable_ep: bool = False,
     converters: list[ModelConfigConverter.Config] | None = None,
     enable_weight_tying: bool = True,
-) -> ModelSpec:
+) -> Gemma4Model.Config:
     config = _build_flavor_config(
         flavor,
         attn_backend=attn_backend,
@@ -595,13 +593,5 @@ def model_registry(
         enable_weight_tying=enable_weight_tying,
     )
     assert config.layers[0].attention.rope is not None
-    return ModelSpec(
-        name="gemma4",
-        flavor=flavor,
-        model=config,
-        max_context_length=config.layers[0].attention.rope.max_context_length,
-        parallelize_fn=parallelize_gemma4,
-        pipelining_fn=pipeline_llm,
-        post_optimizer_build_fn=register_moe_load_balancing_hook,
-        state_dict_adapter=Gemma4StateDictAdapter,
-    )
+    config.max_context_length = config.layers[0].attention.rope.max_context_length
+    return config

@@ -29,7 +29,7 @@ from torchtitan.experiments.tpu.deepseek_v3.indexer import (
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     validate_tpu_context_parallel,
 )
-from torchtitan.models.common.aux_loss import AuxLoss
+from torchtitan.models.common.aux_loss import AuxLoss, _zero_aux_losses
 from torchtitan.models.deepseek_v3.model import Attention
 
 
@@ -257,10 +257,14 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
         else:
           self.assertIsNotNone(param.grad, name)
 
-  def _with_loss(self, sparse: bool) -> DeepSeekV32Attention:
+  def _with_loss(
+      self, sparse: bool, log_metric: bool = True
+  ) -> DeepSeekV32Attention:
     config = dataclasses.replace(
         self.attention_config,
-        indexer_loss=IndexerLoss.Config(coeff=1.0, sparse=sparse),
+        indexer_loss=IndexerLoss.Config(
+            coeff=1.0, sparse=sparse, log_metric=log_metric
+        ),
     )
     attention = _build(config)
     attention.load_state_dict(self.attention.state_dict())
@@ -341,6 +345,29 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
       )
       for name, param in with_loss.indexer.named_parameters():
         self.assertGreater(param.grad.abs().sum().item(), 0.0, f"{sparse=} {name}")
+
+  def test_unlogged_indexer_loss_gives_the_same_gradients(self):
+    # log_metric=False keeps no buffer (so scan accepts it) and no metric
+    # group, and still trains the indexer exactly as the logged loss does.
+    seq_len = 3 * self.topk
+    AuxLoss.set_step_denominator(torch.tensor(float(seq_len)))
+    self.addCleanup(AuxLoss.set_step_denominator, None)
+    x = torch.randn(seq_len, self.attention.dim)
+    groups_before = dict(AuxLoss._group_counts)
+    unlogged = self._with_loss(sparse=True, log_metric=False)
+    self.assertEqual(dict(AuxLoss._group_counts), groups_before)
+    self.assertNotIn("instance_acc", unlogged.indexer_loss._buffers)
+    logged = self._with_loss(sparse=True)
+    for attention in (logged, unlogged):
+      attention(x, None).square().mean().backward()
+    for name, param in logged.named_parameters():
+      torch.testing.assert_close(
+          unlogged.get_parameter(name).grad, param.grad, rtol=0, atol=0,
+          msg=name,
+      )
+    # The DeepSeek optimizer pre-hook reads instance_acc on every AuxLoss.
+    _zero_aux_losses([unlogged])
+    self.assertEqual(unlogged.indexer_loss.instance_acc.item(), 0.0)
 
   def test_eval_skips_the_indexer_loss(self):
     # Validation and forward-only traces run in eval mode with no step

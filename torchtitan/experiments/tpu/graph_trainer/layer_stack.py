@@ -1005,8 +1005,9 @@ def check_layers_are_stackable(layers: nn.ModuleDict, period: int = 1) -> None:
             raise ValueError(
                 f"layer {key} holds {logging_aux_losses}, which log their value "
                 "by writing a buffer in the forward, and a scan body cannot "
-                "write a buffer. Drop --compile.use-scan-layers, or turn the "
-                "loss off (DeepSeek-V3.2: indexer_loss=None)."
+                "write a buffer. Drop --compile.use-scan-layers, or stop "
+                "logging the loss (DeepSeek-V3.2: IndexerLoss.Config("
+                "log_metric=False)) or turn it off (indexer_loss=None)."
             )
         got = specs[i]
         if got != template:

@@ -60,6 +60,7 @@ from torchtitan.experiments.tpu import qwen3_5 as tpu_qwen3_5
 from torchtitan.models import qwen3 as qwen3_models
 from torchtitan.models.common import CosSinRoPE
 from torchtitan.models.common.attention import segment_ids_from_positions
+from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.config_utils import make_aux_loss_config
 from torchtitan.models.deepseek_v3 import model_registry as deepseek_v3_registry
 from torchtitan.models.llama3 import model_registry
@@ -1343,6 +1344,42 @@ class TestDeepSeekV32(TestDeepSeekV3):
                 config=config,
                 segment_lengths=self._segment_lengths(config),
             )
+
+    # The class decorator of TestDeepSeekV3 patches only the methods defined
+    # there, not this subclass's.
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_unlogged_indexer_loss_scans(self):
+        """With ``log_metric=False`` the KL loss scans, and its indexer
+        gradients match the unstacked loop's."""
+        AuxLoss.set_step_denominator(torch.tensor(float(TOKENS)))
+        self.addCleanup(AuxLoss.set_step_denominator, None)
+        loss = IndexerLoss.Config(coeff=1.0, sparse=True, log_metric=False)
+
+        def config_with_loss():
+            config = self._config()
+            for layer in config.layers:
+                layer.attention = dataclasses.replace(
+                    layer.attention, indexer_loss=loss
+                )
+            return config
+
+        config = config_with_loss()
+        lengths = self._segment_lengths(config)
+        plain = _build(stacked=False, config=config)
+        scanned = _build(
+            stacked=True, scan=True, config=config_with_loss(),
+            segment_lengths=lengths,
+        )
+        scanned.load_state_dict(copy.deepcopy(plain.state_dict()))
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+        outputs = [model(tokens) for model in (plain, scanned)]
+        for output in outputs:
+            output.sum().backward()
+        indexer_grads = [
+            p.grad for n, p in plain.named_parameters() if ".indexer." in n
+        ]
+        self.assertTrue(all(g.any() for g in indexer_grads), "the KL did not run")
+        self._assert_output_and_grads_match(plain, scanned, outputs, lengths)
 
 
 @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")

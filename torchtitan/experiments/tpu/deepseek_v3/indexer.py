@@ -37,7 +37,7 @@ from torchtitan.experiments.tpu.distributed.cp_attention import (
     register_tpu_cp_validator,
 )
 from torchtitan.models.common.attention import segment_ids_from_positions
-from torchtitan.models.common.aux_loss import AuxLoss
+from torchtitan.models.common.aux_loss import AuxLoss, _AuxLossInjection
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import LayerNorm
 from torchtitan.models.common.rope import RoPE
@@ -328,10 +328,49 @@ class IndexerLoss(AuxLoss):
     sparse: bool = False
     """MaxText ``indexer_sparse_training``: False (dense warm-up) compares
     over all causal keys; True compares over the top-k keys only."""
+    log_metric: bool = True
+    """Log the loss as ``indexer_loss/mean``. False only trains: no
+    ``instance_acc`` buffer to write in the forward, which a scan body cannot
+    do (``layer_stack.check_layers_are_stackable``), so the loss can run under
+    ``--compile.use-scan-layers``, as ``MoELoadBalanceAuxLoss`` does
+    (models/common/moe.py)."""
 
   def __init__(self, config: Config):
     super().__init__(config)
     self.sparse = config.sparse
+    self.log_metric = config.log_metric
+    if not self.log_metric:
+      # Not reported by ``collect_aux_loss_metrics``, as MoELoadBalanceAuxLoss.
+      metric_group = (self.reduce_mesh, self.metric_name)
+      AuxLoss._group_counts[metric_group] -= 1
+      if AuxLoss._group_counts[metric_group] == 0:
+        del AuxLoss._group_counts[metric_group]
+      # A plain zero tensor instead of the buffer: scan and the graph trainer
+      # look for the buffer only, while the DeepSeek optimizer pre-hook
+      # ``_zero_aux_losses`` (models/common/aux_loss.py:222-236) reads
+      # ``instance_acc`` on every AuxLoss and raises without one.
+      del self.instance_acc
+      self.instance_acc = torch.zeros((), dtype=torch.float32)
+
+  def inject(self, raw_sum: torch.Tensor, *, carrier: torch.Tensor) -> torch.Tensor:
+    """``AuxLoss.inject``; with ``log_metric=False`` only the gradient.
+
+    With no metric to accumulate there is no forward side effect, so this
+    skips ``AuxLoss.inject``'s retained remat region.
+    """
+    if self.log_metric:
+      return super().inject(raw_sum, carrier=carrier)
+    denominator = AuxLoss._step_denominator
+    if denominator is None:
+      raise ValueError(
+          "AuxLoss.set_step_denominator() must be called with the "
+          "step's global valid-token count before the first forward."
+      )
+    # Same scaling as AuxLoss._accumulate_and_inject, so both settings give
+    # the same gradient.
+    with spmd.no_typecheck():
+      injected = raw_sum * (self.coeff * (1.0 / denominator))
+    return _AuxLossInjection.apply(carrier, injected)
 
   @property
   def metric_name(self) -> str:

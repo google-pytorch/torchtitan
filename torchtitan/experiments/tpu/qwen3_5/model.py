@@ -12,8 +12,7 @@ import spmd_types as spmd
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed import ParallelDims
-from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import (
     annotate_input_spmd_types,
     set_current_spmd_mesh,
@@ -333,21 +332,18 @@ class TpuQwen35Model(Qwen35Model):
       self,
       input_dict: dict[str, torch.Tensor],
       *,
-      parallel_dims: ParallelDims | None = None,
-      parallelism_context: ParallelDims | None = None,
+      parallelism_context: ParallelismContext,
       parallelism: ParallelismConfig,
       max_num_documents: int | None = None,
       max_context_length: int | None = None,
       **kwargs,
   ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
     del kwargs
-    if parallel_dims is None:
-      parallel_dims = parallelism_context
-    assert parallel_dims is not None
-    if not parallel_dims.cp_enabled:
+    assert parallelism_context is not None
+    if not parallelism_context.cp_enabled:
       return super().preprocess_inputs(
           input_dict,
-          parallelism_context=parallel_dims,
+          parallelism_context=parallelism_context,
           parallelism=parallelism,
           max_num_documents=max_num_documents,
           max_context_length=max_context_length,
@@ -386,7 +382,7 @@ class TpuQwen35Model(Qwen35Model):
     input_sharding = {**decoder_input_sharding(), **multimodal_input_sharding()}
     # TPU: the CP inner attention shards the inputs (see the class docstring).
     batch = self._cp_shard(
-        batch, input_sharding, parallel_dims, parallelism
+        batch, input_sharding, parallelism_context, parallelism
     )
     # Unsharded positions and the segment_ids cp_shard computed from them:
     # identical on every CP rank. Explicit inputs, so compiled blocks see them.
@@ -403,10 +399,10 @@ class TpuQwen35Model(Qwen35Model):
             {DP: spmd.V, CP: spmd.R, TP: spmd.R},
             partition_spec=spmd.PartitionSpec(DP, *trailing),
         )
-    batch = annotate_input_spmd_types(parallel_dims, batch, input_sharding)
+    batch = annotate_input_spmd_types(parallelism_context, batch, input_sharding)
     attention_masks = batch.get("attention_masks")
     if attention_masks is not None:
-      with set_current_spmd_mesh(parallel_dims.spmd_dense_mesh()):
+      with set_current_spmd_mesh(parallelism_context.spmd_dense_mesh()):
         annotate_deltanet_cu_seqlens(attention_masks)
     inputs = batch.pop("input")
     labels = batch.pop("labels")

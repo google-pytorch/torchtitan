@@ -168,6 +168,21 @@ class BaseModel(Module, ABC):
                 activation_remat.apply(
                     self, block_container_fqns=self._remat_block_container_fqns()
                 )
+            # Fork divergence from upstream pytorch/torchtitan: the TPU compile
+            # config carries an ``enable`` switch and per-component list
+            # upstream's CompileConfig used to have (#4895 removed
+            # TransformerBlock compilation from upstream).
+            # TODO(#467): migrate remaining regular TPUTrainer recipes off
+            # per-block compile and remove this hook.
+            apply_model_compile = getattr(local_compile, "apply_model_compile", None)
+            if apply_model_compile is not None:
+                apply_model_compile(self, parallelism_context=parallelism_context)
+                for encoder_fqn in getattr(self, "multimodal_encoder_fqns", ()):
+                    encoder = getattr(self, encoder_fqn, None)
+                    if encoder is not None:
+                        apply_model_compile(
+                            encoder, parallelism_context=parallelism_context
+                        )
             self._apply_fsdp(
                 parallelism_context=parallelism_context,
                 precision=precision,

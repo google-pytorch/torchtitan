@@ -209,6 +209,18 @@ class TpuCompileConfig(LocalCompileConfig):
       raise ValueError("Async TP requires 'model' in compile.components.")
     sync_compile_components(self)
 
+  def apply_model_compile(
+      self, model: Any, *, parallelism_context: Any = None
+  ) -> None:
+    """Applies block-level ``torch.compile`` when enabled for ``"model"``."""
+    from torchtitan.experiments.tpu.components.compile import apply_compile  # pylint: disable=g-import-not-at-top
+
+    apply_compile(
+        model,
+        compile_config=self,
+        parallelism_context=parallelism_context,
+    )
+
 
 @dataclasses.dataclass(kw_only=True, slots=True)
 class TpuTrainerCompileConfig(TpuCompileConfig):
@@ -375,18 +387,27 @@ def _FluxModelConfigTypes() -> tuple[type, ...]:  # pylint: disable=invalid-name
   return (FluxModel.Config,)
 
 
-def align_model_context_length(config) -> None:
+def align_model_context_length(config, *, shrink_rope: bool = True) -> None:
   """Shrinks every RoPE cache on ``config.model`` to ``model.max_context_length``.
 
   Upstream #5779 removed ``training.max_context_length`` in favor of
-  ``model.max_context_length``. Shrink every RoPE cache to that length so
-  flavors built with a larger RoPE cache don't OOM HBM; caches are never grown.
+  ``model.max_context_length``. When ``shrink_rope=True``, shrink every RoPE
+  cache to that length so flavors built with a larger RoPE cache don't OOM HBM;
+  caches are never grown.
+
+  ``BaseTPUTrainerConfig.__post_init__`` passes ``shrink_rope=False`` so
+  derived recipes that raise ``max_context_length`` after constructing a base
+  config (e.g. ``_qwen3_1_7b_32k`` building from ``qwen3_1_7b``) do not get
+  their RoPE caches permanently clamped to the base recipe's length before
+  trainer startup.
   """
   model_config = config.model
   if model_config is None:
     return
   max_context_length = getattr(model_config, "max_context_length", None) or 0
   if max_context_length <= 0:
+    return
+  if not shrink_rope:
     return
   from torchtitan.models.common.rope import RoPE  # pylint: disable=g-import-not-at-top
 
@@ -455,7 +476,7 @@ class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config, BaseTPUTrainerFiel
     # come before `super()`, which is what calls `_validate_cuda_graphs`.
     self.training.disable_accelerator_graphs = True
     if not isinstance(self.model, _FluxModelConfigTypes()):
-      align_model_context_length(self)
+      align_model_context_length(self, shrink_rope=False)
     if (
         self.model is not None
         and self.parallelism.context_parallel_degree > 1

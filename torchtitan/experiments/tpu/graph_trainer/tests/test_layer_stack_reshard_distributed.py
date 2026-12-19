@@ -30,7 +30,7 @@ from torchtitan.components.optim.utils import (
     init_optim_state,
 )
 from torchtitan.config import derive, PrecisionConfig
-from torchtitan.distributed.parallel_dims import ParallelDims
+from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.common_utils import (
     apply_simple_fsdp,
     disable_inplace_wgrad_accum,
@@ -58,7 +58,7 @@ def _build(world_size: int, *, stacked: bool) -> torch.nn.Module:
 
     pc_module.device_type = "cpu"
 
-    parallel_dims = ParallelDims(
+    parallelism_context = ParallelismContext(
         dp_replicate=1,
         dp_shard=world_size,
         cp=1,
@@ -84,7 +84,7 @@ def _build(world_size: int, *, stacked: bool) -> torch.nn.Module:
         model = convert(model_cfg).build()
     model = apply_simple_fsdp(
         model,
-        parallelism_context=parallel_dims,
+        parallelism_context=parallelism_context,
         precision=PrecisionConfig(
             param_dtype="float32", reduce_dtype="float32"
         ),
@@ -159,7 +159,7 @@ def _flattened_moe_optim_state(world_size: int) -> dict[str, torch.Tensor]:
     Above 4 ranks the expert and router stacks are stored flattened, and so
     are their moments; at 4 ranks nothing is flattened.
     """
-    # ParallelDims reads the accelerator type at import; there is none here.
+    # ParallelismContext reads the accelerator type at import; there is none here.
     import torchtitan.distributed.parallelism_context as parallel_dims_module
 
     parallel_dims_module.device_type = "cpu"

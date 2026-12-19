@@ -90,13 +90,8 @@ def one_step_vs_reference(config_args: list[str], device: torch.device) -> dict:
   batch = dict(microbatch.as_input_dict())
   valid = getattr(microbatch, "loss_token_counts", None)
   batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
-  from torchtitan.distributed.parallelism_context import ParallelismContext
-
-  parallelism_context = ParallelismContext(
-      dp_replicate=1, dp_shard=1, cp=1, tp=1, pp=1, ep=1, world_size=1
-  )
   tokens, labels, extra, _loss_kwargs = wrapper.preprocess_inputs(
-      batch, parallelism_context=parallelism_context, parallelism=config.parallelism
+      batch, parallelism_context=trainer.parallelism_context, parallelism=config.parallelism
   )
   if valid is None:
     valid = (labels != IGNORE_INDEX).sum()

@@ -262,7 +262,7 @@ class TestTpuGroupedExpertsActivation(BaseDeviceTest):
     ):
       parallelize_gemma4(
           model,
-          parallel_dims=pdims,
+          parallelism_context=pdims,
           training=cfg.training,
           parallelism=cfg.parallelism,
           compile_config=cfg.compile,
@@ -305,7 +305,7 @@ class TestTpuGroupedExpertsActivation(BaseDeviceTest):
       ):
         gemma4_parallelize.parallelize_gemma4(
             model,
-            parallel_dims=pdims,
+            parallelism_context=pdims,
             training=cfg.training,
             parallelism=cfg.parallelism,
             compile_config=cfg.compile,
@@ -356,8 +356,8 @@ class TestGemma4MoEPaddingMaskSharding(parameterized.TestCase):
         layer.moe for layer in model_config.layers if layer.moe is not None
     )
     moe = moe_config.build()
-    x = torch.randn(2, 4, moe.router.gate.in_features)
-    mask = torch.ones(2, 4, dtype=torch.bool)
+    x = torch.randn(8, moe.router.gate.in_features)
+    mask = torch.ones(8, dtype=torch.bool)
     with (
         mock.patch.object(
             moe,

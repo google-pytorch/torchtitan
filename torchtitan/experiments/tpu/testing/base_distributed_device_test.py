@@ -14,7 +14,7 @@ import torch
 from torch import nn
 import spmd_types as spmd
 from torchtitan.distributed import utils as dist_utils
-from torchtitan.distributed.parallel_dims import ParallelDims
+from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.distributed.spmd_types import current_spmd_mesh
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
@@ -90,11 +90,11 @@ class DistributedUnitTestRunner:
       parallelism_func: ParallelismFunc,
       input_distribution: InputDistribution = InputDistribution.REPLICATE,
       use_meta_init: bool = True,
-      parallel_dims: ParallelDims | None = None,
+      parallelism_context: ParallelismContext | None = None,
   ):
     """
     Args:
-      parallel_dims: The ``ParallelDims`` that ``parallelism_func`` parallelizes
+      parallelism_context: The ``ParallelismContext`` that ``parallelism_func`` parallelizes
         with. The runner needs it to seed the DTensor RNG for ``init_weights``
         and to enter ``get_spmd_context`` (the process-wide SPMD mesh the
         collectives read) around the parallel model's forward, which the
@@ -107,7 +107,7 @@ class DistributedUnitTestRunner:
     self.model_args = model_args
     self.input_distribution = input_distribution
     self.use_meta_init = use_meta_init
-    self.parallel_dims = parallel_dims
+    self.parallelism_context = parallelism_context
 
     # Apply parallelism to the model.
     self.parallel_model = None
@@ -303,9 +303,9 @@ class DistributedUnitTestRunner:
       # random ops require the per-mesh RNG tracker to be seeded (the CPU
       # reference then copies these weights, so one seed is enough).
       torch.manual_seed(0)
-      if self.parallel_dims is not None and self.parallel_dims.world_size > 1:
+      if self.parallelism_context is not None and self.parallelism_context.world_size > 1:
         torch.distributed.tensor._random.manual_seed(
-            0, self.parallel_dims.world_mesh
+            0, self.parallelism_context.world_mesh
         )
       with torch.device(self.device):
         self.parallel_model.init_weights()
@@ -391,9 +391,9 @@ class DistributedUnitTestRunner:
       ctx = contextlib.nullcontext()
       call_fn = lambda: model(inputs)
 
-    is_parallel = model is self.parallel_model and self.parallel_dims is not None
+    is_parallel = model is self.parallel_model and self.parallelism_context is not None
     spmd_ctx = (
-        dist_utils.get_spmd_context(parallel_dims=self.parallel_dims)
+        dist_utils.get_spmd_context(parallelism_context=self.parallelism_context)
         if is_parallel
         else contextlib.nullcontext()
     )
@@ -403,7 +403,7 @@ class DistributedUnitTestRunner:
         if isinstance(output, DTensor):
           output = output.full_tensor()
         elif (
-            self.parallel_dims.tp_enabled
+            self.parallelism_context.tp_enabled
             and hasattr(self.model_args, "vocab_size")
             and output.shape[-1] != self.model_args.vocab_size
         ):

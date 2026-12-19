@@ -252,7 +252,7 @@ class FluxRandomDataloaderTest(absltest.TestCase):
       )
       # Upstream ec953b36: the device/mesh state lives on the engine.
       trainer_self.engine = mock.MagicMock(
-          parallel_dims=mock.MagicMock(dp_shard_enabled=False),
+          parallelism_context=mock.MagicMock(dp_shard_enabled=False),
           device="cpu",
       )
 

@@ -43,7 +43,7 @@ from torchtitan.distributed.context_parallel import (
     _cp_shard_dims,
     HeadTailCPLoadBalancer,
 )
-from torchtitan.distributed.parallel_dims import MeshAxisName
+from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.experiments.tpu.components.attention import (
     ScaledDotProductInnerAttention,
@@ -210,7 +210,7 @@ def cp_rank_tensor(device: torch.device | str, group: Any) -> torch.Tensor:
 _CP_RANK_BUFFER = "_cp_rank"
 
 
-def save_cp_mesh(module: torch.nn.Module, parallel_dims: Any) -> None:
+def save_cp_mesh(module: torch.nn.Module, parallelism_context: Any) -> None:
   """Saves the CP mesh on ``module``, for ``module_cp_group`` and its rank.
 
   Called from ``parallelize`` when CP is on. ``spmd_mesh_group`` cannot find
@@ -219,12 +219,12 @@ def save_cp_mesh(module: torch.nn.Module, parallel_dims: Any) -> None:
   parallelism runs its body under the EP sparse mesh, which has no ``cp``
   axis (``_scan_spmd_mesh_window`` in graph_trainer/layer_stack.py).
   """
-  get_mesh = getattr(parallel_dims, "get_optional_mesh", None)
+  get_mesh = getattr(parallelism_context, "get_optional_mesh", None)
   module._cp_rank_mesh = get_mesh("cp") if callable(get_mesh) else None
 
 
 def register_cp_rank_buffer(
-    module: torch.nn.Module, parallel_dims: Any
+    module: torch.nn.Module, parallelism_context: Any
 ) -> None:
   """Registers ``module``'s CP-rank buffer (non-persistent, ``(1,)`` int32).
 
@@ -238,9 +238,9 @@ def register_cp_rank_buffer(
 
   Also saves the CP mesh on ``module`` (``save_cp_mesh``).
   """
-  if not parallel_dims.cp_enabled:
+  if not parallelism_context.cp_enabled:
     return
-  save_cp_mesh(module, parallel_dims)
+  save_cp_mesh(module, parallelism_context)
   module.register_buffer(
       _CP_RANK_BUFFER, torch.zeros(1, dtype=torch.int32), persistent=False
   )
@@ -661,10 +661,10 @@ class UlyssesCPInnerAttention(_TPUCPInnerAttention):
       input_dict["attention_masks"] = attention_masks
     return input_dict
 
-  def _parallelize(self, parallel_dims: Any) -> None:
-    super()._parallelize(parallel_dims)  # pyrefly: ignore[missing-attribute]
-    if parallel_dims.cp_enabled:
-      save_cp_mesh(self, parallel_dims)
+  def _parallelize(self, parallelism_context: Any) -> None:
+    super()._parallelize(parallelism_context)  # pyrefly: ignore[missing-attribute]
+    if parallelism_context.cp_enabled:
+      save_cp_mesh(self, parallelism_context)
 
   def local_forward(self, q_THK, k_THK, v_THV, **kwargs) -> torch.Tensor:
     """The wrapped single-device inner attention."""
@@ -758,9 +758,9 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
     # The local attention kernel, plugged in with set_local_attention.
     self.set_local_attention(None)
 
-  def _parallelize(self, parallel_dims: Any) -> None:
-    super()._parallelize(parallel_dims)  # pyrefly: ignore[missing-attribute]
-    register_cp_rank_buffer(self, parallel_dims)
+  def _parallelize(self, parallelism_context: Any) -> None:
+    super()._parallelize(parallelism_context)  # pyrefly: ignore[missing-attribute]
+    register_cp_rank_buffer(self, parallelism_context)
 
   def _init_self_buffers(
       self, *, buffer_device: torch.device | None = None
@@ -1569,17 +1569,17 @@ def install_tpu_cp_patches() -> None:
     return
   resolve = fsdp_mod.resolve_fsdp_mesh
 
-  def resolve_flattened(parallel_dims):
-    mesh, dims = resolve(parallel_dims)
+  def resolve_flattened(parallelism_context):
+    mesh, dims = resolve(parallelism_context)
     if (
         dims is None
-        or not parallel_dims.cp_enabled
-        or parallel_dims.tp_enabled
-        or parallel_dims.ep_enabled
+        or not parallelism_context.cp_enabled
+        or parallelism_context.tp_enabled
+        or parallelism_context.ep_enabled
     ):
       return mesh, dims
     shard = mesh["dp_shard", "cp"]._flatten("dp_shard_cp")
-    if parallel_dims.dp_replicate_enabled:
+    if parallelism_context.dp_replicate_enabled:
       shard = DeviceMesh._concatenate([mesh["dp_replicate"], shard])
     return shard, None
 

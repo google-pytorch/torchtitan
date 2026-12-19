@@ -28,8 +28,7 @@ logger = logging.getLogger(__name__)
 def parallelize_llama(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.parallel_dims.ParallelDims | None = None,
-    parallelism_context: torchtitan.distributed.parallel_dims.ParallelDims | None = None,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
     training: torchtitan.config.TrainingConfig | None = None,
     precision: torchtitan.config.PrecisionConfig | None = None,
     parallelism: ParallelismConfig,
@@ -44,9 +43,7 @@ def parallelize_llama(
 ) -> nn.Module:
   """Parallelizes the Llama model based on the provided configuration and applies TPU-specific workarounds."""
   del training, kwargs
-  if parallel_dims is None:
-    parallel_dims = parallelism_context
-  assert parallel_dims is not None
+  assert parallelism_context is not None
   if precision is None:
     precision = torchtitan.config.PrecisionConfig()
   if compile_config is None:
@@ -72,7 +69,7 @@ def parallelize_llama(
   if parallelism.use_simple_fsdp or skip_dp:
     parallelize_without_fsdp(
         model,
-        parallelism_context=parallel_dims,
+        parallelism_context=parallelism_context,
         local_compile=effective_compile_config,
         activation_remat=effective_ac,
     )
@@ -80,7 +77,7 @@ def parallelize_llama(
     if parallelism.use_simple_fsdp and not skip_dp:
       model = apply_simple_fsdp(
           model,
-          parallelism_context=parallel_dims,
+          parallelism_context=parallelism_context,
           precision=precision,
       )
       install_tpu_replicate_computation(model)
@@ -89,11 +86,10 @@ def parallelize_llama(
         activation_remat=effective_ac,
         local_compile=effective_compile_config,
         dump_folder=dump_folder,
-        parallelism_context=parallel_dims,
+        parallelism_context=parallelism_context,
         parallelism=parallelism,
         precision=precision,
     )
-    apply_compile(model, effective_compile_config)
   if compile_mode == "fullgraph" and compile_enabled:
     apply_spmd_safe(model)
     model = torch.compile(model, fullgraph=True, backend="tpu")

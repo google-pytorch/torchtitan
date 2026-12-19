@@ -36,7 +36,7 @@ _EMBEDDING_FQN = "tok_embeddings.embedding"
 
 def configure_muse_glimmer_simple_fsdp_shard_dims(
     model: nn.Module,
-    parallel_dims: torchtitan.distributed.parallel_dims.ParallelDims,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
 ) -> list[str]:
   """Selects SimpleFSDP dim 1 for vocab-sized weights with an uneven dim 0.
 
@@ -47,7 +47,7 @@ def configure_muse_glimmer_simple_fsdp_shard_dims(
 
   Args:
     model: The Muse Glimmer model (or a pipeline stage of it).
-    parallel_dims: Parallel dimensions; the FSDP degree is ``dp_shard``.
+    parallelism_context: Parallel dimensions; the FSDP degree is ``dp_shard``.
 
   Returns:
     FQNs of the modules switched to dim-1 sharding.
@@ -56,11 +56,11 @@ def configure_muse_glimmer_simple_fsdp_shard_dims(
     NotImplementedError: If context parallelism is enabled.
     ValueError: If neither dim 0 nor dim 1 is divisible by the FSDP degree.
   """
-  if parallel_dims.cp_enabled:
+  if parallelism_context.cp_enabled:
     raise NotImplementedError(
         "Context parallelism is not supported for Muse Glimmer on TPU yet."
     )
-  fsdp_degree = parallel_dims.dp_shard
+  fsdp_degree = parallelism_context.dp_shard
   if fsdp_degree <= 1:
     return []
 
@@ -86,7 +86,7 @@ def configure_muse_glimmer_simple_fsdp_shard_dims(
       hidden_axis_modules.append(_EMBEDDING_FQN)
 
   hidden_axis_modules.extend(
-      configure_simple_fsdp_shard_dims(model, parallel_dims)
+      configure_simple_fsdp_shard_dims(model, parallelism_context)
   )
 
   if hidden_axis_modules:
@@ -98,36 +98,35 @@ def configure_muse_glimmer_simple_fsdp_shard_dims(
 
 
 def _validate_supported(
-    model: nn.Module, parallel_dims: torchtitan.distributed.parallel_dims.ParallelDims
+    model: nn.Module, parallelism_context: torchtitan.distributed.ParallelismContext
 ) -> None:
   if getattr(model, "vision_encoder", None) is not None:
     raise NotImplementedError(
         "Multimodal Muse Glimmer flavors are not supported on TPU yet; use a"
         " text-only flavor."
     )
-  if parallel_dims.cp_enabled:
+  if parallelism_context.cp_enabled:
     raise NotImplementedError(
         "Context parallelism is not supported for Muse Glimmer on TPU yet."
     )
-  if parallel_dims.pp_enabled:
+  if parallelism_context.pp_enabled:
     raise NotImplementedError(
         "Pipeline parallelism is not supported for Muse Glimmer on TPU yet."
     )
-  if parallel_dims.tp_enabled and hasattr(model, "layers"):
+  if parallelism_context.tp_enabled and hasattr(model, "layers"):
     for layer_id, layer in model.layers.items():
       n_kv_heads = layer.attention.n_kv_heads
-      if n_kv_heads % parallel_dims.tp != 0:
+      if n_kv_heads % parallelism_context.tp != 0:
         raise ValueError(
             f"Layer {layer_id}: n_kv_heads ({n_kv_heads}) must be divisible by"
-            f" the TP degree ({parallel_dims.tp})."
+            f" the TP degree ({parallelism_context.tp})."
         )
 
 
 def parallelize_muse_glimmer(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.parallel_dims.ParallelDims | None = None,
-    parallelism_context: torchtitan.distributed.parallel_dims.ParallelDims | None = None,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
     training: torchtitan.config.TrainingConfig | None = None,
     precision: torchtitan.config.PrecisionConfig | None = None,
     parallelism: ParallelismConfig,
@@ -142,15 +141,13 @@ def parallelize_muse_glimmer(
 ) -> nn.Module:
   """Parallelizes a text-only Muse Glimmer model for TPU."""
   del training, dump_folder, kwargs  # Unused.
-  if parallel_dims is None:
-    parallel_dims = parallelism_context
-  assert parallel_dims is not None
+  assert parallelism_context is not None
   if precision is None:
     precision = torchtitan.config.PrecisionConfig()
   if compile_config is None:
     compile_config = local_compile if local_compile is not None else LocalCompileConfig()
   effective_ac = activation_remat if activation_remat is not None else ac_config
-  _validate_supported(model, parallel_dims)
+  _validate_supported(model, parallelism_context)
 
   compile_enabled = bool(getattr(compile_config, "enable", False))
   effective_compile_config = compile_config
@@ -160,7 +157,7 @@ def parallelize_muse_glimmer(
     for layer in model.layers.values():
       apply_spmd_safe(layer)
 
-  model._parallelize(parallel_dims)
+  model._parallelize(parallelism_context)
 
   if effective_ac is not None:
     effective_ac.apply(model)
@@ -168,19 +165,19 @@ def parallelize_muse_glimmer(
   apply_compile(
       model,
       compile_config=effective_compile_config,
-      parallelism_context=parallel_dims,
+      parallelism_context=parallelism_context,
   )
 
   if not skip_dp:
     if parallelism.use_simple_fsdp:
-      configure_muse_glimmer_simple_fsdp_shard_dims(model, parallel_dims)
+      configure_muse_glimmer_simple_fsdp_shard_dims(model, parallelism_context)
       model = apply_simple_fsdp(
-          model, parallelism_context=parallel_dims, precision=precision
+          model, parallelism_context=parallelism_context, precision=precision
       )
     else:
       apply_storage_sharding_to_decoder(
           model,
-          parallelism_context=parallel_dims,
+          parallelism_context=parallelism_context,
           precision=precision,
           parallelism=parallelism,
       )

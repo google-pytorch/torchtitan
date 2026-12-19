@@ -51,12 +51,12 @@ from torchtitan.models.common import Embedding, Linear
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.moe import MoE
 # pylint: disable-next=g-bad-import-order
-from torchtitan.models.qwen3_5 import (  # pylint: disable=protected-access
+from torchtitan.models.qwen3_5 import Qwen35Model
+from torchtitan.models.qwen3_5.flavors import (  # pylint: disable=protected-access
     _build_qwen35_moe_layers,
     _EMBEDDING_INIT,
     _offset_norm,
     _output_linear_init,
-    Qwen35Model,
 )
 from torchtitan.models.qwen3_5.rope import MRoPE
 from torchtitan.models.qwen3_5.state_dict_adapter import Qwen35StateDictAdapter

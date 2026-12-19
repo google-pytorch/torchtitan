@@ -81,6 +81,7 @@ class TpuMLAAttention(Attention):
       raise ValueError("TpuMLAAttention takes segment_ids, not attention_masks")
     if positions is None or segment_ids is None:
       raise ValueError("TpuMLAAttention needs per-token positions and segment_ids")
+    x = self._gather_tp_input(x)
     num_tokens = x.shape[0]
     seq = get_unflatten_seq_len() or segment_ids.shape[-1]
     if num_tokens % seq:

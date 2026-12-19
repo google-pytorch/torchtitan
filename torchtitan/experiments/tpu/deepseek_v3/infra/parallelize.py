@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 def configure_deepseek_v3_simple_fsdp_shard_dims(
     model: nn.Module,
-    parallel_dims: torchtitan.distributed.ParallelDims,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
 ) -> None:
   """Pick SimpleFSDP shard axes that divide the FSDP degree.
 
@@ -39,12 +39,12 @@ def configure_deepseek_v3_simple_fsdp_shard_dims(
 
   Args:
     model: The model, before ``apply_simple_fsdp``.
-    parallel_dims: Parallel dimensions; FSDP degree is ``dp_shard * cp``.
+    parallelism_context: Parallel dimensions; FSDP degree is ``dp_shard * cp``.
   """
-  fsdp_degree = parallel_dims.dp_shard * parallel_dims.cp
+  fsdp_degree = parallelism_context.dp_shard * parallelism_context.cp
   if fsdp_degree <= 1:
     return
-  configure_qwen_simple_fsdp_shard_dims(model, parallel_dims)
+  configure_qwen_simple_fsdp_shard_dims(model, parallelism_context)
 
   moved = []
   for fqn, module in model.named_modules():
@@ -78,8 +78,7 @@ def configure_deepseek_v3_simple_fsdp_shard_dims(
 def parallelize_deepseekv3(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims | None = None,
-    parallelism_context: torchtitan.distributed.ParallelDims | None = None,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
     training: torchtitan.config.TrainingConfig | None = None,
     precision: torchtitan.config.PrecisionConfig | None = None,
     parallelism: ParallelismConfig,
@@ -94,11 +93,9 @@ def parallelize_deepseekv3(
 ) -> nn.Module:
   """Parallelizes DeepSeek-V3 for TPU."""
   del training, kwargs
-  if parallel_dims is None:
-    parallel_dims = parallelism_context
   assert (
-      parallel_dims is not None
-  ), "parallel_dims or parallelism_context must be provided"
+      parallelism_context is not None
+  ), "parallelism_context must be provided"
   if precision is None:
     precision = torchtitan.config.PrecisionConfig()
   if compile_config is None:
@@ -119,27 +116,26 @@ def parallelize_deepseekv3(
   if skip_dp or use_simple_fsdp:
     parallelize_without_fsdp(
         model,
-        parallelism_context=parallel_dims,
+        parallelism_context=parallelism_context,
         local_compile=effective_compile_config,
         activation_remat=effective_ac,
     )
     apply_compile(model, effective_compile_config)
   else:
     model.parallelize(
-        parallelism_context=parallel_dims,
+        parallelism_context=parallelism_context,
         precision=precision,
         parallelism=parallelism,
         local_compile=effective_compile_config,
         activation_remat=effective_ac,
         dump_folder=dump_folder,
     )
-    apply_compile(model, effective_compile_config)
   if use_simple_fsdp:
     # After upstream has installed its wrappers, before SimpleFSDP picks the
     # parameter shard axes.
-    configure_deepseek_v3_simple_fsdp_shard_dims(model, parallel_dims)
+    configure_deepseek_v3_simple_fsdp_shard_dims(model, parallelism_context)
     model = apply_simple_fsdp(
-        model, parallelism_context=parallel_dims, precision=precision
+        model, parallelism_context=parallelism_context, precision=precision
     )
     # Creates process groups, so every rank runs it here, right after sharding.
     for holder in model.modules():

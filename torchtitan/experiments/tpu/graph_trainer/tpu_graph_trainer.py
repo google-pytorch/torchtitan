@@ -76,6 +76,7 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     construct_tpu_transform_passes,
     register as register_tpu_pipeline,
 )
+from torchtitan.experiments.tpu.profiling.step_marker import training_step_marker
 from torchtitan.experiments.tpu.tpu_job_config import (
     align_model_context_length,
     TPUTrainerConfig,
@@ -435,9 +436,9 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             )
 
             register_parallel_meshes(
-                self.parallel_dims.world_mesh,
-                self.parallel_dims._global_meshes,
-                self.parallel_dims._single_axis_meshes,
+                self.parallelism_context.world_mesh,
+                self.parallelism_context._global_meshes,
+                self.parallelism_context._single_axis_meshes,
             )
         self._compiled_grad_norm = (
             CompiledGradNorm() if config.compile.compile_grad_norm else None
@@ -802,10 +803,10 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             # Without that split, tp ranks would hold the same tokens and must
             # not be summed; drop stats only exist under EP. pp stages hold
             # different layers and are not summed.
-            loss_mesh = self.parallel_dims.get_optional_mesh("loss")
+            loss_mesh = self.parallelism_context.get_optional_mesh("loss")
             tp_mesh = (
-                self.parallel_dims.get_optional_mesh("tp")
-                if self.parallel_dims.ep_enabled
+                self.parallelism_context.get_optional_mesh("tp")
+                if self.parallelism_context.ep_enabled
                 else None
             )
             local_counts = local_L2.detach().to(torch.int64)
@@ -894,10 +895,10 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             # Every EP rank sees its own experts' load, so the max spans the
             # same ranks as the drop-stat sum (see _maybe_log_ep_drop_stats).
             # Row counts fit int32, a safe all-reduce max on every backend.
-            loss_mesh = self.parallel_dims.get_optional_mesh("loss")
+            loss_mesh = self.parallelism_context.get_optional_mesh("loss")
             tp_mesh = (
-                self.parallel_dims.get_optional_mesh("tp")
-                if self.parallel_dims.ep_enabled
+                self.parallelism_context.get_optional_mesh("tp")
+                if self.parallelism_context.ep_enabled
                 else None
             )
             global_L2 = (
@@ -953,7 +954,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 "into the cached graph, and an untagged custom loss would reuse "
                 "the graph cached for another loss function"
             )
-        if self.parallel_dims.pp_enabled or self.config.compile.mode != "aot_fx_trace":
+        if self.parallelism_context.pp_enabled or self.config.compile.mode != "aot_fx_trace":
             raise NotImplementedError(
                 "forward_step needs compile.mode=aot_fx_trace without pipeline parallelism"
             )
@@ -1042,6 +1043,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 f"{type(outputs).__name__})"
             )
         self.last_loss_metrics = outputs.loss_metrics
+        self.loss_metrics = (
+            outputs.loss_metrics
+            if isinstance(outputs.loss_metrics, dict)
+            else {}
+        )
         return outputs.loss
 
     def _trace_cache_key(
@@ -1275,15 +1281,18 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 global_loss_token_counts,
                 extra_kwargs,
             )
-        # The load-stat wrapper is the outer one, so unwrap EP stats first.
+        # The load-stat wrapper is the outer one, so it unwraps first. Must run
+        # before the precompiled-list/tuple check below so the (outputs, stats)
+        # wrapper tuple is not misread as [loss, *grads].
         outputs = self._pop_ep_load_stat_outputs(outputs)
         outputs = self._pop_ep_drop_stat_outputs(outputs)
         if optimizer_step is not None:
             loss, grad_norm = outputs
             optimizer_step.record_grad_norm(grad_norm)
             self.last_loss_metrics = {}
+            self.loss_metrics = {}
             return loss
-        if not isinstance(outputs, FwdBwdOutputs):
+        if isinstance(outputs, (list, tuple)) and not isinstance(outputs, FwdBwdOutputs):
             # precompile_main traces graph_builder.make_fwd_bwd_step: [loss, *grads].
             if self._collect_moe_routing_metrics:
                 raise ValueError(
@@ -1294,6 +1303,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 loss=loss, grads=grads, routing_metrics=(), loss_metrics={}
             )
         self.last_loss_metrics = outputs.loss_metrics
+        self.loss_metrics = (
+            outputs.loss_metrics
+            if isinstance(outputs.loss_metrics, dict)
+            else {}
+        )
         if self._collect_moe_routing_metrics:
             set_moe_routing_metric_tensors([model], list(outputs.routing_metrics))
 
@@ -1420,9 +1434,12 @@ class TpuGraphTrainer(GraphTrainer):
                 values = {
                     name: getattr(source_compile, name) for name in names
                 }
-                if "enable" not in source_fields:
-                    # An upstream compile config has no ``enable``: when it
-                    # is present at all, upstream compiles.
+                if "enable" not in source_fields and isinstance(
+                    source_compile, GraphTrainerCompileConfig
+                ):
+                    # Upstream GraphTrainerCompileConfig has no ``enable``: when
+                    # present, it compiles. Plain LocalCompileConfig is always
+                    # present by default after #4895 and stays disabled here.
                     values["enable"] = True
                 # A generic GraphTrainer pipeline cannot lower a TPU graph.
                 values["pass_pipeline"] = "tpu"
@@ -1528,7 +1545,8 @@ class TpuGraphTrainer(GraphTrainer):
 
     def train_step(self, data_iterator: Iterator[TrainingMicrobatch]) -> None:
         goodput.record_step_start(self.engine.num_completed_steps + 1)
-        super().train_step(data_iterator)
+        with training_step_marker(self.engine.num_completed_steps + 1):
+            super().train_step(data_iterator)
         if self._mfu_benchmark is not None:
             self._mfu_benchmark.record(
                 self.engine.num_completed_steps, self.engine.ntokens_seen

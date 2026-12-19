@@ -12,7 +12,7 @@ from torchtitan.config import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.experiments.tpu.tpu_job_config import TpuTrainerCompileConfig
 from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
-from torchtitan.distributed.parallel_dims import ParallelDims
+from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
 from torchtitan.experiments.tpu.distributed import distributed
@@ -41,8 +41,8 @@ def _get_model_config() -> MuseGlimmerModel.Config:
   return config
 
 
-def _parallel_dims(*, world_size: int, tp: int = 1, dp_shard: int = 1) -> ParallelDims:
-  return ParallelDims(
+def _parallel_dims(*, world_size: int, tp: int = 1, dp_shard: int = 1) -> ParallelismContext:
+  return ParallelismContext(
       dp_shard=dp_shard,
       dp_replicate=1,
       cp=1,
@@ -67,7 +67,7 @@ def _gather_dtensor_output(module, args, output):
 
 
 def _tp_wrapper(
-    world_size: int, parallel_dims: ParallelDims, *, use_simple_fsdp: bool = False
+    world_size: int, parallelism_context: ParallelismContext, *, use_simple_fsdp: bool = False
 ):
   def apply_tp(model):
     # Under spmd_types ``parallelize_muse_glimmer`` applies FSDP even with no
@@ -84,7 +84,7 @@ def _tp_wrapper(
         ac_config=DefaultActivationRematConfig(),
         compile_config=TpuTrainerCompileConfig(enable=False),
         dump_folder="",
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         parallelism=ParallelismConfig(
             tensor_parallel_degree=world_size, use_simple_fsdp=use_simple_fsdp
         ),
@@ -99,15 +99,15 @@ def _tp_wrapper(
 
 def _verify_tp_forward_worker(device: torch.device, rank: int, world_size: int):
   """Forward parity of the TP model against a single-device reference."""
-  parallel_dims = _parallel_dims(world_size=world_size, tp=world_size)
+  parallelism_context = _parallel_dims(world_size=world_size, tp=world_size)
   runner = base_distributed_device_test.DistributedUnitTestRunner(
       device=device,
       rank=rank,
       world_size=world_size,
       model_class=MuseGlimmerModel,
       model_args=_get_model_config(),
-      parallelism_func=_tp_wrapper(world_size, parallel_dims),
-      parallel_dims=parallel_dims,
+      parallelism_func=_tp_wrapper(world_size, parallelism_context),
+      parallelism_context=parallelism_context,
       input_distribution=InputDistribution.REPLICATE,
       use_meta_init=True,
   )
@@ -127,7 +127,7 @@ def _verify_tp_backward_worker(
   the TP-axis backward reductions for the sequence-parallel norm weights, so
   the grad comparison fails if it is skipped.
   """
-  parallel_dims = _parallel_dims(world_size=world_size, tp=world_size)
+  parallelism_context = _parallel_dims(world_size=world_size, tp=world_size)
   runner = base_distributed_device_test.DistributedUnitTestRunner(
       device=device,
       rank=rank,
@@ -135,9 +135,9 @@ def _verify_tp_backward_worker(
       model_class=MuseGlimmerModel,
       model_args=_get_model_config(),
       parallelism_func=_tp_wrapper(
-          world_size, parallel_dims, use_simple_fsdp=use_simple_fsdp
+          world_size, parallelism_context, use_simple_fsdp=use_simple_fsdp
       ),
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       input_distribution=InputDistribution.REPLICATE,
       use_meta_init=True,
   )
@@ -155,7 +155,7 @@ def _verify_fsdp_training_loop_worker(
 ):
   """Multi-step loss/grad parity with FSDP2."""
 
-  parallel_dims = _parallel_dims(world_size=world_size, dp_shard=world_size)
+  parallelism_context = _parallel_dims(world_size=world_size, dp_shard=world_size)
 
   def apply_fsdp(model):
     # pytype: disable=wrong-arg-types
@@ -164,7 +164,7 @@ def _verify_fsdp_training_loop_worker(
         ac_config=DefaultActivationRematConfig(),
         compile_config=TpuTrainerCompileConfig(enable=False),
         dump_folder="",
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         parallelism=ParallelismConfig(data_parallel_shard_degree=world_size),
         training=TrainingConfig(),
     )
@@ -177,7 +177,7 @@ def _verify_fsdp_training_loop_worker(
       model_class=MuseGlimmerModel,
       model_args=_get_model_config(),
       parallelism_func=apply_fsdp,
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       input_distribution=InputDistribution.SPLIT_BATCH,
       use_meta_init=True,
   )
@@ -197,7 +197,7 @@ def _verify_simple_fsdp_training_loop_worker(
 ):
   """Multi-step loss/grad parity with SimpleFSDP (the Ironwood target path)."""
 
-  parallel_dims = _parallel_dims(world_size=world_size, dp_shard=world_size)
+  parallelism_context = _parallel_dims(world_size=world_size, dp_shard=world_size)
 
   def apply_simple_fsdp(model):
     # Under spmd_types ``parallelize_muse_glimmer`` applies FSDP even with no
@@ -214,7 +214,7 @@ def _verify_simple_fsdp_training_loop_worker(
         ac_config=DefaultActivationRematConfig(),
         compile_config=TpuTrainerCompileConfig(enable=False),
         dump_folder="",
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         parallelism=ParallelismConfig(
             data_parallel_shard_degree=world_size, use_simple_fsdp=True
         ),
@@ -229,7 +229,7 @@ def _verify_simple_fsdp_training_loop_worker(
       model_class=MuseGlimmerModel,
       model_args=_get_model_config(),
       parallelism_func=apply_simple_fsdp,
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       input_distribution=InputDistribution.SPLIT_BATCH,
       use_meta_init=False,
   )

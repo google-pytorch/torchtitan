@@ -155,8 +155,8 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     )
     seen = {}
 
-    def fake_distribute(module, parallel_dims):
-      del parallel_dims
+    def fake_distribute(module, parallelism_context):
+      del parallelism_context
       seen["states"] = dict(module._sharding_config.state_shardings)
 
     with mock.patch.object(

@@ -27,7 +27,7 @@ from torch import nn
 
 from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed import ParallelDims
+from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.activation_remat import ActivationRematConfig
 from torchtitan.experiments.graph_trainer.common_utils import (
     annotate_module_fqns,
@@ -54,8 +54,7 @@ class TpuGraphTrainerGemma4Model(Gemma4Model):
   def parallelize(
       self,
       *,
-      parallel_dims: ParallelDims | None = None,
-      parallelism_context: ParallelDims | None = None,
+      parallelism_context: ParallelismContext,
       training: TrainingConfig,
       precision: PrecisionConfig | None = None,
       parallelism: ParallelismConfig,
@@ -67,12 +66,10 @@ class TpuGraphTrainerGemma4Model(Gemma4Model):
   ) -> nn.Module:
     if skip_dp:
       raise ValueError("GraphTrainer models do not support skip_dp=True.")
-    if parallel_dims is None:
-      parallel_dims = parallelism_context
-    assert parallel_dims is not None
+    assert parallelism_context is not None
     return parallelize_gemma4(
         self,
-        parallelism_context=parallel_dims,
+        parallelism_context=parallelism_context,
         training=training,
         precision=precision,
         parallelism=parallelism,
@@ -91,8 +88,7 @@ class TpuGraphTrainerGemma4Model(Gemma4Model):
 def parallelize_gemma4(
     model: nn.Module,
     *,
-    parallel_dims: ParallelDims | None = None,
-    parallelism_context: ParallelDims | None = None,
+    parallelism_context: ParallelismContext,
     training: TrainingConfig | None = None,
     precision: PrecisionConfig | None = None,
     parallelism: ParallelismConfig,
@@ -107,19 +103,17 @@ def parallelize_gemma4(
   protocol but unused: the graph trainer rematerializes its joint graph with
   ``compile.memory_policy`` instead of eager AC wrappers.
   """
-  if parallel_dims is None:
-    parallel_dims = parallelism_context
-  assert parallel_dims is not None
+  assert parallelism_context is not None
   if precision is None:
     precision = PrecisionConfig()
   del training, ac_config, activation_remat
   unsupported = [
       name
       for name, enabled in (
-          ("tensor", parallel_dims.tp_enabled),
-          ("context", parallel_dims.cp_enabled),
-          ("pipeline", parallel_dims.pp_enabled),
-          ("expert", parallel_dims.ep_enabled),
+          ("tensor", parallelism_context.tp_enabled),
+          ("context", parallelism_context.cp_enabled),
+          ("pipeline", parallelism_context.pp_enabled),
+          ("expert", parallelism_context.ep_enabled),
       )
       if enabled
   ]
@@ -139,21 +133,22 @@ def parallelize_gemma4(
 
   annotate_module_fqns(model)
 
-  model._parallelize(parallel_dims)
+  model._parallelize(parallelism_context)
+
 
   # Apply simple_fsdp unconditionally. The `fsdp` mesh always exists with a
-  # real backend (see ParallelDims._mesh_exist), even at degree 1, so that
+  # real backend (see ParallelismContext._mesh_exist), even at degree 1, so that
   # MixedPrecisionPolicy's param_dtype cast still applies in single-chip runs.
-  configure_gemma4_simple_fsdp_shard_dims(model, parallel_dims)
+  configure_gemma4_simple_fsdp_shard_dims(model, parallelism_context)
   model = apply_simple_fsdp(
-      model, parallelism_context=parallel_dims, precision=precision
+      model, parallelism_context=parallelism_context, precision=precision
   )
 
   return apply_compile(
       model,
       compile_config=compile_config,
       parallelism=parallelism,
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       dump_folder=dump_folder,
   )
 

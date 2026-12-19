@@ -24,7 +24,13 @@ if TYPE_CHECKING:
 
 EpOverlapChunkDim = Literal["batch", "seq"]
 GraphTrainerMemoryPolicy = Literal[
-    "none", "default", "full", "eager", "min_cut", "sac_and_offload"
+    "none",
+    "default",
+    "full",
+    "eager",
+    "min_cut",
+    "sac_and_offload",
+    "sac_and_paged_stash",
 ]
 
 TRANSFORMER_BLOCK_FQN = "layers.*"

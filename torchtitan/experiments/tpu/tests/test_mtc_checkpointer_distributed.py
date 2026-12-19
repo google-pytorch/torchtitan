@@ -1149,9 +1149,8 @@ class GrainDataLoaderReseedTest(absltest.TestCase):
     pdims = _FakeParallelDims(torch.arange(1).reshape(1, 1, 1, 1, 1))
     pdims.dp_enabled = False
     trainer_cfg = tpu_job_config.TPUTrainerConfig(
-        model=None,
+        model=types.SimpleNamespace(max_context_length=8),
         training=titan_configs.TrainingConfig(
-            max_context_length=8,
             num_tokens_per_microbatch_per_dp_rank=16,
         ),
         parallelism=titan_parallelism.ParallelismConfig(

@@ -21,7 +21,7 @@ from torchtitan.experiments.graph_trainer.common_utils import (
 from torchtitan.experiments.graph_trainer.remove_noop_passes import (
     remove_parameter_gradient_markers_pass,
 )
-from torchtitan.experiments.graph_trainer.trainer import FwdBwdOutputs
+from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import FwdBwdOutputs
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 from torchtitan.experiments.tpu.graph_trainer import mfu_benchmark
 from torchtitan.experiments.tpu.graph_trainer.qwen3 import (

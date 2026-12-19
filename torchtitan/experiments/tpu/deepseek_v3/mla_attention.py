@@ -30,9 +30,10 @@ from torchtitan.experiments.tpu.components.unflatten_shim import (
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     register_tpu_cp_validator,
 )
-from torchtitan.models.common.attention import AttentionMasksType
+from torchtitan.experiments.tpu.components.attention import AttentionMasksType
+from torchtitan.models.common.linear import maybe_gather_tp_input
 from torchtitan.models.common.rope import ComplexRoPE
-from torchtitan.models.deepseek_v3.model import Attention
+from torchtitan.models.deepseek_v3.attention import DeepSeekMLAAttention as Attention
 
 
 class TpuMLAAttention(Attention):
@@ -81,7 +82,7 @@ class TpuMLAAttention(Attention):
       raise ValueError("TpuMLAAttention takes segment_ids, not attention_masks")
     if positions is None or segment_ids is None:
       raise ValueError("TpuMLAAttention needs per-token positions and segment_ids")
-    x = self._gather_tp_input(x)
+    x = maybe_gather_tp_input(self, x)
     num_tokens = x.shape[0]
     seq = get_unflatten_seq_len() or segment_ids.shape[-1]
     if num_tokens % seq:

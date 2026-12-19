@@ -22,7 +22,7 @@ from torchtitan.experiments.tpu.components.grouped_experts import (
 from torchtitan.experiments.tpu.components.router import to_tpu_router_config
 from torchtitan.experiments.tpu.components.token_dispatcher import TpuAllToAllTokenDispatcher, TpuRoutedExperts
 from torchtitan.models.common.moe import RoutedExperts, TokenChoiceTopKRouter
-from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
+from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
 
 logger = logging.getLogger(__name__)
 

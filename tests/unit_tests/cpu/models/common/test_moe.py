@@ -747,7 +747,9 @@ class TestMoE(unittest.TestCase):
                 num_experts=num_experts,
                 top_k=top_k,
                 param_init={},
+                enable_ep=False,
             ),
+            enable_sp=False,
         )
         moe_config.skip_padding_tokens = True
         moe = moe_config.build()
@@ -772,7 +774,7 @@ class TestMoE(unittest.TestCase):
         self.assertNotIn("Ring-of-Experts", msg)
         self.assertNotIn("transport", msg)
 
-    def test_set_moe_sharding_config_ep_off_replicated_inner_experts(self):
+    def test_routed_expert_sharding_ep_off_replicated(self):
         moe_config = make_moe_config(
             num_experts=4,
             router=make_router_config(
@@ -788,31 +790,23 @@ class TestMoE(unittest.TestCase):
                 num_experts=4,
                 top_k=2,
                 param_init={},
+                enable_ep=False,
             ),
+            enable_sp=False,
         )
-        set_moe_sharding_config(moe_config, enable_ep=False, enable_sp=False)
+        expected = {
+            MeshAxisName.DP: spmd.R,
+            MeshAxisName.CP: spmd.R,
+            MeshAxisName.TP: spmd.R,
+        }
         for grouped in (moe_config.routed_experts.w13, moe_config.routed_experts.w2):
             state_shardings = grouped.sharding_config.state_shardings
             self.assertEqual(set(state_shardings), {"weight"})
-            self.assertEqual(
-                _per_axis_types(state_shardings["weight"]),
-                {
-                    MeshAxisName.DP: spmd.R,
-                    MeshAxisName.CP: spmd.R,
-                    MeshAxisName.TP: spmd.R,
-                },
-            )
-        # Fork ``inner_experts`` branch also receives replicated placements.
-        from torchtitan.models.common.moe import GroupedExperts
-
-        moe_config.routed_experts.inner_experts = GroupedExperts.Config(
-            dim=16, hidden_dim=8, num_experts=4
+            self.assertEqual(_per_axis_types(state_shardings["weight"]), expected)
+        self.assertEqual(
+            _per_axis_types(moe_sharding.routed_expert_weight_placement(enable_ep=False)),
+            expected,
         )
-        set_moe_sharding_config(moe_config, enable_ep=False, enable_sp=False)
-        inner_shardings = (
-            moe_config.routed_experts.inner_experts.sharding_config.state_shardings
-        )
-        self.assertEqual(set(inner_shardings), {"w1_EFD", "w2_EDF", "w3_EFD"})
 
     def test_gpt_oss_debug_model_parallelizes_with_ep1(self):
         import torch.distributed as dist
@@ -834,18 +828,17 @@ class TestMoE(unittest.TestCase):
                 cfg.parallelism, DistributedTopology(world_size=1)
             )
             parallelism_context.build_mesh()
-            cfg.model.set_sharding_(cfg.parallelism)
             with torch.device("meta"):
                 model = cfg.model.build()
             model = model.parallelize(
                 parallelism_context=parallelism_context,
-                training=cfg.training,
+                precision=cfg.precision,
                 parallelism=cfg.parallelism,
-                compile_config=cfg.compile,
-                ac_config=cfg.activation_checkpoint,
+                local_compile=cfg.model.local_compile,
+                activation_remat=cfg.activation_remat,
                 dump_folder="",
             )
-            routed = model.layers["0"].moe.routed_experts
+            routed = model.layers["0"].feed_forward.routed_experts
             for grouped in (routed.w13, routed.w2):
                 self.assertIsInstance(grouped.weight, DTensor)
                 self.assertIsInstance(grouped.bias, DTensor)
@@ -855,13 +848,17 @@ class TestMoE(unittest.TestCase):
 
     def test_routed_experts_init_states_skips_buffer_when_ep_mesh_is_none(self):
         from torchtitan.models.common.moe import RoutedExperts
-        from torchtitan.models.common.token_dispatcher import (
+        from torchtitan.models.common.moe.token_dispatcher import (
             DeepEPTokenDispatcher,
             HybridEPTokenDispatcher,
         )
 
-        DeepEPTokenDispatcher.init_buffer(SimpleNamespace(ep_mesh=None))
-        HybridEPTokenDispatcher.init_buffer(SimpleNamespace(ep_mesh=None))
+        with patch(
+            "torchtitan.models.common.moe.token_dispatcher._ep_process_group",
+            return_value=None,
+        ):
+            DeepEPTokenDispatcher.init_buffer(SimpleNamespace())
+            HybridEPTokenDispatcher.init_buffer(SimpleNamespace())
 
         cfg = make_routed_experts_config(
             dim=16,
@@ -873,6 +870,7 @@ class TestMoE(unittest.TestCase):
                 "w2_EDF": nn.init.zeros_,
                 "w3_EFD": nn.init.zeros_,
             },
+            enable_ep=False,
         )
         routed = RoutedExperts(cfg)
         init_buf = mock.MagicMock()
@@ -910,13 +908,16 @@ class TestMoE(unittest.TestCase):
                         "w2_EDF": nn.init.zeros_,
                         "w3_EFD": nn.init.zeros_,
                     },
+                    enable_ep=False,
                 ),
                 shared_experts=make_shared_expert_ffn_config(
                     dim=dim,
                     hidden_dim=8,
-                    w1_param_init={"weight": nn.init.ones_},
-                    w2w3_param_init={"weight": nn.init.ones_},
+                    w13_param_init={"weight": nn.init.ones_},
+                    w2_param_init={"weight": nn.init.ones_},
+                    enable_sp=True,
                 ),
+                enable_sp=True,
             )
             moe_config.skip_padding_tokens = skip_padding
             moe = moe_config.build()
@@ -936,19 +937,19 @@ class TestMoE(unittest.TestCase):
 
             with (
                 patch(
-                    "torchtitan.models.common.moe.spmd_mesh_group",
+                    "torchtitan.models.common.moe.moe.spmd_mesh_group",
                     return_value=fake_tp_group,
                 ),
                 patch(
-                    "torchtitan.models.common.moe.spmd_sparse_mesh",
+                    "torchtitan.models.common.moe.moe.spmd_sparse_mesh",
                     return_value=fake_ep_mesh,
                 ),
                 patch(
-                    "torchtitan.models.common.moe.spmd_dense_sp_enabled",
+                    "torchtitan.models.common.moe.moe.spmd_dense_sp_enabled",
                     return_value=True,
                 ),
                 patch(
-                    "torchtitan.models.common.moe.spmd.redistribute",
+                    "torchtitan.models.common.moe.moe.spmd.redistribute",
                     side_effect=_fake_redistribute,
                 ),
                 patch.object(

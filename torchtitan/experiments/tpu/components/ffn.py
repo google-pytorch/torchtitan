@@ -19,7 +19,7 @@ from torchtitan.config.transform import ModelConfigTransform
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.common.decoder_sharding import (
-    colwise_config,
+    colwise_sharding_config,
     dense_activation_placement,
 )
 from torchtitan.models.common.feed_forward import FeedForward
@@ -216,14 +216,14 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
     if stacked.sharding_config is not None:
       # Keep the stacked config's input contract (upstream's
       # ``stacked_colwise_config(input_layout=...)``).
-      input_layout = (stacked.sharding_config.in_src_shardings or {}).get("input")
+      input_layout = (stacked.sharding_config.input_shardings or {}).get("input")
       if input_layout is not None:
-        packed_sharding = colwise_config(input_layout=input_layout)
+        packed_sharding = colwise_sharding_config(input_layout=input_layout)
       else:
-        packed_sharding = colwise_config(
+        packed_sharding = colwise_sharding_config(
             input_layout=dense_activation_placement(tp=spmd.R, cp=spmd.S(0))
         )
-        packed_sharding.in_src_shardings = None
+        packed_sharding.input_shardings = None
     self.w13 = replace(
         stacked,
         out_features=2 * stacked.out_features,

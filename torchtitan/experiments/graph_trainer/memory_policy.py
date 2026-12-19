@@ -353,6 +353,14 @@ def tag_sac_policy(
                 node.meta["recompute"] = parent.meta["recompute"]
             continue
 
+        # Fork divergence from upstream pytorch/torchtitan: a `scan` node stands
+        # for its whole loop, so recomputing one reruns every iteration in
+        # backward. Save every scan; the body's own checkpointing is configured
+        # where the scan is built.
+        if node.target is torch.ops.higher_order.scan:
+            node.meta["recompute"] = CheckpointPolicy.MUST_SAVE
+            continue
+
         # Always save sym-int nodes (shape reads like sym_size/sym_stride, and
         # tensor->int scalar conversions) rather than recompute them: recomputing
         # a shape read pins the parent tensor alive in backward just to reread its
@@ -457,6 +465,23 @@ def _no_ac_memory_policy_pass(
     return gm
 
 
+# Fork divergence from upstream pytorch/torchtitan: shared helper used by
+# default/full/eager policies and TPU's ``tpu_memory_policy`` so every policy
+# honors ``reshard_after_forward`` (Zero-2).
+def _configured_fsdp_force_save_nodes(
+    gm: torch.fx.GraphModule,
+    config: "GraphTrainer.Config",
+) -> set[torch.fx.Node] | None:
+    """Return the unshard values SAC must save for an explicit Zero-2 policy."""
+    reshard_after_forward = get_fsdp_reshard_after_forward_policy(
+        config.parallelism.storage_sharding.reshard_after_forward,
+        pp_enabled=config.parallelism.pipeline_parallel_degree > 1,
+    )
+    if reshard_after_forward:
+        return None
+    return _find_fsdp_unshard_save_nodes(gm)
+
+
 @register_memory_policy("default")
 def _default_memory_policy_pass(
     gm: torch.fx.GraphModule,
@@ -464,17 +489,10 @@ def _default_memory_policy_pass(
     config: "GraphTrainer.Config",
 ) -> torch.fx.GraphModule:
     """SAC policy that saves compute-intensive ops and required FSDP unshards."""
-    fsdp_reshard_after_forward = get_fsdp_reshard_after_forward_policy(
-        config.parallelism.storage_sharding.reshard_after_forward,
-        pp_enabled=config.parallelism.pipeline_parallel_degree > 1,
-    )
-    force_save_nodes = (
-        _find_fsdp_unshard_save_nodes(gm) if not fsdp_reshard_after_forward else None
-    )
     tag_sac_policy(
         gm,
         policy_fn=_make_default_memory_policy(),
-        force_save_nodes=force_save_nodes,
+        force_save_nodes=_configured_fsdp_force_save_nodes(gm, config),
     )
     return gm
 
@@ -489,6 +507,7 @@ def _full_memory_policy_pass(
     tag_sac_policy(
         gm,
         policy_fn=_make_full_memory_policy(config.compile.full_recompute_save_ops),
+        force_save_nodes=_configured_fsdp_force_save_nodes(gm, config),
     )
     return gm
 
@@ -500,7 +519,11 @@ def _eager_memory_policy_pass(
     config: "GraphTrainer.Config",
 ) -> torch.fx.GraphModule:
     """SAC policy that alternates mm ops between save/recompute."""
-    tag_sac_policy(gm, policy_fn=_make_eager_memory_policy())
+    tag_sac_policy(
+        gm,
+        policy_fn=_make_eager_memory_policy(),
+        force_save_nodes=_configured_fsdp_force_save_nodes(gm, config),
+    )
     return gm
 
 

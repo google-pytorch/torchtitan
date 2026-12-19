@@ -11,9 +11,14 @@ import spmd_types as spmd
 import torch
 import torch_remat as remat
 from torch.distributed._functional_collectives import all_to_all_single
+from torch.distributed.device_mesh import DeviceMesh
 
 from torchtitan.distributed.parallelism_context import MeshAxisName
-from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh, spmd_mesh_group
+from torchtitan.distributed.spmd_types import (
+    maybe_set_sparse_mesh,
+    spmd_mesh_group,
+    spmd_sparse_mesh,
+)
 from torchtitan.models.base.module import Module
 from torchtitan.ops.scatter_add import deterministic_scatter_add
 
@@ -243,6 +248,17 @@ class BaseEPTokenDispatcher(LocalTokenDispatcher, ABC):
     @dataclass(kw_only=True, slots=True)
     class Config(LocalTokenDispatcher.Config):
         pass
+
+    # Fork divergence from upstream pytorch/torchtitan: preserve the ambient
+    # ``ep_mesh`` property removed in favor of ``_ep_process_group`` because
+    # ``RoutedExperts._init_self_buffers``, ``MoE`` padding-skip, and unit tests
+    # still inspect/patch it.
+    @property
+    def ep_mesh(self) -> DeviceMesh | None:
+        """Return the active one-dimensional EP mesh, if EP is enabled."""
+        with spmd.no_typecheck():
+            mesh = spmd_sparse_mesh()
+            return None if mesh is None else mesh["ep"]
 
     def init_buffer(self) -> None:
         """Initialize backend communication buffers, if any."""
@@ -922,7 +938,8 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
         deterministic when activation remat replays dispatch.
         """
         ep_group = _ep_process_group()
-        assert ep_group is not None
+        if ep_group is None:  # Fork divergence: skip buffer init when EP=1 / unset.
+            return
         assert self.hidden_dim is not None
 
         from torchtitan.distributed.deepep.deepep import get_buffer
@@ -1060,7 +1077,8 @@ class HybridEPTokenDispatcher(BaseEPTokenDispatcher):
     def init_buffer(self) -> None:
         """Eagerly create the HybridEP buffer."""
         ep_group = _ep_process_group()
-        assert ep_group is not None
+        if ep_group is None:  # Fork divergence: skip buffer init when EP=1 / unset.
+            return
         assert self.hidden_dim is not None
 
         if self.num_max_tokens_per_rank is None:

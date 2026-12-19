@@ -2772,9 +2772,14 @@ class TestApplySACPass(TestCase):
                 ):
                     gm, _all_gather, wait, _view = self._fsdp_unshard_test_graph()
                     config = SimpleNamespace(
-                        compile=SimpleNamespace(memory_policy=memory_policy),
+                        compile=SimpleNamespace(
+                            memory_policy=memory_policy,
+                            full_recompute_save_ops="",
+                        ),
                         parallelism=SimpleNamespace(
-                            fsdp_reshard_after_forward=reshard_after_forward,
+                            storage_sharding=SimpleNamespace(
+                                reshard_after_forward=reshard_after_forward
+                            ),
                             pipeline_parallel_degree=pp_degree,
                         ),
                     )

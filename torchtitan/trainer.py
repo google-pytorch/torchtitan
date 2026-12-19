@@ -52,11 +52,12 @@ def prepare_model_config(
     config: "Trainer.Config", *, dp_degree: int | None = None
 ) -> None:
     """Fork divergence from upstream pytorch/torchtitan: run the model config's
-    runtime hooks after ``set_sharding_``.
+    runtime hooks before engine initialization.
 
     Upstream #4908 removed ``Model.Config.update_from_config``; sharding is now
-    set by ``set_sharding_`` and everything else is decided in the recipe. The
-    fork models keep two runtime dependencies on the trainer config:
+    set on model configs at construction time and everything else is decided in
+    the recipe. The fork models keep two runtime dependencies on the trainer
+    config:
 
     * ``MoELoadBalanceAuxLoss`` (see ``models/common/moe.py``) weights each
       forward by ``B / global_batch_size`` in samples, which depends on the DP
@@ -93,7 +94,7 @@ def prepare_model_config(
             config.parallelism, DistributedTopology(world_size=world_size)
         )
         dp_degree = dims.dp_replicate * dims.dp_shard
-    max_context_length = config.training.max_context_length
+    max_context_length = model_config.max_context_length
     local_global_batch_size = (
         config.training.num_tokens_per_microbatch_per_dp_rank // max_context_length
     ) * dp_degree
@@ -233,7 +234,6 @@ class Trainer(Configurable):
     def __init__(self, config: Config):
         self.config = config
         model_config = copy.deepcopy(config.model)
-        model_config.set_sharding_(config.parallelism)
         config.model = model_config
         prepare_model_config(config)
         if config.override.imports:

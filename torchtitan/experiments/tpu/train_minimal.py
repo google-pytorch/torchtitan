@@ -120,6 +120,8 @@ class TrainerMinimal:
         ep=parallelism_config.expert_parallel_degree,
         world_size=self.world_size,
         enable_sequence_parallel=parallelism_config.enable_sequence_parallel,
+        enable_tpu_topo_mesh=parallelism_config.enable_tpu_topo_mesh,
+        storage_sharding=parallelism_config.storage_sharding,
     )
 
     logger.info(f"parallelism_context: {self.parallelism_context}")
@@ -185,11 +187,9 @@ class TrainerMinimal:
     )
 
     model_config = job_config.model
-    # As Trainer.__init__: set sharding, then the fork's runtime hooks
+    # As Trainer.__init__: run the fork's runtime hooks
     # (MoELoadBalanceAuxLoss batch sizes, TPU-model update_from_config) with
     # the batch mesh's degree as the data-parallel degree.
-    if hasattr(model_config, "set_sharding_"):
-      model_config.set_sharding_(job_config.parallelism)
     torchtitan.trainer.prepare_model_config(job_config, dp_degree=batch_degree)
     self.model_config = model_config
 
@@ -259,10 +259,10 @@ class TrainerMinimal:
       parallelize(
           model,
           parallelism_context=self.parallelism_context,
-          training=job_config.training,
+          precision=job_config.precision,
           parallelism=job_config.parallelism,
-          compile_config=job_config.compile,
-          ac_config=job_config.activation_remat,
+          local_compile=job_config.compile,
+          activation_remat=job_config.activation_remat,
           dump_folder=job_config.dump_folder,
       )
 
@@ -280,10 +280,13 @@ class TrainerMinimal:
       self.model._skip_lm_head = True
 
     assert (
-        self.device.type != "tpu" or
-        not getattr(job_config.optim.optimizer, "fused", False)
-    ), ("TODO b/45811390 - Fused optimizer not supported on TPU."
-        "You can disable this by setting --optimizer.foreach=true")
+        self.device.type != "tpu"
+        or getattr(job_config.optim.optimizer, "implementation", None)
+        != "fused"
+    ), (
+        "Fused optimizer is not supported on TPU. "
+        "You can disable this by setting --optim.optimizer.implementation=foreach"
+    )
     from torchtitan.components.optim import OptimizersContainer
 
     opt_cfg = job_config.optim.optimizer
@@ -319,7 +322,7 @@ class TrainerMinimal:
       )
 
       def get_batch():
-        """One microbatch as ``(tokens, labels, forward_kwargs)``."""
+        """One microbatch as ``(tokens, labels, forward_kwargs, loss_kwargs)``."""
         batch = next(data_iterator)
         if isinstance(batch, TrainingMicrobatch):
           # Upstream ec953b36: dataloaders yield TrainingMicrobatch objects.
@@ -354,7 +357,7 @@ class TrainerMinimal:
         forward_kwargs = {}
         if isinstance(self.model, Decoder) and positions is not None:
           forward_kwargs["positions"] = positions
-        return tokens, labels, forward_kwargs
+        return tokens, labels, forward_kwargs, {}
 
       def _get_dummy_batch():
         vocab_size = getattr(self.model_config, "vocab_size", 32000)
@@ -401,7 +404,7 @@ class TrainerMinimal:
           # preprocess_inputs runs inside train_context so spmd_types
           # annotations see the mesh.
           with self.train_context():  # pytype: disable=not-callable
-            tokens, labels, forward_kwargs = get_batch()
+            tokens, labels, forward_kwargs, loss_kwargs = get_batch()
           # In distributed settings, we sum locally calculated valid tokens
           # across all data-parallel ranks to get the global token count,
           # which is used to scale the loss and gradients.
@@ -423,7 +426,9 @@ class TrainerMinimal:
           # https://docs.pytorch.org/docs/stable/distributed.tensor.parallel.html#torch.distributed.tensor.parallel.loss_parallel
           with self.train_context():  # pytype: disable=not-callable
             pred = self.model(tokens, **forward_kwargs)
-            loss, _ = self.loss_fn(pred, labels, global_valid_tokens)
+            loss, _ = self.loss_fn(
+                pred, labels, global_valid_tokens, **loss_kwargs
+            )
             # need to free pred before bwd to avoid peaking memory
             del pred
             loss.backward()
@@ -532,13 +537,14 @@ def start_trainer(config: JobConfig):
   )
   device = utils.get_local_device()
 
-  if getattr(config.optim.optimizer, "fused", False) and device.type == "tpu":
-    # TODO b/45811390 - Remove this once fused optimizer is supported on TPU.
+  if (
+      getattr(config.optim.optimizer, "implementation", None) == "fused"
+      and device.type == "tpu"
+  ):
     logger.warning(
         "Fused optimizer is not supported on TPU, changing to foreach."
     )
-    config.optim.optimizer.fused = False
-    config.optim.optimizer.foreach = True
+    config.optim.optimizer.implementation = "foreach"
 
   import sys
   logger.info("JAX LOADED BEFORE INIT: %s", "jax" in sys.modules)

@@ -379,8 +379,17 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # ``components`` to restore when ``enable`` is set; maintained by
   # ``sync_compile_components``, not a user option.
   enabled_components: list[str] | None = None
+  # Last synchronized ``(optimizer_compile, trace_optimizer_step)`` values so
+  # subsequent ``__post_init__`` runs (e.g. after CLI override mutation) know
+  # which field changed.
+  _synced_optimizer_compile: str | None = field(
+      default=None, init=False, repr=False, compare=False
+  )
+  _synced_trace_optimizer_step: bool | None = field(
+      default=None, init=False, repr=False, compare=False
+  )
 
-  def apply_local_compile(self) -> None:
+  def apply(self) -> None:
     """No-op matching LocalCompileConfig; TPU lowers without inductor regions."""
 
   def apply_model_compile(
@@ -394,6 +403,45 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
         compile_config=self,
         parallelism_context=parallelism_context,
     )
+
+  def sync_optimizer_compile(self) -> None:
+    """Keeps ``optimizer_compile`` and ``trace_optimizer_step`` synchronized."""
+    if self._synced_optimizer_compile is None:
+      if (
+          self.optimizer_compile == "separate_graph"
+          and self.trace_optimizer_step
+      ):
+        raise ValueError(
+            "compile.trace_optimizer_step=True cannot be combined with "
+            "compile.optimizer_compile='separate_graph'."
+        )
+      if self.optimizer_compile == "in_graph":
+        self.trace_optimizer_step = True
+      elif self.trace_optimizer_step:
+        self.optimizer_compile = "in_graph"
+    else:
+      opt_changed = self.optimizer_compile != self._synced_optimizer_compile
+      trace_changed = (
+          self.trace_optimizer_step != self._synced_trace_optimizer_step
+      )
+      if opt_changed and not trace_changed:
+        self.trace_optimizer_step = self.optimizer_compile == "in_graph"
+      elif trace_changed and not opt_changed:
+        if self.trace_optimizer_step:
+          self.optimizer_compile = "in_graph"
+        elif self.optimizer_compile == "in_graph":
+          self.optimizer_compile = "eager"
+      elif opt_changed and trace_changed:
+        if (self.optimizer_compile == "in_graph") != bool(
+            self.trace_optimizer_step
+        ):
+          raise ValueError(
+              f"compile.trace_optimizer_step={self.trace_optimizer_step} "
+              "cannot be combined with "
+              f"compile.optimizer_compile={self.optimizer_compile!r}."
+          )
+    self._synced_optimizer_compile = self.optimizer_compile
+    self._synced_trace_optimizer_step = self.trace_optimizer_step
 
   def __post_init__(self) -> None:
     post_init = getattr(
@@ -412,15 +460,7 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
     sync_compile_components(self)
     # Keep TPU's optimizer_compile="in_graph" and upstream's
     # trace_optimizer_step (#5626) synchronized.
-    if self.optimizer_compile == "in_graph":
-      self.trace_optimizer_step = True
-    elif self.trace_optimizer_step:
-      if self.optimizer_compile == "separate_graph":
-        raise ValueError(
-            "compile.trace_optimizer_step=True cannot be combined with "
-            "compile.optimizer_compile='separate_graph'."
-        )
-      self.optimizer_compile = "in_graph"
+    self.sync_optimizer_compile()
 
 
 def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:

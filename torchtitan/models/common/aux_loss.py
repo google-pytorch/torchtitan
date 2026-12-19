@@ -306,6 +306,13 @@ def register_aux_loss_zero_hook(
     Same pattern as ``register_moe_load_balancing_hook``
     (:func:`torchtitan.models.common.moe.moe.register_moe_load_balancing_hook`).
     """
+    # Fork divergence from upstream pytorch/torchtitan: skip registering a step
+    # pre-hook when no AuxLoss modules exist so dense models don't crash
+    # TracedOptimizerStep.__init__ (which rejects optimizer pre-hooks).
+    if not any(
+        isinstance(module, AuxLoss) for part in model_parts for module in part.modules()
+    ):
+        return
     optimizers.register_step_pre_hook(
         lambda *args, **kwargs: _zero_aux_losses(model_parts)
     )

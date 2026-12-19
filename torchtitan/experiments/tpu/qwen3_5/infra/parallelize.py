@@ -201,6 +201,13 @@ def parallelize_qwen3_5(
       if not has_moe or per_block:
         apply_spmd_safe(layer)
 
+  def _compile_model_and_encoders(target: nn.Module) -> None:
+    apply_compile(target, effective_compile_config)
+    for encoder_fqn in getattr(target, "multimodal_encoder_fqns", ()):
+      encoder = getattr(target, encoder_fqn, None)
+      if encoder is not None:
+        apply_compile(encoder, effective_compile_config)
+
   should_skip_dp = skip_dp or parallelism.use_simple_fsdp
   if parallelism_context.cp_enabled:
     _parallelize_text_qwen3_5_with_cp(
@@ -214,7 +221,7 @@ def parallelize_qwen3_5(
         precision=precision,
     )
     if should_skip_dp:
-      apply_compile(model, effective_compile_config)
+      _compile_model_and_encoders(model)
   elif should_skip_dp:
     parallelize_without_fsdp(
         model,
@@ -222,7 +229,7 @@ def parallelize_qwen3_5(
         local_compile=effective_compile_config,
         activation_remat=effective_ac,
     )
-    apply_compile(model, effective_compile_config)
+    _compile_model_and_encoders(model)
   else:
     type(model).parallelize(
         model,  # pyrefly: ignore[bad-argument-type]

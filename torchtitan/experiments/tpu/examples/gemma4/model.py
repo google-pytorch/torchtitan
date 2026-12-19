@@ -744,7 +744,7 @@ class Gemma4Model(Decoder):
                     and max_context_length % block_size != 0
                 ):
                     logger.warning(
-                        f"training.max_context_length ({max_context_length}) is not divisible by "
+                        f"model.max_context_length ({max_context_length}) is not divisible by "
                         f"FlexInnerAttention block_size ({block_size})."
                     )
 

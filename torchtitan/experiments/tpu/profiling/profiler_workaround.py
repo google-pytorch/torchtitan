@@ -44,9 +44,10 @@ def _enter_torch_profiler(
 ) -> torchtitan_profiler.Profiler:
   """Enters the native PyTorch profiler and notes who records the steps."""
   result = _original_enter(self)
-  torch_profiler = getattr(self, "torch_profiler", None)
+  trace = getattr(self, "trace", None)
+  inner_profiler = getattr(trace, "_torch_profiler", None)
   step_marker.set_torch_profiler_records_steps(
-      bool(getattr(torch_profiler, "record_steps", False))
+      bool(getattr(inner_profiler, "record_steps", False))
   )
   return result
 
@@ -54,7 +55,7 @@ def _enter_torch_profiler(
 def custom_enter(self: torchtitan_profiler.Profiler) -> torchtitan_profiler.Profiler:
   """Patched __enter__ to redirect to custom TPU profilers if configured."""
   cfg = self._config
-  if not cfg.enable_profiling:
+  if cfg.trace is None:
     return _enter_torch_profiler(self)
 
   job_config = _global_job_config
@@ -84,12 +85,17 @@ def custom_enter(self: torchtitan_profiler.Profiler) -> torchtitan_profiler.Prof
       # Reset tpu_step_num to self._global_step to support .active() updates
       self.tpu_step_num = self._global_step
       self.tpu_tracing = False
-      self.torch_profiler = None  # Disable native PyTorch profiler
+      self.trace = None  # Disable native PyTorch profiler
       step_marker.set_torch_profiler_records_steps(False)
-      self.memory_profiler = self.build_memory_profiler(
-          global_step=self._global_step,
-          base_folder=self._base_folder,
-          leaf_folder=self._leaf_folder,
+      self.memory_snapshot = (
+          cfg.memory_snapshot.build(
+              global_step=self._global_step,
+              base_folder=self._base_folder,
+              leaf_folder=self._leaf_folder,
+              rank=torch.distributed.get_rank(),
+          )
+          if cfg.memory_snapshot is not None
+          else None
       )
       logger.info(
           "Custom TPU Profiler active (type: %s).",
@@ -104,29 +110,28 @@ def custom_step(self: torchtitan_profiler.Profiler) -> None:
   """Patched step to manually schedule JAX/XProf profiling cycles."""
   if self._patched_profiler:
     self.tpu_step_num += 1
-    cfg = self._config
-    if cfg.profile_freq == 0:
+    trace_cfg = self._config.trace
+    if trace_cfg is None or trace_cfg.freq == 0:
       return
-    cycle_step = self.tpu_step_num % cfg.profile_freq
-    wait = cfg.profile_freq - cfg.profiler_warmup - cfg.profiler_active
+    cycle_step = self.tpu_step_num % trace_cfg.freq
+    wait = trace_cfg.freq - trace_cfg.warmup - trace_cfg.active
 
-    if cycle_step == wait + cfg.profiler_warmup:
+    if cycle_step == wait + trace_cfg.warmup:
       if not self.tpu_tracing:
         self._patched_profiler.start()
         self.tpu_tracing = True
     elif (
         self.tpu_tracing
         and cycle_step
-        == (wait + cfg.profiler_warmup + cfg.profiler_active)
-        % cfg.profile_freq
+        == (wait + trace_cfg.warmup + trace_cfg.active) % trace_cfg.freq
     ):
       if self.tpu_tracing:
         self._patched_profiler.stop()
         self.tpu_tracing = False
 
-    # Also step the memory profiler if active
-    if self.memory_profiler is not None:
-      self.memory_profiler.step()
+    # Also step the memory snapshot profiler if active
+    if self.memory_snapshot is not None:
+      self.memory_snapshot.step()
   else:
     _original_step(self)
 
@@ -139,11 +144,10 @@ def custom_exit(
     if self.tpu_tracing:
       self._patched_profiler.stop()
       self.tpu_tracing = False
-    # Clean up memory profiler context if active
-    if self.memory_profiler is not None:
-      if isinstance(exc_val, torch.OutOfMemoryError):
-        self.memory_profiler.step(exit_ctx=True)
-      self.memory_profiler = None
+    # Clean up memory snapshot profiler context if active
+    if self.memory_snapshot is not None:
+      self.memory_snapshot.close(exc_val)
+      self.memory_snapshot = None
   else:
     step_marker.set_torch_profiler_records_steps(False)
     _original_exit(self, exc_type, exc_val, exc_tb)

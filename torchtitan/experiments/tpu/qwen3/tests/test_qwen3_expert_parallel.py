@@ -42,7 +42,7 @@ from torchtitan.experiments.tpu.qwen3.model import (
 )
 from torchtitan.experiments.tpu.tpu_job_config import TPUConfig
 from torchtitan.models.common.moe import MoE, RoutedExperts
-from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
+from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
 from torchtitan.models.qwen3.model import Qwen3Model
 
 # `update_from_config` needs the batch sizes (in samples) when an MoE layer
@@ -62,7 +62,7 @@ def _job_config(ep_degree: int = 1, **tpu_config_kwargs):
   return SimpleNamespace(
       parallelism=ParallelismConfig(expert_parallel_degree=ep_degree),
       tpu_config=TPUConfig(**tpu_config_kwargs),
-      training=TrainingConfig(max_context_length=128),
+      training=TrainingConfig(),
   )
 
 
@@ -120,7 +120,6 @@ def _first_difference(actual: str, expected: str) -> str:
 def _upstream_update(model_config, job_config):
   """`model_config` updated by upstream's `update_from_config` alone (main)."""
   reference = copy.deepcopy(model_config)
-  reference.set_sharding_(job_config.parallelism)
   return reference
 
 

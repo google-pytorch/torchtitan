@@ -255,7 +255,7 @@ class TPUTrainer(torchtitan.trainer.Trainer):
 
       if job_config.model is not None:
         set_global_vocab_size(job_config.loss, job_config.model)
-        # Recipes may set training.max_context_length or the model after
+        # Recipes may set model.max_context_length or the model after
         # construction, past the config's own alignment.
         tpu_job_config_module.align_model_context_length(job_config)
     model_config = getattr(job_config, "model", None)
@@ -346,23 +346,6 @@ def _apply_flux_img_size(
       f"--flux.img_size={img_size}: max_context_length="
       f"{train_config.model.max_context_length}"
   )
-
-
-def _maybe_enable_min_cost_redistribute(
-    stack: contextlib.ExitStack, parallelism
-) -> None:
-  """Switches DTensor to the min-cost redistribution planner, if requested."""
-  if not parallelism.enable_min_cost_redistribute:
-    return
-
-  from torch.distributed.tensor._redistribute import (  # pylint: disable=g-import-not-at-top
-      _gen_transform_infos,
-      use_min_cost_redistribution_plan,
-  )
-
-  stack.enter_context(use_min_cost_redistribution_plan(True))
-  _gen_transform_infos.cache_clear()
-  logger.info("Using DTensor min-cost (graph-based) redistribution planner.")
 
 
 def start_trainer(

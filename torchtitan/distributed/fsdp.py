@@ -100,9 +100,15 @@ def linear_param_shard_placements(
                 continue
         elif not isinstance(child, nn.Linear) or getattr(child, "num_linears", 1) == 1:
             continue
-        weight = cast(nn.Parameter, child.weight)
+        # Fork divergence from upstream pytorch/torchtitan: read `_parameters`
+        # rather than `child.weight`. The TPU layer stacks leave Linear shells
+        # without parameters, and attribute access on a SimpleFSDP-wrapped
+        # module would all-gather the weight.
+        weight = cast(nn.Parameter | None, child._parameters.get("weight"))
+        if weight is None:
+            continue
         placements[weight] = Shard(weight.ndim - 2)
-        if (bias := getattr(child, "bias", None)) is not None:
+        if (bias := child._parameters.get("bias")) is not None:
             placements[bias] = Shard(bias.ndim - 1)
     return placements
 
@@ -296,8 +302,14 @@ def disable_fsdp_gradient_division(model: nn.Module) -> None:
     Args:
         model: The model containing FSDP-wrapped or Replicate-wrapped modules
     """
+    # Fork divergence from upstream pytorch/torchtitan: the `premul_sum`
+    # reduction type is not supported on non-CUDA devices (e.g., TPU), so force
+    # post-multiply sum reduction via `set_force_sum_reduction_for_comms(True)`.
+    device = next(model.parameters()).device
     for module in model.modules():
         if isinstance(module, FSDPModule):
+            if device.type != "cuda":
+                module.set_force_sum_reduction_for_comms(True)
             module.set_gradient_divide_factor(1.0)
 
 

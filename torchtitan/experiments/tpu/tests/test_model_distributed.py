@@ -51,8 +51,6 @@ def _run_model_distributed(
 
   assert train_config.model is not None
   model_args = train_config.model
-  if hasattr(model_args, "set_sharding_"):
-    model_args.set_sharding_(train_config.parallelism)
   torchtitan.trainer.prepare_model_config(train_config)
 
   parallelism_config = train_config.parallelism
@@ -68,11 +66,11 @@ def _run_model_distributed(
   )
 
   # Initializing model consistently with the way TorchTitan does it.
-  logging.info("Initializing model with dtype %s", train_config.training.dtype)
+  logging.info("Initializing model with dtype %s", train_config.precision.dtype)
   with (
       torch.device("meta"),
       utils.set_default_dtype(
-          torchtitan.config.TORCH_DTYPE_MAP[train_config.training.dtype]
+          torchtitan.config.TORCH_DTYPE_MAP[train_config.precision.dtype]
       ),
   ):
     model = model_args.build()

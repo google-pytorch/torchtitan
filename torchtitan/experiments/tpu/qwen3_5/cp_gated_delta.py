@@ -78,7 +78,7 @@ from torchtitan.models.common.linear import (
     Linear,
     RowParallelLinear,
 )
-from torchtitan.models.qwen3_5.gdn import GatedDeltaNet
+from torchtitan.models.common.attention.gdn import GDN as GatedDeltaNet
 from torchtitan.models.base.module import Module
 
 __all__ = [

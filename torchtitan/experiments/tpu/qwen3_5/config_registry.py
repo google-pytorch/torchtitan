@@ -58,7 +58,7 @@ from torchtitan.experiments.tpu.tpu_job_config import (
     TpuTrainerCompileConfig,
 )
 from torchtitan.components.optim import Optim
-from torchtitan.models.common.attention import BaseAttention
+from torchtitan.models.common.attention import Attention as BaseAttention
 from torchtitan.models.common.moe import MoE
 
 _TPU_MOE_CONVERTERS = [
@@ -673,7 +673,7 @@ def qwen35_moe_397b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
   cfg.precision.dtype = "bfloat16"
   cfg.precision.param_dtype = "bfloat16"
   cfg.precision.reduce_dtype = "bfloat16"
-  cfg.training.max_context_length = 8192
+  cfg.model.max_context_length = 8192
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 3 * 8192
   _enable_pallas_cross_entropy(cfg)
   for _, experts, _, _ in cfg.model.traverse(
@@ -804,11 +804,11 @@ def _split_tokamax_benchmark_for_cp(cp: int) -> TpuGraphTrainer.Config:
   data-parallel rank's tokens, so the per-rank budget is scaled by ``cp``),
   where CP pays off; Splash's document-aware block skipping is off, as KV
   all-gather CP cannot use it and at long context it costs more than it saves.
-  Longer contexts set ``--training.max_context_length`` (and, from 64K,
+  Longer contexts set ``--model.max_context_length`` (and, from 64K,
   ``--splash_attention_kernel.no-sa_use_fused_bwd_kernel``).
   """
   cfg = qwen35_moe_35b_split_tokamax_benchmark()
-  cfg.training.max_context_length = 32768
+  cfg.model.max_context_length = 32768
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 65536 * cp
   cfg.splash_attention_kernel.sa_use_document_aware_block_skipping = False
   return cfg
@@ -851,7 +851,7 @@ def _397b_64k_cp(
   1 and 7.4% at step 40). Use it for benchmarks only, not for training.
   """
   cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()
-  cfg.training.max_context_length = 65536
+  cfg.model.max_context_length = 65536
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 65536
   # Tokamax Splash with all 16 query heads per KV head (32 / 2) stacked into
   # one tile: a 128-row Q block becomes a 2,048-row MXU tile. Tokamax supports
@@ -921,7 +921,7 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   requires bounded-capacity overflow chunking).
   """
   cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()
-  cfg.training.max_context_length = 4096
+  cfg.model.max_context_length = 4096
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 8192
   _configure_397b_tokamax_splash(cfg)
   cfg.parallelism.expert_parallel_degree = 16

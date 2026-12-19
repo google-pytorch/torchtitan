@@ -1,6 +1,6 @@
 """Activation-checkpoint (remat) policies for the TPU lane."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any
 
 from torchtitan.distributed.activation_remat import (
@@ -25,7 +25,14 @@ def tpu_selective_ac_config(ac_config: Any) -> Any:
   """Return ``ac_config`` as a ``TPUSelectiveACConfig`` if it is a default policy."""
   if type(ac_config) is not DefaultActivationRematConfig:
     return ac_config
-  return TPUSelectiveACConfig()
+  target_fields = {f.name for f in fields(TPUSelectiveACConfig)}
+  return TPUSelectiveACConfig(
+      **{
+          f.name: getattr(ac_config, f.name)
+          for f in fields(ac_config)
+          if f.name in target_fields
+      }
+  )
 
 
 @dataclass(kw_only=True, slots=True)

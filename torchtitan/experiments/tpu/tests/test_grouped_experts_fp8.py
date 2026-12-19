@@ -8,7 +8,7 @@ import spmd_types as spmd
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
 from torchtitan.models.common.decoder_sharding import dense_param_placement
 from torchtitan.models.common.moe import GroupedExperts
-from torchtitan.models.common.moe_sharding import expert_param_placement_sparse
+from torchtitan.models.common.moe.sharding import expert_param_placement_sparse
 from torchtitan.models.base.sharding import ShardingConfig
 
 

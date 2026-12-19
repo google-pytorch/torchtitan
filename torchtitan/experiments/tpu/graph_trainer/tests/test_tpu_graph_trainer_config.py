@@ -1404,7 +1404,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         "patterns that select no parameter of the built model",
     )
 
-    reduce_dtype = TORCH_DTYPE_MAP[config.training.mixed_precision_reduce]
+    reduce_dtype = TORCH_DTYPE_MAP[config.precision.reduce_dtype]
     element_size = torch.finfo(reduce_dtype).bits // 8
     input_bytes = {
         name: parameters[name].numel() * element_size
@@ -1533,7 +1533,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       )
       self.assertEqual(config.libtpu_init_flags["xla_tpu_dvfs_p_state"], "7")
       # Each layer's gradients reduce-scatter in bf16 inside its own executable.
-      self.assertEqual(config.training.mixed_precision_reduce, "bfloat16")
+      self.assertEqual(config.precision.reduce_dtype, "bfloat16")
     else:
       # TPU v6e: the TPU7x-sized expert tiles need more than v6e's 32 MiB
       # default scoped VMEM (58 MiB in W2's forward), and nothing else.
@@ -1603,7 +1603,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
   # turns its switches on in both, and adds them here.
   _DSV3_SCAN_EP_SWITCHES = {
       "compile.use_scan_layers": True,
-      "training.mixed_precision_reduce": "bfloat16",
+      "precision.reduce_dtype": "bfloat16",
       "optim.optimizer.implementation": "fused_opt_states_bf16",
       "tpu_config.ep_transport": "ring_of_experts",
       "tpu_config.ep_capacity_factor": 2.0,
@@ -4002,7 +4002,7 @@ class InstallTpuParallelizeTest(absltest.TestCase):
           training=cfg.training,
           parallelism=cfg.parallelism,
           compile_config=cfg.compile,
-          ac_config=cfg.activation_checkpoint,
+          ac_config=cfg.activation_remat,
           dump_folder="",
       )
     self.assertIs(out, model)
@@ -4025,7 +4025,7 @@ class InstallTpuParallelizeTest(absltest.TestCase):
           training=cfg.training,
           parallelism=cfg.parallelism,
           compile_config=cfg.compile,
-          ac_config=cfg.activation_checkpoint,
+          ac_config=cfg.activation_remat,
           dump_folder="",
       )
     self.assertIs(out, model)

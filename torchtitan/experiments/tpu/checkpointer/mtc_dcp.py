@@ -50,7 +50,7 @@ from torchtitan.experiments.tpu.checkpointer.time_block import TimeBlock
 from torchtitan.experiments.tpu.distributed import cloud_distributed_utils
 from torchtitan.observability import structured_logger as sl
 from torchtitan.models.base import state_dict_adapter
-from torchtitan.tools.utils import GarbageCollection
+from torchtitan.tools.garbage_collector import GarbageCollector as GarbageCollection
 
 logger = logging.getLogger(__name__)
 
@@ -360,12 +360,11 @@ class MTCCheckpointManager(ckpt_dcp.CheckpointManager):
     )
     super().__init__(
         config=sanitized_config,
-        dataloader=dataloader,
         model_parts=model_parts,
         optimizers=optimizers,
         lr_schedulers=lr_schedulers,
         ema=ema,
-        states=states,
+        extra_states=states,
         sd_adapter=sd_adapter,
         base_folder="",
     )
@@ -1010,7 +1009,7 @@ def build_trainer_mtc_checkpointer(trainer: Any) -> MTCCheckpointManager:
         dp_world_size=dp_degree,
         dp_rank=dp_rank,
         tokenizer=trainer.tokenizer,
-        max_context_length=config.training.max_context_length,
+        max_context_length=config.model.max_context_length,
         num_tokens_per_microbatch=config.training.num_tokens_per_microbatch_per_dp_rank,
     )
     trainer.dataloader = new_dl

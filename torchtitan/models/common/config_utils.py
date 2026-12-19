@@ -25,7 +25,6 @@ from torchtitan.models.common.attention import (
     GQAttention,
     InnerAttention,
     QKVLinear,
-    ScaledDotProductInnerAttention,
     VarlenInnerAttention,
 )
 from torchtitan.models.common.decoder import Decoder
@@ -136,6 +135,12 @@ def get_attention_config(
     backend.
     """
     if backend == "sdpa":
+        # Fork divergence: upstream removed ScaledDotProductInnerAttention from
+        # models.common.attention; TPU lane keeps it under experiments/tpu.
+        from torchtitan.experiments.tpu.components.attention import (
+            ScaledDotProductInnerAttention,
+        )
+
         return ScaledDotProductInnerAttention.Config()
     elif backend == "flex":
         return FlexInnerAttention.Config()

@@ -217,7 +217,7 @@ class TPUGrainDataLoader(GrainDataLoader):
             dataset=_text_dataset(config.dataset, config.dataset_path)
         )
       else:
-        from torchtitan.models.flux.flux_datasets import (  # pylint: disable=g-import-not-at-top
+        from torchtitan.models.flux.data import (  # pylint: disable=g-import-not-at-top
             DATASETS as FLUX_DATASETS,
             FluxSampleProcessor,
         )

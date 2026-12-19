@@ -699,33 +699,28 @@ class WorkaroundsTest(parameterized.TestCase):
     self.assertIs(cp_attention._wait(act), x)
     act.wait.assert_called_once_with()
 
-  @absltest.skip("Upstream #5296 replaced op-level SelectiveAC with torch_remat regions")
   def test_tpu_selective_ac_recomputes_saved_collectives(self):
-    """TPUSelectiveAC is core SelectiveAC minus the collectives core saves."""
-    from torchtitan.distributed.activation_remat import FullActivationRematConfig, DefaultActivationRematConfig
+    """TPUSelectiveACConfig mirrors DefaultActivationRematConfig regions."""
+    from torchtitan.distributed.activation_remat import (
+        DefaultActivationRematConfig,
+        FullActivationRematConfig,
+    )
     from torchtitan.experiments.tpu.components.activation_checkpoint import (
         TPUSelectiveAC,
         tpu_selective_ac_config,
     )
 
-    c10d = torch.ops._c10d_functional
-    collectives = {
-        c10d.all_to_all_single.default,
-        c10d.reduce_scatter_tensor.default,
-    }
-    core_ops = DefaultActivationRematConfig().build().get_save_ops()
-    self.assertLessEqual(collectives, core_ops)
-    self.assertEqual(
-        TPUSelectiveAC.Config().build().get_save_ops(), core_ops - collectives
-    )
+    core = DefaultActivationRematConfig()
+    tpu_cfg = TPUSelectiveAC.Config()
+    self.assertEqual(tpu_cfg.save_regions, core.save_regions)
+    self.assertEqual(tpu_cfg.recompute_regions, core.recompute_regions)
 
-    # CP parallelize functions switch plain SelectiveAC (keeping its fields)
-    # and leave every other AC config alone.
-    selective = DefaultActivationRematConfig(preserve_rng_state=True)
+    # CP parallelize functions switch plain DefaultActivationRematConfig
+    # (keeping its fields) and leave every other AC config alone.
+    selective = DefaultActivationRematConfig(determinism_check="none")
     switched = tpu_selective_ac_config(selective)
     self.assertIs(type(switched), TPUSelectiveAC.Config)
-    self.assertTrue(switched.preserve_rng_state)
-    self.assertIsInstance(switched.build(), TPUSelectiveAC)
+    self.assertEqual(switched.determinism_check, "none")
     for other in (None, FullActivationRematConfig(), switched):
       self.assertIs(tpu_selective_ac_config(other), other)
 

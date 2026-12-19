@@ -22,8 +22,8 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     PARAMETER_GRADIENT_FQNS_META,
 )
 from torchtitan.experiments.graph_trainer.fsdp_patterns import (
-    _fsdp_param_fqns,
     find_fsdp_reduce_grad_input,
+    fsdp_param_fqns as _fsdp_param_fqns,
     is_all_gather_into_tensor,
 )
 from torchtitan.experiments.graph_trainer.fsdp_passes import (

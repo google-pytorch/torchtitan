@@ -635,7 +635,7 @@ class TpuGraphTrainerDistributedTest(
           data_parallel_shard_degree=-1,
           tensor_parallel_degree=1,
           args=[
-              "--training.max_context_length=256",
+              "--model.max_context_length=256",
               "--training.num_tokens_per_microbatch_per_dp_rank=1024",
           ],
       ),
@@ -784,7 +784,7 @@ class TpuGraphTrainerDistributedTest(
               config="graph_trainer_llama3_debugmodel",
               strategy=strategy,
               args=[
-                  "--training.max_context_length=256",
+                  "--model.max_context_length=256",
                   "--training.num_tokens_per_microbatch_per_dp_rank=1024",
               ],
           )
@@ -827,7 +827,7 @@ class TpuGraphTrainerDistributedTest(
               start_scan_from_loop=True,
               args=[
                   "--splash_attention_kernel.use_splash_attention_kernel",
-                  "--training.max_context_length=256",
+                  "--model.max_context_length=256",
                   "--training.num_tokens_per_microbatch_per_dp_rank=1024",
               ],
           )
@@ -844,7 +844,7 @@ class TpuGraphTrainerDistributedTest(
               strategy=strategy,
               loss_rtol=_MOE_LOSS_RTOL,
               args=[
-                  "--training.max_context_length=256",
+                  "--model.max_context_length=256",
                   "--training.num_tokens_per_microbatch_per_dp_rank=1024",
               ],
           )
@@ -862,7 +862,7 @@ class TpuGraphTrainerDistributedTest(
               strategy=strategy,
               loss_rtol=_MOE_LOSS_RTOL,
               args=[
-                  "--training.max_context_length=256",
+                  "--model.max_context_length=256",
                   "--training.num_tokens_per_microbatch_per_dp_rank=1024",
                   "--parallelism.expert_parallel_degree=2",
               ],
@@ -884,7 +884,7 @@ class TpuGraphTrainerDistributedTest(
               start_scan_from_loop=True,
               args=[
                   "--splash_attention_kernel.use_splash_attention_kernel",
-                  "--training.max_context_length=256",
+                  "--model.max_context_length=256",
                   "--training.num_tokens_per_microbatch_per_dp_rank=1024",
                   "--parallelism.expert_parallel_degree=2",
               ],
@@ -958,7 +958,8 @@ class TpuGraphTrainerDistributedTest(
     self.assertEmpty(weights["loop"][2]["stacks"])
     for name, stack in stacks.items():
       with self.subTest(stack=name):
-        self.assertEqual(stack["mesh_dim_names"][-1], "fsdp")
+        expected_fsdp_axis = "dp_shard_cp" if cp_degree > 1 else "dp_shard"
+        self.assertEqual(stack["mesh_dim_names"][-1], expected_fsdp_axis)
         self.assertEqual(stack["mesh_shape"][-1], fsdp_degree)
         dim = stack["shard_dims"][-1]
         if dim is not None:
@@ -1296,7 +1297,7 @@ class TpuGraphTrainerDistributedTest(
     common = [
         "--training.steps=3",
         # The fused route-score backward needs BF16 expert outputs.
-        "--training.mixed_precision_param=bfloat16",
+        "--precision.param_dtype=bfloat16",
     ]
     ep2_args = _QWEN35_MOE_EP2 + [
         "--parallelism.enable_tpu_topo_mesh",
@@ -1465,7 +1466,7 @@ class TpuGraphTrainerDistributedTest(
               "graph_trainer_deepseek_v3_debugmodel_tokamax_scan",
           )
           + [
-              "--training.max_context_length=256",
+              "--model.max_context_length=256",
               "--training.num_tokens_per_microbatch_per_dp_rank=1024",
           ]
           + extra_args,

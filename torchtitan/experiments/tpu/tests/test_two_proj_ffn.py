@@ -304,6 +304,21 @@ def test_single_proj_packed_ffn_matches_upstream():
   for key, value in upstream_state.items():
     torch.testing.assert_close(fp8_state[key], value, rtol=0, atol=0)
 
+  # The forward calls the w13 module, so TpuFp8Linear.forward (the FP8 GEMM)
+  # is not bypassed by an F.linear on its weight. Its Pallas kernel needs a
+  # TPU, so a plain linear stands in for it and counts the calls.
+  w13_calls = []
+
+  def w13_forward(x: torch.Tensor) -> torch.Tensor:
+    w13_calls.append(x)
+    return torch.nn.functional.linear(x, fp8.w13.weight)
+
+  fp8.w13.forward = w13_forward
+  x = torch.randn(2, 3, DIM)
+  torch.testing.assert_close(fp8(x), upstream(x), atol=1e-4, rtol=1e-4)
+  assert len(w13_calls) == 1
+
+
 def test_graph_trainer_packs_only_non_scan_zero3_without_tp():
   def converted(*, reshard: str, use_scan: bool = False, tp: int = 1):
     cfg = graph_trainer_qwen3_debugmodel()

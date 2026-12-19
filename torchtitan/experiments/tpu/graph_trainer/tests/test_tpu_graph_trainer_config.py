@@ -130,6 +130,7 @@ from torchtitan.experiments.tpu.overrides.discarded_token_counter import (
     TpuDiscardedTokenCounterMoE,
     TpuDiscardedTokenCounterRouter,
 )
+from torchtitan.experiments.tpu.components.ffn import TpuSingleProjPackedFeedForward
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
 from torchtitan.experiments.tpu.components.qkv import TpuPackedQKVLinear
 from torchtitan.experiments.tpu.deepseek_v3 import (
@@ -172,6 +173,7 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuRoutedExperts,
 )
 from torchtitan.models.common import ComplexRoPE, Linear
+from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.moe import MoE, MoELoadBalanceAuxLoss
 from torchtitan.models.llama3.config_registry import (
     model_registry as llama3_model_registry,
@@ -1747,6 +1749,23 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
 
     bf16 = linears(bf16_recipe)
     fp8 = linears(f"{bf16_recipe}_fp8_linears")
+
+    # Every dense-layer and shared-expert FFN runs its FP8 w13 as one packed
+    # projection (upstream's stacked FeedForward cannot build it).
+    def ffns(recipe: str) -> dict[str, type]:
+      config = getattr(deepseek_v3_config_registry, recipe)()
+      assert config.model is not None
+      return {
+          fqn: type(ffn)
+          for fqn, ffn, _, _ in config.model.traverse(FeedForward.Config)
+      }
+
+    bf16_ffns = ffns(bf16_recipe)
+    fp8_ffns = ffns(f"{bf16_recipe}_fp8_linears")
+    self.assertTrue(any(fqn.endswith(".shared_experts") for fqn in fp8_ffns))
+    self.assertEqual(fp8_ffns.keys(), bf16_ffns.keys())
+    for fqn, ffn_type in fp8_ffns.items():
+      self.assertIs(ffn_type, TpuSingleProjPackedFeedForward.Config, fqn)
 
     self.assertFalse(
         any(isinstance(linear, TpuFp8Linear.Config) for linear in bf16.values())

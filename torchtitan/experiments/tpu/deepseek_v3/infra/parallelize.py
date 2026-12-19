@@ -107,6 +107,18 @@ def parallelize_deepseekv3(
     The parallelized model.
   """
   del kwargs  # Unused.
+  # Imported here: the deepseek_v32 package imports this one.
+  from torchtitan.experiments.tpu.deepseek_v32.model import IndexerLoss  # pylint: disable=g-import-not-at-top
+
+  if parallel_dims.tp_enabled and any(
+      isinstance(m, IndexerLoss) for m in model.modules()
+  ):
+    # Its KL target sums MLA's attention over all heads, and a TP rank holds
+    # only n_heads / tp of them (colwise wq_b / wkv_b).
+    raise NotImplementedError(
+        "DeepSeek-V3.2's indexer_loss does not support tensor parallelism; "
+        "set parallelism.tensor_parallel_degree=1 or indexer_loss=None."
+    )
   effective_compile_config = compile_config
   if compile_config.enable and hasattr(model, "layers"):
     from torchtitan.models.common.moe import MoE  # pylint: disable=g-import-not-at-top

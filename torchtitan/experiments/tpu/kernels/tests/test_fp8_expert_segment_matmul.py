@@ -1,12 +1,15 @@
 """Accelerator tests for the FP8 expert grouped matmuls."""
 
 import contextlib
+import types
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 import numpy as np
+from tokamax._src.ops.gmm_v2 import gmm_v2 as tokamax_gmm_v2
 import torch
 import torch.nn.functional as F
 from torchtitan.experiments.tpu.testing import base_device_test
@@ -1042,6 +1045,52 @@ class Fp8ExpertSegmentMatmulTest(base_device_test.BaseAcceleratorDeviceTest):
         self.assertLessEqual(int((got_codes - want_codes).abs().max()), 1)
         self.assertTrue(bool((got_codes[3] == 0).all()))
 
+
+
+class Fp8FusedLhsTileInfoTest(absltest.TestCase):
+    """Pure-logic tests for `_fused_lhs_tile_info` VMEM headroom planning."""
+
+    def test_fused_lhs_tile_info_leaves_vmem_headroom(self):
+        fake_tpu7x = types.SimpleNamespace(
+            generation=7,
+            vmem_capacity_bytes=64 << 20,
+            num_lanes=128,
+            mxu_column_size=256,
+            is_matmul_supported=lambda a, b: True,
+        )
+        req = tokamax_gmm_v2.TilingRequest(
+            dims=tokamax_gmm_v2.Dimensions(
+                size_m=262144,
+                size_k=7168,
+                size_n=4096,
+                size_group=8,
+                size_lhs_group=1,
+                size_lhs_sublane=8,
+            ),
+            lhs_cfgs=tokamax_gmm_v2.InputConfigs(
+                dtype=jnp.dtype(jnp.bfloat16),
+                quant_dtype=jnp.dtype(jnp.float8_e4m3fn),
+                quant_block_size=512,
+                has_bias=False,
+                has_scale=False,
+                is_transposed=False,
+            ),
+            rhs_cfgs=tokamax_gmm_v2.InputConfigs(
+                dtype=jnp.dtype(jnp.float8_e4m3fn),
+                quant_dtype=None,
+                quant_block_size=7168,
+                has_bias=False,
+                has_scale=True,
+                is_transposed=False,
+            ),
+            vmem_limit_bytes=int(0.9 * (64 << 20)),
+        )
+        with mock.patch.object(
+            tokamax_gmm_v2.pltpu, "get_tpu_info", return_value=fake_tpu7x
+        ):
+            tiles = fp8_esm._fused_lhs_tile_info(req)
+        self.assertEqual((tiles.tile_m, tiles.tile_k, tiles.tile_n), (256, 7168, 2048))
+        self.assertEqual(tiles.lhs_buffer_count, 2)
 
 if __name__ == "__main__":
     absltest.main()

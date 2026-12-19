@@ -31,6 +31,8 @@ from torch.utils.checkpoint import (
 from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INDEXER_MASK,
     ATTENTION_INNER_ATTENTION,
+    GATED_DELTA_CORE,
+    GATED_DELTA_IN_PROJ,
     LAYER_OUTPUT,
     MOE_EXPERT_COUNTS,
     MOE_ROE_ROUTING,
@@ -49,12 +51,18 @@ __all__ = [
 SCAN_SAVE_REGIONS = frozenset({
     ATTENTION_INDEXER_MASK,
     ATTENTION_INNER_ATTENTION,
+    GATED_DELTA_CORE,
+    GATED_DELTA_IN_PROJ,
     LAYER_OUTPUT,
     MOE_ROUTING,
     MOE_ROE_ROUTING,
 })
 # The ones only the scan body marks, so the unrolled policy does not know them.
-SCAN_ONLY_SAVE_REGIONS = frozenset({LAYER_OUTPUT})
+SCAN_ONLY_SAVE_REGIONS = frozenset({
+    GATED_DELTA_CORE,
+    GATED_DELTA_IN_PROJ,
+    LAYER_OUTPUT,
+})
 # The ones a model may leave out of the body on purpose: DeepSeek-V3.2 builds
 # no top-k mask when its sequences fit in the top-k, and runs as V3.
 _OPTIONAL_SAVE_REGIONS = frozenset({ATTENTION_INDEXER_MASK})

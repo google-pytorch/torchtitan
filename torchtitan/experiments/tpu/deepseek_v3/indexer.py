@@ -421,7 +421,6 @@ class DeepSeekV32Attention(Attention):
     # Imported here: the kernel module needs torch_tpu.
     from torchtitan.experiments.tpu.kernels.mla_attention import (  # pylint: disable=g-import-not-at-top
         mla_attention,
-        pack_mask_bits,
     )
 
     q, kv, k_pe, cos, sin, segment_ids = mla_kernel_inputs(
@@ -429,13 +428,7 @@ class DeepSeekV32Attention(Attention):
     )
     mask_bits = None
     if sparse:
-      score = index_scores(*self.indexer(x, q_latent, positions))
-      allowed = allowed_keys(score.shape[-1], segment_ids, score.device)
-      mask = self.indexer.topk_mask(score, allowed)
-      # `compile.save_regions attention.indexer_mask` keeps these bits for the
-      # backward, which then does not recompute the indexer.
-      with annotate_region(ATTENTION_INDEXER_MASK):
-        mask_bits = pack_mask_bits(mask)
+      mask_bits = self._topk_mask_bits(x, q_latent, positions, segment_ids)
     # The Pallas op has no spmd_types rule: run it unchecked, as
     # TpuMLAAttention.forward does.
     with spmd.no_typecheck():
@@ -443,6 +436,31 @@ class DeepSeekV32Attention(Attention):
           q, kv, k_pe, cos, sin, segment_ids, scale=self.softmax_scale,
           mask_bits=mask_bits,
       )
+
+  def _topk_mask_bits(
+      self,
+      x: torch.Tensor,
+      q_latent: torch.Tensor,
+      positions: torch.Tensor | None,
+      segment_ids: torch.Tensor,
+  ) -> torch.Tensor:
+    """The top-k mask, packed for the MLA kernel.
+
+    A fused indexer kernel that emits the packed bits directly would replace
+    this method.
+    """
+    # Imported here: the kernel module needs torch_tpu.
+    from torchtitan.experiments.tpu.kernels.mla_attention import (  # pylint: disable=g-import-not-at-top
+        pack_mask_bits,
+    )
+
+    score = index_scores(*self.indexer(x, q_latent, positions))
+    allowed = allowed_keys(score.shape[-1], segment_ids, score.device)
+    mask = self.indexer.topk_mask(score, allowed)
+    # `compile.save_regions attention.indexer_mask` keeps these bits for the
+    # backward, which then does not recompute the indexer.
+    with annotate_region(ATTENTION_INDEXER_MASK):
+      return pack_mask_bits(mask)
 
   def _sparse_attention(
       self,

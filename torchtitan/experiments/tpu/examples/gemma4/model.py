@@ -660,10 +660,10 @@ class Gemma4Model(Decoder):
     """Gemma4 text decoder model supporting hybrid sliding/global attention and dense/MoE blocks."""
 
     @classmethod
-    def _register_optimizer_hooks(cls, optimizers, model_parts, parallel_dims) -> None:
+    def _register_optimizer_hooks(cls, optimizers, model_parts, parallelism_context) -> None:
         from torchtitan.models.common.moe import register_moe_load_balancing_hook
 
-        register_moe_load_balancing_hook(optimizers, model_parts, parallel_dims)
+        register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
 
     def parallelize(self, **kwargs):
         from .infra.parallelize import parallelize_gemma4

@@ -496,6 +496,27 @@ class TrainDistributedTest(
               "--training.num_tokens_per_microbatch_per_dp_rank=1024",
           ],
       ),
+      # Exercises parallelize_muse_glimmer's per-layer apply_compile path
+      # (compile.enable=True, components=["model"], mode="layer").
+      dict(
+          testcase_name="muse_glimmer_simplefsdp_compile",
+          module="torchtitan.experiments.tpu.muse_glimmer",
+          config="muse_glimmer_debugmodel",
+          data_parallel_shard_degree=-1,
+          tensor_parallel_degree=1,
+          enable_compile=True,
+          args=[
+              "--parallelism.use_simple_fsdp",
+              "--compile.components",
+              "model",
+              "--training.max_context_length=256",
+              "--training.num_tokens_per_microbatch_per_dp_rank=1024",
+          ],
+          skip_devices=[
+              device_type.AcceleratorDeviceType.CPU,
+              device_type.AcceleratorDeviceType.CUDA,
+          ],
+      ),
       # Splash / tokamax on the sliding-window (LocalMask) and global layers.
       # Context 512 (one 512 splash block) is 4x the 128-token window, and the
       # packed C4 batches exercise document masking.

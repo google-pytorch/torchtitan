@@ -27,11 +27,17 @@ import logging
 from dataclasses import dataclass, field, replace
 
 import torch
+import spmd_types as spmd
 import torch.nn.functional as F
 import torch.utils.checkpoint
 
 from torchtitan.config.configurable import Configurable
 from torchtitan.config.override import override
+from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.distributed.spmd_types import (
+    spmd_dense_sp_enabled,
+    spmd_mesh_group,
+)
 from torchtitan.experiments.tpu.components import unflatten_shim
 
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.

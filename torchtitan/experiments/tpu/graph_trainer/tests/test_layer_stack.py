@@ -32,7 +32,7 @@ from torchtitan.components.optim.optimizer import OptimizersContainer
 from torchtitan.experiments.tpu.components.optim import default_adamw
 from torchtitan.config import apply_overrides, derive, OverrideConfig, PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed import ParallelDims
+from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.common_utils import (
     apply_simple_fsdp,
     disable_inplace_wgrad_accum,
@@ -203,7 +203,7 @@ def _build(
     ``segment_lengths`` is passed to the stacking converter, see
     ``with_tpu_stacked_layers``.
     """
-    parallel_dims = ParallelDims(
+    parallelism_context = ParallelismContext(
         dp_replicate=1,
         dp_shard=world_size,
         cp=1,
@@ -235,7 +235,7 @@ def _build(
             holder._fsdp_shard_dim = holder.plan_shard_dims(world_size)  # pylint: disable=protected-access
     model = apply_simple_fsdp(
         model,
-        parallelism_context=parallel_dims,
+        parallelism_context=parallelism_context,
         precision=precision,
     )
     if flatten:
@@ -704,7 +704,7 @@ class TestLayerStack(unittest.TestCase):
         """EP > 1 on a stacked model without routed-expert stacks must fail loudly."""
         with torch.device("meta"):
             model = with_tpu_stacked_layers(_config(), use_scan=False).build()
-        parallel_dims = ParallelDims(
+        parallelism_context = ParallelismContext(
             dp_replicate=1,
             dp_shard=2,
             cp=1,
@@ -718,7 +718,7 @@ class TestLayerStack(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "moe\\.routed_experts\\."):
             shard_expert_stacks(
-                model, parallel_dims=parallel_dims, training=training
+                model, parallelism_context=parallelism_context, training=training
             )
 
 
@@ -1273,7 +1273,7 @@ class TestDeepSeekV3(unittest.TestCase):
                 if layer.moe_enabled:
                     layer.moe.expert_bias_E.normal_()
         tokens = torch.randint(0, source.config.vocab_size, (TOKENS,))
-        parallel_dims = ParallelDims(
+        parallelism_context = ParallelismContext(
             dp_replicate=1, dp_shard=1, cp=1, tp=1, pp=1, ep=1, world_size=1
         )
 
@@ -1286,7 +1286,7 @@ class TestDeepSeekV3(unittest.TestCase):
             output.sum().backward()
             counts = [moe.router.tokens_per_expert_E.clone() for moe in moes(model)]
             optimizers = OptimizersContainer(default_adamw(), model_parts=[model])
-            register_moe_load_balancing_hook(optimizers, [model], parallel_dims)
+            register_moe_load_balancing_hook(optimizers, [model], parallelism_context)
             optimizers.step()
             bias = [moe.expert_bias_E.clone() for moe in moes(model)]
             return output, counts, bias
@@ -1484,7 +1484,8 @@ class TestPrequantizedScanBody(unittest.TestCase):
         stack = self._stack()
         seen = {}
 
-        def quantize(shard, all_gather):
+        def quantize(shard, all_gather, reduce_amax=None):
+            del all_gather, reduce_amax
             seen["shard"] = shard
             return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
 
@@ -1492,7 +1493,7 @@ class TestPrequantizedScanBody(unittest.TestCase):
             seen["params"] = params
             return carry + 1
 
-        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize)]
+        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize, None)]
         scan_body = stack._prequantized_scan_body(body, prequant)
         w1, w3 = torch.randn(2, 3), torch.randn(2, 5)
         out, y = scan_body(torch.zeros(2), {"mlp__w1": w1, "mlp__w3": w3})
@@ -1514,14 +1515,15 @@ class TestPrequantizedScanBody(unittest.TestCase):
         stack.balanced_moes = ["moe"]
         seen = {}
 
-        def quantize(shard, all_gather):
+        def quantize(shard, all_gather, reduce_amax=None):
+            del all_gather, reduce_amax
             return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
 
         def body(carry, params):
             seen["params"] = params
             return carry + 1
 
-        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize)]
+        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize, None)]
         scan_body = stack._prequantized_scan_body(body, prequant)
         bias = torch.randn(4)
         slices = {
@@ -1547,7 +1549,7 @@ class TestPrequantizedScanBody(unittest.TestCase):
         stack = self._stack()
         seen = {}
 
-        def quantize(shard, all_gather):
+        def quantize(shard, all_gather, reduce_amax=None):
             return shard.to(torch.float8_e4m3fn), shard.abs().amax(
                 0, keepdim=True
             )
@@ -1558,7 +1560,9 @@ class TestPrequantizedScanBody(unittest.TestCase):
             seen["params"] = params
             return carry + 1, stats
 
-        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize)]
+        prequant = [
+            ("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize, None)
+        ]
         scan_body = stack._prequantized_scan_body(
             body, prequant, has_load_stats=True
         )
@@ -1580,7 +1584,7 @@ class TestPrequantizedScanBody(unittest.TestCase):
         stack.balanced_moes = ["moe"]
         stats = torch.tensor([[12.0, 8.0]])
 
-        def quantize(shard, all_gather):
+        def quantize(shard, all_gather, reduce_amax=None):
             return shard.to(torch.float8_e4m3fn), shard.abs().amax(
                 0, keepdim=True
             )
@@ -1589,7 +1593,9 @@ class TestPrequantizedScanBody(unittest.TestCase):
             params["moe.router.tokens_per_expert_E"].add_(1.0)
             return carry + 1, stats
 
-        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize)]
+        prequant = [
+            ("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize, None)
+        ]
         scan_body = stack._prequantized_scan_body(
             body, prequant, has_load_stats=True
         )
@@ -1631,6 +1637,89 @@ class TestPrequantizedScanBody(unittest.TestCase):
         split_counts, split_stats = ls._split_scan_ys(out, False)
         self.assertEqual(split_counts, {})
         self.assertIsNone(split_stats)
+
+    def _plan_with_holder(self, shapes, gather_dim, layer_shapes=None):
+        holder = LayerStackHolder()
+        for name, shape in shapes.items():
+            holder.register_parameter(
+                name.replace(".", "__"), nn.Parameter(torch.zeros(shape))
+            )
+        stack = LayerStack(nn.ModuleDict(), holder=holder)
+        stack.names = list(shapes)
+        fake_pg = object()
+        stack.fsdp_plan = {
+            name.replace(".", "__"): ScanFSDPSpec(
+                group_name="fsdp",
+                group=fake_pg,
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.bfloat16,
+                sharded=True,
+                gather_dim=gather_dim,
+            )
+            for name in shapes
+        }
+
+        class FakeExperts(nn.Module):
+            @staticmethod
+            def scan_prequantize_groups():
+                return {"fp8_w13": ("w1", "w3")}
+
+            @staticmethod
+            def scan_prequantize(shard, all_gather, reduce_amax=None):
+                del all_gather, reduce_amax
+                return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
+
+        template = nn.ModuleDict({"mlp": FakeExperts()})
+        return stack, stack._plan_prequantized_gathers(template, layer_shapes or {})
+
+    def test_prequantized_plan_accepts_flattened_and_reshapes_to_3d(self):
+        # Case A (EP=1, 512 ranks): [L, E*K, N] flattened with gather_dim=0.
+        stack, plan = self._plan_with_holder(
+            {"mlp.w1": (2, 12, 3), "mlp.w3": (2, 12, 5)},
+            gather_dim=0,
+            layer_shapes={"mlp.w1": (4, 3, 3), "mlp.w3": (4, 3, 5)},
+        )
+        self.assertEqual(len(plan), 1)
+        self.assertEqual(plan[0][4], (4, 3))
+
+        seen = {}
+        def quantize(shard, all_gather, reduce_amax=None):
+            del all_gather, reduce_amax
+            return shard.to(torch.float8_e4m3fn), torch.ones(1, shard.shape[-1])
+
+        def body(carry, params):
+            seen["q_shape"] = tuple(params["mlp.fp8_w13_q"].shape)
+            return carry
+
+        prequant = [("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize, (4, 3))]
+        stack.fsdp_plan = {}
+        scan_body = stack._prequantized_scan_body(body, prequant)
+        scan_body(torch.zeros(1), {"mlp__w1": torch.randn(12, 3), "mlp__w3": torch.randn(12, 5)})
+        self.assertEqual(seen["q_shape"], (4, 3, 8))
+
+    def test_prequantized_plan_accepts_ep_gather_dim_1_and_rejects_column_axis(self):
+        # Case B (EP>1, 512 ranks): [L, E_local, K_shard, N] with gather_dim=1.
+        _, plan_dim1 = self._plan_with_holder(
+            {"mlp.w1": (2, 4, 8, 3), "mlp.w3": (2, 4, 8, 5)},
+            gather_dim=1,
+        )
+        self.assertEqual(len(plan_dim1), 1)
+        self.assertIsNone(plan_dim1[0][4])
+
+        # Trailing column axis (gather_dim=2 for 3D slice) must be rejected.
+        _, plan_col = self._plan_with_holder(
+            {"mlp.w1": (2, 4, 8, 3), "mlp.w3": (2, 4, 8, 5)},
+            gather_dim=2,
+        )
+        self.assertEqual(plan_col, [])
+
+        # Mismatched flattened leading dimensions must be rejected.
+        _, plan_mismatch = self._plan_with_holder(
+            {"mlp.w1": (2, 12, 3), "mlp.w3": (2, 12, 5)},
+            gather_dim=0,
+            layer_shapes={"mlp.w1": (4, 3, 3), "mlp.w3": (3, 4, 5)},
+        )
+        self.assertEqual(plan_mismatch, [])
 
 
 class TestPeriodicMoePipeline(unittest.TestCase):
@@ -2581,8 +2670,8 @@ class _Fp8Experts(nn.Module):
         return {"fp8_w13": ("w1", "w3")}
 
     @staticmethod
-    def scan_prequantize(shard, all_gather):
-        del all_gather
+    def scan_prequantize(shard, all_gather, reduce_amax=None):
+        del all_gather, reduce_amax
         return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
 
 
@@ -2601,8 +2690,8 @@ class _RecordingFp8Experts(nn.Module):
         return {"fp8_w13": ("w1", "w3")}
 
     @staticmethod
-    def scan_prequantize(shard, all_gather):
-        del all_gather
+    def scan_prequantize(shard, all_gather, reduce_amax=None):
+        del all_gather, reduce_amax
         return shard.to(torch.float8_e4m3fn), shard.abs().amax(0, keepdim=True)
 
     def forward(self, h):
@@ -2723,7 +2812,8 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
                 return {"fp8_none": ()}
 
             @staticmethod
-            def scan_prequantize(shard, all_gather):
+            def scan_prequantize(shard, all_gather, reduce_amax=None):
+                del shard, all_gather, reduce_amax
                 raise AssertionError("an empty group must not be quantized")
 
         stack = self._stack({})
@@ -2761,7 +2851,7 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
             self._templates(), {}
         )
         self.assertEqual(
-            [(p, prefix, keys) for p, prefix, keys, _, _ in plan],
+            [(p, prefix, keys) for p, prefix, keys, *_ in plan],
             [
                 (0, "moe.fp8_w13", ["p0__moe__w1", "p0__moe__w3"]),
                 (1, "moe.fp8_w13", ["p1__moe__w1", "p1__moe__w3"]),
@@ -2817,7 +2907,7 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
                     {"moe.w1": (4, 2)} if flattened else {},
                 )
                 self.assertEqual(
-                    [(prefix, ns) for prefix, ns, _, _ in got_single],
+                    [(prefix, ns) for prefix, ns, *_ in got_single],
                     [("moe.fp8_w13", names)] if name == "sharded" else [],
                 )
                 self.assertEqual(

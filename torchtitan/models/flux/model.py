@@ -284,10 +284,14 @@ class FluxModel(BaseModel):
 
             # Fork divergence from upstream pytorch/torchtitan: per-component
             # compile with spmd_safe and SimpleFSDP under parallelism.use_simple_fsdp.
+            # TODO(#467): migrate remaining regular TPUTrainer recipes off
+            # per-block compile and remove this hook.
             if (
                 local_compile is not None
                 and getattr(local_compile, "enable", False)
                 and "model" in getattr(local_compile, "components", ())
+                and getattr(local_compile, "mode", None)
+                not in ("fullgraph", "aot_fx_trace")
             ):
                 from torchtitan.experiments.tpu.distributed.spmd_utils import (
                     apply_spmd_safe,

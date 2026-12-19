@@ -566,22 +566,18 @@ def get_transformer_block_buckets(model) -> list[list[str] | str]:
 
 
 def get_simple_fsdp_mesh(
-    parallelism_context: ParallelismContext | None = None,
-    *,
-    parallel_dims: ParallelismContext | None = None,
+    parallelism_context: ParallelismContext,
 ) -> DeviceMesh:
     """Return the mesh SimpleFSDP shards dense parameters over: dp_shard, and cp
     when CP is enabled.
     """
-    ctx = parallelism_context if parallelism_context is not None else parallel_dims
-    assert ctx is not None
-    if not ctx.cp_enabled:
-        dp_shard_mesh = ctx.get_optional_mesh(
+    if not parallelism_context.cp_enabled:
+        dp_shard_mesh = parallelism_context.get_optional_mesh(
             "dp_shard", include_singleton_axes=True
         )
         assert dp_shard_mesh is not None
         return dp_shard_mesh
-    fsdp_mesh = ctx.get_optional_mesh(
+    fsdp_mesh = parallelism_context.get_optional_mesh(
         ["dp_shard", "cp"], include_singleton_axes=True
     )
     assert fsdp_mesh is not None

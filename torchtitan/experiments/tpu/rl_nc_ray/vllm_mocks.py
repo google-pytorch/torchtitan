@@ -75,7 +75,7 @@ try:
     # On TPU with tp=1, each rank runs an independent single-device vLLM instance. 
     # The generator processes are initialized within a shared distributed group. 
     # Thus, Torch's dist.get_world_size() returns the group's total 
-    # world size (e.g., 4 or 8), triggering an assertion check failure in ParallelDims 
+    # world size (e.g., 4 or 8), triggering an assertion check failure in ParallelismContext
     # (dp * tp * pp != world_size). We dynamically intercept the config creation and 
     # temporarily mock dist.get_world_size() to return 1 if tp=1.
     # ---------------------------------------------------------------------------
@@ -86,24 +86,24 @@ try:
         def patched_create_config(vllm_config):
             """Intercepts and modifies config translation to prevent world size assertion errors."""
             if vllm_config.parallel_config.tensor_parallel_size == 1:
-                # If tp=1, bypass ParallelDims' constraint check that expects the 
+                # If tp=1, bypass ParallelismContext' constraint check that expects the
                 # total world size to match (dp * tp * pp). We fake get_world_size()
                 # to return 1 during config parsing.
                 import torch.distributed as dist
                 orig_get_world_size = dist.get_world_size
                 dist.get_world_size = lambda: 1
                 try:
-                    parallel_dims, parallelism = original_create_config(vllm_config)
+                    parallelism_context, parallelism = original_create_config(vllm_config)
                 finally:
                     # Always restore the original get_world_size function to avoid
                     # corrupting downstream training logic.
                     dist.get_world_size = orig_get_world_size
             else:
-                parallel_dims, parallelism = original_create_config(vllm_config)
+                parallelism_context, parallelism = original_create_config(vllm_config)
 
             # If TP > 1 on TPU, initialize the distributed communication environment
             # and build the device mesh grid before the model parallelization runs.
-            if parallel_dims.tp_enabled:
+            if parallelism_context.tp_enabled:
                 import torch.distributed as dist
                 if not dist.is_initialized():
                     import os
@@ -114,9 +114,9 @@ try:
                         world_size=int(os.environ.get("WORLD_SIZE", 1))
                     )
                 # Build the distributed device mesh (e.g., 2D/3D grids) on the TPU slice.
-                parallel_dims.build_mesh()
+                parallelism_context.build_mesh()
 
-            return parallel_dims, parallelism
+            return parallelism_context, parallelism
 
         vllm_wrapper.create_torchtitan_config_from_vllm_config = patched_create_config
 

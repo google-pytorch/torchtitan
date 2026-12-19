@@ -282,7 +282,7 @@ class Mamba3LM(_BaseModel):
     pass
 
   def _apply_fsdp(self, **kwargs) -> None:
-    del kwargs  # parallelism_context / parallel_dims, training, parallelism
+    del kwargs  # parallelism_context / parallelism_context, training, parallelism
 
   def parallelize(self, **kwargs):
     from .parallelize import parallelize_mamba3

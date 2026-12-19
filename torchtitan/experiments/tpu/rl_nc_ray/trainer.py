@@ -216,19 +216,19 @@ class RayTPUPolicyTrainer(PolicyTrainer):
             with titan_utils.set_default_dtype(TORCH_DTYPE_MAP[precision.dtype]):
                 model = model_config.build()
 
-        skip_dp_val = (target_device == "cpu" or not self.parallel_dims.dp_enabled)
+        skip_dp_val = (target_device == "cpu" or not self.parallelism_context.dp_enabled)
         if skip_dp_val:
             from torchtitan.experiments.tpu.parallelize import parallelize_without_fsdp
 
             model = parallelize_without_fsdp(
                 model,
-                parallelism_context=self.parallel_dims,
+                parallelism_context=self.parallelism_context,
                 local_compile=self.compile_config,
                 activation_remat=config.ac_config,
             )
         else:
             model = model.parallelize(
-                parallelism_context=self.parallel_dims,
+                parallelism_context=self.parallelism_context,
                 precision=precision,
                 parallelism=config.parallelism,
                 local_compile=self.compile_config,

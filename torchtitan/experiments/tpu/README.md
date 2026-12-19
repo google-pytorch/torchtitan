@@ -612,3 +612,11 @@ Differences from the single-slice command:
   --megascale_grpc_premap_memory_bytes=4294967296    # 4 GiB per process
   --megascale_use_numa_aware_block_allocator=false   # one pool per process, not one per NUMA node
   ```
+
+## Multi-Tier Checkpointing
+
+For fast local RAMDisk checkpoints and asynchronous Cloud Storage backups on
+GKE TPU jobs (with zero-copy in-cluster peer recovery when using data-parallel
+replication—across multiple slices on pre-v7 TPUs, or on either a single slice
+or multiple slices on TPU v7), see the
+[Multi-Tier Checkpointing guide](docs/multi-tier-checkpointing.md).

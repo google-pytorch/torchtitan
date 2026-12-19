@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import torch.nn as nn
 
 from torchtitan.config import TrainingConfig
-from torchtitan.distributed.parallel_dims import ParallelDims
+from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.qwen3 import (
     build_model_config as graph_trainer_model_registry,
 )
@@ -50,17 +50,14 @@ class TpuGraphTrainerQwen3Model(GraphTrainerQwen3Model):
         self,
         *,
         training: TrainingConfig,
-        parallel_dims: ParallelDims | None = None,
-        parallelism_context: ParallelDims | None = None,
+        parallelism_context: ParallelismContext,
         **kwargs,
     ) -> nn.Module:
-        if parallel_dims is None:
-            parallel_dims = parallelism_context
-        assert parallel_dims is not None
+        assert parallelism_context is not None
         return parallelize_qwen3(
             self,
             training=training,
-            parallel_dims=parallel_dims,
+            parallelism_context=parallelism_context,
             **kwargs,
         )
 
@@ -104,8 +101,7 @@ def parallelize_qwen3(
     model: GraphTrainerQwen3Model,
     *,
     training: TrainingConfig,
-    parallel_dims: ParallelDims | None = None,
-    parallelism_context: ParallelDims | None = None,
+    parallelism_context: ParallelismContext,
     **kwargs,
 ) -> nn.Module:
     """Apply the TPU uneven-FSDP policy before setup.
@@ -113,10 +109,8 @@ def parallelize_qwen3(
     With EP token chunking, also tags ``unshard_weights`` with module FQNs
     (as Qwen3.5 does), since SimpleFSDP buckets its all-gathers by FQN.
     """
-    if parallel_dims is None:
-        parallel_dims = parallelism_context
-    assert parallel_dims is not None
-    if parallel_dims.ep_enabled and any(
+    assert parallelism_context is not None
+    if parallelism_context.ep_enabled and any(
         getattr(module, "num_token_chunks", 1) > 1 for module in model.modules()
     ):
         # Imported here: `graph_trainer.qwen3_5` imports the Qwen3.5 package
@@ -126,11 +120,11 @@ def parallelize_qwen3(
         )
 
         annotate_expert_unshard_fqns(model)
-    configure_qwen_simple_fsdp_shard_dims(model, parallel_dims)
+    configure_qwen_simple_fsdp_shard_dims(model, parallelism_context)
     model = graph_trainer_parallelize_qwen3(
         model,
         training=training,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         **kwargs,
     )
     # Creates process groups, so every rank runs it here, right after sharding.

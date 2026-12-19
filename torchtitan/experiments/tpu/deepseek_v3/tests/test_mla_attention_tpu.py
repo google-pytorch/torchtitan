@@ -20,7 +20,7 @@ from torchtitan.experiments.tpu.kernels import mla_attention as mla_kernels
 from torchtitan.experiments.tpu.testing import base_device_test
 from torchtitan.models.common.attention import segment_ids_from_positions
 from torchtitan.models.common.rope import ComplexRoPE
-from torchtitan.models.deepseek_v3 import make_mla_attention_config
+from torchtitan.models.deepseek_v3.flavors import make_mla_attention_config
 
 # std 0.1, not DeepSeek's 0.02, so the softmax is far from uniform and an
 # error in the scale or the rope shows: a 1.5x scale error moves the output by

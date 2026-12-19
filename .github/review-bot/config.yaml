@@ -26,8 +26,9 @@ triggers:
     skip_if_human_reviewed: false
     # Additional title keywords that skip automatic reviews.
     title_keywords_to_skip: []
-  # Review again after each new push (respecting limits.cooldown_minutes).
-  re_review_on_push: true
+  # Review each PR automatically only once; later reviews happen on
+  # @tpu-oss-review-bot mention.
+  re_review_on_push: false
 
 comments:
   # Where nits (optional polish) and questions (unconfirmed items) go:
@@ -40,8 +41,12 @@ comments:
   inline_labels: [blocking, should-fix]
 
 paths:
-  # Files the bot does not review: glob patterns.
-  exclude: []
+  # Skip non-code fixtures, images, and generated timing data (excluded before
+  # file-count limits and coverage grouping).
+  exclude:
+    - "tests/assets/**"
+    - "assets/**"
+    - ".ci/test_durations.json"
   # Code rules files; empty skips AGENTS.md.
   code_review_instructions: []
 
@@ -50,5 +55,7 @@ limits:
   cooldown_minutes: 60
   max_changed_files: 500
   max_changed_lines: 100000
-  max_turns: 50
+  # Max allowed turns per review group (helps large PRs read more files).
+  max_turns: 100
+  # Keep >= 20.0 so wave-scaled budgets use full 1.0 scaling on large PRs.
   per_review_budget_usd: 20.0

@@ -27,7 +27,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor.experimental._attention import _HeadTailLoadBalancer
 import torch.nn.functional as F
 from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
-from torchtitan.distributed.parallel_dims import MeshAxisName
+from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.experiments.tpu.distributed import cp_attention
 from torchtitan.experiments.tpu.components.activation_checkpoint import TPUSelectiveAC
 from torchtitan.experiments.tpu.distributed.cp_attention import (
@@ -807,8 +807,8 @@ class InstallTPUCPPatchesTest(absltest.TestCase):
           return SimpleNamespace(_flatten=lambda name: ("flat", names, name))
         return ("sub", names)
 
-    def resolve(parallel_dims):
-      del parallel_dims
+    def resolve(parallelism_context):
+      del parallelism_context
       return FakeMesh(), "dims"
 
     # A model's parallelize module that bound resolve_fsdp_mesh at import.

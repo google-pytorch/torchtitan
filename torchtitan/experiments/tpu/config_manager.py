@@ -110,7 +110,11 @@ class ConfigManager:
   def parse_args(self, args: list[str] | None = None) -> Configurable.Config:
     if args is None:
       args = sys.argv[1:]
-    config, remaining = self._load_config(list(args))
+    arg_list = list(args)
+    if "--help" in arg_list or "-h" in arg_list:
+      print(__doc__)
+      raise SystemExit(0)
+    config, remaining = self._load_config(arg_list)
     apply_cli_overrides(config, remaining)
     self.config = config
     return config
@@ -498,6 +502,9 @@ def apply_cli_overrides(config: Any, tokens: list[str]) -> Any:
   while i < len(tokens):
     token = tokens[i]
     i += 1
+    if token in ("--help", "-h"):
+      print(__doc__)
+      raise SystemExit(0)
     if not _is_flag(token):
       if "=" not in token and _SUBCOMMAND_RE.match(token):
         chain = _select_subcommand(config, token)
@@ -505,9 +512,6 @@ def apply_cli_overrides(config: Any, tokens: list[str]) -> Any:
           note(chain)
           continue
       raise ConfigError(f"unexpected positional argument {token!r}")
-    if token in ("--help", "-h"):
-      print(__doc__)
-      raise SystemExit(0)
     key, has_eq, value = token[2:].partition("=")
     parts = key.split(".")
     negated = False
@@ -526,31 +530,52 @@ def apply_cli_overrides(config: Any, tokens: list[str]) -> Any:
     tp = _leaf_type(parent, name)
     current = getattr(parent, name)
     members = _union_members(tp) or ()
-    is_bool = tp is bool or (
-        isinstance(current, bool) and (bool in members or isinstance(tp, str))
+    non_none = tuple(m for m in members if m is not _NONE_TYPE)
+    inner_tp = non_none[0] if len(non_none) == 1 else tp
+    inner_origin = typing.get_origin(inner_tp)
+    is_bool = (
+        tp is bool
+        or non_none == (bool,)
+        or (isinstance(current, bool) and (bool in members or isinstance(tp, str)))
     )
     if negated:
+      if not (is_bool or bool in members):
+        raise ConfigError(f"--{key}: negation is only valid for boolean fields")
       if has_eq:
         raise ConfigError(f"--{key}: a negated flag takes no value")
       new_value = False
-    elif has_eq:
-      new_value = _coerce(value, tp, current=current, path=path)
     elif path == "override.imports":
       from torchtitan.config.override import parse_cli_imports  # pylint: disable=g-import-not-at-top
 
-      values = []
-      while i < len(tokens) and not _is_flag(tokens[i]):
-        values.append(tokens[i])
-        i += 1
-      # Replaces the recipe's list, as every tyro sequence flag did.
-      new_value = parse_cli_imports(values)
+      if has_eq:
+        new_value = parse_cli_imports([value])
+      else:
+        values = []
+        while (
+            i < len(tokens)
+            and not _is_flag(tokens[i])
+            and not _is_subcommand_token(config, tokens[i])
+        ):
+          values.append(tokens[i])
+          i += 1
+        # Replaces the recipe's list, as every tyro sequence flag did.
+        new_value = parse_cli_imports(values)
+    elif has_eq:
+      new_value = _coerce(value, tp, current=current, path=path)
     elif is_bool:
-      if i < len(tokens) and tokens[i].lower() in (_TRUE | _FALSE):
+      if (
+          i < len(tokens)
+          and _NONE_TYPE in members
+          and tokens[i] in ("None", "none", "null")
+      ):
+        new_value = None
+        i += 1
+      elif i < len(tokens) and tokens[i].lower() in (_TRUE | _FALSE):
         new_value = _coerce(tokens[i], bool, current=current, path=path)
         i += 1
       else:
         new_value = True
-    elif typing.get_origin(tp) in (list, tuple, set, frozenset, dict):
+    elif inner_origin in (list, tuple, set, frozenset, dict):
       # tyro spelled sequences and dicts as ``--flag A B C`` (dicts as
       # ``--flag K V K V``); take every following plain token.
       values = []
@@ -562,9 +587,15 @@ def apply_cli_overrides(config: Any, tokens: list[str]) -> Any:
       if not values:
         # ``--flag`` with nothing after it empties the collection, as tyro's
         # ``nargs="*"`` did.
-        new_value = typing.get_origin(tp)()
+        new_value = inner_origin()
+      elif (
+          _NONE_TYPE in members
+          and len(values) == 1
+          and values[0] in ("None", "none", "null")
+      ):
+        new_value = None
       else:
-        new_value = _coerce_multi(values, tp, current=current, path=path)
+        new_value = _coerce_multi(values, inner_tp, current=current, path=path)
     else:
       if i >= len(tokens) or _is_flag(tokens[i]):
         raise ConfigError(f"--{key} requires a value")

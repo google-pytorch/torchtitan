@@ -16,7 +16,7 @@ import torch_remat as remat
 from torchtitan.config import derive
 from torchtitan.config.configurable import Configurable
 from torchtitan.config.transform import ModelConfigTransform
-from torchtitan.distributed.parallel_dims import MeshAxisName, ParallelDims
+from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.common.decoder_sharding import (
     colwise_config,
@@ -245,13 +245,13 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
     self.register_state_dict_post_hook(self._stack_w13_on_save)
     self.register_load_state_dict_pre_hook(self._flatten_w13_on_load)
 
-  def _parallelize(self, parallel_dims: ParallelDims) -> None:
-    if parallel_dims.tp > 1:
+  def _parallelize(self, parallelism_context: ParallelismContext) -> None:
+    if parallelism_context.tp > 1:
       raise ValueError(
           "TpuPackedFeedForward does not support tensor parallelism "
-          f"(parallel_dims.tp={parallel_dims.tp})"
+          f"(parallelism_context.tp={parallelism_context.tp})"
       )
-    super()._parallelize(parallel_dims)
+    super()._parallelize(parallelism_context)
 
   @staticmethod
   def _stack_w13_on_save(module, state_dict, prefix, _local_metadata) -> None:

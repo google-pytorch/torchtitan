@@ -409,7 +409,7 @@ class CompiledCPGatedDeltaNetTest(parameterized.TestCase):
 
 
 def _cp_parallel_dims(rank: int, mesh: bool = True):
-  """``parallel_dims`` with CP on, and a CP mesh at ``rank`` if ``mesh``.
+  """``parallelism_context`` with CP on, and a CP mesh at ``rank`` if ``mesh``.
 
   The mesh's group is the default process group (``module_cp_group``).
   """
@@ -425,9 +425,9 @@ def _cp_parallel_dims(rank: int, mesh: bool = True):
 class CPRankBufferTest(absltest.TestCase):
   """``register_cp_rank_buffer`` / ``init_cp_rank_buffer`` as the trainers call them."""
 
-  def _module(self, parallel_dims):
+  def _module(self, parallelism_context):
     module = torch.nn.Module()
-    cp_attention.register_cp_rank_buffer(module, parallel_dims)
+    cp_attention.register_cp_rank_buffer(module, parallelism_context)
     return module
 
   def test_fills_from_saved_mesh_without_spmd_context(self):
@@ -1260,7 +1260,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     owner = cfg.model.first_full_attention_backend._owner
     tokens = torch.arange(2 * _SEQ_LEN)
     batch = {"input": tokens, "labels": tokens, "positions": tokens % _SEQ_LEN}
-    parallel_dims = mock.Mock(cp_enabled=True)
+    parallelism_context = mock.Mock(cp_enabled=True)
     rank0 = {k: v.chunk(2)[0] for k, v in batch.items()}
     full_seg = torch.zeros(1, 2 * _SEQ_LEN, dtype=torch.int32)
     rank0["positions"]._cp_full_segment_ids = full_seg
@@ -1272,7 +1272,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     ):
       inputs, labels, extra = model.preprocess_inputs(
           batch,
-          parallel_dims=parallel_dims,
+          parallelism_context=parallelism_context,
           parallelism=cfg.parallelism,
       )
     cp_shard.assert_called_once()
@@ -1320,7 +1320,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     ):
       _, _, extra = model.preprocess_inputs(
           batch,
-          parallel_dims=mock.Mock(cp_enabled=True),
+          parallelism_context=mock.Mock(cp_enabled=True),
           parallelism=cfg.parallelism,
       )
     cp_shard.assert_called_once()
@@ -1352,7 +1352,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(error, regex):
       model.preprocess_inputs(
           batch,
-          parallel_dims=mock.Mock(cp_enabled=True),
+          parallelism_context=mock.Mock(cp_enabled=True),
           parallelism=cfg.parallelism,
       )
 

@@ -38,6 +38,8 @@ def model_compile_enabled(compile_config: Any) -> bool:
       compile_config is not None
       and getattr(compile_config, "enable", False)
       and "model" in getattr(compile_config, "components", ())
+      and getattr(compile_config, "mode", None)
+      not in ("fullgraph", "aot_fx_trace")
   )
 
 

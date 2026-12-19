@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 from torch import nn
 from torchtitan.config import TrainingConfig
-from torchtitan.distributed.parallel_dims import ParallelDims
+from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.muse_glimmer.model import GraphTrainerMuseGlimmerModel
 from torchtitan.experiments.tpu import muse_glimmer as tpu_muse_glimmer
 from torchtitan.experiments.tpu.muse_glimmer.infra.parallelize import configure_muse_glimmer_simple_fsdp_shard_dims
@@ -40,17 +40,14 @@ class TpuGraphTrainerMuseGlimmerModel(GraphTrainerMuseGlimmerModel):
       self,
       *,
       training: TrainingConfig,
-      parallel_dims: ParallelDims | None = None,
-      parallelism_context: ParallelDims | None = None,
+      parallelism_context: ParallelismContext,
       **kwargs,
   ) -> nn.Module:
-    if parallel_dims is None:
-      parallel_dims = parallelism_context
-    assert parallel_dims is not None
+    assert parallelism_context is not None
     return parallelize_muse_glimmer(
         self,
         training=training,
-        parallelism_context=parallel_dims,
+        parallelism_context=parallelism_context,
         **kwargs,
     )
 
@@ -65,24 +62,21 @@ def parallelize_muse_glimmer(
     model: GraphTrainerMuseGlimmerModel,
     *,
     training: TrainingConfig,
-    parallel_dims: ParallelDims | None = None,
-    parallelism_context: ParallelDims | None = None,
+    parallelism_context: ParallelismContext,
     **kwargs,
 ) -> nn.Module:
   """Applies the TPU uneven-vocab FSDP policy, then upstream's setup."""
-  if parallel_dims is None:
-    parallel_dims = parallelism_context
-  assert parallel_dims is not None
+  assert parallelism_context is not None
   # Upstream's GraphTrainerMuseGlimmerModel.parallelize already rejects CP, and
   # the TPU model_registry only accepts text-only flavors. Upstream applies TP
   # through Module._parallelize (spmd_types), which this fork does not use and
   # which hangs on TPU (b/567185409); PP is not supported here.
-  if parallel_dims.tp_enabled or parallel_dims.pp_enabled:
+  if parallelism_context.tp_enabled or parallelism_context.pp_enabled:
     raise NotImplementedError(
         "TPU GraphTrainer Muse Glimmer supports SimpleFSDP/HSDP only; TP and"
         " PP are not supported."
     )
-  configure_muse_glimmer_simple_fsdp_shard_dims(model, parallel_dims)
+  configure_muse_glimmer_simple_fsdp_shard_dims(model, parallelism_context)
   if "ac_config" in kwargs and "activation_remat" not in kwargs:
     kwargs["activation_remat"] = kwargs.pop("ac_config")
   if "precision" not in kwargs:
@@ -92,7 +86,7 @@ def parallelize_muse_glimmer(
   return GraphTrainerMuseGlimmerModel.parallelize(
       model,
       training=training,
-      parallelism_context=parallel_dims,
+      parallelism_context=parallelism_context,
       **kwargs,
   )
 

@@ -35,7 +35,7 @@ _recorder: Any = None
 _job_name: str = ""
 _preparation_open: bool = False
 _warned_unknown_rank: bool = False
-_warned_no_cloud_logger: bool = False
+_warned_missing_checkpoint_api: bool = False
 
 
 def _import_goodput():
@@ -106,11 +106,11 @@ def initialize(config: GoodputConfig) -> None:
   Args:
     config: The `--goodput.*` options.
   """
-  global _recorder, _job_name, _preparation_open, _warned_no_cloud_logger
+  global _recorder, _job_name, _preparation_open, _warned_missing_checkpoint_api
   _recorder = None
   _job_name = ""
   _preparation_open = False
-  _warned_no_cloud_logger = False
+  _warned_missing_checkpoint_api = False
   if not (config.enable_goodput_recording or config.enable_goodput_monitoring):
     return
   if not _is_lead_process():
@@ -143,7 +143,7 @@ def enabled() -> bool:
 
 def shutdown() -> None:
   """Flushes buffered events and drops the global recorder."""
-  global _recorder, _preparation_open
+  global _recorder, _preparation_open, _warned_missing_checkpoint_api
   if _recorder is not None:
     try:
       _recorder.flush()
@@ -151,6 +151,7 @@ def shutdown() -> None:
       logger.warning("Goodput: flush failed: %s", e)
   _recorder = None
   _preparation_open = False
+  _warned_missing_checkpoint_api = False
 
 
 def _record(method_name: str, *args, **kwargs) -> None:
@@ -315,36 +316,129 @@ def wrap_with_custom_badput(
   return wrapper
 
 
-def write_log_entry(entry: dict[str, Any]) -> None:
-  """Writes a raw entry to the goodput log; never raises.
-
-  For the checkpointer only: `GoodputRecorder` has no public checkpoint API
-  yet (its `record_checkpoint_progress` is a stub), so checkpoint entries go
-  through its private Cloud Logging writer. Switch to
-  `record_checkpoint_save_stats` / `record_checkpoint_restore_stats` once the
-  library has them.
-
-  Args:
-    entry: The log entry; `job_name` is added.
-  """
-  global _warned_no_cloud_logger
+def _record_checkpoint_stats(method_name: str, **kwargs) -> None:
+  """Calls a `0.3.0+` checkpoint recorder method, warning once if absent."""
+  global _warned_missing_checkpoint_api
   if _recorder is None:
     return
-  cloud_logger = getattr(_recorder, "_cloud_logger", None)
-  if cloud_logger is None:
-    # The library's private writer moved or logging is off: checkpoint entries
-    # (both checkpoint buckets) are dropped, so say so once.
-    if not _warned_no_cloud_logger:
-      _warned_no_cloud_logger = True
+  if getattr(_recorder, method_name, None) is None:
+    if not _warned_missing_checkpoint_api:
+      _warned_missing_checkpoint_api = True
       logger.warning(
-          "Goodput: GoodputRecorder has no `_cloud_logger`; checkpoint save"
-          " and restore badput are not recorded."
+          "Goodput: recorder lacks %s; checkpoint save and restore badput"
+          " require ml-goodput-measurement>=0.3.0.",
+          method_name,
       )
     return
-  try:
-    cloud_logger.write_cloud_logging_entry({"job_name": _job_name, **entry})
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    logger.warning("Goodput: writing a checkpoint entry failed: %s", e)
+  _record(method_name, **kwargs)
+
+
+def record_checkpoint_save_stats(
+    *,
+    step: int,
+    directory: str,
+    checkpoint_manager_blocking_start_time: float,
+    checkpoint_manager_blocking_duration_secs: float,
+    synchronous: bool = False,
+    wait_for_prev_start_time: Optional[float] = None,
+    wait_for_prev_duration_secs: float = 0.0,
+    get_old_steps_start_time: Optional[float] = None,
+    get_old_steps_duration_secs: float = 0.0,
+    checkpointer_blocking_start_time: Optional[float] = None,
+    checkpointer_blocking_duration_secs: float = 0.0,
+) -> None:
+  """Records the time the training loop was blocked by one checkpoint save.
+
+  Forwards to `GoodputRecorder.record_checkpoint_save_stats`, which needs
+  `ml-goodput-measurement>=0.3.0`; with an older library a warning is logged
+  once and nothing is recorded. A no-op when this process is not recording.
+  Write at most one entry per step. A non-positive blocking duration is
+  dropped.
+
+  Args:
+    step: The training step the checkpoint was saved at.
+    directory: The checkpoint directory. A `gs://` path counts as a persistent
+      save, anything else as a local save.
+    checkpoint_manager_blocking_start_time: When the training loop started
+      blocking on the save, in UTC epoch seconds.
+    checkpoint_manager_blocking_duration_secs: Total time the training loop
+      was blocked, in seconds.
+    synchronous: Whether the checkpoint was written synchronously (no async
+      upload).
+    wait_for_prev_start_time: When waiting for the previous async save
+      started, in UTC epoch seconds.
+    wait_for_prev_duration_secs: Time spent waiting for the previous async
+      save, in seconds.
+    get_old_steps_start_time: When removing old checkpoints started, in UTC
+      epoch seconds.
+    get_old_steps_duration_secs: Time spent removing old checkpoints, in
+      seconds.
+    checkpointer_blocking_start_time: When the blocking part of the write
+      started (e.g. the device-to-host copy), in UTC epoch seconds.
+    checkpointer_blocking_duration_secs: Time spent in that blocking part, in
+      seconds.
+  """
+  if checkpoint_manager_blocking_duration_secs <= 0:
+    return
+  _record_checkpoint_stats(
+      "record_checkpoint_save_stats",
+      step=step,
+      directory=directory,
+      checkpoint_manager_blocking_start_time=(
+          checkpoint_manager_blocking_start_time
+      ),
+      checkpoint_manager_blocking_duration_secs=(
+          checkpoint_manager_blocking_duration_secs
+      ),
+      synchronous=synchronous,
+      wait_for_prev_start_time=wait_for_prev_start_time,
+      wait_for_prev_duration_secs=wait_for_prev_duration_secs,
+      get_old_steps_start_time=get_old_steps_start_time,
+      get_old_steps_duration_secs=get_old_steps_duration_secs,
+      checkpointer_blocking_start_time=checkpointer_blocking_start_time,
+      checkpointer_blocking_duration_secs=checkpointer_blocking_duration_secs,
+  )
+
+
+def record_checkpoint_restore_stats(
+    *,
+    step: int,
+    directory: str,
+    checkpoint_manager_start_time: float,
+    checkpoint_manager_duration_secs: float,
+    checkpointer_duration_secs: Optional[float] = None,
+    broadcast_duration_secs: Optional[float] = None,
+) -> None:
+  """Records the time spent restoring one checkpoint.
+
+  Forwards to `GoodputRecorder.record_checkpoint_restore_stats`, which needs
+  `ml-goodput-measurement>=0.3.0`; with an older library a warning is logged
+  once and nothing is recorded. A no-op when this process is not recording.
+  A non-positive duration is dropped.
+
+  Args:
+    step: The training step that was restored.
+    directory: The directory the checkpoint was read from. A `gs://` path
+      counts as a persistent restore.
+    checkpoint_manager_start_time: When the restore started, in UTC epoch
+      seconds.
+    checkpoint_manager_duration_secs: Total restore time, in seconds.
+    checkpointer_duration_secs: Time spent reading the checkpoint itself, in
+      seconds. Defaults to the total.
+    broadcast_duration_secs: Time spent broadcasting the restored state to
+      other replicas, in seconds, if any.
+  """
+  if checkpoint_manager_duration_secs <= 0:
+    return
+  _record_checkpoint_stats(
+      "record_checkpoint_restore_stats",
+      step=step,
+      directory=directory,
+      checkpoint_manager_start_time=checkpoint_manager_start_time,
+      checkpoint_manager_duration_secs=checkpoint_manager_duration_secs,
+      checkpointer_duration_secs=checkpointer_duration_secs,
+      broadcast_duration_secs=broadcast_duration_secs,
+  )
 
 
 @contextlib.contextmanager

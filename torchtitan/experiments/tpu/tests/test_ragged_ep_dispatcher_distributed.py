@@ -424,9 +424,9 @@ class UninitializedReceiveRowsTest(parameterized.TestCase):
         mesh = mock.Mock()
         mesh.device_type = "cpu"
         mesh.get_local_rank.return_value = 0
-        parallel_dims = mock.Mock()
-        parallel_dims.get_optional_mesh.return_value = mesh
-        routed._parallelize(parallel_dims)
+        parallelism_context = mock.Mock()
+        parallelism_context.get_optional_mesh.return_value = mesh
+        routed._parallelize(parallelism_context)
         self.assertEqual(
             routed.token_dispatcher.ragged_uninitialized_buffers, expected
         )
@@ -602,9 +602,9 @@ class RaggedDispatcherTracingTest(parameterized.TestCase):
         mesh = mock.Mock()
         mesh.device_type = "cpu"
         mesh.get_local_rank.return_value = 0
-        parallel_dims = mock.Mock()
-        parallel_dims.get_optional_mesh.return_value = mesh if has_ep else None
-        routed._parallelize(parallel_dims)
+        parallelism_context = mock.Mock()
+        parallelism_context.get_optional_mesh.return_value = mesh if has_ep else None
+        routed._parallelize(parallelism_context)
         assert ("_ep_local_rank" in dict(routed.named_buffers())) == registers
 
 

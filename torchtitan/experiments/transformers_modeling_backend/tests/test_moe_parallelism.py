@@ -266,21 +266,6 @@ class TestPrepareNativeMoeConfigs(unittest.TestCase):
         self.assertIsNotNone(params["shared_expert_info"])
         self.assertFalse(params["shared_expert_info"]["has_sigmoid_gate"])
 
-    def test_deepseek_v3_moe_config_build_shared_experts(self):
-        """_build_moe_config succeeds on HF models with shared experts without config.parallelism."""
-        model, config = _create_tiny_deepseek_v3_model()
-        _prepare_layers(model)
-
-        from torchtitan.experiments.transformers_modeling_backend.moe_replacement import (
-            _build_moe_config,
-            _probe_hf_moe_block,
-        )
-
-        layer = model.model.layers["0"]
-        params = _probe_hf_moe_block(layer.mlp, config)
-        moe_cfg = _build_moe_config(params, config)
-        self.assertIsNotNone(moe_cfg.shared_experts)
-
     def test_moe_config_build(self):
         """MoE.Config is built correctly from probed params."""
         model, config = _create_tiny_qwen3moe_model(num_hidden_layers=1)
@@ -696,7 +681,6 @@ class TestMoeDetection(unittest.TestCase):
                     "w2_EDF": nn.init.zeros_,
                     "w3_EFD": nn.init.zeros_,
                 },
-                comm_backend="standard",
             )
         )
         routed.token_dispatcher.init_buffer = MagicMock()

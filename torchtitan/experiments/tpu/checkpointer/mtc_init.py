@@ -108,13 +108,13 @@ def resolve_job_name(
 
 
 def derive_mtc_topology(
-    parallel_dims: Any,
+    parallelism_context: Any,
     *,
     world_size: int,
     global_rank: int,
     local_world_size: int,
 ) -> MTCTopology:
-  """Derives Multi-Tier Checkpointing topology from TorchTitan `ParallelDims`."""
+  """Derives Multi-Tier Checkpointing topology from TorchTitan `ParallelismContext`."""
   if local_world_size <= 0:
     raise ValueError(
         f"local_world_size must be positive, got {local_world_size}."
@@ -133,7 +133,7 @@ def derive_mtc_topology(
   torchrun_node_rank = global_rank // local_world_size
   local_rank = global_rank % local_world_size
 
-  if parallel_dims is None:
+  if parallelism_context is None:
     return MTCTopology(
         num_nodes=num_nodes,
         node_rank=torchrun_node_rank,
@@ -143,16 +143,16 @@ def derive_mtc_topology(
         shard_slot=local_rank,
     )
 
-  if not getattr(parallel_dims, "enable_tpu_topo_mesh", False):
+  if not getattr(parallelism_context, "enable_tpu_topo_mesh", False):
     raise ValueError(
         "Multi-Tier Checkpointing requires"
-        " parallel_dims.enable_tpu_topo_mesh=True"
+        " parallelism_context.enable_tpu_topo_mesh=True"
         " (--parallelism.enable_tpu_topo_mesh) so data-parallel"
         " replicas maintain identical shard layouts and reduction"
         " order across slices."
     )
 
-  dense_mesh = parallel_dims.get_optional_mesh(
+  dense_mesh = parallelism_context.get_optional_mesh(
       list(_DENSE_MESH_AXES), include_singleton_axes=True
   )
   if dense_mesh is None:

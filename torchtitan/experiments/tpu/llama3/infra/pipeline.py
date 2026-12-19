@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 def pipeline_llama(
     model: nn.Module,
-    parallel_dims: torchtitan.distributed.parallel_dims.ParallelDims,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
     job_config: torchtitan.trainer.Trainer.Config,
     device: torch.device,
     model_args: BaseModel.Config,

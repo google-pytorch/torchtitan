@@ -73,6 +73,7 @@ from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     gather_like,
     gather_slice,
     plan_stacked_gathers,
+    reduce_max_like,
     ScanFSDPSpec,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
@@ -1775,7 +1776,7 @@ class LayerStack:
         return carry
 
     def _plan_periodic_prequantized_gathers(self, templates, layer_shapes):
-        """``(position, buffer prefix, stack keys, spec, quantize)`` per group.
+        """``(position, buffer prefix, stack keys, spec, quantize, target_prefix)`` per group.
 
         `_plan_prequantized_gathers` for a periodic stack: each position's
         template opts in on its own, with that position's stacks (hybrid models
@@ -1784,13 +1785,15 @@ class LayerStack:
         """
         key_of = {(position, name): key for position, name, key in self.entries}
         plan = [
-            (position, prefix, keys, spec, quantize)
+            (position, prefix, keys, spec, quantize, target_prefix)
             for position, template in enumerate(templates)
-            for prefix, _, keys, spec, quantize in self._prequantize_groups(
-                template,
-                key_for=lambda n, p=position: key_of.get((p, n)),
-                flattened=lambda n, k: k in layer_shapes,
-                where=f"position {position} ",
+            for prefix, _, keys, spec, quantize, target_prefix in (
+                self._prequantize_groups(
+                    template,
+                    key_for=lambda n, p=position: key_of.get((p, n)),
+                    layer_shape=lambda n, k: layer_shapes.get(k),
+                    where=f"position {position} ",
+                )
             )
         ]
         if plan:
@@ -1801,6 +1804,22 @@ class LayerStack:
         return plan
 
     @staticmethod
+    def _quantize_and_gather(shard, spec, quantize, target_prefix):
+        """FP8 ``(q, scale)`` of one group: ``shard`` quantized with the global
+        per-column scale and gathered in FP8 over ``spec``'s group, reshaped
+        back to ``(*target_prefix, N_total)`` when the stacks were flattened."""
+        all_gather = functools.partial(gather_like, spec=spec)
+        reduce_amax = (
+            functools.partial(reduce_max_like, spec=spec)
+            if spec is not None
+            else None
+        )
+        q, scale = quantize(shard, all_gather, reduce_amax)
+        if target_prefix is not None:
+            q = q.view((*target_prefix, q.shape[-1]))
+        return q, scale
+
+    @staticmethod
     def _periodic_prequantized(slices, prequant):
         """``{position: {<prefix>_q, <prefix>_scale}}`` for one periodic row.
 
@@ -1809,26 +1828,31 @@ class LayerStack:
         in FP8 over the stacks' FSDP group, as in `_prequantized_scan_body`.
         """
         extra: dict[int, dict[str, torch.Tensor]] = {}
-        for position, prefix, keys, spec, quantize in prequant:
+        for position, prefix, keys, spec, quantize, target_prefix in prequant:
             shard = torch.cat([slices[k].detach() for k in keys], dim=-1)
-            q, scale = quantize(shard, functools.partial(gather_like, spec=spec))
+            q, scale = LayerStack._quantize_and_gather(
+                shard, spec, quantize, target_prefix
+            )
             params = extra.setdefault(position, {})
             params[f"{prefix}_q"] = q
             params[f"{prefix}_scale"] = scale
         return extra
 
-    def _prequantize_groups(self, template, *, key_for, flattened, where=""):
-        """``(buffer prefix, layer param names, stack keys, spec, quantize)``.
+    def _prequantize_groups(self, template, *, key_for, layer_shape, where=""):
+        """``(buffer prefix, layer param names, stack keys, spec, quantize, target_prefix)``.
 
         The one planner for the FP8 pre-quantized gathers of both scans. A
         submodule of ``template`` opts in with ``scan_prequantize_groups()``
         (buffer prefix -> weight names) and ``scan_prequantize(shard,
-        all_gather)``. A group is used only when every weight in it has a
-        stack (``key_for(name)`` is not None) that is sharded whole along the
-        gathered axis 0 (its first per-layer axis) by one group (under EP, the
-        expert-FSDP group of the EP-local experts) and was not flattened
-        (``flattened(name, key)``); otherwise the module quantizes the
-        gathered weight itself.
+        all_gather, reduce_amax)``. A group is used when every weight in it has
+        a stack (``key_for(name)`` is not None) sharded along the same
+        non-column axis by one group: either unflattened with
+        ``0 <= gather_dim < slice_ndim - 1`` (including EP ``gather_dim=1``
+        when ``efsdp * ep > num_experts``), or all flattened
+        (``layer_shape(name, key)`` is not None) with the same leading
+        dimensions and ``gather_dim == 0`` (reshaped back to
+        ``(*target_prefix, N_total)`` after gathering). Otherwise the module
+        quantizes the gathered weight itself.
         """
         groups = []
         for path, mod in template.named_modules():
@@ -1840,40 +1864,95 @@ class LayerStack:
                 keys = [key_for(n) for n in names]
                 specs = [self.fsdp_plan.get(k) if k else None for k in keys]
                 # An empty group would pass `all` vacuously and index specs[0].
-                ok = bool(names) and all(
+                if not names or not all(
                     k is not None
-                    and not flattened(n, k)
                     and s is not None
                     and s.sharded
-                    and s.gather_dim == 0
                     and s.group_name == specs[0].group_name
-                    for n, k, s in zip(names, keys, specs)
-                )
-                if not ok:
+                    and s.gather_dim == specs[0].gather_dim
+                    for k, s in zip(keys, specs)
+                ):
                     logger.warning(
                         "Not pre-quantizing %s%s.%s in the scan: its weights "
-                        "aren't all sharded on their first axis",
+                        "aren't all sharded on the same axis and group",
                         where,
                         path,
                         key,
                     )
                     continue
+                gather_dim = specs[0].gather_dim
+                slice_ndims = []
+                for w, n, k in zip(weights, names, keys):
+                    holder = self.holder_of(n)
+                    if holder is not None and k in holder._parameters:
+                        slice_ndims.append(holder._parameters[k].ndim - 1)
+                    else:
+                        param = getattr(mod, w, None)
+                        if isinstance(param, torch.Tensor):
+                            slice_ndims.append(param.ndim)
+                if slice_ndims and any(
+                    gather_dim < 0 or gather_dim >= nd - 1 for nd in slice_ndims
+                ):
+                    logger.warning(
+                        "Not pre-quantizing %s%s.%s in the scan: gather_dim=%d "
+                        "shards the trailing column axis",
+                        where,
+                        path,
+                        key,
+                        gather_dim,
+                    )
+                    continue
+                shapes = [layer_shape(n, k) for n, k in zip(names, keys)]
+                target_prefix = None
+                if any(shape is not None for shape in shapes):
+                    if None in shapes or gather_dim != 0:
+                        logger.warning(
+                            "Not pre-quantizing %s%s.%s in the scan: flattened "
+                            "weights must all be flattened with gather_dim=0",
+                            where,
+                            path,
+                            key,
+                        )
+                        continue
+                    prefixes = {tuple(shape[:-1]) for shape in shapes}
+                    if len(prefixes) != 1:
+                        logger.warning(
+                            "Not pre-quantizing %s%s.%s in the scan: flattened "
+                            "weights have mismatched leading shapes %s",
+                            where,
+                            path,
+                            key,
+                            sorted(prefixes),
+                        )
+                        continue
+                    target_prefix = next(iter(prefixes))
                 prefix = f"{path}.{key}" if path else key
-                groups.append((prefix, names, keys, specs[0], mod.scan_prequantize))
+                groups.append(
+                    (
+                        prefix,
+                        names,
+                        keys,
+                        specs[0],
+                        mod.scan_prequantize,
+                        target_prefix,
+                    )
+                )
         return groups
 
     def _plan_prequantized_gathers(self, template: nn.Module, layer_shapes):
-        """``(buffer prefix, layer param names, spec, quantize)`` per group.
+        """``(buffer prefix, layer param names, spec, quantize, target_prefix)`` per group.
 
         The groups `_prequantize_groups` picks for the single-template scan.
         """
         names = set(self.names)
         plan = [
-            (prefix, group_names, spec, quantize)
-            for prefix, group_names, _, spec, quantize in self._prequantize_groups(
-                template,
-                key_for=lambda n: _mangle(n) if n in names else None,
-                flattened=lambda n, k: n in layer_shapes,
+            (prefix, group_names, spec, quantize, target_prefix)
+            for prefix, group_names, _, spec, quantize, target_prefix in (
+                self._prequantize_groups(
+                    template,
+                    key_for=lambda n: _mangle(n) if n in names else None,
+                    layer_shape=lambda n, k: layer_shapes.get(n),
+                )
             )
         ]
         if plan:
@@ -1892,8 +1971,9 @@ class LayerStack:
         ``gather_slice``, add the row's balancer state, run the layer, return
         ``_scan_row_y`` (its token counts and/or EP load stats, or a scalar)
         -- but each group in ``prequant`` is also quantized from this rank's
-        shard, gathered in FP8, and passed in as ``<prefix>_q`` /
-        ``<prefix>_scale``. The BF16 gathers stay for their gradient routing.
+        shard, gathered in FP8, reshaped back to its unflattened leading dims
+        when flattened, and passed in as ``<prefix>_q`` / ``<prefix>_scale``.
+        The BF16 gathers stay for their gradient routing.
         """
 
         def scan_body(carry, slices):
@@ -1903,11 +1983,13 @@ class LayerStack:
                 )
                 for name in self.names
             }
-            for prefix, names, spec, quantize in prequant:
+            for prefix, names, spec, quantize, target_prefix in prequant:
                 shard = torch.cat(
                     [slices[_mangle(n)].detach() for n in names], dim=-1
                 )
-                q, scale = quantize(shard, functools.partial(gather_like, spec=spec))
+                q, scale = LayerStack._quantize_and_gather(
+                    shard, spec, quantize, target_prefix
+                )
                 params[f"{prefix}_q"] = q
                 params[f"{prefix}_scale"] = scale
             biases, counts = self._row_balancer_state(slices)
@@ -2170,8 +2252,7 @@ class LayerStack:
 def shard_expert_stacks(
     model: nn.Module,
     *,
-    parallel_dims: Any = None,
-    parallelism_context: Any = None,
+    parallelism_context: Any,
     training: Any = None,
     precision: Any = None,
 ) -> bool:
@@ -2192,9 +2273,7 @@ def shard_expert_stacks(
     ValueError: if EP is enabled on a stacked model but no routed-expert
       stacks were found under ``_EXPERT_STACK_PREFIX``.
   """
-  if parallel_dims is None:
-    parallel_dims = parallelism_context
-  if not getattr(parallel_dims, "ep_enabled", False):
+  if not getattr(parallelism_context, "ep_enabled", False):
     return False
   if not isinstance(getattr(model, "layers", None), StackedLayers):
     return False
@@ -2205,14 +2284,14 @@ def shard_expert_stacks(
   ]
   if not holders:
     raise ValueError(
-        f"expert parallelism (ep={parallel_dims.ep}) is enabled on a stacked "
+        f"expert parallelism (ep={parallelism_context.ep}) is enabled on a stacked "
         f"model, but no routed-expert stacks were found under prefix "
         f"{_EXPERT_STACK_PREFIX!r}"
     )
   for holder in holders:
     _shard_expert_holder(
         holder,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         training=training,
         precision=precision,
     )
@@ -2222,7 +2301,7 @@ def shard_expert_stacks(
 def _shard_expert_holder(
     holder: nn.Module,
     *,
-    parallel_dims: Any,
+    parallelism_context: Any,
     training: Any = None,
     precision: Any = None,
 ) -> None:
@@ -2250,16 +2329,16 @@ def _shard_expert_holder(
       continue
     num_experts = param.shape[1]
     holder._spmd_distribute_state(
-        parallel_dims, name, param, layout, is_param=True
+        parallelism_context, name, param, layout, is_param=True
     )
-  replicate = parallel_dims.dp_replicate_enabled
-  edp_mesh = parallel_dims.get_optional_mesh(
+  replicate = parallelism_context.dp_replicate_enabled
+  edp_mesh = parallelism_context.get_optional_mesh(
       ["dp_replicate", "edp_shard"] if replicate else ["edp_shard"]
   )
   assert edp_mesh is not None and num_experts is not None
   # As `apply_simple_fsdp`: the expert axis while edp_shard x ep fits in it, else
   # the next one.
-  shard_dim = 1 if edp_mesh["edp_shard"].size() * parallel_dims.ep <= num_experts else 2
+  shard_dim = 1 if edp_mesh["edp_shard"].size() * parallelism_context.ep <= num_experts else 2
   data_parallel(
       holder,
       edp_mesh,
@@ -2269,12 +2348,12 @@ def _shard_expert_holder(
           reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
       ),
       shard_dim=shard_dim,
-      non_dp_mesh=parallel_dims.get_optional_mesh("ep"),
+      non_dp_mesh=parallelism_context.get_optional_mesh("ep"),
   )
   logger.info(
       "Sharded %d routed-expert stacks over ep=%d (dim 1) and edp_shard=%d (dim %d)",
       len(holder._parameters),
-      parallel_dims.ep,
+      parallelism_context.ep,
       edp_mesh["edp_shard"].size(),
       shard_dim,
   )
@@ -2475,10 +2554,10 @@ def _stacked_model_class(
                 configure_simple_fsdp_shard_dims,
             )
 
-            pdims = kwargs.get("parallel_dims") or kwargs.get("parallelism_context")
+            pdims = kwargs.get("parallelism_context")
             shard_expert_stacks(
                 self,
-                parallel_dims=pdims,
+                parallelism_context=pdims,
                 training=kwargs.get("training"),
             )
             configure_simple_fsdp_shard_dims(self, pdims)

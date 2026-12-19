@@ -1947,7 +1947,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       ):
         gt_qwen3_5.parallelize_qwen3_5(
             None,
-            parallel_dims=SimpleNamespace(**enabled),
+            parallelism_context=SimpleNamespace(**enabled),
             training=None,
             parallelism=None,
             compile_config=None,
@@ -1957,13 +1957,13 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
 
   def test_graph_trainer_parallelize_ep_requires_simplefsdp(self):
     """Tests that GraphTrainer EP without SimpleFSDP fails before the model is touched."""
-    parallel_dims = SimpleNamespace(
+    parallelism_context = SimpleNamespace(
         tp_enabled=False, cp_enabled=False, pp_enabled=False, ep_enabled=True
     )
     with self.assertRaisesRegex(NotImplementedError, "EP requires SimpleFSDP"):
       gt_qwen3_5.parallelize_qwen3_5(
           None,
-          parallel_dims=parallel_dims,
+          parallelism_context=parallelism_context,
           training=None,
           parallelism=SimpleNamespace(use_simple_fsdp=False),
           compile_config=None,
@@ -1985,9 +1985,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     upstream_cfg = self._moe_debug_trainer_config()
     batch_sizes = dict(global_batch_size=1, local_global_batch_size=1)
     tpu_cfg.model.update_from_config(config=tpu_cfg, **batch_sizes)
-    Qwen35Model.Config.update_from_config(
-        upstream_cfg.model, config=upstream_cfg, **batch_sizes
-    )
+    upstream_cfg.model.set_sharding_(upstream_cfg.parallelism)
 
     def without_addresses(config):
       return re.sub(r" at 0x[0-9a-f]+", "", repr(config))

@@ -868,7 +868,11 @@ class TestMoE(unittest.TestCase):
             hidden_dim=32,
             num_experts=4,
             top_k=2,
-            param_init={},
+            param_init={
+                "w1_EFD": nn.init.zeros_,
+                "w2_EDF": nn.init.zeros_,
+                "w3_EFD": nn.init.zeros_,
+            },
         )
         routed = RoutedExperts(cfg)
         init_buf = mock.MagicMock()
@@ -881,6 +885,101 @@ class TestMoE(unittest.TestCase):
         ):
             routed.init_states()
         init_buf.assert_not_called()
+
+    def test_padding_mask_shared_experts_tp_ep_sp(self):
+        num_experts = 2
+        dim = 4
+        top_k = 1
+        for skip_padding in (False, True):
+            moe_config = make_moe_config(
+                num_experts=num_experts,
+                router=make_router_config(
+                    dim=dim,
+                    num_experts=num_experts,
+                    gate_param_init={"weight": nn.init.zeros_},
+                    score_func=Sigmoid.Config(),
+                    top_k=top_k,
+                ),
+                routed_experts=make_routed_experts_config(
+                    dim=dim,
+                    hidden_dim=8,
+                    num_experts=num_experts,
+                    top_k=top_k,
+                    param_init={
+                        "w1_EFD": nn.init.zeros_,
+                        "w2_EDF": nn.init.zeros_,
+                        "w3_EFD": nn.init.zeros_,
+                    },
+                ),
+                shared_experts=make_shared_expert_ffn_config(
+                    dim=dim,
+                    hidden_dim=8,
+                    w1_param_init={"weight": nn.init.ones_},
+                    w2w3_param_init={"weight": nn.init.ones_},
+                ),
+            )
+            moe_config.skip_padding_tokens = skip_padding
+            moe = moe_config.build()
+            # Rank 0 of TP=2, SP-sharded input (4 of 8 total tokens) with
+            # replicated full-sequence padding_mask_T of length 8.
+            x_TD = torch.ones(4, dim)
+            padding_mask_T = torch.tensor(
+                [False, True, False, True, False, False, False, False]
+            )
+            fake_tp_group = object()
+            fake_ep_mesh = object()
+
+            def _fake_redistribute(tensor, group, *, src, dst, **kwargs):
+                if dst == spmd.S(0):
+                    return tensor.chunk(2, dim=0)[0]
+                return tensor
+
+            with (
+                patch(
+                    "torchtitan.models.common.moe.spmd_mesh_group",
+                    return_value=fake_tp_group,
+                ),
+                patch(
+                    "torchtitan.models.common.moe.spmd_sparse_mesh",
+                    return_value=fake_ep_mesh,
+                ),
+                patch(
+                    "torchtitan.models.common.moe.spmd_dense_sp_enabled",
+                    return_value=True,
+                ),
+                patch(
+                    "torchtitan.models.common.moe.spmd.redistribute",
+                    side_effect=_fake_redistribute,
+                ),
+                patch.object(
+                    type(moe.routed_experts.token_dispatcher),
+                    "ep_mesh",
+                    new_callable=mock.PropertyMock,
+                    return_value=fake_ep_mesh,
+                ),
+                patch.object(
+                    moe.routed_experts.token_dispatcher,
+                    "accepts_padding_sentinel",
+                    create=True,
+                    return_value=True,
+                ),
+                patch.object(
+                    moe.routed_experts,
+                    "forward",
+                    return_value=torch.zeros_like(x_TD),
+                ),
+            ):
+                out_TD = moe(x_TD, padding_mask_T=padding_mask_T)
+
+            self.assertEqual(out_TD.shape, x_TD.shape)
+            if skip_padding:
+                # Padded rows (indices 1, 3 in rank 0's shard) must be zeroed.
+                self.assertTrue(torch.all(out_TD[1] == 0))
+                self.assertTrue(torch.all(out_TD[3] == 0))
+                self.assertTrue(torch.any(out_TD[0] != 0))
+                self.assertTrue(torch.any(out_TD[2] != 0))
+            else:
+                self.assertTrue(torch.all(out_TD != 0))
 
 
 if __name__ == "__main__":

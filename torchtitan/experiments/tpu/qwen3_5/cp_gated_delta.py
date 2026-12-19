@@ -49,7 +49,7 @@ import torch.nn.functional as F
 # pyformat: enable
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.config.transform import convert_config_type, ModelConfigTransform
-from torchtitan.distributed.parallel_dims import MeshAxisName
+from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import (
     spmd_dense_sp_enabled,
     spmd_mesh_group,
@@ -189,12 +189,21 @@ def _is_plain_linear(module: torch.nn.Module) -> bool:
   """
   if not isinstance(module, torch.nn.Linear):
     return False
-  if type(module) is torch.nn.Linear or type(module) is Linear:
+  forward = type(module).forward
+  if getattr(module, "num_linears", 1) != 1:
+    return False
+  # Upstream's ``Linear.forward`` only flattens/unflattens stacked weights
+  # (``num_linears > 1``) and delegates compute to ``_linear``; quantized/LoRA
+  # subclasses override ``_linear`` while SimpleFSDP dynamic subclasses keep it.
+  if forward is torch.nn.Linear.forward:
     return True
+  if forward is Linear.forward:
+    return type(module)._linear is Linear._linear
   # Upstream's TP projections (#4704) only add collectives around the same
   # ``F.linear`` when a TP group is active; without TP they are plain.
   return (
-      type(module) in (ColumnParallelLinear, RowParallelLinear)
+      forward in (ColumnParallelLinear.forward, RowParallelLinear.forward)
+      and type(module)._linear is Linear._linear
       and spmd_mesh_size(MeshAxisName.TP) == 1
   )
 
@@ -252,9 +261,9 @@ class CPTpuInnerGatedDeltaNet(TpuInnerGatedDeltaNet):
       )
     self.load_balancer = config.load_balancer
 
-  def _parallelize(self, parallel_dims: Any) -> None:
-    super()._parallelize(parallel_dims)
-    register_cp_rank_buffer(self, parallel_dims)
+  def _parallelize(self, parallelism_context: Any) -> None:
+    super()._parallelize(parallelism_context)
+    register_cp_rank_buffer(self, parallelism_context)
 
   def _init_self_buffers(
       self, *, buffer_device: torch.device | None = None
@@ -456,15 +465,6 @@ class CPTpuGatedDeltaNet(TpuGatedDeltaNet):
       full_positions: torch.Tensor | None = None,
   ) -> torch.Tensor:
     """``TpuGatedDeltaNet.forward`` with the configured CP strategy."""
-    tp_group = spmd_mesh_group(MeshAxisName.TP)
-    if tp_group is not None:
-      x_TD = spmd.redistribute(
-          x_TD,
-          tp_group,
-          src=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
-          dst=spmd.R,
-          backward_options={"op_dtype": x_TD.dtype},
-      )
     # The CP mesh is saved on the CP inner layer, which the transform always
     # installs (`GatedDeltaNetContextParallelTransform`).
     group = module_cp_group(self.inner_gated_delta_net)
@@ -486,6 +486,15 @@ class CPTpuGatedDeltaNet(TpuGatedDeltaNet):
       full_positions: torch.Tensor | None,
   ) -> torch.Tensor:
     """The ``allgather_reducescatter`` strategy (see the class docstring)."""
+    tp_group = spmd_mesh_group(MeshAxisName.TP)
+    if tp_group is not None:
+      x_TD = spmd.redistribute(
+          x_TD,
+          tp_group,
+          src=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
+          dst=spmd.R,
+          backward_options={"op_dtype": x_TD.dtype},
+      )
     inner = self.inner_gated_delta_net
     if not isinstance(inner, CPTpuInnerGatedDeltaNet):
       raise TypeError(
@@ -588,7 +597,13 @@ class GatedDeltaNetContextParallelTransform(ModelConfigTransform):
   cp_reduce_dtype: ReduceDtype = "float32"
   """``CPTpuGatedDeltaNet.Config.cp_reduce_dtype``."""
 
-  def transform(self, model: Module.Config) -> Module.Config:
+  def transform(
+      self,
+      model: Module.Config,
+      *,
+      context=None,
+  ) -> Module.Config:
+    del context
     if self.cp_strategy not in _CP_STRATEGIES:
       raise ValueError(
           f"cp_strategy must be one of {_CP_STRATEGIES}, got"

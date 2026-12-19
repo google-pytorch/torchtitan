@@ -10,6 +10,7 @@ from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.components.optimizer.lr_scheduler import LRSchedulersContainer
 from torchtitan.components.optimizer.optimizer import default_adamw
+from torchtitan.config import derive
 from torchtitan.config.configs import (
     ParallelismConfig,
     TrainingConfig,
@@ -23,6 +24,9 @@ from torchtitan.experiments.tpu.components.datasets import (
 from torchtitan.experiments.tpu.components.expert_parallel import (
     enable_expert_parallel,
     tune_expert_parallel,
+)
+from torchtitan.experiments.tpu.components.ffn import (
+    TpuSingleProjPackedFeedForward,
 )
 from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExperts,
@@ -49,11 +53,13 @@ from torchtitan.experiments.tpu.graph_trainer.deepseek_v3 import (
 from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     TpuGraphTrainer,
 )
+from torchtitan.experiments.tpu.kernels import fp8_linear
 from torchtitan.experiments.tpu.tpu_job_config import (
     LossKernelConfig,
     SplashAttentionKernelConfig,
     TPUConfig,
 )
+from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.deepseek_v3.model import DeepSeekV3Model
 from torchtitan.observability.profiler import Profiler
@@ -594,6 +600,63 @@ def deepseek_v3_671b_fsdp_scan_4x8x8_mla() -> TpuGraphTrainer.Config:
   config = deepseek_v3_671b_fsdp_scan_4x8x8()
   _use_mla_splash_kernel(config)
   return config
+
+
+def _with_fp8_linears(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
+  """Runs the MLA projections, dense FFNs and shared experts in FP8.
+
+  Each becomes a ``TpuFp8Linear``: e4m3 forward with dynamic row-wise scales,
+  BF16 backward (``kernels/fp8_linear.py``). ``convert_linears`` skips the
+  FFNs' stacked ``[2, F, D]`` w13, so those FFNs become
+  ``TpuSingleProjPackedFeedForward`` with an FP8 w13 over ``[2F, D]`` rows.
+  The backward stays BF16 as #93 picks for Qwen3's attention projections,
+  where quantizing dy cost more than the FP8 GEMM saved; not yet measured at
+  DeepSeek's shapes. The router gate stays BF16: FP8 error there can flip
+  top-k picks, for 0.25% of the FLOPs (``convert_linears`` skips its
+  ``RouterGateLinear`` anyway; listing it keeps the exclusion explicit).
+  lm_head stays BF16: its error lands on the logits, and the fused loss
+  override replaces it as a plain ``Linear.Config``. The routed experts are
+  unchanged.
+  """
+  assert config.model is not None
+  config.model = fp8_linear.convert_linears(
+      config.model,
+      filter_fqns=("router.gate", "lm_head"),
+      fp8_grad_input=False,
+  )
+  for _, ffn, parent, attr in list(config.model.traverse(FeedForward.Config)):
+    if type(ffn) is not FeedForward.Config:
+      continue
+    w13 = ffn.w13
+    fp8_w13 = fp8_linear.TpuFp8Linear.Config(
+        in_features=w13.in_features,
+        out_features=w13.out_features,
+        num_linears=w13.num_linears,
+        param_init=w13.param_init,
+        sharding_config=w13.sharding_config,
+        fp8_grad_input=False,
+    )
+    setattr(
+        parent,
+        attr,
+        derive(ffn, TpuSingleProjPackedFeedForward.Config, w13=fp8_w13),
+    )
+  return config
+
+
+def deepseek_v3_671b_proxy_scan_fp8_linears() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_scan`` with ``_with_fp8_linears``."""
+  return _with_fp8_linears(deepseek_v3_671b_proxy_scan())
+
+
+def deepseek_v3_671b_fsdp_scan_4x4x8_fp8_linears() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x4x8`` with ``_with_fp8_linears``."""
+  return _with_fp8_linears(deepseek_v3_671b_fsdp_scan_4x4x8())
+
+
+def deepseek_v3_671b_fsdp_scan_4x8x8_fp8_linears() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x8x8`` with ``_with_fp8_linears``."""
+  return _with_fp8_linears(deepseek_v3_671b_fsdp_scan_4x8x8())
 
 
 def _deepseek_v3_scan_ep(

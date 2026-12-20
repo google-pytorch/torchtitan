@@ -60,6 +60,10 @@ def indexer_attention(
     threshold_search: ThresholdSearch = "sort",
     sparse_attention: SparseAttention = "reference",
     indexer_loss: IndexerLoss.Config | None = None,
+    use_pallas_kl_bwd: bool = False,
+    use_pallas_mask_bits_indexer: bool = False,
+    save_output_fp8: bool = False,
+    fused_output_quant: bool = False,
 ) -> DeepSeekV32Attention.Config:
   """A V3 MLA config plus a lightning indexer (V3.2's attention).
 
@@ -109,6 +113,10 @@ def indexer_attention(
       attention, DeepSeekV32Attention.Config, inner_attention=inner_attention,
       indexer=indexer, sparse_attention=sparse_attention,
       indexer_loss=indexer_loss,
+      use_pallas_kl_bwd=use_pallas_kl_bwd,
+      use_pallas_mask_bits_indexer=use_pallas_mask_bits_indexer,
+      save_output_fp8=save_output_fp8,
+      fused_output_quant=fused_output_quant,
   )
 
 

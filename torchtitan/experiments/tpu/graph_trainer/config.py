@@ -369,6 +369,11 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # first use. Needs TT_SCAN_MOE_PIPELINE. Scheduling only; values are
   # unchanged.
   scan_backward_drop_pipeline_ties: bool = False
+  # With the above: a dropped tie's value that a token all-gather reads (the
+  # dispatch's local shard) keeps its own single-operand barrier, which keeps
+  # the shard's layout (no full-size layout copy after each gather at 4
+  # sequences/core). Scheduling and layout only; values are unchanged.
+  scan_backward_drop_pipeline_ties_fence_gather_inputs: bool = False
   # Explicit Dual-SparseCore collective pinning MLIR pass (TPU v7x).
   dual_sc_collectives: DualSparseCoreConfig = field(
       default_factory=DualSparseCoreConfig
@@ -841,6 +846,14 @@ def apply_tpu_graph_trainer_model_transforms(
     raise ValueError(
         "compile.scan_backward_drop_pipeline_ties requires "
         "--compile.use-scan-layers and compile.enable_passes"
+    )
+  if (
+      compile_config.scan_backward_drop_pipeline_ties_fence_gather_inputs
+      and not compile_config.scan_backward_drop_pipeline_ties
+  ):
+    raise ValueError(
+        "compile.scan_backward_drop_pipeline_ties_fence_gather_inputs requires "
+        "compile.scan_backward_drop_pipeline_ties"
     )
   if (
       compile_config.scan_backward_weight_prefetch

@@ -363,6 +363,12 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # backward instead of stalling the start of the body. Costs one more layer
   # of gathered weights in HBM.
   scan_backward_weight_prefetch: bool = False
+  # Drop the 2-microbatch MoE pipeline's forward tie barriers where the
+  # backward scan body recomputes them (keeps the forward ties and the
+  # backward mirror ties), so a recomputed token gather can finish at its
+  # first use. Needs TT_SCAN_MOE_PIPELINE. Scheduling only; values are
+  # unchanged.
+  scan_backward_drop_pipeline_ties: bool = False
   # Explicit Dual-SparseCore collective pinning MLIR pass (TPU v7x).
   dual_sc_collectives: DualSparseCoreConfig = field(
       default_factory=DualSparseCoreConfig
@@ -827,6 +833,13 @@ def apply_tpu_graph_trainer_model_transforms(
   ):
     raise ValueError(
         "compile.scan_backward_weight_prefetch requires "
+        "--compile.use-scan-layers and compile.enable_passes"
+    )
+  if compile_config.scan_backward_drop_pipeline_ties and not (
+      compile_config.use_scan_layers and compile_config.enable_passes
+  ):
+    raise ValueError(
+        "compile.scan_backward_drop_pipeline_ties requires "
         "--compile.use-scan-layers and compile.enable_passes"
     )
   if (

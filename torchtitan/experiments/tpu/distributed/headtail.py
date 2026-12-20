@@ -13,32 +13,52 @@ from typing import Any
 import numpy as np
 
 
-def headtail_chunk_order(cp_size: int) -> list[int]:
-  """Order of the ``2 * cp_size`` chunks: ``[0, 2cp-1, 1, 2cp-2, ...]``."""
-  return [c for r in range(cp_size) for c in (r, 2 * cp_size - 1 - r)]
+def headtail_chunk_order(cp_size: int, stripe_factor: int = 1) -> list[int]:
+  """Order of ``2 * cp_size * stripe_factor`` chunks grouped by CP rank.
+
+  For ``stripe_factor == 1``, returns ``[0, 2cp-1, 1, 2cp-2, ...]``. For
+  ``stripe_factor > 1``, divides the sequence into ``stripe_factor`` equal
+  macro-segments of ``2 * cp_size`` chunks and assigns rank ``r`` the head-tail
+  pair ``(g * 2cp + r, (g + 1) * 2cp - 1 - r)`` in every macro-segment ``g``,
+  balancing both linear causal work and concave sparse union sizes across ranks.
+  """
+  if stripe_factor < 1:
+    raise ValueError(f"stripe_factor must be >= 1, got {stripe_factor}.")
+  return [
+      c
+      for r in range(cp_size)
+      for g in range(stripe_factor)
+      for c in (g * 2 * cp_size + r, (g + 1) * 2 * cp_size - 1 - r)
+  ]
 
 
-def headtail_positions(seq_len: int, cp_size: int) -> np.ndarray:
-  """Positions ``0..seq_len-1`` rearranged into head-tail order.
+def headtail_positions(
+    seq_len: int, cp_size: int, stripe_factor: int = 1
+) -> np.ndarray:
+  """Positions ``0..seq_len-1`` rearranged into (striped) head-tail order.
 
   Entry ``i`` is the original position of the token at index ``i`` of the
   head-tail sequence; rank ``r`` holds indices
   ``[r * seq_len // cp_size, (r + 1) * seq_len // cp_size)``.
   """
-  if seq_len % (2 * cp_size):
+  n_chunks = 2 * cp_size * stripe_factor
+  if stripe_factor < 1 or seq_len % n_chunks:
     raise ValueError(
-        f"Sequence length ({seq_len}) must be divisible by 2 * cp_size"
-        f" ({2 * cp_size})."
+        f"Sequence length ({seq_len}) must be divisible by"
+        f" 2 * cp_size * stripe_factor ({n_chunks})."
     )
-  chunks = np.arange(seq_len, dtype=np.int32).reshape(2 * cp_size, -1)
-  return chunks[headtail_chunk_order(cp_size)].reshape(-1)
+  chunks = np.arange(seq_len, dtype=np.int32).reshape(n_chunks, -1)
+  return chunks[headtail_chunk_order(cp_size, stripe_factor)].reshape(-1)
 
 
-def reorder_sequence_jax(x: Any, cp_size: int) -> Any:
-  """Reorder a 1D JAX array of length S into head-tail load-balanced order."""
+def reorder_sequence_jax(
+    x: Any, cp_size: int, stripe_factor: int = 1
+) -> Any:
+  """Reorder a 1D JAX array of length S into (striped) head-tail order."""
   s = x.shape[0]
-  chunks = x.reshape(2 * cp_size, s // (2 * cp_size))
-  order = np.array(headtail_chunk_order(cp_size), dtype=np.int32)
+  n_chunks = 2 * cp_size * stripe_factor
+  chunks = x.reshape(n_chunks, s // n_chunks)
+  order = np.array(headtail_chunk_order(cp_size, stripe_factor), dtype=np.int32)
   return chunks[order, :].reshape(s)
 
 

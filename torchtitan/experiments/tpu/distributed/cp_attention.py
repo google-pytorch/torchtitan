@@ -22,6 +22,7 @@ below (see ``qwen3/config_registry.py``). Two strategies are provided:
 Tensor suffixes: ``T`` tokens, ``H`` heads, ``K`` qk head dim, ``V`` v head dim.
 """
 
+import contextlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, fields
@@ -78,6 +79,9 @@ __all__ = [
     "register_tpu_cp_reverter",
     "register_tpu_cp_validator",
     "reorder_sequence",
+    "get_cp_headtail_stripes",
+    "get_model_cp_headtail_stripes",
+    "set_cp_headtail_stripes",
     "save_cp_mesh",
     "tpu_cp_inner_attention",
     "tpu_cp_load_balancer",
@@ -95,6 +99,44 @@ _HEAD_DIM = 1
 _CP_RANK_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
 # Keys whose cache miss while tracing was already logged.
 _CP_RANK_MISS_WARNED: set[tuple[torch.device, int]] = set()
+_ACTIVE_CP_HEADTAIL_STRIPES: int = 1
+
+
+@contextlib.contextmanager
+def set_cp_headtail_stripes(stripes: int):
+  """Context manager activating multi-stripe head-tail CP sharding."""
+  global _ACTIVE_CP_HEADTAIL_STRIPES
+  if stripes < 1:
+    raise ValueError(f"cp headtail_stripes must be >= 1, got {stripes}.")
+  old = _ACTIVE_CP_HEADTAIL_STRIPES
+  _ACTIVE_CP_HEADTAIL_STRIPES = stripes
+  try:
+    yield
+  finally:
+    _ACTIVE_CP_HEADTAIL_STRIPES = old
+
+
+def get_cp_headtail_stripes() -> int:
+  """Returns the active head-tail CP stripe factor (default 1)."""
+  return _ACTIVE_CP_HEADTAIL_STRIPES
+
+
+def get_model_cp_headtail_stripes(model_config: Any) -> int:
+  """Returns the uniform ``headtail_stripes`` configured on a model (default 1)."""
+  if model_config is None or not hasattr(model_config, "traverse"):
+    return 1
+  found: set[int] = set()
+  for _, cfg, _, _ in model_config.traverse(CPInnerAttention.Config):
+    if hasattr(cfg, "headtail_stripes"):
+      found.add(int(getattr(cfg, "headtail_stripes")))
+  if not found:
+    return 1
+  if len(found) > 1:
+    raise ValueError(
+        "Inconsistent headtail_stripes across KVAllGatherCPInnerAttention "
+        f"layers: {sorted(found)}."
+    )
+  return next(iter(found))
 
 
 def _normalize_cp_device(device: torch.device | str) -> torch.device:
@@ -470,34 +512,43 @@ def reorder_sequence(
     cp_size: int,
     seq_dim: int = 1,
     to_contiguous: bool = False,
+    stripe_factor: int = 1,
 ) -> torch.Tensor:
   """Reorders ``tensor`` along ``seq_dim`` between contiguous and head-tail CP order.
 
   Matches MaxText's ``reorder_sequence`` (``maxtext/utils/max_utils.py``):
-  splits the sequence into ``2 * cp_size`` chunks and pairs chunk ``i`` from
-  the front with chunk ``2 * cp_size - 1 - i`` from the back so each rank's
-  ``S / cp_size`` shard has identical causal attention work.
+  splits the sequence into ``2 * cp_size * stripe_factor`` chunks and pairs
+  head-tail chunks within each stripe so every rank balances both linear causal
+  work and concave sparse union work.
   """
   if cp_size <= 1:
     return tensor
+  if stripe_factor < 1:
+    raise ValueError(f"stripe_factor must be >= 1, got {stripe_factor}.")
+  n_chunks = 2 * cp_size * stripe_factor
   seq_len = tensor.shape[seq_dim]
-  if seq_len % (2 * cp_size) != 0:
+  if seq_len % n_chunks != 0:
     raise ValueError(
         f"Sequence length ({seq_len}) must be divisible by"
-        f" 2 * cp_size ({2 * cp_size})."
+        f" 2 * cp_size * stripe_factor ({n_chunks})."
     )
-  chunk_size = seq_len // (2 * cp_size)
+  indices = headtail_chunk_order(cp_size, stripe_factor)
+  if to_contiguous:
+    # Inverse permutation: the head-tail index of each contiguous chunk.
+    indices = sorted(range(n_chunks), key=indices.__getitem__)
+  # Static slice + concatenate lowers to a single contiguous HBM copy in XLA
+  # instead of dynamic gather/scatter while-loops from torch.index_select.
+  if cp_size * stripe_factor <= 64:
+    chunks = torch.chunk(tensor, n_chunks, dim=seq_dim)
+    return torch.cat([chunks[i] for i in indices], dim=seq_dim)
+  chunk_size = seq_len // n_chunks
   orig_shape = list(tensor.shape)
   new_shape = (
       orig_shape[:seq_dim]
-      + [2 * cp_size, chunk_size]
+      + [n_chunks, chunk_size]
       + orig_shape[seq_dim + 1 :]
   )
   reshaped = tensor.reshape(new_shape)
-  indices = headtail_chunk_order(cp_size)
-  if to_contiguous:
-    # Inverse permutation: the head-tail index of each contiguous chunk.
-    indices = sorted(range(2 * cp_size), key=indices.__getitem__)
   idx_tensor = torch.tensor(indices, dtype=torch.long, device=tensor.device)
   reordered = torch.index_select(reshaped, seq_dim, idx_tensor)
   return reordered.reshape(orig_shape)
@@ -716,6 +767,11 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
       )
     self.reduce_dtype = TORCH_DTYPE_MAP[config.reduce_dtype]
     self.allow_reference_attention = config.allow_reference_attention
+    self.headtail_stripes = int(getattr(config, "headtail_stripes", 1))
+    if self.headtail_stripes < 1:
+      raise ValueError(
+          f"headtail_stripes must be >= 1, got {self.headtail_stripes}."
+      )
     # The local attention kernel, plugged in with set_local_attention.
     self.set_local_attention(None)
 
@@ -796,15 +852,16 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
         seg = _orig_segment_ids_from_positions(raw_positions)
         full_segment_ids = seg.unsqueeze(0) if seg.ndim == 1 else seg
 
-    # When multiple sequences (B > 1) are folded into 1D [B * S], head-tail
-    # reordering and CP sharding must happen per sequence of length S, not
-    # across the folded B * S axis.
+    # When multiple sequences (B > 1) are folded into 1D [B * S], or when
+    # multi-stripe head-tail CP is active (stripes > 1), reorder per sequence
+    # of length S with ``reorder_sequence`` and shard along the CP axis.
+    stripes = get_cp_headtail_stripes()
     if (
         seq_len is not None
         and isinstance(inp, torch.Tensor)
         and inp.ndim >= 1
-        and inp.shape[0] > seq_len
         and inp.shape[0] % seq_len == 0
+        and (inp.shape[0] > seq_len or stripes > 1)
     ):
       bsz = inp.shape[0] // seq_len
       shard_dims = (
@@ -818,15 +875,19 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
           continue
         if seq_dim != 0 or val.ndim < 1 or val.shape[0] != bsz * seq_len:
           raise ValueError(
-              f"KV all-gather CP with folded batch (B={bsz}, S={seq_len})"
-              f" expects {key!r} to be sharded on dim 0 with leading size"
-              f" {bsz * seq_len}; got seq_dim={seq_dim}, shape="
+              f"KV all-gather CP with folded/striped batch (B={bsz}, S={seq_len},"
+              f" stripes={stripes}) expects {key!r} to be sharded on dim 0 with"
+              f" leading size {bsz * seq_len}; got seq_dim={seq_dim}, shape="
               f"{tuple(val.shape)}."
           )
         rest = list(val.shape[1:])
         v_bs = val.reshape([bsz, seq_len] + rest)
         v_reord = reorder_sequence(
-            v_bs, cp_size=cp, seq_dim=1, to_contiguous=False
+            v_bs,
+            cp_size=cp,
+            seq_dim=1,
+            to_contiguous=False,
+            stripe_factor=stripes,
         )
         # Place the cp shard axis first so dim-0 chunking gives rank r
         # its [bsz, seq_len // cp] slice across all batch elements.
@@ -838,6 +899,13 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
           input_dict, input_shardings, cp_mesh, None, ptrr_mask_key
       )
     else:
+      if stripes > 1:
+        raise ValueError(
+            f"KV all-gather CP with headtail_stripes={stripes} requires "
+            "unflatten_seq_len to be set and input length divisible by "
+            f"seq_len (got seq_len={seq_len}, input shape="
+            f"{tuple(inp.shape) if isinstance(inp, torch.Tensor) else None})."
+        )
       prepare_context_parallel_input(
           input_dict, input_shardings, cp_mesh, "headtail", ptrr_mask_key
       )
@@ -963,7 +1031,13 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
         .movedim(0, 1)
         .reshape(bsz, cp * q_seq_len)
     )
-    pos_bs = reorder_sequence(pos_bs, cp_size=cp, seq_dim=1, to_contiguous=True)
+    pos_bs = reorder_sequence(
+        pos_bs,
+        cp_size=cp,
+        seq_dim=1,
+        to_contiguous=True,
+        stripe_factor=self.headtail_stripes,
+    )
     return _orig_segment_ids_from_positions(pos_bs)
 
   def forward(
@@ -973,6 +1047,11 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
       v_THV: torch.Tensor,
       **kwargs,
   ) -> torch.Tensor:
+    if self.headtail_stripes != 1:
+      raise NotImplementedError(
+          "KVAllGatherCPInnerAttention.forward (Splash/SDPA path) only "
+          f"supports headtail_stripes=1, got {self.headtail_stripes}."
+      )
     if kwargs.get("out_transform") is not None:
       # Neither the head-tail kernels nor the reference return the LSE.
       raise NotImplementedError(
@@ -1129,6 +1208,8 @@ class KVAllGatherCPScaledDotProductInnerAttention(
     reduce_dtype: Literal["float32", "bfloat16"] = "float32"
     allow_reference_attention: bool = False
     """Run ``local_forward`` on TPU when no kernel is plugged in (tests, tiny models)."""
+    headtail_stripes: int = 1
+    """Number of head-tail macro-stripes per sequence (>1 balances concave sparse CP load)."""
 
 
 class KVAllGatherCPVarlenInnerAttention(
@@ -1140,6 +1221,8 @@ class KVAllGatherCPVarlenInnerAttention(
     reduce_dtype: Literal["float32", "bfloat16"] = "float32"
     allow_reference_attention: bool = False
     """Run ``local_forward`` on TPU when no kernel is plugged in (tests, tiny models)."""
+    headtail_stripes: int = 1
+    """Number of head-tail macro-stripes per sequence (>1 balances concave sparse CP load)."""
 
 
 CPStrategy = Literal["ulysses", "all_gather"]

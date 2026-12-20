@@ -129,5 +129,215 @@ class DeepSeekV32MlaKernelTest(base_device_test.BaseAcceleratorDeviceTest):
           )
 
 
+  def test_pallas_kl_bwd_matches_reference(self):
+    """Bit-search top-k + 2D Pallas Indexer KL backward (torchtitan#432) matches reference."""
+    # Pallas f32 2D KL kernel uses lax.Precision.HIGHEST; match that on the
+    # TPU reference so bf16-pass f32 matmuls do not flip top-k ties.
+    prev_prec = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    self.addCleanup(torch.set_float32_matmul_precision, prev_prec)
+
+    doc_lens = (384, 128)
+    s_len = sum(doc_lens)
+    positions = torch.cat([torch.arange(n) for n in doc_lens])
+    segment_ids = torch.cat([torch.full((n,), i) for i, n in enumerate(doc_lens)])
+    x = torch.randn(s_len, self.reference.dim)
+    grad_out = torch.randn(s_len, self.reference.dim)
+
+    v3_config = deepseek_v3_tpu.deepseekv3_configs["671B"].layers[0].attention
+    loss_cfg = IndexerLoss.Config(coeff=1.0, sparse=True, log_metric=False)
+    ref_cfg = deepseek_v32_tpu.indexer_attention(
+        v3_config,
+        topk=128,
+        threshold_search="bits",
+        sparse_attention="reference",
+        indexer_loss=loss_cfg,
+    )
+    ref_mod = _build(ref_cfg)
+    pallas_cfg = dataclasses.replace(
+        ref_cfg,
+        sparse_attention="mla",
+        use_pallas_kl_bwd=True,
+    )
+    pallas_mod = _build(pallas_cfg)
+    pallas_mod.load_state_dict(ref_mod.state_dict())
+
+    AuxLoss.set_step_denominator(torch.tensor(float(s_len)))
+    self.addCleanup(AuxLoss.set_step_denominator, None)
+
+    want_out, want_dx, want_grads, _ = _run(
+        ref_mod, self.accelerator_device, x, grad_out, positions, segment_ids
+    )
+    got_out, got_dx, got_grads, _ = _run(
+        pallas_mod, self.accelerator_device, x, grad_out, positions, segment_ids
+    )
+    self.assertLess(_relative_error(got_out, want_out), _TOLERANCE, "out")
+    self.assertLess(_relative_error(got_dx, want_dx), _TOLERANCE, "dx")
+    for name, expected in want_grads.items():
+      self.assertLess(
+          _relative_error(got_grads[name], expected), _TOLERANCE, name
+      )
+
+  def test_pallas_kl_bwd_fp8_saved_grad_parity(self):
+    """Module-level grad parity for save_output_fp8 + fused_output_quant."""
+    prev_prec = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    self.addCleanup(torch.set_float32_matmul_precision, prev_prec)
+
+    doc_lens = (384, 128)
+    s_len = sum(doc_lens)
+    positions = torch.cat([torch.arange(n) for n in doc_lens])
+    segment_ids = torch.cat([torch.full((n,), i) for i, n in enumerate(doc_lens)])
+    x = torch.randn(s_len, self.reference.dim)
+    grad_out = torch.randn(s_len, self.reference.dim)
+
+    v3_config = deepseek_v3_tpu.deepseekv3_configs["671B"].layers[0].attention
+    loss_cfg = IndexerLoss.Config(coeff=1.0, sparse=True, log_metric=False)
+    base_cfg = deepseek_v32_tpu.indexer_attention(
+        v3_config,
+        topk=128,
+        threshold_search="bits",
+        sparse_attention="mla",
+        indexer_loss=loss_cfg,
+        use_pallas_kl_bwd=True,
+        use_pallas_mask_bits_indexer=True,
+    )
+    base_mod = _build(base_cfg)
+    AuxLoss.set_step_denominator(torch.tensor(float(s_len)))
+    self.addCleanup(AuxLoss.set_step_denominator, None)
+
+    want_out, want_dx, want_grads, _ = _run(
+        base_mod, self.accelerator_device, x, grad_out, positions, segment_ids
+    )
+    for fused_q in (False, True):
+      with self.subTest(fused_output_quant=fused_q):
+        cfg = dataclasses.replace(
+            base_cfg,
+            save_output_fp8=True,
+            fused_output_quant=fused_q,
+        )
+        mod = _build(cfg)
+        mod.load_state_dict(base_mod.state_dict())
+        got_out, got_dx, got_grads, _ = _run(
+            mod, self.accelerator_device, x, grad_out, positions, segment_ids
+        )
+        # e4m3 saved output introduces ~3.6% RMS error on o and downstream MLA grads;
+        # indexer grads use exact fp32 teacher and stay bit-identical (0.0).
+        self.assertLess(_relative_error(got_out, want_out), 0.05, "out")
+        self.assertLess(_relative_error(got_dx, want_dx), 0.05, "dx")
+        for name, expected in want_grads.items():
+          rel = _relative_error(got_grads[name], expected)
+          cos = torch.nn.functional.cosine_similarity(
+              got_grads[name].float().flatten(),
+              expected.float().flatten(),
+              dim=0,
+          ).item()
+          print(f"fp8_saved fused={fused_q} {name}: rel={rel:.4e} cos={cos:.6f}")
+          self.assertLess(rel, 0.05, f"{name} rel={rel:.4e}")
+          self.assertGreater(cos, 0.998, f"{name} cos={cos:.6f}")
+
+  def test_scan_remat_saves_fp8_output_and_mask_without_bwd_replay(self):
+    """save_regions=(ATTENTION_INDEXER_MASK, ATTENTION_INNER_ATTENTION) skips fwd replay in bwd."""
+    from unittest import mock  # pylint: disable=g-import-not-at-top
+    from torch._functorch import partitioners  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.components.remat_regions import (  # pylint: disable=g-import-not-at-top
+        ATTENTION_INDEXER_MASK,
+        ATTENTION_INNER_ATTENTION,
+    )
+    from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (  # pylint: disable=g-import-not-at-top
+        scan_with_remat_policy,
+    )
+    from torchtitan.experiments.tpu.overrides.real_rope import (  # pylint: disable=g-import-not-at-top
+        tpu_real_arithmetic_complex_rope,
+    )
+
+    s_len = 512
+    positions = torch.arange(s_len, device=self.accelerator_device)
+    segment_ids = torch.zeros(s_len, dtype=torch.int32, device=self.accelerator_device)
+    v3_config = deepseek_v3_tpu.deepseekv3_configs["671B"].layers[0].attention
+    cfg = deepseek_v32_tpu.indexer_attention(
+        v3_config,
+        topk=128,
+        threshold_search="bits",
+        sparse_attention="mla",
+        indexer_loss=IndexerLoss.Config(coeff=1.0, sparse=True, log_metric=False),
+        use_pallas_kl_bwd=True,
+        use_pallas_mask_bits_indexer=True,
+        save_output_fp8=True,
+        fused_output_quant=True,
+    )
+    cfg.rope = tpu_real_arithmetic_complex_rope(cfg.rope)
+    mod = _build(cfg).to(self.accelerator_device)
+    AuxLoss.set_step_denominator(
+        torch.tensor(float(s_len), device=self.accelerator_device)
+    )
+    self.addCleanup(AuxLoss.set_step_denominator, None)
+
+    orig_partition = partitioners.min_cut_rematerialization_partition
+    captured: list[tuple[torch.fx.GraphModule, torch.fx.GraphModule]] = []
+
+    def capture(joint, inputs, **kwargs):
+      fw, bw = orig_partition(joint, inputs, **kwargs)
+      captured.append((fw, bw))
+      return fw, bw
+
+    def _op_names(gm):
+      ops = []
+      for sub in gm.modules():
+        if isinstance(sub, torch.fx.GraphModule):
+          for n in sub.graph.nodes:
+            if n.op == "call_function" and isinstance(
+                n.target, torch._ops.OpOverload
+            ):
+              ops.append(n.target.name())
+      return ops
+
+    param_keys = [n for n, _ in mod.named_parameters()]
+    buf_keys = [n for n, _ in mod.named_buffers()]
+    xs_params = tuple(
+        p.detach().unsqueeze(0).requires_grad_() for _, p in mod.named_parameters()
+    )
+    xs_bufs = tuple(b.detach().unsqueeze(0) for _, b in mod.named_buffers())
+    n_params = len(param_keys)
+
+    def body(carry, layer_state):
+      state_dict = {
+          **dict(zip(param_keys, layer_state[:n_params])),
+          **dict(zip(buf_keys, layer_state[n_params:])),
+      }
+      out = torch.func.functional_call(
+          mod,
+          state_dict,
+          (carry, None),
+          {"positions": positions, "segment_ids": segment_ids},
+      )
+      return out, out.new_zeros(())
+
+    torch._dynamo.reset()
+    x = torch.randn(
+        s_len, self.reference.dim, device=self.accelerator_device, requires_grad=True
+    )
+    with mock.patch.object(
+        partitioners, "min_cut_rematerialization_partition", capture
+    ):
+      carry, _ = scan_with_remat_policy(
+          body,
+          x,
+          xs_params + xs_bufs,
+          frozenset({ATTENTION_INDEXER_MASK, ATTENTION_INNER_ATTENTION}),
+      )
+    carry.sum().backward()
+
+    self.assertNotEmpty(captured)
+    fw_ops = _op_names(captured[0][0])
+    bw_ops = _op_names(captured[0][1])
+    self.assertIn("pallas::lightning_indexer_mask_bits_detached", fw_ops)
+    self.assertIn("pallas::mla_splash_attn_fwd_fp8_output", fw_ops)
+    self.assertNotIn("pallas::lightning_indexer_mask_bits_detached", bw_ops)
+    self.assertNotIn("pallas::mla_splash_attn_fwd_fp8_output", bw_ops)
+    self.assertNotIn("pallas::mla_sparse_expanded_joint_fwd", bw_ops)
+    self.assertIn("pallas::mla_sparse_expanded_joint_kl_bwd_fp8_output", bw_ops)
+
+
 if __name__ == "__main__":
   absltest.main()

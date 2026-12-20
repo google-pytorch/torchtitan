@@ -15,6 +15,7 @@ Paper: https://arxiv.org/abs/2512.02556.
 """
 
 from dataclasses import dataclass
+import logging
 from typing import Any, Literal, get_args
 import warnings
 
@@ -40,9 +41,11 @@ from torchtitan.models.common.attention import segment_ids_from_positions
 from torchtitan.models.common.aux_loss import AuxLoss, _AuxLossInjection
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import LayerNorm
-from torchtitan.models.common.rope import RoPE
+from torchtitan.models.common.rope import CosSinRoPE, RoPE
 from torchtitan.models.deepseek_v3.model import Attention
 from torchtitan.protocols.module import Module
+
+logger = logging.getLogger(__name__)
 
 # DeepSeek-V3.2's indexer sizes: MaxText configs/models/deepseek3.2-671b.yml:57-59
 # (indexer_n_heads, indexer_head_dim, indexer_topk).
@@ -52,6 +55,26 @@ INDEXER_TOPK = 2048
 
 SparseAttention = Literal["reference", "mla"]
 ThresholdSearch = Literal["sort", "bits"]
+
+
+def _use_tpu_pallas_ops(tensor: torch.Tensor) -> bool:
+  return tensor.device.type == "tpu"
+
+
+def _is_exact_cossin_rope(rope: RoPE) -> bool:
+  """Matches ``CosSinRoPE`` (including ``SimpleFSDP`` dynamic subclasses).
+
+  Checks method identity rather than ``type(rope) is CosSinRoPE`` because
+  ``SimpleFSDP`` replaces ``module.__class__`` with a dynamic subclass
+  (``SimpleFSDP<Class>_N``) that inherits ``apply_rotary_emb`` and
+  ``_reshape_cache`` unchanged, while still excluding overrides with different
+  numerical contracts such as ``TpuActivationDtypeCosSinRoPE``.
+  """
+  return (
+      isinstance(rope, CosSinRoPE)
+      and type(rope).apply_rotary_emb is CosSinRoPE.apply_rotary_emb
+      and type(rope)._reshape_cache is CosSinRoPE._reshape_cache
+  )
 
 
 def _split_sequences(t: torch.Tensor, flat_ndim: int) -> torch.Tensor:
@@ -182,6 +205,31 @@ class Indexer(Module):
   ) -> tuple[torch.Tensor, torch.Tensor]:
     """RoPE on the first ``rope_head_dim`` dims of ``q [T, H, d]`` and ``k [T, 1, d]``."""
     split = [self.rope_head_dim, self.index_head_dim - self.rope_head_dim]
+    if (
+        _use_tpu_pallas_ops(q)
+        and _is_exact_cossin_rope(self.rope)
+        and self.index_head_dim == 128
+        and self.rope_head_dim == 64
+        and q.shape[0] % 128 == 0
+        and q.shape[1] % 16 == 0
+    ):
+      from torchtitan.experiments.tpu.kernels.fused_rope_pallas import (  # pylint: disable=g-import-not-at-top
+          fused_partial_cossin_rope,
+      )
+
+      k_pe, k_nope = torch.split(k, split, dim=-1)
+      rope_cache = self.rope._reshape_cache(k_pe, positions)
+      with spmd.no_typecheck():
+        cos = rope_cache[:, 0, : self.rope_head_dim]
+        sin = rope_cache[:, 0, self.rope_head_dim :]
+        q_rot = fused_partial_cossin_rope(q, cos, sin)
+      if spmd.is_type_checking() and spmd.has_local_type(q):
+        spmd.assert_type(
+            q_rot, spmd.get_local_type(q), spmd.get_partition_spec(q)
+        )
+      k_pe = self.rope.apply_rotary_emb(k_pe, None, rope_cache)
+      return q_rot, torch.cat([k_pe, k_nope], dim=-1)
+
     q_pe, q_nope = torch.split(q, split, dim=-1)
     k_pe, k_nope = torch.split(k, split, dim=-1)
     q_pe, k_pe = self.rope(q_pe, k_pe, positions)
@@ -442,6 +490,28 @@ class IndexerLoss(AuxLoss):
       return kl.sum()
 
 
+class _ScaleGradByDenom(torch.autograd.Function):
+  """Identity in forward; divides backward gradient by ``denom`` in float32.
+
+  Used by Pallas fused KL backward so the custom op receives the static
+  ``coeff`` while its backward gradients match ``AuxLoss.inject``'s dynamic
+  ``coeff / AuxLoss._step_denominator`` normalization without host syncs or
+  graph breaks.
+  """
+
+  @staticmethod
+  def forward(ctx, x: torch.Tensor, denom: torch.Tensor) -> torch.Tensor:  # pyrefly: ignore[bad-override]
+    ctx.save_for_backward(denom)
+    return x
+
+  @staticmethod
+  def backward(ctx, grad_x: torch.Tensor):  # pyrefly: ignore[bad-override]
+    (denom,) = ctx.saved_tensors
+    with spmd.no_typecheck():
+      scaled = (grad_x.float() / denom.float()).to(grad_x.dtype)
+    return scaled, None
+
+
 class _ZeroGradients(torch.autograd.Function):
   """Identity on ``carrier``; zero gradients for ``params``.
 
@@ -486,6 +556,25 @@ class DeepSeekV32Attention(Attention):
     q/k concat, k_pe broadcast, transposes or ``[B, H, S, S]`` scores."""
     indexer_loss: IndexerLoss.Config | None = None
     """None trains no indexer, as MaxText's ``indexer_loss_scaling_factor: 0``."""
+    use_pallas_kl_bwd: bool = False
+    """Use ``mla_splash_bwd(return_teacher=True)`` + 2D Pallas Indexer KL
+    backward (``kernels/indexer_kl_bwd_2d_pallas.py``) instead of XLA
+    ``IndexerLoss.per_query_sum`` when ``sparse_attention="mla"`` and
+    ``indexer_loss.sparse`` is True."""
+    use_pallas_mask_bits_indexer: bool = False
+    """Use the pure-TC fused Lightning Indexer Pallas kernel
+    (``kernels/indexer_mask_bits_pallas.py``) to emit ``mask_bits`` and exact
+    fp32 ``lse_q`` directly without materializing ``[B, S, S]`` scores.
+    Requires ``sparse_attention='mla'`` and, when ``indexer_loss`` is enabled,
+    ``use_pallas_kl_bwd=True``."""
+    save_output_fp8: bool = False
+    """Keep attention output in e4m3 (with per-token/head FP32 scales) inside
+    ``ATTENTION_INNER_ATTENTION`` so backward skips forward replay while
+    halving saved-output HBM bytes."""
+    fused_output_quant: bool = False
+    """Quantize MLA Splash output inside the forward kernel epilogue so no BF16
+    output reaches HBM. Requires ``save_output_fp8=True`` and
+    ``sparse_attention='mla'``."""
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -497,10 +586,51 @@ class DeepSeekV32Attention(Attention):
       raise ValueError(
           f"sparse_attention must be one of {get_args(SparseAttention)}, got "
           f"{config.sparse_attention!r}")
+    if config.use_pallas_kl_bwd:
+      if config.sparse_attention != "mla":
+        raise ValueError(
+            "use_pallas_kl_bwd=True requires sparse_attention='mla'."
+        )
+      if config.indexer_loss is not None and not config.indexer_loss.sparse:
+        raise ValueError(
+            "use_pallas_kl_bwd=True requires indexer_loss.sparse=True."
+        )
+      if config.indexer_loss is not None and config.indexer_loss.log_metric:
+        raise ValueError(
+            "use_pallas_kl_bwd=True requires indexer_loss.log_metric=False "
+            "(fused KL backward injects gradients directly without "
+            "materializing a forward scalar metric)."
+        )
+    if config.use_pallas_mask_bits_indexer:
+      if config.sparse_attention != "mla":
+        raise ValueError(
+            "use_pallas_mask_bits_indexer=True requires sparse_attention='mla'."
+        )
+      if config.indexer_loss is not None and not config.use_pallas_kl_bwd:
+        raise ValueError(
+            "use_pallas_mask_bits_indexer=True with indexer_loss enabled "
+            "requires use_pallas_kl_bwd=True."
+        )
+    if config.fused_output_quant and not config.save_output_fp8:
+      raise ValueError(
+          "fused_output_quant=True requires save_output_fp8=True."
+      )
+    if config.fused_output_quant and config.sparse_attention != "mla":
+      raise ValueError(
+          "fused_output_quant=True requires sparse_attention='mla'."
+      )
+    if config.save_output_fp8 and config.sparse_attention != "mla":
+      raise ValueError(
+          "save_output_fp8=True requires sparse_attention='mla'."
+      )
     if config.sparse_attention == "mla":
       check_mla_kernel_shapes(self, "sparse_attention='mla'")
     self.indexer = config.indexer.build()
     self.sparse_attention = config.sparse_attention
+    self.use_pallas_kl_bwd = config.use_pallas_kl_bwd
+    self.use_pallas_mask_bits_indexer = config.use_pallas_mask_bits_indexer
+    self.save_output_fp8 = config.save_output_fp8
+    self.fused_output_quant = config.fused_output_quant
     self.indexer_loss = (
         config.indexer_loss.build() if config.indexer_loss is not None else None
     )
@@ -536,8 +666,12 @@ class DeepSeekV32Attention(Attention):
             q, k, v, attention_masks=attention_masks, scale=self.softmax_scale,
             positions=positions, segment_ids=segment_ids,
         )
-    # Zero gradients on every path; IndexerLoss adds its own on the sparse one.
-    output = _ZeroGradients.apply(output, *self.indexer.parameters())
+    # Inject zero gradients only when IndexerLoss is inactive; otherwise
+    # IndexerLoss / fused KL already differentiates every indexer parameter,
+    # and adding a redundant zeros_like breaks FSDP gradient-reduction
+    # classification in GraphSplitter (fsdp_pipeline).
+    if not (sparse and self._indexer_loss_on()):
+      output = _ZeroGradients.apply(output, *self.indexer.parameters())
     return self.wo(output.contiguous().view(x.shape[0], -1))
 
   def _indexer_loss_on(self) -> bool:
@@ -589,17 +723,88 @@ class DeepSeekV32Attention(Attention):
     # Imported here: the kernel module needs torch_tpu.
     from torchtitan.experiments.tpu.kernels.mla_attention import (  # pylint: disable=g-import-not-at-top
         mla_attention,
+        pack_mask_bits,
     )
 
     q, kv, k_pe, cos, sin, segment_ids = mla_kernel_inputs(
         self, x, q_latent, attention_masks, positions, segment_ids
     )
-    mask_bits = None
-    if sparse:
-      mask_bits, score, allowed, mask = self._topk_mask_bits(
-          x, q_latent, positions, segment_ids
-      )
     with_loss = sparse and self._indexer_loss_on()
+    mask_bits = None
+    lse_q = None
+    if sparse:
+      if self.use_pallas_mask_bits_indexer or (with_loss and self.use_pallas_kl_bwd):
+        q_idx, k_idx, w_idx = self.indexer(x, q_latent, positions)
+        use_fused_mb = False
+        if self.use_pallas_mask_bits_indexer:
+          from torchtitan.experiments.tpu.kernels.indexer_mask_bits_pallas import (  # pylint: disable=g-import-not-at-top
+              MAX_SUPPORTED_SEQ_LEN,
+              indexer_mask_bits_detached_op,
+          )
+
+          seq_len = q_idx.shape[1]
+          head_dim = q_idx.shape[-1]
+          if (
+              seq_len <= MAX_SUPPORTED_SEQ_LEN
+              and seq_len % 128 == 0
+              and head_dim % 128 == 0
+          ):
+            use_fused_mb = True
+          else:
+            logger.warning(
+                "use_pallas_mask_bits_indexer=True unsupported for S=%d, D=%d "
+                "(requires S <= %d, S %% 128 == 0, D %% 128 == 0); falling back "
+                "to XLA bit-search.",
+                seq_len,
+                head_dim,
+                MAX_SUPPORTED_SEQ_LEN,
+            )
+        if use_fused_mb:
+          # Prepare detached inputs outside ATTENTION_INDEXER_MASK so
+          # scan_body_policy / select_indexer_mask save strictly (mask_bits, lse_q).
+          qi_c = q_idx.detach().contiguous()
+          ki_c = k_idx.detach().contiguous()
+          wi_c = w_idx.detach().float().contiguous()
+          if segment_ids is None:
+            seg_c = torch.zeros(
+                (q_idx.shape[0], q_idx.shape[1]),
+                dtype=torch.int32,
+                device=q_idx.device,
+            )
+          else:
+            seg_c = segment_ids.detach().to(torch.int32).contiguous()
+          with (
+              torch.no_grad(),
+              spmd.no_typecheck(),
+              annotate_region(ATTENTION_INDEXER_MASK),
+          ):
+            mask_bits, lse_q_raw = indexer_mask_bits_detached_op(
+                qi_c, ki_c, wi_c, seg_c, int(self.indexer.topk)
+            )
+          lse_q = lse_q_raw if (with_loss and self.use_pallas_kl_bwd) else None
+        else:
+          score = index_scores(q_idx, k_idx, w_idx)
+          allowed = allowed_keys(score.shape[-1], segment_ids, score.device)
+          mask = self.indexer.topk_mask(score, allowed)
+          if with_loss and self.use_pallas_kl_bwd:
+            with torch.no_grad():
+              lse_q_raw = (
+                  score.float().masked_fill(~mask, float("-inf")).logsumexp(dim=-1)
+              )
+          with annotate_region(ATTENTION_INDEXER_MASK):
+            mask_bits = pack_mask_bits(mask)
+            if with_loss and self.use_pallas_kl_bwd:
+              lse_q = lse_q_raw.clone()
+      else:
+        mask_bits, score, allowed, mask = self._topk_mask_bits(
+            x, q_latent, positions, segment_ids
+        )
+    if with_loss and self.use_pallas_kl_bwd:
+      with spmd.no_typecheck():
+        return self._mla_pallas_kl(
+            q, kv, k_pe, cos, sin, segment_ids, mask_bits,
+            q_idx, k_idx, w_idx, lse_q,
+        )
     # Only the sparse stage normalizes over the kernel's top-k keys.
     return_lse = with_loss and self.indexer_loss.sparse
     # The Pallas op has no spmd_types rule: run it unchecked, as
@@ -607,7 +812,10 @@ class DeepSeekV32Attention(Attention):
     with spmd.no_typecheck():
       output = mla_attention(
           q, kv, k_pe, cos, sin, segment_ids, scale=self.softmax_scale,
-          mask_bits=mask_bits, return_lse=return_lse,
+          mask_bits=mask_bits,
+          save_output_fp8=self.save_output_fp8,
+          fused_output_quant=self.fused_output_quant,
+          return_lse=return_lse,
       )
       if not with_loss:
         return output
@@ -617,6 +825,44 @@ class DeepSeekV32Attention(Attention):
         score, q_heads, k_heads, self.softmax_scale, allowed, mask, lse
     )
     return self.indexer_loss.inject(kl_sum, carrier=output)
+
+  def _mla_pallas_kl(
+      self,
+      q: torch.Tensor,
+      kv: torch.Tensor,
+      k_pe: torch.Tensor,
+      cos: torch.Tensor,
+      sin: torch.Tensor,
+      segment_ids: torch.Tensor,
+      mask_bits: torch.Tensor | None,
+      q_idx: torch.Tensor,
+      k_idx: torch.Tensor,
+      w_idx: torch.Tensor,
+      lse_q: torch.Tensor,
+  ) -> torch.Tensor:
+    """MLA Splash + fused-teacher 2D Pallas Indexer KL backward."""
+    from torchtitan.experiments.tpu.kernels.indexer_kl_bwd_2d_pallas import (  # pylint: disable=g-import-not-at-top
+        mla_sparse_expanded_joint,
+    )
+
+    assert self.indexer_loss is not None
+    denom = AuxLoss._step_denominator
+    if denom is None:
+      raise ValueError(
+          "AuxLoss.set_step_denominator() must be called with the "
+          "step's global valid-token count before the first forward."
+      )
+    q_idx_s = _ScaleGradByDenom.apply(q_idx, denom)
+    k_idx_s = _ScaleGradByDenom.apply(k_idx, denom)
+    w_idx_s = _ScaleGradByDenom.apply(w_idx, denom)
+    return mla_sparse_expanded_joint(
+        q, kv, k_pe, cos, sin, segment_ids, mask_bits,
+        q_idx_s, k_idx_s, w_idx_s, lse_q,
+        scale=self.softmax_scale,
+        kl_scale=float(self.indexer_loss.coeff),
+        save_output_fp8=self.save_output_fp8,
+        fused_output_quant=self.fused_output_quant,
+    )
 
   def _topk_mask_bits(
       self,

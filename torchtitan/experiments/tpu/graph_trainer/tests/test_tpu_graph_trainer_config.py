@@ -916,6 +916,19 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     ):
       self._qwen3_graph_config(config)
 
+  def test_scan_backward_drop_pipeline_ties_fence_gather_inputs_needs_drop(
+      self,
+  ):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = True
+    config.compile.enable_passes = True
+    config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs = True
+
+    with self.assertRaisesRegex(
+        ValueError, "pipeline_ties_fence_gather_inputs requires"
+    ):
+      self._qwen3_graph_config(config)
+
   def test_scan_offload_warns_that_the_budget_is_ignored(self) -> None:
     config = qwen3_8b()
     config.compile.use_scan_layers = True

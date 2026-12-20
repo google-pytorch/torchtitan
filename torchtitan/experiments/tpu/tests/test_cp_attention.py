@@ -503,8 +503,8 @@ class CPShardTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "Inconsistent headtail_stripes"):
       cp_attention.get_model_cp_headtail_stripes(fake_model)
 
-
-  def test_mtp_decoder_preprocess_inputs_delegates_to_cp_shard(self):
+  @parameterized.parameters(1, 4)
+  def test_mtp_decoder_preprocess_inputs_delegates_to_cp_shard(self, stripes):
     """MTPDecoder.preprocess_inputs uses KVAllGatherCPInnerAttention.cp_shard."""
     from torchtitan.models.deepseek_v3.mtp import MTPDecoder  # pylint: disable=g-import-not-at-top
 
@@ -521,6 +521,7 @@ class CPShardTest(parameterized.TestCase):
         cp_size=cp,
         seq_dim=1,
         to_contiguous=False,
+        stripe_factor=stripes,
     )
     expected_rank2 = expected_reord.reshape(bsz, cp, seq_len // cp)[:, 2, :].reshape(-1)
 
@@ -536,7 +537,9 @@ class CPShardTest(parameterized.TestCase):
         context_parallel_ptrr_mask_key=None,
     )
 
-    inner_cfg = KVAllGatherCPScaledDotProductInnerAttention.Config()
+    inner_cfg = KVAllGatherCPScaledDotProductInnerAttention.Config(
+        headtail_stripes=stripes
+    )
     fake_decoder = SimpleNamespace(
         mtp_layers=None,
         config=SimpleNamespace(first_full_attention_backend=inner_cfg),
@@ -562,6 +565,7 @@ class CPShardTest(parameterized.TestCase):
 
     with (
         set_unflatten_seq_len(seq_len),
+        cp_attention.set_cp_headtail_stripes(stripes),
         mock.patch.object(
             cp_attention, "prepare_context_parallel_input", fake_prepare
         ),
@@ -583,9 +587,7 @@ class CPShardTest(parameterized.TestCase):
     self.assertEqual(out_tokens.tolist(), expected_rank2.tolist())
     self.assertEqual(out_labels.tolist(), (expected_rank2 + 1000).tolist())
     self.assertTrue(hasattr(extra["positions"], "_cp_full_segment_ids"))
-    self.assertEqual(
-        tuple(extra["positions"]._cp_full_segment_ids.shape), (bsz, seq_len)
-    )
+    self.assertEqual(tuple(extra["positions"]._cp_full_segment_ids.shape), (bsz, seq_len))
 
 
 @unittest.skipUnless(dist.is_available(), "torch.distributed is unavailable")

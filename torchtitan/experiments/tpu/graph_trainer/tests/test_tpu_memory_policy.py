@@ -786,6 +786,16 @@ class TestSplashAttentionRegion(unittest.TestCase):
             ("pallas::mla_splash_attn_fwd", True),
             ("pallas::mla_splash_attn_fwd_fp8_output", True),
             ("pallas::mla_sparse_expanded_joint_fwd", True),
+            ("pallas::sparse_mla_absorbed_wuv_fwd_fp8", True),
+            ("pallas::sparse_mla_block_shared_wuv_fwd_fp8", True),
+            ("pallas::sparse_mla_absorbed_wuv_output", False),
+            ("pallas::sparse_mla_absorbed_wuv_joint_output", False),
+            ("pallas::sparse_mla_absorbed_wuv_bwd_only_fp8", False),
+            ("pallas::sparse_mla_absorbed_wuv_joint_kl_bwd_fp8", False),
+            ("pallas::sparse_mla_block_shared_wuv_output", False),
+            ("pallas::sparse_mla_block_shared_wuv_joint_output", False),
+            ("pallas::sparse_mla_block_shared_wuv_bwd_only_fp8", False),
+            ("pallas::sparse_mla_block_shared_wuv_joint_kl_bwd_fp8", False),
             ("pallas::splash_attn_bwd_0123456789abcdef", False),
             ("pallas::tokamax_splash_attn_bwd", False),
             ("pallas::mla_splash_attn_bwd", False),
@@ -828,6 +838,11 @@ class TestSplashAttentionRegion(unittest.TestCase):
         value = (o_q, o_scale, lse)
         self.assertTrue(policy_lib._is_fp8_output_splash_output(value))
         self.assertFalse(policy_lib._is_splash_output(value))
+        # SparseMLA absorbed w_uv FP8 uses 3D LSE (batch, seq, heads).
+        lse_3d = torch.empty(2, 8, 4, dtype=torch.float32, device="meta")
+        self.assertTrue(
+            policy_lib._is_fp8_output_splash_output((o_q, o_scale, lse_3d))
+        )
         # A wrong dtype, scales / LSE for another batch or seq, or an o width
         # other than heads * 128.
         bad = {

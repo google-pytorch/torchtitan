@@ -428,6 +428,81 @@ class CPShardTest(parameterized.TestCase):
         lb._generate_indices().reshape(-1).tolist(),
     )
 
+  @parameterized.parameters(
+      (32, 2, 2), (64, 4, 2), (64, 4, 4), (128, 8, 4),
+  )
+  def test_striped_headtail_bijection_roundtrip_and_cp_shard(
+      self, seq_len, cp, stripes
+  ):
+    """Multi-stripe head-tail is a balanced bijection with exact round-trip."""
+    from torchtitan.experiments.tpu.distributed.headtail import (  # pylint: disable=g-import-not-at-top
+        headtail_chunk_order,
+    )
+
+    order = headtail_chunk_order(cp, stripes)
+    self.assertEqual(sorted(order), list(range(2 * cp * stripes)))
+
+    pos = headtail_positions(seq_len, cp, stripes)
+    self.assertEqual(sorted(pos.tolist()), list(range(seq_len)))
+    per_rank = pos.reshape(cp, seq_len // cp)
+    rank_means = per_rank.mean(axis=1)
+    for m in rank_means:
+      self.assertAlmostEqual(float(m), (seq_len - 1) / 2.0, places=5)
+
+    x = torch.arange(2 * seq_len * 3, dtype=torch.float32).reshape(2, seq_len, 3)
+    reord = cp_attention.reorder_sequence(
+        x, cp_size=cp, seq_dim=1, to_contiguous=False, stripe_factor=stripes
+    )
+    restored = cp_attention.reorder_sequence(
+        reord, cp_size=cp, seq_dim=1, to_contiguous=True, stripe_factor=stripes
+    )
+    torch.testing.assert_close(restored, x)
+
+    # cp_shard with set_cp_headtail_stripes(stripes) shards B=1 via reorder_sequence.
+    raw = torch.arange(seq_len, dtype=torch.long)
+
+    def prepare(input_dict, input_shardings, cp_mesh, lb_type, ptrr_key):
+      del input_shardings, cp_mesh, ptrr_key
+      self.assertIsNone(lb_type)
+      for key in ("input", "positions"):
+        if key in input_dict:
+          input_dict[key] = input_dict[key].chunk(cp)[1]
+      return input_dict
+
+    cp_mesh = SimpleNamespace(
+        device_type="cpu", get_local_rank=lambda: 1, size=lambda dim=0: cp
+    )
+    with set_unflatten_seq_len(seq_len), cp_attention.set_cp_headtail_stripes(
+        stripes
+    ), mock.patch.object(
+        cp_attention, "prepare_context_parallel_input", prepare
+    ):
+      out = KVAllGatherCPInnerAttention.cp_shard(
+          {"input": raw.clone(), "positions": raw.clone()},
+          None,
+          cp_mesh,
+          "headtail",
+          None,
+      )
+    self.assertEqual(out["positions"].tolist(), per_rank[1].tolist())
+    self.assertEqual(cp_attention.get_cp_headtail_stripes(), 1)
+
+  def test_striped_headtail_rejects_splash_forward_and_mixed_config(self):
+    """Splash/SDPA forward fails closed when headtail_stripes > 1."""
+    cfg = KVAllGatherCPScaledDotProductInnerAttention.Config(headtail_stripes=4)
+    attn = cfg.build()
+    q = torch.randn(8, 2, 4)
+    with self.assertRaisesRegex(NotImplementedError, "headtail_stripes=1"):
+      attn(q, q, q)
+
+    c1 = KVAllGatherCPScaledDotProductInnerAttention.Config(headtail_stripes=2)
+    c2 = KVAllGatherCPScaledDotProductInnerAttention.Config(headtail_stripes=4)
+    fake_model = SimpleNamespace(
+        traverse=lambda cls: [("a", c1, None, None), ("b", c2, None, None)]
+    )
+    with self.assertRaisesRegex(ValueError, "Inconsistent headtail_stripes"):
+      cp_attention.get_model_cp_headtail_stripes(fake_model)
+
 
   def test_mtp_decoder_preprocess_inputs_delegates_to_cp_shard(self):
     """MTPDecoder.preprocess_inputs uses KVAllGatherCPInnerAttention.cp_shard."""

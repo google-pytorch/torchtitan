@@ -724,8 +724,521 @@ def bwd_staged(
 # -----------------------------------------------------------------------------
 
 
+def _bwd_staged_joint_kl_kernel(
+    *refs: Any,
+    seg: int,
+    heads: int,
+    d_nope: int,
+    d_rope: int,
+    h_idx: int,
+    d_idx: int,
+    cap: int,
+    sm_scale: float,
+    subt: int,
+    with_kl: bool = True,
+    return_o: bool = False,
+    has_q_rope_cs: bool = False,
+) -> None:
+  """Fuses SparseMLA backward and optional Sparse-K KL backward in one TC pass.
+
+  Uses zero-copy q-major `[NB, QB * H_idx, D_idx]` layout for `q_idx`/`w_idx`
+  (8-sublane aligned `H_idx` reductions) while keeping `dl [SEG, DLW]` separate
+  from `dki [SEG, D_idx]` so SparseCore scatter keeps `load_slots=4` on `DLW=640`
+  and batches `dki` across chunks. When `with_kl=False`, drops all Indexer refs
+  and scratch buffers (zero dead DMAs). When `return_o=True`, also recomputes
+  chunk-local `o_latent = P @ C_kv` in VMEM for fused `w_uv` zero-remat.
+  """
+  it = iter(refs)
+  ns_smem_ref = next(it)
+  grp_smem_ref = next(it)
+  rows_vmem_ref = next(it)
+  mem_vmem_ref = next(it)
+  qc_vmem_ref = next(it)
+  qpe_vmem_ref = next(it)
+  do_vmem_ref = next(it)
+  lse_vmem_ref = next(it)
+  delta_vmem_ref = next(it)
+  if with_kl:
+    qi_vmem_ref = next(it)
+    wi_vmem_ref = next(it)
+    lseq_vmem_ref = next(it)
+    klsc_vmem_ref = next(it)
+  else:
+    qi_vmem_ref = wi_vmem_ref = lseq_vmem_ref = klsc_vmem_ref = None
+  cs_vmem_ref = next(it) if has_q_rope_cs else None
+  dqn_vmem_ref = next(it)
+  dqr_vmem_ref = next(it)
+  dl_vmem_ref = next(it)
+  if with_kl:
+    dqi_vmem_ref = next(it)
+    dwi_vmem_ref = next(it)
+    dki_vmem_ref = next(it)
+  else:
+    dqi_vmem_ref = dwi_vmem_ref = dki_vmem_ref = None
+  o_vmem_ref = next(it) if return_o else None
+  dqn_scratch = next(it)
+  dqr_scratch = next(it)
+  if with_kl:
+    dqi_scratch = next(it)
+    dwi_scratch = next(it)
+  else:
+    dqi_scratch = dwi_scratch = None
+  o_scratch = next(it) if return_o else None
+
+  s_i = pl.program_id(0)
+  ns = ns_smem_ref[0]
+  block_id = grp_smem_ref[s_i]
+  first = jnp.logical_or(
+      s_i == 0, grp_smem_ref[jnp.maximum(s_i - 1, 0)] != block_id
+  )
+  last = jnp.logical_or(
+      s_i == ns - 1, grp_smem_ref[jnp.minimum(s_i + 1, cap - 1)] != block_id
+  )
+  m_rows = qc_vmem_ref.shape[1]
+  qb = m_rows // heads
+  m_idx_rows = qb * h_idx
+  d_tot = d_nope + d_rope
+  dlw = dl_vmem_ref.shape[1]
+  sub = seg // subt
+
+  @pl.when(first)
+  def _():
+    dqn_scratch[...] = jnp.zeros_like(dqn_scratch)
+    dqr_scratch[...] = jnp.zeros_like(dqr_scratch)
+    if with_kl:
+      assert dqi_scratch is not None and dwi_scratch is not None
+      dqi_scratch[...] = jnp.zeros_like(dqi_scratch)
+      dwi_scratch[...] = jnp.zeros_like(dwi_scratch)
+    if return_o:
+      assert o_scratch is not None
+      o_scratch[...] = jnp.zeros_like(o_scratch)
+
+  qc_bf16 = qc_vmem_ref[0].astype(jnp.bfloat16)
+  if has_q_rope_cs:
+    assert cs_vmem_ref is not None
+    qpe_bf16 = fwd_kernel.apply_complex_rope_vmem(
+        qpe_vmem_ref[0], cs_vmem_ref[0], qb, heads, inverse=False
+    ).astype(jnp.bfloat16)
+  else:
+    qpe_bf16 = qpe_vmem_ref[0].astype(jnp.bfloat16)
+  q_all = jnp.concatenate([qc_bf16, qpe_bf16], axis=1)
+  do = do_vmem_ref[0]
+  lse_log2 = safe_lse(lse_vmem_ref[0]) * jnp.float32(_LOG2E)
+  delta = delta_vmem_ref[0]
+
+  if with_kl:
+    assert qi_vmem_ref is not None and wi_vmem_ref is not None
+    assert lseq_vmem_ref is not None and klsc_vmem_ref is not None
+    qi_f = qi_vmem_ref[0]
+    wi_f = wi_vmem_ref[0]
+    qi_prec = (
+        jax.lax.Precision.HIGHEST if qi_f.dtype == jnp.float32 else None
+    )
+    lseq_col = lseq_vmem_ref[0][:, :1]
+    lseq_log2 = jnp.where(
+        jnp.isfinite(lseq_col), lseq_col * jnp.float32(_LOG2E), jnp.float32(0.0)
+    )
+    kl_scale = klsc_vmem_ref[0:1, 0:1]
+  else:
+    qi_f = wi_f = qi_prec = lseq_log2 = kl_scale = None
+
+  bits_all = mem_vmem_ref[...]
+  dq_acc = jnp.concatenate([dqn_scratch[...], dqr_scratch[...]], axis=1)
+  dqi_acc = dqi_scratch[...] if with_kl else None
+  dwi_acc = dwi_scratch[...] if with_kl else None
+  o_acc = o_scratch[...] if return_o else None
+  sm_scale_log2 = jnp.float32(sm_scale * _LOG2E)
+  inv_heads = jnp.float32(1.0 / float(heads))
+  r_iota = jax.lax.broadcasted_iota(jnp.int32, (qb, sub), 0)
+
+  for j in range(subt):
+    if subt == 1:
+      rows_tile = rows_vmem_ref[...]
+      bits_sub = bits_all
+    else:
+      sl = slice(j * sub, (j + 1) * sub)
+      rows_tile = rows_vmem_ref[sl, :]
+      bits_sub = bits_all[:, sl]
+
+    if with_kl:
+      lat_nope, lat_rope, k_idx_bf16 = (
+          fwd_kernel.unpack_latent_with_indexer_tile(
+              rows_tile, d_nope, d_rope, d_idx
+          )
+      )
+    else:
+      lat_nope, lat_rope = fwd_kernel.unpack_latent_split_tile(
+          rows_tile, d_nope, d_rope
+      )
+      k_idx_bf16 = None
+    lat_all = jnp.concatenate([lat_nope, lat_rope], axis=1)
+    # Unpack membership bitmask ONCE for both SparseMLA and Indexer KL.
+    shifted = jnp.right_shift(jnp.broadcast_to(bits_sub, (qb, sub)), r_iota)
+    sel_sub = jnp.bitwise_and(shifted, jnp.int32(1)) == jnp.int32(1)
+    bias = jnp.where(sel_sub, jnp.float32(0.0), jnp.float32(NEG_INF))
+
+    # --- SparseMLA backward (fused 576-dim MXU matmuls) ---
+    z = fwd_kernel.dot_nt(q_all, lat_all)
+    p = jnp.exp2(
+        fwd_kernel.add_bias(z * sm_scale_log2, bias, heads) - lse_log2
+    )
+    dp = fwd_kernel.dot_nt(do, lat_nope)
+    ds = p * (dp - delta)
+    if sm_scale != 1.0:
+      ds = ds * jnp.float32(sm_scale)
+    dsb = ds.astype(jnp.bfloat16)
+    pb = p.astype(jnp.bfloat16)
+    if return_o:
+      o_acc = o_acc + fwd_kernel.dot_nn(pb, lat_nope)
+    dq_acc = dq_acc + fwd_kernel.dot_nn(dsb, lat_all)
+    dl_q = _dot_tn(dsb, q_all)
+    dl_nope = dl_q[:, :d_nope] + _dot_tn(pb, do)
+    dl_rope = dl_q[:, d_nope:d_tot]
+    parts = [dl_nope, dl_rope]
+    if dlw > d_tot:
+      parts.append(jnp.zeros((sub, dlw - d_tot), jnp.float32))
+    dl_sub = jnp.concatenate(parts, axis=1)
+    if subt == 1:
+      dl_vmem_ref[...] = dl_sub
+    else:
+      dl_vmem_ref[j * sub : (j + 1) * sub, :] = dl_sub
+
+    # --- Fused Indexer KL backward in VMEM (q-major, zero HBM transpose) ---
+    if with_kl:
+      assert k_idx_bf16 is not None and dki_vmem_ref is not None
+      teacher_sub = jnp.sum(p.reshape(qb, heads, sub), axis=1) * inv_heads
+      k_idx_sub = k_idx_bf16.astype(qi_f.dtype)
+      idx_logits = jax.lax.dot_general(
+          qi_f,
+          k_idx_sub,
+          (((1,), (1,)), ((), ())),
+          precision=qi_prec,
+          preferred_element_type=jnp.float32,
+      )  # [qb * h_idx, sub]
+      pos = idx_logits > jnp.float32(0.0)
+      relu = jnp.where(pos, idx_logits, jnp.float32(0.0))
+      score_sub = jnp.sum(
+          (relu * wi_f).reshape(qb, h_idx, sub), axis=1
+      )  # [qb, sub]
+      q_prob_sub = jnp.where(
+          sel_sub,
+          jnp.exp2(
+              jnp.where(
+                  sel_sub,
+                  score_sub * jnp.float32(_LOG2E) - lseq_log2,
+                  jnp.float32(0.0),
+              )
+          ),
+          jnp.float32(0.0),
+      )
+      gs_sub = jnp.where(
+          sel_sub, kl_scale * (q_prob_sub - teacher_sub), jnp.float32(0.0)
+      )
+      gs_qm = jnp.broadcast_to(gs_sub[:, None, :], (qb, h_idx, sub)).reshape(
+          m_idx_rows, sub
+      )
+      dwi_acc = dwi_acc + jnp.sum(relu * gs_qm, axis=1, keepdims=True)
+      dlogits = jnp.where(pos, gs_qm * wi_f, jnp.float32(0.0)).astype(
+          qi_f.dtype
+      )
+      dqi_acc = dqi_acc + jax.lax.dot_general(
+          dlogits,
+          k_idx_sub,
+          (((1,), (0,)), ((), ())),
+          precision=qi_prec,
+          preferred_element_type=jnp.float32,
+      )
+      dki_sub = jax.lax.dot_general(
+          dlogits,
+          qi_f,
+          (((0,), (0,)), ((), ())),
+          precision=qi_prec,
+          preferred_element_type=jnp.float32,
+      )  # [sub, d_idx] f32
+      if subt == 1:
+        dki_vmem_ref[...] = dki_sub
+      else:
+        dki_vmem_ref[j * sub : (j + 1) * sub, :] = dki_sub
+
+  dqn_scratch[...] = dq_acc[:, :d_nope]
+  dqr_scratch[...] = dq_acc[:, d_nope:d_tot]
+  if with_kl:
+    assert dqi_scratch is not None and dwi_scratch is not None
+    dqi_scratch[...] = dqi_acc
+    dwi_scratch[...] = dwi_acc
+  if return_o:
+    assert o_scratch is not None
+    o_scratch[...] = o_acc
+
+  @pl.when(last)
+  def _():
+    dqn_vmem_ref[0] = dqn_scratch[...].astype(dqn_vmem_ref.dtype)
+    if has_q_rope_cs:
+      assert cs_vmem_ref is not None
+      dqr_roped = dqr_scratch[...].astype(dqr_vmem_ref.dtype)
+      dqr_vmem_ref[0] = fwd_kernel.apply_complex_rope_vmem(
+          dqr_roped, cs_vmem_ref[0], qb, heads, inverse=True
+      ).astype(dqr_vmem_ref.dtype)
+    else:
+      dqr_vmem_ref[0] = dqr_scratch[...].astype(dqr_vmem_ref.dtype)
+    if with_kl:
+      assert dqi_vmem_ref is not None and dwi_vmem_ref is not None
+      assert dqi_scratch is not None and dwi_scratch is not None
+      dqi_vmem_ref[0] = dqi_scratch[...].astype(dqi_vmem_ref.dtype)
+      dwi_vmem_ref[0] = dwi_scratch[...]
+    if return_o:
+      assert o_vmem_ref is not None and o_scratch is not None
+      o_vmem_ref[0] = o_scratch[...].astype(o_vmem_ref.dtype)
 
 
+def bwd_staged_joint_kl(
+    q_nope_blk: jax.Array,       # [NB, QB * H, D_nope]
+    q_rope_blk: jax.Array,       # [NB, QB * H, D_rope]
+    staged_joint: jax.Array,     # [cap * SEG, W_pad] u32
+    meta: training_meta.UnionMeta,
+    lse_blk: jax.Array,          # [NB, QB * H, 1] f32
+    delta_blk: jax.Array,        # [NB, QB * H, 1] f32
+    do_blk: jax.Array,           # [NB or nb_c, QB * H, D_nope] bf16
+    q_idx_qm: jax.Array | None,  # [NB, QB * H_idx, D_idx] (None when with_kl=False)
+    w_idx_qm: jax.Array | None,  # [NB, QB * H_idx, 1] f32 (None when with_kl=False)
+    lse_q_blk: jax.Array | None, # [NB, QB, 128] f32 (None when with_kl=False)
+    *,
+    d_nope: int,
+    d_rope: int,
+    h_idx: int,
+    d_idx: int,
+    sm_scale: float,
+    kl_scale: float,
+    subt: int = 1,
+    blk_off: int = 0,
+    prev: tuple[jax.Array, ...] | None = None,
+    dep: jax.Array | None = None,
+    pass_staged: bool = False,
+    with_kl: bool = True,
+    return_o: bool = False,
+    local_do: bool = False,
+    q_rope_cs_blk: jax.Array | None = None,
+    vmem_limit_bytes: int | None = None,
+    cost_estimate: pl.CostEstimate | None = None,
+    debug_checks: bool = False,
+    interpret: bool = False,
+) -> tuple[Any, ...]:
+  """Runs fused SparseMLA + optional Indexer KL backward on one staged chunk."""
+  qb, seg, cap = meta.qb, meta.seg, meta.num_seg_cap
+  nb_c = meta.nb
+  nb, m_rows, _ = q_nope_blk.shape
+  h = m_rows // qb
+  m_idx_rows = qb * h_idx
+  dlw = dl_row_width(d_nope, d_rope)
+  _, w_pad = fwd_kernel.packed_row_width(
+      d_nope, d_rope + (d_idx if with_kl else 0)
+  )
+  _require(
+      staged_joint.shape == (cap * seg, w_pad),
+      f"Expected staged_joint shape ({cap * seg}, {w_pad}), got {staged_joint.shape}.",
+  )
+  _require(
+      m_rows % 8 == 0 and (not with_kl or m_idx_rows % 8 == 0),
+      f"m_rows ({m_rows}) and m_idx_rows ({m_idx_rows}) must be multiples of 8.",
+  )
+  if local_do:
+    _require(
+        do_blk.shape == (nb_c, m_rows, d_nope),
+        f"local_do=True expects do_blk ({nb_c}, {m_rows}, {d_nope}), got {do_blk.shape}.",
+    )
+  eff_subt = subt if (subt >= 1 and seg % (subt * LANES) == 0) else 1
+
+  blk = lambda s, ns, g: (g[s] + blk_off, 0, 0)
+  blk_local = lambda s, ns, g: (g[s], 0, 0)
+  do_map = blk_local if local_do else blk
+
+  in_specs: list[Any] = [
+      pl.BlockSpec((seg, w_pad), lambda s, ns, g: (s, 0)),
+      pl.BlockSpec((None, 1, seg), lambda s, ns, g: (s, 0, 0)),
+      pl.BlockSpec((1, m_rows, d_nope), blk),
+      pl.BlockSpec((1, m_rows, d_rope), blk),
+      pl.BlockSpec((1, m_rows, d_nope), do_map),
+      pl.BlockSpec((1, m_rows, 1), blk),
+      pl.BlockSpec((1, m_rows, 1), blk),
+  ]
+  call_args: list[jax.Array] = [
+      meta.num_seg.reshape(1),
+      meta.seg_group,
+      staged_joint,
+      meta.x_mem,
+      q_nope_blk,
+      q_rope_blk,
+      do_blk,
+      lse_blk,
+      delta_blk,
+  ]
+  if with_kl:
+    assert q_idx_qm is not None and w_idx_qm is not None and lse_q_blk is not None
+    kl_scale_arr = jnp.full((8, LANES), kl_scale, dtype=jnp.float32)
+    in_specs.extend([
+        pl.BlockSpec((1, m_idx_rows, d_idx), blk),
+        pl.BlockSpec((1, m_idx_rows, 1), blk),
+        pl.BlockSpec((1, qb, LANES), blk),
+        pl.BlockSpec((8, LANES), lambda *_: (0, 0)),
+    ])
+    call_args.extend([
+        q_idx_qm,
+        w_idx_qm,
+        lse_q_blk.astype(jnp.float32),
+        kl_scale_arr,
+    ])
+  has_q_rope_cs = q_rope_cs_blk is not None
+  if has_q_rope_cs:
+    assert q_rope_cs_blk is not None
+    _require(
+        d_rope > 0 and (2 * d_rope) % LANES == 0,
+        f"bwd_staged_joint_kl: q_rope_cs_blk requires (2 * d_rope) % {LANES}"
+        f" == 0, got d_rope={d_rope}.",
+    )
+    in_specs.append(pl.BlockSpec((1, qb, 2 * d_rope), blk))
+    call_args.append(q_rope_cs_blk)
+
+  out_specs: list[Any] = [
+      pl.BlockSpec((1, m_rows, d_nope), blk),
+      pl.BlockSpec((1, m_rows, d_rope), blk),
+      pl.BlockSpec((seg, dlw), lambda s, ns, g: (s, 0)),
+  ]
+  out_shape: list[jax.ShapeDtypeStruct] = [
+      jax.ShapeDtypeStruct((nb, m_rows, d_nope), q_nope_blk.dtype),
+      jax.ShapeDtypeStruct((nb, m_rows, d_rope), q_rope_blk.dtype),
+      jax.ShapeDtypeStruct((cap * seg, dlw), jnp.float32),
+  ]
+  if with_kl:
+    assert q_idx_qm is not None
+    out_specs.extend([
+        pl.BlockSpec((1, m_idx_rows, d_idx), blk),
+        pl.BlockSpec((1, m_idx_rows, 1), blk),
+        pl.BlockSpec((seg, d_idx), lambda s, ns, g: (s, 0)),
+    ])
+    out_shape.extend([
+        jax.ShapeDtypeStruct((nb, m_idx_rows, d_idx), q_idx_qm.dtype),
+        jax.ShapeDtypeStruct((nb, m_idx_rows, 1), jnp.float32),
+        jax.ShapeDtypeStruct((cap * seg, d_idx), jnp.float32),
+    ])
+  o_out_idx = len(out_shape) if return_o else -1
+  if return_o:
+    out_specs.append(pl.BlockSpec((1, m_rows, d_nope), blk_local))
+    out_shape.append(
+        jax.ShapeDtypeStruct((nb_c, m_rows, d_nope), q_nope_blk.dtype)
+    )
+
+  n_in = _NUM_SCALAR_PREFETCH + len(in_specs)
+  n_out = len(out_shape)
+  extra: list[jax.Array] = []
+  aliases: dict[int, int] = {}
+  if prev is not None:
+    if with_kl:
+      _require(len(prev) == 4, f"Expected 4-tuple prev with with_kl=True, got {len(prev)}.")
+      in_specs.extend([pl.BlockSpec(memory_space=pl.ANY)] * 4)
+      aliases[n_in + 0] = 0
+      aliases[n_in + 1] = 1
+      aliases[n_in + 2] = 3
+      aliases[n_in + 3] = 4
+    else:
+      _require(len(prev) == 2, f"Expected 2-tuple prev with with_kl=False, got {len(prev)}.")
+      in_specs.extend([pl.BlockSpec(memory_space=pl.ANY)] * 2)
+      aliases[n_in + 0] = 0
+      aliases[n_in + 1] = 1
+    extra.extend(list(prev))
+  if dep is not None:
+    in_specs.append(pl.BlockSpec(memory_space=pl.ANY))
+    extra.append(dep)
+  if pass_staged:
+    out_specs.append(pl.BlockSpec(memory_space=pl.ANY))
+    out_shape.append(
+        jax.ShapeDtypeStruct(staged_joint.shape, staged_joint.dtype)
+    )
+    aliases[_NUM_SCALAR_PREFETCH] = n_out
+
+  scratch_shapes: list[Any] = [
+      pltpu.VMEM((m_rows, d_nope), jnp.float32),
+      pltpu.VMEM((m_rows, d_rope), jnp.float32),
+  ]
+  if with_kl:
+    scratch_shapes.extend([
+        pltpu.VMEM((m_idx_rows, d_idx), jnp.float32),
+        pltpu.VMEM((m_idx_rows, 1), jnp.float32),
+    ])
+  if return_o:
+    scratch_shapes.append(pltpu.VMEM((m_rows, d_nope), jnp.float32))
+
+  grid_spec = pltpu.PrefetchScalarGridSpec(
+      num_scalar_prefetch=_NUM_SCALAR_PREFETCH,
+      grid=(meta.num_seg,),
+      in_specs=in_specs,
+      out_specs=out_specs,
+      scratch_shapes=scratch_shapes,
+  )
+  n_x = len(extra)
+  n_p = 1 if pass_staged else 0
+  kern0 = functools.partial(
+      _bwd_staged_joint_kl_kernel,
+      seg=seg,
+      heads=h,
+      d_nope=d_nope,
+      d_rope=d_rope,
+      h_idx=h_idx,
+      d_idx=d_idx,
+      cap=cap,
+      sm_scale=sm_scale,
+      subt=eff_subt,
+      with_kl=with_kl,
+      return_o=return_o,
+      has_q_rope_cs=has_q_rope_cs,
+  )
+
+  def _kern(*refs: Any) -> None:
+    outs_ = refs[n_in + n_x : n_in + n_x + n_out]
+    scratch = refs[n_in + n_x + n_out + n_p :]
+    kern0(*refs[:n_in], *outs_, *scratch)
+
+  vmem_limit = (
+      fwd_kernel.default_vmem_limit_bytes()
+      if vmem_limit_bytes is None
+      else vmem_limit_bytes
+  )
+  eff_cost = (
+      fwd_kernel.estimate_tc_cost(
+          cap, us_per_seg=DEFAULT_BWD_US_PER_SEG + (10.0 if with_kl else 0.0)
+      )
+      if cost_estimate is None
+      else cost_estimate
+  )
+  outs = pl.pallas_call(
+      _kern,
+      grid_spec=grid_spec,
+      out_shape=out_shape,
+      input_output_aliases=aliases,
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=(pltpu.ARBITRARY,),
+          vmem_limit_bytes=vmem_limit,
+          disable_bounds_checks=not debug_checks,
+      ),
+      interpret=interpret,
+      name="sparse_mla_bwd_staged_joint_kl"
+      if with_kl
+      else "sparse_mla_bwd_staged_nokl",
+      cost_estimate=eff_cost,
+  )(*call_args, *extra)
+  dq_pair = (outs[0], outs[1])
+  dl_out = outs[2]
+  if with_kl:
+    dqi_out, dwi_out, dki_out = outs[3], outs[4], outs[5]
+  else:
+    dqi_out = dwi_out = dki_out = None
+  if return_o:
+    o_out = outs[o_out_idx]
+    if pass_staged:
+      return dq_pair, dl_out, dqi_out, dwi_out, dki_out, o_out, outs[n_out]
+    return dq_pair, dl_out, dqi_out, dwi_out, dki_out, o_out
+  if pass_staged:
+    return dq_pair, dl_out, dqi_out, dwi_out, dki_out, outs[n_out]
+  return dq_pair, dl_out, dqi_out, dwi_out, dki_out
 
 
 

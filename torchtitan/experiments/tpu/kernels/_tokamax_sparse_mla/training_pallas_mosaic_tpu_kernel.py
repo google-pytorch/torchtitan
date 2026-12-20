@@ -539,6 +539,99 @@ def pack_latent_padded(
   )
 
 
+def pack_latent_with_indexer_padded(
+    k_nope: jax.Array,
+    k_rope: jax.Array,
+    k_idx: jax.Array,
+) -> jax.Array:
+  """Packs `[S, D_nope]`, `[S, D_rope]`, `[S, D_idx]` bf16 into one `[S, W_pad]` u32.
+
+  Piggybacks `k_idx` into the trailing 128-lane padding of `[k_nope | k_rope]`
+  (for DeepSeek-V3.2 512+64+128 -> 352 <= 384 uint32 words = ZERO extra HBM
+  bytes and ZERO second SparseCore gather pass during joint backward!).
+  """
+  _require(
+      k_nope.ndim == 2 and k_rope.ndim == 2 and k_idx.ndim == 2,
+      "pack_latent_with_indexer_padded expects 2D arrays.",
+  )
+  s, d_nope = k_nope.shape
+  d_rope = k_rope.shape[1]
+  d_idx = k_idx.shape[1]
+  _require(
+      k_rope.shape[0] == s and k_idx.shape[0] == s,
+      f"Sequence length mismatch: {k_nope.shape}, {k_rope.shape}, {k_idx.shape}.",
+  )
+  w_used, w_pad = packed_row_width(d_nope, d_rope + d_idx)
+
+  def _xla_pack(cn_, kr_, ki_):
+    to_u32 = lambda x: jax.lax.bitcast_convert_type(
+        x.astype(jnp.bfloat16), jnp.uint16
+    ).astype(jnp.uint32)
+    hn, hr, hi = d_nope // 2, d_rope // 2, d_idx // 2
+    lo = jnp.concatenate(
+        [to_u32(cn_[:, :hn]), to_u32(kr_[:, :hr]), to_u32(ki_[:, :hi])], axis=1
+    )
+    hi_w = jnp.concatenate(
+        [to_u32(cn_[:, hn:]), to_u32(kr_[:, hr:]), to_u32(ki_[:, hi:])], axis=1
+    )
+    packed = lo | (hi_w << 16)
+    if w_pad > w_used:
+      return jnp.pad(packed, ((0, 0), (0, w_pad - w_used)))
+    return packed
+
+  row_bytes = (d_nope + d_rope + d_idx) * 2 + w_pad * 4
+  br = next(
+      (
+          b
+          for b in _PACK_BLOCK_ROWS
+          if s % b == 0 and b * row_bytes <= _PACK_TILE_MAX_BYTES
+      ),
+      0,
+  )
+  if s == 0 or br == 0 or d_nope % 256 != 0 or d_rope % 64 != 0 or d_idx % 128 != 0:
+    return _xla_pack(k_nope, k_rope, k_idx)
+
+  hn, hr, hi = d_nope // 2, d_rope // 2, d_idx // 2
+  out_type = jax.ShapeDtypeStruct((s, w_pad), jnp.uint32)
+  out_spec = pl.BlockSpec((br, w_pad), lambda i: (i, 0))
+  n_steps = s // br
+
+  def _pallas_all(cn_: jax.Array, kr_: jax.Array, ki_: jax.Array) -> jax.Array:
+    def _kern(step, c_ref, kpe_ref, kidx_ref, out_ref) -> None:
+      del step
+      cu = jax.lax.bitcast_convert_type(c_ref[...], jnp.uint16).astype(jnp.uint32)
+      ku = jax.lax.bitcast_convert_type(kpe_ref[...], jnp.uint16).astype(jnp.uint32)
+      iu = jax.lax.bitcast_convert_type(kidx_ref[...], jnp.uint16).astype(jnp.uint32)
+      lo = jnp.concatenate([cu[:, :hn], ku[:, :hr], iu[:, :hi]], axis=1)
+      hi_w = jnp.concatenate([cu[:, hn:], ku[:, hr:], iu[:, hi:]], axis=1)
+      packed = lo | (hi_w << 16)
+      if w_pad > w_used:
+        out_ref[...] = jnp.concatenate(
+            [packed, jnp.zeros((br, w_pad - w_used), jnp.uint32)], axis=1
+        )
+      else:
+        out_ref[...] = packed
+
+    return _launch_pack_kernel(
+        _kern,
+        (
+            cn_.astype(jnp.bfloat16),
+            kr_.astype(jnp.bfloat16),
+            ki_.astype(jnp.bfloat16),
+        ),
+        [
+            pl.BlockSpec((br, d_nope), lambda i: (i, 0)),
+            pl.BlockSpec((br, d_rope), lambda i: (i, 0)),
+            pl.BlockSpec((br, d_idx), lambda i: (i, 0)),
+        ],
+        out_spec,
+        out_type,
+        n_steps,
+    )
+
+  return jax.lax.platform_dependent(
+      k_nope, k_rope, k_idx, tpu=_pallas_all, default=_xla_pack
+  )
 
 
 @jax.tree_util.register_dataclass
@@ -1233,6 +1326,26 @@ def unpack_latent_split_tile(
   return lat_nope, lat_rope
 
 
+def unpack_latent_with_indexer_tile(
+    rows_vmem: jax.Array, d_nope: int, d_rope: int, d_idx: int
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Unpacks `(SEG, W_pad)` uint32 rows into `(lat_nope, lat_rope, k_idx)` bf16."""
+  hn = d_nope // 2
+  hr = d_rope // 2
+  hi_idx = d_idx // 2
+  hnr = hn + hr
+  w_used = hnr + hi_idx
+  w = rows_vmem[:, :w_used]
+  lo = jax.lax.bitcast_convert_type(
+      jnp.left_shift(w, jnp.uint32(16)), jnp.float32
+  ).astype(jnp.bfloat16)
+  hi = jax.lax.bitcast_convert_type(
+      jnp.bitwise_and(w, jnp.uint32(0xFFFF0000)), jnp.float32
+  ).astype(jnp.bfloat16)
+  lat_nope = jnp.concatenate([lo[:, :hn], hi[:, :hn]], axis=1)
+  lat_rope = jnp.concatenate([lo[:, hn:hnr], hi[:, hn:hnr]], axis=1)
+  k_idx = jnp.concatenate([lo[:, hnr:w_used], hi[:, hnr:w_used]], axis=1)
+  return lat_nope, lat_rope, k_idx
 
 
 def q_tile(qc_ref: Any, qpe_ref: Any, qsplit: bool) -> jax.Array:

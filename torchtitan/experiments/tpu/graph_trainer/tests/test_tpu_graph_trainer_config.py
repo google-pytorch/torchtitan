@@ -3589,7 +3589,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
   def test_dual_sc_collectives_config_validation_and_pipeline(self) -> None:
     config = graph_trainer_qwen3_debugmodel()
     config.compile.dual_sc_collectives.enabled = True
-    config.compile.dual_sc_collectives.pin_ops = ("ag", "ep_rs")
+    config.compile.dual_sc_collectives.pin_ops = ("ag", "ep_rs", "efsdp_rs")
     config.compile.dual_sc_collectives.fsdp_group_sizes = (64, 1024)
     apply_tpu_graph_trainer_model_transforms(config)
 

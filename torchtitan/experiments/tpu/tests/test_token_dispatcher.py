@@ -2061,13 +2061,21 @@ def _recording_roe_gather_kernels(calls=None):
 
     ``_roe_gather_fwd`` gathers rows (zero past the count) and
     ``_roe_gather_bwd`` sums each routed row's gradient into its token, as the
-    Pallas kernels do; ``safe_gather_block_size`` caps the block at 64 rows so
-    the tests see the clamp. When ``calls`` is given, every call is appended to
-    it (pass ``None`` under ``torch.compile`` to avoid side effects).
+    Pallas kernels do; ``safe_gather_block_size`` caps the block at 4 rows (below
+    ``cap = 8``) so the tests see the clamp. When ``calls`` is given, every call
+    is appended to it (pass ``None`` under ``torch.compile`` to avoid side effects).
     """
     import types
 
     fake = types.ModuleType(_RAGGED_GATHER_TC)
+
+    def roe_3d_tokens_unpadded(hidden_dim, itemsize):
+        if calls is not None:
+            calls.append(("unpadded_3d", hidden_dim, itemsize))
+        if hidden_dim <= 0 or hidden_dim % 128:
+            return False
+        packed_row_tile = max(8, 32 // itemsize)
+        return (hidden_dim // 128) % packed_row_tile == 0
 
     def roe_gather_out_2d(cap, itemsize, zero_pad_tail):
         if calls is not None:
@@ -2079,7 +2087,7 @@ def _recording_roe_gather_kernels(calls=None):
     ):
         if calls is not None:
             calls.append(("block", hidden_dim, itemsize, requested_block_size, out_2d))
-        return min(requested_block_size, 64)
+        return min(requested_block_size, 4)
 
     def _roe_gather_fwd(x_all, ids, start_count_2, cap, block, zero_pad_tail):
         if calls is not None:
@@ -2099,6 +2107,7 @@ def _recording_roe_gather_kernels(calls=None):
         return out.index_add(0, src_rows.long(), rows).to(grad_RD.dtype)
 
     for fn in (
+        roe_3d_tokens_unpadded,
         roe_gather_out_2d,
         safe_gather_block_size,
         _roe_gather_fwd,
@@ -2171,7 +2180,7 @@ def test_quantized_sort_gather_default_path_unchanged(zero_pad_tail):
     _, fwd_x, fwd_ids, _, fwd_cap, fwd_block, fwd_zpt = calls[2]
     assert fwd_x.dtype == torch.float8_e4m3fn
     assert torch.equal(_bits(fwd_x), _bits(x_all_q))
-    assert fwd_ids is ids and (fwd_cap, fwd_block, fwd_zpt) == (8, 8, zero_pad_tail)
+    assert fwd_ids is ids and (fwd_cap, fwd_block, fwd_zpt) == (8, 4, zero_pad_tail)
     assert calls[3][5:] == (8, 12, 2, 16, False)
     # The gathered rows and scales are the routed tokens', zero past count.
     rows = x_all_q[ids.long()]
@@ -2237,19 +2246,21 @@ def test_quantized_sort_gather_uses_a_custom_wire():
             self.seen = []
 
         def gather_rows(self, wire_all, ids, start_count_2, **kwargs):
-            self.seen.append((wire_all, ids, kwargs))
+            self.seen.append((wire_all, ids, start_count_2, kwargs))
             return sentinel
 
     custom = _Custom()
-    lhs_q, lhs_scale, x_grad, calls, (x_all_q, *_) = _run_quantized_sort_gather(
+    lhs_q, lhs_scale, x_grad, calls, (x_all_q, _, ids, _) = _run_quantized_sort_gather(
         custom
     )
     # The custom gather replaced the default one, and its rows reach the GEMM.
     assert lhs_q.dtype == torch.float8_e4m3fn
     assert torch.equal(_bits(lhs_q), _bits(sentinel))
     assert "fwd" not in [c[0] for c in calls]
-    [(wire_all, _, kwargs)] = custom.seen
+    [(wire_all, seen_ids, seen_sc, kwargs)] = custom.seen
     assert torch.equal(_bits(wire_all), _bits(x_all_q))
+    assert seen_ids is ids
+    assert torch.equal(seen_sc, torch.tensor([0, 6], dtype=torch.int32))
     assert kwargs == dict(
         cap=8, hidden_dim=256, gather_block_size=1024, zero_pad_tail=False
     )
@@ -2267,14 +2278,13 @@ def test_bf16_packed_wire_plugs_in_with_the_same_rows(roe_3d_tokens):
         x = _fp8_tokens().requires_grad_()
         scores = torch.rand(6, 2, generator=torch.Generator().manual_seed(1))
         ids = torch.randint(0, 4, (6, 2), generator=torch.Generator().manual_seed(2))
-        calls = []
         with mock.patch.object(td, "_ep_all_gather_impl", _fake_ep_all_gather()):
             (wire_all, scale_all, carrier), _, _ = dispatcher.dispatch_roe_ag(
                 x, scores, ids
             )
         token_ids = torch.tensor([3, 0, 7, 7, 11, 5, 0, 0], dtype=torch.int32)
         with mock.patch.dict(
-            sys.modules, {_RAGGED_GATHER_TC: _recording_roe_gather_kernels(calls)}
+            sys.modules, {_RAGGED_GATHER_TC: _recording_roe_gather_kernels(None)}
         ):
             _, lhs_q, lhs_scale = td._RoEQuantizedSortGather.apply(
                 carrier,
@@ -2430,10 +2440,19 @@ def test_dispatch_roe_ag_auto_3d_resolves_1byte_for_fp8():
     scores = torch.rand(4, 2, requires_grad=True)
     ids = torch.randint(0, 4, (4, 2))
     calls = []
-    with mock.patch.object(td, "_ep_all_gather_impl", _fake_ep_all_gather(calls)):
+    kernel_calls = []
+    with (
+        mock.patch.dict(
+            sys.modules,
+            {_RAGGED_GATHER_TC: _recording_roe_gather_kernels(kernel_calls)},
+        ),
+        mock.patch.object(td, "_ep_all_gather_impl", _fake_ep_all_gather(calls)),
+    ):
         (x_all_q, x_scale_G, carrier), _, _ = dispatcher.dispatch_roe_ag(
             x, scores, ids
         )
+    assert ("unpadded_3d", 2048, 1) in kernel_calls
+    assert ("unpadded_3d", 2048, 2) in kernel_calls
     assert calls[0] == ((4, 2048), torch.float8_e4m3fn)
     assert x_all_q.shape == (8, 2048)
     assert x_scale_G.shape == (8,)
@@ -2521,17 +2540,38 @@ def test_quantized_sort_gather_compiles_fullgraph(monkeypatch, mode):
     tokens_tbl = torch.tensor([11], dtype=torch.int32)
     blocks_tbl = torch.tensor([22], dtype=torch.int32)
 
+    x_eager = x.detach().clone().requires_grad_()
+    eager_carrier, eager_q, eager_scale = fn(
+        x_eager,
+        x_all_q,
+        x_scale_G,
+        ids,
+        start_count_2,
+        src_rows,
+        tokens_tbl,
+        blocks_tbl,
+    )
+    grad_out = torch.randn(
+        8, 256, generator=torch.Generator().manual_seed(13)
+    ).bfloat16()
+    eager_carrier.backward(grad_out)
+
     compiled = torch.compile(fn, fullgraph=True, backend="aot_eager")
     lhs_carrier, lhs_q, lhs_scale = compiled(
         x, x_all_q, x_scale_G, ids, start_count_2, src_rows, tokens_tbl, blocks_tbl
     )
-    lhs_carrier.sum().backward()
+    lhs_carrier.backward(grad_out)
 
     assert lhs_q.dtype == torch.float8_e4m3fn and lhs_q.shape == (8, 256)
     assert lhs_scale.dtype == torch.float32 and lhs_scale.shape == (8, 1)
+    assert torch.equal(_bits(lhs_q), _bits(eager_q))
+    assert torch.equal(lhs_scale, eager_scale)
     if mode == "skip_bwd":
         # AOTAutograd may materialize a zero grad at the compiled boundary.
+        assert x_eager.grad is None
         assert x.grad is None or bool((x.grad == 0).all())
     else:
         assert x.grad is not None and x.grad.shape == x.shape
-        assert float(x.grad.abs().sum()) > 0
+        assert x_eager.grad is not None
+        torch.testing.assert_close(x.grad, x_eager.grad)
+        assert float(x_eager.grad.abs().sum()) > 0

@@ -388,12 +388,13 @@ def _FluxModelConfigTypes() -> tuple[type, ...]:  # pylint: disable=invalid-name
 
 
 def align_model_context_length(config, *, shrink_rope: bool = True) -> None:
-  """Shrinks every RoPE cache on ``config.model`` to ``model.max_context_length``.
+  """Resizes every RoPE cache on ``config.model`` to ``model.max_context_length``.
 
   Upstream #5779 removed ``training.max_context_length`` in favor of
-  ``model.max_context_length``. When ``shrink_rope=True``, shrink every RoPE
-  cache to that length so flavors built with a larger RoPE cache don't OOM HBM;
-  caches are never grown.
+  ``model.max_context_length``. When ``shrink_rope=True``, resize every RoPE
+  cache to that length — shrinking saves HBM (so flavors built with a larger
+  RoPE cache don't OOM HBM), and growing covers recipes that train longer than
+  the flavor's RoPE cache (#358).
 
   ``BaseTPUTrainerConfig.__post_init__`` passes ``shrink_rope=False`` so
   derived recipes that raise ``max_context_length`` after constructing a base
@@ -415,7 +416,9 @@ def align_model_context_length(config, *, shrink_rope: bool = True) -> None:
   if traverse is None:
     return
   for _, rope, parent, attr in traverse(RoPE.Config):
-    if parent is None or rope.max_context_length <= max_context_length:
+    # Resize both ways: shrink to save HBM, grow for recipes longer than the
+    # flavor's RoPE cache (#358).
+    if parent is None or rope.max_context_length == max_context_length:
       continue
     new_rope = dataclasses.replace(rope, max_context_length=max_context_length)
     if isinstance(parent, list):

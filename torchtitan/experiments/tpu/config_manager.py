@@ -12,6 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# TEMPORARY: Fork-only compatibility CLI added during the #215 rebase to keep
+# existing dotted CLI overrides (`--section.field=val`), `--module` shorthands,
+# and `FlagMap` flags working after upstream removed `tyro` in
+# pytorch/torchtitan#4908.
+# TODO(#492): Migrate TPU entry points, tests, recipes, and docs off dotted
+# CLI overrides to upstream `ConfigLoader` + Python recipes and remove this
+# module.
+
 """Fork command line for TorchTitan configs: ``--module/--config`` + overrides.
 
 Upstream eeeb39b42 ("Replace Tyro CLI with Python config loading", #4908)
@@ -276,6 +284,21 @@ def _resolve_path(config: Any, raw_path: str) -> tuple[Any, str, list[Any]]:
   obj = config
   chain = [config]
   for depth, part in enumerate(parts[:-1]):
+    if isinstance(obj, (list, tuple)):
+      if not part.isdigit():
+        raise ConfigError(
+            f"--{raw_path}: {'.'.join(parts[:depth])!r} is a sequence; "
+            f"expected an integer index, got {part!r}"
+        )
+      idx = int(part)
+      if idx >= len(obj):
+        raise ConfigError(
+            f"--{raw_path}: index {idx} out of range for "
+            f"{'.'.join(parts[:depth])!r} (len={len(obj)})"
+        )
+      obj = obj[idx]
+      chain.append(obj)
+      continue
     if not dataclasses.is_dataclass(obj):
       raise ConfigError(
           f"--{raw_path}: {'.'.join(parts[:depth])!r} is not a config section"
@@ -529,13 +552,29 @@ def apply_cli_overrides(config: Any, tokens: list[str]) -> Any:
       parts[-1] = parts[-1][3:]
     path = ".".join(parts)
     parent, name, chain = _resolve_path(config, path)
-    if not dataclasses.is_dataclass(parent) or name not in _field_names(parent):
+    if dataclasses.is_dataclass(parent) and name in _field_names(parent):
+      targets = [parent]
+    elif isinstance(getattr(parent, "optimizers", None), (list, tuple)):
+      # ``--optimizer.lr`` etc.: ``OptimizersContainer.Config`` holds
+      # per-group optimizer configs in ``optimizers``, so fan out onto every
+      # entry that defines ``name``.
+      targets = [
+          o
+          for o in parent.optimizers
+          if dataclasses.is_dataclass(o) and name in _field_names(o)
+      ]
+      if not targets:
+        raise ConfigError(
+            f"--{key}: {type(parent).__qualname__} and its optimizers have no "
+            f"field {name!r}"
+        )
+    else:
       raise ConfigError(
           f"--{key}: {type(parent).__qualname__} has no field {name!r} "
           f"(fields: {sorted(_field_names(parent)) if dataclasses.is_dataclass(parent) else []})"
       )
-    tp = _leaf_type(parent, name)
-    current = getattr(parent, name)
+    tp = _leaf_type(targets[0], name)
+    current = getattr(targets[0], name)
     members = _union_members(tp) or ()
     non_none = tuple(m for m in members if m is not _NONE_TYPE)
     inner_tp = non_none[0] if len(non_none) == 1 else tp
@@ -608,8 +647,9 @@ def apply_cli_overrides(config: Any, tokens: list[str]) -> Any:
         raise ConfigError(f"--{key} requires a value")
       new_value = _coerce(tokens[i], tp, current=current, path=path)
       i += 1
-    setattr(parent, name, new_value)
-    note(chain)
+    for target in targets:
+      setattr(target, name, new_value)
+    note(chain if len(targets) == 1 and targets[0] is parent else chain + targets)
 
   # Re-run validation / derived defaults on every touched config, leaves
   # first, then the root (tyro rebuilt each level with the final values).

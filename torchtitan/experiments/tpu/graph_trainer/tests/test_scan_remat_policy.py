@@ -27,6 +27,7 @@ from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
 )
 from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
+    ATTENTION_INDEXER_MASK,
     ATTENTION_INNER_ATTENTION,
     GATED_DELTA_CORE,
     GATED_DELTA_IN_PROJ,
@@ -122,6 +123,16 @@ def _attention_term(scores: torch.Tensor) -> torch.Tensor:
     """Stands in for splash: a region whose output its backward reads."""
     with annotate_region(ATTENTION_INNER_ATTENTION):
         return torch.sigmoid(scores).sum(dim=-1, keepdim=True)
+
+
+def _sparse_attention_term(scores: torch.Tensor) -> torch.Tensor:
+    """Stands in for V3.2: a top-k mask, built from detached scores, that the
+    attention backward reads."""
+    kept = scores.detach()
+    threshold = kept.topk(TOP_K, dim=-1).values[..., -1:]
+    with annotate_region(ATTENTION_INDEXER_MASK):
+        mask = (kept >= threshold).to(scores.dtype)
+    return (torch.sigmoid(scores) * mask).sum(dim=-1, keepdim=True)
 
 
 def _body(h: torch.Tensor, w: torch.Tensor, *, extra):
@@ -313,6 +324,17 @@ class TestScanRematPolicy(unittest.TestCase):
         self.assertNotIn("aten.sigmoid.default", _ops(selected[0][1]))
         self._check_same_grads(got, want)
 
+    def test_a_saved_indexer_mask_skips_the_top_k_in_backward(self):
+        """With `attention.indexer_mask` saved, backward reads the mask instead of redoing the top-k."""
+        want, _ = _run(_legacy, extra=_sparse_attention_term)
+        _, unselected = _run(_saving(), extra=_sparse_attention_term)
+        got, selected = _run(
+            _saving(ATTENTION_INDEXER_MASK), extra=_sparse_attention_term
+        )
+        self.assertIn("aten.topk.default", _ops(unselected[0][1]))
+        self.assertNotIn("aten.topk.default", _ops(selected[0][1]))
+        self._check_same_grads(got, want)
+
     def test_the_policy_holds_under_non_strict_tracing(self):
         """Under the graph trainer's non-strict tracing, the policy's tags still reach the scan body."""
         extra = _both(_aux_term, _attention_term)
@@ -334,6 +356,13 @@ class TestScanRematPolicy(unittest.TestCase):
         # ... or no region at all (no MoE, no FSDP).
         with self.assertRaisesRegex(ValueError, "matched no op"):
             _run(_saving(ATTENTION_INNER_ATTENTION), extra=None)
+
+    def test_a_missing_indexer_mask_only_warns(self):
+        """V3.2 at sequences within the top-k builds no mask: a warning, not an error."""
+        want, _ = _run(_legacy)
+        with self.assertWarnsRegex(UserWarning, "attention.indexer_mask"):
+            got, _ = _run(_saving(ATTENTION_INDEXER_MASK))
+        self._check_same_grads(got, want)
 
     def test_refuses_an_unknown_save_region(self):
         with self.assertRaisesRegex(ValueError, "cannot save regions"):

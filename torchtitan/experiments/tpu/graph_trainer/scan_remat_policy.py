@@ -115,12 +115,22 @@ def _scan_with_static_shapes(body: Callable, init, xs):
 
 
 def scan_with_remat_policy(
-    body: Callable, init, xs, save_regions: Set[str] = frozenset()
+    body: Callable,
+    init,
+    xs,
+    save_regions: Set[str] = frozenset(),
+    *,
+    require_all: bool = True,
+    saved_out: set[str] | None = None,
 ):
     """``scan(body, init, xs)``, with the body saving only what the policy picks.
 
-    Raises if a requested save region matches no op in the body, e.g.
-    ``attention.inner_attention`` with SDPA instead of Splash.
+    Raises if a requested save region matches no op in the body (when
+    ``require_all=True``), e.g. ``attention.inner_attention`` with SDPA instead
+    of Splash. Multi-segment callers (e.g. dense + MoE scans) may pass
+    ``require_all=False`` and a shared ``saved_out`` set to validate coverage
+    across the union of segments instead of requiring every segment to expose
+    every region.
     """
     if not _torch_has_scan_sac_fixes():
         # The scan SAC fixes (pytorch/pytorch#203334, #203534) are in PyTorch 2.16.
@@ -157,11 +167,14 @@ def scan_with_remat_policy(
     # torch's default budget (1.0), and scan's partitioner keeps node meta
     # while it re-traces the body.
     result = _scan_with_static_shapes(checkpointed, init, xs)
-    missing = set(save_regions) - saved
-    if missing:
-        raise ValueError(
-            f"Save region(s) {sorted(missing)} matched no op in the scan body; "
-            "the model or its tracing no longer exposes them (e.g. SDPA "
-            "instead of Splash for attention.inner_attention)."
-        )
+    if saved_out is not None:
+        saved_out.update(saved)
+    if require_all:
+        missing = set(save_regions) - saved
+        if missing:
+            raise ValueError(
+                f"Save region(s) {sorted(missing)} matched no op in the scan body; "
+                "the model or its tracing no longer exposes them (e.g. SDPA "
+                "instead of Splash for attention.inner_attention)."
+            )
     return result

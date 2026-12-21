@@ -74,10 +74,40 @@ def _placeholder(body: torch.fx.GraphModule, index: int) -> Node:
     return body.graph.find_nodes(op="placeholder")[index]
 
 
+def _unwrap_views(node: object) -> object:
+    """Peel pure view/alias ops to find the underlying source node."""
+    cur = node
+    seen: set[Node] = set()
+    while isinstance(cur, Node) and cur not in seen and _is_view(cur) and cur.args:
+        seen.add(cur)
+        cur = cur.args[0]
+    return cur
+
+
+def _saved_carry_index(
+    body: torch.fx.GraphModule, node: object, num_carries: int
+) -> int | None:
+    """If ``node`` is ``clone([view*(]placeholder k))`` for ``0 <= k < num_carries``, return ``k``."""
+    if not (
+        isinstance(node, Node)
+        and node.target is torch.ops.aten.clone.default
+        and node.args
+    ):
+        return None
+    src = _unwrap_views(node.args[0])
+    phs = body.graph.find_nodes(op="placeholder")
+    for k in range(min(num_carries, len(phs))):
+        if src is phs[k]:
+            return k
+    return None
+
+
 def _is_saved_carry(body: torch.fx.GraphModule, node: object) -> bool:
     """Whether ``node`` is the saved layer input.
 
     Scan saves a carried input as ``clone(input)``, and the carry is input 0.
+    Match placeholder 0 directly (without unwrapping views) so a saved view-clone
+    of carry 0 (e.g. from microbatch splitting) cannot collide with ``layer_input``.
     """
     return (
         isinstance(node, Node)
@@ -276,8 +306,57 @@ def offload_scan_activations(
         num_forward_scans += 1
         body = _scan_body(gm, node)
         outs = _outputs(body)
+        num_carries = len(node.args[1])
+        # Guard multi-carry scans (e.g. TT_SCAN_MOE_CROSS_LAYER=1): saving
+        # extra carry placeholders (k >= 1, such as prev_partial_b) across all
+        # layers silently bloats HBM because SAVED_CARRY only offloads carry 0.
+        if num_carries > 1:
+            for idx in range(num_carries, len(outs)):
+                o = outs[idx]
+                carry_k = _saved_carry_index(body, o, num_carries)
+                if carry_k is not None and carry_k >= 1:
+                    val = o.meta.get("val") if isinstance(o, Node) else None
+                    shape = tuple(val.shape) if isinstance(val, torch.Tensor) else None
+                    raise RuntimeError(
+                        f"scan offload: {node.name} saves extra carry "
+                        f"placeholder {carry_k} ({o.name} shape={shape}) at "
+                        f"body output {idx}; ensure '{LAYER_OUTPUT}' is in "
+                        "compile.save_regions so backward does not retain "
+                        "carried intermediates in HBM"
+                    )
+        # Log every forward-scan output beyond carries so logs prove exactly
+        # which stacks are saved (offloaded vs resident in HBM).
+        for idx in range(num_carries, len(outs)):
+            o = outs[idx]
+            val = o.meta.get("val") if isinstance(o, Node) else None
+            shape = tuple(val.shape) if isinstance(val, torch.Tensor) else None
+            dtype = val.dtype if isinstance(val, torch.Tensor) else None
+            region = (
+                (o.meta.get("custom") or {}).get(REMAT_REGION)
+                if isinstance(o, Node)
+                else None
+            )
+            carry_k = _saved_carry_index(body, o, num_carries)
+            kind = (
+                f"carry[{carry_k}]"
+                if carry_k is not None
+                else (f"region={region}" if region else "other")
+            )
+            logger.info(
+                "scan offload inventory: %s out[%d] %s shape=%s dtype=%s (%s)",
+                node.name,
+                idx,
+                o.name if isinstance(o, Node) else repr(o),
+                shape,
+                dtype,
+                kind,
+            )
         for name in names:
-            saved = [i for i, o in enumerate(outs) if _is_named_save(body, o, name)]
+            saved = [
+                i
+                for i in range(num_carries, len(outs))
+                if _is_named_save(body, outs[i], name)
+            ]
             if name == SAVED_CARRY and len(saved) > 1:
                 raise RuntimeError(f"scan offload: {node.name} saves its carry twice")
             if name == SAVED_CARRY and not saved:

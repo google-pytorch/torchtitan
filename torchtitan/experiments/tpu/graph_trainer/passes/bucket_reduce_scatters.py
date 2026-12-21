@@ -34,8 +34,10 @@ dense bucket packs each full gradient into whole rows once and all-reduces it:
     g_i [n_i] -> pad to rows of 1024 -> cat -> pad to whole tiles
     -> one all-reduce -> per gradient: slice -> [group, k_i] -> this rank's row
 
-Same sums; all-reduce sends about twice the bytes of a reduce-scatter, but on
-gradients this small that is a few KiB instead of a padded bucket.
+Same sums; all-reduce sends about twice the bytes of a reduce-scatter and
+materializes the full gradient per rank (bounded by ``max_input_bytes`` per
+gradient and ``max_bucket_bytes`` per bucket), which is negligible for tiny
+per-rank chunks compared to a heavily padded reduce-scatter bucket.
 """
 
 from __future__ import annotations
@@ -299,6 +301,13 @@ def _packed_bytes(x: fx.Node, group_size: int) -> int:
     return group_size * rows * _ROW * val.element_size()
 
 
+def _dense_packed_bytes(x: fx.Node) -> int:
+    """Bytes ``x`` takes in a dense bucket: full gradient padded to whole rows."""
+    val = x.meta["val"]
+    rows = -(-val.numel() // _ROW)
+    return rows * _ROW * val.element_size()
+
+
 def bucket_reduce_scatters(
     graph: fx.Graph,
     max_input_bytes: int,
@@ -308,12 +317,13 @@ def bucket_reduce_scatters(
     """Bundle the gradient reduce-scatters in ``graph`` whose input is at most
     ``max_input_bytes``, one bucket per (layer, op, group, dtype).
 
-    With ``max_bucket_bytes`` > 0, a key's reduce-scatters are split, in graph
-    order, into consecutive buckets of at most that many bytes, including the
-    last tile pad. With ``dense_max_chunk_elems`` > 0, gradients whose per-rank
-    chunk has at most that many elements go to one dense all-reduce bucket per
-    (layer, op, group, dtype) instead. Returns what happened to each bucket of
-    two or more.
+    With ``max_bucket_bytes`` > 0, a key's reduce-scatters (and dense
+    all-reduce buckets) are split, in graph order, into consecutive buckets of
+    at most that many bytes, including the last tile pad. With
+    ``dense_max_chunk_elems`` > 0, gradients whose per-rank chunk has at most
+    that many elements go to dense all-reduce buckets per (layer, op, group,
+    dtype) instead (bounded by ``max_input_bytes`` and ``max_bucket_bytes``).
+    Returns what happened to each bucket of two or more.
     """
     keys = defaultdict(list)
     dense_keys = defaultdict(list)
@@ -362,8 +372,23 @@ def bucket_reduce_scatters(
         for key, items in buckets.items()
         if len(items) > 1
     }
+    dense_buckets = {}
     for key, items in dense_keys.items():
-        done[(*key, "dense")] = _bucket_dense(graph, items)
+        chunk, size = [], 0
+        for rs, wait in items:
+            n = _dense_packed_bytes(rs.args[0])
+            element_size = rs.args[0].meta["val"].element_size()
+            tile = _tile_rows(element_size) * _ROW * element_size
+            padded = -(-(size + n) // tile) * tile
+            if chunk and max_bucket_bytes and padded > max_bucket_bytes:
+                dense_buckets[(*key, "dense", len(dense_buckets))] = chunk
+                chunk, size = [], 0
+            chunk.append((rs, wait))
+            size += n
+        dense_buckets[(*key, "dense", len(dense_buckets))] = chunk
+    for key, items in dense_buckets.items():
+        if len(items) > 1:
+            done[key] = _bucket_dense(graph, items)
     return done
 
 

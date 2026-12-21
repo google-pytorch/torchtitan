@@ -171,19 +171,71 @@ class BucketReduceScattersTest(parameterized.TestCase):
         self.assertEqual(cat.args[1], 0)
 
     def test_dense_single_gradient_stays_in_reduce_scatter_bucket(self):
-        # A 32-element limit is met only by the norms; a 31-element limit by
-        # none, so nothing changes from the plain bucketing.
-        traced, _, body_gm = _trace(torch.float32)
-        apply_scan_reduce_scatter_bucketing_pass(
-            traced.gm, max_input_bytes=1 << 30, dense_max_chunk_elems=31
+        # Exactly one gradient qualifies for the dense limit (32 <= 32), while
+        # the second is larger (2048 > 32): the single dense candidate must
+        # fall back to the reduce-scatter bucket so both bundle together.
+        group_name = dist.group.WORLD.group_name
+        g = torch.fx.Graph()
+        small = g.placeholder("small")
+        small.meta["val"] = torch.empty(64, dtype=torch.float32)
+        large = g.placeholder("large")
+        large.meta["val"] = torch.empty(4096, dtype=torch.float32)
+        rs1 = g.call_function(_RS, (small, "sum", 2, group_name))
+        rs1.meta["val"] = torch.empty(32, dtype=torch.float32)
+        w1 = g.call_function(torch.ops._c10d_functional.wait_tensor.default, (rs1,))
+        w1.meta["val"] = rs1.meta["val"]
+        rs2 = g.call_function(_RS, (large, "sum", 2, group_name))
+        rs2.meta["val"] = torch.empty(2048, dtype=torch.float32)
+        w2 = g.call_function(torch.ops._c10d_functional.wait_tensor.default, (rs2,))
+        w2.meta["val"] = rs2.meta["val"]
+        g.output((w1, w2))
+
+        bucket_reduce_scatters(
+            g, max_input_bytes=1 << 30, dense_max_chunk_elems=32
         )
-        self.assertLen(_reduce_scatters(body_gm), 2)
+        self.assertLen(g.find_nodes(op="call_function", target=_RS), 1)
         self.assertEmpty(
-            body_gm.graph.find_nodes(
+            g.find_nodes(
                 op="call_function",
                 target=torch.ops._c10d_functional.all_reduce.default,
             )
         )
+
+    def test_dense_bucket_respects_max_bucket_bytes(self):
+        # float32 dense tile is [8, 1024] x 4 B = 32 KiB. Four 4096-element
+        # gradients take 4 rows (16 KiB) each: two fit in one 32 KiB bucket,
+        # so a 32 KiB cap splits them into two dense all-reduces.
+        group_name = dist.group.WORLD.group_name
+        g = torch.fx.Graph()
+        waits = []
+        for i in range(4):
+            x = g.placeholder(f"g{i}")
+            x.meta["val"] = torch.empty(4096, dtype=torch.float32)
+            rs = g.call_function(_RS, (x, "sum", 2, group_name))
+            rs.meta["val"] = torch.empty(2048, dtype=torch.float32)
+            w = g.call_function(
+                torch.ops._c10d_functional.wait_tensor.default, (rs,)
+            )
+            w.meta["val"] = rs.meta["val"]
+            waits.append(w)
+        g.output(tuple(waits))
+
+        cap = 32 * 1024
+        bucket_reduce_scatters(
+            g,
+            max_input_bytes=1 << 30,
+            max_bucket_bytes=cap,
+            dense_max_chunk_elems=2048,
+        )
+        self.assertEmpty(g.find_nodes(op="call_function", target=_RS))
+        ars = g.find_nodes(
+            op="call_function",
+            target=torch.ops._c10d_functional.all_reduce.default,
+        )
+        self.assertLen(ars, 2)
+        for ar in ars:
+            val = ar.meta["val"]
+            self.assertLessEqual(val.numel() * val.element_size(), cap)
 
     def test_bucket_cap_splits_a_layer(self):
         # float32 on 2 ranks: one tile is 2 x [8, 1024] x 4 B = 64 KiB, so no

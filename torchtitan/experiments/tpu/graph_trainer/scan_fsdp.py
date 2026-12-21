@@ -40,9 +40,13 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "ScanFSDPSpec",
+    "check_grad_reduce_deferrable",
     "configure_simple_fsdp_shard_dims",
     "gather_like",
     "gather_slice",
+    "gather_slice_deferred",
+    "gathered_shape",
+    "pending_grad",
     "plan_stacked_gathers",
     "reduce_max_like",
 ]
@@ -384,6 +388,120 @@ def gather_slice(shard: torch.Tensor, spec: ScanFSDPSpec | None) -> torch.Tensor
                 "out_dtype": mid_dtype if rep_pg is not None else shard_dtype,
             },
         )
+
+
+def check_grad_reduce_deferrable(name: str, spec: ScanFSDPSpec | None) -> None:
+    """Raises unless ``name``'s gradient reduction can move to the next step.
+
+    The deferred path reproduces only ``gather_slice``'s sharded case without a
+    replicate axis: one reduce-scatter over ``spec.group``. A replicated stack
+    (all-reduce) or an HSDP stack (reduce-scatter, then all-reduce) would need
+    its own deferred reduction, so refuse them rather than reduce differently.
+    """
+    if spec is None or not spec.sharded or spec.replicate_group is not None:
+        raise ValueError(
+            f"compile.scan_deferred_grad_reduce lists {name}, but only a stack "
+            "sharded over one axis, with no replicate axis, can defer its "
+            f"reduce-scatter; its plan is {spec}"
+        )
+
+
+def gathered_shape(shard_shape: torch.Size, spec: ScanFSDPSpec) -> torch.Size:
+    """The shape ``gather_slice`` returns for a layer shard of ``shard_shape``.
+
+    Read outside ``scan``: ``ProcessGroup.size()`` is a C++ call Dynamo cannot
+    trace inside the body (see ``ScanFSDPSpec.group``).
+    """
+    shape = list(shard_shape)
+    shape[spec.gather_dim] *= spec.group.size()
+    return torch.Size(shape)
+
+
+class _GatherGradToCarry(torch.autograd.Function):
+    """``gather_slice``'s forward; the gradient goes to ``pending``, unreduced.
+
+    ``pending`` is a scan carry whose forward value is never read. Its gradient
+    is the backward scan's carry, so this layer's gathered-weight gradient
+    reaches the next backward step (the previous layer) whole, and that step's
+    ``_ReduceCarriedGrad`` reduce-scatters it.
+    """
+
+    @staticmethod
+    def forward(ctx, shard, pending, spec):
+        del ctx, pending
+        # Dynamo traces this inside the scan body: see `gather_slice`.
+        with spmd.traceback_filtering("off"):
+            return spmd.all_gather(
+                shard,
+                spec.group,
+                src=spmd.S(spec.gather_dim),
+                dst=spmd.R,
+                op_dtype=spec.param_dtype,
+                out_dtype=spec.param_dtype or shard.dtype,
+            )
+
+    @staticmethod
+    def backward(ctx, grad):
+        return None, grad, None
+
+
+class _ReduceCarriedGrad(torch.autograd.Function):
+    """Zeros forward; backward reduce-scatters the carried gradient.
+
+    The reduce-scatter is the one ``gather_slice``'s ``spmd.all_gather``
+    backward runs, with the same dtypes (``bw_op_dtype`` in, the shard's dtype
+    out), so the reduced gradient is the in-step one, one scan step later. The
+    carry is in ``bw_op_dtype`` too, so it does not round a gradient the
+    in-step reduce-scatter would get unrounded.
+    """
+
+    @staticmethod
+    def forward(ctx, receiver, spec, shape):
+        ctx.spec = spec
+        ctx.shard_dtype = receiver.dtype
+        return receiver.new_zeros(
+            shape, dtype=spec.reduce_dtype or spec.param_dtype or receiver.dtype
+        )
+
+    @staticmethod
+    def backward(ctx, grad):
+        spec = ctx.spec
+        # Dynamo traces this backward with the scan body: see `gather_slice`.
+        with spmd.traceback_filtering("off"):
+            reduced = spmd.reduce_scatter(
+                grad,
+                spec.group,
+                src=spmd.P,
+                dst=spmd.S(spec.gather_dim),
+                scatter_dim=spec.gather_dim,
+                op_dtype=spec.reduce_dtype or spec.param_dtype or ctx.shard_dtype,
+                out_dtype=ctx.shard_dtype,
+            )
+        return reduced, None, None
+
+
+def gather_slice_deferred(
+    shard: torch.Tensor, pending: torch.Tensor, spec: ScanFSDPSpec
+) -> torch.Tensor:
+    """``gather_slice``, with the gradient left unreduced in ``pending``.
+
+    MaxText Lineage's backward scan does the same: it carries
+    ``w_prev_grad_unreduced`` and reduces it in the next step
+    (``maxtext/experimental/lineage/ops.py:806-815``). ``shard`` gets no
+    gradient here; ``pending_grad`` delivers it.
+    """
+    return _GatherGradToCarry.apply(shard, pending, spec)
+
+
+def pending_grad(
+    receiver: torch.Tensor, spec: ScanFSDPSpec, shape: torch.Size
+) -> torch.Tensor:
+    """A zero carry of ``shape``; its gradient is reduce-scattered into ``receiver``.
+
+    ``receiver`` is a layer shard (its shape and dtype); only its gradient is
+    used.
+    """
+    return _ReduceCarriedGrad.apply(receiver, spec, shape)
 
 
 def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:

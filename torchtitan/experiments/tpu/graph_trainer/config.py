@@ -292,6 +292,26 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # so a run resumes only under the same lengths; other lengths fail at load.
   # Model checkpoints load either way.
   scan_segment_lengths: tuple[int, ...] = ()
+  # With use_scan_layers: per-layer parameters (e.g.
+  # "moe.routed_experts.inner_experts.w2_EDF") whose gradient reduce-scatter
+  # runs one backward scan step later, under the previous layer's compute, as
+  # MaxText Lineage does (experimental/lineage/ops.py:806-815). Costs HBM: the
+  # carry holds one layer's unreduced gradient per parameter, and peak HBM rose
+  # 9.35 GiB per chip for the three expert weights (DeepSeek-V3 671B bf16, 256
+  # chips, 2 sequences per core). Stacks sharded on one axis with no replicate
+  # axis, period-1 scans and no FP8 pre-quantized gathers only. Empty: every
+  # gradient is reduced in the step that makes it.
+  # The carry holds the gradient in the reduce dtype (mixed_precision_reduce,
+  # else the gathered weight's dtype), so the deferred reduce-scatter gets what
+  # the in-step one would, also for a gradient that stays f32 in-step (dense
+  # attention and shared-expert weights). With an f32 reduce dtype and bf16
+  # expert weights this doubles the expert carry (estimated 1.31 -> 2.62 GiB
+  # per chip at 2 sequences per core).
+  # Pays off with the expert-gradient reduce-scatters pinned to a SparseCore
+  # (dual_sc_collectives.pin_ops "efsdp_rs", PR #415): without it XLA still
+  # starts the deferred reduce-scatters late (DeepSeek-V3 671B bf16, 256
+  # chips: -10.7% step time with the pin, +3.0% without, same job).
+  scan_deferred_grad_reduce: tuple[str, ...] = ()
   # Make each layer's local parameter gradients a dependency of the next
   # layer's recomputation. This prevents XLA from starting the next layer and
   # retaining both layers' recompute workspaces at once. It can lower peak HBM
@@ -850,6 +870,11 @@ def apply_tpu_graph_trainer_model_transforms(
           "compile.scan_segment_lengths only applies with "
           "--compile.use-scan-layers"
       )
+    if compile_config.scan_deferred_grad_reduce:
+      raise ValueError(
+          "compile.scan_deferred_grad_reduce only applies with "
+          "--compile.use-scan-layers"
+      )
     return
 
   check_scan_parallelism(config.parallelism)
@@ -861,6 +886,7 @@ def apply_tpu_graph_trainer_model_transforms(
       if memory_policy in ("tpu_selective", "tpu_selective_and_offload")
       else (),
       segment_lengths=tuple(compile_config.scan_segment_lengths),
+      deferred_grad_reduce=tuple(compile_config.scan_deferred_grad_reduce),
   )  # type: ignore[arg-type]
   if not builds_layer_loop(config.model):  # type: ignore[arg-type]
     raise AssertionError("--compile.use-scan-layers did not produce a scan")

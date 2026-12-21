@@ -48,6 +48,7 @@ from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import ScanFSDPSpec
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import gather_slice
+from torchtitan.experiments.tpu.graph_trainer import scan_fsdp
 
 # Imported here so it is not first imported under the mocked `call_backward`
 # below: it captures that method at import time.
@@ -151,6 +152,20 @@ def _hybrid_config():
     return config
 
 
+def _reads_only_tangents(node: fx.Node) -> bool:
+    """Whether every graph input ``node`` depends on is an incoming gradient."""
+    inputs, seen, todo = set(), set(), [node]
+    while todo:
+        n = todo.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        if n.op == "placeholder":
+            inputs.add(n.name)
+        todo.extend(n.all_input_nodes)
+    return bool(inputs) and all(name.startswith("tangents") for name in inputs)
+
+
 def _record_padding_masks(model) -> list:
     """Records the ``padding_mask`` keyword every layer call of ``model`` gets."""
     seen = []
@@ -176,6 +191,7 @@ def _build(
     segment_lengths: tuple[int, ...] = (),
     reduce_dtype: str = "float32",
     save_regions: tuple[str, ...] = (),
+    deferred_grad_reduce: tuple[str, ...] = (),
 ):
     """Build a model the way the trainer does: convert, build, parallelize, init.
 
@@ -191,8 +207,8 @@ def _build(
     before sharding, and the ``build_split_meshes`` both Qwen3 parallelize
     paths run right after it.
 
-    ``segment_lengths`` is passed to the stacking converter, see
-    ``with_tpu_stacked_layers``.
+    ``segment_lengths``, ``save_regions`` and ``deferred_grad_reduce`` are
+    passed to the stacking converter, see ``with_tpu_stacked_layers``.
     """
     parallel_dims = ParallelDims(
         dp_replicate=1,
@@ -212,6 +228,7 @@ def _build(
             use_scan=scan,
             segment_lengths=segment_lengths,
             save_regions=save_regions,
+            deferred_grad_reduce=deferred_grad_reduce,
         )
     else:
         convert = _layer_loop
@@ -1288,6 +1305,154 @@ class TestDeepSeekV3(unittest.TestCase):
                     output_bound=1e-4,
                     grad_bound=1e-3,
                 )
+
+    _ROUTED_EXPERTS = tuple(
+        f"moe.routed_experts.inner_experts.{w}"
+        for w in ("w1_EFD", "w2_EDF", "w3_EFD")
+    )
+
+    def _deferred_and_in_step(self):
+        """The scanned debug model with and without the expert reduce deferred.
+
+        Same weights, one backward each over the same tokens.
+        """
+        lengths = self._segment_lengths(self._config())
+        in_step = _build(
+            stacked=True, scan=True, config=self._config(), segment_lengths=lengths
+        )
+        deferred = _build(
+            stacked=True,
+            scan=True,
+            config=self._config(),
+            segment_lengths=lengths,
+            deferred_grad_reduce=self._ROUTED_EXPERTS,
+        )
+        deferred.load_state_dict(copy.deepcopy(in_step.state_dict()))
+        return in_step, deferred
+
+    def test_deferred_grad_reduce_matches_in_step(self):
+        """A gradient reduced one step later must be the in-step one, per layer.
+
+        The deferred path reduces layer i+1's gradient in layer i's backward
+        step and shifts it back a row. Off by one row, or reduced twice, and
+        training still runs to a plausible loss, so compare every stack's
+        gradient bit for bit: the reduction and its dtypes are the same ops,
+        only one step later.
+        """
+        in_step, deferred = self._deferred_and_in_step()
+        tokens = torch.randint(0, in_step.config.vocab_size, (TOKENS,))
+        for model in (in_step, deferred):
+            model(tokens).sum().backward()
+
+        n_compared = 0
+        for want_stack, got_stack in zip(
+            in_step.layers.stacks, deferred.layers.stacks, strict=True
+        ):
+            for name in want_stack.names:
+                key = name.replace(".", "__")
+                want = want_stack.holder_of(name)._parameters[key].grad
+                got = got_stack.holder_of(name)._parameters[key].grad
+                torch.testing.assert_close(
+                    got.to_local(), want.to_local(), rtol=0, atol=0, msg=name
+                )
+                n_compared += name in self._ROUTED_EXPERTS
+        self.assertEqual(n_compared, len(self._ROUTED_EXPERTS))
+
+    def test_deferred_grad_reduce_runs_in_the_next_step(self):
+        """Each expert reduce-scatter in the backward body reduces the carry.
+
+        In-step, the body reduce-scatters the weight gradient it just computed
+        from the layer's saved inputs. Deferred, it reduce-scatters the
+        gradient carried in from the step before, which the body reads only as
+        the incoming gradient (a ``tangents`` input) of its ``pending`` carry.
+        """
+        captured = []
+        partition = partitioners.min_cut_rematerialization_partition
+
+        def capture(joint, inputs, **kwargs):
+            forward, backward = partition(joint, inputs, **kwargs)
+            captured.append(backward)
+            return forward, backward
+
+        def carried_reduce_scatters(model) -> set[int]:
+            """How many reduce-scatters read only the carry, per backward graph.
+
+            A set, since one scan body can be partitioned more than once.
+            """
+            captured.clear()
+            tokens = torch.randint(0, model.config.vocab_size, (TOKENS,))
+            with patch.object(
+                partitioners, "min_cut_rematerialization_partition", capture
+            ):
+                model(tokens).sum().backward()
+            self.assertTrue(captured, "no scan body was partitioned")
+            return {
+                sum(
+                    _reads_only_tangents(node)
+                    for node in backward.graph.nodes
+                    if "reduce_scatter" in str(node.target)
+                )
+                for backward in captured
+            }
+
+        in_step, deferred = self._deferred_and_in_step()
+        self.assertEqual(carried_reduce_scatters(in_step), {0})
+        # The dense body has no expert stacks, so reduces nothing carried.
+        self.assertEqual(
+            carried_reduce_scatters(deferred), {0, len(self._ROUTED_EXPERTS)}
+        )
+
+    def test_rs_carry_holds_the_reduce_dtype(self):
+        """bf16 weights with an f32 reduce: the carry must be f32, not bf16.
+
+        ``attention.wo``'s gradient stays f32 in-step at 256 chips on TPU; a
+        bf16 carry rounds it before the f32 reduce-scatter. On CPU autograd
+        rounds the gathered weight's gradient to bf16 in both paths, so the
+        gradients match either way and only the carry's dtype tells them apart.
+        """
+        name = "attention.wo.weight"
+        key = name.replace(".", "__")
+        lengths = self._segment_lengths(self._config())
+        kwargs = dict(
+            stacked=True,
+            scan=True,
+            segment_lengths=lengths,
+            param_dtype="bfloat16",
+            reduce_dtype="float32",
+        )
+        in_step = _build(config=self._config(), **kwargs)
+        deferred = _build(
+            config=self._config(), deferred_grad_reduce=(name,), **kwargs
+        )
+        deferred.load_state_dict(copy.deepcopy(in_step.state_dict()))
+        tokens = torch.randint(0, in_step.config.vocab_size, (TOKENS,))
+        for model in (in_step, deferred):
+            model(tokens).sum().backward()
+
+        for want_stack, got_stack in zip(
+            in_step.layers.stacks, deferred.layers.stacks, strict=True
+        ):
+            want = want_stack.holder_of(name)._parameters[key].grad
+            got = got_stack.holder_of(name)._parameters[key].grad
+            torch.testing.assert_close(
+                got.to_local(), want.to_local(), rtol=0, atol=0
+            )
+            shard = got_stack.holder_of(name)._parameters[key].to_local()[0]
+            carry = scan_fsdp.pending_grad(
+                shard, got_stack.fsdp_plan[key], shard.shape
+            )
+            self.assertEqual(carry.dtype, torch.float32)
+
+    def test_deferred_grad_reduce_refuses_an_unknown_name(self):
+        """A misspelt name would defer nothing and look like a no-op run."""
+        with self.assertRaisesRegex(ValueError, "not stacked layer parameters"):
+            _build(
+                stacked=True,
+                scan=True,
+                config=self._config(),
+                segment_lengths=self._segment_lengths(self._config()),
+                deferred_grad_reduce=("moe.no_such.weight",),
+            )
 
     def test_mtp_layers_are_refused(self):
         """The layer loop runs the main decoder only, so MTP would train nothing."""

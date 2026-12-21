@@ -1686,6 +1686,55 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
           (32768, 16777216),
       )
 
+  def test_deepseek_v3_671b_ep16_bf16_recipe_has_no_fp8(self) -> None:
+    config = deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16()
+    parent = deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8()
+
+    self.assertEqual(config.parallelism, parent.parallelism)
+    self.assertEqual(config.compile.scan_segment_lengths, (3, 58))
+    self.assertEqual(config.training.mixed_precision_reduce, "float32")
+    self.assertEqual(config.optimizer.implementation, "fused")
+    self.assertEqual(
+        (
+            config.training.num_tokens_per_microbatch_per_dp_rank,
+            config.training.num_tokens_per_train_step,
+        ),
+        (4 * 4096, 2048 * 4096),
+    )
+    model_config = config.model
+    for layer in model_config.layers:
+      self.assertFalse(layer.attention.save_output_fp8)
+      self.assertFalse(layer.attention.fused_output_quant)
+    experts = [
+        e for _, e, _, _ in model_config.traverse(TpuGroupedExperts.Config)
+    ]
+    self.assertLen(experts, 58)
+    for e in experts:
+      self.assertFalse(e.use_fp8_grouped_mm)
+    for _, moe, _, _ in model_config.traverse(MoE.Config):
+      self.assertEqual(moe.load_balance_coeff, 1e-3)
+    # The routed experts take EP, and their token dispatcher, when the trainer
+    # builds the model.
+    model_config.update_from_config(config=config)
+    routed_experts = [
+        r for _, r, _, _ in model_config.traverse(TpuRoutedExperts.Config)
+    ]
+    self.assertLen(routed_experts, 58)
+    for r in routed_experts:
+      self.assertFalse(r.token_dispatcher.ep_quantize_token_all_gather)
+      self.assertFalse(r.inner_experts.use_fp8_grouped_mm)
+    self.assertTrue(config.compile.dual_sc_collectives.enabled)
+    self.assertEqual(config.compile.dual_sc_collectives.pin_ops, ("ag",))
+    self.assertEqual(config.env_vars["TT_SCAN_MOE_PIPELINE"], "3")
+    self.assertEqual(config.env_vars["TT_MAO_PASS"], "1")
+    # Only the SC reduce-scatter latency multiplier is added to the parent's
+    # libtpu flags.
+    flags = dict(config.libtpu_init_flags)
+    self.assertEqual(
+        flags.pop("xla_tpu_sparse_core_reduce_scatter_latency_multiplier"), "6"
+    )
+    self.assertEqual(flags, dict(parent.libtpu_init_flags))
+
   @parameterized.parameters(
       ("deepseek_v3_671b_proxy_scan", "deepseek_v3_671b_proxy"),
       ("deepseek_v3_671b_proxy_scan_4x4x4", "deepseek_v3_671b_proxy_4x4x4"),

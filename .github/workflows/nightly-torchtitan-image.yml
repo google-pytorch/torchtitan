@@ -12,6 +12,11 @@ on:
         required: false
         type: boolean
         default: true
+      notify_on_failure:
+        description: 'Open/update the stale-image GitHub issue on failure (marks issue as a test run)'
+        required: false
+        type: boolean
+        default: false
   schedule:
     - cron: "0 9 * * *" # 01:00 PST / 09:00 UTC
 
@@ -301,7 +306,7 @@ jobs:
           CANDIDATE_REF: ${{ needs.build-and-push-image.outputs.candidate_ref }}
 
       - name: Close stale-image issue on recovery
-        if: ${{ github.event_name == 'schedule' }}
+        if: ${{ github.event_name == 'schedule' || github.event.inputs.notify_on_failure == 'true' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -331,7 +336,7 @@ jobs:
   notify-failure:
     name: Open/update GitHub issue on nightly failure
     needs: [build-wheel, build-and-push-image, validate-image, promote-latest]
-    if: ${{ always() && github.event_name == 'schedule' && needs.promote-latest.result != 'success' }}
+    if: ${{ always() && (github.event_name == 'schedule' || github.event.inputs.notify_on_failure == 'true') && needs.promote-latest.result != 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -380,6 +385,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           BUILD_WHEEL_RESULT: ${{ needs.build-wheel.result }}
           BUILD_IMAGE_RESULT: ${{ needs.build-and-push-image.result }}
@@ -417,7 +423,14 @@ jobs:
             failed_summary=$(IFS=", "; echo "${failed_jobs[*]}")
           fi
 
-          body="Nightly TPU image was **not** promoted to \`:latest\` (CI is running on a stale image)."
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            title="[TEST] [CI] Nightly TPU image failed to promote (:latest is stale)"
+            body="> **Test run** triggered manually via \`workflow_dispatch\` (\`notify_on_failure=true\`). Safe to close/ignore."
+            body+=$'\n\n'"Nightly TPU image was **not** promoted to \`:latest\` (CI is running on a stale image)."
+          else
+            title="[CI] Nightly TPU image failed to promote (:latest is stale)"
+            body="Nightly TPU image was **not** promoted to \`:latest\` (CI is running on a stale image)."
+          fi
           body+=$'\n\n'"- **Failed stage:** \`${failed_summary}\`"
           body+=$'\n'"- **Current \`:latest\` age:** ${LATEST_AGE}"
           if [[ -n "${TORCH_TPU_SHA}" ]]; then
@@ -427,7 +440,11 @@ jobs:
             body+=$'\n'"- **Candidate:** \`${CANDIDATE_REF}\`"
           fi
           body+=$'\n'"- **Run:** ${RUN_URL}"
-          body+=$'\n\n'"cc ${CC_LIST}"
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            body+=$'\n\n'"cc @jerryx99 (scheduled runs will cc \`${CC_LIST}\`)"
+          else
+            body+=$'\n\n'"cc ${CC_LIST}"
+          fi
 
           ISSUE_NUM=$(gh issue list \
             --repo "${REPO}" \
@@ -443,6 +460,6 @@ jobs:
               --repo "${REPO}" \
               --label "${LABEL}" \
               --assignee "jerryx99" \
-              --title "[CI] Nightly TPU image failed to promote (:latest is stale)" \
+              --title "${title}" \
               --body "${body}"
           fi

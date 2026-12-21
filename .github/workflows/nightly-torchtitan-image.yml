@@ -269,7 +269,7 @@ jobs:
 
   promote-latest:
     name: Promote nightly image to :latest
-    needs: [build-and-push-image]
+    needs: [build-and-push-image, validate-image]
     if: ${{ needs.build-and-push-image.outputs.promote_latest == 'true' && github.event.inputs.push_image != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15

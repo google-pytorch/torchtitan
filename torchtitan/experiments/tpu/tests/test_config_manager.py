@@ -199,6 +199,62 @@ class ConfigManagerTest(absltest.TestCase):
     self.assertGreater(cfg.training.post_init_runs, before_runs)
     self.assertEqual(cfg.post_init_order[-1], "root:42")
 
+  def test_optimizer_container_fanout_and_list_indexing(self) -> None:
+    from torchtitan.components.optim.optimizer import (  # pylint: disable=g-import-not-at-top
+        AdamW,
+        default_adamw,
+    )
+
+    @dataclasses.dataclass
+    class _RealOptim:
+      optimizer: object = dataclasses.field(default_factory=default_adamw)
+
+    @dataclasses.dataclass
+    class _RealRoot(Configurable.Config):
+      optim: _RealOptim = dataclasses.field(default_factory=_RealOptim)
+
+    cfg = _RealRoot()
+    config_manager.apply_cli_overrides(
+        cfg,
+        [
+            "--optimizer.lr=1e-4",
+            "--optimizer.betas",
+            "0.9",
+            "0.999",
+            "--optimizer.weight-decay",
+            "0.05",
+        ],
+    )
+    opt0 = cfg.optim.optimizer.optimizers[0]
+    self.assertEqual(opt0.lr, 1e-4)
+    self.assertEqual(opt0.betas, (0.9, 0.999))
+    self.assertEqual(opt0.weight_decay, 0.05)
+
+    # Multiple optimizers: fan-out updates all matching entries; index targets 1.
+    cfg.optim.optimizer.optimizers.append(
+        AdamW.Config(pattern=r"embed.*", lr=5e-4)
+    )
+    config_manager.apply_cli_overrides(
+        cfg,
+        [
+            "--optimizer.lr=2e-4",
+            "--optim.optimizer.optimizers.1.lr=3e-4",
+        ],
+    )
+    self.assertEqual(cfg.optim.optimizer.optimizers[0].lr, 2e-4)
+    self.assertEqual(cfg.optim.optimizer.optimizers[1].lr, 3e-4)
+
+    with self.assertRaises(config_manager.ConfigError):
+      config_manager.apply_cli_overrides(cfg, ["--optimizer.no_such_field=1"])
+    with self.assertRaises(config_manager.ConfigError):
+      config_manager.apply_cli_overrides(
+          cfg, ["--optim.optimizer.optimizers.99.lr=1e-3"]
+      )
+    with self.assertRaises(config_manager.ConfigError):
+      config_manager.apply_cli_overrides(
+          cfg, ["--optim.optimizer.optimizers.foo.lr=1e-3"]
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

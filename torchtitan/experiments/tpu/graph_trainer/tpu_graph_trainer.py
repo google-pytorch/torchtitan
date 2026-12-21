@@ -429,6 +429,17 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             output_dir=output_dir,
             **kwargs,
         )
+        if self._optimizer_in_graph and self.parallelism_context.pp_enabled:
+            raise ValueError(
+                "optimizer_compile='in_graph' does not support pipeline "
+                "parallelism or gradient accumulation."
+            )
+        if self._optimizer_in_graph and config.sdc_replayer is not None:
+            raise ValueError(
+                "sdc_replayer is not supported with "
+                "compile.optimizer_compile='in_graph': the joint graph updates "
+                "the parameters, which SDC replay does not restore."
+            )
         # Trace cache for aot_fx_trace: _trace_cache_key(...) -> traced step, at
         # most compile.max_traced_shapes entries. XLA compiles static shapes, so
         # each input signature gets its own executable. _select_active_trace
@@ -665,12 +676,12 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         global_routing_token_counts: torch.Tensor,
     ) -> list[tuple[Any, ...]]:
         """Preprocess for the TPU fx path; GraphRuntime inputs only under PP."""
-        if self.parallelism_context.pp_enabled:
-            return super()._preprocess_microbatch_groups(
-                microbatch_groups,
-                global_routing_token_counts=global_routing_token_counts,
-            )
         if self._optimizer_in_graph:
+            if self.parallelism_context.pp_enabled:
+                raise ValueError(
+                    "optimizer_compile='in_graph' does not support pipeline "
+                    "parallelism or gradient accumulation."
+                )
             if len(microbatch_groups) != 1 or len(microbatch_groups[0]) != 1:
                 raise ValueError(
                     "optimizer_compile='in_graph' does not support pipeline "
@@ -679,6 +690,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 
         with set_unflatten_seq_len(self.config.model.max_context_length):
+            if self.parallelism_context.pp_enabled:
+                return super()._preprocess_microbatch_groups(
+                    microbatch_groups,
+                    global_routing_token_counts=global_routing_token_counts,
+                )
             return TrainingEngine._preprocess_microbatch_groups(
                 self,
                 microbatch_groups,
@@ -694,16 +710,16 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         **kwargs: Any,
     ) -> LossAndMetrics:
         """Run the TPU fx trace (optionally with TracedOptimizerStep inside the graph)."""
-        if self.parallelism_context.pp_enabled:
-            return super()._forward_backward_body(
-                microbatch_groups,
-                global_loss_token_counts,
-                defer_fsdp_gradient_reduction=defer_fsdp_gradient_reduction,
-                **kwargs,
-            )
         from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 
         with set_unflatten_seq_len(self.config.model.max_context_length):
+            if self.parallelism_context.pp_enabled:
+                return super()._forward_backward_body(
+                    microbatch_groups,
+                    global_loss_token_counts,
+                    defer_fsdp_gradient_reduction=defer_fsdp_gradient_reduction,
+                    **kwargs,
+                )
             return TrainingEngine._forward_backward_body(
                 self,
                 microbatch_groups,

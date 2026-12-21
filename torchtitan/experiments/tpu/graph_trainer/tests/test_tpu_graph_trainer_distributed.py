@@ -330,7 +330,7 @@ def in_graph_grad_norm_is_global(device, rank, world_size):
   data_parallel(model, mesh, "fully_shard")
 
   from types import SimpleNamespace
-  from torchtitan.distributed.utils import clip_grad_norm_
+  from torchtitan.distributed.storage_sharding import FullyShardConfig
   from torchtitan.experiments.graph_trainer.spmd_graph_builder import make_fwd_bwd_step
   from torchtitan.experiments.graph_trainer.traced_optimizer import (
       TracedOptimizerStep,
@@ -351,7 +351,9 @@ def in_graph_grad_norm_is_global(device, rank, world_size):
 
   def _update(loss):
     del loss
-    gn = clip_grad_norm_(optim.parameters, max_norm=1.0)
+    gn = FullyShardConfig().clip_grad_norm_(
+        optim.parameters, max_norm=1.0, foreach=None, edp_mesh=None, pp_mesh=None
+    )
     opt.step()
     return gn
 
@@ -427,7 +429,7 @@ def in_graph_grad_norm_multi_mesh(device, rank, world_size):
   orig_meshes = [p.device_mesh for p in model.parameters()]
 
   from types import SimpleNamespace
-  from torchtitan.distributed.utils import clip_grad_norm_
+  from torchtitan.distributed.storage_sharding import FullyShardConfig
   from torchtitan.experiments.graph_trainer.spmd_graph_builder import make_fwd_bwd_step
   from torchtitan.experiments.graph_trainer.traced_optimizer import (
       TracedOptimizerStep,
@@ -456,7 +458,9 @@ def in_graph_grad_norm_multi_mesh(device, rank, world_size):
 
   def _update(loss):
     del loss
-    gn = clip_grad_norm_(optim.parameters, max_norm=1.0)
+    gn = FullyShardConfig().clip_grad_norm_(
+        optim.parameters, max_norm=1.0, foreach=None, edp_mesh=None, pp_mesh=None
+    )
     opt.step()
     return gn
 

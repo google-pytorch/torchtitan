@@ -149,7 +149,7 @@ class FluxTrainer(Trainer):
                 config.dataloader = RandomDataloader.Config(
                     bsz=(
                         config.training.num_tokens_per_microbatch_per_dp_rank
-                        // config.training.max_context_length
+                        // config.model.max_context_length
                     ),
                     max_steps=config.training.steps,
                     img_size=img_size,

@@ -252,15 +252,6 @@ def parameter_gradient_fqns(node: torch.fx.Node) -> tuple[str, ...]:
     )
 
 
-def annotate_parameter_gradient(
-    gradient: torch.Tensor,
-    parameter_fqn: str,
-) -> torch.Tensor:
-    """Attach a parameter identity to one gradient in the traced graph."""
-    with annotate({PARAMETER_GRADIENT_FQNS_META: (parameter_fqn,)}):
-        return torch.ops.aten.alias.default(gradient)
-
-
 def compute_parameter_gradients(
     loss: torch.Tensor,
     named_parameters: Iterable[tuple[str, torch.Tensor]],
@@ -279,11 +270,21 @@ def compute_parameter_gradients(
     gradients = torch.autograd.grad(
         loss, tuple(parameter for _, parameter in named_parameters)
     )
-    tagged_gradients = []
-    for (parameter_fqn, _), gradient in zip(named_parameters, gradients, strict=True):
-        with annotate({PARAMETER_GRADIENT_FQNS_META: (parameter_fqn,)}):
-            tagged_gradients.append(torch.ops.aten.alias.default(gradient))
-    return tuple(tagged_gradients)
+    return tuple(
+        annotate_parameter_gradient(gradient, parameter_fqn)
+        for (parameter_fqn, _), gradient in zip(
+            named_parameters, gradients, strict=True
+        )
+    )
+
+
+def annotate_parameter_gradient(
+    gradient: torch.Tensor,
+    parameter_fqn: str,
+) -> torch.Tensor:
+    """Attach a parameter identity to one gradient in the traced graph."""
+    with annotate({PARAMETER_GRADIENT_FQNS_META: (parameter_fqn,)}):
+        return torch.ops.aten.alias.default(gradient)
 
 
 def compute_annotated_loss(
@@ -565,11 +566,14 @@ def get_transformer_block_buckets(model) -> list[list[str] | str]:
     return module_fqns
 
 
-def get_simple_fsdp_mesh(
-    parallelism_context: ParallelismContext,
-) -> DeviceMesh:
+def get_simple_fsdp_mesh(parallelism_context: ParallelismContext) -> DeviceMesh:
     """Return the mesh SimpleFSDP shards dense parameters over: dp_shard, and cp
     when CP is enabled.
+
+    Its axis is named as FSDP2 names it for core's ``resolve_fsdp_mesh``:
+    ``dp_shard``, or ``dp_shard_cp`` under CP (FSDP2 flattens the shard axes
+    under ``"_".join(names)``). Parameter layouts keyed by storage axis name,
+    such as DistMuon's compute layouts, then apply under either.
     """
     if not parallelism_context.cp_enabled:
         dp_shard_mesh = parallelism_context.get_optional_mesh(

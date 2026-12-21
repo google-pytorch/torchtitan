@@ -17,7 +17,6 @@ All recipes live in `torchtitan/experiments/tpu/qwen3_5/config_registry.py`.
 | `qwen35_moe_397b_4k_ep16_fp8_lineage_moe_attn_benchmark` | `fp8_moe_attn` (recommended training) | Fused FP8 `gmmv2` bridge (#418) | Forced balance, CF 1.05 |
 | `qwen35_moe_397b_4k_ep16_fp8_lineage_moe_attn_router_benchmark` | `fp8_moe_attn` (real router) | Fused FP8 `gmmv2` bridge (#418) | Real router, CF 1.05 |
 | `qwen35_moe_397b_4k_ep16_fp8_lineage_all_benchmark` | `fp8_all` (champion) | Fused FP8 `gmmv2` bridge (#418) | Forced balance, CF 1.05 |
-| `qwen35_moe_397b_4k_ep16_dropless_benchmark` | BF16 graph-split dropless | Paired GMM | Real router, dropless |
 
 ## Key FP8 stack settings
 

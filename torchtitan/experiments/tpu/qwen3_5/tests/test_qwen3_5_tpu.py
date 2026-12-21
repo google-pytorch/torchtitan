@@ -2450,7 +2450,6 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       "qwen35_moe_397b_split_tokamax_ep_benchmark",
       "qwen35_moe_397b_64k_ulysses_cp2",
       "qwen35_moe_397b_64k_allgather_cp2",
-      "qwen35_moe_397b_4k_ep16_dropless_benchmark",
   )
 
   def test_ep_recipes_are_dropless(self):
@@ -2478,21 +2477,6 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         self.assertNotEmpty(dispatchers)
         for dispatcher in dispatchers:
           self.assertIsNone(dispatcher.ep_capacity_factor)
-
-  def test_397b_4k_maxtext_sc_flags_recipe_only_adds_flags(self):
-    base = config_registry.qwen35_moe_397b_4k_ep16_dropless_benchmark()
-    cfg = config_registry.qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark()
-    self.assertEqual(
-        cfg.libtpu_init_flags,
-        tpu_flags.merge_flags(
-            base.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
-        ),
-    )
-    self.assertNoCommonElements(
-        base.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
-    )
-    cfg.libtpu_init_flags = base.libtpu_init_flags
-    self.assertEqual(repr(cfg), repr(base))
 
   def test_397b_4k_fp8_champ_recipes(self):
     """Tests the 397B 4K FP8 + Dual-SC + optional Lineage MoE recipes."""
@@ -2624,7 +2608,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       self.assertTrue(dispatcher.roe_3d_tokens)
 
     # ep_roe_reduce_block_size plumbs through to TpuAllToAllTokenDispatcher.
-    cfg_4k = config_registry.qwen35_moe_397b_4k_ep16_dropless_benchmark()
+    cfg_4k = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
     self.assertEqual(cfg_4k.tpu_config.ep_roe_reduce_block_size, 1792)
     apply_tpu_graph_trainer_model_transforms(cfg_4k)
     cfg_4k.model_spec.model.update_from_config(

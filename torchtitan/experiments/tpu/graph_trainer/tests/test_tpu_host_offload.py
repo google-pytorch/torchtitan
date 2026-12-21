@@ -406,6 +406,87 @@ class RealScanTest(parameterized.TestCase):
         with self.assertRaisesRegex(RuntimeError, "saves region"):
             offload_scan_activations(gm, (ATTENTION_INNER_ATTENTION,))
 
+    def test_multi_carry_offload_and_extra_carry_guard(self):
+        """3-carry cross-layer scan offloads carry[0] + layer_output and rejects saving carry[1/2]."""
+        def run_multi(save_regions):
+            def step(h, w):
+                h_a0, h_b0 = h.chunk(2, dim=0)
+                z = h_b0.new_zeros(h_b0.shape).requires_grad_(True)
+
+                def body(carry, wi):
+                    ha, prev_p, prev_b = carry
+                    hb = prev_b + prev_p
+                    with annotate_region(LAYER_OUTPUT):
+                        hb = hb.clone()
+                    ha_next = torch.tanh(ha @ wi)
+                    pb_next = torch.sin(hb @ wi)
+                    return (ha_next, pb_next, hb), ha_next.new_zeros(())
+
+                (ha_l, pb_l, bb_l), _ = scan_with_remat_policy(
+                    body,
+                    (h_a0, z, h_b0),
+                    w,
+                    save_regions,
+                    require_all=bool(save_regions),
+                )
+                out = torch.cat([ha_l, bb_l + pb_l], dim=0)
+                return torch.autograd.grad(out.square().sum(), (h, w))
+
+            self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
+            torch._dynamo.reset()
+            h = torch.randn(_TOKENS, _DIM, requires_grad=True)
+            w = torch.randn(_LAYERS, _DIM, _DIM, requires_grad=True)
+            with mock.patch.object(
+                scan_backward_patch, "_REVERSE_SCAN_DEVICE_TYPE", "cpu"
+            ):
+                return minimal_fx_tracer(step)(h, w).gm
+
+        gm_ok = run_multi(frozenset({LAYER_OUTPUT}))
+        offload_scan_activations(gm_ok, ("layer_input", LAYER_OUTPUT))
+        fwd_ok = [
+            n
+            for n in gm_ok.graph.find_nodes(op="call_function", target=_SCAN)
+            if not n.meta.get("autograd_backward")
+        ][0]
+        self.assertLen(_ao_nodes(gm_ok, fwd_ok, _OFFLOAD), 2)
+
+        gm_bad = run_multi(frozenset())
+        with self.assertRaisesRegex(RuntimeError, "saves extra carry placeholder"):
+            offload_scan_activations(gm_bad, ("layer_input",))
+
+    def test_extra_carry_guard_unwraps_views(self):
+        """Guard catches clone(view(placeholder 1)) in a 2-carry scan."""
+        g = torch.fx.Graph()
+        x = g.placeholder("x")
+        x.meta["val"] = torch.empty(4, 4)
+
+        fwd_g = torch.fx.Graph()
+        p0 = fwd_g.placeholder("c0")
+        p1 = fwd_g.placeholder("c1")
+        px = fwd_g.placeholder("xi")
+        for p in (p0, p1, px):
+            p.meta["val"] = torch.empty(4, 4)
+        v1 = fwd_g.call_function(torch.ops.aten.view.default, args=(p1, [16]))
+        v1.meta["val"] = torch.empty(16)
+        c0_clone = fwd_g.call_function(torch.ops.aten.clone.default, args=(p0,))
+        c0_clone.meta["val"] = torch.empty(4, 4)
+        c1_clone = fwd_g.call_function(torch.ops.aten.clone.default, args=(v1,))
+        c1_clone.meta["val"] = torch.empty(16)
+        fwd_g.output((_mm(fwd_g, p0, (4, 4)), _mm(fwd_g, p1, (4, 4)), c0_clone, c1_clone))
+
+        root = torch.nn.Module()
+        root.add_module("fwd_body", torch.fx.GraphModule(torch.nn.Module(), fwd_g))
+        body_attr = g.get_attr("fwd_body")
+        c0 = _mm(g, x, (4, 4))
+        c1 = _mm(g, x, (4, 4))
+        xs = _mm(g, x, (3, 4, 4))
+        fwd = g.call_function(_SCAN, args=(body_attr, [c0, c1], [xs], ()))
+        fwd.meta["autograd_backward"] = False
+        g.output(fwd)
+        gm = torch.fx.GraphModule(root, g)
+        with self.assertRaisesRegex(RuntimeError, "saves extra carry placeholder 1"):
+            offload_scan_activations(gm, ("layer_input",))
+
 
 if __name__ == "__main__":
     absltest.main()

@@ -106,7 +106,29 @@ def _select_tiles(
     size_d: int,
     size_f: int,
 ) -> tuple[Any, Any, Any, Any, Any]:
-  """Selects Qwen3.8 v7x-tuned tiles, clamped cleanly for smaller test shapes."""
+  """Selects v7x-tuned tiles, clamped cleanly for smaller test shapes."""
+  if (
+      os.environ.get("TT_LINEAGE_MOE_397B_TILES", "0") == "1"
+      and size_d == 4096
+      and size_f == 1024
+      and cap >= 1024
+  ):
+    return (
+        expert_mlp.TileSizes(
+            tile_m=1024, tile_k=4096, tile_n=2048, bucket_base=256
+        ),
+        linear_combine_fwd.Tiles(tile_m=256, tile_n=1024, bucket_m=64),
+        linear_bwd_split.DgradTiles(
+            tile_rows=512, bucket_rows=256, tile_n=1024, tile_k=4096
+        ),
+        linear_bwd_split.WgradTiles(
+            tile_rows=1024, bucket_rows=256, tile_d=4096
+        ),
+        gate_bwd_fused.FusedTiles(
+            tile_rows=1024, bucket_rows=256, tile_d=1024
+        ),
+    )
+
   two_f = 2 * size_f
   # Gate fwd: Qwen3.8 v7x target TileSizes(512, 2048, 4096, 256)
   g_tm = min(512, cap)

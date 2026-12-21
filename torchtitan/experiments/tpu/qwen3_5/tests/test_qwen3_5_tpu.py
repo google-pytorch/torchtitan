@@ -2450,7 +2450,6 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       "qwen35_moe_397b_split_tokamax_ep_benchmark",
       "qwen35_moe_397b_64k_ulysses_cp2",
       "qwen35_moe_397b_64k_allgather_cp2",
-      "qwen35_moe_397b_4k_ep16_benchmark",
   )
 
   def test_ep_recipes_are_dropless(self):
@@ -2479,20 +2478,78 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         for dispatcher in dispatchers:
           self.assertIsNone(dispatcher.ep_capacity_factor)
 
-  def test_397b_4k_maxtext_sc_flags_recipe_only_adds_flags(self):
-    base = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
-    cfg = config_registry.qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark()
-    self.assertEqual(
-        cfg.libtpu_init_flags,
-        tpu_flags.merge_flags(
-            base.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
+  def test_397b_4k_fp8_champ_recipes(self):
+    """Tests the 397B 4K FP8 + Dual-SC + optional Lineage MoE recipes."""
+    cases = [
+        ("qwen35_moe_397b_4k_ep16_fp8_moe_attn_benchmark", "attn", False, False, True),
+        ("qwen35_moe_397b_4k_ep16_fp8_all_benchmark", "all", True, False, True),
+        (
+            "qwen35_moe_397b_4k_ep16_fp8_lineage_moe_attn_benchmark",
+            "attn",
+            False,
+            True,
+            True,
         ),
-    )
-    self.assertNoCommonElements(
-        base.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
-    )
-    cfg.libtpu_init_flags = base.libtpu_init_flags
-    self.assertEqual(repr(cfg), repr(base))
+        (
+            "qwen35_moe_397b_4k_ep16_fp8_lineage_moe_attn_router_benchmark",
+            "attn",
+            False,
+            True,
+            False,
+        ),
+        (
+            "qwen35_moe_397b_4k_ep16_fp8_lineage_all_benchmark",
+            "all",
+            True,
+            True,
+            True,
+        ),
+    ]
+    for name, dense_mode, fp8_lm, lineage, forced_bal in cases:
+      with self.subTest(recipe=name):
+        cfg = getattr(config_registry, name)()
+        self.assertEqual(cfg.model_spec.flavor, "397B-A17B")
+        self.assertTrue(cfg.compile.use_scan_layers)
+        self.assertEqual(cfg.compile.memory_policy, "tpu_selective")
+        self.assertEqual(
+            cfg.compile.scan_bucket_reduce_scatter_dense_max_chunk_elems, 16384
+        )
+        self.assertTrue(cfg.compile.scan_expert_all_gathers_under_attn)
+        self.assertTrue(cfg.compile.scan_expert_all_gathers_under_attn_bwd)
+        dsc = cfg.compile.dual_sc_collectives
+        self.assertTrue(dsc.enabled)
+        self.assertTrue(dsc.fsdp_group_sizes_auto)
+        self.assertFalse(dsc.only_bf16)
+        self.assertEqual(dsc.layout_pin, "outer")
+        self.assertEqual(dsc.pin_ops, ("ag", "ep_rs", "efsdp_rs"))
+        self.assertNotIn(
+            "xla_tpu_enable_ici_rs_pipelining", cfg.libtpu_init_flags
+        )
+        self.assertEqual(
+            cfg.libtpu_init_flags[
+                "xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes"
+            ],
+            "65536",
+        )
+        expected_regions = (
+            ("layer_output", "attention.inner_attention", "gated_delta.core")
+            if dense_mode == "all"
+            else (
+                "layer_output",
+                "attention.inner_attention",
+                "gated_delta.core",
+                "gated_delta.in_proj",
+            )
+        )
+        self.assertEqual(cfg.compile.save_regions, expected_regions)
+        self.assertEqual(cfg.loss.use_fp8, fp8_lm)
+        self.assertEqual(cfg.debug.moe_force_load_balance, forced_bal)
+        if lineage:
+          self.assertEqual(cfg.env_vars["TT_LINEAGE_MOE_GMMV2"], "1")
+          self.assertEqual(cfg.env_vars["TT_LINEAGE_MOE_397B_TILES"], "1")
+        else:
+          self.assertNotIn("TT_LINEAGE_MOE_GMMV2", cfg.env_vars)
+        apply_tpu_graph_trainer_model_transforms(cfg)
 
   def test_ep_recipes(self):
     """Tests the 35B-A3B and 397B-A17B expert-parallel recipes."""

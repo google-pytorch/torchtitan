@@ -305,10 +305,11 @@ class MTCCheckpointManager(ckpt_dcp.CheckpointManager):
       model_parts: list[nn.Module],
       optimizers: optimizer.OptimizersContainer,
       lr_schedulers: optimizer.LRSchedulersContainer,
+      ema: Any = None,
       states: dict[str, Any],
       sd_adapter: state_dict_adapter.BaseStateDictAdapter | None,
       base_folder: str = "",
-      parallel_dims: distributed.ParallelDims | None = None,
+      parallelism_context: distributed.ParallelismContext | None = None,
       reseed_dataloader: (
           Callable[[int], loader.BaseDataLoader | None] | None
       ) = None,
@@ -363,6 +364,7 @@ class MTCCheckpointManager(ckpt_dcp.CheckpointManager):
         model_parts=model_parts,
         optimizers=optimizers,
         lr_schedulers=lr_schedulers,
+        ema=ema,
         states=states,
         sd_adapter=sd_adapter,
         base_folder="",
@@ -422,7 +424,7 @@ class MTCCheckpointManager(ckpt_dcp.CheckpointManager):
           self._local_pg = pg
 
     self._topology = mtc_init.derive_mtc_topology(
-        parallel_dims,
+        parallelism_context,
         world_size=self._world_size,
         global_rank=self._global_rank,
         local_world_size=self._local_world_size,
@@ -609,6 +611,12 @@ class MTCCheckpointManager(ckpt_dcp.CheckpointManager):
             )
           if ckpt_base.MODEL in load_states:
             load_states[ckpt_base.MODEL].load_state_dict(state_dict)
+          if (
+              ckpt_base.MODEL in load_states
+              and ckpt_base.EMA in self.states
+              and ckpt_base.EMA not in load_states
+          ):
+            self.states[ckpt_base.EMA].load_state_dict({})
           GarbageCollection.collect("GC collection for checkpoint loading.")
         except BaseException as exc:  # pylint: disable=broad-exception-caught
           load_error = exc
@@ -944,7 +952,7 @@ def defer_checkpointer_if_mtc(config: Any) -> Iterator[bool]:
 
   Avoids constructing a standard `CheckpointManager` (with its gloo process
   group and purge thread) before the TPU trainer installs
-  `MTCCheckpointManager` with `self.parallel_dims`, while keeping
+  `MTCCheckpointManager` with `self.parallelism_context`, while keeping
   `config.checkpoint.enable` intact for `Trainer.__init__` config logging and
   re-validation (`config.__post_init__()`).
 
@@ -984,9 +992,9 @@ def build_trainer_mtc_checkpointer(trainer: Any) -> MTCCheckpointManager:
   config = trainer.config
   engine = trainer.engine
   sd_adapter = getattr(engine, "state_dict_adapter", None)
-  parallel_dims = engine.parallel_dims
-  if parallel_dims.dp_enabled:
-    dp_mesh = parallel_dims.get_mesh("dp")
+  parallelism_context = engine.parallelism_context
+  if parallelism_context.dp_enabled:
+    dp_mesh = parallelism_context.get_mesh("dp")
     dp_degree, dp_rank = dp_mesh.size(), dp_mesh.get_local_rank()
   else:
     dp_degree, dp_rank = 1, 0
@@ -1015,10 +1023,11 @@ def build_trainer_mtc_checkpointer(trainer: Any) -> MTCCheckpointManager:
       model_parts=engine.model_parts,
       optimizers=engine.optimizers,
       lr_schedulers=engine.lr_schedulers,
+      ema=getattr(engine, "ema", None),
       states={"train_state": engine},
       sd_adapter=sd_adapter,
       base_folder=engine.output_dir,
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       reseed_dataloader=_reseed_dataloader,
   )
   engine.checkpointer = checkpointer

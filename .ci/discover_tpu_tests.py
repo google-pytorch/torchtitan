@@ -117,6 +117,10 @@ DISABLED_TESTS = {
     "tests.unit_tests.cpu.test_mm_dataset_preprocessing",
     "tests.unit_tests.cpu.test_debug_config_defaults",
     "tests.unit_tests.cpu.test_no_new_cli_options",
+    "tests.unit_tests.cpu.test_kimi_k3_pp_layout",
+    "tests.unit_tests.cpu.test_integration_test_definitions",
+    # Needs torch's `_PipelineStageBase.fwd_cache`, newer than the image torch.
+    "tests.unit_tests.cpu.test_kimi_k3_pp_block_grads",
     # TPUGrainDataLoader.Config overrides `dataset` as a plain str.
     "tests.unit_tests.cpu.test_dataset_flux",
     # set_gqa_inner_attention_local_spmd also registers the SDPA q_BLHK/k_BLHK/

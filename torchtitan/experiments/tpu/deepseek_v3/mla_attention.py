@@ -73,15 +73,25 @@ class TpuMLAAttention(Attention):
       positions: torch.Tensor | None = None,
       segment_ids: torch.Tensor | None = None,
   ):
+    from torchtitan.experiments.tpu.components.attention import (  # pylint: disable=g-import-not-at-top
+        segment_ids_from_positions,
+    )
     from torchtitan.experiments.tpu.kernels.mla_attention import (  # pylint: disable=g-import-not-at-top
         mla_attention,
         rope_pair_tables,
     )
 
+    if segment_ids is None and attention_masks is not None and hasattr(
+        attention_masks, "segment_ids"
+    ):
+      segment_ids = attention_masks.segment_ids
+      attention_masks = None
     if attention_masks is not None:
       raise ValueError("TpuMLAAttention takes segment_ids, not attention_masks")
-    if positions is None or segment_ids is None:
-      raise ValueError("TpuMLAAttention needs per-token positions and segment_ids")
+    if positions is None:
+      raise ValueError("TpuMLAAttention needs per-token positions")
+    if segment_ids is None:
+      segment_ids = segment_ids_from_positions(positions)
     x = maybe_gather_tp_input(self, x)
     num_tokens = x.shape[0]
     seq = get_unflatten_seq_len() or segment_ids.shape[-1]

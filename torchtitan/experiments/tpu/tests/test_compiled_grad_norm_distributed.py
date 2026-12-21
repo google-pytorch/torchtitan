@@ -16,7 +16,7 @@ from absl.testing import absltest
 from torch.distributed.tensor import Replicate, Shard, distribute_tensor
 
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed import utils as dist_utils
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.tpu.components import grad_norm
 from torchtitan.experiments.tpu.distributed import distributed
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
@@ -144,10 +144,12 @@ def _run_clip_parity(
   reference = make_parameters()
   candidate = make_parameters()
 
-  reference_norm = dist_utils.clip_grad_norm_(
+  reference_norm = FullyShardConfig().clip_grad_norm_(
       reference,
       max_norm,
       foreach=True,
+      edp_mesh=None,
+      pp_mesh=None,
   )
   traced_graphs = []
 

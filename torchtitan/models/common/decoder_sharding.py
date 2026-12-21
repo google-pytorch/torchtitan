@@ -291,6 +291,11 @@ def inner_attention_local_spmd_sharding_config() -> ShardingConfig:
             "q_THK": placements,
             "k_THK": placements,
             "v_THV": placements,
+            # Fork divergence from upstream pytorch/torchtitan: TPU inner
+            # attention modules name their positional args q_BLHK/k_BLHK/v_BLHV.
+            "q_BLHK": placements,
+            "k_BLHK": placements,
+            "v_BLHV": placements,
         },
         output_shardings=placements,
         local_spmd=True,

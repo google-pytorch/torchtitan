@@ -26,9 +26,13 @@ from torchtitan.models.common.decoder_sharding import (
 from torchtitan.models.common.moe.sharding import (
     moe_sharding_config,
     routed_expert_linear_sharding_config,
+    routed_expert_weight_placement,
     routed_experts_sharding_config,
     router_gate_sharding_config,
     router_sharding_config,
+    shared_expert_rowwise_sharding_config,
+    shared_experts_output_placement,
+    shared_experts_sharding_config,
 )
 from torchtitan.models.base.sharding import ShardingConfig
 
@@ -69,15 +73,39 @@ def set_dense_ffn_sharding(ffn, *, attn_x_layout, enable_sp: bool) -> None:
     )
 
 
+_GROUPED_EXPERT_PARAM_NAMES = ("w1_EFD", "w2_EDF", "w3_EFD")
+
+
 def set_moe_sharding_config(moe, *, enable_ep: bool, enable_sp: bool) -> None:
     moe.sharding_config = moe_sharding_config(enable_sp=enable_sp)
     moe.router.sharding_config = router_sharding_config()
     moe.router.gate.sharding_config = router_gate_sharding_config()
     moe.routed_experts.sharding_config = routed_experts_sharding_config()
     if getattr(moe.routed_experts, "inner_experts", None) is not None:
-        moe.routed_experts.inner_experts.sharding_config = (
-            routed_expert_linear_sharding_config(enable_ep=enable_ep)
+        inner_placement = routed_expert_weight_placement(enable_ep=enable_ep)
+        moe.routed_experts.inner_experts.sharding_config = ShardingConfig(
+            state_shardings={
+                name: inner_placement for name in _GROUPED_EXPERT_PARAM_NAMES
+            }
         )
+    else:
+        linear_cfg = routed_expert_linear_sharding_config(enable_ep=enable_ep)
+        if getattr(moe.routed_experts, "w13", None) is not None:
+            moe.routed_experts.w13.sharding_config = linear_cfg
+        if getattr(moe.routed_experts, "w2", None) is not None:
+            moe.routed_experts.w2.sharding_config = linear_cfg
+    shared = getattr(moe, "shared_experts", None)
+    if shared is not None:
+        shared.sharding_config = shared_experts_sharding_config(enable_sp=enable_sp)
+        in_layout = residual_activation_placement(enable_sp=enable_sp)
+        if getattr(shared, "w13", None) is not None:
+            shared.w13.sharding_config = stacked_colwise_sharding_config(
+                input_layout=in_layout
+            )
+        if getattr(shared, "w2", None) is not None:
+            shared.w2.sharding_config = shared_expert_rowwise_sharding_config(
+                output_layout=shared_experts_output_placement(enable_sp=enable_sp)
+            )
 
 
 def set_gemma4_sharding_config(

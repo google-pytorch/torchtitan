@@ -358,8 +358,13 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
-          desc=$(gcloud artifacts docker images describe "${IMAGE_REPO}:latest" --format=json)
-          ts=$(jq -r '.image_summary.upload_time // .image_summary.create_time // .uploadTime // .createTime // empty' <<< "${desc}")
+          digest=$(gcloud artifacts docker images describe "${IMAGE_REPO}:latest" --format='value(image_summary.digest)')
+          ts=$(gcloud artifacts versions describe "${digest}" \
+            --project=tpu-pytorch \
+            --location=us-west1 \
+            --repository=torchtitan-images \
+            --package=torchtitan-container \
+            --format='value(createTime)')
           if [[ -n "${ts}" ]]; then
             created_epoch=$(date -u -d "${ts}" +%s)
             now_epoch=$(date -u +%s)

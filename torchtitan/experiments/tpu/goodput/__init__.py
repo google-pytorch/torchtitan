@@ -28,6 +28,7 @@ Modules:
 # pylint: disable=g-importing-member
 from torchtitan.experiments.tpu.goodput.checkpointer import wrap_checkpointer
 from torchtitan.experiments.tpu.goodput.config import GoodputConfig
+from torchtitan.experiments.tpu.goodput.goodput import corrected_start
 from torchtitan.experiments.tpu.goodput.goodput import enabled
 from torchtitan.experiments.tpu.goodput.goodput import EVAL_BADPUT
 from torchtitan.experiments.tpu.goodput.goodput import GoodputEvent

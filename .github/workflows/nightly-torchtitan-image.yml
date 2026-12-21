@@ -269,10 +269,12 @@ jobs:
 
   promote-latest:
     name: Promote nightly image to :latest
-    needs: [build-and-push-image, validate-image]
+    needs: [build-wheel, build-and-push-image, validate-image]
     if: ${{ needs.build-and-push-image.outputs.promote_latest == 'true' && github.event.inputs.push_image != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      issues: write
     defaults:
       run:
         shell: bash
@@ -297,3 +299,145 @@ jobs:
           # Promote by digest so we tag the image validate-image actually ran,
           # not whatever the mutable date tag resolves to by now.
           CANDIDATE_REF: ${{ needs.build-and-push-image.outputs.candidate_ref }}
+
+      - name: Close stale-image issue on recovery
+        if: ${{ github.event_name == 'schedule' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CANDIDATE_REF: ${{ needs.build-and-push-image.outputs.candidate_ref }}
+          TORCH_TPU_SHA: ${{ needs.build-wheel.outputs.torch_tpu_sha }}
+        run: |
+          set -euo pipefail
+          LABEL="nightly-image-stale"
+          ISSUE_NUM=$(gh issue list \
+            --repo "${REPO}" \
+            --label "${LABEL}" \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')
+          if [[ -n "${ISSUE_NUM}" ]]; then
+            body=$(printf '%s\n' \
+              "Resolved: nightly TPU image validated and promoted to \`:latest\`." \
+              "" \
+              "- Promoted image: \`${CANDIDATE_REF}\`" \
+              "- \`torch_tpu\`: \`${TORCH_TPU_SHA}\`" \
+              "- Run: ${RUN_URL}")
+            gh issue close "${ISSUE_NUM}" --repo "${REPO}" --comment "${body}"
+          fi
+
+  notify-failure:
+    name: Open/update GitHub issue on nightly failure
+    needs: [build-wheel, build-and-push-image, validate-image, promote-latest]
+    if: ${{ always() && github.event_name == 'schedule' && needs.promote-latest.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      IMAGE_REPO: us-west1-docker.pkg.dev/tpu-pytorch/torchtitan-images/torchtitan-container
+
+    steps:
+      - name: Authenticate to Google Cloud via service account key
+        continue-on-error: true
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed  # v2
+        with:
+          credentials_json: ${{ secrets.GAR_JSON_KEY }}
+
+      - name: Setup gcloud SDK
+        continue-on-error: true
+        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f  # v2
+
+      - name: Check age of current :latest image
+        id: latest_age
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          desc=$(gcloud artifacts docker images describe "${IMAGE_REPO}:latest" --format=json)
+          ts=$(jq -r '.image_summary.upload_time // .image_summary.create_time // .uploadTime // .createTime // empty' <<< "${desc}")
+          if [[ -n "${ts}" ]]; then
+            created_epoch=$(date -u -d "${ts}" +%s)
+            now_epoch=$(date -u +%s)
+            age_hours=$(( (now_epoch - created_epoch) / 3600 ))
+            age_days=$(( age_hours / 24 ))
+            rem_hours=$(( age_hours % 24 ))
+            echo "age=${age_days}d ${rem_hours}h (built ${ts})" >> "${GITHUB_OUTPUT}"
+          else
+            echo "age=unknown" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Open or update stale-image GitHub issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BUILD_WHEEL_RESULT: ${{ needs.build-wheel.result }}
+          BUILD_IMAGE_RESULT: ${{ needs.build-and-push-image.result }}
+          VALIDATE_RESULT: ${{ needs.validate-image.result }}
+          PROMOTE_RESULT: ${{ needs.promote-latest.result }}
+          TORCH_TPU_SHA: ${{ needs.build-wheel.outputs.torch_tpu_sha }}
+          CANDIDATE_REF: ${{ needs.build-and-push-image.outputs.candidate_ref }}
+          LATEST_AGE: ${{ steps.latest_age.outputs.age || 'unknown' }}
+        run: |
+          set -euo pipefail
+          LABEL="nightly-image-stale"
+          CC_LIST="@jerryx99 @vlasenkoalexey @tanvibajpai @alexanderb14 @jialei777 @wenjung2007"
+
+          gh label create "${LABEL}" \
+            --repo "${REPO}" \
+            --color "d93f0b" \
+            --description "Nightly TPU CI image failed to promote; :latest is stale" \
+            --force
+
+          failed_jobs=()
+          for pair in \
+            "build-wheel:${BUILD_WHEEL_RESULT}" \
+            "build-and-push-image:${BUILD_IMAGE_RESULT}" \
+            "validate-image:${VALIDATE_RESULT}" \
+            "promote-latest:${PROMOTE_RESULT}"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            if [[ "${res}" == "failure" || "${res}" == "cancelled" ]]; then
+              failed_jobs+=("${job} (${res})")
+            fi
+          done
+          if [[ ${#failed_jobs[@]} -eq 0 ]]; then
+            failed_summary="promote-latest (${PROMOTE_RESULT})"
+          else
+            failed_summary=$(IFS=", "; echo "${failed_jobs[*]}")
+          fi
+
+          body="Nightly TPU image was **not** promoted to \`:latest\` (CI is running on a stale image)."
+          body+=$'\n\n'"- **Failed stage:** \`${failed_summary}\`"
+          body+=$'\n'"- **Current \`:latest\` age:** ${LATEST_AGE}"
+          if [[ -n "${TORCH_TPU_SHA}" ]]; then
+            body+=$'\n'"- **\`torch_tpu\`:** \`${TORCH_TPU_SHA}\`"
+          fi
+          if [[ -n "${CANDIDATE_REF}" ]]; then
+            body+=$'\n'"- **Candidate:** \`${CANDIDATE_REF}\`"
+          fi
+          body+=$'\n'"- **Run:** ${RUN_URL}"
+          body+=$'\n\n'"cc ${CC_LIST}"
+
+          ISSUE_NUM=$(gh issue list \
+            --repo "${REPO}" \
+            --label "${LABEL}" \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')
+
+          if [[ -n "${ISSUE_NUM}" ]]; then
+            gh issue comment "${ISSUE_NUM}" --repo "${REPO}" --body "${body}"
+          else
+            gh issue create \
+              --repo "${REPO}" \
+              --label "${LABEL}" \
+              --assignee "jerryx99" \
+              --title "[CI] Nightly TPU image failed to promote (:latest is stale)" \
+              --body "${body}"
+          fi

@@ -11,6 +11,7 @@ import operator
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from torch.utils.checkpoint import CheckpointPolicy
@@ -43,6 +44,9 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     MOE_ROUTING,
     REMAT_REGION,
 )
+
+if TYPE_CHECKING:
+    from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 
 logger = logging.getLogger(__name__)
 

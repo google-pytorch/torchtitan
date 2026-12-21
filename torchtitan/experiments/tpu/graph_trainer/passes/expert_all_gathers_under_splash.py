@@ -80,9 +80,19 @@ def _is_gathered_expert_weight(node: torch.fx.Node) -> bool:
     )
 
 
+def _is_fused_gdn_op(target: object) -> bool:
+    """Whether ``target`` is a fused Conv1D+GDN Pallas custom op."""
+    return (
+        isinstance(target, torch._ops.OpOverload)
+        and target.name().startswith("tt_qwen35::fused_conv1d_gdn_")
+    )
+
+
 def _is_gdn_forward_op(target: object) -> bool:
-    """Whether ``target`` is a Tokamax KDA/GDN forward (not backward) op."""
-    return is_gated_delta_op(target) and "_bwd" not in target.name()
+    """Whether ``target`` is a Tokamax or fused Conv1D+GDN forward op."""
+    return (
+        is_gated_delta_op(target) or _is_fused_gdn_op(target)
+    ) and "_bwd" not in target.name()
 
 
 def _is_splash_output(node: torch.fx.Node, under_gdn: bool = False) -> bool:
@@ -349,8 +359,10 @@ def _is_ignored_prequant_weight(node: torch.fx.Node) -> bool:
 
 
 def _is_gdn_backward_op(target: object) -> bool:
-    """Whether ``target`` is a Tokamax/fused GDN backward op."""
-    return is_gated_delta_op(target) and "_bwd" in target.name()
+    """Whether ``target`` is a Tokamax or fused Conv1D+GDN backward op."""
+    return (
+        is_gated_delta_op(target) or _is_fused_gdn_op(target)
+    ) and "_bwd" in target.name()
 
 
 def _is_splash_backward_op(target: object) -> bool:

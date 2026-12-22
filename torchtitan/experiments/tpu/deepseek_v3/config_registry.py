@@ -14,9 +14,10 @@ from torchtitan.components.optim.optimizer import default_adamw
 from torchtitan.config import derive
 from torchtitan.config.configs import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
-from torchtitan.distributed.activation_checkpoint import SelectiveAC
+from torchtitan.distributed.storage_sharding import FullyShardConfig
+from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
 from torchtitan.experiments.tpu import tpu_flags
+from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
 from torchtitan.experiments.tpu.components.datasets import (
     c4_test_dataloader,
 )
@@ -162,14 +163,13 @@ def deepseek_v3_debugmodel() -> TPUTrainerConfig:
       ),
       training=TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=8 * 2048,
-          max_context_length=2048,
           steps=10,
       ),
       parallelism=ParallelismConfig(
           expert_parallel_degree=1,
       ),
       checkpointer=None,
-      activation_checkpoint=SelectiveAC.Config(),
+      activation_remat=DefaultActivationRematConfig(),
   )
 
 
@@ -243,7 +243,7 @@ def graph_trainer_deepseek_v3_debugmodel_tokamax() -> TpuGraphTrainer.Config:
   config = TpuGraphTrainer.Config.from_tpu_trainer_config(
       deepseek_v3_debugmodel_tokamax(), TpuGraphTrainerDeepSeekV3Model.Config
   )
-  config.parallelism.fsdp_reshard_after_forward = "always"
+  config.parallelism.storage_sharding.reshard_after_forward = "always"
   config.compile = TpuGraphTrainerCompileConfig(
       enable=True,
       components=["model"],
@@ -334,12 +334,11 @@ def _deepseek_v3_671b_fsdp(
           ),
       ),
       training=TrainingConfig(
-          max_context_length=4096,
           num_tokens_per_microbatch_per_dp_rank=seqs_per_rank * 4096,
           steps=20,
       ),
       checkpointer=None,
-      profiler=Profiler.Config(enable_profiling=False),
+      profiler=Profiler.Config(trace=None),
       validator=None,
       tpu_config=TPUConfig(),
       loss_kernel=LossKernelConfig(use_loss_kernel=False),
@@ -351,7 +350,7 @@ def _deepseek_v3_671b_fsdp(
       enable_tpu_topo_mesh=True,
       data_parallel_shard_degree=-1,
       expert_parallel_degree=1,
-      fsdp_reshard_after_forward="always",
+      storage_sharding=FullyShardConfig(reshard_after_forward="always"),
   )
   model_config = cast(DeepSeekV3Model.Config, base.model)
   # 671B's layers 0-2 are dense, 3-60 MoE: keep the last dense layers and the
@@ -441,7 +440,7 @@ def _scale_to_tpu7x_slice(
   )
   # bf16 gradient reduce-scatter (as MaxText): one MoE layer's expert gradients
   # are 42 GiB in fp32.
-  config.training.mixed_precision_reduce = "bfloat16"
+  config.precision.reduce_dtype = "bfloat16"
 
 
 def deepseek_v3_671b_proxy_4x4x4() -> TpuGraphTrainer.Config:
@@ -720,7 +719,7 @@ def _deepseek_v3_scan_ep(
   tune_expert_parallel(config)
   _scan_dense_then_moe_layers(config)
   _use_mla_splash_kernel(config)
-  config.training.mixed_precision_reduce = "bfloat16"
+  config.precision.reduce_dtype = "bfloat16"
   config.optim.optimizer.implementation = "fused_opt_states_bf16"
   tpu = config.tpu_config
   tpu.ep_transport = "ring_of_experts"

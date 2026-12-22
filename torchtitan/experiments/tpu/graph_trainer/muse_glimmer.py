@@ -77,6 +77,12 @@ def parallelize_muse_glimmer(
         " PP are not supported."
     )
   configure_muse_glimmer_simple_fsdp_shard_dims(model, parallelism_context)
+  if "ac_config" in kwargs and "activation_remat" not in kwargs:
+    kwargs["activation_remat"] = kwargs.pop("ac_config")
+  if "precision" not in kwargs:
+    from torchtitan.config import PrecisionConfig  # pylint: disable=g-import-not-at-top
+
+    kwargs["precision"] = PrecisionConfig()
   return GraphTrainerMuseGlimmerModel.parallelize(
       model,
       training=training,

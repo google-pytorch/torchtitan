@@ -24,10 +24,10 @@ def parallelize_flux(
   # For now, we delegate to the native implementation.
   # If TPU-specific optimizations are needed, we can implement them here.
   return model.parallelize(
-      ac_config=job_config.activation_checkpoint,
-      compile_config=job_config.compile,
+      activation_remat=job_config.activation_remat,
+      local_compile=job_config.compile,
       dump_folder="",
       parallelism_context=parallelism_context,
       parallelism=job_config.parallelism,
-      training=job_config.training,
+      precision=job_config.precision,
   )

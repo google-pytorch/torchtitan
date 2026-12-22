@@ -153,7 +153,7 @@ class TPUHFTransformerModel(HFTransformerModel):
       HFTransformerModel.Config.load_hf_config(
           self,
           hf_model_id=hf_model_id,
-          max_context_length=config.training.max_context_length,
+          max_context_length=config.model.max_context_length,
           deterministic=config.debug.deterministic,
       )
       if hasattr(config.loss, "global_vocab_size"):
@@ -292,14 +292,9 @@ class TPUHFTransformerModel(HFTransformerModel):
 
       from transformers import AutoConfig
 
-      from torchtitan.experiments.transformers_modeling_backend.model import (
-          _REMOTE_CONFIG_DENYLIST,
-      )
-
-      raw, _ = PretrainedConfig.get_config_dict(hf_model_id)
       top_config = AutoConfig.from_pretrained(
           hf_model_id,
-          trust_remote_code=raw.get("model_type", "") not in _REMOTE_CONFIG_DENYLIST,
+          trust_remote_code=False,
       )
       hf_config = getattr(top_config, "text_config", None) or top_config  # the base builds the text tower
       # model_type is a class attribute on HF configs, so the base's vars()
@@ -418,10 +413,13 @@ class TPUHFTransformerModel(HFTransformerModel):
       self,
       *,
       parallelism_context,
-      training,
+      training=None,
+      precision=None,
       parallelism,
-      compile_config,
-      ac_config,
+      compile_config=None,
+      local_compile=None,
+      ac_config=None,
+      activation_remat=None,
       dump_folder: str,
       skip_dp: bool = False,
       tpu_compile_mode: str = "layer",
@@ -432,9 +430,10 @@ class TPUHFTransformerModel(HFTransformerModel):
         self,
         parallelism_context=parallelism_context,
         training=training,
+        precision=precision,
         parallelism=parallelism,
-        compile_config=compile_config,
-        ac_config=ac_config,
+        compile_config=local_compile if local_compile is not None else compile_config,
+        ac_config=activation_remat if activation_remat is not None else ac_config,
         dump_folder=dump_folder,
         tpu_compile_mode=tpu_compile_mode,
         skip_dp=skip_dp,

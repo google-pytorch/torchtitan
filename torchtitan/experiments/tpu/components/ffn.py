@@ -14,11 +14,12 @@ import torch.nn.functional as F
 import torch_remat as remat
 
 from torchtitan.config import derive
-from torchtitan.config.transform import ModelConfigConverter
+from torchtitan.config.configurable import Configurable
+from torchtitan.config.transform import ModelConfigTransform
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.common.decoder_sharding import (
-    colwise_config,
+    colwise_sharding_config,
     dense_activation_placement,
 )
 from torchtitan.models.common.feed_forward import FeedForward
@@ -215,14 +216,14 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
     if stacked.sharding_config is not None:
       # Keep the stacked config's input contract (upstream's
       # ``stacked_colwise_config(input_layout=...)``).
-      input_layout = (stacked.sharding_config.in_src_shardings or {}).get("input")
+      input_layout = (stacked.sharding_config.input_shardings or {}).get("input")
       if input_layout is not None:
-        packed_sharding = colwise_config(input_layout=input_layout)
+        packed_sharding = colwise_sharding_config(input_layout=input_layout)
       else:
-        packed_sharding = colwise_config(
+        packed_sharding = colwise_sharding_config(
             input_layout=dense_activation_placement(tp=spmd.R, cp=spmd.S(0))
         )
-        packed_sharding.in_src_shardings = None
+        packed_sharding.input_shardings = None
     self.w13 = replace(
         stacked,
         out_features=2 * stacked.out_features,
@@ -317,7 +318,7 @@ class TpuSingleProjPackedFeedForward(TpuPackedFeedForward):
     return gate_TF, up_TF
 
 
-class TpuTwoProjFeedForwardConverter(ModelConfigConverter):
+class TpuTwoProjFeedForwardConverter(Configurable, ModelConfigTransform):
   """Select two-projection FeedForwards before model construction.
 
   ``packed`` selects ``TpuPackedFeedForward`` (TP degree 1 only); otherwise the
@@ -325,11 +326,14 @@ class TpuTwoProjFeedForwardConverter(ModelConfigConverter):
   """
 
   @dataclass(kw_only=True, slots=True)
-  class Config(ModelConfigConverter.Config):
+  class Config(Configurable.Config):
     packed: bool = False
 
   def __init__(self, config: Config):
     self.packed = config.packed
+
+  def transform(self, model):
+    return self.convert(model)
 
   def convert(self, model_config):
     target_cls = (

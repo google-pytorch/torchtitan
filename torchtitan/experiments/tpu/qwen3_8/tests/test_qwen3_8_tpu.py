@@ -47,7 +47,7 @@ from torchtitan.experiments.tpu.testing import base_device_test
 from torchtitan.experiments.tpu.testing import test_utils
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 from torchtitan.experiments.tpu.workarounds import use_cpu_safe_histc_patch
-from torchtitan.models.common import Embedding, Linear
+from torchtitan.models.common import Linear, VocabParallelEmbedding as Embedding
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.moe import MoE
 # pylint: disable-next=g-bad-import-order
@@ -521,10 +521,10 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
               "--training.steps=10",
               "--metrics.log_freq=1",
               "--metrics.enable_tensorboard",
-              "--profiler.enable_profiling",
-              "--profiler.profile_freq=8",
-              "--profiler.profiler_warmup=3",
-              "--profiler.profiler_active=1",
+              "profiler.trace:traceprofiler",
+              "--profiler.trace.freq=8",
+              "--profiler.trace.warmup=3",
+              "--profiler.trace.active=1",
           ],
       ),
       dict(
@@ -535,9 +535,9 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
               "--training.steps=10",
               "--metrics.log_freq=1",
               "--metrics.enable_tensorboard",
-              "--training.max_context_length=2048",
+              "--model.max_context_length=2048",
               "--training.num_tokens_per_microbatch_per_dp_rank=2048",
-              "--training.dtype=float32",
+              "--precision.dtype=float32",
           ],
       ),
   )
@@ -548,12 +548,7 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertEqual(cfg.parallelism.expert_parallel_degree, 64)
     self.assertEqual(
         cfg.training.num_tokens_per_microbatch_per_dp_rank,
-        cfg.training.max_context_length,
-    )
-    # A --training.max_context_length override does not resize the model's
-    # RoPE table; positions past it fail at run time.
-    self.assertGreaterEqual(
-        cfg.model.max_context_length, cfg.training.max_context_length
+        cfg.model.max_context_length,
     )
     self.assertIn("xla_tpu_scoped_vmem_limit_kib", cfg.libtpu_init_flags)
     # The XLA grouped matmul overflows TPU7x VMEM at these shapes.
@@ -578,7 +573,7 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertTrue(cfg.compile.use_scan_layers)
     self.assertTrue(cfg.parallelism.enable_tpu_topo_mesh)
     self.assertEqual(cfg.parallelism.expert_parallel_degree, 16)
-    self.assertEqual(cfg.parallelism.fsdp_reshard_after_forward, "always")
+    self.assertEqual(cfg.parallelism.storage_sharding.reshard_after_forward, "always")
     self.assertEqual(cfg.tpu_config.ep_transport, "ragged_all_to_all")
     self.assertEqual(cfg.tpu_config.ep_token_chunks, 2)
     self.assertIn("xla_tpu_scoped_vmem_limit_kib", cfg.libtpu_init_flags)

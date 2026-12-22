@@ -27,7 +27,7 @@ from torchtitan.experiments.tpu.profiling.mfu_flops import (
 from torchtitan.experiments.tpu.qwen3_sharding import (
     configure_qwen_simple_fsdp_shard_dims,
 )
-from torchtitan.protocols.model import BaseModel
+from torchtitan.models.base.model import BaseModel
 
 
 graph_trainer_parallelize_qwen3 = GraphTrainerQwen3Model.parallelize
@@ -43,7 +43,6 @@ class TpuGraphTrainerQwen3Model(GraphTrainerQwen3Model):
         def update_from_config(self, *, config, **kwargs) -> None:
             del kwargs
             # Upstream #4908 removed ``GraphTrainerQwen3Model.Config.update_from_config``.
-            self.set_sharding_(config.parallelism)
             use_expert_parallel_from_config(self, config)
 
     def parallelize(
@@ -72,6 +71,12 @@ class MaxTextTpuGraphTrainerQwen3Model(TpuGraphTrainerQwen3Model):
 
     @dataclass(kw_only=True, slots=True)
     class Config(TpuGraphTrainerQwen3Model.Config):
+        def build_flops_estimator(self, model: nn.Module, *, seq_len: int):
+            _, flops_per_token = get_maxtext_decoder_nparams_and_flops(
+                self, model, seq_len
+            )
+            return lambda _inputs: flops_per_token
+
         def get_nparams_and_flops(
             self, model: nn.Module, seq_len: int
         ) -> tuple[int, int]:
@@ -134,11 +139,15 @@ def model_registry(
     *,
     seq_len: int | None = None,
     attn_backend: str = "flex",
+    parallelism=None,
 ) -> TpuGraphTrainerQwen3Model.Config:
+    from torchtitan.config.parallelism import ParallelismConfig  # pylint: disable=g-import-not-at-top
+
     base = graph_trainer_model_registry(
         flavor,
         seq_len=seq_len,
         attn_backend=attn_backend,
+        parallelism=parallelism or ParallelismConfig(),
     )
     return TpuGraphTrainerQwen3Model.Config(
         **{

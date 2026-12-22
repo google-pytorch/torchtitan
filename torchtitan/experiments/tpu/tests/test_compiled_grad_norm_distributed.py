@@ -16,7 +16,7 @@ from absl.testing import absltest
 from torch.distributed.tensor import Replicate, Shard, distribute_tensor
 
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed import utils as dist_utils
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.tpu.components import grad_norm
 from torchtitan.experiments.tpu.distributed import distributed
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
@@ -34,7 +34,7 @@ from torchtitan.experiments.tpu.tpu_job_config import (
   TPUTrainerConfig,
   TpuTrainerCompileConfig,
 )
-from torchtitan.models.llama3 import build_model_config as model_registry
+from torchtitan.experiments.tpu.llama3 import model_registry
 
 
 class CompiledGradNormUnitTest(absltest.TestCase):
@@ -63,6 +63,9 @@ class CompiledGradNormUnitTest(absltest.TestCase):
         engine.config = SimpleNamespace(
             optim=SimpleNamespace(build=lambda **kwargs: fake_optim),
             training=SimpleNamespace(steps=1),
+            profiler=SimpleNamespace(
+                maybe_cuda_graph_annotation_config=lambda: None
+            ),
         )
 
         engine._initialize_optim()
@@ -70,7 +73,7 @@ class CompiledGradNormUnitTest(absltest.TestCase):
 
         self.assertIs(actual, expected)
         compiled_norm.clip_grad_norm_.assert_called_once_with(
-            list(model.parameters()),
+            fake_optim.parameters,
             1.0,
         )
 
@@ -141,10 +144,12 @@ def _run_clip_parity(
   reference = make_parameters()
   candidate = make_parameters()
 
-  reference_norm = dist_utils.clip_grad_norm_(
+  reference_norm = FullyShardConfig().clip_grad_norm_(
       reference,
       max_norm,
       foreach=True,
+      edp_mesh=None,
+      pp_mesh=None,
   )
   traced_graphs = []
 

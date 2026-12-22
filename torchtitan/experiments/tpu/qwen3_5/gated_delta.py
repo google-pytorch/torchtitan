@@ -46,11 +46,18 @@ from torchtitan.experiments.tpu.components.remat_regions import (
 
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import
-from torchtitan.models.common.attention import VarlenMetadata, segment_ids_from_positions
+from torchtitan.models.common.attention import VarlenAttentionMetadata as VarlenMetadata
+from torchtitan.experiments.tpu.components.attention import segment_ids_from_positions
 from torchtitan.models.common.activation import SiLU, UnaryActivationFn
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.norm import GatedRMSNorm
-from torchtitan.models.qwen3_5.gdn import GatedDeltaKernel, GatedDeltaNet, InnerGatedDeltaNet
+from torchtitan.models.common.attention.gdn import (
+    GDN as GatedDeltaNet,
+    GDNKernel as GatedDeltaKernel,
+    InnerGDN as InnerGatedDeltaNet,
+    _split_in_proj,
+    maybe_gather_tp_input,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -915,15 +922,7 @@ class TpuGatedDeltaNet(GatedDeltaNet):
     Returns:
       The layer output.
     """
-    tp_group = spmd_mesh_group(MeshAxisName.TP)
-    if tp_group is not None:
-      x_TD = spmd.redistribute(
-          x_TD,
-          tp_group,
-          src=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
-          dst=spmd.R,
-          backward_options={"op_dtype": x_TD.dtype},
-      )
+    x_TD = maybe_gather_tp_input(self, x_TD)
     num_tokens = x_TD.shape[0]
     if attention_masks is not None:
       cu_seqlens = attention_masks.cu_seq_q
@@ -936,33 +935,34 @@ class TpuGatedDeltaNet(GatedDeltaNet):
           device=x_TD.device,
       )
 
-    # The region lets a scan body's memory policy keep the input projections.
+    # The region lets a scan body's memory policy keep the input projection.
     # Read weights outside the region so an FSDP all-gather on parameter access
     # is never tagged (saving it would keep every layer's whole weight). Keep
     # custom Linear subclasses on their own `forward`.
-    projs = (
-        self.in_proj_q,
-        self.in_proj_k,
-        self.in_proj_v,
-        self.in_proj_z,
-        self.in_proj_a,
-        self.in_proj_b,
-    )
-    if all(_is_plain_linear(m) for m in projs):
-      wbs = [(m.weight, m.bias) for m in projs]
+    if _is_plain_linear(self.in_proj):
+      w, b = self.in_proj.weight, self.in_proj.bias
       with annotate_region(GATED_DELTA_IN_PROJ):
-        query_TC, key_TC, value_TC, gate_TC, a_TH, b_TH = (
-            F.linear(x_TD, w, b) for w, b in wbs
-        )
+        projected_TC = F.linear(x_TD, w, b)
     else:
-      query_TC, key_TC, value_TC, gate_TC, a_TH, b_TH = (m(x_TD) for m in projs)
+      projected_TC = self.in_proj(x_TD)
+    mixed_qkv_TC, a_TH, b_TH, gate_THV = _split_in_proj(
+        projected_TC, self.in_proj_split_sizes, self.value_head_dim
+    )
+    query_TC, key_TC, value_TC = mixed_qkv_TC.split(
+        [
+            self.conv_q.weight.shape[0],
+            self.conv_k.weight.shape[0],
+            self.conv_v.weight.shape[0],
+        ],
+        dim=-1,
+    )
     position_kwargs = {}
     if self.reset_at_documents:
       position_kwargs["positions"] = positions
       if full_positions is not None:
         position_kwargs["full_positions"] = full_positions
 
-    output_THV = self.inner_gated_delta_net(
+    output_THV = self.inner_attention(
         query_TC,
         key_TC,
         value_TC,
@@ -980,7 +980,6 @@ class TpuGatedDeltaNet(GatedDeltaNet):
         # unless document resets are disabled (pretraining).
         **position_kwargs,
     )
-    gate_THV = gate_TC.view(num_tokens, -1, self.value_head_dim)
     output_THV = self.norm(output_THV, gate_THV)
     out_TD = output_THV.reshape(num_tokens, -1)
     return self.out_proj(out_TD)

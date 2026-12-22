@@ -119,7 +119,7 @@ def build_random_dataloader(train_config, vocab_size, device):
   # Upstream d771abb0 renamed training.seq_len -> training.max_context_length
   # and replaced training.local_batch_size with the token-based
   # training.num_tokens_per_microbatch_per_dp_rank.
-  seq_len = train_config.training.max_context_length
+  seq_len = train_config.model.max_context_length
   local_batch_size = (
       train_config.training.num_tokens_per_microbatch_per_dp_rank // seq_len)
   # Inputs should be token IDs for the embedding layer
@@ -172,7 +172,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
   if world_size > 1:
     dist_utils.init_distributed(
         train_config.comm,
-        enable_cpu_backend=train_config.training.enable_cpu_offload,
+        enable_cpu_backend=train_config.parallelism.storage_sharding.enable_cpu_offloading,
         base_folder=train_config.dump_folder,
     )
     torch.distributed.barrier()
@@ -200,6 +200,9 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
       pp=train_config.parallelism.pipeline_parallel_degree,
       ep=train_config.parallelism.expert_parallel_degree,
       world_size=world_size,
+      enable_sequence_parallel=train_config.parallelism.enable_sequence_parallel,
+      enable_tpu_topo_mesh=train_config.parallelism.enable_tpu_topo_mesh,
+      storage_sharding=train_config.parallelism.storage_sharding,
   )
   logger.info("parallelism_context: %s", parallelism_context)
   train_config.maybe_log()
@@ -260,7 +263,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
         dp_world_size=batch_degree,
         dp_rank=batch_rank,
         tokenizer=tokenizer,
-        max_context_length=train_config.training.max_context_length,
+        max_context_length=train_config.model.max_context_length,
         num_tokens_per_microbatch=(
             train_config.training.num_tokens_per_microbatch_per_dp_rank),
     )
@@ -281,20 +284,20 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
 
   with (
       torch.device("meta"),
-      utils.set_default_dtype(TORCH_DTYPE_MAP[train_config.training.dtype]),
+      utils.set_default_dtype(TORCH_DTYPE_MAP[train_config.precision.dtype]),
   ):
     model = model_args.build()
 
   # Upstream d771abb0 renamed training.seq_len -> training.max_context_length.
   model_param_count, _ = model_args.get_nparams_and_flops(
-      model, train_config.training.max_context_length
+      model, train_config.model.max_context_length
   )
   logger.info(
       "Model conformer size: %d total parameters",
       model_param_count,
   )
 
-  if train_config.training.enable_cpu_offload:
+  if train_config.parallelism.storage_sharding.enable_cpu_offloading:
     logger.info("Materializing model on CPU for CPU offloading")
     model = model.to_empty(device="cpu")
 
@@ -312,7 +315,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
         "Moving model to device %s before parallelization (SimpleFSDP flow).",
         device,
     )
-    if not train_config.training.enable_cpu_offload:
+    if not train_config.parallelism.storage_sharding.enable_cpu_offloading:
       model = model.to_empty(device=device)
     with torch.no_grad():
       model.init_weights()
@@ -337,14 +340,14 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
         "Moving model to device %s after parallelization (Standard flow).",
         device,
     )
-    if not train_config.training.enable_cpu_offload:
+    if not train_config.parallelism.storage_sharding.enable_cpu_offloading:
       model = model.to_empty(device=device)
     with torch.no_grad():
       model.init_weights()
 
   loss_fn = None  # Handled in train_step
 
-  if not train_config.compile.enable and train_config.profiler.enable_profiling:
+  if not train_config.compile.enable and train_config.profiler.trace is not None:
     model_annotator.wrap_model(model)
 
   trainable_params = [p for p in model.parameters() if p.requires_grad]
@@ -354,13 +357,18 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
       model_param_count,
   )
 
-  if train_config.optim.optimizer.implementation == "fused":
+  if getattr(train_config.optim.optimizer, "implementation", None) == "fused":
     logger.warning(
         "Fused optimizer is not supported on TPU, changing to foreach."
     )
     train_config.optim.optimizer.implementation = "foreach"
 
-  optimizer = train_config.optim.optimizer.build(model_parts=[model])
+  from torchtitan.components.optim import OptimizersContainer
+
+  opt_cfg = train_config.optim.optimizer
+  if not isinstance(opt_cfg, OptimizersContainer.Config):
+    opt_cfg = OptimizersContainer.Config(optimizers=[opt_cfg])
+  optimizer = opt_cfg.build(model_parts=[model])
 
   if train_config.compile.optimizer_compile == "separate_graph":
     logger.info("Applying torch.compile to optimizer.step")
@@ -385,9 +393,8 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
       model_param_count,
       num_flops_per_token,
   ) = model_args.get_nparams_and_flops(
-      model, train_config.training.max_context_length
+      model, train_config.model.max_context_length
   )
-  metrics_processor.num_flops_per_token = num_flops_per_token
 
   device_name = utils.device_module.get_device_name()
   peak_flops = utils.get_peak_flops(device_name)
@@ -435,7 +442,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
           and train_config.tpu_config.use_simple_fsdp
       ):
         compute_dtype = TORCH_DTYPE_MAP[
-            train_config.training.mixed_precision_param
+            train_config.precision.param_dtype
         ]
         inputs = batch[0]["input"].to(device, dtype=compute_dtype)
       else:
@@ -523,13 +530,15 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
             "n_tokens_seen": ntokens_seen,
             "avg_step_time": avg_step_time,
         }
-        metrics_processor.log(
+        metrics_processor.log_async(
             step + 1,
             loss_cpu / step_tokens,
             loss_cpu / step_tokens,
             float("nan"),
             extra_metrics=extra_metrics,
+            num_flops=num_flops_per_token * metrics_processor.ntokens_since_last_log,
         )
+        metrics_processor.flush()
 
   avg_tps = total_tokens / total_time if total_time > 0 else 0.0
   avg_tflops = num_flops_per_token * avg_tps / 1e12

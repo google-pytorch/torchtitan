@@ -30,16 +30,15 @@ Example usages:
 
 3. Compare losses between two commits using a different model module:
    loss_compare.py main my_branch \
-       --baseline-module='qwen3' --baseline-config='qwen3_debugmodel'
+       --baseline-module=torchtitan_recipes.tests.models.qwen3 \
+       --baseline-config=qwen3_debugmodel
 
 4. Compare commits with the same command but skip seed checkpoint for
    faster execution:
    loss_compare.py main my_branch --no-seed-checkpoint
 
 5. Compare the same commit with different training configurations:
-   loss_compare.py . . \
-       --baseline-config='llama3_fsdp1' \
-       --test-config='llama3_fsdp2'
+   loss_compare.py . . --test-config=llama3_debugmodel_ce_loss
 
 6. Assert that losses are equal (for CI testing):
    loss_compare.py main my_branch --assert-equal
@@ -55,7 +54,7 @@ Example usages:
    loss_compare.py . . --export-result=baseline_losses.txt
 
 10. Run baseline with a specific config and export the losses:
-    loss_compare.py . . --baseline-config='llama3_fsdp2' \
+    loss_compare.py . . --baseline-config=llama3_debugmodel_ce_loss \
         --export-result=my_config_losses.txt
 
 11. Use a model-equivalent config with a seed-safe optimizer only while
@@ -66,8 +65,9 @@ Example usages:
 """
 
 import argparse
-import os as os
-import shutil as shutil
+import os
+import shlex
+import shutil
 import subprocess
 import sys
 import unittest
@@ -116,9 +116,11 @@ def get_log_path(scenario: str, output_folder: str | None) -> str:
 
 def build_base_command(module: str, config: str, job_dump_folder: str) -> str:
     """Build the base command from module and config."""
-    cmd = f"MODULE='{module}' CONFIG='{config}' ./run_train.sh"
-    cmd += f" --output-dir={job_dump_folder}"
-    return cmd
+    output_arg = shlex.quote(f"--output-dir={job_dump_folder}")
+    return (
+        f"MODULE={shlex.quote(module)} CONFIG={shlex.quote(config)} "
+        f"./run_train.sh {output_arg}"
+    )
 
 
 def run_with_realtime_output(cmd: str, logfile: str, env: dict[str, Any]) -> None:
@@ -202,7 +204,8 @@ def extract_scalar_from_tensorboard(
 
     log_print(f"Loading TensorBoard events from: {event_dir}")
 
-    event_acc = EventAccumulator(event_dir)
+    # Numerical comparisons need every step, not a reservoir sample of scalars.
+    event_acc = EventAccumulator(event_dir, size_guidance={"scalars": 0})
     event_acc.Reload()
 
     available_tags = event_acc.Tags().get("scalars", [])
@@ -250,9 +253,31 @@ def validate_arguments(
     """Validate command line arguments.
 
     Returns:
-        True if baseline-only mode (all settings identical with import_result),
-        False otherwise.
+        True when exporting baseline metrics, or when comparing identical
+        settings against imported metrics. False otherwise.
     """
+    # Validate export-result and import-result are mutually exclusive
+    if export_result and import_result:
+        log_print(
+            "Error: --export-result and --import-result cannot be " "used together"
+        )
+        log_print(
+            "       Use export to save results or import to compare "
+            "against saved results"
+        )
+        sys.exit(1)
+
+    # Validate export-result and assert-equal are mutually exclusive
+    if export_result is not None and assert_equal:
+        log_print("Error: --export-result and --assert-equal cannot be used together")
+        sys.exit(1)
+
+    # Validate import-result requires assert-equal
+    if import_result and not assert_equal:
+        log_print("Error: --import-result requires --assert-equal")
+        log_print("       Import is used to verify all losses match")
+        sys.exit(1)
+
     # Validate that we are comparing different settings
     commits_differ = baseline_commit != test_commit
     configs_differ = baseline_config != test_config
@@ -261,15 +286,15 @@ def validate_arguments(
 
     # Determine baseline-only mode:
     # - With --export-result: always run baseline only (export the losses)
-    # - With --import-result and --assert-equal: run baseline, compare against imported
+    # - With --import-result and identical settings, compare against imported metrics.
     baseline_only = export_result is not None or (
-        all_identical and import_result is not None and assert_equal
+        all_identical and import_result is not None
     )
 
     if export_result:
         log_print("Baseline-only mode: --export-result specified")
         log_print("Will run baseline only and export the losses")
-    elif all_identical and import_result and assert_equal:
+    elif all_identical and import_result:
         log_print("Baseline-only mode: all settings identical with --import-result")
         log_print("Will run baseline only and compare against imported losses")
     elif all_identical:
@@ -285,23 +310,6 @@ def validate_arguments(
     # Validate steps is a positive integer
     if steps <= 0:
         log_print(f"Error: --steps must be a positive integer, got: {steps}")
-        sys.exit(1)
-
-    # Validate import-result requires assert-equal
-    if import_result and not assert_equal:
-        log_print("Error: --import-result requires --assert-equal")
-        log_print("       Import is used to verify all losses match")
-        sys.exit(1)
-
-    # Validate export-result and import-result are mutually exclusive
-    if export_result and import_result:
-        log_print(
-            "Error: --export-result and --import-result cannot be " "used together"
-        )
-        log_print(
-            "       Use export to save results or import to compare "
-            "against saved results"
-        )
         sys.exit(1)
 
     # Validate import file exists
@@ -447,6 +455,19 @@ def checkout_commit(commit: str, commit_name: str) -> None:
         subprocess.run(["git", "checkout", commit], check=True)
     else:
         log_print(f"Using current working directory for {commit_name} (commit: '.')")
+
+
+def resolve_commit(commit: str) -> str:
+    """Resolve a commit-ish to its SHA. "." is the currently checked-out commit."""
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD" if commit == "." else commit],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        log_print(f"Error: cannot resolve commit '{commit}': {result.stderr.strip()}")
+        sys.exit(1)
+    return result.stdout.strip()
 
 
 def get_current_commit() -> str:
@@ -605,24 +626,23 @@ def read_metrics_from_file(result_file: str) -> dict[str, dict[int, float]]:
     return metrics
 
 
-def export_metrics_to_file(
+def format_metrics_file(
     metrics: dict[str, dict[int, float]],
-    export_path: str,
     config: str | None = None,
     ngpus: int | None = None,
-) -> None:
-    """Write metrics to a golden result file and echo them to stdout.
+) -> tuple[list[str], list[str]]:
+    """Format metrics as golden result file lines.
 
     Uses repr() for float formatting to preserve full round-trip precision.
 
     Args:
         metrics: Metric name -> {step number: value}
-        export_path: Path to export file
         config: Config the run used, recorded in the header
         ngpus: World size the run used, recorded in the header
-    """
-    log_print(f"Exporting metrics to {export_path}")
 
+    Returns:
+        The header lines and the per-step body lines.
+    """
     metric_names = list(metrics)
     steps = sorted(metrics[metric_names[0]])
     header = []
@@ -635,11 +655,30 @@ def export_metrics_to_file(
         " ".join([str(step), *(repr(metrics[name][step]) for name in metric_names)])
         for step in steps
     ]
+    return header, body
 
+
+def export_metrics_to_file(
+    metrics: dict[str, dict[int, float]],
+    export_path: str,
+    config: str | None = None,
+    ngpus: int | None = None,
+) -> None:
+    """Write metrics to a golden result file and echo them to stdout.
+
+    Args:
+        metrics: Metric name -> {step number: value}
+        export_path: Path to export file
+        config: Config the run used, recorded in the header
+        ngpus: World size the run used, recorded in the header
+    """
+    log_print(f"Exporting metrics to {export_path}")
+
+    header, body = format_metrics_file(metrics, config, ngpus)
     with open(export_path, "w") as f:
         f.write("\n".join([*header, *body]) + "\n")
 
-    log_print(f"Exported {len(steps)} steps for {', '.join(metric_names)}:")
+    log_print(f"Exported {len(body)} steps for {', '.join(metrics)}:")
     log_print()
     for line in body:
         print(line)
@@ -743,13 +782,28 @@ def assert_metrics_equal(
     baseline_metrics: dict[str, dict[int, float]],
     test_metrics: dict[str, dict[int, float]] | None = None,
     import_result: str | None = None,
+    *,
+    config: str | None = None,
+    ngpus: int | None = None,
 ) -> None:
-    """Assert every metric matches, against the test run and/or a golden file."""
+    """Assert every metric matches, against the test run and/or a golden file.
+
+    On any mismatch, logs every metric's full per-step values and the baseline
+    in golden result file format, then exits with status 1.
+
+    Args:
+        baseline_metrics: Metric name -> {step number: value} for the baseline.
+        test_metrics: Same for the test run, or None in baseline-only mode.
+        import_result: Path to a golden result file to compare against.
+        config: Baseline config, recorded in the golden file header.
+        ngpus: Baseline world size, recorded in the golden file header.
+    """
     imported_metrics = read_metrics_from_file(import_result) if import_result else None
     if test_metrics is None and imported_metrics is None:
         log_print("Error: baseline-only mode requires --import-result")
         sys.exit(1)
 
+    all_equal = True
     for name, baseline in baseline_metrics.items():
         for other_name, other in (
             ("test", test_metrics),
@@ -760,12 +814,72 @@ def assert_metrics_equal(
             if name not in other:
                 log_print(f"Error: metric '{name}' missing from {other_name} results")
                 sys.exit(1)
-        assert_losses_equal(
+        # Check every metric before failing so the report covers all of them.
+        all_equal &= assert_losses_equal(
             baseline,
             None if test_metrics is None else test_metrics[name],
             None if imported_metrics is None else imported_metrics[name],
             metric_name=name,
         )
+
+    if not all_equal:
+        log_metric_mismatch_report(
+            baseline_metrics, test_metrics, imported_metrics, config, ngpus
+        )
+        sys.exit(1)
+
+
+def log_metric_mismatch_report(
+    baseline_metrics: dict[str, dict[int, float]],
+    test_metrics: dict[str, dict[int, float]] | None,
+    imported_metrics: dict[str, dict[int, float]] | None,
+    config: str | None,
+    ngpus: int | None,
+) -> None:
+    """Log every metric's full per-step values for a failed comparison.
+
+    Prints a table with one column per metric and source (baseline, test,
+    imported), marking steps where any value differs from the baseline, and
+    then the baseline in golden result file format.
+    """
+    sources = [("baseline", baseline_metrics)]
+    if test_metrics is not None:
+        sources.append(("test", test_metrics))
+    if imported_metrics is not None:
+        sources.append(("imported", imported_metrics))
+    names = list(baseline_metrics)
+    steps = sorted(
+        set().union(*(values.get(name, {}) for name in names for _, values in sources))
+    )
+
+    def cell(values: dict[str, dict[int, float]], name: str, step: int) -> str:
+        value = values.get(name, {}).get(step)
+        return "-" if value is None else repr(value)
+
+    header = ["step", *(f"{name}[{label}]" for name in names for label, _ in sources)]
+    rows = []
+    for step in steps:
+        cells = []
+        mismatch = False
+        for name in names:
+            group = [cell(values, name, step) for _, values in sources]
+            mismatch |= len(set(group)) > 1
+            cells.extend(group)
+        rows.append([f"{step}{' *' if mismatch else ''}", *cells])
+    widths = [max(len(r[i]) for r in [header, *rows]) for i in range(len(header))]
+
+    log_print("Metric mismatch. Full per-step values ('*' marks mismatching steps):")
+    for row in [header, *rows]:
+        print("  ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip())
+    log_print()
+    log_print(
+        "Baseline metrics in import file format (verify the change is not a "
+        "regression before updating the import file):"
+    )
+    file_header, body = format_metrics_file(baseline_metrics, config, ngpus)
+    for line in [*file_header, *body]:
+        print(line)
+    log_print()
 
 
 def assert_losses_equal(
@@ -773,8 +887,8 @@ def assert_losses_equal(
     test_losses: dict[int, float] | None = None,
     imported_losses: dict[int, float] | None = None,
     metric_name: str = "loss",
-) -> None:
-    """Assert one metric is equal between baseline and test using unittest.
+) -> bool:
+    """Check one metric is equal between baseline and test using unittest.
 
     Args:
         baseline_losses: Baseline values extracted from TensorBoard.
@@ -782,6 +896,9 @@ def assert_losses_equal(
             compares baseline against imported values (baseline-only mode).
         imported_losses: Values read from a golden result file.
         metric_name: Metric these values belong to, used in messages.
+
+    Returns:
+        Whether every value matched.
     """
     log_print(f"Asserting {metric_name} values are equal...")
     log_print(f"Baseline: {len(baseline_losses)} steps")
@@ -862,29 +979,16 @@ def assert_losses_equal(
     if not result.wasSuccessful():
         log_print(f"{metric_name} assertion failed!")
         log_print()
+        return False
+    if test_losses is not None and imported_losses is not None:
         log_print(
-            f"Actual baseline {metric_name} values (can be used to update the "
-            "import file if the change is expected):"
+            "All losses are equal (baseline, test, and imported). Assertion passed!"
         )
-        log_print(
-            "Note that you should verify the loss curve change is not a "
-            "regression first!!!"
-        )
-        for step in sorted(baseline_losses.keys()):
-            loss = baseline_losses[step]
-            print(f"{step} {repr(loss)}")
-        log_print()
-        sys.exit(1)
+    elif test_losses is not None:
+        log_print("All losses are equal (baseline and test). Assertion passed!")
     else:
-        if test_losses is not None and imported_losses is not None:
-            log_print(
-                "All losses are equal (baseline, test, and imported). "
-                "Assertion passed!"
-            )
-        elif test_losses is not None:
-            log_print("All losses are equal (baseline and test). Assertion passed!")
-        else:
-            log_print("All losses are equal (baseline and imported). Assertion passed!")
+        log_print("All losses are equal (baseline and imported). Assertion passed!")
+    return True
 
 
 # =============================================================================
@@ -948,11 +1052,10 @@ def parse_arguments() -> argparse.Namespace:
 Examples:
   %(prog)s abc123 def456
   %(prog)s abc123 def456 --steps=200
-  %(prog)s abc123 def456 --baseline-module='my_configs' \\
-      --baseline-config='llama3_tp2' --steps=50
+  %(prog)s abc123 def456 --baseline-module=torchtitan_recipes.tests.models.qwen3 \\
+      --baseline-config=qwen3_debugmodel --steps=50
   %(prog)s abc123 def456 --no-seed-checkpoint
-  %(prog)s . . --baseline-config='llama3_fsdp1' \\
-      --test-config='llama3_fsdp2' --steps=30
+  %(prog)s . . --test-config=llama3_debugmodel_ce_loss --steps=30
         """,
     )
 
@@ -960,8 +1063,8 @@ Examples:
     parser.add_argument("test_commit", help="Git commit hash for test")
     parser.add_argument(
         "--baseline-module",
-        default="llama3",
-        help="Module name for baseline run (default: llama3)",
+        default="torchtitan_recipes.tests.models.llama3",
+        help="Module name for baseline run (default: %(default)s)",
     )
     parser.add_argument(
         "--test-module",
@@ -1027,8 +1130,8 @@ Examples:
         "--export-result",
         default="",
         help=(
-            "Export losses to specified file path (requires --assert-equal). "
-            "Exports only when losses match. Format: '{step} {loss}' per line."
+            "Run only the baseline and export per-step metrics to the specified file. "
+            "Cannot be used with --assert-equal."
         ),
     )
     parser.add_argument(
@@ -1191,10 +1294,16 @@ def main() -> None:
 
     # Save original commit if we're going to do checkouts
     original_commit = None
+    baseline_commit, test_commit = args.baseline_commit, args.test_commit
     if needs_git_checkout:
         original_commit = get_current_commit()
         log_print(f"Saving original commit/branch: {original_commit}")
         log_print()
+        # Resolve both commits before the baseline checkout moves HEAD.
+        # Otherwise "." and relative refs such as HEAD~1 are read afterwards
+        # and point the test run at the baseline commit.
+        baseline_commit = resolve_commit(baseline_commit)
+        test_commit = resolve_commit(test_commit)
 
     try:
         create_seed_checkpoint(
@@ -1207,7 +1316,7 @@ def main() -> None:
         # Run baseline training
         baseline_log = run_scenario(
             "baseline",
-            args.baseline_commit,
+            baseline_commit,
             args.baseline_module,
             args.baseline_config,
             args.steps,
@@ -1229,7 +1338,7 @@ def main() -> None:
         if not baseline_only_mode:
             test_log = run_scenario(
                 "test",
-                args.test_commit,
+                test_commit,
                 args.test_module,
                 args.test_config,
                 args.steps,
@@ -1248,20 +1357,16 @@ def main() -> None:
 
         # Assert losses are equal if requested
         if args.assert_equal:
-            assert_metrics_equal(baseline_metrics, test_metrics, args.import_result)
+            assert_metrics_equal(
+                baseline_metrics,
+                test_metrics,
+                args.import_result,
+                config=args.baseline_config,
+                ngpus=args.baseline_ngpus,
+            )
 
-            # Export metrics if requested (only after assertion passes)
-            if args.export_result:
-                export_metrics_to_file(
-                    baseline_metrics,
-                    args.export_result,
-                    args.baseline_config,
-                    args.baseline_ngpus,
-                )
-
-        # Export metrics in baseline-only mode without assertion
-        # (when --export-result is used with identical settings)
-        if args.export_result and baseline_only_mode and not args.assert_equal:
+        # --export-result selects baseline-only mode and excludes --assert-equal.
+        if args.export_result:
             export_metrics_to_file(
                 baseline_metrics,
                 args.export_result,

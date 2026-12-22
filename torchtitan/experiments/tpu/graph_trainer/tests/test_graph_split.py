@@ -326,7 +326,7 @@ class GraphSplitTest(absltest.TestCase):
         config=SimpleNamespace(
             compile=SimpleNamespace(full_recompute_save_ops=""),
             parallelism=SimpleNamespace(
-                fsdp_reshard_after_forward=fsdp_reshard_after_forward,
+                storage_sharding=SimpleNamespace(reshard_after_forward=fsdp_reshard_after_forward),
                 pipeline_parallel_degree=1,
             ),
         ),
@@ -728,7 +728,7 @@ class GraphSplitTest(absltest.TestCase):
         config=SimpleNamespace(
             compile=SimpleNamespace(full_recompute_save_ops=""),
             parallelism=SimpleNamespace(
-                fsdp_reshard_after_forward="always",
+                storage_sharding=SimpleNamespace(reshard_after_forward="always"),
                 pipeline_parallel_degree=1,
             ),
         ),
@@ -2929,6 +2929,11 @@ class GraphSplitTest(absltest.TestCase):
         for node in graph.graph.nodes:
           if collectives_lib.is_reduce_scatter(node):
             cast = node.args[0]
+            while cast.target in (
+                torch.ops.aten.view.default,
+                torch.ops.aten.reshape.default,
+            ):
+              cast = cast.args[0]
             self.assertEqual(cast.meta["val"].dtype, torch.float32)
             self.assertEqual(
                 cast.all_input_nodes[0].meta["val"].dtype, torch.bfloat16

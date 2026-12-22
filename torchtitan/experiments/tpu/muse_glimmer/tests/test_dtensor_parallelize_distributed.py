@@ -8,10 +8,10 @@ import functools
 
 import torch
 from torch.distributed.tensor import DTensor
-from torchtitan.config.configs import TrainingConfig
+from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.experiments.tpu.tpu_job_config import TpuTrainerCompileConfig
-from torchtitan.distributed.activation_checkpoint import SelectiveAC
+from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
@@ -20,7 +20,6 @@ from torchtitan.experiments.tpu.testing.base_distributed_device_test import Inpu
 import torchtitan.experiments.tpu.muse_glimmer as muse_glimmer_tpu
 from torchtitan.experiments.tpu.muse_glimmer.infra import parallelize as muse_glimmer_parallelize
 from torchtitan.models.muse_glimmer.model import MuseGlimmerModel
-from torchtitan.models.muse_glimmer.sharding import set_muse_glimmer_sharding_config
 
 # To use OVERRIDEABLE SDP on TPU, the local batch size must be >= 4, i.e.
 # TEST_BATCH_SIZE / world_size >= 4.
@@ -39,7 +38,6 @@ def _get_model_config() -> MuseGlimmerModel.Config:
   registry entry unchanged. SP is off because the test feeds unsharded inputs.
   """
   config = copy.deepcopy(muse_glimmer_tpu.muse_glimmer_configs["testmodel"])
-  set_muse_glimmer_sharding_config(config, enable_sp=False)
   return config
 
 
@@ -77,20 +75,20 @@ def _tp_wrapper(
     # MixedPrecisionPolicy would then cast params to bf16. Keep fp32 so this
     # TP-only test still compares against the fp32 CPU reference at the
     # tolerance it always used.
-    training = TrainingConfig()
-    training.mixed_precision_param = "float32"
-    training.mixed_precision_reduce = "float32"
+    precision = PrecisionConfig(
+        param_dtype="float32", reduce_dtype="float32"
+    )
     # pytype: disable=wrong-arg-types
     model = muse_glimmer_parallelize.parallelize_muse_glimmer(
         model,
-        ac_config=SelectiveAC.Config(),
+        ac_config=DefaultActivationRematConfig(),
         compile_config=TpuTrainerCompileConfig(enable=False),
         dump_folder="",
         parallelism_context=parallelism_context,
         parallelism=ParallelismConfig(
             tensor_parallel_degree=world_size, use_simple_fsdp=use_simple_fsdp
         ),
-        training=training,
+        precision=precision,
     )
     # pytype: enable=wrong-arg-types
     model.register_forward_hook(_gather_dtensor_output)
@@ -163,7 +161,7 @@ def _verify_fsdp_training_loop_worker(
     # pytype: disable=wrong-arg-types
     return muse_glimmer_parallelize.parallelize_muse_glimmer(
         model,
-        ac_config=SelectiveAC.Config(),
+        ac_config=DefaultActivationRematConfig(),
         compile_config=TpuTrainerCompileConfig(enable=False),
         dump_folder="",
         parallelism_context=parallelism_context,
@@ -207,20 +205,20 @@ def _verify_simple_fsdp_training_loop_worker(
     # MixedPrecisionPolicy would then cast params to bf16. Keep fp32 so this
     # TP-only test still compares against the fp32 CPU reference at the
     # tolerance it always used.
-    training = TrainingConfig()
-    training.mixed_precision_param = "float32"
-    training.mixed_precision_reduce = "float32"
+    precision = PrecisionConfig(
+        param_dtype="float32", reduce_dtype="float32"
+    )
     # pytype: disable=wrong-arg-types
     return muse_glimmer_parallelize.parallelize_muse_glimmer(
         model,
-        ac_config=SelectiveAC.Config(),
+        ac_config=DefaultActivationRematConfig(),
         compile_config=TpuTrainerCompileConfig(enable=False),
         dump_folder="",
         parallelism_context=parallelism_context,
         parallelism=ParallelismConfig(
             data_parallel_shard_degree=world_size, use_simple_fsdp=True
         ),
-        training=training,
+        precision=precision,
     )
     # pytype: enable=wrong-arg-types
 

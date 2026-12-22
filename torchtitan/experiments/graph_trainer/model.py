@@ -10,10 +10,10 @@ from typing import Any
 
 import torch
 
-from torchtitan.config import TrainingConfig
+from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
-from torchtitan.distributed.activation_checkpoint import ActivationCheckpointingConfig
+from torchtitan.distributed.activation_remat import ActivationRematConfig
 
 from .common_utils import annotate_graph_trainer_model, apply_simple_fsdp
 from .compile import apply_compile
@@ -33,16 +33,14 @@ class GraphTrainerModel:
         self,
         *,
         parallelism_context: ParallelismContext,
+        precision: PrecisionConfig,
         training: TrainingConfig,
         parallelism: ParallelismConfig,
         compile_config: GraphTrainerCompileConfig,
-        ac_config: ActivationCheckpointingConfig | None,
+        activation_remat: ActivationRematConfig | None,
         dump_folder: str,
-        skip_dp: bool = False,
     ):
-        del ac_config
-        if skip_dp:
-            raise ValueError("GraphTrainer models do not support skip_dp=True.")
+        del activation_remat
         if (
             training.num_tokens_per_microbatch_per_dp_rank
             % parallelism_context.seq_len_divisor
@@ -57,13 +55,15 @@ class GraphTrainerModel:
 
         annotate_graph_trainer_model(self)
         self._parallelize(parallelism_context)
+        # Fork divergence from upstream pytorch/torchtitan: match BaseModel.parallelize
+        # by wiring MoE aux-loss reduction meshes before FSDP wrapping.
         from torchtitan.models.common.moe import configure_moe_aux_loss_reduction
 
         configure_moe_aux_loss_reduction(self, parallelism_context)
         model = apply_simple_fsdp(
             self,
             parallelism_context=parallelism_context,
-            training=training,
+            precision=precision,
         )
         maybe_apply_ep_overlap_eager_chunking(model, compile_config)
         return apply_compile(

@@ -21,7 +21,7 @@ from torchtitan.experiments.graph_trainer.common_utils import (
 from torchtitan.experiments.graph_trainer.remove_noop_passes import (
     remove_parameter_gradient_markers_pass,
 )
-from torchtitan.experiments.graph_trainer.trainer import FwdBwdOutputs
+from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import FwdBwdOutputs
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 from torchtitan.experiments.tpu.graph_trainer import mfu_benchmark
 from torchtitan.experiments.tpu.graph_trainer.qwen3 import (
@@ -226,7 +226,7 @@ class TpuGraphTrainerUnitTest(BaseAcceleratorDeviceTest):
             "--module=torchtitan.experiments.tpu.qwen3",
             "--config=qwen3_debugmodel",
             "--training.num_tokens_per_microbatch_per_dp_rank=32",
-            "--training.max_context_length=16",
+            "--model.max_context_length=16",
             "--compile.mode=fullgraph",
         ]),
     )
@@ -256,7 +256,7 @@ class TpuGraphTrainerUnitTest(BaseAcceleratorDeviceTest):
             "--module=torchtitan.experiments.tpu.qwen3",
             "--config=qwen3_debugmodel",
             "--training.num_tokens_per_microbatch_per_dp_rank=32",
-            "--training.max_context_length=16",
+            "--model.max_context_length=16",
             "--compile.mode=fullgraph",
             "--loss-kernel.use-loss-kernel",
         ]),
@@ -312,83 +312,70 @@ class TpuGraphTrainerUnitTest(BaseAcceleratorDeviceTest):
           g.shape, p.shape, "Gradient shape must match parameter shape."
       )
 
+  def _make_traced_optimizer_step(self, model, max_norm: float):
+    from torchtitan.experiments.graph_trainer.traced_optimizer import (
+        TracedOptimizerStep,
+        make_optimizer_capturable,
+    )
+
+    opt = torch.optim.AdamW(
+        model.parameters(), lr=1e-3, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1
+    )
+    make_optimizer_capturable(opt)
+
+    def _update(loss):
+      del loss
+      params = [p for p in optim.parameters if p.grad is not None]
+      if max_norm > 0.0:
+        grad_norm = torch.nn.utils.clip_grad_norm_(params, max_norm)
+      else:
+        grad_norm = torch.zeros((), device=params[0].device)
+      opt.step()
+      return grad_norm
+
+    opt_container = [opt]
+
+    class _OptContainer:
+      _optimizer_step_pre_hooks = {}
+      _optimizer_step_post_hooks = {}
+
+      def __iter__(self):
+        return iter(opt_container)
+
+    optim = SimpleNamespace(
+        optimizers=_OptContainer(),
+        parameters=list(model.parameters()),
+        _update=_update,
+    )
+    return TracedOptimizerStep(optim), opt
+
   def test_fwd_bwd_adamw_grad_clipping_tracing(self) -> None:
-    """Verifies that fwd_bwd_adamw traces and executes cleanly with max_norm > 0."""
+    """Verifies make_fwd_bwd_step + TracedOptimizerStep traces and executes cleanly."""
+    from torchtitan.experiments.graph_trainer.spmd_graph_builder import (
+        make_fwd_bwd_step,
+    )
+
     device = self.accelerator_device
     model = DummyModule(dim=32, vocab_size=128).to(device)
+    param_fqns = [n for n, p in model.named_parameters() if p.requires_grad]
 
-    def loss_fn(pred, labels, global_valid_tokens):
+    def loss_fn(pred, labels, global_loss_token_counts):
       return nn.CrossEntropyLoss()(
           pred.view(-1, 128), labels.view(-1)
-      ) / global_valid_tokens
+      ) / global_loss_token_counts
 
-    param_fqns = []
-    for name, p in model.named_parameters():
-      if not p.requires_grad:
-        continue
-      param_fqns.append(name)
-      parent_path, _, leaf = name.rpartition(".")
-      parent = model.get_submodule(parent_path) if parent_path else model
-      parent.register_buffer(
-          f"_optstate_{leaf}_exp_avg", torch.zeros_like(p), persistent=True
-      )
-      parent.register_buffer(
-          f"_optstate_{leaf}_exp_avg_sq", torch.zeros_like(p), persistent=True
-      )
-
-    model.register_buffer(
-        "_optstate_step",
-        torch.zeros((), dtype=torch.float32, device=device),
-        persistent=True,
-    )
-    model.register_buffer(
-        "_optstate_lr",
-        torch.tensor(1e-3, dtype=torch.float32, device=device),
-        persistent=False,
-    )
-
-    fwd_bwd_adamw = tpu_graph_trainer._make_fwd_bwd_adamw_fn(
-        model,
-        loss_fn=loss_fn,
-        param_fqns=param_fqns,
-        beta1=0.9,
-        beta2=0.95,
-        eps=1e-8,
-        weight_decay=0.1,
-        max_norm=1.0,
-        capturable=False,
-    )
+    optimizer_step, _ = self._make_traced_optimizer_step(model, max_norm=1.0)
+    optimizer_step.initialize_state()
+    fwd_bwd_fn = make_fwd_bwd_step(model, loss_fn, optimizer_step=optimizer_step)
 
     inputs = torch.randint(0, 128, (2, 16), device=device)
     labels = torch.randint(0, 128, (2, 16), device=device)
     valid_tokens = torch.tensor(32.0, device=device)
 
-    traced_step = make_fx_tracer.minimal_fx_tracer(fwd_bwd_adamw, module=model)(
-        inputs, labels, valid_tokens, {}
-    )
-    self.assertIsInstance(
-        traced_step.gm,
-        torch.fx.GraphModule,
-        "traced_step.gm must be a valid FX GraphModule when max_norm > 0.",
-    )
-    marker_nodes = [
-        node
-        for node in traced_step.gm.graph.nodes
-        if node.target is torch.ops.aten.alias.default
-        and PARAMETER_GRADIENT_FQNS_META in node.meta.get("custom", {})
-    ]
-    self.assertSequenceEqual(
-        [
-            node.meta["custom"][PARAMETER_GRADIENT_FQNS_META][0]
-            for node in marker_nodes
-        ],
-        param_fqns,
-    )
-    graph_outputs = set(
-        traced_step.gm.graph.find_nodes(op="output")[0].all_input_nodes
-    )
-    self.assertTrue(all(node not in graph_outputs for node in marker_nodes))
-
+    traced_step = make_fx_tracer.minimal_fx_tracer(
+        fwd_bwd_fn, module=model, optimizers=optimizer_step.optimizers
+    )(inputs, labels, valid_tokens, {})
+    self.assertIsInstance(traced_step.gm, torch.fx.GraphModule)
     remove_parameter_gradient_markers_pass(
         traced_step.gm, traced_step.example_inputs
     )
@@ -401,169 +388,105 @@ class TpuGraphTrainerUnitTest(BaseAcceleratorDeviceTest):
     }
     self.assertSetEqual(tagged_fqns, set(param_fqns))
 
-    outputs = make_fx_tracer.run_traced(traced_step, module=model)(
-        inputs, labels, valid_tokens, {}
-    )
-    self.assertNotEmpty(outputs)
-    loss = outputs[0]
+    loss, grad_norm = make_fx_tracer.run_traced(
+        traced_step, module=model, optimizers=optimizer_step.optimizers
+    )(inputs, labels, valid_tokens, {})
     self.assertEqual(loss.ndim, 0, "Loss output must be a scalar tensor.")
+    self.assertEqual(grad_norm.ndim, 0, "grad_norm output must be a scalar tensor.")
 
-  def test_make_fwd_bwd_adamw_fn_returns_loss_metrics(self) -> None:
+  def test_make_tpu_fwd_bwd_step_returns_loss_metrics(self) -> None:
     device = self.accelerator_device
     model = DummyModule().to(device)
+    param_fqns = [n for n, p in model.named_parameters() if p.requires_grad]
 
-    def loss_fn(pred, labels, *, global_valid_tokens):
+    def loss_fn(pred, labels, *, global_loss_token_counts):
       log_prob = pred.mean(dim=-1)
       loss = torch.nn.functional.cross_entropy(
           pred.view(-1, 128), labels.view(-1)
-      ) / global_valid_tokens
+      ) / global_loss_token_counts
       return loss, {"log_prob": log_prob.detach()}
 
-    param_fqns = []
-    for name, p in model.named_parameters():
-      if not p.requires_grad:
-        continue
-      param_fqns.append(name)
-      parent_path, _, leaf = name.rpartition(".")
-      parent = model.get_submodule(parent_path) if parent_path else model
-      parent.register_buffer(
-          f"_optstate_{leaf}_exp_avg", torch.zeros_like(p), persistent=True
-      )
-      parent.register_buffer(
-          f"_optstate_{leaf}_exp_avg_sq", torch.zeros_like(p), persistent=True
-      )
-
-    model.register_buffer(
-        "_optstate_step",
-        torch.zeros((), dtype=torch.float32, device=device),
-        persistent=True,
-    )
-    model.register_buffer(
-        "_optstate_lr",
-        torch.tensor(1e-3, dtype=torch.float32, device=device),
-        persistent=False,
-    )
-
-    fwd_bwd_adamw = tpu_graph_trainer._make_fwd_bwd_adamw_fn(
-        model,
-        loss_fn=loss_fn,
-        param_fqns=param_fqns,
-        beta1=0.9,
-        beta2=0.95,
-        eps=1e-8,
-        weight_decay=0.1,
-        max_norm=1.0,
-        capturable=False,
-    )
-
+    fwd_bwd = tpu_graph_trainer._make_tpu_fwd_bwd_step(model, loss_fn)
     inputs = torch.randint(0, 128, (2, 16), device=device)
     labels = torch.randint(0, 128, (2, 16), device=device)
     valid_tokens = torch.tensor(32.0, device=device)
 
-    traced_step = make_fx_tracer.minimal_fx_tracer(fwd_bwd_adamw, module=model)(
+    traced_step = make_fx_tracer.minimal_fx_tracer(fwd_bwd, module=model)(
         inputs, labels, valid_tokens, {}
     )
     outputs = make_fx_tracer.run_traced(traced_step, module=model)(
         inputs, labels, valid_tokens, {}
     )
-    self.assertIsInstance(outputs, tpu_graph_trainer.FwdBwdAdamWOutputs)
+    self.assertIsInstance(outputs, tpu_graph_trainer.FwdBwdOutputs)
     self.assertEqual(outputs.loss.ndim, 0, "Loss output must be a scalar tensor.")
-    self.assertLen(outputs.params, len(param_fqns))
+    self.assertLen(outputs.grads, len(param_fqns))
     self.assertEqual(set(outputs.loss_metrics), {"log_prob"})
     self.assertEqual(
         outputs.loss_metrics["log_prob"].shape, model(inputs).mean(dim=-1).shape
     )
 
-  @parameterized.named_parameters(
-      ("no_clipping", 0.0),
-      ("clipping", 1e-3),
-  )
-  def test_fwd_bwd_adamw_returns_pre_clip_grad_norm(self, max_norm) -> None:
-    """Returns the pre-clip norm when clipping is on, and None when off."""
+  def test_fwd_bwd_adamw_returns_pre_clip_grad_norm(self) -> None:
+    """TracedOptimizerStep returns the pre-clip gradient norm."""
+    from torchtitan.experiments.graph_trainer.spmd_graph_builder import (
+        make_fwd_bwd_step,
+    )
+
     previous = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("highest")
     self.addCleanup(torch.set_float32_matmul_precision, previous)
     device = self.accelerator_device
     model = DummyModule().to(device)
-    param_fqns = []
-    for name, p in model.named_parameters():
-      param_fqns.append(name)
-      parent_path, _, leaf = name.rpartition(".")
-      parent = model.get_submodule(parent_path) if parent_path else model
-      for kind in ("exp_avg", "exp_avg_sq"):
-        parent.register_buffer(f"_optstate_{leaf}_{kind}", torch.zeros_like(p))
-    model.register_buffer("_optstate_step", torch.zeros((), device=device))
-    model.register_buffer("_optstate_lr", torch.tensor(1e-3, device=device))
+    ref_model = DummyModule().to(device)
+    ref_model.load_state_dict(model.state_dict())
 
-    def loss_fn(pred, labels, *, global_valid_tokens):
-      return _loss_from_pred(pred, labels, global_valid_tokens)
+    def loss_fn(pred, labels, *, global_loss_token_counts):
+      return _loss_from_pred(pred, labels, global_loss_token_counts)
 
-    fwd_bwd_adamw = tpu_graph_trainer._make_fwd_bwd_adamw_fn(
-        model,
-        loss_fn=loss_fn,
-        param_fqns=param_fqns,
-        beta1=0.9,
-        beta2=0.95,
-        eps=1e-8,
-        weight_decay=0.1,
-        max_norm=max_norm,
-        capturable=False,
-    )
+    optimizer_step, _ = self._make_traced_optimizer_step(model, max_norm=1e-3)
+    optimizer_step.initialize_state()
+    fwd_bwd_fn = make_fwd_bwd_step(model, loss_fn, optimizer_step=optimizer_step)
     inputs = torch.randint(0, 128, (2, 16), device=device)
     labels = torch.randint(0, 128, (2, 16), device=device)
     valid_tokens = torch.tensor(32.0, device=device)
-    traced_step = make_fx_tracer.minimal_fx_tracer(fwd_bwd_adamw, module=model)(
-        inputs, labels, valid_tokens, {}
-    )
-    outputs = make_fx_tracer.run_traced(traced_step, module=model)(
-        inputs, labels, valid_tokens, {}
-    )
+    traced_step = make_fx_tracer.minimal_fx_tracer(
+        fwd_bwd_fn, module=model, optimizers=optimizer_step.optimizers
+    )(inputs, labels, valid_tokens, {})
+    _, grad_norm = make_fx_tracer.run_traced(
+        traced_step, module=model, optimizers=optimizer_step.optimizers
+    )(inputs, labels, valid_tokens, {})
 
-    if not max_norm:
-      self.assertIsNone(outputs.grad_norm)
-      norm_nodes = [
-          n
-          for n in traced_step.gm.graph.nodes
-          if n.target is torch.ops.aten.linalg_vector_norm.default
-      ]
-      self.assertEmpty(norm_nodes)
-      return
-
-    _loss(model, inputs, labels, valid_tokens).backward()
+    _loss(ref_model, inputs, labels, valid_tokens).backward()
     want = torch.linalg.vector_norm(
         torch.stack(
-            [torch.linalg.vector_norm(p.grad) for p in model.parameters()]
+            [torch.linalg.vector_norm(p.grad) for p in ref_model.parameters()]
         )
     )
-    self.assertGreater(want.item(), max_norm, "the step must clip")
-    # f32 at full matmul precision; traced and eager differ only in rounding.
-    torch.testing.assert_close(outputs.grad_norm, want, rtol=1e-5, atol=0)
+    self.assertGreater(want.item(), 1e-3, "the step must clip")
+    torch.testing.assert_close(grad_norm, want, rtol=1e-5, atol=0)
 
 
 class InGraphTrainStepLoggingTest(parameterized.TestCase):
 
-  @parameterized.named_parameters(
-      ("with_norm", 2.5, 2.5),
-      ("without_norm", None, 0.0),
-  )
-  def test_logs_the_step_grad_norm(self, raw_norm, want_norm) -> None:
-    """optim_step returns the saved in-graph norm, or 0.0 when None."""
-    engine = object.__new__(tpu_graph_trainer.TpuGraphTrainingEngine)
-    engine._optimizer_in_graph = True
-    engine.optim = SimpleNamespace(
-        lr_schedulers=SimpleNamespace(step=mock.Mock()), ema=None
-    )
-    engine.device = torch.device("cpu")
-    engine.num_completed_steps = 0
-    engine._last_grad_norm = (
-        torch.tensor(raw_norm) if raw_norm is not None else None
+  def test_logs_the_step_grad_norm(self) -> None:
+    """TracedOptimizerStep records and returns the in-graph gradient norm."""
+    from torchtitan.experiments.graph_trainer.traced_optimizer import (
+        TracedOptimizerStep,
     )
 
-    grad_norm = engine.optim_step()
+    class _EmptyOptContainer:
+      _optimizer_step_pre_hooks = {}
+      _optimizer_step_post_hooks = {}
 
-    engine.optim.lr_schedulers.step.assert_called_once()
-    self.assertEqual(engine.num_completed_steps, 1)
-    self.assertEqual(float(grad_norm.item()), want_norm)
+      def __iter__(self):
+        return iter(())
+
+    optim = SimpleNamespace(
+        optimizers=_EmptyOptContainer(),
+        parameters=[],
+    )
+    step = TracedOptimizerStep(optim)
+    step.record_grad_norm(torch.tensor(2.5))
+    self.assertEqual(float(step.recorded_grad_norm(torch.tensor(0.0)).item()), 2.5)
 
 
 class GradAccumulationTest(BaseAcceleratorDeviceTest):

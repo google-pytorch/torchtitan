@@ -11,15 +11,13 @@ Design: the unmerged ``tpu-layer-loop-converter`` branch (7cde56bca0).
 import functools
 from dataclasses import dataclass
 
+import spmd_types as spmd
 import torch
 
-from torchtitan.models.common.attention import (
-    AttentionMasksType,
-    segment_ids_from_positions,
-)
+from torchtitan.models.common.attention import AttentionMetadataMap
 from torchtitan.models.common.decoder import Decoder
-from torchtitan.models.deepseek_v3.mtp import MTPDecoder
-from torchtitan.protocols.module import ModuleDict
+from torchtitan.models.base.module import ModuleDict
+from torchtitan.models.common.mtp import MTPDecoder
 
 
 __all__ = [
@@ -45,45 +43,65 @@ class TpuLayerLoop(ModuleDict):
         return h
 
 
-def _forward(
+def _forward_embeddings(
     self,
-    tokens: torch.Tensor,
+    h: torch.Tensor,
     positions: torch.Tensor | None = None,
-    attention_masks: AttentionMasksType | None = None,
+    attention_metadata: AttentionMetadataMap | None = None,
     *,
     padding_mask: torch.Tensor | None = None,
+    aux_loss_denominators: torch.Tensor | None = None,
 ):
-    """Runs the decoder: embeddings, the layers, the final norm, the LM head.
+    """Runs the decoder after token embeddings: the layers, final norm, LM head.
 
-    A copy of ``Decoder.forward`` (``models/common/decoder.py``) that hands the
-    layers to ``model.layers`` when that container runs them itself, and
-    otherwise loops as upstream does. Only that hunk differs, so upstream's
+    A copy of ``Decoder.forward_embeddings`` (``models/common/decoder.py``) that
+    hands the layers to ``model.layers`` when that container runs them itself,
+    and otherwise loops as upstream does. Only that hunk differs, so upstream's
     inline comments stay there, and ``tests/test_layer_loop.py`` diffs the two
     ASTs to catch an upstream edit.
     """
-    h = self.tok_embeddings(tokens) if self.tok_embeddings is not None else tokens
+    with spmd.no_typecheck():
+        aux_loss_denominator = (
+            None if aux_loss_denominators is None else aux_loss_denominators[0]
+        )
 
-    segment_ids = (
-        segment_ids_from_positions(positions) if positions is not None else None
-    )
-
-    # The only change from `Decoder.forward`: let the container run the layers.
-    # The `else` is upstream's loop, kept for the plain, empty `ModuleDict` a
-    # layer-less pipeline stage gets -- that one has no `forward`.
+    # The only change from `Decoder.forward_embeddings`: let the container run
+    # the layers. The `else` is upstream's loop, kept for the plain, empty
+    # `ModuleDict` a layer-less pipeline stage gets -- that one has no
+    # `forward`.
     #
     # A TpuLayerLoop itself cannot be split across pipeline stages.
     # TODO: support pipeline parallelism.
     if isinstance(self.layers, TpuLayerLoop):
+        first_layer = next(iter(self.layers.values()), None)
+        layer_attention_metadata = (
+            None
+            if attention_metadata is None or first_layer is None
+            else attention_metadata.get(type(first_layer.attention.inner_attention))
+        )
         h = self.layers(
-            h, attention_masks, positions, segment_ids, padding_mask=padding_mask
+            h,
+            layer_attention_metadata,
+            positions,
+            padding_mask=padding_mask,
+            aux_loss_denominator=aux_loss_denominator,
         )
     else:
         for layer in self.layers.values():
+            layer_attention_metadata = (
+                None
+                if attention_metadata is None
+                else attention_metadata.get(type(layer.attention.inner_attention))
+            )
             h = layer(
-                h, attention_masks, positions, segment_ids, padding_mask=padding_mask
+                h,
+                layer_attention_metadata,
+                positions,
+                padding_mask=padding_mask,
+                aux_loss_denominator=aux_loss_denominator,
             )
 
-    h = self.norm(h) if self.norm is not None else h
+    h = self._pre_lm_head_norm_and_gather(h)
 
     if self._skip_lm_head:
         return h
@@ -102,7 +120,7 @@ def _declares_layer_loop(model_cls: type) -> bool:
 
 def runs_layer_loop(model: torch.nn.Module) -> bool:
     """Whether ``model`` hands its layers to ``model.layers`` to run."""
-    return type(model).forward is _forward or _declares_layer_loop(type(model))
+    return type(model).forward_embeddings is _forward_embeddings
 
 
 def builds_layer_loop(model_config: Decoder.Config) -> bool:
@@ -110,8 +128,7 @@ def builds_layer_loop(model_config: Decoder.Config) -> bool:
 
     Lets a caller check the rewrite landed without building the model.
     """
-    owner = model_config._owner
-    return owner.forward is _forward or _declares_layer_loop(owner)
+    return model_config._owner.forward_embeddings is _forward_embeddings
 
 
 def model_subclass(
@@ -160,38 +177,19 @@ def tpu_model_class(config_cls: type) -> type:
     One class per config class, cached.
     """
     model_cls = config_cls._owner
-    if model_cls.forward is _forward or _declares_layer_loop(model_cls):
-        return model_cls  # already rewritten, or runs the container itself
-    name = f"Tpu{model_cls.__name__}"
-    if issubclass(model_cls, MTPDecoder) and model_cls.forward is MTPDecoder.forward:
-        return model_subclass(
-            model_cls,
-            config_cls,
-            name,
-            forward=_forward,
-            __init__=_refuse_mtp_layers(model_cls),
-        )
-    if not issubclass(model_cls, Decoder) or model_cls.forward is not Decoder.forward:
+    if not issubclass(model_cls, Decoder):
         raise TypeError(
             f"{model_cls.__name__} is not a Decoder running the stock forward"
         )
-    return model_subclass(model_cls, config_cls, name, forward=_forward)
-
-
-def _refuse_mtp_layers(model_cls: type):
-    """``model_cls.__init__``, raising if the model has MTP layers.
-
-    ``_forward`` runs the main decoder only; the MTP layers would get no input
-    and no loss, and train nothing, without an error.
-    """
-
-    def __init__(self, *args, **kwargs):
-        model_cls.__init__(self, *args, **kwargs)
-        if self.mtp_layers is not None:
-            raise ValueError(
-                f"{model_cls.__name__} has {len(self.mtp_layers)} MTP layers, "
-                "which the TPU layer loop (and so --compile.use-scan-layers) "
-                "does not run; set num_mtp_layers=0"
-            )
-
-    return __init__
+    if model_cls.forward_embeddings is _forward_embeddings:
+        return model_cls  # already rewritten
+    if model_cls.forward_embeddings is not Decoder.forward_embeddings:
+        raise TypeError(
+            f"{model_cls.__name__} is not a Decoder running the stock forward"
+        )
+    return model_subclass(
+        model_cls,
+        config_cls,
+        f"Tpu{model_cls.__name__}",
+        forward_embeddings=_forward_embeddings,
+    )

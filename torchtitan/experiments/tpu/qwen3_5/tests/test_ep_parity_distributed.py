@@ -74,11 +74,11 @@ _PARITY_ARGS = [
     "--optimizer.implementation=for-loop",
     "--hf_assets_path=tests/assets/tokenizer",
     "--dataloader.dataset_path=tests/assets/c4_test",
-    "--training.max_context_length=128",
+    "--model.max_context_length=128",
     "--dataloader.dataset=c4_test",
     "--training.steps=3",
-    "--training.mixed_precision_param=float32",
-    "--training.mixed_precision_reduce=float32",
+    "--precision.param_dtype=float32",
+    "--precision.reduce_dtype=float32",
     "--training.num_tokens_per_microbatch_per_dp_rank=256",
     "--parallelism.use_simple_fsdp",
 ]
@@ -87,7 +87,7 @@ _PARITY_ARGS = [
 # them, the shortest the Splash kernel takes (as in
 # test_train_minimal_distributed's qwen3_5 CP cases).
 _CP_SPLASH_ARGS = [
-    "--training.max_context_length=256",
+    "--model.max_context_length=256",
     "--training.num_tokens_per_microbatch_per_dp_rank=512",
     "--splash_attention_kernel.use_tokamax_splash_attention_kernel",
     "--splash_attention_kernel.sa_block_q=128",

@@ -14,9 +14,10 @@ from dataclasses import dataclass
 
 from torch import nn
 from torchtitan.config import TrainingConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.deepseek_v3 import (
-    build_model_config as graph_trainer_model_registry,
+    build_model_config as graph_trainer_build_model_config,
 )
 from torchtitan.experiments.graph_trainer.deepseek_v3.model import (
     GraphTrainerDeepSeekV3Model,
@@ -42,7 +43,6 @@ class TpuGraphTrainerDeepSeekV3Model(GraphTrainerDeepSeekV3Model):
     def update_from_config(self, *, config, **kwargs) -> None:
       del kwargs
       # Upstream #4908 removed ``GraphTrainerDeepSeekV3Model.Config.update_from_config``.
-      self.set_sharding_(config.parallelism)
       use_expert_parallel_from_config(self, config)
 
   def parallelize(
@@ -86,6 +86,12 @@ def parallelize_deepseekv3(
 
     annotate_expert_unshard_fqns(model)
   configure_deepseek_v3_simple_fsdp_shard_dims(model, parallelism_context)
+  if "ac_config" in kwargs and "activation_remat" not in kwargs:
+    kwargs["activation_remat"] = kwargs.pop("ac_config")
+  if "precision" not in kwargs:
+    from torchtitan.config import PrecisionConfig  # pylint: disable=g-import-not-at-top
+
+    kwargs["precision"] = PrecisionConfig()
   model = GraphTrainerDeepSeekV3Model.parallelize(
       model,
       training=training,
@@ -102,7 +108,9 @@ def parallelize_deepseekv3(
 
 def model_registry(flavor: str) -> TpuGraphTrainerDeepSeekV3Model.Config:
   """Upstream's GraphTrainer DeepSeek-V3 config with TPU EP and parallelizer."""
-  base = graph_trainer_model_registry(flavor)
+  base = graph_trainer_build_model_config(
+      flavor, parallelism=ParallelismConfig(enable_sequence_parallel=True)
+  )
   return TpuGraphTrainerDeepSeekV3Model.Config(
       **{
           field.name: getattr(base, field.name)

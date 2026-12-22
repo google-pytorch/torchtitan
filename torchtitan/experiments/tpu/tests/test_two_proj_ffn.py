@@ -27,7 +27,7 @@ from torchtitan.models.common.config_utils import (
     _make_fused_linear_init,
     make_ffn_config,
 )
-from torchtitan.models.common.async_linear import AsyncColumnParallelLinear
+from torchtitan.models.common.linear.async_linear import AsyncColumnParallelLinear
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.linear import Linear
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
@@ -322,7 +322,7 @@ def test_single_proj_packed_ffn_matches_upstream():
 def test_graph_trainer_packs_only_non_scan_zero3_without_tp():
   def converted(*, reshard: str, use_scan: bool = False, tp: int = 1):
     cfg = graph_trainer_qwen3_debugmodel()
-    cfg.parallelism.fsdp_reshard_after_forward = reshard
+    cfg.parallelism.storage_sharding.reshard_after_forward = reshard
     cfg.parallelism.tensor_parallel_degree = tp
     if use_scan:
       cfg.compile.use_scan_layers = True

@@ -11,6 +11,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Literal, TYPE_CHECKING
 
+from torch import nn
 from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     GraphTrainerMemoryPolicy,
@@ -61,7 +62,13 @@ TpuGraphTrainerOptimizerCompileMode = Literal[
 # These policies are registered by TPU-only modules, so keep their CLI/config
 # type out of the shared GraphTrainer policy Literal.
 TpuGraphTrainerMemoryPolicy = Literal[
-    GraphTrainerMemoryPolicy,
+    "none",
+    "default",
+    "full",
+    "eager",
+    "min_cut",
+    "sac_and_offload",
+    "sac_and_paged_stash",
     "full_and_offload",
     "full_and_scan_offload",
     "tpu_selective",
@@ -377,8 +384,17 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # ``components`` to restore when ``enable`` is set; maintained by
   # ``sync_compile_components``, not a user option.
   enabled_components: list[str] | None = None
+  # Last synchronized ``(optimizer_compile, trace_optimizer_step)`` values so
+  # subsequent ``__post_init__`` runs (e.g. after CLI override mutation) know
+  # which field changed.
+  _synced_optimizer_compile: str | None = field(
+      default=None, init=False, repr=False, compare=False
+  )
+  _synced_trace_optimizer_step: bool | None = field(
+      default=None, init=False, repr=False, compare=False
+  )
 
-  def apply_local_compile(self) -> None:
+  def apply(self) -> None:
     """No-op matching LocalCompileConfig; TPU lowers without inductor regions."""
 
   def apply_model_compile(
@@ -392,6 +408,45 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
         compile_config=self,
         parallelism_context=parallelism_context,
     )
+
+  def sync_optimizer_compile(self) -> None:
+    """Keeps ``optimizer_compile`` and ``trace_optimizer_step`` synchronized."""
+    if self._synced_optimizer_compile is None:
+      if (
+          self.optimizer_compile == "separate_graph"
+          and self.trace_optimizer_step
+      ):
+        raise ValueError(
+            "compile.trace_optimizer_step=True cannot be combined with "
+            "compile.optimizer_compile='separate_graph'."
+        )
+      if self.optimizer_compile == "in_graph":
+        self.trace_optimizer_step = True
+      elif self.trace_optimizer_step:
+        self.optimizer_compile = "in_graph"
+    else:
+      opt_changed = self.optimizer_compile != self._synced_optimizer_compile
+      trace_changed = (
+          self.trace_optimizer_step != self._synced_trace_optimizer_step
+      )
+      if opt_changed and not trace_changed:
+        self.trace_optimizer_step = self.optimizer_compile == "in_graph"
+      elif trace_changed and not opt_changed:
+        if self.trace_optimizer_step:
+          self.optimizer_compile = "in_graph"
+        elif self.optimizer_compile == "in_graph":
+          self.optimizer_compile = "eager"
+      elif opt_changed and trace_changed:
+        if (self.optimizer_compile == "in_graph") != bool(
+            self.trace_optimizer_step
+        ):
+          raise ValueError(
+              f"compile.trace_optimizer_step={self.trace_optimizer_step} "
+              "cannot be combined with "
+              f"compile.optimizer_compile={self.optimizer_compile!r}."
+          )
+    self._synced_optimizer_compile = self.optimizer_compile
+    self._synced_trace_optimizer_step = self.trace_optimizer_step
 
   def __post_init__(self) -> None:
     post_init = getattr(
@@ -408,6 +463,9 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
     # Upstream consumers read "compile is not None and <component> in
     # components"; keep the fork's explicit switch consistent with that.
     sync_compile_components(self)
+    # Keep TPU's optimizer_compile="in_graph" and upstream's
+    # trace_optimizer_step (#5626) synchronized.
+    self.sync_optimizer_compile()
 
 
 def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:
@@ -716,6 +774,13 @@ def apply_tpu_graph_trainer_model_transforms(
   afterward. TpuGraphTrainer calls this once, before its base class builds the
   model, so ``compile.use_scan_layers`` can select the scanned model class.
   """
+  if config.model is not None:
+    from torchtitan.experiments.graph_trainer.common_utils import (  # pylint: disable=g-import-not-at-top
+        disable_inplace_wgrad_accum,
+    )
+
+    disable_inplace_wgrad_accum(config.model)
+
   _validate_fsdp_allreduce_slice(config)
   _validate_graph_split(config)
   _validate_max_traced_shapes(config)
@@ -772,7 +837,7 @@ def apply_tpu_graph_trainer_model_transforms(
         "compile.fsdp_barrier_prefetch_distance must be positive"
     )
   if (
-      config.parallelism.fsdp_reshard_after_forward == "always"
+      config.parallelism.storage_sharding.reshard_after_forward == "always"
       and not compile_config.use_scan_layers
       and not compile_config.graph_split.enabled
       and compile_config.fsdp_barrier_policy == "none"
@@ -876,7 +941,7 @@ def apply_tpu_graph_trainer_model_transforms(
   if (
       not compile_config.use_scan_layers
       and config.model is not None
-      and config.parallelism.fsdp_reshard_after_forward == "always"
+      and config.parallelism.storage_sharding.reshard_after_forward == "always"
       and config.parallelism.tensor_parallel_degree <= 1
   ):
     from torchtitan.experiments.tpu.components.ffn import TpuTwoProjFeedForwardConverter  # pylint: disable=g-import-not-at-top

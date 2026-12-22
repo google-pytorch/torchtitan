@@ -22,16 +22,18 @@ import spmd_types as spmd
 import torch
 
 from torchtitan.config import derive
-from torchtitan.config.transform import ModelConfigConverter
+from torchtitan.config.configurable import Configurable
+from torchtitan.config.transform import ModelConfigTransform
 from torchtitan.experiments.tpu.components.unflatten_shim import (
     get_unflatten_seq_len,
 )
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     register_tpu_cp_validator,
 )
-from torchtitan.models.common.attention import AttentionMasksType
+from torchtitan.experiments.tpu.components.attention import AttentionMasksType
+from torchtitan.models.common.linear import maybe_gather_tp_input
 from torchtitan.models.common.rope import ComplexRoPE
-from torchtitan.models.deepseek_v3.model import Attention
+from torchtitan.models.deepseek_v3.attention import DeepSeekMLAAttention as Attention
 
 
 def mla_kernel_inputs(
@@ -52,14 +54,24 @@ def mla_kernel_inputs(
     attention_masks: Must be None; the kernel masks by ``segment_ids``.
     positions, segment_ids: Per-token position and document ids ``[T]``.
   """
+  from torchtitan.experiments.tpu.components.attention import (  # pylint: disable=g-import-not-at-top
+      segment_ids_from_positions,
+  )
   from torchtitan.experiments.tpu.kernels.mla_attention import (  # pylint: disable=g-import-not-at-top
       rope_pair_tables,
   )
 
+  if segment_ids is None and attention_masks is not None and hasattr(
+      attention_masks, "segment_ids"
+  ):
+    segment_ids = attention_masks.segment_ids
+    attention_masks = None
   if attention_masks is not None:
     raise ValueError("MLA Splash attention takes segment_ids, not attention_masks")
-  if positions is None or segment_ids is None:
-    raise ValueError("MLA Splash attention needs per-token positions and segment_ids")
+  if positions is None:
+    raise ValueError("MLA Splash attention needs per-token positions")
+  if segment_ids is None:
+    segment_ids = segment_ids_from_positions(positions)
   num_tokens = x.shape[0]
   seq = get_unflatten_seq_len() or segment_ids.shape[-1]
   if num_tokens % seq:
@@ -136,13 +148,13 @@ class TpuMLAAttention(Attention):
         mla_attention,
     )
 
-    x = self._gather_tp_input(x)
+    x = maybe_gather_tp_input(self, x)
     q_latent = self.q_norm(self.wq_a(x))
     inputs = mla_kernel_inputs(
         self, x, q_latent, attention_masks, positions, segment_ids)
     # The Pallas op has no spmd_types rule: run it unchecked, then give the
     # output its type for wo (as upstream Attention asserts its q view's type,
-    # models/deepseek_v3/model.py).
+    # models/deepseek_v3/attention.py).
     with spmd.no_typecheck():
       o_BSV = mla_attention(
           *inputs,
@@ -167,16 +179,19 @@ def validate_mla_context_parallel(model: Any, parallelism: Any) -> None:
         "parallelism.context_parallel_degree=1, or use a recipe without `_mla`.")
 
 
-class TpuMLAAttentionConverter(ModelConfigConverter):
+class TpuMLAAttentionConverter(Configurable, ModelConfigTransform):
   """Select ``TpuMLAAttention`` for every DeepSeek ``Attention`` block."""
 
   @dataclass(kw_only=True, slots=True)
-  class Config(ModelConfigConverter.Config):
+  class Config(Configurable.Config):
     save_output_fp8: bool = False
     """``TpuMLAAttention.Config.save_output_fp8`` for every block."""
 
   def __init__(self, config: Config):
     self.save_output_fp8 = config.save_output_fp8
+
+  def transform(self, model):
+    return self.convert(model)
 
   def convert(self, model_config):
     for _, config, parent, field_name in list(

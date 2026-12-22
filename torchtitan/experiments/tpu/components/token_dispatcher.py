@@ -66,16 +66,18 @@ from torchtitan.experiments.tpu.components.remat_regions import (
 )
 from torchtitan.experiments.tpu.components.router import to_tpu_router_config
 from torchtitan.models.common.moe import (
-    _tokens_per_expert,
     RoutedExperts,
     TokenChoiceTopKRouter,
 )
-from torchtitan.models.common.token_dispatcher import (
+from torchtitan.models.common.moe.moe import _tokens_per_expert
+from torchtitan.models.common.moe.token_dispatcher import (
+    _ep_process_group,
     AllToAllDispatchMetadata,
     AllToAllTokenDispatcher,
     LocalDispatchMetadata,
 )
-from torchtitan.config.transform import ModelConfigConverter
+from torchtitan.config.configurable import Configurable
+from torchtitan.config.transform import ModelConfigTransform
 
 logger = logging.getLogger(__name__)
 
@@ -3568,15 +3570,18 @@ def collect_ep_load_stat_tensors(
   return [torch.cat(chunks, dim=0)] if chunks else []
 
 
-class TpuRoutedExpertsConverter(ModelConfigConverter):
+class TpuRoutedExpertsConverter(Configurable, ModelConfigTransform):
   """Select ``TpuRoutedExperts`` for the standard routed-experts block."""
 
   @dataclass(kw_only=True, slots=True)
-  class Config(ModelConfigConverter.Config):
+  class Config(Configurable.Config):
     pass
 
   def __init__(self, config: Config):
     pass
+
+  def transform(self, model):
+    return self.convert(model)
 
   def convert(self, model_config):
     matches = list(model_config.traverse(RoutedExperts.Config))
@@ -3595,15 +3600,18 @@ class TpuRoutedExpertsConverter(ModelConfigConverter):
     return model_config
 
 
-class TpuTokenDispatcherConverter(ModelConfigConverter):
+class TpuTokenDispatcherConverter(Configurable, ModelConfigTransform):
   """Select TPU local reorder and combine VJPs for the standard dispatcher."""
 
   @dataclass(kw_only=True, slots=True)
-  class Config(ModelConfigConverter.Config):
+  class Config(Configurable.Config):
     pass
 
   def __init__(self, config: Config):
     pass
+
+  def transform(self, model):
+    return self.convert(model)
 
   def convert(self, model_config):
     matches = list(model_config.traverse(AllToAllTokenDispatcher.Config))

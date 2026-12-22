@@ -26,7 +26,7 @@ from torch import nn
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
-from torchtitan.config import TrainingConfig
+from torchtitan.config import PrecisionConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.simple_fsdp import (
     data_parallel,
@@ -430,8 +430,8 @@ def _run_prequantized_fp8_gather_cases(device, rank, world_size):
     sharded = shard_expert_stacks(
         model,
         parallelism_context=pdims,
-        training=TrainingConfig(
-            mixed_precision_param="bfloat16", mixed_precision_reduce="bfloat16"
+        precision=PrecisionConfig(
+            param_dtype="bfloat16", reduce_dtype="bfloat16"
         ),
     )
     assert sharded
@@ -556,7 +556,7 @@ def _run_prequantized_fp8_gather_cases(device, rank, world_size):
     assert shard_expert_stacks(
         model_u,
         parallelism_context=pdims,
-        training=TrainingConfig(mixed_precision_param="bfloat16", mixed_precision_reduce="bfloat16"),
+        precision=PrecisionConfig(mixed_precision_param="bfloat16", mixed_precision_reduce="bfloat16"),
     )
     assert not holder_u.layer_shapes
     plan_u = plan_stacked_gathers(holder_u)

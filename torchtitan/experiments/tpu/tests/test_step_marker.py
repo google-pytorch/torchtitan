@@ -37,10 +37,11 @@ class StepMarkerTest(absltest.TestCase):
   def test_torchtitan_profiler_owns_steps_only_while_entered(self):
     profiler = torchtitan_profiler.Profiler(
         torchtitan_profiler.Profiler.Config(
-            enable_profiling=True,
-            profile_freq=4,
-            profiler_warmup=1,
-            profiler_active=1,
+            trace=torchtitan_profiler.KinetoTraceProfiler.Config(
+                freq=4,
+                warmup=1,
+                active=1,
+            ),
         ),
         global_step=0,
         base_folder=self.create_tempdir().full_path,

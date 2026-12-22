@@ -29,16 +29,18 @@ from torchtitan.components.optim.utils import (
     get_flat_optim_state_dict,
     init_optim_state,
 )
-from torchtitan.config import derive
-from torchtitan.config.configs import TrainingConfig
+from torchtitan.config import derive, PrecisionConfig
 from torchtitan.distributed import ParallelismContext
-from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
+from torchtitan.experiments.graph_trainer.common_utils import (
+    apply_simple_fsdp,
+    disable_inplace_wgrad_accum,
+)
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
     with_tpu_stacked_layers,
 )
 from torchtitan.experiments.tpu.graph_trainer.tests import test_layer_stack
 from torchtitan.experiments.tpu.components.layer_loop import tpu_model_class
-from torchtitan.models.llama3 import build_model_config as model_registry
+from torchtitan.experiments.tpu.llama3 import model_registry
 
 
 SEED = 1234
@@ -52,9 +54,9 @@ def _layer_loop(config):
 def _build(world_size: int, *, stacked: bool) -> torch.nn.Module:
     """The trainer's build order, at an arbitrary data-parallel width."""
     # ParallelismContext reads the accelerator type at import; there is none here.
-    import torchtitan.distributed.parallelism_context as parallel_dims_module
+    import torchtitan.distributed.parallelism_context as pc_module
 
-    parallel_dims_module.device_type = "cpu"
+    pc_module.device_type = "cpu"
 
     parallelism_context = ParallelismContext(
         dp_replicate=1,
@@ -64,6 +66,7 @@ def _build(world_size: int, *, stacked: bool) -> torch.nn.Module:
         pp=1,
         ep=1,
         world_size=world_size,
+        enable_sequence_parallel=False,
     )
     # The rewrite `apply_tpu_graph_trainer_model_transforms` applies.
     # Both arms get one, so stacking is the only difference; a stock `Decoder`
@@ -73,15 +76,17 @@ def _build(world_size: int, *, stacked: bool) -> torch.nn.Module:
         if stacked
         else _layer_loop
     )
+    from torchtitan.experiments.tpu.components.attention import use_tpu_sdpa
+
+    model_cfg = use_tpu_sdpa(model_registry("debugmodel", attn_backend="flex"))
+    disable_inplace_wgrad_accum(model_cfg)
     with torch.device("meta"):
-        model = convert(
-            model_registry("debugmodel", attn_backend="sdpa")
-        ).build()
+        model = convert(model_cfg).build()
     model = apply_simple_fsdp(
         model,
         parallelism_context=parallelism_context,
-        training=TrainingConfig(
-            mixed_precision_param="float32", mixed_precision_reduce="float32"
+        precision=PrecisionConfig(
+            param_dtype="float32", reduce_dtype="float32"
         ),
     )
     model.to_empty(device="cpu")

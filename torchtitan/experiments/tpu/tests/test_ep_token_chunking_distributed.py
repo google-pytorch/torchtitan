@@ -41,7 +41,8 @@ from torchtitan.experiments.tpu.graph_trainer.passes.insert_ep_chunk_barriers im
 from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
     _optimization_barrier,
 )
-from torchtitan.models.common.moe import _tokens_per_expert, GroupedExperts
+from torchtitan.models.common.moe import GroupedExperts
+from torchtitan.models.common.moe.moe import _tokens_per_expert
 
 
 class _CountingRaggedSwiGLUExperts(torch.nn.Module):

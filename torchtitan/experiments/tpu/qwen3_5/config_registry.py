@@ -7,14 +7,19 @@ from torchtitan.components.checkpointer.dcp import CheckpointManager
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
-from torchtitan.components.optim.optimizer import default_adamw
+from torchtitan.experiments.tpu.components.optim import default_adamw
 from torchtitan.config.configs import (
+    PrecisionConfig,
     CommConfig,
     TrainingConfig,
 )
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.config.transform import ContextParallelTransform, apply_transforms
-from torchtitan.distributed.activation_checkpoint import FullAC, SelectiveAC
+from torchtitan.distributed.activation_remat import (
+    DefaultActivationRematConfig,
+    FullActivationRematConfig,
+)
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components.datasets import (
     TPUGrainDataLoader,
@@ -53,7 +58,7 @@ from torchtitan.experiments.tpu.tpu_job_config import (
     TpuTrainerCompileConfig,
 )
 from torchtitan.components.optim import Optim
-from torchtitan.models.common.attention import BaseAttention
+from torchtitan.models.common.attention import Attention as BaseAttention
 from torchtitan.models.common.moe import MoE
 
 _TPU_MOE_CONVERTERS = [
@@ -217,7 +222,7 @@ def _use_graph_split(
   cfg = TpuGraphTrainer.Config.from_tpu_trainer_config(
       base_cfg, graph_trainer_model_registry
   )
-  cfg.parallelism.fsdp_reshard_after_forward = "always"
+  cfg.parallelism.storage_sharding.reshard_after_forward = "always"
   cfg.compile = TpuGraphTrainerCompileConfig(
       enable=True,
       components=["model"],
@@ -238,7 +243,7 @@ def _use_graph_split(
   )
   # torch_tpu's fused AdamW updates every parameter in one program, computing
   # in FP32 and storing in each parameter buffer's dtype.
-  cfg.optim.optimizer.implementation = "fused"
+  cfg.optim.optimizer.fused = True
   return cfg
 
 
@@ -260,7 +265,6 @@ def qwen35_debugmodel() -> TPUTrainerConfig:
       ),
       training=TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=8 * 256,
-          max_context_length=256,
           steps=10,
       ),
       dataloader=c4_test_dataloader(),
@@ -268,7 +272,7 @@ def qwen35_debugmodel() -> TPUTrainerConfig:
           use_simple_fsdp=True,
       ),
       checkpointer=None,
-      activation_checkpoint=SelectiveAC.Config(preserve_rng_state=False),
+      activation_remat=DefaultActivationRematConfig(),
       compile=TpuTrainerCompileConfig(enable=False, backend="tpu"),
       validator=None,
       tpu_config=TPUConfig(enable_amp=False),
@@ -287,7 +291,7 @@ def qwen35_moe_debugmodel() -> TPUTrainerConfig:
 def qwen35_moe_debugmodel_fused_ce() -> TPUTrainerConfig:
   """Debug config for 4-layer hybrid Qwen3.5 MoE with Pallas fused CE loss."""
   cfg = qwen35_moe_debugmodel()
-  cfg.training.max_context_length = 256
+  cfg.model.max_context_length = 256
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 1024
   _enable_pallas_cross_entropy(
       cfg, b_block_size=1024, h_block_size=128, v_block_size=512
@@ -494,20 +498,19 @@ def qwen35_moe_35b(flavor: str = "35B-A3B") -> TPUTrainerConfig:
               min_lr_factor=0.1,
           ),
       ),
-      training=TrainingConfig(
+precision=PrecisionConfig(reduce_dtype="float32"),
+            training=TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=16 * 2048,
-          max_context_length=2048,
           steps=10,
-          mixed_precision_reduce="float32",
       ),
       dataloader=TPUGrainDataLoader.Config(dataset="c4"),
       parallelism=ParallelismConfig(
           expert_parallel_degree=1,
-          fsdp_reshard_after_forward="always",
+          storage_sharding=FullyShardConfig(reshard_after_forward="always"),
           use_simple_fsdp=True,
       ),
       comm=CommConfig(train_timeout_seconds=600),
-      activation_checkpoint=FullAC.Config(preserve_rng_state=False),
+      activation_remat=FullActivationRematConfig(),
       compile=TpuTrainerCompileConfig(
           enable=False, backend="tpu", compile_grad_norm=True
       ),
@@ -667,10 +670,10 @@ def qwen35_moe_397b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
   rematerialization without EP.
   """
   cfg = qwen35_moe_35b_split_tokamax_benchmark("397B-A17B")
-  cfg.training.dtype = "bfloat16"
-  cfg.training.mixed_precision_param = "bfloat16"
-  cfg.training.mixed_precision_reduce = "bfloat16"
-  cfg.training.max_context_length = 8192
+  cfg.precision.dtype = "bfloat16"
+  cfg.precision.param_dtype = "bfloat16"
+  cfg.precision.reduce_dtype = "bfloat16"
+  cfg.model.max_context_length = 8192
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 3 * 8192
   _enable_pallas_cross_entropy(cfg)
   for _, experts, _, _ in cfg.model.traverse(
@@ -801,11 +804,11 @@ def _split_tokamax_benchmark_for_cp(cp: int) -> TpuGraphTrainer.Config:
   data-parallel rank's tokens, so the per-rank budget is scaled by ``cp``),
   where CP pays off; Splash's document-aware block skipping is off, as KV
   all-gather CP cannot use it and at long context it costs more than it saves.
-  Longer contexts set ``--training.max_context_length`` (and, from 64K,
+  Longer contexts set ``--model.max_context_length`` (and, from 64K,
   ``--splash_attention_kernel.no-sa_use_fused_bwd_kernel``).
   """
   cfg = qwen35_moe_35b_split_tokamax_benchmark()
-  cfg.training.max_context_length = 32768
+  cfg.model.max_context_length = 32768
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 65536 * cp
   cfg.splash_attention_kernel.sa_use_document_aware_block_skipping = False
   return cfg
@@ -848,7 +851,7 @@ def _397b_64k_cp(
   1 and 7.4% at step 40). Use it for benchmarks only, not for training.
   """
   cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()
-  cfg.training.max_context_length = 65536
+  cfg.model.max_context_length = 65536
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 65536
   # Tokamax Splash with all 16 query heads per KV head (32 / 2) stacked into
   # one tile: a 128-row Q block becomes a 2,048-row MXU tile. Tokamax supports
@@ -918,11 +921,11 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   requires bounded-capacity overflow chunking).
   """
   cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()
-  cfg.training.max_context_length = 4096
+  cfg.model.max_context_length = 4096
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 8192
   _configure_397b_tokamax_splash(cfg)
   cfg.parallelism.expert_parallel_degree = 16
-  cfg.parallelism.fsdp_reshard_after_forward = "never"
+  cfg.parallelism.storage_sharding.reshard_after_forward = "never"
   cfg.tpu_config.ep_transport = "ring_of_experts"
   # Dropless (ep_capacity_factor None) with 1,024-token chunks (see above).
   cfg.tpu_config.ep_token_chunks = 8

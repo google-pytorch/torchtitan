@@ -24,8 +24,10 @@ from torchtitan.experiments.tpu.deepseek_v32.model import (
     SparseAttention,
     ThresholdSearch,
 )
-from torchtitan.models.common.linear import CastLinear, Linear
+from torchtitan.models.common.linear import HiMidLoLinear, Linear
 from torchtitan.models.common.nn_modules import LayerNorm
+from torchtitan.models.deepseek_v3.attention import DeepSeekMLAAttention as Attention
+from torchtitan.models.deepseek_v3.flavors import _LINEAR_INIT, _NORM_INIT
 
 __all__ = [
     "DeepSeekV32Attention",
@@ -40,13 +42,13 @@ __all__ = [
 # linear biases (zeros).
 _INDEXER_K_NORM_EPS = 1e-6
 _LAYER_NORM_INIT = {
-    "weight": deepseek_v3_models._NORM_INIT["weight"],
-    "bias": deepseek_v3_models._LINEAR_INIT["bias"],
+    "weight": _NORM_INIT["weight"],
+    "bias": _LINEAR_INIT["bias"],
 }
 
 
 def indexer_attention(
-    attention: deepseek_v3_models.Attention.Config,
+    attention: Attention.Config,
     *,
     num_index_heads: int = INDEXER_NUM_HEADS,
     index_head_dim: int = INDEXER_HEAD_DIM,
@@ -59,7 +61,7 @@ def indexer_attention(
   The indexer's RoPE has MLA's dims and YaRN settings, in the non-interleaved
   (rotate-half) layout MaxText uses for it (``indexer_rope_interleave: false``).
   """
-  linear_init = deepseek_v3_models._LINEAR_INIT
+  linear_init = _LINEAR_INIT
   indexer = Indexer.Config(
       wq_b=Linear.Config(
           in_features=attention.q_lora_rank,
@@ -78,11 +80,11 @@ def indexer_attention(
       ),
       # FP32 head weights, as MaxText's (attention_mla.py:171-184), so the
       # index scores are FP32 too (``index_scores``).
-      weights_proj=CastLinear.Config(
+      weights_proj=HiMidLoLinear.Config(
           in_features=attention.dim,
           out_features=num_index_heads,
           param_init=linear_init,
-          compute_dtype="float32",
+          backward_mode="hi_mid_lo",
       ),
       rope=derive(attention.rope, common_models.CosSinRoPE.Config),
       num_index_heads=num_index_heads,
@@ -129,18 +131,18 @@ def _testmodel_v32() -> deepseek_v3_models.DeepSeekV3Model.Config:
     attention.wq_a = Linear.Config(
         in_features=dim,
         out_features=q_lora_rank,
-        param_init=deepseek_v3_models._LINEAR_INIT,
+        param_init=_LINEAR_INIT,
     )
     attention.q_norm = common_models.RMSNorm.Config(
         normalized_shape=q_lora_rank,
         eps=1e-6,
-        param_init=deepseek_v3_models._NORM_INIT,
+        param_init=_NORM_INIT,
     )
     attention.wq_b = Linear.Config(
         in_features=q_lora_rank,
         out_features=attention.n_heads
         * (attention.qk_nope_head_dim + attention.qk_rope_head_dim),
-        param_init=deepseek_v3_models._LINEAR_INIT,
+        param_init=_LINEAR_INIT,
     )
   return with_indexer(model, num_index_heads=4, index_head_dim=32, topk=16)
 

@@ -22,8 +22,8 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     scale_route_weights,
     stable_grouped_reduce,
 )
-from torchtitan.models.common.moe import GroupedExperts
-from torchtitan.models.common.token_dispatcher import (
+from torchtitan.experiments.tpu.components.grouped_experts import GroupedExperts
+from torchtitan.models.common.moe.token_dispatcher import (
     AllToAllDispatchMetadata,
     AllToAllTokenDispatcher,
     LocalDispatchMetadata,
@@ -446,7 +446,7 @@ def test_dispatch_options_override_sets_config():
         TPU_MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE,
     )
     from torchtitan.models.common.activation import Sigmoid
-    from torchtitan.models.common.linear import RouterGateLinear
+    from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear as RouterGateLinear
     from torchtitan.models.common.moe import TokenChoiceTopKRouter
 
     @dataclasses.dataclass(kw_only=True, slots=True)
@@ -537,7 +537,7 @@ def test_use_expert_parallel_sets_router_vpu_gather():
         TpuTokenChoiceTopKRouter,
     )
     from torchtitan.models.common.activation import Sigmoid
-    from torchtitan.models.common.linear import RouterGateLinear
+    from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear as RouterGateLinear
     from torchtitan.models.common.moe import TokenChoiceTopKRouter
 
     @dataclasses.dataclass(kw_only=True, slots=True)
@@ -633,10 +633,8 @@ def test_ep_combine_delegates_to_standard_dispatcher():
     expected = torch.tensor([1.0])
 
     with (
-        mock.patch.object(
-            TpuAllToAllTokenDispatcher,
-            "ep_mesh",
-            new_callable=mock.PropertyMock,
+        mock.patch(
+            "torchtitan.experiments.tpu.components.token_dispatcher._ep_process_group",
             return_value=object(),
         ),
         mock.patch.object(
@@ -734,7 +732,7 @@ def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
         make_router_config,
     )
     from torchtitan.models.common.moe import GroupedExperts, RoutedExperts
-    from torchtitan.models.common.token_dispatcher import (
+    from torchtitan.models.common.moe.token_dispatcher import (
         AllToAllTokenDispatcher,
     )
 
@@ -1031,7 +1029,9 @@ def test_scale_before_down_proj_matches_scaling_the_output():
   x = torch.randn(5, dim, generator=generator, requires_grad=True)
   scores = torch.rand(5, top_k, generator=generator, requires_grad=True)
   expert_ids = torch.randint(0, num_experts, (5, top_k), generator=generator)
-  counts = torch.bincount(expert_ids.reshape(-1), minlength=num_experts)
+  routing_map_TE = torch.nn.functional.one_hot(expert_ids, num_experts).sum(
+      dim=1
+  )
 
   def run(scale_before_down_proj):
     routed = TpuRoutedExperts.Config(
@@ -1044,7 +1044,7 @@ def test_scale_before_down_proj_matches_scaling_the_output():
         scale_before_down_proj=scale_before_down_proj,
     ).build()
     routed.inner_experts = _SwiGLUExperts(*weights)
-    out = routed(x, scores, expert_ids, counts)
+    out = routed(x, scores, expert_ids, routing_map_TE)
     return out, torch.autograd.grad(out.square().sum(), (x, scores, *weights))
 
   actual, actual_grads = run(True)

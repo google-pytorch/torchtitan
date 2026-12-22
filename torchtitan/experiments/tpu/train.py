@@ -41,7 +41,7 @@ from torchtitan.distributed import utils as dist_utils
 from torchtitan.experiments.tpu.parallelize import install_tpu_parallelize
 from torchtitan.experiments.tpu.utils import split_optimizers_by_mesh
 from torchtitan.observability.logging import init_logger
-from torchtitan.protocols.model import BaseModel
+from torchtitan.models.base.model import BaseModel
 import torchtitan.train
 import torchtitan.trainer
 from torchtitan.training_engine import TrainingEngine
@@ -78,15 +78,25 @@ class TpuTrainingEngine(TrainingEngine):
       model_config: Any,
       max_num_documents: int | None,
       output_dir: str,
+      **kwargs: Any,
   ) -> None:
+    from torchtitan.components.optim import OptimizersContainer  # pylint: disable=g-import-not-at-top
+
+    if hasattr(config, "optim") and not isinstance(
+        config.optim.optimizer, OptimizersContainer.Config
+    ):
+      config.optim.optimizer = OptimizersContainer.Config(
+          optimizers=[config.optim.optimizer]
+      )
+    self._is_tpu_config = isinstance(
+        config, tpu_job_config_module.TPUTrainerConfig
+    )
     super().__init__(
         config,
         model_config=model_config,
         max_num_documents=max_num_documents,
         output_dir=output_dir,
-    )
-    self._is_tpu_config = isinstance(
-        config, tpu_job_config_module.TPUTrainerConfig
+        **kwargs,
     )
     self._compiled_grad_norm: CompiledGradNorm | None = None
     self._materialize_forward_before_backward = False
@@ -100,6 +110,11 @@ class TpuTrainingEngine(TrainingEngine):
           config.compile.materialize_forward_before_backward
           and not self.parallelism_context.pp_enabled
       )
+
+  def _parallelize_kwargs(self) -> dict[str, Any]:
+    if self._is_tpu_config:
+      return {"local_compile": self.config.compile}
+    return super()._parallelize_kwargs()
 
   def _build_model(self) -> BaseModel:
     model = super()._build_model()
@@ -115,12 +130,10 @@ class TpuTrainingEngine(TrainingEngine):
   def _initialize_model(
       self,
       *,
-      compile_config: Any,
       hf_assets_path: str,
       create_seed_checkpoint: bool = False,
   ) -> None:
     super()._initialize_model(
-        compile_config=compile_config,
         hf_assets_path=hf_assets_path,
         create_seed_checkpoint=create_seed_checkpoint,
     )
@@ -168,14 +181,14 @@ class TpuTrainingEngine(TrainingEngine):
       self,
       *,
       microbatch_groups: list[list[TrainingMicrobatch]],
-      global_valid_tokens: int | torch.Tensor,
+      **kwargs: Any,
   ):
     from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len  # pylint: disable=g-import-not-at-top
 
-    with set_unflatten_seq_len(self.config.training.max_context_length):
+    with set_unflatten_seq_len(self.config.model.max_context_length):
       return super().forward_backward(
           microbatch_groups=microbatch_groups,
-          global_valid_tokens=global_valid_tokens,
+          **kwargs,
       )
 
   def _non_pp_forward_backward_microbatch(
@@ -201,9 +214,8 @@ class TpuTrainingEngine(TrainingEngine):
     from torch_tpu._internal.sync import synchronize  # pylint: disable=g-import-not-at-top
 
     assert len(self.model_parts) == 1
-    with dist_utils.get_spmd_context(
-        parallelism_context=self.parallelism_context,
-        spmd_typechecking=self.config.debug.spmd_typechecking,
+    with self.parallelism_context.activate_spmd(
+        typechecking=self.config.debug.spmd_typechecking,
     ):
       pred = self.model_parts[0](inputs, **model_kwargs)
       loss, self.loss_metrics = self.loss_fn(
@@ -243,7 +255,7 @@ class TPUTrainer(torchtitan.trainer.Trainer):
 
       if job_config.model is not None:
         set_global_vocab_size(job_config.loss, job_config.model)
-        # Recipes may set training.max_context_length or the model after
+        # Recipes may set model.max_context_length or the model after
         # construction, past the config's own alignment.
         tpu_job_config_module.align_model_context_length(job_config)
     model_config = getattr(job_config, "model", None)
@@ -325,14 +337,14 @@ def _apply_flux_img_size(
         dataset=_with_img_size(validator.dataloader.dataset),
     )
   latent = img_size // flux_utils.IMAGE_LATENT_SIZE_RATIO
-  train_config.training.max_context_length = (
+  train_config.model.max_context_length = (
       latent // flux_utils.PATCH_HEIGHT
   ) * (latent // flux_utils.PATCH_WIDTH) + (
       train_config.tokenizer.max_t5_encoding_len
   )
   logger.info(
       f"--flux.img_size={img_size}: max_context_length="
-      f"{train_config.training.max_context_length}"
+      f"{train_config.model.max_context_length}"
   )
 
 
@@ -492,9 +504,7 @@ def start_trainer(
         )
       # TT-UNFLATTEN-SHIM:
       from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
-      # Upstream d771abb0 renamed training.seq_len ->
-      # training.max_context_length.
-      with set_unflatten_seq_len(train_config.training.max_context_length):
+      with set_unflatten_seq_len(train_config.model.max_context_length):
         trainer.train()
       # Only a run that finished training ends the goodput job; a crash or
       # preemption leaves it open so a restart resumes the same job.

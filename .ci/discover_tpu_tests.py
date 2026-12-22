@@ -144,6 +144,32 @@ DISABLED_TESTS = {
     "torchtitan.experiments.jax.tests.test_distributed",
     # TODO: get_peak_flops() rejects 'cpu', so MFU setup raises; make MFU optional.
     "torchtitan.experiments.jax.tests.test_train_distributed",
+    # --- Added in 2026-12-14 rebase (missing optional dependencies in TPU CI image) ---
+    # Missing optional dependency torchstore
+    "tests.rl.unit_tests.cpu.test_launcher",
+    # Missing optional dependency vllm
+    "tests.rl.unit_tests.cpu.test_vllm_attention",
+    # TODO(jerryx99): Temporary until the nightly TPU CI image rebuilds with
+    # `torch_checkpointing` and the updated `renderers` package.
+    # Missing optional dependency torch_checkpointing
+    "tests.unit_tests.cpu.components.checkpointer.test_torch_checkpointing",
+    "tests.unit_tests.cpu.recipes.test_muse_spark",
+    "tests.unit_tests.cpu.recipes.test_slake",
+    # Missing renderers.CustomRendererConfig in installed renderers package
+    "tests.unit_tests.cpu.components.test_renderer",
+    "tests.unit_tests.cpu.models.qwen3_5.test_qwen3_5_renderer",
+    "tests.unit_tests.cpu.models.muse_glimmer.test_muse_glimmer_renderer",
+    # Missing optional dependency cutlass
+    "tests.unit_tests.cpu.quantization.test_quantization",
+    # torchtitan.scripts is not an importable package
+    "tests.unit_tests.cpu.scripts.test_download_hf_assets",
+    # Missing optional dependency dist_moe (test_graph_pp_runner fixed upstream in #6703)
+    "torchtitan.experiments.graph_trainer.tests.test_dist_moe",
+    # All tests skipped in TPU image (pytest exit code 5) due to missing optional deps
+    "tests.rl.unit_tests.cpu.test_model_defaults",
+    "tests.rl.unit_tests.cpu.test_rl_dist_moe_recipe",
+    "tests.rl.unit_tests.cpu.test_slake",
+    "tests.rl.unit_tests.cpu.test_verifiers_terminal_bench",
 }
 
 # Upstream GPU-only tests; upstream runs these only on CUDA runners.

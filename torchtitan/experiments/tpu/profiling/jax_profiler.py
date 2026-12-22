@@ -24,7 +24,11 @@ class JaxProfiler:
     if rank == 0:
       # pytype: disable=attribute-error
       # pylint: disable=protected-access
-      save_folder = self.prof._config.save_traces_folder
+      save_folder = (
+          self.prof._config.trace.save_folder
+          if self.prof._config.trace is not None
+          else profiler_tool.PROFILE_DIR
+      )
       if "://" in save_folder or os.path.isabs(save_folder):
         trace_dir = save_folder
       else:

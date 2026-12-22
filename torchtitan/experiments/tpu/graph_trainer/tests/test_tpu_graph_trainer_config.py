@@ -174,8 +174,8 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
 )
 from torchtitan.models.common import ComplexRoPE, Linear
 from torchtitan.models.common.feed_forward import FeedForward
-from torchtitan.models.common.moe import MoE, MoELoadBalanceAuxLoss
-from torchtitan.models.llama3 import build_model_config as llama3_model_registry
+from torchtitan.models.common.moe import BatchWiseLoadBalanceLoss, MoE
+from torchtitan.experiments.tpu.llama3 import model_registry as llama3_model_registry
 
 
 def _tpu_graph_recipes():
@@ -310,9 +310,9 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with torch.device("meta"):
       model = graph_config.model.build()
     self.assertIsInstance(model, GraphTrainerQwen3Model)
-    return graph_config.model.get_nparams_and_flops(
-        model, seq_len=2048
-    )[1]
+    return graph_config.model.build_flops_estimator(model, seq_len=2048)(
+        {"input": torch.empty(1, 1)}
+    )
 
   def test_qwen3_graph_config_reports_torchtitan_flops_by_default(
       self,
@@ -357,8 +357,16 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with torch.device("meta"):
       unstacked_model, scanned_model = unstacked.build(), scanned.build()
     self.assertEqual(
-        scanned.get_nparams_and_flops(scanned_model, seq_len=4096),
-        unstacked.get_nparams_and_flops(unstacked_model, seq_len=4096),
+        scanned.get_parameter_counts(scanned_model),
+        unstacked.get_parameter_counts(unstacked_model),
+    )
+    self.assertEqual(
+        scanned.build_flops_estimator(scanned_model, seq_len=4096)(
+            {"input": torch.empty(1, 1)}
+        ),
+        unstacked.build_flops_estimator(unstacked_model, seq_len=4096)(
+            {"input": torch.empty(1, 1)}
+        ),
     )
 
   @parameterized.parameters(False, True)
@@ -382,8 +390,16 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertEqual(runs_layer_loop(model), scanned)
     # The MaxText FLOP accounting the registry installed must survive it.
     self.assertEqual(
-        graph_config.model.get_nparams_and_flops(model, seq_len=2048),
-        plain.get_nparams_and_flops(plain_model, seq_len=2048),
+        graph_config.model.get_parameter_counts(model),
+        plain.get_parameter_counts(plain_model),
+    )
+    self.assertEqual(
+        graph_config.model.build_flops_estimator(model, seq_len=2048)(
+            {"input": torch.empty(1, 1)}
+        ),
+        plain.build_flops_estimator(plain_model, seq_len=2048)(
+            {"input": torch.empty(1, 1)}
+        ),
     )
 
   def test_scanning_allows_the_moe_recipe(self) -> None:
@@ -506,14 +522,8 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     # Upstream #4895: Trainer.Config.compile is a LocalCompileConfig that only
     # names inductor regions; the TorchTPU block-compile policy and execution
     # controls stay on the TorchTPU lane.
-    self.assertIs(type(config.compile), LocalCompileConfig)
-    self.assertFalse(hasattr(config.compile, "enable"))
-    self.assertFalse(hasattr(config.compile, "components"))
-    self.assertEqual(config.compile.regions, [])
-    self.assertFalse(
-        hasattr(config.compile, "materialize_forward_before_backward")
-    )
-    self.assertFalse(hasattr(config.compile, "optimizer_compile"))
+    self.assertFalse(hasattr(config, "compile"))
+    self.assertIs(type(config.model.local_compile), LocalCompileConfig)
 
   @parameterized.named_parameters(
       ("generic", LocalCompileConfig(regions=[])),
@@ -1232,7 +1242,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertIsInstance(config.loss, PallasCrossEntropyLoss.Config)
     self.assertTrue(config.parallelism.enable_tpu_topo_mesh)
     self.assertEqual(config.compile.memory_policy, "default")
-    self.assertEqual(config.parallelism.fsdp_reshard_after_forward, "never")
+    self.assertEqual(config.parallelism.storage_sharding.reshard_after_forward, "never")
     splash = config.splash_attention_kernel
     self.assertEqual(splash.sa_q_layout, "SEQ_MINOR")
     self.assertEqual(splash.sa_k_layout, "SEQ_MINOR")
@@ -1246,7 +1256,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
   def test_qwen3_8b_zero3_recipe_uses_whole_graph_fsdp_barriers(self) -> None:
     config = qwen3_8b_zero3()
 
-    self.assertEqual(config.parallelism.fsdp_reshard_after_forward, "always")
+    self.assertEqual(config.parallelism.storage_sharding.reshard_after_forward, "always")
     self.assertEqual(config.compile.memory_policy, "full")
     self.assertTrue(config.compile.enable_remat_barriers)
     self.assertEqual(config.compile.fsdp_barrier_policy, "interleave")
@@ -1259,7 +1269,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
 
   def test_unprotected_graph_trainer_zero3_is_rejected(self) -> None:
     config = qwen3_8b()
-    config.parallelism.fsdp_reshard_after_forward = "always"
+    config.parallelism.storage_sharding.reshard_after_forward = "always"
 
     with self.assertRaisesRegex(ValueError, "GraphTrainer ZeRO-3 requires"):
       self._qwen3_graph_config(config)
@@ -1276,7 +1286,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       fsdp_barrier_policy: str,
   ) -> None:
     config = qwen3_8b()
-    config.parallelism.fsdp_reshard_after_forward = "always"
+    config.parallelism.storage_sharding.reshard_after_forward = "always"
     config.compile.graph_split.enabled = use_graph_split
     config.compile.use_scan_layers = use_scan_layers
     config.compile.fsdp_barrier_policy = fsdp_barrier_policy
@@ -1287,8 +1297,8 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
   def test_qwen3_8b_maxtext_parity_recipe(self) -> None:
     config = qwen3_8b_maxtext_parity()
 
-    self.assertEqual(config.parallelism.fsdp_reshard_after_forward, "always")
-    self.assertEqual(config.training.mixed_precision_reduce, "bfloat16")
+    self.assertEqual(config.parallelism.storage_sharding.reshard_after_forward, "always")
+    self.assertEqual(config.precision.reduce_dtype, "bfloat16")
     self.assertFalse(config.compile.use_scan_layers)
     self.assertIn(
         "torchtitan.experiments.tpu.overrides.bf16_rope"
@@ -1333,12 +1343,12 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertLen(
         list(config.model.traverse(TpuPackedQKVLinear.Config)), 64
     )
-    self.assertEqual(config.training.max_context_length, 4096)
+    self.assertEqual(config.model.max_context_length, 4096)
     self.assertEqual(
         config.training.num_tokens_per_microbatch_per_dp_rank, 8 * 4096
     )
     self.assertEqual(config.training.num_tokens_per_train_step, 1024 * 4096)
-    self.assertEqual(config.training.mixed_precision_reduce, reduce_dtype)
+    self.assertEqual(config.precision.reduce_dtype, reduce_dtype)
     self.assertEqual(config.parallelism, zero3.parallelism)
     self.assertEqual(config.tpu_config, zero3.tpu_config)
     self.assertEqual(
@@ -1436,7 +1446,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         "patterns that select no parameter of the built model",
     )
 
-    reduce_dtype = TORCH_DTYPE_MAP[config.training.mixed_precision_reduce]
+    reduce_dtype = TORCH_DTYPE_MAP[config.precision.reduce_dtype]
     element_size = torch.finfo(reduce_dtype).bits // 8
     input_bytes = {
         name: parameters[name].numel() * element_size
@@ -1565,7 +1575,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       )
       self.assertEqual(config.libtpu_init_flags["xla_tpu_dvfs_p_state"], "7")
       # Each layer's gradients reduce-scatter in bf16 inside its own executable.
-      self.assertEqual(config.training.mixed_precision_reduce, "bfloat16")
+      self.assertEqual(config.precision.reduce_dtype, "bfloat16")
     else:
       # TPU v6e: the TPU7x-sized expert tiles need more than v6e's 32 MiB
       # default scoped VMEM (58 MiB in W2's forward), and nothing else.
@@ -1635,7 +1645,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
   # turns its switches on in both, and adds them here.
   _DSV3_SCAN_EP_SWITCHES = {
       "compile.use_scan_layers": True,
-      "training.mixed_precision_reduce": "bfloat16",
+      "precision.reduce_dtype": "bfloat16",
       "optim.optimizer.implementation": "fused_opt_states_bf16",
       "tpu_config.ep_transport": "ring_of_experts",
       "tpu_config.ep_capacity_factor": 2.0,
@@ -1895,7 +1905,12 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
   def test_fsdp_only_recipe_uses_fused_adamw_and_attention_tuning(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()
 
-    self.assertEqual(config.optim.optimizer.implementation, "fused")
+    opt = (
+        config.optim.optimizer.optimizers[0]
+        if hasattr(config.optim.optimizer, "optimizers")
+        else config.optim.optimizer
+    )
+    self.assertTrue(opt.fused)
     self.assertTrue(
         config.splash_attention_kernel.use_tokamax_splash_attention_kernel
     )
@@ -2013,7 +2028,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
 
   def test_fsdp_allreduce_slice_allows_bf16_reductions(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()
-    config.training.mixed_precision_reduce = "bfloat16"
+    config.precision.reduce_dtype = "bfloat16"
 
     apply_tpu_graph_trainer_model_transforms(config)
 
@@ -2057,7 +2072,6 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertTrue(
         all(moe.router.aux_loss is not None for _, moe, _, _ in moes)
     )
-    self.assertFalse(config.metrics.enable_moe_routing)
     # Clearing the coeff leaves a dead in-place write scan also rejects, so the
     # override has to reach every MoE.
     apply_overrides(config.override, config)
@@ -2121,11 +2135,10 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     for _, moe, _, _ in moes:
       self.assertIsNone(moe.load_balance_coeff)
       aux_loss = moe.router.aux_loss
-      self.assertIsInstance(aux_loss, MoELoadBalanceAuxLoss.Config)
-      assert isinstance(aux_loss, MoELoadBalanceAuxLoss.Config)
-      self.assertEqual(aux_loss.type, "batch_wise")
+      self.assertIsInstance(aux_loss, BatchWiseLoadBalanceLoss.Config)
+      assert isinstance(aux_loss, BatchWiseLoadBalanceLoss.Config)
       self.assertEqual(aux_loss.coeff, 1e-3)
-      self.assertEqual(aux_loss.top_k, moe.router.top_k)
+      self.assertEqual(aux_loss.num_experts, moe.num_experts)
 
   def test_30b_global_aux_recipe_uses_global_batch_aux_loss(self) -> None:
     # 30B-A3B-global-aux (and the fsdp_only recipes derived from it) must get
@@ -2133,17 +2146,14 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()
 
     assert config.model is not None
-    self.assertTrue(config.metrics.enable_moe_routing)
     moes = list(config.model.traverse(MoE.Config))
     self.assertLen(moes, 48)
     for _, moe, _, _ in moes:
       self.assertIsNone(moe.load_balance_coeff)
       aux_loss = moe.router.aux_loss
-      self.assertIsInstance(aux_loss, MoELoadBalanceAuxLoss.Config)
-      assert isinstance(aux_loss, MoELoadBalanceAuxLoss.Config)
-      self.assertEqual(aux_loss.type, "batch_wise")
+      self.assertIsInstance(aux_loss, BatchWiseLoadBalanceLoss.Config)
+      assert isinstance(aux_loss, BatchWiseLoadBalanceLoss.Config)
       self.assertEqual(aux_loss.coeff, 1e-3)
-      self.assertEqual(aux_loss.top_k, moe.router.top_k)
 
   def test_235b_uses_tuned_tokamax_splash_attention(self) -> None:
     for name, config in (
@@ -2243,15 +2253,15 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     # num_tokens_per_microbatch_per_dp_rank // max_context_length.
     self.assertEqual(
         config.training.num_tokens_per_microbatch_per_dp_rank
-        // config.training.max_context_length,
+        // config.model.max_context_length,
         16,
     )
-    self.assertEqual(config.training.max_context_length, 4096)
+    self.assertEqual(config.model.max_context_length, 4096)
     self.assertTrue(config.compile.use_scan_layers)
     self.assertEqual(
         config.compile.memory_policy, "full_and_scan_offload"
     )
-    self.assertEqual(config.parallelism.fsdp_reshard_after_forward, "always")
+    self.assertEqual(config.parallelism.storage_sharding.reshard_after_forward, "always")
     for group in (
         tpu_flags.ICI_AG_PIPELINING,
         tpu_flags.SPARSECORE_ASYNC_ALL_GATHER,
@@ -2301,8 +2311,8 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     base = qwen3_moe_235b_scan()
     maxtext = qwen3_moe_235b_scan_maxtext()
 
-    self.assertEqual(base.training.mixed_precision_reduce, "float32")
-    self.assertEqual(maxtext.training.mixed_precision_reduce, "bfloat16")
+    self.assertEqual(base.precision.reduce_dtype, "float32")
+    self.assertEqual(maxtext.precision.reduce_dtype, "bfloat16")
     self.assertEqual(
         set(maxtext.override.imports) - set(base.override.imports),
         {
@@ -2323,7 +2333,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertEqual(len(maxtext.model.layers), len(base.model.layers))
     self.assertEqual(
         maxtext.training.num_tokens_per_microbatch_per_dp_rank
-        // maxtext.training.max_context_length,
+        // maxtext.model.max_context_length,
         16,
     )
     self.assertTrue(maxtext.compile.use_scan_layers)
@@ -2332,16 +2342,21 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     config = ConfigManager().parse_args([
         "--module=torchtitan.experiments.tpu.qwen3",
         "--config=qwen3_8b",
-        "--optimizer.implementation=fused",
+        "--optim.optimizer.fused=True",
     ])
 
-    self.assertEqual(config.optim.optimizer.implementation, "fused")
+    opt = (
+        config.optim.optimizer.optimizers[0]
+        if hasattr(config.optim.optimizer, "optimizers")
+        else config.optim.optimizer
+    )
+    self.assertTrue(opt.fused)
 
   def test_qwen3_30b_fsdp_profile_explicitly_uses_zero2(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_profile()
 
     self.assertEqual(config.compile.memory_policy, "tpu_selective")
-    self.assertEqual(config.parallelism.fsdp_reshard_after_forward, "never")
+    self.assertEqual(config.parallelism.storage_sharding.reshard_after_forward, "never")
 
   def test_qwen3_30b_fsdp_recipe_saves_routing_and_splash(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()
@@ -2442,7 +2457,13 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertEqual(
         config.compile.memory_policy, "full_and_scan_offload"
     )
-    self.assertEqual(config.optim.optimizer.implementation, "fused_opt_states_bf16")
+    opt = (
+        config.optim.optimizer.optimizers[0]
+        if hasattr(config.optim.optimizer, "optimizers")
+        else config.optim.optimizer
+    )
+    self.assertTrue(opt.fused)
+    self.assertEqual(config.optim.optimizer.moment_dtype, "bfloat16")
     self.assertEqual(
         {
             name: config.libtpu_init_flags[name]
@@ -2817,12 +2838,15 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
     )
     for field in dataclasses.fields(recipe_model_config):
       if field.name == "max_context_length":
-        # The TPU config aligns the model to training.max_context_length
-        # (upstream #4908 requires them equal); the recipe set its training
-        # length after construction, so only the converted config saw it.
         self.assertEqual(
             graph_model_config.max_context_length,
-            graph_config.training.max_context_length,
+            recipe_model_config.max_context_length,
+        )
+        continue
+      if field.name == "local_compile":
+        self.assertEqual(
+            graph_model_config.local_compile,
+            recipe_model_config.local_compile,
         )
         continue
       self.assertIs(
@@ -2864,7 +2888,7 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
           training=graph_config.training,
           parallelism=graph_config.parallelism,
           compile_config=graph_config.compile,
-          ac_config=graph_config.activation_checkpoint,
+          ac_config=graph_config.activation_remat,
           dump_folder="",
       )
 
@@ -2889,7 +2913,7 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
           training=config.training,
           parallelism=config.parallelism,
           compile_config=config.compile,
-          ac_config=config.activation_checkpoint,
+          ac_config=config.activation_remat,
           dump_folder="",
       )
 
@@ -2990,7 +3014,7 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
     self.assertTrue(config.compile.enable)
     self.assertEqual(config.compile.mode, "aot_fx_trace")
     self.assertFalse(config.compile.graph_split.enabled)
-    self.assertEqual(config.parallelism.fsdp_reshard_after_forward, "always")
+    self.assertEqual(config.parallelism.storage_sharding.reshard_after_forward, "always")
     self.assertEqual(config.compile.memory_policy, "full")
     self.assertTrue(config.compile.enable_remat_barriers)
     self.assertEqual(config.compile.fsdp_barrier_policy, "interleave")
@@ -3037,7 +3061,7 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
     self.assertTrue(config.compile.enable)
     self.assertEqual(config.compile.mode, "aot_fx_trace")
     self.assertTrue(config.compile.graph_split.enabled)
-    self.assertEqual(config.parallelism.fsdp_reshard_after_forward, "always")
+    self.assertEqual(config.parallelism.storage_sharding.reshard_after_forward, "always")
     self.assertEqual(config.compile.memory_policy, expected_policy)
     self.assertFalse(config.compile.enable_remat_barriers)
     self.assertEqual(config.compile.fsdp_barrier_policy, "none")
@@ -3096,7 +3120,7 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
           "--module=torchtitan.experiments.tpu.examples.gemma4",
           f"--config={recipe}",
           "--parallelism.use_simple_fsdp",
-          "--parallelism.fsdp_reshard_after_forward=always",
+          "--parallelism.storage_sharding.reshard_after_forward=always",
           "--compile.enable_remat_barriers",
           "--compile.fsdp_barrier_policy=interleave",
       ])
@@ -3107,7 +3131,7 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
         "--module=torchtitan.experiments.tpu.examples.gemma4",
         "--config=graph_trainer_gemma4_debugmodel",
         "--parallelism.use_simple_fsdp",
-        "--parallelism.fsdp_reshard_after_forward=always",
+        "--parallelism.storage_sharding.reshard_after_forward=always",
         "--compile.memory_policy=full_and_offload",
         "--compile.graph_split.enabled",
         "--compile.graph_split.forward_layers_per_executable=1",
@@ -3128,7 +3152,7 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
         "--module=torchtitan.experiments.tpu.examples.gemma4",
         "--config=graph_trainer_gemma4_debugmodel",
         "--parallelism.use_simple_fsdp",
-        "--parallelism.fsdp_reshard_after_forward=always",
+        "--parallelism.storage_sharding.reshard_after_forward=always",
         "--compile.graph_split.enabled",
         "--compile.graph_split.backward_partition_mode=fsdp_pipeline",
         "--compile.graph_split.pipeline_kinds",
@@ -3142,7 +3166,7 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
         "--module=torchtitan.experiments.tpu.examples.gemma4",
         "--config=graph_trainer_gemma4_debugmodel",
         "--parallelism.use_simple_fsdp",
-        "--parallelism.fsdp_reshard_after_forward=always",
+        "--parallelism.storage_sharding.reshard_after_forward=always",
         "--compile.graph_split.enabled",
         "--compile.graph_split.forward_layers_per_executable=1",
         "--compile.graph_split.forward_prefetch_parameter_gathers",
@@ -3899,13 +3923,16 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     self.assertEqual(float(model.tokens_seen), 0.0)
     torch.testing.assert_close(trainer.last_loss_metrics["out"], model.proj(x).detach())
 
-  def test_forward_step_registers_in_graph_optimizer_buffers_first(self) -> None:
-    """With optimizer_compile='in_graph', forward_step registers the optstate buffers before tracing."""
-    model = SimpleNamespace(preprocess_inputs=lambda input_dict, **_: (input_dict["input"], (), {}))
+  def test_forward_step_runs_with_in_graph_optimizer(self) -> None:
+    """With optimizer_compile='in_graph', forward_step traces without registering extra buffers."""
+    model = SimpleNamespace(
+        preprocess_inputs=lambda input_dict, **_: (input_dict["input"], (), {}, {})
+    )
     trainer = object.__new__(TpuGraphTrainingEngine)
     trainer.parallelism_context = SimpleNamespace(
-        pp_enabled=False, activate_spmd=contextlib.nullcontext
+        pp_enabled=False, activate_spmd=lambda **_: contextlib.nullcontext()
     )
+    trainer.max_num_documents = None
     trainer.config = SimpleNamespace(
         compile=SimpleNamespace(mode="aot_fx_trace", precompile_artifact_dir=None),
         training=SimpleNamespace(max_context_length=8),
@@ -3914,13 +3941,15 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer.model_parts = [model]
     trainer.loss_fn = None
     calls = []
-    trainer._register_optimizer_buffers = lambda: calls.append("register")
     trainer._make_fx_forward_step = lambda *a, **kw: calls.append("trace") or torch.tensor(0.0)
-    for in_graph, expected in ((True, ["register", "trace"]), (False, ["trace"])):
+    for in_graph in (True, False):
       calls.clear()
       trainer._optimizer_in_graph = in_graph
-      trainer.forward_step(input_dict={"input": torch.zeros(4)}, global_valid_tokens=torch.tensor(1.0))
-      self.assertEqual(calls, expected)
+      trainer.forward_step(
+          input_dict={"input": torch.zeros(4)},
+          global_loss_token_counts=torch.tensor(1.0),
+      )
+      self.assertEqual(calls, ["trace"])
 
   def test_precompiled_fx_trace_list_output_adapts_to_fwd_bwd_outputs(self) -> None:
     """Precompiled traces return [loss, *grads]; _make_fx_forward_backward_microbatch adapts them."""
@@ -3929,7 +3958,9 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     param = nn.Parameter(torch.ones(2))
     model = SimpleNamespace(named_parameters=lambda: [("w", param)])
     trainer = object.__new__(TpuGraphTrainingEngine)
-    trainer.parallelism_context = SimpleNamespace(pp_enabled=False)
+    trainer.parallelism_context = SimpleNamespace(
+        pp_enabled=False, activate_spmd=lambda **_: contextlib.nullcontext()
+    )
     trainer.config = SimpleNamespace(
         compile=SimpleNamespace(
             mode="aot_fx_trace",
@@ -4059,66 +4090,21 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     self.assertIs(compile_pass.func, tpu_backend_pass.tpu_backend_compile_pass)
     self.assertIs(compile_pass.keywords["dual_sc_config"], dual_sc)
 
-  def test_load_checkpoint_registers_in_graph_optimizer_buffers(self) -> None:
-    import tempfile
-    import torch.distributed.checkpoint as dcp
-    from torchtitan.components.checkpointer.base import ModelWrapper
+  def test_in_graph_and_trace_optimizer_step_sync(self) -> None:
+    """optimizer_compile='in_graph' and trace_optimizer_step stay synchronized."""
+    from torchtitan.experiments.tpu.graph_trainer.config import (
+        TpuGraphTrainerCompileConfig,
+    )
 
-    def make_engine():
-      model = nn.Linear(4, 3, bias=False)
-      engine = object.__new__(TpuGraphTrainingEngine)
-      engine._optimizer_in_graph = True
-      engine._opt_state_registered = False
-      engine.model_parts = [model]
-      engine.device = torch.device("cpu")
-      engine.optim = SimpleNamespace(
-          lr_schedulers=SimpleNamespace(
-              schedulers=[SimpleNamespace(get_last_lr=lambda: [1e-3])]
-          )
-      )
-      engine.config = SimpleNamespace(
-          checkpointer=SimpleNamespace(load_step=-1)
-      )
-      return engine, model
+    cfg_in_graph = TpuGraphTrainerCompileConfig(optimizer_compile="in_graph")
+    self.assertTrue(cfg_in_graph.trace_optimizer_step)
 
-    src_engine, src_model = make_engine()
-    src_engine._register_optimizer_buffers()
-    src_model._optstate_weight_exp_avg.fill_(2.5)
-    src_model._optstate_weight_exp_avg_sq.fill_(0.75)
-    src_model._optstate_step.fill_(3.0)
+    cfg_traced = TpuGraphTrainerCompileConfig(trace_optimizer_step=True)
+    self.assertEqual(cfg_traced.optimizer_compile, "in_graph")
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-      dcp.save(
-          {"model": ModelWrapper(src_model)},
-          checkpoint_id=tmpdir,
-          no_dist=True,
-      )
-
-      dst_engine, dst_model = make_engine()
-
-      def fake_load(step=-1):
-        del step
-        dcp.load(
-            {"model": ModelWrapper(dst_model)},
-            checkpoint_id=tmpdir,
-            no_dist=True,
-        )
-        return True
-
-      dst_engine.checkpointer = SimpleNamespace(load=fake_load)
-      self.assertFalse(dst_engine._opt_state_registered)
-      self.assertTrue(dst_engine.load_checkpoint())
-      self.assertTrue(dst_engine._opt_state_registered)
-      torch.testing.assert_close(
-          dst_model._optstate_step, torch.tensor(3.0)
-      )
-      torch.testing.assert_close(
-          dst_model._optstate_weight_exp_avg,
-          torch.full_like(dst_model.weight, 2.5),
-      )
-      torch.testing.assert_close(
-          dst_model._optstate_weight_exp_avg_sq,
-          torch.full_like(dst_model.weight, 0.75),
+    with self.assertRaisesRegex(ValueError, "separate_graph"):
+      TpuGraphTrainerCompileConfig(
+          optimizer_compile="separate_graph", trace_optimizer_step=True
       )
 
 
@@ -4150,7 +4136,7 @@ class InstallTpuParallelizeTest(absltest.TestCase):
           training=cfg.training,
           parallelism=cfg.parallelism,
           compile_config=cfg.compile,
-          ac_config=cfg.activation_checkpoint,
+          ac_config=cfg.activation_remat,
           dump_folder="",
       )
     self.assertIs(out, model)
@@ -4173,7 +4159,7 @@ class InstallTpuParallelizeTest(absltest.TestCase):
           training=cfg.training,
           parallelism=cfg.parallelism,
           compile_config=cfg.compile,
-          ac_config=cfg.activation_checkpoint,
+          ac_config=cfg.activation_remat,
           dump_folder="",
       )
     self.assertIs(out, model)

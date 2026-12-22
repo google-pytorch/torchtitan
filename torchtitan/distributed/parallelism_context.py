@@ -13,19 +13,27 @@ product, and how EP reuses ranks from the dense mesh.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
+import math
+import os
+import socket
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 import inspect
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.device_mesh import init_device_mesh as torch_init_device_mesh
 
+from torchtitan.distributed.storage_sharding import (
+    FullyShardConfig,
+    StorageShardingConfig,
+)
 from torchtitan.tools.utils import device_type
 
 if TYPE_CHECKING:
@@ -223,6 +231,10 @@ class ParallelismContext:
     enable_sequence_parallel: bool = True
     enable_tpu_topo_mesh: bool = False
     enable_tpu_ep_topo_mesh: bool = False
+    # parallelism.storage_sharding itself: how parameters are stored sharded.
+    # Decoder._apply_fsdp shards with it and GradientClipper clips with it, so
+    # the two always agree. A context constructed directly gets FSDP2.
+    storage_sharding: StorageShardingConfig = field(default_factory=FullyShardConfig)
     _real_pp_group_for_fake_spmd: dist.ProcessGroup | None = None
     # Cache by axis name(s); DeviceMesh equality is by identity, so reuse the
     # same object instead of re-slicing a submesh on every lookup.
@@ -242,9 +254,11 @@ class ParallelismContext:
         cls,
         parallelism_config: ParallelismConfig,
         topology: DistributedTopology,
+        *,
+        dump_folder: str,
     ) -> ParallelismContext:
         """Construct the parallelism context from config and topology."""
-        return cls(
+        parallelism_context = cls(
             dp_replicate=parallelism_config.data_parallel_replicate_degree,
             dp_shard=parallelism_config.data_parallel_shard_degree,
             cp=parallelism_config.context_parallel_degree,
@@ -255,8 +269,48 @@ class ParallelismContext:
             enable_sequence_parallel=parallelism_config.enable_sequence_parallel,
             enable_tpu_topo_mesh=parallelism_config.enable_tpu_topo_mesh,
             enable_tpu_ep_topo_mesh=parallelism_config.enable_tpu_ep_topo_mesh,
+            storage_sharding=parallelism_config.storage_sharding,
             _real_pp_group_for_fake_spmd=topology.real_pp_group_for_fake_spmd,
         )
+        if parallelism_config.save_parallelism_folder is not None:
+            parallelism_context.build_mesh()
+            parallelism_context._save_layout(
+                os.path.join(dump_folder, parallelism_config.save_parallelism_folder)
+            )
+        return parallelism_context
+
+    def _save_layout(self, folder: str) -> None:
+        """Write this rank's view of the layout to ``folder/rank_<r>.json``.
+
+        Every rank writes the same fields: where it runs (host, local rank,
+        global rank), the degrees, and its local view of every global mesh.
+        A sliced mesh (e.g. ``loss``) only holds the submesh containing this
+        rank, so the files together give every submesh. No communication. See
+        ``torchtitan/distributed/PARALLELISM_CONTEXT.md`` for the format.
+        """
+        rank = dist.get_rank()
+        layout = {
+            "host": socket.gethostname(),
+            "local_rank": int(os.environ["LOCAL_RANK"]),
+            "global_rank": rank,
+            "world_size": self.world_size,
+            "degrees": {
+                "pp": self.pp,
+                "dp_replicate": self.dp_replicate,
+                "dp_shard": self.dp_shard,
+                "cp": self.cp,
+                "tp": self.tp,
+                "ep": self.ep,
+            },
+            "meshes": {
+                name: {"axis_names": mesh.mesh_dim_names, "mesh": mesh.mesh.tolist()}
+                for name, mesh in self._global_meshes.items()
+            },
+        }
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, f"rank_{rank}.json"), "w") as f:
+            json.dump(layout, f)
+        logger.info(f"Saved parallelism layout to {folder}")
 
     def __post_init__(self):
         self._validate()
@@ -270,17 +324,33 @@ class ParallelismContext:
             self.pp,
             self.ep,
         )
-        for d in (dp_replicate, cp, tp, pp, ep):
-            assert d >= 1, "Parallelism degree should be >= 1, except for dp_shard"
-        assert dp_shard == -1 or dp_shard >= 1, "dp_shard must -1 or >=1."
+        for name, degree in (
+            ("dp_replicate", dp_replicate),
+            ("cp", cp),
+            ("tp", tp),
+            ("pp", pp),
+            ("ep", ep),
+        ):
+            if degree < 1:
+                raise ValueError(
+                    "Parallelism degree should be >= 1, except for dp_shard. "
+                    f"Got {name}={degree}."
+                )
+        if dp_shard != -1 and dp_shard < 1:
+            raise ValueError(f"dp_shard must be -1 or >= 1. Got {dp_shard}.")
         if dp_shard < 0:
             self.dp_shard = dp_shard = self.world_size // (dp_replicate * cp * tp * pp)
-        assert dp_shard >= 1
+        if dp_shard < 1:
+            raise ValueError(
+                "dp_shard must be >= 1 after resolving dp_shard=-1 from "
+                f"world_size ({self.world_size}). Got dp_shard={dp_shard}."
+            )
 
-        assert dp_replicate * dp_shard * cp * tp * pp == self.world_size, (
-            f"Invalid parallelism: dp_replicate({dp_replicate}) * dp_shard({dp_shard}) * "
-            f"cp({cp}) * tp({tp}) * pp({pp}) != WORLD_SIZE({self.world_size})"
-        )
+        if dp_replicate * dp_shard * cp * tp * pp != self.world_size:
+            raise ValueError(
+                f"Invalid parallelism: dp_replicate({dp_replicate}) * dp_shard({dp_shard}) * "
+                f"cp({cp}) * tp({tp}) * pp({pp}) != WORLD_SIZE({self.world_size})"
+            )
 
         sparse_region = dp_shard * cp * tp
         if sparse_region % ep != 0:
@@ -343,12 +413,12 @@ class ParallelismContext:
         ):
             """Unflatten the world mesh to create the required mesh axes.
 
-            Uses the fake backend for inactive axes to avoid unnecessary
-            process-group creation.
+            Uses the fake backend for inactive axes and size-1 axes, to avoid
+            unnecessary process-group creation.
             """
             backend_override = {}
             for axis, degree in zip(axis_names, axis_degrees, strict=True):
-                if not self._axis_is_active(axis, degree):
+                if degree == 1 or not self._axis_is_active(axis, degree):
                     backend_override[axis] = "fake"
 
             return world_mesh._unflatten(
@@ -597,6 +667,75 @@ class ParallelismContext:
             )
         return mesh
 
+    def build_optimizer_meshes(
+        self,
+        axes_list: Sequence[tuple[str, ...]],
+        *,
+        backend: str | None = None,
+        pg_options: Any = None,
+    ) -> tuple[DeviceMesh, ...]:
+        """Create 1D meshes for optimizer communication (DistMuon's all-to-all).
+
+        Creates a new group, with ``backend`` and ``pg_options``, for every slice
+        of each ``axes`` in ``axes_list``, and returns this rank's meshes, one per
+        distinct rank set. Axes covering the same ranks (e.g. ``dp_shard`` and
+        ``edp_shard`` with dp_shard=2, tp=2, ep=2) share one mesh, so callers
+        match meshes by ranks, not names. The meshes are not registered on the
+        root mesh, so DTensor and FSDP never use them.
+
+        Collective over the world: every rank, whichever pipeline stage it
+        owns, must make the same calls in the same order.
+
+        Example: dp_shard=2, tp=2, ranks ``[[0, 1], [2, 3]]``,
+        ``axes_list=[("dp_shard", "tp"), ("dp_shard",)]`` creates groups
+        ``[0, 1, 2, 3]``, ``[0, 2]`` and ``[1, 3]``; rank 1 gets
+        ``(dp_shard_tp [0, 1, 2, 3], dp_shard [1, 3])``.
+        """
+        if not self._single_axis_meshes:
+            self.build_mesh()
+        rank = dist.get_rank()
+        created_rank_sets: set[tuple[int, ...]] = set()
+        meshes = []
+        for axes in axes_list:
+            global_mesh = next(
+                (
+                    mesh
+                    for mesh in (
+                        self._global_meshes["dense"],
+                        self._global_meshes["sparse"],
+                    )
+                    if set(axes) <= set(mesh.mesh_dim_names or ())
+                ),
+                None,
+            )
+            if global_mesh is None or len(set(axes)) != len(axes):
+                raise ValueError(f"Invalid mesh axis combination {axes}.")
+            axis_names = global_mesh.mesh_dim_names or ()
+            mesh_axes = [axis_names.index(axis) for axis in axes]
+            # Move the requested axes last: each row is one slice's ranks.
+            slices = global_mesh.mesh.movedim(
+                mesh_axes, list(range(-len(axes), 0))
+            ).reshape(-1, math.prod(global_mesh.mesh.shape[i] for i in mesh_axes))
+            for ranks in map(tuple, slices.tolist()):
+                # Slices of different axes with the same ranks share a group.
+                if ranks in created_rank_sets:
+                    continue
+                created_rank_sets.add(ranks)
+                group = dist.new_group(
+                    list(ranks), backend=backend, pg_options=pg_options
+                )
+                if rank in ranks:
+                    assert isinstance(group, dist.ProcessGroup)
+                    meshes.append(
+                        DeviceMesh.from_group(
+                            group,
+                            device_type,
+                            mesh=torch.tensor(ranks),
+                            mesh_dim_names=("_".join(axes),),
+                        )
+                    )
+        return tuple(meshes)
+
     @contextlib.contextmanager
     def activate_spmd(self, *, typechecking: bool = False) -> Iterator[None]:
         """Activate this context's meshes for an SPMD runtime region."""
@@ -680,18 +819,17 @@ class ParallelismContext:
         access their process groups.
 
         Note:
-            Axes that ``build_mesh`` created with the Fake backend are excluded,
-            because their process groups cannot carry collectives. For example,
-            ``edp_shard`` when EP is disabled: its size is ``dp_shard * cp * tp``,
-            but ``_axis_is_active`` marks it inactive so it is unflattened with a
-            fake backend.
+            Axes that are inactive or have one rank are excluded; ``build_mesh``
+            gives them the Fake backend. For example, ``edp_shard`` when EP is
+            disabled: its size is ``dp_shard * cp * tp``, but ``_axis_is_active``
+            marks it inactive.
 
         Returns:
             dict[str, DeviceMesh]: A dictionary mapping mesh axis names to their
                 corresponding DeviceMesh objects. Only includes meshes where:
                 - ndim == 1 (one-dimensional)
                 - parallelism is enabled (size > 1)
-                - the axis exists, i.e. it is not backed by the Fake backend
+                - the axis has a real process group (not the Fake backend)
 
         Example:
             >>> parallelism_context = ParallelismContext(

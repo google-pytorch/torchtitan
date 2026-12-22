@@ -11,7 +11,8 @@ target TPU7x, add TPU7x flags (``_TPU7X_FLAGS``).
 from torchtitan.components.optim.optimizer import default_adamw
 from torchtitan.config import derive
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.activation_checkpoint import FullAC
+from torchtitan.distributed.storage_sharding import FullyShardConfig
+from torchtitan.distributed.activation_remat import FullActivationRematConfig
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
@@ -146,17 +147,17 @@ def _qwen38_2_4t_base(
       num_experts=num_experts,
   )
   cfg.dataloader = c4_test_dataloader()
-  cfg.training.max_context_length = seq_len
+  cfg.model.max_context_length = seq_len
   cfg.training.num_tokens_per_microbatch_per_dp_rank = seq_len
-  cfg.training.dtype = "bfloat16"
+  cfg.precision.dtype = "bfloat16"
   cfg.parallelism = ParallelismConfig(
       data_parallel_shard_degree=-1,
       expert_parallel_degree=expert_parallel_degree,
-      fsdp_reshard_after_forward="always",
+      storage_sharding=FullyShardConfig(reshard_after_forward="always"),
       use_simple_fsdp=True,
   )
   _use_ragged_ep_transport(cfg, capacity_factor=2.0)
-  cfg.activation_checkpoint = FullAC.Config(preserve_rng_state=False)
+  cfg.activation_remat = FullActivationRematConfig(preserve_rng_state=False)
   cfg.optim.optimizer = default_adamw(lr=3e-4, implementation="foreach")
   cfg.optim.lr_scheduler = qwen35_recipes.qwen35_moe_35b().optim.lr_scheduler
   cfg.checkpointer = None
@@ -398,9 +399,9 @@ def _qwen38_bf16_champ(
       seq_len=4096,
       max_seq_len=8192,
   )
-  base.training.max_context_length = 4096
+  base.model.max_context_length = 4096
   base.training.num_tokens_per_microbatch_per_dp_rank = 8192  # 16K tok/chip
-  base.training.mixed_precision_reduce = "bfloat16"
+  base.precision.reduce_dtype = "bfloat16"
   base.parallelism.enable_tpu_topo_mesh = True
   base.libtpu_init_flags = tpu_flags.merge_flags(
       base.libtpu_init_flags, _TPU7X_FLAGS
@@ -460,7 +461,7 @@ def _qwen38_bf16_champ(
       base, gt_qwen3_5.TpuGraphTrainerQwen35Model.Config
   )
   cfg.parallelism.expert_parallel_degree = ep
-  cfg.parallelism.fsdp_reshard_after_forward = "always"
+  cfg.parallelism.storage_sharding.reshard_after_forward = "always"
   cfg.compile = TpuGraphTrainerCompileConfig(
       enable=True,
       components=["model"],
@@ -594,7 +595,7 @@ def qwen38_2_4t_a95b_bf16_champ_32k_bal():
 def qwen38_2_4t_a95b_bf16_champ_32k_8k_bal():
   """Full 92L Pure BF16 champion (512 chips, 32K tok/chip, 8K ctx, balanced): 22.68s (min 22.60s)."""
   cfg = qwen38_2_4t_a95b_bf16_champ_32k_bal()
-  cfg.training.max_context_length = 8192
+  cfg.model.max_context_length = 8192
   return cfg
 
 

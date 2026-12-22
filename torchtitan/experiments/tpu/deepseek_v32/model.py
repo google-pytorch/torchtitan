@@ -35,12 +35,12 @@ from torchtitan.experiments.tpu.deepseek_v3.mla_attention import (
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     register_tpu_cp_validator,
 )
-from torchtitan.models.common.attention import segment_ids_from_positions
+from torchtitan.experiments.tpu.components.attention import segment_ids_from_positions
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import LayerNorm
 from torchtitan.models.common.rope import RoPE
-from torchtitan.models.deepseek_v3.model import Attention
-from torchtitan.protocols.module import Module
+from torchtitan.models.deepseek_v3.attention import DeepSeekMLAAttention as Attention
+from torchtitan.models.base.module import Module
 
 # DeepSeek-V3.2's indexer sizes: MaxText configs/models/deepseek3.2-671b.yml:57-59
 # (indexer_n_heads, indexer_head_dim, indexer_topk).
@@ -105,7 +105,7 @@ class Indexer(Module):
     k_norm: LayerNorm.Config
     weights_proj: Linear.Config
     """Hidden state -> one weight per indexer head; ``with_indexer`` makes it
-    an FP32 ``CastLinear``."""
+    an FP32 ``HiMidLoLinear``."""
     rope: RoPE.Config
     """Non-interleaved (rotate-half) RoPE over the first ``rope.dim`` dims,
     unlike MLA's interleaved RoPE on its last dims (attention_mla.py:236-259)."""

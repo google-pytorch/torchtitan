@@ -43,7 +43,6 @@ class TpuQwen3Config(Qwen3Model.Config):
     def update_from_config(self, *, config, **kwargs) -> None:
         del kwargs
         # Upstream #4908 removed ``Qwen3Model.Config.update_from_config``.
-        self.set_sharding_(config.parallelism)
         use_expert_parallel_from_config(self, config)
 
 
@@ -56,6 +55,12 @@ class MaxTextQwen3Config(TpuQwen3Config):
     and MFU are comparable with MaxText's. The TPU GraphTrainer config
     conversion carries it over (``graph_trainer.qwen3.with_maxtext_flops``).
     """
+
+    def build_flops_estimator(self, model: nn.Module, *, seq_len: int):
+        _, flops_per_token = get_maxtext_decoder_nparams_and_flops(
+            self, model, seq_len
+        )
+        return lambda _inputs: flops_per_token
 
     def get_nparams_and_flops(
         self, model: nn.Module, seq_len: int

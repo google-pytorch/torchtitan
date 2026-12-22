@@ -27,7 +27,7 @@ from torch.distributed.tensor import (
     Shard,
 )
 
-from torchtitan.config.configs import TrainingConfig
+from torchtitan.config.configs import PrecisionConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
 from torchtitan.experiments.graph_trainer.simple_fsdp import (
@@ -441,8 +441,8 @@ def expert_stacks_checkpoint_roundtrip_with_ep(
         ep=ep,
         world_size=world_size,
     )
-    training = TrainingConfig(
-        mixed_precision_param="float32", mixed_precision_reduce="float32"
+    precision = PrecisionConfig(
+        param_dtype="float32", reduce_dtype="float32"
     )
     if dense_then_moe:
         cfg = deepseek_v3_registry("debugmodel", attn_backend="sdpa")
@@ -473,10 +473,10 @@ def expert_stacks_checkpoint_roundtrip_with_ep(
             cfg, use_scan=True, segment_lengths=segment_lengths
         ).build()
     assert shard_expert_stacks(
-        stacked, parallelism_context=parallelism_context, training=training
+        stacked, parallelism_context=parallelism_context, precision=precision
     )
     stacked = apply_simple_fsdp(
-        stacked, parallelism_context=parallelism_context, training=training
+        stacked, parallelism_context=parallelism_context, precision=precision
     )
     stacked.to_empty(device=device)
     with torch.no_grad():
@@ -574,8 +574,8 @@ def periodic_moe_pipeline_matches_unpipelined(device, rank, world_size):
         ep=ep,
         world_size=world_size,
     )
-    training = TrainingConfig(
-        mixed_precision_param="float32", mixed_precision_reduce="float32"
+    precision = PrecisionConfig(
+        param_dtype="float32", reduce_dtype="float32"
     )
 
     cfg = tpu_qwen3_5.model_registry(
@@ -601,11 +601,11 @@ def periodic_moe_pipeline_matches_unpipelined(device, rank, world_size):
     with torch.device("meta"):
         model = with_tpu_stacked_layers(cfg, use_scan=False).build()
     assert shard_expert_stacks(
-        model, parallelism_context=parallelism_context, training=training
+        model, parallelism_context=parallelism_context, precision=precision
     )
     model._parallelize(parallelism_context)
     model = apply_qwen3_5_simple_fsdp(
-        model, parallelism_context=parallelism_context, training=training
+        model, parallelism_context=parallelism_context, precision=precision
     )
     model.to_empty(device=device)
     with torch.no_grad():

@@ -3,13 +3,12 @@
 
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.config import TORCH_DTYPE_MAP
+from torchtitan.config import PrecisionConfig
 from torchtitan.config import TrainingConfig
 from torchtitan.distributed import ParallelismContext
-from torchtitan.distributed.activation_checkpoint import ActivationCheckpointingConfig
+from torchtitan.distributed.activation_remat import ActivationRematConfig
 from torchtitan.experiments.tpu.components.compile import apply_compile
-from torchtitan.distributed.fsdp import apply_fsdp_to_decoder
-from torchtitan.distributed.fsdp import resolve_fsdp_mesh
+from torchtitan.experiments.tpu.parallelize import apply_storage_sharding_to_decoder
 from .model import Mamba3LM
 
 
@@ -17,15 +16,24 @@ def parallelize_mamba3(
     model: Mamba3LM,
     *,
     parallelism_context: ParallelismContext,
-    training: TrainingConfig,
+    training: TrainingConfig | None = None,
+    precision: PrecisionConfig | None = None,
     parallelism: ParallelismConfig,
-    compile_config: LocalCompileConfig,
-    ac_config: ActivationCheckpointingConfig,
-    dump_folder: str,
+    compile_config: LocalCompileConfig | None = None,
+    local_compile: LocalCompileConfig | None = None,
+    ac_config: ActivationRematConfig | None = None,
+    activation_remat: ActivationRematConfig | None = None,
+    dump_folder: str = "",
     skip_dp: bool = False,
 ):
   """Applies FSDP, compilation, and activation checkpointing to Mamba-3."""
+  del training, dump_folder
   assert parallelism_context is not None
+  if precision is None:
+    precision = PrecisionConfig()
+  if compile_config is None:
+    compile_config = local_compile
+  effective_ac = activation_remat if activation_remat is not None else ac_config
   if parallelism_context.tp_enabled:
     raise NotImplementedError(
         "Tensor parallelism is not yet supported for Mamba-3."
@@ -35,30 +43,19 @@ def parallelize_mamba3(
         "Context parallelism is not yet supported for Mamba-3."
     )
 
-  if ac_config is not None:
-    ac_config.build(dump_folder=dump_folder).apply(model)
+  if effective_ac is not None:
+    effective_ac.apply(model)
 
-  model_compile_enabled = (
-      compile_config.enable and "model" in compile_config.components
-  )
-  if model_compile_enabled:
-    apply_compile(model, compile_config)
+  apply_compile(model, compile_config)
 
   if skip_dp:
     return model
 
-  dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
-
-  apply_fsdp_to_decoder(
+  apply_storage_sharding_to_decoder(
       model,
-      dp_mesh,
-      param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
-      reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
-      pp_enabled=parallelism_context.pp_enabled,
-      cpu_offload=training.enable_cpu_offload,
-      reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-      dp_mesh_dims=dp_mesh_dims,
-      symm_mem_scope=parallelism.fsdp_symm_mem_scope,
+      parallelism_context=parallelism_context,
+      precision=precision,
+      parallelism=parallelism,
   )
 
   return model

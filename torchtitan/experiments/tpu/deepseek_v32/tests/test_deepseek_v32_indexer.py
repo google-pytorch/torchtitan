@@ -25,7 +25,7 @@ from torchtitan.experiments.tpu.deepseek_v32.model import (
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     validate_tpu_context_parallel,
 )
-from torchtitan.models.deepseek_v3.model import Attention
+from torchtitan.models.deepseek_v3.attention import DeepSeekMLAAttention as Attention
 
 
 def _build(config):

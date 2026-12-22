@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import math
 import os
-from collections.abc import Iterable
+from collections.abc import Iterator
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import torch
+import torch.cuda.nccl
 import torch.distributed._functional_collectives as funcol
 import torch.distributed.config as dist_config
 import torch.distributed.distributed_c10d as c10d
@@ -33,6 +33,32 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from torchtitan.distributed.parallelism_context import ParallelismContext
+    from torchtitan.models.base.module import Module
+
+
+def get_local_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Return a DTensor's local shard without adding an autograd operation."""
+    return tensor._local_tensor if isinstance(tensor, DTensor) else tensor
+
+
+def as_dtensor_like(param: torch.Tensor, local: torch.Tensor) -> torch.Tensor:
+    """Wrap ``local`` as a DTensor with ``param``'s mesh, placements, and shape.
+
+    Returns ``local`` unchanged if ``param`` is not a DTensor. ``local`` must be
+    on ``param``'s device; ``DTensor.from_local`` copies it there otherwise.
+    ``run_check=False`` skips the cross-rank check of ``Replicate()`` placements,
+    so ``local`` must already match on every replica.
+    """
+    if not isinstance(param, DTensor):
+        return local
+    return DTensor.from_local(
+        local,
+        param.device_mesh,
+        param.placements,
+        run_check=False,
+        shape=param.shape,
+        stride=param.stride(),
+    )
 
 
 def _dist_reduce(
@@ -90,6 +116,33 @@ def dist_sum(
 ) -> float:
     return _dist_reduce(
         x, reduceOp=c10d.ReduceOp.SUM.name, mesh=mesh, extra_pg=extra_pg
+    )
+
+
+def dist_mean_tensor(x: torch.Tensor, mesh: DeviceMesh) -> torch.Tensor:
+    """Average a scalar over the mesh and keep the result on its device.
+
+    Divides by the number of values the all-reduce summed, not by the mesh size.
+    A fake process group's all-reduce changes nothing, so this returns the local
+    value.
+    """
+    total, count = _dist_reduce_tensor(
+        torch.stack((x, torch.ones_like(x))),
+        reduceOp=c10d.ReduceOp.SUM.name,
+        mesh=mesh,
+        extra_pg=None,
+    )
+    return total / count
+
+
+def dist_max_tensor(
+    x: torch.Tensor,
+    mesh: DeviceMesh | None = None,
+    extra_pg: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+    """Max a tensor across process groups and keep the result on its device."""
+    return _dist_reduce_tensor(
+        x, reduceOp=c10d.ReduceOp.MAX.name, mesh=mesh, extra_pg=extra_pg
     )
 
 
@@ -162,11 +215,6 @@ def set_determinism(
             # no options) so the regional-inductor scoop configs are preserved.
             FlexInnerAttention.inductor_configs["max_autotune"] = False
             FlexInnerAttention.inductor_configs["coordinate_descent_tuning"] = False
-            # pyrefly: ignore [no-matching-overload]
-            FlexInnerAttention._compiled_flex_attn = torch.compile(
-                flex_attention, options=FlexInnerAttention.inductor_configs
-            )
-
     if debug_config.detect_anomaly:
         logger.warning(
             "Anomaly detection enabled. This incurs significant overhead "
@@ -245,107 +293,34 @@ def set_determinism(
         )
 
 
-_batch_invariant_enabled: bool = False
+@contextlib.contextmanager
+def dtensor_rng_tracker_off(mesh: DeviceMesh) -> Iterator[None]:
+    """Run DTensor random ops on CPU-offloaded shards on the CPU generator.
 
-
-def is_in_batch_invariant_mode() -> bool:
-    """Return whether batch-invariant mode is active."""
-    return _batch_invariant_enabled
-
-
-def enable_fp32_matmul_emulation_with_bf16x9() -> None:
-    """Enable BF16x9 emulation for FP32 CUDA matmuls where supported."""
-    if (
-        device_type != "cuda"
-        or not torch.cuda.is_available()
-        or torch.version.hip is not None
-        or torch.cuda.get_device_capability() < (10, 0)
-    ):
-        return
-
-    try:
-        torch.backends.cuda.matmul.fp32_precision = "bfx9"
-    except (AttributeError, RuntimeError, ValueError) as exc:
-        raise ValueError(
-            "TorchTitan on NVIDIA GPUs with compute capability 10.0 or later "
-            "requires PyTorch with CUDA BFX9 matmul support "
-            "(pytorch/pytorch#195301) and CUDA 12.9 or later."
-        ) from exc
-
-    logger.info("Enabled BF16x9 emulation for FP32 CUDA matmuls")
-
-
-def set_batch_invariance(enable: bool) -> None:
-    """Enable batch-invariant mode for reproducible RL training.
-
-    Delegates ATen operator overrides (``mm``, ``addmm``, ``_log_softmax``,
-    ``mean.dim``) to the ``batch_invariant_ops`` package, which registers
-    Triton kernels with a fixed tile iteration order producing bit-identical
-    results for the same input regardless of batch composition.
-
-    On top of that, this function applies torchtitan-specific settings:
-    - NCCL env vars for deterministic inter-GPU collectives
-    - Disables reduced-precision reductions and TF32
-
-    Note: callers must set ``debug.deterministic=True`` separately.
+    Under FSDP CPU offload the parameters are DTensors on an accelerator mesh
+    whose local shards live on CPU. DTensor runs random ops on them inside its
+    RNG tracker's ``fork_rng``, which restores the CPU generator after each op,
+    so every draw repeats the previous one and rejection loops such as
+    ``trunc_normal_`` with +-3 std bounds never return. With the tracker off,
+    the ops advance the CPU generator, which ``set_determinism`` seeds per FSDP
+    shard because CPU offload requires ``dp_shard`` in
+    ``debug.distinct_seed_mesh_axes``.
     """
-    global _batch_invariant_enabled
-    if not enable or _batch_invariant_enabled:
-        return
-
-    # Register batch-invariant ATen overrides via upstream package
-    # https://github.com/thinking-machines-lab/batch_invariant_ops
-    from batch_invariant_ops import enable_batch_invariant_mode as _upstream_enable
-
-    _upstream_enable()
-
-    # Set NCCL env vars for deterministic inter-GPU collectives.
-    # Must be set BEFORE dist.init_process_group.
-    # Reference: https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/determinism/batch_invariant.py
-    os.environ["NCCL_LAUNCH_MODE"] = "GROUP"  # Fixed kernel launch ordering
-    os.environ[
-        "NCCL_COLLNET_ENABLE"
-    ] = "0"  # Disable SHARP (non-deterministic IB HW reduce)
-    os.environ[
-        "NCCL_NVLS_ENABLE"
-    ] = "0"  # Disable NVLink SHARP (non-deterministic NVSwitch HW reduce)
-    os.environ[
-        "NCCL_P2P_NET_DISABLE"
-    ] = "1"  # Disable P2P to avoid transport-dependent accumulation order
-    os.environ[
-        "NCCL_MIN_NCHANNELS"
-    ] = "1"  # Single channel to prevent split-interleave reordering
-    os.environ[
-        "NCCL_MAX_NCHANNELS"
-    ] = "1"  # Single channel to prevent split-interleave reordering
-    os.environ["NCCL_PROTO"] = "Simple"  # LL/LL128 protocols may reorder reductions
-    os.environ[
-        "NCCL_ALGO"
-    ] = "allreduce:tree"  # Deterministic reduction order across ranks
-    os.environ[
-        "NCCL_NTHREADS"
-    ] = "1"  # Single thread to eliminate scheduling non-determinism
-    os.environ[
-        "NCCL_SOCKET_NTHREADS"
-    ] = "1"  # Single socket thread to eliminate scheduling non-determinism
-
-    # Disable reduced-precision reductions: these allow cuBLAS to use
-    # lower-precision accumulation that can round differently depending
-    # on batch size / tile decomposition.
-    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
-    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
-
-    # Disable TF32 for exact fp32 accumulation
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-
-    _batch_invariant_enabled = True
-
-    logger.info(
-        "Batch-invariant mode enabled: mm, addmm, _log_softmax, mean.dim "
-        "overridden with Triton kernels (via batch_invariant_ops); "
-        "reduced-precision reductions and TF32 disabled"
-    )
+    # TODO: drop once DTensor's RNG supports CPU local shards:
+    # https://github.com/pytorch/pytorch/pull/196072
+    dtensor_random = torch.distributed.tensor._random
+    saved = dtensor_random._rng_tracker
+    # DTensor creates an enabled tracker on the first random op if none exists.
+    # The tracker only reads the mesh's device type.
+    tracker = saved or dtensor_random.OffsetBasedRNGTracker(mesh, run_state_sync=False)
+    enabled = tracker.distribute_region_enabled
+    dtensor_random._rng_tracker = tracker
+    tracker.distribute_region_enabled = False
+    try:
+        yield
+    finally:
+        tracker.distribute_region_enabled = enabled
+        dtensor_random._rng_tracker = saved
 
 
 def init_fake_mode(
@@ -399,6 +374,8 @@ def _init_real_pp_fake_spmd(
     logical_world_size: int,
     pp_degree: int,
     timeout: timedelta,
+    *,
+    backend: str,
 ) -> DistributedTopology:
     """Initialize real PP communication inside a fake logical SPMD world."""
     physical_world_size = _env_int("WORLD_SIZE")
@@ -446,7 +423,7 @@ def _init_real_pp_fake_spmd(
         group_size=physical_world_size,
         group_rank=physical_rank,
         global_ranks_in_group=logical_pp_ranks,
-        backend="nccl",
+        backend=backend,
         store=store,
         group_name=group_name,
         timeout=timeout,
@@ -466,6 +443,40 @@ def _init_real_pp_fake_spmd(
     )
 
 
+def _warn_overwrite_env(name: str, value: str) -> None:
+    old = os.environ.get(name)
+    if old is not None and old != value:
+        logger.warning("%s=%s will be overridden to %s.", name, old, value)
+    os.environ[name] = value
+
+
+def configure_nccl_for_ulysses(
+    model: Module.Config, *, device_type: str, comm_backend: str
+) -> None:
+    """Disable graph registration on affected NCCL versions before initialization.
+
+    NCCL < 2.32.3 can reuse partial IPC imports for Ulysses graph buffers.
+    Fix: https://github.com/NVIDIA/nccl/pull/2362 (NCCL 2.32.3).
+    """
+    if device_type != "cuda" or comm_backend in {"fake", "real_pp_fake_spmd"}:
+        return
+
+    from torchtitan.models.common.attention.cp_attention import Ulysses
+
+    # TODO: Remove this workaround once supported PyTorch builds ship
+    # NCCL >= 2.32.3.
+    if not dist.is_nccl_available() or torch.cuda.nccl.version() >= (2, 32, 3):
+        return
+
+    # We could only reproduce this issue with Ulysses. Always turning on
+    # this flag may have performance regressions.
+    if not any(model.traverse(Ulysses.Config)):
+        return
+
+    _warn_overwrite_env("NCCL_GRAPH_REGISTER", "0")
+    logger.info("Using NCCL_GRAPH_REGISTER=0 for Ulysses on NCCL before 2.32.3.")
+
+
 def init_distributed(
     comm_config: CommConfig,
     enable_cpu_backend: bool = False,
@@ -475,8 +486,6 @@ def init_distributed(
     pipeline_parallel_degree: int = 1,
 ) -> DistributedTopology:
     """Initialize communication and return the logical distributed topology."""
-    enable_fp32_matmul_emulation_with_bf16x9()
-
     # Skip initialization if already initialized
     if torch.distributed.is_initialized():
         logger.warning(
@@ -488,11 +497,15 @@ def init_distributed(
     # Directed physical PP edges need independent, preinitialized communicator
     # FIFOs so eager execution and CUDA graph replay use deterministic ordering.
     # Older PyTorch versions do not expose this option.
+    # XCCL cannot split process groups for directed PP edges.
+    # TODO: upstream issue https://github.com/pytorch/pytorch/issues/186548 and
+    # https://github.com/intel/torch-xpu-ops/issues/5742
+    # Remove this gate once per-edge P2P supports XCCL.
+    backend = torch.distributed.Backend.default_device_backend_map.get(device_type)
+    use_per_edge_p2p = pipeline_parallel_degree > 1 and backend != "xccl"
     if hasattr(dist_config, "pipeline_per_edge_p2p"):
-        setattr(  # noqa: B010
-            dist_config, "pipeline_per_edge_p2p", pipeline_parallel_degree > 1
-        )
-    elif pipeline_parallel_degree > 1:
+        setattr(dist_config, "pipeline_per_edge_p2p", use_per_edge_p2p)  # noqa: B010
+    elif use_per_edge_p2p:
         raise RuntimeError(
             "Pipeline parallelism requires a PyTorch version that provides "
             "torch.distributed.distributed_c10d._config.pipeline_per_edge_p2p."
@@ -506,10 +519,15 @@ def init_distributed(
     if comm_config.backend in {"fake", "real_pp_fake_spmd"}:
         logical_world_size = _env_int("NGPU")
         if comm_config.backend == "real_pp_fake_spmd":
+            if backend is None:
+                raise ValueError(
+                    f"No default communication backend for device type {device_type!r}"
+                )
             return _init_real_pp_fake_spmd(
                 logical_world_size,
                 pipeline_parallel_degree,
                 timedelta(seconds=comm_config.init_timeout_seconds),
+                backend=backend,
             )
         rank = _fake_logical_rank(logical_world_size, pipeline_parallel_degree)
         if not 0 <= rank < logical_world_size:
@@ -518,13 +536,6 @@ def init_distributed(
             )
         init_fake_mode(logical_world_size, rank=rank)
         return DistributedTopology(logical_world_size)
-
-    def _warn_overwrite_env(env, val):
-        if env in os.environ:
-            logger.warning(
-                f"ENV[{env}] = {os.environ[env]} will be overridden to {val} based on job config"
-            )
-        os.environ[env] = val
 
     def _get_distributed_backend(enable_cpu_backend):
         backend = "nccl"
@@ -548,7 +559,12 @@ def init_distributed(
     # to get flight recorder dumps. See https://github.com/pytorch/pytorch/issues/121055
     # This could be done only when flight recorder is enabled, but its nice to be consistent to avoid subtle
     # behavior differences
-    _warn_overwrite_env(ASYNC_ERROR_HANDLING, SKIP_CLEANUP)
+    # torchrun sets TORCH_NCCL_ASYNC_ERROR_HANDLING=1 when it is unset, so "1"
+    # from any source is treated as that default and overridden silently.
+    if os.environ.get(ASYNC_ERROR_HANDLING) == "1":
+        os.environ[ASYNC_ERROR_HANDLING] = SKIP_CLEANUP
+    else:
+        _warn_overwrite_env(ASYNC_ERROR_HANDLING, SKIP_CLEANUP)
 
     # enable torch nccl flight recorder in the mode that would dump files if timeout is detected
     _warn_overwrite_env(TRACE_BUFFER_SIZE, str(comm_config.trace_buf_size))
@@ -598,155 +614,6 @@ def set_pg_timeouts(
     ] + [None]
     for group in groups:
         torch.distributed.set_timeout(timeout, group)
-
-
-@torch.no_grad()
-def clip_grad_norm_(
-    parameters: torch.Tensor | Iterable[torch.Tensor],
-    max_norm: float,
-    norm_type: float = 2.0,
-    error_if_nonfinite: bool = False,
-    foreach: bool | None = None,
-    pp_mesh: DeviceMesh | None = None,
-    ep_enabled: bool = False,
-) -> torch.Tensor:
-    """
-    Clip the gradient norm of an iterable of parameters.
-
-    Gradient norm clipping requires computing the gradient norm over the entire model.
-    `torch.nn.utils.clip_grad_norm_` only computes gradient norm along DP/FSDP/TP dimensions.
-    We need to manually reduce the gradient norm across PP stages.
-    See https://github.com/pytorch/torchtitan/issues/596 for details.
-
-    Args:
-        parameters: an iterable of Tensors or a single Tensor that will have gradients normalized
-        max_norm (float): max norm of the gradients
-        norm_type (float): type of the used p-norm. Can be ``'inf'`` for
-            infinity norm.
-        error_if_nonfinite (bool): if True, an error is thrown if the total
-            norm of the gradients from :attr:`parameters` is ``nan``,
-            ``inf``, or ``-inf``. Default: False (will switch to True in the future)
-        foreach (bool): use the faster foreach-based implementation.
-            If ``None``, use the foreach implementation for CUDA and CPU native tensors and silently
-            fall back to the slow implementation for other device types.
-            Default: ``None``
-        pp_mesh: Pipeline Parallel device mesh. If not None, will reduce gradient norm across PP stages.
-        ep_dense_params_mesh_ndim: Mesh ndim of the dense params when EP is used. If EP is not used,
-            set it to ``None``.
-
-    Returns:
-        Total norm of the parameter gradients (viewed as a single vector).
-
-    """
-    if ep_enabled:
-        return _clip_grad_norm_with_ep(
-            parameters,
-            max_norm,
-            norm_type,
-            error_if_nonfinite,
-            foreach,
-            pp_mesh,
-        )
-
-    if isinstance(parameters, torch.Tensor):
-        parameters = [parameters]
-    else:
-        # prevent generators from being exhausted
-        parameters = list(parameters)
-    grads = [p.grad for p in parameters if p.grad is not None]
-    total_norm = torch.nn.utils.get_total_norm(
-        grads, norm_type, error_if_nonfinite, foreach
-    )
-
-    # If total_norm is a DTensor, the placements must be `torch.distributed._tensor.ops.math_ops._NormPartial`.
-    # We can simply reduce the DTensor to get the total norm in this tensor's process group
-    # and then convert it to a local tensor.
-    # NOTE: It has two purposes:
-    #       1. to make sure the total norm is computed correctly when PP is used (see below)
-    #       2. to return a reduced total_norm tensor whose .item() would return the correct value
-    if isinstance(total_norm, DTensor):
-        # Will reach here if any non-PP parallelism is used.
-        # If only using PP, total_norm will be a local tensor.
-        total_norm = total_norm.full_tensor()
-
-    if pp_mesh is not None:
-        if math.isinf(norm_type):
-            dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=pp_mesh.get_group())
-        else:
-            total_norm **= norm_type
-            dist.all_reduce(total_norm, op=dist.ReduceOp.SUM, group=pp_mesh.get_group())
-            total_norm **= 1.0 / norm_type
-
-    torch.nn.utils.clip_grads_with_norm_(parameters, max_norm, total_norm, foreach)
-    return total_norm
-
-
-@torch.no_grad()
-def _clip_grad_norm_with_ep(
-    parameters: torch.Tensor | Iterable[torch.Tensor],
-    max_norm: float,
-    norm_type: float,
-    error_if_nonfinite: bool,
-    foreach: bool | None,
-    pp_mesh: DeviceMesh | None,
-) -> torch.Tensor:
-    ep_params = []
-    non_ep_params = []
-    ep_grads = []
-    non_ep_grads = []
-
-    for p in parameters:
-        if p.grad is None:
-            continue
-        assert isinstance(p, DTensor) and isinstance(p.grad, DTensor)
-        mesh_dim_names = p.device_mesh.mesh_dim_names
-        assert mesh_dim_names is not None
-        if "ep" in mesh_dim_names:
-            ep_params.append(p)
-            ep_grads.append(p.grad)
-        else:
-            non_ep_params.append(p)
-            non_ep_grads.append(p.grad)
-
-    # Either list can be empty depending on the parallelization strategy:
-    # - In torchtitan with separate dense/sparse meshes, both lists are typically non-empty
-    # - In autoparallel, all params may live on a single sparse mesh with "ep" dimension,
-    #   so non_ep_grads would be empty
-    # - In PP + EP setups, certain PP ranks may only own EP or non-EP layers
-    ep_grads_total_norm = torch.nn.utils.get_total_norm(
-        ep_grads, norm_type, error_if_nonfinite, foreach
-    )
-    # get_total_norm returns tensor(0.) for empty list, which is a non-DTensor
-    if isinstance(ep_grads_total_norm, DTensor):
-        ep_grads_total_norm = ep_grads_total_norm.full_tensor()
-
-    non_ep_grads_total_norm = torch.nn.utils.get_total_norm(
-        non_ep_grads, norm_type, error_if_nonfinite, foreach
-    )
-    # get_total_norm returns tensor(0.) for empty list, which is a non-DTensor
-    if isinstance(non_ep_grads_total_norm, DTensor):
-        non_ep_grads_total_norm = non_ep_grads_total_norm.full_tensor()
-
-    if math.isinf(norm_type):
-        total_norm = torch.maximum(ep_grads_total_norm, non_ep_grads_total_norm)
-    else:
-        total_norm = (
-            ep_grads_total_norm**norm_type + non_ep_grads_total_norm**norm_type
-        )
-        total_norm **= 1.0 / norm_type
-
-    if pp_mesh is not None:
-        if math.isinf(norm_type):
-            dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=pp_mesh.get_group())
-        else:
-            total_norm **= norm_type
-            dist.all_reduce(total_norm, op=dist.ReduceOp.SUM, group=pp_mesh.get_group())
-            total_norm **= 1.0 / norm_type
-
-    torch.nn.utils.clip_grads_with_norm_(ep_params, max_norm, total_norm, foreach)
-    torch.nn.utils.clip_grads_with_norm_(non_ep_params, max_norm, total_norm, foreach)
-
-    return total_norm
 
 
 def get_spmd_context(

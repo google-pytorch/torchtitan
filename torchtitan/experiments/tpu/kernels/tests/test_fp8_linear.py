@@ -17,7 +17,7 @@ from spmd_types.checker import typecheck as spmd_typecheck
 from torchtitan.experiments.tpu.testing import base_device_test
 from torchtitan.experiments.tpu.kernels import fp8_linear
 from torchtitan.models.common.linear import Linear
-from torchtitan.protocols.module import Module
+from torchtitan.models.base.module import Module
 
 _E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 

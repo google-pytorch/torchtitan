@@ -328,6 +328,11 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # bytes; 0 = one bucket. 512 MiB keeps a Qwen3.5-397B layer's dense grads
   # (256 MiB in bf16) in one bucket and bounds the extra buffer for bigger ones.
   scan_bucket_reduce_scatter_max_bucket_bytes: int = 512 * 1024**2
+  # With the above: gradients whose per-rank chunk has at most this many
+  # elements (norms, biases, small per-head parameters) go to one dense
+  # all-reduce bucket per layer instead of the reduce-scatter bucket, where each
+  # rank's chunk would take a whole padded 1024-element row. 0 disables.
+  scan_bucket_reduce_scatter_dense_max_chunk_elems: int = 0
   # Accumulate microbatch gradients with one grouped ``torch._foreach_add_``
   # per dtype/device instead of one add per parameter.
   foreach_grad_accum: bool = False
@@ -813,6 +818,12 @@ def apply_tpu_graph_trainer_model_transforms(
   if compile_config.scan_bucket_reduce_scatter_max_bucket_bytes < 0:
     raise ValueError(
         "compile.scan_bucket_reduce_scatter_max_bucket_bytes must be 0 or positive"
+    )
+  dense_elems = compile_config.scan_bucket_reduce_scatter_dense_max_chunk_elems
+  if dense_elems < 0 or (dense_elems and not bucket_bytes):
+    raise ValueError(
+        "compile.scan_bucket_reduce_scatter_dense_max_chunk_elems must be 0, or "
+        "positive with compile.scan_bucket_reduce_scatter_max_input_bytes"
     )
   if bucket_bytes < 0 or (
       bucket_bytes

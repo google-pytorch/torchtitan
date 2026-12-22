@@ -8,7 +8,9 @@ tensors DeepSeek MLA produces before any split, rope, concat or transpose:
 * ``k_pe [B, S, Dr]``: roped (shared by every head, so roping it is cheap).
 * ``cos, sin [B, S, Dr]`` f32: per-token pair tables, see ``rope_pair_tables``.
 
-and returns ``o [B, S, H * 128]``, which feeds ``wo`` directly. The backward
+and returns ``o [B, S, H * 128]``, which feeds ``wo`` directly. An optional
+``mask_bits`` (``pack_mask_bits`` of a ``[B, S, S]`` keep-mask, such as
+DeepSeek-V3.2's top-k keys) restricts attention further. The backward
 returns dq in q's layout (through the rope), dkv in kv's layout and dk_pe for
 the roped k_pe. Tiles, and fused vs split backward, follow the shape
 (``mla_splash.forward_tiles`` / ``backward_tiles``).
@@ -41,23 +43,29 @@ _V_HEAD_DIM = 128
 
 
 def _jax_mla_fwd(q: jax.Array, kv: jax.Array, k_pe: jax.Array, cos: jax.Array,
-                 sin: jax.Array, segment_ids: jax.Array, scale: float,
+                 sin: jax.Array, segment_ids: jax.Array,
+                 mask_bits: jax.Array | None, scale: float,
                  block_q: int, block_kv: int,
                  heads_per_step: int) -> tuple[jax.Array, jax.Array]:
   return mla_splash.mla_splash_fwd(
-      q, kv, k_pe, cos, sin, segment_ids, scale=scale, block_q=block_q,
-      block_kv=block_kv, heads_per_step=heads_per_step)
+      q, kv, k_pe, cos, sin, segment_ids, scale=scale, mask_bits=mask_bits,
+      block_q=block_q, block_kv=block_kv, heads_per_step=heads_per_step)
 
 
 def _jax_mla_bwd(q: jax.Array, kv: jax.Array, k_pe: jax.Array, cos: jax.Array,
-                 sin: jax.Array, segment_ids: jax.Array, o: jax.Array,
-                 lse: jax.Array, do: jax.Array, scale: float, block_q: int,
-                 block_kv: int, heads_per_step: int,
+                 sin: jax.Array, segment_ids: jax.Array,
+                 mask_bits: jax.Array | None, o: jax.Array, lse: jax.Array,
+                 do: jax.Array, scale: float, block_q: int, block_kv: int,
+                 heads_per_step: int,
                  split: bool) -> tuple[jax.Array, jax.Array, jax.Array]:
   return mla_splash.mla_splash_bwd(
       q, kv, k_pe, cos, sin, segment_ids, o, lse, do, scale=scale,
-      block_q=block_q, block_kv=block_kv, heads_per_step=heads_per_step,
-      split=split)
+      mask_bits=mask_bits, block_q=block_q, block_kv=block_kv,
+      heads_per_step=heads_per_step, split=split)
+
+
+def _jax_pack_mask_bits(mask: jax.Array) -> jax.Array:
+  return mla_splash.pack_mask_bits(mask)
 
 
 mla_attn_op: torch._library.custom_ops.CustomOpDef = pallas.jax_op(
@@ -66,26 +74,29 @@ mla_attn_op: torch._library.custom_ops.CustomOpDef = pallas.jax_op(
 mla_attn_op_backward: torch._library.custom_ops.CustomOpDef = pallas.jax_op(
     "pallas::mla_splash_attn_bwd", _jax_mla_bwd
 )
+pack_mask_bits_op: torch._library.custom_ops.CustomOpDef = pallas.jax_op(
+    "pallas::mla_splash_pack_mask_bits", _jax_pack_mask_bits
+)
 
 def _setup_context(ctx, inputs, output, **kwargs):
   del kwargs
-  q, kv, k_pe, cos, sin, segment_ids, scale = inputs[:7]
+  q, kv, k_pe, cos, sin, segment_ids, mask_bits, scale = inputs[:8]
   o, lse = output
-  ctx.save_for_backward(q, kv, k_pe, cos, sin, segment_ids, o, lse)
+  ctx.save_for_backward(q, kv, k_pe, cos, sin, segment_ids, mask_bits, o, lse)
   ctx.scale = scale
 
 
 def _backward(ctx, grad_o, grad_lse):
   del grad_lse
-  q, kv, k_pe, cos, sin, segment_ids, o, lse = ctx.saved_tensors
+  q, kv, k_pe, cos, sin, segment_ids, mask_bits, o, lse = ctx.saved_tensors
   tiles = mla_splash.backward_tiles(
       q.shape[1], o.shape[-1] // 128, k_pe.shape[-1], q.dtype.itemsize)
   # Pallas ops have no spmd_types rule (as kernels/rms_norm_gated.py).
   with spmd.no_typecheck():
     dq, dkv, dk_pe = mla_attn_op_backward(
-        q, kv, k_pe, cos, sin, segment_ids, o, lse, grad_o.contiguous(),
-        ctx.scale, *tiles)
-  return (dq, dkv, dk_pe) + (None,) * 7
+        q, kv, k_pe, cos, sin, segment_ids, mask_bits, o, lse,
+        grad_o.contiguous(), ctx.scale, *tiles)
+  return (dq, dkv, dk_pe) + (None,) * 8
 
 
 mla_attn_op.register_autograd(_backward, setup_context=_setup_context)
@@ -128,8 +139,8 @@ def _jax_mla_fwd_fp8_output(
     o_q = lax.bitcast_convert_type(o_q, jnp.int8)
     # [B, H, 1, S] -> [B, S, H, 1], quantize_output's scale layout.
     return o_q, jnp.transpose(o_scale, (0, 3, 1, 2)), lse
-  o, lse = _jax_mla_fwd(q, kv, k_pe, cos, sin, segment_ids, scale, block_q,
-                        block_kv, heads_per_step)
+  o, lse = _jax_mla_fwd(q, kv, k_pe, cos, sin, segment_ids, None, scale,
+                        block_q, block_kv, heads_per_step)
   o_q, o_scale = quantize_output(o)
   return o_q, o_scale, lse
 
@@ -150,8 +161,8 @@ def _jax_mla_bwd_fp8_output(
     block_q: int, block_kv: int, heads_per_step: int,
     split: bool) -> tuple[jax.Array, jax.Array, jax.Array]:
   o = dequantize_output(o_q, o_scale, q.dtype)
-  return _jax_mla_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, scale,
-                      block_q, block_kv, heads_per_step, split)
+  return _jax_mla_bwd(q, kv, k_pe, cos, sin, segment_ids, None, o, lse, do,
+                      scale, block_q, block_kv, heads_per_step, split)
 
 
 # The Splash forward with o in e4m3. No autograd (called on detached inputs):
@@ -207,6 +218,16 @@ def rope_pair_tables(
   return cos.view(batch, seq, -1), sin.view(batch, seq, -1)
 
 
+def pack_mask_bits(mask: torch.Tensor) -> torch.Tensor:
+  """``mask_bits`` for ``mla_attention`` from a ``[B, S, S]`` bool keep-mask.
+
+  Every query must keep at least one causal, same-document key; this is not
+  checked, and a query that keeps none gets a meaningless output. Layout:
+  ``mla_splash.pack_mask_bits``.
+  """
+  return pack_mask_bits_op(mask)
+
+
 def mla_attention(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -216,6 +237,7 @@ def mla_attention(
     segment_ids: torch.Tensor,
     *,
     scale: float,
+    mask_bits: torch.Tensor | None = None,
     save_output_fp8: bool = False,
     fused_output_quant: bool = False,
 ) -> torch.Tensor:
@@ -224,6 +246,8 @@ def mla_attention(
   ``fused_output_quant`` (with ``save_output_fp8``): the Splash forward's
   epilogue writes the e4m3 o and its scales, so no BF16 o reaches HBM.
   """
+  if mask_bits is not None and save_output_fp8:
+    raise ValueError("mask_bits needs save_output_fp8=False")
   tiles = mla_splash.forward_tiles(
       q.shape[1], kv.shape[-1] // 256, k_pe.shape[-1])
   q, kv, k_pe, cos, sin, segment_ids = (
@@ -231,7 +255,8 @@ def mla_attention(
   if not save_output_fp8:
     # The region lets a scan body's memory policy keep the output and LSE.
     with annotate_region(ATTENTION_INNER_ATTENTION):
-      o, _ = mla_attn_op(q, kv, k_pe, cos, sin, segment_ids, scale, *tiles)
+      o, _ = mla_attn_op(q, kv, k_pe, cos, sin, segment_ids, mask_bits, scale,
+                         *tiles)
     return o
   # Detached outside the region, so the region saves only the op's outputs
   # (e4m3 o, scales, LSE).
@@ -246,5 +271,6 @@ def mla_attention(
 
 
 __all__ = [
-    "dequantize_output", "mla_attention", "quantize_output", "rope_pair_tables"
+    "dequantize_output", "mla_attention", "pack_mask_bits", "quantize_output",
+    "rope_pair_tables",
 ]

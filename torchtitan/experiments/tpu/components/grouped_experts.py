@@ -1,6 +1,7 @@
 import logging
 import math
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 import torch
 import spmd_types as spmd
@@ -102,6 +103,19 @@ def _native_weight_sharding(
             state_shardings.pop(canonical_name)
         )
     return replace(config, state_shardings=state_shardings)
+
+
+class RoeFusedCombine(NamedTuple):
+    """Metadata for BF16 RoE fused combine + backward gather (`TT_BF16_FUSED_BWD_GATHER=1`)."""
+
+    token_indices: torch.Tensor
+    start_count: torch.Tensor
+    sorted_tokens: torch.Tensor
+    num_out_tokens: int
+    src_rows: torch.Tensor | None = None
+    blocks: torch.Tensor | None = None
+    reduce_block_size: int = 896
+    top_k: int = 8
 
 
 class TpuGroupedExperts(GroupedExperts):
@@ -608,6 +622,7 @@ class TpuGroupedExperts(GroupedExperts):
         pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
         lhs_q_RD: torch.Tensor | None = None,
         lhs_scale_R: torch.Tensor | None = None,
+        bf16_combine: RoeFusedCombine | None = None,
     ) -> torch.Tensor:
         """Run the experts on expert-sorted rows.
 
@@ -619,6 +634,8 @@ class TpuGroupedExperts(GroupedExperts):
         # The Qwen TPU recipe uses Pallas because native torch._grouped_mm mode-2
         # dWeight is incorrect at M=4096. See
         # https://github.com/google-pytorch/torch_tpu/issues/2668.
+        if bf16_combine is not None and not self.use_gmm_v2:
+            raise ValueError("bf16_combine requires use_gmm_v2=True")
         if lhs_q_RD is not None and not self.use_fp8_grouped_mm:
             raise ValueError(
                 "Pre-quantized LHS (lhs_q_RD) requires use_fp8_grouped_mm=True"
@@ -641,6 +658,7 @@ class TpuGroupedExperts(GroupedExperts):
                     f"use_gmm_v2 supports only silu, got {self.activation!r}"
                 )
             from torchtitan.experiments.tpu.kernels.gmm_v2_swiglu import (
+                gmm_v2_swiglu_combine_mlp,
                 gmm_v2_swiglu_mlp,
             )
 
@@ -654,6 +672,36 @@ class TpuGroupedExperts(GroupedExperts):
             else:
                 w1_EKN, w2_EKN, w3_EKN = weights
                 w13_EKN = torch.cat([w1_EKN, w3_EKN], dim=-1)
+            if bf16_combine is not None:
+                if (
+                    row_scale_R is None
+                    or bf16_combine.src_rows is None
+                    or bf16_combine.blocks is None
+                ):
+                    raise ValueError(
+                        "BF16 fused backward gather requires row_scale_R,"
+                        " src_rows, and blocks on RoeFusedCombine."
+                    )
+                if w2_EKN.shape[1] % 128 != 0:
+                    raise ValueError(
+                        "BF16 fused backward gather requires F % 128 == 0,"
+                        f" got w2 shape {tuple(w2_EKN.shape)}."
+                    )
+                return gmm_v2_swiglu_combine_mlp(
+                    x_RD.bfloat16(),
+                    w13_EKN.bfloat16(),
+                    w2_EKN.bfloat16(),
+                    num_tokens_per_expert_E,
+                    row_scale_R,
+                    token_indices=bf16_combine.token_indices,
+                    start_count=bf16_combine.start_count,
+                    src_rows=bf16_combine.src_rows,
+                    tokens=bf16_combine.sorted_tokens,
+                    blocks=bf16_combine.blocks,
+                    num_out_tokens=bf16_combine.num_out_tokens,
+                    top_k=bf16_combine.top_k,
+                    reduce_block_size=bf16_combine.reduce_block_size,
+                ).type_as(x_RD)
             return gmm_v2_swiglu_mlp(
                 x_RD.bfloat16(),
                 w13_EKN.bfloat16(),

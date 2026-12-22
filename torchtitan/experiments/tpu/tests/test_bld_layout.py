@@ -22,8 +22,8 @@ from torchtitan.experiments.tpu.examples.gemma4.model import (
 from torchtitan.models.common import ComplexRoPE
 from torchtitan.models.common import CosSinRoPE
 from torchtitan.models.common.linear import Linear
-from torchtitan.models.llama3 import _build_llama3_layers
-from torchtitan.models.qwen3 import _build_qwen3_layers
+from torchtitan.models.llama3.flavors import _build_llama3_layers
+from torchtitan.models.qwen3.flavors import _build_qwen3_layers
 
 _DIM = 128
 _HEAD_DIM = 32

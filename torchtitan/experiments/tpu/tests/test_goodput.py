@@ -9,12 +9,11 @@ from unittest import mock
 
 from absl.testing import absltest
 from torchtitan.components import checkpointer as checkpointer_lib
-from torchtitan.config.manager import custom_registry
+from torchtitan.experiments.tpu import config_manager
 from torchtitan.experiments.tpu import goodput
 from torchtitan.experiments.tpu.checkpointer.mtc_dcp import MTCCheckpointManager
 from torchtitan.experiments.tpu.goodput import checkpointer as goodput_checkpointer
 from torchtitan.experiments.tpu.goodput import goodput as goodput_module
-import tyro
 
 _GoodputConfig = goodput.GoodputConfig
 
@@ -928,9 +927,9 @@ class CommandLineTest(absltest.TestCase):
     goodput: _GoodputConfig = dataclasses.field(default_factory=_GoodputConfig)
 
   def test_flags(self):
-    config = tyro.cli(
-        self._Config,
-        args=[
+    config = config_manager.apply_cli_overrides(
+        self._Config(),
+        [
             "--goodput.enable-goodput-recording",
             "--goodput.enable-goodput-monitoring",
             "--goodput.job-name=my_run",
@@ -940,7 +939,6 @@ class CommandLineTest(absltest.TestCase):
             "60",
             "300",
         ],
-        registry=custom_registry,
     )
     self.assertTrue(config.goodput.enable_goodput_recording)
     self.assertTrue(config.goodput.enable_goodput_monitoring)
@@ -1048,7 +1046,9 @@ class TrainTeardownTest(_GoodputTestCase):
     with (
         mock.patch.dict(os.environ, {"RANK": "0", "WORLD_SIZE": "1"}),
         mock.patch.object(train_module, "init_logger"),
-        mock.patch.object(train_module, "_fit_rope_to_context"),
+        mock.patch.object(
+            train_module.tpu_job_config_module, "align_model_context_length"
+        ),
         mock.patch.object(train_module, "profiler_workaround"),
         mock.patch.object(workarounds, "raise_dynamo_recompile_limits"),
         mock.patch.object(

@@ -15,7 +15,7 @@ from absl.testing import parameterized
 from torch import nn
 from torchtitan.config import apply_overrides, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.config.manager import ConfigManager
+from torchtitan.experiments.tpu.config_manager import ConfigManager
 from torchtitan.experiments.tpu.components.router import TpuDeepSeekV3Router
 from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
@@ -112,9 +112,7 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
     model_config = registry("debugmodel")
     job_config = _job_config(ep_degree=1, ep_transport="auto")
     reference = copy.deepcopy(model_config)
-    DeepSeekV3Model.Config.update_from_config(
-        reference, config=job_config, **_BATCH_KWARGS
-    )
+    reference.set_sharding_(job_config.parallelism)
 
     model_config.update_from_config(config=job_config, **_BATCH_KWARGS)
 
@@ -148,7 +146,7 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
 
   def test_ep_covers_the_mtp_layers(self):
     model_config = TpuDeepSeekV3Config.from_dsv3(
-        upstream_deepseek_v3.model_registry("debugmodel", num_mtp_layers=1)
+        upstream_deepseek_v3.build_model_config("debugmodel", num_mtp_layers=1)
     )
 
     model_config.update_from_config(

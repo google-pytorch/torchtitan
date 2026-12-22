@@ -130,7 +130,7 @@ def _traced_trainer(
       fwd_bwd, module=model
   )(inputs, labels, torch.tensor(1.0, device=device), {})
   # The traced run enters `get_spmd_context`; no mesh, no typechecking here.
-  trainer.parallel_dims = None
+  trainer.parallelism_context = None
   trainer.config = SimpleNamespace(
       debug=SimpleNamespace(spmd_typechecking=False)
   )
@@ -180,7 +180,7 @@ class MfuBenchmarkTest(absltest.TestCase):
 
   def test_mfu_benchmark_bracket(self) -> None:
     metrics = SimpleNamespace(
-        parallel_dims=SimpleNamespace(non_data_parallel_size=1),
+        parallelism_context=SimpleNamespace(non_data_parallel_size=1),
         num_flops_per_token=2e9,
         gpu_peak_flops=100e12,
         should_log=lambda step: step in (5, 7),

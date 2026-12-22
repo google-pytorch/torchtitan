@@ -8,14 +8,14 @@ import torchtitan.trainer
 
 def parallelize_flux(
     model: nn.Module,
-    parallel_dims: torchtitan.distributed.ParallelDims,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
     job_config: torchtitan.trainer.Trainer.Config,
 ) -> nn.Module:
   """Parallelizes the Flux model based on the provided configuration.
 
   Args:
     model: The nn.Module to be parallelized.
-    parallel_dims: Contains the world mesh and other parallelization dimensions.
+    parallelism_context: Contains the world mesh and other parallelization dimensions.
     job_config: The job configuration.
 
   Returns:
@@ -27,7 +27,7 @@ def parallelize_flux(
       ac_config=job_config.activation_checkpoint,
       compile_config=job_config.compile,
       dump_folder="",
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       parallelism=job_config.parallelism,
       training=job_config.training,
   )

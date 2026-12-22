@@ -393,7 +393,7 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     ):
       parallelize_deepseekv3(
           self._with_loss(sparse=True),
-          parallel_dims=SimpleNamespace(tp_enabled=True),
+          parallelism_context=SimpleNamespace(tp_enabled=True),
           training=None, parallelism=None, compile_config=None,
           ac_config=None, dump_folder="",
       )

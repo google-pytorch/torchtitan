@@ -17,10 +17,7 @@ from torchtitan.models.common.decoder_sharding import (
     set_gqa_attention_sharding,
     set_gqa_inner_attention_local_spmd,
 )
-from torchtitan.models.common.moe_sharding import (
-    set_moe_block_padding_mask_sharding,
-    set_moe_sharding_config,
-)
+from torchtitan.models.common.moe_sharding import set_moe_sharding_config
 from torchtitan.protocols.sharding import ShardingConfig
 
 if TYPE_CHECKING:
@@ -107,28 +104,19 @@ def _set_gemma4_layer_sharding(
 
     # MoE FFN (MoE-enabled layers only)
     if layer_cfg.moe is not None:
-        # The block receives `padding_mask` TP-replicated and hands it to the
-        # MoE, which expects it on its own token layout (TP-sharded under
-        # sequence parallelism). Without this the MoE gets a mask of the wrong
-        # length at TP > 1.
-        set_moe_block_padding_mask_sharding(layer_cfg, enable_sp=enable_sp)
+        # The block hands `padding_mask` to the MoE TP-replicated; the MoE
+        # shards it onto its own token layout itself (upstream #4878).
         set_moe_sharding_config(
             layer_cfg.moe,
             enable_ep=enable_ep,
             enable_sp=enable_sp,
         )
         moe_in_layout = (
-            (
-                dense_sequence_parallel_placement()
-                if enable_sp
-                else dense_activation_placement(tp=spmd.I, cp=spmd.S(0))
-            )
+            dense_sequence_parallel_placement()
             if enable_ep
             else dense_activation_placement(tp=spmd.R, cp=spmd.S(0))
         )
-        moe_norm_weight_tp = (
-            (spmd.R if enable_sp else spmd.I) if enable_ep else spmd.R
-        )
+        moe_norm_weight_tp = spmd.R
         if layer_cfg.moe.pre_feedforward_layernorm_2 is not None:
             layer_cfg.moe.pre_feedforward_layernorm_2.sharding_config = (
                 ShardingConfig(

@@ -13,8 +13,8 @@ and cluster setup.
 ## What EP changes in the recipe
 
 - **Where the experts live.** The 256 routed experts are split across the `ep`
-  ranks of an `(efsdp, ep)` mesh, and each expert's weights are FSDP-sharded
-  across the `efsdp = 16 / ep` ranks of its group. Dense layers stay
+  ranks of an `(edp_shard, ep)` mesh, and each expert's weights are FSDP-sharded
+  across the `edp_shard = 16 / ep` ranks of its group. Dense layers stay
   FSDP-sharded across all 16 ranks. Parameter and optimizer memory per rank
   doesn't change with the EP degree; what changes is that each rank
   all-gathers only its own experts and exchanges tokens instead.
@@ -38,7 +38,7 @@ and cluster setup.
   `backward_partition_mode=by_layer`, and the eager gradient norm (the compiled
   one needs a single mesh).
 - **Topology-aware mesh stays on.** `ParallelDims.build_mesh` registers each
-  mesh axis's logical layout with `spmd_types`, so the `efsdp` and `ep` axes
+  mesh axis's logical layout with `spmd_types`, so the `edp_shard` and `ep` axes
   pass its orthogonality check when `enable_tpu_topo_mesh` reorders the
   devices. `--parallelism.no-enable_tpu_topo_mesh` turns it off.
 - **SparseCore flags.** Collective offload for the EP and expert-FSDP

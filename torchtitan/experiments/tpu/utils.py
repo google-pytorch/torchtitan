@@ -74,7 +74,7 @@ def split_optimizers_by_mesh(
     """Splits each optimizer param group into one group per ``DeviceMesh``.
 
     Under expert parallelism, routed-expert parameters live on an
-    ``(efsdp, ep)`` mesh while dense parameters live on ``(fsdp,)``, and
+    ``(edp_shard, ep)`` mesh while dense parameters live on ``(fsdp,)``, and
     torch_tpu's fused and foreach AdamW need every param group to share one
     mesh. A group whose parameters span several meshes is replaced, in place,
     by one group per mesh, in the order the meshes first appear. Each new group

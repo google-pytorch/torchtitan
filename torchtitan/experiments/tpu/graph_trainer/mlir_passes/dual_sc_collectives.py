@@ -240,7 +240,7 @@ class DualScMeshGroups:
     ep_replica_groups: ``ep``-axis groups of the ``sparse`` mesh as sets of
       partition IDs in the module's (post-remap, default device assignment)
       coordinates, or ``None`` if there is no EP axis.
-    fsdp_group_sizes: ``{efsdp, dp_shard, world}`` sizes (each > 1), used when
+    fsdp_group_sizes: ``{edp_shard, dp_shard, world}`` sizes (each > 1), used when
       ``fsdp_group_sizes_auto`` is set.
     efsdp_group_size: size of the ``efsdp`` axis of the ``sparse`` mesh (the
       expert weight-gradient reduce-scatter's group), or ``None`` if there is
@@ -270,8 +270,8 @@ def _derive_mesh_groups(
   """Derives EP groups and automatic FSDP sizes from TorchTitan's meshes.
 
   Args:
-    global_meshes: ``ParallelDims._global_meshes`` (uses ``"sparse"`` with axes
-      ``(..., "efsdp", "ep")`` and ``"dense"`` with a ``"dp_shard"`` axis).
+    global_meshes: ``ParallelismContext._global_meshes`` (uses ``"sparse"`` with axes
+      ``(..., "edp_shard", "ep")`` and ``"dense"`` with a ``"dp_shard"`` axis).
     rank_to_partition: maps each global rank to its partition ID in the
       coordinates of the module's ``replica_groups``.
 
@@ -291,7 +291,7 @@ def _derive_mesh_groups(
         ep_groups = frozenset(
             frozenset(int(rank_to_partition[r]) for r in row) for row in ep_rows
         )
-      efsdp_rows = _mesh_axis_groups(sparse_mesh, "efsdp")
+      efsdp_rows = _mesh_axis_groups(sparse_mesh, "edp_shard")
       if efsdp_rows and len(efsdp_rows[0]) > 1:
         efsdp_size = len(efsdp_rows[0])
         fsdp_sizes.add(efsdp_size)

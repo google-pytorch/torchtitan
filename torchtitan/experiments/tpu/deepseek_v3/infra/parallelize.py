@@ -6,6 +6,7 @@ import logging
 import torch
 from torch import nn
 import torchtitan.config
+from torchtitan.config.parallelism import ParallelismConfig
 import torchtitan.distributed
 from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
 from torchtitan.experiments.tpu.distributed.spmd_utils import apply_spmd_safe
@@ -21,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 def configure_deepseek_v3_simple_fsdp_shard_dims(
     model: nn.Module,
-    parallel_dims: torchtitan.distributed.ParallelDims,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
 ) -> None:
   """Pick SimpleFSDP shard axes that divide the FSDP degree.
 
@@ -35,12 +36,12 @@ def configure_deepseek_v3_simple_fsdp_shard_dims(
 
   Args:
     model: The model, before ``apply_simple_fsdp``.
-    parallel_dims: Parallel dimensions; FSDP degree is ``dp_shard * cp``.
+    parallelism_context: Parallel dimensions; FSDP degree is ``dp_shard * cp``.
   """
-  fsdp_degree = parallel_dims.dp_shard * parallel_dims.cp
+  fsdp_degree = parallelism_context.dp_shard * parallelism_context.cp
   if fsdp_degree <= 1:
     return
-  configure_qwen_simple_fsdp_shard_dims(model, parallel_dims)
+  configure_qwen_simple_fsdp_shard_dims(model, parallelism_context)
 
   moved = []
   for fqn, module in model.named_modules():
@@ -74,9 +75,9 @@ def configure_deepseek_v3_simple_fsdp_shard_dims(
 def parallelize_deepseekv3(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
     training: torchtitan.config.TrainingConfig,
-    parallelism: torchtitan.config.ParallelismConfig,
+    parallelism: ParallelismConfig,
     compile_config: torchtitan.config.CompileConfig,
     ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointingConfig",
     dump_folder: str,
@@ -92,20 +93,23 @@ def parallelize_deepseekv3(
 
   Args:
     model: The ``DeepSeekV3Model`` to parallelize (may be on meta device).
-    parallel_dims: Parallel dimensions for this run.
-    training: Training config (mixed-precision dtypes).
-    parallelism: Parallelism config; ``use_simple_fsdp`` selects SimpleFSDP
-      instead of FSDP2.
-    compile_config: ``torch.compile`` config.
+    parallelism_context: Distributed mesh / parallelism dimensions (legacy alias).
+    parallelism_context: Distributed mesh / parallelism context.
+    training: Training config.
+    parallelism: Parallelism config.
+    compile_config: Compile config.
     ac_config: Activation checkpointing config.
-    dump_folder: Dump folder for AC debugging artifacts.
-    skip_dp: Skip data parallelism.
-    tpu_compile_mode: One of ``layer``, ``fullgraph`` or ``aot_fx_trace``.
-    **kwargs: Ignored; accepted for signature compatibility with train.py.
+    dump_folder: Output folder for debug dumps.
+    skip_dp: Whether to skip FSDP wrapping (when SimpleFSDP is used instead).
+    tpu_compile_mode: TPU compilation mode ("layer" or "graph").
+    **kwargs: Forwarded to upstream ``parallelize_deepseekv3``.
 
   Returns:
-    The parallelized model.
+    The parallelized ``DeepSeekV3Model``.
   """
+  assert (
+      parallelism_context is not None
+  ), "parallelism_context or parallelism_context must be provided"
   del kwargs  # Unused.
   effective_compile_config = compile_config
   if compile_config.enable and hasattr(model, "layers"):
@@ -119,7 +123,7 @@ def parallelize_deepseekv3(
 
   use_simple_fsdp = parallelism.use_simple_fsdp and not skip_dp
   model.parallelize(
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       training=training,
       parallelism=parallelism,
       compile_config=effective_compile_config,
@@ -130,9 +134,9 @@ def parallelize_deepseekv3(
   if use_simple_fsdp:
     # After upstream has installed its wrappers, before SimpleFSDP picks the
     # parameter shard axes.
-    configure_deepseek_v3_simple_fsdp_shard_dims(model, parallel_dims)
+    configure_deepseek_v3_simple_fsdp_shard_dims(model, parallelism_context)
     model = apply_simple_fsdp(
-        model, parallel_dims=parallel_dims, training=training
+        model, parallelism_context=parallelism_context, training=training
     )
     # Creates process groups, so every rank runs it here, right after sharding.
     for holder in model.modules():

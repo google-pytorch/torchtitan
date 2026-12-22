@@ -1786,8 +1786,27 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     for r in routed_experts:
       self.assertFalse(r.token_dispatcher.ep_quantize_token_all_gather)
       self.assertFalse(r.inner_experts.use_fp8_grouped_mm)
-    self.assertTrue(config.compile.dual_sc_collectives.enabled)
-    self.assertEqual(config.compile.dual_sc_collectives.pin_ops, ("ag",))
+    dual_sc = config.compile.dual_sc_collectives
+    self.assertTrue(dual_sc.enabled)
+    self.assertEqual(dual_sc.pin_ops, ("ag", "efsdp_rs"))
+    self.assertEqual(dual_sc.fsdp_group_sizes, (8, 32, 64, 128, 512))
+    self.assertEqual(dual_sc.min_bytes, 4 * 1024**2)
+    self.assertEqual(dual_sc.layout_pin, "outer")
+    self.assertEqual(
+        config.compile.scan_deferred_grad_reduce,
+        (
+            "moe.routed_experts.inner_experts.w1_EDF",
+            "moe.routed_experts.inner_experts.w2_EFD",
+            "moe.routed_experts.inner_experts.w3_EDF",
+            "attention.wo.weight",
+        ),
+    )
+    self.assertTrue(config.compile.scan_backward_weight_prefetch)
+    self.assertTrue(config.compile.scan_forward_weight_prefetch)
+    self.assertTrue(config.compile.scan_backward_drop_pipeline_ties)
+    self.assertTrue(
+        config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs
+    )
     self.assertEqual(config.env_vars["TT_SCAN_MOE_PIPELINE"], "3")
     self.assertEqual(config.env_vars["TT_MAO_PASS"], "1")
     # Only the SC reduce-scatter latency multiplier is added to the parent's

@@ -1048,9 +1048,10 @@ def _with_bf16_fp32_stack(
   Keeps zero FP8 linear/attention/expert/collective paths while enabling:
   - BF16 packed-q MLA Splash attention and BF16 dense linears.
   - BF16 routed experts via Tokamax ``gmm_v2``/``tgmm_v2`` with fused
-    ``w13_ED2F``, DSV3 tiles, and fused BF16 backward gather.
+    ``w13_ED2F``, DSV3 tiles, fused BF16 backward gather, direct-3D GMM output,
+    and pre-AG 3D token layout.
   - Ring-of-Experts BF16 token AG/RS, 2-MB pure-SC/TC MoE pipelining,
-    2-MB FP32 grad accumulation fusion, and 8 MiB reduce-scatter bucketing.
+    2-MB FP32 grad + TGMM epilogue fusion, and 8 MiB reduce-scatter bucketing.
   - Group-limited routing (8 groups / 4 limited) with 58-layer expert-bias load
     balancing (``load_balance_coeff=1e-3``) and aux loss OFF.
   """
@@ -1101,7 +1102,10 @@ def _with_bf16_fp32_stack(
           "TT_SCAN_NATIVE_AG_DIM": "1",
           "TT_GMM_V2_DSV3_TILES": "1",
           "TT_SCAN_FUSE_FP32_GRAD_ACCUM": "1",
+          "TT_SCAN_FUSE_TGMM_FP32_ACCUM": "1",
           "TT_BF16_FUSED_BWD_GATHER": "1",
+          "TT_BF16_DIRECT_3D_GMM": "1",
+          "TT_BF16_PRE_AG_3D_LAYOUT": "1",
       },
   )
   return config

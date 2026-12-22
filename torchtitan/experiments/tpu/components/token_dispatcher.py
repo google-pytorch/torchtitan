@@ -1698,11 +1698,24 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       with annotate_region(MOE_EP_DISPATCH):
         # With the 3D layout, all-gather the `[T, D // 128, 128]` view: the
         # result is `[G, D // 128, 128]`, the gather kernel's input layout.
-        x_ep = (
-            x_TD.reshape(num_tokens, hidden_dim // 128, 128)
-            if tokens_3d
-            else x_TD
-        )
+        if (
+            tokens_3d
+            and not self.ep_quantize_token_all_gather
+            and os.environ.get("TT_BF16_PRE_AG_3D_LAYOUT", "0") == "1"
+            and num_tokens >= 128
+            and num_tokens % 128 == 0
+        ):
+          from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+              roe_repack_tokens_2d_to_3d,
+          )
+
+          x_ep = roe_repack_tokens_2d_to_3d(x_TD)
+        else:
+          x_ep = (
+              x_TD.reshape(num_tokens, hidden_dim // 128, 128)
+              if tokens_3d
+              else x_TD
+          )
         if self.ep_quantize_token_all_gather:
           # pylint: disable=g-import-not-at-top
           from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
@@ -2996,11 +3009,20 @@ class TpuRoutedExperts(RoutedExperts):
           RoeFusedCombine,
       )
 
+      use_direct_3d = (
+          os.environ.get("TT_BF16_DIRECT_3D_GMM", "0") == "1"
+          and routed_input_RD.shape[1] >= 1024
+          and routed_input_RD.shape[1] % 1024 == 0
+          and not metadata.zero_pad_tail
+      )
       bf16_combine = RoeFusedCombine(
           token_indices=metadata.token_indices_experts_sorted_N,
           start_count=metadata.start_count_2,
           sorted_tokens=metadata.tokens,
           num_out_tokens=metadata.num_global_tokens,
+          gather_block_size=metadata.gather_block_size,
+          dx_tokens=x_all_GD if use_direct_3d else None,
+          fused_bwd_gather=True,
           src_rows=metadata.src_rows,
           blocks=metadata.blocks,
           reduce_block_size=metadata.reduce_block_size,

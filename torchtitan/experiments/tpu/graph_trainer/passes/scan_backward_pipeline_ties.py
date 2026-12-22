@@ -87,15 +87,20 @@ def _is_view(node: fx.Node) -> bool:
     )
 
 
+def _is_gather_repack(node: fx.Node) -> bool:
+    """Pre-all-gather layout repack custom op (e.g. roe_repack_tokens_2d_to_3d)."""
+    return "roe_repack_tokens_2d_to_3d" in str(node.target)
+
+
 def _feeds_all_gather(value: fx.Node) -> bool:
-    """Whether an all-gather reads ``value``, directly or through views."""
+    """Whether an all-gather reads ``value``, directly or through views/repack."""
     stack = [value]
     while stack:
         node = stack.pop()
         for user in node.users:
             if is_all_gather_into_tensor(user) or _is_gathered_tensor(user):
                 return True
-            if _is_view(user):
+            if _is_view(user) or _is_gather_repack(user):
                 stack.append(user)
     return False
 

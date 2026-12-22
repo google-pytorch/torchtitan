@@ -207,6 +207,29 @@ class ScanBackwardPipelineTiesTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "no recomputed MoE pipeline tie"):
       apply_scan_backward_drop_pipeline_ties(traced.gm)
 
+  def test_feeds_all_gather_through_roe_repack(self):
+    from torchtitan.experiments.tpu.graph_trainer.passes.scan_backward_pipeline_ties import (
+        _feeds_all_gather,
+    )
+
+    class _FakeOp:
+      def __init__(self, name):
+        self._name = name
+        self.__name__ = name
+
+      def __call__(self, *args, **kwargs):
+        return args[0]
+
+      def __str__(self):
+        return self._name
+
+    g = torch.fx.Graph()
+    x = g.placeholder("x")
+    repack = g.call_function(_FakeOp("tt_roe::roe_repack_tokens_2d_to_3d"), (x,))
+    ag = g.call_function(_AG, (repack, 1, "group"))
+    g.output(ag)
+    self.assertTrue(_feeds_all_gather(x))
+
 
 if __name__ == "__main__":
   absltest.main()

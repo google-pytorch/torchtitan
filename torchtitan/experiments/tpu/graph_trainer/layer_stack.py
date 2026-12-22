@@ -59,6 +59,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.func import functional_call
+from torch.fx.traceback import annotate
 
 from torchtitan.config import derive
 from torchtitan.experiments.tpu.components.token_dispatcher import (
@@ -71,8 +72,12 @@ from torchtitan.experiments.tpu.components.unflatten_shim import (
     get_unflatten_seq_len,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
+    check_grad_reduce_deferrable,
     gather_like,
     gather_slice,
+    gather_slice_deferred,
+    gathered_shape,
+    pending_grad,
     plan_stacked_gathers,
     reduce_max_like,
     ScanFSDPSpec,
@@ -95,6 +100,11 @@ from torchtitan.models.common.moe import MoE
 from torchtitan.protocols.module import Module
 
 logger = logging.getLogger(__name__)
+
+# FX annotation key on the 2-microbatch MoE pipeline's forward tie barriers,
+# so a graph pass can find their recompute in a backward scan body
+# (`passes/scan_backward_pipeline_ties.py`).
+MOE_PIPELINE_TIE = "moe_pipeline_tie"
 
 def _can_emit_tpu_barrier(t: torch.Tensor) -> bool:
     tpu_mod = getattr(torch, "tpu", None)
@@ -162,9 +172,10 @@ def _pipeline_barrier_tie(
 ) -> tuple[torch.Tensor, ...]:
     if mode <= 0 or len(tensors) < 2:
         return tensors
-    if mode == 1:
-        return _PipelineBarrierFwd.apply(*tensors)
-    return _PipelineBarrierBidirectional.apply(*tensors)
+    with annotate({MOE_PIPELINE_TIE: True}):
+        if mode == 1:
+            return _PipelineBarrierFwd.apply(*tensors)
+        return _PipelineBarrierBidirectional.apply(*tensors)
 
 
 class _PipelineBarrierWithCarrier(torch.autograd.Function):
@@ -233,7 +244,10 @@ def _pipeline_barrier_tie_dispatch(
     if mode <= 0:
         return (x_all, *rest)
     x_q, x_scale, carrier = x_all
-    tied = _PipelineBarrierWithCarrier.apply(mode, carrier, x_q, x_scale, *rest)
+    with annotate({MOE_PIPELINE_TIE: True}):
+        tied = _PipelineBarrierWithCarrier.apply(
+            mode, carrier, x_q, x_scale, *rest
+        )
     return ((tied[1], tied[2], tied[0]), *tied[3:])
 
 
@@ -262,9 +276,10 @@ def _pipeline_barrier_tie_routed(
     ):
         routed, *rest = _pipeline_barrier_tie(mode, routed, *rest)
         return ((routed, *others), *rest)
-    carrier, x_q, x_scale, *rest = _PipelineBarrierWithCarrier.apply(
-        mode, routed, meta.lhs_q_RD, meta.lhs_scale_R, *rest
-    )
+    with annotate({MOE_PIPELINE_TIE: True}):
+        carrier, x_q, x_scale, *rest = _PipelineBarrierWithCarrier.apply(
+            mode, routed, meta.lhs_q_RD, meta.lhs_scale_R, *rest
+        )
     meta = dataclasses.replace(meta, lhs_q_RD=x_q, lhs_scale_R=x_scale)
     return ((carrier, *others[:-1], meta), *rest)
 
@@ -864,6 +879,25 @@ EXPERT_STACK_ATTR = "layer_expert_stacks"
 _EXPERT_STACK_PREFIX = "moe.routed_experts."
 
 
+class _GradToNextLayerRow(torch.autograd.Function):
+    """``stack`` itself, with each row's gradient moved to the next layer's row.
+
+    With a deferred reduction, backward scan step i reduce-scatters layer
+    i+1's gradient into row i (see ``LayerStack._defer_grad_reduce``), so this
+    shifts the incoming gradient one row on. The last row holds layer 0's
+    gradient, reduced after the loop, and wraps to row 0.
+    """
+
+    @staticmethod
+    def forward(ctx, stack):
+        del ctx
+        return stack.view_as(stack)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return torch.roll(grad, shifts=1, dims=0)
+
+
 def _is_expert_stack(name: str) -> bool:
     """Whether per-layer parameter ``name`` is a routed-expert weight."""
     return name.startswith(_EXPERT_STACK_PREFIX)
@@ -1326,11 +1360,13 @@ class StackedLayers(TpuLayerLoop):
         *,
         use_scan: bool,
         save_regions: tuple[str, ...] = (),
+        deferred_grad_reduce: tuple[str, ...] = (),
     ):
         super().__init__(layers)
         self.stacks = stacks
         self.use_scan = use_scan
         self.save_regions = save_regions
+        self.deferred_grad_reduce = deferred_grad_reduce
 
     def forward(self, h: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         for stack in self.stacks:
@@ -1339,6 +1375,7 @@ class StackedLayers(TpuLayerLoop):
                 *args,
                 use_scan=self.use_scan,
                 save_regions=self.save_regions,
+                deferred_grad_reduce=self.deferred_grad_reduce,
                 **kwargs,
             )
         return h
@@ -2071,6 +2108,44 @@ class LayerStack:
 
         return scan_body
 
+    def _defer_grad_reduce(
+        self, xs: dict[str, torch.Tensor], deferred: list[str]
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Size]]:
+        """Sets ``xs`` up to reduce each ``deferred`` gradient one step later.
+
+        A layer's expert gradients finish late in its backward step, and their
+        reduce-scatters then wait at the end of the step: torch's scan autograd
+        writes every reduced gradient in the step that made it. So the body
+        carries them instead, unreduced, as Lineage's backward scan does
+        (``maxtext/experimental/lineage/ops.py:806-815``)::
+
+            forward carry   (h, pending)    pending: zeros, never read
+            backward carry  (dh, d pending) d pending = layer i's gradient
+
+            step i:  w_i     = gather_slice_deferred(shard_i, pending)
+                     h       = layer_i(h, w_i)
+                     pending = pending_grad(shard_i)  # bwd: reduce d pending
+
+        Backward step i therefore reduce-scatters layer i+1's gradient into
+        row i, and ``_GradToNextLayerRow`` shifts it onto row i+1. Layer 0's
+        gradient leaves the loop in the backward carry and is reduced after
+        it, into the last row: that is the initial ``pending``. The first
+        backward step reduce-scatters the zero gradient of the final carry,
+        the price of not peeling a step out of the loop.
+
+        Returns the initial ``pending`` and the gathered shape of each, by
+        per-layer name. Both empty when nothing is deferred.
+        """
+        pending, shapes = {}, {}
+        for name in deferred:
+            key = _mangle(name)
+            spec = self.fsdp_plan.get(key)
+            check_grad_reduce_deferrable(name, spec)
+            xs[key] = _GradToNextLayerRow.apply(xs[key])
+            shapes[name] = gathered_shape(xs[key].shape[1:], spec)
+            pending[name] = pending_grad(xs[key][-1], spec, shapes[name])
+        return pending, shapes
+
     def _row_balancer_state(
         self, slices: dict[str, torch.Tensor]
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
@@ -2120,6 +2195,7 @@ class LayerStack:
         *args,
         use_scan: bool,
         save_regions: tuple[str, ...] = (),
+        deferred_grad_reduce: tuple[str, ...] = (),
         **kwargs,
     ):
         """Run the layers out of the stacks, one at a time or as one ``scan``.
@@ -2151,8 +2227,19 @@ class LayerStack:
         llama3-70b, which does not fit. ``scan`` instead passes this rank's
         *shard* of each stack and gathers one layer inside the body, so only
         one layer is ever whole. See ``scan_fsdp``.
+
+        ``deferred_grad_reduce`` names per-layer parameters whose gradient
+        reduce-scatter runs one backward scan step later; see
+        ``_defer_grad_reduce``. Those this stack does not have are ignored.
         """
         assert self._unregistered and not self._views_attached
+        deferred = [n for n in self.names if n in deferred_grad_reduce]
+        if deferred and (self.period > 1 or not use_scan):
+            raise ValueError(
+                "compile.scan_deferred_grad_reduce needs a scan of layers with "
+                f"period 1; this stack has period {self.period}, use_scan="
+                f"{use_scan}"
+            )
         if self.period > 1:
             return self._run_periodic(
                 h, *args, use_scan=use_scan, save_regions=save_regions, **kwargs
@@ -2269,11 +2356,22 @@ class LayerStack:
                     [layer.get_buffer(name) for layer in self.layers.values()]
                 )
 
+            # Before `scan_body` reads `xs`: this swaps in the deferred stacks.
+            pending, pending_shapes = self._defer_grad_reduce(xs, deferred)
+
             def scan_body(carry, slices):
+                if deferred:
+                    carry, pending = carry
                 # `scan` hands the body row i of every stack, under the same
                 # keys, and `gather_slice` makes each row whole.
                 params = {
-                    name: gather_slice(
+                    name: gather_slice_deferred(
+                        slices[_mangle(name)],
+                        pending[name],
+                        self.fsdp_plan[_mangle(name)],
+                    )
+                    if name in deferred
+                    else gather_slice(
                         slices[_mangle(name)], self.fsdp_plan.get(_mangle(name))
                     )
                     for name in self.names
@@ -2283,6 +2381,21 @@ class LayerStack:
                 row_stats = None
                 if has_load_stats:
                     out, row_stats = out
+                y = _scan_row_y(out, counts, row_stats)
+                if deferred:
+                    # In the backward, reduce-scatter the gradient carried in
+                    # from layer i+1's step, which ran just before.
+                    out = (
+                        out,
+                        {
+                            name: pending_grad(
+                                slices[_mangle(name)],
+                                self.fsdp_plan[_mangle(name)],
+                                pending_shapes[name],
+                            )
+                            for name in deferred
+                        },
+                    )
                 # A `scan` body returns (next_carry, y), and `scan` stacks the y
                 # of every iteration into one `[n_layers, ...]` output. We only
                 # want the last hidden state, which is the carry. Returning `out`
@@ -2291,13 +2404,18 @@ class LayerStack:
                 # thing away. `scan` does not accept a body with no y, so return
                 # a scalar and drop it -- or the row's balancer token counts
                 # and/or EP load stats (see `_scan_row_y`).
-                return out, _scan_row_y(out, counts, row_stats)
+                return out, y
 
             # Opt-in FP8 path: modules that define `scan_prequantize_groups`
             # get their weights quantized per shard and gathered in FP8. With
             # no such module, `prequant` is empty and the body above runs as is.
             prequant = self._plan_prequantized_gathers(template, layer_shapes)
             if prequant:
+                if deferred:
+                    raise ValueError(
+                        "compile.scan_deferred_grad_reduce does not support the "
+                        "FP8 pre-quantized scan body"
+                    )
                 scan_body = self._prequantized_scan_body(
                     body, prequant, has_load_stats=has_load_stats
                 )
@@ -2307,10 +2425,13 @@ class LayerStack:
             # the saved copy is carried out of the loop: the whole memory win
             # gone. See `scan_remat_policy`.
             # The EP mesh window: see `_scan_spmd_mesh_window`.
+            init = (h, pending) if deferred else h
             with _scan_spmd_mesh_window():
                 carry, ys = scan_with_remat_policy(
-                    scan_body, h, xs, frozenset(save_regions)
+                    scan_body, init, xs, frozenset(save_regions)
                 )
+            if deferred:
+                carry, _ = carry
             counts_ys, stats_ys = _split_scan_ys(ys, has_load_stats)
             # Outside the scan, so a plain write to each layer's own counter.
             # Only the forward's counts land here: backward's recompute counts
@@ -2486,6 +2607,7 @@ def _apply_stacked_layers(
     use_scan: bool,
     save_regions: tuple[str, ...] = (),
     segment_lengths: tuple[int, ...] = (),
+    deferred_grad_reduce: tuple[str, ...] = (),
 ) -> None:
     """Stack the decoder layers' weights, and with ``use_scan`` run them as one.
 
@@ -2611,10 +2733,23 @@ def _apply_stacked_layers(
             "its MoE expert counts (if all-reduced) and " if has_moe else "",
             list(save_regions),
         )
+    # Checked here, at build time: a misspelt name would otherwise defer
+    # nothing and look like a run with no effect.
+    stacked_names = {n for stack in stacks for n in stack.names}
+    unknown = set(deferred_grad_reduce) - stacked_names
+    if unknown:
+        raise ValueError(
+            f"compile.scan_deferred_grad_reduce names {sorted(unknown)}, which "
+            f"are not stacked layer parameters; those are {sorted(stacked_names)}"
+        )
     # The container holds the same layer modules, so each stack's `layers`
     # keeps working and is deliberately not repointed at it.
     model.layers = StackedLayers(
-        model.layers, stacks, use_scan=use_scan, save_regions=save_regions
+        model.layers,
+        stacks,
+        use_scan=use_scan,
+        save_regions=save_regions,
+        deferred_grad_reduce=deferred_grad_reduce,
     )
 
 
@@ -2624,6 +2759,7 @@ def _stacked_model_class(
     use_scan: bool,
     save_regions: tuple[str, ...] = (),
     segment_lengths: tuple[int, ...] = (),
+    deferred_grad_reduce: tuple[str, ...] = (),
 ) -> type:
     """Build the ``Stacked<Model>`` subclass that stacks itself on construction.
 
@@ -2632,7 +2768,7 @@ def _stacked_model_class(
     do anything. Its ``__init__`` builds the model as usual and then stacks it.
 
     One class per (config class, ``use_scan``, ``save_regions``,
-    ``segment_lengths``), cached.
+    ``segment_lengths``, ``deferred_grad_reduce``), cached.
     """
     base = tpu_model_class(config_cls)
 
@@ -2643,6 +2779,7 @@ def _stacked_model_class(
             use_scan=use_scan,
             save_regions=save_regions,
             segment_lengths=segment_lengths,
+            deferred_grad_reduce=deferred_grad_reduce,
         )
 
     def parallelize(self, **kwargs):
@@ -2701,6 +2838,7 @@ def with_tpu_stacked_layers(
     use_scan: bool,
     save_regions: tuple[str, ...] = (),
     segment_lengths: tuple[int, ...] = (),
+    deferred_grad_reduce: tuple[str, ...] = (),
 ) -> Decoder.Config:
     """Put ``model_config`` on a model that arrives already stacked.
 
@@ -2715,6 +2853,9 @@ def with_tpu_stacked_layers(
     keeps for backward; see ``scan_remat_policy``. ``segment_lengths`` splits
     the layers into consecutive runs, each stacked and scanned on its own, for
     models whose layers are not all the same shape; empty means one run.
+    ``deferred_grad_reduce`` names per-layer parameters whose gradient
+    reduce-scatter moves to the next backward scan step; see
+    ``LayerStack._defer_grad_reduce``.
 
     Builds on :func:`tpu_model_class`, and has to be applied in the same place
     and for the same reasons; see its docstring.
@@ -2722,6 +2863,10 @@ def with_tpu_stacked_layers(
     return derive(
         model_config,
         _stacked_model_class(
-            type(model_config), use_scan, save_regions, segment_lengths
+            type(model_config),
+            use_scan,
+            save_regions,
+            segment_lengths,
+            deferred_grad_reduce,
         ).Config,
     )

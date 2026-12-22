@@ -684,7 +684,7 @@ class DualScMlirPassTest(unittest.TestCase):
       fsdp_group_sizes = (64, 1024)
       min_bytes = 1048576
       only_bf16 = False
-      pin_ops = ("ag", "ep_rs")
+      pin_ops = ("ag", "ep_rs", "efsdp_rs")
       offload_small_ep_rs = True
       fsdp_group_sizes_auto = True
       layout_pin = "outer"
@@ -698,6 +698,7 @@ class DualScMlirPassTest(unittest.TestCase):
     self.assertTrue(pin_cfg.pin_ag)
     self.assertFalse(pin_cfg.pin_rs)
     self.assertTrue(pin_cfg.pin_ep_rs)
+    self.assertTrue(pin_cfg.pin_efsdp_rs)
     self.assertTrue(pin_cfg.offload_small_ep_rs)
     self.assertTrue(pin_cfg.fsdp_group_sizes_auto)
     self.assertEqual(pin_cfg.layout_pin, "outer")
@@ -741,14 +742,15 @@ def _collective_lines(kind, res, arg, in_ty, out_ty, dim, rows, handle) -> str:
         f"{handle}, type = 1>, replica_groups = {_rg_attr(rows)}, "
         f"use_global_device_ids}}> : ({in_ty}) -> {out_ty}\n"
     )
+  elem = in_ty.rsplit("x", 1)[1].rstrip(">")
   return (
       f'    {res} = "stablehlo.reduce_scatter"({arg}) <{{'
       f"channel_handle = #stablehlo.channel_handle<handle = {handle}, "
       f"type = 1>, replica_groups = {_rg_attr(rows)}, "
       f"scatter_dimension = {dim} : i64, use_global_device_ids}}> ({{\n"
-      "    ^bb0(%x: tensor<bf16>, %y: tensor<bf16>):\n"
-      "      %z = stablehlo.add %x, %y : tensor<bf16>\n"
-      "      stablehlo.return %z : tensor<bf16>\n"
+      f"    ^bb0(%x: tensor<{elem}>, %y: tensor<{elem}>):\n"
+      f"      %z = stablehlo.add %x, %y : tensor<{elem}>\n"
+      f"      stablehlo.return %z : tensor<{elem}>\n"
       f"    }}) : ({in_ty}) -> {out_ty}\n"
   )
 
@@ -861,6 +863,7 @@ class DualScEpEfsdpDisambiguationTest(unittest.TestCase):
         groups.ep_replica_groups, frozenset(frozenset(r) for r in _EP_ROWS)
     )
     self.assertEqual(groups.fsdp_group_sizes, frozenset({16, 256}))
+    self.assertEqual(groups.efsdp_group_size, 16)
 
     # EP groups are expressed in the given partition coordinates.
     shifted = [(r - 1) % 256 for r in range(256)]
@@ -873,6 +876,7 @@ class DualScEpEfsdpDisambiguationTest(unittest.TestCase):
     )
     self.assertIsNone(groups.ep_replica_groups)
     self.assertEqual(groups.fsdp_group_sizes, frozenset({8}))
+    self.assertEqual(groups.efsdp_group_size, 8)
 
     groups = _MOD._derive_mesh_groups({}, list(range(8)))
     self.assertIsNone(groups.ep_replica_groups)
@@ -918,6 +922,86 @@ class DualScEpEfsdpDisambiguationTest(unittest.TestCase):
         mlir, config=cfg_ep_rs, mesh_groups=mesh_groups
     )
     self.assertEqual(_routing(stats), (1, 1, 1, 0))
+
+  def test_pin_efsdp_rs_pins_only_expert_fsdp_reduce_scatter_to_sc1(self):
+    mlir = _module(_EP_EFSDP_OPS)
+    # No FSDP size covers the expert-FSDP groups: efsdp_rs alone sends their
+    # reduce-scatter to SC1. Their all-gather and the EP reduce-scatter stay on
+    # the TensorCore; the EP all-gather goes to SC0 as before.
+    cfg = _MOD.DualScPinConfig(
+        ep_group_size=16,
+        fsdp_group_sizes=frozenset({256}),
+        min_bytes=1024,
+        pin_rs=False,
+        pin_efsdp_rs=True,
+    )
+    mesh_groups = _MOD.DualScMeshGroups(
+        ep_replica_groups=frozenset(frozenset(r) for r in _EP_ROWS),
+        efsdp_group_size=16,
+    )
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir, config=cfg, mesh_groups=mesh_groups
+    )
+    self.assertEqual(_routing(stats), (1, 0, 0, 1))
+    self.assertEqual(
+        {i: c[0] for i, c in _summarize_calls(rewritten).items()},
+        {0: "tt_sc0_ag_0", 3: "tt_sc1_rs_1"},
+    )
+
+    # Without a registered efsdp axis it pins no reduce-scatter.
+    _, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir,
+        config=cfg,
+        mesh_groups=_MOD.DualScMeshGroups(
+            ep_replica_groups=mesh_groups.ep_replica_groups
+        ),
+    )
+    self.assertEqual(_routing(stats), (1, 0, 0, 0))
+
+  def test_pin_efsdp_rs_pins_row_major(self):
+    # A dense weight-gradient reduce-scatter over the efsdp groups is pinned
+    # by efsdp_rs too, like the expert one. Each pinned call is wrapped
+    # row-major so XLA cannot fuse a relayout copy of a column-major gradient
+    # into the SparseCore program (on TPU7x the SC compiler rejects that copy,
+    # e.g. for f32[7168,576]).
+    mlir = _module([
+        # Expert w1 gradient, flattened (local experts * dim, moe_inter_dim).
+        ("rs", "tensor<1024x256xf32>", "tensor<64x256xf32>", 0, _EFSDP_ROWS),
+        # Dense wkv_a gradient (dim, kv_lora_rank + rope_head_dim).
+        ("rs", "tensor<1024x576xf32>", "tensor<64x576xf32>", 0, _EFSDP_ROWS),
+        ("ag", "tensor<64x1024xbf16>", "tensor<1024x1024xbf16>", 0, _EFSDP_ROWS),
+    ])
+    cfg = _MOD.DualScPinConfig(
+        ep_group_size=16,
+        fsdp_group_sizes=frozenset({16}),
+        min_bytes=1024,
+        only_bf16=False,
+        pin_rs=False,
+        pin_efsdp_rs=True,
+    )
+    mesh_groups = _MOD.DualScMeshGroups(
+        ep_replica_groups=frozenset(frozenset(r) for r in _EP_ROWS),
+        efsdp_group_size=16,
+    )
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir, config=cfg, mesh_groups=mesh_groups
+    )
+    self.assertEqual(_routing(stats), (0, 1, 0, 2))
+    self.assertEqual(
+        {i: c[:2] for i, c in _summarize_calls(rewritten).items()},
+        {
+            0: ("tt_sc1_rs_0", True),
+            1: ("tt_sc1_rs_1", True),
+            # All-gathers keep the layout_pin rule (off here).
+            2: ("tt_sc1_ag_2", False),
+        },
+    )
+    self.assertIn(
+        "operand_layouts = [dense<[0, 1]> : tensor<2xindex>], "
+        "result_layouts = [dense<[1, 0]> : tensor<2xindex>]} : "
+        "(tensor<1024x576xf32>) -> tensor<1024x576xf32>",
+        rewritten,
+    )
 
   def test_ep16_efsdp16_without_ep_groups_falls_back_to_size_rule(self):
     mlir = _module(_EP_EFSDP_OPS)

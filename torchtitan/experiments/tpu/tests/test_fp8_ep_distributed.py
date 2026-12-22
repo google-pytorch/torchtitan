@@ -27,7 +27,7 @@ import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
 from torchtitan.config import TrainingConfig
-from torchtitan.distributed import ParallelDims
+from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.simple_fsdp import (
     data_parallel,
     MixedPrecisionPolicy,
@@ -336,7 +336,7 @@ def _run_prequantized_fp8_gather_cases(device, rank, world_size):
     """Tests Case A (EP=1 flattened) and Case B (EP=2, efsdp=4, gather_dim=1)."""
     del rank
     assert world_size == 8
-    import torchtitan.distributed.parallel_dims as parallel_dims_mod  # pylint: disable=g-import-not-at-top
+    import torchtitan.distributed.parallelism_context as parallel_dims_mod  # pylint: disable=g-import-not-at-top
 
     parallel_dims_mod.device_type = device.type
     n_layers, num_experts, d_model, f_dim = 2, 4, 256, 128
@@ -398,8 +398,8 @@ def _run_prequantized_fp8_gather_cases(device, rank, world_size):
     torch.testing.assert_close(s13.cpu(), want_s13.cpu(), rtol=0, atol=0)
     torch.testing.assert_close(q13_3d.cpu().float(), want_q13.cpu().float(), rtol=0, atol=0)
 
-    # --- Case B1: EP=2, efsdp=4, efsdp * ep = 8 > num_experts=4 (divisible) -> flattened 2D gather_dim=0 ---
-    pdims = ParallelDims(
+    # --- Case B1: EP=2, edp_shard=4, edp_shard * ep = 8 > num_experts=4 (divisible) -> flattened 2D gather_dim=0 ---
+    pdims = ParallelismContext(
         dp_replicate=1,
         dp_shard=world_size,
         cp=1,
@@ -429,7 +429,7 @@ def _run_prequantized_fp8_gather_cases(device, rank, world_size):
     model.layers = StackedLayers(nn.ModuleDict(), [stack], use_scan=True)
     sharded = shard_expert_stacks(
         model,
-        parallel_dims=pdims,
+        parallelism_context=pdims,
         training=TrainingConfig(
             mixed_precision_param="bfloat16", mixed_precision_reduce="bfloat16"
         ),
@@ -555,7 +555,7 @@ def _run_prequantized_fp8_gather_cases(device, rank, world_size):
     model_u.layers = StackedLayers(nn.ModuleDict(), [stack_u], use_scan=True)
     assert shard_expert_stacks(
         model_u,
-        parallel_dims=pdims,
+        parallelism_context=pdims,
         training=TrainingConfig(mixed_precision_param="bfloat16", mixed_precision_reduce="bfloat16"),
     )
     assert not holder_u.layer_shapes

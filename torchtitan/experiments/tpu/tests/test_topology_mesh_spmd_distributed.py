@@ -4,7 +4,7 @@
 ``torch.tpu.topology_aware_mesh`` returns, which is not rank order: on a v6e-8
 it is 1,3,2,0,6,5,7,4. spmd_types builds each mesh axis from a process group's
 sorted global ranks, so on such a mesh the axes of a multi-axis mesh, such as
-dp_replicate and dp_shard or efsdp and ep, come out non-orthogonal, or not a
+dp_replicate and dp_shard or edp_shard and ep, come out non-orthogonal, or not a
 grid at all, and entering that mesh raises on some ranks (b/587033846).
 
 The test covers HSDP, TP and CP, and EP alone and combined with HSDP and with
@@ -31,7 +31,7 @@ import torch.multiprocessing as mp  # isort: skip
 import spmd_types as spmd
 # pyformat: enable
 from torchtitan.distributed import fsdp
-from torchtitan.distributed import parallel_dims as parallel_dims_lib
+from torchtitan.distributed import parallelism_context as parallel_dims_lib
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.distributed import distributed
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
@@ -39,7 +39,7 @@ from torchtitan.experiments.tpu.testing import base_distributed_device_test
 
 _NUM_RANKS = 8
 
-# (name, ParallelDims degrees); dp_shard fills the rest of the 8 ranks.
+# (name, ParallelismContext degrees); dp_shard fills the rest of the 8 ranks.
 _CASES = (
     ("hsdp", dict(dp_replicate=2)),
     ("tp2", dict(tp=2)),
@@ -86,27 +86,27 @@ def _check_case(world_size, degrees):
   """Builds the meshes for one case and checks both ways of reading axes."""
   dims = dict(dp_replicate=1, dp_shard=-1, cp=1, tp=1, pp=1, ep=1)
   dims.update(degrees)
-  parallel_dims = parallel_dims_lib.ParallelDims(
+  parallelism_context = parallel_dims_lib.ParallelismContext(
       world_size=world_size, enable_tpu_topo_mesh=True, **dims
   )
-  parallel_dims.build_mesh()
+  parallelism_context.build_mesh()
   # Forward/backward enters the dense mesh, and fully_shard() gets the dense
   # storage mesh for non-expert weights.
-  dense_storage_mesh, _ = fsdp.resolve_fsdp_mesh(parallel_dims)
+  dense_storage_mesh, _ = fsdp.resolve_fsdp_mesh(parallelism_context)
   checks = {
-      "dense_mesh": _run_check(_enter_mesh, parallel_dims.spmd_dense_mesh()),
+      "dense_mesh": _run_check(_enter_mesh, parallelism_context.spmd_dense_mesh()),
       "dense_groups": _run_check(_resolve_groups, dense_storage_mesh),
   }
-  if parallel_dims.ep_enabled:
+  if parallelism_context.ep_enabled:
     # Expert dispatch enters the EP mesh, and fully_shard() gets the expert
     # storage mesh for expert weights.
-    expert_storage_mesh, _ = fsdp.resolve_sparse_fsdp_mesh(parallel_dims)
+    expert_storage_mesh, _ = fsdp.resolve_sparse_fsdp_mesh(parallelism_context)
     checks["sparse_mesh"] = _run_check(
-        _enter_mesh, parallel_dims.spmd_sparse_mesh()
+        _enter_mesh, parallelism_context.spmd_sparse_mesh()
     )
     checks["sparse_groups"] = _run_check(_resolve_groups, expert_storage_mesh)
   return {
-      "world_order": parallel_dims.world_mesh.mesh.flatten().tolist(),
+      "world_order": parallelism_context.world_mesh.mesh.flatten().tolist(),
       "checks": checks,
   }
 

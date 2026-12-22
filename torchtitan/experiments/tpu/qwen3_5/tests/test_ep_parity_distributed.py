@@ -69,7 +69,7 @@ def cpu_reference_config_torch_grouped_mm(cfg):
 _PARITY_ARGS = [
     # TrainerMinimal (used by the parity harness) builds the optimizer
     # without the model's per-mesh param-group split, and foreach AdamW
-    # can't mix the dense (fsdp) and expert (efsdp, ep) meshes in one group;
+    # can't mix the dense (fsdp) and expert (edp_shard, ep) meshes in one group;
     # the per-parameter loop can.
     "--optimizer.implementation=for-loop",
     "--hf_assets_path=tests/assets/tokenizer",
@@ -259,7 +259,7 @@ class EpParityDistributedTest(
 
     Head-parallel GatedDeltaNet CP and CP full attention shard each sequence
     over the CP group, and EP dispatches every rank's token shard over the EP
-    group, which ``ParallelDims`` carves out of ``dp_shard * cp``. On TPU the
+    group, which ``ParallelismContext`` carves out of ``dp_shard * cp``. On TPU the
     run is compiled per block with the Splash kernel (eager TPU CP with
     ``dp_shard > 1`` is unreliable, see ``parallelize_qwen3_5``); on CPU it
     runs eagerly over gloo.

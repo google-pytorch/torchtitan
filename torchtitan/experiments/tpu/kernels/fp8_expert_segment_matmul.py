@@ -102,6 +102,7 @@ def _v2_tile_info(
         tm > m_rows
         or tk > k_dim
         or tn > n_dim
+        or tm % 32 != 0
         or tm % bucket_base != 0
         or tk % 128 != 0
         or tn % 128 != 0
@@ -142,6 +143,10 @@ def fp8_gmm_fwd_quantized(
     """``lhs[M, K] @ rhs[G, K, N]`` per group, on pre-quantized e4m3 operands."""
     num_groups, k_dim, n_dim = rhs_q.shape
     if use_gmm_v2:
+        if interpret:
+            raise NotImplementedError(
+                "FP8 gmm_v2 does not support interpret=True"
+            )
         kwargs: dict[str, object] = dict(
             lhs_scale=lhs_scale,
             preferred_element_type=jnp.dtype(out_dtype),
@@ -227,6 +232,10 @@ def fp8_gmm_bwd_quantized(
     # scale into dY so the forward's raw e4m3 W can be used as is.
     dlhs_dout, dlhs_dout_scale = _quantize(dout_f32 * rhs_scale, BWD_DTYPE, 1)
     if use_gmm_v2:
+        if interpret:
+            raise NotImplementedError(
+                "FP8 gmm_v2/tgmm_v2 backward does not support interpret=True"
+            )
         dlhs_kwargs: dict[str, object] = dict(
             lhs_scale=dlhs_dout_scale,
             preferred_element_type=jnp.dtype(dout.dtype),

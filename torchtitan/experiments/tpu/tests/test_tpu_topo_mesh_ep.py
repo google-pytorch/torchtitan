@@ -19,7 +19,7 @@ from unittest import mock
 from absl.testing import absltest
 import torch
 from torch_tpu._internal.distributed import device_mesh as tpu_device_mesh
-from torchtitan.distributed import parallel_dims as parallel_dims_lib
+from torchtitan.distributed import parallelism_context as parallelism_context_lib
 
 
 def _synth_tpu7x_stubs(
@@ -72,14 +72,14 @@ class TpuTopoMeshEpTest(absltest.TestCase):
       seen["topo_mesh_shape"] = topo_mesh_shape
       raise StopIteration
 
-    pdims = parallel_dims_lib.ParallelDims(**kwargs)
+    pctx = parallelism_context_lib.ParallelismContext(**kwargs)
     with mock.patch.object(
-        parallel_dims_lib,
+        parallelism_context_lib,
         "init_device_mesh",
         side_effect=fake_init_device_mesh,
     ):
       with self.assertRaises(StopIteration):
-        pdims.build_mesh()
+        pctx.build_mesh()
     return seen
 
   def test_build_mesh_passes_sparse_ep_shape_for_single_slice(self):
@@ -92,6 +92,7 @@ class TpuTopoMeshEpTest(absltest.TestCase):
         ep=8,
         world_size=512,
         enable_tpu_topo_mesh=True,
+        enable_tpu_ep_topo_mesh=True,
     )
     self.assertEqual(seen["mesh_shape"], (512,))
     self.assertEqual(seen["topo_mesh_shape"], (64, 8))
@@ -107,6 +108,7 @@ class TpuTopoMeshEpTest(absltest.TestCase):
         ep=8,
         world_size=1024,
         enable_tpu_topo_mesh=True,
+        enable_tpu_ep_topo_mesh=True,
     )
     self.assertEqual(seen["mesh_shape"], (1024,))
     self.assertEqual(seen["topo_mesh_shape"], (2, 64, 8))
@@ -117,12 +119,14 @@ class TpuTopoMeshEpTest(absltest.TestCase):
         dict(ep=8, dp_shard=256, cp=2, tp=1),
         dict(ep=8, dp_shard=256, cp=1, tp=2),
         dict(ep=8, dp_shard=512, cp=1, tp=1, enable_tpu_topo_mesh=False),
+        dict(ep=8, dp_shard=512, cp=1, tp=1, enable_tpu_ep_topo_mesh=False),
     ):
       kwargs = dict(
           dp_replicate=1,
           pp=1,
           world_size=512,
           enable_tpu_topo_mesh=True,
+          enable_tpu_ep_topo_mesh=True,
       )
       kwargs.update(extra)
       seen = self._capture_build_mesh_call(**kwargs)
@@ -279,9 +283,9 @@ class TpuTopoMeshEpTest(absltest.TestCase):
     fake_tpu.topology_aware_mesh = fake_topology_aware_mesh
     with (
         mock.patch.object(torch, "tpu", fake_tpu, create=True),
-        mock.patch.object(parallel_dims_lib, "DeviceMesh", _FakeDeviceMesh),
+        mock.patch.object(parallelism_context_lib, "DeviceMesh", _FakeDeviceMesh),
     ):
-      result = parallel_dims_lib.init_device_mesh(
+      result = parallelism_context_lib.init_device_mesh(
           "tpu",
           (512,),
           mesh_dim_names=("world",),
@@ -295,14 +299,6 @@ class TpuTopoMeshEpTest(absltest.TestCase):
     self.assertTrue(result.preserve_rank_order)
 
   def test_init_device_mesh_warns_and_falls_back_when_multi_axis_fails(self):
-    calls = []
-
-    def fake_topology_aware_mesh(mesh_shape):
-      calls.append(mesh_shape)
-      if len(mesh_shape) > 1:
-        raise ValueError("cannot split physical axes")
-      return torch.arange(512, dtype=torch.int64).reshape(mesh_shape)
-
     class _FakeDeviceMesh:
 
       def __init__(
@@ -318,23 +314,45 @@ class TpuTopoMeshEpTest(absltest.TestCase):
         self.mesh_dim_names = mesh_dim_names
         self.preserve_rank_order = preserve_rank_order
 
-    fake_tpu = mock.MagicMock()
-    fake_tpu.topology_aware_mesh = fake_topology_aware_mesh
-    with (
-        mock.patch.object(torch, "tpu", fake_tpu, create=True),
-        mock.patch.object(parallel_dims_lib, "DeviceMesh", _FakeDeviceMesh),
-        self.assertLogs(parallel_dims_lib.logger, level="WARNING") as cm,
-    ):
-      result = parallel_dims_lib.init_device_mesh(
-          "tpu",
-          (512,),
-          mesh_dim_names=("world",),
-          enable_tpu_topo_mesh=True,
-          topo_mesh_shape=(64, 8),
-      )
-    self.assertEqual(calls, [(64, 8), (512,)])
-    self.assertEqual(tuple(result.mesh.shape), (512,))
-    self.assertTrue(any("falling back" in msg for msg in cm.output))
+    for has_split_arg in (False, True):
+      calls = []
+
+      if has_split_arg:
+
+        def fake_topology_aware_mesh(mesh_shape, allow_split_physical_axes=False):
+          calls.append((mesh_shape, allow_split_physical_axes))
+          if len(mesh_shape) > 1:
+            raise ValueError("unsupported multi-slice layout")
+          return torch.arange(512, dtype=torch.int64).reshape(mesh_shape)
+
+      else:
+
+        def fake_topology_aware_mesh(mesh_shape):
+          calls.append((mesh_shape, None))
+          if len(mesh_shape) > 1:
+            raise ValueError("cannot split physical axes")
+          return torch.arange(512, dtype=torch.int64).reshape(mesh_shape)
+
+      fake_tpu = mock.MagicMock()
+      fake_tpu.topology_aware_mesh = fake_topology_aware_mesh
+      with (
+          self.subTest(has_split_arg=has_split_arg),
+          mock.patch.object(torch, "tpu", fake_tpu, create=True),
+          mock.patch.object(parallelism_context_lib, "DeviceMesh", _FakeDeviceMesh),
+          self.assertLogs(parallelism_context_lib.logger, level="WARNING") as cm,
+      ):
+        result = parallelism_context_lib.init_device_mesh(
+            "tpu",
+            (512,),
+            mesh_dim_names=("world",),
+            enable_tpu_topo_mesh=True,
+            topo_mesh_shape=(64, 8),
+        )
+        expected_first = ((64, 8), True if has_split_arg else None)
+        expected_second = ((512,), False if has_split_arg else None)
+        self.assertEqual(calls, [expected_first, expected_second])
+        self.assertEqual(tuple(result.mesh.shape), (512,))
+        self.assertTrue(any("falling back" in msg for msg in cm.output))
 
 
 if __name__ == "__main__":

@@ -30,7 +30,7 @@ import torchtitan.experiments.tpu.train
 _TRAIN_ARGS = [
     "--module=torchtitan.experiments.tpu.qwen3",
     "--config=qwen3_moe_testmodel",
-    # foreach AdamW can't mix the dense (fsdp) and expert (efsdp, ep) meshes
+    # foreach AdamW can't mix the dense (fsdp) and expert (edp_shard, ep) meshes
     # in one parameter group; the per-parameter loop can.
     "--optimizer.implementation=for-loop",
     "--hf_assets_path=tests/assets/tokenizer",

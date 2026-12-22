@@ -10,10 +10,9 @@ from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.components.optimizer.lr_scheduler import LRSchedulersContainer
 from torchtitan.components.optimizer.optimizer import default_adamw
-from torchtitan.config.configs import (
-    ParallelismConfig,
-    TrainingConfig,
-)
+from torchtitan.config import derive
+from torchtitan.config.configs import TrainingConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
 from torchtitan.distributed.activation_checkpoint import SelectiveAC
 from torchtitan.experiments.tpu import tpu_flags
@@ -24,11 +23,17 @@ from torchtitan.experiments.tpu.components.expert_parallel import (
     enable_expert_parallel,
     tune_expert_parallel,
 )
+from torchtitan.experiments.tpu.components.ffn import (
+    TpuSingleProjPackedFeedForward,
+)
 from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExperts,
     TpuGroupedExpertsConverter,
 )
 from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
+from torchtitan.experiments.tpu.components.remat_regions import (
+    ATTENTION_INDEXER_MASK,
+)
 from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
     TpuRoutedExperts,
@@ -39,6 +44,7 @@ from torchtitan.experiments.tpu.deepseek_v3 import model_registry
 from torchtitan.experiments.tpu.deepseek_v3.mla_attention import (
     TpuMLAAttentionConverter,
 )
+from torchtitan.experiments.tpu.deepseek_v32 import with_indexer
 from torchtitan.experiments.tpu.graph_trainer.config import (
     DualSparseCoreConfig,
     GraphSplitterConfig,
@@ -50,11 +56,13 @@ from torchtitan.experiments.tpu.graph_trainer.deepseek_v3 import (
 from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     TpuGraphTrainer,
 )
+from torchtitan.experiments.tpu.kernels import fp8_linear
 from torchtitan.experiments.tpu.tpu_job_config import (
     LossKernelConfig,
     SplashAttentionKernelConfig,
     TPUConfig,
 )
+from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.deepseek_v3.model import DeepSeekV3Model
 from torchtitan.observability.profiler import Profiler
@@ -597,6 +605,101 @@ def deepseek_v3_671b_fsdp_scan_4x8x8_mla() -> TpuGraphTrainer.Config:
   return config
 
 
+def _add_v32_indexer(config: TpuGraphTrainer.Config) -> None:
+  """Turns a DeepSeek-V3 scan recipe into DeepSeek-V3.2 on the MLA kernel + top-k mask.
+
+  Every layer gets an indexer; each query keeps its ``indexer.topk`` best keys
+  (MaxText ``indexer_topk``), passed to the MLA Splash kernel as a mask
+  (``DeepSeekV32Attention(sparse_attention="mla")``, which calls the kernel
+  itself, so no ``_use_mla_splash_kernel``). No indexer loss, as MaxText's
+  stock V3.2 recipe (``indexer_loss_scaling_factor: 0``).
+
+  The indexer is made cheaper for scan's full recompute: the top-k threshold
+  comes from a bit search instead of a full sort (same mask), and each layer's
+  packed mask (``[B, S, 128]`` int32) is saved for the backward, so the
+  recompute does not re-run the indexer. ``tpu_selective_and_offload`` on scan
+  is ``full_and_scan_offload`` plus that save.
+  """
+  with_indexer(
+      cast(DeepSeekV3Model.Config, config.model),
+      sparse_attention="mla",
+      threshold_search="bits",
+  )
+  config.compile.memory_policy = "tpu_selective_and_offload"
+  config.compile.save_regions = (ATTENTION_INDEXER_MASK,)
+
+
+def deepseek_v32_671b_proxy_scan_mla() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_scan`` (TPU v6e-8) as V3.2 on the MLA kernel + mask."""
+  config = deepseek_v3_671b_proxy_scan()
+  _add_v32_indexer(config)
+  return config
+
+
+def deepseek_v32_671b_fsdp_scan_4x8x8_mla() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x8x8`` as V3.2 on the MLA kernel + mask."""
+  config = deepseek_v3_671b_fsdp_scan_4x8x8()
+  _add_v32_indexer(config)
+  return config
+
+
+def _with_fp8_linears(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
+  """Runs the MLA projections, dense FFNs and shared experts in FP8.
+
+  Each becomes a ``TpuFp8Linear``: e4m3 forward with dynamic row-wise scales,
+  BF16 backward (``kernels/fp8_linear.py``). ``convert_linears`` skips the
+  FFNs' stacked ``[2, F, D]`` w13, so those FFNs become
+  ``TpuSingleProjPackedFeedForward`` with an FP8 w13 over ``[2F, D]`` rows.
+  The backward stays BF16 as #93 picks for Qwen3's attention projections,
+  where quantizing dy cost more than the FP8 GEMM saved; not yet measured at
+  DeepSeek's shapes. The router gate stays BF16: FP8 error there can flip
+  top-k picks, for 0.25% of the FLOPs (``convert_linears`` skips its
+  ``RouterGateLinear`` anyway; listing it keeps the exclusion explicit).
+  lm_head stays BF16: its error lands on the logits, and the fused loss
+  override replaces it as a plain ``Linear.Config``. The routed experts are
+  unchanged.
+  """
+  assert config.model is not None
+  config.model = fp8_linear.convert_linears(
+      config.model,
+      filter_fqns=("router.gate", "lm_head"),
+      fp8_grad_input=False,
+  )
+  for _, ffn, parent, attr in list(config.model.traverse(FeedForward.Config)):
+    if type(ffn) is not FeedForward.Config:
+      continue
+    w13 = ffn.w13
+    fp8_w13 = fp8_linear.TpuFp8Linear.Config(
+        in_features=w13.in_features,
+        out_features=w13.out_features,
+        num_linears=w13.num_linears,
+        param_init=w13.param_init,
+        sharding_config=w13.sharding_config,
+        fp8_grad_input=False,
+    )
+    setattr(
+        parent,
+        attr,
+        derive(ffn, TpuSingleProjPackedFeedForward.Config, w13=fp8_w13),
+    )
+  return config
+
+
+def deepseek_v3_671b_proxy_scan_fp8_linears() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_scan`` with ``_with_fp8_linears``."""
+  return _with_fp8_linears(deepseek_v3_671b_proxy_scan())
+
+
+def deepseek_v3_671b_fsdp_scan_4x4x8_fp8_linears() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x4x8`` with ``_with_fp8_linears``."""
+  return _with_fp8_linears(deepseek_v3_671b_fsdp_scan_4x4x8())
+
+
+def deepseek_v3_671b_fsdp_scan_4x8x8_fp8_linears() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x8x8`` with ``_with_fp8_linears``."""
+  return _with_fp8_linears(deepseek_v3_671b_fsdp_scan_4x8x8())
+
+
 def _deepseek_v3_scan_ep(
     config: TpuGraphTrainer.Config, *, ep_degree: int
 ) -> TpuGraphTrainer.Config:
@@ -689,6 +792,7 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16() -> TpuGraphTrainer.Config:
   config.optimizer.implementation = "fused"
   config.training.num_tokens_per_microbatch_per_dp_rank = 4 * 4096
   config.training.num_tokens_per_train_step = 2048 * 4096
+  config.parallelism.enable_tpu_ep_topo_mesh = True
   tpu = config.tpu_config
   tpu.ep_capacity_factor = 1.5
   tpu.ep_roe_sorted_row_scales = True
@@ -872,6 +976,7 @@ def _with_ep_scan(
 ) -> TpuGraphTrainer.Config:
   """Configures a scanned DeepSeek-V3 recipe for TPU expert parallelism."""
   enable_expert_parallel(config, ep_degree=ep_degree)
+  config.parallelism.enable_tpu_ep_topo_mesh = True
   config.tpu_config.ep_transport = ep_transport
   config.tpu_config.ep_capacity_factor = ep_capacity_factor
   config.tpu_config.ep_token_chunks = num_token_chunks

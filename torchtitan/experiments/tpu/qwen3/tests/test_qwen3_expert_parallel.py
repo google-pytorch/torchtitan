@@ -17,7 +17,8 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
-from torchtitan.config import ParallelismConfig, TrainingConfig
+from torchtitan.config import TrainingConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.manager import ConfigManager
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components import expert_parallel

@@ -31,12 +31,12 @@ class ParallelStrategy(enum.Enum):
 
 
 def _determine_parallel_strategy(
-    parallel_dims: torchtitan.distributed.ParallelDims,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
     train_config: torchtitan.trainer.Trainer.Config | tpu_job_config.TPUTrainerConfig,
 ) -> ParallelStrategy:
   """Determine parallel strategy based on config."""
-  fsdp_enabled = parallel_dims.fsdp_enabled
-  ddp_enabled = parallel_dims.dp_replicate_enabled
+  fsdp_enabled = parallelism_context.fsdp_enabled
+  ddp_enabled = parallelism_context.dp_replicate_enabled
 
   use_simple = False
   amp = True
@@ -60,19 +60,19 @@ def _determine_parallel_strategy(
 
 def parallelize_conformer(
     model: nn.Module,
-    parallel_dims: torchtitan.distributed.ParallelDims,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
     train_config: torchtitan.trainer.Trainer.Config | tpu_job_config.TPUTrainerConfig,
 ) -> nn.Module:
   """Apply parallelism and activation checkpointing to Conformer."""
 
-  if parallel_dims.tp_enabled:
+  if parallelism_context.tp_enabled:
     raise RuntimeError("Tensor Parallelism is not supported for Conformer yet")
 
   # Apply activation checkpointing if enabled
   if train_config.activation_checkpoint is not None:
     apply_ac(model)
 
-  strategy = _determine_parallel_strategy(parallel_dims, train_config)
+  strategy = _determine_parallel_strategy(parallelism_context, train_config)
   logger.info(f"Using parallel strategy: {strategy}")
 
   if strategy == ParallelStrategy.NONE:
@@ -82,9 +82,9 @@ def parallelize_conformer(
   if strategy in (ParallelStrategy.FSDP2, ParallelStrategy.SIMPLEFSDP):
     # The mesh keeps `dp_shard` and `cp` separate, so the shared helper
     # flattens them (the same way `apply_simple_fsdp` does for the LLMs).
-    fsdp_mesh = get_simple_fsdp_mesh(parallel_dims)
-    if parallel_dims.dp_replicate_enabled:
-      dp_replicate_mesh = parallel_dims.get_optional_mesh(
+    fsdp_mesh = get_simple_fsdp_mesh(parallelism_context)
+    if parallelism_context.dp_replicate_enabled:
+      dp_replicate_mesh = parallelism_context.get_optional_mesh(
           "dp_replicate", include_singleton_axes=True
       )
       assert dp_replicate_mesh is not None
@@ -93,13 +93,13 @@ def parallelize_conformer(
     else:
       dp_mesh = fsdp_mesh
       dp_mode = "fully_shard"
-    reshard = not parallel_dims.pp_enabled
+    reshard = not parallelism_context.pp_enabled
   elif strategy in (
       ParallelStrategy.DDP,
       ParallelStrategy.DDP_W_FSDP2,
       ParallelStrategy.DDP_W_SIMPLEFSDP,
   ):
-    dp_mesh = parallel_dims.get_mesh("dp_replicate")
+    dp_mesh = parallelism_context.get_mesh("dp_replicate")
     reshard = False
     dp_mode = "replicate"
   else:

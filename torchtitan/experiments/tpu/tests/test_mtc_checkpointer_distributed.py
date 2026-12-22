@@ -49,6 +49,7 @@ from torchtitan.components.data import dataset as data_dataset
 from torchtitan.components.data import loader as data_loader
 from torchtitan.config import configs as titan_configs
 from torchtitan.config import manager as config_manager
+from torchtitan.config import parallelism as titan_parallelism
 from torchtitan.experiments.tpu import tpu_job_config
 from torchtitan.experiments.tpu.checkpointer import mtc_config
 from torchtitan.experiments.tpu.checkpointer import mtc_dcp
@@ -75,7 +76,7 @@ class _FakeMesh:
 
 
 class _FakeParallelDims:
-  """Minimal ParallelDims stand-in for `derive_mtc_topology`."""
+  """Minimal ParallelismContext stand-in for `derive_mtc_topology`."""
 
   def __init__(
       self,
@@ -244,7 +245,7 @@ def _build_mtc_manager(
     initial_load_path: str = "",
     initial_load_model_only: bool = False,
     exclude_from_loading: list[str] | tuple[str, ...] = (),
-    parallel_dims: Any = None,
+    parallelism_context: Any = None,
     model: torch.nn.Module | None = None,
     optimizers: Any = None,
     lr_schedulers: Any = None,
@@ -278,7 +279,7 @@ def _build_mtc_manager(
           )
       },
       sd_adapter=None,
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       world_size=world_size,
       global_rank=rank,
       local_world_size=lws,
@@ -416,7 +417,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "enable_tpu_topo_mesh=True"):
       tpu_job_config.TPUTrainerConfig(
           model=None,
-          parallelism=titan_configs.ParallelismConfig(
+          parallelism=titan_parallelism.ParallelismConfig(
               data_parallel_replicate_degree=1,
               enable_tpu_topo_mesh=False,
           ),
@@ -428,7 +429,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
 
     cfg = tpu_job_config.TPUTrainerConfig(
         model=None,
-        parallelism=titan_configs.ParallelismConfig(
+        parallelism=titan_parallelism.ParallelismConfig(
             data_parallel_replicate_degree=1,
             enable_tpu_topo_mesh=True,
         ),
@@ -496,7 +497,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
 
     cfg = tpu_job_config.TPUTrainerConfig(
         model=None,
-        parallelism=titan_configs.ParallelismConfig(
+        parallelism=titan_parallelism.ParallelismConfig(
             data_parallel_replicate_degree=1,
             enable_tpu_topo_mesh=True,
         ),
@@ -525,6 +526,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
           model_parts=[_TinyModel()],
           optimizers=_FakeOptimizers(),
           lr_schedulers=_FakeSchedulers(),
+          ema=None,
           states={},
           sd_adapter=None,
       )
@@ -533,7 +535,7 @@ class MTCConfigValidationTest(parameterized.TestCase):
 
     fake_engine = types.SimpleNamespace(
         model_config=None,
-        parallel_dims=pdims,
+        parallelism_context=pdims,
         model_parts=[_TinyModel()],
         optimizers=_FakeOptimizers(),
         lr_schedulers=_FakeSchedulers(),
@@ -571,6 +573,17 @@ class MTCConfigValidationTest(parameterized.TestCase):
     with mtc_dcp.defer_checkpointer_if_mtc(disabled_cfg) as mtc_enabled:
       self.assertFalse(mtc_enabled)
       self.assertIsNotNone(disabled_cfg.checkpointer)
+
+  def test_mtc_init_accepts_ema_kwarg(self):
+    """MTCCheckpointManager.__init__ accepts ema=None and forwards to CheckpointManager."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      mgr = _build_mtc_manager(
+          pathlib.Path(tmpdir), world_size=1, rank=0, local_world_size=1
+      )
+      try:
+        self.assertIsInstance(mgr, mtc_dcp.MTCCheckpointManager)
+      finally:
+        mgr.close()
 
 
 class MTCTopologyTest(parameterized.TestCase):
@@ -736,7 +749,7 @@ class MTCTopologyTest(parameterized.TestCase):
     self.assertEqual(topo.peer_ranks, (0, 4, 6))
 
   def test_dp_replicate_one_uses_dp_one_and_empty_peer_ranks(self) -> None:
-    """Tests dp_replicate=1 and parallel_dims=None topology derivation."""
+    """Tests dp_replicate=1 and parallelism_context=None topology derivation."""
     mesh = torch.arange(16).reshape(1, 1, 16, 1, 1)
     topo = mtc_init.derive_mtc_topology(
         _FakeParallelDims(mesh),
@@ -768,7 +781,7 @@ class MTCTopologyTest(parameterized.TestCase):
     self.assertEqual(topo_h1.node_rank, 0)
     self.assertEqual(topo_h0.node_rank, 1)
 
-    # parallel_dims=None also uses assume-data-parallelism: 1, peer-ranks: [].
+    # parallelism_context=None also uses assume-data-parallelism: 1, peer-ranks: [].
     topo_none = mtc_init.derive_mtc_topology(
         None, world_size=8, global_rank=5, local_world_size=4
     )
@@ -1141,7 +1154,7 @@ class GrainDataLoaderReseedTest(absltest.TestCase):
             max_context_length=8,
             num_tokens_per_microbatch_per_dp_rank=16,
         ),
-        parallelism=titan_configs.ParallelismConfig(
+        parallelism=titan_parallelism.ParallelismConfig(
             data_parallel_replicate_degree=1,
             enable_tpu_topo_mesh=True,
         ),
@@ -1154,7 +1167,7 @@ class GrainDataLoaderReseedTest(absltest.TestCase):
     )
     fake_engine = types.SimpleNamespace(
         model_config=None,
-        parallel_dims=pdims,
+        parallelism_context=pdims,
         model_parts=[_TinyModel()],
         optimizers=_FakeOptimizers(),
         lr_schedulers=_FakeSchedulers(),
@@ -1225,7 +1238,7 @@ def _worker_save_and_restore(
           local_world_size=local_world_size,
           async_mode="async",
           last_save_model_only=True,
-          parallel_dims=pdims,
+          parallelism_context=pdims,
           model=model,
           optimizers=optimizers,
           lr_schedulers=schedulers,
@@ -1304,7 +1317,7 @@ def _worker_save_and_restore(
           world_size=world_size,
           rank=rank,
           local_world_size=local_world_size,
-          parallel_dims=pdims,
+          parallelism_context=pdims,
           model=fresh_model,
           optimizers=fresh_opts,
           lr_schedulers=fresh_sched,
@@ -1369,7 +1382,7 @@ def _worker_error_propagation(
           world_size=world_size,
           rank=rank,
           local_world_size=local_world_size,
-          parallel_dims=pdims,
+          parallelism_context=pdims,
       )
       try:
         try:
@@ -1389,7 +1402,7 @@ def _worker_error_propagation(
           world_size=world_size,
           rank=rank,
           local_world_size=local_world_size,
-          parallel_dims=pdims,
+          parallelism_context=pdims,
       )
       assert not mgr.load()
       if rank == 2:
@@ -1527,7 +1540,7 @@ def _worker_rank0_commit_error_propagates(
             rank=rank,
             local_world_size=local_world_size,
             async_mode=async_mode,
-            parallel_dims=pdims,
+            parallelism_context=pdims,
         )
         assert not mgr.load()
         try:
@@ -1577,7 +1590,7 @@ def _worker_hsdp_dtensor_save_restore_and_mismatch(
           world_size=world_size,
           rank=rank,
           local_world_size=local_world_size,
-          parallel_dims=save_pdims,
+          parallelism_context=save_pdims,
           model=_DTensorTinyModel(save_dt),
           optimizers=_FakeOptimizers(value=5.0),
           lr_schedulers=_FakeSchedulers(last_epoch=3),
@@ -1628,7 +1641,7 @@ def _worker_hsdp_dtensor_save_restore_and_mismatch(
           world_size=world_size,
           rank=rank,
           local_world_size=local_world_size,
-          parallel_dims=restore_pdims,
+          parallelism_context=restore_pdims,
           model=fresh_model,
       )
       assert mgr2.load()
@@ -1644,7 +1657,7 @@ def _worker_hsdp_dtensor_save_restore_and_mismatch(
 
     # Negative restore checks:
     # 1) `[Replicate(), Shard(1)]` mismatch on all ranks.
-    # 2) 1D 4-way `[Shard(0)]` (`parallel_dims=None`) where ranks 1 & 2 lack
+    # 2) 1D 4-way `[Shard(0)]` (`parallelism_context=None`) where ranks 1 & 2 lack
     #    exact saved chunk equality -> all ranks fail without deadlocking.
     # 3) Missing metadata on host 1 only -> host 0 also fails & preserves link.
     mesh_1d = dist_device_mesh.DeviceMesh(
@@ -1698,7 +1711,7 @@ def _worker_hsdp_dtensor_save_restore_and_mismatch(
             world_size=world_size,
             rank=rank,
             local_world_size=local_world_size,
-            parallel_dims=pdims,
+            parallelism_context=pdims,
             model=_DTensorTinyModel(dt_tensor),
         )
         try:

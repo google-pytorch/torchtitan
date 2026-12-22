@@ -130,6 +130,7 @@ from torchtitan.experiments.tpu.overrides.discarded_token_counter import (
     TpuDiscardedTokenCounterMoE,
     TpuDiscardedTokenCounterRouter,
 )
+from torchtitan.experiments.tpu.components.ffn import TpuSingleProjPackedFeedForward
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
 from torchtitan.experiments.tpu.components.qkv import TpuPackedQKVLinear
 from torchtitan.experiments.tpu.deepseek_v3 import (
@@ -139,6 +140,7 @@ from torchtitan.experiments.tpu.deepseek_v3.mla_attention import TpuMLAAttention
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     validate_tpu_context_parallel,
 )
+from torchtitan.experiments.tpu.kernels.fp8_linear import TpuFp8Linear
 from torchtitan.experiments.tpu.qwen3 import config_registry as qwen3_config_registry
 from torchtitan.experiments.tpu.qwen3.config_registry import (
     graph_trainer_qwen3_debugmodel,
@@ -171,6 +173,7 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuRoutedExperts,
 )
 from torchtitan.models.common import ComplexRoPE, Linear
+from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.moe import MoE, MoELoadBalanceAuxLoss
 from torchtitan.models.llama3.config_registry import (
     model_registry as llama3_model_registry,
@@ -1690,7 +1693,10 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     config = deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16()
     parent = deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8()
 
-    self.assertEqual(config.parallelism, parent.parallelism)
+    self.assertEqual(
+        config.parallelism,
+        dataclasses.replace(parent.parallelism, enable_tpu_ep_topo_mesh=True),
+    )
     self.assertEqual(config.compile.scan_segment_lengths, (3, 58))
     self.assertEqual(config.training.mixed_precision_reduce, "float32")
     self.assertEqual(config.optimizer.implementation, "fused")
@@ -1772,6 +1778,63 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertLen(moes, len(model_config.layers) - num_dense_layers)
     for moe in moes:
       self.assertIsInstance(moe, TpuDiscardedTokenCounterMoE.Config)
+
+  @parameterized.named_parameters(
+      ("proxy_v6e8", "deepseek_v3_671b_proxy_scan"),
+      ("full_4x4x8", "deepseek_v3_671b_fsdp_scan_4x4x8"),
+      ("full_4x8x8", "deepseek_v3_671b_fsdp_scan_4x8x8"),
+  )
+  def test_deepseek_v3_671b_scan_fp8_linears_recipes_swap_only_the_linears(
+      self, bf16_recipe: str
+  ) -> None:
+    # MLA projections, dense FFNs and shared experts become FP8 with a BF16
+    # backward; the router gate and lm_head keep their BF16 config types.
+    def linears(recipe: str) -> dict[str, Linear.Config]:
+      config = getattr(deepseek_v3_config_registry, recipe)()
+      assert config.model is not None
+      return {
+          fqn: linear
+          for fqn, linear, _, _ in config.model.traverse(
+              Linear.Config
+          )
+      }
+
+    bf16 = linears(bf16_recipe)
+    fp8 = linears(f"{bf16_recipe}_fp8_linears")
+
+    # Every dense-layer and shared-expert FFN runs its FP8 w13 as one packed
+    # projection (upstream's stacked FeedForward cannot build it).
+    def ffns(recipe: str) -> dict[str, type]:
+      config = getattr(deepseek_v3_config_registry, recipe)()
+      assert config.model is not None
+      return {
+          fqn: type(ffn)
+          for fqn, ffn, _, _ in config.model.traverse(FeedForward.Config)
+      }
+
+    bf16_ffns = ffns(bf16_recipe)
+    fp8_ffns = ffns(f"{bf16_recipe}_fp8_linears")
+    self.assertTrue(any(fqn.endswith(".shared_experts") for fqn in fp8_ffns))
+    self.assertEqual(fp8_ffns.keys(), bf16_ffns.keys())
+    for fqn, ffn_type in fp8_ffns.items():
+      self.assertIs(ffn_type, TpuSingleProjPackedFeedForward.Config, fqn)
+
+    self.assertFalse(
+        any(isinstance(linear, TpuFp8Linear.Config) for linear in bf16.values())
+    )
+    self.assertEqual(fp8.keys(), bf16.keys())
+    for fqn, linear in fp8.items():
+      if fqn == "lm_head" or fqn.endswith(".router.gate"):
+        self.assertIs(type(linear), type(bf16[fqn]), fqn)
+        continue
+      self.assertIsInstance(linear, TpuFp8Linear.Config, fqn)
+      self.assertFalse(linear.fp8_grad_input, fqn)
+      self.assertFalse(linear.fp8_grad_weight, fqn)
+      self.assertEqual(
+          (linear.in_features, linear.out_features),
+          (bf16[fqn].in_features, bf16[fqn].out_features),
+          fqn,
+      )
 
   @parameterized.named_parameters(
       ("proxy_v6e8", "deepseek_v3_671b_proxy_scan_fp8_experts", 1, 3, 32, -1, 1, False),
@@ -1856,6 +1919,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertLen(dispatcher_cfgs, num_moe_layers)
     for d in dispatcher_cfgs:
       self.assertFalse(d.fuse_route_score_backward)
+    self.assertEqual(config.parallelism.enable_tpu_ep_topo_mesh, ep_degree > 1)
     if ep_degree > 1:
       self.assertFalse(config.compile.compile_grad_norm)
       self.assertEqual(
@@ -2750,7 +2814,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         "parallelize",
         side_effect=lambda model, **kwargs: (called_with.append(model) or model),
     ):
-      out = scanned_cls.parallelize(m, parallel_dims=pdims)
+      out = scanned_cls.parallelize(m, parallelism_context=pdims)
     self.assertIs(out, m)
     self.assertEqual(called_with, [m])
     self.assertEqual(getattr(m.tok_embeddings, "_fsdp_shard_dim", None), 1)
@@ -2834,12 +2898,12 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
         tp_enabled=False, cp_enabled=False, pp_enabled=False, ep_enabled=False
     )
     flags.update(enabled)
-    parallel_dims = SimpleNamespace(**flags, dp_shard=8)
+    parallelism_context = SimpleNamespace(**flags, dp_shard=8)
 
     with self.assertRaisesRegex(NotImplementedError, "SimpleFSDP/HSDP only"):
       graph_trainer_parallelize_gemma4(
           model,
-          parallel_dims=parallel_dims,
+          parallelism_context=parallelism_context,
           training=graph_config.training,
           parallelism=graph_config.parallelism,
           compile_config=graph_config.compile,
@@ -2852,7 +2916,7 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
     tied = tpu_gemma4.model_registry("testmodel", enable_weight_tying=True)
     with torch.device("meta"):
       model = tied.build()
-    parallel_dims = SimpleNamespace(
+    parallelism_context = SimpleNamespace(
         tp_enabled=False,
         cp_enabled=False,
         pp_enabled=False,
@@ -2864,7 +2928,7 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "untied Gemma4 model"):
       graph_trainer_parallelize_gemma4(
           model,
-          parallel_dims=parallel_dims,
+          parallelism_context=parallelism_context,
           training=config.training,
           parallelism=config.parallelism,
           compile_config=config.compile,
@@ -3191,7 +3255,7 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
     trainer = SimpleNamespace(
         _ep_drop_stats_enabled=True,
         _ep_drop_stats_L2=torch.tensor([[1, 8], [0, 8]], dtype=torch.int32),
-        parallel_dims=SimpleNamespace(
+        parallelism_context=SimpleNamespace(
             ep_enabled=ep_enabled,
             get_optional_mesh=meshes.__getitem__,
             get_mesh=get_mesh,
@@ -3220,7 +3284,7 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
         _ep_drop_stats_enabled=True,
         _ep_drop_stats_L2=torch.tensor([[0, 8], [0, 8]], dtype=torch.int32),
         _ep_overflow_L=torch.tensor([3, 5], dtype=torch.int32),
-        parallel_dims=SimpleNamespace(
+        parallelism_context=SimpleNamespace(
             ep_enabled=True,
             get_optional_mesh=lambda name: None,
         ),
@@ -3315,7 +3379,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
-    trainer.parallel_dims = None
+    trainer.parallelism_context = None
     for enabled in (False, True):
       with self.subTest(foreach_grad_accum=enabled):
         trainer.config = SimpleNamespace(
@@ -3353,7 +3417,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
       trainer._collect_moe_routing_metrics = False
       trainer._ep_drop_stats_enabled = False
       trainer._ep_load_stats_enabled = False
-      trainer.parallel_dims = None
+      trainer.parallelism_context = None
       trainer.loss_fn = (
           lambda pred, labels, *, global_valid_tokens: pred.sum()
           / global_valid_tokens
@@ -3445,7 +3509,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
     trainer.train_context = contextlib.nullcontext
-    trainer.parallel_dims = None
+    trainer.parallelism_context = None
     trainer.loss_fn = (
         lambda pred, labels, *, global_valid_tokens: pred.sum()
         / global_valid_tokens
@@ -3639,7 +3703,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._traced_step = None
     trainer._graph_runner = None
     trainer._trace_cache = {}
-    trainer.parallel_dims = None
+    trainer.parallelism_context = None
     trainer.config = SimpleNamespace(
         compile=TpuGraphTrainerCompileConfig(
             enable=False,
@@ -3752,7 +3816,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
-    trainer.parallel_dims = None
+    trainer.parallelism_context = None
     trainer.loss_fn = (
         lambda pred, labels, *, global_valid_tokens: pred.sum()
         / global_valid_tokens
@@ -3850,7 +3914,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
-    trainer.parallel_dims = None
+    trainer.parallelism_context = None
     trainer._graph_splitter = SimpleNamespace(enabled=False)
     trainer._prepare_trace_inputs = None
     trainer._prepare_trace_call_inputs = None
@@ -3882,7 +3946,9 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     """With optimizer_compile='in_graph', forward_step registers the optstate buffers before tracing."""
     model = SimpleNamespace(preprocess_inputs=lambda input_dict, **_: (input_dict["input"], (), {}))
     trainer = object.__new__(TpuGraphTrainingEngine)
-    trainer.parallel_dims = SimpleNamespace(pp_enabled=False)
+    trainer.parallelism_context = SimpleNamespace(
+        pp_enabled=False, activate_spmd=contextlib.nullcontext
+    )
     trainer.config = SimpleNamespace(
         compile=SimpleNamespace(mode="aot_fx_trace", precompile_artifact_dir=None),
         training=SimpleNamespace(max_context_length=8),
@@ -3899,6 +3965,56 @@ class ForeachGradAccumulationTest(absltest.TestCase):
       trainer.forward_step(input_dict={"input": torch.zeros(4)}, global_valid_tokens=torch.tensor(1.0))
       self.assertEqual(calls, expected)
 
+  def test_precompiled_fx_trace_list_output_adapts_to_fwd_bwd_outputs(self) -> None:
+    """Precompiled traces return [loss, *grads]; _make_fx_forward_backward_microbatch adapts them."""
+    from unittest.mock import patch
+
+    param = nn.Parameter(torch.ones(2))
+    model = SimpleNamespace(named_parameters=lambda: [("w", param)])
+    trainer = object.__new__(TpuGraphTrainingEngine)
+    trainer.parallelism_context = SimpleNamespace(pp_enabled=False)
+    trainer.config = SimpleNamespace(
+        compile=SimpleNamespace(
+            mode="aot_fx_trace",
+            precompile_artifact_dir="/tmp/unused",
+            foreach_grad_accum=False,
+        ),
+        debug=SimpleNamespace(spmd_typechecking=False),
+        tpu_config=SimpleNamespace(log_required_ep_capacity_factor=False),
+    )
+    trainer.model_parts = [model]
+    trainer._traced_step = object()
+    trainer._trace_cache = {}
+    trainer._ep_drop_stats_enabled = False
+    trainer._ep_load_stats_enabled = False
+    trainer._collect_moe_routing_metrics = False
+    trainer._trace_cache_key = lambda *a: "k"
+    trainer._select_active_trace = lambda k: False
+    trainer._cache_active_trace = lambda k: None
+
+    fake_loss = torch.tensor(2.5)
+    fake_grad = torch.tensor([3.0, 4.0])
+    with (
+        patch("torchtitan.experiments.graph_trainer.make_fx_tracer.run_traced", return_value=lambda *a: [fake_loss, fake_grad]),
+        patch("torchtitan.distributed.utils.get_spmd_context", return_value=contextlib.nullcontext()),
+    ):
+      loss = trainer._make_fx_forward_backward_microbatch(
+          model, torch.zeros(1), torch.zeros(1), torch.tensor(1.0), [param], {}
+      )
+    self.assertEqual(float(loss), 2.5)
+    torch.testing.assert_close(param.grad, fake_grad)
+    self.assertEqual(trainer.last_loss_metrics, {})
+
+    trainer._collect_moe_routing_metrics = True
+    with (
+        patch("torchtitan.experiments.graph_trainer.make_fx_tracer.run_traced", return_value=lambda *a: [fake_loss, fake_grad]),
+        patch("torchtitan.distributed.utils.get_spmd_context", return_value=contextlib.nullcontext()),
+    ):
+      with self.assertRaisesRegex(ValueError, "MoE routing metrics"):
+        trainer._make_fx_forward_backward_microbatch(
+            model, torch.zeros(1), torch.zeros(1), torch.tensor(1.0), [param], {}
+        )
+
   def test_forward_step_leaves_moe_routing_metrics_untouched(self) -> None:
     """With MoE routing metrics on, forward_step neither collects nor writes them back."""
     self.assertEqual(FwdOutputs._fields, ("loss", "loss_metrics"))
@@ -3910,7 +4026,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._collect_moe_routing_metrics = True
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
-    trainer.parallel_dims = None
+    trainer.parallelism_context = None
     trainer._graph_splitter = SimpleNamespace(enabled=False)
     trainer._prepare_trace_inputs = None
     trainer._prepare_trace_call_inputs = None
@@ -3948,7 +4064,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     """A custom loss_fn without a cache_tag would share the default loss's cache slot."""
     trainer = object.__new__(TpuGraphTrainingEngine)
     # pp_enabled makes forward_step stop right after the cache_tag check.
-    trainer.parallel_dims = SimpleNamespace(pp_enabled=True)
+    trainer.parallelism_context = SimpleNamespace(pp_enabled=True)
     trainer.config = SimpleNamespace(compile=SimpleNamespace(mode="aot_fx_trace"))
     kwargs = dict(input_dict={}, global_valid_tokens=torch.tensor(1.0))
 
@@ -4071,7 +4187,7 @@ class InstallTpuParallelizeTest(absltest.TestCase):
       install_tpu_parallelize(model, cfg, tpu_compile_mode="layer")
       self.assertIn("parallelize", model.__dict__)
       out = model.parallelize(
-          parallel_dims=None,
+          parallelism_context=None,
           training=cfg.training,
           parallelism=cfg.parallelism,
           compile_config=cfg.compile,
@@ -4094,7 +4210,7 @@ class InstallTpuParallelizeTest(absltest.TestCase):
     ):
       install_tpu_parallelize(model, cfg, tpu_compile_mode=None)
       out = model.parallelize(
-          parallel_dims=None,
+          parallelism_context=None,
           training=cfg.training,
           parallelism=cfg.parallelism,
           compile_config=cfg.compile,
@@ -4131,7 +4247,7 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
         # Layer 0's worst chunk sends 16 routes to one rank, twice its
         # balanced 8; layer 1's sends 6.
         _ep_load_stats_L2=torch.tensor([[16, 8], [6, 8]], dtype=torch.int32),
-        parallel_dims=SimpleNamespace(
+        parallelism_context=SimpleNamespace(
             ep_enabled=ep_enabled, get_optional_mesh=meshes.__getitem__
         ),
         num_completed_steps=3,
@@ -4168,7 +4284,7 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
     trainer = SimpleNamespace(
         _ep_load_stats_enabled=True,
         _ep_load_stats_L2=torch.tensor([[-1, -1], [6, 8]], dtype=torch.int32),
-        parallel_dims=SimpleNamespace(
+        parallelism_context=SimpleNamespace(
             ep_enabled=False, get_optional_mesh=lambda name: None
         ),
         num_completed_steps=1,

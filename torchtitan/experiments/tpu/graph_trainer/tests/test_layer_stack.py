@@ -3933,6 +3933,116 @@ class CrossLayerMoeScanTest(absltest.TestCase):
                     )
 
     @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_periodic_cross_layer_scan_parity(self):
+        from torchtitan.experiments.tpu.components import scan_backward_patch
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            LAYER_OUTPUT,
+        )
+
+        self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
+        block_a = TestPeriodicMoePipeline._make_generic_moe_block_cls()
+
+        class _BlockB(block_a):
+            def __init__(self, dim: int):
+                super().__init__(dim)
+                self.extra_scale = nn.Parameter(torch.ones(dim))
+
+            def forward(self, x, *args, **kwargs):
+                return super().forward(x * self.extra_scale, *args, **kwargs)
+
+        dim = 8
+        torch.manual_seed(23)
+        layers_ref = nn.ModuleDict(
+            {
+                "0": block_a(dim),
+                "1": _BlockB(dim),
+                "2": block_a(dim),
+                "3": _BlockB(dim),
+            }
+        )
+        layers_test = nn.ModuleDict(
+            {
+                "0": block_a(dim),
+                "1": _BlockB(dim),
+                "2": block_a(dim),
+                "3": _BlockB(dim),
+            }
+        )
+        for blk in (*layers_ref.values(), *layers_test.values()):
+            blk.moe.load_balance_coeff = None
+        layers_test.load_state_dict(layers_ref.state_dict())
+
+        holder_ref = LayerStackHolder()
+        stack_ref = LayerStack(layers_ref, holder_ref)
+        stack_ref.unregister_and_allocate()
+        self.assertEqual(stack_ref.period, 2)
+        self.assertEqual(stack_ref.n_rows, 2)
+
+        holder_test = LayerStackHolder()
+        stack_test = LayerStack(layers_test, holder_test)
+        stack_test.unregister_and_allocate()
+        with torch.no_grad():
+            for _, pref in holder_ref.named_parameters():
+                pref.copy_(torch.randn_like(pref) * 0.1)
+        holder_test.load_state_dict(holder_ref.state_dict())
+
+        x_ref = torch.randn(TOKENS, dim, requires_grad=True)
+        x_test = x_ref.detach().clone().requires_grad_(True)
+        grad_out = torch.randn(TOKENS, dim)
+
+        with (
+            set_unflatten_seq_len(SEQ_LEN),
+            torch._dynamo.config.patch(
+                skip_fwd_side_effects_in_bwd_under_checkpoint=True
+            ),
+            patch.dict(
+                os.environ,
+                {
+                    "TT_SCAN_MOE_PIPELINE": "3",
+                    "TT_SCAN_MOE_CROSS_LAYER": "0",
+                },
+            ),
+        ):
+            torch._dynamo.reset()
+            out_ref = stack_ref.run(
+                x_ref, use_scan=True, save_regions=(LAYER_OUTPUT,)
+            )
+            (out_ref * grad_out).sum().backward()
+
+        with (
+            set_unflatten_seq_len(SEQ_LEN),
+            torch._dynamo.config.patch(
+                skip_fwd_side_effects_in_bwd_under_checkpoint=True
+            ),
+            patch.dict(
+                os.environ,
+                {
+                    "TT_SCAN_MOE_PIPELINE": "3",
+                    "TT_SCAN_MOE_CROSS_LAYER": "1",
+                },
+            ),
+        ):
+            torch._dynamo.reset()
+            out_test = stack_test.run(
+                x_test, use_scan=True, save_regions=(LAYER_OUTPUT,)
+            )
+            (out_test * grad_out).sum().backward()
+
+        torch.testing.assert_close(out_test, out_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(
+            x_test.grad, x_ref.grad, rtol=1e-5, atol=1e-5
+        )
+        for pname, pref in holder_ref.named_parameters():
+            ptest = dict(holder_test.named_parameters())[pname]
+            torch.testing.assert_close(
+                ptest.grad,
+                pref.grad,
+                rtol=1e-5,
+                atol=1e-5,
+                msg=f"grad mismatch on {pname}",
+            )
+
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
     def test_cross_layer_scan_balancer_counts_parity(self):
         from torchtitan.experiments.tpu.components import scan_backward_patch
         from torchtitan.experiments.tpu.components.remat_regions import (

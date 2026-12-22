@@ -9,6 +9,7 @@ from torchtitan.observability import metrics
 from torchtitan.components import optimizer
 from torchtitan.components.optimizer import lr_scheduler
 from torchtitan.config import configs
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import activation_checkpoint
 from torchtitan.experiments.tpu import tpu_job_config
 from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
@@ -65,7 +66,7 @@ def mamba3_2_7b_256k() -> tpu_job_config.TPUTrainerConfig:
           max_context_length=262144,
           steps=1000,
       ),
-      parallelism=configs.ParallelismConfig(expert_parallel_degree=1),
+      parallelism=ParallelismConfig(expert_parallel_degree=1),
       checkpointer=None,
       activation_checkpoint=activation_checkpoint.FullAC.Config(),
   )

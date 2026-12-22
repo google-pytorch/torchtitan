@@ -191,10 +191,13 @@ class QKVLinearKeqV(QKVLinear):
     def forward(  # pyrefly: ignore[bad-override]
         self, x: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        num_tokens = x.shape[0]
         # [T, n_kv_heads * R * head_dim] -> [T, n_kv_heads, R, head_dim]; -1 for
         # n_kv_heads so TP head sharding is handled automatically.
         qk = self.wqkv(x)
+        # Read T from the projection output, not from ``x``: under TP sequence
+        # parallel ``wqkv`` (a ColumnParallelLinear) all-gathers the
+        # token-sharded input, so ``qk`` has more rows than ``x``.
+        num_tokens = qk.shape[0]
         with spmd.local():
             qk = qk.view(num_tokens, -1, self.r_dim, self.head_dim)
             if spmd.is_type_checking():
@@ -495,14 +498,23 @@ class Gemma4MoE(MoE):
         padding_mask_T: torch.Tensor | None = None,
         **router_kwargs,
     ) -> torch.Tensor:
-        # Router receives unnormalized residual x_TD (applies its own scale-free
-        # RMSNorm). It also accumulates ``tokens_per_expert_E`` (upstream d34a13fd).
+        routed_x_TD, routed_padding_mask_T = (
+            self._maybe_shard_routed_branch_inputs_across_tp(
+                x_TD, padding_mask_T
+            )
+        )
+        # Router receives unnormalized residual routed_x_TD (applies its own
+        # scale-free RMSNorm). It also accumulates ``tokens_per_expert_E``
+        # (upstream d34a13fd).
         (
             topk_scores_TK,
             topk_expert_ids_TK,
             routing_map_TE,
         ) = self.router(
-            x_TD, self.expert_bias_E, padding_mask_T=padding_mask_T, **router_kwargs
+            routed_x_TD,
+            self.expert_bias_E,
+            padding_mask_T=routed_padding_mask_T,
+            **router_kwargs,
         )
         num_local_tokens_per_expert_E = (
             routing_map_TE.sum(dim=0)
@@ -510,11 +522,11 @@ class Gemma4MoE(MoE):
             else _tokens_per_expert(topk_expert_ids_TK, self.router.num_experts)
         )
 
-        # Routed experts receive pre_feedforward_layernorm_2(x_TD).
+        # Routed experts receive pre_feedforward_layernorm_2(routed_x_TD).
         x_experts_TD = (
-            self.pre_feedforward_layernorm_2(x_TD)
+            self.pre_feedforward_layernorm_2(routed_x_TD)
             if self.pre_feedforward_layernorm_2 is not None
-            else x_TD
+            else routed_x_TD
         )
         out_TD = self.routed_experts(
             x_experts_TD,
@@ -522,6 +534,7 @@ class Gemma4MoE(MoE):
             topk_expert_ids_TK,
             num_local_tokens_per_expert_E,
         )
+        out_TD = self._maybe_zero_fill_routed_output_to_tp_partial(out_TD)
 
         shared_out_TD = (
             self.shared_experts(x_TD) if self.shared_experts is not None else None
@@ -529,7 +542,7 @@ class Gemma4MoE(MoE):
 
         if shared_out_TD is not None:
             out_TD = out_TD + shared_out_TD
-        return out_TD
+        return self._maybe_all_reduce_moe_output_across_tp(out_TD)
 
 
 class Gemma4TransformerBlock(TransformerBlock):
@@ -618,10 +631,10 @@ class Gemma4Model(Decoder):
     """Gemma4 text decoder model supporting hybrid sliding/global attention and dense/MoE blocks."""
 
     @classmethod
-    def _register_optimizer_hooks(cls, optimizers, model_parts, parallel_dims) -> None:
+    def _register_optimizer_hooks(cls, optimizers, model_parts, parallelism_context) -> None:
         from torchtitan.components.optimizer import register_moe_load_balancing_hook
 
-        register_moe_load_balancing_hook(optimizers, model_parts, parallel_dims)
+        register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
 
     def parallelize(self, **kwargs):
         from .infra.parallelize import parallelize_gemma4
@@ -820,6 +833,8 @@ class Gemma4Model(Decoder):
                         raise ValueError("Expected MoE.Config")
                     experts_hidden_dim = (
                         moe.routed_experts.inner_experts.hidden_dim
+                        if moe.routed_experts.inner_experts is not None
+                        else moe.routed_experts.w13.out_features
                     )
                     forward_weight_flops += (
                         2 * dim * moe.num_experts

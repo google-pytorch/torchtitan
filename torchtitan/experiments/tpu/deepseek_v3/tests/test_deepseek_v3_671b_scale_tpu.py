@@ -59,11 +59,11 @@ def _placed_671b(world: int):
     )
     with torch.device("meta"):
       model = model_config.build()
-    parallel_dims = _FakeParallelDims(mesh, world)
-    configure_deepseek_v3_simple_fsdp_shard_dims(model, parallel_dims)
+    parallelism_context = _FakeParallelDims(mesh, world)
+    configure_deepseek_v3_simple_fsdp_shard_dims(model, parallelism_context)
     yield apply_simple_fsdp(
         model,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         training=TrainingConfig(
             mixed_precision_param="bfloat16", mixed_precision_reduce="float32"
         ),

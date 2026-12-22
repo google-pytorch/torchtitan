@@ -136,6 +136,7 @@ def build_and_swap_native_moe(
             set_routed_moe_sharding_config(
                 moe_config,
                 enable_ep=enable_ep,
+                enable_sp=enable_sp,
             )
             set_sigmoid_gated_feed_forward_sharding_config(
                 shared_experts, enable_sp=enable_sp

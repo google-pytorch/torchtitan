@@ -21,6 +21,7 @@ from torchtitan.experiments.tpu.deepseek_v32.model import (
     INDEXER_TOPK,
     DeepSeekV32Attention,
     Indexer,
+    IndexerLoss,
     SparseAttention,
     ThresholdSearch,
 )
@@ -29,6 +30,7 @@ from torchtitan.models.common.nn_modules import LayerNorm
 
 __all__ = [
     "DeepSeekV32Attention",
+    "IndexerLoss",
     "deepseekv32_configs",
     "indexer_attention",
     "with_indexer",
@@ -53,6 +55,7 @@ def indexer_attention(
     topk: int = INDEXER_TOPK,
     threshold_search: ThresholdSearch = "sort",
     sparse_attention: SparseAttention = "reference",
+    indexer_loss: IndexerLoss.Config | None = None,
 ) -> DeepSeekV32Attention.Config:
   """A V3 MLA config plus a lightning indexer (V3.2's attention).
 
@@ -92,7 +95,7 @@ def indexer_attention(
   )
   return derive(
       attention, DeepSeekV32Attention.Config, indexer=indexer,
-      sparse_attention=sparse_attention,
+      sparse_attention=sparse_attention, indexer_loss=indexer_loss,
   )
 
 
@@ -104,7 +107,8 @@ def with_indexer(
   Args:
     model: A DeepSeek-V3 model config with ``q_lora_rank > 0``; changed in place.
     **indexer_kwargs: ``num_index_heads``, ``index_head_dim``, ``topk``,
-      ``threshold_search``, ``sparse_attention`` of ``indexer_attention``.
+      ``threshold_search``, ``sparse_attention``, ``indexer_loss`` of
+      ``indexer_attention``.
 
   Returns:
     ``model``.

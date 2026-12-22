@@ -12,7 +12,9 @@ from absl.testing import absltest
 import torch
 import torchtitan.experiments.tpu.deepseek_v3 as deepseek_v3_tpu
 import torchtitan.experiments.tpu.deepseek_v32 as deepseek_v32_tpu
+from torchtitan.experiments.tpu.deepseek_v32.model import IndexerLoss
 from torchtitan.experiments.tpu.testing import base_device_test
+from torchtitan.models.common.aux_loss import AuxLoss
 
 # The MLA Splash kernel vs the reference attention, both f32 on TPU. Measured on
 # v6e: worst 5.5e-3 (wkv_a grad) at the default (bf16-pass) matmul precision,
@@ -27,56 +29,104 @@ def _build(config):
   return module
 
 
+def _run(module, device, x, grad_out, positions, segment_ids):
+  """Forward + backward on ``device``: ``(out, dx, grads, module)``."""
+  module = copy.deepcopy(module).to(device)
+  inputs = x.to(device).requires_grad_()
+  out = module(
+      inputs, None, positions=positions.to(device),
+      segment_ids=segment_ids.to(device),
+  )
+  out.backward(grad_out.to(device))
+  grads = {n: p.grad.cpu() for n, p in module.named_parameters()}
+  return out.detach().cpu(), inputs.grad.cpu(), grads, module
+
+
+def _relative_error(actual, expected):
+  return ((actual - expected).abs().max() / expected.abs().max()).item()
+
+
 class DeepSeekV32MlaKernelTest(base_device_test.BaseAcceleratorDeviceTest):
   """``sparse_attention="mla"`` gives the ``"reference"`` path's output and grads."""
 
-  def test_mla_matches_reference(self):
-    device = self.accelerator_device
-    if device.type != "tpu":
+  def setUp(self):
+    super().setUp()
+    if self.accelerator_device.type != "tpu":
       self.skipTest("the MLA Splash kernel runs compiled on TPU only")
+    torch.manual_seed(0)
     # The 671B model's attention (128 heads, Dr 64): the kernel needs Dn = Dv =
     # 128 and Dr in {32, 64, 96, 128}, so testmodel_v32 (Dr 16) does not fit.
     # Top-16 keeps the sequence short and still past topk.
     v3_config = deepseek_v3_tpu.deepseekv3_configs["671B"].layers[0].attention
-    reference_config = deepseek_v32_tpu.indexer_attention(v3_config, topk=16)
-    mla_config = dataclasses.replace(reference_config, sparse_attention="mla")
-    reference = _build(reference_config)
-    mla = _build(mla_config)
-    mla.load_state_dict(reference.state_dict())
+    self.reference_config = deepseek_v32_tpu.indexer_attention(v3_config, topk=16)
+    self.reference = _build(self.reference_config)
     # Two documents, both longer than topk, so both run the top-k mask.
     # 128 tokens: the kernel tiles the sequence in multiples of 128.
     doc_lens = (96, 32)
-    positions = torch.cat([torch.arange(n) for n in doc_lens])
-    segment_ids = torch.cat(
+    self.positions = torch.cat([torch.arange(n) for n in doc_lens])
+    self.segment_ids = torch.cat(
         [torch.full((n,), i) for i, n in enumerate(doc_lens)]
     )
-    x = torch.randn(sum(doc_lens), reference.dim)
-    grad_out = torch.randn(sum(doc_lens), reference.dim)
+    self.x = torch.randn(sum(doc_lens), self.reference.dim)
+    self.grad_out = torch.randn(sum(doc_lens), self.reference.dim)
 
-    def run(module):
-      module = copy.deepcopy(module).to(device)
-      inputs = x.to(device).requires_grad_()
-      out = module(
-          inputs, None, positions=positions.to(device),
-          segment_ids=segment_ids.to(device),
-      )
-      out.backward(grad_out.to(device))
-      grads = {n: p.grad.cpu() for n, p in module.named_parameters()}
-      return out.detach().cpu(), inputs.grad.cpu(), grads
+  def _variant(self, **changes):
+    """This test's layer with config ``changes`` and the reference's weights."""
+    module = _build(dataclasses.replace(self.reference_config, **changes))
+    module.load_state_dict(self.reference.state_dict())
+    return module
 
-    got_out, got_dx, got_grads = run(mla)
-    want_out, want_dx, want_grads = run(reference)
+  def _run(self, module):
+    return _run(
+        module, self.accelerator_device, self.x, self.grad_out, self.positions,
+        self.segment_ids,
+    )
+
+  def test_mla_matches_reference(self):
+    got_out, got_dx, got_grads, _ = self._run(self._variant(sparse_attention="mla"))
+    want_out, want_dx, want_grads, _ = self._run(self.reference)
     named = [("out", got_out, want_out), ("dx", got_dx, want_dx)] + [
         (n, got_grads[n], want_grads[n])
         for n in want_grads
         if not n.startswith("indexer.")
     ]
     for name, actual, expected in named:
-      error = (actual - expected).abs().max() / expected.abs().max()
-      self.assertLess(error.item(), _TOLERANCE, name)
+      self.assertLess(_relative_error(actual, expected), _TOLERANCE, name)
     for name, grad in got_grads.items():
       if name.startswith("indexer."):
         torch.testing.assert_close(grad, torch.zeros_like(grad))
+
+  def test_indexer_loss_on_mla_matches_reference(self):
+    """The kernel path's KL (teacher from the kernel's lse) = the reference path's.
+
+    Also: with the loss on, every non-indexer gradient equals the kernel path's
+    without it, so the loss trains only the indexer.
+    """
+    AuxLoss.set_step_denominator(torch.tensor(float(self.x.shape[0])))
+    self.addCleanup(AuxLoss.set_step_denominator, None)
+    _, _, plain_grads, _ = self._run(self._variant(sparse_attention="mla"))
+    for sparse in (False, True):
+      loss = IndexerLoss.Config(coeff=1.0, sparse=sparse)
+      _, _, got_grads, got = self._run(
+          self._variant(sparse_attention="mla", indexer_loss=loss)
+      )
+      _, _, want_grads, want = self._run(self._variant(indexer_loss=loss))
+      got_kl = got.indexer_loss.instance_acc.item()
+      want_kl = want.indexer_loss.instance_acc.item()
+      kl_error = abs(got_kl - want_kl) / abs(want_kl)
+      # Printed for the PR: the measured gap behind _TOLERANCE.
+      print(f"KL {sparse=}: mla {got_kl:.6f} reference {want_kl:.6f} "
+            f"rel {kl_error:.2e}")
+      self.assertLess(kl_error, _TOLERANCE, f"KL {sparse=}")
+      for name, grad in want_grads.items():
+        if name.startswith("indexer."):
+          error = _relative_error(got_grads[name], grad)
+          print(f"  {name} grad rel {error:.2e}")
+          self.assertLess(error, _TOLERANCE, f"{sparse=} {name}")
+        else:
+          torch.testing.assert_close(
+              got_grads[name], plain_grads[name], msg=f"{sparse=} {name}"
+          )
 
 
 if __name__ == "__main__":

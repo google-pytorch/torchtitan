@@ -1836,17 +1836,14 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
 
     for key in (
         "TT_SCAN_FUSE_FP32_GRAD_ACCUM",
+        "TT_SCAN_FUSE_TGMM_FP32_ACCUM",
         "TT_BF16_FUSED_BWD_GATHER",
+        "TT_BF16_DIRECT_3D_GMM",
+        "TT_BF16_PRE_AG_3D_LAYOUT",
         "TT_GMM_V2_DSV3_TILES",
         "TT_SCAN_NATIVE_AG_DIM",
     ):
       self.assertEqual(config.env_vars.get(key), "1", msg=key)
-    for key in (
-        "TT_SCAN_FUSE_TGMM_FP32_ACCUM",
-        "TT_BF16_DIRECT_3D_GMM",
-        "TT_BF16_PRE_AG_3D_LAYOUT",
-    ):
-      self.assertNotIn(key, config.env_vars, msg=key)
     self.assertEqual(config.env_vars.get("TT_SCAN_MOE_PIPELINE"), "3")
     self.assertEqual(config.env_vars.get("TT_SCAN_MOE_PIPELINE_BARRIERS"), "2")
     self.assertEqual(

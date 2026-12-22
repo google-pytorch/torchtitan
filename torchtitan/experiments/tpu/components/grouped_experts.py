@@ -111,6 +111,9 @@ class RoeFusedCombine(NamedTuple):
     start_count: torch.Tensor
     sorted_tokens: torch.Tensor
     num_out_tokens: int
+    gather_block_size: int
+    dx_tokens: torch.Tensor | None = None
+    fused_bwd_gather: bool = False
     src_rows: torch.Tensor | None = None
     blocks: torch.Tensor | None = None
     reduce_block_size: int = 896
@@ -657,6 +660,7 @@ class TpuGroupedExperts(GroupedExperts):
                     f"use_gmm_v2 supports only silu, got {self.activation!r}"
                 )
             from torchtitan.experiments.tpu.kernels.gmm_v2_swiglu import (
+                gmm_v2_swiglu_combine_dxc_mlp,
                 gmm_v2_swiglu_combine_mlp,
                 gmm_v2_swiglu_mlp,
             )
@@ -686,6 +690,24 @@ class TpuGroupedExperts(GroupedExperts):
                         "BF16 fused backward gather requires F % 128 == 0,"
                         f" got w2 shape {tuple(w2_EKN.shape)}."
                     )
+                if bf16_combine.dx_tokens is not None:
+                    return gmm_v2_swiglu_combine_dxc_mlp(
+                        bf16_combine.dx_tokens.bfloat16(),
+                        w13_EKN.bfloat16(),
+                        w2_EKN.bfloat16(),
+                        num_tokens_per_expert_E,
+                        row_scale_R,
+                        token_indices=bf16_combine.token_indices,
+                        start_count=bf16_combine.start_count,
+                        src_rows=bf16_combine.src_rows,
+                        tokens=bf16_combine.sorted_tokens,
+                        blocks=bf16_combine.blocks,
+                        cap=x_RD.shape[0],
+                        gather_block_size=bf16_combine.gather_block_size,
+                        num_out_tokens=bf16_combine.num_out_tokens,
+                        top_k=bf16_combine.top_k,
+                        reduce_block_size=bf16_combine.reduce_block_size,
+                    ).type_as(x_RD)
                 return gmm_v2_swiglu_combine_mlp(
                     x_RD.bfloat16(),
                     w13_EKN.bfloat16(),

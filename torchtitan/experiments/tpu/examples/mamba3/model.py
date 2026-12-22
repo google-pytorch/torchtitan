@@ -280,8 +280,8 @@ class Mamba3LM(_BaseModel):
   def verify_module_protocol(self) -> None:
     pass
 
-  def _apply_fsdp(self, *, parallel_dims, training, parallelism) -> None:
-    del parallel_dims, training, parallelism
+  def _apply_fsdp(self, **kwargs) -> None:
+    del kwargs  # parallelism_context / parallelism_context, training, parallelism
 
   def parallelize(self, **kwargs):
     from .parallelize import parallelize_mamba3

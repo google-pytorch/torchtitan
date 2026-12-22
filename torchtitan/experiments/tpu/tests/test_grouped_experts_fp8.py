@@ -155,8 +155,8 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     )
     seen = {}
 
-    def fake_distribute(module, parallel_dims):
-      del parallel_dims
+    def fake_distribute(module, parallelism_context):
+      del parallelism_context
       seen["states"] = dict(module._sharding_config.state_shardings)
 
     with mock.patch.object(
@@ -207,6 +207,17 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     self.assertEqual(seen["rows"], 512)
     with self.assertRaisesRegex(ValueError, "use_gmm_v2"):
       TpuGroupedExperts(_fp8_experts_config(use_gmm_v2=True))
+    with self.assertRaisesRegex(ValueError, "fp8_use_gmm_v2"):
+      TpuGroupedExperts(
+          TpuGroupedExperts.Config(
+              dim=256,
+              hidden_dim=128,
+              num_experts=4,
+              use_pallas_grouped_mm=True,
+              use_fp8_grouped_mm=False,
+              fp8_use_gmm_v2=True,
+          )
+      )
 
   def test_quantize_token_all_gather_config_and_pre_lhs_padding(self):
     from dataclasses import dataclass
@@ -397,8 +408,21 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     self.assertEqual(info.lhs_buffer_count, 2)
     self.assertEqual(info.rhs_buffer_count, 2)
 
-    # Bad explicit tile (tm > m_rows or non-128-multiple tk) warns with shape.
-    for bad_tiling in ((512, 512, 512), (128, 100, 256)):
+    # Valid sub-128 multiple of 32 (size_lhs_sublane=32) is accepted too.
+    with mock.patch.object(fp8.logger, "warning") as warning:
+      info_64 = fp8._v2_tile_info((64, 512, 512), 512, 1024, 1024)
+    warning.assert_not_called()
+    self.assertIsNotNone(info_64)
+    self.assertEqual(info_64.bucket_base, 64)
+
+    # Bad explicit tile (tm > m_rows, non-32-multiple tm <= 128, or
+    # non-128-multiple tk) warns with shape.
+    for bad_tiling in (
+        (512, 512, 512),
+        (16, 256, 256),
+        (48, 256, 256),
+        (128, 100, 256),
+    ):
       with mock.patch.object(fp8.logger, "warning") as warning:
         self.assertIsNone(fp8._v2_tile_info(bad_tiling, 256, 1024, 1024))
       self.assertEqual(warning.call_count, 1)

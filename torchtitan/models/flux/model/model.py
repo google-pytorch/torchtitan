@@ -11,14 +11,11 @@ from typing import Any, cast, Self
 import spmd_types as spmd
 import torch
 from torch import nn, Tensor
-from torchtitan.config import (
-    CompileConfig,
-    ParallelismConfig,
-    TORCH_DTYPE_MAP,
-    TrainingConfig,
-)
+from torchtitan.config import CompileConfig, TORCH_DTYPE_MAP, TrainingConfig
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed import context_parallel
 from torchtitan.distributed.activation_checkpoint import ActivationCheckpointingConfig
-from torchtitan.distributed.parallel_dims import ParallelDims
+from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.distributed.spmd_types import annotate_replicated_parameters
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.flux.model.autoencoder import AutoEncoder
@@ -33,7 +30,10 @@ from torchtitan.models.flux.model.layers import (
     SingleStreamBlock,
     timestep_embedding,
 )
-from torchtitan.models.flux.sharding import annotate_flux_forward_inputs
+from torchtitan.models.flux.sharding import (
+    annotate_flux_forward_inputs,
+    flux_input_sharding,
+)
 from torchtitan.models.flux.utils import (
     create_position_encoding_for_latents,
     pack_latents,
@@ -192,7 +192,7 @@ class FluxModel(BaseModel):
     def parallelize(
         self,
         *,
-        parallel_dims: ParallelDims,
+        parallelism_context: ParallelismContext,
         training: TrainingConfig,
         parallelism: ParallelismConfig,
         compile_config: CompileConfig | None,
@@ -201,9 +201,7 @@ class FluxModel(BaseModel):
         skip_dp: bool = False,
     ) -> Self:
         """Apply Flux's AC-before-SPMD parallelization lifecycle."""
-        from torchtitan.distributed.utils import get_spmd_context
-
-        with get_spmd_context(parallel_dims=parallel_dims):
+        with parallelism_context.activate_spmd():
             if ac_config is not None:
                 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
                     checkpoint_wrapper,
@@ -241,8 +239,8 @@ class FluxModel(BaseModel):
                         )
                 logger.info("Applied full activation checkpointing to the model")
 
-            self._parallelize(parallel_dims)
-            annotate_replicated_parameters(self, parallel_dims)
+            self._parallelize(parallelism_context)
+            annotate_replicated_parameters(self, parallelism_context)
 
             if compile_config is not None and "model" in compile_config.components:
                 # Fork divergence from upstream pytorch/torchtitan: torch_tpu
@@ -269,10 +267,10 @@ class FluxModel(BaseModel):
                         MixedPrecisionPolicy as SimpleFSDPMixedPrecisionPolicy,
                     )
 
-                    dp_mesh, _ = resolve_fsdp_mesh(parallel_dims)
+                    dp_mesh, _ = resolve_fsdp_mesh(parallelism_context)
                     dp_mode = (
                         "hybrid_shard"
-                        if parallel_dims.dp_replicate_enabled
+                        if parallelism_context.dp_replicate_enabled
                         else "fully_shard"
                     )
                     mp_policy = SimpleFSDPMixedPrecisionPolicy(
@@ -288,7 +286,7 @@ class FluxModel(BaseModel):
                     logger.info(f"Applied SimpleFSDP ({dp_mode}) to the model")
                     return model  # type: ignore[return-value]
                 self._apply_fsdp(
-                    parallel_dims=parallel_dims,
+                    parallelism_context=parallelism_context,
                     training=training,
                     parallelism=parallelism,
                 )
@@ -298,7 +296,7 @@ class FluxModel(BaseModel):
     def _apply_fsdp(
         self,
         *,
-        parallel_dims: ParallelDims,
+        parallelism_context: ParallelismContext,
         training: TrainingConfig,
         parallelism: ParallelismConfig,
     ) -> None:
@@ -314,7 +312,7 @@ class FluxModel(BaseModel):
             resolve_fsdp_mesh,
         )
 
-        dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallel_dims)
+        dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
         fsdp_config: dict[str, Any] = {
             "mesh": dp_mesh,
             "mp_policy": MixedPrecisionPolicy(
@@ -338,16 +336,16 @@ class FluxModel(BaseModel):
 
     def preprocess_inputs(
         self,
-        input_dict: dict[str, torch.Tensor],
+        input_dict: dict[str, Any],
         *,
-        parallel_dims: ParallelDims,
+        parallelism_context: ParallelismContext,
         parallelism: ParallelismConfig,
         max_num_documents: int | None = None,
         max_context_length: int | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
         """Encode a raw image-text batch and prepare flow-matching inputs."""
-        del parallelism, max_num_documents, max_context_length
+        del max_num_documents, max_context_length
         autoencoder = cast(AutoEncoder | None, kwargs["autoencoder"])
         clip_encoder = cast(FluxEmbedder | None, kwargs["clip_encoder"])
         t5_encoder = cast(FluxEmbedder | None, kwargs["t5_encoder"])
@@ -392,22 +390,41 @@ class FluxModel(BaseModel):
             latents = pack_latents(latents)
             target = pack_latents(noise - image_encodings)
 
-        if parallel_dims.cp_enabled:
-            from torchtitan.distributed.context_parallel import cp_shard
-
-            (
-                latents,
-                latent_pos_enc,
-                t5_encodings,
-                text_pos_enc,
-                target,
-            ), _ = cp_shard(
-                parallel_dims.get_mesh("cp"),
-                (latents, latent_pos_enc, t5_encodings, text_pos_enc, target),
-                None,
-                load_balancer_type=None,
-                input_seq_dims=1,
+        if parallelism_context.cp_enabled:
+            cp_inputs = {
+                "img": latents,
+                "img_ids": latent_pos_enc,
+                "txt": t5_encodings,
+                "txt_ids": text_pos_enc,
+                "target": target,
+            }
+            input_sharding = flux_input_sharding()
+            load_balancer_config = parallelism.context_parallel_load_balancer
+            load_balancer = (
+                load_balancer_config.build(
+                    seq_len=context_parallel.get_cp_input_seq_len(
+                        cp_inputs, input_shardings=input_sharding
+                    ),
+                    attention_metadata=None,
+                )
+                if load_balancer_config is not None
+                else None
             )
+            permutation = (
+                load_balancer.generate_permutation()
+                if load_balancer is not None
+                else None
+            )
+            cp_inputs = context_parallel.shard_tensors(
+                cp_inputs,
+                input_shardings=input_sharding,
+                permutation=permutation,
+            )
+            latents = cp_inputs["img"]
+            latent_pos_enc = cp_inputs["img_ids"]
+            t5_encodings = cp_inputs["txt"]
+            text_pos_enc = cp_inputs["txt_ids"]
+            target = cp_inputs["target"]
 
         return (
             latents,

@@ -9,7 +9,7 @@ target TPU7x, add TPU7x flags (``_TPU7X_FLAGS``).
 """
 
 from torchtitan.components.optimizer.optimizer import default_adamw
-from torchtitan.config.configs import ParallelismConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader

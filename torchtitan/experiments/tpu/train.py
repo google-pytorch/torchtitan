@@ -98,7 +98,7 @@ class TpuTrainingEngine(TrainingEngine):
       )
       self._materialize_forward_before_backward = (
           config.compile.materialize_forward_before_backward
-          and not self.parallel_dims.pp_enabled
+          and not self.parallelism_context.pp_enabled
       )
 
   def _build_model(self) -> BaseModel:
@@ -197,7 +197,7 @@ class TpuTrainingEngine(TrainingEngine):
 
     assert len(self.model_parts) == 1
     with dist_utils.get_spmd_context(
-        parallel_dims=self.parallel_dims,
+        parallelism_context=self.parallelism_context,
         spmd_typechecking=self.config.debug.spmd_typechecking,
     ):
       pred = self.model_parts[0](inputs, **model_kwargs)
@@ -367,7 +367,7 @@ def start_trainer(
   workarounds.raise_dynamo_recompile_limits(train_config.model)
   profiler_workaround.init(train_config)
 
-  # Reject a replicate degree that would straddle DCN, before ParallelDims is
+  # Reject a replicate degree that would straddle DCN, before ParallelismContext is
   # built from this config. No-op on a single slice.
   cloud_distributed_utils.maybe_validate_multislice_parallelism(
       train_config.parallelism

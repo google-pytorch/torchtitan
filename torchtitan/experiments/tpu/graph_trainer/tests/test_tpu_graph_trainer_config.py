@@ -2206,11 +2206,11 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
   ) -> None:
     """Verifies recipe overrides keep attention layers patch-eligible."""
     cfg = recipe()
-    cfg.model_spec.model.layers = cfg.model_spec.model.layers[:2]
+    cfg.model.layers = cfg.model.layers[:2]
     apply_tpu_graph_trainer_model_transforms(cfg)
     apply_overrides(cfg.override, cfg)
     with torch.device("meta"):
-      model = cfg.model_spec.model.build()
+      model = cfg.model.build()
     self.assertEqual(fused_qk_norm_rope.apply_fused_qk_norm_rope(model), 2)
 
   def test_235b_4x4x4_reduce_scatter_policy(self) -> None:

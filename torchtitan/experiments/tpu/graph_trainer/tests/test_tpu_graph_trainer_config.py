@@ -3341,6 +3341,66 @@ class TpuGraphTrainerAuxLossOutputsTest(absltest.TestCase):
     )
 
 
+class TpuGraphTrainerAuxLossDenominatorTest(absltest.TestCase):
+  """The traced step reads each step's aux-loss denominator, not step 1's."""
+
+  def test_cached_step_scales_aux_loss_by_its_own_token_count(self):
+    class LinearWithAuxLoss(nn.Module):
+
+      def __init__(self) -> None:
+        super().__init__()
+        self.proj = nn.Linear(4, 3, bias=False)
+        self.aux_loss = AuxLoss(AuxLoss.Config(coeff=1.0))
+
+      def forward(self, x):
+        out = self.proj(x)
+        return self.aux_loss.inject(out.square().sum(), carrier=out)
+
+    model = LinearWithAuxLoss()
+    params = tuple(p for p in model.parameters() if p.requires_grad)
+    trainer = object.__new__(tpu_graph_trainer_module.TpuGraphTrainingEngine)
+    trainer._traced_step = None
+    trainer._graph_runner = None
+    trainer._trace_cache = {}
+    trainer._collect_moe_routing_metrics = False
+    trainer._ep_drop_stats_enabled = False
+    trainer._ep_load_stats_enabled = False
+    trainer._aux_loss_outputs_enabled = False
+    trainer.parallelism_context = None
+    # No main-loss gradient, so the weight gradient is the aux loss's alone.
+    trainer.loss_fn = (
+        lambda pred, labels, *, global_valid_tokens: pred.sum() * 0.0
+    )
+    trainer._graph_splitter = SimpleNamespace(enabled=False)
+    trainer._prepare_trace_inputs = None
+    trainer._prepare_trace_call_inputs = None
+    trainer.config = SimpleNamespace(
+        compile=TpuGraphTrainerCompileConfig(
+            enable=False,
+            enable_passes=False,
+            pass_pipeline="none",
+            max_traced_shapes=1,
+        ),
+        debug=SimpleNamespace(spmd_typechecking=False),
+    )
+    self.addCleanup(AuxLoss.set_step_denominator, None)
+    x = torch.randn(4, 4)
+    labels = torch.zeros(4, 3)
+    grads = []
+    # Step 1 traces; step 2 runs the cached graph with a quarter of the tokens.
+    for tokens in (8.0, 2.0):
+      model.proj.weight.grad = None
+      global_valid_tokens = torch.tensor(tokens)
+      AuxLoss.set_step_denominator(global_valid_tokens)
+      trainer._make_fx_forward_backward_microbatch(
+          model, x, labels, global_valid_tokens, params, {}
+      )
+      grads.append(model.proj.weight.grad.clone())
+      self.assertIs(AuxLoss._step_denominator, global_valid_tokens)
+    self.assertLen(trainer._trace_cache, 1)
+    torch.testing.assert_close(grads[1], grads[0] * 4.0)
+
+
 class ForeachGradAccumulationTest(absltest.TestCase):
   """``_accumulate_param_grads_foreach_`` vs ``accumulate_param_grads_``."""
 

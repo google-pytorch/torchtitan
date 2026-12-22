@@ -7,6 +7,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from torchtitan.experiments.tpu.kernels import mla_splash
 
@@ -26,6 +27,10 @@ _CASES = (
     (((512,), (200, 312)), 512, 512, 4, 4, 64),
     (((100, 300, 112), (512,)), 512, 256, 4, 2, 64),
 )
+# Relative-error tolerance per dtype vs the f32 reference. Worst measured:
+# test_matches_reference 7.2e-7 fp32, 3.3e-3 bf16; test_mask_matches_reference
+# 7.7e-7 fp32, 3.4e-3 bf16 (interpret mode, CPU).
+_DTYPE_TOL = ((jnp.float32, 1e-4), (jnp.bfloat16, 3e-2))
 
 
 def _inputs(docs, dtype, heads=4, dr=64):
@@ -46,6 +51,26 @@ def _inputs(docs, dtype, heads=4, dr=64):
   return q, kv, k_pe, cos, sin, seg, do
 
 
+def _runtime_mask(seg):
+  """A random keep-mask ``[B, S, S]`` in which each query keeps its document's
+  first key, plus edge cases, in quarters of S (128 at S 512). Example 0: no
+  query keeps keys in quarter 1 (a kv block without kept keys), queries in
+  quarter 2 keep only that first key. Example 1: queries in the second half
+  keep every allowed key in the first half (tiles that keep every key), and
+  queries in quarter 3 none in the second half (dropped tiles off the
+  diagonal)."""
+  s = seg.shape[1]
+  q1, q2, q3 = s // 4, s // 2, 3 * s // 4
+  pos = jnp.arange(s)
+  allowed = (pos[:, None] >= pos[None, :]) & (seg[:, :, None] == seg[:, None, :])
+  first_key = jnp.argmax(allowed, axis=-1)
+  keep = jax.random.bernoulli(jax.random.PRNGKey(5), 0.5, allowed.shape)
+  keep = keep.at[0, :, q1:q2].set(False).at[0, q2:q3].set(False)
+  keep = keep.at[1, q2:, :q2].set(True).at[1, q3:, q2:].set(False)
+  keep |= pos == first_key[..., None]
+  return keep & allowed
+
+
 def _rel_err(x, ref):
   x = x.astype(jnp.float32)
   return float(jnp.linalg.norm(x - ref) / jnp.linalg.norm(ref))
@@ -55,8 +80,7 @@ class MlaSplashTest(parameterized.TestCase):
 
   @parameterized.product(
       case=_CASES,
-      # Worst relative error over this product: 7.2e-7 fp32, 3.3e-3 bf16.
-      dtype_tol=((jnp.float32, 1e-4), (jnp.bfloat16, 3e-2)),
+      dtype_tol=_DTYPE_TOL,
       split=(False, True),
       diag_skip=(True, False),
   )
@@ -92,6 +116,162 @@ class MlaSplashTest(parameterized.TestCase):
     self.assertLess(_rel_err(lse, lse_ref), tol)
     for name, g, g_ref in zip(("dq", "dkv", "dk_pe"), grads, grads_ref):
       self.assertLess(_rel_err(g, g_ref), tol, msg=name)
+
+  @parameterized.product(
+      case=_CASES,
+      dtype_tol=_DTYPE_TOL,
+      split=(False, True),
+      diag_skip=(True, False),
+  )
+  def test_mask_matches_reference(self, case, dtype_tol, split, diag_skip):
+    docs, block_q, block_kv, heads, heads_per_step, dr = case
+    dtype, tol = dtype_tol
+    q, kv, k_pe, cos, sin, seg, do = _inputs(docs, dtype, heads, dr)
+    keep = _runtime_mask(seg)
+    scale = 1.0 / math.sqrt(128 + dr)
+    tiles = dict(block_q=block_q, block_kv=block_kv,
+                 heads_per_step=heads_per_step, diag_skip=diag_skip,
+                 interpret=True, mask_bits=mla_splash.pack_mask_bits(keep))
+
+    def loss(q_, kv_, k_pe_):
+      o_, _ = mla_splash.mla_reference(
+          q_, kv_, k_pe_, cos, sin, seg, scale=scale, mask=keep)
+      return jnp.sum(o_ * do.astype(jnp.float32))
+
+    # As in test_matches_reference: true f32 dots on a TPU host too.
+    with jax.default_matmul_precision("highest"):
+      o, lse = mla_splash.mla_splash_fwd(
+          q, kv, k_pe, cos, sin, seg, scale=scale, **tiles)
+      grads = mla_splash.mla_splash_bwd(
+          q, kv, k_pe, cos, sin, seg, o, lse, do, scale=scale, split=split,
+          **tiles)
+      o_ref, lse_ref = mla_splash.mla_reference(
+          q, kv, k_pe, cos, sin, seg, scale=scale, mask=keep)
+      grads_ref = jax.grad(loss, argnums=(0, 1, 2))(
+          q.astype(jnp.float32), kv.astype(jnp.float32),
+          k_pe.astype(jnp.float32))
+
+    self.assertLess(_rel_err(o, o_ref), tol)
+    self.assertLess(_rel_err(lse, lse_ref), tol)
+    for name, g, g_ref in zip(("dq", "dkv", "dk_pe"), grads, grads_ref):
+      self.assertLess(_rel_err(g, g_ref), tol, msg=name)
+
+  @parameterized.parameters(False, True)
+  def test_all_kept_mask_matches_no_mask(self, split):
+    # Keeping every key runs the same tiles and kinds as no mask (the compiled
+    # kernel is bitwise equal; checked on the chip, not here).
+    q, kv, k_pe, cos, sin, seg, do = _inputs(((100, 300, 112), (512,)),
+                                             jnp.float32)
+    tiles = dict(scale=0.1, block_q=128, block_kv=128, heads_per_step=2,
+                 interpret=True)
+    all_kept = mla_splash.pack_mask_bits(jnp.ones((_B, _S, _S), bool))
+    outputs = []
+    for mask_bits in (None, all_kept):
+      o, lse = mla_splash.mla_splash_fwd(q, kv, k_pe, cos, sin, seg,
+                                         mask_bits=mask_bits, **tiles)
+      outputs.append((o, lse) + mla_splash.mla_splash_bwd(
+          q, kv, k_pe, cos, sin, seg, o, lse, do, mask_bits=mask_bits,
+          split=split, **tiles))
+    # Interpret mode (CPU emulation) adds floats in another order: measured 9.5e-7.
+    for name, x, y in zip(("o", "lse", "dq", "dkv", "dk_pe"), *outputs):
+      np.testing.assert_allclose(x, y, rtol=0, atol=1e-6, err_msg=name)
+
+  def test_pack_mask_bits_layout(self):
+    # Key k of a row: bit (k // 128) % 32 of word (k // 4096) * 128 + k % 128.
+    s = 8192 + 256  # three word blocks, the last one partial
+    keep = jax.random.bernoulli(jax.random.PRNGKey(1), 0.5, (2, 4, s))
+    words = np.asarray(mla_splash.pack_mask_bits(keep))
+    self.assertEqual(words.shape, (2, 4, 3 * 128))
+    k = np.arange(s)
+    bits = (words[..., (k // 4096) * 128 + k % 128] >> ((k // 128) % 32)) & 1
+    np.testing.assert_array_equal(bits.astype(bool), np.asarray(keep))
+
+  @parameterized.product(
+      tiles=((1024, 1024), (1024, 512), (512, 256), (256, 128)),
+      kv_rows=(False, True),
+  )
+  def test_mask_bits_tile_reads_its_keys(self, tiles, kv_rows):
+    # What a kernel tile reads, at S 8192 (two word blocks): the word block
+    # picked by _mask_bits_spec's index map, unpacked by _mask_bits_tile at
+    # the tile's bit offset in that block.
+    block_q, block_kv = tiles
+    b, s = 2, 8192
+    keep = jax.random.bernoulli(
+        jax.random.PRNGKey(4), 0.5, (b, 2 * block_q, s))
+    words = mla_splash.pack_mask_bits(keep)
+    index_map = mla_splash._mask_bits_spec(words, block_q, block_kv).index_map
+    for ex in range(b):
+      for i in range(2):
+        for j in range(s // block_kv):
+          ex_, i_, w = index_map(0, 0, jnp.array([ex]), jnp.array([i]),
+                                 jnp.array([j]))
+          tile_words = words[ex_, i_ * block_q:(i_ + 1) * block_q,
+                             w * 128:(w + 1) * 128]
+          got = mla_splash._mask_bits_tile(tile_words, j, block_kv,
+                                           kv_rows=kv_rows)
+          want = keep[ex, i * block_q:(i + 1) * block_q,
+                      j * block_kv:(j + 1) * block_kv]
+          np.testing.assert_array_equal(
+              got, want.T if kv_rows else want, err_msg=f"{ex=} {i=} {j=}")
+
+  @parameterized.parameters(
+      dict(kv_major=False, block_q=128, block_kv=128, s=512),
+      dict(kv_major=True, block_q=256, block_kv=128, s=512),
+      dict(kv_major=True, block_q=128, block_kv=256, s=512),
+      # Two word blocks: tiles past key 4096 read the second.
+      dict(kv_major=False, block_q=1024, block_kv=1024, s=8192),
+      dict(kv_major=True, block_q=1024, block_kv=512, s=8192),
+  )
+  def test_mask_schedule_lists_kept_tiles(self, kv_major, block_q, block_kv,
+                                          s):
+    docs = ((100, 300, 112), (512,))
+    seg = jnp.stack([
+        jnp.repeat(jnp.arange(len(d)), jnp.array(d) * (s // _S),
+                   total_repeat_length=s)
+        for d in docs
+    ]).astype(jnp.int32)
+    keep = _runtime_mask(seg)
+    num_active, sched = mla_splash._schedule(
+        seg, block_q, block_kv, kv_major=kv_major, diag_bands=False,
+        mask_bits=mla_splash.pack_mask_bits(keep))
+    num_active = int(num_active)
+
+    # Brute force: live iff some causal, same-document pair and either a kept
+    # key or the kv block's first query; no element mask iff every pair is
+    # causal, same-document and kept.
+    seg, keep = np.asarray(seg), np.asarray(keep)
+    pos = np.arange(s)
+    expected, dropped = [], 0
+    for b in range(_B):
+      allowed = (pos[:, None] >= pos[None, :]) & (seg[b][:, None] == seg[b][None, :])
+      for i in range(s // block_q):
+        for j in range(s // block_kv):
+          rows = slice(i * block_q, (i + 1) * block_q)
+          cols = slice(j * block_kv, (j + 1) * block_kv)
+          first_query = i == j * block_kv // block_q
+          if allowed[rows, cols].any() and (keep[b, rows, cols].any()
+                                            or first_query):
+            full = (allowed[rows, cols] & keep[b, rows, cols]).all()
+            expected.append((b, i, j, 1 if full else 2))
+          elif allowed[rows, cols].any():
+            dropped += 1
+    expected.sort(key=(lambda x: (x[0], x[2], x[1])) if kv_major else None)
+    got = list(zip(*(np.asarray(sched[k][:num_active])
+                     for k in ("b", "qi", "kj", "kind"))))
+    self.assertEqual([tuple(map(int, t)) for t in got], expected)
+    # The edge cases are present: a dropped tile, and a kept-everything tile.
+    self.assertGreater(dropped, 0)
+    self.assertIn(1, [kind for *_, kind in expected])
+
+  def test_rejects_bad_mask_bits(self):
+    q, kv, k_pe, cos, sin, seg, _ = _inputs(((512,), (512,)), jnp.float32)
+    for mask_bits in (jnp.zeros((_B, _S, 16), jnp.int32),
+                      jnp.zeros((_B, _S, 128), jnp.uint32)):
+      with self.assertRaisesRegex(ValueError, "mask_bits must be int32"):
+        mla_splash.mla_splash_fwd(q, kv, k_pe, cos, sin, seg, scale=1.0,
+                                  mask_bits=mask_bits, block_q=128,
+                                  block_kv=128, heads_per_step=2,
+                                  interpret=True)
 
   @parameterized.parameters(
       dict(kv_major=False, block_q=128, block_kv=128, diag_bands=True),

@@ -51,12 +51,14 @@ from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
 )
 from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
     full_remat_with_saves,
+    INDEXER_MASK_REGION,
     is_splash_forward_op_name,
     resolve_save_regions,
     ROE_ROUTING_REGION,
     ROUTING_REGION,
     SaveRegion,
     select_ffn_down_projection,
+    select_indexer_mask,
     select_roe_routing,
     select_route_permutations,
     select_routing,
@@ -67,6 +69,7 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
 )
 from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
+    ATTENTION_INDEXER_MASK,
     FEED_FORWARD_W2,
     MOE_EP_DISPATCH,
     MOE_ROE_ROUTING,
@@ -1055,6 +1058,55 @@ class TestRoeRoutingRegion(unittest.TestCase):
         self.assertEqual(regions, [ROE_ROUTING_REGION])
         with_roe = select_saves(traced.gm, regions, {})
         self.assertEqual(with_roe, roe_nodes)
+
+
+class _IndexerMaskBlock(nn.Module):
+    """Toy V3.2 attention: a top-k mask from detached scores, in its region."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.proj = nn.Parameter(torch.randn(dim, dim) * 0.1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        scores = x @ self.proj.to(x.dtype)
+        kept = scores.detach()
+        threshold = kept.topk(_TOP_K, dim=-1).values[..., -1:]
+        with annotate_region(ATTENTION_INDEXER_MASK):
+            mask = (kept >= threshold).to(x.dtype)
+        return x + scores * mask
+
+
+class _IndexerMaskToy(nn.Module):
+    def __init__(self, dim: int = _DIM, n_layers: int = 2) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList(
+            _IndexerMaskBlock(dim) for _ in range(n_layers)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+
+class TestIndexerMaskRegion(unittest.TestCase):
+    def test_selects_the_indexer_mask_of_every_layer(self) -> None:
+        torch.manual_seed(0)
+        traced, _ = _trace_toy(_IndexerMaskToy())
+
+        selected = select_indexer_mask(traced.gm)
+
+        self.assertGreater(len(selected), 0)
+        self.assertEqual(sorted({_get_layer_id(n) for n in selected}), [0, 1])
+        for node in selected:
+            self.assertEqual(
+                node.meta["custom"][REMAT_REGION], ATTENTION_INDEXER_MASK
+            )
+        # Listing `attention.indexer_mask` resolves to INDEXER_MASK_REGION and
+        # saves exactly those nodes.
+        regions = resolve_save_regions((ATTENTION_INDEXER_MASK,), {})
+        self.assertEqual(regions, [INDEXER_MASK_REGION])
+        self.assertEqual(select_saves(traced.gm, regions, {}), set(selected))
 
 
 if __name__ == "__main__":

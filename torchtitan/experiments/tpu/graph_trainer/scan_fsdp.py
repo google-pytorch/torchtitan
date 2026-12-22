@@ -238,6 +238,31 @@ def _movedim_reduce_scatter_tensor(
     """
     if scatter_dim < 0:
         scatter_dim += self.ndim
+    if (
+        scatter_dim != 0
+        and os.environ.get("TT_SCAN_NATIVE_AG_DIM", "0") == "1"
+        and self.device.type == "tpu"
+        and self.ndim == 3
+        and hasattr(getattr(torch.ops, "tpu", None), "_reduce_scatter_dim")
+    ):
+        resolved = _resolve_tpu_group(group, tag)
+        if resolved is not None:
+            group_size, group_name = resolved
+            if self.shape[scatter_dim] % group_size == 0:
+                shard_shape = tuple(
+                    s // group_size if i == scatter_dim else s
+                    for i, s in enumerate(self.shape)
+                )
+                if _is_native_tpu_ag_dim_aligned(
+                    shard_shape, scatter_dim, self.element_size()
+                ):
+                    return torch.ops.tpu._reduce_scatter_dim.default(
+                        self.contiguous(),
+                        reduceOp,
+                        scatter_dim,
+                        group_size,
+                        group_name,
+                    )
     t = self.movedim(scatter_dim, 0).contiguous() if scatter_dim != 0 else self
     orig_cols = None
     if t.ndim == 2:

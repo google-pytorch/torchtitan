@@ -46,6 +46,7 @@ def init_device_mesh(
     mesh_shape: tuple[int, ...],
     mesh_dim_names: tuple[str, ...] | None = None,
     enable_tpu_topo_mesh: bool = False,
+    topo_mesh_shape: tuple[int, ...] | None = None,
 ) -> DeviceMesh:
     if (
         enable_tpu_topo_mesh
@@ -59,7 +60,29 @@ def init_device_mesh(
                 f"which torch {torch.__version__} lacks (torch>=2.15 has it). "
                 "Upgrade torch, or pass --parallelism.no-enable_tpu_topo_mesh."
             )
-        rank_mesh = torch.tpu.topology_aware_mesh(mesh_shape)
+        layout_shape = topo_mesh_shape or mesh_shape
+        if layout_shape != mesh_shape:
+            topo_params = inspect.signature(torch.tpu.topology_aware_mesh).parameters
+            kwargs = (
+                {"allow_split_physical_axes": True}
+                if "allow_split_physical_axes" in topo_params
+                else {}
+            )
+            try:
+                rank_mesh = torch.tpu.topology_aware_mesh(
+                    layout_shape, **kwargs
+                ).reshape(mesh_shape)
+            except (NotImplementedError, ValueError) as exc:
+                logger.warning(
+                    "topology_aware_mesh(%s) failed (%s); falling back to "
+                    "1-D topology_aware_mesh(%s).",
+                    layout_shape,
+                    exc,
+                    mesh_shape,
+                )
+                rank_mesh = torch.tpu.topology_aware_mesh(mesh_shape)
+        else:
+            rank_mesh = torch.tpu.topology_aware_mesh(mesh_shape)
         # ``preserve_rank_order=True`` makes DeviceMesh honour the
         # topology-aware ordering everywhere: it stops the default process
         # group from being reused for a permuted world-size mesh dim, and it
@@ -207,6 +230,7 @@ class ParallelismContext:
     world_size: int
     enable_sequence_parallel: bool = True
     enable_tpu_topo_mesh: bool = False
+    enable_tpu_ep_topo_mesh: bool = False
     # parallelism.storage_sharding itself: how parameters are stored sharded.
     # Decoder._apply_fsdp shards with it and GradientClipper clips with it, so
     # the two always agree. A context constructed directly gets FSDP2.
@@ -244,6 +268,7 @@ class ParallelismContext:
             world_size=topology.world_size,
             enable_sequence_parallel=parallelism_config.enable_sequence_parallel,
             enable_tpu_topo_mesh=parallelism_config.enable_tpu_topo_mesh,
+            enable_tpu_ep_topo_mesh=parallelism_config.enable_tpu_ep_topo_mesh,
             storage_sharding=parallelism_config.storage_sharding,
             _real_pp_group_for_fake_spmd=topology.real_pp_group_for_fake_spmd,
         )
@@ -412,11 +437,32 @@ class ParallelismContext:
         batch = self.dp_replicate * self.dp_shard
         edp_shard = self.dp_shard * self.cp * self.tp // self.ep
 
+        # Pass the multi-axis sparse shape to ``topology_aware_mesh`` under EP
+        # so ``(edp_shard, ep)`` maps onto whole physical TPU torus axes instead of
+        # unflattening a 1-D ``(world_size,)`` order across a split physical
+        # axis (e.g. on TPU7x 4x8x8 with EP=8, ``(64, 8)`` maps ``edp_shard`` to
+        # the contiguous 8x8 Y*Z torus and ``ep`` to the closed 4x2 X*Core
+        # torus while preserving a full 3-D torus for dense ``dp_shard=512``).
+        topo_mesh_shape: tuple[int, ...] | None = None
+        if (
+            self.enable_tpu_topo_mesh
+            and self.enable_tpu_ep_topo_mesh
+            and self.ep > 1
+            and self.cp == 1
+            and self.tp == 1
+        ):
+            sparse_axes = tuple(
+                d for d in (self.pp, self.dp_replicate, edp_shard, self.ep) if d > 1
+            )
+            if len(sparse_axes) > 1:
+                topo_mesh_shape = sparse_axes
+
         self._world_mesh = init_device_mesh(
             device_type,
             (self.world_size,),
             mesh_dim_names=("world",),
             enable_tpu_topo_mesh=self.enable_tpu_topo_mesh,
+            topo_mesh_shape=topo_mesh_shape,
         )
         # Two mesh views over the same devices:
         #

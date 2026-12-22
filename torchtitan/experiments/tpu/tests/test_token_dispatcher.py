@@ -1078,11 +1078,11 @@ def _row_scaled_routed_experts(num_experts=3, top_k=2, dim=4, hidden=6):
 
 
 def _parallel_dims_with_ep(has_ep):
-  parallel_dims = mock.Mock()
-  parallel_dims.get_optional_mesh.side_effect = lambda name: (
+  parallelism_context = mock.Mock()
+  parallelism_context.get_optional_mesh.side_effect = lambda name: (
       mock.sentinel.ep_mesh if has_ep and name == "ep" else None
   )
-  return parallel_dims
+  return parallelism_context
 
 
 def test_scale_before_down_proj_refuses_expert_parallelism_at_parallelize():
@@ -1893,7 +1893,7 @@ def test_tpu_all_to_all_ep_mesh_fallback_pinning_and_clear():
     ):
         assert dispatcher.ep_mesh is ambient_mesh
 
-    parallel_dims = SimpleNamespace(
+    parallelism_context = SimpleNamespace(
         ep_enabled=True,
         get_optional_mesh=lambda name: pinned_mesh if name == "ep" else None,
     )
@@ -1901,7 +1901,7 @@ def test_tpu_all_to_all_ep_mesh_fallback_pinning_and_clear():
         mock.patch.object(td, "spmd_sparse_mesh", return_value=None),
         mock.patch.object(RoutedExperts, "_parallelize", return_value=routed),
     ):
-        routed._parallelize(parallel_dims)
+        routed._parallelize(parallelism_context)
         assert dispatcher.ep_mesh is pinned_mesh
 
     dispatcher.ep_mesh = None

@@ -11,6 +11,7 @@ import operator
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from torch.utils.checkpoint import CheckpointPolicy
@@ -36,6 +37,7 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_host_offload import (
     offload_scan_activations,
 )
 from torchtitan.experiments.tpu.components.remat_regions import (
+    ATTENTION_INDEXER_MASK,
     ATTENTION_INNER_ATTENTION,
     FEED_FORWARD_W2,
     MOE_EP_DISPATCH,
@@ -43,6 +45,9 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     MOE_ROUTING,
     REMAT_REGION,
 )
+
+if TYPE_CHECKING:
+    from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 
 logger = logging.getLogger(__name__)
 
@@ -362,6 +367,20 @@ def select_roe_routing(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
 ROE_ROUTING_REGION = SaveRegion(name=MOE_ROE_ROUTING, select=select_roe_routing)
 
 
+def select_indexer_mask(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
+    """Return the DeepSeek-V3.2 packed top-k mask nodes marked in ``deepseek_v32/model.py``."""
+    return [
+        node
+        for node in _forward_call_nodes(gm)
+        if _in_remat_region(node, ATTENTION_INDEXER_MASK)
+    ]
+
+
+INDEXER_MASK_REGION = SaveRegion(
+    name=ATTENTION_INDEXER_MASK, select=select_indexer_mask
+)
+
+
 # Qualified-name prefixes of the Tokamax KDA/GDN custom ops (forward, residual
 # and backward). Module-level so tests can point it at a test-only namespace.
 GATED_DELTA_OP_PREFIXES: tuple[str, ...] = (
@@ -397,6 +416,7 @@ SAVE_REGIONS: dict[str, SaveRegion] = {
         EP_DISPATCH_REGION,
         ROE_ROUTING_REGION,
         GATED_DELTA_REGION,
+        INDEXER_MASK_REGION,
     )
 }
 

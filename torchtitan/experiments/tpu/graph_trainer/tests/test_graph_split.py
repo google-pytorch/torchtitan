@@ -3284,7 +3284,7 @@ class GraphSplitTest(absltest.TestCase):
       # Expert FSDP parameter gather inside MoE.forward ("EP": "compute").
       ew_ag = graph.call_function(
           torch.ops.tpu._all_gather_dim.default,
-          args=(expert_params[layer], 0, 2, "efsdp_pg"),
+          args=(expert_params[layer], 0, 2, "edp_shard_pg"),
       )
       ew_ag.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
       ew_ag.meta["custom"] = {"module_fqn": fqn_experts, "EP": "compute"}
@@ -3365,7 +3365,7 @@ class GraphSplitTest(absltest.TestCase):
       # Expert FSDP gradient reduce-scatter ("EP": "compute").
       ew_rs = graph.call_function(
           torch.ops.tpu._reduce_scatter_dim.default,
-          args=(comp3, 0, 2, "avg", "efsdp_pg"),
+          args=(comp3, 0, 2, "avg", "edp_shard_pg"),
       )
       ew_rs.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
       ew_rs.meta["custom"] = {"module_fqn": fqn_experts, "EP": "compute"}

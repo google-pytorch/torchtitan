@@ -76,7 +76,7 @@ def _placed_235b(world: int):
     configure_qwen_simple_fsdp_shard_dims(model, _FakeParallelDims(mesh, world))
     yield apply_simple_fsdp(
         model,
-        parallel_dims=_FakeParallelDims(mesh, world),
+        parallelism_context=_FakeParallelDims(mesh, world),
         training=TrainingConfig(
             mixed_precision_param="bfloat16", mixed_precision_reduce="float32"
         ),

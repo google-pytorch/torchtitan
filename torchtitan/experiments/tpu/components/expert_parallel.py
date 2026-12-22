@@ -15,7 +15,10 @@ import logging
 
 import torchtitan.config
 from torchtitan.experiments.tpu import tpu_flags
-from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
+from torchtitan.experiments.tpu.components.grouped_experts import (
+    grouped_linears_to_tpu_experts,
+    TpuGroupedExperts,
+)
 from torchtitan.experiments.tpu.components.router import to_tpu_router_config
 from torchtitan.experiments.tpu.components.token_dispatcher import TpuAllToAllTokenDispatcher, TpuRoutedExperts
 from torchtitan.models.common.moe import RoutedExperts, TokenChoiceTopKRouter
@@ -173,6 +176,10 @@ def use_expert_parallel(
       else:
         continue
 
+      # The TPU EP paths drive the pluggable ``inner_experts`` module; move
+      # upstream's ``w13`` / ``w2`` GroupedLinears into it (reference
+      # grouped matmuls unless a recipe selects the Pallas kernels).
+      grouped_linears_to_tpu_experts(ep_experts)
       if scale_before_down_proj is not None:
         ep_experts.scale_before_down_proj = scale_before_down_proj
       if num_token_chunks is not None:
@@ -329,7 +336,7 @@ def enable_expert_parallel(cfg, *, ep_degree: int) -> None:
   """Sets what a TpuGraphTrainer recipe needs to run expert parallelism.
 
   Sets the EP degree and turns off the compiled gradient norm (it needs a
-  single mesh; the experts live on `(efsdp, ep)`) and FSDP
+  single mesh; the experts live on `(edp_shard, ep)`) and FSDP
   all-reduce-plus-slice (full-world FSDP only). The model config then applies
   TPU EP with each dispatcher's transport, or `auto`. On the command line the
   same is `--parallelism.expert_parallel_degree` plus

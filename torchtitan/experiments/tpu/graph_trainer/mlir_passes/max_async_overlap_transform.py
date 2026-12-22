@@ -16,7 +16,8 @@
 # src/maxtext/experimental/lineage/xla_transforms/max_async_overlap_transform.py,
 # for `post_sched_pass`. Local additions, all opt-in (defaults keep maxtext's
 # behavior): `AsyncPairFilter` / `select_async_starts` and the `moved_starts` /
-# `move_dones` arguments of `reschedule` and `transform_module`.
+# `move_dones` arguments of `reschedule` and `transform_module`, and the
+# diagnostic `async_schedule_summary`.
 
 """Custom XLA post-scheduler transformation for DSv3.
 
@@ -1847,6 +1848,77 @@ def transform_module(
   schedule.verify()
   module.set_schedule(schedule)
   return results
+
+
+_SUMMARY_OPCODES = ("kAsyncStart", "kAsyncUpdate", "kAsyncDone", "kCall", "kCustomCall")
+
+
+def _is_notable_for_summary(name: str, opcode: str, text: str) -> bool:
+  """SparseCore offloads and calls: what the EP/FSDP pinning turns into."""
+  if opcode in ("kAsyncStart", "kAsyncUpdate", "kAsyncDone"):
+    return True
+  if "call-start" in name or "call-update" in name or "call-done" in name:
+    return True
+  return opcode == "kCall" and (
+      "sparseoffload" in text or "core_ids" in text or "_xla_compute_type" in text
+  )
+
+
+def async_schedule_summary(
+    module: "_hlo.HloModule",
+    computation_filter: Callable[["_hlo.HloModule"], Callable[["_hlo.HloComputation"], bool]] | None = None,
+    max_text_chars: int = 600,
+) -> list[dict[str, Any]]:
+  """Describes the async/offload ops of each scheduled computation, for diagnosis.
+
+  One entry per selected computation (by default the entry and every while
+  body): opcode counts of ``kAsyncStart`` / ``kAsyncUpdate`` / ``kAsyncDone`` /
+  ``kCall`` / ``kCustomCall`` and, in schedule order, every async op and every
+  SparseCore-offload call (``_xla_compute_type="sparseoffload"`` /
+  ``core_ids``) with its position, opcode, queue (``async_queue``), operands
+  and the start of its text. Read-only.
+  """
+  schedule = module.schedule()
+  if schedule is None:
+    return []
+  selects = (computation_filter or default_computation_filter)(module)
+  out: list[dict[str, Any]] = []
+  for computation in module.make_nonfusion_computations():
+    if not selects(computation):
+      continue
+    try:
+      sequence = schedule.sequence(computation)
+    except Exception:  # pylint: disable=broad-except
+      continue
+    if not sequence:
+      continue
+    counts = {op: 0 for op in _SUMMARY_OPCODES}
+    notable = []
+    for position, inst in enumerate(sequence):
+      opcode = inst.opcode.name
+      if opcode in counts:
+        counts[opcode] += 1
+      if opcode not in _SUMMARY_OPCODES and "call-" not in inst.name:
+        continue
+      text = inst.to_string()
+      if not _is_notable_for_summary(inst.name, opcode, text):
+        continue
+      notable.append({
+          "position": position,
+          "name": inst.name,
+          "opcode": opcode,
+          "queue": async_queue(opcode, text),
+          "core_ids": sorted(core_ids_of(text) or ()),
+          "operands": [o.name for o in inst.operands()],
+          "text": text[:max_text_chars],
+      })
+    out.append({
+        "computation": computation.name,
+        "instructions": len(sequence),
+        "counts": counts,
+        "notable": notable,
+    })
+  return out
 
 
 def restamp_send_recv_aggregation(serialized_hlo: bytes, computation_names: Iterable[str]) -> bytes:

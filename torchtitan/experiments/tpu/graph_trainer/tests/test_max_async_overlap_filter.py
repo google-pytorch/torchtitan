@@ -5,7 +5,11 @@ pass moves; ``reschedule(moved_starts=..., move_dones=...)`` leaves the rest in
 XLA's positions. Synthetic schedules; no HLO is built.
 """
 
+import json
 import logging
+import os
+import tempfile
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -192,7 +196,20 @@ class RescheduleFilterTest(absltest.TestCase):
 
 class PostSchedPassFilterTest(absltest.TestCase):
 
-  def _transform(self, **compile_fields):
+  _SUMMARY = [{
+      "computation": "body",
+      "instructions": 10,
+      "counts": {
+          "kAsyncStart": 2, "kAsyncUpdate": 1, "kAsyncDone": 2,
+          "kCall": 0, "kCustomCall": 0,
+      },
+      "notable": [{
+          "position": 3, "name": "call-start.205", "opcode": "kAsyncStart",
+          "queue": "sparsecore:0", "core_ids": [0], "operands": [], "text": "",
+      }],
+  }]
+
+  def _transform(self, rank=None, **compile_fields):
     # pylint: disable=g-import-not-at-top
     import jax.extend.xla as jex_xla
     from torchtitan.experiments.tpu.graph_trainer.mlir_passes import post_sched_pass
@@ -201,13 +218,21 @@ class PostSchedPassFilterTest(absltest.TestCase):
     compile_config = TpuGraphTrainerCompileConfig(
         max_async_overlap=True, **compile_fields
     )
-    with mock.patch.object(
+    env = {
+        var: os.environ[var]
+        for var in os.environ
+        if var not in ("RANK", "JOB_COMPLETION_INDEX", "TPU_WORKER_ID", "CLOUD_TPU_TASK_ID")
+    }
+    if rank is not None:
+      env["RANK"] = str(rank)
+    with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
         jex_xla, "register_hlo_module_transformation"
     ) as register:
       post_sched_pass.maybe_register(compile_config)
     transform = register.call_args.args[0]
     module = mock.Mock()
     module.name = "tt_jit_step"
+    module.to_string.return_value = "HloModule tt_jit_step"
     result = mock.Mock(pairs=(mock.Mock(),) * 3, skipped_pairs=(mock.Mock(),))
     with mock.patch(
         "jax._src.lib.hlo.HloModule.from_serialized_hlo_module_proto",
@@ -218,6 +243,8 @@ class PostSchedPassFilterTest(absltest.TestCase):
         mao, "transform_module", return_value=[("body", None, result)]
     ) as transform_module, mock.patch.object(
         mao, "restamp_send_recv_aggregation", return_value=b"rescheduled"
+    ), mock.patch.object(
+        mao, "async_schedule_summary", return_value=self._SUMMARY
     ), self.assertLogs(
         "torchtitan.experiments.tpu.graph_trainer.mlir_passes.post_sched_pass",
         level=logging.INFO,
@@ -240,6 +267,120 @@ class PostSchedPassFilterTest(absltest.TestCase):
         any("moved 3 async pairs, kept 1 in place" in line for line in logs),
         logs,
     )
+
+
+  def test_dump_dir_writes_pre_and_post(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      _, logs = self._transform(
+          max_async_overlap_queues=("matches-nothing",),
+          max_async_overlap_dump_dir=tmp,
+      )
+      names = sorted(os.listdir(tmp))
+      self.assertEqual(
+          names,
+          [
+              "001.tt_jit_step.post_mao.summary.json",
+              "001.tt_jit_step.post_mao.txt",
+              "001.tt_jit_step.pre_mao.summary.json",
+              "001.tt_jit_step.pre_mao.txt",
+          ],
+      )
+      with open(os.path.join(tmp, names[3])) as f:
+        self.assertEqual(f.read(), "HloModule tt_jit_step")
+      with open(os.path.join(tmp, names[2])) as f:
+        self.assertEqual(json.load(f), self._SUMMARY)
+    self.assertTrue(
+        any("async start=2 update=1 done=2" in line and "call-start.205" in line
+            for line in logs),
+        logs,
+    )
+
+  def test_dump_dir_only_on_process_zero(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      self._transform(rank=3, max_async_overlap_dump_dir=tmp)
+      self.assertEmpty(os.listdir(tmp))
+      self._transform(
+          rank=3,
+          max_async_overlap_dump_dir=tmp,
+          max_async_overlap_dump_all_ranks=True,
+      )
+      self.assertLen(os.listdir(tmp), 4)
+
+  def test_xla_dump_dirs(self):
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.graph_trainer.mlir_passes import post_sched_pass
+    # pylint: enable=g-import-not-at-top
+
+    with mock.patch.dict(
+        os.environ,
+        {
+            "XLA_FLAGS": "--xla_dump_hlo_as_text --xla_dump_to=/tmp/xla_dump",
+            "LIBTPU_INIT_ARGS": "--foo=1",
+        },
+    ):
+      self.assertEqual(post_sched_pass.xla_dump_dirs(), ["/tmp/xla_dump"])
+
+
+
+def _inst(name, opcode, text="", operands=()):
+  inst = types.SimpleNamespace(name=name, opcode=types.SimpleNamespace(name=opcode))
+  inst.to_string = lambda: f"%{name} = {text}"
+  inst.operands = lambda: list(operands)
+  return inst
+
+
+class AsyncScheduleSummaryTest(absltest.TestCase):
+
+  def test_counts_and_offload_ops(self):
+    producer = _inst("ragged_gather_reduce_tc.177", "kFusion")
+    start = _inst(
+        "call-start.205", "kAsyncStart",
+        'async-start(), async_execution_thread="sparsecore",'
+        ' backend_config={"sparse_core_config":{"core_ids":["0"]}}',
+    )
+    update = _inst(
+        "call-start.205.update", "kAsyncUpdate", "async-update()",
+        (start, producer),
+    )
+    done = _inst("call-done.205", "kAsyncDone", "async-done()", (update,))
+    call = _inst(
+        "call.9", "kCall",
+        'call(), frontend_attributes={_xla_compute_type="sparseoffload"}',
+    )
+    plain = _inst("add.1", "kAdd")
+    sequence = [producer, start, plain, update, call, done]
+    computation = types.SimpleNamespace(name="body")
+    schedule = mock.Mock()
+    schedule.sequence.return_value = sequence
+    module = mock.Mock()
+    module.schedule.return_value = schedule
+    module.make_nonfusion_computations.return_value = [computation]
+
+    (summary,) = mao.async_schedule_summary(
+        module, computation_filter=lambda m: lambda c: True
+    )
+    self.assertEqual(summary["computation"], "body")
+    self.assertEqual(summary["instructions"], 6)
+    self.assertEqual(
+        summary["counts"],
+        {
+            "kAsyncStart": 1, "kAsyncUpdate": 1, "kAsyncDone": 1,
+            "kCall": 1, "kCustomCall": 0,
+        },
+    )
+    notable = {n["name"]: n for n in summary["notable"]}
+    self.assertEqual(
+        list(notable),
+        ["call-start.205", "call-start.205.update", "call.9", "call-done.205"],
+    )
+    self.assertEqual(notable["call-start.205"]["core_ids"], [0])
+    self.assertEqual(notable["call-start.205"]["queue"], 'sparsecore:"0"')
+    self.assertEqual(notable["call-start.205.update"]["position"], 3)
+    self.assertEqual(
+        notable["call-start.205.update"]["operands"],
+        ["call-start.205", "ragged_gather_reduce_tc.177"],
+    )
+
 
 
 if __name__ == "__main__":

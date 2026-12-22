@@ -386,6 +386,11 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # With the above: False hoists async starts only and leaves every done
   # where XLA scheduled it.
   max_async_overlap_move_dones: bool = True
+  # With the above (diagnostic): write each module's HLO text before and after
+  # the pass, plus a JSON summary of its async ops, to this directory. Process
+  # 0 only unless ``max_async_overlap_dump_all_ranks``. Empty: no dump.
+  max_async_overlap_dump_dir: str = ""
+  max_async_overlap_dump_all_ranks: bool = False
   # ``components`` to restore when ``enable`` is set; maintained by
   # ``sync_compile_components``, not a user option.
   enabled_components: Annotated[list[str] | None, tyro.conf.Suppress] = None

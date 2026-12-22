@@ -20,6 +20,15 @@ others keep XLA's positions. ``core=0`` moves only those pinned to SparseCore 0
 FSDP collectives). ``compile.max_async_overlap_move_dones=False`` hoists starts only and
 leaves every done in place. By default the pass moves every pair's start and done.
 
+``compile.max_async_overlap_dump_dir`` (diagnostic, process 0 only unless
+``compile.max_async_overlap_dump_all_ranks``) writes, for each module the pass looks at,
+its HLO text before (``*.pre_mao.txt``) and after (``*.post_mao.txt``) the pass, plus a
+JSON summary of every async op and SparseCore offload call per computation
+(``max_async_overlap_transform.async_schedule_summary``), and logs each computation's
+kAsyncStart/kAsyncUpdate/kAsyncDone/kCall counts. With a queue filter that matches
+nothing, it dumps without changing the schedule. At the end of step 1 it logs where XLA's
+own dumps go if ``--xla_dump_to`` is set.
+
 The pass is a Python callback, so XLA takes the GIL for EVERY compile while it is registered.
 torch_tpu compiles on its own threads, while blocking calls such as a host-to-device copy hold the GIL
 on the main thread. A compile that starts while such a call is waiting therefore deadlocks:
@@ -34,7 +43,10 @@ registration.
 """
 
 import faulthandler
+import json
 import logging
+import os
+import re
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +54,54 @@ logger = logging.getLogger(__name__)
 _NAME = "tt_max_async_overlap"
 # Seconds step 1 (trace + compile of the step modules) may take before the watchdog fires.
 _WATCHDOG_S = 1800
+_XLA_DUMP_TO_RE = re.compile(r"--xla_dump_to=(\S+)")
+
+
+def _process_index() -> int:
+  """This process's rank, from the launcher's environment (0 if unknown)."""
+  for var in ("RANK", "JOB_COMPLETION_INDEX", "TPU_WORKER_ID", "CLOUD_TPU_TASK_ID"):
+    value = os.environ.get(var)
+    if value is not None and value.strip().isdigit():
+      return int(value)
+  return 0
+
+
+def xla_dump_dirs() -> list[str]:
+  """``--xla_dump_to`` directories from ``XLA_FLAGS`` / ``LIBTPU_INIT_ARGS``."""
+  dirs = []
+  for var in ("XLA_FLAGS", "LIBTPU_INIT_ARGS"):
+    dirs += _XLA_DUMP_TO_RE.findall(os.environ.get(var, ""))
+  return dirs
+
+
+def _dump_module(mao, module, dump_dir: str, index: int, stage: str) -> None:
+  """Writes ``module``'s HLO text and async summary; logs per-computation counts."""
+  base = os.path.join(dump_dir, f"{index:03d}.{module.name}.{stage}_mao")
+  try:
+    os.makedirs(dump_dir, exist_ok=True)
+    with open(base + ".txt", "w") as f:
+      f.write(module.to_string())
+    summary = mao.async_schedule_summary(module)
+    with open(base + ".summary.json", "w") as f:
+      json.dump(summary, f, indent=1)
+  except Exception as e:  # pylint: disable=broad-except
+    logger.warning("max_async_overlap dump %s (%s): failed: %s", module.name, stage, e)
+    return
+  for comp in summary:
+    counts = comp["counts"]
+    offload = [
+        n for n in comp["notable"]
+        if n["opcode"] in ("kAsyncStart", "kCall") and (n["core_ids"] or "call" in n["name"])
+    ]
+    logger.info(
+        "max_async_overlap dump %s/%s %s: %d instrs, async start=%d update=%d done=%d,"
+        " call=%d custom-call=%d; offload starts/calls (first 6 of %d): %s",
+        module.name, comp["computation"], stage, comp["instructions"],
+        counts["kAsyncStart"], counts["kAsyncUpdate"], counts["kAsyncDone"],
+        counts["kCall"], counts["kCustomCall"], len(offload),
+        [(n["name"], n["position"], n["opcode"], n["core_ids"]) for n in offload[:6]],
+    )
+  logger.info("max_async_overlap dump %s %s: wrote %s.{txt,summary.json}", module.name, stage, base)
 
 
 def maybe_register(compile_config, trainer=None) -> None:
@@ -66,6 +126,9 @@ def maybe_register(compile_config, trainer=None) -> None:
   pair_filter = mao.AsyncPairFilter.parse(",".join(compile_config.max_async_overlap_queues))
   move_dones = compile_config.max_async_overlap_move_dones
   filtered = pair_filter is not None or not move_dones
+  dump_dir = compile_config.max_async_overlap_dump_dir or None
+  if dump_dir and not compile_config.max_async_overlap_dump_all_ranks and _process_index() != 0:
+    dump_dir = None
   seen = []
 
   def transform(serialized: bytes) -> bytes | None:
@@ -75,6 +138,8 @@ def maybe_register(compile_config, trainer=None) -> None:
     if not mao.async_issuing_body_names(module):
       return None
     seen.append(module.name)
+    if dump_dir:
+      _dump_module(mao, module, dump_dir, len(seen), "pre")
     try:
       if filtered:
         results = mao.transform_module(module, pair_filter=pair_filter, move_dones=move_dones)
@@ -83,6 +148,8 @@ def maybe_register(compile_config, trainer=None) -> None:
     except mao.ScheduleTransformError as e:
       logger.warning("max_async_overlap %s: validation failed, schedule kept: %s", module.name, e)
       return None
+    if dump_dir:
+      _dump_module(mao, module, dump_dir, len(seen), "post")
     if filtered:
       for computation, _, result in results:
         logger.info(
@@ -123,5 +190,10 @@ def maybe_register(compile_config, trainer=None) -> None:
       logger.warning("max_async_overlap: no module with an async-issuing loop compiled in step 1"
                      " (filter %s); pass cleared unused", names or "none")
     logger.info("max_async_overlap cleared after step 1 (modules seen: %s)", seen)
+    if dump_dir:
+      logger.info("max_async_overlap dump: pre/post-pass HLO and summaries in %s", dump_dir)
+    for xla_dir in xla_dump_dirs():
+      logger.info("max_async_overlap: XLA's own dumps (--xla_dump_to) are in %s"
+                  " (*after_optimizations.txt = final schedule)", xla_dir)
 
   trainer.train_step = train_step_then_clear

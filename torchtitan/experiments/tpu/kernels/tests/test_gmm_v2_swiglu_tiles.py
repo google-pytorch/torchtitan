@@ -125,6 +125,55 @@ class ResolveTilesTest(parameterized.TestCase):
   def test_divisor_tile(self, size, cap, expected):
     self.assertEqual(gmm_v2_swiglu._divisor_tile(size, cap), expected)
 
+  def test_deepseek_v3_tuned_tiles_env_opt_in(self):
+    with (
+        mock.patch.dict("os.environ", {"TT_GMM_V2_DSV3_TILES": "1"}),
+        mock.patch.object(
+            gmm_v2_swiglu, "_TILE_SIZES_HAS_RHS_BUFFER_COUNT", True
+        ),
+        mock.patch.object(
+            gmm_v2_swiglu,
+            "_make_tile_sizes",
+            side_effect=lambda *, tile_m, tile_k, tile_n, bucket_base, rhs_buffer_count=None: gmm_v2_swiglu.tokamax_gmm_v2.TileSizes(
+                tile_m=tile_m,
+                tile_k=tile_k,
+                tile_n=tile_n,
+                bucket_base=bucket_base,
+            ),
+        ),
+    ):
+      self.assertEqual(
+          self._resolve(196608, 7168, 2048),
+          [
+              (512, 3584, 1024),  # w13 fwd
+              (512, 3584, 2048),  # w13 remat
+              (768, 2048, 3584),  # w2 fwd
+              (512, 1792, 2048),  # w2 dgrad
+              (512, 4096, 1792),  # w13 dgrad
+              (768, 1024, 4096),  # dW13
+              (768, 1024, 3584),  # dW2
+          ],
+      )
+
+  def test_deepseek_v3_tuned_tiles_without_rhs_buffer_count(self):
+    with (
+        mock.patch.dict("os.environ", {"TT_GMM_V2_DSV3_TILES": "1"}),
+        mock.patch.object(
+            gmm_v2_swiglu, "_TILE_SIZES_HAS_RHS_BUFFER_COUNT", False
+        ),
+    ):
+      self.assertEqual(
+          self._resolve(196608, 7168, 2048),
+          [
+              (768, 3584, 512),  # w13 fwd (3-buffer safe)
+              (768, 3584, 1024),  # w13 remat (3-buffer safe)
+              (768, 2048, 1792),  # w2 fwd (3-buffer safe)
+              (512, 1792, 2048),  # w2 dgrad
+              (512, 4096, 1792),  # w13 dgrad
+              (768, 1024, 4096),  # dW13
+              (768, 1024, 3584),  # dW2
+          ],
+      )
 
 if __name__ == "__main__":
   absltest.main()

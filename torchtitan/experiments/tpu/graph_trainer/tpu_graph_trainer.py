@@ -75,6 +75,7 @@ from torchtitan.experiments.tpu.profiling.step_marker import training_step_marke
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
 from torchtitan.experiments.tpu.parallelize import install_tpu_parallelize
 from torchtitan.experiments.tpu.utils import split_optimizers_by_mesh
+from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.protocols.model import BaseModel
 from torchtitan.training_engine import TrainingEngine
 
@@ -369,6 +370,10 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         # steps as the required capacity factor.
         self._ep_load_stats_L2: torch.Tensor | None = None
         self._ep_load_stats_enabled = False
+        # Models with aux losses: compiled steps return each ``AuxLoss``
+        # buffer in the loss metrics (``_with_aux_loss_outputs``). Enabled
+        # once the model is built (``_initialize_model``).
+        self._aux_loss_outputs_enabled = False
         # Fork divergence from upstream pytorch/torchtitan: upstream's
         # GraphTrainingEngine runs PP=1 through ``GraphRuntime`` (#4666). The
         # TPU engine keeps tracing the whole step itself, so it owns the lazy
@@ -534,6 +539,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             _dump_weight_stats(self.model_parts)
         self._ep_drop_stats_enabled = self._configure_ep_drop_stats()
         self._ep_load_stats_enabled = self._configure_ep_load_stats()
+        self._aux_loss_outputs_enabled = self._configure_aux_loss_outputs()
 
     def _ep_step_stats_unavailable(
         self, *, allow_stacked: bool = False
@@ -679,6 +685,48 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             )
             return False
         return True
+
+    def _configure_aux_loss_outputs(self) -> bool:
+        """Whether compiled steps return the ``AuxLoss`` buffers for logging.
+
+        Warns when the model has aux losses but their metrics can't be logged;
+        their gradients are unaffected.
+        """
+        if not any(_aux_losses_with_buffer(part) for part in self.model_parts):
+            return False
+        unavailable = None
+        if self.config.compile.precompile_artifact_dir:
+            # precompile_main traces the plain loss function.
+            unavailable = "a precompiled step does not return them"
+        elif self._optimizer_in_graph:
+            # It never runs the optimizer pre-hook that zeroes the buffers
+            # (``register_aux_loss_zero_hook``), nor logs them.
+            unavailable = "the in-graph optimizer step does not log them"
+        elif self._optimizer_separate_graph:
+            # ``apply_compiled_optimizer`` replaces ``OptimizersContainer.step``,
+            # which skips its step pre-hooks, so the buffers are never rolled
+            # into the logged metric (it stays 0) nor zeroed.
+            unavailable = "the separate-graph optimizer step does not log them"
+        if unavailable is not None:
+            logger.warning(
+                f"[aux_loss] aux-loss metrics are not logged: {unavailable}"
+            )
+            return False
+        return True
+
+    def _pop_aux_loss_outputs(self, model: nn.Module, loss_metrics: Any) -> Any:
+        """Unwraps ``_with_aux_loss_outputs``'s ``(metrics, aux_loss_buffers)``.
+
+        Copies each ``AuxLoss`` buffer's in-graph value into the eager buffer
+        and returns the loss function's own metrics.
+        """
+        if not self._aux_loss_outputs_enabled:
+            return loss_metrics
+        loss_metrics, aux_loss_buffers = loss_metrics
+        modules = dict(model.named_modules())
+        for fqn, value in aux_loss_buffers.items():
+            modules[fqn].instance_acc.copy_(value)
+        return loss_metrics
 
     def _pop_ep_drop_stat_outputs(self, outputs: Any) -> Any:
         """Unwraps ``_with_ep_drop_stat_outputs``'s ``(outputs, stats, overflow)``.
@@ -1210,7 +1258,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             else:
                 fwd_bwd_fn = make_fwd_bwd_step(
                     model,
-                    self.loss_fn,
+                    self._traced_loss_fn(model),
                     collect_moe_routing_metrics=self._collect_moe_routing_metrics,
                 )
                 if self._ep_drop_stats_enabled:
@@ -1286,7 +1334,9 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             outputs = FwdBwdOutputs(
                 loss=loss, grads=grads, routing_metrics=(), loss_metrics={}
             )
-        self.last_loss_metrics = outputs.loss_metrics
+        self.last_loss_metrics = self._pop_aux_loss_outputs(
+            model, outputs.loss_metrics
+        )
         if self._collect_moe_routing_metrics:
             set_moe_routing_metric_tensors([model], list(outputs.routing_metrics))
 
@@ -1302,6 +1352,13 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             accumulate_param_grads_(uniq_params, uniq_grads)
 
         return outputs.loss
+
+    def _traced_loss_fn(self, model: nn.Module) -> Callable:
+        """The loss function a traced step calls: ``self.loss_fn``, plus the
+        ``AuxLoss`` buffers when the model has aux losses."""
+        if not self._aux_loss_outputs_enabled:
+            return self.loss_fn
+        return _with_aux_loss_outputs(self.loss_fn, model)
 
     def _clip_grad_norm(self) -> torch.Tensor:
         if self._compiled_grad_norm is None:
@@ -1474,6 +1531,44 @@ def _check_in_graph_optimizer_grad_accum(
             "'separate_graph', or set training.num_tokens_per_train_step so "
             "that gradient accumulation is 1."
         )
+
+
+def _aux_losses_with_buffer(model: nn.Module) -> dict[str, AuxLoss]:
+    """The model's ``AuxLoss`` modules that keep an ``instance_acc`` buffer, by FQN.
+
+    ``MoELoadBalanceAuxLoss`` deletes it (models/common/moe.py:254): it logs
+    through the MoE routing metrics instead.
+    """
+    return {
+        fqn: module
+        for fqn, module in model.named_modules()
+        if isinstance(module, AuxLoss) and "instance_acc" in module._buffers
+    }
+
+
+def _with_aux_loss_outputs(loss_fn: Callable, model: nn.Module) -> Callable:
+    """Returns ``loss_fn`` with each ``AuxLoss`` buffer added to its metrics.
+
+    An aux loss adds its value to its ``instance_acc`` buffer in the forward,
+    but in a traced step that write does not reach the eager buffer, so the
+    logged ``<aux loss>/mean`` stayed 0. The wrapped loss returns
+    ``(loss, (metrics, {fqn: instance_acc}))``, read after the forward, and
+    ``TpuGraphTrainingEngine._pop_aux_loss_outputs`` copies the values back. A
+    layer whose aux loss does not run in this step returns its buffer
+    unchanged.
+    """
+
+    def loss_with_aux_loss_outputs(pred, labels, **kwargs):
+        result = loss_fn(pred, labels, **kwargs)
+        # Same convention as ``compute_annotated_loss``: a bare loss has no metrics.
+        loss, metrics = result if isinstance(result, tuple) else (result, {})
+        aux_loss_buffers = {
+            fqn: module.instance_acc.clone()
+            for fqn, module in _aux_losses_with_buffer(model).items()
+        }
+        return loss, (metrics, aux_loss_buffers)
+
+    return loss_with_aux_loss_outputs
 
 
 def _with_ep_drop_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:

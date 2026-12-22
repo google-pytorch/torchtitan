@@ -173,6 +173,7 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuRoutedExperts,
 )
 from torchtitan.models.common import ComplexRoPE, Linear
+from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.moe import MoE, MoELoadBalanceAuxLoss
 from torchtitan.models.llama3.config_registry import (
@@ -3273,6 +3274,73 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
     self.assertIsNone(trainer._ep_overflow_L)
 
 
+class TpuGraphTrainerAuxLossOutputsTest(absltest.TestCase):
+
+  def test_aux_loss_buffers_round_trip_through_the_loss_metrics(self):
+    aux_loss = AuxLoss(AuxLoss.Config(coeff=1.0))
+    model = nn.Sequential(nn.Linear(2, 2), aux_loss)
+    trainer = SimpleNamespace(_aux_loss_outputs_enabled=True)
+    loss = torch.tensor(1.0)
+    metrics = {"tokens": torch.tensor(4.0)}
+    # In a traced step the forward's write lands only in the graph's copy.
+    aux_loss.instance_acc.add_(3.0)
+    out_loss, loss_metrics = tpu_graph_trainer_module._with_aux_loss_outputs(
+        lambda pred, labels: (loss, metrics), model
+    )(None, None)
+    aux_loss.instance_acc.zero_()
+    popped = TpuGraphTrainingEngine._pop_aux_loss_outputs(
+        typing.cast(typing.Any, trainer), model, loss_metrics
+    )
+    self.assertIs(out_loss, loss)
+    self.assertIs(popped, metrics)
+    self.assertEqual(aux_loss.instance_acc.item(), 3.0)
+
+  def test_bare_loss_gets_empty_metrics(self):
+    model = nn.Sequential(AuxLoss(AuxLoss.Config(coeff=1.0)))
+    _, (metrics, buffers) = tpu_graph_trainer_module._with_aux_loss_outputs(
+        lambda pred, labels: torch.tensor(1.0), model
+    )(None, None)
+    self.assertEqual(metrics, {})
+    self.assertEqual(list(buffers), ["0"])
+
+  def test_aux_loss_outputs_off_where_the_step_cannot_log_them(self):
+    model = nn.Sequential(AuxLoss(AuxLoss.Config(coeff=1.0)))
+    for precompile_dir, in_graph, separate_graph, enabled in (
+        ("", False, False, True),
+        ("/tmp/artifacts", False, False, False),
+        ("", True, False, False),
+        ("", False, True, False),
+    ):
+      with self.subTest(
+          precompile_dir=precompile_dir,
+          in_graph=in_graph,
+          separate_graph=separate_graph,
+      ):
+        trainer = SimpleNamespace(
+            config=SimpleNamespace(
+                compile=SimpleNamespace(precompile_artifact_dir=precompile_dir)
+            ),
+            model_parts=[model],
+            _optimizer_in_graph=in_graph,
+            _optimizer_separate_graph=separate_graph,
+        )
+        with mock.patch.object(tpu_graph_trainer_module, "logger") as log_mock:
+          got = TpuGraphTrainingEngine._configure_aux_loss_outputs(
+              typing.cast(typing.Any, trainer)
+          )
+        self.assertEqual(got, enabled)
+        self.assertEqual(log_mock.warning.called, not enabled)
+
+  def test_aux_loss_without_buffer_adds_no_outputs(self):
+    aux_loss = AuxLoss(AuxLoss.Config(coeff=1.0))
+    # As MoELoadBalanceAuxLoss does (models/common/moe.py:254).
+    del aux_loss.instance_acc
+    model = nn.Sequential(nn.Linear(2, 2), aux_loss)
+    self.assertEqual(
+        tpu_graph_trainer_module._aux_losses_with_buffer(model), {}
+    )
+
+
 class ForeachGradAccumulationTest(absltest.TestCase):
   """``_accumulate_param_grads_foreach_`` vs ``accumulate_param_grads_``."""
 
@@ -3327,6 +3395,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
+    trainer._aux_loss_outputs_enabled = False
     trainer.parallelism_context = None
     for enabled in (False, True):
       with self.subTest(foreach_grad_accum=enabled):
@@ -3365,6 +3434,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
       trainer._collect_moe_routing_metrics = False
       trainer._ep_drop_stats_enabled = False
       trainer._ep_load_stats_enabled = False
+      trainer._aux_loss_outputs_enabled = False
       trainer.parallelism_context = None
       trainer.loss_fn = (
           lambda pred, labels, *, global_valid_tokens: pred.sum()
@@ -3456,6 +3526,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
+    trainer._aux_loss_outputs_enabled = False
     trainer.train_context = contextlib.nullcontext
     trainer.parallelism_context = None
     trainer.loss_fn = (
@@ -3764,6 +3835,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
+    trainer._aux_loss_outputs_enabled = False
     trainer.parallelism_context = None
     trainer.loss_fn = (
         lambda pred, labels, *, global_valid_tokens: pred.sum()
@@ -3935,6 +4007,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._trace_cache = {}
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
+    trainer._aux_loss_outputs_enabled = False
     trainer._collect_moe_routing_metrics = False
     trainer._trace_cache_key = lambda *a: "k"
     trainer._select_active_trace = lambda k: False

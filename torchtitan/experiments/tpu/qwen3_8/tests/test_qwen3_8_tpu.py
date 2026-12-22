@@ -382,9 +382,18 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
       self.assertEqual(moe.router.num_experts, 64)
       self.assertEqual(moe.router.top_k, 10)
       self.assertEqual(moe.router.gate.out_features, 64)
-      self.assertEqual(moe.routed_experts.inner_experts.num_experts, 64)
-      self.assertEqual(moe.routed_experts.token_dispatcher.num_experts, 64)
-      self.assertEqual(moe.routed_experts.inner_experts.hidden_dim, 2048)
+      experts = moe.routed_experts
+      self.assertEqual(experts.num_experts, 64)
+      self.assertEqual(experts.token_dispatcher.num_experts, 64)
+      # Upstream's routed experts are ``w13`` / ``w2`` GroupedLinears; the TPU
+      # converters replace them with ``inner_experts``.
+      if experts.inner_experts is not None:
+        self.assertEqual(experts.inner_experts.num_experts, 64)
+        self.assertEqual(experts.inner_experts.hidden_dim, 2048)
+      else:
+        self.assertEqual(experts.w13.group_size, 64)
+        self.assertEqual(experts.w2.group_size, 64)
+        self.assertEqual(experts.w13.out_features, 2048)
     with self.assertRaisesRegex(ValueError, "below top_k"):
       qwen3_8_tpu.model_registry("2.4T-A95B", seq_len=4096, num_experts=8)
     with self.assertRaisesRegex(ValueError, "num_layers"):

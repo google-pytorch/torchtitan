@@ -136,6 +136,7 @@ class TpuMLAAttention(Attention):
         mla_attention,
     )
 
+    x = self._gather_tp_input(x)
     q_latent = self.q_norm(self.wq_a(x))
     inputs = mla_kernel_inputs(
         self, x, q_latent, attention_masks, positions, segment_ids)

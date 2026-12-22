@@ -18,10 +18,8 @@ from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
 from torchtitan.components.optimizer import LRSchedulersContainer
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.components.optimizer import default_adamw
-from torchtitan.config.configs import (
-    ParallelismConfig,
-    TrainingConfig,
-)
+from torchtitan.config.configs import TrainingConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.activation_checkpoint import SelectiveAC
 from torchtitan.experiments.tpu.components.activation_checkpoint import TPUSelectiveAC
 from . import attention as _tpu_attention  # noqa: F401  (registers splash_tpu

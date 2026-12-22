@@ -247,6 +247,7 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # drop `enable`, `enabled_components` and the enable/components sync and
   # validation.
   enable: bool = False
+  mode: str = "aot_fx_trace"
   backend: str = "tpu"
   pass_pipeline: str = "tpu"
   memory_policy: TpuGraphTrainerMemoryPolicy = "default"

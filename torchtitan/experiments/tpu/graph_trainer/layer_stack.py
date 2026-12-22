@@ -90,7 +90,6 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
     LAYER_OUTPUT,
 )
-from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.moe import MoE
 from torchtitan.protocols.module import Module
@@ -991,24 +990,26 @@ def check_layers_are_stackable(layers: nn.ModuleDict, period: int = 1) -> None:
                 "drop --compile.use-scan-layers, or set "
                 "load_balance_coeff to None."
             )
-        # `AuxLoss.inject` adds the logged value to the loss's `instance_acc`
-        # buffer in the forward, and a scan body cannot write a tensor it
-        # closed over (`MoELoadBalanceAuxLoss` drops the buffer for this
-        # reason, models/common/moe.py:203-208).
-        logging_aux_losses = sorted(
+        # A logged DeepSeek-V3.2 `IndexerLoss` adds its value to its
+        # `instance_acc` buffer in the forward (`AuxLoss.inject`), and a scan
+        # body cannot write a tensor it closed over. Imported here so this
+        # generic module does not load the V3.2 model.
+        from torchtitan.experiments.tpu.deepseek_v32.model import IndexerLoss
+
+        logging_indexer_losses = sorted(
             {
                 type(m).__name__
                 for m in layer.modules()
-                if isinstance(m, AuxLoss) and "instance_acc" in m._buffers
+                if isinstance(m, IndexerLoss) and "instance_acc" in m._buffers
             }
         )
-        if logging_aux_losses:
+        if logging_indexer_losses:
             raise ValueError(
-                f"layer {key} holds {logging_aux_losses}, which log their value "
-                "by writing a buffer in the forward, and a scan body cannot "
-                "write a buffer. Drop --compile.use-scan-layers, or stop "
-                "logging the loss (DeepSeek-V3.2: IndexerLoss.Config("
-                "log_metric=False)) or turn it off (indexer_loss=None)."
+                f"layer {key} holds {logging_indexer_losses}, which log their "
+                "value by writing a buffer in the forward, and a scan body "
+                "cannot write a buffer. Drop --compile.use-scan-layers, or "
+                "stop logging the loss (IndexerLoss.Config(log_metric=False)) "
+                "or turn it off (indexer_loss=None)."
             )
         got = specs[i]
         if got != template:

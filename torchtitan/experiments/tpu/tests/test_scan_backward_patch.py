@@ -24,6 +24,8 @@ from unittest import mock
 from absl.testing import absltest
 import torch
 from torch._higher_order_ops.scan import ScanAutogradImpl, scan
+from torch.fx import traceback as fx_traceback
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.utils._python_dispatch import TorchDispatchMode
 import torch.utils._pytree as pytree
 from torch_tpu._internal.compile import scan as tpu_scan
@@ -172,6 +174,46 @@ class ScanBackwardPatchTest(base_device_test.BaseAcceleratorDeviceTest):
           [t for t in targets if "index_copy" in t or "scatter" in t],
           f"the step body still writes rows by scatter: {targets}",
       )
+
+  def test_the_step_body_keeps_the_annotations_of_the_combine_graph(self):
+    """Each traced node keeps its source's annotations plus the reverse one.
+
+    The EP chunk barrier pass finds each MoE chunk by its `ep_chunk_idx`
+    annotation; a step body without it gets no backward chunk barriers.
+    Traced with `make_fx` on fake tensors, as the TPU graph trainer does: the
+    `aot_eager` path of `_backward` records no annotations at all.
+    """
+    annotation = {"ep_chunk_idx": 3}
+    init = torch.randn(3)
+    xs = torch.randn(5, 3)
+    combine_gm = make_fx(_body)(init, xs[0])
+    for node in combine_gm.graph.nodes:
+      if node.op == "call_function":
+        node.meta["custom"] = dict(annotation)
+    seen = self._record_rewritten_scans()
+    # Makes this device the one that honours the reverse annotation.
+    self.enter_context(
+        mock.patch.object(
+            scan_backward_patch, "_REVERSE_SCAN_DEVICE_TYPE", xs.device.type
+        )
+    )
+
+    with fx_traceback.preserve_node_meta():
+      make_fx(
+          lambda init, xs: scan_backward_patch._scan_over_descending_index(
+              combine_gm, [init], [xs], []
+          ),
+          tracing_mode="fake",
+      )(init, xs)
+
+    self.assertLen(seen, 1)
+    want = {**annotation, tpu_scan.SCAN_REVERSE_ANNOTATION: True}
+    annotated = [
+        node
+        for node in seen[0].graph.nodes
+        if node.meta.get("custom") == want
+    ]
+    self.assertNotEmpty(annotated, "the step body lost the annotation")
 
   def test_the_gradients_depend_on_torch_tpu_reversing_the_loop(self):
     """Why the gradient check above also covers the reverse request.

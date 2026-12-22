@@ -8,8 +8,10 @@ from typing import cast
 import pytest
 import torch
 
+from torchtitan.config import derive
 from torchtitan.experiments.tpu.components.ffn import (
     TpuPackedFeedForward,
+    TpuSingleProjPackedFeedForward,
     TpuTwoProjFeedForward,
     TpuTwoProjFeedForwardConverter,
 )
@@ -17,6 +19,7 @@ from torchtitan.experiments.tpu.examples.gemma4.model import GeGLU, Gemma4FeedFo
 from torchtitan.experiments.tpu.graph_trainer.config import (
     apply_tpu_graph_trainer_model_transforms,
 )
+from torchtitan.experiments.tpu.kernels.fp8_linear import TpuFp8Linear
 from torchtitan.experiments.tpu.qwen3.config_registry import (
     graph_trainer_qwen3_debugmodel,
 )
@@ -24,12 +27,12 @@ from torchtitan.models.common.config_utils import (
     _make_fused_linear_init,
     make_ffn_config,
 )
-from torchtitan.models.common.dist_gemm import AsyncColumnParallelLinear
-from torchtitan.models.common.feed_forward import (
-    FeedForward,
-    SigmoidGatedFeedForward,
-)
+from torchtitan.models.common.async_linear import AsyncColumnParallelLinear
+from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.linear import Linear
+# Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
+from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import
+from torchtitan.models.qwen3_5.moe import SigmoidGatedFeedForward
 
 DIM = 16
 HIDDEN_DIM = 32
@@ -111,7 +114,7 @@ def test_converter_filters_configs():
   )
   assert converter.convert(sigmoid_cfg) is sigmoid_cfg
 
-  # A non-Linear w13 (e.g. dist_gemm) owns its GEMM and is left alone.
+  # A non-Linear w13 (e.g. async_linear) owns its GEMM and is left alone.
   async_cfg = replace(
       config,
       w13=AsyncColumnParallelLinear.Config(
@@ -247,6 +250,73 @@ def test_packed_ffn_matches_upstream(bias, shape):
         atol=1e-4,
         rtol=1e-4,
     )
+
+
+def test_single_proj_packed_ffn_matches_upstream():
+  upstream, _ = _build_upstream_and_two_proj()
+  single = derive(_ffn_config(), TpuSingleProjPackedFeedForward.Config).build()
+  single.load_state_dict(upstream.state_dict())
+
+  upstream_input = torch.randn(2, 3, DIM, requires_grad=True)
+  single_input = upstream_input.detach().clone().requires_grad_()
+  upstream_output = upstream(upstream_input)
+  single_output = single(single_input)
+  torch.testing.assert_close(
+      single_output, upstream_output, atol=1e-4, rtol=1e-4
+  )
+
+  grad = torch.randn_like(upstream_output)
+  upstream_output.backward(grad)
+  single_output.backward(grad)
+  torch.testing.assert_close(
+      single_input.grad, upstream_input.grad, atol=1e-4, rtol=1e-4
+  )
+  for name, param in single.named_parameters():
+    torch.testing.assert_close(
+        param.grad,
+        upstream.get_parameter(name).grad.reshape(param.shape),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+  # A TpuFp8Linear w13 (DeepSeek-V3's FP8 recipes) is configured stacked, as
+  # upstream's, and built as one [2F, D] FP8 projection, which upstream's
+  # stacked FeedForward cannot hold. Same seed, same initial values.
+  config = _ffn_config()
+  fp8_w13 = TpuFp8Linear.Config(
+      in_features=DIM,
+      out_features=HIDDEN_DIM,
+      num_linears=2,
+      param_init=config.w13.param_init,
+  )
+  fp8 = derive(
+      config, TpuSingleProjPackedFeedForward.Config, w13=fp8_w13
+  ).build()
+  assert type(fp8.w13) is TpuFp8Linear
+  assert fp8.w13.num_linears == 1
+  assert tuple(fp8.w13.weight.shape) == (2 * HIDDEN_DIM, DIM)
+  for module in (upstream, fp8):
+    torch.manual_seed(1234)
+    module.init_states()
+  upstream_state = upstream.state_dict()
+  fp8_state = fp8.state_dict()
+  assert fp8_state.keys() == upstream_state.keys()
+  for key, value in upstream_state.items():
+    torch.testing.assert_close(fp8_state[key], value, rtol=0, atol=0)
+
+  # The forward calls the w13 module, so TpuFp8Linear.forward (the FP8 GEMM)
+  # is not bypassed by an F.linear on its weight. Its Pallas kernel needs a
+  # TPU, so a plain linear stands in for it and counts the calls.
+  w13_calls = []
+
+  def w13_forward(x: torch.Tensor) -> torch.Tensor:
+    w13_calls.append(x)
+    return torch.nn.functional.linear(x, fp8.w13.weight)
+
+  fp8.w13.forward = w13_forward
+  x = torch.randn(2, 3, DIM)
+  torch.testing.assert_close(fp8(x), upstream(x), atol=1e-4, rtol=1e-4)
+  assert len(w13_calls) == 1
 
 
 def test_graph_trainer_packs_only_non_scan_zero3_without_tp():

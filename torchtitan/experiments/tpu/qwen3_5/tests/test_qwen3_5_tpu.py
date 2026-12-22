@@ -1941,7 +1941,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       ):
         gt_qwen3_5.parallelize_qwen3_5(
             None,
-            parallel_dims=SimpleNamespace(**enabled),
+            parallelism_context=SimpleNamespace(**enabled),
             training=None,
             parallelism=None,
             compile_config=None,
@@ -1951,13 +1951,13 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
 
   def test_graph_trainer_parallelize_ep_requires_simplefsdp(self):
     """Tests that GraphTrainer EP without SimpleFSDP fails before the model is touched."""
-    parallel_dims = SimpleNamespace(
+    parallelism_context = SimpleNamespace(
         tp_enabled=False, cp_enabled=False, pp_enabled=False, ep_enabled=True
     )
     with self.assertRaisesRegex(NotImplementedError, "EP requires SimpleFSDP"):
       gt_qwen3_5.parallelize_qwen3_5(
           None,
-          parallel_dims=parallel_dims,
+          parallelism_context=parallelism_context,
           training=None,
           parallelism=SimpleNamespace(use_simple_fsdp=False),
           compile_config=None,

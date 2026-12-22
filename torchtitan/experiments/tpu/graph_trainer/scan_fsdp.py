@@ -242,6 +242,31 @@ def _movedim_reduce_scatter_tensor(
     """
     if scatter_dim < 0:
         scatter_dim += self.ndim
+    if (
+        scatter_dim != 0
+        and os.environ.get("TT_SCAN_NATIVE_AG_DIM", "0") == "1"
+        and self.device.type == "tpu"
+        and self.ndim == 3
+        and hasattr(getattr(torch.ops, "tpu", None), "_reduce_scatter_dim")
+    ):
+        resolved = _resolve_tpu_group(group, tag)
+        if resolved is not None:
+            group_size, group_name = resolved
+            if self.shape[scatter_dim] % group_size == 0:
+                shard_shape = tuple(
+                    s // group_size if i == scatter_dim else s
+                    for i, s in enumerate(self.shape)
+                )
+                if _is_native_tpu_ag_dim_aligned(
+                    shard_shape, scatter_dim, self.element_size()
+                ):
+                    return torch.ops.tpu._reduce_scatter_dim.default(
+                        self.contiguous(),
+                        reduceOp,
+                        scatter_dim,
+                        group_size,
+                        group_name,
+                    )
     t = self.movedim(scatter_dim, 0).contiguous() if scatter_dim != 0 else self
     orig_cols = None
     if t.ndim == 2:
@@ -560,9 +585,9 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
             and mesh.mesh_dim_names[-1] == "ep"
             and isinstance(param.placements[-1], Shard)
         ):
-            # A routed-expert stack under EP: (efsdp, ep). The body works on
+            # A routed-expert stack under EP: (edp_shard, ep). The body works on
             # this rank's EP-local experts, so the `ep` axis stays local and
-            # only `efsdp` is gathered (see `shard_expert_stacks`).
+            # only `edp_shard` is gathered (see `shard_expert_stacks`).
             fsdp_axis = 0
             replicate_group = None
             replicate_group_name = None
@@ -577,8 +602,8 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
             )
         placement = param.placements[fsdp_axis]
         if fsdp_axis != mesh.ndim - 1 and isinstance(placement, _StridedShard):
-            # efsdp on the expert axis that `ep` already splits: SimpleFSDP
-            # records it as strided over the ep blocks. Each rank's efsdp
+            # edp_shard on the expert axis that `ep` already splits: SimpleFSDP
+            # records it as strided over the ep blocks. Each rank's edp_shard
             # pieces concatenate into its contiguous EP-local experts, so for
             # the body's gather it is a plain Shard of that axis.
             ep_placement = param.placements[-1]
@@ -587,7 +612,7 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
                 or placement.split_factor != mesh.size(mesh.ndim - 1)
             ):
                 raise ValueError(
-                    f"{name} is {placement} on efsdp with {ep_placement} on "
+                    f"{name} is {placement} on edp_shard with {ep_placement} on "
                     "ep, which the scan body's gather does not handle"
                 )
             placement = Shard(placement.dim)
@@ -648,7 +673,7 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
 
 def configure_simple_fsdp_shard_dims(
     model: nn.Module,
-    parallel_dims: Any,
+    parallelism_context: Any,
 ) -> list[str]:
     """Picks SimpleFSDP shard axes that divide evenly, for any decoder model.
 
@@ -658,15 +683,15 @@ def configure_simple_fsdp_shard_dims(
 
     Args:
         model: The model to configure, before ``apply_simple_fsdp``.
-        parallel_dims: Parallel dimensions; FSDP degree is ``dp_shard * cp``.
+        parallelism_context: Parallel dimensions; FSDP degree is ``dp_shard * cp``.
 
     Returns:
         FQNs of the modules moved to dim 1.
     """
-    if parallel_dims is None:
+    if parallelism_context is None:
         return []
-    fsdp_degree = getattr(parallel_dims, "dp_shard", 1) * getattr(
-        parallel_dims, "cp", 1
+    fsdp_degree = getattr(parallelism_context, "dp_shard", 1) * getattr(
+        parallelism_context, "cp", 1
     )
     if fsdp_degree <= 1:
         return []

@@ -2656,7 +2656,7 @@ class TpuRoutedExperts(RoutedExperts):
           [int(ep_mesh.get_local_rank())], dtype=torch.long
       ).to(device=target_dev)
 
-  def _parallelize(self, parallel_dims) -> None:
+  def _parallelize(self, parallelism_context) -> None:
     # Upstream's `all_to_all` transport keeps routing scores on the source rank
     # while W2 runs on the expert's rank after dispatch. The TPU EP transports
     # (`ring_of_experts`, `ragged_all_to_all`, `auto`) move per-row scores to
@@ -2665,7 +2665,7 @@ class TpuRoutedExperts(RoutedExperts):
     ep_transport = getattr(dispatcher, "ep_transport", "all_to_all")
     if (
         self.scale_before_down_proj
-        and parallel_dims.get_optional_mesh("ep") is not None
+        and parallelism_context.get_optional_mesh("ep") is not None
         and ep_transport == "all_to_all"
     ):
       raise ValueError(
@@ -2674,7 +2674,7 @@ class TpuRoutedExperts(RoutedExperts):
           " 'ragged_all_to_all', 'auto') or disable it to run expert"
           " parallelism"
       )
-    ep_mesh = parallel_dims.get_optional_mesh("ep")
+    ep_mesh = parallelism_context.get_optional_mesh("ep")
     # An explicit Ring-of-Experts transport that cannot run fails here rather
     # than in the first forward when the mesh says so; dispatch checks again
     # with the real hidden size.
@@ -2700,7 +2700,7 @@ class TpuRoutedExperts(RoutedExperts):
           " under expert parallelism yet; use ep_overflow_mode='drop' or"
           " ep_capacity_factor=None (dropless)"
       )
-    super()._parallelize(parallel_dims)
+    super()._parallelize(parallelism_context)
     if ep_mesh is not None and isinstance(dispatcher, TpuAllToAllTokenDispatcher):
       dispatcher.ep_mesh = ep_mesh
     if ep_mesh is not None and callable(getattr(ep_mesh, "get_local_rank", None)):

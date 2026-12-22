@@ -39,7 +39,12 @@ from torch.distributed.tensor import DTensor
 import torch.nn.functional as F
 from torch_tpu._internal import pallas
 from torchtitan.experiments.tpu.kernels import fp8_scale
-from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.linear import (
+    ColumnParallelLinear,
+    Linear,
+    RowParallelLinear,
+)
+from torchtitan.quantization.utils import get_quantized_linear
 
 FWD_DTYPE = jnp.float8_e4m3fn
 BWD_DTYPE = jnp.float8_e5m2
@@ -399,8 +404,13 @@ class TpuFp8Linear(Linear):
         self.fp8_grad_weight = config.fp8_grad_weight
         self.fp8_grad_input = config.fp8_grad_input
 
-    def forward(self, input: torch.Tensor) -> torch.Tensor:  # pylint: disable=redefined-builtin
-        weight = self.weight
+    def _linear(
+        self,
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        del bias  # TpuFp8Linear.__init__ rejects bias=True.
         # Fallback for non-spmd_types FSDP paths where the gathered weight
         # arrives as a DTensor.
         if isinstance(weight, DTensor):
@@ -408,6 +418,18 @@ class TpuFp8Linear(Linear):
         return fp8_linear(
             input, weight, self.fp8_grad_weight, self.fp8_grad_input
         )
+
+
+TpuFp8ColumnParallelLinear = get_quantized_linear(
+    TpuFp8Linear, ColumnParallelLinear
+)
+TpuFp8RowParallelLinear = get_quantized_linear(TpuFp8Linear, RowParallelLinear)
+
+_CONVERTIBLE_LINEARS = {
+    Linear.Config: TpuFp8Linear,
+    ColumnParallelLinear.Config: TpuFp8ColumnParallelLinear,
+    RowParallelLinear.Config: TpuFp8RowParallelLinear,
+}
 
 
 def convert_linears(
@@ -420,7 +442,8 @@ def convert_linears(
     for fqn, linear_config, parent, attr in model_config.traverse(
         Linear.Config
     ):
-        if type(linear_config) is not Linear.Config:  # pylint: disable=unidiomatic-typecheck
+        target_cls = _CONVERTIBLE_LINEARS.get(type(linear_config))
+        if target_cls is None:
             continue
         if (
             linear_config.bias
@@ -428,7 +451,7 @@ def convert_linears(
             or any(f in fqn for f in filter_fqns)
         ):
             continue
-        new_config = TpuFp8Linear.Config(
+        new_config = target_cls.Config(
             in_features=linear_config.in_features,
             out_features=linear_config.out_features,
             bias=False,

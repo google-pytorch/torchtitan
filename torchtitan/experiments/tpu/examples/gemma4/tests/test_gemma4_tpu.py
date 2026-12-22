@@ -1,6 +1,7 @@
 """Unit and numerical tests for Gemma 4 in torchtitan.experiments.tpu.examples.gemma4."""
 
 import copy
+import dataclasses
 from functools import partial
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -50,6 +51,8 @@ from torchtitan.experiments.tpu.examples.gemma4.sharding import (
     set_gemma4_sharding_config,
 )
 from torchtitan.experiments.tpu.examples.gemma4.state_dict_adapter import (
+    _merge_qk_linear,
+    _split_qk_linear,
     Gemma4StateDictAdapter,
 )
 from torchtitan.experiments.tpu.components.grouped_experts import (
@@ -66,8 +69,6 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
 )
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 from torchtitan.experiments.tpu.tpu_job_config import SplashAttentionKernelConfig
-from torchtitan.distributed.spmd_types import _per_axis_types
-from torchtitan.models.common.decoder_sharding import token_id_placement
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.attention import (
     QKVLinear,
@@ -156,9 +157,7 @@ class TestTpuGroupedExpertsActivation(BaseDeviceTest):
         config_registry.gemma4_26b_a4b_graph_split_offload,
     ):
       cfg = fn()
-      self.assertEqual(cfg.model_spec.name, "gemma4")
-      self.assertIn(cfg.model_spec.flavor, gemma4_configs)
-      self.assertFalse(cfg.model_spec.model.enable_weight_tying)
+      self.assertFalse(cfg.model.enable_weight_tying)
       self.assertEqual(cfg.optimizer.implementation, "fused")
 
   def test_build_flavor_config_weight_tying(self):
@@ -253,17 +252,17 @@ class TestTpuGroupedExpertsActivation(BaseDeviceTest):
     with self.assertRaisesRegex(
         NotImplementedError, "Context parallelism is not supported"
     ):
-      cfg.model_spec.model.update_from_config(config=cfg)
+      cfg.model.update_from_config(config=cfg)
 
     with torch.device("meta"):
-      model = gemma4_debugmodel().model_spec.model.build()
+      model = gemma4_debugmodel().model.build()
     pdims = SimpleNamespace(cp_enabled=True, cp=2, dp_shard=1)
     with self.assertRaisesRegex(
         NotImplementedError, "Context parallelism is not supported"
     ):
       parallelize_gemma4(
           model,
-          parallel_dims=pdims,
+          parallelism_context=pdims,
           training=cfg.training,
           parallelism=cfg.parallelism,
           compile_config=cfg.compile,
@@ -279,12 +278,14 @@ class TestTpuGroupedExpertsActivation(BaseDeviceTest):
     )
 
     cfg = gemma4_moe_testmodel()
-    cfg.compile.enable = True
+    # Not `cfg.compile.enable = True`: `components` follows `enable` only when
+    # the compile config is constructed.
+    cfg.compile = dataclasses.replace(cfg.compile, enable=True)
     cfg.parallelism.use_simple_fsdp = False
 
     for ep_enabled, expected_calls in ((False, 2), (True, 0)):
       with torch.device("meta"):
-        model = cfg.model_spec.model.build()
+        model = cfg.model.build()
       pdims = SimpleNamespace(
           cp_enabled=False,
           ep_enabled=ep_enabled,
@@ -304,7 +305,7 @@ class TestTpuGroupedExpertsActivation(BaseDeviceTest):
       ):
         gemma4_parallelize.parallelize_gemma4(
             model,
-            parallel_dims=pdims,
+            parallelism_context=pdims,
             training=cfg.training,
             parallelism=cfg.parallelism,
             compile_config=cfg.compile,
@@ -316,11 +317,11 @@ class TestTpuGroupedExpertsActivation(BaseDeviceTest):
 
 
 class TestGemma4MoEPaddingMaskSharding(parameterized.TestCase):
-  """A Gemma 4 MoE block moves ``padding_mask`` onto the MoE's token layout."""
+  """A Gemma 4 MoE block hands ``padding_mask`` to the MoE as it enters."""
 
   @parameterized.parameters(False, True)
-  def test_moe_blocks_declare_padding_mask_sharding(self, enable_sp):
-    model_config = gemma4_moe_testmodel().model_spec.model
+  def test_moe_blocks_declare_no_padding_mask_sharding(self, enable_sp):
+    model_config = gemma4_moe_testmodel().model
     set_gemma4_sharding_config(
         model_config, enable_sp=enable_sp, enable_ep=False
     )
@@ -329,27 +330,16 @@ class TestGemma4MoEPaddingMaskSharding(parameterized.TestCase):
     self.assertNotEmpty(moe_layers)
     for layer in moe_layers:
       sharding = layer.sharding_config
-      # The mask enters TP-replicated. With sequence parallelism it leaves on
-      # the TP-sharded token axis; without, it stays as it entered.
-      self.assertEqual(
-          _per_axis_types(sharding.in_src_shardings["padding_mask"]),
-          _per_axis_types(token_id_placement()),
-      )
-      self.assertEqual(
-          _per_axis_types(sharding.in_dst_shardings["padding_mask"]),
-          _per_axis_types(token_id_placement(enable_sp=enable_sp)),
-      )
-      self.assertEqual(
-          _per_axis_types(sharding.in_dst_shardings["padding_mask"])
-          == _per_axis_types(sharding.in_src_shardings["padding_mask"]),
-          not enable_sp,
-      )
+      # Upstream's MoE shards the mask onto its routed-token layout itself
+      # (pytorch/torchtitan#4878); the block declares nothing for it.
+      self.assertNotIn("padding_mask", sharding.in_src_shardings or {})
+      self.assertNotIn("padding_mask", sharding.in_dst_shardings or {})
       # The block's own state sharding is kept.
       self.assertIn("layer_scalar", sharding.state_shardings)
 
   def test_moe_rejects_skip_padding_tokens(self):
     """`Gemma4MoE.forward` does not implement the inherited padding skip."""
-    model_config = gemma4_moe_testmodel().model_spec.model
+    model_config = gemma4_moe_testmodel().model
     moe_config = next(
         layer.moe for layer in model_config.layers if layer.moe is not None
     )
@@ -358,8 +348,41 @@ class TestGemma4MoEPaddingMaskSharding(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "skip_padding_tokens"):
       moe_config.build()
 
+  def test_gemma4_moe_forward_calls_tp_helpers(self):
+    from unittest import mock
+
+    model_config = gemma4_moe_testmodel().model
+    moe_config = next(
+        layer.moe for layer in model_config.layers if layer.moe is not None
+    )
+    moe = moe_config.build()
+    x = torch.randn(8, moe.router.gate.in_features)
+    mask = torch.ones(8, dtype=torch.bool)
+    with (
+        mock.patch.object(
+            moe,
+            "_maybe_shard_routed_branch_inputs_across_tp",
+            wraps=moe._maybe_shard_routed_branch_inputs_across_tp,
+        ) as mock_shard,
+        mock.patch.object(
+            moe,
+            "_maybe_zero_fill_routed_output_to_tp_partial",
+            wraps=moe._maybe_zero_fill_routed_output_to_tp_partial,
+        ) as mock_zero,
+        mock.patch.object(
+            moe,
+            "_maybe_all_reduce_moe_output_across_tp",
+            wraps=moe._maybe_all_reduce_moe_output_across_tp,
+        ) as mock_reduce,
+    ):
+      out = moe(x, padding_mask_T=mask)
+    self.assertEqual(out.shape, x.shape)
+    mock_shard.assert_called_once()
+    mock_zero.assert_called_once()
+    mock_reduce.assert_called_once()
+
   def test_dense_blocks_declare_no_padding_mask_sharding(self):
-    model_config = gemma4_debugmodel().model_spec.model
+    model_config = gemma4_debugmodel().model
     set_gemma4_sharding_config(model_config, enable_sp=True, enable_ep=False)
 
     self.assertNotEmpty(model_config.layers)
@@ -403,6 +426,34 @@ class TestGemma4StateDictAdapter(absltest.TestCase):
     self.assertIn(
         "model.language_model.layers.1.self_attn.k_proj.weight", hf_sd
     )
+    self.assertNotIn(
+        "model.language_model.layers.1.self_attn.v_proj.weight", hf_sd
+    )
+
+    roundtrip_sd = adapter.from_hf(hf_sd)
+    self.assertEqual(set(roundtrip_sd.keys()), set(tt_sd.keys()))
+    for k in tt_sd:
+      torch.testing.assert_close(roundtrip_sd[k], tt_sd[k])
+
+  def test_packed_qkv_keqv_state_dict_roundtrip(self):
+    from torchtitan.experiments.tpu.components.qkv import TpuPackedQKVConverter
+
+    config = TpuPackedQKVConverter.Config().build().convert(
+        _build_flavor_config("testmodel")
+    )
+    with torch.device("meta"):
+      model = config.build()
+    tt_sd = {
+        k: torch.randn(v.shape, dtype=torch.float32)
+        for k, v in model.state_dict().items()
+    }
+    if config.enable_weight_tying:
+      tt_sd["lm_head.weight"] = tt_sd["tok_embeddings.weight"]
+
+    adapter = Gemma4StateDictAdapter(config, hf_assets_path=None)
+    hf_sd = adapter.to_hf(tt_sd)
+
+    self.assertIn("model.language_model.layers.1.self_attn.k_proj.weight", hf_sd)
     self.assertNotIn(
         "model.language_model.layers.1.self_attn.v_proj.weight", hf_sd
     )
@@ -581,10 +632,23 @@ class TestFusedQKVLinearKeqV(absltest.TestCase):
           ),
       ).build()
 
-  def test_state_dict_exposes_only_wq_wk_and_roundtrips(self):
+  def _logical(self, module: QKVLinearKeqV) -> dict[str, torch.Tensor]:
+    """The adapter's logical wq/wk view of the module's native state dict."""
+    sd = dict(module.state_dict())
+    _split_qk_linear(
+        sd, prefix="", head_dim=module.head_dim, heads_per_kv=module.heads_per_kv
+    )
+    return sd
+
+  def test_state_dict_is_native_and_adapter_splits_to_wq_wk(self):
     for with_bias in (False, True):
       module = self._build(with_bias=with_bias)
-      sd = module.state_dict()
+      native = module.state_dict()
+      # Native state dicts keep the packed parameter (upstream 1e4b1f68).
+      expected = {"wqkv.weight"} | ({"wqkv.bias"} if with_bias else set())
+      self.assertEqual(set(native), expected)
+
+      sd = self._logical(module)
       expected = {"wq.weight", "wk.weight"}
       if with_bias:
         expected |= {"wq.bias", "wk.bias"}
@@ -607,8 +671,17 @@ class TestFusedQKVLinearKeqV(absltest.TestCase):
           sd["wk.weight"], w[:, module.heads_per_kv].reshape(-1, self._DIM)
       )
 
+      # Merging the logical keys restores the native parameter exactly.
+      merged = dict(sd)
+      _merge_qk_linear(
+          merged,
+          prefix="",
+          head_dim=module.head_dim,
+          heads_per_kv=module.heads_per_kv,
+      )
+      self.assertEqual(set(merged), set(native))
       restored = self._build(with_bias=with_bias)
-      restored.load_state_dict(sd)
+      restored.load_state_dict(merged)
       for (name, p_ref), (_, p_new) in zip(
           module.named_parameters(), restored.named_parameters()
       ):
@@ -617,7 +690,7 @@ class TestFusedQKVLinearKeqV(absltest.TestCase):
   def test_forward_matches_separate_q_k_projections(self):
     torch.manual_seed(0)
     module = self._build(with_bias=True)
-    sd = module.state_dict()
+    sd = self._logical(module)
     num_tokens = 6
     x = torch.randn(num_tokens, self._DIM)
 
@@ -655,7 +728,7 @@ class TestFusedQKVLinearKeqV(absltest.TestCase):
     module = self._build()
     with torch.no_grad():
       module.wqkv.weight.copy_(fused)
-    sd = module.state_dict()
+    sd = self._logical(module)
     torch.testing.assert_close(sd["wq.weight"], wq)
     torch.testing.assert_close(sd["wk.weight"], wk)
 
@@ -1122,15 +1195,9 @@ class TestGemma4HFReferenceParity(BaseDeviceTest):
         for name, param in hf_model.named_parameters()
         if param.grad is not None
     }
+    # from_hf packs HF's separate q/k/v and gate/up grads into the native
+    # wqkv / w13 layouts, exactly as it does for weights.
     hf_grads_in_tt_keys = adapter.from_hf(raw_hf_grads)
-    # HF has separate q/k/v grads; fold them into the fused wqkv layout with
-    # the same merge the load hook applies to weights (wq/wk only on K=V).
-    # Likewise gate/up grads into the fused w13 layout.
-    for name, module in tt_model.named_modules():
-      if isinstance(module, QKVLinear):
-        module._merge_qkv_on_load(module, hf_grads_in_tt_keys, f"{name}.")
-      elif isinstance(module, FeedForward):
-        module._merge_w13_on_load(module, hf_grads_in_tt_keys, f"{name}.")
     # When weights are tied, both models accumulate the embedding + lm_head
     # gradient into the single shared parameter (tok_embeddings.weight in TT).
     if tt_config.enable_weight_tying:
@@ -1539,7 +1606,7 @@ class TestGemma4FusedCrossEntropyConfig(parameterized.TestCase):
     self.assertEqual(cfg.loss.soft_cap, 30.0)
     self.assertEqual(cfg.loss.output_multiplier, 1.0)
     self.assertEqual(cfg.loss.h_block_size, expected_h_block_size)
-    model_config = cfg.model_spec.model
+    model_config = cfg.model
     self.assertEqual(
         model_config.dim % cfg.loss.h_block_size,
         0,
@@ -1556,13 +1623,13 @@ class TestGemma4FusedCrossEntropyConfig(parameterized.TestCase):
 
     cfg = gemma4_debugmodel_fused_ce()
     apply_overrides(cfg.override, cfg)
-    lm_head_cfg = cfg.model_spec.model.lm_head
+    lm_head_cfg = cfg.model.lm_head
     self.assertIsInstance(lm_head_cfg, FusedLossLinearWrapper.Config)
     self.assertEqual(lm_head_cfg.soft_cap, 30.0)
     self.assertEqual(lm_head_cfg.output_multiplier, 1.0)
 
     with torch.device("meta"):
-      model = cfg.model_spec.model.build()
+      model = cfg.model.build()
     self.assertIsInstance(model.lm_head, FusedLossLinearWrapper)
     self.assertTrue(model.lm_head.returns_loss_operands)
     self.assertEqual(tuple(model.lm_head.weight.shape), (2048, 256))
@@ -1778,7 +1845,7 @@ class TestGemma4MoEPallasKernels(BaseDeviceTest):
   @parameterized.parameters(gemma4_moe_debug_pallas, gemma4_26b_a4b)
   def test_moe_pallas_config_enables_all_five_levers(self, recipe):
     cfg = recipe()
-    model_cfg = cfg.model_spec.model
+    model_cfg = cfg.model
     dispatchers = list(
         model_cfg.traverse(TpuAllToAllTokenDispatcher.Config)
     )
@@ -1881,7 +1948,7 @@ class TestGemma4MoEPallasKernels(BaseDeviceTest):
     """configure_gemma4_simple_fsdp_shard_dims shards uneven experts on dim 1 under native layout."""
     from types import SimpleNamespace
 
-    cfg = gemma4_moe_debug_pallas().model_spec.model
+    cfg = gemma4_moe_debug_pallas().model
     # Set E=8 (not divisible by dp_shard=6), D=192 and F=96 (both divisible by 6).
     cfg.vocab_size = 192
     cfg.dim = 192
@@ -1917,9 +1984,9 @@ class TestGemma4MoEPallasKernels(BaseDeviceTest):
     use_cpu_safe_histc_patch()
     torch.manual_seed(123)
 
-    ref_cfg = copy.deepcopy(gemma4_moe_debug().model_spec.model.layers[0].moe)
+    ref_cfg = copy.deepcopy(gemma4_moe_debug().model.layers[0].moe)
     cand_cfg = copy.deepcopy(
-        gemma4_moe_debug_pallas().model_spec.model.layers[0].moe
+        gemma4_moe_debug_pallas().model.layers[0].moe
     )
     cand_cfg.routed_experts.inner_experts.pallas_grouped_mm_tgmm_tiling = (
         tgmm_tiling

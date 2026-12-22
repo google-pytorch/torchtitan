@@ -5,6 +5,7 @@ uses the slow eager reference built from all-gathers, and compare against the
 EP=1 local path run on the whole batch.
 """
 
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -12,6 +13,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from absl.testing import absltest
 from absl.testing import parameterized
+from torch._higher_order_ops.scan import scan
 from torch.distributed.device_mesh import init_device_mesh
 from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -422,9 +424,9 @@ class UninitializedReceiveRowsTest(parameterized.TestCase):
         mesh = mock.Mock()
         mesh.device_type = "cpu"
         mesh.get_local_rank.return_value = 0
-        parallel_dims = mock.Mock()
-        parallel_dims.get_optional_mesh.return_value = mesh
-        routed.parallelize(parallel_dims)
+        parallelism_context = mock.Mock()
+        parallelism_context.get_optional_mesh.return_value = mesh
+        routed._parallelize(parallelism_context)
         self.assertEqual(
             routed.token_dispatcher.ragged_uninitialized_buffers, expected
         )
@@ -531,6 +533,47 @@ class RaggedDispatcherTracingTest(parameterized.TestCase):
             run(*_inputs()), torch.tensor([0, 2], dtype=torch.int32)
         )
 
+    def test_scan_under_graph_trainer_trace_reads_the_rank_buffer(self):
+        # Scan invokes Dynamo (_hop_compile_and_call) inside minimal_fx_tracer;
+        # the bound _ep_local_rank buffer must still be read dynamically.
+        dispatcher = _traceable_dispatcher()
+        # Dynamo skips unittest.mock; use plain callables for the scan test.
+        dispatcher.ep_mesh = SimpleNamespace(
+            size=lambda: 2,
+            get_local_rank=lambda: 0,
+            get_group=lambda: None,
+            device_type="cpu",
+        )
+        dispatcher._gather_expert_counts = lambda local_counts_E, pg, ep_size: torch.cat(
+            [local_counts_E, local_counts_E.flip(0)]
+        )
+        dispatcher._ragged_all_to_all = lambda operand, rows, *_, **__: operand.new_zeros(
+            rows, operand.shape[1]
+        )
+        owner = _RankHolder(0)
+        dispatcher.bind_ep_rank_holder(owner)
+
+        def send_sizes_in_scan(x, scores, ids, counts):
+            xs = tuple(t.unsqueeze(0) for t in (x, scores, ids, counts))
+
+            def body(carry, row):
+                rx, rscores, rids, rcounts = row
+                out = dispatcher.dispatch(rx, rscores, rids, rcounts)[2].disp_send_sizes
+                return carry.clone(), out
+
+            _, outs = scan(body, x.new_zeros(()), xs)
+            return outs[0]
+
+        traced = minimal_fx_tracer(send_sizes_in_scan, module=owner)(*_inputs())
+        run = run_traced(traced, module=owner)
+        torch.testing.assert_close(
+            run(*_inputs()), torch.tensor([2, 0], dtype=torch.int32)
+        )
+        owner._ep_local_rank.fill_(1)
+        torch.testing.assert_close(
+            run(*_inputs()), torch.tensor([0, 2], dtype=torch.int32)
+        )
+
     def test_eager_dispatch_without_a_rank_buffer_uses_the_mesh_rank(self):
         # Eagerly the index is data, not part of a graph, so the mesh's rank works.
         dispatcher = _ragged_dispatcher_with_fake_mesh()
@@ -559,9 +602,9 @@ class RaggedDispatcherTracingTest(parameterized.TestCase):
         mesh = mock.Mock()
         mesh.device_type = "cpu"
         mesh.get_local_rank.return_value = 0
-        parallel_dims = mock.Mock()
-        parallel_dims.get_optional_mesh.return_value = mesh if has_ep else None
-        routed.parallelize(parallel_dims)
+        parallelism_context = mock.Mock()
+        parallelism_context.get_optional_mesh.return_value = mesh if has_ep else None
+        routed._parallelize(parallelism_context)
         assert ("_ep_local_rank" in dict(routed.named_buffers())) == registers
 
 

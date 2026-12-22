@@ -262,6 +262,22 @@ class _AttentionMoEToy(_ToyTransformer):
     self.layers = nn.ModuleList(_AttentionMoELayer() for _ in range(n_layers))
 
 
+
+def _fake_fp8_pre_op():
+  """A test-only op named like the pre-quantized FP8 expert ops (``tt_experts::fp8_*_pre``).
+
+  Not one of the real op names: defining a real one here with a fake schema
+  would collide with ``@pallas.jax_op`` when the FP8 kernels are imported
+  later in the same process.
+  """
+  if not hasattr(torch.ops.tt_experts, "fp8_test_only_pre"):
+    torch.library.define(
+        "tt_experts::fp8_test_only_pre",
+        "(Tensor x, Tensor w1_bf16, Tensor w13_q) -> Tensor",
+    )
+  return torch.ops.tt_experts.fp8_test_only_pre.default
+
+
 class GraphSplitTest(absltest.TestCase):
 
   def _build_toy_model(
@@ -1171,6 +1187,31 @@ class GraphSplitTest(absltest.TestCase):
     under_splash_lib.apply_expert_all_gathers_under_splash(gm)
     self._assert_weight_joined_with_splash(gm, nodes)
 
+  def test_expert_all_gathers_under_splash_skips_dead_prequant_bf16(self):
+    """Non-scan path: a BF16 gather read only by fp8_*_pre is not joined."""
+    gm, nodes = self._attention_moe_graph(ep_token_gather=False)
+    moe, weight = nodes["moe"], nodes["weight_gather"]
+    moe.target = _fake_fp8_pre_op()
+    moe.args = (moe.args[0], weight, weight)
+    under_splash_lib.apply_expert_all_gathers_under_splash(gm)
+    self.assertEmpty(
+        [n for n in gm.graph.nodes if n.target is _optimization_barrier]
+    )
+    self.assertEqual(list(weight.users), [moe])
+
+  def test_view_ops_are_recognized_by_is_view(self):
+    # `transpose` matches by name; `unfold` and `as_strided` only via is_view.
+    for op in (
+        torch.ops.aten.transpose.int,
+        torch.ops.aten.unfold.default,
+        torch.ops.aten.as_strided.default,
+    ):
+      self.assertTrue(under_splash_lib._is_view_op(op), op)
+    self.assertFalse(under_splash_lib._is_view_op(torch.ops.aten.add.Tensor))
+    # Multi-output views return a tuple the barrier walk must not wrap.
+    for op in (torch.ops.aten.split.Tensor, torch.ops.aten.unbind.int):
+      self.assertFalse(under_splash_lib._is_view_op(op), op)
+
   @staticmethod
   def _wrap_in_scan(sub_gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
     outer_graph = torch.fx.Graph()
@@ -1265,6 +1306,118 @@ class GraphSplitTest(absltest.TestCase):
     outputs = {n.args[1]: n for n in barrier.users}
     self.assertEqual(post.args[0], outputs[0])
     self.assertEqual(moe_bwd.args[1], outputs[1])
+
+  def test_scan_expert_all_gathers_under_attn_fp8_min_bytes_and_skips_dead_bf16(
+      self,
+  ):
+    """1-byte FP8 weights use BF16-equivalent size; dead BF16 prequant inputs are skipped."""
+    # Register a lightweight custom op matching the tt_experts::fp8_*_pre naming
+    # used by pre-quantized FP8 grouped matmuls.
+    fp8_pre_op = _fake_fp8_pre_op()
+
+    graph = torch.fx.Graph()
+    act = torch.empty(4, 8, dtype=torch.bfloat16)
+    x_ph = graph.placeholder("x")
+    x_ph.meta["val"] = act
+    w_bf16_shard = graph.placeholder("w_bf16_shard")
+    w_bf16_shard.meta["val"] = torch.empty(4, 1024, dtype=torch.bfloat16)
+    w_fp8_shard = graph.placeholder("w_fp8_shard")
+    w_fp8_shard.meta["val"] = torch.empty(4, 1024, dtype=torch.float8_e4m3fn)
+    wq_bf16_shard = graph.placeholder("wq_bf16_shard")
+    wq_bf16_shard.meta["val"] = torch.empty(2, 1024, dtype=torch.bfloat16)
+
+    splash = graph.call_function(
+        _STOCK_STYLE_SPLASH._opoverload, args=(x_ph, x_ph, x_ph)
+    )
+    splash.meta["val"] = (act, act)
+    anchor = graph.call_function(operator.getitem, args=(splash, 0))
+    anchor.meta["val"] = act
+
+    # Three FQN-less all-gathers (simulating scan_body functional_call):
+    # 1) BF16 expert weight (8 * 1024 * 2 = 16 KiB) feeding ONLY fp8_*_pre -> skip!
+    ag_bf16 = graph.call_function(
+        torch.ops._c10d_functional.all_gather_into_tensor.default,
+        args=(w_bf16_shard, 2, "efsdp"),
+    )
+    ag_bf16.meta["val"] = torch.empty(8, 1024, dtype=torch.bfloat16)
+    w_bf16 = graph.call_function(
+        torch.ops._c10d_functional.wait_tensor.default, args=(ag_bf16,)
+    )
+    w_bf16.meta["val"] = torch.empty(8, 1024, dtype=torch.bfloat16)
+
+    # 2) FP8 expert weight (8 * 1024 * 1 = 8 KiB, BF16-equiv 16 KiB >= 12 KiB) -> anchor!
+    ag_fp8 = graph.call_function(
+        torch.ops._c10d_functional.all_gather_into_tensor.default,
+        args=(w_fp8_shard, 2, "efsdp"),
+    )
+    ag_fp8.meta["val"] = torch.empty(8, 1024, dtype=torch.float8_e4m3fn)
+    w_fp8 = graph.call_function(
+        torch.ops._c10d_functional.wait_tensor.default, args=(ag_fp8,)
+    )
+    w_fp8.meta["val"] = torch.empty(8, 1024, dtype=torch.float8_e4m3fn)
+
+    # 3) Smaller BF16 dense weight (4 * 1024 * 2 = 8 KiB < 12 KiB) -> skip!
+    ag_wq = graph.call_function(
+        torch.ops._c10d_functional.all_gather_into_tensor.default,
+        args=(wq_bf16_shard, 2, "fsdp"),
+    )
+    ag_wq.meta["val"] = torch.empty(4, 1024, dtype=torch.bfloat16)
+    wq_bf16 = graph.call_function(
+        torch.ops._c10d_functional.wait_tensor.default, args=(ag_wq,)
+    )
+    wq_bf16.meta["val"] = torch.empty(4, 1024, dtype=torch.bfloat16)
+
+    moe_out = graph.call_function(fp8_pre_op, args=(anchor, w_bf16, w_fp8))
+    moe_out.meta["val"] = act
+    dense_out = graph.call_function(
+        torch.ops.aten.add.Tensor, args=(moe_out, wq_bf16)
+    )
+    dense_out.meta["val"] = act
+    graph.output((dense_out,))
+
+    sub_gm = torch.fx.GraphModule(nn.Module(), graph)
+    outer_gm = self._wrap_in_scan(sub_gm)
+    under_splash_lib.apply_scan_expert_all_gathers_under_attn(
+        outer_gm, min_bytes=12 * 1024
+    )
+    (barrier,) = [
+        n for n in sub_gm.graph.nodes if n.target is _optimization_barrier
+    ]
+    # Only the live FP8 weight is anchored with Splash; dead BF16 prequant
+    # weight stays outside the barrier so XLA DCE drops it, and smaller BF16
+    # dense weight stays below min_bytes.
+    self.assertEqual(barrier.args, (anchor, w_fp8))
+    self.assertNotIn(w_bf16, barrier.args)
+    self.assertNotIn(wq_bf16, barrier.args)
+
+  def test_prequant_bf16_weight_through_alias_detach_and_dead_views(self):
+    """A BF16 weight read only by fp8_*_pre is ignored through alias/detach views.
+
+    `_ChunkWeight.apply` (ep_token_chunks >= 2) reaches the FP8 op through
+    alias/detach nodes, and tracing can leave views nobody reads. Neither makes
+    the BF16 value live. A real reader (here an add) still does.
+    """
+    fp8_pre_op = _fake_fp8_pre_op()
+
+    def build(extra_reader):
+      graph = torch.fx.Graph()
+      x = graph.placeholder("x")
+      x.meta["val"] = torch.empty(4, 8, dtype=torch.bfloat16)
+      w = graph.placeholder("w_bf16")
+      w.meta["val"] = torch.empty(8, 1024, dtype=torch.bfloat16)
+      wq = graph.placeholder("w_fp8")
+      wq.meta["val"] = torch.empty(8, 1024, dtype=torch.float8_e4m3fn)
+      alias = graph.call_function(torch.ops.aten.alias.default, args=(w,))
+      detach = graph.call_function(torch.ops.aten.detach.default, args=(alias,))
+      graph.call_function(torch.ops.aten.view.default, args=(w, [8192]))
+      out = graph.call_function(fp8_pre_op, args=(x, detach, wq))
+      if extra_reader:
+        out = graph.call_function(torch.ops.aten.add.Tensor, args=(out, w))
+      graph.output((out,))
+      return w
+
+    self.assertTrue(under_splash_lib._is_ignored_prequant_weight(build(False)))
+    self.assertFalse(under_splash_lib._is_ignored_prequant_weight(build(True)))
 
   def test_ep_collectives_are_not_classified_as_expert_weights_or_fsdp_ag(self):
     graph = torch.fx.Graph()
@@ -3131,7 +3284,7 @@ class GraphSplitTest(absltest.TestCase):
       # Expert FSDP parameter gather inside MoE.forward ("EP": "compute").
       ew_ag = graph.call_function(
           torch.ops.tpu._all_gather_dim.default,
-          args=(expert_params[layer], 0, 2, "efsdp_pg"),
+          args=(expert_params[layer], 0, 2, "edp_shard_pg"),
       )
       ew_ag.meta["val"] = torch.zeros((8, 8), dtype=torch.bfloat16)
       ew_ag.meta["custom"] = {"module_fqn": fqn_experts, "EP": "compute"}
@@ -3212,7 +3365,7 @@ class GraphSplitTest(absltest.TestCase):
       # Expert FSDP gradient reduce-scatter ("EP": "compute").
       ew_rs = graph.call_function(
           torch.ops.tpu._reduce_scatter_dim.default,
-          args=(comp3, 0, 2, "avg", "efsdp_pg"),
+          args=(comp3, 0, 2, "avg", "edp_shard_pg"),
       )
       ew_rs.meta["val"] = torch.zeros((4, 8), dtype=torch.bfloat16)
       ew_rs.meta["custom"] = {"module_fqn": fqn_experts, "EP": "compute"}

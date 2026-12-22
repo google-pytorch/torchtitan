@@ -11,6 +11,7 @@ import operator
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from torch.utils.checkpoint import CheckpointPolicy
@@ -36,6 +37,7 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_host_offload import (
     offload_scan_activations,
 )
 from torchtitan.experiments.tpu.components.remat_regions import (
+    ATTENTION_INDEXER_MASK,
     ATTENTION_INNER_ATTENTION,
     FEED_FORWARD_W2,
     MOE_EP_DISPATCH,
@@ -43,6 +45,9 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     MOE_ROUTING,
     REMAT_REGION,
 )
+
+if TYPE_CHECKING:
+    from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 
 logger = logging.getLogger(__name__)
 
@@ -174,10 +179,11 @@ ROUTING_REGION = SaveRegion(name=MOE_ROUTING, select=select_routing)
 # ``pallas::splash_attn_fwd_<16 hex digits>``; Tokamax Splash
 # (``kernels/tokamax_splash_attention.py``) registers
 # ``pallas::tokamax_splash_attn_fwd``; the DeepSeek MLA kernel
-# (``kernels/mla_attention.py``) registers ``pallas::mla_splash_attn_fwd``.
+# (``kernels/mla_attention.py``) registers ``pallas::mla_splash_attn_fwd``, and
+# ``pallas::mla_splash_attn_fwd_fp8_output`` when o is kept in e4m3.
 _SPLASH_FORWARD_OP_NAME = re.compile(
     r"pallas::(?:splash_attn_fwd_[0-9a-f]{16}|tokamax_splash_attn_fwd"
-    r"|mla_splash_attn_fwd)"
+    r"|mla_splash_attn_fwd(?:_fp8_output)?)"
 )
 
 
@@ -189,6 +195,31 @@ def is_splash_forward_op_name(name: str) -> bool:
 def _is_splash_forward_op(target: object) -> bool:
     return isinstance(target, torch._ops.OpOverload) and is_splash_forward_op_name(
         target.name()
+    )
+
+
+def _is_fp8_output_splash_output(value: object) -> bool:
+    """Whether ``value`` is the MLA kernel's (e4m3 o, scales, LSE) triple.
+
+    ``kernels/mla_attention.py``: o ``[B, S, H * 128]`` as int8 bits, FP32
+    scales ``[B, S, H, 1]`` and FP32 LSE ``[B, H, 1, S]``.
+    """
+    if not (isinstance(value, (tuple, list)) and len(value) == 3):
+        return False
+    if not all(isinstance(v, torch.Tensor) for v in value):
+        return False
+    o_q, o_scale, lse = value
+    if not (o_q.ndim == 3 and o_scale.ndim == 4 and lse.ndim == 4):
+        return False
+    batch, seq, width = o_q.shape
+    heads = lse.shape[1]
+    return (
+        o_q.dtype == torch.int8
+        and o_scale.dtype == torch.float32
+        and lse.dtype == torch.float32
+        and tuple(o_scale.shape) == (batch, seq, heads, 1)
+        and tuple(lse.shape) == (batch, heads, 1, seq)
+        and width == heads * 128
     )
 
 
@@ -235,7 +266,7 @@ def select_splash_attention(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
     Matched by op rather than by module FQN, so the match does not depend on
     whether the Splash patch replaced ``inner_attention`` before or after
     ``annotate_module_fqns`` ran. ``TpuGraphTrainer`` applies the patches
-    before ``parallelize_fn``, so the replacement module is annotated with
+    before ``model.parallelize``, so the replacement module is annotated with
     ``layers.N.attention.inner_attention``. Raises if a Splash op does not
     return the expected pair, so a kernel change fails loudly instead of
     silently saving the wrong thing.
@@ -244,10 +275,12 @@ def select_splash_attention(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
     for node in _forward_call_nodes(gm):
         if not _is_splash_forward_op(node.target):
             continue
-        if not _is_splash_output(node.meta.get("val")):
+        value = node.meta.get("val")
+        if not (_is_splash_output(value) or _is_fp8_output_splash_output(value)):
             raise ValueError(
                 f"Splash forward {node.name} ({node.target}) does not return a "
-                "Splash (BF16 output, FP32 LSE) pair (see _is_splash_output); update "
+                "Splash output and FP32 LSE (see _is_splash_output and "
+                "_is_fp8_output_splash_output); update "
                 "select_splash_attention for this kernel."
             )
         nodes.append(node)
@@ -334,12 +367,25 @@ def select_roe_routing(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
 ROE_ROUTING_REGION = SaveRegion(name=MOE_ROE_ROUTING, select=select_roe_routing)
 
 
+def select_indexer_mask(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
+    """Return the DeepSeek-V3.2 packed top-k mask nodes marked in ``deepseek_v32/model.py``."""
+    return [
+        node
+        for node in _forward_call_nodes(gm)
+        if _in_remat_region(node, ATTENTION_INDEXER_MASK)
+    ]
+
+
+INDEXER_MASK_REGION = SaveRegion(
+    name=ATTENTION_INDEXER_MASK, select=select_indexer_mask
+)
+
+
 # Qualified-name prefixes of the Tokamax KDA/GDN custom ops (forward, residual
 # and backward). Module-level so tests can point it at a test-only namespace.
 GATED_DELTA_OP_PREFIXES: tuple[str, ...] = (
     "tt_qwen35::gated_delta",
     "tt_qwen35::tokamax_gdn_",
-    "tt_qwen35::fused_conv1d_gdn_",
 )
 
 
@@ -370,6 +416,7 @@ SAVE_REGIONS: dict[str, SaveRegion] = {
         EP_DISPATCH_REGION,
         ROE_ROUTING_REGION,
         GATED_DELTA_REGION,
+        INDEXER_MASK_REGION,
     )
 }
 

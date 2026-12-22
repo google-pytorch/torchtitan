@@ -27,7 +27,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor.experimental._attention import _HeadTailLoadBalancer
 import torch.nn.functional as F
 from torchtitan.distributed.activation_checkpoint import SelectiveAC
-from torchtitan.distributed.parallel_dims import MeshAxisName
+from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.experiments.tpu.distributed import cp_attention
 from torchtitan.experiments.tpu.components.activation_checkpoint import TPUSelectiveAC
 from torchtitan.experiments.tpu.distributed.cp_attention import (
@@ -599,7 +599,7 @@ class CPValidationTest(parameterized.TestCase):
     config = self._config(strategy)
     config.parallelism.pipeline_parallel_degree = 2
     with self.assertRaisesRegex(NotImplementedError, "pipeline parallelism"):
-      validate_tpu_context_parallel(config.model_spec.model, config.parallelism)
+      validate_tpu_context_parallel(config.model, config.parallelism)
 
   @parameterized.named_parameters(
       (
@@ -725,17 +725,17 @@ class CPValidationTest(parameterized.TestCase):
 
   def test_rejects_non_causal_kv_all_gather(self):
     config = self._config("all_gather")
-    for layer in config.model_spec.model.layers:
+    for layer in config.model.layers:
       layer.attention.inner_attention = (
           KVAllGatherCPVarlenInnerAttention.Config(window_size=(-1, -1))
       )
     with self.assertRaisesRegex(NotImplementedError, "causal attention only"):
-      validate_tpu_context_parallel(config.model_spec.model, config.parallelism)
+      validate_tpu_context_parallel(config.model, config.parallelism)
     # A window parsed from a config file or the command line is a list.
-    for layer in config.model_spec.model.layers:
+    for layer in config.model.layers:
       layer.attention.inner_attention.window_size = [-1, -1]
     with self.assertRaisesRegex(NotImplementedError, "causal attention only"):
-      validate_tpu_context_parallel(config.model_spec.model, config.parallelism)
+      validate_tpu_context_parallel(config.model, config.parallelism)
     with self.assertRaisesRegex(NotImplementedError, "causal attention only"):
       KVAllGatherCPVarlenInnerAttention(
           KVAllGatherCPVarlenInnerAttention.Config(window_size=(4, 2))
@@ -812,8 +812,8 @@ class InstallTPUCPPatchesTest(absltest.TestCase):
           return SimpleNamespace(_flatten=lambda name: ("flat", names, name))
         return ("sub", names)
 
-    def resolve(parallel_dims):
-      del parallel_dims
+    def resolve(parallelism_context):
+      del parallelism_context
       return FakeMesh(), "dims"
 
     # A model's parallelize module that bound resolve_fsdp_mesh at import.

@@ -39,11 +39,12 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.distributed import fsdp as fsdp_mod
-from torchtitan.distributed.context_parallel.api import (
+from torchtitan.distributed.context_parallel import (
     _cp_shard_dims,
+    HeadTailCPLoadBalancer,
     prepare_context_parallel_input,
 )
-from torchtitan.distributed.parallel_dims import MeshAxisName
+from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.experiments.tpu.distributed.headtail import headtail_chunk_order
 from torchtitan.experiments.tpu.components.unflatten_shim import get_unflatten_seq_len
@@ -69,6 +70,7 @@ __all__ = [
     "cp_all_to_all",
     "cp_rank_tensor",
     "init_cp_rank_buffer",
+    "module_cp_group",
     "module_cp_rank",
     "register_cp_rank_buffer",
     "cp_reduce_scatter",
@@ -76,6 +78,7 @@ __all__ = [
     "register_tpu_cp_reverter",
     "register_tpu_cp_validator",
     "reorder_sequence",
+    "save_cp_mesh",
     "tpu_cp_inner_attention",
     "tpu_cp_load_balancer",
     "validate_tpu_context_parallel",
@@ -173,8 +176,21 @@ def cp_rank_tensor(device: torch.device | str, group: Any) -> torch.Tensor:
 _CP_RANK_BUFFER = "_cp_rank"
 
 
+def save_cp_mesh(module: torch.nn.Module, parallelism_context: Any) -> None:
+  """Saves the CP mesh on ``module``, for ``module_cp_group`` and its rank.
+
+  Called from ``parallelize`` when CP is on. ``spmd_mesh_group`` cannot find
+  the ``cp`` axis everywhere the module runs: the trainers run
+  ``init_weights`` before entering the SPMD context, and a scan with expert
+  parallelism runs its body under the EP sparse mesh, which has no ``cp``
+  axis (``_scan_spmd_mesh_window`` in graph_trainer/layer_stack.py).
+  """
+  get_mesh = getattr(parallelism_context, "get_optional_mesh", None)
+  module._cp_rank_mesh = get_mesh("cp") if callable(get_mesh) else None
+
+
 def register_cp_rank_buffer(
-    module: torch.nn.Module, parallel_dims: Any
+    module: torch.nn.Module, parallelism_context: Any
 ) -> None:
   """Registers ``module``'s CP-rank buffer (non-persistent, ``(1,)`` int32).
 
@@ -186,14 +202,11 @@ def register_cp_rank_buffer(
   trainer's ``make_fx`` trace, which lifts parameters and buffers but records
   other captured tensors as constants: every CP rank runs the same program.
 
-  The CP mesh is saved on ``module`` here because the trainers run
-  ``init_weights`` before entering the SPMD context, where
-  ``spmd_mesh_group`` still returns ``None``.
+  Also saves the CP mesh on ``module`` (``save_cp_mesh``).
   """
-  if not parallel_dims.cp_enabled:
+  if not parallelism_context.cp_enabled:
     return
-  get_mesh = getattr(parallel_dims, "get_optional_mesh", None)
-  module._cp_rank_mesh = get_mesh("cp") if callable(get_mesh) else None
+  save_cp_mesh(module, parallelism_context)
   module.register_buffer(
       _CP_RANK_BUFFER, torch.zeros(1, dtype=torch.int32), persistent=False
   )
@@ -207,6 +220,20 @@ def _module_cp_rank_index(module: torch.nn.Module) -> int | None:
     return int(mesh.get_local_rank())
   group = spmd_mesh_group(MeshAxisName.CP)
   return None if group is None else int(group.rank())
+
+
+def module_cp_group(module: torch.nn.Module) -> Any:
+  """``module``'s CP group, from its saved CP mesh or the active SPMD mesh.
+
+  The saved mesh wins whenever there is one, so a CP layer runs its CP
+  collectives even where no SPMD mesh has a ``cp`` axis (the scan body under
+  EP). ``None`` for a CP group of one, as ``spmd_mesh_group``.
+  """
+  mesh = getattr(module, "_cp_rank_mesh", None)
+  if mesh is None:
+    return spmd_mesh_group(MeshAxisName.CP)
+  group = mesh.get_group()
+  return group if group.size() > 1 else None
 
 
 def init_cp_rank_buffer(
@@ -535,6 +562,13 @@ class _TPUCPInnerAttention(CPInnerAttention):
 
   _local_attn_override: Callable[..., torch.Tensor] | None = None
 
+  @staticmethod
+  def prepare_cp_metadata(
+      attention_metadata: Any, *, permutation: torch.Tensor | None
+  ) -> Any:
+    del permutation
+    return attention_metadata
+
   # TODO: Replace set_local_attention (runtime kernel injection) with
   # first-class Splash/Tokamax InnerAttention configs with a CP counterparts
   # registered via ContextParallelTransform(inner_attention_map=...), once the
@@ -593,6 +627,11 @@ class UlyssesCPInnerAttention(_TPUCPInnerAttention):
       input_dict["attention_masks"] = attention_masks
     return input_dict
 
+  def _parallelize(self, parallelism_context: Any) -> None:
+    super()._parallelize(parallelism_context)  # pyrefly: ignore[missing-attribute]
+    if parallelism_context.cp_enabled:
+      save_cp_mesh(self, parallelism_context)
+
   def local_forward(self, q_THK, k_THK, v_THV, **kwargs) -> torch.Tensor:
     """The wrapped single-device inner attention."""
     if isinstance(self, ScaledDotProductInnerAttention) and (
@@ -626,7 +665,7 @@ class UlyssesCPInnerAttention(_TPUCPInnerAttention):
           "Ulysses CP supports out_transform only with VarlenInnerAttention"
           " and no attention kernel plugged in."
       )
-    group = spmd_mesh_group(MeshAxisName.CP)
+    group = module_cp_group(self)
     if group is None:
       raise RuntimeError("CP attention requires an active CP mesh axis.")
     cp = group.size()
@@ -680,9 +719,9 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
     # The local attention kernel, plugged in with set_local_attention.
     self.set_local_attention(None)
 
-  def parallelize(self, parallel_dims: Any) -> None:
-    super().parallelize(parallel_dims)  # pyrefly: ignore[missing-attribute]
-    register_cp_rank_buffer(self, parallel_dims)
+  def _parallelize(self, parallelism_context: Any) -> None:
+    super()._parallelize(parallelism_context)  # pyrefly: ignore[missing-attribute]
+    register_cp_rank_buffer(self, parallelism_context)
 
   def _init_self_buffers(
       self, *, buffer_device: torch.device | None = None
@@ -970,7 +1009,7 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
             " (tests, tiny models)."
         )
       local_attn = self.local_forward
-    group = spmd_mesh_group(MeshAxisName.CP)
+    group = module_cp_group(self)
     if group is None:
       raise RuntimeError("CP attention requires an active CP mesh axis.")
     cp = group.size()
@@ -1417,7 +1456,10 @@ def validate_tpu_context_parallel(
       expected_lb = None
     else:
       continue
-    if parallelism.context_parallel_load_balancer != expected_lb:
+    actual_lb = parallelism.context_parallel_load_balancer
+    if isinstance(actual_lb, HeadTailCPLoadBalancer.Config):
+      actual_lb = "headtail"
+    if actual_lb != expected_lb:
       raise ValueError(
           f"{fqn}.inner_attention uses {owner.__qualname__}, so"
           f" context_parallel_load_balancer must be {expected_lb!r}, got"
@@ -1480,21 +1522,22 @@ def install_tpu_cp_patches() -> None:
     return
   resolve = fsdp_mod.resolve_fsdp_mesh
 
-  def resolve_flattened(parallel_dims):
-    mesh, dims = resolve(parallel_dims)
+  def resolve_flattened(parallelism_context):
+    mesh, dims = resolve(parallelism_context)
     if (
         dims is None
-        or not parallel_dims.cp_enabled
-        or parallel_dims.tp_enabled
-        or parallel_dims.ep_enabled
+        or not parallelism_context.cp_enabled
+        or parallelism_context.tp_enabled
+        or parallelism_context.ep_enabled
     ):
       return mesh, dims
     shard = mesh["dp_shard", "cp"]._flatten("dp_shard_cp")
-    if parallel_dims.dp_replicate_enabled:
+    if parallelism_context.dp_replicate_enabled:
       shard = DeviceMesh._concatenate([mesh["dp_replicate"], shard])
     return shard, None
 
-  # Model parallelize modules bind the function at import time.
+  # `torchtitan.distributed.fsdp` itself (the models' `_apply_fsdp` import the
+  # function from it when called) and any module that bound it at import time.
   for name, mod in list(sys.modules.items()):
     if (
         name.startswith("torchtitan.")

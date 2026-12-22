@@ -17,10 +17,11 @@ from torch.distributed.tensor.debug import CommDebugMode
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from torchtitan.config.override import apply_overrides, OverrideConfig
-from torchtitan.distributed.parallel_dims import MeshAxisName
+from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.experiments.tpu.components.grouped_experts import (
     _native_weight_sharding,
     _transpose_last_two_dims,
+    grouped_linears_to_tpu_experts,
     TpuGroupedExperts,
     TpuGroupedExpertsConverter,
 )
@@ -31,7 +32,6 @@ from torchtitan.experiments.tpu.qwen3.config_registry import (
     qwen3_moe_30b_fsdp_only_full_ac_profile,
 )
 from torchtitan.models.common.moe import GroupedExperts
-from torchtitan.models.common.moe_sharding import expert_param_placement_dense
 from torchtitan.protocols.sharding import ShardingConfig
 
 
@@ -106,12 +106,21 @@ def test_model_converter_preserves_config_fields():
 def test_fsdp_recipe_preserves_global_aux_contract_and_selects_tpu_experts():
     config = qwen3_moe_30b_fsdp_only_full_ac_profile()
 
-    assert config.model_spec is not None
-    assert config.model_spec.flavor == "30B-A3B-global-aux"
+    from torchtitan.models.common.moe import MoE
+
+    assert config.model is not None
+    moes = list(config.model.traverse(MoE.Config))
+    assert moes and all(m.load_balance_coeff is None for _, m, _, _ in moes)
+    assert all(
+        m.router.aux_loss is not None
+        and m.router.aux_loss.type == "batch_wise"
+        and m.router.aux_loss.coeff == 1e-3
+        for _, m, _, _ in moes
+    )
     assert config.metrics.enable_moe_routing
     assert config.training.mixed_precision_reduce == "float32"
     assert config.optimizer.param_groups[0].optimizer_kwargs["lr"] == 3e-4
-    experts = list(config.model_spec.model.traverse(TpuGroupedExperts.Config))
+    experts = list(config.model.traverse(TpuGroupedExperts.Config))
     assert len(experts) == 48
     assert all(expert.use_pallas_grouped_mm for _, expert, _, _ in experts)
     assert all(
@@ -196,7 +205,7 @@ def test_graph_trainer_parallelize_forwards_to_the_graph_trainer():
     training = SimpleNamespace(
         mixed_precision_param="bfloat16", mixed_precision_reduce="float32"
     )
-    parallel_dims = SimpleNamespace(dp_shard=1, cp=1, ep_enabled=False)
+    parallelism_context = SimpleNamespace(dp_shard=1, cp=1, ep_enabled=False)
 
     with patch.object(
         graph_trainer_qwen3,
@@ -206,7 +215,7 @@ def test_graph_trainer_parallelize_forwards_to_the_graph_trainer():
         result = graph_trainer_qwen3.parallelize_qwen3(
             model,
             training=training,
-            parallel_dims=parallel_dims,
+            parallelism_context=parallelism_context,
             marker="forwarded",
         )
 
@@ -214,7 +223,7 @@ def test_graph_trainer_parallelize_forwards_to_the_graph_trainer():
     delegate.assert_called_once_with(
         model,
         training=training,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         marker="forwarded",
     )
 
@@ -313,7 +322,7 @@ def test_paired_grouped_mm_forwards_tgmm_tile_k(fused_dinput):
 )
 def test_paired_grouped_mm_fused_dinput_override(entry, want):
     """``override.imports`` reaches every TPU expert config; default is off."""
-    model = qwen3_moe_30b_fsdp_only_full_ac_benchmark().model_spec.model
+    model = qwen3_moe_30b_fsdp_only_full_ac_benchmark().model
 
     def values():
         return [
@@ -729,12 +738,25 @@ def test_kernel_native_layout_pallas_forward_and_backward(use_pair):
         torch.testing.assert_close(grad, expected_param.grad, rtol=0.01, atol=1e-6)
 
 
+def _dense_tp_placement(tp_placement):
+    # Upstream 610bb6f6 deprecated pure TP on routed experts and dropped
+    # `expert_param_placement_dense`; the layout transpose is still exercised
+    # on a TP-sharded placement here.
+    return spmd.SpmdType(
+        {
+            MeshAxisName.DP: spmd.R,
+            MeshAxisName.CP: spmd.R,
+            MeshAxisName.TP: tp_placement,
+        }
+    )
+
+
 def test_kernel_native_layout_transposes_tp_sharding_axes():
     config = ShardingConfig(
         state_shardings={
-            "w1_EFD": expert_param_placement_dense(tp_placement=spmd.S(1)),
-            "w2_EDF": expert_param_placement_dense(tp_placement=spmd.S(2)),
-            "w3_EFD": expert_param_placement_dense(tp_placement=spmd.S(1)),
+            "w1_EFD": _dense_tp_placement(spmd.S(1)),
+            "w2_EDF": _dense_tp_placement(spmd.S(2)),
+            "w3_EFD": _dense_tp_placement(spmd.S(1)),
         }
     )
     native = _native_weight_sharding(config)
@@ -763,3 +785,104 @@ def test_kernel_native_layout_transposes_rank_aware_partition_spec():
         MeshAxisName.TP,
         None,
     )
+
+
+def test_grouped_linears_to_tpu_experts_converts_and_guards():
+    from functools import partial
+    from torchtitan.models.common.config_utils import (
+        fused_grouped_gate_up_param_init,
+    )
+    from torchtitan.models.common.linear import GroupedLinear
+    from torchtitan.models.common.moe import RoutedExperts
+    from torchtitan.models.common.token_dispatcher import LocalTokenDispatcher
+
+    w1_init = partial(torch.nn.init.normal_, std=0.01)
+    w3_init = partial(torch.nn.init.normal_, std=0.02)
+    w2_init = partial(torch.nn.init.normal_, std=0.03)
+    ep_layout = spmd.SpmdType({MeshAxisName.EP: spmd.S(0)})
+
+    cfg = RoutedExperts.Config(
+        token_dispatcher=LocalTokenDispatcher.Config(num_experts=4, top_k=2),
+        w13=GroupedLinear.Config(
+            in_features=16,
+            out_features=32,
+            group_size=4,
+            num_linears=2,
+            param_init=fused_grouped_gate_up_param_init(
+                {"w1_EFD": w1_init, "w3_EFD": w3_init}
+            ),
+            sharding_config=ShardingConfig(state_shardings={"weight": ep_layout}),
+        ),
+        w2=GroupedLinear.Config(
+            in_features=32,
+            out_features=16,
+            group_size=4,
+            param_init={"weight": w2_init},
+            sharding_config=ShardingConfig(state_shardings={"weight": ep_layout}),
+        ),
+    )
+
+    assert grouped_linears_to_tpu_experts(cfg) is True
+    assert cfg.w13 is None and cfg.w2 is None
+    assert isinstance(cfg.inner_experts, TpuGroupedExperts.Config)
+    assert cfg.inner_experts.param_init == {
+        "w1_EFD": w1_init,
+        "w3_EFD": w3_init,
+        "w2_EDF": w2_init,
+    }
+    assert cfg.inner_experts.sharding_config.state_shardings == {
+        "w1_EFD": ep_layout,
+        "w3_EFD": ep_layout,
+        "w2_EDF": ep_layout,
+    }
+    # Second call is a no-op because inner_experts is already set.
+    assert grouped_linears_to_tpu_experts(cfg) is False
+
+    # Empty param_init passes without raising.
+    empty_init_cfg = RoutedExperts.Config(
+        token_dispatcher=LocalTokenDispatcher.Config(num_experts=4, top_k=2),
+        w13=GroupedLinear.Config(
+            in_features=16,
+            out_features=32,
+            group_size=4,
+            num_linears=2,
+            param_init={},
+        ),
+        w2=GroupedLinear.Config(
+            in_features=32, out_features=16, group_size=4, param_init={}
+        ),
+    )
+    assert grouped_linears_to_tpu_experts(empty_init_cfg) is True
+    assert empty_init_cfg.inner_experts.param_init is None
+
+    # Unsupported Shard(1) on w13 raises ValueError.
+    bad_shard_cfg = RoutedExperts.Config(
+        token_dispatcher=LocalTokenDispatcher.Config(num_experts=4, top_k=2),
+        w13=GroupedLinear.Config(
+            in_features=16,
+            out_features=32,
+            group_size=4,
+            num_linears=2,
+            sharding_config=ShardingConfig(
+                state_shardings={"weight": _dense_tp_placement(spmd.S(1))}
+            ),
+        ),
+        w2=GroupedLinear.Config(in_features=32, out_features=16, group_size=4),
+    )
+    with pytest.raises(ValueError, match="dim >= 1"):
+        grouped_linears_to_tpu_experts(bad_shard_cfg)
+
+    # Unsupported w13.param_init["weight"] raises ValueError.
+    bad_init_cfg = RoutedExperts.Config(
+        token_dispatcher=LocalTokenDispatcher.Config(num_experts=4, top_k=2),
+        w13=GroupedLinear.Config(
+            in_features=16,
+            out_features=32,
+            group_size=4,
+            num_linears=2,
+            param_init={"weight": w1_init},
+        ),
+        w2=GroupedLinear.Config(in_features=32, out_features=16, group_size=4),
+    )
+    with pytest.raises(ValueError, match="Unsupported w13.param_init"):
+        grouped_linears_to_tpu_experts(bad_init_cfg)

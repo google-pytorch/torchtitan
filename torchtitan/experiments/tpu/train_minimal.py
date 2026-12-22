@@ -19,6 +19,7 @@ import torchtitan.observability.logging
 import torchtitan.components.tokenizer
 import torchtitan.config
 import torchtitan.distributed
+from torchtitan.components.data.types import TrainingMicrobatch
 from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.experiments.tpu import gmain
@@ -42,7 +43,7 @@ import torchtitan.trainer
 
 TORCH_DTYPE_MAP = torchtitan.config.TORCH_DTYPE_MAP
 JobConfig = torchtitan.trainer.Trainer.Config
-ParallelDims = torchtitan.distributed.ParallelDims
+ParallelismContext = torchtitan.distributed.ParallelismContext
 logger = logging.getLogger(__name__)
 
 TrainStepCallback = Callable[[int, nn.Module, torch.Tensor, torch.Tensor, torch.Tensor], None]
@@ -109,7 +110,7 @@ class TrainerMinimal:
       distributed_utils.init_single_rank_process_group()
 
     parallelism_config = self.job_config.parallelism
-    self.parallel_dims = ParallelDims(
+    self.parallelism_context = ParallelismContext(
         dp_shard=parallelism_config.data_parallel_shard_degree,
         dp_replicate=parallelism_config.data_parallel_replicate_degree,
         cp=parallelism_config.context_parallel_degree,
@@ -119,7 +120,7 @@ class TrainerMinimal:
         world_size=self.world_size,
     )
 
-    logger.info(f"parallel_dims: {self.parallel_dims}")
+    logger.info(f"parallelism_context: {self.parallelism_context}")
 
     # Workaround if we run without distrubuted training.
     batch_degree, batch_rank = 1, 0
@@ -127,19 +128,21 @@ class TrainerMinimal:
     self.cp_mesh = None
     self.loss_mesh = None
     if world_size > 1:
-      if self.parallel_dims.dp_enabled:
-        self.batch_mesh = self.parallel_dims.get_mesh("batch")
+      if self.parallelism_context.dp_enabled:
+        # Upstream ec953b36 removed the "batch" mesh; "dp" folds
+        # dp_replicate and dp_shard the same way.
+        self.batch_mesh = self.parallelism_context.get_mesh("dp")
         batch_degree, batch_rank = (
             self.batch_mesh.size(), self.batch_mesh.get_local_rank())
       else:
         batch_degree, batch_rank = 1, 0
-      if self.parallel_dims.cp_enabled:
-        self.cp_mesh = self.parallel_dims.get_mesh("cp")
-      if self.parallel_dims.dp_cp_enabled:
+      if self.parallelism_context.cp_enabled:
+        self.cp_mesh = self.parallelism_context.get_mesh("cp")
+      if self.parallelism_context.dp_cp_enabled:
         # Labels are sharded over DP and CP, so token counts sum over both.
-        self.loss_mesh = self.parallel_dims.get_mesh("loss")
+        self.loss_mesh = self.parallelism_context.get_mesh("loss")
 
-      logger.info(f"world_mesh: {self.parallel_dims.world_mesh}")
+      logger.info(f"world_mesh: {self.parallelism_context.world_mesh}")
 
       seed = job_config.debug.seed or 42
       torch.manual_seed(seed)
@@ -152,14 +155,13 @@ class TrainerMinimal:
       # # Set random seed, and maybe enable deterministic mode
       # # (mainly for debugging, expect perf loss).
       # dist_utils.set_determinism(
-      #     self.parallel_dims,
+      #     self.parallelism_context,
       #     self.device,
       #     job_config.debug,
       #     distinct_seed_mesh_dims=["pp"],
       # )
 
-    assert job_config.model_spec is not None
-    self.model_spec = job_config.model_spec
+    assert job_config.model is not None
 
     self.tokenizer = typing.cast(
         torchtitan.components.tokenizer.HuggingFaceTokenizer,
@@ -170,17 +172,17 @@ class TrainerMinimal:
     # and replaced training.local_batch_size with the token-based
     # training.num_tokens_per_microbatch_per_dp_rank; the dataloader is now
     # components.data.GrainDataLoader, which takes max_context_length /
-    # num_tokens_per_batch instead of seq_len / local_batch_size.
+    # num_tokens_per_microbatch instead of seq_len / local_batch_size.
     self.dataloader = job_config.dataloader.build(
         dp_world_size=batch_degree,
         dp_rank=batch_rank,
         tokenizer=self.tokenizer,
         max_context_length=job_config.training.max_context_length,
-        num_tokens_per_batch=(
+        num_tokens_per_microbatch=(
             job_config.training.num_tokens_per_microbatch_per_dp_rank),
     )
 
-    model_config = self.model_spec.model
+    model_config = job_config.model
     # MoELoadBalanceAuxLoss needs sample-counted batch sizes, and
     # Qwen3Model.update_from_config raises without them. Same formula as
     # Trainer, with the batch mesh's degree as the data-parallel degree.
@@ -218,7 +220,7 @@ class TrainerMinimal:
       self.model_config.vocab_size = self.tokenizer.vocab_size  # pyrefly: ignore[missing-attribute]
 
     logger.info(
-        f"Building {self.model_spec.name} {self.model_spec.flavor}"
+        f"Building {type(self.model_config).__qualname__}"
         f" with {self.model_config}"
     )
 
@@ -238,7 +240,7 @@ class TrainerMinimal:
     )
 
     logger.info(
-        f"Model {self.model_spec.name} {self.model_spec.flavor} "
+        f"Model {type(model).__name__} "
         f"size: {model_param_count:,} total parameters"
     )
 
@@ -254,9 +256,15 @@ class TrainerMinimal:
     workarounds.raise_dynamo_recompile_limits(model_config)
 
     if self.world_size > 1:
-      self.model_spec.parallelize_fn(
+      from torchtitan.experiments.tpu.parallelize import tpu_parallelize_fn  # pylint: disable=g-import-not-at-top
+
+      # The TPU wrapper of the model's family, as the regular TPUTrainer
+      # uses; other models parallelize themselves. All of them parallelize the
+      # model in place.
+      parallelize = tpu_parallelize_fn(model) or type(model).parallelize
+      parallelize(
           model,
-          parallel_dims=self.parallel_dims,
+          parallelism_context=self.parallelism_context,
           training=job_config.training,
           parallelism=job_config.parallelism,
           compile_config=job_config.compile,
@@ -265,8 +273,7 @@ class TrainerMinimal:
       )
 
     logger.info(
-        f"Moving model {self.model_spec.name}"
-        f" {self.model_spec.flavor} to device {self.device}"
+        f"Moving model {type(model).__name__} to device {self.device}"
     )
     self.model = model.to_empty(device=self.device)
     with torch.no_grad():
@@ -288,8 +295,8 @@ class TrainerMinimal:
     # get_spmd_context sets the process-wide SPMD mesh the spmd_types
     # collectives read, so components such as ChunkedLossWrapper support loss
     # parallelism without the training loop handling it explicitly.
-    self.train_context = dist_utils.get_spmd_context(
-        parallel_dims=self.parallel_dims,
+    self.train_context = lambda: dist_utils.get_spmd_context(
+        parallelism_context=self.parallelism_context,
     )
     self.step_callback = step_callback
 
@@ -315,7 +322,11 @@ class TrainerMinimal:
       def get_batch():
         """One microbatch as ``(tokens, labels, forward_kwargs)``."""
         batch = next(data_iterator)
-        if isinstance(batch, tuple):
+        if isinstance(batch, TrainingMicrobatch):
+          # Upstream ec953b36: dataloaders yield TrainingMicrobatch objects.
+          input_dict = batch.as_input_dict()
+          labels_raw = batch.labels
+        elif isinstance(batch, tuple):
           input_dict, labels_raw = batch
         else:
           input_dict = batch
@@ -328,7 +339,7 @@ class TrainerMinimal:
           }
           return self.model.preprocess_inputs(
               batch,
-              parallel_dims=self.parallel_dims,
+              parallelism_context=self.parallelism_context,
               parallelism=self.job_config.parallelism,
               max_num_documents=getattr(self.dataloader, "max_num_documents", None),
               max_context_length=seq_len,
@@ -517,6 +528,9 @@ def start_trainer(config: JobConfig):
   if rank == 0:
     torchtitan.observability.logging.init_logger()
 
+  torchtitan.experiments.tpu.tpu_job_config.validate_compile_components(
+      getattr(config, "compile", None)
+  )
   device = utils.get_local_device()
 
   if config.optimizer.implementation == "fused" and device.type == "tpu":

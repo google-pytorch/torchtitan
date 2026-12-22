@@ -9,9 +9,10 @@
 import dataclasses
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Annotated, TYPE_CHECKING, Literal
 
-from torch import nn
+import tyro
+
 from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     GraphTrainerMemoryPolicy,
@@ -21,11 +22,7 @@ from torchtitan.experiments.tpu.graph_trainer.graph_split_options import (
     check_prefetch_pin_options,
 )
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
-    shard_expert_stacks,
     with_tpu_stacked_layers,
-)
-from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
-    configure_simple_fsdp_shard_dims,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
     SCAN_ONLY_SAVE_REGIONS,
@@ -41,7 +38,10 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
 from torchtitan.experiments.tpu.components.layer_loop import builds_layer_loop
 from torchtitan.experiments.tpu.components.remat_regions import LAYER_OUTPUT
 
-from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
+from torchtitan.experiments.tpu.tpu_job_config import (
+    sync_compile_components,
+    TPUTrainerConfig,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +55,7 @@ GraphTrainerFSDPBarrierPolicy = Literal["none", "prefetch", "interleave"]
 BackwardPartitionMode = Literal["none", "by_layer", "fsdp_pipeline"]
 PipelinedCollective = Literal["ag", "rs"]
 DualScPinOp = Literal["ag", "rs", "ep_rs"]
+DualScLayoutPin = Literal["off", "outer", "both"]
 # This extends TPUTrainer's optimizer_compile modes with joint-graph execution.
 TpuGraphTrainerOptimizerCompileMode = Literal[
     "eager", "separate_graph", "in_graph"
@@ -80,15 +81,24 @@ class DualSparseCoreConfig:
   functions called with ``_xla_compute_type = "sparseoffload"`` so XLA pins
   EP collectives to SparseCore 0 (``SC0``) and FSDP collectives to SparseCore 1
   (``SC1``).
+
+  EP collectives are identified by their replica groups: when meshes are
+  registered, a collective of size ``ep_group_size`` is pinned to SC0 only if
+  its groups are the ``ep``-axis groups. Expert-FSDP collectives of the same
+  size (e.g. ``ep=16, efsdp=16``) then go to SC1 if that size is an FSDP group
+  size (see ``fsdp_group_sizes_auto``), and stay unpinned otherwise.
   """
 
   enabled: bool = False
-  # EP collective replica-group size pinned to SC0. Any size equal to
-  # ``ep_group_size`` is pinned to SC0 even if also present in
-  # ``fsdp_group_sizes``.
+  # EP collective replica-group size pinned to SC0. If no EP mesh is registered
+  # (or replica groups cannot be read), any collective of this size is EP, even
+  # if the size is also in ``fsdp_group_sizes``.
   ep_group_size: int = 16
   # FSDP collective replica-group sizes pinned to SC1.
   fsdp_group_sizes: tuple[int, ...] = (8, 32, 64, 128)
+  # Derive FSDP group sizes ``{efsdp, dp_shard, world}`` from the registered
+  # meshes instead of ``fsdp_group_sizes`` (which remains the fallback).
+  fsdp_group_sizes_auto: bool = False
   # Minimum tensor byte size (max of input/output) eligible for SC0/SC1 pinning.
   min_bytes: int = 256 * 1024
   # Pin only ``bf16`` collectives, leaving small/unaligned ``f32``/``s32``
@@ -102,6 +112,15 @@ class DualSparseCoreConfig:
   # score gradients) asynchronously onto SparseCore with mutable core_ids
   # ``[0, 1]`` so XLA does not fall back to a synchronous TensorCore barrier.
   offload_small_ep_rs: bool = False
+  # Pin row-major layouts around outlined collectives with
+  # ``stablehlo.custom_call @LayoutConstraint`` so XLA does not insert relayout
+  # copies at the SparseCore call boundary: ``"outer"`` wraps the call operand
+  # and result, ``"both"`` also the collective inside the helper. Applies only
+  # to bf16 tensors of rank >= 3 with ``shape[-1] % 128 == 0``,
+  # ``shape[-2] % 8 == 0`` and all dims before the collective dim equal to 1.
+  layout_pin: DualScLayoutPin = "off"
+  # Minimum tensor byte size (max of input/output) for ``layout_pin``.
+  layout_pin_min_bytes: int = 2 * 1024 * 1024
 
 
 @dataclass(kw_only=True, slots=True)
@@ -219,6 +238,16 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   ``"loss"`` unless a separately compiled loss is intentional.
   """
 
+  # Fork: the TPU compile config carries knobs that apply even when
+  # torch.compile is off; upstream removed ``CompileConfig.enable`` in
+  # ec953b36 and uses ``compile is None`` instead.
+  # TODO: move the TPU graph-trainer controls (pass_pipeline, memory_policy,
+  # optimizer_compile, compile_grad_norm, use_scan_layers, graph_split) out of
+  # this config so it can follow upstream's `compile=None` convention, then
+  # drop `enable`, `enabled_components` and the enable/components sync and
+  # validation.
+  enable: bool = False
+  mode: str = "aot_fx_trace"
   backend: str = "tpu"
   pass_pipeline: str = "tpu"
   memory_policy: TpuGraphTrainerMemoryPolicy = "default"
@@ -293,6 +322,11 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # bytes; 0 = one bucket. 512 MiB keeps a Qwen3.5-397B layer's dense grads
   # (256 MiB in bf16) in one bucket and bounds the extra buffer for bigger ones.
   scan_bucket_reduce_scatter_max_bucket_bytes: int = 512 * 1024**2
+  # With the above: gradients whose per-rank chunk has at most this many
+  # elements (norms, biases, small per-head parameters) go to one dense
+  # all-reduce bucket per layer instead of the reduce-scatter bucket, where each
+  # rank's chunk would take a whole padded 1024-element row. 0 disables.
+  scan_bucket_reduce_scatter_dense_max_chunk_elems: int = 0
   # Accumulate microbatch gradients with one grouped ``torch._foreach_add_``
   # per dtype/device instead of one add per parameter.
   foreach_grad_accum: bool = False
@@ -306,6 +340,20 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # With the above: split a layer's all-gather bucket into buckets of at most
   # this many gathered bytes; 0 = one bucket.
   scan_bucket_all_gather_max_bucket_bytes: int = 512 * 1024**2
+  # ``aot_fx_trace`` only: how many distinct step input signatures (pytree
+  # structure plus tensor shapes / dtypes and non-tensor values) to trace,
+  # compile and keep. XLA compiles static shapes, so each signature is its own
+  # executable. 1 keeps single-shape behavior and rejects a new shape; callers
+  # with a few shape buckets (e.g. RL micro-batch lengths) raise it. Non-tensor
+  # input values count too: each distinct value is a separate graph. Each new
+  # signature is traced and compiled lazily at the first step that needs it,
+  # so that step stalls for a full trace + XLA compile, and a cap that is too
+  # low fails only when that signature first appears.
+  # With optimizer_compile='in_graph', each traced shape recompiles the
+  # optimizer; prefer 'separate_graph' for many shapes.
+  # TODO: optionally warm the cache at init from caller-provided example inputs
+  # (see TpuGraphTrainer._select_active_trace).
+  max_traced_shapes: int = 1
   # With scan: join each layer's MoE expert weight all-gathers with its
   # preceding GDN/Splash output via an optimization barrier so the gathers
   # overlap with attention/GDN compute.
@@ -320,6 +368,15 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   dual_sc_collectives: DualSparseCoreConfig = field(
       default_factory=DualSparseCoreConfig
   )
+  # ``components`` to restore when ``enable`` is set; maintained by
+  # ``sync_compile_components``, not a user option.
+  enabled_components: Annotated[list[str] | None, tyro.conf.Suppress] = None
+
+  def __post_init__(self) -> None:
+    super(TpuGraphTrainerCompileConfig, self).__post_init__()
+    # Upstream consumers read "compile is not None and <component> in
+    # components"; keep the fork's explicit switch consistent with that.
+    sync_compile_components(self)
 
 
 def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:
@@ -350,6 +407,17 @@ def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:
     raise ValueError(
         "Duplicate entries in compile.dual_sc_collectives.pin_ops: "
         f"{list(dual_sc.pin_ops)}"
+    )
+  valid_layout_pins = ("off", "outer", "both")
+  if dual_sc.layout_pin not in valid_layout_pins:
+    raise ValueError(
+        "Unknown compile.dual_sc_collectives.layout_pin "
+        f"{dual_sc.layout_pin!r}; expected one of {list(valid_layout_pins)}"
+    )
+  if dual_sc.layout_pin_min_bytes < 0:
+    raise ValueError(
+        "compile.dual_sc_collectives.layout_pin_min_bytes must be >= 0, got "
+        f"{dual_sc.layout_pin_min_bytes}"
     )
   if not dual_sc.enabled:
     return
@@ -389,6 +457,24 @@ def _validate_fsdp_allreduce_slice(config: "TpuGraphTrainer.Config") -> None:
     raise ValueError(
         "fsdp all-reduce-plus-slice currently requires full-world FSDP "
         "with DP-replicate/TP/CP/PP/EP degrees all equal to 1"
+    )
+
+def _validate_max_traced_shapes(config: "TpuGraphTrainer.Config") -> None:
+  compile_config = config.compile
+  if compile_config.max_traced_shapes < 1:
+    raise ValueError(
+        "compile.max_traced_shapes must be >= 1, got "
+        f"{compile_config.max_traced_shapes}"
+    )
+  if compile_config.precompile_artifact_dir and compile_config.max_traced_shapes > 1:
+    # TODO: allow this once a precompile artifact records the input signature
+    # it was traced for, so each cache miss loads only a matching artifact and
+    # traces other signatures in-process (google-pytorch/torchtitan#335). Then
+    # store one artifact per trace cache key, plus the compiled TPU executable,
+    # so restarts skip the XLA compile as well.
+    raise ValueError(
+        "compile.max_traced_shapes > 1 does not support "
+        "compile.precompile_artifact_dir"
     )
 
 
@@ -576,8 +662,8 @@ def maybe_use_maxtext_flops(
   GraphTrainer rebuilds the model config in its own class from the field
   values, which drops that class; this re-applies it.
   """
-  model_spec = train_config.model_spec
-  if model_spec is None or model_spec.name != "qwen3":
+  model_cfg = getattr(train_config, "model", None)
+  if model_cfg is None:
     return
   # Imported here: importing the Qwen3 package also imports its recipes.
   # pylint: disable=g-import-not-at-top
@@ -585,11 +671,8 @@ def maybe_use_maxtext_flops(
   from torchtitan.experiments.tpu.qwen3.model import MaxTextQwen3Config
   # pylint: enable=g-import-not-at-top
 
-  if isinstance(model_spec.model, MaxTextQwen3Config):
-    graph_config.model_spec = dataclasses.replace(
-        graph_config.model_spec,
-        model=with_maxtext_flops(graph_config.model_spec.model),
-    )
+  if isinstance(model_cfg, MaxTextQwen3Config):
+    graph_config.model = with_maxtext_flops(graph_config.model)  # type: ignore[arg-type]
 
 
 def apply_tpu_graph_trainer_model_transforms(
@@ -604,6 +687,7 @@ def apply_tpu_graph_trainer_model_transforms(
   """
   _validate_fsdp_allreduce_slice(config)
   _validate_graph_split(config)
+  _validate_max_traced_shapes(config)
   _validate_dual_sc_collectives(config)
 
   compile_config = config.compile
@@ -704,6 +788,12 @@ def apply_tpu_graph_trainer_model_transforms(
     raise ValueError(
         "compile.scan_bucket_reduce_scatter_max_bucket_bytes must be 0 or positive"
     )
+  dense_elems = compile_config.scan_bucket_reduce_scatter_dense_max_chunk_elems
+  if dense_elems < 0 or (dense_elems and not bucket_bytes):
+    raise ValueError(
+        "compile.scan_bucket_reduce_scatter_dense_max_chunk_elems must be 0, or "
+        "positive with compile.scan_bucket_reduce_scatter_max_input_bytes"
+    )
   if bucket_bytes < 0 or (
       bucket_bytes
       and not (compile_config.use_scan_layers and compile_config.enable_passes)
@@ -747,23 +837,23 @@ def apply_tpu_graph_trainer_model_transforms(
         "--compile.use-scan-layers and compile.enable_passes"
     )
 
-  # Under scan layers, use TpuSingleProjPackedFeedForward (one w13 GEMM over
-  # contiguous [w1; w3] rows + output chunk) instead of splitting w13.weight
-  # into two F.linears, which regressed scan step time. Non-scan keeps the
-  # two-projection TpuPackedFeedForward.
-  # TODO(#195): remove TpuPackedFeedForward and this converter call.
-  if config.model_spec is not None:
-    from torchtitan.experiments.tpu.components.ffn import TpuPackedFeedForwardConverter  # pylint: disable=g-import-not-at-top
+  # Zero-3 recipes (parameters resharded after forward) use the packed
+  # two-projection FFN, as the regular trainer does; see TpuPackedFeedForward
+  # for the measurements. Zero-2 keeps upstream's FeedForward (qwen3_8b: two
+  # projections cost +3.3% step time and +4.3 GiB), as do scan layers
+  # (185d6b57) and tensor-parallel runs (the packed layout is TP-1 only).
+  if (
+      not compile_config.use_scan_layers
+      and config.model is not None
+      and config.parallelism.fsdp_reshard_after_forward == "always"
+      and config.parallelism.tensor_parallel_degree <= 1
+  ):
+    from torchtitan.experiments.tpu.components.ffn import TpuTwoProjFeedForwardConverter  # pylint: disable=g-import-not-at-top
 
-    tp_degree = max(1, config.parallelism.tensor_parallel_degree)
-    config.model_spec = dataclasses.replace(
-        config.model_spec,
-        model=TpuPackedFeedForwardConverter.Config(
-            tp_degree=tp_degree,
-            single_projection=compile_config.use_scan_layers,
-        )
+    config.model = (
+        TpuTwoProjFeedForwardConverter.Config(packed=True)
         .build()
-        .convert(config.model_spec.model),
+        .convert(config.model)
     )
 
   if not compile_config.use_scan_layers:
@@ -775,41 +865,16 @@ def apply_tpu_graph_trainer_model_transforms(
     return
 
   check_scan_parallelism(config.parallelism)
-  assert config.model_spec is not None
-  orig_parallelize_fn = config.model_spec.parallelize_fn
-  assert orig_parallelize_fn is not None
-
-  def parallelize_fn_with_shard_dims(
-      model: nn.Module, **kwargs: Any
-  ) -> nn.Module:
-    # Under EP the routed-expert stacks go on the expert meshes first; that
-    # leaves them sharded, so the dense planning and `apply_simple_fsdp` skip
-    # them (https://github.com/google-pytorch/torchtitan/issues/25).
-    shard_expert_stacks(
-        model,
-        parallel_dims=kwargs.get("parallel_dims"),
-        training=kwargs.get("training"),
-    )
-    configure_simple_fsdp_shard_dims(model, kwargs.get("parallel_dims"))
-    model = orig_parallelize_fn(model, **kwargs)
-    for holder in model.modules():
-      if hasattr(holder, "build_split_meshes"):
-        holder.build_split_meshes()
-    return model
-
-  config.model_spec = dataclasses.replace(
-      config.model_spec,
-      model=with_tpu_stacked_layers(
-          config.model_spec.model,
-          use_scan=True,
-          save_regions=tuple(compile_config.save_regions)
-          if memory_policy in ("tpu_selective", "tpu_selective_and_offload")
-          else (),
-          segment_lengths=tuple(compile_config.scan_segment_lengths),
-      ),
-      parallelize_fn=parallelize_fn_with_shard_dims,
-  )
-  if not builds_layer_loop(config.model_spec.model):
+  assert config.model is not None
+  config.model = with_tpu_stacked_layers(
+      config.model,
+      use_scan=True,
+      save_regions=tuple(compile_config.save_regions)
+      if memory_policy in ("tpu_selective", "tpu_selective_and_offload")
+      else (),
+      segment_lengths=tuple(compile_config.scan_segment_lengths),
+  )  # type: ignore[arg-type]
+  if not builds_layer_loop(config.model):  # type: ignore[arg-type]
     raise AssertionError("--compile.use-scan-layers did not produce a scan")
 
 

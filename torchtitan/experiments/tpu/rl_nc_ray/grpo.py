@@ -18,13 +18,18 @@ import math
 import typing
 from dataclasses import dataclass
 
+import torchtitan.experiments.tpu.rl_nc_ray  # Ensure mock runs first
+
+# Fail fast before the ray / torchtitan.rl imports below, which no longer
+# resolve (see DEPRECATION_MESSAGE).
+if __name__ == "__main__":
+    raise RuntimeError(torchtitan.experiments.tpu.rl_nc_ray.DEPRECATION_MESSAGE)
+
 import ray
 import ray.util.scheduling_strategies
 
-import torchtitan.experiments.tpu.rl_nc_ray  # Ensure mock runs first
-
 from torchtitan.config.manager import ConfigManager
-from torchtitan.experiments.rl.controller import Controller
+from torchtitan.rl.controller import Controller
 from torchtitan.experiments.tpu.rl_nc_ray.trainer import RayTPUPolicyTrainer
 from torchtitan.experiments.tpu.rl_nc_ray.generator import RayVLLMGenerator
 from torchtitan.observability.logging import init_logger
@@ -167,7 +172,7 @@ class RayController(Controller):
                 runtime_env={"env_vars": env_vars}
             ).remote(
                 trainer_config,
-                model_spec=config.model_spec,
+                model_config=config.model,
                 hf_assets_path=config.hf_assets_path,
                 generator_dtype=config.generator.model_dtype,
                 compile_config=config.compile,
@@ -219,7 +224,7 @@ class RayController(Controller):
             }
         ).remote(
             config.generator,
-            model_spec=config.model_spec,
+            model_config=config.model,
             model_path=config.hf_assets_path,
             compile_config=generator_compile_config,
             max_num_seqs=max_num_seqs,

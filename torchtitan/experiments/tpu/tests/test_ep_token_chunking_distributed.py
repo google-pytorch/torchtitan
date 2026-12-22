@@ -6,6 +6,7 @@
 
 """Tests for EP token chunking, FP32 cross-chunk dW, and the chunk barrier pass."""
 
+import operator
 from unittest import mock
 
 from absl.testing import absltest
@@ -25,7 +26,9 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
     TpuRoutedExperts,
     collect_ep_drop_stat_tensors,
+    collect_ep_load_stat_tensors,
     configure_ep_drop_stats,
+    configure_ep_load_stats,
 )
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.distributed import distributed
@@ -57,6 +60,14 @@ class _CountingRaggedSwiGLUExperts(torch.nn.Module):
     def unshard_weights(self):
         self.unshard_calls += 1
         return self.w1_EDF, self.w2_EFD, self.w3_EDF
+
+    def overflow_tail_weights(self, pre_unsharded_weights=None):
+        w1, w2, w3 = (
+            pre_unsharded_weights
+            if pre_unsharded_weights is not None
+            else (self.w1_EDF, self.w2_EFD, self.w3_EDF)
+        )
+        return w1, w3, w2
 
     def forward(
         self,
@@ -458,11 +469,15 @@ class ChunkedRoutedExpertsTest(parameterized.TestCase):
             routed(torch.randn(8, 8), *_stub_inputs(8))
 
 
-def _tag(node, val, *, fqn=None, chunk=None, bwd=False, chunk_weight=False):
+def _tag(
+    node, val, *, fqn=None, chunk=None, bwd=False, chunk_weight=False, ep_stage=None
+):
     node.meta["val"] = val
     custom = {}
     if fqn is not None:
         custom["module_fqn"] = fqn
+    if ep_stage is not None:
+        custom["EP"] = ep_stage
     if chunk is not None:
         custom["ep_chunk_idx"] = chunk
         custom["ep_max_inflight_chunks"] = 2
@@ -475,8 +490,16 @@ def _tag(node, val, *, fqn=None, chunk=None, bwd=False, chunk_weight=False):
     return node
 
 
-def _chunked_moe_graph(num_layers=2, num_chunks=4, rows=2, dim=4):
-    """A joint graph shaped like chunked MoE layers with FP32 dW accumulation."""
+def _chunked_moe_graph(
+    num_layers=2, num_chunks=4, rows=2, dim=4, shared_backward_weight=False
+):
+    """A joint graph shaped like chunked MoE layers with FP32 dW accumulation.
+
+    With ``shared_backward_weight``, each chunk's slice is its dispatch, and
+    each layer's backward starts with one weight view that every chunk uses
+    but that carries chunk 0's annotation, as in the scan backward body.
+    """
+    stage = "dispatch" if shared_backward_weight else None
     aten = torch.ops.aten
     graph = torch.fx.Graph()
 
@@ -510,6 +533,7 @@ def _chunked_moe_graph(num_layers=2, num_chunks=4, rows=2, dim=4):
                 bf16(rows, dim),
                 fqn=fqn,
                 chunk=c,
+                ep_stage=stage,
             )
             w_c = _tag(
                 graph.call_function(aten.alias.default, (w_unsharded,)),
@@ -539,6 +563,14 @@ def _chunked_moe_graph(num_layers=2, num_chunks=4, rows=2, dim=4):
             bwd=True,
         )
         acc = None
+        if shared_backward_weight:
+            w_shared = _tag(
+                graph.call_function(aten.alias.default, (weights[layer],)),
+                bf16(dim, dim),
+                fqn=fqn,
+                chunk=0,
+                bwd=True,
+            )
         for c in reversed(range(num_chunks)):
             g_c = _tag(
                 graph.call_function(aten.slice.Tensor, (g, 0, c * rows, (c + 1) * rows)),
@@ -546,6 +578,7 @@ def _chunked_moe_graph(num_layers=2, num_chunks=4, rows=2, dim=4):
                 fqn=fqn,
                 chunk=c,
                 bwd=True,
+                ep_stage=stage,
             )
             g_c_t = _tag(
                 graph.call_function(aten.t.default, (g_c,)),
@@ -561,6 +594,14 @@ def _chunked_moe_graph(num_layers=2, num_chunks=4, rows=2, dim=4):
                 chunk=c,
                 bwd=True,
             )
+            if shared_backward_weight:
+                dw_c = _tag(
+                    graph.call_function(aten.add.Tensor, (dw_c, w_shared)),
+                    bf16(dim, dim),
+                    fqn=fqn,
+                    chunk=c,
+                    bwd=True,
+                )
             dw_c_fp32 = _tag(
                 graph.call_function(
                     aten._to_copy.default, (dw_c,), {"dtype": torch.float32}
@@ -642,6 +683,125 @@ class EpChunkBarrierPassTest(parameterized.TestCase):
         # Barriers are identities on CPU: the outputs are unchanged.
         for got, want in zip(gm(*inputs), expected):
             torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+    def _scan_of(self, body):
+        """A graph whose only op is a `higher_order.scan` over ``body``."""
+        root = torch.nn.Module()
+        root.body = body
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        scan = graph.call_function(
+            torch.ops.higher_order.scan, (graph.get_attr("body"), [x], [x], [])
+        )
+        graph.output(scan)
+        return torch.fx.GraphModule(root, graph)
+
+    def _barriers(self, gm):
+        return [
+            n
+            for n in gm.graph.nodes
+            if n.op == "call_function" and n.target is _optimization_barrier
+        ]
+
+    def test_ep_chunk_barrier_pass_bounds_chunks_in_scan_body(self):
+        num_layers, num_chunks = 2, 4
+        gm = apply_ep_chunk_barrier_pass(
+            self._scan_of(_chunked_moe_graph(num_layers, num_chunks))
+        )
+        barriers = self._barriers(gm.body)
+        bwd = [b for b in barriers if b.meta.get("autograd_backward")]
+        # layers * (C - W) barriers per phase, with W = 2.
+        assert len(barriers) - len(bwd) == num_layers * (num_chunks - 2)
+        assert len(bwd) == num_layers * (num_chunks - 2)
+        assert not self._barriers(gm)
+
+    def test_ep_chunk_barrier_pass_ignores_shared_nodes_before_dispatch(self):
+        """A shared weight view tagged chunk 0 does not cost chunk 0 its barrier."""
+        num_layers, num_chunks = 2, 4
+        gm = apply_ep_chunk_barrier_pass(
+            _chunked_moe_graph(num_layers, num_chunks, shared_backward_weight=True)
+        )
+        bwd = [b for b in self._barriers(gm) if b.meta.get("autograd_backward")]
+        assert len(bwd) == num_layers * (num_chunks - 2)
+
+    def test_ep_chunk_barrier_pass_leaves_unchunked_scan_body_alone(self):
+        """EP 1 runs no chunk loop, so its scan body has no chunk annotations."""
+        body = _chunked_moe_graph()
+        for node in body.graph.nodes:
+            node.meta.get("custom", {}).pop("ep_chunk_idx", None)
+        num_nodes = len(body.graph.nodes)
+        gm = apply_ep_chunk_barrier_pass(self._scan_of(body))
+        assert len(gm.body.graph.nodes) == num_nodes
+
+    def test_ep_chunk_barrier_pass_warns_on_unannotated_backward_chunks(self):
+        body = _chunked_moe_graph()
+        for node in body.graph.nodes:
+            if node.meta.get("autograd_backward"):
+                node.meta.get("custom", {}).pop("ep_chunk_idx", None)
+        with self.assertLogs(
+            "torchtitan.experiments.tpu.graph_trainer.passes.insert_ep_chunk_barriers",
+            "WARNING",
+        ) as logs:
+            apply_ep_chunk_barrier_pass(self._scan_of(body))
+        assert "backward chunks are unbounded" in logs.output[0]
+
+    def test_ep_chunk_barrier_pass_does_not_warn_on_forward_only_graph(self):
+        body = _chunked_moe_graph()
+        # Strip backward nodes to mimic construct_tpu_forward_pass_pipeline.
+        for node in list(body.graph.nodes):
+            if node.meta.get("autograd_backward"):
+                node.meta.pop("autograd_backward", None)
+                node.meta.get("custom", {}).pop("ep_chunk_idx", None)
+        with self.assertNoLogs(
+            "torchtitan.experiments.tpu.graph_trainer.passes.insert_ep_chunk_barriers",
+            "WARNING",
+        ):
+            apply_ep_chunk_barrier_pass(self._scan_of(body))
+
+    def test_ep_chunk_barrier_pass_bounds_combine_first_backward_chunks(self):
+        """Backward without dispatch recompute starts at combine_bwd, not dispatch_bwd."""
+        num_layers, num_chunks = 2, 4
+        gm = _chunked_moe_graph(num_layers, num_chunks, shared_backward_weight=True)
+        # Re-tag each backward chunk to match no-AC autograd order:
+        # combine_bwd (slice) -> experts_bwd (t, mm, add) -> dispatch_bwd (_to_copy).
+        for node in gm.graph.nodes:
+            if not node.meta.get("autograd_backward"):
+                continue
+            custom = node.meta.get("custom")
+            if not isinstance(custom, dict) or "ep_chunk_idx" not in custom:
+                continue
+            if node.target is torch.ops.aten.slice.Tensor:
+                custom["EP"] = "combine"
+            elif node.target is torch.ops.aten._to_copy.default:
+                custom["EP"] = "dispatch"
+        gm = apply_ep_chunk_barrier_pass(gm)
+        nodes = list(gm.graph.nodes)
+        order = {n: i for i, n in enumerate(nodes)}
+        bwd_barriers = [
+            b for b in self._barriers(gm) if b.meta.get("autograd_backward")
+        ]
+        assert len(bwd_barriers) == num_layers * (num_chunks - 2)
+        # Each barrier must sit before the chunk's combine_bwd (slice), not after it
+        # at dispatch_bwd (_to_copy).
+        first_combine_per_chunk = {}
+        for n in nodes:
+            if (
+                n.meta.get("autograd_backward")
+                and n.target is torch.ops.aten.slice.Tensor
+                and isinstance(n.meta.get("custom"), dict)
+            ):
+                key = (n.meta["custom"].get("module_fqn"), n.meta["custom"].get("ep_chunk_idx"))
+                first_combine_per_chunk[key] = order[n]
+        for b in bwd_barriers:
+            # Barrier feeds a slice (combine_bwd) directly or via getitem.
+            users = [
+                u
+                for g in b.users
+                for u in (g.users if g.target is operator.getitem else (g,))
+            ]
+            assert any(u.target is torch.ops.aten.slice.Tensor for u in users), (
+                f"Expected barrier {b} to gate combine_bwd slice, got users {users}"
+            )
 
 
 class _AllGather(torch.autograd.Function):
@@ -817,6 +977,132 @@ class Zero3EpChunkBarrierTest(parameterized.TestCase):
         ]
         assert not bad_args, bad_args
 
+    def test_scan_body_chunk_barriers(self):
+        """Chunk barriers are inserted inside higher_order.scan body subgraphs."""
+        from torchtitan.experiments.graph_trainer.common_utils import (
+            _is_backward_node,
+        )
+
+        num_chunks = 4
+        body_gm = _trace_gathered_chunked_step(num_chunks)
+        # Wrap the chunked step inside a top-level graph that invokes it via
+        # `torch.ops.higher_order.scan`, mirroring scanned MoE layers.
+        outer_graph = torch.fx.Graph()
+        x = outer_graph.placeholder("x")
+        xs = outer_graph.placeholder("xs")
+        body_attr = outer_graph.get_attr("scan_body")
+        scan_out = outer_graph.call_function(
+            torch.ops.higher_order.scan, args=(body_attr, [x], [xs], ())
+        )
+        outer_graph.output(scan_out)
+        outer_mod = torch.nn.Module()
+        outer_mod.scan_body = body_gm
+        outer_gm = torch.fx.GraphModule(outer_mod, outer_graph)
+
+        apply_ep_chunk_barrier_pass(outer_gm)
+
+        barriers = [
+            n
+            for n in outer_gm.scan_body.graph.nodes
+            if n.op == "call_function" and n.target is _optimization_barrier
+        ]
+        fwd = [b for b in barriers if not _is_backward_node(b)]
+        bwd = [b for b in barriers if _is_backward_node(b)]
+        assert len(fwd) == len(bwd) == num_chunks - 2, (len(fwd), len(bwd))
+
+    def test_real_scan_with_remat_and_backward_patch_barriers(self):
+        """Real scan_with_remat_policy + scan_backward_patch keeps bwd barriers."""
+        from torch._guards import tracing, TracingContext
+        from torch._higher_order_ops.scan import ScanAutogradImpl
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.proxy_tensor import make_fx
+        from torch.fx.traceback import annotate, preserve_node_meta
+        from torchtitan.experiments.graph_trainer.common_utils import (
+            _is_backward_node,
+        )
+        from torchtitan.experiments.graph_trainer.make_fx_tracer import (
+            _copy_fwd_metadata_to_bw_nodes,
+        )
+        from torchtitan.experiments.tpu.components import scan_backward_patch
+        from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
+            scan_with_remat_policy,
+        )
+
+        self.addCleanup(
+            setattr,
+            ScanAutogradImpl,
+            "call_backward",
+            ScanAutogradImpl.call_backward,
+        )
+        self.addCleanup(
+            setattr,
+            scan_backward_patch,
+            "_UPSTREAM_CALL_BACKWARD",
+            scan_backward_patch._UPSTREAM_CALL_BACKWARD,
+        )
+        self.addCleanup(torch._dynamo.reset)
+        self.assertTrue(
+            scan_backward_patch.apply_scan_reverse_backward_patch()
+        )
+        num_chunks = 4
+
+        def layer_body(h, w):
+            # Split tokens into `num_chunks` annotated chunks, mirroring
+            # `TpuRoutedExperts._forward_ep` inside a scanned MoE layer.
+            chunks = torch.chunk(h, num_chunks, dim=0)
+            outs = []
+            for cidx, chunk in enumerate(chunks):
+                with annotate({
+                    "ep_chunk_idx": cidx,
+                    "ep_max_inflight_chunks": 2,
+                }):
+                    y = torch.relu(chunk @ w) @ w.T
+                outs.append(y)
+            out = h + torch.cat(outs, dim=0)
+            return out, out.new_zeros(())
+
+        def step(h, ws):
+            h_out, _ = scan_with_remat_policy(layer_body, h, ws)
+            loss = h_out.square().sum()
+            grads = torch.autograd.grad(loss, (h, ws))
+            return loss, grads[0], grads[1]
+
+        fake_mode = FakeTensorMode()
+        ctx = TracingContext(fake_mode)
+        with (
+            fake_mode,
+            tracing(ctx),
+            preserve_node_meta(),
+            torch.autograd.set_multithreading_enabled(False),
+        ):
+            h = torch.randn(16, 8, requires_grad=True)
+            ws = torch.randn(2, 8, 8, requires_grad=True)
+            gm = make_fx(step, record_stack_traces=False)(h, ws)
+        _copy_fwd_metadata_to_bw_nodes(gm)
+        apply_ep_chunk_barrier_pass(gm)
+
+        scan_nodes = list(
+            gm.graph.find_nodes(
+                op="call_function", target=torch.ops.higher_order.scan
+            )
+        )
+        self.assertGreaterEqual(len(scan_nodes), 2, scan_nodes)
+        fwd_total = 0
+        bwd_total = 0
+        for scan_node in scan_nodes:
+            body_gm = getattr(gm, str(scan_node.args[0].target))
+            barriers = [
+                n
+                for n in body_gm.graph.nodes
+                if n.op == "call_function" and n.target is _optimization_barrier
+            ]
+            f_cnt = sum(1 for b in barriers if not _is_backward_node(b))
+            b_cnt = sum(1 for b in barriers if _is_backward_node(b))
+            fwd_total += f_cnt
+            bwd_total += b_cnt
+        self.assertEqual(fwd_total, num_chunks - 2)
+        self.assertEqual(bwd_total, num_chunks - 2)
+
 
 class DefaultNumTokenChunksTest(parameterized.TestCase):
     """Tests for default_num_token_chunks."""
@@ -893,7 +1179,7 @@ def _run_chunked_ep_capacity_overflow(device, rank, world_size):
             persistent=False,
         )
         routed.token_dispatcher.bind_ep_rank_holder(routed)
-        routed._ep_mesh = ep_mesh  # As TpuRoutedExperts.parallelize does.
+        routed._ep_mesh = ep_mesh  # As TpuRoutedExperts._parallelize does.
         assert configure_ep_drop_stats([routed], enabled=True)
 
         out = routed(x_in, sc_in, local_ids, local_counts)
@@ -931,6 +1217,290 @@ class ChunkedEpCapacityFactorTest(parameterized.TestCase):
             device_type.AcceleratorDeviceType.CPU,
             _run_chunked_ep_capacity_overflow,
         )
+
+
+def _run_ep_load_stats(device, rank, world_size):
+    # The routing of _run_chunked_ep_capacity_overflow: 2 ranks, 4 experts
+    # (2/rank), top_k=2, 8 tokens/rank. Chunk 0 (tokens 0..3 and 8..11) sends
+    # all 16 routes to expert 0 on rank 0; chunk 1 sends 10 to expert 1 on
+    # rank 0 and 6 to expert 2 on rank 1.
+    num_experts, top_k, tokens_per_rank, dim, hidden = 4, 2, 8, 8, 12
+    local_e = num_experts // world_size
+    torch.manual_seed(404)
+    w1_full = 0.2 * torch.randn(num_experts, dim, hidden, device=device)
+    w3_full = 0.2 * torch.randn(num_experts, dim, hidden, device=device)
+    w2_full = 0.2 * torch.randn(num_experts, hidden, dim, device=device)
+    global_x = torch.randn(tokens_per_rank * world_size, dim, device=device)
+    global_scores = 0.1 + torch.rand(
+        tokens_per_rank * world_size, top_k, device=device
+    )
+    global_ids = torch.zeros(
+        (tokens_per_rank * world_size, top_k), dtype=torch.long, device=device
+    )
+    global_ids[4:8, 0] = 1
+    global_ids[4:8, 1] = 2
+    global_ids[12:16, 0] = 1
+    global_ids[12:14, 1] = 1
+    global_ids[14:16, 1] = 2
+
+    s = rank * tokens_per_rank
+    e = s + tokens_per_rank
+    local_ids = global_ids[s:e]
+    local_counts = _tokens_per_expert(local_ids, num_experts)
+    ep_mesh = init_device_mesh(device.type, (world_size,), mesh_dim_names=("ep",))
+    # [routed, balanced] rows of each rank's most-loaded chunk. Two chunks of 4
+    # tokens (balanced 4 * 2 = 8): rank 0's worst chunk gets 16 routes, rank
+    # 1's 6. One chunk (balanced 16): rank 0 gets 16 + 10, rank 1 gets 6. The
+    # counts are taken before the capacity cap, so a cap doesn't change them.
+    expected = {
+        1: [26, 16] if rank == 0 else [6, 16],
+        2: [16, 8] if rank == 0 else [6, 8],
+    }
+
+    cases = [
+        (transport, num_chunks, capacity_factor, "drop")
+        for transport in ("ring_of_experts", "ragged_all_to_all")
+        for num_chunks in (1, 2)
+        for capacity_factor in (None, 0.75)
+    ] + [
+        # Chunked overflow moves routes past cap to the tail (dropped=0);
+        # load stats must still report the same pre-cap routed count.
+        ("ring_of_experts", num_chunks, 0.75, "chunked")
+        for num_chunks in (1, 2)
+    ]
+    for transport, num_chunks, capacity_factor, overflow_mode in cases:
+        case = (transport, num_chunks, capacity_factor, overflow_mode)
+        routed = TpuRoutedExperts.Config(
+            inner_experts=GroupedExperts.Config(
+                dim=dim, hidden_dim=hidden, num_experts=local_e
+            ),
+            token_dispatcher=ReferenceRoETokenDispatcher.Config(
+                num_experts=num_experts,
+                top_k=top_k,
+                ep_transport=transport,
+                ep_capacity_factor=capacity_factor,
+                ep_overflow_mode=overflow_mode,
+            ),
+            scale_before_down_proj=True,
+            num_token_chunks=num_chunks,
+            max_inflight_chunks=2,
+        ).build()
+        routed.inner_experts = _CountingRaggedSwiGLUExperts(
+            w1_full[rank * local_e : (rank + 1) * local_e].clone(),
+            w3_full[rank * local_e : (rank + 1) * local_e].clone(),
+            w2_full[rank * local_e : (rank + 1) * local_e].clone(),
+        )
+        # Off until a trainer turns it on.
+        assert routed.collect_ep_load_stats is False
+        routed.token_dispatcher.ep_mesh = ep_mesh
+        routed.register_buffer(
+            "_ep_local_rank",
+            torch.tensor([rank], dtype=torch.long, device=device),
+            persistent=False,
+        )
+        routed.token_dispatcher.bind_ep_rank_holder(routed)
+        routed._ep_mesh = ep_mesh  # As TpuRoutedExperts.parallelize does.
+        assert configure_ep_load_stats([routed], enabled=True), case
+
+        with torch.no_grad():
+            routed(
+                global_x[s:e], global_scores[s:e], local_ids, local_counts
+            )
+        stats = collect_ep_load_stat_tensors([routed])
+        assert stats[0].tolist() == [expected[num_chunks]], (case, stats)
+        # Turned off, nothing is collected.
+        assert not configure_ep_load_stats([routed], enabled=False)
+        assert collect_ep_load_stat_tensors([routed]) == []
+
+
+def _run_ep_load_stats_stacked(device, rank, world_size):
+    """EP=2 on CPU: stacked (segmented, periodic) load stats equal unstacked."""
+    from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+        LayerStack,
+        LayerStackHolder,
+        StackedLayers,
+    )
+
+    num_experts, top_k, tokens_per_rank, dim = 4, 2, 8, 8
+    local_e = num_experts // world_size
+    ep_mesh = init_device_mesh(
+        device.type, (world_size,), mesh_dim_names=("ep",)
+    )
+
+    class _DenseLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = torch.nn.Linear(dim, dim, bias=False)
+
+        def forward(self, x):
+            return x + 0.1 * self.proj(x)
+
+    class _MoeLayer(torch.nn.Module):
+        def __init__(self, hidden_dim, transport, capacity_factor):
+            super().__init__()
+            self.gate = torch.nn.Linear(dim, num_experts, bias=False)
+            self.routed = TpuRoutedExperts.Config(
+                inner_experts=GroupedExperts.Config(
+                    dim=dim, hidden_dim=hidden_dim, num_experts=local_e
+                ),
+                token_dispatcher=ReferenceRoETokenDispatcher.Config(
+                    num_experts=num_experts,
+                    top_k=top_k,
+                    ep_transport=transport,
+                    ep_capacity_factor=capacity_factor,
+                ),
+                scale_before_down_proj=True,
+                num_token_chunks=2,
+                max_inflight_chunks=2,
+            ).build()
+            self.routed.inner_experts = _CountingRaggedSwiGLUExperts(
+                torch.empty(local_e, dim, hidden_dim, device=device),
+                torch.empty(local_e, dim, hidden_dim, device=device),
+                torch.empty(local_e, hidden_dim, dim, device=device),
+            )
+            self.routed.token_dispatcher.ep_mesh = ep_mesh
+            self.routed.register_buffer(
+                "_ep_local_rank",
+                torch.tensor([rank], dtype=torch.long, device=device),
+                persistent=False,
+            )
+            self.routed.token_dispatcher.bind_ep_rank_holder(self.routed)
+            self.routed._ep_mesh = ep_mesh
+
+        def forward(self, x):
+            logits = self.gate(x)
+            probs = torch.softmax(logits, dim=-1)
+            scores, ids = torch.topk(probs, top_k, dim=-1)
+            counts = _tokens_per_expert(ids, num_experts)
+            return x + self.routed(x, scores, ids, counts)
+
+    class _MiniDecoder(torch.nn.Module):
+        def __init__(self, layers_dict):
+            super().__init__()
+            self.layers = torch.nn.ModuleDict(layers_dict)
+
+        def init_states(self, **_kwargs):
+            pass
+
+        def forward(self, x):
+            if isinstance(self.layers, StackedLayers):
+                return self.layers(x)
+            for layer in self.layers.values():
+                x = layer(x)
+            return x
+
+    def _build_pair(layout, transport, capacity_factor):
+        def _make_layers():
+            if layout == "segmented":
+                # 1 dense + 3 MoE layers (DSv3-like).
+                return {
+                    "0": _DenseLayer(),
+                    "1": _MoeLayer(12, transport, capacity_factor),
+                    "2": _MoeLayer(12, transport, capacity_factor),
+                    "3": _MoeLayer(12, transport, capacity_factor),
+                }
+            # Periodic period=2: alternating MoE widths (Qwen3.5-like).
+            return {
+                "0": _MoeLayer(8, transport, capacity_factor),
+                "1": _MoeLayer(12, transport, capacity_factor),
+                "2": _MoeLayer(8, transport, capacity_factor),
+                "3": _MoeLayer(12, transport, capacity_factor),
+            }
+
+        torch.manual_seed(777)
+        unstacked = _MiniDecoder(_make_layers()).to(device)
+        with torch.no_grad():
+            for p in unstacked.parameters():
+                p.normal_(std=0.2)
+        stacked = _MiniDecoder(_make_layers()).to(device)
+        stacked.load_state_dict(unstacked.state_dict())
+
+        seg_lens = (1, 3) if layout == "segmented" else (4,)
+        keys = list(stacked.layers.keys())
+        stacks, start = [], 0
+        for idx, length in enumerate(seg_lens):
+            seg = torch.nn.ModuleDict(
+                {k: stacked.layers[k] for k in keys[start : start + length]}
+            )
+            start += length
+            holder = LayerStackHolder()
+            setattr(stacked, f"layer_stacks_{idx}", holder)
+            stack = LayerStack(seg, holder)
+            stack.unregister_and_allocate()
+            with stack.unrolled():
+                # Copy initialized per-layer weights into the stack storage.
+                for k, mod in seg.items():
+                    mod.load_state_dict(unstacked.layers[k].state_dict())
+            stacks.append(stack)
+        stacked.layers = StackedLayers(stacked.layers, stacks, use_scan=False)
+        return unstacked, stacked
+
+    torch.manual_seed(123 + rank)
+    x = torch.randn(tokens_per_rank, dim, device=device)
+
+    for layout in ("segmented", "periodic"):
+        for transport in ("ring_of_experts", "ragged_all_to_all"):
+            for capacity_factor in (None, 0.75):
+                case = (layout, transport, capacity_factor)
+                unstacked, stacked = _build_pair(
+                    layout, transport, capacity_factor
+                )
+                assert configure_ep_load_stats([unstacked], enabled=True), case
+                assert configure_ep_load_stats([stacked], enabled=True), case
+                with torch.no_grad():
+                    y_ref = unstacked(x)
+                    y_stk = stacked(x)
+                torch.testing.assert_close(y_stk, y_ref, rtol=1e-5, atol=1e-5)
+                (ref_stats,) = collect_ep_load_stat_tensors([unstacked])
+                (stk_stats,) = collect_ep_load_stat_tensors([stacked])
+                assert stk_stats.dtype == torch.int32, case
+                assert stk_stats.tolist() == ref_stats.tolist(), (
+                    case,
+                    stk_stats.tolist(),
+                    ref_stats.tolist(),
+                )
+                expected_n_moe = 3 if layout == "segmented" else 4
+                assert stk_stats.shape == (expected_n_moe, 2), case
+                if layout == "segmented":
+                    # Dense segment records nothing.
+                    dense_stack = stacked.layers.stacks[0]
+                    assert dense_stack._last_ep_load_stats_L2 is None
+                # Flag off collects nothing.
+                assert not configure_ep_load_stats([stacked], enabled=False)
+                with torch.no_grad():
+                    y_off = stacked(x)
+                torch.testing.assert_close(y_off, y_ref, rtol=1e-5, atol=1e-5)
+                assert collect_ep_load_stat_tensors([stacked]) == []
+
+
+class EpLoadStatsTest(parameterized.TestCase):
+    """Multi-process EP load stats (the required capacity factor's input)."""
+
+    def test_ep_load_stats_count_routes_before_the_cap(self):
+        distributed.run_distributed(
+            2,
+            device_type.AcceleratorDeviceType.CPU,
+            _run_ep_load_stats,
+        )
+
+    def test_ep_load_stats_stacked_segmented_and_periodic(self):
+        distributed.run_distributed(
+            2,
+            device_type.AcceleratorDeviceType.CPU,
+            _run_ep_load_stats_stacked,
+        )
+
+    def test_layers_without_ep_record_nothing(self):
+        routed = TpuRoutedExperts.Config(
+            inner_experts=GroupedExperts.Config(dim=8, hidden_dim=12, num_experts=4),
+            token_dispatcher=ReferenceRoETokenDispatcher.Config(
+                num_experts=4, top_k=2
+            ),
+        ).build()
+        assert not routed.ep_load_stats_supported
+        assert not configure_ep_load_stats([routed], enabled=True)
+        assert routed.collect_ep_load_stats is False
+        assert collect_ep_load_stat_tensors([routed]) == []
 
 
 if __name__ == "__main__":

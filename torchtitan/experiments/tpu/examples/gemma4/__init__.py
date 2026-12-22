@@ -4,8 +4,6 @@ from functools import partial
 
 import torch.nn as nn
 
-from torchtitan.components.optimizer import register_moe_load_balancing_hook
-from torchtitan.distributed.pipeline_parallel import pipeline_llm
 from torchtitan.experiments.tpu.examples.gemma4.infra.parallelize import (
     parallelize_gemma4,
 )
@@ -18,7 +16,12 @@ from torchtitan.models.common.config_utils import (
     get_attention_config,
     make_token_dispatcher_config,
 )
-from torchtitan.models.common.linear import Linear, RouterGateLinear
+from torchtitan.models.common.linear import (
+    ColumnParallelLinear,
+    Linear,
+    RouterGateLinear,
+    RowParallelLinear,
+)
 from torchtitan.models.common.moe import MoELoadBalanceAuxLoss, RoutedExperts
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.param_init import skip_param_init
@@ -27,7 +30,6 @@ from torchtitan.config.transform import (
     ModelConfigConverter,
     validate_converter_compatibility,
 )
-from torchtitan.protocols.model_spec import ModelSpec
 
 from .model import (
     QKVLinearKeqV,
@@ -222,7 +224,7 @@ def _build_gemma4_layers(
             n_heads=n_heads,
             n_kv_heads=layer_n_kv_heads,
             head_dim=layer_head_dim,
-            wqkv=Linear.Config(
+            wqkv=ColumnParallelLinear.Config(
                 in_features=dim,
                 out_features=qkv_out_features,
                 param_init=qkv_param_init(
@@ -256,7 +258,7 @@ def _build_gemma4_layers(
                         eps=norm_eps,
                         elementwise_affine=False,
                     ),
-                    wo=Linear.Config(
+                    wo=RowParallelLinear.Config(
                         in_features=n_heads * layer_head_dim,
                         out_features=dim,
                         param_init=p["linear_out"],
@@ -271,16 +273,17 @@ def _build_gemma4_layers(
                     ),
                 ),
                 feed_forward=Gemma4FeedForward.Config(
-                    w13=Linear.Config(
+                    w13=ColumnParallelLinear.Config(
                         in_features=dim,
-                        out_features=2 * hidden_dim,
+                        out_features=hidden_dim,
+                        num_linears=2,
                         # Gate (w1) and up (w3) slices keep their separate
                         # initializers inside the fused parameter.
                         param_init=fused_gate_up_param_init(
                             p["linear_in"], p["linear_out"]
                         ),
                     ),
-                    w2=Linear.Config(
+                    w2=RowParallelLinear.Config(
                         in_features=hidden_dim,
                         out_features=dim,
                         param_init=p["linear_out"],
@@ -583,7 +586,7 @@ def model_registry(
     enable_ep: bool = False,
     converters: list[ModelConfigConverter.Config] | None = None,
     enable_weight_tying: bool = True,
-) -> ModelSpec:
+) -> Gemma4Model.Config:
     config = _build_flavor_config(
         flavor,
         attn_backend=attn_backend,
@@ -595,13 +598,5 @@ def model_registry(
         enable_weight_tying=enable_weight_tying,
     )
     assert config.layers[0].attention.rope is not None
-    return ModelSpec(
-        name="gemma4",
-        flavor=flavor,
-        model=config,
-        max_context_length=config.layers[0].attention.rope.max_context_length,
-        parallelize_fn=parallelize_gemma4,
-        pipelining_fn=pipeline_llm,
-        post_optimizer_build_fn=register_moe_load_balancing_hook,
-        state_dict_adapter=Gemma4StateDictAdapter,
-    )
+    config.max_context_length = config.layers[0].attention.rope.max_context_length
+    return config

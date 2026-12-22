@@ -11,9 +11,15 @@ import spmd_types as spmd
 
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import
-from torchtitan.config import ParallelismConfig
-from torchtitan.distributed.parallel_dims import ParallelDims
-from torchtitan.distributed.spmd_types import annotate_input_spmd_types, set_current_spmd_mesh, spmd_local_context
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
+from torchtitan.distributed.spmd_types import (
+    annotate_input_spmd_types,
+    set_current_spmd_mesh,
+    spmd_dense_sp_enabled,
+    spmd_local_context,
+    spmd_mesh_group,
+)
 from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel_from_config
 from torchtitan.experiments.tpu.components.layer_loop import TpuLayerLoop
 from torchtitan.models.common.attention import AttentionMasksType, FlexInnerAttention, VarlenInnerAttention
@@ -44,6 +50,15 @@ class TpuQwen35Attention(Qwen35Attention):
       *,
       full_segment_ids: torch.Tensor | None = None,
   ) -> torch.Tensor:
+    tp_group = spmd_mesh_group(MeshAxisName.TP)
+    if tp_group is not None:
+      x_TD = spmd.redistribute(
+          x_TD,
+          tp_group,
+          src=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
+          dst=spmd.R,
+          backward_options={"op_dtype": x_TD.dtype},
+      )
     num_tokens = x_TD.shape[0]
 
     # wq is 2x wider: produces query + gate
@@ -226,14 +241,10 @@ class TpuQwen35Model(Qwen35Model):
           for k, v in kwargs.items()
           if v is not None and k != "special_tokens"
       )
-      if (
-          unsupported
-          or cp_full_positions is not None
-          or cp_full_segment_ids is not None
-      ):
+      if unsupported:
         raise NotImplementedError(
-            "stacked/scanned Qwen3.5 layers support text-only batches without"
-            f" context parallelism; got {unsupported or 'CP inputs'}."
+            "stacked/scanned Qwen3.5 layers support text-only batches;"
+            f" got {unsupported}."
         )
       with spmd_local_context("dp"):
         x = (
@@ -250,7 +261,16 @@ class TpuQwen35Model(Qwen35Model):
       # Every batch carries a padding mask since the upstream merge (the
       # collator always emits one); the MoE layers drop padding from the
       # router's expert counts and aux loss, as in the unstacked forward.
-      x = self.layers(x, attention_masks, positions, padding_mask=padding_mask)
+      # The CP inputs are the same tensors for every layer, so a scan body
+      # closes over them.
+      x = self.layers(
+          x,
+          attention_masks,
+          positions,
+          padding_mask=padding_mask,
+          full_positions=cp_full_positions,
+          full_segment_ids=cp_full_segment_ids,
+      )
       x = self.norm(x) if self.norm is not None else x
       if self._skip_lm_head:
         return x
@@ -304,15 +324,18 @@ class TpuQwen35Model(Qwen35Model):
       self,
       input_dict: dict[str, torch.Tensor],
       *,
-      parallel_dims: ParallelDims,
+      parallelism_context: ParallelismContext,
       parallelism: ParallelismConfig,
       max_num_documents: int | None = None,
       max_context_length: int | None = None,
+      **kwargs,
   ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
-    if not parallel_dims.cp_enabled:
+    del kwargs
+    assert parallelism_context is not None
+    if not parallelism_context.cp_enabled:
       return super().preprocess_inputs(
           input_dict,
-          parallel_dims=parallel_dims,
+          parallelism_context=parallelism_context,
           parallelism=parallelism,
           max_num_documents=max_num_documents,
           max_context_length=max_context_length,
@@ -350,8 +373,8 @@ class TpuQwen35Model(Qwen35Model):
       )
     input_sharding = {**decoder_input_sharding(), **multimodal_input_sharding()}
     # TPU: the CP inner attention shards the inputs (see the class docstring).
-    batch = self._cp_shard_inputs(
-        batch, input_sharding, parallel_dims, parallelism
+    batch = self._cp_shard(
+        batch, input_sharding, parallelism_context, parallelism
     )
     # Unsharded positions and the segment_ids cp_shard computed from them:
     # identical on every CP rank. Explicit inputs, so compiled blocks see them.
@@ -368,10 +391,10 @@ class TpuQwen35Model(Qwen35Model):
             {DP: spmd.V, CP: spmd.R, TP: spmd.R},
             partition_spec=spmd.PartitionSpec(DP, *trailing),
         )
-    batch = annotate_input_spmd_types(parallel_dims, batch, input_sharding)
+    batch = annotate_input_spmd_types(parallelism_context, batch, input_sharding)
     attention_masks = batch.get("attention_masks")
     if attention_masks is not None:
-      with set_current_spmd_mesh(parallel_dims.spmd_dense_mesh()):
+      with set_current_spmd_mesh(parallelism_context.spmd_dense_mesh()):
         annotate_deltanet_cu_seqlens(attention_masks)
     inputs = batch.pop("input")
     labels = batch.pop("labels")

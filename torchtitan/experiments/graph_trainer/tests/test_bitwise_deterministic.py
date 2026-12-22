@@ -26,10 +26,13 @@ from tests.utils import hash_gradient, hash_model
 from torch.nn.attention.flex_attention import flex_attention
 
 from torchtitan.components.checkpointer import CheckpointManager
+from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
-from torchtitan.config import DebugConfig, ParallelismConfig, TrainingConfig
+from torchtitan.config import DebugConfig, TrainingConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.experiments.graph_trainer.common_utils import (
+    annotate_graph_trainer_model,
     maybe_register_blockmask_pytree_node,
 )
 from torchtitan.experiments.graph_trainer.configs import (
@@ -39,23 +42,18 @@ from torchtitan.experiments.graph_trainer.configs import (
 from torchtitan.experiments.graph_trainer.deepseek_v3 import (
     model_registry as dsv3_model_registry,
 )
-from torchtitan.experiments.graph_trainer.deepseek_v3.parallelize import (
-    annotate_deepseekv3,
-)
 from torchtitan.experiments.graph_trainer.ep_eager_chunk import (
     maybe_apply_ep_overlap_eager_chunking,
 )
 from torchtitan.experiments.graph_trainer.llama3 import (
     model_registry as llama3_model_registry,
 )
-from torchtitan.experiments.graph_trainer.llama3.parallelize import annotate_llama
 from torchtitan.experiments.graph_trainer.qwen3 import (
     model_registry as qwen3_model_registry,
 )
-from torchtitan.experiments.graph_trainer.qwen3.parallelize import annotate_qwen3
 from torchtitan.experiments.graph_trainer.tests._trainer_test_utils import (
     build_minimal_trainer,
-    single_device_parallel_dims,
+    single_device_parallelism_context,
 )
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 from torchtitan.models.common.attention import FlexInnerAttention
@@ -107,6 +105,7 @@ class BitwiseDeterministicBase(unittest.TestCase):
     """
 
     model_registry: Callable
+    model_registry_kwargs: dict[str, object] = {}
     annotate_model: Callable
     model_flavor: str
     # The unsuffixed subclasses use SDPA (a test-only backend that exercises the
@@ -116,7 +115,9 @@ class BitwiseDeterministicBase(unittest.TestCase):
     attn_backend: str = "sdpa"
 
     def setUp(self):
-        self.parallel_dims = self.enterContext(single_device_parallel_dims())
+        self.parallelism_context = self.enterContext(
+            single_device_parallelism_context()
+        )
 
         # Disable max_autotune for FlexInnerAttention to ensure bitwise-identical
         # results between eager (torch.compile) and traced (regional_inductor)
@@ -134,21 +135,22 @@ class BitwiseDeterministicBase(unittest.TestCase):
         )
 
         _set_deterministic()
-        model_spec = self.model_registry(
-            self.model_flavor, attn_backend=self.attn_backend
+        self.model_config = self.model_registry(
+            self.model_flavor,
+            attn_backend=self.attn_backend,
+            **self.model_registry_kwargs,
         )
-        self.model_config = model_spec.model
         # Match Trainer.__init__: model configs consume runtime settings before
         # build. DSv3 uses the synced RoPE length to decide YaRN scaling.
         runtime_config = Trainer.Config(
-            model_spec=model_spec,
+            model=self.model_config,
             training=TrainingConfig(
                 num_tokens_per_microbatch_per_dp_rank=NUM_TOKENS,
                 max_context_length=SEQ_LEN,
                 steps=NUM_STEPS,
             ),
             parallelism=ParallelismConfig(),
-            checkpoint=CheckpointManager.Config(initial_load_model_only=False),
+            checkpointer=CheckpointManager.Config(initial_load_model_only=False),
             debug=DebugConfig(seed=SEED, deterministic=True),
         )
         self.model_config.update_from_config(config=runtime_config)
@@ -227,19 +229,23 @@ class BitwiseDeterministicBase(unittest.TestCase):
             compile_disable_passes=compile_disable_passes,
             compile_numerics_changing_optim=numerics_changing_optim,
             tokenizer=HuggingFaceTokenizer(tokenizer_path=_TOKENIZER_PATH),
-            parallel_dims=self.parallel_dims,
+            parallelism_context=self.parallelism_context,
         )
         global_valid_tokens = torch.tensor(NUM_TOKENS, dtype=torch.float, device="cuda")
         optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
 
         for _ in range(NUM_STEPS):
             optimizer.zero_grad()
-            loss = trainer.forward_backward_step(
-                input_dict={
-                    "input": self.inputs,
-                    "positions": self.positions,
-                    "labels": self.labels,
-                },
+            loss = trainer.engine.forward_backward_microbatch(
+                microbatch_group=[
+                    TokenizedTrainingMicrobatch(
+                        input=self.inputs,
+                        positions=self.positions,
+                        labels=self.labels,
+                        padding_mask=torch.zeros_like(self.labels, dtype=torch.bool),
+                        num_valid_tokens=self.labels.numel(),
+                    )
+                ],
                 global_valid_tokens=global_valid_tokens,
             )
             optimizer.step()
@@ -256,6 +262,7 @@ class BitwiseDeterministicBase(unittest.TestCase):
         the loaded artifact — identical to what happens during
         torchrun training with --compile.precompile_artifact_dir.
         """
+        from torchtitan.experiments.graph_trainer.graph_builder import make_fwd_bwd_step
         from torchtitan.experiments.graph_trainer.make_fx_tracer import (
             minimal_fx_tracer,
             run_traced,
@@ -271,7 +278,6 @@ class BitwiseDeterministicBase(unittest.TestCase):
             precompile_fx_trace_save,
         )
         from torchtitan.experiments.graph_trainer.storage import DiskStorageAdapter
-        from torchtitan.experiments.graph_trainer.trainer import make_fwd_bwd_step
 
         self.annotate_model(model)
         loss_fn = CrossEntropyLoss.Config().build()
@@ -296,11 +302,8 @@ class BitwiseDeterministicBase(unittest.TestCase):
         # before saving, so compiled Triton kernels are baked in
         if enable_passes:
             config = SimpleNamespace(
-                model_spec=SimpleNamespace(model=self.model_config),
-                compile=GraphTrainerCompileConfig(
-                    enable=True,
-                    mode="aot_fx_trace",
-                ),
+                model=self.model_config,
+                compile=GraphTrainerCompileConfig(),
                 parallelism=SimpleNamespace(
                     pipeline_parallel_degree=1,
                     fsdp_reshard_after_forward="default",
@@ -329,13 +332,11 @@ class BitwiseDeterministicBase(unittest.TestCase):
                 example_inputs=example_inputs,
             )
 
-        # Step 4: Apply load-time passes (cudagraph)
+        # Step 4: Apply load-time passes (CUDA graph)
         if enable_passes:
             load_config = SimpleNamespace(
-                model_spec=SimpleNamespace(model=self.model_config),
+                model=self.model_config,
                 compile=GraphTrainerCompileConfig(
-                    enable=True,
-                    mode="aot_fx_trace",
                     precompile_artifact_dir="precompiled",
                 ),
             )
@@ -356,8 +357,8 @@ class BitwiseDeterministicBase(unittest.TestCase):
                 global_valid_tokens,
                 extra_kwargs,
             )
-            loss = outputs.loss
-            grads = outputs.grads
+            loss = outputs[0]
+            grads = outputs[1:]
             params = [
                 p
                 for _, p in model.named_parameters(remove_duplicate=False)
@@ -393,7 +394,7 @@ class TestLlama3BitwiseDeterministic(BitwiseDeterministicBase):
 
     model_registry = staticmethod(llama3_model_registry)
     model_flavor = "debugmodel"
-    annotate_model = staticmethod(annotate_llama)
+    annotate_model = staticmethod(annotate_graph_trainer_model)
 
     @unittest.skip(_EAGER_GOLDEN_SKIP_REASON)
     @unittest.skipUnless(
@@ -459,8 +460,9 @@ class TestDSv3BitwiseDeterministic(BitwiseDeterministicBase):
     """Bitwise determinism tests for DeepSeek-v3 debug model."""
 
     model_registry = staticmethod(dsv3_model_registry)
+    model_registry_kwargs = {"enable_sp": True}
     model_flavor = "debugmodel"
-    annotate_model = staticmethod(annotate_deepseekv3)
+    annotate_model = staticmethod(annotate_graph_trainer_model)
 
     @unittest.skip(_EAGER_GOLDEN_SKIP_REASON)
     @unittest.skipUnless(
@@ -529,7 +531,7 @@ class TestLlama3FlexAttnBitwiseDeterministic(BitwiseDeterministicBase):
     model_registry = staticmethod(llama3_model_registry)
     model_flavor = "debugmodel"
     attn_backend = "flex"
-    annotate_model = staticmethod(annotate_llama)
+    annotate_model = staticmethod(annotate_graph_trainer_model)
 
     @unittest.skip(_EAGER_GOLDEN_SKIP_REASON)
     @unittest.skipUnless(
@@ -595,15 +597,15 @@ class TestDSv3FlexAttnBitwiseDeterministic(BitwiseDeterministicBase):
     """
 
     model_registry = staticmethod(dsv3_model_registry)
+    model_registry_kwargs = {"enable_sp": True}
     model_flavor = "debugmodel"
     attn_backend = "flex"
-    annotate_model = staticmethod(annotate_deepseekv3)
+    annotate_model = staticmethod(annotate_graph_trainer_model)
 
     def _wrap_ep_chunk_eager_baseline(self, model: nn.Module) -> None:
         maybe_apply_ep_overlap_eager_chunking(
             model,
             GraphTrainerCompileConfig(
-                enable=True,
                 ep_overlap=EpOverlapConfig(
                     enabled=True,
                     strategy="eager",
@@ -722,7 +724,7 @@ class TestQwen3MoEBitwiseDeterministic(BitwiseDeterministicBase):
 
     model_registry = staticmethod(qwen3_model_registry)
     model_flavor = "debugmodel_moe"
-    annotate_model = staticmethod(annotate_qwen3)
+    annotate_model = staticmethod(annotate_graph_trainer_model)
 
     @unittest.skip(_EAGER_GOLDEN_SKIP_REASON)
     @unittest.skipUnless(
@@ -791,7 +793,7 @@ class TestQwen3MoEFlexAttnBitwiseDeterministic(BitwiseDeterministicBase):
     model_registry = staticmethod(qwen3_model_registry)
     model_flavor = "debugmodel_moe"
     attn_backend = "flex"
-    annotate_model = staticmethod(annotate_qwen3)
+    annotate_model = staticmethod(annotate_graph_trainer_model)
 
     @unittest.skip(_EAGER_GOLDEN_SKIP_REASON)
     @unittest.skipUnless(

@@ -14,15 +14,12 @@ from dataclasses import dataclass
 
 from torch import nn
 from torchtitan.config import TrainingConfig
-from torchtitan.distributed import ParallelDims
+from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.deepseek_v3 import (
     model_registry as graph_trainer_model_registry,
 )
 from torchtitan.experiments.graph_trainer.deepseek_v3.model import (
     GraphTrainerDeepSeekV3Model,
-)
-from torchtitan.experiments.graph_trainer.deepseek_v3.parallelize import (
-    parallelize_deepseekv3 as graph_trainer_parallelize_deepseekv3,
 )
 from torchtitan.experiments.tpu.components.expert_parallel import (
     use_expert_parallel_from_config,
@@ -33,39 +30,54 @@ from torchtitan.experiments.tpu.deepseek_v3.infra.parallelize import (
 from torchtitan.experiments.tpu.graph_trainer.simple_fsdp import (
     install_tpu_replicate_computation,
 )
-from torchtitan.protocols.model_spec import ModelSpec
 
 
-@dataclass(kw_only=True, slots=True)
-class TpuGraphTrainerDeepSeekV3Config(GraphTrainerDeepSeekV3Model.Config):
-  """GraphTrainer counterpart of `deepseek_v3.model.TpuDeepSeekV3Config`.
+class TpuGraphTrainerDeepSeekV3Model(GraphTrainerDeepSeekV3Model):
+  """GraphTrainer DeepSeek-V3 with TPU uneven-FSDP policy and EP config."""
 
-  Still builds `GraphTrainerDeepSeekV3Model`.
-  """
+  @dataclass(kw_only=True, slots=True)
+  class Config(GraphTrainerDeepSeekV3Model.Config):
+    """GraphTrainer counterpart of `deepseek_v3.model.TpuDeepSeekV3Config`."""
 
-  def update_from_config(self, *, config, **kwargs) -> None:
-    GraphTrainerDeepSeekV3Model.Config.update_from_config(
-        self, config=config, **kwargs
+    def update_from_config(self, *, config, **kwargs) -> None:
+      GraphTrainerDeepSeekV3Model.Config.update_from_config(
+          self, config=config, **kwargs
+      )
+      use_expert_parallel_from_config(self, config)
+
+  def parallelize(
+      self,
+      *,
+      training: TrainingConfig,
+      parallelism_context: ParallelismContext,
+      **kwargs,
+  ) -> nn.Module:
+    assert parallelism_context is not None
+    return parallelize_deepseekv3(
+        self,
+        training=training,
+        parallelism_context=parallelism_context,
+        **kwargs,
     )
-    use_expert_parallel_from_config(self, config)
 
 
 def parallelize_deepseekv3(
     model: GraphTrainerDeepSeekV3Model,
     *,
     training: TrainingConfig,
-    parallel_dims: ParallelDims,
+    parallelism_context: ParallelismContext,
     **kwargs,
 ) -> nn.Module:
   """Applies the TPU uneven-FSDP policy around upstream's setup."""
-  if parallel_dims.tp_enabled or parallel_dims.pp_enabled:
+  assert parallelism_context is not None
+  if parallelism_context.tp_enabled or parallelism_context.pp_enabled:
     # Upstream's GraphTrainer TP goes through Module.parallelize (spmd_types),
     # which this fork does not use (see graph_trainer/muse_glimmer.py).
     raise NotImplementedError(
         "TPU GraphTrainer DeepSeek-V3 supports SimpleFSDP/HSDP only; TP and"
         " PP are not supported."
     )
-  if parallel_dims.ep_enabled:
+  if parallelism_context.ep_enabled:
     # Imported here: `graph_trainer.qwen3_5` imports the Qwen3.5 package and
     # its recipes, which only EP (token chunking / chunked overflow) needs.
     from torchtitan.experiments.tpu.graph_trainer.qwen3_5 import (  # pylint: disable=g-import-not-at-top
@@ -73,11 +85,11 @@ def parallelize_deepseekv3(
     )
 
     annotate_expert_unshard_fqns(model)
-  configure_deepseek_v3_simple_fsdp_shard_dims(model, parallel_dims)
-  model = graph_trainer_parallelize_deepseekv3(
+  configure_deepseek_v3_simple_fsdp_shard_dims(model, parallelism_context)
+  model = GraphTrainerDeepSeekV3Model.parallelize(
       model,
       training=training,
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       **kwargs,
   )
   # Creates process groups, so every rank runs it here, right after sharding.
@@ -88,24 +100,14 @@ def parallelize_deepseekv3(
   return model
 
 
-def model_registry(flavor: str) -> ModelSpec:
-  """Upstream's GraphTrainer DeepSeek-V3 spec with TPU EP and parallelizer.
-
-  ``TpuGraphTrainer.Config.from_tpu_trainer_config`` takes only the model
-  class, ``parallelize_fn`` and ``pipelining_fn`` from this spec; the field
-  values (TPU converters, ``sdpa`` attention, recipe edits) come from the
-  recipe's own model config.
-  """
-  spec = graph_trainer_model_registry(flavor)
-  return dataclasses.replace(
-      spec,
-      model=TpuGraphTrainerDeepSeekV3Config(
-          **{
-              field.name: getattr(spec.model, field.name)
-              for field in dataclasses.fields(spec.model)
-              if field.init
-          }
-      ),
-      parallelize_fn=parallelize_deepseekv3,
+def model_registry(flavor: str) -> TpuGraphTrainerDeepSeekV3Model.Config:
+  """Upstream's GraphTrainer DeepSeek-V3 config with TPU EP and parallelizer."""
+  base = graph_trainer_model_registry(flavor, enable_sp=True)
+  return TpuGraphTrainerDeepSeekV3Model.Config(
+      **{
+          field.name: getattr(base, field.name)
+          for field in dataclasses.fields(base)
+          if field.init
+      }
   )
 

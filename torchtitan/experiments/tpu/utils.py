@@ -4,7 +4,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from collections.abc import Callable
 from typing import Any, TYPE_CHECKING
 
 import torch
@@ -16,14 +15,12 @@ from torchtitan.components.checkpointer.utils import canonical_fqn
 
 if TYPE_CHECKING:
     from torchtitan.components.optimizer import OptimizersContainer
-    from torchtitan.distributed import ParallelDims
 
 
 __all__ = [
     "merge_into_fused_parameters",
     "ptd_checkpoint_wrapper_with_early_stop",
     "split_optimizers_by_mesh",
-    "with_split_optimizers_by_mesh",
 ]
 
 
@@ -77,7 +74,7 @@ def split_optimizers_by_mesh(
     """Splits each optimizer param group into one group per ``DeviceMesh``.
 
     Under expert parallelism, routed-expert parameters live on an
-    ``(efsdp, ep)`` mesh while dense parameters live on ``(fsdp,)``, and
+    ``(edp_shard, ep)`` mesh while dense parameters live on ``(fsdp,)``, and
     torch_tpu's fused and foreach AdamW need every param group to share one
     mesh. A group whose parameters span several meshes is replaced, in place,
     by one group per mesh, in the order the meshes first appear. Each new group
@@ -152,39 +149,14 @@ def split_optimizers_by_mesh(
     return bool(regrouped)
 
 
-def with_split_optimizers_by_mesh(
-    post_optimizer_build_fn: Callable[..., None] | None,
-) -> Callable[..., None]:
-    """Chains ``split_optimizers_by_mesh`` after ``post_optimizer_build_fn``.
-
-    Both TPU trainers install the result as the model spec's
-    ``post_optimizer_build_fn``. The upstream ``Trainer`` calls that hook right
-    after it builds the optimizers and before it builds the LR schedulers and
-    the checkpointer, so both see the split param groups.
-
-    Args:
-        post_optimizer_build_fn: The model's own hook, or ``None``.
-
-    Returns:
-        A hook that calls ``post_optimizer_build_fn`` (if set) and then
-        ``split_optimizers_by_mesh``.
-    """
-
-    def post_optimizer_build_and_split_by_mesh(
-        optimizers: "OptimizersContainer",
-        model_parts: list[torch.nn.Module],
-        parallel_dims: "ParallelDims",
-    ) -> None:
-        if post_optimizer_build_fn is not None:
-            post_optimizer_build_fn(optimizers, model_parts, parallel_dims)
-        split_optimizers_by_mesh(optimizers)
-
-    return post_optimizer_build_and_split_by_mesh
-
-
-# ``load_state_dict`` pre-hooks of the modules that keep several logical
-# parameters in one physical parameter: wq/wk/wv in wqkv, w1/w3 in w13.
-_FUSED_MERGE_HOOKS = ("_merge_qkv_on_load", "_merge_w13_on_load")
+# ``load_state_dict`` pre-hooks of the modules whose checkpoint layout differs
+# from their physical parameter: wq/wk/wv in wqkv, w1/w3 in w13, or stacked
+# [2, F, D] w13 in packed [2F, D] w13.
+_FUSED_MERGE_HOOKS = (
+    "_merge_qkv_on_load",
+    "_merge_w13_on_load",
+    "_flatten_w13_on_load",
+)
 
 
 def merge_into_fused_parameters(

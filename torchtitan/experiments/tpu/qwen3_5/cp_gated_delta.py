@@ -49,14 +49,23 @@ import torch.nn.functional as F
 # pyformat: enable
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.config.transform import convert_config_type, ModelConfigTransform
-from torchtitan.distributed.parallel_dims import MeshAxisName
-from torchtitan.distributed.spmd_types import spmd_mesh_group
+from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.distributed.spmd_types import (
+    spmd_dense_sp_enabled,
+    spmd_mesh_group,
+    spmd_mesh_size,
+)
+from torchtitan.experiments.tpu.components.remat_regions import (
+    annotate_region,
+    GATED_DELTA_IN_PROJ,
+)
 from torchtitan.experiments.tpu.components.unflatten_shim import get_unflatten_seq_len
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     cp_all_gather,
     cp_all_gather_with_grad,
     cp_all_to_all,
     init_cp_rank_buffer,
+    module_cp_group,
     module_cp_rank,
     register_cp_rank_buffer,
     cp_reduce_scatter,
@@ -68,6 +77,11 @@ from torchtitan.experiments.tpu.distributed.cp_attention import (
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import
 from torchtitan.experiments.tpu.qwen3_5.gated_delta import TpuGatedDeltaNet, TpuInnerGatedDeltaNet
+from torchtitan.models.common.linear import (
+    ColumnParallelLinear,
+    Linear,
+    RowParallelLinear,
+)
 from torchtitan.models.qwen3_5.gdn import GatedDeltaNet
 from torchtitan.protocols.module import Module
 
@@ -177,9 +191,24 @@ def _is_plain_linear(module: torch.nn.Module) -> bool:
   Head-sliced projections read ``weight``/``bias`` directly, which would skip
   a subclass's own ``forward`` (e.g. a Float8 linear).
   """
+  if not isinstance(module, torch.nn.Linear):
+    return False
+  forward = type(module).forward
+  if getattr(module, "num_linears", 1) != 1:
+    return False
+  # Upstream's ``Linear.forward`` only flattens/unflattens stacked weights
+  # (``num_linears > 1``) and delegates compute to ``_linear``; quantized/LoRA
+  # subclasses override ``_linear`` while SimpleFSDP dynamic subclasses keep it.
+  if forward is torch.nn.Linear.forward:
+    return True
+  if forward is Linear.forward:
+    return type(module)._linear is Linear._linear
+  # Upstream's TP projections (#4704) only add collectives around the same
+  # ``F.linear`` when a TP group is active; without TP they are plain.
   return (
-      isinstance(module, torch.nn.Linear)
-      and type(module).forward is torch.nn.Linear.forward
+      forward in (ColumnParallelLinear.forward, RowParallelLinear.forward)
+      and type(module)._linear is Linear._linear
+      and spmd_mesh_size(MeshAxisName.TP) == 1
   )
 
 
@@ -236,9 +265,9 @@ class CPTpuInnerGatedDeltaNet(TpuInnerGatedDeltaNet):
       )
     self.load_balancer = config.load_balancer
 
-  def parallelize(self, parallel_dims: Any) -> None:
-    super().parallelize(parallel_dims)
-    register_cp_rank_buffer(self, parallel_dims)
+  def _parallelize(self, parallelism_context: Any) -> None:
+    super()._parallelize(parallelism_context)
+    register_cp_rank_buffer(self, parallelism_context)
 
   def _init_self_buffers(
       self, *, buffer_device: torch.device | None = None
@@ -292,7 +321,7 @@ class CPTpuInnerGatedDeltaNet(TpuInnerGatedDeltaNet):
     Returns:
       The token-sharded ``(T / cp, H, V)`` output.
     """
-    group = spmd_mesh_group(MeshAxisName.CP)
+    group = module_cp_group(self)
     if group is None:
       # Running the single-device module here would silently compute the
       # causal convolution and recurrence on each rank's token shard. As the
@@ -300,8 +329,9 @@ class CPTpuInnerGatedDeltaNet(TpuInnerGatedDeltaNet):
       # recipe reverts the layer first (revert_tpu_context_parallel).
       raise RuntimeError(
           "CPTpuInnerGatedDeltaNet requires an active CP mesh axis of size > 1"
-          " (spmd_mesh_group('cp') is None). For a cp == 1 run of a CP recipe,"
-          " call revert_tpu_context_parallel on the model config."
+          " (none saved by parallelize, none in the SPMD mesh). For a cp == 1"
+          " run of a CP recipe, call revert_tpu_context_parallel on the model"
+          " config."
       )
     cp = group.size()
     _check_heads_divisible(
@@ -439,7 +469,9 @@ class CPTpuGatedDeltaNet(TpuGatedDeltaNet):
       full_positions: torch.Tensor | None = None,
   ) -> torch.Tensor:
     """``TpuGatedDeltaNet.forward`` with the configured CP strategy."""
-    group = spmd_mesh_group(MeshAxisName.CP)
+    # The CP mesh is saved on the CP inner layer, which the transform always
+    # installs (`GatedDeltaNetContextParallelTransform`).
+    group = module_cp_group(self.inner_gated_delta_net)
     if self.cp_strategy == "all_to_all" or group is None:
       return super().forward(
           x_TD, attention_masks, positions, full_positions=full_positions
@@ -458,6 +490,15 @@ class CPTpuGatedDeltaNet(TpuGatedDeltaNet):
       full_positions: torch.Tensor | None,
   ) -> torch.Tensor:
     """The ``allgather_reducescatter`` strategy (see the class docstring)."""
+    tp_group = spmd_mesh_group(MeshAxisName.TP)
+    if tp_group is not None:
+      x_TD = spmd.redistribute(
+          x_TD,
+          tp_group,
+          src=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
+          dst=spmd.R,
+          backward_options={"op_dtype": x_TD.dtype},
+      )
     inner = self.inner_gated_delta_net
     if not isinstance(inner, CPTpuInnerGatedDeltaNet):
       raise TypeError(
@@ -495,15 +536,19 @@ class CPTpuGatedDeltaNet(TpuGatedDeltaNet):
           gathered_positions, full_positions, cp, headtail
       )
       num_tokens = x_full_TD.shape[0]
-      # This rank's heads of the six input projections.
-      query_TC, key_TC, value_TC, gate_TC, a_TH, b_TH = (
-          F.linear(
-              x_full_TD,
+      # This rank's heads of the six input projections. Slice weights outside
+      # `annotate_region` so FSDP weight all-gathers are never tagged for save.
+      wbs = [
+          (
               _local_heads(proj.weight, rank, cp),
               None if proj.bias is None else _local_heads(proj.bias, rank, cp),
           )
           for proj in (getattr(self, name) for name in _INPUT_PROJECTIONS)
-      )
+      ]
+      with annotate_region(GATED_DELTA_IN_PROJ):
+        query_TC, key_TC, value_TC, gate_TC, a_TH, b_TH = (
+            F.linear(x_full_TD, w, b) for w, b in wbs
+        )
       output_THV = inner.local_forward(
           query_TC,
           key_TC,

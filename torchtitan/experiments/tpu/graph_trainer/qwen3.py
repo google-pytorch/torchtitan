@@ -10,12 +10,9 @@ from dataclasses import dataclass
 import torch.nn as nn
 
 from torchtitan.config import TrainingConfig
-from torchtitan.distributed import ParallelDims
+from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.qwen3 import (
     model_registry as graph_trainer_model_registry,
-)
-from torchtitan.experiments.graph_trainer.qwen3.parallelize import (
-    parallelize_qwen3 as graph_trainer_parallelize_qwen3,
 )
 from torchtitan.experiments.graph_trainer.qwen3.model import GraphTrainerQwen3Model
 from torchtitan.experiments.tpu.components.expert_parallel import (
@@ -30,25 +27,42 @@ from torchtitan.experiments.tpu.profiling.mfu_flops import (
 from torchtitan.experiments.tpu.qwen3_sharding import (
     configure_qwen_simple_fsdp_shard_dims,
 )
-from torchtitan.protocols.model_spec import ModelSpec
+from torchtitan.protocols.model import BaseModel
 
 
-@dataclass(kw_only=True, slots=True)
-class TpuGraphTrainerQwen3Config(GraphTrainerQwen3Model.Config):
-    """GraphTrainer counterpart of `qwen3.model.TpuQwen3Config` (TPU EP).
+graph_trainer_parallelize_qwen3 = GraphTrainerQwen3Model.parallelize
 
-    Returned by `model_registry`, so the GraphTrainer config conversions pick
-    it up. Still builds `GraphTrainerQwen3Model`.
-    """
 
-    def update_from_config(self, *, config, **kwargs) -> None:
-        GraphTrainerQwen3Model.Config.update_from_config(
-            self, config=config, **kwargs
+class TpuGraphTrainerQwen3Model(GraphTrainerQwen3Model):
+    """GraphTrainer Qwen3 with TPU uneven-FSDP policy and replicate_computation."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(GraphTrainerQwen3Model.Config):
+        """GraphTrainer counterpart of `qwen3.model.TpuQwen3Config` (TPU EP)."""
+
+        def update_from_config(self, *, config, **kwargs) -> None:
+            GraphTrainerQwen3Model.Config.update_from_config(
+                self, config=config, **kwargs
+            )
+            use_expert_parallel_from_config(self, config)
+
+    def parallelize(
+        self,
+        *,
+        training: TrainingConfig,
+        parallelism_context: ParallelismContext,
+        **kwargs,
+    ) -> nn.Module:
+        assert parallelism_context is not None
+        return parallelize_qwen3(
+            self,
+            training=training,
+            parallelism_context=parallelism_context,
+            **kwargs,
         )
-        use_expert_parallel_from_config(self, config)
 
 
-class MaxTextTpuGraphTrainerQwen3Model(GraphTrainerQwen3Model):
+class MaxTextTpuGraphTrainerQwen3Model(TpuGraphTrainerQwen3Model):
     """GraphTrainer Qwen3 that reports MaxText FLOPs.
 
     The GraphTrainer counterpart of ``MaxTextQwen3Config``. The TPU GraphTrainer
@@ -57,7 +71,7 @@ class MaxTextTpuGraphTrainerQwen3Model(GraphTrainerQwen3Model):
     """
 
     @dataclass(kw_only=True, slots=True)
-    class Config(TpuGraphTrainerQwen3Config):
+    class Config(TpuGraphTrainerQwen3Model.Config):
         def get_nparams_and_flops(
             self, model: nn.Module, seq_len: int
         ) -> tuple[int, int]:
@@ -81,7 +95,7 @@ def parallelize_qwen3(
     model: GraphTrainerQwen3Model,
     *,
     training: TrainingConfig,
-    parallel_dims: ParallelDims,
+    parallelism_context: ParallelismContext,
     **kwargs,
 ) -> nn.Module:
     """Apply the TPU uneven-FSDP policy before setup.
@@ -89,7 +103,8 @@ def parallelize_qwen3(
     With EP token chunking, also tags ``unshard_weights`` with module FQNs
     (as Qwen3.5 does), since SimpleFSDP buckets its all-gathers by FQN.
     """
-    if parallel_dims.ep_enabled and any(
+    assert parallelism_context is not None
+    if parallelism_context.ep_enabled and any(
         getattr(module, "num_token_chunks", 1) > 1 for module in model.modules()
     ):
         # Imported here: `graph_trainer.qwen3_5` imports the Qwen3.5 package
@@ -99,11 +114,11 @@ def parallelize_qwen3(
         )
 
         annotate_expert_unshard_fqns(model)
-    configure_qwen_simple_fsdp_shard_dims(model, parallel_dims)
+    configure_qwen_simple_fsdp_shard_dims(model, parallelism_context)
     model = graph_trainer_parallelize_qwen3(
         model,
         training=training,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         **kwargs,
     )
     # Creates process groups, so every rank runs it here, right after sharding.
@@ -114,40 +129,46 @@ def parallelize_qwen3(
     return model
 
 
-def model_registry(flavor: str) -> ModelSpec:
-    spec = graph_trainer_model_registry(flavor)
-    return dataclasses.replace(
-        spec,
-        model=TpuGraphTrainerQwen3Config(
-            **{
-                field.name: getattr(spec.model, field.name)
-                for field in dataclasses.fields(spec.model)
-                if field.init
-            }
-        ),
-        parallelize_fn=parallelize_qwen3,
+def model_registry(
+    flavor: str,
+    *,
+    seq_len: int | None = None,
+    attn_backend: str = "flex",
+    moe_comm_backend: str | None = None,
+) -> TpuGraphTrainerQwen3Model.Config:
+    base = graph_trainer_model_registry(
+        flavor,
+        seq_len=seq_len,
+        attn_backend=attn_backend,
+        moe_comm_backend=moe_comm_backend,
+    )
+    return TpuGraphTrainerQwen3Model.Config(
+        **{
+            field.name: getattr(base, field.name)
+            for field in dataclasses.fields(base)
+            if field.init
+        }
     )
 
 
-def to_graph_trainer_model_spec(model_spec: ModelSpec) -> ModelSpec:
-    """Convert an already-specialized Qwen spec to its TPU graph counterpart.
+model_registry._model_config_cls = TpuGraphTrainerQwen3Model.Config  # type: ignore[attr-defined]
+
+
+def to_graph_trainer_model_config(
+    model_config: BaseModel.Config,
+) -> TpuGraphTrainerQwen3Model.Config:
+    """Convert an already-specialized Qwen model config to its TPU graph counterpart.
 
     Recipes use this after applying TPU converters to the regular model config.
     It mirrors upstream ``to_graph_trainer_config``: preserve that configured
-    model and the recipe-owned hooks, but replace its model type and execution
-    callables with the GraphTrainer versions.
+    model and the recipe-owned hooks, but replace its model config type with the
+    TPU GraphTrainer version.
     """
-    graph_spec = model_registry(model_spec.flavor)
-    graph_model_cls = type(graph_spec.model)
-    graph_model = graph_model_cls(
+    return TpuGraphTrainerQwen3Model.Config(
         **{
-            field.name: getattr(model_spec.model, field.name)
-            for field in dataclasses.fields(model_spec.model)
+            field.name: getattr(model_config, field.name)
+            for field in dataclasses.fields(model_config)
         }
     )
-    return dataclasses.replace(
-        model_spec,
-        model=graph_model,
-        parallelize_fn=graph_spec.parallelize_fn,
-        pipelining_fn=graph_spec.pipelining_fn,
-    )
+
+

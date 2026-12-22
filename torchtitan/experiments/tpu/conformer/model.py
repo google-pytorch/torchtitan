@@ -258,6 +258,9 @@ class Conformer(BaseModel):
 
   Config = ConformerModelArgs
 
+  def _apply_fsdp(self, **kwargs) -> None:
+    del kwargs  # parallelism_context / parallelism_context, training, parallelism
+
   def __init__(self, config: ConformerModelArgs) -> None:
     super().__init__()
     self.config = config

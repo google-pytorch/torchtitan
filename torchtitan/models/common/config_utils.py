@@ -27,14 +27,15 @@ from torchtitan.models.common.attention import (
     VarlenInnerAttention,
 )
 from torchtitan.models.common.decoder import Decoder
-from torchtitan.models.common.dist_gemm import (
-    AsyncColumnParallelLinear,
-    AsyncRowParallelLinear,
-)
 from torchtitan.models.common.feed_forward import FeedForward
-from torchtitan.models.common.linear import Linear, RouterGateLinear
+from torchtitan.models.common.linear import (
+    ColumnParallelLinear,
+    GroupedLinear,
+    Linear,
+    RouterGateLinear,
+    RowParallelLinear,
+)
 from torchtitan.models.common.moe import (
-    GroupedExperts,
     MicrobatchWiseLoadBalanceLoss,
     MoE,
     MoELoadBalanceAuxLoss,
@@ -49,7 +50,6 @@ from torchtitan.models.common.token_dispatcher import (
     HybridEPTokenDispatcher,
     LocalTokenDispatcher,
 )
-from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.protocols.module import Module
 
 
@@ -63,7 +63,7 @@ DEFAULT_DEBUG_MODEL_SEQ_LEN = 2048
 # recipe print the same. Keep both when merging upstream.
 # TODO: upstream this so the divergence goes away.
 class _FusedLinearInit:
-    """Initializer for an interleaved 2D gate/up linear weight.
+    """Initializer for a stacked ``[2, F, D]`` gate/up linear weight.
 
     A top-level class instead of a closure so that model configs carrying it
     can be pickled (as `_FusedQKVInit`).
@@ -81,30 +81,31 @@ class _FusedLinearInit:
         )
 
     def __call__(self, t: torch.Tensor) -> None:
-        gate_up = t.unflatten(0, (-1, 2))
-        self.gate_init(gate_up[:, 0])
-        self.up_init(gate_up[:, 1])
+        if not isinstance(t, DTensor):
+            self.gate_init(t[0])
+            self.up_init(t[1])
+            return
+        # ``t[0]`` on a DTensor whose dim 0 is sharded is a redistributed copy,
+        # not a view, so in-place init would never reach the parameter (the
+        # TPU scan stacks present ``w13`` that way). Init replicated, then
+        # ``copy_`` scatters into ``t``'s placements, as ``_FusedQKVInit`` does.
+        gate = t.new_empty(t.shape[1:])
+        up = t.new_empty(t.shape[1:])
+        self.gate_init(gate)
+        self.up_init(up)
+        with torch.no_grad():
+            t.copy_(torch.stack([gate, up]))
 
 
 def _make_fused_linear_init(gate_init: Callable, up_init: Callable) -> Callable:
-    """Build an initializer for an interleaved 2D gate/up linear weight."""
+    """Build an initializer for a stacked gate/up linear weight."""
     return _FusedLinearInit(gate_init, up_init)
 
 
-def decoder_vocab_size(model_spec: ModelSpec) -> int:
+def decoder_vocab_size(model_config: Module.Config) -> int:
     """Assert Decoder.Config type so lint is not annoyed."""
-    model_config = model_spec.model
     assert isinstance(model_config, Decoder.Config)
     return model_config.vocab_size
-
-
-# Which implementation runs the TP-parallel linear layers. "default" leaves the
-# collectives to the framework, as separate all-gather / reduce-scatter either side
-# of an ordinary GEMM. "dist_gemm" folds each collective into its adjacent GEMM
-# over symmetric memory, so communication overlaps compute -- the technique
-# Megatron exposes as --tp-comm-overlap. Further implementations (CuTeDSL, Triton)
-# would be additional values here.
-TpGemmBackend = Literal["default", "dist_gemm"]
 
 
 def get_attention_config(
@@ -213,7 +214,7 @@ def fused_qkv_param_init(
     ``R = heads_per_kv + 2``. This preserves logical initialization order and
     matches the packing used when loading separate checkpoint tensors.
 
-    Parallelism-agnostic RNG: at init ``t`` is the (possibly sharded) param --
+    Parallelism-agnostic RNG: at init ``t`` is the (possibly sharded) matrix --
     e.g. a ``Shard(0)`` DTensor for the colwise wqkv. ``t.new_empty(...)``
     returns ``Replicate`` DTensors, so each ``base_init`` runs on the full tensor
     and draws the same values on every rank (the weights do not depend on the
@@ -242,6 +243,44 @@ def fused_gate_up_param_init(
     return {"weight": _make_fused_linear_init(gate_init, up_init)}
 
 
+# Fork divergence from upstream pytorch/torchtitan: a top-level class instead
+# of upstream's closure, as `_FusedLinearInit` / `_FusedQKVInit` above, so model
+# configs carrying it can be pickled (spawned TPU tests) and the TPU
+# `TpuGroupedExpertsConverter` can read back the per-weight initializers.
+class _FusedGroupedGateUpInit:
+    """Initializer for a stacked ``[E, 2, F, D]`` grouped gate/up linear weight."""
+
+    def __init__(self, w1_init: Callable, w3_init: Callable) -> None:
+        self.w1_init = w1_init
+        self.w3_init = w3_init
+
+    def __repr__(self) -> str:
+        # By value, so that two configs built by the same recipe print the same.
+        return (
+            f"{type(self).__name__}(w1_init={self.w1_init!r}, "
+            f"w3_init={self.w3_init!r})"
+        )
+
+    def __call__(self, weight_E2FD: torch.Tensor) -> None:
+        self.w1_init(weight_E2FD[:, 0])
+        self.w3_init(weight_E2FD[:, 1])
+
+
+def fused_grouped_gate_up_param_init(
+    param_init: dict[str, Callable],
+) -> dict[str, Callable]:
+    """Build ``w13.weight`` initialization from logical expert projections."""
+    missing = {"w1_EFD", "w3_EFD"} - param_init.keys()
+    if missing:
+        raise ValueError(f"Missing routed-expert initializers: {sorted(missing)}")
+
+    return {
+        "weight": _FusedGroupedGateUpInit(
+            param_init["w1_EFD"], param_init["w3_EFD"]
+        )
+    }
+
+
 def make_gqa_config(
     *,
     dim: int,
@@ -253,39 +292,24 @@ def make_gqa_config(
     n_kv_heads: int | None = None,
     head_dim: int | None = None,
     qk_norm: RMSNorm.Config | None = None,
-    tp_gemm_backend: TpGemmBackend = "default",
 ) -> GQAttention.Config:
     """Build a fully-specified GQAttention.Config.
 
     ``rope=None`` builds a NoPE layer (no positional encoding); see
     :class:`GQAttention`.
 
-    ``tp_gemm_backend`` selects which implementation runs the QKV and output
-    projections. ``"default"`` leaves the TP collectives to the framework, either
-    side of an ordinary GEMM. ``"dist_gemm"`` folds each into its adjacent GEMM
-    over symmetric memory.
-
-    ``"dist_gemm"`` folds the input all-gather into the wqkv GEMM. It also needs
-    CUDA and the spmd_types backend; those are rejected by
-    ``validate_dist_gemm_preconditions`` at sharding time, which is the first point
-    that sees the parallelism settings.
+    The projection types make the standard synchronous TP collectives explicit.
+    Without a TP mesh, they execute as ordinary linear modules.
     """
     n_kv = n_kv_heads if n_kv_heads is not None else n_heads
     per_head_dim = head_dim if head_dim is not None else dim // n_heads
     rope = dataclasses.replace(rope) if rope is not None else None
 
-    # The backend picks the projection classes; QKVLinear continues to own the
-    # fused output split for both implementations.
-    qkv_projection_cls, wo_cls = Linear, Linear
-    if tp_gemm_backend == "dist_gemm":
-        qkv_projection_cls = AsyncColumnParallelLinear
-        wo_cls = AsyncRowParallelLinear
-
     qkv = QKVLinear.Config(
         head_dim=per_head_dim,
         n_heads=n_heads,
         n_kv_heads=n_kv,
-        wqkv=qkv_projection_cls.Config(
+        wqkv=ColumnParallelLinear.Config(
             in_features=dim,
             out_features=(n_heads + 2 * n_kv) * per_head_dim,
             param_init=fused_qkv_param_init(
@@ -303,7 +327,7 @@ def make_gqa_config(
         head_dim=head_dim,
         dim=dim,
         qkv_linear=qkv,
-        wo=wo_cls.Config(
+        wo=RowParallelLinear.Config(
             in_features=n_heads * per_head_dim,
             out_features=dim,
             param_init=wo_param_init,
@@ -320,26 +344,44 @@ def make_ffn_config(
     hidden_dim: int,
     w1_param_init: dict[str, Callable],
     w2w3_param_init: dict[str, Callable],
-    tp_gemm_backend: TpGemmBackend = "default",
 ) -> FeedForward.Config:
-    """Build a fully-specified FeedForward.Config.
-
-    ``tp_gemm_backend="dist_gemm"`` overlaps the TP collectives with the GEMMs by
-    folding them in: one all-gather feeds w13, and w2 reduce-scatters. See
-    make_gqa_config.
-    """
-    w13_cls, w2_cls = Linear, Linear
-    if tp_gemm_backend == "dist_gemm":
-        w13_cls = AsyncColumnParallelLinear
-        w2_cls = AsyncRowParallelLinear
+    """Build a fully-specified FeedForward.Config."""
     return FeedForward.Config(
-        w13=w13_cls.Config(
+        w13=ColumnParallelLinear.Config(
             in_features=dim,
-            out_features=2 * hidden_dim,
+            out_features=hidden_dim,
+            num_linears=2,
+            param_init=fused_gate_up_param_init(w1_param_init, w2w3_param_init),
+        ),
+        w2=RowParallelLinear.Config(
+            in_features=hidden_dim,
+            out_features=dim,
+            param_init=w2w3_param_init,
+        ),
+    )
+
+
+def make_shared_expert_ffn_config(
+    *,
+    dim: int,
+    hidden_dim: int,
+    enable_sp: bool,
+    w1_param_init: dict[str, Callable],
+    w2w3_param_init: dict[str, Callable],
+) -> FeedForward.Config:
+    """Build a shared FFN with an SP-aware output projection."""
+    w2_cls = RowParallelLinear if enable_sp else Linear
+    return FeedForward.Config(
+        w13=ColumnParallelLinear.Config(
+            in_features=dim,
+            out_features=hidden_dim,
+            num_linears=2,
             param_init=fused_gate_up_param_init(w1_param_init, w2w3_param_init),
         ),
         w2=w2_cls.Config(
-            in_features=hidden_dim, out_features=dim, param_init=w2w3_param_init
+            in_features=hidden_dim,
+            out_features=dim,
+            param_init=w2w3_param_init,
         ),
     )
 
@@ -415,7 +457,7 @@ def make_token_dispatcher_config(
     hidden_dim: int,
     non_blocking_capacity_factor: float | None = None,
     num_max_tokens_per_rank: int | None = None,
-    cudagraphable: bool = False,
+    cuda_graph_compatible: bool = False,
 ) -> LocalTokenDispatcher.Config:
     """Build the appropriate token dispatcher config.
 
@@ -432,21 +474,21 @@ def make_token_dispatcher_config(
     - HYBRIDEP_NUM_SMS_DISPATCH (default: 16)
     - HYBRIDEP_NUM_SMS_COMBINE (default: 16)
     """
-    # TODO(unify-ep-dispatch-knobs): unify the per-backend static-shape/cudagraph knobs --
-    # HybridEP non_blocking_capacity_factor vs DeepEP cudagraphable + num_max_tokens_per_rank.
+    # TODO(unify-ep-dispatch-knobs): unify the per-backend static-shape/CUDA graph knobs --
+    # HybridEP non_blocking_capacity_factor vs DeepEP cuda_graph_compatible + num_max_tokens_per_rank.
     if comm_backend == "deepep":
         # DeepEP v2: a single ElasticBuffer handles training and inference. ``hidden_dim``
-        # (model dim) sizes the buffer; wire_meshes creates it eagerly. ``cudagraphable``
+        # (model dim) sizes the buffer; wire_meshes creates it eagerly. ``cuda_graph_compatible``
         # selects the static no-host-sync expand layout (set on the generator by the
         # deepep_override). ``num_max_tokens_per_rank`` is the hard per-rank input-token
         # bound. Runtime config derives it from the fixed training shape or inference
-        # scheduler/cudagraph limits before the dispatcher is built.
+        # scheduler/CUDA graph limits before the dispatcher is built.
         return DeepEPTokenDispatcher.Config(
             num_experts=num_experts,
             top_k=top_k,
             hidden_dim=hidden_dim,
             num_max_tokens_per_rank=num_max_tokens_per_rank,
-            cudagraphable=cudagraphable,
+            cuda_graph_compatible=cuda_graph_compatible,
         )
     elif comm_backend == "hybridep":
         return HybridEPTokenDispatcher.Config(
@@ -478,15 +520,28 @@ def make_routed_experts_config(
     comm_backend: str,
     non_blocking_capacity_factor: float | None = None,
     num_max_tokens_per_rank: int | None = None,
-    cudagraphable: bool = False,
+    cuda_graph_compatible: bool = False,
 ) -> RoutedExperts.Config:
-    """Build a fully-specified RoutedExperts.Config (inner_experts + token_dispatcher)."""
+    """Build routed experts with structured gate/up and down projections."""
+    missing = {"w1_EFD", "w2_EDF", "w3_EFD"} - param_init.keys()
+    if param_init and missing:
+        raise ValueError(f"Missing routed-expert initializers: {sorted(missing)}")
+
     return RoutedExperts.Config(
-        inner_experts=GroupedExperts.Config(
-            dim=dim,
-            hidden_dim=hidden_dim,
-            num_experts=num_experts,
-            param_init=param_init,
+        w13=GroupedLinear.Config(
+            group_size=num_experts,
+            in_features=dim,
+            out_features=hidden_dim,
+            num_linears=2,
+            param_init=(
+                fused_grouped_gate_up_param_init(param_init) if param_init else None
+            ),
+        ),
+        w2=GroupedLinear.Config(
+            group_size=num_experts,
+            in_features=hidden_dim,
+            out_features=dim,
+            param_init={"weight": param_init["w2_EDF"]} if param_init else None,
         ),
         token_dispatcher=make_token_dispatcher_config(
             num_experts=num_experts,
@@ -495,7 +550,7 @@ def make_routed_experts_config(
             non_blocking_capacity_factor=non_blocking_capacity_factor,
             hidden_dim=dim,
             num_max_tokens_per_rank=num_max_tokens_per_rank,
-            cudagraphable=cudagraphable,
+            cuda_graph_compatible=cuda_graph_compatible,
         ),
     )
 

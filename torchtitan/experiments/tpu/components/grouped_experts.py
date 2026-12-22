@@ -16,8 +16,12 @@ from torchtitan.experiments.tpu.kernels.expert_segment_matmul import (
 from torchtitan.experiments.tpu.kernels.paired_segment_matmul import (
     paired_segment_matmul_pallas_2d,
 )
+from torchtitan.models.common.decoder_sharding import dense_param_placement
 from torchtitan.models.common.moe import GroupedExperts
-from torchtitan.models.common.moe_sharding import expert_param_placement_dense
+from torchtitan.models.common.moe_sharding import (
+    EP,
+    expert_param_placement_sparse,
+)
 from torchtitan.protocols.module import Module
 from torchtitan.config.transform import ModelConfigConverter
 from torchtitan.protocols.sharding import ShardingConfig
@@ -170,14 +174,26 @@ class TpuGroupedExperts(GroupedExperts):
         ] = ((512, 0, 0), (512, 0, 0), (512, 768, 0))
         # Quantize the routed rows inside the W1/W3 forward GEMM (tokamax
         # GMM v2) instead of in standalone XLA amax/cast passes. Needs an
-        # FP8 x FP8 MXU (v7x); GMM v2 rejects it on earlier TPUs.
+        # FP8 x FP8 MXU (v7x); GMM v2 rejects it on earlier TPUs. Rows that
+        # arrive pre-quantized from the dispatcher
+        # (`ep_quantize_token_all_gather`) skip it: they are already e4m3 with
+        # one scale per row, and W1/W3 use those instead of GMM v2's
+        # per-512-K-block scales.
         fp8_w13_fused_lhs_quant: bool = False
         # Under the scan's FSDP, quantize each rank's shard of the expert
         # weights (with the global per-column scale) and all-gather FP8
         # instead of gathering BF16 and quantizing the whole layer on every
         # rank. The scan body fills the ``fp8_*_q``/``_scale`` buffers; the
-        # unrolled path, where they stay empty, quantizes as before.
+        # unrolled path, where they stay empty, quantizes as before. Works for
+        # homogeneous and periodic (hybrid-layer) scans, and under EP, where
+        # the scan gathers each layer's EP-local experts over expert-FSDP only:
+        # the per-column scale is then per EP shard, as when the gathered
+        # weight is quantized locally.
         fp8_gather_quantized_weights: bool = False
+        # Run all FP8 expert GEMMs (fwd, dInput, dWeight) through Tokamax
+        # gmm_v2/tgmm_v2 (dynamic M-bucketing, async zero-init, MegaCore
+        # N/K parallelism). Kept separate from BF16 `use_gmm_v2`.
+        fp8_use_gmm_v2: bool = False
         # Pallas v2 GMM/TGMM via upstream tokamax (packed-group dynamic M
         # tiling, fused act_silu forward). Pair with use_fused_w13=True for a
         # single w13 FSDP all-gather/reduce-scatter per layer.
@@ -188,6 +204,10 @@ class TpuGroupedExperts(GroupedExperts):
         if config.activation not in ("silu", "gelu_tanh"):
             raise ValueError(
                 f"Unsupported expert activation: {config.activation!r}"
+            )
+        if config.fp8_use_gmm_v2 and not config.use_fp8_grouped_mm:
+            raise ValueError(
+                "fp8_use_gmm_v2 requires use_fp8_grouped_mm=True"
             )
         if config.use_fused_w13 and not config.use_kernel_native_weight_layout:
             raise ValueError(
@@ -269,6 +289,7 @@ class TpuGroupedExperts(GroupedExperts):
         self.fp8_w2_tilings = config.fp8_w2_tilings
         self.fp8_w13_fused_lhs_quant = config.fp8_w13_fused_lhs_quant
         self.fp8_gather_quantized_weights = config.fp8_gather_quantized_weights
+        self.fp8_use_gmm_v2 = config.fp8_use_gmm_v2
         self._native_sharding_applied = False
 
         if self.fp8_gather_quantized_weights:
@@ -328,7 +349,7 @@ class TpuGroupedExperts(GroupedExperts):
         with torch.no_grad():
             param.copy_(canonical.transpose(-2, -1))
 
-    def _distribute_states(self, parallel_dims) -> None:
+    def _distribute_states(self, parallelism_context) -> None:
         if (
             self.use_kernel_native_weight_layout
             and not self._native_sharding_applied
@@ -342,25 +363,7 @@ class TpuGroupedExperts(GroupedExperts):
             self._sharding_config = self._with_prequantized_placements(
                 self._sharding_config
             )
-        super()._distribute_states(parallel_dims)
-
-    def parallelize(self, parallel_dims) -> None:
-        # Every expert GEMM path is EP-safe: the kernels skip rows past
-        # sum(num_tokens_per_expert_E), so the stale tail of a static-size EP
-        # receive buffer reaches no routed row's output and no dWeight. The
-        # FP8 backward also zeroes those rows before it computes any scale
-        # (dW's per-column scale is over tokens), so a NaN tail stays out.
-        # Pre-quantized FP8 weight gathers still assume dense (non-EP) expert
-        # placements for their buffers.
-        if (
-            self.fp8_gather_quantized_weights
-            and parallel_dims.get_optional_mesh("ep") is not None
-        ):
-            raise NotImplementedError(
-                "fp8_gather_quantized_weights does not support expert"
-                " parallelism yet"
-            )
-        super().parallelize(parallel_dims)
+        super()._distribute_states(parallelism_context)
 
     @staticmethod
     def _canonical_weights_on_save(module, state_dict, prefix, local_metadata) -> None:
@@ -540,15 +543,25 @@ class TpuGroupedExperts(GroupedExperts):
 
         ``_distribute_states`` needs a placement for every buffer. The
         placeholders stay empty and replicated; the scan body swaps each
-        layer's gathered FP8 weight in. `parallelize` rejects these buffers
-        under EP, so the dense family applies.
+        layer's gathered FP8 weight in. They use the weights' mesh family:
+        sparse (replicated on every axis, EP included) when the weights are
+        EP-sharded, dense otherwise.
         """
         state_shardings = dict(config.state_shardings)
+        expert_parallel = any(
+            EP in getattr(layout, "local_type", {})
+            for layout in state_shardings.values()
+        )
+        if expert_parallel:
+            sparse = expert_param_placement_sparse()
+            placement = replace(
+                sparse, local_type={axis: spmd.R for axis in sparse.local_type}
+            )
+        else:
+            placement = dense_param_placement(tp=spmd.R)
         for key in self.scan_prequantize_groups():
             for suffix in ("_q", "_scale"):
-                state_shardings.setdefault(
-                    f"{key}{suffix}", expert_param_placement_dense(tp_placement=spmd.R)
-                )
+                state_shardings.setdefault(f"{key}{suffix}", placement)
         return replace(config, state_shardings=state_shardings)
 
     def scan_prequantize_groups(self) -> dict[str, tuple[str, ...]]:
@@ -565,15 +578,17 @@ class TpuGroupedExperts(GroupedExperts):
 
     @staticmethod
     def scan_prequantize(
-        shard: torch.Tensor, all_gather
+        shard: torch.Tensor, all_gather, reduce_amax=None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """``(e4m3 [E, K, N], FP32 scale [1, N])`` from one shard."""
+        """``(e4m3 weight, FP32 scale [1, N])`` from one shard."""
         # Imported lazily, like the FP8 GEMMs in `_fp8_experts_forward`.
         from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
             prequantize_weight_shard,
         )
 
-        return prequantize_weight_shard(shard, all_gather)
+        return prequantize_weight_shard(
+            shard, all_gather, reduce_amax=reduce_amax
+        )
 
     def _prequantized(
         self, key: str
@@ -591,6 +606,8 @@ class TpuGroupedExperts(GroupedExperts):
         row_scale_R: torch.Tensor | None = None,
         *,
         pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
+        lhs_q_RD: torch.Tensor | None = None,
+        lhs_scale_R: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the experts on expert-sorted rows.
 
@@ -602,6 +619,10 @@ class TpuGroupedExperts(GroupedExperts):
         # The Qwen TPU recipe uses Pallas because native torch._grouped_mm mode-2
         # dWeight is incorrect at M=4096. See
         # https://github.com/google-pytorch/torch_tpu/issues/2668.
+        if lhs_q_RD is not None and not self.use_fp8_grouped_mm:
+            raise ValueError(
+                "Pre-quantized LHS (lhs_q_RD) requires use_fp8_grouped_mm=True"
+            )
         if not self.use_pallas_grouped_mm:
             if row_scale_R is not None:
                 raise ValueError("row_scale_R requires Pallas grouped matmul")
@@ -669,10 +690,11 @@ class TpuGroupedExperts(GroupedExperts):
         if self.use_fp8_grouped_mm:
             # The FP8 path runs none of the BF16 kernels; it needs the rows
             # divisible by the M tile of each of its own forward, dInput and
-            # dWeight GEMMs (the W1/W3 dWeight tile is 1024 by default). Its
-            # kernels skip the pad rows like the BF16 ones.
+            # dWeight GEMMs (the W1/W3 dWeight tile is 1024 by default), and at
+            # least 32 rows for 8-bit sublane alignment when v2 auto-tiling (0)
+            # is used. Its kernels skip the pad rows like the BF16 ones.
             row_tiles = tuple(
-                max(1, tiling[0])
+                max(32, tiling[0])
                 for tiling in (*self.fp8_w13_tilings, *self.fp8_w2_tilings)
             )
         else:
@@ -699,6 +721,23 @@ class TpuGroupedExperts(GroupedExperts):
                 )
             if row_scale_R is not None and pad_rows:
                 row_scale_R = F.pad(row_scale_R, (0, pad_rows))
+            fp8_extra = {}
+            if lhs_q_RD is not None:
+                if lhs_scale_R is None:
+                    raise ValueError("lhs_q_RD requires lhs_scale_R")
+                if pad_rows:
+                    # `F.pad` cannot pad float8_e4m3fn rows on TPU, and a
+                    # bitcast to int8 and back would copy them twice.
+                    from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
+                        pad_fp8_rows,
+                    )
+
+                    lhs_q_RD = pad_fp8_rows(lhs_q_RD, pad_rows)
+                    lhs_scale_R = F.pad(
+                        lhs_scale_R.reshape(-1, 1), (0, 0, 0, pad_rows)
+                    )
+                fp8_extra["lhs_q_RD"] = lhs_q_RD
+                fp8_extra["lhs_scale_R"] = lhs_scale_R
             # Rows past sum(num_tokens_per_expert_E) -- the pad rows and, under
             # EP, the receive buffer's stale tail -- are undefined in the
             # output and sliced off or ignored by combine.
@@ -709,6 +748,7 @@ class TpuGroupedExperts(GroupedExperts):
                 w3_EKN,
                 num_tokens_per_expert_E,
                 row_scale_R=row_scale_R,
+                **fp8_extra,
             )[:num_rows].type_as(x_RD)
         if self.use_pallas_paired_grouped_mm:
             # Every expert kernel gets BF16 weights and returns BF16 dWeights.
@@ -769,11 +809,16 @@ class TpuGroupedExperts(GroupedExperts):
         w3_EKN: torch.Tensor,
         num_tokens_per_expert_E: torch.Tensor,
         row_scale_R: torch.Tensor | None = None,
+        lhs_q_RD: torch.Tensor | None = None,
+        lhs_scale_R: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """SwiGLU experts with every GEMM on FP8 operands (BF16 in and out).
 
         ``row_scale_R`` multiplies each hidden row (in FP32, before its FP8
-        quantization) ahead of W2, as the BF16 path does.
+        quantization) ahead of W2, as the BF16 path does. ``lhs_q_RD``
+        (``float8_e4m3fn``) and ``lhs_scale_R``, when passed from a quantized
+        token dispatch, skip W1/W3's LHS quantization (and
+        ``fp8_w13_fused_lhs_quant``) and use ``x_RD`` only to route dInput.
         """
         # Imported lazily: the FP8 kernels pull in tokamax and register custom
         # ops, which costs host memory in every process that imports this
@@ -797,6 +842,9 @@ class TpuGroupedExperts(GroupedExperts):
             fused_lhs_quant=self.fp8_w13_fused_lhs_quant,
             rhs_q=w13_q,
             rhs_scale=w13_scale,
+            lhs_q=lhs_q_RD,
+            lhs_scale=lhs_scale_R,
+            use_gmm_v2=self.fp8_use_gmm_v2,
         )
         fwd_tiling, dlhs_tiling, drhs_tiling = self.fp8_w2_tilings
         w2_q, w2_scale = self._prequantized("fp8_w2")
@@ -810,6 +858,7 @@ class TpuGroupedExperts(GroupedExperts):
             rhs_q=w2_q,
             rhs_scale=w2_scale,
             row_scale=row_scale_R,
+            use_gmm_v2=self.fp8_use_gmm_v2,
         )
 
 class TpuGroupedExpertsConverter(ModelConfigConverter):
@@ -823,6 +872,9 @@ class TpuGroupedExpertsConverter(ModelConfigConverter):
         pass
 
     def convert(self, model_config):
+        from torchtitan.models.common.moe import RoutedExperts
+
+        count = 0
         matches = list(model_config.traverse(GroupedExperts.Config))
         for _, config, parent, field_name in matches:
             replacement = derive(config, TpuGroupedExperts.Config)
@@ -834,8 +886,97 @@ class TpuGroupedExpertsConverter(ModelConfigConverter):
             else:
                 assert isinstance(field_name, str)
                 setattr(parent, field_name, replacement)
-        logger.info("Replaced %d GroupedExperts configuration(s) for TPU", len(matches))
+            count += 1
+
+        for _, routed_cfg, _, _ in list(model_config.traverse(RoutedExperts.Config)):
+            if grouped_linears_to_tpu_experts(routed_cfg):
+                count += 1
+
+        logger.info("Replaced %d GroupedExperts configuration(s) for TPU", count)
         return model_config
+
+
+def grouped_linears_to_tpu_experts(routed_cfg) -> bool:
+    """Moves upstream's ``w13`` / ``w2`` GroupedLinears into ``inner_experts``.
+
+    Upstream's routed experts are first-class grouped linears (#4872); the TPU
+    expert paths (Pallas grouped matmuls, Ring-of-Experts, token chunking) work
+    on the pluggable ``inner_experts`` module instead. Returns whether the
+    config was converted (False when it already has ``inner_experts``).
+    """
+    if routed_cfg.inner_experts is not None or routed_cfg.w13 is None:
+        return False
+    w13 = routed_cfg.w13
+    w2 = routed_cfg.w2
+    assert w2 is not None
+    param_init = {}
+    if w13.param_init and "weight" in w13.param_init:
+        w13_init = w13.param_init["weight"]
+        # `fused_grouped_gate_up_param_init` wraps the per-weight
+        # initializers in a picklable `_FusedGroupedGateUpInit` object
+        # carrying `w1_init` / `w3_init`; older versions used a closure
+        # over the original `param_init` dict.
+        w1_init = getattr(w13_init, "w1_init", None)
+        w3_init = getattr(w13_init, "w3_init", None)
+        if w1_init is not None and w3_init is not None:
+            param_init["w1_EFD"] = w1_init
+            param_init["w3_EFD"] = w3_init
+        elif getattr(w13_init, "__closure__", None):
+            for cell in w13_init.__closure__:
+                val = cell.cell_contents
+                if isinstance(val, dict) and {"w1_EFD", "w3_EFD"} <= val.keys():
+                    param_init["w1_EFD"] = val["w1_EFD"]
+                    param_init["w3_EFD"] = val["w3_EFD"]
+        if "w1_EFD" not in param_init or "w3_EFD" not in param_init:
+            raise ValueError(
+                f"Unsupported w13.param_init['weight'] initializer: {w13_init!r}"
+            )
+    if w2.param_init and "weight" in w2.param_init:
+        param_init["w2_EDF"] = w2.param_init["weight"]
+    # The grouped linears' ``weight`` placements (EP shards the expert dim 0
+    # of both layouts) carry over to the per-matrix expert weights.
+    sharding_config = None
+    w13_placement = (
+        (w13.sharding_config.state_shardings or {}).get("weight")
+        if w13.sharding_config is not None
+        else None
+    )
+    w2_placement = (
+        (w2.sharding_config.state_shardings or {}).get("weight")
+        if w2.sharding_config is not None
+        else None
+    )
+    if w13_placement is not None and hasattr(w13_placement, "local_type"):
+        if any(
+            isinstance(t, spmd.Shard) and t.dim >= 1
+            for t in w13_placement.local_type.values()
+        ):
+            raise ValueError(
+                f"Unsupported w13 weight sharding on dim >= 1: {w13_placement!r}"
+            )
+    if w13_placement is not None or w2_placement is not None:
+        sharding_config = ShardingConfig(
+            state_shardings={
+                name: placement
+                for name, placement in (
+                    ("w1_EFD", w13_placement),
+                    ("w3_EFD", w13_placement),
+                    ("w2_EDF", w2_placement),
+                )
+                if placement is not None
+            }
+        )
+    routed_cfg.inner_experts = TpuGroupedExperts.Config(
+        dim=w13.in_features,
+        hidden_dim=w13.out_features,
+        num_experts=w13.group_size,
+        activation_fn=routed_cfg.activation_fn,
+        param_init=param_init or None,
+        sharding_config=sharding_config,
+    )
+    routed_cfg.w13 = None
+    routed_cfg.w2 = None
+    return True
 
 
 @override(
@@ -861,5 +1002,6 @@ def paired_grouped_mm_fused_dinput(
 __all__ = [
     "TpuGroupedExperts",
     "TpuGroupedExpertsConverter",
+    "grouped_linears_to_tpu_experts",
     "paired_grouped_mm_fused_dinput",
 ]

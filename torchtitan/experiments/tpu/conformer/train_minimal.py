@@ -21,6 +21,7 @@ from jax import profiler as jax_profiler
 import torch
 import torch.nn.functional as F
 import torchtitan.observability.logging
+from torchtitan.components.data.types import TrainingMicrobatch
 from torchtitan.observability import metrics
 import torchtitan.components.tokenizer
 import torchtitan.config
@@ -31,13 +32,14 @@ import torchtitan.experiments.tpu.conformer  # trigger conformer_tpu model regis
 import torchtitan.experiments.tpu.gmain as gmain
 import torchtitan.experiments.tpu.profiling.model_annotator as model_annotator
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
+from torchtitan.experiments.tpu.tpu_job_config import validate_compile_components
 import torchtitan.experiments.tpu.utils as tpu_utils
 from torchtitan.tools import utils
 import torchtitan.experiments.tpu.profiling.profiler_workaround as profiler_workaround
 import torchtitan.observability.profiler as torchtitan_profiler
 
 TORCH_DTYPE_MAP = torchtitan.config.TORCH_DTYPE_MAP
-ParallelDims = torchtitan.distributed.ParallelDims
+ParallelismContext = torchtitan.distributed.ParallelismContext
 logger = logging.getLogger(__name__)
 
 
@@ -151,6 +153,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
     torchtitan.observability.logging.init_logger()
     train_config.maybe_log()
 
+  validate_compile_components(train_config.compile)
   device = utils.get_local_device()
 
   if world_size == 1 and device.type == "tpu":
@@ -189,7 +192,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
     pp = train_config.parallelism.pipeline_parallel_degree
     dp_replicate = world_size // (dp_shard * cp * tp * pp)
 
-  parallel_dims = ParallelDims(
+  parallelism_context = ParallelismContext(
       dp_shard=dp_shard,
       dp_replicate=dp_replicate,
       cp=train_config.parallelism.context_parallel_degree,
@@ -198,13 +201,15 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
       ep=train_config.parallelism.expert_parallel_degree,
       world_size=world_size,
   )
-  logger.info("parallel_dims: %s", parallel_dims)
+  logger.info("parallelism_context: %s", parallelism_context)
   train_config.maybe_log()
 
   batch_degree, batch_rank = 1, 0
   if world_size > 1:
-    if parallel_dims.dp_enabled:
-      batch_mesh = parallel_dims.get_mesh("batch")
+    if parallelism_context.dp_enabled:
+      # Upstream ec953b36 removed the "batch" mesh; "dp" folds
+      # dp_replicate and dp_shard the same way.
+      batch_mesh = parallelism_context.get_mesh("dp")
       batch_degree, batch_rank = (
           batch_mesh.size(),
           batch_mesh.get_local_rank(),
@@ -219,10 +224,10 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
   else:
     if world_size > 1:
       dist_utils.set_determinism(
-          parallel_dims,
+          parallelism_context,
           device,
           train_config.debug,
-          distinct_seed_mesh_dims=["pp"],
+          distinct_seed_mesh_axes=["pp"],
       )
 
   materialize_forward_before_backward = (
@@ -231,9 +236,8 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
   )
   log_freq = train_config.metrics.log_freq
 
-  assert train_config.model_spec is not None
-  model_spec = train_config.model_spec
-  model_args = model_spec.model
+  assert train_config.model is not None
+  model_args = train_config.model
   model_args.update_from_config(train_config=train_config)
 
   tokenizer = typing.cast(
@@ -251,25 +255,24 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
     # and replaced training.local_batch_size with the token-based
     # training.num_tokens_per_microbatch_per_dp_rank; the dataloader is now
     # components.data.GrainDataLoader, which takes max_context_length /
-    # num_tokens_per_batch instead of seq_len / local_batch_size.
+    # num_tokens_per_microbatch instead of seq_len / local_batch_size.
     dataloader = train_config.dataloader.build(
         dp_world_size=batch_degree,
         dp_rank=batch_rank,
         tokenizer=tokenizer,
         max_context_length=train_config.training.max_context_length,
-        num_tokens_per_batch=(
+        num_tokens_per_microbatch=(
             train_config.training.num_tokens_per_microbatch_per_dp_rank),
     )
 
   logger.info(
-      "Building %s %s with %s",
-      model_spec.name,
-      model_spec.flavor,
+      "Building conformer with %s",
       model_args,
   )
 
   metrics_processor = train_config.metrics.build(
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
+      device_memory_monitor=metrics.build_device_memory_monitor(),
       dump_folder=train_config.dump_folder,
       pp_schedule=train_config.parallelism.pipeline_parallel_schedule,
       config_dict=train_config.to_dict(),
@@ -287,9 +290,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
       model, train_config.training.max_context_length
   )
   logger.info(
-      "Model %s %s size: %d total parameters",
-      model_spec.name,
-      model_spec.flavor,
+      "Model conformer size: %d total parameters",
       model_param_count,
   )
 
@@ -320,14 +321,13 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
       train_config.compile.enable and "model" in train_config.compile.components
   )
   if world_size > 1 or model_compile_enabled:
-    if model_spec.parallelize_fn is not None:
-      compiled_model = model_spec.parallelize_fn(
-          model, parallel_dims, train_config
-      )
-      if compiled_model is not None:
-        model = compiled_model
-    else:
-      logger.warning("No parallelize_fn provided in ModelSpec.")
+    from torchtitan.experiments.tpu.conformer.infra.parallelize import parallelize_conformer  # pylint: disable=g-import-not-at-top
+
+    compiled_model = parallelize_conformer(
+        model, parallelism_context, train_config
+    )
+    if compiled_model is not None:
+      model = compiled_model
 
   if not use_simple_fsdp:
     # For FSDP2 and other strategies, we prefer to parallelize (and optionally
@@ -410,7 +410,7 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
   ntokens_seen = 0
   # Same as Trainer / experiments/tpu/train_minimal.py: sets the process-wide
   # SPMD mesh the spmd_types collectives read around forward/backward.
-  train_context = dist_utils.get_spmd_context(parallel_dims=parallel_dims)
+  train_context = lambda: dist_utils.get_spmd_context(parallelism_context=parallelism_context)
   with torchtitan_profiler.Profiler(
       train_config.profiler,
       global_step=0,
@@ -425,9 +425,12 @@ def start_trainer(train_config: TPUTrainerConfig) -> None:
 
       t0 = time.perf_counter()
       batch = next(data_iterator)
+      if isinstance(batch, TrainingMicrobatch):
+        # Upstream ec953b36: dataloaders yield TrainingMicrobatch objects.
+        batch = (batch.as_input_dict(), batch.labels)
       metrics_processor.data_loading_times.append(time.perf_counter() - t0)
 
-      if parallel_dims.fsdp_enabled or (
+      if parallelism_context.fsdp_enabled or (
           isinstance(train_config, TPUTrainerConfig)
           and train_config.tpu_config.use_simple_fsdp
       ):

@@ -55,6 +55,10 @@ from torchtitan.distributed.spmd_types import (
     spmd_mesh_group,
     spmd_mesh_size,
 )
+from torchtitan.experiments.tpu.components.remat_regions import (
+    annotate_region,
+    GATED_DELTA_IN_PROJ,
+)
 from torchtitan.experiments.tpu.components.unflatten_shim import get_unflatten_seq_len
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     cp_all_gather,
@@ -532,15 +536,19 @@ class CPTpuGatedDeltaNet(TpuGatedDeltaNet):
           gathered_positions, full_positions, cp, headtail
       )
       num_tokens = x_full_TD.shape[0]
-      # This rank's heads of the six input projections.
-      query_TC, key_TC, value_TC, gate_TC, a_TH, b_TH = (
-          F.linear(
-              x_full_TD,
+      # This rank's heads of the six input projections. Slice weights outside
+      # `annotate_region` so FSDP weight all-gathers are never tagged for save.
+      wbs = [
+          (
               _local_heads(proj.weight, rank, cp),
               None if proj.bias is None else _local_heads(proj.bias, rank, cp),
           )
           for proj in (getattr(self, name) for name in _INPUT_PROJECTIONS)
-      )
+      ]
+      with annotate_region(GATED_DELTA_IN_PROJ):
+        query_TC, key_TC, value_TC, gate_TC, a_TH, b_TH = (
+            F.linear(x_full_TD, w, b) for w, b in wbs
+        )
       output_THV = inner.local_forward(
           query_TC,
           key_TC,

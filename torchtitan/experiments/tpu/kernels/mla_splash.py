@@ -12,7 +12,8 @@ transposes per layer. These kernels read MLA's projections as they are:
   ``cos = [c0, c0, c1, c1, ...]``, ``sin = [-s0, s0, -s1, s1, ...]``.
 
 Logits are ``scale * (q_nope . k_nope + rope(q_pe) . k_pe)``, masked causally
-and to the token's own document (``segment_ids``).
+and to the token's own document (``segment_ids``), and optionally by a runtime
+mask (``mask_bits``, e.g. DeepSeek-V3.2's top-k keys; see ``pack_mask_bits``).
 
 Supported shapes:
 
@@ -28,6 +29,9 @@ Supported shapes:
 * segment_ids: any int32 ids. Tile skipping compares per-block [min, max]
   ranges, so it is exact for packed (contiguous) documents and conservative
   otherwise.
+* mask_bits (optional): ``pack_mask_bits`` of a ``[B, S, S]`` keep-mask in
+  which every query keeps at least one causal, same-document key; ``block_kv``
+  must divide 4096.
 * Schedule (SMEM): 8 int32 per causal tile slot, ``B * #causal tiles`` slots
   (33 KiB per example at S = 32K with 1024 x 512 tiles); at most
   ``_SMEM_BUDGET_BYTES``.
@@ -37,7 +41,8 @@ Kernel design:
 * Each kernel walks a schedule of the live tiles only (causal, and q and kv
   blocks that can share a document), built on device from the segment ids:
   a dynamic grid on TPU, as Tokamax's. Tiles fully below the diagonal and
-  inside one document skip the element mask.
+  inside one document skip the element mask. With ``mask_bits``, tiles with no
+  kept key are skipped too, and only tiles that keep every key skip the mask.
 * Diagonal tiles (``diag_skip``, when ``block_kv`` divides ``block_q``) skip
   their fully masked part in 256-row bands: the forward computes each q band
   against only the kv prefix it can see, in one softmax update per tile; the
@@ -101,6 +106,10 @@ _SMEM_BUDGET_BYTES = 960 << 10
 # On TPU7x at S 4096, 128-row bands made the forward 25% slower than no skip
 # and 256-key bands made the fastest backward of 128 / 256 / 512.
 _DIAG_BAND = 256
+# ``mask_bits`` layout (``pack_mask_bits``): each run of 128 keys is one bit
+# plane of a 128-lane int32 word block, so a block covers 32 * 128 keys.
+_BITS_PER_WORD = 32
+_KEYS_PER_WORD_BLOCK = _BITS_PER_WORD * NUM_LANES
 
 
 def _num_causal_tiles(s, block_q, block_kv):
@@ -119,8 +128,55 @@ def _find_bounds(row, valid):
   return start.astype(jnp.int32), end.astype(jnp.int32)
 
 
-def _schedule(segment_ids, block_q, block_kv, *, kv_major, diag_bands):
-  """Live-tile schedule from segment ids ``[B, S]``.
+def pack_mask_bits(mask):
+  """Packs a keep-mask ``[B, S, S]`` (True = attend) into int32 ``mask_bits``.
+
+  Returns ``[B, S, 128 * ceil(S / 4096)]``: key k of a query row is bit
+  ``(k // 128) % 32`` of word ``(k // 4096) * 128 + k % 128``. Each 128-key run
+  is one bit plane of a 128-lane word block, so a kernel tile unpacks its keys
+  with whole-vreg shifts, no lane gather; 1/8 of a bool mask's HBM bytes.
+  """
+  b, s, s_kv = mask.shape
+  groups = pl.cdiv(s_kv, _KEYS_PER_WORD_BLOCK)
+  mask = jnp.pad(mask, ((0, 0), (0, 0), (0, groups * _KEYS_PER_WORD_BLOCK - s_kv)))
+  planes = mask.reshape(b, s, groups, _BITS_PER_WORD, NUM_LANES)
+  bit_values = jnp.left_shift(
+      jnp.uint32(1), jnp.arange(_BITS_PER_WORD, dtype=jnp.uint32))[:, None]
+  # A select, not a uint32 convert: XLA on TPU fuses it into the sum instead
+  # of writing a 4-byte-per-key copy of the mask (512 MiB at S 8192).
+  # Distinct bits, so the sum is their OR.
+  words = jnp.sum(jnp.where(planes, bit_values, jnp.uint32(0)), axis=3,
+                  dtype=jnp.uint32)
+  return jax.lax.bitcast_convert_type(words, jnp.int32).reshape(
+      b, s, groups * NUM_LANES)
+
+
+def _mask_bits_blocks(mask_bits, block_q, block_kv):
+  """Whether each tile keeps any / every key: two ``[B, nq, nk]`` bool arrays."""
+  b, s, _ = mask_bits.shape
+  nq, nk = s // block_q, s // block_kv
+  words = mask_bits.reshape(b, nq, block_q, -1, NUM_LANES)
+  bit = jnp.arange(_BITS_PER_WORD, dtype=jnp.int32)
+
+  def per_tile(op, init, reduce):
+    # One word per (q block, word block) whose bit c covers 128-key run c.
+    w = jax.lax.reduce(words, np.int32(init), op, (2, 4))
+    runs = ((w[..., None] >> bit) & 1).reshape(b, nq, -1)[:, :, :s // NUM_LANES]
+    return reduce(runs.reshape(b, nq, nk, block_kv // NUM_LANES) != 0, axis=-1)
+
+  return (per_tile(jax.lax.bitwise_or, 0, jnp.any),
+          per_tile(jax.lax.bitwise_and, -1, jnp.all))
+
+
+def _schedule(segment_ids, block_q, block_kv, *, kv_major, diag_bands,
+              mask_bits=None):
+  """Live-tile schedule from segment ids ``[B, S]`` and optional ``mask_bits``.
+
+  A tile is live when it is causal, its q and kv blocks can share a document
+  and, with ``mask_bits``, it keeps some key or holds its kv block's first
+  query (so every kv block has a tile, and the backward writes its dK/dV even
+  when no query keeps its keys). It needs no element mask (kind 1) when every
+  pair in it is causal and same-document and it keeps every key.
 
   Returns ``(num_active, arrays)``: the number of live tiles (the grid's step
   count) and int32 ``[T]`` arrays keyed by ``_SCHEDULE_KEYS``, T being the
@@ -146,6 +202,10 @@ def _schedule(segment_ids, block_q, block_kv, *, kv_major, diag_bands):
   active = causal & overlap
   full = (below & (qmin == qmax)[:, :, None] & (kmin == kmax)[:, None, :]
           & (qmin[:, :, None] == kmin[:, None, :]))
+  if mask_bits is not None:
+    any_kept, all_kept = _mask_bits_blocks(mask_bits, block_q, block_kv)
+    active &= any_kept | (i == j * block_kv // block_q)
+    full &= all_kept
   kind = jnp.where(full, 1, 2)
   if diag_bands:
     kind = jnp.where(below, kind, 3)
@@ -237,14 +297,35 @@ def _zero_pad_lanes(ref, used, *index):
         (rows, width - used), ref.dtype)
 
 
-def _causal_doc_mask(i, j, seg_q, seg_kv, block_q, block_kv, *, kv_rows):
-  """Keep-mask of a tile: causal and same document. ``kv_rows`` lays it out
-  ``[block_kv, block_q]`` (backward), else ``[block_q, block_kv]``."""
+def _mask_bits_tile(mask_ref, j, block_kv, *, kv_rows):
+  """A tile's runtime keep-mask from its words ``[block_q, 128]``: bit plane
+  ``first + r`` holds keys ``[128 r, 128 r + 128)`` of the tile. ``kv_rows``
+  transposes the words, not the 4-8x larger mask."""
+  runs = block_kv // NUM_LANES
+  first = j * runs % _BITS_PER_WORD
+  words = mask_ref[...]
+  if kv_rows:
+    words = words.T
+  bits = jnp.concatenate(
+      [jnp.right_shift(words, first + r) & 1 for r in range(runs)],
+      axis=0 if kv_rows else 1)
+  return bits != 0
+
+
+def _causal_doc_mask(i, j, seg_q, seg_kv, mask_ref, block_q, block_kv, *,
+                     kv_rows):
+  """Keep-mask of a tile: causal, same document and, if ``mask_ref`` is not
+  None, the runtime mask. ``kv_rows`` lays it out ``[block_kv, block_q]``
+  (backward), else ``[block_q, block_kv]``."""
   shape = (block_kv, block_q) if kv_rows else (block_q, block_kv)
   q_axis, k_axis = (1, 0) if kv_rows else (0, 1)
   q_pos = i * block_q + jax.lax.broadcasted_iota(jnp.int32, shape, q_axis)
   k_pos = j * block_kv + jax.lax.broadcasted_iota(jnp.int32, shape, k_axis)
-  return jnp.logical_and(q_pos >= k_pos, seg_q == seg_kv)
+  keep = jnp.logical_and(q_pos >= k_pos, seg_q == seg_kv)
+  if mask_ref is not None:
+    keep = jnp.logical_and(
+        keep, _mask_bits_tile(mask_ref, j, block_kv, kv_rows=kv_rows))
+  return keep
 
 
 def _diag_band(block_kv):
@@ -279,7 +360,7 @@ def _bwd_diag_bands(d, block_q, block_kv):
 
 def _fwd_kernel(
     b_ref, qi_ref, kj_ref, kind_ref, rs_ref, re_ref, bs_ref, ql_ref,
-    q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref,
+    q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, mask_ref,
     o_ref, lse_ref, *refs,
     scale, block_q, block_kv, heads, dn, dr, diag_bands, quantize_output,
 ):
@@ -329,8 +410,8 @@ def _fwd_kernel(
   def body(masked):
     k_scr[:, pe] = k_pe_ref[...]
     if masked:
-      keep = _causal_doc_mask(i, j, seg_q_ref[...], seg_kv_ref[...], block_q,
-                              block_kv, kv_rows=False)
+      keep = _causal_doc_mask(i, j, seg_q_ref[...], seg_kv_ref[...], mask_ref,
+                              block_q, block_kv, kv_rows=False)
     for h in range(heads):
       base = 2 * NUM_LANES * h
       v = slice(base + NUM_LANES, base + 2 * NUM_LANES)
@@ -356,8 +437,8 @@ def _fwd_kernel(
     band = _diag_band(block_kv)
     below = d + block_kv
     k_scr[:, pe] = k_pe_ref[...]
-    keep = _causal_doc_mask(i, j, seg_q_ref[...], seg_kv_ref[...], block_q,
-                            block_kv, kv_rows=False)[d:]
+    keep = _causal_doc_mask(i, j, seg_q_ref[...], seg_kv_ref[...], mask_ref,
+                            block_q, block_kv, kv_rows=False)[d:]
     for h in range(heads):
       base = 2 * NUM_LANES * h
       v = slice(base + NUM_LANES, base + 2 * NUM_LANES)
@@ -411,9 +492,9 @@ def _fwd_kernel(
       lse_ref[h] = jnp.transpose((m_scr[h] + jnp.log2(l)) * _LN2)[:1, :]
 
 
-def _tile_grads(i, j, q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref,
-                d_ref, do_ref, q_view, kpk_scr, *, masked, bands, block_q,
-                block_kv, heads, dn, dr, on_head):
+def _tile_grads(i, j, q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, mask_ref,
+                lse_ref, d_ref, do_ref, q_view, kpk_scr, *, masked, bands,
+                block_q, block_kv, heads, dn, dr, on_head):
   """Shared backward tile body. For each head h and ``(kv rows, q cols)`` band
   of the tile: P, dS, then ``on_head(h, kv_rows, q_cols, p_t, ds_t, do_t,
   qpk_ref)`` accumulates the wanted gradients.
@@ -430,8 +511,8 @@ def _tile_grads(i, j, q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref,
   pe = slice(NUM_LANES, NUM_LANES + dr)
   kpk_scr[:, pe] = k_pe_ref[...]
   if masked:
-    keep = _causal_doc_mask(i, j, seg_q_ref[...], seg_kv_ref[...], block_q,
-                            block_kv, kv_rows=True)
+    keep = _causal_doc_mask(i, j, seg_q_ref[...], seg_kv_ref[...], mask_ref,
+                            block_q, block_kv, kv_rows=True)
   for h in range(heads):
     kb, ob = 2 * NUM_LANES * h, NUM_LANES * h
     kpk_scr[:, :NUM_LANES] = kv_ref[:, kb:kb + NUM_LANES]
@@ -466,8 +547,8 @@ def _tile_grads_by_kind(i, j, kind, *args, diag_bands, block_q, block_kv,
 
 def _bwd_kernel(
     b_ref, qi_ref, kj_ref, kind_ref, rs_ref, re_ref, bs_ref, ql_ref,
-    q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref,
-    d_ref, do_ref, dkv_ref, dk_pe_ref, dq_ref,
+    q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, mask_ref,
+    lse_ref, d_ref, do_ref, dkv_ref, dk_pe_ref, dq_ref,
     dk_scr, dv_scr, dq_scr, qpk_scr, kpk_scr,
     *, scale, block_q, block_kv, heads, dn, dr, diag_bands,
 ):
@@ -505,8 +586,8 @@ def _bwd_kernel(
     dq_scr[h, dq_cols, :] += jax.lax.dot_general(
         ds_t, kpk_scr[rows], lhs_t, preferred_element_type=jnp.float32)
 
-  args = (q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref, d_ref,
-          do_ref, q_view, kpk_scr)
+  args = (q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, mask_ref, lse_ref,
+          d_ref, do_ref, q_view, kpk_scr)
   _tile_grads_by_kind(i, j, kind, *args, diag_bands=diag_bands,
                       block_q=block_q, block_kv=block_kv, heads=heads, dn=dn,
                       dr=dr, on_head=on_head)
@@ -528,8 +609,8 @@ def _bwd_kernel(
 
 def _bwd_dkv_kernel(
     b_ref, qi_ref, kj_ref, kind_ref, rs_ref, re_ref, bs_ref, ql_ref,
-    q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref,
-    d_ref, do_ref, dkv_ref, dk_pe_ref,
+    q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, mask_ref,
+    lse_ref, d_ref, do_ref, dkv_ref, dk_pe_ref,
     dk_scr, dv_scr, qpk_scr, kpk_scr,
     *, scale, block_q, block_kv, heads, dn, dr, diag_bands,
 ):
@@ -557,8 +638,8 @@ def _bwd_dkv_kernel(
     dk_scr[h, rows] += jnp.dot(ds_t, q_h[cols],
                                preferred_element_type=jnp.float32)
 
-  args = (q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref, d_ref,
-          do_ref, q_view, kpk_scr)
+  args = (q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, mask_ref, lse_ref,
+          d_ref, do_ref, q_view, kpk_scr)
   _tile_grads_by_kind(i, j, kind, *args, diag_bands=diag_bands,
                       block_q=block_q, block_kv=block_kv, heads=heads, dn=dn,
                       dr=dr, on_head=on_head)
@@ -574,8 +655,8 @@ def _bwd_dkv_kernel(
 
 def _bwd_dq_kernel(
     b_ref, qi_ref, kj_ref, kind_ref, rs_ref, re_ref, bs_ref, ql_ref,
-    q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref,
-    d_ref, do_ref, dq_ref,
+    q_ref, cos_ref, sin_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, mask_ref,
+    lse_ref, d_ref, do_ref, dq_ref,
     dq_scr, qpk_scr, kpk_scr,
     *, scale, block_q, block_kv, heads, dn, dr, diag_bands,
 ):
@@ -599,8 +680,8 @@ def _bwd_dq_kernel(
     dq_scr[h, cols] += jax.lax.dot_general(
         ds_t, kpk_scr[rows], lhs_t, preferred_element_type=jnp.float32)
 
-  args = (q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, lse_ref, d_ref,
-          do_ref, lambda h: qpk_scr.at[h], kpk_scr)
+  args = (q_ref, kv_ref, k_pe_ref, seg_q_ref, seg_kv_ref, mask_ref, lse_ref,
+          d_ref, do_ref, lambda h: qpk_scr.at[h], kpk_scr)
   _tile_grads_by_kind(i, j, kind, *args, diag_bands=diag_bands,
                       block_q=block_q, block_kv=block_kv, heads=heads, dn=dn,
                       dr=dr, on_head=on_head)
@@ -753,7 +834,7 @@ def backward_tiles(s, heads, dr, itemsize=2):
           _heads_per_step(heads, dr, 4), True)
 
 
-def _check(q, kv, block_q, block_kv, heads, dr):
+def _check(q, kv, block_q, block_kv, heads, dr, mask_bits):
   """Validates shapes; returns ``(B, S, H, Dn)``."""
   if dr % 8 or not 0 < dr <= NUM_LANES:
     raise ValueError(f"Dr={dr} must be a multiple of 8 in [8, {NUM_LANES}]")
@@ -772,6 +853,16 @@ def _check(q, kv, block_q, block_kv, heads, dr):
         f"heads * {dn + dr} a multiple of {NUM_LANES}")
   if s % block_q or s % block_kv:
     raise ValueError(f"S={s} must divide by block_q={block_q}, block_kv={block_kv}")
+  if mask_bits is not None:
+    words = pl.cdiv(s, _KEYS_PER_WORD_BLOCK) * NUM_LANES
+    if mask_bits.shape != (b, s, words) or mask_bits.dtype != jnp.int32:
+      raise ValueError(
+          f"mask_bits must be int32 {(b, s, words)} (pack_mask_bits), got "
+          f"{mask_bits.dtype} {mask_bits.shape}")
+    if _KEYS_PER_WORD_BLOCK % block_kv:
+      raise ValueError(
+          f"block_kv={block_kv} must divide {_KEYS_PER_WORD_BLOCK} with "
+          "mask_bits: a tile reads one word block")
   return b, s, h, dn
 
 
@@ -780,6 +871,19 @@ def _sched_spec(fn):
   def index_map(g, t, b_ref, qi_ref, kj_ref, *_):
     return fn(g, b_ref[t], qi_ref[t], kj_ref[t])
   return index_map
+
+
+def _mask_bits_spec(mask_bits, block_q, block_kv):
+  """A tile's ``mask_bits`` block: its q rows x the word block of its keys."""
+  if mask_bits is None:
+    return None
+  return pl.BlockSpec(
+      (None, block_q, NUM_LANES),
+      _sched_spec(lambda g, b_, i, j: (b_, i, j * block_kv // _KEYS_PER_WORD_BLOCK)))
+
+
+def _bytes(arrays):
+  return sum(x.size * x.dtype.itemsize for x in arrays if x is not None)
 
 
 def _grid_steps(num_active, sched, interpret):
@@ -792,8 +896,9 @@ def _grid_steps(num_active, sched, interpret):
     jax.jit, static_argnames=("scale", "block_q", "block_kv", "heads_per_step",
                                 "diag_skip", "interpret", "quantize_output"))
 def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
-                   block_q=1024, block_kv=1024, heads_per_step=4,
-                   diag_skip=True, interpret=False, quantize_output=False):
+                   mask_bits=None, block_q=1024, block_kv=1024,
+                   heads_per_step=4, diag_skip=True, interpret=False,
+                   quantize_output=False):
   """Causal, document-masked MLA attention on packed q (see module docstring).
 
   Args:
@@ -805,6 +910,8 @@ def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
       ``cos = [c0, c0, c1, c1, ...]`` and ``sin = [-s0, s0, -s1, s1, ...]``.
     segment_ids: ``[B, S]`` document ids.
     scale: Softmax scale, usually ``1 / sqrt(128 + Dr)``.
+    mask_bits: Optional runtime keep-mask, ``pack_mask_bits`` of ``[B, S, S]``;
+      combined with the causal / document mask. None = no runtime mask.
     block_q, block_kv: Q and K/V tile lengths.
     heads_per_step: Heads processed per grid step.
     diag_skip: Skip the fully masked part of diagonal tiles, in bands of
@@ -821,12 +928,12 @@ def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
   """
   dr = k_pe.shape[-1]
   heads = heads_per_step
-  b, s, h, dn = _check(q, kv, block_q, block_kv, heads, dr)
+  b, s, h, dn = _check(q, kv, block_q, block_kv, heads, dr, mask_bits)
   width = 2 * NUM_LANES
   segment_ids = segment_ids.astype(jnp.int32)
   diag_bands = _uses_diag_bands(diag_skip, block_q, block_kv)
   num_active, sched = _schedule(segment_ids, block_q, block_kv, kv_major=False,
-                                diag_bands=diag_bands)
+                                diag_bands=diag_bands, mask_bits=mask_bits)
 
   in_specs = [
       pl.BlockSpec((None, block_q, heads * (dn + dr)), _sched_spec(lambda g, b_, i, j: (b_, i, g))),
@@ -836,6 +943,7 @@ def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
       pl.BlockSpec((None, block_kv, dr), _sched_spec(lambda g, b_, i, j: (b_, j, 0))),
       pl.BlockSpec((None, block_q, 1), _sched_spec(lambda g, b_, i, j: (b_, i, 0))),
       pl.BlockSpec((None, 1, block_kv), _sched_spec(lambda g, b_, i, j: (b_, 0, j))),
+      _mask_bits_spec(mask_bits, block_q, block_kv),
   ]
   out_specs = [
       pl.BlockSpec((None, block_q, heads * NUM_LANES), _sched_spec(lambda g, b_, i, j: (b_, i, g))),
@@ -848,12 +956,12 @@ def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
     out_shape = [jax.ShapeDtypeStruct((b, s, h * NUM_LANES), jnp.float8_e4m3fn),
                  out_shape[1], out_shape[1]]
   operands = (q, cos, sin, kv, k_pe, segment_ids[:, :, None],
-              segment_ids[:, None, :])
+              segment_ids[:, None, :], mask_bits)
   tile_heads = sched["b"].shape[0] * h
   cost = pl.CostEstimate(
       flops=tile_heads * 2 * block_q * block_kv * (width + NUM_LANES),
       transcendentals=tile_heads * block_q * block_kv,
-      bytes_accessed=sum(x.size * x.dtype.itemsize for x in operands)
+      bytes_accessed=_bytes(operands)
       + sum(int(np.prod(o.shape)) * o.dtype.itemsize for o in out_shape))
   cap = _vmem_capacity_bytes()
   outs = pl.pallas_call(
@@ -888,12 +996,14 @@ def mla_splash_fwd(q, kv, k_pe, cos, sin, segment_ids, *, scale,
     jax.jit, static_argnames=("scale", "block_q", "block_kv", "heads_per_step",
                                 "split", "diag_skip", "interpret"))
 def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
-                   scale, block_q=1024, block_kv=1024, heads_per_step=2,
-                   split=None, diag_skip=True, interpret=False):
+                   scale, mask_bits=None, block_q=1024, block_kv=1024,
+                   heads_per_step=2, split=None, diag_skip=True,
+                   interpret=False):
   """Backward of ``mla_splash_fwd``.
 
   Args:
-    q, kv, k_pe, cos, sin, segment_ids, scale: As for ``mla_splash_fwd``.
+    q, kv, k_pe, cos, sin, segment_ids, scale, mask_bits: As for
+      ``mla_splash_fwd``.
     o, lse: ``mla_splash_fwd``'s outputs.
     do: ``[B, S, H * 128]``, the gradient of ``o``.
     block_q, block_kv, heads_per_step, diag_skip, interpret: As for the
@@ -910,7 +1020,7 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
   """
   dr = k_pe.shape[-1]
   heads = heads_per_step
-  b, s, h, dn = _check(q, kv, block_q, block_kv, heads, dr)
+  b, s, h, dn = _check(q, kv, block_q, block_kv, heads, dr, mask_bits)
   width = 2 * NUM_LANES
   qw = heads * (dn + dr)
   segment_ids = segment_ids.astype(jnp.int32)
@@ -936,7 +1046,7 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
   operands = (_rope_packed(q, cos, sin, dr, scale=scale * _LOG2E,
                            interpret=interpret),
               cos, sin, kv, k_pe, segment_ids[:, None, :],
-              segment_ids[:, :, None], lse, d, do)
+              segment_ids[:, :, None], mask_bits, lse, d, do)
   in_specs = [
       pl.BlockSpec((None, block_q, qw), _sched_spec(lambda g, b_, i, j: (b_, i, g))),
       pl.BlockSpec((None, block_q, dr), _sched_spec(lambda g, b_, i, j: (b_, i, 0))),
@@ -945,6 +1055,7 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
       pl.BlockSpec((None, block_kv, dr), _sched_spec(lambda g, b_, i, j: (b_, j, 0))),
       pl.BlockSpec((None, 1, block_q), _sched_spec(lambda g, b_, i, j: (b_, 0, i))),
       pl.BlockSpec((None, block_kv, 1), _sched_spec(lambda g, b_, i, j: (b_, j, 0))),
+      _mask_bits_spec(mask_bits, block_q, block_kv),
       pl.BlockSpec((None, heads, 1, block_q), _sched_spec(lambda g, b_, i, j: (b_, g, 0, i))),
       pl.BlockSpec((None, heads, 1, block_q), _sched_spec(lambda g, b_, i, j: (b_, g, 0, i))),
       pl.BlockSpec((None, block_q, heads * NUM_LANES), _sched_spec(lambda g, b_, i, j: (b_, i, g))),
@@ -957,7 +1068,7 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
                 jax.ShapeDtypeStruct((b, h // heads, s, dr), jnp.float32)]
   dkv_scratch = [pltpu.VMEM((heads, block_kv, width), jnp.float32),
                  pltpu.VMEM((heads, block_kv, NUM_LANES), jnp.float32)]
-  in_bytes = sum(x.size * x.dtype.itemsize for x in operands)
+  in_bytes = _bytes(operands)
   out_bytes = (kv.size + q.size) * q.dtype.itemsize + b * (h // heads) * s * dr * 4
 
   def cost(num_steps, matmuls):
@@ -968,7 +1079,8 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
         bytes_accessed=in_bytes + out_bytes)
 
   num_kv_major, kv_sched = _schedule(segment_ids, block_q, block_kv,
-                                     kv_major=True, diag_bands=diag_bands)
+                                     kv_major=True, diag_bands=diag_bands,
+                                     mask_bits=mask_bits)
   kv_grid = (h // heads, _grid_steps(num_kv_major, kv_sched, interpret))
   kv_steps = kv_sched["b"].shape[0]
   kv_prefetch = tuple(kv_sched[k] for k in _SCHEDULE_KEYS)
@@ -1005,7 +1117,8 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
         name="mla_splash_bwd_dkv",
     )(*kv_prefetch, *operands)
     num_q_major, q_sched = _schedule(segment_ids, block_q, block_kv,
-                                     kv_major=False, diag_bands=diag_bands)
+                                     kv_major=False, diag_bands=diag_bands,
+                                     mask_bits=mask_bits)
     dq = pl.pallas_call(
         functools.partial(_bwd_dq_kernel, **kernel_args),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1023,8 +1136,11 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
   return dq, dkv, dk_pe_h.sum(axis=1).astype(k_pe.dtype)
 
 
-def mla_reference(q, kv, k_pe, cos, sin, segment_ids, *, scale):
-  """Dense f32 reference for the packed-q entry. Returns ``(o, lse)``."""
+def mla_reference(q, kv, k_pe, cos, sin, segment_ids, *, scale, mask=None):
+  """Dense f32 reference for the packed-q entry. Returns ``(o, lse)``.
+
+  ``mask``: optional ``[B, S, S]`` bool keep-mask, the unpacked ``mask_bits``.
+  """
   b, s, hq = q.shape
   dr = k_pe.shape[-1]
   h = hq // (NUM_LANES + dr)
@@ -1035,10 +1151,11 @@ def mla_reference(q, kv, k_pe, cos, sin, segment_ids, *, scale):
   ) * sin[:, :, None]
   return _reference_unpacked(
       q_nope.reshape(b, s, h * NUM_LANES), jnp.transpose(q_pe, (0, 2, 1, 3)),
-      kv, k_pe, segment_ids, scale=scale)
+      kv, k_pe, segment_ids, scale=scale, mask=mask)
 
 
-def _reference_unpacked(q_nope, q_pe, kv, k_pe, segment_ids, *, scale):
+def _reference_unpacked(q_nope, q_pe, kv, k_pe, segment_ids, *, scale,
+                        mask=None):
   """Dense f32 reference on unpacked, roped q_pe ``[B, H, S, Dr]``."""
   b, s, hdn = q_nope.shape
   h = q_pe.shape[1]
@@ -1051,10 +1168,12 @@ def _reference_unpacked(q_nope, q_pe, kv, k_pe, segment_ids, *, scale):
   logits += jnp.einsum("bhqd,bkd->bhqk", qp, kp)
   logits *= scale
   pos = jnp.arange(s)
-  mask = (pos[:, None] >= pos[None, :])[None, None] & (
+  keep = (pos[:, None] >= pos[None, :])[None, None] & (
       segment_ids[:, None, :, None] == segment_ids[:, None, None, :]
   )
-  logits = jnp.where(mask, logits, -jnp.inf)
+  if mask is not None:
+    keep = keep & mask[:, None]
+  logits = jnp.where(keep, logits, -jnp.inf)
   lse = jax.nn.logsumexp(logits, axis=-1)                     # [B, H, S]
   p = jnp.exp(logits - lse[..., None])
   o = jnp.einsum("bhqk,bkhd->bqhd", p, v).reshape(b, s, h * NUM_LANES)

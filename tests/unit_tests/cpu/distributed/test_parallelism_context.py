@@ -113,6 +113,64 @@ class TestParallelismContextValidation(unittest.TestCase):
         )
         self.assertEqual(parallelism_context.dp_shard, 2)
 
+    def test_tpu_topo_mesh_passes_sparse_ep_shape(self):
+        """Under EP + enable_tpu_topo_mesh + enable_tpu_ep_topo_mesh, world mesh uses (edp_shard, ep) layout."""
+        seen = {}
+
+        def fake_init_device_mesh(
+            dev_type,
+            mesh_shape,
+            mesh_dim_names=None,
+            enable_tpu_topo_mesh=False,
+            topo_mesh_shape=None,
+        ):
+            seen["mesh_shape"] = mesh_shape
+            seen["topo_mesh_shape"] = topo_mesh_shape
+            seen["enable_tpu_topo_mesh"] = enable_tpu_topo_mesh
+            raise StopIteration
+
+        # Opt-in: off by default so existing EP baselines stay on 1-D layout.
+        pctx_default = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=512,
+            cp=1,
+            tp=1,
+            pp=1,
+            ep=8,
+            world_size=512,
+            enable_tpu_topo_mesh=True,
+        )
+        with patch(
+            "torchtitan.distributed.parallelism_context.init_device_mesh",
+            side_effect=fake_init_device_mesh,
+        ):
+            with self.assertRaises(StopIteration):
+                pctx_default.build_mesh()
+        self.assertEqual(seen["mesh_shape"], (512,))
+        self.assertIsNone(seen["topo_mesh_shape"])
+        self.assertTrue(seen["enable_tpu_topo_mesh"])
+
+        pctx = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=512,
+            cp=1,
+            tp=1,
+            pp=1,
+            ep=8,
+            world_size=512,
+            enable_tpu_topo_mesh=True,
+            enable_tpu_ep_topo_mesh=True,
+        )
+        with patch(
+            "torchtitan.distributed.parallelism_context.init_device_mesh",
+            side_effect=fake_init_device_mesh,
+        ):
+            with self.assertRaises(StopIteration):
+                pctx.build_mesh()
+        self.assertEqual(seen["mesh_shape"], (512,))
+        self.assertEqual(seen["topo_mesh_shape"], (64, 8))
+        self.assertTrue(seen["enable_tpu_topo_mesh"])
+
     @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_validation_invalid_world_size(self):
         """Test validation fails when parallelism degrees don't match world_size."""

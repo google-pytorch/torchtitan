@@ -1,0 +1,68 @@
+name: Static Checks
+
+# TPU CI runs in a Python 3.14 container, where PEP 649 defers annotation
+# evaluation by default. These lightweight, dependency-free checks run against
+# Python 3.12/3.13 semantics so annotation NameErrors, Python 3.13/3.14-only
+# syntax, and broken cross-file imports in TPU code fail fast on PRs.
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  python-compat-checks:
+    name: Python 3.12/3.13 static & import checks (TPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          enable-cache: false
+
+      # Catches undefined names (including unquoted annotations and forward
+      # references without `from __future__ import annotations`), unquoted
+      # TYPE_CHECKING-only imports (TC004), and Python 3.13/3.14-only syntax.
+      - name: Check Python 3.12 annotation & name safety (ruff)
+        run: |
+          uvx ruff==0.17.6 check \
+            --no-cache \
+            --target-version py312 \
+            --select F821,TC004 \
+            --output-format github \
+            torchtitan/experiments/tpu
+
+      # Catches broken `from <module> import <name>` references (including
+      # across torchtitan modules and stdlib) and Python 3.12/3.13 syntax
+      # mismatches without pulling the TPU container image. Matches the pyrefly
+      # version pinned in pyproject.toml / requirements-dev.txt.
+      - name: Check imports & syntax against Python 3.12/3.13 (pyrefly)
+        run: |
+          set -euo pipefail
+          for py_ver in 3.12 3.13; do
+            echo "=== pyrefly (python ${py_ver}) ==="
+            uvx pyrefly==0.45.1 check \
+              --python-version "${py_ver}" \
+              --only missing-module-attribute \
+              --only invalid-syntax \
+              --output-format min-text \
+              torchtitan/experiments/tpu
+          done

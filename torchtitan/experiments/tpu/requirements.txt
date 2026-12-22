@@ -2,8 +2,10 @@ jax==0.12.0.1
 jaxlib==0.12.0.1
 libtpu==0.0.51
 # Official nightly PyPI wheel with `tokamax.ops.gated_delta_net` (includes
-# openxla/tokamax@466a458); move to `tokamax>=0.0.19` once it is released.
-tokamax==0.0.19.dev20261203
+# openxla/tokamax@466a458) and `gmm_v2` per-row `lhs_scale` + `rhs_buffer_count`
+# (FP8 grouped experts). Upgrading to `tokamax==0.0.19` requires syncing the
+# vendored `linear_softmax_ce_softcap_kernel.py` in a follow-up.
+tokamax==0.0.19.dev20261209
 torchao==0.17.0
 portpicker
 absl-py

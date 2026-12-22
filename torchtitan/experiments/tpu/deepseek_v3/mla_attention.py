@@ -36,6 +36,84 @@ from torchtitan.models.common.rope import ComplexRoPE
 from torchtitan.models.deepseek_v3.attention import DeepSeekMLAAttention as Attention
 
 
+def mla_kernel_inputs(
+    attention: Attention,
+    x: torch.Tensor,
+    q_latent: torch.Tensor,
+    attention_masks: AttentionMasksType,
+    positions: torch.Tensor | None,
+    segment_ids: torch.Tensor | None,
+) -> tuple[torch.Tensor, ...]:
+  """``mla_attention``'s ``(q, kv, k_pe, cos, sin, segment_ids)``, each ``[B, S, ...]``.
+
+  Args:
+    attention: The MLA block whose projections run (``wq_b``, ``wkv_a``,
+      ``kv_norm``, ``wkv_b``, ``rope``).
+    x: Attention input ``[T, D]``.
+    q_latent: ``q_norm(wq_a(x))``, the query latent.
+    attention_masks: Must be None; the kernel masks by ``segment_ids``.
+    positions, segment_ids: Per-token position and document ids ``[T]``.
+  """
+  from torchtitan.experiments.tpu.components.attention import (  # pylint: disable=g-import-not-at-top
+      segment_ids_from_positions,
+  )
+  from torchtitan.experiments.tpu.kernels.mla_attention import (  # pylint: disable=g-import-not-at-top
+      rope_pair_tables,
+  )
+
+  if segment_ids is None and attention_masks is not None and hasattr(
+      attention_masks, "segment_ids"
+  ):
+    segment_ids = attention_masks.segment_ids
+    attention_masks = None
+  if attention_masks is not None:
+    raise ValueError("MLA Splash attention takes segment_ids, not attention_masks")
+  if positions is None:
+    raise ValueError("MLA Splash attention needs per-token positions")
+  if segment_ids is None:
+    segment_ids = segment_ids_from_positions(positions)
+  num_tokens = x.shape[0]
+  seq = get_unflatten_seq_len() or segment_ids.shape[-1]
+  if num_tokens % seq:
+    raise ValueError(
+        f"{num_tokens} tokens do not split into sequences of {seq}")
+  batch = num_tokens // seq
+
+  q_TQ = attention.wq_b(q_latent)                  # Q = H * (128 + Dr)
+  kv_a_TL = attention.wkv_a(x)                     # L = kv_lora_rank + Dr
+  c_kv_TC, k_pe_TR = torch.split(
+      kv_a_TL, [attention.kv_lora_rank, attention.qk_rope_head_dim], dim=-1)
+
+  cis_T1R = attention.rope._reshape_cache(k_pe_TR.unsqueeze(1), positions)
+  k_pe_TR = attention.rope.apply_rotary_emb(
+      k_pe_TR.unsqueeze(1), None, cis_T1R).squeeze(1)
+
+  kv_TK = attention.wkv_b(attention.kv_norm(c_kv_TC))  # K = H * 256
+  # The reshapes have no spmd_types rule; callers run the kernel unchecked too.
+  with spmd.no_typecheck():
+    cos_BSR, sin_BSR = rope_pair_tables(cis_T1R.squeeze(1), batch, seq)
+    return (
+        q_TQ.view(batch, seq, -1),
+        kv_TK.view(batch, seq, -1),
+        k_pe_TR.view(batch, seq, -1),
+        cos_BSR,
+        sin_BSR,
+        segment_ids.reshape(batch, seq).to(torch.int32),
+    )
+
+
+def check_mla_kernel_shapes(attention: Attention, name: str) -> None:
+  """Raises unless ``attention`` has the head dims and rope the kernel takes."""
+  if attention.qk_nope_head_dim != 128 or attention.v_head_dim != 128:
+    raise ValueError(
+        f"{name} needs qk_nope_head_dim == v_head_dim == 128, got "
+        f"{attention.qk_nope_head_dim} / {attention.v_head_dim}")
+  if not isinstance(attention.rope, ComplexRoPE):
+    raise ValueError(
+        f"{name} needs ComplexRoPE (the kernel reads the complex rope cache), "
+        f"got {type(attention.rope).__name__}")
+
+
 class TpuMLAAttention(Attention):
   """``Attention`` whose core is ``kernels.mla_attention.mla_attention``."""
 
@@ -57,14 +135,7 @@ class TpuMLAAttention(Attention):
       raise ValueError("fused_output_quant needs save_output_fp8=True")
     if self.q_lora_rank == 0:
       raise ValueError("TpuMLAAttention needs q_lora_rank > 0 (wq_a / wq_b)")
-    if self.qk_nope_head_dim != 128 or self.v_head_dim != 128:
-      raise ValueError(
-          "TpuMLAAttention needs qk_nope_head_dim == v_head_dim == 128, got "
-          f"{self.qk_nope_head_dim} / {self.v_head_dim}")
-    if not isinstance(self.rope, ComplexRoPE):
-      raise ValueError(
-          "TpuMLAAttention needs ComplexRoPE (its forward reads the complex "
-          f"rope cache), got {type(self.rope).__name__}")
+    check_mla_kernel_shapes(self, "TpuMLAAttention")
 
   def forward(
       self,
@@ -73,60 +144,25 @@ class TpuMLAAttention(Attention):
       positions: torch.Tensor | None = None,
       segment_ids: torch.Tensor | None = None,
   ):
-    from torchtitan.experiments.tpu.components.attention import (  # pylint: disable=g-import-not-at-top
-        segment_ids_from_positions,
-    )
     from torchtitan.experiments.tpu.kernels.mla_attention import (  # pylint: disable=g-import-not-at-top
         mla_attention,
-        rope_pair_tables,
     )
 
-    if segment_ids is None and attention_masks is not None and hasattr(
-        attention_masks, "segment_ids"
-    ):
-      segment_ids = attention_masks.segment_ids
-      attention_masks = None
-    if attention_masks is not None:
-      raise ValueError("TpuMLAAttention takes segment_ids, not attention_masks")
-    if positions is None:
-      raise ValueError("TpuMLAAttention needs per-token positions")
-    if segment_ids is None:
-      segment_ids = segment_ids_from_positions(positions)
     x = maybe_gather_tp_input(self, x)
-    num_tokens = x.shape[0]
-    seq = get_unflatten_seq_len() or segment_ids.shape[-1]
-    if num_tokens % seq:
-      raise ValueError(
-          f"{num_tokens} tokens do not split into sequences of {seq}")
-    batch = num_tokens // seq
-
-    q_TQ = self.wq_b(self.q_norm(self.wq_a(x)))       # Q = H * (128 + Dr)
-    kv_a_TL = self.wkv_a(x)                          # L = kv_lora_rank + Dr
-    c_kv_TC, k_pe_TR = torch.split(
-        kv_a_TL, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-
-    cis_T1R = self.rope._reshape_cache(k_pe_TR.unsqueeze(1), positions)
-    k_pe_TR = self.rope.apply_rotary_emb(
-        k_pe_TR.unsqueeze(1), None, cis_T1R).squeeze(1)
-
-    kv_TK = self.wkv_b(self.kv_norm(c_kv_TC))        # K = H * 256
-    # The reshapes and the Pallas op have no spmd_types rule: run them
-    # unchecked, then give the output its type for wo (as upstream Attention
-    # asserts its q view's type, models/deepseek_v3/model.py).
+    q_latent = self.q_norm(self.wq_a(x))
+    inputs = mla_kernel_inputs(
+        self, x, q_latent, attention_masks, positions, segment_ids)
+    # The Pallas op has no spmd_types rule: run it unchecked, then give the
+    # output its type for wo (as upstream Attention asserts its q view's type,
+    # models/deepseek_v3/attention.py).
     with spmd.no_typecheck():
-      cos_BSR, sin_BSR = rope_pair_tables(cis_T1R.squeeze(1), batch, seq)
       o_BSV = mla_attention(
-          q_TQ.view(batch, seq, -1),
-          kv_TK.view(batch, seq, -1),
-          k_pe_TR.view(batch, seq, -1),
-          cos_BSR,
-          sin_BSR,
-          segment_ids.reshape(batch, seq).to(torch.int32),
+          *inputs,
           scale=self.softmax_scale,
           save_output_fp8=self.save_output_fp8,
           fused_output_quant=self.fused_output_quant,
       )
-      o_TV = o_BSV.view(num_tokens, -1)
+      o_TV = o_BSV.view(x.shape[0], -1)
     if spmd.is_type_checking():
       spmd.assert_type(o_TV, spmd.V, spmd.PartitionSpec(("dp", "cp"), "tp"))
     return self.wo(o_TV)
@@ -174,4 +210,9 @@ class TpuMLAAttentionConverter(Configurable, ModelConfigTransform):
     return model_config
 
 
-__all__ = ["TpuMLAAttention", "TpuMLAAttentionConverter"]
+__all__ = [
+    "TpuMLAAttention",
+    "TpuMLAAttentionConverter",
+    "check_mla_kernel_shapes",
+    "mla_kernel_inputs",
+]

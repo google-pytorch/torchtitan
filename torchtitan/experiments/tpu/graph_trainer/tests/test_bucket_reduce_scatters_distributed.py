@@ -28,14 +28,19 @@ from torchtitan.experiments.tpu.graph_trainer.tests.test_bucket_reduce_scatters 
 )
 
 
-def _check_values(rank, port, dim, max_bucket_bytes, n_reduce_scatters):
+def _check_values(
+    rank, port, dim, max_bucket_bytes, n_reduce_scatters, dense_max_chunk_elems=0
+):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     dist.init_process_group("gloo", rank=rank, world_size=2)
     try:
         traced, (h, ws), body_gm = _trace(torch.float64, dim)
         before = run_traced(traced)(h, ws)
         apply_scan_reduce_scatter_bucketing_pass(
-            traced.gm, max_input_bytes=1 << 30, max_bucket_bytes=max_bucket_bytes
+            traced.gm,
+            max_input_bytes=1 << 30,
+            max_bucket_bytes=max_bucket_bytes,
+            dense_max_chunk_elems=dense_max_chunk_elems,
         )
         assert len(_reduce_scatters(body_gm)) == n_reduce_scatters, body_gm.graph
         after = run_traced(traced)(h, ws)
@@ -65,6 +70,19 @@ class BucketReduceScattersValuesTest(parameterized.TestCase):
             nprocs=2,
         )
 
+
+    @parameterized.parameters(64, 256)
+    def test_dense_bucket_gradients_are_unchanged(self, dim):
+        # The norms' chunks (dim // 2 elements) go to the dense all-reduce; a
+        # and b stay in the reduce-scatter bucket.
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        mp.spawn(
+            _check_values,
+            args=(port, dim, 0, 1, dim),
+            nprocs=2,
+        )
 
 if __name__ == "__main__":
     absltest.main()

@@ -299,6 +299,25 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
     return F.linear(x, gate_weight, gate_bias), F.linear(x, up_weight, up_bias)
 
 
+class TpuSingleProjPackedFeedForward(TpuPackedFeedForward):
+  """``TpuPackedFeedForward`` that runs ``w13`` as one projection.
+
+  Calls the ``w13`` module on the ``[gate; up]`` rows and splits its output
+  along the last dim, so a ``w13`` that owns its GEMM keeps it: a
+  ``TpuFp8Linear`` w13 (DeepSeek-V3's ``_with_fp8_linears``) stays FP8, with
+  its row-wise scales moving with their rows. ``TpuFp8Linear`` holds one 2-D
+  weight, so it cannot take upstream's stacked ``[2, F, D]`` w13.
+  """
+
+  @dataclass(kw_only=True, slots=True)
+  class Config(TpuPackedFeedForward.Config):
+    pass
+
+  def _w13_forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    gate_TF, up_TF = torch.chunk(self.w13(x), 2, dim=-1)
+    return gate_TF, up_TF
+
+
 class TpuTwoProjFeedForwardConverter(Configurable, ModelConfigTransform):
   """Select two-projection FeedForwards before model construction.
 
@@ -360,6 +379,7 @@ class TpuTwoProjFeedForwardConverter(Configurable, ModelConfigTransform):
 
 __all__ = [
     "TpuPackedFeedForward",
+    "TpuSingleProjPackedFeedForward",
     "TpuTwoProjFeedForward",
     "TpuTwoProjFeedForwardConverter",
 ]

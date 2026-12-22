@@ -39,12 +39,17 @@ from torchtitan.distributed.spmd_types import (
     spmd_mesh_group,
 )
 from torchtitan.experiments.tpu.components import unflatten_shim
+from torchtitan.experiments.tpu.components.remat_regions import (
+    annotate_region,
+    GATED_DELTA_IN_PROJ,
+)
 
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import
 from torchtitan.models.common.attention import VarlenAttentionMetadata as VarlenMetadata
 from torchtitan.experiments.tpu.components.attention import segment_ids_from_positions
 from torchtitan.models.common.activation import SiLU, UnaryActivationFn
+from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.norm import GatedRMSNorm
 from torchtitan.models.common.attention.gdn import (
     GDN as GatedDeltaNet,
@@ -842,6 +847,18 @@ class GatedDeltaDocumentResets(Configurable):
     self.enabled = config.enabled
 
 
+def _is_plain_linear(module: torch.nn.Module) -> bool:
+  """Whether ``module`` is a plain ``nn.Linear`` that computes ``F.linear``."""
+  if not isinstance(module, torch.nn.Linear):
+    return False
+  forward = type(module).forward
+  # Upstream's ``Linear.forward`` only flattens/unflattens stacked weights
+  # (``num_linears > 1``); a single projection is a plain ``F.linear``.
+  return forward is torch.nn.Linear.forward or (
+      forward is Linear.forward and getattr(module, "num_linears", 1) == 1
+  )
+
+
 class TpuGatedDeltaNet(GatedDeltaNet):
   """``GatedDeltaNet`` that passes ``positions`` to its inner module.
 
@@ -918,7 +935,16 @@ class TpuGatedDeltaNet(GatedDeltaNet):
           device=x_TD.device,
       )
 
-    projected_TC = self.in_proj(x_TD)
+    # The region lets a scan body's memory policy keep the input projection.
+    # Read weights outside the region so an FSDP all-gather on parameter access
+    # is never tagged (saving it would keep every layer's whole weight). Keep
+    # custom Linear subclasses on their own `forward`.
+    if _is_plain_linear(self.in_proj):
+      w, b = self.in_proj.weight, self.in_proj.bias
+      with annotate_region(GATED_DELTA_IN_PROJ):
+        projected_TC = F.linear(x_TD, w, b)
+    else:
+      projected_TC = self.in_proj(x_TD)
     mixed_qkv_TC, a_TH, b_TH, gate_THV = _split_in_proj(
         projected_TC, self.in_proj_split_sizes, self.value_head_dim
     )

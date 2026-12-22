@@ -27,6 +27,7 @@ from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.experiments.tpu.deepseek_v3 import model_registry as deepseek_v3_registry
 from torchtitan.models.common.moe import register_moe_load_balancing_hook
 from torch.distributed.tensor import DTensor, Shard
+from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from torchtitan.components.optim.optimizer import OptimizersContainer
 from torchtitan.experiments.tpu.components.optim import default_adamw
@@ -54,6 +55,7 @@ from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import gather_slice
 from torchtitan.experiments.tpu.components import scan_backward_patch  # noqa: F401  pylint: disable=unused-import,g-bad-import-order
 from torchtitan.experiments.tpu.components.layer_loop import tpu_model_class
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
+from torchtitan.experiments.tpu.deepseek_v32 import deepseekv32_configs as tpu_deepseekv32_configs
 from torchtitan.experiments.tpu import qwen3_5 as tpu_qwen3_5
 from torchtitan.models.qwen3 import flavors as qwen3_models
 from torchtitan.models.common import CosSinRoPE
@@ -1186,6 +1188,10 @@ class TestDeepSeekV3(unittest.TestCase):
             attn_backend="sdpa",
             num_mtp_layers=num_mtp_layers,
         )
+        return self._route_as_recipes(config, load_balance_coeff)
+
+    def _route_as_recipes(self, config, load_balance_coeff: float | None):
+        """MoE routing and overrides as the TPU DeepSeek scan recipes set them."""
         for layer in config.layers:
             if layer.moe is not None:
                 # The recipes run with no balancer and no aux loss
@@ -1244,7 +1250,18 @@ class TestDeepSeekV3(unittest.TestCase):
                 want = param.grad.to_local()
                 # The routed experts sit on the segment's expert holder.
                 holder = stack.holder_of(name)
-                got = holder._parameters[name.replace(".", "__")].grad[row]
+                grad = holder._parameters[name.replace(".", "__")].grad
+                if not want.any():
+                    # V3.2's untrained indexer: zero, not merely close. The
+                    # stacked loop never touches it, so its .grad stays None;
+                    # the scan must give zeros (the graph trainer fails on a
+                    # parameter with no gradient).
+                    if grad is None and not stacked.layers.use_scan:
+                        continue
+                    self.assertIsNotNone(grad, f"layers.{key}.{name}")
+                    torch.testing.assert_close(grad[row].to_local(), want)
+                    continue
+                got = grad[row]
                 error = ((got.to_local() - want).norm() / want.norm()).item()
                 self.assertLess(error, grad_bound, f"layers.{key}.{name}")
 
@@ -1323,6 +1340,24 @@ class TestDeepSeekV3(unittest.TestCase):
         """The layer loop runs the main decoder only, so MTP would train nothing."""
         with self.assertRaisesRegex(ValueError, "MTP layers"):
             _build(stacked=False, config=self._config(num_mtp_layers=1))
+
+
+class TestDeepSeekV32(TestDeepSeekV3):
+    """DeepSeek-V3.2: ``TestDeepSeekV3`` with an indexer in every layer.
+
+    What V3 does not cover: the indexer's weights on the stacks, and its top-k
+    mask (reference attention) and zero gradients inside the scan body.
+    ``testmodel_v32`` (1 dense + 2 MoE layers) keeps the top 16 keys, fewer
+    than ``TOKENS``, so the sparse path runs.
+    """
+
+    def _config(
+        self, num_mtp_layers: int = 0, load_balance_coeff: float | None = None
+    ):
+        if num_mtp_layers:
+            self.skipTest("testmodel_v32 has no MTP layers; TestDeepSeekV3 covers MTP")
+        config = copy.deepcopy(tpu_deepseekv32_configs["testmodel_v32"])
+        return self._route_as_recipes(config, load_balance_coeff)
 
 
 @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
@@ -3747,6 +3782,198 @@ class TestScanUnderAutocast(unittest.TestCase):
         finally:
             scan_op.non_fallthrough_keys = saved
             torch._dynamo.reset()
+
+
+class TestPeriodicFlattenedEpStacks(unittest.TestCase):
+    """EP-flattened stacks must reshape to EP-local experts in periodic and plain runs."""
+
+    def setUp(self):
+        super().setUp()
+        dist.init_process_group(
+            "fake", store=FakeStore(), rank=0, world_size=8
+        )
+
+    def tearDown(self):
+        dist.destroy_process_group()
+        super().tearDown()
+
+    @staticmethod
+    def _make_layer(seen, position, hidden_dim, num_experts=4, k_dim=64, n_dim=32):
+        class _Experts(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w1 = nn.Parameter(torch.zeros(num_experts, k_dim, n_dim))
+                self.w3 = nn.Parameter(torch.zeros(num_experts, k_dim, n_dim))
+                self.register_buffer(
+                    "fp8_w13_q", torch.empty(0), persistent=False
+                )
+                self.register_buffer(
+                    "fp8_w13_scale", torch.empty(0), persistent=False
+                )
+
+            def scan_prequantize_groups(self):
+                return {"fp8_w13": ("w1", "w3")}
+
+            @staticmethod
+            def scan_prequantize(shard, all_gather, reduce_amax=None):
+                del reduce_amax
+                return (
+                    all_gather(shard.to(torch.float8_e4m3fn)),
+                    torch.ones(1, shard.shape[-1]),
+                )
+
+            def forward(self, h):
+                seen.append(
+                    (
+                        position,
+                        tuple(self.w1.shape),
+                        tuple(self.w3.shape),
+                        tuple(self.fp8_w13_q.shape),
+                    )
+                )
+                return h + 0 * (self.w1.sum() + self.w3.sum())
+
+        class _Routed(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.inner_experts = _Experts()
+
+            def forward(self, h):
+                return self.inner_experts(h)
+
+        class _MoE(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.routed_experts = _Routed()
+
+            def forward(self, h):
+                return self.routed_experts(h)
+
+        class _Layer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                # Distinct dense weight width per position gives period = 2.
+                self.proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+                self.moe = _MoE()
+
+            def forward(self, h):
+                return self.moe(h) + 0 * self.proj.weight.sum()
+
+        return _Layer()
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def _build_sharded_stack(self, *, period):
+        seen = []
+        if period == 2:
+            layers = _toy_layers(
+                *(
+                    self._make_layer(seen, p, hidden_dim=8 + 8 * p)
+                    for _ in range(2)
+                    for p in (0, 1)
+                )
+            )
+        else:
+            layers = _toy_layers(
+                *(self._make_layer(seen, 0, hidden_dim=8) for _ in range(2))
+            )
+        holder = LayerStackHolder()
+        expert_holder = LayerStackHolder()
+        stack = LayerStack(
+            layers, holder=holder, expert_holder=expert_holder
+        )
+        stack.unregister_and_allocate()
+        self.assertEqual(stack.period, period)
+
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _shard_expert_holder,
+        )
+
+        parallelism_context = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=8,
+            cp=1,
+            tp=1,
+            pp=1,
+            ep=2,
+            world_size=8,
+        )
+        precision = PrecisionConfig(
+            mixed_precision_param="float32", mixed_precision_reduce="float32"
+        )
+        _shard_expert_holder(
+            expert_holder,
+            parallelism_context=parallelism_context,
+            precision=precision,
+        )
+        # 4 experts < edp_shard(4) * ep(2) = 8 -> flattened [L, 4, 64, 32] -> [L, 256, 32].
+        self.assertTrue(expert_holder.layer_shapes)
+        for shape in expert_holder.layer_shapes.values():
+            self.assertEqual(shape, torch.Size((4, 64, 32)))
+        apply_simple_fsdp(
+            holder, parallelism_context=parallelism_context, precision=precision
+        )
+        return stack, seen
+
+    def test_periodic_and_homogeneous_ep_flattened_stacks_use_local_experts(self):
+        """Regression test: 4 experts, ep=2, efsdp=4 (8 ranks) reshapes to 2 local experts."""
+
+        def fake_scan(body, carry, xs, regions):
+            del regions
+            n_rows = next(iter(xs.values())).shape[0]
+            for row in range(n_rows):
+                carry, _ = body(carry, {k: v[row] for k, v in xs.items()})
+            return carry, None
+
+        def fake_pipelined(
+            carry,
+            args,
+            templates,
+            params_for_pos,
+            plan,
+            *,
+            save_outputs,
+            kwargs,
+            collect_load_stats=False,
+        ):
+            del plan, save_outputs, collect_load_stats
+            for position, template in enumerate(templates):
+                carry = torch.func.functional_call(
+                    template, params_for_pos(position), (carry, *args), kwargs
+                )
+            return carry
+
+        mod = "torchtitan.experiments.tpu.graph_trainer.layer_stack"
+        for period in (2, 1):
+            for use_scan, pipelined in (
+                (True, False),
+                (True, True),
+                (False, False),
+            ):
+                with self.subTest(
+                    period=period, use_scan=use_scan, pipelined=pipelined
+                ):
+                    stack, seen = self._build_sharded_stack(period=period)
+                    with (
+                        patch(f"{mod}.scan_with_remat_policy", side_effect=fake_scan),
+                        patch(
+                            f"{mod}._prepare_moe_pipeline",
+                            return_value=object() if pipelined else None,
+                        ),
+                        patch(
+                            f"{mod}._run_moe_pipelined_layers",
+                            side_effect=fake_pipelined,
+                        ),
+                    ):
+                        stack.run(
+                            torch.zeros(2, 8, requires_grad=True),
+                            use_scan=use_scan,
+                        )
+                    self.assertEqual(len(seen), 4 if period == 2 else 2)
+                    expected_q = (2, 64, 64) if use_scan else (0,)
+                    for _, w1_shape, w3_shape, q_shape in seen:
+                        self.assertEqual(w1_shape, (2, 64, 32))
+                        self.assertEqual(w3_shape, (2, 64, 32))
+                        self.assertEqual(q_shape, expected_q)
 
 
 if __name__ == "__main__":

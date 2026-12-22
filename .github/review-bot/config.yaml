@@ -53,7 +53,7 @@ paths:
 limits:
   # Shortest time between two reviews of one PR, in minutes.
   cooldown_minutes: 60
-  max_changed_files: 500
+  max_changed_files: 1000
   max_changed_lines: 100000
   # Max allowed turns per review group (helps large PRs read more files).
   max_turns: 100

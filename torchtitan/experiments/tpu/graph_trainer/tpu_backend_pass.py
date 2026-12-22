@@ -945,6 +945,9 @@ def construct_tpu_transform_passes(
                 max_bucket_bytes=(
                     config.compile.scan_bucket_reduce_scatter_max_bucket_bytes
                 ),
+                dense_max_chunk_elems=(
+                    config.compile.scan_bucket_reduce_scatter_dense_max_chunk_elems
+                ),
             )
         )
     ag_bucket_bytes = config.compile.scan_bucket_all_gather_max_output_bytes

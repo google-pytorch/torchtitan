@@ -9,6 +9,7 @@ A fake process group is enough: the failure is about mesh size, not devices.
 """
 
 import contextlib
+import types
 import unittest
 import unittest.mock
 
@@ -217,6 +218,90 @@ class TestShardDimPicker(unittest.TestCase):
         self.assertTrue(
             scan_fsdp._is_native_tpu_ag_dim_aligned((32, 32, 7168), 1, itemsize=1)
         )
+
+    def test_native_reduce_scatter_dim_routing_and_alignment_fallback(self):
+        # Under TT_SCAN_NATIVE_AG_DIM=1, aligned 3D TPU tensors scatter directly
+        # via torch.ops.tpu._reduce_scatter_dim, while unaligned shards fall
+        # back to movedim + _orig_reduce_scatter_single.
+        native_calls = []
+        fallback_calls = []
+
+        class _FakeTpuTensor:
+
+            def __init__(self, real: torch.Tensor):
+                self._real = real
+                self.device = types.SimpleNamespace(type="tpu")
+
+            @property
+            def shape(self):
+                return self._real.shape
+
+            @property
+            def ndim(self):
+                return self._real.ndim
+
+            def element_size(self):
+                return self._real.element_size()
+
+            def contiguous(self):
+                return self._real.contiguous()
+
+            def movedim(self, src, dst):
+                return self._real.movedim(src, dst)
+
+        def fake_native_rs(x, reduce_op, scatter_dim, group_size, group_name):
+            native_calls.append(
+                (tuple(x.shape), reduce_op, scatter_dim, group_size, group_name)
+            )
+            return x.chunk(group_size, dim=scatter_dim)[0]
+
+        def fake_fallback_rs(x, reduceOp, scatter_dim, group, tag=""):
+            fallback_calls.append((tuple(x.shape), reduceOp, scatter_dim))
+            return x.chunk(4, dim=0)[0]
+
+        fake_tpu_ns = types.SimpleNamespace(
+            _reduce_scatter_dim=types.SimpleNamespace(
+                default=fake_native_rs
+            )
+        )
+        with (
+            unittest.mock.patch.dict(
+                scan_fsdp.os.environ, {"TT_SCAN_NATIVE_AG_DIM": "1"}
+            ),
+            unittest.mock.patch.object(
+                scan_fsdp, "_resolve_tpu_group", return_value=(4, "g0")
+            ),
+            unittest.mock.patch.object(
+                scan_fsdp, "_orig_reduce_scatter_single", fake_fallback_rs
+            ),
+            unittest.mock.patch.object(
+                torch.ops, "tpu", fake_tpu_ns, create=True
+            ),
+        ):
+            # Aligned BF16: shard_shape=(32, 32, 1024) >= 1M elems, 32 % 8 == 0.
+            aligned = torch.empty(
+                32, 128, 1024, dtype=torch.bfloat16, device="meta"
+            )
+            out_native = scan_fsdp._movedim_reduce_scatter_tensor(
+                _FakeTpuTensor(aligned), "sum", 1, "g0"
+            )
+            self.assertEqual(tuple(out_native.shape), (32, 32, 1024))
+            self.assertEqual(
+                native_calls, [((32, 128, 1024), "sum", 1, 4, "g0")]
+            )
+            self.assertEqual(fallback_calls, [])
+
+            # Unaligned FP8: shard_shape=(32, 112, 1024) >= 1M elems, but
+            # 112 % 32 != 0 -> falls back to movedim + _orig_reduce_scatter_single.
+            unaligned_fp8 = torch.empty(
+                32, 448, 1024, dtype=torch.float8_e4m3fn, device="meta"
+            )
+            out_fb = scan_fsdp._movedim_reduce_scatter_tensor(
+                _FakeTpuTensor(unaligned_fp8), "sum", 1, "g0"
+            )
+            self.assertEqual(tuple(out_fb.shape), (32, 112, 1024))
+            self.assertEqual(len(native_calls), 1)
+            self.assertEqual(fallback_calls, [((448, 32, 1024), "sum", 0)])
 
     def test_mixed_precision_reduces_every_hop_in_reduce_dtype(self):
         # `param_dtype=bf16, reduce_dtype=f32`, with f32 and bf16 master

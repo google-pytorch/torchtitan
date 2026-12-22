@@ -13,6 +13,13 @@ Eager ops, the optimizer and loop-free pass-through modules have no such body.
 this to matching modules. A module the pass skips, or cannot reschedule (its own validation
 raises), keeps XLA's schedule.
 
+``compile.max_async_overlap_queues`` (see ``max_async_overlap_transform.AsyncPairFilter``)
+moves only the matching async collectives, widened to their whole hardware queue; all
+others keep XLA's positions. ``core=0`` moves only those pinned to SparseCore 0
+(``compile.dual_sc_collectives``' EP collectives), ``core=1`` only SparseCore 1's (its
+FSDP collectives). ``compile.max_async_overlap_move_dones=False`` hoists starts only and
+leaves every done in place. By default the pass moves every pair's start and done.
+
 The pass is a Python callback, so XLA takes the GIL for EVERY compile while it is registered.
 torch_tpu compiles on its own threads, while blocking calls such as a host-to-device copy hold the GIL
 on the main thread. A compile that starts while such a call is waiting therefore deadlocks:
@@ -56,6 +63,9 @@ def maybe_register(compile_config, trainer=None) -> None:
   # pylint: enable=g-import-not-at-top
 
   names = compile_config.max_async_overlap_modules
+  pair_filter = mao.AsyncPairFilter.parse(",".join(compile_config.max_async_overlap_queues))
+  move_dones = compile_config.max_async_overlap_move_dones
+  filtered = pair_filter is not None or not move_dones
   seen = []
 
   def transform(serialized: bytes) -> bytes | None:
@@ -66,10 +76,21 @@ def maybe_register(compile_config, trainer=None) -> None:
       return None
     seen.append(module.name)
     try:
-      results = mao.transform_module(module)
+      if filtered:
+        results = mao.transform_module(module, pair_filter=pair_filter, move_dones=move_dones)
+      else:
+        results = mao.transform_module(module)
     except mao.ScheduleTransformError as e:
       logger.warning("max_async_overlap %s: validation failed, schedule kept: %s", module.name, e)
       return None
+    if filtered:
+      for computation, _, result in results:
+        logger.info(
+            "max_async_overlap %s/%s: moved %d async pairs, kept %d in place"
+            " (queues=%s, move_dones=%d)",
+            module.name, computation, len(result.pairs), len(result.skipped_pairs),
+            ",".join(pair_filter.tokens) if pair_filter else "all", move_dones,
+        )
     logger.info(
         "max_async_overlap %s: rescheduled %d computations, %d async pairs",
         module.name, len(results), sum(len(r.pairs) for _, _, r in results),
@@ -83,8 +104,9 @@ def maybe_register(compile_config, trainer=None) -> None:
   jex_xla.register_hlo_module_transformation(
       transform, name=_NAME, stage=jex_xla.PipelineStage.POST_SCHEDULER, platforms="tpu",
   )
-  logger.info("max_async_overlap registered for modules %s until step 1 ends (watchdog %d s)",
-              names or "all", _WATCHDOG_S)
+  logger.info("max_async_overlap registered for modules %s, queues %s, move_dones=%d until"
+              " step 1 ends (watchdog %d s)", names or "all",
+              pair_filter.tokens if pair_filter else "all", move_dones, _WATCHDOG_S)
 
   if trainer is None:
     return

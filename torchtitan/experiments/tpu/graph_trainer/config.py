@@ -376,6 +376,16 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # With the above: only modules whose name contains one of these substrings.
   # Empty: every such module.
   max_async_overlap_modules: tuple[str, ...] = ()
+  # With the above: move only the async collectives matching one of these
+  # tokens (``max_async_overlap_transform.AsyncPairFilter``), widened to their
+  # whole hardware queue; the rest keep XLA's positions. ``core=0`` /
+  # ``core=1`` select the collectives pinned to SparseCore 0 / 1 (see
+  # ``dual_sc_collectives``); other tokens match a substring of the queue id
+  # or the start's HLO text. Empty: every async collective.
+  max_async_overlap_queues: tuple[str, ...] = ()
+  # With the above: False hoists async starts only and leaves every done
+  # where XLA scheduled it.
+  max_async_overlap_move_dones: bool = True
   # ``components`` to restore when ``enable`` is set; maintained by
   # ``sync_compile_components``, not a user option.
   enabled_components: Annotated[list[str] | None, tyro.conf.Suppress] = None

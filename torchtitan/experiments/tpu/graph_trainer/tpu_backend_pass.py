@@ -13,6 +13,7 @@ import contextlib
 import functools
 import logging
 import operator
+import os
 import threading
 import time
 import types
@@ -983,6 +984,12 @@ def construct_tpu_transform_passes(
         )
 
         passes.append(apply_fuse_tgmm_v2_dw_accum_pass)
+    if os.environ.get("TT_SCAN_FUSE_FP32_GRAD_ACCUM", "0") == "1":
+        from torchtitan.experiments.tpu.graph_trainer.passes.fuse_fp32_grad_accum import (
+            apply_scan_fuse_fp32_grad_accum_pass,
+        )
+
+        passes.append(apply_scan_fuse_fp32_grad_accum_pass)
     return passes
 
 

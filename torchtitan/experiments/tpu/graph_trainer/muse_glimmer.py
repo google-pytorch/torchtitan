@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 from torch import nn
 from torchtitan.config import TrainingConfig
-from torchtitan.distributed import ParallelDims
+from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.muse_glimmer.model import GraphTrainerMuseGlimmerModel
 from torchtitan.experiments.tpu import muse_glimmer as tpu_muse_glimmer
 from torchtitan.experiments.tpu.muse_glimmer.infra.parallelize import configure_muse_glimmer_simple_fsdp_shard_dims
@@ -40,13 +40,14 @@ class TpuGraphTrainerMuseGlimmerModel(GraphTrainerMuseGlimmerModel):
       self,
       *,
       training: TrainingConfig,
-      parallel_dims: ParallelDims,
+      parallelism_context: ParallelismContext,
       **kwargs,
   ) -> nn.Module:
+    assert parallelism_context is not None
     return parallelize_muse_glimmer(
         self,
         training=training,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         **kwargs,
     )
 
@@ -61,24 +62,25 @@ def parallelize_muse_glimmer(
     model: GraphTrainerMuseGlimmerModel,
     *,
     training: TrainingConfig,
-    parallel_dims: ParallelDims,
+    parallelism_context: ParallelismContext,
     **kwargs,
 ) -> nn.Module:
   """Applies the TPU uneven-vocab FSDP policy, then upstream's setup."""
+  assert parallelism_context is not None
   # Upstream's GraphTrainerMuseGlimmerModel.parallelize already rejects CP, and
   # the TPU model_registry only accepts text-only flavors. Upstream applies TP
   # through Module._parallelize (spmd_types), which this fork does not use and
   # which hangs on TPU (b/567185409); PP is not supported here.
-  if parallel_dims.tp_enabled or parallel_dims.pp_enabled:
+  if parallelism_context.tp_enabled or parallelism_context.pp_enabled:
     raise NotImplementedError(
         "TPU GraphTrainer Muse Glimmer supports SimpleFSDP/HSDP only; TP and"
         " PP are not supported."
     )
-  configure_muse_glimmer_simple_fsdp_shard_dims(model, parallel_dims)
+  configure_muse_glimmer_simple_fsdp_shard_dims(model, parallelism_context)
   return GraphTrainerMuseGlimmerModel.parallelize(
       model,
       training=training,
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       **kwargs,
   )
 

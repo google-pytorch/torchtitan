@@ -27,6 +27,10 @@ REMAT_REGION = "remat_region"
 
 # The Splash output and LSE that the attention backward reads.
 ATTENTION_INNER_ATTENTION = "attention.inner_attention"
+# DeepSeek-V3.2's packed top-k mask (``mask_bits``) that the MLA Splash
+# backward reads. Saving it lets backward skip re-running the indexer (score
+# einsum and top-k), at 1/8 of a bool mask's bytes.
+ATTENTION_INDEXER_MASK = "attention.indexer_mask"
 # Each MoE layer's routing: the router's top-k expert ids (upstream's
 # ``routing_decision`` region in ``TokenChoiceTopKRouter``) and the
 # expert-sort permutation that ``token_dispatcher.local_reorder`` computes from
@@ -48,6 +52,14 @@ MOE_EXPERT_COUNTS = "moe.expert_counts"
 # Each non-last layer's output in a scan body that runs several layers (a
 # hybrid model's period). `LayerStack` marks it; scan only.
 LAYER_OUTPUT = "layer_output"
+# The fused Conv1D + GatedDeltaNet forward kernel's output and VJP residuals
+# (`kernels/fused_gdn_op.py`). Saving them skips the forward kernel replay in
+# backward at the cost of keeping the residuals. Scan only.
+GATED_DELTA_CORE = "gated_delta.core"
+# The GatedDeltaNet input projections (q, k, v, z, a, b) in
+# `qwen3_5/gated_delta.py`. Weight accesses happen outside the region so an
+# FSDP all-gather is never tagged. Scan only.
+GATED_DELTA_IN_PROJ = "gated_delta.in_proj"
 
 
 def annotate_region(name: str) -> AbstractContextManager[None]:

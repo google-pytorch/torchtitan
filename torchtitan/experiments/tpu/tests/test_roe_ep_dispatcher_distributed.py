@@ -1128,12 +1128,12 @@ class TokenDispatcherTest(parameterized.TestCase):
         mesh = mock.Mock()
         mesh.device_type = "tpu"
         mesh.get_local_rank.return_value = 1
-        parallel_dims = mock.Mock()
-        parallel_dims.get_optional_mesh.side_effect = (
+        parallelism_context = mock.Mock()
+        parallelism_context.get_optional_mesh.side_effect = (
             lambda name: mesh if name == "ep" else None
         )
         with mock.patch("torchtitan.models.common.moe.RoutedExperts._parallelize"):
-            routed._parallelize(parallel_dims)
+            routed._parallelize(parallelism_context)
         assert "_ep_local_rank" in dict(routed.named_buffers())
         assert int(routed._ep_local_rank.item()) == 1
         assert routed.token_dispatcher.roe_zero_pad_tail is expected_zero_pad
@@ -1153,8 +1153,8 @@ class TokenDispatcherTest(parameterized.TestCase):
         mesh = mock.Mock()
         mesh.device_type = "cpu"
         mesh.get_local_rank.return_value = 0
-        parallel_dims = mock.Mock()
-        parallel_dims.get_optional_mesh.side_effect = (
+        parallelism_context = mock.Mock()
+        parallelism_context.get_optional_mesh.side_effect = (
             lambda name: mesh if name == "ep" else None
         )
         with mock.patch(
@@ -1162,10 +1162,10 @@ class TokenDispatcherTest(parameterized.TestCase):
         ) as parent_parallelize:
             if raises:
                 with self.assertRaisesRegex(ValueError, "ring_of_experts.*needs a TPU"):
-                    routed._parallelize(parallel_dims)
+                    routed._parallelize(parallelism_context)
                 parent_parallelize.assert_not_called()
             else:
-                routed._parallelize(parallel_dims)
+                routed._parallelize(parallelism_context)
                 parent_parallelize.assert_called_once()
 
     @parameterized.parameters(None, 1.5)
@@ -1182,12 +1182,12 @@ class TokenDispatcherTest(parameterized.TestCase):
         mesh = mock.Mock()
         mesh.device_type = "tpu"
         mesh.get_local_rank.return_value = 0
-        parallel_dims = mock.Mock()
-        parallel_dims.get_optional_mesh.side_effect = (
+        parallelism_context = mock.Mock()
+        parallelism_context.get_optional_mesh.side_effect = (
             lambda name: mesh if name == "ep" else None
         )
         with mock.patch("torchtitan.models.common.moe.RoutedExperts._parallelize"):
-            routed._parallelize(parallel_dims)
+            routed._parallelize(parallelism_context)
 
         # Off after parallelize: only a trainer that returns the counts from its
         # step turns them on, and only capacity-bounded layers have any.

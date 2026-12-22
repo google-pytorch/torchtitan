@@ -12,7 +12,7 @@ import torch
 from torch.distributed.tensor import DTensor, Replicate
 import torch.nn.functional as F
 from torchtitan.config import derive
-from torchtitan.distributed.parallel_dims import ParallelDims
+from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.common.attention import QKVLinear
 from torchtitan.config.transform import ModelConfigConverter
 from torchtitan.protocols.module import Module
@@ -142,14 +142,14 @@ class TpuPackedQKVLinear(Module):
     self.register_state_dict_post_hook(self._split_qkv_on_save)
     self.register_load_state_dict_pre_hook(self._merge_qkv_on_load)
 
-  def _parallelize(self, parallel_dims: ParallelDims) -> None:
-    if parallel_dims.tp > 1:
+  def _parallelize(self, parallelism_context: ParallelismContext) -> None:
+    if parallelism_context.tp > 1:
       raise ValueError(
           "TpuPackedQKVLinear supports TP=1 only; a global contiguous "
           "[Q; K; V] layout is incompatible with the existing Shard(0) "
           "tensor-parallel plan"
       )
-    super()._parallelize(parallel_dims)
+    super()._parallelize(parallelism_context)
 
   @spmd.local_map(
       out_types=(

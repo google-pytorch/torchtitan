@@ -640,7 +640,7 @@ def _bind_ep_load_stat_buffers(
 
 
 def _run_moe_pipelined_layers(
-    carry: torch.Tensor,
+    carry: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     args: tuple[Any, ...],
     templates: list[nn.Module],
     params_for_pos: Callable[[int], dict[str, torch.Tensor]],
@@ -649,17 +649,54 @@ def _run_moe_pipelined_layers(
     save_outputs: bool,
     kwargs: dict[str, Any] | None = None,
     collect_load_stats: bool = False,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    cross_layer: bool = False,
+    leading_size: int | None = None,
+) -> (
+    torch.Tensor
+    | tuple[torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+):
     """Model-agnostic 2-microbatch MoE pipelined execution over ``templates``.
 
     ``kwargs`` are the layers' keyword inputs (e.g. ``padding_mask``); like
     ``args``, per-token tensors among them are split per microbatch. When
     ``collect_load_stats`` is True, also returns the ``[n_recording, 2]``
     int32 ``[routed, balanced]`` max across microbatches/subchunks per layer.
+    When ``cross_layer`` is True (``TT_SCAN_MOE_CROSS_LAYER=1`` under pure-SC/TC
+    pipelining), ``carry`` is ``(h_a, prev_partial_b, prev_base_b)`` from the
+    previous scan iteration's last sublayer and the function returns the new
+    ``(h_a, partial_b, base_b)`` without flushing the last sublayer's MB1
+    combine reduce-scatter.
     """
     seq_len = plan.seq_len
-    leading_size = carry.shape[0]
-    h_a, h_b = _split_for_microbatches(carry, seq_len)
+    if cross_layer:
+        if not plan.pure_sc_tc:
+            raise ValueError(
+                "cross_layer=True requires pure_sc_tc MoE pipelining (mode=3)."
+            )
+        if collect_load_stats:
+            raise ValueError(
+                "cross_layer=True is not compatible with collect_load_stats."
+            )
+        h_a, prev_partial_b, prev_base_b = carry
+        if leading_size is None:
+            leading_size = h_a.shape[0] * 2
+        _, last_routed = plan.routed_specs[-1]
+        prev_base_2d = prev_base_b.reshape(-1, prev_base_b.shape[-1])
+        pending_b = (
+            last_routed,
+            None,
+            prev_partial_b,
+            None,
+            prev_base_2d,
+            prev_base_b,
+        )
+        h_b = prev_base_b
+    else:
+        if leading_size is None:
+            leading_size = carry.shape[0]
+        h_a, h_b = _split_for_microbatches(carry, seq_len)
+        pending_b = None
     args_a, args_b = [], []
     for a in args:
         aa, ab = _split_pipeline_arg(a, seq_len, leading_size)
@@ -671,7 +708,6 @@ def _run_moe_pipelined_layers(
             value, seq_len, leading_size
         )
 
-    pending_b = None
     layer_stats: list[torch.Tensor] = []
     for position, template in enumerate(templates):
         layer_params = params_for_pos(position)
@@ -886,6 +922,25 @@ def _run_moe_pipelined_layers(
                 )
             )
         pending_b = (routed, None, routed_out_b, disp_b[2], normed_b, base_b)
+
+    if cross_layer:
+        assert pending_b is not None
+        _, _, partial_b_last, _, _, base_b_last = pending_b
+        if partial_b_last is None or isinstance(partial_b_last, tuple):
+            raise ValueError(
+                "TT_SCAN_MOE_CROSS_LAYER=1 requires a plain tensor partial_b "
+                "from ep_gather_experts_reduce_stage (got None or tuple)."
+            )
+        if (
+            partial_b_last.shape != prev_partial_b.shape
+            or partial_b_last.dtype != prev_partial_b.dtype
+        ):
+            raise ValueError(
+                "TT_SCAN_MOE_CROSS_LAYER=1 carry shape/dtype mismatch: "
+                f"expected ({tuple(prev_partial_b.shape)}, {prev_partial_b.dtype}), "
+                f"got ({tuple(partial_b_last.shape)}, {partial_b_last.dtype})"
+            )
+        return (h_a, partial_b_last, base_b_last)
 
     if pending_b is not None:
         (
@@ -1947,6 +2002,113 @@ class LayerStack:
         for _, name, key in self.entries:
             param = self.holder_of(name)._parameters[key]
             xs[key] = param.to_local() if isinstance(param, DTensor) else param
+
+        want_cross_layer = (
+            os.environ.get("TT_SCAN_MOE_CROSS_LAYER", "0") == "1"
+        )
+        use_cross_layer = (
+            want_cross_layer
+            and use_scan
+            and moe_pipeline_plan is not None
+            and moe_pipeline_plan.pure_sc_tc
+            and not prequant
+            and self.n_rows >= 2
+        )
+        if want_cross_layer and not use_cross_layer and moe_pipeline_plan is not None:
+            reasons = []
+            if not use_scan:
+                reasons.append("use_scan=False")
+            if not moe_pipeline_plan.pure_sc_tc:
+                reasons.append("not mode=3 pure_sc_tc")
+            if prequant:
+                reasons.append("prequantized FP8 weights active")
+            if self.n_rows < 2:
+                reasons.append(f"n_rows={self.n_rows} < 2")
+            logger.warning(
+                "LayerStack (periodic): TT_SCAN_MOE_CROSS_LAYER=1 inactive (%s); "
+                "falling back to standard periodic scan",
+                ", ".join(reasons),
+            )
+        if use_cross_layer:
+            if has_load_stats:
+                raise ValueError(
+                    "TT_SCAN_MOE_CROSS_LAYER=1 is not compatible with "
+                    "log_required_ep_capacity_factor (EP load stats); "
+                    "disable log_required_ep_capacity_factor or "
+                    "TT_SCAN_MOE_CROSS_LAYER."
+                )
+            if LAYER_OUTPUT not in save_regions:
+                raise ValueError(
+                    "TT_SCAN_MOE_CROSS_LAYER=1 requires 'layer_output' in "
+                    "compile.save_regions so backward does not save carried "
+                    "partial_b tensors in HBM."
+                )
+            seq_len = moe_pipeline_plan.seq_len
+            leading_size = h.shape[0]
+            h_a0, h_b0 = _split_for_microbatches(h, seq_len)
+            _, last_routed = moe_pipeline_plan.routed_specs[-1]
+            partial_shape = _roe_partial_shape(last_routed, h_b0)
+            if h_b0.requires_grad:
+                zeros_partial = _DifferentiableZero.apply(h_b0, partial_shape)
+            else:
+                zeros_partial = h_b0.new_zeros(partial_shape)
+
+            def cross_layer_periodic_scan_body(carry, slices):
+                gathered = {
+                    key: gather_slice(slices[key], self.fsdp_plan.get(key))
+                    for key in slices
+                }
+
+                def _params_for_pos(position: int) -> dict[str, torch.Tensor]:
+                    return {
+                        name: (
+                            gathered[key].view(layer_shapes[key])
+                            if key in layer_shapes
+                            else gathered[key]
+                        )
+                        for name, key in by_position[position]
+                    }
+
+                next_carry = _run_moe_pipelined_layers(
+                    carry,
+                    args,
+                    templates,
+                    _params_for_pos,
+                    moe_pipeline_plan,
+                    save_outputs=save_outputs,
+                    kwargs=kwargs,
+                    collect_load_stats=False,
+                    cross_layer=True,
+                    leading_size=leading_size,
+                )
+                return next_carry, next_carry[0].new_zeros(())
+
+            logger.info(
+                "LayerStack (periodic): cross-layer 2-MB MoE scan carry active "
+                "(n_rows=%d, period=%d, partial_shape=%s, dtype=%s, barriers=%d)",
+                self.n_rows,
+                self.period,
+                partial_shape,
+                h_b0.dtype,
+                moe_pipeline_plan.barriers,
+            )
+            with _scan_spmd_mesh_window():
+                (h_a_last, partial_b_last, base_b_last), _ = (
+                    _call_scan_with_remat_policy(
+                        cross_layer_periodic_scan_body,
+                        (h_a0, zeros_partial, h_b0),
+                        xs,
+                        frozenset(save_regions),
+                        require_all=require_all_save_regions,
+                        saved_out=saved_regions_out,
+                    )
+                )
+                base_b_2d = base_b_last.reshape(-1, base_b_last.shape[-1])
+                comb_b_last = last_routed.ep_combine_rs_stage(
+                    partial_b_last, base_b_2d
+                )
+                h_b_last = base_b_last + comb_b_last.reshape_as(base_b_last)
+            return _merge_microbatches(h_a_last, h_b_last, seq_len)
 
         def scan_body(carry, slices):
             gathered = {

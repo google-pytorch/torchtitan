@@ -24,7 +24,7 @@ from torch._higher_order_ops.scan import scan_op, ScanAutogradImpl
 from torch.distributed.tensor import DTensor, Shard
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
-from torchtitan.components.optimizer.optimizer import (
+from torchtitan.components.optim.optimizer import (
     default_adamw,
     OptimizersContainer,
     register_moe_load_balancing_hook,
@@ -56,14 +56,16 @@ from torchtitan.experiments.tpu.components import scan_backward_patch  # noqa: F
 from torchtitan.experiments.tpu.components.layer_loop import tpu_model_class
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 from torchtitan.experiments.tpu.deepseek_v32 import deepseekv32_configs as tpu_deepseekv32_configs
+from torchtitan.experiments.tpu.deepseek_v32.model import IndexerLoss
 from torchtitan.experiments.tpu import qwen3_5 as tpu_qwen3_5
-from torchtitan.models import qwen3 as qwen3_models
+from torchtitan.models.qwen3 import flavors as qwen3_models
 from torchtitan.models.common import CosSinRoPE
 from torchtitan.models.common.attention import segment_ids_from_positions
+from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.config_utils import make_aux_loss_config
-from torchtitan.models.deepseek_v3 import model_registry as deepseek_v3_registry
-from torchtitan.models.llama3 import model_registry
-from torchtitan.models.qwen3 import model_registry as qwen3_registry
+from torchtitan.models.deepseek_v3 import build_model_config as deepseek_v3_registry
+from torchtitan.models.llama3 import build_model_config as model_registry
+from torchtitan.models.qwen3 import build_model_config as qwen3_registry
 
 
 SEQ_LEN = 32
@@ -128,7 +130,6 @@ def _moe_config(num_experts: int):
         top_k=2,
         load_balance_coeff=None,
         attn_backend="sdpa",
-        moe_comm_backend="standard",
         rope=CosSinRoPE.Config(
             dim=128, max_context_length=SEQ_LEN, theta=1000000.0
         ),
@@ -1328,6 +1329,57 @@ class TestDeepSeekV32(TestDeepSeekV3):
             self.skipTest("testmodel_v32 has no MTP layers; TestDeepSeekV3 covers MTP")
         config = copy.deepcopy(tpu_deepseekv32_configs["testmodel_v32"])
         return self._route_as_recipes(config, load_balance_coeff)
+
+    def test_indexer_loss_is_refused(self):
+        """The KL loss logs through a buffer, which a scan body cannot write."""
+        config = self._config()
+        for layer in config.layers:
+            layer.attention = dataclasses.replace(
+                layer.attention, indexer_loss=IndexerLoss.Config(coeff=1.0)
+            )
+        with self.assertRaisesRegex(ValueError, r"\['IndexerLoss'\].*indexer_loss=None"):
+            _build(
+                stacked=True,
+                scan=True,
+                config=config,
+                segment_lengths=self._segment_lengths(config),
+            )
+
+    # The class decorator of TestDeepSeekV3 patches only the methods defined
+    # there, not this subclass's.
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_unlogged_indexer_loss_scans(self):
+        """With ``log_metric=False`` the KL loss scans, and its indexer
+        gradients match the unstacked loop's."""
+        AuxLoss.set_step_denominator(torch.tensor(float(TOKENS)))
+        self.addCleanup(AuxLoss.set_step_denominator, None)
+        loss = IndexerLoss.Config(coeff=1.0, sparse=True, log_metric=False)
+
+        def config_with_loss():
+            config = self._config()
+            for layer in config.layers:
+                layer.attention = dataclasses.replace(
+                    layer.attention, indexer_loss=loss
+                )
+            return config
+
+        config = config_with_loss()
+        lengths = self._segment_lengths(config)
+        plain = _build(stacked=False, config=config)
+        scanned = _build(
+            stacked=True, scan=True, config=config_with_loss(),
+            segment_lengths=lengths,
+        )
+        scanned.load_state_dict(copy.deepcopy(plain.state_dict()))
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+        outputs = [model(tokens) for model in (plain, scanned)]
+        for output in outputs:
+            output.sum().backward()
+        indexer_grads = [
+            p.grad for n, p in plain.named_parameters() if ".indexer." in n
+        ]
+        self.assertTrue(all(g.any() for g in indexer_grads), "the KL did not run")
+        self._assert_output_and_grads_match(plain, scanned, outputs, lengths)
 
 
 @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")

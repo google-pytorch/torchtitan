@@ -19,9 +19,14 @@ import torch
 from torchtitan.config import derive, override
 from torchtitan.experiments.tpu.components.router import (
     TpuDeepSeekV3Router,
+    TpuRoundRobinTokenChoiceTopKRouter,
     TpuTokenChoiceTopKRouter,
 )
-from torchtitan.models.common.moe import MoE, TokenChoiceTopKRouter
+from torchtitan.models.common.moe import (
+    MoE,
+    RoundRobinTokenChoiceTopKRouter,
+    TokenChoiceTopKRouter,
+)
 from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
 
 logger = logging.getLogger(__name__)
@@ -99,11 +104,37 @@ class TpuDiscardedTokenCounterTpuDeepSeekV3Router(
     pass
 
 
+class TpuDiscardedTokenCounterRoundRobinRouter(
+    _DiscardedTokenCounterMixin, RoundRobinTokenChoiceTopKRouter
+):
+  """``RoundRobinTokenChoiceTopKRouter`` that discards its token counter."""
+
+  @dataclass(kw_only=True, slots=True)
+  class Config(RoundRobinTokenChoiceTopKRouter.Config):
+    pass
+
+
+class TpuDiscardedTokenCounterTpuRoundRobinRouter(
+    _DiscardedTokenCounterMixin, TpuRoundRobinTokenChoiceTopKRouter
+):
+  """``TpuRoundRobinTokenChoiceTopKRouter`` that discards its token counter."""
+
+  @dataclass(kw_only=True, slots=True)
+  class Config(TpuRoundRobinTokenChoiceTopKRouter.Config):
+    pass
+
+
 # Router config type -> its counter-discarding replacement. Exact types only: a
 # subclass may read the counter or change how it is written.
 _DISCARDING_ROUTER_CONFIGS = {
     TokenChoiceTopKRouter.Config: TpuDiscardedTokenCounterRouter.Config,
     TpuTokenChoiceTopKRouter.Config: TpuDiscardedTokenCounterTpuRouter.Config,
+    RoundRobinTokenChoiceTopKRouter.Config: (
+        TpuDiscardedTokenCounterRoundRobinRouter.Config
+    ),
+    TpuRoundRobinTokenChoiceTopKRouter.Config: (
+        TpuDiscardedTokenCounterTpuRoundRobinRouter.Config
+    ),
     DeepSeekV3Router.Config: TpuDiscardedTokenCounterDeepSeekV3Router.Config,
     TpuDeepSeekV3Router.Config: (
         TpuDiscardedTokenCounterTpuDeepSeekV3Router.Config
@@ -158,8 +189,10 @@ def tpu_discarded_token_counter(
 __all__ = [
     "TpuDiscardedTokenCounterDeepSeekV3Router",
     "TpuDiscardedTokenCounterMoE",
+    "TpuDiscardedTokenCounterRoundRobinRouter",
     "TpuDiscardedTokenCounterRouter",
     "TpuDiscardedTokenCounterTpuDeepSeekV3Router",
+    "TpuDiscardedTokenCounterTpuRoundRobinRouter",
     "TpuDiscardedTokenCounterTpuRouter",
     "tpu_discarded_token_counter",
 ]

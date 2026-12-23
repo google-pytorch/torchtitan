@@ -2162,6 +2162,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
             (splash.sa_block_q, splash.sa_block_kv, splash.sa_block_kv_compute),
             (128, 512, 512),
         )
+        self.assertTrue(splash.use_transposed_bwd)
 
   def test_235b_4x4x4_reduce_scatter_policy(self) -> None:
     config = qwen3_moe_235b_fsdp_activation_offload_4x4x4()

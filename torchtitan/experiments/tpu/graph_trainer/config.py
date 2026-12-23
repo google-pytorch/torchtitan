@@ -384,6 +384,14 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   dual_sc_collectives: DualSparseCoreConfig = field(
       default_factory=DualSparseCoreConfig
   )
+  # During step 1, run Lineage's max-async-overlap XLA post-scheduler pass
+  # (``graph_trainer/mlir_passes/post_sched_pass.py``) on each step module with
+  # a loop issuing async collectives: it moves each async start as early and
+  # each done as late as the schedule allows.
+  max_async_overlap: bool = False
+  # With the above: only modules whose name contains one of these substrings.
+  # Empty: every such module.
+  max_async_overlap_modules: tuple[str, ...] = ()
   # ``components`` to restore when ``enable`` is set; maintained by
   # ``sync_compile_components``, not a user option.
   enabled_components: Annotated[list[str] | None, tyro.conf.Suppress] = None

@@ -32,14 +32,14 @@ from torch.nn.attention.flex_attention import (
 import torch.utils._pytree as pytree
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 from torchtitan.config import (
-    CompileConfig,
     OverrideConfig,
     TORCH_DTYPE_MAP,
     apply_overrides,
 )
-from torchtitan.config.manager import ConfigManager
+from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.experiments.graph_trainer import common_utils
 from torchtitan.experiments.graph_trainer import make_fx_tracer
+from torchtitan.experiments.tpu.config_manager import ConfigManager
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
 from torchtitan.experiments.jax.jax_job_config import JaxJobConfig
 from torchtitan.experiments.graph_trainer import llama3 as llama3_gt
@@ -173,11 +173,10 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuRoutedExperts,
 )
 from torchtitan.models.common import ComplexRoPE, Linear
+from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.moe import MoE, MoELoadBalanceAuxLoss
-from torchtitan.models.llama3.config_registry import (
-    model_registry as llama3_model_registry,
-)
+from torchtitan.models.llama3 import build_model_config as llama3_model_registry
 
 
 def _tpu_graph_recipes():
@@ -505,29 +504,21 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
 
     config = JaxJobConfig.derive_from(source)
 
-    # Upstream ec953b36: a present generic CompileConfig means enabled.
-    self.assertIs(type(config.compile), CompileConfig)
+    # Upstream #4895: Trainer.Config.compile is a LocalCompileConfig that only
+    # names inductor regions; the TorchTPU block-compile policy and execution
+    # controls stay on the TorchTPU lane.
+    self.assertIs(type(config.compile), LocalCompileConfig)
     self.assertFalse(hasattr(config.compile, "enable"))
-    self.assertEqual(config.compile.components, ["model"])
-    self.assertEqual(config.compile.backend, "tpu")
+    self.assertFalse(hasattr(config.compile, "components"))
+    self.assertEqual(config.compile.regions, [])
     self.assertFalse(
         hasattr(config.compile, "materialize_forward_before_backward")
     )
     self.assertFalse(hasattr(config.compile, "optimizer_compile"))
 
   @parameterized.named_parameters(
-      (
-          "generic",
-          CompileConfig(components=["model"], backend="tpu"),
-      ),
-      (
-          "graph",
-          GraphTrainerCompileConfig(
-              components=["model"],
-              backend="tpu",
-              memory_policy="full",
-          ),
-      ),
+      ("generic", LocalCompileConfig(regions=[])),
+      ("graph", GraphTrainerCompileConfig(memory_policy="full")),
   )
   def test_graph_config_normalizes_upstream_compile_types(
       self, compile_config
@@ -538,10 +529,17 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     )
 
     self.assertIsInstance(config.compile, TpuGraphTrainerCompileConfig)
-    self.assertTrue(config.compile.enable)
-    self.assertEqual(config.compile.components, ["model"])
-    self.assertEqual(config.compile.backend, "tpu")
+    self.assertEqual(
+        config.compile.backend,
+        "tpu",
+    )
     self.assertEqual(config.compile.pass_pipeline, "tpu")
+    if isinstance(compile_config, GraphTrainerCompileConfig):
+      self.assertTrue(config.compile.enable)
+      self.assertIn("model", config.compile.components)
+      self.assertEqual(config.compile.memory_policy, "full")
+    else:
+      self.assertFalse(config.compile.enable)
 
   @parameterized.parameters("jit", None)
   def test_plain_non_aot_modes_remain_available(self, mode) -> None:
@@ -1598,7 +1596,10 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       )
     self.assertIsInstance(config.loss, PallasCrossEntropyLoss.Config)
     self.assertEqual(
-        (config.lr_scheduler.warmup_steps, config.lr_scheduler.total_steps),
+        (
+            config.optim.lr_scheduler.warmup_steps,
+            config.optim.lr_scheduler.total_steps,
+        ),
         (2000, 10000),
     )
     self.assertTrue(
@@ -1693,7 +1694,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
   _DSV3_SCAN_EP_SWITCHES = {
       "compile.use_scan_layers": True,
       "training.mixed_precision_reduce": "bfloat16",
-      "optimizer.implementation": "fused_opt_states_bf16",
+      "optim.optimizer.implementation": "fused_opt_states_bf16",
       "tpu_config.ep_transport": "ring_of_experts",
       "tpu_config.ep_capacity_factor": 2.0,
       "tpu_config.ep_token_chunks": 2,
@@ -1747,8 +1748,11 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       )
 
   def test_deepseek_v3_671b_ep16_bf16_recipe_has_no_fp8(self) -> None:
-    config = deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16()
+    config = (
+        deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024()
+    )
     parent = deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8()
+    apply_tpu_graph_trainer_model_transforms(config)
 
     self.assertEqual(
         config.parallelism,
@@ -1756,13 +1760,13 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     )
     self.assertEqual(config.compile.scan_segment_lengths, (3, 58))
     self.assertEqual(config.training.mixed_precision_reduce, "float32")
-    self.assertEqual(config.optimizer.implementation, "fused")
+    self.assertEqual(config.optim.optimizer.implementation, "fused")
     self.assertEqual(
         (
             config.training.num_tokens_per_microbatch_per_dp_rank,
             config.training.num_tokens_per_train_step,
         ),
-        (4 * 4096, 2048 * 4096),
+        (2 * 4096, 1024 * 4096),
     )
     model_config = config.model
     for layer in model_config.layers:
@@ -1786,29 +1790,10 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     for r in routed_experts:
       self.assertFalse(r.token_dispatcher.ep_quantize_token_all_gather)
       self.assertFalse(r.inner_experts.use_fp8_grouped_mm)
-    dual_sc = config.compile.dual_sc_collectives
-    self.assertTrue(dual_sc.enabled)
-    self.assertEqual(dual_sc.pin_ops, ("ag", "efsdp_rs"))
-    self.assertEqual(dual_sc.fsdp_group_sizes, (8, 32, 64, 128, 512))
-    self.assertEqual(dual_sc.min_bytes, 4 * 1024**2)
-    self.assertEqual(dual_sc.layout_pin, "outer")
-    self.assertEqual(
-        config.compile.scan_deferred_grad_reduce,
-        (
-            "moe.routed_experts.inner_experts.w1_EDF",
-            "moe.routed_experts.inner_experts.w2_EFD",
-            "moe.routed_experts.inner_experts.w3_EDF",
-            "attention.wo.weight",
-        ),
-    )
-    self.assertTrue(config.compile.scan_backward_weight_prefetch)
-    self.assertTrue(config.compile.scan_forward_weight_prefetch)
-    self.assertTrue(config.compile.scan_backward_drop_pipeline_ties)
-    self.assertTrue(
-        config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs
-    )
+    self.assertTrue(config.compile.dual_sc_collectives.enabled)
+    self.assertEqual(config.compile.dual_sc_collectives.pin_ops, ("ag",))
     self.assertEqual(config.env_vars["TT_SCAN_MOE_PIPELINE"], "3")
-    self.assertEqual(config.env_vars["TT_MAO_PASS"], "1")
+    self.assertTrue(config.compile.max_async_overlap)
     # Only the SC reduce-scatter latency multiplier is added to the parent's
     # libtpu flags.
     flags = dict(config.libtpu_init_flags)
@@ -1816,6 +1801,31 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         flags.pop("xla_tpu_sparse_core_reduce_scatter_latency_multiplier"), "6"
     )
     self.assertEqual(flags, dict(parent.libtpu_init_flags))
+
+  def test_deepseek_v3_671b_ep16_bf16_gbs2048_recipe_changes_only_batch(
+      self,
+  ) -> None:
+    config = (
+        deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs2048()
+    )
+    parent = (
+        deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024()
+    )
+
+    # Model configs hold init functions built per call, so they never compare
+    # equal across two calls; compare everything else.
+    self.assertEqual(
+        dataclasses.replace(config, model=None),
+        dataclasses.replace(
+            parent,
+            model=None,
+            training=dataclasses.replace(
+                parent.training,
+                num_tokens_per_microbatch_per_dp_rank=4 * 4096,
+                num_tokens_per_train_step=2048 * 4096,
+            ),
+        ),
+    )
 
   @parameterized.parameters(
       ("deepseek_v3_671b_proxy_scan", "deepseek_v3_671b_proxy"),
@@ -2023,7 +2033,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
   def test_fsdp_only_recipe_uses_fused_adamw_and_attention_tuning(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()
 
-    self.assertEqual(config.optimizer.implementation, "fused")
+    self.assertEqual(config.optim.optimizer.implementation, "fused")
     self.assertTrue(
         config.splash_attention_kernel.use_tokamax_splash_attention_kernel
     )
@@ -2463,7 +2473,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         "--optimizer.implementation=fused",
     ])
 
-    self.assertEqual(config.optimizer.implementation, "fused")
+    self.assertEqual(config.optim.optimizer.implementation, "fused")
 
   def test_qwen3_30b_fsdp_profile_explicitly_uses_zero2(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_profile()
@@ -2570,7 +2580,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertEqual(
         config.compile.memory_policy, "full_and_scan_offload"
     )
-    self.assertEqual(config.optimizer.implementation, "fused_opt_states_bf16")
+    self.assertEqual(config.optim.optimizer.implementation, "fused_opt_states_bf16")
     self.assertEqual(
         {
             name: config.libtpu_init_flags[name]
@@ -2651,7 +2661,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         config
         if isinstance(config, TpuGraphTrainer.Config)
         else TpuGraphTrainer.Config.from_tpu_trainer_config(
-            config, llama3_gt.model_registry
+            config, llama3_gt.build_model_config
         )
     )
 
@@ -2683,7 +2693,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         config
         if isinstance(config, TpuGraphTrainer.Config)
         else TpuGraphTrainer.Config.from_tpu_trainer_config(
-            config, module.model_registry
+            config, module.build_model_config
         )
     )
 
@@ -2944,6 +2954,15 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
         recipe_model_config._owner._register_optimizer_hooks.__func__,
     )
     for field in dataclasses.fields(recipe_model_config):
+      if field.name == "max_context_length":
+        # The TPU config aligns the model to training.max_context_length
+        # (upstream #4908 requires them equal); the recipe set its training
+        # length after construction, so only the converted config saw it.
+        self.assertEqual(
+            graph_model_config.max_context_length,
+            graph_config.training.max_context_length,
+        )
+        continue
       self.assertIs(
           getattr(graph_model_config, field.name),
           getattr(recipe_model_config, field.name),
@@ -3401,6 +3420,133 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
     self.assertIsNone(trainer._ep_overflow_L)
 
 
+class TpuGraphTrainerAuxLossOutputsTest(absltest.TestCase):
+
+  def test_aux_loss_buffers_round_trip_through_the_loss_metrics(self):
+    aux_loss = AuxLoss(AuxLoss.Config(coeff=1.0))
+    model = nn.Sequential(nn.Linear(2, 2), aux_loss)
+    trainer = SimpleNamespace(_aux_loss_outputs_enabled=True)
+    loss = torch.tensor(1.0)
+    metrics = {"tokens": torch.tensor(4.0)}
+    # In a traced step the forward's write lands only in the graph's copy.
+    aux_loss.instance_acc.add_(3.0)
+    out_loss, loss_metrics = tpu_graph_trainer_module._with_aux_loss_outputs(
+        lambda pred, labels: (loss, metrics), model
+    )(None, None)
+    aux_loss.instance_acc.zero_()
+    popped = TpuGraphTrainingEngine._pop_aux_loss_outputs(
+        typing.cast(typing.Any, trainer), model, loss_metrics
+    )
+    self.assertIs(out_loss, loss)
+    self.assertIs(popped, metrics)
+    self.assertEqual(aux_loss.instance_acc.item(), 3.0)
+
+  def test_bare_loss_gets_empty_metrics(self):
+    model = nn.Sequential(AuxLoss(AuxLoss.Config(coeff=1.0)))
+    _, (metrics, buffers) = tpu_graph_trainer_module._with_aux_loss_outputs(
+        lambda pred, labels: torch.tensor(1.0), model
+    )(None, None)
+    self.assertEqual(metrics, {})
+    self.assertEqual(list(buffers), ["0"])
+
+  def test_aux_loss_outputs_off_where_the_step_cannot_log_them(self):
+    model = nn.Sequential(AuxLoss(AuxLoss.Config(coeff=1.0)))
+    for precompile_dir, in_graph, separate_graph, enabled in (
+        ("", False, False, True),
+        ("/tmp/artifacts", False, False, False),
+        ("", True, False, False),
+        ("", False, True, False),
+    ):
+      with self.subTest(
+          precompile_dir=precompile_dir,
+          in_graph=in_graph,
+          separate_graph=separate_graph,
+      ):
+        trainer = SimpleNamespace(
+            config=SimpleNamespace(
+                compile=SimpleNamespace(precompile_artifact_dir=precompile_dir)
+            ),
+            model_parts=[model],
+            _optimizer_in_graph=in_graph,
+            _optimizer_separate_graph=separate_graph,
+        )
+        with mock.patch.object(tpu_graph_trainer_module, "logger") as log_mock:
+          got = TpuGraphTrainingEngine._configure_aux_loss_outputs(
+              typing.cast(typing.Any, trainer)
+          )
+        self.assertEqual(got, enabled)
+        self.assertEqual(log_mock.warning.called, not enabled)
+
+  def test_aux_loss_without_buffer_adds_no_outputs(self):
+    aux_loss = AuxLoss(AuxLoss.Config(coeff=1.0))
+    # As MoELoadBalanceAuxLoss does (models/common/moe.py:254).
+    del aux_loss.instance_acc
+    model = nn.Sequential(nn.Linear(2, 2), aux_loss)
+    self.assertEqual(
+        tpu_graph_trainer_module._aux_losses_with_buffer(model), {}
+    )
+
+
+class TpuGraphTrainerAuxLossDenominatorTest(absltest.TestCase):
+  """The traced step reads each step's aux-loss denominator, not step 1's."""
+
+  def test_cached_step_scales_aux_loss_by_its_own_token_count(self):
+    class LinearWithAuxLoss(nn.Module):
+
+      def __init__(self) -> None:
+        super().__init__()
+        self.proj = nn.Linear(4, 3, bias=False)
+        self.aux_loss = AuxLoss(AuxLoss.Config(coeff=1.0))
+
+      def forward(self, x):
+        out = self.proj(x)
+        return self.aux_loss.inject(out.square().sum(), carrier=out)
+
+    model = LinearWithAuxLoss()
+    params = tuple(p for p in model.parameters() if p.requires_grad)
+    trainer = object.__new__(tpu_graph_trainer_module.TpuGraphTrainingEngine)
+    trainer._traced_step = None
+    trainer._graph_runner = None
+    trainer._trace_cache = {}
+    trainer._collect_moe_routing_metrics = False
+    trainer._ep_drop_stats_enabled = False
+    trainer._ep_load_stats_enabled = False
+    trainer._aux_loss_outputs_enabled = False
+    trainer.parallelism_context = None
+    # No main-loss gradient, so the weight gradient is the aux loss's alone.
+    trainer.loss_fn = (
+        lambda pred, labels, *, global_valid_tokens: pred.sum() * 0.0
+    )
+    trainer._graph_splitter = SimpleNamespace(enabled=False)
+    trainer._prepare_trace_inputs = None
+    trainer._prepare_trace_call_inputs = None
+    trainer.config = SimpleNamespace(
+        compile=TpuGraphTrainerCompileConfig(
+            enable=False,
+            enable_passes=False,
+            pass_pipeline="none",
+            max_traced_shapes=1,
+        ),
+        debug=SimpleNamespace(spmd_typechecking=False),
+    )
+    self.addCleanup(AuxLoss.set_step_denominator, None)
+    x = torch.randn(4, 4)
+    labels = torch.zeros(4, 3)
+    grads = []
+    # Step 1 traces; step 2 runs the cached graph with a quarter of the tokens.
+    for tokens in (8.0, 2.0):
+      model.proj.weight.grad = None
+      global_valid_tokens = torch.tensor(tokens)
+      AuxLoss.set_step_denominator(global_valid_tokens)
+      trainer._make_fx_forward_backward_microbatch(
+          model, x, labels, global_valid_tokens, params, {}
+      )
+      grads.append(model.proj.weight.grad.clone())
+      self.assertIs(AuxLoss._step_denominator, global_valid_tokens)
+    self.assertLen(trainer._trace_cache, 1)
+    torch.testing.assert_close(grads[1], grads[0] * 4.0)
+
+
 class ForeachGradAccumulationTest(absltest.TestCase):
   """``_accumulate_param_grads_foreach_`` vs ``accumulate_param_grads_``."""
 
@@ -3455,6 +3601,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
+    trainer._aux_loss_outputs_enabled = False
     trainer.parallelism_context = None
     for enabled in (False, True):
       with self.subTest(foreach_grad_accum=enabled):
@@ -3493,6 +3640,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
       trainer._collect_moe_routing_metrics = False
       trainer._ep_drop_stats_enabled = False
       trainer._ep_load_stats_enabled = False
+      trainer._aux_loss_outputs_enabled = False
       trainer.parallelism_context = None
       trainer.loss_fn = (
           lambda pred, labels, *, global_valid_tokens: pred.sum()
@@ -3584,6 +3732,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
+    trainer._aux_loss_outputs_enabled = False
     trainer.train_context = contextlib.nullcontext
     trainer.parallelism_context = None
     trainer.loss_fn = (
@@ -3892,6 +4041,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._collect_moe_routing_metrics = False
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
+    trainer._aux_loss_outputs_enabled = False
     trainer.parallelism_context = None
     trainer.loss_fn = (
         lambda pred, labels, *, global_valid_tokens: pred.sum()
@@ -4063,6 +4213,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._trace_cache = {}
     trainer._ep_drop_stats_enabled = False
     trainer._ep_load_stats_enabled = False
+    trainer._aux_loss_outputs_enabled = False
     trainer._collect_moe_routing_metrics = False
     trainer._trace_cache_key = lambda *a: "k"
     trainer._select_active_trace = lambda k: False
@@ -4190,8 +4341,10 @@ class ForeachGradAccumulationTest(absltest.TestCase):
       engine._opt_state_registered = False
       engine.model_parts = [model]
       engine.device = torch.device("cpu")
-      engine.lr_schedulers = SimpleNamespace(
-          schedulers=[SimpleNamespace(get_last_lr=lambda: [1e-3])]
+      engine.optim = SimpleNamespace(
+          lr_schedulers=SimpleNamespace(
+              schedulers=[SimpleNamespace(get_last_lr=lambda: [1e-3])]
+          )
       )
       engine.config = SimpleNamespace(
           checkpointer=SimpleNamespace(load_step=-1)

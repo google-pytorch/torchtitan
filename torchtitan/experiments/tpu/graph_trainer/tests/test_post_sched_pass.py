@@ -1,40 +1,42 @@
-import os
 from unittest import mock
 
 from absl.testing import absltest
 import jax.extend.xla as jex_xla
 
-from torchtitan.experiments.tpu.graph_trainer import (
+from torchtitan.experiments.tpu.graph_trainer.config import (
+    TpuGraphTrainerCompileConfig,
+)
+from torchtitan.experiments.tpu.graph_trainer.mlir_passes import (
     max_async_overlap_transform as mao,
 )
-from torchtitan.experiments.tpu.graph_trainer import post_sched_pass
+from torchtitan.experiments.tpu.graph_trainer.mlir_passes import post_sched_pass
 
 
 class MaybeRegisterTest(absltest.TestCase):
 
-  def _register(self, env):
-    with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+  def _register(self, **compile_fields):
+    compile_config = TpuGraphTrainerCompileConfig(**compile_fields)
+    with mock.patch.object(
         jex_xla, "register_hlo_module_transformation"
     ) as register:
-      post_sched_pass.maybe_register()
+      post_sched_pass.maybe_register(compile_config)
     return register
 
   def test_off_by_default(self):
-    with mock.patch.dict(os.environ):
-      os.environ.pop("TT_MAO_PASS", None)
-      register = self._register({})
+    register = self._register()
     register.assert_not_called()
 
   def test_on_registers_post_scheduler_transform_for_tpu(self):
-    register = self._register({"TT_MAO_PASS": "1"})
+    register = self._register(max_async_overlap=True)
     register.assert_called_once()
     kwargs = register.call_args.kwargs
     self.assertEqual(kwargs["stage"], jex_xla.PipelineStage.POST_SCHEDULER)
     self.assertEqual(kwargs["platforms"], "tpu")
 
-  def test_skips_modules_not_named_in_tt_mao_modules(self):
+  def test_skips_modules_not_named_in_max_async_overlap_modules(self):
     register = self._register(
-        {"TT_MAO_PASS": "1", "TT_MAO_MODULES": "forward_to_copy,other"}
+        max_async_overlap=True,
+        max_async_overlap_modules=("forward_to_copy", "other"),
     )
     transform = register.call_args.args[0]
     module = mock.Mock()
@@ -47,9 +49,7 @@ class MaybeRegisterTest(absltest.TestCase):
 
   def _default_transform(self, module_name, async_bodies):
     """Runs the unfiltered transform; async_bodies: its async loop bodies."""
-    with mock.patch.dict(os.environ):
-      os.environ.pop("TT_MAO_MODULES", None)
-      register = self._register({"TT_MAO_PASS": "1"})
+    register = self._register(max_async_overlap=True)
     transform = register.call_args.args[0]
     module = mock.Mock()
     module.name = module_name
@@ -83,7 +83,7 @@ class MaybeRegisterTest(absltest.TestCase):
   def test_with_trainer_clears_after_first_step(self):
     trainer = mock.Mock()
     step = trainer.train_step
-    with mock.patch.dict(os.environ, {"TT_MAO_PASS": "1"}), mock.patch.object(
+    with mock.patch.object(
         jex_xla, "register_hlo_module_transformation"
     ) as register, mock.patch.object(
         jex_xla, "clear_hlo_module_transformation"
@@ -92,7 +92,9 @@ class MaybeRegisterTest(absltest.TestCase):
     ) as arm, mock.patch.object(
         post_sched_pass.faulthandler, "cancel_dump_traceback_later"
     ) as cancel:
-      post_sched_pass.maybe_register(trainer)
+      post_sched_pass.maybe_register(
+          TpuGraphTrainerCompileConfig(max_async_overlap=True), trainer
+      )
       register.assert_called_once()
       arm.assert_called_once()
       clear.assert_not_called()

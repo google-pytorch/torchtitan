@@ -18,7 +18,8 @@ from torch import nn
 import torchtitan.config
 from torchtitan.config.parallelism import ParallelismConfig
 import torchtitan.distributed
-from torchtitan.distributed.compile import apply_compile
+from torchtitan.experiments.tpu.components.compile import apply_compile
+from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.fsdp import (
     apply_fsdp_to_decoder,
     resolve_fsdp_mesh,
@@ -131,7 +132,7 @@ def parallelize_muse_glimmer(
     parallelism_context: torchtitan.distributed.ParallelismContext,
     training: torchtitan.config.TrainingConfig,
     parallelism: ParallelismConfig,
-    compile_config: torchtitan.config.CompileConfig,
+    compile_config: LocalCompileConfig,
     ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointingConfig | None",
     dump_folder: str,
     skip_dp: bool = False,

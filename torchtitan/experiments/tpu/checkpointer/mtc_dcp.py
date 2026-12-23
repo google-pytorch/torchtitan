@@ -40,7 +40,7 @@ from torch.distributed.checkpoint import staging
 from torch.distributed.checkpoint import state_dict_saver
 from torch.distributed.tensor import DTensor
 from torchtitan import distributed
-from torchtitan.components import optimizer
+from torchtitan.components import optim as optimizer
 from torchtitan.components.checkpointer import base as ckpt_base
 from torchtitan.components.checkpointer import dcp as ckpt_dcp
 from torchtitan.components.data import loader
@@ -1021,9 +1021,9 @@ def build_trainer_mtc_checkpointer(trainer: Any) -> MTCCheckpointManager:
       mtc_config=config.mtc,
       dataloader=trainer.dataloader,
       model_parts=engine.model_parts,
-      optimizers=engine.optimizers,
-      lr_schedulers=engine.lr_schedulers,
-      ema=getattr(engine, "ema", None),
+      optimizers=engine.optim.optimizers,
+      lr_schedulers=engine.optim.lr_schedulers,
+      ema=getattr(engine.optim, "ema", None),
       states={"train_state": engine},
       sd_adapter=sd_adapter,
       base_folder=engine.output_dir,

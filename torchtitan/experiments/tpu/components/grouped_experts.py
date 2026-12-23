@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from torchtitan.config import derive, override
 from torchtitan.distributed.spmd_types import spmd_mesh_size
+from torchtitan.experiments.tpu.components.expert_init import init_expert_param
 from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
 from torchtitan.experiments.tpu.kernels.expert_segment_matmul import (
     segment_matmul_pallas_2d,
@@ -189,6 +190,10 @@ class TpuGroupedExperts(GroupedExperts):
         # the per-column scale is then per EP shard, as when the gathered
         # weight is quantized locally.
         fp8_gather_quantized_weights: bool = False
+        # Run all FP8 expert GEMMs (fwd, dInput, dWeight) through Tokamax
+        # gmm_v2/tgmm_v2 (dynamic M-bucketing, async zero-init, MegaCore
+        # N/K parallelism). Kept separate from BF16 `use_gmm_v2`.
+        fp8_use_gmm_v2: bool = False
         # Pallas v2 GMM/TGMM via upstream tokamax (packed-group dynamic M
         # tiling, fused act_silu forward). Pair with use_fused_w13=True for a
         # single w13 FSDP all-gather/reduce-scatter per layer.
@@ -199,6 +204,10 @@ class TpuGroupedExperts(GroupedExperts):
         if config.activation not in ("silu", "gelu_tanh"):
             raise ValueError(
                 f"Unsupported expert activation: {config.activation!r}"
+            )
+        if config.fp8_use_gmm_v2 and not config.use_fp8_grouped_mm:
+            raise ValueError(
+                "fp8_use_gmm_v2 requires use_fp8_grouped_mm=True"
             )
         if config.use_fused_w13 and not config.use_kernel_native_weight_layout:
             raise ValueError(
@@ -280,6 +289,7 @@ class TpuGroupedExperts(GroupedExperts):
         self.fp8_w2_tilings = config.fp8_w2_tilings
         self.fp8_w13_fused_lhs_quant = config.fp8_w13_fused_lhs_quant
         self.fp8_gather_quantized_weights = config.fp8_gather_quantized_weights
+        self.fp8_use_gmm_v2 = config.fp8_use_gmm_v2
         self._native_sharding_applied = False
 
         if self.fp8_gather_quantized_weights:
@@ -311,15 +321,15 @@ class TpuGroupedExperts(GroupedExperts):
         """Initialize native storage through a canonical contiguous tensor."""
 
         if not self.use_kernel_native_weight_layout:
-            return super()._init_param(name, param)
+            return init_expert_param(self, name, param)
 
         if name == "w13_ED2F":
             half_f = param.shape[-1] // 2
             w1_part, w3_part = param.split(half_f, dim=-1)
             w1_can = torch.empty_like(w1_part).transpose(-2, -1).contiguous()
             w3_can = torch.empty_like(w3_part).transpose(-2, -1).contiguous()
-            Module._init_param(self, "w1_EFD", w1_can)
-            Module._init_param(self, "w3_EFD", w3_can)
+            init_expert_param(self, "w1_EFD", w1_can)
+            init_expert_param(self, "w3_EFD", w3_can)
             with torch.no_grad():
                 param.copy_(
                     torch.cat(
@@ -335,7 +345,7 @@ class TpuGroupedExperts(GroupedExperts):
         }
         canonical_name = native_to_canonical[name]
         canonical = torch.empty_like(param).transpose(-2, -1).contiguous()
-        Module._init_param(self, canonical_name, canonical)
+        init_expert_param(self, canonical_name, canonical)
         with torch.no_grad():
             param.copy_(canonical.transpose(-2, -1))
 
@@ -680,10 +690,11 @@ class TpuGroupedExperts(GroupedExperts):
         if self.use_fp8_grouped_mm:
             # The FP8 path runs none of the BF16 kernels; it needs the rows
             # divisible by the M tile of each of its own forward, dInput and
-            # dWeight GEMMs (the W1/W3 dWeight tile is 1024 by default). Its
-            # kernels skip the pad rows like the BF16 ones.
+            # dWeight GEMMs (the W1/W3 dWeight tile is 1024 by default), and at
+            # least 32 rows for 8-bit sublane alignment when v2 auto-tiling (0)
+            # is used. Its kernels skip the pad rows like the BF16 ones.
             row_tiles = tuple(
-                max(1, tiling[0])
+                max(32, tiling[0])
                 for tiling in (*self.fp8_w13_tilings, *self.fp8_w2_tilings)
             )
         else:
@@ -833,6 +844,7 @@ class TpuGroupedExperts(GroupedExperts):
             rhs_scale=w13_scale,
             lhs_q=lhs_q_RD,
             lhs_scale=lhs_scale_R,
+            use_gmm_v2=self.fp8_use_gmm_v2,
         )
         fwd_tiling, dlhs_tiling, drhs_tiling = self.fp8_w2_tilings
         w2_q, w2_scale = self._prequantized("fp8_w2")
@@ -846,6 +858,7 @@ class TpuGroupedExperts(GroupedExperts):
             rhs_q=w2_q,
             rhs_scale=w2_scale,
             row_scale=row_scale_R,
+            use_gmm_v2=self.fp8_use_gmm_v2,
         )
 
 class TpuGroupedExpertsConverter(ModelConfigConverter):

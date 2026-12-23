@@ -29,6 +29,14 @@ class ParallelismConfig:
     Whether to use the topology-aware mesh for TPU devices.
     """
 
+    enable_tpu_ep_topo_mesh: Annotated[bool, tyro.conf.Suppress] = False
+    """
+    Whether to pass the multi-axis ``(..., edp_shard, ep)`` sparse shape to
+    ``torch.tpu.topology_aware_mesh`` when ``enable_tpu_topo_mesh=True``,
+    ``ep > 1``, ``cp == 1``, and ``tp == 1``. Opt-in so existing EP recipes
+    retain their 1-D ``topology_aware_mesh`` rank order unless enabled.
+    """
+
     enable_min_cost_redistribute: bool = False
     """
     Whether to use DTensor's min-cost (graph-based, Dijkstra) redistribution

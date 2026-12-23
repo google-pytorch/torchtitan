@@ -373,6 +373,22 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # Fold cross-microbatch / cross-chunk `gmm_v2_swiglu` dW13 gradient adds into
   # `tgmm_v2(..., partial_sum=...)` in backward (top-level and scan bodies).
   fuse_tgmm_v2_dw_accum: bool = False
+  # With scan: the backward scan body gathers the next layer's weights and
+  # carries them to the next step, so each gather overlaps a whole layer's
+  # backward instead of stalling the start of the body. Costs one more layer
+  # of gathered weights in HBM.
+  scan_backward_weight_prefetch: bool = False
+  # Drop the 2-microbatch MoE pipeline's forward tie barriers where the
+  # backward scan body recomputes them (keeps the forward ties and the
+  # backward mirror ties), so a recomputed token gather can finish at its
+  # first use. Needs TT_SCAN_MOE_PIPELINE. Scheduling only; values are
+  # unchanged.
+  scan_backward_drop_pipeline_ties: bool = False
+  # With the above: a dropped tie's value that a token all-gather reads (the
+  # dispatch's local shard) keeps its own single-operand barrier, which keeps
+  # the shard's layout (no full-size layout copy after each gather at 4
+  # sequences/core). Scheduling and layout only; values are unchanged.
+  scan_backward_drop_pipeline_ties_fence_gather_inputs: bool = False
   # Explicit Dual-SparseCore collective pinning MLIR pass (TPU v7x).
   dual_sc_collectives: DualSparseCoreConfig = field(
       default_factory=DualSparseCoreConfig
@@ -870,6 +886,38 @@ def apply_tpu_graph_trainer_model_transforms(
     raise ValueError(
         "compile.scan_expert_all_gathers_under_attn_bwd requires "
         "compile.scan_expert_all_gathers_under_attn"
+    )
+  if compile_config.scan_backward_weight_prefetch and not (
+      compile_config.use_scan_layers and compile_config.enable_passes
+  ):
+    raise ValueError(
+        "compile.scan_backward_weight_prefetch requires "
+        "--compile.use-scan-layers and compile.enable_passes"
+    )
+  if compile_config.scan_backward_drop_pipeline_ties and not (
+      compile_config.use_scan_layers and compile_config.enable_passes
+  ):
+    raise ValueError(
+        "compile.scan_backward_drop_pipeline_ties requires "
+        "--compile.use-scan-layers and compile.enable_passes"
+    )
+  if (
+      compile_config.scan_backward_drop_pipeline_ties_fence_gather_inputs
+      and not compile_config.scan_backward_drop_pipeline_ties
+  ):
+    raise ValueError(
+        "compile.scan_backward_drop_pipeline_ties_fence_gather_inputs requires "
+        "compile.scan_backward_drop_pipeline_ties"
+    )
+  if (
+      compile_config.scan_backward_weight_prefetch
+      and compile_config.scan_expert_all_gathers_under_attn_bwd
+  ):
+    # That pass would join the prefetched gather with this layer's Splash
+    # backward output, so it would finish inside this layer again.
+    raise ValueError(
+        "compile.scan_backward_weight_prefetch and "
+        "compile.scan_expert_all_gathers_under_attn_bwd are exclusive"
     )
   if compile_config.scan_expert_all_gathers_under_attn and not (
       compile_config.use_scan_layers and compile_config.enable_passes

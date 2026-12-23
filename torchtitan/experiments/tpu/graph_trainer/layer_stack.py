@@ -59,6 +59,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.func import functional_call
+from torch.fx.traceback import annotate
 
 from torchtitan.config import derive
 from torchtitan.experiments.tpu.components.token_dispatcher import (
@@ -95,6 +96,11 @@ from torchtitan.models.common.moe import MoE
 from torchtitan.protocols.module import Module
 
 logger = logging.getLogger(__name__)
+
+# FX annotation key on the 2-microbatch MoE pipeline's forward tie barriers,
+# so a graph pass can find their recompute in a backward scan body
+# (`passes/scan_backward_pipeline_ties.py`).
+MOE_PIPELINE_TIE = "moe_pipeline_tie"
 
 def _can_emit_tpu_barrier(t: torch.Tensor) -> bool:
     tpu_mod = getattr(torch, "tpu", None)
@@ -162,9 +168,10 @@ def _pipeline_barrier_tie(
 ) -> tuple[torch.Tensor, ...]:
     if mode <= 0 or len(tensors) < 2:
         return tensors
-    if mode == 1:
-        return _PipelineBarrierFwd.apply(*tensors)
-    return _PipelineBarrierBidirectional.apply(*tensors)
+    with annotate({MOE_PIPELINE_TIE: True}):
+        if mode == 1:
+            return _PipelineBarrierFwd.apply(*tensors)
+        return _PipelineBarrierBidirectional.apply(*tensors)
 
 
 class _PipelineBarrierWithCarrier(torch.autograd.Function):
@@ -233,7 +240,10 @@ def _pipeline_barrier_tie_dispatch(
     if mode <= 0:
         return (x_all, *rest)
     x_q, x_scale, carrier = x_all
-    tied = _PipelineBarrierWithCarrier.apply(mode, carrier, x_q, x_scale, *rest)
+    with annotate({MOE_PIPELINE_TIE: True}):
+        tied = _PipelineBarrierWithCarrier.apply(
+            mode, carrier, x_q, x_scale, *rest
+        )
     return ((tied[1], tied[2], tied[0]), *tied[3:])
 
 
@@ -262,9 +272,10 @@ def _pipeline_barrier_tie_routed(
     ):
         routed, *rest = _pipeline_barrier_tie(mode, routed, *rest)
         return ((routed, *others), *rest)
-    carrier, x_q, x_scale, *rest = _PipelineBarrierWithCarrier.apply(
-        mode, routed, meta.lhs_q_RD, meta.lhs_scale_R, *rest
-    )
+    with annotate({MOE_PIPELINE_TIE: True}):
+        carrier, x_q, x_scale, *rest = _PipelineBarrierWithCarrier.apply(
+            mode, routed, meta.lhs_q_RD, meta.lhs_scale_R, *rest
+        )
     meta = dataclasses.replace(meta, lhs_q_RD=x_q, lhs_scale_R=x_scale)
     return ((carrier, *others[:-1], meta), *rest)
 

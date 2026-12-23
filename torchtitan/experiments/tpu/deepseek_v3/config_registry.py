@@ -776,11 +776,17 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024() -> (
 ):
   """``deepseek_v3_671b_fsdp_scan_ep16_4x8x8`` for BF16 training at small batch.
 
-  No FP8 anywhere: BF16 matmuls and expert GMMs, FP32 gradient reduce and FP32
-  Adam states. As in the EP 16 recipe, each layer's expert weight gradients are
-  summed over the 2 token chunks in BF16 before the reduce. Global batch
-  1024 x 4096 (2 sequences per rank); ``..._bf16_gbs2048`` runs 4 per rank. On top
-  of the EP 16 recipe:
+  No FP8 anywhere. Precision:
+  - FP32: master weights, Adam states, and every cross-rank weight-gradient
+    reduce-scatter (dense and expert FSDP).
+  - BF16: matmuls, expert GMMs, activations and their gradients, including the
+    EP token all-gather's backward reduce-scatter.
+  - BF16 sums before the FP32 reduce: each layer's expert weight gradients over
+    the 2 token chunks (``ep_chunk_dw_fp32=False``) and over the 2 MoE pipeline
+    microbatches (#480 makes this sum FP32).
+
+  Global batch 1024 x 4096 (2 sequences per rank); ``..._bf16_gbs2048`` runs 4
+  per rank. On top of the EP 16 recipe:
   - expert-bias balancer at 1e-3 (DeepSeek-V3 paper);
   - Ring-of-Experts at capacity factor 1.5, sorted row scales, router gather
     on the VPU;

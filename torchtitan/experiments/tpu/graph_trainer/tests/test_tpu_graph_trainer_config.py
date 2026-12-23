@@ -1695,6 +1695,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024()
     )
     parent = deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8()
+    apply_tpu_graph_trainer_model_transforms(config)
 
     self.assertEqual(
         config.parallelism,

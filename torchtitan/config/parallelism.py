@@ -7,10 +7,9 @@
 """Parallelism configuration."""
 
 from dataclasses import dataclass
-from typing import Annotated, get_args, Literal, TypeAlias
+from typing import get_args, Literal, TypeAlias
 
 import torch
-import tyro
 
 from torchtitan.distributed.context_parallel import ContextParallelLoadBalancer
 
@@ -29,7 +28,7 @@ class ParallelismConfig:
     Whether to use the topology-aware mesh for TPU devices.
     """
 
-    enable_tpu_ep_topo_mesh: Annotated[bool, tyro.conf.Suppress] = False
+    enable_tpu_ep_topo_mesh: bool = False
     """
     Whether to pass the multi-axis ``(..., edp_shard, ep)`` sparse shape to
     ``torch.tpu.topology_aware_mesh`` when ``enable_tpu_topo_mesh=True``,
@@ -92,7 +91,10 @@ class ParallelismConfig:
     - "never" will disable `reshard_after_forward` for all forward passes.
     """
 
-    fsdp_symm_mem_scope: Annotated[FSDPSymmMemScope, tyro.conf.Suppress] = None
+    fsdp_defer_gradient_reduction: bool = False
+    """Defer FSDP gradient reduction until the last accumulation step."""
+
+    fsdp_symm_mem_scope: FSDPSymmMemScope = None
     """
     Which FSDP modules use symmetric-memory communication. None disables it.
     "dense" skips any module with routed experts. An MoE transformer block is
@@ -186,9 +188,7 @@ class ParallelismConfig:
     context_parallel_degree: int = 1
     """Context parallelism degree. 1 means disabled."""
 
-    context_parallel_load_balancer: Annotated[
-        ContextParallelLoadBalancer.Config | None, tyro.conf.Suppress
-    ] = None
+    context_parallel_load_balancer: ContextParallelLoadBalancer.Config | None = None
     """
     Optional per-batch load balancer for context parallelism. Defaults to None,
     which uses contiguous input sharding. Ulysses does not use a load balancer

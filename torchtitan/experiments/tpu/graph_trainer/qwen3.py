@@ -12,7 +12,7 @@ import torch.nn as nn
 from torchtitan.config import TrainingConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.qwen3 import (
-    model_registry as graph_trainer_model_registry,
+    build_model_config as graph_trainer_model_registry,
 )
 from torchtitan.experiments.graph_trainer.qwen3.model import GraphTrainerQwen3Model
 from torchtitan.experiments.tpu.components.expert_parallel import (
@@ -41,9 +41,9 @@ class TpuGraphTrainerQwen3Model(GraphTrainerQwen3Model):
         """GraphTrainer counterpart of `qwen3.model.TpuQwen3Config` (TPU EP)."""
 
         def update_from_config(self, *, config, **kwargs) -> None:
-            GraphTrainerQwen3Model.Config.update_from_config(
-                self, config=config, **kwargs
-            )
+            del kwargs
+            # Upstream #4908 removed ``GraphTrainerQwen3Model.Config.update_from_config``.
+            self.set_sharding_(config.parallelism)
             use_expert_parallel_from_config(self, config)
 
     def parallelize(
@@ -134,13 +134,11 @@ def model_registry(
     *,
     seq_len: int | None = None,
     attn_backend: str = "flex",
-    moe_comm_backend: str | None = None,
 ) -> TpuGraphTrainerQwen3Model.Config:
     base = graph_trainer_model_registry(
         flavor,
         seq_len=seq_len,
         attn_backend=attn_backend,
-        moe_comm_backend=moe_comm_backend,
     )
     return TpuGraphTrainerQwen3Model.Config(
         **{

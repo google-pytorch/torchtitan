@@ -23,7 +23,7 @@ from torchtitan.experiments.tpu.qwen3_5.model import TpuQwen35Model
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.qwen3_5 import Qwen35Model
 import torchtitan.models.qwen3_8 as upstream_qwen3_8
-from torchtitan.models.qwen3_8 import qwen3_8_configs
+from torchtitan.models.qwen3_8 import MODEL_FLAVORS as qwen3_8_configs
 from torchtitan.config.transform import ModelConfigConverter
 
 __all__ = [
@@ -130,7 +130,7 @@ def model_registry(
         "Qwen3.8 on TPU supports only attn_backend='sdpa', got "
         f"{attn_backend!r}"
     )
-  model_config = upstream_qwen3_8.model_registry(
+  model_config = upstream_qwen3_8.build_model_config(
       flavor, seq_len=seq_len, attn_backend="sdpa", converters=converters
   )
   # `to_tpu_model_config` turns off the expert-bias balancer because HF

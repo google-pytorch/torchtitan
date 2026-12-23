@@ -1827,6 +1827,44 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         ),
     )
 
+  @parameterized.parameters("gbs1024", "gbs2048")
+  def test_deepseek_v3_671b_ep16_bf16_levers_recipe(self, gbs) -> None:
+    registry = deepseek_v3_config_registry
+    prefix = "deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_"
+    config = getattr(registry, f"{prefix}levers_{gbs}")()
+    parent = getattr(registry, f"{prefix}{gbs}")()
+
+    dual_sc = config.compile.dual_sc_collectives
+    self.assertTrue(dual_sc.enabled)
+    self.assertEqual(dual_sc.pin_ops, ("ag", "efsdp_rs"))
+    self.assertEqual(dual_sc.fsdp_group_sizes, (8, 32, 64, 128, 512))
+    self.assertEqual(dual_sc.min_bytes, 4 * 1024**2)
+    self.assertEqual(dual_sc.layout_pin, "outer")
+    deferred = (
+        "moe.routed_experts.inner_experts.w1_EDF",
+        "moe.routed_experts.inner_experts.w2_EFD",
+        "moe.routed_experts.inner_experts.w3_EDF",
+        "attention.wo.weight",
+    )
+    # Everything else is the parent recipe, including MAO and the batch.
+    self.assertEqual(
+        dataclasses.replace(config, model=None),
+        dataclasses.replace(
+            parent,
+            model=None,
+            compile=dataclasses.replace(
+                parent.compile,
+                dual_sc_collectives=dual_sc,
+                scan_deferred_grad_reduce=deferred,
+                scan_backward_weight_prefetch=True,
+                scan_forward_weight_prefetch=True,
+                scan_backward_drop_pipeline_ties=True,
+                scan_backward_drop_pipeline_ties_fence_gather_inputs=True,
+            ),
+        ),
+    )
+    self.assertTrue(config.compile.max_async_overlap)
+
   @parameterized.parameters(
       ("deepseek_v3_671b_proxy_scan", "deepseek_v3_671b_proxy"),
       ("deepseek_v3_671b_proxy_scan_4x4x4", "deepseek_v3_671b_proxy_4x4x4"),

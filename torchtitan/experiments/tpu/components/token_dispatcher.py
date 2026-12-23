@@ -1458,8 +1458,6 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # `ep_overflow_mode="chunked"` only: this rank's local routes past the
     # capacity that the overflow tail ran (its `dropped_count` is 0).
     self.last_overflow_count: torch.Tensor | None = None
-    # Total routes targeting this rank's experts (valid + dropped + overflow).
-    self.last_received_count: torch.Tensor | None = None
 
   # Set through the ``ep_mesh`` setter; ``None`` uses the SPMD runtime's mesh.
   _pinned_ep_mesh: DeviceMesh | None = None
@@ -1488,7 +1486,6 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self._ep_local_rank_buf = None
     self.last_dropped_count = None
     self.last_overflow_count = None
-    self.last_received_count = None
 
   def _ep_buffer_capacity(
       self, num_routed: int, ep_size: int, align_rows: int = 1
@@ -1514,7 +1511,6 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       x: torch.Tensor,
       dropped_count: torch.Tensor,
       overflow_count: torch.Tensor | None = None,
-      received_count: torch.Tensor | None = None,
   ) -> None:
     # Eager runs always keep the latest count. A traced count is kept only when
     # the owning TpuRoutedExperts returns drop stats as a step output
@@ -1532,7 +1528,6 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     if getattr(holder, "collect_ep_drop_stats", False) or not _is_tracing(x):
       self.last_dropped_count = dropped_count
       self.last_overflow_count = overflow_count
-      self.last_received_count = received_count
 
   def _overflow_routing(
       self,
@@ -1881,7 +1876,6 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         x_TD,
         zero_i32,
         zero_i32 if self.ep_overflow_mode == "chunked" else None,
-        received_count=zero_i32,
     )
     metadata = TpuRoEDispatchMetadata(
         token_indices_experts_sorted_N=empty_i32,
@@ -2120,15 +2114,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           dropped_count = valid_count.new_zeros(())
         if overflow_count is None and self.ep_overflow_mode == "chunked":
           overflow_count = valid_count.new_zeros(())  # Uncapped: no tail.
-        received_count = valid_count + dropped_count
-        if overflow_count is not None:
-          received_count = received_count + overflow_count
-        self._record_dropped_count(
-            x_TD,
-            dropped_count,
-            overflow_count,
-            received_count=received_count,
-        )
+        self._record_dropped_count(x_TD, dropped_count, overflow_count)
 
       lhs_q_RD = None
       lhs_scale_R = None
@@ -2568,7 +2554,6 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
                 if self.ep_overflow_mode == "chunked"
                 else None
             ),
-            received_count=valid_count + dropped_count,
         )
 
       # Marked so the tpu_selective policy can save the received rows
@@ -3493,7 +3478,6 @@ class TpuRoutedExperts(RoutedExperts):
     out_chunks: list[torch.Tensor] = []
     dropped_chunks: list[torch.Tensor] = []
     overflow_chunks: list[torch.Tensor] = []
-    received_chunks: list[torch.Tensor] = []
     drop_meta_chunks: list[TpuEpDispatchMetadata] = []
     load_chunks: list[TpuEpDispatchMetadata] = []
     # Sum the chunks' dropped routes eagerly, and when tracing only if this
@@ -3545,19 +3529,12 @@ class TpuRoutedExperts(RoutedExperts):
             and isinstance(metadata_c, TpuEpDispatchMetadata)
         ):
           dropped_chunks.append(metadata_c.dropped_count)
-          ov = (
-              overflow_route_count(metadata_c.overflow)
-              if metadata_c.overflow is not None
-              else None
-          )
-          if ov is not None:
-            overflow_chunks.append(ov)
-          recv = metadata_c.valid_count + metadata_c.dropped_count
-          if ov is not None:
-            recv = recv + ov
-          received_chunks.append(recv.to(torch.int32).reshape(()))
-          if self.collect_ep_drop_stats:
-            drop_meta_chunks.append(metadata_c)
+          if metadata_c.overflow is not None:
+            overflow_chunks.append(overflow_route_count(metadata_c.overflow))
+        if self.collect_ep_drop_stats and isinstance(
+            metadata_c, TpuEpDispatchMetadata
+        ):
+          drop_meta_chunks.append(metadata_c)
         if self.collect_ep_load_stats and isinstance(
             metadata_c, TpuEpDispatchMetadata
         ):
@@ -3571,7 +3548,6 @@ class TpuRoutedExperts(RoutedExperts):
         self.token_dispatcher, TpuAllToAllTokenDispatcher
     ):
       dropped_sum = torch.stack(dropped_chunks).sum(dtype=torch.int32)
-      received_sum = torch.stack(received_chunks).sum(dtype=torch.int32)
       if overflow_chunks:
         overflow_sum = torch.stack(overflow_chunks).sum(dtype=torch.int32)
       elif self.token_dispatcher.ep_overflow_mode == "chunked":
@@ -3581,7 +3557,7 @@ class TpuRoutedExperts(RoutedExperts):
       else:
         overflow_sum = None
       self.token_dispatcher._record_dropped_count(
-          x_TD, dropped_sum, overflow_sum, received_count=received_sum
+          x_TD, dropped_sum, overflow_sum
       )
     if load_chunks:
       self._update_ep_load_stats(load_chunks, x_chunks[0].shape[0])
@@ -3631,8 +3607,6 @@ class TpuRoutedExperts(RoutedExperts):
       self._last_ep_received_count = None
     self.token_dispatcher.last_dropped_count = None
     self.token_dispatcher.last_overflow_count = None
-    if hasattr(self.token_dispatcher, "last_received_count"):
-      self.token_dispatcher.last_received_count = None
     out = self._forward_impl(
         x_TD, topk_scores_TK, topk_expert_ids_TK, num_local_tokens_per_expert_E
     )
@@ -3640,8 +3614,6 @@ class TpuRoutedExperts(RoutedExperts):
       # Clear dispatcher refs so traced tensors never outlive the scan body.
       self.token_dispatcher.last_dropped_count = None
       self.token_dispatcher.last_overflow_count = None
-      if hasattr(self.token_dispatcher, "last_received_count"):
-        self.token_dispatcher.last_received_count = None
       return out
     if self._last_ep_drop_stats_2 is None:
       dropped_count = self.token_dispatcher.last_dropped_count
@@ -3653,14 +3625,6 @@ class TpuRoutedExperts(RoutedExperts):
       if overflow_count is not None:
         with torch.no_grad():
           self._last_ep_overflow_count = overflow_count.to(torch.int32).reshape(
-              ()
-          )
-      received_count = getattr(
-          self.token_dispatcher, "last_received_count", None
-      )
-      if received_count is not None:
-        with torch.no_grad():
-          self._last_ep_received_count = received_count.to(torch.int32).reshape(
               ()
           )
     return out

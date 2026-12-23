@@ -2810,8 +2810,9 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
             save_outputs,
             kwargs,
             collect_load_stats=False,
+            collect_drop_stats=False,
         ):
-            del plan, save_outputs, collect_load_stats
+            del plan, save_outputs, collect_load_stats, collect_drop_stats
             for position, template in enumerate(templates):
                 carry = torch.func.functional_call(
                     template, params_for_pos(position), (carry, *args), kwargs
@@ -4303,8 +4304,9 @@ class TestPeriodicFlattenedEpStacks(unittest.TestCase):
             save_outputs,
             kwargs,
             collect_load_stats=False,
+            collect_drop_stats=False,
         ):
-            del plan, save_outputs, collect_load_stats
+            del plan, save_outputs, collect_load_stats, collect_drop_stats
             for position, template in enumerate(templates):
                 carry = torch.func.functional_call(
                     template, params_for_pos(position), (carry, *args), kwargs

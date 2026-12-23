@@ -1784,6 +1784,44 @@ class RoeWindowRoutingTest(parameterized.TestCase):
           scores_flat_M=scores,
       )
 
+  def test_window_scores_with_overflow_allowed_preserves_indices(self):
+    """allow_overflow_scores=True appends window & full sorted scores at [10:12] without shifting [7:10]."""
+    num_experts, ep_size, top_k, g_tokens = 32, 4, 4, 64
+    cap = 48
+    rng = np.random.default_rng(7)
+    ids = jnp.asarray(_make_ids(rng, g_tokens, num_experts, top_k).reshape(-1))
+    scores = jnp.asarray(rng.uniform(0.1, 1.0, size=(g_tokens * top_k,)), jnp.float32)
+    ep_rank = jnp.asarray([1], jnp.int32)
+    kw = dict(
+        num_experts=num_experts,
+        ep_size=ep_size,
+        top_k=top_k,
+        num_out_tokens=g_tokens,
+        cap=cap,
+        reduce_block_size=32,
+    )
+    ov_only = ragged_gather_tc._roe_window_routing_metadata(
+        ids, ep_rank, with_overflow=True, **kw
+    )
+    scores_only = ragged_gather_tc._roe_window_routing_metadata(
+        ids, ep_rank, scores_flat_M=scores, **kw
+    )
+    both = ragged_gather_tc._roe_window_routing_metadata(
+        ids,
+        ep_rank,
+        with_overflow=True,
+        scores_flat_M=scores,
+        allow_overflow_scores=True,
+        **kw,
+    )
+    self.assertLen(both, 12)
+    for a, b in zip(ov_only, both[:10]):
+      np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    np.testing.assert_array_equal(np.asarray(both[10]), np.asarray(scores_only[7]))
+    np.testing.assert_array_equal(
+        np.asarray(both[11]), np.asarray(scores)[np.asarray(both[7])]
+    )
+
   def test_window_zero_count_and_empty(self):
     """Handles count == 0 (start == M) and m == 0 without OOB slices."""
     num_experts, ep_size, top_k, g_tokens = 32, 4, 4, 64

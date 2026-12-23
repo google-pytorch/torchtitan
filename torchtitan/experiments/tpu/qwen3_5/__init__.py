@@ -49,7 +49,8 @@ from torchtitan.experiments.tpu.qwen3_5.gated_delta import (
 )
 from torchtitan.experiments.tpu.qwen3_5.model import TpuQwen35Attention, TpuQwen35Model, TpuQwen35TransformerBlock
 import torchtitan.models.qwen3_5 as upstream_qwen3_5
-from torchtitan.models.qwen3_5 import Qwen35Model, qwen3_5_configs
+from torchtitan.models.qwen3_5 import Qwen35Model
+from torchtitan.models.qwen3_5.flavors import MODEL_FLAVORS as qwen3_5_configs
 from torchtitan.config.transform import ModelConfigConverter
 
 __all__ = [
@@ -116,7 +117,7 @@ def model_registry(
         f"{attn_backend!r}"
     )
   return to_tpu_model_config(
-      upstream_qwen3_5.model_registry(
+      upstream_qwen3_5.build_model_config(
           flavor,
           seq_len=seq_len,
           attn_backend="sdpa",

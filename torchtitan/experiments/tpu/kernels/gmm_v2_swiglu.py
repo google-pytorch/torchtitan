@@ -481,7 +481,7 @@ def _gmm_v2_swiglu_bwd_impl(
     row_scale: jax.Array | None,
     *,
     tile_spec: str = "",
-    dw13_partial_sum: jax.Array | None = None,
+    dw13_accum: jax.Array | None = None,
     dw2_partial_sum: jax.Array | None = None,
     dw_dtype: jnp.dtype | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
@@ -498,7 +498,7 @@ def _gmm_v2_swiglu_bwd_impl(
       tgmm_w2,
       w13_out_dtype=w13_out_dtype,
       w2_out_dtype=w2_out_dtype,
-      has_dw13_ps=dw13_partial_sum is not None,
+      has_dw13_ps=dw13_accum is not None,
       has_dw2_ps=dw2_partial_sum is not None,
   )
 
@@ -635,6 +635,9 @@ def _gmm_v2_swiglu_bwd_impl(
   )
 
   # 4. wgrad_w13 and wgrad_w2 via tgmm_v2.
+  # Passing `partial_sum` adds a double-buffered accumulator tile in VMEM;
+  # safe at the default tile_n=2048 bf16, while larger tile_n (e.g. 4096) or
+  # fp32 accumulation requires capping tile_n accordingly.
   dw13 = _call_tgmm_v2(
       x,
       dgate_up_r2f,
@@ -642,7 +645,7 @@ def _gmm_v2_swiglu_bwd_impl(
       num_actual_groups=num_groups,
       tile_info=tgmm_w13,
       preferred_element_type=w13_out_dtype,
-      partial_sum=dw13_partial_sum,
+      partial_sum=dw13_accum,
   )
 
   # tgmm_v2_fusible does not support partial_sum, so chunk 0 uses the fused
@@ -746,6 +749,31 @@ def _gmm_v2_swiglu_scaled_bwd(
   return dx, dw13, dw2, d_row_scale
 
 
+@pallas.jax_op("tt_experts::gmm_v2_swiglu_scaled_bwd_accum")
+def _gmm_v2_swiglu_scaled_bwd_accum(
+    dout: jax.Array,
+    x: jax.Array,
+    w13: jax.Array,
+    w2: jax.Array,
+    group_sizes: jax.Array,
+    row_scale: jax.Array,
+    tile_spec: str,
+    dw13_accum: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  dx, dw13, dw2, d_row_scale = _gmm_v2_swiglu_bwd_impl(
+      dout,
+      x,
+      w13,
+      w2,
+      group_sizes,
+      row_scale,
+      tile_spec=tile_spec,
+      dw13_accum=dw13_accum,
+  )
+  assert d_row_scale is not None
+  return dx, dw13, dw2, d_row_scale
+
+
 def _setup_scaled_context(ctx, inputs, output):
   del output
   x, w13, w2, group_sizes, row_scale, tile_spec = inputs
@@ -805,6 +833,29 @@ def _gmm_v2_swiglu_bwd(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
   dx, dw13, dw2, _ = _gmm_v2_swiglu_bwd_impl(
       dout, x, w13, w2, group_sizes, row_scale=None, tile_spec=tile_spec
+  )
+  return dx, dw13, dw2
+
+
+@pallas.jax_op("tt_experts::gmm_v2_swiglu_bwd_accum")
+def _gmm_v2_swiglu_bwd_accum(
+    dout: jax.Array,
+    x: jax.Array,
+    w13: jax.Array,
+    w2: jax.Array,
+    group_sizes: jax.Array,
+    tile_spec: str,
+    dw13_accum: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  dx, dw13, dw2, _ = _gmm_v2_swiglu_bwd_impl(
+      dout,
+      x,
+      w13,
+      w2,
+      group_sizes,
+      row_scale=None,
+      tile_spec=tile_spec,
+      dw13_accum=dw13_accum,
   )
   return dx, dw13, dw2
 
@@ -1499,7 +1550,7 @@ def _gmm_v2_swiglu_chunked_combine_bwd(
         w2,
         gs,
         w_rows,
-        dw13_partial_sum=dw13_acc,
+        dw13_accum=dw13_acc,
         dw2_partial_sum=dw2_acc,
         dw_dtype=dw_dtype,
     )

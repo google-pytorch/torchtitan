@@ -416,6 +416,9 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # the shard's layout (no full-size layout copy after each gather at 4
   # sequences/core). Scheduling and layout only; values are unchanged.
   scan_backward_drop_pipeline_ties_fence_gather_inputs: bool = False
+  # Fold cross-microbatch / cross-chunk `gmm_v2_swiglu` dW13 gradient adds into
+  # `tgmm_v2(..., partial_sum=...)` in backward (top-level and scan bodies).
+  fuse_tgmm_v2_dw_accum: bool = False
   # Explicit Dual-SparseCore collective pinning MLIR pass (TPU v7x).
   dual_sc_collectives: DualSparseCoreConfig = field(
       default_factory=DualSparseCoreConfig

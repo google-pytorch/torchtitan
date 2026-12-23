@@ -327,6 +327,134 @@ class GmmV2SwigluTest(base_device_test.BaseAcceleratorDeviceTest):
     torch.testing.assert_close(dw2, dw2_ref, rtol=3e-2, atol=2e-2)
     torch.testing.assert_close(dscale, dscale_ref, rtol=3e-2, atol=2e-2)
 
+  @parameterized.named_parameters(
+      dict(testcase_name="scaled", scaled=True),
+      dict(testcase_name="unscaled", scaled=False),
+  )
+  def test_bwd_accum_three_chunk_parity(self, scaled):
+    """Chained ``*_bwd_accum`` matches independent ``*_bwd`` sums with empty experts."""
+    device = self.accelerator_device
+    # Three chunks with varying empty leading/middle/trailing experts and
+    # trailing padding rows past sum(group_sizes).
+    chunk_groups = [
+        torch.tensor([0, 73, 0, 55, 128, 0], dtype=torch.int32),
+        torch.tensor([64, 0, 96, 0, 0, 64], dtype=torch.int32),
+        torch.tensor([0, 0, 128, 64, 0, 32], dtype=torch.int32),
+    ]
+    num_experts, d_model, f_dim = 6, 256, 256
+    total_m = 320
+    w13 = _bounded_values(
+        (num_experts, d_model, 2 * f_dim), 19, 0.025, device=device
+    )
+    w2 = _bounded_values(
+        (num_experts, f_dim, d_model), 23, 0.02, device=device
+    )
+
+    bwd_op = (
+        torch.ops.tt_experts.gmm_v2_swiglu_scaled_bwd.default
+        if scaled
+        else torch.ops.tt_experts.gmm_v2_swiglu_bwd.default
+    )
+    accum_op = (
+        torch.ops.tt_experts.gmm_v2_swiglu_scaled_bwd_accum.default
+        if scaled
+        else torch.ops.tt_experts.gmm_v2_swiglu_bwd_accum.default
+    )
+
+    dw13_ref_sum = None
+    dw13_accum = None
+    for idx, gs in enumerate(chunk_groups):
+      x = _bounded_values((total_m, d_model), 17 + 2 * idx, 0.05, device=device)
+      dout = _bounded_values(
+          (total_m, d_model), 29 + 2 * idx, 0.04, device=device
+      )
+      gs_dev = gs.to(device)
+      args = (
+          (
+              dout,
+              x,
+              w13,
+              w2,
+              gs_dev,
+              _bounded_values(
+                  (total_m,), 13 + idx, 0.1, device=device, dtype=torch.float32
+              ),
+              "",
+          )
+          if scaled
+          else (dout, x, w13, w2, gs_dev, "")
+      )
+      ref_outs = bwd_op(*args)
+      dw13_ref_sum = (
+          ref_outs[1] if dw13_ref_sum is None else dw13_ref_sum + ref_outs[1]
+      )
+      if dw13_accum is None:
+        accum_outs = bwd_op(*args)
+      else:
+        accum_outs = accum_op(*args, dw13_accum)
+      dw13_accum = accum_outs[1]
+      # dx, dw2 (and d_row_scale when scaled) are unaffected by dw13_accum.
+      torch.testing.assert_close(accum_outs[0], ref_outs[0], rtol=0, atol=0)
+      torch.testing.assert_close(accum_outs[2], ref_outs[2], rtol=0, atol=0)
+      if scaled:
+        torch.testing.assert_close(accum_outs[3], ref_outs[3], rtol=0, atol=0)
+
+    torch.testing.assert_close(dw13_accum, dw13_ref_sum, rtol=2e-2, atol=2e-2)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="qwen35_397b", d_model=4096, f_dim=1024),
+      dict(testcase_name="deepseek_v3", d_model=7168, f_dim=2048),
+  )
+  def test_bwd_accum_tuned_tile_shapes_parity(self, d_model, f_dim):
+    """``gmm_v2_swiglu_scaled_bwd_accum`` parity with production tuned tiles."""
+    device = self.accelerator_device
+    chunk_groups = [
+        torch.tensor([384, 0, 512, 64], dtype=torch.int32),
+        torch.tensor([0, 448, 0, 512], dtype=torch.int32),
+    ]
+    num_experts = 4
+    total_m = 1024
+    w13 = _bounded_values(
+        (num_experts, d_model, 2 * f_dim), 19, 0.004, device=device
+    )
+    w2 = _bounded_values(
+        (num_experts, f_dim, d_model), 23, 0.004, device=device
+    )
+    bwd_op = torch.ops.tt_experts.gmm_v2_swiglu_scaled_bwd.default
+    accum_op = torch.ops.tt_experts.gmm_v2_swiglu_scaled_bwd_accum.default
+
+    with mock.patch.object(
+        gmm_v2_swiglu, "_is_tpu7x_or_newer", return_value=True
+    ):
+      dw13_ref_sum = None
+      dw13_accum = None
+      for idx, gs in enumerate(chunk_groups):
+        x = _bounded_values(
+            (total_m, d_model), 17 + 2 * idx, 0.02, device=device
+        )
+        dout = _bounded_values(
+            (total_m, d_model), 29 + 2 * idx, 0.02, device=device
+        )
+        scale = _bounded_values(
+            (total_m,), 13 + idx, 0.1, device=device, dtype=torch.float32
+        )
+        args = (dout, x, w13, w2, gs.to(device), scale, "")
+        ref_outs = bwd_op(*args)
+        dw13_ref_sum = (
+            ref_outs[1] if dw13_ref_sum is None else dw13_ref_sum + ref_outs[1]
+        )
+        accum_outs = (
+            bwd_op(*args)
+            if dw13_accum is None
+            else accum_op(*args, dw13_accum)
+        )
+        dw13_accum = accum_outs[1]
+        torch.testing.assert_close(accum_outs[0], ref_outs[0], rtol=0, atol=0)
+        torch.testing.assert_close(accum_outs[2], ref_outs[2], rtol=0, atol=0)
+        torch.testing.assert_close(accum_outs[3], ref_outs[3], rtol=0, atol=0)
+
+    torch.testing.assert_close(dw13_accum, dw13_ref_sum, rtol=2e-2, atol=2e-2)
+
   def test_grouped_experts_fused_w13_state_dict_and_parity(self):
     device = self.accelerator_device
     num_experts, d_model, f_dim = 4, 256, 256

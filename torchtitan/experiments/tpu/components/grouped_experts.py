@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from torchtitan.config import derive, override
 from torchtitan.distributed.spmd_types import spmd_mesh_size
+from torchtitan.experiments.tpu.components.expert_init import init_expert_param
 from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
 from torchtitan.experiments.tpu.kernels.expert_segment_matmul import (
     segment_matmul_pallas_2d,
@@ -320,15 +321,15 @@ class TpuGroupedExperts(GroupedExperts):
         """Initialize native storage through a canonical contiguous tensor."""
 
         if not self.use_kernel_native_weight_layout:
-            return super()._init_param(name, param)
+            return init_expert_param(self, name, param)
 
         if name == "w13_ED2F":
             half_f = param.shape[-1] // 2
             w1_part, w3_part = param.split(half_f, dim=-1)
             w1_can = torch.empty_like(w1_part).transpose(-2, -1).contiguous()
             w3_can = torch.empty_like(w3_part).transpose(-2, -1).contiguous()
-            Module._init_param(self, "w1_EFD", w1_can)
-            Module._init_param(self, "w3_EFD", w3_can)
+            init_expert_param(self, "w1_EFD", w1_can)
+            init_expert_param(self, "w3_EFD", w3_can)
             with torch.no_grad():
                 param.copy_(
                     torch.cat(
@@ -344,7 +345,7 @@ class TpuGroupedExperts(GroupedExperts):
         }
         canonical_name = native_to_canonical[name]
         canonical = torch.empty_like(param).transpose(-2, -1).contiguous()
-        Module._init_param(self, canonical_name, canonical)
+        init_expert_param(self, canonical_name, canonical)
         with torch.no_grad():
             param.copy_(canonical.transpose(-2, -1))
 

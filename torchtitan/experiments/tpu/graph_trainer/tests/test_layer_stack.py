@@ -24,7 +24,7 @@ from torch._higher_order_ops.scan import scan_op, ScanAutogradImpl
 from torch.distributed.tensor import DTensor, Shard
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
-from torchtitan.components.optimizer.optimizer import (
+from torchtitan.components.optim.optimizer import (
     default_adamw,
     OptimizersContainer,
     register_moe_load_balancing_hook,
@@ -58,14 +58,14 @@ from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_s
 from torchtitan.experiments.tpu.deepseek_v32 import deepseekv32_configs as tpu_deepseekv32_configs
 from torchtitan.experiments.tpu.deepseek_v32.model import IndexerLoss
 from torchtitan.experiments.tpu import qwen3_5 as tpu_qwen3_5
-from torchtitan.models import qwen3 as qwen3_models
+from torchtitan.models.qwen3 import flavors as qwen3_models
 from torchtitan.models.common import CosSinRoPE
 from torchtitan.models.common.attention import segment_ids_from_positions
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.config_utils import make_aux_loss_config
-from torchtitan.models.deepseek_v3 import model_registry as deepseek_v3_registry
-from torchtitan.models.llama3 import model_registry
-from torchtitan.models.qwen3 import model_registry as qwen3_registry
+from torchtitan.models.deepseek_v3 import build_model_config as deepseek_v3_registry
+from torchtitan.models.llama3 import build_model_config as model_registry
+from torchtitan.models.qwen3 import build_model_config as qwen3_registry
 
 
 SEQ_LEN = 32
@@ -130,7 +130,6 @@ def _moe_config(num_experts: int):
         top_k=2,
         load_balance_coeff=None,
         attn_backend="sdpa",
-        moe_comm_backend="standard",
         rope=CosSinRoPE.Config(
             dim=128, max_context_length=SEQ_LEN, theta=1000000.0
         ),

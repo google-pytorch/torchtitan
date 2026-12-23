@@ -8,7 +8,8 @@ import torchtitan.config
 from torchtitan.config.parallelism import ParallelismConfig
 import torchtitan.distributed
 from torchtitan.distributed.activation_checkpoint import SelectiveAC
-from torchtitan.distributed.compile import _maybe_regional_inductor_backend
+from torchtitan.experiments.tpu.components.compile import maybe_regional_inductor_backend
+from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.fsdp import (
     apply_fsdp_to_decoder,
     resolve_fsdp_mesh,
@@ -42,7 +43,7 @@ def _apply_ac_gemma4(
 
 
 def _apply_compile_gemma4(
-    model: nn.Module, compile_config: torchtitan.config.CompileConfig
+    model: nn.Module, compile_config: LocalCompileConfig
 ) -> None:
   """Apply torch.compile to each Gemma4TransformerBlock with dynamic=False.
 
@@ -56,7 +57,7 @@ def _apply_compile_gemma4(
   torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = (
       True  # pyrefly: ignore [bad-assignment]
   )
-  backend = _maybe_regional_inductor_backend(model, compile_config.backend)
+  backend = maybe_regional_inductor_backend(model, compile_config.backend)
   # pyrefly: ignore [missing-attribute]
   for _, transformer_block in model.layers.named_children():
     transformer_block.compile(backend=backend, fullgraph=True, dynamic=False)
@@ -71,7 +72,7 @@ def _parallelize_gemma4(
     parallelism_context: torchtitan.distributed.ParallelismContext,
     training: torchtitan.config.TrainingConfig,
     parallelism: ParallelismConfig,
-    compile_config: torchtitan.config.CompileConfig,
+    compile_config: LocalCompileConfig,
     ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointing.Config | None",
     dump_folder: str,
     skip_dp: bool = False,
@@ -198,7 +199,7 @@ def parallelize_gemma4(
     parallelism_context: torchtitan.distributed.ParallelismContext,
     training: torchtitan.config.TrainingConfig,
     parallelism: ParallelismConfig,
-    compile_config: torchtitan.config.CompileConfig,
+    compile_config: LocalCompileConfig,
     ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointing.Config | None",
     dump_folder: str,
     skip_dp: bool = False,

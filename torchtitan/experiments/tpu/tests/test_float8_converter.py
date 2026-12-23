@@ -10,7 +10,7 @@ from torchtitan.config.transform import Float8LinearConverter
 from torchtitan.experiments.tpu.components.float8_converter import TpuFloat8LinearConverter
 from torchtitan.experiments.tpu.llama3 import config_registry
 from torchtitan.models.common.linear import Linear
-from torchtitan.models.llama3 import model_registry
+from torchtitan.models.llama3 import build_model_config as model_registry
 
 
 def _converted(model_config) -> tuple[list[str], list[str]]:

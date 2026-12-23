@@ -46,6 +46,7 @@ from torchtitan.experiments.tpu.deepseek_v3.mla_attention import (
 )
 from torchtitan.experiments.tpu.deepseek_v32 import with_indexer
 from torchtitan.experiments.tpu.graph_trainer.config import (
+    DualSparseCoreConfig,
     GraphSplitterConfig,
     TpuGraphTrainerCompileConfig,
 )
@@ -1028,3 +1029,172 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_fp8_experts() -> (
       ep_transport="ring_of_experts",
       scale_before_down_proj=True,
   )
+
+
+# ---- DeepSeek-V3 671B Pure BF16 compute/comm + FP32 grad reduce + FP32 AdamW ----
+
+_BF16_FP32_EXPERT_AG_MIN_BYTES_EP4_256 = 4 * 384 * 1024**2
+_BF16_FP32_EXPERT_AG_MIN_BYTES_PROXY = 192 * 1024**2
+
+
+def _with_bf16_fp32_stack(
+    config: TpuGraphTrainer.Config,
+    *,
+    expert_ag_min_bytes: int,
+    ep_capacity_factor: float = 1.5,
+) -> TpuGraphTrainer.Config:
+  """Configures pure BF16 compute/comm + FP32 grad reduce + FP32 fused AdamW.
+
+  Keeps zero FP8 linear/attention/expert/collective paths while enabling:
+  - BF16 packed-q MLA Splash attention and BF16 dense linears.
+  - BF16 routed experts via Tokamax ``gmm_v2``/``tgmm_v2`` with fused
+    ``w13_ED2F``, DSV3 tiles, and fused BF16 backward gather.
+  - Ring-of-Experts BF16 token AG/RS, 2-MB pure-SC/TC MoE pipelining,
+    2-MB FP32 grad accumulation fusion, and 8 MiB reduce-scatter bucketing.
+  - Group-limited routing (8 groups / 4 limited) with 58-layer expert-bias load
+    balancing (``load_balance_coeff=1e-3``) and aux loss OFF.
+  """
+  _use_mla_splash_kernel(config, save_output_fp8=False)
+  assert config.model is not None
+  for _, experts, _, _ in config.model.traverse(TpuGroupedExperts.Config):
+    experts.use_pallas_grouped_mm = True
+    experts.use_kernel_native_weight_layout = True
+    experts.use_fp8_grouped_mm = False
+    experts.fp8_gather_quantized_weights = False
+    experts.use_gmm_v2 = True
+    experts.use_fused_w13 = True
+  for _, moe, _, _ in config.model.traverse(MoE.Config):
+    moe.load_balance_coeff = 1e-3
+    moe.router.aux_loss = None
+  config.training.dtype = "float32"
+  config.training.mixed_precision_param = "bfloat16"
+  config.training.mixed_precision_reduce = "float32"
+  config.optimizer.implementation = "fused"
+
+  tpu = config.tpu_config
+  tpu.ep_scale_before_down_proj = True
+  tpu.ep_capacity_factor = ep_capacity_factor
+  tpu.ep_transport = "ring_of_experts"
+  tpu.ep_roe_3d_tokens = True
+  tpu.ep_pack_routing_all_gather = True
+  tpu.ep_roe_sorted_row_scales = True
+  tpu.ep_router_vpu_gather = True
+
+  config.compile.memory_policy = "full_and_scan_offload"
+  config.compile.save_regions = ()
+  config.compile.scan_offload = ("layer_input",)
+  config.compile.scan_expert_all_gathers_under_attn = True
+  config.compile.scan_expert_all_gathers_under_attn_bwd = True
+  config.compile.scan_expert_all_gathers_under_attn_min_bytes = (
+      expert_ag_min_bytes
+  )
+  config.compile.scan_bucket_reduce_scatter_max_input_bytes = 8 * 1024**2
+  config.compile.scan_bucket_reduce_scatter_max_bucket_bytes = 64 * 1024**2
+  config.compile.scan_bucket_all_gather_max_output_bytes = 16 * 1024**2
+  config.compile.scan_bucket_all_gather_max_bucket_bytes = 64 * 1024**2
+
+  config.env_vars = tpu_flags.merge_flags(
+      config.env_vars,
+      {
+          "TT_SCAN_MOE_PIPELINE": "3",
+          "TT_SCAN_MOE_PIPELINE_BARRIERS": "2",
+          "TT_SCAN_NATIVE_AG_DIM": "1",
+          "TT_GMM_V2_DSV3_TILES": "1",
+          "TT_SCAN_FUSE_FP32_GRAD_ACCUM": "1",
+          "TT_BF16_FUSED_BWD_GATHER": "1",
+      },
+  )
+  return config
+
+
+def _apply_bf16_fp32_tpu7x_sc_flags(
+    config: TpuGraphTrainer.Config,
+    *,
+    ep_degree: int,
+    num_ranks: int,
+) -> TpuGraphTrainer.Config:
+  """Applies Dual-SC AG pinning, SC/ICI RS pipelining, and post-SC LHS rerun."""
+  efsdp_degree = num_ranks // ep_degree
+  if ep_degree != efsdp_degree:
+    config.compile.dual_sc_collectives = DualSparseCoreConfig(
+        enabled=True,
+        pin_ops=("ag",),
+        ep_group_size=ep_degree,
+        fsdp_group_sizes=(efsdp_degree,),
+        only_bf16=False,
+        min_bytes=1024**2,
+        offload_small_ep_rs=False,
+    )
+  config.libtpu_init_flags = tpu_flags.merge_flags(
+      config.libtpu_init_flags,
+      xla_tpu_sparse_core_reduce_scatter_latency_multiplier=6,
+      xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes=16384,
+      xla_tpu_offload_gather_to_sparsecore=tpu_flags.REMOVE,
+  )
+  config.libtpu_init_flags = tpu_flags.merge_flags(
+      config.libtpu_init_flags,
+      tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES,
+      tpu_flags.ICI_AG_PIPELINING,
+      {
+          "xla_tpu_layer_scheduler_min_compute_latency_for_backward_pass": (
+              25000000
+          ),
+          "xla_latency_hiding_scheduler_rerun": "2",
+          "xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes": "250000",
+          "xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes": (
+              "16384"
+          ),
+          "xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes": "256",
+          "xla_tpu_scheduler_percent_shared_memory_limit": "102",
+          "xla_jf_rematerialization_percent_shared_memory_limit": "92",
+      },
+      tpu_flags.SELECTIVE_ICI_RS_PIPELINING,
+      xla_tpu_check_legacy_constraints_in_reduce_scatter_legalizer=False,
+      xla_tpu_ici_rs_pipelining_threshold_kib=1024,
+      xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment=True,
+  )
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_ep4_4x8x8_bf16_fp32() -> TpuGraphTrainer.Config:
+  """Full DeepSeek-V3 671B (61L) on TPU7x 4x8x8 (256 chips, EP=4, pure BF16+FP32).
+
+  4K context, PDBS=8 (GBS=4,096, 16M tok/step), cf=1.5, shuffled C4. Pairs with
+  #476 (balance_attention_window=256) and #477 (TT_SCAN_MOE_CROSS_LAYER=1 with
+  ``--tpu_config.log_required_ep_capacity_factor=false`` plus ``layer_output``
+  and per-segment ``moe.routing``/``moe.roe_routing`` in ``save_regions`` /
+  ``scan_offload``).
+  """
+  config = _deepseek_v3_scan_ep(deepseek_v3_671b_fsdp_4x8x8(), ep_degree=4)
+  _with_bf16_fp32_stack(
+      config,
+      expert_ag_min_bytes=_BF16_FP32_EXPERT_AG_MIN_BYTES_EP4_256,
+  )
+  _apply_bf16_fp32_tpu7x_sc_flags(config, ep_degree=4, num_ranks=512)
+  config.training.num_tokens_per_microbatch_per_dp_rank = 32768
+  config.training.num_tokens_per_train_step = 16777216
+  config.dataloader = c4_test_dataloader(shuffle=True)
+  return config
+
+
+def deepseek_v3_671b_proxy_2x2x1_ep4_bf16_fp32() -> TpuGraphTrainer.Config:
+  """1-host TPU7x (2x2x1, 8 ranks, EP=4) Dual-SC parity proxy for pure BF16+FP32."""
+  base = _deepseek_v3_671b_fsdp(
+      num_moe_layers=3, num_experts=32, seqs_per_rank=2
+  )
+  _scale_to_tpu7x_slice(base, num_ranks=8)
+  config = _deepseek_v3_scan_ep(base, ep_degree=4)
+  _with_bf16_fp32_stack(
+      config,
+      expert_ag_min_bytes=_BF16_FP32_EXPERT_AG_MIN_BYTES_PROXY,
+  )
+  # The 3-layer 2x2x1 proxy fits easily in HBM (~33.5 GiB / 96 GiB) without
+  # scan host offload; disabling S(5) offload on the 3-layer proxy also avoids
+  # an XLA async-DUS layout RET_CHECK on bf16[3, 8192, 7168] under libtpu
+  # 0.0.55 when pre-AG 3D repack is off (the 58-layer 4x8x8 recipe keeps
+  # full_and_scan_offload). Keep scan_offload at its default ("layer_input",)
+  # so _validate_scan_offload accepts memory_policy="full".
+  config.compile.memory_policy = "full"
+  _apply_bf16_fp32_tpu7x_sc_flags(config, ep_degree=4, num_ranks=8)
+  config.dataloader = c4_test_dataloader(shuffle=True)
+  return config

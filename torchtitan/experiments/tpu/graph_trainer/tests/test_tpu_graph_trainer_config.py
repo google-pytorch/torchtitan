@@ -1786,6 +1786,133 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       )
 
   @parameterized.named_parameters(
+      (
+          "full_4x8x8",
+          "deepseek_v3_671b_fsdp_scan_ep4_4x8x8_bf16_fp32",
+          58,
+          128,
+          "full_and_scan_offload",
+          ("layer_input",),
+      ),
+      (
+          "proxy_2x2x1",
+          "deepseek_v3_671b_proxy_2x2x1_ep4_bf16_fp32",
+          3,
+          2,
+          "full",
+          ("layer_input",),
+      ),
+  )
+  def test_deepseek_v3_671b_bf16_fp32_recipes(
+      self,
+      recipe: str,
+      num_moe_layers: int,
+      efsdp_degree: int,
+      expected_memory_policy: str,
+      expected_scan_offload: tuple[str, ...],
+  ) -> None:
+    """Pure BF16+FP32 recipes enforce zero FP8, FP32 reduce/AdamW, and tuned levers."""
+    from collections.abc import Mapping
+
+    config = getattr(deepseek_v3_config_registry, recipe)()
+    self.assertEqual(config.training.dtype, "float32")
+    self.assertEqual(config.training.mixed_precision_param, "bfloat16")
+    self.assertEqual(config.training.mixed_precision_reduce, "float32")
+    self.assertEqual(config.optimizer.implementation, "fused")
+    self.assertEqual(config.parallelism.expert_parallel_degree, 4)
+    self.assertEqual(config.tpu_config.ep_capacity_factor, 1.5)
+    self.assertEqual(config.tpu_config.ep_transport, "ring_of_experts")
+    self.assertTrue(config.dataloader.shuffle)
+    self.assertEqual(config.compile.memory_policy, expected_memory_policy)
+    self.assertEqual(config.compile.save_regions, ())
+    self.assertEqual(config.compile.scan_offload, expected_scan_offload)
+
+    dsc = config.compile.dual_sc_collectives
+    self.assertIsNotNone(dsc)
+    self.assertTrue(dsc.enabled)
+    self.assertEqual(dsc.pin_ops, ("ag",))
+    self.assertEqual(dsc.ep_group_size, 4)
+    self.assertEqual(dsc.fsdp_group_sizes, (efsdp_degree,))
+    self.assertFalse(dsc.offload_small_ep_rs)
+
+    for key in (
+        "TT_SCAN_FUSE_FP32_GRAD_ACCUM",
+        "TT_BF16_FUSED_BWD_GATHER",
+        "TT_GMM_V2_DSV3_TILES",
+        "TT_SCAN_NATIVE_AG_DIM",
+    ):
+      self.assertEqual(config.env_vars.get(key), "1", msg=key)
+    for key in (
+        "TT_SCAN_FUSE_TGMM_FP32_ACCUM",
+        "TT_BF16_DIRECT_3D_GMM",
+        "TT_BF16_PRE_AG_3D_LAYOUT",
+    ):
+      self.assertNotIn(key, config.env_vars, msg=key)
+    self.assertEqual(config.env_vars.get("TT_SCAN_MOE_PIPELINE"), "3")
+    self.assertEqual(config.env_vars.get("TT_SCAN_MOE_PIPELINE_BARRIERS"), "2")
+    self.assertEqual(
+        str(
+            config.libtpu_init_flags.get(
+                "xla_tpu_rerun_latency_hiding_scheduler_post_sc_assignment"
+            )
+        ).lower(),
+        "true",
+    )
+
+    for k, v in config.env_vars.items():
+      if "fp8" in str(k).lower():
+        self.assertIn(
+            str(v).lower(),
+            ("0", "false", "", "none"),
+            msg=f"FP8 env var active: {k}={v!r}",
+        )
+    for k, v in config.libtpu_init_flags.items():
+      if "fp8" in str(k).lower():
+        self.assertIn(
+            str(v).lower(),
+            ("0", "false", "", "none"),
+            msg=f"FP8 XLA flag active: {k}={v!r}",
+        )
+
+    seen_ids: set[int] = set()
+
+    def _assert_no_fp8(obj, path: str) -> None:
+      oid = id(obj)
+      if oid in seen_ids:
+        return
+      seen_ids.add(oid)
+      self.assertFalse(
+          isinstance(obj, TpuFp8Linear.Config),
+          msg=f"FP8 linear config at {path}",
+      )
+      if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        for fld in dataclasses.fields(obj):
+          val = getattr(obj, fld.name)
+          if "fp8" in fld.name.lower() and not fld.name.endswith("_tilings"):
+            self.assertFalse(
+                bool(val), msg=f"FP8 field truthy: {path}.{fld.name}={val!r}"
+            )
+          _assert_no_fp8(val, f"{path}.{fld.name}")
+      elif isinstance(obj, Mapping):
+        for k, v in obj.items():
+          _assert_no_fp8(v, f"{path}[{k!r}]")
+      elif isinstance(obj, (list, tuple)):
+        for i, v in enumerate(obj):
+          _assert_no_fp8(v, f"{path}[{i}]")
+
+    _assert_no_fp8(config, recipe)
+
+    assert config.model is not None
+    moes = [moe for _, moe, _, _ in config.model.traverse(MoE.Config)]
+    self.assertLen(moes, num_moe_layers)
+    for moe in moes:
+      self.assertEqual(moe.load_balance_coeff, 1e-3)
+      self.assertIsNone(moe.router.aux_loss)
+
+    config.__post_init__()
+    apply_tpu_graph_trainer_model_transforms(config)
+
+  @parameterized.named_parameters(
       ("proxy_v6e8", "deepseek_v3_671b_proxy_scan_fp8_experts", 1, 3, 32, -1, 1, False),
       ("proxy_4x4x4", "deepseek_v3_671b_proxy_scan_4x4x4_fp8_experts", 1, 7, 256, 128, 1, True),
       ("proxy_ep8_4x4x4", "deepseek_v3_671b_proxy_scan_ep8_4x4x4_fp8_experts", 1, 7, 256, 128, 8, True),

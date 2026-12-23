@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import operator
+from types import SimpleNamespace
 
 from absl.testing import absltest
 import torch
@@ -26,8 +27,11 @@ def _build_two_mb_graph(
     scaled: bool = True,
     reverse_add: bool = False,
     extra_user_on_early: bool = False,
+    duplicate_late_dw13_getitem: bool = False,
+    extra_tuple_user_on_late: bool = False,
     alpha: int = 1,
     late_getitem_before_early: bool = False,
+    set_meta_val: bool = True,
 ) -> fx.GraphModule:
   g = fx.Graph()
   dout0 = g.placeholder("dout0")
@@ -52,18 +56,23 @@ def _build_two_mb_graph(
   bwd0 = g.call_function(op, args=args0)
   if not late_getitem_before_early:
     dw13_0 = g.call_function(operator.getitem, args=(bwd0, 1))
-    dw13_0.meta["val"] = _fake((4, 64, 128))
+    if set_meta_val:
+      dw13_0.meta["val"] = _fake((4, 64, 128))
   dw2_0 = g.call_function(operator.getitem, args=(bwd0, 2))
-  dw2_0.meta["val"] = _fake((4, 64, 64))
+  if set_meta_val:
+    dw2_0.meta["val"] = _fake((4, 64, 64))
 
   bwd1 = g.call_function(op, args=args1)
   if late_getitem_before_early:
     dw13_0 = g.call_function(operator.getitem, args=(bwd0, 1))
-    dw13_0.meta["val"] = _fake((4, 64, 128))
+    if set_meta_val:
+      dw13_0.meta["val"] = _fake((4, 64, 128))
   dw13_1 = g.call_function(operator.getitem, args=(bwd1, 1))
-  dw13_1.meta["val"] = _fake((4, 64, 128))
+  if set_meta_val:
+    dw13_1.meta["val"] = _fake((4, 64, 128))
   dw2_1 = g.call_function(operator.getitem, args=(bwd1, 2))
-  dw2_1.meta["val"] = _fake((4, 64, 64))
+  if set_meta_val:
+    dw2_1.meta["val"] = _fake((4, 64, 64))
 
   add_args = (dw13_1, dw13_0) if reverse_add else (dw13_0, dw13_1)
   add_kwargs = {"alpha": alpha} if alpha != 1 else {}
@@ -74,6 +83,13 @@ def _build_two_mb_graph(
   outs = [dw13_sum, dw2_sum]
   if extra_user_on_early:
     outs.append(dw13_0)
+  if duplicate_late_dw13_getitem:
+    dw13_1_dup = g.call_function(operator.getitem, args=(bwd1, 1))
+    if set_meta_val:
+      dw13_1_dup.meta["val"] = _fake((4, 64, 128))
+    outs.append(dw13_1_dup)
+  if extra_tuple_user_on_late:
+    outs.append(bwd1)
   g.output(tuple(outs))
   return fx.GraphModule(torch.nn.Module(), g)
 
@@ -92,14 +108,29 @@ class FuseTgmmV2DwAccumTest(absltest.TestCase):
     for scaled in (True, False):
       for reverse_add in (False, True):
         gm = _build_two_mb_graph(scaled=scaled, reverse_add=reverse_add)
-        apply_fuse_tgmm_v2_dw_accum_pass(gm)
-        names = self._op_names(gm)
         base = (
             "tt_experts::gmm_v2_swiglu_scaled_bwd"
             if scaled
             else "tt_experts::gmm_v2_swiglu_bwd"
         )
         accum = f"{base}_accum"
+        bwd_nodes = [
+            n
+            for n in gm.graph.nodes
+            if n.op == "call_function"
+            and isinstance(n.target, torch._ops.OpOverload)
+            and n.target.name() == base
+        ]
+        early_bwd, late_bwd = bwd_nodes
+        early_get = next(
+            u for u in early_bwd.users if u.target is operator.getitem and u.args[1] == 1
+        )
+        late_get = next(
+            u for u in late_bwd.users if u.target is operator.getitem and u.args[1] == 1
+        )
+
+        apply_fuse_tgmm_v2_dw_accum_pass(gm)
+        names = self._op_names(gm)
         self.assertEqual(names.count(base), 1)
         self.assertEqual(names.count(accum), 1)
         # Only the dw2 add remains; the dw13 add was folded into accum.
@@ -113,6 +144,13 @@ class FuseTgmmV2DwAccumTest(absltest.TestCase):
         )
         expected_args = 7 if scaled else 6
         self.assertLen(accum_node.args, expected_args)
+        # Verify exact wiring: accum's partial_sum is early_get, and the add's
+        # former consumer (graph output[0]) reads getitem(accum_node, 1).
+        self.assertIs(accum_node.args[-1], early_get)
+        output_node = next(n for n in gm.graph.nodes if n.op == "output")
+        self.assertIs(output_node.args[0][0], late_get)
+        self.assertIs(late_get.args[0], accum_node)
+        self.assertEqual(late_get.args[1], 1)
 
   def test_moves_out_of_order_early_getitem_before_late_bwd(self):
     gm = _build_two_mb_graph(scaled=True, late_getitem_before_early=True)
@@ -148,6 +186,19 @@ class FuseTgmmV2DwAccumTest(absltest.TestCase):
     self.assertEqual(names.count("tt_experts::gmm_v2_swiglu_bwd"), 1)
     self.assertEqual(names.count("tt_experts::gmm_v2_swiglu_bwd_accum"), 2)
     self.assertEqual(names.count("aten::add.Tensor"), 0)
+    accum_nodes = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function"
+        and isinstance(n.target, torch._ops.OpOverload)
+        and n.target.name() == "tt_experts::gmm_v2_swiglu_bwd_accum"
+    ]
+    self.assertIs(accum_nodes[0].args[-1], dw13s[0])
+    self.assertIs(accum_nodes[1].args[-1], dw13s[1])
+    self.assertIs(dw13s[1].args[0], accum_nodes[0])
+    self.assertIs(dw13s[2].args[0], accum_nodes[1])
+    output_node = next(n for n in gm.graph.nodes if n.op == "output")
+    self.assertIs(output_node.args[0], dw13s[2])
 
   def test_folds_inside_scan_subgraph(self):
     sub = _build_two_mb_graph(scaled=True)
@@ -171,14 +222,65 @@ class FuseTgmmV2DwAccumTest(absltest.TestCase):
     self.assertEqual(names.count("aten::add.Tensor"), 1)
 
   def test_skips_when_early_has_extra_user_or_non_unit_alpha(self):
-    for kw in ({"extra_user_on_early": True}, {"alpha": 2}):
+    for kw in (
+        {"extra_user_on_early": True},
+        {"alpha": 2},
+        {"duplicate_late_dw13_getitem": True},
+        {"extra_tuple_user_on_late": True},
+        {"set_meta_val": False},
+    ):
       gm = _build_two_mb_graph(scaled=True, **kw)
       apply_fuse_tgmm_v2_dw_accum_pass(gm)
       names = self._op_names(gm)
       self.assertEqual(
-          names.count("tt_experts::gmm_v2_swiglu_scaled_bwd_accum"), 0
+          names.count("tt_experts::gmm_v2_swiglu_scaled_bwd_accum"),
+          0,
+          msg=f"unexpected fold for {kw}",
       )
-      self.assertEqual(names.count("aten::add.Tensor"), 2)
+      self.assertEqual(names.count("aten::add.Tensor"), 2, msg=f"for {kw}")
+
+  def test_tensor_meta_fallback_and_dtype_mismatch_guard(self):
+    gm = _build_two_mb_graph(scaled=True, set_meta_val=False)
+    dw13_gets = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function"
+        and n.target is operator.getitem
+        and n.args[1] == 1
+    ]
+    for n in dw13_gets:
+      n.meta["tensor_meta"] = SimpleNamespace(
+          shape=torch.Size((4, 64, 128)), dtype=torch.bfloat16
+      )
+    apply_fuse_tgmm_v2_dw_accum_pass(gm)
+    self.assertEqual(
+        self._op_names(gm).count("tt_experts::gmm_v2_swiglu_scaled_bwd_accum"),
+        1,
+    )
+
+    # Mismatched dtype (bf16 vs fp32) must not fold.
+    gm_mismatch = _build_two_mb_graph(scaled=True, set_meta_val=False)
+    dw13_gets = [
+        n
+        for n in gm_mismatch.graph.nodes
+        if n.op == "call_function"
+        and n.target is operator.getitem
+        and n.args[1] == 1
+    ]
+    dw13_gets[0].meta["tensor_meta"] = SimpleNamespace(
+        shape=torch.Size((4, 64, 128)), dtype=torch.bfloat16
+    )
+    dw13_gets[1].meta["tensor_meta"] = SimpleNamespace(
+        shape=torch.Size((4, 64, 128)), dtype=torch.float32
+    )
+    apply_fuse_tgmm_v2_dw_accum_pass(gm_mismatch)
+    self.assertEqual(
+        self._op_names(gm_mismatch).count(
+            "tt_experts::gmm_v2_swiglu_scaled_bwd_accum"
+        ),
+        0,
+    )
+    self.assertEqual(self._op_names(gm_mismatch).count("aten::add.Tensor"), 2)
 
   def test_config_default_is_off(self):
     self.assertFalse(TpuGraphTrainerCompileConfig().fuse_tgmm_v2_dw_accum)

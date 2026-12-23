@@ -85,12 +85,24 @@ def _dw13_producer(node: fx.Node) -> tuple[fx.Node, str] | None:
   return bwd, name
 
 
+def _tensor_shape_dtype(
+    node: fx.Node,
+) -> tuple[torch.Size, torch.dtype] | None:
+  val = node.meta.get("val")
+  if isinstance(val, torch.Tensor):
+    return val.shape, val.dtype
+  tm = node.meta.get("tensor_meta")
+  if tm is not None and hasattr(tm, "shape") and hasattr(tm, "dtype"):
+    return tm.shape, tm.dtype
+  return None
+
+
 def _same_tensor_meta(a: fx.Node, b: fx.Node) -> bool:
-  va = a.meta.get("val")
-  vb = b.meta.get("val")
-  if isinstance(va, torch.Tensor) and isinstance(vb, torch.Tensor):
-    return va.shape == vb.shape and va.dtype == vb.dtype
-  return va is None and vb is None
+  sa = _tensor_shape_dtype(a)
+  sb = _tensor_shape_dtype(b)
+  if sa is None or sb is None:
+    return False
+  return sa == sb
 
 
 def _resolve_accum_target(base_name: str) -> torch._ops.OpOverload:
@@ -134,7 +146,27 @@ def _fuse_in_graph(gm: fx.GraphModule, sub_name: str = "") -> int:
         late_get, late_bwd, late_name = lhs, bwd_lhs, name_lhs
 
       # Only fold into a non-accum late op (an accum op already has partial_sum).
+      # Left-associated chains `((d0 + d1) + d2)` fold fully into a chain of
+      # `*_bwd_accum` ops, while right-associated / balanced trees like
+      # `d0 + (d1 + d2)` safely skip the outer add.
       if late_name not in _BASE_TO_ACCUM_OP_NAME:
+        continue
+
+      # Replacing `late_bwd` with `new_bwd` changes output 1 from `dw13_late`
+      # to `dw13_early + dw13_late`. Guard against another separate
+      # `getitem(late_bwd, 1)` projection or a consumer of the full tuple.
+      dw13_users = [
+          u
+          for u in late_bwd.users
+          if u.op == "call_function"
+          and u.target is operator.getitem
+          and len(u.args) == 2
+          and u.args[1] == _DW13_OUTPUT_INDEX
+      ]
+      if dw13_users != [late_get] or any(
+          u.op != "call_function" or u.target is not operator.getitem
+          for u in late_bwd.users
+      ):
         continue
 
       # Ensure early_get sits before late_bwd in the FX node list.

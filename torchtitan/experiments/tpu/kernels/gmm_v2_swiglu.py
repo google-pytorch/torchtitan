@@ -486,6 +486,9 @@ def _gmm_v2_swiglu_bwd_impl(
   )
 
   # 4. wgrad_w13 and wgrad_w2 via tgmm_v2.
+  # Passing `partial_sum` adds a double-buffered accumulator tile in VMEM;
+  # safe at the default tile_n=2048 bf16, while larger tile_n (e.g. 4096) or
+  # fp32 accumulation requires capping tile_n accordingly.
   dw13 = _call_tgmm_v2(
       x,
       dgate_up_r2f,

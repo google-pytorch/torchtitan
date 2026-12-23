@@ -619,8 +619,6 @@ def _clear_ep_dispatcher_drop_refs(routed: nn.Module) -> None:
         dispatcher.last_dropped_count = None
     if hasattr(dispatcher, "last_overflow_count"):
         dispatcher.last_overflow_count = None
-    if hasattr(dispatcher, "last_received_count"):
-        dispatcher.last_received_count = None
 
 
 def _run_moe_pipelined_layers(

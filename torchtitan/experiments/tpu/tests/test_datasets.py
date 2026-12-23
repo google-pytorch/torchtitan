@@ -1,5 +1,6 @@
 """Tests for TPU dataset selection in `experiments/tpu/components/datasets.py`."""
 
+from collections import Counter
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ from absl.testing import absltest
 
 from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
+from torchtitan.experiments.tpu.components import balanced_packing
 from torchtitan.experiments.tpu.components import datasets
 from torchtitan.hf_datasets.text_datasets import DATASETS
 
@@ -175,6 +177,70 @@ class TPUGrainDataLoaderChatTest(absltest.TestCase):
     ) as logs:
       self._build(dataset="c4_test", prompt_field="question")
     self.assertIn("only apply to chat datasets", "\n".join(logs.output))
+
+  def test_balanced_attention_packing_build_preserves_rows_and_reorders(
+      self,
+  ) -> None:
+    seq_len = 128
+    rows_per_batch = 4
+    window_rows = 16
+    num_batches = window_rows // rows_per_batch
+    tokenizer = HuggingFaceTokenizer(tokenizer_path=self._TOKENIZER_PATH)
+
+    def _build_loader(window: int):
+      return datasets.TPUGrainDataLoader.Config(
+          dataset="c4_test",
+          shuffle=False,
+          seed=42,
+          balance_attention_window=window,
+      ).build(
+          dp_world_size=1,
+          dp_rank=0,
+          tokenizer=tokenizer,
+          max_context_length=seq_len,
+          num_tokens_per_microbatch=rows_per_batch * seq_len,
+      )
+
+    unbal = _build_loader(0)
+    bal = _build_loader(window_rows)
+    try:
+      # Verify the balanced iterator is active in the built Grain pipeline.
+      seen_bal_iter = False
+      stack = [bal._iterator]
+      while stack:
+        cur = stack.pop()
+        if isinstance(cur, balanced_packing._BalancedAttentionBatchIterator):
+          seen_bal_iter = True
+          break
+        parent = getattr(cur, "_parent", None)
+        if parent is not None:
+          stack.append(parent)
+        parents = getattr(cur, "_parents", None)
+        if parents:
+          stack.extend(parents)
+      self.assertTrue(seen_bal_iter)
+
+      def _collect_rows(loader) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
+        it = iter(loader)
+        rows = []
+        for _ in range(num_batches):
+          mb = next(it)
+          ids = mb.input.reshape(rows_per_batch, seq_len).tolist()
+          lbls = mb.labels.reshape(rows_per_batch, seq_len).tolist()
+          for r_ids, r_lbls in zip(ids, lbls, strict=True):
+            rows.append((tuple(r_ids), tuple(r_lbls)))
+        return rows
+
+      unbal_rows = _collect_rows(unbal)
+      bal_rows = _collect_rows(bal)
+    finally:
+      unbal.close()
+      bal.close()
+
+    self.assertLen(unbal_rows, window_rows)
+    self.assertLen(bal_rows, window_rows)
+    self.assertEqual(Counter(bal_rows), Counter(unbal_rows))
+    self.assertNotEqual(bal_rows, unbal_rows)
 
 
 class FluxRandomDataloaderTest(absltest.TestCase):

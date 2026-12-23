@@ -307,7 +307,7 @@ def offload_scan_activations(
         body = _scan_body(gm, node)
         outs = _outputs(body)
         num_carries = len(node.args[1])
-        # Guard multi-carry scans (e.g. TT_SCAN_MOE_CROSS_LAYER=1): saving
+        # Guard multi-carry scans (e.g. compile.scan_moe_cross_layer): saving
         # extra carry placeholders (k >= 1, such as prev_partial_b) across all
         # layers silently bloats HBM because SAVED_CARRY only offloads carry 0.
         if num_carries > 1:
@@ -351,6 +351,7 @@ def offload_scan_activations(
                 dtype,
                 kind,
             )
+        offloaded_indices: set[int] = set()
         for name in names:
             saved = [
                 i
@@ -391,6 +392,26 @@ def offload_scan_activations(
                             )
                             continue
                 _offload_one(gm, node, index, name)
+                offloaded_indices.add(index)
+        if num_carries > 1:
+            unoffloaded = [
+                (idx, outs[idx])
+                for idx in range(num_carries, len(outs))
+                if _is_named_save(body, outs[idx], LAYER_OUTPUT)
+                and idx not in offloaded_indices
+            ]
+            if unoffloaded:
+                details = ", ".join(
+                    f"out[{idx}]={o.name if isinstance(o, Node) else repr(o)}"
+                    for idx, o in unoffloaded
+                )
+                raise RuntimeError(
+                    f"scan offload: multi-carry scan {node.name} leaves "
+                    f"'{LAYER_OUTPUT}' in HBM ({details}); multi-carry scans "
+                    f"must offload '{LAYER_OUTPUT}' to host (check "
+                    "compile.scan_offload, compile.scan_offload_min_bytes, "
+                    "and compile.scan_offload_skip_last_layer_output)"
+                )
     if not num_forward_scans:
         raise RuntimeError(
             "scan offload found no forward scan; it needs "

@@ -215,6 +215,14 @@ def _call_scan_with_remat_policy(
     )
 
 
+def _has_routed_ep_experts(module: nn.Module) -> bool:
+    """Whether ``module`` contains TPU EP routed experts (or a staged stand-in)."""
+    return any(
+        isinstance(m, TpuRoutedExperts) or hasattr(m, "ep_dispatch_ag_stage")
+        for _, m in module.named_modules()
+    )
+
+
 def _roe_partial_shape(
     routed: nn.Module, h_mb: torch.Tensor
 ) -> tuple[int, ...]:
@@ -978,7 +986,7 @@ def _run_moe_cross_layer_step(
     )
     if partial_a is None or isinstance(partial_a, tuple):
         raise ValueError(
-            "TT_SCAN_MOE_CROSS_LAYER=1 requires a plain tensor partial from "
+            "compile.scan_moe_cross_layer requires a plain tensor partial from "
             "ep_gather_experts_reduce_stage (got None or tuple carrier)."
         )
     if plan.barriers > 0:
@@ -999,7 +1007,7 @@ def _run_moe_cross_layer_step(
     )
     if partial_b is None or isinstance(partial_b, tuple):
         raise ValueError(
-            "TT_SCAN_MOE_CROSS_LAYER=1 requires a plain tensor partial_b from "
+            "compile.scan_moe_cross_layer requires a plain tensor partial_b from "
             "ep_gather_experts_reduce_stage (got None or tuple carrier)."
         )
     if plan.barriers > 0:
@@ -1011,7 +1019,7 @@ def _run_moe_cross_layer_step(
         or partial_b.dtype != prev_partial_b.dtype
     ):
         raise ValueError(
-            "TT_SCAN_MOE_CROSS_LAYER=1 carry shape/dtype mismatch: "
+            "compile.scan_moe_cross_layer carry shape/dtype mismatch: "
             f"expected ({tuple(prev_partial_b.shape)}, {prev_partial_b.dtype}), "
             f"got ({tuple(partial_b.shape)}, {partial_b.dtype})"
         )
@@ -1522,11 +1530,13 @@ class StackedLayers(TpuLayerLoop):
         *,
         use_scan: bool,
         save_regions: tuple[str, ...] = (),
+        cross_layer_moe_carry: bool = False,
     ):
         super().__init__(layers)
         self.stacks = stacks
         self.use_scan = use_scan
         self.save_regions = save_regions
+        self.cross_layer_moe_carry = cross_layer_moe_carry
 
     def forward(self, h: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         multi_stack = len(self.stacks) > 1
@@ -1539,6 +1549,7 @@ class StackedLayers(TpuLayerLoop):
                 save_regions=self.save_regions,
                 require_all_save_regions=not multi_stack,
                 saved_regions_out=all_saved,
+                cross_layer_moe_carry=self.cross_layer_moe_carry,
                 **kwargs,
             )
         if (
@@ -2340,6 +2351,7 @@ class LayerStack:
         save_regions: tuple[str, ...] = (),
         require_all_save_regions: bool = True,
         saved_regions_out: set[str] | None = None,
+        cross_layer_moe_carry: bool = False,
         **kwargs,
     ):
         """Run the layers out of the stacks, one at a time or as one ``scan``.
@@ -2373,7 +2385,19 @@ class LayerStack:
         one layer is ever whole. See ``scan_fsdp``.
         """
         assert self._unregistered and not self._views_attached
+        if cross_layer_moe_carry and not use_scan:
+            raise ValueError(
+                "compile.scan_moe_cross_layer requires use_scan=True"
+            )
         if self.period > 1:
+            templates = list(self.layers.values())[: self.period]
+            if cross_layer_moe_carry and any(
+                _has_routed_ep_experts(t) for t in templates
+            ):
+                raise ValueError(
+                    "compile.scan_moe_cross_layer is not supported on "
+                    f"period > 1 routed stacks (got period={self.period})"
+                )
             return self._run_periodic(
                 h,
                 *args,
@@ -2528,23 +2552,15 @@ class LayerStack:
                     body, prequant, has_load_stats=has_load_stats
                 )
 
-            want_cross_layer = (
-                os.environ.get("TT_SCAN_MOE_CROSS_LAYER", "0") == "1"
-            )
             use_cross_layer = (
-                want_cross_layer
+                cross_layer_moe_carry
                 and moe_pipeline_plan is not None
                 and moe_pipeline_plan.pure_sc_tc
                 and not prequant
                 and len(self.layers) >= 2
             )
-            if want_cross_layer and not use_cross_layer:
-                has_routed = any(
-                    isinstance(m, TpuRoutedExperts)
-                    or hasattr(m, "ep_dispatch_ag_stage")
-                    for _, m in template.named_modules()
-                )
-                if has_routed:
+            if cross_layer_moe_carry and not use_cross_layer:
+                if _has_routed_ep_experts(template):
                     reasons = []
                     if moe_pipeline_plan is None:
                         reasons.append("no MoE pipeline plan")
@@ -2554,24 +2570,26 @@ class LayerStack:
                         reasons.append("prequantized FP8 weights active")
                     if len(self.layers) < 2:
                         reasons.append(f"n_layers={len(self.layers)} < 2")
-                    logger.warning(
-                        "LayerStack: TT_SCAN_MOE_CROSS_LAYER=1 inactive on "
-                        "routed stack (%s); falling back to standard scan",
-                        ", ".join(reasons),
+                    raise ValueError(
+                        "compile.scan_moe_cross_layer cannot run on routed "
+                        f"stack ({', '.join(reasons)}); disable "
+                        "compile.scan_moe_cross_layer or satisfy the "
+                        "requirements."
                     )
             if use_cross_layer:
                 if has_load_stats:
                     raise ValueError(
-                        "TT_SCAN_MOE_CROSS_LAYER=1 is not compatible with "
+                        "compile.scan_moe_cross_layer is not compatible with "
                         "log_required_ep_capacity_factor (EP load stats); "
                         "disable log_required_ep_capacity_factor or "
-                        "TT_SCAN_MOE_CROSS_LAYER."
+                        "compile.scan_moe_cross_layer."
                     )
                 if LAYER_OUTPUT not in save_regions:
                     raise ValueError(
-                        "TT_SCAN_MOE_CROSS_LAYER=1 requires 'layer_output' in "
-                        "compile.save_regions (and compile.scan_offload) so "
-                        "backward does not save carried partial_b tensors in HBM."
+                        "compile.scan_moe_cross_layer requires 'layer_output' "
+                        "in compile.save_regions (and compile.scan_offload) so "
+                        "backward does not save carried partial_b tensors in "
+                        "HBM."
                     )
                 seq_len = moe_pipeline_plan.seq_len
                 leading_size = h.shape[0]
@@ -2835,6 +2853,7 @@ def _apply_stacked_layers(
     use_scan: bool,
     save_regions: tuple[str, ...] = (),
     segment_lengths: tuple[int, ...] = (),
+    cross_layer_moe_carry: bool = False,
 ) -> None:
     """Stack the decoder layers' weights, and with ``use_scan`` run them as one.
 
@@ -2918,8 +2937,11 @@ def _apply_stacked_layers(
             "layers container, so stacking them would have no effect; the "
             "model config has to go through `tpu_model_class` first."
         )
+    if cross_layer_moe_carry and not use_scan:
+        raise ValueError("compile.scan_moe_cross_layer requires use_scan=True")
     segments = _segments(model.layers, segment_lengths)
     stacks = []
+    any_routed_stack = False
     for i, layers in enumerate(segments):
         # One segment keeps the plain name, so existing models are unchanged.
         # Each holder is its own module, and the sharding code finds every
@@ -2933,13 +2955,23 @@ def _apply_stacked_layers(
         if (
             LAYER_OUTPUT in save_regions
             and stack.period == 1
-            and os.environ.get("TT_SCAN_MOE_CROSS_LAYER", "0") != "1"
+            and not cross_layer_moe_carry
         ):
             raise ValueError(
                 f"save region {LAYER_OUTPUT!r} needs layers that repeat with a "
-                "period > 1 (or TT_SCAN_MOE_CROSS_LAYER=1); a one-layer scan "
-                "body already saves its input"
+                "period > 1 (or compile.scan_moe_cross_layer=True); a "
+                "one-layer scan body already saves its input"
             )
+        templates = list(stack.layers.values())[: stack.period]
+        stack_has_routed = any(_has_routed_ep_experts(t) for t in templates)
+        if cross_layer_moe_carry and stack_has_routed:
+            any_routed_stack = True
+            if stack.period > 1:
+                raise ValueError(
+                    "compile.scan_moe_cross_layer requires period=1 routed "
+                    f"MoE segments (got period={stack.period} for layers "
+                    f"{next(iter(layers.keys()))}-{next(reversed(layers.keys()))})"
+                )
         if expert_holder._parameters:
             setattr(model, EXPERT_STACK_ATTR + suffix, expert_holder)
         else:
@@ -2953,6 +2985,11 @@ def _apply_stacked_layers(
             next(reversed(layers.keys())),
             stack.period,
             "scan" if use_scan else "loop",
+        )
+    if cross_layer_moe_carry and not any_routed_stack:
+        raise ValueError(
+            "compile.scan_moe_cross_layer requires TPU expert parallelism "
+            "(TpuRoutedExperts, EP > 1) in at least one scan segment"
         )
     if use_scan:
         # Logged because `compile.memory_policy` does not reach the
@@ -2968,7 +3005,11 @@ def _apply_stacked_layers(
     # The container holds the same layer modules, so each stack's `layers`
     # keeps working and is deliberately not repointed at it.
     model.layers = StackedLayers(
-        model.layers, stacks, use_scan=use_scan, save_regions=save_regions
+        model.layers,
+        stacks,
+        use_scan=use_scan,
+        save_regions=save_regions,
+        cross_layer_moe_carry=cross_layer_moe_carry,
     )
 
 
@@ -2978,6 +3019,7 @@ def _stacked_model_class(
     use_scan: bool,
     save_regions: tuple[str, ...] = (),
     segment_lengths: tuple[int, ...] = (),
+    cross_layer_moe_carry: bool = False,
 ) -> type:
     """Build the ``Stacked<Model>`` subclass that stacks itself on construction.
 
@@ -2986,7 +3028,7 @@ def _stacked_model_class(
     do anything. Its ``__init__`` builds the model as usual and then stacks it.
 
     One class per (config class, ``use_scan``, ``save_regions``,
-    ``segment_lengths``), cached.
+    ``segment_lengths``, ``cross_layer_moe_carry``), cached.
     """
     base = tpu_model_class(config_cls)
 
@@ -2997,6 +3039,7 @@ def _stacked_model_class(
             use_scan=use_scan,
             save_regions=save_regions,
             segment_lengths=segment_lengths,
+            cross_layer_moe_carry=cross_layer_moe_carry,
         )
 
     def parallelize(self, **kwargs):
@@ -3055,6 +3098,7 @@ def with_tpu_stacked_layers(
     use_scan: bool,
     save_regions: tuple[str, ...] = (),
     segment_lengths: tuple[int, ...] = (),
+    cross_layer_moe_carry: bool = False,
 ) -> Decoder.Config:
     """Put ``model_config`` on a model that arrives already stacked.
 
@@ -3069,6 +3113,8 @@ def with_tpu_stacked_layers(
     keeps for backward; see ``scan_remat_policy``. ``segment_lengths`` splits
     the layers into consecutive runs, each stacked and scanned on its own, for
     models whose layers are not all the same shape; empty means one run.
+    ``cross_layer_moe_carry`` enables cross-layer 2-microbatch MoE combine
+    reduce-scatter carry across period-1 routed MoE segments.
 
     Builds on :func:`tpu_model_class`, and has to be applied in the same place
     and for the same reasons; see its docstring.
@@ -3076,6 +3122,10 @@ def with_tpu_stacked_layers(
     return derive(
         model_config,
         _stacked_model_class(
-            type(model_config), use_scan, save_regions, segment_lengths
+            type(model_config),
+            use_scan,
+            save_regions,
+            segment_lengths,
+            cross_layer_moe_carry,
         ).Config,
     )

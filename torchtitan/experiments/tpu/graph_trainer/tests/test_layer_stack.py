@@ -4138,16 +4138,14 @@ class CrossLayerMoeScanTest(absltest.TestCase):
                     torch._dynamo.config.patch(
                         skip_fwd_side_effects_in_bwd_under_checkpoint=True
                     ),
-                    patch.dict(
-                        os.environ,
-                        {
-                            "TT_SCAN_MOE_PIPELINE": "3",
-                            "TT_SCAN_MOE_CROSS_LAYER": "0",
-                        },
-                    ),
+                    patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
                 ):
                     torch._dynamo.reset()
-                    out_ref = stack_ref.run(pre_ref(x_ref), use_scan=True)
+                    out_ref = stack_ref.run(
+                        pre_ref(x_ref),
+                        use_scan=True,
+                        cross_layer_moe_carry=False,
+                    )
                     (out_ref * grad_out).sum().backward()
 
                 with (
@@ -4155,19 +4153,14 @@ class CrossLayerMoeScanTest(absltest.TestCase):
                     torch._dynamo.config.patch(
                         skip_fwd_side_effects_in_bwd_under_checkpoint=True
                     ),
-                    patch.dict(
-                        os.environ,
-                        {
-                            "TT_SCAN_MOE_PIPELINE": "3",
-                            "TT_SCAN_MOE_CROSS_LAYER": "1",
-                        },
-                    ),
+                    patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
                 ):
                     with self.assertRaisesRegex(ValueError, "layer_output"):
                         stack_test.run(
                             pre_test(x_test),
                             use_scan=True,
                             save_regions=(),
+                            cross_layer_moe_carry=True,
                         )
 
                 with (
@@ -4175,19 +4168,14 @@ class CrossLayerMoeScanTest(absltest.TestCase):
                     torch._dynamo.config.patch(
                         skip_fwd_side_effects_in_bwd_under_checkpoint=True
                     ),
-                    patch.dict(
-                        os.environ,
-                        {
-                            "TT_SCAN_MOE_PIPELINE": "3",
-                            "TT_SCAN_MOE_CROSS_LAYER": "1",
-                        },
-                    ),
+                    patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
                 ):
                     torch._dynamo.reset()
                     out_test = stack_test.run(
                         pre_test(x_test),
                         use_scan=True,
                         save_regions=(LAYER_OUTPUT,),
+                        cross_layer_moe_carry=True,
                     )
                     (out_test * grad_out).sum().backward()
 
@@ -4241,27 +4229,26 @@ class CrossLayerMoeScanTest(absltest.TestCase):
             torch._dynamo.config.patch(
                 skip_fwd_side_effects_in_bwd_under_checkpoint=True
             ),
-            patch.dict(
-                os.environ,
-                {"TT_SCAN_MOE_PIPELINE": "3", "TT_SCAN_MOE_CROSS_LAYER": "0"},
-            ),
+            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
         ):
             torch._dynamo.reset()
-            out_ref = stack_ref.run(pre_ref(x_ref), use_scan=True)
+            out_ref = stack_ref.run(
+                pre_ref(x_ref), use_scan=True, cross_layer_moe_carry=False
+            )
             (out_ref * grad_out).sum().backward()
 
         with (
             torch._dynamo.config.patch(
                 skip_fwd_side_effects_in_bwd_under_checkpoint=True
             ),
-            patch.dict(
-                os.environ,
-                {"TT_SCAN_MOE_PIPELINE": "3", "TT_SCAN_MOE_CROSS_LAYER": "1"},
-            ),
+            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
         ):
             torch._dynamo.reset()
             out_test = stack_test.run(
-                pre_test(x_test), use_scan=True, save_regions=(LAYER_OUTPUT,)
+                pre_test(x_test),
+                use_scan=True,
+                save_regions=(LAYER_OUTPUT,),
+                cross_layer_moe_carry=True,
             )
             (out_test * grad_out).sum().backward()
 
@@ -4291,10 +4278,7 @@ class CrossLayerMoeScanTest(absltest.TestCase):
                 "torchtitan.experiments.tpu.graph_trainer.layer_stack._ep_load_stat_paths",
                 return_value=["moe"],
             ),
-            patch.dict(
-                os.environ,
-                {"TT_SCAN_MOE_PIPELINE": "3", "TT_SCAN_MOE_CROSS_LAYER": "1"},
-            ),
+            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
         ):
             with self.assertRaisesRegex(
                 ValueError, "log_required_ep_capacity_factor"
@@ -4303,6 +4287,7 @@ class CrossLayerMoeScanTest(absltest.TestCase):
                     pre_test(x_test),
                     use_scan=True,
                     save_regions=(LAYER_OUTPUT,),
+                    cross_layer_moe_carry=True,
                 )
 
     @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
@@ -4374,12 +4359,13 @@ class CrossLayerMoeScanTest(absltest.TestCase):
                 {
                     "TT_SCAN_MOE_PIPELINE": "3",
                     "TT_SCAN_MOE_PIPELINE_BARRIERS": "2",
-                    "TT_SCAN_MOE_CROSS_LAYER": "0",
                 },
             ),
         ):
             torch._dynamo.reset()
-            out_ref = stack_ref.run(pre_ref(x_ref), use_scan=True)
+            out_ref = stack_ref.run(
+                pre_ref(x_ref), use_scan=True, cross_layer_moe_carry=False
+            )
             (out_ref * grad_out).sum().backward()
 
         with (
@@ -4391,13 +4377,15 @@ class CrossLayerMoeScanTest(absltest.TestCase):
                 {
                     "TT_SCAN_MOE_PIPELINE": "3",
                     "TT_SCAN_MOE_PIPELINE_BARRIERS": "2",
-                    "TT_SCAN_MOE_CROSS_LAYER": "1",
                 },
             ),
         ):
             torch._dynamo.reset()
             out_test = stack_test.run(
-                pre_test(x_test), use_scan=True, save_regions=(LAYER_OUTPUT,)
+                pre_test(x_test),
+                use_scan=True,
+                save_regions=(LAYER_OUTPUT,),
+                cross_layer_moe_carry=True,
             )
             (out_test * grad_out).sum().backward()
 
@@ -4426,6 +4414,276 @@ class CrossLayerMoeScanTest(absltest.TestCase):
         self.assertTrue(
             any(ATTENTION_INDEXER_MASK in str(w.message) for w in caught)
         )
+
+    @staticmethod
+    def _make_dense_block_cls():
+        class _DenseBlock(nn.Module):
+            def __init__(self, dim: int):
+                super().__init__()
+                self.proj = nn.Linear(dim, dim, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + torch.tanh(self.proj(x))
+
+        return _DenseBlock
+
+    @staticmethod
+    def _make_loop_model(layers: nn.ModuleDict) -> nn.Module:
+        class _LoopModel(nn.Module):
+            runs_tpu_layer_loop = True
+
+            def __init__(self, layer_dict: nn.ModuleDict):
+                super().__init__()
+                self.layers = layer_dict
+
+            def init_states(self, **kwargs):
+                del kwargs
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.layers(x)
+
+        return _LoopModel(layers)
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_cross_layer_scan_rejects_ineligible_routed_stacks(self):
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            LAYER_OUTPUT,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _apply_stacked_layers,
+        )
+
+        block_cls = TestPeriodicMoePipeline._make_generic_moe_block_cls()
+        dense_cls = self._make_dense_block_cls()
+        dim = 8
+        _, _, _, pre_test, _, _, _, stack_test = self._build_pair(
+            block_cls, 3, dim
+        )
+        x = torch.randn(4, 4, dim, requires_grad=True)
+
+        with self.subTest("pipeline_disabled"):
+            with patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "0"}):
+                with self.assertRaisesRegex(
+                    ValueError, "no MoE pipeline plan"
+                ):
+                    stack_test.run(
+                        pre_test(x),
+                        use_scan=True,
+                        save_regions=(LAYER_OUTPUT,),
+                        cross_layer_moe_carry=True,
+                    )
+
+        with self.subTest("pipeline_not_mode_3"):
+            with patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "1"}):
+                with self.assertRaisesRegex(
+                    ValueError, "not mode=3 pure_sc_tc"
+                ):
+                    stack_test.run(
+                        pre_test(x),
+                        use_scan=True,
+                        save_regions=(LAYER_OUTPUT,),
+                        cross_layer_moe_carry=True,
+                    )
+
+        with self.subTest("single_layer_routed_stack"):
+            _, _, _, pre_1, _, _, _, stack_1 = self._build_pair(
+                block_cls, 1, dim
+            )
+            with patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}):
+                with self.assertRaisesRegex(ValueError, "n_layers=1 < 2"):
+                    stack_1.run(
+                        pre_1(x),
+                        use_scan=True,
+                        save_regions=(LAYER_OUTPUT,),
+                        cross_layer_moe_carry=True,
+                    )
+
+        with self.subTest("prequant_active"):
+            with (
+                patch.object(
+                    LayerStack,
+                    "_plan_prequantized_gathers",
+                    return_value=[("moe", ["w"], None, None, None)],
+                ),
+                patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
+            ):
+                with self.assertRaisesRegex(
+                    ValueError, "prequantized FP8 weights active"
+                ):
+                    stack_test.run(
+                        pre_test(x),
+                        use_scan=True,
+                        save_regions=(LAYER_OUTPUT,),
+                        cross_layer_moe_carry=True,
+                    )
+
+        with self.subTest("ep_disabled_no_ep_mesh"):
+            _, layers_no_ep, _, pre_no_ep, _, _, _, stack_no_ep = (
+                self._build_pair(block_cls, 3, dim)
+            )
+            for blk in layers_no_ep.values():
+                blk.moe.routed_experts.token_dispatcher.ep_mesh = None
+            with patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}):
+                with self.assertRaisesRegex(
+                    ValueError, "no MoE pipeline plan"
+                ):
+                    stack_no_ep.run(
+                        pre_no_ep(x),
+                        use_scan=True,
+                        save_regions=(LAYER_OUTPUT,),
+                        cross_layer_moe_carry=True,
+                    )
+
+        def _make_moe_block(*args, **kwargs):
+            blk = block_cls(*args, **kwargs)
+            blk.moe.load_balance_coeff = None
+            return blk
+
+        with self.subTest("routed_period_gt_1_run"):
+            layers_p2 = nn.ModuleDict({
+                "0": _make_moe_block(dim, num_experts=4),
+                "1": _make_moe_block(dim, num_experts=6),
+                "2": _make_moe_block(dim, num_experts=4),
+                "3": _make_moe_block(dim, num_experts=6),
+            })
+            holder_p2 = LayerStackHolder()
+            stack_p2 = LayerStack(layers_p2, holder_p2)
+            stack_p2.unregister_and_allocate()
+            self.assertEqual(stack_p2.period, 2)
+            with self.assertRaisesRegex(ValueError, "period > 1 routed stacks"):
+                stack_p2.run(
+                    x,
+                    use_scan=True,
+                    save_regions=(LAYER_OUTPUT,),
+                    cross_layer_moe_carry=True,
+                )
+
+        with self.subTest("routed_period_gt_1_apply_stacked"):
+            model_p2 = self._make_loop_model(
+                nn.ModuleDict({
+                    "0": _make_moe_block(dim, num_experts=4),
+                    "1": _make_moe_block(dim, num_experts=6),
+                    "2": _make_moe_block(dim, num_experts=4),
+                    "3": _make_moe_block(dim, num_experts=6),
+                })
+            )
+            with self.assertRaisesRegex(ValueError, "period=1 routed MoE"):
+                _apply_stacked_layers(
+                    model_p2,
+                    use_scan=True,
+                    save_regions=(LAYER_OUTPUT,),
+                    cross_layer_moe_carry=True,
+                )
+
+        with self.subTest("dense_only_zero_routed_ep_experts"):
+            model_dense = self._make_loop_model(
+                nn.ModuleDict({"0": dense_cls(dim), "1": dense_cls(dim)})
+            )
+            with self.assertRaisesRegex(ValueError, "TpuRoutedExperts"):
+                _apply_stacked_layers(
+                    model_dense,
+                    use_scan=True,
+                    save_regions=(LAYER_OUTPUT,),
+                    cross_layer_moe_carry=True,
+                )
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_cross_layer_scan_multi_segment_dense_plus_moe_parity(self):
+        from torchtitan.experiments.tpu.components import scan_backward_patch
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            LAYER_OUTPUT,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _apply_stacked_layers,
+        )
+
+        self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
+        torch.manual_seed(29)
+        block_cls = TestPeriodicMoePipeline._make_generic_moe_block_cls()
+        dense_cls = self._make_dense_block_cls()
+        dim = 8
+
+        def _make_hybrid_model():
+            layers = nn.ModuleDict({
+                "0": dense_cls(dim),
+                "1": dense_cls(dim),
+                "2": block_cls(dim),
+                "3": block_cls(dim),
+                "4": block_cls(dim),
+            })
+            for k in ("2", "3", "4"):
+                layers[k].moe.load_balance_coeff = None
+            return self._make_loop_model(layers)
+
+        model_ref = _make_hybrid_model()
+        model_test = _make_hybrid_model()
+        pre_ref = nn.Linear(dim, dim, bias=False)
+        pre_test = nn.Linear(dim, dim, bias=False)
+        pre_test.load_state_dict(pre_ref.state_dict())
+
+        _apply_stacked_layers(
+            model_ref,
+            use_scan=True,
+            save_regions=(),
+            segment_lengths=(2, 3),
+            cross_layer_moe_carry=False,
+        )
+        _apply_stacked_layers(
+            model_test,
+            use_scan=True,
+            save_regions=(LAYER_OUTPUT,),
+            segment_lengths=(2, 3),
+            cross_layer_moe_carry=True,
+        )
+        self.assertLen(model_test.layers.stacks, 2)
+        self.assertTrue(model_test.layers.cross_layer_moe_carry)
+
+        with torch.no_grad():
+            ref_params = dict(model_ref.named_parameters())
+            test_params = dict(model_test.named_parameters())
+            self.assertEqual(set(ref_params), set(test_params))
+            for pname, pref in ref_params.items():
+                pref.copy_(torch.randn_like(pref) * 0.1)
+                test_params[pname].copy_(pref)
+
+        x_ref = torch.randn(4, 4, dim, requires_grad=True)
+        x_test = x_ref.detach().clone().requires_grad_(True)
+        grad_out = torch.randn(4, 4, dim)
+
+        with (
+            torch._dynamo.config.patch(
+                skip_fwd_side_effects_in_bwd_under_checkpoint=True
+            ),
+            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
+        ):
+            torch._dynamo.reset()
+            out_ref = model_ref(pre_ref(x_ref))
+            (out_ref * grad_out).sum().backward()
+
+        with (
+            torch._dynamo.config.patch(
+                skip_fwd_side_effects_in_bwd_under_checkpoint=True
+            ),
+            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
+        ):
+            torch._dynamo.reset()
+            out_test = model_test(pre_test(x_test))
+            (out_test * grad_out).sum().backward()
+
+        torch.testing.assert_close(out_test, out_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(x_test.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(
+            pre_test.weight.grad, pre_ref.weight.grad, rtol=1e-5, atol=1e-5
+        )
+        test_params = dict(model_test.named_parameters())
+        for pname, pref in model_ref.named_parameters():
+            torch.testing.assert_close(
+                test_params[pname].grad,
+                pref.grad,
+                rtol=1e-5,
+                atol=1e-5,
+                msg=f"grad mismatch on {pname}",
+            )
 
 
 if __name__ == "__main__":

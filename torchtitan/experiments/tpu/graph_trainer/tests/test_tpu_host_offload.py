@@ -321,6 +321,133 @@ class ScanOffloadTest(parameterized.TestCase):
             ["lo0", "stack"],
         )
 
+    def _multi_carry_pair(self, num_layer_outputs: int = 1):
+        """Returns a 3-carry scan pair saving carry[0] and ``layer_output``."""
+        fwd_g = torch.fx.Graph()
+        c0 = fwd_g.placeholder("c0")
+        c1 = fwd_g.placeholder("c1")
+        c2 = fwd_g.placeholder("c2")
+        for p in (c0, c1, c2):
+            p.meta["val"] = torch.empty(4, 4)
+        fwd_g.placeholder("x").meta["val"] = torch.empty(4, 4)
+        saved_carry = fwd_g.call_function(
+            torch.ops.aten.clone.default, args=(c0,)
+        )
+        saved_carry.name = "saved_carry"
+        saved_carry.meta["val"] = torch.empty(_STACK[1:])
+        layer_outs = [
+            _mm(
+                fwd_g,
+                c0,
+                _STACK[1:],
+                name=f"layer_out_{idx}",
+                region=LAYER_OUTPUT,
+            )
+            for idx in range(num_layer_outputs)
+        ]
+        fwd_g.output(
+            (
+                _mm(fwd_g, c0, (4, 4)),
+                _mm(fwd_g, c1, (4, 4)),
+                _mm(fwd_g, c2, (4, 4)),
+                saved_carry,
+                *layer_outs,
+            )
+        )
+
+        bwd_g = torch.fx.Graph()
+        bwd_g.placeholder("grad").meta["val"] = torch.empty(4, 4)
+        i = bwd_g.placeholder("i")
+        i.meta["val"] = torch.empty(())
+        rows = []
+        for pname in (
+            "stack",
+            *(f"lo{idx}" for idx in range(num_layer_outputs)),
+        ):
+            p = bwd_g.placeholder(pname)
+            p.meta["val"] = torch.empty(_STACK)
+            row = bwd_g.call_function(
+                torch.ops.aten.index_select.default, args=(p, 0, i)
+            )
+            row.meta["val"] = torch.empty(_STACK[1:])
+            rows.append(row)
+        bwd_g.output((_mm(bwd_g, rows[0], (4, 4)),))
+
+        g = self.graph
+        c_inits = [
+            _mm(g, self.x, (4, 4), name=f"carry_init_{k}") for k in range(3)
+        ]
+        xs = _mm(g, self.x, (6, 4, 4), name="xs_in")
+        fwd = g.call_function(
+            _SCAN, args=(self._attach(fwd_g), c_inits, [xs], ())
+        )
+        fwd.meta["autograd_backward"] = False
+        stacks = []
+        for out_idx, name in (
+            (3, "layer_stack"),
+            *(
+                (4 + idx, f"lo{idx}_stack")
+                for idx in range(num_layer_outputs)
+            ),
+        ):
+            node = g.call_function(operator.getitem, args=(fwd, out_idx))
+            node.name = name
+            node.meta["val"] = torch.empty(_STACK)
+            node.meta["autograd_backward"] = False
+            stacks.append(node)
+        counter = _mm(g, self.x, (6,), name="arange")
+        grad = _mm(g, self.x, (4, 4), name="grad_init")
+        bwd = g.call_function(
+            _SCAN,
+            args=(self._attach(bwd_g), [grad], [counter], tuple(stacks)),
+        )
+        bwd.meta["autograd_backward"] = True
+        g.output(bwd)
+        return fwd, stacks, bwd
+
+    def test_multi_carry_offloads_layer_output_when_configured(self):
+        fwd, _, bwd = self._multi_carry_pair(num_layer_outputs=1)
+        gm = self._gm()
+        offload_scan_activations(gm, ("layer_input", LAYER_OUTPUT))
+        self.assertEqual(
+            [n.args[0].name for n in _ao_nodes(gm, fwd, _OFFLOAD)],
+            ["saved_carry", "layer_out_0"],
+        )
+        self.assertEqual(
+            sorted(n.args[0].args[0].name for n in _ao_nodes(gm, bwd, _RELOAD)),
+            ["lo0", "stack"],
+        )
+
+    def test_multi_carry_requires_layer_output_in_offload_names(self):
+        self._multi_carry_pair(num_layer_outputs=1)
+        gm = self._gm()
+        with self.assertRaisesRegex(RuntimeError, "compile.scan_offload"):
+            offload_scan_activations(gm, ("layer_input",))
+
+    def test_multi_carry_rejects_layer_output_skipped_by_min_bytes(self):
+        _, stacks, _ = self._multi_carry_pair(num_layer_outputs=1)
+        lo_val = stacks[1].meta["val"]
+        lo_bytes = lo_val.numel() * lo_val.element_size()
+        gm = self._gm()
+        with self.assertRaisesRegex(RuntimeError, "scan_offload_min_bytes"):
+            offload_scan_activations(
+                gm,
+                ("layer_input", LAYER_OUTPUT),
+                min_bytes=lo_bytes + 1,
+            )
+
+    def test_multi_carry_rejects_skip_last_layer_output(self):
+        self._multi_carry_pair(num_layer_outputs=2)
+        gm = self._gm()
+        with self.assertRaisesRegex(
+            RuntimeError, "scan_offload_skip_last_layer_output"
+        ):
+            offload_scan_activations(
+                gm,
+                ("layer_input", LAYER_OUTPUT),
+                skip_last_layer_output=True,
+            )
+
 
 _LAYERS, _TOKENS, _DIM = 3, 16, 8
 

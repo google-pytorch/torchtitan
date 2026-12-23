@@ -28,7 +28,7 @@ if __name__ == "__main__":
 import ray
 import ray.util.scheduling_strategies
 
-from torchtitan.config.manager import ConfigManager
+from torchtitan.experiments.tpu.config_manager import ConfigManager
 from torchtitan.rl.controller import Controller
 from torchtitan.experiments.tpu.rl_nc_ray.trainer import RayTPUPolicyTrainer
 from torchtitan.experiments.tpu.rl_nc_ray.generator import RayVLLMGenerator

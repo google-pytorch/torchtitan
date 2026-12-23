@@ -25,6 +25,9 @@ from torchtitan.components.data.loader import GrainDataLoader
 from torchtitan.components.data.packing import ConcatThenSplitPackingConfig
 from torchtitan.components.data.packing import FirstFitPackingConfig
 from torchtitan.components.data.sources import HuggingFaceRandomAccessSource
+from torchtitan.experiments.tpu.components.balanced_packing import (
+    BalancedAttentionPackingConfig,
+)
 from torchtitan.hf_datasets.text_datasets import ChatProcessor
 from torchtitan.hf_datasets.text_datasets import DATASETS
 
@@ -189,6 +192,23 @@ class TPUGrainDataLoader(GrainDataLoader):
     """Chat datasets only: overrides the field holding the prompt."""
     response_field: str | None = None
     """Chat datasets only: overrides the field holding the response."""
+    balance_attention_window: int = 0
+    """Local window of packed ``max_context_length`` rows for Splash LPT batch balancing (0=off)."""
+    balance_attention_microbatches: int = 2
+    """Sub-batch splits balanced inside each local batch when ``balance_attention_window > 0``."""
+
+    def __post_init__(self) -> None:
+      GrainDataLoader.Config.__post_init__(self)
+      if self.balance_attention_window < 0:
+        raise ValueError(
+            "balance_attention_window must be non-negative, got "
+            f"{self.balance_attention_window}"
+        )
+      if self.balance_attention_microbatches <= 0:
+        raise ValueError(
+            "balance_attention_microbatches must be positive, got "
+            f"{self.balance_attention_microbatches}"
+        )
 
   def __init__(self, config: Config, **kwargs: Any) -> None:
     if isinstance(config.dataset, str):
@@ -203,6 +223,11 @@ class TPUGrainDataLoader(GrainDataLoader):
             f" datasets {sorted(CHAT_DATASETS)}; ignored for {config.dataset!r}."
         )
       if config.dataset in CHAT_DATASETS:
+        if config.balance_attention_window > 0:
+          raise ValueError(
+              "balance_attention_window is only supported for text datasets in "
+              f"DATASETS, not chat dataset {config.dataset!r}."
+          )
         ds_cfg = FirstFitPackingConfig(
             dataset=_chat_dataset(
                 config.dataset,
@@ -213,10 +238,21 @@ class TPUGrainDataLoader(GrainDataLoader):
             )
         )
       elif config.dataset in DATASETS:
-        ds_cfg = ConcatThenSplitPackingConfig(
-            dataset=_text_dataset(config.dataset, config.dataset_path)
-        )
+        text_ds = _text_dataset(config.dataset, config.dataset_path)
+        if config.balance_attention_window > 0:
+          ds_cfg = BalancedAttentionPackingConfig(
+              dataset=text_ds,
+              window_rows=config.balance_attention_window,
+              microbatches_per_batch=config.balance_attention_microbatches,
+          )
+        else:
+          ds_cfg = ConcatThenSplitPackingConfig(dataset=text_ds)
       else:
+        if config.balance_attention_window > 0:
+          raise ValueError(
+              "balance_attention_window is only supported for text datasets in "
+              f"DATASETS, not {config.dataset!r}."
+          )
         from torchtitan.models.flux.flux_datasets import (  # pylint: disable=g-import-not-at-top
             DATASETS as FLUX_DATASETS,
             FluxSampleProcessor,

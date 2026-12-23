@@ -53,7 +53,7 @@ from torchtitan.experiments.tpu.graph_trainer.tests.test_layer_stack import (
     SEQ_LEN,
     TOKENS,
 )
-from torchtitan.models.deepseek_v3 import model_registry as deepseek_v3_registry
+from torchtitan.models.deepseek_v3 import build_model_config as deepseek_v3_registry
 
 
 def _models(device, world_size):

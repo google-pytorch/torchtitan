@@ -13,7 +13,10 @@ import torch
 
 from torchtitan.config import derive
 from torchtitan.config.transform import ModelConfigConverter
-from torchtitan.models.common.moe import TokenChoiceTopKRouter
+from torchtitan.models.common.moe import (
+    RoundRobinTokenChoiceTopKRouter,
+    TokenChoiceTopKRouter,
+)
 from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
 
 
@@ -133,10 +136,28 @@ class TpuDeepSeekV3Router(TpuTokenChoiceTopKRouter, DeepSeekV3Router):
     vpu_gather_fwd: bool = False
 
 
+class TpuRoundRobinTokenChoiceTopKRouter(
+    TpuTokenChoiceTopKRouter, RoundRobinTokenChoiceTopKRouter
+):
+  """``RoundRobinTokenChoiceTopKRouter`` with ``TpuTokenChoiceTopKRouter``'s gather.
+
+  The MRO keeps ``RoundRobinTokenChoiceTopKRouter._select_experts`` (upstream
+  #4908's replacement for ``_debug_force_load_balance``) and takes the TPU
+  ``_gather_topk_scores``.
+  """
+
+  @dataclass(kw_only=True, slots=True)
+  class Config(TpuTokenChoiceTopKRouter.Config):
+    pass
+
+
 # Upstream router config type -> its TPU router config. Exact types only: other
 # subclasses change routing in ways the TPU routers would drop.
 _TPU_ROUTER_CONFIGS = {
     TokenChoiceTopKRouter.Config: TpuTokenChoiceTopKRouter.Config,
+    RoundRobinTokenChoiceTopKRouter.Config: (
+        TpuRoundRobinTokenChoiceTopKRouter.Config
+    ),
     DeepSeekV3Router.Config: TpuDeepSeekV3Router.Config,
 }
 
@@ -200,6 +221,7 @@ class TpuRouterConverter(ModelConfigConverter):
 
 __all__ = [
     "TpuDeepSeekV3Router",
+    "TpuRoundRobinTokenChoiceTopKRouter",
     "TpuRouterConverter",
     "TpuTokenChoiceTopKRouter",
     "to_tpu_router_config",

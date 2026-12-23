@@ -13,7 +13,7 @@ import copy
 
 import torchtitan.experiments.tpu.deepseek_v3 as deepseek_v3_tpu
 import torchtitan.models.common as common_models
-import torchtitan.models.deepseek_v3 as deepseek_v3_models
+import torchtitan.models.deepseek_v3.flavors as deepseek_v3_models
 from torchtitan.config import derive
 from torchtitan.experiments.tpu.deepseek_v32.model import (
     INDEXER_HEAD_DIM,

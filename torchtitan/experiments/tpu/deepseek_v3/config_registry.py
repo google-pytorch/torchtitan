@@ -790,9 +790,14 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16() -> TpuGraphTrainer.Config:
 
   No FP8 anywhere: BF16 matmuls and unified ``gmm_v2`` + fused ``w13_ED2F``
   expert GMMs, FP32 gradient reduce and FP32 Adam states. As in the EP 16
-  recipe, each layer's expert weight gradients are summed over the 2 token
-  chunks in BF16 before the reduce. Global batch 2048 x 4096 (4 sequences per
-  rank); 2 per rank also runs. On top of the EP 16 recipe:
+  recipe, this inherits ``tpu.ep_chunk_dw_fp32=False`` so each layer's expert
+  weight gradients accumulate in BF16 across the 2 token chunks and any
+  overflow tail windows (keeping per-layer ``dw13_acc``/``dw2_acc`` at
+  1.31 GiB vs 2.63 GiB in FP32 to preserve 4/core HBM headroom on 96 GiB
+  TPU7x, at the cost of one BF16 rounding per overflow window; pass
+  ``--tpu-config.ep-chunk-dw-fp32`` to accumulate in FP32 when headroom
+  permits, e.g. at 2/core). Global batch 2048 x 4096 (4 sequences per rank);
+  2 per rank also runs. On top of the EP 16 recipe:
   - expert-bias balancer at 1e-3 (DeepSeek-V3 paper);
   - ``use_gmm_v2=True`` + ``use_fused_w13=True`` with DeepSeek-V3 TPU7x tiles
     and fused BF16 RoE backward gather (``ep_roe_bf16_fused_bwd_gather=True``);
@@ -812,6 +817,11 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16() -> TpuGraphTrainer.Config:
     ties dropped from the backward body;
   - the max-async-overlap pass after XLA scheduling;
   - SparseCore reduce-scatters scheduled as 6x slower, so they start earlier.
+
+  Pre-#505 (draft #496) baseline for reference: split ``w1_EDF``/``w3_EDF``
+  without ``gmm_v2``/``fused_w13``, ``ep_capacity_factor=1.5``,
+  ``ep_overflow_mode="drop"``, ``balance_attention_window=0``, and
+  ``pin_ops=("ag", "efsdp_rs")``.
   """
   config = deepseek_v3_671b_fsdp_scan_ep16_4x8x8()
   assert config.model is not None

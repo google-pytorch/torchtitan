@@ -206,6 +206,48 @@ class BalancedPackingTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "positive"):
       TPUGrainDataLoader.Config(balance_attention_microbatches=0)
 
+  def test_single_row_microbatch_warns_and_returns_unbalanced(self) -> None:
+    from torchtitan.components.tokenizer import HuggingFaceTokenizer
+    from torchtitan.experiments.tpu.components.datasets import TPUGrainDataLoader
+
+    tokenizer = HuggingFaceTokenizer(tokenizer_path="tests/assets/tokenizer")
+    unbal = TPUGrainDataLoader.Config(
+        dataset="c4_test", shuffle=False, seed=42, balance_attention_window=0
+    ).build(
+        dp_world_size=1,
+        dp_rank=0,
+        tokenizer=tokenizer,
+        max_context_length=128,
+        num_tokens_per_microbatch=128,
+    )
+    try:
+      with self.assertLogs(
+          "torchtitan.experiments.tpu.components.balanced_packing",
+          level="WARNING",
+      ) as logs:
+        bal = TPUGrainDataLoader.Config(
+            dataset="c4_test",
+            shuffle=False,
+            seed=42,
+            balance_attention_window=16,
+        ).build(
+            dp_world_size=1,
+            dp_rank=0,
+            tokenizer=tokenizer,
+            max_context_length=128,
+            num_tokens_per_microbatch=128,
+        )
+      try:
+        self.assertIn("has no effect", "\n".join(logs.output))
+        np.testing.assert_array_equal(
+            next(iter(unbal)).input.numpy(),
+            next(iter(bal)).input.numpy(),
+        )
+      finally:
+        bal.close()
+    finally:
+      unbal.close()
+
 
 if __name__ == "__main__":
   absltest.main()

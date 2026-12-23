@@ -32,6 +32,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
+import logging
 import math
 from typing import Any
 
@@ -45,6 +46,8 @@ from torchtitan.components.data.packing import (
     _text_sequence_to_packing_input,
 )
 from torchtitan.components.data.types import DatasetBuildContext, DatasetIterationPolicy
+
+logger = logging.getLogger(__name__)
 
 # Weight ratio matching TPU7x mla_splash latency for 2x FWD (fwd + bwd remat)
 # plus 1x BWD: (2 * 12.67/40) / (20.21/80) = 2.508 ~= 5 / 2.
@@ -439,6 +442,12 @@ class BalancedAttentionPackingConfig:
         )
     )
     if rows_per_batch == 1:
+      logger.warning(
+          "balance_attention_window=%d has no effect: each microbatch is one "
+          "%d-token row, so there is nothing to balance within a microbatch.",
+          self.window_rows,
+          context.max_context_length,
+      )
       return dataset
     seed = (
         dataset_iteration_policy.seed

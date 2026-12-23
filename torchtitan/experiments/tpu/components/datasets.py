@@ -198,7 +198,7 @@ class TPUGrainDataLoader(GrainDataLoader):
     """Sub-batch splits balanced inside each local batch when ``balance_attention_window > 0``."""
 
     def __post_init__(self) -> None:
-      super().__post_init__()
+      GrainDataLoader.Config.__post_init__(self)
       if self.balance_attention_window < 0:
         raise ValueError(
             "balance_attention_window must be non-negative, got "

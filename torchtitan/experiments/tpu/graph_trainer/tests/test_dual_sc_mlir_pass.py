@@ -924,7 +924,14 @@ class DualScEpEfsdpDisambiguationTest(unittest.TestCase):
     self.assertEqual(_routing(stats), (1, 1, 1, 0))
 
   def test_pin_efsdp_rs_pins_only_expert_fsdp_reduce_scatter_to_sc1(self):
-    mlir = _module(_EP_EFSDP_OPS)
+    # Index 4: a world-wide (256) non-EP reduce-scatter, wider than efsdp.
+    mlir = _module(
+        _EP_EFSDP_OPS
+        + [(
+            "rs", "tensor<1024x1024xbf16>", "tensor<4x1024xbf16>", 0,
+            [list(range(256))],
+        )]
+    )
     # No FSDP size covers the expert-FSDP groups: efsdp_rs alone sends their
     # reduce-scatter to SC1. Their all-gather and the EP reduce-scatter stay on
     # the TensorCore; the EP all-gather goes to SC0 as before.
@@ -947,6 +954,9 @@ class DualScEpEfsdpDisambiguationTest(unittest.TestCase):
         {i: c[0] for i, c in _summarize_calls(rewritten).items()},
         {0: "tt_sc0_ag_0", 3: "tt_sc1_rs_1"},
     )
+
+    # The world-wide reduce-scatter (index 4) is not efsdp-wide: unpinned.
+    self.assertNotIn(4, _summarize_calls(rewritten))
 
     # Without a registered efsdp axis it pins no reduce-scatter.
     _, stats = _MOD.rewrite_mlir_dual_sc_collectives(

@@ -2197,6 +2197,33 @@ class TestPeriodicMoePipeline(unittest.TestCase):
             disp.ep_capacity_factor = 1.25
             self.assertIsNone(_prepare_moe_pipeline([blk], x, ()))
 
+        # 1b. Mode 3 (pure_sc_tc) allows capped chunked overflow iff the routed
+        # experts advertise supports_chunked_pure_tc_stage(h).
+        with (
+            set_unflatten_seq_len(SEQ_LEN),
+            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
+        ):
+            blk = block_cls(8)
+            routed = blk.moe.routed_experts
+            disp = routed.token_dispatcher
+            disp.ep_overflow_mode = "chunked"
+            disp.ep_capacity_factor = 1.25
+            disp.resolve_ep_transport = lambda _h: "ring_of_experts"
+            routed.ep_dispatch_ag_stage = lambda *a, **kw: None
+            # Missing supports_chunked_pure_tc_stage -> gated off.
+            self.assertIsNone(_prepare_moe_pipeline([blk], x, ()))
+            # Unsupported (e.g., FP8 experts) -> gated off.
+            routed.supports_chunked_pure_tc_stage = lambda _h=None: False
+            self.assertIsNone(_prepare_moe_pipeline([blk], x, ()))
+            # Supported (unified gmm_v2 or non-FP8 split experts) -> allowed!
+            routed.supports_chunked_pure_tc_stage = lambda _h=None: True
+            self.assertIsNotNone(_prepare_moe_pipeline([blk], x, ()))
+
+        with (
+            set_unflatten_seq_len(SEQ_LEN),
+            patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "1"}),
+        ):
+
             # 2. Blocks with post-MoE transforms (e.g. DeepSeek-V4 hc_post) gate off.
             blk = block_cls(8)
             blk.hc_post = nn.Identity()

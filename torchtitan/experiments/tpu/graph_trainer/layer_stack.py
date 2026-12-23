@@ -361,12 +361,19 @@ def _find_pipeline_routed_experts(
     dispatcher = getattr(routed, "token_dispatcher", None)
     if dispatcher is None or getattr(dispatcher, "ep_mesh", None) is None:
         return None
-    # Staged combine helpers do not attach chunked-overflow tail weights.
+    # Staged combine helpers do not attach chunked-overflow tail weights, except
+    # pure-SC/TC mode 3 when the routed experts run the unified chunked TC stage.
     if (
         getattr(dispatcher, "ep_overflow_mode", None) == "chunked"
         and getattr(dispatcher, "ep_capacity_factor", None) is not None
     ):
-        return None
+        supports_chunked_tc = (
+            pure_sc_tc
+            and callable(getattr(routed, "supports_chunked_pure_tc_stage", None))
+            and routed.supports_chunked_pure_tc_stage(h)
+        )
+        if not supports_chunked_tc:
+            return None
     if pure_sc_tc:
         resolve = getattr(dispatcher, "resolve_ep_transport", None)
         if (

@@ -224,15 +224,41 @@ def _call_tgmm_v2(
     num_actual_groups: int,
     tile_info: tokamax_gmm_v2.TileSizes | None,
     preferred_element_type: jnp.dtype,
+    partial_sum: jax.Array | None = None,
 ) -> jax.Array:
   kwargs: dict[str, object] = dict(
       preferred_element_type=preferred_element_type,
   )
   if tile_info is not None:
     kwargs["tile_info"] = tile_info
+  if partial_sum is not None:
+    kwargs["partial_sum"] = partial_sum
   return tokamax_tgmm_v2.tgmm_v2(
       lhs, rhs, group_sizes, num_actual_groups=num_actual_groups, **kwargs
   )
+
+
+def _cap_partial_sum_tgmm_tiles(
+    tgmm_w13: tokamax_gmm_v2.TileSizes | None,
+    tgmm_w2: tokamax_gmm_v2.TileSizes | None,
+    *,
+    w13_out_dtype: jnp.dtype,
+    w2_out_dtype: jnp.dtype,
+    has_dw13_ps: bool,
+    has_dw2_ps: bool,
+) -> tuple[tokamax_gmm_v2.TileSizes | None, tokamax_gmm_v2.TileSizes | None]:
+  """Caps TGMM tile_n/tile_k when partial_sum adds a double-buffered VMEM tile."""
+  if has_dw13_ps and tgmm_w13 is not None:
+    max_n = 1024 if jnp.dtype(w13_out_dtype) == jnp.float32 else 2048
+    if tgmm_w13.tile_n > max_n:
+      tgmm_w13 = dataclasses.replace(tgmm_w13, tile_n=max_n)
+  if has_dw2_ps and tgmm_w2 is not None:
+    max_n = 1792
+    if tgmm_w2.tile_n > max_n:
+      tgmm_w2 = dataclasses.replace(tgmm_w2, tile_n=max_n)
+    if jnp.dtype(w2_out_dtype) == jnp.float32 and tgmm_w2.tile_k > 512:
+      tgmm_w2 = dataclasses.replace(tgmm_w2, tile_k=512)
+  return tgmm_w13, tgmm_w2
 
 
 def _call_w13_silu_scaled_fused(
@@ -340,12 +366,26 @@ def _gmm_v2_swiglu_bwd_impl(
     w2: jax.Array,
     group_sizes: jax.Array,
     row_scale: jax.Array | None,
+    *,
+    dw13_partial_sum: jax.Array | None = None,
+    dw2_partial_sum: jax.Array | None = None,
+    dw_dtype: jnp.dtype | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
   size_m, d_model = x.shape
   f_dim = w2.shape[1]
   num_groups = w13.shape[0]
   _, w13_remat, _, w2_dgrad, w13_dgrad, tgmm_w13, tgmm_w2 = _resolve_tiles(
       size_m, d_model, f_dim
+  )
+  w13_out_dtype = w13.dtype if dw_dtype is None else dw_dtype
+  w2_out_dtype = w2.dtype if dw_dtype is None else dw_dtype
+  tgmm_w13, tgmm_w2 = _cap_partial_sum_tgmm_tiles(
+      tgmm_w13,
+      tgmm_w2,
+      w13_out_dtype=w13_out_dtype,
+      w2_out_dtype=w2_out_dtype,
+      has_dw13_ps=dw13_partial_sum is not None,
+      has_dw2_ps=dw2_partial_sum is not None,
   )
 
   # 1. Recompute w13 pre-activation [gate | up] (no w2 forward replay).
@@ -487,13 +527,17 @@ def _gmm_v2_swiglu_bwd_impl(
       group_sizes,
       num_actual_groups=num_groups,
       tile_info=tgmm_w13,
-      preferred_element_type=w13.dtype,
+      preferred_element_type=w13_out_dtype,
+      partial_sum=dw13_partial_sum,
   )
 
-  if fuse_dw2 and hidden_rf is None:
+  # tgmm_v2_fusible does not support partial_sum, so chunk 0 uses the fused
+  # SwiGLU prologue while overflow windows (dw2_partial_sum != None) accumulate
+  # directly in-place via tgmm_v2(..., partial_sum=dw2_partial_sum).
+  if fuse_dw2 and hidden_rf is None and dw2_partial_sum is None:
     gate_bf16 = pre_act_r2f[:, :f_dim]
     up_bf16 = pre_act_r2f[:, f_dim:]
-    tgmm_kwargs: dict[str, object] = dict(preferred_element_type=w2.dtype)
+    tgmm_kwargs: dict[str, object] = dict(preferred_element_type=w2_out_dtype)
     if tgmm_w2 is not None:
       tgmm_kwargs["tile_info"] = tgmm_w2
 
@@ -540,7 +584,8 @@ def _gmm_v2_swiglu_bwd_impl(
         group_sizes,
         num_actual_groups=num_groups,
         tile_info=tgmm_w2,
-        preferred_element_type=w2.dtype,
+        preferred_element_type=w2_out_dtype,
+        partial_sum=dw2_partial_sum,
     )
 
   return dx, dw13, dw2, d_row_scale
@@ -662,6 +707,639 @@ _gmm_v2_swiglu_fwd.register_autograd(
 )
 
 
+def _chunk_group_sizes(
+    group_sizes_e: jax.Array, start: jax.Array, num_tokens: jax.Array
+) -> jax.Array:
+  """Per-local-expert sizes of sorted slots ``[start, start + num_tokens)``."""
+  ends = jnp.cumsum(group_sizes_e)
+  begins = ends - group_sizes_e
+  stop = start + num_tokens
+  return (jnp.clip(ends, start, stop) - jnp.clip(begins, start, stop)).astype(
+      jnp.int32
+  )
+
+
+def _overflow_window_tables(
+    slot_pad: jax.Array,
+    group_sizes_e: jax.Array,
+    count_total: jax.Array,
+    start: jax.Array,
+    *,
+    start_offset: jax.Array,
+    cap: int,
+    top_k: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+  """Slots, validity, tokens, group sizes, and valid count of one overflow window."""
+  slots = jax.lax.dynamic_slice_in_dim(
+      slot_pad, start_offset + start, cap, axis=0
+  )
+  iota = jnp.arange(cap, dtype=jnp.int32)
+  valid = (start + iota) < count_total
+  n_valid = jnp.clip(count_total - start, 0, cap).astype(jnp.int32)
+  gs = _chunk_group_sizes(group_sizes_e, start, n_valid)
+  tok = jnp.where(valid, slots // top_k, 0)
+  return slots, valid, tok, gs, n_valid
+
+
+def _chunk0_row_scales(
+    scores_flat_M: jax.Array,
+    window_slot_order_cap: jax.Array,
+    window_scores_cap: jax.Array,
+    count_0: jax.Array,
+    *,
+    cap: int,
+    use_window_scores: bool,
+) -> jax.Array:
+  if use_window_scores:
+    return window_scores_cap.astype(jnp.float32)
+  m = scores_flat_M.shape[0]
+  if cap == 0 or m == 0:
+    return jnp.zeros((cap,), dtype=jnp.float32)
+  valid_cap = jnp.arange(cap, dtype=jnp.int32) < count_0
+  slot_r = jnp.clip(window_slot_order_cap, 0, m - 1)
+  return jnp.where(valid_cap, scores_flat_M.astype(jnp.float32)[slot_r], 0.0)
+
+
+_MAX_OVERFLOW_TAIL_CAP = 8192
+
+
+def _resolve_overflow_tail_cap(cap: int, tail_cap: int | None = None) -> int:
+  """Bounds overflow ``while_loop`` window rows so peak temp HBM stays low.
+
+  Chunk 0 keeps the full ``cap`` so zero-overflow steps execute 0 loop
+  iterations; capping the overflow loop window to 8,192 rows keeps per-window
+  activations ~0.4 GiB instead of 3.2-8.5 GiB when ``TT_MAO_PASS`` overlaps
+  collectives across the fence-free loop.
+  """
+  if tail_cap is not None:
+    if tail_cap <= 0 or tail_cap > cap:
+      raise ValueError(f"tail_cap ({tail_cap}) must be in [1, cap={cap}].")
+    return tail_cap
+  return min(cap, _MAX_OVERFLOW_TAIL_CAP)
+
+
+@pallas.jax_op("tt_experts::gmm_v2_swiglu_chunked_combine_fwd")
+def _gmm_v2_swiglu_chunked_combine_fwd(
+    x_all_GD: jax.Array,
+    scores_flat_M: jax.Array,
+    w13: jax.Array,
+    w2: jax.Array,
+    local_group_sizes_e: jax.Array,
+    token_ids_sorted_cap: jax.Array,
+    window_slot_order_cap: jax.Array,
+    start_count_2: jax.Array,
+    src_rows: jax.Array,
+    tokens: jax.Array,
+    blocks: jax.Array,
+    window_scores_cap: jax.Array,
+    slot_order_M: jax.Array,
+    unclamped_group_sizes_e: jax.Array,
+    overflow_start_count_2: jax.Array,
+    scores_sorted_M: jax.Array,
+    cap: int,
+    tail_cap: int,
+    num_out_tokens: int,
+    top_k: int,
+    gather_block_size: int,
+    reduce_block_size: int,
+    zero_pad_tail: bool,
+    out_3d: bool,
+    use_window_scores: bool,
+    use_sorted_scores: bool,
+    fp32_dw_acc: bool,
+) -> jax.Array:
+  """Unified dropless RoE chunk-0 + collective-free ``while_loop`` overflow forward.
+
+  Chunk 0 (``[0, cap)``) runs the exact same Pallas TC gather -> ``gmm_v2``
+  SwiGLU+scale -> ``gmm_v2`` W2 -> Pallas TC gather-reduce path as drop mode.
+  When ``overflow_start_count_2[1] > cap``, a collective-free ``lax.while_loop``
+  processes remaining windows ``[cap, count_total)`` with the same ``gmm_v2``
+  kernels and scatter-adds into the chunk-0 partial sum (0 iterations without
+  overflow).
+  """
+  del fp32_dw_acc  # Used in backward; kept in op schema for autograd context.
+  from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (  # pylint: disable=g-import-not-at-top
+      RaggedGatherReduceMetadata,
+      _repack_2d_to_3d_valid_tc,
+      _roe_gather_2d_impl,
+      ragged_gather_reduce_tc,
+  )
+
+  if x_all_GD.ndim == 3:
+    _, dim0, dim1 = x_all_GD.shape
+    d_model = dim0 * dim1
+    x_all_3d = x_all_GD
+  else:
+    d_model = x_all_GD.shape[1]
+    x_all_3d = x_all_GD.reshape(num_out_tokens, d_model // 128, 128)
+  f_dim = w2.shape[1]
+  w13_fwd, _, w2_fwd, *_ = _resolve_tiles(cap, d_model, f_dim)
+
+  # Chunk 0: fast Pallas TC gather -> gmm_v2 -> Pallas TC gather-reduce.
+  count_0 = start_count_2[1]
+  x_0 = _roe_gather_2d_impl(
+      x_all_3d,
+      token_ids_sorted_cap,
+      start_count_2[0],
+      count_0,
+      cap=cap,
+      gather_block_size=gather_block_size,
+      zero_pad_tail=zero_pad_tail,
+  )
+  row_scale_0 = _chunk0_row_scales(
+      scores_flat_M,
+      window_slot_order_cap,
+      window_scores_cap,
+      count_0,
+      cap=cap,
+      use_window_scores=use_window_scores,
+  )
+  hidden_0 = _call_w13_silu_scaled_fused(
+      x_0, w13, local_group_sizes_e, row_scale_0, tile_info=w13_fwd
+  )
+  out_0 = _call_gmm_v2(
+      hidden_0,
+      w2,
+      local_group_sizes_e,
+      tile_info=w2_fwd,
+      preferred_element_type=x_0.dtype,
+  )
+  meta_0 = RaggedGatherReduceMetadata(
+      src_rows=src_rows,
+      tokens=tokens,
+      blocks=blocks,
+      block_size=reduce_block_size,
+      num_indices=token_ids_sorted_cap.shape[0],
+  )
+  partial_3d = ragged_gather_reduce_tc(
+      _repack_2d_to_3d_valid_tc(out_0, count_0),
+      meta_0,
+      num_out_tokens=num_out_tokens,
+      top_k=top_k,
+      weights=None,
+  )
+  partial_0 = partial_3d if out_3d else partial_3d.reshape(num_out_tokens, d_model)
+
+  # Overflow tail: collective-free while_loop (0 iterations if count_total <= cap).
+  # Slice pre-sorted `scores_sorted_M` instead of indexing `scores_flat_M[slots]`,
+  # because XLA offloads a 1-D gather inside a `while_loop` to an async
+  # SparseCore `call-start`/`call-done`, turning the loop into a scheduling fence
+  # in `TT_MAO_PASS` even when it executes 0 iterations.
+  w13_fwd_tail, _, w2_fwd_tail, *_ = _resolve_tiles(tail_cap, d_model, f_dim)
+  tail_gather_block = min(gather_block_size, tail_cap)
+  start_abs = overflow_start_count_2[0].astype(jnp.int32)
+  count_total = overflow_start_count_2[1].astype(jnp.int32)
+  slot_pad = jnp.pad(slot_order_M.astype(jnp.int32), (0, tail_cap))
+  scores_sorted_pad = (
+      jnp.pad(scores_sorted_M.astype(jnp.float32), (0, tail_cap))
+      if use_sorted_scores
+      else None
+  )
+  scores_f32 = None if use_sorted_scores else scores_flat_M.astype(jnp.float32)
+  m = scores_flat_M.shape[0]
+
+  def _fwd_body(carry):
+    start, partial_acc = carry
+    slots, valid, tok, gs, n_valid = _overflow_window_tables(
+        slot_pad,
+        unclamped_group_sizes_e,
+        count_total,
+        start,
+        start_offset=start_abs,
+        cap=tail_cap,
+        top_k=top_k,
+    )
+    x_w = _roe_gather_2d_impl(
+        x_all_3d,
+        tok,
+        jnp.int32(0),
+        n_valid,
+        cap=tail_cap,
+        gather_block_size=tail_gather_block,
+        zero_pad_tail=zero_pad_tail,
+    )
+    if m > 0:
+      if use_sorted_scores:
+        assert scores_sorted_pad is not None
+        w_rows = jnp.where(
+            valid,
+            jax.lax.dynamic_slice_in_dim(
+                scores_sorted_pad, start_abs + start, tail_cap, axis=0
+            ),
+            0.0,
+        )
+      else:
+        assert scores_f32 is not None
+        w_rows = jnp.where(
+            valid, scores_f32[jnp.where(valid, jnp.clip(slots, 0, m - 1), 0)], 0.0
+        )
+    else:
+      w_rows = jnp.zeros((tail_cap,), dtype=jnp.float32)
+    hidden_w = _call_w13_silu_scaled_fused(
+        x_w, w13, gs, w_rows, tile_info=w13_fwd_tail
+    )
+    out_w = _call_gmm_v2(
+        hidden_w,
+        w2,
+        gs,
+        tile_info=w2_fwd_tail,
+        preferred_element_type=x_w.dtype,
+    ).astype(partial_acc.dtype)
+    dst = jnp.where(valid, tok, num_out_tokens)
+    partial_acc = partial_acc.at[dst].add(
+        out_w.reshape((tail_cap,) + partial_acc.shape[1:]), mode="drop"
+    )
+    return start + tail_cap, partial_acc
+
+  _, partial_out = jax.lax.while_loop(
+      lambda c: c[0] < count_total,
+      _fwd_body,
+      (jnp.int32(cap), partial_0),
+  )
+  return partial_out
+
+
+@pallas.jax_op("tt_experts::gmm_v2_swiglu_chunked_combine_bwd")
+def _gmm_v2_swiglu_chunked_combine_bwd(
+    grad_partial_GD: jax.Array,
+    x_all_GD: jax.Array,
+    scores_flat_M: jax.Array,
+    w13: jax.Array,
+    w2: jax.Array,
+    local_group_sizes_e: jax.Array,
+    token_ids_sorted_cap: jax.Array,
+    window_slot_order_cap: jax.Array,
+    start_count_2: jax.Array,
+    src_rows: jax.Array,
+    tokens: jax.Array,
+    blocks: jax.Array,
+    window_scores_cap: jax.Array,
+    slot_order_M: jax.Array,
+    unclamped_group_sizes_e: jax.Array,
+    overflow_start_count_2: jax.Array,
+    scores_sorted_M: jax.Array,
+    cap: int,
+    tail_cap: int,
+    num_out_tokens: int,
+    top_k: int,
+    gather_block_size: int,
+    reduce_block_size: int,
+    zero_pad_tail: bool,
+    use_window_scores: bool,
+    use_sorted_scores: bool,
+    fp32_dw_acc: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  """Unified dropless RoE backward with in-place ``tgmm_v2(..., partial_sum=...)``.
+
+  Reads none of forward's intermediate outputs so scan rematerialization DCEs
+  the replayed forward MLP. Overflow windows accumulate directly into chunk 0's
+  ``(dx_all_GD, d_scores_flat_M, dw13, dw2)`` without allocating separate static
+  accumulators.
+  """
+  from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (  # pylint: disable=g-import-not-at-top
+      RaggedGatherReduceMetadata,
+      _repack_2d_to_3d_valid_tc,
+      _roe_gather_2d_impl,
+      ragged_gather_reduce_tc,
+  )
+
+  x_out_3d = x_all_GD.ndim == 3
+  if x_out_3d:
+    _, dim0, dim1 = x_all_GD.shape
+    d_model = dim0 * dim1
+    x_all_3d = x_all_GD
+  else:
+    d_model = x_all_GD.shape[1]
+    x_all_3d = x_all_GD.reshape(num_out_tokens, d_model // 128, 128)
+  if grad_partial_GD.ndim == 3:
+    grad_partial_3d = grad_partial_GD
+  else:
+    grad_partial_3d = grad_partial_GD.reshape(num_out_tokens, d_model // 128, 128)
+
+  count_0 = start_count_2[1]
+  dw_dtype = jnp.float32 if fp32_dw_acc else w13.dtype
+
+  # Chunk 0 backward.
+  x_0 = _roe_gather_2d_impl(
+      x_all_3d,
+      token_ids_sorted_cap,
+      start_count_2[0],
+      count_0,
+      cap=cap,
+      gather_block_size=gather_block_size,
+      zero_pad_tail=zero_pad_tail,
+  )
+  dout_0 = _roe_gather_2d_impl(
+      grad_partial_3d,
+      token_ids_sorted_cap,
+      start_count_2[0],
+      count_0,
+      cap=cap,
+      gather_block_size=gather_block_size,
+      zero_pad_tail=False,
+  )
+  row_scale_0 = _chunk0_row_scales(
+      scores_flat_M,
+      window_slot_order_cap,
+      window_scores_cap,
+      count_0,
+      cap=cap,
+      use_window_scores=use_window_scores,
+  )
+  dx_0_rows, dw13_0, dw2_0, d_row_scale_0 = _gmm_v2_swiglu_bwd_impl(
+      dout_0,
+      x_0,
+      w13,
+      w2,
+      local_group_sizes_e,
+      row_scale_0,
+      dw_dtype=dw_dtype,
+  )
+  assert d_row_scale_0 is not None
+
+  meta_0 = RaggedGatherReduceMetadata(
+      src_rows=src_rows,
+      tokens=tokens,
+      blocks=blocks,
+      block_size=reduce_block_size,
+      num_indices=token_ids_sorted_cap.shape[0],
+  )
+  dx_0_3d = ragged_gather_reduce_tc(
+      _repack_2d_to_3d_valid_tc(dx_0_rows, count_0),
+      meta_0,
+      num_out_tokens=num_out_tokens,
+      top_k=top_k,
+      weights=None,
+  )
+  dx_0 = dx_0_3d if x_out_3d else dx_0_3d.reshape(num_out_tokens, d_model)
+
+  m = scores_flat_M.shape[0]
+  if cap > 0 and m > 0:
+    iota_cap = jnp.arange(cap, dtype=jnp.int32)
+    valid_cap = iota_cap < count_0
+    dw_valid_0 = jnp.where(valid_cap, d_row_scale_0.astype(jnp.float32), 0.0)
+    slot_r_0 = jnp.clip(window_slot_order_cap, 0, m - 1)
+    scatter_idx_0 = jnp.where(valid_cap, slot_r_0, m + iota_cap)
+    d_scores_0 = (
+        jnp.zeros((m + cap,), dtype=jnp.float32)
+        .at[scatter_idx_0]
+        .set(dw_valid_0, unique_indices=True)[:m]
+    )
+  else:
+    d_scores_0 = jnp.zeros((m,), dtype=jnp.float32)
+
+  # Overflow tail backward: collective-free while_loop (0 iterations if <= cap).
+  # Slice pre-sorted `scores_sorted_M` to avoid an async SparseCore gather fence.
+  tail_gather_block = min(gather_block_size, tail_cap)
+  start_abs = overflow_start_count_2[0].astype(jnp.int32)
+  count_total = overflow_start_count_2[1].astype(jnp.int32)
+  slot_pad = jnp.pad(slot_order_M.astype(jnp.int32), (0, tail_cap))
+  scores_sorted_pad = (
+      jnp.pad(scores_sorted_M.astype(jnp.float32), (0, tail_cap))
+      if use_sorted_scores
+      else None
+  )
+  scores_f32 = None if use_sorted_scores else scores_flat_M.astype(jnp.float32)
+
+  def _bwd_body(carry):
+    start, dx_acc, ds_acc, dw13_acc, dw2_acc = carry
+    slots, valid, tok, gs, n_valid = _overflow_window_tables(
+        slot_pad,
+        unclamped_group_sizes_e,
+        count_total,
+        start,
+        start_offset=start_abs,
+        cap=tail_cap,
+        top_k=top_k,
+    )
+    x_w = _roe_gather_2d_impl(
+        x_all_3d,
+        tok,
+        jnp.int32(0),
+        n_valid,
+        cap=tail_cap,
+        gather_block_size=tail_gather_block,
+        zero_pad_tail=zero_pad_tail,
+    )
+    dout_w = _roe_gather_2d_impl(
+        grad_partial_3d,
+        tok,
+        jnp.int32(0),
+        n_valid,
+        cap=tail_cap,
+        gather_block_size=tail_gather_block,
+        zero_pad_tail=False,
+    )
+    if m > 0:
+      if use_sorted_scores:
+        assert scores_sorted_pad is not None
+        w_rows = jnp.where(
+            valid,
+            jax.lax.dynamic_slice_in_dim(
+                scores_sorted_pad, start_abs + start, tail_cap, axis=0
+            ),
+            0.0,
+        )
+      else:
+        assert scores_f32 is not None
+        w_rows = jnp.where(
+            valid, scores_f32[jnp.where(valid, jnp.clip(slots, 0, m - 1), 0)], 0.0
+        )
+    else:
+      w_rows = jnp.zeros((tail_cap,), dtype=jnp.float32)
+    dx_w, dw13_acc, dw2_acc, d_w_rows = _gmm_v2_swiglu_bwd_impl(
+        dout_w,
+        x_w,
+        w13,
+        w2,
+        gs,
+        w_rows,
+        dw13_partial_sum=dw13_acc,
+        dw2_partial_sum=dw2_acc,
+        dw_dtype=dw_dtype,
+    )
+    assert d_w_rows is not None
+    dst_tok = jnp.where(valid, tok, num_out_tokens)
+    dx_acc = dx_acc.at[dst_tok].add(
+        dx_w.astype(dx_acc.dtype).reshape((tail_cap,) + dx_acc.shape[1:]),
+        mode="drop",
+    )
+    if m > 0:
+      dst_slot = jnp.where(valid, jnp.clip(slots, 0, m - 1), m)
+      ds_acc = ds_acc.at[dst_slot].add(
+          jnp.where(valid, d_w_rows.astype(jnp.float32), 0.0), mode="drop"
+      )
+    return start + tail_cap, dx_acc, ds_acc, dw13_acc, dw2_acc
+
+  _, dx_out, ds_out, dw13_out, dw2_out = jax.lax.while_loop(
+      lambda c: c[0] < count_total,
+      _bwd_body,
+      (jnp.int32(cap), dx_0, d_scores_0, dw13_0, dw2_0),
+  )
+  return (
+      dx_out.astype(x_all_GD.dtype),
+      ds_out.astype(scores_flat_M.dtype),
+      dw13_out.astype(w13.dtype),
+      dw2_out.astype(w2.dtype),
+  )
+
+
+def _setup_chunked_combine_context(ctx, inputs, output):
+  del output
+  (
+      x_all_GD,
+      scores_flat_M,
+      w13,
+      w2,
+      local_group_sizes_e,
+      token_ids_sorted_cap,
+      window_slot_order_cap,
+      start_count_2,
+      src_rows,
+      tokens,
+      blocks,
+      window_scores_cap,
+      slot_order_M,
+      unclamped_group_sizes_e,
+      overflow_start_count_2,
+      scores_sorted_M,
+      cap,
+      tail_cap,
+      num_out_tokens,
+      top_k,
+      gather_block_size,
+      reduce_block_size,
+      zero_pad_tail,
+      _out_3d,
+      use_window_scores,
+      use_sorted_scores,
+      fp32_dw_acc,
+  ) = inputs
+  ctx.save_for_backward(
+      x_all_GD,
+      scores_flat_M,
+      w13,
+      w2,
+      local_group_sizes_e,
+      token_ids_sorted_cap,
+      window_slot_order_cap,
+      start_count_2,
+      src_rows,
+      tokens,
+      blocks,
+      window_scores_cap,
+      slot_order_M,
+      unclamped_group_sizes_e,
+      overflow_start_count_2,
+      scores_sorted_M,
+  )
+  ctx.cfg = (
+      cap,
+      tail_cap,
+      num_out_tokens,
+      top_k,
+      gather_block_size,
+      reduce_block_size,
+      zero_pad_tail,
+      use_window_scores,
+      use_sorted_scores,
+      fp32_dw_acc,
+  )
+
+
+def _chunked_combine_backward(ctx, grad_output):
+  saved = ctx.saved_tensors
+  dx_all_GD, d_scores_flat_M, dw13, dw2 = _gmm_v2_swiglu_chunked_combine_bwd(
+      grad_output.to(saved[0].dtype).contiguous(),
+      *saved,
+      *ctx.cfg,
+  )
+  return (dx_all_GD, d_scores_flat_M, dw13, dw2) + (None,) * 23
+
+
+_gmm_v2_swiglu_chunked_combine_fwd.register_autograd(
+    _chunked_combine_backward, setup_context=_setup_chunked_combine_context
+)
+
+
+def gmm_v2_swiglu_chunked_combine_mlp(
+    x_all_GD: torch.Tensor,
+    scores_flat_M: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    *,
+    local_group_sizes_e: torch.Tensor,
+    token_ids_sorted_cap: torch.Tensor,
+    window_slot_order_cap: torch.Tensor,
+    start_count_2: torch.Tensor,
+    src_rows: torch.Tensor,
+    tokens: torch.Tensor,
+    blocks: torch.Tensor,
+    slot_order_M: torch.Tensor,
+    unclamped_group_sizes_e: torch.Tensor,
+    overflow_start_count_2: torch.Tensor,
+    cap: int,
+    num_out_tokens: int,
+    top_k: int,
+    gather_block_size: int = 1024,
+    reduce_block_size: int = 896,
+    zero_pad_tail: bool = False,
+    out_3d: bool = False,
+    window_scores_cap: torch.Tensor | None = None,
+    scores_sorted_M: torch.Tensor | None = None,
+    fp32_dw_acc: bool = False,
+    overflow_tail_cap: int | None = None,
+) -> torch.Tensor:
+  """Unified Lineage-aligned dropless RoE MoE (chunk 0 + ``gmm_v2`` overflow loop)."""
+  tail_cap = _resolve_overflow_tail_cap(cap, overflow_tail_cap)
+  use_window_scores = window_scores_cap is not None
+  if window_scores_cap is None:
+    window_scores_cap = scores_flat_M.new_zeros((1,), dtype=torch.float32)
+  else:
+    window_scores_cap = window_scores_cap.to(torch.float32).contiguous()
+  use_sorted_scores = scores_sorted_M is not None
+  if scores_sorted_M is None:
+    scores_sorted_M = scores_flat_M.new_zeros((1,), dtype=torch.float32)
+  else:
+    scores_sorted_M = scores_sorted_M.to(torch.float32).contiguous()
+  if local_group_sizes_e.dtype != torch.int32:
+    local_group_sizes_e = local_group_sizes_e.to(torch.int32)
+  if unclamped_group_sizes_e.dtype != torch.int32:
+    unclamped_group_sizes_e = unclamped_group_sizes_e.to(torch.int32)
+  if overflow_start_count_2.dtype != torch.int32:
+    overflow_start_count_2 = overflow_start_count_2.to(torch.int32)
+  out = _gmm_v2_swiglu_chunked_combine_fwd(
+      x_all_GD.bfloat16().contiguous(),
+      scores_flat_M.contiguous(),
+      w13.bfloat16().contiguous(),
+      w2.bfloat16().contiguous(),
+      local_group_sizes_e.contiguous(),
+      token_ids_sorted_cap.contiguous(),
+      window_slot_order_cap.contiguous(),
+      start_count_2.contiguous(),
+      src_rows.contiguous(),
+      tokens.contiguous(),
+      blocks.contiguous(),
+      window_scores_cap,
+      slot_order_M.contiguous(),
+      unclamped_group_sizes_e.contiguous(),
+      overflow_start_count_2.contiguous(),
+      scores_sorted_M,
+      cap,
+      tail_cap,
+      num_out_tokens,
+      top_k,
+      gather_block_size,
+      reduce_block_size,
+      zero_pad_tail,
+      out_3d,
+      use_window_scores,
+      use_sorted_scores,
+      fp32_dw_acc,
+  )
+  return out.type_as(x_all_GD)
+
+
 def gmm_v2_swiglu_mlp(
     x: torch.Tensor,
     w13: torch.Tensor,
@@ -677,4 +1355,4 @@ def gmm_v2_swiglu_mlp(
   return _gmm_v2_swiglu_fwd(x, w13, w2, group_sizes)
 
 
-__all__ = ["gmm_v2_swiglu_mlp"]
+__all__ = ["gmm_v2_swiglu_chunked_combine_mlp", "gmm_v2_swiglu_mlp"]

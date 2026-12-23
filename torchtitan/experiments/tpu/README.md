@@ -98,7 +98,7 @@ Selective activation checkpointing (SAC) for scan layers (`--compile.use-scan-la
     pip install -r requirements.txt -r .ci/docker/requirements-flux.txt
     ```
 
-    The TPU and TorchTitan dependencies are installed in separate commands because `tokamax` and `tyro` declare conflicting `typeguard` versions. pip warns about the conflict but completes the install.
+    The TPU and TorchTitan dependencies are installed in separate commands so the TPU wheels resolve first; pip may warn about version conflicts but completes the install.
 
     > [!NOTE]
     > PyTorch 2.15.0 is on the PyTorch test (release candidate) index until its final release. After the release, use `--extra-index-url https://download.pytorch.org/whl/cpu`.

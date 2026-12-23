@@ -16,7 +16,7 @@ from spmd_types.checker import typecheck as spmd_typecheck
 # pyformat: enable
 from torchtitan.experiments.tpu.testing import base_device_test
 from torchtitan.experiments.tpu.kernels import fp8_linear
-from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.linear import Linear, SharedExpertRowParallelLinear
 from torchtitan.protocols.module import Module
 
 _E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
@@ -339,6 +339,14 @@ class ConvertLinearsTest(absltest.TestCase):
         self.assertEqual(fp8_linear._row_tile_m(300, 32768), 64)
         self.assertEqual(fp8_linear._row_tile_m(72, 32768), 64)
         self.assertEqual(fp8_linear._row_tile_m(36, 32768), 36)
+
+    def test_shared_expert_keeps_conditional_reduction_with_fp8(self):
+        config = SharedExpertRowParallelLinear.Config(in_features=16, out_features=8)
+        converted = fp8_linear.convert_linears(config, fp8_grad_input=False)
+        module = converted.build()
+        self.assertIsInstance(module, fp8_linear.TpuFp8Linear)
+        self.assertIs(type(module).forward, SharedExpertRowParallelLinear.forward)
+        self.assertFalse(module.fp8_grad_input)
 
     def test_converts_only_unfiltered_bias_free_linears(self):
         param_init = {"weight": torch.nn.init.zeros_}

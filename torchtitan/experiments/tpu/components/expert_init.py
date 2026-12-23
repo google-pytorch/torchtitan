@@ -1,8 +1,9 @@
 """Expert weight init without ``trunc_normal_``'s mask all-gather.
 
-Workaround: torch >= 2.12 trunc_normal_ all-gathers its mask (mask.any() loop,
-torch/nn/init.py:119); on tpu7x those subgroup all-gathers intermittently halt
-the SparseCore (cf. torch_tpu #6543). Remove when fixed.
+Workaround for torch < 2.17.0.dev20261208: there, DTensor ``any()`` in
+``trunc_normal_``'s rejection loop all-gathers the bool mask, and on tpu7x these
+subgroup all-gathers can halt the SparseCore. Remove when the minimum torch pin
+is >= 2.17.0.dev20261208 (PyTorch #204895).
 """
 
 import functools

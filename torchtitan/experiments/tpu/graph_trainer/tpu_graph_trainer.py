@@ -1261,6 +1261,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                     self._traced_loss_fn(model),
                     collect_moe_routing_metrics=self._collect_moe_routing_metrics,
                 )
+                fwd_bwd_fn = _with_aux_loss_denominator(fwd_bwd_fn)
                 if self._ep_drop_stats_enabled:
                     fwd_bwd_fn = _with_ep_drop_stat_outputs(fwd_bwd_fn, model)
                 if self._ep_load_stats_enabled:
@@ -1422,6 +1423,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 max_norm=max_norm,
                 collect_moe_routing_metrics=self._collect_moe_routing_metrics,
             )
+            fwd_bwd_adamw = _with_aux_loss_denominator(fwd_bwd_adamw)
             if self._ep_drop_stats_enabled:
                 fwd_bwd_adamw = _with_ep_drop_stat_outputs(fwd_bwd_adamw, model)
             if self._ep_load_stats_enabled:
@@ -1569,6 +1571,31 @@ def _with_aux_loss_outputs(loss_fn: Callable, model: nn.Module) -> Callable:
         return loss, (metrics, aux_loss_buffers)
 
     return loss_with_aux_loss_outputs
+
+
+def _with_aux_loss_denominator(step_fn: Callable) -> Callable:
+    """Returns ``step_fn`` with ``AuxLoss``'s step denominator bound to its
+    ``global_valid_tokens`` argument.
+
+    ``AuxLoss.inject`` reads the class variable ``AuxLoss._step_denominator``,
+    which ``TrainingEngine.prepare_step`` sets eagerly. Read while tracing, it
+    is a tensor from outside the graph, so the graph kept step 1's value as a
+    constant and the cached step scaled every later aux loss by step 1's
+    token count. Bound to the traced argument, it is a graph input. Restored
+    afterwards so eager code never sees a traced tensor.
+    """
+
+    def step_with_aux_loss_denominator(
+        inputs, labels, global_valid_tokens, extra_kwargs
+    ):
+        eager_denominator = AuxLoss._step_denominator
+        AuxLoss._step_denominator = global_valid_tokens
+        try:
+            return step_fn(inputs, labels, global_valid_tokens, extra_kwargs)
+        finally:
+            AuxLoss._step_denominator = eager_denominator
+
+    return step_with_aux_loss_denominator
 
 
 def _with_ep_drop_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:

@@ -370,6 +370,9 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # With the above: minimum gathered tensor size in bytes used as a fallback
   # when scan-body functional_call omits `.moe.` module FQN metadata.
   scan_expert_all_gathers_under_attn_min_bytes: int = 128 * 1024**2
+  # Fold cross-microbatch / cross-chunk `gmm_v2_swiglu` dW13 gradient adds into
+  # `tgmm_v2(..., partial_sum=...)` in backward (top-level and scan bodies).
+  fuse_tgmm_v2_dw_accum: bool = False
   # With scan: the backward scan body gathers the next layer's weights and
   # carries them to the next step, so each gather overlaps a whole layer's
   # backward instead of stalling the start of the body. Costs one more layer

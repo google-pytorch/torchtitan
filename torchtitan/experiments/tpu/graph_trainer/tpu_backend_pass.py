@@ -977,6 +977,12 @@ def construct_tpu_transform_passes(
                 ),
             )
         )
+    if config.compile.fuse_tgmm_v2_dw_accum:
+        from torchtitan.experiments.tpu.graph_trainer.passes.fuse_tgmm_v2_dw_accum import (
+            apply_fuse_tgmm_v2_dw_accum_pass,
+        )
+
+        passes.append(apply_fuse_tgmm_v2_dw_accum_pass)
     if config.compile.scan_backward_weight_prefetch:
         from torchtitan.experiments.tpu.graph_trainer.passes.scan_backward_weight_prefetch import (
             apply_scan_backward_weight_prefetch,

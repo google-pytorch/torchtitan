@@ -768,8 +768,8 @@ def _resolve_overflow_tail_cap(cap: int, tail_cap: int | None = None) -> int:
 
   Chunk 0 keeps the full ``cap`` so zero-overflow steps execute 0 loop
   iterations; capping the overflow loop window to 8,192 rows keeps per-window
-  activations ~0.4 GiB instead of 3.2-8.5 GiB when ``TT_MAO_PASS`` overlaps
-  collectives across the fence-free loop.
+  activations ~0.4 GiB instead of 3.2-8.5 GiB when ``compile.max_async_overlap``
+  overlaps collectives across the fence-free loop.
   """
   if tail_cap is not None:
     if tail_cap <= 0 or tail_cap > cap:
@@ -884,7 +884,7 @@ def _gmm_v2_swiglu_chunked_combine_fwd(
   # Slice pre-sorted `scores_sorted_M` instead of indexing `scores_flat_M[slots]`,
   # because XLA offloads a 1-D gather inside a `while_loop` to an async
   # SparseCore `call-start`/`call-done`, turning the loop into a scheduling fence
-  # in `TT_MAO_PASS` even when it executes 0 iterations.
+  # under `compile.max_async_overlap` even when it executes 0 iterations.
   w13_fwd_tail, _, w2_fwd_tail, *_ = _resolve_tiles(tail_cap, d_model, f_dim)
   tail_gather_block = min(gather_block_size, tail_cap)
   start_abs = overflow_start_count_2[0].astype(jnp.int32)

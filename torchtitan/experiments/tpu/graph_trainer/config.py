@@ -55,6 +55,19 @@ GraphTrainerFSDPBarrierPolicy = Literal["none", "prefetch", "interleave"]
 BackwardPartitionMode = Literal["none", "by_layer", "fsdp_pipeline"]
 PipelinedCollective = Literal["ag", "rs"]
 DualScPinOp = Literal["ag", "rs", "ep_rs"]
+# Keys of `scan_forward_weight_prefetch.FORWARD_PREFETCH_MODES` /
+# `scan_backward_weight_prefetch.BACKWARD_PREFETCH_MODES`.
+ScanForwardPrefetchMode = Literal["all", "experts", "p0", "p0_experts", "p0_dense"]
+ScanBackwardPrefetchMode = Literal[
+    "all",
+    "experts",
+    "plast",
+    "plast_experts",
+    "plast_dense",
+    "p0",
+    "p0_experts",
+    "p0_dense",
+]
 DualScLayoutPin = Literal["off", "outer", "both"]
 # This extends TPUTrainer's optimizer_compile modes with joint-graph execution.
 TpuGraphTrainerOptimizerCompileMode = Literal[
@@ -374,6 +387,14 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # scan_expert_all_gathers_under_attn, the expert gathers it moves leave
   # that pass's barrier and start a layer earlier instead.
   scan_forward_weight_prefetch: bool = False
+  # With the above two: which weight gathers to carry, by their position in a
+  # periodic (hybrid) scan body whose sublayers each gather two 3-D expert
+  # weights. "all" (default) carries every one; "experts" only the expert
+  # weights; "p0" position 0's weights, "plast" (backward only) the last
+  # position's; a "_experts" / "_dense" suffix keeps only that position's
+  # expert / <= 2-D weights. For tuning and A/B tests.
+  scan_forward_weight_prefetch_mode: ScanForwardPrefetchMode = "all"
+  scan_backward_weight_prefetch_mode: ScanBackwardPrefetchMode = "all"
   # Explicit Dual-SparseCore collective pinning MLIR pass (TPU v7x).
   dual_sc_collectives: DualSparseCoreConfig = field(
       default_factory=DualSparseCoreConfig
@@ -860,6 +881,22 @@ def apply_tpu_graph_trainer_model_transforms(
     raise ValueError(
         "compile.scan_forward_weight_prefetch requires "
         "--compile.use-scan-layers and compile.enable_passes"
+    )
+  if (
+      compile_config.scan_backward_weight_prefetch_mode != "all"
+      and not compile_config.scan_backward_weight_prefetch
+  ):
+    raise ValueError(
+        "compile.scan_backward_weight_prefetch_mode requires "
+        "compile.scan_backward_weight_prefetch"
+    )
+  if (
+      compile_config.scan_forward_weight_prefetch_mode != "all"
+      and not compile_config.scan_forward_weight_prefetch
+  ):
+    raise ValueError(
+        "compile.scan_forward_weight_prefetch_mode requires "
+        "compile.scan_forward_weight_prefetch"
     )
   if (
       compile_config.scan_backward_weight_prefetch

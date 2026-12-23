@@ -471,8 +471,9 @@ def start_trainer(
     # variants can use the upstream-native ``config.build()`` construction
     # path.
     trainer = trainer_cls(train_config)
-    from torchtitan.experiments.tpu.graph_trainer import post_sched_pass  # pylint: disable=g-import-not-at-top
-    post_sched_pass.maybe_register(trainer)  # No-op unless TT_MAO_PASS=1.
+    if is_graph_trainer:
+      from torchtitan.experiments.tpu.graph_trainer.mlir_passes import post_sched_pass  # pylint: disable=g-import-not-at-top
+      post_sched_pass.maybe_register(train_config.compile, trainer)
     # Close the trainer when the stack unwinds, on success or failure. That
     # is before goodput.shutdown(), so the checkpointer's close can still
     # record a pending staging wait.

@@ -361,10 +361,13 @@ def _find_pipeline_routed_experts(
     dispatcher = getattr(routed, "token_dispatcher", None)
     if dispatcher is None or getattr(dispatcher, "ep_mesh", None) is None:
         return None
-    # Staged combine helpers do not attach chunked-overflow tail weights.
+    # Under chunked overflow with a capped buffer, combine needs the overflow
+    # tail's weights on the dispatch metadata, which only routed experts with
+    # `ep_experts_stage_with_metadata` attach in the staged path.
     if (
         getattr(dispatcher, "ep_overflow_mode", None) == "chunked"
         and getattr(dispatcher, "ep_capacity_factor", None) is not None
+        and not hasattr(routed, "ep_experts_stage_with_metadata")
     ):
         return None
     if pure_sc_tc:
@@ -566,6 +569,24 @@ def _bind_ep_load_stat_buffers(
     return merged, bufs
 
 
+def _ep_experts(
+    routed: nn.Module,
+    dispatched: tuple[torch.Tensor, torch.Tensor, Any],
+    experts_params: dict[str, torch.Tensor],
+) -> tuple[torch.Tensor, Any]:
+    """Runs ``routed``'s experts stage; returns ``(output, combine metadata)``.
+
+    ``ep_experts_stage_with_metadata`` also hands combine the chunked-overflow
+    tail's weights. Routed modules without it run ``ep_experts_stage`` and
+    combine with the dispatch metadata as is.
+    """
+    with_metadata = getattr(routed, "ep_experts_stage_with_metadata", None)
+    if with_metadata is not None:
+        return with_metadata(*dispatched, experts_params=experts_params)
+    out = routed.ep_experts_stage(*dispatched, experts_params=experts_params)
+    return out, dispatched[2]
+
+
 def _run_moe_pipelined_layers(
     carry: torch.Tensor,
     args: tuple[Any, ...],
@@ -733,36 +754,28 @@ def _run_moe_pipelined_layers(
             counts_b1 = _tokens_per_expert(ib1, num_experts)
             # Stage 3a: dispatch(a1) || gmm(a0)
             disp_a1 = routed.ep_dispatch_stage(na1, sa1, ia1, counts_a1)
-            out_a0 = routed.ep_experts_stage(
-                *disp_a0, experts_params=experts_params
-            )
+            out_a0, meta_a0 = _ep_experts(routed, disp_a0, experts_params)
             # Stage 3b: combine(a0) || dispatch(b0) || gmm(a1)
             h_a0 = ba0 + routed.ep_combine_stage(
-                out_a0, disp_a0[2], na0
+                out_a0, meta_a0, na0
             ).reshape_as(ba0)
             disp_b0 = routed.ep_dispatch_stage(nb0, sb0, ib0, counts_b0)
-            out_a1 = routed.ep_experts_stage(
-                *disp_a1, experts_params=experts_params
-            )
+            out_a1, meta_a1 = _ep_experts(routed, disp_a1, experts_params)
             # Stage 4a: combine(a1) || dispatch(b1) || gmm(b0)
             h_a1 = ba1 + routed.ep_combine_stage(
-                out_a1, disp_a1[2], na1
+                out_a1, meta_a1, na1
             ).reshape_as(ba1)
             h_a = torch.cat([h_a0, h_a1], dim=0)
             if save_outputs and position < len(templates) - 1:
                 with annotate_region(LAYER_OUTPUT):
                     h_a = h_a.clone()
             disp_b1 = routed.ep_dispatch_stage(nb1, sb1, ib1, counts_b1)
-            out_b0 = routed.ep_experts_stage(
-                *disp_b0, experts_params=experts_params
-            )
+            out_b0, meta_b0 = _ep_experts(routed, disp_b0, experts_params)
             # Stage 4b: combine(b0) || gmm(b1); carry b1 to next layer
             h_b0 = bb0 + routed.ep_combine_stage(
-                out_b0, disp_b0[2], nb0
+                out_b0, meta_b0, nb0
             ).reshape_as(bb0)
-            out_b1 = routed.ep_experts_stage(
-                *disp_b1, experts_params=experts_params
-            )
+            out_b1, meta_b1 = _ep_experts(routed, disp_b1, experts_params)
             if record_pos_load:
                 layer_stats.append(
                     routed.ep_load_stats_from_metadata(
@@ -770,7 +783,7 @@ def _run_moe_pipelined_layers(
                         na0.numel() // na0.shape[-1],
                     )
                 )
-            pending_b = (routed, h_b0, out_b1, disp_b1[2], nb1, bb1)
+            pending_b = (routed, h_b0, out_b1, meta_b1, nb1, bb1)
             continue
 
         # Stage 2: mb0 Dispatch AG || mb1 Attn + Router + Shared
@@ -784,20 +797,16 @@ def _run_moe_pipelined_layers(
             )
         # Stage 3: mb1 Dispatch AG || mb0 MoE GMMs
         disp_b = routed.ep_dispatch_stage(normed_b, scores_b, ids_b, counts_b)
-        routed_out_a = routed.ep_experts_stage(
-            *disp_a, experts_params=experts_params
-        )
+        routed_out_a, meta_a = _ep_experts(routed, disp_a, experts_params)
         if plan.barriers > 0:
             disp_b, routed_out_a = _pipeline_barrier_tie_routed(
                 plan.barriers, disp_b, routed_out_a
             )
         # Stage 4: mb0 Combine RS || mb1 MoE GMMs
         h_a = base_a + routed.ep_combine_stage(
-            routed_out_a, disp_a[2], normed_a
+            routed_out_a, meta_a, normed_a
         ).reshape_as(base_a)
-        routed_out_b = routed.ep_experts_stage(
-            *disp_b, experts_params=experts_params
-        )
+        routed_out_b, meta_b = _ep_experts(routed, disp_b, experts_params)
         if plan.barriers > 0:
             h_a, routed_out_b = _pipeline_barrier_tie(
                 plan.barriers, h_a, routed_out_b
@@ -812,7 +821,7 @@ def _run_moe_pipelined_layers(
                     normed_a.numel() // normed_a.shape[-1],
                 )
             )
-        pending_b = (routed, None, routed_out_b, disp_b[2], normed_b, base_b)
+        pending_b = (routed, None, routed_out_b, meta_b, normed_b, base_b)
 
     if pending_b is not None:
         (

@@ -29,7 +29,6 @@ bounds on each).
 from dataclasses import dataclass, replace
 import logging
 import math
-import os
 from typing import Any, Literal, NamedTuple, get_args
 import weakref
 
@@ -2809,6 +2808,7 @@ class TpuRoutedExperts(RoutedExperts):
     max_inflight_chunks: int = 2
     accumulate_chunk_weight_grads_fp32: bool = True
     pack_routing_all_gather: bool = False
+    roe_bf16_fused_bwd_gather: bool = False
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -2848,8 +2848,13 @@ class TpuRoutedExperts(RoutedExperts):
         config.accumulate_chunk_weight_grads_fp32
     )
     self.pack_routing_all_gather = config.pack_routing_all_gather
+    self.roe_bf16_fused_bwd_gather = config.roe_bf16_fused_bwd_gather
     self._warned_chunk_snap: set[tuple[int, int]] = set()
     self.scale_before_down_proj = config.scale_before_down_proj
+    if self.roe_bf16_fused_bwd_gather and not self.scale_before_down_proj:
+      raise ValueError(
+          "roe_bf16_fused_bwd_gather requires scale_before_down_proj=True"
+      )
     if not self.scale_before_down_proj:
       return
     if not isinstance(self.token_dispatcher, TpuAllToAllTokenDispatcher):
@@ -3201,7 +3206,7 @@ class TpuRoutedExperts(RoutedExperts):
       metadata_out.append(metadata)
     bf16_combine = None
     if (
-        os.environ.get("TT_BF16_FUSED_BWD_GATHER", "0") == "1"
+        self.roe_bf16_fused_bwd_gather
         and getattr(self.inner_experts, "use_gmm_v2", False)
         and self.scale_before_down_proj
         and metadata.tokens_3d

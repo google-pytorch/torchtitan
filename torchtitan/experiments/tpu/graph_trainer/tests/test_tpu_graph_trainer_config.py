@@ -72,6 +72,9 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     TpuGraphTrainer,
     TpuGraphTrainingEngine,
 )
+from torchtitan.experiments.tpu.graph_trainer.deepseek_v3 import (
+    TpuGraphTrainerDeepSeekV3Model,
+)
 from torchtitan.experiments.tpu.graph_trainer.gemma4 import (
     TpuGraphTrainerGemma4Model,
     model_registry as tpu_gemma4_graph_registry,
@@ -176,6 +179,7 @@ from torchtitan.models.common import ComplexRoPE, Linear
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.moe import MoE, MoELoadBalanceAuxLoss
+from torchtitan.models.deepseek_v3.model import DeepSeekV3Model
 from torchtitan.models.llama3 import build_model_config as llama3_model_registry
 
 
@@ -1727,6 +1731,83 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertLen(moes, len(model_config.layers) - num_dense_layers)
     for moe in moes:
       self.assertIsInstance(moe, TpuDiscardedTokenCounterMoE.Config)
+
+  @parameterized.named_parameters(
+      ("proxy_v6e8", "deepseek_v3_671b_proxy_scan"),
+      ("full_4x4x8", "deepseek_v3_671b_fsdp_scan_4x4x8"),
+      ("full_4x8x8", "deepseek_v3_671b_fsdp_scan_4x8x8"),
+  )
+  def test_deepseek_v3_671b_scan_aux_recipes(self, scan_recipe: str) -> None:
+    """The scan recipe plus DeepSeek-V3's sequence-wise balance loss."""
+    config = getattr(
+        deepseek_v3_config_registry, scan_recipe.replace("_scan", "_scan_aux")
+    )()
+
+    assert config.model is not None
+    # Upstream DeepSeek-V3's aux_loss_coeff 1e-3 and top 8 experts.
+    want = MoELoadBalanceAuxLoss.Config(
+        type="sequence_wise", top_k=8, coeff=1e-3
+    )
+    moes = [moe for _, moe, _, _ in config.model.traverse(MoE.Config)]
+    self.assertTrue(moes)
+    for moe in moes:
+      self.assertEqual(moe.router.aux_loss, want)
+    # The optimizer hooks are DeepSeek-V3's: the MoE load-balancing hook and
+    # the aux-loss zero hook.
+    self.assertIs(
+        config.model._owner._register_optimizer_hooks.__func__,
+        DeepSeekV3Model._register_optimizer_hooks.__func__,
+    )
+
+  def test_deepseek_v3_optimizer_hooks_run_with_the_sequence_aux_loss(
+      self,
+  ) -> None:
+    """The zero hook skips the ``*_scan_aux`` loss, which has no buffer."""
+    aux_loss = MoELoadBalanceAuxLoss(
+        MoELoadBalanceAuxLoss.Config(
+            type="sequence_wise",
+            top_k=8,
+            coeff=1e-3,
+            global_batch_size=2,
+            seq_len=8,
+        )
+    )
+    hooks = []
+    optimizers = SimpleNamespace(register_step_pre_hook=hooks.append)
+    DeepSeekV3Model._register_optimizer_hooks(
+        optimizers, [nn.Sequential(aux_loss)], None
+    )
+    self.assertTrue(hooks)
+    for hook in hooks:
+      hook()
+
+  def test_deepseek_v3_update_from_config_sets_the_aux_loss_batch_size(
+      self,
+  ) -> None:
+    """The batch size ``Trainer.__init__`` passes reaches every aux loss."""
+    config = deepseek_v3_config_registry.deepseek_v3_671b_proxy_scan_aux()
+    model_config = config.model
+    self.assertIsInstance(model_config, TpuGraphTrainerDeepSeekV3Model.Config)
+
+    model_config.update_from_config(
+        config=config, global_batch_size=32, local_global_batch_size=8
+    )
+
+    aux_losses = [
+        moe.router.aux_loss
+        for _, moe, _, _ in model_config.traverse(MoE.Config)
+    ]
+    self.assertTrue(aux_losses)
+    for aux_loss in aux_losses:
+      self.assertEqual(aux_loss.global_batch_size, 32)
+      self.assertEqual(aux_loss.seq_len, config.training.max_context_length)
+
+  def test_deepseek_v3_update_from_config_needs_the_aux_loss_batch_size(
+      self,
+  ) -> None:
+    config = deepseek_v3_config_registry.deepseek_v3_671b_proxy_scan_aux()
+    with self.assertRaisesRegex(ValueError, "global_batch_size"):
+      config.model.update_from_config(config=config)
 
   @parameterized.named_parameters(
       ("proxy_v6e8", "deepseek_v3_671b_proxy_scan"),

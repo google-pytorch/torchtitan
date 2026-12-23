@@ -63,7 +63,7 @@ from torchtitan.experiments.tpu.tpu_job_config import (
     TPUConfig,
 )
 from torchtitan.models.common.feed_forward import FeedForward
-from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.moe import MoE, MoELoadBalanceAuxLoss
 from torchtitan.models.deepseek_v3.model import DeepSeekV3Model
 from torchtitan.observability.profiler import Profiler
 
@@ -279,9 +279,11 @@ def _set_moe_to_deepseek_v3_routing(
   deepseek3-671b-lineage.yml route. Both also nudge a per-expert bias toward
   balanced load every step (``load_balance_coeff``) and add a load-balancing
   aux loss; these recipes keep both off until each is shown to work on the TPU
-  graph path (the bias update has not been tested there). The stock
-  tpu-recipes deepseek3-671b TPU7x recipes also turn groups off, so step times
-  from before groups were on here compare with those, not with these recipes.
+  graph path (the bias update has not been tested there). The ``*_scan_aux``
+  recipes turn the sequence-wise aux loss back on (``_enable_sequence_aux_loss``).
+  The stock tpu-recipes deepseek3-671b TPU7x recipes also turn groups off, so
+  step times from before groups were on here compare with those, not with these
+  recipes.
   """
   for _, moe, _, _ in model_config.traverse(MoE.Config):
     moe.num_experts = num_experts
@@ -293,6 +295,36 @@ def _set_moe_to_deepseek_v3_routing(
     moe.router.aux_loss = None
     moe.routed_experts.inner_experts.num_experts = num_experts
     moe.routed_experts.token_dispatcher.num_experts = num_experts
+
+
+# Sequence-wise balance loss weight: upstream DeepSeek-V3's aux_loss_coeff.
+# (The DeepSeek-V3 paper uses 1e-4; MaxText Lineage uses 0.01.)
+_SEQUENCE_AUX_LOSS_COEFF = 1e-3
+
+
+def _enable_sequence_aux_loss(config: TpuGraphTrainer.Config) -> None:
+  """Adds DeepSeek-V3's sequence-wise balance loss to every MoE router.
+
+  This is DeepSeek-V3's loss (Eqs 17-20), counting each token's actual
+  group-limited expert picks; coeff 1e-3 as in upstream DeepSeek-V3. It is
+  not Lineage's loss: Lineage counts a plain top-k with no group limit.
+
+  ``MoELoadBalanceAuxLoss`` runs under scan: with the routing metrics off it
+  writes no buffer in the forward, while DeepSeek-V3's own aux loss does. The
+  optimizer hooks are the model class's (``DeepSeekV3Model``: the MoE
+  load-balancing hook, and the aux-loss zero hook, which skips this loss since
+  it has no buffer).
+  Limits: the value is not logged (routing metrics are off), and
+  ``precompile_main`` does not pass the batch sizes it needs, so these recipes
+  cannot be precompiled.
+  """
+  assert config.model is not None
+  for _, moe, _, _ in config.model.traverse(MoE.Config):
+    moe.router.aux_loss = MoELoadBalanceAuxLoss.Config(
+        type="sequence_wise",
+        top_k=moe.router.top_k,
+        coeff=_SEQUENCE_AUX_LOSS_COEFF,
+    )
 
 
 def _deepseek_v3_671b_fsdp(
@@ -562,6 +594,27 @@ def deepseek_v3_671b_fsdp_scan_4x8x8() -> TpuGraphTrainer.Config:
   """``deepseek_v3_671b_fsdp_4x8x8`` with its layers run as two scans."""
   config = deepseek_v3_671b_fsdp_4x8x8()
   _scan_dense_then_moe_layers(config)
+  return config
+
+
+def deepseek_v3_671b_proxy_scan_aux() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_scan`` with the sequence-wise aux loss."""
+  config = deepseek_v3_671b_proxy_scan()
+  _enable_sequence_aux_loss(config)
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_aux_4x4x8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x4x8`` with the sequence-wise aux loss."""
+  config = deepseek_v3_671b_fsdp_scan_4x4x8()
+  _enable_sequence_aux_loss(config)
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_aux_4x8x8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x8x8`` with the sequence-wise aux loss."""
+  config = deepseek_v3_671b_fsdp_scan_4x8x8()
+  _enable_sequence_aux_loss(config)
   return config
 
 

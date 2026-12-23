@@ -16,6 +16,10 @@ from torchtitan.experiments.tpu.components.grouped_experts import (
     GmmV2SwigluTilings,
     TpuGroupedExperts,
 )
+from torchtitan.experiments.tpu.components.token_dispatcher import (
+    TpuAllToAllTokenDispatcher,
+    TpuRoutedExperts,
+)
 from torchtitan.experiments.tpu.distributed import (
     accelerator_device_type as device_type,
 )
@@ -833,6 +837,580 @@ class GmmV2SwigluTest(base_device_test.BaseAcceleratorDeviceTest):
       self.assertNotEmpty(bwd_specs)
       self.assertEqual(set(fwd_specs), {expected_spec})
       self.assertEqual(set(bwd_specs), {expected_spec})
+
+  def test_chunked_combine_mlp_overflow_and_zero_overflow_parity(self):
+    """Unified chunked gmm_v2 matches dropless reference across multi-window overflow."""
+    device = self.accelerator_device
+    from torchtitan.experiments.tpu.kernels.gmm_v2_swiglu import (
+        gmm_v2_swiglu_chunked_combine_mlp,
+    )
+    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+        roe_compute_routing_with_overflow_scores,
+        roe_row_scales_from_window,
+        roe_sort_gather,
+        roe_unsort_reduce,
+    )
+
+    ep_size = 4
+    num_local_experts = 4
+    num_experts = ep_size * num_local_experts
+    top_k = 4
+    g_tokens = 128
+    d_model = 256
+    f_dim = 256
+    m = g_tokens * top_k  # 512 total routes
+
+    # Heavily skewed routing: rank 0 receives ~310 routes, rank 3 receives 0.
+    gen = torch.Generator().manual_seed(42)
+    ids = torch.randint(0, num_local_experts, (g_tokens, top_k), generator=gen, dtype=torch.int32)
+    # Put ~200 routes on ranks 1..2, leave rank 3 empty.
+    ids[:50, :] = torch.randint(num_local_experts, 3 * num_local_experts, (50, top_k), generator=gen, dtype=torch.int32)
+    ids_flat = ids.reshape(-1).to(device)
+
+    x_all_2d = _bounded_values((g_tokens, d_model), 17, 0.05, device=device)
+    x_all_3d = x_all_2d.reshape(g_tokens, d_model // 128, 128).contiguous()
+    scores_flat = _bounded_values((m,), 13, 0.1, device=device, dtype=torch.float32) + 0.3
+    w13_base = _bounded_values((num_local_experts, d_model, 2 * f_dim), 19, 0.025, device=device)
+    w2_base = _bounded_values((num_local_experts, f_dim, d_model), 23, 0.02, device=device)
+    grad_out_3d = _bounded_values((g_tokens, d_model // 128, 128), 29, 0.04, device=device)
+
+    def _run_reference(ep_rank: int):
+      x_r = x_all_2d.detach().float().clone().requires_grad_(True)
+      s_r = scores_flat.detach().float().clone().requires_grad_(True)
+      w13_r = w13_base.detach().float().clone().requires_grad_(True)
+      w2_r = w2_base.detach().float().clone().requires_grad_(True)
+      lo = ep_rank * num_local_experts
+      hi = lo + num_local_experts
+      ids_cpu = ids.reshape(-1)
+      out = torch.zeros_like(x_r)
+      for slot in range(m):
+        e = int(ids_cpu[slot])
+        if lo <= e < hi:
+          le = e - lo
+          tok = slot // top_k
+          pre = x_r[tok] @ w13_r[le]
+          h = (torch.nn.functional.silu(pre[:f_dim]) * pre[f_dim:]) * s_r[slot]
+          out[tok] = out[tok] + (h @ w2_r[le])
+      loss = (out * grad_out_3d.reshape(g_tokens, d_model).float()).sum()
+      dx, ds, dw13, dw2 = torch.autograd.grad(loss, (x_r, s_r, w13_r, w2_r))
+      return out.bfloat16(), dx.bfloat16(), ds, dw13.bfloat16(), dw2.bfloat16()
+
+    # 1. Rank 0: multi-window overflow (cap=128 vs ~312 routes -> 3 windows, odd tail).
+    for fp32_dw_acc in (False, True):
+      for use_ws in (True, False):
+        ep_rank = 0
+        cap = 128
+        ref_out, ref_dx, ref_ds, ref_dw13, ref_dw2 = _run_reference(ep_rank)
+        ep_rank_t = torch.tensor([ep_rank], dtype=torch.int32, device=device)
+        (
+            gs_0,
+            tok_cap,
+            slot_cap,
+            sc2,
+            src_rows,
+            tokens,
+            blocks,
+            slot_order_M,
+            unclamped_gs,
+            ov_sc2,
+            ws_cap,
+            scores_sorted_M,
+        ) = roe_compute_routing_with_overflow_scores(
+            ids_flat,
+            ep_rank_t,
+            scores_flat,
+            num_experts=num_experts,
+            ep_size=ep_size,
+            top_k=top_k,
+            num_out_tokens=g_tokens,
+            cap=cap,
+            reduce_block_size=64,
+        )
+        self.assertGreater(int(ov_sc2[1].item()), 2 * cap)
+        x_in = x_all_3d.detach().clone().requires_grad_(True)
+        s_in = scores_flat.detach().clone().requires_grad_(True)
+        w13_in = w13_base.detach().clone().requires_grad_(True)
+        w2_in = w2_base.detach().clone().requires_grad_(True)
+        out = gmm_v2_swiglu_chunked_combine_mlp(
+            x_in,
+            s_in,
+            w13_in,
+            w2_in,
+            local_group_sizes_e=gs_0,
+            token_ids_sorted_cap=tok_cap,
+            window_slot_order_cap=slot_cap,
+            start_count_2=sc2,
+            src_rows=src_rows,
+            tokens=tokens,
+            blocks=blocks,
+            slot_order_M=slot_order_M,
+            unclamped_group_sizes_e=unclamped_gs,
+            overflow_start_count_2=ov_sc2,
+            cap=cap,
+            num_out_tokens=g_tokens,
+            top_k=top_k,
+            gather_block_size=64,
+            reduce_block_size=64,
+            out_3d=True,
+            window_scores_cap=ws_cap if use_ws else None,
+            scores_sorted_M=scores_sorted_M if use_ws else None,
+            fp32_dw_acc=fp32_dw_acc,
+        )
+        dx, ds, dw13, dw2 = torch.autograd.grad(
+            out, (x_in, s_in, w13_in, w2_in), grad_out_3d
+        )
+        torch.testing.assert_close(
+            out.reshape(g_tokens, d_model), ref_out, rtol=3e-2, atol=2e-2
+        )
+        torch.testing.assert_close(
+            dx.reshape(g_tokens, d_model), ref_dx, rtol=3e-2, atol=2e-2
+        )
+        torch.testing.assert_close(ds, ref_ds, rtol=3e-2, atol=2e-2)
+        torch.testing.assert_close(dw13, ref_dw13, rtol=3e-2, atol=2e-2)
+        torch.testing.assert_close(dw2, ref_dw2, rtol=3e-2, atol=2e-2)
+
+    # 1b. Multi-window (cap=128, 3 windows) vs single-window dropless (cap=512)
+    # on identical BF16 gmm_v2 kernels to catch cross-window accumulation bugs.
+    ep_rank_0 = torch.tensor([0], dtype=torch.int32, device=device)
+    r128 = roe_compute_routing_with_overflow_scores(
+        ids_flat, ep_rank_0, scores_flat,
+        num_experts=num_experts, ep_size=ep_size, top_k=top_k,
+        num_out_tokens=g_tokens, cap=128, reduce_block_size=64,
+    )
+    r512 = roe_compute_routing_with_overflow_scores(
+        ids_flat, ep_rank_0, scores_flat,
+        num_experts=num_experts, ep_size=ep_size, top_k=top_k,
+        num_out_tokens=g_tokens, cap=512, reduce_block_size=64,
+    )
+    def _run_cap(r_meta, c_val, tail_cap=None):
+      x_i = x_all_3d.detach().clone().requires_grad_(True)
+      s_i = scores_flat.detach().clone().requires_grad_(True)
+      w13_i = w13_base.detach().clone().requires_grad_(True)
+      w2_i = w2_base.detach().clone().requires_grad_(True)
+      o = gmm_v2_swiglu_chunked_combine_mlp(
+          x_i, s_i, w13_i, w2_i,
+          local_group_sizes_e=r_meta[0], token_ids_sorted_cap=r_meta[1],
+          window_slot_order_cap=r_meta[2], start_count_2=r_meta[3],
+          src_rows=r_meta[4], tokens=r_meta[5], blocks=r_meta[6],
+          slot_order_M=r_meta[7], unclamped_group_sizes_e=r_meta[8],
+          overflow_start_count_2=r_meta[9], cap=c_val,
+          num_out_tokens=g_tokens, top_k=top_k,
+          gather_block_size=64, reduce_block_size=64, out_3d=True,
+          window_scores_cap=r_meta[10], scores_sorted_M=r_meta[11], fp32_dw_acc=True,
+          overflow_tail_cap=tail_cap,
+      )
+      return (o, *torch.autograd.grad(o, (x_i, s_i, w13_i, w2_i), grad_out_3d))
+    o128, dx128, ds128, dw13_128, dw2_128 = _run_cap(r128, 128)
+    o128_t64, dx128_t64, ds128_t64, dw13_128_t64, dw2_128_t64 = _run_cap(r128, 128, tail_cap=64)
+    o512, dx512, ds512, dw13_512, dw2_512 = _run_cap(r512, 512)
+    for got, ref in (
+        ((o128, dx128, ds128, dw13_128, dw2_128), (o512, dx512, ds512, dw13_512, dw2_512)),
+        ((o128_t64, dx128_t64, ds128_t64, dw13_128_t64, dw2_128_t64), (o512, dx512, ds512, dw13_512, dw2_512)),
+    ):
+      for g, r in zip(got, ref):
+        torch.testing.assert_close(g, r, rtol=1e-2, atol=1e-2)
+
+    # 2. Rank 3: 0 routes (count_total == 0) must produce exact zeros.
+    ep_rank_3 = torch.tensor([3], dtype=torch.int32, device=device)
+    (
+        gs_0,
+        tok_cap,
+        slot_cap,
+        sc2,
+        src_rows,
+        tokens,
+        blocks,
+        slot_order_M,
+        unclamped_gs,
+        ov_sc2,
+        ws_cap,
+        scores_sorted_M,
+    ) = roe_compute_routing_with_overflow_scores(
+        ids_flat,
+        ep_rank_3,
+        scores_flat,
+        num_experts=num_experts,
+        ep_size=ep_size,
+        top_k=top_k,
+        num_out_tokens=g_tokens,
+        cap=128,
+        reduce_block_size=64,
+    )
+    self.assertEqual(int(ov_sc2[1].item()), 0)
+    x_in = x_all_3d.detach().clone().requires_grad_(True)
+    s_in = scores_flat.detach().clone().requires_grad_(True)
+    w13_in = w13_base.detach().clone().requires_grad_(True)
+    w2_in = w2_base.detach().clone().requires_grad_(True)
+    out0 = gmm_v2_swiglu_chunked_combine_mlp(
+        x_in,
+        s_in,
+        w13_in,
+        w2_in,
+        local_group_sizes_e=gs_0,
+        token_ids_sorted_cap=tok_cap,
+        window_slot_order_cap=slot_cap,
+        start_count_2=sc2,
+        src_rows=src_rows,
+        tokens=tokens,
+        blocks=blocks,
+        slot_order_M=slot_order_M,
+        unclamped_group_sizes_e=unclamped_gs,
+        overflow_start_count_2=ov_sc2,
+        cap=128,
+        num_out_tokens=g_tokens,
+        top_k=top_k,
+        gather_block_size=64,
+        reduce_block_size=64,
+        out_3d=True,
+        window_scores_cap=ws_cap,
+        scores_sorted_M=scores_sorted_M,
+        fp32_dw_acc=False,
+    )
+    dx0, ds0, dw13_0, dw2_0 = torch.autograd.grad(
+        out0, (x_in, s_in, w13_in, w2_in), grad_out_3d
+    )
+    for t in (out0, dx0, ds0, dw13_0, dw2_0):
+      self.assertEqual(float(t.abs().max().item()), 0.0)
+
+    # 3. Zero-overflow (cap=512 >= count_total): bit-identical to drop path.
+    cap_big = 512
+    ep_rank_0 = torch.tensor([0], dtype=torch.int32, device=device)
+    (
+        gs_0,
+        tok_cap,
+        slot_cap,
+        sc2,
+        src_rows,
+        tokens,
+        blocks,
+        slot_order_M,
+        unclamped_gs,
+        ov_sc2,
+        ws_cap,
+        scores_sorted_M,
+    ) = roe_compute_routing_with_overflow_scores(
+        ids_flat,
+        ep_rank_0,
+        scores_flat,
+        num_experts=num_experts,
+        ep_size=ep_size,
+        top_k=top_k,
+        num_out_tokens=g_tokens,
+        cap=cap_big,
+        reduce_block_size=64,
+    )
+    x_c = x_all_3d.detach().clone().requires_grad_(True)
+    s_c = scores_flat.detach().clone().requires_grad_(True)
+    w13_c = w13_base.detach().clone().requires_grad_(True)
+    w2_c = w2_base.detach().clone().requires_grad_(True)
+    out_c = gmm_v2_swiglu_chunked_combine_mlp(
+        x_c,
+        s_c,
+        w13_c,
+        w2_c,
+        local_group_sizes_e=gs_0,
+        token_ids_sorted_cap=tok_cap,
+        window_slot_order_cap=slot_cap,
+        start_count_2=sc2,
+        src_rows=src_rows,
+        tokens=tokens,
+        blocks=blocks,
+        slot_order_M=slot_order_M,
+        unclamped_group_sizes_e=unclamped_gs,
+        overflow_start_count_2=ov_sc2,
+        cap=cap_big,
+        num_out_tokens=g_tokens,
+        top_k=top_k,
+        gather_block_size=64,
+        reduce_block_size=64,
+        out_3d=True,
+        window_scores_cap=ws_cap,
+        scores_sorted_M=scores_sorted_M,
+        fp32_dw_acc=False,
+    )
+    dx_c, ds_c, dw13_c, dw2_c = torch.autograd.grad(
+        out_c, (x_c, s_c, w13_c, w2_c), grad_out_3d
+    )
+
+    x_d = x_all_3d.detach().clone().requires_grad_(True)
+    s_d = scores_flat.detach().clone().requires_grad_(True)
+    w13_d = w13_base.detach().clone().requires_grad_(True)
+    w2_d = w2_base.detach().clone().requires_grad_(True)
+    routed_d = roe_sort_gather(
+        x_d,
+        tok_cap,
+        sc2,
+        src_rows,
+        tokens,
+        blocks,
+        cap=cap_big,
+        top_k=top_k,
+        gather_block_size=64,
+        reduce_block_size=64,
+    )
+    rs_d = roe_row_scales_from_window(s_d, ws_cap, slot_cap, sc2)
+    mlp_d = gmm_v2_swiglu_mlp(routed_d, w13_d, w2_d, gs_0, row_scale=rs_d)
+    out_d = roe_unsort_reduce(
+        mlp_d,
+        tok_cap,
+        sc2,
+        src_rows,
+        tokens,
+        blocks,
+        num_out_tokens=g_tokens,
+        top_k=top_k,
+        gather_block_size=64,
+        reduce_block_size=64,
+        out_3d=True,
+    )
+    dx_d, ds_d, dw13_d, dw2_d = torch.autograd.grad(
+        out_d, (x_d, s_d, w13_d, w2_d), grad_out_3d
+    )
+    torch.testing.assert_close(out_c, out_d, rtol=0, atol=0)
+    torch.testing.assert_close(dx_c, dx_d, rtol=0, atol=0)
+    torch.testing.assert_close(ds_c, ds_d, rtol=0, atol=0)
+    torch.testing.assert_close(dw13_c, dw13_d, rtol=0, atol=0)
+    torch.testing.assert_close(dw2_c, dw2_d, rtol=0, atol=0)
+
+    # 3. Activation checkpointing (scan remat calls unpack_hook per saved_tensors
+    # access, so _chunked_combine_backward must read ctx.saved_tensors once).
+    x_ck = x_all_3d.detach().clone().requires_grad_(True)
+    s_ck = scores_flat.detach().clone().requires_grad_(True)
+    w13_ck = w13_base.detach().clone().requires_grad_(True)
+    w2_ck = w2_base.detach().clone().requires_grad_(True)
+
+    def _ckpt_fn(x_, s_, w13_, w2_):
+      return gmm_v2_swiglu_chunked_combine_mlp(
+          x_,
+          s_,
+          w13_,
+          w2_,
+          local_group_sizes_e=gs_0,
+          token_ids_sorted_cap=tok_cap,
+          window_slot_order_cap=slot_cap,
+          start_count_2=sc2,
+          src_rows=src_rows,
+          tokens=tokens,
+          blocks=blocks,
+          slot_order_M=slot_order_M,
+          unclamped_group_sizes_e=unclamped_gs,
+          overflow_start_count_2=ov_sc2,
+          cap=cap_big,
+          num_out_tokens=g_tokens,
+          top_k=top_k,
+          gather_block_size=64,
+          reduce_block_size=64,
+          out_3d=True,
+          window_scores_cap=ws_cap,
+          scores_sorted_M=scores_sorted_M,
+          fp32_dw_acc=False,
+      )
+
+    out_ck = torch.utils.checkpoint.checkpoint(
+        _ckpt_fn, x_ck, s_ck, w13_ck, w2_ck, use_reentrant=False
+    )
+    dx_ck, ds_ck, dw13_ck, dw2_ck = torch.autograd.grad(
+        out_ck, (x_ck, s_ck, w13_ck, w2_ck), grad_out_3d
+    )
+    torch.testing.assert_close(out_ck, out_c, rtol=0, atol=0)
+    torch.testing.assert_close(dx_ck, dx_c, rtol=0, atol=0)
+    torch.testing.assert_close(ds_ck, ds_c, rtol=0, atol=0)
+    torch.testing.assert_close(dw13_ck, dw13_c, rtol=0, atol=0)
+    torch.testing.assert_close(dw2_ck, dw2_c, rtol=0, atol=0)
+
+  def test_routed_experts_unified_chunked_gmm_v2_full_moe_parity(self):
+    """End-to-end TpuRoutedExperts parity: unified chunked gmm_v2 vs dropless.
+
+    Drives full ``TpuRoutedExperts.forward`` (dispatch AG, routing, unified
+    chunk-0 + multi-window overflow tail ``while_loop``, combine RS, and EP
+    drop/overflow/received stats) as well as the staged pure-TC pipeline
+    (``ep_dispatch_ag_stage`` -> ``ep_gather_experts_reduce_stage`` with
+    functional ``experts_params`` -> ``ep_combine_rs_stage``) against an
+    uncapped dropless ``TpuRoutedExperts`` on 1 TPU chip.
+    """
+    device = self.accelerator_device
+    num_tokens = 700
+    num_experts = 8
+    top_k = 4
+    d_model = 256
+    f_dim = 256
+    total_routes = num_tokens * top_k  # 2800; cap=1024 -> 1776 overflow (2 tail windows)
+
+    class _SingleRankEpMesh:
+      device_type = "tpu"
+
+      def size(self) -> int:
+        return 1
+
+      def get_local_rank(self) -> int:
+        return 0
+
+      def get_group(self):
+        return None
+
+    def _build_routed(
+        *, ep_capacity_factor: float | None, ep_overflow_mode: str
+    ) -> TpuRoutedExperts:
+      routed = TpuRoutedExperts.Config(
+          inner_experts=TpuGroupedExperts.Config(
+              dim=d_model,
+              hidden_dim=f_dim,
+              num_experts=num_experts,
+              use_pallas_grouped_mm=True,
+              use_kernel_native_weight_layout=True,
+              use_gmm_v2=True,
+              use_fused_w13=True,
+          ),
+          token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+              num_experts=num_experts,
+              top_k=top_k,
+              ep_transport="ring_of_experts",
+              ep_capacity_factor=ep_capacity_factor,
+              ep_overflow_mode=ep_overflow_mode,
+              roe_sorted_row_scales=True,
+              roe_3d_tokens=True,
+          ),
+          scale_before_down_proj=True,
+      ).build().to(device=device, dtype=torch.bfloat16)
+      ep_mesh = _SingleRankEpMesh()
+      routed._ep_mesh = ep_mesh
+      routed.register_buffer(
+          "_ep_local_rank",
+          torch.tensor([0], dtype=torch.long, device=device),
+          persistent=False,
+      )
+      routed.token_dispatcher.ep_mesh = ep_mesh
+      routed.token_dispatcher.bind_ep_rank_holder(routed)
+      return routed
+
+    routed_ref = _build_routed(
+        ep_capacity_factor=None, ep_overflow_mode="drop"
+    )
+    routed_chunked = _build_routed(
+        ep_capacity_factor=0.35, ep_overflow_mode="chunked"
+    )
+    w13_init = _bounded_values(
+        (num_experts, d_model, 2 * f_dim), 19, 0.025, device=device
+    )
+    w2_init = _bounded_values(
+        (num_experts, f_dim, d_model), 23, 0.02, device=device
+    )
+    with torch.no_grad():
+      for mod in (routed_ref, routed_chunked):
+        mod.inner_experts.w13_ED2F.copy_(w13_init)
+        mod.inner_experts.w2_EFD.copy_(w2_init)
+
+    # Skewed routing toward experts 0..3; 2800 total routes vs cap=1024
+    # yields 1776 overflow routes across 2 tail windows (1024 + odd 752).
+    gen = torch.Generator().manual_seed(7)
+    logits = torch.randn((num_tokens, num_experts), generator=gen)
+    logits[:, :4] += 2.0
+    ids = torch.topk(logits, top_k, dim=-1).indices.to(torch.int32).to(device)
+    counts = torch.bincount(ids.reshape(-1), minlength=num_experts).to(
+        torch.int32
+    )
+
+    x_base = _bounded_values((num_tokens, d_model), 17, 0.05, device=device)
+    scores_base = (
+        _bounded_values(
+            (num_tokens, top_k), 13, 0.1, device=device, dtype=torch.float32
+        )
+        + 0.3
+    )
+    grad_out = _bounded_values((num_tokens, d_model), 29, 0.04, device=device)
+
+    # 1. Reference: uncapped dropless TpuRoutedExperts (standard RoE + gmm_v2).
+    self.assertFalse(routed_ref._supports_unified_chunked_gmm_v2(x_base))
+    x_ref = x_base.detach().clone().requires_grad_(True)
+    scores_ref = scores_base.detach().clone().requires_grad_(True)
+    out_ref = routed_ref(x_ref, scores_ref, ids, counts)
+    dx_ref, dscores_ref, dw13_ref, dw2_ref = torch.autograd.grad(
+        out_ref,
+        (
+            x_ref,
+            scores_ref,
+            routed_ref.inner_experts.w13_ED2F,
+            routed_ref.inner_experts.w2_EFD,
+        ),
+        grad_out,
+    )
+
+    # 2. Full TpuRoutedExperts.forward through _run_unified_chunked_gmm_v2_stage.
+    self.assertTrue(routed_chunked._supports_unified_chunked_gmm_v2(x_base))
+    self.assertTrue(routed_chunked.supports_chunked_pure_tc_stage(x_base))
+    routed_chunked.collect_ep_drop_stats = True
+    x_c = x_base.detach().clone().requires_grad_(True)
+    scores_c = scores_base.detach().clone().requires_grad_(True)
+    with mock.patch.object(
+        routed_chunked,
+        "_run_unified_chunked_gmm_v2_stage",
+        wraps=routed_chunked._run_unified_chunked_gmm_v2_stage,
+    ) as spy_unified:
+      out_c = routed_chunked(x_c, scores_c, ids, counts)
+    self.assertEqual(spy_unified.call_count, 1)
+    dx_c, dscores_c, dw13_c, dw2_c = torch.autograd.grad(
+        out_c,
+        (
+            x_c,
+            scores_c,
+            routed_chunked.inner_experts.w13_ED2F,
+            routed_chunked.inner_experts.w2_EFD,
+        ),
+        grad_out,
+    )
+    self.assertEqual(
+        routed_chunked._last_ep_drop_stats_2.tolist(), [0, total_routes]
+    )
+    self.assertEqual(
+        int(routed_chunked._last_ep_overflow_count.item()), total_routes - 1024
+    )
+    self.assertEqual(
+        int(routed_chunked._last_ep_received_count.item()), total_routes
+    )
+    for got, ref in (
+        (out_c, out_ref),
+        (dx_c, dx_ref),
+        (dscores_c, dscores_ref),
+        (dw13_c, dw13_ref),
+        (dw2_c, dw2_ref),
+    ):
+      torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-2)
+
+    # 3. Staged pure-TC pipeline path (LayerStack pipeline-3 stage boundary)
+    # with functional experts_params.
+    x_s = x_base.detach().clone().requires_grad_(True)
+    scores_s = scores_base.detach().clone().requires_grad_(True)
+    w13_s = w13_init.detach().clone().requires_grad_(True)
+    w2_s = w2_init.detach().clone().requires_grad_(True)
+    meta_out = []
+    x_all_s, scores_all_s, ids_all_s = routed_chunked.ep_dispatch_ag_stage(
+        x_s, scores_s, ids
+    )
+    partial_s = routed_chunked.ep_gather_experts_reduce_stage(
+        x_all_s,
+        scores_all_s,
+        ids_all_s,
+        x_s,
+        experts_params={"w13_ED2F": w13_s, "w2_EFD": w2_s},
+        metadata_out=meta_out,
+    )
+    out_s = routed_chunked.ep_combine_rs_stage(partial_s, x_s)
+    dx_s, dscores_s, dw13_s, dw2_s = torch.autograd.grad(
+        out_s, (x_s, scores_s, w13_s, w2_s), grad_out
+    )
+    self.assertLen(meta_out, 1)
+    self.assertEqual(
+        routed_chunked.ep_drop_stats_from_metadata(meta_out, num_tokens).tolist(),
+        [0, total_routes, total_routes - 1024, total_routes],
+    )
+    for got, ref in (
+        (out_s, out_c),
+        (dx_s, dx_c),
+        (dscores_s, dscores_c),
+        (dw13_s, dw13_c),
+        (dw2_s, dw2_c),
+    ):
+      torch.testing.assert_close(got, ref, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

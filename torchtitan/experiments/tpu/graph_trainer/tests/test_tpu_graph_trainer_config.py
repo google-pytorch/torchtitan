@@ -3388,27 +3388,134 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
           typing.cast(typing.Any, trainer)
       )
     sum_mock.assert_called_once()
-    self.assertEqual(sum_mock.call_args[0][0].tolist(), [[0, 8, 3], [0, 8, 5]])
+    # Trailing column is the collective missing-sentinel flag (0 = all valid).
+    self.assertEqual(
+        sum_mock.call_args[0][0].tolist(), [[0, 8, 3, 0], [0, 8, 5, 0]]
+    )
     self.assertEqual(global_L2.tolist(), [[0, 8], [0, 8]])
     lines = [c.args[0] for c in log_mock.info.call_args_list]
     self.assertTrue(any("overflow_routes=8/16" in l for l in lines), lines)
 
-  def test_pop_ep_drop_stat_outputs_keeps_overflow(self):
+  def test_drop_stats_negative_sentinel_raises_collectively(self):
     trainer = SimpleNamespace(
-        _ep_drop_stats_enabled=True, _ep_drop_stats_L2=None, _ep_overflow_L=None
+        _ep_drop_stats_enabled=True,
+        _ep_drop_stats_L2=torch.tensor([[1, 8], [-1, -1]], dtype=torch.int32),
+        parallelism_context=SimpleNamespace(
+            ep_enabled=True,
+            get_optional_mesh=lambda name: None,
+        ),
+        num_completed_steps=1,
+    )
+    with (
+        mock.patch.object(
+            tpu_graph_trainer_module.dist_utils,
+            "dist_sum_tensor",
+            side_effect=lambda x, mesh=None, extra_pg=None: x,
+        ) as sum_mock,
+        self.assertRaisesRegex(RuntimeError, r"MoE layer\(s\) \[1\]"),
+    ):
+      tpu_graph_trainer_module.TpuGraphTrainingEngine._maybe_log_ep_drop_stats(
+          typing.cast(typing.Any, trainer)
+      )
+    sum_mock.assert_called_once()
+    # Missing flag is reduced BEFORE raising so healthy ranks do not hang.
+    self.assertEqual(sum_mock.call_args[0][0][:, -1].tolist(), [0, 1])
+
+  def test_drop_stats_max_rank_drop_of_received_uses_dist_max(self):
+    loss_mesh = object()
+    tp_group = object()
+    tp_mesh = SimpleNamespace(get_group=lambda: tp_group)
+    meshes = {"loss": loss_mesh, "tp": tp_mesh}
+    trainer = SimpleNamespace(
+        _ep_drop_stats_enabled=True,
+        _ep_drop_stats_L2=torch.tensor([[1, 8], [3, 8]], dtype=torch.int32),
+        _ep_received_L=torch.tensor([10, 12], dtype=torch.int32),
+        parallelism_context=SimpleNamespace(
+            ep_enabled=True,
+            get_optional_mesh=meshes.__getitem__,
+        ),
+        num_completed_steps=1,
+    )
+    with (
+        mock.patch.object(
+            tpu_graph_trainer_module.dist_utils,
+            "dist_sum_tensor",
+            side_effect=lambda x, mesh=None, extra_pg=None: x,
+        ) as sum_mock,
+        mock.patch.object(
+            tpu_graph_trainer_module,
+            "_dist_max_tensor",
+            side_effect=lambda x, mesh=None, extra_pg=None: x,
+        ) as max_mock,
+        mock.patch.object(tpu_graph_trainer_module, "logger") as log_mock,
+    ):
+      tpu_graph_trainer_module.TpuGraphTrainingEngine._maybe_log_ep_drop_stats(
+          typing.cast(typing.Any, trainer)
+      )
+    sum_mock.assert_called_once()
+    max_mock.assert_called_once()
+    args, kwargs = max_mock.call_args
+    self.assertEqual(args[0].dtype, torch.int32)
+    self.assertTrue(args[0].is_contiguous())
+    # 1/10 = 100_000 ppm (10%), 3/12 = 250_000 ppm (25%).
+    self.assertEqual(args[0].tolist(), [100_000, 250_000])
+    self.assertIs(args[1], loss_mesh)
+    self.assertIs(kwargs["extra_pg"], tp_group)
+    lines = [c.args[0] for c in log_mock.info.call_args_list]
+    self.assertTrue(
+        any("max_rank_drop_of_received=25.0000% (moe_layer=1)" in l for l in lines),
+        lines,
+    )
+
+  def test_pop_ep_drop_stat_outputs_keeps_overflow_and_received(self):
+    trainer = SimpleNamespace(
+        _ep_drop_stats_enabled=True,
+        _ep_drop_stats_L2=None,
+        _ep_overflow_L=None,
+        _ep_received_L=None,
     )
     stats = torch.zeros(2, 2, dtype=torch.int32)
     overflow = torch.tensor([1, 2], dtype=torch.int32)
+    received = torch.tensor([10, 12], dtype=torch.int32)
+    # 4-tuple form with received.
     out = tpu_graph_trainer_module.TpuGraphTrainingEngine._pop_ep_drop_stat_outputs(
-        typing.cast(typing.Any, trainer), ("outs", stats, [overflow])
+        typing.cast(typing.Any, trainer), ("outs", stats, [overflow], [received])
     )
     self.assertEqual(out, "outs")
     self.assertIs(trainer._ep_drop_stats_L2, stats)
     self.assertIs(trainer._ep_overflow_L, overflow)
+    self.assertIs(trainer._ep_received_L, received)
+    # Legacy 3-tuple form without received.
     tpu_graph_trainer_module.TpuGraphTrainingEngine._pop_ep_drop_stat_outputs(
         typing.cast(typing.Any, trainer), ("outs", stats, [])
     )
     self.assertIsNone(trainer._ep_overflow_L)
+    self.assertIsNone(trainer._ep_received_L)
+
+  def test_train_step_logs_ep_drop_stats_once_on_step_1(self):
+    engine = SimpleNamespace(
+        num_completed_steps=1,
+        ntokens_seen=16,
+        _ep_load_stats_enabled=True,
+        _maybe_log_ep_drop_stats=mock.MagicMock(),
+        _maybe_log_ep_load_stats=mock.MagicMock(),
+    )
+    trainer = tpu_graph_trainer_module.TpuGraphTrainer.__new__(
+        tpu_graph_trainer_module.TpuGraphTrainer
+    )
+    trainer.engine = engine
+    trainer._mfu_benchmark = None
+    trainer.config = SimpleNamespace(training=SimpleNamespace(steps=10))
+    trainer.metrics_processor = SimpleNamespace(should_log=lambda step: True)
+    with (
+        mock.patch.object(
+            tpu_graph_trainer_module.GraphTrainer, "train_step", return_value=None
+        ),
+        mock.patch.object(tpu_graph_trainer_module.goodput, "record_step_start"),
+    ):
+      trainer.train_step(iter([]))
+    engine._maybe_log_ep_drop_stats.assert_called_once()
+    engine._maybe_log_ep_load_stats.assert_called_once()
 
 
 class TpuGraphTrainerAuxLossOutputsTest(absltest.TestCase):
@@ -4554,7 +4661,7 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
     else:
       warning_mock.assert_not_called()
 
-  def test_ep_step_stats_unavailable_allows_stacked_only_for_load_stats(self):
+  def test_ep_step_stats_unavailable_allows_stacked_for_drop_and_load_stats(self):
     from torchtitan.experiments.tpu.graph_trainer import layer_stack
 
     stacked = layer_stack.StackedLayers(
@@ -4562,7 +4669,8 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
     )
     cfg = SimpleNamespace(compile=SimpleNamespace(precompile_artifact_dir=""))
     trainer = SimpleNamespace(model_parts=[stacked], config=cfg)
-    # Drop stats still refuse stacked layers; load stats allow them.
+    # Default allow_stacked=False still reports stacked layers; allow_stacked=True
+    # (used by both drop stats and load stats) allows stacked layers.
     self.assertIn(
         "stacked layers",
         TpuGraphTrainingEngine._ep_step_stats_unavailable(
@@ -4574,6 +4682,18 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
             typing.cast(typing.Any, trainer),
             allow_stacked=True,
         )
+    )
+    # Precompile still blocks both.
+    pre_cfg = SimpleNamespace(
+        compile=SimpleNamespace(precompile_artifact_dir="/tmp/pre")
+    )
+    pre_trainer = SimpleNamespace(model_parts=[stacked], config=pre_cfg)
+    self.assertIn(
+        "precompiled",
+        TpuGraphTrainingEngine._ep_step_stats_unavailable(
+            typing.cast(typing.Any, pre_trainer),
+            allow_stacked=True,
+        ),
     )
     # Precompiled steps remain unavailable for both.
     precomp_trainer = SimpleNamespace(

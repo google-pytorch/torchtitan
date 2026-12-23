@@ -1540,6 +1540,121 @@ class GmmV2SwigluTest(base_device_test.BaseAcceleratorDeviceTest):
     ):
       torch.testing.assert_close(got, ref, rtol=0, atol=0)
 
+  def test_chunked_combine_mlp_fused_bwd_gather_and_tilings(self):
+    """Chunked gmm_v2 with use_fused_bwd_gather=True and tilings matches unfused."""
+    self._require_tpu()
+    device = self.accelerator_device
+    from torchtitan.experiments.tpu.components.grouped_experts import (
+        GmmV2SwigluTilings,
+    )
+    from torchtitan.experiments.tpu.kernels.gmm_v2_swiglu import (
+        gmm_v2_swiglu_chunked_combine_mlp,
+    )
+    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+        roe_compute_routing_with_overflow_scores,
+    )
+
+    torch.manual_seed(7)
+    g_tokens, top_k, num_local, d_model, f_dim = 128, 4, 4, 512, 256
+    x_all_3d = (
+        torch.randn(g_tokens, d_model // 128, 128, dtype=torch.bfloat16) * 0.25
+    ).to(device)
+    scores_gk = torch.softmax(torch.randn(g_tokens, top_k), dim=-1).to(device)
+    scores_flat = scores_gk.reshape(-1)
+    # Skew half of routes onto local expert 0 to trigger multi-window overflow.
+    ids_gk = torch.randint(0, num_local, (g_tokens, top_k), dtype=torch.int32)
+    ids_gk[: g_tokens // 2, :] = 0
+    ids_flat = ids_gk.reshape(-1).to(device)
+    ep_rank_t = torch.tensor([0], dtype=torch.int32, device=device)
+    w13_base = (
+        torch.randn(num_local, d_model, 2 * f_dim, dtype=torch.bfloat16) * 0.1
+    ).to(device)
+    w2_base = (
+        torch.randn(num_local, f_dim, d_model, dtype=torch.bfloat16) * 0.1
+    ).to(device)
+    grad_out_3d = (
+        torch.randn(g_tokens, d_model // 128, 128, dtype=torch.bfloat16) * 0.25
+    ).to(device)
+    tilings = GmmV2SwigluTilings(
+        w13_fwd=(128, 256, 128),
+        w13_remat=(128, 256, 256),
+        w2_fwd=(128, 256, 256),
+        w13_dgrad=(128, 256, 256),
+        tgmm_w13=(128, 256, 256),
+        tgmm_w2=(128, 256, 256),
+    )
+
+    for cap, tail_cap in ((256, 128), (512, 128)):
+      (
+          gs_0,
+          tok_cap,
+          slot_cap,
+          sc2,
+          src_rows,
+          tokens,
+          blocks,
+          slot_order_M,
+          unclamped_gs,
+          ov_sc2,
+          ws_cap,
+          scores_sorted_M,
+      ) = roe_compute_routing_with_overflow_scores(
+          ids_flat,
+          ep_rank_t,
+          scores_flat,
+          num_experts=num_local,
+          ep_size=1,
+          top_k=top_k,
+          num_out_tokens=g_tokens,
+          cap=cap,
+          reduce_block_size=64,
+      )
+      if cap == 256:
+        self.assertGreater(int(ov_sc2[1].item()), cap)
+
+      def _run(fused: bool, t_cfg):
+        x_ = x_all_3d.detach().clone().requires_grad_(True)
+        s_ = scores_flat.detach().clone().requires_grad_(True)
+        w13_ = w13_base.detach().clone().requires_grad_(True)
+        w2_ = w2_base.detach().clone().requires_grad_(True)
+        out = gmm_v2_swiglu_chunked_combine_mlp(
+            x_,
+            s_,
+            w13_,
+            w2_,
+            local_group_sizes_e=gs_0,
+            token_ids_sorted_cap=tok_cap,
+            window_slot_order_cap=slot_cap,
+            start_count_2=sc2,
+            src_rows=src_rows,
+            tokens=tokens,
+            blocks=blocks,
+            slot_order_M=slot_order_M,
+            unclamped_group_sizes_e=unclamped_gs,
+            overflow_start_count_2=ov_sc2,
+            cap=cap,
+            num_out_tokens=g_tokens,
+            top_k=top_k,
+            gather_block_size=64,
+            reduce_block_size=64,
+            out_3d=True,
+            window_scores_cap=ws_cap,
+            scores_sorted_M=scores_sorted_M,
+            fp32_dw_acc=False,
+            use_fused_bwd_gather=fused,
+            overflow_tail_cap=tail_cap,
+            tilings=t_cfg,
+        )
+        dx, ds, dw13, dw2 = torch.autograd.grad(
+            out, (x_, s_, w13_, w2_), grad_out_3d
+        )
+        return out, dx, ds, dw13, dw2
+
+      ref = _run(False, None)
+      got = _run(True, tilings)
+      for r, g in zip(ref, got, strict=True):
+        torch.testing.assert_close(g.float(), r.float(), rtol=2e-2, atol=2e-2)
+
 
 if __name__ == "__main__":
   absltest.main()

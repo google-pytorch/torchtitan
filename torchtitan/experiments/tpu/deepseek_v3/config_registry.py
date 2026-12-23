@@ -28,6 +28,7 @@ from torchtitan.experiments.tpu.components.ffn import (
     TpuSingleProjPackedFeedForward,
 )
 from torchtitan.experiments.tpu.components.grouped_experts import (
+    GmmV2SwigluTilings,
     TpuGroupedExperts,
     TpuGroupedExpertsConverter,
 )
@@ -770,25 +771,42 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8() -> TpuGraphTrainer.Config:
 # would take both expert gathers and leave wo out.
 _BF16_EXPERT_AG_UNDER_ATTN_MIN_BYTES = 384 * 1024**2
 
+# Empirically swept BF16 gmm_v2 / tgmm_v2 tiles on TPU7x for DeepSeek-V3 671B
+# (D=7168, F=2048): doubles tile_n on tgmm_w13 (4096), tgmm_w2 (3584), w13_fwd
+# (1024), and w13_remat (2048) within the 57.6 MiB scoped VMEM budget.
+_DSV3_BF16_GMM_V2_TILINGS = GmmV2SwigluTilings(
+    w13_fwd=(512, 3584, 1024, 2),
+    w13_remat=(512, 3584, 2048, 2),
+    w2_fwd=(768, 2048, 3584, 2),
+    w2_dgrad=(512, 1792, 2048, 3),
+    w13_dgrad=(512, 4096, 1792, 3),
+    tgmm_w13=(768, 1024, 4096),
+    tgmm_w2=(768, 1024, 3584),
+)
+
 
 def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16() -> TpuGraphTrainer.Config:
-  """``deepseek_v3_671b_fsdp_scan_ep16_4x8x8`` for BF16 training at small batch.
+  """``deepseek_v3_671b_fsdp_scan_ep16_4x8x8`` for dropless BF16 training.
 
-  No FP8 anywhere: BF16 matmuls and expert GMMs, FP32 gradient reduce and FP32
-  Adam states. As in the EP 16 recipe, each layer's expert weight gradients are
-  summed over the 2 token chunks in BF16 before the reduce. Global batch
-  2048 x 4096 (4 sequences per rank); 2 per rank also runs. On top of the EP 16
-  recipe:
+  No FP8 anywhere: BF16 matmuls and unified ``gmm_v2`` + fused ``w13_ED2F``
+  expert GMMs, FP32 gradient reduce and FP32 Adam states. As in the EP 16
+  recipe, each layer's expert weight gradients are summed over the 2 token
+  chunks in BF16 before the reduce. Global batch 2048 x 4096 (4 sequences per
+  rank); 2 per rank also runs. On top of the EP 16 recipe:
   - expert-bias balancer at 1e-3 (DeepSeek-V3 paper);
-  - Ring-of-Experts at capacity factor 1.5, sorted row scales, router gather
-    on the VPU;
-  - EP all-gathers pinned to SparseCore 0; expert-FSDP and 512-way dense
-    all-gathers and the expert weight-gradient reduce-scatters pinned to
-    SparseCore 1, with row-major layouts at the SparseCore call boundary;
+  - ``use_gmm_v2=True`` + ``use_fused_w13=True`` with DeepSeek-V3 TPU7x tiles
+    and fused BF16 RoE backward gather (``ep_roe_bf16_fused_bwd_gather=True``);
+  - Lineage-aligned dropless Ring-of-Experts (``ep_capacity_factor=2.0``,
+    ``ep_overflow_mode="chunked"``), sorted row scales, router gather on VPU;
+  - Splash-attention LPT microbatch balancing (``balance_attention_window=256``);
+  - EP all-gathers and EP token reduce-scatters pinned to SparseCore 0;
+    expert-FSDP and 512-way dense all-gathers and expert weight-gradient
+    reduce-scatters pinned to SparseCore 1, with row-major layouts at the
+    SparseCore call boundary;
   - the MLA kernel's output saved, the rest of each layer recomputed;
   - expert weight all-gathers anchored under attention;
-  - the expert and attention ``wo`` weight-gradient reduce-scatters deferred
-    one backward scan step;
+  - the fused ``w13_ED2F``, ``w2_EFD``, and attention ``wo`` weight-gradient
+    reduce-scatters deferred one backward scan step;
   - each layer's weights gathered one scan step early, forward and backward;
   - the 2-microbatch SC/TC MoE pipeline (mode 3) with barriers, its forward
     ties dropped from the backward body;
@@ -799,18 +817,27 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16() -> TpuGraphTrainer.Config:
   assert config.model is not None
   for _, moe, _, _ in config.model.traverse(MoE.Config):
     moe.load_balance_coeff = 1e-3
+  for _, experts, _, _ in config.model.traverse(TpuGroupedExperts.Config):
+    experts.use_pallas_grouped_mm = True
+    experts.use_kernel_native_weight_layout = True
+    experts.use_gmm_v2 = True
+    experts.use_fused_w13 = True
+    experts.gmm_v2_tilings = _DSV3_BF16_GMM_V2_TILINGS
   config.training.mixed_precision_reduce = "float32"
   config.optim.optimizer.implementation = "fused"
   config.training.num_tokens_per_microbatch_per_dp_rank = 4 * 4096
   config.training.num_tokens_per_train_step = 2048 * 4096
+  config.dataloader.balance_attention_window = 256
   config.parallelism.enable_tpu_ep_topo_mesh = True
   tpu = config.tpu_config
-  tpu.ep_capacity_factor = 1.5
+  tpu.ep_capacity_factor = 2.0
+  tpu.ep_overflow_mode = "chunked"
   tpu.ep_roe_sorted_row_scales = True
   tpu.ep_router_vpu_gather = True
+  tpu.ep_roe_bf16_fused_bwd_gather = True
   config.compile.dual_sc_collectives = DualSparseCoreConfig(
       enabled=True,
-      pin_ops=("ag", "efsdp_rs"),
+      pin_ops=("ag", "ep_rs", "efsdp_rs"),
       ep_group_size=16,
       # The default sizes plus 512: the dense weights shard over all 512
       # ranks, and their gathers left on SC0 delay the EP token gathers.
@@ -827,9 +854,8 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16() -> TpuGraphTrainer.Config:
       _BF16_EXPERT_AG_UNDER_ATTN_MIN_BYTES
   )
   config.compile.scan_deferred_grad_reduce = (
-      "moe.routed_experts.inner_experts.w1_EDF",
+      "moe.routed_experts.inner_experts.w13_ED2F",
       "moe.routed_experts.inner_experts.w2_EFD",
-      "moe.routed_experts.inner_experts.w3_EDF",
       "attention.wo.weight",
   )
   config.compile.scan_backward_weight_prefetch = True

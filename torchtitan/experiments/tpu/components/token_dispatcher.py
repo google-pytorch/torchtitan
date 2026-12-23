@@ -3519,6 +3519,13 @@ class TpuRoutedExperts(RoutedExperts):
           pre_unsharded_weights=pre_unsharded_weights,
           experts_params=experts_params,
       )
+      hidden_dim = x_TD.shape[1]
+      use_fused_bwd_gather = (
+          self.roe_bf16_fused_bwd_gather
+          and metadata.tokens_3d
+          and metadata.overflow.cap % 32 == 0
+          and (hidden_dim % 1024 == 0 or hidden_dim in (256, 512))
+      )
       partial_GD = gmm_v2_swiglu_chunked_combine_mlp(
           x_all_GD,
           metadata.scores_flat_M,
@@ -3548,6 +3555,8 @@ class TpuRoutedExperts(RoutedExperts):
               window_scores[1] if len(window_scores) >= 2 else None
           ),
           fp32_dw_acc=self.accumulate_chunk_weight_grads_fp32,
+          use_fused_bwd_gather=use_fused_bwd_gather,
+          tilings=getattr(self.inner_experts, "gmm_v2_tilings", None),
       )
     return partial_GD, metadata
 

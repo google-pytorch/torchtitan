@@ -853,6 +853,55 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs2048() -> (
   return config
 
 
+def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
+  """Turns on the scan and SparseCore levers measured on the BF16 EP16 recipe.
+
+  - EP all-gathers pinned to SparseCore 0; expert-FSDP and 512-way dense
+    all-gathers and the expert weight-gradient reduce-scatters pinned to
+    SparseCore 1, with row-major layouts at the SparseCore call boundary;
+  - the expert and attention ``wo`` weight-gradient reduce-scatters deferred
+    one backward scan step;
+  - each layer's weights gathered one scan step early, forward and backward;
+  - the MoE pipeline's forward ties dropped from the backward body.
+  """
+  config.compile.dual_sc_collectives = DualSparseCoreConfig(
+      enabled=True,
+      pin_ops=("ag", "efsdp_rs"),
+      ep_group_size=16,
+      # The default sizes plus 512: the dense weights shard over all 512
+      # ranks, and their gathers left on SC0 delay the EP token gathers.
+      fsdp_group_sizes=(8, 32, 64, 128, 512),
+      only_bf16=False,
+      # Below 4 MiB, pinning the 512-way gathers crashes the XLA compile.
+      min_bytes=4 * 1024**2,
+      layout_pin="outer",
+  )
+  config.compile.scan_deferred_grad_reduce = (
+      "moe.routed_experts.inner_experts.w1_EDF",
+      "moe.routed_experts.inner_experts.w2_EFD",
+      "moe.routed_experts.inner_experts.w3_EDF",
+      "attention.wo.weight",
+  )
+  config.compile.scan_backward_weight_prefetch = True
+  config.compile.scan_forward_weight_prefetch = True
+  config.compile.scan_backward_drop_pipeline_ties = True
+  config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs = True
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_levers_gbs1024() -> (
+    TpuGraphTrainer.Config
+):
+  """``..._bf16_gbs1024`` (2 sequences per rank) with the scan and SC levers."""
+  return _with_bf16_levers(deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024())
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_levers_gbs2048() -> (
+    TpuGraphTrainer.Config
+):
+  """``..._bf16_gbs2048`` (4 sequences per rank) with the scan and SC levers."""
+  return _with_bf16_levers(deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs2048())
+
 def graph_trainer_deepseek_v3_debugmodel_tokamax_no_aux_loss() -> (
     TpuGraphTrainer.Config
 ):

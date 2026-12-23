@@ -52,7 +52,7 @@ if TYPE_CHECKING:
 GraphTrainerFSDPBarrierPolicy = Literal["none", "prefetch", "interleave"]
 BackwardPartitionMode = Literal["none", "by_layer", "fsdp_pipeline"]
 PipelinedCollective = Literal["ag", "rs"]
-DualScPinOp = Literal["ag", "rs", "ep_rs"]
+DualScPinOp = Literal["ag", "rs", "ep_rs", "efsdp_rs"]
 DualScLayoutPin = Literal["off", "outer", "both"]
 # This extends TPUTrainer's optimizer_compile modes with joint-graph execution.
 TpuGraphTrainerOptimizerCompileMode = Literal[
@@ -103,8 +103,13 @@ class DualSparseCoreConfig:
   # collectives untouched (unless ``offload_small_ep_rs`` is enabled).
   only_bf16: bool = True
   # Which collectives to pin: ``"ag"`` (all-gather), ``"rs"`` (all
-  # reduce-scatters), and/or ``"ep_rs"`` (EP reduce-scatters on SC0 only,
-  # leaving FSDP reduce-scatters unpinned across both SparseCores).
+  # reduce-scatters), ``"ep_rs"`` (EP reduce-scatters on SC0 only, leaving
+  # FSDP reduce-scatters unpinned across both SparseCores), and/or
+  # ``"efsdp_rs"`` (non-EP reduce-scatters whose group is as wide as the
+  # expert-FSDP axis, on SC1: the expert weight-gradient reduce-scatters, so
+  # they stop queuing behind the token reduce-scatters on SC0). Their call
+  # operand and result are pinned row-major (see ``layout_pin``). f32
+  # gradients need ``only_bf16=False``.
   pin_ops: tuple[DualScPinOp, ...] = ("ag", "rs")
   # Offload small (< ``min_bytes``) ``f32`` EP reduce-scatters (e.g. router
   # score gradients) asynchronously onto SparseCore with mutable core_ids
@@ -299,6 +304,26 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # so a run resumes only under the same lengths; other lengths fail at load.
   # Model checkpoints load either way.
   scan_segment_lengths: tuple[int, ...] = ()
+  # With use_scan_layers: per-layer parameters (e.g.
+  # "moe.routed_experts.inner_experts.w2_EDF") whose gradient reduce-scatter
+  # runs one backward scan step later, under the previous layer's compute, as
+  # MaxText Lineage does (experimental/lineage/ops.py:806-815). Costs HBM: the
+  # carry holds one layer's unreduced gradient per parameter, and peak HBM rose
+  # 9.35 GiB per chip for the three expert weights (DeepSeek-V3 671B bf16, 256
+  # chips, 2 sequences per core). Stacks sharded on one axis with no replicate
+  # axis, period-1 scans and no FP8 pre-quantized gathers only. Empty: every
+  # gradient is reduced in the step that makes it.
+  # The carry holds the gradient in the reduce dtype (mixed_precision_reduce,
+  # else the gathered weight's dtype), so the deferred reduce-scatter gets what
+  # the in-step one would, also for a gradient that stays f32 in-step (dense
+  # attention and shared-expert weights). With an f32 reduce dtype and bf16
+  # expert weights this doubles the expert carry (estimated 1.31 -> 2.62 GiB
+  # per chip at 2 sequences per core).
+  # Pays off with the expert-gradient reduce-scatters pinned to a SparseCore
+  # (dual_sc_collectives.pin_ops "efsdp_rs", PR #415): without it XLA still
+  # starts the deferred reduce-scatters late (DeepSeek-V3 671B bf16, 256
+  # chips: -10.7% step time with the pin, +3.0% without, same job).
+  scan_deferred_grad_reduce: tuple[str, ...] = ()
   # Make each layer's local parameter gradients a dependency of the next
   # layer's recomputation. This prevents XLA from starting the next layer and
   # retaining both layers' recompute workspaces at once. It can lower peak HBM
@@ -370,6 +395,27 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # With the above: minimum gathered tensor size in bytes used as a fallback
   # when scan-body functional_call omits `.moe.` module FQN metadata.
   scan_expert_all_gathers_under_attn_min_bytes: int = 128 * 1024**2
+  # With scan: the backward scan body gathers the next layer's weights and
+  # carries them to the next step, so each gather overlaps a whole layer's
+  # backward instead of stalling the start of the body. Costs one more layer
+  # of gathered weights in HBM.
+  scan_backward_weight_prefetch: bool = False
+  # The same for the forward scan body, whose MLA weight gathers otherwise
+  # stall its start. Costs one more layer of gathered weights in HBM. With
+  # scan_expert_all_gathers_under_attn, the expert gathers it moves leave
+  # that pass's barrier and start a layer earlier instead.
+  scan_forward_weight_prefetch: bool = False
+  # Drop the 2-microbatch MoE pipeline's forward tie barriers where the
+  # backward scan body recomputes them (keeps the forward ties and the
+  # backward mirror ties), so a recomputed token gather can finish at its
+  # first use. Needs TT_SCAN_MOE_PIPELINE. Scheduling only; values are
+  # unchanged.
+  scan_backward_drop_pipeline_ties: bool = False
+  # With the above: a dropped tie's value that a token all-gather reads (the
+  # dispatch's local shard) keeps its own single-operand barrier, which keeps
+  # the shard's layout (no full-size layout copy after each gather at 4
+  # sequences/core). Scheduling and layout only; values are unchanged.
+  scan_backward_drop_pipeline_ties_fence_gather_inputs: bool = False
   # Explicit Dual-SparseCore collective pinning MLIR pass (TPU v7x).
   dual_sc_collectives: DualSparseCoreConfig = field(
       default_factory=DualSparseCoreConfig
@@ -435,7 +481,7 @@ def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:
         "compile.dual_sc_collectives.min_bytes must be >= 0, got "
         f"{dual_sc.min_bytes}"
     )
-  valid_ops = {"ag", "rs", "ep_rs"}
+  valid_ops = {"ag", "rs", "ep_rs", "efsdp_rs"}
   invalid_ops = [op for op in dual_sc.pin_ops if op not in valid_ops]
   if invalid_ops:
     raise ValueError(
@@ -868,6 +914,45 @@ def apply_tpu_graph_trainer_model_transforms(
         "compile.scan_expert_all_gathers_under_attn_bwd requires "
         "compile.scan_expert_all_gathers_under_attn"
     )
+  if compile_config.scan_backward_weight_prefetch and not (
+      compile_config.use_scan_layers and compile_config.enable_passes
+  ):
+    raise ValueError(
+        "compile.scan_backward_weight_prefetch requires "
+        "--compile.use-scan-layers and compile.enable_passes"
+    )
+  if compile_config.scan_forward_weight_prefetch and not (
+      compile_config.use_scan_layers and compile_config.enable_passes
+  ):
+    raise ValueError(
+        "compile.scan_forward_weight_prefetch requires "
+        "--compile.use-scan-layers and compile.enable_passes"
+    )
+  if compile_config.scan_backward_drop_pipeline_ties and not (
+      compile_config.use_scan_layers and compile_config.enable_passes
+  ):
+    raise ValueError(
+        "compile.scan_backward_drop_pipeline_ties requires "
+        "--compile.use-scan-layers and compile.enable_passes"
+    )
+  if (
+      compile_config.scan_backward_drop_pipeline_ties_fence_gather_inputs
+      and not compile_config.scan_backward_drop_pipeline_ties
+  ):
+    raise ValueError(
+        "compile.scan_backward_drop_pipeline_ties_fence_gather_inputs requires "
+        "compile.scan_backward_drop_pipeline_ties"
+    )
+  if (
+      compile_config.scan_backward_weight_prefetch
+      and compile_config.scan_expert_all_gathers_under_attn_bwd
+  ):
+    # That pass would join the prefetched gather with this layer's Splash
+    # backward output, so it would finish inside this layer again.
+    raise ValueError(
+        "compile.scan_backward_weight_prefetch and "
+        "compile.scan_expert_all_gathers_under_attn_bwd are exclusive"
+    )
   if compile_config.scan_expert_all_gathers_under_attn and not (
       compile_config.use_scan_layers and compile_config.enable_passes
   ):
@@ -901,6 +986,11 @@ def apply_tpu_graph_trainer_model_transforms(
           "compile.scan_segment_lengths only applies with "
           "--compile.use-scan-layers"
       )
+    if compile_config.scan_deferred_grad_reduce:
+      raise ValueError(
+          "compile.scan_deferred_grad_reduce only applies with "
+          "--compile.use-scan-layers"
+      )
     return
 
   check_scan_parallelism(config.parallelism)
@@ -912,6 +1002,7 @@ def apply_tpu_graph_trainer_model_transforms(
       if memory_policy in ("tpu_selective", "tpu_selective_and_offload")
       else (),
       segment_lengths=tuple(compile_config.scan_segment_lengths),
+      deferred_grad_reduce=tuple(compile_config.scan_deferred_grad_reduce),
   )  # type: ignore[arg-type]
   if not builds_layer_loop(config.model):  # type: ignore[arg-type]
     raise AssertionError("--compile.use-scan-layers did not produce a scan")

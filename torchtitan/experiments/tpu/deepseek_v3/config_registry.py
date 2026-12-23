@@ -47,6 +47,7 @@ from torchtitan.experiments.tpu.deepseek_v3.mla_attention import (
 )
 from torchtitan.experiments.tpu.deepseek_v32 import with_indexer
 from torchtitan.experiments.tpu.graph_trainer.config import (
+    DualSparseCoreConfig,
     GraphSplitterConfig,
     TpuGraphTrainerCompileConfig,
 )
@@ -759,6 +760,94 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8() -> TpuGraphTrainer.Config:
       # the TensorCore because the ragged all-to-all can halt the SparseCore;
       # this recipe uses Ring-of-Experts instead.
       xla_tpu_offload_gather_to_sparsecore=tpu_flags.REMOVE,
+  )
+  return config
+
+
+# Gathered BF16 expert weights per layer at EP 16 (16 local experts): W13
+# 896 MiB, W2 448 MiB. The largest dense projection, wo, is 224 MiB. Gathers
+# under a `.moe.` module are anchored at any size; for other gathers, 384 MiB
+# would take both expert gathers and leave wo out.
+_BF16_EXPERT_AG_UNDER_ATTN_MIN_BYTES = 384 * 1024**2
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_ep16_4x8x8`` for BF16 training at small batch.
+
+  No FP8 anywhere: BF16 matmuls and expert GMMs, FP32 gradient reduce and FP32
+  Adam states. As in the EP 16 recipe, each layer's expert weight gradients are
+  summed over the 2 token chunks in BF16 before the reduce. Global batch
+  2048 x 4096 (4 sequences per rank); 2 per rank also runs. On top of the EP 16
+  recipe:
+  - expert-bias balancer at 1e-3 (DeepSeek-V3 paper);
+  - Ring-of-Experts at capacity factor 1.5, sorted row scales, router gather
+    on the VPU;
+  - EP all-gathers pinned to SparseCore 0; expert-FSDP and 512-way dense
+    all-gathers and the expert weight-gradient reduce-scatters pinned to
+    SparseCore 1, with row-major layouts at the SparseCore call boundary;
+  - the MLA kernel's output saved, the rest of each layer recomputed;
+  - expert weight all-gathers anchored under attention;
+  - the expert and attention ``wo`` weight-gradient reduce-scatters deferred
+    one backward scan step;
+  - each layer's weights gathered one scan step early, forward and backward;
+  - the 2-microbatch SC/TC MoE pipeline (mode 3) with barriers, its forward
+    ties dropped from the backward body;
+  - the max-async-overlap pass after XLA scheduling;
+  - SparseCore reduce-scatters scheduled as 6x slower, so they start earlier.
+  """
+  config = deepseek_v3_671b_fsdp_scan_ep16_4x8x8()
+  assert config.model is not None
+  for _, moe, _, _ in config.model.traverse(MoE.Config):
+    moe.load_balance_coeff = 1e-3
+  config.training.mixed_precision_reduce = "float32"
+  config.optim.optimizer.implementation = "fused"
+  config.training.num_tokens_per_microbatch_per_dp_rank = 4 * 4096
+  config.training.num_tokens_per_train_step = 2048 * 4096
+  config.parallelism.enable_tpu_ep_topo_mesh = True
+  tpu = config.tpu_config
+  tpu.ep_capacity_factor = 1.5
+  tpu.ep_roe_sorted_row_scales = True
+  tpu.ep_router_vpu_gather = True
+  config.compile.dual_sc_collectives = DualSparseCoreConfig(
+      enabled=True,
+      pin_ops=("ag", "efsdp_rs"),
+      ep_group_size=16,
+      # The default sizes plus 512: the dense weights shard over all 512
+      # ranks, and their gathers left on SC0 delay the EP token gathers.
+      fsdp_group_sizes=(8, 32, 64, 128, 512),
+      only_bf16=False,
+      # Below 4 MiB, pinning the 512-way gathers crashes the XLA compile.
+      min_bytes=4 * 1024**2,
+      layout_pin="outer",
+  )
+  config.compile.memory_policy = "tpu_selective_and_offload"
+  config.compile.save_regions = ("attention.inner_attention",)
+  config.compile.scan_expert_all_gathers_under_attn = True
+  config.compile.scan_expert_all_gathers_under_attn_min_bytes = (
+      _BF16_EXPERT_AG_UNDER_ATTN_MIN_BYTES
+  )
+  config.compile.scan_deferred_grad_reduce = (
+      "moe.routed_experts.inner_experts.w1_EDF",
+      "moe.routed_experts.inner_experts.w2_EFD",
+      "moe.routed_experts.inner_experts.w3_EDF",
+      "attention.wo.weight",
+  )
+  config.compile.scan_backward_weight_prefetch = True
+  config.compile.scan_forward_weight_prefetch = True
+  config.compile.scan_backward_drop_pipeline_ties = True
+  config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs = True
+  config.env_vars = tpu_flags.merge_flags(
+      config.env_vars,
+      {
+          "TT_SCAN_MOE_PIPELINE": "3",
+          "TT_SCAN_MOE_PIPELINE_BARRIERS": "2",
+          "TT_SCAN_NATIVE_AG_DIM": "1",
+          "TT_MAO_PASS": "1",
+      },
+  )
+  config.libtpu_init_flags = tpu_flags.merge_flags(
+      config.libtpu_init_flags,
+      xla_tpu_sparse_core_reduce_scatter_latency_multiplier=6,
   )
   return config
 

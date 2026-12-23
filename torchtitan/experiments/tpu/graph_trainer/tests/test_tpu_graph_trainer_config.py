@@ -883,6 +883,63 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       self._qwen3_graph_config(config)
 
+  @parameterized.parameters(
+      (False, True, False),
+      (True, False, False),
+      (True, True, True),
+  )
+  def test_scan_backward_weight_prefetch_rejects(
+      self, use_scan, enable_passes, under_attn_bwd
+  ):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.enable_passes = enable_passes
+    config.compile.scan_backward_weight_prefetch = True
+    config.compile.scan_expert_all_gathers_under_attn = under_attn_bwd
+    config.compile.scan_expert_all_gathers_under_attn_bwd = under_attn_bwd
+
+    with self.assertRaisesRegex(
+        ValueError, "scan_backward_weight_prefetch"
+    ):
+      self._qwen3_graph_config(config)
+
+  @parameterized.parameters((False, True), (True, False))
+  def test_scan_forward_weight_prefetch_rejects(self, use_scan, enable_passes):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.enable_passes = enable_passes
+    config.compile.scan_forward_weight_prefetch = True
+
+    with self.assertRaisesRegex(ValueError, "scan_forward_weight_prefetch"):
+      self._qwen3_graph_config(config)
+
+  @parameterized.parameters((False, True), (True, False))
+  def test_scan_backward_drop_pipeline_ties_rejects(
+      self, use_scan, enable_passes
+  ):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.enable_passes = enable_passes
+    config.compile.scan_backward_drop_pipeline_ties = True
+
+    with self.assertRaisesRegex(
+        ValueError, "scan_backward_drop_pipeline_ties requires"
+    ):
+      self._qwen3_graph_config(config)
+
+  def test_scan_backward_drop_pipeline_ties_fence_gather_inputs_needs_drop(
+      self,
+  ):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = True
+    config.compile.enable_passes = True
+    config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs = True
+
+    with self.assertRaisesRegex(
+        ValueError, "pipeline_ties_fence_gather_inputs requires"
+    ):
+      self._qwen3_graph_config(config)
+
   def test_scan_offload_warns_that_the_budget_is_ignored(self) -> None:
     config = qwen3_8b()
     config.compile.use_scan_layers = True
@@ -1689,6 +1746,77 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
           ),
           (32768, 16777216),
       )
+
+  def test_deepseek_v3_671b_ep16_bf16_recipe_has_no_fp8(self) -> None:
+    config = deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16()
+    parent = deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8()
+
+    self.assertEqual(
+        config.parallelism,
+        dataclasses.replace(parent.parallelism, enable_tpu_ep_topo_mesh=True),
+    )
+    self.assertEqual(config.compile.scan_segment_lengths, (3, 58))
+    self.assertEqual(config.training.mixed_precision_reduce, "float32")
+    self.assertEqual(config.optim.optimizer.implementation, "fused")
+    self.assertEqual(
+        (
+            config.training.num_tokens_per_microbatch_per_dp_rank,
+            config.training.num_tokens_per_train_step,
+        ),
+        (4 * 4096, 2048 * 4096),
+    )
+    model_config = config.model
+    for layer in model_config.layers:
+      self.assertFalse(layer.attention.save_output_fp8)
+      self.assertFalse(layer.attention.fused_output_quant)
+    experts = [
+        e for _, e, _, _ in model_config.traverse(TpuGroupedExperts.Config)
+    ]
+    self.assertLen(experts, 58)
+    for e in experts:
+      self.assertFalse(e.use_fp8_grouped_mm)
+    for _, moe, _, _ in model_config.traverse(MoE.Config):
+      self.assertEqual(moe.load_balance_coeff, 1e-3)
+    # The routed experts take EP, and their token dispatcher, when the trainer
+    # builds the model.
+    model_config.update_from_config(config=config)
+    routed_experts = [
+        r for _, r, _, _ in model_config.traverse(TpuRoutedExperts.Config)
+    ]
+    self.assertLen(routed_experts, 58)
+    for r in routed_experts:
+      self.assertFalse(r.token_dispatcher.ep_quantize_token_all_gather)
+      self.assertFalse(r.inner_experts.use_fp8_grouped_mm)
+    dual_sc = config.compile.dual_sc_collectives
+    self.assertTrue(dual_sc.enabled)
+    self.assertEqual(dual_sc.pin_ops, ("ag", "efsdp_rs"))
+    self.assertEqual(dual_sc.fsdp_group_sizes, (8, 32, 64, 128, 512))
+    self.assertEqual(dual_sc.min_bytes, 4 * 1024**2)
+    self.assertEqual(dual_sc.layout_pin, "outer")
+    self.assertEqual(
+        config.compile.scan_deferred_grad_reduce,
+        (
+            "moe.routed_experts.inner_experts.w1_EDF",
+            "moe.routed_experts.inner_experts.w2_EFD",
+            "moe.routed_experts.inner_experts.w3_EDF",
+            "attention.wo.weight",
+        ),
+    )
+    self.assertTrue(config.compile.scan_backward_weight_prefetch)
+    self.assertTrue(config.compile.scan_forward_weight_prefetch)
+    self.assertTrue(config.compile.scan_backward_drop_pipeline_ties)
+    self.assertTrue(
+        config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs
+    )
+    self.assertEqual(config.env_vars["TT_SCAN_MOE_PIPELINE"], "3")
+    self.assertEqual(config.env_vars["TT_MAO_PASS"], "1")
+    # Only the SC reduce-scatter latency multiplier is added to the parent's
+    # libtpu flags.
+    flags = dict(config.libtpu_init_flags)
+    self.assertEqual(
+        flags.pop("xla_tpu_sparse_core_reduce_scatter_latency_multiplier"), "6"
+    )
+    self.assertEqual(flags, dict(parent.libtpu_init_flags))
 
   @parameterized.parameters(
       ("deepseek_v3_671b_proxy_scan", "deepseek_v3_671b_proxy"),
@@ -3824,7 +3952,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
   def test_dual_sc_collectives_config_validation_and_pipeline(self) -> None:
     config = graph_trainer_qwen3_debugmodel()
     config.compile.dual_sc_collectives.enabled = True
-    config.compile.dual_sc_collectives.pin_ops = ("ag", "ep_rs")
+    config.compile.dual_sc_collectives.pin_ops = ("ag", "ep_rs", "efsdp_rs")
     config.compile.dual_sc_collectives.fsdp_group_sizes = (64, 1024)
     apply_tpu_graph_trainer_model_transforms(config)
 

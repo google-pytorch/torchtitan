@@ -36,5 +36,7 @@ class TpuDeepSeekV3Config(DeepSeekV3Model.Config):
     )
 
   def update_from_config(self, *, config, **kwargs) -> None:
-    DeepSeekV3Model.Config.update_from_config(self, config=config, **kwargs)
+    del kwargs
+    # Upstream #4908 removed ``DeepSeekV3Model.Config.update_from_config``.
+    self.set_sharding_(config.parallelism)
     use_expert_parallel_from_config(self, config)

@@ -29,7 +29,7 @@ bounds on each).
 from dataclasses import dataclass, replace
 import logging
 import math
-from typing import Any, Literal, get_args
+from typing import Any, Literal, NamedTuple, get_args
 import weakref
 
 import spmd_types as spmd
@@ -182,17 +182,249 @@ def _ep_reduce_scatter_sum_impl(
   )
 
 
+def ep_all_gather_fp8_rows(
+    x: torch.Tensor,
+    ep_mesh,
+    pg,
+    *,
+    fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+    rows_3d: bool = False,
+    pad_rows_to: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Quantizes each row of ``x [T, D]`` to FP8 and all-gathers it over EP.
+
+  Returns ``(q_all, scale_all)``: ``q_all`` is ``[ep * T, D]`` in
+  ``fp8_dtype``, or ``[ep * T, D // 128, 128]`` with ``rows_3d`` (the
+  Ring-of-Experts gather kernels' 3D token layout), and ``scale_all`` is FP32
+  ``[ep * T]``, with ``x[i] ~= q[i] * scale[i]`` (``quantize_tokens_rowwise``).
+  Half the bytes of a BF16 all-gather.
+
+  When ``rows_3d`` is True and ``pad_rows_to`` is set, dim 1 (``D // 128``) is
+  zero-padded up to a multiple of ``pad_rows_to`` before the all-gather (e.g.
+  ``56 -> 64`` for ``D = 7168``). Padding happens on ``x`` before quantization
+  so it stays free of FP8 zero-constant ops on TPU while leaving the per-row
+  absmax scale and unpadded elements bit-identical.
+
+  ``fp8_dtype`` is ``torch.float8_e4m3fn`` for tokens (the FP8 token
+  all-gather of ``ep_quantize_token_all_gather``) or ``torch.float8_e5m2``
+  for gradients, e.g. an EP all-gather of the combine's ``dY``. The rows stay
+  in their FP8 dtype end to end, so a kernel reading them needs no
+  ``s8 -> f8`` bitcast, which on TPU is a real copy. The scales travel as a
+  1D vector so their gather has no ``1 -> 128`` lane padding.
+
+  Not differentiable: runs under ``torch.no_grad`` and returns tensors that
+  do not require grad. A caller that needs a gradient for ``x`` routes it
+  separately (``_EpGradReduceScatterCarrier``).
+  """
+  # pylint: disable=g-import-not-at-top
+  from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
+      quantize_tokens_rowwise,
+  )
+  # pylint: enable=g-import-not-at-top
+
+  if pad_rows_to is not None:
+    if isinstance(pad_rows_to, bool) or pad_rows_to <= 0:
+      raise ValueError(
+          f"pad_rows_to must be a positive int or None, got {pad_rows_to!r}"
+      )
+    if not rows_3d:
+      raise ValueError("pad_rows_to requires rows_3d=True")
+
+  num_tokens, hidden_dim = x.shape
+  with torch.no_grad():
+    x_q_in = x
+    padded_blocks = hidden_dim // 128
+    if rows_3d and pad_rows_to is not None:
+      rem = padded_blocks % pad_rows_to
+      if rem:
+        pad_blocks = pad_rows_to - rem
+        x_q_in = F.pad(x, (0, pad_blocks * 128))
+        padded_blocks += pad_blocks
+    q, scale = quantize_tokens_rowwise(x_q_in, fp8_dtype)
+    if rows_3d:
+      q = q.reshape(num_tokens, padded_blocks, 128)
+    q_all = _ep_all_gather_impl(q, ep_mesh, pg)
+    scale_all = _ep_all_gather_impl(scale, ep_mesh, pg)
+  return q_all, scale_all
+
+
+class RoEGatherBwdArgs(NamedTuple):
+  """Everything the FP8 token gather's backward has besides the gradient.
+
+  The window's routing tables (``roe_compute_routing``) and sizes that
+  ``ragged_gather_tc._roe_gather_bwd`` takes, in its argument order:
+  ``start_count_2`` (window start, routed count), the gather-reduce tables
+  ``src_rows`` / ``tokens`` / ``blocks``, ``num_indices`` (``cap``),
+  ``num_out_tokens`` (``G = ep * T``), ``top_k``, ``reduce_block_size``,
+  and ``out_3d`` (return ``[G, D // 128, 128]`` rather than ``[G, D]``).
+  """
+
+  start_count_2: torch.Tensor
+  src_rows: torch.Tensor
+  tokens: torch.Tensor
+  blocks: torch.Tensor
+  num_indices: int
+  num_out_tokens: int
+  top_k: int
+  reduce_block_size: int
+  out_3d: bool
+
+
+class RoEFp8TokenGather:
+  """How ``ep_quantize_token_all_gather`` moves FP8 tokens to the experts.
+
+  The FP8 Ring-of-Experts dispatch has two token steps, one per pipeline
+  stage, plus the backward of the second; each is a method here, so a
+  different wire format, gather kernel or custom backward can replace it
+  without editing the dispatcher: subclass, override, and pass an instance
+  via ``TpuAllToAllTokenDispatcher.Config.fp8_token_gather`` (or assign to
+  ``TpuAllToAllTokenDispatcher.fp8_token_gather``).
+
+  * ``all_gather`` (``dispatch_roe_ag``, collectives only) quantizes this
+    rank's tokens to e4m3 and all-gathers the wire rows and their scales.
+  * ``gather_rows`` (``dispatch_roe_gather``, TensorCore) gathers this rank's
+    routed rows out of the wire rows into the e4m3 rows the W1/W3 FP8 GEMM
+    reads, undoing any packing of the wire format on the way.
+  * ``gather_bwd`` (backward of that gather) turns the BF16 gradient of the
+    routed rows into the gathered token layout, which the EP reduce-scatter
+    then returns to each rank's tokens.
+
+  The default sends ``float8_e4m3fn`` rows (``ep_all_gather_fp8_rows``),
+  gathers them with ``ragged_gather_tc._roe_gather_fwd`` (still
+  ``float8_e4m3fn``) and reduces the gradient with ``_roe_gather_bwd``. A
+  wire that carries the e4m3 bytes packed into BF16 overrides ``all_gather``
+  to pack and ``gather_rows`` to gather and unpack (for example in one
+  kernel). The forward steps are not differentiable: the BF16 gradient
+  travels separately, through the carriers (``_EpGradReduceScatterCarrier``,
+  ``_RoEQuantizedSortGather``), and ``gather_bwd`` runs inside the latter's
+  backward.
+
+  Hand the GEMM ``float8_e4m3fn`` rows. int8-bitcast e4m3 still works (the
+  GEMM's ``_from_i8`` converts it), but on TPU that ``s8 -> f8``
+  bitcast-convert is a real copy of the rows. A custom autograd Function
+  that returns FP8 rows as non-differentiable outputs (as
+  ``_RoEQuantizedSortGather`` does) needs ``ctx.set_materialize_grads(False)``:
+  otherwise autograd builds FP8 zero gradients for them in backward, which
+  torch_tpu cannot.
+  """
+
+  def all_gather(
+      self,
+      x_TD: torch.Tensor,
+      ep_mesh,
+      pg,
+      *,
+      rows_3d: bool,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Returns ``(wire_all, scale_all_G)``: the gathered wire rows, any dtype
+    and shape with ``ep * T`` rows (by default ``float8_e4m3fn``), and FP32
+    ``[ep * T]`` per-token scales.
+
+    ``rows_3d`` is the dispatcher's token layout for 1-byte rows: send
+    ``[T, D // 128, 128]`` bytes rather than ``[T, D]``. Any wire format with
+    one byte per element can follow it (a BF16-packed wire as
+    ``[T, D // 256, 128]``): the 3D view tiles without padding for the same
+    ``D`` either way.
+    """
+    return ep_all_gather_fp8_rows(x_TD, ep_mesh, pg, rows_3d=rows_3d)
+
+  def gather_rows(
+      self,
+      wire_all: torch.Tensor,
+      token_ids_sorted_cap: torch.Tensor,
+      start_count_2: torch.Tensor,
+      *,
+      cap: int,
+      hidden_dim: int,
+      gather_block_size: int,
+      zero_pad_tail: bool,
+  ) -> torch.Tensor:
+    """Gathers ``all_gather``'s wire rows into ``[cap, hidden_dim]`` e4m3 rows.
+
+    Row ``i < start_count_2[1]`` is token ``token_ids_sorted_cap[i]``; later
+    rows are undefined unless ``zero_pad_tail`` (then zero). Returns
+    ``float8_e4m3fn`` rows, which the pre-quantized-LHS GEMM reads as they
+    are and the experts row-pad with ``pad_fp8_rows``. ``gather_block_size``
+    is the dispatcher's requested row block (``roe_gather_block_size``);
+    clamp it to what the kernel's VMEM allows for this wire format.
+    """
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+        _roe_gather_fwd,
+        roe_gather_out_2d,
+        safe_gather_block_size,
+    )
+    # pylint: enable=g-import-not-at-top
+
+    block = min(
+        safe_gather_block_size(
+            hidden_dim=hidden_dim,
+            itemsize=1,
+            requested_block_size=gather_block_size,
+            out_2d=roe_gather_out_2d(cap, 1, zero_pad_tail),
+        ),
+        cap,
+    )
+    return _roe_gather_fwd(
+        wire_all.contiguous(),
+        token_ids_sorted_cap,
+        start_count_2,
+        cap,
+        block,
+        zero_pad_tail,
+    )
+
+  def gather_bwd(
+      self,
+      grad_routed_RD: torch.Tensor,
+      args: RoEGatherBwdArgs,
+  ) -> torch.Tensor:
+    """Reduces the routed rows' gradient into the gathered token layout.
+
+    ``grad_routed_RD`` is the contiguous BF16 ``[cap, D]`` gradient of the
+    routed rows. It is not called when nothing downstream produced one (the
+    gather does not materialize zero gradients). Returns the
+    ``[G, D]`` (or ``[G, D // 128, 128]``) gradient of the all-gathered
+    tokens, reshaped to the carrier's shape and EP reduce-scattered.
+
+    Replace it to swap in a different gather-reduce kernel. A fused
+    token-order dX path that skips this reduce altogether would also need to
+    pass the token carrier to the experts and allow ``None`` here once that
+    wiring lands.
+    """
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+        _roe_gather_bwd,
+    )
+    # pylint: enable=g-import-not-at-top
+
+    return _roe_gather_bwd(
+        grad_routed_RD,
+        args.start_count_2,
+        args.src_rows,
+        args.tokens,
+        args.blocks,
+        args.num_indices,
+        args.num_out_tokens,
+        args.top_k,
+        args.reduce_block_size,
+        args.out_3d,
+    )
+
+
 class _RoEQuantizedSortGather(torch.autograd.Function):
   """FP8 RoE token gather in forward; BF16 gather-reduce in backward.
 
-  ``x_all_q`` (``float8_e4m3fn``) and ``x_all_scale_G`` (FP32) are
-  non-differentiable; the gathered rows stay ``float8_e4m3fn`` too. The routed
-  ``lhs_carrier`` (BF16 ``[cap, D]``) is a zero-stride expanded scalar, like
-  ``x_grad_carrier``: the pre-quantized-LHS FP8 grouped matmul never reads
-  it, so it needs no storage, and it carries BF16 ``dInput`` back into
-  ``_roe_gather_bwd``. The resulting gathered-layout gradient goes to
-  ``x_grad_carrier`` (from ``_EpGradReduceScatterCarrier``), whose backward
-  runs the EP reduce-scatter.
+  ``x_all_q`` (the wire rows of ``token_gather.all_gather``, by default
+  ``float8_e4m3fn``) and ``x_all_scale_G`` (FP32) are non-differentiable;
+  ``token_gather.gather_rows`` turns them into the routed rows, which stay
+  ``float8_e4m3fn``. The routed ``lhs_carrier`` (BF16 ``[cap, D]``) is a
+  zero-stride expanded scalar, like ``x_grad_carrier``: the
+  pre-quantized-LHS FP8 grouped matmul never reads it, so it needs no
+  storage, and it carries BF16 ``dInput`` back into
+  ``token_gather.gather_bwd`` (by default ``_roe_gather_bwd``). The
+  resulting gathered-layout gradient goes to ``x_grad_carrier`` (from
+  ``_EpGradReduceScatterCarrier``), whose backward runs the EP reduce-scatter.
   """
 
   @staticmethod
@@ -206,6 +438,7 @@ class _RoEQuantizedSortGather(torch.autograd.Function):
       src_rows: torch.Tensor,
       tokens: torch.Tensor,
       blocks: torch.Tensor,
+      token_gather: RoEFp8TokenGather,
       cap: int,
       top_k: int,
       gather_block_size: int,
@@ -213,24 +446,19 @@ class _RoEQuantizedSortGather(torch.autograd.Function):
       zero_pad_tail: bool,
       bwd_out_3d: bool,
   ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # pylint: disable=g-import-not-at-top
-    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
-        _roe_gather_fwd,
-    )
-    # pylint: enable=g-import-not-at-top
-
-    routed_q = _roe_gather_fwd(
-        x_all_q.contiguous(),
+    hidden_dim = math.prod(x_grad_carrier.shape[1:])
+    routed_q = token_gather.gather_rows(
+        x_all_q,
         token_ids_sorted_cap,
         start_count_2,
-        cap,
-        gather_block_size,
-        zero_pad_tail,
+        cap=cap,
+        hidden_dim=hidden_dim,
+        gather_block_size=gather_block_size,
+        zero_pad_tail=zero_pad_tail,
     )
     routed_scale = _gather_roe_token_scales(
         x_all_scale_G, token_ids_sorted_cap, start_count_2
     )
-    hidden_dim = math.prod(x_grad_carrier.shape[1:])
     lhs_carrier = x_grad_carrier.new_zeros(()).expand(cap, hidden_dim)
     ctx.mark_non_differentiable(routed_q, routed_scale)
     # Autograd would otherwise hand backward zero gradients for the
@@ -243,33 +471,30 @@ class _RoEQuantizedSortGather(torch.autograd.Function):
     ctx.reduce_block_size = reduce_block_size
     ctx.bwd_out_3d = bwd_out_3d
     ctx.carrier_shape = x_grad_carrier.shape
+    ctx.token_gather = token_gather
     return lhs_carrier, routed_q, routed_scale
 
   @staticmethod
   @once_differentiable
   def backward(ctx, grad_routed_RD, _unused_q, _unused_scale):
     if grad_routed_RD is None or not ctx.needs_input_grad[0]:
-      return (None,) * 14
-    # pylint: disable=g-import-not-at-top
-    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
-        _roe_gather_bwd,
-    )
-    # pylint: enable=g-import-not-at-top
-
+      return (None,) * 15
     start_count_2, src_rows, tokens, blocks = ctx.saved_tensors
-    grad_x_all = _roe_gather_bwd(
+    grad_x_all = ctx.token_gather.gather_bwd(
         grad_routed_RD.contiguous(),
-        start_count_2,
-        src_rows,
-        tokens,
-        blocks,
-        ctx.num_indices,
-        ctx.num_out_tokens,
-        ctx.top_k,
-        ctx.reduce_block_size,
-        ctx.bwd_out_3d,
+        RoEGatherBwdArgs(
+            start_count_2=start_count_2,
+            src_rows=src_rows,
+            tokens=tokens,
+            blocks=blocks,
+            num_indices=ctx.num_indices,
+            num_out_tokens=ctx.num_out_tokens,
+            top_k=ctx.top_k,
+            reduce_block_size=ctx.reduce_block_size,
+            out_3d=ctx.bwd_out_3d,
+        ),
     )
-    return (grad_x_all.reshape(ctx.carrier_shape),) + (None,) * 13
+    return (grad_x_all.reshape(ctx.carrier_shape),) + (None,) * 14
 
 
 class _EpGradReduceScatterCarrier(torch.autograd.Function):
@@ -1157,7 +1382,14 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # once when it resolves to one of them. With `fp8_w13_fused_lhs_quant` on
     # the experts, W1/W3 take these per-row scales instead of the in-kernel
     # per-512-K-block ones (see `use_expert_parallel`).
+    # The wire format, row gather and its backward are configured via
+    # `fp8_token_gather` (`RoEFp8TokenGather`), replaceable without editing
+    # the dispatch.
     ep_quantize_token_all_gather: bool = False
+    # Optional override for the FP8 Ring-of-Experts token all-gather, row
+    # gather and gather backward (see `RoEFp8TokenGather`). None uses the
+    # default `RoEFp8TokenGather()`.
+    fp8_token_gather: RoEFp8TokenGather | None = None
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -1212,6 +1444,13 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           " run; use ep_transport='ring_of_experts' or 'auto'"
       )
     self._warned_unquantized_transport = False
+    # The FP8 token wire format, row gather and gather backward of
+    # `ep_quantize_token_all_gather`; replaceable (see `RoEFp8TokenGather`).
+    self.fp8_token_gather: RoEFp8TokenGather = (
+        config.fp8_token_gather
+        if config.fp8_token_gather is not None
+        else RoEFp8TokenGather()
+    )
     self._scale_before_down_proj = False
     self._ep_rank_holder_ref: weakref.ReferenceType | None = None
     self._ep_local_rank_buf: torch.Tensor | None = None
@@ -1703,22 +1942,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             else x_TD
         )
         if self.ep_quantize_token_all_gather:
-          # pylint: disable=g-import-not-at-top
-          from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
-              quantize_tokens_rowwise,
+          x_all_q, x_all_scale_G = self.fp8_token_gather.all_gather(
+              x_TD,
+              self.ep_mesh,
+              pg,
+              rows_3d=self._resolve_roe_3d_tokens(hidden_dim, 1),
           )
-          # pylint: enable=g-import-not-at-top
-
-          q_tokens_3d = self._resolve_roe_3d_tokens(hidden_dim, 1)
-          with torch.no_grad():
-            x_q_TD, x_scale_T = quantize_tokens_rowwise(x_TD)
-            x_q_ep = (
-                x_q_TD.reshape(num_tokens, hidden_dim // 128, 128)
-                if q_tokens_3d
-                else x_q_TD
-            )
-            x_all_q = _ep_all_gather_impl(x_q_ep, self.ep_mesh, pg)
-            x_all_scale_G = _ep_all_gather_impl(x_scale_T, self.ep_mesh, pg)
           x_grad_carrier = _EpGradReduceScatterCarrier.apply(
               x_ep, self.ep_mesh, pg
           )
@@ -1893,15 +2122,6 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
               " ep_overflow_mode='chunked'"
           )
         x_all_q, x_all_scale_G, x_grad_carrier = x_all_GD
-        gather_block_fp8 = min(
-            safe_gather_block_size(
-                hidden_dim=hidden_dim,
-                itemsize=1,
-                requested_block_size=self.roe_gather_block_size,
-                out_2d=roe_gather_out_2d(cap, 1, self.roe_zero_pad_tail),
-            ),
-            cap,
-        )
         routed_input_RD, lhs_q_RD, lhs_scale_R = _RoEQuantizedSortGather.apply(
             x_grad_carrier,
             x_all_q,
@@ -1911,9 +2131,10 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             src_rows,
             tokens,
             blocks,
+            self.fp8_token_gather,
             cap,
             self.top_k,
-            gather_block_fp8,
+            self.roe_gather_block_size,
             reduce_block,
             self.roe_zero_pad_tail,
             tokens_3d,
@@ -3683,6 +3904,8 @@ TPU_MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE = (
 
 __all__ = [
     "EpTransport",
+    "RoEFp8TokenGather",
+    "RoEGatherBwdArgs",
     "TPU_MOE_DISPATCH_OPTIONS_OVERRIDE",
     "TPU_MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE",
     "TpuAllToAllTokenDispatcher",
@@ -3697,6 +3920,7 @@ __all__ = [
     "collect_ep_overflow_stat_tensors",
     "configure_ep_drop_stats",
     "configure_ep_load_stats",
+    "ep_all_gather_fp8_rows",
     "ep_capacity_bounded",
     "local_reorder",
     "scale_route_weights",

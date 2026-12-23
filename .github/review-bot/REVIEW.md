@@ -72,6 +72,10 @@ Drop anything covered by section 5 before posting.
   `torchtitan/` code outside `torchtitan/experiments/tpu/` unless behind a
   device-neutral extension point. Prefer converters, overrides, or subclasses
   over editing shared upstream files directly.
+- [S] **Knobs controlling training behavior belong in typed configs, not env vars.**
+  New knobs that control training behavior must be typed config fields (e.g.
+  `config_registry.py`, `tpu_job_config.py`, `graph_trainer/config.py`) rather
+  than environment variables (`os.environ` / `os.getenv`) or ad-hoc global state.
 - [S] **Design, simplicity, and repo patterns.** Flag over-engineering,
   duplicated logic, or ad-hoc workarounds when a simpler approach, existing
   helper/registry, or upstream-aligned pattern clearly fits better. Name the
@@ -119,10 +123,6 @@ Drop anything covered by section 5 before posting.
   - [B] **Graph/compile safety.** Flag patterns that cause graph breaks,
     recompilations per step, or unguarded `os.environ` mutations inside
     model/config constructors.
-  - [S] **Config and recipe isolation.** New recipes and knobs should use typed
-    config fields (`config_registry.py`, `tpu_job_config.py`,
-    `graph_trainer/config.py`) rather than new `os.environ` flags or ad-hoc
-    global state.
 - `.github/workflows/**`, `.ci/**`:
   - [B] **Workflow security.** Flag `pull_request_target` or comment-triggered
     workflows that check out or execute untrusted PR code with repo secrets.

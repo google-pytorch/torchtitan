@@ -836,13 +836,13 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16() -> TpuGraphTrainer.Config:
   config.compile.scan_forward_weight_prefetch = True
   config.compile.scan_backward_drop_pipeline_ties = True
   config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs = True
+  config.compile.max_async_overlap = True
   config.env_vars = tpu_flags.merge_flags(
       config.env_vars,
       {
           "TT_SCAN_MOE_PIPELINE": "3",
           "TT_SCAN_MOE_PIPELINE_BARRIERS": "2",
           "TT_SCAN_NATIVE_AG_DIM": "1",
-          "TT_MAO_PASS": "1",
       },
   )
   config.libtpu_init_flags = tpu_flags.merge_flags(

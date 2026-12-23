@@ -1809,7 +1809,8 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs
     )
     self.assertEqual(config.env_vars["TT_SCAN_MOE_PIPELINE"], "3")
-    self.assertEqual(config.env_vars["TT_MAO_PASS"], "1")
+    self.assertTrue(config.compile.max_async_overlap)
+    self.assertNotIn("TT_MAO_PASS", config.env_vars)
     # Only the SC reduce-scatter latency multiplier is added to the parent's
     # libtpu flags.
     flags = dict(config.libtpu_init_flags)

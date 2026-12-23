@@ -569,16 +569,38 @@ def linear_bwd_dgrad_bf16(
   size_m = gate_up.shape[0]
   if w2.dtype != jnp.bfloat16:
     raise ValueError(f"w2 must be bfloat16; got {w2.dtype}.")
-  if dy_ag.ndim != 3 or dy_ag.shape[1] * LANES != size_d or dy_ag.dtype != jnp.bfloat16:
+  if (
+      dy_ag.ndim != 3
+      or dy_ag.shape[1] * LANES != size_d
+      or dy_ag.shape[2] != LANES
+      or dy_ag.dtype != jnp.bfloat16
+  ):
     raise ValueError(
-        f"dy_ag must be bf16 [N, {size_d // LANES}, 128]; got {dy_ag.shape}/{dy_ag.dtype}."
+        f"dy_ag must be bf16 [N, {size_d // LANES}, {LANES}]; got"
+        f" {dy_ag.shape}/{dy_ag.dtype}."
     )
-  if gate_up.shape != (size_m, 2 * size_f) or gate_up.dtype != jnp.bfloat16 or size_m % _SUBLANE:
+  if (
+      gate_up.shape != (size_m, 2 * size_f)
+      or gate_up.dtype != jnp.bfloat16
+      or size_m <= 0
+      or size_m % _SUBLANE
+  ):
     raise ValueError(
-        f"gate_up must be bf16 [M, {2 * size_f}], M % 32 == 0; got {gate_up.shape}/{gate_up.dtype}."
+        f"gate_up must be bf16 [M, {2 * size_f}], M > 0 and M % {_SUBLANE} == 0;"
+        f" got {gate_up.shape}/{gate_up.dtype}."
+    )
+  if tiles.tile_rows <= 0 or tiles.bucket_rows <= 0:
+    raise ValueError(
+        f"tile_rows ({tiles.tile_rows}) and bucket_rows ({tiles.bucket_rows})"
+        " must be positive."
     )
   tile_rows = min(tiles.tile_rows, size_m)
   bucket_rows = math.gcd(tile_rows, tiles.bucket_rows)
+  if tile_rows % _SUBLANE or bucket_rows % _SUBLANE or tile_rows % bucket_rows:
+    raise ValueError(
+        f"tile_rows ({tile_rows}) and bucket_rows ({bucket_rows}) must be "
+        f"multiples of {_SUBLANE}, with tile_rows a multiple of bucket_rows."
+    )
   tile_k = min(tiles.tile_k, size_d)
   tile_d0 = tile_k // LANES
   rows_per_tok = tile_d0 // 2

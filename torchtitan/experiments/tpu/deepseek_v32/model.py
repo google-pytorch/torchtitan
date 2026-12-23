@@ -16,6 +16,7 @@ Paper: https://arxiv.org/abs/2512.02556.
 
 from dataclasses import dataclass
 from typing import Any, Literal, get_args
+import warnings
 
 import spmd_types as spmd
 import torch
@@ -36,6 +37,7 @@ from torchtitan.experiments.tpu.distributed.cp_attention import (
     register_tpu_cp_validator,
 )
 from torchtitan.models.common.attention import segment_ids_from_positions
+from torchtitan.models.common.aux_loss import AuxLoss, _AuxLossInjection
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import LayerNorm
 from torchtitan.models.common.rope import RoPE
@@ -86,10 +88,11 @@ class Indexer(Module):
 
   ``score[b, t, s] = sum_h w[b, t, h] * relu(q[b, t, h] . k[b, s])``, with
   ``num_index_heads`` small query heads (64 in the 671B model) and one shared
-  key (MaxText ``Indexer.__call__``, attention_mla.py:300-428). No loss trains
-  it yet (MaxText's stock V3.2 recipe has ``indexer_loss_scaling_factor: 0``):
-  its inputs are detached, the top-k mask carries no gradient, and
-  ``DeepSeekV32Attention`` gives its weights zero gradients.
+  key (MaxText ``Indexer.__call__``, attention_mla.py:300-428). Its inputs are
+  detached and the top-k mask carries no gradient, so only ``IndexerLoss``
+  trains it; without that loss (MaxText's stock V3.2 recipe,
+  ``indexer_loss_scaling_factor: 0``) ``DeepSeekV32Attention`` gives its
+  weights zero gradients.
 
   ``forward`` returns the projections ``(q, k, weights)``, as upstream's
   DeepSeek-V4 and Kimi K3.1 indexers do (``models/deepseek_v4/compressor.py``);
@@ -295,6 +298,150 @@ def masked_attention(
     return torch.einsum("bhts,bshd->bthd", probs, v)
 
 
+# Keeps log() finite on keys with zero probability (MaxText utils/globals.py:45).
+_KL_EPS = 1e-8
+# Queries per step of the KL: the teacher's logits are [B, H, chunk, S] f32
+# instead of [B, H, S, S] (upstream SparseIndexerLoss's chunk_size=128,
+# models/deepseek_v4/compressor.py); 256 MiB at H 128, S 4096.
+_KL_QUERY_CHUNK = 128
+
+
+class IndexerLoss(AuxLoss):
+  """KL loss that trains the indexer to predict where MLA attends.
+
+  Target: MLA's attention probabilities summed over heads, renormalized per
+  query; prediction: ``softmax`` of the index scores; loss
+  ``KL(target || prediction)`` per query (MaxText ``calculate_indexer_loss``,
+  attention_mla.py:1120-1259; V3.2 paper Sec. 2.1). Both sides are detached
+  from the main model, so only the indexer learns from it. Upstream's
+  ``SparseIndexerLoss`` (models/deepseek_v4/compressor.py) is the same loss
+  for V4's compressed keys and covers only the sparse stage.
+
+  ``coeff`` is per layer. MaxText averages the per-layer losses
+  (trainers/pre_train/train.py:381-388); ``AuxLoss`` adds them, so MaxText's
+  ``indexer_loss_scaling_factor`` corresponds to ``coeff = factor / n_layers``.
+  """
+
+  @dataclass(kw_only=True, slots=True)
+  class Config(AuxLoss.Config):
+    reduce_mesh: str = "loss"
+    sparse: bool = False
+    """MaxText ``indexer_sparse_training``: False (dense warm-up) compares
+    over all causal keys; True compares over the top-k keys only."""
+    log_metric: bool = True
+    """Log the loss as ``indexer_loss/mean``. False only trains: no
+    ``instance_acc`` buffer to write in the forward, which a scan body cannot
+    do (``layer_stack.check_layers_are_stackable``), so the loss can run under
+    ``--compile.use-scan-layers``, as ``MoELoadBalanceAuxLoss`` does
+    (models/common/moe.py)."""
+
+  def __init__(self, config: Config):
+    super().__init__(config)
+    self.sparse = config.sparse
+    self.log_metric = config.log_metric
+    if not self.log_metric:
+      # Not reported by ``collect_aux_loss_metrics``, as MoELoadBalanceAuxLoss.
+      metric_group = (self.reduce_mesh, self.metric_name)
+      AuxLoss._group_counts[metric_group] -= 1
+      if AuxLoss._group_counts[metric_group] == 0:
+        del AuxLoss._group_counts[metric_group]
+      # A plain zero tensor instead of the buffer: scan and the graph trainer
+      # look for the buffer only, while the DeepSeek optimizer pre-hook
+      # ``_zero_aux_losses`` (models/common/aux_loss.py:222-236) reads
+      # ``instance_acc`` on every AuxLoss and raises without one.
+      del self.instance_acc
+      self.instance_acc = torch.zeros((), dtype=torch.float32)
+
+  def inject(self, raw_sum: torch.Tensor, *, carrier: torch.Tensor) -> torch.Tensor:
+    """``AuxLoss.inject``; with ``log_metric=False`` only the gradient.
+
+    With no metric to accumulate there is no forward side effect, so this
+    skips ``AuxLoss.inject``'s retained remat region.
+    """
+    if self.log_metric:
+      return super().inject(raw_sum, carrier=carrier)
+    denominator = AuxLoss._step_denominator
+    if denominator is None:
+      raise ValueError(
+          "AuxLoss.set_step_denominator() must be called with the "
+          "step's global valid-token count before the first forward."
+      )
+    # Same scaling as AuxLoss._accumulate_and_inject, so both settings give
+    # the same gradient.
+    with spmd.no_typecheck():
+      injected = raw_sum * (self.coeff * (1.0 / denominator))
+    return _AuxLossInjection.apply(carrier, injected)
+
+  @property
+  def metric_name(self) -> str:
+    # Fixed, not ``AuxLoss``'s class-derived name: SimpleFSDP swaps in a
+    # renamed subclass (graph_trainer/simple_fsdp.py:238) after
+    # ``AuxLoss.__init__`` registered the metric, so the step's value would
+    # land under a name the logger never reads.
+    return "indexer_loss"
+
+  def per_query_sum(
+      self,
+      score: torch.Tensor,
+      q: torch.Tensor,
+      k: torch.Tensor,
+      scale: float,
+      allowed: torch.Tensor,
+      topk_mask: torch.Tensor,
+      topk_lse: torch.Tensor | None = None,
+  ) -> torch.Tensor:
+    """Sum over queries of the per-query KL; the ``raw_sum`` ``inject`` takes.
+
+    Args:
+      score: Index scores ``[B, S, S]``.
+      q: MLA queries ``[B, S, H, D]``, roped.
+      k: MLA keys ``[B, S, H, D]``, roped.
+      scale: MLA's softmax scale.
+      allowed: Causal/document mask, broadcastable to ``score``.
+      topk_mask: The indexer's top-k mask ``[B, S, S]``.
+      topk_lse: Optional log-sum-exp of each head's scaled logits over the
+        top-k keys, ``[B, H, 1, S]``, as the MLA kernel returns it. The sparse
+        stage then skips its own softmax normalization; the dense stage
+        normalizes over all allowed keys, so it does not use it.
+    """
+    keys = topk_mask if self.sparse else allowed
+    lse = topk_lse if self.sparse else None
+    total = score.new_zeros((), dtype=torch.float32)
+    for start in range(0, score.shape[1], _KL_QUERY_CHUNK):
+      rows = slice(start, start + _KL_QUERY_CHUNK)
+      total = total + self._chunk_sum(
+          score[:, rows], q[:, rows], k, scale, keys[:, rows],
+          None if lse is None else lse[:, :, 0, rows],
+      )
+    return total
+
+  def _chunk_sum(
+      self,
+      score: torch.Tensor,
+      q: torch.Tensor,
+      k: torch.Tensor,
+      scale: float,
+      keys: torch.Tensor,
+      lse: torch.Tensor | None,
+  ) -> torch.Tensor:
+    """``per_query_sum`` for one chunk of queries; ``lse`` is ``[B, H, chunk]``."""
+    with spmd.no_typecheck():
+      logits = torch.einsum("bthd,bshd->bhts", q.detach(), k.detach()).float()
+      logits = logits * scale
+      if lse is None:
+        probs = logits.masked_fill(~keys[:, None], float("-inf")).softmax(-1)
+      else:
+        # Masked first: a dropped key's logit can exceed the top-k lse by more
+        # than exp() can take, which would give an +inf before the mask.
+        logits = logits.masked_fill(~keys[:, None], float("-inf"))
+        probs = (logits - lse[..., None]).exp()
+      target = probs.sum(dim=1)
+      target = target / (target.sum(dim=-1, keepdim=True) + _KL_EPS)
+      prediction = score.float().masked_fill(~keys, float("-inf")).softmax(-1)
+      kl = target * (torch.log(target + _KL_EPS) - torch.log(prediction + _KL_EPS))
+      return kl.sum()
+
+
 class _ZeroGradients(torch.autograd.Function):
   """Identity on ``carrier``; zero gradients for ``params``.
 
@@ -323,6 +470,10 @@ class DeepSeekV32Attention(Attention):
   When a sequence is no longer than ``indexer.topk``, every query keeps all its
   keys, so the layer runs exactly as V3 (MaxText skips the indexer there too,
   attention_mla.py:369-371). Longer sequences attend through the top-k mask.
+
+  Like MaxText, attention is sparse in both training stages; the stages differ
+  only in the indexer loss (``IndexerLoss.Config.sparse``). Freezing the main
+  model during the dense warm-up is the optimizer's job, not this module's.
   """
 
   @dataclass(kw_only=True, slots=True)
@@ -333,6 +484,8 @@ class DeepSeekV32Attention(Attention):
     ``mla``: the MLA Splash kernel under the packed mask (TPU,
     ``kernels/mla_attention.py``): reads MLA's projections as they are, with no
     q/k concat, k_pe broadcast, transposes or ``[B, H, S, S]`` scores."""
+    indexer_loss: IndexerLoss.Config | None = None
+    """None trains no indexer, as MaxText's ``indexer_loss_scaling_factor: 0``."""
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -348,6 +501,9 @@ class DeepSeekV32Attention(Attention):
       check_mla_kernel_shapes(self, "sparse_attention='mla'")
     self.indexer = config.indexer.build()
     self.sparse_attention = config.sparse_attention
+    self.indexer_loss = (
+        config.indexer_loss.build() if config.indexer_loss is not None else None
+    )
 
   def forward(
       self,
@@ -359,6 +515,12 @@ class DeepSeekV32Attention(Attention):
     q_latent = self.q_norm(self.wq_a(x))
     # Up to topk keys per sequence, every query keeps all its keys: V3.
     sparse = (get_unflatten_seq_len() or x.shape[0]) > self.indexer.topk
+    if not sparse and self._indexer_loss_on():
+      warnings.warn(
+          "DeepSeekV32Attention: indexer_loss is off for sequences no longer "
+          f"than the indexer's topk ({self.indexer.topk}): they run as V3, "
+          "with no indexer, so the indexer gets zero gradients."
+      )
     if self.sparse_attention == "mla":
       output = self._mla_attention(
           x, q_latent, attention_masks, positions, segment_ids, sparse=sparse
@@ -374,9 +536,15 @@ class DeepSeekV32Attention(Attention):
             q, k, v, attention_masks=attention_masks, scale=self.softmax_scale,
             positions=positions, segment_ids=segment_ids,
         )
-    # No loss trains the indexer: zero gradients on every path.
+    # Zero gradients on every path; IndexerLoss adds its own on the sparse one.
     output = _ZeroGradients.apply(output, *self.indexer.parameters())
     return self.wo(output.contiguous().view(x.shape[0], -1))
+
+  def _indexer_loss_on(self) -> bool:
+    """Whether this forward trains the indexer: only in training, as
+    ``TokenChoiceTopKRouter``'s aux loss (models/common/moe.py); eval and
+    forward-only steps set no ``AuxLoss`` step denominator."""
+    return self.indexer_loss is not None and self.training
 
   def _project_qkv(
       self,
@@ -428,14 +596,27 @@ class DeepSeekV32Attention(Attention):
     )
     mask_bits = None
     if sparse:
-      mask_bits = self._topk_mask_bits(x, q_latent, positions, segment_ids)
+      mask_bits, score, allowed, mask = self._topk_mask_bits(
+          x, q_latent, positions, segment_ids
+      )
+    with_loss = sparse and self._indexer_loss_on()
+    # Only the sparse stage normalizes over the kernel's top-k keys.
+    return_lse = with_loss and self.indexer_loss.sparse
     # The Pallas op has no spmd_types rule: run it unchecked, as
     # TpuMLAAttention.forward does.
     with spmd.no_typecheck():
-      return mla_attention(
+      output = mla_attention(
           q, kv, k_pe, cos, sin, segment_ids, scale=self.softmax_scale,
-          mask_bits=mask_bits,
+          mask_bits=mask_bits, return_lse=return_lse,
       )
+      if not with_loss:
+        return output
+      output, lse = output if return_lse else (output, None)
+      q_heads, k_heads = self._mla_heads(q, kv, k_pe, cos, sin)
+    kl_sum = self.indexer_loss.per_query_sum(
+        score, q_heads, k_heads, self.softmax_scale, allowed, mask, lse
+    )
+    return self.indexer_loss.inject(kl_sum, carrier=output)
 
   def _topk_mask_bits(
       self,
@@ -443,11 +624,12 @@ class DeepSeekV32Attention(Attention):
       q_latent: torch.Tensor,
       positions: torch.Tensor | None,
       segment_ids: torch.Tensor,
-  ) -> torch.Tensor:
-    """The top-k mask, packed for the MLA kernel.
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The top-k mask packed for the MLA kernel: ``(mask_bits, score, allowed, mask)``.
 
-    A fused indexer kernel that emits the packed bits directly would replace
-    this method.
+    ``score``, ``allowed`` and ``mask`` (``[B, S, S]``) are what
+    ``IndexerLoss`` reads; a fused indexer kernel that emits ``mask_bits``
+    directly would replace this method.
     """
     # Imported here: the kernel module needs torch_tpu.
     from torchtitan.experiments.tpu.kernels.mla_attention import (  # pylint: disable=g-import-not-at-top
@@ -460,7 +642,36 @@ class DeepSeekV32Attention(Attention):
     # `compile.save_regions attention.indexer_mask` keeps these bits for the
     # backward, which then does not recompute the indexer.
     with annotate_region(ATTENTION_INDEXER_MASK):
-      return pack_mask_bits(mask)
+      mask_bits = pack_mask_bits(mask)
+    return mask_bits, score, allowed, mask
+
+  def _mla_heads(
+      self,
+      q: torch.Tensor,
+      kv: torch.Tensor,
+      k_pe: torch.Tensor,
+      cos: torch.Tensor,
+      sin: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Roped per-head ``(q, k)`` ``[B, S, H, qk_head_dim]`` from ``mla_attention``'s inputs.
+
+    The q and k the kernel attends with: q_pe roped with the pair tables
+    (``mla_splash.mla_reference``), and k = ``[k_nope | k_pe]`` with k_pe
+    shared by every head.
+    """
+    batch, seq, _ = q.shape
+    heads = kv.shape[-1] // (self.qk_nope_head_dim + self.v_head_dim)
+    q_nope, q_pe = q.view(batch, seq, heads, self.qk_head_dim).split(
+        [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+    )
+    pair_swapped = q_pe.unflatten(-1, (-1, 2)).flip(-1).flatten(-2)
+    q_pe = q_pe * cos[:, :, None] + pair_swapped * sin[:, :, None]
+    k_nope = kv.view(batch, seq, heads, -1)[..., : self.qk_nope_head_dim]
+    k_pe = k_pe[:, :, None].expand(-1, -1, heads, -1)
+    return (
+        torch.cat([q_nope, q_pe.to(q_nope.dtype)], dim=-1),
+        torch.cat([k_nope, k_pe], dim=-1),
+    )
 
   def _sparse_attention(
       self,
@@ -480,10 +691,13 @@ class DeepSeekV32Attention(Attention):
       segment_ids = _split_sequences(segment_ids, flat_ndim=1)
     allowed = allowed_keys(score.shape[-1], segment_ids, score.device)
     mask = self.indexer.topk_mask(score, allowed)
-    output = masked_attention(
-        _split_sequences(q, 3), _split_sequences(k, 3), _split_sequences(v, 3),
-        mask, self.softmax_scale,
-    )
+    q, k, v = (_split_sequences(t, flat_ndim=3) for t in (q, k, v))
+    output = masked_attention(q, k, v, mask, self.softmax_scale)
+    if self._indexer_loss_on():
+      kl_sum = self.indexer_loss.per_query_sum(
+          score, q, k, self.softmax_scale, allowed, mask
+      )
+      output = self.indexer_loss.inject(kl_sum, carrier=output)
     return output.flatten(0, 1)
 
 

@@ -32,14 +32,14 @@ from torch.nn.attention.flex_attention import (
 import torch.utils._pytree as pytree
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 from torchtitan.config import (
-    CompileConfig,
     OverrideConfig,
     TORCH_DTYPE_MAP,
     apply_overrides,
 )
-from torchtitan.config.manager import ConfigManager
+from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.experiments.graph_trainer import common_utils
 from torchtitan.experiments.graph_trainer import make_fx_tracer
+from torchtitan.experiments.tpu.config_manager import ConfigManager
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
 from torchtitan.experiments.jax.jax_job_config import JaxJobConfig
 from torchtitan.experiments.graph_trainer import llama3 as llama3_gt
@@ -176,9 +176,7 @@ from torchtitan.models.common import ComplexRoPE, Linear
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.moe import MoE, MoELoadBalanceAuxLoss
-from torchtitan.models.llama3.config_registry import (
-    model_registry as llama3_model_registry,
-)
+from torchtitan.models.llama3 import build_model_config as llama3_model_registry
 
 
 def _tpu_graph_recipes():
@@ -506,29 +504,21 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
 
     config = JaxJobConfig.derive_from(source)
 
-    # Upstream ec953b36: a present generic CompileConfig means enabled.
-    self.assertIs(type(config.compile), CompileConfig)
+    # Upstream #4895: Trainer.Config.compile is a LocalCompileConfig that only
+    # names inductor regions; the TorchTPU block-compile policy and execution
+    # controls stay on the TorchTPU lane.
+    self.assertIs(type(config.compile), LocalCompileConfig)
     self.assertFalse(hasattr(config.compile, "enable"))
-    self.assertEqual(config.compile.components, ["model"])
-    self.assertEqual(config.compile.backend, "tpu")
+    self.assertFalse(hasattr(config.compile, "components"))
+    self.assertEqual(config.compile.regions, [])
     self.assertFalse(
         hasattr(config.compile, "materialize_forward_before_backward")
     )
     self.assertFalse(hasattr(config.compile, "optimizer_compile"))
 
   @parameterized.named_parameters(
-      (
-          "generic",
-          CompileConfig(components=["model"], backend="tpu"),
-      ),
-      (
-          "graph",
-          GraphTrainerCompileConfig(
-              components=["model"],
-              backend="tpu",
-              memory_policy="full",
-          ),
-      ),
+      ("generic", LocalCompileConfig(regions=[])),
+      ("graph", GraphTrainerCompileConfig(memory_policy="full")),
   )
   def test_graph_config_normalizes_upstream_compile_types(
       self, compile_config
@@ -539,10 +529,17 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     )
 
     self.assertIsInstance(config.compile, TpuGraphTrainerCompileConfig)
-    self.assertTrue(config.compile.enable)
-    self.assertEqual(config.compile.components, ["model"])
-    self.assertEqual(config.compile.backend, "tpu")
+    self.assertEqual(
+        config.compile.backend,
+        "tpu",
+    )
     self.assertEqual(config.compile.pass_pipeline, "tpu")
+    if isinstance(compile_config, GraphTrainerCompileConfig):
+      self.assertTrue(config.compile.enable)
+      self.assertIn("model", config.compile.components)
+      self.assertEqual(config.compile.memory_policy, "full")
+    else:
+      self.assertFalse(config.compile.enable)
 
   @parameterized.parameters("jit", None)
   def test_plain_non_aot_modes_remain_available(self, mode) -> None:
@@ -1589,7 +1586,10 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       )
     self.assertIsInstance(config.loss, PallasCrossEntropyLoss.Config)
     self.assertEqual(
-        (config.lr_scheduler.warmup_steps, config.lr_scheduler.total_steps),
+        (
+            config.optim.lr_scheduler.warmup_steps,
+            config.optim.lr_scheduler.total_steps,
+        ),
         (2000, 10000),
     )
     self.assertTrue(
@@ -1684,7 +1684,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
   _DSV3_SCAN_EP_SWITCHES = {
       "compile.use_scan_layers": True,
       "training.mixed_precision_reduce": "bfloat16",
-      "optimizer.implementation": "fused_opt_states_bf16",
+      "optim.optimizer.implementation": "fused_opt_states_bf16",
       "tpu_config.ep_transport": "ring_of_experts",
       "tpu_config.ep_capacity_factor": 2.0,
       "tpu_config.ep_token_chunks": 2,
@@ -1943,7 +1943,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
   def test_fsdp_only_recipe_uses_fused_adamw_and_attention_tuning(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_benchmark()
 
-    self.assertEqual(config.optimizer.implementation, "fused")
+    self.assertEqual(config.optim.optimizer.implementation, "fused")
     self.assertTrue(
         config.splash_attention_kernel.use_tokamax_splash_attention_kernel
     )
@@ -2383,7 +2383,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         "--optimizer.implementation=fused",
     ])
 
-    self.assertEqual(config.optimizer.implementation, "fused")
+    self.assertEqual(config.optim.optimizer.implementation, "fused")
 
   def test_qwen3_30b_fsdp_profile_explicitly_uses_zero2(self) -> None:
     config = qwen3_moe_30b_fsdp_only_full_ac_profile()
@@ -2490,7 +2490,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertEqual(
         config.compile.memory_policy, "full_and_scan_offload"
     )
-    self.assertEqual(config.optimizer.implementation, "fused_opt_states_bf16")
+    self.assertEqual(config.optim.optimizer.implementation, "fused_opt_states_bf16")
     self.assertEqual(
         {
             name: config.libtpu_init_flags[name]
@@ -2571,7 +2571,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         config
         if isinstance(config, TpuGraphTrainer.Config)
         else TpuGraphTrainer.Config.from_tpu_trainer_config(
-            config, llama3_gt.model_registry
+            config, llama3_gt.build_model_config
         )
     )
 
@@ -2603,7 +2603,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         config
         if isinstance(config, TpuGraphTrainer.Config)
         else TpuGraphTrainer.Config.from_tpu_trainer_config(
-            config, module.model_registry
+            config, module.build_model_config
         )
     )
 
@@ -2864,6 +2864,15 @@ class TpuGraphTrainerGemma4ConfigTest(parameterized.TestCase):
         recipe_model_config._owner._register_optimizer_hooks.__func__,
     )
     for field in dataclasses.fields(recipe_model_config):
+      if field.name == "max_context_length":
+        # The TPU config aligns the model to training.max_context_length
+        # (upstream #4908 requires them equal); the recipe set its training
+        # length after construction, so only the converted config saw it.
+        self.assertEqual(
+            graph_model_config.max_context_length,
+            graph_config.training.max_context_length,
+        )
+        continue
       self.assertIs(
           getattr(graph_model_config, field.name),
           getattr(recipe_model_config, field.name),
@@ -4242,8 +4251,10 @@ class ForeachGradAccumulationTest(absltest.TestCase):
       engine._opt_state_registered = False
       engine.model_parts = [model]
       engine.device = torch.device("cpu")
-      engine.lr_schedulers = SimpleNamespace(
-          schedulers=[SimpleNamespace(get_last_lr=lambda: [1e-3])]
+      engine.optim = SimpleNamespace(
+          lr_schedulers=SimpleNamespace(
+              schedulers=[SimpleNamespace(get_last_lr=lambda: [1e-3])]
+          )
       )
       engine.config = SimpleNamespace(
           checkpointer=SimpleNamespace(load_step=-1)

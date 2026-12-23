@@ -19,7 +19,7 @@ from absl.testing import parameterized
 import torch
 from torchtitan.config import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.config.manager import ConfigManager
+from torchtitan.experiments.tpu.config_manager import ConfigManager
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components import expert_parallel
 from torchtitan.experiments.tpu.components.token_dispatcher import (
@@ -120,9 +120,7 @@ def _first_difference(actual: str, expected: str) -> str:
 def _upstream_update(model_config, job_config):
   """`model_config` updated by upstream's `update_from_config` alone (main)."""
   reference = copy.deepcopy(model_config)
-  Qwen3Model.Config.update_from_config(
-      reference, config=job_config, **_BATCH_KWARGS
-  )
+  reference.set_sharding_(job_config.parallelism)
   return reference
 
 

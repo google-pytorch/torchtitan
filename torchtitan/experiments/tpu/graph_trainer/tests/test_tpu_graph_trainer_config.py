@@ -1775,8 +1775,17 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertLen(experts, 58)
     for e in experts:
       self.assertFalse(e.use_fp8_grouped_mm)
+      self.assertTrue(e.use_pallas_grouped_mm)
+      self.assertTrue(e.use_kernel_native_weight_layout)
+      self.assertTrue(e.use_gmm_v2)
+      self.assertTrue(e.use_fused_w13)
+      self.assertIsNotNone(e.gmm_v2_tilings)
     for _, moe, _, _ in model_config.traverse(MoE.Config):
       self.assertEqual(moe.load_balance_coeff, 1e-3)
+    self.assertEqual(config.dataloader.balance_attention_window, 256)
+    self.assertEqual(config.tpu_config.ep_capacity_factor, 2.0)
+    self.assertEqual(config.tpu_config.ep_overflow_mode, "chunked")
+    self.assertTrue(config.tpu_config.ep_roe_bf16_fused_bwd_gather)
     # The routed experts take EP, and their token dispatcher, when the trainer
     # builds the model.
     model_config.update_from_config(config=config)
@@ -1787,18 +1796,22 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     for r in routed_experts:
       self.assertFalse(r.token_dispatcher.ep_quantize_token_all_gather)
       self.assertFalse(r.inner_experts.use_fp8_grouped_mm)
+      self.assertTrue(r.inner_experts.use_gmm_v2)
+      self.assertTrue(r.inner_experts.use_fused_w13)
+      self.assertTrue(r.roe_bf16_fused_bwd_gather)
+      self.assertEqual(r.token_dispatcher.ep_overflow_mode, "chunked")
+      self.assertEqual(r.token_dispatcher.ep_capacity_factor, 2.0)
     dual_sc = config.compile.dual_sc_collectives
     self.assertTrue(dual_sc.enabled)
-    self.assertEqual(dual_sc.pin_ops, ("ag", "efsdp_rs"))
+    self.assertEqual(dual_sc.pin_ops, ("ag", "ep_rs", "efsdp_rs"))
     self.assertEqual(dual_sc.fsdp_group_sizes, (8, 32, 64, 128, 512))
     self.assertEqual(dual_sc.min_bytes, 4 * 1024**2)
     self.assertEqual(dual_sc.layout_pin, "outer")
     self.assertEqual(
         config.compile.scan_deferred_grad_reduce,
         (
-            "moe.routed_experts.inner_experts.w1_EDF",
+            "moe.routed_experts.inner_experts.w13_ED2F",
             "moe.routed_experts.inner_experts.w2_EFD",
-            "moe.routed_experts.inner_experts.w3_EDF",
             "attention.wo.weight",
         ),
     )

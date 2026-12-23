@@ -1540,6 +1540,242 @@ class GmmV2SwigluTest(base_device_test.BaseAcceleratorDeviceTest):
     ):
       torch.testing.assert_close(got, ref, rtol=0, atol=0)
 
+  def test_chunked_combine_mlp_fused_bwd_gather_and_tilings(self):
+    """Chunked gmm_v2 with use_fused_bwd_gather=True and tilings (EP>1, odd tail, spies)."""
+    self._require_tpu()
+    device = self.accelerator_device
+    from torchtitan.experiments.tpu.kernels.gmm_v2_swiglu import (
+        gmm_v2_swiglu_chunked_combine_mlp,
+    )
+    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+        roe_compute_routing_with_overflow_scores,
+    )
+
+    torch.manual_seed(7)
+    ep_size, ep_rank = 2, 1
+    num_local = 4
+    num_experts = ep_size * num_local
+    g_tokens, top_k, d_model, f_dim = 256, 4, 512, 256
+    cap_ov, tail_cap, odd_rem = 256, 128, 37
+    expected_local = cap_ov + 2 * tail_cap + odd_rem  # 549
+    expected_start = g_tokens * top_k - expected_local  # 475 (> 0)
+    cap_full = 640  # >= expected_local -> single-window dropless reference
+
+    x_all_3d = (
+        torch.randn(g_tokens, d_model // 128, 128, dtype=torch.bfloat16) * 0.25
+    ).to(device)
+    scores_gk = torch.softmax(torch.randn(g_tokens, top_k), dim=-1).to(device)
+    scores_flat = scores_gk.reshape(-1)
+
+    # Deterministic EP=2 routing with 4 distinct experts per token:
+    # 475 routes on rank 0 (experts 0..3) and 549 = 256 + 2*128 + 37 routes on
+    # rank 1 (experts 4..7), forcing nonzero start_abs=475 and 3 tail windows
+    # (two full 128-row windows plus a partly filled 37-row final window).
+    ids_gk = torch.empty((g_tokens, top_k), dtype=torch.int32)
+    ids_gk[0:140] = torch.tensor([0, 4, 5, 6], dtype=torch.int32)
+    ids_gk[140:204] = torch.tensor([1, 2, 4, 7], dtype=torch.int32)
+    ids_gk[204:205] = torch.tensor([0, 1, 2, 7], dtype=torch.int32)
+    ids_gk[205:256] = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    ids_flat = ids_gk.reshape(-1).to(device)
+    ep_rank_t = torch.tensor([ep_rank], dtype=torch.int32, device=device)
+
+    w13_base = (
+        torch.randn(num_local, d_model, 2 * f_dim, dtype=torch.bfloat16) * 0.1
+    ).to(device)
+    w2_base = (
+        torch.randn(num_local, f_dim, d_model, dtype=torch.bfloat16) * 0.1
+    ).to(device)
+    grad_out_3d = (
+        torch.randn(g_tokens, d_model // 128, 128, dtype=torch.bfloat16) * 0.25
+    ).to(device)
+    tilings = GmmV2SwigluTilings(
+        w13_fwd=(128, 256, 128),
+        w13_remat=(128, 256, 256),
+        w2_fwd=(128, 256, 256),
+        w13_dgrad=(128, 256, 256),
+        tgmm_w13=(128, 256, 256),
+        tgmm_w2=(128, 256, 256),
+    )
+    expected_tile_spec = tilings.to_tile_spec()
+
+    # Verify _resolve_tiles honors tile_spec overrides directly (not ignored).
+    resolved = gmm_v2_swiglu._resolve_tiles(
+        cap_ov, d_model, f_dim, expected_tile_spec
+    )
+    self.assertEqual(
+        (resolved[0].tile_m, resolved[0].tile_k, resolved[0].tile_n),
+        (128, 256, 128),
+    )
+    for idx in (1, 2, 4, 5, 6):
+      self.assertEqual(
+          (resolved[idx].tile_m, resolved[idx].tile_k, resolved[idx].tile_n),
+          (128, 256, 256),
+      )
+
+    # Independent eager float32 dropless reference (no shared Pallas/routing).
+    x_e = (
+        x_all_3d.detach()
+        .float()
+        .reshape(g_tokens, d_model)
+        .requires_grad_(True)
+    )
+    s_e = scores_flat.detach().float().requires_grad_(True)
+    w13_e = w13_base.detach().float().requires_grad_(True)
+    w2_e = w2_base.detach().float().requires_grad_(True)
+    out_e = torch.zeros((g_tokens, d_model), dtype=torch.float32, device=device)
+    local_offset = ep_rank * num_local
+    for e in range(num_local):
+      slots = torch.nonzero(
+          ids_flat == (local_offset + e), as_tuple=False
+      ).squeeze(-1)
+      tok_idx = slots // top_k
+      h13 = x_e[tok_idx] @ w13_e[e]
+      gate, up = h13.chunk(2, dim=-1)
+      y_e = (F.silu(gate) * up * s_e[slots].unsqueeze(-1)) @ w2_e[e]
+      out_e = out_e.index_add(0, tok_idx, y_e)
+    out_e_3d = out_e.reshape(g_tokens, d_model // 128, 128)
+    dx_e, ds_e, dw13_e, dw2_e = torch.autograd.grad(
+        out_e_3d, (x_e, s_e, w13_e, w2_e), grad_out_3d.float()
+    )
+    eager_ref = (
+        out_e_3d,
+        dx_e.reshape(g_tokens, d_model // 128, 128),
+        ds_e,
+        dw13_e,
+        dw2_e,
+    )
+
+    def _route(cap: int):
+      return roe_compute_routing_with_overflow_scores(
+          ids_flat,
+          ep_rank_t,
+          scores_flat,
+          num_experts=num_experts,
+          ep_size=ep_size,
+          top_k=top_k,
+          num_out_tokens=g_tokens,
+          cap=cap,
+          reduce_block_size=64,
+      )
+
+    def _run(routing, cap: int, fused: bool, t_cfg):
+      (
+          gs_0,
+          tok_cap,
+          slot_cap,
+          sc2,
+          src_rows,
+          tokens,
+          blocks,
+          slot_order_M,
+          unclamped_gs,
+          ov_sc2,
+          ws_cap,
+          scores_sorted_M,
+      ) = routing
+      x_ = x_all_3d.detach().clone().requires_grad_(True)
+      s_ = scores_flat.detach().clone().requires_grad_(True)
+      w13_ = w13_base.detach().clone().requires_grad_(True)
+      w2_ = w2_base.detach().clone().requires_grad_(True)
+      out = gmm_v2_swiglu_chunked_combine_mlp(
+          x_,
+          s_,
+          w13_,
+          w2_,
+          local_group_sizes_e=gs_0,
+          token_ids_sorted_cap=tok_cap,
+          window_slot_order_cap=slot_cap,
+          start_count_2=sc2,
+          src_rows=src_rows,
+          tokens=tokens,
+          blocks=blocks,
+          slot_order_M=slot_order_M,
+          unclamped_group_sizes_e=unclamped_gs,
+          overflow_start_count_2=ov_sc2,
+          cap=cap,
+          num_out_tokens=g_tokens,
+          top_k=top_k,
+          gather_block_size=64,
+          reduce_block_size=64,
+          out_3d=True,
+          window_scores_cap=ws_cap,
+          scores_sorted_M=scores_sorted_M,
+          fp32_dw_acc=False,
+          use_fused_bwd_gather=fused,
+          overflow_tail_cap=tail_cap,
+          tilings=t_cfg,
+      )
+      dx, ds, dw13, dw2 = torch.autograd.grad(
+          out, (x_, s_, w13_, w2_), grad_out_3d
+      )
+      return out, dx, ds, dw13, dw2
+
+    # 1. Independent large-cap single-window dropless reference (0 tail windows).
+    routing_full = _route(cap_full)
+    ov_sc2_full = routing_full[9]
+    self.assertEqual(int(ov_sc2_full[0].item()), expected_start)
+    self.assertEqual(int(ov_sc2_full[1].item()), expected_local)
+    self.assertLessEqual(int(ov_sc2_full[1].item()), cap_full)
+    single_window_ref = _run(routing_full, cap_full, fused=False, t_cfg=None)
+    fused_zero_ov = _run(routing_full, cap_full, fused=True, t_cfg=tilings)
+    for r_e, r_s, g in zip(
+        eager_ref, single_window_ref, fused_zero_ov, strict=True
+    ):
+      torch.testing.assert_close(g.float(), r_s.float(), rtol=2e-2, atol=2e-2)
+      torch.testing.assert_close(g.float(), r_e.float(), rtol=3e-2, atol=3e-2)
+
+    # 2. Multi-window overflow (EP=2, start_abs=475, 3 tail windows incl. 37-row
+    #    partial tail) with trace-time spies verifying fused bwd gather and
+    #    tile_spec reach both chunk 0 and the overflow tail body.
+    routing_ov = _route(cap_ov)
+    ov_sc2_ov = routing_ov[9]
+    start_abs = int(ov_sc2_ov[0].item())
+    count_total = int(ov_sc2_ov[1].item())
+    self.assertEqual(start_abs, expected_start)
+    self.assertEqual(count_total, expected_local)
+    num_tail_windows = math.ceil((count_total - cap_ov) / tail_cap)
+    self.assertEqual(num_tail_windows, 3)
+
+    unfused_ov = _run(routing_ov, cap_ov, fused=False, t_cfg=None)
+    with (
+        mock.patch.object(
+            gmm_v2_swiglu,
+            "_gmm_v2_swiglu_fused_bwd_gather_impl",
+            wraps=gmm_v2_swiglu._gmm_v2_swiglu_fused_bwd_gather_impl,
+        ) as spy_fused_bwd,
+        mock.patch.object(
+            gmm_v2_swiglu,
+            "_resolve_tiles",
+            wraps=gmm_v2_swiglu._resolve_tiles,
+        ) as spy_resolve_tiles,
+    ):
+      fused_ov = _run(routing_ov, cap_ov, fused=True, t_cfg=tilings)
+
+    # Chunk 0 backward + while_loop overflow tail backward both trace the fused
+    # helper and pass the custom tile_spec.
+    self.assertEqual(spy_fused_bwd.call_count, 2)
+    for call in spy_fused_bwd.call_args_list:
+      self.assertEqual(call.kwargs.get("tile_spec"), expected_tile_spec)
+    self.assertGreaterEqual(spy_resolve_tiles.call_count, 4)
+    tile_specs_seen = [
+        call.kwargs["tile_spec"]
+        if "tile_spec" in call.kwargs
+        else (call.args[3] if len(call.args) > 3 else "")
+        for call in spy_resolve_tiles.call_args_list
+    ]
+    self.assertTrue(
+        all(ts == expected_tile_spec for ts in tile_specs_seen),
+        f"Expected all _resolve_tiles calls to receive {expected_tile_spec!r}, "
+        f"got {tile_specs_seen!r}",
+    )
+
+    for r_e, r_s, r_u, g in zip(
+        eager_ref, single_window_ref, unfused_ov, fused_ov, strict=True
+    ):
+      torch.testing.assert_close(g.float(), r_u.float(), rtol=2e-2, atol=2e-2)
+      torch.testing.assert_close(g.float(), r_s.float(), rtol=2e-2, atol=2e-2)
+      torch.testing.assert_close(g.float(), r_e.float(), rtol=3e-2, atol=3e-2)
+
 
 if __name__ == "__main__":
   absltest.main()

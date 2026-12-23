@@ -983,6 +983,7 @@ class TrainTeardownTest(_GoodputTestCase):
     cfg.compile.use_scan_layers = False
     cfg.compile.enable = False
     cfg.compile.components = []
+    cfg.compile.max_async_overlap = False
     cfg.create_seed_checkpoint = create_seed
     cfg.checkpointer = mock.Mock()
     cfg.to_dict.return_value = {}

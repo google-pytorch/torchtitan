@@ -986,6 +986,9 @@ def _use_q235_tokamax_attention(cfg: TPUTrainerConfig) -> None:
   splash.sa_block_q = 128
   splash.sa_block_kv = 512
   splash.sa_block_kv_compute = 512
+  # splash_tbwd skips the causal tiles that cross document boundaries; the
+  # Tokamax backward runs every tile.
+  splash.use_transposed_bwd = True
 
 
 def _qwen3_moe_235b_fsdp_only() -> TpuGraphTrainer.Config:

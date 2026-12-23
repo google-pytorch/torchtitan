@@ -43,6 +43,7 @@ from torchtitan.models.common.linear import (
     ColumnParallelLinear,
     Linear,
     RowParallelLinear,
+    SharedExpertRowParallelLinear,
 )
 from torchtitan.quantization.utils import get_quantized_linear
 
@@ -424,11 +425,15 @@ TpuFp8ColumnParallelLinear = get_quantized_linear(
     TpuFp8Linear, ColumnParallelLinear
 )
 TpuFp8RowParallelLinear = get_quantized_linear(TpuFp8Linear, RowParallelLinear)
+TpuFp8SharedExpertRowParallelLinear = get_quantized_linear(
+    TpuFp8Linear, SharedExpertRowParallelLinear
+)
 
 _CONVERTIBLE_LINEARS = {
     Linear.Config: TpuFp8Linear,
     ColumnParallelLinear.Config: TpuFp8ColumnParallelLinear,
     RowParallelLinear.Config: TpuFp8RowParallelLinear,
+    SharedExpertRowParallelLinear.Config: TpuFp8SharedExpertRowParallelLinear,
 }
 
 

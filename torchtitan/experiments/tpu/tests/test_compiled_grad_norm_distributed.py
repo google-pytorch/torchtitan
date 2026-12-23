@@ -34,7 +34,7 @@ from torchtitan.experiments.tpu.tpu_job_config import (
   TPUTrainerConfig,
   TpuTrainerCompileConfig,
 )
-from torchtitan.models.llama3.config_registry import model_registry
+from torchtitan.models.llama3 import build_model_config as model_registry
 
 
 class CompiledGradNormUnitTest(absltest.TestCase):
@@ -48,13 +48,25 @@ class CompiledGradNormUnitTest(absltest.TestCase):
       with self.subTest(engine=engine_cls.__name__):
         compiled_norm = mock.Mock()
         compiled_norm.clip_grad_norm_.return_value = expected
-        engine = SimpleNamespace(
-            _compiled_grad_norm=compiled_norm,
-            model_parts=[model],
-            config=SimpleNamespace(training=SimpleNamespace(max_norm=1.0)),
+        fake_optim = SimpleNamespace(
+            parameters=list(model.parameters()),
+            config=SimpleNamespace(max_norm=1.0),
+        )
+        engine = object.__new__(engine_cls)
+        engine._is_tpu_config = False
+        engine._compiled_grad_norm = compiled_norm
+        engine._optimizer_in_graph = False
+        engine._optimizer_separate_graph = False
+        engine.model_parts = [model]
+        engine.parallelism_context = mock.sentinel.parallelism_context
+        engine.pp_has_last_stage = True
+        engine.config = SimpleNamespace(
+            optim=SimpleNamespace(build=lambda **kwargs: fake_optim),
+            training=SimpleNamespace(steps=1),
         )
 
-        actual = engine_cls._clip_grad_norm(engine)
+        engine._initialize_optim()
+        actual = engine.optim.clip_grad_norm()
 
         self.assertIs(actual, expected)
         compiled_norm.clip_grad_norm_.assert_called_once_with(

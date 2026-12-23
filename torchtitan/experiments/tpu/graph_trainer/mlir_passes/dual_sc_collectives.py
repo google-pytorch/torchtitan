@@ -63,6 +63,7 @@ inserting relayout copies around the call. ``"both"`` also pins the helper
 argument and the collective result inside the callee. Only large ``bf16``
 tensors of rank >= 3 with TPU-tile-aligned minor dims, whose dims before the
 collective dim are all 1, are pinned; other collectives are outlined unpinned.
+``efsdp_rs`` calls are always wrapped outer, whatever their shape or dtype.
 
 Example (before -> after)::
 
@@ -242,7 +243,7 @@ class DualScMeshGroups:
       coordinates, or ``None`` if there is no EP axis.
     fsdp_group_sizes: ``{edp_shard, dp_shard, world}`` sizes (each > 1), used when
       ``fsdp_group_sizes_auto`` is set.
-    efsdp_group_size: size of the ``efsdp`` axis of the ``sparse`` mesh (the
+    efsdp_group_size: size of the ``edp_shard`` axis of the ``sparse`` mesh (the
       expert weight-gradient reduce-scatter's group), or ``None`` if there is
       no such axis or it has size 1. Used by the ``efsdp_rs`` pin.
   """

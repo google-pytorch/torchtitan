@@ -136,8 +136,15 @@ def parallelize_gemma4(
   # Apply simple_fsdp unconditionally. The `fsdp` mesh always exists with a
   # real backend (see ParallelismContext._mesh_exist), even at degree 1, so that
   # MixedPrecisionPolicy's param_dtype cast still applies in single-chip runs.
-  configure_gemma4_simple_fsdp_shard_dims(model, parallelism_context)
-  model = apply_simple_fsdp(model, parallelism_context=parallelism_context, training=training)
+  configure_gemma4_simple_fsdp_shard_dims(
+      model, parallelism_context, min_param_bytes=parallelism.fsdp_min_param_bytes
+  )
+  model = apply_simple_fsdp(
+      model,
+      parallelism_context=parallelism_context,
+      training=training,
+      min_param_bytes=parallelism.fsdp_min_param_bytes,
+  )
 
   return apply_compile(
       model,

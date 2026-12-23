@@ -39,6 +39,8 @@ _EMBEDDING_FQN = "tok_embeddings.embedding"
 def configure_muse_glimmer_simple_fsdp_shard_dims(
     model: nn.Module,
     parallelism_context: torchtitan.distributed.ParallelismContext,
+    *,
+    min_param_bytes: int = 0,
 ) -> list[str]:
   """Selects SimpleFSDP dim 1 for vocab-sized weights with an uneven dim 0.
 
@@ -88,7 +90,9 @@ def configure_muse_glimmer_simple_fsdp_shard_dims(
       hidden_axis_modules.append(_EMBEDDING_FQN)
 
   hidden_axis_modules.extend(
-      configure_simple_fsdp_shard_dims(model, parallelism_context)
+      configure_simple_fsdp_shard_dims(
+          model, parallelism_context, min_param_bytes=min_param_bytes
+      )
   )
 
   if hidden_axis_modules:
@@ -189,9 +193,14 @@ def parallelize_muse_glimmer(
       # wrapper is what adds the mixed-precision casts and the backward
       # reductions over the TP axis for replicated / SP-norm weights. The
       # `fsdp` mesh always exists, even at degree 1 (ParallelismContext._mesh_exist).
-      configure_muse_glimmer_simple_fsdp_shard_dims(model, parallelism_context)
+      configure_muse_glimmer_simple_fsdp_shard_dims(
+          model, parallelism_context, min_param_bytes=parallelism.fsdp_min_param_bytes
+      )
       model = apply_simple_fsdp(
-          model, parallelism_context=parallelism_context, training=training
+          model,
+          parallelism_context=parallelism_context,
+          training=training,
+          min_param_bytes=parallelism.fsdp_min_param_bytes,
       )
     else:
       # Run FSDP2 even without a DP axis (TP-only / single device):

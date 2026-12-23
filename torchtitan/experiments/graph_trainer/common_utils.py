@@ -590,6 +590,7 @@ def apply_simple_fsdp(
     *,
     parallelism_context: ParallelismContext,
     training: TrainingConfig,
+    min_param_bytes: int = 0,
 ) -> nn.Module:
     """Wrap the model (and any MoE experts) with graph_trainer's simple_fsdp.
 
@@ -657,6 +658,7 @@ def apply_simple_fsdp(
                     mp_policy=mp_policy,
                     shard_dim=experts_shard_dim,
                     non_dp_mesh=parallelism_context.get_optional_mesh("ep"),
+                    min_param_bytes=min_param_bytes,
                 )
             elif experts_shard_dim == 0:
                 data_parallel(
@@ -666,6 +668,7 @@ def apply_simple_fsdp(
                     mp_policy=mp_policy,
                     shard_dim=0,
                     non_dp_mesh=parallelism_context.get_optional_mesh("ep"),
+                    min_param_bytes=min_param_bytes,
                 )
             else:
                 data_parallel(
@@ -675,6 +678,7 @@ def apply_simple_fsdp(
                     mp_policy=mp_policy,
                     shard_dim=2,
                     non_dp_mesh=parallelism_context.get_optional_mesh("ep"),
+                    min_param_bytes=min_param_bytes,
                 )
                 data_parallel(
                     routed_experts.w2,
@@ -683,6 +687,7 @@ def apply_simple_fsdp(
                     mp_policy=mp_policy,
                     shard_dim=1,
                     non_dp_mesh=parallelism_context.get_optional_mesh("ep"),
+                    min_param_bytes=min_param_bytes,
                 )
 
     # A submodule carrying `_fsdp_shard_dim` is sharded on that axis instead of
@@ -696,6 +701,7 @@ def apply_simple_fsdp(
             dp_mode,
             mp_policy=mp_policy,
             shard_dim=sub._fsdp_shard_dim,
+            min_param_bytes=min_param_bytes,
         )
 
     model = data_parallel(
@@ -704,7 +710,20 @@ def apply_simple_fsdp(
         dp_mode,
         mp_policy=mp_policy,
         non_dp_mesh=parallelism_context.get_optional_mesh("tp"),
+        min_param_bytes=min_param_bytes,
     )
+    if min_param_bytes > 0:
+        replicated = [
+            (name, p.numel() * p.element_size())
+            for name, p in model.named_parameters()
+            if isinstance(p, DTensor) and all(isinstance(pl, Replicate) for pl in p.placements)
+        ]
+        logger.info(
+            "SimpleFSDP min_param_bytes=%d: %d parameters replicated (%.2f MiB total)",
+            min_param_bytes,
+            len(replicated),
+            sum(b for _, b in replicated) / (1024**2),
+        )
     logger.info(
         "Applied Data Parallel (simple_fsdp) (dp mode=%s) to the model", dp_mode
     )

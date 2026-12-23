@@ -1748,8 +1748,11 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       )
 
   def test_deepseek_v3_671b_ep16_bf16_recipe_has_no_fp8(self) -> None:
-    config = deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16()
+    config = (
+        deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024()
+    )
     parent = deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8()
+    apply_tpu_graph_trainer_model_transforms(config)
 
     self.assertEqual(
         config.parallelism,
@@ -1757,13 +1760,13 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     )
     self.assertEqual(config.compile.scan_segment_lengths, (3, 58))
     self.assertEqual(config.training.mixed_precision_reduce, "float32")
-    self.assertEqual(config.optimizer.implementation, "fused")
+    self.assertEqual(config.optim.optimizer.implementation, "fused")
     self.assertEqual(
         (
             config.training.num_tokens_per_microbatch_per_dp_rank,
             config.training.num_tokens_per_train_step,
         ),
-        (4 * 4096, 2048 * 4096),
+        (2 * 4096, 1024 * 4096),
     )
     model_config = config.model
     for layer in model_config.layers:
@@ -1790,7 +1793,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertTrue(config.compile.dual_sc_collectives.enabled)
     self.assertEqual(config.compile.dual_sc_collectives.pin_ops, ("ag",))
     self.assertEqual(config.env_vars["TT_SCAN_MOE_PIPELINE"], "3")
-    self.assertEqual(config.env_vars["TT_MAO_PASS"], "1")
+    self.assertTrue(config.compile.max_async_overlap)
     # Only the SC reduce-scatter latency multiplier is added to the parent's
     # libtpu flags.
     flags = dict(config.libtpu_init_flags)
@@ -1798,6 +1801,31 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         flags.pop("xla_tpu_sparse_core_reduce_scatter_latency_multiplier"), "6"
     )
     self.assertEqual(flags, dict(parent.libtpu_init_flags))
+
+  def test_deepseek_v3_671b_ep16_bf16_gbs2048_recipe_changes_only_batch(
+      self,
+  ) -> None:
+    config = (
+        deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs2048()
+    )
+    parent = (
+        deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024()
+    )
+
+    # Model configs hold init functions built per call, so they never compare
+    # equal across two calls; compare everything else.
+    self.assertEqual(
+        dataclasses.replace(config, model=None),
+        dataclasses.replace(
+            parent,
+            model=None,
+            training=dataclasses.replace(
+                parent.training,
+                num_tokens_per_microbatch_per_dp_rank=4 * 4096,
+                num_tokens_per_train_step=2048 * 4096,
+            ),
+        ),
+    )
 
   @parameterized.parameters(
       ("deepseek_v3_671b_proxy_scan", "deepseek_v3_671b_proxy"),

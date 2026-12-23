@@ -2,7 +2,10 @@
 
 Workaround for torch < 2.17.0.dev20261208: there, DTensor ``any()`` in
 ``trunc_normal_``'s rejection loop all-gathers the bool mask, and on tpu7x these
-subgroup all-gathers can halt the SparseCore. Remove when the minimum torch pin
+subgroup all-gathers can halt the SparseCore. Only this init site is fixed:
+any other ``any()`` / ``all()`` on a DTensor sharded over 3 mesh dims (e.g. a
+NaN check on expert weights or grads) still all-gathers on 3 subgroups and can
+halt the same way on those torch versions. Remove when the minimum torch pin
 is >= 2.17.0.dev20261208 (PyTorch #204895).
 """
 

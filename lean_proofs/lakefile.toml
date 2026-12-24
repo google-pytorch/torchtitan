@@ -1,0 +1,9 @@
+name = "torchtitan_proofs"
+defaultTargets = ["TorchTitanProofs"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+
+[[lean_lib]]
+name = "TorchTitanProofs"

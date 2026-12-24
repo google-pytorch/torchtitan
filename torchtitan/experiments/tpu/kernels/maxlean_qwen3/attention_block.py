@@ -57,6 +57,8 @@ NUM_HEADS, NUM_KV_HEADS, HEAD_DIM = 64, 4, 128
 TOKENS = BATCH * SEQ_LEN
 Q_ROWS = NUM_HEADS * HEAD_DIM
 KV_ROWS = NUM_KV_HEADS * HEAD_DIM
+_WQKV_SHAPE = (Q_ROWS + 2 * KV_ROWS, DIM)  # torch layout [out, in]
+_WO_SHAPE = (DIM, Q_ROWS)
 # The kernels' eps, 0x1.0c6f7ap-20 (f32 bits 358637bd).
 EPS = 1e-6
 
@@ -229,11 +231,14 @@ def _local(t: torch.Tensor, what: str) -> torch.Tensor:
   return t
 
 
+# The checks below read module structure only, never parameters: with the graph trainer's
+# `use_scan_layers` the layers hold none of their own (graph_trainer/layer_stack.py stacks them before
+# FSDP), and a layer's weights exist only inside its forward, bound by `functional_call`.
 def _norm_reason(norm, n: int, what: str) -> str | None:
   if not isinstance(norm, torch.nn.RMSNorm):
     return f"{what} is {type(norm).__name__}, not RMSNorm"
-  if tuple(norm.normalized_shape) != (n,) or norm.weight is None:
-    return f"{what} normalizes {tuple(norm.normalized_shape)} (affine: {norm.weight is not None}), not ({n},) with a weight"
+  if tuple(norm.normalized_shape) != (n,) or not norm.elementwise_affine:
+    return f"{what} normalizes {tuple(norm.normalized_shape)} (affine: {norm.elementwise_affine}), not ({n},) with a weight"
   if norm.eps is None or abs(norm.eps - EPS) > 1e-12:
     return f"{what} has eps {norm.eps}; the kernels are generated for {EPS}"
   return None
@@ -266,12 +271,12 @@ def block_unsupported_reason(block: torch.nn.Module) -> str | None:
         f"{getattr(qkv, 'k_eq_v', None)}); the kernels read the packed [Q; K; V]"
         " weight of TpuPackedQKVLinear"
     )
-  if qkv.wqkv_packed.bias is not None or attn.wo.bias is not None:
-    return "a Q/K/V or output projection has a bias"
-  if tuple(qkv.wqkv_packed.weight.shape) != (Q_ROWS + 2 * KV_ROWS, DIM):
-    return f"wqkv is {tuple(qkv.wqkv_packed.weight.shape)}, not {(Q_ROWS + 2 * KV_ROWS, DIM)}"
-  if tuple(attn.wo.weight.shape) != (DIM, Q_ROWS):
-    return f"wo is {tuple(attn.wo.weight.shape)}, not {(DIM, Q_ROWS)}"
+  for lin, shape, what in (
+      (qkv.wqkv_packed, _WQKV_SHAPE, "wqkv"),
+      (attn.wo, _WO_SHAPE, "wo"),
+  ):
+    if (lin.out_features, lin.in_features) != shape:
+      return f"{what} is {(lin.out_features, lin.in_features)}, not {shape}"
   rope = attn.rope
   if type(rope) is not CosSinRoPE or rope.config.scaling != "none":
     return (
@@ -307,10 +312,13 @@ def call_unsupported_reason(x, positions, attention_masks) -> str | None:
   return None
 
 
-def _weight(t: torch.Tensor, what: str) -> torch.Tensor:
+def _weight(t: torch.Tensor, what: str, shape: tuple[int, ...]) -> torch.Tensor:
+  """A weight as the forward sees it (gathered, compute dtype); refuses another shape or dtype."""
   t = _local(t, what)
-  if t.dtype != torch.bfloat16:
-    raise ValueError(f"maxlean_qwen3: {what} is {t.dtype}; the kernels take bf16")
+  if t.dtype != torch.bfloat16 or tuple(t.shape) != shape:
+    raise ValueError(
+        f"maxlean_qwen3: {what} is {tuple(t.shape)} {t.dtype}; the kernels take {shape} bf16"
+    )
   return t
 
 
@@ -324,13 +332,15 @@ def fused_attention_sublayer(
 ) -> torch.Tensor:
   """x + attention(attention_norm(x)) of a Qwen3 decoder block, for x [T, D]."""
   attn = block.attention
+  if attn.qkv_linear.wqkv_packed.bias is not None or attn.wo.bias is not None:
+    raise ValueError("maxlean_qwen3: a Q/K/V or output projection has a bias.")
   rope_TW = attn.rope.cache[_local(positions, "positions").reshape(-1)].float()
   qr, kr, vr = attn_in(
       x,
-      _weight(block.attention_norm.weight, "attention_norm.weight"),
-      _weight(attn.qkv_linear.wqkv_packed.weight, "wqkv_packed.weight"),
-      _weight(attn.q_norm.weight, "q_norm.weight"),
-      _weight(attn.k_norm.weight, "k_norm.weight"),
+      _weight(block.attention_norm.weight, "attention_norm.weight", (DIM,)),
+      _weight(attn.qkv_linear.wqkv_packed.weight, "wqkv_packed.weight", _WQKV_SHAPE),
+      _weight(attn.q_norm.weight, "q_norm.weight", (HEAD_DIM,)),
+      _weight(attn.k_norm.weight, "k_norm.weight", (HEAD_DIM,)),
       rope_TW[:, :HEAD_DIM].contiguous(),
       rope_TW[:, HEAD_DIM:].contiguous(),
   )
@@ -356,7 +366,7 @@ def fused_attention_sublayer(
   remat.recompute_needs_tensor(out)
   if attn_out_kernels:
     o = out.reshape(BATCH, SEQ_LEN, NUM_HEADS, HEAD_DIM).transpose(1, 2)
-    return attn_out(o.contiguous(), _weight(attn.wo.weight, "wo.weight"), x)
+    return attn_out(o.contiguous(), _weight(attn.wo.weight, "wo.weight", _WO_SHAPE), x)
   out = remat.region(
       attn.wo,
       attn.remat_region_name("wo"),

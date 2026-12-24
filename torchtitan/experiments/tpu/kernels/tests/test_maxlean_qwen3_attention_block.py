@@ -114,6 +114,17 @@ class FusedAttentionBlockTest(parameterized.TestCase):
       self.assertLess(err, 1e-2, name)
 
 
+class PatchTest(absltest.TestCase):
+
+  def test_patches_blocks_without_parameters(self):
+    """With `compile.use_scan_layers` the blocks own no parameters when patched (layer_stack.py)."""
+    with torch.device("meta"):
+      model = _Model(config_registry.qwen3_moe_235b_scan().model.layers[0].build())
+    for module in model.modules():
+      for name in [n for n, p in module._parameters.items() if p is not None]:
+        del module._parameters[name]
+    self.assertEqual(ab.use_fused_attention_patch(model, attn_out_kernels=False), 1)
+
 class RefusalTest(absltest.TestCase):
 
   def test_refuses_other_shapes(self):

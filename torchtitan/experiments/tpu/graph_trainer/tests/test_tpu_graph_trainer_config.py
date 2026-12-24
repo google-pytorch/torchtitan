@@ -3349,7 +3349,7 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
     stats = torch.zeros(2, 2, dtype=torch.int32)
     overflow = torch.tensor([1, 2], dtype=torch.int32)
     received = torch.tensor([10, 12], dtype=torch.int32)
-    # 4-tuple form with received.
+    # 4-tuple form with overflow and received.
     out = tpu_graph_trainer_module.TpuGraphTrainingEngine._pop_ep_drop_stat_outputs(
         typing.cast(typing.Any, trainer), ("outs", stats, [overflow], [received])
     )
@@ -3357,9 +3357,9 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
     self.assertIs(trainer._ep_drop_stats_L2, stats)
     self.assertIs(trainer._ep_overflow_L, overflow)
     self.assertIs(trainer._ep_received_L, received)
-    # Legacy 3-tuple form without received.
+    # 4-tuple form with empty overflow/received lists.
     tpu_graph_trainer_module.TpuGraphTrainingEngine._pop_ep_drop_stat_outputs(
-        typing.cast(typing.Any, trainer), ("outs", stats, [])
+        typing.cast(typing.Any, trainer), ("outs", stats, [], [])
     )
     self.assertIsNone(trainer._ep_overflow_L)
     self.assertIsNone(trainer._ep_received_L)
@@ -4554,18 +4554,6 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
             typing.cast(typing.Any, trainer),
             allow_stacked=True,
         )
-    )
-    # Precompile still blocks both.
-    pre_cfg = SimpleNamespace(
-        compile=SimpleNamespace(precompile_artifact_dir="/tmp/pre")
-    )
-    pre_trainer = SimpleNamespace(model_parts=[stacked], config=pre_cfg)
-    self.assertIn(
-        "precompiled",
-        TpuGraphTrainingEngine._ep_step_stats_unavailable(
-            typing.cast(typing.Any, pre_trainer),
-            allow_stacked=True,
-        ),
     )
     # Precompiled steps remain unavailable for both.
     precomp_trainer = SimpleNamespace(

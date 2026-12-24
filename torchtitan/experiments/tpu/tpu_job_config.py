@@ -214,6 +214,11 @@ class ConformerConfig:
 class Qwen3Config:
   use_gmm_kernel: bool = False
   use_fill_indices_kernel: bool = False
+  use_fused_attn_in: bool = False
+  """Attention norm, Q/K/V projection, q/k norm and RoPE (and their backward) on MaxLean's fused
+  kernels (kernels/maxlean_qwen3). Qwen3-235B per-device shape only; refuses anything else."""
+  use_fused_attn_out: bool = False
+  """Also the output projection and residual add on MaxLean's fused kernels. Needs use_fused_attn_in."""
 
 
 @dataclasses.dataclass

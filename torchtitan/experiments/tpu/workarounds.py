@@ -832,6 +832,24 @@ def apply_patches(model: nn.Module, job_config: Any) -> None:
         skip_reason=bld_skip_reason(job_config.parallelism),
     )
 
+  # After the [B, L] layout, whose feed-forward view the fused blocks keep.
+  qwen3_config = getattr(job_config, "qwen3", None)
+  if qwen3_config is not None and (
+      qwen3_config.use_fused_attn_in or qwen3_config.use_fused_attn_out
+  ):
+    if not qwen3_config.use_fused_attn_in:
+      raise ValueError("qwen3.use_fused_attn_out needs qwen3.use_fused_attn_in.")
+    from torchtitan.experiments.tpu.kernels.maxlean_qwen3.attention_block import use_fused_attention_patch  # pylint: disable=g-import-not-at-top
+
+    patched = use_fused_attention_patch(
+        model, attn_out_kernels=qwen3_config.use_fused_attn_out
+    )
+    logger.info(
+        "MaxLean fused attention block (attn_out kernels: %s) on %d Qwen3 blocks",
+        qwen3_config.use_fused_attn_out,
+        patched,
+    )
+
 
 def raise_dynamo_recompile_limits(model_config) -> None:
   """Size Dynamo's recompile limits from ``model_config.layers``.

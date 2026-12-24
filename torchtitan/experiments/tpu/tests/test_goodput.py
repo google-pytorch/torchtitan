@@ -1140,5 +1140,331 @@ class TrainTeardownTest(_GoodputTestCase):
     )
 
 
+class CorrectedStartTest(_GoodputTestCase):
+  """Verifies StepClock-corrected start times for saves and eval."""
+
+  def setUp(self):
+    super().setUp()
+    goodput.initialize(
+        goodput.GoodputConfig(enable_goodput_recording=True, job_name="run")
+    )
+    self.step = 5
+
+  def _save_entries(self) -> list[dict[str, object]]:
+    return [
+        kwargs
+        for name, _, kwargs in self.recorder.mock_calls
+        if name == "record_checkpoint_save_stats"
+    ]
+
+  def _run_timed_save(
+      self,
+      *,
+      corrected: float,
+      async_mode: str = "disabled",
+      checkpointer: _FakeCheckpointer | None = None,
+      step: int = 5,
+  ) -> _FakeCheckpointer:
+    """Runs one save across [100, 110]: wait=2s, purge=1s, blocking=7s."""
+    if checkpointer is None:
+      checkpointer = _FakeCheckpointer(async_mode=async_mode, interval=1)
+      goodput.wrap_checkpointer(checkpointer, get_step=lambda: self.step)
+    # _utc_now calls: save start, wait start/end, purge start/end, save end.
+    times = [100.0, 100.0, 102.0, 102.0, 103.0, 110.0]
+    with (
+        mock.patch.object(goodput_checkpointer, "_utc_now", side_effect=times),
+        mock.patch.object(
+            goodput_module, "corrected_start", return_value=corrected
+        ) as corrected_mock,
+    ):
+      checkpointer.save(step)
+    corrected_mock.assert_called_once_with(100.0, step)
+    return checkpointer
+
+  def test_corrected_start_stub_returns_host_start(self):
+    self.assertEqual(goodput.corrected_start(123.5, 7), 123.5)
+
+  def test_save_partly_hidden_shifts_start_and_trims_phases_in_order(self):
+    """Shifts start and deducts overlap from wait, purge, then blocking."""
+    cases = [
+        # Trim inside wait_for_prev only (shift=1.5s).
+        (101.5, 0.5, 1.0, 7.0, 8.5),
+        # Consume wait_for_prev and trim get_old_steps (shift=2.5s).
+        (102.5, 0.0, 0.5, 7.0, 7.5),
+        # Consume wait_for_prev + get_old_steps and trim blocking (shift=4.0s).
+        (104.0, 0.0, 0.0, 6.0, 6.0),
+    ]
+    for corrected, exp_wait, exp_purge, exp_block, exp_total in cases:
+      with self.subTest(corrected=corrected):
+        self.recorder.reset_mock()
+        self._run_timed_save(corrected=corrected)
+        (entry,) = self._save_entries()
+        self.assertEqual(
+            entry["checkpoint_manager_blocking_start_time"], corrected
+        )
+        self.assertAlmostEqual(
+            entry["checkpoint_manager_blocking_duration_secs"], exp_total
+        )
+        self.assertAlmostEqual(entry["wait_for_prev_duration_secs"], exp_wait)
+        self.assertAlmostEqual(entry["get_old_steps_duration_secs"], exp_purge)
+        self.assertAlmostEqual(
+            entry["checkpointer_blocking_duration_secs"], exp_block
+        )
+        self.assertAlmostEqual(entry["wait_for_prev_start_time"], corrected)
+        self.assertAlmostEqual(
+            entry["get_old_steps_start_time"], corrected + exp_wait
+        )
+        self.assertAlmostEqual(
+            entry["checkpointer_blocking_start_time"],
+            corrected + exp_wait + exp_purge,
+        )
+
+  def test_save_fully_hidden_writes_nothing_and_flushes_earlier_staging(self):
+    """Drops fully hidden saves while still flushing prior staging waits."""
+    ckpt = _FakeCheckpointer(async_mode="async_with_pinned_mem", interval=1)
+    goodput.wrap_checkpointer(ckpt, get_step=lambda: self.step)
+    ckpt.save(4)
+    self.step = 5
+    with mock.patch.object(
+        goodput_checkpointer, "_utc_now", side_effect=[90.0, 91.5]
+    ):
+      ckpt.maybe_wait_for_staging()  # step 5 staging wait
+    self.recorder.reset_mock()
+    # Step 6 save is completely hidden (corrected=112.0 > end=110.0), but step
+    # 5's pending staging wait must still be flushed.
+    self._run_timed_save(corrected=112.0, checkpointer=ckpt, step=6)
+    (staging,) = self._save_entries()
+    self.assertEqual(staging["step"], 5)
+    self.assertEqual(staging["checkpoint_manager_blocking_start_time"], 90.0)
+    self.assertAlmostEqual(
+        staging["checkpoint_manager_blocking_duration_secs"], 1.5
+    )
+
+  def test_save_corrected_start_applies_before_folding_staging_wait(self):
+    """Keeps same-step staging waits host-timed when shifting the save."""
+    for corrected, exp_wait, exp_purge, exp_block in (
+        # Partly hidden save (shift=2.5s) + host-timed 2.5s staging wait.
+        (102.5, 2.5, 0.5, 7.0),
+        # Fully hidden save (shift=12.0s) still preserves host-timed staging.
+        (112.0, 2.5, 0.0, 0.0),
+    ):
+      with self.subTest(corrected=corrected):
+        self.recorder.reset_mock()
+        ckpt = _FakeCheckpointer(async_mode="async_with_pinned_mem", interval=1)
+        goodput.wrap_checkpointer(ckpt, get_step=lambda: self.step)
+        ckpt.save(4)
+        self.step = 5
+        with mock.patch.object(
+            goodput_checkpointer, "_utc_now", side_effect=[95.0, 97.5]
+        ):
+          ckpt.maybe_wait_for_staging()
+        self.recorder.reset_mock()
+        self._run_timed_save(corrected=corrected, checkpointer=ckpt, step=5)
+        (entry,) = self._save_entries()
+        self.assertEqual(entry["step"], 5)
+        self.assertEqual(entry["checkpoint_manager_blocking_start_time"], 95.0)
+        self.assertAlmostEqual(entry["wait_for_prev_duration_secs"], exp_wait)
+        self.assertAlmostEqual(entry["get_old_steps_duration_secs"], exp_purge)
+        self.assertAlmostEqual(
+            entry["checkpointer_blocking_duration_secs"], exp_block
+        )
+
+  def test_save_with_clock_off_is_unchanged(self):
+    """Leaves save start and phase durations unchanged with clock off."""
+    ckpt = _FakeCheckpointer(interval=1)
+    goodput.wrap_checkpointer(ckpt, get_step=lambda: self.step)
+    times = [100.0, 100.0, 102.0, 102.0, 103.0, 110.0]
+    with mock.patch.object(goodput_checkpointer, "_utc_now", side_effect=times):
+      ckpt.save(5)
+    (entry,) = self._save_entries()
+    self.assertEqual(entry["checkpoint_manager_blocking_start_time"], 100.0)
+    self.assertAlmostEqual(
+        entry["checkpoint_manager_blocking_duration_secs"], 10.0
+    )
+    self.assertAlmostEqual(entry["wait_for_prev_duration_secs"], 2.0)
+    self.assertAlmostEqual(entry["get_old_steps_duration_secs"], 1.0)
+    self.assertAlmostEqual(entry["checkpointer_blocking_duration_secs"], 7.0)
+
+  def test_eval_partly_hidden_backfills_start_after_call(self):
+    """Backfills eval start and end after return using UTC datetimes."""
+    called_before_record = []
+
+    def eval_fn():
+      called_before_record.append((
+          self.recorder.record_custom_badput_event_start_time.call_count,
+          self.recorder.record_custom_badput_event_end_time.call_count,
+      ))
+      return "ok"
+
+    wrapped = goodput.wrap_with_custom_badput(
+        eval_fn, goodput.EVAL_BADPUT, get_step=lambda: 10
+    )
+    with (
+        mock.patch.object(
+            goodput_module, "_utc_now", side_effect=[200.0, 210.0]
+        ),
+        mock.patch.object(
+            goodput_module, "corrected_start", return_value=203.0
+        ) as corrected_mock,
+    ):
+      self.assertEqual(wrapped(), "ok")
+
+    self.assertEqual(called_before_record, [(0, 0)])
+    corrected_mock.assert_called_once_with(200.0, 10)
+    self.recorder.record_custom_badput_event_start_time.assert_called_once_with(
+        start_time=datetime.datetime.fromtimestamp(
+            203.0, tz=datetime.timezone.utc
+        ),
+        custom_badput_event_type="eval",
+    )
+    self.recorder.record_custom_badput_event_end_time.assert_called_once_with(
+        end_time=datetime.datetime.fromtimestamp(
+            210.0, tz=datetime.timezone.utc
+        ),
+        custom_badput_event_type="eval",
+    )
+
+  def test_eval_fully_hidden_writes_nothing(self):
+    """Writes no eval badput when corrected start reaches or passes end."""
+    wrapped = goodput.wrap_with_custom_badput(
+        lambda: "ok", goodput.EVAL_BADPUT, get_step=lambda: 10
+    )
+    with (
+        mock.patch.object(
+            goodput_module, "_utc_now", side_effect=[200.0, 210.0]
+        ),
+        mock.patch.object(
+            goodput_module, "corrected_start", return_value=210.0
+        ),
+    ):
+      self.assertEqual(wrapped(), "ok")
+    self.recorder.record_custom_badput_event_start_time.assert_not_called()
+    self.recorder.record_custom_badput_event_end_time.assert_not_called()
+
+  def test_eval_with_clock_off_records_host_start_and_end(self):
+    """Records host start and end datetimes when clock is off."""
+    wrapped = goodput.wrap_with_custom_badput(
+        lambda: "ok", goodput.EVAL_BADPUT, get_step=lambda: 10
+    )
+    with mock.patch.object(
+        goodput_module, "_utc_now", side_effect=[200.0, 206.0]
+    ):
+      self.assertEqual(wrapped(), "ok")
+    self.recorder.record_custom_badput_event_start_time.assert_called_once_with(
+        start_time=datetime.datetime.fromtimestamp(
+            200.0, tz=datetime.timezone.utc
+        ),
+        custom_badput_event_type="eval",
+    )
+    self.recorder.record_custom_badput_event_end_time.assert_called_once_with(
+        end_time=datetime.datetime.fromtimestamp(
+            206.0, tz=datetime.timezone.utc
+        ),
+        custom_badput_event_type="eval",
+    )
+
+  def test_eval_exception_writes_nothing(self):
+    def broken_eval():
+      raise RuntimeError("eval failed")
+
+    wrapped = goodput.wrap_with_custom_badput(
+        broken_eval, goodput.EVAL_BADPUT, get_step=lambda: 10
+    )
+    with self.assertRaises(RuntimeError):
+      wrapped()
+    self.recorder.record_custom_badput_event_start_time.assert_not_called()
+    self.recorder.record_custom_badput_event_end_time.assert_not_called()
+
+  def test_real_recorder_and_calculator_with_corrected_save_and_eval(self):
+    """Verifies shifted save and eval badput through real calculator."""
+    try:
+      from ml_goodput_measurement import goodput as goodput_lib  # pylint: disable=g-import-not-at-top
+    except ImportError:
+      self.skipTest("ml-goodput-measurement is not installed")
+
+    class _InMemoryCloudLogger:
+      """In-memory stub for GoodputRecorder and GoodputCalculator."""
+
+      def __init__(self):
+        self.entries = []
+
+      def write_cloud_logging_entry(self, entry):
+        self.entries.append(entry)
+
+      def read_new_entries(
+          self, last_entry_info, end_time, overlap_seconds, known_entry_ids,
+          start_time=None,
+      ):
+        del last_entry_info, end_time, overlap_seconds, known_entry_ids
+        del start_time
+        ts = datetime.datetime.now(datetime.timezone.utc)
+        ids = [(f"id-{i}", ts) for i in range(len(self.entries))]
+        return list(self.entries), (ts, ids[-1][0]), ids
+
+    mem_logger = _InMemoryCloudLogger()
+    recorder = goodput_lib.GoodputRecorder(
+        job_name="run",
+        logger_name="goodput_run",
+        logging_enabled=True,
+        cloud_logger=mem_logger,
+    )
+    t0 = 1_700_000_000.0
+    dt = lambda offset: datetime.datetime.fromtimestamp(
+        t0 + offset, tz=datetime.timezone.utc
+    )
+    with mock.patch.object(goodput_module, "_recorder", recorder):
+      recorder.record_job_start_time(dt(0))
+      # Step 1 [0, 20]: host save [8, 12] shifted by device_done=10 -> 2 s.
+      recorder.record_step_start_time(1, dt(0))
+      ckpt = _FakeCheckpointer(async_mode="disabled", interval=1)
+      goodput.wrap_checkpointer(ckpt, get_step=lambda: 1)
+      with (
+          mock.patch.object(
+              goodput_checkpointer,
+              "_utc_now",
+              side_effect=[t0 + 8.0] * 5 + [t0 + 12.0],
+          ),
+          mock.patch.object(
+              goodput_module, "corrected_start", return_value=t0 + 10.0
+          ),
+      ):
+        ckpt.save(1)
+      # Step 2 [20, 40]: host eval [24, 30] shifted by device_done=27 -> 3 s.
+      recorder.record_step_start_time(2, dt(20))
+      eval_wrapped = goodput.wrap_with_custom_badput(
+          lambda: None, goodput.EVAL_BADPUT, get_step=lambda: 2
+      )
+      with (
+          mock.patch.object(
+              goodput_module, "_utc_now", side_effect=[t0 + 24.0, t0 + 30.0]
+          ),
+          mock.patch.object(
+              goodput_module, "corrected_start", return_value=t0 + 27.0
+          ),
+      ):
+        eval_wrapped()
+      recorder.record_job_end_time(dt(40))
+
+    calc = goodput_lib.GoodputCalculator(
+        job_name="run",
+        logger_name="goodput_run",
+        cloud_logger=mem_logger,
+        cache_dir=self.create_tempdir().full_path,
+    )
+    _, badput, last_step = calc.get_job_goodput(include_badput_breakdown=True)
+    self.assertEqual(last_step, 2)
+    self.assertAlmostEqual(
+        badput[goodput_lib.BadputType.UNPRODUCTIVE_CHECKPOINT_SAVE_TIME],
+        2.0 / 40.0 * 100.0,
+        delta=0.1,
+    )
+    custom_badput = badput[goodput_lib.BadputType.CUSTOM_BADPUT_EVENTS]
+    self.assertAlmostEqual(
+        custom_badput["EVAL"],
+        3.0 / 40.0 * 100.0,
+        delta=0.1,
+    )
+
+
 if __name__ == "__main__":
   absltest.main()

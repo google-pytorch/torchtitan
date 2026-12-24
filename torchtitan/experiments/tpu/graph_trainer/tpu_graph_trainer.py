@@ -1869,7 +1869,9 @@ class TpuGraphTrainer(GraphTrainer):
         validator = getattr(self, "validator", None)
         if validator is not None and hasattr(validator, "validate"):
             validator.validate = goodput.wrap_with_custom_badput(
-                validator.validate, goodput.EVAL_BADPUT
+                validator.validate,
+                goodput.EVAL_BADPUT,
+                get_step=lambda: self.engine.num_completed_steps,
             )
 
     def train_step(self, data_iterator: Iterator[TrainingMicrobatch]) -> None:

@@ -274,6 +274,20 @@ class GoodputCheckpointer:
       self._save_timing = None
     total = _utc_now() - start
     wait_for_prev = timing["wait_for_prev"]
+    get_old_steps = timing["get_old_steps"]
+    checkpointer_blocking = max(total - wait_for_prev - get_old_steps, 0.0)
+    # Shift past queued device work before folding in a host-timed staging wait.
+    host_start = start
+    start = goodput.corrected_start(host_start, curr_step)
+    shift = max(start - host_start, 0.0)
+    if shift > 0.0:
+      take = min(wait_for_prev, shift)
+      wait_for_prev -= take
+      shift -= take
+      take = min(get_old_steps, shift)
+      get_old_steps -= take
+      shift -= take
+      checkpointer_blocking = max(checkpointer_blocking - shift, 0.0)
     staging = self._pending_staging
     if staging is not None and staging.step == curr_step:
       # This step already waited for the previous staging copy; fold it into
@@ -288,10 +302,8 @@ class GoodputCheckpointer:
         directory=self._directory,
         start_time=start,
         wait_for_prev_secs=wait_for_prev,
-        get_old_steps_secs=timing["get_old_steps"],
-        checkpointer_blocking_secs=max(
-            total - timing["wait_for_prev"] - timing["get_old_steps"], 0.0
-        ),
+        get_old_steps_secs=get_old_steps,
+        checkpointer_blocking_secs=checkpointer_blocking,
         synchronous=bool(
             last_step or _async_mode_name(checkpointer) == "disabled"
         ),

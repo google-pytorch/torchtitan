@@ -288,10 +288,32 @@ def record_data_loading(iterator: Iterator[Any]) -> Iterator[Any]:
     yield batch
 
 
+def _utc_now() -> float:
+  """UTC epoch seconds, comparable with StepClock timestamps."""
+  return datetime.datetime.now(datetime.timezone.utc).timestamp()
+
+
+def corrected_start(host_start: float, step: int) -> float:
+  """Returns `max(host_start, device_done(step))` when StepClock is active.
+
+  Returns `host_start` unchanged while StepClock is off or disabled.
+
+  Args:
+    host_start: Host start timestamp in UTC epoch seconds.
+    step: Last issued training step before the save or eval.
+
+  Returns:
+    Corrected start timestamp in UTC epoch seconds.
+  """
+  del step
+  return host_start
+
+
 def wrap_with_custom_badput(
     fn: Callable[..., Any],
     event_type: str,
     should_record: Optional[Callable[..., bool]] = None,
+    get_step: Optional[Callable[[], int]] = None,
 ) -> Callable[..., Any]:
   """Returns `fn` wrapped in a custom badput interval.
 
@@ -300,6 +322,8 @@ def wrap_with_custom_badput(
     event_type: The custom badput event type, e.g. `EVAL_BADPUT`.
     should_record: If given, `should_record(*args, **kwargs)` decides per call
       whether the call does blocking work worth recording.
+    get_step: If given, returns the last issued step so the recorded start can
+      be shifted past queued device work via `corrected_start()`.
 
   Returns:
     A wrapper that calls `fn` unchanged when not recording.
@@ -310,8 +334,30 @@ def wrap_with_custom_badput(
         should_record is not None and not should_record(*args, **kwargs)
     ):
       return fn(*args, **kwargs)
-    with _maybe_record_custom_badput(event_type):
-      return fn(*args, **kwargs)
+    if get_step is None:
+      with _maybe_record_custom_badput(event_type):
+        return fn(*args, **kwargs)
+    step = get_step()
+    host_start = _utc_now()
+    result = fn(*args, **kwargs)
+    end = _utc_now()
+    start = corrected_start(host_start, step)
+    if start < end:
+      _record(
+          "record_custom_badput_event_start_time",
+          start_time=datetime.datetime.fromtimestamp(
+              start, tz=datetime.timezone.utc
+          ),
+          custom_badput_event_type=event_type,
+      )
+      _record(
+          "record_custom_badput_event_end_time",
+          end_time=datetime.datetime.fromtimestamp(
+              end, tz=datetime.timezone.utc
+          ),
+          custom_badput_event_type=event_type,
+      )
+    return result
 
   return wrapper
 

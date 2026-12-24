@@ -24,6 +24,9 @@ from torchtitan.experiments.graph_trainer.make_fx_tracer import (
 from torchtitan.experiments.tpu.components.scan_backward_patch import (
     apply_scan_reverse_backward_patch,
 )
+from torchtitan.experiments.tpu.graph_trainer.passes.expert_all_gathers_under_splash import (
+    apply_scan_expert_all_gathers_under_attn,
+)
 from torchtitan.experiments.tpu.graph_trainer.passes.scan_backward_weight_prefetch import (
     apply_scan_backward_weight_prefetch,
 )
@@ -34,8 +37,14 @@ from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     ScanFSDPSpec,
     gather_slice,
 )
+from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
+    _optimization_barrier,
+)
 from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
     scan_with_remat_policy,
+)
+from torchtitan.experiments.tpu.graph_trainer.tests.fake_splash_ops import (
+    _splash_cores,
 )
 
 _AG = torch.ops._c10d_functional.all_gather_into_tensor.default
@@ -46,11 +55,14 @@ _LAYERS = 4
 _DIM = 8
 
 
-def _trace(sharded=True, norm=False):
+def _trace(sharded=True, norm=False, splash=False):
     """The traced step, its inputs, and its forward scan node.
 
-    ``norm`` adds a 1-D weight (a norm scale) gathered in the body.
+    ``norm`` adds a 1-D weight (a norm scale) gathered in the body. ``splash``
+    runs a Splash-like attention between the two matmuls, so only the second
+    weight is read after it.
     """
+    attention = _splash_cores()[0]
     pg = dist.group.WORLD
     spec = ScanFSDPSpec(
         group_name=pg.group_name,
@@ -64,6 +76,8 @@ def _trace(sharded=True, norm=False):
         first = gather_slice(ws["first"], spec)
         second = gather_slice(ws["second"], spec)
         h = torch.tanh(c.to(torch.bfloat16) @ first)
+        if splash:
+            h = attention(h)
         if norm:
             h = h * gather_slice(ws["norm"], spec)
         h = funcol.all_gather_tensor(h, 0, pg)
@@ -215,6 +229,36 @@ class ScanForwardWeightPrefetchTest(absltest.TestCase):
     expected = run_traced(traced)(h, ws)
     apply_scan_forward_weight_prefetch(traced.gm)
     apply_scan_backward_weight_prefetch(traced.gm)
+    actual = run_traced(traced)(h, ws)
+    for a, e in zip(actual, expected, strict=True):
+      torch.testing.assert_close(a, e, rtol=0, atol=0)
+
+  def test_runs_after_the_expert_gathers_under_attention_pass(self):
+    # scan_expert_all_gathers_under_attn runs first (tpu_backend_pass.py) and
+    # joins the second weight's gather with the Splash output in a barrier.
+    # This pass must still carry that gather: the barrier then joins the
+    # carry, and the gather moves to the next row, outside the barrier.
+    traced, (h, ws), fwd = _trace(splash=True)
+    expected = run_traced(traced)(h, ws)
+    apply_scan_expert_all_gathers_under_attn(traced.gm, min_bytes=0)
+    body_gm, _ = _body(fwd)
+    (barrier,) = body_gm.graph.find_nodes(
+        op="call_function", target=_optimization_barrier
+    )
+    splash_output, joined = barrier.args
+    self.assertTrue(any(n.target is _AG for n in _ancestors(joined)))
+
+    apply_scan_forward_weight_prefetch(traced.gm)
+
+    body_gm, placeholders = _body(fwd)
+    (barrier,) = body_gm.graph.find_nodes(
+        op="call_function", target=_optimization_barrier
+    )
+    carries = [p for p in placeholders if p.name.startswith("prefetched")]
+    self.assertLen(carries, 2)
+    self.assertEqual(barrier.args[0], splash_output)
+    self.assertIn(barrier.args[1], carries)
+    self.assertFalse(any(n.target is _AG for n in _ancestors(barrier)))
     actual = run_traced(traced)(h, ws)
     for a, e in zip(actual, expected, strict=True):
       torch.testing.assert_close(a, e, rtol=0, atol=0)

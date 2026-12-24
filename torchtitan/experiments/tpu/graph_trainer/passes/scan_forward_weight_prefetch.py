@@ -8,8 +8,8 @@
 
 The forward mirror of ``scan_backward_weight_prefetch``. Each forward scan
 body starts with its layer's MLA projections, so their weight gathers are
-issued at the top of the iteration with nothing to hide under (256-chip bf16
-recipe: 0.78 s/step exposed, bf16tree gate trace).
+issued at the top of the iteration with nothing to hide under. In DeepSeek-V3
+671B bf16 on 256 chips (tpu7x) those gathers wait 1.111 s/step exposed.
 
 The forward scan slices the parameter stacks itself (``LayerStack.run``), so
 the body only sees row ``i``. The pass hands it the whole stack and a row

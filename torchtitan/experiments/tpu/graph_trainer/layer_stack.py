@@ -1600,7 +1600,9 @@ class LayerStack:
         flat = drop_i32.reshape(-1, 4)
         self._last_ep_drop_stats_L2 = flat[:, :2]
         self._last_ep_received_L = flat[:, 3]
-        if any(overflow_mask):
+        if overflow_mask and all(overflow_mask):
+            self._last_ep_overflow_L = flat[:, 2]
+        elif any(overflow_mask):
             per_row = drop_i32.reshape(self.n_rows, len(overflow_mask), 4)
             idx = [i for i, is_chunked in enumerate(overflow_mask) if is_chunked]
             self._last_ep_overflow_L = per_row[:, idx, 2].reshape(-1)

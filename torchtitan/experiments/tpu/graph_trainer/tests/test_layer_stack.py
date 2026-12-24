@@ -3208,9 +3208,8 @@ class TestPipelineBarrierDispatch(unittest.TestCase):
         self.assertIs(out_normed, normed)
 
 
-@patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
-class TestScanEpLoadStats(unittest.TestCase):
-    """Layer-scan parity for ``log_required_ep_capacity_factor``."""
+class _ScanEpStatsTestMixin:
+    """Shared traceable EP scan test harness for load and drop stats."""
 
     def setUp(self):
         torch._dynamo.reset()
@@ -3229,6 +3228,7 @@ class TestScanEpLoadStats(unittest.TestCase):
         top_k: int = 2,
         ep_transport: str = "ring_of_experts",
         ep_capacity_factor: float | None = None,
+        ep_overflow_mode: str = "drop",
         num_token_chunks: int = 1,
     ):
         """Builds a traceable ``TpuRoutedExperts`` simulating an EP=2 rank.
@@ -3264,15 +3264,26 @@ class TestScanEpLoadStats(unittest.TestCase):
                         routes = ids_TK.shape[0] * self.top_k
                         cap = max(1, int(routes * self.ep_capacity_factor))
                         valid = torch.clamp(routed, max=cap)
-                        dropped = routed - valid
+                        over = routed - valid
                     else:
+                        cap = 0
                         valid = routed
+                        over = valid.new_zeros(())
+                    if (
+                        self.ep_overflow_mode == "chunked"
+                        and self.ep_capacity_factor is not None
+                    ):
                         dropped = valid.new_zeros(())
+                        overflow = SimpleNamespace(count_total=routed, cap=cap)
+                    else:
+                        dropped = over
+                        overflow = None
                 return td.TpuEpDispatchMetadata(
                     token_indices_experts_sorted_N=ids_TK,
                     valid_count=valid,
                     dropped_count=dropped,
                     row_scale_R=scores_TK.sum(dim=-1),
+                    overflow=overflow,
                 )
 
             def dispatch(
@@ -3314,6 +3325,10 @@ class TestScanEpLoadStats(unittest.TestCase):
                 self.w1 = nn.Parameter(torch.empty(dim, hidden_dim))
                 self.w2 = nn.Parameter(torch.empty(hidden_dim, dim))
 
+            def overflow_tail_weights(self, pre_unsharded_weights=None):
+                del pre_unsharded_weights
+                return (self.w1, self.w1, self.w2)
+
             def forward(self, x_RD, scores_or_counts, row_scale_R=None, **_kw):
                 scale = (
                     row_scale_R.unsqueeze(-1)
@@ -3331,6 +3346,7 @@ class TestScanEpLoadStats(unittest.TestCase):
                 top_k=top_k,
                 ep_transport=ep_transport,
                 ep_capacity_factor=ep_capacity_factor,
+                ep_overflow_mode=ep_overflow_mode,
             ),
             scale_before_down_proj=True,
             num_token_chunks=num_token_chunks,
@@ -3352,6 +3368,7 @@ class TestScanEpLoadStats(unittest.TestCase):
         top_k: int = 2,
         ep_transport: str = "ring_of_experts",
         ep_capacity_factor: float | None = None,
+        ep_overflow_mode: str = "drop",
         num_token_chunks: int = 1,
         use_stock_moe: bool = False,
     ):
@@ -3394,7 +3411,7 @@ class TestScanEpLoadStats(unittest.TestCase):
                 return scores, ids, counts
 
         class _StockMoeWrapper(MoE):
-            def __init__(self, hidden_dim: int):
+            def __init__(self, hidden_dim: int, overflow_mode: str):
                 nn.Module.__init__(self)
                 self.router = _SimpleRouter()
                 self.routed_experts = make_routed(
@@ -3404,6 +3421,7 @@ class TestScanEpLoadStats(unittest.TestCase):
                     top_k=top_k,
                     ep_transport=ep_transport,
                     ep_capacity_factor=ep_capacity_factor,
+                    ep_overflow_mode=overflow_mode,
                     num_token_chunks=num_token_chunks,
                 )
                 self.shared_experts = nn.Linear(dim, dim, bias=False)
@@ -3416,11 +3434,11 @@ class TestScanEpLoadStats(unittest.TestCase):
                 )
 
         class _MoeBlock(nn.Module):
-            def __init__(self, hidden_dim: int):
+            def __init__(self, hidden_dim: int, overflow_mode: str):
                 super().__init__()
                 self.attn = nn.Linear(dim, dim, bias=False)
                 if use_stock_moe:
-                    self.moe = _StockMoeWrapper(hidden_dim)
+                    self.moe = _StockMoeWrapper(hidden_dim, overflow_mode)
                     self.moe.eval()
                 else:
                     self.gate = nn.Linear(dim, num_experts, bias=False)
@@ -3431,6 +3449,7 @@ class TestScanEpLoadStats(unittest.TestCase):
                         top_k=top_k,
                         ep_transport=ep_transport,
                         ep_capacity_factor=ep_capacity_factor,
+                        ep_overflow_mode=overflow_mode,
                         num_token_chunks=num_token_chunks,
                     )
 
@@ -3464,7 +3483,12 @@ class TestScanEpLoadStats(unittest.TestCase):
         def _make_layers():
             return {
                 str(i): (
-                    _DenseBlock(hdim) if kind == "dense" else _MoeBlock(hdim)
+                    _DenseBlock(hdim)
+                    if kind == "dense"
+                    else _MoeBlock(
+                        hdim,
+                        "chunked" if kind == "moe_chunked" else ep_overflow_mode,
+                    )
                 )
                 for i, (kind, hdim) in enumerate(layer_specs)
             }
@@ -3497,6 +3521,11 @@ class TestScanEpLoadStats(unittest.TestCase):
             return m
 
         return unstacked, _make_stacked(False), _make_stacked(True)
+
+
+@patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+class TestScanEpLoadStats(_ScanEpStatsTestMixin, unittest.TestCase):
+    """Layer-scan parity for ``log_required_ep_capacity_factor``."""
 
     def test_segmented_scan_ep_load_stats_match_unstacked(self):
         """Segmented scan (1 dense + 3 MoE, as DSv3) matches unstacked."""
@@ -3791,7 +3820,7 @@ class TestScanEpLoadStats(unittest.TestCase):
 
 
 @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
-class TestScanEpDropStats(TestScanEpLoadStats):
+class TestScanEpDropStats(_ScanEpStatsTestMixin, unittest.TestCase):
     """Layer-scan parity for ``ep_drop_stats`` (and ``ep_received``)."""
 
     def test_segmented_scan_ep_drop_stats_match_unstacked(self):
@@ -4136,6 +4165,95 @@ class TestScanEpDropStats(TestScanEpLoadStats):
         self.assertEqual(set(c1), {"moe.router.tokens_per_expert_E"})
         self.assertIs(l1, load_stats)
         self.assertIs(d1, drop_stats)
+
+    def test_scan_chunked_overflow_stats_homogeneous_and_mixed(self):
+        from torchtitan.experiments.tpu.components.token_dispatcher import (
+            collect_ep_drop_stat_tensors,
+            collect_ep_overflow_stat_tensors,
+            collect_ep_received_stat_tensors,
+            configure_ep_drop_stats,
+        )
+
+        torch.manual_seed(404)
+        x_base = torch.randn(4, 4, 8)
+        grad_out = torch.randn(4, 4, 8)
+
+        # 1. Homogeneous chunked segmented scan (all(overflow_mask) fast path).
+        torch._dynamo.reset()
+        unstacked, stacked_loop, scanned = self._build_scan_decoder_pair(
+            [("dense", 10), ("moe", 12), ("moe", 12), ("moe", 12)],
+            segment_lengths=(1, 3),
+            ep_transport="ring_of_experts",
+            ep_capacity_factor=0.25,
+            ep_overflow_mode="chunked",
+        )
+        for m in (unstacked, stacked_loop, scanned):
+            self.assertTrue(configure_ep_drop_stats([m], enabled=True))
+        dense_stack, moe_stack = scanned.layers.stacks
+        self.assertFalse(dense_stack.has_recording_ep_overflow_stats())
+        self.assertTrue(moe_stack.has_recording_ep_overflow_stats())
+        for m in (unstacked, stacked_loop, scanned):
+            x = x_base.clone().requires_grad_(True)
+            y = m(x)
+            (y * grad_out).sum().backward()
+        (ref_drop,) = collect_ep_drop_stat_tensors([unstacked])
+        (scn_drop,) = collect_ep_drop_stat_tensors([scanned])
+        (ref_ovf,) = collect_ep_overflow_stat_tensors([unstacked])
+        (loop_ovf,) = collect_ep_overflow_stat_tensors([stacked_loop])
+        (scn_ovf,) = collect_ep_overflow_stat_tensors([scanned])
+        (ref_recv,) = collect_ep_received_stat_tensors([unstacked])
+        (scn_recv,) = collect_ep_received_stat_tensors([scanned])
+        self.assertEqual(int(scn_drop[:, 0].sum()), 0)
+        self.assertGreater(int(ref_ovf.sum()), 0)
+        self.assertEqual(scn_drop.tolist(), ref_drop.tolist())
+        self.assertEqual(scn_ovf.tolist(), ref_ovf.tolist())
+        self.assertEqual(loop_ovf.tolist(), ref_ovf.tolist())
+        self.assertEqual(scn_recv.tolist(), ref_recv.tolist())
+        self.assertIsNone(dense_stack._last_ep_overflow_L)
+
+        # Disabling drop stats turns off overflow stat recording cleanly.
+        self.assertFalse(configure_ep_drop_stats([scanned], enabled=False))
+        self.assertFalse(moe_stack.has_recording_ep_overflow_stats())
+        self.assertEqual(collect_ep_overflow_stat_tensors([scanned]), [])
+
+        # 2. Mixed periodic scan (period=2: pos 0 drop, pos 1 chunked ->
+        # exercises the partial any(overflow_mask) branch in _store_ep_drop_stats).
+        torch._dynamo.reset()
+        unstacked_m, stacked_m, scanned_m = self._build_scan_decoder_pair(
+            [
+                ("moe", 10),
+                ("moe_chunked", 12),
+                ("moe", 10),
+                ("moe_chunked", 12),
+            ],
+            segment_lengths=(4,),
+            ep_transport="ring_of_experts",
+            ep_capacity_factor=0.25,
+        )
+        self.assertEqual(scanned_m.layers.stacks[0].period, 2)
+        for m in (unstacked_m, stacked_m, scanned_m):
+            self.assertTrue(configure_ep_drop_stats([m], enabled=True))
+        self.assertTrue(
+            scanned_m.layers.stacks[0].has_recording_ep_overflow_stats()
+        )
+        for m in (unstacked_m, stacked_m, scanned_m):
+            x = x_base.clone().requires_grad_(True)
+            y = m(x)
+            (y * grad_out).sum().backward()
+        (ref_drop_m,) = collect_ep_drop_stat_tensors([unstacked_m])
+        (scn_drop_m,) = collect_ep_drop_stat_tensors([scanned_m])
+        (ref_ovf_m,) = collect_ep_overflow_stat_tensors([unstacked_m])
+        (loop_ovf_m,) = collect_ep_overflow_stat_tensors([stacked_m])
+        (scn_ovf_m,) = collect_ep_overflow_stat_tensors([scanned_m])
+        (ref_recv_m,) = collect_ep_received_stat_tensors([unstacked_m])
+        (scn_recv_m,) = collect_ep_received_stat_tensors([scanned_m])
+        self.assertEqual(scn_ovf_m.shape, (2,))
+        self.assertGreater(int(ref_ovf_m.sum()), 0)
+        self.assertGreater(int(ref_drop_m[:, 0].sum()), 0)
+        self.assertEqual(scn_drop_m.tolist(), ref_drop_m.tolist())
+        self.assertEqual(scn_ovf_m.tolist(), ref_ovf_m.tolist())
+        self.assertEqual(loop_ovf_m.tolist(), ref_ovf_m.tolist())
+        self.assertEqual(scn_recv_m.tolist(), ref_recv_m.tolist())
 
 
 class TestScanUnderAutocast(unittest.TestCase):

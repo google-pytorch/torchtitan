@@ -101,6 +101,17 @@ class TpuTrainingEngine(TrainingEngine):
           and not self.parallelism_context.pp_enabled
       )
 
+  def _initialize_distributed_runtime(self) -> None:
+    """Records process group and device setup as goodput TPU init.
+
+    Also starts goodput training preparation, which covers model build,
+    parallelization and compilation setup. It ends when checkpoint load starts
+    (load is recorded as checkpoint restore), or at the first train step.
+    """
+    with goodput.maybe_record(goodput.GoodputEvent.TPU_INIT):
+      super()._initialize_distributed_runtime()
+    goodput.start_training_preparation()
+
   def _build_model(self) -> BaseModel:
     model = super()._build_model()
     install_tpu_parallelize(
@@ -267,8 +278,17 @@ class TPUTrainer(torchtitan.trainer.Trainer):
       super().__init__(job_config)
     if mtc_enabled:
       mtc_dcp.build_trainer_mtc_checkpointer(self)
+    # After the MTC swap, so the checkpointer that is used is the one wrapped.
+    goodput.wrap_trainer_badput(self)
+
+  def microbatch_generator(self, data_iterable):
+    """Records each blocking batch fetch as goodput data loading."""
+    return goodput.record_data_loading(
+        super().microbatch_generator(data_iterable)
+    )
 
   def train_step(self, data_iterator):
+    goodput.record_step_start(self.engine.num_completed_steps + 1)
     with training_step_marker(self.engine.num_completed_steps + 1):
       return super().train_step(data_iterator)
 
@@ -375,20 +395,19 @@ def start_trainer(
   goodput_config = (
       getattr(train_config, "goodput", None) or goodput.GoodputConfig()
   )
-  if is_graph_trainer:
+  if not is_flux:
     goodput.initialize(goodput_config)
     goodput.record_start(goodput.GoodputEvent.JOB)
   else:
-    # TODO: b/577216307 - instrument TPUTrainer (and FluxTrainer) too, once the
-    # ml-goodput-measurement upgrade lands; until then only TpuGraphTrainer
-    # has the goodput recording hooks.
+    # TODO: b/577216307 - instrument FluxTrainer too. It runs the base Trainer
+    # loop, but it is not a TPUTrainer, so these goodput hooks are not
+    # installed on it.
     if (
         goodput_config.enable_goodput_recording
         or goodput_config.enable_goodput_monitoring
     ):
       logger.warning(
-          "Goodput is only supported with TpuGraphTrainer (graph-trainer"
-          " configs); goodput is disabled."
+          "Goodput is not supported with FluxTrainer; goodput is disabled."
       )
     goodput_config = dataclasses.replace(
         goodput_config,
@@ -396,7 +415,8 @@ def start_trainer(
         enable_goodput_monitoring=False,
     )
   if is_flux:
-    # FluxTrainer owns a separate train_step and bypasses the TPU integration.
+    # FluxTrainer is upstream's Trainer subclass with its own engine; only the
+    # TPU model patches are applied (`_with_tpu_model_patches`).
     if train_config.compile.compile_grad_norm:
       raise ValueError("compile.compile_grad_norm does not support FluxTrainer")
     if train_config.mtc.enable:

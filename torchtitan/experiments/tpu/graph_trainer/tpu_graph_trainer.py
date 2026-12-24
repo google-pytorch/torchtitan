@@ -1843,34 +1843,15 @@ class TpuGraphTrainer(GraphTrainer):
                 start_step=config.tpu_config.mfu_benchmark_start_step,
                 final_step=config.training.steps,
             )
-        self._wrap_goodput_badput()
+        # After the MTC swap, so the checkpointer that is used is the one
+        # wrapped.
+        goodput.wrap_trainer_badput(self)
 
     def microbatch_generator(self, data_iterable):
         """Records each blocking batch fetch as goodput data loading."""
         return goodput.record_data_loading(
             super().microbatch_generator(data_iterable)
         )
-
-    def _wrap_goodput_badput(self) -> None:
-        """Records checkpoint save/restore and eval badput.
-
-        Checkpoint saves and restores go to the library's native checkpoint
-        buckets; eval (validation) is custom badput.
-        """
-        if not goodput.enabled():
-            return
-        goodput.wrap_checkpointer(
-            getattr(self.engine, "checkpointer", None),
-            get_step=lambda: self.engine.num_completed_steps,
-            # maybe_wait_for_staging() runs in optimizer_step() before
-            # num_completed_steps increments for the current step.
-            get_staging_step=lambda: self.engine.num_completed_steps + 1,
-        )
-        validator = getattr(self, "validator", None)
-        if validator is not None and hasattr(validator, "validate"):
-            validator.validate = goodput.wrap_with_custom_badput(
-                validator.validate, goodput.EVAL_BADPUT
-            )
 
     def train_step(self, data_iterator: Iterator[TrainingMicrobatch]) -> None:
         goodput.record_step_start(self.engine.num_completed_steps + 1)

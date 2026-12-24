@@ -14,15 +14,20 @@ ahead and leave the activation gathers in the body, including one of the
 layer input, which the backward reads from the forward's saved stack.
 """
 
+import contextlib
+from unittest import mock
+
 from absl.testing import absltest
 import torch
 import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
+from torch_tpu._internal.compile.scan import SCAN_REVERSE_ANNOTATION
 
 from torchtitan.experiments.graph_trainer.make_fx_tracer import (
     minimal_fx_tracer,
     run_traced,
 )
+from torchtitan.experiments.tpu.components import scan_backward_patch
 from torchtitan.experiments.tpu.components.scan_backward_patch import (
     apply_scan_reverse_backward_patch,
 )
@@ -41,14 +46,17 @@ _AG = torch.ops._c10d_functional.all_gather_into_tensor.default
 _MM = torch.ops.aten.mm.default
 _SCAN = torch.ops.higher_order.scan
 _SUB = torch.ops.aten.sub.Tensor
+_CLAMP_MIN = torch.ops.aten.clamp_min.default
 _LAYERS = 4
 _DIM = 8
 
 
-def _trace(sharded=True, norm=False):
+def _trace(sharded=True, norm=False, reverse=False):
     """The traced step, its inputs, and its backward scan node.
 
-    ``norm`` adds a 1-D weight (a norm scale) gathered in the body.
+    ``norm`` adds a 1-D weight (a norm scale) gathered in the body. ``reverse``
+    traces the backward TPU runs, whose body asks torch_tpu to reverse the
+    loop; CPU does not honour that, so that step is for its graph only.
     """
     pg = dist.group.WORLD
     spec = ScanFSDPSpec(
@@ -85,7 +93,12 @@ def _trace(sharded=True, norm=False):
     }
     if norm:
         ws["norm"] = torch.randn(_LAYERS, _DIM, requires_grad=True)
-    traced = minimal_fx_tracer(step)(h, ws)
+    with (
+        mock.patch.object(scan_backward_patch, "_REVERSE_SCAN_DEVICE_TYPE", "cpu")
+        if reverse
+        else contextlib.nullcontext()
+    ):
+      traced = minimal_fx_tracer(step)(h, ws)
     (bwd,) = [
         n
         for n in traced.gm.graph.find_nodes(op="call_function", target=_SCAN)
@@ -225,6 +238,29 @@ class ScanBackwardWeightPrefetchTest(absltest.TestCase):
             op="call_function", target=torch.ops.tpu._optimization_barrier.default
         )
     )
+
+  def test_reverse_annotation_stays_in_the_body(self):
+    # The new row - 1 nodes join the reverse loop's body; the gathers copied
+    # in front of the loop and the carries the body reads are not part of it.
+    traced, _, bwd = _trace(reverse=True)
+    outer_before = set(traced.gm.graph.nodes)
+
+    apply_scan_backward_weight_prefetch(traced.gm)
+
+    first_gathers = [n for n in traced.gm.graph.nodes if n not in outer_before]
+    self.assertNotEmpty(first_gathers)
+
+    body_gm, placeholders, _ = _body(bwd)
+    next_row = body_gm.graph.find_nodes(
+        op="call_function", target=_SUB
+    ) + body_gm.graph.find_nodes(op="call_function", target=_CLAMP_MIN)
+    self.assertLen(next_row, 2)
+    for node in next_row:
+      self.assertIn(SCAN_REVERSE_ANNOTATION, (node.meta.get("custom") or {}))
+    carries = [p for p in placeholders if p.name.startswith("prefetched")]
+    self.assertLen(carries, 2)
+    for node in (*carries, *first_gathers):
+      self.assertNotIn(SCAN_REVERSE_ANNOTATION, (node.meta.get("custom") or {}))
 
   def test_raises_without_a_weight_gather(self):
     # Unsharded weights: the body has only the activation gather.

@@ -50,8 +50,16 @@ def _build_two_mb_graph(
       if scaled
       else torch.ops.tt_experts.gmm_v2_swiglu_bwd.default
   )
-  args0 = (dout0, x0, w13, w2, gs0, s0) if scaled else (dout0, x0, w13, w2, gs0)
-  args1 = (dout1, x1, w13, w2, gs1, s1) if scaled else (dout1, x1, w13, w2, gs1)
+  args0 = (
+      (dout0, x0, w13, w2, gs0, s0, "")
+      if scaled
+      else (dout0, x0, w13, w2, gs0, "")
+  )
+  args1 = (
+      (dout1, x1, w13, w2, gs1, s1, "")
+      if scaled
+      else (dout1, x1, w13, w2, gs1, "")
+  )
 
   bwd0 = g.call_function(op, args=args0)
   if not late_getitem_before_early:
@@ -142,10 +150,12 @@ class FuseTgmmV2DwAccumTest(absltest.TestCase):
             and isinstance(n.target, torch._ops.OpOverload)
             and n.target.name() == accum
         )
-        expected_args = 7 if scaled else 6
+        expected_args = 8 if scaled else 7
         self.assertLen(accum_node.args, expected_args)
-        # Verify exact wiring: accum's partial_sum is early_get, and the add's
-        # former consumer (graph output[0]) reads getitem(accum_node, 1).
+        # Verify exact wiring: accum's tile_spec is preserved and partial_sum
+        # is early_get, and the add's former consumer (graph output[0]) reads
+        # getitem(accum_node, 1).
+        self.assertEqual(accum_node.args[-2], "")
         self.assertIs(accum_node.args[-1], early_get)
         output_node = next(n for n in gm.graph.nodes if n.op == "output")
         self.assertIs(output_node.args[0][0], late_get)
@@ -171,7 +181,7 @@ class FuseTgmmV2DwAccumTest(absltest.TestCase):
       dout = g.placeholder(f"dout{i}")
       x = g.placeholder(f"x{i}")
       gs = g.placeholder(f"gs{i}")
-      bwd = g.call_function(op, args=(dout, x, w13, w2, gs))
+      bwd = g.call_function(op, args=(dout, x, w13, w2, gs, ""))
       dw13 = g.call_function(operator.getitem, args=(bwd, 1))
       dw13.meta["val"] = _fake((4, 64, 128))
       dw13s.append(dw13)

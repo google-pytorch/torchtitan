@@ -919,6 +919,12 @@ def apply_tpu_graph_trainer_model_transforms(
         .convert(config.model)
     )
 
+  # Process-wide, so set on every build: a non-scan trainer must not inherit a
+  # previous scanned trainer's setting.
+  set_native_all_gather_dim(
+      compile_config.use_scan_layers
+      and compile_config.scan_native_all_gather_dim
+  )
   if not compile_config.use_scan_layers:
     if compile_config.scan_segment_lengths:
       raise ValueError(
@@ -939,7 +945,6 @@ def apply_tpu_graph_trainer_model_transforms(
       moe_pipeline=compile_config.scan_moe_pipeline,
       moe_pipeline_barriers=compile_config.scan_moe_pipeline_barriers,
   )  # type: ignore[arg-type]
-  set_native_all_gather_dim(compile_config.scan_native_all_gather_dim)
   if not builds_layer_loop(config.model):  # type: ignore[arg-type]
     raise AssertionError("--compile.use-scan-layers did not produce a scan")
 

@@ -3921,16 +3921,10 @@ class TestScanEpDropStats(TestScanEpLoadStats):
                 ("p1", [("moe", 12), ("moe", 12)]),
                 ("p2", [("moe", 8), ("moe", 12), ("moe", 8), ("moe", 12)]),
             ):
-                for mode in ("1", "2", "3"):
+                for mode in (1, 2, 3):
                     for both in (False, True):
                         torch._dynamo.reset()
-                        with patch.dict(
-                            os.environ,
-                            {
-                                "TT_SCAN_MOE_PIPELINE": mode,
-                                "TT_SCAN_MOE_PIPELINE_BARRIERS": "0",
-                            },
-                        ):
+                        with self.subTest(name=name, mode=mode, both=both):
                             unstacked, _, scanned = (
                                 self._build_scan_decoder_pair(
                                     layer_specs,
@@ -3938,6 +3932,7 @@ class TestScanEpDropStats(TestScanEpLoadStats):
                                     ep_transport="ring_of_experts",
                                     ep_capacity_factor=0.25,
                                     use_stock_moe=True,
+                                    moe_pipeline=mode,
                                 )
                             )
                             self.assertTrue(
@@ -3982,7 +3977,7 @@ class TestScanEpDropStats(TestScanEpLoadStats):
                             )
 
                             msg = f"{name} mode={mode} both={both}"
-                            pieces = 4 if mode == "2" else 2
+                            pieces = 4 if mode == 2 else 2
                             piece_routes = (16 // pieces) * 2
                             piece_cap = max(1, int(piece_routes * 0.25))
                             want_drop = []

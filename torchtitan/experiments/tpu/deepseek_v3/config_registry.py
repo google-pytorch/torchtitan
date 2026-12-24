@@ -825,14 +825,9 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024() -> (
       _BF16_EXPERT_AG_UNDER_ATTN_MIN_BYTES
   )
   config.compile.max_async_overlap = True
-  config.env_vars = tpu_flags.merge_flags(
-      config.env_vars,
-      {
-          "TT_SCAN_MOE_PIPELINE": "3",
-          "TT_SCAN_MOE_PIPELINE_BARRIERS": "2",
-          "TT_SCAN_NATIVE_AG_DIM": "1",
-      },
-  )
+  config.compile.scan_moe_pipeline = 3
+  config.compile.scan_moe_pipeline_barriers = 2
+  config.compile.scan_native_all_gather_dim = True
   config.libtpu_init_flags = tpu_flags.merge_flags(
       config.libtpu_init_flags,
       xla_tpu_sparse_core_reduce_scatter_latency_multiplier=6,

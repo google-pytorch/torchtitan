@@ -2974,8 +2974,9 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
             save_outputs,
             kwargs,
             collect_load_stats=False,
+            collect_drop_stats=False,
         ):
-            del plan, save_outputs, collect_load_stats
+            del plan, save_outputs, collect_load_stats, collect_drop_stats
             for position, template in enumerate(templates):
                 carry = torch.func.functional_call(
                     template, params_for_pos(position), (carry, *args), kwargs
@@ -3930,6 +3931,354 @@ class TestScanEpLoadStats(unittest.TestCase):
             )
 
 
+@patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+class TestScanEpDropStats(TestScanEpLoadStats):
+    """Layer-scan parity for ``ep_drop_stats`` (and ``ep_received``)."""
+
+    def test_segmented_scan_ep_drop_stats_match_unstacked(self):
+        from torchtitan.experiments.tpu.components.token_dispatcher import (
+            collect_ep_drop_stat_tensors,
+            collect_ep_load_stat_tensors,
+            collect_ep_received_stat_tensors,
+            configure_ep_drop_stats,
+            configure_ep_load_stats,
+        )
+        from torchtitan.experiments.tpu.graph_trainer import layer_stack as ls
+
+        torch.manual_seed(401)
+        x_base = torch.randn(4, 4, 8)
+        grad_out = torch.randn(4, 4, 8)
+        layer_specs = [
+            ("dense", 10),
+            ("dense", 10),
+            ("moe", 12),
+            ("moe", 12),
+            ("moe", 12),
+        ]
+        for both_load_and_drop in (False, True):
+            for num_chunks in (1, 2):
+                torch._dynamo.reset()
+                unstacked, stacked_loop, scanned = self._build_scan_decoder_pair(
+                    layer_specs,
+                    segment_lengths=(2, 3),
+                    ep_transport="ring_of_experts",
+                    ep_capacity_factor=0.25,
+                    num_token_chunks=num_chunks,
+                )
+                for m in (unstacked, stacked_loop, scanned):
+                    self.assertTrue(configure_ep_drop_stats([m], enabled=True))
+                    if both_load_and_drop:
+                        self.assertTrue(
+                            configure_ep_load_stats([m], enabled=True)
+                        )
+                outs = []
+                for m in (unstacked, stacked_loop, scanned):
+                    x = x_base.clone().requires_grad_(True)
+                    y = m(x)
+                    (y * grad_out).sum().backward()
+                    outs.append((y.detach(), x.grad.detach()))
+                msg = f"both={both_load_and_drop} chunks={num_chunks}"
+                for idx in (1, 2):
+                    torch.testing.assert_close(
+                        outs[idx][0], outs[0][0], rtol=1e-5, atol=1e-5, msg=msg
+                    )
+                    torch.testing.assert_close(
+                        outs[idx][1], outs[0][1], rtol=1e-5, atol=1e-5, msg=msg
+                    )
+                (ref_drop,) = collect_ep_drop_stat_tensors([unstacked])
+                (loop_drop,) = collect_ep_drop_stat_tensors([stacked_loop])
+                (scn_drop,) = collect_ep_drop_stat_tensors([scanned])
+                (ref_recv,) = collect_ep_received_stat_tensors([unstacked])
+                (loop_recv,) = collect_ep_received_stat_tensors([stacked_loop])
+                (scn_recv,) = collect_ep_received_stat_tensors([scanned])
+                self.assertGreater(int(ref_drop[:, 0].sum()), 0, msg=msg)
+                self.assertEqual(scn_drop.dtype, torch.int32, msg=msg)
+                self.assertEqual(scn_drop.tolist(), ref_drop.tolist(), msg=msg)
+                self.assertEqual(loop_drop.tolist(), ref_drop.tolist(), msg=msg)
+                self.assertEqual(scn_recv.tolist(), ref_recv.tolist(), msg=msg)
+                self.assertEqual(loop_recv.tolist(), ref_recv.tolist(), msg=msg)
+                if both_load_and_drop:
+                    (ref_load,) = collect_ep_load_stat_tensors([unstacked])
+                    (scn_load,) = collect_ep_load_stat_tensors([scanned])
+                    self.assertEqual(
+                        scn_load.tolist(), ref_load.tolist(), msg=msg
+                    )
+                # Dense stack leaves drop stats untouched; scan template does
+                # not retain traced tensors on self or its dispatcher.
+                dense_stack, moe_stack = scanned.layers.stacks
+                self.assertIsNone(dense_stack._last_ep_drop_stats_L2)
+                routed_tmpl = moe_stack.template.routed
+                self.assertIsNone(routed_tmpl._last_ep_drop_stats_2)
+                self.assertIsNone(routed_tmpl.token_dispatcher.last_dropped_count)
+
+                # Turning drop stats off restores scalar scan ys.
+                self.assertFalse(
+                    configure_ep_drop_stats([scanned], enabled=False)
+                )
+                if both_load_and_drop:
+                    self.assertFalse(
+                        configure_ep_load_stats([scanned], enabled=False)
+                    )
+                orig_scan = ls.scan_with_remat_policy
+                ys_types = []
+
+                def _rec_scan(body, init, xs, save_regions):
+                    c, ys = orig_scan(body, init, xs, save_regions)
+                    ys_types.append(type(ys))
+                    return c, ys
+
+                x_off = x_base.clone().requires_grad_(True)
+                with patch.object(
+                    ls, "scan_with_remat_policy", side_effect=_rec_scan
+                ):
+                    y_off = scanned(x_off)
+                (y_off * grad_out).sum().backward()
+                self.assertEqual(ys_types, [torch.Tensor, torch.Tensor], msg=msg)
+                self.assertEqual(collect_ep_drop_stat_tensors([scanned]), [])
+
+    def test_periodic_scan_ep_drop_stats_match_unstacked(self):
+        from torchtitan.experiments.tpu.components.token_dispatcher import (
+            collect_ep_drop_stat_tensors,
+            collect_ep_load_stat_tensors,
+            collect_ep_received_stat_tensors,
+            configure_ep_drop_stats,
+            configure_ep_load_stats,
+        )
+
+        torch.manual_seed(402)
+        x_base = torch.randn(4, 4, 8)
+        grad_out = torch.randn(4, 4, 8)
+        layer_specs = [
+            ("dense", 10),
+            ("moe", 12),
+            ("dense", 10),
+            ("moe", 12),
+        ]
+        for both in (False, True):
+            torch._dynamo.reset()
+            unstacked, stacked_loop, scanned = self._build_scan_decoder_pair(
+                layer_specs,
+                segment_lengths=(4,),
+                ep_transport="ring_of_experts",
+                ep_capacity_factor=0.25,
+            )
+            for m in (unstacked, stacked_loop, scanned):
+                self.assertTrue(configure_ep_drop_stats([m], enabled=True))
+                if both:
+                    self.assertTrue(configure_ep_load_stats([m], enabled=True))
+            for m in (unstacked, stacked_loop, scanned):
+                x = x_base.clone().requires_grad_(True)
+                y = m(x)
+                (y * grad_out).sum().backward()
+            (ref_drop,) = collect_ep_drop_stat_tensors([unstacked])
+            (loop_drop,) = collect_ep_drop_stat_tensors([stacked_loop])
+            (scn_drop,) = collect_ep_drop_stat_tensors([scanned])
+            (ref_recv,) = collect_ep_received_stat_tensors([unstacked])
+            (scn_recv,) = collect_ep_received_stat_tensors([scanned])
+            self.assertGreater(int(ref_drop[:, 0].sum()), 0)
+            self.assertEqual(scn_drop.tolist(), ref_drop.tolist())
+            self.assertEqual(loop_drop.tolist(), ref_drop.tolist())
+            self.assertEqual(scn_recv.tolist(), ref_recv.tolist())
+            if both:
+                (ref_load,) = collect_ep_load_stat_tensors([unstacked])
+                (scn_load,) = collect_ep_load_stat_tensors([scanned])
+                self.assertEqual(scn_load.tolist(), ref_load.tolist())
+
+    def test_moe_pipeline_scan_ep_drop_stats_modes_1_2_3(self):
+        from torchtitan.experiments.tpu.components.token_dispatcher import (
+            collect_ep_drop_stat_tensors,
+            collect_ep_load_stat_tensors,
+            collect_ep_received_stat_tensors,
+            configure_ep_drop_stats,
+            configure_ep_load_stats,
+        )
+
+        dynamo_config = torch._dynamo.config
+        prev_skip = dynamo_config.skip_fwd_side_effects_in_bwd_under_checkpoint
+        dynamo_config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
+        try:
+            torch.manual_seed(403)
+            x_base = torch.randn(4, 4, 8)
+            grad_out = torch.randn(4, 4, 8)
+            for name, layer_specs in (
+                ("p1", [("moe", 12), ("moe", 12)]),
+                ("p2", [("moe", 8), ("moe", 12), ("moe", 8), ("moe", 12)]),
+            ):
+                for mode in ("1", "2", "3"):
+                    for both in (False, True):
+                        torch._dynamo.reset()
+                        with patch.dict(
+                            os.environ,
+                            {
+                                "TT_SCAN_MOE_PIPELINE": mode,
+                                "TT_SCAN_MOE_PIPELINE_BARRIERS": "0",
+                            },
+                        ):
+                            unstacked, _, scanned = (
+                                self._build_scan_decoder_pair(
+                                    layer_specs,
+                                    segment_lengths=(len(layer_specs),),
+                                    ep_transport="ring_of_experts",
+                                    ep_capacity_factor=0.25,
+                                    use_stock_moe=True,
+                                )
+                            )
+                            self.assertTrue(
+                                configure_ep_drop_stats([scanned], enabled=True)
+                            )
+                            if both:
+                                self.assertTrue(
+                                    configure_ep_load_stats(
+                                        [scanned], enabled=True
+                                    )
+                                )
+                            ref_ids: dict[int, torch.Tensor] = {}
+
+                            def _save_ids(i):
+                                def hook(_module, _args, out):
+                                    ref_ids[i] = out[1].detach()
+
+                                return hook
+
+                            hooks = [
+                                layer.moe.router.register_forward_hook(
+                                    _save_ids(int(k))
+                                )
+                                for k, layer in unstacked.layers.items()
+                            ]
+                            x_ref = x_base.clone().requires_grad_(True)
+                            try:
+                                y_ref = unstacked(x_ref)
+                            finally:
+                                for hook in hooks:
+                                    hook.remove()
+                            (y_ref * grad_out).sum().backward()
+
+                            x_scn = x_base.clone().requires_grad_(True)
+                            y_scn = scanned(x_scn)
+                            (y_scn * grad_out).sum().backward()
+                            (scn_drop,) = collect_ep_drop_stat_tensors(
+                                [scanned]
+                            )
+                            (scn_recv,) = collect_ep_received_stat_tensors(
+                                [scanned]
+                            )
+
+                            msg = f"{name} mode={mode} both={both}"
+                            pieces = 4 if mode == "2" else 2
+                            piece_routes = (16 // pieces) * 2
+                            piece_cap = max(1, int(piece_routes * 0.25))
+                            want_drop = []
+                            want_recv = []
+                            for i in sorted(ref_ids):
+                                dropped_i = 0
+                                recv_i = 0
+                                for piece in ref_ids[i].chunk(pieces, dim=0):
+                                    routed = int((piece < 2).sum())
+                                    recv_i += routed
+                                    dropped_i += max(0, routed - piece_cap)
+                                want_drop.append([dropped_i, 32])
+                                want_recv.append(recv_i)
+                            self.assertGreater(
+                                sum(r[0] for r in want_drop), 0, msg=msg
+                            )
+                            self.assertEqual(
+                                scn_drop.tolist(), want_drop, msg=msg
+                            )
+                            self.assertEqual(
+                                scn_recv.tolist(), want_recv, msg=msg
+                            )
+                            if both:
+                                (scn_load,) = collect_ep_load_stat_tensors(
+                                    [scanned]
+                                )
+                                self.assertEqual(
+                                    scn_load.shape,
+                                    (len(layer_specs), 2),
+                                    msg=msg,
+                                )
+                            # No traced tensor leaked onto dispatcher.
+                            for t in list(
+                                scanned.layers.stacks[0].layers.values()
+                            )[: scanned.layers.stacks[0].period]:
+                                self.assertIsNone(
+                                    t.moe.routed_experts.token_dispatcher.last_dropped_count,
+                                    msg=msg,
+                                )
+        finally:
+            torch._dynamo.reset()
+            dynamo_config.skip_fwd_side_effects_in_bwd_under_checkpoint = (
+                prev_skip
+            )
+
+    def test_prequantized_body_returns_ep_drop_stats_keyed_in_dict(self):
+        from torchtitan.experiments.tpu.graph_trainer import layer_stack as ls
+
+        stack = TestPrequantizedScanBody()._stack()
+        stack.balanced_moes = ["moe"]
+        load_stats = torch.tensor([[12.0, 8.0]])
+        drop_stats = torch.tensor([[3.0, 16.0, 0.0, 11.0]])
+
+        def quantize(shard, all_gather, reduce_amax=None):
+            return shard.to(torch.float8_e4m3fn), shard.abs().amax(
+                0, keepdim=True
+            )
+
+        prequant = [
+            ("mlp.fp8_w13", ["mlp.w1", "mlp.w3"], None, quantize, None)
+        ]
+        slices = {
+            "mlp__w1": torch.randn(2, 3),
+            "mlp__w3": torch.randn(2, 5),
+            "moe__expert_bias_E": torch.randn(4),
+        }
+
+        # Drop-only: always keyed in dict (never a bare tensor).
+        stack_no_bal = TestPrequantizedScanBody()._stack()
+        sb_drop_only = stack_no_bal._prequantized_scan_body(
+            lambda carry, params: (carry + 1, drop_stats),
+            prequant,
+            has_load_stats=False,
+            has_drop_stats=True,
+        )
+        _, y_drop = sb_drop_only(
+            torch.zeros(2),
+            {"mlp__w1": slices["mlp__w1"], "mlp__w3": slices["mlp__w3"]},
+        )
+        self.assertIsInstance(y_drop, dict)
+        self.assertEqual(set(y_drop), {ls._EP_DROP_STATS_Y})
+        c0, l0, d0 = ls._split_scan_ys_full(
+            y_drop, has_load_stats=False, has_drop_stats=True
+        )
+        self.assertEqual(c0, {})
+        self.assertIsNone(l0)
+        self.assertIs(d0, drop_stats)
+
+        # Load + drop + balancer counts together.
+        def body_both(carry, params):
+            params["moe.router.tokens_per_expert_E"].add_(2.0)
+            return carry + 1, load_stats, drop_stats
+
+        sb_both = stack._prequantized_scan_body(
+            body_both, prequant, has_load_stats=True, has_drop_stats=True
+        )
+        _, y_both = sb_both(torch.zeros(2), slices)
+        self.assertEqual(
+            set(y_both),
+            {
+                "moe.router.tokens_per_expert_E",
+                ls._EP_LOAD_STATS_Y,
+                ls._EP_DROP_STATS_Y,
+            },
+        )
+        c1, l1, d1 = ls._split_scan_ys_full(
+            y_both, has_load_stats=True, has_drop_stats=True
+        )
+        self.assertEqual(set(c1), {"moe.router.tokens_per_expert_E"})
+        self.assertIs(l1, load_stats)
+        self.assertIs(d1, drop_stats)
+
+
 class TestScanUnderAutocast(unittest.TestCase):
     """Why the fallthrough is needed, and that autocast still casts the body.
 
@@ -4119,8 +4468,9 @@ class TestPeriodicFlattenedEpStacks(unittest.TestCase):
             save_outputs,
             kwargs,
             collect_load_stats=False,
+            collect_drop_stats=False,
         ):
-            del plan, save_outputs, collect_load_stats
+            del plan, save_outputs, collect_load_stats, collect_drop_stats
             for position, template in enumerate(templates):
                 carry = torch.func.functional_call(
                     template, params_for_pos(position), (carry, *args), kwargs

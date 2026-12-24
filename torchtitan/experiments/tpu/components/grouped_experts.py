@@ -1,6 +1,7 @@
 import logging
 import math
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 import torch
 import spmd_types as spmd
@@ -104,6 +105,82 @@ def _native_weight_sharding(
     return replace(config, state_shardings=state_shardings)
 
 
+class RoeFusedCombine(NamedTuple):
+    """Metadata for BF16 RoE fused combine + backward gather (`roe_bf16_fused_bwd_gather`)."""
+
+    token_indices: torch.Tensor
+    start_count: torch.Tensor
+    sorted_tokens: torch.Tensor
+    num_out_tokens: int
+    src_rows: torch.Tensor | None = None
+    blocks: torch.Tensor | None = None
+    reduce_block_size: int = 896
+    top_k: int = 8
+
+
+_GMM_V2_SWIGLU_TILING_FIELDS = (
+    "w13_fwd",
+    "w13_remat",
+    "w2_fwd",
+    "w2_dgrad",
+    "w13_dgrad",
+    "tgmm_w13",
+    "tgmm_w2",
+)
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class GmmV2SwigluTilings:
+    """Per-kernel tile overrides for the BF16 ``gmm_v2``/``tgmm_v2`` SwiGLU bridge.
+
+    Each field is either ``None`` (keep the bridge's default TPU7x heuristic
+    or Tokamax auto-tiling) or a 3-tuple ``(tile_m, tile_k, tile_n)`` or
+    4-tuple ``(tile_m, tile_k, tile_n, rhs_buffer_count)`` of positive ints
+    (with ``rhs_buffer_count >= 2`` when specified).
+    """
+
+    w13_fwd: tuple[int, ...] | None = None
+    w13_remat: tuple[int, ...] | None = None
+    w2_fwd: tuple[int, ...] | None = None
+    w2_dgrad: tuple[int, ...] | None = None
+    w13_dgrad: tuple[int, ...] | None = None
+    tgmm_w13: tuple[int, ...] | None = None
+    tgmm_w2: tuple[int, ...] | None = None
+
+    def __post_init__(self) -> None:
+        for name in _GMM_V2_SWIGLU_TILING_FIELDS:
+            vals = getattr(self, name)
+            if vals is None:
+                continue
+            if (
+                not isinstance(vals, tuple)
+                or len(vals) not in (3, 4)
+                or not all(
+                    isinstance(v, int) and not isinstance(v, bool) and v > 0
+                    for v in vals
+                )
+            ):
+                raise ValueError(
+                    f"GmmV2SwigluTilings.{name} must be a 3- or 4-tuple of"
+                    " positive ints (tile_m, tile_k, tile_n[,"
+                    f" rhs_buffer_count]), got {vals!r}"
+                )
+            if len(vals) == 4 and vals[3] < 2:
+                raise ValueError(
+                    f"GmmV2SwigluTilings.{name} rhs_buffer_count must be >= 2,"
+                    f" got {vals[3]}"
+                )
+
+    def to_tile_spec(self) -> str:
+        """Encodes non-None overrides as a deterministic canonical spec string."""
+        parts = []
+        for name in _GMM_V2_SWIGLU_TILING_FIELDS:
+            vals = getattr(self, name)
+            if vals is not None:
+                parts.append(f"{name}={','.join(str(x) for x in vals)}")
+        return ";".join(parts)
+
+
 class TpuGroupedExperts(GroupedExperts):
     """TPU expert kernels with opt-in Pallas grouped paths.
 
@@ -199,6 +276,9 @@ class TpuGroupedExperts(GroupedExperts):
         # single w13 FSDP all-gather/reduce-scatter per layer.
         use_gmm_v2: bool = False
         use_fused_w13: bool = False
+        # Optional per-kernel tile overrides for the BF16 gmm_v2/tgmm_v2 SwiGLU
+        # bridge; None keeps the bridge's default TPU7x heuristic / auto-tiling.
+        gmm_v2_tilings: GmmV2SwigluTilings | None = None
 
     def __init__(self, config: Config):
         if config.activation not in ("silu", "gelu_tanh"):
@@ -215,6 +295,8 @@ class TpuGroupedExperts(GroupedExperts):
             )
         if config.use_fused_w13 and not config.use_gmm_v2:
             raise ValueError("use_fused_w13 requires use_gmm_v2=True")
+        if config.gmm_v2_tilings is not None and not config.use_gmm_v2:
+            raise ValueError("gmm_v2_tilings requires use_gmm_v2=True")
         if config.use_gmm_v2:
             if not config.use_pallas_grouped_mm:
                 raise ValueError("use_gmm_v2 requires use_pallas_grouped_mm=True")
@@ -274,6 +356,7 @@ class TpuGroupedExperts(GroupedExperts):
         )
         self.use_gmm_v2 = config.use_gmm_v2
         self.use_fused_w13 = config.use_fused_w13
+        self.gmm_v2_tilings = config.gmm_v2_tilings
         self.pallas_grouped_mm_tile_m = config.pallas_grouped_mm_tile_m
         self.pallas_grouped_mm_tile_k = config.pallas_grouped_mm_tile_k
         self.pallas_grouped_mm_tile_n = config.pallas_grouped_mm_tile_n
@@ -608,6 +691,7 @@ class TpuGroupedExperts(GroupedExperts):
         pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
         lhs_q_RD: torch.Tensor | None = None,
         lhs_scale_R: torch.Tensor | None = None,
+        bf16_combine: RoeFusedCombine | None = None,
     ) -> torch.Tensor:
         """Run the experts on expert-sorted rows.
 
@@ -619,6 +703,8 @@ class TpuGroupedExperts(GroupedExperts):
         # The Qwen TPU recipe uses Pallas because native torch._grouped_mm mode-2
         # dWeight is incorrect at M=4096. See
         # https://github.com/google-pytorch/torch_tpu/issues/2668.
+        if bf16_combine is not None and not self.use_gmm_v2:
+            raise ValueError("bf16_combine requires use_gmm_v2=True")
         if lhs_q_RD is not None and not self.use_fp8_grouped_mm:
             raise ValueError(
                 "Pre-quantized LHS (lhs_q_RD) requires use_fp8_grouped_mm=True"
@@ -641,6 +727,7 @@ class TpuGroupedExperts(GroupedExperts):
                     f"use_gmm_v2 supports only silu, got {self.activation!r}"
                 )
             from torchtitan.experiments.tpu.kernels.gmm_v2_swiglu import (
+                gmm_v2_swiglu_combine_mlp,
                 gmm_v2_swiglu_mlp,
             )
 
@@ -654,12 +741,44 @@ class TpuGroupedExperts(GroupedExperts):
             else:
                 w1_EKN, w2_EKN, w3_EKN = weights
                 w13_EKN = torch.cat([w1_EKN, w3_EKN], dim=-1)
+            if bf16_combine is not None:
+                if (
+                    row_scale_R is None
+                    or bf16_combine.src_rows is None
+                    or bf16_combine.blocks is None
+                ):
+                    raise ValueError(
+                        "BF16 fused backward gather requires row_scale_R,"
+                        " src_rows, and blocks on RoeFusedCombine."
+                    )
+                if w2_EKN.shape[1] % 128 != 0:
+                    raise ValueError(
+                        "BF16 fused backward gather requires F % 128 == 0,"
+                        f" got w2 shape {tuple(w2_EKN.shape)}."
+                    )
+                return gmm_v2_swiglu_combine_mlp(
+                    x_RD.bfloat16(),
+                    w13_EKN.bfloat16(),
+                    w2_EKN.bfloat16(),
+                    num_tokens_per_expert_E,
+                    row_scale_R,
+                    token_indices=bf16_combine.token_indices,
+                    start_count=bf16_combine.start_count,
+                    src_rows=bf16_combine.src_rows,
+                    tokens=bf16_combine.sorted_tokens,
+                    blocks=bf16_combine.blocks,
+                    num_out_tokens=bf16_combine.num_out_tokens,
+                    top_k=bf16_combine.top_k,
+                    reduce_block_size=bf16_combine.reduce_block_size,
+                    tilings=self.gmm_v2_tilings,
+                ).type_as(x_RD)
             return gmm_v2_swiglu_mlp(
                 x_RD.bfloat16(),
                 w13_EKN.bfloat16(),
                 w2_EKN.bfloat16(),
                 num_tokens_per_expert_E,
                 row_scale=row_scale_R,
+                tilings=self.gmm_v2_tilings,
             ).type_as(x_RD)
 
         w1_EKN, w2_EKN, w3_EKN = (
@@ -1000,6 +1119,8 @@ def paired_grouped_mm_fused_dinput(
 
 
 __all__ = [
+    "GmmV2SwigluTilings",
+    "RoeFusedCombine",
     "TpuGroupedExperts",
     "TpuGroupedExpertsConverter",
     "grouped_linears_to_tpu_experts",

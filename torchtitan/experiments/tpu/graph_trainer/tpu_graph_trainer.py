@@ -603,8 +603,17 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 )
             return [(microbatch_groups[0][0],)]
         from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
+        from torchtitan.experiments.tpu.distributed.cp_attention import (
+            get_model_cp_headtail_stripes,
+            set_cp_headtail_stripes,
+        )
 
-        with set_unflatten_seq_len(self.config.training.max_context_length):
+        with (
+            set_unflatten_seq_len(self.config.training.max_context_length),
+            set_cp_headtail_stripes(
+                get_model_cp_headtail_stripes(getattr(self.config, "model", None))
+            ),
+        ):
             if self.parallelism_context.pp_enabled:
                 return super()._preprocess_microbatch_groups(microbatch_groups)
             return TrainingEngine._preprocess_microbatch_groups(
@@ -620,8 +629,17 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
     ) -> ForwardBackwardResult:
         """Run the TPU fx trace (optionally with AdamW inside the graph)."""
         from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
+        from torchtitan.experiments.tpu.distributed.cp_attention import (
+            get_model_cp_headtail_stripes,
+            set_cp_headtail_stripes,
+        )
 
-        with set_unflatten_seq_len(self.config.training.max_context_length):
+        with (
+            set_unflatten_seq_len(self.config.training.max_context_length),
+            set_cp_headtail_stripes(
+                get_model_cp_headtail_stripes(getattr(self.config, "model", None))
+            ),
+        ):
             if self.parallelism_context.pp_enabled:
                 return super()._forward_backward_body(
                     microbatch_groups,
@@ -1080,6 +1098,10 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         constants); ``cache_tag=None`` is reserved for ``self.loss_fn``.
         """
         from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
+        from torchtitan.experiments.tpu.distributed.cp_attention import (
+            get_model_cp_headtail_stripes,
+            set_cp_headtail_stripes,
+        )
         from torchtitan.protocols.model import BaseModel
 
         if loss_fn is not None and cache_tag is None:
@@ -1106,6 +1128,9 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         with (
             set_unflatten_seq_len(self.config.training.max_context_length),
             self.parallelism_context.activate_spmd(),
+            set_cp_headtail_stripes(
+                get_model_cp_headtail_stripes(getattr(self.config, "model", None))
+            ),
         ):
             inputs, labels, extra_kwargs = cast(BaseModel, model).preprocess_inputs(
                 input_dict,

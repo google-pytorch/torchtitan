@@ -254,7 +254,9 @@ def replace_gathers_with_carries(
     with graph.inserting_before(after_carries):
         for i, weight in enumerate(weights):
             carry = graph.placeholder(f"prefetched_weight_{i}")
-            carry.meta = {**weight.meta}
+            # Only the value: the gather's checkpoint and scan tags describe
+            # a computed node, not a loop input (see `copy_chain`).
+            carry.meta = {"val": weight.meta["val"]}
             weight.replace_all_uses_with(carry)
     # Nodes the old gathers share with live ones (the row index view) still
     # have users and stay.
@@ -340,8 +342,16 @@ def _gather_next_weights(
     chains: list[list[fx.Node]],
 ) -> list[fx.Node]:
     """Gathers row - 1's weights at the end of the body: the next carries."""
-    # The new nodes carry the same annotations as the index's own reader.
-    row_custom = next(iter(row.users)).meta.get("custom")
+    # The new nodes carry the annotations of an index reader in the reverse
+    # scan; another reader may come from an earlier pass, without them.
+    row_custom = next(
+        (
+            user.meta["custom"]
+            for user in row.users
+            if _SCAN_REVERSE_ANNOTATION in (user.meta.get("custom") or {})
+        ),
+        None,
+    )
     with graph.inserting_before(graph.output_node()):
         next_row = row
         for op, arg in (

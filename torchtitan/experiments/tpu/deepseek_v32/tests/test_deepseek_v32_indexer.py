@@ -419,5 +419,257 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     )
 
 
+  def test_pallas_flag_validation(self):
+    with self.assertRaisesRegex(ValueError, "sparse_attention='mla'"):
+      dataclasses.replace(
+          self.attention_config, sparse_attention="reference", use_pallas_kl_bwd=True
+      ).build()
+    with self.assertRaisesRegex(ValueError, "indexer_loss.sparse=True"):
+      dataclasses.replace(
+          self.attention_config,
+          sparse_attention="mla",
+          indexer_loss=IndexerLoss.Config(coeff=1e-4, sparse=False, log_metric=False),
+          use_pallas_kl_bwd=True,
+      ).build()
+    with self.assertRaisesRegex(ValueError, "log_metric=False"):
+      dataclasses.replace(
+          self.attention_config,
+          sparse_attention="mla",
+          indexer_loss=IndexerLoss.Config(coeff=1e-4, sparse=True, log_metric=True),
+          use_pallas_kl_bwd=True,
+      ).build()
+    with self.assertRaisesRegex(ValueError, "sparse_attention='mla'"):
+      dataclasses.replace(
+          self.attention_config,
+          sparse_attention="reference",
+          use_pallas_mask_bits_indexer=True,
+      ).build()
+    with self.assertRaisesRegex(ValueError, "use_pallas_kl_bwd=True"):
+      dataclasses.replace(
+          self.attention_config,
+          sparse_attention="mla",
+          indexer_loss=IndexerLoss.Config(coeff=1e-4, sparse=True, log_metric=False),
+          use_pallas_kl_bwd=False,
+          use_pallas_mask_bits_indexer=True,
+      ).build()
+    # No-KL mode with use_pallas_mask_bits_indexer=True is valid.
+    attn_no_kl = dataclasses.replace(
+        self.attention_config,
+        sparse_attention="mla",
+        indexer_loss=None,
+        use_pallas_kl_bwd=False,
+        use_pallas_mask_bits_indexer=True,
+    ).build()
+    self.assertTrue(attn_no_kl.use_pallas_mask_bits_indexer)
+
+  def test_mask_bits_indexer_unsupported_shape_logs_warning_and_falls_back(self):
+    from unittest import mock  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.deepseek_v32 import model as idx_mod  # pylint: disable=g-import-not-at-top
+
+    attn = dataclasses.replace(
+        self.attention_config,
+        sparse_attention="mla",
+        indexer_loss=None,
+        use_pallas_mask_bits_indexer=True,
+    ).build()
+    b, s = 1, 32  # S=32 > topk=16 (sparse) but not a multiple of 128 -> fallback
+    x = torch.randn(b * s, self.attention_config.dim)
+    q_latent = torch.randn(b * s, self.attention_config.q_lora_rank)
+    fake_q = torch.randn(b, s, self.attention_config.n_heads * (128 + 64))
+    fake_kv = torch.randn(b, s, self.attention_config.n_heads * (128 + 128))
+    fake_k_pe = torch.randn(b, s, 64)
+    fake_cos = torch.ones(b, s, 64)
+    fake_sin = torch.zeros(b, s, 64)
+    fake_seg = torch.zeros(b, s, dtype=torch.int32)
+    fake_out = torch.zeros(b, s, self.attention_config.n_heads * 128)
+    with (
+        mock.patch.object(
+            idx_mod,
+            "mla_kernel_inputs",
+            return_value=(fake_q, fake_kv, fake_k_pe, fake_cos, fake_sin, fake_seg),
+        ),
+        mock.patch(
+            "torchtitan.experiments.tpu.kernels.mla_attention.pack_mask_bits",
+            return_value=torch.zeros(b, s, 128, dtype=torch.int32),
+        ) as mock_pack,
+        mock.patch(
+            "torchtitan.experiments.tpu.kernels.mla_attention.mla_attention",
+            return_value=fake_out,
+        ),
+        self.assertLogs(idx_mod.logger, level="WARNING") as cm,
+    ):
+      out = attn._mla_attention(x, q_latent, None, None, None, sparse=True)
+    self.assertEqual(out.shape, fake_out.shape)
+    mock_pack.assert_called_once()
+    self.assertTrue(any("falling back to XLA bit-search" in m for m in cm.output))
+
+  def test_indexer_loss_log_metric_false_is_scan_safe(self):
+    from torchtitan.experiments.tpu.deepseek_v32.model import _ScaleGradByDenom  # pylint: disable=g-import-not-at-top
+    from torchtitan.models.common.aux_loss import AuxLoss, _zero_aux_losses  # pylint: disable=g-import-not-at-top
+
+    before_counts = dict(AuxLoss._group_counts)
+    loss = IndexerLoss(IndexerLoss.Config(coeff=1e-4, sparse=True, log_metric=False))
+    self.assertNotIn("instance_acc", loss._buffers)
+    self.assertEqual(dict(AuxLoss._group_counts), before_counts)
+    # Pre-hook must succeed on unlogged IndexerLoss without raising.
+    _zero_aux_losses([loss])
+
+    # Verify _ScaleGradByDenom divides backward gradient by denom accurately.
+    x = torch.randn(4, 8, requires_grad=True)
+    denom = torch.tensor(256.0)
+    y = _ScaleGradByDenom.apply(x, denom)
+    torch.testing.assert_close(y, x)
+    g = torch.randn_like(x)
+    (y * g).sum().backward()
+    torch.testing.assert_close(x.grad, g / 256.0)
+
+  def test_fp8_output_validation(self):
+    with self.assertRaisesRegex(ValueError, "save_output_fp8=True"):
+      dataclasses.replace(
+          self.attention_config,
+          sparse_attention="mla",
+          save_output_fp8=False,
+          fused_output_quant=True,
+      ).build()
+    with self.assertRaisesRegex(ValueError, "sparse_attention='mla'"):
+      dataclasses.replace(
+          self.attention_config,
+          sparse_attention="reference",
+          save_output_fp8=True,
+      ).build()
+    attn = dataclasses.replace(
+        self.attention_config,
+        sparse_attention="mla",
+        save_output_fp8=True,
+        fused_output_quant=True,
+    ).build()
+    self.assertTrue(attn.save_output_fp8)
+    self.assertTrue(attn.fused_output_quant)
+
+  def test_v32_ep16_fp8_recipe_invariants(self):
+    from torchtitan.experiments.tpu.components.remat_regions import (  # pylint: disable=g-import-not-at-top
+        ATTENTION_INDEXER_MASK,
+        ATTENTION_INNER_ATTENTION,
+    )
+    from torchtitan.experiments.tpu.deepseek_v3 import config_registry  # pylint: disable=g-import-not-at-top
+
+    base = config_registry.deepseek_v32_671b_fsdp_scan_4x8x8_mla_kl_pallas()
+    base_attn = base.model.layers[0].attention
+    self.assertFalse(base_attn.save_output_fp8)
+    self.assertEqual(base.compile.save_regions, (ATTENTION_INDEXER_MASK,))
+    self.assertNotIn("TT_SCAN_MOE_PIPELINE", base.env_vars)
+
+    ep16 = config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_fp8_experts_mla_pallas_kl()
+    ep16_attn = ep16.model.layers[0].attention
+    self.assertTrue(ep16_attn.save_output_fp8)
+    self.assertTrue(ep16_attn.fused_output_quant)
+    self.assertEqual(
+        ep16.compile.save_regions,
+        (ATTENTION_INDEXER_MASK, ATTENTION_INNER_ATTENTION),
+    )
+    self.assertEqual(
+        ep16.compile.scan_offload,
+        ("layer_input", ATTENTION_INNER_ATTENTION),
+    )
+    self.assertEqual(ep16.compile.scan_offload_min_bytes, 2 * 1024**3)
+    self.assertTrue(ep16.compile.scan_expert_all_gathers_under_attn)
+    self.assertTrue(ep16.compile.scan_expert_all_gathers_under_attn_bwd)
+    self.assertEqual(ep16.env_vars["TT_SCAN_MOE_PIPELINE"], "3")
+    self.assertEqual(ep16.tpu_config.ep_token_chunks, 1)
+    self.assertTrue(ep16.tpu_config.ep_quantize_token_all_gather)
+    self.assertTrue(ep16.tpu_config.ep_pack_routing_all_gather)
+    self.assertTrue(ep16.tpu_config.ep_scale_before_down_proj)
+    self.assertTrue(ep16.tpu_config.ep_roe_sorted_row_scales)
+    self.assertTrue(ep16.tpu_config.ep_router_vpu_gather)
+    self.assertEqual(ep16.compile.optimizer_compile, "in_graph")
+    self.assertEqual(ep16.compile.scan_bucket_reduce_scatter_max_input_bytes, 16 * 1024**2)
+    self.assertEqual(ep16.compile.scan_bucket_all_gather_max_output_bytes, 16 * 1024**2)
+    self.assertEqual(ep16.compile.dual_sc_collectives.ep_group_size, 16)
+    self.assertEqual(ep16.compile.dual_sc_collectives.fsdp_group_sizes, (32, 512))
+    self.assertEqual(ep16.compile.dual_sc_collectives.pin_ops, ("ag", "ep_rs"))
+    self.assertTrue(ep16.compile.dual_sc_collectives.offload_small_ep_rs)
+    self.assertEqual(ep16.libtpu_init_flags["xla_tpu_enable_ici_ag_pipelining"], "true")
+    from torchtitan.quantization.float8 import Float8Linear  # pylint: disable=g-import-not-at-top
+    self.assertIsInstance(ep16_attn.wq_b, Float8Linear.Config)
+    self.assertIsInstance(ep16_attn.wkv_b, Float8Linear.Config)
+    self.assertNotIsInstance(ep16_attn.indexer.wq_b, Float8Linear.Config)
+    self.assertNotIsInstance(ep16.model.lm_head, Float8Linear.Config)
+
+    ep8 = config_registry.deepseek_v32_671b_fsdp_scan_ep8_4x8x8_fp8_experts_mla_pallas_kl()
+    self.assertEqual(ep8.parallelism.expert_parallel_degree, 8)
+    self.assertEqual(ep8.parallelism.tpu_topo_mesh_shape, (64, 8))
+    self.assertEqual(ep8.compile.dual_sc_collectives.ep_group_size, 8)
+    self.assertEqual(ep8.compile.dual_sc_collectives.fsdp_group_sizes, (64, 512))
+    self.assertIsInstance(ep8.model.layers[0].attention.wkv_b, Float8Linear.Config)
+    self.assertNotIsInstance(ep8.model.lm_head, Float8Linear.Config)
+
+    proxy = config_registry.deepseek_v32_671b_proxy_scan_ep4_fp8_experts_mla_pallas_kl()
+    self.assertEqual(proxy.compile.dual_sc_collectives.ep_group_size, 4)
+    self.assertEqual(proxy.compile.dual_sc_collectives.fsdp_group_sizes, (2, 8))
+    self.assertEqual(proxy.parallelism.expert_parallel_degree, 4)
+    self.assertTrue(proxy.model.layers[0].attention.save_output_fp8)
+    self.assertTrue(proxy.model.layers[0].attention.fused_output_quant)
+    self.assertEqual(
+        proxy.compile.scan_offload,
+        ("layer_input", ATTENTION_INNER_ATTENTION),
+    )
+
+
+  def test_exact_cossin_rope_gate_under_simple_fsdp_and_compile(self):
+    from torchtitan.experiments.tpu.deepseek_v32.model import (  # pylint: disable=g-import-not-at-top
+        _is_exact_cossin_rope,
+    )
+    from torchtitan.experiments.tpu.overrides.bf16_rope import (  # pylint: disable=g-import-not-at-top
+        TpuActivationDtypeCosSinRoPE,
+    )
+    from torchtitan.experiments.tpu.overrides.real_rope import (  # pylint: disable=g-import-not-at-top
+        TpuRealArithmeticComplexRoPE,
+    )
+    from torchtitan.models.common.rope import CosSinRoPE  # pylint: disable=g-import-not-at-top
+
+    def _wrap_simple_fsdp(mod: torch.nn.Module) -> torch.nn.Module:
+      mod.__class__ = type(f"SimpleFSDP{mod.__class__.__name__}_0", (mod.__class__,), {})
+      return mod
+
+    class _CustomCacheCosSinRoPE(CosSinRoPE):
+      @dataclasses.dataclass(kw_only=True, slots=True)
+      class Config(CosSinRoPE.Config):
+        pass
+
+      def _reshape_cache(self, x, positions=None):
+        return super()._reshape_cache(x, positions)
+
+    cossin = CosSinRoPE.Config(dim=64, max_context_length=128).build()
+    cossin_fsdp = _wrap_simple_fsdp(CosSinRoPE.Config(dim=64, max_context_length=128).build())
+    bf16_cossin = TpuActivationDtypeCosSinRoPE.Config(dim=64, max_context_length=128).build()
+    bf16_cossin_fsdp = _wrap_simple_fsdp(
+        TpuActivationDtypeCosSinRoPE.Config(dim=64, max_context_length=128).build()
+    )
+    custom_cache = _CustomCacheCosSinRoPE.Config(dim=64, max_context_length=128).build()
+    real_cplx = TpuRealArithmeticComplexRoPE.Config(dim=64, max_context_length=128).build()
+
+    self.assertTrue(_is_exact_cossin_rope(cossin))
+    self.assertTrue(_is_exact_cossin_rope(cossin_fsdp))
+    self.assertFalse(_is_exact_cossin_rope(bf16_cossin))
+    self.assertFalse(_is_exact_cossin_rope(bf16_cossin_fsdp))
+    self.assertFalse(_is_exact_cossin_rope(custom_cache))
+    self.assertFalse(_is_exact_cossin_rope(real_cplx))
+
+    class _Probe(torch.nn.Module):
+      def __init__(self, r_cs, r_bf):
+        super().__init__()
+        self.r_cs = r_cs
+        self.r_bf = r_bf
+
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        code = (10 if _is_exact_cossin_rope(self.r_cs) else 0) + (
+            100 if _is_exact_cossin_rope(self.r_bf) else 0
+        )
+        return x + code
+
+    probe = _Probe(cossin_fsdp, bf16_cossin_fsdp)
+    self.assertEqual(int(torch.compile(probe, backend="eager")(torch.zeros(1)).item()), 10)
+
+
 if __name__ == "__main__":
   absltest.main()

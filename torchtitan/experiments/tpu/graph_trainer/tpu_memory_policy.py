@@ -183,7 +183,7 @@ ROUTING_REGION = SaveRegion(name=MOE_ROUTING, select=select_routing)
 # ``pallas::mla_splash_attn_fwd_fp8_output`` when o is kept in e4m3.
 _SPLASH_FORWARD_OP_NAME = re.compile(
     r"pallas::(?:splash_attn_fwd_[0-9a-f]{16}|tokamax_splash_attn_fwd"
-    r"|mla_splash_attn_fwd(?:_fp8_output)?)"
+    r"|mla_splash_attn_fwd(?:_fp8_output)?|mla_sparse_expanded_joint_fwd)"
 )
 
 

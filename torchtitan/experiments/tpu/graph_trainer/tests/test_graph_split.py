@@ -1307,6 +1307,21 @@ class GraphSplitTest(absltest.TestCase):
     self.assertEqual(post.args[0], outputs[0])
     self.assertEqual(moe_bwd.args[1], outputs[1])
 
+    # Verify V3.2 joint KL backward ops are also recognized as backward anchors.
+    for op_name, expected in (
+        ("pallas::mla_sparse_expanded_joint_kl_bwd", True),
+        ("pallas::mla_sparse_expanded_joint_kl_bwd_fp8_output", True),
+        ("pallas::mla_sparse_expanded_joint_fwd", False),
+        ("pallas::mla_sparse_expanded_joint_output", False),
+    ):
+      fake_op = mock.Mock(spec=torch._ops.OpOverload)
+      fake_op.name.return_value = op_name
+      self.assertEqual(
+          under_splash_lib._is_splash_backward_op(fake_op),
+          expected,
+          msg=op_name,
+      )
+
   def test_scan_expert_all_gathers_under_attn_fp8_min_bytes_and_skips_dead_bf16(
       self,
   ):

@@ -355,9 +355,9 @@ def _is_gdn_backward_op(target: object) -> bool:
 
 def _is_splash_backward_op(target: object) -> bool:
     """Whether ``target`` is a Tokamax/Pallas Splash attention backward op."""
-    return (
-        isinstance(target, torch._ops.OpOverload)
-        and "splash_attn_bwd" in target.name()
+    return isinstance(target, torch._ops.OpOverload) and (
+        "splash_attn_bwd" in target.name()
+        or "mla_sparse_expanded_joint_kl_bwd" in target.name()
     )
 
 

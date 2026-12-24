@@ -36,6 +36,14 @@ class ParallelismConfig:
     retain their 1-D ``topology_aware_mesh`` rank order unless enabled.
     """
 
+    tpu_topo_mesh_shape: tuple[int, ...] | None = None
+    """
+    Optional explicit logical shape passed to ``torch.tpu.topology_aware_mesh``
+    when ``enable_tpu_topo_mesh=True`` (reshaped back to ``(world_size,)`` before
+    unflattening into dense/sparse submeshes). Its product must equal ``world_size``.
+    Takes precedence over ``enable_tpu_ep_topo_mesh`` when set.
+    """
+
     enable_min_cost_redistribute: bool = False
     """
     Whether to use DTensor's min-cost (graph-based, Dijkstra) redistribution

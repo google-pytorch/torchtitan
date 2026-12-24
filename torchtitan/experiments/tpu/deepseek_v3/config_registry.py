@@ -34,6 +34,7 @@ from torchtitan.experiments.tpu.components.grouped_experts import (
 from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
 from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INDEXER_MASK,
+    ATTENTION_INNER_ATTENTION,
 )
 from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
@@ -47,8 +48,11 @@ from torchtitan.experiments.tpu.deepseek_v3.mla_attention import (
 )
 from torchtitan.experiments.tpu.deepseek_v32 import with_indexer
 from torchtitan.experiments.tpu.graph_trainer.config import (
+    DualScPinOp,
+    DualSparseCoreConfig,
     GraphSplitterConfig,
     TpuGraphTrainerCompileConfig,
+    TpuGraphTrainerOptimizerCompileMode,
 )
 from torchtitan.experiments.tpu.graph_trainer.deepseek_v3 import (
     TpuGraphTrainerDeepSeekV3Model,
@@ -1033,3 +1037,388 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_fp8_experts() -> (
       ep_transport="ring_of_experts",
       scale_before_down_proj=True,
   )
+
+
+
+def _add_v32_pallas_short_ctx(
+    config: TpuGraphTrainer.Config,
+    *,
+    seq_len: int = 4096,
+    enable_kl: bool = True,
+    use_pallas_kl_bwd: bool = True,
+    use_pallas_mask_bits_indexer: bool = False,
+    save_output_fp8: bool = False,
+    fused_output_quant: bool = False,
+) -> None:
+  """Configures DeepSeek-V3.2 short-context (4K/8K) with 2D Pallas KL."""
+  from torchtitan.experiments.tpu.deepseek_v32 import IndexerLoss  # pylint: disable=g-import-not-at-top
+  from torchtitan.models.common.rope import ComplexRoPE, CosSinRoPE  # pylint: disable=g-import-not-at-top
+
+  model_config = cast(DeepSeekV3Model.Config, config.model)
+  config.training.max_context_length = seq_len
+  for _, rope, _, _ in model_config.traverse(ComplexRoPE.Config):
+    rope.max_context_length = max(rope.max_context_length, seq_len)
+  indexer_loss = (
+      IndexerLoss.Config(coeff=1e-4, sparse=True, log_metric=False)
+      if enable_kl
+      else None
+  )
+  with_indexer(
+      model_config,
+      sparse_attention="mla",
+      threshold_search="bits",
+      indexer_loss=indexer_loss,
+      use_pallas_kl_bwd=enable_kl and use_pallas_kl_bwd,
+      use_pallas_mask_bits_indexer=use_pallas_mask_bits_indexer,
+      save_output_fp8=save_output_fp8,
+      fused_output_quant=fused_output_quant,
+  )
+  for _, rope, _, _ in model_config.traverse(CosSinRoPE.Config):
+    rope.max_context_length = max(rope.max_context_length, seq_len)
+  config.compile.memory_policy = "tpu_selective_and_offload"
+  config.compile.save_regions = (
+      (ATTENTION_INDEXER_MASK, ATTENTION_INNER_ATTENTION)
+      if save_output_fp8
+      else (ATTENTION_INDEXER_MASK,)
+  )
+
+
+def deepseek_v32_671b_fsdp_scan_4x8x8_mla_kl_xla() -> TpuGraphTrainer.Config:
+  """61L 4K DeepSeek-V3.2 + XLA KL baseline (scan-compatible, log_metric=False)."""
+  config = deepseek_v3_671b_fsdp_scan_4x8x8()
+  _add_v32_pallas_short_ctx(
+      config, seq_len=4096, enable_kl=True, use_pallas_kl_bwd=False,
+  )
+  return config
+
+
+def deepseek_v32_671b_fsdp_scan_4x8x8_mla_kl_pallas() -> TpuGraphTrainer.Config:
+  """61L 4K DeepSeek-V3.2 + pure-TC mask_bits indexer + 2D Pallas KL backward."""
+  config = deepseek_v3_671b_fsdp_scan_4x8x8()
+  _add_v32_pallas_short_ctx(
+      config,
+      seq_len=4096,
+      enable_kl=True,
+      use_pallas_kl_bwd=True,
+      use_pallas_mask_bits_indexer=True,
+  )
+  return config
+
+
+def deepseek_v32_671b_fsdp_scan_4x8x8_8k_mla_kl_xla() -> TpuGraphTrainer.Config:
+  """61L 8K DeepSeek-V3.2 + XLA KL baseline (B=4/rank, scan-compatible)."""
+  config = deepseek_v3_671b_fsdp_scan_4x8x8()
+  _add_v32_pallas_short_ctx(
+      config, seq_len=8192, enable_kl=True, use_pallas_kl_bwd=False,
+  )
+  return config
+
+
+def deepseek_v32_671b_fsdp_scan_4x8x8_8k_mla_kl_pallas() -> TpuGraphTrainer.Config:
+  """61L 8K DeepSeek-V3.2 + pure-TC mask_bits indexer + 2D Pallas KL backward."""
+  config = deepseek_v3_671b_fsdp_scan_4x8x8()
+  _add_v32_pallas_short_ctx(
+      config,
+      seq_len=8192,
+      enable_kl=True,
+      use_pallas_kl_bwd=True,
+      use_pallas_mask_bits_indexer=True,
+  )
+  return config
+
+
+def deepseek_v32_671b_proxy_4k_mla_kl_pallas() -> TpuGraphTrainer.Config:
+  """4L 8-rank TPU7x 4K DeepSeek-V3.2 + pure-TC mask_bits + 2D Pallas KL proxy."""
+  config = _deepseek_v3_671b_fsdp(num_moe_layers=3, num_experts=32, seqs_per_rank=8)
+  _scale_to_tpu7x_slice(config, num_ranks=8)
+  _scan_dense_then_moe_layers(config)
+  _add_v32_pallas_short_ctx(
+      config,
+      seq_len=4096,
+      enable_kl=True,
+      use_pallas_kl_bwd=True,
+      use_pallas_mask_bits_indexer=True,
+  )
+  return config
+
+
+def deepseek_v32_671b_proxy_8k_mla_kl_pallas() -> TpuGraphTrainer.Config:
+  """4L 8-rank TPU7x 8K DeepSeek-V3.2 + pure-TC mask_bits + 2D Pallas KL proxy."""
+  config = _deepseek_v3_671b_fsdp(num_moe_layers=3, num_experts=32, seqs_per_rank=4)
+  config.training.num_tokens_per_microbatch_per_dp_rank = 4 * 8192
+  _scale_to_tpu7x_slice(config, num_ranks=8)
+  _scan_dense_then_moe_layers(config)
+  _add_v32_pallas_short_ctx(
+      config,
+      seq_len=8192,
+      enable_kl=True,
+      use_pallas_kl_bwd=True,
+      use_pallas_mask_bits_indexer=True,
+  )
+  return config
+
+
+def _apply_v32_p4_sys_tuning(
+    config: TpuGraphTrainer.Config,
+    *,
+    ep_degree: int,
+    fsdp_group_sizes: tuple[int, ...],
+    enable_dual_sc: bool,
+    enable_layer_scheduler_bwd_tuning: bool = False,
+    optimizer_compile: TpuGraphTrainerOptimizerCompileMode = "in_graph",
+    dual_sc_pin_ops: tuple[DualScPinOp, ...] = ("ag", "ep_rs"),
+    dual_sc_offload_small_ep_rs: bool = True,
+    disable_pipeline_memory_host_transfers: bool = False,
+    enable_ici_ag_pipelining: bool = True,
+) -> None:
+  """Applies in-tree high-yield EP/scan/Dual-SC/bucketing/XLA switches.
+
+  Mirrors the verified switches in ``qwen3_8/config_registry.py`` plus
+  ``ep_quantize_token_all_gather`` (FP8 RoE token all-gather),
+  ``ep_roe_sorted_row_scales``, and ``ep_router_vpu_gather`` while preserving
+  DeepSeek-V3's ``ep_capacity_factor=2.0`` and ``fused_opt_states_bf16``.
+
+  Absorbed SparseMLA CP recipes pass ``optimizer_compile="eager"``,
+  ``fsdp_group_sizes=(efsdp,)``, ``dual_sc_pin_ops=("ag",)``,
+  ``dual_sc_offload_small_ep_rs=False``, and
+  ``disable_pipeline_memory_host_transfers=True``: 61L TPU7x 4x8x8 OFAT
+  isolation showed ``in_graph`` (+4.35 GiB / +0.24 s measured) and 512-way
+  ``sc1_ag`` + ``ep_rs`` pinning (+4.31 GiB / +0.37 s [derived, additive]
+  residual; crashes standalone without scan bucketing) regress alongside custom
+  Pallas SparseCore gather/scatter kernels, and disabling host-transfer pipelining
+  avoids the libtpu 0.0.51 ``HostOffloadLegalize`` S(5) DUS layout abort on
+  3-layer scans (and b/582971646).
+  """
+  assert config.model is not None
+  tpu = config.tpu_config
+  tpu.ep_token_chunks = 1
+  tpu.ep_overflow_mode = "drop"
+  tpu.ep_pack_routing_all_gather = True
+  tpu.ep_scale_before_down_proj = True
+  tpu.ep_roe_sorted_row_scales = True
+  tpu.ep_router_vpu_gather = True
+  tpu.ep_quantize_token_all_gather = True
+  for _, moe, _, _ in config.model.traverse(MoE.Config):
+    moe.skip_padding_tokens = False
+  for _, dispatcher, _, _ in config.model.traverse(
+      TpuAllToAllTokenDispatcher.Config
+  ):
+    dispatcher.ep_overflow_mode = "drop"
+    dispatcher.fuse_route_score_backward = False
+  for _, routed, _, _ in config.model.traverse(TpuRoutedExperts.Config):
+    routed.scale_before_down_proj = True
+    routed.pack_routing_all_gather = True
+
+  config.compile.scan_bucket_reduce_scatter_max_input_bytes = 16 * 1024**2
+  config.compile.scan_bucket_reduce_scatter_max_bucket_bytes = 64 * 1024**2
+  config.compile.scan_bucket_all_gather_max_output_bytes = 16 * 1024**2
+  config.compile.scan_bucket_all_gather_max_bucket_bytes = 64 * 1024**2
+  config.compile.optimizer_compile = optimizer_compile
+  if optimizer_compile == "in_graph":
+    config.compile.compile_grad_norm = False
+
+  if enable_dual_sc:
+    config.compile.dual_sc_collectives = DualSparseCoreConfig(
+        enabled=True,
+        pin_ops=dual_sc_pin_ops,
+        ep_group_size=ep_degree,
+        fsdp_group_sizes=fsdp_group_sizes,
+        only_bf16=False,
+        min_bytes=1024**2,
+        offload_small_ep_rs=dual_sc_offload_small_ep_rs,
+    )
+
+  config.env_vars = tpu_flags.merge_flags(
+      config.env_vars,
+      {
+          "TT_SCAN_MOE_PIPELINE": "3",
+          "TT_SCAN_MOE_PIPELINE_BARRIERS": "2",
+          "TT_SCAN_NATIVE_AG_DIM": "1",
+      },
+  )
+
+  extra_xla: dict[str, tpu_flags.FlagValue] = {
+      "xla_latency_hiding_scheduler_rerun": "2",
+      "xla_tpu_use_single_sparse_core_for_all_gather_offload": "true",
+      "xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes": "16384",
+      "xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes": "16384",
+      "xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes": "256",
+      "xla_tpu_scheduler_percent_shared_memory_limit": "102",
+      "xla_jf_rematerialization_percent_shared_memory_limit": "92",
+  }
+  if enable_layer_scheduler_bwd_tuning:
+    extra_xla["xla_tpu_layer_scheduler_min_compute_latency_for_backward_pass"] = (
+        25000000
+    )
+  if disable_pipeline_memory_host_transfers:
+    extra_xla["xla_tpu_pipeline_memory_host_transfers"] = "false"
+  flag_bundles: list[tpu_flags.FlagMap] = [
+      config.libtpu_init_flags,
+      tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES,
+  ]
+  if enable_ici_ag_pipelining:
+    flag_bundles.append(tpu_flags.ICI_AG_PIPELINING)
+  flag_bundles.append(extra_xla)
+  config.libtpu_init_flags = tpu_flags.merge_flags(*flag_bundles)
+
+
+def _with_v32_rowwise_fp8_linears(
+    config: TpuGraphTrainer.Config,
+    *,
+    absorbed: bool,
+) -> None:
+  """Converts V3.2 dense projections to rowwise torchao ``Float8Linear``.
+
+  Keeps ``router.gate``, ``lm_head``, and ``indexer.*`` in BF16 (plus ``wkv_b``
+  on Absorbed long-context recipes, where ``DeepSeekV32Attention`` slices
+  ``self.wkv_b.weight`` directly into ``w_uk`` / ``w_uv``).
+  """
+  assert config.model is not None
+  from torchtitan.experiments.tpu.components.float8_converter import (  # pylint: disable=g-import-not-at-top
+      TpuFloat8LinearConverter,
+  )
+
+  filter_fqns = (
+      ["router.gate", "lm_head", "indexer", "wkv_b"]
+      if absorbed
+      else ["router.gate", "lm_head", "indexer"]
+  )
+  converter = TpuFloat8LinearConverter.Config(
+      recipe_name="rowwise",
+      filter_fqns=filter_fqns,
+  ).build()
+  config.model = converter.convert(config.model)
+
+
+def _with_v32_ep_scan_fp8_stack(
+    config: TpuGraphTrainer.Config,
+    *,
+    ep_degree: int,
+    fsdp_group_sizes: tuple[int, ...],
+    expert_ag_min_bytes: int,
+    enable_dual_sc: bool,
+    save_output_fp8: bool = False,
+    fused_output_quant: bool = False,
+    enable_fp8_linears: bool = True,
+) -> TpuGraphTrainer.Config:
+  """Applies main+#394 EP/scan/FP8/Dual-SC/pipeline/bucketing levers + V3.2 Pallas KL.
+
+  Matches ``deepseek_v3_671b_fsdp_scan_ep16_4x8x8`` (BF16 reduce/opt states,
+  SC collective offload flags, ``DEFER_AND_FUSE``, 3D RoE tokens) plus
+  ``qwen3_8``'s full Dual-SC/bucketing/in-graph opt/MAXTEXT SC/ICI AG pipelining
+  and FP8 RoE token all-gather on top of FP8 routed experts, V3.2 pure-TC
+  ``mask_bits``, and 2D Pallas KL backward.
+  """
+  assert config.model is not None
+  config.training.mixed_precision_reduce = "bfloat16"
+  config.optim.optimizer.implementation = "fused_opt_states_bf16"
+  tpu = config.tpu_config
+  if not tpu.eager_mode:
+    tpu.eager_mode = "DEFER_AND_FUSE"
+  tpu.ep_transport = "ring_of_experts"
+  tpu.ep_capacity_factor = 2.0
+  tpu.log_required_ep_capacity_factor = True
+  tpu.ep_roe_3d_tokens = True
+  tpu.ep_chunk_dw_fp32 = False
+  config.compile.scan_expert_all_gathers_under_attn = True
+  config.compile.scan_expert_all_gathers_under_attn_bwd = True
+  config.compile.scan_expert_all_gathers_under_attn_min_bytes = (
+      expert_ag_min_bytes
+  )
+  config.libtpu_init_flags = tpu_flags.merge_flags(
+      config.libtpu_init_flags,
+      tpu_flags.SPARSECORE_COLLECTIVE_OFFLOAD,
+      tpu_flags.SPARSECORE_REDUCE_SCATTER_V2,
+      tpu_flags.LAYER_SCHEDULER_FOR_DEPENDENT_COLLECTIVES,
+      tpu_flags.EP_GATHER_COPY_ON_TENSORCORE,
+      xla_tpu_offload_gather_to_sparsecore=tpu_flags.REMOVE,
+  )
+  _apply_v32_p4_sys_tuning(
+      config,
+      ep_degree=ep_degree,
+      fsdp_group_sizes=fsdp_group_sizes,
+      enable_dual_sc=enable_dual_sc,
+      enable_layer_scheduler_bwd_tuning=True,
+  )
+  _add_v32_pallas_short_ctx(
+      config,
+      seq_len=4096,
+      enable_kl=True,
+      use_pallas_kl_bwd=True,
+      use_pallas_mask_bits_indexer=True,
+      save_output_fp8=save_output_fp8,
+      fused_output_quant=fused_output_quant,
+  )
+  if enable_fp8_linears:
+    _with_v32_rowwise_fp8_linears(config, absorbed=False)
+  return config
+
+
+def deepseek_v32_671b_fsdp_scan_ep16_4x8x8_fp8_experts_mla_pallas_kl() -> (
+    TpuGraphTrainer.Config
+):
+  """61L 4K DeepSeek-V3.2 on TPU7x 4x8x8: EP=16 FP8 experts + P4 sys + zero-remat + 2D Pallas KL."""
+  config = deepseek_v3_671b_fsdp_scan_ep16_4x8x8_fp8_experts()
+  config = _with_v32_ep_scan_fp8_stack(
+      config,
+      ep_degree=16,
+      fsdp_group_sizes=(32, 512),
+      expert_ag_min_bytes=384 * 1024**2,
+      enable_dual_sc=True,
+      save_output_fp8=True,
+      fused_output_quant=True,
+  )
+  config.compile.scan_offload = ("layer_input", ATTENTION_INNER_ATTENTION)
+  config.compile.scan_offload_min_bytes = 2 * 1024**3
+  return config
+
+
+def deepseek_v32_671b_fsdp_scan_ep8_4x8x8_fp8_experts_mla_pallas_kl() -> (
+    TpuGraphTrainer.Config
+):
+  """61L 4K DeepSeek-V3.2 on TPU7x 4x8x8: EP=8 (eFSDP=64) + (64, 8) zero-stride torus + rowwise FP8."""
+  config = deepseek_v3_671b_fsdp_scan_ep8_4x8x8_fp8_experts()
+  config.parallelism.tpu_topo_mesh_shape = (64, 8)
+  config = _with_v32_ep_scan_fp8_stack(
+      config,
+      ep_degree=8,
+      fsdp_group_sizes=(64, 512),
+      expert_ag_min_bytes=384 * 1024**2,
+      enable_dual_sc=True,
+      save_output_fp8=True,
+      fused_output_quant=True,
+  )
+  config.compile.scan_offload = ("layer_input", ATTENTION_INNER_ATTENTION)
+  config.compile.scan_offload_min_bytes = 2 * 1024**3
+  return config
+
+
+def deepseek_v32_671b_proxy_scan_ep4_fp8_experts_mla_pallas_kl() -> (
+    TpuGraphTrainer.Config
+):
+  """4L 8-rank TPU7x-only proxy of ``deepseek_v32_671b_fsdp_scan_ep16_4x8x8_fp8_experts_mla_pallas_kl``."""
+  config = _deepseek_v3_671b_fsdp(
+      num_moe_layers=3, num_experts=32, seqs_per_rank=8
+  )
+  _scale_to_tpu7x_slice(config, num_ranks=8)
+  _scan_dense_then_moe_layers(config)
+  _with_fp8_experts(
+      config,
+      fused_lhs_quant=True,
+      w13_tilings=_DSV3_671B_FP8_W13_TILINGS_TPU7X,
+      w2_tilings=_DSV3_671B_FP8_W2_TILINGS_TPU7X,
+  )
+  _with_ep_scan(config, ep_degree=4, ep_transport="ring_of_experts")
+  config = _with_v32_ep_scan_fp8_stack(
+      config,
+      ep_degree=4,
+      fsdp_group_sizes=(2, 8),
+      expert_ag_min_bytes=192 * 1024**2,
+      enable_dual_sc=True,
+      save_output_fp8=True,
+      fused_output_quant=True,
+  )
+  config.compile.scan_offload = ("layer_input", ATTENTION_INNER_ATTENTION)
+  config.compile.scan_offload_min_bytes = 2 * 1024**3
+  return config
+

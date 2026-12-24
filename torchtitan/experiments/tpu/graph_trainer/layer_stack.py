@@ -361,12 +361,19 @@ def _find_pipeline_routed_experts(
     dispatcher = getattr(routed, "token_dispatcher", None)
     if dispatcher is None or getattr(dispatcher, "ep_mesh", None) is None:
         return None
-    # Staged combine helpers do not attach chunked-overflow tail weights.
+    # Staged combine helpers do not attach chunked-overflow tail weights, except
+    # pure-SC/TC mode 3 when the routed experts run the unified chunked TC stage.
     if (
         getattr(dispatcher, "ep_overflow_mode", None) == "chunked"
         and getattr(dispatcher, "ep_capacity_factor", None) is not None
     ):
-        return None
+        supports_chunked_tc = (
+            pure_sc_tc
+            and callable(getattr(routed, "supports_chunked_pure_tc_stage", None))
+            and routed.supports_chunked_pure_tc_stage(h)
+        )
+        if not supports_chunked_tc:
+            return None
     if pure_sc_tc:
         resolve = getattr(dispatcher, "resolve_ep_transport", None)
         if (
@@ -1593,7 +1600,9 @@ class LayerStack:
         flat = drop_i32.reshape(-1, 4)
         self._last_ep_drop_stats_L2 = flat[:, :2]
         self._last_ep_received_L = flat[:, 3]
-        if any(overflow_mask):
+        if overflow_mask and all(overflow_mask):
+            self._last_ep_overflow_L = flat[:, 2]
+        elif any(overflow_mask):
             per_row = drop_i32.reshape(self.n_rows, len(overflow_mask), 4)
             idx = [i for i, is_chunked in enumerate(overflow_mask) if is_chunked]
             self._last_ep_overflow_L = per_row[:, idx, 2].reshape(-1)

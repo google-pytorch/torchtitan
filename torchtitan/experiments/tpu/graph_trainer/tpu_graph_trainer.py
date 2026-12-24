@@ -762,19 +762,14 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         return loss_metrics
 
     def _pop_ep_drop_stat_outputs(self, outputs: Any) -> Any:
-        """Unwraps ``_with_ep_drop_stat_outputs``'s tuple.
+        """Unwraps ``_with_ep_drop_stat_outputs``'s 4-tuple.
 
-        Keeps the stats for logging and returns the step's own outputs.
-        Accepts both the 4-tuple ``(outputs, stats, overflow, received)`` and
-        the legacy 3-tuple ``(outputs, stats, overflow)``.
+        Keeps ``(stats, overflow, received)`` for logging and returns the
+        step's own outputs.
         """
         if not self._ep_drop_stats_enabled:
             return outputs
-        if len(outputs) == 4:
-            outputs, self._ep_drop_stats_L2, overflow, received = outputs
-        else:
-            outputs, self._ep_drop_stats_L2, overflow = outputs
-            received = []
+        outputs, self._ep_drop_stats_L2, overflow, received = outputs
         self._ep_overflow_L = overflow[0] if overflow else None
         self._ep_received_L = received[0] if received else None
         return outputs

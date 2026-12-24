@@ -325,6 +325,9 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
     def roe_compute_routing_with_overflow(*args, **kwargs):
         raise AssertionError("uncapped dispatch has no overflow tail")
 
+    def roe_compute_routing_with_overflow_scores(*args, **kwargs):
+        raise AssertionError("uncapped dispatch has no overflow tail")
+
     def _valid_rows(n, start_count_2):
         return (
             torch.arange(n, device=start_count_2.device) < start_count_2[1]
@@ -449,6 +452,7 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
         roe_gather_out_2d,
         roe_compute_routing,
         roe_compute_routing_with_overflow,
+        roe_compute_routing_with_overflow_scores,
         roe_sort_gather,
         roe_unsort_combine,
         roe_unsort_reduce,

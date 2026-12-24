@@ -300,7 +300,8 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # Model checkpoints load either way.
   scan_segment_lengths: tuple[int, ...] = ()
   # With use_scan_layers: per-layer parameters (e.g.
-  # "moe.routed_experts.inner_experts.w2_EDF") whose gradient reduce-scatter
+  # "moe.routed_experts.inner_experts.w2_EFD" under
+  # use_kernel_native_weight_layout) whose gradient reduce-scatter
   # runs one backward scan step later, under the previous layer's compute, as
   # MaxText Lineage does (experimental/lineage/ops.py:806-815). Costs HBM: the
   # carry holds one layer's unreduced gradient per parameter, and peak HBM rose

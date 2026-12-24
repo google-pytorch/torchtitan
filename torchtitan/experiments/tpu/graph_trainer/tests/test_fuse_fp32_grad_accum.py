@@ -13,6 +13,8 @@
 # limitations under the License.
 """CPU unit tests for `fuse_fp32_grad_accum`."""
 
+import functools
+import logging
 from types import SimpleNamespace
 
 from absl.testing import absltest
@@ -22,7 +24,15 @@ from torch import fx
 from torchtitan.experiments.tpu.graph_trainer.config import (
     TpuGraphTrainerCompileConfig,
 )
-from torchtitan.experiments.tpu.graph_trainer.passes import fuse_fp32_grad_accum as pass_mod
+from torchtitan.experiments.tpu.graph_trainer.passes import (
+    fuse_fp32_grad_accum as pass_mod,
+)
+from torchtitan.experiments.tpu.graph_trainer.passes.bucket_reduce_scatters import (
+    apply_scan_reduce_scatter_bucketing_pass,
+)
+from torchtitan.experiments.tpu.graph_trainer.passes.fuse_tgmm_v2_dw_accum import (
+    apply_fuse_tgmm_v2_dw_accum_pass,
+)
 from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     construct_tpu_transform_passes,
 )
@@ -65,6 +75,22 @@ def _add_view_cast_graph() -> fx.Graph:
   )
   g.output(c)
   return g
+
+
+def _wrap_in_bwd_scan(body_graph: fx.Graph) -> fx.GraphModule:
+  """Wraps ``body_graph`` inside a minimal backward ``higher_order.scan``."""
+  body_gm = fx.GraphModule({}, body_graph)
+  root_g = fx.Graph()
+  get_body = root_g.get_attr("scan_body")
+  init = root_g.placeholder("init")
+  xs = root_g.placeholder("xs")
+  scan = root_g.call_function(
+      torch.ops.higher_order.scan, (get_body, [init], [xs], [])
+  )
+  scan.meta["autograd_backward"] = True
+  root_g.output(scan)
+  root = fx.GraphModule({"scan_body": body_gm}, root_g)
+  return root
 
 
 class FuseFp32GradAccumTest(absltest.TestCase):
@@ -210,7 +236,209 @@ class FuseFp32GradAccumTest(absltest.TestCase):
     self.assertEqual(before_out[39, 2 * 64 + 63].item(), 256.0)
     self.assertEqual(after_out[39, 2 * 64 + 63].item(), 256.75)
 
-  def test_construct_tpu_transform_passes_gates_on_config_flag(self):
+  def test_skips_multi_user_add(self):
+    g = fx.Graph()
+    a = g.placeholder("a")
+    b = g.placeholder("b")
+    meta = torch.empty((4, 8, 16), dtype=torch.bfloat16, device="meta")
+    a.meta["val"] = meta
+    b.meta["val"] = meta
+    s = _make_node(g, torch.ops.aten.add.Tensor, (a, b), meta)
+    c = _make_node(
+        g,
+        torch.ops.aten._to_copy.default,
+        (s,),
+        meta.to(torch.float32),
+        kwargs={"dtype": torch.float32},
+    )
+    g.output((c, s))
+
+    self.assertEqual(pass_mod.fuse_fp32_grad_accum(g, min_numel=1), 0)
+    adds = [nd for nd in g.nodes if nd.target is torch.ops.aten.add.Tensor]
+    self.assertLen(adds, 1)
+    self.assertEqual(adds[0].meta["val"].dtype, torch.bfloat16)
+
+  def test_skips_fp32_and_mixed_dtype_inputs(self):
+    for dtypes in (
+        (torch.float32, torch.float32),
+        (torch.float32, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+    ):
+      with self.subTest(dtypes=dtypes):
+        g = fx.Graph()
+        a = g.placeholder("a")
+        b = g.placeholder("b")
+        a.meta["val"] = torch.empty((4, 8, 16), dtype=dtypes[0], device="meta")
+        b.meta["val"] = torch.empty((4, 8, 16), dtype=dtypes[1], device="meta")
+        s = _make_node(
+            g,
+            torch.ops.aten.add.Tensor,
+            (a, b),
+            torch.empty((4, 8, 16), dtype=torch.float32, device="meta"),
+        )
+        c = _make_node(
+            g,
+            torch.ops.aten._to_copy.default,
+            (s,),
+            torch.empty((4, 8, 16), dtype=torch.float32, device="meta"),
+            kwargs={"dtype": torch.float32},
+        )
+        g.output(c)
+        self.assertEqual(pass_mod.fuse_fp32_grad_accum(g, min_numel=1), 0)
+
+  def test_skips_below_min_numel(self):
+    g = fx.Graph()
+    a = g.placeholder("a")
+    b = g.placeholder("b")
+    meta = torch.empty((8, 16), dtype=torch.bfloat16, device="meta")
+    a.meta["val"] = meta
+    b.meta["val"] = meta
+    s = _make_node(g, torch.ops.aten.add.Tensor, (a, b), meta)
+    c = _make_node(
+        g,
+        torch.ops.aten._to_copy.default,
+        (s,),
+        meta.to(torch.float32),
+        kwargs={"dtype": torch.float32},
+    )
+    g.output(c)
+
+    self.assertEqual(pass_mod.fuse_fp32_grad_accum(g, min_numel=256), 0)
+    adds = [nd for nd in g.nodes if nd.target is torch.ops.aten.add.Tensor]
+    self.assertEqual(adds[0].meta["val"].dtype, torch.bfloat16)
+
+  def test_skips_recomputed_activation_add_feeding_rmsnorm_f32_upcast(self):
+    """A residual ``x + attn_out`` feeding RMSNorm's FP32 upcast must NOT match."""
+    g = fx.Graph()
+    x = g.placeholder("x")
+    attn_out = g.placeholder("attn_out")
+    norm_w = g.placeholder("norm_w")
+    meta_bf16 = torch.empty((16, 64), dtype=torch.bfloat16, device="meta")
+    meta_f32 = torch.empty((16, 64), dtype=torch.float32, device="meta")
+    x.meta["val"] = meta_bf16
+    attn_out.meta["val"] = meta_bf16
+    norm_w.meta["val"] = torch.empty((64,), dtype=torch.bfloat16, device="meta")
+
+    # Single-user residual add feeding RMSNorm's FP32 cast.
+    h = _make_node(g, torch.ops.aten.add.Tensor, (x, attn_out), meta_bf16)
+    h_f32 = _make_node(
+        g,
+        torch.ops.aten._to_copy.default,
+        (h,),
+        meta_f32,
+        kwargs={"dtype": torch.float32},
+    )
+    sq = _make_node(g, torch.ops.aten.mul.Tensor, (h_f32, h_f32), meta_f32)
+    mean = _make_node(
+        g,
+        torch.ops.aten.mean.dim,
+        (sq, [-1], True),
+        torch.empty((16, 1), dtype=torch.float32, device="meta"),
+    )
+    inv_rms = _make_node(
+        g,
+        torch.ops.aten.rsqrt.default,
+        (mean,),
+        torch.empty((16, 1), dtype=torch.float32, device="meta"),
+    )
+    normed = _make_node(g, torch.ops.aten.mul.Tensor, (h_f32, inv_rms), meta_f32)
+    normed_bf16 = _make_node(
+        g,
+        torch.ops.aten._to_copy.default,
+        (normed,),
+        meta_bf16,
+        kwargs={"dtype": torch.bfloat16},
+    )
+    scaled = _make_node(
+        g, torch.ops.aten.mul.Tensor, (normed_bf16, norm_w), meta_bf16
+    )
+    g.output(scaled)
+
+    self.assertEqual(pass_mod.fuse_fp32_grad_accum(g, min_numel=1), 0)
+    adds = [nd for nd in g.nodes if nd.target is torch.ops.aten.add.Tensor]
+    self.assertLen(adds, 1)
+    self.assertEqual(adds[0].meta["val"].dtype, torch.bfloat16)
+
+  def test_rewrites_reduce_scatter_gradient_and_skips_rmsnorm_in_same_graph(
+      self,
+  ):
+    """Mixed backward scan body: rewrites FSDP gradient sum, skips RMSNorm add."""
+    g = fx.Graph()
+    x = g.placeholder("x")
+    attn_out = g.placeholder("attn_out")
+    dw0 = g.placeholder("dw0")
+    dw1 = g.placeholder("dw1")
+    act_bf16 = torch.empty((16, 64), dtype=torch.bfloat16, device="meta")
+    act_f32 = torch.empty((16, 64), dtype=torch.float32, device="meta")
+    dw_bf16 = torch.empty((4, 16, 32), dtype=torch.bfloat16, device="meta")
+    dw_2d_bf16 = torch.empty((64, 32), dtype=torch.bfloat16, device="meta")
+    dw_2d_f32 = torch.empty((64, 32), dtype=torch.float32, device="meta")
+    dw_shard_f32 = torch.empty((32, 32), dtype=torch.float32, device="meta")
+    x.meta["val"] = act_bf16
+    attn_out.meta["val"] = act_bf16
+    dw0.meta["val"] = dw_bf16
+    dw1.meta["val"] = dw_bf16
+
+    # 1. Recomputed activation add feeding RMSNorm (must NOT be rewritten).
+    h = _make_node(g, torch.ops.aten.add.Tensor, (x, attn_out), act_bf16)
+    h_f32 = _make_node(
+        g,
+        torch.ops.aten._to_copy.default,
+        (h,),
+        act_f32,
+        kwargs={"dtype": torch.float32},
+    )
+    sq = _make_node(g, torch.ops.aten.mul.Tensor, (h_f32, h_f32), act_f32)
+
+    # 2. 2-microbatch weight-gradient add feeding view -> cast(f32) -> RS -> wait -> output.
+    dw = _make_node(g, torch.ops.aten.add.Tensor, (dw0, dw1), dw_bf16)
+    dw_v = _make_node(
+        g, torch.ops.aten.view_copy.default, (dw, [64, 32]), dw_2d_bf16
+    )
+    dw_f32 = _make_node(
+        g,
+        torch.ops.aten._to_copy.default,
+        (dw_v,),
+        dw_2d_f32,
+        kwargs={"dtype": torch.float32},
+    )
+    rs = _make_node(
+        g,
+        torch.ops._c10d_functional.reduce_scatter_tensor.default,
+        (dw_f32, "sum", 2, "dp"),
+        dw_shard_f32,
+    )
+    wait = _make_node(
+        g, torch.ops._c10d_functional.wait_tensor.default, (rs,), dw_shard_f32
+    )
+    g.output((sq, wait))
+
+    details: list[str] = []
+    n = pass_mod.fuse_fp32_grad_accum(g, min_numel=1, fused_details=details)
+    g.lint()
+    self.assertEqual(n, 1)
+    self.assertLen(details, 1)
+    self.assertIn("(4, 16, 32)", details[0])
+    adds = [nd for nd in g.nodes if nd.target is torch.ops.aten.add.Tensor]
+    self.assertLen(adds, 2)
+    dtypes = sorted(str(nd.meta["val"].dtype) for nd in adds)
+    self.assertEqual(dtypes, ["torch.bfloat16", "torch.float32"])
+
+  def test_logs_zero_count_when_nothing_matches(self):
+    g = fx.Graph()
+    a = g.placeholder("a")
+    a.meta["val"] = torch.empty((4, 8), dtype=torch.bfloat16, device="meta")
+    g.output(a)
+    root = _wrap_in_bwd_scan(g)
+
+    with self.assertLogs(pass_mod.logger, level=logging.INFO) as cm:
+      pass_mod.apply_scan_fuse_fp32_grad_accum_pass(root, min_numel=1)
+    self.assertTrue(
+        any("Total: fused 0 chain(s) across 1 backward scan(s)" in m for m in cm.output),
+        f"Expected zero-match total log, got: {cm.output}",
+    )
+
+  def test_construct_tpu_transform_passes_gates_and_orders_passes(self):
     traced = SimpleNamespace(num_static_inputs=0)
     cfg_off = SimpleNamespace(
         compile=TpuGraphTrainerCompileConfig(
@@ -221,7 +449,9 @@ class FuseFp32GradAccumTest(absltest.TestCase):
     cfg_on = SimpleNamespace(
         compile=TpuGraphTrainerCompileConfig(
             memory_policy="none",
+            fuse_tgmm_v2_dw_accum=True,
             scan_fuse_fp32_grad_accum=True,
+            scan_bucket_reduce_scatter_max_input_bytes=64 * 1024**2,
         )
     )
     passes_off = construct_tpu_transform_passes(traced, cfg_off)
@@ -230,6 +460,22 @@ class FuseFp32GradAccumTest(absltest.TestCase):
         pass_mod.apply_scan_fuse_fp32_grad_accum_pass, passes_off
     )
     self.assertIn(pass_mod.apply_scan_fuse_fp32_grad_accum_pass, passes_on)
+
+    # Verify ordering: fuse_tgmm_v2_dw_accum -> scan_fuse_fp32_grad_accum ->
+    # bucket_reduce_scatters (so dW13 folds into tgmm_v2 first, and remaining
+    # gradient sums upgrade to FP32 before reduce-scatter bucketing packs them).
+    def _idx(target_fn):
+      for i, p in enumerate(passes_on):
+        fn = p.func if isinstance(p, functools.partial) else p
+        if fn is target_fn:
+          return i
+      self.fail(f"{target_fn} not found in {passes_on}")
+
+    idx_tgmm = _idx(apply_fuse_tgmm_v2_dw_accum_pass)
+    idx_fp32 = _idx(pass_mod.apply_scan_fuse_fp32_grad_accum_pass)
+    idx_bucket = _idx(apply_scan_reduce_scatter_bucketing_pass)
+    self.assertLess(idx_tgmm, idx_fp32)
+    self.assertLess(idx_fp32, idx_bucket)
 
 
 if __name__ == "__main__":

@@ -15,19 +15,14 @@
 """Fuse 2-microbatch BF16 gradient sums with their downstream FP32 cast.
 
 Under ``TT_SCAN_MOE_PIPELINE=3`` with ``mixed_precision_reduce="float32"``,
-each layer's two microbatches compute separate BF16 expert weight gradients
-(e.g. ``dW13_0``, ``dW13_1`` of shape ``[E_local, 7168, 4096]``). Autograd sums
-them in BF16 in 3-D, then ``scan_fsdp`` reshapes (when ``efsdp`` does not
-divide ``E_local``, e.g. ``efsdp=128`` on 4x8x8) and casts to FP32 before the
-FSDP reduce-scatter:
+each layer's two microbatches compute separate BF16 weight gradients
+(e.g. ``dW13_0``, ``dW13_1`` or ``dW2_0``, ``dW2_1``). Autograd sums them in
+BF16, then ``scan_fsdp`` reshapes (when ``efsdp`` does not divide ``E_local``)
+and casts to FP32 before the FSDP reduce-scatter:
 
     s = add(a_bf16, b_bf16)          # [E_local, D, 2F] bf16
     v = view/reshape(s, [E*D, 2F])   # shape change can block XLA fusion
-    f = cast(v, float32)             # [E*D, 2F] f32
-
-In Phase-1 61L 4x8x8 EP=4 XProf, the unfused 3-D BF16 ``add`` and downstream
-``bitcast_convert_fusion`` ran as two separate HBM passes (~618 ms/step total)
-while accumulating the two microbatch partials in BF16 before widening to FP32.
+    f = cast(v, float32)             # [E*D, 2F] f32 -> reduce_scatter -> output
 
 This pass rewrites single-consumer ``add(bf16, bf16) -> view* -> to(f32)``
 chains inside backward scan bodies into:
@@ -36,13 +31,19 @@ chains inside backward scan bodies into:
     b_v = view*(b_bf16)
     f = add(cast(a_v, float32), cast(b_v, float32))
 
-This upgrades 2-microbatch weight gradient accumulation to true FP32 before
-cross-rank reduce-scatter and lets XLA lower both casts and the add into one
-``convert_add_fusion`` pass (on 2x2x4 ``efsdp=8``, where no 3-D->2-D reshape
-is needed and XLA already fused ``add_convert_fusion``, step time was flat;
-at 4x8x8 ``EP=16``, isolated throughput delta was ``+1 / -7 tok/s/chip`` at
-2/core and 4/core, while standalone 4x8x8 ``efsdp=128`` step-time delta has
-not been isolated separately from the full BF16+FP32 stack).
+To avoid rewriting recomputed forward activations (for example a residual
+``x + attn_out`` feeding an RMSNorm float32 upcast inside a rematerialized
+backward scan body), the pass requires that ``cast(f32)`` reaches only the
+scan body's ``output`` node through pure single-input gradient-transport ops
+(views, pads, slices, dtype casts, and FSDP reduce-scatter / all-reduce
+collectives), mirroring ``bucket_reduce_scatters._is_gradient``. This restricts
+rewrites to backward scan gradient outputs (parameter gradients and any FP32
+gradient carry).
+
+When combined with ``compile.fuse_tgmm_v2_dw_accum=True``, that pass runs
+first and folds ``gmm_v2_swiglu`` ``dW13`` adds into
+``tgmm_v2(..., partial_sum=...)``, while this pass rewrites the remaining
+2-microbatch gradient sums (``dW2``, shared experts, dense projections, etc.).
 """
 
 from __future__ import annotations
@@ -91,6 +92,26 @@ _COMMUTABLE_VIEW_OPS = frozenset({
     torch.ops.aten.view_copy.default,
 })
 
+# Single-input layout, cast, and FSDP collective ops that may sit between a
+# gradient's FP32 cast and the backward scan body's ``output`` node.
+_GRADIENT_TRANSPORT_OPS = _COMMUTABLE_VIEW_OPS | frozenset({
+    _TO_COPY,
+    _CONVERT,
+    torch.ops.aten.contiguous.default,
+    torch.ops.aten.constant_pad_nd.default,
+    torch.ops.aten.movedim.int,
+    torch.ops.aten.slice.Tensor,
+    torch.ops.aten.slice_copy.Tensor,
+    torch.ops._c10d_functional.reduce_scatter_tensor.default,
+    torch.ops._c10d_functional.all_reduce.default,
+    torch.ops._c10d_functional.wait_tensor.default,
+})
+
+_EXTRA_GRADIENT_TRANSPORT_OP_NAMES = frozenset({
+    "tpu::_reduce_scatter_dim.default",
+    "tpu::_reduce_scatter_dim",
+})
+
 
 def _is_f32_cast(node: fx.Node) -> bool:
     if node.op != "call_function":
@@ -100,6 +121,46 @@ def _is_f32_cast(node: fx.Node) -> bool:
     if node.target is _CONVERT:
         return len(node.args) >= 2 and node.args[1] is torch.float32
     return False
+
+
+def _is_gradient_transport_op(node: fx.Node) -> bool:
+    if node.op != "call_function":
+        return False
+    if node.target in _GRADIENT_TRANSPORT_OPS:
+        return True
+    if isinstance(node.target, torch._ops.OpOverload):
+        return node.target.name() in _EXTRA_GRADIENT_TRANSPORT_OP_NAMES
+    return False
+
+
+def _reaches_only_gradient_output(cast_node: fx.Node) -> bool:
+    """Whether ``cast_node`` flows solely to ``output`` via gradient-transport ops.
+
+    Rejects recomputed forward activations (such as a residual ``x + attn_out``
+    feeding an RMSNorm float32 upcast) because their downstream users include
+    math ops (``pow``, ``mul``, ``mean``, ``rsqrt``, ...) or multi-input nodes.
+    """
+    if not cast_node.users:
+        return False
+    seen: set[fx.Node] = set()
+    stack = list(cast_node.users)
+    saw_output = False
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        if cur.op == "output":
+            saw_output = True
+            continue
+        if (
+            not cur.users
+            or len(cur.all_input_nodes) != 1
+            or not _is_gradient_transport_op(cur)
+        ):
+            return False
+        stack.extend(cur.users)
+    return saw_output
 
 
 def _trace_single_user_to_f32_cast(
@@ -141,9 +202,12 @@ def _replay_op(
 
 
 def fuse_fp32_grad_accum(
-    graph: fx.Graph, *, min_numel: int = 1024 * 1024
+    graph: fx.Graph,
+    *,
+    min_numel: int = 1024 * 1024,
+    fused_details: list[str] | None = None,
 ) -> int:
-    """Rewrite ``add(bf16, bf16) -> view* -> cast(f32)`` into ``add(cast(view*(a)), cast(view*(b)))``."""
+    """Rewrite gradient ``add(bf16, bf16) -> view* -> cast(f32)`` into FP32 add."""
     candidates: list[tuple[fx.Node, list[fx.Node], fx.Node]] = []
     for node in graph.nodes:
         if node.op != "call_function" or node.target is not _ADD:
@@ -165,13 +229,25 @@ def fuse_fp32_grad_accum(
         if found is None:
             continue
         chain, cast_node = found
+        if not _reaches_only_gradient_output(cast_node):
+            continue
         candidates.append((node, chain, cast_node))
 
     rewritten = 0
     for add_node, chain, cast_node in candidates:
         a, b = add_node.args
-        va = a.meta["val"]
-        vb = b.meta["val"]
+        add_shape = tuple(a.meta["val"].shape)
+        if fused_details is not None:
+            custom = cast_node.meta.get("custom") or add_node.meta.get("custom")
+            fqn = (
+                custom.get("module_fqn", "")
+                if isinstance(custom, dict)
+                else ""
+            )
+            tag = f"{cast_node.name}:{add_shape}"
+            if fqn:
+                tag = f"{tag}({fqn})"
+            fused_details.append(tag)
         with graph.inserting_before(cast_node):
             cur_a, cur_b = a, b
             for op_node in chain:
@@ -202,23 +278,31 @@ def apply_scan_fuse_fp32_grad_accum_pass(
     """Run ``fuse_fp32_grad_accum`` on backward scan bodies."""
     del example_inputs
     total = 0
+    n_bwd_scans = 0
     for scan in gm.graph.find_nodes(op="call_function", target=_SCAN):
         if not _is_backward_node(scan):
             continue
+        n_bwd_scans += 1
         body = getattr(gm, scan.args[0].target)
-        n = fuse_fp32_grad_accum(body.graph, min_numel=min_numel)
+        details: list[str] = []
+        n = fuse_fp32_grad_accum(
+            body.graph, min_numel=min_numel, fused_details=details
+        )
         if n > 0:
             body.graph.lint()
             body.recompile()
             total += n
             logger.info(
-                "[fuse_fp32_grad_accum] %s: fused %d bf16-add->f32-cast chain(s)",
+                "[fuse_fp32_grad_accum] %s: fused %d bf16-add->f32-cast"
+                " gradient chain(s) (%s)",
                 scan.name,
                 n,
+                ", ".join(details),
             )
-    if total:
-        logger.info(
-            "[fuse_fp32_grad_accum] Total: fused %d chain(s)",
-            total,
-        )
+    logger.info(
+        "[fuse_fp32_grad_accum] Total: fused %d chain(s) across %d backward"
+        " scan(s)",
+        total,
+        n_bwd_scans,
+    )
     return gm

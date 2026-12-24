@@ -89,6 +89,11 @@ class TPUConfig:
   # True quantizes tokens row-wise to e4m3 + FP32 scale before the
   # Ring-of-Experts all-gather and feeds them directly to FP8 experts.
   ep_quantize_token_all_gather: bool | None = None
+  # True fuses BF16 Ring-of-Experts combine + backward dY gather + W2 dgrad +
+  # SwiGLU backward into `gmm_v2_swiglu_combine_mlp` (requires
+  # `ep_scale_before_down_proj=True` and `use_gmm_v2=True` on
+  # `TpuGroupedExperts`).
+  ep_roe_bf16_fused_bwd_gather: bool | None = None
   # TpuGraphTrainer only. True logs each MoE layer's required EP capacity
   # factor on every metrics step: the smallest `ep_capacity_factor` that would
   # have dropped no route in that step. That is the most-loaded token chunk's

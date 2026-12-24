@@ -78,6 +78,8 @@ from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     ScanFSDPSpec,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
+    _torch_has_scan_sac_fixes,
+    _validate_saved_regions,
     scan_with_remat_policy,
 )
 from torchtitan.experiments.tpu.components.layer_loop import (
@@ -165,6 +167,65 @@ def _pipeline_barrier_tie(
     if mode == 1:
         return _PipelineBarrierFwd.apply(*tensors)
     return _PipelineBarrierBidirectional.apply(*tensors)
+
+
+class _DifferentiableZero(torch.autograd.Function):
+    """Zero tensor with ``requires_grad=True`` whose backward drops gradients.
+
+    Used for carry[1] (``prev_partial_b``) on iteration 0 of cross-layer 2-MB
+    MoE scan pipelining: ``scan`` requires differentiable carries to keep the
+    inter-layer gradient chain alive across iterations 1..L-1, while iteration
+    0's dummy zero partial has no producer outside the scan.
+    """
+
+    @staticmethod
+    def forward(
+        ctx, ref: torch.Tensor, shape: tuple[int, ...]
+    ) -> torch.Tensor:
+        del ctx
+        return ref.new_zeros(shape)
+
+    @staticmethod
+    def backward(
+        ctx, grad_output: torch.Tensor
+    ) -> tuple[None, None]:
+        del ctx, grad_output
+        return None, None
+
+
+def _has_routed_ep_experts(module: nn.Module) -> bool:
+    """Whether ``module`` contains TPU EP routed experts (or a staged stand-in)."""
+    return any(
+        isinstance(m, TpuRoutedExperts) or hasattr(m, "ep_dispatch_ag_stage")
+        for _, m in module.named_modules()
+    )
+
+
+def _roe_partial_shape(
+    routed: nn.Module, h_mb: torch.Tensor
+) -> tuple[int, ...]:
+    """Expected ``partial_GD`` shape returned by ``ep_gather_experts_reduce_stage``."""
+    hidden_dim = h_mb.shape[-1]
+    num_tokens = h_mb.numel() // hidden_dim
+    dispatcher = getattr(routed, "token_dispatcher", None)
+    ep_mesh = getattr(dispatcher, "ep_mesh", None)
+    ep_size = (
+        ep_mesh.size()
+        if (ep_mesh is not None and hasattr(ep_mesh, "size"))
+        else None
+    )
+    if dispatcher is None or not isinstance(ep_size, int):
+        return tuple(h_mb.shape)
+    g_tokens = ep_size * num_tokens
+    resolve_3d = getattr(dispatcher, "_resolve_roe_3d_tokens", None)
+    tokens_3d = (
+        bool(resolve_3d(hidden_dim, h_mb.element_size()))
+        if resolve_3d is not None
+        else False
+    )
+    if tokens_3d:
+        return (g_tokens, hidden_dim // 128, 128)
+    return (g_tokens, hidden_dim)
 
 
 class _PipelineBarrierWithCarrier(torch.autograd.Function):
@@ -712,51 +773,23 @@ def _run_moe_pipelined_layers(
 
         if plan.pure_sc_tc:
             # Pure-SC || pure-TC 4-phase schedule:
-            # Stage 2: mb0 pure-SC Dispatch AG || mb1 Attn + Router + Shared
-            x_all_a, scores_all_a, ids_all_a = routed.ep_dispatch_ag_stage(
-                normed_a, scores_a, ids_a
-            )
-            base_b, normed_b, scores_b, ids_b, counts_b = (
-                _run_attn_route_intercept(
-                    template, layer_params, routed, h_b, args_b, kwargs_b
-                )
-            )
-            if plan.barriers > 0:
-                x_all_a, scores_all_a, normed_b = _pipeline_barrier_tie_dispatch(
-                    plan.barriers, x_all_a, scores_all_a, normed_b
-                )
-            # Stage 3: mb1 pure-SC Dispatch AG || mb0 pure-TC (routing+gather+GMM+reduce)
             metas_sc_tc: list[Any] | None = (
                 [] if (record_pos_load or record_pos_drop) else None
             )
-            stage_meta_kwargs = (
-                {"metadata_out": metas_sc_tc} if metas_sc_tc is not None else {}
-            )
-            x_all_b, scores_all_b, ids_all_b = routed.ep_dispatch_ag_stage(
-                normed_b, scores_b, ids_b
-            )
-            partial_a = routed.ep_gather_experts_reduce_stage(
-                x_all_a,
-                scores_all_a,
-                ids_all_a,
+            h_a, partial_b, base_b, normed_b = _run_pure_sc_tc_stages_2_to_4(
+                template,
+                layer_params,
+                routed,
+                experts_params,
+                plan,
+                base_a,
                 normed_a,
-                experts_params=experts_params,
-                **stage_meta_kwargs,
-            )
-            if plan.barriers > 0:
-                x_all_b, scores_all_b, partial_a = _pipeline_barrier_tie_dispatch(
-                    plan.barriers, x_all_b, scores_all_b, partial_a
-                )
-            # Stage 4: mb0 pure-SC Combine RS || mb1 pure-TC (routing+gather+GMM+reduce)
-            comb_a = routed.ep_combine_rs_stage(partial_a, normed_a)
-            h_a = base_a + comb_a.reshape_as(base_a)
-            partial_b = routed.ep_gather_experts_reduce_stage(
-                x_all_b,
-                scores_all_b,
-                ids_all_b,
-                normed_b,
-                experts_params=experts_params,
-                **stage_meta_kwargs,
+                scores_a,
+                ids_a,
+                h_b,
+                args_b,
+                kwargs_b,
+                metadata_out=metas_sc_tc,
             )
             if metas_sc_tc is not None:
                 chunk_toks = normed_a.numel() // normed_a.shape[-1]
@@ -773,10 +806,6 @@ def _run_moe_pipelined_layers(
                         )
                     )
             _clear_ep_dispatcher_drop_refs(routed)
-            if plan.barriers > 0:
-                h_a, partial_b = _pipeline_barrier_tie(
-                    plan.barriers, h_a, partial_b
-                )
             if save_outputs and position < len(templates) - 1:
                 with annotate_region(LAYER_OUTPUT):
                     h_a = h_a.clone()
@@ -930,6 +959,170 @@ def _run_moe_pipelined_layers(
     if collect_drop_stats:
         return merged, torch.stack(layer_drop_stats)
     return merged
+
+
+def _run_pure_sc_tc_stages_2_to_4(
+    template: nn.Module,
+    layer_params: dict[str, torch.Tensor],
+    routed: nn.Module,
+    experts_params: dict[str, torch.Tensor] | None,
+    plan: _MoePipelinePlan,
+    base_a: torch.Tensor,
+    normed_a: torch.Tensor,
+    scores_a: torch.Tensor,
+    ids_a: torch.Tensor,
+    h_b: torch.Tensor,
+    args_b: list[Any],
+    kwargs_b: dict[str, Any],
+    *,
+    metadata_out: list[Any] | None = None,
+    require_plain_partial: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pure-SC || pure-TC Stages 2-4 shared by unrolled and cross-layer scan.
+
+    Returns ``(h_a_next, partial_b, base_b, normed_b)``.
+    """
+    # Stage 2: MB0 pure-SC Dispatch AG || MB1 Attn + Router + Shared.
+    x_all_a, scores_all_a, ids_all_a = routed.ep_dispatch_ag_stage(
+        normed_a, scores_a, ids_a
+    )
+    base_b, normed_b, scores_b, ids_b, _counts_b = _run_attn_route_intercept(
+        template, layer_params, routed, h_b, args_b, kwargs_b
+    )
+    if plan.barriers > 0:
+        x_all_a, scores_all_a, normed_b = _pipeline_barrier_tie_dispatch(
+            plan.barriers, x_all_a, scores_all_a, normed_b
+        )
+
+    # Stage 3: MB1 pure-SC Dispatch AG || MB0 pure-TC (routing+gather+GMM+reduce).
+    stage_meta_kwargs = (
+        {"metadata_out": metadata_out} if metadata_out is not None else {}
+    )
+    x_all_b, scores_all_b, ids_all_b = routed.ep_dispatch_ag_stage(
+        normed_b, scores_b, ids_b
+    )
+    partial_a = routed.ep_gather_experts_reduce_stage(
+        x_all_a,
+        scores_all_a,
+        ids_all_a,
+        normed_a,
+        experts_params=experts_params,
+        **stage_meta_kwargs,
+    )
+    if require_plain_partial and (
+        partial_a is None or isinstance(partial_a, tuple)
+    ):
+        raise ValueError(
+            "compile.scan_moe_cross_layer requires a plain tensor partial from "
+            "ep_gather_experts_reduce_stage (got None or tuple carrier)."
+        )
+    if plan.barriers > 0:
+        x_all_b, scores_all_b, partial_a = _pipeline_barrier_tie_dispatch(
+            plan.barriers, x_all_b, scores_all_b, partial_a
+        )
+
+    # Stage 4: MB0 pure-SC Combine RS || MB1 pure-TC (routing+gather+GMM+reduce).
+    comb_a = routed.ep_combine_rs_stage(partial_a, normed_a)
+    h_a_next = base_a + comb_a.reshape_as(base_a)
+    partial_b = routed.ep_gather_experts_reduce_stage(
+        x_all_b,
+        scores_all_b,
+        ids_all_b,
+        normed_b,
+        experts_params=experts_params,
+        **stage_meta_kwargs,
+    )
+    if require_plain_partial and (
+        partial_b is None or isinstance(partial_b, tuple)
+    ):
+        raise ValueError(
+            "compile.scan_moe_cross_layer requires a plain tensor partial_b "
+            "from ep_gather_experts_reduce_stage (got None or tuple carrier)."
+        )
+    if plan.barriers > 0:
+        h_a_next, partial_b = _pipeline_barrier_tie(
+            plan.barriers, h_a_next, partial_b
+        )
+    return h_a_next, partial_b, base_b, normed_b
+
+
+def _run_moe_cross_layer_step(
+    carry: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    args_a: list[Any],
+    args_b: list[Any],
+    kwargs_a: dict[str, Any],
+    kwargs_b: dict[str, Any],
+    template: nn.Module,
+    layer_params: dict[str, torch.Tensor],
+    plan: _MoePipelinePlan,
+    *,
+    collect_drop_stats: bool = False,
+) -> (
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    | tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+):
+    """One pure-SC/TC scan step carrying MB1's combine RS into the next layer.
+
+    Carry layout: ``(h_a, prev_partial_b, prev_base_b)``.
+    Stage 1 overlaps the previous layer's MB1 combine reduce-scatter with the
+    current layer's MB0 attention/router/shared block, then tags ``h_b`` with
+    ``LAYER_OUTPUT`` so backward starts MB1 from the saved ``h_b`` (offloaded
+    to host) rather than saving ``prev_partial_b`` / ``prev_base_b`` in HBM.
+    """
+    h_a, prev_partial_b, prev_base_b = carry
+    routed_prefix, routed = plan.routed_specs[0]
+    experts_params = _inner_experts_params_for(layer_params, routed_prefix)
+
+    # Stage 1: prev layer MB1 Combine RS || current layer MB0 Attn+Router+Shared.
+    prev_base_2d = prev_base_b.reshape(-1, prev_base_b.shape[-1])
+    comb_b = routed.ep_combine_rs_stage(prev_partial_b, prev_base_2d)
+    h_b = prev_base_b + comb_b.reshape_as(prev_base_b)
+    with annotate_region(LAYER_OUTPUT):
+        h_b = h_b.clone()
+    base_a, normed_a, scores_a, ids_a, _counts_a = _run_attn_route_intercept(
+        template, layer_params, routed, h_a, args_a, kwargs_a
+    )
+    if plan.barriers > 0:
+        h_b, normed_a = _pipeline_barrier_tie(plan.barriers, h_b, normed_a)
+
+    metas_sc_tc: list[Any] | None = [] if collect_drop_stats else None
+    h_a_next, partial_b, base_b, _normed_b = _run_pure_sc_tc_stages_2_to_4(
+        template,
+        layer_params,
+        routed,
+        experts_params,
+        plan,
+        base_a,
+        normed_a,
+        scores_a,
+        ids_a,
+        h_b,
+        args_b,
+        kwargs_b,
+        metadata_out=metas_sc_tc,
+        require_plain_partial=True,
+    )
+    row_drop_stats = None
+    if metas_sc_tc is not None:
+        chunk_toks = normed_a.numel() // normed_a.shape[-1]
+        row_drop_stats = routed.ep_drop_stats_from_metadata(
+            metas_sc_tc, chunk_toks
+        )
+    _clear_ep_dispatcher_drop_refs(routed)
+    if (
+        partial_b.shape != prev_partial_b.shape
+        or partial_b.dtype != prev_partial_b.dtype
+    ):
+        raise ValueError(
+            "compile.scan_moe_cross_layer carry shape/dtype mismatch: "
+            f"expected ({tuple(prev_partial_b.shape)}, {prev_partial_b.dtype}), "
+            f"got ({tuple(partial_b.shape)}, {partial_b.dtype})"
+        )
+    next_carry = (h_a_next, partial_b, base_b)
+    if collect_drop_stats:
+        assert row_drop_stats is not None
+        return next_carry, row_drop_stats
+    return next_carry
 
 
 __all__ = [
@@ -1462,20 +1655,38 @@ class StackedLayers(TpuLayerLoop):
         *,
         use_scan: bool,
         save_regions: tuple[str, ...] = (),
+        cross_layer_moe_carry: bool = False,
     ):
         super().__init__(layers)
         self.stacks = stacks
         self.use_scan = use_scan
         self.save_regions = save_regions
+        self.cross_layer_moe_carry = cross_layer_moe_carry
 
     def forward(self, h: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        multi_stack = len(self.stacks) > 1
+        all_saved: set[str] | None = set() if multi_stack else None
         for stack in self.stacks:
             h = stack.run(
                 h,
                 *args,
                 use_scan=self.use_scan,
                 save_regions=self.save_regions,
+                require_all_save_regions=not multi_stack,
+                saved_regions_out=all_saved,
+                cross_layer_moe_carry=self.cross_layer_moe_carry,
                 **kwargs,
+            )
+        if (
+            multi_stack
+            and self.use_scan
+            and self.save_regions
+            and torch.is_grad_enabled()
+            and _torch_has_scan_sac_fixes()
+        ):
+            assert all_saved is not None
+            _validate_saved_regions(
+                self.save_regions, all_saved, scope="any scan segment"
             )
         return h
 
@@ -1850,6 +2061,8 @@ class LayerStack:
         *args,
         use_scan: bool,
         save_regions: tuple[str, ...] = (),
+        require_all_save_regions: bool = True,
+        saved_regions_out: set[str] | None = None,
         **kwargs,
     ):
         """``run`` for layers that repeat with a period > 1.
@@ -2060,7 +2273,12 @@ class LayerStack:
         # The remat policy and the EP mesh window as in `run`.
         with _scan_spmd_mesh_window():
             carry, ys = scan_with_remat_policy(
-                scan_body, h, xs, frozenset(save_regions)
+                scan_body,
+                h,
+                xs,
+                frozenset(save_regions),
+                require_all=require_all_save_regions,
+                saved_out=saved_regions_out,
             )
         _, load_ys, drop_ys = _split_scan_ys_full(
             ys, has_load_stats, has_drop_stats
@@ -2357,6 +2575,9 @@ class LayerStack:
         *args,
         use_scan: bool,
         save_regions: tuple[str, ...] = (),
+        require_all_save_regions: bool = True,
+        saved_regions_out: set[str] | None = None,
+        cross_layer_moe_carry: bool = False,
         **kwargs,
     ):
         """Run the layers out of the stacks, one at a time or as one ``scan``.
@@ -2390,9 +2611,27 @@ class LayerStack:
         one layer is ever whole. See ``scan_fsdp``.
         """
         assert self._unregistered and not self._views_attached
+        if cross_layer_moe_carry and not use_scan:
+            raise ValueError(
+                "compile.scan_moe_cross_layer requires use_scan=True"
+            )
         if self.period > 1:
+            templates = list(self.layers.values())[: self.period]
+            if cross_layer_moe_carry and any(
+                _has_routed_ep_experts(t) for t in templates
+            ):
+                raise ValueError(
+                    "compile.scan_moe_cross_layer is not supported on "
+                    f"period > 1 routed stacks (got period={self.period})"
+                )
             return self._run_periodic(
-                h, *args, use_scan=use_scan, save_regions=save_regions, **kwargs
+                h,
+                *args,
+                use_scan=use_scan,
+                save_regions=save_regions,
+                require_all_save_regions=require_all_save_regions,
+                saved_regions_out=saved_regions_out,
+                **kwargs,
             )
         template = self.template
         # Original per-layer shape of each flattened stack, by per-layer name.
@@ -2573,15 +2812,140 @@ class LayerStack:
                     has_drop_stats=has_drop_stats,
                 )
 
-            # The policy picks what the body saves for backward, by region.
-            # Left alone, the partitioner would save the gathered weight, and
-            # the saved copy is carried out of the loop: the whole memory win
-            # gone. See `scan_remat_policy`.
-            # The EP mesh window: see `_scan_spmd_mesh_window`.
-            with _scan_spmd_mesh_window():
-                carry, ys = scan_with_remat_policy(
-                    scan_body, h, xs, frozenset(save_regions)
+            use_cross_layer = (
+                cross_layer_moe_carry
+                and moe_pipeline_plan is not None
+                and moe_pipeline_plan.pure_sc_tc
+                and not prequant
+                and len(self.layers) >= 2
+            )
+            if cross_layer_moe_carry and not use_cross_layer:
+                if _has_routed_ep_experts(template):
+                    reasons = []
+                    if moe_pipeline_plan is None:
+                        reasons.append("no MoE pipeline plan")
+                    elif not moe_pipeline_plan.pure_sc_tc:
+                        reasons.append("not mode=3 pure_sc_tc")
+                    if prequant:
+                        reasons.append("prequantized FP8 weights active")
+                    if len(self.layers) < 2:
+                        reasons.append(f"n_layers={len(self.layers)} < 2")
+                    raise ValueError(
+                        "compile.scan_moe_cross_layer cannot run on routed "
+                        f"stack ({', '.join(reasons)}); disable "
+                        "compile.scan_moe_cross_layer or satisfy the "
+                        "requirements."
+                    )
+            if use_cross_layer:
+                if has_load_stats:
+                    raise ValueError(
+                        "compile.scan_moe_cross_layer is not compatible with "
+                        "log_required_ep_capacity_factor (EP load stats); "
+                        "disable log_required_ep_capacity_factor or "
+                        "compile.scan_moe_cross_layer."
+                    )
+                if LAYER_OUTPUT not in save_regions:
+                    raise ValueError(
+                        "compile.scan_moe_cross_layer requires 'layer_output' "
+                        "in compile.save_regions (and compile.scan_offload) so "
+                        "backward does not save carried partial_b tensors in "
+                        "HBM."
+                    )
+                seq_len = moe_pipeline_plan.seq_len
+                leading_size = h.shape[0]
+                h_a0, h_b0 = _split_for_microbatches(h, seq_len)
+                args_a, args_b = [], []
+                for a in args:
+                    aa, ab = _split_pipeline_arg(a, seq_len, leading_size)
+                    args_a.append(aa)
+                    args_b.append(ab)
+                kwargs_a, kwargs_b = {}, {}
+                for kname, kval in kwargs.items():
+                    kwargs_a[kname], kwargs_b[kname] = _split_pipeline_arg(
+                        kval, seq_len, leading_size
+                    )
+                _, routed = moe_pipeline_plan.routed_specs[0]
+                partial_shape = _roe_partial_shape(routed, h_b0)
+                if h_b0.requires_grad:
+                    zeros_partial = _DifferentiableZero.apply(
+                        h_b0, partial_shape
+                    )
+                else:
+                    zeros_partial = h_b0.new_zeros(partial_shape)
+
+                def cross_layer_scan_body(carry, slices):
+                    params = {
+                        name: gather_slice(
+                            slices[_mangle(name)],
+                            self.fsdp_plan.get(_mangle(name)),
+                        )
+                        for name in self.names
+                    }
+                    params = {
+                        n: t.view(layer_shapes[n]) if n in layer_shapes else t
+                        for n, t in params.items()
+                    }
+                    biases, counts = self._row_balancer_state(slices)
+                    step_out = _run_moe_cross_layer_step(
+                        carry,
+                        args_a,
+                        args_b,
+                        kwargs_a,
+                        kwargs_b,
+                        template,
+                        {**params, **biases, **counts},
+                        moe_pipeline_plan,
+                        collect_drop_stats=has_drop_stats,
+                    )
+                    if has_drop_stats:
+                        next_carry, row_drop_stats = step_out
+                        row_drop_stats = row_drop_stats.to(stat_dtype)
+                    else:
+                        next_carry, row_drop_stats = step_out, None
+                    return next_carry, _scan_row_y(
+                        next_carry[0], counts, None, row_drop_stats
+                    )
+
+                logger.info(
+                    "LayerStack: cross-layer 2-MB MoE scan carry active "
+                    "(n_layers=%d, partial_shape=%s, dtype=%s, barriers=%d)",
+                    len(self.layers),
+                    partial_shape,
+                    h_b0.dtype,
+                    moe_pipeline_plan.barriers,
                 )
+                with _scan_spmd_mesh_window():
+                    (h_a_last, partial_b_last, base_b_last), ys = (
+                        scan_with_remat_policy(
+                            cross_layer_scan_body,
+                            (h_a0, zeros_partial, h_b0),
+                            xs,
+                            frozenset(save_regions),
+                            require_all=require_all_save_regions,
+                            saved_out=saved_regions_out,
+                        )
+                    )
+                    base_b_2d = base_b_last.reshape(-1, base_b_last.shape[-1])
+                    comb_b_last = routed.ep_combine_rs_stage(
+                        partial_b_last, base_b_2d
+                    )
+                    h_b_last = base_b_last + comb_b_last.reshape_as(base_b_last)
+                carry = _merge_microbatches(h_a_last, h_b_last, seq_len)
+            else:
+                # The policy picks what the body saves for backward, by region.
+                # Left alone, the partitioner would save the gathered weight, and
+                # the saved copy is carried out of the loop: the whole memory win
+                # gone. See `scan_remat_policy`.
+                # The EP mesh window: see `_scan_spmd_mesh_window`.
+                with _scan_spmd_mesh_window():
+                    carry, ys = scan_with_remat_policy(
+                        scan_body,
+                        h,
+                        xs,
+                        frozenset(save_regions),
+                        require_all=require_all_save_regions,
+                        saved_out=saved_regions_out,
+                    )
             counts_ys, stats_ys, drop_ys = _split_scan_ys_full(
                 ys, has_load_stats, has_drop_stats
             )
@@ -2775,6 +3139,7 @@ def _apply_stacked_layers(
     use_scan: bool,
     save_regions: tuple[str, ...] = (),
     segment_lengths: tuple[int, ...] = (),
+    cross_layer_moe_carry: bool = False,
 ) -> None:
     """Stack the decoder layers' weights, and with ``use_scan`` run them as one.
 
@@ -2858,8 +3223,11 @@ def _apply_stacked_layers(
             "layers container, so stacking them would have no effect; the "
             "model config has to go through `tpu_model_class` first."
         )
+    if cross_layer_moe_carry and not use_scan:
+        raise ValueError("compile.scan_moe_cross_layer requires use_scan=True")
     segments = _segments(model.layers, segment_lengths)
     stacks = []
+    any_routed_stack = False
     for i, layers in enumerate(segments):
         # One segment keeps the plain name, so existing models are unchanged.
         # Each holder is its own module, and the sharding code finds every
@@ -2870,11 +3238,26 @@ def _apply_stacked_layers(
         expert_holder = LayerStackHolder()
         stack = LayerStack(layers, holder, expert_holder)
         stack.unregister_and_allocate()
-        if LAYER_OUTPUT in save_regions and stack.period == 1:
+        if (
+            LAYER_OUTPUT in save_regions
+            and stack.period == 1
+            and not cross_layer_moe_carry
+        ):
             raise ValueError(
                 f"save region {LAYER_OUTPUT!r} needs layers that repeat with a "
-                "period > 1; a one-layer scan body already saves its input"
+                "period > 1 (or compile.scan_moe_cross_layer=True); a "
+                "one-layer scan body already saves its input"
             )
+        templates = list(stack.layers.values())[: stack.period]
+        stack_has_routed = any(_has_routed_ep_experts(t) for t in templates)
+        if cross_layer_moe_carry and stack_has_routed:
+            any_routed_stack = True
+            if stack.period > 1:
+                raise ValueError(
+                    "compile.scan_moe_cross_layer requires period=1 routed "
+                    f"MoE segments (got period={stack.period} for layers "
+                    f"{next(iter(layers.keys()))}-{next(reversed(layers.keys()))})"
+                )
         if expert_holder._parameters:
             setattr(model, EXPERT_STACK_ATTR + suffix, expert_holder)
         else:
@@ -2888,6 +3271,12 @@ def _apply_stacked_layers(
             next(reversed(layers.keys())),
             stack.period,
             "scan" if use_scan else "loop",
+        )
+    if cross_layer_moe_carry and not any_routed_stack:
+        raise ValueError(
+            "compile.scan_moe_cross_layer requires TPU routed experts "
+            "(TpuRoutedExperts or ep_dispatch_ag_stage) in at least one scan "
+            "segment"
         )
     if use_scan:
         # Logged because `compile.memory_policy` does not reach the
@@ -2903,7 +3292,11 @@ def _apply_stacked_layers(
     # The container holds the same layer modules, so each stack's `layers`
     # keeps working and is deliberately not repointed at it.
     model.layers = StackedLayers(
-        model.layers, stacks, use_scan=use_scan, save_regions=save_regions
+        model.layers,
+        stacks,
+        use_scan=use_scan,
+        save_regions=save_regions,
+        cross_layer_moe_carry=cross_layer_moe_carry,
     )
 
 
@@ -2913,6 +3306,7 @@ def _stacked_model_class(
     use_scan: bool,
     save_regions: tuple[str, ...] = (),
     segment_lengths: tuple[int, ...] = (),
+    cross_layer_moe_carry: bool = False,
 ) -> type:
     """Build the ``Stacked<Model>`` subclass that stacks itself on construction.
 
@@ -2921,7 +3315,7 @@ def _stacked_model_class(
     do anything. Its ``__init__`` builds the model as usual and then stacks it.
 
     One class per (config class, ``use_scan``, ``save_regions``,
-    ``segment_lengths``), cached.
+    ``segment_lengths``, ``cross_layer_moe_carry``), cached.
     """
     base = tpu_model_class(config_cls)
 
@@ -2932,6 +3326,7 @@ def _stacked_model_class(
             use_scan=use_scan,
             save_regions=save_regions,
             segment_lengths=segment_lengths,
+            cross_layer_moe_carry=cross_layer_moe_carry,
         )
 
     def parallelize(self, **kwargs):
@@ -2990,6 +3385,7 @@ def with_tpu_stacked_layers(
     use_scan: bool,
     save_regions: tuple[str, ...] = (),
     segment_lengths: tuple[int, ...] = (),
+    cross_layer_moe_carry: bool = False,
 ) -> Decoder.Config:
     """Put ``model_config`` on a model that arrives already stacked.
 
@@ -3004,6 +3400,8 @@ def with_tpu_stacked_layers(
     keeps for backward; see ``scan_remat_policy``. ``segment_lengths`` splits
     the layers into consecutive runs, each stacked and scanned on its own, for
     models whose layers are not all the same shape; empty means one run.
+    ``cross_layer_moe_carry`` enables cross-layer 2-microbatch MoE combine
+    reduce-scatter carry across period-1 routed MoE segments.
 
     Builds on :func:`tpu_model_class`, and has to be applied in the same place
     and for the same reasons; see its docstring.
@@ -3011,6 +3409,10 @@ def with_tpu_stacked_layers(
     return derive(
         model_config,
         _stacked_model_class(
-            type(model_config), use_scan, save_regions, segment_lengths
+            type(model_config),
+            use_scan,
+            save_regions,
+            segment_lengths,
+            cross_layer_moe_carry,
         ).Config,
     )

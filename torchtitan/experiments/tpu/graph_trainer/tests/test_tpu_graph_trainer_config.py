@@ -883,6 +883,123 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       self._qwen3_graph_config(config)
 
+  def test_scan_moe_cross_layer_valid(self) -> None:
+    self.assertFalse(TpuGraphTrainerCompileConfig().scan_moe_cross_layer)
+    config = qwen3_moe_235b_scan_proxy()
+    config.compile.use_scan_layers = True
+    config.compile.memory_policy = "tpu_selective_and_offload"
+    config.compile.save_regions = ("layer_output",)
+    config.compile.scan_offload = ("layer_input", "layer_output")
+    config.compile.scan_moe_cross_layer = True
+
+    graph_config = self._qwen3_graph_config(config)
+    with torch.device("meta"):
+      model = graph_config.model.build()
+    self.assertTrue(model.layers.cross_layer_moe_carry)
+    self.assertEqual(model.layers.save_regions, ("layer_output",))
+
+    cli_config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.qwen3",
+        "--config=qwen3_moe_235b_scan_proxy",
+        "--compile.use-scan-layers",
+        "--compile.memory_policy=tpu_selective_and_offload",
+        "--compile.save_regions",
+        "layer_output",
+        "--compile.scan_offload",
+        "layer_input",
+        "layer_output",
+        "--compile.scan-moe-cross-layer",
+    ])
+    self.assertTrue(cli_config.compile.scan_moe_cross_layer)
+    self._qwen3_graph_config(cli_config)
+
+  @parameterized.named_parameters(
+      (
+          "no_scan",
+          False,
+          "tpu_selective_and_offload",
+          ("layer_output",),
+          ("layer_input", "layer_output"),
+          False,
+          False,
+          "use-scan-layers",
+      ),
+      (
+          "no_offload_policy",
+          True,
+          "tpu_selective",
+          ("layer_output",),
+          ("layer_input",),
+          False,
+          False,
+          "tpu_selective_and_offload",
+      ),
+      (
+          "missing_layer_output_save_region",
+          True,
+          "tpu_selective_and_offload",
+          ("attention.inner_attention",),
+          ("layer_input", "layer_output"),
+          False,
+          False,
+          "save_regions",
+      ),
+      (
+          "missing_layer_output_scan_offload",
+          True,
+          "tpu_selective_and_offload",
+          ("layer_output",),
+          ("layer_input",),
+          False,
+          False,
+          "scan_offload",
+      ),
+      (
+          "ep_load_stats_enabled",
+          True,
+          "tpu_selective_and_offload",
+          ("layer_output",),
+          ("layer_input", "layer_output"),
+          True,
+          False,
+          "log_required_ep_capacity_factor",
+      ),
+      (
+          "fp8_gather_quantized_weights",
+          True,
+          "tpu_selective_and_offload",
+          ("layer_output",),
+          ("layer_input", "layer_output"),
+          False,
+          True,
+          "fp8_gather_quantized_weights",
+      ),
+  )
+  def test_scan_moe_cross_layer_rejects(
+      self,
+      use_scan: bool,
+      memory_policy: str,
+      save_regions: tuple[str, ...],
+      scan_offload: tuple[str, ...],
+      log_ep_cap: bool,
+      fp8_gather_quantized: bool,
+      error: str,
+  ) -> None:
+    config = qwen3_moe_235b_scan_proxy()
+    config.compile.use_scan_layers = use_scan
+    config.compile.memory_policy = memory_policy
+    config.compile.save_regions = save_regions
+    config.compile.scan_offload = scan_offload
+    config.compile.scan_moe_cross_layer = True
+    config.tpu_config.log_required_ep_capacity_factor = log_ep_cap
+    if fp8_gather_quantized:
+      assert config.model is not None
+      for _, experts, _, _ in config.model.traverse(TpuGroupedExperts.Config):
+        experts.fp8_gather_quantized_weights = True
+
+    with self.assertRaisesRegex(ValueError, error):
+      self._qwen3_graph_config(config)
+
   def test_scan_offload_warns_that_the_budget_is_ignored(self) -> None:
     config = qwen3_8b()
     config.compile.use_scan_layers = True

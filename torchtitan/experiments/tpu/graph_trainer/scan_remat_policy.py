@@ -16,7 +16,7 @@ op's ``remat_region`` (see ``remat_regions.py``):
 
 import functools
 import warnings
-from collections.abc import Callable, Set
+from collections.abc import Callable, Collection
 
 import torch
 from torch._functorch import config as functorch_config
@@ -69,7 +69,7 @@ _OPTIONAL_SAVE_REGIONS = frozenset({ATTENTION_INDEXER_MASK})
 
 
 def scan_body_policy(
-    save_regions: Set[str], saved: set[str] | None = None
+    save_regions: Collection[str], saved: set[str] | None = None
 ) -> Callable:
     """The SAC policy: save the expert counts and ``save_regions``, recompute the rest.
 
@@ -119,13 +119,46 @@ def _scan_with_static_shapes(body: Callable, init, xs):
         return scan(body, init, xs)
 
 
+def _validate_saved_regions(
+    save_regions: Collection[str],
+    saved: Collection[str],
+    *,
+    scope: str = "the scan body",
+) -> None:
+    """Validates requested save regions, warning on optional regions (e.g. V3.2 mask)."""
+    missing = set(save_regions) - set(saved)
+    if skipped := sorted(missing & _OPTIONAL_SAVE_REGIONS):
+        warnings.warn(
+            f"Save region(s) {skipped} matched no op in {scope}, so there "
+            "is nothing to save (e.g. DeepSeek-V3.2 sequences no longer than "
+            "the indexer's top-k run as V3)."
+        )
+        missing -= _OPTIONAL_SAVE_REGIONS
+    if missing:
+        raise ValueError(
+            f"Save region(s) {sorted(missing)} matched no op in {scope}; "
+            "the model or its tracing no longer exposes them (e.g. SDPA "
+            "instead of Splash for attention.inner_attention)."
+        )
+
+
 def scan_with_remat_policy(
-    body: Callable, init, xs, save_regions: Set[str] = frozenset()
+    body: Callable,
+    init,
+    xs,
+    save_regions: Collection[str] = frozenset(),
+    *,
+    require_all: bool = True,
+    saved_out: set[str] | None = None,
 ):
     """``scan(body, init, xs)``, with the body saving only what the policy picks.
 
-    Raises if a requested save region matches no op in the body, e.g.
-    ``attention.inner_attention`` with SDPA instead of Splash.
+    Raises if a requested save region matches no op in the body (when
+    ``require_all=True``), e.g. ``attention.inner_attention`` with SDPA instead
+    of Splash. Multi-segment callers (e.g. dense + MoE scans) may pass
+    ``require_all=False`` and a shared ``saved_out`` set to validate coverage
+    across the union of segments instead of requiring every segment to expose
+    every region.
     """
     if not _torch_has_scan_sac_fixes():
         # The scan SAC fixes (pytorch/pytorch#203334, #203534) are in PyTorch 2.16.
@@ -162,18 +195,8 @@ def scan_with_remat_policy(
     # torch's default budget (1.0), and scan's partitioner keeps node meta
     # while it re-traces the body.
     result = _scan_with_static_shapes(checkpointed, init, xs)
-    missing = set(save_regions) - saved
-    if skipped := sorted(missing & _OPTIONAL_SAVE_REGIONS):
-        warnings.warn(
-            f"Save region(s) {skipped} matched no op in the scan body, so there "
-            "is nothing to save (e.g. DeepSeek-V3.2 sequences no longer than "
-            "the indexer's top-k run as V3)."
-        )
-        missing -= _OPTIONAL_SAVE_REGIONS
-    if missing:
-        raise ValueError(
-            f"Save region(s) {sorted(missing)} matched no op in the scan body; "
-            "the model or its tracing no longer exposes them (e.g. SDPA "
-            "instead of Splash for attention.inner_attention)."
-        )
+    if saved_out is not None:
+        saved_out.update(saved)
+    if require_all:
+        _validate_saved_regions(save_regions, saved, scope="the scan body")
     return result

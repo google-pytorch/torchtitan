@@ -378,6 +378,15 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # Fold cross-microbatch / cross-chunk `gmm_v2_swiglu` dW13 gradient adds into
   # `tgmm_v2(..., partial_sum=...)` in backward (top-level and scan bodies).
   fuse_tgmm_v2_dw_accum: bool = False
+  # With scan: carry microbatch 1's MoE combine reduce-scatter across scanned
+  # layer boundaries so it overlaps with the next layer's microbatch 0
+  # attention/router/shared block. Requires ``--compile.use-scan-layers``,
+  # ``TT_SCAN_MOE_PIPELINE=3`` (pure-SC/TC mode),
+  # ``compile.memory_policy='tpu_selective_and_offload'``, and
+  # ``'layer_output'`` in both ``compile.save_regions`` and
+  # ``compile.scan_offload`` (so saved ``layer_output`` tensors are offloaded
+  # to host instead of retaining carried partials in HBM).
+  scan_moe_cross_layer: bool = False
   # Explicit Dual-SparseCore collective pinning MLIR pass (TPU v7x).
   dual_sc_collectives: DualSparseCoreConfig = field(
       default_factory=DualSparseCoreConfig
@@ -700,6 +709,56 @@ def _validate_scan_offload(config: "TpuGraphTrainer.Config") -> None:
     )
 
 
+def _validate_scan_moe_cross_layer(config: "TpuGraphTrainer.Config") -> None:
+  compile_config = config.compile
+  if not compile_config.scan_moe_cross_layer:
+    return
+  if not compile_config.use_scan_layers:
+    raise ValueError(
+        "compile.scan_moe_cross_layer requires --compile.use-scan-layers"
+    )
+  if LAYER_OUTPUT not in compile_config.save_regions:
+    raise ValueError(
+        f"compile.scan_moe_cross_layer requires '{LAYER_OUTPUT}' in "
+        "compile.save_regions so backward does not retain carried partial_b "
+        "tensors in HBM"
+    )
+  if (
+      compile_config.memory_policy != "tpu_selective_and_offload"
+      or LAYER_OUTPUT not in compile_config.scan_offload
+  ):
+    raise ValueError(
+        "compile.scan_moe_cross_layer requires "
+        "compile.memory_policy='tpu_selective_and_offload' and "
+        f"'{LAYER_OUTPUT}' in compile.scan_offload (with "
+        "compile.scan_offload_min_bytes below the layer_output stack size) "
+        "so saved layer_output tensors are offloaded to host"
+    )
+  if getattr(
+      getattr(config, "tpu_config", None),
+      "log_required_ep_capacity_factor",
+      False,
+  ):
+    raise ValueError(
+        "compile.scan_moe_cross_layer is not compatible with "
+        "tpu_config.log_required_ep_capacity_factor"
+    )
+  if config.model is not None and hasattr(config.model, "traverse"):
+    # pylint: disable-next=g-import-not-at-top
+    from torchtitan.experiments.tpu.components.grouped_experts import (
+        TpuGroupedExperts,
+    )
+
+    if any(
+        experts.fp8_gather_quantized_weights
+        for _, experts, _, _ in config.model.traverse(TpuGroupedExperts.Config)
+    ):
+      raise ValueError(
+          "compile.scan_moe_cross_layer is not compatible with "
+          "fp8_gather_quantized_weights=True (prequantized FP8 scan gathers)"
+      )
+
+
 def maybe_use_maxtext_flops(
     train_config: TPUTrainerConfig, graph_config: "TpuGraphTrainer.Config"
 ) -> None:
@@ -744,6 +803,8 @@ def apply_tpu_graph_trainer_model_transforms(
   aot_only_options = []
   if compile_config.use_scan_layers:
     aot_only_options.append("compile.use_scan_layers")
+  if compile_config.scan_moe_cross_layer:
+    aot_only_options.append("compile.scan_moe_cross_layer")
   if compile_config.graph_split.enabled:
     aot_only_options.append("compile.graph_split.enabled")
   if compile_config.dual_sc_collectives.enabled:
@@ -763,6 +824,7 @@ def apply_tpu_graph_trainer_model_transforms(
         "TPU joint-graph options require compile.mode='aot_fx_trace': "
         + ", ".join(aot_only_options)
     )
+  _validate_scan_moe_cross_layer(config)
 
   if (
       compile_config.optimizer_compile == "in_graph"
@@ -920,6 +982,7 @@ def apply_tpu_graph_trainer_model_transforms(
       if memory_policy in ("tpu_selective", "tpu_selective_and_offload")
       else (),
       segment_lengths=tuple(compile_config.scan_segment_lengths),
+      cross_layer_moe_carry=compile_config.scan_moe_cross_layer,
   )  # type: ignore[arg-type]
   if not builds_layer_loop(config.model):  # type: ignore[arg-type]
     raise AssertionError("--compile.use-scan-layers did not produce a scan")

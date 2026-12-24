@@ -12,8 +12,11 @@ weight gathers one step ahead, scan over a row index instead of the stacks,
 and leave the activation gather in the body.
 """
 
+import typing
+
 from absl.testing import absltest
 import torch
+from torch import fx
 import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
 
@@ -27,8 +30,13 @@ from torchtitan.experiments.tpu.components.scan_backward_patch import (
 from torchtitan.experiments.tpu.graph_trainer.passes.scan_backward_weight_prefetch import (
     apply_scan_backward_weight_prefetch,
 )
+from torchtitan.experiments.tpu.graph_trainer.config import (
+    ScanForwardPrefetchMode,
+)
 from torchtitan.experiments.tpu.graph_trainer.passes.scan_forward_weight_prefetch import (
+    FORWARD_PREFETCH_MODES,
     apply_scan_forward_weight_prefetch,
+    select_forward_prefetch_gathers,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     ScanFSDPSpec,
@@ -223,6 +231,61 @@ class ScanForwardWeightPrefetchTest(absltest.TestCase):
     traced, _, _ = _trace(sharded=False)
     with self.assertRaisesRegex(ValueError, "no forward scan"):
       apply_scan_forward_weight_prefetch(traced.gm)
+
+  def test_prefetch_mode_keeps_values(self):
+    traced, (h, ws), fwd = _trace()
+    expected = run_traced(traced)(h, ws)
+    # No expert (3-D) weights: p0_dense keeps both 2-D weight gathers.
+    apply_scan_forward_weight_prefetch(traced.gm, mode="p0_dense")
+    _, placeholders = _body(fwd)
+    self.assertLen([p for p in placeholders if p.name.startswith("prefetched")], 2)
+    actual = run_traced(traced)(h, ws)
+    for a, e in zip(actual, expected, strict=True):
+      torch.testing.assert_close(a, e, rtol=0, atol=0)
+
+  def test_prefetch_mode_raises(self):
+    traced, _, _ = _trace()
+    with self.assertRaisesRegex(ValueError, "scan_forward_weight_prefetch_mode"):
+      apply_scan_forward_weight_prefetch(traced.gm, mode="plast")
+    # Selecting nothing (no expert weights) leaves no scan to rewrite.
+    traced, _, _ = _trace()
+    with self.assertRaisesRegex(ValueError, "no forward scan"):
+      apply_scan_forward_weight_prefetch(traced.gm, mode="experts")
+
+
+class SelectForwardPrefetchGathersTest(absltest.TestCase):
+  """The period-position filter on a synthetic gather list, in graph order."""
+
+  def _select(self, mode):
+    # A forward body of a period-2 stack: position 0 runs first (dense, then
+    # its two expert weights), then position 1.
+    graph = fx.Graph()
+    nodes = []
+    for name, ndim in (
+        ("d0", 2), ("e0a", 3), ("e0b", 3), ("d1", 2), ("e1a", 3), ("e1b", 3),
+    ):
+      node = graph.placeholder(name)
+      node.meta["val"] = torch.empty((2,) * ndim)
+      nodes.append(node)
+    weights, _ = select_forward_prefetch_gathers(
+        graph, nodes, [[n] for n in nodes], mode
+    )
+    return [w.name for w in weights]
+
+  def test_modes(self):
+    self.assertEqual(
+        self._select("all"), ["d0", "e0a", "e0b", "d1", "e1a", "e1b"]
+    )
+    self.assertEqual(self._select("experts"), ["e0a", "e0b", "e1a", "e1b"])
+    self.assertEqual(self._select("p0"), ["d0", "e0a", "e0b"])
+    self.assertEqual(self._select("p0_experts"), ["e0a", "e0b"])
+    self.assertEqual(self._select("p0_dense"), ["d0"])
+
+  def test_config_literal_lists_every_mode(self):
+    self.assertEqual(
+        typing.get_args(ScanForwardPrefetchMode),
+        tuple(FORWARD_PREFETCH_MODES),
+    )
 
 
 if __name__ == "__main__":

@@ -988,13 +988,23 @@ def construct_tpu_transform_passes(
             apply_scan_backward_weight_prefetch,
         )
 
-        passes.append(apply_scan_backward_weight_prefetch)
+        passes.append(
+            functools.partial(
+                apply_scan_backward_weight_prefetch,
+                mode=config.compile.scan_backward_weight_prefetch_mode,
+            )
+        )
     if config.compile.scan_forward_weight_prefetch:
         from torchtitan.experiments.tpu.graph_trainer.passes.scan_forward_weight_prefetch import (
             apply_scan_forward_weight_prefetch,
         )
 
-        passes.append(apply_scan_forward_weight_prefetch)
+        passes.append(
+            functools.partial(
+                apply_scan_forward_weight_prefetch,
+                mode=config.compile.scan_forward_weight_prefetch_mode,
+            )
+        )
     return passes
 
 

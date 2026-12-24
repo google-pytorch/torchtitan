@@ -38,6 +38,10 @@ weights (the norm scales): XLA lowers those to one synchronous all-reduce, not
 an async gather. Carried, XLA schedules it at the end of the body instead of
 the top, and its exposed wait grows (256-chip pfrsc trace: 22.5 -> 202.5
 ms/step).
+
+``compile.scan_backward_weight_prefetch_mode`` carries only some of the
+weights, picked by their position in a periodic (hybrid) scan body; see
+``BACKWARD_PREFETCH_MODES``. The default, ``"all"``, carries every one.
 """
 
 from __future__ import annotations
@@ -189,6 +193,122 @@ def find_weight_gathers(
             weights.append(node)
             chains.append(chain)
     return weights, chains
+
+
+def filter_gathers_by_position(
+    graph: fx.Graph,
+    weights: list[fx.Node],
+    chains: list[list[fx.Node]],
+    kind: str,
+) -> tuple[list[fx.Node], list[list[fx.Node]]]:
+    """Keeps the weight gathers of one sublayer of a periodic scan body.
+
+    ``weights`` are in graph order. Sublayers are told apart by their 3-D
+    (routed-expert) weight gathers, two per MoE sublayer (``w13``, ``w2``),
+    each sublayer's dense gathers coming before its expert ones. ``kind``:
+
+      - ``"all"``: every gather.
+      - ``"experts"``: only 3-D expert weight gathers.
+      - ``"first"``: every gather up through the first two expert gathers
+        (the first sublayer the body runs).
+      - ``"first_experts"``: only the first two expert gathers.
+      - ``"first_dense"``: only <= 2-D gathers before the first expert gather.
+      - ``"last"``: every gather after the expert gathers of all but the last
+        sublayer (the last sublayer the body runs, with its experts).
+      - ``"last_experts"``: only the last two expert gathers.
+      - ``"last_dense"``: only the last sublayer's <= 2-D gathers.
+
+    With fewer than three expert gathers there is one sublayer, so ``first*``
+    and ``last*`` agree except that ``first_dense`` drops dense gathers after
+    the experts.
+    """
+    if kind == "all":
+        return weights, chains
+    node_order = {n: i for i, n in enumerate(graph.nodes)}
+
+    def ndim(w: fx.Node) -> int:
+        return getattr(w.meta.get("val"), "ndim", 0)
+
+    expert_indices = [i for i, w in enumerate(weights) if ndim(w) == 3]
+    all_indices = range(len(weights))
+    if kind == "experts":
+        keep = set(expert_indices)
+    elif kind == "first_experts":
+        keep = set(expert_indices[:2])
+    elif kind == "last_experts":
+        keep = set(expert_indices[-2:])
+    elif kind == "first":
+        if expert_indices:
+            second = expert_indices[min(1, len(expert_indices) - 1)]
+            cutoff = node_order[weights[second]]
+            keep = {i for i in all_indices if node_order[weights[i]] <= cutoff}
+        else:
+            keep = set(all_indices)
+    elif kind == "first_dense":
+        cutoff = (
+            node_order[weights[expert_indices[0]]] if expert_indices else None
+        )
+        keep = {
+            i
+            for i in all_indices
+            if ndim(weights[i]) <= 2
+            and (cutoff is None or node_order[weights[i]] < cutoff)
+        }
+    elif kind in ("last", "last_dense"):
+        # The end of the second-to-last sublayer: its second expert gather.
+        cutoff = (
+            node_order[weights[expert_indices[-3]]]
+            if len(expert_indices) > 2
+            else None
+        )
+        keep = {
+            i
+            for i in all_indices
+            if (cutoff is None or node_order[weights[i]] > cutoff)
+            and (kind == "last" or ndim(weights[i]) <= 2)
+        }
+    else:
+        raise ValueError(f"unknown prefetch filter kind {kind!r}")
+    return (
+        [w for i, w in enumerate(weights) if i in keep],
+        [c for i, c in enumerate(chains) if i in keep],
+    )
+
+
+# ``compile.scan_backward_weight_prefetch_mode`` -> ``filter_gathers_by_position``
+# kind. The backward scan runs a period's sublayers in reverse, so the first
+# sublayer its body runs is the last period position (``plast*``) and the last
+# one it runs is position 0 (``p0*``).
+BACKWARD_PREFETCH_MODES = {
+    "all": "all",
+    "experts": "experts",
+    "plast": "first",
+    "plast_experts": "first_experts",
+    "plast_dense": "first_dense",
+    "p0": "last",
+    "p0_experts": "last_experts",
+    "p0_dense": "last_dense",
+}
+
+
+def select_backward_prefetch_gathers(
+    graph: fx.Graph,
+    weights: list[fx.Node],
+    chains: list[list[fx.Node]],
+    mode: str,
+) -> tuple[list[fx.Node], list[list[fx.Node]]]:
+    """The backward weight gathers ``mode`` (a ``BACKWARD_PREFETCH_MODES`` key) keeps.
+
+    Raises:
+        ValueError: if ``mode`` is not a ``BACKWARD_PREFETCH_MODES`` key.
+    """
+    kind = BACKWARD_PREFETCH_MODES.get(mode)
+    if kind is None:
+        raise ValueError(
+            "compile.scan_backward_weight_prefetch_mode must be one of "
+            f"{tuple(BACKWARD_PREFETCH_MODES)}, got {mode!r}"
+        )
+    return filter_gathers_by_position(graph, weights, chains, kind)
 
 
 def is_step_input(node: fx.Node) -> bool:
@@ -359,7 +479,7 @@ def _gather_next_weights(
     return [env[w] for w in weights]
 
 
-def _prefetch_in_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
+def _prefetch_in_scan(gm: fx.GraphModule, scan: fx.Node, mode: str = "all") -> int:
     """Rewrites one backward scan; returns how many gathers became carries."""
     body_attr, init, xs, additional = scan.args[:4]
     body: fx.GraphModule = getattr(gm, body_attr.target)
@@ -379,6 +499,21 @@ def _prefetch_in_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
     weights, chains = find_weight_gathers(body.graph, {row}, parameter_stacks)
     if not weights:
         return 0
+    total_candidates = len(weights)
+    weights, chains = select_backward_prefetch_gathers(
+        body.graph, weights, chains, mode
+    )
+    if mode != "all":
+        logger.info(
+            "[scan_bwd_weight_prefetch] %s: mode=%s selected %d/%d gathers: %s",
+            scan.name,
+            mode,
+            len(weights),
+            total_candidates,
+            [tuple(w.meta["val"].shape) for w in weights],
+        )
+    if not weights:
+        return 0
     first_weights = _gather_first_weights(gm, scan, row, invariant, weights, chains)
     next_weights = _gather_next_weights(body.graph, row, invariant, weights, chains)
     replace_gathers_with_carries(body, weights, chains, next_weights, n_init)
@@ -387,26 +522,34 @@ def _prefetch_in_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
 
 
 def apply_scan_backward_weight_prefetch(
-    gm: fx.GraphModule, example_inputs=None
+    gm: fx.GraphModule, example_inputs=None, *, mode: str = "all"
 ) -> fx.GraphModule:
     """Carries each backward scan's weight gathers one step ahead.
 
     Args:
         gm: The traced step, modified in place.
         example_inputs: Unused; the pass-pipeline signature.
+        mode: Which weight gathers to carry (a ``BACKWARD_PREFETCH_MODES``
+            key); ``"all"`` carries every one.
 
     Returns:
         ``gm``.
 
     Raises:
         ValueError: if no backward scan has a weight gather to move, since
-            enabling the pass there is a configuration error.
+            enabling the pass there is a configuration error, or if ``mode``
+            is unknown.
     """
     del example_inputs
+    if mode not in BACKWARD_PREFETCH_MODES:
+        raise ValueError(
+            "compile.scan_backward_weight_prefetch_mode must be one of "
+            f"{tuple(BACKWARD_PREFETCH_MODES)}, got {mode!r}"
+        )
     moved = 0
     scans = [n for n in gm.graph.nodes if _is_reverse_by_index_scan(n)]
     for scan in scans:
-        count = _prefetch_in_scan(gm, scan)
+        count = _prefetch_in_scan(gm, scan, mode)
         logger.info(
             "[scan_bwd_weight_prefetch] %s: %d weight gathers carried one step ahead",
             scan.name,

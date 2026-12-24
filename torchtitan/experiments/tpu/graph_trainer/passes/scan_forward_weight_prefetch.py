@@ -34,6 +34,10 @@ weights it joins with the Splash output become carries: its barrier then joins
 a carry and no longer holds their gathers. The moved gathers start a layer
 earlier instead, so the two can be on together (256-chip bf16 recipe, both
 on vs the under-attention pass alone: 7.412 -> 6.955 s/step).
+
+``compile.scan_forward_weight_prefetch_mode`` carries only some of the weights,
+picked by their position in a periodic (hybrid) scan body; see
+``FORWARD_PREFETCH_MODES``. The default, ``"all"``, carries every one.
 """
 
 from __future__ import annotations
@@ -47,6 +51,7 @@ from torchtitan.experiments.tpu.graph_trainer.passes.scan_backward_weight_prefet
     add_carries_to_scan,
     copy_chain,
     fake_call,
+    filter_gathers_by_position,
     find_weight_gathers,
     is_step_input,
     replace_gathers_with_carries,
@@ -90,7 +95,49 @@ def _row_of(
     return squeezed
 
 
-def _prefetch_in_forward_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
+# ``compile.scan_forward_weight_prefetch_mode`` -> ``filter_gathers_by_position``
+# kind; the forward body runs period position 0 first.
+FORWARD_PREFETCH_MODES = {
+    "all": "all",
+    "experts": "experts",
+    "p0": "first",
+    "p0_experts": "first_experts",
+    "p0_dense": "first_dense",
+}
+
+
+def select_forward_prefetch_gathers(
+    graph: fx.Graph,
+    weights: list[fx.Node],
+    chains: list[list[fx.Node]],
+    mode: str,
+) -> tuple[list[fx.Node], list[list[fx.Node]]]:
+    """The forward weight gathers ``mode`` keeps.
+
+    Modes:
+      - ``"all"`` (default): every row-gathered weight.
+      - ``"experts"``: only 3-D expert weight gathers (e.g. ``w13``, ``w2``).
+      - ``"p0"``: every gather up through position 0's two expert weight
+        gathers (no carries for sublayers 1..P-1 of a periodic body).
+      - ``"p0_experts"``: only position 0's two expert weight gathers.
+      - ``"p0_dense"``: only the <= 2-D gathers before the first expert
+        weight gather (position 0's attention/GDN/router weights).
+
+    Raises:
+        ValueError: if ``mode`` is not a ``FORWARD_PREFETCH_MODES`` key.
+    """
+    kind = FORWARD_PREFETCH_MODES.get(mode)
+    if kind is None:
+        raise ValueError(
+            "compile.scan_forward_weight_prefetch_mode must be one of "
+            f"{tuple(FORWARD_PREFETCH_MODES)}, got {mode!r}"
+        )
+    return filter_gathers_by_position(graph, weights, chains, kind)
+
+
+def _prefetch_in_forward_scan(
+    gm: fx.GraphModule, scan: fx.Node, mode: str = "all"
+) -> int:
     """Rewrites one forward scan; returns how many gathers became carries."""
     body_attr, init, xs, additional = scan.args[:4]
     body: fx.GraphModule = getattr(gm, body_attr.target)
@@ -111,6 +158,19 @@ def _prefetch_in_forward_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
     }
 
     weights, chains = find_weight_gathers(graph, parameter_rows, parameter_stacks)
+    if not weights:
+        return 0
+    total_candidates = len(weights)
+    weights, chains = select_forward_prefetch_gathers(graph, weights, chains, mode)
+    if mode != "all":
+        logger.info(
+            "[scan_fwd_weight_prefetch] %s: mode=%s selected %d/%d gathers: %s",
+            scan.name,
+            mode,
+            len(weights),
+            total_candidates,
+            [tuple(w.meta["val"].shape) for w in weights],
+        )
     if not weights:
         return 0
     read_rows = [
@@ -203,24 +263,32 @@ def _prefetch_in_forward_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
 
 
 def apply_scan_forward_weight_prefetch(
-    gm: fx.GraphModule, example_inputs=None
+    gm: fx.GraphModule, example_inputs=None, *, mode: str = "all"
 ) -> fx.GraphModule:
     """Carries each forward scan's weight gathers one step ahead.
 
     Args:
         gm: The traced step, modified in place.
         example_inputs: Unused; the pass-pipeline signature.
+        mode: Which weight gathers to carry (a ``FORWARD_PREFETCH_MODES``
+            key); ``"all"`` carries every one.
 
     Returns:
         ``gm``.
 
     Raises:
         ValueError: if no forward scan has a weight gather to move, since
-            enabling the pass there is a configuration error.
+            enabling the pass there is a configuration error, or if ``mode``
+            is unknown.
     """
     del example_inputs
+    if mode not in FORWARD_PREFETCH_MODES:
+        raise ValueError(
+            "compile.scan_forward_weight_prefetch_mode must be one of "
+            f"{tuple(FORWARD_PREFETCH_MODES)}, got {mode!r}"
+        )
     scans = [n for n in gm.graph.nodes if _is_forward_scan(n)]
-    moved = sum(_prefetch_in_forward_scan(gm, scan) for scan in scans)
+    moved = sum(_prefetch_in_forward_scan(gm, scan, mode) for scan in scans)
     if not moved:
         raise ValueError(
             "compile.scan_forward_weight_prefetch found no forward scan with "

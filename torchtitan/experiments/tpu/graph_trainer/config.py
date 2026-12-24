@@ -376,6 +376,7 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # With scan: carry microbatch 1's MoE combine reduce-scatter across scanned
   # layer boundaries so it overlaps with the next layer's microbatch 0
   # attention/router/shared block. Requires ``--compile.use-scan-layers``,
+  # ``TT_SCAN_MOE_PIPELINE=3`` (pure-SC/TC mode),
   # ``compile.memory_policy='tpu_selective_and_offload'``, and
   # ``'layer_output'`` in both ``compile.save_regions`` and
   # ``compile.scan_offload`` (so saved ``layer_output`` tensors are offloaded

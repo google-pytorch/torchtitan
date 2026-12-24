@@ -18,7 +18,8 @@ Which saves go to host is chosen by name (``compile.scan_offload``):
 * a save region, e.g. ``attention.inner_attention``: the body outputs whose
   op carries that ``remat_region`` label. ``scan_with_remat_policy`` saves it.
 
-Saves not named stay in HBM.
+Saves not named stay in HBM (except on multi-carry scans, which raise if an
+extra carry ``k >= 1`` is saved or if any ``layer_output`` save stays in HBM).
 
 ``cpu_offload.apply_cpu_offload_pass`` can't do this: it reloads before the
 first backward user, which is the backward scan node, so all rows would land
@@ -293,9 +294,10 @@ def offload_scan_activations(
 ) -> torch.fx.GraphModule:
     """Move each forward scan's saves named in ``names`` to host, inside the loops.
 
-    Raises if a name matches no save, or if a forward scan saves no carry:
-    asking for the offload and silently not getting it gives a correct run at
-    the wrong memory.
+    Raises if a name matches no save, if a forward scan saves no carry, or if
+    a multi-carry scan saves an extra carry (``k >= 1``) or leaves any
+    ``layer_output`` save in HBM: asking for the offload and silently not
+    getting it gives a correct run at the wrong memory.
     """
     found = dict.fromkeys(names, 0)
     no_carry = []  # Forward scans that save no carry, e.g. one of two segments.
@@ -307,25 +309,11 @@ def offload_scan_activations(
         body = _scan_body(gm, node)
         outs = _outputs(body)
         num_carries = len(node.args[1])
-        # Guard multi-carry scans (e.g. compile.scan_moe_cross_layer): saving
-        # extra carry placeholders (k >= 1, such as prev_partial_b) across all
-        # layers silently bloats HBM because SAVED_CARRY only offloads carry 0.
-        if num_carries > 1:
-            for idx in range(num_carries, len(outs)):
-                o = outs[idx]
-                carry_k = _saved_carry_index(body, o, num_carries)
-                if carry_k is not None and carry_k >= 1:
-                    val = o.meta.get("val") if isinstance(o, Node) else None
-                    shape = tuple(val.shape) if isinstance(val, torch.Tensor) else None
-                    raise RuntimeError(
-                        f"scan offload: {node.name} saves extra carry "
-                        f"placeholder {carry_k} ({o.name} shape={shape}) at "
-                        f"body output {idx}; ensure '{LAYER_OUTPUT}' is in "
-                        "compile.save_regions so backward does not retain "
-                        "carried intermediates in HBM"
-                    )
         # Log every forward-scan output beyond carries so logs prove exactly
-        # which stacks are saved (offloaded vs resident in HBM).
+        # which stacks are saved (offloaded vs resident in HBM), and guard
+        # multi-carry scans (e.g. compile.scan_moe_cross_layer) against saving
+        # extra carry placeholders (k >= 1, such as prev_partial_b) across all
+        # layers (SAVED_CARRY only offloads carry 0).
         for idx in range(num_carries, len(outs)):
             o = outs[idx]
             val = o.meta.get("val") if isinstance(o, Node) else None
@@ -337,6 +325,14 @@ def offload_scan_activations(
                 else None
             )
             carry_k = _saved_carry_index(body, o, num_carries)
+            if num_carries > 1 and carry_k is not None and carry_k >= 1:
+                raise RuntimeError(
+                    f"scan offload: {node.name} saves extra carry "
+                    f"placeholder {carry_k} ({o.name} shape={shape}) at "
+                    f"body output {idx}; ensure '{LAYER_OUTPUT}' is in "
+                    "compile.save_regions so backward does not retain "
+                    "carried intermediates in HBM"
+                )
             kind = (
                 f"carry[{carry_k}]"
                 if carry_k is not None

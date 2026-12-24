@@ -193,28 +193,6 @@ class _DifferentiableZero(torch.autograd.Function):
         return None, None
 
 
-def _call_scan_with_remat_policy(
-    body,
-    init,
-    xs,
-    save_regions: frozenset[str],
-    *,
-    require_all: bool = True,
-    saved_out: set[str] | None = None,
-):
-    """Calls ``scan_with_remat_policy``, omitting default multi-segment kwargs."""
-    if require_all and saved_out is None:
-        return scan_with_remat_policy(body, init, xs, save_regions)
-    return scan_with_remat_policy(
-        body,
-        init,
-        xs,
-        save_regions,
-        require_all=require_all,
-        saved_out=saved_out,
-    )
-
-
 def _has_routed_ep_experts(module: nn.Module) -> bool:
     """Whether ``module`` contains TPU EP routed experts (or a staged stand-in)."""
     return any(
@@ -731,59 +709,27 @@ def _run_moe_pipelined_layers(
 
         if plan.pure_sc_tc:
             # Pure-SC || pure-TC 4-phase schedule:
-            # Stage 2: mb0 pure-SC Dispatch AG || mb1 Attn + Router + Shared
-            x_all_a, scores_all_a, ids_all_a = routed.ep_dispatch_ag_stage(
-                normed_a, scores_a, ids_a
-            )
-            base_b, normed_b, scores_b, ids_b, counts_b = (
-                _run_attn_route_intercept(
-                    template, layer_params, routed, h_b, args_b, kwargs_b
-                )
-            )
-            if plan.barriers > 0:
-                x_all_a, scores_all_a, normed_b = _pipeline_barrier_tie_dispatch(
-                    plan.barriers, x_all_a, scores_all_a, normed_b
-                )
-            # Stage 3: mb1 pure-SC Dispatch AG || mb0 pure-TC (routing+gather+GMM+reduce)
             metas_sc_tc: list[Any] | None = [] if record_pos_load else None
-            stage_meta_kwargs = (
-                {"metadata_out": metas_sc_tc} if metas_sc_tc is not None else {}
-            )
-            x_all_b, scores_all_b, ids_all_b = routed.ep_dispatch_ag_stage(
-                normed_b, scores_b, ids_b
-            )
-            partial_a = routed.ep_gather_experts_reduce_stage(
-                x_all_a,
-                scores_all_a,
-                ids_all_a,
+            h_a, partial_b, base_b, normed_b = _run_pure_sc_tc_stages_2_to_4(
+                template,
+                layer_params,
+                routed,
+                experts_params,
+                plan,
+                base_a,
                 normed_a,
-                experts_params=experts_params,
-                **stage_meta_kwargs,
-            )
-            if plan.barriers > 0:
-                x_all_b, scores_all_b, partial_a = _pipeline_barrier_tie_dispatch(
-                    plan.barriers, x_all_b, scores_all_b, partial_a
-                )
-            # Stage 4: mb0 pure-SC Combine RS || mb1 pure-TC (routing+gather+GMM+reduce)
-            comb_a = routed.ep_combine_rs_stage(partial_a, normed_a)
-            h_a = base_a + comb_a.reshape_as(base_a)
-            partial_b = routed.ep_gather_experts_reduce_stage(
-                x_all_b,
-                scores_all_b,
-                ids_all_b,
-                normed_b,
-                experts_params=experts_params,
-                **stage_meta_kwargs,
+                scores_a,
+                ids_a,
+                h_b,
+                args_b,
+                kwargs_b,
+                metadata_out=metas_sc_tc,
             )
             if metas_sc_tc is not None:
                 layer_stats.append(
                     routed.ep_load_stats_from_metadata(
                         metas_sc_tc, normed_a.numel() // normed_a.shape[-1]
                     )
-                )
-            if plan.barriers > 0:
-                h_a, partial_b = _pipeline_barrier_tie(
-                    plan.barriers, h_a, partial_b
                 )
             if save_outputs and position < len(templates) - 1:
                 with annotate_region(LAYER_OUTPUT):
@@ -926,6 +872,91 @@ def _run_moe_pipelined_layers(
     return merged
 
 
+def _run_pure_sc_tc_stages_2_to_4(
+    template: nn.Module,
+    layer_params: dict[str, torch.Tensor],
+    routed: nn.Module,
+    experts_params: dict[str, torch.Tensor] | None,
+    plan: _MoePipelinePlan,
+    base_a: torch.Tensor,
+    normed_a: torch.Tensor,
+    scores_a: torch.Tensor,
+    ids_a: torch.Tensor,
+    h_b: torch.Tensor,
+    args_b: list[Any],
+    kwargs_b: dict[str, Any],
+    *,
+    metadata_out: list[Any] | None = None,
+    require_plain_partial: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pure-SC || pure-TC Stages 2-4 shared by unrolled and cross-layer scan.
+
+    Returns ``(h_a_next, partial_b, base_b, normed_b)``.
+    """
+    # Stage 2: MB0 pure-SC Dispatch AG || MB1 Attn + Router + Shared.
+    x_all_a, scores_all_a, ids_all_a = routed.ep_dispatch_ag_stage(
+        normed_a, scores_a, ids_a
+    )
+    base_b, normed_b, scores_b, ids_b, _counts_b = _run_attn_route_intercept(
+        template, layer_params, routed, h_b, args_b, kwargs_b
+    )
+    if plan.barriers > 0:
+        x_all_a, scores_all_a, normed_b = _pipeline_barrier_tie_dispatch(
+            plan.barriers, x_all_a, scores_all_a, normed_b
+        )
+
+    # Stage 3: MB1 pure-SC Dispatch AG || MB0 pure-TC (routing+gather+GMM+reduce).
+    stage_meta_kwargs = (
+        {"metadata_out": metadata_out} if metadata_out is not None else {}
+    )
+    x_all_b, scores_all_b, ids_all_b = routed.ep_dispatch_ag_stage(
+        normed_b, scores_b, ids_b
+    )
+    partial_a = routed.ep_gather_experts_reduce_stage(
+        x_all_a,
+        scores_all_a,
+        ids_all_a,
+        normed_a,
+        experts_params=experts_params,
+        **stage_meta_kwargs,
+    )
+    if require_plain_partial and (
+        partial_a is None or isinstance(partial_a, tuple)
+    ):
+        raise ValueError(
+            "compile.scan_moe_cross_layer requires a plain tensor partial from "
+            "ep_gather_experts_reduce_stage (got None or tuple carrier)."
+        )
+    if plan.barriers > 0:
+        x_all_b, scores_all_b, partial_a = _pipeline_barrier_tie_dispatch(
+            plan.barriers, x_all_b, scores_all_b, partial_a
+        )
+
+    # Stage 4: MB0 pure-SC Combine RS || MB1 pure-TC (routing+gather+GMM+reduce).
+    comb_a = routed.ep_combine_rs_stage(partial_a, normed_a)
+    h_a_next = base_a + comb_a.reshape_as(base_a)
+    partial_b = routed.ep_gather_experts_reduce_stage(
+        x_all_b,
+        scores_all_b,
+        ids_all_b,
+        normed_b,
+        experts_params=experts_params,
+        **stage_meta_kwargs,
+    )
+    if require_plain_partial and (
+        partial_b is None or isinstance(partial_b, tuple)
+    ):
+        raise ValueError(
+            "compile.scan_moe_cross_layer requires a plain tensor partial_b "
+            "from ep_gather_experts_reduce_stage (got None or tuple carrier)."
+        )
+    if plan.barriers > 0:
+        h_a_next, partial_b = _pipeline_barrier_tie(
+            plan.barriers, h_a_next, partial_b
+        )
+    return h_a_next, partial_b, base_b, normed_b
+
+
 def _run_moe_cross_layer_step(
     carry: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     args_a: list[Any],
@@ -960,60 +991,21 @@ def _run_moe_cross_layer_step(
     if plan.barriers > 0:
         h_b, normed_a = _pipeline_barrier_tie(plan.barriers, h_b, normed_a)
 
-    # Stage 2: MB0 pure-SC Dispatch AG || MB1 Attn+Router+Shared.
-    x_all_a, scores_all_a, ids_all_a, *extra_a = routed.ep_dispatch_ag_stage(
-        normed_a, scores_a, ids_a
-    )
-    base_b, normed_b, scores_b, ids_b, _counts_b = _run_attn_route_intercept(
-        template, layer_params, routed, h_b, args_b, kwargs_b
-    )
-    if plan.barriers > 0:
-        x_all_a, scores_all_a, normed_b = _pipeline_barrier_tie_dispatch(
-            plan.barriers, x_all_a, scores_all_a, normed_b
-        )
-
-    # Stage 3: MB1 pure-SC Dispatch AG || MB0 pure-TC (routing+gather+GMM+reduce).
-    x_all_b, scores_all_b, ids_all_b, *extra_b = routed.ep_dispatch_ag_stage(
-        normed_b, scores_b, ids_b
-    )
-    partial_a = routed.ep_gather_experts_reduce_stage(
-        x_all_a,
-        scores_all_a,
-        ids_all_a,
+    h_a_next, partial_b, base_b, _normed_b = _run_pure_sc_tc_stages_2_to_4(
+        template,
+        layer_params,
+        routed,
+        experts_params,
+        plan,
+        base_a,
         normed_a,
-        *extra_a,
-        experts_params=experts_params,
+        scores_a,
+        ids_a,
+        h_b,
+        args_b,
+        kwargs_b,
+        require_plain_partial=True,
     )
-    if partial_a is None or isinstance(partial_a, tuple):
-        raise ValueError(
-            "compile.scan_moe_cross_layer requires a plain tensor partial from "
-            "ep_gather_experts_reduce_stage (got None or tuple carrier)."
-        )
-    if plan.barriers > 0:
-        x_all_b, scores_all_b, partial_a = _pipeline_barrier_tie_dispatch(
-            plan.barriers, x_all_b, scores_all_b, partial_a
-        )
-
-    # Stage 4: MB0 pure-SC Combine RS || MB1 pure-TC (routing+gather+GMM+reduce).
-    comb_a = routed.ep_combine_rs_stage(partial_a, normed_a)
-    h_a_next = base_a + comb_a.reshape_as(base_a)
-    partial_b = routed.ep_gather_experts_reduce_stage(
-        x_all_b,
-        scores_all_b,
-        ids_all_b,
-        normed_b,
-        *extra_b,
-        experts_params=experts_params,
-    )
-    if partial_b is None or isinstance(partial_b, tuple):
-        raise ValueError(
-            "compile.scan_moe_cross_layer requires a plain tensor partial_b from "
-            "ep_gather_experts_reduce_stage (got None or tuple carrier)."
-        )
-    if plan.barriers > 0:
-        h_a_next, partial_b = _pipeline_barrier_tie(
-            plan.barriers, h_a_next, partial_b
-        )
     if (
         partial_b.shape != prev_partial_b.shape
         or partial_b.dtype != prev_partial_b.dtype
@@ -2061,7 +2053,7 @@ class LayerStack:
 
         # The remat policy and the EP mesh window as in `run`.
         with _scan_spmd_mesh_window():
-            carry, ys = _call_scan_with_remat_policy(
+            carry, ys = scan_with_remat_policy(
                 scan_body,
                 h,
                 xs,
@@ -2648,7 +2640,7 @@ class LayerStack:
                 )
                 with _scan_spmd_mesh_window():
                     (h_a_last, partial_b_last, base_b_last), ys = (
-                        _call_scan_with_remat_policy(
+                        scan_with_remat_policy(
                             cross_layer_scan_body,
                             (h_a0, zeros_partial, h_b0),
                             xs,
@@ -2670,7 +2662,7 @@ class LayerStack:
                 # gone. See `scan_remat_policy`.
                 # The EP mesh window: see `_scan_spmd_mesh_window`.
                 with _scan_spmd_mesh_window():
-                    carry, ys = _call_scan_with_remat_policy(
+                    carry, ys = scan_with_remat_policy(
                         scan_body,
                         h,
                         xs,
@@ -2988,8 +2980,9 @@ def _apply_stacked_layers(
         )
     if cross_layer_moe_carry and not any_routed_stack:
         raise ValueError(
-            "compile.scan_moe_cross_layer requires TPU expert parallelism "
-            "(TpuRoutedExperts, EP > 1) in at least one scan segment"
+            "compile.scan_moe_cross_layer requires TPU routed experts "
+            "(TpuRoutedExperts or ep_dispatch_ag_stage) in at least one scan "
+            "segment"
         )
     if use_scan:
         # Logged because `compile.memory_policy` does not reach the

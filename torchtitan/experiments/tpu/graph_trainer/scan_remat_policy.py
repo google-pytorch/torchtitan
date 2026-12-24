@@ -16,7 +16,7 @@ op's ``remat_region`` (see ``remat_regions.py``):
 
 import functools
 import warnings
-from collections.abc import Callable, Set
+from collections.abc import Callable, Collection
 
 import torch
 from torch._functorch import config as functorch_config
@@ -69,7 +69,7 @@ _OPTIONAL_SAVE_REGIONS = frozenset({ATTENTION_INDEXER_MASK})
 
 
 def scan_body_policy(
-    save_regions: Set[str], saved: set[str] | None = None
+    save_regions: Collection[str], saved: set[str] | None = None
 ) -> Callable:
     """The SAC policy: save the expert counts and ``save_regions``, recompute the rest.
 
@@ -120,7 +120,10 @@ def _scan_with_static_shapes(body: Callable, init, xs):
 
 
 def _validate_saved_regions(
-    save_regions: Set[str], saved: Set[str], *, scope: str = "the scan body"
+    save_regions: Collection[str],
+    saved: Collection[str],
+    *,
+    scope: str = "the scan body",
 ) -> None:
     """Validates requested save regions, warning on optional regions (e.g. V3.2 mask)."""
     missing = set(save_regions) - set(saved)
@@ -143,7 +146,7 @@ def scan_with_remat_policy(
     body: Callable,
     init,
     xs,
-    save_regions: Set[str] = frozenset(),
+    save_regions: Collection[str] = frozenset(),
     *,
     require_all: bool = True,
     saved_out: set[str] | None = None,

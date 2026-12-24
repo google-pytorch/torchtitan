@@ -2794,7 +2794,7 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
             stacks[key] = param.detach().clone()
         stack.fsdp_plan = {key: self._spec() for _, _, key in stack.entries}
 
-        def fake_scan(body, carry, xs, regions):
+        def fake_scan(body, carry, xs, regions, **_kwargs):
             del regions
             n_rows = next(iter(xs.values())).shape[0]
             for row in range(n_rows):
@@ -3939,7 +3939,7 @@ class TestPeriodicFlattenedEpStacks(unittest.TestCase):
     def test_periodic_and_homogeneous_ep_flattened_stacks_use_local_experts(self):
         """Regression test: 4 experts, ep=2, efsdp=4 (8 ranks) reshapes to 2 local experts."""
 
-        def fake_scan(body, carry, xs, regions):
+        def fake_scan(body, carry, xs, regions, **_kwargs):
             del regions
             n_rows = next(iter(xs.values())).shape[0]
             for row in range(n_rows):
@@ -3998,7 +3998,7 @@ class TestPeriodicFlattenedEpStacks(unittest.TestCase):
                         self.assertEqual(q_shape, expected_q)
 
 
-class CrossLayerMoeScanTest(absltest.TestCase):
+class TestCrossLayerMoeScan(unittest.TestCase):
     """Uniform N-layer cross-layer 2-MB MoE scan carry parity and guards."""
 
     @staticmethod
@@ -4635,7 +4635,7 @@ class CrossLayerMoeScanTest(absltest.TestCase):
             segment_lengths=(2, 3),
             cross_layer_moe_carry=True,
         )
-        self.assertLen(model_test.layers.stacks, 2)
+        self.assertEqual(len(model_test.layers.stacks), 2)
         self.assertTrue(model_test.layers.cross_layer_moe_carry)
 
         with torch.no_grad():
@@ -4684,6 +4684,290 @@ class CrossLayerMoeScanTest(absltest.TestCase):
                 atol=1e-5,
                 msg=f"grad mismatch on {pname}",
             )
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_multi_segment_scan_raises_when_save_region_missing_everywhere(
+        self,
+    ):
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            ATTENTION_INNER_ATTENTION,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _apply_stacked_layers,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
+            _torch_has_scan_sac_fixes,
+        )
+
+        if not _torch_has_scan_sac_fixes():
+            self.skipTest("Requires PyTorch scan SAC fixes")
+        dense_cls = self._make_dense_block_cls()
+        dim = 8
+        model = self._make_loop_model(
+            nn.ModuleDict({
+                "0": dense_cls(dim),
+                "1": dense_cls(dim),
+                "2": dense_cls(dim),
+                "3": dense_cls(dim),
+            })
+        )
+        _apply_stacked_layers(
+            model,
+            use_scan=True,
+            save_regions=(ATTENTION_INNER_ATTENTION,),
+            segment_lengths=(2, 2),
+        )
+        self.assertEqual(len(model.layers.stacks), 2)
+        x = torch.randn(4, 4, dim, requires_grad=True)
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(ValueError, "any scan segment"):
+            model(x)
+
+    def test_roe_partial_shape_ep_scaled_2d_and_3d(self):
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _roe_partial_shape,
+        )
+
+        class _IntMesh:
+            def __init__(self, ep_size: int):
+                self._ep_size = ep_size
+
+            def size(self) -> int:
+                return self._ep_size
+
+        class _Dispatcher:
+            def __init__(self, ep_mesh, resolve_3d=None):
+                self.ep_mesh = ep_mesh
+                if resolve_3d is not None:
+                    self._resolve_roe_3d_tokens = resolve_3d
+
+        class _Routed(nn.Module):
+            def __init__(self, dispatcher):
+                super().__init__()
+                self.token_dispatcher = dispatcher
+
+        h_bf16 = torch.zeros(2, 8, 256, dtype=torch.bfloat16)
+        seen_args: list[tuple[int, int]] = []
+
+        def _resolve_false(hidden_dim: int, itemsize: int) -> bool:
+            seen_args.append((hidden_dim, itemsize))
+            return False
+
+        def _resolve_true(hidden_dim: int, itemsize: int) -> bool:
+            seen_args.append((hidden_dim, itemsize))
+            return True
+
+        self.assertEqual(
+            _roe_partial_shape(_Routed(_Dispatcher(_IntMesh(4), _resolve_false)), h_bf16),
+            (64, 256),
+        )
+        self.assertEqual(
+            _roe_partial_shape(_Routed(_Dispatcher(_IntMesh(4), _resolve_true)), h_bf16),
+            (64, 2, 128),
+        )
+        self.assertEqual(seen_args, [(256, 2), (256, 2)])
+        # Without `_resolve_roe_3d_tokens`, defaults to 2D `(ep_size * T, D)`.
+        self.assertEqual(
+            _roe_partial_shape(_Routed(_Dispatcher(_IntMesh(4))), h_bf16),
+            (64, 256),
+        )
+        # Non-int `ep_mesh.size()` or missing mesh falls back to `h_mb.shape`.
+        self.assertEqual(
+            _roe_partial_shape(_Routed(_Dispatcher(MagicMock())), h_bf16),
+            (2, 8, 256),
+        )
+        self.assertEqual(
+            _roe_partial_shape(_Routed(_Dispatcher(None)), h_bf16),
+            (2, 8, 256),
+        )
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_cross_layer_scan_ep_scaled_carry_2d_3d_and_mismatch(self):
+        from torchtitan.experiments.tpu.components import scan_backward_patch
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            LAYER_OUTPUT,
+        )
+
+        self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
+        block_cls = TestPeriodicMoePipeline._make_generic_moe_block_cls()
+        ep_size = 2
+        dim = 128
+
+        class _IntMesh:
+            def size(self) -> int:
+                return ep_size
+
+        def _configure_ep_routed(
+            layers: nn.ModuleDict,
+            *,
+            tokens_3d: bool,
+            bad_shape: bool = False,
+            bad_dtype: bool = False,
+        ):
+            for blk in layers.values():
+                routed = blk.moe.routed_experts
+                routed.token_dispatcher.ep_mesh = _IntMesh()
+                routed.token_dispatcher._resolve_roe_3d_tokens = (
+                    lambda _d, _e, _t=tokens_3d: _t
+                )
+                orig_gather = routed.ep_gather_experts_reduce_stage
+
+                def _ep_gather(
+                    x_all_GD,
+                    scores_all_GK,
+                    ids_all_GK,
+                    x_TD,
+                    *,
+                    experts_params=None,
+                    _orig=orig_gather,
+                    _t3d=tokens_3d,
+                    _bad_shape=bad_shape,
+                    _bad_dtype=bad_dtype,
+                ):
+                    out = _orig(
+                        x_all_GD,
+                        scores_all_GK,
+                        ids_all_GK,
+                        x_TD,
+                        experts_params=experts_params,
+                    )
+                    if _bad_shape:
+                        return out
+                    out_2d = out.reshape(-1, dim)
+                    partial = (out_2d / ep_size).repeat(ep_size, 1)
+                    if _t3d:
+                        partial = partial.reshape(
+                            partial.shape[0], dim // 128, 128
+                        )
+                    if _bad_dtype:
+                        partial = partial.to(torch.float64)
+                    return partial
+
+                def _ep_combine(partial_GD, x_TD):
+                    num_tokens = x_TD.numel() // dim
+                    if partial_GD.numel() == x_TD.numel():
+                        return partial_GD.reshape_as(x_TD)
+                    return (
+                        partial_GD.reshape(ep_size, num_tokens, dim)
+                        .sum(dim=0)
+                        .reshape_as(x_TD)
+                    )
+
+                routed.ep_gather_experts_reduce_stage = _ep_gather
+                routed.ep_combine_rs_stage = _ep_combine
+
+        # Happy paths: integer ep_mesh.size() for both 2D and 3D partial shapes.
+        for tokens_3d in (False, True):
+            with self.subTest(tokens_3d=tokens_3d):
+                (
+                    layers_ref,
+                    layers_test,
+                    pre_ref,
+                    pre_test,
+                    holder_ref,
+                    holder_test,
+                    stack_ref,
+                    stack_test,
+                ) = self._build_pair(block_cls, 3, dim)
+                _configure_ep_routed(layers_ref, tokens_3d=tokens_3d)
+                _configure_ep_routed(layers_test, tokens_3d=tokens_3d)
+
+                x_ref = torch.randn(2, 2, dim, requires_grad=True)
+                x_test = x_ref.detach().clone().requires_grad_(True)
+                grad_out = torch.randn(2, 2, dim)
+
+                with (
+                    torch._dynamo.config.patch(
+                        skip_fwd_side_effects_in_bwd_under_checkpoint=True
+                    ),
+                    patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
+                ):
+                    torch._dynamo.reset()
+                    out_ref = stack_ref.run(
+                        pre_ref(x_ref),
+                        use_scan=True,
+                        cross_layer_moe_carry=False,
+                    )
+                    (out_ref * grad_out).sum().backward()
+
+                with (
+                    torch._dynamo.config.patch(
+                        skip_fwd_side_effects_in_bwd_under_checkpoint=True
+                    ),
+                    patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
+                ):
+                    torch._dynamo.reset()
+                    out_test = stack_test.run(
+                        pre_test(x_test),
+                        use_scan=True,
+                        save_regions=(LAYER_OUTPUT,),
+                        cross_layer_moe_carry=True,
+                    )
+                    (out_test * grad_out).sum().backward()
+
+                torch.testing.assert_close(
+                    out_test, out_ref, rtol=1e-5, atol=1e-5
+                )
+                torch.testing.assert_close(
+                    x_test.grad, x_ref.grad, rtol=1e-5, atol=1e-5
+                )
+                for pname, pref in holder_ref.named_parameters():
+                    ptest = dict(holder_test.named_parameters())[pname]
+                    torch.testing.assert_close(
+                        ptest.grad, pref.grad, rtol=1e-5, atol=1e-5
+                    )
+
+        # Carry shape and dtype mismatch guards in `_run_moe_cross_layer_step`.
+        def _eager_scan(body, carry, xs, _regions, **_kwargs):
+            n_rows = next(iter(xs.values())).shape[0]
+            for row in range(n_rows):
+                carry, _ = body(carry, {k: v[row] for k, v in xs.items()})
+            return carry, None
+
+        for mode, kw in (
+            ("shape_mismatch", {"tokens_3d": False, "bad_shape": True}),
+            ("dtype_mismatch", {"tokens_3d": False, "bad_dtype": True}),
+        ):
+            with self.subTest(mode=mode):
+                _, layers_bad, _, pre_bad, _, _, _, stack_bad = (
+                    self._build_pair(block_cls, 3, dim)
+                )
+                _configure_ep_routed(layers_bad, **kw)
+                x_bad = torch.randn(2, 2, dim, requires_grad=True)
+                with (
+                    patch(
+                        "torchtitan.experiments.tpu.graph_trainer.layer_stack."
+                        "scan_with_remat_policy",
+                        side_effect=_eager_scan,
+                    ),
+                    patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
+                ):
+                    with self.assertRaisesRegex(
+                        ValueError, "carry shape/dtype mismatch"
+                    ):
+                        stack_bad.run(
+                            pre_bad(x_bad),
+                            use_scan=True,
+                            save_regions=(LAYER_OUTPUT,),
+                            cross_layer_moe_carry=True,
+                        )
+                with (
+                    torch._dynamo.config.patch(
+                        skip_fwd_side_effects_in_bwd_under_checkpoint=True
+                    ),
+                    patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": "3"}),
+                ):
+                    torch._dynamo.reset()
+                    with self.assertRaisesRegex(
+                        (ValueError, torch._dynamo.exc.Unsupported),
+                        "carry shape/dtype mismatch",
+                    ):
+                        stack_bad.run(
+                            pre_bad(x_bad),
+                            use_scan=True,
+                            save_regions=(LAYER_OUTPUT,),
+                            cross_layer_moe_carry=True,
+                        )
 
 
 if __name__ == "__main__":

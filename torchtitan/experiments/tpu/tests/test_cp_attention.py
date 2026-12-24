@@ -428,6 +428,167 @@ class CPShardTest(parameterized.TestCase):
         lb._generate_indices().reshape(-1).tolist(),
     )
 
+  @parameterized.parameters(
+      (32, 2, 2), (64, 4, 2), (64, 4, 4), (128, 8, 4),
+  )
+  def test_striped_headtail_bijection_roundtrip_and_cp_shard(
+      self, seq_len, cp, stripes
+  ):
+    """Multi-stripe head-tail is a balanced bijection with exact round-trip."""
+    from torchtitan.experiments.tpu.distributed.headtail import (  # pylint: disable=g-import-not-at-top
+        headtail_chunk_order,
+    )
+
+    order = headtail_chunk_order(cp, stripes)
+    self.assertEqual(sorted(order), list(range(2 * cp * stripes)))
+
+    pos = headtail_positions(seq_len, cp, stripes)
+    self.assertEqual(sorted(pos.tolist()), list(range(seq_len)))
+    per_rank = pos.reshape(cp, seq_len // cp)
+    rank_means = per_rank.mean(axis=1)
+    for m in rank_means:
+      self.assertAlmostEqual(float(m), (seq_len - 1) / 2.0, places=5)
+
+    x = torch.arange(2 * seq_len * 3, dtype=torch.float32).reshape(2, seq_len, 3)
+    reord = cp_attention.reorder_sequence(
+        x, cp_size=cp, seq_dim=1, to_contiguous=False, stripe_factor=stripes
+    )
+    restored = cp_attention.reorder_sequence(
+        reord, cp_size=cp, seq_dim=1, to_contiguous=True, stripe_factor=stripes
+    )
+    torch.testing.assert_close(restored, x)
+
+    # cp_shard with set_cp_headtail_stripes(stripes) shards B=1 via reorder_sequence.
+    raw = torch.arange(seq_len, dtype=torch.long)
+
+    def prepare(input_dict, input_shardings, cp_mesh, lb_type, ptrr_key):
+      del input_shardings, cp_mesh, ptrr_key
+      self.assertIsNone(lb_type)
+      for key in ("input", "positions"):
+        if key in input_dict:
+          input_dict[key] = input_dict[key].chunk(cp)[1]
+      return input_dict
+
+    cp_mesh = SimpleNamespace(
+        device_type="cpu", get_local_rank=lambda: 1, size=lambda dim=0: cp
+    )
+    with set_unflatten_seq_len(seq_len), cp_attention.set_cp_headtail_stripes(
+        stripes
+    ), mock.patch.object(
+        cp_attention, "prepare_context_parallel_input", prepare
+    ):
+      out = KVAllGatherCPInnerAttention.cp_shard(
+          {"input": raw.clone(), "positions": raw.clone()},
+          None,
+          cp_mesh,
+          "headtail",
+          None,
+      )
+    self.assertEqual(out["positions"].tolist(), per_rank[1].tolist())
+    self.assertEqual(cp_attention.get_cp_headtail_stripes(), 1)
+
+  def test_striped_headtail_rejects_splash_forward_and_mixed_config(self):
+    """Splash/SDPA forward fails closed when headtail_stripes > 1."""
+    cfg = KVAllGatherCPScaledDotProductInnerAttention.Config(headtail_stripes=4)
+    attn = cfg.build()
+    q = torch.randn(8, 2, 4)
+    with self.assertRaisesRegex(NotImplementedError, "headtail_stripes=1"):
+      attn(q, q, q)
+
+    c1 = KVAllGatherCPScaledDotProductInnerAttention.Config(headtail_stripes=2)
+    c2 = KVAllGatherCPScaledDotProductInnerAttention.Config(headtail_stripes=4)
+    fake_model = SimpleNamespace(
+        traverse=lambda cls: [("a", c1, None, None), ("b", c2, None, None)]
+    )
+    with self.assertRaisesRegex(ValueError, "Inconsistent headtail_stripes"):
+      cp_attention.get_model_cp_headtail_stripes(fake_model)
+
+  @parameterized.parameters(1, 4)
+  def test_mtp_decoder_preprocess_inputs_delegates_to_cp_shard(self, stripes):
+    """MTPDecoder.preprocess_inputs uses KVAllGatherCPInnerAttention.cp_shard."""
+    from torchtitan.models.deepseek_v3.mtp import MTPDecoder  # pylint: disable=g-import-not-at-top
+
+    cp, bsz, seq_len = 4, 2, 64
+    tokens = torch.arange(bsz * seq_len, dtype=torch.int64)
+    labels = tokens + 1000
+    positions = torch.cat([
+        torch.arange(seq_len, dtype=torch.int64),
+        torch.arange(seq_len, dtype=torch.int64),
+    ])
+
+    expected_reord = cp_attention.reorder_sequence(
+        tokens.reshape(bsz, seq_len),
+        cp_size=cp,
+        seq_dim=1,
+        to_contiguous=False,
+        stripe_factor=stripes,
+    )
+    expected_rank2 = expected_reord.reshape(bsz, cp, seq_len // cp)[:, 2, :].reshape(-1)
+
+    cp_mesh = SimpleNamespace(
+        device_type="cpu", get_local_rank=lambda: 2, size=lambda dim=0: cp
+    )
+    parallelism_context = SimpleNamespace(
+        cp_enabled=True,
+        get_mesh=lambda name: cp_mesh if name == "cp" else None,
+    )
+    parallelism = SimpleNamespace(
+        context_parallel_load_balancer="headtail",
+        context_parallel_ptrr_mask_key=None,
+    )
+
+    inner_cfg = KVAllGatherCPScaledDotProductInnerAttention.Config(
+        headtail_stripes=stripes
+    )
+    fake_decoder = SimpleNamespace(
+        mtp_layers=None,
+        config=SimpleNamespace(first_full_attention_backend=inner_cfg),
+    )
+    fake_decoder._cp_shard = (
+        lambda input_dict, *, input_shardings, parallelism_context, parallelism: (
+            MTPDecoder._cp_shard(
+                fake_decoder,
+                input_dict,
+                input_shardings=input_shardings,
+                parallelism_context=parallelism_context,
+                parallelism=parallelism,
+            )
+        )
+    )
+
+    def fake_prepare(input_dict, _shardings, _mesh, load_balancer, _ptrr):
+      self.assertIsNone(load_balancer)
+      for k in ("input", "labels", "positions"):
+        if k in input_dict and isinstance(input_dict[k], torch.Tensor):
+          input_dict[k] = torch.chunk(input_dict[k], cp, dim=0)[2]
+      return input_dict
+
+    with (
+        set_unflatten_seq_len(seq_len),
+        cp_attention.set_cp_headtail_stripes(stripes),
+        mock.patch.object(
+            cp_attention, "prepare_context_parallel_input", fake_prepare
+        ),
+        mock.patch(
+            "torchtitan.models.deepseek_v3.mtp.annotate_input_spmd_types",
+            side_effect=lambda _pc, b, _s: b,
+        ),
+    ):
+      out_tokens, out_labels, extra = MTPDecoder.preprocess_inputs(
+          fake_decoder,
+          {
+              "input": tokens.clone(),
+              "labels": labels.clone(),
+              "positions": positions.clone(),
+          },
+          parallelism_context=parallelism_context,
+          parallelism=parallelism,
+      )
+    self.assertEqual(out_tokens.tolist(), expected_rank2.tolist())
+    self.assertEqual(out_labels.tolist(), (expected_rank2 + 1000).tolist())
+    self.assertTrue(hasattr(extra["positions"], "_cp_full_segment_ids"))
+    self.assertEqual(tuple(extra["positions"]._cp_full_segment_ids.shape), (bsz, seq_len))
+
 
 @unittest.skipUnless(dist.is_available(), "torch.distributed is unavailable")
 class CompiledCPCollectivesTest(parameterized.TestCase):

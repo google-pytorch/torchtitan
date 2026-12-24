@@ -21,7 +21,6 @@ graph.
 import dataclasses
 import logging
 import math
-import os
 from typing import Any
 
 # With torch_tpu, torch must be imported before spmd_types to avoid a circular
@@ -45,6 +44,7 @@ __all__ = [
     "gather_slice",
     "plan_stacked_gathers",
     "reduce_max_like",
+    "set_native_all_gather_dim",
 ]
 
 
@@ -106,6 +106,20 @@ class ScanFSDPSpec:
 
 _orig_all_gather_single = funcol.all_gather_single
 _orig_reduce_scatter_single = funcol.reduce_scatter_single
+
+# `compile.scan_native_all_gather_dim`. Process-wide because the patched funcol
+# collectives below are reached from `spmd.all_gather`, which has no config in
+# hand; set by `apply_tpu_graph_trainer_model_transforms` for scanned models.
+_native_all_gather_dim = False
+
+
+def set_native_all_gather_dim(enabled: bool) -> None:
+    """Sets whether aligned collectives on dim > 0 use TorchTPU's native dim ops.
+
+    See ``_movedim_all_gather_tensor`` and ``_movedim_reduce_scatter_tensor``.
+    """
+    global _native_all_gather_dim
+    _native_all_gather_dim = enabled
 
 
 def _fold_rows(t: torch.Tensor, k: int) -> torch.Tensor:
@@ -172,7 +186,7 @@ def _movedim_all_gather_tensor(
        - Problem: PyTorch's default `funcol` implementation splits the output
          into `world_size` chunks and concatenates them along `gather_dim`,
          creating thousands of slice/concat ops at large scale.
-       - Solution: When ``TT_SCAN_NATIVE_AG_DIM=1`` and gathering a tile-aligned
+       - Solution: When ``scan_native_all_gather_dim`` and gathering a tile-aligned
          3D+ TPU tensor on ``gather_dim > 0`` (e.g. MoE expert weights
          ``[E, D_shard, F]``), emit TorchTPU's native ``tpu::_all_gather_dim``
          directly so XLA SparseCore offload produces the consumer's ``{2,1,0}``
@@ -192,7 +206,7 @@ def _movedim_all_gather_tensor(
         gather_dim += self.ndim
     if (
         gather_dim != 0
-        and os.environ.get("TT_SCAN_NATIVE_AG_DIM", "0") == "1"
+        and _native_all_gather_dim
         and self.device.type == "tpu"
         and _is_native_tpu_ag_dim_aligned(
             tuple(self.shape), gather_dim, self.element_size()
@@ -240,7 +254,7 @@ def _movedim_reduce_scatter_tensor(
         scatter_dim += self.ndim
     if (
         scatter_dim != 0
-        and os.environ.get("TT_SCAN_NATIVE_AG_DIM", "0") == "1"
+        and _native_all_gather_dim
         and self.device.type == "tpu"
         and self.ndim == 3
         and hasattr(getattr(torch.ops, "tpu", None), "_reduce_scatter_dim")

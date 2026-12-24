@@ -928,6 +928,24 @@ def construct_tpu_transform_passes(
                 ),
             )
         )
+    # Run gradient-accumulation passes before reduce-scatter bucketing so each
+    # parameter gradient still has an unbucketed single-input path to its FSDP
+    # collective / scan output. `fuse_tgmm_v2_dw_accum` runs first and folds
+    # gmm_v2_swiglu dW13 adds into `tgmm_v2(..., partial_sum=...)`;
+    # `scan_fuse_fp32_grad_accum` then upgrades the remaining 2-microbatch
+    # gradient sums (dW2, dense projections, shared experts, etc.) to FP32.
+    if config.compile.fuse_tgmm_v2_dw_accum:
+        from torchtitan.experiments.tpu.graph_trainer.passes.fuse_tgmm_v2_dw_accum import (
+            apply_fuse_tgmm_v2_dw_accum_pass,
+        )
+
+        passes.append(apply_fuse_tgmm_v2_dw_accum_pass)
+    if config.compile.scan_fuse_fp32_grad_accum:
+        from torchtitan.experiments.tpu.graph_trainer.passes.fuse_fp32_grad_accum import (
+            apply_scan_fuse_fp32_grad_accum_pass,
+        )
+
+        passes.append(apply_scan_fuse_fp32_grad_accum_pass)
     bucket_bytes = config.compile.scan_bucket_reduce_scatter_max_input_bytes
     if bucket_bytes > 0:
         from torchtitan.experiments.tpu.graph_trainer.passes.bucket_reduce_scatters import (
@@ -977,12 +995,6 @@ def construct_tpu_transform_passes(
                 ),
             )
         )
-    if config.compile.fuse_tgmm_v2_dw_accum:
-        from torchtitan.experiments.tpu.graph_trainer.passes.fuse_tgmm_v2_dw_accum import (
-            apply_fuse_tgmm_v2_dw_accum_pass,
-        )
-
-        passes.append(apply_fuse_tgmm_v2_dw_accum_pass)
     return passes
 
 

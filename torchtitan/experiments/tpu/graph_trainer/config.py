@@ -378,6 +378,16 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # Fold cross-microbatch / cross-chunk `gmm_v2_swiglu` dW13 gradient adds into
   # `tgmm_v2(..., partial_sum=...)` in backward (top-level and scan bodies).
   fuse_tgmm_v2_dw_accum: bool = False
+  # With scan: rewrite single-consumer `add(bf16, bf16) -> view* -> cast(f32)`
+  # gradient-output chains (whose cast reaches scan output solely through
+  # layout, cast, and FSDP collective ops, covering parameter gradients and any
+  # FP32 gradient carry while skipping recomputed forward activations such as
+  # RMSNorm residual upcasts) into `add(cast(view*(a)), cast(view*(b)))` so
+  # 2-microbatch gradient sums accumulate in FP32 and fuse in XLA. Complementary
+  # to `fuse_tgmm_v2_dw_accum`: when both are enabled, `fuse_tgmm_v2_dw_accum`
+  # folds `gmm_v2_swiglu` dW13 adds into `tgmm_v2(..., partial_sum=...)` first
+  # and this pass rewrites the remaining gradient adds (`dW2`, dense, shared).
+  scan_fuse_fp32_grad_accum: bool = False
   # Explicit Dual-SparseCore collective pinning MLIR pass (TPU v7x).
   dual_sc_collectives: DualSparseCoreConfig = field(
       default_factory=DualSparseCoreConfig
@@ -881,6 +891,13 @@ def apply_tpu_graph_trainer_model_transforms(
   ):
     raise ValueError(
         "compile.scan_expert_all_gathers_under_attn requires "
+        "--compile.use-scan-layers and compile.enable_passes"
+    )
+  if compile_config.scan_fuse_fp32_grad_accum and not (
+      compile_config.use_scan_layers and compile_config.enable_passes
+  ):
+    raise ValueError(
+        "compile.scan_fuse_fp32_grad_accum requires "
         "--compile.use-scan-layers and compile.enable_passes"
     )
 

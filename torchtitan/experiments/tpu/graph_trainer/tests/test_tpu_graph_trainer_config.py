@@ -883,6 +883,26 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       self._qwen3_graph_config(config)
 
+  @parameterized.named_parameters(
+      ("without_scan", False, True, False),
+      ("without_enable_passes", True, False, False),
+      ("with_scan_and_enable_passes", True, True, True),
+  )
+  def test_scan_fuse_fp32_grad_accum_validation(
+      self, use_scan: bool, enable_passes: bool, should_accept: bool
+  ) -> None:
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.enable_passes = enable_passes
+    config.compile.scan_fuse_fp32_grad_accum = True
+
+    if should_accept:
+      graph_config = self._qwen3_graph_config(config)
+      self.assertTrue(graph_config.compile.scan_fuse_fp32_grad_accum)
+    else:
+      with self.assertRaisesRegex(ValueError, "scan_fuse_fp32_grad_accum"):
+        self._qwen3_graph_config(config)
+
   def test_scan_offload_warns_that_the_budget_is_ignored(self) -> None:
     config = qwen3_8b()
     config.compile.use_scan_layers = True

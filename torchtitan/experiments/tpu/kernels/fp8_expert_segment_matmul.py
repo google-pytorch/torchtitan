@@ -29,6 +29,7 @@ pre-quantized weights and token rows stay e4m3 typed, since on TPU the
 s8 -> f8 bitcast back is a real copy.
 """
 
+import dataclasses
 import logging
 
 import jax
@@ -565,6 +566,27 @@ _register_autograd(
 # ---------------------------------------------------------------------------
 
 
+# tokamax's gmm_v2 VMEM estimator undercounts fused-LHS allocations by ~0.7 MiB
+# on TPU7x (e.g. DeepSeek-V3 671B W13 K=7168, N=4096 estimates 57.27 MiB with
+# lhs_buffer_count=3 against the 57.60 MiB 0.9*64 MiB per-kernel limit, while
+# Mosaic allocates 57.96 MiB and fails with E1001 CompileTimeScopedVmemOom).
+# Plan tiles against a 2 MiB smaller budget while keeping the kernel's
+# compile-time vmem_limit_bytes unchanged.
+_FUSED_LHS_TILING_VMEM_HEADROOM_BYTES = 2 << 20
+
+
+def _fused_lhs_tile_info(
+    req: tokamax_gmm_v2.TilingRequest,
+) -> tokamax_gmm_v2.TileSizes:
+    budget = max(
+        req.vmem_limit_bytes - _FUSED_LHS_TILING_VMEM_HEADROOM_BYTES,
+        req.vmem_limit_bytes // 2,
+    )
+    return tokamax_gmm_v2.calculate_tiling_from_request(
+        dataclasses.replace(req, vmem_limit_bytes=budget)
+    )
+
+
 def fp8_gmm_fwd_fused_lhs(
     lhs: jax.Array,
     rhs_q: jax.Array,
@@ -582,8 +604,9 @@ def fp8_gmm_fwd_fused_lhs(
         zero_initialize=True,
     )
     tile_info = _v2_tile_info(tiling, lhs.shape[0], k_dim, n_dim)
-    if tile_info is not None:
-        kwargs["tile_info"] = tile_info
+    kwargs["tile_info"] = (
+        tile_info if tile_info is not None else _fused_lhs_tile_info
+    )
     return call_named(
         tokamax_gmm_v2.gmm_v2,
         "fp8_moe_gmm_fwd_fused_lhs",

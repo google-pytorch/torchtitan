@@ -1222,6 +1222,102 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     self.assertFalse(_is_exact_complex_rope(custom_cplx))
     self.assertFalse(_is_exact_complex_rope(cossin))
 
+  def test_absorbed_bf16_wraps_indexer_topk_in_indexer_mask_region(self):
+    """Pure-BF16 (save_output_fp8=False) Absorbed paths must tag top-k ops with ATTENTION_INDEXER_MASK."""
+    from contextlib import contextmanager  # pylint: disable=g-import-not-at-top
+    from unittest import mock  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.components.remat_regions import (  # pylint: disable=g-import-not-at-top
+        ATTENTION_INDEXER_MASK,
+    )
+    from torchtitan.experiments.tpu.deepseek_v32 import model as v32_model  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels import indexer_pallas  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels import sparse_mla_pallas  # pylint: disable=g-import-not-at-top
+
+    for block_size in (1, 4):
+      with self.subTest(block_size=block_size):
+        mod = _build(
+            self._absorbed_attention_config(
+                topk=16,
+                index_share_block_size=block_size,
+            )
+        )
+        self.assertFalse(mod.save_output_fp8)
+        seq_len = 32
+        x = torch.randn(seq_len, mod.dim)
+        positions = torch.arange(seq_len)
+
+        active_regions: list[str] = []
+        observed_topk_regions: list[tuple[str, ...]] = []
+        observed_mla_regions: list[tuple[str, ...]] = []
+
+        @contextmanager
+        def _fake_annotate_region(region: str):
+          active_regions.append(region)
+          try:
+            yield
+          finally:
+            active_regions.pop()
+
+        def _fake_exact_topk(qi, ki, wi, q_seg, topk, *_args):
+          observed_topk_regions.append(tuple(active_regions))
+          bsz, q_len = qi.shape[0], qi.shape[1]
+          return (
+              torch.zeros((bsz, q_len, topk), dtype=torch.int32),
+              torch.zeros((bsz, q_len), dtype=torch.float32),
+          )
+
+        def _fake_bshare_topk(
+            qi, ki, wi, q_seg, k_seg, q_pos, k_pos, topk, bsz_blk, *_args
+        ):
+          observed_topk_regions.append(tuple(active_regions))
+          bsz, q_len = qi.shape[0], qi.shape[1]
+          return torch.zeros(
+              (bsz, q_len // bsz_blk, topk), dtype=torch.int32
+          )
+
+        def _fake_mla(q_abs, *_args, **_kwargs):
+          observed_mla_regions.append(tuple(active_regions))
+          return torch.zeros_like(q_abs)
+
+        with (
+            mock.patch.object(v32_model, "_use_tpu_pallas_ops", return_value=True),
+            mock.patch.object(v32_model, "annotate_region", _fake_annotate_region),
+            mock.patch.object(
+                indexer_pallas, "indexer_topk_detached_op", _fake_exact_topk
+            ),
+            mock.patch.object(
+                indexer_pallas,
+                "indexer_topk_cp_detached_op",
+                lambda qi, ki, wi, q_seg, k_seg, q_pos, k_pos, topk, *a: _fake_exact_topk(
+                    qi, ki, wi, q_seg, topk, *a
+                ),
+            ),
+            mock.patch.object(
+                indexer_pallas,
+                "indexer_block_shared_topk_op",
+                _fake_bshare_topk,
+            ),
+            mock.patch.object(
+                sparse_mla_pallas, "sparse_mla_absorbed_joint", _fake_mla
+            ),
+            mock.patch.object(
+                sparse_mla_pallas, "sparse_mla_block_shared_joint", _fake_mla
+            ),
+        ):
+          out = mod(x, None, positions=positions)
+
+        self.assertEqual(out.shape, (seq_len, mod.dim))
+        self.assertEqual(
+            observed_topk_regions,
+            [(ATTENTION_INDEXER_MASK,)],
+            f"block_size={block_size}: top-k must run inside ATTENTION_INDEXER_MASK",
+        )
+        self.assertEqual(
+            observed_mla_regions,
+            [()],
+            f"block_size={block_size}: SparseMLA must run outside ATTENTION_INDEXER_MASK",
+        )
+
 
 if __name__ == "__main__":
   absltest.main()

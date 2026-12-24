@@ -1113,8 +1113,6 @@ class DeepSeekV32Attention(Attention):
             indexer_block_shared_topk_op,
             indexer_topk_cp_detached_op,
             indexer_topk_detached_op,
-            tpu_indexer_block_shared_topk_detached,
-            tpu_indexer_topk_detached,
         )
         from torchtitan.experiments.tpu.kernels.sparse_mla_pallas import (  # pylint: disable=g-import-not-at-top
             sparse_mla_absorbed_joint,
@@ -1139,45 +1137,47 @@ class DeepSeekV32Attention(Attention):
           q_idx_k, k_idx_k, w_idx_k = q_idx, k_idx_BS, w_idx
           kl_scale = 0.0
 
-        if self.save_output_fp8:
-          # Prepare all detached/cast/contiguous indexer inputs OUTSIDE
-          # ATTENTION_INDEXER_MASK so scan_body_policy saves strictly the
-          # top-k indices (and lse_q for exact), never q_idx/k_idx/w_idx copies.
-          qi_d = q_idx.detach().contiguous()
-          ki_d = k_idx_BS.detach().contiguous()
-          wi_d = w_idx.detach().float().contiguous()
-          q_seg_d = q_seg_BT.detach().to(torch.int32).contiguous()
-          k_seg_d = eff_k_seg.detach().to(torch.int32).contiguous()
-          q_pos_d = eff_q_pos.detach().to(torch.int32).contiguous()
-          k_pos_d = eff_k_pos.detach().to(torch.int32).contiguous()
-          w_uv_t = w_uv.type_as(q_abs)
-          eff_bkv = (
-              1024
-              if kv_seq >= 8192 and kv_seq % 1024 == 0
-              else min(512, kv_seq)
-          )
-          if block_size > 1:
-            nb = q_seq // block_size
-            bq = min(256, max(8, nb))
-            with (
-                torch.no_grad(),
-                spmd.no_typecheck(),
-                annotate_region(ATTENTION_INDEXER_MASK),
-            ):
-              topk_block = indexer_block_shared_topk_op(
-                  qi_d,
-                  ki_d,
-                  wi_d,
-                  q_seg_d,
-                  k_seg_d,
-                  q_pos_d,
-                  k_pos_d,
-                  int(self.indexer.topk),
-                  int(block_size),
-                  int(bq),
-                  int(eff_bkv),
-                  False,
-              )
+        # Prepare all detached/cast/contiguous indexer inputs OUTSIDE
+        # ATTENTION_INDEXER_MASK so scan_body_policy saves strictly the
+        # top-k indices (and lse_q for exact), never q_idx/k_idx/w_idx copies,
+        # for both save_output_fp8=True and pure-BF16 save_output_fp8=False.
+        qi_d = q_idx.detach().contiguous()
+        ki_d = k_idx_BS.detach().contiguous()
+        wi_d = w_idx.detach().float().contiguous()
+        q_seg_d = q_seg_BT.detach().to(torch.int32).contiguous()
+        k_seg_d = eff_k_seg.detach().to(torch.int32).contiguous()
+        q_pos_d = eff_q_pos.detach().to(torch.int32).contiguous()
+        k_pos_d = eff_k_pos.detach().to(torch.int32).contiguous()
+        eff_bkv = (
+            1024
+            if kv_seq >= 8192 and kv_seq % 1024 == 0
+            else min(512, kv_seq)
+        )
+
+        if block_size > 1:
+          nb = q_seq // block_size
+          bq = min(256, max(8, nb))
+          with (
+              torch.no_grad(),
+              spmd.no_typecheck(),
+              annotate_region(ATTENTION_INDEXER_MASK),
+          ):
+            topk_block = indexer_block_shared_topk_op(
+                qi_d,
+                ki_d,
+                wi_d,
+                q_seg_d,
+                k_seg_d,
+                q_pos_d,
+                k_pos_d,
+                int(self.indexer.topk),
+                int(block_size),
+                int(bq),
+                int(eff_bkv),
+                False,
+            )
+          if self.save_output_fp8:
+            w_uv_t = w_uv.type_as(q_abs)
             return sparse_mla_block_shared_wuv_fp8(
                 q_abs,
                 q_pe,
@@ -1198,76 +1198,6 @@ class DeepSeekV32Attention(Attention):
                 q_rope_cos=q_rope_cos,
                 q_rope_sin=q_rope_sin,
             )
-
-          bq = min(256, q_seq)
-          needs_cp_op = (
-              q_seq != kv_seq
-              or k_seg_BS is not None
-              or q_pos_BT is not None
-              or k_pos_BS is not None
-          )
-          with (
-              torch.no_grad(),
-              spmd.no_typecheck(),
-              annotate_region(ATTENTION_INDEXER_MASK),
-          ):
-            if not needs_cp_op:
-              topk_indices, lse_q = indexer_topk_detached_op(
-                  qi_d,
-                  ki_d,
-                  wi_d,
-                  q_seg_d,
-                  int(self.indexer.topk),
-                  int(bq),
-                  int(eff_bkv),
-                  8,
-              )
-            else:
-              topk_indices, lse_q = indexer_topk_cp_detached_op(
-                  qi_d,
-                  ki_d,
-                  wi_d,
-                  q_seg_d,
-                  k_seg_d,
-                  q_pos_d,
-                  k_pos_d,
-                  int(self.indexer.topk),
-                  int(bq),
-                  int(eff_bkv),
-                  8,
-                  False,
-              )
-          return sparse_mla_absorbed_wuv_fp8(
-              q_abs,
-              q_pe,
-              c_kv_norm_BS,
-              k_pe_BSR,
-              w_uv_t,
-              q_idx_k,
-              k_idx_k,
-              w_idx_k,
-              topk_indices,
-              lse_q,
-              scale=self.softmax_scale,
-              kl_scale=kl_scale,
-              qb=self.sparse_mla_qb,
-              seg=self.sparse_mla_seg,
-              q_rope_cos=q_rope_cos,
-              q_rope_sin=q_rope_sin,
-          )
-
-        if block_size > 1:
-          topk_block = tpu_indexer_block_shared_topk_detached(
-              q_idx,
-              k_idx_BS,
-              w_idx,
-              q_seg_BT,
-              topk=self.indexer.topk,
-              block_size=block_size,
-              k_segment_ids=k_seg_BS,
-              q_positions=q_pos_BT,
-              k_positions=k_pos_BS,
-          )
           return sparse_mla_block_shared_joint(
               q_abs,
               q_pe,
@@ -1286,16 +1216,64 @@ class DeepSeekV32Attention(Attention):
               seg=self.sparse_mla_seg,
           )
 
-        topk_indices, lse_q = tpu_indexer_topk_detached(
-            q_idx,
-            k_idx_BS,
-            w_idx,
-            q_seg_BT,
-            topk=self.indexer.topk,
-            k_segment_ids=k_seg_BS,
-            q_positions=q_pos_BT,
-            k_positions=k_pos_BS,
+        bq = min(256, q_seq)
+        needs_cp_op = (
+            q_seq != kv_seq
+            or k_seg_BS is not None
+            or q_pos_BT is not None
+            or k_pos_BS is not None
         )
+        with (
+            torch.no_grad(),
+            spmd.no_typecheck(),
+            annotate_region(ATTENTION_INDEXER_MASK),
+        ):
+          if not needs_cp_op:
+            topk_indices, lse_q = indexer_topk_detached_op(
+                qi_d,
+                ki_d,
+                wi_d,
+                q_seg_d,
+                int(self.indexer.topk),
+                int(bq),
+                int(eff_bkv),
+                8,
+            )
+          else:
+            topk_indices, lse_q = indexer_topk_cp_detached_op(
+                qi_d,
+                ki_d,
+                wi_d,
+                q_seg_d,
+                k_seg_d,
+                q_pos_d,
+                k_pos_d,
+                int(self.indexer.topk),
+                int(bq),
+                int(eff_bkv),
+                8,
+                False,
+            )
+        if self.save_output_fp8:
+          w_uv_t = w_uv.type_as(q_abs)
+          return sparse_mla_absorbed_wuv_fp8(
+              q_abs,
+              q_pe,
+              c_kv_norm_BS,
+              k_pe_BSR,
+              w_uv_t,
+              q_idx_k,
+              k_idx_k,
+              w_idx_k,
+              topk_indices,
+              lse_q,
+              scale=self.softmax_scale,
+              kl_scale=kl_scale,
+              qb=self.sparse_mla_qb,
+              seg=self.sparse_mla_seg,
+              q_rope_cos=q_rope_cos,
+              q_rope_sin=q_rope_sin,
+          )
         return sparse_mla_absorbed_joint(
             q_abs,
             q_pe,

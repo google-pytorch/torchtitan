@@ -609,7 +609,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         with (
             set_unflatten_seq_len(self.config.training.max_context_length),
             set_cp_headtail_stripes(
-                get_model_cp_headtail_stripes(self.config.model)
+                get_model_cp_headtail_stripes(getattr(self.config, "model", None))
             ),
         ):
             if self.parallelism_context.pp_enabled:
@@ -635,7 +635,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         with (
             set_unflatten_seq_len(self.config.training.max_context_length),
             set_cp_headtail_stripes(
-                get_model_cp_headtail_stripes(self.config.model)
+                get_model_cp_headtail_stripes(getattr(self.config, "model", None))
             ),
         ):
             if self.parallelism_context.pp_enabled:
@@ -1064,7 +1064,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             set_unflatten_seq_len(self.config.training.max_context_length),
             self.parallelism_context.activate_spmd(),
             set_cp_headtail_stripes(
-                get_model_cp_headtail_stripes(self.config.model)
+                get_model_cp_headtail_stripes(getattr(self.config, "model", None))
             ),
         ):
             inputs, labels, extra_kwargs = cast(BaseModel, model).preprocess_inputs(

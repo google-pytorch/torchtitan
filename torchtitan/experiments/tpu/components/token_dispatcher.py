@@ -4274,9 +4274,6 @@ def _walk_ep_stat_sources(
     yield from _walk_ep_stat_sources(child, stacked_layers_cls, seen)
 
 
-_walk_ep_load_stat_sources = _walk_ep_stat_sources
-
-
 def configure_ep_load_stats(
     model_parts: list[torch.nn.Module], enabled: bool
 ) -> bool:
@@ -4326,7 +4323,7 @@ def collect_ep_load_stat_tensors(
   chunks: list[torch.Tensor] = []
   seen: set[int] = set()
   for part in model_parts:
-    for source in _walk_ep_load_stat_sources(part, StackedLayers, seen):
+    for source in _walk_ep_stat_sources(part, StackedLayers, seen):
       if isinstance(source, StackedLayers):
         for stack in source.stacks:
           if not stack.has_recording_ep_load_stats():

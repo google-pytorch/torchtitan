@@ -872,7 +872,11 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
       # ranks, and their gathers left on SC0 delay the EP token gathers.
       fsdp_group_sizes=(8, 32, 64, 128, 512),
       only_bf16=False,
-      # Below 4 MiB, pinning the 512-way gathers crashes the XLA compile.
+      # At the parent recipe's 1 MiB, pinning the 512-way gathers crashed
+      # the XLA compile (libtpu 0.0.51, 256 chips:
+      # hlo_fixed_window_selector.cc:1421 "Check failed:
+      # physical_dimensions.size() == output_window_bounds.size() (3 vs.
+      # 2)"). 4 MiB compiles.
       min_bytes=4 * 1024**2,
       layout_pin="outer",
   )
@@ -901,6 +905,7 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_levers_gbs2048() -> (
 ):
   """``..._bf16_gbs2048`` (4 sequences per rank) with the scan and SC levers."""
   return _with_bf16_levers(deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs2048())
+
 
 def graph_trainer_deepseek_v3_debugmodel_tokamax_no_aux_loss() -> (
     TpuGraphTrainer.Config

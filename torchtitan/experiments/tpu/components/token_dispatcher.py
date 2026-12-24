@@ -2808,6 +2808,7 @@ class TpuRoutedExperts(RoutedExperts):
     max_inflight_chunks: int = 2
     accumulate_chunk_weight_grads_fp32: bool = True
     pack_routing_all_gather: bool = False
+    roe_bf16_fused_bwd_gather: bool = False
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -2847,8 +2848,13 @@ class TpuRoutedExperts(RoutedExperts):
         config.accumulate_chunk_weight_grads_fp32
     )
     self.pack_routing_all_gather = config.pack_routing_all_gather
+    self.roe_bf16_fused_bwd_gather = config.roe_bf16_fused_bwd_gather
     self._warned_chunk_snap: set[tuple[int, int]] = set()
     self.scale_before_down_proj = config.scale_before_down_proj
+    if self.roe_bf16_fused_bwd_gather and not self.scale_before_down_proj:
+      raise ValueError(
+          "roe_bf16_fused_bwd_gather requires scale_before_down_proj=True"
+      )
     if not self.scale_before_down_proj:
       return
     if not isinstance(self.token_dispatcher, TpuAllToAllTokenDispatcher):
@@ -3115,11 +3121,14 @@ class TpuRoutedExperts(RoutedExperts):
       *,
       pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
       experts_params: dict[str, torch.Tensor] | None = None,
+      bf16_combine: Any | None = None,
   ) -> torch.Tensor:
     """Runs only the EP grouped-experts stage on already-dispatched tokens."""
     expert_kwargs = {}
     if pre_unsharded_weights is not None:
       expert_kwargs["pre_unsharded_weights"] = pre_unsharded_weights
+    if bf16_combine is not None:
+      expert_kwargs["bf16_combine"] = bf16_combine
     if self.scale_before_down_proj:
       if not isinstance(metadata, TpuEpDispatchMetadata):
         raise ValueError(
@@ -3195,12 +3204,43 @@ class TpuRoutedExperts(RoutedExperts):
     )
     if metadata_out is not None:
       metadata_out.append(metadata)
+    bf16_combine = None
+    if (
+        self.roe_bf16_fused_bwd_gather
+        and getattr(self.inner_experts, "use_gmm_v2", False)
+        and self.scale_before_down_proj
+        and metadata.tokens_3d
+        and metadata.overflow is None
+        and metadata.num_global_tokens > 0
+        and routed_input_RD.shape[0] % 32 == 0
+        and (
+            routed_input_RD.shape[1] % 1024 == 0
+            or routed_input_RD.shape[1] in (256, 512)
+        )
+    ):
+      from torchtitan.experiments.tpu.components.grouped_experts import (
+          RoeFusedCombine,
+      )
+
+      bf16_combine = RoeFusedCombine(
+          token_indices=metadata.token_indices_experts_sorted_N,
+          start_count=metadata.start_count_2,
+          sorted_tokens=metadata.tokens,
+          num_out_tokens=metadata.num_global_tokens,
+          src_rows=metadata.src_rows,
+          blocks=metadata.blocks,
+          reduce_block_size=metadata.reduce_block_size,
+          top_k=self.token_dispatcher.top_k,
+      )
     routed_output_RD = self.ep_experts_stage(
         routed_input_RD,
         num_tokens_per_expert_e,
         metadata,
         experts_params=experts_params,
+        bf16_combine=bf16_combine,
     )
+    if bf16_combine is not None:
+      return routed_output_RD
     combine_metadata = (
         replace(metadata, row_scale_applied=True)
         if self.scale_before_down_proj

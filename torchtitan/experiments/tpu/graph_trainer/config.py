@@ -305,7 +305,8 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # Model checkpoints load either way.
   scan_segment_lengths: tuple[int, ...] = ()
   # With use_scan_layers: per-layer parameters (e.g.
-  # "moe.routed_experts.inner_experts.w2_EDF") whose gradient reduce-scatter
+  # "moe.routed_experts.inner_experts.w2_EFD" under
+  # use_kernel_native_weight_layout) whose gradient reduce-scatter
   # runs one backward scan step later, under the previous layer's compute, as
   # MaxText Lineage does (experimental/lineage/ops.py:806-815). Costs HBM: the
   # carry holds one layer's unreduced gradient per parameter, and peak HBM rose
@@ -395,6 +396,9 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # With the above: minimum gathered tensor size in bytes used as a fallback
   # when scan-body functional_call omits `.moe.` module FQN metadata.
   scan_expert_all_gathers_under_attn_min_bytes: int = 128 * 1024**2
+  # Fold cross-microbatch / cross-chunk `gmm_v2_swiglu` dW13 gradient adds into
+  # `tgmm_v2(..., partial_sum=...)` in backward (top-level and scan bodies).
+  fuse_tgmm_v2_dw_accum: bool = False
   # With scan: the backward scan body gathers the next layer's weights and
   # carries them to the next step, so each gather overlaps a whole layer's
   # backward instead of stalling the start of the body. Costs one more layer
@@ -416,9 +420,6 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # the shard's layout (no full-size layout copy after each gather at 4
   # sequences/core). Scheduling and layout only; values are unchanged.
   scan_backward_drop_pipeline_ties_fence_gather_inputs: bool = False
-  # Fold cross-microbatch / cross-chunk `gmm_v2_swiglu` dW13 gradient adds into
-  # `tgmm_v2(..., partial_sum=...)` in backward (top-level and scan bodies).
-  fuse_tgmm_v2_dw_accum: bool = False
   # Explicit Dual-SparseCore collective pinning MLIR pass (TPU v7x).
   dual_sc_collectives: DualSparseCoreConfig = field(
       default_factory=DualSparseCoreConfig

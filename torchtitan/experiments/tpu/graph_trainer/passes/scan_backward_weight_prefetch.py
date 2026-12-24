@@ -11,8 +11,8 @@ The backward scan body for layer ``i`` re-gathers layer ``i``'s weights
 first ones are needed at once: with the Splash output saved, the body starts by
 recomputing the attention output projection ``wo`` from it. XLA does not move a
 collective across ``while`` iterations, so that gather has nothing to hide
-under. In the 256-chip bf16 recipe it is 5 ms of exposed wait per layer
-(``all-gather.353``, bf16[16384,7168], 289 ms/step; bf16tree gate g1 trace).
+under. In DeepSeek-V3 671B bf16 on 256 chips (tpu7x) that gather,
+bf16[16384,7168], waits 5 ms per layer exposed, 289 ms/step.
 
 This pass carries the gathered weights instead, as Lineage does
 (``maxtext/src/maxtext/experimental/lineage/ops.py:1220-1232``):
@@ -36,7 +36,7 @@ moves, which is what makes it a weight gather; a gather that reads activations
 or a carry (MoE token gathers) stays in the body. So do the gathers of 1-D
 weights (the norm scales): XLA lowers those to one synchronous all-reduce, not
 an async gather. Carried, XLA schedules it at the end of the body instead of
-the top, and its exposed wait grows (256-chip pfrsc trace: 22.5 -> 202.5
+the top, and its exposed wait grows (same 256-chip setup: 22.5 -> 202.5
 ms/step).
 """
 
@@ -53,7 +53,9 @@ from torch._inductor.fx_passes.bucketing import (
     is_all_gather_into_tensor,
     is_wait_tensor,
 )
+from torch_tpu._internal.compile.scan import SCAN_REVERSE_ANNOTATION
 
+from torchtitan.experiments.tpu.graph_trainer.collectives import op_name
 from torchtitan.experiments.tpu.graph_trainer.passes.expert_all_gathers_under_splash import (
     _is_ignored_prequant_weight,
 )
@@ -61,9 +63,6 @@ from torchtitan.experiments.tpu.graph_trainer.passes.expert_all_gathers_under_sp
 logger = logging.getLogger(__name__)
 
 _SCAN = torch.ops.higher_order.scan
-# torch_tpu reads this key off a body's nodes to run the loop in reverse
-# (`torch_tpu._internal.compile.scan`); it must not leak onto outer-graph nodes.
-_SCAN_REVERSE_ANNOTATION = "torch_tpu_scan_reverse"
 
 
 def _is_reverse_by_index_scan(node: fx.Node) -> bool:
@@ -86,20 +85,13 @@ def _is_reverse_by_index_scan(node: fx.Node) -> bool:
 def is_gathered_tensor(node: fx.Node) -> bool:
     """A floating-point all-gather result: TorchTPU's dim-d op or a funcol wait."""
     val = node.meta.get("val")
-    if not (
-        node.op == "call_function"
-        and isinstance(val, torch.Tensor)
-        and val.is_floating_point()
-    ):
+    if not (isinstance(val, torch.Tensor) and val.is_floating_point()):
         return False
     if is_wait_tensor(node):
         return isinstance(node.args[0], fx.Node) and is_all_gather_into_tensor(
             node.args[0]
         )
-    return (
-        isinstance(node.target, torch._ops.OpOverload)
-        and node.target.name() == "tpu::_all_gather_dim"
-    )
+    return op_name(node) == "tpu::_all_gather_dim"
 
 
 # What a weight gather does to a parameter row on its way to the collective
@@ -227,12 +219,13 @@ def copy_chain(
         if graph is not node.graph:
             copy.meta.pop("recompute", None)
             copy.meta.pop("ac_graph_id", None)
+            # The reverse-scan key belongs on a scan body's nodes only.
             custom = copy.meta.get("custom")
             if custom:
                 copy.meta["custom"] = {
                     k: v
                     for k, v in custom.items()
-                    if k != _SCAN_REVERSE_ANNOTATION
+                    if k != SCAN_REVERSE_ANNOTATION
                 }
         env[node] = copy
 
@@ -254,7 +247,9 @@ def replace_gathers_with_carries(
     with graph.inserting_before(after_carries):
         for i, weight in enumerate(weights):
             carry = graph.placeholder(f"prefetched_weight_{i}")
-            carry.meta = {**weight.meta}
+            # Only the value: the gather's checkpoint and scan tags describe
+            # a computed node, not a loop input (see `copy_chain`).
+            carry.meta = {"val": weight.meta["val"]}
             weight.replace_all_uses_with(carry)
     # Nodes the old gathers share with live ones (the row index view) still
     # have users and stay.
@@ -340,8 +335,16 @@ def _gather_next_weights(
     chains: list[list[fx.Node]],
 ) -> list[fx.Node]:
     """Gathers row - 1's weights at the end of the body: the next carries."""
-    # The new nodes carry the same annotations as the index's own reader.
-    row_custom = next(iter(row.users)).meta.get("custom")
+    # The new nodes carry the annotations of an index reader in the reverse
+    # scan; another reader may come from an earlier pass, without them.
+    row_custom = next(
+        (
+            user.meta["custom"]
+            for user in row.users
+            if SCAN_REVERSE_ANNOTATION in (user.meta.get("custom") or {})
+        ),
+        None,
+    )
     with graph.inserting_before(graph.output_node()):
         next_row = row
         for op, arg in (

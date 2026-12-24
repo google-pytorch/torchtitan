@@ -1165,16 +1165,949 @@ def sparse_mla_absorbed_joint_kl_bwd_jax(
 # -----------------------------------------------------------------------------
 
 
+def _resolve_block_shared_num_chunks(nb: int, k_pad: int, seg: int) -> int:
+  """Selects chunk count keeping per-chunk cap <= 1024 segments."""
+  segs_per_blk = k_pad // seg
+  num_chunks = 1
+  while (nb // num_chunks) * segs_per_blk > 1024 and (
+      nb % (num_chunks * 2) == 0
+  ):
+    num_chunks *= 2
+  return num_chunks
 
 
+def _compute_block_shared_lse_q_xla(
+    qi_i: jax.Array,       # [T, H_idx, D_idx]
+    ki_i: jax.Array,       # [S, D_idx]
+    wi_i: jax.Array,       # [T, H_idx]
+    tb_i: jax.Array,       # [NB, K] int32
+    q_pos_i: jax.Array,    # [T] int32
+    q_seg_i: jax.Array,    # [T] int32
+    k_pos_i: jax.Array | None,
+    k_seg_i: jax.Array,    # [S] int32
+    *,
+    qb: int,
+    k_pos_is_iota: bool,
+) -> jax.Array:
+  """Fallback per-token lse_q over K block-shared keys when K_pad > 4096."""
+  t, h_idx, d_idx = qi_i.shape
+  s = ki_i.shape[0]
+  nb, _ = tb_i.shape
+  valid_k = (tb_i >= 0) & (tb_i < s)
+  safe_k = jnp.where(valid_k, tb_i, jnp.int32(0))
+  k_gathered = ki_i[safe_k].astype(jnp.float32)  # [NB, K, D_idx]
+  q_blk = qi_i.reshape(nb, qb, h_idx, d_idx).astype(jnp.float32)
+  w_blk = wi_i.reshape(nb, qb, h_idx).astype(jnp.float32)
+  logits = jnp.einsum("brhd,bkd->brhk", q_blk, k_gathered)
+  scores = jnp.sum(
+      jnp.maximum(logits, 0.0) * w_blk[..., None], axis=2
+  )  # [NB, qb, K]
+  qp = q_pos_i.astype(jnp.int32).reshape(nb, qb, 1)
+  if k_pos_is_iota:
+    ds = fwd_k.compute_doc_run_starts(k_seg_i, q_pos_i).reshape(nb, qb, 1)
+    sel = (
+        valid_k[:, None, :] & (tb_i[:, None, :] <= qp) & (tb_i[:, None, :] >= ds)
+    )
+  else:
+    kp = safe_k if k_pos_i is None else k_pos_i[safe_k]
+    ks = k_seg_i[safe_k]
+    qs = q_seg_i.astype(jnp.int32).reshape(nb, qb, 1)
+    sel = valid_k[:, None, :] & (kp[:, None, :] <= qp) & (ks[:, None, :] == qs)
+  sc_m = jnp.where(sel, scores, jnp.float32(-jnp.inf))
+  has_any = jnp.any(sel, axis=-1)
+  rmax = jnp.max(sc_m, axis=-1, keepdims=True)
+  rmax_s = jnp.where(has_any[..., None], rmax, jnp.float32(0.0))
+  ex = jnp.where(sel, jnp.exp(jnp.where(sel, sc_m - rmax_s, 0.0)), 0.0)
+  lse = jnp.where(
+      has_any,
+      rmax_s[..., 0] + jnp.log(jnp.where(has_any, jnp.sum(ex, axis=-1), 1.0)),
+      jnp.float32(-jnp.inf),
+  )
+  return lse.reshape(t)
 
 
+def sparse_mla_block_shared_fwd_jax(
+    q_nope: jax.Array,       # [B, T, H, D_nope]
+    q_rope: jax.Array,       # [B, T, H, D_rope]
+    c_kv: jax.Array,         # [B, S, D_nope]
+    k_rope: jax.Array,       # [B, S, D_rope]
+    topk_block: jax.Array,   # [B, T // qb, K] int32 sorted ascending, -1 tail
+    q_pos: jax.Array,        # [B, T] int32
+    q_seg: jax.Array,        # [B, T] int32
+    k_pos: jax.Array | None, # [B, S] int32 (None => canonical iota)
+    k_seg: jax.Array,        # [B, S] int32
+    scale: float,
+    qb: int,
+    seg: int,
+    *,
+    k_pos_is_iota: bool = True,
+    use_sparse_core: bool | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+  """Zero-union Block-Shared SparseMLA forward returning ``(o_latent, lse)``."""
+  b, t, h, d_nope = q_nope.shape
+  s = c_kv.shape[1]
+  d_rope = k_rope.shape[2]
+  k_top = topk_block.shape[2]
+  k_pad = fwd_k.align_up(k_top, seg)
+  row_split = 2 if qb >= 2 and (qb * h // 2) % 8 == 0 else 1
+
+  def _run_flat(
+      qn_i, qr_i, ckv_i, kr_i, tb_i, qp_i, qs_i, kp_i, ks_i, ds_i, s_eff
+  ):
+    nb = tb_i.shape[0]
+    num_chunks = _resolve_block_shared_num_chunks(nb, k_pad, seg)
+    metas = fwd_k.build_block_shared_metas(
+        tb_i,
+        qp_i,
+        qs_i,
+        kp_i,
+        ks_i,
+        num_keys=s_eff,
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        build_x_keys=False,
+        k_pos_is_iota=k_pos_is_iota,
+        doc_start_q=ds_i,
+    )
+    packed = fwd_k.pack_latent_padded(ckv_i, kr_i)
+    qn_blk = qn_i.reshape(nb, qb * h, d_nope)
+    qr_blk = qr_i.reshape(nb, qb * h, d_rope)
+    nb_c = nb // num_chunks
+    o_buf: jax.Array | None = None
+    lse_buf: jax.Array | None = None
+    free_stage: dict[int, jax.Array] = {}
+    inflight = 2
+    stage_slots = len(metas) > inflight
+    for ci, m in enumerate(metas):
+      slot = (
+          free_stage.pop(ci - inflight)
+          if stage_slots and ci >= inflight
+          else None
+      )
+      staged = fwd_k.stage_latent_rows(
+          packed,
+          m.x_rows,
+          m.num_seg * seg,
+          out=slot,
+          use_sparse_core=use_sparse_core,
+      )
+      prev = None if (o_buf is None or lse_buf is None) else (o_buf, lse_buf)
+      if not interpret and k_pad <= 4096 and (qb * h) % 8 == 0:
+        res = fwd_k.fwd_staged_block_shared(
+            qn_blk,
+            staged,
+            m,
+            d_nope=d_nope,
+            d_rope=d_rope,
+            q_rope=qr_blk,
+            sm_scale=float(scale),
+            blk_off=ci * nb_c,
+            prev=prev,
+            pass_staged=stage_slots,
+            interpret=interpret,
+        )
+      else:
+        res = fwd_k.fwd_staged(
+            qn_blk,
+            staged,
+            m,
+            d_nope=d_nope,
+            d_rope=d_rope,
+            q_rope=qr_blk,
+            sm_scale=float(scale),
+            row_split=row_split,
+            blocked=True,
+            blk_off=ci * nb_c,
+            prev=prev,
+            pass_staged=stage_slots,
+            interpret=interpret,
+        )
+      if stage_slots:
+        o_buf, lse_buf, free_stage[ci] = res
+      else:
+        o_buf, lse_buf = res
+    assert o_buf is not None and lse_buf is not None
+    return (
+        o_buf.reshape(qn_i.shape[0], h, d_nope),
+        lse_buf[..., 0].reshape(qn_i.shape[0], h),
+    )
+
+  if k_pos_is_iota and _should_pack_batch(b, s, qb, for_bwd=False):
+    ds_all = jax.vmap(fwd_k.compute_doc_run_starts)(k_seg, q_pos)  # [B, T]
+    b_off = (jnp.arange(b, dtype=jnp.int32) * jnp.int32(s))[:, None, None]
+    valid = (topk_block >= 0) & (topk_block < s)
+    tb_flat = jnp.where(valid, topk_block + b_off, jnp.int32(-1)).reshape(
+        b * (t // qb), k_top
+    )
+    qp_flat = (q_pos.astype(jnp.int32) + b_off[:, :, 0]).reshape(b * t)
+    ds_flat = (ds_all + b_off[:, :, 0]).reshape(b * t)
+    o_f, l_f = _run_flat(
+        q_nope.reshape(b * t, h, d_nope),
+        q_rope.reshape(b * t, h, d_rope),
+        c_kv.reshape(b * s, d_nope),
+        k_rope.reshape(b * s, d_rope),
+        tb_flat,
+        qp_flat,
+        q_seg.reshape(b * t),
+        None,
+        k_seg.reshape(b * s),
+        ds_flat,
+        b * s,
+    )
+    return o_f.reshape(b, t, h, d_nope), l_f.reshape(b, t, h)
+
+  if b == 1:
+    kp0 = None if k_pos is None else k_pos[0]
+    o0, l0 = _run_flat(
+        q_nope[0],
+        q_rope[0],
+        c_kv[0],
+        k_rope[0],
+        topk_block[0],
+        q_pos[0],
+        q_seg[0],
+        kp0,
+        k_seg[0],
+        None,
+        s,
+    )
+    return o0[None], l0[None]
+
+  kp_scan = (
+      jnp.broadcast_to(jnp.arange(s, dtype=jnp.int32)[None, :], (b, s))
+      if k_pos is None
+      else k_pos
+  )
+  _, (os_, ls_) = lax.scan(
+      lambda _, item: (None, _run_flat(*item, None, s)),
+      None,
+      (q_nope, q_rope, c_kv, k_rope, topk_block, q_pos, q_seg, kp_scan, k_seg),
+  )
+  return os_, ls_
 
 
+def sparse_mla_block_shared_bwd_jax(
+    q_nope: jax.Array,
+    q_rope: jax.Array,
+    c_kv: jax.Array,
+    k_rope: jax.Array,
+    topk_block: jax.Array,
+    q_pos: jax.Array,
+    q_seg: jax.Array,
+    k_pos: jax.Array | None,
+    k_seg: jax.Array,
+    o_latent: jax.Array,
+    lse: jax.Array,
+    do_latent: jax.Array,
+    scale: float,
+    qb: int,
+    seg: int,
+    *,
+    k_pos_is_iota: bool = True,
+    use_sparse_core: bool | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  """Zero-union Block-Shared SparseMLA backward only (kl_scale == 0)."""
+  b, t, h, _ = q_nope.shape
+  s = c_kv.shape[1]
+  k_top = topk_block.shape[2]
+  k_pad = fwd_k.align_up(k_top, seg)
+  nb = t // qb
+  num_chunks = _resolve_block_shared_num_chunks(nb, k_pad, seg)
+  subt_bwd = _select_subt_bwd(qb, h, seg)
+  use_sc = (
+      fwd_k.has_sparse_core() if use_sparse_core is None else use_sparse_core
+  )
+  scatter_key_tile = min(2048, fwd_k.align_up(s, 128))
+  if use_sc:
+    _, _, nsub = vjp_k._sc_geometry()  # pylint: disable=protected-access
+    scatter_key_tile = max(nsub, (scatter_key_tile // nsub) * nsub)
+
+  def _build_tm(tb_i, qp_i, qs_i, kp_i, ks_i):
+    metas = fwd_k.build_block_shared_metas(
+        tb_i,
+        qp_i,
+        qs_i,
+        None if k_pos_is_iota else kp_i,
+        ks_i,
+        num_keys=s,
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        build_x_keys=use_sc,
+        k_pos_is_iota=k_pos_is_iota,
+    )
+    if use_sc:
+      metas = vjp_k.attach_bwd_meta(metas, s, key_tile=scatter_key_tile)
+    cap = metas[0].num_seg_cap
+    return fwd_k.TrainingMeta(
+        metas=metas,
+        overflow=jnp.zeros((num_chunks,), dtype=jnp.bool_),
+        max_needed=jnp.asarray(cap, dtype=jnp.int32),
+        cap=cap,
+    )
+
+  def _run_one(qn_i, qr_i, ckv_i, kr_i, o_i, lse_i, do_i, tm_i):
+    dummy_idx = jnp.zeros((t, 1), dtype=jnp.int32)
+    dqn, dqr, dckv, dkr, _ = vjp_k.sparse_mla_bwd_single(
+        qn_i,
+        ckv_i,
+        kr_i,
+        dummy_idx,
+        o_i,
+        lse_i,
+        do_i,
+        q_rope=qr_i,
+        sm_scale=float(scale),
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        cap=tm_i.cap,
+        subt_bwd=subt_bwd,
+        scatter_key_tile=scatter_key_tile,
+        use_sparse_core=use_sparse_core,
+        meta=tm_i,
+        interpret=interpret,
+    )
+    assert dqr is not None and dkr is not None
+    return dqn, dqr, dckv, dkr
+
+  kp_arr = (
+      jnp.broadcast_to(jnp.arange(s, dtype=jnp.int32)[None, :], (b, s))
+      if k_pos is None
+      else k_pos
+  )
+  if b == 1:
+    tm0 = _build_tm(topk_block[0], q_pos[0], q_seg[0], kp_arr[0], k_seg[0])
+    res = _run_one(
+        q_nope[0],
+        q_rope[0],
+        c_kv[0],
+        k_rope[0],
+        o_latent[0],
+        lse[0],
+        do_latent[0],
+        tm0,
+    )
+    return tuple(x[None] for x in res)
+
+  batched_tm = jax.vmap(_build_tm)(topk_block, q_pos, q_seg, kp_arr, k_seg)
+  _, (dqn, dqr, dckv, dkr) = lax.scan(
+      lambda _, item: (None, _run_one(*item)),
+      None,
+      (q_nope, q_rope, c_kv, k_rope, o_latent, lse, do_latent, batched_tm),
+  )
+  return dqn, dqr, dckv, dkr
 
 
+def _run_block_shared_joint_kl_bwd_seq(
+    qn_i: jax.Array,
+    qr_i: jax.Array,
+    ckv_i: jax.Array,
+    kr_i: jax.Array,
+    qi_i: jax.Array,
+    ki_i: jax.Array,
+    wi_i: jax.Array,
+    tb_i: jax.Array,
+    q_pos_i: jax.Array,
+    q_seg_i: jax.Array,
+    k_pos_i: jax.Array | None,
+    k_seg_i: jax.Array,
+    o_i: jax.Array,
+    lse_i: jax.Array,
+    do_i: jax.Array,
+    *,
+    scale: float,
+    kl_scale: float,
+    qb: int,
+    seg: int,
+    num_chunks: int,
+    subt_bwd: int,
+    use_sc: bool,
+    use_sparse_core: bool | None,
+    k_pos_is_iota: bool,
+    precomputed_metas: tuple[Any, ...],
+    interpret: bool,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  """Single-sequence Block-Shared SparseMLA + 2-pass in-VMEM KL backward."""
+  t, h, d_nope = qn_i.shape
+  s = ckv_i.shape[0]
+  d_rope = kr_i.shape[1]
+  h_idx, d_idx = qi_i.shape[1], qi_i.shape[2]
+  d_tot = d_nope + d_rope
+  dlw = vjp_k.dl_row_width(d_nope, d_rope)
+  nb = t // qb
+  nb_c = nb // num_chunks
+  m_rows = qb * h
+  k_pad = fwd_k.align_up(tb_i.shape[1], seg)
+
+  use_2pass_vmem = (
+      k_pad <= 4096 and ((qb * h_idx) % 8 == 0) and (d_idx % 128 == 0)
+  )
+  if not use_2pass_vmem:
+    lseq_i = _compute_block_shared_lse_q_xla(
+        qi_i,
+        ki_i,
+        wi_i,
+        tb_i,
+        q_pos_i,
+        q_seg_i,
+        k_pos_i,
+        k_seg_i,
+        qb=qb,
+        k_pos_is_iota=k_pos_is_iota,
+    )
+    return _run_joint_kl_bwd_seq(
+        qn_i,
+        qr_i,
+        ckv_i,
+        kr_i,
+        qi_i,
+        ki_i,
+        wi_i,
+        jnp.zeros((t, 1), dtype=jnp.int32),
+        lseq_i,
+        o_i,
+        lse_i,
+        do_i,
+        scale=scale,
+        kl_scale=kl_scale,
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        subt_bwd=subt_bwd,
+        use_sc=use_sc,
+        use_sparse_core=use_sparse_core,
+        use_bitonic=False,
+        max_unique_keys=None,
+        precomputed_metas=precomputed_metas,
+        interpret=interpret,
+    )
+
+  scatter_key_tile = min(2048, fwd_k.align_up(s, 128))
+  if use_sc:
+    _, ncores, nsub = vjp_k._sc_geometry()  # pylint: disable=protected-access
+    scatter_key_tile = max(nsub, (scatter_key_tile // nsub) * nsub)
+    s_pad = fwd_k.align_up(s, scatter_key_tile * ncores)
+  else:
+    s_pad = s
+
+  qn_blk = qn_i.reshape(nb, m_rows, d_nope)
+  qr_blk = qr_i.reshape(nb, m_rows, d_rope)
+  do_blk = do_i.reshape(nb, m_rows, d_nope).astype(jnp.bfloat16)
+  lse_blk = lse_i.reshape(nb, m_rows, 1).astype(jnp.float32)
+  delta_blk = jnp.sum(
+      do_i.astype(jnp.float32) * o_i.astype(jnp.float32), axis=-1
+  ).reshape(nb, m_rows, 1)
+  q_idx_qm = qi_i.reshape(nb, qb * h_idx, d_idx)
+  w_idx_qm = wi_i.astype(jnp.float32).reshape(nb, qb * h_idx, 1)
+  packed_joint = fwd_k.pack_latent_with_indexer_padded(ckv_i, kr_i, ki_i)
+
+  inflight = 2
+  stage_slots = len(precomputed_metas) > inflight
+  free_stage: dict[int, jax.Array] = {}
+  dq_mla_full: tuple[jax.Array, jax.Array] | None = None
+  dq_idx_full: jax.Array | None = None
+  dw_idx_full: jax.Array | None = None
+  dq_tok: jax.Array | None = None
+  dkv_tok: jax.Array | None = None
+  dk_idx_tok: jax.Array | None = None
+  dkv_hist: list[jax.Array] = []
+  dki_batch: list[tuple[jax.Array, jax.Array, jax.Array]] = []
+
+  if use_sc:
+    load_slots_mla = vjp_k.default_scatter_load_slots(
+        dlw, key_tile=scatter_key_tile, rows_per_desc=16
+    )
+    load_slots_idx = vjp_k.default_scatter_load_slots(
+        d_idx, key_tile=scatter_key_tile, rows_per_desc=16
+    )
+    dkv_acc: jax.Array | None = jnp.zeros((s_pad, dlw), dtype=jnp.float32)
+    dk_idx_acc: jax.Array | None = jnp.zeros((s_pad, d_idx), dtype=jnp.float32)
+  else:
+    load_slots_mla = 4
+    load_slots_idx = 4
+    dkv_acc = None
+    dk_idx_acc = None
+
+  for ci, chunk_meta in enumerate(precomputed_metas):
+    blk_off = ci * nb_c
+    rows_idx = chunk_meta.x_rows
+    if inflight > 0 and ci >= inflight + 1 and dkv_hist:
+      rows_idx = vjp_k.after(rows_idx, dkv_hist[ci - inflight - 1])
+    slot = (
+        free_stage.pop(ci - inflight)
+        if stage_slots and ci >= inflight
+        else None
+    )
+    staged_joint = fwd_k.stage_latent_rows(
+        packed_joint,
+        rows_idx,
+        chunk_meta.num_seg * seg,
+        out=slot,
+        use_sparse_core=use_sparse_core,
+    )
+    prev_all = (
+        None
+        if dq_mla_full is None
+        else (dq_mla_full[0], dq_mla_full[1], dq_idx_full, dw_idx_full)
+    )
+    bwd_res = vjp_k.bwd_staged_block_shared_joint_kl(
+        qn_blk,
+        qr_blk,
+        staged_joint,
+        chunk_meta,
+        lse_blk,
+        delta_blk,
+        do_blk,
+        q_idx_qm,
+        w_idx_qm,
+        d_nope=d_nope,
+        d_rope=d_rope,
+        h_idx=h_idx,
+        d_idx=d_idx,
+        sm_scale=float(scale),
+        kl_scale=float(kl_scale),
+        subt=subt_bwd,
+        blk_off=blk_off,
+        prev=prev_all,
+        dep=dq_tok,
+        pass_staged=stage_slots,
+        interpret=interpret,
+    )
+    if stage_slots:
+      (
+          dq_mla_full,
+          dl_i,
+          dq_idx_full,
+          dw_idx_full,
+          dk_idx_part,
+          free_stage[ci],
+      ) = bwd_res
+    else:
+      dq_mla_full, dl_i, dq_idx_full, dw_idx_full, dk_idx_part = bwd_res
+    dq_tok = dq_mla_full[0][blk_off : blk_off + 1, :1, :1]
+
+    keys_i = vjp_k.scatter_rows(chunk_meta, s)
+    if use_sc:
+      assert dkv_acc is not None and dk_idx_acc is not None
+      assert chunk_meta.x_ranges_fine is not None
+      dkv_acc = vjp_k.sc_scatter_add_det_inplace(
+          [dl_i],
+          [keys_i],
+          [chunk_meta.x_ranges_fine],
+          dkv_acc,
+          key_tile=scatter_key_tile,
+          rows_per_desc=16,
+          load_slots=load_slots_mla,
+          deps=() if dkv_tok is None else (dkv_tok,),
+          fence=True,
+      )
+      dkv_tok = dkv_acc[:1, :1]
+      dkv_hist.append(dkv_tok)
+      dki_batch.append((dk_idx_part, keys_i, chunk_meta.x_ranges_fine))
+      if (
+          len(dki_batch) >= _DK_IDX_SCATTER_BATCH
+          or ci == len(precomputed_metas) - 1
+      ):
+        dk_idx_acc = vjp_k.sc_scatter_add_det_inplace(
+            [p[0] for p in dki_batch],
+            [p[1] for p in dki_batch],
+            [p[2] for p in dki_batch],
+            dk_idx_acc,
+            key_tile=scatter_key_tile,
+            rows_per_desc=16,
+            load_slots=load_slots_idx,
+            deps=() if dk_idx_tok is None else (dk_idx_tok,),
+            fence=True,
+        )
+        dk_idx_tok = dk_idx_acc[:1, :1]
+        dki_batch.clear()
+    else:
+      dkv_chunk = vjp_k.reduce_dl_xla(dl_i, keys_i, chunk_meta, s, d_tot)
+      dkv_acc = dkv_chunk if dkv_acc is None else (dkv_acc + dkv_chunk)
+      dki_chunk = vjp_k.reduce_dl_xla(
+          dk_idx_part, keys_i, chunk_meta, s, d_idx
+      )
+      dk_idx_acc = (
+          dki_chunk if dk_idx_acc is None else (dk_idx_acc + dki_chunk)
+      )
+
+  assert dq_mla_full is not None and dkv_acc is not None
+  assert dq_idx_full is not None and dw_idx_full is not None
+  assert dk_idx_acc is not None
+  return (
+      dq_mla_full[0].reshape(t, h, d_nope),
+      dq_mla_full[1].reshape(t, h, d_rope),
+      dkv_acc[:s, :d_nope].astype(ckv_i.dtype),
+      dkv_acc[:s, d_nope:d_tot].astype(kr_i.dtype),
+      dq_idx_full.reshape(t, h_idx, d_idx),
+      dk_idx_acc[:s, :d_idx].astype(ki_i.dtype),
+      dw_idx_full.reshape(t, h_idx).astype(wi_i.dtype),
+  )
 
 
+def sparse_mla_block_shared_joint_kl_bwd_jax(
+    q_nope: jax.Array,
+    q_rope: jax.Array,
+    c_kv: jax.Array,
+    k_rope: jax.Array,
+    q_idx: jax.Array,
+    k_idx: jax.Array,
+    w_idx: jax.Array,
+    topk_block: jax.Array,
+    q_pos: jax.Array,
+    q_seg: jax.Array,
+    k_pos: jax.Array | None,
+    k_seg: jax.Array,
+    o_latent: jax.Array,
+    lse: jax.Array,
+    do_latent: jax.Array,
+    scale: float,
+    kl_scale: float,
+    qb: int,
+    seg: int,
+    *,
+    k_pos_is_iota: bool = True,
+    use_sparse_core: bool | None = None,
+    interpret: bool = False,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  """Zero-union Block-Shared SparseMLA + 2-pass in-VMEM KL backward."""
+  b, t, h, _ = q_nope.shape
+  s = c_kv.shape[1]
+  k_pad = fwd_k.align_up(topk_block.shape[2], seg)
+  nb = t // qb
+  num_chunks = _resolve_block_shared_num_chunks(nb, k_pad, seg)
+  subt_bwd = _select_subt_bwd(qb, h, seg)
+  use_sc = (
+      fwd_k.has_sparse_core() if use_sparse_core is None else use_sparse_core
+  )
+  scatter_key_tile = min(2048, fwd_k.align_up(s, 128))
+  if use_sc:
+    _, _, nsub = vjp_k._sc_geometry()  # pylint: disable=protected-access
+    scatter_key_tile = max(nsub, (scatter_key_tile // nsub) * nsub)
+
+  def _build_ms(tb_i, qp_i, qs_i, kp_i, ks_i):
+    ms = fwd_k.build_block_shared_metas(
+        tb_i,
+        qp_i,
+        qs_i,
+        None if k_pos_is_iota else kp_i,
+        ks_i,
+        num_keys=s,
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        build_x_keys=use_sc,
+        k_pos_is_iota=k_pos_is_iota,
+    )
+    if use_sc:
+      return vjp_k.attach_bwd_meta(ms, s, key_tile=scatter_key_tile)
+    return ms
+
+  kp_arr = (
+      jnp.broadcast_to(jnp.arange(s, dtype=jnp.int32)[None, :], (b, s))
+      if k_pos is None
+      else k_pos
+  )
+
+  def _run_one(
+      qn_i,
+      qr_i,
+      ckv_i,
+      kr_i,
+      qi_i,
+      ki_i,
+      wi_i,
+      tb_i,
+      qp_i,
+      qs_i,
+      kp_i,
+      ks_i,
+      o_i,
+      lse_i,
+      do_i,
+      ms_i,
+  ):
+    return _run_block_shared_joint_kl_bwd_seq(
+        qn_i,
+        qr_i,
+        ckv_i,
+        kr_i,
+        qi_i,
+        ki_i,
+        wi_i,
+        tb_i,
+        qp_i,
+        qs_i,
+        None if k_pos_is_iota else kp_i,
+        ks_i,
+        o_i,
+        lse_i,
+        do_i,
+        scale=scale,
+        kl_scale=kl_scale,
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        subt_bwd=subt_bwd,
+        use_sc=use_sc,
+        use_sparse_core=use_sparse_core,
+        k_pos_is_iota=k_pos_is_iota,
+        precomputed_metas=ms_i,
+        interpret=interpret,
+    )
+
+  if b == 1:
+    ms0 = _build_ms(topk_block[0], q_pos[0], q_seg[0], kp_arr[0], k_seg[0])
+    res = _run_one(
+        q_nope[0],
+        q_rope[0],
+        c_kv[0],
+        k_rope[0],
+        q_idx[0],
+        k_idx[0],
+        w_idx[0],
+        topk_block[0],
+        q_pos[0],
+        q_seg[0],
+        kp_arr[0],
+        k_seg[0],
+        o_latent[0],
+        lse[0],
+        do_latent[0],
+        ms0,
+    )
+    return tuple(x[None] for x in res)
+
+  batched_ms = jax.vmap(_build_ms)(topk_block, q_pos, q_seg, kp_arr, k_seg)
+
+  d_nope = q_nope.shape[3]
+  d_rope = k_rope.shape[2]
+  h_idx, d_idx = q_idx.shape[2], q_idx.shape[3]
+  use_2pass_vmem = (
+      k_pad <= 4096 and ((qb * h_idx) % 8 == 0) and (d_idx % 128 == 0)
+  )
+  if b <= 16 and use_2pass_vmem:
+    d_tot = d_nope + d_rope
+    dlw = vjp_k.dl_row_width(d_nope, d_rope)
+    nb_c = nb // num_chunks
+    m_rows = qb * h
+    if use_sc:
+      _, ncores, _ = vjp_k._sc_geometry()  # pylint: disable=protected-access
+      s_pad = fwd_k.align_up(s, scatter_key_tile * ncores)
+      load_slots_mla = vjp_k.default_scatter_load_slots(
+          dlw, key_tile=scatter_key_tile, rows_per_desc=16
+      )
+      load_slots_idx = vjp_k.default_scatter_load_slots(
+          d_idx, key_tile=scatter_key_tile, rows_per_desc=16
+      )
+    else:
+      s_pad = s
+      load_slots_mla = 4
+      load_slots_idx = 4
+
+    qn_all = q_nope.reshape(b * nb, m_rows, d_nope)
+    qr_all = q_rope.reshape(b * nb, m_rows, d_rope)
+    do_all = do_latent.reshape(b * nb, m_rows, d_nope).astype(jnp.bfloat16)
+    lse_all = lse.reshape(b * nb, m_rows, 1).astype(jnp.float32)
+    delta_all = jnp.sum(
+        do_latent.astype(jnp.float32) * o_latent.astype(jnp.float32), axis=-1
+    ).reshape(b * nb, m_rows, 1)
+    q_idx_all = q_idx.reshape(b * nb, qb * h_idx, d_idx)
+    w_idx_all = w_idx.astype(jnp.float32).reshape(b * nb, qb * h_idx, 1)
+    packed_all = fwd_k.pack_latent_with_indexer_padded(
+        c_kv.reshape(b * s, d_nope),
+        k_rope.reshape(b * s, d_rope),
+        k_idx.reshape(b * s, d_idx),
+    ).reshape(b, s, -1)
+
+    inflight = 2
+    total_steps = b * num_chunks
+    stage_slots = total_steps > inflight
+    free_stage: dict[int, jax.Array] = {}
+    dq_mla_full: tuple[jax.Array, jax.Array] | None = None
+    dq_idx_full: jax.Array | None = None
+    dw_idx_full: jax.Array | None = None
+    dq_tok: jax.Array | None = None
+    dkv_tok: jax.Array | None = None
+    dk_idx_tok: jax.Array | None = None
+    dkv_hist: list[jax.Array] = []
+    dckv_list: list[jax.Array] = []
+    dkr_list: list[jax.Array] = []
+    dki_list: list[jax.Array] = []
+
+    for bi in range(b):
+      packed_b = packed_all[bi]
+      dkv_acc: jax.Array | None = (
+          jnp.zeros((s_pad, dlw), dtype=jnp.float32) if use_sc else None
+      )
+      dk_idx_acc: jax.Array | None = (
+          jnp.zeros((s_pad, d_idx), dtype=jnp.float32) if use_sc else None
+      )
+      dki_batch: list[tuple[jax.Array, jax.Array, jax.Array]] = []
+      for ci in range(num_chunks):
+        step_idx = bi * num_chunks + ci
+        chunk_meta = jax.tree.map(lambda x, _bi=bi: x[_bi], batched_ms[ci])
+        blk_off = bi * nb + ci * nb_c
+        rows_idx = chunk_meta.x_rows
+        if inflight > 0 and step_idx >= inflight + 1 and dkv_hist:
+          rows_idx = vjp_k.after(rows_idx, dkv_hist[step_idx - inflight - 1])
+        slot = (
+            free_stage.pop(step_idx - inflight)
+            if stage_slots and step_idx >= inflight
+            else None
+        )
+        staged_joint = fwd_k.stage_latent_rows(
+            packed_b,
+            rows_idx,
+            chunk_meta.num_seg * seg,
+            out=slot,
+            use_sparse_core=use_sparse_core,
+        )
+        prev_all = (
+            None
+            if dq_mla_full is None
+            else (dq_mla_full[0], dq_mla_full[1], dq_idx_full, dw_idx_full)
+        )
+        bwd_res = vjp_k.bwd_staged_block_shared_joint_kl(
+            qn_all,
+            qr_all,
+            staged_joint,
+            chunk_meta,
+            lse_all,
+            delta_all,
+            do_all,
+            q_idx_all,
+            w_idx_all,
+            d_nope=d_nope,
+            d_rope=d_rope,
+            h_idx=h_idx,
+            d_idx=d_idx,
+            sm_scale=float(scale),
+            kl_scale=float(kl_scale),
+            subt=subt_bwd,
+            blk_off=blk_off,
+            prev=prev_all,
+            dep=dq_tok,
+            pass_staged=stage_slots,
+            interpret=interpret,
+        )
+        if stage_slots:
+          (
+              dq_mla_full,
+              dl_i,
+              dq_idx_full,
+              dw_idx_full,
+              dk_idx_part,
+              free_stage[step_idx],
+          ) = bwd_res
+        else:
+          dq_mla_full, dl_i, dq_idx_full, dw_idx_full, dk_idx_part = bwd_res
+        dq_tok = dq_mla_full[0][blk_off : blk_off + 1, :1, :1]
+
+        keys_i = vjp_k.scatter_rows(chunk_meta, s)
+        if use_sc:
+          assert dkv_acc is not None and dk_idx_acc is not None
+          assert chunk_meta.x_ranges_fine is not None
+          dkv_acc = vjp_k.sc_scatter_add_det_inplace(
+              [dl_i],
+              [keys_i],
+              [chunk_meta.x_ranges_fine],
+              dkv_acc,
+              key_tile=scatter_key_tile,
+              rows_per_desc=16,
+              load_slots=load_slots_mla,
+              deps=() if dkv_tok is None else (dkv_tok,),
+              fence=True,
+          )
+          dkv_tok = dkv_acc[:1, :1]
+          dkv_hist.append(dkv_tok)
+          dki_batch.append((dk_idx_part, keys_i, chunk_meta.x_ranges_fine))
+          if (
+              len(dki_batch) >= _DK_IDX_SCATTER_BATCH
+              or ci == num_chunks - 1
+          ):
+            dk_idx_acc = vjp_k.sc_scatter_add_det_inplace(
+                [p[0] for p in dki_batch],
+                [p[1] for p in dki_batch],
+                [p[2] for p in dki_batch],
+                dk_idx_acc,
+                key_tile=scatter_key_tile,
+                rows_per_desc=16,
+                load_slots=load_slots_idx,
+                deps=() if dk_idx_tok is None else (dk_idx_tok,),
+                fence=True,
+            )
+            dk_idx_tok = dk_idx_acc[:1, :1]
+            dki_batch.clear()
+        else:
+          dkv_chunk = vjp_k.reduce_dl_xla(dl_i, keys_i, chunk_meta, s, d_tot)
+          dkv_acc = dkv_chunk if dkv_acc is None else (dkv_acc + dkv_chunk)
+          dki_chunk = vjp_k.reduce_dl_xla(
+              dk_idx_part, keys_i, chunk_meta, s, d_idx
+          )
+          dk_idx_acc = (
+              dki_chunk if dk_idx_acc is None else (dk_idx_acc + dki_chunk)
+          )
+      assert dkv_acc is not None and dk_idx_acc is not None
+      dckv_list.append(dkv_acc[:s, :d_nope].astype(c_kv.dtype))
+      dkr_list.append(dkv_acc[:s, d_nope:d_tot].astype(k_rope.dtype))
+      dki_list.append(dk_idx_acc[:s, :d_idx].astype(k_idx.dtype))
+
+    assert dq_mla_full is not None
+    assert dq_idx_full is not None and dw_idx_full is not None
+    return (
+        dq_mla_full[0].reshape(b, t, h, d_nope),
+        dq_mla_full[1].reshape(b, t, h, d_rope),
+        jnp.stack(dckv_list, axis=0),
+        jnp.stack(dkr_list, axis=0),
+        dq_idx_full.reshape(b, t, h_idx, d_idx),
+        jnp.stack(dki_list, axis=0),
+        dw_idx_full.reshape(b, t, h_idx).astype(w_idx.dtype),
+    )
+
+  _, outs = lax.scan(
+      lambda _, item: (None, _run_one(*item)),
+      None,
+      (
+          q_nope,
+          q_rope,
+          c_kv,
+          k_rope,
+          q_idx,
+          k_idx,
+          w_idx,
+          topk_block,
+          q_pos,
+          q_seg,
+          kp_arr,
+          k_seg,
+          o_latent,
+          lse,
+          do_latent,
+          batched_ms,
+      ),
+  )
+  return outs
 
 
 # -----------------------------------------------------------------------------
@@ -1940,10 +2873,1011 @@ def sparse_mla_absorbed_wuv_bwd_fp8_jax(
   return dqn, dqr, dckv, dkr, dw_sum.astype(w_uv.dtype)
 
 
+def sparse_mla_block_shared_wuv_fwd_fp8_jax(
+    q_nope: jax.Array,       # [B, T, H, D_nope]
+    q_rope: jax.Array,       # [B, T, H, D_rope]
+    c_kv: jax.Array,         # [B, S, D_nope]
+    k_rope: jax.Array,       # [B, S, D_rope]
+    w_uv: jax.Array,         # [H, D_v, D_nope]
+    topk_block: jax.Array,   # [B, T // qb, K] int32
+    q_pos: jax.Array,        # [B, T] int32
+    q_seg: jax.Array,        # [B, T] int32
+    k_pos: jax.Array | None, # [B, S] int32
+    k_seg: jax.Array,        # [B, S] int32
+    scale: float,
+    qb: int,
+    seg: int,
+    *,
+    q_rope_cos: jax.Array | None = None,
+    q_rope_sin: jax.Array | None = None,
+    k_pos_is_iota: bool = True,
+    use_sparse_core: bool | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Chunked Block-Shared SparseMLA + fused ``w_uv`` + e4m3 quant forward.
+
+  Returns ``(o_q_i8 [B, T, H * D_v] int8, o_scale [B, T, H, 1] f32, lse [B, T, H] f32)``.
+  """
+  if (q_rope_cos is None) != (q_rope_sin is None):
+    raise ValueError(
+        "q_rope_cos and q_rope_sin must both be provided or both None."
+    )
+  b, t, h, d_nope = q_nope.shape
+  s = c_kv.shape[1]
+  d_rope = k_rope.shape[2]
+  d_v = w_uv.shape[1]
+  k_top = topk_block.shape[2]
+  k_pad = fwd_k.align_up(k_top, seg)
+  if k_pad > 4096 or (qb * h) % 8 != 0:
+    raise ValueError(
+        "Block-Shared save_output_fp8=True requires k_pad <= 4096 and "
+        f"(qb * H) % 8 == 0, got k_pad={k_pad}, qb={qb}, H={h}."
+    )
+  row_split = 2 if qb >= 2 and (qb * h // 2) % 8 == 0 else 1
+  w_uv_bf16 = w_uv.astype(jnp.bfloat16)
+
+  def _run_flat_wuv_fp8(
+      qn_i, qr_i, ckv_i, kr_i, tb_i, qp_i, qs_i, kp_i, ks_i, ds_i, s_eff,
+      qcos_i=None, qsin_i=None,
+  ):
+    t_eff = qn_i.shape[0]
+    nb = tb_i.shape[0]
+    num_chunks = _resolve_block_shared_num_chunks(nb, k_pad, seg)
+    metas = fwd_k.build_block_shared_metas(
+        tb_i,
+        qp_i,
+        qs_i,
+        kp_i,
+        ks_i,
+        num_keys=s_eff,
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        build_x_keys=False,
+        k_pos_is_iota=k_pos_is_iota,
+        doc_start_q=ds_i,
+    )
+    packed = fwd_k.pack_latent_padded(ckv_i, kr_i)
+    qn_blk = qn_i.reshape(nb, qb * h, d_nope)
+    qr_blk = qr_i.reshape(nb, qb * h, d_rope)
+    q_rope_cs_blk = (
+        fwd_k.pack_q_rope_cos_sin(qcos_i, qsin_i, nb, qb)
+        if qcos_i is not None and qsin_i is not None
+        else None
+    )
+    nb_c = nb // num_chunks
+    t_c = nb_c * qb
+    free_stage: dict[int, jax.Array] = {}
+    inflight = 2
+    stage_slots = len(metas) > inflight
+    oq_hist: list[jax.Array] = []
+    o_q_chunks: list[jax.Array] = []
+    o_scale_chunks: list[jax.Array] = []
+    lse_chunks: list[jax.Array] = []
+    o_lag = 2 if len(metas) >= 4 else 1
+
+    for ci, m in enumerate(metas):
+      blk0 = ci * nb_c
+      slot = (
+          free_stage.pop(ci - inflight)
+          if stage_slots and ci >= inflight
+          else None
+      )
+      staged = fwd_k.stage_latent_rows(
+          packed,
+          m.x_rows,
+          m.num_seg * seg,
+          out=slot,
+          use_sparse_core=use_sparse_core,
+      )
+      dep_tok = oq_hist[ci - o_lag] if ci >= o_lag else None
+      if not interpret:
+        res = fwd_k.fwd_staged_block_shared(
+            qn_blk,
+            staged,
+            m,
+            d_nope=d_nope,
+            d_rope=d_rope,
+            q_rope=qr_blk,
+            q_rope_cs=q_rope_cs_blk,
+            sm_scale=float(scale),
+            blk_off=blk0,
+            prev=None,
+            dep=dep_tok,
+            local_o=True,
+            pass_staged=stage_slots,
+            interpret=interpret,
+        )
+      else:
+        res = fwd_k.fwd_staged(
+            qn_blk,
+            staged,
+            m,
+            d_nope=d_nope,
+            d_rope=d_rope,
+            q_rope=qr_blk,
+            q_rope_cs=q_rope_cs_blk,
+            sm_scale=float(scale),
+            row_split=row_split,
+            blocked=True,
+            blk_off=blk0,
+            prev=None,
+            dep=dep_tok,
+            local_o=True,
+            pass_staged=stage_slots,
+            interpret=interpret,
+        )
+      if stage_slots:
+        o_c, lse_c, free_stage[ci] = res
+      else:
+        o_c, lse_c = res
+      o_c_3d = o_c.reshape(t_c, h, d_nope).astype(jnp.bfloat16)
+      o_bshd_c = jnp.einsum(
+          "thc,hdc->thd", o_c_3d, w_uv_bf16, preferred_element_type=jnp.float32
+      ).astype(jnp.bfloat16)
+      o_q_c, o_scale_c = quantize_output_bshd(o_bshd_c)
+      lse_c_2d = lse_c[..., 0].reshape(t_c, h)
+      o_q_chunks.append(o_q_c)
+      o_scale_chunks.append(o_scale_c)
+      lse_chunks.append(lse_c_2d)
+      oq_hist.append(o_scale_c[:1, :1, :1])
+
+    if len(o_q_chunks) == 1:
+      return (
+          o_q_chunks[0],
+          o_scale_chunks[0],
+          jax.lax.stop_gradient(lse_chunks[0]),
+      )
+    return (
+        jnp.concatenate(o_q_chunks, axis=0),
+        jnp.concatenate(o_scale_chunks, axis=0),
+        jax.lax.stop_gradient(jnp.concatenate(lse_chunks, axis=0)),
+    )
+
+  if k_pos_is_iota and _should_pack_batch(b, s, qb, for_bwd=False):
+    ds_all = jax.vmap(fwd_k.compute_doc_run_starts)(k_seg, q_pos)
+    b_off = (jnp.arange(b, dtype=jnp.int32) * jnp.int32(s))[:, None, None]
+    valid = (topk_block >= 0) & (topk_block < s)
+    tb_flat = jnp.where(valid, topk_block + b_off, jnp.int32(-1)).reshape(
+        b * (t // qb), k_top
+    )
+    qp_flat = (q_pos.astype(jnp.int32) + b_off[:, :, 0]).reshape(b * t)
+    ds_flat = (ds_all + b_off[:, :, 0]).reshape(b * t)
+    oq_f, osc_f, l_f = _run_flat_wuv_fp8(
+        q_nope.reshape(b * t, h, d_nope),
+        q_rope.reshape(b * t, h, d_rope),
+        c_kv.reshape(b * s, d_nope),
+        k_rope.reshape(b * s, d_rope),
+        tb_flat,
+        qp_flat,
+        q_seg.reshape(b * t),
+        None,
+        k_seg.reshape(b * s),
+        ds_flat,
+        b * s,
+        None if q_rope_cos is None else q_rope_cos.reshape(b * t, d_rope),
+        None if q_rope_sin is None else q_rope_sin.reshape(b * t, d_rope),
+    )
+    return (
+        oq_f.reshape(b, t, h * d_v),
+        osc_f.reshape(b, t, h, 1),
+        l_f.reshape(b, t, h),
+    )
+
+  if b == 1:
+    kp0 = None if k_pos is None else k_pos[0]
+    oq0, osc0, l0 = _run_flat_wuv_fp8(
+        q_nope[0],
+        q_rope[0],
+        c_kv[0],
+        k_rope[0],
+        topk_block[0],
+        q_pos[0],
+        q_seg[0],
+        kp0,
+        k_seg[0],
+        None,
+        s,
+        None if q_rope_cos is None else q_rope_cos[0],
+        None if q_rope_sin is None else q_rope_sin[0],
+    )
+    return oq0[None], osc0[None], l0[None]
+
+  kp_scan = (
+      jnp.broadcast_to(jnp.arange(s, dtype=jnp.int32)[None, :], (b, s))
+      if k_pos is None
+      else k_pos
+  )
+  if q_rope_cos is None:
+    _, (oqs, oscs, ls_) = lax.scan(
+        lambda _, item: (None, _run_flat_wuv_fp8(*item, None, s)),
+        None,
+        (q_nope, q_rope, c_kv, k_rope, topk_block, q_pos, q_seg, kp_scan, k_seg),
+    )
+  else:
+    assert q_rope_sin is not None
+    _, (oqs, oscs, ls_) = lax.scan(
+        lambda _, item: (
+            None,
+            _run_flat_wuv_fp8(*item[:9], None, s, item[9], item[10]),
+        ),
+        None,
+        (
+            q_nope, q_rope, c_kv, k_rope, topk_block,
+            q_pos, q_seg, kp_scan, k_seg, q_rope_cos, q_rope_sin,
+        ),
+    )
+  return oqs, oscs, ls_
 
 
+def _run_block_shared_wuv_bwd_seq(
+    qn_i: jax.Array,
+    qr_i: jax.Array,
+    ckv_i: jax.Array,
+    kr_i: jax.Array,
+    w_uv: jax.Array,
+    qi_i: jax.Array | None,
+    ki_i: jax.Array | None,
+    wi_i: jax.Array | None,
+    o_q_i: jax.Array,       # [T, H * D_v] int8
+    o_scale_i: jax.Array,   # [T, H, 1] f32
+    lse_i: jax.Array,       # [T, H] f32
+    do_flat_i: jax.Array,   # [T, H * D_v]
+    *,
+    scale: float,
+    kl_scale: float,
+    with_kl: bool,
+    qb: int,
+    seg: int,
+    num_chunks: int,
+    subt_bwd: int,
+    use_sc: bool,
+    use_sparse_core: bool | None,
+    precomputed_metas: tuple[Any, ...],
+    q_rope_cos: jax.Array | None = None,
+    q_rope_sin: jax.Array | None = None,
+    interpret: bool,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array | None,
+    jax.Array | None,
+    jax.Array | None,
+]:
+  """Single-sequence Block-Shared SparseMLA + fused ``w_uv`` (+ KL) bwd."""
+  t, h, d_nope = qn_i.shape
+  s = ckv_i.shape[0]
+  d_rope = kr_i.shape[1]
+  d_v = w_uv.shape[1]
+  h_idx = qi_i.shape[1] if (with_kl and qi_i is not None) else 0
+  d_idx = qi_i.shape[2] if (with_kl and qi_i is not None) else 0
+  d_tot = d_nope + d_rope
+  dlw = vjp_k.dl_row_width(d_nope, d_rope)
+  nb = t // qb
+  nb_c = nb // num_chunks
+  t_c = nb_c * qb
+  m_rows = qb * h
+
+  scatter_key_tile = min(2048, fwd_k.align_up(s, 128))
+  if use_sc:
+    _, ncores, nsub = vjp_k._sc_geometry()  # pylint: disable=protected-access
+    scatter_key_tile = max(nsub, (scatter_key_tile // nsub) * nsub)
+    s_pad = fwd_k.align_up(s, scatter_key_tile * ncores)
+  else:
+    s_pad = s
+
+  qn_blk = qn_i.reshape(nb, m_rows, d_nope)
+  qr_blk = qr_i.reshape(nb, m_rows, d_rope)
+  q_rope_cs_blk = (
+      fwd_k.pack_q_rope_cos_sin(q_rope_cos, q_rope_sin, nb, qb)
+      if q_rope_cos is not None and q_rope_sin is not None
+      else None
+  )
+  lse_blk = lse_i.reshape(nb, m_rows, 1).astype(jnp.float32)
+  do_3d = do_flat_i.reshape(t, h, d_v).astype(jnp.bfloat16)
+  delta_blk = delta_from_fp8_output_bshd(
+      o_q_i,
+      o_scale_i,
+      do_flat_i,
+      qn_i.dtype,
+      use_pallas=not interpret,
+      interpret=interpret,
+  ).reshape(nb, m_rows, 1)
+  w_uv_bf16 = w_uv.astype(jnp.bfloat16)
+
+  if with_kl:
+    assert qi_i is not None and ki_i is not None and wi_i is not None
+    q_idx_qm: jax.Array | None = qi_i.reshape(nb, qb * h_idx, d_idx)
+    w_idx_qm: jax.Array | None = wi_i.astype(jnp.float32).reshape(
+        nb, qb * h_idx, 1
+    )
+    packed_kv = fwd_k.pack_latent_with_indexer_padded(ckv_i, kr_i, ki_i)
+  else:
+    q_idx_qm = w_idx_qm = None
+    packed_kv = fwd_k.pack_latent_padded(ckv_i, kr_i)
+
+  inflight = 2
+  stage_slots = len(precomputed_metas) > inflight
+  free_stage: dict[int, jax.Array] = {}
+  dq_mla_full: tuple[jax.Array, jax.Array] | None = None
+  dq_idx_full: jax.Array | None = None
+  dw_idx_full: jax.Array | None = None
+  dq_tok: jax.Array | None = None
+  dw_tok: jax.Array | None = None
+  dkv_tok: jax.Array | None = None
+  dk_idx_tok: jax.Array | None = None
+  dkv_hist: list[jax.Array] = []
+  dki_batch: list[tuple[jax.Array, jax.Array, jax.Array]] = []
+  dw_uv_acc = jnp.zeros((h, d_v, d_nope), dtype=jnp.float32)
+
+  if use_sc:
+    load_slots_mla = vjp_k.default_scatter_load_slots(
+        dlw, key_tile=scatter_key_tile, rows_per_desc=16
+    )
+    load_slots_idx = (
+        vjp_k.default_scatter_load_slots(
+            d_idx, key_tile=scatter_key_tile, rows_per_desc=16
+        )
+        if with_kl
+        else 4
+    )
+    dkv_acc: jax.Array | None = jnp.zeros((s_pad, dlw), dtype=jnp.float32)
+    dk_idx_acc: jax.Array | None = (
+        jnp.zeros((s_pad, d_idx), dtype=jnp.float32) if with_kl else None
+    )
+  else:
+    load_slots_mla = 4
+    load_slots_idx = 4
+    dkv_acc = None
+    dk_idx_acc = None
+
+  for ci, chunk_meta in enumerate(precomputed_metas):
+    blk_off = ci * nb_c
+    t0 = ci * t_c
+    t1 = t0 + t_c
+    rows_idx = chunk_meta.x_rows
+    if inflight > 0 and ci >= inflight + 1 and dkv_hist:
+      rows_idx = vjp_k.after(rows_idx, dkv_hist[ci - inflight - 1])
+    slot = (
+        free_stage.pop(ci - inflight)
+        if stage_slots and ci >= inflight
+        else None
+    )
+    staged_kv = fwd_k.stage_latent_rows(
+        packed_kv,
+        rows_idx,
+        chunk_meta.num_seg * seg,
+        out=slot,
+        use_sparse_core=use_sparse_core,
+    )
+    do_bshd_c = do_3d[t0:t1]
+    if dw_tok is not None:
+      do_bshd_c = vjp_k.after(do_bshd_c, dw_tok)
+    do_latent_c = _project_do_to_latent(do_bshd_c, w_uv_bf16).reshape(
+        nb_c, m_rows, d_nope
+    )
+
+    if dq_mla_full is None:
+      prev_all = None
+    elif with_kl:
+      assert dq_idx_full is not None and dw_idx_full is not None
+      prev_all = (dq_mla_full[0], dq_mla_full[1], dq_idx_full, dw_idx_full)
+    else:
+      prev_all = (dq_mla_full[0], dq_mla_full[1])
+
+    bwd_res = vjp_k.bwd_staged_block_shared_joint_kl(
+        qn_blk,
+        qr_blk,
+        staged_kv,
+        chunk_meta,
+        lse_blk,
+        delta_blk,
+        do_latent_c,
+        q_idx_qm,
+        w_idx_qm,
+        d_nope=d_nope,
+        d_rope=d_rope,
+        h_idx=h_idx,
+        d_idx=d_idx,
+        sm_scale=float(scale),
+        kl_scale=float(kl_scale),
+        subt=subt_bwd,
+        blk_off=blk_off,
+        prev=prev_all,
+        dep=dq_tok,
+        pass_staged=stage_slots,
+        with_kl=with_kl,
+        return_o=True,
+        local_do=True,
+        q_rope_cs_blk=q_rope_cs_blk,
+        interpret=interpret,
+    )
+    if stage_slots:
+      (
+          dq_mla_full,
+          dl_i,
+          dq_idx_full,
+          dw_idx_full,
+          dk_idx_part,
+          o_c,
+          free_stage[ci],
+      ) = bwd_res
+    else:
+      dq_mla_full, dl_i, dq_idx_full, dw_idx_full, dk_idx_part, o_c = bwd_res
+    dq_tok = dq_mla_full[0][blk_off : blk_off + 1, :1, :1]
+
+    o_c_3d = o_c.reshape(t_c, h, d_nope).astype(jnp.bfloat16)
+    dw_uv_acc = dw_uv_acc + jnp.einsum(
+        "thd,thc->hdc", do_bshd_c, o_c_3d, preferred_element_type=jnp.float32
+    )
+    dw_tok = dw_uv_acc[:1, :1, :1]
+
+    keys_i = vjp_k.scatter_rows(chunk_meta, s)
+    if use_sc:
+      assert dkv_acc is not None and chunk_meta.x_ranges_fine is not None
+      dkv_acc = vjp_k.sc_scatter_add_det_inplace(
+          [dl_i],
+          [keys_i],
+          [chunk_meta.x_ranges_fine],
+          dkv_acc,
+          key_tile=scatter_key_tile,
+          rows_per_desc=16,
+          load_slots=load_slots_mla,
+          deps=() if dkv_tok is None else (dkv_tok,),
+          fence=True,
+      )
+      dkv_tok = dkv_acc[:1, :1]
+      dkv_hist.append(dkv_tok)
+      if with_kl:
+        assert dk_idx_acc is not None and dk_idx_part is not None
+        dki_batch.append((dk_idx_part, keys_i, chunk_meta.x_ranges_fine))
+        if (
+            len(dki_batch) >= _DK_IDX_SCATTER_BATCH
+            or ci == len(precomputed_metas) - 1
+        ):
+          dk_idx_acc = vjp_k.sc_scatter_add_det_inplace(
+              [p[0] for p in dki_batch],
+              [p[1] for p in dki_batch],
+              [p[2] for p in dki_batch],
+              dk_idx_acc,
+              key_tile=scatter_key_tile,
+              rows_per_desc=16,
+              load_slots=load_slots_idx,
+              deps=() if dk_idx_tok is None else (dk_idx_tok,),
+              fence=True,
+          )
+          dk_idx_tok = dk_idx_acc[:1, :1]
+          dki_batch.clear()
+    else:
+      dkv_chunk = vjp_k.reduce_dl_xla(dl_i, keys_i, chunk_meta, s, d_tot)
+      dkv_acc = dkv_chunk if dkv_acc is None else (dkv_acc + dkv_chunk)
+      if with_kl:
+        assert dk_idx_part is not None
+        dki_chunk = vjp_k.reduce_dl_xla(
+            dk_idx_part, keys_i, chunk_meta, s, d_idx
+        )
+        dk_idx_acc = (
+            dki_chunk if dk_idx_acc is None else (dk_idx_acc + dki_chunk)
+        )
+
+  assert dq_mla_full is not None and dkv_acc is not None
+  dqn_out = dq_mla_full[0].reshape(t, h, d_nope)
+  dqr_out = dq_mla_full[1].reshape(t, h, d_rope)
+  dckv_out = dkv_acc[:s, :d_nope].astype(ckv_i.dtype)
+  dkr_out = dkv_acc[:s, d_nope:d_tot].astype(kr_i.dtype)
+  if with_kl:
+    assert (
+        dq_idx_full is not None
+        and dw_idx_full is not None
+        and dk_idx_acc is not None
+        and ki_i is not None
+        and wi_i is not None
+    )
+    return (
+        dqn_out,
+        dqr_out,
+        dckv_out,
+        dkr_out,
+        dw_uv_acc,
+        dq_idx_full.reshape(t, h_idx, d_idx),
+        dk_idx_acc[:s, :d_idx].astype(ki_i.dtype),
+        dw_idx_full.reshape(t, h_idx).astype(wi_i.dtype),
+    )
+  return dqn_out, dqr_out, dckv_out, dkr_out, dw_uv_acc, None, None, None
 
 
+def sparse_mla_block_shared_wuv_bwd_fp8_jax(
+    q_nope: jax.Array,           # [B, T, H, D_nope]
+    q_rope: jax.Array,           # [B, T, H, D_rope]
+    c_kv: jax.Array,             # [B, S, D_nope]
+    k_rope: jax.Array,           # [B, S, D_rope]
+    w_uv: jax.Array,             # [H, D_v, D_nope]
+    q_idx: jax.Array | None,     # [B, T, H_idx, D_idx]
+    k_idx: jax.Array | None,     # [B, S, D_idx]
+    w_idx: jax.Array | None,     # [B, T, H_idx]
+    topk_block: jax.Array,       # [B, T // qb, K] int32
+    q_pos: jax.Array,            # [B, T] int32
+    q_seg: jax.Array,            # [B, T] int32
+    k_pos: jax.Array | None,     # [B, S] int32
+    k_seg: jax.Array,            # [B, S] int32
+    o_q_i8: jax.Array,           # [B, T, H * D_v] int8
+    o_scale: jax.Array,          # [B, T, H, 1] f32
+    lse: jax.Array,              # [B, T, H] f32
+    do_bshd_flat: jax.Array,     # [B, T, H * D_v]
+    scale: float,
+    kl_scale: float,
+    qb: int,
+    seg: int,
+    *,
+    q_rope_cos: jax.Array | None = None,
+    q_rope_sin: jax.Array | None = None,
+    k_pos_is_iota: bool = True,
+    use_sparse_core: bool | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, ...]:
+  """Block-Shared SparseMLA + fused ``w_uv`` (+ optional KL) bwd from e4m3 ``o_q``."""
+  if (q_rope_cos is None) != (q_rope_sin is None):
+    raise ValueError(
+        "q_rope_cos and q_rope_sin must both be provided or both None."
+    )
+  b, t, h, d_nope = q_nope.shape
+  s = c_kv.shape[1]
+  d_rope = k_rope.shape[2]
+  d_v = w_uv.shape[1]
+  k_pad = fwd_k.align_up(topk_block.shape[2], seg)
+  with_kl = bool(
+      kl_scale > 0.0
+      and q_idx is not None
+      and k_idx is not None
+      and w_idx is not None
+  )
+  if k_pad > 4096 or (qb * h) % 8 != 0:
+    raise ValueError(
+        "Block-Shared save_output_fp8=True requires k_pad <= 4096 and "
+        f"(qb * H) % 8 == 0, got k_pad={k_pad}, qb={qb}, H={h}."
+    )
+  if with_kl:
+    assert q_idx is not None
+    h_idx, d_idx = q_idx.shape[2], q_idx.shape[3]
+    if (qb * h_idx) % 8 != 0 or d_idx % 128 != 0:
+      raise ValueError(
+          "Block-Shared save_output_fp8=True with KL requires "
+          f"(qb * H_idx) % 8 == 0 and D_idx % 128 == 0, got qb={qb}, "
+          f"H_idx={h_idx}, D_idx={d_idx}."
+      )
+  else:
+    h_idx = d_idx = 0
+
+  nb = t // qb
+  num_chunks = _resolve_block_shared_num_chunks(nb, k_pad, seg)
+  subt_bwd = _select_subt_bwd(qb, h, seg)
+  use_sc = (
+      fwd_k.has_sparse_core() if use_sparse_core is None else use_sparse_core
+  )
+  scatter_key_tile = min(2048, fwd_k.align_up(s, 128))
+  if use_sc:
+    _, ncores, nsub = vjp_k._sc_geometry()  # pylint: disable=protected-access
+    scatter_key_tile = max(nsub, (scatter_key_tile // nsub) * nsub)
+    s_pad = fwd_k.align_up(s, scatter_key_tile * ncores)
+  else:
+    s_pad = s
+
+  def _build_ms(tb_i, qp_i, qs_i, kp_i, ks_i):
+    ms = fwd_k.build_block_shared_metas(
+        tb_i,
+        qp_i,
+        qs_i,
+        None if k_pos_is_iota else kp_i,
+        ks_i,
+        num_keys=s,
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        build_x_keys=use_sc,
+        k_pos_is_iota=k_pos_is_iota,
+    )
+    if use_sc:
+      return vjp_k.attach_bwd_meta(ms, s, key_tile=scatter_key_tile)
+    return ms
+
+  kp_arr = (
+      jnp.broadcast_to(jnp.arange(s, dtype=jnp.int32)[None, :], (b, s))
+      if k_pos is None
+      else k_pos
+  )
+
+  if b == 1:
+    ms0 = _build_ms(topk_block[0], q_pos[0], q_seg[0], kp_arr[0], k_seg[0])
+    dqn, dqr, dckv, dkr, dw_uv_f32, dqi, dki, dwi = (
+        _run_block_shared_wuv_bwd_seq(
+            q_nope[0],
+            q_rope[0],
+            c_kv[0],
+            k_rope[0],
+            w_uv,
+            None if not with_kl else q_idx[0],
+            None if not with_kl else k_idx[0],
+            None if not with_kl else w_idx[0],
+            o_q_i8[0],
+            o_scale[0],
+            lse[0],
+            do_bshd_flat[0],
+            scale=scale,
+            kl_scale=kl_scale,
+            with_kl=with_kl,
+            qb=qb,
+            seg=seg,
+            num_chunks=num_chunks,
+            subt_bwd=subt_bwd,
+            use_sc=use_sc,
+            use_sparse_core=use_sparse_core,
+            precomputed_metas=ms0,
+            q_rope_cos=None if q_rope_cos is None else q_rope_cos[0],
+            q_rope_sin=None if q_rope_sin is None else q_rope_sin[0],
+            interpret=interpret,
+        )
+    )
+    dw_uv_out = dw_uv_f32.astype(w_uv.dtype)
+    if with_kl:
+      assert dqi is not None and dki is not None and dwi is not None
+      return (
+          dqn[None],
+          dqr[None],
+          dckv[None],
+          dkr[None],
+          dw_uv_out,
+          dqi[None],
+          dki[None],
+          dwi[None],
+      )
+    return dqn[None], dqr[None], dckv[None], dkr[None], dw_uv_out
+
+  batched_ms = jax.vmap(_build_ms)(topk_block, q_pos, q_seg, kp_arr, k_seg)
+
+  if b <= 16:
+    d_tot = d_nope + d_rope
+    dlw = vjp_k.dl_row_width(d_nope, d_rope)
+    nb_c = nb // num_chunks
+    t_c = nb_c * qb
+    m_rows = qb * h
+    if use_sc:
+      load_slots_mla = vjp_k.default_scatter_load_slots(
+          dlw, key_tile=scatter_key_tile, rows_per_desc=16
+      )
+      load_slots_idx = (
+          vjp_k.default_scatter_load_slots(
+              d_idx, key_tile=scatter_key_tile, rows_per_desc=16
+          )
+          if with_kl
+          else 4
+      )
+    else:
+      load_slots_mla = 4
+      load_slots_idx = 4
+
+    qn_all = q_nope.reshape(b * nb, m_rows, d_nope)
+    qr_all = q_rope.reshape(b * nb, m_rows, d_rope)
+    q_rope_cs_all = (
+        fwd_k.pack_q_rope_cos_sin(
+            q_rope_cos.reshape(b * t, d_rope),
+            q_rope_sin.reshape(b * t, d_rope),
+            b * nb,
+            qb,
+        )
+        if q_rope_cos is not None and q_rope_sin is not None
+        else None
+    )
+    lse_all = lse.reshape(b * nb, m_rows, 1).astype(jnp.float32)
+    do_all_4d = do_bshd_flat.reshape(b, t, h, d_v).astype(jnp.bfloat16)
+    delta_all = delta_from_fp8_output_bshd(
+        o_q_i8,
+        o_scale,
+        do_bshd_flat,
+        q_nope.dtype,
+        use_pallas=not interpret,
+        interpret=interpret,
+    ).reshape(b * nb, m_rows, 1)
+    w_uv_bf16 = w_uv.astype(jnp.bfloat16)
+
+    if with_kl:
+      assert q_idx is not None and k_idx is not None and w_idx is not None
+      q_idx_all: jax.Array | None = q_idx.reshape(b * nb, qb * h_idx, d_idx)
+      w_idx_all: jax.Array | None = w_idx.astype(jnp.float32).reshape(
+          b * nb, qb * h_idx, 1
+      )
+      packed_all = fwd_k.pack_latent_with_indexer_padded(
+          c_kv.reshape(b * s, d_nope),
+          k_rope.reshape(b * s, d_rope),
+          k_idx.reshape(b * s, d_idx),
+      ).reshape(b, s, -1)
+    else:
+      q_idx_all = w_idx_all = None
+      packed_all = fwd_k.pack_latent_padded(
+          c_kv.reshape(b * s, d_nope),
+          k_rope.reshape(b * s, d_rope),
+      ).reshape(b, s, -1)
+
+    inflight = 2
+    total_steps = b * num_chunks
+    stage_slots = total_steps > inflight
+    free_stage: dict[int, jax.Array] = {}
+    dq_mla_full: tuple[jax.Array, jax.Array] | None = None
+    dq_idx_full: jax.Array | None = None
+    dw_idx_full: jax.Array | None = None
+    dq_tok: jax.Array | None = None
+    dw_tok: jax.Array | None = None
+    dkv_tok: jax.Array | None = None
+    dk_idx_tok: jax.Array | None = None
+    dkv_hist: list[jax.Array] = []
+    dckv_list: list[jax.Array] = []
+    dkr_list: list[jax.Array] = []
+    dki_list: list[jax.Array] = []
+    dw_uv_acc = jnp.zeros((h, d_v, d_nope), dtype=jnp.float32)
+
+    for bi in range(b):
+      packed_b = packed_all[bi]
+      do_b = do_all_4d[bi]
+      dkv_acc: jax.Array | None = (
+          jnp.zeros((s_pad, dlw), dtype=jnp.float32) if use_sc else None
+      )
+      dk_idx_acc: jax.Array | None = (
+          jnp.zeros((s_pad, d_idx), dtype=jnp.float32)
+          if (use_sc and with_kl)
+          else None
+      )
+      dki_batch: list[tuple[jax.Array, jax.Array, jax.Array]] = []
+      for ci in range(num_chunks):
+        step_idx = bi * num_chunks + ci
+        chunk_meta = jax.tree.map(lambda x, _bi=bi: x[_bi], batched_ms[ci])
+        blk_off = bi * nb + ci * nb_c
+        t0 = ci * t_c
+        t1 = t0 + t_c
+        rows_idx = chunk_meta.x_rows
+        if inflight > 0 and step_idx >= inflight + 1 and dkv_hist:
+          rows_idx = vjp_k.after(rows_idx, dkv_hist[step_idx - inflight - 1])
+        slot = (
+            free_stage.pop(step_idx - inflight)
+            if stage_slots and step_idx >= inflight
+            else None
+        )
+        staged_kv = fwd_k.stage_latent_rows(
+            packed_b,
+            rows_idx,
+            chunk_meta.num_seg * seg,
+            out=slot,
+            use_sparse_core=use_sparse_core,
+        )
+        do_bshd_c = do_b[t0:t1]
+        if dw_tok is not None:
+          do_bshd_c = vjp_k.after(do_bshd_c, dw_tok)
+        do_latent_c = _project_do_to_latent(do_bshd_c, w_uv_bf16).reshape(
+            nb_c, m_rows, d_nope
+        )
+
+        if dq_mla_full is None:
+          prev_all = None
+        elif with_kl:
+          assert dq_idx_full is not None and dw_idx_full is not None
+          prev_all = (dq_mla_full[0], dq_mla_full[1], dq_idx_full, dw_idx_full)
+        else:
+          prev_all = (dq_mla_full[0], dq_mla_full[1])
+
+        bwd_res = vjp_k.bwd_staged_block_shared_joint_kl(
+            qn_all,
+            qr_all,
+            staged_kv,
+            chunk_meta,
+            lse_all,
+            delta_all,
+            do_latent_c,
+            q_idx_all,
+            w_idx_all,
+            d_nope=d_nope,
+            d_rope=d_rope,
+            h_idx=h_idx,
+            d_idx=d_idx,
+            sm_scale=float(scale),
+            kl_scale=float(kl_scale),
+            subt=subt_bwd,
+            blk_off=blk_off,
+            prev=prev_all,
+            dep=dq_tok,
+            pass_staged=stage_slots,
+            with_kl=with_kl,
+            return_o=True,
+            local_do=True,
+            q_rope_cs_blk=q_rope_cs_all,
+            interpret=interpret,
+        )
+        if stage_slots:
+          (
+              dq_mla_full,
+              dl_i,
+              dq_idx_full,
+              dw_idx_full,
+              dk_idx_part,
+              o_c,
+              free_stage[step_idx],
+          ) = bwd_res
+        else:
+          dq_mla_full, dl_i, dq_idx_full, dw_idx_full, dk_idx_part, o_c = (
+              bwd_res
+          )
+        dq_tok = dq_mla_full[0][blk_off : blk_off + 1, :1, :1]
+
+        o_c_3d = o_c.reshape(t_c, h, d_nope).astype(jnp.bfloat16)
+        dw_uv_acc = dw_uv_acc + jnp.einsum(
+            "thd,thc->hdc",
+            do_bshd_c,
+            o_c_3d,
+            preferred_element_type=jnp.float32,
+        )
+        dw_tok = dw_uv_acc[:1, :1, :1]
+
+        keys_i = vjp_k.scatter_rows(chunk_meta, s)
+        if use_sc:
+          assert dkv_acc is not None and chunk_meta.x_ranges_fine is not None
+          dkv_acc = vjp_k.sc_scatter_add_det_inplace(
+              [dl_i],
+              [keys_i],
+              [chunk_meta.x_ranges_fine],
+              dkv_acc,
+              key_tile=scatter_key_tile,
+              rows_per_desc=16,
+              load_slots=load_slots_mla,
+              deps=() if dkv_tok is None else (dkv_tok,),
+              fence=True,
+          )
+          dkv_tok = dkv_acc[:1, :1]
+          dkv_hist.append(dkv_tok)
+          if with_kl:
+            assert dk_idx_acc is not None and dk_idx_part is not None
+            dki_batch.append((dk_idx_part, keys_i, chunk_meta.x_ranges_fine))
+            if (
+                len(dki_batch) >= _DK_IDX_SCATTER_BATCH
+                or ci == num_chunks - 1
+            ):
+              dk_idx_acc = vjp_k.sc_scatter_add_det_inplace(
+                  [p[0] for p in dki_batch],
+                  [p[1] for p in dki_batch],
+                  [p[2] for p in dki_batch],
+                  dk_idx_acc,
+                  key_tile=scatter_key_tile,
+                  rows_per_desc=16,
+                  load_slots=load_slots_idx,
+                  deps=() if dk_idx_tok is None else (dk_idx_tok,),
+                  fence=True,
+              )
+              dk_idx_tok = dk_idx_acc[:1, :1]
+              dki_batch.clear()
+        else:
+          dkv_chunk = vjp_k.reduce_dl_xla(dl_i, keys_i, chunk_meta, s, d_tot)
+          dkv_acc = dkv_chunk if dkv_acc is None else (dkv_acc + dkv_chunk)
+          if with_kl:
+            assert dk_idx_part is not None
+            dki_chunk = vjp_k.reduce_dl_xla(
+                dk_idx_part, keys_i, chunk_meta, s, d_idx
+            )
+            dk_idx_acc = (
+                dki_chunk if dk_idx_acc is None else (dk_idx_acc + dki_chunk)
+            )
+      assert dkv_acc is not None
+      dckv_list.append(dkv_acc[:s, :d_nope].astype(c_kv.dtype))
+      dkr_list.append(dkv_acc[:s, d_nope:d_tot].astype(k_rope.dtype))
+      if with_kl:
+        assert dk_idx_acc is not None and k_idx is not None
+        dki_list.append(dk_idx_acc[:s, :d_idx].astype(k_idx.dtype))
+
+    assert dq_mla_full is not None
+    dw_uv_out = dw_uv_acc.astype(w_uv.dtype)
+    if with_kl:
+      assert dq_idx_full is not None and dw_idx_full is not None and w_idx is not None
+      return (
+          dq_mla_full[0].reshape(b, t, h, d_nope),
+          dq_mla_full[1].reshape(b, t, h, d_rope),
+          jnp.stack(dckv_list, axis=0),
+          jnp.stack(dkr_list, axis=0),
+          dw_uv_out,
+          dq_idx_full.reshape(b, t, h_idx, d_idx),
+          jnp.stack(dki_list, axis=0),
+          dw_idx_full.reshape(b, t, h_idx).astype(w_idx.dtype),
+      )
+    return (
+        dq_mla_full[0].reshape(b, t, h, d_nope),
+        dq_mla_full[1].reshape(b, t, h, d_rope),
+        jnp.stack(dckv_list, axis=0),
+        jnp.stack(dkr_list, axis=0),
+        dw_uv_out,
+    )
+
+  dw_init = jnp.zeros((h, d_v, d_nope), dtype=jnp.float32)
+  if with_kl:
+    assert q_idx is not None and k_idx is not None and w_idx is not None
+
+    def _scan_bs_kl(dw_carry, item):
+      if q_rope_cos is None:
+        (
+            qn_i, qr_i, ckv_i, kr_i, qi_i, ki_i, wi_i,
+            oq_i, osc_i, lse_i, do_i, ms_i,
+        ) = item
+        qcos_i = qsin_i = None
+      else:
+        (
+            qn_i, qr_i, ckv_i, kr_i, qi_i, ki_i, wi_i,
+            oq_i, osc_i, lse_i, do_i, ms_i, qcos_i, qsin_i,
+        ) = item
+      dqn_i, dqr_i, dckv_i, dkr_i, dw_i, dqi_i, dki_i, dwi_i = (
+          _run_block_shared_wuv_bwd_seq(
+              qn_i, qr_i, ckv_i, kr_i, w_uv, qi_i, ki_i, wi_i,
+              oq_i, osc_i, lse_i, do_i,
+              scale=scale,
+              kl_scale=kl_scale,
+              with_kl=True,
+              qb=qb,
+              seg=seg,
+              num_chunks=num_chunks,
+              subt_bwd=subt_bwd,
+              use_sc=use_sc,
+              use_sparse_core=use_sparse_core,
+              precomputed_metas=ms_i,
+              q_rope_cos=qcos_i,
+              q_rope_sin=qsin_i,
+              interpret=interpret,
+          )
+      )
+      return dw_carry + dw_i, (dqn_i, dqr_i, dckv_i, dkr_i, dqi_i, dki_i, dwi_i)
+
+    xs_bs_kl: tuple[Any, ...] = (
+        q_nope, q_rope, c_kv, k_rope, q_idx, k_idx, w_idx,
+        o_q_i8, o_scale, lse, do_bshd_flat, batched_ms,
+    )
+    if q_rope_cos is not None:
+      assert q_rope_sin is not None
+      xs_bs_kl = (*xs_bs_kl, q_rope_cos, q_rope_sin)
+    dw_sum, (dqn, dqr, dckv, dkr, dqi, dki, dwi) = lax.scan(
+        _scan_bs_kl, dw_init, xs_bs_kl
+    )
+    return dqn, dqr, dckv, dkr, dw_sum.astype(w_uv.dtype), dqi, dki, dwi
+
+  def _scan_bs_nokl(dw_carry, item):
+    if q_rope_cos is None:
+      qn_i, qr_i, ckv_i, kr_i, oq_i, osc_i, lse_i, do_i, ms_i = item
+      qcos_i = qsin_i = None
+    else:
+      (
+          qn_i, qr_i, ckv_i, kr_i, oq_i, osc_i, lse_i, do_i, ms_i,
+          qcos_i, qsin_i,
+      ) = item
+    dqn_i, dqr_i, dckv_i, dkr_i, dw_i, _, _, _ = _run_block_shared_wuv_bwd_seq(
+        qn_i, qr_i, ckv_i, kr_i, w_uv, None, None, None,
+        oq_i, osc_i, lse_i, do_i,
+        scale=scale,
+        kl_scale=0.0,
+        with_kl=False,
+        qb=qb,
+        seg=seg,
+        num_chunks=num_chunks,
+        subt_bwd=subt_bwd,
+        use_sc=use_sc,
+        use_sparse_core=use_sparse_core,
+        precomputed_metas=ms_i,
+        q_rope_cos=qcos_i,
+        q_rope_sin=qsin_i,
+        interpret=interpret,
+    )
+    return dw_carry + dw_i, (dqn_i, dqr_i, dckv_i, dkr_i)
+
+  xs_bs_nokl: tuple[Any, ...] = (
+      q_nope, q_rope, c_kv, k_rope, o_q_i8, o_scale, lse, do_bshd_flat, batched_ms
+  )
+  if q_rope_cos is not None:
+    assert q_rope_sin is not None
+    xs_bs_nokl = (*xs_bs_nokl, q_rope_cos, q_rope_sin)
+  dw_sum, (dqn, dqr, dckv, dkr) = lax.scan(_scan_bs_nokl, dw_init, xs_bs_nokl)
+  return dqn, dqr, dckv, dkr, dw_sum.astype(w_uv.dtype)
 
 
 # -----------------------------------------------------------------------------
@@ -2061,12 +3995,157 @@ def _jax_sparse_mla_joint_kl_bwd(
   )
 
 
+def _jax_sparse_mla_block_shared_joint_fwd(
+    q_nope: jax.Array,
+    q_rope: jax.Array,
+    c_kv: jax.Array,
+    k_rope: jax.Array,
+    q_idx: jax.Array,
+    k_idx: jax.Array,
+    w_idx: jax.Array,
+    topk_block: jax.Array,
+    q_pos: jax.Array,
+    q_seg: jax.Array,
+    k_seg: jax.Array,
+    scale: float,
+    kl_scale: float,
+    qb: int,
+    seg: int,
+) -> tuple[jax.Array, jax.Array]:
+  del q_idx, k_idx, w_idx, kl_scale
+  return sparse_mla_block_shared_fwd_jax(
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      topk_block,
+      q_pos,
+      q_seg,
+      None,
+      k_seg,
+      scale,
+      qb,
+      seg,
+      k_pos_is_iota=True,
+  )
 
 
+def _jax_sparse_mla_block_shared_fwd(
+    q_nope: jax.Array,
+    q_rope: jax.Array,
+    c_kv: jax.Array,
+    k_rope: jax.Array,
+    topk_block: jax.Array,
+    q_pos: jax.Array,
+    q_seg: jax.Array,
+    k_seg: jax.Array,
+    scale: float,
+    qb: int,
+    seg: int,
+) -> tuple[jax.Array, jax.Array]:
+  return sparse_mla_block_shared_fwd_jax(
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      topk_block,
+      q_pos,
+      q_seg,
+      None,
+      k_seg,
+      scale,
+      qb,
+      seg,
+      k_pos_is_iota=True,
+  )
 
 
+def _jax_sparse_mla_block_shared_bwd_only(
+    q_nope: jax.Array,
+    q_rope: jax.Array,
+    c_kv: jax.Array,
+    k_rope: jax.Array,
+    topk_block: jax.Array,
+    q_pos: jax.Array,
+    q_seg: jax.Array,
+    k_seg: jax.Array,
+    o_latent: jax.Array,
+    lse: jax.Array,
+    do_latent: jax.Array,
+    scale: float,
+    qb: int,
+    seg: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  return sparse_mla_block_shared_bwd_jax(
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      topk_block,
+      q_pos,
+      q_seg,
+      None,
+      k_seg,
+      o_latent,
+      lse,
+      do_latent,
+      scale,
+      qb,
+      seg,
+      k_pos_is_iota=True,
+  )
 
 
+def _jax_sparse_mla_block_shared_joint_kl_bwd(
+    q_nope: jax.Array,
+    q_rope: jax.Array,
+    c_kv: jax.Array,
+    k_rope: jax.Array,
+    q_idx: jax.Array,
+    k_idx: jax.Array,
+    w_idx: jax.Array,
+    topk_block: jax.Array,
+    q_pos: jax.Array,
+    q_seg: jax.Array,
+    k_seg: jax.Array,
+    o_latent: jax.Array,
+    lse: jax.Array,
+    do_latent: jax.Array,
+    scale: float,
+    kl_scale: float,
+    qb: int,
+    seg: int,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  return sparse_mla_block_shared_joint_kl_bwd_jax(
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      q_idx,
+      k_idx,
+      w_idx,
+      topk_block,
+      q_pos,
+      q_seg,
+      None,
+      k_seg,
+      o_latent,
+      lse,
+      do_latent,
+      scale,
+      kl_scale,
+      qb,
+      seg,
+      k_pos_is_iota=True,
+  )
 
 
 sparse_mla_absorbed_fwd_op: torch._library.custom_ops.CustomOpDef = (
@@ -2084,6 +4163,30 @@ sparse_mla_joint_kl_bwd_op: torch._library.custom_ops.CustomOpDef = (
     pallas.jax_op(
         "pallas::sparse_mla_absorbed_joint_kl_bwd", _jax_sparse_mla_joint_kl_bwd
     )
+)
+sparse_mla_block_shared_joint_fwd_op: torch._library.custom_ops.CustomOpDef = (
+    pallas.jax_op(
+        "pallas::sparse_mla_block_shared_joint_fwd",
+        _jax_sparse_mla_block_shared_joint_fwd,
+    )
+)
+sparse_mla_block_shared_fwd_op: torch._library.custom_ops.CustomOpDef = (
+    pallas.jax_op(
+        "pallas::sparse_mla_block_shared_fwd",
+        _jax_sparse_mla_block_shared_fwd,
+    )
+)
+sparse_mla_block_shared_bwd_only_op: torch._library.custom_ops.CustomOpDef = (
+    pallas.jax_op(
+        "pallas::sparse_mla_block_shared_bwd_only",
+        _jax_sparse_mla_block_shared_bwd_only,
+    )
+)
+sparse_mla_block_shared_joint_kl_bwd_op: (
+    torch._library.custom_ops.CustomOpDef
+) = pallas.jax_op(
+    "pallas::sparse_mla_block_shared_joint_kl_bwd",
+    _jax_sparse_mla_block_shared_joint_kl_bwd,
 )
 
 
@@ -2244,16 +4347,213 @@ sparse_mla_absorbed_fwd_op.register_autograd(
 )
 
 
+def _bs_joint_setup_context(ctx, inputs, output, **kwargs):
+  del kwargs
+  (
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      q_idx,
+      k_idx,
+      w_idx,
+      topk_block,
+      q_pos,
+      q_seg,
+      k_seg,
+      scale,
+      kl_scale,
+      qb,
+      seg,
+  ) = inputs
+  o_latent, lse = output
+  ctx.save_for_backward(
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      q_idx,
+      k_idx,
+      w_idx,
+      topk_block,
+      q_pos,
+      q_seg,
+      k_seg,
+      o_latent,
+      lse,
+  )
+  ctx.meta = (scale, kl_scale, qb, seg)
 
 
+def _bs_joint_backward(ctx, grad_o, grad_lse):
+  del grad_lse
+  (
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      q_idx,
+      k_idx,
+      w_idx,
+      topk_block,
+      q_pos,
+      q_seg,
+      k_seg,
+      o_latent,
+      lse,
+  ) = ctx.saved_tensors
+  scale, kl_scale, qb, seg = ctx.meta
+  grad_o_c = grad_o.contiguous()
+  with spmd.no_typecheck():
+    if kl_scale > 0.0:
+      dq_n, dq_r, dc_kv, dk_r, dq_i, dk_i, dw_i = (
+          sparse_mla_block_shared_joint_kl_bwd_op(
+              q_nope,
+              q_rope,
+              c_kv,
+              k_rope,
+              q_idx,
+              k_idx,
+              w_idx,
+              topk_block,
+              q_pos,
+              q_seg,
+              k_seg,
+              o_latent,
+              lse,
+              grad_o_c,
+              scale,
+              kl_scale,
+              qb,
+              seg,
+          )
+      )
+      return (
+          dq_n,
+          dq_r,
+          dc_kv,
+          dk_r,
+          dq_i,
+          dk_i,
+          dw_i,
+          None,
+          None,
+          None,
+          None,
+          None,
+          None,
+          None,
+          None,
+      )
+    dq_n, dq_r, dc_kv, dk_r = sparse_mla_block_shared_bwd_only_op(
+        q_nope,
+        q_rope,
+        c_kv,
+        k_rope,
+        topk_block,
+        q_pos,
+        q_seg,
+        k_seg,
+        o_latent,
+        lse,
+        grad_o_c,
+        scale,
+        qb,
+        seg,
+    )
+  return (
+      dq_n,
+      dq_r,
+      dc_kv,
+      dk_r,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+  )
 
 
+sparse_mla_block_shared_joint_fwd_op.register_autograd(
+    _bs_joint_backward, setup_context=_bs_joint_setup_context
+)
 
 
+def _bs_fwd_setup_context(ctx, inputs, output, **kwargs):
+  del kwargs
+  (
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      topk_block,
+      q_pos,
+      q_seg,
+      k_seg,
+      scale,
+      qb,
+      seg,
+  ) = inputs
+  o_latent, lse = output
+  ctx.save_for_backward(
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      topk_block,
+      q_pos,
+      q_seg,
+      k_seg,
+      o_latent,
+      lse,
+  )
+  ctx.meta = (scale, qb, seg)
 
 
+def _bs_fwd_backward(ctx, grad_o, grad_lse):
+  del grad_lse
+  (
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      topk_block,
+      q_pos,
+      q_seg,
+      k_seg,
+      o_latent,
+      lse,
+  ) = ctx.saved_tensors
+  scale, qb, seg = ctx.meta
+  with spmd.no_typecheck():
+    dq_n, dq_r, dc_kv, dk_r = sparse_mla_block_shared_bwd_only_op(
+        q_nope,
+        q_rope,
+        c_kv,
+        k_rope,
+        topk_block,
+        q_pos,
+        q_seg,
+        k_seg,
+        o_latent,
+        lse,
+        grad_o.contiguous(),
+        scale,
+        qb,
+        seg,
+    )
+  return dq_n, dq_r, dc_kv, dk_r, None, None, None, None, None, None, None
 
 
+sparse_mla_block_shared_fwd_op.register_autograd(
+    _bs_fwd_backward, setup_context=_bs_fwd_setup_context
+)
 
 
 def sparse_mla_absorbed_fwd(
@@ -2388,6 +4688,76 @@ def sparse_mla_absorbed_joint(
   return o_latent
 
 
+def sparse_mla_block_shared_joint(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    c_kv: torch.Tensor,
+    k_rope: torch.Tensor,
+    q_idx: torch.Tensor | None,
+    k_idx: torch.Tensor | None,
+    w_idx: torch.Tensor | None,
+    topk_block: torch.Tensor,
+    q_pos: torch.Tensor,
+    q_seg: torch.Tensor,
+    k_seg: torch.Tensor,
+    *,
+    scale: float,
+    block_size: int,
+    kl_scale: float = 0.0,
+    seg: int | None = None,
+) -> torch.Tensor:
+  """Zero-union Block-Shared SparseMLA + 2-pass in-VMEM fused KL backward."""
+  t, h, d_nope = q_nope.shape[1], q_nope.shape[2], q_nope.shape[3]
+  s = c_kv.shape[1]
+  d_rope = k_rope.shape[2]
+  k_top = topk_block.shape[2]
+  _, eff_seg = select_sparse_mla_config(
+      t,
+      h,
+      k_top,
+      d_nope,
+      d_rope,
+      num_keys=s,
+      qb_override=block_size,
+      seg_override=seg,
+  )
+  q_pos_c = q_pos.detach().to(torch.int32).contiguous()
+  q_seg_c = q_seg.detach().to(torch.int32).contiguous()
+  k_seg_c = k_seg.detach().to(torch.int32).contiguous()
+  with spmd.no_typecheck():
+    if kl_scale <= 0.0 or q_idx is None or k_idx is None or w_idx is None:
+      o_latent, _ = sparse_mla_block_shared_fwd_op(
+          q_nope.contiguous(),
+          q_rope.contiguous(),
+          c_kv.contiguous(),
+          k_rope.contiguous(),
+          topk_block.contiguous(),
+          q_pos_c,
+          q_seg_c,
+          k_seg_c,
+          float(scale),
+          int(block_size),
+          int(eff_seg),
+      )
+      return o_latent
+    o_latent, _ = sparse_mla_block_shared_joint_fwd_op(
+        q_nope.contiguous(),
+        q_rope.contiguous(),
+        c_kv.contiguous(),
+        k_rope.contiguous(),
+        q_idx.contiguous(),
+        k_idx.contiguous(),
+        w_idx.float().contiguous(),
+        topk_block.contiguous(),
+        q_pos_c,
+        q_seg_c,
+        k_seg_c,
+        float(scale),
+        float(kl_scale),
+        int(block_size),
+        int(eff_seg),
+    )
+  return o_latent
 
 
 # -----------------------------------------------------------------------------
@@ -2572,14 +4942,208 @@ def _jax_sparse_mla_absorbed_wuv_joint_kl_bwd_fp8(
   return res[0], res[1], res[2], res[3], res[4], res[5], res[6], res[7]
 
 
+def _jax_sparse_mla_block_shared_wuv_fwd_fp8(
+    q_nope: jax.Array,
+    q_rope: jax.Array,
+    c_kv: jax.Array,
+    k_rope: jax.Array,
+    w_uv: jax.Array,
+    topk_block: jax.Array,
+    q_pos: jax.Array,
+    q_seg: jax.Array,
+    k_seg: jax.Array,
+    q_rope_cos: jax.Array | None,
+    q_rope_sin: jax.Array | None,
+    scale: float,
+    qb: int,
+    seg: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  return sparse_mla_block_shared_wuv_fwd_fp8_jax(
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      w_uv,
+      topk_block,
+      q_pos,
+      q_seg,
+      None,
+      k_seg,
+      scale,
+      qb,
+      seg,
+      q_rope_cos=q_rope_cos,
+      q_rope_sin=q_rope_sin,
+      k_pos_is_iota=True,
+  )
 
 
+def _jax_sparse_mla_block_shared_wuv_output(
+    q_nope: jax.Array,
+    q_rope: jax.Array,
+    c_kv: jax.Array,
+    k_rope: jax.Array,
+    w_uv: jax.Array,
+    topk_block: jax.Array,
+    q_pos: jax.Array,
+    q_seg: jax.Array,
+    k_seg: jax.Array,
+    q_rope_cos: jax.Array | None,
+    q_rope_sin: jax.Array | None,
+    o_q_i8: jax.Array,
+    o_scale: jax.Array,
+    lse: jax.Array,
+    scale: float,
+    qb: int,
+    seg: int,
+) -> jax.Array:
+  del (
+      q_rope, c_kv, k_rope, w_uv, topk_block, q_pos, q_seg, k_seg,
+      q_rope_cos, q_rope_sin, lse, scale, qb, seg,
+  )
+  return dequantize_output_bshd(o_q_i8, o_scale, q_nope.dtype, use_pallas=True)
 
 
+def _jax_sparse_mla_block_shared_wuv_joint_output(
+    q_nope: jax.Array,
+    q_rope: jax.Array,
+    c_kv: jax.Array,
+    k_rope: jax.Array,
+    w_uv: jax.Array,
+    q_idx: jax.Array,
+    k_idx: jax.Array,
+    w_idx: jax.Array,
+    topk_block: jax.Array,
+    q_pos: jax.Array,
+    q_seg: jax.Array,
+    k_seg: jax.Array,
+    q_rope_cos: jax.Array | None,
+    q_rope_sin: jax.Array | None,
+    o_q_i8: jax.Array,
+    o_scale: jax.Array,
+    lse: jax.Array,
+    scale: float,
+    kl_scale: float,
+    qb: int,
+    seg: int,
+) -> jax.Array:
+  del (
+      q_rope, c_kv, k_rope, w_uv, q_idx, k_idx, w_idx,
+      topk_block, q_pos, q_seg, k_seg, q_rope_cos, q_rope_sin,
+      lse, scale, kl_scale, qb, seg,
+  )
+  return dequantize_output_bshd(o_q_i8, o_scale, q_nope.dtype, use_pallas=True)
 
 
+def _jax_sparse_mla_block_shared_wuv_bwd_only_fp8(
+    q_nope: jax.Array,
+    q_rope: jax.Array,
+    c_kv: jax.Array,
+    k_rope: jax.Array,
+    w_uv: jax.Array,
+    topk_block: jax.Array,
+    q_pos: jax.Array,
+    q_seg: jax.Array,
+    k_seg: jax.Array,
+    q_rope_cos: jax.Array | None,
+    q_rope_sin: jax.Array | None,
+    o_q_i8: jax.Array,
+    o_scale: jax.Array,
+    lse: jax.Array,
+    do_bshd_flat: jax.Array,
+    scale: float,
+    qb: int,
+    seg: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+  res = sparse_mla_block_shared_wuv_bwd_fp8_jax(
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      w_uv,
+      None,
+      None,
+      None,
+      topk_block,
+      q_pos,
+      q_seg,
+      None,
+      k_seg,
+      o_q_i8,
+      o_scale,
+      lse,
+      do_bshd_flat,
+      scale,
+      0.0,
+      qb,
+      seg,
+      q_rope_cos=q_rope_cos,
+      q_rope_sin=q_rope_sin,
+      k_pos_is_iota=True,
+  )
+  return res[0], res[1], res[2], res[3], res[4]
 
 
+def _jax_sparse_mla_block_shared_wuv_joint_kl_bwd_fp8(
+    q_nope: jax.Array,
+    q_rope: jax.Array,
+    c_kv: jax.Array,
+    k_rope: jax.Array,
+    w_uv: jax.Array,
+    q_idx: jax.Array,
+    k_idx: jax.Array,
+    w_idx: jax.Array,
+    topk_block: jax.Array,
+    q_pos: jax.Array,
+    q_seg: jax.Array,
+    k_seg: jax.Array,
+    q_rope_cos: jax.Array | None,
+    q_rope_sin: jax.Array | None,
+    o_q_i8: jax.Array,
+    o_scale: jax.Array,
+    lse: jax.Array,
+    do_bshd_flat: jax.Array,
+    scale: float,
+    kl_scale: float,
+    qb: int,
+    seg: int,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  res = sparse_mla_block_shared_wuv_bwd_fp8_jax(
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      w_uv,
+      q_idx,
+      k_idx,
+      w_idx,
+      topk_block,
+      q_pos,
+      q_seg,
+      None,
+      k_seg,
+      o_q_i8,
+      o_scale,
+      lse,
+      do_bshd_flat,
+      scale,
+      kl_scale,
+      qb,
+      seg,
+      q_rope_cos=q_rope_cos,
+      q_rope_sin=q_rope_sin,
+      k_pos_is_iota=True,
+  )
+  return res[0], res[1], res[2], res[3], res[4], res[5], res[6], res[7]
 
 
 # Forward ops have NO autograd (invoked on detached inputs inside
@@ -2615,6 +5179,36 @@ sparse_mla_absorbed_wuv_joint_kl_bwd_fp8_op: (
     _jax_sparse_mla_absorbed_wuv_joint_kl_bwd_fp8,
 )
 
+sparse_mla_block_shared_wuv_fwd_fp8_op: (
+    torch._library.custom_ops.CustomOpDef
+) = pallas.jax_op(
+    "pallas::sparse_mla_block_shared_wuv_fwd_fp8",
+    _jax_sparse_mla_block_shared_wuv_fwd_fp8,
+)
+sparse_mla_block_shared_wuv_output_op: (
+    torch._library.custom_ops.CustomOpDef
+) = pallas.jax_op(
+    "pallas::sparse_mla_block_shared_wuv_output",
+    _jax_sparse_mla_block_shared_wuv_output,
+)
+sparse_mla_block_shared_wuv_joint_output_op: (
+    torch._library.custom_ops.CustomOpDef
+) = pallas.jax_op(
+    "pallas::sparse_mla_block_shared_wuv_joint_output",
+    _jax_sparse_mla_block_shared_wuv_joint_output,
+)
+sparse_mla_block_shared_wuv_bwd_only_fp8_op: (
+    torch._library.custom_ops.CustomOpDef
+) = pallas.jax_op(
+    "pallas::sparse_mla_block_shared_wuv_bwd_only_fp8",
+    _jax_sparse_mla_block_shared_wuv_bwd_only_fp8,
+)
+sparse_mla_block_shared_wuv_joint_kl_bwd_fp8_op: (
+    torch._library.custom_ops.CustomOpDef
+) = pallas.jax_op(
+    "pallas::sparse_mla_block_shared_wuv_joint_kl_bwd_fp8",
+    _jax_sparse_mla_block_shared_wuv_joint_kl_bwd_fp8,
+)
 
 
 def _abs_wuv_output_setup_context(ctx, inputs, output, **kwargs):
@@ -2673,16 +5267,64 @@ sparse_mla_absorbed_wuv_joint_output_op.register_autograd(
 )
 
 
+def _bs_wuv_output_setup_context(ctx, inputs, output, **kwargs):
+  del output, kwargs
+  ctx.save_for_backward(*inputs[:14])
+  ctx.meta = (inputs[14], inputs[15], inputs[16])
 
 
+def _bs_wuv_output_backward(ctx, grad_o):
+  (
+      q_nope, q_rope, c_kv, k_rope, w_uv,
+      topk_block, q_pos, q_seg, k_seg, q_rope_cos, q_rope_sin,
+      o_q_i8, o_scale, lse,
+  ) = ctx.saved_tensors
+  scale, qb, seg = ctx.meta
+  with spmd.no_typecheck():
+    dq_n, dq_r, dc_kv, dk_r, dw_uv = (
+        sparse_mla_block_shared_wuv_bwd_only_fp8_op(
+            q_nope, q_rope, c_kv, k_rope, w_uv,
+            topk_block, q_pos, q_seg, k_seg, q_rope_cos, q_rope_sin,
+            o_q_i8, o_scale, lse, grad_o.contiguous(), scale, qb, seg,
+        )
+    )
+  return (dq_n, dq_r, dc_kv, dk_r, dw_uv) + (None,) * 12
 
 
+sparse_mla_block_shared_wuv_output_op.register_autograd(
+    _bs_wuv_output_backward, setup_context=_bs_wuv_output_setup_context
+)
 
 
+def _bs_wuv_joint_output_setup_context(ctx, inputs, output, **kwargs):
+  del output, kwargs
+  ctx.save_for_backward(*inputs[:17])
+  ctx.meta = (inputs[17], inputs[18], inputs[19], inputs[20])
 
 
+def _bs_wuv_joint_output_backward(ctx, grad_o):
+  (
+      q_nope, q_rope, c_kv, k_rope, w_uv, q_idx, k_idx, w_idx,
+      topk_block, q_pos, q_seg, k_seg, q_rope_cos, q_rope_sin,
+      o_q_i8, o_scale, lse,
+  ) = ctx.saved_tensors
+  scale, kl_scale, qb, seg = ctx.meta
+  with spmd.no_typecheck():
+    dq_n, dq_r, dc_kv, dk_r, dw_uv, dq_i, dk_i, dw_i = (
+        sparse_mla_block_shared_wuv_joint_kl_bwd_fp8_op(
+            q_nope, q_rope, c_kv, k_rope, w_uv, q_idx, k_idx, w_idx,
+            topk_block, q_pos, q_seg, k_seg, q_rope_cos, q_rope_sin,
+            o_q_i8, o_scale, lse, grad_o.contiguous(),
+            scale, kl_scale, qb, seg,
+        )
+    )
+  return (dq_n, dq_r, dc_kv, dk_r, dw_uv, dq_i, dk_i, dw_i) + (None,) * 13
 
 
+sparse_mla_block_shared_wuv_joint_output_op.register_autograd(
+    _bs_wuv_joint_output_backward,
+    setup_context=_bs_wuv_joint_output_setup_context,
+)
 
 
 def sparse_mla_absorbed_wuv_fp8(
@@ -2770,6 +5412,88 @@ def sparse_mla_absorbed_wuv_fp8(
     )
 
 
+def sparse_mla_block_shared_wuv_fp8(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    c_kv: torch.Tensor,
+    k_rope: torch.Tensor,
+    w_uv: torch.Tensor,
+    q_idx: torch.Tensor | None,
+    k_idx: torch.Tensor | None,
+    w_idx: torch.Tensor | None,
+    topk_block: torch.Tensor,
+    q_pos: torch.Tensor,
+    q_seg: torch.Tensor,
+    k_seg: torch.Tensor,
+    *,
+    scale: float,
+    block_size: int,
+    kl_scale: float = 0.0,
+    seg: int | None = None,
+    q_rope_cos: torch.Tensor | None = None,
+    q_rope_sin: torch.Tensor | None = None,
+) -> torch.Tensor:
+  """Zero-remat Block-Shared SparseMLA + fused ``w_uv`` returning ``[B, T, H*D_v]``.
+
+  All casts/contiguous/detaches are hoisted outside ``ATTENTION_INNER_ATTENTION``
+  so ``scan_body_policy`` saves strictly ``(o_q_i8, o_scale, lse)``.
+  """
+  if (q_rope_cos is None) != (q_rope_sin is None):
+    raise ValueError(
+        "q_rope_cos and q_rope_sin must both be provided or both None."
+    )
+  t, h, d_nope = q_nope.shape[1], q_nope.shape[2], q_nope.shape[3]
+  s = c_kv.shape[1]
+  d_rope = k_rope.shape[2]
+  k_top = topk_block.shape[2]
+  _, eff_seg = select_sparse_mla_config(
+      t, h, k_top, d_nope, d_rope,
+      num_keys=s, qb_override=block_size, seg_override=seg,
+  )
+  # Prepare all contiguous / detached inputs OUTSIDE ATTENTION_INNER_ATTENTION.
+  qn_c = q_nope.contiguous()
+  qr_c = q_rope.contiguous()
+  ckv_c = c_kv.contiguous()
+  kr_c = k_rope.contiguous()
+  wuv_c = w_uv.contiguous()
+  topk_c = topk_block.detach().contiguous()
+  q_pos_c = q_pos.detach().to(torch.int32).contiguous()
+  q_seg_c = q_seg.detach().to(torch.int32).contiguous()
+  k_seg_c = k_seg.detach().to(torch.int32).contiguous()
+  qcos_c = None if q_rope_cos is None else q_rope_cos.detach().float().contiguous()
+  qsin_c = None if q_rope_sin is None else q_rope_sin.detach().float().contiguous()
+  qn_d, qr_d, ckv_d, kr_d, wuv_d = (
+      qn_c.detach(), qr_c.detach(), ckv_c.detach(), kr_c.detach(), wuv_c.detach()
+  )
+  with_kl = (
+      kl_scale > 0.0
+      and q_idx is not None
+      and k_idx is not None
+      and w_idx is not None
+  )
+  with spmd.no_typecheck():
+    with annotate_region(ATTENTION_INNER_ATTENTION):
+      o_q_i8, o_scale, lse = sparse_mla_block_shared_wuv_fwd_fp8_op(
+          qn_d, qr_d, ckv_d, kr_d, wuv_d, topk_c,
+          q_pos_c, q_seg_c, k_seg_c, qcos_c, qsin_c,
+          float(scale), int(block_size), int(eff_seg),
+      )
+    if not with_kl:
+      return sparse_mla_block_shared_wuv_output_op(
+          qn_c, qr_c, ckv_c, kr_c, wuv_c, topk_c,
+          q_pos_c, q_seg_c, k_seg_c, qcos_c, qsin_c,
+          o_q_i8, o_scale, lse, float(scale), int(block_size), int(eff_seg),
+      )
+    assert q_idx is not None and k_idx is not None and w_idx is not None
+    return sparse_mla_block_shared_wuv_joint_output_op(
+        qn_c, qr_c, ckv_c, kr_c, wuv_c,
+        q_idx.contiguous(),
+        k_idx.contiguous(),
+        w_idx.float().contiguous(),
+        topk_c, q_pos_c, q_seg_c, k_seg_c, qcos_c, qsin_c,
+        o_q_i8, o_scale, lse,
+        float(scale), float(kl_scale), int(block_size), int(eff_seg),
+    )
 
 
 __all__ = [
@@ -2792,6 +5516,22 @@ __all__ = [
     "sparse_mla_absorbed_wuv_joint_kl_bwd_fp8_op",
     "sparse_mla_absorbed_wuv_joint_output_op",
     "sparse_mla_absorbed_wuv_output_op",
+    "sparse_mla_block_shared_bwd_jax",
+    "sparse_mla_block_shared_bwd_only_op",
+    "sparse_mla_block_shared_fwd_jax",
+    "sparse_mla_block_shared_fwd_op",
+    "sparse_mla_block_shared_joint",
+    "sparse_mla_block_shared_joint_fwd_op",
+    "sparse_mla_block_shared_joint_kl_bwd_jax",
+    "sparse_mla_block_shared_joint_kl_bwd_op",
+    "sparse_mla_block_shared_wuv_bwd_fp8_jax",
+    "sparse_mla_block_shared_wuv_bwd_only_fp8_op",
+    "sparse_mla_block_shared_wuv_fp8",
+    "sparse_mla_block_shared_wuv_fwd_fp8_jax",
+    "sparse_mla_block_shared_wuv_fwd_fp8_op",
+    "sparse_mla_block_shared_wuv_joint_kl_bwd_fp8_op",
+    "sparse_mla_block_shared_wuv_joint_output_op",
+    "sparse_mla_block_shared_wuv_output_op",
     "sparse_mla_bwd_only_op",
     "sparse_mla_joint_fwd_op",
     "sparse_mla_joint_kl_bwd_op",

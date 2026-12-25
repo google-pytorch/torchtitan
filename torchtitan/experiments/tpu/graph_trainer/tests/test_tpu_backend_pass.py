@@ -355,6 +355,53 @@ class PartitionDonationTest(absltest.TestCase):
     self.assertEqual(len(compile_inputs), 1)
     self.assertTrue(compile_inputs[0]._is_pinned_host)
 
+  def test_async_compile_builds_pinned_host_inputs_in_a_private_fake_mode(self):
+    graph = torch.fx.Graph()
+    host = graph.placeholder("host")
+    host.meta["val"] = torch.empty_strided((2, 3), (3, 1))
+    reload_node = graph.call_function(
+        torch.ops.ao.reload.default,
+        args=(host, torch.device("cpu"), [2, 3], [3, 1]),
+    )
+    graph.output((reload_node,))
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+    real_empty_strided = torch.empty_strided
+
+    def make_test_tensor(*args, **kwargs):
+      kwargs["device"] = "cpu"
+      return real_empty_strided(*args, **kwargs)
+
+    for async_compile in (False, True):
+      graph_mode = mock.MagicMock(name="graph_mode")
+      private_mode = mock.MagicMock(name="private_mode")
+      with (
+          mock.patch.object(
+              tpu_backend_pass, "detect_fake_mode", return_value=graph_mode
+          ),
+          mock.patch.object(
+              tpu_backend_pass.torch._subclasses.fake_tensor,
+              "FakeTensorMode",
+              return_value=private_mode,
+          ),
+          mock.patch.object(
+              tpu_backend_pass.torch,
+              "empty_strided",
+              side_effect=make_test_tensor,
+          ),
+      ):
+        compile_inputs = tpu_backend_pass._restore_pinned_host_compile_inputs(
+            gm, (torch.randn(2, 3),), async_compile=async_compile
+        )
+
+      self.assertTrue(compile_inputs[0]._is_pinned_host)
+      used, unused = (
+          (private_mode, graph_mode)
+          if async_compile
+          else (graph_mode, private_mode)
+      )
+      used.__enter__.assert_called_once()
+      unused.__enter__.assert_not_called()
+
   def test_legacy_static_compiler_works_when_donation_is_disabled(self):
     gm = make_fx(lambda x: (x.sin(),))(torch.randn(2, 3))
     executable = mock.Mock(return_value=(torch.randn(2, 3),))
@@ -439,6 +486,45 @@ class PartitionDonationTest(absltest.TestCase):
     self.assertEqual(list(live_saved.users), [gm.graph.output_node()])
     self.assertEqual(live_res.args, (primal,))
 
+  def test_async_compile(self):
+    gm = make_fx(lambda x: (x.sin(),))(torch.randn(2, 3))
+    executable = mock.Mock(return_value=(torch.randn(2, 3),))
+
+    class AsyncStaticCompiler:
+      constructed_with = []
+
+      def __init__(self, *args, async_compile=False, **kwargs):
+        del args, kwargs
+        AsyncStaticCompiler.constructed_with.append(async_compile)
+
+      def __call__(self, gm, inputs, is_fwd=True):
+        del gm, inputs, is_fwd
+        return executable
+
+    class LegacyStaticCompiler:
+      pass
+
+    with mock.patch.object(
+        tpu_backend_pass,
+        "_import_static_compiler",
+        return_value=LegacyStaticCompiler,
+    ):
+      with self.assertRaisesRegex(RuntimeError, "async_compile"):
+        tpu_backend_pass.check_async_compile_supported()
+
+    with mock.patch.object(
+        tpu_backend_pass,
+        "_import_static_compiler",
+        return_value=AsyncStaticCompiler,
+    ):
+      tpu_backend_pass.check_async_compile_supported()
+      tpu_backend_pass.tpu_backend_compile_pass(
+          gm, (torch.randn(2, 3),), async_compile=True
+      )
+      tpu_backend_pass.tpu_backend_compile_pass(gm, (torch.randn(2, 3),))
+
+    self.assertEqual(AsyncStaticCompiler.constructed_with, [True, False])
+    self.assertIs(gm._tpu_executable, executable)
 
 if __name__ == "__main__":
   absltest.main()

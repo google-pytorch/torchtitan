@@ -830,6 +830,7 @@ class GraphSplitTest(absltest.TestCase):
             cpu_offload_prefetch_executables=0,
             donate_internal_buffers=False,
             expert_all_gathers_under_splash=False,
+            async_compile=False,
         ),
         n_layers=3,
     )
@@ -862,6 +863,43 @@ class GraphSplitTest(absltest.TestCase):
             for node in module.forward_graph.graph.nodes
         )
     )
+
+  def test_async_compile_reaches_every_compile_pass(self):
+    """``graph_split.async_compile`` is checked and passed to each compile."""
+    traced = self._trace_cpu_offload_graph()
+    splitter = graph_split_lib.GraphSplitter(
+        enabled=True,
+        config=SimpleNamespace(
+            forward_layers_per_executable=-1,
+            forward_isolate_prefix=False,
+            backward_partition_mode="none",
+            backward_layers_per_executable=1,
+            cpu_offload_prefetch_executables=0,
+            donate_internal_buffers=False,
+            expert_all_gathers_under_splash=False,
+            async_compile=True,
+        ),
+        n_layers=3,
+    )
+
+    with (
+        mock.patch.object(
+            graph_split_lib, "check_async_compile_supported"
+        ) as check_supported,
+        mock.patch.object(
+            graph_split_lib, "tpu_backend_compile_pass"
+        ) as compile_pass,
+        mock.patch.object(
+            graph_split_lib, "tpu_backend_compile_partitioned_pass"
+        ) as compile_partitioned,
+    ):
+      splitter.split_and_compile(traced)
+
+    check_supported.assert_called_once_with()
+    compile_partitioned.assert_not_called()
+    self.assertEqual(compile_pass.call_count, 2)
+    for call in compile_pass.call_args_list:
+      self.assertIs(call.kwargs["async_compile"], True)
 
   def test_off_fsdp_backward_gather_without_role_is_anchored_as_act(self):
     """A role-less float gather off the FSDP groups is owned by its layer.
@@ -988,6 +1026,7 @@ class GraphSplitTest(absltest.TestCase):
           config=SimpleNamespace(
               expert_all_gathers_under_splash=True,
               expert_all_gathers_under_gdn=under_gdn,
+              async_compile=False,
           ),
           n_layers=1,
       )

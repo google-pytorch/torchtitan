@@ -983,6 +983,12 @@ def construct_tpu_transform_passes(
         )
 
         passes.append(apply_fuse_tgmm_v2_dw_accum_pass)
+    if config.compile.scan_backward_weight_prefetch:
+        from torchtitan.experiments.tpu.graph_trainer.passes.scan_backward_weight_prefetch import (
+            apply_scan_backward_weight_prefetch,
+        )
+
+        passes.append(apply_scan_backward_weight_prefetch)
     return passes
 
 

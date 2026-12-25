@@ -378,6 +378,11 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # backward instead of stalling the start of the body. Costs one more layer
   # of gathered weights in HBM.
   scan_backward_weight_prefetch: bool = False
+  # The same for the forward scan body, whose MLA weight gathers otherwise
+  # stall its start. Costs one more layer of gathered weights in HBM. With
+  # scan_expert_all_gathers_under_attn, the expert gathers it moves leave
+  # that pass's barrier and start a layer earlier instead.
+  scan_forward_weight_prefetch: bool = False
   # Explicit Dual-SparseCore collective pinning MLIR pass (TPU v7x).
   dual_sc_collectives: DualSparseCoreConfig = field(
       default_factory=DualSparseCoreConfig
@@ -881,6 +886,13 @@ def apply_tpu_graph_trainer_model_transforms(
   ):
     raise ValueError(
         "compile.scan_backward_weight_prefetch requires "
+        "--compile.use-scan-layers and compile.enable_passes"
+    )
+  if compile_config.scan_forward_weight_prefetch and not (
+      compile_config.use_scan_layers and compile_config.enable_passes
+  ):
+    raise ValueError(
+        "compile.scan_forward_weight_prefetch requires "
         "--compile.use-scan-layers and compile.enable_passes"
     )
   if (

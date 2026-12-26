@@ -1837,6 +1837,7 @@ class TpuGraphTrainer(GraphTrainer):
             _check_in_graph_optimizer_grad_accum(self.gradient_accumulation_steps)
 
         self._mfu_benchmark = None
+        self._mfu_window_set = False
         if config.tpu_config.enable_mfu_benchmark:
             self._mfu_benchmark = MfuBenchmark(
                 self.metrics_processor,
@@ -1873,6 +1874,20 @@ class TpuGraphTrainer(GraphTrainer):
             )
 
     def train_step(self, data_iterator: Iterator[TrainingMicrobatch]) -> None:
+        # Every process warms up again, so place the window once the checkpoint
+        # is loaded and the first step of this process is known.
+        if self._mfu_benchmark is not None and not self._mfu_window_set:
+            self._mfu_window_set = True
+            if not self._mfu_benchmark.start_after(self.engine.num_completed_steps):
+                logger.info(
+                    "Skipping MFU benchmark: no metric log step left to measure "
+                    "after %d warmup steps from step %d (final step %d)",
+                    self._mfu_benchmark.start_step,
+                    self.engine.num_completed_steps,
+                    self._mfu_benchmark.final_step,
+                )
+                self._mfu_benchmark = None
+
         goodput.record_step_start(self.engine.num_completed_steps + 1)
         with training_step_marker(self.engine.num_completed_steps + 1):
             super().train_step(data_iterator)

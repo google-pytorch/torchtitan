@@ -1880,8 +1880,8 @@ class TpuGraphTrainer(GraphTrainer):
             self._mfu_window_set = True
             if not self._mfu_benchmark.start_after(self.engine.num_completed_steps):
                 logger.info(
-                    "Skipping MFU benchmark: no steps left to measure after %d "
-                    "warmup steps from step %d (final step %d)",
+                    "Skipping MFU benchmark: no metric log step left to measure "
+                    "after %d warmup steps from step %d (final step %d)",
                     self._mfu_benchmark.start_step,
                     self.engine.num_completed_steps,
                     self._mfu_benchmark.final_step,

@@ -107,3 +107,7 @@ class TestMfuBenchmark(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "final step reached before start step"),
         ):
             self._run(trainer)
+
+
+if __name__ == "__main__":
+    unittest.main()

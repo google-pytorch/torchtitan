@@ -24,7 +24,9 @@ class TPUConfig:
   bld_block_layout: bool = True
   use_jax_profiler: bool = False
   # Emit one aggregate MFU measurement after the configured start log step
-  # through the end of training. Both boundaries must be metric log steps.
+  # through the end of training. Both boundaries must be metric log steps. After
+  # a checkpoint resume, the start step counts from the restored step and rounds
+  # up to a log step; the measurement is skipped if no steps remain.
   enable_mfu_benchmark: bool = False
   mfu_benchmark_start_step: int = 5
   # Disable Automatic Mixed Precision (AMP), so all training is done in uniform

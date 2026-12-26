@@ -36,6 +36,21 @@ class MfuBenchmark:
                     f"step {step} is not logged"
                 )
 
+    def start_after(self, completed_steps: int) -> bool:
+        """Count the warmup from the step this process starts or resumes at.
+
+        Returns False if no steps are left to measure after the warmup.
+        """
+        start_step = completed_steps + self.start_step
+        while start_step < self.final_step and not self.metrics_processor.should_log(
+            start_step
+        ):
+            start_step += 1
+        if start_step >= self.final_step:
+            return False
+        self.start_step = start_step
+        return True
+
     def record(self, step: int, ntokens_seen: int) -> None:
         """Record a boundary after the normal metrics path has drained the device."""
         if step == self.start_step:

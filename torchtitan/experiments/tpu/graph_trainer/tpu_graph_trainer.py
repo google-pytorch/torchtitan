@@ -1837,6 +1837,7 @@ class TpuGraphTrainer(GraphTrainer):
             _check_in_graph_optimizer_grad_accum(self.gradient_accumulation_steps)
 
         self._mfu_benchmark = None
+        self._mfu_resume_checked = False
         if config.tpu_config.enable_mfu_benchmark:
             self._mfu_benchmark = MfuBenchmark(
                 self.metrics_processor,
@@ -1873,6 +1874,19 @@ class TpuGraphTrainer(GraphTrainer):
             )
 
     def train_step(self, data_iterator: Iterator[TrainingMicrobatch]) -> None:
+        # Check once, after checkpoint loading but before the first update. A
+        # restored step counter cannot recover the previous process's timer.
+        if self._mfu_benchmark is not None and not self._mfu_resume_checked:
+            self._mfu_resume_checked = True
+            if self.engine.num_completed_steps >= self._mfu_benchmark.start_step:
+                logger.info(
+                    "Skipping MFU benchmark: resumed at step %d, at or after "
+                    "the measurement start step %d",
+                    self.engine.num_completed_steps,
+                    self._mfu_benchmark.start_step,
+                )
+                self._mfu_benchmark = None
+
         goodput.record_step_start(self.engine.num_completed_steps + 1)
         with training_step_marker(self.engine.num_completed_steps + 1):
             super().train_step(data_iterator)

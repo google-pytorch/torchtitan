@@ -165,11 +165,12 @@ class TpuPackedQKVCheckpointDTensorTest(DTensorOpTestBase):
     _assert_eq(dst_kv.wqkv_packed.weight.full_tensor(), full_qk)
 
   def test_dim0_and_mixed_sharding(self) -> None:
-    """Only dim-0 placements gather; other dims, bias, and mixed loads work."""
+    """Save row shards as column shards when safe; keep mixed layouts compatible."""
     full_w = self._full_w()
     s0, s1 = _StridedShard(0, split_factor=2), _StridedShard(1, split_factor=2)
     for shape, in_p, exp_p in (
-        ((4,), (Shard(0),), (Replicate(),)),
+        ((4,), (Shard(0),), (Shard(1),)),
+        ((2, 2), (Replicate(), Shard(0)), (Replicate(), Shard(1))),
         ((2, 2), (Shard(0), Shard(1)), (Replicate(), Shard(1))),
         ((2, 2), (s0, Shard(0)), (Replicate(), Replicate())),
         ((2, 2), (s1, Shard(1)), (s1, Shard(1))),
@@ -218,6 +219,34 @@ class TpuPackedQKVCheckpointDTensorTest(DTensorOpTestBase):
         merged = mixed["wqkv_packed.weight"]
         self.assertEqual(merged.placements, (Replicate(), Shard(1)))
         _assert_eq(merged.full_tensor(), full_w)
+
+  def test_row_sharded_cache_and_dcp_roundtrip(self) -> None:
+    """A sharded checkpoint must load into the original row-sharded model."""
+    mesh = init_device_mesh("cpu", (self.world_size,))
+    full_w = self._full_w()
+    src = _build_qkv(full_w, mesh, (Shard(0),))
+    wrapper = ModelWrapper(src)
+    cached = wrapper.cached_state_dict["wqkv.weight"]
+    self.assertEqual(cached.placements, (Shard(1),))
+    self.assertEqual(cached.to_local().numel(), full_w.numel() // self.world_size)
+    with torch.no_grad():
+      src.wqkv_packed.weight.to_local().add_(1)
+    _assert_eq(wrapper.state_dict()["wqkv.weight"].full_tensor(), _interleaved(full_w + 1))
+    box = [tempfile.mkdtemp(prefix="qkv_rows_") if dist.get_rank() == 0 else ""]
+    dist.broadcast_object_list(box, src=0)
+    try:
+      dcp.save({"model": wrapper}, checkpoint_id=box[0])
+      metadata = dcp.FileSystemReader(box[0]).read_metadata()
+      chunks = metadata.state_dict_metadata["model.wqkv.weight"].chunks
+      self.assertEqual(len(chunks), self.world_size)
+      dst = _build_qkv(torch.zeros_like(full_w), mesh, (Shard(0),))
+      dcp.load({"model": ModelWrapper(dst)}, checkpoint_id=box[0])
+      self.assertEqual(dst.wqkv_packed.weight.placements, (Shard(0),))
+      _assert_eq(dst.wqkv_packed.weight.full_tensor(), full_w + 1)
+    finally:
+      dist.barrier()
+      if dist.get_rank() == 0:
+        shutil.rmtree(box[0], ignore_errors=True)
 
   def test_dcp_roundtrip_and_legacy_replicated_load(self) -> None:
     """DCP writes sharded chunks and loads sharded and legacy checkpoints."""

@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 
 import spmd_types as spmd
 import torch
-from torch.distributed.tensor import DTensor, Replicate
+from torch.distributed.tensor import DTensor, Replicate, Shard
 import torch.nn.functional as F
 from torchtitan.config import derive
 from torchtitan.distributed.parallelism_context import ParallelismContext
@@ -92,6 +92,29 @@ def _gather_dim0(tensor: torch.Tensor) -> torch.Tensor:
       for p in tensor.placements
   )
   return tensor.redistribute(tensor.device_mesh, placements)
+
+
+def _checkpoint_weight(tensor: torch.Tensor) -> torch.Tensor:
+  """Keep FSDP weights sharded while reordering complete rows per KV group."""
+  if not isinstance(tensor, DTensor) or tensor.ndim != 2:
+    return _gather_dim0(tensor)
+  # ModelWrapper keeps the state dict for the lifetime of the trainer. Avoid
+  # caching a full replica on every rank. Only move a single plain row shard;
+  # retain the existing gather for mixed, strided or uneven layouts.
+  axes = [i for i, p in enumerate(tensor.placements) if not p.is_replicate()]
+  if len(axes) != 1:
+    return _gather_dim0(tensor)
+  axis = axes[0]
+  placement = tensor.placements[axis]
+  if (
+      type(placement) is not Shard
+      or placement.dim != 0
+      or tensor.shape[1] % tensor.device_mesh.size(axis)
+  ):
+    return _gather_dim0(tensor)
+  target = list(tensor.placements)
+  target[axis] = Shard(1)
+  return tensor.redistribute(tensor.device_mesh, target)
 
 
 class TpuPackedQKVLinear(Module):
@@ -226,11 +249,8 @@ class TpuPackedQKVLinear(Module):
       key = f"{prefix}wqkv_packed.{param}"
       if key not in state_dict:
         continue
-      # Q, K and V are row ranges (dim 0) of the packed weight. A rank that
-      # holds only a dim-0 shard cannot re-interleave them locally, so gather
-      # dim 0. Shards on other dims are kept, so each rank still saves only its
-      # part.
-      tensor = _gather_dim0(state_dict.pop(key))
+      # Re-interleaving requires all Q/K/V rows, but not all input columns.
+      tensor = _checkpoint_weight(state_dict.pop(key))
       tail = tensor.shape[1:]
       parts = [
           tensor[:q_end].reshape(

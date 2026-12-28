@@ -561,6 +561,57 @@ class TestLayerStack(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "period > 1"):
             _build(stacked=True, scan=True, save_regions=("layer_output",))
 
+    def test_deferred_grad_reduce_refuses_a_periodic_stack(self):
+        """Only the period-1 scan body carries the gradient to the next step."""
+        scanned = _build(
+            stacked=True,
+            scan=True,
+            config=_hybrid_config(),
+            deferred_grad_reduce=("attention.wo.weight",),
+        )
+        tokens = torch.randint(0, scanned.config.vocab_size, (TOKENS,))
+        with self.assertRaisesRegex(ValueError, "this stack has period 3"):
+            scanned(tokens)
+
+    def test_deferred_grad_reduce_refuses_the_layer_loop(self):
+        """Without scan there is no next step to carry the gradient to."""
+        stacked = _build(
+            stacked=True, deferred_grad_reduce=("attention.wo.weight",)
+        )
+        tokens = torch.randint(0, stacked.config.vocab_size, (TOKENS,))
+        with self.assertRaisesRegex(ValueError, "use_scan=False"):
+            stacked(tokens)
+
+    def test_deferred_grad_reduce_refuses_an_unsharded_or_replicated_plan(self):
+        """The carry is reduced by one reduce-scatter over the shard axis only.
+
+        A replicated stack needs an all-reduce, and an HSDP stack another sum
+        over its replicate axis: deferring either would reduce differently.
+        """
+        sharded = ScanFSDPSpec(
+            group_name="fsdp",
+            group=object(),
+            param_dtype=None,
+            reduce_dtype=None,
+            sharded=True,
+        )
+        # Accepted, so each refusal below is down to the one field it changes.
+        scan_fsdp.check_grad_reduce_deferrable("w", sharded)
+        refused = {
+            "no plan": None,
+            "replicated": dataclasses.replace(sharded, sharded=False),
+            "hsdp": dataclasses.replace(
+                sharded,
+                replicate_group_name="dp_replicate",
+                replicate_group=object(),
+            ),
+        }
+        for case, spec in refused.items():
+            with self.subTest(case), self.assertRaisesRegex(
+                ValueError, "sharded over one axis, with no replicate axis"
+            ):
+                scan_fsdp.check_grad_reduce_deferrable("w", spec)
+
     def test_scan_gradients_match_the_loop(self):
         """Per layer, because a severed carry chain keeps the loss exact.
 
@@ -4509,6 +4560,16 @@ class TestPeriodicFlattenedEpStacks(unittest.TestCase):
                         self.assertEqual(w1_shape, (2, 64, 32))
                         self.assertEqual(w3_shape, (2, 64, 32))
                         self.assertEqual(q_shape, expected_q)
+
+    def test_deferred_grad_reduce_refuses_fp8_prequantized_gathers(self):
+        """The FP8 body gathers its own pre-quantized weights, with no carry."""
+        stack, _ = self._build_sharded_stack(period=1)
+        with self.assertRaisesRegex(ValueError, "FP8 pre-quantized"):
+            stack.run(
+                torch.zeros(2, 8, requires_grad=True),
+                use_scan=True,
+                deferred_grad_reduce=("moe.routed_experts.inner_experts.w1",),
+            )
 
 
 if __name__ == "__main__":

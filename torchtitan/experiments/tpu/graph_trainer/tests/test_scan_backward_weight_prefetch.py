@@ -270,6 +270,29 @@ class ScanBackwardWeightPrefetchTest(absltest.TestCase):
     for node in (*carries, *first_gathers):
       self.assertNotIn(SCAN_REVERSE_ANNOTATION, (node.meta.get("custom") or {}))
 
+  def test_skips_a_loop_that_does_not_visit_rows_backwards(self):
+    # Ascending index without the reverse key, or descending with it: the
+    # loop visits rows 0, ..., L-1 and the carried weight would be another
+    # layer's.
+    for reverse in (True, False):
+      with self.subTest(reverse=reverse):
+        traced, _, bwd = _trace(reverse=reverse)
+        body_gm, placeholders, _ = _body(bwd)
+        for node in body_gm.graph.nodes:
+          custom = node.meta.setdefault("custom", {})
+          if reverse:
+            custom.pop(SCAN_REVERSE_ANNOTATION, None)
+          else:
+            custom[SCAN_REVERSE_ANNOTATION] = True
+        n_init = len(bwd.args[1])
+
+        with self.assertRaisesRegex(ValueError, "no backward scan"):
+          apply_scan_backward_weight_prefetch(traced.gm)
+
+        self.assertLen(bwd.args[1], n_init)
+        self.assertEqual(body_gm.graph.find_nodes(op="placeholder"), placeholders)
+        self.assertLen(_weight_gathers_in_body(bwd), 2)
+
   def test_raises_without_a_weight_gather(self):
     # Unsharded weights: the body has only the activation gather.
     traced, _, bwd = _trace(sharded=False)

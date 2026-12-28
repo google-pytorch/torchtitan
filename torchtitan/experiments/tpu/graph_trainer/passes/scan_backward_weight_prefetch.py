@@ -90,6 +90,29 @@ def _is_reverse_by_index_scan(node: fx.Node) -> bool:
     )
 
 
+def _rows_descend(scan: fx.Node, body: fx.GraphModule) -> bool:
+    """Whether the loop visits rows L-1, ..., 0, as the rewrite assumes.
+
+    ``scan_backward_patch._scan_over_descending_index`` emits one of two forms:
+    ``arange(L)`` with a body that asks torch_tpu to run the loop in reverse
+    (TPU), or ``arange(L - 1, -1, -1)`` run forwards (elsewhere). In any other
+    form, e.g. a body whose annotation a later pass dropped, each step would
+    read another layer's weights.
+    """
+    index = scan.args[2][0]
+    n_rows = index.meta["val"].shape[0]
+    ascending = index.target is torch.ops.aten.arange.default
+    descending = index.target is torch.ops.aten.arange.start_step and tuple(
+        index.args
+    ) == (n_rows - 1, -1, -1)
+    # The test torch_tpu applies (`scan._body_asks_for_reverse`).
+    reversed_loop = any(
+        (node.meta.get("custom") or {}).get(SCAN_REVERSE_ANNOTATION, False)
+        for node in body.graph.nodes
+    )
+    return (ascending and reversed_loop) or (descending and not reversed_loop)
+
+
 def is_gathered_tensor(node: fx.Node) -> bool:
     """A floating-point all-gather result: TorchTPU's dim-d op or a funcol wait."""
     val = node.meta.get("val")
@@ -383,6 +406,13 @@ def _prefetch_in_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
             f"backward scan {scan.name}: body has {len(placeholders)} inputs, "
             f"expected {n_init} carries + 1 index + {len(additional)} invariants"
         )
+    if not _rows_descend(scan, body):
+        logger.warning(
+            "[scan_bwd_weight_prefetch] %s: skipped, the loop does not visit "
+            "rows L-1, ..., 0",
+            scan.name,
+        )
+        return 0
 
     parameter_stacks = {
         p for p, arg in zip(invariant, additional) if is_step_input(arg)

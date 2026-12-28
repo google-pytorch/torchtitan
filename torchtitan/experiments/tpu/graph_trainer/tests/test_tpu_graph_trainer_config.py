@@ -63,6 +63,7 @@ from torchtitan.experiments.tpu.graph_trainer.passes.reduce_scatter_allreduce im
 from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     construct_tpu_pass_pipeline,
 )
+from torchtitan.experiments.tpu.graph_trainer import scan_fsdp
 from torchtitan.experiments.tpu.graph_trainer import tpu_backend_pass
 from torchtitan.experiments.tpu.graph_trainer import (
     tpu_graph_trainer as tpu_graph_trainer_module,
@@ -547,6 +548,12 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     config.compile.mode = mode
 
     apply_tpu_graph_trainer_model_transforms(config)
+
+  def test_non_scan_build_clears_native_all_gather_dim(self) -> None:
+    # The flag is process-wide; a scanned trainer built earlier left it on.
+    with mock.patch.object(scan_fsdp, "_native_all_gather_dim", True):
+      apply_tpu_graph_trainer_model_transforms(graph_trainer_qwen3_debugmodel())
+      self.assertFalse(scan_fsdp._native_all_gather_dim)  # pylint: disable=protected-access
 
   @parameterized.named_parameters(
       ("zero", 0, None, "must be >= 1"),
@@ -1735,7 +1742,9 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       self.assertFalse(r.inner_experts.use_fp8_grouped_mm)
     self.assertTrue(config.compile.dual_sc_collectives.enabled)
     self.assertEqual(config.compile.dual_sc_collectives.pin_ops, ("ag",))
-    self.assertEqual(config.env_vars["TT_SCAN_MOE_PIPELINE"], "3")
+    self.assertEqual(config.compile.scan_moe_pipeline, 3)
+    self.assertEqual(config.compile.scan_moe_pipeline_barriers, 2)
+    self.assertTrue(config.compile.scan_native_all_gather_dim)
     self.assertTrue(config.compile.max_async_overlap)
     # Only the SC reduce-scatter latency multiplier is added to the parent's
     # libtpu flags.

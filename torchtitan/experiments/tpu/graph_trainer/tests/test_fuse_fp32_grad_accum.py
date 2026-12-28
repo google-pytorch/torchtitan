@@ -477,6 +477,158 @@ class FuseFp32GradAccumTest(absltest.TestCase):
     self.assertLess(idx_tgmm, idx_fp32)
     self.assertLess(idx_fp32, idx_bucket)
 
+  def test_fuse_noncontiguous_operands_with_strict_view_ops(self):
+    """Non-contiguous (transposed / expanded / sliced) operands materialize contiguous clones before strict views."""
+    from torch._subclasses.fake_tensor import FakeTensorMode  # pylint: disable=g-import-not-at-top
+
+    view_ops = (
+        ("view", torch.ops.aten.view.default),
+        ("view_copy", torch.ops.aten.view_copy.default),
+        ("unsafe_view", torch.ops.aten._unsafe_view.default),
+    )
+    gen = torch.Generator().manual_seed(7)
+    base_t = torch.randn((8, 4, 16), generator=gen, dtype=torch.bfloat16)
+    base_t[3, 2, 5] = 256.0
+    base_e = torch.randn((1, 8, 16), generator=gen, dtype=torch.bfloat16)
+    base_e[0, 3, 5] = 0.75
+    base_s = torch.randn((4, 16, 16), generator=gen, dtype=torch.bfloat16)
+    base_s[2, 3, 5] = 256.0
+    contig_b = torch.randn((4, 8, 16), generator=gen, dtype=torch.bfloat16)
+    contig_b[2, 3, 5] = 0.75
+
+    # In each case, ``add(a, b)`` yields a contiguous output (so downstream
+    # strict views succeed on the original graph), while one or both operands
+    # are non-contiguous and incompatible with ``view([32, 16])``.
+    operand_cases = (
+        ("contig_and_transpose", contig_b, base_t.transpose(0, 1), 1, True),
+        ("expand_and_contig", base_e.expand(4, 8, 16), contig_b, 1, False),
+        (
+            "slice_and_expand",
+            base_s[:, :8, :],
+            base_e.expand(4, 8, 16),
+            2,
+            True,
+        ),
+    )
+    for meta_kind in ("fake", "meta"):
+      for op_name, view_op in view_ops:
+        for (
+            case_name,
+            a_real,
+            b_real,
+            expected_clones,
+            check_fp32_ulp,
+        ) in operand_cases:
+          with self.subTest(
+              meta=meta_kind, op=op_name, operands=case_name
+          ):
+            if meta_kind == "fake":
+              with FakeTensorMode() as fake_mode:
+                a_meta = fake_mode.from_tensor(a_real)
+                b_meta = fake_mode.from_tensor(b_real)
+                s_meta = torch.ops.aten.add.Tensor(a_meta, b_meta)
+                v_meta = view_op(s_meta, [32, 16])
+                c_meta = torch.ops.aten._to_copy.default(
+                    v_meta, dtype=torch.float32
+                )
+            else:
+              a_meta = torch.empty_strided(
+                  a_real.shape,
+                  a_real.stride(),
+                  dtype=torch.bfloat16,
+                  device="meta",
+              )
+              b_meta = torch.empty_strided(
+                  b_real.shape,
+                  b_real.stride(),
+                  dtype=torch.bfloat16,
+                  device="meta",
+              )
+              s_meta = torch.ops.aten.add.Tensor(a_meta, b_meta)
+              v_meta = view_op(s_meta, [32, 16])
+              c_meta = torch.ops.aten._to_copy.default(
+                  v_meta, dtype=torch.float32
+              )
+
+            g = fx.Graph()
+            a = g.placeholder("a")
+            b = g.placeholder("b")
+            a.meta["val"] = a_meta
+            b.meta["val"] = b_meta
+            s = _make_node(g, torch.ops.aten.add.Tensor, (a, b), s_meta)
+            v = _make_node(g, view_op, (s, [32, 16]), v_meta)
+            c = _make_node(
+                g,
+                torch.ops.aten._to_copy.default,
+                (v,),
+                c_meta,
+                kwargs={"dtype": torch.float32},
+            )
+            g.output(c)
+
+            gm = fx.GraphModule({}, g)
+            n = pass_mod.fuse_fp32_grad_accum(gm.graph, min_numel=1)
+            gm.graph.lint()
+            gm.recompile()
+
+            self.assertEqual(n, 1)
+            clones = [
+                nd
+                for nd in gm.graph.nodes
+                if nd.target is torch.ops.aten.clone.default
+            ]
+            self.assertLen(clones, expected_clones)
+            views = [nd for nd in gm.graph.nodes if nd.target is view_op]
+            self.assertLen(views, 2)
+            adds = [
+                nd
+                for nd in gm.graph.nodes
+                if nd.target is torch.ops.aten.add.Tensor
+            ]
+            self.assertLen(adds, 1)
+            self.assertEqual(adds[0].meta["val"].dtype, torch.float32)
+
+            actual = gm(a_real, b_real)
+            expected = (a_real.float() + b_real.float()).reshape(32, 16)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            if check_fp32_ulp:
+              # Verify FP32 accumulation precision on non-contiguous path too:
+              # 256.0 + 0.75 = 256.75 (BF16 would have rounded to 256.0).
+              self.assertEqual(actual[2 * 8 + 3, 5].item(), 256.75)
+
+  def test_skips_candidate_without_mutating_graph_on_unrecoverable_replay_error(
+      self,
+  ):
+    """If dry-run replay raises RuntimeError on an op, skip cleanly with zero graph mutation."""
+    g = fx.Graph()
+    a = g.placeholder("a")
+    b = g.placeholder("b")
+    meta = torch.empty((4, 8, 16), dtype=torch.bfloat16, device="meta")
+    a.meta["val"] = meta
+    b.meta["val"] = meta
+    s = _make_node(g, torch.ops.aten.add.Tensor, (a, b), meta)
+    # Invalid reshape shape (element count mismatch) triggers RuntimeError on dry-run.
+    bad_r = _make_node(
+        g,
+        torch.ops.aten.reshape.default,
+        (s, [7, 7]),
+        torch.empty((7, 7), dtype=torch.bfloat16, device="meta"),
+    )
+    c = _make_node(
+        g,
+        torch.ops.aten._to_copy.default,
+        (bad_r,),
+        torch.empty((7, 7), dtype=torch.float32, device="meta"),
+        kwargs={"dtype": torch.float32},
+    )
+    g.output(c)
+    before_nodes = [nd.name for nd in g.nodes]
+
+    n = pass_mod.fuse_fp32_grad_accum(g, min_numel=1)
+    g.lint()
+    self.assertEqual(n, 0)
+    self.assertEqual([nd.name for nd in g.nodes], before_nodes)
+
 
 if __name__ == "__main__":
   absltest.main()

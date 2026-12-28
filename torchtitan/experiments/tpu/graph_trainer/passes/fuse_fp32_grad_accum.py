@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from typing import Any
 
 import torch
 from torch import fx
@@ -61,8 +62,24 @@ logger = logging.getLogger(__name__)
 
 _SCAN = torch.ops.higher_order.scan
 _ADD = torch.ops.aten.add.Tensor
+_CLONE = torch.ops.aten.clone.default
 _TO_COPY = torch.ops.aten._to_copy.default
 _CONVERT = torch.ops.prims.convert_element_type.default
+
+_REPLAY_ERRORS = (RuntimeError, ValueError)
+
+# Strict view ops that require stride-compatibility with their input.
+# ``aten.add.Tensor`` yields a contiguous output whenever the leading dense
+# operand is contiguous or neither operand has non-overlapping dense strides
+# (e.g. ``add(contig, transpose)``, ``add(expand, contig)``, or
+# ``add(slice, expand)``), so these ops can succeed after ``add`` even when an
+# operand is non-contiguous; replaying them before ``add`` requires
+# materializing a contiguous copy when the operand is not view-compatible.
+_STRICT_VIEW_OPS = frozenset({
+    torch.ops.aten._unsafe_view.default,
+    torch.ops.aten.view.default,
+    torch.ops.aten.view_copy.default,
+})
 
 # Pure shape/metadata ops (and their functionalized ``*_copy`` variants inside
 # ``higher_order.scan`` bodies) that commute with elementwise cast/add on
@@ -177,28 +194,135 @@ def _trace_single_user_to_f32_cast(
             return chain, nxt
         if nxt.op != "call_function" or nxt.target not in _COMMUTABLE_VIEW_OPS:
             return None
-        if not nxt.args or nxt.args[0] is not cur:
+        if not nxt.args or nxt.args[0] is not cur or len(nxt.all_input_nodes) != 1:
             return None
         chain.append(nxt)
         cur = nxt
 
 
-def _replay_op(
-    graph: fx.Graph,
-    template: fx.Node,
-    src: fx.Node,
+_PlannedStep = tuple[
+    Any, tuple[Any, ...], dict[str, Any], torch.Tensor, dict[str, Any]
+]
+
+
+def _plan_replay_branch(
+    chain: list[fx.Node],
+    cast_node: fx.Node,
     src_val: torch.Tensor,
-) -> fx.Node:
-    """Emit a clone of ``template`` with ``args[0]`` replaced by ``src``."""
-    new_args = (src, *template.args[1:])
-    new_kwargs = dict(template.kwargs)
-    new_node = graph.call_function(template.target, new_args, new_kwargs)
+) -> list[_PlannedStep] | None:
+    """Dry-run ``chain`` + ``cast_node`` on ``src_val`` without mutating the graph.
+
+    For strict view ops (``view``, ``view_copy``, ``_unsafe_view``) that fail on
+    a non-contiguous operand (e.g. a transposed, permuted, sliced, or
+    ``expand``-broadcast tensor), inserts a functional
+    ``clone(memory_format=torch.contiguous_format)`` before replaying the view.
+    Returns ``None`` if any op still raises ``RuntimeError`` or ``ValueError``
+    so the caller can skip the candidate cleanly.
+    """
+    steps: list[_PlannedStep] = []
+    cur_val = src_val
     with detect_fake_mode([src_val]) or contextlib.nullcontext():
-        new_val = template.target(src_val, *template.args[1:], **new_kwargs)
-    new_node.meta["val"] = new_val
-    if "custom" in template.meta:
-        new_node.meta["custom"] = dict(template.meta["custom"])
-    return new_node
+        for op_node in chain:
+            extra_args = tuple(op_node.args[1:])
+            kwargs = dict(op_node.kwargs)
+            if op_node.target in _STRICT_VIEW_OPS:
+                # ``aten.view_copy.default``'s FakeTensor meta-kernel accepts
+                # non-contiguous inputs that fail eager/runtime ``view_copy``;
+                # probe stride-compatibility with ``aten.view.default`` first so
+                # all strict view ops materialize a contiguous clone when needed.
+                try:
+                    torch.ops.aten.view.default(cur_val, *extra_args)
+                except _REPLAY_ERRORS:
+                    try:
+                        contig_val = _CLONE(
+                            cur_val, memory_format=torch.contiguous_format
+                        )
+                        next_val = op_node.target(
+                            contig_val, *extra_args, **kwargs
+                        )
+                    except _REPLAY_ERRORS:
+                        return None
+                    steps.append((
+                        _CLONE,
+                        (),
+                        {"memory_format": torch.contiguous_format},
+                        contig_val,
+                        op_node.meta,
+                    ))
+                    steps.append((
+                        op_node.target,
+                        extra_args,
+                        kwargs,
+                        next_val,
+                        op_node.meta,
+                    ))
+                    cur_val = next_val
+                    continue
+            try:
+                next_val = op_node.target(cur_val, *extra_args, **kwargs)
+            except _REPLAY_ERRORS:
+                return None
+            steps.append((
+                op_node.target,
+                extra_args,
+                kwargs,
+                next_val,
+                op_node.meta,
+            ))
+            cur_val = next_val
+        cast_args = tuple(cast_node.args[1:])
+        cast_kwargs = dict(cast_node.kwargs)
+        try:
+            cast_val = cast_node.target(cur_val, *cast_args, **cast_kwargs)
+        except _REPLAY_ERRORS:
+            return None
+        steps.append((
+            cast_node.target,
+            cast_args,
+            cast_kwargs,
+            cast_val,
+            cast_node.meta,
+        ))
+    return steps
+
+
+def _plan_candidate_replay(
+    chain: list[fx.Node],
+    cast_node: fx.Node,
+    a_val: torch.Tensor,
+    b_val: torch.Tensor,
+) -> tuple[list[_PlannedStep], list[_PlannedStep], torch.Tensor] | None:
+    """Dry-run both operand branches and the FP32 add before mutating the graph."""
+    steps_a = _plan_replay_branch(chain, cast_node, a_val)
+    if steps_a is None:
+        return None
+    steps_b = _plan_replay_branch(chain, cast_node, b_val)
+    if steps_b is None:
+        return None
+    fa_val = steps_a[-1][3]
+    fb_val = steps_b[-1][3]
+    with detect_fake_mode([fa_val, fb_val]) or contextlib.nullcontext():
+        try:
+            add_val = _ADD(fa_val, fb_val)
+        except _REPLAY_ERRORS:
+            return None
+    return steps_a, steps_b, add_val
+
+
+def _emit_planned_branch(
+    graph: fx.Graph,
+    src: fx.Node,
+    steps: list[_PlannedStep],
+) -> fx.Node:
+    """Emit planned replay nodes starting from ``src``."""
+    cur = src
+    for target, extra_args, kwargs, val, template_meta in steps:
+        node = graph.call_function(target, (cur, *extra_args), kwargs)
+        node.meta["val"] = val
+        if "custom" in template_meta:
+            node.meta["custom"] = dict(template_meta["custom"])
+        cur = node
+    return cur
 
 
 def fuse_fp32_grad_accum(
@@ -236,6 +360,12 @@ def fuse_fp32_grad_accum(
     rewritten = 0
     for add_node, chain, cast_node in candidates:
         a, b = add_node.args
+        plan = _plan_candidate_replay(
+            chain, cast_node, a.meta["val"], b.meta["val"]
+        )
+        if plan is None:
+            continue
+        steps_a, steps_b, add_val = plan
         add_shape = tuple(a.meta["val"].shape)
         if fused_details is not None:
             custom = cast_node.meta.get("custom") or add_node.meta.get("custom")
@@ -249,15 +379,10 @@ def fuse_fp32_grad_accum(
                 tag = f"{tag}({fqn})"
             fused_details.append(tag)
         with graph.inserting_before(cast_node):
-            cur_a, cur_b = a, b
-            for op_node in chain:
-                cur_a = _replay_op(graph, op_node, cur_a, cur_a.meta["val"])
-                cur_b = _replay_op(graph, op_node, cur_b, cur_b.meta["val"])
-            fa = _replay_op(graph, cast_node, cur_a, cur_a.meta["val"])
-            fb = _replay_op(graph, cast_node, cur_b, cur_b.meta["val"])
+            fa = _emit_planned_branch(graph, a, steps_a)
+            fb = _emit_planned_branch(graph, b, steps_b)
             f32_add = graph.call_function(_ADD, (fa, fb))
-            with detect_fake_mode([fa.meta["val"], fb.meta["val"]]) or contextlib.nullcontext():
-                f32_add.meta["val"] = _ADD(fa.meta["val"], fb.meta["val"])
+            f32_add.meta["val"] = add_val
             if "custom" in cast_node.meta:
                 f32_add.meta["custom"] = dict(cast_node.meta["custom"])
             cast_node.replace_all_uses_with(f32_add)

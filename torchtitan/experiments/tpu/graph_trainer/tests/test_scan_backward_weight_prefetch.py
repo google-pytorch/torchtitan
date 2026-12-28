@@ -59,10 +59,12 @@ _LAYERS = 4
 _DIM = 8
 
 
-def _trace(sharded=True, norm=False, reverse=False):
+def _trace(sharded=True, norm=False, reverse=False, regather=False):
     """The traced step, its inputs, and its backward scan node.
 
-    ``norm`` adds a 1-D weight (a norm scale) gathered in the body. ``reverse``
+    ``norm`` adds a 1-D weight (a norm scale) gathered in the body.
+    ``regather`` adds a weight gathered from the first gathered weight, so the
+    two weights share that gather (a gather over two mesh axes). ``reverse``
     traces the backward TPU runs, whose body asks torch_tpu to reverse the
     loop; CPU does not honour that, so that step is for its graph only.
     """
@@ -79,6 +81,8 @@ def _trace(sharded=True, norm=False, reverse=False):
         first = gather_slice(ws["first"], spec)
         second = gather_slice(ws["second"], spec)
         h = torch.tanh(c @ first)
+        if regather:
+            h = h @ funcol.all_gather_tensor(first, 0, pg)
         if norm:
             h = h * gather_slice(ws["norm"], spec)
         # An activation gather (like a token gather): reads the carry.
@@ -292,6 +296,33 @@ class ScanBackwardWeightPrefetchTest(absltest.TestCase):
         self.assertLen(bwd.args[1], n_init)
         self.assertEqual(body_gm.graph.find_nodes(op="placeholder"), placeholders)
         self.assertLen(_weight_gathers_in_body(bwd), 2)
+
+  def test_a_shared_gather_is_copied_once(self):
+    # Both weights' chains hold the first weight's gather. It is copied once
+    # in front of the loop and once at the end of the body, not per chain.
+    traced, _, bwd = _trace(regather=True)
+    body_gm, _, _ = _body(bwd)
+    gathers = body_gm.graph.find_nodes(op="call_function", target=_AG)
+    # first, regathered first, second, and the two activation gathers.
+    self.assertLen(gathers, 5)
+    outer_before = set(traced.gm.graph.nodes)
+
+    apply_scan_backward_weight_prefetch(traced.gm)
+
+    body_gm, placeholders, _ = _body(bwd)
+    self.assertLen([p for p in placeholders if p.name.startswith("prefetched")], 3)
+    first_gathers = [
+        n
+        for n in traced.gm.graph.find_nodes(op="call_function", target=_AG)
+        if n not in outer_before
+    ]
+    prefetches = [
+        ag
+        for ag in body_gm.graph.find_nodes(op="call_function", target=_AG)
+        if any(n.target is _SUB for n in _ancestors(ag))
+    ]
+    self.assertLen(first_gathers, 3)
+    self.assertLen(prefetches, 3)
 
   def test_raises_without_a_weight_gather(self):
     # Unsharded weights: the body has only the activation gather.

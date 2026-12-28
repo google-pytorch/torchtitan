@@ -238,6 +238,10 @@ def copy_chain(
 ) -> None:
     """Copies ``chain`` into ``graph`` at its insertion point, extending ``env``.
 
+    Nodes already in ``env`` are not copied again: chains share nodes (the row
+    index view; a gathered weight that another weight's gather reads), and
+    each copy of a gather would be one more collective.
+
     A copy into the outer graph drops the body's checkpoint tags: outside the
     scan it is a plain gather, not a recompute. torch_tpu's
     ``mark_activation_checkpoints`` would otherwise treat it as a backward
@@ -246,6 +250,8 @@ def copy_chain(
     that bitcast at 256 chips).
     """
     for node in chain:
+        if node in env:
+            continue
         copy = graph.node_copy(node, lambda n: env[n])
         if graph is not node.graph:
             copy.meta.pop("recompute", None)

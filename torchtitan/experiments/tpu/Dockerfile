@@ -49,6 +49,7 @@ RUN pip install -r requirements-dev.txt
 RUN python -c "import importlib.metadata as m; print('torch', m.version('torch'), 'torch_tpu', m.version('torch_tpu'))"
 
 COPY torchtitan /torchtitan/torchtitan
+COPY torchtitan_recipes /torchtitan/torchtitan_recipes
 COPY assets /torchtitan/assets
 COPY tests /torchtitan/tests
 

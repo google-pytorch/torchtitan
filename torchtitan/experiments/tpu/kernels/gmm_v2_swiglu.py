@@ -24,6 +24,8 @@ rematerialization XLA dead-code-eliminates the replayed forward MLP.
 from __future__ import annotations
 
 import dataclasses
+import math
+from typing import Any
 
 import jax
 from jax.experimental.pallas import tpu as pltpu
@@ -106,8 +108,66 @@ def _divisor_tile(size: int, cap: int, quantum: int = 256) -> int:
   return min(cap, size)
 
 
+_KERNEL_NAMES = (
+    "w13_fwd",
+    "w13_remat",
+    "w2_fwd",
+    "w2_dgrad",
+    "w13_dgrad",
+    "tgmm_w13",
+    "tgmm_w2",
+)
+
+
+def _parse_tile_spec(
+    tile_spec: str,
+) -> dict[str, tuple[int, int, int, int | None]]:
+  """Parses a canonical ``GmmV2SwigluTilings.to_tile_spec()`` string."""
+  if not tile_spec:
+    return {}
+  overrides: dict[str, tuple[int, int, int, int | None]] = {}
+  for entry in tile_spec.split(";"):
+    if "=" not in entry:
+      raise ValueError(f"Malformed gmm_v2 tile_spec entry: {entry!r}")
+    name, raw_vals = entry.split("=", 1)
+    if name not in _KERNEL_NAMES:
+      raise ValueError(
+          f"Unknown gmm_v2 tile_spec kernel {name!r}; expected one of"
+          f" {_KERNEL_NAMES}"
+      )
+    if name in overrides:
+      raise ValueError(f"Duplicate gmm_v2 tile_spec kernel {name!r}")
+    parts = raw_vals.split(",")
+    if len(parts) not in (3, 4):
+      raise ValueError(
+          f"gmm_v2 tile_spec for {name!r} expects 3 or 4 values, got"
+          f" {raw_vals!r}"
+      )
+    try:
+      vals = tuple(int(p) for p in parts)
+    except ValueError as exc:
+      raise ValueError(
+          f"gmm_v2 tile_spec for {name!r} requires positive ints, got"
+          f" {raw_vals!r}"
+      ) from exc
+    if any(v <= 0 for v in vals):
+      raise ValueError(
+          f"gmm_v2 tile_spec for {name!r} requires positive ints, got"
+          f" {raw_vals!r}"
+      )
+    tm, tk, tn = vals[:3]
+    rbc = vals[3] if len(vals) == 4 else None
+    if rbc is not None and rbc < 2:
+      raise ValueError(
+          f"gmm_v2 tile_spec for {name!r} rhs_buffer_count must be >= 2, got"
+          f" {rbc}"
+      )
+    overrides[name] = (tm, tk, tn, rbc)
+  return overrides
+
+
 def _resolve_tiles(
-    size_m: int, d_model: int, f_dim: int
+    size_m: int, d_model: int, f_dim: int, tile_spec: str = ""
 ) -> tuple[
     tokamax_gmm_v2.TileSizes | None,
     tokamax_gmm_v2.TileSizes | None,
@@ -126,6 +186,13 @@ def _resolve_tiles(
   forward/remat tile is (D-tile 2048, 1024) instead of (D-tile 4096, 512).
   Tiles along D use the largest multiple of 256 under the cap that divides D
   (4096 -> 3584, 2048 -> 1792 at D=7168), so D=4096 / 8192 keep their tiles.
+
+  When ``tile_spec`` is non-empty (encoded from ``GmmV2SwigluTilings``), each
+  specified kernel override overlays the default tile directly (even outside
+  the TPU7x default-heuristic gate). When an override requests
+  ``rhs_buffer_count < 3`` on an older Tokamax build that lacks
+  ``TileSizes.rhs_buffer_count``, that kernel keeps its 3-buffer-safe default
+  tile to avoid VMEM OOM.
 
   Returns ``(w13_fwd, w13_remat, w2_fwd, w2_dgrad, w13_dgrad, tgmm_w13,
   tgmm_w2)``; all ``None`` to auto-tile.
@@ -190,10 +257,56 @@ def _resolve_tiles(
         tile_n=_divisor_tile(d_model, 2048),
         bucket_base=256,
     )
-    return w13_fwd, w13_remat, w2_fwd, w2_dgrad, w13_dgrad, tgmm_w13, tgmm_w2
-  # For smaller proxy/test shapes or earlier TPU generations, fall back to
-  # Tokamax's built-in VMEM-aware tiling heuristic.
-  return None, None, None, None, None, None, None
+    defaults: tuple[tokamax_gmm_v2.TileSizes | None, ...] = (
+        w13_fwd,
+        w13_remat,
+        w2_fwd,
+        w2_dgrad,
+        w13_dgrad,
+        tgmm_w13,
+        tgmm_w2,
+    )
+  else:
+    # For smaller proxy/test shapes or earlier TPU generations, fall back to
+    # Tokamax's built-in VMEM-aware tiling heuristic.
+    defaults = (None, None, None, None, None, None, None)
+
+  if not tile_spec:
+    return defaults  # type: ignore[return-value]
+
+  overrides = _parse_tile_spec(tile_spec)
+  resolved = list(defaults)
+  for idx, name in enumerate(_KERNEL_NAMES):
+    if name not in overrides:
+      continue
+    tm, tk, tn, rbc = overrides[name]
+    bucket_base = math.gcd(tm, 256)
+    if rbc is not None:
+      if _TILE_SIZES_HAS_RHS_BUFFER_COUNT:
+        resolved[idx] = _make_tile_sizes(
+            tile_m=tm,
+            tile_k=tk,
+            tile_n=tn,
+            bucket_base=bucket_base,
+            rhs_buffer_count=rbc,
+        )
+      elif rbc >= 3:
+        resolved[idx] = _make_tile_sizes(
+            tile_m=tm,
+            tile_k=tk,
+            tile_n=tn,
+            bucket_base=bucket_base,
+        )
+      # Older Tokamax builds without rhs_buffer_count default to 3 buffers;
+      # keep the 3-buffer-safe default tile when an override asks for rbc < 3.
+    else:
+      resolved[idx] = _make_tile_sizes(
+          tile_m=tm,
+          tile_k=tk,
+          tile_n=tn,
+          bucket_base=bucket_base,
+      )
+  return tuple(resolved)  # type: ignore[return-value]
 
 
 def _call_gmm_v2(
@@ -224,12 +337,15 @@ def _call_tgmm_v2(
     num_actual_groups: int,
     tile_info: tokamax_gmm_v2.TileSizes | None,
     preferred_element_type: jnp.dtype,
+    partial_sum: jax.Array | None = None,
 ) -> jax.Array:
   kwargs: dict[str, object] = dict(
       preferred_element_type=preferred_element_type,
   )
   if tile_info is not None:
     kwargs["tile_info"] = tile_info
+  if partial_sum is not None:
+    kwargs["partial_sum"] = partial_sum
   return tokamax_tgmm_v2.tgmm_v2(
       lhs, rhs, group_sizes, num_actual_groups=num_actual_groups, **kwargs
   )
@@ -340,12 +456,15 @@ def _gmm_v2_swiglu_bwd_impl(
     w2: jax.Array,
     group_sizes: jax.Array,
     row_scale: jax.Array | None,
+    *,
+    tile_spec: str = "",
+    dw13_accum: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
   size_m, d_model = x.shape
   f_dim = w2.shape[1]
   num_groups = w13.shape[0]
   _, w13_remat, _, w2_dgrad, w13_dgrad, tgmm_w13, tgmm_w2 = _resolve_tiles(
-      size_m, d_model, f_dim
+      size_m, d_model, f_dim, tile_spec
   )
 
   # 1. Recompute w13 pre-activation [gate | up] (no w2 forward replay).
@@ -481,6 +600,9 @@ def _gmm_v2_swiglu_bwd_impl(
   )
 
   # 4. wgrad_w13 and wgrad_w2 via tgmm_v2.
+  # Passing `partial_sum` adds a double-buffered accumulator tile in VMEM;
+  # safe at the default tile_n=2048 bf16, while larger tile_n (e.g. 4096) or
+  # fp32 accumulation requires capping tile_n accordingly.
   dw13 = _call_tgmm_v2(
       x,
       dgate_up_r2f,
@@ -488,6 +610,7 @@ def _gmm_v2_swiglu_bwd_impl(
       num_actual_groups=num_groups,
       tile_info=tgmm_w13,
       preferred_element_type=w13.dtype,
+      partial_sum=dw13_accum,
   )
 
   if fuse_dw2 and hidden_rf is None:
@@ -553,10 +676,11 @@ def _gmm_v2_swiglu_scaled_fwd(
     w2: jax.Array,
     group_sizes: jax.Array,
     row_scale: jax.Array,
+    tile_spec: str,
 ) -> jax.Array:
   size_m, d_model = x.shape
   f_dim = w2.shape[1]
-  w13_fwd, _, w2_fwd, *_ = _resolve_tiles(size_m, d_model, f_dim)
+  w13_fwd, _, w2_fwd, *_ = _resolve_tiles(size_m, d_model, f_dim, tile_spec)
   hidden_rf = _call_w13_silu_scaled_fused(
       x, w13, group_sizes, row_scale, tile_info=w13_fwd
   )
@@ -577,9 +701,35 @@ def _gmm_v2_swiglu_scaled_bwd(
     w2: jax.Array,
     group_sizes: jax.Array,
     row_scale: jax.Array,
+    tile_spec: str,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
   dx, dw13, dw2, d_row_scale = _gmm_v2_swiglu_bwd_impl(
-      dout, x, w13, w2, group_sizes, row_scale
+      dout, x, w13, w2, group_sizes, row_scale, tile_spec=tile_spec
+  )
+  assert d_row_scale is not None
+  return dx, dw13, dw2, d_row_scale
+
+
+@pallas.jax_op("tt_experts::gmm_v2_swiglu_scaled_bwd_accum")
+def _gmm_v2_swiglu_scaled_bwd_accum(
+    dout: jax.Array,
+    x: jax.Array,
+    w13: jax.Array,
+    w2: jax.Array,
+    group_sizes: jax.Array,
+    row_scale: jax.Array,
+    tile_spec: str,
+    dw13_accum: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  dx, dw13, dw2, d_row_scale = _gmm_v2_swiglu_bwd_impl(
+      dout,
+      x,
+      w13,
+      w2,
+      group_sizes,
+      row_scale,
+      tile_spec=tile_spec,
+      dw13_accum=dw13_accum,
   )
   assert d_row_scale is not None
   return dx, dw13, dw2, d_row_scale
@@ -587,16 +737,17 @@ def _gmm_v2_swiglu_scaled_bwd(
 
 def _setup_scaled_context(ctx, inputs, output):
   del output
-  x, w13, w2, group_sizes, row_scale = inputs
+  x, w13, w2, group_sizes, row_scale, tile_spec = inputs
   ctx.save_for_backward(x, w13, w2, group_sizes, row_scale)
+  ctx.tile_spec = tile_spec
 
 
 def _scaled_backward(ctx, grad_output):
   x, w13, w2, group_sizes, row_scale = ctx.saved_tensors
   dx, dw13, dw2, d_row_scale = _gmm_v2_swiglu_scaled_bwd(
-      grad_output, x, w13, w2, group_sizes, row_scale
+      grad_output, x, w13, w2, group_sizes, row_scale, ctx.tile_spec
   )
-  return dx, dw13, dw2, None, d_row_scale
+  return dx, dw13, dw2, None, d_row_scale, None
 
 
 _gmm_v2_swiglu_scaled_fwd.register_autograd(
@@ -610,10 +761,11 @@ def _gmm_v2_swiglu_fwd(
     w13: jax.Array,
     w2: jax.Array,
     group_sizes: jax.Array,
+    tile_spec: str,
 ) -> jax.Array:
   size_m, d_model = x.shape
   f_dim = w2.shape[1]
-  w13_fwd, _, w2_fwd, *_ = _resolve_tiles(size_m, d_model, f_dim)
+  w13_fwd, _, w2_fwd, *_ = _resolve_tiles(size_m, d_model, f_dim, tile_spec)
   act_rf = _call_gmm_v2(
       x,
       w13,
@@ -638,28 +790,278 @@ def _gmm_v2_swiglu_bwd(
     w13: jax.Array,
     w2: jax.Array,
     group_sizes: jax.Array,
+    tile_spec: str,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
   dx, dw13, dw2, _ = _gmm_v2_swiglu_bwd_impl(
-      dout, x, w13, w2, group_sizes, row_scale=None
+      dout, x, w13, w2, group_sizes, row_scale=None, tile_spec=tile_spec
+  )
+  return dx, dw13, dw2
+
+
+@pallas.jax_op("tt_experts::gmm_v2_swiglu_bwd_accum")
+def _gmm_v2_swiglu_bwd_accum(
+    dout: jax.Array,
+    x: jax.Array,
+    w13: jax.Array,
+    w2: jax.Array,
+    group_sizes: jax.Array,
+    tile_spec: str,
+    dw13_accum: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  dx, dw13, dw2, _ = _gmm_v2_swiglu_bwd_impl(
+      dout,
+      x,
+      w13,
+      w2,
+      group_sizes,
+      row_scale=None,
+      tile_spec=tile_spec,
+      dw13_accum=dw13_accum,
   )
   return dx, dw13, dw2
 
 
 def _setup_unscaled_context(ctx, inputs, output):
   del output
-  x, w13, w2, group_sizes = inputs
+  x, w13, w2, group_sizes, tile_spec = inputs
   ctx.save_for_backward(x, w13, w2, group_sizes)
+  ctx.tile_spec = tile_spec
 
 
 def _unscaled_backward(ctx, grad_output):
   x, w13, w2, group_sizes = ctx.saved_tensors
-  dx, dw13, dw2 = _gmm_v2_swiglu_bwd(grad_output, x, w13, w2, group_sizes)
-  return dx, dw13, dw2, None
+  dx, dw13, dw2 = _gmm_v2_swiglu_bwd(
+      grad_output, x, w13, w2, group_sizes, ctx.tile_spec
+  )
+  return dx, dw13, dw2, None, None
 
 
 _gmm_v2_swiglu_fwd.register_autograd(
     _unscaled_backward, setup_context=_setup_unscaled_context
 )
+
+
+@pallas.jax_op("tt_experts::gmm_v2_swiglu_combine_fwd")
+def _gmm_v2_swiglu_combine_fwd(
+    x: jax.Array,
+    w13: jax.Array,
+    w2: jax.Array,
+    group_sizes: jax.Array,
+    row_scale: jax.Array,
+    token_indices: jax.Array,
+    start_count: jax.Array,
+    src_rows: jax.Array,
+    tokens: jax.Array,
+    blocks: jax.Array,
+    num_out_tokens: int,
+    top_k: int,
+    reduce_block_size: int,
+    tile_spec: str,
+) -> jax.Array:
+  """Exact FP32-combine forward (`w13+silu+scale -> w2 -> repack -> ragged_gather_reduce_tc`)."""
+  from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+      RaggedGatherReduceMetadata,
+      _repack_2d_to_3d_valid_tc,
+      ragged_gather_reduce_tc,
+  )
+
+  size_m, d_model = x.shape
+  f_dim = w2.shape[1]
+  w13_fwd, _, w2_fwd, *_ = _resolve_tiles(size_m, d_model, f_dim, tile_spec)
+  hidden_rf = _call_w13_silu_scaled_fused(
+      x, w13, group_sizes, row_scale, tile_info=w13_fwd
+  )
+  out_2d = _call_gmm_v2(
+      hidden_rf,
+      w2,
+      group_sizes,
+      tile_info=w2_fwd,
+      preferred_element_type=x.dtype,
+  )
+  out_3d = _repack_2d_to_3d_valid_tc(out_2d, start_count[1])
+  meta = RaggedGatherReduceMetadata(
+      src_rows=src_rows,
+      tokens=tokens,
+      blocks=blocks,
+      block_size=reduce_block_size,
+      num_indices=token_indices.shape[0],
+  )
+  return ragged_gather_reduce_tc(
+      out_3d, meta, num_out_tokens=num_out_tokens, top_k=top_k
+  )
+
+
+@pallas.jax_op("tt_experts::gmm_v2_swiglu_combine_bwd")
+def _gmm_v2_swiglu_combine_bwd(
+    grad_y: jax.Array,
+    x: jax.Array,
+    w13: jax.Array,
+    w2: jax.Array,
+    group_sizes: jax.Array,
+    row_scale: jax.Array,
+    token_indices: jax.Array,
+    start_count: jax.Array,
+    tile_spec: str,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  """Fused BF16 backward: `linear_bwd_dgrad_bf16` + `w13_dgrad` + `tgmm_w13` + plain `tgmm_w2`."""
+  from torchtitan.experiments.tpu.kernels.bf16_bwd_gather import (
+      linear_bwd_dgrad_bf16,
+  )
+
+  size_m, d_model = x.shape
+  f_dim = w2.shape[1]
+  num_groups = w13.shape[0]
+  _, w13_remat, _, _, w13_dgrad, tgmm_w13, tgmm_w2 = _resolve_tiles(
+      size_m, d_model, f_dim, tile_spec
+  )
+
+  pre_act_r2f = _call_gmm_v2(
+      x,
+      w13,
+      group_sizes,
+      tile_info=w13_remat,
+      preferred_element_type=x.dtype,
+  )
+  dgate_up_r2f, d_row_scale_m1, hidden_rf, dout_2d = linear_bwd_dgrad_bf16(
+      grad_y,
+      token_indices,
+      start_count[0],
+      w2,
+      group_sizes,
+      pre_act_r2f,
+      row_scale,
+  )
+  dx = _call_gmm_v2(
+      dgate_up_r2f,
+      w13,
+      group_sizes,
+      transpose_rhs=True,
+      tile_info=w13_dgrad,
+      preferred_element_type=grad_y.dtype,
+  )
+  dw13 = _call_tgmm_v2(
+      x,
+      dgate_up_r2f,
+      group_sizes,
+      num_actual_groups=num_groups,
+      tile_info=tgmm_w13,
+      preferred_element_type=w13.dtype,
+  )
+  dw2 = _call_tgmm_v2(
+      hidden_rf,
+      dout_2d,
+      group_sizes,
+      num_actual_groups=num_groups,
+      tile_info=tgmm_w2,
+      preferred_element_type=w2.dtype,
+  )
+  d_row_scale = d_row_scale_m1.reshape(row_scale.shape).astype(row_scale.dtype)
+  return dx, dw13, dw2, d_row_scale
+
+
+def _combine_setup_context(ctx, inputs, output):
+  del output
+  (
+      x,
+      w13,
+      w2,
+      group_sizes,
+      row_scale,
+      token_indices,
+      start_count,
+      _src_rows,
+      _tokens,
+      _blocks,
+      _num_out_tokens,
+      _top_k,
+      _reduce_block_size,
+      tile_spec,
+  ) = inputs
+  ctx.save_for_backward(
+      x, w13, w2, group_sizes, row_scale, token_indices, start_count
+  )
+  ctx.tile_spec = tile_spec
+
+
+def _combine_backward(ctx, grad_output):
+  x, w13, w2, group_sizes, row_scale, token_indices, start_count = (
+      ctx.saved_tensors
+  )
+  dx, dw13, dw2, d_row_scale = _gmm_v2_swiglu_combine_bwd(
+      grad_output.bfloat16().contiguous(),
+      x,
+      w13,
+      w2,
+      group_sizes,
+      row_scale,
+      token_indices,
+      start_count,
+      ctx.tile_spec,
+  )
+  return (
+      dx,
+      dw13,
+      dw2,
+      None,
+      d_row_scale,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+  )
+
+
+_gmm_v2_swiglu_combine_fwd.register_autograd(
+    _combine_backward, setup_context=_combine_setup_context
+)
+
+
+def gmm_v2_swiglu_combine_mlp(
+    x: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    group_sizes: torch.Tensor,
+    row_scale: torch.Tensor,
+    *,
+    token_indices: torch.Tensor,
+    start_count: torch.Tensor,
+    src_rows: torch.Tensor,
+    tokens: torch.Tensor,
+    blocks: torch.Tensor,
+    num_out_tokens: int,
+    top_k: int,
+    reduce_block_size: int,
+    tilings: Any = None,
+) -> torch.Tensor:
+  """Runs exact BF16/FP32-combine forward and fused `linear_bwd_dgrad_bf16` backward."""
+  if group_sizes.dtype != torch.int32:
+    group_sizes = group_sizes.to(torch.int32)
+  tile_spec = (
+      tilings.to_tile_spec()
+      if hasattr(tilings, "to_tile_spec")
+      else (tilings or "")
+  )
+  return _gmm_v2_swiglu_combine_fwd(
+      x,
+      w13,
+      w2,
+      group_sizes,
+      row_scale,
+      token_indices,
+      start_count,
+      src_rows,
+      tokens,
+      blocks,
+      num_out_tokens,
+      top_k,
+      reduce_block_size,
+      tile_spec,
+  )
 
 
 def gmm_v2_swiglu_mlp(
@@ -668,13 +1070,24 @@ def gmm_v2_swiglu_mlp(
     w2: torch.Tensor,
     group_sizes: torch.Tensor,
     row_scale: torch.Tensor | None = None,
+    tilings: Any = None,
 ) -> torch.Tensor:
   """Runs fused ``w13+silu -> (optional row_scale) -> w2`` via Tokamax ``gmm_v2``/``tgmm_v2``."""
   if group_sizes.dtype != torch.int32:
     group_sizes = group_sizes.to(torch.int32)
+  tile_spec = (
+      tilings.to_tile_spec()
+      if hasattr(tilings, "to_tile_spec")
+      else (tilings or "")
+  )
   if row_scale is not None:
-    return _gmm_v2_swiglu_scaled_fwd(x, w13, w2, group_sizes, row_scale)
-  return _gmm_v2_swiglu_fwd(x, w13, w2, group_sizes)
+    return _gmm_v2_swiglu_scaled_fwd(
+        x, w13, w2, group_sizes, row_scale, tile_spec
+    )
+  return _gmm_v2_swiglu_fwd(x, w13, w2, group_sizes, tile_spec)
 
 
-__all__ = ["gmm_v2_swiglu_mlp"]
+__all__ = [
+    "gmm_v2_swiglu_combine_mlp",
+    "gmm_v2_swiglu_mlp",
+]

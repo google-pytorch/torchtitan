@@ -743,7 +743,7 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     cfg = getattr(config_registry, recipe)()
     override = config_registry._DISCARDED_TOKEN_COUNTER_OVERRIDE  # pylint: disable=protected-access
     self.assertIn(override, cfg.override.imports)
-    self.assertEqual(cfg.env_vars["TT_SCAN_MOE_PIPELINE"], "3")
+    self.assertEqual(cfg.compile.scan_moe_pipeline, 3)
     expected_router_cls = (
         TpuRoundRobinTokenChoiceTopKRouter.Config
         if balanced
@@ -802,22 +802,21 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     positions = torch.arange(seq_len).repeat(2)
     padding_mask = torch.zeros(num_tokens, dtype=torch.bool)
     padding_mask[-1] = True
-    pipeline_env = {
-        name: value
-        for name, value in cfg.env_vars.items()
-        if name.startswith("TT_SCAN_MOE_PIPELINE")
-    }
-    self.assertEqual(pipeline_env["TT_SCAN_MOE_PIPELINE"], "3")
+    self.assertEqual(cfg.compile.scan_moe_pipeline, 3)
 
     def plan():
       # pylint: disable-next=protected-access
       return layer_stack._prepare_moe_pipeline(
-          templates, h, (None, positions), {"padding_mask": padding_mask}
+          templates,
+          h,
+          (None, positions),
+          {"padding_mask": padding_mask},
+          pipeline_mode=cfg.compile.scan_moe_pipeline,
+          pipeline_barriers=cfg.compile.scan_moe_pipeline_barriers,
       )
 
     with (
         set_unflatten_seq_len(seq_len),
-        mock.patch.dict(os.environ, pipeline_env),
         mock.patch.object(
             TpuAllToAllTokenDispatcher,
             "ring_of_experts_unsupported_reason",

@@ -2166,12 +2166,46 @@ def roe_row_scales_from_window(
   )
 
 
+@pallas.jax_op("tt_moe::roe_repack_tokens_2d_to_3d")
+def _roe_repack_tokens_2d_to_3d_fwd(x_TD: jax.Array) -> jax.Array:
+  """Repacks `[T, D]` tokens into `[T, D // 128, 128]` with `{2,1,0}` layout.
+
+  Running this Pallas repack on local `[T, D]` rows BEFORE the EP all-gather
+  ensures the gather dim `0` is major (`{2,1,0:T(8,128)}`) instead of XLA
+  bitcasting `reshape` to `{0,2,1}`, which otherwise forces SparseCore to
+  allocate `EP * T * D` scratch and emit post-AG `{0,2,1} -> {2,1,0}` copies.
+  """
+  t_dim = x_TD.shape[0]
+  return _repack_2d_to_3d_valid_tc(x_TD, jnp.asarray(t_dim, dtype=jnp.int32))
+
+
+def _roe_repack_tokens_2d_to_3d_setup(ctx, inputs, output):
+  del output
+  ctx.orig_shape = inputs[0].shape
+
+
+def _roe_repack_tokens_2d_to_3d_bwd(ctx, grad_out):
+  return (grad_out.reshape(ctx.orig_shape),)
+
+
+_roe_repack_tokens_2d_to_3d_fwd.register_autograd(
+    _roe_repack_tokens_2d_to_3d_bwd,
+    setup_context=_roe_repack_tokens_2d_to_3d_setup,
+)
+
+
+def roe_repack_tokens_2d_to_3d(x_TD: torch.Tensor) -> torch.Tensor:
+  """Repacks `[T, D]` tokens to `{2,1,0}` 3D `[T, D // 128, 128]` before EP AG."""
+  return _roe_repack_tokens_2d_to_3d_fwd(x_TD.contiguous())
+
+
 __all__ = [
     "SCALE_DSCORE_BLOCK_ROWS",
     "roe_3d_tokens_unpadded",
     "roe_compute_routing",
     "roe_gather_out_2d",
     "roe_gather_row_scales",
+    "roe_repack_tokens_2d_to_3d",
     "roe_row_scales_from_window",
     "roe_sort_gather",
     "roe_unsort_combine",

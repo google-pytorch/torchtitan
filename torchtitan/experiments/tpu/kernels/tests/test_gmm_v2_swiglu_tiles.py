@@ -386,6 +386,16 @@ class ResolveTilesTest(parameterized.TestCase):
         roe_bf16_fused_bwd_gather=True,
     )
     self.assertTrue(valid_model.routed.roe_bf16_fused_bwd_gather)
+  def test_tgmm_accum_tiles_dsv3_vs_fallback(self):
+    with mock.patch.object(
+        gmm_v2_swiglu, "_is_tpu7x_or_newer", return_value=True
+    ):
+      t13, t2 = gmm_v2_swiglu._resolve_tgmm_accum_tiles(196608, 7168, 2048)
+      self.assertEqual(_tiles(t13), (768, 1024, 2048))
+      self.assertEqual(_tiles(t2), (768, 1024, 1792))
+      f13, f2 = gmm_v2_swiglu._resolve_tgmm_accum_tiles(4096, 4096, 1024)
+      self.assertTrue(callable(f13))
+      self.assertTrue(callable(f2))
 
 
 if __name__ == "__main__":

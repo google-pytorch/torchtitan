@@ -125,3 +125,35 @@ def test_switch_off_builds_the_upstream_map(monkeypatch):
   )
   _, ids_TK, map_TE = router(torch.randn(_SEQ, 16))
   assert torch.equal(map_TE, _scatter_map(ids_TK))
+
+
+def test_use_expert_parallel_sets_router_vpu_routing_map():
+  import dataclasses
+
+  from torchtitan.config.configurable import Configurable
+  from torchtitan.experiments.tpu.components.expert_parallel import (
+      use_expert_parallel,
+  )
+  from torchtitan.models.common.moe import TokenChoiceTopKRouter
+
+  @dataclasses.dataclass(kw_only=True, slots=True)
+  class Root(Configurable.Config):
+    router: TokenChoiceTopKRouter.Config
+
+  root = Root(
+      router=TokenChoiceTopKRouter.Config(
+          num_experts=4,
+          top_k=2,
+          gate=RouterGateLinear.Config(in_features=8, out_features=4),
+          score_func=Sigmoid.Config(),
+      )
+  )
+  use_expert_parallel(root, ep_degree=2, router_vpu_routing_map=True)
+  assert root.router.vpu_routing_map
+
+  # `False` overrides a recipe that turned it on; `None` keeps the recipe's.
+  use_expert_parallel(root, ep_degree=2, router_vpu_routing_map=None)
+  assert root.router.vpu_routing_map
+  use_expert_parallel(root, ep_degree=2, router_vpu_routing_map=False)
+  assert isinstance(root.router, tpu_router.TpuTokenChoiceTopKRouter.Config)
+  assert not root.router.vpu_routing_map

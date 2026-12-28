@@ -135,11 +135,17 @@ def use_expert_parallel(
       with ``fp8_w13_fused_lhs_quant`` get a warning: W1/W3 then use the
       gathered rows' per-row scales, not GMM v2's per-512-K-block ones.
   """
-  if router_vpu_routing_map:
+  if router_vpu_routing_map is not None:
     for _, router, parent, field_name in list(
         model_config.traverse(TokenChoiceTopKRouter.Config)
     ):
-      replacement = to_tpu_router_config(router, vpu_routing_map=True)
+      if not router_vpu_routing_map and not getattr(
+          router, "vpu_routing_map", False
+      ):
+        continue  # Already off; keep the router's type.
+      replacement = to_tpu_router_config(
+          router, vpu_routing_map=router_vpu_routing_map
+      )
       if isinstance(parent, list):
         parent[field_name] = replacement
       else:

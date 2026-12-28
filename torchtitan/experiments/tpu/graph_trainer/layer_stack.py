@@ -770,16 +770,34 @@ def _run_moe_pipelined_layers(
                     plan.barriers, x_all_b, scores_all_b, partial_a
                 )
             # Stage 4: mb0 pure-SC Combine RS || mb1 pure-TC (routing+gather+GMM+reduce)
+            # TT_SCAN_MOE_STAGE4_BARRIER overrides this stage's barrier count
+            # (default plan.barriers; 0 drops the tie); TT_SCAN_MOE_STAGE4_ORDER=
+            # moe_first traces mb1's MoE before mb0's combine RS.
+            s4_bar_env = os.environ.get("TT_SCAN_MOE_STAGE4_BARRIER", "")
+            s4_barriers = int(s4_bar_env) if s4_bar_env else plan.barriers
+            s4_moe_first = (
+                os.environ.get("TT_SCAN_MOE_STAGE4_ORDER", "orig") == "moe_first"
+            )
+            if s4_moe_first:
+                partial_b = routed.ep_gather_experts_reduce_stage(
+                    x_all_b,
+                    scores_all_b,
+                    ids_all_b,
+                    normed_b,
+                    experts_params=experts_params,
+                    **stage_meta_kwargs,
+                )
             comb_a = routed.ep_combine_rs_stage(partial_a, normed_a)
             h_a = base_a + comb_a.reshape_as(base_a)
-            partial_b = routed.ep_gather_experts_reduce_stage(
-                x_all_b,
-                scores_all_b,
-                ids_all_b,
-                normed_b,
-                experts_params=experts_params,
-                **stage_meta_kwargs,
-            )
+            if not s4_moe_first:
+                partial_b = routed.ep_gather_experts_reduce_stage(
+                    x_all_b,
+                    scores_all_b,
+                    ids_all_b,
+                    normed_b,
+                    experts_params=experts_params,
+                    **stage_meta_kwargs,
+                )
             if metas_sc_tc is not None:
                 chunk_toks = normed_a.numel() // normed_a.shape[-1]
                 if record_pos_load:
@@ -795,10 +813,15 @@ def _run_moe_pipelined_layers(
                         )
                     )
             _clear_ep_dispatcher_drop_refs(routed)
-            if plan.barriers > 0:
-                h_a, partial_b = _pipeline_barrier_tie(
-                    plan.barriers, h_a, partial_b
-                )
+            if s4_barriers > 0:
+                if s4_moe_first:
+                    partial_b, h_a = _pipeline_barrier_tie(
+                        s4_barriers, partial_b, h_a
+                    )
+                else:
+                    h_a, partial_b = _pipeline_barrier_tie(
+                        s4_barriers, h_a, partial_b
+                    )
             if save_outputs and position < len(templates) - 1:
                 with annotate_region(LAYER_OUTPUT):
                     h_a = h_a.clone()

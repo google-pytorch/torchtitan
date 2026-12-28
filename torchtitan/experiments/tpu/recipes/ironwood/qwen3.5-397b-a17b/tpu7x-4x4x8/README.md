@@ -8,6 +8,25 @@ This recipe runs a Qwen3.5-397B-A17B (60 layers, 512 routed experts, top-10)
 and cluster setup, and the
 [2x4x4 recipe](../tpu7x-2x4x4/README.md) for the shared 397B-A17B EP baseline.
 
+`qwen35_moe_397b_4k_ep16_router_benchmark` is the same recipe with the real
+(learned) router.
+
+## Depends on
+
+The recipe enables the best pure-BF16 stack measured so far. Most of it is on
+`main`; it also needs these open PRs:
+
+| PR | What it adds |
+|---|---|
+| #486 | `compile.scan_backward_drop_pipeline_ties`: drops the MoE pipeline's recomputed forward ties from the backward scan body (-135 ms/step on 256 chips). |
+| #439 | `compile.small_param_grad_bucket_max_input_bytes`: defers small parameter-gradient reductions to one all-reduce (-15 ms/step, same losses). |
+| #500 (direct-3D GMM and pre-all-gather 3D repack parts) | `TT_BF16_DIRECT_3D_GMM`, `TT_BF16_PRE_AG_3D_LAYOUT`: BF16 Ring-of-Experts GMMs that write the 3D token layout directly, and the token repack before the EP all-gather. |
+
+On `main` already: max-async-overlap (#410), BF16 Ring-of-Experts fused
+backward gather (#478/#479), `gated_delta.core` save region (#361), dW13
+`tgmm_v2` partial sum (#362), dense reduce-scatter bucket (#452), sorted RoE
+row scales (#364), and the VPU router score select (#365).
+
 ## Settings
 
 - **Pure BF16:** BF16 parameters, gradients and AdamW state (in-graph fused
@@ -41,7 +60,21 @@ and cluster setup, and the
   `TT_FUSED_GDN_PALLAS_CONV_BWD=1`). The fused GDN kernel needs
   `gdn_decoupled_conv1d`; launch with `TT_FUSED_GDN=0` to use Tokamax's
   GatedDeltaNet instead. BF16 Ring-of-Experts fused combine + backward gather
-  (`tpu_config.ep_roe_bf16_fused_bwd_gather = True`).
+  (`tpu_config.ep_roe_bf16_fused_bwd_gather = True`), plus direct-3D GMM
+  output and the pre-all-gather 3D token repack (`TT_BF16_DIRECT_3D_GMM=1`,
+  `TT_BF16_PRE_AG_3D_LAYOUT=1`, #500). Ring-of-Experts row scales carried
+  through the routing sort (`tpu_config.ep_roe_sorted_row_scales = True`).
+- **Backward scan scheduling:** the MoE pipeline's recomputed forward ties
+  dropped from the backward scan body
+  (`compile.scan_backward_drop_pipeline_ties = True`, #486; the gather-input
+  fence stays off).
+- **Gradient reductions:** cross-microbatch dW13 adds folded into
+  `tgmm_v2(partial_sum=...)` (`compile.fuse_tgmm_v2_dw_accum = True`), tiny
+  per-rank reduce-scatter chunks sent to one dense all-reduce
+  (`compile.scan_bucket_reduce_scatter_dense_max_chunk_elems = 16384`), and
+  parameter-gradient reductions of up to 256 KiB deferred to one all-reduce
+  (`compile.small_param_grad_bucket_max_input_bytes = 262144`, #439).
+  `fsdp_min_param_bytes` stays off: it changes the loss.
 - **Max-async-overlap** (`compile.max_async_overlap = True`): the XLA
   post-scheduler pass that moves async collective starts early and dones late.
 - **Expert all-gather anchoring off**
@@ -64,20 +97,24 @@ set in the launch environment win.
 ## Measured numbers
 
 > [!NOTE]
-> This recipe has not been re-measured on `main` yet. The numbers below come
-> from an internal stack that also carries unmerged changes (#486, #439), with
-> balanced routing.
+> Not yet re-measured on `main` plus the PRs above. These numbers come from an
+> internal stack with the same settings (12/23), balanced routing.
 
-- **VPU router score select vs. `Tensor.gather`:** 3.030 -> 2.810 s/step on
-  TPU7x 4x4x8 (128 chips); 2.830 -> 2.655 s/step (26.30% -> 28.06% MFU) on 256
-  chips.
-- **Max-async-overlap:** -40 ms/step on 256 chips.
-- **BF16 Ring-of-Experts fused backward gather** (the only one of these
-  kernels on `main`): -30 ms/step on 256 chips (3.040 -> 3.010 s/step);
-  -105 ms/step with the direct-3D GMM and pre-all-gather 3D token layout
-  kernels, which are not on `main`.
-- **`gated_delta.core` instead of `gated_delta.in_proj`:** -35 ms/step on 256
-  chips, 81.7 GiB peak HBM.
+- **256 chips**, with `gated_delta.core` saved instead of `gated_delta.in_proj`
+  (`--compile.save_regions layer_output attention.inner_attention
+  gated_delta.core`): **2.655 s/step, 28.06% MFU**, 81.7 GiB peak HBM.
+- **128 chips (TPU7x 4x4x8):** best measured 2.745 s/step, with extra XLA flags
+  that this recipe doesn't set.
+- **Per change, on 256 chips:**
+  - VPU router score select vs. `Tensor.gather`: 2.830 -> 2.655 s/step
+    (26.30% -> 28.06% MFU); 3.030 -> 2.810 s/step on 128 chips.
+  - `scan_backward_drop_pipeline_ties`: -135 ms/step.
+  - The three BF16 Ring-of-Experts kernels (fused backward gather, direct-3D
+    GMM, pre-all-gather 3D repack): -105 ms/step; the fused backward gather
+    alone: -30 ms/step (3.040 -> 3.010 s/step).
+  - Max-async-overlap: -40 ms/step.
+  - `gated_delta.core` instead of `gated_delta.in_proj`: -35 ms/step.
+  - `small_param_grad_bucket_max_input_bytes`: -15 ms/step, same losses.
 
 ## Training command
 

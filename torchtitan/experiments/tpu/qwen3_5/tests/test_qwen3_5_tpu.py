@@ -2707,6 +2707,27 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertTrue(cfg.compile.max_async_overlap)
     self.assertTrue(cfg.tpu_config.ep_router_vpu_gather)
     self.assertTrue(cfg.tpu_config.ep_roe_bf16_fused_bwd_gather)
+    # The best BF16 stack: #486, #439, #500 (env), #362, #452, #364.
+    self.assertTrue(cfg.compile.scan_backward_drop_pipeline_ties)
+    self.assertFalse(
+        cfg.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs
+    )
+    self.assertEqual(
+        cfg.compile.small_param_grad_bucket_max_input_bytes, 256 * 1024
+    )
+    self.assertTrue(cfg.compile.fuse_tgmm_v2_dw_accum)
+    self.assertEqual(
+        cfg.compile.scan_bucket_reduce_scatter_dense_max_chunk_elems, 16384
+    )
+    self.assertTrue(cfg.tpu_config.ep_roe_sorted_row_scales)
+    self.assertEqual(cfg.env_vars["TT_BF16_DIRECT_3D_GMM"], "1")
+    self.assertEqual(cfg.env_vars["TT_BF16_PRE_AG_3D_LAYOUT"], "1")
+    router_cfg = config_registry.qwen35_moe_397b_4k_ep16_router_benchmark()
+    self.assertEqual(router_cfg.env_vars, cfg.env_vars)
+    self.assertEqual(router_cfg.compile, cfg.compile)
+    self.assertEqual(router_cfg.tpu_config, cfg.tpu_config)
+    for _, r, _, _ in router_cfg.model.traverse(TokenChoiceTopKRouter.Config):
+      self.assertIs(type(r), TpuTokenChoiceTopKRouter.Config)
 
     def routers(c):
       return [

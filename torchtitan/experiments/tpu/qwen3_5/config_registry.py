@@ -928,6 +928,14 @@ _397B_4K_SCAN_ENV = {
     # `gdn_decoupled_conv1d` kernel; see `fused_gdn_op.py`.
     "TT_FUSED_GDN": "1",
     "TT_FUSED_GDN_PALLAS_CONV_BWD": "1",
+    # BF16 Ring-of-Experts kernels from #500, on top of the fused backward
+    # gather (`tpu_config.ep_roe_bf16_fused_bwd_gather`): the W2 forward and
+    # W13 dgrad GMMs write the `[M, D // 128, 128]` token layout directly
+    # (`bf16_gmm_3d_out`), and the local tokens are repacked into it before the
+    # EP all-gather (`roe_repack_tokens_2d_to_3d`), so no full-size layout copy
+    # follows the gather.
+    "TT_BF16_DIRECT_3D_GMM": "1",
+    "TT_BF16_PRE_AG_3D_LAYOUT": "1",
 }
 
 # Flags dropped from the inherited set, restoring libtpu's defaults:
@@ -975,11 +983,28 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
     (`tpu_config.ep_roe_bf16_fused_bwd_gather`, #478/#479).
   - The max-async-overlap XLA post-scheduler pass
     (`compile.max_async_overlap`, #410).
+  - BF16 direct-3D GMM output and pre-all-gather 3D token repack
+    (`TT_BF16_DIRECT_3D_GMM`, `TT_BF16_PRE_AG_3D_LAYOUT`, #500).
+  - The 2-microbatch MoE pipeline's recomputed forward ties dropped from the
+    backward scan body (`compile.scan_backward_drop_pipeline_ties`, #486),
+    without the gather-input fence.
+  - Small parameter-gradient reductions deferred to one all-reduce
+    (`compile.small_param_grad_bucket_max_input_bytes = 256 KiB`, #439;
+    `fsdp_min_param_bytes` stays off: it changes the loss).
+  - Cross-microbatch dW13 adds folded into `tgmm_v2(partial_sum=...)`
+    (`compile.fuse_tgmm_v2_dw_accum`, #362), a dense all-reduce bucket for tiny
+    per-rank reduce-scatter chunks
+    (`compile.scan_bucket_reduce_scatter_dense_max_chunk_elems = 16384`, #452),
+    and Ring-of-Experts row scales carried through the routing sort
+    (`tpu_config.ep_roe_sorted_row_scales`, #364).
 
-  On HBM-rich slices, swapping `gated_delta.in_proj` for `gated_delta.core` in
-  `save_regions` saves the GatedDeltaNet core's recompute (measured -35 ms/step
-  on 256 chips at 81.7 GiB peak HBM, on the stack described in
-  `qwen35_moe_397b_4k_ep16_benchmark`).
+  Depends on #486, #439 and #500 (see `qwen35_moe_397b_4k_ep16_benchmark`).
+
+  On HBM-rich slices (256 chips), swapping `gated_delta.in_proj` for
+  `gated_delta.core` in `save_regions` saves the GatedDeltaNet core's
+  recompute (#361; measured -35 ms/step on 256 chips at 81.7 GiB peak HBM):
+  `--compile.save_regions layer_output attention.inner_attention
+  gated_delta.core`.
   """
   cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()
   cfg.training.max_context_length = 4096
@@ -1014,6 +1039,16 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
       optimizer_compile="in_graph",
       compile_grad_norm=False,
       max_async_overlap=True,
+      # #452: tiny per-rank reduce-scatter chunks go to one dense all-reduce.
+      scan_bucket_reduce_scatter_dense_max_chunk_elems=16384,
+      # #362: fold cross-microbatch dW13 adds into `tgmm_v2(partial_sum=...)`.
+      fuse_tgmm_v2_dw_accum=True,
+      # #486: drop the recomputed MoE pipeline forward ties from the backward
+      # scan body (scheduling only; the gather-input fence stays off).
+      scan_backward_drop_pipeline_ties=True,
+      # #439: defer parameter-gradient reductions of <= 256 KiB inputs to one
+      # all-reduce (-15 ms/step, same losses).
+      small_param_grad_bucket_max_input_bytes=256 * 1024,
   )
   if _DISCARDED_TOKEN_COUNTER_OVERRIDE not in cfg.override.imports:
     cfg.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)
@@ -1028,6 +1063,7 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
   cfg.tpu_config.ep_chunk_dw_fp32 = False
   cfg.tpu_config.ep_scale_before_down_proj = True
   cfg.tpu_config.ep_router_vpu_gather = True
+  cfg.tpu_config.ep_roe_sorted_row_scales = True
   cfg.tpu_config.ep_roe_bf16_fused_bwd_gather = True
   cfg.optim.optimizer.implementation = "fused"
   for _, experts, _, _ in cfg.model.traverse(TpuGroupedExperts.Config):
@@ -1066,17 +1102,28 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   routing; for framework comparisons, not for training. The TPU router keeps
   the VPU top-k score select (`ep_router_vpu_gather`).
 
-  Not yet measured on `main`. The numbers below come from an internal stack
-  that also carries unmerged changes (#486, #439), balanced routing:
+  Depends on these open PRs (the rest of the stack is on `main`):
 
-  - VPU router score select vs. `Tensor.gather`: 3.030 -> 2.810 s/step on
-    TPU7x-4x4x8 (128 chips); 2.830 -> 2.655 s/step (26.30% -> 28.06% MFU) on
-    256 chips.
-  - `compile.max_async_overlap`: -40 ms/step on 256 chips.
-  - BF16 Ring-of-Experts fused backward gather (the only one of these
-    kernels on `main`): -30 ms/step on 256 chips (3.040 -> 3.010 s/step);
-    -105 ms/step with the direct-3D GMM and pre-all-gather 3D token layout
-    kernels, which are not on `main`.
+  - #486: `compile.scan_backward_drop_pipeline_ties`, drops the MoE
+    pipeline's recomputed forward ties from the backward scan body.
+  - #439: `compile.small_param_grad_bucket_max_input_bytes`, defers small
+    parameter-gradient reductions to one all-reduce.
+  - #500 (direct-3D GMM and pre-all-gather 3D repack parts only):
+    `TT_BF16_DIRECT_3D_GMM`, `TT_BF16_PRE_AG_3D_LAYOUT`.
+
+  Measured on an internal stack with the same settings (12/23), balanced
+  routing:
+
+  - 256 chips, with `gated_delta.core` saved instead of
+    `gated_delta.in_proj`: 2.655 s/step, 28.06% MFU, 81.7 GiB peak HBM.
+  - 128 chips (TPU7x-4x4x8): best measured 2.745 s/step, with extra XLA
+    flags that this recipe doesn't set.
+  - Per change, on 256 chips: VPU router score select 2.830 -> 2.655 s/step
+    (26.30% -> 28.06% MFU; 3.030 -> 2.810 s/step on 128 chips);
+    scan_backward_drop_pipeline_ties -135 ms; the three BF16 Ring-of-Experts
+    kernels -105 ms (the fused backward gather alone -30 ms);
+    max_async_overlap -40 ms; `gated_delta.core` -35 ms;
+    small_param_grad_bucket_max_input_bytes -15 ms.
   """
   cfg = _qwen35_moe_397b_4k_ep16_scan()
   # Upstream #4908 replaced `debug.moe_force_load_balance` with
@@ -1091,6 +1138,16 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
     else:
       setattr(parent, attr, rr_router)
   return cfg
+
+
+def qwen35_moe_397b_4k_ep16_router_benchmark() -> TpuGraphTrainer.Config:
+  """`qwen35_moe_397b_4k_ep16_benchmark` with the real (learned) router.
+
+  Same stack and settings as the balanced benchmark
+  (`_qwen35_moe_397b_4k_ep16_scan`), with `TpuTokenChoiceTopKRouter`: routes
+  past the 1.05 capacity factor are dropped.
+  """
+  return _qwen35_moe_397b_4k_ep16_scan()
 
 
 def qwen35_moe_35b_split_tokamax_benchmark_allgather_cp2() -> (

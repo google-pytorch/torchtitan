@@ -8,6 +8,7 @@ from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
 from torchtitan.components.optim.optimizer import default_adamw
+from torchtitan.config import derive
 from torchtitan.config.configs import (
     CommConfig,
     TrainingConfig,
@@ -39,7 +40,10 @@ from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExpertsConverter,
 )
 from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
-from torchtitan.experiments.tpu.components.router import TpuRouterConverter
+from torchtitan.experiments.tpu.components.router import (
+    TpuRoundRobinTokenChoiceTopKRouter,
+    TpuRouterConverter,
+)
 from torchtitan.experiments.tpu.qwen3_5 import model_registry
 from torchtitan.experiments.tpu.qwen3_5.cp_gated_delta import GatedDeltaNetCPStrategy, GatedDeltaNetContextParallelTransform, ReduceDtype
 from torchtitan.experiments.tpu.qwen3_5.gated_delta import TpuGatedDeltaNet
@@ -928,7 +932,8 @@ _397B_4K_SCAN_ENV = {
 
 # Flags dropped from the inherited set, restoring libtpu's defaults:
 # - The SparseCore gather/scatter/sort offload settings (#315) are slower on
-#   397B with this stack.
+#   397B with this stack. libtpu then offloads index gathers to SparseCore, so
+#   the router's score gather runs on the VPU (`ep_router_vpu_gather`).
 # - The latency-hiding layer scheduler: without it the expert-parallel and
 #   expert-weight collectives overlap better, and the step is 2% faster on
 #   TPU7x-4x4x8 (3.27 -> 3.19 s/step) at the same losses. MaxText's 397B
@@ -961,9 +966,20 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
   - `gmm_v2` / `tgmm_v2` experts (#301) with fused `w13`, route-score
     backward fusion off and the router scale applied before the down
     projection; the fused Conv1D + GatedDeltaNet kernel (#302).
+  - The routers' top-k scores selected with VPU one-hot masks
+    (`tpu_config.ep_router_vpu_gather`): with
+    `xla_tpu_offload_gather_to_sparsecore` dropped (below), libtpu offloads a
+    plain `Tensor.gather` of the scores to SparseCore, where it blocks the EP
+    collectives.
+  - BF16 Ring-of-Experts fused combine + backward gather
+    (`tpu_config.ep_roe_bf16_fused_bwd_gather`, #478/#479).
+  - The max-async-overlap XLA post-scheduler pass
+    (`compile.max_async_overlap`, #410).
 
-  Measured on TPU7x-4x4x8 (128 chips) with the real router: 3.180 s/step,
-  23.45% MFU, 45.8 GiB HBM (without `gated_delta.in_proj`).
+  On HBM-rich slices, swapping `gated_delta.in_proj` for `gated_delta.core` in
+  `save_regions` saves the GatedDeltaNet core's recompute (measured -35 ms/step
+  on 256 chips at 81.7 GiB peak HBM, on the stack described in
+  `qwen35_moe_397b_4k_ep16_benchmark`).
   """
   cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()
   cfg.training.max_context_length = 4096
@@ -997,6 +1013,7 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
       ),
       optimizer_compile="in_graph",
       compile_grad_norm=False,
+      max_async_overlap=True,
   )
   if _DISCARDED_TOKEN_COUNTER_OVERRIDE not in cfg.override.imports:
     cfg.override.imports.append(_DISCARDED_TOKEN_COUNTER_OVERRIDE)
@@ -1010,7 +1027,9 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
   cfg.tpu_config.ep_roe_reduce_block_size = 1792
   cfg.tpu_config.ep_chunk_dw_fp32 = False
   cfg.tpu_config.ep_scale_before_down_proj = True
-  cfg.optimizer.implementation = "fused"
+  cfg.tpu_config.ep_router_vpu_gather = True
+  cfg.tpu_config.ep_roe_bf16_fused_bwd_gather = True
+  cfg.optim.optimizer.implementation = "fused"
   for _, experts, _, _ in cfg.model.traverse(TpuGroupedExperts.Config):
     experts.use_kernel_native_weight_layout = True
     experts.use_gmm_v2 = True
@@ -1041,20 +1060,35 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
 
   `_qwen35_moe_397b_4k_ep16_scan` (periodic scan, 2-microbatch MoE pipeline,
   `gmm_v2` experts and the fused Conv1D + GatedDeltaNet kernel) with forced
-  balanced routing: every token's top-k experts are assigned round-robin, so
-  no route passes the 1.05 capacity factor. This is the closest TorchTitan
-  setting to MaxText's synthetic routing; for framework comparisons, not for
-  training.
+  balanced routing: `TpuRoundRobinTokenChoiceTopKRouter` assigns every
+  token's top-k experts round-robin, so no route passes the 1.05 capacity
+  factor. This is the closest TorchTitan setting to MaxText's synthetic
+  routing; for framework comparisons, not for training. The TPU router keeps
+  the VPU top-k score select (`ep_router_vpu_gather`).
 
-  Measured on TPU7x-4x4x8 (128 chips) on `main`: 3.000 s/step (5,461
-  tokens/s/chip, 24.85% MFU, 59.1 GiB HBM; 45.4 GiB / 24.80% MFU without
-  `gated_delta.in_proj`; 2.970 s/step, 5,516 tokens/s/chip, 25.09% MFU,
-  91.3 GiB HBM swapping `gated_delta.in_proj` for `gated_delta.core`).
+  Not yet measured on `main`. The numbers below come from an internal stack
+  that also carries unmerged changes (#486, #439), balanced routing:
+
+  - VPU router score select vs. `Tensor.gather`: 3.030 -> 2.810 s/step on
+    TPU7x-4x4x8 (128 chips); 2.830 -> 2.655 s/step (26.30% -> 28.06% MFU) on
+    256 chips.
+  - `compile.max_async_overlap`: -40 ms/step on 256 chips.
+  - BF16 Ring-of-Experts fused backward gather: -105 ms/step together with
+    direct-3D GMM and pre-all-gather 3D token layout changes that are not on
+    `main`.
   """
   cfg = _qwen35_moe_397b_4k_ep16_scan()
-  cfg.debug.moe_force_load_balance = True
-  for _, router, _, _ in cfg.model.traverse(TokenChoiceTopKRouter.Config):
-    router._debug_force_load_balance = True  # pylint: disable=protected-access
+  # Upstream #4908 replaced `debug.moe_force_load_balance` with
+  # `RoundRobinTokenChoiceTopKRouter`; its TPU variant keeps the VPU score
+  # select and the discarded-token-counter override.
+  for _, router, parent, attr in list(
+      cfg.model.traverse(TokenChoiceTopKRouter.Config)
+  ):
+    rr_router = derive(router, TpuRoundRobinTokenChoiceTopKRouter.Config)
+    if isinstance(parent, list):
+      parent[attr] = rr_router
+    else:
+      setattr(parent, attr, rr_router)
   return cfg
 
 

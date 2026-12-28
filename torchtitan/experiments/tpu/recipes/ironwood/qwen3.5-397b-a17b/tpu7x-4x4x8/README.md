@@ -20,21 +20,30 @@ and cluster setup, and the
   Dual-SparseCore collective pinning (`compile.dual_sc_collectives`: EP on SC0,
   FSDP on SC1 with auto FSDP group sizes and outer row-major layout pins), and
   small scan all-gathers and reduce-scatters bucketed (16 MiB inputs/outputs,
-  64 MiB buckets). On 128+ chips with `TT_FUSED_GDN=1`, swapping
-  `gated_delta.in_proj` for `gated_delta.core` trades +32 GiB HBM for another
-  ~30 ms/step.
+  64 MiB buckets). On slices with HBM to spare (`TT_FUSED_GDN=1`), swapping
+  `gated_delta.in_proj` for `gated_delta.core` saves the GatedDeltaNet core's
+  recompute (see below).
 - **EP = 16 with Ring-of-Experts, capacity factor 1.05, balanced routing:**
-  every token's top-k experts are assigned round-robin, so no route is
-  dropped (the closest TorchTitan setting to MaxText's synthetic routing; for
-  framework comparisons, not for training). One 8,192-token chunk per rank
-  through the 2-microbatch SparseCore || TensorCore MoE pipeline
-  (`TT_SCAN_MOE_PIPELINE=3`, `TT_SCAN_MOE_PIPELINE_BARRIERS=2`).
+  `TpuRoundRobinTokenChoiceTopKRouter` assigns every token's top-k experts
+  round-robin, so no route is dropped (the closest TorchTitan setting to
+  MaxText's synthetic routing; for framework comparisons, not for training).
+  One 8,192-token chunk per rank through the 2-microbatch SparseCore ||
+  TensorCore MoE pipeline (`TT_SCAN_MOE_PIPELINE=3`,
+  `TT_SCAN_MOE_PIPELINE_BARRIERS=2`).
+- **Router scores selected on the VPU**
+  (`tpu_config.ep_router_vpu_gather = True`): with
+  `xla_tpu_offload_gather_to_sparsecore` dropped (below), libtpu offloads a
+  plain `Tensor.gather` of the router scores to SparseCore, where it blocks the
+  EP collectives. The TPU router selects them with one-hot masks instead.
 - **Kernels:** `gmm_v2` / `tgmm_v2` experts with fused `w13`
   (`use_fused_w13 = True`), and the fused Conv1D + GatedDeltaNet kernel with
   its Pallas causal-conv1d backward (`TT_FUSED_GDN=1`,
   `TT_FUSED_GDN_PALLAS_CONV_BWD=1`). The fused GDN kernel needs
   `gdn_decoupled_conv1d`; launch with `TT_FUSED_GDN=0` to use Tokamax's
-  GatedDeltaNet instead.
+  GatedDeltaNet instead. BF16 Ring-of-Experts fused combine + backward gather
+  (`tpu_config.ep_roe_bf16_fused_bwd_gather = True`).
+- **Max-async-overlap** (`compile.max_async_overlap = True`): the XLA
+  post-scheduler pass that moves async collective starts early and dones late.
 - **Expert all-gather anchoring off**
   (`compile.scan_expert_all_gathers_under_attn = False`): anchoring under all
   3 GatedDeltaNet + 1 Splash layers per scan period adds ~100 ms/step on 397B.
@@ -54,19 +63,20 @@ set in the launch environment win.
 
 ## Measured numbers
 
-Measured on TPU7x 4x4x8 (128 chips, 256 ranks), median of steps 10-20 of a
-22-step run on `main`:
+> [!NOTE]
+> This recipe has not been re-measured on `main` yet. The numbers below come
+> from an internal stack that also carries unmerged changes (#486, #439), with
+> balanced routing.
 
-- **Default recipe (Dual-SC + `gated_delta.in_proj`):** **3.000 s/step**,
-  **5,461 tokens/s/chip**, **24.85% MFU**, **59.1 GiB HBM** (`45.4 GiB` /
-  `24.80% MFU` without `gated_delta.in_proj`; `3.170 s/step` / `23.51% MFU`
-  with Dual-SC off).
-- **Swapping `gated_delta.in_proj` for `gated_delta.core`:** **2.970 s/step**,
-  **5,516 tokens/s/chip**, **25.09% MFU**, **91.3 GiB HBM** (requires
-  `TT_FUSED_GDN=1`).
-- **Real router (`--debug.no_moe_force_load_balance`, CF 1.05, without
-  `gated_delta.in_proj`):** **3.180 s/step**, **5,152 tokens/s/chip**,
-  **23.45% MFU**, **45.8 GiB HBM**.
+- **VPU router score select vs. `Tensor.gather`:** 3.030 -> 2.810 s/step on
+  TPU7x 4x4x8 (128 chips); 2.830 -> 2.655 s/step (26.30% -> 28.06% MFU) on 256
+  chips.
+- **Max-async-overlap:** -40 ms/step on 256 chips.
+- **BF16 Ring-of-Experts fused backward gather:** -105 ms/step together with
+  direct-3D GMM and pre-all-gather 3D token layout changes that are not on
+  `main`.
+- **`gated_delta.core` instead of `gated_delta.in_proj`:** -35 ms/step on 256
+  chips, 81.7 GiB peak HBM.
 
 ## Training command
 

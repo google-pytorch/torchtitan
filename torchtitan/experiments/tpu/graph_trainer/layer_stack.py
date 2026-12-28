@@ -190,17 +190,20 @@ class _DifferentiableZero(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, ref: torch.Tensor, shape: tuple[int, ...]
+        ctx,
+        ref: torch.Tensor,
+        shape: tuple[int, ...],
+        dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         del ctx
-        return ref.new_zeros(shape)
+        return ref.new_zeros(shape, dtype=dtype or ref.dtype)
 
     @staticmethod
     def backward(
         ctx, grad_output: torch.Tensor
-    ) -> tuple[None, None]:
+    ) -> tuple[None, None, None]:
         del ctx, grad_output
-        return None, None
+        return None, None, None
 
 
 def _has_routed_ep_experts(module: nn.Module) -> bool:
@@ -211,8 +214,105 @@ def _has_routed_ep_experts(module: nn.Module) -> bool:
     )
 
 
+def _effective_stack_dtype(
+    name: str,
+    fsdp_plan: dict[str, ScanFSDPSpec],
+    xs: dict[str, torch.Tensor],
+) -> torch.dtype | None:
+    """Gathered parameter dtype for stacked parameter ``name``."""
+    key = _mangle(name)
+    spec = fsdp_plan.get(key)
+    if spec is not None and spec.param_dtype is not None:
+        return spec.param_dtype
+    if key in xs:
+        return xs[key].dtype
+    return None
+
+
+def _infer_roe_partial_dtypes(
+    template: nn.Module,
+    routed_prefix: str,
+    h_mb: torch.Tensor,
+    stacked_names: list[str],
+    fsdp_plan: dict[str, ScanFSDPSpec],
+    xs: dict[str, torch.Tensor],
+) -> tuple[torch.dtype, torch.dtype]:
+    """Expected ``(normed_b.dtype, partial_b.dtype)`` for cross-layer carry init.
+
+    ``dispatch_roe_gather`` selects the 3D vs 2D RoE layout from
+    ``normed_b.element_size()``, while ``ep_gather_experts_reduce_stage``
+    returns ``partial_b`` in the routed-experts compute dtype. Under FP32
+    residuals with BF16 norms/weights (e.g. ``D = 7168``), using ``h_mb.dtype``
+    picks both the wrong carry dtype and the wrong 3D/2D rank.
+    """
+    prefix_dot = (
+        routed_prefix
+        if (not routed_prefix or routed_prefix.endswith("."))
+        else f"{routed_prefix}."
+    )
+    routed_dtypes = {
+        dt
+        for name in stacked_names
+        if name.startswith(prefix_dot)
+        and (dt := _effective_stack_dtype(name, fsdp_plan, xs)) is not None
+        and dt.is_floating_point
+        and dt.itemsize >= 2
+    }
+    norm_dtypes = {
+        dt
+        for name in stacked_names
+        if name.startswith(("ffn_norm.", "mlp_norm."))
+        and (dt := _effective_stack_dtype(name, fsdp_plan, xs)) is not None
+        and dt.is_floating_point
+        and dt.itemsize >= 2
+    }
+    if not norm_dtypes:
+        for attr in ("ffn_norm", "mlp_norm"):
+            norm_mod = getattr(template, attr, None)
+            if isinstance(norm_mod, nn.Module):
+                for p in norm_mod.parameters():
+                    if p.dtype.is_floating_point and p.dtype.itemsize >= 2:
+                        norm_dtypes.add(p.dtype)
+
+    routed_dtype = next(iter(routed_dtypes)) if len(routed_dtypes) == 1 else None
+    norm_dtype = next(iter(norm_dtypes)) if len(norm_dtypes) == 1 else None
+
+    autocast_dtype: torch.dtype | None = None
+    if h_mb.is_floating_point():
+        try:
+            if torch.is_autocast_enabled(h_mb.device.type):
+                autocast_dtype = torch.get_autocast_dtype(h_mb.device.type)
+        except (RuntimeError, ValueError):
+            pass
+
+    if autocast_dtype is not None:
+        normed_dtype = (
+            norm_dtype
+            if (
+                norm_dtype is not None
+                and norm_dtype.itemsize <= h_mb.element_size()
+            )
+            else h_mb.dtype
+        )
+        partial_dtype = autocast_dtype
+    elif routed_dtype is not None and routed_dtype != h_mb.dtype:
+        normed_dtype = routed_dtype
+        partial_dtype = routed_dtype
+    elif norm_dtype is not None and norm_dtype.itemsize < h_mb.element_size():
+        normed_dtype = norm_dtype
+        partial_dtype = norm_dtype
+    else:
+        normed_dtype = h_mb.dtype
+        partial_dtype = h_mb.dtype
+
+    return normed_dtype, partial_dtype
+
+
 def _roe_partial_shape(
-    routed: nn.Module, h_mb: torch.Tensor
+    routed: nn.Module,
+    h_mb: torch.Tensor,
+    *,
+    dtype: torch.dtype | None = None,
 ) -> tuple[int, ...]:
     """Expected ``partial_GD`` shape returned by ``ep_gather_experts_reduce_stage``."""
     hidden_dim = h_mb.shape[-1]
@@ -228,8 +328,9 @@ def _roe_partial_shape(
         return tuple(h_mb.shape)
     g_tokens = ep_size * num_tokens
     resolve_3d = getattr(dispatcher, "_resolve_roe_3d_tokens", None)
+    itemsize = dtype.itemsize if dtype is not None else h_mb.element_size()
     tokens_3d = (
-        bool(resolve_3d(hidden_dim, h_mb.element_size()))
+        bool(resolve_3d(hidden_dim, itemsize))
         if resolve_3d is not None
         else False
     )
@@ -3016,15 +3117,24 @@ class LayerStack:
                     kwargs_a[kname], kwargs_b[kname] = _split_pipeline_arg(
                         kval, seq_len, leading_size
                     )
-                _, routed = moe_pipeline_plan.routed_specs[0]
-                partial_shape = _roe_partial_shape(routed, h_b0)
+                routed_prefix, routed = moe_pipeline_plan.routed_specs[0]
+                normed_dtype, partial_dtype = _infer_roe_partial_dtypes(
+                    template, routed_prefix, h_b0, self.names, self.fsdp_plan, xs
+                )
+                partial_shape = _roe_partial_shape(
+                    routed, h_b0, dtype=normed_dtype
+                )
                 if h_b0.requires_grad:
                     zeros_partial = _DifferentiableZero.apply(
-                        h_b0, partial_shape
+                        h_b0, partial_shape, partial_dtype
                     )
                 else:
-                    zeros_partial = h_b0.new_zeros(partial_shape)
+                    zeros_partial = h_b0.new_zeros(
+                        partial_shape, dtype=partial_dtype
+                    )
 
+                # Note: `cross_layer_scan_body` uses plain in-step `gather_slice`
+                # and must not be combined with deferred grad-reduce wrappers on `xs`.
                 def cross_layer_scan_body(carry, slices):
                     params = {
                         name: gather_slice(
@@ -3063,7 +3173,7 @@ class LayerStack:
                     "(n_layers=%d, partial_shape=%s, dtype=%s, barriers=%d)",
                     len(self.layers),
                     partial_shape,
-                    h_b0.dtype,
+                    partial_dtype,
                     moe_pipeline_plan.barriers,
                 )
                 with _scan_spmd_mesh_window():

@@ -75,11 +75,16 @@ def _placeholder(body: torch.fx.GraphModule, index: int) -> Node:
     return body.graph.find_nodes(op="placeholder")[index]
 
 
-def _unwrap_views(node: object) -> object:
-    """Peel pure view/alias ops to find the underlying source node."""
+def _unwrap_views_and_clones(node: object) -> object:
+    """Peel pure view/alias ops and ``aten.clone`` in any order."""
     cur = node
     seen: set[Node] = set()
-    while isinstance(cur, Node) and cur not in seen and _is_view(cur) and cur.args:
+    while (
+        isinstance(cur, Node)
+        and cur not in seen
+        and cur.args
+        and (_is_view(cur) or cur.target is torch.ops.aten.clone.default)
+    ):
         seen.add(cur)
         cur = cur.args[0]
     return cur
@@ -88,14 +93,8 @@ def _unwrap_views(node: object) -> object:
 def _saved_carry_index(
     body: torch.fx.GraphModule, node: object, num_carries: int
 ) -> int | None:
-    """If ``node`` is ``clone([view*(]placeholder k))`` for ``0 <= k < num_carries``, return ``k``."""
-    if not (
-        isinstance(node, Node)
-        and node.target is torch.ops.aten.clone.default
-        and node.args
-    ):
-        return None
-    src = _unwrap_views(node.args[0])
+    """If ``node`` aliases or clones carry placeholder ``k`` (``0 <= k < num_carries``), return ``k``."""
+    src = _unwrap_views_and_clones(node)
     phs = body.graph.find_nodes(op="placeholder")
     for k in range(min(num_carries, len(phs))):
         if src is phs[k]:

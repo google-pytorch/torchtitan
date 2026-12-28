@@ -581,8 +581,14 @@ class RealScanTest(parameterized.TestCase):
         with self.assertRaisesRegex(RuntimeError, "saves extra carry placeholder"):
             offload_scan_activations(gm_bad, ("layer_input",))
 
-    def test_extra_carry_guard_unwraps_views(self):
-        """Guard catches clone(view(placeholder 1)) in a 2-carry scan."""
+    @parameterized.named_parameters(
+        ("clone_of_view", "clone_of_view"),
+        ("bare_placeholder", "bare_placeholder"),
+        ("view_of_placeholder", "view_of_placeholder"),
+        ("view_of_clone", "view_of_clone"),
+    )
+    def test_extra_carry_guard_unwraps_views_and_clones(self, pattern: str):
+        """Guard catches extra carry placeholder 1 regardless of clone/view order."""
         g = torch.fx.Graph()
         x = g.placeholder("x")
         x.meta["val"] = torch.empty(4, 4)
@@ -593,13 +599,36 @@ class RealScanTest(parameterized.TestCase):
         px = fwd_g.placeholder("xi")
         for p in (p0, p1, px):
             p.meta["val"] = torch.empty(4, 4)
-        v1 = fwd_g.call_function(torch.ops.aten.view.default, args=(p1, [16]))
-        v1.meta["val"] = torch.empty(16)
         c0_clone = fwd_g.call_function(torch.ops.aten.clone.default, args=(p0,))
         c0_clone.meta["val"] = torch.empty(4, 4)
-        c1_clone = fwd_g.call_function(torch.ops.aten.clone.default, args=(v1,))
-        c1_clone.meta["val"] = torch.empty(16)
-        fwd_g.output((_mm(fwd_g, p0, (4, 4)), _mm(fwd_g, p1, (4, 4)), c0_clone, c1_clone))
+
+        if pattern == "bare_placeholder":
+            saved_c1 = p1
+        elif pattern == "view_of_placeholder":
+            saved_c1 = fwd_g.call_function(
+                torch.ops.aten.view.default, args=(p1, [16])
+            )
+            saved_c1.meta["val"] = torch.empty(16)
+        elif pattern == "clone_of_view":
+            v1 = fwd_g.call_function(
+                torch.ops.aten.view.default, args=(p1, [16])
+            )
+            v1.meta["val"] = torch.empty(16)
+            saved_c1 = fwd_g.call_function(
+                torch.ops.aten.clone.default, args=(v1,)
+            )
+            saved_c1.meta["val"] = torch.empty(16)
+        elif pattern == "view_of_clone":
+            cl1 = fwd_g.call_function(torch.ops.aten.clone.default, args=(p1,))
+            cl1.meta["val"] = torch.empty(4, 4)
+            saved_c1 = fwd_g.call_function(
+                torch.ops.aten.view.default, args=(cl1, [16])
+            )
+            saved_c1.meta["val"] = torch.empty(16)
+        else:
+            raise AssertionError(f"unexpected pattern {pattern}")
+
+        fwd_g.output((_mm(fwd_g, p0, (4, 4)), _mm(fwd_g, p1, (4, 4)), c0_clone, saved_c1))
 
         root = torch.nn.Module()
         root.add_module("fwd_body", torch.fx.GraphModule(torch.nn.Module(), fwd_g))

@@ -774,11 +774,23 @@ def _validate_scan_moe_cross_layer(config: "TpuGraphTrainer.Config") -> None:
     raise ValueError(
         "compile.scan_moe_cross_layer requires --compile.use-scan-layers"
     )
+  if compile_config.scan_moe_pipeline != 3:
+    raise ValueError(
+        "compile.scan_moe_cross_layer requires compile.scan_moe_pipeline=3 "
+        f"(pure-SC/TC mode), got {compile_config.scan_moe_pipeline}"
+    )
   if LAYER_OUTPUT not in compile_config.save_regions:
     raise ValueError(
         f"compile.scan_moe_cross_layer requires '{LAYER_OUTPUT}' in "
         "compile.save_regions so backward does not retain carried partial_b "
         "tensors in HBM"
+    )
+  if not compile_config.enable_passes or (
+      "tag_with_memory_policy_pass" in (compile_config.disable_passes or ())
+  ):
+    raise ValueError(
+        "compile.scan_moe_cross_layer requires compile.enable_passes with the "
+        "memory-policy pass enabled, so saved layer_output tensors are offloaded"
     )
   if (
       compile_config.memory_policy != "tpu_selective_and_offload"
@@ -790,6 +802,11 @@ def _validate_scan_moe_cross_layer(config: "TpuGraphTrainer.Config") -> None:
         f"'{LAYER_OUTPUT}' in compile.scan_offload (with "
         "compile.scan_offload_min_bytes below the layer_output stack size) "
         "so saved layer_output tensors are offloaded to host"
+    )
+  if getattr(compile_config, "scan_deferred_grad_reduce", ()):
+    raise ValueError(
+        "compile.scan_moe_cross_layer is not compatible with "
+        "compile.scan_deferred_grad_reduce"
     )
   if getattr(
       getattr(config, "tpu_config", None),

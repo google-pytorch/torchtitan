@@ -18,7 +18,8 @@ Which saves go to host is chosen by name (``compile.scan_offload``):
 * a save region, e.g. ``attention.inner_attention``: the body outputs whose
   op carries that ``remat_region`` label. ``scan_with_remat_policy`` saves it.
 
-Saves not named stay in HBM.
+Saves not named stay in HBM (except on multi-carry scans, which raise if an
+extra carry ``k >= 1`` is saved or if any ``layer_output`` save stays in HBM).
 
 ``cpu_offload.apply_cpu_offload_pass`` can't do this: it reloads before the
 first backward user, which is the backward scan node, so all rows would land
@@ -74,10 +75,40 @@ def _placeholder(body: torch.fx.GraphModule, index: int) -> Node:
     return body.graph.find_nodes(op="placeholder")[index]
 
 
+def _unwrap_views(node: object) -> object:
+    """Peel pure view/alias ops to find the underlying source node."""
+    cur = node
+    seen: set[Node] = set()
+    while isinstance(cur, Node) and cur not in seen and _is_view(cur) and cur.args:
+        seen.add(cur)
+        cur = cur.args[0]
+    return cur
+
+
+def _saved_carry_index(
+    body: torch.fx.GraphModule, node: object, num_carries: int
+) -> int | None:
+    """If ``node`` is ``clone([view*(]placeholder k))`` for ``0 <= k < num_carries``, return ``k``."""
+    if not (
+        isinstance(node, Node)
+        and node.target is torch.ops.aten.clone.default
+        and node.args
+    ):
+        return None
+    src = _unwrap_views(node.args[0])
+    phs = body.graph.find_nodes(op="placeholder")
+    for k in range(min(num_carries, len(phs))):
+        if src is phs[k]:
+            return k
+    return None
+
+
 def _is_saved_carry(body: torch.fx.GraphModule, node: object) -> bool:
     """Whether ``node`` is the saved layer input.
 
     Scan saves a carried input as ``clone(input)``, and the carry is input 0.
+    Match placeholder 0 directly (without unwrapping views) so a saved view-clone
+    of carry 0 (e.g. from microbatch splitting) cannot collide with ``layer_input``.
     """
     return (
         isinstance(node, Node)
@@ -263,9 +294,10 @@ def offload_scan_activations(
 ) -> torch.fx.GraphModule:
     """Move each forward scan's saves named in ``names`` to host, inside the loops.
 
-    Raises if a name matches no save, or if a forward scan saves no carry:
-    asking for the offload and silently not getting it gives a correct run at
-    the wrong memory.
+    Raises if a name matches no save, if a forward scan saves no carry, or if
+    a multi-carry scan saves an extra carry (``k >= 1``) or leaves any
+    ``layer_output`` save in HBM: asking for the offload and silently not
+    getting it gives a correct run at the wrong memory.
     """
     found = dict.fromkeys(names, 0)
     no_carry = []  # Forward scans that save no carry, e.g. one of two segments.
@@ -276,8 +308,52 @@ def offload_scan_activations(
         num_forward_scans += 1
         body = _scan_body(gm, node)
         outs = _outputs(body)
+        num_carries = len(node.args[1])
+        # Log every forward-scan output beyond carries so logs prove exactly
+        # which stacks are saved (offloaded vs resident in HBM), and guard
+        # multi-carry scans (e.g. compile.scan_moe_cross_layer) against saving
+        # extra carry placeholders (k >= 1, such as prev_partial_b) across all
+        # layers (SAVED_CARRY only offloads carry 0).
+        for idx in range(num_carries, len(outs)):
+            o = outs[idx]
+            val = o.meta.get("val") if isinstance(o, Node) else None
+            shape = tuple(val.shape) if isinstance(val, torch.Tensor) else None
+            dtype = val.dtype if isinstance(val, torch.Tensor) else None
+            region = (
+                (o.meta.get("custom") or {}).get(REMAT_REGION)
+                if isinstance(o, Node)
+                else None
+            )
+            carry_k = _saved_carry_index(body, o, num_carries)
+            if num_carries > 1 and carry_k is not None and carry_k >= 1:
+                raise RuntimeError(
+                    f"scan offload: {node.name} saves extra carry "
+                    f"placeholder {carry_k} ({o.name} shape={shape}) at "
+                    f"body output {idx}; ensure '{LAYER_OUTPUT}' is in "
+                    "compile.save_regions so backward does not retain "
+                    "carried intermediates in HBM"
+                )
+            kind = (
+                f"carry[{carry_k}]"
+                if carry_k is not None
+                else (f"region={region}" if region else "other")
+            )
+            logger.info(
+                "scan offload inventory: %s out[%d] %s shape=%s dtype=%s (%s)",
+                node.name,
+                idx,
+                o.name if isinstance(o, Node) else repr(o),
+                shape,
+                dtype,
+                kind,
+            )
+        offloaded_indices: set[int] = set()
         for name in names:
-            saved = [i for i, o in enumerate(outs) if _is_named_save(body, o, name)]
+            saved = [
+                i
+                for i in range(num_carries, len(outs))
+                if _is_named_save(body, outs[i], name)
+            ]
             if name == SAVED_CARRY and len(saved) > 1:
                 raise RuntimeError(f"scan offload: {node.name} saves its carry twice")
             if name == SAVED_CARRY and not saved:
@@ -312,6 +388,26 @@ def offload_scan_activations(
                             )
                             continue
                 _offload_one(gm, node, index, name)
+                offloaded_indices.add(index)
+        if num_carries > 1:
+            unoffloaded = [
+                (idx, outs[idx])
+                for idx in range(num_carries, len(outs))
+                if _is_named_save(body, outs[idx], LAYER_OUTPUT)
+                and idx not in offloaded_indices
+            ]
+            if unoffloaded:
+                details = ", ".join(
+                    f"out[{idx}]={o.name if isinstance(o, Node) else repr(o)}"
+                    for idx, o in unoffloaded
+                )
+                raise RuntimeError(
+                    f"scan offload: multi-carry scan {node.name} leaves "
+                    f"'{LAYER_OUTPUT}' in HBM ({details}); multi-carry scans "
+                    f"must offload '{LAYER_OUTPUT}' to host (check "
+                    "compile.scan_offload, compile.scan_offload_min_bytes, "
+                    "and compile.scan_offload_skip_last_layer_output)"
+                )
     if not num_forward_scans:
         raise RuntimeError(
             "scan offload found no forward scan; it needs "

@@ -1088,6 +1088,14 @@ def _qwen35_moe_397b_4k_ep16_scan() -> TpuGraphTrainer.Config:
   cfg.libtpu_init_flags[
       "xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes"
   ] = "65536"
+  # Keep XLA's automatic SparseCore all-gather offload off. Otherwise the tiny
+  # router scores/ids all-gathers are offloaded to SC0, hold it while waiting
+  # for the router output, and every EP token all-gather queues behind them.
+  # The dual-SparseCore pass still offloads the EP and FSDP all-gathers.
+  # -115 ms/step on 256 chips (2.555 -> 2.440 s).
+  cfg.libtpu_init_flags[
+      "xla_tpu_enable_sparse_core_collective_offload_all_gather"
+  ] = "false"
   return cfg
 
 
@@ -1111,14 +1119,14 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   - #500 (direct-3D GMM and pre-all-gather 3D repack parts only):
     `TT_BF16_DIRECT_3D_GMM`, `TT_BF16_PRE_AG_3D_LAYOUT`.
 
-  Measured on an internal stack with the same settings (12/23), balanced
-  routing:
+  Measured with this recipe (12/28 nightly, libtpu 0.0.55), balanced
+  routing, with `gated_delta.core` saved instead of `gated_delta.in_proj`:
 
-  - 256 chips, with `gated_delta.core` saved instead of
-    `gated_delta.in_proj`: 2.655 s/step, 28.06% MFU, 81.7 GiB peak HBM.
-  - 128 chips (TPU7x-4x4x8): best measured 2.745 s/step, with extra XLA
-    flags that this recipe doesn't set.
-  - Per change, on 256 chips: VPU router score select 2.830 -> 2.655 s/step
+  - 256 chips (TPU7x-4x8x8): 2.440 s/step (2.430 s with one-step-late
+    metric logging), 78.9 GiB peak HBM. MaxText Lineage: 2.475 s/step.
+  - 128 chips (TPU7x-4x4x8): 2.590 s/step without the all-gather offload
+    change (2.630 s with `gated_delta.in_proj`).
+  - Per change, on 256 chips (earlier internal stack): VPU router score select 2.830 -> 2.655 s/step
     (26.30% -> 28.06% MFU; 3.030 -> 2.810 s/step on 128 chips);
     scan_backward_drop_pipeline_ties -135 ms; the three BF16 Ring-of-Experts
     kernels -105 ms (the fused backward gather alone -30 ms);

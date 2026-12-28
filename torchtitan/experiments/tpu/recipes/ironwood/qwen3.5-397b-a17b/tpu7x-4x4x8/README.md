@@ -97,15 +97,16 @@ set in the launch environment win.
 ## Measured numbers
 
 > [!NOTE]
-> Not yet re-measured on `main` plus the PRs above. These numbers come from an
-> internal stack with the same settings (12/23), balanced routing.
+Measured on `main` plus the PRs above (12/28 nightly, libtpu 0.0.55), balanced
+routing, with `gated_delta.core` saved instead of `gated_delta.in_proj`
+(`--compile.save_regions layer_output attention.inner_attention gated_delta.core`):
 
-- **256 chips**, with `gated_delta.core` saved instead of `gated_delta.in_proj`
-  (`--compile.save_regions layer_output attention.inner_attention
-  gated_delta.core`): **2.655 s/step, 28.06% MFU**, 81.7 GiB peak HBM.
-- **128 chips (TPU7x 4x4x8):** best measured 2.745 s/step, with extra XLA flags
-  that this recipe doesn't set.
-- **Per change, on 256 chips:**
+- **256 chips (TPU7x 4x8x8):** **2.440 s/step**, 78.9 GiB peak HBM (2.430 s
+  with one-step-late metric logging). MaxText Lineage: 2.475 s/step.
+  Turning off XLA's automatic SparseCore all-gather offload is -115 ms
+  (2.555 -> 2.440 s).
+- **128 chips (TPU7x 4x4x8):** 2.590 s/step before the all-gather offload change.
+- **Per change, on 256 chips (earlier internal stack):**
   - VPU router score select vs. `Tensor.gather`: 2.830 -> 2.655 s/step
     (26.30% -> 28.06% MFU); 3.030 -> 2.810 s/step on 128 chips.
   - `scan_backward_drop_pipeline_ties`: -135 ms/step.

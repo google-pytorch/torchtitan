@@ -2690,6 +2690,9 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     expected_flags[
         "xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes"
     ] = "65536"
+    expected_flags[
+        "xla_tpu_enable_sparse_core_collective_offload_all_gather"
+    ] = "false"
     self.assertEqual(cfg.libtpu_init_flags, expected_flags)
     experts = [
         e for _, e, _, _ in cfg.model.traverse(TpuGroupedExperts.Config)

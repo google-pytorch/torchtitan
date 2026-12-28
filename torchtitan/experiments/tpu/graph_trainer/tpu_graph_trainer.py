@@ -1821,9 +1821,12 @@ class TpuGraphTrainer(GraphTrainer):
         # The engine builds `loss_fn` from `config.loss`; fill
         # `global_vocab_size` (spmd_types loss-parallel CE under TP) from the
         # final model config first, as TPUTrainer.__init__ does.
+        from torchtitan.experiments.tpu.components.datasets import set_synthetic_vocab_size  # pylint: disable=g-import-not-at-top
         from torchtitan.experiments.tpu.components.loss import set_global_vocab_size  # pylint: disable=g-import-not-at-top
 
         set_global_vocab_size(config.loss, config.model)
+        # `--dataloader.dataset=synthetic` draws ids over the model's vocab.
+        set_synthetic_vocab_size(config.dataloader, config.model)
         # Recipes may set training.max_context_length or the model after
         # construction, past the config's own alignment.
         align_model_context_length(config)

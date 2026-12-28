@@ -9,22 +9,33 @@ keeps that spelling (and the `--dataloader.dataset` /
 `--dataloader.dataset` also selects single-turn chat datasets for fine-tuning
 (`CHAT_DATASETS`), with `--dataloader.dataset_split`,
 `--dataloader.prompt_field` and `--dataloader.response_field`.
+
+`--dataloader.dataset=synthetic` yields uniform random token ids over the
+model's vocab instead of real data, for benchmarking (see
+`SyntheticTokensDatasetConfig`).
 """
 
 import dataclasses
 import logging
 import os
+import sys
 from typing import Any
+
+import grain.python as grain
+import numpy as np
 
 # Imported from the defining submodules rather than the
 # `torchtitan.components.data` package: strict-deps checking cannot tell a
 # package attribute from an unlisted submodule, so the package-level form
 # is reported as an ambiguous import.
 from torchtitan.components.data.dataset import SingleDatasetConfig
+from torchtitan.components.data.dataset import TextSequence
 from torchtitan.components.data.loader import GrainDataLoader
 from torchtitan.components.data.packing import ConcatThenSplitPackingConfig
 from torchtitan.components.data.packing import FirstFitPackingConfig
 from torchtitan.components.data.sources import HuggingFaceRandomAccessSource
+from torchtitan.components.data.types import DatasetBuildContext
+from torchtitan.components.data.types import DatasetIterationPolicy
 from torchtitan.experiments.tpu.components.balanced_packing import (
     BalancedAttentionPackingConfig,
 )
@@ -36,9 +47,15 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "CHAT_DATASETS",
     "FieldsToChat",
+    "SYNTHETIC_DATASET",
+    "SyntheticTokensDatasetConfig",
     "TPUGrainDataLoader",
     "c4_test_dataloader",
+    "set_synthetic_vocab_size",
 ]
+
+SYNTHETIC_DATASET = "synthetic"
+"""`--dataloader.dataset` name of the uniform random token dataset."""
 
 
 def _text_dataset(name: str, dataset_path: str | None) -> SingleDatasetConfig:
@@ -124,6 +141,63 @@ def _is_not_none(sample: Any) -> bool:
   return sample is not None
 
 
+@dataclasses.dataclass(frozen=True)
+class _UniformRandomTokens:
+  """Maps a row index to one microbatch row of uniform random token ids."""
+
+  vocab_size: int
+  num_tokens: int
+  max_context_length: int
+  seed: int
+  dp_rank: int
+
+  def __call__(self, index: int) -> TextSequence:
+    rng = np.random.default_rng((self.seed, self.dp_rank, index))
+    input_ids = rng.integers(0, self.vocab_size, self.num_tokens, dtype=np.int64)
+    labels = rng.integers(0, self.vocab_size, self.num_tokens, dtype=np.int64)
+    return TextSequence(
+        input_ids=input_ids,
+        labels=labels,
+        positions=np.arange(self.num_tokens, dtype=np.int64)
+        % self.max_context_length,
+        padding_mask=np.zeros(self.num_tokens, dtype=bool),
+    )
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
+class SyntheticTokensDatasetConfig:
+  """Uniform random token ids in `[0, vocab_size)`, for benchmarking.
+
+  Each row fills one microbatch, laid out like `ConcatThenSplitPackingConfig`
+  output: `max_context_length`-token sequences with no padding. Inputs and
+  labels are drawn independently from a generator seeded by
+  `(seed, dp_rank, row)`, so every data-parallel rank gets its own
+  deterministic stream. With `fixed_batch`, every microbatch is the same
+  (as in MaxText's synthetic data); otherwise each one is new.
+  """
+
+  vocab_size: int
+  fixed_batch: bool = False
+
+  def build(
+      self,
+      *,
+      context: DatasetBuildContext,
+      dataset_iteration_policy: DatasetIterationPolicy,
+  ) -> grain.MapDataset:
+    rows = _UniformRandomTokens(
+        vocab_size=self.vocab_size,
+        num_tokens=context.num_tokens_per_microbatch,
+        max_context_length=context.max_context_length,
+        seed=dataset_iteration_policy.seed,
+        dp_rank=dataset_iteration_policy.dp_rank,
+    )
+    if self.fixed_batch:
+      return grain.MapDataset.range(1).map(rows).repeat()
+    # Grain treats a `sys.maxsize`-long dataset as infinite.
+    return grain.MapDataset.range(sys.maxsize).map(rows)
+
+
 def _chat_dataset(
     name: str,
     *,
@@ -179,7 +253,8 @@ class TPUGrainDataLoader(GrainDataLoader):
   """GrainDataLoader selecting its dataset by name from the CLI.
 
   `dataset` is a key in `CHAT_DATASETS` (first-fit packed chats, loss on the
-  response only), in upstream `DATASETS` (text), or in the Flux datasets.
+  response only), in upstream `DATASETS` (text), or in the Flux datasets, or
+  `"synthetic"` (`SyntheticTokensDatasetConfig`).
   """
 
   @dataclasses.dataclass(kw_only=True, slots=True)
@@ -196,9 +271,18 @@ class TPUGrainDataLoader(GrainDataLoader):
     """Local window of packed ``max_context_length`` rows for Splash LPT batch balancing (0=off)."""
     balance_attention_microbatches: int = 2
     """Sub-batch splits balanced inside each local batch when ``balance_attention_window > 0``."""
+    synthetic_vocab_size: int | None = None
+    """Synthetic dataset only: token ids are drawn from ``[0, synthetic_vocab_size)``. The TPU trainers default it to the model's ``vocab_size``."""
+    synthetic_fixed_batch: bool = False
+    """Synthetic dataset only: reuse one random microbatch every step (MaxText-style) instead of drawing a new one."""
 
     def __post_init__(self) -> None:
       GrainDataLoader.Config.__post_init__(self)
+      if self.synthetic_vocab_size is not None and self.synthetic_vocab_size <= 0:
+        raise ValueError(
+            "synthetic_vocab_size must be positive, got "
+            f"{self.synthetic_vocab_size}"
+        )
       if self.balance_attention_window < 0:
         raise ValueError(
             "balance_attention_window must be non-negative, got "
@@ -222,7 +306,23 @@ class TPUGrainDataLoader(GrainDataLoader):
             "dataset_split, prompt_field and response_field only apply to chat"
             f" datasets {sorted(CHAT_DATASETS)}; ignored for {config.dataset!r}."
         )
-      if config.dataset in CHAT_DATASETS:
+      if config.dataset == SYNTHETIC_DATASET:
+        if config.balance_attention_window > 0:
+          raise ValueError(
+              "balance_attention_window is not supported for the synthetic "
+              "dataset."
+          )
+        if config.synthetic_vocab_size is None:
+          raise ValueError(
+              f"--dataloader.dataset={SYNTHETIC_DATASET} needs "
+              "--dataloader.synthetic_vocab_size (the TPU trainers set it "
+              "from the model config)."
+          )
+        ds_cfg = SyntheticTokensDatasetConfig(
+            vocab_size=config.synthetic_vocab_size,
+            fixed_batch=config.synthetic_fixed_batch,
+        )
+      elif config.dataset in CHAT_DATASETS:
         if config.balance_attention_window > 0:
           raise ValueError(
               "balance_attention_window is only supported for text datasets in "
@@ -268,6 +368,26 @@ class TPUGrainDataLoader(GrainDataLoader):
         ds_cfg = dataclasses.replace(base_ds, source=src, processor=proc)
       config = dataclasses.replace(config, dataset=ds_cfg)  # pytype: disable=wrong-arg-types
     super().__init__(config, **kwargs)
+
+
+def set_synthetic_vocab_size(dataloader_config: Any, model_config: Any) -> None:
+  """Defaults the synthetic dataset's vocab to the model's `vocab_size`.
+
+  Does nothing unless `dataloader_config` is a `TPUGrainDataLoader.Config`
+  selecting the synthetic dataset with no explicit `synthetic_vocab_size`.
+
+  Args:
+    dataloader_config: The trainer's dataloader config; updated in place.
+    model_config: The final model config.
+  """
+  if (
+      isinstance(dataloader_config, TPUGrainDataLoader.Config)
+      and dataloader_config.dataset == SYNTHETIC_DATASET
+      and dataloader_config.synthetic_vocab_size is None
+  ):
+    dataloader_config.synthetic_vocab_size = getattr(
+        model_config, "vocab_size", None
+    )
 
 
 def c4_test_dataloader(**kwargs: Any) -> TPUGrainDataLoader.Config:

@@ -11,6 +11,18 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def _traces_this_rank() -> bool:
+  """Whether this process traces: its ``RANK`` is in ``TT_JAX_PROFILE_RANKS``.
+
+  ``TT_JAX_PROFILE_RANKS`` is a comma-separated list of global ranks (default
+  ``"0"``). Under expert parallelism the step waits on the most loaded rank of
+  each EP group, so reading collective waits needs several ranks of one group.
+  """
+  rank = int(os.environ.get("RANK", 0))
+  ranks = os.environ.get("TT_JAX_PROFILE_RANKS", "0")
+  return str(rank) in {r.strip() for r in ranks.split(",")}
+
+
 class JaxProfiler:
   """Wrapper for JAX profiler."""
 
@@ -20,8 +32,7 @@ class JaxProfiler:
   def start(self) -> None:
     if not jax:
       return
-    rank = int(os.environ.get("RANK", 0))
-    if rank == 0:
+    if _traces_this_rank():
       # pytype: disable=attribute-error
       # pylint: disable=protected-access
       save_folder = self.prof._config.save_traces_folder
@@ -50,8 +61,7 @@ class JaxProfiler:
 
   def stop(self) -> None:
     if jax:
-      rank = int(os.environ.get("RANK", 0))
-      if rank == 0:
+      if _traces_this_rank():
         logger.info(
             "Stopping JAX profiler at step %d",
             # pytype: disable=attribute-error

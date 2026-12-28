@@ -793,6 +793,16 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
         ("layer_input", ATTENTION_INNER_ATTENTION),
     )
 
+    for fn in (
+        config_registry.deepseek_v32_671b_fsdp_scan_4x8x8_8k_mla_kl_xla,
+        config_registry.deepseek_v32_671b_fsdp_scan_4x8x8_8k_mla_kl_pallas,
+        config_registry.deepseek_v32_671b_proxy_8k_mla_kl_pallas,
+    ):
+      with self.subTest(recipe=fn.__name__):
+        cfg8k = fn()
+        self.assertEqual(cfg8k.training.max_context_length, 8192)
+        self.assertEqual(cfg8k.model.max_context_length, 8192)
+
 
   def test_exact_cossin_rope_gate_under_simple_fsdp_and_compile(self):
     from torchtitan.experiments.tpu.deepseek_v32.model import (  # pylint: disable=g-import-not-at-top

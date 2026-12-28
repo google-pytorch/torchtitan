@@ -1195,6 +1195,9 @@ def _add_v32_pallas_short_ctx(
 
   model_config = cast(DeepSeekV3Model.Config, config.model)
   config.training.max_context_length = seq_len
+  model_config.max_context_length = max(
+      model_config.max_context_length, seq_len
+  )
   for _, rope, _, _ in model_config.traverse(ComplexRoPE.Config):
     rope.max_context_length = max(rope.max_context_length, seq_len)
   indexer_loss = (

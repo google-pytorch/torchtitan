@@ -9,10 +9,11 @@ from dataclasses import dataclass, replace
 
 import spmd_types as spmd
 import torch
-from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor import DTensor, Replicate
 import torch.nn.functional as F
 from torchtitan.config import derive
 from torchtitan.distributed.parallelism_context import ParallelismContext
+from torchtitan.experiments.tpu.utils import unshard_dim0_for_save
 from torchtitan.models.common.attention import QKVLinear
 from torchtitan.config.transform import ModelConfigConverter
 from torchtitan.protocols.module import Module
@@ -81,8 +82,8 @@ def _packed_param_init(
 def _gather_dim0(tensor: torch.Tensor) -> torch.Tensor:
   """Gather only a dim-0 shard, keeping placements on every other dim.
 
-  Hooks split/join on dim 0 only, so ranks slice/join their own shards instead
-  of holding, staging, and reloading the full packed weight on every rank.
+  Load hooks join on dim 0 only, so ranks keep shards on other dims instead
+  of reloading the full packed weight on every rank.
   """
   if not isinstance(tensor, DTensor):
     return tensor
@@ -92,29 +93,6 @@ def _gather_dim0(tensor: torch.Tensor) -> torch.Tensor:
       for p in tensor.placements
   )
   return tensor.redistribute(tensor.device_mesh, placements)
-
-
-def _checkpoint_weight(tensor: torch.Tensor) -> torch.Tensor:
-  """Keep FSDP weights sharded while reordering complete rows per KV group."""
-  if not isinstance(tensor, DTensor) or tensor.ndim != 2:
-    return _gather_dim0(tensor)
-  # ModelWrapper keeps the state dict for the lifetime of the trainer. Avoid
-  # caching a full replica on every rank. Only move a single plain row shard;
-  # retain the existing gather for mixed, strided or uneven layouts.
-  axes = [i for i, p in enumerate(tensor.placements) if not p.is_replicate()]
-  if len(axes) != 1:
-    return _gather_dim0(tensor)
-  axis = axes[0]
-  placement = tensor.placements[axis]
-  if (
-      type(placement) is not Shard
-      or placement.dim != 0
-      or tensor.shape[1] % tensor.device_mesh.size(axis)
-  ):
-    return _gather_dim0(tensor)
-  target = list(tensor.placements)
-  target[axis] = Shard(1)
-  return tensor.redistribute(tensor.device_mesh, target)
 
 
 class TpuPackedQKVLinear(Module):
@@ -250,7 +228,7 @@ class TpuPackedQKVLinear(Module):
       if key not in state_dict:
         continue
       # Re-interleaving requires all Q/K/V rows, but not all input columns.
-      tensor = _checkpoint_weight(state_dict.pop(key))
+      tensor = unshard_dim0_for_save(state_dict.pop(key))
       tail = tensor.shape[1:]
       parts = [
           tensor[:q_end].reshape(

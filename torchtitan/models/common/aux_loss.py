@@ -228,7 +228,7 @@ def _zero_aux_losses(model_parts) -> None:
     AuxLoss.group_acc.clear()
     for part in model_parts:
         for module in part.modules():
-            # MoELoadBalanceAuxLoss deletes its buffer (moe.py:253).
+            # MoELoadBalanceAuxLoss deletes this buffer in its __init__.
             if isinstance(module, AuxLoss) and hasattr(module, "instance_acc"):
                 key = (module.reduce_mesh, module.metric_name)
                 if key not in AuxLoss.group_acc:

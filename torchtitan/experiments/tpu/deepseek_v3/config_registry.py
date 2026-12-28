@@ -888,6 +888,66 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16() -> TpuGraphTrainer.Config:
   return config
 
 
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_fsdp_rs() -> (
+    TpuGraphTrainer.Config
+):
+  """``deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16`` + ``fsdp_rs`` pinning.
+
+  The dense weight-gradient reduce-scatters over all 512 ranks stay
+  reduce-scatters on SparseCore 1 (``dual_sc_collectives.pin_ops`` adds
+  ``"fsdp_rs"``) instead of XLA's synchronous TensorCore tuple all-reduce
+  (wq_a, router) or its own SparseCore placement (the other dense weights).
+  """
+  config = deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16()
+  dual_sc = config.compile.dual_sc_collectives
+  dual_sc.pin_ops = (*dual_sc.pin_ops, "fsdp_rs")
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_s4b0() -> (
+    TpuGraphTrainer.Config
+):
+  """``deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16`` without the Stage 4 tie.
+
+  The 2-microbatch MoE pipeline (mode 3) keeps its other barriers; Stage 4
+  (mb0 combine reduce-scatter || mb1 MoE) has none
+  (``TT_SCAN_MOE_STAGE4_BARRIER=0``, PR #413), so XLA may start mb0's combine
+  reduce-scatter as soon as its inputs are ready.
+  """
+  config = deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16()
+  config.env_vars = tpu_flags.merge_flags(
+      config.env_vars, {"TT_SCAN_MOE_STAGE4_BARRIER": "0"}
+  )
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gsep() -> (
+    TpuGraphTrainer.Config
+):
+  """``deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16`` + small-EP grouping.
+
+  The routing ids / scores all-gathers and the router-score gradient
+  reduce-scatters run inside the SparseCore 0 call of a neighbouring large
+  EP collective (``dual_sc_collectives.group_small_ep_collectives``,
+  PR #400) instead of as separate collectives.
+  """
+  config = deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16()
+  config.compile.dual_sc_collectives.group_small_ep_collectives = True
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_stack1() -> (
+    TpuGraphTrainer.Config
+):
+  """``..._bf16`` with ``fsdp_rs``, no Stage 4 tie, and small-EP grouping."""
+  config = deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_fsdp_rs()
+  config.env_vars = tpu_flags.merge_flags(
+      config.env_vars, {"TT_SCAN_MOE_STAGE4_BARRIER": "0"}
+  )
+  config.compile.dual_sc_collectives.group_small_ep_collectives = True
+  return config
+
+
 def graph_trainer_deepseek_v3_debugmodel_tokamax_no_aux_loss() -> (
     TpuGraphTrainer.Config
 ):

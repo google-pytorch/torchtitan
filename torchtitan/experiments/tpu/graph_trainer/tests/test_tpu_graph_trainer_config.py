@@ -1747,6 +1747,55 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
           (32768, 16777216),
       )
 
+  def test_deepseek_v3_671b_ep16_bf16_port_variants(self) -> None:
+    # Each variant is the bf16 recipe plus its own options and nothing else.
+    registry = deepseek_v3_config_registry
+
+    def assert_is_base(variant):
+      reference = registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16()
+      for field in (
+          "compile",
+          "env_vars",
+          "libtpu_init_flags",
+          "tpu_config",
+          "training",
+          "parallelism",
+          "dataloader",
+          "optim",
+      ):
+        self.assertEqual(
+            getattr(variant, field), getattr(reference, field), field
+        )
+
+    fsdp_rs = registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_fsdp_rs()
+    self.assertEqual(
+        fsdp_rs.compile.dual_sc_collectives.pin_ops,
+        ("ag", "ep_rs", "efsdp_rs", "fsdp_rs"),
+    )
+    fsdp_rs.compile.dual_sc_collectives.pin_ops = ("ag", "ep_rs", "efsdp_rs")
+    assert_is_base(fsdp_rs)
+
+    s4b0 = registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_s4b0()
+    self.assertEqual(s4b0.env_vars["TT_SCAN_MOE_STAGE4_BARRIER"], "0")
+    self.assertEqual(s4b0.env_vars["TT_SCAN_MOE_PIPELINE_BARRIERS"], "2")
+    del s4b0.env_vars["TT_SCAN_MOE_STAGE4_BARRIER"]
+    assert_is_base(s4b0)
+
+    gsep = registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gsep()
+    self.assertTrue(gsep.compile.dual_sc_collectives.group_small_ep_collectives)
+    gsep.compile.dual_sc_collectives.group_small_ep_collectives = False
+    assert_is_base(gsep)
+
+    stack = registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_stack1()
+    dual_sc = stack.compile.dual_sc_collectives
+    self.assertEqual(dual_sc.pin_ops, ("ag", "ep_rs", "efsdp_rs", "fsdp_rs"))
+    self.assertTrue(dual_sc.group_small_ep_collectives)
+    self.assertEqual(stack.env_vars["TT_SCAN_MOE_STAGE4_BARRIER"], "0")
+    dual_sc.pin_ops = ("ag", "ep_rs", "efsdp_rs")
+    dual_sc.group_small_ep_collectives = False
+    del stack.env_vars["TT_SCAN_MOE_STAGE4_BARRIER"]
+    assert_is_base(stack)
+
   def test_deepseek_v3_671b_ep16_bf16_recipe_has_no_fp8(self) -> None:
     config = deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16()
     parent = deepseek_v3_config_registry.deepseek_v3_671b_fsdp_scan_ep16_4x8x8()

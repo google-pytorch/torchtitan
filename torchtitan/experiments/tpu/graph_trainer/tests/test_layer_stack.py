@@ -2490,6 +2490,105 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                             msg=f"period={period} mode={mode} pos={pos} param={k}",
                         )
 
+    def test_mode3_stage4_barrier_and_order_knobs(self):
+        """Mode 3's Stage 4 knobs (PR #413) change the ties, not the math.
+
+        ``TT_SCAN_MOE_STAGE4_BARRIER`` sets Stage 4's barrier count (default:
+        the pipeline's) and ``TT_SCAN_MOE_STAGE4_ORDER=moe_first`` traces mb1's
+        MoE before mb0's combine; outputs and gradients match the unpipelined
+        layers in every setting, and dropping the Stage 4 tie removes forward
+        barriers.
+        """
+        from torchtitan.experiments.tpu.graph_trainer import layer_stack
+
+        block_cls = self._make_generic_moe_block_cls()
+        torch.manual_seed(0)
+        dim = 8
+        for period in (1, 2):
+            templates = [block_cls(dim) for _ in range(period)]
+            layer_param_list = [
+                {k: v.detach().clone().requires_grad_(True) for k, v in t.named_parameters()}
+                for t in templates
+            ]
+            x_ref = torch.randn(TOKENS, dim, requires_grad=True)
+            grad_out = torch.randn(TOKENS, dim)
+            h_ref = x_ref
+            for pos, t in enumerate(templates):
+                h_ref = torch.func.functional_call(t, layer_param_list[pos], (h_ref,))
+            (h_ref * grad_out).sum().backward()
+            ref_grads = [
+                {k: v.grad.clone() for k, v in lp.items()}
+                for lp in layer_param_list
+            ]
+            ref_dx = x_ref.grad.clone()
+            n_fwd = {}
+            for name, knobs in (
+                ("default", {}),
+                ("s4b0", {"TT_SCAN_MOE_STAGE4_BARRIER": "0"}),
+                ("moe_first", {"TT_SCAN_MOE_STAGE4_ORDER": "moe_first"}),
+                (
+                    "moe_first_s4b1",
+                    {
+                        "TT_SCAN_MOE_STAGE4_ORDER": "moe_first",
+                        "TT_SCAN_MOE_STAGE4_BARRIER": "1",
+                    },
+                ),
+            ):
+                calls = []
+                lp_test = [
+                    {k: v.detach().clone().requires_grad_(True) for k, v in lp.items()}
+                    for lp in layer_param_list
+                ]
+                x_test = x_ref.detach().clone().requires_grad_(True)
+                env = {
+                    "TT_SCAN_MOE_PIPELINE": "3",
+                    "TT_SCAN_MOE_PIPELINE_BARRIERS": "2",
+                    **knobs,
+                }
+                with (
+                    set_unflatten_seq_len(SEQ_LEN),
+                    patch.dict(os.environ, env),
+                    patch.object(
+                        layer_stack, "_can_emit_tpu_barrier", return_value=True
+                    ),
+                    TestPipelineBarrierDispatch._recording_barrier(calls),
+                ):
+                    for knob in (
+                        "TT_SCAN_MOE_STAGE4_BARRIER",
+                        "TT_SCAN_MOE_STAGE4_ORDER",
+                    ):
+                        if knob not in knobs:
+                            os.environ.pop(knob, None)
+                    plan = layer_stack._prepare_moe_pipeline(templates, x_test, ())
+                    self.assertIsNotNone(plan)
+                    h_test = layer_stack._run_moe_pipelined_layers(
+                        x_test,
+                        (),
+                        templates,
+                        lambda pos: lp_test[pos],
+                        plan,
+                        save_outputs=False,
+                    )
+                    n_fwd[name] = len(calls)
+                    (h_test * grad_out).sum().backward()
+                msg = f"period={period} {name}"
+                torch.testing.assert_close(h_test, h_ref, rtol=1e-5, atol=1e-5, msg=msg)
+                torch.testing.assert_close(
+                    x_test.grad, ref_dx, rtol=1e-5, atol=1e-5, msg=msg
+                )
+                for pos in range(period):
+                    for k in lp_test[pos]:
+                        torch.testing.assert_close(
+                            lp_test[pos][k].grad,
+                            ref_grads[pos][k],
+                            rtol=1e-5,
+                            atol=1e-5,
+                            msg=f"{msg} pos={pos} param={k}",
+                        )
+            self.assertLess(n_fwd["s4b0"], n_fwd["default"])
+            self.assertEqual(n_fwd["moe_first"], n_fwd["default"])
+            self.assertEqual(n_fwd["moe_first_s4b1"], n_fwd["default"])
+
     @staticmethod
     def _padding_mask() -> torch.Tensor:
         """Padding at the end of each of the two sequences, of different length."""

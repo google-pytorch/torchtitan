@@ -403,6 +403,22 @@ def _prefetch_in_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
     """Rewrites one backward scan; returns how many gathers became carries."""
     body_attr, init, xs, additional = scan.args[:4]
     body: fx.GraphModule = getattr(gm, body_attr.target)
+    # The rewrite adds inputs to the body; another scan of the same body would
+    # not pass them.
+    scans_of_body = [
+        n
+        for n in gm.graph.find_nodes(op="call_function", target=_SCAN)
+        if n.args[0].target == body_attr.target
+    ]
+    if len(scans_of_body) > 1:
+        logger.warning(
+            "[scan_bwd_weight_prefetch] %s: skipped, its body %s is shared by "
+            "%d scans",
+            scan.name,
+            body_attr.target,
+            len(scans_of_body),
+        )
+        return 0
     placeholders = body.graph.find_nodes(op="placeholder")
     n_init = len(init)
     row = placeholders[n_init]

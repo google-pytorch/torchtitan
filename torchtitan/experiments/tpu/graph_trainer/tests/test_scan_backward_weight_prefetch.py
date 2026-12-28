@@ -324,6 +324,23 @@ class ScanBackwardWeightPrefetchTest(absltest.TestCase):
     self.assertLen(first_gathers, 3)
     self.assertLen(prefetches, 3)
 
+  def test_skips_a_body_shared_by_two_scans(self):
+    # New carries for one scan only would leave the other scan passing too
+    # few inputs to the shared body.
+    traced, _, bwd = _trace()
+    with traced.gm.graph.inserting_after(bwd):
+      twin = traced.gm.graph.node_copy(bwd)
+    body_gm, placeholders, _ = _body(bwd)
+    n_init = len(bwd.args[1])
+
+    with self.assertRaisesRegex(ValueError, "no backward scan"):
+      apply_scan_backward_weight_prefetch(traced.gm)
+
+    for scan in (bwd, twin):
+      self.assertLen(scan.args[1], n_init)
+    self.assertEqual(body_gm.graph.find_nodes(op="placeholder"), placeholders)
+    self.assertLen(_weight_gathers_in_body(bwd), 2)
+
   def test_raises_without_a_weight_gather(self):
     # Unsharded weights: the body has only the activation gather.
     traced, _, bwd = _trace(sharded=False)

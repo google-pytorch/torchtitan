@@ -148,6 +148,7 @@ def _validate_and_normalize_fwd_inputs(
     *,
     topk: int,
     k_segment_ids: jax.Array | None,
+    q_segment_ids_hi: jax.Array | None = None,
     q_positions: jax.Array | None,
     k_positions: jax.Array | None,
     k_scale: jax.Array | None,
@@ -158,6 +159,7 @@ def _validate_and_normalize_fwd_inputs(
     jax.Array,
     jax.Array,
     jax.Array,
+    jax.Array | None,
     jax.Array,
     jax.Array,
     jax.Array | None,
@@ -190,6 +192,15 @@ def _validate_and_normalize_fwd_inputs(
           f"Expected k_segment_ids shape {(b, s)}, got {k_segment_ids.shape}."
       )
     k_seg = k_segment_ids
+  if q_segment_ids_hi is None:
+    q_seg_hi = None
+  else:
+    if q_segment_ids_hi.shape != (b, t):
+      raise ValueError(
+          f"Expected q_segment_ids_hi shape {(b, t)}, got "
+          f"{q_segment_ids_hi.shape}."
+      )
+    q_seg_hi = q_segment_ids_hi.astype(jnp.int32)
 
   has_custom_pos = (q_positions is not None) or (k_positions is not None)
   if q_positions is None:
@@ -235,6 +246,7 @@ def _validate_and_normalize_fwd_inputs(
       w_in,
       segment_ids.astype(jnp.int32),
       k_seg.astype(jnp.int32),
+      q_seg_hi,
       q_pos,
       k_pos,
       k_sc_in,
@@ -827,6 +839,7 @@ def indexer_topk_fwd_chunked_pallas(
       w_in,
       q_seg,
       k_seg,
+      q_seg_hi,
       q_pos,
       k_pos,
       k_sc_in,
@@ -838,6 +851,7 @@ def indexer_topk_fwd_chunked_pallas(
       segment_ids,
       topk=topk,
       k_segment_ids=k_segment_ids,
+      q_segment_ids_hi=q_segment_ids_hi,
       q_positions=q_positions,
       k_positions=k_positions,
       k_scale=k_scale,
@@ -895,8 +909,8 @@ def indexer_topk_fwd_chunked_pallas(
   seg_q_chunks = q_seg.reshape(b * n_qc, qc, 1)
   seg_q_hi_chunks = (
       None
-      if q_segment_ids_hi is None
-      else q_segment_ids_hi.astype(jnp.int32).reshape(b * n_qc, qc, 1)
+      if q_seg_hi is None
+      else q_seg_hi.reshape(b * n_qc, qc, 1)
   )
   pos_q_chunks = q_pos.reshape(b * n_qc, qc, 1)
 
@@ -1091,6 +1105,7 @@ def _indexer_topk_fwd_kernel(
     idx_vmem_ref,   # [max_tiles, bq, 128] i32
     d_vmem_ref,     # [max_tiles, bq, 128] i32
     *,
+    seg_q_hi_ref=None,  # optional [bq, 1] i32 (block-shared multi-doc upper seg)
     seq_len_k: int,
     h_idx: int,
     h_chunk: int,
@@ -1101,6 +1116,7 @@ def _indexer_topk_fwd_kernel(
     causal: bool,
     has_custom_pos: bool,
     has_k_scale: bool,
+    has_seg_q_hi: bool = False,
     return_scores: bool,
 ) -> None:
   """Computes causal+doc scores in VMEM, exact radix top-k, and ascending compact."""
@@ -1123,8 +1139,9 @@ def _indexer_topk_fwd_kernel(
   w_blk = w_ref[...]          # [h_idx * bq, 1]
   seg_q = seg_q_ref[...]      # [bq, 1]
   pos_q = pos_q_ref[...]      # [bq, 1]
+  seg_q_hi = seg_q_hi_ref[...] if has_seg_q_hi else seg_q
   seg_q_min = jnp.min(seg_q)
-  seg_q_max = jnp.max(seg_q)
+  seg_q_max = jnp.max(seg_q_hi)
   pos_q_max = jnp.max(pos_q)
 
   lane_iota = lax.broadcasted_iota(jnp.int32, (bq, LANES), 1)
@@ -1172,9 +1189,17 @@ def _indexer_topk_fwd_kernel(
         pltpu.sync_copy(k_scale_hbm_ref.at[b_i, kj, :, :], k_scale_vmem_ref)
         score_tile = score_tile * k_scale_vmem_ref[...]
 
-      valid = seg_q == seg_k
+      if has_seg_q_hi:
+        valid = (seg_k >= seg_q) & (seg_k <= seg_q_hi)
+      else:
+        valid = seg_q == seg_k
       if causal:
         valid = valid & (pos_q >= pos_k)
+      if has_seg_q_hi:
+        boost = valid & (seg_q_hi > seg_q) & (seg_k > seg_q)
+        score_tile = jnp.where(
+            boost, jnp.float32(jnp.finfo(jnp.float32).max), score_tile
+        )
       ord_kv = _f32_to_ord_i32(score_tile, valid)
       for sub_t in range(tiles_per_kv):
         ord_vmem_ref[kj * tiles_per_kv + sub_t] = ord_kv[
@@ -1446,6 +1471,7 @@ def _indexer_topk_fwd_tc_pallas(
     w_in: jax.Array,
     q_seg: jax.Array,
     k_seg: jax.Array,
+    q_seg_hi: jax.Array | None,
     q_pos: jax.Array,
     k_pos: jax.Array,
     k_sc_in: jax.Array | None,
@@ -1504,24 +1530,33 @@ def _indexer_topk_fwd_tc_pallas(
   else:
     k_sc_blk = jnp.ones((b, n_kv_blocks, 1, bkv), dtype=jnp.float32)
 
+  has_seg_q_hi = q_seg_hi is not None
   score_out_width = k_store if return_scores else LANES
+  in_specs: list[Any] = [
+      pl.BlockSpec(
+          (None, None, h_idx * bq, d_idx), lambda bi, qi, *_: (bi, qi, 0, 0)
+      ),
+      pl.BlockSpec(
+          (None, None, h_idx * bq, 1), lambda bi, qi, *_: (bi, qi, 0, 0)
+      ),
+      pl.BlockSpec((None, None, bq, 1), lambda bi, qi, *_: (bi, qi, 0, 0)),
+      pl.BlockSpec((None, None, bq, 1), lambda bi, qi, *_: (bi, qi, 0, 0)),
+      pl.BlockSpec(memory_space=pl.ANY),
+      pl.BlockSpec(memory_space=pl.ANY),
+      pl.BlockSpec(memory_space=pl.ANY),
+      pl.BlockSpec(memory_space=pl.ANY),
+  ]
+  extra_inputs: list[jax.Array] = []
+  if has_seg_q_hi:
+    assert q_seg_hi is not None
+    in_specs.append(
+        pl.BlockSpec((None, None, bq, 1), lambda bi, qi, *_: (bi, qi, 0, 0))
+    )
+    extra_inputs.append(q_seg_hi.reshape(b, n_q_blocks, bq, 1))
   grid_spec = pltpu.PrefetchScalarGridSpec(
       num_scalar_prefetch=3,
       grid=(b, n_q_blocks),
-      in_specs=[
-          pl.BlockSpec(
-              (None, None, h_idx * bq, d_idx), lambda bi, qi, *_: (bi, qi, 0, 0)
-          ),
-          pl.BlockSpec(
-              (None, None, h_idx * bq, 1), lambda bi, qi, *_: (bi, qi, 0, 0)
-          ),
-          pl.BlockSpec((None, None, bq, 1), lambda bi, qi, *_: (bi, qi, 0, 0)),
-          pl.BlockSpec((None, None, bq, 1), lambda bi, qi, *_: (bi, qi, 0, 0)),
-          pl.BlockSpec(memory_space=pl.ANY),
-          pl.BlockSpec(memory_space=pl.ANY),
-          pl.BlockSpec(memory_space=pl.ANY),
-          pl.BlockSpec(memory_space=pl.ANY),
-      ],
+      in_specs=in_specs,
       out_specs=[
           pl.BlockSpec(
               (None, None, bq, k_store), lambda bi, qi, *_: (bi, qi, 0, 0)
@@ -1543,29 +1578,38 @@ def _indexer_topk_fwd_tc_pallas(
       ],
   )
 
-  def _kern(
-      k_seg_min_ref,
-      k_seg_max_ref,
-      k_pos_min_ref,
-      q_ref,
-      w_ref,
-      seg_q_ref,
-      pos_q_ref,
-      k_hbm_ref,
-      seg_k_hbm_ref,
-      pos_k_hbm_ref,
-      k_scale_hbm_ref,
-      out_idx_ref,
-      out_lse_ref,
-      out_score_ref,
-      k_vmem_ref,
-      seg_k_vmem_ref,
-      pos_k_vmem_ref,
-      k_scale_vmem_ref,
-      ord_vmem_ref,
-      idx_vmem_ref,
-      d_vmem_ref,
-  ) -> None:
+  def _kern(*refs) -> None:
+    (
+        k_seg_min_ref,
+        k_seg_max_ref,
+        k_pos_min_ref,
+        q_ref,
+        w_ref,
+        seg_q_ref,
+        pos_q_ref,
+        k_hbm_ref,
+        seg_k_hbm_ref,
+        pos_k_hbm_ref,
+        k_scale_hbm_ref,
+        *rest_refs,
+    ) = refs
+    if has_seg_q_hi:
+      seg_q_hi_ref, *tail_refs = rest_refs
+    else:
+      seg_q_hi_ref = None
+      tail_refs = rest_refs
+    (
+        out_idx_ref,
+        out_lse_ref,
+        out_score_ref,
+        k_vmem_ref,
+        seg_k_vmem_ref,
+        pos_k_vmem_ref,
+        k_scale_vmem_ref,
+        ord_vmem_ref,
+        idx_vmem_ref,
+        d_vmem_ref,
+    ) = tail_refs
     _indexer_topk_fwd_kernel(
         q_ref,
         w_ref,
@@ -1588,6 +1632,7 @@ def _indexer_topk_fwd_tc_pallas(
         ord_vmem_ref,
         idx_vmem_ref,
         d_vmem_ref,
+        seg_q_hi_ref=seg_q_hi_ref,
         seq_len_k=s,
         h_idx=h_idx,
         h_chunk=hc,
@@ -1598,6 +1643,7 @@ def _indexer_topk_fwd_tc_pallas(
         causal=causal,
         has_custom_pos=has_custom_pos,
         has_k_scale=has_k_scale,
+        has_seg_q_hi=has_seg_q_hi,
         return_scores=return_scores,
     )
 
@@ -1635,6 +1681,7 @@ def _indexer_topk_fwd_tc_pallas(
       seg_k_blk,
       pos_k_blk,
       k_sc_blk,
+      *extra_inputs,
   )
 
   topk_indices = out_idx.reshape(b, t, k_store)[:, :, :topk]
@@ -1686,6 +1733,7 @@ def indexer_topk_fwd_pallas(
         segment_ids,
         topk=topk,
         k_segment_ids=k_segment_ids,
+        q_segment_ids_hi=q_segment_ids_hi,
         q_positions=q_positions,
         k_positions=k_positions,
         k_scale=k_scale,
@@ -1707,6 +1755,7 @@ def indexer_topk_fwd_pallas(
       w_in,
       q_seg,
       k_seg,
+      q_seg_hi,
       q_pos,
       k_pos,
       k_sc_in,
@@ -1718,6 +1767,7 @@ def indexer_topk_fwd_pallas(
       segment_ids,
       topk=topk,
       k_segment_ids=k_segment_ids,
+      q_segment_ids_hi=q_segment_ids_hi,
       q_positions=q_positions,
       k_positions=k_positions,
       k_scale=k_scale,
@@ -1729,6 +1779,7 @@ def indexer_topk_fwd_pallas(
       w_in,
       q_seg,
       k_seg,
+      q_seg_hi,
       q_pos,
       k_pos,
       k_sc_in,

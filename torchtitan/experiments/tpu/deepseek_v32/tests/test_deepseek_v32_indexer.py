@@ -878,8 +878,24 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
         self.assertNotIsInstance(attn.wkv_b, Float8Linear.Config)
         self.assertNotIsInstance(attn.indexer.wq_b, Float8Linear.Config)
         self.assertNotIsInstance(cfg.model.lm_head, Float8Linear.Config)
+        self.assertEqual(
+            cfg.model.max_context_length, cfg.training.max_context_length
+        )
         validate_tpu_context_parallel(cfg.model, cfg.parallelism)
 
+    # Non-scan 32K/128K Absorbed CP recipes also sync model.max_context_length.
+    for fn, exp_seq in (
+        (config_registry.deepseek_v32_671b_proxy_32k_cp8_absorbed, 32768),
+        (config_registry.deepseek_v32_671b_proxy_32k_cp8_bshare4, 32768),
+        (config_registry.deepseek_v32_671b_fsdp_4x8x8_32k_cp8_absorbed, 32768),
+        (config_registry.deepseek_v32_671b_fsdp_4x8x8_32k_cp8_bshare4, 32768),
+        (config_registry.deepseek_v32_671b_fsdp_4x8x8_128k_cp8_absorbed, 131072),
+        (config_registry.deepseek_v32_671b_fsdp_4x8x8_128k_cp8_bshare8, 131072),
+    ):
+      with self.subTest(recipe=fn.__name__):
+        cfg_long = fn()
+        self.assertEqual(cfg_long.training.max_context_length, exp_seq)
+        self.assertEqual(cfg_long.model.max_context_length, exp_seq)
 
     for fn in (
         config_registry.deepseek_v32_671b_fsdp_scan_4x8x8_8k_mla_kl_xla,
@@ -1593,6 +1609,137 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
             [()],
             f"block_size={block_size}: SparseMLA must run outside ATTENTION_INDEXER_MASK",
         )
+
+  def test_topk_mask_handles_seq_len_le_topk(self):
+    """Indexer.topk_mask returns broadcasted allowed mask without error when S <= topk."""
+    for threshold_search in ("sort", "bits"):
+      indexer = dataclasses.replace(
+          self.attention_config.indexer,
+          topk=64,
+          threshold_search=threshold_search,
+      ).build()
+      for seq_len in (32, 64):
+        with self.subTest(threshold_search=threshold_search, seq_len=seq_len):
+          score = torch.randn(2, seq_len, seq_len)
+          allowed = allowed_keys(seq_len, None, score.device)  # (1, S, S)
+          mask = indexer.topk_mask(score, allowed)
+          self.assertEqual(mask.shape, (2, seq_len, seq_len))
+          self.assertEqual(mask.dtype, torch.bool)
+          torch.testing.assert_close(mask, allowed.expand_as(score))
+
+  def test_absorbed_short_sequence_runs_as_dense_v3_without_indexer(self):
+    """Absorbed SparseMLA skips indexer and matches dense V3 when full_seq <= topk."""
+    import warnings  # pylint: disable=g-import-not-at-top
+    from unittest import mock  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.deepseek_v32 import model as v32_model  # pylint: disable=g-import-not-at-top
+    from torchtitan.models.common.attention import (  # pylint: disable=g-import-not-at-top
+        segment_ids_from_positions,
+    )
+
+    torch.manual_seed(23)
+    loss_cfg = IndexerLoss.Config(coeff=1e-2, sparse=True, log_metric=False)
+    for block_size in (1, 4):
+      for seq_len, topk in ((32, 64), (32, 32)):
+        for packed in (False, True):
+          with self.subTest(
+              block_size=block_size, seq_len=seq_len, topk=topk, packed=packed
+          ):
+            abs_cfg = self._absorbed_attention_config(
+                topk=topk,
+                indexer_loss=loss_cfg,
+                index_share_block_size=block_size,
+            )
+            ref_cfg = dataclasses.replace(
+                abs_cfg, sparse_attention="reference", index_share_block_size=1
+            )
+            abs_mod = _build(abs_cfg)
+            ref_mod = _build(ref_cfg)
+            ref_mod.load_state_dict(abs_mod.state_dict())
+
+            x = torch.randn(seq_len, abs_mod.dim)
+            positions = (
+                torch.cat([torch.arange(16), torch.arange(16)])
+                if packed
+                else torch.arange(seq_len)
+            )
+            grad_out = torch.randn(seq_len, abs_mod.dim)
+            AuxLoss.set_step_denominator(torch.tensor(float(seq_len)))
+            self.addCleanup(AuxLoss.set_step_denominator, None)
+
+            x_ref = x.clone().requires_grad_(True)
+            if packed:
+              # Reference dense V3 MLA with exact packed-document masking
+              # (plain CPU SDPA ignores positions when attention_masks=None).
+              q_lat_ref = ref_mod.q_norm(ref_mod.wq_a(x_ref))
+              q_ref, k_ref, v_ref = ref_mod._project_qkv(
+                  x_ref, q_lat_ref, positions
+              )
+              seg_ref = segment_ids_from_positions(positions).reshape(1, seq_len)
+              mask_ref = allowed_keys(seq_len, seg_ref, x_ref.device)
+              out_ref = masked_attention(
+                  q_ref.unsqueeze(0),
+                  k_ref.unsqueeze(0),
+                  v_ref.unsqueeze(0),
+                  mask_ref,
+                  ref_mod.softmax_scale,
+              )
+              y_ref = ref_mod.wo(out_ref.contiguous().view(seq_len, -1))
+            else:
+              with warnings.catch_warnings(record=True):
+                warnings.simplefilter("always")
+                y_ref = ref_mod(x_ref, None, positions=positions)
+            y_ref.backward(grad_out)
+
+            x_abs = x.clone().requires_grad_(True)
+            with (
+                warnings.catch_warnings(record=True) as caught,
+                mock.patch.object(
+                    abs_mod.indexer,
+                    "forward",
+                    side_effect=AssertionError(
+                        "indexer must not run when seq_len <= topk"
+                    ),
+                ),
+            ):
+              warnings.simplefilter("always")
+              y_abs = abs_mod(x_abs, None, positions=positions)
+            self.assertTrue(
+                any("no indexer" in str(w.message) for w in caught),
+                f"expected dense-V3 warning, got {[str(w.message) for w in caught]}",
+            )
+            y_abs.backward(grad_out)
+
+            torch.testing.assert_close(y_abs, y_ref, atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(
+                x_abs.grad, x_ref.grad, atol=1e-4, rtol=1e-4
+            )
+            for name, p in abs_mod.indexer.named_parameters():
+              self.assertIsNotNone(p.grad, f"missing zero grad for indexer.{name}")
+              self.assertEqual(p.grad.abs().max().item(), 0.0, name)
+
+            # Simulated TPU path with save_output_fp8=True also falls back to
+            # dense absorbed MLA without invoking Pallas or skipping RoPE/w_uv.
+            fp8_cfg = dataclasses.replace(abs_cfg, save_output_fp8=True)
+            fp8_mod = _build(fp8_cfg)
+            fp8_mod.load_state_dict(abs_mod.state_dict())
+            with (
+                warnings.catch_warnings(record=True),
+                mock.patch.object(
+                    v32_model, "_use_tpu_pallas_ops", return_value=True
+                ),
+                mock.patch.object(
+                    fp8_mod.indexer,
+                    "forward",
+                    side_effect=AssertionError(
+                        "indexer must not run when seq_len <= topk"
+                    ),
+                ),
+            ):
+              warnings.simplefilter("always")
+              y_tpu_sim = fp8_mod(x.clone(), None, positions=positions)
+            torch.testing.assert_close(
+                y_tpu_sim, y_ref.detach(), atol=1e-4, rtol=1e-4
+            )
 
 
 if __name__ == "__main__":

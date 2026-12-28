@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -19,6 +20,7 @@ def _ref_indexer_topk(
     *,
     topk: int,
     k_seg: np.ndarray | None = None,
+    q_seg_hi: np.ndarray | None = None,
     q_pos: np.ndarray | None = None,
     k_pos: np.ndarray | None = None,
     causal: bool = True,
@@ -40,9 +42,21 @@ def _ref_indexer_topk(
   logits = np.einsum("bthd,bsd->bths", q.astype(np.float32), k.astype(np.float32))
   scores = np.sum(np.maximum(logits, 0.0) * w.astype(np.float32)[..., None], axis=2)
   scores = np.where(scores == 0.0, 0.0, scores)
-  valid = q_seg[:, :, None] == k_seg_arr[:, None, :]
+  if q_seg_hi is not None:
+    valid = (k_seg_arr[:, None, :] >= q_seg[:, :, None]) & (
+        k_seg_arr[:, None, :] <= q_seg_hi[:, :, None]
+    )
+  else:
+    valid = q_seg[:, :, None] == k_seg_arr[:, None, :]
   if causal:
     valid = valid & (q_pos_arr[:, :, None] >= k_pos_arr[:, None, :])
+  if q_seg_hi is not None:
+    boost = (
+        valid
+        & (q_seg_hi[:, :, None] > q_seg[:, :, None])
+        & (k_seg_arr[:, None, :] > q_seg[:, :, None])
+    )
+    scores = np.where(boost, np.finfo(np.float32).max, scores)
 
   out_idx = np.full((b, t, topk), -1, dtype=np.int32)
   out_lse = np.full((b, t), -np.inf, dtype=np.float32)
@@ -297,6 +311,163 @@ class LightningIndexerPallasTest(unittest.TestCase):
     )
     np.testing.assert_array_equal(np.asarray(idx_f128), np.asarray(idx_f64))
     np.testing.assert_allclose(np.asarray(lse_f128), np.asarray(lse_f64), atol=1e-5, rtol=1e-5)
+
+  def test_q_segment_ids_hi_tc_fallback_and_sc_dispatch(self):
+    """indexer_topk_fwd_pallas honors q_segment_ids_hi on both TC and SC branches."""
+    rng = np.random.default_rng(101)
+    b, t, s, h_idx, d_idx, topk = 2, 64, 256, 4, 128, 32
+    q = rng.standard_normal((b, t, h_idx, d_idx)).astype(np.float32) * 0.25
+    k = rng.standard_normal((b, s, d_idx)).astype(np.float32) * 0.25
+    w = rng.standard_normal((b, t, h_idx)).astype(np.float32) * 0.3
+    k_seg = np.zeros((b, s), dtype=np.int32)
+    k_seg[0, 50:140] = 1
+    k_seg[0, 140:] = 2
+    k_seg[1, 80:190] = 1
+    k_seg[1, 190:] = 2
+    # Simulate 4-token pooled query blocks spanning multi-doc boundaries.
+    q_seg_lo = k_seg.reshape(b, t, 4).min(axis=-1)
+    q_seg_hi = k_seg.reshape(b, t, 4).max(axis=-1)
+    q_pos = np.broadcast_to(
+        (np.arange(t, dtype=np.int32) * 4 + 3)[None, :], (b, t)
+    ).copy()
+    k_pos = np.broadcast_to(np.arange(s, dtype=np.int32)[None, :], (b, s)).copy()
+
+    ref_idx, ref_lse, ref_sc = _ref_indexer_topk(
+        q,
+        k,
+        w,
+        q_seg_lo,
+        topk=topk,
+        k_seg=k_seg,
+        q_seg_hi=q_seg_hi,
+        q_pos=q_pos,
+        k_pos=k_pos,
+    )
+    idx_ch, lse_ch, sc_ch = indexer_pallas.indexer_topk_fwd_chunked_pallas(
+        jnp.asarray(q),
+        jnp.asarray(k),
+        jnp.asarray(w),
+        jnp.asarray(q_seg_lo),
+        topk=topk,
+        k_segment_ids=jnp.asarray(k_seg),
+        q_segment_ids_hi=jnp.asarray(q_seg_hi),
+        q_positions=jnp.asarray(q_pos),
+        k_positions=jnp.asarray(k_pos),
+        block_q=32,
+        block_kv=128,
+        return_scores=True,
+        use_sc_topk=False,
+        interpret=True,
+    )
+    idx_tc, lse_tc, sc_tc = indexer_pallas.indexer_topk_fwd_pallas(
+        jnp.asarray(q),
+        jnp.asarray(k),
+        jnp.asarray(w),
+        jnp.asarray(q_seg_lo),
+        topk=topk,
+        k_segment_ids=jnp.asarray(k_seg),
+        q_segment_ids_hi=jnp.asarray(q_seg_hi),
+        q_positions=jnp.asarray(q_pos),
+        k_positions=jnp.asarray(k_pos),
+        block_q=32,
+        block_kv=128,
+        h_chunk=4,
+        return_scores=True,
+        use_sparse_core=False,
+        interpret=True,
+    )
+    idx_no_hi, _ = indexer_pallas.indexer_topk_fwd_pallas(
+        jnp.asarray(q),
+        jnp.asarray(k),
+        jnp.asarray(w),
+        jnp.asarray(q_seg_lo),
+        topk=topk,
+        k_segment_ids=jnp.asarray(k_seg),
+        q_segment_ids_hi=None,
+        q_positions=jnp.asarray(q_pos),
+        k_positions=jnp.asarray(k_pos),
+        block_q=32,
+        block_kv=128,
+        h_chunk=4,
+        use_sparse_core=False,
+        interpret=True,
+    )
+    # Boundary rows must differ when q_segment_ids_hi is provided vs omitted.
+    self.assertFalse(np.array_equal(np.asarray(idx_tc), np.asarray(idx_no_hi)))
+    np.testing.assert_array_equal(np.asarray(idx_ch), ref_idx)
+    np.testing.assert_array_equal(np.asarray(idx_tc), ref_idx)
+    np.testing.assert_array_equal(np.asarray(idx_tc), np.asarray(idx_ch))
+    np.testing.assert_allclose(np.asarray(lse_tc), ref_lse, atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(np.asarray(lse_ch), ref_lse, atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(
+        np.where(ref_idx >= 0, np.asarray(sc_tc), 0.0),
+        np.where(ref_idx >= 0, ref_sc, 0.0),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    np.testing.assert_allclose(
+        np.where(ref_idx >= 0, np.asarray(sc_ch), 0.0),
+        np.where(ref_idx >= 0, ref_sc, 0.0),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+    # SC chunked dispatch branch must forward q_segment_ids_hi intact.
+    captured_kwargs = {}
+
+    def _fake_chunked(*args, **kwargs):
+      del args
+      captured_kwargs.update(kwargs)
+      return idx_ch, lse_ch
+
+    q_hi_arr = jnp.asarray(q_seg_hi)
+    with (
+        mock.patch.object(indexer_pallas, "_can_use_sc_topk", return_value=True),
+        mock.patch.object(
+            indexer_pallas, "indexer_topk_fwd_chunked_pallas", _fake_chunked
+        ),
+    ):
+      indexer_pallas.indexer_topk_fwd_pallas(
+          jnp.asarray(q),
+          jnp.asarray(k),
+          jnp.asarray(w),
+          jnp.asarray(q_seg_lo),
+          topk=topk,
+          k_segment_ids=jnp.asarray(k_seg),
+          q_segment_ids_hi=q_hi_arr,
+          q_positions=jnp.asarray(q_pos),
+          k_positions=jnp.asarray(k_pos),
+      )
+    self.assertIs(captured_kwargs.get("q_segment_ids_hi"), q_hi_arr)
+
+    # Shape validation on q_segment_ids_hi for both entrypoints.
+    bad_hi = jnp.zeros((b, t + 1), dtype=jnp.int32)
+    for fn in (
+        lambda: indexer_pallas.indexer_topk_fwd_pallas(
+            jnp.asarray(q),
+            jnp.asarray(k),
+            jnp.asarray(w),
+            jnp.asarray(q_seg_lo),
+            topk=topk,
+            k_segment_ids=jnp.asarray(k_seg),
+            q_segment_ids_hi=bad_hi,
+            use_sparse_core=False,
+            interpret=True,
+        ),
+        lambda: indexer_pallas.indexer_topk_fwd_chunked_pallas(
+            jnp.asarray(q),
+            jnp.asarray(k),
+            jnp.asarray(w),
+            jnp.asarray(q_seg_lo),
+            topk=topk,
+            k_segment_ids=jnp.asarray(k_seg),
+            q_segment_ids_hi=bad_hi,
+            use_sc_topk=False,
+            interpret=True,
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, "q_segment_ids_hi"):
+        fn()
 
   def test_custom_op_registration(self):
     """Verifies PyTorch custom ops are registered under the expected names."""

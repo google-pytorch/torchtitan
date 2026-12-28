@@ -397,7 +397,11 @@ def _deepseek_v3_671b_fsdp(
   _with_tpu_kernels(base)
   base.training.max_context_length = seq_len
   assert base.model is not None
-  for _, rope, _, _ in base.model.traverse(ComplexRoPE.Config):
+  model_config = cast(DeepSeekV3Model.Config, base.model)
+  model_config.max_context_length = max(
+      model_config.max_context_length, seq_len
+  )
+  for _, rope, _, _ in model_config.traverse(ComplexRoPE.Config):
     rope.max_context_length = max(rope.max_context_length, seq_len)
   _enable_pallas_cross_entropy(base)
   base.parallelism = ParallelismConfig(
@@ -407,7 +411,6 @@ def _deepseek_v3_671b_fsdp(
       expert_parallel_degree=1,
       fsdp_reshard_after_forward="always",
   )
-  model_config = cast(DeepSeekV3Model.Config, base.model)
   # 671B's layers 0-2 are dense, 3-60 MoE: keep the last dense layers and the
   # first MoE layers.
   first_layer = _NUM_DENSE_LAYERS_671B - num_dense_layers
@@ -1811,6 +1814,9 @@ def _enable_v32_absorbed_cp(
   assert config.model is not None
   model_config = cast(DeepSeekV3Model.Config, config.model)
   seq_len = config.training.max_context_length
+  model_config.max_context_length = max(
+      model_config.max_context_length, seq_len
+  )
   indexer_loss = (
       IndexerLoss.Config(coeff=1e-4, sparse=True, log_metric=False)
       if enable_kl

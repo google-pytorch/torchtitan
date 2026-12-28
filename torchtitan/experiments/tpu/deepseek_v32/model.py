@@ -293,6 +293,8 @@ class Indexer(Module):
       allowed: Causal/document mask, broadcastable to ``score``.
     """
     with spmd.no_typecheck():
+      if score.shape[-1] <= self.topk:
+        return torch.broadcast_to(allowed.to(torch.bool), score.shape)
       score = score.masked_fill(~allowed, float("-inf"))
       if self.threshold_search == "bits":
         # Same order as the scores, so the same mask (+0 and -0 share a key).
@@ -1005,7 +1007,8 @@ class DeepSeekV32Attention(Attention):
         kv_a_TL, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
     )
     use_in_vmem_q_rope = (
-        _use_tpu_pallas_ops(q_nope_TH)
+        sparse
+        and _use_tpu_pallas_ops(q_nope_TH)
         and self.save_output_fp8
         and positions is not None
         and _is_exact_complex_rope(self.rope)
@@ -1031,21 +1034,26 @@ class DeepSeekV32Attention(Attention):
       q_rope_cos = q_rope_sin = None
     c_kv_norm_TC = self.kv_norm(c_kv_TC)
 
-    q_idx, k_idx, w_idx = self.indexer(x, q_latent, positions, seq_len=q_seq)
+    if sparse:
+      q_idx, k_idx, w_idx = self.indexer(x, q_latent, positions, seq_len=q_seq)
+    else:
+      q_idx = k_idx = w_idx = None
     packed_ag: torch.Tensor | None = None
     if cp_active:
       # Issue single packed latent all-gather ahead of q_abs matmul for overlap.
       with spmd.no_typecheck():
-        packed_local = torch.cat(
-            [
-                c_kv_norm_TC,
-                k_pe_TR.type_as(c_kv_norm_TC),
-                k_idx.reshape(num_tokens, self.indexer.index_head_dim).type_as(
-                    c_kv_norm_TC
-                ),
-            ],
-            dim=-1,
-        )
+        packed_parts = [
+            c_kv_norm_TC,
+            k_pe_TR.type_as(c_kv_norm_TC),
+        ]
+        if sparse:
+          assert k_idx is not None
+          packed_parts.append(
+              k_idx.reshape(num_tokens, self.indexer.index_head_dim).type_as(
+                  c_kv_norm_TC
+              )
+          )
+        packed_local = torch.cat(packed_parts, dim=-1)
       if spmd.is_type_checking() and spmd.has_local_type(c_kv_norm_TC):
         spmd.assert_type(
             packed_local,
@@ -1083,17 +1091,26 @@ class DeepSeekV32Attention(Attention):
             to_contiguous=True,
             stripe_factor=stripes,
         )
-        c_kv_norm_BS, k_pe_BSR, k_idx_BS = torch.split(
-            packed_bs,
-            [
-                self.kv_lora_rank,
-                self.qk_rope_head_dim,
-                self.indexer.index_head_dim,
-            ],
-            dim=-1,
-        )
+        if sparse:
+          assert k_idx is not None
+          c_kv_norm_BS, k_pe_BSR, k_idx_BS = torch.split(
+              packed_bs,
+              [
+                  self.kv_lora_rank,
+                  self.qk_rope_head_dim,
+                  self.indexer.index_head_dim,
+              ],
+              dim=-1,
+          )
+          k_idx_BS = k_idx_BS.to(k_idx.dtype)
+        else:
+          c_kv_norm_BS, k_pe_BSR = torch.split(
+              packed_bs,
+              [self.kv_lora_rank, self.qk_rope_head_dim],
+              dim=-1,
+          )
+          k_idx_BS = None
         k_pe_BSR = k_pe_BSR.to(k_pe_TR.dtype)
-        k_idx_BS = k_idx_BS.to(k_idx.dtype)
       else:
         c_kv_norm_BS = c_kv_norm_TC.view(batch, kv_seq, self.kv_lora_rank)
         k_pe_BSR = k_pe_TR.view(batch, kv_seq, self.qk_rope_head_dim)
@@ -1116,7 +1133,8 @@ class DeepSeekV32Attention(Attention):
           else k_pos_BS
       )
 
-      if _use_tpu_pallas_ops(q_abs):
+      if sparse and _use_tpu_pallas_ops(q_abs):
+        assert q_idx is not None and k_idx_BS is not None and w_idx is not None
         from torchtitan.experiments.tpu.kernels.indexer_pallas import (  # pylint: disable=g-import-not-at-top
             indexer_block_shared_topk_op,
             indexer_topk_cp_detached_op,
@@ -1310,12 +1328,13 @@ class DeepSeekV32Attention(Attention):
           eff_k_seg,
           eff_q_pos,
           eff_k_pos,
+          sparse=sparse,
           block_size=block_size,
           with_loss=with_loss,
       )
 
     with spmd.no_typecheck():
-      if self.save_output_fp8 and _use_tpu_pallas_ops(q_abs):
+      if self.save_output_fp8 and sparse and _use_tpu_pallas_ops(q_abs):
         o_tv = _run_core().reshape(num_tokens, -1)
       else:
         o_latent = _run_core()
@@ -1331,14 +1350,15 @@ class DeepSeekV32Attention(Attention):
       q_pe: torch.Tensor,
       c_kv_norm: torch.Tensor,
       k_pe: torch.Tensor,
-      q_idx: torch.Tensor,
-      k_idx: torch.Tensor,
-      w_idx: torch.Tensor,
+      q_idx: torch.Tensor | None,
+      k_idx: torch.Tensor | None,
+      w_idx: torch.Tensor | None,
       q_seg: torch.Tensor,
       k_seg: torch.Tensor,
       q_pos: torch.Tensor,
       k_pos: torch.Tensor,
       *,
+      sparse: bool = True,
       block_size: int,
       with_loss: bool,
   ) -> torch.Tensor:
@@ -1348,43 +1368,48 @@ class DeepSeekV32Attention(Attention):
     valid = (q_pos[:, :, None] >= k_pos[:, None, :]) & (
         q_seg[:, :, None] == k_seg[:, None, :]
     )
-    idx_score = torch.einsum(
-        "bthd,bsd->btsh", q_idx.float(), k_idx.float()
-    ).relu()
-    idx_score = torch.einsum("btsh,bth->bts", idx_score, w_idx.float())
-    with torch.no_grad():
-      if block_size > 1:
-        nb = t // block_size
-        q_pool = (
-            q_idx.reshape(b, nb, block_size, q_idx.shape[2], -1)
-            .float()
-            .mean(dim=2)
-            .to(q_idx.dtype)
-            .float()
-        )
-        w_pool = w_idx.reshape(b, nb, block_size, -1).float().mean(dim=2)
-        qp_max = q_pos.reshape(b, nb, block_size).max(dim=2).values
-        qs_blk = q_seg.reshape(b, nb, block_size)
-        qs_lo = qs_blk.min(dim=2).values
-        qs_hi = qs_blk.max(dim=2).values
-        blk_logits = torch.einsum("bnhd,bsd->bnhs", q_pool, k_idx.float()).relu()
-        blk_score = (blk_logits * w_pool.unsqueeze(-1)).sum(dim=2)
-        blk_valid = (
-            (k_seg[:, None, :] >= qs_lo[:, :, None])
-            & (k_seg[:, None, :] <= qs_hi[:, :, None])
-            & (k_pos[:, None, :] <= qp_max[:, :, None])
-        )
-        f32_max = torch.finfo(torch.float32).max
-        boost = (
-            blk_valid
-            & (qs_hi > qs_lo)[:, :, None]
-            & (k_seg[:, None, :] > qs_lo[:, :, None])
-        )
-        blk_score = torch.where(boost, torch.full_like(blk_score, f32_max), blk_score)
-        blk_keep = self.indexer.topk_mask(blk_score, blk_valid)
-        keep = blk_keep.repeat_interleave(block_size, dim=1) & valid
-      else:
-        keep = self.indexer.topk_mask(idx_score, valid)
+    if sparse:
+      assert q_idx is not None and k_idx is not None and w_idx is not None
+      idx_score = torch.einsum(
+          "bthd,bsd->btsh", q_idx.float(), k_idx.float()
+      ).relu()
+      idx_score = torch.einsum("btsh,bth->bts", idx_score, w_idx.float())
+      with torch.no_grad():
+        if block_size > 1:
+          nb = t // block_size
+          q_pool = (
+              q_idx.reshape(b, nb, block_size, q_idx.shape[2], -1)
+              .float()
+              .mean(dim=2)
+              .to(q_idx.dtype)
+              .float()
+          )
+          w_pool = w_idx.reshape(b, nb, block_size, -1).float().mean(dim=2)
+          qp_max = q_pos.reshape(b, nb, block_size).max(dim=2).values
+          qs_blk = q_seg.reshape(b, nb, block_size)
+          qs_lo = qs_blk.min(dim=2).values
+          qs_hi = qs_blk.max(dim=2).values
+          blk_logits = torch.einsum("bnhd,bsd->bnhs", q_pool, k_idx.float()).relu()
+          blk_score = (blk_logits * w_pool.unsqueeze(-1)).sum(dim=2)
+          blk_valid = (
+              (k_seg[:, None, :] >= qs_lo[:, :, None])
+              & (k_seg[:, None, :] <= qs_hi[:, :, None])
+              & (k_pos[:, None, :] <= qp_max[:, :, None])
+          )
+          f32_max = torch.finfo(torch.float32).max
+          boost = (
+              blk_valid
+              & (qs_hi > qs_lo)[:, :, None]
+              & (k_seg[:, None, :] > qs_lo[:, :, None])
+          )
+          blk_score = torch.where(boost, torch.full_like(blk_score, f32_max), blk_score)
+          blk_keep = self.indexer.topk_mask(blk_score, blk_valid)
+          keep = blk_keep.repeat_interleave(block_size, dim=1) & valid
+        else:
+          keep = self.indexer.topk_mask(idx_score, valid)
+    else:
+      idx_score = None
+      keep = valid
 
     logits = (
         torch.einsum("bqhc,bkc->bhqk", q_abs.float(), c_kv_norm.float())
@@ -1396,8 +1421,9 @@ class DeepSeekV32Attention(Attention):
     lse_safe = torch.where(torch.isfinite(lse), lse, 0.0)
     probs = torch.where(mask_4d, torch.exp(logits - lse_safe[..., None]), 0.0)
     o_latent = torch.einsum("bhqk,bkc->bqhc", probs, c_kv_norm.float()).type_as(q_abs)
-    if with_loss:
+    if with_loss and sparse:
       assert self.indexer_loss is not None
+      assert idx_score is not None
       teacher = probs.detach().sum(dim=1)
       teacher = teacher / (teacher.sum(dim=-1, keepdim=True) + _KL_EPS)
       pred = idx_score.masked_fill(~keep, float("-inf")).softmax(dim=-1)

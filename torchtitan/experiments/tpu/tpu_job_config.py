@@ -27,6 +27,13 @@ class TPUConfig:
   # through the end of training. Both boundaries must be metric log steps.
   enable_mfu_benchmark: bool = False
   mfu_benchmark_start_step: int = 5
+  # Log each metrics step one step late (graph trainer only): its loss
+  # reductions are queued right after the step, and the host reads them only
+  # after queueing the next step, so logging no longer leaves the device idle
+  # between steps. The final step and MFU benchmark boundaries still log
+  # immediately. Ignored (logs immediately) when auxiliary-loss or MoE routing
+  # metrics are enabled, since those read per-step state at log time.
+  defer_metrics_log: bool = False
   # Disable Automatic Mixed Precision (AMP), so all training is done in uniform
   # precision.
   enable_amp: bool = True

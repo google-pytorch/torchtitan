@@ -32,7 +32,7 @@ from torchtitan.distributed import (
 )
 from torchtitan.distributed.cuda_graph import cuda_graphs_supported
 from torchtitan.distributed.local_compile import LocalCompileConfig
-from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
+from torchtitan.models.common.aux_loss import AuxLoss, collect_aux_loss_metrics
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.metrics import ensure_pp_loss_visible, MetricsProcessor
 from torchtitan.protocols.model import BaseModel
@@ -40,6 +40,24 @@ from torchtitan.training_engine import TrainingEngine
 
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class StepMetrics:
+    """Device-side metrics of one logged step, reduced but not yet on the host.
+
+    ``Trainer._reduce_step_metrics`` only enqueues device work, so a subclass can
+    defer ``Trainer._log_step_metrics`` (which waits for the device) until the
+    next step is already queued, letting host logging overlap device compute.
+    """
+
+    step: int
+    global_valid_tokens: torch.Tensor
+    global_avg_loss: torch.Tensor
+    global_max_loss: torch.Tensor
+    global_ntokens_seen: torch.Tensor | int
+    grad_norm: torch.Tensor
+    lr_metrics: dict[str, Any]
 
 
 def prepare_model_config(
@@ -224,6 +242,9 @@ class Trainer(Configurable):
     dataloader: BaseDataLoader
     validator: BaseValidator
     metrics_processor: MetricsProcessor
+    # Logged step whose host-side logging was deferred by
+    # ``_should_defer_step_metrics``; logged after the next step is queued.
+    _deferred_step_metrics: StepMetrics | None = None
     gradient_accumulation_steps: int
     num_pp_microbatches: int
 
@@ -453,57 +474,121 @@ class Trainer(Configurable):
         lr_metrics = engine.optim.lr_schedulers.get_metrics() if should_log else {}
         grad_norm = engine.optim_step()
 
+        # This step is now queued on the device, so logging a deferred earlier
+        # step only waits for that step and overlaps this one's execution.
+        self._flush_deferred_step_metrics()
+
         # log metrics
         if not should_log:
             return
 
-        accumulated_loss = forward_backward_result.loss
+        step_metrics = self._reduce_step_metrics(
+            accumulated_loss=forward_backward_result.loss,
+            global_valid_tokens=global_valid_tokens,
+            local_valid_tokens=local_valid_tokens,
+            grad_norm=grad_norm,
+            lr_metrics=lr_metrics,
+        )
+        if self._should_defer_step_metrics(step_metrics.step):
+            self._deferred_step_metrics = step_metrics
+        else:
+            self._log_step_metrics(step_metrics)
 
+    def _reduce_step_metrics(
+        self,
+        *,
+        accumulated_loss: torch.Tensor,
+        global_valid_tokens: torch.Tensor,
+        local_valid_tokens: int,
+        grad_norm: torch.Tensor,
+        lr_metrics: dict[str, Any],
+    ) -> StepMetrics:
+        """Enqueue the loss reductions of the step just run without a host sync."""
+        engine = self.engine
+        parallelism_context = engine.parallelism_context
+        global_ntokens_seen: torch.Tensor | int = engine.ntokens_seen
+        global_avg_loss = global_max_loss = accumulated_loss
+        if parallelism_context.dp_cp_enabled:
+            loss_mesh = parallelism_context.get_optional_mesh("loss")
+
+            # For global_avg_loss, we want the average loss across all ranks:
+            # accumulated_loss = local_loss_sum / global_valid_tokens
+            # global_avg_loss = sum(local_loss_sum) / global_valid_tokens
+            #                 = sum(accumulated_loss)
+            #
+            # For global_max_loss, we want the max of local average losses across ranks:
+            # local_avg_loss = local_loss_sum / local_valid_tokens
+            #                = (accumulated_loss * global_valid_tokens) / local_valid_tokens
+            # global_max_loss = max(local_avg_loss)
+            local_avg_loss = accumulated_loss * global_valid_tokens / local_valid_tokens
+            global_avg_loss = dist_utils.dist_sum_tensor(accumulated_loss, loss_mesh)
+            global_max_loss = dist_utils.dist_max_tensor(local_avg_loss, loss_mesh)
+            global_ntokens_seen = dist_utils.dist_sum_tensor(
+                torch.tensor(
+                    engine.ntokens_seen,
+                    dtype=torch.int64,
+                    device=engine.device,
+                ),
+                loss_mesh,
+            )
+        return StepMetrics(
+            step=engine.num_completed_steps,
+            global_valid_tokens=global_valid_tokens,
+            global_avg_loss=global_avg_loss,
+            global_max_loss=global_max_loss,
+            global_ntokens_seen=global_ntokens_seen,
+            grad_norm=grad_norm,
+            lr_metrics=lr_metrics,
+        )
+
+    def _should_defer_step_metrics(self, step: int) -> bool:
+        """Whether to log ``step``'s metrics after the next step is queued.
+
+        Never by default. Subclasses that opt in should not defer the final
+        step or steps whose logging must drain the device. Metrics that read
+        per-step module state at log time (auxiliary-loss accumulators and MoE
+        routing metrics) would see the next step's state, so they always log
+        immediately.
+        """
+        del step
+        return False
+
+    def _can_defer_step_metrics(self) -> bool:
+        """Whether this run logs only metrics that ``StepMetrics`` captures."""
+        has_aux_loss_metrics = bool(AuxLoss._group_counts)  # pylint: disable=protected-access
+        return not (has_aux_loss_metrics or self.config.metrics.enable_moe_routing)
+
+    def _flush_deferred_step_metrics(self) -> None:
+        """Log the deferred step's metrics, if any."""
+        step_metrics = self._deferred_step_metrics
+        if step_metrics is not None:
+            self._deferred_step_metrics = None
+            self._log_step_metrics(step_metrics)
+
+    def _log_step_metrics(self, step_metrics: StepMetrics) -> None:
+        """Copy a step's reduced metrics to the host and log them."""
+        engine = self.engine
         with sl.log_trace_span("collect_dist_metrics"):
-            sl.log_trace_scalar({"global_valid_tokens": int(global_valid_tokens)})
-
-            if parallelism_context.dp_cp_enabled:
-                loss_mesh = parallelism_context.get_optional_mesh("loss")
-
-                # For global_avg_loss, we want the average loss across all ranks:
-                # accumulated_loss = local_loss_sum / global_valid_tokens
-                # global_avg_loss = sum(local_loss_sum) / global_valid_tokens
-                #                 = sum(accumulated_loss)
-                #
-                # For global_max_loss, we want the max of local average losses across ranks:
-                # local_avg_loss = local_loss_sum / local_valid_tokens
-                #                = (accumulated_loss * global_valid_tokens) / local_valid_tokens
-                # global_max_loss = max(local_avg_loss)
-                local_avg_loss = (
-                    accumulated_loss * global_valid_tokens / local_valid_tokens
-                )
-                global_avg_loss, global_max_loss, global_ntokens_seen = (
-                    dist_utils.dist_sum(accumulated_loss, loss_mesh),
-                    dist_utils.dist_max(local_avg_loss, loss_mesh),
-                    dist_utils.dist_sum(
-                        torch.tensor(
-                            engine.ntokens_seen,
-                            dtype=torch.int64,
-                            device=engine.device,
-                        ),
-                        loss_mesh,
-                    ),
-                )
-            else:
-                global_avg_loss = global_max_loss = float(accumulated_loss.item())
-                global_ntokens_seen = engine.ntokens_seen
+            sl.log_trace_scalar(
+                {"global_valid_tokens": int(step_metrics.global_valid_tokens)}
+            )
+            global_avg_loss = float(step_metrics.global_avg_loss.item())
+            global_max_loss = float(step_metrics.global_max_loss.item())
+            global_ntokens_seen = step_metrics.global_ntokens_seen
+            if isinstance(global_ntokens_seen, torch.Tensor):
+                global_ntokens_seen = int(global_ntokens_seen.item())
 
         extra_metrics = {
             "n_tokens_seen": global_ntokens_seen,
-            **lr_metrics,
-            **collect_aux_loss_metrics(parallelism_context),
+            **step_metrics.lr_metrics,
+            **collect_aux_loss_metrics(engine.parallelism_context),
         }
         extra_metrics.update(get_moe_load_balancing_metrics(engine.model_parts))
         self.metrics_processor.log(
-            engine.num_completed_steps,
+            step_metrics.step,
             global_avg_loss,
             global_max_loss,
-            float(grad_norm.item()),
+            float(step_metrics.grad_norm.item()),
             extra_metrics=extra_metrics,
         )
 
@@ -566,6 +651,8 @@ class Trainer(Configurable):
                             ),
                             parallelism_context=engine.parallelism_context,
                         )
+            # Log a step deferred before the dataloader ran out.
+            self._flush_deferred_step_metrics()
         finally:
             # The entry point also calls close() for checkpoint and graph
             # cleanup; close the profiler here so direct train() callers get

@@ -72,9 +72,6 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     TpuGraphTrainer,
     TpuGraphTrainingEngine,
 )
-from torchtitan.experiments.tpu.graph_trainer.deepseek_v3 import (
-    TpuGraphTrainerDeepSeekV3Model,
-)
 from torchtitan.experiments.tpu.graph_trainer.gemma4 import (
     TpuGraphTrainerGemma4Model,
     model_registry as tpu_gemma4_graph_registry,
@@ -181,6 +178,7 @@ from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.moe import MoE, MoELoadBalanceAuxLoss
 from torchtitan.models.deepseek_v3.model import DeepSeekV3Model
 from torchtitan.models.llama3 import build_model_config as llama3_model_registry
+from torchtitan.trainer import prepare_model_config
 
 
 def _tpu_graph_recipes():
@@ -1781,33 +1779,28 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     for hook in hooks:
       hook()
 
-  def test_deepseek_v3_update_from_config_sets_the_aux_loss_batch_size(
+  def test_deepseek_v3_prepare_model_config_sets_the_aux_loss_batch_size(
       self,
   ) -> None:
-    """The batch size ``Trainer.__init__`` passes reaches every aux loss."""
+    """The batch size ``prepare_model_config`` sets reaches every aux loss."""
     config = deepseek_v3_config_registry.deepseek_v3_671b_proxy_scan_aux()
-    model_config = config.model
-    self.assertIsInstance(model_config, TpuGraphTrainerDeepSeekV3Model.Config)
+    seq_len = config.training.max_context_length
+    # 2 sequences per rank x 4 DP ranks = 8 per microbatch; 32 per step.
+    config.training.num_tokens_per_microbatch_per_dp_rank = 2 * seq_len
+    config.training.num_tokens_per_train_step = 32 * seq_len
 
-    model_config.update_from_config(
-        config=config, global_batch_size=32, local_global_batch_size=8
-    )
+    prepare_model_config(config, dp_degree=4)
 
     aux_losses = [
         moe.router.aux_loss
-        for _, moe, _, _ in model_config.traverse(MoE.Config)
+        for _, moe, _, _ in config.model.traverse(MoE.Config)
     ]
     self.assertTrue(aux_losses)
     for aux_loss in aux_losses:
       self.assertEqual(aux_loss.global_batch_size, 32)
-      self.assertEqual(aux_loss.seq_len, config.training.max_context_length)
-
-  def test_deepseek_v3_update_from_config_needs_the_aux_loss_batch_size(
-      self,
-  ) -> None:
-    config = deepseek_v3_config_registry.deepseek_v3_671b_proxy_scan_aux()
-    with self.assertRaisesRegex(ValueError, "global_batch_size"):
-      config.model.update_from_config(config=config)
+      self.assertEqual(aux_loss.seq_len, seq_len)
+    # Callers without batch sizes (rl_nc_ray/trainer.py) still work.
+    config.model.update_from_config(config=config)
 
   @parameterized.named_parameters(
       ("proxy_v6e8", "deepseek_v3_671b_proxy_scan"),

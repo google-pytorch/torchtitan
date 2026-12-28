@@ -314,9 +314,7 @@ def _enable_sequence_aux_loss(config: TpuGraphTrainer.Config) -> None:
   optimizer hooks are the model class's (``DeepSeekV3Model``: the MoE
   load-balancing hook, and the aux-loss zero hook, which skips this loss since
   it has no buffer).
-  Limits: the value is not logged (routing metrics are off), and
-  ``precompile_main`` does not pass the batch sizes it needs, so these recipes
-  cannot be precompiled.
+  Limit: the value is not logged (routing metrics are off).
   """
   assert config.model is not None
   for _, moe, _, _ in config.model.traverse(MoE.Config):

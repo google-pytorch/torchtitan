@@ -321,7 +321,7 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # expert weights this doubles the expert carry (estimated 1.31 -> 2.62 GiB
   # per chip at 2 sequences per core).
   # Pays off with the expert-gradient reduce-scatters pinned to a SparseCore
-  # (dual_sc_collectives.pin_ops "efsdp_rs", PR #415): without it XLA still
+  # (dual_sc_collectives.pin_ops "efsdp_rs"): without it XLA still
   # starts the deferred reduce-scatters late (DeepSeek-V3 671B bf16, 256
   # chips: -10.7% step time with the pin, +3.0% without, same job).
   scan_deferred_grad_reduce: tuple[str, ...] = ()

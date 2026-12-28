@@ -699,12 +699,18 @@ class DualScMlirPassTest(unittest.TestCase):
     self.assertFalse(pin_cfg.pin_rs)
     self.assertTrue(pin_cfg.pin_ep_rs)
     self.assertTrue(pin_cfg.pin_efsdp_rs)
+    self.assertFalse(pin_cfg.pin_fsdp_rs)
     self.assertTrue(pin_cfg.offload_small_ep_rs)
     self.assertTrue(pin_cfg.fsdp_group_sizes_auto)
     self.assertEqual(pin_cfg.layout_pin, "outer")
     self.assertEqual(pin_cfg.layout_pin_min_bytes, 4096)
     with self.assertRaisesRegex(ValueError, "layout_pin"):
       _MOD.DualScPinConfig(layout_pin="inner")
+
+    _FakeConfig.pin_ops = ("ag", "ep_rs", "efsdp_rs", "fsdp_rs")
+    pin_cfg = _MOD.DualScPinConfig.from_config(_FakeConfig())
+    self.assertTrue(pin_cfg.pin_fsdp_rs)
+    self.assertFalse(pin_cfg.pin_rs)
 
   def test_resolve_da_rejects_partial_subgroup_without_full_partition(self):
     mlir = (
@@ -1127,6 +1133,272 @@ def _layout_cfg(**kw):
   return _MOD.DualScPinConfig(
       ep_group_size=16, fsdp_group_sizes=frozenset({8}), min_bytes=1024, **kw
   )
+
+
+# All 256 ranks in one group: the dense weights' FSDP axis (dp_shard = world).
+_WORLD = [list(range(256))]
+# One MoE layer's gradient reduce-scatters plus the EP token all-gather, at the
+# 256-rank scale of the helpers above (DeepSeek-V3 671B on 512 ranks has the
+# same kinds: wq_a f32[12288,896] -> f32[24,896], router f32[1835008] ->
+# f32[3584], norms f32[7168] -> f32[14], wkv_a f32[7168,576] -> f32[14,576]).
+_FSDP_RS_OPS = [
+    # 0: a dense gradient over all ranks with 8-row shards (as wq_a's 24).
+    ("rs", "tensor<2048x896xf32>", "tensor<8x896xf32>", 0, _WORLD),
+    # 1: router gradient, flattened; exactly min_bytes (256 KiB) below.
+    ("rs", "tensor<65536xf32>", "tensor<256xf32>", 0, _WORLD),
+    # 2: a norm gradient: under min_bytes, left to XLA.
+    ("rs", "tensor<1024xf32>", "tensor<4xf32>", 0, _WORLD),
+    # 3: EP token-gradient reduce-scatter.
+    ("rs", "tensor<1024x1024xbf16>", "tensor<64x1024xbf16>", 0, _EP_ROWS),
+    # 4: expert weight gradient over expert-FSDP.
+    ("rs", "tensor<1024x256xf32>", "tensor<64x256xf32>", 0, _EFSDP_ROWS),
+    # 5: EP token all-gather.
+    ("ag", "tensor<64x1024xbf16>", "tensor<1024x1024xbf16>", 0, _EP_ROWS),
+    # 6: dense wkv_a gradient (dim x (kv_lora_rank + rope)) with 14-row shards,
+    # as at 512 ranks: libtpu aborts the compile on it once pinned.
+    ("rs", "tensor<3584x576xf32>", "tensor<14x576xf32>", 0, _WORLD),
+]
+_FSDP_RS_MESH_GROUPS = _MOD.DualScMeshGroups(
+    ep_replica_groups=frozenset(frozenset(r) for r in _EP_ROWS),
+    efsdp_group_size=16,
+)
+
+
+def _fsdp_rs_cfg(**overrides):
+  """The DeepSeek-V3 bf16 recipe's pinning (+ ``fsdp_rs``) at test scale."""
+  kwargs = dict(
+      ep_group_size=16,
+      fsdp_group_sizes=frozenset({256}),
+      min_bytes=256 * 1024,
+      only_bf16=False,
+      pin_ag=True,
+      pin_rs=False,
+      pin_ep_rs=True,
+      pin_efsdp_rs=True,
+      pin_fsdp_rs=True,
+      layout_pin="outer",
+  )
+  kwargs.update(overrides)
+  return _MOD.DualScPinConfig(**kwargs)
+
+
+def _inline_reduce_scatters(rewritten: str) -> list[str]:
+  """Result types of the reduce-scatters left in ``@main``."""
+  ir, func, ctx, module = _parse_and_verify(rewritten)
+  with ctx:
+    main = _funcs_by_name(ir, func, module)["main"]
+    return [
+        str(op.operation.results[0].type)
+        for op in main.entry_block.operations
+        if op.operation.name == "stablehlo.reduce_scatter"
+    ]
+
+
+class DualScFsdpRsTest(unittest.TestCase):
+  """``fsdp_rs``: dense weight-gradient reduce-scatters onto SC1."""
+
+  def test_recipe_pins_with_fsdp_rs(self):
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        _module(_FSDP_RS_OPS),
+        config=_fsdp_rs_cfg(),
+        mesh_groups=_FSDP_RS_MESH_GROUPS,
+    )
+    self.assertEqual(_routing(stats), (1, 0, 1, 3))
+    self.assertEqual(stats["fsdp_rs"], 2)
+    self.assertEqual(stats["fsdp_rs_skip_rows"], 1)
+    self.assertEqual(stats["skipped_small_or_dtype"], 1)
+    self.assertEqual(
+        {i: c[:2] for i, c in _summarize_calls(rewritten).items()},
+        {
+            # The dense gradients: SC1, row-major at the call boundary.
+            0: ("tt_sc1_rs_0", True),
+            1: ("tt_sc1_rs_1", True),
+            # EP stays on SC0 under the layout_pin rule (rank 2: unpinned).
+            3: ("tt_sc0_rs_2", False),
+            # efsdp_rs as before.
+            4: ("tt_sc1_rs_3", True),
+            5: ("tt_sc0_ag_4", False),
+        },
+    )
+    # The norm gradient (under min_bytes) and the 14-row wkv_a shard are
+    # still plain reduce-scatters.
+    self.assertEqual(
+        _inline_reduce_scatters(rewritten),
+        ["tensor<4xf32>", "tensor<14x576xf32>"],
+    )
+    # A dense gradient XLA computes column-major cannot carry its relayout
+    # into the SparseCore program: operand and result are constrained
+    # row-major.
+    self.assertIn(
+        "operand_layouts = [dense<[0, 1]> : tensor<2xindex>], "
+        "result_layouts = [dense<[1, 0]> : tensor<2xindex>]} : "
+        "(tensor<2048x896xf32>) -> tensor<2048x896xf32>",
+        rewritten,
+    )
+    self.assertIn(
+        "operand_layouts = [dense<[0, 1]> : tensor<2xindex>], "
+        "result_layouts = [dense<[1, 0]> : tensor<2xindex>]} : "
+        "(tensor<8x896xf32>) -> tensor<8x896xf32>",
+        rewritten,
+    )
+    # The helper holds the original op, reduction region included.
+    ir, func, ctx, module = _parse_and_verify(rewritten)
+    with ctx:
+      helper = _funcs_by_name(ir, func, module)["tt_sc1_rs_0"]
+      ops = [op.operation for op in helper.entry_block.operations]
+      rs = [op for op in ops if op.name == "stablehlo.reduce_scatter"]
+      self.assertEqual(len(rs), 1)
+      self.assertEqual(len(rs[0].regions), 1)
+      self.assertEqual(str(rs[0].results[0].type), "tensor<8x896xf32>")
+      call = next(
+          op.operation
+          for op in _funcs_by_name(ir, func, module)["main"]
+          .entry_block.operations
+          if op.operation.name == "func.call"
+          and ir.FlatSymbolRefAttr(op.operation.attributes["callee"]).value
+          == "tt_sc1_rs_0"
+      )
+      attrs = ir.DictAttr(call.attributes["mhlo.frontend_attributes"])
+      self.assertEqual(
+          ir.StringAttr(attrs["_xla_compute_type"]).value, "sparseoffload"
+      )
+      self.assertEqual(
+          json.loads(ir.StringAttr(attrs["backend_config"]).value),
+          {"sparse_core_config": {"core_ids": [1], "core_id_mutability": False}},
+      )
+
+  def test_without_fsdp_rs_dense_gradients_stay_with_xla(self):
+    # The recipe as shipped (#505): the dense gradients are not pinned, and
+    # the output and stats keys are those of a config without the option.
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        _module(_FSDP_RS_OPS),
+        config=_fsdp_rs_cfg(pin_fsdp_rs=False),
+        mesh_groups=_FSDP_RS_MESH_GROUPS,
+    )
+    self.assertEqual(_routing(stats), (1, 0, 1, 1))
+    self.assertNotIn("fsdp_rs", stats)
+    self.assertNotIn("fsdp_rs_skip_rows", stats)
+    self.assertEqual(
+        _inline_reduce_scatters(rewritten),
+        [
+            "tensor<8x896xf32>",
+            "tensor<256xf32>",
+            "tensor<4xf32>",
+            "tensor<14x576xf32>",
+        ],
+    )
+
+  def test_fsdp_rs_alone(self):
+    # Only the non-EP reduce-scatters over an FSDP group size: EP traffic, the
+    # all-gather and groups of other sizes (efsdp 16 here) stay inline. The
+    # row-major boundary does not depend on layout_pin.
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        _module(_FSDP_RS_OPS),
+        config=_fsdp_rs_cfg(
+            pin_ag=False,
+            pin_ep_rs=False,
+            pin_efsdp_rs=False,
+            layout_pin="off",
+        ),
+        mesh_groups=_FSDP_RS_MESH_GROUPS,
+    )
+    self.assertEqual(_routing(stats), (0, 0, 0, 2))
+    self.assertEqual(stats["fsdp_rs"], 2)
+    self.assertEqual(
+        {i: c[:2] for i, c in _summarize_calls(rewritten).items()},
+        {0: ("tt_sc1_rs_0", True), 1: ("tt_sc1_rs_1", True)},
+    )
+    self.assertEqual(
+        _inline_reduce_scatters(rewritten),
+        [
+            "tensor<4xf32>",
+            "tensor<64x1024xbf16>",
+            "tensor<64x256xf32>",
+            "tensor<14x576xf32>",
+        ],
+    )
+
+  def test_fsdp_rs_thresholds(self):
+    # min_bytes is inclusive (the router gradient sits exactly on it), and f32
+    # gradients need only_bf16=False.
+    _, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        _module(_FSDP_RS_OPS),
+        config=_fsdp_rs_cfg(min_bytes=256 * 1024 + 1),
+        mesh_groups=_FSDP_RS_MESH_GROUPS,
+    )
+    self.assertEqual(stats["fsdp_rs"], 1)
+    _, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        _module(_FSDP_RS_OPS),
+        config=_fsdp_rs_cfg(only_bf16=True),
+        mesh_groups=_FSDP_RS_MESH_GROUPS,
+    )
+    self.assertEqual(stats["fsdp_rs"], 0)
+    # Size and dtype are checked first: the f32 wkv_a shard counts there.
+    self.assertEqual(stats["fsdp_rs_skip_rows"], 0)
+    self.assertEqual(stats["skipped_small_or_dtype"], 5)
+    self.assertEqual(_routing(stats), (1, 0, 1, 0))
+
+  def test_fsdp_rs_shard_rows_rule(self):
+    # Sub-tile shard rows (not a multiple of 8) abort the libtpu compile once
+    # pinned, whatever the minor dim; 8k rows pin with any minor dim, and
+    # rank-1 tensors have no rows. The rule gates fsdp_rs only: efsdp_rs and
+    # the generic rs pin keep their behaviour.
+    ops = [
+        ("rs", "tensor<3584x576xf32>", "tensor<14x576xf32>", 0, _WORLD),
+        ("rs", "tensor<3584x640xf32>", "tensor<14x640xf32>", 0, _WORLD),
+        ("rs", "tensor<4096x576xf32>", "tensor<16x576xf32>", 0, _WORLD),
+        ("rs", "tensor<81920xf32>", "tensor<320xf32>", 0, _WORLD),
+    ]
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        _module(ops),
+        config=_fsdp_rs_cfg(),
+        mesh_groups=_FSDP_RS_MESH_GROUPS,
+    )
+    self.assertEqual(stats["fsdp_rs"], 2)
+    self.assertEqual(stats["fsdp_rs_skip_rows"], 2)
+    self.assertEqual(
+        {i: c[:2] for i, c in _summarize_calls(rewritten).items()},
+        {2: ("tt_sc1_rs_0", True), 3: ("tt_sc1_rs_1", True)},
+    )
+    self.assertEqual(
+        _inline_reduce_scatters(rewritten),
+        ["tensor<14x576xf32>", "tensor<14x640xf32>"],
+    )
+    # The generic rs pin still pins everything over an FSDP group.
+    _, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        _module(ops),
+        config=_fsdp_rs_cfg(pin_rs=True),
+        mesh_groups=_FSDP_RS_MESH_GROUPS,
+    )
+    self.assertEqual(stats["sc1_rs"], 4)
+    self.assertEqual(stats["fsdp_rs_skip_rows"], 0)
+    # efsdp_rs pins its own group whatever the rows (efsdp = world here).
+    _, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        _module(ops),
+        config=_fsdp_rs_cfg(),
+        mesh_groups=_MOD.DualScMeshGroups(
+            ep_replica_groups=frozenset(frozenset(r) for r in _EP_ROWS),
+            efsdp_group_size=256,
+        ),
+    )
+    self.assertEqual(stats["sc1_rs"], 4)
+    self.assertEqual(stats["fsdp_rs_skip_rows"], 0)
+
+  def test_fsdp_rs_with_size_rule_only(self):
+    # No mesh groups: a group of ep_group_size is EP by size and is never
+    # pinned by fsdp_rs, even if that size is also an FSDP size.
+    _, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        _module(_FSDP_RS_OPS),
+        config=_fsdp_rs_cfg(
+            fsdp_group_sizes=frozenset({16, 256}),
+            pin_ep_rs=False,
+            pin_efsdp_rs=False,
+        ),
+        mesh_groups=None,
+    )
+    self.assertEqual(stats["fsdp_rs"], 2)
+    self.assertEqual(stats["sc1_rs"], 2)
+    self.assertEqual(stats["sc0_rs"], 0)
 
 
 class DualScLayoutPinTest(unittest.TestCase):

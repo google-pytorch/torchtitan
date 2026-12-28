@@ -63,6 +63,23 @@ inserting relayout copies around the call. ``"both"`` also pins the helper
 argument and the collective result inside the callee. Only large ``bf16``
 tensors of rank >= 3 with TPU-tile-aligned minor dims, whose dims before the
 collective dim are all 1, are pinned; other collectives are outlined unpinned.
+Reduce-scatters pinned by ``efsdp_rs`` or ``fsdp_rs`` are always wrapped
+row-major at the call boundary (``"outer"``), whatever ``layout_pin`` says:
+XLA computes some weight gradients column-major and would otherwise fuse the
+relayout copy into the SparseCore program, which the SC compiler rejects.
+
+Dense weight-gradient reduce-scatters (``fsdp_rs``): left to XLA, the FSDP
+reduce-scatters over all ranks of sub-tile shards (e.g. 512 ranks: wq_a
+``f32[12288,896] -> f32[24,896]``, the router ``f32[1835008] -> f32[3584]``)
+are rewritten by XLA into all-reduce + slice and combined with the tiny norm
+gradients into one tuple all-reduce. XLA keeps that tuple on the TensorCore,
+synchronously (DeepSeek-V3 671B on 4x8x8: 57 x 9.4 ms per step). With
+``fsdp_rs`` each such reduce-scatter of at least ``min_bytes`` stays a
+reduce-scatter, outlined onto SC1 next to the other FSDP traffic; the tiny ones
+stay with XLA, as do those whose shard rows are not a multiple of the 8-row
+TPU tile (e.g. wkv_a ``f32[7168,576] -> f32[14,576]``): forced onto a
+SparseCore, libtpu 0.0.55 aborts the compile on those (``Check failed:
+collective_offload_config != std::nullopt``, ``cost_model.cc``).
 
 Example (before -> after)::
 
@@ -202,6 +219,7 @@ class DualScPinConfig:
   pin_rs: bool = True
   pin_ep_rs: bool = False
   pin_efsdp_rs: bool = False
+  pin_fsdp_rs: bool = False
   offload_small_ep_rs: bool = False
   layout_pin: str = "off"
   layout_pin_min_bytes: int = 2 * 1024 * 1024
@@ -226,6 +244,7 @@ class DualScPinConfig:
         pin_rs="rs" in ops,
         pin_ep_rs="ep_rs" in ops,
         pin_efsdp_rs="efsdp_rs" in ops,
+        pin_fsdp_rs="fsdp_rs" in ops,
         offload_small_ep_rs=config.offload_small_ep_rs,
         layout_pin=config.layout_pin,
         layout_pin_min_bytes=config.layout_pin_min_bytes,
@@ -915,7 +934,30 @@ def _empty_stats(pin_config: DualScPinConfig) -> dict[str, int]:
   if pin_config.layout_pin != "off":
     stats["layout_pinned"] = 0
     stats.update({reason: 0 for reason in _LAYOUT_SKIP_REASONS})
+  if pin_config.pin_fsdp_rs:
+    # Of ``sc1_rs``: the reduce-scatters pinned by ``fsdp_rs``.
+    stats["fsdp_rs"] = 0
+    # Left to XLA: shard rows not a multiple of 8 (see ``_rows_tile_aligned``).
+    stats["fsdp_rs_skip_rows"] = 0
   return stats
+
+
+def _rows_tile_aligned(ir, op) -> bool:
+  """Whether operand and result rows (dim -2) are multiples of the 8-row tile.
+
+  A rank-2+ reduce-scatter whose shard rows are not (wkv_a ``f32[7168,576] ->
+  f32[14,576]`` over 512 ranks; also ``14x512``, ``14x640``) aborts the libtpu
+  0.0.55 compile when forced onto a SparseCore (``Check failed:
+  collective_offload_config != std::nullopt``, ``cost_model.cc:1054``) instead
+  of falling back; ``16x576`` and ``112x576`` compile, so the minor dim is not
+  the trigger. Rank-1 tensors have no rows (the router, ``f32[1835008] ->
+  f32[3584]``, compiles).
+  """
+  for ty in (op.operands[0].type, op.results[0].type):
+    dims = [int(d) for d in ir.RankedTensorType(ty).shape]
+    if len(dims) >= 2 and (dims[-2] < 0 or dims[-2] % 8):
+      return False
+  return True
 
 
 def _is_ep_collective(
@@ -1072,6 +1114,7 @@ def _rewrite_dual_sc_collectives_ir(
         and not pin_config.pin_rs
         and not pin_config.pin_ep_rs
         and not pin_config.pin_efsdp_rs
+        and not pin_config.pin_fsdp_rs
         and not can_small_ep_rs
     ):
       continue
@@ -1103,7 +1146,7 @@ def _rewrite_dual_sc_collectives_ir(
         and max_bytes < pin_config.min_bytes
     )
 
-    efsdp_rs_pinned = False
+    row_major_rs = False
     if is_small_ep_rs:
       core_ids = [0, 1]
       core_id_mutability = True
@@ -1120,16 +1163,35 @@ def _rewrite_dual_sc_collectives_ir(
           and efsdp_size is not None
           and group_size == efsdp_size
       )
+      # Any non-EP reduce-scatter over an FSDP group size (e.g. the dense
+      # weight gradients over all ranks), so XLA cannot turn it into an
+      # all-reduce + slice and fold it into a synchronous TensorCore tuple.
+      is_fsdp_rs = (
+          pin_config.pin_fsdp_rs
+          and op_kind == "reduce_scatter"
+          and not is_ep
+          and group_size in fsdp_sizes
+      )
       if op_kind == "reduce_scatter" and not (
           pin_config.pin_rs
           or (pin_config.pin_ep_rs and is_ep)
           or is_efsdp_rs
+          or is_fsdp_rs
       ):
         continue
       if max_bytes < pin_config.min_bytes or (
           pin_config.only_bf16 and dtype != "bf16"
       ):
         stats["skipped_small_or_dtype"] += 1
+        continue
+      # Pinned only by fsdp_rs, with sub-tile shard rows: left to XLA (libtpu
+      # aborts the compile on those; see ``_rows_tile_aligned``).
+      if (
+          is_fsdp_rs
+          and not (pin_config.pin_rs or is_efsdp_rs)
+          and not _rows_tile_aligned(ir, op)
+      ):
+        stats["fsdp_rs_skip_rows"] += 1
         continue
 
       if not is_ep and group_size == pin_config.ep_group_size:
@@ -1142,13 +1204,15 @@ def _rewrite_dual_sc_collectives_ir(
         stats["skipped_unmatched_group"] += 1
         continue
 
-      efsdp_rs_pinned = is_efsdp_rs
+      row_major_rs = is_efsdp_rs or is_fsdp_rs
       core_ids = [core_id]
       core_id_mutability = False
       tag = "ag" if op_kind == "all_gather" else "rs"
       fn_name = f"tt_sc{core_id}_{tag}_{fn_counter}"
       fn_counter += 1
       stats[f"sc{core_id}_{tag}"] += 1
+      if is_fsdp_rs:
+        stats["fsdp_rs"] += 1
 
     pin_outer = False
     if pin_config.layout_pin != "off":
@@ -1159,15 +1223,15 @@ def _rewrite_dual_sc_collectives_ir(
       else:
         stats[skip_reason] += 1
     pin_inner = pin_outer and pin_config.layout_pin == "both"
-    # efsdp_rs can also pin dense weight-gradient reduce-scatters (same group
-    # size as the expert ones; see ``is_efsdp_rs``). XLA computes some of
-    # those column-major (e.g. f32[7168,576]{0,1}) and then fuses the
-    # relayout copy into the SparseCore program, which the SC compiler rejects
-    # ("window being smaller than the corresponding tile dimension").
-    # Row-major at the call boundary keeps that copy on the TensorCore, as
-    # XLA's own SC offload does; row-major operands (the expert gradients) are
-    # unchanged.
-    pin_outer = pin_outer or efsdp_rs_pinned
+    # efsdp_rs and fsdp_rs pin dense weight-gradient reduce-scatters (efsdp_rs
+    # those whose group is as wide as efsdp; see ``is_efsdp_rs``). XLA
+    # computes some of those column-major (e.g. f32[7168,576]{0,1}, wkv_a) and
+    # then fuses the relayout copy into the SparseCore program, which the SC
+    # compiler rejects ("window being smaller than the corresponding tile
+    # dimension"). Row-major at the call boundary keeps that copy on the
+    # TensorCore, as XLA's own SC offload does; row-major operands (the expert
+    # gradients) are unchanged.
+    pin_outer = pin_outer or row_major_rs
 
     fn_type = ir.FunctionType.get([operand.type], [result.type])
     with ir.InsertionPoint(module.body), op.location:

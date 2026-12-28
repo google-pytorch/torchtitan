@@ -52,7 +52,7 @@ if TYPE_CHECKING:
 GraphTrainerFSDPBarrierPolicy = Literal["none", "prefetch", "interleave"]
 BackwardPartitionMode = Literal["none", "by_layer", "fsdp_pipeline"]
 PipelinedCollective = Literal["ag", "rs"]
-DualScPinOp = Literal["ag", "rs", "ep_rs", "efsdp_rs"]
+DualScPinOp = Literal["ag", "rs", "ep_rs", "efsdp_rs", "fsdp_rs"]
 DualScLayoutPin = Literal["off", "outer", "both"]
 # This extends TPUTrainer's optimizer_compile modes with joint-graph execution.
 TpuGraphTrainerOptimizerCompileMode = Literal[
@@ -107,9 +107,14 @@ class DualSparseCoreConfig:
   # FSDP reduce-scatters unpinned across both SparseCores), and/or
   # ``"efsdp_rs"`` (non-EP reduce-scatters whose group is as wide as the
   # expert-FSDP axis, on SC1: the expert weight-gradient reduce-scatters, so
-  # they stop queuing behind the token reduce-scatters on SC0). Their call
-  # operand and result are pinned row-major (see ``layout_pin``). f32
-  # gradients need ``only_bf16=False``.
+  # they stop queuing behind the token reduce-scatters on SC0), and/or
+  # ``"fsdp_rs"`` (non-EP reduce-scatters whose group size is an FSDP group
+  # size, on SC1: e.g. the dense weight-gradient reduce-scatters over all
+  # ranks, which XLA otherwise turns into all-reduce + slice and folds, with
+  # the tiny norm gradients below ``min_bytes``, into one synchronous
+  # TensorCore all-reduce). ``efsdp_rs`` and ``fsdp_rs`` calls have their
+  # operand and result pinned row-major (see ``layout_pin``). f32 gradients
+  # need ``only_bf16=False``.
   pin_ops: tuple[DualScPinOp, ...] = ("ag", "rs")
   # Offload small (< ``min_bytes``) ``f32`` EP reduce-scatters (e.g. router
   # score gradients) asynchronously onto SparseCore with mutable core_ids
@@ -484,7 +489,7 @@ def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:
         "compile.dual_sc_collectives.min_bytes must be >= 0, got "
         f"{dual_sc.min_bytes}"
     )
-  valid_ops = {"ag", "rs", "ep_rs", "efsdp_rs"}
+  valid_ops = {"ag", "rs", "ep_rs", "efsdp_rs", "fsdp_rs"}
   invalid_ops = [op for op in dual_sc.pin_ops if op not in valid_ops]
   if invalid_ops:
     raise ValueError(

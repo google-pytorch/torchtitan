@@ -64,6 +64,7 @@ class GraphTrainerModel:
             self,
             parallelism_context=parallelism_context,
             training=training,
+            min_param_bytes=parallelism.fsdp_min_param_bytes,
         )
         maybe_apply_ep_overlap_eager_chunking(model, compile_config)
         return apply_compile(

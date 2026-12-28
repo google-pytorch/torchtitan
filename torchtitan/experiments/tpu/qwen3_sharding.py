@@ -21,13 +21,17 @@ logger = logging.getLogger(__name__)
 def configure_qwen_simple_fsdp_shard_dims(
     model: nn.Module,
     parallelism_context: torchtitan.distributed.ParallelismContext,
+    *,
+    min_param_bytes: int = 0,
 ) -> None:
   """Use divisible hidden axes for uneven Qwen parameters under SimpleFSDP."""
   fsdp_degree = parallelism_context.dp_shard * parallelism_context.cp
   if fsdp_degree <= 1:
     return
 
-  hidden_axis_modules = configure_simple_fsdp_shard_dims(model, parallelism_context)
+  hidden_axis_modules = configure_simple_fsdp_shard_dims(
+      model, parallelism_context, min_param_bytes=min_param_bytes
+  )
   stacks = any(hasattr(m, "plan_shard_dims") for m in model.modules())
 
   # With EP, apply_simple_fsdp separately wraps each expert bank on the EDP

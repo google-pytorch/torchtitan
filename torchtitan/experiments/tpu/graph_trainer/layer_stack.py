@@ -56,7 +56,7 @@ import torch
 from torch import nn
 from torch._higher_order_ops.scan import scan_op
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.func import functional_call
 from torch.fx.traceback import annotate
@@ -1195,6 +1195,11 @@ def _shard_dim(param: torch.Tensor, degree: int) -> int:
     return max(range(1, param.ndim), key=lambda d: param.shape[d])
 
 
+def _per_layer_bytes(param: torch.Tensor) -> int:
+    """Byte size of one layer's slice of a stacked parameter ``[L, ...]``."""
+    return (param.numel() // param.shape[0]) * param.element_size()
+
+
 class LayerStackHolder(Module):
     """``model.layer_stacks``: the stacks, and nothing else.
 
@@ -1211,8 +1216,8 @@ class LayerStackHolder(Module):
     """
 
     # Dim 1 for every stack, until someone calls `plan_shard_dims` with the mesh
-    # width and replaces this with an axis per stack.
-    _fsdp_shard_dim: int | dict[str, int] = 1
+    # width and replaces this with an axis (or None to replicate) per stack.
+    _fsdp_shard_dim: int | dict[str, int | None] = 1
 
     def __init__(self):
         super().__init__()
@@ -1223,7 +1228,9 @@ class LayerStackHolder(Module):
         # shape, keyed by (FSDP mesh, size of the first per-layer axis).
         self.split_meshes: dict[tuple[DeviceMesh, int], DeviceMesh] = {}
 
-    def flatten_for(self, degree: int) -> dict[str, torch.Size]:
+    def flatten_for(
+        self, degree: int, *, min_param_bytes: int = 0
+    ) -> dict[str, torch.Size]:
         """Flattens axes 1 and 2 of stacks that can't be sharded evenly on axis 1.
 
         FSDP shards a stack ``[L, A, B, ...]`` on axis 1 when ``degree`` divides
@@ -1273,9 +1280,15 @@ class LayerStackHolder(Module):
                     )
                 continue
             # 2-D stacks (e.g. norm weights `[L, dim]`) have no axis 2 to merge.
+            # Stacks below `min_param_bytes` per layer will stay replicated, so
+            # flattening them is unnecessary.
             if (
                 param is None
                 or param.dim() < 3
+                or (
+                    min_param_bytes > 0
+                    and _per_layer_bytes(param) < min_param_bytes
+                )
                 or not can_flatten(*param.shape[1:3])
             ):
                 continue
@@ -1298,15 +1311,23 @@ class LayerStackHolder(Module):
             )
         return dict(self.layer_shapes)
 
-    def plan_shard_dims(self, degree: int) -> dict[str, int]:
+    def plan_shard_dims(
+        self, degree: int, *, min_param_bytes: int = 0
+    ) -> dict[str, int | None]:
         """Returns the axis ``apply_simple_fsdp`` shards each stack on.
 
         Read-only. The result reflects the stacks as currently stored, so call
         ``flatten_for`` first. Covers every stack, so a missing key downstream
-        is a bug, not a default.
+        is a bug, not a default. Entries with ``None`` stay replicated across
+        FSDP ranks (per-layer size below ``min_param_bytes``).
         """
         return {
-            name: 1 if name in self.layer_shapes else _shard_dim(param, degree)
+            name: (
+                None
+                if min_param_bytes > 0
+                and _per_layer_bytes(param) < min_param_bytes
+                else (1 if name in self.layer_shapes else _shard_dim(param, degree))
+            )
             for name, param in self._parameters.items()
             if param is not None
         }
@@ -1334,7 +1355,9 @@ class LayerStackHolder(Module):
         """
         for name, shape in self.layer_shapes.items():
             param = self._parameters.get(name)
-            if not isinstance(param, DTensor):
+            if not isinstance(param, DTensor) or not isinstance(
+                param.placements[-1], Shard
+            ):
                 continue
             mesh, dim1_len = param.device_mesh, shape[0]
             if (mesh, dim1_len) in self.split_meshes:
@@ -1425,6 +1448,16 @@ class LayerStackHolder(Module):
         # SimpleFSDP shards on the last mesh axis. Earlier axes, such as HSDP's
         # replicate axis, are kept as they are.
         *outer, last = layer.placements
+        if isinstance(last, Replicate):
+            viewed = layer.to_local().view(shape)
+            return DTensor.from_local(
+                viewed,
+                layer.device_mesh,
+                layer.placements,
+                run_check=False,
+                shape=shape,
+                stride=viewed.stride(),
+            )
         if last != Shard(0):
             raise ValueError(
                 f"expected SimpleFSDP's Shard(0) on the last mesh axis, got "
@@ -2957,7 +2990,13 @@ def _stacked_model_class(
                 parallelism_context=pdims,
                 training=kwargs.get("training"),
             )
-            configure_simple_fsdp_shard_dims(self, pdims)
+            configure_simple_fsdp_shard_dims(
+                self,
+                pdims,
+                min_param_bytes=getattr(
+                    kwargs.get("parallelism"), "fsdp_min_param_bytes", 0
+                ),
+            )
         model = base.parallelize(self, **kwargs)
         if use_scan:
             for holder in model.modules():

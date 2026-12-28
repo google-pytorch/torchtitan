@@ -85,7 +85,12 @@ def parallelize_deepseekv3(
     )
 
     annotate_expert_unshard_fqns(model)
-  configure_deepseek_v3_simple_fsdp_shard_dims(model, parallelism_context)
+  parallelism = kwargs.get("parallelism")
+  configure_deepseek_v3_simple_fsdp_shard_dims(
+      model,
+      parallelism_context,
+      min_param_bytes=getattr(parallelism, "fsdp_min_param_bytes", 0),
+  )
   model = GraphTrainerDeepSeekV3Model.parallelize(
       model,
       training=training,

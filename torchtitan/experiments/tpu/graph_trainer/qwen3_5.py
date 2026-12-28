@@ -117,9 +117,14 @@ def parallelize_qwen3_5(
   model._parallelize(parallelism_context)
 
   configure_moe_aux_loss_reduction(model, parallelism_context)
-  configure_simple_fsdp_shard_dims(model, parallelism_context)
+  configure_simple_fsdp_shard_dims(
+      model, parallelism_context, min_param_bytes=parallelism.fsdp_min_param_bytes
+  )
   model = apply_qwen3_5_simple_fsdp(
-      model, parallelism_context=parallelism_context, training=training
+      model,
+      parallelism_context=parallelism_context,
+      training=training,
+      min_param_bytes=parallelism.fsdp_min_param_bytes,
   )  # pyrefly: ignore[bad-assignment]
 
   model = apply_compile(

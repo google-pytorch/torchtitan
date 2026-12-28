@@ -883,6 +883,53 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       self._qwen3_graph_config(config)
 
+  @parameterized.parameters(
+      (False, True, False),
+      (True, False, False),
+      (True, True, True),
+  )
+  def test_scan_backward_weight_prefetch_rejects(
+      self, use_scan, enable_passes, under_attn_bwd
+  ):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.enable_passes = enable_passes
+    config.compile.scan_backward_weight_prefetch = True
+    config.compile.scan_expert_all_gathers_under_attn = under_attn_bwd
+    config.compile.scan_expert_all_gathers_under_attn_bwd = under_attn_bwd
+
+    with self.assertRaisesRegex(
+        ValueError, "scan_backward_weight_prefetch"
+    ):
+      self._qwen3_graph_config(config)
+
+  @parameterized.parameters((False, True), (True, False))
+  def test_scan_backward_drop_pipeline_ties_rejects(
+      self, use_scan, enable_passes
+  ):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.enable_passes = enable_passes
+    config.compile.scan_backward_drop_pipeline_ties = True
+
+    with self.assertRaisesRegex(
+        ValueError, "scan_backward_drop_pipeline_ties requires"
+    ):
+      self._qwen3_graph_config(config)
+
+  def test_scan_backward_drop_pipeline_ties_fence_gather_inputs_needs_drop(
+      self,
+  ):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = True
+    config.compile.enable_passes = True
+    config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs = True
+
+    with self.assertRaisesRegex(
+        ValueError, "pipeline_ties_fence_gather_inputs requires"
+    ):
+      self._qwen3_graph_config(config)
+
   def test_scan_offload_warns_that_the_budget_is_ignored(self) -> None:
     config = qwen3_8b()
     config.compile.use_scan_layers = True

@@ -898,6 +898,26 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       self._qwen3_graph_config(config)
 
+  @parameterized.named_parameters(
+      ("without_scan", False, True, False),
+      ("without_enable_passes", True, False, False),
+      ("with_scan_and_enable_passes", True, True, True),
+  )
+  def test_scan_fuse_fp32_grad_accum_validation(
+      self, use_scan: bool, enable_passes: bool, should_accept: bool
+  ) -> None:
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.enable_passes = enable_passes
+    config.compile.scan_fuse_fp32_grad_accum = True
+
+    if should_accept:
+      graph_config = self._qwen3_graph_config(config)
+      self.assertTrue(graph_config.compile.scan_fuse_fp32_grad_accum)
+    else:
+      with self.assertRaisesRegex(ValueError, "scan_fuse_fp32_grad_accum"):
+        self._qwen3_graph_config(config)
+
   def test_scan_offload_warns_that_the_budget_is_ignored(self) -> None:
     config = qwen3_8b()
     config.compile.use_scan_layers = True
@@ -4833,6 +4853,65 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
         "--config=graph_trainer_qwen3_debugmodel",
     ])
     self.assertFalse(default.tpu_config.log_required_ep_capacity_factor)
+
+
+class InGraphOptimStepFinitenessTest(absltest.TestCase):
+  """In-graph optim_step must match Optim._update's non-finite guard."""
+
+  def _make_engine(
+      self, raw_loss: float | None, raw_norm: float | None
+  ) -> TpuGraphTrainingEngine:
+    engine = object.__new__(TpuGraphTrainingEngine)
+    engine._optimizer_in_graph = True
+    engine.optim = SimpleNamespace(
+        lr_schedulers=SimpleNamespace(step=mock.Mock()), ema=None
+    )
+    engine.device = torch.device("cpu")
+    engine.num_completed_steps = 0
+    engine.loss = torch.tensor(raw_loss) if raw_loss is not None else None
+    engine._last_grad_norm = (
+        torch.tensor(raw_norm) if raw_norm is not None else None
+    )
+    engine.parallelism_context = SimpleNamespace(
+        pp_enabled=False, get_optional_mesh=lambda *_a, **_k: None
+    )
+    return engine
+
+  def test_finite_step_advances_schedule_and_returns_norm(self):
+    engine = self._make_engine(1.5, 2.5)
+    grad_norm = engine.optim_step()
+    engine.optim.lr_schedulers.step.assert_called_once()
+    self.assertEqual(engine.num_completed_steps, 1)
+    self.assertAlmostEqual(float(grad_norm.item()), 2.5)
+
+  def test_all_reduces_loss_finiteness_over_loss_mesh(self):
+    engine = self._make_engine(1.5, 2.5)
+    fake_group = object()
+    fake_mesh = SimpleNamespace(get_group=lambda: fake_group)
+    engine.parallelism_context = SimpleNamespace(
+        get_optional_mesh=lambda name: fake_mesh if name == "loss" else None
+    )
+    with mock.patch.object(torch.distributed, "all_reduce") as mock_all_reduce:
+      engine.optim_step()
+    mock_all_reduce.assert_called_once()
+    args, kwargs = mock_all_reduce.call_args
+    self.assertEqual(int(args[0].item()), 1)
+    self.assertEqual(kwargs["op"], torch.distributed.ReduceOp.MIN)
+    self.assertIs(kwargs["group"], fake_group)
+
+  def test_nonfinite_loss_or_grad_norm_stops_before_advancing_state(self):
+    for name, raw_loss, raw_norm in (
+        ("nan_grad_norm", 1.0, float("nan")),
+        ("inf_grad_norm", 1.0, float("inf")),
+        ("nan_loss", float("nan"), 1.0),
+        ("inf_loss", float("inf"), 1.0),
+    ):
+      with self.subTest(case=name):
+        engine = self._make_engine(raw_loss, raw_norm)
+        with self.assertRaisesRegex(RuntimeError, "not finite"):
+          engine.optim_step()
+        engine.optim.lr_schedulers.step.assert_not_called()
+        self.assertEqual(engine.num_completed_steps, 0)
 
 
 if __name__ == "__main__":

@@ -658,6 +658,36 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             return super().optim_step()
         # The gradient norm is clipped inside the joint graph; return the saved
         # pre-clip norm (reduced if DTensor), or zero when clipping is off.
+        grad_norm = self._last_grad_norm
+        if grad_norm is None:
+            grad_norm = torch.zeros((), device=self.device)
+        elif isinstance(grad_norm, DTensor):
+            grad_norm = grad_norm.full_tensor()
+
+        # Match Optim._update's non-finite guard so an in-graph NaN/Inf step
+        # halts on the next stream sync before advancing LR/EMA/step counters
+        # (note: AdamW already ran inside the joint graph and grad_norm is
+        # checked when gradient clipping is enabled).
+        step_is_finite = torch.isfinite(grad_norm).all()
+        if self.loss is not None:
+            loss_is_finite = torch.isfinite(self.loss).all().to(torch.int32)
+            # The "loss" mesh is the flattened ("dp", "cp") mesh
+            # (ParallelismContext). All-reduce with MIN (matching
+            # Optim._update) so a NaN/Inf loss on any DP/CP rank causes all
+            # ranks to abort together rather than hanging on a later collective.
+            loss_mesh = self.parallelism_context.get_optional_mesh("loss")
+            if loss_mesh is not None:
+                torch.distributed.all_reduce(
+                    loss_is_finite,
+                    op=torch.distributed.ReduceOp.MIN,
+                    group=loss_mesh.get_group(),
+                )
+            step_is_finite = loss_is_finite.logical_and(step_is_finite)
+        torch._assert_async(
+            step_is_finite,
+            "Loss or gradient norm is not finite. Stopping before advancing the step.",
+        )
+
         if hasattr(self, "checkpointer"):
             self.checkpointer.maybe_wait_for_staging()
         self.optim.lr_schedulers.step()
@@ -665,11 +695,6 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         if getattr(self.optim, "ema", None) is not None:
             self.optim.ema.step(current_step)
         self.num_completed_steps = current_step
-        grad_norm = self._last_grad_norm
-        if grad_norm is None:
-            return torch.zeros((), device=self.device)
-        if isinstance(grad_norm, DTensor):
-            grad_norm = grad_norm.full_tensor()
         return grad_norm
 
     def _configure_ep_drop_stats(self) -> bool:

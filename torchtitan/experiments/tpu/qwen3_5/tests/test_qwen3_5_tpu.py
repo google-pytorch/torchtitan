@@ -19,7 +19,6 @@ Covers:
 import copy
 import dataclasses
 import functools
-import os
 import re
 from types import SimpleNamespace
 from unittest import mock
@@ -48,6 +47,10 @@ from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExpertsConverter,
 )
 from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
+from torchtitan.experiments.tpu.components.router import (
+    TpuRoundRobinTokenChoiceTopKRouter,
+    TpuTokenChoiceTopKRouter,
+)
 from torchtitan.experiments.tpu.muse_glimmer.attention import SlidingWindowScaledDotProductInnerAttention
 import torchtitan.experiments.tpu.qwen3_5 as qwen3_5_tpu
 from torchtitan.experiments.tpu.qwen3_5 import config_registry
@@ -2701,22 +2704,68 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     ):
       self.assertFalse(dispatcher.fuse_route_score_backward)
 
-    self.assertFalse(cfg.debug.moe_force_load_balance)
-    self.assertTrue(bal.debug.moe_force_load_balance)
-    routers = [
-        r
-        for _, r, _, _ in bal.model.traverse(
-            TokenChoiceTopKRouter.Config
-        )
-    ]
-    self.assertNotEmpty(routers)
-    for router in routers:
-      self.assertTrue(router._debug_force_load_balance)
-    apply_tpu_graph_trainer_model_transforms(copy.deepcopy(bal))
+    self.assertTrue(cfg.compile.max_async_overlap)
+    self.assertTrue(cfg.tpu_config.ep_router_vpu_gather)
+    self.assertTrue(cfg.tpu_config.ep_roe_bf16_fused_bwd_gather)
 
-    bal.debug.moe_force_load_balance = False
-    for router in routers:
-      router._debug_force_load_balance = False
+    def routers(c):
+      return [
+          r for _, r, _, _ in c.model.traverse(TokenChoiceTopKRouter.Config)
+      ]
+
+    # The real-router recipe keeps `TpuRouterConverter`'s top-k router; the
+    # balanced benchmark swaps in its round-robin TPU variant (upstream #4908
+    # replaced `debug.moe_force_load_balance`).
+    num_layers = len(cfg.model.layers)
+    self.assertLen(routers(cfg), num_layers)
+    for router in routers(cfg):
+      self.assertIs(type(router), TpuTokenChoiceTopKRouter.Config)
+    self.assertLen(routers(bal), num_layers)
+    for router in routers(bal):
+      self.assertIs(type(router), TpuRoundRobinTokenChoiceTopKRouter.Config)
+
+    # What the trainer builds: graph-trainer transforms, the EP update
+    # (`ep_router_vpu_gather`, `ep_roe_bf16_fused_bwd_gather`), then the
+    # discarded-token-counter override.
+    built = copy.deepcopy(bal)
+    apply_tpu_graph_trainer_model_transforms(built)
+    built.model.update_from_config(
+        config=built, global_batch_size=1, local_global_batch_size=1
+    )
+    apply_overrides(
+        OverrideConfig(
+            imports=[config_registry._DISCARDED_TOKEN_COUNTER_OVERRIDE]
+        ),
+        built,
+    )
+    built_routers = routers(built)
+    self.assertLen(built_routers, num_layers)
+    for router in built_routers:
+      self.assertIsInstance(router, TpuRoundRobinTokenChoiceTopKRouter.Config)
+      self.assertTrue(router.vpu_gather_fwd)
+    with torch.device("meta"):
+      router_module = built_routers[0].build()
+    self.assertIsInstance(router_module, TpuRoundRobinTokenChoiceTopKRouter)
+    self.assertTrue(router_module.vpu_gather_fwd)
+    self.assertTrue(router_module.vpu_gather_bwd)
+    routed = [
+        e for _, e, _, _ in built.model.traverse(TpuRoutedExperts.Config)
+    ]
+    self.assertLen(routed, num_layers)
+    for experts in routed:
+      self.assertTrue(experts.roe_bf16_fused_bwd_gather)
+      self.assertTrue(experts.scale_before_down_proj)
+
+    # Apart from the routers, the balanced benchmark is the scan recipe.
+    for (_, b, parent, attr), (_, r, _, _) in zip(
+        list(bal.model.traverse(TokenChoiceTopKRouter.Config)),
+        list(cfg.model.traverse(TokenChoiceTopKRouter.Config)),
+        strict=True,
+    ):
+      if isinstance(parent, list):
+        parent[attr] = r
+      else:
+        setattr(parent, attr, r)
     self.assertEqual(repr(bal), repr(cfg))
 
   def test_ep_recipes(self):

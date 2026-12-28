@@ -29,6 +29,7 @@ bounds on each).
 from dataclasses import dataclass, replace
 import logging
 import math
+import os
 from typing import Any, Literal, NamedTuple, get_args
 import weakref
 

@@ -1073,9 +1073,10 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
     TPU7x-4x4x8 (128 chips); 2.830 -> 2.655 s/step (26.30% -> 28.06% MFU) on
     256 chips.
   - `compile.max_async_overlap`: -40 ms/step on 256 chips.
-  - BF16 Ring-of-Experts fused backward gather: -105 ms/step together with
-    direct-3D GMM and pre-all-gather 3D token layout changes that are not on
-    `main`.
+  - BF16 Ring-of-Experts fused backward gather (the only one of these
+    kernels on `main`): -30 ms/step on 256 chips (3.040 -> 3.010 s/step);
+    -105 ms/step with the direct-3D GMM and pre-all-gather 3D token layout
+    kernels, which are not on `main`.
   """
   cfg = _qwen35_moe_397b_4k_ep16_scan()
   # Upstream #4908 replaced `debug.moe_force_load_balance` with

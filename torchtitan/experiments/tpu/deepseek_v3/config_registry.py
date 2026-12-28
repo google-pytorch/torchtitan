@@ -32,6 +32,7 @@ from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExpertsConverter,
 )
 from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
+from torchtitan.experiments.tpu.components.packed_sdpa import use_packed_document_sdpa
 from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INDEXER_MASK,
 )
@@ -150,7 +151,10 @@ def deepseek_v3_debugmodel() -> TPUTrainerConfig:
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       metrics=MetricsProcessor.Config(log_freq=1),
-      model=model_registry("debugmodel", attn_backend="sdpa"),
+      # No Splash patch: the SDPA itself must mask the packed documents.
+      model=use_packed_document_sdpa(
+          model_registry("debugmodel", attn_backend="sdpa")
+      ),
       dataloader=c4_test_dataloader(),
       optim=Optim.Config(
           optimizer=default_adamw(lr=8e-4, implementation="foreach"),

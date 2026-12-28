@@ -94,6 +94,9 @@ class TPUConfig:
   # `ep_scale_before_down_proj=True` and `use_gmm_v2=True` on
   # `TpuGroupedExperts`).
   ep_roe_bf16_fused_bwd_gather: bool | None = None
+  # True all-gathers the routing ids and scores as lane-dense views (see
+  # `TpuAllToAllTokenDispatcher.Config.roe_lane_dense_routing`).
+  ep_roe_lane_dense_routing: bool | None = None
   # TpuGraphTrainer only. True logs each MoE layer's required EP capacity
   # factor on every metrics step: the smallest `ep_capacity_factor` that would
   # have dropped no route in that step. That is the most-loaded token chunk's

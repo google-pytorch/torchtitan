@@ -53,6 +53,7 @@ def use_expert_parallel(
     router_vpu_gather: bool | None = None,
     quantize_token_all_gather: bool | None = None,
     roe_bf16_fused_bwd_gather: bool | None = None,
+    roe_lane_dense_routing: bool | None = None,
 ) -> None:
   """Configures a MoE model config for expert parallelism on TPU.
 
@@ -135,6 +136,10 @@ def use_expert_parallel(
       (``TpuRoutedExperts.Config.roe_bf16_fused_bwd_gather``). Requires
       ``scale_before_down_proj=True`` and ``use_gmm_v2=True`` on
       ``TpuGroupedExperts``; raises ``ValueError`` otherwise.
+    roe_lane_dense_routing: Optional override for all-gathering the routing
+      ids and scores as lane-dense views
+      (``TpuAllToAllTokenDispatcher.Config.roe_lane_dense_routing``); ``None``
+      preserves the dispatcher's setting.
   """
   if ep_degree > 1 and router_vpu_gather is not None:
     for _, router, parent, field_name in list(
@@ -248,6 +253,8 @@ def use_expert_parallel(
           derive_kwargs["ep_quantize_token_all_gather"] = (
               quantize_token_all_gather
           )
+        if roe_lane_dense_routing is not None:
+          derive_kwargs["roe_lane_dense_routing"] = roe_lane_dense_routing
         ep_dispatcher = torchtitan.config.derive(
             dispatcher,
             TpuAllToAllTokenDispatcher.Config,
@@ -331,6 +338,9 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       ),
       roe_bf16_fused_bwd_gather=getattr(
           tpu_cfg, "ep_roe_bf16_fused_bwd_gather", None
+      ),
+      roe_lane_dense_routing=getattr(
+          tpu_cfg, "ep_roe_lane_dense_routing", None
       ),
   )
 

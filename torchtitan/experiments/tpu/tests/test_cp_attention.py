@@ -712,6 +712,50 @@ class CPValidationTest(parameterized.TestCase):
       config.training.num_tokens_per_microbatch_per_dp_rank = 256
       config.__post_init__()
 
+  def test_validate_sequence_lengths_accounts_for_headtail_stripes(self):
+    """KV all-gather CP validation includes headtail_stripes in 2 * cp * stripes."""
+
+    def _striped_config(cp, stripes, seq_len, num_tokens):
+      config = self._config("all_gather", cp=cp)
+      for layer in config.model.layers:
+        layer.attention.inner_attention.headtail_stripes = stripes
+      config.training.max_context_length = seq_len
+      config.training.num_tokens_per_microbatch_per_dp_rank = num_tokens
+      return config
+
+    # seq_len=16 is divisible by 2 * cp = 8, but NOT by 2 * cp * stripes = 32.
+    bad_seq = _striped_config(cp=4, stripes=4, seq_len=16, num_tokens=16)
+    with self.assertRaisesRegex(
+        ValueError, "2 \\* cp \\* headtail_stripes.*divisible by 32"
+    ):
+      bad_seq.__post_init__()
+
+    # Short streams (< seq_len) with stripes > 1 fail immediately with the
+    # full-sequence multiple requirement (matching cp_shard).
+    for short_tokens in (16, 32):
+      bad_short = _striped_config(
+          cp=4, stripes=4, seq_len=64, num_tokens=short_tokens
+      )
+      with self.assertRaisesRegex(ValueError, "multiple of 64"):
+        bad_short.__post_init__()
+
+    # Exact multiples of 2 * cp * stripes (and full-sequence batches) pass.
+    for seq_len, num_tokens in ((32, 32), (32, 64), (64, 128)):
+      good = _striped_config(
+          cp=4, stripes=4, seq_len=seq_len, num_tokens=num_tokens
+      )
+      good.__post_init__()
+
+    # Invalid (< 1) and mixed headtail_stripes fail even without training=.
+    bad_zero = _striped_config(cp=4, stripes=0, seq_len=32, num_tokens=32)
+    with self.assertRaisesRegex(ValueError, "headtail_stripes must be >= 1"):
+      validate_tpu_context_parallel(bad_zero.model, bad_zero.parallelism)
+
+    mixed = _striped_config(cp=4, stripes=4, seq_len=32, num_tokens=32)
+    mixed.model.layers[0].attention.inner_attention.headtail_stripes = 2
+    with self.assertRaisesRegex(ValueError, "Inconsistent headtail_stripes"):
+      validate_tpu_context_parallel(mixed.model, mixed.parallelism)
+
   @parameterized.named_parameters(
       ("q_block", dict(sa_block_q=384), "sa_block_q"),
       ("kv_block", dict(sa_block_kv=3072), "sa_block_kv"),

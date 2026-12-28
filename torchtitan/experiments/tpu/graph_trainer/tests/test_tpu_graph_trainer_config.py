@@ -173,9 +173,15 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuRoutedExperts,
 )
 from torchtitan.models.common import ComplexRoPE, Linear
+from torchtitan.models.common.activation import Sigmoid
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.feed_forward import FeedForward
-from torchtitan.models.common.moe import MoE, MoELoadBalanceAuxLoss
+from torchtitan.models.common.linear import RouterGateLinear
+from torchtitan.models.common.moe import (
+    MoE,
+    MoELoadBalanceAuxLoss,
+    TokenChoiceTopKRouter,
+)
 from torchtitan.models.deepseek_v3.model import DeepSeekV3Model
 from torchtitan.models.llama3 import build_model_config as llama3_model_registry
 from torchtitan.trainer import prepare_model_config
@@ -3424,6 +3430,36 @@ class TpuGraphTrainerAuxLossOutputsTest(absltest.TestCase):
     )
 
 
+def _single_trace_engine() -> TpuGraphTrainingEngine:
+  """A bare engine that traces one step, then replays it uncompiled."""
+  trainer = object.__new__(tpu_graph_trainer_module.TpuGraphTrainingEngine)
+  trainer._traced_step = None
+  trainer._graph_runner = None
+  trainer._trace_cache = {}
+  trainer._collect_moe_routing_metrics = False
+  trainer._ep_drop_stats_enabled = False
+  trainer._ep_load_stats_enabled = False
+  trainer._aux_loss_outputs_enabled = False
+  trainer.parallelism_context = None
+  # No main-loss gradient, so the weight gradient is the aux loss's alone.
+  trainer.loss_fn = (
+      lambda pred, labels, *, global_valid_tokens: pred.sum() * 0.0
+  )
+  trainer._graph_splitter = SimpleNamespace(enabled=False)
+  trainer._prepare_trace_inputs = None
+  trainer._prepare_trace_call_inputs = None
+  trainer.config = SimpleNamespace(
+      compile=TpuGraphTrainerCompileConfig(
+          enable=False,
+          enable_passes=False,
+          pass_pipeline="none",
+          max_traced_shapes=1,
+      ),
+      debug=SimpleNamespace(spmd_typechecking=False),
+  )
+  return trainer
+
+
 class TpuGraphTrainerAuxLossDenominatorTest(absltest.TestCase):
   """The traced step reads each step's aux-loss denominator, not step 1's."""
 
@@ -3441,31 +3477,7 @@ class TpuGraphTrainerAuxLossDenominatorTest(absltest.TestCase):
 
     model = LinearWithAuxLoss()
     params = tuple(p for p in model.parameters() if p.requires_grad)
-    trainer = object.__new__(tpu_graph_trainer_module.TpuGraphTrainingEngine)
-    trainer._traced_step = None
-    trainer._graph_runner = None
-    trainer._trace_cache = {}
-    trainer._collect_moe_routing_metrics = False
-    trainer._ep_drop_stats_enabled = False
-    trainer._ep_load_stats_enabled = False
-    trainer._aux_loss_outputs_enabled = False
-    trainer.parallelism_context = None
-    # No main-loss gradient, so the weight gradient is the aux loss's alone.
-    trainer.loss_fn = (
-        lambda pred, labels, *, global_valid_tokens: pred.sum() * 0.0
-    )
-    trainer._graph_splitter = SimpleNamespace(enabled=False)
-    trainer._prepare_trace_inputs = None
-    trainer._prepare_trace_call_inputs = None
-    trainer.config = SimpleNamespace(
-        compile=TpuGraphTrainerCompileConfig(
-            enable=False,
-            enable_passes=False,
-            pass_pipeline="none",
-            max_traced_shapes=1,
-        ),
-        debug=SimpleNamespace(spmd_typechecking=False),
-    )
+    trainer = _single_trace_engine()
     self.addCleanup(AuxLoss.set_step_denominator, None)
     x = torch.randn(4, 4)
     labels = torch.zeros(4, 3)
@@ -3482,6 +3494,69 @@ class TpuGraphTrainerAuxLossDenominatorTest(absltest.TestCase):
       self.assertIs(AuxLoss._step_denominator, global_valid_tokens)
     self.assertLen(trainer._trace_cache, 1)
     torch.testing.assert_close(grads[1], grads[0] * 4.0)
+
+  def test_cached_step_recomputes_the_sequence_aux_loss(self):
+    """Each cached step's aux gradient comes from its own routing and padding.
+
+    The sequence-wise loss reads its per-sequence expert counts and padding
+    from the step's inputs, so the graph traced at step 1 matches eager at
+    step 2 (the #394/#502 bug class: a step-1 value frozen into the graph).
+    """
+    class RouterScores(nn.Module):
+
+      def __init__(self, router: TokenChoiceTopKRouter) -> None:
+        super().__init__()
+        self.router = router
+
+      def forward(self, x, padding_mask_T):
+        topk_scores_TK, _, _ = self.router(x, padding_mask_T=padding_mask_T)
+        return topk_scores_TK
+
+    batch, seq_len, dim, num_experts, top_k = 2, 4, 4, 8, 2
+    torch.manual_seed(0)
+    router = TokenChoiceTopKRouter.Config(
+        num_experts=num_experts,
+        top_k=top_k,
+        gate=RouterGateLinear.Config(in_features=dim, out_features=num_experts),
+        score_func=Sigmoid.Config(),
+        aux_loss=MoELoadBalanceAuxLoss.Config(
+            type="sequence_wise",
+            top_k=top_k,
+            coeff=1.0,
+            global_batch_size=batch,
+            seq_len=seq_len,
+        ),
+    ).build()
+    with torch.no_grad():
+      router.gate.weight.normal_()
+    model = RouterScores(router)
+    weight = router.gate.weight
+    trainer = _single_trace_engine()
+    num_tokens = batch * seq_len
+    labels = torch.zeros(num_tokens, top_k)
+    global_valid_tokens = torch.tensor(float(num_tokens))
+    traced_grads = []
+    # Step 1 traces; step 2 runs the cached graph on new tokens and padding
+    # (the end of sequence 1, then of sequence 2).
+    for padded_tokens in (slice(seq_len - 1, seq_len), slice(-3, None)):
+      x = torch.randn(num_tokens, dim)
+      padding_mask_T = torch.zeros(num_tokens, dtype=torch.bool)
+      padding_mask_T[padded_tokens] = True
+      topk_scores_TK = model(x, padding_mask_T)
+      (eager_grad,) = torch.autograd.grad((topk_scores_TK * 0).sum(), weight)
+      weight.grad = None
+      trainer._make_fx_forward_backward_microbatch(
+          model,
+          x,
+          labels,
+          global_valid_tokens,
+          (weight,),
+          {"padding_mask_T": padding_mask_T},
+      )
+      torch.testing.assert_close(weight.grad, eager_grad)
+      traced_grads.append(weight.grad.clone())
+    self.assertLen(trainer._trace_cache, 1)
+    self.assertFalse(torch.allclose(traced_grads[0], traced_grads[1]))
 
 
 class ForeachGradAccumulationTest(absltest.TestCase):

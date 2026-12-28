@@ -2675,6 +2675,85 @@ class TestPeriodicMoePipeline(unittest.TestCase):
             )
 
     @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_moe_pipeline_matches_unsplit_with_sequence_aux_loss(self):
+        """Split on whole sequences, the sequence-wise loss keeps its gradient.
+
+        Each microbatch weights its loss by its share of the global batch
+        (``num_local_tokens / (global_batch_size * seq_len)``), so the two
+        microbatches' router gradients add up to the unsplit one.
+        """
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+            _run_moe_pipelined_layers,
+        )
+        from torchtitan.models.common.activation import Sigmoid
+        from torchtitan.models.common.linear import RouterGateLinear
+        from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
+
+        torch.manual_seed(0)
+        dim, num_experts, top_k = 8, 8, 2
+        block = self._make_generic_moe_block_cls()(dim, num_experts)
+        router = DeepSeekV3Router.Config(
+            num_experts=num_experts,
+            top_k=top_k,
+            gate=RouterGateLinear.Config(in_features=dim, out_features=num_experts),
+            score_func=Sigmoid.Config(),
+            num_expert_groups=4,
+            num_limited_groups=2,
+            aux_loss=MoELoadBalanceAuxLoss.Config(
+                type="sequence_wise",
+                top_k=top_k,
+                coeff=1.0,
+                global_batch_size=TOKENS // SEQ_LEN,
+                seq_len=SEQ_LEN,
+            ),
+        ).build()
+        with torch.no_grad():
+            router.gate.weight.normal_()
+        router.train()
+        block.moe.router = router
+        params = {k: v.detach().clone() for k, v in block.named_parameters()}
+        mask = self._padding_mask()
+        x = torch.randn(TOKENS, dim)
+
+        def gate_grad(run_block):
+            run_params = {
+                k: v.clone().requires_grad_(True) for k, v in params.items()
+            }
+            # Zero main loss, so the gate gradient is the aux loss's alone.
+            (run_block(run_params) * 0).sum().backward()
+            return run_params["moe.router.gate.weight"].grad
+
+        want = gate_grad(
+            lambda p: torch.func.functional_call(
+                block, p, (x,), {"padding_mask": mask}
+            )
+        )
+        # The aux gradient reaches the gate, so a dropped one would show.
+        self.assertGreater(want.abs().sum().item(), 0)
+        for mode in ("1", "2"):
+            with (
+                set_unflatten_seq_len(SEQ_LEN),
+                patch.dict(os.environ, {"TT_SCAN_MOE_PIPELINE": mode}),
+            ):
+                plan = _prepare_moe_pipeline([block], x, (), {"padding_mask": mask})
+                self.assertIsNotNone(plan)
+                got = gate_grad(
+                    lambda p: _run_moe_pipelined_layers(
+                        x,
+                        (),
+                        [block],
+                        lambda _pos: p,
+                        plan,
+                        save_outputs=False,
+                        kwargs={"padding_mask": mask},
+                    )
+                )
+            torch.testing.assert_close(
+                got, want, rtol=1e-5, atol=1e-5, msg=f"mode={mode}"
+            )
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_model_agnostic_fullgraph_scan_checkpoint_parity(self):
         """Model-agnostic MoE pipeline traces cleanly under fullgraph scan + checkpoint."""
         from torch._higher_order_ops.scan import scan

@@ -58,6 +58,11 @@ class StepMetrics:
     global_ntokens_seen: torch.Tensor | int
     grad_norm: torch.Tensor
     lr_metrics: dict[str, Any]
+    # Throughput bookkeeping of the steps up to ``step``, taken from the
+    # metrics processor when the reductions are queued so that steps fetched
+    # before a deferred log is written are not counted as this step's.
+    ntokens_since_last_log: int = 0
+    data_loading_times: list[float] = field(default_factory=list)
 
 
 def prepare_model_config(
@@ -505,6 +510,11 @@ class Trainer(Configurable):
     ) -> StepMetrics:
         """Enqueue the loss reductions of the step just run without a host sync."""
         engine = self.engine
+        metrics_processor = self.metrics_processor
+        ntokens_since_last_log = metrics_processor.ntokens_since_last_log
+        data_loading_times = list(metrics_processor.data_loading_times)
+        metrics_processor.ntokens_since_last_log = 0
+        metrics_processor.data_loading_times.clear()
         parallelism_context = engine.parallelism_context
         global_ntokens_seen: torch.Tensor | int = engine.ntokens_seen
         global_avg_loss = global_max_loss = accumulated_loss
@@ -539,6 +549,8 @@ class Trainer(Configurable):
             global_ntokens_seen=global_ntokens_seen,
             grad_norm=grad_norm,
             lr_metrics=lr_metrics,
+            ntokens_since_last_log=ntokens_since_last_log,
+            data_loading_times=data_loading_times,
         )
 
     def _should_defer_step_metrics(self, step: int) -> bool:
@@ -584,13 +596,22 @@ class Trainer(Configurable):
             **collect_aux_loss_metrics(engine.parallelism_context),
         }
         extra_metrics.update(get_moe_load_balancing_metrics(engine.model_parts))
-        self.metrics_processor.log(
+        # Log with this step's throughput bookkeeping, then hand back what later
+        # steps fetched meanwhile (``log`` resets the counters).
+        metrics_processor = self.metrics_processor
+        later_ntokens = metrics_processor.ntokens_since_last_log
+        later_data_loading_times = list(metrics_processor.data_loading_times)
+        metrics_processor.ntokens_since_last_log = step_metrics.ntokens_since_last_log
+        metrics_processor.data_loading_times[:] = step_metrics.data_loading_times
+        metrics_processor.log(
             step_metrics.step,
             global_avg_loss,
             global_max_loss,
             float(step_metrics.grad_norm.item()),
             extra_metrics=extra_metrics,
         )
+        metrics_processor.ntokens_since_last_log = later_ntokens
+        metrics_processor.data_loading_times[:] = later_data_loading_times
 
     @record
     def train(self):

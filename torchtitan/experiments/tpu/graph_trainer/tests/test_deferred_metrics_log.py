@@ -16,6 +16,8 @@ from torch.distributed.device_mesh import init_device_mesh
 from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     TpuGraphTrainer,
 )
+from torchtitan.observability.metrics import BaseLogger, MetricsProcessor
+from torchtitan.tools.utils import NoColor
 from torchtitan.trainer import Trainer
 
 _TOKENS_PER_STEP = 8
@@ -72,6 +74,8 @@ class _FakeMetricsProcessor:
         self.events = events
         self.log_freq = log_freq
         self.logged = {}
+        self.ntokens_since_last_log = 0
+        self.data_loading_times = []
 
     def should_log(self, step):
         return step == 1 or step % self.log_freq == 0
@@ -107,7 +111,9 @@ def _make_trainer(
     trainer.gradient_accumulation_steps = 1
     trainer.num_pp_microbatches = 1
     trainer.config = SimpleNamespace(
-        training=SimpleNamespace(steps=steps),
+        training=SimpleNamespace(
+            steps=steps, num_tokens_per_microbatch_per_dp_rank=_TOKENS_PER_STEP
+        ),
         metrics=SimpleNamespace(enable_moe_routing=False),
     )
     trainer._defer_metrics_log = defer
@@ -202,6 +208,104 @@ class DeferredMetricsLogTest(absltest.TestCase):
         self.assertTrue(trainer._can_defer_step_metrics())
         trainer.config.metrics.enable_moe_routing = True
         self.assertFalse(trainer._can_defer_step_metrics())
+
+
+class _RecordingLogger(BaseLogger):
+    def __init__(self):
+        self.steps = []
+
+    def log(self, metrics, step):
+        self.steps.append(step)
+
+
+class _RecordingMetricsProcessor(MetricsProcessor):
+    """The real ``MetricsProcessor.log``, recording the bookkeeping it sees."""
+
+    def log(self, step, *args, **kwargs):
+        self.seen[step] = (self.ntokens_since_last_log, len(self.data_loading_times))
+        super().log(step, *args, **kwargs)
+
+
+def _real_metrics_processor(log_freq):
+    processor = _RecordingMetricsProcessor.__new__(_RecordingMetricsProcessor)
+    processor.seen = {}
+    processor.config = SimpleNamespace(log_freq=log_freq)
+    processor.logger = _RecordingLogger()
+    context = SimpleNamespace(non_data_parallel_size=1)
+    # The parallelism attribute is renamed across trainer versions.
+    processor.parallelism_context = context
+    processor.parallel_dims = context
+    processor.device_memory_monitor = SimpleNamespace(
+        get_peak_stats=lambda: SimpleNamespace(
+            max_active_gib=0.0,
+            max_active_pct=0.0,
+            max_reserved_gib=0.0,
+            max_reserved_pct=0.0,
+            num_alloc_retries=0,
+            num_ooms=0,
+        ),
+        reset_peak_stats=lambda: None,
+    )
+    processor.color = NoColor()
+    processor.gpu_peak_flops = 1e12
+    processor.ntokens_since_last_log = 0
+    processor.data_loading_times = []
+    processor.time_last_log = 0.0
+    processor.step_last_log = None
+    processor.num_flops_per_token = 1
+    processor.has_quantization = False
+    return processor
+
+
+class DeferredMetricsLogRealProcessorTest(absltest.TestCase):
+    """Drives the real data-loading bookkeeping and ``MetricsProcessor.log``."""
+
+    def _run_real(self, *, steps, log_freq, defer, mfu_steps):
+        trainer, events = _make_trainer(
+            TpuGraphTrainer,
+            steps=steps,
+            log_freq=log_freq,
+            defer=defer,
+            mfu_steps=mfu_steps,
+        )
+        trainer.metrics_processor = _real_metrics_processor(log_freq)
+        batches = Trainer.microbatch_generator(
+            trainer,
+            [SimpleNamespace(num_valid_tokens=_TOKENS_PER_STEP)] * steps,
+        )
+        for _ in range(steps):
+            Trainer.train_step(trainer, batches)
+        trainer._flush_deferred_step_metrics()
+        return trainer.metrics_processor, events
+
+    def test_log_freq_1_mfu_start_3_twelve_steps(self):
+        processor, events = self._run_real(
+            steps=12, log_freq=1, defer=True, mfu_steps=(3, 12)
+        )
+        # Steps 3 and 12 log immediately, right after deferred steps 2 and 11
+        # (the crash this guards against: an empty data_loading_times list).
+        self.assertEqual(processor.logger.steps, list(range(1, 13)))
+        self.assertEqual(events, [_d(step) for step in range(1, 13)])
+        for step in range(1, 13):
+            self.assertEqual(processor.seen[step], (_TOKENS_PER_STEP, 1), step)
+        self.assertEqual(processor.ntokens_since_last_log, 0)
+        self.assertEqual(processor.data_loading_times, [])
+
+    def test_log_freq_2_counts_unlogged_steps(self):
+        for defer in (False, True):
+            processor, _ = self._run_real(
+                steps=6, log_freq=2, defer=defer, mfu_steps=(2, 6)
+            )
+            self.assertEqual(processor.logger.steps, [1, 2, 4, 6])
+            self.assertEqual(
+                processor.seen,
+                {
+                    1: (_TOKENS_PER_STEP, 1),
+                    2: (_TOKENS_PER_STEP, 1),
+                    4: (2 * _TOKENS_PER_STEP, 2),
+                    6: (2 * _TOKENS_PER_STEP, 2),
+                },
+            )
 
 
 class DeferredMetricsLogDistributedTest(absltest.TestCase):

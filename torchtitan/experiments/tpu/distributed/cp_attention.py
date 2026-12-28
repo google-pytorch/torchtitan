@@ -136,7 +136,10 @@ def get_model_cp_headtail_stripes(model_config: Any) -> int:
         "Inconsistent headtail_stripes across KVAllGatherCPInnerAttention "
         f"layers: {sorted(found)}."
     )
-  return next(iter(found))
+  stripes = next(iter(found))
+  if stripes < 1:
+    raise ValueError(f"headtail_stripes must be >= 1, got {stripes}.")
+  return stripes
 
 
 def _normalize_cp_device(device: torch.device | str) -> torch.device:
@@ -1403,6 +1406,8 @@ def _validate_sequence_lengths(
     cp: int,
     training: Any,
     splash_attention_kernel: Any | None,
+    *,
+    headtail_stripes: int = 1,
 ) -> None:
   """Checks the sequence lengths a strategy can shard (and Splash can tile)."""
   seq_len = training.max_context_length
@@ -1416,12 +1421,18 @@ def _validate_sequence_lengths(
           f" must be divisible by cp ({cp})."
       )
     return
-  # KV all-gather cuts every sequence into 2 * cp head-tail chunks.
-  if seq_len % (2 * cp):
+  if headtail_stripes < 1:
+    raise ValueError(f"headtail_stripes must be >= 1, got {headtail_stripes}.")
+  # KV all-gather cuts every sequence into 2 * cp * headtail_stripes chunks.
+  n_chunks = 2 * cp * headtail_stripes
+  chunk_desc = (
+      "2 * cp" if headtail_stripes == 1 else "2 * cp * headtail_stripes"
+  )
+  if seq_len % n_chunks:
     raise ValueError(
-        "KV all-gather CP splits each sequence into 2 * cp head-tail chunks,"
-        f" so training.max_context_length ({seq_len}) must be divisible by"
-        f" {2 * cp}."
+        f"KV all-gather CP splits each sequence into {chunk_desc} head-tail"
+        f" chunks, so training.max_context_length ({seq_len}) must be"
+        f" divisible by {n_chunks}."
     )
   if num_tokens > seq_len and num_tokens % seq_len:
     raise ValueError(
@@ -1429,11 +1440,18 @@ def _validate_sequence_lengths(
         f" training.num_tokens_per_microbatch_per_dp_rank ({num_tokens}) must"
         f" be a multiple of training.max_context_length ({seq_len})."
     )
-  if num_tokens < seq_len and num_tokens % (2 * cp):
+  if headtail_stripes > 1 and num_tokens < seq_len:
     raise ValueError(
-        "KV all-gather CP splits the sequence into 2 * cp head-tail chunks, so"
+        f"KV all-gather CP with headtail_stripes={headtail_stripes} shards"
+        f" full sequences of training.max_context_length ({seq_len}), so"
         f" training.num_tokens_per_microbatch_per_dp_rank ({num_tokens}) must"
-        f" be divisible by {2 * cp}."
+        f" be a multiple of {seq_len}."
+    )
+  if num_tokens < seq_len and num_tokens % n_chunks:
+    raise ValueError(
+        f"KV all-gather CP splits the sequence into {chunk_desc} head-tail"
+        " chunks, so training.num_tokens_per_microbatch_per_dp_rank"
+        f" ({num_tokens}) must be divisible by {n_chunks}."
     )
   if splash_attention_kernel is None or not (
       splash_attention_kernel.use_splash_attention_kernel
@@ -1550,10 +1568,17 @@ def validate_tpu_context_parallel(
       )
     _validate_heads(fqn, attn, parallelism.tensor_parallel_degree, cp, strategy)
     strategies.add(strategy)
+  headtail_stripes = (
+      get_model_cp_headtail_stripes(model) if "all_gather" in strategies else 1
+  )
   if training is not None:
     for strategy in sorted(strategies):
       _validate_sequence_lengths(
-          strategy, cp, training, splash_attention_kernel
+          strategy,
+          cp,
+          training,
+          splash_attention_kernel,
+          headtail_stripes=headtail_stripes,
       )
   for validator in _TPU_CP_VALIDATORS:
     validator(model, parallelism)

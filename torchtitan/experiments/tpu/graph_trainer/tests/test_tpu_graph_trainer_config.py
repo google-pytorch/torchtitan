@@ -1507,6 +1507,25 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
             for layer in base.model_spec.model.layers)
     )
 
+  @parameterized.parameters(
+      "deepseek_v3_671b_fsdp_scan_ep16_4x8x8_stack1_fp8bwd_rsm_fp8dy_oq_mao_gu",
+      "deepseek_v3_671b_proxy_scan_ep4_stack1_fp8bwd_rsm_fp8dy_oq_mao_gu",
+  )
+  def test_deepseek_v3_plain_tokens_recipes_swap_gather_unpack(
+      self, base_recipe: str
+  ) -> None:
+    base = getattr(deepseek_v3_config_registry, base_recipe)()
+    plain = getattr(deepseek_v3_config_registry, base_recipe + "_plain")()
+    self.assertTrue(base.tpu_config.ep_roe_fp8_gather_unpack)
+    self.assertTrue(plain.tpu_config.ep_roe_fp8_plain_tokens)
+    self.assertFalse(plain.tpu_config.ep_roe_fp8_gather_unpack)
+    # By repr: some config fields hold objects without value equality.
+    plain.tpu_config.ep_roe_fp8_plain_tokens = (
+        base.tpu_config.ep_roe_fp8_plain_tokens
+    )
+    plain.tpu_config.ep_roe_fp8_gather_unpack = True
+    self.assertEqual(repr(plain), repr(base))
+
   def test_deepseek_v3_671b_mla_recipe_refuses_context_parallel(self) -> None:
     config = deepseek_v3_config_registry.deepseek_v3_671b_proxy_scan_mla()
     config.parallelism.context_parallel_degree = 2

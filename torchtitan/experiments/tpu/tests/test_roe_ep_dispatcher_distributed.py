@@ -1660,6 +1660,59 @@ class EpCapacityForcedOverflowTest(parameterized.TestCase):
         )
 
 
+
+def _run_e5m2_combine_grad_carriers(device, rank, world_size):
+    """e5m2 dY rows and scales reach the combine's gradient carriers."""
+    from torchtitan.experiments.tpu.kernels import fp8_token_rows
+
+    tokens_per_rank, dim = 4, 256
+    rows = 32  # dim // 128 = 2 rows of 128, padded to the FP8 row tile
+    mesh = init_device_mesh(device.type, (world_size,), mesh_dim_names=("ep",))
+    torch.manual_seed(37)
+    num_tokens = tokens_per_rank * world_size
+    partial = torch.randn(num_tokens, dim // 128, 128, device=device).to(
+        torch.bfloat16
+    ).requires_grad_()  # the same on every rank
+    grad_rows = torch.zeros(
+        num_tokens, rows, 128, device=device, dtype=torch.float8_e5m2
+    ).requires_grad_()
+    grad_scale = torch.zeros(num_tokens, 1, 1, device=device).requires_grad_()
+    out = td._EpReduceScatterE5m2GradCarriers.apply(
+        partial, mesh, mesh.get_group(), grad_rows, grad_scale
+    )
+    s = rank * tokens_per_rank
+    # Forward is the BF16 reduce-scatter's; the carriers are not read.
+    torch.testing.assert_close(
+        out, (partial * world_size)[s:s + tokens_per_rank], rtol=0, atol=0
+    )
+
+    torch.manual_seed(301)
+    global_grad = torch.randn_like(partial)
+    global_grad[1] = 0  # an all-zero token must not turn into NaN
+    out.backward(global_grad[s:s + tokens_per_rank])
+
+    # The carriers get the e5m2 rows (padding zero) and scales; the partial
+    # gets nothing.
+    assert partial.grad is None
+    want_q, want_scale = fp8_token_rows.quantize_rows(
+        global_grad, torch.float8_e5m2
+    )
+    got_q = grad_rows.grad.view(torch.uint8)
+    assert torch.equal(got_q[:, : dim // 128], want_q.view(torch.uint8))
+    assert not bool(got_q[:, dim // 128 :].any())
+    torch.testing.assert_close(grad_scale.grad, want_scale, rtol=0, atol=0)
+
+
+class RoeE5m2CombineGradCarriersTest(parameterized.TestCase):
+
+    def test_e5m2_combine_grad_carriers_get_undequantized_rows(self):
+        distributed.run_distributed(
+            2,
+            device_type.AcceleratorDeviceType.CPU,
+            _run_e5m2_combine_grad_carriers,
+        )
+
+
 if __name__ == "__main__":
     mp.set_start_method("spawn")  # pyrefly: ignore[missing-attribute]
     absltest.main()

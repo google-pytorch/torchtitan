@@ -125,6 +125,12 @@ def max_tiles(num_experts: int, size_m: int, tile_rows: int) -> int:
   return num_experts + _cdiv(size_m, tile_rows)
 
 
+def e5m2_dy_rows(size_d: int) -> int:
+  """Rows per token of `linear_bwd_dgrad_rs`'s e5m2 `dy_ag`: D // 128 rounded up to the 8-bit
+  sublane tile, so a token is whole HBM tiles (one row DMA, no relayout copy)."""
+  return _cdiv(size_d // LANES, _SUBLANE) * _SUBLANE
+
+
 def num_tiles(group_sizes: jax.Array, tile_rows: int) -> jax.Array:
   """Number of expert-aligned tiles, matching `_fill_tiles`."""
   gs = group_sizes.astype(jnp.int32)
@@ -252,50 +258,14 @@ class _DgradStatic:
   idx_window: int
   max_win_start: int
   dy_qtype: Any
+  # The gathered view of dy: blocks of `[block_d0, 128]` per token, `row_blocks` of them.
+  row_blocks: int
+  block_d0: int
+  # dy is e5m2 with one f32 scale per sorted row (`rs_hbm`), dequantized in VMEM.
+  dequantize: bool
 
 
-def _dgrad_kernel(
-    # Scalar prefetch.
-    gs_ref,
-    start_ref,
-    # Inputs.
-    idx_hbm,
-    dy_hbm,
-    w_hbm,
-    bank_hbm,
-    coef_hbm,
-    hs_hbm,
-    wcol_ref,
-    # Outputs.
-    ggo_hbm,
-    gc_hbm,
-    dyq_hbm,
-    exp_ref,
-    # Scratch.
-    num_ref,
-    gm_to_m,
-    gm_to_expert,
-    gm_to_wload,
-    wload_to_expert,
-    idx_smem,
-    idx_sem,
-    gbuf,
-    row_sem,
-    w_buf,
-    w_sem,
-    bank_buf,
-    coef_buf,
-    hs_buf,
-    in_sem,
-    ggo_buf,
-    gc_buf,
-    dyq_buf,
-    out_sem,
-    x2d_buf,
-    dqa_buf,
-    *,
-    st: _DgradStatic,
-):
+def _dgrad_kernel(*refs, st: _DgradStatic):
   """dgrad kernel body over grid `(max(num_tiles, 1),)`.
 
   Differs from Lineage's `_dgrad_kernel` only in the scales (torchtitan's dynamic FP8 recipe,
@@ -303,7 +273,27 @@ def _dgrad_kernel(
   gathered rows before their dgrad quantize; the wgrad operand is a second quantize of the same
   rows with the forward's `h` row scale `hs` folded in (so wgrad multiplies the saved e4m3 `h`
   as is); the SwiGLU * row-scale backward runs in f32 like `_swiglu_rs_grad`, with no clip mask.
+
+  With `st.dequantize` the gathered rows are e5m2 and each tile's row scales come in with its
+  bank rows (`rs_hbm` -> `rs_buf`, after the other inputs and scratch): the rows become
+  `bf16(f32(q) * scale)` in VMEM, the bf16 rows the rest of the kernel reads.
   """
+  (
+      # Scalar prefetch.
+      gs_ref, start_ref,
+      # Inputs.
+      idx_hbm, dy_hbm, w_hbm, bank_hbm, coef_hbm, hs_hbm, wcol_ref, *refs,
+  ) = refs
+  rs_hbm = refs.pop(0) if st.dequantize else None
+  (
+      # Outputs.
+      ggo_hbm, gc_hbm, dyq_hbm, exp_ref,
+      # Scratch.
+      num_ref, gm_to_m, gm_to_expert, gm_to_wload, wload_to_expert, idx_smem, idx_sem, gbuf, row_sem,
+      w_buf, w_sem, bank_buf, coef_buf, hs_buf, in_sem, ggo_buf, gc_buf, dyq_buf, out_sem, x2d_buf,
+      dqa_buf, *refs,
+  ) = refs
+  rs_buf = refs.pop(0) if st.dequantize else None
   gm = pl.program_id(0)
   tile_rows = st.tile_rows
   num_k = st.num_k
@@ -334,8 +324,8 @@ def _dgrad_kernel(
 
     def _copy(src, dst):
       pltpu.make_async_copy(
-          dy_hbm.at[pl.ds(src * num_k, num_k)],
-          gbuf.at[pl.ds(slot * num_k, num_k), pl.ds(dst, 1)],
+          dy_hbm.at[pl.ds(src * st.row_blocks, st.row_blocks)],
+          gbuf.at[pl.ds(slot * st.row_blocks, st.row_blocks), pl.ds(dst, 1)],
           row_sem.at[slot],
       ).start()
 
@@ -361,8 +351,12 @@ def _dgrad_kernel(
 
       @pl.when((n & size) != 0)
       def _(size=size):
-        rows = gbuf.at[pl.ds(slot * num_k, num_k), pl.ds(0, size)]
+        rows = gbuf.at[pl.ds(slot * st.row_blocks, st.row_blocks), pl.ds(0, size)]
         pltpu.make_async_copy(rows, rows, row_sem.at[slot]).wait()
+
+  in_pairs = ((bank_hbm, bank_buf), (coef_hbm, coef_buf), (hs_hbm, hs_buf))
+  if st.dequantize:
+    in_pairs += ((rs_hbm, rs_buf),)
 
   def _in_copies(g, slot):
     m_s = gm_to_m[g]
@@ -374,7 +368,7 @@ def _dgrad_kernel(
             buf.at[slot, pl.ds(0, fetch)],
             in_sem.at[slot, j],
         )
-        for j, (hbm, buf) in enumerate(((bank_hbm, bank_buf), (coef_hbm, coef_buf), (hs_hbm, hs_buf)))
+        for j, (hbm, buf) in enumerate(in_pairs)
     )
 
   def _w_copy(e, wslot):
@@ -503,6 +497,19 @@ def _dgrad_kernel(
       rows = lax.broadcasted_iota(jnp.int32, (bucket_m, 1), 0)
       valid_rows = jnp.logical_and(rows >= lo, rows < hi)
       dy_qmax = float(jnp.finfo(st.dy_qtype).max)
+      # 0. e5m2 rows: dequantize to the bf16 rows `_dequantize_rows` gives, so the rest is today's
+      #    kernel on them. Rows outside the tile hold stale bytes (any pattern, NaN included): zero
+      #    them, as the wgrad operand's zero row scale does not clear a NaN.
+      if st.dequantize:
+        with jax.named_scope("dequantize"):
+          row_scale = rs_buf[slot, :bucket_m, :]
+          block_cols = st.block_d0 * LANES
+          for b in range(st.row_blocks):
+            c0 = b * block_cols
+            width = min(block_cols, st.size_d - c0)  # The last block ends in the padding rows.
+            q = relayout.load_3d_as_2d(gbuf.at[slot * st.row_blocks + b], bucket_m, st.block_d0)
+            x = jnp.where(valid_rows, q[:, :width].astype(jnp.float32) * row_scale, 0.0)
+            x2d_buf[:bucket_m, c0 : c0 + width] = x.astype(jnp.bfloat16)
       # 1. Relayout the gathered rows to [rows, D]; absmax of the dgrad operand (rows x W2 column
       #    scale) and per-row absmax for the wgrad operand, valid rows only (the rest of gbuf is stale).
       with jax.named_scope("absmax"):
@@ -510,8 +517,11 @@ def _dgrad_kernel(
         row_amax = jnp.zeros((bucket_m, 1), jnp.float32)
         for k in range(num_k):
           cols = slice(k * tile_k, (k + 1) * tile_k)
-          x = relayout.load_3d_as_2d(gbuf.at[slot * num_k + k], bucket_m, tile_d0)
-          x2d_buf[:bucket_m, cols] = x
+          if st.dequantize:
+            x = x2d_buf[:bucket_m, cols]
+          else:
+            x = relayout.load_3d_as_2d(gbuf.at[slot * num_k + k], bucket_m, tile_d0)
+            x2d_buf[:bucket_m, cols] = x
           ax = jnp.abs(x.astype(jnp.float32))
           row_amax = jnp.maximum(row_amax, jnp.max(ax, axis=1, keepdims=True))
           scaled = jnp.where(valid_rows, ax * wcol_ref[:, cols], 0.0)
@@ -600,6 +610,7 @@ def linear_bwd_dgrad_rs(
     row_scale: jax.Array,
     h_scale: jax.Array,
     *,
+    dy_row_scale: jax.Array | None = None,
     dy_qtype: Any = jnp.float8_e5m2,
     tiles: DgradTiles | None = None,
     vmem_limit_bytes: int | None = None,
@@ -609,13 +620,16 @@ def linear_bwd_dgrad_rs(
   Row m < sum(group_sizes) is token `indices[start + m]` of dy_ag, routed to the expert of its group.
 
   Args:
-    dy_ag: `[N, D // 128, 128]` bf16 cotangent of the top-k combined outputs.
+    dy_ag: `[N, D // 128, 128]` bf16 cotangent of the top-k combined outputs; with `dy_row_scale`,
+      `[N, e5m2_dy_rows(D), 128]` e5m2 (the e5m2 token all-gather's padded layout).
     indices: `[num_indices]` int32 token of each sorted slot (start + sum(group_sizes) <= num_indices).
     start: Sorted slot of row 0.
     w_q: `[E, F, D]` e4m3 W2, `w_col_scale` `[1, D]` f32 its per-column scale.
     group_sizes: `[E]` int32 rows per expert.
     gate_up: `[M, 2F]` bf16 W1/W3 outputs; row_scale `[M, 1]` f32 routing weight of each row.
     h_scale: `[M, 1]` f32 row scale of the forward's e4m3 `h` (swiglu_rs_quantize).
+    dy_row_scale: Optional `[M, 1]` f32 scale of each sorted row of the e5m2 `dy_ag`: the kernel then
+      runs on `bf16(f32(row) * scale)`, the same bf16 rows a separate dequantize would give.
 
   Returns:
     `(d_gate_up [M, 2F] bf16, d_row_scale [M, 1] f32, dy_q [M, D] e5m2, tile_exps [max_tiles])`:
@@ -625,7 +639,14 @@ def linear_bwd_dgrad_rs(
     tiles = DEFAULT_DGRAD_TILES
   num_experts, size_f, size_d = w_q.shape
   size_m = gate_up.shape[0]
-  if dy_ag.ndim != 3 or dy_ag.shape[1] * LANES != size_d or dy_ag.dtype != jnp.bfloat16:
+  dequantize = dy_row_scale is not None
+  if dequantize:
+    dy_rows = e5m2_dy_rows(size_d)
+    if dy_ag.ndim != 3 or dy_ag.shape[1] != dy_rows or dy_ag.dtype != jnp.float8_e5m2:
+      raise ValueError(f"dy_ag must be e5m2 [N, {dy_rows}, 128]; got {dy_ag.shape}/{dy_ag.dtype}.")
+    if dy_row_scale.shape != (size_m, 1):
+      raise ValueError(f"dy_row_scale must be [{size_m}, 1]; got {dy_row_scale.shape}.")
+  elif dy_ag.ndim != 3 or dy_ag.shape[1] * LANES != size_d or dy_ag.dtype != jnp.bfloat16:
     raise ValueError(f"dy_ag must be bf16 [N, {size_d // LANES}, 128]; got {dy_ag.shape}/{dy_ag.dtype}.")
   if gate_up.shape != (size_m, 2 * size_f) or size_m % _SUBLANE:
     raise ValueError(f"gate_up must be [M, {2 * size_f}], M % 32 == 0; got {gate_up.shape}.")
@@ -636,6 +657,9 @@ def linear_bwd_dgrad_rs(
   if size_d % tile_k or tile_d0 % 2 or (tile_d0 % 8 and tile_k != size_d):
     raise ValueError(f"Unsupported tile_k {tile_k} for D {size_d}.")
   num_k = size_d // tile_k
+  # A gathered block is one 8-bit HBM tile of e5m2 rows, or the tile_k columns of bf16 rows.
+  block_d0 = _SUBLANE if dequantize else tile_d0
+  row_blocks = dy_ag.shape[1] // block_d0
   tile_n = min(tiles.tile_n, size_f)
   if size_f % tile_n or tile_n % LANES:
     raise ValueError(f"Unsupported tile_n {tile_n} for F {size_f}.")
@@ -648,7 +672,7 @@ def linear_bwd_dgrad_rs(
   num_indices = indices.shape[0]
   indices = jnp.pad(indices, (0, max(-num_indices % _IDX_ALIGN, idx_window - num_indices)))
   max_win_start = indices.shape[0] - idx_window
-  dy_view = dy_ag.reshape(-1, 1, tile_d0, LANES)
+  dy_view = dy_ag.reshape(-1, 1, block_d0, LANES)
   w_flat = w_q.reshape(num_experts * size_f, size_d)
   gs = group_sizes.astype(jnp.int32)
   scalars = (gs, jnp.asarray(start, jnp.int32).reshape(1))
@@ -672,21 +696,35 @@ def linear_bwd_dgrad_rs(
       pltpu.SMEM((num_experts,), jnp.int32),  # wload_to_expert
       pltpu.SMEM((2 * idx_window,), jnp.int32),  # idx_smem
       pltpu.SemaphoreType.DMA((2,)),  # idx_sem
-      pltpu.VMEM((2 * num_k, tile_rows, tile_d0, LANES), dy_ag.dtype),  # gbuf
+      pltpu.VMEM((2 * row_blocks, tile_rows, block_d0, LANES), dy_ag.dtype),  # gbuf
       pltpu.SemaphoreType.DMA((2,)),  # row_sem
       pltpu.VMEM((2, size_f, size_d), w_q.dtype),  # w_buf
       pltpu.SemaphoreType.DMA((2,)),  # w_sem
       pltpu.VMEM((2, tile_rows, 2 * size_f), gate_up.dtype),  # bank_buf
       pltpu.VMEM((2, tile_rows, 1), jnp.float32),  # coef_buf
       pltpu.VMEM((2, tile_rows, 1), jnp.float32),  # hs_buf
-      pltpu.SemaphoreType.DMA((2, 3)),  # in_sem
+      pltpu.SemaphoreType.DMA((2, 4 if dequantize else 3)),  # in_sem
       pltpu.VMEM((2, tile_rows, 2 * size_f), jnp.bfloat16),  # ggo_buf
       pltpu.VMEM((2, tile_rows, 1), jnp.float32),  # gc_buf
       pltpu.VMEM((2, tile_rows, size_d), dy_qtype),  # dyq_buf (wgrad operand)
       pltpu.SemaphoreType.DMA((2, 3)),  # out_sem
-      pltpu.VMEM((tile_rows, size_d), dy_ag.dtype),  # x2d_buf
+      pltpu.VMEM((tile_rows, size_d), jnp.bfloat16),  # x2d_buf
       pltpu.VMEM((tile_rows, size_d), dy_qtype),  # dqa_buf (dgrad operand)
   ]
+  inputs = [
+      indices,
+      dy_view,
+      w_flat,
+      gate_up,
+      row_scale.reshape(size_m, 1).astype(jnp.float32),
+      h_scale.reshape(size_m, 1).astype(jnp.float32),
+      w_col_scale.reshape(1, size_d).astype(jnp.float32),
+  ]
+  in_specs = [hbm, hbm, hbm, hbm, hbm, hbm, wcol_spec]
+  if dequantize:
+    inputs.append(dy_row_scale.astype(jnp.float32))
+    in_specs.append(hbm)
+    scratch_shapes.append(pltpu.VMEM((2, tile_rows, 1), jnp.float32))  # rs_buf
   st = _DgradStatic(
       num_experts=num_experts,
       size_f=size_f,
@@ -699,16 +737,21 @@ def linear_bwd_dgrad_rs(
       idx_window=idx_window,
       max_win_start=max_win_start,
       dy_qtype=dy_qtype,
+      row_blocks=row_blocks,
+      block_d0=block_d0,
+      dequantize=dequantize,
   )
   flops = 2 * size_m * size_d * size_f
-  bytes_accessed = size_m * size_d * 3 + num_experts * size_f * size_d + size_m * 2 * size_f * 4
+  bytes_accessed = (
+      size_m * size_d * (dy_ag.dtype.itemsize + 1) + num_experts * size_f * size_d + size_m * 2 * size_f * 4
+  )
   return pl.pallas_call(
       functools.partial(_dgrad_kernel, st=st),
       out_shape=out_shape,
       grid_spec=pltpu.PrefetchScalarGridSpec(
           num_scalar_prefetch=len(scalars),
           grid=(grid_gm,),
-          in_specs=[hbm, hbm, hbm, hbm, hbm, hbm, wcol_spec],
+          in_specs=in_specs,
           out_specs=(hbm, hbm, hbm, smem),
           scratch_shapes=scratch_shapes,
       ),
@@ -720,18 +763,9 @@ def linear_bwd_dgrad_rs(
       cost_estimate=pl.CostEstimate(flops=flops, bytes_accessed=bytes_accessed, transcendentals=size_m * size_f),
       name=(
           f"linear_bwd_dgrad_rs-g_{num_experts}-m_{size_m}-d_{size_d}-f_{size_f}"
-          f"-tr_{tile_rows}-tb_{bucket_rows}-tn_{tile_n}-tk_{tile_k}"
+          f"-tr_{tile_rows}-tb_{bucket_rows}-tn_{tile_n}-tk_{tile_k}" + ("-dq" if dequantize else "")
       ),
-  )(
-      *scalars,
-      indices,
-      dy_view,
-      w_flat,
-      gate_up,
-      row_scale.reshape(size_m, 1).astype(jnp.float32),
-      h_scale.reshape(size_m, 1).astype(jnp.float32),
-      w_col_scale.reshape(1, size_d).astype(jnp.float32),
-  )
+  )(*scalars, *inputs)
 
 
 # ------------------------------------------------------------------------------

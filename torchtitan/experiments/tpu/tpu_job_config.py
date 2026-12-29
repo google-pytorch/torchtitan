@@ -104,6 +104,10 @@ class TPUConfig:
   # into the W2 backward kernel (dY scaled per 256-row tile; changes numerics
   # slightly). None keeps the dispatcher's setting (default: separate gather).
   ep_roe_fp8_fused_bwd_gather: bool | None = None
+  # With ep_roe_fp8_fused_bwd_gather, True
+  # all-gathers the combine's dY as e5m2 rows that the W2 dgrad kernel reads
+  # directly. None keeps the dispatcher's setting (default: BF16 dY).
+  ep_roe_fp8_grad_tokens: bool | None = None
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

@@ -5,6 +5,7 @@ from unittest import mock
 from absl.testing import absltest
 import torch
 import spmd_types as spmd
+from torchtitan.experiments.tpu.components.grouped_experts import RoeFusedCombine
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
 from torchtitan.models.common.moe import GroupedExperts
 from torchtitan.models.common.moe_sharding import expert_param_placement_dense
@@ -51,6 +52,41 @@ class TpuGroupedExpertsFp8ConfigTest(absltest.TestCase):
     self.assertEqual(seen["row_scale"].shape, (1024,))
     torch.testing.assert_close(seen["row_scale"][:300], scale, rtol=0, atol=0)
     self.assertEqual(seen["row_scale"][300:].abs().max().item(), 0.0)
+
+  def test_fused_combine_returns_partial_or_grad_carrier_tuple(self):
+    # fp8_combine: the experts return the combined partial sum (cast to the
+    # input dtype); with fp8_grad_tokens, the partial plus its two gradient
+    # carriers, passed through unchanged (the combine RS unpacks them).
+    experts = TpuGroupedExperts(_fp8_experts_config())
+    x = torch.randn(300, 256, dtype=torch.bfloat16)
+    sizes = torch.tensor([100, 0, 150, 50], dtype=torch.int32)
+    scale = torch.rand(300)
+    partial = torch.zeros(64, 2, 128)  # FP32, to see the cast
+    carriers = (torch.zeros(64, 32, 128), torch.zeros(64, 1, 1))
+
+    for grad_tokens in (False, True):
+      combine = RoeFusedCombine(
+          torch.zeros(300, dtype=torch.int32),
+          torch.zeros(2, dtype=torch.int32),
+          torch.zeros(64, dtype=torch.int32),
+          64,
+          8,
+          fused_bwd_gather=grad_tokens,
+          fp8_grad_tokens=grad_tokens,
+      )
+      result = (partial, *carriers) if grad_tokens else partial
+      with mock.patch.object(
+          experts, "_fp8_experts_forward", return_value=result
+      ):
+        out = experts(x, sizes, row_scale_R=scale, fp8_combine=combine)
+      if grad_tokens:
+        self.assertIsInstance(out, tuple)
+        self.assertLen(out, 3)
+        for got, want in zip(out, result):
+          self.assertIs(got, want)
+      else:
+        self.assertEqual(out.dtype, torch.bfloat16)
+        self.assertEqual(out.shape, partial.shape)
 
   def test_fp8_requires_silu(self):
     # The fused SwiGLU + W2 op always computes silu(gate) * up.

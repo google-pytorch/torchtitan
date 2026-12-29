@@ -168,7 +168,10 @@ class RoeFusedCombine(NamedTuple):
     sorted tokens, row start and count, and ascending tokens; the output has
     ``num_out_tokens`` rows. ``gather_block_size`` is the backward's row
     gather block (`roe_unsort_reduce`'s). ``fused_bwd_gather`` fuses that
-    gather into the W2 backward kernel (`swiglu_rs_w2_bwd_gather`).
+    gather into the W2 backward kernel (`swiglu_rs_w2_bwd_gather`);
+    ``fp8_grad_tokens`` makes that kernel read the gradient as e5m2 token rows
+    and scales, and the experts then return the partial sum followed by its
+    two gradient carriers (``roe_fp8_grad_tokens``).
     """
 
     token_indices: torch.Tensor
@@ -180,6 +183,7 @@ class RoeFusedCombine(NamedTuple):
     # [G, D // 128, 128] that W1/W3's dX goes to (`roe_fp8_fused_dx_combine`).
     dx_tokens: torch.Tensor | None = None
     fused_bwd_gather: bool = False
+    fp8_grad_tokens: bool = False
 
 
 class TpuGroupedExperts(GroupedExperts):
@@ -815,6 +819,9 @@ class TpuGroupedExperts(GroupedExperts):
                 fp8_combine=fp8_combine,
             )
             if fp8_combine is not None:
+                if fp8_combine.fp8_grad_tokens:
+                    # (partial, grad_rows, grad_scale): the combine RS unpacks it.
+                    return out
                 return out.type_as(x_RD)
             return out[:num_rows].type_as(x_RD)
         if self.use_pallas_paired_grouped_mm:
@@ -961,6 +968,7 @@ class TpuGroupedExperts(GroupedExperts):
                 num_out_tokens=fp8_combine.num_out_tokens,
                 gather_block_size=fp8_combine.gather_block_size,
                 fused_bwd_gather=fp8_combine.fused_bwd_gather,
+                fp8_grad_tokens=fp8_combine.fp8_grad_tokens,
                 dlhs_tiling=dlhs_tiling,
                 drhs_tiling=drhs_tiling,
                 use_gmm_v2=self.fp8_use_gmm_v2,

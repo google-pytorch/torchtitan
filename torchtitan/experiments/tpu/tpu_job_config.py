@@ -86,6 +86,10 @@ class TPUConfig:
   # True selects every router's top-k scores with VPU masks in both passes
   # instead of an index gather (`TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd`).
   ep_router_vpu_gather: bool | None = None
+  # True builds each router's (T, E) routing map (made only for an aux loss)
+  # with a VPU compare instead of scatter_
+  # (`TpuTokenChoiceTopKRouter.Config.vpu_routing_map`); same map.
+  ep_router_vpu_routing_map: bool | None = None
   # True quantizes tokens row-wise to e4m3 + FP32 scale before the
   # Ring-of-Experts all-gather and feeds them directly to FP8 experts.
   ep_quantize_token_all_gather: bool | None = None

@@ -713,11 +713,13 @@ def test_routing_metrics_skip_upstream_router_aux_losses():
     assert not configure_moe_routing_metrics([ModelPart()], enabled=True)
 
 
-def test_load_balance_coeff_and_global_batch_aux_loss_are_exclusive():
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        _moe_config(
-            load_balance_coeff=1e-3, aux_loss=_global_aux_loss_config()
-        ).build()
+def test_load_balance_coeff_and_global_batch_aux_loss_build_together():
+    # DeepSeek-V3 runs the bias balancer and the sequence-wise aux loss together.
+    moe = _moe_config(
+        load_balance_coeff=1e-3, aux_loss=_global_aux_loss_config()
+    ).build()
+    assert moe.expert_bias_E is not None
+    assert isinstance(moe.router.aux_loss, moe_module.MoELoadBalanceAuxLoss)
 
 
 def test_route_histogram_round_trips_as_one_tensorboard_event(tmp_path):

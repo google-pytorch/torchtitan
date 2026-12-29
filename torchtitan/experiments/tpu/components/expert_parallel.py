@@ -51,6 +51,7 @@ def use_expert_parallel(
     roe_reduce_block_size: int | None = None,
     roe_sorted_row_scales: bool | None = None,
     router_vpu_gather: bool | None = None,
+    router_vpu_routing_map: bool | None = None,
     quantize_token_all_gather: bool | None = None,
     roe_bf16_fused_bwd_gather: bool | None = None,
 ) -> None:
@@ -121,6 +122,10 @@ def use_expert_parallel(
       scores with VPU masks (``TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd``,
       which implies the backward one): ``True`` / ``False`` force it on / off;
       ``None`` preserves the recipe's routers.
+    router_vpu_routing_map: ``True`` makes every router build its ``(T, E)``
+      routing map with a VPU compare
+      (``TpuTokenChoiceTopKRouter.Config.vpu_routing_map``) instead of
+      ``scatter_``; same map.
     quantize_token_all_gather: Optional override for quantizing the tokens
       row-wise to ``float8_e4m3fn`` before the Ring-of-Experts all-gather and
       feeding them to the FP8 W1/W3 GEMM
@@ -136,6 +141,21 @@ def use_expert_parallel(
       ``scale_before_down_proj=True`` and ``use_gmm_v2=True`` on
       ``TpuGroupedExperts``; raises ``ValueError`` otherwise.
   """
+  if router_vpu_routing_map is not None:
+    for _, router, parent, field_name in list(
+        model_config.traverse(TokenChoiceTopKRouter.Config)
+    ):
+      if not router_vpu_routing_map and not getattr(
+          router, "vpu_routing_map", False
+      ):
+        continue  # Already off; keep the router's type.
+      replacement = to_tpu_router_config(
+          router, vpu_routing_map=router_vpu_routing_map
+      )
+      if isinstance(parent, list):
+        parent[field_name] = replacement
+      else:
+        setattr(parent, field_name, replacement)
   if ep_degree > 1 and router_vpu_gather is not None:
     for _, router, parent, field_name in list(
         model_config.traverse(TokenChoiceTopKRouter.Config)
@@ -326,6 +346,9 @@ def use_expert_parallel_from_config(model_config, config) -> None:
           tpu_cfg, "ep_roe_sorted_row_scales", None
       ),
       router_vpu_gather=getattr(tpu_cfg, "ep_router_vpu_gather", None),
+      router_vpu_routing_map=getattr(
+          tpu_cfg, "ep_router_vpu_routing_map", None
+      ),
       quantize_token_all_gather=getattr(
           tpu_cfg, "ep_quantize_token_all_gather", None
       ),

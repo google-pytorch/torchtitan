@@ -3493,6 +3493,11 @@ def _apply_stacked_layers(
         )
     if cross_layer_moe_carry and not use_scan:
         raise ValueError("compile.scan_moe_cross_layer requires use_scan=True")
+    if cross_layer_moe_carry and deferred_grad_reduce:
+        raise ValueError(
+            "compile.scan_moe_cross_layer is not compatible with "
+            "compile.scan_deferred_grad_reduce"
+        )
     segments = _segments(model.layers, segment_lengths)
     stacks = []
     any_routed_stack = False

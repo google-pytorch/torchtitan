@@ -803,7 +803,7 @@ def _validate_scan_moe_cross_layer(config: "TpuGraphTrainer.Config") -> None:
         "compile.scan_offload_min_bytes below the layer_output stack size) "
         "so saved layer_output tensors are offloaded to host"
     )
-  if getattr(compile_config, "scan_deferred_grad_reduce", ()):
+  if compile_config.scan_deferred_grad_reduce:
     raise ValueError(
         "compile.scan_moe_cross_layer is not compatible with "
         "compile.scan_deferred_grad_reduce"

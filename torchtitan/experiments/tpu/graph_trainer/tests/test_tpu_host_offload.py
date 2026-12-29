@@ -643,6 +643,54 @@ class RealScanTest(parameterized.TestCase):
         with self.assertRaisesRegex(RuntimeError, "saves extra carry placeholder 1"):
             offload_scan_activations(gm, ("layer_input",))
 
+    def test_multi_carry_scan_without_saved_extra_carry_or_layer_output_passes(
+        self,
+    ):
+        """Multi-carry scans like deferred grad reduce (carry 1 unread in fwd) pass."""
+
+        class _UseWDropCarry(torch.autograd.Function):
+
+            @staticmethod
+            def forward(ctx, wi, pending):
+                del ctx, pending
+                return wi.clone()
+
+            @staticmethod
+            def backward(ctx, grad):
+                del ctx
+                return None, grad
+
+        def step(h, w):
+            pending0 = w.new_zeros((_DIM, _DIM), requires_grad=True)
+
+            def body(carry, wi):
+                hi, pending = carry
+                w_eff = _UseWDropCarry.apply(wi, pending)
+                hi_next = torch.tanh(hi @ w_eff)
+                next_pending = w.new_zeros((_DIM, _DIM)) + 0.0 * wi
+                return (hi_next, next_pending), hi_next.new_zeros(())
+
+            (out, _), _ = scan_with_remat_policy(
+                body, (h, pending0), w, frozenset()
+            )
+            return torch.autograd.grad(out.square().sum(), (h, w))
+
+        self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
+        torch._dynamo.reset()
+        h = torch.randn(_TOKENS, _DIM, requires_grad=True)
+        w = torch.randn(_LAYERS, _DIM, _DIM, requires_grad=True)
+        with mock.patch.object(
+            scan_backward_patch, "_REVERSE_SCAN_DEVICE_TYPE", "cpu"
+        ):
+            gm = minimal_fx_tracer(step)(h, w).gm
+        offload_scan_activations(gm, ("layer_input",))
+        fwd = [
+            n
+            for n in gm.graph.find_nodes(op="call_function", target=_SCAN)
+            if not n.meta.get("autograd_backward")
+        ][0]
+        self.assertLen(_ao_nodes(gm, fwd, _OFFLOAD), 1)
+
 
 if __name__ == "__main__":
     absltest.main()

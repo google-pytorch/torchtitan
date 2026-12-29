@@ -6144,6 +6144,46 @@ class TestCrossLayerMoeScan(unittest.TestCase):
                             cross_layer_moe_carry=True,
                         )
 
+    def test_cross_layer_scan_rejects_deferred_grad_reduce(self):
+        """Both LayerStack.run and _apply_stacked_layers reject cross-layer + deferred."""
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            LAYER_OUTPUT,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _apply_stacked_layers,
+        )
+
+        dim = 8
+        block_cls = TestPeriodicMoePipeline._make_generic_moe_block_cls()
+        _, _, _, pre, _, _, _, stack = self._build_pair(block_cls, 2, dim)
+        target_param = stack.names[0]
+        x = torch.randn(2, 2, dim, requires_grad=True)
+        with self.assertRaisesRegex(
+            ValueError, "not compatible with compile.scan_deferred_grad_reduce"
+        ):
+            stack.run(
+                pre(x),
+                use_scan=True,
+                save_regions=(LAYER_OUTPUT,),
+                deferred_grad_reduce=(target_param,),
+                cross_layer_moe_carry=True,
+            )
+
+        model = self._make_loop_model(
+            nn.ModuleDict({str(i): block_cls(dim) for i in range(2)})
+        )
+        with self.assertRaisesRegex(
+            ValueError, "not compatible with compile.scan_deferred_grad_reduce"
+        ):
+            _apply_stacked_layers(
+                model,
+                use_scan=True,
+                save_regions=(LAYER_OUTPUT,),
+                deferred_grad_reduce=(target_param,),
+                moe_pipeline=3,
+                cross_layer_moe_carry=True,
+            )
+
 
 if __name__ == "__main__":
     absltest.main()

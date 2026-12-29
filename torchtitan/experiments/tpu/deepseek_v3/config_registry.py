@@ -861,7 +861,8 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
   - the expert and attention ``wo`` weight-gradient reduce-scatters deferred
     one backward scan step;
   - each layer's weights gathered one scan step early, forward and backward;
-  - the MoE pipeline's forward ties dropped from the backward body.
+  - the MoE pipeline's forward ties dropped from the backward body;
+  - the two microbatches' weight gradients summed in FP32 inside the scan (#480).
   """
   config.compile.dual_sc_collectives = DualSparseCoreConfig(
       enabled=True,
@@ -889,6 +890,7 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
   config.compile.scan_forward_weight_prefetch = True
   config.compile.scan_backward_drop_pipeline_ties = True
   config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs = True
+  config.compile.scan_fuse_fp32_grad_accum = True
   return config
 
 

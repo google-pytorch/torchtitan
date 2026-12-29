@@ -1889,6 +1889,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
                 scan_forward_weight_prefetch=True,
                 scan_backward_drop_pipeline_ties=True,
                 scan_backward_drop_pipeline_ties_fence_gather_inputs=True,
+                scan_fuse_fp32_grad_accum=True,
             ),
         ),
     )

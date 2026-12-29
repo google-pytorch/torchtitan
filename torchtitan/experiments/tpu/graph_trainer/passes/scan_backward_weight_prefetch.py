@@ -156,17 +156,41 @@ _GATHER_CHAIN_OPS = frozenset({
     "tpu::_all_gather_dim",
 })
 
+# Functionalized `*_copy` view counterparts emitted inside `scan` subgraphs by
+# AOTAutograd (e.g. `_fold_rows` -> `aten::view_copy` and
+# `_movedim_all_gather_tensor` -> `aten::permute_copy`). Opt-in via
+# `compile.scan_weight_prefetch_include_copy_views`.
+_GATHER_CHAIN_COPY_VIEW_OPS = frozenset({
+    "aten::squeeze_copy",
+    "aten::view_copy",
+    "aten::alias_copy",
+    "aten::detach_copy",
+    "aten::t_copy",
+    "aten::transpose_copy",
+    "aten::permute_copy",
+    "aten::slice_copy",
+    "aten::select_copy",
+})
 
-def _is_gather_chain_op(node: fx.Node) -> bool:
+
+def _is_gather_chain_op(
+    node: fx.Node, *, include_copy_views: bool = False
+) -> bool:
     target = node.target
-    return (
-        isinstance(target, torch._ops.OpOverload)
-        and target._schema.name in _GATHER_CHAIN_OPS
+    if not isinstance(target, torch._ops.OpOverload):
+        return False
+    name = target._schema.name
+    return name in _GATHER_CHAIN_OPS or (
+        include_copy_views and name in _GATHER_CHAIN_COPY_VIEW_OPS
     )
 
 
 def _row_gather_chain(
-    weight: fx.Node, rows: set[fx.Node], parameter_stacks: set[fx.Node]
+    weight: fx.Node,
+    rows: set[fx.Node],
+    parameter_stacks: set[fx.Node],
+    *,
+    include_copy_views: bool = False,
 ) -> list[fx.Node] | None:
     """The nodes that gather ``weight`` from this step's row of parameters.
 
@@ -185,7 +209,9 @@ def _row_gather_chain(
             continue
         if node in chain or node in parameter_stacks:
             continue
-        if node.op != "call_function" or not _is_gather_chain_op(node):
+        if node.op != "call_function" or not _is_gather_chain_op(
+            node, include_copy_views=include_copy_views
+        ):
             return None
         chain.add(node)
         stack.extend(node.all_input_nodes)
@@ -195,7 +221,12 @@ def _row_gather_chain(
 
 
 def find_weight_gathers(
-    graph: fx.Graph, rows: set[fx.Node], parameter_stacks: set[fx.Node]
+    graph: fx.Graph,
+    rows: set[fx.Node],
+    parameter_stacks: set[fx.Node],
+    *,
+    include_copy_views: bool = False,
+    min_1d_bytes: int = 0,
 ) -> tuple[list[fx.Node], list[list[fx.Node]]]:
     """The weight gathers in a scan body that can move, and their chains.
 
@@ -210,25 +241,39 @@ def find_weight_gathers(
         # it would keep its gather alive.
         if _is_ignored_prequant_weight(node):
             continue
-        # A 1-D weight's gather is a synchronous all-reduce; see the module
-        # docstring.
-        if node.meta["val"].dim() == 1:
-            continue
-        chain = _row_gather_chain(node, rows, parameter_stacks)
+        # A small 1-D weight's gather (e.g. RMSNorm scales) is lowered to a
+        # synchronous all-reduce; see the module docstring. Large flattened
+        # 1-D weight gathers (e.g. 3.5 MiB router gate) lower to async
+        # all-gathers and can opt in via `min_1d_bytes > 0`.
+        val = node.meta["val"]
+        if val.dim() == 1:
+            if not (
+                min_1d_bytes > 0
+                and val.numel() * val.element_size() >= min_1d_bytes
+            ):
+                continue
+        chain = _row_gather_chain(
+            node,
+            rows,
+            parameter_stacks,
+            include_copy_views=include_copy_views,
+        )
         if chain is not None:
             weights.append(node)
             chains.append(chain)
     return weights, chains
 
 
-def is_step_input(node: fx.Node) -> bool:
+def is_step_input(node: fx.Node, *, include_copy_views: bool = False) -> bool:
     """Whether ``node`` is a traced-step input (a parameter), through views.
 
     The backward scan's other loop-invariant inputs are the forward scan's
     saved activations; gathering those early would move compute, not a
     parameter gather.
     """
-    while node.op == "call_function" and _is_gather_chain_op(node):
+    while node.op == "call_function" and _is_gather_chain_op(
+        node, include_copy_views=include_copy_views
+    ):
         node = node.args[0]
     return node.op == "placeholder"
 
@@ -406,7 +451,13 @@ def _gather_next_weights(
     return [env[w] for w in weights]
 
 
-def _prefetch_in_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
+def _prefetch_in_scan(
+    gm: fx.GraphModule,
+    scan: fx.Node,
+    *,
+    include_copy_views: bool = False,
+    min_1d_bytes: int = 0,
+) -> int:
     """Rewrites one backward scan; returns how many gathers became carries."""
     body_attr, init, xs, additional = scan.args[:4]
     body: fx.GraphModule = getattr(gm, body_attr.target)
@@ -444,9 +495,17 @@ def _prefetch_in_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
         return 0
 
     parameter_stacks = {
-        p for p, arg in zip(invariant, additional) if is_step_input(arg)
+        p
+        for p, arg in zip(invariant, additional)
+        if is_step_input(arg, include_copy_views=include_copy_views)
     }
-    weights, chains = find_weight_gathers(body.graph, {row}, parameter_stacks)
+    weights, chains = find_weight_gathers(
+        body.graph,
+        {row},
+        parameter_stacks,
+        include_copy_views=include_copy_views,
+        min_1d_bytes=min_1d_bytes,
+    )
     if not weights:
         return 0
     first_weights = _gather_first_weights(gm, scan, row, invariant, weights, chains)
@@ -457,13 +516,21 @@ def _prefetch_in_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
 
 
 def apply_scan_backward_weight_prefetch(
-    gm: fx.GraphModule, example_inputs=None
+    gm: fx.GraphModule,
+    example_inputs=None,
+    *,
+    include_copy_views: bool = False,
+    min_1d_bytes: int = 0,
 ) -> fx.GraphModule:
     """Carries each backward scan's weight gathers one step ahead.
 
     Args:
         gm: The traced step, modified in place.
         example_inputs: Unused; the pass-pipeline signature.
+        include_copy_views: Allow functionalized `*_copy` view ops in gather
+            chains (needed for `_fold_rows` and `gather_dim > 0` weights).
+        min_1d_bytes: When > 0, also prefetch 1-D weight gathers whose gathered
+            output is at least this many bytes (e.g. flattened router gate).
 
     Returns:
         ``gm``.
@@ -476,11 +543,19 @@ def apply_scan_backward_weight_prefetch(
     moved = 0
     scans = [n for n in gm.graph.nodes if _is_reverse_by_index_scan(n)]
     for scan in scans:
-        count = _prefetch_in_scan(gm, scan)
+        count = _prefetch_in_scan(
+            gm,
+            scan,
+            include_copy_views=include_copy_views,
+            min_1d_bytes=min_1d_bytes,
+        )
         logger.info(
-            "[scan_bwd_weight_prefetch] %s: %d weight gathers carried one step ahead",
+            "[scan_bwd_weight_prefetch] %s: %d weight gathers carried one step ahead"
+            " (include_copy_views=%s, min_1d_bytes=%d)",
             scan.name,
             count,
+            include_copy_views,
+            min_1d_bytes,
         )
         moved += count
     if not moved:

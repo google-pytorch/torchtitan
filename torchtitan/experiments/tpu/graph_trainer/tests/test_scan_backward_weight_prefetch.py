@@ -348,6 +348,298 @@ class ScanBackwardWeightPrefetchTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "no backward scan"):
       apply_scan_backward_weight_prefetch(traced.gm)
 
+  def test_copy_view_large_1d_and_deferred_grad_reduce_parity(self):
+    from torchtitan.experiments.tpu.graph_trainer.layer_stack import (  # pylint: disable=g-import-not-at-top
+        _GradToNextLayerRow,
+    )
+    from torchtitan.experiments.tpu.graph_trainer.passes.scan_forward_weight_prefetch import (  # pylint: disable=g-import-not-at-top
+        apply_scan_forward_weight_prefetch,
+    )
+    from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (  # pylint: disable=g-import-not-at-top
+        gather_slice_deferred,
+        gathered_shape,
+        pending_grad,
+    )
+
+    pg = dist.group.WORLD
+    spec0 = ScanFSDPSpec(
+        group_name=pg.group_name,
+        group=pg,
+        param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32,
+        sharded=True,
+        gather_dim=0,
+    )
+    spec1 = ScanFSDPSpec(
+        group_name=pg.group_name,
+        group=pg,
+        param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32,
+        sharded=True,
+        gather_dim=1,
+    )
+    specs = {
+        "plain": spec0,
+        "fold": spec0,       # wq_a-like row-folded dim=0 (view_copy)
+        "dim1": spec1,       # wo-like gather_dim=1 (permute_copy)
+        "dim1_fold": spec1,  # wkv_a-like gather_dim=1 + folded (permute_copy + view_copy)
+        "gate_1d": spec0,    # flattened router.gate-like 1D (2048 B >= 1024 B)
+        "norm_1d": spec0,    # tiny 1D norm (32 B < 1024 B)
+    }
+    deferred_keys = ("fold", "dim1", "dim1_fold", "gate_1d")
+
+    def _run_case(*, defer: bool, prefetch: bool, include_copy_views: bool, min_1d_bytes: int):
+      def body(carry, ws):
+        c, *pendings = carry
+        gathered = {}
+        new_pendings = []
+        p_iter = iter(pendings)
+        for k, sp in specs.items():
+          if defer and k in deferred_keys:
+            prev_p = next(p_iter)
+            p = pending_grad(ws[k], sp, gathered_shape(ws[k].shape, sp))
+            gathered[k] = gather_slice_deferred(ws[k], prev_p, sp)
+            new_pendings.append(p)
+          else:
+            gathered[k] = gather_slice(ws[k], sp)
+        x = c.to(torch.bfloat16)
+        h = (
+            (x @ gathered["plain"][:, :16])
+            + (x @ gathered["fold"].reshape(16, 192)[:, :16])
+            + (x @ gathered["dim1"][:16, :])
+            + (x @ gathered["dim1_fold"].reshape(16, 896)[:, :16])
+            + (x * gathered["gate_1d"][:16])
+            + (x * gathered["norm_1d"])
+        )
+        return (h.float(), *new_pendings), c.new_zeros(())
+
+      def step(h, ws):
+        xs = dict(ws)
+        init_pendings = []
+        if defer:
+          for k in deferred_keys:
+            sp = specs[k]
+            xs[k] = _GradToNextLayerRow.apply(xs[k])
+            init_pendings.append(
+                pending_grad(
+                    xs[k][-1],
+                    sp,
+                    gathered_shape(xs[k].shape[1:], sp),
+                )
+            )
+        (out, *_), _ = scan_with_remat_policy(
+            body, (h, *init_pendings), xs, frozenset()
+        )
+        return torch.autograd.grad(out.square().sum(), (h, *ws.values()))
+
+      torch._dynamo.reset()
+      torch.manual_seed(11)
+      h = torch.randn(4, 16, requires_grad=True)
+      ws = {
+          "plain": torch.randn(_LAYERS, 16, 256, requires_grad=True),
+          "fold": torch.randn(_LAYERS, 3, 1024, requires_grad=True),
+          "dim1": torch.randn(_LAYERS, 128, 16, requires_grad=True),
+          "dim1_fold": torch.randn(_LAYERS, 1024, 14, requires_grad=True),
+          "gate_1d": torch.randn(_LAYERS, 1024, requires_grad=True),
+          "norm_1d": torch.randn(_LAYERS, 16, requires_grad=True),
+      }
+      traced = minimal_fx_tracer(step)(h, ws)
+      if prefetch:
+        apply_scan_backward_weight_prefetch(
+            traced.gm,
+            include_copy_views=include_copy_views,
+            min_1d_bytes=min_1d_bytes,
+        )
+        apply_scan_forward_weight_prefetch(
+            traced.gm,
+            include_copy_views=include_copy_views,
+            min_1d_bytes=min_1d_bytes,
+        )
+      (bwd_node,) = [
+          n
+          for n in traced.gm.graph.find_nodes(op="call_function", target=_SCAN)
+          if n.meta.get("autograd_backward")
+      ]
+      _, phs, _ = _body(bwd_node)
+      n_prefetched = len([p for p in phs if p.name.startswith("prefetched")])
+      return run_traced(traced)(h, ws), n_prefetched
+
+    ref_grads, _ = _run_case(
+        defer=False, prefetch=False, include_copy_views=False, min_1d_bytes=0
+    )
+    # Default-off prefetch on deferred shapes carries only plain (1/6).
+    grads_off, n_off = _run_case(
+        defer=True, prefetch=True, include_copy_views=False, min_1d_bytes=0
+    )
+    self.assertEqual(n_off, 1)
+    for a, e in zip(grads_off, ref_grads, strict=True):
+      torch.testing.assert_close(a, e, rtol=0, atol=0)
+
+    # Enabled copy_views + min_1d_bytes=1024 carries 5/6 (all 4 matrix + gate_1d; skips norm_1d)
+    # with deferred grad reduce across folded, dim1, dim1+folded, and 1D flattened shapes!
+    grads_on, n_on = _run_case(
+        defer=True, prefetch=True, include_copy_views=True, min_1d_bytes=1024
+    )
+    self.assertEqual(n_on, 5)
+    for a, e in zip(grads_on, ref_grads, strict=True):
+      torch.testing.assert_close(a, e, rtol=0, atol=0)
+
+  def test_tpu_backend_pass_plumbing_and_config_validation(self):
+    import functools  # pylint: disable=g-import-not-at-top
+    from unittest import mock  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.graph_trainer.config import (  # pylint: disable=g-import-not-at-top
+        TpuGraphTrainerCompileConfig,
+    )
+    from torchtitan.experiments.tpu.graph_trainer.passes.scan_forward_weight_prefetch import (  # pylint: disable=g-import-not-at-top
+        apply_scan_forward_weight_prefetch,
+    )
+    from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (  # pylint: disable=g-import-not-at-top
+        construct_tpu_transform_passes,
+    )
+
+    with self.assertRaisesRegex(ValueError, "scan_weight_prefetch_min_1d_bytes"):
+      TpuGraphTrainerCompileConfig(scan_weight_prefetch_min_1d_bytes=-1)
+
+    cfg = mock.Mock()
+    cfg.compile = TpuGraphTrainerCompileConfig(
+        enable=True,
+        scan_backward_weight_prefetch=True,
+        scan_forward_weight_prefetch=True,
+        scan_weight_prefetch_include_copy_views=True,
+        scan_weight_prefetch_min_1d_bytes=1048576,
+    )
+    traced = mock.Mock(num_static_inputs=0)
+    passes = construct_tpu_transform_passes(traced, cfg)
+    bwd_partials = [
+        p
+        for p in passes
+        if isinstance(p, functools.partial)
+        and p.func is apply_scan_backward_weight_prefetch
+    ]
+    fwd_partials = [
+        p
+        for p in passes
+        if isinstance(p, functools.partial)
+        and p.func is apply_scan_forward_weight_prefetch
+    ]
+    self.assertLen(bwd_partials, 1)
+    self.assertLen(fwd_partials, 1)
+    for part in (bwd_partials[0], fwd_partials[0]):
+      self.assertEqual(
+          part.keywords,
+          {"include_copy_views": True, "min_1d_bytes": 1048576},
+      )
+
+  def test_layer_stack_defer10_shapes_with_5b_3c_parity(self):
+    """End-to-end LayerStack.run test on DEFER10 shapes + Exp 5B + Exp 3c + Exp 2."""
+    import torch.nn as nn  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.graph_trainer.layer_stack import (  # pylint: disable=g-import-not-at-top
+        LayerStack,
+        LayerStackHolder,
+    )
+    from torchtitan.experiments.tpu.graph_trainer.passes.scan_forward_weight_prefetch import (  # pylint: disable=g-import-not-at-top
+        apply_scan_forward_weight_prefetch,
+    )
+
+    pg = dist.group.WORLD
+
+    class _MiniDSv3Block(nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.norm = nn.Parameter(torch.ones(16))
+        self.wq_a = nn.Parameter(torch.randn(3, 1024))      # row-folded dim=0 (view_copy)
+        self.wkv_a = nn.Parameter(torch.randn(1024, 14))    # gather_dim=1 + folded
+        self.wo = nn.Parameter(torch.randn(128, 16))        # gather_dim=1 non-folded
+        self.wq_b = nn.Parameter(torch.randn(16, 256))      # plain dim=0
+        self.gate = nn.Parameter(torch.randn(2, 512))       # num_experts=2 < degree=4 -> flattened 1D [1024]
+
+      def forward(self, x):
+        xb = x.to(torch.bfloat16)
+        n = self.norm.to(torch.bfloat16)
+        y = (
+            (xb * n)
+            + (xb @ self.wq_b[:, :16])
+            + (xb @ self.wq_a.reshape(16, 192)[:, :16])
+            + (xb @ self.wkv_a.reshape(16, 896)[:, :16])
+            + (xb @ self.wo[:16, :])
+            + (xb @ self.gate.reshape(16, 64)[:, :16])
+        )
+        return y.float()
+
+    def _run_stack(*, defer_names: tuple[str, ...], prefetch: bool):
+      torch.manual_seed(42)
+      layers = nn.ModuleDict({str(i): _MiniDSv3Block() for i in range(_LAYERS)})
+      holder = LayerStackHolder(replicate_1d_params=True)
+      stack = LayerStack(layers, holder)
+      stack.unregister_and_allocate()
+      # Re-seed deterministic values into stacks after unregister_and_allocate
+      torch.manual_seed(123)
+      with torch.no_grad():
+        for p in holder.parameters():
+          p.normal_(std=0.1)
+      # Flatten router gate (num_experts=2 < degree=4 -> [L, 1024] 2D stack, 1D per-layer slice [1024])
+      holder.flatten_for(4)
+      self.assertIn("gate", holder.layer_shapes)
+      shard_dims = holder.plan_shard_dims(4)
+      self.assertIsNone(shard_dims["norm"])
+      self.assertEqual(shard_dims["gate"], 1)
+      stack.fsdp_plan = {
+          "norm": ScanFSDPSpec(pg.group_name, pg, torch.bfloat16, torch.float32, sharded=False, gather_dim=0),
+          "wq_a": ScanFSDPSpec(pg.group_name, pg, torch.bfloat16, torch.float32, sharded=True, gather_dim=0),
+          "wkv_a": ScanFSDPSpec(pg.group_name, pg, torch.bfloat16, torch.float32, sharded=True, gather_dim=1),
+          "wo": ScanFSDPSpec(pg.group_name, pg, torch.bfloat16, torch.float32, sharded=True, gather_dim=1),
+          "wq_b": ScanFSDPSpec(pg.group_name, pg, torch.bfloat16, torch.float32, sharded=True, gather_dim=0),
+          "gate": ScanFSDPSpec(pg.group_name, pg, torch.bfloat16, torch.float32, sharded=True, gather_dim=0),
+      }
+      torch._dynamo.reset()
+      torch.manual_seed(99)
+      x = torch.randn(4, 16, requires_grad=True)
+      param_names = list(holder._parameters.keys())
+      params = tuple(holder._parameters[k] for k in param_names)
+
+      def step(x_in, *ps):
+        saved = dict(holder._parameters)
+        try:
+          for k, p in zip(param_names, ps, strict=True):
+            holder._parameters[k] = p
+          out = stack.run(
+              x_in,
+              use_scan=True,
+              deferred_grad_reduce=defer_names,
+              replicate_1d_params=True,
+          )
+        finally:
+          holder._parameters.update(saved)
+        return torch.autograd.grad(out.square().sum(), (x_in, *ps))
+
+      traced = minimal_fx_tracer(step)(x, *params)
+      if prefetch:
+        apply_scan_backward_weight_prefetch(
+            traced.gm, include_copy_views=True, min_1d_bytes=1024
+        )
+        apply_scan_forward_weight_prefetch(
+            traced.gm, include_copy_views=True, min_1d_bytes=1024
+        )
+      (bwd_node,) = [
+          n
+          for n in traced.gm.graph.find_nodes(op="call_function", target=_SCAN)
+          if n.meta.get("autograd_backward")
+      ]
+      _, phs, _ = _body(bwd_node)
+      n_prefetched = len([p for p in phs if p.name.startswith("prefetched")])
+      return run_traced(traced)(x, *params), n_prefetched
+
+    ref_grads, _ = _run_stack(defer_names=(), prefetch=False)
+    opt_grads, n_prefetched = _run_stack(
+        defer_names=("wq_a", "wkv_a", "wo", "wq_b", "gate"), prefetch=True
+    )
+    # All 5 sharded weights (wq_a folded, wkv_a dim1+folded, wo dim1, wq_b plain,
+    # gate flattened 1D 2048 B) prefetched; replicated 1D norm hoisted outside scan!
+    self.assertEqual(n_prefetched, 5)
+    for a, e in zip(opt_grads, ref_grads, strict=True):
+      torch.testing.assert_close(a, e, rtol=0, atol=0)
+
 
 if __name__ == "__main__":
   absltest.main()

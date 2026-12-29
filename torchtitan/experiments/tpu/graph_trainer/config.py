@@ -399,6 +399,17 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # scan_expert_all_gathers_under_attn, the expert gathers it moves leave
   # that pass's barrier and start a layer earlier instead.
   scan_forward_weight_prefetch: bool = False
+  # With scan_forward_weight_prefetch / scan_backward_weight_prefetch: allow
+  # functionalized `*_copy` view ops (`aten::view_copy`, `aten::permute_copy`,
+  # etc.) inside weight gather chains so row-folded (`_fold_rows`) and
+  # `gather_dim > 0` (`_movedim_all_gather_tensor`) weights (e.g. `wo`,
+  # `wq_a`, `wkv_a`, `shared_w2`, `dense_ffn.w2`) are prefetched too.
+  scan_weight_prefetch_include_copy_views: bool = False
+  # With scan_forward_weight_prefetch / scan_backward_weight_prefetch: when
+  # > 0, also prefetch 1-D weight gathers whose gathered output is at least
+  # this many bytes (e.g. 3.5 MiB flattened `router.gate`), while still
+  # skipping tiny synchronous 1-D norm all-reduces (< 1 MiB). 0 skips all 1-D.
+  scan_weight_prefetch_min_1d_bytes: int = 0
   # Drop the 2-microbatch MoE pipeline's forward tie barriers where the
   # backward scan body recomputes them (keeps the forward ties and the
   # backward mirror ties), so a recomputed token gather can finish at its
@@ -493,6 +504,11 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
       raise ValueError(
           f"Unknown compile.components entries {unknown}; "
           "allowed values are ['loss', 'model']"
+      )
+    if self.scan_weight_prefetch_min_1d_bytes < 0:
+      raise ValueError(
+          "compile.scan_weight_prefetch_min_1d_bytes must be >= 0, got "
+          f"{self.scan_weight_prefetch_min_1d_bytes}"
       )
     # Upstream consumers read "compile is not None and <component> in
     # components"; keep the fork's explicit switch consistent with that.

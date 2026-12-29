@@ -872,11 +872,9 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
       # ranks, and their gathers left on SC0 delay the EP token gathers.
       fsdp_group_sizes=(8, 32, 64, 128, 512),
       only_bf16=False,
-      # At the parent recipe's 1 MiB, pinning the 512-way gathers crashed
-      # the XLA compile (libtpu 0.0.51, 256 chips:
-      # hlo_fixed_window_selector.cc:1421 "Check failed:
-      # physical_dimensions.size() == output_window_bounds.size() (3 vs.
-      # 2)"). 4 MiB compiles.
+      # Below 4 MiB the router weight's 512-way gather (3.5 MiB) is also
+      # pinned, and the SparseCore compile fails on it (libtpu 0.0.51 and
+      # 0.0.55; the cause inside the compiler is not known).
       min_bytes=4 * 1024**2,
       layout_pin="outer",
   )

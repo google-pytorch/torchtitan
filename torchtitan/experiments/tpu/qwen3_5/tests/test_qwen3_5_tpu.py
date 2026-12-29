@@ -47,6 +47,10 @@ from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExpertsConverter,
 )
 from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
+from torchtitan.experiments.tpu.components.router import (
+    TpuRoundRobinTokenChoiceTopKRouter,
+    TpuTokenChoiceTopKRouter,
+)
 from torchtitan.experiments.tpu.muse_glimmer.attention import SlidingWindowScaledDotProductInnerAttention
 import torchtitan.experiments.tpu.qwen3_5 as qwen3_5_tpu
 from torchtitan.experiments.tpu.qwen3_5 import config_registry
@@ -62,6 +66,7 @@ from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_s
 from torchtitan.experiments.tpu.workarounds import use_cpu_safe_histc_patch
 from torchtitan.models.common.attention import segment_ids_from_positions
 from torchtitan.models.common.moe import RoutedExperts
+from torchtitan.models.common.moe import TokenChoiceTopKRouter
 from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
 from torchtitan.models.qwen3_5.model import Qwen35Model
 from torchtitan.models.qwen3_5.state_dict_adapter import Qwen35StateDictAdapter
@@ -2605,7 +2610,6 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       "qwen35_moe_397b_split_tokamax_ep_benchmark",
       "qwen35_moe_397b_64k_ulysses_cp2",
       "qwen35_moe_397b_64k_allgather_cp2",
-      "qwen35_moe_397b_4k_ep16_benchmark",
   )
 
   def test_ep_recipes_are_dropless(self):
@@ -2634,20 +2638,135 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         for dispatcher in dispatchers:
           self.assertIsNone(dispatcher.ep_capacity_factor)
 
-  def test_397b_4k_maxtext_sc_flags_recipe_only_adds_flags(self):
-    base = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
-    cfg = config_registry.qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark()
+  def test_397b_4k_recipe(self):
+    """The 397B 4K recipe: scan stack, kernels, routing and env knobs."""
+    cfg = config_registry._qwen35_moe_397b_4k_ep16_scan()
+    for key, value in config_registry._397B_4K_SCAN_ENV.items():
+      self.assertEqual(cfg.env_vars[key], value, msg=key)
+    bal = config_registry.qwen35_moe_397b_4k_ep16_benchmark()
+
+    base_flags = tpu_flags.merge_flags(
+        config_registry.qwen35_moe_397b_split_tokamax_ep_benchmark().libtpu_init_flags,
+        {"xla_latency_hiding_scheduler_rerun": "2"},
+        tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES,
+    )
+    reference = qwen3_5_tpu.model_registry("397B-A17B")
+    self.assertEqual(cfg.model.dim, reference.dim)
+    self.assertLen(cfg.model.layers, 60)
+    self.assertEqual(cfg.training.max_context_length, 4096)
+    self.assertEqual(cfg.training.num_tokens_per_microbatch_per_dp_rank, 8192)
+    self.assertEqual(cfg.parallelism.expert_parallel_degree, 16)
+    self.assertEqual(cfg.parallelism.fsdp_reshard_after_forward, "always")
+    self.assertTrue(cfg.compile.use_scan_layers)
+    self.assertFalse(cfg.compile.graph_split.enabled)
+    self.assertEqual(cfg.compile.memory_policy, "tpu_selective")
     self.assertEqual(
-        cfg.libtpu_init_flags,
-        tpu_flags.merge_flags(
-            base.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
+        cfg.compile.save_regions,
+        ("layer_output", "attention.inner_attention", "gated_delta.in_proj"),
+    )
+    self.assertTrue(cfg.compile.dual_sc_collectives.enabled)
+    self.assertTrue(cfg.compile.dual_sc_collectives.fsdp_group_sizes_auto)
+    self.assertEqual(cfg.compile.dual_sc_collectives.layout_pin, "outer")
+    self.assertEqual(cfg.compile.optimizer_compile, "in_graph")
+    self.assertEqual(
+        cfg.compile.scan_bucket_all_gather_max_bucket_bytes, 64 * 1024**2
+    )
+    self.assertFalse(cfg.compile.scan_expert_all_gathers_under_attn)
+    self.assertEqual(cfg.tpu_config.ep_capacity_factor, 1.05)
+    self.assertEqual(cfg.tpu_config.ep_token_chunks, 1)
+    self.assertEqual(cfg.tpu_config.ep_roe_reduce_block_size, 1792)
+    self.assertTrue(cfg.tpu_config.ep_scale_before_down_proj)
+    for name in config_registry._397B_4K_SCAN_DROPPED_FLAGS:
+      self.assertIn(name, base_flags)
+      self.assertNotIn(name, cfg.libtpu_init_flags)
+    self.assertNotIn(
+        "xla_tpu_enable_latency_hiding_layer_scheduler", bal.libtpu_init_flags
+    )
+    expected_flags = {
+        name: value
+        for name, value in base_flags.items()
+        if name not in config_registry._397B_4K_SCAN_DROPPED_FLAGS
+    }
+    expected_flags[
+        "xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes"
+    ] = "65536"
+    self.assertEqual(cfg.libtpu_init_flags, expected_flags)
+    experts = [
+        e for _, e, _, _ in cfg.model.traverse(TpuGroupedExperts.Config)
+    ]
+    self.assertNotEmpty(experts)
+    for e in experts:
+      self.assertTrue(e.use_gmm_v2)
+      self.assertTrue(e.use_kernel_native_weight_layout)
+      self.assertTrue(e.use_fused_w13)
+    for _, dispatcher, _, _ in cfg.model.traverse(
+        TpuAllToAllTokenDispatcher.Config
+    ):
+      self.assertFalse(dispatcher.fuse_route_score_backward)
+
+    self.assertTrue(cfg.compile.max_async_overlap)
+    self.assertTrue(cfg.tpu_config.ep_router_vpu_gather)
+    self.assertTrue(cfg.tpu_config.ep_roe_bf16_fused_bwd_gather)
+
+    def routers(c):
+      return [
+          r for _, r, _, _ in c.model.traverse(TokenChoiceTopKRouter.Config)
+      ]
+
+    # The real-router recipe keeps `TpuRouterConverter`'s top-k router; the
+    # balanced benchmark swaps in its round-robin TPU variant (upstream #4908
+    # replaced `debug.moe_force_load_balance`).
+    num_layers = len(cfg.model.layers)
+    self.assertLen(routers(cfg), num_layers)
+    for router in routers(cfg):
+      self.assertIs(type(router), TpuTokenChoiceTopKRouter.Config)
+    self.assertLen(routers(bal), num_layers)
+    for router in routers(bal):
+      self.assertIs(type(router), TpuRoundRobinTokenChoiceTopKRouter.Config)
+
+    # What the trainer builds: graph-trainer transforms, the EP update
+    # (`ep_router_vpu_gather`, `ep_roe_bf16_fused_bwd_gather`), then the
+    # discarded-token-counter override.
+    built = copy.deepcopy(bal)
+    apply_tpu_graph_trainer_model_transforms(built)
+    built.model.update_from_config(
+        config=built, global_batch_size=1, local_global_batch_size=1
+    )
+    apply_overrides(
+        OverrideConfig(
+            imports=[config_registry._DISCARDED_TOKEN_COUNTER_OVERRIDE]
         ),
+        built,
     )
-    self.assertNoCommonElements(
-        base.libtpu_init_flags, tpu_flags.MAXTEXT_SPARSECORE_COLLECTIVES
-    )
-    cfg.libtpu_init_flags = base.libtpu_init_flags
-    self.assertEqual(repr(cfg), repr(base))
+    built_routers = routers(built)
+    self.assertLen(built_routers, num_layers)
+    for router in built_routers:
+      self.assertIsInstance(router, TpuRoundRobinTokenChoiceTopKRouter.Config)
+      self.assertTrue(router.vpu_gather_fwd)
+    with torch.device("meta"):
+      router_module = built_routers[0].build()
+    self.assertIsInstance(router_module, TpuRoundRobinTokenChoiceTopKRouter)
+    self.assertTrue(router_module.vpu_gather_fwd)
+    self.assertTrue(router_module.vpu_gather_bwd)
+    routed = [
+        e for _, e, _, _ in built.model.traverse(TpuRoutedExperts.Config)
+    ]
+    self.assertLen(routed, num_layers)
+    for experts in routed:
+      self.assertTrue(experts.roe_bf16_fused_bwd_gather)
+      self.assertTrue(experts.scale_before_down_proj)
+
+    # Apart from the routers, the balanced benchmark is the scan recipe.
+    for (_, b, parent, attr), (_, r, _, _) in zip(
+        list(bal.model.traverse(TokenChoiceTopKRouter.Config)),
+        list(cfg.model.traverse(TokenChoiceTopKRouter.Config)),
+        strict=True,
+    ):
+      if isinstance(parent, list):
+        parent[attr] = r
+      else:
+        setattr(parent, attr, r)
+    self.assertEqual(repr(bal), repr(cfg))
 
   def test_ep_recipes(self):
     """Tests the 35B-A3B and 397B-A17B expert-parallel recipes."""

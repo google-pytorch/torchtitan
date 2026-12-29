@@ -39,6 +39,7 @@ from torchtitan.experiments.tpu.graph_trainer.qwen3 import (
 )
 from torchtitan.experiments.graph_trainer.qwen3.model import GraphTrainerQwen3Model
 from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
+from torchtitan.experiments.tpu.components.packed_sdpa import use_packed_document_sdpa
 from torchtitan.experiments.tpu.components.qkv import TpuPackedQKVConverter
 import torchtitan.experiments.tpu.qwen3 as tpu_qwen3
 from torchtitan.experiments.tpu.qwen3 import model_registry
@@ -181,8 +182,8 @@ def _use_global_batch_aux_loss(config: TPUTrainerConfig) -> None:
     )
 
 
-def qwen3_debugmodel() -> TPUTrainerConfig:
-  """Qwen3 debug model configuration for TPU."""
+def _qwen3_debugmodel_plain_sdpa() -> TPUTrainerConfig:
+  """Qwen3 debug model on plain SDPA, the base of the debug recipes below."""
 
   model_config = cast(
       Qwen3Model.Config, model_registry("debugmodel", attn_backend="sdpa")
@@ -223,6 +224,14 @@ def qwen3_debugmodel() -> TPUTrainerConfig:
   )
 
 
+def qwen3_debugmodel() -> TPUTrainerConfig:
+  """Qwen3 debug model configuration for TPU."""
+  cfg = _qwen3_debugmodel_plain_sdpa()
+  # No Splash patch: the SDPA itself must mask the packed documents.
+  use_packed_document_sdpa(cfg.model)
+  return cfg
+
+
 def graph_trainer_qwen3_debugmodel() -> TpuGraphTrainer.Config:
   """Qwen3 debug model using TPU GraphTrainer."""
   config = TpuGraphTrainer.Config.from_tpu_trainer_config(
@@ -243,6 +252,7 @@ def qwen3_moe_testmodel() -> TPUTrainerConfig:
   cfg.model = TpuQwen3Config.from_qwen3(
       copy.deepcopy(tpu_qwen3.qwen3_configs["testmodel_moe"])
   )
+  use_packed_document_sdpa(cfg.model)
   cfg.model.enable_weight_tying = False
 
   # Override with previous debug_model train_config values
@@ -515,7 +525,9 @@ def qwen3_debugmodel_allgather_cp2() -> TPUTrainerConfig:
   The debug model runs without the Splash kernel, so KV all-gather CP opts in
   to its plain-PyTorch reference attention, which is fine at this size.
   """
-  config = _qwen3_cp(qwen3_debugmodel(), strategy="all_gather", cp_degree=2)
+  config = _qwen3_cp(
+      _qwen3_debugmodel_plain_sdpa(), strategy="all_gather", cp_degree=2
+  )
   assert config.model is not None
   for _, attn, _, _ in config.model.traverse(BaseAttention.Config):
     attn.inner_attention.allow_reference_attention = True
@@ -524,7 +536,9 @@ def qwen3_debugmodel_allgather_cp2() -> TPUTrainerConfig:
 
 def qwen3_debugmodel_ulysses_cp2() -> TPUTrainerConfig:
   """Qwen3 debug model with Ulysses (all-to-all) CP degree 2."""
-  return _qwen3_cp(qwen3_debugmodel(), strategy="ulysses", cp_degree=2)
+  return _qwen3_cp(
+      _qwen3_debugmodel_plain_sdpa(), strategy="ulysses", cp_degree=2
+  )
 
 
 def _qwen3_1_7b_32k() -> TPUTrainerConfig:

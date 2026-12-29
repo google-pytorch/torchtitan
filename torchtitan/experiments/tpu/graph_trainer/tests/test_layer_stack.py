@@ -48,6 +48,7 @@ from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import ScanFSDPSpec
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import gather_slice
+from torchtitan.experiments.tpu.graph_trainer import scan_fsdp
 
 # Imported here so it is not first imported under the mocked `call_backward`
 # below: it captures that method at import time.
@@ -62,6 +63,7 @@ from torchtitan.models.common import CosSinRoPE
 from torchtitan.models.common.attention import segment_ids_from_positions
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.config_utils import make_aux_loss_config
+from torchtitan.models.common.moe import MoELoadBalanceAuxLoss
 from torchtitan.models.deepseek_v3 import build_model_config as deepseek_v3_registry
 from torchtitan.models.llama3 import build_model_config as model_registry
 from torchtitan.models.qwen3 import build_model_config as qwen3_registry
@@ -153,6 +155,20 @@ def _hybrid_config():
     return config
 
 
+def _reads_only_tangents(node: fx.Node) -> bool:
+    """Whether every graph input ``node`` depends on is an incoming gradient."""
+    inputs, seen, todo = set(), set(), [node]
+    while todo:
+        n = todo.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        if n.op == "placeholder":
+            inputs.add(n.name)
+        todo.extend(n.all_input_nodes)
+    return bool(inputs) and all(name.startswith("tangents") for name in inputs)
+
+
 def _record_padding_masks(model) -> list:
     """Records the ``padding_mask`` keyword every layer call of ``model`` gets."""
     seen = []
@@ -178,6 +194,8 @@ def _build(
     segment_lengths: tuple[int, ...] = (),
     reduce_dtype: str = "float32",
     save_regions: tuple[str, ...] = (),
+    deferred_grad_reduce: tuple[str, ...] = (),
+    shard_dims: dict[str, int] | None = None,
 ):
     """Build a model the way the trainer does: convert, build, parallelize, init.
 
@@ -193,8 +211,11 @@ def _build(
     before sharding, and the ``build_split_meshes`` both Qwen3 parallelize
     paths run right after it.
 
-    ``segment_lengths`` is passed to the stacking converter, see
-    ``with_tpu_stacked_layers``.
+    ``segment_lengths``, ``save_regions`` and ``deferred_grad_reduce`` are
+    passed to the stacking converter, see ``with_tpu_stacked_layers``.
+
+    ``shard_dims`` maps a stack's key (``moe__routed_experts__w13__weight``) to
+    the axis SimpleFSDP shards it on, in place of the holder's default.
     """
     parallelism_context = ParallelismContext(
         dp_replicate=1,
@@ -214,6 +235,7 @@ def _build(
             use_scan=scan,
             segment_lengths=segment_lengths,
             save_regions=save_regions,
+            deferred_grad_reduce=deferred_grad_reduce,
         )
     else:
         convert = _layer_loop
@@ -224,6 +246,10 @@ def _build(
         for holder in holders:
             holder.flatten_for(world_size)
             holder._fsdp_shard_dim = holder.plan_shard_dims(world_size)  # pylint: disable=protected-access
+    for holder in holders:
+        for key, dim in (shard_dims or {}).items():
+            if key in holder._parameters:  # pylint: disable=protected-access
+                holder._fsdp_shard_dim[key] = dim  # pylint: disable=protected-access
     model = apply_simple_fsdp(
         model,
         parallelism_context=parallelism_context,
@@ -542,6 +568,57 @@ class TestLayerStack(unittest.TestCase):
         """One layer per body has no inner output to save: refuse at build."""
         with self.assertRaisesRegex(ValueError, "period > 1"):
             _build(stacked=True, scan=True, save_regions=("layer_output",))
+
+    def test_deferred_grad_reduce_refuses_a_periodic_stack(self):
+        """Only the period-1 scan body carries the gradient to the next step."""
+        scanned = _build(
+            stacked=True,
+            scan=True,
+            config=_hybrid_config(),
+            deferred_grad_reduce=("attention.wo.weight",),
+        )
+        tokens = torch.randint(0, scanned.config.vocab_size, (TOKENS,))
+        with self.assertRaisesRegex(ValueError, "this stack has period 3"):
+            scanned(tokens)
+
+    def test_deferred_grad_reduce_refuses_the_layer_loop(self):
+        """Without scan there is no next step to carry the gradient to."""
+        stacked = _build(
+            stacked=True, deferred_grad_reduce=("attention.wo.weight",)
+        )
+        tokens = torch.randint(0, stacked.config.vocab_size, (TOKENS,))
+        with self.assertRaisesRegex(ValueError, "use_scan=False"):
+            stacked(tokens)
+
+    def test_deferred_grad_reduce_refuses_an_unsharded_or_replicated_plan(self):
+        """The carry is reduced by one reduce-scatter over the shard axis only.
+
+        A replicated stack needs an all-reduce, and an HSDP stack another sum
+        over its replicate axis: deferring either would reduce differently.
+        """
+        sharded = ScanFSDPSpec(
+            group_name="fsdp",
+            group=object(),
+            param_dtype=None,
+            reduce_dtype=None,
+            sharded=True,
+        )
+        # Accepted, so each refusal below is down to the one field it changes.
+        scan_fsdp.check_grad_reduce_deferrable("w", sharded)
+        refused = {
+            "no plan": None,
+            "replicated": dataclasses.replace(sharded, sharded=False),
+            "hsdp": dataclasses.replace(
+                sharded,
+                replicate_group_name="dp_replicate",
+                replicate_group=object(),
+            ),
+        }
+        for case, spec in refused.items():
+            with self.subTest(case), self.assertRaisesRegex(
+                ValueError, "sharded over one axis, with no replicate axis"
+            ):
+                scan_fsdp.check_grad_reduce_deferrable("w", spec)
 
     def test_scan_gradients_match_the_loop(self):
         """Per layer, because a severed carry chain keeps the loss exact.
@@ -1146,11 +1223,17 @@ class TestDeepSeekV3(unittest.TestCase):
             dist.destroy_process_group()
 
     def _config(
-        self, num_mtp_layers: int = 0, load_balance_coeff: float | None = None
+        self,
+        num_mtp_layers: int = 0,
+        load_balance_coeff: float | None = None,
+        sequence_aux_coeff: float | None = None,
     ):
         """The debug model, set up as the TPU DeepSeek-V3 scan recipes are.
 
         ``load_balance_coeff`` turns the expert-bias balancer on.
+        ``sequence_aux_coeff`` adds the ``*_scan_aux`` recipes' router aux loss
+        (``_enable_sequence_aux_loss``) at that weight, with the batch size
+        their ``update_from_config`` sets: ``TOKENS`` is two sequences.
         """
         config = deepseek_v3_registry(
             "debugmodel",
@@ -1158,9 +1241,16 @@ class TestDeepSeekV3(unittest.TestCase):
             attn_backend="sdpa",
             num_mtp_layers=num_mtp_layers,
         )
-        return self._route_as_recipes(config, load_balance_coeff)
+        return self._route_as_recipes(
+            config, load_balance_coeff, sequence_aux_coeff
+        )
 
-    def _route_as_recipes(self, config, load_balance_coeff: float | None):
+    def _route_as_recipes(
+        self,
+        config,
+        load_balance_coeff: float | None,
+        sequence_aux_coeff: float | None = None,
+    ):
         """MoE routing and overrides as the TPU DeepSeek scan recipes set them."""
         for layer in config.layers:
             if layer.moe is not None:
@@ -1168,6 +1258,14 @@ class TestDeepSeekV3(unittest.TestCase):
                 # (`_set_moe_to_deepseek_v3_routing`).
                 layer.moe.load_balance_coeff = load_balance_coeff
                 layer.moe.router.aux_loss = None
+                if sequence_aux_coeff is not None:
+                    layer.moe.router.aux_loss = MoELoadBalanceAuxLoss.Config(
+                        type="sequence_wise",
+                        top_k=layer.moe.router.top_k,
+                        coeff=sequence_aux_coeff,
+                        global_batch_size=TOKENS // SEQ_LEN,
+                        seq_len=SEQ_LEN,
+                    )
         apply_overrides(
             OverrideConfig(
                 imports=[_REAL_ROPE_OVERRIDE, _DISCARDED_TOKEN_COUNTER_OVERRIDE]
@@ -1306,6 +1404,209 @@ class TestDeepSeekV3(unittest.TestCase):
                     grad_bound=1e-3,
                 )
 
+    def test_scan_gradients_match_the_loop_with_sequence_aux_loss(self):
+        """The ``*_scan_aux`` recipes' router aux loss runs inside the MoE scan.
+
+        Its injected gradient must reach every MoE layer's router as it does
+        unrolled. Bounds as in ``TestQwen3``'s global-batch aux loss test.
+        """
+        # Large enough that the aux loss dominates the gate gradient of the
+        # `output.sum()` loss, so a dropped injection cannot hide in the noise.
+        aux_coeff = 100.0
+        lengths = self._segment_lengths(self._config())
+        plain = _build(
+            stacked=False, config=self._config(sequence_aux_coeff=aux_coeff)
+        )
+        scanned = _build(
+            stacked=True,
+            scan=True,
+            config=self._config(sequence_aux_coeff=aux_coeff),
+            segment_lengths=lengths,
+        )
+        no_aux = _build(stacked=False, config=self._config())
+        scanned.load_state_dict(copy.deepcopy(plain.state_dict()))
+        no_aux.load_state_dict(copy.deepcopy(plain.state_dict()))
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+
+        outputs = [model(tokens) for model in (plain, scanned, no_aux)]
+        for output in outputs:
+            output.sum().backward()
+        output_error = ((outputs[1] - outputs[0]).norm() / outputs[0].norm()).item()
+        self.assertLess(output_error, 1e-2)
+
+        moe_stack = scanned.layers.stacks[1]
+        moe_layers = [
+            (layer, no_aux_layer)
+            for layer, no_aux_layer in zip(
+                plain.layers.values(), no_aux.layers.values(), strict=True
+            )
+            # Dense layers have no `moe` submodule.
+            if hasattr(layer, "moe")
+        ]
+        self.assertEqual(len(moe_layers), lengths[1])
+        gate = "moe.router.gate.weight"
+        holder = moe_stack.holder_of(gate)
+        scan_error, aux_effect = [], []
+        for row, (layer, no_aux_layer) in enumerate(moe_layers):
+            want = dict(layer.named_parameters())[gate].grad.to_local()
+            got = holder._parameters[gate.replace(".", "__")].grad[row]
+            reference = dict(no_aux_layer.named_parameters())[gate]
+            reference = reference.grad.to_local()
+            scan_error.append(((got.to_local() - want).norm() / want.norm()).item())
+            aux_effect.append(((want - reference).norm() / want.norm()).item())
+        # A scan that dropped the injected gradient has scan error == aux
+        # effect, so it fails the second bound.
+        summary = f"scan error {scan_error}, aux effect {aux_effect}"
+        self.assertLess(max(scan_error), 5e-2, summary)
+        self.assertGreater(min(aux_effect), 3 * max(scan_error), summary)
+
+    _ROUTED_EXPERTS = tuple(
+        f"moe.routed_experts.{w}.weight" for w in ("w13", "w2")
+    )
+
+    def _deferred_and_in_step(self):
+        """The scanned debug model with and without the expert reduce deferred.
+
+        Same weights, one backward each over the same tokens.
+        """
+        lengths = self._segment_lengths(self._config())
+        in_step = _build(
+            stacked=True, scan=True, config=self._config(), segment_lengths=lengths
+        )
+        deferred = _build(
+            stacked=True,
+            scan=True,
+            config=self._config(),
+            segment_lengths=lengths,
+            deferred_grad_reduce=self._ROUTED_EXPERTS,
+        )
+        deferred.load_state_dict(copy.deepcopy(in_step.state_dict()))
+        return in_step, deferred
+
+    def test_deferred_grad_reduce_matches_in_step(self):
+        """A gradient reduced one step later must be the in-step one, per layer.
+
+        The deferred path reduces layer i+1's gradient in layer i's backward
+        step and shifts it back a row. Off by one row, or reduced twice, and
+        training still runs to a plausible loss, so compare every stack's
+        gradient bit for bit: the reduction and its dtypes are the same ops,
+        only one step later.
+        """
+        in_step, deferred = self._deferred_and_in_step()
+        tokens = torch.randint(0, in_step.config.vocab_size, (TOKENS,))
+        for model in (in_step, deferred):
+            model(tokens).sum().backward()
+
+        n_compared = 0
+        for want_stack, got_stack in zip(
+            in_step.layers.stacks, deferred.layers.stacks, strict=True
+        ):
+            for name in want_stack.names:
+                key = name.replace(".", "__")
+                want = want_stack.holder_of(name)._parameters[key].grad
+                got = got_stack.holder_of(name)._parameters[key].grad
+                torch.testing.assert_close(
+                    got.to_local(), want.to_local(), rtol=0, atol=0, msg=name
+                )
+                n_compared += name in self._ROUTED_EXPERTS
+        self.assertEqual(n_compared, len(self._ROUTED_EXPERTS))
+
+    def test_deferred_grad_reduce_runs_in_the_next_step(self):
+        """Each expert reduce-scatter in the backward body reduces the carry.
+
+        In-step, the body reduce-scatters the weight gradient it just computed
+        from the layer's saved inputs. Deferred, it reduce-scatters the
+        gradient carried in from the step before, which the body reads only as
+        the incoming gradient (a ``tangents`` input) of its ``pending`` carry.
+        """
+        captured = []
+        partition = partitioners.min_cut_rematerialization_partition
+
+        def capture(joint, inputs, **kwargs):
+            forward, backward = partition(joint, inputs, **kwargs)
+            captured.append(backward)
+            return forward, backward
+
+        def carried_reduce_scatters(model) -> set[int]:
+            """How many reduce-scatters read only the carry, per backward graph.
+
+            A set, since one scan body can be partitioned more than once.
+            """
+            captured.clear()
+            tokens = torch.randint(0, model.config.vocab_size, (TOKENS,))
+            with patch.object(
+                partitioners, "min_cut_rematerialization_partition", capture
+            ):
+                model(tokens).sum().backward()
+            self.assertTrue(captured, "no scan body was partitioned")
+            return {
+                sum(
+                    _reads_only_tangents(node)
+                    for node in backward.graph.nodes
+                    if "reduce_scatter" in str(node.target)
+                )
+                for backward in captured
+            }
+
+        in_step, deferred = self._deferred_and_in_step()
+        self.assertEqual(carried_reduce_scatters(in_step), {0})
+        # The dense body has no expert stacks, so reduces nothing carried.
+        self.assertEqual(
+            carried_reduce_scatters(deferred), {0, len(self._ROUTED_EXPERTS)}
+        )
+
+    def test_rs_carry_holds_the_reduce_dtype(self):
+        """bf16 weights with an f32 reduce: the carry must be f32, not bf16.
+
+        ``attention.wo``'s gradient stays f32 in-step at 256 chips on TPU; a
+        bf16 carry rounds it before the f32 reduce-scatter. On CPU autograd
+        rounds the gathered weight's gradient to bf16 in both paths, so the
+        gradients match either way and only the carry's dtype tells them apart.
+        """
+        name = "attention.wo.weight"
+        key = name.replace(".", "__")
+        lengths = self._segment_lengths(self._config())
+        kwargs = dict(
+            stacked=True,
+            scan=True,
+            segment_lengths=lengths,
+            param_dtype="bfloat16",
+            reduce_dtype="float32",
+        )
+        in_step = _build(config=self._config(), **kwargs)
+        deferred = _build(
+            config=self._config(), deferred_grad_reduce=(name,), **kwargs
+        )
+        deferred.load_state_dict(copy.deepcopy(in_step.state_dict()))
+        tokens = torch.randint(0, in_step.config.vocab_size, (TOKENS,))
+        for model in (in_step, deferred):
+            model(tokens).sum().backward()
+
+        for want_stack, got_stack in zip(
+            in_step.layers.stacks, deferred.layers.stacks, strict=True
+        ):
+            want = want_stack.holder_of(name)._parameters[key].grad
+            got = got_stack.holder_of(name)._parameters[key].grad
+            torch.testing.assert_close(
+                got.to_local(), want.to_local(), rtol=0, atol=0
+            )
+            shard = got_stack.holder_of(name)._parameters[key].to_local()[0]
+            carry = scan_fsdp.pending_grad(
+                shard, got_stack.fsdp_plan[key], shard.shape
+            )
+            self.assertEqual(carry.dtype, torch.float32)
+
+    def test_deferred_grad_reduce_refuses_an_unknown_name(self):
+        """A misspelt name would defer nothing and look like a no-op run."""
+        with self.assertRaisesRegex(ValueError, "not stacked layer parameters"):
+            _build(
+                stacked=True,
+                scan=True,
+                config=self._config(),
+                segment_lengths=self._segment_lengths(self._config()),
+                deferred_grad_reduce=("moe.no_such.weight",),
+            )
+
     def test_mtp_layers_are_refused(self):
         """The layer loop runs the main decoder only, so MTP would train nothing."""
         with self.assertRaisesRegex(ValueError, "MTP layers"):
@@ -1322,12 +1623,17 @@ class TestDeepSeekV32(TestDeepSeekV3):
     """
 
     def _config(
-        self, num_mtp_layers: int = 0, load_balance_coeff: float | None = None
+        self,
+        num_mtp_layers: int = 0,
+        load_balance_coeff: float | None = None,
+        sequence_aux_coeff: float | None = None,
     ):
         if num_mtp_layers:
             self.skipTest("testmodel_v32 has no MTP layers; TestDeepSeekV3 covers MTP")
         config = copy.deepcopy(tpu_deepseekv32_configs["testmodel_v32"])
-        return self._route_as_recipes(config, load_balance_coeff)
+        return self._route_as_recipes(
+            config, load_balance_coeff, sequence_aux_coeff
+        )
 
     def test_indexer_loss_is_refused(self):
         """The KL loss logs through a buffer, which a scan body cannot write."""
@@ -2604,6 +2910,84 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                 int(router.tokens_per_expert_E.sum()),
                 (TOKENS - num_padded) * top_k,
                 msg=f"mode={mode}",
+            )
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_moe_pipeline_matches_unsplit_with_sequence_aux_loss(self):
+        """Split on whole sequences, the sequence-wise loss keeps its gradient.
+
+        Each microbatch weights its loss by its share of the global batch
+        (``num_local_tokens / (global_batch_size * seq_len)``), so the two
+        microbatches' router gradients add up to the unsplit one.
+        """
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+            _run_moe_pipelined_layers,
+        )
+        from torchtitan.models.common.activation import Sigmoid
+        from torchtitan.models.common.linear import RouterGateLinear
+        from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
+
+        torch.manual_seed(0)
+        dim, num_experts, top_k = 8, 8, 2
+        block = self._make_generic_moe_block_cls()(dim, num_experts)
+        router = DeepSeekV3Router.Config(
+            num_experts=num_experts,
+            top_k=top_k,
+            gate=RouterGateLinear.Config(in_features=dim, out_features=num_experts),
+            score_func=Sigmoid.Config(),
+            num_expert_groups=4,
+            num_limited_groups=2,
+            aux_loss=MoELoadBalanceAuxLoss.Config(
+                type="sequence_wise",
+                top_k=top_k,
+                coeff=1.0,
+                global_batch_size=TOKENS // SEQ_LEN,
+                seq_len=SEQ_LEN,
+            ),
+        ).build()
+        with torch.no_grad():
+            router.gate.weight.normal_()
+        router.train()
+        block.moe.router = router
+        params = {k: v.detach().clone() for k, v in block.named_parameters()}
+        mask = self._padding_mask()
+        x = torch.randn(TOKENS, dim)
+
+        def gate_grad(run_block):
+            run_params = {
+                k: v.clone().requires_grad_(True) for k, v in params.items()
+            }
+            # Zero main loss, so the gate gradient is the aux loss's alone.
+            (run_block(run_params) * 0).sum().backward()
+            return run_params["moe.router.gate.weight"].grad
+
+        want = gate_grad(
+            lambda p: torch.func.functional_call(
+                block, p, (x,), {"padding_mask": mask}
+            )
+        )
+        # The aux gradient reaches the gate, so a dropped one would show.
+        self.assertGreater(want.abs().sum().item(), 0)
+        for mode in (1, 2):
+            with set_unflatten_seq_len(SEQ_LEN):
+                plan = _prepare_moe_pipeline(
+                    [block], x, (), {"padding_mask": mask}, pipeline_mode=mode
+                )
+                self.assertIsNotNone(plan)
+                got = gate_grad(
+                    lambda p: _run_moe_pipelined_layers(
+                        x,
+                        (),
+                        [block],
+                        lambda _pos: p,
+                        plan,
+                        save_outputs=False,
+                        kwargs={"padding_mask": mask},
+                    )
+                )
+            torch.testing.assert_close(
+                got, want, rtol=1e-5, atol=1e-5, msg=f"mode={mode}"
             )
 
     @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
@@ -4462,6 +4846,16 @@ class TestPeriodicFlattenedEpStacks(unittest.TestCase):
                         self.assertEqual(w1_shape, (2, 64, 32))
                         self.assertEqual(w3_shape, (2, 64, 32))
                         self.assertEqual(q_shape, expected_q)
+
+    def test_deferred_grad_reduce_refuses_fp8_prequantized_gathers(self):
+        """The FP8 body gathers its own pre-quantized weights, with no carry."""
+        stack, _ = self._build_sharded_stack(period=1)
+        with self.assertRaisesRegex(ValueError, "FP8 pre-quantized"):
+            stack.run(
+                torch.zeros(2, 8, requires_grad=True),
+                use_scan=True,
+                deferred_grad_reduce=("moe.routed_experts.inner_experts.w1",),
+            )
 
 
 if __name__ == "__main__":

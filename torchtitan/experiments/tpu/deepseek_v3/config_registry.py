@@ -925,7 +925,8 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
 
   - Unified ``gmm_v2`` + fused ``w13_ED2F`` expert GMMs with full-K
     (``num_k=1``) DeepSeek-V3 TPU7x tiles and fused BF16 RoE backward gather
-    (``ep_roe_bf16_fused_bwd_gather``).
+    (``ep_roe_bf16_fused_bwd_gather``); the chunk-0 W2 and dX GMMs write the
+    gather-reduce token layout directly (``ep_roe_gmm_token_layout``).
   - Lineage-aligned dropless Ring-of-Experts (``ep_capacity_factor=2.0``,
     ``ep_overflow_mode="chunked"``, ``ep_chunk_dw_fp32=True``), accumulating
     expert weight gradients in FP32 across chunk 0 and overflow tail windows to
@@ -961,6 +962,7 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
   tpu.ep_overflow_mode = "chunked"
   tpu.ep_chunk_dw_fp32 = True
   tpu.ep_roe_bf16_fused_bwd_gather = True
+  tpu.ep_roe_gmm_token_layout = True
   tpu.log_required_ep_capacity_factor = False
   config.compile.dual_sc_collectives = DualSparseCoreConfig(
       enabled=True,

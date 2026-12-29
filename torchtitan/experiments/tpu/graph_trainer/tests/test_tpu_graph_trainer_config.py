@@ -2190,6 +2190,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
                 ep_overflow_mode="chunked",
                 ep_chunk_dw_fp32=True,
                 ep_roe_bf16_fused_bwd_gather=True,
+                ep_roe_gmm_token_layout=True,
                 log_required_ep_capacity_factor=False,
             ),
             compile=dataclasses.replace(

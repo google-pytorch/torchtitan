@@ -62,6 +62,35 @@ def _tgmm_v2_probe(
   )
 
 
+
+@pallas.jax_op("tt_experts_test::gmm_v2_token_layout_probe")
+def _gmm_v2_token_layout_probe(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    group_sizes: jax.Array,
+    transpose_rhs: bool,
+    tile_m: int,
+    tile_k: int,
+    tile_n: int,
+) -> tuple[jax.Array, jax.Array]:
+  """Returns ``(gmm_v2 2-D output viewed 3-D, token-layout gmm_v2 output)``."""
+  tile_info = gmm_v2_swiglu._make_tile_sizes(
+      tile_m=tile_m,
+      tile_k=tile_k,
+      tile_n=tile_n,
+      bucket_base=math.gcd(tile_m, 256),
+  )
+  kwargs = dict(
+      tile_info=tile_info,
+      preferred_element_type=lhs.dtype,
+      transpose_rhs=transpose_rhs,
+  )
+  out_3d = gmm_v2_swiglu._call_gmm_v2_token_layout(
+      lhs, rhs, group_sizes, **kwargs
+  )
+  out_2d = gmm_v2_swiglu._call_gmm_v2(lhs, rhs, group_sizes, **kwargs)
+  return out_2d.reshape(out_3d.shape), out_3d
+
 def _make_roe_combine_tables(
     *,
     active_m: int,
@@ -1899,6 +1928,159 @@ class GmmV2SwigluTest(base_device_test.BaseAcceleratorDeviceTest):
     grads = torch.autograd.grad(out, (x_in, s_in, w13, w2), grad_out_3d)
     for t in (out, *grads):
       self.assertTrue(torch.isfinite(t).all().item())
+
+
+  @parameterized.named_parameters(
+      # Group ends mid-sublane, an empty group, and rows past the count.
+      ("unaligned_groups", [100, 0, 333, 400], False, (256, 256, 256)),
+      ("one_row_groups", [1, 15, 17, 991], False, (256, 256, 512)),
+      ("transpose_rhs", [100, 0, 333, 400], True, (256, 256, 256)),
+  )
+  def test_token_layout_gmm_matches_2d_gmm_bitwise(
+      self, group_sizes, transpose_rhs, tiles
+  ):
+    """The 3-D token-layout store holds the 2-D gmm_v2 output's bits."""
+    self._require_tpu()
+    device = self.accelerator_device
+    torch.manual_seed(3)
+    size_m, size_k, size_n = 1024, 256, 512
+    lhs = torch.randn(size_m, size_k, dtype=torch.bfloat16).to(device)
+    rhs_shape = (4, size_n, size_k) if transpose_rhs else (4, size_k, size_n)
+    rhs = (torch.randn(rhs_shape, dtype=torch.bfloat16) * 0.1).to(device)
+    gs = torch.tensor(group_sizes, dtype=torch.int32, device=device)
+    ref_3d, out_3d = _gmm_v2_token_layout_probe(
+        lhs, rhs, gs, transpose_rhs, *tiles
+    )
+    self.assertEqual(tuple(out_3d.shape), (size_m, size_n // 128, 128))
+    count = sum(group_sizes)
+    # Rows past the count are left unwritten; gather-reduce never reads them.
+    self.assertTrue(
+        torch.equal(
+            out_3d[:count].view(torch.int16), ref_3d[:count].view(torch.int16)
+        )
+    )
+
+  @parameterized.parameters(False, True)
+  def test_chunked_combine_mlp_gmm_token_layout_is_bitwise(
+      self, use_fused_bwd_gather
+  ):
+    """gmm_token_layout changes no value or gradient and drops both repacks."""
+    self._require_tpu()
+    device = self.accelerator_device
+    from torchtitan.experiments.tpu.kernels.gmm_v2_swiglu import (
+        gmm_v2_swiglu_chunked_combine_mlp,
+    )
+    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+        roe_compute_routing_with_overflow_scores,
+    )
+
+    torch.manual_seed(11)
+    ep_size, ep_rank, num_local = 2, 1, 4
+    g_tokens, top_k, d_model, f_dim = 256, 4, 512, 256
+    cap, tail_cap = 256, 128
+    x_all_3d = (
+        torch.randn(g_tokens, d_model // 128, 128, dtype=torch.bfloat16) * 0.25
+    ).to(device)
+    scores_gk = torch.softmax(torch.randn(g_tokens, top_k), dim=-1)
+    scores_flat = scores_gk.reshape(-1).to(device)
+    # 549 routes reach rank 1 (experts 4..7): chunk 0 plus 3 overflow windows,
+    # so the unchanged tail path runs too.
+    ids_gk = torch.empty((g_tokens, top_k), dtype=torch.int32)
+    ids_gk[0:140] = torch.tensor([0, 4, 5, 6], dtype=torch.int32)
+    ids_gk[140:204] = torch.tensor([1, 2, 4, 7], dtype=torch.int32)
+    ids_gk[204:205] = torch.tensor([0, 1, 2, 7], dtype=torch.int32)
+    ids_gk[205:256] = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    routing = roe_compute_routing_with_overflow_scores(
+        ids_gk.reshape(-1).to(device),
+        torch.tensor([ep_rank], dtype=torch.int32, device=device),
+        scores_flat,
+        num_experts=ep_size * num_local,
+        ep_size=ep_size,
+        top_k=top_k,
+        num_out_tokens=g_tokens,
+        cap=cap,
+        reduce_block_size=64,
+    )
+    w13 = (
+        torch.randn(num_local, d_model, 2 * f_dim, dtype=torch.bfloat16) * 0.1
+    ).to(device)
+    w2 = (
+        torch.randn(num_local, f_dim, d_model, dtype=torch.bfloat16) * 0.1
+    ).to(device)
+    grad_out_3d = (
+        torch.randn(g_tokens, d_model // 128, 128, dtype=torch.bfloat16) * 0.25
+    ).to(device)
+    # tile_n of w2_fwd / w13_dgrad must divide d_model for the 3-D store.
+    tilings = GmmV2SwigluTilings(
+        w13_fwd=(128, 256, 128),
+        w13_remat=(128, 256, 256),
+        w2_fwd=(128, 256, 256),
+        w2_dgrad=(128, 256, 256),
+        w13_dgrad=(128, 256, 256),
+        tgmm_w13=(128, 256, 256),
+        tgmm_w2=(128, 256, 256),
+    )
+
+    def _run(gmm_token_layout: bool):
+      (
+          gs_0,
+          tok_cap,
+          slot_cap,
+          sc2,
+          src_rows,
+          tokens,
+          blocks,
+          slot_order_M,
+          unclamped_gs,
+          ov_sc2,
+          ws_cap,
+          scores_sorted_M,
+      ) = routing
+      inputs = [
+          t.detach().clone().requires_grad_(True)
+          for t in (x_all_3d, scores_flat, w13, w2)
+      ]
+      out = gmm_v2_swiglu_chunked_combine_mlp(
+          *inputs,
+          local_group_sizes_e=gs_0,
+          token_ids_sorted_cap=tok_cap,
+          window_slot_order_cap=slot_cap,
+          start_count_2=sc2,
+          src_rows=src_rows,
+          tokens=tokens,
+          blocks=blocks,
+          slot_order_M=slot_order_M,
+          unclamped_group_sizes_e=unclamped_gs,
+          overflow_start_count_2=ov_sc2,
+          cap=cap,
+          num_out_tokens=g_tokens,
+          top_k=top_k,
+          gather_block_size=64,
+          reduce_block_size=64,
+          out_3d=True,
+          window_scores_cap=ws_cap,
+          scores_sorted_M=scores_sorted_M,
+          use_fused_bwd_gather=use_fused_bwd_gather,
+          gmm_token_layout=gmm_token_layout,
+          overflow_tail_cap=tail_cap,
+          tilings=tilings,
+      )
+      return (out,) + torch.autograd.grad(out, inputs, grad_out_3d)
+
+    self.assertGreater(int(routing[9][1].item()), cap)  # overflow tail runs
+    ref = _run(gmm_token_layout=False)
+    with mock.patch.object(
+        ragged_gather_tc,
+        "_repack_2d_to_3d_valid_tc",
+        wraps=ragged_gather_tc._repack_2d_to_3d_valid_tc,
+    ) as spy_repack:
+      got = _run(gmm_token_layout=True)
+    self.assertEqual(spy_repack.call_count, 0)
+    bits = {2: torch.int16, 4: torch.int32}
+    for name, r, g in zip(("out", "dx", "dscores", "dw13", "dw2"), ref, got):
+      self.assertEqual(r.dtype, g.dtype, name)
+      int_dtype = bits[r.element_size()]
+      self.assertTrue(torch.equal(r.view(int_dtype), g.view(int_dtype)), name)
 
 
 if __name__ == "__main__":

@@ -94,6 +94,11 @@ class TPUConfig:
   # `ep_scale_before_down_proj=True` and `use_gmm_v2=True` on
   # `TpuGroupedExperts`).
   ep_roe_bf16_fused_bwd_gather: bool | None = None
+  # True makes the chunk-0 W2 GMM (forward) and dX GMM (backward) of the
+  # dropless chunked `gmm_v2` RoE path (`ep_overflow_mode="chunked"`) write the
+  # `[rows, D / 128, 128]` layout the gather-reduce reads, which removes the two
+  # `repack_2d_to_3d_valid_tc` copies per layer and microbatch. Same values.
+  ep_roe_gmm_token_layout: bool | None = None
   # TpuGraphTrainer only. True logs each MoE layer's required EP capacity
   # factor on every metrics step: the smallest `ep_capacity_factor` that would
   # have dropped no route in that step. That is the most-loaded token chunk's

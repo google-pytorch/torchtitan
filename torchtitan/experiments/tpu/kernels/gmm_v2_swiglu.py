@@ -24,11 +24,13 @@ rematerialization XLA dead-code-eliminates the replayed forward MLP.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import logging
 import math
 from typing import Any
 
 import jax
+from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from tokamax._src.ops.gmm_v2 import gmm_v2 as tokamax_gmm_v2
@@ -493,6 +495,139 @@ def _fit_tgmm_tile_to_vmem(
   return dataclasses.replace(tile, tile_k=cur_k, tile_n=cur_n)
 
 
+class _TokenLayoutOutSpec:
+  """``gmm_v2`` fusion spec that stores the output as ``[M, N // 128, 128]``.
+
+  `ragged_gather_reduce_tc` DMAs whole rows, and one row is contiguous only in
+  this 3-D layout (`ep_roe_3d_tokens`). Writing it from the GMM replaces the
+  `_repack_2d_to_3d_valid_tc` copy. Each finished ``(tile_m, tile_n)`` tile is
+  reshaped in VMEM before the store, so the values are the 2-D output's bits.
+  It implements tokamax's ``GmmFusionSpecProtocol`` without a kernel change:
+  the kernel's fused-output store (``_store_fused_tile``) indexes only the row
+  axis, so it stores 3-D tiles, sublane carry included, unchanged.
+  """
+
+  is_lhs_fused = False
+  is_out_fused = True
+
+  def prepare(
+      self, *, lhs, rhs, lhs_scale, rhs_scale, rhs_bias, cfgs, raw_out_type
+  ):
+    size_m, size_n = raw_out_type.shape
+    sublane, tile_n = cfgs.dims.size_lhs_sublane, cfgs.tiles.tile_n
+    lanes = pltpu.get_tpu_info().num_lanes
+    if size_n % tile_n or tile_n % lanes:
+      raise ValueError(
+          f"gmm_v2 3-D token-layout output needs tile_n ({tile_n}) to divide"
+          f" N ({size_n}) and be a multiple of {lanes}; pick w2_fwd /"
+          " w13_dgrad tiles in gmm_v2_tilings that do."
+      )
+    block_rows = tile_n // lanes
+    out_init = tokamax_gmm_v2.FusedOutRefs((
+        jax.ShapeDtypeStruct(
+            (size_m, size_n // lanes, lanes), raw_out_type.dtype
+        ),
+    ))
+    partial_out = tokamax_gmm_v2.FusedOutRefs(
+        (pltpu.VMEM((sublane, block_rows, lanes), raw_out_type.dtype),)
+    )
+
+    def out_fn(pids, scalars, out_values, tile):
+      del pids, scalars, out_values
+      return (tile.reshape(tile.shape[0], block_rows, lanes),)
+
+    def spec_transform_fn(
+        *, lhs_ref, out_ref, lhs_spec, rhs_spec, out_spec, cfgs
+    ):
+      # `out_spec` tiles the `[M / sublane, sublane, N]` view; address the same
+      # rows of the `[M, N / 128, 128]` output (as tokamax's 2-D fused spec).
+      bounded_rows, _, _ = out_spec.block_shape
+      sublane_index_map = out_spec.index_map
+
+      def index_map(*grid_ids):
+        rows, _, n_id = sublane_index_map(*grid_ids)
+        return (
+            pl.ds(
+                pl.multiple_of(rows.start * sublane, sublane),
+                pl.multiple_of(rows.size * sublane, sublane),
+            ),
+            n_id,
+            0,
+        )
+
+      tile_rows = pl.BoundedSlice(bounded_rows.block_size * sublane)
+      out_block_spec = pl.BlockSpec(
+          (tile_rows, block_rows, lanes),
+          index_map,
+          memory_space=out_spec.memory_space,
+          pipeline_mode=out_spec.pipeline_mode,
+      )
+      lhs_in = tokamax_gmm_v2.LhsRef(
+          value=lhs_ref.value.reshape(-1, sublane, lhs_ref.value.shape[-1]),
+          scale=lhs_ref.scale,
+      )
+      return (
+          lhs_in,
+          out_ref,
+          lhs_spec,
+          rhs_spec,
+          (),
+          tokamax_gmm_v2.FusedOutRefs((out_block_spec,)),
+          None,
+          None,
+          out_fn,
+      )
+
+    return (
+        tokamax_gmm_v2.LhsRef(value=lhs, scale=lhs_scale),
+        tokamax_gmm_v2.WeightsRef(weight=rhs, scale=rhs_scale, bias=rhs_bias),
+        (),
+        out_init,
+        partial_out,
+        spec_transform_fn,
+    )
+
+
+def _check_token_layout_gmm_supported() -> None:
+  """Raises if this tokamax cannot run `_call_gmm_v2_token_layout`."""
+  if not _HAS_MULTI_OUTPUT_FUSER or "fusion_spec" not in inspect.signature(
+      inspect.unwrap(tokamax_gmm_v2.gmm_v2)
+  ).parameters:
+    raise NotImplementedError(
+        "ep_roe_gmm_token_layout needs a tokamax gmm_v2 with fusion_spec and"
+        " FusedOutRefs (0.0.19+); turn the flag off or upgrade tokamax."
+    )
+
+
+def _call_gmm_v2_token_layout(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    group_sizes: jax.Array,
+    *,
+    tile_info: tokamax_gmm_v2.TileSizes | None,
+    preferred_element_type: jnp.dtype,
+    transpose_rhs: bool = False,
+) -> jax.Array:
+  """`_call_gmm_v2` that returns ``[M, N // 128, 128]`` (`_TokenLayoutOutSpec`).
+
+  Rows past ``sum(group_sizes)`` are not written (``zero_initialize=False``):
+  `ragged_gather_reduce_tc` reads only rows below the count, and the repack this
+  replaces leaves rows past ``cdiv(count, 512) * 512`` unwritten too.
+  """
+  _check_token_layout_gmm_supported()
+  kwargs: dict[str, object] = dict(
+      preferred_element_type=preferred_element_type,
+      transpose_rhs=transpose_rhs,
+      zero_initialize=False,
+      fusion_spec=_TokenLayoutOutSpec(),
+  )
+  if tile_info is not None:
+    kwargs["tile_info"] = tile_info
+  # The jitted `gmm_v2` does not list `fusion_spec` as a static argument, so
+  # call the undecorated function, as tokamax's `_run_gmm_v2_fusible` does.
+  return inspect.unwrap(tokamax_gmm_v2.gmm_v2)(lhs, rhs, group_sizes, **kwargs)
+
+
 def _cap_partial_sum_tgmm_tiles(
     tgmm_w13: tokamax_gmm_v2.TileSizes | None,
     tgmm_w2: tokamax_gmm_v2.TileSizes | None,
@@ -640,6 +775,7 @@ def _gmm_v2_swiglu_bwd_impl(
     dw13_accum: jax.Array | None = None,
     dw2_partial_sum: jax.Array | None = None,
     dw_dtype: jnp.dtype | None = None,
+    dx_token_layout: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
   size_m, d_model = x.shape
   f_dim = w2.shape[1]
@@ -791,7 +927,8 @@ def _gmm_v2_swiglu_bwd_impl(
     dgate_up_r2f = jnp.concatenate([d_gate, d_up], axis=-1).astype(dout.dtype)
 
   # 3. Fused dgrad_w13 (single kernel for d_gate @ w1^T + d_up @ w3^T).
-  dx = _call_gmm_v2(
+  dx_gmm = _call_gmm_v2_token_layout if dx_token_layout else _call_gmm_v2
+  dx = dx_gmm(
       dgate_up_r2f,
       w13,
       group_sizes,
@@ -1354,6 +1491,7 @@ def _gmm_v2_swiglu_fused_bwd_gather_impl(
     dw13_partial_sum: jax.Array | None = None,
     dw2_partial_sum: jax.Array | None = None,
     dw_dtype: jnp.dtype | None = None,
+    dx_token_layout: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
   """Fused BF16 backward gather (`linear_bwd_dgrad_bf16`) + `gmm_v2` / `tgmm_v2`."""
   from torchtitan.experiments.tpu.kernels.bf16_bwd_gather import (  # pylint: disable=g-import-not-at-top
@@ -1395,7 +1533,8 @@ def _gmm_v2_swiglu_fused_bwd_gather_impl(
       pre_act_r2f,
       row_scale,
   )
-  dx = _call_gmm_v2(
+  dx_gmm = _call_gmm_v2_token_layout if dx_token_layout else _call_gmm_v2
+  dx = dx_gmm(
       dgate_up_r2f,
       w13,
       group_sizes,
@@ -1455,6 +1594,7 @@ def _gmm_v2_swiglu_chunked_combine_fwd(
     use_sorted_scores: bool,
     fp32_dw_acc: bool,
     use_fused_bwd_gather: bool,
+    gmm_token_layout: bool,
     tile_spec: str,
 ) -> jax.Array:
   """Unified dropless RoE chunk-0 + collective-free ``while_loop`` overflow forward.
@@ -1465,6 +1605,10 @@ def _gmm_v2_swiglu_chunked_combine_fwd(
   processes remaining windows ``[cap, count_total)`` with the same ``gmm_v2``
   kernels and scatter-adds into the chunk-0 partial sum (0 iterations without
   overflow).
+
+  With ``gmm_token_layout``, the chunk-0 W2 GMM writes the ``[cap, D // 128,
+  128]`` rows the gather-reduce reads (`_call_gmm_v2_token_layout`), so the
+  repack copy is skipped; the values are the same bits.
   """
   del fp32_dw_acc, use_fused_bwd_gather  # Used in backward; kept for autograd context.
   from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (  # pylint: disable=g-import-not-at-top
@@ -1506,13 +1650,16 @@ def _gmm_v2_swiglu_chunked_combine_fwd(
   hidden_0 = _call_w13_silu_scaled_fused(
       x_0, w13, local_group_sizes_e, row_scale_0, tile_info=w13_fwd
   )
-  out_0 = _call_gmm_v2(
+  w2_gmm = _call_gmm_v2_token_layout if gmm_token_layout else _call_gmm_v2
+  out_0 = w2_gmm(
       hidden_0,
       w2,
       local_group_sizes_e,
       tile_info=w2_fwd,
       preferred_element_type=x_0.dtype,
   )
+  if not gmm_token_layout:
+    out_0 = _repack_2d_to_3d_valid_tc(out_0, count_0)
   meta_0 = RaggedGatherReduceMetadata(
       src_rows=src_rows,
       tokens=tokens,
@@ -1521,7 +1668,7 @@ def _gmm_v2_swiglu_chunked_combine_fwd(
       num_indices=token_ids_sorted_cap.shape[0],
   )
   partial_3d = ragged_gather_reduce_tc(
-      _repack_2d_to_3d_valid_tc(out_0, count_0),
+      out_0,
       meta_0,
       num_out_tokens=num_out_tokens,
       top_k=top_k,
@@ -1640,6 +1787,7 @@ def _gmm_v2_swiglu_chunked_combine_bwd(
     use_sorted_scores: bool,
     fp32_dw_acc: bool,
     use_fused_bwd_gather: bool,
+    gmm_token_layout: bool,
     tile_spec: str,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
   """Unified dropless RoE backward with in-place ``tgmm_v2(..., partial_sum=...)``.
@@ -1703,6 +1851,7 @@ def _gmm_v2_swiglu_chunked_combine_bwd(
             row_scale_0,
             tile_spec=tile_spec,
             dw_dtype=dw_dtype,
+            dx_token_layout=gmm_token_layout,
         )
     )
   else:
@@ -1724,8 +1873,11 @@ def _gmm_v2_swiglu_chunked_combine_bwd(
         row_scale_0,
         tile_spec=tile_spec,
         dw_dtype=dw_dtype,
+        dx_token_layout=gmm_token_layout,
     )
   assert d_row_scale_0 is not None
+  if not gmm_token_layout:
+    dx_0_rows = _repack_2d_to_3d_valid_tc(dx_0_rows, count_0)
 
   meta_0 = RaggedGatherReduceMetadata(
       src_rows=src_rows,
@@ -1735,7 +1887,7 @@ def _gmm_v2_swiglu_chunked_combine_bwd(
       num_indices=token_ids_sorted_cap.shape[0],
   )
   dx_0_3d = ragged_gather_reduce_tc(
-      _repack_2d_to_3d_valid_tc(dx_0_rows, count_0),
+      dx_0_rows,
       meta_0,
       num_out_tokens=num_out_tokens,
       top_k=top_k,
@@ -1911,6 +2063,7 @@ def _setup_chunked_combine_context(ctx, inputs, output):
       use_sorted_scores,
       fp32_dw_acc,
       use_fused_bwd_gather,
+      gmm_token_layout,
       tile_spec,
   ) = inputs
   ctx.save_for_backward(
@@ -1943,6 +2096,7 @@ def _setup_chunked_combine_context(ctx, inputs, output):
       use_sorted_scores,
       fp32_dw_acc,
       use_fused_bwd_gather,
+      gmm_token_layout,
       tile_spec,
   )
 
@@ -1954,7 +2108,7 @@ def _chunked_combine_backward(ctx, grad_output):
       *saved,
       *ctx.cfg,
   )
-  return (dx_all_GD, d_scores_flat_M, dw13, dw2) + (None,) * 25
+  return (dx_all_GD, d_scores_flat_M, dw13, dw2) + (None,) * 26
 
 
 _gmm_v2_swiglu_chunked_combine_fwd.register_autograd(
@@ -1989,10 +2143,15 @@ def gmm_v2_swiglu_chunked_combine_mlp(
     scores_sorted_M: torch.Tensor | None = None,
     fp32_dw_acc: bool = False,
     use_fused_bwd_gather: bool = False,
+    gmm_token_layout: bool = False,
     overflow_tail_cap: int | None = None,
     tilings: Any = None,
 ) -> torch.Tensor:
-  """Unified Lineage-aligned dropless RoE MoE (chunk 0 + ``gmm_v2`` overflow loop)."""
+  """Unified Lineage-aligned dropless RoE MoE (chunk 0 + ``gmm_v2`` overflow loop).
+
+  ``gmm_token_layout`` makes the chunk-0 W2 and dX GMMs write the 3-D token
+  layout the gather-reduce reads, which drops the two repack copies.
+  """
   tail_cap = _resolve_overflow_tail_cap(cap, overflow_tail_cap)
   tile_spec = (
       tilings.to_tile_spec()
@@ -2044,6 +2203,7 @@ def gmm_v2_swiglu_chunked_combine_mlp(
       use_sorted_scores,
       fp32_dw_acc,
       use_fused_bwd_gather,
+      gmm_token_layout,
       tile_spec,
   )
   return out.type_as(x_all_GD)

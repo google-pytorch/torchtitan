@@ -734,5 +734,38 @@ class ResolveTilesTest(parameterized.TestCase):
     self.assertIn("falling back to unfused gmm_v2 backward", cm.output[0])
 
 
+  @parameterized.named_parameters(
+      ("drop_mode", "drop", True, True),
+      ("no_gmm_v2", "chunked", False, True),
+      ("no_scale_before_down_proj", "chunked", True, False),
+  )
+  def test_routed_experts_rejects_roe_gmm_token_layout_off_chunked_gmm_v2(
+      self, overflow_mode, use_gmm_v2, scale_before_down_proj
+  ):
+    def _build(token_layout: bool, mode: str, gmm_v2: bool, scale: bool):
+      return TpuRoutedExperts.Config(
+          inner_experts=TpuGroupedExperts.Config(
+              dim=256,
+              hidden_dim=128,
+              num_experts=4,
+              use_pallas_grouped_mm=True,
+              use_gmm_v2=gmm_v2,
+          ),
+          token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+              num_experts=4,
+              top_k=2,
+              ep_capacity_factor=2.0,
+              ep_overflow_mode=mode,
+          ),
+          scale_before_down_proj=scale,
+          roe_gmm_token_layout=token_layout,
+      ).build()
+
+    self.assertTrue(
+        _build(True, "chunked", True, True).roe_gmm_token_layout
+    )
+    with self.assertRaisesRegex(ValueError, "roe_gmm_token_layout"):
+      _build(True, overflow_mode, use_gmm_v2, scale_before_down_proj)
+
 if __name__ == "__main__":
   absltest.main()

@@ -63,6 +63,7 @@ from torchtitan.experiments.tpu.graph_trainer.passes.reduce_scatter_allreduce im
 from torchtitan.experiments.tpu.graph_trainer.tpu_backend_pass import (
     construct_tpu_pass_pipeline,
 )
+from torchtitan.experiments.tpu.graph_trainer import scan_fsdp
 from torchtitan.experiments.tpu.graph_trainer import tpu_backend_pass
 from torchtitan.experiments.tpu.graph_trainer import (
     tpu_graph_trainer as tpu_graph_trainer_module,
@@ -548,6 +549,12 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
 
     apply_tpu_graph_trainer_model_transforms(config)
 
+  def test_non_scan_build_clears_native_all_gather_dim(self) -> None:
+    # The flag is process-wide; a scanned trainer built earlier left it on.
+    with mock.patch.object(scan_fsdp, "_native_all_gather_dim", True):
+      apply_tpu_graph_trainer_model_transforms(graph_trainer_qwen3_debugmodel())
+      self.assertFalse(scan_fsdp._native_all_gather_dim)  # pylint: disable=protected-access
+
   @parameterized.named_parameters(
       ("zero", 0, None, "must be >= 1"),
       ("with_precompile", 2, "/tmp/artifact", "does not support"),
@@ -882,6 +889,26 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
 
     with self.assertRaises(ValueError):
       self._qwen3_graph_config(config)
+
+  @parameterized.named_parameters(
+      ("without_scan", False, True, False),
+      ("without_enable_passes", True, False, False),
+      ("with_scan_and_enable_passes", True, True, True),
+  )
+  def test_scan_fuse_fp32_grad_accum_validation(
+      self, use_scan: bool, enable_passes: bool, should_accept: bool
+  ) -> None:
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.enable_passes = enable_passes
+    config.compile.scan_fuse_fp32_grad_accum = True
+
+    if should_accept:
+      graph_config = self._qwen3_graph_config(config)
+      self.assertTrue(graph_config.compile.scan_fuse_fp32_grad_accum)
+    else:
+      with self.assertRaisesRegex(ValueError, "scan_fuse_fp32_grad_accum"):
+        self._qwen3_graph_config(config)
 
   def test_scan_offload_warns_that_the_budget_is_ignored(self) -> None:
     config = qwen3_8b()
@@ -1735,7 +1762,9 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       self.assertFalse(r.inner_experts.use_fp8_grouped_mm)
     self.assertTrue(config.compile.dual_sc_collectives.enabled)
     self.assertEqual(config.compile.dual_sc_collectives.pin_ops, ("ag",))
-    self.assertEqual(config.env_vars["TT_SCAN_MOE_PIPELINE"], "3")
+    self.assertEqual(config.compile.scan_moe_pipeline, 3)
+    self.assertEqual(config.compile.scan_moe_pipeline_barriers, 2)
+    self.assertTrue(config.compile.scan_native_all_gather_dim)
     self.assertTrue(config.compile.max_async_overlap)
     # Only the SC reduce-scatter latency multiplier is added to the parent's
     # libtpu flags.
@@ -3429,7 +3458,7 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
     stats = torch.zeros(2, 2, dtype=torch.int32)
     overflow = torch.tensor([1, 2], dtype=torch.int32)
     received = torch.tensor([10, 12], dtype=torch.int32)
-    # 4-tuple form with received.
+    # 4-tuple form with overflow and received.
     out = tpu_graph_trainer_module.TpuGraphTrainingEngine._pop_ep_drop_stat_outputs(
         typing.cast(typing.Any, trainer), ("outs", stats, [overflow], [received])
     )
@@ -3437,9 +3466,9 @@ class TpuGraphTrainerEpDropStatsTest(parameterized.TestCase):
     self.assertIs(trainer._ep_drop_stats_L2, stats)
     self.assertIs(trainer._ep_overflow_L, overflow)
     self.assertIs(trainer._ep_received_L, received)
-    # Legacy 3-tuple form without received.
+    # 4-tuple form with empty overflow/received lists.
     tpu_graph_trainer_module.TpuGraphTrainingEngine._pop_ep_drop_stat_outputs(
-        typing.cast(typing.Any, trainer), ("outs", stats, [])
+        typing.cast(typing.Any, trainer), ("outs", stats, [], [])
     )
     self.assertIsNone(trainer._ep_overflow_L)
     self.assertIsNone(trainer._ep_received_L)
@@ -4635,18 +4664,6 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
             allow_stacked=True,
         )
     )
-    # Precompile still blocks both.
-    pre_cfg = SimpleNamespace(
-        compile=SimpleNamespace(precompile_artifact_dir="/tmp/pre")
-    )
-    pre_trainer = SimpleNamespace(model_parts=[stacked], config=pre_cfg)
-    self.assertIn(
-        "precompiled",
-        TpuGraphTrainingEngine._ep_step_stats_unavailable(
-            typing.cast(typing.Any, pre_trainer),
-            allow_stacked=True,
-        ),
-    )
     # Precompiled steps remain unavailable for both.
     precomp_trainer = SimpleNamespace(
         model_parts=[stacked],
@@ -4675,6 +4692,65 @@ class TpuGraphTrainerEpLoadStatsTest(parameterized.TestCase):
         "--config=graph_trainer_qwen3_debugmodel",
     ])
     self.assertFalse(default.tpu_config.log_required_ep_capacity_factor)
+
+
+class InGraphOptimStepFinitenessTest(absltest.TestCase):
+  """In-graph optim_step must match Optim._update's non-finite guard."""
+
+  def _make_engine(
+      self, raw_loss: float | None, raw_norm: float | None
+  ) -> TpuGraphTrainingEngine:
+    engine = object.__new__(TpuGraphTrainingEngine)
+    engine._optimizer_in_graph = True
+    engine.optim = SimpleNamespace(
+        lr_schedulers=SimpleNamespace(step=mock.Mock()), ema=None
+    )
+    engine.device = torch.device("cpu")
+    engine.num_completed_steps = 0
+    engine.loss = torch.tensor(raw_loss) if raw_loss is not None else None
+    engine._last_grad_norm = (
+        torch.tensor(raw_norm) if raw_norm is not None else None
+    )
+    engine.parallelism_context = SimpleNamespace(
+        pp_enabled=False, get_optional_mesh=lambda *_a, **_k: None
+    )
+    return engine
+
+  def test_finite_step_advances_schedule_and_returns_norm(self):
+    engine = self._make_engine(1.5, 2.5)
+    grad_norm = engine.optim_step()
+    engine.optim.lr_schedulers.step.assert_called_once()
+    self.assertEqual(engine.num_completed_steps, 1)
+    self.assertAlmostEqual(float(grad_norm.item()), 2.5)
+
+  def test_all_reduces_loss_finiteness_over_loss_mesh(self):
+    engine = self._make_engine(1.5, 2.5)
+    fake_group = object()
+    fake_mesh = SimpleNamespace(get_group=lambda: fake_group)
+    engine.parallelism_context = SimpleNamespace(
+        get_optional_mesh=lambda name: fake_mesh if name == "loss" else None
+    )
+    with mock.patch.object(torch.distributed, "all_reduce") as mock_all_reduce:
+      engine.optim_step()
+    mock_all_reduce.assert_called_once()
+    args, kwargs = mock_all_reduce.call_args
+    self.assertEqual(int(args[0].item()), 1)
+    self.assertEqual(kwargs["op"], torch.distributed.ReduceOp.MIN)
+    self.assertIs(kwargs["group"], fake_group)
+
+  def test_nonfinite_loss_or_grad_norm_stops_before_advancing_state(self):
+    for name, raw_loss, raw_norm in (
+        ("nan_grad_norm", 1.0, float("nan")),
+        ("inf_grad_norm", 1.0, float("inf")),
+        ("nan_loss", float("nan"), 1.0),
+        ("inf_loss", float("inf"), 1.0),
+    ):
+      with self.subTest(case=name):
+        engine = self._make_engine(raw_loss, raw_norm)
+        with self.assertRaisesRegex(RuntimeError, "not finite"):
+          engine.optim_step()
+        engine.optim.lr_schedulers.step.assert_not_called()
+        self.assertEqual(engine.num_completed_steps, 0)
 
 
 if __name__ == "__main__":

@@ -329,9 +329,6 @@ def _bf16_champ_env() -> tpu_flags.FlagMap:
   ``tpu_flags.apply_init_flags`` (never inside config factories).
   """
   return tpu_flags.FlagMap({
-      "TT_SCAN_MOE_PIPELINE": "3",
-      "TT_SCAN_MOE_PIPELINE_BARRIERS": "2",
-      "TT_SCAN_NATIVE_AG_DIM": "1",
       "TT_FUSED_GDN": "1",
       "TT_FUSED_GDN_PALLAS_CONV_BWD": "1",
   })
@@ -356,9 +353,10 @@ def _qwen38_bf16_champ(
     - Period-scanned GraphTrainer (3 GDN + 1 Attention per scan period) +
       in-graph fused AdamW + BF16 gradient reduce-scatter.
     - Pure-SC || pure-TC 4-phase 2-microbatch MoE pipelining
-      (`TT_SCAN_MOE_PIPELINE=3`) with bidirectional optimization barriers
-      (`TT_SCAN_MOE_PIPELINE_BARRIERS=2`).
-    - Native 3D `tpu::_all_gather_dim` in `scan_fsdp` (`TT_SCAN_NATIVE_AG_DIM=1`)
+      (`scan_moe_pipeline=3`) with bidirectional optimization barriers
+      (`scan_moe_pipeline_barriers=2`).
+    - Native 3D `tpu::_all_gather_dim` in `scan_fsdp`
+      (`scan_native_all_gather_dim=True`)
       eliminating flatten/unflatten reshape bloat on 1 GiB MoE expert gathers.
     - Scan-body expert weight AG anchoring under GDN/Splash fwd + bwd
       (`scan_expert_all_gathers_under_attn=True`, `_bwd=True`).
@@ -436,7 +434,7 @@ def _qwen38_bf16_champ(
 
   for _, moe, _, _ in base.model.traverse(MoE.Config):
     moe.load_balance_coeff = None
-    # The default, stated because the MoE pipelining (`TT_SCAN_MOE_PIPELINE`)
+    # The default, stated because the MoE pipelining (`scan_moe_pipeline`)
     # depends on it: with the padding skip on, `LayerStack` turns the pipeline
     # off. Off, the batch's padding mask only drops padding from the router's
     # expert counts.
@@ -483,6 +481,9 @@ def _qwen38_bf16_champ(
       scan_bucket_all_gather_max_bucket_bytes=64 * 1024**2,
       scan_expert_all_gathers_under_attn=True,
       scan_expert_all_gathers_under_attn_bwd=True,
+      scan_moe_pipeline=3,
+      scan_moe_pipeline_barriers=2,
+      scan_native_all_gather_dim=True,
       dual_sc_collectives=DualSparseCoreConfig(
           enabled=True,
           ep_group_size=ep,

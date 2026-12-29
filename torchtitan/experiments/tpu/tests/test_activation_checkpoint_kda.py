@@ -55,13 +55,6 @@ class _FakeOp:
     return self._name
 
 
-@dataclasses.dataclass(kw_only=True, slots=True)
-class _SplashConfig(tpu_ac.TPUSelectiveAC.Config):
-  """Adds ``save_pallas_attention``, which ``get_save_ops`` reads by name."""
-
-  save_pallas_attention: bool = False
-
-
 @torch.library.custom_op(_STAND_IN_FWD, mutates_args=())
 def _stand_in_fwd_res(x: torch.Tensor, w: torch.Tensor) -> list[torch.Tensor]:
   """``[out, *residuals]``, as the KDA forward ops return: ``sin(x) * w``."""
@@ -180,15 +173,13 @@ class SaveKdaResidualsTest(parameterized.TestCase):
       self.assertIn(_FakeOp(name), save_ops, msg=name)
     for name in _KDA_BWD + _KDA_FWD_ONLY + _UNKNOWN:
       self.assertNotIn(_FakeOp(name), save_ops, msg=name)
-    # Without `save_pallas_attention`, the splash forward is not matched.
-    self.assertNotIn(_FakeOp(_SPLASH_FWD), save_ops)
+    # The splash forward follows `save_pallas_attention`, on by default.
+    self.assertIn(_FakeOp(_SPLASH_FWD), save_ops)
 
   @parameterized.parameters(False, True)
   def test_flag_keeps_the_splash_forward_rule(self, save_pallas_attention):
     save_ops = _save_ops(
-        _SplashConfig(
-            save_kda_residuals=True, save_pallas_attention=save_pallas_attention
-        )
+        save_kda_residuals=True, save_pallas_attention=save_pallas_attention
     )
     self.assertEqual(_FakeOp(_SPLASH_FWD) in save_ops, save_pallas_attention)
     self.assertNotIn(_FakeOp(_SPLASH_BWD), save_ops)
@@ -196,9 +187,38 @@ class SaveKdaResidualsTest(parameterized.TestCase):
       self.assertIn(_FakeOp(name), save_ops, msg=name)
     for name in _KDA_BWD + _KDA_FWD_ONLY + _UNKNOWN:
       self.assertNotIn(_FakeOp(name), save_ops, msg=name)
-    # The flag off: no by-name match at all from this policy.
-    off = _save_ops(_SplashConfig(save_pallas_attention=save_pallas_attention))
+    # The flag off: the KDA forward is not matched.
+    off = _save_ops(save_pallas_attention=save_pallas_attention)
     self.assertNotIn(_FakeOp(_KDA_FWD[0]), off)
+
+  @parameterized.parameters(False, True)
+  def test_set_operations_keep_the_matches(self, save_pallas_attention):
+    """A subclass may return ``super().get_save_ops() | {op}`` or ``- {op}``."""
+    save_ops = _save_ops(
+        save_kda_residuals=True, save_pallas_attention=save_pallas_attention
+    )
+    extra = {torch.ops.aten.cumsum.default}
+    bmm = {torch.ops.aten.bmm.default}
+    derived = {
+        "a | b": save_ops | extra,
+        "b | a": extra | save_ops,
+        "a - b": save_ops - bmm,
+        "union": save_ops.union(extra),
+        "difference": save_ops.difference(bmm),
+        "copy": save_ops.copy(),
+    }
+    for name, ops in derived.items():
+      for kda in _KDA_FWD:
+        self.assertIn(_FakeOp(kda), ops, msg=name)
+      for kda in _KDA_BWD + _KDA_FWD_ONLY:
+        self.assertNotIn(_FakeOp(kda), ops, msg=name)
+      self.assertEqual(
+          _FakeOp(_SPLASH_FWD) in ops, save_pallas_attention, msg=name
+      )
+    self.assertIn(torch.ops.aten.cumsum.default, derived["a | b"])
+    self.assertIn(torch.ops.aten.cumsum.default, derived["b | a"])
+    self.assertNotIn(torch.ops.aten.bmm.default, derived["a - b"])
+    self.assertEqual(set(derived["copy"]), set(save_ops))
 
   def test_flag_matches_op_overloads_by_qualified_name(self):
     stand_in_fwd = torch.ops.tpu_ac_kda_test.gated_delta_fwd_res.default

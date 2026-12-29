@@ -73,8 +73,7 @@ class TPUSelectiveAC(SelectiveAC):
   ``save_pallas_attention=False`` recomputes it instead. A core
   ``SelectiveAC.Config`` passed to this policy directly saves it too.
 
-  One flag tunes the save set further; off (the default) is the policy above,
-  unchanged:
+  One more flag, off by default, adds to that save set:
 
   - ``save_kda_residuals``: also save the Tokamax KDA forward op
     (``tt_qwen35::gated_delta[_segments]_fwd_res``: the output and the
@@ -105,11 +104,12 @@ class TPUSelectiveAC(SelectiveAC):
     save_ops = super().get_save_ops() - _SAVED_COLLECTIVES
     if getattr(config, "save_kda_residuals", False):
       # One by-name matcher for both rules: it also keeps the splash forward
-      # when the config sets ``save_pallas_attention``.
+      # unless the config turns ``save_pallas_attention`` off (a core
+      # SelectiveAC.Config has no field: it gets the default, as below).
       return _SaveOpsIncludingKdaForward(
           save_ops,
           pallas_attention=bool(
-              getattr(config, "save_pallas_attention", False)
+              getattr(config, "save_pallas_attention", True)
           ),
       )
     # A core SelectiveAC.Config has no field: it gets the default.
@@ -184,7 +184,8 @@ class _SaveOpsIncludingKdaForward(set):
   backward ops (``..._bwd_res``) and the forward-only ops that run without a
   gradient (``tt_qwen35::gated_delta[_segments]_fwd``) are never matched. With
   ``pallas_attention``, the Pallas splash-attention forward is matched too
-  (``_SaveOpsIncludingPallasAttention``'s rule).
+  (``_SaveOpsIncludingPallasAttention``'s rule). Unions, differences and
+  copies keep both matches, as they do for that class.
   """
 
   def __init__(self, ops=(), *, pallas_attention: bool = False):
@@ -198,3 +199,26 @@ class _SaveOpsIncludingKdaForward(set):
     if self.pallas_attention and _PALLAS_ATTENTION_FWD_MARKER in name:
       return True
     return name in _KDA_FWD_OPS
+
+  def _like(self, ops):
+    return type(self)(ops, pallas_attention=self.pallas_attention)
+
+  def _keep_match(self, result):
+    return result if result is NotImplemented else self._like(result)
+
+  def __or__(self, other):
+    return self._keep_match(super().__or__(other))
+
+  __ror__ = __or__
+
+  def __sub__(self, other):
+    return self._keep_match(super().__sub__(other))
+
+  def union(self, *others):
+    return self._like(super().union(*others))
+
+  def difference(self, *others):
+    return self._like(super().difference(*others))
+
+  def copy(self):
+    return self._like(self)

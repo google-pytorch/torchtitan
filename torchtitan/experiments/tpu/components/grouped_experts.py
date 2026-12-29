@@ -559,6 +559,65 @@ class TpuGroupedExperts(GroupedExperts):
             w2_EKN = w2_EKN.transpose(-2, -1)
         return w1_EKN, w2_EKN, w3_EKN
 
+    def resolve_gmm_v2_weights(
+        self,
+        *,
+        pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
+        experts_params: dict[str, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns ``(w13_ED2F, w2_EFD)`` in kernel-native ``(E, K, N)`` layout."""
+        if self._use_transposed_w2_rhs:
+            raise NotImplementedError(
+                "use_gmm_v2 does not support transposed W2 RHS"
+            )
+        if experts_params is not None:
+            if self.use_fused_w13:
+                return experts_params["w13_ED2F"], experts_params["w2_EFD"]
+            if self.use_kernel_native_weight_layout:
+                w1 = experts_params["w1_EDF"]
+                w3 = experts_params["w3_EDF"]
+                w2 = experts_params["w2_EFD"]
+            else:
+                w1 = experts_params["w1_EFD"].transpose(-2, -1)
+                w3 = experts_params["w3_EFD"].transpose(-2, -1)
+                w2 = experts_params["w2_EDF"].transpose(-2, -1)
+            return torch.cat([w1, w3], dim=-1), w2
+        weights = (
+            pre_unsharded_weights
+            if pre_unsharded_weights is not None
+            else self.unshard_weights()
+        )
+        if self.use_fused_w13:
+            w13_EKN, w2_EKN = weights
+            return w13_EKN, w2_EKN
+        w1_EKN, w2_EKN, w3_EKN = weights
+        return torch.cat([w1_EKN, w3_EKN], dim=-1), w2_EKN
+
+    def overflow_tail_weights_from_params(
+        self,
+        experts_params: dict[str, torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(w1 [E, D, F], w3 [E, D, F], w2 [E, F, D])`` from ``functional_call`` params."""
+        if experts_params is None:
+            return self.overflow_tail_weights()
+        if self.use_fp8_grouped_mm:
+            raise NotImplementedError(
+                "ep_overflow_mode='chunked' does not support"
+                " use_fp8_grouped_mm=True."
+            )
+        if self.use_fused_w13:
+            w1_EKN, w3_EKN = experts_params["w13_ED2F"].chunk(2, dim=-1)
+            w2_EKN = experts_params["w2_EFD"]
+        elif self.use_kernel_native_weight_layout:
+            w1_EKN = experts_params["w1_EDF"]
+            w3_EKN = experts_params["w3_EDF"]
+            w2_EKN = experts_params["w2_EFD"]
+        else:
+            w1_EKN = experts_params["w1_EFD"].transpose(-2, -1)
+            w3_EKN = experts_params["w3_EFD"].transpose(-2, -1)
+            w2_EKN = experts_params["w2_EDF"].transpose(-2, -1)
+        return w1_EKN, w3_EKN, w2_EKN
+
     def overflow_tail_weights(
         self,
         pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,

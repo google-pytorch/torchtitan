@@ -50,6 +50,7 @@ from torchtitan.experiments.graph_trainer.trainer import (
     GraphTrainer,
     GraphTrainingEngine,
 )
+from torchtitan.experiments.tpu.components.static_tokens import static_random_tokens
 from torchtitan.experiments.tpu import goodput
 from torchtitan.experiments.tpu.checkpointer import mtc_dcp
 from torchtitan.experiments.tpu.compiled_optimizers.separate_graph import (
@@ -1891,9 +1892,11 @@ class TpuGraphTrainer(GraphTrainer):
         self._wrap_goodput_badput()
 
     def microbatch_generator(self, data_iterable):
-        """Records each blocking batch fetch as goodput data loading."""
+        """Records each blocking batch fetch as goodput data loading
+        (`TT_STATIC_RANDOM_TOKENS`: the static uniform-token workload,
+        `components/static_tokens.py`)."""
         return goodput.record_data_loading(
-            super().microbatch_generator(data_iterable)
+            static_random_tokens(super().microbatch_generator(data_iterable))
         )
 
     def _wrap_goodput_badput(self) -> None:

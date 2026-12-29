@@ -22,9 +22,11 @@ forward body's tie. CPU has no TorchTPU barrier, so a test op that copies its
 inputs stands in for ``torch.tpu.ops.optimization_barrier``. With
 ``token_gather`` the tied ``sin`` is also all-gathered (single-rank gloo), as
 the MoE dispatch gathers its tied local shard; ``before_gather`` puts an op
-between the tie and the gather.
+between the tie and the gather; ``native_gather`` gathers with TorchTPU's
+``tpu::_all_gather_dim``, as Ring-of-Experts does on TPU.
 """
 
+import operator
 import types
 from unittest import mock
 
@@ -65,8 +67,33 @@ def _barrier_fake(xs):
   return [torch.empty_like(x) for x in xs]
 
 
+if not hasattr(torch.ops.tpu, "_all_gather_dim"):
+  # CPU stand-in with TorchTPU's schema (as in test_graph_split.py).
+  def _all_gather_dim(
+      shard: torch.Tensor, dim: int, group_size: int, group_name: str
+  ) -> torch.Tensor:
+    return torch.cat([shard] * group_size, dim)
+
+  torch.library.custom_op("tpu::_all_gather_dim", mutates_args=())(
+      _all_gather_dim
+  ).register_fake(_all_gather_dim)
+
+
+class _NativeGather(torch.autograd.Function):
+  """``tpu::_all_gather_dim`` on one rank; the op has no autograd of its own."""
+
+  @staticmethod
+  def forward(ctx, shard):
+    return torch.ops.tpu._all_gather_dim(shard, 0, 1, "0")
+
+  @staticmethod
+  def backward(ctx, grad):
+    return grad
+
+
 _BARRIER = torch.ops.scan_pipeline_ties_test.optimization_barrier.default
 _AG = torch.ops._c10d_functional.all_gather_into_tensor.default
+_AG_DIM = torch.ops.tpu._all_gather_dim.default
 _SCAN = torch.ops.higher_order.scan
 _TANH = torch.ops.aten.tanh.default
 _SIN = torch.ops.aten.sin.default
@@ -75,7 +102,7 @@ _LAYERS = 3
 _DIM = 8
 
 
-def _trace(mode=2, token_gather=False, before_gather=None):
+def _trace(mode=2, token_gather=False, before_gather=None, native_gather=False):
   """The traced step and its inputs."""
 
   def body(c, ws):
@@ -84,9 +111,12 @@ def _trace(mode=2, token_gather=False, before_gather=None):
     a, b = layer_stack._pipeline_barrier_tie(mode, a, b)
     if token_gather:
       shard = b if before_gather is None else before_gather(b)
-      b = funcol.all_gather_tensor(
-          shard.view(-1), 0, dist.group.WORLD
-      ).view_as(b)
+      if native_gather:
+        b = _NativeGather.apply(shard.view(-1)).view_as(b)
+      else:
+        b = funcol.all_gather_tensor(
+            shard.view(-1), 0, dist.group.WORLD
+        ).view_as(b)
     return a * b + c, c.new_zeros(())
 
   def step(h, ws):
@@ -224,6 +254,44 @@ class ScanBackwardPipelineTiesTest(absltest.TestCase):
     gathers = body.graph.find_nodes(op="call_function", target=_AG)
     self.assertTrue(gathers)
     self.assertTrue(all(fence in _ancestors(ag) for ag in gathers))
+
+  def test_fences_a_native_gather_input(self):
+    traced, _ = _trace(token_gather=True, native_gather=True)
+    apply_scan_backward_drop_pipeline_ties(traced.gm, fence_gather_inputs=True)
+
+    body = _body(traced, backward=True)
+    (fence,) = body.graph.find_nodes(
+        op="call_function", target=_optimization_barrier
+    )
+    (value,) = fence.args
+    self.assertEqual(value.target, _SIN)
+    gathers = body.graph.find_nodes(op="call_function", target=_AG_DIM)
+    self.assertTrue(gathers)
+    self.assertTrue(all(fence in _ancestors(ag) for ag in gathers))
+
+  def test_keeps_an_untagged_forward_barrier(self):
+    # `expert_all_gathers_under_splash` barriers a recomputed forward op with
+    # `_optimization_barrier(*values)` and copies its meta: the forward
+    # partitioner tag, but no MOE_PIPELINE_TIE.
+    traced, _ = _trace()
+    body = _body(traced, backward=True)
+    (anchor,) = body.graph.find_nodes(op="call_function", target=_TANH)
+    with body.graph.inserting_after(anchor):
+      barrier = body.graph.call_function(_optimization_barrier, (anchor,))
+    with body.graph.inserting_after(barrier):
+      fenced = body.graph.call_function(operator.getitem, (barrier, 0))
+    barrier.meta = {**anchor.meta, "val": (anchor.meta["val"],)}
+    fenced.meta = {**anchor.meta}
+    anchor.replace_all_uses_with(fenced, lambda user: user is not barrier)
+    self.assertEqual(barrier.meta.get("partitioner_tag"), "is_forward")
+
+    apply_scan_backward_drop_pipeline_ties(traced.gm)
+
+    (kept,) = body.graph.find_nodes(
+        op="call_function", target=_optimization_barrier
+    )
+    self.assertIs(kept, barrier)
+    self.assertEqual(kept.args, (anchor,))
 
   def test_fence_raises_when_a_non_view_op_feeds_the_gather(self):
     traced, _ = _trace(token_gather=True, before_gather=torch.neg)

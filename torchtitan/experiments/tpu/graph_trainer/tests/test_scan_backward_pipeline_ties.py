@@ -13,7 +13,8 @@ their gradients). The pass should drop only the recomputed one and keep the
 forward body's tie. CPU has no TorchTPU barrier, so a test op that copies its
 inputs stands in for ``torch.tpu.ops.optimization_barrier``. With
 ``token_gather`` the tied ``sin`` is also all-gathered (single-rank gloo), as
-the MoE dispatch gathers its tied local shard.
+the MoE dispatch gathers its tied local shard; ``before_gather`` puts an op
+between the tie and the gather.
 """
 
 import types
@@ -61,11 +62,12 @@ _AG = torch.ops._c10d_functional.all_gather_into_tensor.default
 _SCAN = torch.ops.higher_order.scan
 _TANH = torch.ops.aten.tanh.default
 _SIN = torch.ops.aten.sin.default
+_CLONE = torch.ops.aten.clone.default
 _LAYERS = 3
 _DIM = 8
 
 
-def _trace(mode=2, token_gather=False):
+def _trace(mode=2, token_gather=False, before_gather=None):
   """The traced step and its inputs."""
 
   def body(c, ws):
@@ -73,7 +75,10 @@ def _trace(mode=2, token_gather=False):
     b = torch.sin(c @ ws["b"])
     a, b = layer_stack._pipeline_barrier_tie(mode, a, b)
     if token_gather:
-      b = funcol.all_gather_tensor(b.view(-1), 0, dist.group.WORLD).view_as(b)
+      shard = b if before_gather is None else before_gather(b)
+      b = funcol.all_gather_tensor(
+          shard.view(-1), 0, dist.group.WORLD
+      ).view_as(b)
     return a * b + c, c.new_zeros(())
 
   def step(h, ws):
@@ -194,6 +199,30 @@ class ScanBackwardPipelineTiesTest(absltest.TestCase):
     actual = run_traced(traced)(h, ws)
     for a, e in zip(actual, expected, strict=True):
       torch.testing.assert_close(a, e, rtol=0, atol=0)
+
+  def test_fences_a_cloned_gather_input(self):
+    # `.contiguous()` on a non-contiguous shard traces as a clone.
+    traced, _ = _trace(token_gather=True, before_gather=torch.clone)
+    apply_scan_backward_drop_pipeline_ties(traced.gm, fence_gather_inputs=True)
+
+    body = _body(traced, backward=True)
+    (fence,) = body.graph.find_nodes(
+        op="call_function", target=_optimization_barrier
+    )
+    (value,) = fence.args
+    self.assertEqual(value.target, _SIN)
+    clones = body.graph.find_nodes(op="call_function", target=_CLONE)
+    self.assertTrue(any(fence in _ancestors(c) for c in clones))
+    gathers = body.graph.find_nodes(op="call_function", target=_AG)
+    self.assertTrue(gathers)
+    self.assertTrue(all(fence in _ancestors(ag) for ag in gathers))
+
+  def test_fence_raises_when_a_non_view_op_feeds_the_gather(self):
+    traced, _ = _trace(token_gather=True, before_gather=torch.neg)
+    with self.assertRaisesRegex(ValueError, "no tied value that feeds"):
+      apply_scan_backward_drop_pipeline_ties(
+          traced.gm, fence_gather_inputs=True
+      )
 
   def test_fence_raises_without_a_gathered_tie_input(self):
     traced, _ = _trace()

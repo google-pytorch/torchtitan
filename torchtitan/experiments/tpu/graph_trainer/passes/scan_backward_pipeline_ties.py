@@ -88,14 +88,22 @@ def _is_view(node: fx.Node) -> bool:
 
 
 def _feeds_all_gather(value: fx.Node) -> bool:
-    """Whether an all-gather reads ``value``, directly or through views."""
-    stack = [value]
+    """Whether an all-gather reads ``value``, directly or through views/clones.
+
+    A clone is followed because ``.contiguous()`` on a non-contiguous shard
+    traces as one. FP8's token quantize (``ep_quantize_token_all_gather``) is
+    not: the fence was measured only for BF16, and the pass raises there.
+    """
+    stack, visited = [value], {value}
     while stack:
         node = stack.pop()
         for user in node.users:
             if is_all_gather_into_tensor(user) or is_gathered_tensor(user):
                 return True
-            if _is_view(user):
+            if user not in visited and (
+                _is_view(user) or user.target is torch.ops.aten.clone.default
+            ):
+                visited.add(user)
                 stack.append(user)
     return False
 

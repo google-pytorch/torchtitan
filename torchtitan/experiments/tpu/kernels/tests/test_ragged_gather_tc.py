@@ -1950,5 +1950,240 @@ class RoeWindowRoutingTest(parameterized.TestCase):
         np.testing.assert_array_equal(out, np.zeros((g_tokens, d), np.float32))
 
 
+def _make_routing(rng, g_tokens, num_experts, top_k, kind):
+  """Routes ``[G, top_k]`` of one of several shapes, for the counting sort."""
+  if kind == "distinct":
+    return _make_ids(rng, g_tokens, num_experts, top_k)
+  if kind == "skewed":
+    # A few hot experts: the hot ranks drop most of their routes.
+    p = 1.0 / (np.arange(num_experts) + 3.0) ** 1.2
+    p /= p.sum()
+    return np.stack([
+        rng.choice(num_experts, top_k, replace=False, p=p)
+        for _ in range(g_tokens)
+    ]).astype(np.int32)
+  if kind == "duplicates":
+    # Repeated experts within a token, and padding routes past the last expert.
+    ids = rng.integers(0, num_experts, size=(g_tokens, top_k)).astype(np.int32)
+    ids[rng.random((g_tokens, top_k)) < 0.1] = num_experts + 1
+    return ids
+  if kind == "dense":
+    # Every route on rank 0's experts: full rows, spill past the last row.
+    return rng.integers(0, 2, size=(g_tokens, top_k)).astype(np.int32)
+  if kind == "last_expert":
+    return np.full((g_tokens, top_k), num_experts - 1, dtype=np.int32)
+  raise ValueError(kind)
+
+
+class RoeCountingSortRoutingTest(parameterized.TestCase):
+  """``counting_sort=True`` routing equals the sort-based routing bitwise."""
+
+  def test_exclusive_cumsum_last(self):
+    rng = np.random.default_rng(0)
+    for shape, hi in [
+        ((1,), 5),
+        ((128,), 2),
+        ((129,), 11),
+        ((3, 1000), 11),
+        ((70000,), 129),
+        ((2, 3, 300), 2),
+        ((4, 128), 1000),  # FP32 HIGHEST at every level
+    ]:
+      x = rng.integers(0, hi, size=shape).astype(np.int32)
+      got = ragged_gather_tc._exclusive_cumsum_last(jnp.asarray(x), hi - 1)
+      np.testing.assert_array_equal(
+          np.asarray(got), np.cumsum(x, axis=-1) - x, err_msg=str(shape)
+      )
+
+  @parameterized.parameters(
+      dict(rows=8, density=0.3, out_len=512),
+      dict(rows=8, density=1.0, out_len=1024),  # full rows, row-aligned end
+      dict(rows=1024, density=0.06, out_len=9000),  # two grid steps
+      dict(rows=16, density=0.0, out_len=128),
+  )
+  def test_compact_rows_packs_valid_slots_in_order(
+      self, rows, density, out_len
+  ):
+    rng = np.random.default_rng(rows)
+    valid = rng.random((rows, 128)) < density
+    if density == 0.3:
+      valid[-1, :] = True  # The last row spills into the next output row.
+    payload = rng.integers(-(2**31), 2**31 - 1, size=(rows, 128), dtype=np.int64)
+    payload = payload.astype(np.int32)
+    lane = np.arange(128)[None, :]
+    shift = np.where(valid, lane - (np.cumsum(valid, axis=1) - valid), -1)
+    count = valid.sum(axis=1).astype(np.int32)
+    offset = (np.cumsum(count) - count).astype(np.int32)
+    (packed,) = ragged_gather_tc._compact_rows(
+        jnp.asarray(shift, jnp.int32),
+        [jnp.asarray(payload)],
+        jnp.asarray(count),
+        jnp.asarray(offset),
+        out_len,
+        interpret=True,
+    )
+    want = np.zeros((out_len,), np.int32)
+    total = int(count.sum())
+    want[:total] = payload[valid]
+    np.testing.assert_array_equal(np.asarray(packed), want)
+
+  @parameterized.parameters(
+      dict(kind="distinct", cap_factor=1.5, rank=3),
+      dict(kind="distinct", cap_factor=4.0, rank=2),  # dropless: cap >= M
+      dict(kind="distinct", cap_factor=0.6, rank=1),  # capped: drops
+      dict(kind="skewed", cap_factor=1.05, rank=0),  # heavy drops
+      dict(kind="skewed", cap_factor=1.05, rank=7),
+      dict(kind="duplicates", cap_factor=1.05, rank=1),  # drops
+      dict(kind="duplicates", cap_factor=4.0, rank=3),
+      dict(kind="dense", cap_factor=4.0, rank=0),  # count > G
+      dict(kind="dense", cap_factor=1.0, rank=0),
+      dict(kind="last_expert", cap_factor=1.05, rank=0),  # count == 0
+      dict(kind="last_expert", cap_factor=1.05, rank=7),
+  )
+  def test_counting_sort_matches_sort(self, kind, cap_factor, rank):
+    num_experts, ep_size, top_k, g_tokens = 64, 8, 6, 300  # M % 128 != 0
+    rng = np.random.default_rng(rank + 100 * len(kind))
+    ids = jnp.asarray(
+        _make_routing(rng, g_tokens, num_experts, top_k, kind).reshape(-1)
+    )
+    scores = jnp.asarray(
+        rng.standard_normal(g_tokens * top_k).astype(np.float32)
+    )
+    cap = int(np.ceil(cap_factor * g_tokens * top_k / ep_size / 8) * 8)
+    kw = dict(
+        num_experts=num_experts,
+        ep_size=ep_size,
+        top_k=top_k,
+        num_out_tokens=g_tokens,
+        cap=cap,
+        reduce_block_size=48,
+    )
+    ep_rank = jnp.asarray([rank], jnp.int32)
+    for with_scores in (False, True):
+      with self.subTest(with_scores=with_scores):
+        if with_scores:
+          kw["scores_flat_M"] = scores
+        want = ragged_gather_tc._roe_window_routing_metadata(
+            ids, ep_rank, **kw
+        )
+        got = ragged_gather_tc._roe_window_routing_metadata(
+            ids, ep_rank, counting_sort=True, interpret=True, **kw
+        )
+        self.assertLen(got, len(want))
+        count = int(want[3][1])
+        for i, (g, w) in enumerate(zip(got, want)):
+          g, w = np.asarray(g), np.asarray(w)
+          if i in (1, 2):
+            # Window rows past `count` are masked by every consumer: the sort
+            # leaves other shards' slots there, the counting sort zeros.
+            np.testing.assert_array_equal(g[count:], 0)
+            g, w = g[:count], w[:count]
+          np.testing.assert_array_equal(
+              g.view(np.int32), w.view(np.int32), err_msg=f"output {i}"
+          )
+
+  def test_counting_sort_matches_sort_at_qwen35_layout(self):
+    """512 experts over EP 16, top-10: 32 local experts per rank."""
+    num_experts, ep_size, top_k, g_tokens = 512, 16, 10, 2048
+    rng = np.random.default_rng(7)
+    ids = jnp.asarray(
+        _make_routing(rng, g_tokens, num_experts, top_k, "skewed").reshape(-1)
+    )
+    scores = jnp.asarray(rng.random(g_tokens * top_k).astype(np.float32))
+    cap = 1344  # ~1.05x the balanced share, as `ep_capacity_factor=1.05`.
+    for rank in (0, 9):
+      with self.subTest(rank=rank):
+        kw = dict(
+            num_experts=num_experts,
+            ep_size=ep_size,
+            top_k=top_k,
+            num_out_tokens=g_tokens,
+            cap=cap,
+            reduce_block_size=896,
+            scores_flat_M=scores,
+        )
+        ep_rank = jnp.asarray([rank], jnp.int32)
+        want = ragged_gather_tc._roe_window_routing_metadata(
+            ids, ep_rank, **kw
+        )
+        got = ragged_gather_tc._roe_window_routing_metadata(
+            ids, ep_rank, counting_sort=True, interpret=True, **kw
+        )
+        count = int(want[3][1])
+        for i, (g, w) in enumerate(zip(got, want)):
+          g, w = np.asarray(g), np.asarray(w)
+          if i in (1, 2):
+            g, w = g[:count], w[:count]
+          np.testing.assert_array_equal(
+              g.view(np.int32), w.view(np.int32), err_msg=f"output {i}"
+          )
+
+  @parameterized.parameters(
+      dict(kind="distinct", cap_factor=1.5, rank=2),
+      dict(kind="distinct", cap_factor=0.6, rank=1),  # capped: drops
+      dict(kind="skewed", cap_factor=1.05, rank=0),  # sort fallback
+      dict(kind="duplicates", cap_factor=1.05, rank=3),
+      dict(kind="dense", cap_factor=4.0, rank=0),
+  )
+  def test_counting_sort_with_rank_pad_rows_matches_sort(
+      self, kind, cap_factor, rank
+  ):
+    """Both options (``roe_fuse_routing_into_token_ag``'s padded buffer)."""
+    num_experts, ep_size, top_k, g_tokens, pad = 64, 8, 6, 320, 5
+    rng = np.random.default_rng(rank + 7 * len(kind))
+    ids = jnp.asarray(
+        _make_routing(rng, g_tokens, num_experts, top_k, kind).reshape(-1)
+    )
+    scores = jnp.asarray(
+        rng.standard_normal(g_tokens * top_k).astype(np.float32)
+    )
+    cap = int(np.ceil(cap_factor * g_tokens * top_k / ep_size / 8) * 8)
+    kw = dict(
+        num_experts=num_experts,
+        ep_size=ep_size,
+        top_k=top_k,
+        num_out_tokens=ep_size * (g_tokens // ep_size + pad),
+        cap=cap,
+        reduce_block_size=48,
+        rank_pad_rows=pad,
+    )
+    ep_rank = jnp.asarray([rank], jnp.int32)
+    for with_scores in (False, True):
+      with self.subTest(with_scores=with_scores):
+        if with_scores:
+          kw["scores_flat_M"] = scores
+        want = ragged_gather_tc._roe_window_routing_metadata(
+            ids, ep_rank, **kw
+        )
+        got = ragged_gather_tc._roe_window_routing_metadata(
+            ids, ep_rank, counting_sort=True, interpret=True, **kw
+        )
+        self.assertLen(got, len(want))
+        count = int(want[3][1])
+        for i, (g, w) in enumerate(zip(got, want)):
+          g, w = np.asarray(g), np.asarray(w)
+          if i in (1, 2):
+            np.testing.assert_array_equal(g[count:], 0)
+            g, w = g[:count], w[:count]
+          np.testing.assert_array_equal(
+              g.view(np.int32), w.view(np.int32), err_msg=f"output {i}"
+          )
+
+  def test_counting_sort_rejects_overflow_tables(self):
+    with self.assertRaisesRegex(ValueError, "does not support with_overflow"):
+      ragged_gather_tc._roe_window_routing_metadata(
+          jnp.zeros((64,), jnp.int32),
+          jnp.asarray([0], jnp.int32),
+          num_experts=32,
+          ep_size=4,
+          top_k=4,
+          num_out_tokens=16,
+          cap=64,
+          reduce_block_size=48,
+          with_overflow=True,
+          counting_sort=True,
+      )
+
+
 if __name__ == "__main__":
   absltest.main()

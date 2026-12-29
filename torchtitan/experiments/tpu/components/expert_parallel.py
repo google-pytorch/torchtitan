@@ -50,6 +50,7 @@ def use_expert_parallel(
     roe_3d_tokens: bool | None = None,
     roe_reduce_block_size: int | None = None,
     roe_sorted_row_scales: bool | None = None,
+    roe_counting_sort: bool | None = None,
     router_vpu_gather: bool | None = None,
     quantize_token_all_gather: bool | None = None,
     roe_bf16_fused_bwd_gather: bool | None = None,
@@ -117,6 +118,10 @@ def use_expert_parallel(
     roe_sorted_row_scales: Optional override for carrying the routes' scores
       through the Ring-of-Experts routing sort
       (``TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales``); ``None``
+      preserves the dispatcher's setting.
+    roe_counting_sort: Optional override for building the Ring-of-Experts
+      routing tables without sorting all gathered routes
+      (``TpuAllToAllTokenDispatcher.Config.roe_counting_sort``); ``None``
       preserves the dispatcher's setting.
     router_vpu_gather: Optional override for selecting the routers' top-k
       scores with VPU masks (``TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd``,
@@ -253,6 +258,8 @@ def use_expert_parallel(
           derive_kwargs["roe_fuse_routing_into_token_ag"] = (
               roe_fuse_routing_into_token_ag
           )
+        if roe_counting_sort is not None:
+          derive_kwargs["roe_counting_sort"] = roe_counting_sort
         if quantize_token_all_gather is not None:
           derive_kwargs["ep_quantize_token_all_gather"] = (
               quantize_token_all_gather
@@ -334,6 +341,7 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       roe_sorted_row_scales=getattr(
           tpu_cfg, "ep_roe_sorted_row_scales", None
       ),
+      roe_counting_sort=getattr(tpu_cfg, "ep_roe_counting_sort", None),
       router_vpu_gather=getattr(tpu_cfg, "ep_router_vpu_gather", None),
       quantize_token_all_gather=getattr(
           tpu_cfg, "ep_quantize_token_all_gather", None

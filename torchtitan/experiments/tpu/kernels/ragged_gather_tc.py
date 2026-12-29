@@ -14,8 +14,9 @@
 #
 # Modifications: Bridged to PyTorch/TorchTPU via @pallas.jax_op and added
 # weighted gather-reduce, collision-free row-scale gather/scatter,
-# _ragged_scale_and_dscore_tc backward kernels, a 2D-output gather, and a
-# valid-prefix 2D -> 3D repack.
+# _ragged_scale_and_dscore_tc backward kernels, a 2D-output gather, a
+# valid-prefix 2D -> 3D repack, and a counting-sort routing path with a
+# stable compaction kernel (_compact_rows).
 
 """TensorCore DMA-driven ragged gather / gather-reduce kernels for MoE Ring-of-Experts.
 
@@ -47,6 +48,7 @@ d_chunks)``
 """
 
 import dataclasses
+import functools
 import math
 
 import jax
@@ -672,6 +674,36 @@ def ragged_gather_reduce_tc_metadata(
     sorted_key, sorted_positions = jax.lax.sort(
         (key, positions), num_keys=1, is_stable=True
     )
+  return _ragged_gather_reduce_tc_metadata_from_sorted(
+      sorted_key,
+      sorted_positions,
+      start,
+      top_k=top_k,
+      block_size=block_size,
+      num_out_tokens=num_out_tokens,
+  )
+
+
+def _ragged_gather_reduce_tc_metadata_from_sorted(
+    sorted_key: jax.Array,
+    sorted_positions: jax.Array,
+    start: jax.Array,
+    *,
+    top_k: int,
+    block_size: int,
+    num_out_tokens: int,
+) -> RaggedGatherReduceMetadata:
+  """``ragged_gather_reduce_tc_metadata`` after its token sort.
+
+  ``sorted_key`` / ``sorted_positions`` are the ``num_indices`` slots sorted
+  by ``(token, position)``, with out-of-window slots keyed ``num_out_tokens``
+  (so they come last, in position order).
+  """
+  num_indices = sorted_key.shape[0]
+  max_blocks, _, slots_len = _ragged_gather_reduce_tc_layout(
+      num_indices, top_k, block_size, num_out_tokens=num_out_tokens
+  )
+  positions = jnp.arange(num_indices, dtype=jnp.int32)
   pad = slots_len - num_indices
   src_rows = jnp.pad(sorted_positions - start, (0, pad))
   tokens = jnp.pad(sorted_key, (0, pad))
@@ -1245,6 +1277,8 @@ def _roe_window_routing_metadata(
     with_overflow: bool = False,
     scores_flat_M: jax.Array | None = None,
     rank_pad_rows: int = 0,
+    counting_sort: bool = False,
+    interpret: bool = False,
 ) -> tuple[jax.Array, ...]:
   """Ring-of-Experts routing keeping only this shard's ``[cap]`` window.
 
@@ -1281,7 +1315,28 @@ def _roe_window_routing_metadata(
   holds, and ``num_out_tokens`` must be the buffer's row count
   ``ep_size * (T + rank_pad_rows)``. No route points at a padding row, so the
   reduce kernels write zeros there.
+
+  ``counting_sort=True`` builds the same tables without sorting all ``M``
+  slots (``_roe_window_routing_metadata_counting``); it does not support
+  ``with_overflow``. ``interpret`` runs its Pallas kernel in TPU interpret
+  mode (CPU tests).
   """
+  if counting_sort:
+    if with_overflow:
+      raise ValueError("counting_sort=True does not support with_overflow.")
+    return _roe_window_routing_metadata_counting(
+        ids_flat_M,
+        ep_rank_1,
+        num_experts=num_experts,
+        ep_size=ep_size,
+        top_k=top_k,
+        num_out_tokens=num_out_tokens,
+        cap=cap,
+        reduce_block_size=reduce_block_size,
+        scores_flat_M=scores_flat_M,
+        rank_pad_rows=rank_pad_rows,
+        interpret=interpret,
+    )
   if with_overflow and scores_flat_M is not None:
     # The scores output would shift the overflow outputs from [7:10] to [8:11].
     raise ValueError(
@@ -1400,6 +1455,428 @@ def _pad_rank_token_rows(
   return token_ids + (token_ids // tokens_per_rank) * rank_pad_rows
 
 
+_LANES = 128
+# Rows of 128 slots per grid step of `_compact_rows`.
+_COMPACT_ROWS_BLOCK = 512
+# Integer-valued FP32 sums are exact below this.
+_EXACT_F32_INT_LIMIT = 1 << 24
+
+
+def _exclusive_cumsum_last(x: jax.Array, max_value: int) -> jax.Array:
+  """Exclusive prefix sum along the last axis of int32 counts in ``[0, max_value]``.
+
+  Lowers to matmuls with a 0/1 triangular matrix over 128-wide chunks plus a
+  recursive scan of the chunk totals: XLA's TPU ``cumsum`` is a slow
+  reduce-window (110 us for 655360 int32 on v6e). Counts up to 256 are exact
+  in BF16 and their sums in the FP32 accumulator; larger counts use
+  ``HIGHEST`` precision, exact while every sum stays below ``2**24`` (callers
+  keep their totals below that).
+  """
+  *lead, n = x.shape
+  x = x.astype(jnp.int32)
+  if n == 0:
+    return x
+  if n <= _LANES:
+    tri = (
+        jnp.arange(n, dtype=jnp.int32)[:, None]
+        < jnp.arange(n, dtype=jnp.int32)[None, :]
+    )
+    if max_value <= 256:
+      dtype, precision = jnp.bfloat16, jax.lax.Precision.DEFAULT
+    else:
+      dtype, precision = jnp.float32, jax.lax.Precision.HIGHEST
+    out = jnp.einsum(
+        "...i,ij->...j",
+        x.astype(dtype),
+        tri.astype(dtype),
+        precision=precision,
+        preferred_element_type=jnp.float32,
+    )
+    return out.astype(jnp.int32)
+  n_pad = pl.cdiv(n, _LANES) * _LANES
+  xp = jnp.pad(x, [(0, 0)] * len(lead) + [(0, n_pad - n)])
+  xr = xp.reshape(*lead, n_pad // _LANES, _LANES)
+  within = _exclusive_cumsum_last(xr, max_value)
+  carry = _exclusive_cumsum_last(
+      jnp.sum(xr, axis=-1, dtype=jnp.int32), max_value * _LANES
+  )
+  out = within + carry[..., None]
+  return out.reshape(*lead, n_pad)[..., :n]
+
+
+def _compact_rows_kernel(
+    count_ref, offset_ref, shift_ref, *refs, num_payloads: int, block_rows: int
+):
+  """Stable compaction of ``[rows, 128]`` slots into a flat ``[out]`` buffer.
+
+  Per row ``r``, the valid lanes (``shift >= 0``) are packed to the front of
+  the row with a 7-step lane butterfly (lane ``i`` moves left by its
+  ``shift``, the number of invalid lanes before it, one bit per step; the
+  moves never collide), then appended at flat offset ``offset[r]``. The
+  partially filled output row is carried in registers, so each row costs one
+  rotate, two selects and one store per payload, and no output reads.
+  """
+  p = num_payloads
+  in_refs = refs[:p]
+  out_refs = refs[p : 2 * p]
+  packed_refs = refs[2 * p : 3 * p]
+  carry_ref = refs[3 * p]
+  b = pl.program_id(0)
+
+  @pl.when(b == 0)
+  def _init():
+    for o in out_refs:
+      o[...] = jnp.zeros_like(o)
+    carry_ref[...] = jnp.zeros_like(carry_ref)
+
+  shift = shift_ref[...]
+  vals = [r[...] for r in in_refs]
+  valid = shift >= 0
+  for s in range(7):
+    d = 1 << s
+    moving = valid & (((shift >> s) & 1) == 1)
+    # `roll(x, 128 - d)` brings lane `i + d` to lane `i`.
+    arrive = pltpu.roll(moving.astype(jnp.int32), _LANES - d, 1) != 0
+    shift = jnp.where(arrive, pltpu.roll(shift, _LANES - d, 1), shift)
+    vals = [
+        jnp.where(arrive, pltpu.roll(v, _LANES - d, 1), v) for v in vals
+    ]
+    valid = arrive | (valid & jnp.logical_not(moving))
+  for ref, v in zip(packed_refs, vals):
+    ref[...] = v
+
+  lane = jax.lax.broadcasted_iota(jnp.int32, (1, _LANES), 1)
+
+  def _append(i, carry):
+    r = b * block_rows + i
+    n = count_ref[r]
+    off = offset_ref[r]
+    col = off % _LANES
+    row = off // _LANES
+    end = col + n
+    lo_mask = (lane >= col) & (lane < end)
+    hi_mask = lane < end - _LANES
+    cross = end >= _LANES
+    new_carry = []
+    for j in range(p):
+      rolled = pltpu.roll(packed_refs[j][pl.ds(i, 1), :], col, 1)
+      lo = jnp.where(lo_mask, rolled, carry[j])
+      out_refs[j][pl.ds(row, 1), :] = lo
+      new_carry.append(
+          jnp.where(cross, jnp.where(hi_mask, rolled, 0), lo)
+      )
+    return tuple(new_carry)
+
+  carry = jax.lax.fori_loop(
+      0,
+      block_rows,
+      _append,
+      tuple(carry_ref[j] for j in range(p)),
+      unroll=8,
+  )
+  for j in range(p):
+    carry_ref[j] = carry[j]
+
+  # The last row's spill into the next output row is only in the carry.
+  @pl.when(b == pl.num_programs(0) - 1)
+  def _flush():
+    last = (b + 1) * block_rows - 1
+    row = (offset_ref[last] + count_ref[last]) // _LANES
+    for j in range(p):
+      out_refs[j][pl.ds(row, 1), :] = carry[j]
+
+
+def _compact_rows(
+    shift_rows: jax.Array,
+    payload_rows: list[jax.Array],
+    row_count: jax.Array,
+    row_offset: jax.Array,
+    out_len: int,
+    *,
+    interpret: bool = False,
+) -> list[jax.Array]:
+  """Packs the valid slots of ``[rows, 128]`` int32 payloads into ``[out_len]``.
+
+  ``shift_rows`` is, per valid slot, the number of invalid slots before it
+  in its row, and -1 for invalid slots. ``row_count`` / ``row_offset`` are
+  each row's valid count and its exclusive prefix sum; their total must not
+  exceed ``out_len``. Entries past the total are 0.
+  """
+  num_rows = shift_rows.shape[0]
+  block_rows = min(_COMPACT_ROWS_BLOCK, num_rows)
+  if num_rows % block_rows:
+    raise ValueError(f"rows ({num_rows}) must be a multiple of {block_rows}.")
+  out_rows = pl.cdiv(out_len, _LANES) + 1
+  p = len(payload_rows)
+  in_spec = pl.BlockSpec((block_rows, _LANES), lambda b, *_: (b, 0))
+  out_spec = pl.BlockSpec((out_rows, _LANES), lambda b, *_: (0, 0))
+  outs = pl.pallas_call(
+      functools.partial(
+          _compact_rows_kernel, num_payloads=p, block_rows=block_rows
+      ),
+      out_shape=[jax.ShapeDtypeStruct((out_rows, _LANES), jnp.int32)] * p,
+      grid_spec=pltpu.PrefetchScalarGridSpec(
+          num_scalar_prefetch=2,
+          grid=(num_rows // block_rows,),
+          in_specs=[in_spec] * (1 + p),
+          out_specs=[out_spec] * p,
+          scratch_shapes=[pltpu.VMEM((block_rows, _LANES), jnp.int32)] * p
+          + [pltpu.VMEM((p, 1, _LANES), jnp.int32)],
+      ),
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=("arbitrary",)
+      ),
+      interpret=pltpu.InterpretParams() if interpret else False,
+  )(row_count, row_offset, shift_rows, *payload_rows)
+  return [o.reshape(-1)[:out_len] for o in outs]
+
+
+def _pack_valid(
+    valid: jax.Array,
+    payloads: list[jax.Array],
+    out_len: int,
+    *,
+    interpret: bool = False,
+) -> list[jax.Array]:
+  """Stable compaction of flat int32 ``payloads`` where ``valid``.
+
+  ``valid.sum()`` must not exceed ``out_len``; entries past it are 0.
+  """
+  n = valid.shape[0]
+  num_rows = pl.cdiv(n, _LANES)
+  block_rows = min(_COMPACT_ROWS_BLOCK, pl.cdiv(num_rows, 8) * 8)
+  num_rows = pl.cdiv(num_rows, block_rows) * block_rows
+
+  def _rows(x):
+    return jnp.pad(x, (0, num_rows * _LANES - n)).reshape(num_rows, _LANES)
+
+  valid_rows = _rows(valid.astype(jnp.int32))
+  lane = jax.lax.broadcasted_iota(jnp.int32, valid_rows.shape, 1)
+  shift_rows = jnp.where(
+      valid_rows > 0, lane - _exclusive_cumsum_last(valid_rows, 1), -1
+  )
+  row_count = jnp.sum(valid_rows, axis=1, dtype=jnp.int32)
+  return _compact_rows(
+      shift_rows,
+      [_rows(x) for x in payloads],
+      row_count,
+      _exclusive_cumsum_last(row_count, _LANES),
+      out_len,
+      interpret=interpret,
+  )
+
+
+def _shift_flat(x: jax.Array, d: int, fill) -> jax.Array:
+  """``y[i] = x[i + d]``, ``fill`` outside ``x``."""
+  n = x.shape[0]
+  if d > 0:
+    return jnp.concatenate([x[d:], jnp.full((d,), fill, x.dtype)])
+  return jnp.concatenate([jnp.full((-d,), fill, x.dtype), x[: n + d]])
+
+
+def _roe_window_routing_metadata_counting(
+    ids_flat_M: jax.Array,
+    ep_rank_1: jax.Array,
+    *,
+    num_experts: int,
+    ep_size: int,
+    top_k: int,
+    num_out_tokens: int,
+    cap: int,
+    reduce_block_size: int,
+    scores_flat_M: jax.Array | None = None,
+    rank_pad_rows: int = 0,
+    interpret: bool = False,
+) -> tuple[jax.Array, ...]:
+  """``_roe_window_routing_metadata`` without sorting the ``M`` slots.
+
+  Returns the same tables (bitwise; window rows past ``count`` are 0 instead
+  of other shards' slots, and every consumer masks them). The sort-based path
+  stably sorts all ``M = G * top_k`` gathered slots by expert (one
+  ``sort(u32[M])``, ~300 us at ``M = 655360`` on TPU7x) and then sorts the
+  ``[cap]`` window by token for the reduce tables. Only this shard's
+  ``E / ep_size`` local experts matter (about ``M / ep_size`` routes), so:
+
+  1. A Pallas kernel (``_compact_rows``) packs the local routes in slot
+     order into a ``[2 * cap]`` list (flat slot, local expert, score).
+  2. Counting sort on that list (dense, no sort): a one-hot over the local
+     experts and its prefix sum give each route's rank within its expert,
+     hence its window row, and whether it is past ``cap`` (dropped, exactly
+     the sort-based path's drop rule).
+  3. Each token's routes are contiguous in the list (at most ``top_k``); a
+     ``top_k``-wide shuffle orders them by expert, and a second compaction
+     packs the kept routes: (token, window row) order, i.e. the reduce
+     tables' token sort.
+  4. Window: inverting the ``<= cap`` window rows is a sort of ``[cap]``
+     unique keys, as small as the sort-based path's second sort.
+
+  More than ``2 * cap`` local routes (over twice the capacity) takes the
+  sort-based path, via ``lax.cond``. ``rank_pad_rows`` remaps the token
+  indices as in ``_roe_window_routing_metadata``.
+  """
+  m = ids_flat_M.shape[0]
+  g, k = num_out_tokens, top_k
+  sort_kwargs = dict(
+      num_experts=num_experts,
+      ep_size=ep_size,
+      top_k=top_k,
+      num_out_tokens=num_out_tokens,
+      cap=cap,
+      reduce_block_size=reduce_block_size,
+      scores_flat_M=scores_flat_M,
+      rank_pad_rows=rank_pad_rows,
+  )
+  if m == 0 or g == 0:
+    return _roe_window_routing_metadata(ids_flat_M, ep_rank_1, **sort_kwargs)
+  if rank_pad_rows:
+    # `num_out_tokens` counts the padded buffer's rows; tokens are M / top_k.
+    def _token_rows(token_ids):
+      return _pad_rank_token_rows(
+          token_ids,
+          num_slots=m,
+          ep_size=ep_size,
+          top_k=k,
+          num_out_tokens=num_out_tokens,
+          rank_pad_rows=rank_pad_rows,
+          with_overflow=False,
+      )
+
+    _token_rows(jnp.zeros((1,), jnp.int32))  # Validates the shapes.
+    g = m // k
+  else:
+    if m != g * k:
+      raise ValueError(
+          f"counting_sort needs M == num_out_tokens * top_k, got {m} !="
+          f" {g} * {k}."
+      )
+
+    def _token_rows(token_ids):
+      return token_ids
+
+  e = num_experts // ep_size
+  if m * e >= 2**31 or m >= _EXACT_F32_INT_LIMIT:
+    raise ValueError(f"counting_sort does not support M = {m}, E_local = {e}.")
+  shard_idx = ep_rank_1[0].astype(jnp.int32)
+  rel_M = ids_flat_M.astype(jnp.int32) - shard_idx * e
+  local_M = (rel_M >= 0) & (rel_M < e)
+  num_local = jnp.sum(local_M, dtype=jnp.int32)
+  list_len = min(pl.cdiv(m, _LANES), pl.cdiv(2 * cap, _LANES)) * _LANES
+
+  def _counting():
+    # 1. Local routes in slot order: `slot * e + expert`, and the scores.
+    payloads = [jnp.arange(m, dtype=jnp.int32) * e + rel_M]
+    if scores_flat_M is not None:
+      payloads.append(
+          jax.lax.bitcast_convert_type(
+              scores_flat_M.astype(jnp.float32), jnp.int32
+          )
+      )
+    code_q, *score_q = _pack_valid(
+        local_M, payloads, list_len, interpret=interpret
+    )
+    iota_q = jnp.arange(list_len, dtype=jnp.int32)
+    valid_q = iota_q < num_local
+    rel_q = code_q % e
+    slot_q = code_q // e
+    # Padding rows get unique token ids so they form no token run.
+    tok_q = jnp.where(valid_q, slot_q // k, g + iota_q)
+
+    # 2. Rank within the local expert, window row, kept.
+    onehot_jq = (
+        (rel_q[None, :] == jnp.arange(e, dtype=jnp.int32)[:, None])
+        & valid_q[None, :]
+    ).astype(jnp.int32)
+    before_jq = _exclusive_cumsum_last(onehot_jq, 1)
+    hist_j = before_jq[:, -1] + onehot_jq[:, -1]
+    offsets_j = jnp.cumsum(hist_j) - hist_j
+    group_sizes_j = jnp.clip(cap - offsets_j, 0, hist_j).astype(jnp.int32)
+    count = jnp.minimum(num_local, cap).astype(jnp.int32)
+    window_row_q = jnp.sum(onehot_jq * (offsets_j[:, None] + before_jq), axis=0)
+    end_q = jnp.sum(onehot_jq * (offsets_j + group_sizes_j)[:, None], axis=0)
+    kept_q = (valid_q & (window_row_q < end_q)).astype(jnp.int32)
+
+    # 3. Order each token's routes by (expert, slot): new list position
+    # `q - (run entries before q) + (run entries ordered before q)`.
+    run_pos_q = jnp.zeros_like(iota_q)
+    run_rank_q = jnp.zeros_like(iota_q)
+    for d in range(1, k):
+      for sign in (-1, 1):
+        same = _shift_flat(tok_q, sign * d, -1) == tok_q
+        other_rel = _shift_flat(rel_q, sign * d, e)
+        if sign < 0:
+          run_pos_q += same
+          run_rank_q += same & (other_rel <= rel_q)
+        else:
+          run_rank_q += same & (other_rel < rel_q)
+    new_pos_q = iota_q - run_pos_q + run_rank_q
+    moved = []
+    for x in [kept_q, window_row_q, slot_q, *score_q]:
+      y = jnp.where(new_pos_q == iota_q, x, 0)
+      for d in range(1, k):
+        for sd in (-d, d):
+          y += jnp.where(
+              _shift_flat(new_pos_q, sd, -1) == iota_q,
+              _shift_flat(x, sd, 0),
+              0,
+          )
+      moved.append(y)
+    kept_q, *payloads_q = moved
+    window_row_c, slot_c, *score_c = _pack_valid(
+        kept_q > 0, payloads_q, cap, interpret=interpret
+    )
+
+    # Reduce tables: the packed routes are in (token, window row) order;
+    # rows past `count` follow in position order, as in the sort.
+    iota_cap = jnp.arange(cap, dtype=jnp.int32)
+    valid_cap = iota_cap < count
+    sorted_key = jnp.where(valid_cap, _token_rows(slot_c // k), num_out_tokens)
+    sorted_positions = jnp.where(valid_cap, window_row_c, iota_cap)
+    meta = _ragged_gather_reduce_tc_metadata_from_sorted(
+        sorted_key,
+        sorted_positions,
+        jnp.int32(0),
+        top_k=k,
+        block_size=reduce_block_size,
+        num_out_tokens=num_out_tokens,
+    )
+
+    # 4. Window: order the packed routes by window row (unique keys).
+    _, window_slot_order_cap, *window_score_bits = jax.lax.sort(
+        (sorted_positions, slot_c, *score_c), num_keys=1, is_stable=False
+    )
+    outputs = (
+        group_sizes_j,
+        _token_rows(window_slot_order_cap // k),
+        window_slot_order_cap,
+        jnp.stack([jnp.int32(0), count]).astype(jnp.int32),
+        meta.src_rows,
+        meta.tokens,
+        meta.blocks,
+    )
+    if window_score_bits:
+      outputs += (
+          jax.lax.bitcast_convert_type(window_score_bits[0], jnp.float32),
+      )
+    return outputs
+
+  if list_len >= m:
+    return _counting()
+
+  def _sorting():
+    out = _roe_window_routing_metadata(ids_flat_M, ep_rank_1, **sort_kwargs)
+    # Same window-tail convention as the counting sort.
+    count = out[3][1]
+    valid_cap = jnp.arange(cap, dtype=jnp.int32) < count
+    return (
+        out[0],
+        jnp.where(valid_cap, out[1], 0),
+        jnp.where(valid_cap, out[2], 0),
+        *out[3:],
+    )
+
+  return jax.lax.cond(num_local <= list_len, _counting, _sorting)
+
+
 # @pallas.jax_op requires positional static args; _roe_window_routing_metadata
 # uses keyword-only args for readability and direct unit-test calls.
 @pallas.jax_op("tt_moe::roe_routing_metadata")
@@ -1413,6 +1890,7 @@ def _roe_routing_metadata_tpu(
     cap: int,
     reduce_block_size: int,
     rank_pad_rows: int,
+    counting_sort: bool = False,
 ) -> tuple[
     jax.Array,
     jax.Array,
@@ -1432,6 +1910,7 @@ def _roe_routing_metadata_tpu(
       cap=cap,
       reduce_block_size=reduce_block_size,
       rank_pad_rows=rank_pad_rows,
+      counting_sort=counting_sort,
   )
 
 
@@ -1482,6 +1961,7 @@ def _roe_routing_metadata_scores_tpu(
     cap: int,
     reduce_block_size: int,
     rank_pad_rows: int,
+    counting_sort: bool = False,
 ) -> tuple[jax.Array, ...]:
   return _roe_window_routing_metadata(
       ids_flat_M,
@@ -1494,6 +1974,7 @@ def _roe_routing_metadata_scores_tpu(
       reduce_block_size=reduce_block_size,
       scores_flat_M=scores_flat_M,
       rank_pad_rows=rank_pad_rows,
+      counting_sort=counting_sort,
   )
 
 
@@ -1888,6 +2369,7 @@ def roe_compute_routing(
     reduce_block_size: int,
     scores_flat_M: torch.Tensor | None = None,
     rank_pad_rows: int = 0,
+    counting_sort: bool = False,
 ) -> tuple[torch.Tensor, ...]:
   """Computes Ring-of-Experts Pallas TC routing metadata on TPU.
 
@@ -1907,6 +2389,10 @@ def roe_compute_routing(
   With ``rank_pad_rows > 0`` the token indices address an all-gathered buffer
   with that many non-token rows after each rank's tokens, and
   ``num_out_tokens`` is its row count (see ``_roe_window_routing_metadata``).
+
+  ``counting_sort=True`` builds the same tables with a local-expert counting
+  sort instead of sorting all ``M`` slots (see
+  ``_roe_window_routing_metadata_counting``).
   """
   if ids_flat_M.dtype != torch.int32:
     ids_flat_M = ids_flat_M.to(torch.int32)
@@ -1924,6 +2410,7 @@ def roe_compute_routing(
         cap,
         reduce_block_size,
         rank_pad_rows,
+        counting_sort,
     )
   return _roe_routing_metadata_tpu(
       ids_flat_M.contiguous(),
@@ -1935,6 +2422,7 @@ def roe_compute_routing(
       cap,
       reduce_block_size,
       rank_pad_rows,
+      counting_sort,
   )
 
 

@@ -250,6 +250,8 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
     """
     fake = types.ModuleType(_RAGGED_GATHER_TC)
     fake.SCALE_DSCORE_BLOCK_ROWS = 1
+    # The routing options each `roe_compute_routing` call received.
+    fake.routing_calls = []
 
     try:
         from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
@@ -289,8 +291,15 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
         reduce_block_size,
         scores_flat_M=None,
         rank_pad_rows=0,
+        counting_sort=False,
     ):
         del reduce_block_size
+        # The counting sort builds the sort's tables (bitwise; covered by
+        # `test_ragged_gather_tc.RoeCountingSortRoutingTest`), so one fake
+        # serves both.
+        fake.routing_calls.append(
+            dict(rank_pad_rows=rank_pad_rows, counting_sort=counting_sort)
+        )
         e = num_experts // ep_size
         rel_M = ids_flat_M.long() - ep_rank_1.long().reshape(()) * e
         local_M = (rel_M >= 0) & (rel_M < e)
@@ -710,7 +719,13 @@ def _run_roe_quantized_token_ag(device, rank, world_size, roe_3d_tokens):
 
 
 def _run_roe_fused_routing_token_ag(
-    device, rank, world_size, roe_3d_tokens, scores_dtype, scale_before_down_proj
+    device,
+    rank,
+    world_size,
+    roe_3d_tokens,
+    scores_dtype,
+    scale_before_down_proj,
+    counting_sort=False,
 ):
     """``roe_fuse_routing_into_token_ag``: one all-gather, bit-identical results.
 
@@ -748,6 +763,7 @@ def _run_roe_fused_routing_token_ag(
             ep_transport="ring_of_experts",
             roe_3d_tokens=roe_3d_tokens,
             roe_fuse_routing_into_token_ag=fuse,
+            roe_counting_sort=counting_sort,
         ).build()
         if scale_before_down_proj:
             dispatcher.enable_row_scale_dispatch()
@@ -769,10 +785,9 @@ def _run_roe_fused_routing_token_ag(
             scattered.append((t.dtype, tuple(t.shape)))
             return ep_reduce_scatter(t, *args)
 
+        fake = _fake_roe_kernels(layouts)
         with (
-            mock.patch.dict(
-                sys.modules, {_RAGGED_GATHER_TC: _fake_roe_kernels(layouts)}
-            ),
+            mock.patch.dict(sys.modules, {_RAGGED_GATHER_TC: fake}),
             mock.patch.object(td, "_ep_all_gather_impl", recording_all_gather),
             mock.patch.object(
                 td, "_ep_reduce_scatter_sum_impl", recording_reduce_scatter
@@ -782,6 +797,10 @@ def _run_roe_fused_routing_token_ag(
                 x, scores, local_ids, local_counts
             )
             dispatch_gathers = list(gathered)
+            # Both options reach the routing kernel, independently.
+            assert fake.routing_calls == [
+                dict(rank_pad_rows=pad if fuse else 0, counting_sort=counting_sort)
+            ], fake.routing_calls
             routed = routed * 1.5
             if scale_before_down_proj:
                 routed = routed * metadata.row_scale_R.unsqueeze(-1).to(
@@ -903,9 +922,17 @@ class RoeTokenLayoutTest(parameterized.TestCase):
         (2, False, torch.float32, True),
         (4, True, torch.float32, True),
         (2, True, torch.bfloat16, False),
+        # With `roe_counting_sort` too.
+        (2, True, torch.float32, True, True),
+        (4, False, torch.bfloat16, False, True),
     )
     def test_fused_routing_token_all_gather_matches_separate_gathers(
-        self, ep_size, roe_3d_tokens, scores_dtype, scale_before_down_proj
+        self,
+        ep_size,
+        roe_3d_tokens,
+        scores_dtype,
+        scale_before_down_proj,
+        counting_sort=False,
     ):
         distributed.run_distributed(
             ep_size,
@@ -914,6 +941,7 @@ class RoeTokenLayoutTest(parameterized.TestCase):
             roe_3d_tokens,
             scores_dtype,
             scale_before_down_proj,
+            counting_sort,
         )
 
 
@@ -1560,6 +1588,16 @@ class UseExpertParallelTransportTest(parameterized.TestCase):
         dispatcher_cfg = cfg.routed.token_dispatcher
         assert dispatcher_cfg.roe_fuse_routing_into_token_ag is expected
         assert dispatcher_cfg.build().roe_fuse_routing_into_token_ag is expected
+
+    @parameterized.parameters((None, False), (True, True), (False, False))
+    def test_use_expert_parallel_sets_roe_counting_sort(self, override, expected):
+        cfg = _routed_model_cfg(
+            TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)
+        )
+        use_expert_parallel(cfg, ep_degree=2, roe_counting_sort=override)
+        assert cfg.routed.token_dispatcher.roe_counting_sort is expected
+        dispatcher = cfg.routed.token_dispatcher.build()
+        assert dispatcher.roe_counting_sort is expected
 
     def test_unset_ep_transport_runs_upstream_all_to_all(self):
         config = TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)

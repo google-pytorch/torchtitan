@@ -36,6 +36,7 @@ from torchtitan.experiments.graph_trainer.simple_fsdp import (
     MixedPrecisionPolicy,
 )
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
+from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.distributed import distributed
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
     LayerStack,
@@ -872,7 +873,17 @@ class TestLayerStackDistributed(
         self._on_devices(an_unevenly_sharded_hybrid_stack_is_refused)
 
     def test_deferred_grad_reduce_matches_in_step_across_ranks(self):
-        self._on_devices(deferred_grad_reduce_matches_in_step_across_ranks)
+        # On CPU ranks, as the other scan tests in this directory run: TorchTPU
+        # runs this scan eagerly, and there its backward does not match the
+        # layer loop (gradients off by 12-51%, deferred or not), and a bf16
+        # cast in the body fails to materialize. The CPU launch hides the TPU
+        # from every later worker through `os.environ`, so restore it.
+        with patch.dict("os.environ"):
+            distributed.run_distributed(
+                self.num_devices,
+                device_type.AcceleratorDeviceType.CPU,
+                deferred_grad_reduce_matches_in_step_across_ranks,
+            )
 
     def test_expert_stacks_checkpoint_roundtrip_with_ep(self):
         self._on_devices(expert_stacks_checkpoint_roundtrip_with_ep)

@@ -910,6 +910,16 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     ):
       self._qwen3_graph_config(config)
 
+  @parameterized.parameters((False, True), (True, False))
+  def test_scan_forward_weight_prefetch_rejects(self, use_scan, enable_passes):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.enable_passes = enable_passes
+    config.compile.scan_forward_weight_prefetch = True
+
+    with self.assertRaisesRegex(ValueError, "scan_forward_weight_prefetch"):
+      self._qwen3_graph_config(config)
+
   @parameterized.named_parameters(
       ("without_scan", False, True, False),
       ("without_enable_passes", True, False, False),

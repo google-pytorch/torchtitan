@@ -39,6 +39,19 @@ def _one_hot_select(scores_TE: torch.Tensor, idx_TK: torch.Tensor) -> torch.Tens
   )
 
 
+def _count_by_compare(ids_TK: torch.Tensor, num_experts: int) -> torch.Tensor:
+  """``histc`` of the top-k ids as one compare + column sum, int64 ``(E,)``.
+
+  Exact. Ids outside ``[0, E)`` (padding sends them to -1 or E + 1) match no
+  column, as ``histc`` ignores them; an id of exactly ``E``, which ``histc``
+  would put in the last bin, cannot come out of a top-k.
+  """
+  experts_1E = torch.arange(
+      num_experts, device=ids_TK.device, dtype=ids_TK.dtype
+  ).unsqueeze(0)
+  return (ids_TK.reshape(-1, 1) == experts_1E).sum(dim=0)
+
+
 class _DistinctRowGather(torch.autograd.Function):
   """Row-wise gather ``scores_TE.gather(-1, idx_TK)`` with a scatter-free VJP.
 
@@ -92,11 +105,25 @@ class TpuTokenChoiceTopKRouter(TokenChoiceTopKRouter):
     """Also select the forward top-k scores with one-hot masks on the VPU
     (``_one_hot_select``) instead of a ``gather``; values are identical.
     Implies ``vpu_gather_bwd``. Ignored off TPU."""
+    vpu_token_counts: bool = False
+    """Count the routes per expert by comparing the top-k ids with every
+    expert id on the VPU (``_count_by_compare``) instead of ``histc``, which
+    lowers to a serial scatter-add on TPU. Counts are identical. The
+    DeepSeek-V3 router also builds its group mask by compare (see
+    ``TpuDeepSeekV3Router``)."""
 
   def __init__(self, config: Config):
     super().__init__(config)
     self.vpu_gather_bwd = config.vpu_gather_bwd or config.vpu_gather_fwd
     self.vpu_gather_fwd = config.vpu_gather_fwd
+    self.vpu_token_counts = config.vpu_token_counts
+
+  def _count_tokens_per_expert(
+      self, topk_expert_ids_TK: torch.Tensor
+  ) -> torch.Tensor:
+    if not self.vpu_token_counts:
+      return super()._count_tokens_per_expert(topk_expert_ids_TK)
+    return _count_by_compare(topk_expert_ids_TK, self.num_experts)
 
   def _gather_topk_scores(
       self, scores_TE: torch.Tensor, topk_expert_ids_TK: torch.Tensor
@@ -122,7 +149,8 @@ class TpuDeepSeekV3Router(TpuTokenChoiceTopKRouter, DeepSeekV3Router):
   """``DeepSeekV3Router`` with ``TpuTokenChoiceTopKRouter``'s top-k gather.
 
   The MRO keeps DeepSeek-V3's group-limited ``_select_experts`` and takes the
-  TPU ``_gather_topk_scores``.
+  TPU ``_gather_topk_scores`` and ``_count_tokens_per_expert``; with
+  ``vpu_token_counts`` it also builds the unselected-group mask by compare.
   """
 
   @dataclass(kw_only=True, slots=True)
@@ -131,6 +159,19 @@ class TpuDeepSeekV3Router(TpuTokenChoiceTopKRouter, DeepSeekV3Router):
     # bases that both add fields cannot be combined.
     vpu_gather_bwd: bool = False
     vpu_gather_fwd: bool = False
+    vpu_token_counts: bool = False
+
+  def _unselected_groups(
+      self, group_scores_TG: torch.Tensor, selected_group_ids_TL: torch.Tensor
+  ) -> torch.Tensor:
+    # With vpu_token_counts, the group mask's scatter_ (the routing decision's
+    # other serial scatter on TPU) becomes a compare too; same mask.
+    if not self.vpu_token_counts:
+      return super()._unselected_groups(group_scores_TG, selected_group_ids_TL)
+    group_ids_G = torch.arange(
+        group_scores_TG.shape[-1], device=selected_group_ids_TL.device
+    )
+    return (selected_group_ids_TL.unsqueeze(-1) != group_ids_G).all(dim=1)
 
 
 # Upstream router config type -> its TPU router config. Exact types only: other

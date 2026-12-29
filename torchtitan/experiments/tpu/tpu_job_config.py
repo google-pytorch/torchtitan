@@ -84,6 +84,9 @@ class TPUConfig:
   # True selects every router's top-k scores with VPU masks in both passes
   # instead of an index gather (`TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd`).
   ep_router_vpu_gather: bool | None = None
+  # True counts each router's routes per expert with a VPU compare instead of
+  # histc (`TpuTokenChoiceTopKRouter.Config.vpu_token_counts`); same counts.
+  ep_router_vpu_token_counts: bool | None = None
   # True all-gathers the Ring-of-Experts tokens as e4m3 plus one FP32 scale
   # per token (half the bytes), then dequantizes; changes numerics.
   # None keeps the dispatcher's setting (default: BF16).

@@ -28,6 +28,19 @@ class DeepSeekV3Router(TokenChoiceTopKRouter):
         self.num_expert_groups = config.num_expert_groups
         self.num_limited_groups = config.num_limited_groups
 
+    # Fork divergence from upstream pytorch/torchtitan: a hook so the TPU
+    # router can build this mask without ``scatter_``, a serial scatter on
+    # TPU. Keep when merging upstream.
+    def _unselected_groups(
+        self, group_scores_TG: torch.Tensor, selected_group_ids_TL: torch.Tensor
+    ) -> torch.Tensor:
+        """Boolean ``(T, G)`` mask, true for the groups a token did not select.
+
+        A hook for backends that want a different build.
+        """
+        unselected_groups_TG = torch.ones_like(group_scores_TG, dtype=torch.bool)
+        return unselected_groups_TG.scatter_(-1, selected_group_ids_TL, False)
+
     def _select_experts(
         self,
         scores_TE: torch.Tensor,
@@ -70,8 +83,9 @@ class DeepSeekV3Router(TokenChoiceTopKRouter):
             dim=-1,
             sorted=False,
         ).indices
-        unselected_groups_TG = torch.ones_like(group_scores_TG, dtype=torch.bool)
-        unselected_groups_TG.scatter_(-1, selected_group_ids_TL, False)
+        unselected_groups_TG = self._unselected_groups(
+            group_scores_TG, selected_group_ids_TL
+        )
         scores_for_choice_TE = scores_TGP.masked_fill(
             unselected_groups_TG.unsqueeze(-1), float("-inf")
         ).flatten(-2)

@@ -295,8 +295,9 @@ def chunked_gated_delta(
   from the previous chunk; and only the chunk's last document leaves state.
 
   Args:
-    q: ``(bs, seq_len, n_heads, key_head_dim)`` un-normalized queries.
-    k: ``(bs, seq_len, n_heads, key_head_dim)`` un-normalized keys.
+    q: ``(bs, seq_len, n_k_heads, key_head_dim)`` un-normalized queries, with
+      ``n_k_heads`` dividing ``n_heads``.
+    k: ``(bs, seq_len, n_k_heads, key_head_dim)`` un-normalized keys.
     v: ``(bs, seq_len, n_heads, value_head_dim)`` values.
     g: ``(bs, seq_len, n_heads)`` log-space decay (negative).
     beta: ``(bs, seq_len, n_heads)`` update gate in ``(0, 1)``.
@@ -311,6 +312,17 @@ def chunked_gated_delta(
   d_k = q.shape[-1]
   q, k, v = [x.transpose(1, 2).float() for x in (q, k, v)]
   g, beta = [x.transpose(1, 2).float() for x in (g, beta)]
+  # Expand grouped Q/K heads after promoting to fp32 so backward sums across
+  # repeated value heads in fp32 before rounding once back to out_dtype.
+  if v.shape[1] != q.shape[1]:
+    if q.shape[1] == 0 or v.shape[1] % q.shape[1] != 0:
+      raise ValueError(
+          f"value heads ({v.shape[1]}) must be divisible by key heads"
+          f" ({q.shape[1]})"
+      )
+    repeats = v.shape[1] // q.shape[1]
+    q = q.repeat_interleave(repeats, dim=1)
+    k = k.repeat_interleave(repeats, dim=1)
   q = _l2norm(q) * (d_k**-0.5)
   k = _l2norm(k)
 
@@ -522,8 +534,8 @@ class TpuGatedDeltaKernel(GatedDeltaKernel):
     """The gated delta rule on ``[B, S]`` rows; subclasses swap the kernel.
 
     Args:
-      q_BSHK: Queries, one key head per value head.
-      k_BSHK: Keys, one key head per value head.
+      q_BSHK: Queries (key heads divide value heads).
+      k_BSHK: Keys (key heads divide value heads).
       v_BSHV: Values.
       g_BSH: Log-space decay.
       beta_BSH: Update gate.
@@ -560,11 +572,6 @@ class TpuGatedDeltaKernel(GatedDeltaKernel):
           "TpuGatedDeltaKernel does not support varlen cu_seqlens; pass"
           " segment_ids_BS."
       )
-    # `chunked_gated_delta` needs one key head per value head.
-    repeats = xv_BSHV.shape[2] // xq_BSHK.shape[2]
-    if repeats > 1:
-      xq_BSHK = xq_BSHK.repeat_interleave(repeats, dim=2)
-      xk_BSHK = xk_BSHK.repeat_interleave(repeats, dim=2)
     return self.recurrence(
         xq_BSHK,
         xk_BSHK,

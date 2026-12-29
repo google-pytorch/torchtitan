@@ -1377,6 +1377,10 @@ class TokamaxGatedDeltaKernel(TpuGatedDeltaKernel):
           beta_BSH,
           segment_ids_BS,
       )
+    if v_BSHV.shape[2] != q_BSHK.shape[2]:
+      repeats = v_BSHV.shape[2] // q_BSHK.shape[2]
+      q_BSHK = q_BSHK.repeat_interleave(repeats, dim=2)
+      k_BSHK = k_BSHK.repeat_interleave(repeats, dim=2)
     if segment_ids_BS is None:
       return tokamax_gated_delta(
           q_BSHK,

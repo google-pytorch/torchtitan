@@ -63,6 +63,7 @@ from torchtitan.models.common import CosSinRoPE
 from torchtitan.models.common.attention import segment_ids_from_positions
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.config_utils import make_aux_loss_config
+from torchtitan.models.common.moe import MoELoadBalanceAuxLoss
 from torchtitan.models.deepseek_v3 import build_model_config as deepseek_v3_registry
 from torchtitan.models.llama3 import build_model_config as model_registry
 from torchtitan.models.qwen3 import build_model_config as qwen3_registry
@@ -1222,11 +1223,17 @@ class TestDeepSeekV3(unittest.TestCase):
             dist.destroy_process_group()
 
     def _config(
-        self, num_mtp_layers: int = 0, load_balance_coeff: float | None = None
+        self,
+        num_mtp_layers: int = 0,
+        load_balance_coeff: float | None = None,
+        sequence_aux_coeff: float | None = None,
     ):
         """The debug model, set up as the TPU DeepSeek-V3 scan recipes are.
 
         ``load_balance_coeff`` turns the expert-bias balancer on.
+        ``sequence_aux_coeff`` adds the ``*_scan_aux`` recipes' router aux loss
+        (``_enable_sequence_aux_loss``) at that weight, with the batch size
+        their ``update_from_config`` sets: ``TOKENS`` is two sequences.
         """
         config = deepseek_v3_registry(
             "debugmodel",
@@ -1234,9 +1241,16 @@ class TestDeepSeekV3(unittest.TestCase):
             attn_backend="sdpa",
             num_mtp_layers=num_mtp_layers,
         )
-        return self._route_as_recipes(config, load_balance_coeff)
+        return self._route_as_recipes(
+            config, load_balance_coeff, sequence_aux_coeff
+        )
 
-    def _route_as_recipes(self, config, load_balance_coeff: float | None):
+    def _route_as_recipes(
+        self,
+        config,
+        load_balance_coeff: float | None,
+        sequence_aux_coeff: float | None = None,
+    ):
         """MoE routing and overrides as the TPU DeepSeek scan recipes set them."""
         for layer in config.layers:
             if layer.moe is not None:
@@ -1244,6 +1258,14 @@ class TestDeepSeekV3(unittest.TestCase):
                 # (`_set_moe_to_deepseek_v3_routing`).
                 layer.moe.load_balance_coeff = load_balance_coeff
                 layer.moe.router.aux_loss = None
+                if sequence_aux_coeff is not None:
+                    layer.moe.router.aux_loss = MoELoadBalanceAuxLoss.Config(
+                        type="sequence_wise",
+                        top_k=layer.moe.router.top_k,
+                        coeff=sequence_aux_coeff,
+                        global_batch_size=TOKENS // SEQ_LEN,
+                        seq_len=SEQ_LEN,
+                    )
         apply_overrides(
             OverrideConfig(
                 imports=[_REAL_ROPE_OVERRIDE, _DISCARDED_TOKEN_COUNTER_OVERRIDE]
@@ -1381,6 +1403,62 @@ class TestDeepSeekV3(unittest.TestCase):
                     output_bound=1e-4,
                     grad_bound=1e-3,
                 )
+
+    def test_scan_gradients_match_the_loop_with_sequence_aux_loss(self):
+        """The ``*_scan_aux`` recipes' router aux loss runs inside the MoE scan.
+
+        Its injected gradient must reach every MoE layer's router as it does
+        unrolled. Bounds as in ``TestQwen3``'s global-batch aux loss test.
+        """
+        # Large enough that the aux loss dominates the gate gradient of the
+        # `output.sum()` loss, so a dropped injection cannot hide in the noise.
+        aux_coeff = 100.0
+        lengths = self._segment_lengths(self._config())
+        plain = _build(
+            stacked=False, config=self._config(sequence_aux_coeff=aux_coeff)
+        )
+        scanned = _build(
+            stacked=True,
+            scan=True,
+            config=self._config(sequence_aux_coeff=aux_coeff),
+            segment_lengths=lengths,
+        )
+        no_aux = _build(stacked=False, config=self._config())
+        scanned.load_state_dict(copy.deepcopy(plain.state_dict()))
+        no_aux.load_state_dict(copy.deepcopy(plain.state_dict()))
+        tokens = torch.randint(0, plain.config.vocab_size, (TOKENS,))
+
+        outputs = [model(tokens) for model in (plain, scanned, no_aux)]
+        for output in outputs:
+            output.sum().backward()
+        output_error = ((outputs[1] - outputs[0]).norm() / outputs[0].norm()).item()
+        self.assertLess(output_error, 1e-2)
+
+        moe_stack = scanned.layers.stacks[1]
+        moe_layers = [
+            (layer, no_aux_layer)
+            for layer, no_aux_layer in zip(
+                plain.layers.values(), no_aux.layers.values(), strict=True
+            )
+            # Dense layers have no `moe` submodule.
+            if hasattr(layer, "moe")
+        ]
+        self.assertEqual(len(moe_layers), lengths[1])
+        gate = "moe.router.gate.weight"
+        holder = moe_stack.holder_of(gate)
+        scan_error, aux_effect = [], []
+        for row, (layer, no_aux_layer) in enumerate(moe_layers):
+            want = dict(layer.named_parameters())[gate].grad.to_local()
+            got = holder._parameters[gate.replace(".", "__")].grad[row]
+            reference = dict(no_aux_layer.named_parameters())[gate]
+            reference = reference.grad.to_local()
+            scan_error.append(((got.to_local() - want).norm() / want.norm()).item())
+            aux_effect.append(((want - reference).norm() / want.norm()).item())
+        # A scan that dropped the injected gradient has scan error == aux
+        # effect, so it fails the second bound.
+        summary = f"scan error {scan_error}, aux effect {aux_effect}"
+        self.assertLess(max(scan_error), 5e-2, summary)
+        self.assertGreater(min(aux_effect), 3 * max(scan_error), summary)
 
     _ROUTED_EXPERTS = tuple(
         f"moe.routed_experts.{w}.weight" for w in ("w13", "w2")
@@ -1545,12 +1623,17 @@ class TestDeepSeekV32(TestDeepSeekV3):
     """
 
     def _config(
-        self, num_mtp_layers: int = 0, load_balance_coeff: float | None = None
+        self,
+        num_mtp_layers: int = 0,
+        load_balance_coeff: float | None = None,
+        sequence_aux_coeff: float | None = None,
     ):
         if num_mtp_layers:
             self.skipTest("testmodel_v32 has no MTP layers; TestDeepSeekV3 covers MTP")
         config = copy.deepcopy(tpu_deepseekv32_configs["testmodel_v32"])
-        return self._route_as_recipes(config, load_balance_coeff)
+        return self._route_as_recipes(
+            config, load_balance_coeff, sequence_aux_coeff
+        )
 
     def test_indexer_loss_is_refused(self):
         """The KL loss logs through a buffer, which a scan body cannot write."""
@@ -2827,6 +2910,84 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                 int(router.tokens_per_expert_E.sum()),
                 (TOKENS - num_padded) * top_k,
                 msg=f"mode={mode}",
+            )
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_moe_pipeline_matches_unsplit_with_sequence_aux_loss(self):
+        """Split on whole sequences, the sequence-wise loss keeps its gradient.
+
+        Each microbatch weights its loss by its share of the global batch
+        (``num_local_tokens / (global_batch_size * seq_len)``), so the two
+        microbatches' router gradients add up to the unsplit one.
+        """
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+            _run_moe_pipelined_layers,
+        )
+        from torchtitan.models.common.activation import Sigmoid
+        from torchtitan.models.common.linear import RouterGateLinear
+        from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
+
+        torch.manual_seed(0)
+        dim, num_experts, top_k = 8, 8, 2
+        block = self._make_generic_moe_block_cls()(dim, num_experts)
+        router = DeepSeekV3Router.Config(
+            num_experts=num_experts,
+            top_k=top_k,
+            gate=RouterGateLinear.Config(in_features=dim, out_features=num_experts),
+            score_func=Sigmoid.Config(),
+            num_expert_groups=4,
+            num_limited_groups=2,
+            aux_loss=MoELoadBalanceAuxLoss.Config(
+                type="sequence_wise",
+                top_k=top_k,
+                coeff=1.0,
+                global_batch_size=TOKENS // SEQ_LEN,
+                seq_len=SEQ_LEN,
+            ),
+        ).build()
+        with torch.no_grad():
+            router.gate.weight.normal_()
+        router.train()
+        block.moe.router = router
+        params = {k: v.detach().clone() for k, v in block.named_parameters()}
+        mask = self._padding_mask()
+        x = torch.randn(TOKENS, dim)
+
+        def gate_grad(run_block):
+            run_params = {
+                k: v.clone().requires_grad_(True) for k, v in params.items()
+            }
+            # Zero main loss, so the gate gradient is the aux loss's alone.
+            (run_block(run_params) * 0).sum().backward()
+            return run_params["moe.router.gate.weight"].grad
+
+        want = gate_grad(
+            lambda p: torch.func.functional_call(
+                block, p, (x,), {"padding_mask": mask}
+            )
+        )
+        # The aux gradient reaches the gate, so a dropped one would show.
+        self.assertGreater(want.abs().sum().item(), 0)
+        for mode in (1, 2):
+            with set_unflatten_seq_len(SEQ_LEN):
+                plan = _prepare_moe_pipeline(
+                    [block], x, (), {"padding_mask": mask}, pipeline_mode=mode
+                )
+                self.assertIsNotNone(plan)
+                got = gate_grad(
+                    lambda p: _run_moe_pipelined_layers(
+                        x,
+                        (),
+                        [block],
+                        lambda _pos: p,
+                        plan,
+                        save_outputs=False,
+                        kwargs={"padding_mask": mask},
+                    )
+                )
+            torch.testing.assert_close(
+                got, want, rtol=1e-5, atol=1e-5, msg=f"mode={mode}"
             )
 
     @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")

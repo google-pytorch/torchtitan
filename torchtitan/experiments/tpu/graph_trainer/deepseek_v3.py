@@ -7,6 +7,8 @@ SimpleFSDP policy, as ``graph_trainer/qwen3.py`` does for Qwen3:
   divides the FSDP degree (``configure_deepseek_v3_simple_fsdp_shard_dims``).
 * After it, the split meshes are built and the TPU collectives for non-leading
   shards are installed.
+* A router ``MoELoadBalanceAuxLoss`` gets its reduction meshes, which
+  upstream DeepSeek-V3 does not set.
 """
 
 import dataclasses
@@ -29,6 +31,10 @@ from torchtitan.experiments.tpu.deepseek_v3.infra.parallelize import (
 )
 from torchtitan.experiments.tpu.graph_trainer.simple_fsdp import (
     install_tpu_replicate_computation,
+)
+from torchtitan.models.common.moe import (
+    configure_moe_aux_loss_reduction,
+    MoELoadBalanceAuxLoss,
 )
 
 
@@ -85,6 +91,9 @@ def parallelize_deepseekv3(
     )
 
     annotate_expert_unshard_fqns(model)
+  # Only with an aux loss: it reads the meshes even when it has none to wire.
+  if any(isinstance(m, MoELoadBalanceAuxLoss) for m in model.modules()):
+    configure_moe_aux_loss_reduction(model, parallelism_context)
   configure_deepseek_v3_simple_fsdp_shard_dims(model, parallelism_context)
   model = GraphTrainerDeepSeekV3Model.parallelize(
       model,

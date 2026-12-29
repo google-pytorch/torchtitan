@@ -195,7 +195,8 @@ def apply_scan_backward_drop_pipeline_ties(
         raise ValueError(
             "compile.scan_backward_drop_pipeline_ties found no recomputed MoE "
             f"pipeline tie in {len(scans)} backward scans; it needs "
-            "TT_SCAN_MOE_PIPELINE and a pipeline-eligible MoE scan"
+            "compile.scan_moe_pipeline, compile.scan_moe_pipeline_barriers "
+            ">= 1, and a pipeline-eligible MoE scan"
         )
     if fence_gather_inputs and not total_fenced:
         raise ValueError(

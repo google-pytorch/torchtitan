@@ -389,8 +389,8 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # Drop the 2-microbatch MoE pipeline's forward tie barriers where the
   # backward scan body recomputes them (keeps the forward ties and the
   # backward mirror ties), so a recomputed token gather can finish at its
-  # first use. Needs TT_SCAN_MOE_PIPELINE. Scheduling only; values are
-  # unchanged.
+  # first use. Needs scan_moe_pipeline and scan_moe_pipeline_barriers >= 1.
+  # Scheduling only; values are unchanged.
   scan_backward_drop_pipeline_ties: bool = False
   # With the above: a dropped tie's value that a token all-gather reads (the
   # dispatch's local shard) keeps its own single-operand barrier, which keeps

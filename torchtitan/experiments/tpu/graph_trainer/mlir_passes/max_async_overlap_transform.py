@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Copied unmodified from maxtext 0c5752f51ceef0d31e2b06c5efbe7e41675adef7
+# Copied from maxtext 0c5752f51ceef0d31e2b06c5efbe7e41675adef7
 # src/maxtext/experimental/lineage/xla_transforms/max_async_overlap_transform.py,
-# for `post_sched_pass`.
+# for `post_sched_pass`. Local additions, all opt-in (defaults keep maxtext's
+# behavior): `AsyncPairFilter` / `select_async_starts` and the `moved_starts` /
+# `move_dones` arguments of `reschedule` and `transform_module`, and the
+# diagnostic `async_schedule_summary`.
 
 """Custom XLA post-scheduler transformation for DSv3.
 
@@ -384,6 +387,8 @@ class RescheduleResult:
   done_probes: Mapping[str, Probe]
   start_bubble_order: tuple[str, ...]
   done_bubble_order: tuple[str, ...]
+  # Pairs a `moved_starts` filter left where XLA scheduled them.
+  skipped_pairs: tuple[AsyncPair, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1076,16 +1081,30 @@ def bubble_dones_right(
   return current, taken
 
 
-def reschedule(graph: ScheduleGraph) -> RescheduleResult:
+def reschedule(
+    graph: ScheduleGraph,
+    moved_starts: Collection[str] | None = None,
+    move_dones: bool = True,
+) -> RescheduleResult:
   """Runs the full bubbling algorithm over `graph`.
 
   Args:
     graph: The schedule graph for one computation.
+    moved_starts: If given, only the pairs whose start is in it move; every
+      other pair keeps its position and is just another fixed instruction.
+      Keep each hardware queue wholly in or out (`select_async_starts` does),
+      since the FIFO ordering is only enforced among moved pairs.
+    move_dones: If False, only starts are hoisted and every done stays where
+      it is.
 
   Returns:
     The new order plus all intermediate state, for debugging.
   """
   pairs = find_async_pairs(graph)
+  skipped_pairs: list[AsyncPair] = []
+  if moved_starts is not None:
+    skipped_pairs = [p for p in pairs if p.start not in moved_starts]
+    pairs = [p for p in pairs if p.start in moved_starts]
   done_of_start = {p.start: p.done for p in pairs}
   start_of_done = {p.done: p.start for p in pairs}
   starts = [p.start for p in pairs]
@@ -1109,22 +1128,40 @@ def reschedule(graph: ScheduleGraph) -> RescheduleResult:
     done_bundles[done] = bundle
     done_probes[done] = probe
 
-  completion_order = order_completions(
-      dones,
-      done_probes,
-      {start: probe.slot for start, probe in start_probes.items()},
-      start_of_done,
-      graph.glue,
-  )
-  # Gluing relocates the followers, so this -- not `completion_order` -- is
-  # the completion order each queue will actually see.
-  final_done_order = apply_glue_order(completion_order, graph.glue)
+  if move_dones:
+    completion_order = order_completions(
+        dones,
+        done_probes,
+        {start: probe.slot for start, probe in start_probes.items()},
+        start_of_done,
+        graph.glue,
+    )
+    # Gluing relocates the followers, so this -- not `completion_order` -- is
+    # the completion order each queue will actually see.
+    final_done_order = apply_glue_order(completion_order, graph.glue)
+  else:
+    # The dones stay put, so they complete in their scheduled order.
+    final_done_order = list(dones)
   start_slots = fifo_constrained_slots(start_probes, final_done_order, start_of_done, graph.queues)
   start_bubble_order = defer_glued(
       order_starts(starts, start_slots, final_done_order, done_of_start),
       graph.glue,
   )
-  order, moved_starts = bubble_starts_left(graph, graph.order, start_bubble_order, start_bundles, start_slots)
+  order, moved_start_bundles = bubble_starts_left(
+      graph, graph.order, start_bubble_order, start_bundles, start_slots
+  )
+  if not move_dones:
+    return RescheduleResult(
+        order=tuple(order),
+        pairs=tuple(pairs),
+        start_bundles=moved_start_bundles,
+        done_bundles={},
+        start_probes=start_probes,
+        done_probes=done_probes,
+        start_bubble_order=tuple(start_bubble_order),
+        done_bubble_order=(),
+        skipped_pairs=tuple(skipped_pairs),
+    )
 
   # Hoisting moves a consumer that is itself an async start, so the dones are
   # probed again against the hoisted order before they are ranked. They are
@@ -1150,12 +1187,13 @@ def reschedule(graph: ScheduleGraph) -> RescheduleResult:
   return RescheduleResult(
       order=tuple(order),
       pairs=tuple(pairs),
-      start_bundles=moved_starts,
+      start_bundles=moved_start_bundles,
       done_bundles=moved_dones,
       start_probes=start_probes,
       done_probes=done_probes,
       start_bubble_order=tuple(start_bubble_order),
       done_bubble_order=tuple(done_bubble_order),
+      skipped_pairs=tuple(skipped_pairs),
   )
 
 
@@ -1445,6 +1483,108 @@ def async_queue(opcode: str, instruction_text: str) -> str | None:
   return f"{thread.group(1)}:{cores.group(1).strip()}"
 
 
+def core_ids_of(instruction_text: str) -> frozenset[int] | None:
+  """The SparseCore ids an async start's backend config pins it to, or None.
+
+  Matches ``"core_ids": [0]`` as well as proto-JSON's ``"core_ids":["0"]``.
+  """
+  cores = _CORE_IDS_RE.search(instruction_text)
+  if cores is None:
+    return None
+  return frozenset(int(c) for c in re.findall(r"\d+", cores.group(1)))
+
+
+@dataclasses.dataclass(frozen=True)
+class AsyncPairFilter:
+  """Which async pairs the pass moves; the rest keep XLA's positions.
+
+  Parsed from ``compile.max_async_overlap_queues`` (joined with commas). A start matches if any
+  token does:
+
+    * ``core=<ids>``: its ``"core_ids"`` are exactly ``<ids>``, ``+``-joined.
+      ``core=0`` is SparseCore 0 only (the EP collectives
+      ``compile.dual_sc_collectives`` pins there), ``core=1`` SparseCore 1 only
+      (its FSDP collectives), ``core=0+1`` the mutable ``[0, 1]`` offloads.
+    * anything else: a substring of its queue id (``async_queue``, e.g.
+      ``host:h2d``, ``dcn:send``, ``<thread>:<core ids>``) or of its
+      instruction text.
+
+  `select_async_starts` widens a match to the start's whole queue.
+  """
+
+  tokens: tuple[str, ...]
+
+  @classmethod
+  def parse(cls, spec: str | None) -> "AsyncPairFilter | None":
+    """Returns the filter for `spec`, or None (move everything) if it is empty.
+
+    Raises:
+      ValueError: If a ``core=`` token does not list integer ids.
+    """
+    tokens = tuple(t.strip() for t in (spec or "").split(",") if t.strip())
+    for token in tokens:
+      if token.startswith("core="):
+        ids = token[len("core=") :].split("+")
+        if not all(i.strip().isdigit() for i in ids):
+          raise ValueError(f"Bad async pair filter token {token!r}: want core=<id>[+<id>...]")
+    return cls(tokens) if tokens else None
+
+  def matches(self, queue: str | None, instruction_text: str) -> bool:
+    """Whether a start on `queue` with `instruction_text` matches any token."""
+    cores = None
+    for token in self.tokens:
+      if token.startswith("core="):
+        if cores is None:
+          cores = core_ids_of(instruction_text) or frozenset()
+        want = frozenset(int(i) for i in token[len("core=") :].split("+"))
+        if cores == want:
+          return True
+      elif (queue is not None and token in queue) or token in instruction_text:
+        return True
+    return False
+
+
+def select_async_starts(
+    graph: ScheduleGraph,
+    start_texts: Mapping[str, str],
+    pair_filter: AsyncPairFilter,
+) -> frozenset[str]:
+  """The async starts `pair_filter` selects, widened to stay schedulable.
+
+  A queue completes in issue order, and `reschedule` only orders the pairs it
+  moves, so a match selects every start on its queue. Glued ops (a megascale
+  recv and its send) are placed relative to each other, so a match selects its
+  glue partner (and that one's queue) too.
+
+  Args:
+    graph: The computation's schedule graph.
+    start_texts: Async start name -> its instruction text.
+    pair_filter: The filter.
+
+  Returns:
+    The names of the async starts to move.
+  """
+  starts = [p.start for p in find_async_pairs(graph)]
+  start_set = set(starts)
+  selected = {
+      s for s in starts if pair_filter.matches(graph.queues.get(s), start_texts.get(s, ""))
+  }
+  partners: dict[str, set[str]] = {}
+  for follower, anchor in graph.glue.items():
+    if follower in start_set and anchor in start_set:
+      partners.setdefault(follower, set()).add(anchor)
+      partners.setdefault(anchor, set()).add(follower)
+  while True:
+    queues = {graph.queues[s] for s in selected if s in graph.queues}
+    grown = {s for s in starts if graph.queues.get(s) in queues}
+    grown |= selected
+    for s in list(grown):
+      grown |= partners.get(s, set())
+    if grown == selected:
+      return frozenset(selected)
+    selected = grown
+
+
 def megascale_glue(
     sequence: Sequence["_hlo.HloInstruction"],
 ) -> dict[str, str]:
@@ -1651,6 +1791,8 @@ def default_computation_filter(
 def transform_module(
     module: "_hlo.HloModule",
     computation_filter: Callable[["_hlo.HloModule"], Callable[["_hlo.HloComputation"], bool]] | None = None,
+    pair_filter: AsyncPairFilter | None = None,
+    move_dones: bool = True,
 ) -> list[tuple[str, ScheduleGraph, RescheduleResult]]:
   """Rewrites the schedule of every selected computation in `module`.
 
@@ -1658,6 +1800,9 @@ def transform_module(
     module: The module to rewrite in place.
     computation_filter: Factory returning a predicate over computations.
       Defaults to selecting the entry computation and every while body.
+    pair_filter: If given, only the async pairs it selects move (see
+      `select_async_starts`); the rest keep XLA's positions.
+    move_dones: If False, only async starts are hoisted; dones stay put.
 
   Returns:
     One (computation name, graph, result) triple per rewritten computation.
@@ -1687,7 +1832,13 @@ def transform_module(
       continue
 
     graph = _build_graph(sequence, computations_by_name, fusion_cache, async_bodies)
-    result = reschedule(graph)
+    moved_starts = None
+    if pair_filter is not None:
+      start_texts = {
+          inst.name: inst.to_string() for inst in sequence if inst.opcode.name in _ASYNC_START_OPCODES
+      }
+      moved_starts = select_async_starts(graph, start_texts, pair_filter)
+    result = reschedule(graph, moved_starts=moved_starts, move_dones=move_dones)
     validate_order(graph, result.order)
 
     by_name = {inst.name: inst for inst in sequence}
@@ -1697,6 +1848,77 @@ def transform_module(
   schedule.verify()
   module.set_schedule(schedule)
   return results
+
+
+_SUMMARY_OPCODES = ("kAsyncStart", "kAsyncUpdate", "kAsyncDone", "kCall", "kCustomCall")
+
+
+def _is_notable_for_summary(name: str, opcode: str, text: str) -> bool:
+  """SparseCore offloads and calls: what the EP/FSDP pinning turns into."""
+  if opcode in ("kAsyncStart", "kAsyncUpdate", "kAsyncDone"):
+    return True
+  if "call-start" in name or "call-update" in name or "call-done" in name:
+    return True
+  return opcode == "kCall" and (
+      "sparseoffload" in text or "core_ids" in text or "_xla_compute_type" in text
+  )
+
+
+def async_schedule_summary(
+    module: "_hlo.HloModule",
+    computation_filter: Callable[["_hlo.HloModule"], Callable[["_hlo.HloComputation"], bool]] | None = None,
+    max_text_chars: int = 600,
+) -> list[dict[str, Any]]:
+  """Describes the async/offload ops of each scheduled computation, for diagnosis.
+
+  One entry per selected computation (by default the entry and every while
+  body): opcode counts of ``kAsyncStart`` / ``kAsyncUpdate`` / ``kAsyncDone`` /
+  ``kCall`` / ``kCustomCall`` and, in schedule order, every async op and every
+  SparseCore-offload call (``_xla_compute_type="sparseoffload"`` /
+  ``core_ids``) with its position, opcode, queue (``async_queue``), operands
+  and the start of its text. Read-only.
+  """
+  schedule = module.schedule()
+  if schedule is None:
+    return []
+  selects = (computation_filter or default_computation_filter)(module)
+  out: list[dict[str, Any]] = []
+  for computation in module.make_nonfusion_computations():
+    if not selects(computation):
+      continue
+    try:
+      sequence = schedule.sequence(computation)
+    except Exception:  # pylint: disable=broad-except
+      continue
+    if not sequence:
+      continue
+    counts = {op: 0 for op in _SUMMARY_OPCODES}
+    notable = []
+    for position, inst in enumerate(sequence):
+      opcode = inst.opcode.name
+      if opcode in counts:
+        counts[opcode] += 1
+      if opcode not in _SUMMARY_OPCODES and "call-" not in inst.name:
+        continue
+      text = inst.to_string()
+      if not _is_notable_for_summary(inst.name, opcode, text):
+        continue
+      notable.append({
+          "position": position,
+          "name": inst.name,
+          "opcode": opcode,
+          "queue": async_queue(opcode, text),
+          "core_ids": sorted(core_ids_of(text) or ()),
+          "operands": [o.name for o in inst.operands()],
+          "text": text[:max_text_chars],
+      })
+    out.append({
+        "computation": computation.name,
+        "instructions": len(sequence),
+        "counts": counts,
+        "notable": notable,
+    })
+  return out
 
 
 def restamp_send_recv_aggregation(serialized_hlo: bytes, computation_names: Iterable[str]) -> bytes:

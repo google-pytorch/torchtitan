@@ -2727,8 +2727,24 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertEqual(cfg.env_vars["TT_BF16_PRE_AG_3D_LAYOUT"], "1")
     router_cfg = config_registry.qwen35_moe_397b_4k_ep16_router_benchmark()
     self.assertEqual(router_cfg.env_vars, cfg.env_vars)
-    self.assertEqual(router_cfg.compile, cfg.compile)
     self.assertEqual(router_cfg.tpu_config, cfg.tpu_config)
+    self.assertEqual(
+        router_cfg.compile.save_regions,
+        (*cfg.compile.save_regions, "moe.routing", "moe.roe_routing"),
+    )
+    self.assertEqual(
+        dataclasses.replace(
+            router_cfg.compile, save_regions=cfg.compile.save_regions
+        ),
+        cfg.compile,
+    )
+    self.assertEqual(
+        router_cfg.libtpu_init_flags,
+        {
+            **cfg.libtpu_init_flags,
+            "xla_tpu_enable_offloading_sort_to_sparsecore": "false",
+        },
+    )
     for _, r, _, _ in router_cfg.model.traverse(TokenChoiceTopKRouter.Config):
       self.assertIs(type(r), TpuTokenChoiceTopKRouter.Config)
 

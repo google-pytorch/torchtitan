@@ -1154,8 +1154,27 @@ def qwen35_moe_397b_4k_ep16_router_benchmark() -> TpuGraphTrainer.Config:
   Same stack and settings as the balanced benchmark
   (`_qwen35_moe_397b_4k_ep16_scan`), with `TpuTokenChoiceTopKRouter`: routes
   past the 1.05 capacity factor are dropped.
+
+  Two real-router-only changes (256 chips, MaxText-parity settings, with
+  `gated_delta.core` saved: 2.720 -> 2.570 s/step; MaxText: 2.475 s):
+
+  - `xla_tpu_enable_offloading_sort_to_sparsecore=false`: the router top-k
+    sorts otherwise go to SparseCore and hold it while waiting for the router
+    output, so the FSDP weight all-gathers queue behind them. (The balanced
+    recipe keeps sort offload on: turning it off there costs 80 ms.)
+  - Save `moe.routing` and `moe.roe_routing`, so the backward pass doesn't
+    recompute the router, top-k and Ring-of-Experts routing tables.
   """
-  return _qwen35_moe_397b_4k_ep16_scan()
+  cfg = _qwen35_moe_397b_4k_ep16_scan()
+  cfg.libtpu_init_flags["xla_tpu_enable_offloading_sort_to_sparsecore"] = (
+      "false"
+  )
+  cfg.compile.save_regions = (
+      *cfg.compile.save_regions,
+      "moe.routing",
+      "moe.roe_routing",
+  )
+  return cfg
 
 
 def qwen35_moe_35b_split_tokamax_benchmark_allgather_cp2() -> (

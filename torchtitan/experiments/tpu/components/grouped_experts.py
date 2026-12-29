@@ -616,6 +616,7 @@ class TpuGroupedExperts(GroupedExperts):
         row_scale_R: torch.Tensor | None = None,
         *,
         pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
+        fp8_lhs_rows: tuple[torch.Tensor, torch.Tensor] | None = None,
         fp8_combine: RoeFusedCombine | None = None,
     ) -> torch.Tensor:
         """Run the experts on expert-sorted rows.
@@ -623,9 +624,11 @@ class TpuGroupedExperts(GroupedExperts):
         ``row_scale_R``, if given, multiplies each row's hidden activation
         before the down projection (W2). ``pre_unsharded_weights``, if given,
         is the output of ``unshard_weights`` and is used instead of the
-        parameters. ``fp8_combine`` (FP8 experts with ``row_scale_R`` only)
-        fuses the RoE unsort-reduce into W2: the result is then the combined
-        ``[num_out_tokens, D // 128, 128]`` partial sum, not rows.
+        parameters. ``fp8_lhs_rows`` (FP8 experts only), the rows' packed e4m3
+        bytes and scales, replaces quantizing ``x_RD`` for W1/W3; ``x_RD`` then
+        only carries dX. ``fp8_combine`` (FP8 experts with ``row_scale_R``
+        only) fuses the RoE unsort-reduce into W2: the result is then the
+        combined ``[num_out_tokens, D // 128, 128]`` partial sum, not rows.
         """
         if fp8_combine is not None and not self.use_fp8_grouped_mm:
             # Every other path returns rows, which the caller would then
@@ -737,6 +740,10 @@ class TpuGroupedExperts(GroupedExperts):
             # Rows past sum(num_tokens_per_expert_E) -- the pad rows and, under
             # EP, the receive buffer's stale tail -- are undefined in the
             # output and sliced off or ignored by combine.
+            if fp8_lhs_rows is not None and pad_rows:
+                fp8_lhs_rows = tuple(
+                    F.pad(t, (0, 0, 0, pad_rows)) for t in fp8_lhs_rows
+                )
             out = self._fp8_experts_forward(
                 x_bf16,
                 w1_EKN,
@@ -744,6 +751,7 @@ class TpuGroupedExperts(GroupedExperts):
                 w3_EKN,
                 num_tokens_per_expert_E,
                 row_scale_R=row_scale_R,
+                fp8_lhs_rows=fp8_lhs_rows,
                 fp8_combine=fp8_combine,
             )
             if fp8_combine is not None:
@@ -808,13 +816,15 @@ class TpuGroupedExperts(GroupedExperts):
         w3_EKN: torch.Tensor,
         num_tokens_per_expert_E: torch.Tensor,
         row_scale_R: torch.Tensor | None = None,
+        fp8_lhs_rows: tuple[torch.Tensor, torch.Tensor] | None = None,
         fp8_combine: RoeFusedCombine | None = None,
     ) -> torch.Tensor:
         """SwiGLU experts with every GEMM on FP8 operands (BF16 in and out).
 
         ``row_scale_R`` multiplies each hidden row (in FP32, before its FP8
-        quantization) ahead of W2, as the BF16 path does. ``fp8_combine``:
-        see ``forward``.
+        quantization) ahead of W2, as the BF16 path does. ``fp8_lhs_rows``
+        (packed e4m3 rows and their scales) replaces quantizing ``x_RD``.
+        ``fp8_combine``: see ``forward``.
         """
         # Imported lazily: the FP8 kernels pull in tokamax and register custom
         # ops, which costs host memory in every process that imports this
@@ -840,6 +850,7 @@ class TpuGroupedExperts(GroupedExperts):
             rhs_q=w13_q,
             rhs_scale=w13_scale,
             use_gmm_v2=self.fp8_use_gmm_v2,
+            lhs_rows=fp8_lhs_rows,
         )
         fwd_tiling, dlhs_tiling, drhs_tiling = self.fp8_w2_tilings
         w2_q, w2_scale = self._prequantized("fp8_w2")

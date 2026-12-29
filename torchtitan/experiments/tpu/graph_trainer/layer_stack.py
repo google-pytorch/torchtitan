@@ -48,7 +48,6 @@ import dataclasses
 import functools
 import inspect
 import logging
-import os
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -376,12 +375,19 @@ def _find_pipeline_routed_experts(
     dispatcher = getattr(routed, "token_dispatcher", None)
     if dispatcher is None or getattr(dispatcher, "ep_mesh", None) is None:
         return None
-    # Staged combine helpers do not attach chunked-overflow tail weights.
+    # Staged combine helpers do not attach chunked-overflow tail weights, except
+    # pure-SC/TC mode 3 when the routed experts run the unified chunked TC stage.
     if (
         getattr(dispatcher, "ep_overflow_mode", None) == "chunked"
         and getattr(dispatcher, "ep_capacity_factor", None) is not None
     ):
-        return None
+        supports_chunked_tc = (
+            pure_sc_tc
+            and callable(getattr(routed, "supports_chunked_pure_tc_stage", None))
+            and routed.supports_chunked_pure_tc_stage(h)
+        )
+        if not supports_chunked_tc:
+            return None
     if pure_sc_tc:
         resolve = getattr(dispatcher, "resolve_ep_transport", None)
         if (
@@ -398,6 +404,9 @@ def _prepare_moe_pipeline(
     h: torch.Tensor,
     args: tuple[Any, ...],
     kwargs: dict[str, Any] | None = None,
+    *,
+    pipeline_mode: int,
+    pipeline_barriers: int = 0,
 ) -> _MoePipelinePlan | None:
     """Build a model-agnostic 2-microbatch MoE pipeline plan if enabled and eligible.
 
@@ -405,13 +414,11 @@ def _prepare_moe_pipeline(
     the hidden state. A ``padding_mask`` among them does not turn the pipeline
     off: each microbatch gets its own part of it. Context parallelism's
     ``full_positions`` / ``full_segment_ids`` do (Qwen3.5 passes them).
+    ``pipeline_mode`` and ``pipeline_barriers`` are ``compile.scan_moe_pipeline``
+    and ``compile.scan_moe_pipeline_barriers``.
     """
-    pipeline_mode = int(os.environ.get("TT_SCAN_MOE_PIPELINE", "0"))
     if pipeline_mode < 1:
         return None
-    pipeline_barriers = int(
-        os.environ.get("TT_SCAN_MOE_PIPELINE_BARRIERS", "0")
-    )
     pure_sc_tc = pipeline_mode == 3
     subchunks = 2 if pipeline_mode == 2 else 1
 
@@ -1566,6 +1573,8 @@ class LayerStack:
         layers: nn.ModuleDict,
         holder: LayerStackHolder,
         expert_holder: LayerStackHolder | None = None,
+        moe_pipeline: int = 0,
+        moe_pipeline_barriers: int = 0,
     ):
         # All of `model.layers`, or one segment of it, keyed as in the model.
         self.layers = layers
@@ -1573,6 +1582,10 @@ class LayerStack:
         # routed-expert stacks go on (see `EXPERT_STACK_ATTR`).
         self.holder = holder
         self.expert_holder = expert_holder
+        # `compile.scan_moe_pipeline` and `compile.scan_moe_pipeline_barriers`;
+        # see `_prepare_moe_pipeline`.
+        self.moe_pipeline = moe_pipeline
+        self.moe_pipeline_barriers = moe_pipeline_barriers
         self.n_layers = len(layers)
         # Per-layer parameter FQNs relative to a layer, e.g. "attention.wq.weight"
         # (of position 0 when the layers repeat with a period > 1).
@@ -1630,7 +1643,9 @@ class LayerStack:
         flat = drop_i32.reshape(-1, 4)
         self._last_ep_drop_stats_L2 = flat[:, :2]
         self._last_ep_received_L = flat[:, 3]
-        if any(overflow_mask):
+        if overflow_mask and all(overflow_mask):
+            self._last_ep_overflow_L = flat[:, 2]
+        elif any(overflow_mask):
             per_row = drop_i32.reshape(self.n_rows, len(overflow_mask), 4)
             idx = [i for i, is_chunked in enumerate(overflow_mask) if is_chunked]
             self._last_ep_overflow_L = per_row[:, idx, 2].reshape(-1)
@@ -1707,7 +1722,7 @@ class LayerStack:
             # mismatching layer and points to `scan_segment_lengths`.
             check_layers_are_stackable(self.layers, period=1)
         self.period = period
-        if int(os.environ.get("TT_SCAN_MOE_PIPELINE", "0")) >= 1:
+        if self.moe_pipeline >= 1:
             # Trace-time TpuRoutedExperts interception sets and restores a
             # module-level slot symmetrically inside checkpointed scan bodies.
             torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
@@ -1915,7 +1930,14 @@ class LayerStack:
         for position, name, key in self.entries:
             by_position.setdefault(position, []).append((name, key))
         save_outputs = use_scan and LAYER_OUTPUT in save_regions
-        moe_pipeline_plan = _prepare_moe_pipeline(templates, h, args, kwargs)
+        moe_pipeline_plan = _prepare_moe_pipeline(
+            templates,
+            h,
+            args,
+            kwargs,
+            pipeline_mode=self.moe_pipeline,
+            pipeline_barriers=self.moe_pipeline_barriers,
+        )
         load_stat_paths_by_pos = [_ep_load_stat_paths(t) for t in templates]
         drop_stat_paths_by_pos = [_ep_drop_stat_paths(t) for t in templates]
         drop_overflow_mask = [
@@ -2505,7 +2527,14 @@ class LayerStack:
                 f"flattened stacks with no layer name: {sorted(unmatched)}"
             )
 
-        moe_pipeline_plan = _prepare_moe_pipeline([template], h, args, kwargs)
+        moe_pipeline_plan = _prepare_moe_pipeline(
+            [template],
+            h,
+            args,
+            kwargs,
+            pipeline_mode=self.moe_pipeline,
+            pipeline_barriers=self.moe_pipeline_barriers,
+        )
         load_stat_paths = _ep_load_stat_paths(template)
         drop_stat_paths = _ep_drop_stat_paths(template)
         drop_overflow_mask = _ep_drop_overflow_mask(template)
@@ -2897,6 +2926,8 @@ def _apply_stacked_layers(
     save_regions: tuple[str, ...] = (),
     segment_lengths: tuple[int, ...] = (),
     deferred_grad_reduce: tuple[str, ...] = (),
+    moe_pipeline: int = 0,
+    moe_pipeline_barriers: int = 0,
 ) -> None:
     """Stack the decoder layers' weights, and with ``use_scan`` run them as one.
 
@@ -2990,7 +3021,13 @@ def _apply_stacked_layers(
         holder = LayerStackHolder()
         setattr(model, STACK_ATTR + suffix, holder)
         expert_holder = LayerStackHolder()
-        stack = LayerStack(layers, holder, expert_holder)
+        stack = LayerStack(
+            layers,
+            holder,
+            expert_holder,
+            moe_pipeline=moe_pipeline,
+            moe_pipeline_barriers=moe_pipeline_barriers,
+        )
         stack.unregister_and_allocate()
         if LAYER_OUTPUT in save_regions and stack.period == 1:
             raise ValueError(
@@ -3049,6 +3086,8 @@ def _stacked_model_class(
     save_regions: tuple[str, ...] = (),
     segment_lengths: tuple[int, ...] = (),
     deferred_grad_reduce: tuple[str, ...] = (),
+    moe_pipeline: int = 0,
+    moe_pipeline_barriers: int = 0,
 ) -> type:
     """Build the ``Stacked<Model>`` subclass that stacks itself on construction.
 
@@ -3057,7 +3096,8 @@ def _stacked_model_class(
     do anything. Its ``__init__`` builds the model as usual and then stacks it.
 
     One class per (config class, ``use_scan``, ``save_regions``,
-    ``segment_lengths``, ``deferred_grad_reduce``), cached.
+    ``segment_lengths``, ``deferred_grad_reduce``, ``moe_pipeline``,
+    ``moe_pipeline_barriers``), cached.
     """
     base = tpu_model_class(config_cls)
 
@@ -3069,6 +3109,8 @@ def _stacked_model_class(
             save_regions=save_regions,
             segment_lengths=segment_lengths,
             deferred_grad_reduce=deferred_grad_reduce,
+            moe_pipeline=moe_pipeline,
+            moe_pipeline_barriers=moe_pipeline_barriers,
         )
 
     def parallelize(self, **kwargs):
@@ -3128,6 +3170,8 @@ def with_tpu_stacked_layers(
     save_regions: tuple[str, ...] = (),
     segment_lengths: tuple[int, ...] = (),
     deferred_grad_reduce: tuple[str, ...] = (),
+    moe_pipeline: int = 0,
+    moe_pipeline_barriers: int = 0,
 ) -> Decoder.Config:
     """Put ``model_config`` on a model that arrives already stacked.
 
@@ -3145,6 +3189,8 @@ def with_tpu_stacked_layers(
     ``deferred_grad_reduce`` names per-layer parameters whose gradient
     reduce-scatter moves to the next backward scan step; see
     ``LayerStack._defer_grad_reduce``.
+    ``moe_pipeline`` and ``moe_pipeline_barriers`` are
+    ``compile.scan_moe_pipeline`` and ``compile.scan_moe_pipeline_barriers``.
 
     Builds on :func:`tpu_model_class`, and has to be applied in the same place
     and for the same reasons; see its docstring.
@@ -3157,5 +3203,7 @@ def with_tpu_stacked_layers(
             save_regions,
             segment_lengths,
             deferred_grad_reduce,
+            moe_pipeline,
+            moe_pipeline_barriers,
         ).Config,
     )

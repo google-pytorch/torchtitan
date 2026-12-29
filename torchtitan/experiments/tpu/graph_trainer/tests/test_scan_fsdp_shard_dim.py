@@ -220,7 +220,7 @@ class TestShardDimPicker(unittest.TestCase):
         )
 
     def test_native_reduce_scatter_dim_routing_and_alignment_fallback(self):
-        # Under TT_SCAN_NATIVE_AG_DIM=1, aligned 3D TPU tensors scatter directly
+        # Under scan_native_all_gather_dim, aligned 3D TPU tensors scatter directly
         # via torch.ops.tpu._reduce_scatter_dim, while unaligned shards fall
         # back to movedim + _orig_reduce_scatter_single.
         native_calls = []
@@ -265,8 +265,8 @@ class TestShardDimPicker(unittest.TestCase):
             )
         )
         with (
-            unittest.mock.patch.dict(
-                scan_fsdp.os.environ, {"TT_SCAN_NATIVE_AG_DIM": "1"}
+            unittest.mock.patch.object(
+                scan_fsdp, "_native_all_gather_dim", True
             ),
             unittest.mock.patch.object(
                 scan_fsdp, "_resolve_tpu_group", return_value=(4, "g0")

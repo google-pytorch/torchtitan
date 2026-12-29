@@ -32,6 +32,7 @@ from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExpertsConverter,
 )
 from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
+from torchtitan.experiments.tpu.components.packed_sdpa import use_packed_document_sdpa
 from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INDEXER_MASK,
 )
@@ -150,7 +151,10 @@ def deepseek_v3_debugmodel() -> TPUTrainerConfig:
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       metrics=MetricsProcessor.Config(log_freq=1),
-      model=model_registry("debugmodel", attn_backend="sdpa"),
+      # No Splash patch: the SDPA itself must mask the packed documents.
+      model=use_packed_document_sdpa(
+          model_registry("debugmodel", attn_backend="sdpa")
+      ),
       dataloader=c4_test_dataloader(),
       optim=Optim.Config(
           optimizer=default_adamw(lr=8e-4, implementation="foreach"),
@@ -825,14 +829,9 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024() -> (
       _BF16_EXPERT_AG_UNDER_ATTN_MIN_BYTES
   )
   config.compile.max_async_overlap = True
-  config.env_vars = tpu_flags.merge_flags(
-      config.env_vars,
-      {
-          "TT_SCAN_MOE_PIPELINE": "3",
-          "TT_SCAN_MOE_PIPELINE_BARRIERS": "2",
-          "TT_SCAN_NATIVE_AG_DIM": "1",
-      },
-  )
+  config.compile.scan_moe_pipeline = 3
+  config.compile.scan_moe_pipeline_barriers = 2
+  config.compile.scan_native_all_gather_dim = True
   config.libtpu_init_flags = tpu_flags.merge_flags(
       config.libtpu_init_flags,
       xla_tpu_sparse_core_reduce_scatter_latency_multiplier=6,

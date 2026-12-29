@@ -1,8 +1,16 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-# All rights reserved.
+# Copyright 2026 Google LLC
 #
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """The forward weight prefetch pass on a real traced scan step.
 
@@ -51,6 +59,7 @@ _AG = torch.ops._c10d_functional.all_gather_into_tensor.default
 _MM = torch.ops.aten.mm.default
 _SCAN = torch.ops.higher_order.scan
 _ADD = torch.ops.aten.add.Tensor
+_SUM = torch.ops.aten.sum.default
 _LAYERS = 4
 _DIM = 8
 
@@ -216,6 +225,27 @@ class ScanForwardWeightPrefetchTest(absltest.TestCase):
     for a, e in zip(actual, expected, strict=True):
       torch.testing.assert_close(a, e, rtol=0, atol=0)
 
+  def test_a_stack_whose_row_has_another_reader_is_passed_once(self):
+    # Another reader of a gathered row must read it from the stack, so the
+    # stack is not passed in both xs and additional_inputs.
+    traced, (h, ws), fwd = _trace()
+    body_gm, placeholders = _body(fwd)
+    row_of_first = placeholders[len(fwd.args[1])]
+    with body_gm.graph.inserting_after(placeholders[-1]):
+      reader = body_gm.graph.call_function(_SUM, (row_of_first,))
+    reader.meta = {"val": row_of_first.meta["val"].sum()}
+    body_gm.recompile()
+    expected = run_traced(traced)(h, ws)
+
+    apply_scan_forward_weight_prefetch(traced.gm)
+
+    xs, additional = fwd.args[2:4]
+    self.assertFalse(set(xs) & set(additional))
+    self.assertNotIn(reader.args[0], _body(fwd)[1])
+    actual = run_traced(traced)(h, ws)
+    for a, e in zip(actual, expected, strict=True):
+      torch.testing.assert_close(a, e, rtol=0, atol=0)
+
   def test_gradients_are_unchanged(self):
     traced, (h, ws), _ = _trace()
     expected = run_traced(traced)(h, ws)
@@ -262,6 +292,25 @@ class ScanForwardWeightPrefetchTest(absltest.TestCase):
     actual = run_traced(traced)(h, ws)
     for a, e in zip(actual, expected, strict=True):
       torch.testing.assert_close(a, e, rtol=0, atol=0)
+
+  def test_skips_a_body_shared_by_two_scans(self):
+    # New carries for one scan only would leave the other scan passing too
+    # few inputs to the shared body.
+    traced, _, fwd = _trace()
+    with traced.gm.graph.inserting_after(fwd):
+      twin = traced.gm.graph.node_copy(fwd)
+    body_gm, placeholders = _body(fwd)
+    n_init = len(fwd.args[1])
+
+    with self.assertRaisesRegex(ValueError, "no forward scan"):
+      apply_scan_forward_weight_prefetch(traced.gm)
+
+    for scan in (fwd, twin):
+      self.assertLen(scan.args[1], n_init)
+    self.assertEqual(body_gm.graph.find_nodes(op="placeholder"), placeholders)
+    self.assertLen(
+        body_gm.graph.find_nodes(op="call_function", target=_AG), 3
+    )
 
   def test_raises_without_a_weight_gather(self):
     traced, _, _ = _trace(sharded=False)

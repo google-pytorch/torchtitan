@@ -326,6 +326,33 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
             loss.per_query_sum(score, q, k, scale, allowed, topk_mask),
         )
 
+  def test_kl_bf16_with_fp32_topk_lse_computes_fp32_logits(self):
+    # The MLA Splash kernel computes topk_lse from FP32-accumulated logits.
+    # IndexerLoss._chunk_sum must widen BF16 q/k to FP32 before einsum so
+    # (logits - lse).exp() does not drift from the FP32 partition function.
+    batch, seq_len, heads, head_dim = 1, 3 * self.topk, 4, 192
+    scale = head_dim ** -0.5
+    allowed = allowed_keys(seq_len, None, torch.device("cpu"))
+    score = torch.randn(batch, seq_len, seq_len)
+    topk_mask = self.attention.indexer.topk_mask(score, allowed)
+    q = (torch.randn(batch, seq_len, heads, head_dim) * 1.5).bfloat16()
+    k = (torch.randn(batch, seq_len, heads, head_dim) * 1.5).bfloat16()
+    fp32_logits = (
+        torch.einsum("bthd,bshd->bhts", q.float(), k.float()) * scale
+    )
+    topk_lse = fp32_logits.masked_fill(
+        ~topk_mask[:, None], float("-inf")
+    ).logsumexp(-1)
+    loss = IndexerLoss(IndexerLoss.Config(coeff=1.0, sparse=True))
+    got = loss.per_query_sum(
+        score, q, k, scale, allowed, topk_mask, topk_lse[:, :, None]
+    )
+    want = loss.per_query_sum(
+        score, q.float(), k.float(), scale, allowed, topk_mask,
+        topk_lse[:, :, None],
+    )
+    torch.testing.assert_close(got, want, atol=1e-4, rtol=1e-4)
+
   def test_indexer_loss_trains_only_the_indexer(self):
     seq_len = 3 * self.topk
     AuxLoss.set_step_denominator(torch.tensor(float(seq_len)))

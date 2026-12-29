@@ -376,7 +376,7 @@ class TracedResult:
         TODO: graph_trainer does not trace optimizers yet, so optimizer state
         tensors are not counted here. When optimizer tracing is enabled, they
         should be included since their addresses are also stable across steps,
-        avoiding cudagraph re-copying them every step.
+        avoiding CUDA graph re-copying them every step.
         """
         num_state = len(self.state_fqns) + len(self.graph_state.mappings)
         return sum(
@@ -409,12 +409,6 @@ def minimal_fx_tracer(
     *,
     precompile_meshes: list[DeviceMesh] | None = None,
     graph_state: dict[str, torch.Tensor] | None = None,
-    prepare_inputs: Callable[[tuple[Any, ...], dict[str, Any]], None] | None = None,
-    prepare_call_inputs: Callable[
-        [tuple[Any, ...], dict[str, Any]],
-        tuple[tuple[Any, ...], dict[str, Any]] | None,
-    ]
-    | None = None,
     record_stack_traces: bool = True,
     _insert_runtime_asserts: bool = False,
 ) -> Callable[..., TracedResult]:
@@ -455,7 +449,7 @@ def minimal_fx_tracer(
     ``_insert_runtime_asserts`` opts into materializing the ShapeEnv's deferred
     runtime asserts (from ``mark_unbacked()`` bounds and ``torch._check()``
     calls) into the graph as ``_assert_scalar`` nodes. Off by default because
-    cudagraph capture does not evaluate these nodes, and downstream graph
+    CUDA graph capture does not evaluate these nodes, and downstream graph
     passes generally don't need them.
 
     ``record_stack_traces`` controls whether make_fx records Python stack traces
@@ -465,9 +459,6 @@ def minimal_fx_tracer(
     _check_optimizer_has_module(module, optimizer)
 
     def _trace_with_args(*args: Any, **kwargs: Any) -> TracedResult:
-        if prepare_inputs is not None:
-            prepare_inputs(args, kwargs)
-
         model_state, optim_state = extract_train_state(module, optimizer)
         state_fqns = list(model_state.keys())
         graph_state_t = graph_state or {}
@@ -570,10 +561,6 @@ def minimal_fx_tracer(
             user_args, user_kwargs = pytree.tree_unflatten(
                 list(user_flat), user_inputs_spec
             )
-            if prepare_call_inputs is not None:
-                prepared = prepare_call_inputs(user_args, user_kwargs)
-                if prepared is not None:
-                    user_args, user_kwargs = prepared
 
 # b/532628568 when torch_tpu wheel updated
             patch_engine_ctx = getattr(

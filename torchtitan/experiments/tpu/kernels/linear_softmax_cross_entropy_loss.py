@@ -24,34 +24,14 @@ applies the transform to each logits tile in-kernel (see that module's doc).
 
 import hashlib
 import inspect
+import logging
 
-# Workaround for https://github.com/openxla/tokamax/issues/240
-import jaxtyping
-
-# 1. Save the real decorator
-_real_jaxtyped = jaxtyping.jaxtyped
-
-
-# 2. Create a dummy pass-through
-def _dummy_jaxtyped(*args, **kwargs):
-  def decorator(f):
-    return f
-
-  if len(args) == 1 and callable(args[0]):
-    return args[0]
-  return decorator
-
-
-# 3. Swap the dummy in, import tokamax, and swap the real one back
-jaxtyping.jaxtyped = _dummy_jaxtyped
-import tokamax  # pylint: disable=g-import-not-at-top
-
-jaxtyping.jaxtyped = _real_jaxtyped
-
-import jax  # pylint: disable=g-import-not-at-top, g-bad-import-order
+import jax
+import tokamax
 import torch
 from torch_tpu._internal.pallas import pallas
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 
 def _has_logit_transform(soft_cap, output_multiplier) -> bool:
@@ -273,7 +253,10 @@ def _my_bwd(
   # Tokamax's backward API consumes its cotangent as a scalar. Whole-graph XLA
   # can fold that distinction away; an executable boundary preserves the
   # one-element shape, so normalize it explicitly before entering Tokamax.
-  dout = jax.numpy.reshape(dout, ())
+  # reduction="none" has one loss per row, so its cotangent is a (B,) vector,
+  # which Tokamax's backward (and the soft-cap copy) take as is.
+  if reduction != "none":
+    dout = jax.numpy.reshape(dout, ())
   if _has_logit_transform(soft_cap, output_multiplier):
     from torchtitan.experiments.tpu.kernels import linear_softmax_ce_softcap_kernel as softcap_kernel  # pylint: disable=g-import-not-at-top
 
@@ -335,6 +318,35 @@ def _my_bwd(
   return grad_x.astype(x.dtype), grad_w.astype(weights.dtype)
 
 
+def _fwd_block_sizes(
+    b_block_size: int,
+    h_block_size: int,
+    v_block_size: int,
+    fwd_block_sizes: tuple[int, int, int] | None = None,
+) -> tuple[int, int, int]:
+  """Forward (b, h, v) tiles: ``fwd_block_sizes`` or the given ones.
+
+  Setting them decouples the forward tiles from the backward ones, whose
+  sizing is driven by the larger backward VMEM footprint. Any batch tile
+  works: the forward writes an unpadded (B,) LSE residual (ragged last tile
+  masked), so the backward may re-tile it freely.
+  """
+  if fwd_block_sizes is None:
+    return b_block_size, h_block_size, v_block_size
+  try:
+    parts = tuple(int(p) for p in fwd_block_sizes)
+  except (TypeError, ValueError) as e:
+    raise ValueError(
+        f"fwd_block_sizes={fwd_block_sizes!r} must be three integers (b, h, v)"
+    ) from e
+  if len(parts) != 3 or min(parts) <= 0:
+    raise ValueError(
+        f"fwd_block_sizes={fwd_block_sizes!r} must be three positive integers"
+        " (b, h, v)"
+    )
+  return parts
+
+
 _loss_op_name_cache = {}
 
 
@@ -347,7 +359,16 @@ def _get_loss_op_names(
     v_block_size,
     soft_cap=None,
     output_multiplier=1.0,
+    fwd_block_sizes=None,
 ):
+  fwd_b, fwd_h, fwd_v = b_block_size, h_block_size, v_block_size
+  # The identity XLA reference ignores the tiles, so skip the knob there.
+  if implementation != "xla" or _has_logit_transform(
+      soft_cap, output_multiplier
+  ):
+    fwd_b, fwd_h, fwd_v = _fwd_block_sizes(
+        fwd_b, fwd_h, fwd_v, fwd_block_sizes
+    )
   cache_key = (
       reduction,
       implementation,
@@ -359,6 +380,9 @@ def _get_loss_op_names(
     # Only extend the key for a configured transform so the identity case keeps
     # its historical op names (and compilation-cache entries).
     cache_key = cache_key + (soft_cap, output_multiplier)
+  if (fwd_b, fwd_h, fwd_v) != (b_block_size, h_block_size, v_block_size):
+    # Likewise only extend the key when the forward tiles differ.
+    cache_key = cache_key + ("fwd", fwd_b, fwd_h, fwd_v)
   if cache_key in _loss_op_name_cache:
     return _loss_op_name_cache[cache_key]
 
@@ -376,9 +400,9 @@ def _get_loss_op_names(
         weights,
         reduction,
         implementation,
-        b_block_size,
-        h_block_size,
-        v_block_size,
+        fwd_b,
+        fwd_h,
+        fwd_v,
         soft_cap,
         output_multiplier,
     )
@@ -410,12 +434,18 @@ def _get_loss_op_names(
       mutates_args=(),
       schema="(Tensor x, Tensor labels, Tensor weights) -> (Tensor, Tensor)",
   )
-  torch_fwd_fn.register_fake(
-      lambda x, labels, weights: (
-          torch.empty(1, dtype=torch.float32, device=x.device),
-          torch.empty(x.shape[0], dtype=torch.float32, device=x.device),
-      )
-  )
+  @torch_fwd_fn.register_fake
+  def _fwd_fake(x, labels, weights):
+    # Tracing (e.g. GraphTrainer) uses these shapes instead of running the
+    # kernel, so they must match: reduction="none" gives one loss per token.
+    num_rows = x.shape[0]
+    if reduction == "none":
+      loss_shape = (num_rows,)  # one loss per token
+    else:
+      loss_shape = (1,)  # "sum" / "mean": a single loss value
+    loss = torch.empty(loss_shape, dtype=torch.float32, device=x.device)
+    lse = torch.empty((num_rows,), dtype=torch.float32, device=x.device)
+    return loss, lse
 
   torch_bwd_fn = torch.library.custom_op(
       f"pallas::{op_bwd_name}",
@@ -453,6 +483,7 @@ class TorchLinearLoss(torch.autograd.Function):
       v_block_size=2048,
       soft_cap=None,
       output_multiplier=1.0,
+      fwd_block_sizes=None,
   ):
     labels_int32 = labels.to(torch.int32)
 
@@ -464,6 +495,7 @@ class TorchLinearLoss(torch.autograd.Function):
         v_block_size,
         soft_cap,
         output_multiplier,
+        fwd_block_sizes,
     )
     torch_fwd_fn = getattr(torch.ops.pallas, fwd_name)
     loss, lse = torch_fwd_fn(x, labels_int32, weights)
@@ -475,6 +507,7 @@ class TorchLinearLoss(torch.autograd.Function):
     ctx.v_block_size = v_block_size
     ctx.soft_cap = soft_cap
     ctx.output_multiplier = output_multiplier
+    ctx.fwd_block_sizes = fwd_block_sizes
 
     return loss
 
@@ -495,11 +528,24 @@ class TorchLinearLoss(torch.autograd.Function):
         v_block_size,
         ctx.soft_cap,
         ctx.output_multiplier,
+        ctx.fwd_block_sizes,
     )
     torch_bwd_fn = getattr(torch.ops.pallas, bwd_name)
     grad_x, grad_w = torch_bwd_fn(grad_output, lse, x, labels, weights)
 
-    return grad_x, None, grad_w, None, None, None, None, None, None, None
+    return (
+        grad_x,
+        None,
+        grad_w,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
 
 
 def linear_softmax_cross_entropy_loss(
@@ -513,6 +559,7 @@ def linear_softmax_cross_entropy_loss(
     v_block_size: int = 2048,
     soft_cap: float | None = None,
     output_multiplier: float = 1.0,
+    fwd_block_sizes: tuple[int, int, int] | None = None,
 ) -> torch.Tensor:
   """Linear Softmax Cross-Entropy Loss.
 
@@ -522,8 +569,9 @@ def linear_softmax_cross_entropy_loss(
       labels: The ground truth labels index in the dimension of (B,).
       weights: The linear projection weight matrix in the dimension of (H, V)
         where V is the dimension of the output logits aka vocabulary size.
-      reduction: The reduction method for the cross entropy loss. Can be set to
-        "sum" or "mean" explicitly.
+      reduction: The reduction method for the cross entropy loss: "sum",
+        "mean", or "none" for one loss per row (shape (B,)), whose backward
+        takes a per-row cotangent.
       implementation: By default "None" will be used to pick the best available
         backend. Can be set to "xla" or "mosaic_tpu" explicitly.
       b_block_size: Block size for batch dimension.
@@ -534,6 +582,10 @@ def linear_softmax_cross_entropy_loss(
         Glimmer's ``SoftCappedLinear``). ``None`` leaves the logits uncapped.
       output_multiplier: Multiplier on the logits (applied before the cap).
         ``1.0`` together with ``soft_cap=None`` is the unchanged Tokamax path.
+      fwd_block_sizes: Optional forward-only ``(b, h, v)`` tiles. ``None``
+        uses ``b/h/v_block_size`` for both passes; otherwise the forward uses
+        these and the backward keeps ``b/h/v_block_size``. Ignored by the
+        identity ``"xla"`` reference, which does not tile.
 
   Returns:
       The Cross-Entropy loss.
@@ -560,4 +612,5 @@ def linear_softmax_cross_entropy_loss(
       v_block_size,
       soft_cap,
       output_multiplier,
+      fwd_block_sizes,
   )

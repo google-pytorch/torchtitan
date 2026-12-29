@@ -502,7 +502,7 @@ def _bytes(tensor: jt.Array | jax.ShapeDtypeStruct) -> int:
 
 def linear_softmax_cross_entropy_loss_fwd_cost_estimate(
     x: Real[Array, "B H"] | jax.ShapeDtypeStruct,
-    labels: Integer[Array, "B"] | jax.ShapeDtypeStruct,
+    labels: Integer[Array, "B"] | jax.ShapeDtypeStruct,  # noqa: F821
     w: Real[Array, "H V"] | jax.ShapeDtypeStruct,
     out_type: Sequence[jax.ShapeDtypeStruct] | None = None,
 ) -> pl.CostEstimate:
@@ -581,11 +581,11 @@ def linear_softmax_cross_entropy_loss_fwd_cost_estimate(
 
 
 def linear_softmax_cross_entropy_loss_bwd_cost_estimate(
-    dout: Real[Array, ""] | Real[Array, "B"] | jax.ShapeDtypeStruct,
+    dout: Real[Array, ""] | Real[Array, "B"] | jax.ShapeDtypeStruct,  # noqa: F821
     x: Real[Array, "B H"] | jax.ShapeDtypeStruct,
-    labels: Integer[Array, "B"] | jax.ShapeDtypeStruct,
+    labels: Integer[Array, "B"] | jax.ShapeDtypeStruct,  # noqa: F821
     w: Real[Array, "H V"] | jax.ShapeDtypeStruct,
-    lse: Real[Array, "B"] | jax.ShapeDtypeStruct,
+    lse: Real[Array, "B"] | jax.ShapeDtypeStruct,  # noqa: F821
     out_type: Sequence[jax.ShapeDtypeStruct] | None = None,
 ) -> pl.CostEstimate:
   """Calculates the theoretical hardware cost estimate for the backward pass kernel.
@@ -686,7 +686,7 @@ def linear_softmax_cross_entropy_loss_forward_pallas_kernel(
     v_block_size: int,
     soft_cap: float | None = None,
     output_multiplier: float = 1.0,
-) -> tuple[Real[Scalar, ""] | Real[Array, "B"], Real[Array, "B"]]:
+) -> tuple[Real[Scalar, ""] | Real[Array, "B"], Real[Array, "B"]]:  # noqa: F821
   """Pallas kernel for the forward pass of Linear Softmax Cross-Entropy Loss.
 
   This kernel uses a block-wise algorithm on all B, H and V dimensions. The B
@@ -776,6 +776,7 @@ def linear_softmax_cross_entropy_loss_forward_pallas_kernel(
       xw_tiled_ref,
   ):
     def fwd_pipeline(
+        step: pltpu.PipelineStep,
         x_ref,
         labels_ref,
         w_ref,
@@ -783,10 +784,7 @@ def linear_softmax_cross_entropy_loss_forward_pallas_kernel(
         lse_ref,
         xw_tiled,
     ):
-      b_index, v_index, h_index = (pl.program_id(i) for i in range(3))
-      num_b_blocks, num_v_blocks, num_h_blocks = (
-          pl.num_programs(i) for i in range(3)
-      )
+      b_index, v_index, h_index = step.index
 
       # xw_tiled += x_ref @ w_ref
       calculate_xw_tiled(
@@ -907,6 +905,7 @@ def linear_softmax_cross_entropy_loss_forward_pallas_kernel(
             pltpu.ARBITRARY,
             pltpu.ARBITRARY,
         ),
+        _explicit_indices=True,
     )(
         x_hbm_ref,
         labels_hbm_ref,
@@ -939,7 +938,7 @@ def linear_softmax_cross_entropy_loss_forward_pallas_kernel(
 )
 def linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
     x: Real[Array, "B H"],
-    labels: Integer[Array, "B"],
+    labels: Integer[Array, "B"],  # noqa: F821
     w: Real[Array, "H V"],
     *,
     b_block_size: int = 1024,
@@ -949,7 +948,7 @@ def linear_softmax_cross_entropy_loss_fwd_pallas_mosaic_tpu(
     preferred_element_type: jnp.dtype = jnp.float32,  # pyrefly: ignore[bad-function-definition]
     soft_cap: float | None = None,
     output_multiplier: float = 1.0,
-) -> tuple[Real[Scalar, ""] | Real[Array, "B"], Real[Array, "B"]]:
+) -> tuple[Real[Scalar, ""] | Real[Array, "B"], Real[Array, "B"]]:  # noqa: F821
   """The pallas kernel implementation of linear softmax cross-entropy loss.
 
   This implementation is chunking the x, labels and w in all B, H and V
@@ -1143,6 +1142,7 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
     c_index = jax.lax.axis_index("core")
 
     def bwd_pipeline(
+        step: pltpu.PipelineStep,
         dout_ref,
         x_ref,
         labels_ref,
@@ -1159,7 +1159,7 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
         x_write_sem,
         w_write_sem,
     ):
-      b_index, v_step, h_index = (pl.program_id(i) for i in range(3))
+      b_index, v_step, h_index = step.index
       global_v = c_index * num_v_blocks_per_core + v_step
       v_vm1 = jnp.maximum(0, v_step - 1)
       global_v_vm1 = c_index * num_v_blocks_per_core + v_vm1
@@ -1507,6 +1507,7 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
             pl.BlockSpec(memory_space=pltpu.HBM),  # x_grad
             pl.BlockSpec(memory_space=pltpu.HBM),  # w_grad
         ],
+        _explicit_indices=True,
     )(
         dout_hbm_ref,
         x_hbm_ref,
@@ -1549,10 +1550,10 @@ def linear_softmax_cross_entropy_loss_backward_pallas_kernel(
     ],
 )
 def linear_softmax_cross_entropy_loss_bwd_pallas_mosaic_tpu(
-    dout: Real[Array, ""] | Real[Array, "B"],
-    lse: Real[Array, "B"],
+    dout: Real[Array, ""] | Real[Array, "B"],  # noqa: F821
+    lse: Real[Array, "B"],  # noqa: F821
     x: Real[Array, "B H"],
-    labels: Integer[Array, "B"],
+    labels: Integer[Array, "B"],  # noqa: F821
     w: Real[Array, "H V"],
     *,
     b_block_size: int = 1024,

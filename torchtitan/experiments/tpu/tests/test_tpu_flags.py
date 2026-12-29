@@ -3,9 +3,8 @@
 import dataclasses
 
 from absl.testing import absltest
-import tyro
 
-from torchtitan.config.manager import custom_registry
+from torchtitan.experiments.tpu import config_manager
 from torchtitan.experiments.tpu import tpu_flags
 
 
@@ -199,7 +198,7 @@ class ExtraFlagsTest(absltest.TestCase):
 
 
 class FlagMapCommandLineTest(absltest.TestCase):
-  """The tyro rule that lets one string set any flag, whatever the default."""
+  """The parser that lets one string set any flag, whatever the default."""
 
   @dataclasses.dataclass
   class _Config:
@@ -208,11 +207,8 @@ class FlagMapCommandLineTest(absltest.TestCase):
     )
 
   def _parse(self, default: dict[str, str], *args: str) -> dict[str, str]:
-    config = tyro.cli(
-        self._Config,
-        args=list(args),
-        default=self._Config(tpu_flags.FlagMap(default)),
-        registry=custom_registry,
+    config = config_manager.apply_cli_overrides(
+        self._Config(tpu_flags.FlagMap(default)), list(args)
     )
     return dict(config.libtpu_init_flags)
 
@@ -319,6 +315,25 @@ class ReplacingTheDeclaredSetTest(absltest.TestCase):
     tpu_flags.apply_init_flags(config, environ=environ)
 
     self.assertEqual(environ["LIBTPU_INIT_ARGS"], "--xla_tpu_dvfs_p_state=5")
+
+
+class EnvVarsTest(absltest.TestCase):
+  """``config.env_vars`` applies defaults at launch without clobbering caller env."""
+
+  def test_env_vars_setdefault_and_skip_remove(self) -> None:
+    config = _FakeConfig()
+    config.env_vars = tpu_flags.FlagMap({
+        "TT_TEST_A": "1",
+        "TT_TEST_B": "from_config",
+        "TT_TEST_DROP": tpu_flags.REMOVE,
+    })
+    environ = {"TT_TEST_B": "from_caller"}
+
+    tpu_flags.apply_init_flags(config, environ=environ)
+
+    self.assertEqual(environ["TT_TEST_A"], "1")
+    self.assertEqual(environ["TT_TEST_B"], "from_caller")
+    self.assertNotIn("TT_TEST_DROP", environ)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # Model config transforms
 
-A model config transform rewrites a complete model config tree. `model_registry`
+A model config transform rewrites a complete model config tree. `build_model_config`
 builds the base model before transforms run.
 
 Transforms are one supported way to build and maintain configs. They are
@@ -20,28 +20,73 @@ config = apply_transforms(
 )
 ```
 
+Common attention and feed-forward configs contain synchronous tensor-parallel
+projection roles by default. To overlap those collectives with their adjacent
+GEMMs, select the asynchronous implementations with a transform:
+
+```python
+config.parallelism.tensor_parallel_degree = 8
+config = apply_transforms(
+    config,
+    [
+        AsyncTensorParallelTransform(
+            enable_sequence_parallel=config.parallelism.enable_sequence_parallel
+        )
+    ],
+)
+```
+
+Without a TP mesh, the synchronous projection classes behave as ordinary
+linear modules.
+
+The async TP transform matches projection owner classes exactly. It converts
+`ColumnParallelLinear` and `RowParallelLinear`, but leaves arbitrary subclasses
+unchanged because replacing one with an async base class would discard its
+specialized forward behavior. `SharedExpertRowParallelLinear` is an explicit
+exception: async TP requires sequence parallelism, and in that mode its
+reduction is identical to `RowParallelLinear`, so it is safely converted to
+`AsyncRowParallelLinear`. With sequence parallelism disabled, constructing the
+async TP transform is an error before any conversion occurs.
+
 `apply_transforms` deep-copies the trainer config. It orders and applies the
 transforms, then validates the result. It returns the changed copy. The input
 config stays unchanged if a transform fails.
 
-Use `transform_model_config_` when there is no trainer config, such as with a bare
-`ModelSpec`. It rewrites the model config in place and returns the root. It does
-not copy or validate the config.
+Legacy `ModelConfigConverter` instances passed to `build_model_config` run before
+all model config transforms. In particular, apply quantization in
+`build_model_config` before applying `LoRATransform`; running a converter over a
+LoRA-transformed tree can replace an adapter config.
+
+NOTE: With quantization followed by LoRA, LoRA freezes the original weights,
+but the current quantized linear implementations still regenerate quantized
+weight operands on every forward or FSDP unshard. This is avoidable work for
+frozen weights. TODO: Cache their quantized operands across forwards.
+
+Synchronous tensor-parallel boundaries compose with quantization and LoRA.
+Their converters replace the projection computation while preserving its
+column- or row-parallel role. Async tensor parallelism does not yet support
+converted projections; it conflicts with `LoRATransform` and rejects
+quantized projection configs.
+
+Use `transform_model_config_` when there is no trainer config. It rewrites the
+model config in place and returns the root. It does not copy or validate the
+config.
 
 ```python
-spec = model_registry("0.6B", attn_backend="varlen")
-spec.model = transform_model_config_(spec.model, [LMHeadCastTransform()])
+model_config = build_model_config("0.6B", attn_backend="varlen")
+model_config = transform_model_config_(model_config, [LMHeadCastTransform()])
 ```
 
 ## What belongs here
 
-Use `model_registry` to select the base architecture, attention algorithm, and
+Use `build_model_config` to select the base architecture, attention algorithm, and
 attention metadata format. For example, FlexInnerAttention consumes a `BlockMask`,
 while VarlenInnerAttention consumes cumulative sequence offsets.
 
 Use a transform for options that replace or wrap configs in the built tree.
 Context parallelism, TP GEMM backends, MoE communication backends,
-quantization, and LoRA belong in transforms.
+quantization, and LoRA belong in transforms. Quantized modules, tensors, and
+kernels live in `torchtitan/quantization`.
 
 A CP transform specializes the selected attention for distributed execution.
 It may change input sharding and preprocessing, but it preserves the selected
@@ -51,6 +96,11 @@ attention algorithm and metadata format.
 
 This package may import other `torchtitan` packages. Those packages must not
 import this package. Recipes import and apply transforms.
+
+Model config builders temporarily violate this direction while they accept
+and apply the legacy `ModelConfigConverter` interface. This dependency will be
+removed when converters are
+replaced by `ModelConfigTransform`.
 
 Keep shared types outside this package. For example, `CPInnerAttention` lives
 with the attention code. Only the transform that installs it belongs here.

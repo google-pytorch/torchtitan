@@ -5,15 +5,20 @@
 # LICENSE file in the root directory of this source tree.
 
 import contextlib
-
+import logging
 import os as os
+from typing import cast
 
 import torch
 
-from torchtitan.config import ConfigManager, ParallelismConfig
+from torchtitan.config import ConfigLoader
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.observability import structured_logger as sl
-from torchtitan.tools.logging import init_logger, logger
+from torchtitan.observability.logging import init_logger
 from torchtitan.trainer import Trainer
+
+
+logger = logging.getLogger(__name__)
 
 
 def _maybe_enable_min_cost_redistribute(
@@ -56,15 +61,12 @@ def main() -> None:
         torchtitan.__version__,
     )
 
-    config_manager = ConfigManager()
-    config = config_manager.parse_args()
+    config = cast(Trainer.Config, ConfigLoader().load())
 
     # NOTE: internal meta tooling relies on source="training".
     sl.init_structured_logger(
         source="training",
-        # pyrefly: ignore [missing-attribute]
         output_dir=config.dump_folder,
-        # pyrefly: ignore [missing-attribute]
         enable=config.debug.enable_structured_logging,
     )
     sl.log_trace_instant("structured_logger_started")
@@ -80,18 +82,16 @@ def main() -> None:
                 config.parallelism,  # pyrefly: ignore [missing-attribute]
             )
 
-            trainer = config.build()  # pyrefly: ignore [missing-attribute]
+            trainer = config.build()
 
-            if (
-                config.checkpoint.create_seed_checkpoint  # pyrefly: ignore[missing-attribute]
-            ):
+            if config.create_seed_checkpoint:
                 assert (
                     int(os.environ["WORLD_SIZE"]) == 1
                 ), "Must create seed checkpoint using a single device, to disable sharding."
                 assert (
-                    config.checkpoint.enable  # pyrefly: ignore [missing-attribute]
-                ), "Must enable checkpointing when creating a seed checkpoint."
-                trainer.checkpointer.save(curr_step=0, last_step=True)
+                    config.checkpointer is not None
+                ), "Must configure checkpointer when creating a seed checkpoint."
+                trainer.engine.save_checkpoint(last_step=True)
                 logger.info("Created seed checkpoint")
             else:
                 trainer.train()

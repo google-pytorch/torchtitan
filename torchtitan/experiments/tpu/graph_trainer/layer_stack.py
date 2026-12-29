@@ -44,24 +44,44 @@ which is always before FSDP shards anything.
 """
 
 import contextlib
+import dataclasses
 import functools
-from collections.abc import Iterator
+import inspect
+import logging
+from collections.abc import Callable, Iterator
+from typing import Any
 
 import torch
 from torch import nn
-from torch._higher_order_ops.scan import scan
+from torch._higher_order_ops.scan import scan_op
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor.placement_types import _StridedShard
 from torch.func import functional_call
 
 from torchtitan.config import derive
+from torchtitan.experiments.tpu.components.token_dispatcher import (
+    TpuEpDispatchMetadata,
+    begin_routed_experts_capture,
+    end_routed_experts_capture,
+    TpuRoutedExperts,
+)
+from torchtitan.experiments.tpu.components.unflatten_shim import (
+    get_unflatten_seq_len,
+)
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
+    check_grad_reduce_deferrable,
+    gather_like,
     gather_slice,
+    gather_slice_deferred,
+    gathered_shape,
+    pending_grad,
     plan_stacked_gathers,
+    reduce_max_like,
     ScanFSDPSpec,
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
-    scan_body_remat_window,
+    scan_with_remat_policy,
 )
 from torchtitan.experiments.tpu.components.layer_loop import (
     model_subclass,
@@ -69,16 +89,867 @@ from torchtitan.experiments.tpu.components.layer_loop import (
     runs_layer_loop,
     TpuLayerLoop,
 )
+from torchtitan.experiments.tpu.components.remat_regions import (
+    annotate_region,
+    LAYER_OUTPUT,
+)
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.moe import MoE
 from torchtitan.protocols.module import Module
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
+
+def _can_emit_tpu_barrier(t: torch.Tensor) -> bool:
+    tpu_mod = getattr(torch, "tpu", None)
+    if tpu_mod is None or not hasattr(
+        getattr(tpu_mod, "ops", None), "optimization_barrier"
+    ):
+        return False
+    return (
+        isinstance(t, torch._subclasses.fake_tensor.FakeTensor)
+        or t.device.type == "tpu"
+    )
+
+
+class _PipelineBarrierFwd(torch.autograd.Function):
+    """Forward-only XLA optimization barrier tying phase tensors."""
+
+    @staticmethod
+    def forward(ctx, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        del ctx
+        if len(tensors) >= 2 and _can_emit_tpu_barrier(tensors[0]):
+            return tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
+        return tensors
+
+    @staticmethod
+    def backward(
+        ctx, *grads: torch.Tensor | None
+    ) -> tuple[torch.Tensor | None, ...]:
+        del ctx
+        return grads
+
+
+class _PipelineBarrierBidirectional(torch.autograd.Function):
+    """Forward + backward XLA optimization barrier tying mirrored pipeline phases."""
+
+    @staticmethod
+    def forward(ctx, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        del ctx
+        if len(tensors) >= 2 and _can_emit_tpu_barrier(tensors[0]):
+            return tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
+        return tensors
+
+    @staticmethod
+    def backward(
+        ctx, *grads: torch.Tensor | None
+    ) -> tuple[torch.Tensor | None, ...]:
+        del ctx
+        active_idx = [
+            i for i, g in enumerate(grads) if isinstance(g, torch.Tensor)
+        ]
+        if len(active_idx) >= 2 and _can_emit_tpu_barrier(grads[active_idx[0]]):
+            tied = list(
+                torch.tpu.ops.optimization_barrier(
+                    [grads[i] for i in active_idx]
+                )
+            )
+            out = list(grads)
+            for idx, val in zip(active_idx, tied):
+                out[idx] = val
+            return tuple(out)
+        return grads
+
+
+def _pipeline_barrier_tie(
+    mode: int, *tensors: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    if mode <= 0 or len(tensors) < 2:
+        return tensors
+    if mode == 1:
+        return _PipelineBarrierFwd.apply(*tensors)
+    return _PipelineBarrierBidirectional.apply(*tensors)
+
+
+class _PipelineBarrierWithCarrier(torch.autograd.Function):
+    """Pipeline barrier for quantized tokens and their gradient carrier.
+
+    Forward ties ``x_q``, ``x_scale`` and the rest of ``tensors`` (the
+    ``float8_e4m3fn``/FP32 token gathers are marked non-differentiable).
+    ``carrier`` is a storage-free gradient stand-in (the dispatch stage's
+    ``_EpGradReduceScatterCarrier``, or the routed carrier of the quantized
+    Ring-of-Experts gather): it passes through the forward untouched, since a
+    forward barrier would materialize it, and with ``mode >= 2`` its gradient
+    joins the mirrored backward barrier, so the backward collective or
+    gather-reduce it feeds stays in its stage. A carrier that does not
+    require grad stays that way (its passthrough is non-differentiable).
+    Gradients are not materialized: the token rows' would be FP8 zeros,
+    which torch_tpu cannot build, and the backward barrier ties only real
+    gradients.
+    """
+
+    @staticmethod
+    def forward(ctx, mode, carrier, *tensors):
+        ctx.mode = mode
+        ctx.set_materialize_grads(False)
+        if len(tensors) >= 2 and _can_emit_tpu_barrier(tensors[0]):
+            out = tuple(torch.tpu.ops.optimization_barrier(list(tensors)))
+        else:
+            out = tensors
+        carrier_out = carrier.view_as(carrier)
+        non_diff = [o for t, o in zip(tensors, out) if not t.requires_grad]
+        if not carrier.requires_grad:
+            non_diff.append(carrier_out)
+        if non_diff:
+            ctx.mark_non_differentiable(*non_diff)
+        return (carrier_out, *out)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        grads = list(grads)
+        if ctx.mode >= 2:
+            active_idx = [
+                i for i, g in enumerate(grads) if isinstance(g, torch.Tensor)
+            ]
+            if len(active_idx) >= 2 and _can_emit_tpu_barrier(
+                grads[active_idx[0]]
+            ):
+                tied = list(
+                    torch.tpu.ops.optimization_barrier(
+                        [grads[i] for i in active_idx]
+                    )
+                )
+                for idx, val in zip(active_idx, tied):
+                    grads[idx] = val
+        return (None, *grads)
+
+
+def _pipeline_barrier_tie_dispatch(
+    mode: int, x_all: Any, *rest: torch.Tensor
+) -> tuple[Any, ...]:
+    """`_pipeline_barrier_tie` for a dispatch stage's gathered tokens.
+
+    ``x_all`` is the BF16 all-gather output, or the quantized
+    ``(x_q, x_scale, carrier)`` tuple of ``ep_quantize_token_all_gather``.
+    """
+    if not isinstance(x_all, tuple):
+        return _pipeline_barrier_tie(mode, x_all, *rest)
+    if mode <= 0:
+        return (x_all, *rest)
+    x_q, x_scale, carrier = x_all
+    tied = _PipelineBarrierWithCarrier.apply(mode, carrier, x_q, x_scale, *rest)
+    return ((tied[1], tied[2], tied[0]), *tied[3:])
+
+
+def _pipeline_barrier_tie_routed(
+    mode: int, disp: tuple[Any, ...], *rest: torch.Tensor
+) -> tuple[Any, ...]:
+    """`_pipeline_barrier_tie` for an ``ep_dispatch_stage`` output.
+
+    ``disp`` is ``(routed, counts, metadata)``. The BF16 dispatch's routed
+    rows are tied as before. A quantized Ring-of-Experts dispatch
+    (``ep_quantize_token_all_gather``) instead returns a storage-free routed
+    carrier, and the experts read the ``float8_e4m3fn`` rows and their scales
+    from the metadata (``lhs_q_RD``/``lhs_scale_R``).
+    Tying the carrier would materialize it and leave the rows the GEMM reads
+    untied, so this ties the rows and scales, passes the carrier through, and
+    rebuilds the metadata around the tied rows. With ``mode >= 2`` the
+    carrier's gradient (the routed rows' BF16 ``dInput``) joins the backward
+    barrier, as the BF16 rows' gradient does.
+    """
+    if mode <= 0:
+        return (disp, *rest)
+    routed, *others = disp
+    meta = others[-1] if others else None
+    if not (
+        isinstance(meta, TpuEpDispatchMetadata) and meta.lhs_q_RD is not None
+    ):
+        routed, *rest = _pipeline_barrier_tie(mode, routed, *rest)
+        return ((routed, *others), *rest)
+    carrier, x_q, x_scale, *rest = _PipelineBarrierWithCarrier.apply(
+        mode, routed, meta.lhs_q_RD, meta.lhs_scale_R, *rest
+    )
+    meta = dataclasses.replace(meta, lhs_q_RD=x_q, lhs_scale_R=x_scale)
+    return ((carrier, *others[:-1], meta), *rest)
+
+
+@dataclasses.dataclass(frozen=True)
+class _MoePipelinePlan:
+    mode: int
+    barriers: int
+    pure_sc_tc: bool
+    subchunks: int
+    seq_len: int | None
+    routed_specs: tuple[tuple[str, nn.Module], ...]
+
+
+def _unwrap_forward_fn(module: nn.Module) -> Callable[..., Any] | None:
+    """Return the underlying ``forward`` function, skipping SimpleFSDP ``(*args, **kwargs)`` wrappers."""
+    for cls in type(module).__mro__:
+        fwd = cls.__dict__.get("forward")
+        if fwd is None:
+            continue
+        try:
+            params = list(inspect.signature(fwd).parameters.values())
+        except (TypeError, ValueError):
+            continue
+        # Skip `self` and wrapper forwards that only accept `*args, **kwargs`.
+        named = [
+            p
+            for p in params[1:]
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        ]
+        if named:
+            return fwd
+    return None
+
+
+def _find_pipeline_routed_experts(
+    template: nn.Module, h: torch.Tensor, *, pure_sc_tc: bool
+) -> tuple[str, nn.Module] | None:
+    """Locate the unique pipeline-capable ``TpuRoutedExperts`` inside a stock ``MoE``."""
+    from torchtitan.models.common.moe import (
+        MicrobatchWiseLoadBalanceLoss,
+        MoE,
+        MoELoadBalanceAuxLoss,
+    )
+
+    # Returning zeros from `routed.forward` in Phase 1 and adding `routed_out`
+    # after Phase 4 is exact only when the enclosing block adds `self.moe(...)`
+    # linearly to the residual stream. Gate off blocks that apply post-MoE
+    # transforms (e.g. DeepSeek-V4's `hc_post` or post-FFN norms).
+    if any(
+        getattr(template, attr, None) is not None
+        for attr in (
+            "hc_post",
+            "post_ffn_norm",
+            "post_feedforward_layernorm",
+            "post_moe_norm",
+        )
+    ):
+        return None
+
+    matches: list[tuple[str, nn.Module]] = []
+    for path, mod in template.named_modules():
+        if hasattr(mod, "ep_dispatch_stage") and hasattr(
+            mod, "token_dispatcher"
+        ):
+            matches.append((path, mod))
+    if len(matches) != 1:
+        return None
+    routed_path, routed = matches[0]
+    # Gate off subclasses that override `MoE.forward` (e.g. post-routed norms/projections).
+    parent_path = routed_path.rsplit(".", 1)[0] if "." in routed_path else ""
+    parent = template.get_submodule(parent_path) if parent_path else template
+    if not isinstance(parent, MoE) or _unwrap_forward_fn(parent) is not MoE.forward:
+        return None
+    # `MoE.Config.skip_padding_tokens` gives padded tokens a sentinel expert id
+    # and zeroes their rows around the routed experts inside `MoE.forward`;
+    # the pipelined stages run the routed experts outside of it and do
+    # neither. Without it a padding mask only changes the router's expert
+    # counts and aux loss, which the intercepted block forward computes.
+    if getattr(parent, "skip_padding_tokens", False):
+        return None
+    # Batch-wise load-balance aux loss does not commute across microbatches.
+    aux_loss = getattr(getattr(parent, "router", None), "aux_loss", None)
+    if isinstance(aux_loss, MicrobatchWiseLoadBalanceLoss) or (
+        isinstance(aux_loss, MoELoadBalanceAuxLoss)
+        and getattr(aux_loss, "type", None) == "batch_wise"
+    ):
+        return None
+    prefix = f"{routed_path}." if routed_path else ""
+    dispatcher = getattr(routed, "token_dispatcher", None)
+    if dispatcher is None or getattr(dispatcher, "ep_mesh", None) is None:
+        return None
+    # Staged combine helpers do not attach chunked-overflow tail weights, except
+    # pure-SC/TC mode 3 when the routed experts run the unified chunked TC stage.
+    if (
+        getattr(dispatcher, "ep_overflow_mode", None) == "chunked"
+        and getattr(dispatcher, "ep_capacity_factor", None) is not None
+    ):
+        supports_chunked_tc = (
+            pure_sc_tc
+            and callable(getattr(routed, "supports_chunked_pure_tc_stage", None))
+            and routed.supports_chunked_pure_tc_stage(h)
+        )
+        if not supports_chunked_tc:
+            return None
+    if pure_sc_tc:
+        resolve = getattr(dispatcher, "resolve_ep_transport", None)
+        if (
+            not hasattr(routed, "ep_dispatch_ag_stage")
+            or resolve is None
+            or resolve(h) != "ring_of_experts"
+        ):
+            return None
+    return prefix, routed
+
+
+def _prepare_moe_pipeline(
+    templates: list[nn.Module],
+    h: torch.Tensor,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any] | None = None,
+    *,
+    pipeline_mode: int,
+    pipeline_barriers: int = 0,
+) -> _MoePipelinePlan | None:
+    """Build a model-agnostic 2-microbatch MoE pipeline plan if enabled and eligible.
+
+    ``args`` and ``kwargs`` are the layers' positional and keyword inputs after
+    the hidden state. A ``padding_mask`` among them does not turn the pipeline
+    off: each microbatch gets its own part of it. Context parallelism's
+    ``full_positions`` / ``full_segment_ids`` do (Qwen3.5 passes them).
+    ``pipeline_mode`` and ``pipeline_barriers`` are ``compile.scan_moe_pipeline``
+    and ``compile.scan_moe_pipeline_barriers``.
+    """
+    if pipeline_mode < 1:
+        return None
+    pure_sc_tc = pipeline_mode == 3
+    subchunks = 2 if pipeline_mode == 2 else 1
+
+    if h.ndim not in (2, 3) or h.shape[0] == 0:
+        return None
+    if h.ndim == 2:
+        seq_len = get_unflatten_seq_len()
+        if seq_len is None or seq_len <= 0 or h.shape[0] % (2 * seq_len) != 0:
+            return None
+        if subchunks == 2 and (h.shape[0] < 4 or (h.shape[0] // 2) % 2 != 0):
+            return None
+    else:
+        divisor = 4 if subchunks == 2 else 2
+        if h.shape[0] % divisor != 0:
+            return None
+        seq_len = None
+
+    # Non-tensor args (e.g. BlockMask, VarlenMetadata, Mapping of attention
+    # masks) cannot be split by `_split_pipeline_arg`.
+    layer_inputs = (*args, *(kwargs or {}).values())
+    if any(
+        a is not None and not isinstance(a, torch.Tensor) for a in layer_inputs
+    ):
+        return None
+    # The CP inputs hold every CP rank's tokens, not this rank's, so
+    # `_split_pipeline_arg` would hand each microbatch all of them.
+    cp_inputs = ("full_positions", "full_segment_ids")
+    if any((kwargs or {}).get(name) is not None for name in cp_inputs):
+        return None
+
+    routed_specs: list[tuple[str, nn.Module]] = []
+    for t in templates:
+        spec = _find_pipeline_routed_experts(t, h, pure_sc_tc=pure_sc_tc)
+        if spec is None:
+            return None
+        routed_specs.append(spec)
+
+    logger.info(
+        "LayerStack: model-agnostic 2-Microbatch MoE Pipelining active "
+        "(mode=%d, barriers=%d, shape=%s, seq_len=%s, period=%d, subchunks=%d)",
+        pipeline_mode,
+        pipeline_barriers,
+        tuple(h.shape),
+        seq_len,
+        len(templates),
+        subchunks,
+    )
+    return _MoePipelinePlan(
+        mode=pipeline_mode,
+        barriers=pipeline_barriers,
+        pure_sc_tc=pure_sc_tc,
+        subchunks=subchunks,
+        seq_len=seq_len,
+        routed_specs=tuple(routed_specs),
+    )
+
+
+def _split_for_microbatches(
+    tensor: torch.Tensor, seq_len: int | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if seq_len is not None:
+        u = tensor.unflatten(0, (-1, 2, seq_len))
+        return u[:, 0].flatten(0, 1), u[:, 1].flatten(0, 1)
+    a, b = tensor.chunk(2, dim=0)
+    return a, b
+
+
+def _merge_microbatches(
+    h_a: torch.Tensor, h_b: torch.Tensor, seq_len: int | None
+) -> torch.Tensor:
+    if seq_len is not None:
+        return torch.stack(
+            [
+                h_a.unflatten(0, (-1, seq_len)),
+                h_b.unflatten(0, (-1, seq_len)),
+            ],
+            dim=1,
+        ).flatten(0, 2)
+    return torch.cat([h_a, h_b], dim=0)
+
+
+def _split_pipeline_arg(arg: Any, seq_len: int | None, leading_size: int):
+    if (
+        isinstance(arg, torch.Tensor)
+        and arg.ndim >= 1
+        and arg.shape[0] == leading_size
+    ):
+        return _split_for_microbatches(arg, seq_len)
+    return arg, arg
+
+
+def _inner_experts_params_for(
+    layer_params: dict[str, torch.Tensor], routed_prefix: str
+) -> dict[str, torch.Tensor]:
+    inner_prefix = f"{routed_prefix}inner_experts."
+    plen = len(inner_prefix)
+    return {
+        name[plen:]: val
+        for name, val in layer_params.items()
+        if name.startswith(inner_prefix)
+    }
+
+
+def _run_attn_route_intercept(
+    template: nn.Module,
+    layer_params: dict[str, torch.Tensor],
+    routed: nn.Module,
+    h_mb: torch.Tensor,
+    args_mb: list[Any],
+    kwargs_mb: dict[str, Any],
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Run unmodified block forward, intercepting ``routed.forward`` to capture its inputs."""
+    slot, prev = begin_routed_experts_capture(routed)
+    try:
+        base_mb = functional_call(
+            template, layer_params, (h_mb, *args_mb), kwargs_mb
+        )
+    finally:
+        end_routed_experts_capture(prev)
+    if slot[1] is None:
+        raise RuntimeError(
+            f"2-microbatch MoE pipelining expected {type(template).__name__} "
+            "to call its TpuRoutedExperts submodule during forward."
+        )
+    normed_mb, scores_mb, ids_mb, counts_mb = slot[1]
+    return base_mb, normed_mb, scores_mb, ids_mb, counts_mb
+
+
+def _ep_load_stat_paths(template: nn.Module) -> list[str]:
+    """Paths of the ``TpuRoutedExperts`` in ``template`` that record load."""
+    return [
+        path
+        for path, mod in template.named_modules()
+        if isinstance(mod, TpuRoutedExperts)
+        and mod.ep_load_stats_supported
+        and mod.collect_ep_load_stats
+    ]
+
+
+def _ep_drop_stat_paths(template: nn.Module) -> list[str]:
+    """Paths of the ``TpuRoutedExperts`` in ``template`` that record drops."""
+    return [
+        path
+        for path, mod in template.named_modules()
+        if isinstance(mod, TpuRoutedExperts)
+        and mod.ep_capacity_bounded
+        and mod.collect_ep_drop_stats
+    ]
+
+
+def _ep_drop_overflow_mask(template: nn.Module) -> list[bool]:
+    """For each recording drop-stat MoE in ``template``, whether it is chunked."""
+    return [
+        getattr(mod.token_dispatcher, "ep_overflow_mode", "drop") == "chunked"
+        for _, mod in template.named_modules()
+        if isinstance(mod, TpuRoutedExperts)
+        and mod.ep_capacity_bounded
+        and mod.collect_ep_drop_stats
+    ]
+
+
+def _bind_ep_load_stat_buffers(
+    paths: list[str],
+    params: dict[str, torch.Tensor],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[dict[str, torch.Tensor], list[torch.Tensor]]:
+    """Allocates fresh per-MoE sink buffers and binds them into ``params``.
+
+    A scan body may only write tensors it allocated itself; passing a fresh
+    buffer through ``functional_call`` lets ``TpuRoutedExperts`` record its
+    ``[routed, balanced]`` counts without mutating any captured module.
+    The buffers start at -1, so a layer that never records stays negative
+    and the trainer rejects it instead of logging a factor of 0.
+    """
+    bufs = [torch.full((2,), -1, dtype=dtype, device=device) for _ in paths]
+    if not bufs:
+        return params, bufs
+    merged = dict(params)
+    for path, buf in zip(paths, bufs):
+        key = f"{path}._ep_load_stats_out_2" if path else "_ep_load_stats_out_2"
+        merged[key] = buf
+    return merged, bufs
+
+
+def _bind_ep_drop_stat_buffers(
+    paths: list[str],
+    params: dict[str, torch.Tensor],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[dict[str, torch.Tensor], list[torch.Tensor]]:
+    """Allocates fresh per-MoE drop-stat sink buffers and binds them in ``params``.
+
+    Each sink holds ``[dropped, total, overflow, received]`` initialized to -1
+    so a layer path that fails to record stays negative and is caught by the
+    trainer's collective sentinel check.
+    """
+    bufs = [torch.full((4,), -1, dtype=dtype, device=device) for _ in paths]
+    if not bufs:
+        return params, bufs
+    merged = dict(params)
+    for path, buf in zip(paths, bufs):
+        key = f"{path}._ep_drop_stats_out_4" if path else "_ep_drop_stats_out_4"
+        merged[key] = buf
+    return merged, bufs
+
+
+def _clear_ep_dispatcher_drop_refs(routed: nn.Module) -> None:
+    """Clears dispatcher drop-stat refs inside a scan/pipeline body."""
+    dispatcher = getattr(routed, "token_dispatcher", None)
+    if dispatcher is None:
+        return
+    if hasattr(dispatcher, "last_dropped_count"):
+        dispatcher.last_dropped_count = None
+    if hasattr(dispatcher, "last_overflow_count"):
+        dispatcher.last_overflow_count = None
+
+
+def _run_moe_pipelined_layers(
+    carry: torch.Tensor,
+    args: tuple[Any, ...],
+    templates: list[nn.Module],
+    params_for_pos: Callable[[int], dict[str, torch.Tensor]],
+    plan: _MoePipelinePlan,
+    *,
+    save_outputs: bool,
+    kwargs: dict[str, Any] | None = None,
+    collect_load_stats: bool = False,
+    collect_drop_stats: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
+    """Model-agnostic 2-microbatch MoE pipelined execution over ``templates``.
+
+    ``kwargs`` are the layers' keyword inputs (e.g. ``padding_mask``); like
+    ``args``, per-token tensors among them are split per microbatch. When
+    ``collect_load_stats`` / ``collect_drop_stats`` are True, appends the
+    per-layer int32 ``[n_recording, 2]`` load stats and/or ``[n_recording, 4]``
+    drop stats (``[dropped, total, overflow, received]``) to the returned tuple.
+    """
+    seq_len = plan.seq_len
+    leading_size = carry.shape[0]
+    h_a, h_b = _split_for_microbatches(carry, seq_len)
+    args_a, args_b = [], []
+    for a in args:
+        aa, ab = _split_pipeline_arg(a, seq_len, leading_size)
+        args_a.append(aa)
+        args_b.append(ab)
+    kwargs_a, kwargs_b = {}, {}
+    for name, value in (kwargs or {}).items():
+        kwargs_a[name], kwargs_b[name] = _split_pipeline_arg(
+            value, seq_len, leading_size
+        )
+
+    pending_b = None
+    layer_stats: list[torch.Tensor] = []
+    layer_drop_stats: list[torch.Tensor] = []
+    for position, template in enumerate(templates):
+        layer_params = params_for_pos(position)
+        routed_prefix, routed = plan.routed_specs[position]
+        experts_params = _inner_experts_params_for(layer_params, routed_prefix)
+        record_pos_load = (
+            collect_load_stats
+            and isinstance(routed, TpuRoutedExperts)
+            and routed.ep_load_stats_supported
+            and routed.collect_ep_load_stats
+        )
+        record_pos_drop = (
+            collect_drop_stats
+            and isinstance(routed, TpuRoutedExperts)
+            and routed.ep_capacity_bounded
+            and routed.collect_ep_drop_stats
+        )
+
+        # Stage 1: prev mb1 Combine RS || mb0 Attn + Router + Shared
+        if pending_b is not None:
+            (
+                prev_routed,
+                prev_h_b0,
+                prev_routed_out_b,
+                prev_meta_b,
+                prev_normed_b,
+                prev_base_b,
+            ) = pending_b
+            if plan.pure_sc_tc:
+                comb_b = prev_routed.ep_combine_rs_stage(
+                    prev_routed_out_b, prev_normed_b
+                )
+            else:
+                comb_b = prev_routed.ep_combine_stage(
+                    prev_routed_out_b, prev_meta_b, prev_normed_b
+                )
+            h_b_tail = prev_base_b + comb_b.reshape_as(prev_base_b)
+            h_b = (
+                torch.cat([prev_h_b0, h_b_tail], dim=0)
+                if prev_h_b0 is not None
+                else h_b_tail
+            )
+            if save_outputs:
+                with annotate_region(LAYER_OUTPUT):
+                    h_b = h_b.clone()
+            pending_b = None
+
+        base_a, normed_a, scores_a, ids_a, counts_a = _run_attn_route_intercept(
+            template, layer_params, routed, h_a, args_a, kwargs_a
+        )
+        if plan.barriers > 0:
+            h_b, normed_a = _pipeline_barrier_tie(plan.barriers, h_b, normed_a)
+
+        if plan.pure_sc_tc:
+            # Pure-SC || pure-TC 4-phase schedule:
+            # Stage 2: mb0 pure-SC Dispatch AG || mb1 Attn + Router + Shared
+            x_all_a, scores_all_a, ids_all_a = routed.ep_dispatch_ag_stage(
+                normed_a, scores_a, ids_a
+            )
+            base_b, normed_b, scores_b, ids_b, counts_b = (
+                _run_attn_route_intercept(
+                    template, layer_params, routed, h_b, args_b, kwargs_b
+                )
+            )
+            if plan.barriers > 0:
+                x_all_a, scores_all_a, normed_b = _pipeline_barrier_tie_dispatch(
+                    plan.barriers, x_all_a, scores_all_a, normed_b
+                )
+            # Stage 3: mb1 pure-SC Dispatch AG || mb0 pure-TC (routing+gather+GMM+reduce)
+            metas_sc_tc: list[Any] | None = (
+                [] if (record_pos_load or record_pos_drop) else None
+            )
+            stage_meta_kwargs = (
+                {"metadata_out": metas_sc_tc} if metas_sc_tc is not None else {}
+            )
+            x_all_b, scores_all_b, ids_all_b = routed.ep_dispatch_ag_stage(
+                normed_b, scores_b, ids_b
+            )
+            partial_a = routed.ep_gather_experts_reduce_stage(
+                x_all_a,
+                scores_all_a,
+                ids_all_a,
+                normed_a,
+                experts_params=experts_params,
+                **stage_meta_kwargs,
+            )
+            if plan.barriers > 0:
+                x_all_b, scores_all_b, partial_a = _pipeline_barrier_tie_dispatch(
+                    plan.barriers, x_all_b, scores_all_b, partial_a
+                )
+            # Stage 4: mb0 pure-SC Combine RS || mb1 pure-TC (routing+gather+GMM+reduce)
+            comb_a = routed.ep_combine_rs_stage(partial_a, normed_a)
+            h_a = base_a + comb_a.reshape_as(base_a)
+            partial_b = routed.ep_gather_experts_reduce_stage(
+                x_all_b,
+                scores_all_b,
+                ids_all_b,
+                normed_b,
+                experts_params=experts_params,
+                **stage_meta_kwargs,
+            )
+            if metas_sc_tc is not None:
+                chunk_toks = normed_a.numel() // normed_a.shape[-1]
+                if record_pos_load:
+                    layer_stats.append(
+                        routed.ep_load_stats_from_metadata(
+                            metas_sc_tc, chunk_toks
+                        )
+                    )
+                if record_pos_drop:
+                    layer_drop_stats.append(
+                        routed.ep_drop_stats_from_metadata(
+                            metas_sc_tc, chunk_toks
+                        )
+                    )
+            _clear_ep_dispatcher_drop_refs(routed)
+            if plan.barriers > 0:
+                h_a, partial_b = _pipeline_barrier_tie(
+                    plan.barriers, h_a, partial_b
+                )
+            if save_outputs and position < len(templates) - 1:
+                with annotate_region(LAYER_OUTPUT):
+                    h_a = h_a.clone()
+            pending_b = (routed, None, partial_b, None, normed_b, base_b)
+            continue
+
+        if plan.subchunks == 2:
+            from torchtitan.models.common.moe import _tokens_per_expert
+
+            num_experts = counts_a.numel()
+            ba0, ba1 = base_a.chunk(2, dim=0)
+            na0, na1 = normed_a.chunk(2, dim=0)
+            sa0, sa1 = scores_a.chunk(2, dim=0)
+            ia0, ia1 = ids_a.chunk(2, dim=0)
+            counts_a0 = _tokens_per_expert(ia0, num_experts)
+            counts_a1 = _tokens_per_expert(ia1, num_experts)
+            # Stage 2: dispatch(a0) || attn_route(h_b)
+            disp_a0 = routed.ep_dispatch_stage(na0, sa0, ia0, counts_a0)
+            base_b, normed_b, scores_b, ids_b, counts_b = (
+                _run_attn_route_intercept(
+                    template, layer_params, routed, h_b, args_b, kwargs_b
+                )
+            )
+            bb0, bb1 = base_b.chunk(2, dim=0)
+            nb0, nb1 = normed_b.chunk(2, dim=0)
+            sb0, sb1 = scores_b.chunk(2, dim=0)
+            ib0, ib1 = ids_b.chunk(2, dim=0)
+            counts_b0 = _tokens_per_expert(ib0, num_experts)
+            counts_b1 = _tokens_per_expert(ib1, num_experts)
+            # Stage 3a: dispatch(a1) || gmm(a0)
+            disp_a1 = routed.ep_dispatch_stage(na1, sa1, ia1, counts_a1)
+            out_a0 = routed.ep_experts_stage(
+                *disp_a0, experts_params=experts_params
+            )
+            # Stage 3b: combine(a0) || dispatch(b0) || gmm(a1)
+            h_a0 = ba0 + routed.ep_combine_stage(
+                out_a0, disp_a0[2], na0
+            ).reshape_as(ba0)
+            disp_b0 = routed.ep_dispatch_stage(nb0, sb0, ib0, counts_b0)
+            out_a1 = routed.ep_experts_stage(
+                *disp_a1, experts_params=experts_params
+            )
+            # Stage 4a: combine(a1) || dispatch(b1) || gmm(b0)
+            h_a1 = ba1 + routed.ep_combine_stage(
+                out_a1, disp_a1[2], na1
+            ).reshape_as(ba1)
+            h_a = torch.cat([h_a0, h_a1], dim=0)
+            if save_outputs and position < len(templates) - 1:
+                with annotate_region(LAYER_OUTPUT):
+                    h_a = h_a.clone()
+            disp_b1 = routed.ep_dispatch_stage(nb1, sb1, ib1, counts_b1)
+            out_b0 = routed.ep_experts_stage(
+                *disp_b0, experts_params=experts_params
+            )
+            # Stage 4b: combine(b0) || gmm(b1); carry b1 to next layer
+            h_b0 = bb0 + routed.ep_combine_stage(
+                out_b0, disp_b0[2], nb0
+            ).reshape_as(bb0)
+            out_b1 = routed.ep_experts_stage(
+                *disp_b1, experts_params=experts_params
+            )
+            if record_pos_load or record_pos_drop:
+                sub_metas = [disp_a0[2], disp_a1[2], disp_b0[2], disp_b1[2]]
+                sub_toks = na0.numel() // na0.shape[-1]
+                if record_pos_load:
+                    layer_stats.append(
+                        routed.ep_load_stats_from_metadata(sub_metas, sub_toks)
+                    )
+                if record_pos_drop:
+                    layer_drop_stats.append(
+                        routed.ep_drop_stats_from_metadata(sub_metas, sub_toks)
+                    )
+            _clear_ep_dispatcher_drop_refs(routed)
+            pending_b = (routed, h_b0, out_b1, disp_b1[2], nb1, bb1)
+            continue
+
+        # Stage 2: mb0 Dispatch AG || mb1 Attn + Router + Shared
+        disp_a = routed.ep_dispatch_stage(normed_a, scores_a, ids_a, counts_a)
+        base_b, normed_b, scores_b, ids_b, counts_b = _run_attn_route_intercept(
+            template, layer_params, routed, h_b, args_b, kwargs_b
+        )
+        if plan.barriers > 0:
+            disp_a, normed_b = _pipeline_barrier_tie_routed(
+                plan.barriers, disp_a, normed_b
+            )
+        # Stage 3: mb1 Dispatch AG || mb0 MoE GMMs
+        disp_b = routed.ep_dispatch_stage(normed_b, scores_b, ids_b, counts_b)
+        routed_out_a = routed.ep_experts_stage(
+            *disp_a, experts_params=experts_params
+        )
+        if plan.barriers > 0:
+            disp_b, routed_out_a = _pipeline_barrier_tie_routed(
+                plan.barriers, disp_b, routed_out_a
+            )
+        # Stage 4: mb0 Combine RS || mb1 MoE GMMs
+        h_a = base_a + routed.ep_combine_stage(
+            routed_out_a, disp_a[2], normed_a
+        ).reshape_as(base_a)
+        routed_out_b = routed.ep_experts_stage(
+            *disp_b, experts_params=experts_params
+        )
+        if plan.barriers > 0:
+            h_a, routed_out_b = _pipeline_barrier_tie(
+                plan.barriers, h_a, routed_out_b
+            )
+        if save_outputs and position < len(templates) - 1:
+            with annotate_region(LAYER_OUTPUT):
+                h_a = h_a.clone()
+        if record_pos_load or record_pos_drop:
+            mb_metas = [disp_a[2], disp_b[2]]
+            mb_toks = normed_a.numel() // normed_a.shape[-1]
+            if record_pos_load:
+                layer_stats.append(
+                    routed.ep_load_stats_from_metadata(mb_metas, mb_toks)
+                )
+            if record_pos_drop:
+                layer_drop_stats.append(
+                    routed.ep_drop_stats_from_metadata(mb_metas, mb_toks)
+                )
+        _clear_ep_dispatcher_drop_refs(routed)
+        pending_b = (routed, None, routed_out_b, disp_b[2], normed_b, base_b)
+
+    if pending_b is not None:
+        (
+            prev_routed,
+            prev_h_b0,
+            prev_routed_out_b,
+            prev_meta_b,
+            prev_normed_b,
+            prev_base_b,
+        ) = pending_b
+        if plan.pure_sc_tc:
+            comb_b = prev_routed.ep_combine_rs_stage(
+                prev_routed_out_b, prev_normed_b
+            )
+        else:
+            comb_b = prev_routed.ep_combine_stage(
+                prev_routed_out_b, prev_meta_b, prev_normed_b
+            )
+        h_b_tail = prev_base_b + comb_b.reshape_as(prev_base_b)
+        h_b = (
+            torch.cat([prev_h_b0, h_b_tail], dim=0)
+            if prev_h_b0 is not None
+            else h_b_tail
+        )
+    merged = _merge_microbatches(h_a, h_b, seq_len)
+    if collect_load_stats and collect_drop_stats:
+        return merged, torch.stack(layer_stats), torch.stack(layer_drop_stats)
+    if collect_load_stats:
+        return merged, torch.stack(layer_stats)
+    if collect_drop_stats:
+        return merged, torch.stack(layer_drop_stats)
+    return merged
 
 
 __all__ = [
     "check_layers_are_stackable",
+    "find_layer_period",
     "LayerStack",
     "StackedLayers",
+    "EXPERT_STACK_ATTR",
+    "shard_expert_stacks",
     "STACK_ATTR",
     "with_tpu_stacked_layers",
 ]
@@ -86,6 +957,113 @@ __all__ = [
 
 # Where the stacks' own module hangs off the model -- see `LayerStackHolder`.
 STACK_ATTR = "layer_stacks"
+# Routed-expert stacks go on a second holder, so they can be sharded on the
+# expert meshes (EP, edp_shard) while everything else stays on the dense FSDP mesh:
+# SimpleFSDP shards a module on one mesh. See `shard_expert_stacks`.
+EXPERT_STACK_ATTR = "layer_expert_stacks"
+_EXPERT_STACK_PREFIX = "moe.routed_experts."
+
+
+class _GradToNextLayerRow(torch.autograd.Function):
+    """``stack`` itself, with each row's gradient moved to the next layer's row.
+
+    With a deferred reduction, backward scan step i reduce-scatters layer
+    i+1's gradient into row i (see ``LayerStack._defer_grad_reduce``), so this
+    shifts the incoming gradient one row on. The last row holds layer 0's
+    gradient, reduced after the loop, and wraps to row 0.
+    """
+
+    @staticmethod
+    def forward(ctx, stack):
+        del ctx
+        return stack.view_as(stack)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return torch.roll(grad, shifts=1, dims=0)
+
+
+def _is_expert_stack(name: str) -> bool:
+    """Whether per-layer parameter ``name`` is a routed-expert weight."""
+    return name.startswith(_EXPERT_STACK_PREFIX)
+
+
+# An MoE's load-balancing state, relative to the MoE: the bias (`MoE.__init__`)
+# steers this layer's routing, and the router's counter
+# (`TokenChoiceTopKRouter.__init__`) collects this layer's routing for the
+# optimizer pre-hook that updates the bias. Each layer keeps its own; see
+# `LayerStack.run`.
+_BALANCER_BUFFERS = ("expert_bias_E", "router.tokens_per_expert_E")
+
+
+def _balanced_moes(layer: nn.Module) -> list[str]:
+    """Paths of the MoEs in ``layer`` with load balancing on, e.g. ``["moe"]``."""
+    return [
+        path
+        for path, m in layer.named_modules()
+        if isinstance(m, MoE) and m.load_balance_coeff is not None
+    ]
+
+
+# The y keys of a scan row's EP load/drop stats when the row returns a dict
+# (no clash with balancer buffer names). Drop stats are always keyed in a dict
+# so drop-only and load-only modes cannot be confused.
+_EP_LOAD_STATS_Y = "_ep_load_stats"
+_EP_DROP_STATS_Y = "_ep_drop_stats"
+
+
+def _scan_row_y(
+    out: torch.Tensor,
+    counts: dict[str, torch.Tensor],
+    row_stats: torch.Tensor | None,
+    row_drop_stats: torch.Tensor | None = None,
+):
+    """A scan row's y: its balancer counts and/or EP load/drop stats, or scalar.
+
+    Preserves the bare load-stats tensor when only load stats are present and
+    the scalar when nothing is on; always uses a keyed dict when drop stats are
+    present.
+    """
+    if row_drop_stats is None:
+        if row_stats is None:
+            return counts or out.new_zeros(())
+        if not counts:
+            return row_stats
+        return {**counts, _EP_LOAD_STATS_Y: row_stats}
+    result = dict(counts)
+    if row_stats is not None:
+        result[_EP_LOAD_STATS_Y] = row_stats
+    result[_EP_DROP_STATS_Y] = row_drop_stats
+    return result
+
+
+def _split_scan_ys_full(
+    ys,
+    has_load_stats: bool,
+    has_drop_stats: bool = False,
+) -> tuple[dict[str, torch.Tensor], torch.Tensor | None, torch.Tensor | None]:
+    """Splits stacked ``_scan_row_y`` outputs into (counts, load, drop)."""
+    if not has_load_stats and not has_drop_stats:
+        return (ys if isinstance(ys, dict) else {}), None, None
+    if isinstance(ys, dict):
+        counts = dict(ys)
+        load_ys = counts.pop(_EP_LOAD_STATS_Y) if has_load_stats else None
+        drop_ys = counts.pop(_EP_DROP_STATS_Y) if has_drop_stats else None
+        return counts, load_ys, drop_ys
+    if has_drop_stats:
+        raise RuntimeError(
+            "expected dict scan y carrying _ep_drop_stats, got bare tensor"
+        )
+    return {}, ys, None
+
+
+def _split_scan_ys(
+    ys, has_load_stats: bool
+) -> tuple[dict[str, torch.Tensor], torch.Tensor | None]:
+    """Splits stacked ``_scan_row_y`` outputs into (counts, load stats)."""
+    counts, load_ys, _ = _split_scan_ys_full(ys, has_load_stats, False)
+    return counts, load_ys
+
 
 # `register_parameter` rejects names with a dot in them, so a per-layer FQN like
 # `attention.wq.weight` can't be used as a stack's name as-is. The mangled name
@@ -94,61 +1072,116 @@ def _mangle(name: str) -> str:
     return name.replace(".", "__")
 
 
-def check_layers_are_stackable(layers: nn.ModuleDict) -> None:
-    """Every layer must match layer 0, or they cannot share a stack.
+def _layer_spec(layer: nn.Module) -> dict[str, tuple]:
+    named = [*layer.named_parameters(), *layer.named_buffers()]
+    return {n: (tuple(t.shape), t.dtype, t.requires_grad) for n, t in named}
+
+
+def find_layer_period(layers: nn.ModuleDict) -> int:
+    """The smallest ``p`` such that layer ``i`` matches layer ``i % p`` in shape.
+
+    1 for homogeneous layers. A hybrid model that repeats a block of different
+    layers (Qwen3.5/3.8: three GatedDeltaNet layers and one attention layer)
+    stacks each position of that block separately and scans over the blocks.
+    Returns ``len(layers)`` when no shorter repeating period fits.
+    """
+    specs = [_layer_spec(layer) for layer in layers.values()]
+    n = len(specs)
+    for period in range(1, n + 1):
+        if n % period == 0 and all(
+            specs[i] == specs[i % period] for i in range(n)
+        ):
+            return period
+    return n
+
+
+def check_layers_are_stackable(layers: nn.ModuleDict, period: int = 1) -> None:
+    """Every layer must match its period template, or they cannot share a stack.
 
     Parameters become rows of one tensor, so they have to agree on name, shape,
     dtype and ``requires_grad``. Dtype matters because the stack is allocated
-    from layer 0, so a layer with a different dtype would be silently cast into
-    it.
+    from the first layer at each position of the period, so a layer with a
+    different dtype would be silently cast into it.
 
-    Buffers aren't stacked at all -- every layer runs with layer 0's -- so they
-    have to agree on *value* too, not just shape.
+    Buffers aren't stacked at all -- every layer runs with its position's
+    template -- so they have to agree on *value* too, not just shape. The
+    exception is an MoE's load-balancing state, which ``LayerStack.run``
+    passes per layer.
+
+    ``layers`` is all of ``model.layers``, or one segment of it (see
+    ``segment_lengths`` in :func:`with_tpu_stacked_layers`), so the first layer
+    is not always ``layers["0"]``. Errors name layers by their key.
 
     Raises:
-        ValueError: if any layer differs from layer 0.
+        ValueError: if any layer differs from its period template.
     """
-
-    def spec(layer: nn.Module) -> dict[str, tuple]:
-        named = [*layer.named_parameters(), *layer.named_buffers()]
-        return {n: (tuple(t.shape), t.dtype, t.requires_grad) for n, t in named}
-
-    template, zero_buffers = spec(layers["0"]), dict(layers["0"].named_buffers())
-    for i, layer in enumerate(layers.values()):
-        # Load balancing keeps its state in buffers, and buffers aren't stacked,
-        # so every layer would route off layer 0's. The value check above misses
-        # it: the buffers start equal and only diverge during training. With no
-        # `load_balance_coeff` nothing reads them, so sharing is harmless.
-        if any(
-            isinstance(m, MoE) and m.load_balance_coeff is not None
-            for m in layer.modules()
-        ):
+    items = list(layers.items())
+    specs = [_layer_spec(layer) for _, layer in items]
+    buffers = [dict(layer.named_buffers()) for _, layer in items]
+    for i, (key, layer) in enumerate(items):
+        # Layer `i` shares a stack with position `i % period`'s first layer.
+        first_idx = i % period
+        first_key = items[first_idx][0]
+        template, first_buffers = specs[first_idx], buffers[first_idx]
+        # `LayerStack.run` passes each layer its own balancer buffers only for
+        # period 1; `_run_periodic` would run every layer with its position
+        # template's.
+        if period > 1 and _balanced_moes(layer):
             raise ValueError(
-                f"layer {i} holds an MoE with load balancing on, and its "
-                "per-layer buffers cannot be shared across layers. Stacking "
-                "does not support MoE load balancing yet "
+                f"layer {key} holds an MoE with load balancing on, and stacking "
+                "supports MoE load balancing only for homogeneous layers, not "
+                "a period > 1 "
                 "(https://github.com/google-pytorch/torchtitan/issues/22); "
                 "drop --compile.use-scan-layers, or set "
                 "load_balance_coeff to None."
             )
-        got = spec(layer)
+        # A logged DeepSeek-V3.2 `IndexerLoss` adds its value to its
+        # `instance_acc` buffer in the forward (`AuxLoss.inject`), and a scan
+        # body cannot write a tensor it closed over. Imported here so this
+        # generic module does not load the V3.2 model.
+        from torchtitan.experiments.tpu.deepseek_v32.model import IndexerLoss
+
+        logging_indexer_losses = sorted(
+            {
+                type(m).__name__
+                for m in layer.modules()
+                if isinstance(m, IndexerLoss) and "instance_acc" in m._buffers
+            }
+        )
+        if logging_indexer_losses:
+            raise ValueError(
+                f"layer {key} holds {logging_indexer_losses}, which log their "
+                "value by writing a buffer in the forward, and a scan body "
+                "cannot write a buffer. Drop --compile.use-scan-layers, or "
+                "stop logging the loss (IndexerLoss.Config(log_metric=False)) "
+                "or turn it off (indexer_loss=None)."
+            )
+        got = specs[i]
         if got != template:
             # key=str: torch.dtype is not orderable.
             differences = sorted(set(template.items()) ^ set(got.items()), key=str)
         else:
             # Skip meta: nothing to compare, and refusing there would reject
-            # every real model.
+            # every real model. Skip the balancer's buffers: they are meant to
+            # differ, and each layer runs with its own.
+            per_layer = {
+                f"{path}.{b}"
+                for path in _balanced_moes(layer)
+                for b in _BALANCER_BUFFERS
+            }
             differences = [
                 f"buffer {n} holds different values"
                 for n, b in layer.named_buffers()
-                if not (b.is_meta or zero_buffers[n].is_meta)
-                and not torch.equal(zero_buffers[n], b)
+                if n not in per_layer
+                and not (b.is_meta or first_buffers[n].is_meta)
+                and not torch.equal(first_buffers[n], b)
             ]
         if differences:
             raise ValueError(
-                f"layer {i} does not match layer 0, so their weights cannot "
-                f"share a stack: {differences}. Stacking needs identical "
-                "layers "
+                f"layer {key} does not match layer {first_key}, so their weights "
+                f"cannot share a stack: {differences}. Stacking needs identical "
+                "layers or at least two repeats of the period; for runs of "
+                "different layers, set scan_segment_lengths "
                 "(https://github.com/google-pytorch/torchtitan/issues/24)."
             )
 
@@ -245,6 +1278,11 @@ class LayerStackHolder(Module):
             return rem == 0 and dim2_len % ranks_per_entry == 0
 
         for name, param in list(self._parameters.items()):
+            if isinstance(param, DTensor):
+                # Already distributed by another parallelism (e.g. expert
+                # stacks sharded over (efsdp, ep) before dense FSDP planning);
+                # flattening would need a redistribute, so leave it as is.
+                continue
             # Flattened by an earlier call (`layer_shapes` is only set below).
             if name in self.layer_shapes:
                 if not can_flatten(*self.layer_shapes[name][:2]):
@@ -259,10 +1297,6 @@ class LayerStackHolder(Module):
                 or param.dim() < 3
                 or not can_flatten(*param.shape[1:3])
             ):
-                continue
-            if isinstance(param, DTensor):
-                # Already distributed by another parallelism; flattening would
-                # need a redistribute, so leave it as is.
                 continue
             logger.info(
                 "Flattening %s from %s to %s to shard it over %d ranks",
@@ -296,12 +1330,26 @@ class LayerStackHolder(Module):
             if param is not None
         }
 
+    @staticmethod
+    def _is_ep_sharded_dtensor(tensor: object) -> bool:
+        """True when ``tensor`` is a DTensor sharded on a trailing ``ep`` axis."""
+        if not isinstance(tensor, DTensor):
+            return False
+        mesh = tensor.device_mesh
+        return (
+            mesh.ndim >= 2
+            and mesh.mesh_dim_names is not None
+            and mesh.mesh_dim_names[-1] == "ep"
+            and isinstance(tensor.placements[-1], Shard)
+        )
+
     def build_split_meshes(self) -> None:
         """Creates the meshes ``as_layer_shape`` uses.
 
         For each flattened stack, splits the shard axis of its FSDP mesh into
-        ``(A, ranks // A)``. This creates process groups, so all ranks must call
-        it at the same point; call it right after ``apply_simple_fsdp``.
+        ``(A, ranks // A)`` (or ``(A // ep, efsdp // (A // ep))`` for EP stacks
+        on ``(..., efsdp, ep)``). This creates process groups, so all ranks must
+        call it at the same point; call it right after ``apply_simple_fsdp``.
         """
         for name, shape in self.layer_shapes.items():
             param = self._parameters.get(name)
@@ -310,15 +1358,30 @@ class LayerStackHolder(Module):
             mesh, dim1_len = param.device_mesh, shape[0]
             if (mesh, dim1_len) in self.split_meshes:
                 continue
-            ranks_per_entry = mesh.size(mesh.ndim - 1) // dim1_len
-            axis = (mesh.mesh_dim_names or ("dp",))[-1]
-            base = f"{axis}_{dim1_len}x{ranks_per_entry}"
-            # pylint: disable-next=protected-access
-            self.split_meshes[(mesh, dim1_len)] = mesh._unflatten(
-                mesh.ndim - 1,
-                (dim1_len, ranks_per_entry),
-                (f"{base}_outer", f"{base}_inner"),
-            )
+            if self._is_ep_sharded_dtensor(param):
+                ep_size = mesh.size(mesh.ndim - 1)
+                fsdp_axis = mesh.ndim - 2
+                local_dim1_len = dim1_len // ep_size
+                ranks_per_entry = mesh.size(fsdp_axis) // local_dim1_len
+                assert mesh.mesh_dim_names is not None
+                axis = mesh.mesh_dim_names[fsdp_axis]
+                base = f"{axis}_{local_dim1_len}x{ranks_per_entry}"
+                # pylint: disable-next=protected-access
+                self.split_meshes[(mesh, dim1_len)] = mesh._unflatten(
+                    fsdp_axis,
+                    (local_dim1_len, ranks_per_entry),
+                    (f"{base}_outer", f"{base}_inner"),
+                )
+            else:
+                ranks_per_entry = mesh.size(mesh.ndim - 1) // dim1_len
+                axis = (mesh.mesh_dim_names or ("dp",))[-1]
+                base = f"{axis}_{dim1_len}x{ranks_per_entry}"
+                # pylint: disable-next=protected-access
+                self.split_meshes[(mesh, dim1_len)] = mesh._unflatten(
+                    mesh.ndim - 1,
+                    (dim1_len, ranks_per_entry),
+                    (f"{base}_outer", f"{base}_inner"),
+                )
 
     def as_layer_shape(self, name: str, layer: torch.Tensor) -> torch.Tensor:
         """Returns ``layer``, one layer of stack ``name``, in its original shape.
@@ -328,17 +1391,56 @@ class LayerStackHolder(Module):
         initialization and the state-dict hooks; the scan body reshapes plain
         tensors instead (see ``LayerStack.run``).
 
-        A sharded layer is an ``[A*B, ...]`` DTensor with ``Shard(0)``. When
-        ``A`` is smaller than the mesh, no placement on a 1-D mesh describes it
-        as ``[A, B, ...]``. Splitting the shard axis into ``(A, ranks // A)``
-        describes the same local data as ``(Shard(0), Shard(1))``, without the
-        copy that ``redistribute`` would make.
+        A sharded layer is an ``[A*B, ...]`` DTensor with ``Shard(0)`` (or
+        ``(_StridedShard(0, split_factor=ep), Shard(0))`` on ``(..., efsdp, ep)``).
+        When ``A`` is smaller than the mesh, splitting the FSDP shard axis into
+        ``(A_local, ranks_per_entry)`` describes the same local data without a
+        ``redistribute`` copy.
         """
         shape = self.layer_shapes.get(name)
         if shape is None:
             return layer
         if not isinstance(layer, DTensor):
             return layer.view(shape)
+        mesh, (dim1_len, dim2_len) = layer.device_mesh, shape[:2]
+        if self._is_ep_sharded_dtensor(layer):
+            *outer, efsdp_p, ep_p = layer.placements
+            ep_size = mesh.size(mesh.ndim - 1)
+            efsdp_size = mesh.size(mesh.ndim - 2)
+            if (
+                ep_p != Shard(0)
+                or not isinstance(efsdp_p, _StridedShard)
+                or efsdp_p.dim != 0
+                or efsdp_p.split_factor != ep_size
+            ):
+                raise ValueError(
+                    "expected (_StridedShard(0, split_factor=ep), Shard(0)) on "
+                    f"(efsdp, ep), got {layer.placements}"
+                )
+            if dim1_len % ep_size:
+                raise ValueError(
+                    f"ep={ep_size} does not divide dim1={dim1_len} of {list(shape)}"
+                )
+            local_dim1_len = dim1_len // ep_size
+            ranks_per_entry = efsdp_size // local_dim1_len
+            if efsdp_size % local_dim1_len or dim2_len % ranks_per_entry:
+                raise ValueError(
+                    f"efsdp={efsdp_size} x ep={ep_size} don't split "
+                    f"{list(shape)} by whole entries"
+                )
+            if (mesh, dim1_len) not in self.split_meshes:
+                raise RuntimeError(
+                    f"no split mesh for {name}; call build_split_meshes() on every "
+                    "rank right after apply_simple_fsdp"
+                )
+            return DTensor.from_local(
+                layer.to_local().view(1, dim2_len // ranks_per_entry, *shape[2:]),
+                self.split_meshes[(mesh, dim1_len)],
+                (*outer, _StridedShard(0, split_factor=ep_size), Shard(1), Shard(0)),
+                run_check=False,
+                shape=shape,
+                stride=torch.empty(shape, device="meta").stride(),
+            )
         # SimpleFSDP shards on the last mesh axis. Earlier axes, such as HSDP's
         # replicate axis, are kept as they are.
         *outer, last = layer.placements
@@ -347,7 +1449,6 @@ class LayerStackHolder(Module):
                 f"expected SimpleFSDP's Shard(0) on the last mesh axis, got "
                 f"{layer.placements}"
             )
-        mesh, (dim1_len, dim2_len) = layer.device_mesh, shape[:2]
         ranks = mesh.size(mesh.ndim - 1)
         ranks_per_entry = ranks // dim1_len
         if ranks % dim1_len or dim2_len % ranks_per_entry:
@@ -379,15 +1480,72 @@ class StackedLayers(TpuLayerLoop):
     one ``scan`` over the stacks. Either way the layer modules inside are the
     same objects as before, so their parameters, FQNs and SimpleFSDP
     parametrizations are untouched.
+
+    Usually there is one stack. A model whose layers come in runs of different
+    shapes has one per run, in layer order, each its own ``scan``.
     """
 
-    def __init__(self, layers: nn.ModuleDict, stack: "LayerStack", *, use_scan: bool):
+    def __init__(
+        self,
+        layers: nn.ModuleDict,
+        stacks: "list[LayerStack]",
+        *,
+        use_scan: bool,
+        save_regions: tuple[str, ...] = (),
+        deferred_grad_reduce: tuple[str, ...] = (),
+    ):
         super().__init__(layers)
-        self.stack = stack
+        self.stacks = stacks
         self.use_scan = use_scan
+        self.save_regions = save_regions
+        self.deferred_grad_reduce = deferred_grad_reduce
 
-    def forward(self, h: torch.Tensor, *args) -> torch.Tensor:
-        return self.stack.run(h, *args, use_scan=self.use_scan)
+    def forward(self, h: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        for stack in self.stacks:
+            h = stack.run(
+                h,
+                *args,
+                use_scan=self.use_scan,
+                save_regions=self.save_regions,
+                deferred_grad_reduce=self.deferred_grad_reduce,
+                **kwargs,
+            )
+        return h
+
+
+@contextlib.contextmanager
+def _scan_spmd_mesh_window():
+    """Enter the EP sparse mesh once, around the ``scan`` rather than inside it.
+
+    The EP dispatcher and routed experts enter the sparse mesh in every layer
+    (``maybe_set_sparse_mesh`` -> ``set_current_spmd_mesh``), which pushes onto
+    a module-level stack. A ``scan`` body is traced by Dynamo and may not
+    mutate state from outside it ("Unsafe side effect"). For the duration of
+    the scan, ``set_current_spmd_mesh`` is a no-op when the mesh it is asked
+    for is already current, and the window enters the sparse mesh first, so
+    the regions inside the body change nothing. A no-op without EP (no sparse
+    mesh). Process-global, hence a window that closes when the scan returns.
+    """
+    # pylint: disable-next=g-import-not-at-top
+    from torchtitan.distributed import spmd_types
+
+    original = spmd_types.set_current_spmd_mesh
+
+    @contextlib.contextmanager
+    def reentrant(mesh):
+        stack = spmd_types._spmd_mesh_stack()  # pylint: disable=protected-access
+        if mesh is not None and stack and stack[-1] is mesh:
+            yield
+            return
+        with original(mesh):
+            yield
+
+    spmd_types.set_current_spmd_mesh = reentrant
+    try:
+        with spmd_types.maybe_set_sparse_mesh():
+            yield
+    finally:
+        spmd_types.set_current_spmd_mesh = original
 
 
 class LayerStack:
@@ -399,42 +1557,131 @@ class LayerStack:
     order wrong fails loudly.
     """
 
-    def __init__(self, layers: nn.ModuleDict, holder: LayerStackHolder):
+    def __init__(
+        self,
+        layers: nn.ModuleDict,
+        holder: LayerStackHolder,
+        expert_holder: LayerStackHolder | None = None,
+        moe_pipeline: int = 0,
+        moe_pipeline_barriers: int = 0,
+    ):
+        # All of `model.layers`, or one segment of it, keyed as in the model.
         self.layers = layers
-        # The `LayerStackHolder` the stacks are registered on.
+        # The `LayerStackHolder` the stacks are registered on, and the one the
+        # routed-expert stacks go on (see `EXPERT_STACK_ATTR`).
         self.holder = holder
+        self.expert_holder = expert_holder
+        # `compile.scan_moe_pipeline` and `compile.scan_moe_pipeline_barriers`;
+        # see `_prepare_moe_pipeline`.
+        self.moe_pipeline = moe_pipeline
+        self.moe_pipeline_barriers = moe_pipeline_barriers
         self.n_layers = len(layers)
-        # Per-layer parameter FQNs relative to a layer, e.g. "attention.wq.weight".
+        # Per-layer parameter FQNs relative to a layer, e.g. "attention.wq.weight"
+        # (of position 0 when the layers repeat with a period > 1).
         self.names: list[str] = []
+        # Layers repeat with this period (1: homogeneous). Layer `i` is row
+        # `i // period` of its position `i % period`'s stacks.
+        self.period = 1
+        # (position, per-layer FQN, stack key) for every stack.
+        self.entries: list[tuple[int, str, str]] = []
+        # Paths of the MoEs with load balancing on, relative to a layer, e.g.
+        # ["moe"]. Their buffers are passed per layer; see `run`.
+        self.balanced_moes: list[str] = []
         # What has already run, so a caller can't reorder the steps.
         self._unregistered = False
         self._views_attached = False
         # Where the stacks wait while the views stand in for them, inside
         # `unrolled()`, and the views themselves, to check nothing swapped them.
-        self._hidden: dict[str, nn.Parameter] = {}
-        self._views: dict[tuple[int, str], nn.Parameter] = {}
+        self._hidden: list[tuple[LayerStackHolder, dict[str, nn.Parameter]]] = []
+        self._views: dict[tuple[int, int, str], nn.Parameter] = {}
         # The DTensor attributes each stack is sharded with, saved because the
         # scan body only ever sees plain tensors. Filled on the first scan, not
         # here; see `scan_fsdp`.
         self.fsdp_plan: dict[str, ScanFSDPSpec] = {}
+        # Latest forward's per-layer EP load/drop stats, populated by `run()`
+        # when template layers enable `collect_ep_load_stats` /
+        # `collect_ep_drop_stats`.
+        self._last_ep_load_stats_L2: torch.Tensor | None = None
+        self._last_ep_drop_stats_L2: torch.Tensor | None = None
+        self._last_ep_overflow_L: torch.Tensor | None = None
+        self._last_ep_received_L: torch.Tensor | None = None
 
-    def _slots(self) -> Iterator[tuple[int, str, nn.Module, str]]:
-        """Every per-layer parameter, as (row, FQN, owning module, attribute).
+    def has_recording_ep_load_stats(self) -> bool:
+        """Whether any template layer in this stack records EP load stats."""
+        templates = list(self.layers.values())[: self.period]
+        return any(_ep_load_stat_paths(t) for t in templates)
 
-        `_parameters` is keyed by the last part of the name alone, so adding or
-        deleting an entry needs the owning module as well as the name. Attaching
-        and dropping views are inverses of each other, so both walk this.
-        """
+    def has_recording_ep_drop_stats(self) -> bool:
+        """Whether any template layer in this stack records EP drop stats."""
+        templates = list(self.layers.values())[: self.period]
+        return any(_ep_drop_stat_paths(t) for t in templates)
+
+    def has_recording_ep_overflow_stats(self) -> bool:
+        """Whether any template layer records chunked-overflow EP drop stats."""
+        templates = list(self.layers.values())[: self.period]
+        return any(
+            is_chunked
+            for t in templates
+            for is_chunked in _ep_drop_overflow_mask(t)
+        )
+
+    def _store_ep_drop_stats(
+        self, drop_ys: torch.Tensor, overflow_mask: list[bool]
+    ) -> None:
+        drop_i32 = drop_ys.to(torch.int32)
+        flat = drop_i32.reshape(-1, 4)
+        self._last_ep_drop_stats_L2 = flat[:, :2]
+        self._last_ep_received_L = flat[:, 3]
+        if overflow_mask and all(overflow_mask):
+            self._last_ep_overflow_L = flat[:, 2]
+        elif any(overflow_mask):
+            per_row = drop_i32.reshape(self.n_rows, len(overflow_mask), 4)
+            idx = [i for i, is_chunked in enumerate(overflow_mask) if is_chunked]
+            self._last_ep_overflow_L = per_row[:, idx, 2].reshape(-1)
+        else:
+            self._last_ep_overflow_L = None
+
+    def _key(self, position: int, name: str) -> str:
+        """Stack name of per-layer parameter ``name`` at ``position``."""
+        if self.period == 1:
+            return _mangle(name)
+        return f"p{position}__{_mangle(name)}"
+
+    @property
+    def n_rows(self) -> int:
+        return self.n_layers // self.period
+
+    def _period_slots(self) -> Iterator[tuple[int, int, str, nn.Module, str]]:
+        """Every per-layer parameter, as (row, position, FQN, module, attribute)."""
+        position_names: dict[int, list[str]] = {}
+        for position, name, _ in self.entries:
+            position_names.setdefault(position, []).append(name)
         for i, layer in enumerate(self.layers.values()):
-            for name in self.names:
-                # "attention.wq.weight" splits into path ["attention", "wq"] and
-                # attr "weight". Walking that path from a layer lands on the `wq`
-                # Linear, and its _parameters["weight"] is the slot to swap.
+            position = i % self.period
+            for name in position_names[position]:
                 *path, attr = name.split(".")
                 mod = layer
                 for part in path:
                     mod = getattr(mod, part)
-                yield i, name, mod, attr
+                yield i // self.period, position, name, mod, attr
+
+    @property
+    def template(self) -> nn.Module:
+        """The first layer's module, which runs every row (see ``run``)."""
+        return next(iter(self.layers.values()))
+
+    def holders(self) -> list[LayerStackHolder]:
+        """The holders that own stacks: the dense one, then the expert one."""
+        return [
+            h for h in (self.holder, self.expert_holder)
+            if h is not None and (h is self.holder or h._parameters)
+        ]
+
+    def holder_of(self, name: str) -> LayerStackHolder:
+        """The holder that owns the stack of per-layer parameter ``name``."""
+        if self.expert_holder is not None and _is_expert_stack(name):
+            return self.expert_holder
+        return self.holder
 
     # -- construction ------------------------------------------------------
 
@@ -456,22 +1703,53 @@ class LayerStack:
         are shape-and-dtype placeholders that ``to_empty`` will materialize.
         """
         assert not self._unregistered, "unregister_and_allocate() ran twice"
-        check_layers_are_stackable(self.layers)
-        for name, p in self.layers["0"].named_parameters():
-            self.names.append(name)
-            self.holder.register_parameter(
-                _mangle(name),
-                nn.Parameter(
-                    torch.empty(
-                        self.n_layers, *p.shape, dtype=p.dtype, device=p.device
+        period = find_layer_period(self.layers)
+        if period == self.n_layers and self.n_layers > 1:
+            # No repeating period fits this segment (e.g. mixed sliding/global
+            # or dense/MoE layers without `scan_segment_lengths`). Refuse via
+            # `check_layers_are_stackable` so the error names the first
+            # mismatching layer and points to `scan_segment_lengths`.
+            check_layers_are_stackable(self.layers, period=1)
+        self.period = period
+        if self.moe_pipeline >= 1:
+            # Trace-time TpuRoutedExperts interception sets and restores a
+            # module-level slot symmetrically inside checkpointed scan bodies.
+            torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
+        check_layers_are_stackable(self.layers, self.period)
+        self.balanced_moes = _balanced_moes(self.template)
+        templates = list(self.layers.values())[: self.period]
+        default_shard_dims: dict[LayerStackHolder, dict[str, int]] = {}
+        for position, template in enumerate(templates):
+            for name, p in template.named_parameters():
+                if position == 0:
+                    self.names.append(name)
+                key = self._key(position, name)
+                self.entries.append((position, name, key))
+                holder = self.holder_of(name)
+                holder.register_parameter(
+                    key,
+                    nn.Parameter(
+                        torch.empty(
+                            self.n_rows, *p.shape, dtype=p.dtype, device=p.device
+                        ),
+                        requires_grad=p.requires_grad,
                     ),
-                    requires_grad=p.requires_grad,
-                ),
-            )
+                )
+                mod = template
+                for part in name.split(".")[:-1]:
+                    mod = getattr(mod, part)
+                # Stacked linears ([L, num_linears, F, D]) keep num_linears on dim 1;
+                # skip it so SimpleFSDP shards F instead of replicating when
+                # num_linears < world_size (unless configure_simple_fsdp_shard_dims overrides).
+                default_shard_dims.setdefault(holder, {})[key] = (
+                    2 if getattr(mod, "num_linears", 1) > 1 else 1
+                )
+        for holder, dims in default_shard_dims.items():
+            holder._fsdp_shard_dim = dims
         # Row i of the stack is now the only copy. `layers.i.attention.wq.weight`
         # no longer resolves to a parameter, and nothing walking the tree finds
         # it.
-        for _, _, mod, attr in self._slots():
+        for _, _, _, mod, attr in self._period_slots():
             del mod._parameters[attr]
         self._unregistered = True
 
@@ -500,11 +1778,12 @@ class LayerStack:
         would point at nothing, and every write to it would be lost.
         """
         assert self._unregistered and not self._views_attached
-        for i, name, mod, attr in self._slots():
+        for i, position, name, mod, attr in self._period_slots():
             # Read out of `_parameters`, not with `getattr`: after SimpleFSDP
             # the attribute returns the *gathered* tensor, and a view of that
             # would alias a temporary, not this rank's shard.
-            stack = self.holder._parameters[_mangle(name)]
+            key = self._key(position, name)
+            stack = self.holder_of(name)._parameters[key]
             # `stack[i]` is basic indexing -- a plain integer, no mask, no index
             # tensor -- which in torch always returns a view, never a copy. So
             # this parameter shares storage with row i, and writing the "layer"
@@ -514,47 +1793,53 @@ class LayerStack:
             #
             # Registered by hand, because `setattr` would go through SimpleFSDP's
             # parametrization instead of the raw slot.
-            layer = self.holder.as_layer_shape(_mangle(name), stack[i])
+            layer = self.holder_of(name).as_layer_shape(key, stack[i])
             view = nn.Parameter(layer, requires_grad=stack.requires_grad)
             mod._parameters[attr] = view
-            self._views[(i, name)] = view
+            self._views[(i, position, name)] = view
         # Move the stacks aside while the views stand in for them. Both would
         # otherwise be registered parameters of the same model pointing at the
         # same memory, so `model.parameters()` would yield every weight twice and
         # the optimizer would step it twice. `_drop_views` puts them back.
-        self._hidden = dict(self.holder._parameters)
-        self.holder._parameters.clear()
+        self._hidden = []
+        for holder in self.holders():
+            self._hidden.append((holder, dict(holder._parameters)))
+            holder._parameters.clear()
         self._views_attached = True
 
     def _drop_views(self) -> None:
         """Exact inverse of ``_attach_views``."""
         assert self._views_attached
-        for i, name, mod, attr in self._slots():
+        keys = list(self.layers.keys())
+        for i, position, name, mod, attr in self._period_slots():
             # `load_state_dict(assign=True)` puts the checkpoint's tensor in the
             # slot instead of copying into the view. The stack would keep its old
             # values and the loaded weights would be deleted on the next line --
             # wrong weights, no error. Nothing in torchtitan passes `assign`, so
             # this only has to be loud.
-            if mod._parameters[attr] is not self._views[(i, name)]:
+            if mod._parameters[attr] is not self._views[(i, position, name)]:
                 raise RuntimeError(
-                    f"layers.{i}.{name} was replaced rather than written to, so "
-                    "the stack never saw the new value. `assign=True` is not "
-                    "supported on a stacked model."
+                    f"layers.{keys[i * self.period + position]}.{name} was "
+                    "replaced rather than written to, so the stack never saw "
+                    "the new value. `assign=True` is not supported on a "
+                    "stacked model."
                 )
             del mod._parameters[attr]
-        self.holder._parameters.update(self._hidden)
-        self._hidden = {}
+        for holder, hidden in self._hidden:
+            holder._parameters.update(hidden)
+        self._hidden = []
         self._views = {}
         self._views_attached = False
 
     # -- installation ------------------------------------------------------
 
-    def install(self, model: nn.Module, *, use_scan: bool) -> None:
+    def install(self, model: nn.Module) -> None:
         """Attach the stack to the model, at the end of its ``__init__``.
 
-        Three attachments, and the model isn't stacked until all three are on:
-        initialization runs with the views up, checkpoints keep the unrolled
-        keys, and ``model.layers`` runs its layers out of the stacks.
+        Two attachments: initialization runs with the views up, and checkpoints
+        keep the unrolled keys. The third, ``model.layers`` running its layers
+        out of the stacks, is one container for all of a model's stacks, so
+        ``_apply_stacked_layers`` attaches it.
 
         The state-dict hooks call the two halves of ``unrolled`` instead of the
         context manager, because torch's API is a pre-hook and a post-hook with
@@ -597,38 +1882,585 @@ class LayerStack:
         model.register_state_dict_post_hook(drop)
         model.register_load_state_dict_pre_hook(attach)
         model.register_load_state_dict_post_hook(drop)
-        # Only a rewritten model calls its layers container. A stock `Decoder`
-        # loops over the layers directly, so it would ignore the stacks and
-        # quietly train nothing.
-        if not runs_layer_loop(model):
-            raise TypeError(
-                f"{type(model).__name__} does not run its layers through its "
-                "layers container, so stacking them would have no effect; the "
-                "model config has to go through `tpu_model_class` first."
-            )
-        if use_scan:
-            # Logged because a recipe would otherwise believe its own setting:
-            # `compile.memory_policy` tags joint-graph nodes, and the
-            # body's are not in it. Only `LayerStack.run`'s budget reaches them,
-            # and it must be 0.0 or the in-body gather is saved instead of
-            # recomputed.
-            logger.info(
-                "Decoder layers run as a scan: the body is fully "
-                "activation-checkpointed, whatever the memory policy asks for"
-            )
-        # The container holds the same layer modules, so `self.layers` keeps
-        # working and is deliberately not repointed at it.
-        model.layers = StackedLayers(model.layers, self, use_scan=use_scan)
 
     # -- running the layers ------------------------------------------------
 
-    def run(self, h: torch.Tensor, *args, use_scan: bool):
+    def _run_periodic(
+        self,
+        h: torch.Tensor,
+        *args,
+        use_scan: bool,
+        save_regions: tuple[str, ...] = (),
+        **kwargs,
+    ):
+        """``run`` for layers that repeat with a period > 1.
+
+        One step runs a whole period: position ``p``'s template (layer ``p``)
+        with row ``r`` of its stacks, for ``p`` in order. ``scan`` then loops
+        over ``n_rows`` periods, so a hybrid model's body is one period of its
+        different layers (Qwen3.5/3.8: three GatedDeltaNet layers and one
+        attention layer) and compile time stays flat in depth as for
+        homogeneous layers.
+        """
+        templates = list(self.layers.values())[: self.period]
+        layer_shapes = {
+            key: self._effective_layer_shape(self.holder_of(name), key)
+            for _, name, key in self.entries
+            if key in self.holder_of(name).layer_shapes
+        }
+        unmatched = {
+            n for holder in self.holders() for n in holder.layer_shapes
+        } - set(layer_shapes)
+        if unmatched:
+            raise RuntimeError(
+                f"flattened stacks with no layer name: {sorted(unmatched)}"
+            )
+        by_position: dict[int, list[tuple[str, str]]] = {}
+        for position, name, key in self.entries:
+            by_position.setdefault(position, []).append((name, key))
+        save_outputs = use_scan and LAYER_OUTPUT in save_regions
+        moe_pipeline_plan = _prepare_moe_pipeline(
+            templates,
+            h,
+            args,
+            kwargs,
+            pipeline_mode=self.moe_pipeline,
+            pipeline_barriers=self.moe_pipeline_barriers,
+        )
+        load_stat_paths_by_pos = [_ep_load_stat_paths(t) for t in templates]
+        drop_stat_paths_by_pos = [_ep_drop_stat_paths(t) for t in templates]
+        drop_overflow_mask = [
+            is_chunked
+            for t in templates
+            for is_chunked in _ep_drop_overflow_mask(t)
+        ]
+        has_load_stats = any(load_stat_paths_by_pos)
+        has_drop_stats = any(drop_stat_paths_by_pos)
+        # `torch._higher_order_ops.scan` autograd requires floating-point `y`
+        # outputs alongside a differentiating carry; float32 represents integer
+        # route counts up to 2**24 exactly, and we cast back to int32 outside
+        # the scan.
+        stat_dtype = torch.float32 if use_scan else torch.int32
+        if has_load_stats:
+            self._last_ep_load_stats_L2 = None
+        if has_drop_stats:
+            self._last_ep_drop_stats_L2 = None
+            self._last_ep_overflow_L = None
+            self._last_ep_received_L = None
+
+        def body(carry, params, extra=None):
+            if moe_pipeline_plan is not None:
+                def _params_for_pos(position: int) -> dict[str, torch.Tensor]:
+                    layer_params = {
+                        name: (
+                            params[key].view(layer_shapes[key])
+                            if key in layer_shapes
+                            else params[key]
+                        )
+                        for name, key in by_position[position]
+                    }
+                    if extra:
+                        layer_params.update(extra.get(position, {}))
+                    return layer_params
+
+                pipelined_out = _run_moe_pipelined_layers(
+                    carry,
+                    args,
+                    templates,
+                    _params_for_pos,
+                    moe_pipeline_plan,
+                    save_outputs=save_outputs,
+                    kwargs=kwargs,
+                    collect_load_stats=has_load_stats,
+                    collect_drop_stats=has_drop_stats,
+                )
+                if has_load_stats and has_drop_stats:
+                    carry_out, period_load, period_drop = pipelined_out
+                    return (
+                        carry_out,
+                        period_load.to(stat_dtype),
+                        period_drop.to(stat_dtype),
+                    )
+                if has_load_stats or has_drop_stats:
+                    carry_out, period_stats = pipelined_out
+                    return carry_out, period_stats.to(stat_dtype)
+                return pipelined_out
+
+            period_load_bufs: list[torch.Tensor] = []
+            period_drop_bufs: list[torch.Tensor] = []
+            for position, template in enumerate(templates):
+                layer_params = {
+                    name: (
+                        params[key].view(layer_shapes[key])
+                        if key in layer_shapes
+                        else params[key]
+                    )
+                    for name, key in by_position[position]
+                }
+                if extra:
+                    layer_params.update(extra.get(position, {}))
+                if has_load_stats and load_stat_paths_by_pos[position]:
+                    layer_params, pos_bufs = _bind_ep_load_stat_buffers(
+                        load_stat_paths_by_pos[position],
+                        layer_params,
+                        carry.device,
+                        stat_dtype,
+                    )
+                    period_load_bufs.extend(pos_bufs)
+                if has_drop_stats and drop_stat_paths_by_pos[position]:
+                    layer_params, pos_drop_bufs = _bind_ep_drop_stat_buffers(
+                        drop_stat_paths_by_pos[position],
+                        layer_params,
+                        carry.device,
+                        stat_dtype,
+                    )
+                    period_drop_bufs.extend(pos_drop_bufs)
+                carry = functional_call(
+                    template, layer_params, (carry, *args), kwargs
+                )
+                if save_outputs and position < len(templates) - 1:
+                    # A marked copy for the policy to save: backward then
+                    # starts the next layer from it, not from a replay.
+                    with annotate_region(LAYER_OUTPUT):
+                        carry = carry.clone()
+            if has_load_stats and has_drop_stats:
+                return (
+                    carry,
+                    torch.stack(period_load_bufs),
+                    torch.stack(period_drop_bufs),
+                )
+            if has_load_stats:
+                return carry, torch.stack(period_load_bufs)
+            if has_drop_stats:
+                return carry, torch.stack(period_drop_bufs)
+            return carry
+
+        if not use_scan:
+            stacks = {
+                key: getattr(self.holder_of(name), key)
+                for _, name, key in self.entries
+            }
+            if has_load_stats or has_drop_stats:
+                rows_load_stats = []
+                rows_drop_stats = []
+                for row in range(self.n_rows):
+                    res = body(
+                        h, {key: stack[row] for key, stack in stacks.items()}
+                    )
+                    if has_load_stats and has_drop_stats:
+                        h, row_load, row_drop = res
+                        rows_load_stats.append(row_load)
+                        rows_drop_stats.append(row_drop)
+                    elif has_load_stats:
+                        h, row_load = res
+                        rows_load_stats.append(row_load)
+                    else:
+                        h, row_drop = res
+                        rows_drop_stats.append(row_drop)
+                if has_load_stats:
+                    self._last_ep_load_stats_L2 = torch.stack(
+                        rows_load_stats
+                    ).reshape(-1, 2)
+                if has_drop_stats:
+                    self._store_ep_drop_stats(
+                        torch.stack(rows_drop_stats), drop_overflow_mask
+                    )
+                return h
+            for row in range(self.n_rows):
+                h = body(h, {key: stack[row] for key, stack in stacks.items()})
+            return h
+
+        if not self.fsdp_plan:
+            self.fsdp_plan = {
+                name: spec
+                for holder in self.holders()
+                for name, spec in plan_stacked_gathers(holder).items()
+            }
+        # Opt-in FP8 path, per position: see `_plan_periodic_prequantized_gathers`.
+        prequant = self._plan_periodic_prequantized_gathers(templates, layer_shapes)
+        if templates[0].training and not h.requires_grad:
+            raise RuntimeError(
+                "the scan init carry does not require grad, so every layer's "
+                "weight gradient would reflect only itself"
+            )
+        xs = {}
+        for _, name, key in self.entries:
+            param = self.holder_of(name)._parameters[key]
+            xs[key] = param.to_local() if isinstance(param, DTensor) else param
+
+        def scan_body(carry, slices):
+            gathered = {
+                key: gather_slice(slices[key], self.fsdp_plan.get(key))
+                for key in slices
+            }
+            extra = self._periodic_prequantized(slices, prequant)
+            out = body(carry, gathered, extra)
+            period_load = None
+            period_drop = None
+            if has_load_stats and has_drop_stats:
+                out, period_load, period_drop = out
+            elif has_load_stats:
+                out, period_load = out
+            elif has_drop_stats:
+                out, period_drop = out
+            return out, _scan_row_y(out, {}, period_load, period_drop)
+
+        # The remat policy and the EP mesh window as in `run`.
+        with _scan_spmd_mesh_window():
+            carry, ys = scan_with_remat_policy(
+                scan_body, h, xs, frozenset(save_regions)
+            )
+        _, load_ys, drop_ys = _split_scan_ys_full(
+            ys, has_load_stats, has_drop_stats
+        )
+        if load_ys is not None:
+            self._last_ep_load_stats_L2 = load_ys.reshape(-1, 2).to(torch.int32)
+        if drop_ys is not None:
+            self._store_ep_drop_stats(drop_ys, drop_overflow_mask)
+        return carry
+
+    def _plan_periodic_prequantized_gathers(self, templates, layer_shapes):
+        """``(position, buffer prefix, stack keys, spec, quantize, target_prefix)`` per group.
+
+        `_plan_prequantized_gathers` for a periodic stack: each position's
+        template opts in on its own, with that position's stacks (hybrid models
+        such as Qwen3.5 have an MoE in every position). Groups are chosen by
+        the same `_prequantize_groups` planner.
+        """
+        key_of = {(position, name): key for position, name, key in self.entries}
+        plan = [
+            (position, prefix, keys, spec, quantize, target_prefix)
+            for position, template in enumerate(templates)
+            for prefix, _, keys, spec, quantize, target_prefix in (
+                self._prequantize_groups(
+                    template,
+                    key_for=lambda n, p=position: key_of.get((p, n)),
+                    layer_shape=lambda n, k: layer_shapes.get(k),
+                    where=f"position {position} ",
+                )
+            )
+        ]
+        if plan:
+            logger.info(
+                "Scan body quantizes and gathers FP8: %s",
+                [(p[0], p[1]) for p in plan],
+            )
+        return plan
+
+    @staticmethod
+    def _quantize_and_gather(shard, spec, quantize, target_prefix):
+        """FP8 ``(q, scale)`` of one group: ``shard`` quantized with the global
+        per-column scale and gathered in FP8 over ``spec``'s group, reshaped
+        back to ``(*target_prefix, N_total)`` when the stacks were flattened."""
+        all_gather = functools.partial(gather_like, spec=spec)
+        reduce_amax = (
+            functools.partial(reduce_max_like, spec=spec)
+            if spec is not None
+            else None
+        )
+        q, scale = quantize(shard, all_gather, reduce_amax)
+        if target_prefix is not None:
+            q = q.view((*target_prefix, q.shape[-1]))
+        return q, scale
+
+    @staticmethod
+    def _periodic_prequantized(slices, prequant):
+        """``{position: {<prefix>_q, <prefix>_scale}}`` for one periodic row.
+
+        Each group's shards (this rank's row of each stack) are concatenated on
+        the last axis, quantized with the global per-column scale and gathered
+        in FP8 over the stacks' FSDP group, as in `_prequantized_scan_body`.
+        """
+        extra: dict[int, dict[str, torch.Tensor]] = {}
+        for position, prefix, keys, spec, quantize, target_prefix in prequant:
+            shard = torch.cat([slices[k].detach() for k in keys], dim=-1)
+            q, scale = LayerStack._quantize_and_gather(
+                shard, spec, quantize, target_prefix
+            )
+            params = extra.setdefault(position, {})
+            params[f"{prefix}_q"] = q
+            params[f"{prefix}_scale"] = scale
+        return extra
+
+    def _prequantize_groups(self, template, *, key_for, layer_shape, where=""):
+        """``(buffer prefix, layer param names, stack keys, spec, quantize, target_prefix)``.
+
+        The one planner for the FP8 pre-quantized gathers of both scans. A
+        submodule of ``template`` opts in with ``scan_prequantize_groups()``
+        (buffer prefix -> weight names) and ``scan_prequantize(shard,
+        all_gather, reduce_amax)``. A group is used when every weight in it has
+        a stack (``key_for(name)`` is not None) sharded along the same
+        non-column axis by one group: either unflattened with
+        ``0 <= gather_dim < slice_ndim - 1`` (including EP ``gather_dim=1``
+        when ``efsdp * ep > num_experts``), or all flattened
+        (``layer_shape(name, key)`` is not None) with the same leading
+        dimensions and ``gather_dim == 0`` (reshaped back to
+        ``(*target_prefix, N_total)`` after gathering). Otherwise the module
+        quantizes the gathered weight itself.
+        """
+        groups = []
+        for path, mod in template.named_modules():
+            groups_fn = getattr(mod, "scan_prequantize_groups", None)
+            if groups_fn is None:
+                continue
+            for key, weights in groups_fn().items():
+                names = [f"{path}.{w}" if path else w for w in weights]
+                keys = [key_for(n) for n in names]
+                specs = [self.fsdp_plan.get(k) if k else None for k in keys]
+                # An empty group would pass `all` vacuously and index specs[0].
+                if not names or not all(
+                    k is not None
+                    and s is not None
+                    and s.sharded
+                    and s.group_name == specs[0].group_name
+                    and s.gather_dim == specs[0].gather_dim
+                    for k, s in zip(keys, specs)
+                ):
+                    logger.warning(
+                        "Not pre-quantizing %s%s.%s in the scan: its weights "
+                        "aren't all sharded on the same axis and group",
+                        where,
+                        path,
+                        key,
+                    )
+                    continue
+                gather_dim = specs[0].gather_dim
+                slice_ndims = []
+                for w, n, k in zip(weights, names, keys):
+                    holder = self.holder_of(n)
+                    if holder is not None and k in holder._parameters:
+                        slice_ndims.append(holder._parameters[k].ndim - 1)
+                    else:
+                        param = getattr(mod, w, None)
+                        if isinstance(param, torch.Tensor):
+                            slice_ndims.append(param.ndim)
+                if slice_ndims and any(
+                    gather_dim < 0 or gather_dim >= nd - 1 for nd in slice_ndims
+                ):
+                    logger.warning(
+                        "Not pre-quantizing %s%s.%s in the scan: gather_dim=%d "
+                        "shards the trailing column axis",
+                        where,
+                        path,
+                        key,
+                        gather_dim,
+                    )
+                    continue
+                shapes = [layer_shape(n, k) for n, k in zip(names, keys)]
+                target_prefix = None
+                if any(shape is not None for shape in shapes):
+                    if None in shapes or gather_dim != 0:
+                        logger.warning(
+                            "Not pre-quantizing %s%s.%s in the scan: flattened "
+                            "weights must all be flattened with gather_dim=0",
+                            where,
+                            path,
+                            key,
+                        )
+                        continue
+                    prefixes = {tuple(shape[:-1]) for shape in shapes}
+                    if len(prefixes) != 1:
+                        logger.warning(
+                            "Not pre-quantizing %s%s.%s in the scan: flattened "
+                            "weights have mismatched leading shapes %s",
+                            where,
+                            path,
+                            key,
+                            sorted(prefixes),
+                        )
+                        continue
+                    target_prefix = next(iter(prefixes))
+                prefix = f"{path}.{key}" if path else key
+                groups.append(
+                    (
+                        prefix,
+                        names,
+                        keys,
+                        specs[0],
+                        mod.scan_prequantize,
+                        target_prefix,
+                    )
+                )
+        return groups
+
+    def _plan_prequantized_gathers(self, template: nn.Module, layer_shapes):
+        """``(buffer prefix, layer param names, spec, quantize, target_prefix)`` per group.
+
+        The groups `_prequantize_groups` picks for the single-template scan.
+        """
+        names = set(self.names)
+        plan = [
+            (prefix, group_names, spec, quantize, target_prefix)
+            for prefix, group_names, _, spec, quantize, target_prefix in (
+                self._prequantize_groups(
+                    template,
+                    key_for=lambda n: _mangle(n) if n in names else None,
+                    layer_shape=lambda n, k: layer_shapes.get(n),
+                )
+            )
+        ]
+        if plan:
+            logger.info(
+                "Scan body quantizes and gathers FP8: %s",
+                [p[0] for p in plan],
+            )
+        return plan
+
+    def _prequantized_scan_body(
+        self,
+        body,
+        prequant,
+        *,
+        has_load_stats: bool = False,
+        has_drop_stats: bool = False,
+    ):
+        """``run``'s scan body, plus each layer's pre-quantized FP8 weights.
+
+        Like the plain body in ``run`` -- make every row whole with
+        ``gather_slice``, add the row's balancer state, run the layer, return
+        ``_scan_row_y`` (its token counts and/or EP load/drop stats, or a
+        scalar) -- but each group in ``prequant`` is also quantized from this
+        rank's shard, gathered in FP8, reshaped back to its unflattened leading
+        dims when flattened, and passed in as ``<prefix>_q`` /
+        ``<prefix>_scale``. The BF16 gathers stay for their gradient routing.
+        """
+
+        def scan_body(carry, slices):
+            params = {
+                name: gather_slice(
+                    slices[_mangle(name)], self.fsdp_plan.get(_mangle(name))
+                )
+                for name in self.names
+            }
+            for prefix, names, spec, quantize, target_prefix in prequant:
+                shard = torch.cat(
+                    [slices[_mangle(n)].detach() for n in names], dim=-1
+                )
+                q, scale = LayerStack._quantize_and_gather(
+                    shard, spec, quantize, target_prefix
+                )
+                params[f"{prefix}_q"] = q
+                params[f"{prefix}_scale"] = scale
+            biases, counts = self._row_balancer_state(slices)
+            out = body(carry, {**params, **biases, **counts})
+            row_stats = None
+            row_drop_stats = None
+            if has_load_stats and has_drop_stats:
+                out, row_stats, row_drop_stats = out
+            elif has_load_stats:
+                out, row_stats = out
+            elif has_drop_stats:
+                out, row_drop_stats = out
+            # As in the plain body in ``run``.
+            return out, _scan_row_y(out, counts, row_stats, row_drop_stats)
+
+        return scan_body
+
+    def _defer_grad_reduce(
+        self, xs: dict[str, torch.Tensor], deferred: list[str]
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Size]]:
+        """Sets ``xs`` up to reduce each ``deferred`` gradient one step later.
+
+        A layer's expert gradients finish late in its backward step, and their
+        reduce-scatters then wait at the end of the step: torch's scan autograd
+        writes every reduced gradient in the step that made it. So the body
+        carries them instead, unreduced, as Lineage's backward scan does
+        (``maxtext/experimental/lineage/ops.py:806-815``)::
+
+            forward carry   (h, pending)    pending: zeros, never read
+            backward carry  (dh, d pending) d pending = layer i's gradient
+
+            step i:  w_i     = gather_slice_deferred(shard_i, pending)
+                     h       = layer_i(h, w_i)
+                     pending = pending_grad(shard_i)  # bwd: reduce d pending
+
+        Backward step i therefore reduce-scatters layer i+1's gradient into
+        row i, and ``_GradToNextLayerRow`` shifts it onto row i+1. Layer 0's
+        gradient leaves the loop in the backward carry and is reduced after
+        it, into the last row: that is the initial ``pending``. The first
+        backward step reduce-scatters the zero gradient of the final carry,
+        the price of not peeling a step out of the loop.
+
+        Returns the initial ``pending`` and the gathered shape of each, by
+        per-layer name. Both empty when nothing is deferred.
+        """
+        pending, shapes = {}, {}
+        for name in deferred:
+            key = _mangle(name)
+            spec = self.fsdp_plan.get(key)
+            check_grad_reduce_deferrable(name, spec)
+            xs[key] = _GradToNextLayerRow.apply(xs[key])
+            shapes[name] = gathered_shape(xs[key].shape[1:], spec)
+            pending[name] = pending_grad(xs[key][-1], spec, shapes[name])
+        return pending, shapes
+
+    def _row_balancer_state(
+        self, slices: dict[str, torch.Tensor]
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+        """One scan row's MoE balancer buffers, by per-layer name.
+
+        Returns the row's slice of each stacked bias, and zeros for each token
+        counter. ``MoE.forward`` adds into the counter, and a scan body may
+        only write a tensor it allocated itself (the rule
+        ``discarded_token_counter`` works around), so the row counts into
+        fresh zeros and returns them as y. Both empty with load balancing off.
+        """
+        biases, counts = {}, {}
+        for path in self.balanced_moes:
+            bias = slices[_mangle(f"{path}.expert_bias_E")]
+            biases[f"{path}.expert_bias_E"] = bias
+            # Same shape and dtype as the counter buffer
+            # (`TokenChoiceTopKRouter.__init__`).
+            counts[f"{path}.router.tokens_per_expert_E"] = torch.zeros_like(bias)
+        return biases, counts
+
+    @staticmethod
+    def _effective_layer_shape(
+        holder: LayerStackHolder, key: str
+    ) -> torch.Size:
+        """Per-layer shape for a flattened stack (EP-local when sharded on ``ep``).
+
+        Both the scan body (``gather_slice`` over ``efsdp``) and the non-scan
+        loop (SimpleFSDP ``replicate_compute`` returning the EP-local tensor)
+        receive only this rank's ``shape[0] // ep_size`` local experts.
+        """
+        shape = holder.layer_shapes[key]
+        param = holder._parameters.get(key)
+        if LayerStackHolder._is_ep_sharded_dtensor(param):
+            assert isinstance(param, DTensor)
+            ep_size = param.device_mesh.size(-1)
+            if shape[0] % ep_size != 0:
+                raise ValueError(
+                    f"ep={ep_size} does not divide dim0={shape[0]} of "
+                    f"{list(shape)} for flattened stack {key!r}"
+                )
+            return torch.Size((shape[0] // ep_size, *shape[1:]))
+        return shape
+
+    def run(
+        self,
+        h: torch.Tensor,
+        *args,
+        use_scan: bool,
+        save_regions: tuple[str, ...] = (),
+        deferred_grad_reduce: tuple[str, ...] = (),
+        **kwargs,
+    ):
         """Run the layers out of the stacks, one at a time or as one ``scan``.
 
-        Both paths run the same ``body``. Layer 0 acts as the template:
+        Both paths run the same ``body``. The first layer acts as the template:
         ``functional_call`` runs its ``forward`` with another layer's weights.
         The layers' own buffers (the RoPE cache) are identical across layers, so
         the template's are correct on every iteration.
+
+        An MoE's load-balancing buffers are the exception: each layer routes
+        off its own ``expert_bias_E`` and counts into its own
+        ``tokens_per_expert_E``, which the optimizer pre-hook then reads and
+        resets. The loop passes layer i's buffers to the body. The scan takes
+        the biases as one more ``[n_layers, E]`` input and returns the counts
+        as its ``[n_layers, E]`` output, which are added to each layer's
+        counter after the scan (as MaxText's scanned DeepSeek sows its bias
+        update, ``models/deepseek.py``).
 
         One difference is who slices the stacks. The loop indexes them itself;
         ``scan`` takes them as its ``xs``, slicing along their leading layer
@@ -643,37 +2475,120 @@ class LayerStack:
         llama3-70b, which does not fit. ``scan`` instead passes this rank's
         *shard* of each stack and gathers one layer inside the body, so only
         one layer is ever whole. See ``scan_fsdp``.
+
+        ``deferred_grad_reduce`` names per-layer parameters whose gradient
+        reduce-scatter runs one backward scan step later; see
+        ``_defer_grad_reduce``. Those this stack does not have are ignored.
         """
         assert self._unregistered and not self._views_attached
-        template = self.layers["0"]
+        deferred = [n for n in self.names if n in deferred_grad_reduce]
+        if deferred and (self.period > 1 or not use_scan):
+            raise ValueError(
+                "compile.scan_deferred_grad_reduce needs a scan of layers with "
+                f"period 1; this stack has period {self.period}, use_scan="
+                f"{use_scan}"
+            )
+        if self.period > 1:
+            return self._run_periodic(
+                h, *args, use_scan=use_scan, save_regions=save_regions, **kwargs
+            )
+        template = self.template
         # Original per-layer shape of each flattened stack, by per-layer name.
-        # The body views a gathered layer back to it. Stacks that weren't
+        # The body views a gathered layer back to it. Under EP, both scan
+        # (`gather_slice`) and non-scan SimpleFSDP (`replicate_compute`) gather
+        # only `efsdp` (not `ep`), so a stack sharded on `ep` has
+        # `shape[0] // ep_size` local experts in the body. Stacks that weren't
         # flattened aren't listed and pass through as they are.
         layer_shapes = {
-            name: self.holder.layer_shapes[_mangle(name)]
+            name: self._effective_layer_shape(
+                self.holder_of(name), _mangle(name)
+            )
             for name in self.names
-            if _mangle(name) in self.holder.layer_shapes
+            if _mangle(name) in self.holder_of(name).layer_shapes
         }
         # Ensure every flattened stack in the holder maps to a layer parameter.
         # Otherwise, it would enter `body` still flattened without being reshaped.
-        unmatched = set(self.holder.layer_shapes) - {
-            _mangle(n) for n in layer_shapes
-        }
+        unmatched = {
+            n for holder in self.holders() for n in holder.layer_shapes
+        } - {_mangle(n) for n in layer_shapes}
         if unmatched:
             raise RuntimeError(
                 f"flattened stacks with no layer name: {sorted(unmatched)}"
             )
 
+        moe_pipeline_plan = _prepare_moe_pipeline(
+            [template],
+            h,
+            args,
+            kwargs,
+            pipeline_mode=self.moe_pipeline,
+            pipeline_barriers=self.moe_pipeline_barriers,
+        )
+        load_stat_paths = _ep_load_stat_paths(template)
+        drop_stat_paths = _ep_drop_stat_paths(template)
+        drop_overflow_mask = _ep_drop_overflow_mask(template)
+        has_load_stats = bool(load_stat_paths)
+        has_drop_stats = bool(drop_stat_paths)
+        # Same float32 scan-output rule as `_run_periodic`.
+        stat_dtype = torch.float32 if use_scan else torch.int32
+        if has_load_stats:
+            self._last_ep_load_stats_L2 = None
+        if has_drop_stats:
+            self._last_ep_drop_stats_L2 = None
+            self._last_ep_overflow_L = None
+            self._last_ep_received_L = None
+
         def body(carry, params):
-            # Layer 0's module stands in for every layer, one row at a time.
-            # That is what makes the scan body a single traced graph instead of
-            # n_layers of them. It has no parameters of its own to collide with,
-            # because they were unregistered when the stacks were allocated.
+            # The first layer's module stands in for every layer, one row at a
+            # time. That is what makes the scan body a single traced graph
+            # instead of n_layers of them. It has no parameters of its own to
+            # collide with, because they were unregistered when the stacks were
+            # allocated.
             params = {
                 n: t.view(layer_shapes[n]) if n in layer_shapes else t
                 for n, t in params.items()
             }
-            return functional_call(template, params, (carry, *args))
+            if moe_pipeline_plan is not None:
+                pipelined_out = _run_moe_pipelined_layers(
+                    carry,
+                    args,
+                    [template],
+                    lambda _pos: params,
+                    moe_pipeline_plan,
+                    save_outputs=False,
+                    kwargs=kwargs,
+                    collect_load_stats=has_load_stats,
+                    collect_drop_stats=has_drop_stats,
+                )
+                if has_load_stats and has_drop_stats:
+                    carry_out, row_load, row_drop = pipelined_out
+                    return (
+                        carry_out,
+                        row_load.to(stat_dtype),
+                        row_drop.to(stat_dtype),
+                    )
+                if has_load_stats or has_drop_stats:
+                    carry_out, row_stats = pipelined_out
+                    return carry_out, row_stats.to(stat_dtype)
+                return pipelined_out
+            load_bufs: list[torch.Tensor] = []
+            drop_bufs: list[torch.Tensor] = []
+            if has_load_stats:
+                params, load_bufs = _bind_ep_load_stat_buffers(
+                    load_stat_paths, params, carry.device, stat_dtype
+                )
+            if has_drop_stats:
+                params, drop_bufs = _bind_ep_drop_stat_buffers(
+                    drop_stat_paths, params, carry.device, stat_dtype
+                )
+            out = functional_call(template, params, (carry, *args), kwargs)
+            if has_load_stats and has_drop_stats:
+                return out, torch.stack(load_bufs), torch.stack(drop_bufs)
+            if has_load_stats:
+                return out, torch.stack(load_bufs)
+            if has_drop_stats:
+                return out, torch.stack(drop_bufs)
+            return out
 
         # One [n_layers, *shape] stack per parameter, keyed by its mangled
         # name. For llama3-70B, unsharded, that is
@@ -691,7 +2606,11 @@ class LayerStack:
             # find nothing sharded, and silently run every layer on this rank's
             # shard of it.
             if not self.fsdp_plan:
-                self.fsdp_plan = plan_stacked_gathers(self.holder)
+                self.fsdp_plan = {
+                    name: spec
+                    for holder in self.holders()
+                    for name, spec in plan_stacked_gathers(holder).items()
+                }
             if template.training and not h.requires_grad:
                 # When the init carry doesn't require grad, `scan`'s backward
                 # returns `zeros_like(carry)`. That cuts the gradient chain
@@ -708,61 +2627,297 @@ class LayerStack:
             # instead, and the body gathers one layer.
             xs = {}
             for name in self.names:
-                param = self.holder._parameters[_mangle(name)]
+                param = self.holder_of(name)._parameters[_mangle(name)]
                 xs[_mangle(name)] = (
                     param.to_local() if isinstance(param, DTensor) else param
                 )
+            for path in self.balanced_moes:
+                name = f"{path}.expert_bias_E"
+                xs[_mangle(name)] = torch.stack(
+                    [layer.get_buffer(name) for layer in self.layers.values()]
+                )
+
+            # Before `scan_body` reads `xs`: this swaps in the deferred stacks.
+            pending, pending_shapes = self._defer_grad_reduce(xs, deferred)
 
             def scan_body(carry, slices):
+                if deferred:
+                    carry, pending = carry
                 # `scan` hands the body row i of every stack, under the same
                 # keys, and `gather_slice` makes each row whole.
-                out = body(
-                    carry,
-                    {
-                        name: gather_slice(
-                            slices[_mangle(name)], self.fsdp_plan.get(_mangle(name))
-                        )
-                        for name in self.names
-                    },
-                )
+                params = {
+                    name: gather_slice_deferred(
+                        slices[_mangle(name)],
+                        pending[name],
+                        self.fsdp_plan[_mangle(name)],
+                    )
+                    if name in deferred
+                    else gather_slice(
+                        slices[_mangle(name)], self.fsdp_plan.get(_mangle(name))
+                    )
+                    for name in self.names
+                }
+                biases, counts = self._row_balancer_state(slices)
+                out = body(carry, {**params, **biases, **counts})
+                row_stats = None
+                row_drop_stats = None
+                if has_load_stats and has_drop_stats:
+                    out, row_stats, row_drop_stats = out
+                elif has_load_stats:
+                    out, row_stats = out
+                elif has_drop_stats:
+                    out, row_drop_stats = out
+                y = _scan_row_y(out, counts, row_stats, row_drop_stats)
+                if deferred:
+                    # In the backward, reduce-scatter the gradient carried in
+                    # from layer i+1's step, which ran just before.
+                    out = (
+                        out,
+                        {
+                            name: pending_grad(
+                                slices[_mangle(name)],
+                                self.fsdp_plan[_mangle(name)],
+                                pending_shapes[name],
+                            )
+                            for name in deferred
+                        },
+                    )
                 # A `scan` body returns (next_carry, y), and `scan` stacks the y
                 # of every iteration into one `[n_layers, ...]` output. We only
                 # want the last hidden state, which is the carry. Returning `out`
                 # as y as well would stack all n_layers of them -- for llama3-70B
                 # that is 80 x the full activation -- and then throw the whole
                 # thing away. `scan` does not accept a body with no y, so return
-                # a scalar and drop it.
-                return out, out.new_zeros(())
+                # a scalar and drop it -- or the row's balancer token counts
+                # and/or EP load/drop stats (see `_scan_row_y`).
+                return out, y
 
-            # Budget 0.0 forces the gathered weight to be recomputed in the
-            # backward. Left alone, the partitioner saves it -- a collective
-            # looks expensive to redo -- and the saved copy is carried out of
-            # the loop, which is the whole memory win gone.
-            #
-            # It costs a full recompute of the body. Tagging just the gather
-            # would be cheaper, but that tag lives in `node.meta["custom"]`,
-            # which the body's re-trace drops before it reaches any node inside
-            # the scan. Switch once the meta survives.
-            #
-            # The one exception is the MoE aux loss's expert counts: redoing
-            # their all-reduce in backward is an exposed DCN round trip per
-            # layer on multi-slice. The window tags the re-traced joint graph
-            # to save just those, and is exactly budget 0.0 for a body without
-            # them. See `scan_remat_policy`.
-            #
-            # The patch is process-global, so it has to be a window; it closes
-            # when this call returns. `test_layer_stack.py` checks both halves.
-            with scan_body_remat_window():
-                carry, _ = scan(scan_body, h, xs)
+            # Opt-in FP8 path: modules that define `scan_prequantize_groups`
+            # get their weights quantized per shard and gathered in FP8. With
+            # no such module, `prequant` is empty and the body above runs as is.
+            prequant = self._plan_prequantized_gathers(template, layer_shapes)
+            if prequant:
+                if deferred:
+                    raise ValueError(
+                        "compile.scan_deferred_grad_reduce does not support the "
+                        "FP8 pre-quantized scan body"
+                    )
+                scan_body = self._prequantized_scan_body(
+                    body,
+                    prequant,
+                    has_load_stats=has_load_stats,
+                    has_drop_stats=has_drop_stats,
+                )
+
+            # The policy picks what the body saves for backward, by region.
+            # Left alone, the partitioner would save the gathered weight, and
+            # the saved copy is carried out of the loop: the whole memory win
+            # gone. See `scan_remat_policy`.
+            # The EP mesh window: see `_scan_spmd_mesh_window`.
+            init = (h, pending) if deferred else h
+            with _scan_spmd_mesh_window():
+                carry, ys = scan_with_remat_policy(
+                    scan_body, init, xs, frozenset(save_regions)
+                )
+            if deferred:
+                carry, _ = carry
+            counts_ys, stats_ys, drop_ys = _split_scan_ys_full(
+                ys, has_load_stats, has_drop_stats
+            )
+            # Outside the scan, so a plain write to each layer's own counter.
+            # Only the forward's counts land here: backward's recompute counts
+            # into its own zeros, so nothing is counted twice.
+            for name, rows in counts_ys.items():
+                for layer, row in zip(self.layers.values(), rows, strict=True):
+                    layer.get_buffer(name).add_(row)
+            if stats_ys is not None:
+                self._last_ep_load_stats_L2 = stats_ys.reshape(-1, 2).to(
+                    torch.int32
+                )
+            if drop_ys is not None:
+                self._store_ep_drop_stats(drop_ys, drop_overflow_mask)
             return carry
 
-        stacks = {_mangle(n): getattr(self.holder, _mangle(n)) for n in self.names}
-        for i in range(self.n_layers):
-            h = body(h, {n: stacks[_mangle(n)][i] for n in self.names})
+        stacks = {
+            _mangle(n): getattr(self.holder_of(n), _mangle(n)) for n in self.names
+        }
+        rows_load_stats = []
+        rows_drop_stats = []
+        for i, layer in enumerate(self.layers.values()):
+            # Layer i's own balancer buffers, so its routing reads its bias and
+            # its counts land in its counter.
+            balancer = {
+                f"{path}.{b}": layer.get_buffer(f"{path}.{b}")
+                for path in self.balanced_moes
+                for b in _BALANCER_BUFFERS
+            }
+            params = {n: stacks[_mangle(n)][i] for n in self.names}
+            h = body(h, {**params, **balancer})
+            if has_load_stats and has_drop_stats:
+                h, row_load, row_drop = h
+                rows_load_stats.append(row_load)
+                rows_drop_stats.append(row_drop)
+            elif has_load_stats:
+                h, row_load = h
+                rows_load_stats.append(row_load)
+            elif has_drop_stats:
+                h, row_drop = h
+                rows_drop_stats.append(row_drop)
+        if has_load_stats:
+            self._last_ep_load_stats_L2 = torch.stack(rows_load_stats).reshape(
+                -1, 2
+            )
+        if has_drop_stats:
+            self._store_ep_drop_stats(
+                torch.stack(rows_drop_stats), drop_overflow_mask
+            )
         return h
 
 
-def _apply_stacked_layers(model: nn.Module, *, use_scan: bool) -> None:
+def shard_expert_stacks(
+    model: nn.Module, *, parallelism_context: Any, training: Any
+) -> bool:
+  """Shards the routed-expert stacks on the expert meshes, as EP + SimpleFSDP do.
+
+  Unstacked, each layer's experts get EP from their own sharding config (the
+  expert axis, dim 0, over ``ep``) and then ``apply_simple_fsdp`` shards them
+  over ``edp_shard`` with ``ep`` as the model-parallel axis. Stacked, those modules
+  have no parameters, so both walks find nothing. This does the same for each
+  expert holder (one per scan segment that has routed experts), one axis
+  further in (dim 0 of a stack is the layer axis), and must run before
+  ``apply_simple_fsdp``, whose own walk then skips the holders.
+
+  Returns:
+    Whether anything was sharded (False without EP or on an unstacked model).
+
+  Raises:
+    ValueError: if EP is enabled on a stacked model but no routed-expert
+      stacks were found under ``_EXPERT_STACK_PREFIX``.
+  """
+  if not getattr(parallelism_context, "ep_enabled", False):
+    return False
+  if not isinstance(getattr(model, "layers", None), StackedLayers):
+    return False
+  holders = [
+      stack.expert_holder
+      for stack in model.layers.stacks
+      if stack.expert_holder is not None
+  ]
+  if not holders:
+    raise ValueError(
+        f"expert parallelism (ep={parallelism_context.ep}) is enabled on a stacked "
+        f"model, but no routed-expert stacks were found under prefix "
+        f"{_EXPERT_STACK_PREFIX!r}"
+    )
+  for holder in holders:
+    _shard_expert_holder(holder, parallelism_context=parallelism_context, training=training)
+  return True
+
+
+def _shard_expert_holder(
+    holder: nn.Module, *, parallelism_context: Any, training: Any
+) -> None:
+  """Shards one expert holder's stacks over ``ep`` (dim 1), then ``edp_shard``."""
+  # pylint: disable=g-import-not-at-top
+  import spmd_types as spmd
+  from spmd_types import SpmdType
+
+  from torchtitan.config import TORCH_DTYPE_MAP
+  from torchtitan.experiments.graph_trainer.simple_fsdp import (
+      data_parallel,
+      MixedPrecisionPolicy,
+  )
+  from torchtitan.models.common.moe_sharding import DP_REPLICATE, EDP_SHARD, EP
+  # pylint: enable=g-import-not-at-top
+
+  replicate = parallelism_context.dp_replicate_enabled
+  edp_mesh = parallelism_context.get_optional_mesh(
+      ["dp_replicate", "edp_shard"] if replicate else ["edp_shard"]
+  )
+  assert edp_mesh is not None
+  edp_shard_size = edp_mesh["edp_shard"].size()
+  total_expert_ranks = edp_shard_size * parallelism_context.ep
+
+  # When edp_shard * ep > num_experts (e.g. 64 * 8 = 512 > 256 on TPU7x 4x8x8)
+  # and divides evenly into [E, K], flatten `[L, E, K, N] -> [L, E*K, N]`
+  # before EP/eFSDP sharding so both EP and eFSDP split contiguous dim-1
+  # blocks. This avoids `gather_dim=1` / `movedim(1, 0).contiguous()` transpose
+  # copies and lets EP stacks reuse the contiguous `dim=0` collective and
+  # pre-quantized scan-gather paths.
+  if hasattr(holder, "flatten_for"):
+    holder.flatten_for(total_expert_ranks)
+
+  # `expert_param_placement_sparse` with the expert axis moved to dim 1.
+  layout = SpmdType({DP_REPLICATE: spmd.R, EDP_SHARD: spmd.R, EP: spmd.S(1)})
+  dim1_sizes = []
+  for name, param in list(holder._parameters.items()):
+    if param is None:
+      continue
+    dim1_sizes.append(param.shape[1])
+    holder._spmd_distribute_state(
+        parallelism_context, name, param, layout, is_param=True
+    )
+  assert dim1_sizes
+  # As `apply_simple_fsdp`: dim 1 while edp_shard x ep divides it (either
+  # `edp_shard * ep <= num_experts` or flattened above), else dim 2.
+  shard_dim = (
+      1 if all(s % total_expert_ranks == 0 for s in dim1_sizes) else 2
+  )
+  data_parallel(
+      holder,
+      edp_mesh,
+      "hybrid_shard" if replicate else "fully_shard",
+      mp_policy=MixedPrecisionPolicy(
+          param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
+          reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
+      ),
+      shard_dim=shard_dim,
+      non_dp_mesh=parallelism_context.get_optional_mesh("ep"),
+  )
+  logger.info(
+      "Sharded %d routed-expert stacks over ep=%d (dim 1) and edp_shard=%d (dim %d%s)",
+      len(holder._parameters),
+      parallelism_context.ep,
+      edp_shard_size,
+      shard_dim,
+      ", flattened" if getattr(holder, "layer_shapes", None) else "",
+  )
+
+
+def _segments(
+    layers: nn.ModuleDict, segment_lengths: tuple[int, ...]
+) -> list[nn.ModuleDict]:
+    """Splits ``layers`` into consecutive runs of ``segment_lengths`` layers.
+
+    No lengths means one run of every layer. Each run keeps the model's keys,
+    so errors and checkpoints still say ``layers.<i>``.
+    """
+    keys = list(layers.keys())
+    lengths = segment_lengths or (len(keys),)
+    if sum(lengths) != len(keys) or min(lengths) < 1:
+        raise ValueError(
+            f"segment lengths {list(lengths)} must be positive and add up to "
+            f"the model's {len(keys)} layers"
+        )
+    segments, start = [], 0
+    for length in lengths:
+        segments.append(
+            nn.ModuleDict({k: layers[k] for k in keys[start : start + length]})
+        )
+        start += length
+    return segments
+
+
+def _apply_stacked_layers(
+    model: nn.Module,
+    *,
+    use_scan: bool,
+    save_regions: tuple[str, ...] = (),
+    segment_lengths: tuple[int, ...] = (),
+    deferred_grad_reduce: tuple[str, ...] = (),
+    moe_pipeline: int = 0,
+    moe_pipeline_barriers: int = 0,
+) -> None:
     """Stack the decoder layers' weights, and with ``use_scan`` run them as one.
 
     Called from the model's own ``__init__`` (see
@@ -776,8 +2931,15 @@ def _apply_stacked_layers(model: nn.Module, *, use_scan: bool) -> None:
       them itself, which means its config went through ``tpu_model_class``.
       Stacking works by swapping that container for one that runs the layers out
       of the stacks.
-    * The layers are homogeneous, and no layer is an MoE with load balancing
-      on. Both checked, by :func:`check_layers_are_stackable`.
+    * The layers are homogeneous or repeat a fixed period at least twice (e.g.
+      Qwen3.5's 3 GatedDeltaNet + 1 attention), checked by
+      :func:`check_layers_are_stackable`. An MoE's load-balancing buffers are
+      the exception; ``LayerStack.run`` passes each layer its own (period 1
+      only). A model whose layers come in runs of different shapes
+      (DeepSeek-V3: 3 dense, then 58 MoE) passes the run lengths as
+      ``segment_lengths``. Each run gets its own stacks, on its own holder, and
+      its own ``scan``; each
+      run only has to be homogeneous or periodic.
     * The layer signature is ``(h, *args)``, where ``h`` is the hidden state and
       layer ``i`` takes layer ``i-1``'s output. ``h`` is the only argument that
       changes between layers; ``*args`` (RoPE cache, attention masks) has to be
@@ -822,35 +2984,143 @@ def _apply_stacked_layers(model: nn.Module, *, use_scan: bool) -> None:
                 "scanned decoder layers need the scan backward patch and it did"
                 " not install; the warning above says which case this is."
             )
+        # Let scan run under torch.autocast("tpu"), as PyTorch already does for
+        # CUDA; autocast still casts the ops inside the body. Remove once
+        # PyTorch's HOP fallthrough list includes AutocastPrivateUse1.
+        autocast_tpu = torch._C.DispatchKey.AutocastPrivateUse1
+        if autocast_tpu not in scan_op.py_kernels:
+            scan_op.fallthrough(autocast_tpu)
 
-    holder = LayerStackHolder()
-    setattr(model, STACK_ATTR, holder)
-    stack = LayerStack(model.layers, holder)
-    stack.unregister_and_allocate()
-    stack.install(model, use_scan=use_scan)
-    logger.info(
-        "Stacked %d weights across %d layers, run as a %s",
-        len(stack.names),
-        stack.n_layers,
-        "scan" if use_scan else "loop",
+    # Only a rewritten model calls its layers container. A stock `Decoder`
+    # loops over the layers directly, so it would ignore the stacks and
+    # quietly train nothing.
+    if not runs_layer_loop(model):
+        raise TypeError(
+            f"{type(model).__name__} does not run its layers through its "
+            "layers container, so stacking them would have no effect; the "
+            "model config has to go through `tpu_model_class` first."
+        )
+    segments = _segments(model.layers, segment_lengths)
+    stacks = []
+    for i, layers in enumerate(segments):
+        # One segment keeps the plain name, so existing models are unchanged.
+        # Each holder is its own module, and the sharding code finds every
+        # holder by walking `model.modules()`.
+        suffix = "" if len(segments) == 1 else f"_{i}"
+        holder = LayerStackHolder()
+        setattr(model, STACK_ATTR + suffix, holder)
+        expert_holder = LayerStackHolder()
+        stack = LayerStack(
+            layers,
+            holder,
+            expert_holder,
+            moe_pipeline=moe_pipeline,
+            moe_pipeline_barriers=moe_pipeline_barriers,
+        )
+        stack.unregister_and_allocate()
+        if LAYER_OUTPUT in save_regions and stack.period == 1:
+            raise ValueError(
+                f"save region {LAYER_OUTPUT!r} needs layers that repeat with a "
+                "period > 1; a one-layer scan body already saves its input"
+            )
+        if expert_holder._parameters:
+            setattr(model, EXPERT_STACK_ATTR + suffix, expert_holder)
+        else:
+            stack.expert_holder = None
+        stack.install(model)
+        stacks.append(stack)
+        logger.info(
+            "Stacked %d weights across layers %s-%s (period %d), run as a %s",
+            len(stack.entries),
+            next(iter(layers.keys())),
+            next(reversed(layers.keys())),
+            stack.period,
+            "scan" if use_scan else "loop",
+        )
+    if use_scan:
+        # Logged because `compile.memory_policy` does not reach the
+        # body's nodes; only `save_regions` does. See `scan_remat_policy`.
+        has_moe = any(isinstance(m, MoE) for m in model.layers.modules())
+        logger.info(
+            "Decoder layers run as %d scan(s): the body recomputes everything "
+            "but %ssave regions %s",
+            len(stacks),
+            "its MoE expert counts (if all-reduced) and " if has_moe else "",
+            list(save_regions),
+        )
+    # Checked here, at build time: a misspelt name would otherwise defer
+    # nothing and look like a run with no effect.
+    stacked_names = {n for stack in stacks for n in stack.names}
+    unknown = set(deferred_grad_reduce) - stacked_names
+    if unknown:
+        raise ValueError(
+            f"compile.scan_deferred_grad_reduce names {sorted(unknown)}, which "
+            f"are not stacked layer parameters; those are {sorted(stacked_names)}"
+        )
+    # The container holds the same layer modules, so each stack's `layers`
+    # keeps working and is deliberately not repointed at it.
+    model.layers = StackedLayers(
+        model.layers,
+        stacks,
+        use_scan=use_scan,
+        save_regions=save_regions,
+        deferred_grad_reduce=deferred_grad_reduce,
     )
 
 
 @functools.cache
-def _stacked_model_class(config_cls: type, use_scan: bool) -> type:
+def _stacked_model_class(
+    config_cls: type,
+    use_scan: bool,
+    save_regions: tuple[str, ...] = (),
+    segment_lengths: tuple[int, ...] = (),
+    deferred_grad_reduce: tuple[str, ...] = (),
+    moe_pipeline: int = 0,
+    moe_pipeline_barriers: int = 0,
+) -> type:
     """Build the ``Stacked<Model>`` subclass that stacks itself on construction.
 
     It subclasses whatever layer-loop class ``tpu_model_class`` builds, because
     the model has to run its layers through its layers container for stacking to
     do anything. Its ``__init__`` builds the model as usual and then stacks it.
 
-    One class per (config class, ``use_scan``), cached.
+    One class per (config class, ``use_scan``, ``save_regions``,
+    ``segment_lengths``, ``deferred_grad_reduce``, ``moe_pipeline``,
+    ``moe_pipeline_barriers``), cached.
     """
     base = tpu_model_class(config_cls)
 
     def __init__(self, *args, **kwargs):
         base.__init__(self, *args, **kwargs)
-        _apply_stacked_layers(self, use_scan=use_scan)
+        _apply_stacked_layers(
+            self,
+            use_scan=use_scan,
+            save_regions=save_regions,
+            segment_lengths=segment_lengths,
+            deferred_grad_reduce=deferred_grad_reduce,
+            moe_pipeline=moe_pipeline,
+            moe_pipeline_barriers=moe_pipeline_barriers,
+        )
+
+    def parallelize(self, **kwargs):
+        if use_scan:
+            from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (  # pylint: disable=g-import-not-at-top
+                configure_simple_fsdp_shard_dims,
+            )
+
+            pdims = kwargs.get("parallelism_context")
+            shard_expert_stacks(
+                self,
+                parallelism_context=pdims,
+                training=kwargs.get("training"),
+            )
+            configure_simple_fsdp_shard_dims(self, pdims)
+        model = base.parallelize(self, **kwargs)
+        if use_scan:
+            for holder in model.modules():
+                if hasattr(holder, "build_split_meshes"):
+                    holder.build_split_meshes()
+        return model
 
     def get_nparams_and_flops(
         self, model: nn.Module, seq_len: int
@@ -878,11 +3148,19 @@ def _stacked_model_class(config_cls: type, use_scan: bool) -> type:
         name,
         config_body={"get_nparams_and_flops": get_nparams_and_flops},
         __init__=__init__,
+        parallelize=parallelize,
     )
 
 
 def with_tpu_stacked_layers(
-    model_config: Decoder.Config, *, use_scan: bool
+    model_config: Decoder.Config,
+    *,
+    use_scan: bool,
+    save_regions: tuple[str, ...] = (),
+    segment_lengths: tuple[int, ...] = (),
+    deferred_grad_reduce: tuple[str, ...] = (),
+    moe_pipeline: int = 0,
+    moe_pipeline_barriers: int = 0,
 ) -> Decoder.Config:
     """Put ``model_config`` on a model that arrives already stacked.
 
@@ -893,11 +3171,28 @@ def with_tpu_stacked_layers(
 
     ``use_scan`` additionally runs the layers as one ``scan`` rather than one
     at a time; it is fixed at construction because it decides which container
-    ``model.layers`` becomes.
+    ``model.layers`` becomes. ``save_regions`` names the regions the scan body
+    keeps for backward; see ``scan_remat_policy``. ``segment_lengths`` splits
+    the layers into consecutive runs, each stacked and scanned on its own, for
+    models whose layers are not all the same shape; empty means one run.
+    ``deferred_grad_reduce`` names per-layer parameters whose gradient
+    reduce-scatter moves to the next backward scan step; see
+    ``LayerStack._defer_grad_reduce``.
+    ``moe_pipeline`` and ``moe_pipeline_barriers`` are
+    ``compile.scan_moe_pipeline`` and ``compile.scan_moe_pipeline_barriers``.
 
     Builds on :func:`tpu_model_class`, and has to be applied in the same place
     and for the same reasons; see its docstring.
     """
     return derive(
-        model_config, _stacked_model_class(type(model_config), use_scan).Config
+        model_config,
+        _stacked_model_class(
+            type(model_config),
+            use_scan,
+            save_regions,
+            segment_lengths,
+            deferred_grad_reduce,
+            moe_pipeline,
+            moe_pipeline_barriers,
+        ).Config,
     )

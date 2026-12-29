@@ -6,8 +6,9 @@ from torch import nn
 from torch.nn.attention import sdpa_kernel
 import torch.nn.functional as F
 from torch.utils._python_dispatch import TorchDispatchMode
-from torchtitan.tools.logging import logger
+from torchtitan.models.common.linear import Linear
 
+logger = logging.getLogger(__name__)
 
 SPLASH_KEYS = {
     "block_q", "block_kv", "block_dkv", "block_kv_compute",
@@ -30,6 +31,42 @@ def extract_splash_kwargs(sa_config: Any) -> dict[str, Any]:
   return kwargs
 
 
+def splash_knobs_from_config(sa_config: Any) -> Any:
+  """SplashKnobs from the sa_* fields of a SplashAttentionKernelConfig.
+
+  Fields ``sa_config`` lacks (e.g. ``sa_config`` is None) keep their defaults.
+  """
+  from torchtitan.experiments.tpu.kernels.splash_attention import SplashKnobs  # pylint: disable=g-import-not-at-top
+
+  sources = {
+      "use_tokamax": "sa_use_tokamax",
+      "max_block": "sa_max_block",
+      "max_compute_block": "sa_max_compute_block",
+      "block_q_override": "sa_block_q_override",
+      "block_kv_override": "sa_block_kv_override",
+      "block_q_dkv_override": "sa_block_q_dkv_override",
+      "block_kv_dkv_override": "sa_block_kv_dkv_override",
+      "block_kv_dkv_compute_override": "sa_block_kv_dkv_compute_override",
+      "max_doc_len": "sa_max_doc_len",
+      "tokamax_num_stacked_q_heads": "sa_tokamax_num_stacked_q_heads",
+      "use_batch_loop_fwd": "use_batch_loop_fwd",
+      "use_transposed_bwd": "use_transposed_bwd",
+      "tokamax_dq_reduction_steps": "sa_tokamax_dq_reduction_steps",
+      "tokamax_use_experimental_scheduler": (
+          "sa_tokamax_use_experimental_scheduler"
+      ),
+      "tokamax_fwd_use_experimental_scheduler": (
+          "sa_tokamax_fwd_use_experimental_scheduler"
+      ),
+      "tokamax_dkv_reuse_scaled_q": "sa_tokamax_dkv_reuse_scaled_q",
+  }
+  return SplashKnobs(**{
+      knob: getattr(sa_config, field)
+      for knob, field in sources.items()
+      if hasattr(sa_config, field)
+  })
+
+
 def use_splash_attention_patch(model: nn.Module, sa_config: Any = None) -> None:
   """Patches splash attention into the model."""
   from torchtitan.experiments.tpu.kernels.splash_attention import splash_sdpa as standard_splash_sdpa  # pylint: disable=g-import-not-at-top
@@ -37,6 +74,7 @@ def use_splash_attention_patch(model: nn.Module, sa_config: Any = None) -> None:
 
   # Extract parameters internally using our safe prefix mapper
   sa_kwargs = extract_splash_kwargs(sa_config)
+  knobs = splash_knobs_from_config(sa_config)
 
   def _splash_forward(
       self,
@@ -189,6 +227,7 @@ def use_splash_attention_patch(model: nn.Module, sa_config: Any = None) -> None:
         is_causal=True,  # Default for LMs
         local_window_size=local_window_size,
         original_module=child_module.local_forward if is_cp else child_module,
+        knobs=knobs,
         **sa_kwargs,
     )
     # TT-UNFLATTEN-SHIM:
@@ -261,9 +300,26 @@ def use_tokamax_splash_attention_patch(model: nn.Module, sa_config: Any) -> None
       use_vmap_bwd=_sa("use_vmap_bwd"),
       num_stacked_q_heads=_sa("num_stacked_q_heads"),
       use_batch_loop_fwd=_sa("use_batch_loop_fwd"),
+      use_transposed_bwd=_sa("use_transposed_bwd"),
       q_layout=_sa("q_layout"),
       k_layout=_sa("k_layout"),
       v_layout=_sa("v_layout"),
+  )
+  # Tokamax SplashConfig knobs, kept out of _tokamax_values so they do not
+  # count towards the guard below (their defaults are not None).
+  _tokamax_extra = dict(
+      dq_reduction_steps=getattr(
+          sa_config, "sa_tokamax_dq_reduction_steps", None
+      ),
+      use_experimental_scheduler=getattr(
+          sa_config, "sa_tokamax_use_experimental_scheduler", None
+      ),
+      fwd_use_experimental_scheduler=getattr(
+          sa_config, "sa_tokamax_fwd_use_experimental_scheduler", None
+      ),
+      dkv_reuse_scaled_q=getattr(
+          sa_config, "sa_tokamax_dkv_reuse_scaled_q", None
+      ),
   )
   # Guard the bug above, without rejecting a caller that deliberately passes an empty
   # config to mean "just use the kernel's defaults" (some parity tests do exactly
@@ -284,7 +340,7 @@ def use_tokamax_splash_attention_patch(model: nn.Module, sa_config: Any) -> None
         "Tokamax splash: %s exposes no sa_-prefixed fields; running at the "
         "kernel's default tiling.", type(sa_config).__name__,
     )
-  TokamaxConfig.update(**_tokamax_values)
+  TokamaxConfig.update(**_tokamax_values, **_tokamax_extra)
   logger.info(
       "Tokamax splash: applied %s",
       {k: v for k, v in _tokamax_values.items() if v is not None},
@@ -522,13 +578,19 @@ def _check_lm_head_is_plain_projection(lm_head: nn.Linear) -> None:
   """
   if getattr(lm_head, "returns_loss_operands", False):
     return  # E.g. FusedLossLinearWrapper: already returns (x, weight.T).
-  if type(lm_head).forward is not nn.Linear.forward:
-    raise ValueError(
-        "--loss_kernel.use_loss_kernel cannot be used with"
-        f" {type(lm_head).__name__} as lm_head: it overrides forward (e.g. an"
-        " output multiplier or logit soft-cap), which the fused Pallas loss"
-        " would silently skip. Disable the loss kernel for this model."
-    )
+  forward = type(lm_head).forward
+  if forward is nn.Linear.forward:
+    return
+  # Upstream's ``Linear.forward`` only flattens/unflattens stacked weights
+  # (``num_linears > 1``); a single projection is a plain ``F.linear``.
+  if forward is Linear.forward and getattr(lm_head, "num_linears", 1) == 1:
+    return
+  raise ValueError(
+      "--loss_kernel.use_loss_kernel cannot be used with"
+      f" {type(lm_head).__name__} as lm_head: it overrides forward (e.g. an"
+      " output multiplier or logit soft-cap), which the fused Pallas loss"
+      " would silently skip. Disable the loss kernel for this model."
+  )
 
 
 def use_output_projection_patch(
@@ -730,6 +792,18 @@ def apply_patches(model: nn.Module, job_config: Any) -> None:
   # Splash Attention Patch
   if hasattr(job_config, "splash_attention_kernel"):
     sa_config = job_config.splash_attention_kernel
+    if getattr(sa_config, "use_transposed_bwd", False) and not (
+        sa_config.use_tokamax_splash_attention_kernel
+        or (
+            sa_config.use_splash_attention_kernel
+            and getattr(sa_config, "sa_use_tokamax", False)
+        )
+    ):
+      raise ValueError(
+          "splash_attention_kernel.use_transposed_bwd replaces the Tokamax"
+          " splash backward; it needs use_tokamax_splash_attention_kernel=True"
+          " or use_splash_attention_kernel=True with sa_use_tokamax=True."
+      )
     if sa_config.use_tokamax_splash_attention_kernel:
       use_tokamax_splash_attention_patch(model, sa_config)
     elif sa_config.use_splash_attention_kernel:

@@ -6,8 +6,10 @@ import torch
 from torch.distributed.device_mesh import DeviceMesh
 import torch.nn as nn
 from torchtitan.distributed.activation_checkpoint import SelectiveAC
-from torchtitan.config.configs import CompileConfig, ParallelismConfig, TrainingConfig
-from torchtitan.distributed.parallel_dims import ParallelDims
+from torchtitan.config.configs import TrainingConfig
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.experiments.tpu.tpu_job_config import TpuTrainerCompileConfig
+from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
 from torchtitan.experiments.tpu.distributed import distributed
 from torchtitan.experiments.tpu.testing import test_utils
@@ -37,7 +39,12 @@ def _get_qwen3_model_config(model_name: str = "testmodel") -> Qwen3Model.Config:
   Defaults to 'testmodel' (which specifies dim=128, head_dim=16, n_layers=3,
   vocab_size=2048, max_seq_len=128).
   """
-  return qwen3_tpu.qwen3_configs[model_name]
+  import copy
+  from torchtitan.models.qwen3.sharding import set_qwen3_sharding_config
+
+  config = copy.deepcopy(qwen3_tpu.qwen3_configs[model_name])
+  set_qwen3_sharding_config(config, enable_sp=False, enable_ep=False)
+  return config
 
 
 def _verify_dtensor_qwen3_non_moe_tp_forward_worker(
@@ -45,23 +52,25 @@ def _verify_dtensor_qwen3_non_moe_tp_forward_worker(
 ):
   """Verifies numerical equivalence of forward pass of Qwen3 model with DTensor TP."""
 
+  parallelism_context = ParallelismContext(
+      dp_shard=1,
+      dp_replicate=1,
+      cp=1,
+      tp=world_size,
+      pp=1,
+      ep=1,
+      world_size=world_size,
+      enable_sequence_parallel=False,
+  )
+
   def apply_tp_wrapper(model):
-    parallel_dims = ParallelDims(
-        dp_shard=1,
-        dp_replicate=1,
-        cp=1,
-        tp=world_size,
-        pp=1,
-        ep=1,
-        world_size=world_size,
-    )
     # pytype: disable=wrong-arg-types
     qwen3_dtensor_parallelize.parallelize_qwen3(
         model,
         ac_config=SelectiveAC.Config(),
-        compile_config=CompileConfig(),
+        compile_config=TpuTrainerCompileConfig(enable=False),
         dump_folder="",
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         parallelism=ParallelismConfig(tensor_parallel_degree=world_size),
         training=TrainingConfig(),
     )
@@ -74,6 +83,7 @@ def _verify_dtensor_qwen3_non_moe_tp_forward_worker(
       model_class=Qwen3Model,
       model_args=_get_qwen3_model_config(),
       parallelism_func=apply_tp_wrapper,
+      parallelism_context=parallelism_context,
       input_distribution=InputDistribution.REPLICATE,
       use_meta_init=True,
   )
@@ -86,23 +96,25 @@ def _verify_dtensor_qwen3_tp_backward_worker(
 ):
   """Worker function to run forward and backward pass on model after apply_tp is called."""
 
+  parallelism_context = ParallelismContext(
+      dp_shard=1,
+      dp_replicate=1,
+      cp=1,
+      tp=world_size,
+      pp=1,
+      ep=1,
+      world_size=world_size,
+      enable_sequence_parallel=False,
+  )
+
   def apply_tp_wrapper(model):
-    parallel_dims = ParallelDims(
-        dp_shard=1,
-        dp_replicate=1,
-        cp=1,
-        tp=world_size,
-        pp=1,
-        ep=1,
-        world_size=world_size,
-    )
     # pytype: disable=wrong-arg-types
     qwen3_dtensor_parallelize.parallelize_qwen3(
         model,
         ac_config=SelectiveAC.Config(),
-        compile_config=CompileConfig(),
+        compile_config=TpuTrainerCompileConfig(enable=False),
         dump_folder="",
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         parallelism=ParallelismConfig(tensor_parallel_degree=world_size),
         training=TrainingConfig(),
     )
@@ -115,6 +127,7 @@ def _verify_dtensor_qwen3_tp_backward_worker(
       model_class=Qwen3Model,
       model_args=_get_qwen3_model_config(),
       parallelism_func=apply_tp_wrapper,
+      parallelism_context=parallelism_context,
       input_distribution=InputDistribution.REPLICATE,
       use_meta_init=True,
   )
@@ -134,23 +147,24 @@ def _verify_dtensor_qwen3_fsdp_training_loop_worker(
 ):
   """Worker function to call the FSDP numerical equivalence helper on Qwen3 model."""
 
+  parallelism_context = ParallelismContext(
+      dp_shard=world_size,
+      dp_replicate=1,
+      cp=1,
+      tp=1,
+      pp=1,
+      ep=1,
+      world_size=world_size,
+  )
+
   def apply_fsdp_wrapper(model):
-    parallel_dims = ParallelDims(
-        dp_shard=world_size,
-        dp_replicate=1,
-        cp=1,
-        tp=1,
-        pp=1,
-        ep=1,
-        world_size=world_size,
-    )
     # pytype: disable=wrong-arg-types
     qwen3_dtensor_parallelize.parallelize_qwen3(
         model,
         ac_config=SelectiveAC.Config(),
-        compile_config=CompileConfig(),
+        compile_config=TpuTrainerCompileConfig(enable=False),
         dump_folder="",
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         parallelism=ParallelismConfig(data_parallel_shard_degree=world_size),
         training=TrainingConfig(),
     )
@@ -163,6 +177,7 @@ def _verify_dtensor_qwen3_fsdp_training_loop_worker(
       model_class=Qwen3Model,
       model_args=_get_qwen3_model_config(),
       parallelism_func=apply_fsdp_wrapper,
+      parallelism_context=parallelism_context,
       input_distribution=InputDistribution.SPLIT_BATCH,
       use_meta_init=True,
   )

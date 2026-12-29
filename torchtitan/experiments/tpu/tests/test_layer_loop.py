@@ -28,7 +28,7 @@ from torchtitan.experiments.tpu.components.layer_loop import (
 )
 from torchtitan.models.common import Linear
 from torchtitan.models.common.decoder import Decoder
-from torchtitan.models.llama3 import llama3_configs
+from torchtitan.models.llama3.flavors import MODEL_FLAVORS as llama3_configs
 from torchtitan.models.llama3.model import Llama3Model
 from torchtitan.protocols.module import ModuleDict
 
@@ -97,10 +97,10 @@ class _ScanLikeLoop(TpuLayerLoop):
     super().__init__(layers)
     self.calls = 0
 
-  def forward(self, h, *args):
+  def forward(self, h, *args, **kwargs):
     self.calls += 1
     for name in list(self.keys()):
-      h = self[name](h, *args)
+      h = self[name](h, *args, **kwargs)
     return h
 
 

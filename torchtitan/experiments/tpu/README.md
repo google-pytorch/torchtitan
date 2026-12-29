@@ -81,6 +81,8 @@ python3.14 -m venv venv; source venv/bin/activate
 
 #### Option A: TorchTPU release with PyTorch 2.15 (recommended)
 
+Selective activation checkpointing (SAC) for scan layers (`--compile.use-scan-layers` with `--compile.save_regions`) works on PyTorch 2.16 and the nightly (Option B). Earlier versions recompute the whole layer in the backward pass.
+
 1. Clone the torchtitan repository:
 
     ```bash
@@ -96,7 +98,7 @@ python3.14 -m venv venv; source venv/bin/activate
     pip install -r requirements.txt -r .ci/docker/requirements-flux.txt
     ```
 
-    The TPU and TorchTitan dependencies are installed in separate commands because `tokamax` and `tyro` declare conflicting `typeguard` versions. pip warns about the conflict but completes the install.
+    The TPU and TorchTitan dependencies are installed in separate commands so the TPU wheels resolve first; pip may warn about version conflicts but completes the install.
 
     > [!NOTE]
     > PyTorch 2.15.0 is on the PyTorch test (release candidate) index until its final release. After the release, use `--extra-index-url https://download.pytorch.org/whl/cpu`.
@@ -610,3 +612,11 @@ Differences from the single-slice command:
   --megascale_grpc_premap_memory_bytes=4294967296    # 4 GiB per process
   --megascale_use_numa_aware_block_allocator=false   # one pool per process, not one per NUMA node
   ```
+
+## Multi-Tier Checkpointing
+
+For fast local RAMDisk checkpoints and asynchronous Cloud Storage backups on
+GKE TPU jobs (with zero-copy in-cluster peer recovery when using data-parallel
+replication—across multiple slices on pre-v7 TPUs, or on either a single slice
+or multiple slices on TPU v7), see the
+[Multi-Tier Checkpointing guide](docs/multi-tier-checkpointing.md).

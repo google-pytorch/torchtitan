@@ -5,12 +5,15 @@
 # LICENSE file in the root directory of this source tree.
 
 import torchtitan.models.common as common_models
-import torchtitan.models.deepseek_v3 as deepseek_v3_models
-from torchtitan.models.deepseek_v3.parallelize import parallelize_deepseekv3
+import torchtitan.models.deepseek_v3.flavors as deepseek_v3_models
+from torchtitan.experiments.tpu.deepseek_v3.infra.parallelize import parallelize_deepseekv3
+from torchtitan.experiments.tpu.deepseek_v3.model import TpuDeepSeekV3Config
 
 __all__ = [
+    "TpuDeepSeekV3Config",
     "parallelize_deepseekv3",
     "deepseekv3_configs",
+    "model_registry",
 ]
 
 
@@ -38,10 +41,8 @@ def _testmodel(
       num_experts=8,
       num_shared_experts=2,
       router_top_k=2,
-      router_score_func="softmax",
+      router_score_func=common_models.Softmax.Config(),
       attn_backend=attn_backend,
-      moe_comm_backend="standard",
-      non_blocking_capacity_factor=None,
       rope=common_models.ComplexRoPE.Config(
           dim=head_dim,
           max_context_length=128,
@@ -55,6 +56,7 @@ def _testmodel(
   )
   # pytype: enable=wrong-keyword-args
   return deepseek_v3_models.DeepSeekV3Model.Config(
+      max_context_length=128,
       vocab_size=vocab_size,
       dim=dim,
       tok_embeddings=common_models.Embedding.Config(
@@ -98,10 +100,8 @@ def _testmodel_moe(
       num_experts=8,
       num_shared_experts=2,
       router_top_k=2,
-      router_score_func="softmax",
+      router_score_func=common_models.Softmax.Config(),
       attn_backend=attn_backend,
-      moe_comm_backend="standard",
-      non_blocking_capacity_factor=None,
       rope=common_models.ComplexRoPE.Config(
           dim=head_dim,
           max_context_length=128,
@@ -115,6 +115,7 @@ def _testmodel_moe(
   )
   # pytype: enable=wrong-keyword-args
   return deepseek_v3_models.DeepSeekV3Model.Config(
+      max_context_length=128,
       vocab_size=vocab_size,
       dim=dim,
       tok_embeddings=common_models.Embedding.Config(
@@ -137,20 +138,49 @@ def _testmodel_moe(
 def _upstream_flavor(flavor: str, attn_backend: str):
   """Builds an upstream deepseek-v3 flavor at its full context length.
 
-  Upstream d771abb0 changed
-  `deepseek_v3_models.deepseekv3_configs[flavor]` from a callable into a
+  Upstream d771abb0 changed the flavor table entries (now
+  `flavors.MODEL_FLAVORS`, #4913) from a callable into a
   `(builder, max_context_length)` pair, and made `seq_len` a required
   keyword-only argument of the builder. Passing the flavor's own
   `max_context_length` reproduces what the old callable produced.
   """
-  build_config, max_context_length = deepseek_v3_models.deepseekv3_configs[
-      flavor
-  ]
+  build_config, max_context_length = deepseek_v3_models.MODEL_FLAVORS[flavor]
   return build_config(
       attn_backend=attn_backend,
-      moe_comm_backend="standard",
       seq_len=max_context_length,
   )
+
+
+def model_registry(
+    flavor: str,
+    *,
+    seq_len: int | None = None,
+    attn_backend: str = "sdpa",
+    converters: list | None = None,
+) -> TpuDeepSeekV3Config:
+  """Upstream's DeepSeek-V3 spec, built for TPU.
+
+  Differs from ``torchtitan.models.deepseek_v3.model_registry`` in two ways:
+  attention defaults to ``"sdpa"``, whose ``ScaledDotProductInnerAttention``
+  the Splash / Tokamax patch replaces (TPU has no flex attention lowering),
+  and the parallelizer is the TPU one, which adds the SimpleFSDP path.
+
+  Args:
+    flavor: An upstream flavor (``debugmodel``, ``16B``, ``236B``, ``671B``).
+    seq_len: Context length; defaults to the flavor's maximum.
+    attn_backend: Upstream attention backend name.
+    converters: Model config converters (e.g. the TPU MoE converters).
+
+  Returns:
+    The model spec.
+  """
+  config = deepseek_v3_models.build_model_config(
+      flavor,
+      seq_len=seq_len,
+      attn_backend=attn_backend,
+      converters=converters,
+  )
+  return TpuDeepSeekV3Config.from_dsv3(config)
 
 
 deepseekv3_configs = {

@@ -16,6 +16,10 @@ Wraps upstream ``torchtitan.models.qwen3_5`` for the TPU lane
 * Swaps every full-attention layer for ``TpuQwen35Attention`` with a
   ``SlidingWindowScaledDotProductInnerAttention`` without a window, so packed
   documents are masked on SDPA and the Splash patch sees ``positions``.
+* Uses ``TpuQwen35Model``, whose context-parallel input sharding goes through
+  the CP inner attention's ``cp_shard`` (as core ``Decoder`` does). CP recipes
+  also run the GatedDeltaNet head-parallel (``cp_gated_delta``; see
+  ``config_registry._qwen35_cp``).
 * Turns off the expert-bias balancer (``load_balance_coeff=None``): HF
   checkpoints, and so ``Qwen35StateDictAdapter``, have no ``expert_bias``.
 * Gives the GatedDeltaNet's depthwise convolutions a ``param_init`` (the
@@ -24,7 +28,6 @@ Wraps upstream ``torchtitan.models.qwen3_5`` for the TPU lane
 * Parallelizes with ``infra.parallelize.parallelize_qwen3_5``.
 """
 
-import dataclasses
 from functools import partial
 import math
 
@@ -34,21 +37,25 @@ from torchtitan.experiments.tpu.muse_glimmer.attention import SlidingWindowScale
 
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import
+
+# Registers the GatedDeltaNet CP validator and reverter
+# (validate_tpu_context_parallel / revert_tpu_context_parallel).
+from torchtitan.experiments.tpu.qwen3_5 import cp_gated_delta  # pylint: disable=unused-import
 from torchtitan.experiments.tpu.qwen3_5.gated_delta import (
     TpuGatedDeltaKernel,
     TpuGatedDeltaNet,
     TpuInnerGatedDeltaNet,
     TpuRMSNormGated,
 )
-from torchtitan.experiments.tpu.qwen3_5.infra.parallelize import parallelize_qwen3_5
-from torchtitan.experiments.tpu.qwen3_5.model import TpuQwen35Attention, TpuQwen35TransformerBlock
+from torchtitan.experiments.tpu.qwen3_5.model import TpuQwen35Attention, TpuQwen35Model, TpuQwen35TransformerBlock
 import torchtitan.models.qwen3_5 as upstream_qwen3_5
-from torchtitan.models.qwen3_5 import Qwen35Model, qwen3_5_configs
-from torchtitan.protocols.model import ModelConfigConverter
-from torchtitan.protocols.model_spec import ModelSpec
+from torchtitan.models.qwen3_5 import Qwen35Model
+from torchtitan.models.qwen3_5.flavors import MODEL_FLAVORS as qwen3_5_configs
+from torchtitan.config.transform import ModelConfigConverter
 
 __all__ = [
     "model_registry",
+    "to_tpu_model_config",
     "qwen3_5_configs",
     "use_tpu_modules",
 ]
@@ -57,7 +64,7 @@ __all__ = [
 _CONV1D_INIT = {"weight": partial(nn.init.kaiming_uniform_, a=math.sqrt(5))}
 
 
-def use_tpu_modules(config: Qwen35Model.Config) -> Qwen35Model.Config:
+def use_tpu_modules(config: Qwen35Model.Config) -> TpuQwen35Model.Config:
   """Returns ``config`` as a text-only TPU config (see the module docstring).
 
   Args:
@@ -65,7 +72,7 @@ def use_tpu_modules(config: Qwen35Model.Config) -> Qwen35Model.Config:
       place.
 
   Returns:
-    A ``Qwen35Model.Config`` without a vision encoder.
+    A ``TpuQwen35Model.Config`` without a vision encoder.
   """
   for i, layer in enumerate(config.layers):
     if layer.attention is not None:
@@ -93,7 +100,7 @@ def use_tpu_modules(config: Qwen35Model.Config) -> Qwen35Model.Config:
     if layer.moe is not None:
       layer.moe.load_balance_coeff = None
     config.layers[i] = derive(layer, TpuQwen35TransformerBlock.Config)
-  return dataclasses.replace(config, vision_encoder=None)
+  return derive(config, TpuQwen35Model.Config, vision_encoder=None)
 
 
 def model_registry(
@@ -102,37 +109,26 @@ def model_registry(
     seq_len: int | None = None,
     attn_backend: str = "sdpa",
     converters: list[ModelConfigConverter.Config] | None = None,
-) -> ModelSpec:
-  """Returns a TPU ``ModelSpec`` for a text-only Qwen3.5 flavor.
-
-  Args:
-    flavor: An upstream Qwen3.5 flavor (e.g. ``debugmodel``, ``debugmodel_moe``,
-      ``35B-A3B``).
-    seq_len: Context length; defaults to the flavor's maximum.
-    attn_backend: Only ``"sdpa"``, the document-masked SDPA that the Splash and
-      Tokamax attention patches replace.
-    converters: Optional model-config converters.
-
-  Returns:
-    The model spec, using ``parallelize_qwen3_5``.
-  """
+) -> Qwen35Model.Config:
+  """Returns a TPU ``Qwen35Model.Config`` for a text-only Qwen3.5 flavor."""
   if attn_backend != "sdpa":
     raise ValueError(
         "Qwen3.5 on TPU supports only attn_backend='sdpa', got "
         f"{attn_backend!r}"
     )
-  model_spec = upstream_qwen3_5.model_registry(
-      flavor,
-      seq_len=seq_len,
-      attn_backend="sdpa",
-      converters=converters,
+  return to_tpu_model_config(
+      upstream_qwen3_5.build_model_config(
+          flavor,
+          seq_len=seq_len,
+          attn_backend="sdpa",
+          converters=converters,
+      )
   )
-  return dataclasses.replace(
-      model_spec,
-      model=use_tpu_modules(model_spec.model),
-      parallelize_fn=parallelize_qwen3_5,
-      pipelining_fn=None,
-  )
+
+
+def to_tpu_model_config(model_config: Qwen35Model.Config) -> TpuQwen35Model.Config:
+  """Returns ``model_config`` with TPU modules and ``TpuQwen35Model.Config``."""
+  return use_tpu_modules(model_config)
 
 
 from .config_registry import *  # pylint: disable=wildcard-import,g-import-not-at-top,g-bad-import-order

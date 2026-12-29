@@ -15,7 +15,7 @@ from torchtitan.models.common.decoder_sharding import (
     set_decoder_sharding_config,
     set_dense_ffn_sharding,
     set_gqa_attention_sharding,
-    set_gqa_inner_attention_local_map,
+    set_gqa_inner_attention_local_spmd,
 )
 from torchtitan.models.common.moe_sharding import set_moe_sharding_config
 from torchtitan.protocols.sharding import ShardingConfig
@@ -25,13 +25,6 @@ if TYPE_CHECKING:
         Gemma4Model,
         Gemma4TransformerBlock,
     )
-
-
-_GROUPED_EXPERTS_PARAM_LAYOUT: dict[str, spmd.PerMeshAxisSpmdType] = {
-    "w1_EFD": spmd.S(1),
-    "w2_EDF": spmd.S(2),
-    "w3_EFD": spmd.S(1),
-}
 
 
 def set_gemma4_sharding_config(
@@ -77,7 +70,7 @@ def _set_gemma4_layer_sharding(
         layer_cfg.post_feedforward_layernorm_2.sharding_config = norm
 
     set_gqa_attention_sharding(attention, enable_sp=enable_sp)
-    set_gqa_inner_attention_local_map(attention.inner_attention)
+    set_gqa_inner_attention_local_spmd(attention.inner_attention)
 
     # Q, K, and V norms operate on (T, local_heads, head_dim) with TP sharding dim 1.
     head_layout = attention_activation_placement()
@@ -111,24 +104,19 @@ def _set_gemma4_layer_sharding(
 
     # MoE FFN (MoE-enabled layers only)
     if layer_cfg.moe is not None:
+        # The block hands `padding_mask` to the MoE TP-replicated; the MoE
+        # shards it onto its own token layout itself (upstream #4878).
         set_moe_sharding_config(
             layer_cfg.moe,
             enable_ep=enable_ep,
             enable_sp=enable_sp,
-            expert_param_layout=_GROUPED_EXPERTS_PARAM_LAYOUT,
         )
         moe_in_layout = (
-            (
-                dense_sequence_parallel_placement()
-                if enable_sp
-                else dense_activation_placement(tp=spmd.I, cp=spmd.S(0))
-            )
+            dense_sequence_parallel_placement()
             if enable_ep
             else dense_activation_placement(tp=spmd.R, cp=spmd.S(0))
         )
-        moe_norm_weight_tp = (
-            (spmd.R if enable_sp else spmd.I) if enable_ep else spmd.R
-        )
+        moe_norm_weight_tp = spmd.R
         if layer_cfg.moe.pre_feedforward_layernorm_2 is not None:
             layer_cfg.moe.pre_feedforward_layernorm_2.sharding_config = (
                 ShardingConfig(
@@ -145,9 +133,13 @@ def _set_gemma4_layer_sharding(
             in_src_shardings={"input": moe_in_layout},
             out_src_shardings=moe_in_layout,
         )
-        router.sharding_config = ShardingConfig(
-            state_shardings={
-                "scale": dense_param_placement(tp=moe_norm_weight_tp),
-                "per_expert_scale": dense_param_placement(tp=spmd.R),
-            },
-        )
+        # Extend the router config set_moe_sharding_config filled in (it
+        # carries the tokens_per_expert_E buffer and padding-mask layouts) with
+        # Gemma4Router's own parameters.
+        router_config = router.sharding_config or ShardingConfig()
+        router_config.state_shardings = {
+            **(router_config.state_shardings or {}),
+            "scale": dense_param_placement(tp=moe_norm_weight_tp),
+            "per_expert_scale": dense_param_placement(tp=spmd.R),
+        }
+        router.sharding_config = router_config

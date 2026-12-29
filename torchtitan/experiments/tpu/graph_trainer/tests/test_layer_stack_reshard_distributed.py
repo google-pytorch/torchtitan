@@ -25,20 +25,20 @@ import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint.api import CheckpointException
 import torch.multiprocessing as mp
 
-from torchtitan.components.optimizer.utils import (
+from torchtitan.components.optim.utils import (
     get_flat_optim_state_dict,
     init_optim_state,
 )
 from torchtitan.config import derive
 from torchtitan.config.configs import TrainingConfig
-from torchtitan.distributed import ParallelDims
+from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
     with_tpu_stacked_layers,
 )
 from torchtitan.experiments.tpu.graph_trainer.tests import test_layer_stack
 from torchtitan.experiments.tpu.components.layer_loop import tpu_model_class
-from torchtitan.models.llama3 import model_registry
+from torchtitan.models.llama3 import build_model_config as model_registry
 
 
 SEED = 1234
@@ -51,12 +51,12 @@ def _layer_loop(config):
 
 def _build(world_size: int, *, stacked: bool) -> torch.nn.Module:
     """The trainer's build order, at an arbitrary data-parallel width."""
-    # ParallelDims reads the accelerator type at import; there is none here.
-    import torchtitan.distributed.parallel_dims as parallel_dims_module
+    # ParallelismContext reads the accelerator type at import; there is none here.
+    import torchtitan.distributed.parallelism_context as parallel_dims_module
 
     parallel_dims_module.device_type = "cpu"
 
-    parallel_dims = ParallelDims(
+    parallelism_context = ParallelismContext(
         dp_replicate=1,
         dp_shard=world_size,
         cp=1,
@@ -75,11 +75,11 @@ def _build(world_size: int, *, stacked: bool) -> torch.nn.Module:
     )
     with torch.device("meta"):
         model = convert(
-            model_registry("debugmodel", attn_backend="sdpa").model
+            model_registry("debugmodel", attn_backend="sdpa")
         ).build()
     model = apply_simple_fsdp(
         model,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
         training=TrainingConfig(
             mixed_precision_param="float32", mixed_precision_reduce="float32"
         ),
@@ -154,8 +154,8 @@ def _flattened_moe_optim_state(world_size: int) -> dict[str, torch.Tensor]:
     Above 4 ranks the expert and router stacks are stored flattened, and so
     are their moments; at 4 ranks nothing is flattened.
     """
-    # ParallelDims reads the accelerator type at import; there is none here.
-    import torchtitan.distributed.parallel_dims as parallel_dims_module
+    # ParallelismContext reads the accelerator type at import; there is none here.
+    import torchtitan.distributed.parallelism_context as parallel_dims_module
 
     parallel_dims_module.device_type = "cpu"
     model = test_layer_stack._build(  # pylint: disable=protected-access

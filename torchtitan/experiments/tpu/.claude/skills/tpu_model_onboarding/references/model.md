@@ -9,11 +9,11 @@ writes the files below.
 
 ```
 tpu/examples/<name>/
-  __init__.py            flavors {str: Model.Config} + model_registry(flavor, ...) -> ModelSpec
-  model.py               Model(Decoder) + nested Model.Config; get_nparams_and_flops()
+  __init__.py            flavors {str: Model.Config} + model_registry(flavor, ...) -> Model.Config
+  model.py               Model(Decoder) + nested Model.Config (with state_dict_adapter_cls); get_nparams_and_flops()
   state_dict_adapter.py  the weight mapping (below)
   sharding.py            set_<name>_sharding_config(...) with the decoder_sharding helpers
-  infra/parallelize.py   model.parallelize(parallel_dims): MoE fsdp -> AC -> compile -> FSDP
+  infra/parallelize.py   parallelize_<name>(model, parallel_dims, ...): MoE fsdp -> AC -> compile -> FSDP (called from Model.parallelize)
   config_registry.py     <name>_debugmodel() -> TPUTrainerConfig, then the real sizes
   tests/
 ```
@@ -32,7 +32,7 @@ on `Model.Config`; `get_nparams_and_flops()` must count what the model does
 What it is: a `StateDictAdapter` subclass (`torchtitan/protocols/state_dict_adapter.py`)
 with `from_hf(hf_state_dict) -> titan_state_dict` and `to_hf(titan_state_dict)
 -> hf_state_dict`. The names are legacy: for any source the job is the same
-key-and-layout translation, and the class is what `ModelSpec.state_dict_adapter`
+key-and-layout translation, and the class is what `Model.state_dict_adapter_cls`
 points at.
 
 Who calls it: the checkpointer, when the recipe sets
@@ -105,23 +105,24 @@ How it is checked, in this order:
 - Recipes return `TPUTrainerConfig`; derive variants from the parent
   (`cfg = <name>_debugmodel(); cfg.x = ...`). `c4_test_dataloader()` for debug
   recipes.
-- `tpu/train.py`: import the package for side effects and add
-  `model_spec.name` to the tuple that passes `compile.mode` to the regular
-  trainer's parallelize as `tpu_compile_mode`; `train_minimal.py` needs the
-  import too.
+- `tpu/parallelize.py`: import the package and add an `isinstance` branch in
+  `tpu_parallelize_fn` so `model.parallelize(...)` routes through the TPU
+  parallelize function (and receives `tpu_compile_mode` if needed);
+  `train_minimal.py` needs the model package import too.
 - GraphTrainer (rung 2): add a `graph_trainer_<name>_debugmodel` recipe that
   returns `TpuGraphTrainer.Config.from_tpu_trainer_config(<name>_debugmodel(),
-  <GraphTrainer registry>)` with a `TpuGraphTrainerCompileConfig`;
+  <GraphTrainer Model.Config>)` with a `TpuGraphTrainerCompileConfig`;
   `train.py` dispatches on the config type. Reject the parallelisms the model
   does not support in `Model.Config.update_from_config`, which the trainer
   calls before either parallelize path, not in a parallelize wrapper; then a
   dense `Decoder` reuses the llama3 parallelization on both paths (the TPU
-  llama3 `parallelize_llama` eager, upstream GraphTrainer's llama3
-  `parallelize_llama` under GraphTrainer) and the registry is
-  `dataclasses.replace(model_registry(flavor), parallelize_fn=<GraphTrainer
-  parallelize>, pipelining_fn=None)`, a function next to `model_registry`.
+  llama3 `parallelize_llama` eager, upstream GraphTrainer's `Llama3Model.parallelize`
+  under GraphTrainer), and the GraphTrainer model subclass sets
+  `parallelize = <GraphTrainer parallelize>` with a nested `Config` whose
+  `_owner` points to that subclass.
   Only GraphTrainer-specific logic (uneven-vocab shard dims, split meshes)
-  earns a `tpu/graph_trainer/<name>.py` like `qwen3.py` / `muse_glimmer.py`.
+  earns a `tpu/graph_trainer/<name>.py` like `qwen3.py` / `muse_glimmer.py`
+  (`TpuGraphTrainer*Model` subclass + nested `Config`).
   Do not add a `GraphTrainer<Model>` subclass whose `init_states` runs under
   `disable_active_parametrization()`, although upstream's GraphTrainer models
   carry one: `init_states` writes parameters through `named_parameters()`,

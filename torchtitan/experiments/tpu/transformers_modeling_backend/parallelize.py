@@ -20,11 +20,13 @@ same swap for the torchtitan-native llama3.
 """
 
 import dataclasses
+import logging
 
 import torch
 from torch import nn
 
 import torchtitan.config
+from torchtitan.config.parallelism import ParallelismConfig
 import torchtitan.distributed
 from torchtitan.experiments.graph_trainer.simple_fsdp import (
     data_parallel as simple_fsdp_data_parallel,
@@ -32,13 +34,14 @@ from torchtitan.experiments.graph_trainer.simple_fsdp import (
     MixedPrecisionPolicy as SimpleFSDPMixedPrecisionPolicy,
 )
 from torchtitan.experiments.tpu.distributed.spmd_utils import apply_spmd_safe
+from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.experiments.transformers_modeling_backend.parallelize import (
     parallelize_hf_transformers,
 )
-from torchtitan.tools.logging import logger
 
 from .model import substitute_tpu_experts
 
+logger = logging.getLogger(__name__)
 
 
 def _defer_parametrization_during_init(model: nn.Module) -> None:
@@ -72,16 +75,17 @@ def _defer_parametrization_during_init(model: nn.Module) -> None:
 def parallelize_hf_transformers_tpu(
     model: nn.Module,
     *,
-    parallel_dims: torchtitan.distributed.ParallelDims,
+    parallelism_context: torchtitan.distributed.ParallelismContext,
     training: torchtitan.config.TrainingConfig,
-    parallelism: torchtitan.config.ParallelismConfig,
-    compile_config: torchtitan.config.CompileConfig,
+    parallelism: ParallelismConfig,
+    compile_config: LocalCompileConfig,
     ac_config,
     dump_folder: str,
     tpu_compile_mode: str = "layer",
     **kwargs,
 ) -> nn.Module:
   """Apply TP/AC/compile via the backend, then SimpleFSDP data parallelism."""
+  assert parallelism_context is not None
   # TODO b/499075866: re-enable CPU offload for TPU torchtitan run.
   if training.enable_cpu_offload:
     logger.warning(
@@ -114,7 +118,7 @@ def parallelize_hf_transformers_tpu(
 
   parallelize_hf_transformers(
       model,
-      parallel_dims=parallel_dims,
+      parallelism_context=parallelism_context,
       training=training,
       parallelism=parallelism,
       compile_config=effective_compile_config,
@@ -128,16 +132,16 @@ def parallelize_hf_transformers_tpu(
 
   if parallelism.use_simple_fsdp:
     # The shard axis is named "fsdp" on some bases and "dp_shard" on others
-    # (this one activates dp_shard). Ask for whichever this ParallelDims
+    # (this one activates dp_shard). Ask for whichever this ParallelismContext
     # actually exposes rather than hardcoding one and failing at mesh lookup.
     _shard_axis = None
     for _cand in ("fsdp", "dp_shard"):
       try:
-        parallel_dims.get_mesh([_cand])
+        parallelism_context.get_mesh([_cand])
         _shard_axis = _cand
         break
       except ValueError as e:
-        # get_mesh raises ValueError for an axis this ParallelDims does not
+        # get_mesh raises ValueError for an axis this ParallelismContext does not
         # activate; say which one was skipped and why, so a base that renames
         # the axis again does not fail three lines down with no trail.
         logger.warning(
@@ -150,12 +154,12 @@ def parallelize_hf_transformers_tpu(
       )
     dp_mesh_names = (
         ["dp_replicate", _shard_axis]
-        if parallel_dims.dp_replicate_enabled
+        if parallelism_context.dp_replicate_enabled
         else [_shard_axis]
     )
-    dp_mesh = parallel_dims.get_mesh(dp_mesh_names)
+    dp_mesh = parallelism_context.get_mesh(dp_mesh_names)
     dp_mode = (
-        "hybrid_shard" if parallel_dims.dp_replicate_enabled else "fully_shard"
+        "hybrid_shard" if parallelism_context.dp_replicate_enabled else "fully_shard"
     )
     mp_policy = SimpleFSDPMixedPrecisionPolicy(
         param_dtype=torchtitan.config.TORCH_DTYPE_MAP[

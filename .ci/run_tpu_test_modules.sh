@@ -9,7 +9,7 @@ set -uo pipefail
 ulimit -n 65536
 
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-3}"
-MODULE_TIMEOUT="${MODULE_TIMEOUT:-1500}"
+MODULE_TIMEOUT="${MODULE_TIMEOUT:-2400}"
 
 # Retry only infra-side TPU init failures on the 4-chip runners
 # ("START_SESSION failed", "vbar.sock" DEADLINE_EXCEEDED). Both log this

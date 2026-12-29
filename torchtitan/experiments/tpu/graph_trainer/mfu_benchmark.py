@@ -6,11 +6,12 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 from typing import Any
 
-from torchtitan.tools.logging import logger
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -50,7 +51,7 @@ class MfuBenchmark:
         measured_steps = self.final_step - self.start_step
         tokens_per_rank = ntokens_seen - self._start_tokens
         non_data_parallel_size = (
-            self.metrics_processor.parallel_dims.non_data_parallel_size
+            self.metrics_processor.parallelism_context.non_data_parallel_size
         )
         tps = tokens_per_rank / (elapsed * non_data_parallel_size)
         tflops = self.metrics_processor.num_flops_per_token * tps / 1e12

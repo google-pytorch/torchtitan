@@ -16,13 +16,18 @@ import torch.utils._pytree as pytree
 from torch.distributed.pipelining.schedules import (
     _Action,
     _PipelineContext,
+    _PipelineScheduleRuntime,
     BACKWARD_INPUT,
+    BACKWARD_WEIGHT,
     FORWARD,
     FULL_BACKWARD,
     OVERLAP_F_B,
+    REDUCE_GRAD,
+    RESHARD,
+    UNSHARD,
 )
 
-from torchtitan.config import ParallelismConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.experiments.graph_trainer.chunked_loss import (
     ChunkedLossWrapperWithParamGrads,
 )
@@ -32,24 +37,42 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     maybe_register_blockmask_pytree_node,
 )
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
-from torchtitan.experiments.graph_trainer.graph_pp import multiplex_fw_bw_graph
-from torchtitan.experiments.graph_trainer.graph_pp.graph_builder import (
+from torchtitan.experiments.graph_trainer.graph_builder import (
     _build_graph_pp_overlap_graphs,
+    _build_joint_stage_graph,
     _build_stage_graphs,
     _compile_graph_pp_module,
     _execute_graph_module,
+    GraphTrainerJointStageGraphs,
+    GraphTrainerScheduledJointStageGraphs,
     GraphTrainerStageGraphProvider,
+    GraphTrainerStageGraphs,
 )
+from torchtitan.experiments.graph_trainer.graph_pp import multiplex_fw_bw_graph
 from torchtitan.experiments.graph_trainer.graph_pp.pipeline import (
+    _make_spmd_runtime_schedule,
+    _set_graph_backward_actions,
     _validate_graph_pp_config,
+    make_graph_runtime,
+    resolve_graph_runtime_fsdp_policy,
+    resolve_graph_runtime_gradient_accumulation_policy,
 )
 
 from torchtitan.experiments.graph_trainer.graph_pp.runner import (
+    _grad_reduction_runs_in_backward,
     _post_fwd_common,
     _prepare_fwd_user_args,
-    GraphPipelineRuntime,
+    BACKWARD,
+    BACKWARD_WEIGHT_WITH_REDUCE_GRAD,
+    BACKWARD_WITH_REDUCE_GRAD,
+    FULL_FORWARD_BACKWARD,
+    GraphRuntime,
+    ZERO_GRAD_ACCUMS,
 )
-from torchtitan.experiments.graph_trainer.graph_pp.stage import GraphPPStageRuntimeState
+from torchtitan.experiments.graph_trainer.graph_pp.stage import (
+    GraphPipelineStage,
+    GraphPPStageRuntimeState,
+)
 from torchtitan.experiments.graph_trainer.graph_pp.utils import (
     normalize_graph_pp_microbatch_inputs,
 )
@@ -57,10 +80,26 @@ from torchtitan.experiments.graph_trainer.make_fx_tracer import (
     minimal_fx_tracer,
     run_traced,
 )
+from torchtitan.experiments.graph_trainer.trainer import (
+    FwdBwdOutputs,
+    make_fwd_bwd_step,
+)
 
 
 def _boxed_run(gm: fx.GraphModule, args: list[object]):
     return fx.Interpreter(gm).boxed_run(args)
+
+
+def _make_runtime_schedule_mock() -> mock.Mock:
+    schedule = mock.Mock()
+
+    def prepare_schedule(actions, *, format):
+        schedule.pipeline_order_with_comms = {
+            rank: list(rank_actions) for rank, rank_actions in actions.items()
+        }
+
+    schedule._prepare_schedule_with_comms.side_effect = prepare_schedule
+    return schedule
 
 
 def _build_test_stage_graphs(
@@ -71,6 +110,10 @@ def _build_test_stage_graphs(
     loss_kwargs: dict[str, Any],
     *,
     compile_graphs: bool = True,
+    extract_fsdp_param_unshard: bool = True,
+    extract_fsdp_grad_reduction: bool = True,
+    accumulate_gradients_in_graph: bool = False,
+    fuse_wgrad_accumulation: bool = False,
 ) -> None:
     _build_stage_graphs(
         stage,
@@ -83,6 +126,10 @@ def _build_test_stage_graphs(
         model_config=stage.model_config,
         parallelism=stage.parallelism,
         compile_graphs=compile_graphs,
+        extract_fsdp_param_unshard=extract_fsdp_param_unshard,
+        extract_fsdp_grad_reduction=extract_fsdp_grad_reduction,
+        accumulate_gradients_in_graph=accumulate_gradients_in_graph,
+        fuse_wgrad_accumulation=fuse_wgrad_accumulation,
     )
 
 
@@ -98,6 +145,10 @@ def _make_test_stage(
 ):
     stage = types.SimpleNamespace(
         submod=submod,
+        device=next(
+            (parameter.device for parameter in submod.parameters()),
+            torch.device("cpu"),
+        ),
         is_last=is_last,
         loss_fn=loss_fn,
         stage_index=stage_index,
@@ -150,7 +201,33 @@ def _trace_mask_mod_replay(mask0: Any, mask1: Any) -> tuple[bool, bool]:
     return replay(mask0).item(), replay(mask1).item()
 
 
-class GraphPipelineRuntimeTraceTest(unittest.TestCase):
+class GraphRuntimeTraceTest(unittest.TestCase):
+    def test_spmd_runtime_skips_upstream_stage_initialization(self) -> None:
+        stage = mock.Mock(spec=GraphPipelineStage)
+        stage.num_stages = 1
+        stage.group_size = 1
+        stage.group_rank = 0
+        stage.stage_index = 0
+        schedule = _PipelineScheduleRuntime(
+            [stage],
+            n_microbatches=1,
+            loss_fn=mock.Mock(),
+            backward_requires_autograd=False,
+        )
+        runtime = GraphRuntime(schedule, is_spmd=True)
+
+        runtime._skip_spmd_stage_initialization(has_backward=True)
+        schedule._initialize_stages(
+            (torch.ones(1),),
+            {},
+            target=torch.ones(1),
+        )
+
+        stage._prepare_forward_infra.assert_not_called()
+        stage._prepare_backward_infra.assert_not_called()
+        stage._pre_metadata_inference_backup.assert_not_called()
+        self.assertFalse(schedule._p2p_initialized)
+
     def test_non_last_graph_build_does_not_run_real_pretrace_forward(self) -> None:
         from torch._subclasses.fake_tensor import FakeTensor
 
@@ -191,17 +268,17 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
 
         _build_test_stage_graphs(stage, (x,), {}, target, {})
 
-    def test_compute_annotated_loss_uses_loss_kwargs_and_unwraps_metrics(self) -> None:
+    def test_compute_annotated_loss_uses_loss_kwargs_and_returns_metrics(self) -> None:
         def loss_fn(pred, target, *, global_valid_tokens):
             return ((pred - target) ** 2).sum() / global_valid_tokens, {
-                "ignored": pred.sum()
+                "log_prob": pred.mean(dim=-1)
             }
 
         pred = torch.randn(2, 4)
         target = torch.randn(2, 4)
         global_valid_tokens = torch.tensor(2.0)
 
-        loss = compute_annotated_loss(
+        loss, metrics = compute_annotated_loss(
             loss_fn,
             pred,
             target,
@@ -209,6 +286,72 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
         )
 
         self.assertEqual(loss, ((pred - target) ** 2).sum() / global_valid_tokens)
+        torch.testing.assert_close(metrics["log_prob"], pred.mean(dim=-1))
+
+    def test_compute_annotated_loss_bare_tensor_has_empty_metrics(self) -> None:
+        def loss_fn(pred, target, *, global_valid_tokens):
+            return ((pred - target) ** 2).sum() / global_valid_tokens
+
+        loss, metrics = compute_annotated_loss(
+            loss_fn,
+            torch.ones(2),
+            torch.zeros(2),
+            {"global_valid_tokens": torch.tensor(2.0)},
+        )
+        torch.testing.assert_close(loss, torch.tensor(1.0))
+        self.assertEqual(metrics, {})
+
+    def test_compute_annotated_loss_rejects_non_tensor_metrics(self) -> None:
+        def loss_fn(pred, target, *, global_valid_tokens):
+            return pred.sum(), {"num_tokens": 3.0}
+
+        with self.assertRaisesRegex(ValueError, "must be tensors"):
+            compute_annotated_loss(
+                loss_fn,
+                torch.randn(2),
+                torch.randn(2),
+                {"global_valid_tokens": torch.tensor(1.0)},
+            )
+
+    def _traced_fwd_bwd(self, loss_fn):
+        model = nn.Linear(4, 2)
+        x = torch.randn(3, 4)
+        target = torch.randn(3, 2)
+        global_tokens = torch.tensor(3.0)
+        step_fn = make_fwd_bwd_step(model, loss_fn)
+        traced = minimal_fx_tracer(step_fn, module=model)(
+            x, target, global_tokens, {}
+        )
+        outputs = run_traced(traced, module=model)(x, target, global_tokens, {})
+        num_flat_outputs = len(traced.gm.graph.find_nodes(op="output")[0].args[0])
+        return model, x, outputs, num_flat_outputs
+
+    def test_make_fwd_bwd_step_builtin_loss_adds_no_outputs(self) -> None:
+        def loss_fn(pred, labels, *, global_valid_tokens):
+            return ((pred - labels) ** 2).sum() / global_valid_tokens, {}
+
+        model, _, outputs, num_flat_outputs = self._traced_fwd_bwd(loss_fn)
+        num_params = len(list(model.parameters()))
+        self.assertIsInstance(outputs, FwdBwdOutputs)
+        # Same flat graph as before metrics were returned: loss + grads.
+        self.assertEqual(num_flat_outputs, 1 + num_params)
+        self.assertEqual(len(outputs.grads), num_params)
+        self.assertEqual(outputs.loss_metrics, {})
+
+    def test_make_fwd_bwd_step_returns_loss_metrics(self) -> None:
+        def loss_fn(pred, labels, *, global_valid_tokens):
+            loss = ((pred - labels) ** 2).sum() / global_valid_tokens
+            return loss, {"log_prob": pred.detach().mean(dim=-1)}
+
+        model, x, outputs, num_flat_outputs = self._traced_fwd_bwd(loss_fn)
+        num_params = len(list(model.parameters()))
+        self.assertIsInstance(outputs, FwdBwdOutputs)
+        self.assertEqual(num_flat_outputs, 1 + num_params + 1)
+        self.assertEqual(set(outputs.loss_metrics), {"log_prob"})
+        torch.testing.assert_close(
+            outputs.loss_metrics["log_prob"], model(x).mean(dim=-1)
+        )
+        self.assertTrue(all(g is not None for g in outputs.grads))
 
     def test_prepare_fwd_user_args_allows_absent_args_and_kwargs(self) -> None:
         stage = types.SimpleNamespace(is_first=True, is_last=False)
@@ -228,16 +371,92 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
         stage = types.SimpleNamespace(
             submod=model,
             stage_index=0,
-            graphs=types.SimpleNamespace(num_unsharded_param_grad_values=2),
+            graphs=types.SimpleNamespace(zero_grad_=lambda: []),
             state=GraphPPStageRuntimeState(),
         )
-        runner = GraphPipelineRuntime.__new__(GraphPipelineRuntime)
+        runner = GraphRuntime.__new__(GraphRuntime)
         runner.stage_graphs = {0: stage.graphs}
         runner._populate_stage_states(stage)
+        runner._initialize_split_grad_accumulators(stage, [object(), object()])
 
         self.assertEqual(len(stage.state.flat_param_values), 4)
         self.assertEqual(len(stage.state.trainable_params), 2)
         self.assertEqual(len(stage.state.unsharded_param_grads), 2)
+
+    def test_zero_grad_accums_action_resets_graph_owned_buffers(self) -> None:
+        model = nn.Linear(2, 2)
+        accumulator = torch.ones_like(model.weight)
+
+        def zero_grad_() -> list[torch.Tensor]:
+            accumulator.zero_()
+            return [accumulator]
+
+        stage = types.SimpleNamespace(
+            submod=model,
+            stage_index=0,
+            graphs=types.SimpleNamespace(zero_grad_=zero_grad_),
+            state=GraphPPStageRuntimeState(),
+            _graph_pp_grads_scaled=False,
+        )
+        runner = GraphRuntime.__new__(GraphRuntime)
+        runner.schedule = types.SimpleNamespace(_stages=[stage])
+        runner.graph_provider = None
+        runner.overlap_graphs = {}
+        runner.stage_graphs = {}
+        runner.loss_kwargs = {}
+        runner._graph_pp_ready = False
+
+        runner._handle_zero_grad_accums(
+            _Action(0, ZERO_GRAD_ACCUMS),
+            types.SimpleNamespace(),
+        )
+
+        self.assertIs(stage.state.unsharded_param_grads[0], accumulator)
+        self.assertEqual(torch.count_nonzero(accumulator), 0)
+
+    def test_backward_action_controls_gradient_accumulation_mode(self) -> None:
+        param = nn.Parameter(torch.zeros(2))
+        stage = types.SimpleNamespace(
+            state=GraphPPStageRuntimeState(trainable_params=[param]),
+            _runtime_validate=False,
+        )
+        graphs = types.SimpleNamespace(
+            accumulates_gradients_in_graph=False,
+            param_grads_for_accumulation=lambda grads: grads,
+        )
+        runner = GraphRuntime.__new__(GraphRuntime)
+        runner.schedule = types.SimpleNamespace(_n_microbatches=2, scale_grads=False)
+
+        direct_grad = torch.ones(2)
+        runner._accumulate_split_stage_backward_grads(
+            stage,
+            graphs,
+            [direct_grad],
+            grad_reduction_in_backward=True,
+        )
+        self.assertTrue(torch.equal(param.grad, direct_grad))
+        self.assertIsNot(param.grad, direct_grad)
+        self.assertEqual(stage.state.unsharded_param_grads, [])
+
+        param.grad = None
+        first_unsharded_grad = torch.ones(2)
+        runner._accumulate_split_stage_backward_grads(
+            stage,
+            graphs,
+            [first_unsharded_grad],
+            grad_reduction_in_backward=False,
+        )
+        runner._accumulate_split_stage_backward_grads(
+            stage,
+            graphs,
+            [torch.full((2,), 2.0)],
+            grad_reduction_in_backward=False,
+        )
+        self.assertIs(stage.state.unsharded_param_grads[0], first_unsharded_grad)
+        self.assertTrue(
+            torch.equal(stage.state.unsharded_param_grads[0], torch.full((2,), 3.0))
+        )
+        self.assertIsNone(param.grad)
 
     def test_split_block_mask_batch_offset_is_dynamic_for_replay(self) -> None:
         _, kwargs_mbs = normalize_graph_pp_microbatch_inputs(
@@ -258,24 +477,24 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
         schedule = types.SimpleNamespace(
             _stages=[stage],
             rank=0,
-            pipeline_order_with_comms={},
+            pipeline_order_with_comms={0: []},
         )
         ctx = _PipelineContext(schedule, arg_mbs, kwarg_mbs, None, [])
         provider = GraphTrainerStageGraphProvider(
             loss_fn=lambda pred, target: pred.sum(),
-            compile_config=GraphTrainerCompileConfig(enable=False),
+            compile_config=GraphTrainerCompileConfig(),
             model_config=None,
             parallelism=None,
         )
 
         with (
             mock.patch(
-                "torchtitan.experiments.graph_trainer.graph_pp.graph_builder."
+                "torchtitan.experiments.graph_trainer.graph_builder."
                 "_build_graph_pp_overlap_graphs",
                 return_value={},
             ),
             mock.patch(
-                "torchtitan.experiments.graph_trainer.graph_pp.graph_builder."
+                "torchtitan.experiments.graph_trainer.graph_builder."
                 "_compile_stage_graphs",
             ),
         ):
@@ -288,7 +507,7 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
 
         self.assertEqual(_trace_mask_mod_replay(mask0, mask1), (False, True))
 
-    def test_step_does_not_wrap_upstream_split_inputs(self) -> None:
+    def test_spmd_step_skips_stage_initialization(self) -> None:
         original_split_inputs = object()
         stage = types.SimpleNamespace(
             state=GraphPPStageRuntimeState(),
@@ -299,24 +518,33 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
             def __init__(self) -> None:
                 self._stages = [stage]
                 self._split_inputs = original_split_inputs
+                self._stages_forward_initialized = False
+                self._stages_backward_initialized = False
                 self.step_called = False
 
             def step(self, *args, **kwargs) -> None:
                 self.step_called = True
+                if not self._stages_forward_initialized:
+                    raise AssertionError("SPMD forward stage was not pre-initialized")
+                if not self._stages_backward_initialized:
+                    raise AssertionError("SPMD backward stage was not pre-initialized")
                 if self._split_inputs is not original_split_inputs:
                     raise AssertionError("GraphPP replaced upstream split inputs")
 
         schedule = FakeSchedule()
-        runner = GraphPipelineRuntime.__new__(GraphPipelineRuntime)
+        runner = GraphRuntime.__new__(GraphRuntime)
         runner.schedule = schedule
         runner.overlap_graphs = {}
         runner.stage_graphs = {}
         runner.loss_kwargs = {}
         runner._graph_pp_ready = False
+        runner.is_spmd = True
 
         runner.step(torch.ones(2))
 
         self.assertTrue(schedule.step_called)
+        self.assertTrue(schedule._stages_forward_initialized)
+        self.assertTrue(schedule._stages_backward_initialized)
         self.assertIs(schedule._split_inputs, original_split_inputs)
 
     def test_eval_forwards_to_schedule_and_clears_runtime_state(self) -> None:
@@ -343,12 +571,13 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
                 return "eval-result"
 
         schedule = FakeSchedule()
-        runner = GraphPipelineRuntime.__new__(GraphPipelineRuntime)
+        runner = GraphRuntime.__new__(GraphRuntime)
         runner.schedule = schedule
         runner.overlap_graphs = {}
         runner.stage_graphs = {}
         runner.loss_kwargs = {"stale": object()}
         runner._graph_pp_ready = True
+        runner.is_spmd = False
 
         result = runner.eval(
             torch.ones(2),
@@ -386,11 +615,11 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
                 loss_kwargs,
             ) -> dict[tuple[int, int], object]:
                 self.ctx = provider_ctx
-                stage.graphs = types.SimpleNamespace(num_unsharded_param_grad_values=2)
+                stage.graphs = types.SimpleNamespace(zero_grad_=lambda: [])
                 return {}
 
         provider = Provider()
-        runner = GraphPipelineRuntime.__new__(GraphPipelineRuntime)
+        runner = GraphRuntime.__new__(GraphRuntime)
         runner.schedule = types.SimpleNamespace(_stages=[stage])
         runner.graph_provider = provider
         runner.loss_kwargs = {}
@@ -403,7 +632,7 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
         self.assertIs(provider.ctx, ctx)
         self.assertTrue(runner._graph_pp_ready)
         self.assertEqual(len(stage.state.flat_param_values), 2)
-        self.assertEqual(len(stage.state.unsharded_param_grads), 2)
+        self.assertEqual(stage.state.unsharded_param_grads, [])
 
     def test_last_stage_forward_leaves_losses_to_upstream_update(self) -> None:
         loss = torch.tensor(1.0)
@@ -429,16 +658,16 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
         self.assertEqual(ctx.losses, [])
         self.assertEqual(schedule._internal_losses, [loss])
 
-    def test_graph_pp_warns_when_cudagraph_pass_is_enabled(self) -> None:
+    def test_graph_pp_warns_when_cuda_graph_pass_is_enabled(self) -> None:
         provider = GraphTrainerStageGraphProvider(
             loss_fn=lambda pred, target: (pred.sum(), {}),
-            compile_config=GraphTrainerCompileConfig(enable=True, enable_passes=True),
+            compile_config=GraphTrainerCompileConfig(enable_passes=True),
             model_config=None,
             parallelism=None,
         )
 
-        with self.assertWarnsRegex(UserWarning, "use_cudagraph=False"):
-            provider._warn_if_cudagraph_pass_requested()
+        with self.assertWarnsRegex(UserWarning, "use_cuda_graph=False"):
+            provider._warn_if_cuda_graph_pass_requested()
 
     def test_single_stage_schedule_hard_errors(self) -> None:
         with self.assertRaisesRegex(ValueError, "runtime PP schedule"):
@@ -452,6 +681,440 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
             compile_config=GraphTrainerCompileConfig(),
             parallelism=ParallelismConfig(pipeline_parallel_schedule="Interleaved1F1B"),
         )
+
+    def test_extracted_fsdp_actions_reject_dense_region_overlap(self) -> None:
+        compile_config = GraphTrainerCompileConfig(
+            enable_fsdp_dense_region_overlap=True
+        )
+        stage = _make_test_stage(
+            nn.Linear(2, 2),
+            is_last=True,
+            loss_fn=lambda prediction, target: (prediction.sum(), {}),
+            compile_config=compile_config,
+        )
+        for extract_unshard, extract_reduce_grad in (
+            (True, False),
+            (False, True),
+            (True, True),
+        ):
+            with self.subTest(
+                extract_unshard=extract_unshard,
+                extract_reduce_grad=extract_reduce_grad,
+            ):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "all-gathers and gradient reductions",
+                ):
+                    _build_test_stage_graphs(
+                        stage,
+                        (torch.randn(2, 2),),
+                        {},
+                        None,
+                        {},
+                        compile_graphs=False,
+                        extract_fsdp_param_unshard=extract_unshard,
+                        extract_fsdp_grad_reduction=extract_reduce_grad,
+                    )
+
+    def test_precompile_rejects_scheduled_joint_graphs(self) -> None:
+        parallelism_context = types.SimpleNamespace(
+            pp_enabled=False, fsdp_enabled=False
+        )
+        with self.assertRaisesRegex(ValueError, "in-graph gradient accumulation"):
+            make_graph_runtime(
+                [mock.Mock()],
+                num_microbatches=2,
+                parallelism_context=parallelism_context,
+                parallelism=ParallelismConfig(),
+                compile_config=GraphTrainerCompileConfig(
+                    precompile_artifact_dir="artifacts"
+                ),
+                model_config=None,
+                loss_fn=mock.Mock(),
+                trainer_config=mock.Mock(),
+            )
+
+    def test_joint_stage_graphs_bind_runtime_meshes(self) -> None:
+        traced = mock.Mock()
+        module = nn.Linear(2, 2)
+        runtime_meshes = [mock.Mock()]
+        with mock.patch(
+            "torchtitan.experiments.graph_trainer.graph_builder.run_traced"
+        ) as run_traced_mock:
+            GraphTrainerJointStageGraphs(
+                traced=traced,
+                module=module,
+                num_param_grads=2,
+                runtime_meshes=runtime_meshes,
+            )
+
+        run_traced_mock.assert_called_once_with(
+            traced,
+            module=module,
+            precompile_meshes=runtime_meshes,
+        )
+
+    def test_simple_spmd_builds_joint_graph_without_partitioning(self) -> None:
+        model = nn.Linear(3, 2)
+        compile_config = GraphTrainerCompileConfig(enable_passes=False)
+        stage = types.SimpleNamespace(
+            submod=model,
+            device=torch.device("cpu"),
+            is_first=True,
+            is_last=True,
+            stage_index=0,
+        )
+        trainer_config = types.SimpleNamespace(
+            compile=compile_config,
+            training=types.SimpleNamespace(disable_cuda_graphs=True),
+            model=None,
+            parallelism=ParallelismConfig(),
+        )
+        x = torch.randn(4, 3)
+        target = torch.randn(4, 2)
+
+        def loss_fn(prediction, labels, **kwargs):
+            return ((prediction - labels) ** 2).sum(), {}
+
+        with mock.patch(
+            "torchtitan.experiments.graph_trainer.graph_builder."
+            "partition_joint_graph",
+            side_effect=AssertionError("SPMD must not partition its joint graph"),
+        ):
+            _build_joint_stage_graph(
+                stage,
+                (x,),
+                {},
+                target,
+                {"global_valid_tokens": torch.tensor(8)},
+                loss_fn=loss_fn,
+                compile_config=compile_config,
+                trainer_config=trainer_config,
+                parallelism_context=types.SimpleNamespace(),
+            )
+
+        self.assertIsInstance(stage.graphs, GraphTrainerJointStageGraphs)
+
+    def test_scheduled_spmd_builds_and_reuses_joint_graph_without_partitioning(
+        self,
+    ) -> None:
+        model = nn.Linear(3, 2)
+        compile_config = GraphTrainerCompileConfig(enable_passes=False)
+        stage = types.SimpleNamespace(
+            submod=model,
+            device=torch.device("cpu"),
+            is_first=True,
+            is_last=True,
+            stage_index=0,
+        )
+        trainer_config = types.SimpleNamespace(
+            compile=compile_config,
+            training=types.SimpleNamespace(disable_cuda_graphs=True),
+            model=None,
+            parallelism=ParallelismConfig(),
+        )
+        x = torch.randn(4, 3)
+        target = torch.randn(4, 2)
+
+        def loss_fn(prediction, labels, **kwargs):
+            return ((prediction - labels) ** 2).sum(), {}
+
+        with mock.patch(
+            "torchtitan.experiments.graph_trainer.graph_builder."
+            "partition_joint_graph",
+            side_effect=AssertionError("SPMD must not partition its joint graph"),
+        ):
+            _build_joint_stage_graph(
+                stage,
+                (x,),
+                {},
+                target,
+                {"global_valid_tokens": torch.tensor(8)},
+                loss_fn=loss_fn,
+                compile_config=compile_config,
+                trainer_config=trainer_config,
+                parallelism_context=types.SimpleNamespace(),
+                accumulate_gradients_in_graph=True,
+            )
+
+        self.assertIsInstance(stage.graphs, GraphTrainerScheduledJointStageGraphs)
+        graphs = stage.graphs
+        flat_params = list(model.parameters())
+        flat_buffers = list(model.buffers())
+        unsharded_params = graphs.unshard_params(flat_params)
+        accumulators = graphs.zero_grad_()
+        for _ in range(2):
+            graphs.forward_backward(
+                (x,),
+                {},
+                target,
+                {"global_valid_tokens": torch.tensor(8)},
+                unsharded_param_values=unsharded_params,
+                flat_buffer_values=flat_buffers,
+                runtime_validate=True,
+            )
+
+        expected_loss = ((model(x) - target) ** 2).sum()
+        expected_grads = torch.autograd.grad(expected_loss, tuple(model.parameters()))
+        for actual, expected in zip(accumulators, expected_grads, strict=True):
+            torch.testing.assert_close(actual, 2 * expected)
+
+    def test_spmd_auto_fsdp_collective_placement(self) -> None:
+        single_microbatch = resolve_graph_runtime_fsdp_policy(
+            GraphTrainerCompileConfig(),
+            num_microbatches=1,
+            pp_enabled=False,
+            fsdp_enabled=True,
+        )
+        gradient_accumulation = resolve_graph_runtime_fsdp_policy(
+            GraphTrainerCompileConfig(),
+            num_microbatches=3,
+            pp_enabled=False,
+            fsdp_enabled=True,
+        )
+        self.assertFalse(single_microbatch.extract_fsdp_param_unshard)
+        self.assertFalse(single_microbatch.extract_fsdp_grad_reduction)
+        self.assertTrue(gradient_accumulation.extract_fsdp_param_unshard)
+        self.assertTrue(gradient_accumulation.extract_fsdp_grad_reduction)
+
+        schedule = _make_runtime_schedule_mock()
+        with mock.patch(
+            "torchtitan.experiments.graph_trainer.graph_pp.pipeline."
+            "_new_spmd_runtime_schedule",
+            return_value=schedule,
+        ):
+            _make_spmd_runtime_schedule(
+                mock.Mock(),
+                num_microbatches=3,
+                parallelism=ParallelismConfig(),
+                loss_fn=mock.Mock(),
+                fsdp_enabled=True,
+                extract_fsdp_param_unshard=(
+                    gradient_accumulation.extract_fsdp_param_unshard
+                ),
+                extract_fsdp_grad_reduction=(
+                    gradient_accumulation.extract_fsdp_grad_reduction
+                ),
+                accumulate_gradients_in_graph=False,
+            )
+
+        actions = schedule.pipeline_order_with_comms[0]
+        self.assertEqual(
+            [action.computation_type for action in actions],
+            [UNSHARD, FULL_FORWARD_BACKWARD, RESHARD] * 3 + [REDUCE_GRAD],
+        )
+
+    def test_gradient_accumulation_policy_auto(self) -> None:
+        config = GraphTrainerCompileConfig()
+
+        single_microbatch = resolve_graph_runtime_gradient_accumulation_policy(
+            config,
+            num_microbatches=1,
+            pp_enabled=False,
+            fsdp_enabled=False,
+            extract_fsdp_grad_reduction=False,
+        )
+        multiple_microbatches = resolve_graph_runtime_gradient_accumulation_policy(
+            config,
+            num_microbatches=2,
+            pp_enabled=False,
+            fsdp_enabled=False,
+            extract_fsdp_grad_reduction=False,
+        )
+
+        self.assertFalse(single_microbatch.accumulate_in_graph)
+        self.assertFalse(single_microbatch.fuse_wgrad_accumulation)
+        self.assertTrue(multiple_microbatches.accumulate_in_graph)
+        self.assertFalse(multiple_microbatches.fuse_wgrad_accumulation)
+
+        optimized = resolve_graph_runtime_gradient_accumulation_policy(
+            GraphTrainerCompileConfig(numerics_changing_optim=True),
+            num_microbatches=2,
+            pp_enabled=False,
+            fsdp_enabled=False,
+            extract_fsdp_grad_reduction=False,
+        )
+        self.assertTrue(optimized.accumulate_in_graph)
+        self.assertTrue(optimized.fuse_wgrad_accumulation)
+
+    def test_in_graph_accumulation_does_not_require_wgrad_fusion(self) -> None:
+        policy = resolve_graph_runtime_gradient_accumulation_policy(
+            GraphTrainerCompileConfig(
+                gradient_accumulation_mode="in_graph",
+                gradient_accum_in_wgrad_fusion="disabled",
+            ),
+            num_microbatches=1,
+            pp_enabled=False,
+            fsdp_enabled=False,
+            extract_fsdp_grad_reduction=False,
+        )
+
+        self.assertTrue(policy.accumulate_in_graph)
+        self.assertFalse(policy.fuse_wgrad_accumulation)
+
+    def test_wgrad_fusion_enables_in_graph_accumulation(self) -> None:
+        policy = resolve_graph_runtime_gradient_accumulation_policy(
+            GraphTrainerCompileConfig(
+                gradient_accum_in_wgrad_fusion="enabled",
+            ),
+            num_microbatches=1,
+            pp_enabled=False,
+            fsdp_enabled=False,
+            extract_fsdp_grad_reduction=False,
+        )
+
+        self.assertTrue(policy.accumulate_in_graph)
+        self.assertTrue(policy.fuse_wgrad_accumulation)
+
+    def test_runtime_accumulation_rejects_wgrad_fusion(self) -> None:
+        with self.assertRaisesRegex(ValueError, "requires in-graph"):
+            resolve_graph_runtime_gradient_accumulation_policy(
+                GraphTrainerCompileConfig(
+                    gradient_accumulation_mode="runtime",
+                    gradient_accum_in_wgrad_fusion="enabled",
+                ),
+                num_microbatches=2,
+                pp_enabled=False,
+                fsdp_enabled=False,
+                extract_fsdp_grad_reduction=False,
+            )
+
+    def test_pipeline_parallel_uses_runtime_gradient_accumulation(self) -> None:
+        policy = resolve_graph_runtime_gradient_accumulation_policy(
+            GraphTrainerCompileConfig(numerics_changing_optim=True),
+            num_microbatches=2,
+            pp_enabled=True,
+            fsdp_enabled=True,
+            extract_fsdp_grad_reduction=True,
+        )
+
+        self.assertFalse(policy.accumulate_in_graph)
+        self.assertFalse(policy.fuse_wgrad_accumulation)
+
+    def test_pipeline_parallel_rejects_in_graph_gradient_accumulation(self) -> None:
+        with self.assertRaisesRegex(ValueError, "complete optimizer step"):
+            resolve_graph_runtime_gradient_accumulation_policy(
+                GraphTrainerCompileConfig(gradient_accumulation_mode="in_graph"),
+                num_microbatches=2,
+                pp_enabled=True,
+                fsdp_enabled=True,
+                extract_fsdp_grad_reduction=True,
+            )
+
+    def test_spmd_schedule_has_one_joint_action_per_microbatch(self) -> None:
+        schedule = _make_runtime_schedule_mock()
+        with mock.patch(
+            "torchtitan.experiments.graph_trainer.graph_pp.pipeline."
+            "_new_spmd_runtime_schedule",
+            return_value=schedule,
+        ):
+            _make_spmd_runtime_schedule(
+                mock.Mock(),
+                num_microbatches=1,
+                parallelism=ParallelismConfig(),
+                loss_fn=mock.Mock(),
+                fsdp_enabled=False,
+                extract_fsdp_param_unshard=False,
+                extract_fsdp_grad_reduction=False,
+                accumulate_gradients_in_graph=False,
+            )
+
+        actions = schedule.pipeline_order_with_comms[0]
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0].computation_type, FULL_FORWARD_BACKWARD)
+        self.assertEqual(actions[0].stage_index, 0)
+        self.assertEqual(actions[0].microbatch_index, 0)
+        self.assertIsNone(actions[0].sub_actions)
+
+    def test_deferred_spmd_schedule_reduces_once_after_all_microbatches(
+        self,
+    ) -> None:
+        schedule = _make_runtime_schedule_mock()
+        with mock.patch(
+            "torchtitan.experiments.graph_trainer.graph_pp.pipeline."
+            "_new_spmd_runtime_schedule",
+            return_value=schedule,
+        ):
+            _make_spmd_runtime_schedule(
+                mock.Mock(),
+                num_microbatches=3,
+                parallelism=ParallelismConfig(),
+                loss_fn=mock.Mock(),
+                fsdp_enabled=True,
+                extract_fsdp_param_unshard=False,
+                extract_fsdp_grad_reduction=True,
+                accumulate_gradients_in_graph=True,
+            )
+
+        actions = schedule.pipeline_order_with_comms[0]
+        action_types = [action.computation_type for action in actions]
+        self.assertEqual(
+            action_types,
+            [ZERO_GRAD_ACCUMS] + [FULL_FORWARD_BACKWARD] * 3 + [REDUCE_GRAD],
+        )
+        self.assertEqual(
+            [action.microbatch_index for action in actions[1:-1]],
+            [0, 1, 2],
+        )
+        self.assertTrue(all(action.sub_actions is None for action in actions[1:-1]))
+        self.assertEqual(actions[-1].stage_index, 0)
+
+    def test_graph_schedule_backward_actions_encode_gradient_reduction(self) -> None:
+        def make_schedule():
+            return types.SimpleNamespace(
+                pipeline_order_with_comms={
+                    0: [
+                        _Action(0, FULL_BACKWARD, 0),
+                        _Action(0, BACKWARD_WEIGHT, 0),
+                        _Action(
+                            -1,
+                            OVERLAP_F_B,
+                            None,
+                            (
+                                _Action(0, FORWARD, 1),
+                                _Action(1, FULL_BACKWARD, 0),
+                            ),
+                        ),
+                    ]
+                }
+            )
+
+        deferred_schedule = make_schedule()
+        _set_graph_backward_actions(
+            deferred_schedule,
+            extract_fsdp_grad_reduction=True,
+        )
+        deferred_actions = deferred_schedule.pipeline_order_with_comms[0]
+        self.assertEqual(deferred_actions[0].computation_type, BACKWARD)
+        self.assertEqual(deferred_actions[1].computation_type, BACKWARD_WEIGHT)
+        self.assertEqual(
+            deferred_actions[2].sub_actions[1].computation_type,
+            BACKWARD,
+        )
+
+        in_graph_schedule = make_schedule()
+        _set_graph_backward_actions(
+            in_graph_schedule,
+            extract_fsdp_grad_reduction=False,
+        )
+        in_graph_actions = in_graph_schedule.pipeline_order_with_comms[0]
+        self.assertEqual(
+            in_graph_actions[0].computation_type,
+            BACKWARD_WITH_REDUCE_GRAD,
+        )
+        self.assertEqual(
+            in_graph_actions[1].computation_type,
+            BACKWARD_WEIGHT_WITH_REDUCE_GRAD,
+        )
+        self.assertEqual(
+            in_graph_actions[2].sub_actions[1].computation_type,
+            BACKWARD_WITH_REDUCE_GRAD,
+        )
+
+        self.assertFalse(_grad_reduction_runs_in_backward(deferred_actions[0]))
+        self.assertTrue(_grad_reduction_runs_in_backward(in_graph_actions[0]))
+        self.assertFalse(_grad_reduction_runs_in_backward(deferred_actions[1]))
+        self.assertTrue(_grad_reduction_runs_in_backward(in_graph_actions[1]))
 
     def test_graph_pp_accepts_zero_two_fsdp_reshard_policies(self) -> None:
         for policy in ("default", "never"):
@@ -478,19 +1141,19 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
         gm = torch.fx.symbolic_trace(lambda x: x + 1)
         for node in gm.graph.find_nodes(op="placeholder"):
             node.meta["val"] = torch.randn(2)
-        compile_config = GraphTrainerCompileConfig(enable=True)
+        compile_config = GraphTrainerCompileConfig()
 
         def boxed_apply_graph_passes(gm, example_inputs, passes, compile_config):
             return ensure_boxed_graph_module(gm)
 
         with (
             mock.patch(
-                "torchtitan.experiments.graph_trainer.graph_pp.graph_builder."
+                "torchtitan.experiments.graph_trainer.graph_builder."
                 "final_inductor_compile_passes",
                 return_value=[],
             ) as final_inductor_passes,
             mock.patch(
-                "torchtitan.experiments.graph_trainer.graph_pp.graph_builder."
+                "torchtitan.experiments.graph_trainer.graph_builder."
                 "apply_graph_passes",
                 side_effect=boxed_apply_graph_passes,
             ) as apply_graph_passes,
@@ -504,7 +1167,7 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
         self.assertIs(compiled, gm)
         final_inductor_passes.assert_called_once_with(
             compile_config,
-            use_cudagraph=False,
+            use_cuda_graph=False,
             boxed_codegen=True,
         )
         apply_graph_passes.assert_called_once()
@@ -523,7 +1186,6 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
 
     def test_full_inductor_overlap_builds_multiplexed_graph(self) -> None:
         full_compile = GraphTrainerCompileConfig(
-            enable=True,
             enable_passes=True,
             inductor_compilation="full",
         )
@@ -560,7 +1222,7 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
                         None,
                         (
                             _Action(0, FORWARD, 0, None),
-                            _Action(1, FULL_BACKWARD, 0, None),
+                            _Action(1, BACKWARD, 0, None),
                         ),
                     )
                 ]
@@ -568,7 +1230,7 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
         )
 
         with mock.patch(
-            "torchtitan.experiments.graph_trainer.graph_pp.graph_builder."
+            "torchtitan.experiments.graph_trainer.graph_builder."
             "_compile_graph_pp_module",
             side_effect=lambda gm, *, compile_config, graph_name: gm,
         ) as compile_graph:
@@ -774,6 +1436,81 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
         for actual, expected in zip(dw_grads + di_grads, expected_grads, strict=True):
             self.assertTrue(torch.allclose(actual, expected))
 
+    def test_stage_backward_accumulates_into_persistent_buffers(self) -> None:
+        torch.manual_seed(0)
+        model = nn.Linear(4, 3, dtype=torch.float64)
+        reference = nn.Linear(4, 3, dtype=torch.float64)
+        reference.load_state_dict(model.state_dict())
+        output_grad = torch.randn(2, 3, dtype=torch.float64)
+        stage = _make_test_stage(
+            model,
+            is_last=False,
+            output_grads=output_grad,
+        )
+        inputs = [
+            torch.randn(2, 4, dtype=torch.float64, requires_grad=True) for _ in range(2)
+        ]
+        _build_test_stage_graphs(
+            stage,
+            (inputs[0],),
+            {},
+            None,
+            {},
+            accumulate_gradients_in_graph=True,
+        )
+
+        accumulators = stage.graphs.zero_grad_()
+        accumulator_ids = tuple(id(grad) for grad in accumulators)
+        for x in inputs:
+            output, saved = stage.graphs.forward(
+                (x,),
+                {},
+                None,
+                {},
+                unsharded_param_values=list(model.parameters()),
+                flat_buffer_values=[],
+            )
+            stage.graphs.full_backward((output,), saved, (output_grad,))
+        expected = [torch.zeros_like(param) for param in reference.parameters()]
+        for x in inputs:
+            grads = torch.autograd.grad(
+                reference(x),
+                tuple(reference.parameters()),
+                grad_outputs=output_grad,
+            )
+            for accumulated, grad in zip(expected, grads, strict=True):
+                accumulated.add_(grad)
+        for actual, expected_grad in zip(accumulators, expected, strict=True):
+            torch.testing.assert_close(actual, expected_grad)
+
+        reset = stage.graphs.zero_grad_()
+        self.assertEqual(tuple(id(grad) for grad in reset), accumulator_ids)
+        for grad in reset:
+            self.assertEqual(torch.count_nonzero(grad), 0)
+
+    def test_stage_wgrad_annotation_drives_fusion(self) -> None:
+        model = nn.Linear(4, 3, dtype=torch.bfloat16)
+        output_grad = torch.randn(2, 3, dtype=torch.bfloat16)
+        stage = _make_test_stage(
+            model,
+            is_last=False,
+            output_grads=output_grad,
+        )
+        x = torch.randn(2, 4, dtype=torch.bfloat16, requires_grad=True)
+        _build_test_stage_graphs(
+            stage,
+            (x,),
+            {},
+            None,
+            {},
+            compile_graphs=False,
+            accumulate_gradients_in_graph=True,
+            fuse_wgrad_accumulation=True,
+        )
+
+        targets = {node.target for node in stage.graphs.modules.full_bw.graph.nodes}
+        self.assertIn(torch.ops.aten.addmm_.default, targets)
+
     def test_unshard_params_validates_exact_flat_param_count(self) -> None:
         model = nn.Linear(4, 3)
         x = torch.randn(2, 4, requires_grad=True)
@@ -810,6 +1547,33 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
         self.assertEqual(len(actual_values), len(expected_values))
         for actual, expected in zip(actual_values, expected_values, strict=True):
             self.assertIs(actual, expected)
+
+    def test_forward_remaps_inputs_after_unshard_collapses_flat_params(self) -> None:
+        graphs = GraphTrainerStageGraphs(
+            modules=types.SimpleNamespace(unshard=object()),
+            meta=types.SimpleNamespace(
+                num_flat_param_values=2,
+                num_fw_param_inputs=1,
+                fwd_input_names=("unsharded_weight", "x"),
+                fwd_flat_input_indices=(2,),
+                is_last_stage=False,
+            ),
+        )
+        unsharded_weight = object()
+        x = torch.randn(2, 4)
+
+        forward_args = graphs._forward_args(
+            (x,),
+            {},
+            None,
+            {},
+            unsharded_param_values=[unsharded_weight],
+            flat_buffer_values=[],
+            runtime_validate=True,
+        )
+
+        self.assertIs(forward_args[0], unsharded_weight)
+        self.assertIs(forward_args[1], x)
 
     def test_stage_trace_preserves_buffers_and_forward_keeps_mutations(self) -> None:
         class BufferCountingStage(nn.Module):
@@ -928,7 +1692,7 @@ class GraphPipelineRuntimeTraceTest(unittest.TestCase):
                         None,
                         (
                             _Action(0, FORWARD, 0, None),
-                            _Action(1, FULL_BACKWARD, 0, None),
+                            _Action(1, BACKWARD_WITH_REDUCE_GRAD, 0, None),
                         ),
                     )
                 ]

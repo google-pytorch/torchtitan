@@ -19,22 +19,36 @@ graph.
 """
 
 import dataclasses
+import logging
 import math
 from typing import Any
 
-import torch
+# With torch_tpu, torch must be imported before spmd_types to avoid a circular
+# import error. Import of torch autoloads torch_tpu which imports
+# torch.distributed.fsdp which imports spmd_types still initializing.
+import torch  # isort: skip
+
+import spmd_types as spmd
 import torch.distributed._functional_collectives as funcol
+import torch.distributed.distributed_c10d as c10d
 from torch import nn
 from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor.placement_types import _StridedShard
 
-from torchtitan.tools.logging import logger
-
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "ScanFSDPSpec",
+    "check_grad_reduce_deferrable",
     "configure_simple_fsdp_shard_dims",
+    "gather_like",
     "gather_slice",
+    "gather_slice_deferred",
+    "gathered_shape",
+    "pending_grad",
     "plan_stacked_gathers",
+    "reduce_max_like",
+    "set_native_all_gather_dim",
 ]
 
 
@@ -43,32 +57,73 @@ class ScanFSDPSpec:
     """How the scan body should gather one stacked parameter.
 
     Attributes:
-        group_name: resolved process-group name, in the form funcol collectives
-            take.
+        group_name: name of ``group``, kept for logging and ``repr``. The body
+            never resolves it: ``""`` when there is no mesh at all.
+        group: the shard axis's ``ProcessGroup``, or ``None`` when there is no
+            mesh at all. Resolved here, outside ``scan``, because ``spmd_types``
+            collectives take a ``ProcessGroup`` and resolving one by name is a
+            C++ call (``c10d._resolve_process_group``) that Dynamo cannot trace
+            inside ``scan``'s ``fullgraph=True`` capture of the body.
         param_dtype: compute dtype for the gathered weight; ``None`` leaves it
             alone.
         reduce_dtype: dtype to reduce the gradient in; ``None`` means reduce in
             whatever dtype the forward gathered in.
         sharded: ``False`` for a parameter SimpleFSDP left replicated. Nothing
             to gather in the forward; the gradient still has to be summed.
-        replicate_group_name: under ``hybrid_shard``, the process group of the
+        replicate_group_name: name of ``replicate_group``, for logging.
+        replicate_group: under ``hybrid_shard``, the ``ProcessGroup`` of the
             *replicate* mesh axis; ``None`` for a 1-D dp mesh. The forward needs
             nothing from it -- the weight is already replicated along it -- but
             the gradient is ``Partial`` on it and has to be summed.
         gather_dim: which axis of the per-layer slice to gather on -- the
             stack's shard axis minus the scan axis, so dim 1 becomes 0.
+
+    Raises:
+        ValueError: at construction, if a group name is given without its
+            resolved group or vice versa. Failing here is deliberate: a spec
+            that made the body resolve the name itself would only fail later,
+            at trace time, inside ``scan``.
     """
 
     group_name: str
+    group: c10d.ProcessGroup | None
     param_dtype: torch.dtype | None
     reduce_dtype: torch.dtype | None
     sharded: bool
     replicate_group_name: str | None = None
+    replicate_group: c10d.ProcessGroup | None = None
     gather_dim: int = 0
+
+    def __post_init__(self) -> None:
+        if bool(self.group_name) != (self.group is not None):
+            raise ValueError(
+                "ScanFSDPSpec needs group_name and group together: got "
+                f"group_name={self.group_name!r}, group={self.group!r}"
+            )
+        if (self.replicate_group_name is None) != (self.replicate_group is None):
+            raise ValueError(
+                "ScanFSDPSpec needs replicate_group_name and replicate_group "
+                f"together: got replicate_group_name={self.replicate_group_name!r}, "
+                f"replicate_group={self.replicate_group!r}"
+            )
 
 
 _orig_all_gather_single = funcol.all_gather_single
 _orig_reduce_scatter_single = funcol.reduce_scatter_single
+
+# `compile.scan_native_all_gather_dim`. Process-wide because the patched funcol
+# collectives below are reached from `spmd.all_gather`, which has no config in
+# hand; set by `apply_tpu_graph_trainer_model_transforms` for scanned models.
+_native_all_gather_dim = False
+
+
+def set_native_all_gather_dim(enabled: bool) -> None:
+    """Sets whether aligned collectives on dim > 0 use TorchTPU's native dim ops.
+
+    See ``_movedim_all_gather_tensor`` and ``_movedim_reduce_scatter_tensor``.
+    """
+    global _native_all_gather_dim
+    _native_all_gather_dim = enabled
 
 
 def _fold_rows(t: torch.Tensor, k: int) -> torch.Tensor:
@@ -82,6 +137,42 @@ def _fold_rows(t: torch.Tensor, k: int) -> torch.Tensor:
     """
     return t.clone(memory_format=torch.contiguous_format).view(
         t.shape[0] * k, t.shape[1] // k
+    )
+
+
+def _resolve_tpu_group(group: Any, tag: str = "") -> tuple[int, str] | None:
+    """Resolves ``(group_size, group_name)`` for TorchTPU dim collectives."""
+    if hasattr(group, "group_name") and hasattr(group, "size"):
+        return int(group.size()), str(group.group_name)
+    if isinstance(group, str):
+        try:
+            return int(c10d._get_group_size_by_name(group)), group
+        except Exception:  # pylint: disable=broad-except
+            return None
+    try:
+        group_name = funcol._resolve_group(group, tag)
+        return int(c10d._get_group_size_by_name(group_name)), str(group_name)
+    except Exception:  # pylint: disable=broad-except
+        return None
+
+
+def _is_native_tpu_ag_dim_aligned(
+    shape: tuple[int, ...], gather_dim: int, itemsize: int = 2
+) -> bool:
+    """Checks TPU SparseCore tile alignment for native non-leading all-gather.
+
+    Only targets large 3-D expert weight shards ``[E, D_shard, F]`` (``gather_dim=1``)
+    so tiny 4-D params like ``conv1d`` weights ``[1, 2, 1, 4]`` stay on the
+    ``funcol`` path where ``bucket_all_gathers`` packs them into a single async AG.
+    8-bit tensors (FP8) pack 32 rows per sublane tile on TPU; wider dtypes use 8.
+    """
+    sublane = 32 if itemsize == 1 else 8
+    return (
+        len(shape) == 3
+        and gather_dim == 1
+        and shape[1] % sublane == 0
+        and shape[2] % 128 == 0
+        and shape[0] * shape[1] * shape[2] >= 1024 * 1024
     )
 
 
@@ -99,8 +190,12 @@ def _movedim_all_gather_tensor(
        - Problem: PyTorch's default `funcol` implementation splits the output
          into `world_size` chunks and concatenates them along `gather_dim`,
          creating thousands of slice/concat ops at large scale.
-       - Solution: Transpose `gather_dim` to dim 0, run a single contiguous
-         dim-0 all-gather, and transpose back.
+       - Solution: When ``scan_native_all_gather_dim`` and gathering a tile-aligned
+         3D+ TPU tensor on ``gather_dim > 0`` (e.g. MoE expert weights
+         ``[E, D_shard, F]``), emit TorchTPU's native ``tpu::_all_gather_dim``
+         directly so XLA SparseCore offload produces the consumer's ``{2,1,0}``
+         layout with zero HBM transpose copies. Otherwise transpose
+         ``gather_dim`` to dim 0, run a dim-0 all-gather, and transpose back.
 
     2. Unaligned 2-D weight shards (`rows % 8 != 0`):
        - Problem: TPU stores 2-D tensors in `(8, 128)` tiles. At high FSDP
@@ -113,6 +208,21 @@ def _movedim_all_gather_tensor(
     """
     if gather_dim < 0:
         gather_dim += self.ndim
+    if (
+        gather_dim != 0
+        and _native_all_gather_dim
+        and self.device.type == "tpu"
+        and _is_native_tpu_ag_dim_aligned(
+            tuple(self.shape), gather_dim, self.element_size()
+        )
+        and hasattr(getattr(torch.ops, "tpu", None), "_all_gather_dim")
+    ):
+        resolved = _resolve_tpu_group(group, tag)
+        if resolved is not None:
+            group_size, group_name = resolved
+            return torch.ops.tpu._all_gather_dim.default(
+                self.contiguous(), gather_dim, group_size, group_name
+            )
     t = self.movedim(gather_dim, 0).contiguous() if gather_dim != 0 else self
     # Only 2-D shards fold: 1-D norms use 1-D tiles, and 3-D expert slices
     # `[E, D, F]` already tile on `(D, F)`.
@@ -146,6 +256,31 @@ def _movedim_reduce_scatter_tensor(
     """
     if scatter_dim < 0:
         scatter_dim += self.ndim
+    if (
+        scatter_dim != 0
+        and _native_all_gather_dim
+        and self.device.type == "tpu"
+        and self.ndim == 3
+        and hasattr(getattr(torch.ops, "tpu", None), "_reduce_scatter_dim")
+    ):
+        resolved = _resolve_tpu_group(group, tag)
+        if resolved is not None:
+            group_size, group_name = resolved
+            if self.shape[scatter_dim] % group_size == 0:
+                shard_shape = tuple(
+                    s // group_size if i == scatter_dim else s
+                    for i, s in enumerate(self.shape)
+                )
+                if _is_native_tpu_ag_dim_aligned(
+                    shard_shape, scatter_dim, self.element_size()
+                ):
+                    return torch.ops.tpu._reduce_scatter_dim.default(
+                        self.contiguous(),
+                        reduceOp,
+                        scatter_dim,
+                        group_size,
+                        group_name,
+                    )
     t = self.movedim(scatter_dim, 0).contiguous() if scatter_dim != 0 else self
     orig_cols = None
     if t.ndim == 2:
@@ -179,138 +314,233 @@ funcol.reduce_scatter_single = _movedim_reduce_scatter_tensor
 funcol.reduce_scatter_tensor = _movedim_reduce_scatter_tensor
 
 
-def _gather_on(x: torch.Tensor, dim: int, group_name: str) -> torch.Tensor:
-    """All-gather `x` along `dim`, always collecting on dim 0.
+def gather_like(x: torch.Tensor, spec: ScanFSDPSpec) -> torch.Tensor:
+    """All-gathers ``x`` as ``gather_slice`` gathers a sharded layer, no grad.
 
-    Off dim 0, `funcol` falls back to `cat(chunk(t, world_size))` unless every
-    axis before `dim` has size 1. A layer slice starts with `num_experts`, so it
-    never qualifies, and a 2048-rank gather would emit 2048 slices and a concat.
-    A transpose either side is two ops instead.
+    For tensors derived from a shard -- e.g. its FP8 bits -- that must be
+    gathered across the same group along ``spec.gather_dim``. Takes the
+    already-resolved ``spec.group``, like ``gather_slice``, since the body must
+    not resolve group names itself.
     """
-    if dim == 0:
-        return funcol.all_gather_tensor(x, gather_dim=0, group=group_name)
-    out = funcol.all_gather_tensor(x.movedim(dim, 0), gather_dim=0, group=group_name)
-    return out.movedim(0, dim)
+    return _movedim_all_gather_tensor(x, spec.gather_dim, spec.group)
 
 
-def _scatter_on(x: torch.Tensor, dim: int, group_name: str) -> torch.Tensor:
-    """Reduce-scatter `x` along `dim`, always scattering on dim 0.
+def reduce_max_like(x: torch.Tensor, spec: ScanFSDPSpec) -> torch.Tensor:
+    """All-reduces ``x`` with elementwise max across ``spec.group``, no grad.
 
-    `reduce_scatter` has no fast path off dim 0 at all, so this is the same
-    trade as `_gather_on`.
+    Used for per-column FP8 absmax scales ``[1, N]`` whose reduction axis is
+    independent of ``spec.gather_dim``.
     """
-    if dim == 0:
-        return funcol.reduce_scatter_tensor(
-            x, reduceOp="sum", scatter_dim=0, group=group_name
-        )
-    out = funcol.reduce_scatter_tensor(
-        x.movedim(dim, 0), reduceOp="sum", scatter_dim=0, group=group_name
-    )
-    return out.movedim(0, dim)
-
-
-class _AllGatherReduceScatter(torch.autograd.Function):
-    """Gathers one sharded layer's weight, and reduces its gradient back.
-
-    This is the sharded case of ``gather_slice``: all-gather in the forward,
-    reduce-scatter in the backward, the same pair SimpleFSDP runs unrolled.
-
-    Written out by hand so the two halves can use different dtypes -- bf16 to
-    gather, to halve the comm volume, and fp32 to reduce, to keep the gradient
-    accurate. A plain collective reduces in whatever dtype the forward used,
-    and casting after the reduce is already too late.
-    """
-
-    @staticmethod
-    def forward(
-        ctx: Any,
-        shard: torch.Tensor,
-        group_name: str,
-        param_dtype: torch.dtype | None,
-        reduce_dtype: torch.dtype | None,
-        replicate_group_name: str | None,
-        gather_dim: int,
-    ) -> torch.Tensor:
-        ctx.group_name = group_name
-        ctx.replicate_group_name = replicate_group_name
-        ctx.reduce_dtype = reduce_dtype
-        ctx.shard_dtype = shard.dtype
-        ctx.gather_dim = gather_dim
-        if param_dtype is not None:
-            shard = shard.to(param_dtype)
-        return _gather_on(shard, gather_dim, group_name)
-
-    @staticmethod
-    def backward(ctx: Any, grad: torch.Tensor):
-        if ctx.reduce_dtype is not None:
-            grad = grad.to(ctx.reduce_dtype)
-        out = _scatter_on(grad, ctx.gather_dim, ctx.group_name)
-        if ctx.replicate_group_name is not None:
-            # HSDP: the gradient is Partial on the replicate axis too. Reduce it
-            # after the scatter, not before -- same sum, on a tensor that is
-            # already `1/shard_degree` the size.
-            out = funcol.all_reduce(out, "sum", group=ctx.replicate_group_name)
-        return out.to(ctx.shard_dtype), None, None, None, None, None
-
-
-class _ReduceGradOnly(torch.autograd.Function):
-    """Sums the gradient of a weight SimpleFSDP left replicated.
-
-    This is the unsharded case of ``gather_slice``: the weight is already whole
-    on every rank, so the forward only casts. The gradient is not whole -- each
-    rank computed its own from its own microbatch -- so the backward all-reduces.
-
-    Unrolled, that sum comes from ``to_local(grad_placements=Partial)``. The
-    body reads the local tensor straight off the ``DTensor``, which promises no
-    such thing, so it has to ask for the sum itself.
-    """
-
-    @staticmethod
-    def forward(
-        ctx: Any,
-        replica: torch.Tensor,
-        group_names: tuple[str, ...],
-        param_dtype: torch.dtype | None,
-        reduce_dtype: torch.dtype | None,
-    ) -> torch.Tensor:
-        ctx.group_names = group_names
-        ctx.reduce_dtype = reduce_dtype
-        ctx.replica_dtype = replica.dtype
-        return replica if param_dtype is None else replica.to(param_dtype)
-
-    @staticmethod
-    def backward(ctx: Any, grad: torch.Tensor):
-        if ctx.reduce_dtype is not None:
-            grad = grad.to(ctx.reduce_dtype)
-        for group_name in ctx.group_names:
-            grad = funcol.all_reduce(grad, "sum", group=group_name)
-        return grad.to(ctx.replica_dtype), None, None, None
+    return funcol.wait_tensor(funcol.all_reduce(x, "max", spec.group))
 
 
 def gather_slice(shard: torch.Tensor, spec: ScanFSDPSpec | None) -> torch.Tensor:
-    """Turns one layer's local shard into that layer's whole weight."""
+    """Turns one layer's local shard into that layer's whole weight.
+
+    Uses ``spmd_types`` explicit local collectives (``spmd.all_gather`` and
+    ``spmd.convert``) so forward all-gather, backward reduce-scatter, HSDP
+    replicate all-reduce, and mixed-precision ``param_dtype`` / ``reduce_dtype``
+    casts all go through ``spmd_types``'s local autograd functions while routing
+    through ``_movedim_all_gather_tensor`` and ``_movedim_reduce_scatter_tensor``
+    above.
+    """
     if spec is None:
         return shard
-    if not spec.sharded:
-        if not spec.group_name:
-            # No mesh at all, so no other rank holds a gradient to add.
-            return shard if spec.param_dtype is None else shard.to(spec.param_dtype)
-        # Replicated on every axis it has, so the gradient is `Partial` on
-        # every axis and each one needs its own sum.
-        return _ReduceGradOnly.apply(
+    shard_dtype = shard.dtype
+    out_dtype = spec.param_dtype or shard_dtype
+    bw_op_dtype = spec.reduce_dtype or out_dtype
+    # Dtype of the tensor between two hops. Autograd casts each hop's incoming
+    # gradient to that hop's output dtype, so it must be wide enough to hold
+    # the previous reduction's `bw_op_dtype` result (bf16 master weights with
+    # `reduce_dtype=float32` would otherwise round between reductions).
+    mid_dtype = torch.promote_types(shard_dtype, bw_op_dtype)
+    # Already-resolved `ProcessGroup`s: the body must not resolve names itself
+    # (see `ScanFSDPSpec.group`).
+    pg = spec.group
+    rep_pg = spec.replicate_group
+
+    # Disable spmd_types's thread-local traceback filter while inside the
+    # `torch.ops.higher_order.scan` body so Dynamo does not reject `_tls`
+    # attribute mutation during `scan`'s sub-trace.
+    with spmd.traceback_filtering("off"):
+        if not spec.sharded:
+            if pg is None:
+                # No mesh at all, so no other rank holds a gradient to add.
+                return shard if spec.param_dtype is None else shard.to(spec.param_dtype)
+            # Replicated on every axis it has: `spmd.convert(src=I, dst=R)` is a
+            # forward identity (with optional `param_dtype` cast) whose backward
+            # runs `spmd.all_reduce(src=P, dst=I)` in `bw_op_dtype`. Autograd
+            # unwinds the hops in reverse, so the replicate axis goes first
+            # here for the backward to reduce the shard axis first, as the
+            # unrolled path does.
+            group_pgs = (pg,) if rep_pg is None else (rep_pg, pg)
+            x = shard
+            # Only the last hop casts to `param_dtype`; earlier hops stay in
+            # `mid_dtype` so every reduction sees an unrounded input, and only
+            # the first hop's backward casts back to `shard_dtype`.
+            for i, group_pg in enumerate(group_pgs):
+                is_last = i == len(group_pgs) - 1
+                x = spmd.convert(
+                    x,
+                    group_pg,
+                    src=spmd.I,
+                    dst=spmd.R,
+                    op_dtype=out_dtype if is_last else mid_dtype,
+                    out_dtype=out_dtype if is_last else mid_dtype,
+                    backward_options={
+                        "op_dtype": bw_op_dtype,
+                        "out_dtype": shard_dtype if i == 0 else mid_dtype,
+                    },
+                )
+            return x
+
+        if rep_pg is not None:
+            # HSDP: `convert(I -> R)` on the replicate axis first, then the
+            # shard-axis `all_gather` below. In the backward, `all_gather`
+            # reduce-scatters along the shard axis, and `convert` then
+            # all-reduces the already-scattered `1/shard_degree` shard across
+            # the replicate axis. The `convert` stays in `mid_dtype` so the
+            # gradient between the two reductions is not rounded (see the
+            # replicated case above); only the `all_gather` casts to
+            # `param_dtype`.
+            shard = spmd.convert(
+                shard,
+                rep_pg,
+                src=spmd.I,
+                dst=spmd.R,
+                op_dtype=mid_dtype,
+                out_dtype=mid_dtype,
+                backward_options={
+                    "op_dtype": bw_op_dtype,
+                    "out_dtype": shard_dtype,
+                },
+            )
+        return spmd.all_gather(
             shard,
-            tuple(g for g in (spec.group_name, spec.replicate_group_name) if g),
-            spec.param_dtype,
-            spec.reduce_dtype,
+            pg,
+            src=spmd.S(spec.gather_dim),
+            dst=spmd.R,
+            op_dtype=spec.param_dtype,
+            out_dtype=out_dtype,
+            backward_options={
+                "op_dtype": bw_op_dtype,
+                "out_dtype": mid_dtype if rep_pg is not None else shard_dtype,
+            },
         )
-    return _AllGatherReduceScatter.apply(
-        shard,
-        spec.group_name,
-        spec.param_dtype,
-        spec.reduce_dtype,
-        spec.replicate_group_name,
-        spec.gather_dim,
-    )
+
+
+def check_grad_reduce_deferrable(name: str, spec: ScanFSDPSpec | None) -> None:
+    """Raises unless ``name``'s gradient reduction can move to the next step.
+
+    The deferred path reproduces only ``gather_slice``'s sharded case without a
+    replicate axis: one reduce-scatter over ``spec.group``. A replicated stack
+    (all-reduce) or an HSDP stack (reduce-scatter, then all-reduce) would need
+    its own deferred reduction, so refuse them rather than reduce differently.
+    """
+    if spec is None or not spec.sharded or spec.replicate_group is not None:
+        raise ValueError(
+            f"compile.scan_deferred_grad_reduce lists {name}, but only a stack "
+            "sharded over one axis, with no replicate axis, can defer its "
+            f"reduce-scatter; its plan is {spec}"
+        )
+
+
+def gathered_shape(shard_shape: torch.Size, spec: ScanFSDPSpec) -> torch.Size:
+    """The shape ``gather_slice`` returns for a layer shard of ``shard_shape``.
+
+    Read outside ``scan``: ``ProcessGroup.size()`` is a C++ call Dynamo cannot
+    trace inside the body (see ``ScanFSDPSpec.group``).
+    """
+    shape = list(shard_shape)
+    shape[spec.gather_dim] *= spec.group.size()
+    return torch.Size(shape)
+
+
+class _GatherGradToCarry(torch.autograd.Function):
+    """``gather_slice``'s forward; the gradient goes to ``pending``, unreduced.
+
+    ``pending`` is a scan carry whose forward value is never read. Its gradient
+    is the backward scan's carry, so this layer's gathered-weight gradient
+    reaches the next backward step (the previous layer) whole, and that step's
+    ``_ReduceCarriedGrad`` reduce-scatters it.
+    """
+
+    @staticmethod
+    def forward(ctx, shard, pending, spec):
+        del ctx, pending
+        # Dynamo traces this inside the scan body: see `gather_slice`.
+        with spmd.traceback_filtering("off"):
+            return spmd.all_gather(
+                shard,
+                spec.group,
+                src=spmd.S(spec.gather_dim),
+                dst=spmd.R,
+                op_dtype=spec.param_dtype,
+                out_dtype=spec.param_dtype or shard.dtype,
+            )
+
+    @staticmethod
+    def backward(ctx, grad):
+        return None, grad, None
+
+
+class _ReduceCarriedGrad(torch.autograd.Function):
+    """Zeros forward; backward reduce-scatters the carried gradient.
+
+    The reduce-scatter is the one ``gather_slice``'s ``spmd.all_gather``
+    backward runs, with the same dtypes (``bw_op_dtype`` in, the shard's dtype
+    out), so the reduced gradient is the in-step one, one scan step later. The
+    carry is in ``bw_op_dtype`` too, so it does not round a gradient the
+    in-step reduce-scatter would get unrounded.
+    """
+
+    @staticmethod
+    def forward(ctx, receiver, spec, shape):
+        ctx.spec = spec
+        ctx.shard_dtype = receiver.dtype
+        return receiver.new_zeros(
+            shape, dtype=spec.reduce_dtype or spec.param_dtype or receiver.dtype
+        )
+
+    @staticmethod
+    def backward(ctx, grad):
+        spec = ctx.spec
+        # Dynamo traces this backward with the scan body: see `gather_slice`.
+        with spmd.traceback_filtering("off"):
+            reduced = spmd.reduce_scatter(
+                grad,
+                spec.group,
+                src=spmd.P,
+                dst=spmd.S(spec.gather_dim),
+                scatter_dim=spec.gather_dim,
+                op_dtype=spec.reduce_dtype or spec.param_dtype or ctx.shard_dtype,
+                out_dtype=ctx.shard_dtype,
+            )
+        return reduced, None, None
+
+
+def gather_slice_deferred(
+    shard: torch.Tensor, pending: torch.Tensor, spec: ScanFSDPSpec
+) -> torch.Tensor:
+    """``gather_slice``, with the gradient left unreduced in ``pending``.
+
+    MaxText Lineage's backward scan does the same: it carries
+    ``w_prev_grad_unreduced`` and reduces it in the next step
+    (``maxtext/experimental/lineage/ops.py:806-815``). ``shard`` gets no
+    gradient here; ``pending_grad`` delivers it.
+    """
+    return _GatherGradToCarry.apply(shard, pending, spec)
+
+
+def pending_grad(
+    receiver: torch.Tensor, spec: ScanFSDPSpec, shape: torch.Size
+) -> torch.Tensor:
+    """A zero carry of ``shape``; its gradient is reduce-scattered into ``receiver``.
+
+    ``receiver`` is a layer shard (its shape and dtype); only its gradient is
+    used.
+    """
+    return _ReduceCarriedGrad.apply(receiver, spec, shape)
 
 
 def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
@@ -343,7 +573,13 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
         if not isinstance(param, DTensor):
             # Not under FSDP at all, so there is nothing to gather. Still
             # honour the compute dtype, so the scanned and unrolled paths agree.
-            plan[name] = ScanFSDPSpec("", param_dtype, reduce_dtype, sharded=False)
+            plan[name] = ScanFSDPSpec(
+                group_name="",
+                group=None,
+                param_dtype=param_dtype,
+                reduce_dtype=reduce_dtype,
+                sharded=False,
+            )
             continue
 
         mesh = param.device_mesh
@@ -351,17 +587,49 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
         # SimpleFSDP builds as exactly (Replicate(), Shard(dim)) over
         # ("dp_replicate", "fsdp") -- so the shard axis is the last one, and the
         # first contributes only the backward all-reduce.
+        # The mesh axis FSDP shards on: the last one, except under EP, where
+        # SimpleFSDP appends the model-parallel `ep` axis after it.
+        fsdp_axis = mesh.ndim - 1
         if mesh.ndim == 1:
+            replicate_group = None
+            replicate_group_name = None
+        elif (
+            mesh.ndim == 2
+            and mesh.mesh_dim_names is not None
+            and mesh.mesh_dim_names[-1] == "ep"
+            and isinstance(param.placements[-1], Shard)
+        ):
+            # A routed-expert stack under EP: (edp_shard, ep). The body works on
+            # this rank's EP-local experts, so the `ep` axis stays local and
+            # only `edp_shard` is gathered (see `shard_expert_stacks`).
+            fsdp_axis = 0
+            replicate_group = None
             replicate_group_name = None
         elif mesh.ndim == 2 and isinstance(param.placements[0], Replicate):
-            replicate_group_name = mesh.get_group(0).group_name
+            replicate_group = mesh.get_group(0)
+            replicate_group_name = replicate_group.group_name
         else:
             raise ValueError(
                 "the scan body's gather understands a 1-D dp mesh or a 2-D "
                 f"hybrid_shard mesh, got {mesh.ndim}-D with placements "
                 f"{param.placements} for {name}"
             )
-        placement = param.placements[-1]
+        placement = param.placements[fsdp_axis]
+        if fsdp_axis != mesh.ndim - 1 and isinstance(placement, _StridedShard):
+            # edp_shard on the expert axis that `ep` already splits: SimpleFSDP
+            # records it as strided over the ep blocks. Each rank's edp_shard
+            # pieces concatenate into its contiguous EP-local experts, so for
+            # the body's gather it is a plain Shard of that axis.
+            ep_placement = param.placements[-1]
+            if (
+                placement.dim != ep_placement.dim
+                or placement.split_factor != mesh.size(mesh.ndim - 1)
+            ):
+                raise ValueError(
+                    f"{name} is {placement} on edp_shard with {ep_placement} on "
+                    "ep, which the scan body's gather does not handle"
+                )
+            placement = Shard(placement.dim)
         if isinstance(placement, Shard):
             if placement.dim == 0:
                 raise ValueError(
@@ -372,7 +640,7 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
             # `mesh.size()` is every axis multiplied together, which under
             # hybrid_shard asks for `replicate * shard` and rejects sizes that
             # shard fine.
-            shard_degree = mesh.size(mesh.ndim - 1)
+            shard_degree = mesh.size(fsdp_axis)
             if param.shape[placement.dim] % shard_degree:
                 # Uneven shards. `redistribute` pads around its all-gather, so
                 # the unrolled path handles them; a bare collective cannot.
@@ -397,12 +665,15 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
                 f"{name} is {placement} on the shard axis, and the scan body's "
                 "gather handles only Shard and Replicate"
             )
+        shard_group = mesh.get_group(fsdp_axis)
         plan[name] = ScanFSDPSpec(
-            group_name=mesh.get_group(mesh.ndim - 1).group_name,
+            group_name=shard_group.group_name,
+            group=shard_group,
             param_dtype=param_dtype,
             reduce_dtype=reduce_dtype,
             sharded=sharded,
             replicate_group_name=replicate_group_name,
+            replicate_group=replicate_group,
             gather_dim=gather_dim,
         )
 
@@ -416,7 +687,7 @@ def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:
 
 def configure_simple_fsdp_shard_dims(
     model: nn.Module,
-    parallel_dims: Any,
+    parallelism_context: Any,
 ) -> list[str]:
     """Picks SimpleFSDP shard axes that divide evenly, for any decoder model.
 
@@ -426,15 +697,15 @@ def configure_simple_fsdp_shard_dims(
 
     Args:
         model: The model to configure, before ``apply_simple_fsdp``.
-        parallel_dims: Parallel dimensions; FSDP degree is ``dp_shard * cp``.
+        parallelism_context: Parallel dimensions; FSDP degree is ``dp_shard * cp``.
 
     Returns:
         FQNs of the modules moved to dim 1.
     """
-    if parallel_dims is None:
+    if parallelism_context is None:
         return []
-    fsdp_degree = getattr(parallel_dims, "dp_shard", 1) * getattr(
-        parallel_dims, "cp", 1
+    fsdp_degree = getattr(parallelism_context, "dp_shard", 1) * getattr(
+        parallelism_context, "cp", 1
     )
     if fsdp_degree <= 1:
         return []

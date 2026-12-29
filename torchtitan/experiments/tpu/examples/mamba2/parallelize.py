@@ -5,36 +5,36 @@
 # LICENSE file in the root directory of this source tree.
 """Parallelization strategies for Mamba-2 architecture on TPU."""
 
-# pylint: disable=g-import-not-at-top
-
-from torchtitan.config import CompileConfig
-from torchtitan.config import ParallelismConfig
+from torchtitan.distributed.local_compile import LocalCompileConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.config import TrainingConfig
-from torchtitan.distributed import ParallelDims
+from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.activation_checkpoint import ActivationCheckpointingConfig
-from torchtitan.distributed.compile import apply_compile
+from torchtitan.experiments.tpu.components.compile import apply_compile
 from torchtitan.distributed.fsdp import apply_fsdp_to_decoder
+from torchtitan.distributed.fsdp import resolve_fsdp_mesh
 from .model import Mamba2LM
 
 
 def parallelize_mamba2(
     model: Mamba2LM,
     *,
-    parallel_dims: ParallelDims,
+    parallelism_context: ParallelismContext,
     training: TrainingConfig,
     parallelism: ParallelismConfig,
-    compile_config: CompileConfig,
+    compile_config: LocalCompileConfig,
     ac_config: ActivationCheckpointingConfig,
     dump_folder: str,
     skip_dp: bool = False,
 ):
   """Applies FSDP, compilation, and activation checkpointing to Mamba-2."""
-  if parallel_dims.tp_enabled:
+  assert parallelism_context is not None
+  if parallelism_context.tp_enabled:
     raise NotImplementedError(
         "Tensor parallelism is not yet supported for Mamba-2."
     )
-  if parallel_dims.cp_enabled:
+  if parallelism_context.cp_enabled:
     raise NotImplementedError(
         "Context parallelism is not yet supported for Mamba-2."
     )
@@ -51,34 +51,18 @@ def parallelize_mamba2(
   if skip_dp:
     return model
 
-  if parallelism.spmd_backend == "spmd_types":
-    # Upstream d771abb0 deleted the `full_dtensor` SPMD backend (#4217) and
-    # moved `resolve_fsdp_mesh` from `torchtitan.distributed.full_dtensor` into
-    # `torchtitan.distributed.fsdp`. `resolve_fsdp_mesh` now asserts
-    # `spmd_backend == "spmd_types"`, so the branch matches upstream
-    # `models/llama3/parallelize.py`.
-    from torchtitan.distributed.fsdp import resolve_fsdp_mesh
-
-    dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallel_dims)
-  else:
-    names = (
-        ["dp_replicate", "fsdp"]
-        if parallel_dims.dp_replicate_enabled
-        else ["fsdp"]
-    )
-    dp_mesh = parallel_dims.get_mesh(names)
-    dp_mesh_dims = None
+  dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
 
   apply_fsdp_to_decoder(
       model,
       dp_mesh,
       param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
       reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
-      pp_enabled=parallel_dims.pp_enabled,
+      pp_enabled=parallelism_context.pp_enabled,
       cpu_offload=training.enable_cpu_offload,
       reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
       dp_mesh_dims=dp_mesh_dims,
-      enable_symm_mem=parallelism.enable_fsdp_symm_mem,
+      symm_mem_scope=parallelism.fsdp_symm_mem_scope,
   )
 
   return model

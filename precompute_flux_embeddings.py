@@ -24,6 +24,7 @@ Example usage:
         --output_dir=precomputed_embeddings
 """
 
+import logging
 import os
 import sys
 import argparse
@@ -31,20 +32,22 @@ import typing
 import torch
 from torch_tpu._internal.sync import synchronize
 
-from torchtitan.config import ConfigManager
+from torchtitan.experiments.tpu.config_manager import ConfigManager
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.models.flux.model.autoencoder import load_ae
 from torchtitan.models.flux.model.hf_embedder import FluxEmbedder
 from torchtitan.models.flux.utils import preprocess_data
 from torchtitan.tools import utils
-from torchtitan.tools.logging import init_logger, logger
+from torchtitan.observability.logging import init_logger
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
+
+logger = logging.getLogger(__name__)
 
 
 def main():
     init_logger()
 
-    # Extract --output_dir before ConfigManager (tyro) parses sys.argv
+    # Extract --output_dir before ConfigManager parses sys.argv
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--output_dir", default="precomputed_embeddings")
     args, remaining_argv = parser.parse_known_args()
@@ -85,7 +88,7 @@ def main():
         tokenizer=tokenizer,
     )
 
-    model_args = config.model_spec.model
+    model_args = config.model
 
     logger.info("Loading Autoencoder...")
     autoencoder = load_ae(

@@ -9,7 +9,7 @@ import unittest
 
 from torch import nn
 
-from torchtitan.config.configs import ParallelismConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
     LayerStack,
     STACK_ATTR,
@@ -21,11 +21,13 @@ from torchtitan.experiments.tpu.graph_trainer.scan_guards import (
 )
 
 
-def _parallelism(tp=1, cp=1, pp=1):
+def _parallelism(tp=1, cp=1, pp=1, ep=1, dp_replicate=1):
     return ParallelismConfig(
         tensor_parallel_degree=tp,
         context_parallel_degree=cp,
         pipeline_parallel_degree=pp,
+        expert_parallel_degree=ep,
+        data_parallel_replicate_degree=dp_replicate,
     )
 
 
@@ -44,9 +46,13 @@ class ParallelismTest(unittest.TestCase):
     def test_plain_data_parallel_is_allowed(self):
         check_scan_parallelism(_parallelism())
 
+    def test_context_parallel_is_allowed(self):
+        # SimpleFSDP folds cp into the one fsdp axis the gather handles.
+        check_scan_parallelism(_parallelism(cp=4))
+        check_scan_parallelism(_parallelism(cp=2, ep=2))
+
     def test_each_degree_names_its_own_flag(self):
-        for arg, kind, degree in (("tp", "tensor", 2), ("cp", "context", 4),
-                                  ("pp", "pipeline", 2)):
+        for arg, kind, degree in (("tp", "tensor", 2), ("pp", "pipeline", 2)):
             with self.subTest(kind=kind):
                 with self.assertRaises(ValueError) as caught:
                     check_scan_parallelism(_parallelism(**{arg: degree}))
@@ -60,8 +66,27 @@ class ParallelismTest(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             check_scan_parallelism(_parallelism(tp=2, cp=2, pp=2))
         message = str(caught.exception)
-        for flag in ("tensor-parallel", "context-parallel", "pipeline-parallel"):
+        for flag in ("tensor-parallel", "pipeline-parallel"):
             self.assertIn(flag, message)
+        self.assertNotIn("context-parallel", message)
+
+    def test_ep_alone_and_hsdp_alone_are_allowed(self):
+        check_scan_parallelism(_parallelism(ep=4))
+        check_scan_parallelism(_parallelism(dp_replicate=2))
+
+    def test_hsdp_with_ep_is_refused(self):
+        with self.assertRaises(ValueError) as caught:
+            check_scan_parallelism(_parallelism(ep=2, dp_replicate=2))
+        message = str(caught.exception)
+        self.assertIn("--parallelism.data-parallel-replicate-degree=2", message)
+        self.assertIn("--parallelism.expert-parallel-degree=2", message)
+
+    def test_hsdp_with_cp_is_refused(self):
+        with self.assertRaises(ValueError) as caught:
+            check_scan_parallelism(_parallelism(cp=2, dp_replicate=2))
+        message = str(caught.exception)
+        self.assertIn("--parallelism.data-parallel-replicate-degree=2", message)
+        self.assertIn("--parallelism.context-parallel-degree=2", message)
 
 
 class WasAppliedTest(unittest.TestCase):
@@ -75,7 +100,9 @@ class WasAppliedTest(unittest.TestCase):
             layers
             if scan is None
             else StackedLayers(
-                layers, LayerStack(layers, getattr(model, STACK_ATTR)), use_scan=scan
+                layers,
+                [LayerStack(layers, getattr(model, STACK_ATTR))],
+                use_scan=scan,
             )
         )
         return model

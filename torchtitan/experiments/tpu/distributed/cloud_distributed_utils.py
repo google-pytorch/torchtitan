@@ -15,13 +15,14 @@
 """Utilities for configuring torch_tpu on Cloud."""
 
 import functools
+import logging
 import os
 import re
 
 import frozendict
 from torchtitan.experiments.tpu.distributed import local_tpu_device
-from torchtitan.tools.logging import logger
 
+logger = logging.getLogger(__name__)
 
 # Trailing "-<job-index>-<pod-index>" of a JobSet pod name; see
 # get_slice_id_from_worker_hostnames.
@@ -491,7 +492,7 @@ def maybe_validate_multislice_parallelism(parallelism_config) -> None:
   Checks rather than fixes. Quietly setting the degree would mean the config a
   recipe declares is not the config that ran, and a job that is merely slow is
   far more expensive to notice than one that refuses to start. The check runs
-  before ``ParallelDims`` is built, so it costs seconds.
+  before ``ParallelismContext`` is built, so it costs seconds.
 
   "maybe" because it returns immediately on a single-slice job, so it is safe to
   call unconditionally.

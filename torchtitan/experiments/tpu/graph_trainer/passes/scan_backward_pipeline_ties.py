@@ -1,8 +1,16 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-# All rights reserved.
+# Copyright 2026 Google LLC
 #
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """Drop the MoE pipeline's forward ties from the backward scan body.
 
@@ -88,14 +96,22 @@ def _is_view(node: fx.Node) -> bool:
 
 
 def _feeds_all_gather(value: fx.Node) -> bool:
-    """Whether an all-gather reads ``value``, directly or through views."""
-    stack = [value]
+    """Whether an all-gather reads ``value``, directly or through views/clones.
+
+    A clone is followed because ``.contiguous()`` on a non-contiguous shard
+    traces as one. FP8's token quantize (``ep_quantize_token_all_gather``) is
+    not: the fence was measured only for BF16, and the pass raises there.
+    """
+    stack, visited = [value], {value}
     while stack:
         node = stack.pop()
         for user in node.users:
             if is_all_gather_into_tensor(user) or is_gathered_tensor(user):
                 return True
-            if _is_view(user):
+            if user not in visited and (
+                _is_view(user) or user.target is torch.ops.aten.clone.default
+            ):
+                visited.add(user)
                 stack.append(user)
     return False
 
@@ -179,7 +195,8 @@ def apply_scan_backward_drop_pipeline_ties(
         raise ValueError(
             "compile.scan_backward_drop_pipeline_ties found no recomputed MoE "
             f"pipeline tie in {len(scans)} backward scans; it needs "
-            "TT_SCAN_MOE_PIPELINE and a pipeline-eligible MoE scan"
+            "compile.scan_moe_pipeline, compile.scan_moe_pipeline_barriers "
+            ">= 1, and a pipeline-eligible MoE scan"
         )
     if fence_gather_inputs and not total_fenced:
         raise ValueError(

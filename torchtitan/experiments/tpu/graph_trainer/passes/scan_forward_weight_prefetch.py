@@ -1,8 +1,16 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-# All rights reserved.
+# Copyright 2026 Google LLC
 #
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """Gather the next layer's weights one step early in the forward scan.
 
@@ -23,9 +31,10 @@ index instead, and carries the gathered weights:
                                           ... fwd(W) ...
                                           return ..., W_next
 
-The stack moves from ``xs`` to ``additional_inputs`` (when nothing else reads
-its row), so it is passed once and not copied. Values are unchanged; one more
-layer of gathered weights is resident, and the last step gathers row L-1 again.
+The stack moves from ``xs`` to ``additional_inputs`` (any other reader of its
+row reads it from the stack too), so it is passed once and not copied. Values
+are unchanged; one more layer of gathered weights is resident, and the last
+step gathers row L-1 again.
 1-D weights (norm scales) stay gathered in the body, for the backward pass's
 reason (a synchronous all-reduce, not an async gather).
 
@@ -94,6 +103,22 @@ def _prefetch_in_forward_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
     """Rewrites one forward scan; returns how many gathers became carries."""
     body_attr, init, xs, additional = scan.args[:4]
     body: fx.GraphModule = getattr(gm, body_attr.target)
+    # The rewrite adds inputs to the body; another scan of the same body would
+    # not pass them.
+    scans_of_body = [
+        n
+        for n in gm.graph.find_nodes(op="call_function", target=_SCAN)
+        if n.args[0].target == body_attr.target
+    ]
+    if len(scans_of_body) > 1:
+        logger.warning(
+            "[scan_fwd_weight_prefetch] %s: skipped, its body %s is shared by "
+            "%d scans",
+            scan.name,
+            body_attr.target,
+            len(scans_of_body),
+        )
+        return 0
     graph = body.graph
     placeholders = graph.find_nodes(op="placeholder")
     n_init, n_xs = len(init), len(xs)
@@ -173,9 +198,14 @@ def _prefetch_in_forward_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
             copy_chain(graph, chain, body_env)
     next_weights = [body_env[w] for w in weights]
     replace_gathers_with_carries(body, weights, chains, next_weights, n_init)
+    # Other readers of a gathered row read it from the stack too, so the stack
+    # leaves xs and is passed once, as an additional input.
+    with graph.inserting_before(graph.find_nodes(op="placeholder")[-1].next):
+        for s in read_rows:
+            if s.users:
+                s.replace_all_uses_with(_row_of(graph, stacks[s], row, xs[0]))
 
-    # A row slice nothing reads any more leaves xs; its stack is still passed
-    # once, as an additional input.
+    # A row slice nothing reads any more leaves xs.
     kept_xs, dropped = [], 0
     for s in slices:
         if s.users:

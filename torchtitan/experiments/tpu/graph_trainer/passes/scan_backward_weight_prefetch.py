@@ -1,8 +1,16 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-# All rights reserved.
+# Copyright 2026 Google LLC
 #
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """Gather the next layer's weights one step early in the backward scan.
 
@@ -80,6 +88,29 @@ def _is_reverse_by_index_scan(node: fx.Node) -> bool:
     return (
         isinstance(val, torch.Tensor) and val.dim() == 1 and val.dtype == torch.int64
     )
+
+
+def _rows_descend(scan: fx.Node, body: fx.GraphModule) -> bool:
+    """Whether the loop visits rows L-1, ..., 0, as the rewrite assumes.
+
+    ``scan_backward_patch._scan_over_descending_index`` emits one of two forms:
+    ``arange(L)`` with a body that asks torch_tpu to run the loop in reverse
+    (TPU), or ``arange(L - 1, -1, -1)`` run forwards (elsewhere). In any other
+    form, e.g. a body whose annotation a later pass dropped, each step would
+    read another layer's weights.
+    """
+    index = scan.args[2][0]
+    n_rows = index.meta["val"].shape[0]
+    ascending = index.target is torch.ops.aten.arange.default
+    descending = index.target is torch.ops.aten.arange.start_step and tuple(
+        index.args
+    ) == (n_rows - 1, -1, -1)
+    # The test torch_tpu applies (`scan._body_asks_for_reverse`).
+    reversed_loop = any(
+        (node.meta.get("custom") or {}).get(SCAN_REVERSE_ANNOTATION, False)
+        for node in body.graph.nodes
+    )
+    return (ascending and reversed_loop) or (descending and not reversed_loop)
 
 
 def is_gathered_tensor(node: fx.Node) -> bool:
@@ -207,6 +238,10 @@ def copy_chain(
 ) -> None:
     """Copies ``chain`` into ``graph`` at its insertion point, extending ``env``.
 
+    Nodes already in ``env`` are not copied again: chains share nodes (the row
+    index view; a gathered weight that another weight's gather reads), and
+    each copy of a gather would be one more collective.
+
     A copy into the outer graph drops the body's checkpoint tags: outside the
     scan it is a plain gather, not a recompute. torch_tpu's
     ``mark_activation_checkpoints`` would otherwise treat it as a backward
@@ -215,6 +250,8 @@ def copy_chain(
     that bitcast at 256 chips).
     """
     for node in chain:
+        if node in env:
+            continue
         copy = graph.node_copy(node, lambda n: env[n])
         if graph is not node.graph:
             copy.meta.pop("recompute", None)
@@ -366,6 +403,22 @@ def _prefetch_in_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
     """Rewrites one backward scan; returns how many gathers became carries."""
     body_attr, init, xs, additional = scan.args[:4]
     body: fx.GraphModule = getattr(gm, body_attr.target)
+    # The rewrite adds inputs to the body; another scan of the same body would
+    # not pass them.
+    scans_of_body = [
+        n
+        for n in gm.graph.find_nodes(op="call_function", target=_SCAN)
+        if n.args[0].target == body_attr.target
+    ]
+    if len(scans_of_body) > 1:
+        logger.warning(
+            "[scan_bwd_weight_prefetch] %s: skipped, its body %s is shared by "
+            "%d scans",
+            scan.name,
+            body_attr.target,
+            len(scans_of_body),
+        )
+        return 0
     placeholders = body.graph.find_nodes(op="placeholder")
     n_init = len(init)
     row = placeholders[n_init]
@@ -375,6 +428,13 @@ def _prefetch_in_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
             f"backward scan {scan.name}: body has {len(placeholders)} inputs, "
             f"expected {n_init} carries + 1 index + {len(additional)} invariants"
         )
+    if not _rows_descend(scan, body):
+        logger.warning(
+            "[scan_bwd_weight_prefetch] %s: skipped, the loop does not visit "
+            "rows L-1, ..., 0",
+            scan.name,
+        )
+        return 0
 
     parameter_stacks = {
         p for p, arg in zip(invariant, additional) if is_step_input(arg)

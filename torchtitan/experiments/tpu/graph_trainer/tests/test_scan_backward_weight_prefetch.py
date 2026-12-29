@@ -1,8 +1,16 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-# All rights reserved.
+# Copyright 2026 Google LLC
 #
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """The backward weight prefetch pass on a real traced scan step.
 
@@ -51,10 +59,12 @@ _LAYERS = 4
 _DIM = 8
 
 
-def _trace(sharded=True, norm=False, reverse=False):
+def _trace(sharded=True, norm=False, reverse=False, regather=False):
     """The traced step, its inputs, and its backward scan node.
 
-    ``norm`` adds a 1-D weight (a norm scale) gathered in the body. ``reverse``
+    ``norm`` adds a 1-D weight (a norm scale) gathered in the body.
+    ``regather`` adds a weight gathered from the first gathered weight, so the
+    two weights share that gather (a gather over two mesh axes). ``reverse``
     traces the backward TPU runs, whose body asks torch_tpu to reverse the
     loop; CPU does not honour that, so that step is for its graph only.
     """
@@ -71,6 +81,8 @@ def _trace(sharded=True, norm=False, reverse=False):
         first = gather_slice(ws["first"], spec)
         second = gather_slice(ws["second"], spec)
         h = torch.tanh(c @ first)
+        if regather:
+            h = h @ funcol.all_gather_tensor(first, 0, pg)
         if norm:
             h = h * gather_slice(ws["norm"], spec)
         # An activation gather (like a token gather): reads the carry.
@@ -261,6 +273,73 @@ class ScanBackwardWeightPrefetchTest(absltest.TestCase):
     self.assertLen(carries, 2)
     for node in (*carries, *first_gathers):
       self.assertNotIn(SCAN_REVERSE_ANNOTATION, (node.meta.get("custom") or {}))
+
+  def test_skips_a_loop_that_does_not_visit_rows_backwards(self):
+    # Ascending index without the reverse key, or descending with it: the
+    # loop visits rows 0, ..., L-1 and the carried weight would be another
+    # layer's.
+    for reverse in (True, False):
+      with self.subTest(reverse=reverse):
+        traced, _, bwd = _trace(reverse=reverse)
+        body_gm, placeholders, _ = _body(bwd)
+        for node in body_gm.graph.nodes:
+          custom = node.meta.setdefault("custom", {})
+          if reverse:
+            custom.pop(SCAN_REVERSE_ANNOTATION, None)
+          else:
+            custom[SCAN_REVERSE_ANNOTATION] = True
+        n_init = len(bwd.args[1])
+
+        with self.assertRaisesRegex(ValueError, "no backward scan"):
+          apply_scan_backward_weight_prefetch(traced.gm)
+
+        self.assertLen(bwd.args[1], n_init)
+        self.assertEqual(body_gm.graph.find_nodes(op="placeholder"), placeholders)
+        self.assertLen(_weight_gathers_in_body(bwd), 2)
+
+  def test_a_shared_gather_is_copied_once(self):
+    # Both weights' chains hold the first weight's gather. It is copied once
+    # in front of the loop and once at the end of the body, not per chain.
+    traced, _, bwd = _trace(regather=True)
+    body_gm, _, _ = _body(bwd)
+    gathers = body_gm.graph.find_nodes(op="call_function", target=_AG)
+    # first, regathered first, second, and the two activation gathers.
+    self.assertLen(gathers, 5)
+    outer_before = set(traced.gm.graph.nodes)
+
+    apply_scan_backward_weight_prefetch(traced.gm)
+
+    body_gm, placeholders, _ = _body(bwd)
+    self.assertLen([p for p in placeholders if p.name.startswith("prefetched")], 3)
+    first_gathers = [
+        n
+        for n in traced.gm.graph.find_nodes(op="call_function", target=_AG)
+        if n not in outer_before
+    ]
+    prefetches = [
+        ag
+        for ag in body_gm.graph.find_nodes(op="call_function", target=_AG)
+        if any(n.target is _SUB for n in _ancestors(ag))
+    ]
+    self.assertLen(first_gathers, 3)
+    self.assertLen(prefetches, 3)
+
+  def test_skips_a_body_shared_by_two_scans(self):
+    # New carries for one scan only would leave the other scan passing too
+    # few inputs to the shared body.
+    traced, _, bwd = _trace()
+    with traced.gm.graph.inserting_after(bwd):
+      twin = traced.gm.graph.node_copy(bwd)
+    body_gm, placeholders, _ = _body(bwd)
+    n_init = len(bwd.args[1])
+
+    with self.assertRaisesRegex(ValueError, "no backward scan"):
+      apply_scan_backward_weight_prefetch(traced.gm)
+
+    for scan in (bwd, twin):
+      self.assertLen(scan.args[1], n_init)
+    self.assertEqual(body_gm.graph.find_nodes(op="placeholder"), placeholders)
+    self.assertLen(_weight_gathers_in_body(bwd), 2)
 
   def test_raises_without_a_weight_gather(self):
     # Unsharded weights: the body has only the activation gather.

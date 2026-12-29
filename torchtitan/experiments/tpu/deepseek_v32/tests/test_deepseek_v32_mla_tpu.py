@@ -29,17 +29,24 @@ def _build(config):
   return module
 
 
-def _run(module, device, x, grad_out, positions, segment_ids):
+def _run(module, device, x, grad_out, positions, segment_ids, *, dtype=None):
   """Forward + backward on ``device``: ``(out, dx, grads, module)``."""
   module = copy.deepcopy(module).to(device)
+  if dtype is not None:
+    # Match mixed-precision training: cast parameters and activations while
+    # keeping RoPE sin/cos buffers in FP32.
+    for p in module.parameters():
+      p.data = p.data.to(dtype)
+    x = x.to(dtype)
+    grad_out = grad_out.to(dtype)
   inputs = x.to(device).requires_grad_()
   out = module(
       inputs, None, positions=positions.to(device),
       segment_ids=segment_ids.to(device),
   )
   out.backward(grad_out.to(device))
-  grads = {n: p.grad.cpu() for n, p in module.named_parameters()}
-  return out.detach().cpu(), inputs.grad.cpu(), grads, module
+  grads = {n: p.grad.cpu().float() for n, p in module.named_parameters()}
+  return out.detach().cpu().float(), inputs.grad.cpu().float(), grads, module
 
 
 def _relative_error(actual, expected):
@@ -76,10 +83,10 @@ class DeepSeekV32MlaKernelTest(base_device_test.BaseAcceleratorDeviceTest):
     module.load_state_dict(self.reference.state_dict())
     return module
 
-  def _run(self, module):
+  def _run(self, module, *, dtype=None):
     return _run(
         module, self.accelerator_device, self.x, self.grad_out, self.positions,
-        self.segment_ids,
+        self.segment_ids, dtype=dtype,
     )
 
   def test_mla_matches_reference(self):
@@ -127,6 +134,33 @@ class DeepSeekV32MlaKernelTest(base_device_test.BaseAcceleratorDeviceTest):
           torch.testing.assert_close(
               got_grads[name], plain_grads[name], msg=f"{sparse=} {name}"
           )
+
+  def test_indexer_loss_on_mla_bf16_matches_reference(self):
+    """Under BF16, sparse IndexerLoss with the MLA kernel's lse matches reference."""
+    AuxLoss.set_step_denominator(torch.tensor(float(self.x.shape[0])))
+    self.addCleanup(AuxLoss.set_step_denominator, None)
+    loss = IndexerLoss.Config(coeff=1.0, sparse=True)
+    _, _, got_grads, got = self._run(
+        self._variant(sparse_attention="mla", indexer_loss=loss),
+        dtype=torch.bfloat16,
+    )
+    _, _, want_grads, want = self._run(
+        self._variant(indexer_loss=loss),
+        dtype=torch.bfloat16,
+    )
+    got_kl = got.indexer_loss.instance_acc.item()
+    want_kl = want.indexer_loss.instance_acc.item()
+    kl_error = abs(got_kl - want_kl) / abs(want_kl)
+    print(
+        f"KL bf16 sparse=True: mla {got_kl:.6f} reference {want_kl:.6f} "
+        f"rel {kl_error:.2e}"
+    )
+    self.assertLess(kl_error, _TOLERANCE, "KL bf16 sparse=True")
+    for name, grad in want_grads.items():
+      if name.startswith("indexer."):
+        error = _relative_error(got_grads[name], grad)
+        print(f"  bf16 {name} grad rel {error:.2e}")
+        self.assertLess(error, _TOLERANCE, f"bf16 {name}")
 
 
 if __name__ == "__main__":

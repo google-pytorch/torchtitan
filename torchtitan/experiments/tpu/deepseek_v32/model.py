@@ -406,6 +406,10 @@ class IndexerLoss(AuxLoss):
     """
     keys = topk_mask if self.sparse else allowed
     lse = topk_lse if self.sparse else None
+    with spmd.no_typecheck():
+      # Cast k once before chunking queries so eager mode does not re-cast the
+      # full [B, S, H, D] tensor on every chunk.
+      k = k.detach().float()
     total = score.new_zeros((), dtype=torch.float32)
     for start in range(0, score.shape[1], _KL_QUERY_CHUNK):
       rows = slice(start, start + _KL_QUERY_CHUNK)
@@ -426,7 +430,11 @@ class IndexerLoss(AuxLoss):
   ) -> torch.Tensor:
     """``per_query_sum`` for one chunk of queries; ``lse`` is ``[B, H, chunk]``."""
     with spmd.no_typecheck():
-      logits = torch.einsum("bthd,bshd->bhts", q.detach(), k.detach()).float()
+      # Widen before einsum so BF16 q/k do not round logits to BF16 before
+      # subtracting the MLA kernel's FP32 topk_lse.
+      logits = torch.einsum(
+          "bthd,bshd->bhts", q.detach().float(), k.detach().float()
+      )
       logits = logits * scale
       if lse is None:
         probs = logits.masked_fill(~keys[:, None], float("-inf")).softmax(-1)

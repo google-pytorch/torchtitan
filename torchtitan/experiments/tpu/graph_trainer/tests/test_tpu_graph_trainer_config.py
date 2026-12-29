@@ -920,6 +920,33 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "scan_forward_weight_prefetch"):
       self._qwen3_graph_config(config)
 
+  @parameterized.parameters((False, True), (True, False))
+  def test_scan_backward_drop_pipeline_ties_rejects(
+      self, use_scan, enable_passes
+  ):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.enable_passes = enable_passes
+    config.compile.scan_backward_drop_pipeline_ties = True
+
+    with self.assertRaisesRegex(
+        ValueError, "scan_backward_drop_pipeline_ties requires"
+    ):
+      self._qwen3_graph_config(config)
+
+  def test_scan_backward_drop_pipeline_ties_fence_gather_inputs_needs_drop(
+      self,
+  ):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = True
+    config.compile.enable_passes = True
+    config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs = True
+
+    with self.assertRaisesRegex(
+        ValueError, "pipeline_ties_fence_gather_inputs requires"
+    ):
+      self._qwen3_graph_config(config)
+
   @parameterized.named_parameters(
       ("without_scan", False, True, False),
       ("without_enable_passes", True, False, False),

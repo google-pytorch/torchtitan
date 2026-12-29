@@ -850,7 +850,9 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
         self.assertEqual(cfg.compile.scan_offload_min_bytes, 2 * 1024**3)
         self.assertEqual(cfg.parallelism.expert_parallel_degree, exp_ep)
         self.assertEqual(cfg.parallelism.context_parallel_degree, exp_cp)
-        self.assertEqual(cfg.env_vars["TT_SCAN_MOE_PIPELINE"], "3")
+        self.assertEqual(cfg.compile.scan_moe_pipeline, 3)
+        self.assertEqual(cfg.compile.scan_moe_pipeline_barriers, 2)
+        self.assertTrue(cfg.compile.scan_native_all_gather_dim)
         self.assertEqual(cfg.tpu_config.ep_token_chunks, 1)
         self.assertTrue(cfg.tpu_config.ep_quantize_token_all_gather)
         self.assertTrue(cfg.tpu_config.ep_pack_routing_all_gather)
@@ -991,6 +993,102 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
             cfg.compile.dual_sc_collectives.pin_ops, ("ag", "efsdp_rs")
         )
         self.assertEqual(cfg.compile.dual_sc_collectives.layout_pin, "outer")
+
+  def test_v32_bf16_fp32_long_ctx_recipe_invariants(self):
+    from torchtitan.experiments.tpu.components.grouped_experts import (  # pylint: disable=g-import-not-at-top
+        TpuGroupedExperts,
+    )
+    from torchtitan.experiments.tpu.components.remat_regions import (  # pylint: disable=g-import-not-at-top
+        ATTENTION_INDEXER_MASK,
+    )
+    from torchtitan.experiments.tpu.deepseek_v3 import config_registry  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.distributed.cp_attention import (  # pylint: disable=g-import-not-at-top
+        validate_tpu_context_parallel,
+    )
+    from torchtitan.quantization.float8 import Float8Linear  # pylint: disable=g-import-not-at-top
+
+    for (
+        fn,
+        exp_ep,
+        exp_cp,
+        exp_seq,
+        exp_seqs_dp,
+        exp_bs,
+        exp_stripes,
+        exp_pipe,
+        exp_offload,
+    ) in (
+        (
+            config_registry.deepseek_v32_671b_proxy_scan_ep2_32k_cp4_absorbed_bf16,
+            2, 4, 32768, 2, 1, 4, 3, ("layer_input", ATTENTION_INDEXER_MASK),
+        ),
+        (
+            config_registry.deepseek_v32_671b_proxy_scan_ep2_32k_cp4_bshare4_bf16,
+            2, 4, 32768, 2, 4, 1, 3, ("layer_input",),
+        ),
+        (
+            config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_absorbed_bf16_8kt,
+            16, 8, 32768, 2, 1, 8, 3, ("layer_input", ATTENTION_INDEXER_MASK),
+        ),
+        (
+            config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_absorbed_bf16,
+            16, 8, 32768, 4, 1, 8, 3, ("layer_input", ATTENTION_INDEXER_MASK),
+        ),
+        (
+            config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_bshare4_bf16_8kt,
+            16, 8, 32768, 2, 4, 1, 3, ("layer_input",),
+        ),
+        (
+            config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_bshare4_bf16,
+            16, 8, 32768, 4, 4, 1, 3, ("layer_input",),
+        ),
+        (
+            config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_128k_cp8_absorbed_bf16,
+            16, 8, 131072, 1, 1, 8, 0, ("layer_input", ATTENTION_INDEXER_MASK),
+        ),
+        (
+            config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_128k_cp8_bshare8_bf16,
+            16, 8, 131072, 1, 8, 1, 0, ("layer_input",),
+        ),
+    ):
+      with self.subTest(recipe=fn.__name__):
+        cfg = fn()
+        attn = cfg.model.layers[0].attention
+        self.assertEqual(cfg.training.dtype, "float32")
+        self.assertEqual(cfg.training.mixed_precision_param, "bfloat16")
+        self.assertEqual(cfg.training.mixed_precision_reduce, "float32")
+        self.assertEqual(cfg.optim.optimizer.implementation, "fused")
+        self.assertEqual(cfg.training.max_context_length, exp_seq)
+        self.assertEqual(cfg.model.max_context_length, exp_seq)
+        self.assertEqual(
+            cfg.training.num_tokens_per_microbatch_per_dp_rank,
+            exp_seqs_dp * exp_seq,
+        )
+        self.assertEqual(cfg.parallelism.expert_parallel_degree, exp_ep)
+        self.assertEqual(cfg.parallelism.context_parallel_degree, exp_cp)
+        self.assertEqual(cfg.dataloader.balance_attention_window, 0)
+        self.assertEqual(attn.sparse_attention, "absorbed")
+        self.assertEqual(attn.index_share_block_size, exp_bs)
+        self.assertFalse(attn.save_output_fp8)
+        self.assertFalse(attn.fused_output_quant)
+        self.assertEqual(attn.inner_attention.headtail_stripes, exp_stripes)
+        self.assertNotIsInstance(attn.wq_b, Float8Linear.Config)
+        self.assertNotIsInstance(attn.wkv_b, Float8Linear.Config)
+        for _, experts, _, _ in cfg.model.traverse(TpuGroupedExperts.Config):
+          self.assertFalse(experts.use_fp8_grouped_mm)
+          self.assertFalse(experts.fp8_gather_quantized_weights)
+          self.assertTrue(experts.use_gmm_v2)
+          self.assertTrue(experts.use_fused_w13)
+        self.assertEqual(cfg.compile.scan_moe_pipeline, exp_pipe)
+        self.assertEqual(cfg.compile.scan_fuse_fp32_grad_accum, exp_pipe > 0)
+        self.assertEqual(cfg.compile.save_regions, (ATTENTION_INDEXER_MASK,))
+        self.assertEqual(cfg.compile.scan_offload, exp_offload)
+        self.assertEqual(cfg.compile.scan_offload_min_bytes, 2 * 1024**3)
+        self.assertEqual(
+            cfg.libtpu_init_flags["xla_tpu_pipeline_memory_host_transfers"],
+            "false",
+        )
+        validate_tpu_context_parallel(cfg.model, cfg.parallelism)
 
 
   def test_exact_cossin_rope_gate_under_simple_fsdp_and_compile(self):

@@ -1604,6 +1604,8 @@ def _make_v32_bf16_ep_scan_base(
     *,
     num_ranks: int,
     seqs_per_dp_rank: int,
+    seq_len: int = 4096,
+    cp_degree: int = 1,
     num_dense_layers: int = _NUM_DENSE_LAYERS_671B,
     num_moe_layers: int = _NUM_MOE_LAYERS_671B,
     num_experts: int = _NUM_ROUTED_EXPERTS_671B,
@@ -1621,14 +1623,14 @@ def _make_v32_bf16_ep_scan_base(
   cross-layer carry, #505 chunked cf=2.0) are intentionally omitted here so the
   config builds cleanly on main.
   """
-  seq_len = 4096
   base = _deepseek_v3_671b_fsdp(
       num_dense_layers=num_dense_layers,
       num_moe_layers=num_moe_layers,
       num_experts=num_experts,
       seqs_per_rank=seqs_per_dp_rank,
+      seq_len=seq_len,
   )
-  _scale_to_tpu7x_slice(base, num_ranks=num_ranks)
+  _scale_to_tpu7x_slice(base, num_ranks=num_ranks, cp_degree=cp_degree)
   cfg = _deepseek_v3_scan_ep(base, ep_degree=ep_degree)
 
   assert cfg.model is not None
@@ -1648,11 +1650,12 @@ def _make_v32_bf16_ep_scan_base(
   cfg.training.mixed_precision_param = "bfloat16"
   cfg.training.mixed_precision_reduce = "float32"
   cfg.optim.optimizer.implementation = "fused"
+  dp_ranks = num_ranks // cp_degree
   cfg.training.num_tokens_per_microbatch_per_dp_rank = (
       seqs_per_dp_rank * seq_len
   )
   cfg.training.num_tokens_per_train_step = (
-      num_ranks * seqs_per_dp_rank * seq_len
+      dp_ranks * seqs_per_dp_rank * seq_len
   )
   cfg.dataloader = c4_test_dataloader(
       shuffle=True, balance_attention_window=balance_attention_window
@@ -2175,4 +2178,176 @@ def deepseek_v32_671b_fsdp_scan_ep16_4x8x8_128k_cp8_absorbed_fp8() -> (
       save_output_fp8=True,
       enable_ici_ag_pipelining=False,
       cp_headtail_stripes=8,
+  )
+
+
+def _with_v32_absorbed_ep_scan_bf16_stack(
+    *,
+    num_ranks: int,
+    seqs_per_dp_rank: int,
+    seq_len: int,
+    ep_degree: int,
+    cp_degree: int,
+    num_dense_layers: int = _NUM_DENSE_LAYERS_671B,
+    num_moe_layers: int = _NUM_MOE_LAYERS_671B,
+    num_experts: int = _NUM_ROUTED_EXPERTS_671B,
+    index_share_block_size: int = 1,
+    cp_headtail_stripes: int = 1,
+    enable_kl: bool = True,
+) -> TpuGraphTrainer.Config:
+  """Pure BF16+FP32 Scan+EP+CP Absorbed SparseMLA stack (zero FP8 anywhere)."""
+  cfg = _make_v32_bf16_ep_scan_base(
+      num_ranks=num_ranks,
+      seqs_per_dp_rank=seqs_per_dp_rank,
+      seq_len=seq_len,
+      cp_degree=cp_degree,
+      num_dense_layers=num_dense_layers,
+      num_moe_layers=num_moe_layers,
+      num_experts=num_experts,
+      ep_degree=ep_degree,
+      balance_attention_window=0,
+  )
+  cfg = _enable_v32_absorbed_cp(
+      cfg,
+      cp_degree=cp_degree,
+      enable_kl=enable_kl,
+      index_share_block_size=index_share_block_size,
+      save_output_fp8=False,
+      cp_headtail_stripes=cp_headtail_stripes,
+  )
+  # Pure BF16 Absorbed: remat sparse_mla_fwd instead of saving 61L BF16 O_latent.
+  cfg.compile.memory_policy = "tpu_selective_and_offload"
+  cfg.compile.save_regions = (ATTENTION_INDEXER_MASK,)
+  cfg.compile.scan_offload = (
+      ("layer_input", ATTENTION_INDEXER_MASK)
+      if index_share_block_size == 1 and seq_len >= 32768
+      else ("layer_input",)
+  )
+  cfg.compile.scan_offload_min_bytes = 2 * 1024**3
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags,
+      {"xla_tpu_pipeline_memory_host_transfers": False},
+  )
+  return cfg
+
+
+def deepseek_v32_671b_proxy_scan_ep2_32k_cp4_absorbed_bf16() -> (
+    TpuGraphTrainer.Config
+):
+  """4L 16-rank (2x2x2) pure BF16+FP32 proxy: 32K CP=4 EP=2 Exact Absorbed."""
+  return _with_v32_absorbed_ep_scan_bf16_stack(
+      num_ranks=16,
+      seqs_per_dp_rank=2,
+      seq_len=32768,
+      ep_degree=2,
+      cp_degree=4,
+      num_dense_layers=1,
+      num_moe_layers=3,
+      num_experts=32,
+      index_share_block_size=1,
+      cp_headtail_stripes=4,
+  )
+
+
+def deepseek_v32_671b_proxy_scan_ep2_32k_cp4_bshare4_bf16() -> (
+    TpuGraphTrainer.Config
+):
+  """4L 16-rank (2x2x2) pure BF16+FP32 proxy: 32K CP=4 EP=2 bshare4 Absorbed."""
+  return _with_v32_absorbed_ep_scan_bf16_stack(
+      num_ranks=16,
+      seqs_per_dp_rank=2,
+      seq_len=32768,
+      ep_degree=2,
+      cp_degree=4,
+      num_dense_layers=1,
+      num_moe_layers=3,
+      num_experts=32,
+      index_share_block_size=4,
+  )
+
+
+def deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_absorbed_bf16_8kt() -> (
+    TpuGraphTrainer.Config
+):
+  """61L 671B on 4x8x8: 32K CP=8 EP=16 pure BF16+FP32, 8K tok/core (2 seq/DP), Exact."""
+  return _with_v32_absorbed_ep_scan_bf16_stack(
+      num_ranks=512,
+      seqs_per_dp_rank=2,
+      seq_len=32768,
+      ep_degree=16,
+      cp_degree=8,
+      index_share_block_size=1,
+      cp_headtail_stripes=8,
+  )
+
+
+def deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_absorbed_bf16() -> (
+    TpuGraphTrainer.Config
+):
+  """61L 671B on 4x8x8: 32K CP=8 EP=16 pure BF16+FP32, 16K tok/core (4 seq/DP), Exact."""
+  return _with_v32_absorbed_ep_scan_bf16_stack(
+      num_ranks=512,
+      seqs_per_dp_rank=4,
+      seq_len=32768,
+      ep_degree=16,
+      cp_degree=8,
+      index_share_block_size=1,
+      cp_headtail_stripes=8,
+  )
+
+
+def deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_bshare4_bf16_8kt() -> (
+    TpuGraphTrainer.Config
+):
+  """61L 671B on 4x8x8: 32K CP=8 EP=16 pure BF16+FP32, 8K tok/core (2 seq/DP), bshare4."""
+  return _with_v32_absorbed_ep_scan_bf16_stack(
+      num_ranks=512,
+      seqs_per_dp_rank=2,
+      seq_len=32768,
+      ep_degree=16,
+      cp_degree=8,
+      index_share_block_size=4,
+  )
+
+
+def deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_bshare4_bf16() -> (
+    TpuGraphTrainer.Config
+):
+  """61L 671B on 4x8x8: 32K CP=8 EP=16 pure BF16+FP32, 16K tok/core (4 seq/DP), bshare4."""
+  return _with_v32_absorbed_ep_scan_bf16_stack(
+      num_ranks=512,
+      seqs_per_dp_rank=4,
+      seq_len=32768,
+      ep_degree=16,
+      cp_degree=8,
+      index_share_block_size=4,
+  )
+
+
+def deepseek_v32_671b_fsdp_scan_ep16_4x8x8_128k_cp8_absorbed_bf16() -> (
+    TpuGraphTrainer.Config
+):
+  """61L 671B on 4x8x8: 128K CP=8 EP=16 pure BF16+FP32, 16K tok/core (1 seq/DP), Exact."""
+  return _with_v32_absorbed_ep_scan_bf16_stack(
+      num_ranks=512,
+      seqs_per_dp_rank=1,
+      seq_len=131072,
+      ep_degree=16,
+      cp_degree=8,
+      index_share_block_size=1,
+      cp_headtail_stripes=8,
+  )
+
+
+def deepseek_v32_671b_fsdp_scan_ep16_4x8x8_128k_cp8_bshare8_bf16() -> (
+    TpuGraphTrainer.Config
+):
+  """61L 671B on 4x8x8: 128K CP=8 EP=16 pure BF16+FP32, 16K tok/core (1 seq/DP), bshare8."""
+  return _with_v32_absorbed_ep_scan_bf16_stack(
+      num_ranks=512,
+      seqs_per_dp_rank=1,
+      seq_len=131072,
+      ep_degree=16,
+      cp_degree=8,
+      index_share_block_size=8,
   )

@@ -28,6 +28,7 @@ from torchtitan.experiments.tpu.components.ffn import (
     TpuSingleProjPackedFeedForward,
 )
 from torchtitan.experiments.tpu.components.grouped_experts import (
+    GmmV2SwigluTilings,
     TpuGroupedExperts,
     TpuGroupedExpertsConverter,
 )
@@ -1370,14 +1371,9 @@ def _apply_v32_p4_sys_tuning(
         offload_small_ep_rs=dual_sc_offload_small_ep_rs,
     )
 
-  config.env_vars = tpu_flags.merge_flags(
-      config.env_vars,
-      {
-          "TT_SCAN_MOE_PIPELINE": "3",
-          "TT_SCAN_MOE_PIPELINE_BARRIERS": "2",
-          "TT_SCAN_NATIVE_AG_DIM": "1",
-      },
-  )
+  config.compile.scan_moe_pipeline = 3
+  config.compile.scan_moe_pipeline_barriers = 2
+  config.compile.scan_native_all_gather_dim = True
 
   extra_xla: dict[str, tpu_flags.FlagValue] = {
       "xla_latency_hiding_scheduler_rerun": "2",
@@ -1563,4 +1559,214 @@ def deepseek_v32_671b_proxy_scan_ep4_fp8_experts_mla_pallas_kl() -> (
   config.compile.scan_offload = ("layer_input", ATTENTION_INNER_ATTENTION)
   config.compile.scan_offload_min_bytes = 2 * 1024**3
   return config
+
+
+# Empirically swept BF16 gmm_v2 / tgmm_v2 tiles on TPU7x for DeepSeek-V3 671B
+# (D=7168, F=2048), matching the V3 BF16 EP16 stack within 57.6 MiB VMEM.
+_DSV32_BF16_GMM_V2_TILINGS = GmmV2SwigluTilings(
+    w13_fwd=(512, 3584, 1024, 2),
+    w13_remat=(512, 3584, 2048, 2),
+    w2_fwd=(768, 2048, 3584, 2),
+    w2_dgrad=(512, 1792, 2048, 3),
+    w13_dgrad=(512, 4096, 1792, 3),
+    tgmm_w13=(768, 1024, 4096),
+    tgmm_w2=(768, 1024, 3584),
+)
+
+
+def _make_v32_bf16_ep_scan_base(
+    *,
+    num_ranks: int,
+    seqs_per_dp_rank: int,
+    num_dense_layers: int = _NUM_DENSE_LAYERS_671B,
+    num_moe_layers: int = _NUM_MOE_LAYERS_671B,
+    num_experts: int = _NUM_ROUTED_EXPERTS_671B,
+    ep_degree: int = 16,
+    balance_attention_window: int = 256,
+    enable_moe_pipeline: bool = True,
+) -> TpuGraphTrainer.Config:
+  """Pure BF16 math/comm + FP32 grad reduce + FP32 fused Adam base on main.
+
+  Zero FP8 anywhere. Combines all merged main V3 BF16+FP32 levers (#485 EP16
+  scan base, #487 Dual-SC efsdp_rs + layout_pin, #482 scan deferred grad reduce,
+  #476 balanced packing, #478/#479 BF16 gmm_v2 + fused w13 + DSV3 tiles + fused
+  backward gather, #480 scan_fuse_fp32_grad_accum, and #510 compile fields).
+  Still-open V3 PRs (#483/#484 weight prefetch, #486 drop pipeline ties, #477
+  cross-layer carry, #505 chunked cf=2.0) are intentionally omitted here so the
+  config builds cleanly on main.
+  """
+  seq_len = 4096
+  base = _deepseek_v3_671b_fsdp(
+      num_dense_layers=num_dense_layers,
+      num_moe_layers=num_moe_layers,
+      num_experts=num_experts,
+      seqs_per_rank=seqs_per_dp_rank,
+  )
+  _scale_to_tpu7x_slice(base, num_ranks=num_ranks)
+  cfg = _deepseek_v3_scan_ep(base, ep_degree=ep_degree)
+
+  assert cfg.model is not None
+  for _, moe, _, _ in cfg.model.traverse(MoE.Config):
+    moe.load_balance_coeff = 1e-3
+    moe.router.aux_loss = None
+  for _, experts, _, _ in cfg.model.traverse(TpuGroupedExperts.Config):
+    experts.use_pallas_grouped_mm = True
+    experts.use_kernel_native_weight_layout = True
+    experts.use_fp8_grouped_mm = False
+    experts.fp8_gather_quantized_weights = False
+    experts.use_gmm_v2 = True
+    experts.use_fused_w13 = True
+    experts.gmm_v2_tilings = _DSV32_BF16_GMM_V2_TILINGS
+
+  cfg.training.dtype = "float32"
+  cfg.training.mixed_precision_param = "bfloat16"
+  cfg.training.mixed_precision_reduce = "float32"
+  cfg.optim.optimizer.implementation = "fused"
+  cfg.training.num_tokens_per_microbatch_per_dp_rank = (
+      seqs_per_dp_rank * seq_len
+  )
+  cfg.training.num_tokens_per_train_step = (
+      num_ranks * seqs_per_dp_rank * seq_len
+  )
+  cfg.dataloader = c4_test_dataloader(
+      shuffle=True, balance_attention_window=balance_attention_window
+  )
+  cfg.parallelism.enable_tpu_ep_topo_mesh = True
+
+  tpu = cfg.tpu_config
+  tpu.ep_transport = "ring_of_experts"
+  tpu.ep_capacity_factor = 1.5
+  tpu.ep_scale_before_down_proj = True
+  tpu.ep_roe_3d_tokens = True
+  tpu.ep_roe_sorted_row_scales = True
+  tpu.ep_router_vpu_gather = True
+  tpu.ep_roe_bf16_fused_bwd_gather = True
+  tpu.log_required_ep_capacity_factor = False
+
+  efsdp = num_ranks // ep_degree
+  if ep_degree != efsdp:
+    # min_bytes=4 MiB on 512 ranks skips small 3D dense shards (router.gate /
+    # indexer.wk / wkv_a) while pinning 32-way eFSDP and large 512-way dense
+    # gathers to SC1.
+    cfg.compile.dual_sc_collectives = DualSparseCoreConfig(
+        enabled=True,
+        pin_ops=("ag", "efsdp_rs"),
+        ep_group_size=ep_degree,
+        fsdp_group_sizes=(
+            (8, 32, 64, 128, 512) if num_ranks == 512 else (efsdp, num_ranks)
+        ),
+        only_bf16=False,
+        min_bytes=4 * 1024**2 if num_ranks >= 512 else 1024**2,
+        layout_pin="outer",
+        offload_small_ep_rs=False,
+    )
+
+  can_pipeline = enable_moe_pipeline and (seqs_per_dp_rank % 2 == 0)
+  cfg.compile.memory_policy = "tpu_selective_and_offload"
+  cfg.compile.save_regions = (ATTENTION_INNER_ATTENTION,)
+  cfg.compile.scan_offload = ("layer_input",)
+  cfg.compile.scan_expert_all_gathers_under_attn = True
+  cfg.compile.scan_expert_all_gathers_under_attn_bwd = False
+  cfg.compile.scan_expert_all_gathers_under_attn_min_bytes = (
+      _BF16_EXPERT_AG_UNDER_ATTN_MIN_BYTES
+      if num_ranks >= 512
+      else 192 * 1024**2
+  )
+  cfg.compile.scan_deferred_grad_reduce = (
+      "moe.routed_experts.inner_experts.w13_ED2F",
+      "moe.routed_experts.inner_experts.w2_EFD",
+      "attention.wo.weight",
+  )
+  cfg.compile.scan_moe_pipeline = 3 if can_pipeline else 0
+  cfg.compile.scan_moe_pipeline_barriers = 2 if can_pipeline else 0
+  cfg.compile.scan_native_all_gather_dim = True
+  cfg.compile.max_async_overlap = True
+  cfg.compile.scan_fuse_fp32_grad_accum = can_pipeline
+
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags,
+      xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes=16384,
+      xla_tpu_offload_gather_to_sparsecore=tpu_flags.REMOVE,
+      xla_tpu_sparse_core_reduce_scatter_latency_multiplier=6,
+  )
+  return cfg
+
+
+def deepseek_v32_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024() -> (
+    TpuGraphTrainer.Config
+):
+  """61L 4K DeepSeek-V3.2 on 4x8x8: pure BF16 + FP32 reduce/Adam, EP=16, 2/core (GBS 1024)."""
+  cfg = _make_v32_bf16_ep_scan_base(
+      num_ranks=512,
+      seqs_per_dp_rank=2,
+      ep_degree=16,
+      balance_attention_window=256,
+  )
+  _add_v32_pallas_short_ctx(
+      cfg,
+      seq_len=4096,
+      enable_kl=True,
+      use_pallas_kl_bwd=True,
+      use_pallas_mask_bits_indexer=True,
+      save_output_fp8=False,
+      fused_output_quant=False,
+  )
+  cfg.compile.save_regions = (
+      ATTENTION_INDEXER_MASK,
+      ATTENTION_INNER_ATTENTION,
+  )
+  return cfg
+
+
+def deepseek_v32_671b_fsdp_scan_ep16_4x8x8_bf16_gbs2048() -> (
+    TpuGraphTrainer.Config
+):
+  """61L 4K DeepSeek-V3.2 on 4x8x8: pure BF16 + FP32 reduce/Adam, EP=16, 4/core (GBS 2048)."""
+  cfg = _make_v32_bf16_ep_scan_base(
+      num_ranks=512,
+      seqs_per_dp_rank=4,
+      ep_degree=16,
+      balance_attention_window=256,
+  )
+  _add_v32_pallas_short_ctx(
+      cfg,
+      seq_len=4096,
+      enable_kl=True,
+      use_pallas_kl_bwd=True,
+      use_pallas_mask_bits_indexer=True,
+      save_output_fp8=False,
+      fused_output_quant=False,
+  )
+  cfg.compile.save_regions = (
+      ATTENTION_INDEXER_MASK,
+      ATTENTION_INNER_ATTENTION,
+  )
+  return cfg
+
+
+def deepseek_v32_671b_proxy_scan_ep2_4k_bf16() -> TpuGraphTrainer.Config:
+  """4L 16-rank (2x2x2) TPU7x proxy of ``deepseek_v32_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024``."""
+  cfg = _make_v32_bf16_ep_scan_base(
+      num_ranks=16,
+      seqs_per_dp_rank=2,
+      num_dense_layers=1,
+      num_moe_layers=3,
+      num_experts=32,
+      ep_degree=2,
+      balance_attention_window=256,
+  )
+  _add_v32_pallas_short_ctx(
+      cfg,
+      seq_len=4096,
+      enable_kl=True,
+      use_pallas_kl_bwd=True,
+      use_pallas_mask_bits_indexer=True,
+      save_output_fp8=False,
+      fused_output_quant=False,
+  )
+  cfg.compile.save_regions = (
+      ATTENTION_INDEXER_MASK,
+      ATTENTION_INNER_ATTENTION,
+  )
+  return cfg
 

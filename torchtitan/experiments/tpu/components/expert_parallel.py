@@ -53,6 +53,7 @@ def use_expert_parallel(
     router_vpu_gather: bool | None = None,
     quantize_token_all_gather: bool | None = None,
     roe_bf16_fused_bwd_gather: bool | None = None,
+    roe_fuse_routing_into_token_ag: bool | None = None,
 ) -> None:
   """Configures a MoE model config for expert parallelism on TPU.
 
@@ -135,6 +136,10 @@ def use_expert_parallel(
       (``TpuRoutedExperts.Config.roe_bf16_fused_bwd_gather``). Requires
       ``scale_before_down_proj=True`` and ``use_gmm_v2=True`` on
       ``TpuGroupedExperts``; raises ``ValueError`` otherwise.
+    roe_fuse_routing_into_token_ag: Optional override for sending the routing
+      scores and expert ids in the Ring-of-Experts token all-gather
+      (``TpuAllToAllTokenDispatcher.Config.roe_fuse_routing_into_token_ag``);
+      ``None`` preserves the dispatcher's setting.
   """
   if ep_degree > 1 and router_vpu_gather is not None:
     for _, router, parent, field_name in list(
@@ -244,6 +249,10 @@ def use_expert_parallel(
           derive_kwargs["roe_reduce_block_size"] = roe_reduce_block_size
         if roe_sorted_row_scales is not None:
           derive_kwargs["roe_sorted_row_scales"] = roe_sorted_row_scales
+        if roe_fuse_routing_into_token_ag is not None:
+          derive_kwargs["roe_fuse_routing_into_token_ag"] = (
+              roe_fuse_routing_into_token_ag
+          )
         if quantize_token_all_gather is not None:
           derive_kwargs["ep_quantize_token_all_gather"] = (
               quantize_token_all_gather
@@ -331,6 +340,9 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       ),
       roe_bf16_fused_bwd_gather=getattr(
           tpu_cfg, "ep_roe_bf16_fused_bwd_gather", None
+      ),
+      roe_fuse_routing_into_token_ag=getattr(
+          tpu_cfg, "ep_roe_fuse_routing_into_token_ag", None
       ),
   )
 

@@ -1762,6 +1762,83 @@ class RoeWindowRoutingTest(parameterized.TestCase):
     ref[:count] = np.asarray(scores)[np.asarray(base[2][:count])]
     np.testing.assert_array_equal(np.asarray(with_scores[7]), ref)
 
+  @parameterized.parameters(
+      dict(cap_factor=1.5, rank=0, with_scores=False),
+      dict(cap_factor=0.6, rank=1, with_scores=True),  # capped
+      dict(cap_factor=4.0, rank=3, with_scores=False),  # dropless
+  )
+  def test_rank_pad_rows_skips_routing_rows(
+      self, cap_factor, rank, with_scores
+  ):
+    """`rank_pad_rows` moves every token index past the earlier ranks' pad rows.
+
+    The tables address a buffer of `ep_size * (T + pad)` rows; the reduce
+    gives the unpadded result at the token rows and zeros at the pad rows.
+    """
+    num_experts, ep_size, top_k, g_tokens = 32, 4, 4, 256
+    tokens_per_rank, pad, d = g_tokens // ep_size, 5, 8
+    rng = np.random.default_rng(20 + rank)
+    ids = jnp.asarray(_make_ids(rng, g_tokens, num_experts, top_k).reshape(-1))
+    ep_rank = jnp.asarray([rank], jnp.int32)
+    cap = int(np.ceil(cap_factor * g_tokens * top_k / ep_size / 8) * 8)
+    kw = dict(
+        num_experts=num_experts,
+        ep_size=ep_size,
+        top_k=top_k,
+        cap=cap,
+        reduce_block_size=48,
+    )
+    if with_scores:
+      kw["scores_flat_M"] = jnp.asarray(
+          rng.standard_normal(g_tokens * top_k).astype(np.float32)
+      )
+    g_rows = ep_size * (tokens_per_rank + pad)
+    base = ragged_gather_tc._roe_window_routing_metadata(
+        ids, ep_rank, num_out_tokens=g_tokens, **kw
+    )
+    padded = ragged_gather_tc._roe_window_routing_metadata(
+        ids, ep_rank, num_out_tokens=g_rows, rank_pad_rows=pad, **kw
+    )
+    count = int(base[3][1])
+    self.assertGreater(count, 0)
+    # Sizes, slot order, window and (with scores) the window scores match.
+    for i in (0, 2, 3, *range(7, len(base))):
+      np.testing.assert_array_equal(np.asarray(padded[i]), np.asarray(base[i]))
+    tok = np.asarray(base[1][:count])
+    np.testing.assert_array_equal(
+        np.asarray(padded[1][:count]), tok + (tok // tokens_per_rank) * pad
+    )
+
+    x = rng.standard_normal((cap, d)).astype(np.float32)
+    out_base = _reduce_with_tables(
+        x, *(np.asarray(t) for t in base[4:7]), g_tokens, d
+    )
+    out_padded = _reduce_with_tables(
+        x, *(np.asarray(t) for t in padded[4:7]), g_rows, d
+    ).reshape(ep_size, tokens_per_rank + pad, d)
+    np.testing.assert_array_equal(
+        out_padded[:, :tokens_per_rank].reshape(g_tokens, d), out_base
+    )
+    np.testing.assert_array_equal(
+        out_padded[:, tokens_per_rank:], np.zeros((ep_size, pad, d))
+    )
+
+  def test_rank_pad_rows_rejects_bad_shapes(self):
+    ids = jnp.zeros((64 * 4,), jnp.int32)
+    kw = dict(
+        num_experts=8, ep_size=4, top_k=4, cap=64, reduce_block_size=48,
+        rank_pad_rows=2,
+    )
+    ep_rank = jnp.asarray([0], jnp.int32)
+    with self.assertRaisesRegex(ValueError, "num_out_tokens"):
+      ragged_gather_tc._roe_window_routing_metadata(
+          ids, ep_rank, num_out_tokens=64, **kw
+      )
+    with self.assertRaisesRegex(ValueError, "with_overflow"):
+      ragged_gather_tc._roe_window_routing_metadata(
+          ids, ep_rank, num_out_tokens=72, with_overflow=True, **kw
+      )
+
   def test_window_scores_with_overflow_raises(self):
     """Scores with overflow outputs would shift the overflow outputs."""
     num_experts, ep_size, top_k, g_tokens = 32, 4, 4, 64

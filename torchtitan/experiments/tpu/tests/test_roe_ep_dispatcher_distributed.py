@@ -288,8 +288,9 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
         cap,
         reduce_block_size,
         scores_flat_M=None,
+        rank_pad_rows=0,
     ):
-        del num_out_tokens, reduce_block_size
+        del reduce_block_size
         e = num_experts // ep_size
         rel_M = ids_flat_M.long() - ep_rank_1.long().reshape(()) * e
         local_M = (rel_M >= 0) & (rel_M < e)
@@ -298,6 +299,14 @@ def _fake_roe_kernels(layouts: list) -> types.ModuleType:
         count = slots.numel()
         window_slot_order_cap = F.pad(slots, (0, cap - count)).to(torch.int32)
         token_ids_sorted_cap = window_slot_order_cap // top_k
+        if rank_pad_rows:
+            # As the kernel: token t sits after the earlier ranks' pad rows.
+            tokens_per_rank = ids_flat_M.numel() // (top_k * ep_size)
+            assert num_out_tokens == ep_size * (tokens_per_rank + rank_pad_rows)
+            token_ids_sorted_cap = (
+                token_ids_sorted_cap
+                + (token_ids_sorted_cap // tokens_per_rank) * rank_pad_rows
+            )
         group_sizes_e = torch.bincount(rel_M[local_M], minlength=e).to(torch.int32)
         start_count_2 = torch.tensor(
             [0, count], dtype=torch.int32, device=ids_flat_M.device
@@ -700,6 +709,125 @@ def _run_roe_quantized_token_ag(device, rank, world_size, roe_3d_tokens):
     torch.testing.assert_close(dx, dx_bf16)
 
 
+def _run_roe_fused_routing_token_ag(
+    device, rank, world_size, roe_3d_tokens, scores_dtype, scale_before_down_proj
+):
+    """``roe_fuse_routing_into_token_ag``: one all-gather, bit-identical results.
+
+    Runs the production Ring-of-Experts dispatch and combine (kernels faked as
+    in ``_run_roe_3d_vs_2d_tokens``) with and without the fused routing
+    all-gather and checks that the fused dispatch all-gathers once (BF16
+    tokens plus routing rows, no score or id all-gather), that the tables
+    index the token rows around each rank's routing rows, and that the
+    output, token gradient and score gradient are bit-identical.
+    """
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    num_experts, top_k, tokens_per_rank, dim = 8, 2, 6, 2048
+    total_tokens = tokens_per_rank * world_size
+    torch.manual_seed(17)
+    global_x = torch.randn(total_tokens, dim, device=device).to(torch.bfloat16)
+    global_scores = (0.1 + torch.rand(total_tokens, top_k, device=device)).to(
+        scores_dtype
+    )
+    global_ids = torch.randint(0, num_experts, (total_tokens, top_k), device=device)
+    s = rank * tokens_per_rank
+    e = s + tokens_per_rank
+    local_ids = global_ids[s:e]
+    local_counts = torch.bincount(local_ids.reshape(-1), minlength=num_experts)
+    torch.manual_seed(700 + rank)
+    local_grad = torch.randn(tokens_per_rank, dim, device=device).to(torch.bfloat16)
+    pad = td.roe_routing_pad_rows(tokens_per_rank, dim, top_k, scores_dtype)
+    rows_per_rank = tokens_per_rank + pad
+
+    def run(fuse):
+        layouts, gathered, scattered = [], [], []
+        dispatcher = _CpuRoETokenDispatcher.Config(
+            num_experts=num_experts,
+            top_k=top_k,
+            ep_transport="ring_of_experts",
+            roe_3d_tokens=roe_3d_tokens,
+            roe_fuse_routing_into_token_ag=fuse,
+        ).build()
+        if scale_before_down_proj:
+            dispatcher.enable_row_scale_dispatch()
+        dispatcher.ep_mesh = init_device_mesh(
+            device.type, (world_size,), mesh_dim_names=("ep",)
+        )
+        holder = _RankHolder(rank, device)
+        dispatcher.bind_ep_rank_holder(holder)
+        x = global_x[s:e].clone().requires_grad_()
+        scores = global_scores[s:e].clone().requires_grad_()
+        ep_all_gather = td._ep_all_gather_impl
+        ep_reduce_scatter = td._ep_reduce_scatter_sum_impl
+
+        def recording_all_gather(t, *args):
+            gathered.append((t.dtype, tuple(t.shape)))
+            return ep_all_gather(t, *args)
+
+        def recording_reduce_scatter(t, *args):
+            scattered.append((t.dtype, tuple(t.shape)))
+            return ep_reduce_scatter(t, *args)
+
+        with (
+            mock.patch.dict(
+                sys.modules, {_RAGGED_GATHER_TC: _fake_roe_kernels(layouts)}
+            ),
+            mock.patch.object(td, "_ep_all_gather_impl", recording_all_gather),
+            mock.patch.object(
+                td, "_ep_reduce_scatter_sum_impl", recording_reduce_scatter
+            ),
+        ):
+            routed, _, metadata = dispatcher.dispatch(
+                x, scores, local_ids, local_counts
+            )
+            dispatch_gathers = list(gathered)
+            routed = routed * 1.5
+            if scale_before_down_proj:
+                routed = routed * metadata.row_scale_R.unsqueeze(-1).to(
+                    routed.dtype
+                )
+                metadata = replace(metadata, row_scale_applied=True)
+            out = dispatcher.combine(routed, metadata, x)
+            out.backward(local_grad)
+        assert tuple(out.shape) == (tokens_per_rank, dim)
+        return out.detach(), x.grad, scores.grad, metadata, dispatch_gathers, scattered
+
+    out, dx, dscores, meta, gathers, scatters = run(True)
+    ref_out, ref_dx, ref_dscores, ref_meta, ref_gathers, _ = run(False)
+    token_rows = _token_shape(rows_per_rank, dim, roe_3d_tokens)
+    # One all-gather: the BF16 tokens and their routing rows.
+    assert gathers == [(torch.bfloat16, token_rows)], gathers
+    assert ref_gathers == [
+        (torch.bfloat16, _token_shape(tokens_per_rank, dim, roe_3d_tokens)),
+        (scores_dtype, (tokens_per_rank, top_k)),
+        (torch.int32, (tokens_per_rank, top_k)),
+    ], ref_gathers
+    # Combine reduce-scatters the padded buffer; backward reduce-scatters the
+    # token gradient (padded) and the score gradient (in its own dtype).
+    g_rows = world_size * rows_per_rank
+    padded_rows = _token_shape(g_rows, dim, roe_3d_tokens)
+    assert (torch.bfloat16, padded_rows) in scatters, scatters
+    assert (scores_dtype, (total_tokens, top_k)) in scatters, scatters
+    assert meta.num_global_tokens == g_rows
+    assert ref_meta.num_global_tokens == total_tokens
+    count = int(meta.valid_count)
+    assert count == int(ref_meta.valid_count)
+    ref_tok = ref_meta.token_indices_experts_sorted_N[:count]
+    torch.testing.assert_close(
+        meta.token_indices_experts_sorted_N[:count],
+        ref_tok + (ref_tok // tokens_per_rank) * pad,
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        meta.scores_flat_M, ref_meta.scores_flat_M, rtol=0, atol=0
+    )
+    torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+    torch.testing.assert_close(dx, ref_dx, rtol=0, atol=0)
+    torch.testing.assert_close(dscores, ref_dscores, rtol=0, atol=0)
+
+
 class RoeTokenLayoutTest(parameterized.TestCase):
 
     def test_roe_3d_tokens_defaults_to_auto(self):
@@ -767,6 +895,25 @@ class RoeTokenLayoutTest(parameterized.TestCase):
             device_type.AcceleratorDeviceType.CPU,
             _run_roe_quantized_token_ag,
             roe_3d_tokens,
+        )
+
+    @parameterized.parameters(
+        # (ep_size, roe_3d_tokens, scores dtype, scale_before_down_proj)
+        (2, True, torch.float32, False),
+        (2, False, torch.float32, True),
+        (4, True, torch.float32, True),
+        (2, True, torch.bfloat16, False),
+    )
+    def test_fused_routing_token_all_gather_matches_separate_gathers(
+        self, ep_size, roe_3d_tokens, scores_dtype, scale_before_down_proj
+    ):
+        distributed.run_distributed(
+            ep_size,
+            device_type.AcceleratorDeviceType.CPU,
+            _run_roe_fused_routing_token_ag,
+            roe_3d_tokens,
+            scores_dtype,
+            scale_before_down_proj,
         )
 
 
@@ -1399,6 +1546,20 @@ class UseExpertParallelTransportTest(parameterized.TestCase):
         assert cfg.routed.token_dispatcher.roe_sorted_row_scales is expected
         dispatcher = cfg.routed.token_dispatcher.build()
         assert dispatcher.roe_sorted_row_scales is expected
+
+    @parameterized.parameters((None, False), (True, True), (False, False))
+    def test_use_expert_parallel_sets_roe_fuse_routing_into_token_ag(
+        self, override, expected
+    ):
+        cfg = _routed_model_cfg(
+            TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)
+        )
+        use_expert_parallel(
+            cfg, ep_degree=2, roe_fuse_routing_into_token_ag=override
+        )
+        dispatcher_cfg = cfg.routed.token_dispatcher
+        assert dispatcher_cfg.roe_fuse_routing_into_token_ag is expected
+        assert dispatcher_cfg.build().roe_fuse_routing_into_token_ag is expected
 
     def test_unset_ep_transport_runs_upstream_all_to_all(self):
         config = TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)

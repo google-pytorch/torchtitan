@@ -2545,3 +2545,133 @@ def test_quantized_sort_gather_compiles_fullgraph(monkeypatch, mode):
     assert x_eager.grad is not None
     torch.testing.assert_close(x.grad, x_eager.grad)
     assert float(x_eager.grad.abs().sum()) > 0
+
+
+def _routing_bits(t: torch.Tensor) -> torch.Tensor:
+    return t.view(torch.int32 if t.element_size() == 4 else torch.int16)
+
+
+@pytest.mark.parametrize("scores_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("row_shape", [(2, 128), (256,)])
+def test_pack_routing_rows_round_trips_bits(scores_dtype, row_shape):
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    num_ranks, num_tokens, top_k = 3, 7, 4
+    generator = torch.Generator().manual_seed(31)
+    scores = torch.randn(
+        num_ranks * num_tokens, top_k, generator=generator
+    ).to(scores_dtype)
+    # Bit patterns a value-preserving path could change: signed zero,
+    # subnormals, infinities and NaN payloads.
+    specials = torch.tensor(
+        [-0.0, 1e-40, -1e-45, float("inf"), float("-inf"), float("nan")]
+    ).to(scores_dtype)
+    scores.view(-1)[: specials.numel()] = specials
+    if scores_dtype == torch.float32:
+        scores.view(torch.int32).view(-1)[specials.numel()] = 0x7FC12345
+    ids = torch.randint(0, 512, (num_ranks * num_tokens, top_k), generator=generator)
+    ids.view(-1)[:3] = torch.tensor([0, 513, 2**15 - 1])
+
+    row_elems = 256
+    num_rows = td.roe_routing_pad_rows(num_tokens, row_elems, top_k, scores_dtype)
+    assert (num_tokens + num_rows) % 16 == 0
+    rows = torch.stack(
+        [
+            td.pack_routing_rows(
+                scores[r * num_tokens : (r + 1) * num_tokens],
+                ids[r * num_tokens : (r + 1) * num_tokens],
+                num_rows,
+                row_shape,
+                torch.bfloat16,
+            )
+            for r in range(num_ranks)
+        ]
+    )
+    assert rows.dtype == torch.bfloat16
+    assert rows.shape == (num_ranks, num_rows, *row_shape)
+    got_scores, got_ids = td.unpack_routing_rows(
+        rows, num_tokens=num_tokens, top_k=top_k, scores_dtype=scores_dtype
+    )
+    assert got_scores.dtype == scores_dtype and got_ids.dtype == torch.int32
+    assert torch.equal(_routing_bits(got_scores), _routing_bits(scores))
+    assert torch.equal(got_ids, ids.to(torch.int32))
+
+
+@pytest.mark.parametrize(
+    "num_tokens, row_elems, top_k, scores_dtype, expected",
+    [
+        # Qwen3.5-397B: 4096 tokens/microbatch, D = 4096, top-10, FP32 scores:
+        # 30 rows of 3 * 10 words per token, rounded up to 4096 + 32 rows.
+        (4096, 4096, 10, torch.float32, 32),
+        (4096, 4096, 10, torch.bfloat16, 32),
+        (6, 256, 2, torch.float32, 10),
+        (16, 128, 8, torch.float32, 16),
+    ],
+)
+def test_roe_routing_pad_rows(num_tokens, row_elems, top_k, scores_dtype, expected):
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    rows = td.roe_routing_pad_rows(num_tokens, row_elems, top_k, scores_dtype)
+    assert rows == expected
+    words = num_tokens * td.roe_routing_words_per_token(top_k, scores_dtype)
+    assert rows * row_elems >= words
+
+
+def test_fused_routing_all_gather_traces_with_same_width_bitcasts():
+    """One rank: the fused all-gather returns the inputs, and traces.
+
+    Its packing only bitcasts between same-width dtypes (no element-count
+    changing ``view(dtype)``), and backward returns the token and score
+    gradients unchanged with one rank.
+    """
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    num_tokens, top_k = 6, 2
+    generator = torch.Generator().manual_seed(5)
+    x = torch.randn(num_tokens, 2, 128, generator=generator).bfloat16()
+    scores = torch.rand(num_tokens, top_k, generator=generator)
+    ids = torch.randint(0, 64, (num_tokens, top_k), generator=generator)
+    pad = td.roe_routing_pad_rows(num_tokens, 256, top_k, scores.dtype)
+
+    def fn(x, scores, ids):
+        return td._EpAllGatherWithRouting.apply(x, scores, ids, pad, None, None)
+
+    x_eager = x.clone().requires_grad_()
+    scores_eager = scores.clone().requires_grad_()
+    gathered, scores_all, ids_all = fn(x_eager, scores_eager, ids)
+    assert gathered.shape == (num_tokens + pad, 2, 128)
+    assert torch.equal(gathered[:num_tokens], x)
+    assert torch.equal(scores_all, scores)
+    assert torch.equal(ids_all, ids.to(torch.int32))
+    assert not ids_all.requires_grad
+    grad = torch.randn(gathered.shape, generator=generator).bfloat16()
+    grad_scores = torch.randn(scores.shape, generator=generator)
+    torch.autograd.backward([gathered, scores_all], [grad, grad_scores])
+    assert torch.equal(x_eager.grad, grad[:num_tokens])
+    assert torch.equal(scores_eager.grad, grad_scores)
+
+    graph = make_fx(fn)(x, scores, ids)
+    widths = []
+    for node in graph.graph.nodes:
+        if node.target == torch.ops.aten.view.dtype:
+            src = node.args[0].meta["val"]
+            widths.append((src.element_size(), node.meta["val"].element_size()))
+    assert widths and all(a == b for a, b in widths), widths
+    traced = graph(x, scores, ids)
+    assert torch.equal(traced[0], gathered.detach())
+    assert torch.equal(traced[1], scores)
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        (dict(ep_quantize_token_all_gather=True), "ep_quantize_token_all_gather"),
+        (dict(ep_overflow_mode="chunked"), "chunked"),
+        (dict(num_experts=2**15), "int16"),
+    ],
+)
+def test_fused_routing_token_all_gather_rejects_unsupported(kwargs, match):
+    config = dict(num_experts=8, top_k=2, roe_fuse_routing_into_token_ag=True)
+    config.update(kwargs)
+    with pytest.raises(ValueError, match=match):
+        TpuAllToAllTokenDispatcher.Config(**config).build()

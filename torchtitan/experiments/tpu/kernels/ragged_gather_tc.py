@@ -1244,6 +1244,7 @@ def _roe_window_routing_metadata(
     reduce_block_size: int,
     with_overflow: bool = False,
     scores_flat_M: jax.Array | None = None,
+    rank_pad_rows: int = 0,
 ) -> tuple[jax.Array, ...]:
   """Ring-of-Experts routing keeping only this shard's ``[cap]`` window.
 
@@ -1271,6 +1272,15 @@ def _roe_window_routing_metadata(
   With ``scores_flat_M``, an output after the first seven holds the FP32
   scores of the window's slots (``scores_flat_M[window_slot_order_cap]``, 0
   past ``count``), carried through the expert sort instead of gathered.
+
+  With ``rank_pad_rows > 0``, every EP rank's block of ``T`` tokens in the
+  all-gathered buffer is followed by ``rank_pad_rows`` rows that are not
+  tokens (``dispatch_roe_ag`` with ``roe_fuse_routing_into_token_ag`` puts
+  the routing ids and scores there). Token ``t`` then sits at buffer row
+  ``t + (t // T) * rank_pad_rows``, which every token index in the tables
+  holds, and ``num_out_tokens`` must be the buffer's row count
+  ``ep_size * (T + rank_pad_rows)``. No route points at a padding row, so the
+  reduce kernels write zeros there.
   """
   if with_overflow and scores_flat_M is not None:
     # The scores output would shift the overflow outputs from [7:10] to [8:11].
@@ -1307,6 +1317,16 @@ def _roe_window_routing_metadata(
   else:
     window_slot_order_cap = jnp.zeros((cap,), dtype=jnp.int32)
   token_ids_sorted_cap = window_slot_order_cap // top_k
+  if rank_pad_rows:
+    token_ids_sorted_cap = _pad_rank_token_rows(
+        token_ids_sorted_cap,
+        num_slots=ids_flat_M.shape[0],
+        ep_size=ep_size,
+        top_k=top_k,
+        num_out_tokens=num_out_tokens,
+        rank_pad_rows=rank_pad_rows,
+        with_overflow=with_overflow,
+    )
   meta = ragged_gather_reduce_tc_metadata(
       token_ids_sorted_cap,
       0,
@@ -1345,6 +1365,41 @@ def _roe_window_routing_metadata(
   )
 
 
+def _pad_rank_token_rows(
+    token_ids: jax.Array,
+    *,
+    num_slots: int,
+    ep_size: int,
+    top_k: int,
+    num_out_tokens: int,
+    rank_pad_rows: int,
+    with_overflow: bool,
+) -> jax.Array:
+  """Maps global token ids to rows of a buffer with padding rows per rank.
+
+  See ``rank_pad_rows`` in ``_roe_window_routing_metadata``.
+  """
+  if with_overflow:
+    # The overflow tail derives its token ids from `slot_order_M` itself.
+    raise ValueError("rank_pad_rows does not support with_overflow=True.")
+  if rank_pad_rows < 0 or num_slots % (top_k * ep_size):
+    raise ValueError(
+        f"rank_pad_rows={rank_pad_rows} needs rank_pad_rows >= 0 and the"
+        f" {num_slots} routed slots to split evenly over ep_size={ep_size}"
+        f" ranks of top_k={top_k} slots per token."
+    )
+  tokens_per_rank = num_slots // (top_k * ep_size)
+  if num_out_tokens != ep_size * (tokens_per_rank + rank_pad_rows):
+    raise ValueError(
+        f"num_out_tokens={num_out_tokens} must be the padded buffer's"
+        f" ep_size * (T + rank_pad_rows) = {ep_size} *"
+        f" ({tokens_per_rank} + {rank_pad_rows}) rows."
+    )
+  if tokens_per_rank == 0:
+    return token_ids
+  return token_ids + (token_ids // tokens_per_rank) * rank_pad_rows
+
+
 # @pallas.jax_op requires positional static args; _roe_window_routing_metadata
 # uses keyword-only args for readability and direct unit-test calls.
 @pallas.jax_op("tt_moe::roe_routing_metadata")
@@ -1357,6 +1412,7 @@ def _roe_routing_metadata_tpu(
     num_out_tokens: int,
     cap: int,
     reduce_block_size: int,
+    rank_pad_rows: int,
 ) -> tuple[
     jax.Array,
     jax.Array,
@@ -1375,6 +1431,7 @@ def _roe_routing_metadata_tpu(
       num_out_tokens=num_out_tokens,
       cap=cap,
       reduce_block_size=reduce_block_size,
+      rank_pad_rows=rank_pad_rows,
   )
 
 
@@ -1424,6 +1481,7 @@ def _roe_routing_metadata_scores_tpu(
     num_out_tokens: int,
     cap: int,
     reduce_block_size: int,
+    rank_pad_rows: int,
 ) -> tuple[jax.Array, ...]:
   return _roe_window_routing_metadata(
       ids_flat_M,
@@ -1435,6 +1493,7 @@ def _roe_routing_metadata_scores_tpu(
       cap=cap,
       reduce_block_size=reduce_block_size,
       scores_flat_M=scores_flat_M,
+      rank_pad_rows=rank_pad_rows,
   )
 
 
@@ -1828,6 +1887,7 @@ def roe_compute_routing(
     cap: int,
     reduce_block_size: int,
     scores_flat_M: torch.Tensor | None = None,
+    rank_pad_rows: int = 0,
 ) -> tuple[torch.Tensor, ...]:
   """Computes Ring-of-Experts Pallas TC routing metadata on TPU.
 
@@ -1843,6 +1903,10 @@ def roe_compute_routing(
 
   With ``scores_flat_M`` (``[M]``, no gradient), an eighth FP32 tensor holds
   the window's scores for ``roe_row_scales_from_window``.
+
+  With ``rank_pad_rows > 0`` the token indices address an all-gathered buffer
+  with that many non-token rows after each rank's tokens, and
+  ``num_out_tokens`` is its row count (see ``_roe_window_routing_metadata``).
   """
   if ids_flat_M.dtype != torch.int32:
     ids_flat_M = ids_flat_M.to(torch.int32)
@@ -1859,6 +1923,7 @@ def roe_compute_routing(
         num_out_tokens,
         cap,
         reduce_block_size,
+        rank_pad_rows,
     )
   return _roe_routing_metadata_tpu(
       ids_flat_M.contiguous(),
@@ -1869,6 +1934,7 @@ def roe_compute_routing(
       num_out_tokens,
       cap,
       reduce_block_size,
+      rank_pad_rows,
   )
 
 

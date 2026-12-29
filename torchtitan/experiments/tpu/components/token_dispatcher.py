@@ -566,6 +566,185 @@ class _EpAllGather(torch.autograd.Function):
     return grad_in, None, None
 
 
+# `roe_fuse_routing_into_token_ag`: each rank's tokens plus its routing rows
+# are a multiple of this many rows (the BF16 `(16, 128)` tile of 2D tokens).
+_ROUTING_ROWS_ALIGN = 16
+
+
+def roe_routing_words_per_token(top_k: int, scores_dtype: torch.dtype) -> int:
+  """16-bit words per token in the routing rows of ``pack_routing_rows``.
+
+  The bits of the ``top_k`` scores (two words per FP32 score, one per 16-bit
+  score) and one int16 word per expert id.
+  """
+  itemsize = torch.empty((), dtype=scores_dtype).element_size()
+  if itemsize not in (2, 4):
+    raise ValueError(
+        f"routing rows hold 16-bit or 32-bit scores, got {scores_dtype}"
+    )
+  return top_k * (itemsize // 2) + top_k
+
+
+def roe_routing_pad_rows(
+    num_tokens: int, row_elems: int, top_k: int, scores_dtype: torch.dtype
+) -> int:
+  """Token-shaped rows that ``pack_routing_rows`` needs for ``num_tokens``.
+
+  Rounded up so the tokens plus these rows are a multiple of
+  ``_ROUTING_ROWS_ALIGN`` rows.
+  """
+  words = num_tokens * roe_routing_words_per_token(top_k, scores_dtype)
+  rows = -(-words // row_elems)
+  return rows + (-(num_tokens + rows)) % _ROUTING_ROWS_ALIGN
+
+
+def pack_routing_rows(
+    scores_TK: torch.Tensor,
+    ids_TK: torch.Tensor,
+    num_rows: int,
+    row_shape: tuple[int, ...],
+    dtype: torch.dtype,
+) -> torch.Tensor:
+  """Packs ``[T, K]`` scores and expert ids bit for bit into token-shaped rows.
+
+  Returns ``[num_rows, *row_shape]`` rows of the 16-bit token ``dtype``. Row
+  ``r`` word ``j`` (flattened) is word ``r * prod(row_shape) + j`` of the
+  ``[T, C]`` int16 words (``C = roe_routing_words_per_token``): per token the
+  scores' high halves, their low halves (FP32 scores only), then the expert
+  ids, zero-padded at the end. Only same-width bitcasts and integer ops, so
+  ``unpack_routing_rows`` recovers both exactly. Expert ids must fit int16.
+  """
+  if torch.empty((), dtype=dtype).element_size() != 2:
+    raise ValueError(f"routing rows need a 16-bit token dtype, got {dtype}")
+  scores_TK = scores_TK.contiguous()
+  if scores_TK.element_size() == 4:
+    bits = scores_TK.view(torch.int32)
+    hi = bits >> 16  # Arithmetic shift: in [-2**15, 2**15).
+    lo = bits & 0xFFFF
+    lo = torch.where(lo >= 0x8000, lo - 0x10000, lo)  # Two's complement.
+    score_words = torch.cat([hi, lo], dim=-1).to(torch.int16)
+  elif scores_TK.element_size() == 2:
+    score_words = scores_TK.view(torch.int16)
+  else:
+    raise ValueError(
+        f"routing rows hold 16-bit or 32-bit scores, got {scores_TK.dtype}"
+    )
+  words = torch.cat([score_words, ids_TK.to(torch.int16)], dim=-1).reshape(-1)
+  row_elems = math.prod(row_shape)
+  num_pad = num_rows * row_elems - words.numel()
+  if num_pad < 0:
+    raise ValueError(
+        f"{words.numel()} routing words do not fit {num_rows} rows of"
+        f" {row_elems} elements"
+    )
+  words = torch.cat([words, words.new_zeros((num_pad,))])
+  return words.view(dtype).reshape(num_rows, *row_shape)
+
+
+def unpack_routing_rows(
+    rows: torch.Tensor,
+    *,
+    num_tokens: int,
+    top_k: int,
+    scores_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Inverts ``pack_routing_rows`` for every rank's rows.
+
+  ``rows`` is ``[ep_size, num_rows, *row_shape]``: rank ``r``'s routing rows
+  for its ``num_tokens`` tokens. Returns the ``[ep_size * num_tokens, top_k]``
+  scores in ``scores_dtype`` and int32 expert ids, rank-major like an EP
+  all-gather. The ids are computed in the ``moe.routing`` region, as the ids
+  all-gather they replace.
+  """
+  ep_size = rows.shape[0]
+  c = roe_routing_words_per_token(top_k, scores_dtype)
+  words = rows.reshape(ep_size, -1).view(torch.int16)
+  words = words[:, : num_tokens * c].reshape(ep_size * num_tokens, c)
+  if torch.empty((), dtype=scores_dtype).element_size() == 4:
+    hi = words[:, :top_k].to(torch.int32)
+    lo = words[:, top_k : 2 * top_k].to(torch.int32) & 0xFFFF
+    # Exact in int32: hi * 2**16 is in [-2**31, 2**31 - 2**16].
+    scores = (hi * 0x10000 + lo).view(scores_dtype)
+  else:
+    scores = words[:, :top_k].contiguous().view(scores_dtype)
+  with annotate_region(MOE_ROUTING):
+    ids = words[:, c - top_k :].to(torch.int32)
+  return scores, ids
+
+
+class _EpAllGatherWithRouting(torch.autograd.Function):
+  """One EP ``all_gather(dim=0)`` of tokens plus their routing scores and ids.
+
+  Appends ``num_pad_rows`` routing rows (``pack_routing_rows`` of
+  ``scores_TK`` and ``ids_TK``) to the 16-bit tokens ``operand``
+  (``[T, *row]``) and all-gathers the ``[T + num_pad_rows, *row]`` result
+  once. Returns:
+
+  - the gathered ``[ep_size * (T + num_pad_rows), *row]`` buffer: rank ``r``'s
+    tokens are rows ``r * (T + num_pad_rows) + [0, T)``, followed by its
+    routing rows;
+  - the gathered ``[G, K]`` scores and int32 ``[G, K]`` ids, bit-identical to
+    separate all-gathers of ``scores_TK`` and ``ids_TK``.
+
+  Backward reduce-scatters the buffer's gradient and keeps this rank's token
+  rows, and reduce-scatters the scores' gradient on its own (in the scores'
+  dtype), as the separate all-gathers' backward did.
+  """
+
+  @staticmethod
+  def forward(
+      ctx,
+      operand: torch.Tensor,
+      scores_TK: torch.Tensor,
+      ids_TK: torch.Tensor,
+      num_pad_rows: int,
+      ep_mesh,
+      pg,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ctx.set_materialize_grads(False)
+    ctx.ep_mesh = ep_mesh
+    ctx.pg = pg
+    num_tokens = operand.shape[0]
+    ctx.num_tokens = num_tokens
+    row_shape = tuple(operand.shape[1:])
+    routing_rows = pack_routing_rows(
+        scores_TK.detach(), ids_TK.detach(), num_pad_rows, row_shape,
+        operand.dtype,
+    )
+    payload = torch.cat([operand.detach(), routing_rows], dim=0)
+    gathered = _ep_all_gather_impl(payload, ep_mesh, pg)
+    rows_per_rank = num_tokens + num_pad_rows
+    ep_size = gathered.shape[0] // rows_per_rank
+    # Splitting the major dim is free; only the routing rows are copied.
+    scores_all, ids_all = unpack_routing_rows(
+        gathered.view(ep_size, rows_per_rank, *row_shape)[:, num_tokens:],
+        num_tokens=num_tokens,
+        top_k=scores_TK.shape[-1],
+        scores_dtype=scores_TK.dtype,
+    )
+    ctx.mark_non_differentiable(ids_all)
+    return gathered, scores_all, ids_all
+
+  @staticmethod
+  @once_differentiable
+  def backward(
+      ctx,
+      grad_gathered: torch.Tensor | None,
+      grad_scores_all: torch.Tensor | None,
+      _grad_ids_all: torch.Tensor | None,
+  ):
+    grad_x = None
+    grad_scores = None
+    if grad_gathered is not None and ctx.needs_input_grad[0]:
+      grad_x = _ep_reduce_scatter_sum_impl(grad_gathered, ctx.ep_mesh, ctx.pg)
+      grad_x = grad_x[: ctx.num_tokens]
+    if grad_scores_all is not None and ctx.needs_input_grad[1]:
+      grad_scores = _ep_reduce_scatter_sum_impl(
+          grad_scores_all, ctx.ep_mesh, ctx.pg
+      )
+    return grad_x, grad_scores, None, None, None, None
+
+
 class _EpReduceScatter(torch.autograd.Function):
   """Differentiable EP ``reduce_scatter(sum, dim=0)`` with ``all_gather(dim=0)`` VJP."""
 
@@ -970,6 +1149,10 @@ class TpuRoEDispatchMetadata(TpuEpDispatchMetadata):
   ``token_indices_experts_sorted_N`` holds the global token of each local
   route in expert order, ``scores_flat_M`` the all-gathered routing scores,
   and the remaining tensors the routing tables from ``roe_compute_routing``.
+  ``num_global_tokens`` is the all-gathered token buffer's row count:
+  ``ep_size * T``, plus each rank's routing rows with
+  ``roe_fuse_routing_into_token_ag`` (then the token indices skip those
+  rows).
   """
 
   num_global_tokens: int
@@ -1331,6 +1514,26 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # gather.
     # Off by default (the gather) until measured on smaller EP and v6e.
     roe_sorted_row_scales: bool = False
+    # "ring_of_experts" only: send each token's top-k routing scores and expert
+    # ids in the token all-gather instead of two separate EP all-gathers. The
+    # dispatch appends `roe_routing_pad_rows` token-shaped rows to the rank's
+    # 16-bit tokens that hold the scores' and ids' bits
+    # (`pack_routing_rows`), all-gathers them in one collective, and unpacks
+    # the scores and ids from the gathered buffer: same bits, same gradients.
+    # The routing tables index the gathered buffer's token rows around the
+    # routing rows (`roe_compute_routing(rank_pad_rows=...)`), so neither the
+    # gathered tokens nor the combine output are copied; the combine
+    # reduce-scatter moves the routing rows as zeros and drops them. About
+    # 3 * top_k * 2 bytes more per token (FP32 scores), e.g. 32 rows per 4096
+    # tokens at D = 4096 (+0.8%). The small routing all-gathers are not
+    # SparseCore-offloaded by the dual-SparseCore pass (FP32 / int32, under
+    # `min_bytes`) and wait synchronously on the TensorCore; this moves them
+    # into the token all-gather. Needs 16-bit tokens and expert ids below
+    # 2**15; FP8 token all-gathers (`ep_quantize_token_all_gather`) and
+    # `ep_overflow_mode="chunked"` are not supported. Dispatches with
+    # pre-gathered routing (`TpuRoutedExperts.pack_routing_all_gather`) and
+    # other token dtypes keep the separate all-gathers. Off by default.
+    roe_fuse_routing_into_token_ag: bool = False
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
     # values up to FP32 summation order: combine's argsort orders each token's
@@ -1430,6 +1633,24 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_zero_pad_tail = config.roe_zero_pad_tail
     self.roe_3d_tokens = config.roe_3d_tokens
     self.roe_sorted_row_scales = config.roe_sorted_row_scales
+    self.roe_fuse_routing_into_token_ag = config.roe_fuse_routing_into_token_ag
+    if self.roe_fuse_routing_into_token_ag:
+      if config.ep_quantize_token_all_gather:
+        raise ValueError(
+            "roe_fuse_routing_into_token_ag does not support"
+            " ep_quantize_token_all_gather"
+        )
+      if config.ep_overflow_mode == "chunked":
+        raise ValueError(
+            "roe_fuse_routing_into_token_ag does not support"
+            " ep_overflow_mode='chunked'"
+        )
+      # Expert ids, and the padding-route id `num_experts + 1`, fit int16.
+      if config.num_experts + 1 >= 2**15:
+        raise ValueError(
+            "roe_fuse_routing_into_token_ag packs expert ids as int16; got"
+            f" num_experts={config.num_experts}"
+        )
     self.reuse_inverse_perm = config.reuse_inverse_perm
     self.bf16_combine = config.bf16_combine
     self.ragged_uninitialized_buffers = config.ragged_uninitialized_buffers
@@ -1929,12 +2150,25 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     carrier keeps the backward reduce-scatter in this stage, where the
     2-microbatch MoE pipeline ties it, instead of inside the gather kernel's
     backward.
+
+    With ``roe_fuse_routing_into_token_ag`` (and no pre-gathered routing) the
+    scores and ids travel in the token all-gather, and the returned tokens are
+    the gathered ``[ep_size * (T + pad), ...]`` buffer with each rank's
+    routing rows after its tokens (``_EpAllGatherWithRouting``);
+    ``dispatch_roe_gather`` reads the padding from the buffer's row count.
     """
     assert self.ep_mesh is not None
     num_tokens, hidden_dim = x_TD.shape
     if num_tokens == 0:
       return x_TD, topk_scores_TK, topk_expert_ids_TK
     tokens_3d = self._resolve_roe_3d_tokens(hidden_dim, x_TD.element_size())
+    fuse_routing = (
+        self.roe_fuse_routing_into_token_ag
+        and pre_gathered_ids_GK is None
+        and pre_gathered_scores_GK is None
+        and x_TD.element_size() == 2
+        and topk_scores_TK.element_size() in (2, 4)
+    )
     with maybe_set_sparse_mesh():
       pg = self.ep_mesh.get_group()
       with annotate_region(MOE_EP_DISPATCH):
@@ -1969,6 +2203,21 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
               x_ep, self.ep_mesh, pg
           )
           x_all_GD = (x_all_q, x_all_scale_G, x_grad_carrier)
+        elif fuse_routing:
+          num_pad_rows = roe_routing_pad_rows(
+              num_tokens,
+              hidden_dim,
+              topk_scores_TK.shape[-1],
+              topk_scores_TK.dtype,
+          )
+          return _EpAllGatherWithRouting.apply(
+              x_ep,
+              topk_scores_TK,
+              topk_expert_ids_TK,
+              num_pad_rows,
+              self.ep_mesh,
+              pg,
+          )
         else:
           x_all_GD = _EpAllGather.apply(x_ep, self.ep_mesh, pg)
         if pre_gathered_scores_GK is not None:
@@ -2012,6 +2261,20 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     e = self.num_experts // ep_size
     num_tokens, hidden_dim = x_TD.shape
     g_tokens = ep_size * num_tokens
+    # `roe_fuse_routing_into_token_ag`: the gathered buffer holds `pad`
+    # routing rows after each rank's tokens. The routing tables index its
+    # rows, and the combine reduces into (and reduce-scatters) the same rows.
+    rank_pad_rows = 0
+    if not isinstance(x_all_GD, tuple) and num_tokens > 0:
+      num_rows = x_all_GD.shape[0]
+      if num_rows != g_tokens:
+        rank_pad_rows = num_rows // ep_size - num_tokens
+        if num_rows % ep_size or rank_pad_rows <= 0:
+          raise ValueError(
+              f"all-gathered tokens have {num_rows} rows, expected"
+              f" ep_size * T = {g_tokens} or ep_size * (T + routing rows)"
+          )
+    num_out_rows = g_tokens + ep_size * rank_pad_rows
     num_routed = num_tokens * self.top_k
     worst_case_cap = ep_size * max(num_routed, 1)
     # The combine backward (`_ragged_scale_and_dscore_tc`) runs its Pallas
@@ -2067,10 +2330,17 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             num_experts=self.num_experts,
             ep_size=ep_size,
             top_k=self.top_k,
-            num_out_tokens=g_tokens,
+            num_out_tokens=num_out_rows,
             cap=cap,
             reduce_block_size=reduce_block,
         )
+        if rank_pad_rows:
+          if use_overflow:
+            raise NotImplementedError(
+                "roe_fuse_routing_into_token_ag does not support"
+                " ep_overflow_mode='chunked'"
+            )
+          routing_kwargs["rank_pad_rows"] = rank_pad_rows
         # Routing tables form the `moe.roe_routing` save region; inert unless
         # `compile.save_regions` lists it.
         with annotate_region(MOE_ROE_ROUTING):
@@ -2192,7 +2462,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           row_scale_R=row_scale_R,
           lhs_q_RD=lhs_q_RD,
           lhs_scale_R=lhs_scale_R,
-          num_global_tokens=g_tokens,
+          num_global_tokens=num_out_rows,
           scores_flat_M=scores_all_GK.reshape(-1),
           window_slot_order_cap=window_slot_order_cap,
           start_count_2=start_count_2,
@@ -2316,6 +2586,10 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     with maybe_set_sparse_mesh():
       pg = self.ep_mesh.get_group()
       out_TD = _EpReduceScatter.apply(partial_GD, self.ep_mesh, pg)
+      if out_TD.shape[0] != x_TD.shape[0]:
+        # `roe_fuse_routing_into_token_ag`: drop the (zero) routing rows that
+        # follow this rank's tokens.
+        out_TD = out_TD[: x_TD.shape[0]]
       return out_TD.reshape(x_TD.shape)
 
   def _combine_ring_of_experts(

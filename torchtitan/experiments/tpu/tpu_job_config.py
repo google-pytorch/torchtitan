@@ -86,7 +86,9 @@ class TPUConfig:
   ep_router_vpu_gather: bool | None = None
   # "fwd" runs W2 and the RoE unsort-reduce as one kernel (FP8 experts,
   # scale_before_down_proj, 3D tokens, TT_SCAN_MOE_PIPELINE=3; each top-k add
-  # rounds to BF16, so values change slightly). None keeps the dispatcher's
+  # rounds to BF16, so values change slightly). "fwd_bwd" also fuses the
+  # combine's backward row gather into the W2 backward kernel (dY scaled per
+  # 256-row tile; changes numerics slightly). None keeps the dispatcher's
   # setting (default: "off").
   ep_roe_fp8_fused_combine: str | None = None
 

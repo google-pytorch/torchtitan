@@ -11,7 +11,6 @@ actually sharded.
 import copy
 import functools
 import itertools
-import os
 
 from absl import logging
 from absl.testing import absltest
@@ -642,23 +641,11 @@ def periodic_moe_pipeline_matches_unpipelined(device, rank, world_size):
         model.zero_grad(set_to_none=True)
         stage_hits["dispatch"] = 0
         stage_hits["dispatch_ag"] = 0
-        prev_mode = os.environ.get("TT_SCAN_MOE_PIPELINE")
-        prev_barriers = os.environ.get("TT_SCAN_MOE_PIPELINE_BARRIERS")
-        os.environ["TT_SCAN_MOE_PIPELINE"] = str(mode)
-        os.environ["TT_SCAN_MOE_PIPELINE_BARRIERS"] = str(barriers)
-        try:
-            with set_unflatten_seq_len(seq_len):
-                out = model(tokens, positions=positions)
-                out.mean().backward()
-        finally:
-            if prev_mode is None:
-                os.environ.pop("TT_SCAN_MOE_PIPELINE", None)
-            else:
-                os.environ["TT_SCAN_MOE_PIPELINE"] = prev_mode
-            if prev_barriers is None:
-                os.environ.pop("TT_SCAN_MOE_PIPELINE_BARRIERS", None)
-            else:
-                os.environ["TT_SCAN_MOE_PIPELINE_BARRIERS"] = prev_barriers
+        stack.moe_pipeline = mode
+        stack.moe_pipeline_barriers = barriers
+        with set_unflatten_seq_len(seq_len):
+            out = model(tokens, positions=positions)
+            out.mean().backward()
         grads = {
             name: (
                 p.grad.to_local().detach().clone()

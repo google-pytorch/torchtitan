@@ -556,6 +556,10 @@ class InGraphTrainStepLoggingTest(parameterized.TestCase):
     )
     engine.device = torch.device("cpu")
     engine.num_completed_steps = 0
+    engine.loss = torch.tensor(1.0)
+    engine.parallelism_context = SimpleNamespace(
+        get_optional_mesh=lambda *_a, **_k: None
+    )
     engine._last_grad_norm = (
         torch.tensor(raw_norm) if raw_norm is not None else None
     )

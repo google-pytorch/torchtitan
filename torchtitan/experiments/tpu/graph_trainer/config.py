@@ -444,6 +444,13 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # folds `gmm_v2_swiglu` dW13 adds into `tgmm_v2(..., partial_sum=...)` first
   # and this pass rewrites the remaining gradient adds (`dW2`, dense, shared).
   scan_fuse_fp32_grad_accum: bool = False
+  # With use_scan_layers: replicate stacked 1D parameters (e.g. RMSNorm
+  # weights `[L, D]`) across FSDP ranks and hoist their backward gradient
+  # all-reduce outside the scan loop so norm grads become one `[L, D]`
+  # all-reduce after the scan instead of per-layer collectives inside the
+  # scan body. Flattened 2D/3D stacks (e.g. router gates) are excluded via
+  # ``holder.layer_shapes``.
+  scan_replicate_1d_params: bool = False
   # Explicit Dual-SparseCore collective pinning MLIR pass (TPU v7x).
   dual_sc_collectives: DualSparseCoreConfig = field(
       default_factory=DualSparseCoreConfig
@@ -1108,6 +1115,11 @@ def apply_tpu_graph_trainer_model_transforms(
           "compile.scan_deferred_grad_reduce only applies with "
           "--compile.use-scan-layers"
       )
+    if compile_config.scan_replicate_1d_params:
+      raise ValueError(
+          "compile.scan_replicate_1d_params only applies with "
+          "--compile.use-scan-layers"
+      )
     return
 
   check_scan_parallelism(config.parallelism)
@@ -1123,6 +1135,7 @@ def apply_tpu_graph_trainer_model_transforms(
       moe_pipeline=compile_config.scan_moe_pipeline,
       moe_pipeline_barriers=compile_config.scan_moe_pipeline_barriers,
       cross_layer_moe_carry=compile_config.scan_moe_cross_layer,
+      replicate_1d_params=compile_config.scan_replicate_1d_params,
   )  # type: ignore[arg-type]
   if not builds_layer_loop(config.model):  # type: ignore[arg-type]
     raise AssertionError("--compile.use-scan-layers did not produce a scan")

@@ -1621,7 +1621,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     num_threads = torch.get_num_threads()
     torch.set_num_threads(1)
     self.addCleanup(torch.set_num_threads, num_threads)
-    config = qwen3_5_tpu.model_registry("debugmodel", seq_len=128).model
+    config = qwen3_5_tpu.model_registry("debugmodel", seq_len=128)
     vocab_size = 512
     config.vocab_size = vocab_size
     config.tok_embeddings.num_embeddings = vocab_size
@@ -1692,7 +1692,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     ``positions`` (same output), and it rejects ids that do not cover every
     token.
     """
-    config = qwen3_5_tpu.model_registry("debugmodel", seq_len=128).model
+    config = qwen3_5_tpu.model_registry("debugmodel", seq_len=128)
     gdn = config.layers[0].delta_net.build()
     gdn.init_states(buffer_device=torch.device("cpu"))
     seq_len = 32
@@ -1727,7 +1727,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
 
     Like ``positions``, they are dropped, so the row runs as one stream.
     """
-    config = qwen3_5_tpu.model_registry("debugmodel", seq_len=128).model
+    config = qwen3_5_tpu.model_registry("debugmodel", seq_len=128)
     gdn_cfg = dataclasses.replace(
         config.layers[0].delta_net,
         document_resets=gated_delta.GatedDeltaDocumentResets.Config(
@@ -1757,7 +1757,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     CPU). Ids from the model must be merged in the convolution and the
     recurrence like the ids the layer derives from ``positions``.
     """
-    config = qwen3_5_tpu.model_registry("debugmodel", seq_len=128).model
+    config = qwen3_5_tpu.model_registry("debugmodel", seq_len=128)
     gdn_cfg = copy.deepcopy(config.layers[0].delta_net)
     gdn_cfg.inner_gated_delta_net.kernel = (
         tokamax_gated_delta.TokamaxGatedDeltaKernel.Config(max_num_segments=2)

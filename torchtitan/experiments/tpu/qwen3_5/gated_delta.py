@@ -605,6 +605,10 @@ class TpuInnerGatedDeltaNet(InnerGatedDeltaNet):
   kernels do at ``cu_seqlens``.
   """
 
+  # Takes the ``segment_ids`` that ``Qwen35Model.forward`` computes once per
+  # step (see ``TpuQwen35TransformerBlock.accepts_segment_ids``).
+  accepts_segment_ids = True
+
   @dataclass(kw_only=True, slots=True)
   class Config(InnerGatedDeltaNet.Config):
     # Pallas causal_conv1d kernel variants (see `PallasCausalConv1d`).
@@ -646,6 +650,10 @@ class TpuInnerGatedDeltaNet(InnerGatedDeltaNet):
       positions: Per-token positions; packed documents (``positions == 0``)
         restart the convolution and the recurrence. ``None`` runs each row as
         one stream.
+      segment_ids: The document index of each token, as
+        ``segment_ids_from_positions(positions)`` gives it, computed once per
+        step by ``Qwen35Model.forward``. Used instead of deriving it from
+        ``positions``.
 
     Returns:
       The ``(T, H, V)`` output.
@@ -906,6 +914,11 @@ class TpuGatedDeltaNet(GatedDeltaNet):
     super().__init__(config)
     self.reset_at_documents = config.document_resets.enabled
 
+  @property
+  def accepts_segment_ids(self) -> bool:
+    # As its inner module: the CP one derives the document boundaries itself.
+    return getattr(self.inner_gated_delta_net, "accepts_segment_ids", False)
+
   def forward(
       self,
       x_TD: torch.Tensor,
@@ -921,6 +934,9 @@ class TpuGatedDeltaNet(GatedDeltaNet):
       x_TD: The layer input.
       attention_masks: Varlen metadata, used for ``cu_seqlens`` only.
       positions: Per-token positions; packed documents start at 0.
+      segment_ids: The document index of each token from
+        ``Qwen35Model.forward``. Passed on with ``positions``, and dropped with
+        them when document resets are off.
       full_positions: Under context parallelism, every token's position in
         sequence order (``TpuQwen35Model.forward``'s ``cp_full_positions``), so
         the CP inner module does not all-gather ``positions``.

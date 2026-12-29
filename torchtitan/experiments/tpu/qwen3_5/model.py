@@ -129,8 +129,20 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
   class Config(Qwen35TransformerBlock.Config):
     pass
 
-  # `Qwen35Model.forward` computes `segment_ids` once and passes it here.
-  accepts_segment_ids = True
+  @property
+  def accepts_segment_ids(self) -> bool:
+    """Whether ``Qwen35Model.forward`` passes this block its ``segment_ids``.
+
+    The model computes them once per step from this rank's ``positions``.
+    Full attention takes them (under context parallelism the CP inner
+    attentions replace ids that do not cover the whole sequence). A
+    GatedDeltaNet takes them unless its inner module is the CP one
+    (``cp_gated_delta.CPTpuInnerGatedDeltaNet``), which derives the whole
+    sequence's document boundaries itself.
+    """
+    if self.full_attn:
+      return True
+    return getattr(self.attn, "accepts_segment_ids", False)
 
   def forward(
       self,

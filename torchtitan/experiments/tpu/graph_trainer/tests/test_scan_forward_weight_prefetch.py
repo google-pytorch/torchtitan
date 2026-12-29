@@ -293,6 +293,25 @@ class ScanForwardWeightPrefetchTest(absltest.TestCase):
     for a, e in zip(actual, expected, strict=True):
       torch.testing.assert_close(a, e, rtol=0, atol=0)
 
+  def test_skips_a_body_shared_by_two_scans(self):
+    # New carries for one scan only would leave the other scan passing too
+    # few inputs to the shared body.
+    traced, _, fwd = _trace()
+    with traced.gm.graph.inserting_after(fwd):
+      twin = traced.gm.graph.node_copy(fwd)
+    body_gm, placeholders = _body(fwd)
+    n_init = len(fwd.args[1])
+
+    with self.assertRaisesRegex(ValueError, "no forward scan"):
+      apply_scan_forward_weight_prefetch(traced.gm)
+
+    for scan in (fwd, twin):
+      self.assertLen(scan.args[1], n_init)
+    self.assertEqual(body_gm.graph.find_nodes(op="placeholder"), placeholders)
+    self.assertLen(
+        body_gm.graph.find_nodes(op="call_function", target=_AG), 3
+    )
+
   def test_raises_without_a_weight_gather(self):
     traced, _, _ = _trace(sharded=False)
     with self.assertRaisesRegex(ValueError, "no forward scan"):

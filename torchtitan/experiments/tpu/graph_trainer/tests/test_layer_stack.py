@@ -194,6 +194,7 @@ def _build(
     reduce_dtype: str = "float32",
     save_regions: tuple[str, ...] = (),
     deferred_grad_reduce: tuple[str, ...] = (),
+    shard_dims: dict[str, int] | None = None,
 ):
     """Build a model the way the trainer does: convert, build, parallelize, init.
 
@@ -211,6 +212,9 @@ def _build(
 
     ``segment_lengths``, ``save_regions`` and ``deferred_grad_reduce`` are
     passed to the stacking converter, see ``with_tpu_stacked_layers``.
+
+    ``shard_dims`` maps a stack's key (``moe__routed_experts__w13__weight``) to
+    the axis SimpleFSDP shards it on, in place of the holder's default.
     """
     parallelism_context = ParallelismContext(
         dp_replicate=1,
@@ -241,6 +245,10 @@ def _build(
         for holder in holders:
             holder.flatten_for(world_size)
             holder._fsdp_shard_dim = holder.plan_shard_dims(world_size)  # pylint: disable=protected-access
+    for holder in holders:
+        for key, dim in (shard_dims or {}).items():
+            if key in holder._parameters:  # pylint: disable=protected-access
+                holder._fsdp_shard_dim[key] = dim  # pylint: disable=protected-access
     model = apply_simple_fsdp(
         model,
         parallelism_context=parallelism_context,

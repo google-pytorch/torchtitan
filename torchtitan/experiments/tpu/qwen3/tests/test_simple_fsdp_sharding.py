@@ -13,7 +13,7 @@ from absl.testing import absltest
 from torch import nn
 
 from torchtitan.config import TrainingConfig
-from torchtitan.distributed import ParallelDims
+from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.qwen3.model import GraphTrainerQwen3Model
 from torchtitan.experiments.tpu.graph_trainer import qwen3 as graph_trainer_qwen3
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import LayerStackHolder
@@ -50,8 +50,8 @@ def _wrapped_model() -> nn.Module:
   return model
 
 
-def _parallel_dims(fsdp_degree: int) -> ParallelDims:
-  return ParallelDims(
+def _parallel_dims(fsdp_degree: int) -> ParallelismContext:
+  return ParallelismContext(
       dp_replicate=1,
       dp_shard=fsdp_degree,
       cp=1,
@@ -144,7 +144,7 @@ class SimpleFSDPShardingTest(absltest.TestCase):
 
   def test_graph_trainer_configures_shard_dims_before_simple_fsdp(self) -> None:
     model = _model()
-    parallel_dims = _parallel_dims(4)
+    parallelism_context = _parallel_dims(4)
     training = cast(
         TrainingConfig,
         SimpleNamespace(mixed_precision_reduce="bfloat16"),
@@ -164,7 +164,7 @@ class SimpleFSDPShardingTest(absltest.TestCase):
       result = graph_trainer_qwen3.parallelize_qwen3(
           cast(GraphTrainerQwen3Model, model),
           training=training,
-          parallel_dims=parallel_dims,
+          parallelism_context=parallelism_context,
       )
 
     self.assertIs(result, model)
@@ -172,7 +172,7 @@ class SimpleFSDPShardingTest(absltest.TestCase):
     upstream_parallelize.assert_called_once_with(
         model,
         training=training,
-        parallel_dims=parallel_dims,
+        parallelism_context=parallelism_context,
     )
     install_tpu_replicate.assert_called_once_with(model)
 

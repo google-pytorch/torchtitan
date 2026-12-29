@@ -1,26 +1,31 @@
+from collections.abc import Callable
 import dataclasses
+import logging
 from dataclasses import dataclass
+from typing import Any, ClassVar
 
 import spmd_types as spmd
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.distributed.tensor import DTensor, Replicate
 from torch.nn.attention import sdpa_kernel
 
-from torchtitan.distributed.utils import get_spmd_backend
+from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_mesh_size
 from torchtitan.models.common.attention import (
     AttentionMasksType,
     FlexInnerAttention,
+    QKVLinear,
     get_causal_mask_mod,
     get_efficient_causal_mask_mod_for_packed_document,
     get_sliding_window_mask_mod,
     GQAttention,
-    QKVLinear,
     ScaledDotProductInnerAttention,
     VarlenInnerAttention,
 )
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.embedding import Embedding
+from torchtitan.models.common.activation import BinaryActivationFn
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.moe import (
     _tokens_per_expert,
@@ -29,7 +34,8 @@ from torchtitan.models.common.moe import (
 )
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import CosSinRoPE
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 
 class Gemma4Embedding(Embedding):
@@ -89,38 +95,122 @@ class Gemma4RoPE(CosSinRoPE):
         return torch.cat([theta.cos(), theta.sin()], dim=-1)
 
 
+class _FusedQKInit:
+    """Slice-wise initializer for ``QKVLinearKeqV.wqkv``.
+
+    Mirrors ``torchtitan.models.common.config_utils._FusedQKVInit`` for two
+    slices: Q and K are initialized as if they were separate ``wq`` / ``wk``
+    parameters and interleaved per KV group into the fused ``[n_kv, R, hd]``
+    layout (R = heads_per_kv + 1).
+    """
+
+    def __init__(
+        self,
+        base_init: Callable,
+        n_heads: int,
+        n_kv_heads: int,
+        head_dim: int,
+    ) -> None:
+        self.base_init = base_init
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.head_dim = head_dim
+        self.heads_per_kv = n_heads // n_kv_heads
+
+    def __call__(self, t: torch.Tensor) -> None:
+        n_kv_heads, head_dim = self.n_kv_heads, self.head_dim
+        tail = t.shape[1:]
+        q = t.new_empty(self.n_heads * head_dim, *tail)
+        k = t.new_empty(n_kv_heads * head_dim, *tail)
+        self.base_init(q)
+        self.base_init(k)
+        fused = torch.cat(
+            [
+                q.view(n_kv_heads, self.heads_per_kv, head_dim, *tail),
+                k.view(n_kv_heads, 1, head_dim, *tail),
+            ],
+            dim=1,
+        ).view(-1, *tail)
+        with torch.no_grad():
+            if not isinstance(t, DTensor) and (tp_size := spmd_mesh_size("tp")) > 1:
+                mesh = current_spmd_mesh()
+                assert mesh is not None
+                fused = fused.chunk(tp_size, dim=0)[mesh.get_local_rank("tp")]
+            t.copy_(fused)
+
+
+def fused_qk_param_init(
+    base_param_init: dict[str, Callable],
+    *,
+    n_heads: int,
+    n_kv_heads: int,
+    head_dim: int,
+) -> dict[str, Callable]:
+    """``fused_qkv_param_init`` counterpart for ``QKVLinearKeqV`` (Q, K)."""
+    return {
+        param: _FusedQKInit(base_init, n_heads, n_kv_heads, head_dim)
+        for param in ("weight", "bias")
+        if (base_init := base_param_init.get(param)) is not None
+    }
+
+
 class QKVLinearKeqV(QKVLinear):
-    """Two separate linear projections for Q and K, reusing K as V (global K=V layers)."""
+    """Single fused Q/K projection, reusing K as V (global K=V layers).
+
+    Like :class:`QKVLinear`, but ``wqkv`` holds only Q and K rows:
+    ``out_features = (n_heads + n_kv_heads) * head_dim``, split along
+    R = heads_per_kv + 1 (Q heads per KV group + K). ``forward`` returns
+    ``(xq, xk, xk)``. Native state dicts keep the packed ``wqkv``; the HF
+    adapter splits it into ``wq`` / ``wk`` (no ``wv``), matching the HF
+    checkpoint, which has no ``v_proj`` on these layers.
+    """
 
     @dataclass(kw_only=True, slots=True)
     class Config(QKVLinear.Config):
-        pass
+        k_eq_v: ClassVar[bool] = True
 
     def __init__(self, config: Config) -> None:
-        # Call BaseQKVLinear.__init__ directly so we only build wq and wk (no wv).
-        super(QKVLinear, self).__init__(config)
-        self.wq = config.wq.build()
-        self.wk = config.wkv.build()
+        super().__init__(config)
+        self.r_dim = self.heads_per_kv + 1
+        expected_rows = (config.n_heads + config.n_kv_heads) * config.head_dim
+        if config.wqkv.out_features != expected_rows:
+            raise ValueError(
+                f"wqkv.out_features ({config.wqkv.out_features}) must equal "
+                f"(n_heads + n_kv_heads) * head_dim ({expected_rows}) for K=V"
+            )
 
-    def forward(
+    @spmd.local_map(
+        out_types=(
+            (
+                {"dp": spmd.V, "cp": spmd.V, "tp": spmd.V},
+                spmd.PartitionSpec(("dp", "cp"), "tp", None),
+            ),
+        )
+        * 3
+    )
+    def forward(  # pyrefly: ignore[bad-override]
         self, x: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        num_tokens = x.shape[0]
-        xq, xk = self.wq(x), self.wk(x)
+        # [T, n_kv_heads * R * head_dim] -> [T, n_kv_heads, R, head_dim]; -1 for
+        # n_kv_heads so TP head sharding is handled automatically.
+        qk = self.wqkv(x)
+        # Read T from the projection output, not from ``x``: under TP sequence
+        # parallel ``wqkv`` (a ColumnParallelLinear) all-gathers the
+        # token-sharded input, so ``qk`` has more rows than ``x``.
+        num_tokens = qk.shape[0]
+        with spmd.local():
+            qk = qk.view(num_tokens, -1, self.r_dim, self.head_dim)
+            if spmd.is_type_checking():
+                spmd.assert_type(
+                    qk,
+                    spmd.V,
+                    spmd.PartitionSpec(("dp", "cp"), "tp", None, None),
+                )
 
-        def local_qkv_head_split(tensor: torch.Tensor) -> torch.Tensor:
-            with spmd.local():
-                tensor_ = tensor.view(num_tokens, -1, self.head_dim)
-                if get_spmd_backend() == "spmd_types" and spmd.is_type_checking():
-                    spmd.assert_type(
-                        tensor_,
-                        spmd.V,
-                        spmd.PartitionSpec(("dp", "cp"), "tp", None),
-                    )
-            return tensor_
-
-        xq = local_qkv_head_split(xq)
-        xk = local_qkv_head_split(xk)
+        local_num_tokens = qk.shape[0]
+        xq, xk = torch.split(qk, [self.heads_per_kv, 1], dim=-2)
+        xq = xq.reshape(local_num_tokens, -1, self.head_dim).contiguous()
+        xk = xk.reshape(local_num_tokens, -1, self.head_dim).contiguous()
         return xq, xk, xk
 
 
@@ -315,15 +405,31 @@ class Gemma4Attention(GQAttention):
         return self.wo(out_TD)
 
 
+class GeGLU(BinaryActivationFn):
+    """GeGLU activation: GELU (tanh approximation) on the gate, times up."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(BinaryActivationFn.Config):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        pass
+
+    def __call__(
+        self, gate: torch.Tensor, up: torch.Tensor, **kwargs: Any
+    ) -> torch.Tensor:
+        del kwargs
+        return F.gelu(gate, approximate="tanh") * up
+
+
 class Gemma4FeedForward(FeedForward):
-    """GeGLU feed-forward network (GELU with tanh approximation)."""
+    """GeGLU feed-forward network over upstream's fused ``w13`` projection."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(FeedForward.Config):
-        pass
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.w2(F.gelu(self.w1(x), approximate="tanh") * self.w3(x))
+        activation_fn: BinaryActivationFn.Config = dataclasses.field(
+            default_factory=GeGLU.Config
+        )
 
 
 class Gemma4Router(TokenChoiceTopKRouter):
@@ -372,6 +478,12 @@ class Gemma4MoE(MoE):
         pre_feedforward_layernorm_2: RMSNorm.Config | None = None
 
     def __init__(self, config: Config) -> None:
+        if config.skip_padding_tokens:
+            # `forward` below replaces `MoE.forward`, which implements the skip.
+            raise ValueError(
+                "Gemma4MoE does not support skip_padding_tokens: padded tokens "
+                "are only dropped from the router's expert counts and aux loss"
+            )
         super().__init__(config)
         self.pre_feedforward_layernorm_2 = (
             config.pre_feedforward_layernorm_2.build()
@@ -379,30 +491,42 @@ class Gemma4MoE(MoE):
             else None
         )
 
-    def forward(self, x_TD: torch.Tensor, **router_kwargs) -> torch.Tensor:
-        # Router receives unnormalized residual x_TD (applies its own scale-free RMSNorm).
+    def forward(
+        self,
+        x_TD: torch.Tensor,
+        *,
+        padding_mask_T: torch.Tensor | None = None,
+        **router_kwargs,
+    ) -> torch.Tensor:
+        routed_x_TD, routed_padding_mask_T = (
+            self._maybe_shard_routed_branch_inputs_across_tp(
+                x_TD, padding_mask_T
+            )
+        )
+        # Router receives unnormalized residual routed_x_TD (applies its own
+        # scale-free RMSNorm). It also accumulates ``tokens_per_expert_E``
+        # (upstream d34a13fd).
         (
             topk_scores_TK,
             topk_expert_ids_TK,
             routing_map_TE,
-        ) = self.router(x_TD, self.expert_bias_E, **router_kwargs)
+        ) = self.router(
+            routed_x_TD,
+            self.expert_bias_E,
+            padding_mask_T=routed_padding_mask_T,
+            **router_kwargs,
+        )
         num_local_tokens_per_expert_E = (
             routing_map_TE.sum(dim=0)
             if routing_map_TE is not None
-            else _tokens_per_expert(
-                topk_expert_ids_TK, self.tokens_per_expert_E.numel()
-            )
+            else _tokens_per_expert(topk_expert_ids_TK, self.router.num_experts)
         )
 
-        if self.training:
-            with torch.no_grad():
-                self.tokens_per_expert_E.add_(num_local_tokens_per_expert_E)
-
-        # Routed experts receive pre_feedforward_layernorm_2(x_TD).
+        # Routed experts receive pre_feedforward_layernorm_2(routed_x_TD).
         x_experts_TD = (
-            self.pre_feedforward_layernorm_2(x_TD)
+            self.pre_feedforward_layernorm_2(routed_x_TD)
             if self.pre_feedforward_layernorm_2 is not None
-            else x_TD
+            else routed_x_TD
         )
         out_TD = self.routed_experts(
             x_experts_TD,
@@ -410,6 +534,7 @@ class Gemma4MoE(MoE):
             topk_expert_ids_TK,
             num_local_tokens_per_expert_E,
         )
+        out_TD = self._maybe_zero_fill_routed_output_to_tp_partial(out_TD)
 
         shared_out_TD = (
             self.shared_experts(x_TD) if self.shared_experts is not None else None
@@ -417,7 +542,7 @@ class Gemma4MoE(MoE):
 
         if shared_out_TD is not None:
             out_TD = out_TD + shared_out_TD
-        return out_TD
+        return self._maybe_all_reduce_moe_output_across_tp(out_TD)
 
 
 class Gemma4TransformerBlock(TransformerBlock):
@@ -474,6 +599,8 @@ class Gemma4TransformerBlock(TransformerBlock):
         attention_masks: AttentionMasksType | None,
         positions: torch.Tensor | None = None,
         segment_ids: torch.Tensor | None = None,
+        *,
+        padding_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         h_attn = self.attention(
             self.attention_norm(x),
@@ -489,7 +616,9 @@ class Gemma4TransformerBlock(TransformerBlock):
             assert self.post_feedforward_layernorm_1 is not None
             assert self.post_feedforward_layernorm_2 is not None
             h_mlp = self.post_feedforward_layernorm_1(h_mlp)
-            h_moe = self.post_feedforward_layernorm_2(self.moe(h))
+            h_moe = self.post_feedforward_layernorm_2(
+                self.moe(h, padding_mask_T=padding_mask)
+            )
             h_ffn = h_mlp + h_moe
         else:
             h_ffn = h_mlp
@@ -501,8 +630,20 @@ class Gemma4TransformerBlock(TransformerBlock):
 class Gemma4Model(Decoder):
     """Gemma4 text decoder model supporting hybrid sliding/global attention and dense/MoE blocks."""
 
+    @classmethod
+    def _register_optimizer_hooks(cls, optimizers, model_parts, parallelism_context) -> None:
+        from torchtitan.components.optim import register_moe_load_balancing_hook
+
+        register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
+
+    def parallelize(self, **kwargs):
+        from .infra.parallelize import parallelize_gemma4
+
+        return parallelize_gemma4(self, **kwargs)
+
     @dataclass(kw_only=True, slots=True)
     class Config(Decoder.Config):
+        max_context_length: int = 131072
         dim: int = 5376
         vocab_size: int = 262144
         enable_weight_tying: bool = True
@@ -519,7 +660,10 @@ class Gemma4Model(Decoder):
             )
             from torchtitan.models.common import config_utils
 
-            Decoder.Config.update_from_config(self, config=config, **kwargs)
+            # Upstream #4908 removed ``Decoder.Config.update_from_config``;
+            # ``Trainer`` calls this hook (``prepare_model_config``) right
+            # after ``set_sharding_``. The TP/EP divisibility checks that
+            # used to live in the base now run in ``Decoder.__init__``.
             parallelism = config.parallelism
             max_context_length = config.training.max_context_length
             tp = parallelism.tensor_parallel_degree
@@ -598,14 +742,6 @@ class Gemma4Model(Decoder):
                     attn.inner_attention = VarlenInnerAttention.Config(
                         window_size=(attn.sliding_window_size - 1, 0)
                     )
-                if (
-                    layer.moe is not None
-                    and hasattr(config, "debug")
-                    and hasattr(config.debug, "moe_force_load_balance")
-                ):
-                    layer.moe.router._debug_force_load_balance = (
-                        config.debug.moe_force_load_balance
-                    )
 
             if (
                 self.enable_weight_tying
@@ -662,7 +798,9 @@ class Gemma4Model(Decoder):
                 n_kv_heads = attention.n_kv_heads or n_heads
                 head_dim = attention.head_dim or dim // n_heads
 
-                if isinstance(attention.qkv_linear, QKVLinearKeqV.Config):
+                if isinstance(attention.qkv_linear, QKVLinearKeqV.Config) or getattr(
+                    attention.qkv_linear, "k_eq_v", False
+                ):
                     # Global K=V layers have only Q, K, and O projections (no V projection).
                     qkv_out = (n_heads + n_kv_heads) * head_dim
                 else:
@@ -680,7 +818,9 @@ class Gemma4Model(Decoder):
                 if feed_forward is not None:
                     if not isinstance(feed_forward, FeedForward.Config):
                         raise ValueError("Expected FeedForward.Config")
-                    forward_weight_flops += 6 * dim * feed_forward.w1.out_features
+                    # w13 stacks the gate and up projections ([2, F, D]).
+                    hidden_dim = feed_forward.w13.out_features
+                    forward_weight_flops += 6 * dim * hidden_dim
 
                 moe = layer.moe
                 if moe is not None:
@@ -688,6 +828,8 @@ class Gemma4Model(Decoder):
                         raise ValueError("Expected MoE.Config")
                     experts_hidden_dim = (
                         moe.routed_experts.inner_experts.hidden_dim
+                        if moe.routed_experts.inner_experts is not None
+                        else moe.routed_experts.w13.out_features
                     )
                     forward_weight_flops += (
                         2 * dim * moe.num_experts
@@ -742,7 +884,13 @@ class Gemma4Model(Decoder):
         )
 
 
+from .state_dict_adapter import Gemma4StateDictAdapter
+
+Gemma4Model.state_dict_adapter_cls = Gemma4StateDictAdapter
+
+
 __all__ = [
+    "QKVLinearKeqV",
     "Gemma4Attention",
     "Gemma4Embedding",
     "Gemma4FeedForward",
@@ -751,5 +899,5 @@ __all__ = [
     "Gemma4RoPE",
     "Gemma4Router",
     "Gemma4TransformerBlock",
-    "QKVLinearKeqV",
+    "fused_qk_param_init",
 ]

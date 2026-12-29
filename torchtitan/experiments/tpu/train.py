@@ -7,16 +7,23 @@
 """Trainer compatible with TorchTpu."""
 
 import contextlib
+import dataclasses
 import json
-from typing import Any, cast
+import logging
+from typing import Any
 
 import os
+import spmd_types as spmd
 import torch
 import torch.distributed as dist
+from torchtitan.components.data.types import TrainingMicrobatch
 from torchtitan.config.configurable import Configurable
 from torchtitan.experiments.tpu import gmain
+from torchtitan.experiments.tpu import goodput
+from torchtitan.experiments.tpu.checkpointer import mtc_dcp
 from torchtitan.experiments.tpu.components.grad_norm import CompiledGradNorm
 import torchtitan.experiments.tpu.profiling.profiler_workaround as profiler_workaround
+from torchtitan.experiments.tpu.profiling.step_marker import training_step_marker
 import torchtitan.experiments.tpu.deepseek_v3   # trigger model registration
 import torchtitan.experiments.tpu.flux  # trigger model registration
 import torchtitan.experiments.tpu.examples.gemma4  # trigger model registration
@@ -28,13 +35,22 @@ import torchtitan.experiments.tpu.llama3  # trigger model registration
 import torchtitan.experiments.tpu.muse_glimmer  # trigger model registration
 import torchtitan.experiments.tpu.qwen3   # trigger model registration
 import torchtitan.experiments.tpu.qwen3_5  # trigger model registration
+import torchtitan.experiments.tpu.qwen3_8  # trigger model registration
 import torchtitan.experiments.tpu.tpu_job_config as tpu_job_config_module
-from torchtitan.tools.logging import init_logger, logger
+from torchtitan.distributed import utils as dist_utils
+from torchtitan.experiments.tpu.parallelize import install_tpu_parallelize
+from torchtitan.experiments.tpu.utils import split_optimizers_by_mesh
+from torchtitan.observability.logging import init_logger
+from torchtitan.protocols.model import BaseModel
 import torchtitan.train
+import torchtitan.trainer
+from torchtitan.training_engine import TrainingEngine
+
+logger = logging.getLogger(__name__)
 
 
-class TPUTrainer(torchtitan.train.Trainer):
-  """Trainer subclass with TPU-specific optimizations.
+class TpuTrainingEngine(TrainingEngine):
+  """Training engine with TPU-specific optimizations.
 
   Adds the following optional behaviors controlled by ``compile`` policy:
 
@@ -50,94 +66,232 @@ class TPUTrainer(torchtitan.train.Trainer):
   compile.compile_grad_norm:
     Compiles the DTensor-aware global gradient norm as a standalone static XLA
     graph. In-place clipping remains on PyTorch's eager path.
+
+  compile.optimizer_compile='separate_graph':
+    Runs ``optimizers.step()`` as one separately compiled XLA graph.
   """
 
-  def __init__(self, job_config: Configurable.Config):
-    super().__init__(job_config)
-
+  def __init__(
+      self,
+      config: Configurable.Config,
+      *,
+      model_config: Any,
+      max_num_documents: int | None,
+      output_dir: str,
+  ) -> None:
+    super().__init__(
+        config,
+        model_config=model_config,
+        max_num_documents=max_num_documents,
+        output_dir=output_dir,
+    )
+    self._is_tpu_config = isinstance(
+        config, tpu_job_config_module.TPUTrainerConfig
+    )
     self._compiled_grad_norm: CompiledGradNorm | None = None
-    if isinstance(job_config, tpu_job_config_module.TPUTrainerConfig):
-      from torchtitan.experiments.tpu.components.loss import build_cross_entropy_loss
-      self.loss_fn = build_cross_entropy_loss(job_config)
-
-      if not job_config.tpu_config.enable_amp:
+    self._materialize_forward_before_backward = False
+    if self._is_tpu_config:
+      if not config.tpu_config.enable_amp:
         logger.info("AMP is disabled, using uniform precision training.")
       self._compiled_grad_norm = (
-          CompiledGradNorm() if job_config.compile.compile_grad_norm else None
+          CompiledGradNorm() if config.compile.compile_grad_norm else None
       )
-      if job_config.compile.optimizer_compile == "separate_graph":
-        from torchtitan.experiments.tpu.compiled_optimizers.separate_graph import apply_compiled_optimizer  # pylint: disable=g-import-not-at-top
-        apply_compiled_optimizer(self)
+      self._materialize_forward_before_backward = (
+          config.compile.materialize_forward_before_backward
+          and not self.parallelism_context.pp_enabled
+      )
 
-  def _clip_grad_norm(self) -> torch.Tensor:
-    if self._compiled_grad_norm is None:
-      return super()._clip_grad_norm()
-    parameters = [p for m in self.model_parts for p in m.parameters()]
-    return self._compiled_grad_norm.clip_grad_norm_(
-        parameters,
-        self.config.training.max_norm,
+  def _build_model(self) -> BaseModel:
+    model = super()._build_model()
+    install_tpu_parallelize(
+        model,
+        self.config,
+        tpu_compile_mode=(
+            self.config.compile.mode if self._is_tpu_config else None
+        ),
     )
+    return model
 
-  def forward_backward_step(
+  def _initialize_model(
       self,
       *,
-      input_dict: dict[str, Any] | list[dict[str, Any]],
-      global_valid_tokens: torch.Tensor,
-  ) -> torch.Tensor:
+      compile_config: Any,
+      hf_assets_path: str,
+      create_seed_checkpoint: bool = False,
+  ) -> None:
+    super()._initialize_model(
+        compile_config=compile_config,
+        hf_assets_path=hf_assets_path,
+        create_seed_checkpoint=create_seed_checkpoint,
+    )
+    if self._is_tpu_config:
+      # The base engine builds `loss_fn` from `config.loss` (and, under
+      # pipeline parallelism, binds it into the PP schedule); the TPU recipes
+      # keep their legacy loss-kernel selection on top of that.
+      from torchtitan.experiments.tpu.components.loss import build_cross_entropy_loss  # pylint: disable=g-import-not-at-top
+
+      self.loss_fn = build_cross_entropy_loss(self.config)
+
+  def _register_optimizer_hooks(self, optimizers) -> None:
+    self.model_cls._register_optimizer_hooks(
+        optimizers, self.model_parts, self.parallelism_context
+    )
+    # Under EP, split optimizer param groups by device mesh, before the
+    # engine builds the LR schedulers and the checkpointer.
+    split_optimizers_by_mesh(optimizers)
+
+  def _initialize_optim(self) -> None:
+    self.optim = self.config.optim.build(
+        model_parts=self.model_parts,
+        parallelism_context=self.parallelism_context,
+        training_steps=self.config.training.steps,
+        pp_has_last_stage=self.pp_has_last_stage,
+        post_optimizer_build=self._register_optimizer_hooks,
+    )
+    if (
+        self._is_tpu_config
+        and self.config.compile.optimizer_compile == "separate_graph"
+    ):
+      from torchtitan.experiments.tpu.compiled_optimizers.separate_graph import apply_compiled_optimizer  # pylint: disable=g-import-not-at-top
+
+      apply_compiled_optimizer(self)
+    if self._compiled_grad_norm is not None:
+      # Upstream's Optim clips in its own ``clip_grad_norm`` hook (fork
+      # addition); route it through the compiled DTensor-aware norm.
+      compiled_grad_norm = self._compiled_grad_norm
+      optim = self.optim
+      optim.clip_grad_norm = lambda: compiled_grad_norm.clip_grad_norm_(
+          optim.parameters, optim.config.max_norm
+      )
+
+  def forward_backward(
+      self,
+      *,
+      microbatch_groups: list[list[TrainingMicrobatch]],
+      global_valid_tokens: int | torch.Tensor,
+  ):
     from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len  # pylint: disable=g-import-not-at-top
-    from torchtitan.protocols.model import BaseModel  # pylint: disable=g-import-not-at-top
 
-    config = self.config
-    with set_unflatten_seq_len(config.training.max_context_length):
-      materialize_forward_before_backward = (
-          isinstance(config, tpu_job_config_module.TPUTrainerConfig)
-          and config.compile.materialize_forward_before_backward
-          and not self.parallel_dims.pp_enabled
-      )
-      if not materialize_forward_before_backward:
-        return super().forward_backward_step(
-            input_dict=input_dict,
-            global_valid_tokens=global_valid_tokens,
-        )
-
-      # Materialize forward/backward separately for the regular TPUTrainer:
-      # The forward pass and loss computation are materialized as one XLA graph,
-      # and the backward pass is compiled separately. This reduces peak
-      # compilation time vs. one monolithic forward+backward graph.
-      from torch_tpu._internal.sync import synchronize  # pylint: disable=g-import-not-at-top
-
-      assert len(self.model_parts) == 1
-      assert isinstance(input_dict, dict)
-      inputs, labels, extra_kwargs = cast(
-          BaseModel, self.model_parts[0]
-      ).preprocess_inputs(
-          input_dict,
-          parallel_dims=self.parallel_dims,
-          parallelism=self.config.parallelism,
-          max_num_documents=self.dataloader.max_num_documents,
-          max_context_length=self.config.training.max_context_length,
-      )
-      self.ntokens_seen += (
-          labels[0].numel() if isinstance(labels, tuple) else labels.numel()
+    with set_unflatten_seq_len(self.config.training.max_context_length):
+      return super().forward_backward(
+          microbatch_groups=microbatch_groups,
+          global_valid_tokens=global_valid_tokens,
       )
 
-      with self.train_context():
-        pred = self.model_parts[0](inputs, **extra_kwargs)
-        loss_kwargs = {}
-        if "positions" in extra_kwargs:
-          loss_kwargs["positions"] = extra_kwargs["positions"]
-        loss, _ = self.loss_fn(pred, labels, global_valid_tokens, **loss_kwargs)
-        del pred
+  def _non_pp_forward_backward_microbatch(
+      self,
+      *,
+      inputs: torch.Tensor | tuple[torch.Tensor, ...],
+      labels: torch.Tensor | tuple[torch.Tensor, ...],
+      model_kwargs: dict[str, Any],
+      loss_kwargs: dict[str, Any],
+  ) -> torch.Tensor:
+    if not self._materialize_forward_before_backward:
+      return super()._non_pp_forward_backward_microbatch(
+          inputs=inputs,
+          labels=labels,
+          model_kwargs=model_kwargs,
+          loss_kwargs=loss_kwargs,
+      )
 
-        # Materialize the forward graph without waiting for execution to
-        # complete. This splits the deferred-op graph so the backward pass
-        # compiles as a separate (smaller) XLA program. Autograd state is
-        # unaffected — loss.backward() can still propagate gradients.
-        synchronize(loss, wait=False)
+    # Materialize forward/backward separately for the regular TPUTrainer:
+    # The forward pass and loss computation are materialized as one XLA graph,
+    # and the backward pass is compiled separately. This reduces peak
+    # compilation time vs. one monolithic forward+backward graph.
+    from torch_tpu._internal.sync import synchronize  # pylint: disable=g-import-not-at-top
 
+    assert len(self.model_parts) == 1
+    with dist_utils.get_spmd_context(
+        parallelism_context=self.parallelism_context,
+        spmd_typechecking=self.config.debug.spmd_typechecking,
+    ):
+      pred = self.model_parts[0](inputs, **model_kwargs)
+      loss, self.loss_metrics = self.loss_fn(
+          pred,
+          labels,  # pyrefly: ignore[bad-argument-type]
+          **loss_kwargs,
+      )
+      del pred
+
+      # Materialize the forward graph without waiting for execution to
+      # complete. This splits the deferred-op graph so the backward pass
+      # compiles as a separate (smaller) XLA program. Autograd state is
+      # unaffected — loss.backward() can still propagate gradients.
+      synchronize(loss, wait=False)
+
+      with spmd.no_typecheck():
         loss.backward()
+    return loss
 
-      return loss
+
+class TPUTrainer(torchtitan.trainer.Trainer):
+  """Trainer subclass with TPU-specific optimizations.
+
+  The training loop is upstream's; the TPU behaviors live in
+  :class:`TpuTrainingEngine`.
+  """
+
+  engine_cls = TpuTrainingEngine
+  engine: TpuTrainingEngine
+
+  def __init__(self, job_config: Configurable.Config):
+    if isinstance(job_config, tpu_job_config_module.TPUTrainerConfig):
+      # The engine builds `loss_fn` from `job_config.loss` (and, under
+      # pipeline parallelism, binds it into the PP schedule), so fill
+      # `global_vocab_size` from the final model config first.
+      from torchtitan.experiments.tpu.components.loss import set_global_vocab_size  # pylint: disable=g-import-not-at-top
+
+      if job_config.model is not None:
+        set_global_vocab_size(job_config.loss, job_config.model)
+        # Recipes may set training.max_context_length or the model after
+        # construction, past the config's own alignment.
+        tpu_job_config_module.align_model_context_length(job_config)
+    model_config = getattr(job_config, "model", None)
+    if model_config is not None:
+      # The eager (non-scan) step runs the SwiGLU gate/up projections as two
+      # GEMMs, over a [2F, D] w13 that FSDP shards on dim 0 unless tensor
+      # parallelism needs upstream's stacked [2, F, D]; see
+      # TpuPackedFeedForward and TpuTwoProjFeedForward.
+      from torchtitan.experiments.tpu.components.ffn import TpuTwoProjFeedForwardConverter  # pylint: disable=g-import-not-at-top
+
+      parallelism = getattr(job_config, "parallelism", None)
+      tp_degree = (
+          parallelism.tensor_parallel_degree if parallelism is not None else 1
+      )
+      job_config.model = (
+          TpuTwoProjFeedForwardConverter.Config(packed=tp_degree <= 1)
+          .build()
+          .convert(model_config)
+      )
+    with mtc_dcp.defer_checkpointer_if_mtc(job_config) as mtc_enabled:
+      super().__init__(job_config)
+    if mtc_enabled:
+      mtc_dcp.build_trainer_mtc_checkpointer(self)
+
+  def train_step(self, data_iterator):
+    with training_step_marker(self.engine.num_completed_steps + 1):
+      return super().train_step(data_iterator)
+
+
+def _with_tpu_model_patches(
+    trainer_cls: type[torchtitan.trainer.Trainer],
+) -> type[torchtitan.trainer.Trainer]:
+  """Returns ``trainer_cls`` with the TPU model patches applied before parallelize.
+
+  For trainers that keep their own engine (FluxTrainer): the engine is
+  subclassed to install ``workarounds.apply_patches`` on the built model, as
+  ``TpuTrainingEngine`` does, and nothing else changes.
+  """
+
+  class _PatchedEngine(trainer_cls.engine_cls):
+
+    def _build_model(self) -> BaseModel:
+      model = super()._build_model()
+      install_tpu_parallelize(model, self.config)
+      return model
+
+  _PatchedEngine.__name__ = f"Tpu{trainer_cls.engine_cls.__name__}"
+  return type(trainer_cls.__name__, (trainer_cls,), {"engine_cls": _PatchedEngine})
 
 
 def _apply_flux_img_size(
@@ -182,29 +336,6 @@ def _apply_flux_img_size(
   )
 
 
-def _fit_rope_to_context(model_config: Any, max_context_length: int) -> None:
-  """Sizes every RoPE cache to `max_context_length` (pre-d771abb0 behaviour).
-
-  Upstream d771abb0 dropped the resize from `Decoder.Config.update_from_config`
-  and expects callers to pass `seq_len=` to `model_registry`; the TPU configs do
-  not, so caches were built for the flavor's full context (e.g. 131072 for
-  llama3), which ran llama3-70b on tpu7x-2x2x4 out of program HBM.
-  """
-  import dataclasses  # pylint: disable=g-import-not-at-top
-  from torchtitan.models.common.rope import RoPE  # pylint: disable=g-import-not-at-top
-
-  if model_config is None or max_context_length <= 0:
-    return
-  for _, rope, parent, attr in model_config.traverse(RoPE.Config):
-    if parent is None or rope.max_context_length <= max_context_length:
-      continue
-    new_rope = dataclasses.replace(rope, max_context_length=max_context_length)
-    if isinstance(parent, list):
-      parent[attr] = new_rope
-    else:
-      setattr(parent, attr, new_rope)
-
-
 def start_trainer(
     train_config: tpu_job_config_module.TPUTrainerConfig
     | TpuGraphTrainer.Config,
@@ -217,10 +348,11 @@ def start_trainer(
   from torchtitan.experiments.tpu.distributed import cloud_distributed_utils  # pylint: disable=g-import-not-at-top
   from torchtitan.experiments.tpu import workarounds  # pylint: disable=g-import-not-at-top
 
-  workarounds.raise_dynamo_recompile_limits(train_config.model_spec.model)
+  tpu_job_config_module.validate_compile_components(train_config.compile)
+  workarounds.raise_dynamo_recompile_limits(train_config.model)
   profiler_workaround.init(train_config)
 
-  # Reject a replicate degree that would straddle DCN, before ParallelDims is
+  # Reject a replicate degree that would straddle DCN, before ParallelismContext is
   # built from this config. No-op on a single slice.
   cloud_distributed_utils.maybe_validate_multislice_parallelism(
       train_config.parallelism
@@ -230,21 +362,48 @@ def start_trainer(
     workarounds.disable_pinned_host_memory()
 
   trainer: torchtitan.trainer.Trainer | None = None
-  model_spec = train_config.model_spec
-  assert model_spec is not None
-  model_name = model_spec.name
-  if model_name != "flux":
-    _fit_rope_to_context(
-        model_spec.model, train_config.training.max_context_length
-    )
+  model_cfg = train_config.model
+  assert model_cfg is not None
+  from torchtitan.models.flux import FluxModel  # pylint: disable=g-import-not-at-top
+
+  is_flux = isinstance(model_cfg, FluxModel.Config)
+  if not is_flux:
+    # Also run from BaseTPUTrainerConfig.__post_init__; repeated here for
+    # configs built outside the TPU config classes.
+    tpu_job_config_module.align_model_context_length(train_config)
   is_graph_trainer = isinstance(train_config, TpuGraphTrainer.Config)
-  if model_name == "flux":
+  goodput_config = (
+      getattr(train_config, "goodput", None) or goodput.GoodputConfig()
+  )
+  if is_graph_trainer:
+    goodput.initialize(goodput_config)
+    goodput.record_start(goodput.GoodputEvent.JOB)
+  else:
+    # TODO: b/577216307 - instrument TPUTrainer (and FluxTrainer) too, once the
+    # ml-goodput-measurement upgrade lands; until then only TpuGraphTrainer
+    # has the goodput recording hooks.
+    if (
+        goodput_config.enable_goodput_recording
+        or goodput_config.enable_goodput_monitoring
+    ):
+      logger.warning(
+          "Goodput is only supported with TpuGraphTrainer (graph-trainer"
+          " configs); goodput is disabled."
+      )
+    goodput_config = dataclasses.replace(
+        goodput_config,
+        enable_goodput_recording=False,
+        enable_goodput_monitoring=False,
+    )
+  if is_flux:
     # FluxTrainer owns a separate train_step and bypasses the TPU integration.
     if train_config.compile.compile_grad_norm:
       raise ValueError("compile.compile_grad_norm does not support FluxTrainer")
+    if train_config.mtc.enable:
+      raise ValueError("Multi-Tier Checkpointing does not support FluxTrainer")
     from torchtitan.models.flux.trainer import FluxTrainer
     _apply_flux_img_size(train_config)
-    trainer_cls = FluxTrainer
+    trainer_cls = _with_tpu_model_patches(FluxTrainer)
   elif is_graph_trainer:
     trainer_cls = TpuGraphTrainer
   else:
@@ -275,84 +434,78 @@ def start_trainer(
         f"Setting default seed {train_config.debug.seed} to avoid hang on TPU"
     )
 
-  # Apply TPU-specific workarounds before model parallelization
-  # Moved from deprecated args.py files
-  orig_parallelize = model_spec.parallelize_fn
-
-  def patched_parallelize(model, *args, **kwargs):
-    from torchtitan.experiments.tpu import workarounds
-
-    workarounds.apply_patches(model, train_config)
-    if isinstance(train_config, tpu_job_config_module.TPUTrainerConfig):
-      if model_spec.name in (
-          "llama3",
-          "muse_glimmer",
-          "qwen3",
-          "qwen3_5",
-          "gemma4",
-      ):
-        kwargs["tpu_compile_mode"] = train_config.compile.mode
-    return orig_parallelize(model, *args, **kwargs)
-
-  if not is_graph_trainer:
-    model_spec.parallelize_fn = patched_parallelize
-
-  try:
-    with contextlib.ExitStack() as stack:
-      torchtitan.train._maybe_enable_min_cost_redistribute(  # pylint: disable=protected-access
-          stack,
-          train_config.parallelism,
-      )
-      # TODO: Make TPUTrainerConfig owned by TPUTrainer so all TPU trainer
-      # variants can use the upstream-native ``config.build()`` construction
-      # path.
-      trainer = trainer_cls(train_config)
-      # Asked of the built model rather than wrapped around `parallelize_fn`:
-      # graph-trainer recipes already carry their graph-specific model spec and
-      # parallelize_fn, so the regular trainer wrapper above is not installed.
-      for part in trainer.model_parts:
-        check_scan_was_applied(
-            part,
-            use_scan_layers=(
-                train_config.compile.use_scan_layers
-                if is_graph_trainer
-                else False
+  with contextlib.ExitStack() as stack:
+    # Started before the trainer touches the TPU; stopped (with a final
+    # flush) last, after the recorder flush registered just below.
+    stack.enter_context(
+        goodput.maybe_monitor_goodput(
+            config=goodput_config,
+            # Default to a subfolder of TorchTitan's metrics folder:
+            # i.e. <dump_folder>/<save_tb_folder>/goodput.
+            default_tensorboard_dir=os.path.join(
+                train_config.dump_folder, train_config.metrics.save_tb_folder
             ),
         )
-      train_config.maybe_log()
+    )
+    stack.callback(goodput.shutdown)
+    torchtitan.train._maybe_enable_min_cost_redistribute(  # pylint: disable=protected-access
+        stack,
+        train_config.parallelism,
+    )
+    # TODO: Make TPUTrainerConfig owned by TPUTrainer so all TPU trainer
+    # variants can use the upstream-native ``config.build()`` construction
+    # path.
+    trainer = trainer_cls(train_config)
+    if is_graph_trainer:
+      from torchtitan.experiments.tpu.graph_trainer.mlir_passes import post_sched_pass  # pylint: disable=g-import-not-at-top
+      post_sched_pass.maybe_register(train_config.compile, trainer)
+    # Close the trainer when the stack unwinds, on success or failure. That
+    # is before goodput.shutdown(), so the checkpointer's close can still
+    # record a pending staging wait.
+    stack.callback(trainer.close)
+    # Asked of the built model rather than checked inside `parallelize`:
+    # graph-trainer models own their graph-specific `parallelize`, which the
+    # regular trainer's family wrappers do not run.
+    for part in trainer.engine.model_parts:
+      check_scan_was_applied(
+          part,
+          use_scan_layers=(
+              train_config.compile.use_scan_layers
+              if is_graph_trainer
+              else False
+          ),
+      )
+    train_config.maybe_log()
 
-      if train_config.checkpoint.create_seed_checkpoint:
-        assert int(os.environ["WORLD_SIZE"]) == 1, (
-            "Must create seed checkpoint using a single device, to disable"
-            " sharding."
+    if train_config.create_seed_checkpoint:
+      assert int(os.environ["WORLD_SIZE"]) == 1, (
+          "Must create seed checkpoint using a single device, to disable"
+          " sharding."
+      )
+      assert (
+          train_config.checkpointer is not None
+      ), "Must configure checkpointer when creating a seed checkpoint."
+      trainer.engine.save_checkpoint(last_step=True)
+      logger.info("Created seed checkpoint")
+    else:
+      if rank == 0:
+        logger.info(
+            "Training with config: %s",
+            json.dumps(train_config.to_dict(), indent=2),
         )
-        assert (
-            train_config.checkpoint.enable
-        ), "Must enable checkpointing when creating a seed checkpoint."
-        trainer.checkpointer.save(curr_step=0, last_step=True)
-        logger.info("Created seed checkpoint")
-      else:
-        if rank == 0:
-          logger.info(
-              "Training with config: %s",
-              json.dumps(train_config.to_dict(), indent=2),
-          )
-        # TT-UNFLATTEN-SHIM:
-        from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
-        # Upstream d771abb0 renamed training.seq_len ->
-        # training.max_context_length.
-        with set_unflatten_seq_len(train_config.training.max_context_length):
-          trainer.train()
-  except Exception:
-    if trainer:
-      trainer.close()
-    raise
-  else:
-    trainer.close()
-    if torch.distributed.is_initialized():
-      torch.distributed.barrier()
-      torch.distributed.destroy_process_group()
-    logger.info("Process group destroyed")
+      # TT-UNFLATTEN-SHIM:
+      from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
+      # Upstream d771abb0 renamed training.seq_len ->
+      # training.max_context_length.
+      with set_unflatten_seq_len(train_config.training.max_context_length):
+        trainer.train()
+      # Only a run that finished training ends the goodput job; a crash or
+      # preemption leaves it open so a restart resumes the same job.
+      goodput.record_end(goodput.GoodputEvent.JOB)
+  if torch.distributed.is_initialized():
+    torch.distributed.barrier()
+    torch.distributed.destroy_process_group()
+  logger.info("Process group destroyed")
 
 
 if __name__ == "__main__":

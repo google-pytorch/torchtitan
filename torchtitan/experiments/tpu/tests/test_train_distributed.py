@@ -496,6 +496,27 @@ class TrainDistributedTest(
               "--training.num_tokens_per_microbatch_per_dp_rank=1024",
           ],
       ),
+      # Exercises parallelize_muse_glimmer's per-layer apply_compile path
+      # (compile.enable=True, components=["model"], mode="layer").
+      dict(
+          testcase_name="muse_glimmer_simplefsdp_compile",
+          module="torchtitan.experiments.tpu.muse_glimmer",
+          config="muse_glimmer_debugmodel",
+          data_parallel_shard_degree=-1,
+          tensor_parallel_degree=1,
+          enable_compile=True,
+          args=[
+              "--parallelism.use_simple_fsdp",
+              "--compile.components",
+              "model",
+              "--training.max_context_length=256",
+              "--training.num_tokens_per_microbatch_per_dp_rank=1024",
+          ],
+          skip_devices=[
+              device_type.AcceleratorDeviceType.CPU,
+              device_type.AcceleratorDeviceType.CUDA,
+          ],
+      ),
       # Splash / tokamax on the sliding-window (LocalMask) and global layers.
       # Context 512 (one 512 splash block) is 4x the 128-token window, and the
       # packed C4 batches exercise document masking.
@@ -567,6 +588,27 @@ class TrainDistributedTest(
               "--training.num_tokens_per_microbatch_per_dp_rank=1024",
           ],
       ),
+      # The same 2-D (dp_shard, tp) mesh over the topology-ordered rank
+      # permutation. FSDP2 + spmd_types typecheck the storage and fwd/bwd
+      # meshes, which failed on every multi-axis mesh (b/587033846). TPU only:
+      # the flag is a no-op without torch.tpu.topology_aware_mesh.
+      dict(
+          testcase_name="muse_glimmer_fsdp_tp2_topo_mesh",
+          module="torchtitan.experiments.tpu.muse_glimmer",
+          config="muse_glimmer_debugmodel",
+          data_parallel_shard_degree=None,
+          tensor_parallel_degree=2,
+          args=[
+              "--parallelism.no-use_simple_fsdp",
+              "--parallelism.enable_tpu_topo_mesh",
+              "--training.max_context_length=256",
+              "--training.num_tokens_per_microbatch_per_dp_rank=1024",
+          ],
+          skip_devices=[
+              device_type.AcceleratorDeviceType.CPU,
+              device_type.AcceleratorDeviceType.CUDA,
+          ],
+      ),
       # qwen3_5 (hybrid GatedDeltaNet + Attention, Dense and MoE).
       dict(
           testcase_name="qwen3_5_fsdp",
@@ -592,6 +634,22 @@ class TrainDistributedTest(
           tensor_parallel_degree=1,
           args=["--parallelism.use_simple_fsdp"],
       ),
+      dict(
+          testcase_name="qwen3_5_moe_ep2_simplefsdp",
+          module="torchtitan.experiments.tpu.qwen3_5",
+          config="qwen35_moe_debugmodel",
+          data_parallel_shard_degree=-1,
+          tensor_parallel_degree=1,
+          args=[
+              "--parallelism.use_simple_fsdp",
+              "--parallelism.expert_parallel_degree=2",
+              "--compile.no-compile_grad_norm",
+          ],
+          skip_devices=[
+              device_type.AcceleratorDeviceType.CPU,
+              device_type.AcceleratorDeviceType.CUDA,
+          ],
+      ),
       # The routed experts of qwen35_moe_35b: Pallas paired grouped matmuls on
       # kernel-native weights and the fused route-score backward, which needs
       # bf16 expert outputs (as in the recipe).
@@ -602,6 +660,25 @@ class TrainDistributedTest(
           data_parallel_shard_degree=-1,
           tensor_parallel_degree=1,
           args=["--training.mixed_precision_param=bfloat16"],
+          skip_devices=[
+              device_type.AcceleratorDeviceType.CPU,
+              device_type.AcceleratorDeviceType.CUDA,
+          ],
+      ),
+      # The same routed experts at EP=2 on the ragged all-to-all transport. The
+      # paired kernel is off under EP, so this runs the unpaired Pallas kernels.
+      dict(
+          testcase_name="qwen3_5_moe_ep2_tpu_moe_kernels",
+          module="torchtitan.experiments.tpu.qwen3_5",
+          config="qwen35_moe_debugmodel_tpu_moe_kernels",
+          data_parallel_shard_degree=-1,
+          tensor_parallel_degree=1,
+          args=[
+              "--training.mixed_precision_param=bfloat16",
+              "--parallelism.expert_parallel_degree=2",
+              "--optimizer.implementation=fused",
+              "--compile.no-compile_grad_norm",
+          ],
           skip_devices=[
               device_type.AcceleratorDeviceType.CPU,
               device_type.AcceleratorDeviceType.CUDA,
@@ -629,6 +706,89 @@ class TrainDistributedTest(
               "--parallelism.use_simple_fsdp",
               "--training.max_context_length=256",
               "--training.num_tokens_per_microbatch_per_dp_rank=1024",
+          ],
+          skip_devices=[
+              device_type.AcceleratorDeviceType.CPU,
+              device_type.AcceleratorDeviceType.CUDA,
+          ],
+      ),
+      # qwen3_5 CP: CP full attention + head-parallel GatedDeltaNet. The debug
+      # models have 2 GatedDeltaNet key heads, so cp=2. Eager runs on CPU
+      # only: eager TPU CP with dp_shard > 1 can get non-finite gradients on
+      # the current torch_tpu build (see test_train_minimal_distributed); TPU
+      # runs the compiled Splash variants below.
+      dict(
+          testcase_name="qwen3_5_cp2_all_gather",
+          module="torchtitan.experiments.tpu.qwen3_5",
+          config="qwen35_debugmodel_allgather_cp2",
+          data_parallel_shard_degree=None,
+          tensor_parallel_degree=1,
+          context_parallel_degree=2,
+          skip_devices=[device_type.AcceleratorDeviceType.TPU],
+      ),
+      dict(
+          testcase_name="qwen3_5_cp2_ulysses",
+          module="torchtitan.experiments.tpu.qwen3_5",
+          config="qwen35_debugmodel_ulysses_cp2",
+          data_parallel_shard_degree=None,
+          tensor_parallel_degree=1,
+          context_parallel_degree=2,
+          skip_devices=[device_type.AcceleratorDeviceType.TPU],
+      ),
+      dict(
+          testcase_name="qwen3_5_cp2_ulysses_allgather_reducescatter",
+          module="torchtitan.experiments.tpu.qwen3_5",
+          config="qwen35_debugmodel_ulysses_cp2_agrs",
+          data_parallel_shard_degree=None,
+          tensor_parallel_degree=1,
+          context_parallel_degree=2,
+          # The eager collectives under strict SPMD type checking.
+          args=["--debug.spmd_typechecking"],
+          skip_devices=[device_type.AcceleratorDeviceType.TPU],
+      ),
+      # FSDP2 over the flattened (dp_shard, cp) mesh instead of SimpleFSDP.
+      dict(
+          testcase_name="qwen3_5_fsdp_cp2_all_gather",
+          module="torchtitan.experiments.tpu.qwen3_5",
+          config="qwen35_debugmodel_allgather_cp2",
+          data_parallel_shard_degree=None,
+          tensor_parallel_degree=1,
+          context_parallel_degree=2,
+          args=["--parallelism.no-use_simple_fsdp"],
+          skip_devices=[device_type.AcceleratorDeviceType.TPU],
+      ),
+      dict(
+          testcase_name="qwen3_5_moe_cp2_all_gather_splash",
+          module="torchtitan.experiments.tpu.qwen3_5",
+          config="qwen35_moe_debugmodel_allgather_cp2",
+          data_parallel_shard_degree=None,
+          tensor_parallel_degree=1,
+          context_parallel_degree=2,
+          enable_compile=True,
+          args=[
+              "--splash_attention_kernel.use_splash_attention_kernel",
+              # 128 tokens per CP rank, the shortest the Splash kernel takes.
+              "--training.max_context_length=256",
+              "--training.num_tokens_per_microbatch_per_dp_rank=512",
+          ],
+          skip_devices=[
+              device_type.AcceleratorDeviceType.CPU,
+              device_type.AcceleratorDeviceType.CUDA,
+          ],
+      ),
+      dict(
+          testcase_name="qwen3_5_moe_cp2_ulysses_splash",
+          module="torchtitan.experiments.tpu.qwen3_5",
+          config="qwen35_moe_debugmodel_ulysses_cp2",
+          data_parallel_shard_degree=None,
+          tensor_parallel_degree=1,
+          context_parallel_degree=2,
+          enable_compile=True,
+          args=[
+              "--splash_attention_kernel.use_splash_attention_kernel",
+              # 128 tokens per CP rank, the shortest the Splash kernel takes.
+              "--training.max_context_length=256",
+              "--training.num_tokens_per_microbatch_per_dp_rank=512",
           ],
           skip_devices=[
               device_type.AcceleratorDeviceType.CPU,
@@ -679,12 +839,14 @@ class TrainDistributedTest(
     combined_args = default_args + args
 
     if checkpoint_enabled:
+      # `<config>_checkpoint` carries a non-None checkpointer; upstream keeps a
+      # `None` default off the CLI, so the recipe has to turn it on.
       test_tmp_dir = tempfile.mkdtemp()
       self.addCleanup(shutil.rmtree, test_tmp_dir, ignore_errors=True)
       combined_args.extend([
-          "--checkpoint.enable",
-          "--checkpoint.interval=2",
-          f"--checkpoint.folder={os.path.join(test_tmp_dir, 'checkpoint')}",
+          f"--config={config}_checkpoint",
+          "--checkpointer.interval=2",
+          f"--checkpointer.folder={os.path.join(test_tmp_dir, 'checkpoint')}",
       ])
 
     self._test_train_distributed(

@@ -15,7 +15,7 @@ import torch.multiprocessing as mp
 from absl.testing import absltest
 from torch.distributed.tensor import Replicate, Shard, distribute_tensor
 
-from torchtitan.config import ParallelismConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.experiments.tpu.components import grad_norm
 from torchtitan.experiments.tpu.distributed import distributed
@@ -29,29 +29,44 @@ from torchtitan.experiments.tpu.qwen3.config_registry import (
   qwen3_moe_30b_fsdp_only_full_ac_benchmark,
   reg_trainer_qwen3_8b,
 )
-from torchtitan.experiments.tpu.train import TPUTrainer
+from torchtitan.experiments.tpu.train import TpuTrainingEngine
 from torchtitan.experiments.tpu.tpu_job_config import (
   TPUTrainerConfig,
   TpuTrainerCompileConfig,
 )
-from torchtitan.models.llama3.config_registry import model_registry
+from torchtitan.models.llama3 import build_model_config as model_registry
 
 
 class CompiledGradNormUnitTest(absltest.TestCase):
-  def test_both_tpu_trainers_use_shared_compiled_norm(self) -> None:
+  def test_both_tpu_engines_use_shared_compiled_norm(self) -> None:
     model = torch.nn.Linear(2, 1, bias=False)
     expected = torch.tensor(2.0)
-    for trainer_cls in (TPUTrainer, tpu_graph_trainer.TpuGraphTrainer):
-      with self.subTest(trainer=trainer_cls.__name__):
+    for engine_cls in (
+        TpuTrainingEngine,
+        tpu_graph_trainer.TpuGraphTrainingEngine,
+    ):
+      with self.subTest(engine=engine_cls.__name__):
         compiled_norm = mock.Mock()
         compiled_norm.clip_grad_norm_.return_value = expected
-        trainer = SimpleNamespace(
-            _compiled_grad_norm=compiled_norm,
-            model_parts=[model],
-            config=SimpleNamespace(training=SimpleNamespace(max_norm=1.0)),
+        fake_optim = SimpleNamespace(
+            parameters=list(model.parameters()),
+            config=SimpleNamespace(max_norm=1.0),
+        )
+        engine = object.__new__(engine_cls)
+        engine._is_tpu_config = False
+        engine._compiled_grad_norm = compiled_norm
+        engine._optimizer_in_graph = False
+        engine._optimizer_separate_graph = False
+        engine.model_parts = [model]
+        engine.parallelism_context = mock.sentinel.parallelism_context
+        engine.pp_has_last_stage = True
+        engine.config = SimpleNamespace(
+            optim=SimpleNamespace(build=lambda **kwargs: fake_optim),
+            training=SimpleNamespace(steps=1),
         )
 
-        actual = trainer_cls._clip_grad_norm(trainer)
+        engine._initialize_optim()
+        actual = engine.optim.clip_grad_norm()
 
         self.assertIs(actual, expected)
         compiled_norm.clip_grad_norm_.assert_called_once_with(
@@ -76,10 +91,8 @@ class CompiledGradNormUnitTest(absltest.TestCase):
       with self.subTest(parallelism=parallelism), self.assertRaisesRegex(
           ValueError, message
       ):
-        # Upstream d771abb0 made `model_spec` required; the topology checks
-        # under test do not look at it.
         TPUTrainerConfig(
-            model_spec=model_registry("debugmodel", attn_backend="sdpa"),
+            model=model_registry("debugmodel", attn_backend="sdpa"),
             parallelism=ParallelismConfig(**parallelism),
             compile=TpuTrainerCompileConfig(compile_grad_norm=True),
         )

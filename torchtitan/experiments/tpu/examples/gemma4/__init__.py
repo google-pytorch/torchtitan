@@ -4,30 +4,36 @@ from functools import partial
 
 import torch.nn as nn
 
-from torchtitan.components.optimizer import register_moe_load_balancing_hook
-from torchtitan.distributed.pipeline_parallel import pipeline_llm
 from torchtitan.experiments.tpu.examples.gemma4.infra.parallelize import (
     parallelize_gemma4,
 )
 from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
-from torchtitan.models.common.attention import (
-    FusedQKVLinear,
-    QKVLinear,
-)
+from torchtitan.models.common.activation import Softmax
+from torchtitan.models.common.attention import QKVLinear
 from torchtitan.models.common.config_utils import (
+    fused_gate_up_param_init,
+    fused_qkv_param_init,
     get_attention_config,
-    make_token_dispatcher_config,
 )
-from torchtitan.models.common.linear import Linear, RouterGateLinear
+from torchtitan.models.common.linear import (
+    ColumnParallelLinear,
+    Linear,
+    RouterGateLinear,
+    RowParallelLinear,
+)
 from torchtitan.models.common.moe import MoELoadBalanceAuxLoss, RoutedExperts
 from torchtitan.models.common.nn_modules import RMSNorm
+from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
 from torchtitan.models.common.param_init import skip_param_init
 from torchtitan.models.muse_glimmer.model import SoftCappedLinear
-from torchtitan.models.utils import validate_converter_order
-from torchtitan.protocols.model import ModelConfigConverter
-from torchtitan.protocols.model_spec import ModelSpec
+from torchtitan.config.transform import (
+    ModelConfigConverter,
+    validate_converter_compatibility,
+)
 
 from .model import (
+    QKVLinearKeqV,
+    fused_qk_param_init,
     Gemma4Attention,
     Gemma4Embedding,
     Gemma4FeedForward,
@@ -36,12 +42,12 @@ from .model import (
     Gemma4RoPE,
     Gemma4Router,
     Gemma4TransformerBlock,
-    QKVLinearKeqV,
 )
 from .sharding import set_gemma4_sharding_config
 from .state_dict_adapter import Gemma4StateDictAdapter
 
 __all__ = [
+    "QKVLinearKeqV",
     "Gemma4Attention",
     "Gemma4Embedding",
     "Gemma4FeedForward",
@@ -51,7 +57,6 @@ __all__ = [
     "Gemma4Router",
     "Gemma4StateDictAdapter",
     "Gemma4TransformerBlock",
-    "QKVLinearKeqV",
     "parallelize_gemma4",
     "gemma4_configs",
     "model_registry",
@@ -114,6 +119,12 @@ def _make_moe_config(
     load_balance_coeff: float | None = None,
     aux_loss_coeff: float = 0.0,
 ) -> Gemma4MoE.Config:
+    if comm_backend != "standard" or non_blocking_capacity_factor is not None:
+        raise ValueError(
+            "Gemma4 on TPU only supports the standard all-to-all token "
+            "dispatcher (upstream #4908 made DeepEP/HybridEP a config "
+            "transform)."
+        )
     return Gemma4MoE.Config(
         num_experts=num_experts,
         load_balance_coeff=load_balance_coeff,
@@ -122,7 +133,7 @@ def _make_moe_config(
             dim=dim,
             num_experts=num_experts,
             top_k=top_k,
-            score_func="softmax",
+            score_func=Softmax.Config(),
             route_norm=True,
             aux_loss=MoELoadBalanceAuxLoss.Config(
                 type="sequence_wise",
@@ -151,12 +162,13 @@ def _make_moe_config(
                 num_experts=num_experts,
                 param_init=param_init["experts"],
             ),
-            token_dispatcher=make_token_dispatcher_config(
+            # Upstream #4908 made the dispatcher backend a model config
+            # transform (``torchtitan.config.transform.token_dispatcher``) and
+            # removed ``make_token_dispatcher_config``; the TPU lane only runs
+            # the all-to-all dispatcher.
+            token_dispatcher=AllToAllTokenDispatcher.Config(
                 num_experts=num_experts,
                 top_k=top_k,
-                comm_backend=comm_backend,
-                non_blocking_capacity_factor=non_blocking_capacity_factor,
-                hidden_dim=dim,
             ),
         ),
     )
@@ -186,7 +198,6 @@ def _build_gemma4_layers(
     load_balance_coeff: float | None = None,
     aux_loss_coeff: float = 0.0,
     attn_backend: str = "sdpa",
-    use_fused_qkv: bool = False,
     comm_backend: str = "standard",
     non_blocking_capacity_factor: float | None = None,
 ) -> list[Gemma4TransformerBlock.Config]:
@@ -204,46 +215,33 @@ def _build_gemma4_layers(
             global_partial_rotary_factor if is_global else 1.0
         )
 
+        # Fused QKV: one wqkv Linear per layer, split along R in forward.
+        # Global K=V layers project only Q and K (R = heads_per_kv + 1); all
+        # other layers project Q, K and V (R = heads_per_kv + 2). The fused
+        # weight is initialized slice-wise, so it matches separate wq/wk/wv.
         if layer_use_k_eq_v:
-            qkv_linear_cfg = QKVLinearKeqV.Config(
-                head_dim=layer_head_dim,
-                wq=Linear.Config(
-                    in_features=dim,
-                    out_features=n_heads * layer_head_dim,
-                    param_init=p["linear_in"],
-                ),
-                wkv=Linear.Config(
-                    in_features=dim,
-                    out_features=layer_n_kv_heads * layer_head_dim,
-                    param_init=p["linear_in"],
-                ),
-            )
-        elif use_fused_qkv:
-            r_dim = n_heads // layer_n_kv_heads + 2
-            qkv_linear_cfg = FusedQKVLinear.Config(
-                n_heads=n_heads,
-                n_kv_heads=layer_n_kv_heads,
-                head_dim=layer_head_dim,
-                wqkv=Linear.Config(
-                    in_features=dim,
-                    out_features=layer_n_kv_heads * r_dim * layer_head_dim,
-                    param_init=p["linear_in"],
-                ),
-            )
+            qkv_linear_cls = QKVLinearKeqV
+            qkv_out_features = (n_heads + layer_n_kv_heads) * layer_head_dim
+            qkv_param_init = fused_qk_param_init
         else:
-            qkv_linear_cfg = QKVLinear.Config(
-                head_dim=layer_head_dim,
-                wq=Linear.Config(
-                    in_features=dim,
-                    out_features=n_heads * layer_head_dim,
-                    param_init=p["linear_in"],
+            qkv_linear_cls = QKVLinear
+            qkv_out_features = (n_heads + 2 * layer_n_kv_heads) * layer_head_dim
+            qkv_param_init = fused_qkv_param_init
+        qkv_linear_cfg = qkv_linear_cls.Config(
+            n_heads=n_heads,
+            n_kv_heads=layer_n_kv_heads,
+            head_dim=layer_head_dim,
+            wqkv=ColumnParallelLinear.Config(
+                in_features=dim,
+                out_features=qkv_out_features,
+                param_init=qkv_param_init(
+                    p["linear_in"],
+                    n_heads=n_heads,
+                    n_kv_heads=layer_n_kv_heads,
+                    head_dim=layer_head_dim,
                 ),
-                wkv=Linear.Config(
-                    in_features=dim,
-                    out_features=layer_n_kv_heads * layer_head_dim,
-                    param_init=p["linear_in"],
-                ),
-            )
+            ),
+        )
 
         norm_cfg = _gemma4_norm(dim, eps=norm_eps)
         layers.append(
@@ -267,7 +265,7 @@ def _build_gemma4_layers(
                         eps=norm_eps,
                         elementwise_affine=False,
                     ),
-                    wo=Linear.Config(
+                    wo=RowParallelLinear.Config(
                         in_features=n_heads * layer_head_dim,
                         out_features=dim,
                         param_init=p["linear_out"],
@@ -282,19 +280,19 @@ def _build_gemma4_layers(
                     ),
                 ),
                 feed_forward=Gemma4FeedForward.Config(
-                    w1=Linear.Config(
+                    w13=ColumnParallelLinear.Config(
                         in_features=dim,
                         out_features=hidden_dim,
-                        param_init=p["linear_in"],
+                        num_linears=2,
+                        # Gate (w1) and up (w3) slices keep their separate
+                        # initializers inside the fused parameter.
+                        param_init=fused_gate_up_param_init(
+                            p["linear_in"], p["linear_out"]
+                        ),
                     ),
-                    w2=Linear.Config(
+                    w2=RowParallelLinear.Config(
                         in_features=hidden_dim,
                         out_features=dim,
-                        param_init=p["linear_out"],
-                    ),
-                    w3=Linear.Config(
-                        in_features=dim,
-                        out_features=hidden_dim,
                         param_init=p["linear_out"],
                     ),
                 ),
@@ -540,7 +538,6 @@ def _set_weight_tying(config: Gemma4Model.Config, enable: bool) -> None:
 def _build_flavor_config(
     flavor: str,
     attn_backend: str = "sdpa",
-    use_fused_qkv: bool = False,
     moe_comm_backend: str = "standard",
     non_blocking_capacity_factor: float | None = None,
     enable_sp: bool = True,
@@ -557,10 +554,7 @@ def _build_flavor_config(
     else:
         factory = _gemma4_factories[flavor]
         layers_partial = factory.keywords["layers"]
-        extra_kw: dict = {
-            "attn_backend": attn_backend,
-            "use_fused_qkv": use_fused_qkv,
-        }
+        extra_kw: dict = {"attn_backend": attn_backend}
         if layers_partial.keywords.get("moe_enabled", False):
             extra_kw["comm_backend"] = moe_comm_backend
             extra_kw["non_blocking_capacity_factor"] = (
@@ -574,7 +568,7 @@ def _build_flavor_config(
     )
 
     if converters is not None:
-        validate_converter_order(converters)
+        validate_converter_compatibility(converters)
         for c in converters:
             config = c.build().convert(config)
     return config
@@ -593,18 +587,16 @@ gemma4_configs = {
 def model_registry(
     flavor: str,
     attn_backend: str = "sdpa",
-    use_fused_qkv: bool = False,
     moe_comm_backend: str = "standard",
     non_blocking_capacity_factor: float | None = None,
     enable_sp: bool = True,
     enable_ep: bool = False,
     converters: list[ModelConfigConverter.Config] | None = None,
     enable_weight_tying: bool = True,
-) -> ModelSpec:
+) -> Gemma4Model.Config:
     config = _build_flavor_config(
         flavor,
         attn_backend=attn_backend,
-        use_fused_qkv=use_fused_qkv,
         moe_comm_backend=moe_comm_backend,
         non_blocking_capacity_factor=non_blocking_capacity_factor,
         enable_sp=enable_sp,
@@ -613,13 +605,5 @@ def model_registry(
         enable_weight_tying=enable_weight_tying,
     )
     assert config.layers[0].attention.rope is not None
-    return ModelSpec(
-        name="gemma4",
-        flavor=flavor,
-        model=config,
-        max_context_length=config.layers[0].attention.rope.max_context_length,
-        parallelize_fn=parallelize_gemma4,
-        pipelining_fn=pipeline_llm,
-        post_optimizer_build_fn=register_moe_load_balancing_hook,
-        state_dict_adapter=Gemma4StateDictAdapter,
-    )
+    config.max_context_length = config.layers[0].attention.rope.max_context_length
+    return config

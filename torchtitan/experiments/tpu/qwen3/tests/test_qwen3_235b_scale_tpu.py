@@ -52,7 +52,15 @@ class _FakeParallelDims:
   def get_mesh(self, names):
     return self._mesh
 
-  def get_optional_mesh(self, names):
+  def get_optional_mesh(self, names, *, include_singleton_axes: bool = False):
+    if names == ["dp_shard", "cp"]:
+      # `apply_simple_fsdp` must ask for the singleton `cp` axis too, so the
+      # flattened fsdp mesh covers it; fail loudly if that contract changes.
+      assert include_singleton_axes, (
+          "apply_simple_fsdp must request ['dp_shard', 'cp'] with "
+          "include_singleton_axes=True"
+      )
+      return self._mesh
     return None
 
 
@@ -62,13 +70,13 @@ def _placed_235b(world: int):
   dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=world)
   try:
     mesh = init_device_mesh("cpu", (world,), mesh_dim_names=("fsdp",))
-    spec = config_registry.qwen3_moe_235b_scan().model_spec
+    model_cfg = config_registry.qwen3_moe_235b_scan().model
     with torch.device("meta"):
-      model = with_tpu_stacked_layers(spec.model, use_scan=True).build()
+      model = with_tpu_stacked_layers(model_cfg, use_scan=True).build()
     configure_qwen_simple_fsdp_shard_dims(model, _FakeParallelDims(mesh, world))
     yield apply_simple_fsdp(
         model,
-        parallel_dims=_FakeParallelDims(mesh, world),
+        parallelism_context=_FakeParallelDims(mesh, world),
         training=TrainingConfig(
             mixed_precision_param="bfloat16", mixed_precision_reduce="float32"
         ),

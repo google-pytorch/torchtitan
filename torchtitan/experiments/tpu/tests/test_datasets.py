@@ -1,6 +1,8 @@
 """Tests for TPU dataset selection in `experiments/tpu/components/datasets.py`."""
 
+from collections import Counter
 import json
+import logging
 import os
 import pickle
 import tempfile
@@ -9,9 +11,11 @@ from absl.testing import absltest
 
 from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
+from torchtitan.experiments.tpu.components import balanced_packing
 from torchtitan.experiments.tpu.components import datasets
 from torchtitan.hf_datasets.text_datasets import DATASETS
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 
 class TextDatasetTest(absltest.TestCase):
@@ -140,7 +144,7 @@ class TPUGrainDataLoaderChatTest(absltest.TestCase):
         dp_rank=0,
         tokenizer=HuggingFaceTokenizer(tokenizer_path=self._TOKENIZER_PATH),
         max_context_length=128,
-        num_tokens_per_batch=128,
+        num_tokens_per_microbatch=128,
     )
 
   def test_chat_json_trains_on_the_response_only(self) -> None:
@@ -160,7 +164,7 @@ class TPUGrainDataLoaderChatTest(absltest.TestCase):
             response_field="answer",
             shuffle=False,
         )
-        labels = next(iter(loader))["labels"].flatten().tolist()
+        labels = next(iter(loader)).labels.flatten().tolist()
         # The first document's prompt is masked, so its answer is the first
         # supervised span.
         self.assertEqual(labels[0], IGNORE_INDEX)
@@ -168,9 +172,75 @@ class TPUGrainDataLoaderChatTest(absltest.TestCase):
         self.assertEqual(trained[: len(answer)], answer)
 
   def test_chat_options_warn_for_text_datasets(self) -> None:
-    with self.assertLogs(logger, level="WARNING") as logs:
+    with self.assertLogs(
+        "torchtitan.experiments.tpu.components.datasets", level="WARNING"
+    ) as logs:
       self._build(dataset="c4_test", prompt_field="question")
     self.assertIn("only apply to chat datasets", "\n".join(logs.output))
+
+  def test_balanced_attention_packing_build_preserves_rows_and_reorders(
+      self,
+  ) -> None:
+    seq_len = 128
+    rows_per_batch = 4
+    window_rows = 16
+    num_batches = window_rows // rows_per_batch
+    tokenizer = HuggingFaceTokenizer(tokenizer_path=self._TOKENIZER_PATH)
+
+    def _build_loader(window: int):
+      return datasets.TPUGrainDataLoader.Config(
+          dataset="c4_test",
+          shuffle=False,
+          seed=42,
+          balance_attention_window=window,
+      ).build(
+          dp_world_size=1,
+          dp_rank=0,
+          tokenizer=tokenizer,
+          max_context_length=seq_len,
+          num_tokens_per_microbatch=rows_per_batch * seq_len,
+      )
+
+    unbal = _build_loader(0)
+    bal = _build_loader(window_rows)
+    try:
+      # Verify the balanced iterator is active in the built Grain pipeline.
+      seen_bal_iter = False
+      stack = [bal._iterator]
+      while stack:
+        cur = stack.pop()
+        if isinstance(cur, balanced_packing._BalancedAttentionBatchIterator):
+          seen_bal_iter = True
+          break
+        parent = getattr(cur, "_parent", None)
+        if parent is not None:
+          stack.append(parent)
+        parents = getattr(cur, "_parents", None)
+        if parents:
+          stack.extend(parents)
+      self.assertTrue(seen_bal_iter)
+
+      def _collect_rows(loader) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
+        it = iter(loader)
+        rows = []
+        for _ in range(num_batches):
+          mb = next(it)
+          ids = mb.input.reshape(rows_per_batch, seq_len).tolist()
+          lbls = mb.labels.reshape(rows_per_batch, seq_len).tolist()
+          for r_ids, r_lbls in zip(ids, lbls, strict=True):
+            rows.append((tuple(r_ids), tuple(r_lbls)))
+        return rows
+
+      unbal_rows = _collect_rows(unbal)
+      bal_rows = _collect_rows(bal)
+    finally:
+      unbal.close()
+      bal.close()
+
+    self.assertLen(unbal_rows, window_rows)
+    self.assertLen(bal_rows, window_rows)
+    self.assertEqual(Counter(bal_rows), Counter(unbal_rows))
+    self.assertNotEqual(bal_rows, unbal_rows)
 
 
 class FluxRandomDataloaderTest(absltest.TestCase):
@@ -193,13 +263,22 @@ class FluxRandomDataloaderTest(absltest.TestCase):
         dp_rank=0,
         tokenizer=None,
         max_context_length=320,
-        num_tokens_per_batch=640,
+        num_tokens_per_microbatch=640,
     )
     self.assertIsInstance(loader, RandomDataloader)
     self.assertEqual(loader.state_dict(), {})
     loader.load_state_dict({})
-    batch = next(iter(loader))
+    # Upstream ec953b36: Trainer.train_step reads `num_valid_tokens` and the
+    # engine calls `to_input_dict`, so the loader must yield a
+    # TrainingMicrobatch, not a dict.
+    from torchtitan.components.data.types import TrainingMicrobatch
+
+    microbatch = next(iter(loader))
+    self.assertIsInstance(microbatch, TrainingMicrobatch)
+    self.assertEqual(microbatch.num_valid_tokens, 2 * 16 * 32 * 32)
+    batch = microbatch.to_input_dict("cpu")
     self.assertEqual(batch["labels"].shape, (2, 16, 32, 32))
+    self.assertEqual(batch["img_encodings"].shape, (2, 16, 32, 32))
     self.assertEqual(batch["t5_encodings"].shape, (2, 64, 128))
     self.assertEqual(batch["clip_encodings"].shape, (2, 32))
 
@@ -208,14 +287,15 @@ class FluxRandomDataloaderTest(absltest.TestCase):
     import datasets as hf_datasets
     from torchtitan.experiments.tpu import train as tpu_train
     from torchtitan.models.flux import trainer as flux_trainer
-    from torchtitan.models.flux.config_registry import flux_dev, model_registry
+    from torchtitan.models.flux import build_model_config as model_registry
+    from torchtitan_recipes.models.flux import flux_dev
     from torchtitan.models.flux.random_loader import RandomDataloader
     from torchtitan.models.flux.tokenizer import FluxTokenizer
     from torchtitan.models.flux.trainer import FluxTrainer
     from torchtitan.trainer import Trainer
 
     config = flux_dev()
-    config.model_spec = model_registry("flux-test")
+    config.model = model_registry("flux-test")
     config.flux.random_dataset = True
     config.flux.img_size = 1024
     config.training.num_tokens_per_microbatch_per_dp_rank = 9216
@@ -231,12 +311,15 @@ class FluxRandomDataloaderTest(absltest.TestCase):
           dp_rank=0,
           tokenizer=trainer_self.tokenizer,
           max_context_length=cfg.training.max_context_length,
-          num_tokens_per_batch=(
+          num_tokens_per_microbatch=(
               cfg.training.num_tokens_per_microbatch_per_dp_rank
           ),
       )
-      trainer_self.parallel_dims = mock.MagicMock(dp_shard_enabled=False)
-      trainer_self.device = "cpu"
+      # Upstream ec953b36: the device/mesh state lives on the engine.
+      trainer_self.engine = mock.MagicMock(
+          parallelism_context=mock.MagicMock(dp_shard_enabled=False),
+          device="cpu",
+      )
 
     with (
         mock.patch.object(Trainer, "__init__", _fake_super_init),

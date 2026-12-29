@@ -1,11 +1,14 @@
 # pylint: disable=protected-access
+import logging
 from typing import Any, Optional
 
 import torch
 
 
-import torchtitan.tools.logging as torchtitan_logging
-import torchtitan.tools.profiler as torchtitan_profiler
+from torchtitan.experiments.tpu.profiling import step_marker
+import torchtitan.observability.profiler as torchtitan_profiler
+
+logger = logging.getLogger(__name__)
 
 _global_job_config = None
 
@@ -36,11 +39,23 @@ def custom_init(
   self.tpu_tracing: bool = False
 
 
+def _enter_torch_profiler(
+    self: torchtitan_profiler.Profiler,
+) -> torchtitan_profiler.Profiler:
+  """Enters the native PyTorch profiler and notes who records the steps."""
+  result = _original_enter(self)
+  torch_profiler = getattr(self, "torch_profiler", None)
+  step_marker.set_torch_profiler_records_steps(
+      bool(getattr(torch_profiler, "record_steps", False))
+  )
+  return result
+
+
 def custom_enter(self: torchtitan_profiler.Profiler) -> torchtitan_profiler.Profiler:
   """Patched __enter__ to redirect to custom TPU profilers if configured."""
   cfg = self._config
   if not cfg.enable_profiling:
-    return _original_enter(self)
+    return _enter_torch_profiler(self)
 
   job_config = _global_job_config
   tpu_config = getattr(job_config, "tpu_config", None)
@@ -60,7 +75,7 @@ def custom_enter(self: torchtitan_profiler.Profiler) -> torchtitan_profiler.Prof
       if jax_profiler and jax_profiler.jax:
         patched_profiler = jax_profiler.JaxProfiler(self)
       else:
-        torchtitan_logging.logger.warning(
+        logger.warning(
             "JAX profiler requested, but JAX is not available."
         )
 
@@ -70,18 +85,19 @@ def custom_enter(self: torchtitan_profiler.Profiler) -> torchtitan_profiler.Prof
       self.tpu_step_num = self._global_step
       self.tpu_tracing = False
       self.torch_profiler = None  # Disable native PyTorch profiler
+      step_marker.set_torch_profiler_records_steps(False)
       self.memory_profiler = self.build_memory_profiler(
           global_step=self._global_step,
           base_folder=self._base_folder,
           leaf_folder=self._leaf_folder,
       )
-      torchtitan_logging.logger.info(
+      logger.info(
           "Custom TPU Profiler active (type: %s).",
           type(self._patched_profiler).__name__,
       )
       return self
 
-  return _original_enter(self)
+  return _enter_torch_profiler(self)
 
 
 def custom_step(self: torchtitan_profiler.Profiler) -> None:
@@ -129,6 +145,7 @@ def custom_exit(
         self.memory_profiler.step(exit_ctx=True)
       self.memory_profiler = None
   else:
+    step_marker.set_torch_profiler_records_steps(False)
     _original_exit(self, exc_type, exc_val, exc_tb)
 
 

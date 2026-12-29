@@ -4,12 +4,20 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from .activation import (
+    BinaryActivationFn,
+    Sigmoid,
+    SiLU,
+    SiTUGLU,
+    Softmax,
+    SqrtSoftplus,
+    SwiGLU,
+    UnaryActivationFn,
+)
 from .attention import (
-    BaseQKVLinear,
     create_attention_mask,
     create_varlen_metadata_for_document,
     FlexInnerAttention,
-    FusedQKVLinear,
     get_causal_mask_mod,
     get_document_mask_mod,
     get_efficient_causal_mask_mod_for_packed_document,
@@ -24,36 +32,38 @@ from .attention import (
 )
 from .decoder import Decoder, TransformerBlock
 from .embedding import Embedding
-from .feed_forward import compute_ffn_hidden_dim, FeedForward, SigmoidGatedFeedForward
-from .linear import Linear, RouterGateLinear, ScaledBiasRowwiseLinear
-from .moe import MicrobatchWiseLoadBalanceLoss, MoE, MoELoadBalanceAuxLoss
-from .nn_modules import (
-    Conv1d,
-    Conv2d,
-    GELU,
-    GroupNorm,
-    Identity,
-    LayerNorm,
-    RMSNorm,
-    SiLU,
+from .feed_forward import compute_ffn_hidden_dim, FeedForward
+from .linear import (
+    CastLinear,
+    ColumnParallelLinear,
+    GroupedLinear,
+    Linear,
+    RouterGateLinear,
+    RowParallelLinear,
+    SharedExpertRowParallelLinear,
 )
+from .moe import GroupedExperts, MicrobatchWiseLoadBalanceLoss, MoE, MoELoadBalanceAuxLoss
+from .multimodal import MultimodalModel
+from .nn_modules import Conv1d, Conv2d, GELU, GroupNorm, Identity, LayerNorm, RMSNorm
+from .norm import GatedRMSNorm
 from .rope import ComplexRoPE, CosSinRoPE, RoPE
 
 __all__ = [
     "Conv1d",
     "Conv2d",
     "ComplexRoPE",
+    "CastLinear",
+    "ColumnParallelLinear",
     "CosSinRoPE",
     "create_attention_mask",
     "create_varlen_metadata_for_document",
     "Decoder",
     "Embedding",
     "FeedForward",
-    "SigmoidGatedFeedForward",
     "FlexInnerAttention",
-    "BaseQKVLinear",
-    "FusedQKVLinear",
+    "QKVLinear",
     "GELU",
+    "GatedRMSNorm",
     "get_causal_mask_mod",
     "get_document_mask_mod",
     "get_efficient_causal_mask_mod_for_packed_document",
@@ -61,6 +71,8 @@ __all__ = [
     "get_sliding_window_mask_mod",
     "GQAttention",
     "GroupNorm",
+    "GroupedExperts",
+    "GroupedLinear",
     "Identity",
     "InnerAttention",
     "LayerNorm",
@@ -68,14 +80,22 @@ __all__ = [
     "MoE",
     "MicrobatchWiseLoadBalanceLoss",
     "MoELoadBalanceAuxLoss",
-    "QKVLinear",
+    "MultimodalModel",
     "RMSNorm",
     "RoPE",
+    "RowParallelLinear",
     "RouterGateLinear",
-    "ScaledBiasRowwiseLinear",
+    "SharedExpertRowParallelLinear",
     "ScaledDotProductInnerAttention",
+    "Sigmoid",
     "SiLU",
+    "BinaryActivationFn",
+    "SiTUGLU",
+    "Softmax",
+    "SqrtSoftplus",
+    "SwiGLU",
     "TransformerBlock",
+    "UnaryActivationFn",
     "VarlenInnerAttention",
     "VarlenMetadata",
     "compute_ffn_hidden_dim",

@@ -20,11 +20,17 @@ from torchtitan.experiments.tpu.rl_nc_ray.padding_packing_utils import (
 
 from torch.distributed.checkpoint.state_dict import get_model_state_dict, StateDictOptions
 from torch.distributed.tensor import DTensor
-from torchtitan.experiments.rl.actors.trainer import PolicyTrainer
-from torchtitan.tools.profiler import Profiler
+# TODO(jerryx99): upstream ec953b36 replaced PolicyTrainer with
+# torchtitan.rl.trainer.Trainer, built on torchtitan.training_engine; the
+# overrides below (_build_model, _load_initial_hf_weights, optim_step) target
+# the old class and must be re-ported by the rl_nc_ray owners before use. This
+# module is not exercised in CI (needs a multi-host Ray TPU cluster).
+from torchtitan.rl.trainer import Trainer as PolicyTrainer
+from torchtitan.observability.profiler import Profiler
 from torchtitan.experiments.tpu import utils as tpu_utils
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.tools import utils
+from torchtitan.components.checkpointer.utils import canonical_fqn
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +83,17 @@ def load_initial_hf_weights_on_cpu(model, torchtitan_state_dict: dict) -> None:
     """
     Manually copies initial HF state dict tensors into model's DTensors on CPU.
     """
-    model_sd = model.state_dict()
+    # state_dict() exposes the logical slices of fused parameters (wq/wk/wv,
+    # w1/w3) as tensors built by a save hook, so writing into those would not
+    # load the fused parameter. Merge the checkpoint into the fused layout and
+    # copy into the parameters instead; state_dict() still supplies buffers.
+    torchtitan_state_dict = tpu_utils.merge_into_fused_parameters(
+        model, torchtitan_state_dict
+    )
+    model_sd = {
+        **model.state_dict(),
+        **{canonical_fqn(name): p for name, p in model.named_parameters()},
+    }
     with torch.no_grad():
         for k, v in torchtitan_state_dict.items():
             if k in model_sd:
@@ -146,7 +162,7 @@ class RayTPUPolicyTrainer(PolicyTrainer):
         # TPU does not support fused AdamW natively, so we fallback to the foreach implementation
         config = args[0] if len(args) > 0 else kwargs.get("config")
         if config is not None:
-            config.optimizer.implementation = "foreach"
+            config.optim.optimizer.implementation = "foreach"
             
         super().__init__(*args, **kwargs)
         
@@ -161,7 +177,7 @@ class RayTPUPolicyTrainer(PolicyTrainer):
 
     def _build_model(
         self,
-        model_spec,
+        model_config,
         config,
         device_type: str,
     ):
@@ -172,8 +188,11 @@ class RayTPUPolicyTrainer(PolicyTrainer):
         target_device = os.environ.get("TORCHTITAN_DEVICE_TYPE", "cpu")
         patch_varlen_attention(target_device)
 
-        model_spec.model.update_from_config(config=config)
-        max_seq_len = model_spec.model.max_seq_len
+        model_config.set_sharding_(config.parallelism)
+        update_from_config = getattr(model_config, "update_from_config", None)
+        if update_from_config is not None:
+            update_from_config(config=config)
+        max_seq_len = model_config.max_seq_len
         # Upstream d771abb0 renamed training.seq_len ->
         # training.max_context_length.
         seq_len = config.training.max_context_length
@@ -183,22 +202,21 @@ class RayTPUPolicyTrainer(PolicyTrainer):
                 f"attention RoPE maximum supported sequence length {max_seq_len}."
             )
 
-        for layer_cfg in model_spec.model.layers:
+        for layer_cfg in model_config.layers:
             attention_cfg = getattr(layer_cfg, "attention", None)
             if attention_cfg is not None:
                 attention_cfg.rope = replace(attention_cfg.rope, max_context_length=seq_len)
 
         if config.override.imports:
-            apply_overrides(config.override, model_spec.model)
+            apply_overrides(config.override, model_config)
 
         with torch.device("meta"):
             with titan_utils.set_default_dtype(TORCH_DTYPE_MAP[config.training.dtype]):
-                model = model_spec.model.build()
+                model = model_config.build()
 
-        skip_dp_val = (target_device == "cpu" or not self.parallel_dims.dp_enabled)
-        model = model_spec.parallelize_fn(
-            model,
-            parallel_dims=self.parallel_dims,
+        skip_dp_val = (target_device == "cpu" or not self.parallelism_context.dp_enabled)
+        model = model.parallelize(
+            parallelism_context=self.parallelism_context,
             training=config.training,
             parallelism=config.parallelism,
             compile_config=self.compile_config,

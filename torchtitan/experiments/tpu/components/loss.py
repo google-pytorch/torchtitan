@@ -7,13 +7,17 @@ fused linear cross entropy implemented with Pallas.
 from dataclasses import dataclass
 from typing import Literal
 
+import logging
 import math
 import spmd_types as spmd
 import torch
 from torchtitan.components import loss as components_loss
+from torchtitan.distributed.local_compile import LocalCompileConfig
 import torchtitan.config
 import torchtitan.trainer
 import torchtitan.experiments.tpu.tpu_job_config as tpu_job_config_module
+
+logger = logging.getLogger(__name__)
 
 
 # Pallas/JAX custom ops carry no spmd_types annotations; CP forces spmd_types.
@@ -28,6 +32,7 @@ def pallas_cross_entropy_loss(
     v_block_size: int = 2048,
     soft_cap: float | None = None,
     output_multiplier: float = 1.0,
+    fwd_block_sizes: tuple[int, int, int] | None = None,
 ) -> torch.Tensor:
   """Compute sum-reduced linear cross entropy without materializing logits.
 
@@ -41,6 +46,8 @@ def pallas_cross_entropy_loss(
   ``soft_cap`` / ``output_multiplier`` reproduce a ``SoftCappedLinear`` LM head
   (``logits = cap * tanh(z * mul / cap)``, or ``z * mul`` without a cap) inside
   the kernel; the defaults are the identity, i.e. a plain ``Linear`` head.
+  ``fwd_block_sizes`` optionally gives the forward its own ``(b, h, v)`` tiles
+  (the backward keeps ``b/h/v_block_size``).
   """
   if not isinstance(pred, tuple) or len(pred) != 2:
     raise ValueError("Pallas loss requires (x, weights) as input")
@@ -99,6 +106,7 @@ def pallas_cross_entropy_loss(
       v_block_size=v_block_size,
       soft_cap=soft_cap,
       output_multiplier=output_multiplier,
+      fwd_block_sizes=fwd_block_sizes,
   )
   return loss_sum - ignored.sum().to(loss_sum.dtype) * math.log(weights.shape[-1])
 
@@ -116,7 +124,7 @@ class PallasCrossEntropyLoss(components_loss.BaseLoss):
   override replaced: the wrapper only hands over ``(hidden, weight.T)``, so the
   head's elementwise logit transform (Muse Glimmer's ``SoftCappedLinear``) is
   re-applied here, inside the kernel. Recipes copy the two values from
-  ``model_spec.model.lm_head`` when they select this loss.
+  ``config.model.lm_head`` when they select this loss.
   """
 
   @dataclass(kw_only=True, slots=True)
@@ -135,12 +143,20 @@ class PallasCrossEntropyLoss(components_loss.BaseLoss):
 
     Mirrors ``SoftCappedLinear.output_multiplier``.
     """
+    fwd_block_sizes: tuple[int, int, int] | None = None
+    """Forward-only ``(b, h, v)`` tiles of the fused kernel.
+
+    ``None`` uses ``b/h/v_block_size`` for both passes. The backward's larger
+    VMEM footprint bounds those tiles, so the forward can often use bigger
+    ones (e.g. ``(1024, 1024, 4096)``). The backward re-tiles the forward's
+    unpadded LSE residual, so the batch tile may differ too.
+    """
 
   def __init__(
       self,
       config: Config,
       *,
-      compile_config: torchtitan.config.CompileConfig | None = None
+      compile_config: LocalCompileConfig | None = None
   ):
     self.fn = lambda pred, labels: pallas_cross_entropy_loss(
         pred,
@@ -151,6 +167,7 @@ class PallasCrossEntropyLoss(components_loss.BaseLoss):
         v_block_size=config.v_block_size,
         soft_cap=config.soft_cap,
         output_multiplier=config.output_multiplier,
+        fwd_block_sizes=config.fwd_block_sizes,
     )
     self.implementation = config.implementation
     self.b_block_size = config.b_block_size
@@ -158,7 +175,17 @@ class PallasCrossEntropyLoss(components_loss.BaseLoss):
     self.v_block_size = config.v_block_size
     self.soft_cap = config.soft_cap
     self.output_multiplier = config.output_multiplier
-    self._maybe_compile(compile_config)
+    self.fwd_block_sizes = config.fwd_block_sizes
+    # Upstream #4895 dropped ``BaseLoss._maybe_compile`` (core losses compile
+    # through ``LocalCompileConfig.regions``); the TPU compile config keeps
+    # the ``enable`` / ``components`` policy.
+    if (
+        compile_config is not None
+        and getattr(compile_config, "enable", False)
+        and "loss" in getattr(compile_config, "components", ())
+    ):
+      logger.info("Compiling the Pallas loss function with torch.compile")
+      self.fn = torch.compile(self.fn, backend=compile_config.backend)
 
 
 def _legacy_pallas_loss_config(
@@ -175,6 +202,45 @@ def _legacy_pallas_loss_config(
   )
 
 
+def set_global_vocab_size(loss_config, model_config) -> None:
+  """Fill ``loss_config.global_vocab_size`` from the model config if unset.
+
+  spmd_types loss-parallel CE sees only the local vocab shard, so it needs the
+  full vocab size. Call this once the model config is final (right before
+  ``Trainer.__init__`` builds the model and the loss, or after ``train_minimal``
+  widens the vocab to the tokenizer's), the same way upstream's HF backend sets
+  it at model build. An explicit value is kept; configs without the field (e.g.
+  MSE) are left alone; the chunked wrapper's inner ``loss_fn`` is handled.
+  """
+  inner = getattr(loss_config, "loss_fn", None)
+  if inner is not None:
+    set_global_vocab_size(inner, model_config)
+  if not hasattr(loss_config, "global_vocab_size"):
+    return
+  model_vocab_size = getattr(model_config, "vocab_size", None)
+  if model_vocab_size is None:
+    return
+  if loss_config.global_vocab_size is None:
+    loss_config.global_vocab_size = model_vocab_size
+  elif loss_config.global_vocab_size != model_vocab_size:
+    raise ValueError(
+        f"loss.global_vocab_size={loss_config.global_vocab_size} does not match"
+        f" the model's vocab_size={model_vocab_size}. Leave it unset to derive"
+        " it from the model config."
+    )
+
+
+def build_loss(loss_config, compile_config=None):
+  """Builds any loss config; only the TPU Pallas loss takes the compile policy.
+
+  Upstream #4895 removed the ``compile_config`` argument from the core losses
+  (they compile through ``LocalCompileConfig.regions``).
+  """
+  if isinstance(loss_config, PallasCrossEntropyLoss.Config):
+    return loss_config.build(compile_config=compile_config)
+  return loss_config.build()
+
+
 def build_cross_entropy_loss(
     job_config: (
         torchtitan.trainer.Trainer.Config
@@ -188,8 +254,12 @@ def build_cross_entropy_loss(
   ``loss_kernel`` branch preserves older regular-TPU callers during migration;
   all other recipes retain ordinary cross entropy.
   """
-  if isinstance(job_config.loss, PallasCrossEntropyLoss.Config):
-    return job_config.loss.build(compile_config=job_config.compile)
+  loss_config = job_config.loss
+  if isinstance(loss_config, PallasCrossEntropyLoss.Config):
+    return loss_config.build(compile_config=job_config.compile)
+  if not isinstance(loss_config, components_loss.CrossEntropyLoss.Config):
+    # Another loss (e.g. MSE): upstream losses take no compile config.
+    return loss_config.build()
 
   # TODO: Remove this backward-compatibility fallback once all TPU recipes
   # select PallasCrossEntropyLoss.Config directly.
@@ -199,4 +269,10 @@ def build_cross_entropy_loss(
     return _legacy_pallas_loss_config(job_config).build(
         compile_config=job_config.compile
     )
-  return components_loss.CrossEntropyLoss(components_loss.CrossEntropyLoss.Config())
+  # A fresh Config is built here, so carry over ``global_vocab_size`` (set from
+  # the model config in ``TPUTrainer.__init__``). Not every loss config has it.
+  return components_loss.CrossEntropyLoss(
+      components_loss.CrossEntropyLoss.Config(
+          global_vocab_size=getattr(loss_config, "global_vocab_size", None)
+      )
+  )

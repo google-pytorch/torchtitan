@@ -75,35 +75,35 @@ try:
     # On TPU with tp=1, each rank runs an independent single-device vLLM instance. 
     # The generator processes are initialized within a shared distributed group. 
     # Thus, Torch's dist.get_world_size() returns the group's total 
-    # world size (e.g., 4 or 8), triggering an assertion check failure in ParallelDims 
+    # world size (e.g., 4 or 8), triggering an assertion check failure in ParallelismContext
     # (dp * tp * pp != world_size). We dynamically intercept the config creation and 
     # temporarily mock dist.get_world_size() to return 1 if tp=1.
     # ---------------------------------------------------------------------------
     try:
-        import torchtitan.experiments.rl.models.vllm_wrapper as vllm_wrapper
+        import torchtitan.rl.model.vllm_wrapper as vllm_wrapper
         original_create_config = vllm_wrapper.create_torchtitan_config_from_vllm_config
 
         def patched_create_config(vllm_config):
             """Intercepts and modifies config translation to prevent world size assertion errors."""
             if vllm_config.parallel_config.tensor_parallel_size == 1:
-                # If tp=1, bypass ParallelDims' constraint check that expects the 
+                # If tp=1, bypass ParallelismContext' constraint check that expects the
                 # total world size to match (dp * tp * pp). We fake get_world_size()
                 # to return 1 during config parsing.
                 import torch.distributed as dist
                 orig_get_world_size = dist.get_world_size
                 dist.get_world_size = lambda: 1
                 try:
-                    parallel_dims, parallelism = original_create_config(vllm_config)
+                    parallelism_context, parallelism = original_create_config(vllm_config)
                 finally:
                     # Always restore the original get_world_size function to avoid
                     # corrupting downstream training logic.
                     dist.get_world_size = orig_get_world_size
             else:
-                parallel_dims, parallelism = original_create_config(vllm_config)
+                parallelism_context, parallelism = original_create_config(vllm_config)
 
             # If TP > 1 on TPU, initialize the distributed communication environment
             # and build the device mesh grid before the model parallelization runs.
-            if parallel_dims.tp_enabled:
+            if parallelism_context.tp_enabled:
                 import torch.distributed as dist
                 if not dist.is_initialized():
                     import os
@@ -114,9 +114,9 @@ try:
                         world_size=int(os.environ.get("WORLD_SIZE", 1))
                     )
                 # Build the distributed device mesh (e.g., 2D/3D grids) on the TPU slice.
-                parallel_dims.build_mesh()
+                parallelism_context.build_mesh()
 
-            return parallel_dims, parallelism
+            return parallelism_context, parallelism
 
         vllm_wrapper.create_torchtitan_config_from_vllm_config = patched_create_config
 
@@ -128,7 +128,7 @@ try:
         # and on-device materialization dynamically on TPU if TP > 1.
         original_init = vllm_wrapper.TorchTitanVLLMModelWrapper.__init__
 
-        def patched_init(self, *, model_spec, vllm_config, **kwargs):
+        def patched_init(self, *, model_config, vllm_config, **kwargs):
             """Modified constructor supporting meta device instantiation on TPUs.
             
             This prevents initial OOM (Out Of Memory) issues by initializing the
@@ -146,7 +146,7 @@ try:
             tp_enabled = vllm_config.parallel_config.tensor_parallel_size > 1
             if tp_enabled:
                 import torch
-                model_class = model_spec.model.__class__
+                model_class = model_config.__class__
                 original_build = model_class.build
                 
                 # 1. Intercept the build method to instantiate model parameters on "meta" device.
@@ -157,30 +157,31 @@ try:
                 model_class.build = patched_build
 
                 # 2. Intercept the parallelization step to shard first, then materialize.
-                original_parallelize = model_spec.parallelize_fn
-                def patched_parallelize(*p_args, **p_kwargs):
+                model_owner = model_config._owner
+                original_parallelize = model_owner.parallelize
+                def patched_parallelize(self_model, *p_args, **p_kwargs):
                     # Shard the meta-device model representation.
-                    sharded_model = original_parallelize(*p_args, **p_kwargs)
+                    sharded_model = original_parallelize(self_model, *p_args, **p_kwargs)
                     device = vllm_config.device_config.device
                     # Materialize empty (uninitialized) tensor storage on the actual TPU device.
                     sharded_model = sharded_model.to_empty(device=device)
                     # Build and instantiate Rotary Position Embeddings (RoPE) for TPU.
-                    extended_rope = model_spec.model.rope.build()
+                    extended_rope = model_config.rope.build()
                     sharded_model.freqs_cis = extended_rope.cache.to(
                         device=device,
                         dtype=sharded_model.tok_embeddings.weight.dtype
                     )
                     return sharded_model
 
-                model_spec.parallelize_fn = patched_parallelize
+                model_owner.parallelize = patched_parallelize
 
                 try:
-                    return original_init(self, model_spec=model_spec, vllm_config=vllm_config, **kwargs)
+                    return original_init(self, model_config=model_config, vllm_config=vllm_config, **kwargs)
                 finally:
                     model_class.build = original_build
-                    model_spec.parallelize_fn = original_parallelize
+                    model_owner.parallelize = original_parallelize
             else:
-                return original_init(self, model_spec=model_spec, vllm_config=vllm_config, **kwargs)
+                return original_init(self, model_config=model_config, vllm_config=vllm_config, **kwargs)
 
         vllm_wrapper.TorchTitanVLLMModelWrapper.__init__ = patched_init
 

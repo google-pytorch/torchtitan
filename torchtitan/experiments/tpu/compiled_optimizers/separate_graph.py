@@ -9,6 +9,7 @@ Used by:
 2. TpuGraphTrainer when `--compile.optimizer-compile=separate_graph`.
 """
 
+import logging
 from typing import Any, Optional
 import torch
 from torch_tpu._internal.compile.compiler import StaticCompiler  # pytype: disable=import-error
@@ -19,7 +20,8 @@ from torchtitan.experiments.graph_trainer.make_fx_tracer import (
     minimal_fx_tracer,
 )
 from torchtitan.experiments.tpu.compiled_optimizers.functional import functional_adamw_step
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 
 def _tpu_backend_compile_pass(
@@ -190,16 +192,22 @@ def _build_compiled_optimizer_groups(opt: torch.optim.Optimizer) -> list:
 def apply_compiled_optimizer(trainer: Any) -> None:
   """Wraps trainer.optimizers.step() to run AdamW in 1 compiled XLA graph.
 
+  ``trainer`` is any object exposing an ``optimizers`` container, or an
+  ``optim`` (upstream's ``Optim``, #4913) that does -- normally the
+  ``TrainingEngine``.
+
   1. Intercepts optimizer.step().
   2. Extracts weight, grad, and optimizer states into flat tensors.
   3. Traces functionalized AdamW math via minimal_fx_tracer into an FX graph.
   4. Lowers the FX graph via StaticCompiler into 1 static XLA binary.
   5. Executes the binary per step and copies updated tensors back in-place.
   """
+  _container = getattr(trainer, "optimizers", None)
+  if _container is None:
+    _container = trainer.optim.optimizers
   compiled_optimizers: list[Optional[list]] = [
-      None for _ in trainer.optimizers.optimizers
+      None for _ in _container.optimizers
   ]
-  _container = trainer.optimizers
 
   def _patched_step(closure: Any = None) -> None:
     assert closure is None, "compiled optimizer step does not support closures"

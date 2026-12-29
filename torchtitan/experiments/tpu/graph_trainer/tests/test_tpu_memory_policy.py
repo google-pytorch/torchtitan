@@ -51,11 +51,15 @@ from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
 )
 from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
     full_remat_with_saves,
+    INDEXER_MASK_REGION,
     is_splash_forward_op_name,
     resolve_save_regions,
+    ROE_ROUTING_REGION,
     ROUTING_REGION,
     SaveRegion,
     select_ffn_down_projection,
+    select_indexer_mask,
+    select_roe_routing,
     select_route_permutations,
     select_routing,
     select_routing_decisions,
@@ -64,7 +68,11 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
     SPLASH_ATTENTION_REGION,
 )
 from torchtitan.experiments.tpu.components.remat_regions import (
+    annotate_region,
+    ATTENTION_INDEXER_MASK,
     FEED_FORWARD_W2,
+    MOE_EP_DISPATCH,
+    MOE_ROE_ROUTING,
     MOE_ROUTING,
     REMAT_REGION,
 )
@@ -72,108 +80,24 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     local_reorder,
     stable_grouped_reduce,
 )
+from torchtitan.experiments.tpu.graph_trainer.tests.fake_splash_ops import (
+    _splash_cores,
+)
+from torchtitan.models.common.activation import Softmax
 from torchtitan.models.common.linear import RouterGateLinear
 from torchtitan.models.common.moe import TokenChoiceTopKRouter
+from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
 
 _TOKENS = 8
 _DIM = 8
 _EXPERTS = 4
 _TOP_K = 2
-_HEADS = 2
 
 
 def _parallelism(reshard_after_forward: str) -> SimpleNamespace:
     return SimpleNamespace(
         fsdp_reshard_after_forward=reshard_after_forward,
         pipeline_parallel_degree=1,
-    )
-
-
-def _register_splash_like_op(name: str, model_layout: bool):
-    """Register ``pallas::<name>``: (q, k, v) -> (output, LSE), like Splash.
-
-    Like the real kernels, backward is a separate op that reads the saved
-    output and LSE. The LSE is (batch, heads, seq); the output keeps the
-    input layout, which is (batch, heads, seq, dim) for stock Splash and
-    (batch, seq, heads, dim) for Tokamax.
-    """
-
-    def lse_of(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
-        lse = (q.float() * k.float()).sum(-1)
-        return lse.transpose(1, 2).contiguous() if model_layout else lse
-
-    @torch.library.custom_op(f"pallas::{name}", mutates_args=())
-    def forward(
-        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return q * k + v, lse_of(q, k)
-
-    @forward.register_fake
-    def _(q, k, v):
-        return torch.empty_like(q), lse_of(q, k)
-
-    backward_name = name.replace("_fwd", "_bwd")
-
-    @torch.library.custom_op(f"pallas::{backward_name}", mutates_args=())
-    def backward_op(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        output: torch.Tensor,
-        lse: torch.Tensor,
-        grad_output: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        del v, output, lse
-        return grad_output * k, grad_output * q, grad_output.clone()
-
-    @backward_op.register_fake
-    def _(q, k, v, output, lse, grad_output):
-        return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-
-    def setup_context(ctx, inputs, output):
-        ctx.save_for_backward(*inputs, *output)
-
-    def backward(ctx, grad_output, grad_lse):
-        del grad_lse
-        return backward_op(*ctx.saved_tensors, grad_output)
-
-    forward.register_autograd(backward, setup_context=setup_context)
-    return forward
-
-
-_STOCK_STYLE_SPLASH = _register_splash_like_op(
-    "splash_attn_fwd_0123456789abcdef", model_layout=False
-)
-# Same stock-style name pattern; returns Tokamax's model layout.
-_MODEL_LAYOUT_SPLASH = _register_splash_like_op(
-    "splash_attn_fwd_fedcba9876543210", model_layout=True
-)
-
-
-class _SplashCore:
-    """Calls a Splash-like op the way ``layers.N.attention`` does."""
-
-    def __init__(self, op, model_layout: bool) -> None:
-        self.op = op
-        self.model_layout = model_layout
-
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        tokens, dim = x.shape
-        heads = x.reshape(1, tokens, _HEADS, dim // _HEADS)
-        if not self.model_layout:
-            heads = heads.transpose(1, 2)
-        output, _ = self.op(heads, heads * 0.5, heads)
-        if not self.model_layout:
-            output = output.transpose(1, 2)
-        return output.reshape(tokens, dim)
-
-
-def _splash_cores():
-    """Layers 0 and 2 use kernel layout, layer 1 model layout."""
-    return (
-        _SplashCore(_STOCK_STYLE_SPLASH, model_layout=False),
-        _SplashCore(_MODEL_LAYOUT_SPLASH, model_layout=True),
-        _SplashCore(_STOCK_STYLE_SPLASH, model_layout=False),
     )
 
 
@@ -214,15 +138,23 @@ def _router(num_expert_groups: int | None) -> TokenChoiceTopKRouter:
     """Upstream's router: softmax top-2 of 4 experts, optionally in 2 groups.
 
     With groups, the router keeps the best of 2 groups and then takes the
-    top-2 of its experts, so it runs three top-ks in all.
+    top-2 of its experts, so it runs three top-ks in all. Upstream aa41c3de
+    moved node-limited routing to ``DeepSeekV3Router``.
     """
-    return TokenChoiceTopKRouter.Config(
+    if num_expert_groups is None:
+        return TokenChoiceTopKRouter.Config(
+            num_experts=_EXPERTS,
+            gate=RouterGateLinear.Config(in_features=_DIM, out_features=_EXPERTS),
+            top_k=_TOP_K,
+            score_func=Softmax.Config(),
+        ).build()
+    return DeepSeekV3Router.Config(
         num_experts=_EXPERTS,
         gate=RouterGateLinear.Config(in_features=_DIM, out_features=_EXPERTS),
         num_expert_groups=num_expert_groups,
-        num_limited_groups=None if num_expert_groups is None else 1,
+        num_limited_groups=1,
         top_k=_TOP_K,
-        score_func="softmax",
+        score_func=Softmax.Config(),
     ).build()
 
 
@@ -523,6 +455,8 @@ def _selective_config(
         compile=SimpleNamespace(
             save_regions=save_regions,
             save_last_n_layers=last_n_layers or {},
+            use_scan_layers=False,
+            offload_gdn_layers=0,
         ),
         parallelism=_parallelism("always"),
     )
@@ -665,6 +599,19 @@ class TestTpuSelectivePolicy(unittest.TestCase):
                 actual_output, expected_output, rtol=0, atol=0
             )
         return chosen
+
+    def test_scan_layers_tag_the_outer_graph_like_full(self) -> None:
+        # The regions live in the scan body, so the outer graph gets `full`,
+        # even for a region it does not contain.
+        config = _selective_config(("attention.inner_attention",))
+        config.compile.use_scan_layers = True
+        config.compile.full_recompute_save_ops = ""
+        graphs = [_trace_toy(_DenseToy())[0].gm for _ in range(2)]
+        MEMORY_POLICY_REGISTRY["tpu_selective"](graphs[0], config=config)
+        MEMORY_POLICY_REGISTRY["full"](graphs[1], config=config)
+        tags = [[n.meta.get("recompute") for n in gm.graph.nodes] for gm in graphs]
+        self.assertIn(CheckpointPolicy.MUST_RECOMPUTE, tags[0])
+        self.assertEqual(tags[0], tags[1])
 
     def test_saves_routing_in_every_layer(self) -> None:
         torch.manual_seed(0)
@@ -836,13 +783,62 @@ class TestSplashAttentionRegion(unittest.TestCase):
         for name, expected in (
             ("pallas::splash_attn_fwd_0123456789abcdef", True),
             ("pallas::tokamax_splash_attn_fwd", True),
+            ("pallas::mla_splash_attn_fwd", True),
+            ("pallas::mla_splash_attn_fwd_fp8_output", True),
             ("pallas::splash_attn_bwd_0123456789abcdef", False),
             ("pallas::tokamax_splash_attn_bwd", False),
+            ("pallas::mla_splash_attn_bwd", False),
+            ("pallas::mla_splash_attn_bwd_fp8_output", False),
+            ("pallas::mla_splash_attn_output", False),
             ("pallas::splash_attn_fwd_0123", False),
             ("other::tokamax_splash_attn_fwd", False),
         ):
             with self.subTest(name=name):
                 self.assertEqual(is_splash_forward_op_name(name), expected)
+
+    def test_mla_output_and_lse_shapes(self) -> None:
+        from torchtitan.experiments.tpu.graph_trainer import (
+            tpu_memory_policy as policy_lib,
+        )
+
+        # The MLA kernel: output (batch, seq, heads * 128), LSE (batch, heads, 1, seq).
+        output = torch.empty(2, 8, 4 * 128, dtype=torch.bfloat16, device="meta")
+        lse = torch.empty(2, 4, 1, 8, dtype=torch.float32, device="meta")
+        self.assertTrue(policy_lib._is_splash_output((output, lse)))
+        # Batch, seq or the singleton dim does not match the output.
+        for shape in ((1, 4, 1, 8), (2, 4, 1, 16), (2, 4, 8, 1)):
+            with self.subTest(lse_shape=shape):
+                lse = torch.empty(shape, dtype=torch.float32, device="meta")
+                self.assertFalse(policy_lib._is_splash_output((output, lse)))
+
+    def test_mla_fp8_output_shapes(self) -> None:
+        from torchtitan.experiments.tpu.graph_trainer import (
+            tpu_memory_policy as policy_lib,
+        )
+
+        # save_output_fp8: e4m3 o as int8 (batch, seq, heads * 128), FP32
+        # scales (batch, seq, heads, 1), LSE (batch, heads, 1, seq).
+        o_q = torch.empty(2, 8, 4 * 128, dtype=torch.int8, device="meta")
+        o_scale = torch.empty(2, 8, 4, 1, dtype=torch.float32, device="meta")
+        lse = torch.empty(2, 4, 1, 8, dtype=torch.float32, device="meta")
+        value = (o_q, o_scale, lse)
+        self.assertTrue(policy_lib._is_fp8_output_splash_output(value))
+        self.assertFalse(policy_lib._is_splash_output(value))
+        # A wrong dtype, scales / LSE for another batch or seq, or an o width
+        # other than heads * 128.
+        bad = {
+            "bf16_o": (o_q.to(torch.bfloat16), o_scale, lse),
+            "bf16_scale": (o_q, o_scale.to(torch.bfloat16), lse),
+            "bf16_lse": (o_q, o_scale, lse.to(torch.bfloat16)),
+            "width": (o_q[..., : 4 * 64], o_scale, lse),
+            "scale_seq": (o_q, o_scale[:, :4], lse),
+            "lse_batch": (o_q, o_scale, lse[:1]),
+            "one_scale_per_token": (o_q, o_scale[:, :, :1], lse),
+            "lse_not_singleton": (o_q, o_scale, lse.expand(2, 4, 2, 8)),
+        }
+        for name, value in bad.items():
+            with self.subTest(case=name):
+                self.assertFalse(policy_lib._is_fp8_output_splash_output(value))
 
     def test_selects_both_layouts_once_per_layer(self) -> None:
         torch.manual_seed(0)
@@ -882,6 +878,230 @@ class TestSplashAttentionRegion(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "does not return"):
             select_splash_attention(gm)
+
+    def test_selects_fp8_output_splash(self) -> None:
+        # Unrolled tpu_selective: a Splash forward returning the MLA kernel's
+        # save_output_fp8 (e4m3 o, scales, LSE) triple is saved. The selector
+        # checks the value, not which Splash op returned it, so the test op
+        # stands in for pallas::mla_splash_attn_fwd_fp8_output (needs torch_tpu).
+        o_q = torch.empty(2, 8, 4 * 128, dtype=torch.int8, device="meta")
+        o_scale = torch.empty(2, 8, 4, 1, dtype=torch.float32, device="meta")
+        lse = torch.empty(2, 4, 1, 8, dtype=torch.float32, device="meta")
+        for name, value, selected in (
+            ("fp8_output", (o_q, o_scale, lse), True),
+            ("bf16_scale", (o_q, o_scale.to(torch.bfloat16), lse), False),
+        ):
+            with self.subTest(case=name):
+                graph = torch.fx.Graph()
+                x = graph.placeholder("x")
+                splash = graph.call_function(
+                    torch.ops.pallas.splash_attn_fwd_0123456789abcdef.default,
+                    args=(x, x, x),
+                )
+                splash.meta["val"] = value
+                graph.output(splash)
+                gm = torch.fx.GraphModule(nn.Module(), graph)
+                if selected:
+                    self.assertEqual(select_splash_attention(gm), [splash])
+                else:
+                    with self.assertRaisesRegex(ValueError, "does not return"):
+                        select_splash_attention(gm)
+
+    def test_gated_delta_save_region(self) -> None:
+        from torchtitan.experiments.tpu.graph_trainer import (
+            tpu_memory_policy as policy_lib,
+        )
+
+        self.assertIn("gated_delta", policy_lib.SAVE_REGIONS)
+
+        # A test-only namespace, so this fake schema never collides with the
+        # real tt_qwen35 ops that tokamax_gated_delta registers in-process.
+        lib = torch.library.Library("tt_qwen35_test_policy", "FRAGMENT")
+        self.addCleanup(lib._destroy)
+        lib.define("gdn_fwd_res(Tensor x) -> (Tensor, Tensor)")
+        lib.define("rms_norm_gated_fwd(Tensor x) -> Tensor")
+        ns = torch.ops.tt_qwen35_test_policy
+        patcher = mock.patch.object(
+            policy_lib,
+            "GATED_DELTA_OP_PREFIXES",
+            ("tt_qwen35_test_policy::gdn_",),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        nodes = []
+        norms = []
+        for layer_id in range(4):
+            n = graph.call_function(ns.gdn_fwd_res.default, args=(x,))
+            n.meta["custom"] = {"module_fqn": f"layers.{layer_id}.attn"}
+            nodes.append(n)
+            norm = graph.call_function(ns.rms_norm_gated_fwd.default, args=(x,))
+            norm.meta["custom"] = {"module_fqn": f"layers.{layer_id}.attn.norm"}
+            norms.append(norm)
+        graph.output((*nodes, *norms))
+        gm = torch.fx.GraphModule(nn.Module(), graph)
+
+        found = policy_lib.select_gated_delta(gm)
+        self.assertEqual(found, nodes)
+        self.assertEqual([_get_layer_id(n) for n in found], [0, 1, 2, 3])
+        offloaded = policy_lib._select_offload_gdn_nodes(
+            gm, {found[3]}, num_offload_layers=2
+        )
+        # Layer 3 stays in HBM; of the rest, the evenly spaced first and last
+        # are offloaded with their gated RMSNorm.
+        self.assertEqual(offloaded, {nodes[0], nodes[2], norms[0], norms[2]})
+        self.assertEqual(
+            policy_lib._select_offload_gdn_nodes(gm, set(), 0), set()
+        )
+
+    def test_offload_gdn_layers_reaches_the_policy(self) -> None:
+        from torchtitan.experiments.tpu.graph_trainer import (
+            tpu_memory_policy as policy_lib,
+        )
+
+        torch.manual_seed(0)
+        traced, _ = _trace_toy(_MoEToy(_splash_cores()))
+        remove_parameter_gradient_markers_pass(traced.gm, traced.example_inputs)
+        config = _selective_config((), {"attention.inner_attention": 2})
+        config.compile.cpu_offload_budget_gb = 100.0
+        config.compile.full_recompute_save_ops = ""
+        config.compile.offload_gdn_layers = 3
+        with (
+            mock.patch.object(cpu_offload, "_MIN_OFFLOAD_BYTES", 0),
+            mock.patch.object(
+                policy_lib,
+                "_select_offload_gdn_nodes",
+                wraps=policy_lib._select_offload_gdn_nodes,
+            ) as select_spy,
+        ):
+            MEMORY_POLICY_REGISTRY["tpu_selective_and_offload"](
+                traced.gm, config=config
+            )
+        select_spy.assert_called_once()
+        self.assertEqual(select_spy.call_args.args[2], 3)
+
+
+class _RoeDispatchMoE(nn.Module):
+    """Toy MoE with ``moe.roe_routing`` and ``moe.ep_dispatch`` regions."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.proj = nn.Parameter(torch.randn(dim, dim) * 0.1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        with annotate_region(MOE_ROE_ROUTING):
+            routing_table = torch.argsort(x[:, 0].detach())
+        with annotate_region(MOE_EP_DISPATCH):
+            dispatched = x * 2.0
+        # Use both so neither region is dead-code-eliminated.
+        scale = (routing_table[:1].to(x.dtype) * 0.0) + 1.0
+        return (dispatched @ self.proj.to(x.dtype)) * scale
+
+
+class _RoeDispatchBlock(nn.Module):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.moe = _RoeDispatchMoE(dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.moe(x)
+
+
+class _RoeDispatchToy(nn.Module):
+    def __init__(self, dim: int = _DIM, n_layers: int = 2) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList(
+            _RoeDispatchBlock(dim) for _ in range(n_layers)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+
+class TestRoeRoutingRegion(unittest.TestCase):
+    def test_selects_roe_routing_without_ep_dispatch(self) -> None:
+        torch.manual_seed(0)
+        traced, _ = _trace_toy(_RoeDispatchToy())
+
+        selected = select_roe_routing(traced.gm)
+
+        self.assertGreater(len(selected), 0)
+        self.assertEqual(sorted({_get_layer_id(n) for n in selected}), [0, 1])
+        for node in selected:
+            self.assertEqual(node.meta["custom"][REMAT_REGION], MOE_ROE_ROUTING)
+
+    def test_inert_unless_listed_in_save_regions(self) -> None:
+        torch.manual_seed(0)
+        traced, _ = _trace_toy(_RoeDispatchToy())
+        roe_nodes = set(select_roe_routing(traced.gm))
+
+        # Without `moe.roe_routing` in `save_regions`, `moe.roe_routing` nodes
+        # are not selected (only `moe.ep_dispatch` is).
+        without_roe = select_saves(
+            traced.gm, resolve_save_regions(("moe.ep_dispatch",), {}), {}
+        )
+        self.assertGreater(len(without_roe), 0)
+        self.assertEqual(without_roe & roe_nodes, set())
+
+        # Listing `moe.roe_routing` resolves to ROE_ROUTING_REGION and saves
+        # only the routing-table nodes, leaving `moe.ep_dispatch` unsaved.
+        regions = resolve_save_regions(("moe.roe_routing",), {})
+        self.assertEqual(regions, [ROE_ROUTING_REGION])
+        with_roe = select_saves(traced.gm, regions, {})
+        self.assertEqual(with_roe, roe_nodes)
+
+
+class _IndexerMaskBlock(nn.Module):
+    """Toy V3.2 attention: a top-k mask from detached scores, in its region."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.proj = nn.Parameter(torch.randn(dim, dim) * 0.1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        scores = x @ self.proj.to(x.dtype)
+        kept = scores.detach()
+        threshold = kept.topk(_TOP_K, dim=-1).values[..., -1:]
+        with annotate_region(ATTENTION_INDEXER_MASK):
+            mask = (kept >= threshold).to(x.dtype)
+        return x + scores * mask
+
+
+class _IndexerMaskToy(nn.Module):
+    def __init__(self, dim: int = _DIM, n_layers: int = 2) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList(
+            _IndexerMaskBlock(dim) for _ in range(n_layers)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+
+class TestIndexerMaskRegion(unittest.TestCase):
+    def test_selects_the_indexer_mask_of_every_layer(self) -> None:
+        torch.manual_seed(0)
+        traced, _ = _trace_toy(_IndexerMaskToy())
+
+        selected = select_indexer_mask(traced.gm)
+
+        self.assertGreater(len(selected), 0)
+        self.assertEqual(sorted({_get_layer_id(n) for n in selected}), [0, 1])
+        for node in selected:
+            self.assertEqual(
+                node.meta["custom"][REMAT_REGION], ATTENTION_INDEXER_MASK
+            )
+        # Listing `attention.indexer_mask` resolves to INDEXER_MASK_REGION and
+        # saves exactly those nodes.
+        regions = resolve_save_regions((ATTENTION_INDEXER_MASK,), {})
+        self.assertEqual(regions, [INDEXER_MASK_REGION])
+        self.assertEqual(select_saves(traced.gm, regions, {}), set(selected))
 
 
 if __name__ == "__main__":

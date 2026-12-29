@@ -5,16 +5,16 @@
 
 from torchtitan.components import checkpointer as checkpoint
 from torchtitan.components import loss
-from torchtitan.components import metrics
-from torchtitan.components import optimizer
-from torchtitan.components.optimizer import lr_scheduler
+from torchtitan.observability import metrics
+from torchtitan.components import optim as optimizer
+from torchtitan.components.optim import lr_scheduler
 from torchtitan.config import configs
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import activation_checkpoint
 from torchtitan.experiments.tpu import tpu_job_config
 from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
-from torchtitan.protocols import model_spec
+from torchtitan.components.optim import Optim
 from . import model
-from . import parallelize
 
 
 def _2_7b(ssm_backend: str = "pallas", **kwargs) -> model.Mamba3Config:
@@ -43,18 +43,9 @@ def model_registry(
     ssm_backend: str = "pallas",
     seq_len: int | None = None,
     **kwargs,
-) -> model_spec.ModelSpec:
-  config = mamba3_configs[flavor](ssm_backend=ssm_backend, **kwargs)
-  return model_spec.ModelSpec(
-      name="mamba3",
-      flavor=flavor,
-      model=config,
-      max_context_length=seq_len or _DEFAULT_MAX_CONTEXT_LENGTH,
-      parallelize_fn=parallelize.parallelize_mamba3,
-      pipelining_fn=None,
-      post_optimizer_build_fn=None,
-      state_dict_adapter=None,
-  )
+) -> model.Mamba3Config:
+  del seq_len
+  return mamba3_configs[flavor](ssm_backend=ssm_backend, **kwargs)
 
 
 def mamba3_2_7b_256k() -> tpu_job_config.TPUTrainerConfig:
@@ -62,23 +53,23 @@ def mamba3_2_7b_256k() -> tpu_job_config.TPUTrainerConfig:
       loss=loss.CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       metrics=metrics.MetricsProcessor.Config(log_freq=1),
-      model_spec=model_registry("2.7B"),
+      model=model_registry("2.7B"),
       dataloader=c4_test_dataloader(),
-      optimizer=optimizer.default_adamw(lr=3e-4, implementation="foreach"),
-      lr_scheduler=lr_scheduler.LRSchedulersContainer.Config(
-          warmup_steps=100,
-          decay_ratio=0.8,
-          decay_type="linear",
-          min_lr_factor=0.0,
+      optim=Optim.Config(
+          optimizer=optimizer.default_adamw(lr=3e-4, implementation="foreach"),
+          lr_scheduler=lr_scheduler.LRSchedulersContainer.Config(
+              warmup_steps=100,
+              decay_ratio=0.8,
+              decay_type="linear",
+              min_lr_factor=0.0,
+          ),
       ),
       training=configs.TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=8 * 262144,
           max_context_length=262144,
           steps=1000,
       ),
-      parallelism=configs.ParallelismConfig(expert_parallel_degree=1),
-      checkpoint=checkpoint.CheckpointManager.Config(
-          interval=100, last_save_model_only=False
-      ),
+      parallelism=ParallelismConfig(expert_parallel_degree=1),
+      checkpointer=None,
       activation_checkpoint=activation_checkpoint.FullAC.Config(),
   )

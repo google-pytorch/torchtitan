@@ -1,10 +1,9 @@
 """Context parallelism (Ulysses and Load-Balanced KV All-Gather) for the TPU lane.
 
 As on GPU, a recipe turns CP on explicitly: it sets
-``parallelism.context_parallel_degree``, ``spmd_backend="spmd_types"`` and the
-load balancer, then applies core ``ContextParallelTransform`` with one of the
-TPU CP inner attentions below (see ``qwen3/config_registry.py``). Two
-strategies are provided:
+``parallelism.context_parallel_degree`` and the load balancer, then applies
+core ``ContextParallelTransform`` with one of the TPU CP inner attentions
+below (see ``qwen3/config_registry.py``). Two strategies are provided:
 
 1. ``all_gather`` (MaxText-style load-balanced KV All-Gather): Inputs
    are reordered into head-tail load-balanced order
@@ -23,6 +22,7 @@ strategies are provided:
 Tensor suffixes: ``T`` tokens, ``H`` heads, ``K`` qk head dim, ``V`` v head dim.
 """
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 import math
@@ -39,13 +39,13 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.distributed import fsdp as fsdp_mod
-from torchtitan.distributed.context_parallel.api import (
+from torchtitan.distributed.context_parallel import (
     _cp_shard_dims,
+    HeadTailCPLoadBalancer,
     prepare_context_parallel_input,
 )
-from torchtitan.distributed.parallel_dims import MeshAxisName
+from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
-from torchtitan.distributed.utils import get_spmd_backend
 from torchtitan.experiments.tpu.distributed.headtail import headtail_chunk_order
 from torchtitan.experiments.tpu.components.unflatten_shim import get_unflatten_seq_len
 from torchtitan.models.common.attention import (
@@ -55,7 +55,8 @@ from torchtitan.models.common.attention import (
     segment_ids_from_positions,
 )
 from torchtitan.models.common.cp_attention import CPInnerAttention
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "UlyssesCPInnerAttention",
@@ -64,7 +65,20 @@ __all__ = [
     "KVAllGatherCPInnerAttention",
     "KVAllGatherCPScaledDotProductInnerAttention",
     "KVAllGatherCPVarlenInnerAttention",
+    "cp_all_gather",
+    "cp_all_gather_with_grad",
+    "cp_all_to_all",
+    "cp_rank_tensor",
+    "init_cp_rank_buffer",
+    "module_cp_group",
+    "module_cp_rank",
+    "register_cp_rank_buffer",
+    "cp_reduce_scatter",
+    "register_tpu_cp_inner_attention",
+    "register_tpu_cp_reverter",
+    "register_tpu_cp_validator",
     "reorder_sequence",
+    "save_cp_mesh",
     "tpu_cp_inner_attention",
     "tpu_cp_load_balancer",
     "validate_tpu_context_parallel",
@@ -79,15 +93,18 @@ _HEAD_DIM = 1
 # populated during cp_shard / eager setup so torch.compile lifts it as a dynamic
 # graph input instead of baking a constant rank into the traced graph.
 _CP_RANK_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
+# Keys whose cache miss while tracing was already logged.
+_CP_RANK_MISS_WARNED: set[tuple[torch.device, int]] = set()
 
 
 def _normalize_cp_device(device: torch.device | str) -> torch.device:
   """Returns a canonical ``torch.device`` for ``_CP_RANK_CACHE`` keys.
 
-  ``_cache_cp_rank_for_mesh``, ``init_weights`` and ``_get_cp_rank_tensor``
+  ``_cache_cp_rank_for_mesh`` (from ``cp_shard``), ``init_weights`` and
+  ``cp_rank_tensor`` (KV all-gather attention, head-parallel GatedDeltaNet)
   receive the device from different sources (mesh ``device_type``,
-  ``buffer_device``, ``q_THK.device``). Normalizing ``cpu:0`` -> ``cpu`` and
-  filling in a missing accelerator index from the active device module's
+  ``buffer_device``, the activations' device). Normalizing ``cpu:0`` -> ``cpu``
+  and filling in a missing accelerator index from the active device module's
   ``current_device()`` (or 0) keeps all three on the same cache key.
   """
   dev = torch.device(device)
@@ -113,8 +130,154 @@ def _cache_cp_rank_for_mesh(cp_mesh: DeviceMesh) -> None:
     _CP_RANK_CACHE[key] = torch.tensor([r], dtype=torch.int32, device=dev)
 
 
+def cp_rank_tensor(device: torch.device | str, group: Any) -> torch.Tensor:
+  """This rank's index in the CP ``group`` as a ``(1,)`` int32 tensor.
+
+  The fallback of ``module_cp_rank`` for modules whose CP-rank buffer is not
+  filled. Under ``torch.compile`` the tensor cached by ``cp_shard`` (or by an
+  earlier eager call) becomes a graph input; the graph trainer's trace records
+  it as a constant, which is why the CP modules carry a buffer instead.
+
+  Args:
+    device: The device the tensor lives on.
+    group: The CP process group.
+
+  Returns:
+    The cached rank tensor (cached now on an eager miss). While tracing or
+    compiling, a miss returns an uncached tensor that the graph records as a
+    constant.
+  """
+  r = int(group.rank())
+  dev = _normalize_cp_device(device)
+  key = (dev, r)
+  cached = _CP_RANK_CACHE.get(key)
+  if cached is not None:
+    return cached
+  if torch.compiler.is_dynamo_compiling():
+    # No logging here: Dynamo cannot trace a logger call under fullgraph.
+    return torch.tensor([r], dtype=torch.int32, device=dev)
+  if _tracing() and key not in _CP_RANK_MISS_WARNED:
+    # Non-strict tracing (e.g. the graph trainer's export) runs this Python
+    # code as is: the rank becomes a constant of the traced graph.
+    _CP_RANK_MISS_WARNED.add(key)
+    logger.warning(
+        "CP rank cache miss while tracing for key=%s; baking rank %d into the"
+        " graph. Shard the inputs with the CP inner attention's cp_shard"
+        " before tracing.",
+        key,
+        r,
+    )
+  t = torch.tensor([r], dtype=torch.int32, device=dev)
+  if not _tracing():
+    _CP_RANK_CACHE[key] = t
+  return t
+
+
+_CP_RANK_BUFFER = "_cp_rank"
+
+
+def save_cp_mesh(module: torch.nn.Module, parallelism_context: Any) -> None:
+  """Saves the CP mesh on ``module``, for ``module_cp_group`` and its rank.
+
+  Called from ``parallelize`` when CP is on. ``spmd_mesh_group`` cannot find
+  the ``cp`` axis everywhere the module runs: the trainers run
+  ``init_weights`` before entering the SPMD context, and a scan with expert
+  parallelism runs its body under the EP sparse mesh, which has no ``cp``
+  axis (``_scan_spmd_mesh_window`` in graph_trainer/layer_stack.py).
+  """
+  get_mesh = getattr(parallelism_context, "get_optional_mesh", None)
+  module._cp_rank_mesh = get_mesh("cp") if callable(get_mesh) else None
+
+
+def register_cp_rank_buffer(
+    module: torch.nn.Module, parallelism_context: Any
+) -> None:
+  """Registers ``module``'s CP-rank buffer (non-persistent, ``(1,)`` int32).
+
+  Called from ``parallelize`` (after the states are distributed, as
+  ``TpuRoutedExperts`` does for its EP rank) when CP is on; ``init_states``
+  then fills it (``init_cp_rank_buffer``). Rank-dependent selections
+  (``index_select`` with the rank) read it through ``module_cp_rank``. As a
+  buffer it is a graph input under both ``torch.compile`` and the graph
+  trainer's ``make_fx`` trace, which lifts parameters and buffers but records
+  other captured tensors as constants: every CP rank runs the same program.
+
+  Also saves the CP mesh on ``module`` (``save_cp_mesh``).
+  """
+  if not parallelism_context.cp_enabled:
+    return
+  save_cp_mesh(module, parallelism_context)
+  module.register_buffer(
+      _CP_RANK_BUFFER, torch.zeros(1, dtype=torch.int32), persistent=False
+  )
+  module._cp_rank_ready = False
+
+
+def _module_cp_rank_index(module: torch.nn.Module) -> int | None:
+  """This rank's CP index from the saved CP mesh or the active SPMD mesh."""
+  mesh = getattr(module, "_cp_rank_mesh", None)
+  if mesh is not None:
+    return int(mesh.get_local_rank())
+  group = spmd_mesh_group(MeshAxisName.CP)
+  return None if group is None else int(group.rank())
+
+
+def module_cp_group(module: torch.nn.Module) -> Any:
+  """``module``'s CP group, from its saved CP mesh or the active SPMD mesh.
+
+  The saved mesh wins whenever there is one, so a CP layer runs its CP
+  collectives even where no SPMD mesh has a ``cp`` axis (the scan body under
+  EP). ``None`` for a CP group of one, as ``spmd_mesh_group``.
+  """
+  mesh = getattr(module, "_cp_rank_mesh", None)
+  if mesh is None:
+    return spmd_mesh_group(MeshAxisName.CP)
+  group = mesh.get_group()
+  return group if group.size() > 1 else None
+
+
+def init_cp_rank_buffer(
+    module: torch.nn.Module, buffer_device: torch.device | str | None
+) -> None:
+  """Fills ``module``'s CP-rank buffer.
+
+  ``buffer_device`` is ``None`` unless the states live on CPU (CPU offload,
+  seed checkpoint); the buffer has then already been moved to its device by
+  ``to_empty``, so it is refilled where it is. A meta buffer stays unfilled.
+  """
+  if _CP_RANK_BUFFER not in module._buffers:
+    return
+  device = (
+      buffer_device
+      if buffer_device is not None
+      else module._buffers[_CP_RANK_BUFFER].device
+  )
+  if torch.device(device).type == "meta":
+    return
+  rank = _module_cp_rank_index(module)
+  if rank is None:
+    return
+  setattr(
+      module,
+      _CP_RANK_BUFFER,
+      torch.tensor(
+          [rank], dtype=torch.int32, device=_normalize_cp_device(device)
+      ),
+  )
+  module._cp_rank_ready = True
+
+
+def module_cp_rank(
+    module: torch.nn.Module, device: torch.device | str, group: Any
+) -> torch.Tensor:
+  """``module``'s CP-rank buffer, or ``cp_rank_tensor`` if it is not filled."""
+  if getattr(module, "_cp_rank_ready", False):
+    return getattr(module, _CP_RANK_BUFFER)
+  return cp_rank_tensor(device, group)
+
+
 def _type_checking() -> bool:
-  return get_spmd_backend() == "spmd_types" and spmd.is_type_checking()
+  return spmd.is_type_checking()
 
 
 def _tracing() -> bool:
@@ -204,6 +367,104 @@ def _all_gather_kv(
   return _AllGatherKV.apply(x, group, seq_dim, reduce_dtype)
 
 
+def cp_all_to_all(
+    x: torch.Tensor, group: Any, *, src_dim: int, dst_dim: int
+) -> torch.Tensor:
+  """Reshards ``x`` from ``S(src_dim)`` to ``S(dst_dim)`` over the CP ``group``.
+
+  Differentiable (the backward is the reverse all-to-all), eager
+  (``spmd.redistribute``) or traced (functional collectives). The received
+  chunks are concatenated along ``src_dim`` in rank order.
+  """
+  return _all_to_all(x, group, src_dim=src_dim, dst_dim=dst_dim)
+
+
+@spmd.no_typecheck()
+def cp_all_gather(x: torch.Tensor, group: Any, *, dim: int = 0) -> torch.Tensor:
+  """All-gathers ``x`` along ``dim`` over the CP ``group``, in rank order.
+
+  Forward only, for metadata such as ``positions``: the traced collective has
+  no gradient, so ``x`` must not require one.
+
+  Raises:
+    ValueError: If ``x`` requires a gradient.
+  """
+  if x.requires_grad:
+    raise ValueError(
+        "cp_all_gather is forward-only; for activations use"
+        " cp_all_gather_with_grad or cp_all_to_all."
+    )
+  if _tracing():
+    return _wait(funcol.all_gather_tensor(x, dim, group))
+  return spmd.redistribute(x, group, src=spmd.S(dim), dst=spmd.R)
+
+
+def cp_all_gather_with_grad(
+    x: torch.Tensor,
+    group: Any,
+    *,
+    dim: int = _TOKEN_DIM,
+    reduce_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+  """All-gathers activations ``x`` along ``dim`` over the CP ``group``.
+
+  Differentiable: the backward reduce-scatters the gradient in
+  ``reduce_dtype``, as KV all-gather CP does for K and V.
+  """
+  return _all_gather_kv(x, group, seq_dim=dim, reduce_dtype=reduce_dtype)
+
+
+class _ReduceScatterSum(torch.autograd.Function):
+  """Reduce-scatter (sum) in forward, all-gather in backward."""
+
+  @staticmethod
+  def forward(
+      ctx,
+      x: torch.Tensor,
+      group: Any,
+      dim: int,
+      reduce_dtype: torch.dtype,
+  ) -> torch.Tensor:
+    ctx.group = group
+    ctx.dim = dim
+    ctx.set_materialize_grads(False)
+    out = _wait(
+        funcol.reduce_scatter_tensor(
+            x.to(reduce_dtype).contiguous(), "sum", dim, group
+        )
+    )
+    return out.to(x.dtype)
+
+  @staticmethod
+  @spmd.no_typecheck()
+  def backward(ctx, grad_out: torch.Tensor | None):
+    if grad_out is None:
+      return None, None, None, None
+    grad = _wait(
+        funcol.all_gather_tensor(grad_out.contiguous(), ctx.dim, ctx.group)
+    )
+    return grad, None, None, None
+
+
+@spmd.no_typecheck()
+def cp_reduce_scatter(
+    x: torch.Tensor,
+    group: Any,
+    *,
+    dim: int = _TOKEN_DIM,
+    reduce_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+  """Sums per-rank partial ``x`` over the CP ``group`` and scatters ``dim``.
+
+  Each rank gets its ``1 / cp`` slice of ``dim`` (rank order), summed in
+  ``reduce_dtype`` and cast back to ``x.dtype``. Differentiable: the backward
+  all-gathers the gradient. Uses functional collectives in eager and traced
+  mode (no spmd_types typing: ``x`` holds per-rank partial sums that the
+  callers do not annotate), and the caller re-asserts the output's SPMD type.
+  """
+  return _ReduceScatterSum.apply(x, group, dim, reduce_dtype)
+
+
 def reorder_sequence(
     tensor: torch.Tensor,
     cp_size: int,
@@ -291,19 +552,22 @@ def _full_sequence_segment_ids(
     positions: torch.Tensor, group: Any
 ) -> torch.Tensor:
   """Fallback packed-document ``segment_ids`` when ``cp_shard`` was not used."""
-  if _tracing():
-    positions = _wait(funcol.all_gather_tensor(positions, _TOKEN_DIM, group))
-  else:
-    positions = spmd.redistribute(
-        positions, group, src=spmd.S(_TOKEN_DIM), dst=spmd.R
-    )
-  return _orig_segment_ids_from_positions(positions)
+  return _orig_segment_ids_from_positions(
+      cp_all_gather(positions, group, dim=_TOKEN_DIM)
+  )
 
 
 class _TPUCPInnerAttention(CPInnerAttention):
   """Shared base for TPU CP inner attentions with pluggable local attention."""
 
   _local_attn_override: Callable[..., torch.Tensor] | None = None
+
+  @staticmethod
+  def prepare_cp_metadata(
+      attention_metadata: Any, *, permutation: torch.Tensor | None
+  ) -> Any:
+    del permutation
+    return attention_metadata
 
   # TODO: Replace set_local_attention (runtime kernel injection) with
   # first-class Splash/Tokamax InnerAttention configs with a CP counterparts
@@ -341,6 +605,9 @@ class UlyssesCPInnerAttention(_TPUCPInnerAttention):
     # no per-rank causal imbalance to load-balance. Precompute full-sequence
     # segment_ids once per step before sharding positions so Decoder.forward
     # can thread them into every layer without per-layer positions all-gathers.
+    # Cache the CP rank tensor before tracing for head-parallel layers that
+    # select their rank's heads (e.g. Qwen3.5's GatedDeltaNet).
+    _cache_cp_rank_for_mesh(cp_mesh)
     _patch_segment_ids_from_positions()
     raw_positions = input_dict.get("positions")
     full_segment_ids = (
@@ -359,6 +626,11 @@ class UlyssesCPInnerAttention(_TPUCPInnerAttention):
     if attention_masks is not None:
       input_dict["attention_masks"] = attention_masks
     return input_dict
+
+  def _parallelize(self, parallelism_context: Any) -> None:
+    super()._parallelize(parallelism_context)  # pyrefly: ignore[missing-attribute]
+    if parallelism_context.cp_enabled:
+      save_cp_mesh(self, parallelism_context)
 
   def local_forward(self, q_THK, k_THK, v_THV, **kwargs) -> torch.Tensor:
     """The wrapped single-device inner attention."""
@@ -393,7 +665,7 @@ class UlyssesCPInnerAttention(_TPUCPInnerAttention):
           "Ulysses CP supports out_transform only with VarlenInnerAttention"
           " and no attention kernel plugged in."
       )
-    group = spmd_mesh_group(MeshAxisName.CP)
+    group = module_cp_group(self)
     if group is None:
       raise RuntimeError("CP attention requires an active CP mesh axis.")
     cp = group.size()
@@ -447,6 +719,10 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
     # The local attention kernel, plugged in with set_local_attention.
     self.set_local_attention(None)
 
+  def _parallelize(self, parallelism_context: Any) -> None:
+    super()._parallelize(parallelism_context)  # pyrefly: ignore[missing-attribute]
+    register_cp_rank_buffer(self, parallelism_context)
+
   def _init_self_buffers(
       self, *, buffer_device: torch.device | None = None
   ) -> None:
@@ -462,6 +738,7 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
   def _maybe_cache_cp_rank(
       self, buffer_device: torch.device | str | None
   ) -> None:
+    init_cp_rank_buffer(self, buffer_device)
     group = spmd_mesh_group(MeshAxisName.CP)
     if (
         group is not None
@@ -477,22 +754,7 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
   def _get_cp_rank_tensor(
       self, device: torch.device, group: Any
   ) -> torch.Tensor:
-    r = int(group.rank())
-    dev = _normalize_cp_device(device)
-    key = (dev, r)
-    cached = _CP_RANK_CACHE.get(key)
-    if cached is not None:
-      return cached
-    if _tracing():
-      logger.debug(
-          "CP rank cache miss while tracing for key=%s; falling back to inline"
-          " tensor creation.",
-          key,
-      )
-    t = torch.tensor([r], dtype=torch.int32, device=dev)
-    if not _tracing():
-      _CP_RANK_CACHE[key] = t
-    return t
+    return module_cp_rank(self, device, group)
 
   @classmethod
   def cp_shard(
@@ -695,12 +957,7 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
   ) -> torch.Tensor:
     """All-gather sharded ``positions`` and return contiguous ``(B, S)`` ``segment_ids``."""
     cp = group.size()
-    if _tracing():
-      pos_ag = _wait(funcol.all_gather_tensor(positions, _TOKEN_DIM, group))
-    else:
-      pos_ag = spmd.redistribute(
-          positions, group, src=spmd.S(_TOKEN_DIM), dst=spmd.R
-      )
+    pos_ag = cp_all_gather(positions, group, dim=_TOKEN_DIM)
     pos_bs = (
         pos_ag.reshape(cp, bsz, q_seq_len)
         .movedim(0, 1)
@@ -752,7 +1009,7 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
             " (tests, tiny models)."
         )
       local_attn = self.local_forward
-    group = spmd_mesh_group(MeshAxisName.CP)
+    group = module_cp_group(self)
     if group is None:
       raise RuntimeError("CP attention requires an active CP mesh axis.")
     cp = group.size()
@@ -822,13 +1079,7 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
             positions, group, bsz, q_seq_len
         )
       elif seg is not None and seg.numel() == bsz * q_seq_len:
-        seg_ag = (
-            _wait(funcol.all_gather_tensor(seg, _TOKEN_DIM, group))
-            if _tracing()
-            else spmd.redistribute(
-                seg, group, src=spmd.S(_TOKEN_DIM), dst=spmd.R
-            )
-        )
+        seg_ag = cp_all_gather(seg, group, dim=_TOKEN_DIM)
         seg_bs = (
             seg_ag.reshape(cp, bsz, q_seq_len)
             .movedim(0, 1)
@@ -856,7 +1107,7 @@ class UlyssesCPScaledDotProductInnerAttention(
 ):
 
   @dataclass(kw_only=True, slots=True)
-  class Config(ScaledDotProductInnerAttention.Config):
+  class Config(CPInnerAttention.Config, ScaledDotProductInnerAttention.Config):
     pass
 
 
@@ -865,7 +1116,7 @@ class UlyssesCPVarlenInnerAttention(
 ):
 
   @dataclass(kw_only=True, slots=True)
-  class Config(VarlenInnerAttention.Config):
+  class Config(CPInnerAttention.Config, VarlenInnerAttention.Config):
     pass
 
 
@@ -874,7 +1125,7 @@ class KVAllGatherCPScaledDotProductInnerAttention(
 ):
 
   @dataclass(kw_only=True, slots=True)
-  class Config(ScaledDotProductInnerAttention.Config):
+  class Config(CPInnerAttention.Config, ScaledDotProductInnerAttention.Config):
     reduce_dtype: Literal["float32", "bfloat16"] = "float32"
     allow_reference_attention: bool = False
     """Run ``local_forward`` on TPU when no kernel is plugged in (tests, tiny models)."""
@@ -885,7 +1136,7 @@ class KVAllGatherCPVarlenInnerAttention(
 ):
 
   @dataclass(kw_only=True, slots=True)
-  class Config(VarlenInnerAttention.Config):
+  class Config(CPInnerAttention.Config, VarlenInnerAttention.Config):
     reduce_dtype: Literal["float32", "bfloat16"] = "float32"
     allow_reference_attention: bool = False
     """Run ``local_forward`` on TPU when no kernel is plugged in (tests, tiny models)."""
@@ -893,8 +1144,10 @@ class KVAllGatherCPVarlenInnerAttention(
 
 CPStrategy = Literal["ulysses", "all_gather"]
 
-# (single-device inner attention, Ulysses CP, KV All-Gather CP)
-_CP_INNER_ATTENTIONS = (
+# (single-device inner attention, Ulysses CP, KV All-Gather CP). Model packages
+# add CP variants of their own inner attentions with
+# `register_tpu_cp_inner_attention`.
+_CP_INNER_ATTENTIONS: list[tuple[type[Any], type[Any], type[Any]]] = [
     (
         ScaledDotProductInnerAttention,
         UlyssesCPScaledDotProductInnerAttention,
@@ -905,7 +1158,95 @@ _CP_INNER_ATTENTIONS = (
         UlyssesCPVarlenInnerAttention,
         KVAllGatherCPVarlenInnerAttention,
     ),
-)
+]
+
+
+def register_tpu_cp_inner_attention(
+    single: type[Any], ulysses: type[Any], all_gather: type[Any]
+) -> None:
+  """Registers the Ulysses and KV all-gather CP versions of ``single``.
+
+  ``tpu_cp_inner_attention`` then maps ``single`` to them, and
+  ``revert_tpu_context_parallel`` maps them back. ``ulysses`` and
+  ``all_gather`` must subclass ``single`` and ``UlyssesCPInnerAttention`` /
+  ``KVAllGatherCPInnerAttention``.
+
+  Args:
+    single: A single-device inner attention class.
+    ulysses: Its Ulysses CP version.
+    all_gather: Its KV all-gather CP version.
+  """
+  for cls, mixin in (
+      (ulysses, UlyssesCPInnerAttention),
+      (all_gather, KVAllGatherCPInnerAttention),
+  ):
+    if not (issubclass(cls, single) and issubclass(cls, mixin)):
+      raise TypeError(
+          f"{cls.__qualname__} must subclass {single.__qualname__} and"
+          f" {mixin.__qualname__}."
+      )
+  entry = (single, ulysses, all_gather)
+  for registered in _CP_INNER_ATTENTIONS:
+    if registered[0] is single and registered != entry:
+      raise ValueError(
+          f"{single.__qualname__} already has TPU CP inner attentions"
+          f" {registered[1].__qualname__} / {registered[2].__qualname__}."
+      )
+  if entry not in _CP_INNER_ATTENTIONS:
+    _CP_INNER_ATTENTIONS.append(entry)
+
+
+# Extra CP checks for layers other than attention (e.g. Qwen3.5's
+# GatedDeltaNet), registered by the model packages that define those layers;
+# each is called as fn(model, parallelism) by validate_tpu_context_parallel.
+_TPU_CP_VALIDATORS: list[Callable[[Any, Any], None]] = []
+
+
+def register_tpu_cp_validator(
+    fn: Callable[[Any, Any], None],
+) -> Callable[[Any, Any], None]:
+  """Registers a CP validator for ``validate_tpu_context_parallel``.
+
+  It is called as ``fn(model, parallelism)``.
+
+  Lets a model package reject CP configs of its own layers (e.g. a sequence
+  mixer that is not CP-aware) instead of training them on token shards as if
+  they were whole sequences. Usable as a decorator.
+
+  Args:
+    fn: Raises if the model config is invalid under the parallelism config.
+
+  Returns:
+    ``fn``.
+  """
+  if fn not in _TPU_CP_VALIDATORS:
+    _TPU_CP_VALIDATORS.append(fn)
+  return fn
+
+
+# Reverts of CP layers other than attention, registered by the model packages
+# that define them; each is called as fn(model) by revert_tpu_context_parallel.
+_TPU_CP_REVERTERS: list[Callable[[Any], None]] = []
+
+
+def register_tpu_cp_reverter(
+    fn: Callable[[Any], None],
+) -> Callable[[Any], None]:
+  """Registers ``fn(model)`` to run in ``revert_tpu_context_parallel``.
+
+  Lets a model package swap its own CP layers (e.g. a head-parallel sequence
+  mixer that requires an active CP group) back to their single-device versions
+  for a ``cp == 1`` rerun of a CP recipe. Usable as a decorator.
+
+  Args:
+    fn: Converts the model config's CP layers back in place.
+
+  Returns:
+    ``fn``.
+  """
+  if fn not in _TPU_CP_REVERTERS:
+    _TPU_CP_REVERTERS.append(fn)
+  return fn
 
 
 def tpu_cp_inner_attention(base: type[Any], strategy: CPStrategy) -> type[Any]:
@@ -922,10 +1263,13 @@ def tpu_cp_inner_attention(base: type[Any], strategy: CPStrategy) -> type[Any]:
   for single, ulysses, all_gather in _CP_INNER_ATTENTIONS:
     if base is single:
       return all_gather if strategy == "all_gather" else ulysses
+  supported = ", ".join(
+      single.__qualname__ for single, _, _ in _CP_INNER_ATTENTIONS
+  )
   raise ValueError(
       f"No TPU CP inner attention for {base.__qualname__}; TPU CP supports"
-      " ScaledDotProductInnerAttention and VarlenInnerAttention (Flex"
-      " attention does not run on TPU)."
+      f" {supported} (Flex attention does not run on TPU; see"
+      " register_tpu_cp_inner_attention)."
   )
 
 
@@ -1063,7 +1407,9 @@ def validate_tpu_context_parallel(
   CP + TP/EP under FSDP2 on torch builds that ``install_tpu_cp_patches``
   cannot fix and, given ``training`` (and ``splash_attention_kernel``), the
   sequence lengths each strategy can shard and the Splash block sizes for
-  them. Does not modify anything.
+  them. Then runs the validators model packages registered with
+  ``register_tpu_cp_validator`` for their non-attention layers (e.g. Qwen3.5's
+  GatedDeltaNet). Does not modify anything.
   """
   cp = parallelism.context_parallel_degree
   if cp <= 1:
@@ -1095,8 +1441,12 @@ def validate_tpu_context_parallel(
     if issubclass(owner, KVAllGatherCPInnerAttention):
       strategy = "all_gather"
       expected_lb = "headtail"
+      # Varlen windows are (left, right) pairs (a list when parsed from a
+      # config file or the command line); SDPA-based inner attentions (e.g.
+      # SlidingWindowScaledDotProductInnerAttention) keep a causal int window
+      # or None.
       window = getattr(attn.inner_attention, "window_size", (-1, 0))
-      if window[1] != 0:
+      if isinstance(window, (tuple, list)) and window[1] != 0:
         raise NotImplementedError(
             f"{fqn}.inner_attention: KV all-gather CP supports causal"
             f" attention only, i.e. window_size=(left, 0); got {window}."
@@ -1106,7 +1456,10 @@ def validate_tpu_context_parallel(
       expected_lb = None
     else:
       continue
-    if parallelism.context_parallel_load_balancer != expected_lb:
+    actual_lb = parallelism.context_parallel_load_balancer
+    if isinstance(actual_lb, HeadTailCPLoadBalancer.Config):
+      actual_lb = "headtail"
+    if actual_lb != expected_lb:
       raise ValueError(
           f"{fqn}.inner_attention uses {owner.__qualname__}, so"
           f" context_parallel_load_balancer must be {expected_lb!r}, got"
@@ -1119,6 +1472,8 @@ def validate_tpu_context_parallel(
       _validate_sequence_lengths(
           strategy, cp, training, splash_attention_kernel
       )
+  for validator in _TPU_CP_VALIDATORS:
+    validator(model, parallelism)
 
 
 def revert_tpu_context_parallel(model: Any) -> None:
@@ -1126,7 +1481,8 @@ def revert_tpu_context_parallel(model: Any) -> None:
 
   Lets a CP recipe be rerun on one device (cp == 1), e.g. as the CPU
   reference in the distributed parity tests; core validation rejects CP
-  attention when cp == 1.
+  attention when cp == 1. Then runs the reverters model packages registered
+  with ``register_tpu_cp_reverter`` for their non-attention CP layers.
   """
   for _, attn, _, _ in model.traverse(BaseAttention.Config):
     owner = attn.inner_attention._owner
@@ -1135,7 +1491,10 @@ def revert_tpu_context_parallel(model: Any) -> None:
         attn.inner_attention = single.Config(**{
             f.name: getattr(attn.inner_attention, f.name)
             for f in fields(single.Config)
+            if f.init
         })
+  for reverter in _TPU_CP_REVERTERS:
+    reverter(model)
 
 
 _patched = False
@@ -1163,21 +1522,22 @@ def install_tpu_cp_patches() -> None:
     return
   resolve = fsdp_mod.resolve_fsdp_mesh
 
-  def resolve_flattened(parallel_dims):
-    mesh, dims = resolve(parallel_dims)
+  def resolve_flattened(parallelism_context):
+    mesh, dims = resolve(parallelism_context)
     if (
         dims is None
-        or not parallel_dims.cp_enabled
-        or parallel_dims.tp_enabled
-        or parallel_dims.ep_enabled
+        or not parallelism_context.cp_enabled
+        or parallelism_context.tp_enabled
+        or parallelism_context.ep_enabled
     ):
       return mesh, dims
     shard = mesh["dp_shard", "cp"]._flatten("dp_shard_cp")
-    if parallel_dims.dp_replicate_enabled:
+    if parallelism_context.dp_replicate_enabled:
       shard = DeviceMesh._concatenate([mesh["dp_replicate"], shard])
     return shard, None
 
-  # Model parallelize modules bind the function at import time.
+  # `torchtitan.distributed.fsdp` itself (the models' `_apply_fsdp` import the
+  # function from it when called) and any module that bound it at import time.
   for name, mod in list(sys.modules.items()):
     if (
         name.startswith("torchtitan.")

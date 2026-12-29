@@ -1,11 +1,14 @@
 """TPU job config."""
 
 import dataclasses
-from typing import Literal
+from typing import Any, Literal
 
 import torchtitan.config
+from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.experiments.tpu import tpu_flags
+from torchtitan.experiments.tpu.checkpointer import mtc_config
 from torchtitan.experiments.tpu.distributed.cp_attention import validate_tpu_context_parallel
+from torchtitan.experiments.tpu.goodput import config as goodput_config
 import torchtitan.trainer
 
 
@@ -35,14 +38,197 @@ class TPUConfig:
       "DEFER_NEVER",
       "DEFER_NEVER_AND_LAUNCH_BLOCKING",
   ] = ""
+  # Optional CLI overrides forwarded to `use_expert_parallel` under EP > 1.
+  # `ep_transport`: None keeps each MoE dispatcher's explicit transport and
+  # uses "auto" where none is set; any value here applies to every dispatcher.
+  # "ring_of_experts" needs a TPU and hidden_dim % 128 == 0 and raises
+  # otherwise; "auto" then picks "ragged_all_to_all".
+  # `ep_capacity_factor`: multiples of the balanced per-rank routed rows
+  # `T * top_k`. On "ragged_all_to_all" it bounds the receive buffer and
+  # expert rows; on "ring_of_experts" only the locally gathered expert rows
+  # (rounded up to a multiple of 1024; the all-gather stays full size).
+  # None keeps the dispatcher's factor (default: dropless).
+  ep_transport: Literal[
+      "all_to_all", "ragged_all_to_all", "ring_of_experts", "auto"
+  ] | None = None
+  ep_scale_before_down_proj: bool | None = None
+  ep_capacity_factor: float | None = None
+  # `ep_overflow_mode`: "drop" (the dispatcher default) drops routes past the
+  # capacity; "chunked" runs them in extra capacity-sized windows inside a
+  # while loop that runs zero iterations without overflow, so nothing is
+  # dropped (ring_of_experts only). None keeps the dispatcher's mode.
+  ep_overflow_mode: Literal["drop", "chunked"] | None = None
+  ep_token_chunks: int | None = None
+  ep_max_inflight_chunks: int | None = None
+  # False sums each layer's cross-chunk expert dWeights in BF16 instead of FP32.
+  ep_chunk_dw_fp32: bool | None = None
+  # True all-gathers Ring-of-Experts top-k expert ids and routing scores once
+  # per layer across EP instead of once per token chunk.
+  ep_pack_routing_all_gather: bool | None = None
+  # False switches paired W1+W3 Pallas grouped matmuls to unpaired under EP.
+  ep_paired_grouped_mm: bool | None = None
+  # True runs the Ring-of-Experts token all-gather and combine reduce-scatter
+  # on the TensorCore kernels' 3D `[T, D // 128, 128]` token view, so XLA
+  # relayouts only rank-local tokens instead of the all-gathered buffer;
+  # False forces the 2D `[T, D]` view. None keeps the dispatcher's setting,
+  # by default automatic: a tile-padding rule that picks 3D iff
+  # `(D // 128) % packed_row_tile == 0` (16 for BF16, 8 for FP32) to avoid
+  # padded ICI bytes. It is not a general performance rule: models where 3D
+  # pads (e.g. BF16 D = 7168) may still prefer forcing True if the relayout
+  # savings outweigh the padding.
+  ep_roe_3d_tokens: bool | None = None
+  # Override the Ring-of-Experts gather-reduce token block size.
+  ep_roe_reduce_block_size: int | None = None
+  # True carries the routes' scores through the Ring-of-Experts routing sort
+  # instead of index-gathering the window's scores (see
+  # `TpuAllToAllTokenDispatcher.Config.roe_sorted_row_scales`).
+  ep_roe_sorted_row_scales: bool | None = None
+  # True selects every router's top-k scores with VPU masks in both passes
+  # instead of an index gather (`TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd`).
+  ep_router_vpu_gather: bool | None = None
+  # True quantizes tokens row-wise to e4m3 + FP32 scale before the
+  # Ring-of-Experts all-gather and feeds them directly to FP8 experts.
+  ep_quantize_token_all_gather: bool | None = None
+  # True fuses BF16 Ring-of-Experts combine + backward dY gather + W2 dgrad +
+  # SwiGLU backward into `gmm_v2_swiglu_combine_mlp` (requires
+  # `ep_scale_before_down_proj=True` and `use_gmm_v2=True` on
+  # `TpuGroupedExperts`).
+  ep_roe_bf16_fused_bwd_gather: bool | None = None
+  # TpuGraphTrainer only. True logs each MoE layer's required EP capacity
+  # factor on every metrics step: the smallest `ep_capacity_factor` that would
+  # have dropped no route in that step. That is the most-loaded token chunk's
+  # routes to one rank's experts over the chunk's balanced share `T * top_k`,
+  # maxed over the ranks, before Ring-of-Experts rounds the buffer up to 1024
+  # rows. Works dropless too, so a dropless run shows how often a capped
+  # buffer would overflow. Not an `ep_*` field: those configure the EP layers
+  # (`use_expert_parallel_from_config`), and this only logs.
+  log_required_ep_capacity_factor: bool = False
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]
 TpuTrainerOptimizerCompileMode = Literal["eager", "separate_graph"]
 
 
+def sync_compile_components(compile_config: Any) -> None:
+  """Makes ``components`` (what upstream reads) follow the fork's ``enable``.
+
+  Upstream consumers read "compile is not None and <component> in components"
+  (model parallelize fns, config validation, loss build), so a disabled TPU
+  compile config must present no components. The components asked for are kept
+  in ``enabled_components`` and come back when the config is enabled: tyro
+  builds ``--compile.enable`` from the recipe's default instance, whose
+  ``components`` is already empty when the recipe leaves compile off.
+  """
+  if compile_config.components:
+    compile_config.enabled_components = list(compile_config.components)
+  elif compile_config.enabled_components is None:
+    compile_config.enabled_components = []
+  compile_config.components = (
+      list(compile_config.enabled_components) if compile_config.enable else []
+  )
+
+
+def validate_compile_components(compile_config: Any) -> None:
+  """Raises when ``enable`` and ``components`` of a TPU compile config disagree.
+
+  ``sync_compile_components`` runs when the config is constructed, so
+  assigning ``config.compile.enable`` afterwards leaves ``components`` as it
+  was: set to True, consumers that read ``components`` silently skip
+  torch.compile; set to False, upstream's ``"model" in compile.components``
+  checks still compile. The TPU entry points call this before building a
+  trainer.
+
+  Raises:
+    ValueError: If ``enable`` is set and ``components`` is empty, or ``enable``
+      is unset and ``components`` is not empty.
+  """
+  if compile_config is None or not hasattr(compile_config, "enable"):
+    return
+  how = (
+      " Set compile.enable when the config is constructed (--compile.enable /"
+      " --compile.no-enable, or dataclasses.replace(config.compile,"
+      " enable=...)) instead of assigning it afterwards."
+  )
+  if compile_config.enable and not compile_config.components:
+    raise ValueError(
+        "compile.enable is set but compile.components is empty, so the"
+        " components would not be compiled; list the components to compile."
+        + how
+    )
+  if not compile_config.enable and compile_config.components:
+    raise ValueError(
+        "compile.enable is unset but compile.components is"
+        f" {compile_config.components}, which upstream consumers would still"
+        " compile." + how
+    )
+
+
+def requested_compile_components(compile_config: Any) -> list[str]:
+  """Components ``compile_config`` compiles when enabled."""
+  requested = getattr(compile_config, "enabled_components", None)
+  return list(requested if requested else compile_config.components)
+
+
 @dataclasses.dataclass(kw_only=True, slots=True)
-class TpuTrainerCompileConfig(torchtitan.config.CompileConfig):
+class TpuCompileConfig(LocalCompileConfig):
+  """The block-level compile policy upstream's ``CompileConfig`` used to carry.
+
+  Upstream #4895 removed ``CompileConfig`` (``components`` / ``backend``) and
+  replaced ``Trainer.Config.compile`` with ``LocalCompileConfig``, which only
+  names inductor-compiled regions (gated RMSNorm, loss). The TPU parallelize
+  paths still compile each transformer block with the ``tpu`` backend, so the
+  fork keeps the old fields on top of upstream's, with ``regions`` empty: the
+  inductor regions have no TPU lowering.
+  """
+
+  # Upstream ec953b36 dropped ``CompileConfig.enable`` in favour of
+  # ``Trainer.Config.compile`` being ``None``. The TPU compile config also
+  # carries execution controls that apply when torch.compile is off, so it is
+  # always present and keeps the explicit switch.
+  # TODO: move the TorchTPU execution controls
+  # (materialize_forward_before_backward, optimizer_compile, compile_grad_norm)
+  # out of this config so it can follow upstream's `compile=None` convention,
+  # then drop `enable`, `enabled_components` and the enable/components sync
+  # and validation.
+  enable: bool = False
+  enable_async_tensor_parallel: bool = False
+  components: list[str] = dataclasses.field(
+      default_factory=lambda: ["model", "loss"]
+  )
+  """Which components to compile block-wise (``model``) or wrap (``loss``)."""
+  backend: str = "inductor"
+  regions: list[str] = dataclasses.field(default_factory=list)
+  # ``components`` to restore when ``enable`` is set; maintained by
+  # ``sync_compile_components``, not a user option.
+  enabled_components: list[str] | None = None
+
+  def __post_init__(self) -> None:
+    allowed = frozenset({"model", "loss"})
+    unknown = [c for c in self.components if c not in allowed]
+    if unknown:
+      raise ValueError(
+          f"Unknown compile.components entries {unknown}; "
+          f"allowed values are {sorted(allowed)}"
+      )
+    if self.enable_async_tensor_parallel and "model" not in self.components:
+      raise ValueError("Async TP requires 'model' in compile.components.")
+    sync_compile_components(self)
+
+  def apply_model_compile(
+      self, model: Any, *, parallelism_context: Any = None
+  ) -> None:
+    """Applies block-level ``torch.compile`` when enabled for ``"model"``."""
+    from torchtitan.experiments.tpu.components.compile import apply_compile  # pylint: disable=g-import-not-at-top
+
+    apply_compile(
+        model,
+        compile_config=self,
+        parallelism_context=parallelism_context,
+    )
+
+
+@dataclasses.dataclass(kw_only=True, slots=True)
+class TpuTrainerCompileConfig(TpuCompileConfig):
   """Generic compile policy plus regular-Trainer TorchTPU controls."""
 
   # TPU model families support different subsets: Llama/Qwen use
@@ -122,6 +308,17 @@ class SplashAttentionKernelConfig:
   # Tokamax skips tiles with no same-document pair, but a vmapped call must keep
   # every tile that any example in the batch needs.
   use_batch_loop_fwd: bool = False
+  # Tokamax only. Compute the backward with the transposed Splash kernel
+  # (kernels/splash_tbwd.py: one call for the whole batch, dK/dV produced
+  # transposed so P and dS fill the MXU) instead of Tokamax's dkv kernel; the
+  # forward is unchanged. Takes precedence over use_vmap_bwd. Supports causal
+  # self-attention (optional packed-document segment ids), bf16, 2-16 query
+  # heads per KV head, head_dim a multiple of 32 and >= 64, seq_len a multiple
+  # of 128, within a VMEM / SMEM estimate (see "Supported shapes" in
+  # splash_tbwd.py); no window and no context parallelism. Anything else
+  # (and 1 query head per KV head, where Tokamax is faster) warns and uses the
+  # Tokamax backward.
+  use_transposed_bwd: bool = False
   # Splash attention block sizes for performance optimization.
   sa_block_q: int = 512
   sa_block_kv: int = 512
@@ -136,6 +333,46 @@ class SplashAttentionKernelConfig:
   sa_q_layout: str = "HEAD_DIM_MINOR"
   sa_k_layout: str = "HEAD_DIM_MINOR"
   sa_v_layout: str = "HEAD_DIM_MINOR"
+  # The fields below tune the SplashAttention module that
+  # use_splash_attention_kernel patches in (kernels/splash_attention.py).
+  # Defaults keep its behavior unchanged.
+  # Dispatch SplashAttention to the Tokamax kernel, keeping its per-call block
+  # sizes and per-row batching. Unlike use_tokamax_splash_attention_kernel
+  # (a separate patch with fixed tiles), the Tokamax tiles here are picked per
+  # call from the sequence length, the *_override fields and
+  # sa_max_compute_block; sa_q/k/v_layout, use_vmap_bwd, use_batch_loop_fwd and
+  # use_transposed_bwd also apply. Needs use_splash_attention_kernel=True.
+  sa_use_tokamax: bool = False
+  # Cap on the per-call block size SplashAttention picks for auto block sizes
+  # (None: 512, or 2048 on the Tokamax path).
+  sa_max_block: int | None = None
+  # Cap on the *_compute blocks of the per-call block sizes; rounded down to a
+  # power of two dividing the block. Non-positive means the default.
+  sa_max_compute_block: int = 1024
+  # Per-call block size overrides. A value that is None, non-positive or does
+  # not divide the sequence length is ignored. On the JAX splash path only
+  # sa_block_q_override and sa_block_kv_dkv_override apply.
+  sa_block_q_override: int | None = None
+  sa_block_kv_override: int | None = None
+  sa_block_q_dkv_override: int | None = None
+  sa_block_kv_dkv_override: int | None = None
+  sa_block_kv_dkv_compute_override: int | None = None
+  # Causal attention with no window and sequences longer than this uses a
+  # sliding window of this many tokens, so blocks no document can span are
+  # skipped. WARNING: only correct if every packed document is at most this
+  # long; a longer document silently loses the context before the window
+  # (wrong attention, no error). Leave None unless the data guarantees it.
+  sa_max_doc_len: int | None = None
+  # sa_use_tokamax only: query heads per KV head processed as one forward tile
+  # (None: 4, unlike sa_num_stacked_q_heads, which the Tokamax patch uses).
+  sa_tokamax_num_stacked_q_heads: int | None = None
+  # Tokamax SplashConfig knobs, for both Tokamax paths. None / False keeps the
+  # Tokamax default.
+  sa_tokamax_dq_reduction_steps: int | None = None
+  sa_tokamax_use_experimental_scheduler: bool = False
+  # Experimental scheduler for the forward only.
+  sa_tokamax_fwd_use_experimental_scheduler: bool = False
+  sa_tokamax_dkv_reuse_scaled_q: bool = False
 
 
 @dataclasses.dataclass
@@ -146,6 +383,57 @@ class LossKernelConfig:
   loss_h_block_size: int = 512
   loss_v_block_size: int = 2048
   enable_pallas_loss_kernel: bool = True
+
+
+def _FluxModelConfigTypes() -> tuple[type, ...]:  # pylint: disable=invalid-name
+  """Flux sizes its context from the image size (``_apply_flux_img_size``)."""
+  from torchtitan.models.flux.model.model import FluxModel  # pylint: disable=g-import-not-at-top
+
+  return (FluxModel.Config,)
+
+
+def align_model_context_length(config, *, shrink_rope: bool = True) -> None:
+  """Sizes the model config to ``training.max_context_length``.
+
+  Upstream #4908 requires ``model.max_context_length`` to equal
+  ``training.max_context_length`` (its recipes pass ``seq_len`` when building
+  the flavor). The TPU recipes build upstream flavors at the flavor's full
+  context and pick the training length in ``training`` -- including from the
+  command line (``--training.max_context_length=32`` in the tests) -- so
+  align the model here and (when ``shrink_rope=True``) resize every RoPE cache
+  to it — shrinking saves HBM (a cache built for the flavor's full context ran
+  llama3-70b on tpu7x-2x2x4 out of program HBM), and growing covers recipes
+  that train longer than the flavor's RoPE cache (#358).
+
+  ``BaseTPUTrainerConfig.__post_init__`` passes ``shrink_rope=False`` so
+  derived recipes that raise ``training.max_context_length`` after constructing
+  a base config (e.g. ``_qwen3_1_7b_32k`` building from ``qwen3_1_7b``) do not
+  get their RoPE caches permanently clamped to the base recipe's length before
+  trainer startup.
+  """
+  model_config = config.model
+  max_context_length = config.training.max_context_length
+  if model_config is None or max_context_length <= 0:
+    return
+  if getattr(model_config, "max_context_length", None) is not None:
+    model_config.max_context_length = max_context_length
+  if not shrink_rope:
+    return
+  from torchtitan.models.common.rope import RoPE  # pylint: disable=g-import-not-at-top
+
+  traverse = getattr(model_config, "traverse", None)
+  if traverse is None:
+    return
+  for _, rope, parent, attr in traverse(RoPE.Config):
+    # Resize both ways: shrink to save HBM, grow for recipes longer than the
+    # flavor's RoPE cache (#358).
+    if parent is None or rope.max_context_length == max_context_length:
+      continue
+    new_rope = dataclasses.replace(rope, max_context_length=max_context_length)
+    if isinstance(parent, list):
+      parent[attr] = new_rope
+    else:
+      setattr(parent, attr, new_rope)
 
 
 # Shared base for every TPU-targeted lane (torch_tpu, jax, torchax). Holds the
@@ -165,6 +453,12 @@ class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config):
       default_factory=tpu_flags.FlagMap
   )
   extra_libtpu_init_flags: tpu_flags.FlagMap = dataclasses.field(
+      default_factory=tpu_flags.FlagMap
+  )
+  # Runtime environment defaults applied at trainer launch (via
+  # ``tpu_flags.apply_init_flags`` using ``setdefault``), not inside config
+  # factories, so instantiating recipes in tests never mutates ``os.environ``.
+  env_vars: tpu_flags.FlagMap = dataclasses.field(
       default_factory=tpu_flags.FlagMap
   )
   conformer: ConformerConfig = dataclasses.field(
@@ -187,23 +481,53 @@ class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config):
     # graph to capture in this lane, so opt out before the check runs. Must
     # come before `super()`, which is what calls `_validate_cuda_graphs`.
     self.training.disable_cuda_graphs = True
+    if not isinstance(self.model, _FluxModelConfigTypes()):
+      align_model_context_length(self, shrink_rope=False)
+    if (
+        self.model is not None
+        and self.parallelism.context_parallel_degree > 1
+    ):
+      # CP recipes apply core ContextParallelTransform with a TPU CP inner
+      # attention; core validates the CP backend, this adds the TPU rules.
+      # Runs before ``super()`` so the strategy-specific sequence-length error
+      # surfaces instead of upstream's generic ring-CP (``2 * cp``) token check.
+      validate_tpu_context_parallel(
+          self.model,
+          self.parallelism,
+          training=self.training,
+          splash_attention_kernel=self.splash_attention_kernel,
+      )
     # NOTE: explicit ``super(...)`` (rather than zero-arg ``super()``) is
     # required because ``@dataclass(slots=True)`` replaces the class object
     # after decoration, leaving the ``__class__`` cell that zero-arg
     # ``super()`` relies on pointing at a stale class. See bpo-46404.
     super(BaseTPUTrainerConfig, self).__post_init__()
+    # ``loss.global_vocab_size`` (spmd_types loss-parallel CE needs the full
+    # vocab) is filled from the final model config by the trainers right before
+    # ``Trainer.__init__`` (``components.loss.set_global_vocab_size``), not
+    # here: the model vocab can still change after construction
+    # (``train_minimal`` widens it to the tokenizer's).
     if (
-        self.model_spec is not None
+        self.model is not None
         and self.parallelism.context_parallel_degree > 1
     ):
-      # CP recipes apply core ContextParallelTransform with a TPU CP inner
-      # attention; core validates the CP backend, this adds the TPU rules.
-      validate_tpu_context_parallel(
-          self.model_spec.model,
-          self.parallelism,
-          training=self.training,
-          splash_attention_kernel=self.splash_attention_kernel,
+      # The Pallas fused loss tiles each rank's tokens by b_block_size, and a
+      # CP rank holds 1 / cp of the data-parallel rank's tokens.
+      cp = self.parallelism.context_parallel_degree
+      b_block_size = getattr(self.loss, "b_block_size", None)
+      tokens_per_rank = (
+          self.training.num_tokens_per_microbatch_per_dp_rank // cp
       )
+      if (
+          b_block_size
+          and getattr(self.loss, "implementation", None) == "mosaic_tpu"
+          and tokens_per_rank % b_block_size
+      ):
+        raise ValueError(
+            f"With context_parallel_degree={cp}, each rank holds"
+            f" {tokens_per_rank} tokens, which the Pallas loss's b_block_size"
+            f" ({b_block_size}) must divide."
+        )
     # This prevents creating folder in
     # torchtitan.distributed.utils.init_distributed
     # that is crashing when running on TAP.
@@ -219,7 +543,7 @@ class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config):
     ``TPUTrainerConfig`` onto ``JaxJobConfig`` / ``TorchaxJobConfig``. Fields
     that exist only on the source (e.g. ``tpu_config``) are silently dropped;
     fields that exist only on the destination (``jax_config`` etc.) get their
-    default unless supplied via ``overrides``. The model_spec.flavor and most
+    default unless supplied via ``overrides``. The model config and most
     other state flow through unchanged — call sites typically only need to
     mutate the lane-specific bits after construction.
     """
@@ -234,17 +558,27 @@ class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config):
     # inherit merely because they reuse a TorchTPU recipe. Reconstruct the
     # destination's declared/default type and carry only the generic policy.
     if "compile" in values:
-      compile_factory = dst_fields["compile"].default_factory
-      if compile_factory is dataclasses.MISSING:
-        raise TypeError(f"{cls.__name__}.compile must have a default factory")
-      dst_compile = compile_factory()
+      compile_field = dst_fields["compile"]
+      if compile_field.default_factory is not dataclasses.MISSING:
+        dst_compile = compile_field.default_factory()
+      elif compile_field.default is not dataclasses.MISSING:
+        dst_compile = compile_field.default
+      else:
+        raise TypeError(f"{cls.__name__}.compile must have a default")
       src_compile = values["compile"]
-      if type(src_compile) is not type(dst_compile):
-        values["compile"] = type(dst_compile)(
-            enable=src_compile.enable,
-            components=list(src_compile.components),
-            backend=src_compile.backend,
-        )
+      if src_compile is None or dst_compile is None:
+        values["compile"] = dst_compile
+      elif type(src_compile) is not type(dst_compile):
+        dst_names = {f.name for f in dataclasses.fields(dst_compile)}
+        src_names = {f.name for f in dataclasses.fields(src_compile)}
+        kwargs = {
+            name: getattr(src_compile, name)
+            for name in dst_names & src_names
+            if not (name == "regions" and "enable" in dst_names and "enable" not in src_names)
+        }
+        if "components" in kwargs:
+          kwargs["components"] = requested_compile_components(src_compile)
+        values["compile"] = type(dst_compile)(**kwargs)
     return cls(
         **values,
         **overrides,
@@ -257,17 +591,25 @@ class TPUTrainerConfig(BaseTPUTrainerConfig):
       default_factory=TpuTrainerCompileConfig
   )
   tpu_config: TPUConfig = dataclasses.field(default_factory=TPUConfig)
+  # Goodput recording/monitoring; only the graph trainer is instrumented.
+  goodput: goodput_config.GoodputConfig = dataclasses.field(
+      default_factory=goodput_config.GoodputConfig
+  )
+  mtc: mtc_config.MTCConfig = dataclasses.field(
+      default_factory=mtc_config.MTCConfig
+  )
 
   def __post_init__(self):
     super(TPUTrainerConfig, self).__post_init__()
-    if type(self.compile) is torchtitan.config.CompileConfig:
-      # ``derive_from`` may receive an upstream Trainer.Config. Preserve its
-      # generic compile policy while restoring the TPU-specific config type.
-      self.compile = TpuTrainerCompileConfig(
-          enable=self.compile.enable,
-          components=list(self.compile.components),
-          backend=self.compile.backend,
-      )
+    if self.compile is None:
+      # Upstream ``Trainer.Config.compile`` is optional; the TPU lane always
+      # carries its concrete policy (``enable`` defaults to False).
+      self.compile = TpuTrainerCompileConfig()
+    elif type(self.compile) is LocalCompileConfig:
+      # ``derive_from`` may receive an upstream Trainer.Config whose compile
+      # is a plain ``LocalCompileConfig``. Restore the TPU-specific type
+      # (keeping ``regions=[]``: upstream inductor regions have no TPU lowering).
+      self.compile = TpuTrainerCompileConfig()
     if self.compile.compile_grad_norm:
       # PP needs an additional reduction across stages, which each own only a
       # subset of the parameters. EP mixes dense and expert gradients on
@@ -279,9 +621,13 @@ class TPUTrainerConfig(BaseTPUTrainerConfig):
           or self.parallelism.pipeline_parallel_degree > 1
       ):
         raise ValueError(
-            "compile.compile_grad_norm currently requires EP1 and PP1"
+            "compile.compile_grad_norm currently requires EP1 and PP1; pass"
+            " --compile.no-compile_grad_norm with"
+            " --parallelism.expert_parallel_degree > 1 or"
+            " --parallelism.pipeline_parallel_degree > 1"
         )
     # Set the default location of dump_folder. Allow the runtime CLI
     # configuration (i.e. --job.dump_folder=...) to override this parameter.
     if not self.dump_folder:
       self.dump_folder = "/tmp/outputs"
+    self.mtc.validate(self.checkpointer, parallelism_config=self.parallelism)

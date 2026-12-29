@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import logging
 import operator
 from collections import defaultdict
 
@@ -21,14 +22,16 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     PARAMETER_GRADIENT_FQNS_META,
 )
 from torchtitan.experiments.graph_trainer.fsdp_patterns import (
+    _fsdp_param_fqns,
     find_fsdp_reduce_grad_input,
     is_all_gather_into_tensor,
 )
 from torchtitan.experiments.graph_trainer.fsdp_passes import (
     _collect_bucketed_fsdp_comms,
 )
-from torchtitan.tools.logging import logger
+from torchtitan.experiments.tpu.graph_trainer.collectives import op_name
 
+logger = logging.getLogger(__name__)
 
 _TPU_REMAT_BARRIER_KIND_META = "tpu_remat_barrier_kind"
 _TPU_REMAT_REGION_ID_META = "tpu_remat_region_id"
@@ -37,6 +40,11 @@ _TPU_FSDP_RS_DEADLINE_META = "tpu_fsdp_rs_deadline_waits"
 # Where the routed experts' parameters live in the module tree. Upstream
 # d771abb0 interposed `RoutedExperts`, moving them down from `.moe.experts.`.
 _EXPERT_FQN_INFIX = ".moe.routed_experts.inner_experts."
+_EXPERT_FQN_INFIXES = (
+    ".moe.routed_experts.inner_experts.",
+    ".moe.routed_experts.w13.",
+    ".moe.routed_experts.w2.",
+)
 
 
 def _optimization_barrier(*values: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -55,6 +63,27 @@ def _optimization_barrier(*values: torch.Tensor) -> tuple[torch.Tensor, ...]:
 
 def _is_tensor_node(node: torch.fx.Node) -> bool:
     return isinstance(node.meta.get("val"), torch.Tensor)
+
+
+def _is_fsdp_unshard_all_gather(node: torch.fx.Node) -> bool:
+    """Whether ``node`` launches an FSDP unshard the AG barrier should protect.
+
+    Besides the c10d all-gather, SimpleFSDP on TPU gathers a parameter sharded
+    off dim 0 with TorchTPU's single-op dim-d all-gather: a stacked Linear's
+    ``[N, F, D]`` weight (``FeedForward.w13``) shards ``F``. Left out, XLA
+    merges its recompute with the forward gather and the full parameter stays
+    alive from forward to backward (qwen3_8b_zero3: +5.9 GiB peak HBM, the
+    unsharded w13 of every layer). Routed-expert gathers keep their existing
+    scheduling (``expert_all_gathers_under_splash``).
+    """
+    if is_all_gather_into_tensor(node):
+        return True
+    if op_name(node) != "tpu::_all_gather_dim":
+        return False
+    parameter_fqns = _fsdp_param_fqns(node)
+    return bool(parameter_fqns) and not any(
+        _EXPERT_FQN_INFIX in f".{fqn}." for fqn in parameter_fqns
+    )
 
 
 def _is_recomputed(node: torch.fx.Node) -> bool:
@@ -120,7 +149,11 @@ def _ordering_gradient(
     # Upstream d771abb0 interposed `RoutedExperts` between the MoE and its
     # grouped experts, moving these parameters to
     # `moe.routed_experts.inner_experts.*`.
-    if not any(_EXPERT_FQN_INFIX in f".{fqn}." for fqn in parameter_fqns):
+    if not any(
+        infix in f".{fqn}."
+        for fqn in parameter_fqns
+        for infix in _EXPERT_FQN_INFIXES
+    ):
         return reduce_grad_input
 
     # Depending on the BF16 local dWeight lets its FP32 cast and reduce-scatter
@@ -469,7 +502,7 @@ def apply_tpu_remat_fsdp_all_gather_schedule(
             (
                 node
                 for node in recompute_by_region[region_id]
-                if is_all_gather_into_tensor(node)
+                if _is_fsdp_unshard_all_gather(node)
             ),
             key=order.__getitem__,
         )
@@ -668,7 +701,15 @@ def _collect_rs_wait_deadlines(
     *,
     n_layers: int,
 ) -> dict[torch.fx.Node, tuple[torch.fx.Node, ...]]:
-    """Assign RS waits to the next transformer-layer AG bundle in FX order."""
+    """Assign RS waits to the next transformer-layer AG bundle in FX order.
+
+    RS launches are ordered by their launch position. AG bundles are ordered by
+    their wait, which ``schedule_fsdp_comms_to_dense_regions_pass`` leaves at
+    the layer's first parameter use; that pass hoists annotated AG launch
+    chains into the previous layer's dense backward region, so the launch no
+    longer marks where the layer's recomputation begins. On TPU the AG barrier,
+    not the FX launch position, decides when the AG starts.
+    """
     # The TPU pipeline does not currently combine parameters into larger
     # collective buckets. This shared helper also recognizes those unbucketed
     # collectives through its legacy metadata fallback.
@@ -676,7 +717,7 @@ def _collect_rs_wait_deadlines(
     order = {node: index for index, node in enumerate(gm.graph.nodes)}
     backward_comms = sorted(
         (comm for comm in all_comms if comm.direction == "bwd"),
-        key=lambda comm: order[comm.launch],
+        key=lambda comm: order[comm.wait if comm.kind == "ag" else comm.launch],
     )
 
     pending_rs_waits: list[torch.fx.Node] = []
@@ -725,8 +766,8 @@ def apply_tpu_fsdp_rs_deadline_schedule(
     ``schedule_fsdp_comms_to_dense_regions_pass`` places alternating backward
     AG/RS launches in FX order, but FX order is not an XLA dependency. TPU LHS
     can therefore regroup all AGs ahead of all RSs. This pass adds the RS waits
-    since the previous layer's AG bundle to the existing AG barrier. No third
-    barrier is created.
+    launched before each layer's AG bundle is consumed, since the previous
+    layer's bundle, to the existing AG barrier. No third barrier is created.
 
     An ordinary tensor dependency orders RS completion, not only RS launch. This
     is a deliberate prototype constraint, but may overconstrain hardware that

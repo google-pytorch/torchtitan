@@ -13,10 +13,12 @@ from torchtitan.distributed import utils as dist_utils
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
 from torchtitan.experiments.tpu.distributed import local_tpu_device
+from torchtitan.experiments.tpu.components import loss as tpu_loss
 import torchtitan.experiments.tpu.examples.gemma4  # trigger model registration
 import torchtitan.experiments.tpu.llama3  # trigger model registration
 import torchtitan.experiments.tpu.qwen3   # trigger model registration
 import torchtitan.experiments.tpu.tpu_job_config
+import torchtitan.trainer
 from torchtitan.tools import utils
 from torchtitan.experiments.tpu.workarounds import use_cpu_safe_histc_patch
 
@@ -47,13 +49,13 @@ def _run_model_distributed(
     )
   setup_logger()
 
-  assert train_config.model_spec is not None
-  model_spec = train_config.model_spec
-  model_args = model_spec.model
-  model_args.update_from_config(config=train_config)
+  assert train_config.model is not None
+  model_args = train_config.model
+  model_args.set_sharding_(train_config.parallelism)
+  torchtitan.trainer.prepare_model_config(train_config)
 
   parallelism_config = train_config.parallelism
-  parallel_dims = torchtitan.distributed.ParallelDims(
+  parallelism_context = torchtitan.distributed.ParallelismContext(
       dp_shard=parallelism_config.data_parallel_shard_degree,
       dp_replicate=parallelism_config.data_parallel_replicate_degree,
       cp=parallelism_config.context_parallel_degree,
@@ -73,15 +75,22 @@ def _run_model_distributed(
   ):
     model = model_args.build()
   logging.info("Parallelizing model")
-  model = model_spec.parallelize_fn(
-      model,
-      parallel_dims=parallel_dims,
+  from torchtitan.experiments.tpu.parallelize import tpu_parallelize_fn  # pylint: disable=g-import-not-at-top
+  from torchtitan.models.flux import FluxModel  # pylint: disable=g-import-not-at-top
+
+  parallelize_kwargs = dict(
+      parallelism_context=parallelism_context,
       training=train_config.training,
       parallelism=train_config.parallelism,
       compile_config=train_config.compile,
       ac_config=train_config.activation_checkpoint,
       dump_folder=train_config.dump_folder,
   )
+  tpu_fn = tpu_parallelize_fn(model)
+  if tpu_fn is not None:
+    model = tpu_fn(model, **parallelize_kwargs)
+  else:
+    model = model.parallelize(**parallelize_kwargs)
   logging.info("Calling model.to_empty()")
   model.to_empty(device=device)
   with torch.no_grad():
@@ -91,13 +100,16 @@ def _run_model_distributed(
   # TODO: b/45811390 - fused=False is required for torch_tpu
   optimizer = torch.optim.AdamW(model.parameters(), lr=0.01, fused=False)
 
-  loss_fn = train_config.loss.build(compile_config=train_config.compile)
+  # Same as the trainers: fill `global_vocab_size` from the final model config
+  # before building the loss (spmd_types loss-parallel CE under TP).
+  tpu_loss.set_global_vocab_size(train_config.loss, model_args)
+  loss_fn = tpu_loss.build_loss(train_config.loss, train_config.compile)
   if isinstance(loss_fn, torchtitan.components.loss.ChunkedLossWrapper):
     loss_fn.set_lm_head(model.lm_head)
     model._skip_lm_head = True
 
-  train_context = dist_utils.get_spmd_context(
-      parallel_dims=parallel_dims, spmd_typechecking=False
+  train_context = lambda: dist_utils.get_spmd_context(
+      parallelism_context=parallelism_context, spmd_typechecking=False
   )
 
   n_steps = train_config.training.steps
@@ -110,7 +122,7 @@ def _run_model_distributed(
   for step in range(n_steps):
     logging.info("Step %s / %s", step, n_steps)
     # Generate new inputs for each step
-    if model_spec.name == "flux":
+    if isinstance(model_args, FluxModel.Config):
       # Use batch_size=1 to avoid OOM issues in tests.
       batch_size = 1
       img = torch.randn(

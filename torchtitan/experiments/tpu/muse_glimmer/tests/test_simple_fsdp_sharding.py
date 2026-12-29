@@ -8,7 +8,7 @@ is the only coverage of that fallback.
 
 from absl.testing import absltest
 from torch import nn
-from torchtitan.distributed import ParallelDims
+from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.tpu.muse_glimmer.infra.parallelize import configure_muse_glimmer_simple_fsdp_shard_dims
 
 
@@ -21,8 +21,8 @@ def _model(*, vocab_size: int, dim: int = 8) -> nn.Module:
   return model
 
 
-def _parallel_dims(fsdp_degree: int) -> ParallelDims:
-  return ParallelDims(
+def _parallel_dims(fsdp_degree: int) -> ParallelismContext:
+  return ParallelismContext(
       dp_replicate=1,
       dp_shard=fsdp_degree,
       cp=1,
@@ -82,12 +82,12 @@ class SimpleFSDPShardingTest(absltest.TestCase):
 
   def test_rejects_context_parallelism(self) -> None:
     model = _model(vocab_size=6)
-    parallel_dims = ParallelDims(
+    parallelism_context = ParallelismContext(
         dp_replicate=1, dp_shard=2, cp=2, tp=1, pp=1, ep=1, world_size=4
     )
 
     with self.assertRaisesRegex(NotImplementedError, "Context parallelism"):
-      configure_muse_glimmer_simple_fsdp_shard_dims(model, parallel_dims)
+      configure_muse_glimmer_simple_fsdp_shard_dims(model, parallelism_context)
 
   def test_production_shapes_on_ironwood_4x4x4(self) -> None:
     # 30B: vocab 202048, dim 6656; tpu7x-4x4x4 = 64 chips x 2 = 128 FSDP ranks.

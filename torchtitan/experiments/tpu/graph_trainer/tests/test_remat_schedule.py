@@ -45,6 +45,7 @@ from torchtitan.experiments.graph_trainer.selective_activation_remat import (
 )
 from torchtitan.experiments.graph_trainer.simple_fsdp import (
     data_parallel,
+    FSDP_PARAM_FQNS_META,
     MixedPrecisionPolicy,
 )
 from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
@@ -57,6 +58,18 @@ from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
     apply_tpu_remat_fsdp_all_gather_schedule,
     apply_tpu_remat_schedule,
 )
+
+
+if not hasattr(torch.ops.tpu, "_all_gather_dim"):
+    # CPU stand-in with TorchTPU's schema (as in test_graph_split.py).
+    def _all_gather_dim(
+        shard: torch.Tensor, dim: int, group_size: int, group_name: str
+    ) -> torch.Tensor:
+        return torch.cat([shard] * group_size, dim)
+
+    torch.library.custom_op("tpu::_all_gather_dim", mutates_args=())(
+        _all_gather_dim
+    ).register_fake(_all_gather_dim)
 
 
 def _set_tensor_meta(
@@ -283,6 +296,53 @@ class TestTpuFsdpRematSchedule(unittest.TestCase):
         )
         self.assertIs(all_gather.args[0], activation)
 
+    def _dim_all_gather_graph(self, parameter_fqn: str):
+        graph = torch.fx.Graph()
+        weight = _set_tensor_meta(graph.placeholder("weight"))
+        activation = _set_tensor_meta(graph.placeholder("activation"))
+        loss = _set_tensor_meta(
+            graph.call_function(torch.ops.aten.sum.default, args=(activation,))
+        )
+        all_gather = _set_tensor_meta(
+            graph.call_function(
+                torch.ops.tpu._all_gather_dim.default,
+                args=(weight, 1, 2, "fsdp"),
+            ),
+            layer_id=0,
+            backward=True,
+            recomputed=True,
+        )
+        all_gather.meta["custom"][FSDP_PARAM_FQNS_META] = (parameter_fqn,)
+        graph.output((loss, all_gather))
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+        apply_tpu_remat_fsdp_all_gather_schedule(gm, (), num_static_inputs=1)
+        return gm, weight, loss, all_gather
+
+    def test_all_gather_barrier_protects_dim_all_gathers(self) -> None:
+        # SimpleFSDP gathers a parameter sharded off dim 0 (a stacked Linear's
+        # [N, F, D] weight) with TorchTPU's single-op dim-d all-gather. Its
+        # recompute needs the same barrier as a c10d all-gather, or the full
+        # parameter stays alive from forward to backward.
+        gm, weight, loss, all_gather = self._dim_all_gather_graph(
+            "layers.0.feed_forward.w13.weight"
+        )
+
+        barriers = _collect_fsdp_all_gather_barriers(gm)
+        self.assertEqual(set(barriers), {0})
+        barrier = barriers[0]
+        self.assertEqual(barrier.args, (weight, loss))
+        gathered_from = all_gather.args[0]
+        self.assertIs(gathered_from.target, operator.getitem)
+        self.assertEqual(gathered_from.args, (barrier, 0))
+
+    def test_all_gather_barrier_leaves_expert_dim_all_gathers(self) -> None:
+        gm, weight, _, all_gather = self._dim_all_gather_graph(
+            "layers.0.moe.routed_experts.inner_experts.w1_EDF"
+        )
+
+        self.assertFalse(_collect_fsdp_all_gather_barriers(gm))
+        self.assertIs(all_gather.args[0], weight)
+
     def test_rs_deadline_reuses_all_gather_barriers(self) -> None:
         traced = _trace_simple_fsdp_remat_graph()
         gm = traced.gm
@@ -303,13 +363,16 @@ class TestTpuFsdpRematSchedule(unittest.TestCase):
         _, comms = _collect_bucketed_fsdp_comms(gm, n_layers=3)
         order = {node: index for index, node in enumerate(gm.graph.nodes)}
         # Each region's first backward AG consumes every RS wait launched since
-        # the preceding region's first AG.
+        # the preceding region's first AG. The dense-region pass hoists
+        # annotated AG launch chains ahead of the previous layer's RS launches,
+        # so AG bundles are ordered by their wait, which stays at the layer's
+        # first parameter use.
         pending_rs_waits: list[torch.fx.Node] = []
         seen_regions: set[int] = set()
         expected_deadlines: dict[int, tuple[torch.fx.Node, ...]] = {}
         for comm in sorted(
             (comm for comm in comms if comm.direction == "bwd"),
-            key=lambda comm: order[comm.launch],
+            key=lambda comm: order[comm.wait if comm.kind == "ag" else comm.launch],
         ):
             if comm.kind == "rs":
                 pending_rs_waits.append(comm.wait)
@@ -326,6 +389,17 @@ class TestTpuFsdpRematSchedule(unittest.TestCase):
                     pending_rs_waits.clear()
 
         self.assertEqual(set(expected_deadlines), {0, 1})
+        # Region i's AG bundle waits for the RSs of layer i + 1, the layer whose
+        # backward just finished, regardless of where the dense-region pass
+        # left the hoisted AG launches.
+        rs_layers = {
+            comm.wait: comm.logical_index
+            for comm in comms
+            if comm.direction == "bwd" and comm.kind == "rs"
+        }
+        self.assertEqual({rs_layers[w] for w in expected_deadlines[1]}, {2})
+        self.assertIn(1, {rs_layers[w] for w in expected_deadlines[0]})
+        self.assertNotIn(2, {rs_layers[w] for w in expected_deadlines[0]})
         early_wait = expected_deadlines[1][0]
         with gm.graph.inserting_after(early_wait):
             early_user = gm.graph.call_function(

@@ -29,11 +29,11 @@ from absl.testing import parameterized
 import torch
 import torch.nn.functional as F
 
-import torchtitan.config
 from transformers.modeling_utils import PreTrainedModel
 from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.experiments.tpu.testing import base_device_test
 from torchtitan.experiments.tpu.testing import test_utils
+from torchtitan.experiments.tpu import config_manager as tpu_config_manager
 from torchtitan.experiments.tpu import train_minimal
 from torchtitan.experiments.tpu.transformers_modeling_backend import (
     attention as splash_adapter,
@@ -78,18 +78,20 @@ def _reference_logits(reference, wrapper, input_ids, kwargs):
 
 def one_step_vs_reference(config_args: list[str], device: torch.device) -> dict:
   """One step on ``device``, the same step on the raw HF model on CPU."""
-  config = torchtitan.config.ConfigManager().parse_args(config_args)
+  config = tpu_config_manager.ConfigManager().parse_args(config_args)
   config.dump_folder = tempfile.gettempdir()
   torch.manual_seed(config.debug.seed or 42)
   trainer = train_minimal.TrainerMinimal(device=device, rank=0, world_size=1, job_config=config)
   wrapper, hf = trainer.model, trainer.model.model
   assert isinstance(wrapper, TPUHFTransformerModel), type(wrapper)
 
-  batch = dict(next(iter(trainer.dataloader)))
-  valid = batch.pop("num_valid_tokens", None)
+  # Upstream ec953b36: dataloaders yield TrainingMicrobatch objects.
+  microbatch = next(iter(trainer.dataloader))
+  batch = dict(microbatch.as_input_dict())
+  valid = microbatch.num_valid_tokens
   batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
   tokens, labels, extra = wrapper.preprocess_inputs(
-      batch, parallel_dims=trainer.parallel_dims, parallelism=config.parallelism
+      batch, parallelism_context=trainer.parallelism_context, parallelism=config.parallelism
   )
   if valid is None:
     valid = (labels != IGNORE_INDEX).sum()

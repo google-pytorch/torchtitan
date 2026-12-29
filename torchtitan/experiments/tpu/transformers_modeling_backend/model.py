@@ -32,6 +32,7 @@ class's ``Config`` (``as_tpu_model_config``) so ``Config.build`` constructs a
 import contextlib
 import copy
 import json
+import logging
 from dataclasses import dataclass
 
 import torch
@@ -44,7 +45,6 @@ from torchtitan.experiments.transformers_modeling_backend.model import (
     HFTransformerModel,
     SliceableModuleDict,
 )
-from torchtitan.tools.logging import logger
 
 from . import _meta_init, _structure
 # Registers ``attn_implementation="splash_tpu"`` with HF's AttentionInterface.
@@ -53,6 +53,8 @@ from . import _meta_init, _structure
 # module and nothing else from the lane, and an unregistered name would be
 # quietly built as sdpa.
 from . import attention as _attention  # noqa: F401  pylint: disable=unused-import
+
+logger = logging.getLogger(__name__)
 
 
 class _Attrs:
@@ -143,7 +145,19 @@ class TPUHFTransformerModel(HFTransformerModel):
       self._titan_injected_model_args["splash_kernel_kwargs"] = extract_splash_kwargs(
           getattr(config, "splash_attention_kernel", None)
       )
-      HFTransformerModel.Config.update_from_config(self, config=config, **kwargs)
+      # Upstream #4908 replaced ``update_from_config`` with
+      # ``load_hf_config`` (called by its flavors at recipe time); the TPU
+      # lane keeps applying ``--hf_model`` at trainer time, so load it here
+      # with the training context and determinism the base used to read.
+      del kwargs
+      HFTransformerModel.Config.load_hf_config(
+          self,
+          hf_model_id=hf_model_id,
+          max_context_length=config.training.max_context_length,
+          deterministic=config.debug.deterministic,
+      )
+      if hasattr(config.loss, "global_vocab_size"):
+        config.loss.global_vocab_size = self.vocab_size
       self._complete_from_hf_config(hf_model_id)
 
 
@@ -399,6 +413,32 @@ class TPUHFTransformerModel(HFTransformerModel):
             "so it would train a different model. Use the plain cross-entropy "
             "config (hf_full_max_plain_ce)."
         )
+
+  def parallelize(
+      self,
+      *,
+      parallelism_context,
+      training,
+      parallelism,
+      compile_config,
+      ac_config,
+      dump_folder: str,
+      skip_dp: bool = False,
+      tpu_compile_mode: str = "layer",
+  ):
+    from .parallelize import parallelize_hf_transformers_tpu  # pylint: disable=g-import-not-at-top
+
+    return parallelize_hf_transformers_tpu(
+        self,
+        parallelism_context=parallelism_context,
+        training=training,
+        parallelism=parallelism,
+        compile_config=compile_config,
+        ac_config=ac_config,
+        dump_folder=dump_folder,
+        tpu_compile_mode=tpu_compile_mode,
+        skip_dp=skip_dp,
+    )
 
   # Post-head logit transforms in HF causal-LM heads, as config fields, with the
   # value that makes each one a no-op: Gemma-2/3/4 soft-cap, Cohere's scale,

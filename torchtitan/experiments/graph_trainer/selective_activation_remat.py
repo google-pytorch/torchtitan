@@ -10,6 +10,8 @@ import logging
 from typing import Any
 
 import torch
+# Fork: registers the activation-offload ops, as cpu_offload.py does.
+import torch._functorch._activation_offloading.offload_ops  # noqa: F401
 import torch.fx as fx
 from torch._functorch.compile_utils import raise_getitems
 from torch._functorch.partitioners import (
@@ -24,7 +26,7 @@ from torchtitan.experiments.graph_trainer.common_utils import (
 )
 
 
-log = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 
 
 def _privatize_custom_meta(node: fx.Node) -> None:
@@ -297,7 +299,7 @@ def selective_activation_remat_pass(
         for n in sorted(bwd_reload_chain, key=order.__getitem__):
             target.prepend(n)
             moved_offload[n] = target
-            log.debug("moved %s before %s", n.name, target.name)
+            logger.debug("moved %s before %s", n.name, target.name)
 
     def remat_input(x: object) -> object:
         """Arg-transform: redirect must_recompute originals to their dups, and
@@ -368,7 +370,7 @@ def selective_activation_remat_pass(
         dup.name = fwd_node.name + "_recomputed"
         dup.meta["autograd_backward"] = True
         recomputed_nodes[fwd_node] = dup
-        log.debug(
+        logger.debug(
             "Recomputing %s before backward node %s", fwd_node.name, bwd_target.name
         )
 
@@ -393,7 +395,7 @@ def selective_activation_remat_pass(
     # originals' user lists for erase in the same pass.
     for orig in reversed(list(recomputed_nodes)):
         if not orig.users:
-            log.debug(
+            logger.debug(
                 "erased %s, in replace of %s",
                 orig.name,
                 recomputed_nodes[orig].name,

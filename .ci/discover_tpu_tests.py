@@ -40,7 +40,7 @@ NUM_PYTEST_SHARDS = 2
 # Trees run under pytest even when a file has a unittest entry point. pytest
 # collects unittest.TestCase natively, so routing the whole unit test suite
 # through one runner keeps behavior uniform. Paths are relative to REPO_ROOT.
-PYTEST_ONLY_DIRS = ("tests/unit_tests",)
+PYTEST_ONLY_DIRS = ("tests/unit_tests", "tests/rl/unit_tests")
 
 # Directory names pruned during the walk. These hold no importable tests.
 EXCLUDED_DIR_NAMES = {
@@ -60,45 +60,41 @@ EXCLUDED_DIR_NAMES = {
 # Tests that are temporarily disabled.
 DISABLED_TESTS = {
     "torchtitan.experiments.tpu.kernels.tests.test_segment_matmul",
-    # RL Ray non-colocated tests (require multi-host Ray TPU cluster)
-    "torchtitan.experiments.tpu.rl_nc_ray.tests.test_mini_rl_tpu",
-    "torchtitan.experiments.tpu.rl_nc_ray.tests.test_varlen_attn_tpu",
     # TODO: add copybara handling for this test
     "torchtitan.experiments.tpu.kernels.tests.test_kernel_name_determinism_distributed",
-    # TODO: RuntimeError: create_process_group(): PjRtClient is not initialized.
-    "torchtitan.experiments.tpu.graph_trainer.tests.test_layer_stack_distributed",
     # TODO: imports torchtitan.scripts; this fork keeps scripts/ at the repo root.
     "tests.unit_tests.cpu.test_download_hf_assets",
     "tests.unit_tests.cpu.test_tokenizer",
     # TODO: mark_dynamic() no longer sets _dynamo_dynamic_range, so the copy assertion is stale.
     "torchtitan.experiments.graph_trainer.tests.test_trace_module",
-    # Missing optional dependency renderers
-    "torchtitan.experiments.rl.tests.test_alphabet_sort",
-    "torchtitan.experiments.rl.tests.test_async_controller",
-    "torchtitan.experiments.rl.tests.test_rollout_recorder",
-    "torchtitan.experiments.rl.tests.test_rollout_utils",
-    "torchtitan.experiments.rl.tests.test_search_r1",
-    "torchtitan.experiments.rl.tests.test_weight_sync",
-    "torchtitan.experiments.rl.tests.test_dapo_math",
-    "torchtitan.experiments.rl.tests.test_muse_glimmer_renderer",
-    "torchtitan.experiments.rl.tests.test_renderer",
-    "torchtitan.experiments.rl.tests.test_rollouter_pool",
-    "torchtitan.experiments.rl.tests.test_rollout_worker",
-    "torchtitan.experiments.rl.tests.test_token_env",
+    # Missing optional dependency renderers (upstream moved experiments/rl
+    # tests to tests/unit_tests/rl, then to tests/rl/unit_tests in #4889)
+    "tests.rl.unit_tests.cpu.test_alphabet_sort",
+    "tests.rl.unit_tests.cpu.test_async_controller",
+    "tests.rl.unit_tests.cpu.test_rollout_recorder",
+    "tests.rl.unit_tests.cpu.test_rollout_utils",
+    "tests.rl.unit_tests.cpu.test_search_r1",
+    "tests.rl.unit_tests.cpu.test_weight_sync",
+    "tests.rl.unit_tests.cpu.test_dapo_math",
+    "tests.rl.unit_tests.cpu.test_muse_glimmer_renderer",
+    "tests.rl.unit_tests.cpu.test_renderer",
+    "tests.rl.unit_tests.cpu.test_rollouter_pool",
+    "tests.rl.unit_tests.cpu.test_rollout_worker",
+    "tests.rl.unit_tests.cpu.test_token_env",
     # Missing optional dependency torchstore
-    "torchtitan.experiments.rl.tests.test_engine_loop",
+    "tests.rl.unit_tests.cpu.test_engine_loop",
     # Missing optional dependency monarch
-    "torchtitan.experiments.rl.tests.test_shutdown",
-    "torchtitan.experiments.rl.tests.test_inter_generator_router",
-    "torchtitan.experiments.rl.tests.test_intra_generator_router",
+    "tests.rl.unit_tests.cpu.test_shutdown",
+    "tests.rl.unit_tests.cpu.test_inter_generator_router",
+    "tests.rl.unit_tests.cpu.test_trainer",
+    "tests.rl.unit_tests.cpu.test_intra_generator_router",
     # Missing optional dependency vllm
-    "torchtitan.experiments.rl.tests.test_generator",
-    "torchtitan.experiments.rl.tests.test_bitwise_parity",
-    "torchtitan.experiments.rl.tests.test_vllm_otel_stat_logger",
-    "torchtitan.experiments.rl.tests.test_vllm_wrapper",
+    "tests.rl.unit_tests.cpu.test_generator",
+    "tests.rl.unit_tests.cpu.test_vllm_otel_stat_logger",
+    "tests.rl.unit_tests.cpu.test_vllm_wrapper",
     # Missing optional dependency verifiers
-    "torchtitan.experiments.rl.tests.test_verifiers",
-    "torchtitan.experiments.rl.tests.test_verifiers_example",
+    "tests.rl.unit_tests.cpu.test_verifiers",
+    "tests.rl.unit_tests.cpu.test_verifiers_example",
     # Missing optional dependency torch_checkpointing
     "tests.unit_tests.cpu.test_torch_checkpointing",
     # Requires CUDA; upstream runs these tests only on CUDA
@@ -109,6 +105,22 @@ DISABLED_TESTS = {
     # Requires optional dependency fla from requirements-vlm.txt
     "tests.unit_tests.cpu.test_rope",
     "tests.unit_tests.cpu.test_qwen3_5",
+    # attn-gym (CUDA/Triton kernels) is left out of the TPU image; these import
+    # torchtitan.models.qwen3_5 directly, without the TPU lane's attn_gym_stub.
+    "tests.unit_tests.cpu.test_model_td_layout",
+    "tests.unit_tests.cpu.test_skip_dp",
+    "tests.unit_tests.cpu.test_triton_offset_rmsnorm_override",
+    "tests.unit_tests.cpu.test_lora",
+    "tests.unit_tests.cpu.test_kimi_k3_pp_stage",
+    "tests.unit_tests.cpu.test_kimi_k3_pp_layout",
+    "tests.unit_tests.cpu.test_qwen3_5_moe",
+    # DeepSeek V4 attention runs through attn_gym.sparse (#4855, #4856).
+    "tests.unit_tests.cpu.test_deepseek_v4_mtp",
+    "tests.unit_tests.cpu.test_deepseek_v4_flops",
+    "tests.unit_tests.cpu.test_deepseek_v4_compressor",
+    "tests.unit_tests.cpu.test_deepseek_v4_dsa",
+    "tests.unit_tests.cpu.test_deepseek_v4_moe",
+    "tests.unit_tests.cpu.test_state_dict_adapter",
     # Missing optional dependency torchvision
     "tests.unit_tests.cpu.test_mm_dataset_checkpointing",
     "tests.unit_tests.cpu.components.data.test_qwen_multimodal_data",
@@ -117,13 +129,12 @@ DISABLED_TESTS = {
     "tests.unit_tests.cpu.test_qwen3_8",
     "tests.unit_tests.cpu.test_mm_dataset_preprocessing",
     "tests.unit_tests.cpu.test_debug_config_defaults",
-    "tests.unit_tests.cpu.test_no_new_cli_options",
-    # Upstream test assumes spmd_backend defaults to "spmd_types"; this fork
-    # pins "partial_dtensor" (copy.bara.sky), so the CP backend gate fires first.
-    "tests.unit_tests.cpu.test_context_parallel_validation",
+    "tests.unit_tests.cpu.test_integration_test_definitions",
+    # Needs torch's `_PipelineStageBase.fwd_cache`, newer than the image torch.
+    "tests.unit_tests.cpu.test_kimi_k3_pp_block_grads",
     # TPUGrainDataLoader.Config overrides `dataset` as a plain str.
     "tests.unit_tests.cpu.test_dataset_flux",
-    # set_gqa_inner_attention_local_map also registers the SDPA q_BLHK/k_BLHK/
+    # set_gqa_inner_attention_local_spmd also registers the SDPA q_BLHK/k_BLHK/
     # v_BLHV keys; the test asserts the exact varlen key set.
     "tests.unit_tests.cpu.test_varlen_attention",
     # Image torch rejects 'reorder_for_locality' in nested compile-region options.
@@ -136,35 +147,32 @@ DISABLED_TESTS = {
 }
 
 # Upstream GPU-only tests; upstream runs these only on CUDA runners.
-GPU_ONLY_DIRS = ("tests/unit_tests/gpu",)
+GPU_ONLY_DIRS = ("tests/unit_tests/gpu", "tests/rl/unit_tests/gpu")
 
 # Individual upstream pytest tests that are disabled, as node-ID prefixes passed
 # to `pytest --deselect`. Use this instead of DISABLED_TESTS when the rest of
 # the file passes.
 DESELECTED_TESTS = (
+    # Upstream test; iterates every shipped CP recipe, including the multimodal
+    # ones that import the optional torchvision dependency.
+    "tests/unit_tests/cpu/test_context_parallel_validation.py::TestShippedCpRecipes::test_every_cp_recipe_passes_the_gate",
     # Upstream tests; MXFP8 needs torchao's 32x32 swizzled cast kernels, which
     # are not in any torchao release the image installs.
     "tests/unit_tests/cpu/test_quantization.py::test_mxfp8_converter_replaces_a_root_linear_config",
     "tests/unit_tests/cpu/test_quantization.py::test_mxfp8_converter_applies_mxfp8_saved_input_fqns",
     "tests/unit_tests/cpu/test_quantization.py::test_mxfp8_converter_rejects_unmatched_saved_input_fqns",
-    # Upstream tests assume spmd_backend defaults to "spmd_types"; this fork
-    # pins "partial_dtensor" (copy.bara.sky).
-    "tests/unit_tests/cpu/test_config_manager.py::TestConfigManager::test_suppressed_model_spec_is_opaque_to_tyro",
-    "tests/unit_tests/cpu/test_router_gate_linear.py::TestRouterGateLinearSPMD::test_autograd_function_propagates_router_types",
     # Upstream test; the fork's Qwen3 Config.update_from_config reads
     # config.training, which the test's SimpleNamespace config lacks.
     "tests/unit_tests/cpu/test_expert_parallel.py::TestExpertParallelConfigValidation::test_all_moe_layers_divisible",
-    # Upstream tests; the fork's train_step calls self._clip_grad_norm()
-    # (_GOOGLE_PATCHES), which the tests' SimpleNamespace trainer lacks.
-    "tests/unit_tests/cpu/test_trainer.py::test_train_step_replay_checks_only_first_forward_backward",
-    "tests/unit_tests/cpu/test_trainer.py::test_trainer_accumulates_reused_cuda_graph_losses",
-    "tests/unit_tests/cpu/test_trainer.py::test_pure_fsdp_does_not_toggle_requires_all_reduce",
-    "tests/unit_tests/cpu/test_trainer.py::test_hsdp_skips_replicate_all_reduce_until_last_accum_group",
-    "tests/unit_tests/cpu/test_trainer.py::test_hsdp_keeps_all_reduce_on_single_accum_group",
-    "tests/unit_tests/cpu/test_trainer.py::test_hsdp_does_not_toggle_requires_all_reduce_under_cuda_graphs",
     # Upstream test; the fork passes cache_dir= to load_dataset (copy.bara.sky),
     # so the exact-call assertion fails.
     "tests/unit_tests/cpu/components/data/test_grain_data.py::test_hf_explicit_fields_are_passed_to_load_dataset",
+    # Fork keeps EP-disabled routed experts as replicated DTensors (spmd FSDP
+    # rejects plain tensors); upstream asserts no sharding config there, and
+    # (#4908) that a sharding config is present iff EP > 1.
+    "tests/unit_tests/cpu/test_moe.py::TestMoE::test_moe_without_ep_leaves_routed_weights_unsharded",
+    "tests/unit_tests/cpu/test_expert_parallel.py::TestExpertParallelConfigValidation::test_model_sharding_is_resolved_from_parallelism",
+    "tests/unit_tests/cpu/test_expert_parallel.py::TestExpertParallelConfigValidation::test_resolved_model_sharding_must_match_parallelism",
 )
 
 

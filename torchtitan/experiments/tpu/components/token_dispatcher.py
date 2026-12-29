@@ -1331,6 +1331,18 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # gather.
     # Off by default (the gather) until measured on smaller EP and v6e.
     roe_sorted_row_scales: bool = False
+    # "ring_of_experts" only: build this rank's routing tables with a counting
+    # sort over its `E / EP` local experts instead of a stable sort of all
+    # `EP * T * top_k` gathered routes (`sort(u32[655360], f32[655360])`,
+    # ~300 us per MoE layer and micro-batch on TPU7x at 4096 tokens per rank,
+    # EP 16, top-10). A Pallas kernel packs the local routes, ranks come from
+    # one-hot prefix sums, and only the kept `cap` rows are sorted (to invert
+    # the window rows). Same tables, so the same routes are dropped and the
+    # outputs are bitwise identical; 655 -> 280 us per call on v6e at that
+    # shape (with `roe_sorted_row_scales`). More than 2 * cap local routes on
+    # a rank fall back to the sort. `ep_overflow_mode="chunked"` keeps the
+    # sort.
+    roe_counting_sort: bool = False
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
     # values up to FP32 summation order: combine's argsort orders each token's
@@ -1430,6 +1442,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_zero_pad_tail = config.roe_zero_pad_tail
     self.roe_3d_tokens = config.roe_3d_tokens
     self.roe_sorted_row_scales = config.roe_sorted_row_scales
+    self.roe_counting_sort = config.roe_counting_sort
     self.reuse_inverse_perm = config.reuse_inverse_perm
     self.bf16_combine = config.bf16_combine
     self.ragged_uninitialized_buffers = config.ragged_uninitialized_buffers
@@ -2100,6 +2113,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           else:
             if self.roe_sorted_row_scales and self._scale_before_down_proj:
               routing_kwargs["scores_flat_M"] = scores_all_GK.reshape(-1)
+            if self.roe_counting_sort:
+              routing_kwargs["counting_sort"] = True
             (
                 num_global_tokens_per_local_expert_e,
                 token_ids_sorted_cap,

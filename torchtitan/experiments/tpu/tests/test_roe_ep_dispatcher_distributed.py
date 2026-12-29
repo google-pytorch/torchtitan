@@ -1400,6 +1400,16 @@ class UseExpertParallelTransportTest(parameterized.TestCase):
         dispatcher = cfg.routed.token_dispatcher.build()
         assert dispatcher.roe_sorted_row_scales is expected
 
+    @parameterized.parameters((None, False), (True, True), (False, False))
+    def test_use_expert_parallel_sets_roe_counting_sort(self, override, expected):
+        cfg = _routed_model_cfg(
+            TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)
+        )
+        use_expert_parallel(cfg, ep_degree=2, roe_counting_sort=override)
+        assert cfg.routed.token_dispatcher.roe_counting_sort is expected
+        dispatcher = cfg.routed.token_dispatcher.build()
+        assert dispatcher.roe_counting_sort is expected
+
     def test_unset_ep_transport_runs_upstream_all_to_all(self):
         config = TpuAllToAllTokenDispatcher.Config(num_experts=8, top_k=2)
         assert config.ep_transport is None

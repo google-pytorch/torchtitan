@@ -59,6 +59,7 @@ _AG = torch.ops._c10d_functional.all_gather_into_tensor.default
 _MM = torch.ops.aten.mm.default
 _SCAN = torch.ops.higher_order.scan
 _ADD = torch.ops.aten.add.Tensor
+_SUM = torch.ops.aten.sum.default
 _LAYERS = 4
 _DIM = 8
 
@@ -220,6 +221,27 @@ class ScanForwardWeightPrefetchTest(absltest.TestCase):
     norm_stack, index = fwd.args[2]
     self.assertEqual(norm_stack.meta["val"].shape, (_LAYERS, _DIM))
     self.assertEqual(index.meta["val"].dtype, torch.int64)
+    actual = run_traced(traced)(h, ws)
+    for a, e in zip(actual, expected, strict=True):
+      torch.testing.assert_close(a, e, rtol=0, atol=0)
+
+  def test_a_stack_whose_row_has_another_reader_is_passed_once(self):
+    # Another reader of a gathered row must read it from the stack, so the
+    # stack is not passed in both xs and additional_inputs.
+    traced, (h, ws), fwd = _trace()
+    body_gm, placeholders = _body(fwd)
+    row_of_first = placeholders[len(fwd.args[1])]
+    with body_gm.graph.inserting_after(placeholders[-1]):
+      reader = body_gm.graph.call_function(_SUM, (row_of_first,))
+    reader.meta = {"val": row_of_first.meta["val"].sum()}
+    body_gm.recompile()
+    expected = run_traced(traced)(h, ws)
+
+    apply_scan_forward_weight_prefetch(traced.gm)
+
+    xs, additional = fwd.args[2:4]
+    self.assertFalse(set(xs) & set(additional))
+    self.assertNotIn(reader.args[0], _body(fwd)[1])
     actual = run_traced(traced)(h, ws)
     for a, e in zip(actual, expected, strict=True):
       torch.testing.assert_close(a, e, rtol=0, atol=0)

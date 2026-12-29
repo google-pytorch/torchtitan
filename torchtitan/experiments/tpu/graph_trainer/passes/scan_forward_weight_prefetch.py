@@ -31,9 +31,10 @@ index instead, and carries the gathered weights:
                                           ... fwd(W) ...
                                           return ..., W_next
 
-The stack moves from ``xs`` to ``additional_inputs`` (when nothing else reads
-its row), so it is passed once and not copied. Values are unchanged; one more
-layer of gathered weights is resident, and the last step gathers row L-1 again.
+The stack moves from ``xs`` to ``additional_inputs`` (any other reader of its
+row reads it from the stack too), so it is passed once and not copied. Values
+are unchanged; one more layer of gathered weights is resident, and the last
+step gathers row L-1 again.
 1-D weights (norm scales) stay gathered in the body, for the backward pass's
 reason (a synchronous all-reduce, not an async gather).
 
@@ -181,9 +182,14 @@ def _prefetch_in_forward_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
             copy_chain(graph, chain, body_env)
     next_weights = [body_env[w] for w in weights]
     replace_gathers_with_carries(body, weights, chains, next_weights, n_init)
+    # Other readers of a gathered row read it from the stack too, so the stack
+    # leaves xs and is passed once, as an additional input.
+    with graph.inserting_before(graph.find_nodes(op="placeholder")[-1].next):
+        for s in read_rows:
+            if s.users:
+                s.replace_all_uses_with(_row_of(graph, stacks[s], row, xs[0]))
 
-    # A row slice nothing reads any more leaves xs; its stack is still passed
-    # once, as an additional input.
+    # A row slice nothing reads any more leaves xs.
     kept_xs, dropped = [], 0
     for s in slices:
         if s.users:

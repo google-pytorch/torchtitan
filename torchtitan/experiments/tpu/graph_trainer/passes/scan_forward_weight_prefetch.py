@@ -54,6 +54,7 @@ from torch import fx
 
 from torchtitan.experiments.tpu.graph_trainer.passes.scan_backward_weight_prefetch import (
     add_carries_to_scan,
+    body_runs_in_reverse,
     copy_chain,
     fake_call,
     find_weight_gathers,
@@ -117,6 +118,16 @@ def _prefetch_in_forward_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
             scan.name,
             body_attr.target,
             len(scans_of_body),
+        )
+        return 0
+    # The rewrite gathers row 0 first and min(i + 1, L - 1) next, so the loop
+    # must visit rows 0, ..., L-1. A body torch_tpu runs backwards would read
+    # another layer's weights at every step.
+    if body_runs_in_reverse(body):
+        logger.warning(
+            "[scan_fwd_weight_prefetch] %s: skipped, its body asks torch_tpu "
+            "to run the loop in reverse",
+            scan.name,
         )
         return 0
     graph = body.graph

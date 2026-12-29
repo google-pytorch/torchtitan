@@ -7,6 +7,7 @@
 """TPU-only GraphTrainer memory policies."""
 
 import logging
+import os
 import operator
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -647,12 +648,23 @@ def _tpu_selective_and_offload_memory_policy_pass(
         # named in `compile.scan_offload` (default: the layer input) go to host
         # inside the loops.
         _full_memory_policy_pass(gm, config=config)
-        return offload_scan_activations(
+        gm = offload_scan_activations(
             gm,
             tuple(config.compile.scan_offload),
             min_bytes=config.compile.scan_offload_min_bytes,
             skip_last_layer_output=config.compile.scan_offload_skip_last_layer_output,
         )
+        # TODO(jackoh): move both switches to compile config fields before
+        # review.
+        if os.environ.get("TT_M1_PREFETCH") == "1":
+            from torchtitan.experiments.tpu.graph_trainer.dispatch_gather_prefetch import (
+                prefetch_saved_dispatch_gathers,
+            )
+
+            gm = prefetch_saved_dispatch_gathers(
+                gm, tie=os.environ.get("TT_M1_PREFETCH_TIE") == "1"
+            )
+        return gm
     last_n_layers = config.compile.save_last_n_layers
     regions = resolve_save_regions(
         config.compile.save_regions,

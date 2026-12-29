@@ -86,6 +86,8 @@ from torchtitan.experiments.tpu.components.layer_loop import (
 from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
     LAYER_OUTPUT,
+    mark_first_pipeline_chunk,
+    MOE_EP_DISPATCH_Q,
 )
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.moe import MoE
@@ -186,6 +188,9 @@ class _MoePipelinePlan:
     subchunks: int
     seq_len: int | None
     routed_specs: tuple[tuple[str, nn.Module], ...]
+    # Microbatches in mode 3 (TT_SCAN_MOE_PIPELINE_MB). 2 runs the 2-microbatch
+    # branch unchanged; more runs `_run_moe_pipelined_layers_n`.
+    n_mb: int = 2
 
 
 def _unwrap_forward_fn(module: nn.Module) -> Callable[..., Any] | None:
@@ -310,6 +315,22 @@ def _prepare_moe_pipeline(
 
     if h.ndim not in (2, 3) or h.shape[0] == 0:
         return None
+    n_mb = int(os.environ.get("TT_SCAN_MOE_PIPELINE_MB", "2"))
+    if n_mb != 2:
+        if not pure_sc_tc or n_mb < 2:
+            raise ValueError(
+                f"TT_SCAN_MOE_PIPELINE_MB={n_mb} needs TT_SCAN_MOE_PIPELINE=3 and >= 2"
+            )
+        unit = get_unflatten_seq_len() if h.ndim == 2 else 1
+        if not unit or h.shape[0] % (n_mb * unit) != 0:
+            logger.warning(
+                "LayerStack: %d MoE microbatches do not divide %d rows (unit %s); "
+                "using 2",
+                n_mb,
+                h.shape[0],
+                unit,
+            )
+            n_mb = 2
     if h.ndim == 2:
         seq_len = get_unflatten_seq_len()
         if seq_len is None or seq_len <= 0 or h.shape[0] % (2 * seq_len) != 0:
@@ -338,8 +359,9 @@ def _prepare_moe_pipeline(
         routed_specs.append(spec)
 
     logger.info(
-        "LayerStack: model-agnostic 2-Microbatch MoE Pipelining active "
+        "LayerStack: model-agnostic %d-Microbatch MoE Pipelining active "
         "(mode=%d, barriers=%d, shape=%s, seq_len=%s, period=%d, subchunks=%d)",
+        n_mb,
         pipeline_mode,
         pipeline_barriers,
         tuple(h.shape),
@@ -354,6 +376,7 @@ def _prepare_moe_pipeline(
         subchunks=subchunks,
         seq_len=seq_len,
         routed_specs=tuple(routed_specs),
+        n_mb=n_mb,
     )
 
 
@@ -389,6 +412,32 @@ def _split_pipeline_arg(arg: Any, seq_len: int | None, leading_size: int):
     ):
         return _split_for_microbatches(arg, seq_len)
     return arg, arg
+
+
+def _split_n(tensor: torch.Tensor, n: int, seq_len: int | None) -> list[torch.Tensor]:
+    """``_split_for_microbatches`` for n microbatches (whole sequences, round robin)."""
+    if seq_len is not None:
+        u = tensor.unflatten(0, (-1, n, seq_len))
+        return [u[:, i].flatten(0, 1) for i in range(n)]
+    return list(tensor.chunk(n, dim=0))
+
+
+def _merge_n(hs: list[torch.Tensor], seq_len: int | None) -> torch.Tensor:
+    if seq_len is not None:
+        return torch.stack(
+            [h.unflatten(0, (-1, seq_len)) for h in hs], dim=1
+        ).flatten(0, 2)
+    return torch.cat(hs, dim=0)
+
+
+def _split_arg_n(arg: Any, n: int, seq_len: int | None, leading_size: int) -> list[Any]:
+    if (
+        isinstance(arg, torch.Tensor)
+        and arg.ndim >= 1
+        and arg.shape[0] == leading_size
+    ):
+        return _split_n(arg, n, seq_len)
+    return [arg] * n
 
 
 def _inner_experts_params_for(
@@ -449,6 +498,16 @@ def _run_moe_pipelined_layers(
     ``kwargs`` are the layers' keyword inputs (e.g. ``padding_mask``); like
     ``args``, per-token tensors among them are split per microbatch.
     """
+    if plan.pure_sc_tc and plan.n_mb > 2:
+        return _run_moe_pipelined_layers_n(
+            carry,
+            args,
+            templates,
+            params_for_pos,
+            plan,
+            save_outputs=save_outputs,
+            kwargs=kwargs,
+        )
     seq_len = plan.seq_len
     leading_size = carry.shape[0]
     h_a, h_b = _split_for_microbatches(carry, seq_len)
@@ -509,9 +568,10 @@ def _run_moe_pipelined_layers(
             # Stage 2: mb0 pure-SC Dispatch AG || mb1 Attn + Router + Shared
             # `extra`: what the AG stage gathers beyond tokens, scores and ids
             # (the e4m3 token scales with `roe_fp8_direct`), for the TC stage.
-            x_all_a, scores_all_a, ids_all_a, *extra_a = (
-                routed.ep_dispatch_ag_stage(normed_a, scores_a, ids_a)
-            )
+            with mark_first_pipeline_chunk():
+                x_all_a, scores_all_a, ids_all_a, *extra_a = (
+                    routed.ep_dispatch_ag_stage(normed_a, scores_a, ids_a)
+                )
             base_b, normed_b, scores_b, ids_b, counts_b = (
                 _run_attn_route_intercept(
                     template, layer_params, routed, h_b, args_b, kwargs_b
@@ -680,6 +740,123 @@ def _run_moe_pipelined_layers(
             else h_b_tail
         )
     return _merge_microbatches(h_a, h_b, seq_len)
+
+
+def _run_moe_pipelined_layers_n(
+    carry: torch.Tensor,
+    args: tuple[Any, ...],
+    templates: list[nn.Module],
+    params_for_pos: Callable[[int], dict[str, torch.Tensor]],
+    plan: _MoePipelinePlan,
+    *,
+    save_outputs: bool,
+    kwargs: dict[str, Any] | None = None,
+) -> torch.Tensor:
+    """Mode 3 with ``plan.n_mb`` > 2 microbatches (TT_SCAN_MOE_PIPELINE_MB).
+
+    Per layer, microbatch i runs A_i (attention + router + shared, TC), D_i
+    (dispatch AG, SC), E_i (gather + experts + reduce, TC) and C_i (combine RS,
+    SC). Slots, each an (SC op, TC op) pair tied by a barrier:
+        (C_last of the previous layer || A_0), (D_0 || A_1),
+        then for i: (D_{i+1} || E_i), (C_i || A_{i+2}),
+        and at the end (C_{n-2} || E_{n-1}); C_{n-1} carries to the next layer.
+    At n = 2 this is the order of the 2-microbatch branch.
+    """
+    n = plan.n_mb
+    seq_len = plan.seq_len
+    leading_size = carry.shape[0]
+    tie = functools.partial(_pipeline_barrier_tie, plan.barriers)
+    hs = _split_n(carry, n, seq_len)
+    args_mb = [[] for _ in range(n)]
+    for a in args:
+        for i, ai in enumerate(_split_arg_n(a, n, seq_len, leading_size)):
+            args_mb[i].append(ai)
+    kwargs_mb = [{} for _ in range(n)]
+    for name, value in (kwargs or {}).items():
+        for i, vi in enumerate(_split_arg_n(value, n, seq_len, leading_size)):
+            kwargs_mb[i][name] = vi
+
+    def save(h, position):
+        if save_outputs and position < len(templates) - 1:
+            with annotate_region(LAYER_OUTPUT):
+                return h.clone()
+        return h
+
+    pending = None  # (routed, partial, normed, base) of the last microbatch
+    for position, template in enumerate(templates):
+        layer_params = params_for_pos(position)
+        routed_prefix, routed = plan.routed_specs[position]
+        experts_params = _inner_experts_params_for(layer_params, routed_prefix)
+        base, normed, scores, ids = [None] * n, [None] * n, [None] * n, [None] * n
+        gathered, partial = [None] * n, [None] * n
+
+        def attn(i):
+            base[i], normed[i], scores[i], ids[i], _ = _run_attn_route_intercept(
+                template, layer_params, routed, hs[i], args_mb[i], kwargs_mb[i]
+            )
+
+        def dispatch(i):
+            # Microbatch 0 is the first pipeline chunk: its dispatch rows are saved.
+            with mark_first_pipeline_chunk() if i == 0 else contextlib.nullcontext():
+                gathered[i] = list(
+                    routed.ep_dispatch_ag_stage(normed[i], scores[i], ids[i])
+                )
+
+        def experts(i):
+            x_all, scores_all, ids_all, *extra = gathered[i]
+            partial[i] = routed.ep_gather_experts_reduce_stage(
+                x_all, scores_all, ids_all, normed[i], *extra,
+                experts_params=experts_params,
+            )
+
+        def combine(r, p, nm, b):
+            return b + r.ep_combine_rs_stage(p, nm).reshape_as(b)
+
+        # (C_last of the previous layer || A_0)
+        if pending is not None:
+            hs[n - 1] = save(combine(*pending), 0)
+            pending = None
+        attn(0)
+        if plan.barriers > 0:
+            hs[n - 1], normed[0] = tie(hs[n - 1], normed[0])
+        # (D_0 || A_1)
+        dispatch(0)
+        attn(1)
+        if plan.barriers > 0:
+            gathered[0][0], gathered[0][1], normed[1] = tie(
+                gathered[0][0], gathered[0][1], normed[1]
+            )
+        for i in range(n):
+            if i + 1 < n:
+                # (D_{i+1} || E_i)
+                dispatch(i + 1)
+                experts(i)
+                p, carriers = _split_partial(partial[i])
+                if plan.barriers > 0:
+                    gathered[i + 1][0], gathered[i + 1][1], p = tie(
+                        gathered[i + 1][0], gathered[i + 1][1], p
+                    )
+                partial[i] = _join_partial(p, carriers)
+                if i + 2 < n:
+                    # (C_i || A_{i+2})
+                    hs[i] = combine(routed, partial[i], normed[i], base[i])
+                    attn(i + 2)
+                    if plan.barriers > 0:
+                        hs[i], normed[i + 2] = tie(hs[i], normed[i + 2])
+                    hs[i] = save(hs[i], position)
+            else:
+                # (C_{n-2} || E_{n-1})
+                hs[i - 1] = combine(routed, partial[i - 1], normed[i - 1], base[i - 1])
+                experts(i)
+                if plan.barriers > 0:
+                    p, carriers = _split_partial(partial[i])
+                    hs[i - 1], p = tie(hs[i - 1], p)
+                    partial[i] = _join_partial(p, carriers)
+                hs[i - 1] = save(hs[i - 1], position)
+        pending = (routed, partial[n - 1], normed[n - 1], base[n - 1])
+
+    hs[n - 1] = combine(*pending)
+    return _merge_n(hs, seq_len)
 
 
 __all__ = [
@@ -1999,6 +2176,9 @@ class LayerStack:
             # the saved copy is carried out of the loop: the whole memory win
             # gone. See `scan_remat_policy`.
             # The EP mesh window: see `_scan_spmd_mesh_window`.
+            # A dense stack has no EP dispatch rows to save.
+            if not any(isinstance(m, MoE) for m in template.modules()):
+                save_regions = tuple(r for r in save_regions if r != MOE_EP_DISPATCH_Q)
             with _scan_spmd_mesh_window():
                 carry, ys = scan_with_remat_policy(
                     scan_body, h, xs, frozenset(save_regions)

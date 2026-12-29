@@ -63,6 +63,7 @@ from torchtitan.experiments.tpu.kernels.route_score import route_score_grad
 from torchtitan.experiments.tpu.kernels import fp8_token_rows
 from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
+    dispatch_rows_region,
     MOE_EP_DISPATCH,
     MOE_ROE_ROUTING,
     MOE_ROUTING,
@@ -222,12 +223,14 @@ def _ep_all_gather_fp8(
   scales.
   """
   if plain:
-    if operand.device.type != "cpu":
-      q, scale = fp8_token_rows.quantize_rows_kernel(
-          operand.detach(), fp8_token_rows.FP8_CODE[fp8_dtype], 1
-      )
-    else:
-      q, scale = fp8_token_rows.quantize_rows(operand.detach(), fp8_dtype)
+    # Saved for the first pipeline chunk with TT_M1_SAVE_Q=1.
+    with dispatch_rows_region():
+      if operand.device.type != "cpu":
+        q, scale = fp8_token_rows.quantize_rows_kernel(
+            operand.detach(), fp8_token_rows.FP8_CODE[fp8_dtype], 1
+        )
+      else:
+        q, scale = fp8_token_rows.quantize_rows(operand.detach(), fp8_dtype)
     return (
         _ep_all_gather_float8(q, ep_mesh, pg),
         _ep_all_gather_impl(scale, ep_mesh, pg),

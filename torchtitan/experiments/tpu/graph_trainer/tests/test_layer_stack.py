@@ -2068,6 +2068,112 @@ class TestPeriodicMoePipeline(unittest.TestCase):
         )
         torch.testing.assert_close(h, h_ref, rtol=1e-5, atol=1e-5)
 
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_mode3_n_microbatches_parity(self):
+        """Mode 3 with 4 microbatches matches the unpipelined blocks.
+
+        Forward, input grad and weight grads, for period 1 and 2. Every TC stage
+        gets its own microbatch's AG output (an extra tensor per AG call), and
+        each microbatch is one AG and one TC call per layer.
+        """
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+            _run_moe_pipelined_layers,
+        )
+
+        block_cls = self._make_generic_moe_block_cls()
+        torch.manual_seed(0)
+        dim, n_mb, tokens = 8, 4, 4 * SEQ_LEN
+        for period in (1, 2):
+            templates = [block_cls(dim) for _ in range(period)]
+            ref_params = [
+                {k: v.detach().clone().requires_grad_(True) for k, v in t.named_parameters()}
+                for t in templates
+            ]
+            x_ref = torch.randn(tokens, dim, requires_grad=True)
+            grad_out = torch.randn(tokens, dim)
+            h_ref = x_ref
+            for pos, t in enumerate(templates):
+                h_ref = torch.func.functional_call(t, ref_params[pos], (h_ref,))
+            (h_ref * grad_out).sum().backward()
+
+            extras_sent, extras_seen = [], []
+
+            def dispatch_ag(routed, x_TD, scores_TK, ids_TK):
+                extra = torch.full((), 2.0 ** (len(extras_sent) + 1))
+                extras_sent.append(extra)
+                return x_TD / extra, scores_TK, ids_TK, extra
+
+            def gather_experts_reduce(
+                routed, x_all_GD, scores_all_GK, _ids, _x_TD, extra, *, experts_params=None
+            ):
+                extras_seen.append(extra)
+                return routed._apply_routed(
+                    x_all_GD * extra, scores_all_GK, experts_params=experts_params
+                )
+
+            for t in templates:
+                routed = t.moe.routed_experts
+                routed.ep_dispatch_ag_stage = functools.partial(dispatch_ag, routed)
+                routed.ep_gather_experts_reduce_stage = functools.partial(
+                    gather_experts_reduce, routed
+                )
+                routed.ep_combine_rs_stage = lambda out, _x: out
+            test_params = [
+                {k: v.detach().clone().requires_grad_(True) for k, v in lp.items()}
+                for lp in ref_params
+            ]
+            x = x_ref.detach().clone().requires_grad_(True)
+            with (
+                set_unflatten_seq_len(SEQ_LEN),
+                patch.dict(
+                    os.environ,
+                    {"TT_SCAN_MOE_PIPELINE": "3", "TT_SCAN_MOE_PIPELINE_MB": str(n_mb)},
+                ),
+            ):
+                plan = _prepare_moe_pipeline(templates, x, ())
+                self.assertEqual(plan.n_mb, n_mb)
+                h = _run_moe_pipelined_layers(
+                    x, (), templates, lambda pos: test_params[pos], plan,
+                    save_outputs=False,
+                )
+            self.assertEqual(len(extras_seen), n_mb * period)
+            self.assertEqual(
+                sorted(float(e) for e in extras_seen),
+                sorted(float(e) for e in extras_sent),
+            )
+            torch.testing.assert_close(h, h_ref, rtol=1e-5, atol=1e-5)
+            (h * grad_out).sum().backward()
+            torch.testing.assert_close(x.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+            for pos in range(period):
+                for k in test_params[pos]:
+                    torch.testing.assert_close(
+                        test_params[pos][k].grad, ref_params[pos][k].grad,
+                        rtol=1e-5, atol=1e-5, msg=f"period={period} pos={pos} param={k}",
+                    )
+
+    @patch("torchtitan.distributed.parallel_dims.device_type", "cpu")
+    def test_mode3_n_microbatches_falls_back_to_two(self):
+        """4 microbatches that do not divide the sequences fall back to 2;
+        a microbatch count with another mode is an error."""
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+        )
+
+        block_cls = self._make_generic_moe_block_cls()
+        templates = [block_cls(8)]
+        x = torch.randn(TOKENS, 8)  # 2 sequences
+        with set_unflatten_seq_len(SEQ_LEN):
+            with patch.dict(
+                os.environ, {"TT_SCAN_MOE_PIPELINE": "3", "TT_SCAN_MOE_PIPELINE_MB": "4"}
+            ):
+                self.assertEqual(_prepare_moe_pipeline(templates, x, ()).n_mb, 2)
+            with patch.dict(
+                os.environ, {"TT_SCAN_MOE_PIPELINE": "1", "TT_SCAN_MOE_PIPELINE_MB": "4"}
+            ):
+                with self.assertRaisesRegex(ValueError, "TT_SCAN_MOE_PIPELINE=3"):
+                    _prepare_moe_pipeline(templates, x, ())
+
     @staticmethod
     def _padding_mask() -> torch.Tensor:
         """Padding at the end of each of the two sequences, of different length."""

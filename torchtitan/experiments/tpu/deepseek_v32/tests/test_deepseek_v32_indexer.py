@@ -7,6 +7,7 @@ sequences, the masked attention math, and the gradient barrier.
 """
 
 import dataclasses
+import types
 from types import SimpleNamespace
 
 from absl.testing import absltest
@@ -15,6 +16,12 @@ import torch.nn.functional as F
 import torchtitan.experiments.tpu.deepseek_v3 as deepseek_v3_tpu
 from torchtitan.experiments.tpu.deepseek_v3 import config_registry
 import torchtitan.experiments.tpu.deepseek_v32 as deepseek_v32_tpu
+from torchtitan.experiments.graph_trainer.common_utils import (
+    annotate_module_fqns,
+)
+from torchtitan.experiments.tpu.components.unflatten_shim import (
+    set_unflatten_seq_len,
+)
 from torchtitan.experiments.tpu.deepseek_v3.infra.parallelize import (
     parallelize_deepseekv3,
 )
@@ -234,6 +241,151 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     v3 = self._v3_twin()
     x = torch.randn(self.topk, self.attention.dim)
     torch.testing.assert_close(self.attention(x, None), v3(x, None))
+
+  def test_short_sequence_packed_documents_do_not_leak(self):
+    # When seq_len <= topk on the reference path, packed sequences passing
+    # segment_ids or resetting positions must still isolate documents (matching
+    # the sparse S > topk path).
+    seq_len = self.topk
+    half = seq_len // 2
+    x = torch.randn(seq_len, self.attention.dim)
+    x_perturbed = x.clone()
+    x_perturbed[:half] += 5.0
+    segment_ids = torch.zeros(seq_len, dtype=torch.int32)
+    segment_ids[half:] = 1
+    positions = torch.cat(
+        [torch.arange(half, dtype=torch.int32), torch.arange(half, dtype=torch.int32)]
+    )
+    for label, kwargs in (
+        ("segment_ids", {"segment_ids": segment_ids}),
+        ("positions", {"positions": positions}),
+    ):
+      with self.subTest(mode=label):
+        out = self.attention(x, None, **kwargs)
+        out_perturbed = self.attention(x_perturbed, None, **kwargs)
+        torch.testing.assert_close(
+            out[half:], out_perturbed[half:], rtol=0, atol=0
+        )
+        self.assertFalse(torch.allclose(out[:half], out_perturbed[:half]))
+        if label == "positions":
+          torch.testing.assert_close(out[half:], self.attention(x[half:], None))
+
+  def test_short_sequence_simple_fsdp_subclass_isolates_packed_documents(self):
+    # SimpleFSDP rewrites module.__class__ without overriding forward
+    # (simple_fsdp.py:238); packed-document masking must still hold.
+    inner_cls = type(self.attention.inner_attention)
+    self.attention.inner_attention.__class__ = type(
+        f"SimpleFSDP{inner_cls.__name__}_0",
+        (inner_cls,),
+        {},
+    )
+    seq_len = self.topk
+    half = seq_len // 2
+    x = torch.randn(seq_len, self.attention.dim)
+    x_perturbed = x.clone()
+    x_perturbed[:half] += 5.0
+    positions = torch.cat(
+        [torch.arange(half, dtype=torch.int32), torch.arange(half, dtype=torch.int32)]
+    )
+    out = self.attention(x, None, positions=positions)
+    out_perturbed = self.attention(x_perturbed, None, positions=positions)
+    torch.testing.assert_close(out[half:], out_perturbed[half:], rtol=0, atol=0)
+    self.assertFalse(torch.allclose(out[:half], out_perturbed[:half]))
+
+  def test_short_sequence_instance_patched_forward_is_not_bypassed(self):
+    # Kernels like use_tokamax_splash_attention_patch bind a new forward on the
+    # inner_attention instance without changing its class; do not bypass them.
+    called = []
+    orig_forward = self.attention.inner_attention.forward
+
+    def patched_forward(module, q, k, v, **kwargs):
+      called.append((kwargs.get("positions"), kwargs.get("segment_ids")))
+      return orig_forward(q, k, v, **kwargs)
+
+    self.attention.inner_attention.forward = types.MethodType(
+        patched_forward, self.attention.inner_attention
+    )
+    seq_len = self.topk
+    x = torch.randn(seq_len, self.attention.dim)
+    positions = torch.arange(seq_len, dtype=torch.int32)
+    self.attention(x, None, positions=positions)
+    self.assertLen(called, 1)
+    self.assertIs(called[0][0], positions)
+
+  def test_short_sequence_batched_unflatten_isolates_packed_documents(self):
+    # Two folded sequences of length topk (total tokens > topk, sparse=False):
+    # _split_sequences must reshape into [2, topk, ...] and isolate documents.
+    seq_len = self.topk
+    half = seq_len // 2
+    x = torch.randn(2 * seq_len, self.attention.dim)
+    x_perturbed = x.clone()
+    x_perturbed[:half] += 5.0
+    one_row_pos = torch.cat(
+        [torch.arange(half, dtype=torch.int32), torch.arange(half, dtype=torch.int32)]
+    )
+    positions = torch.cat([one_row_pos, one_row_pos])
+    with set_unflatten_seq_len(seq_len):
+      out = self.attention(x, None, positions=positions)
+      out_perturbed = self.attention(x_perturbed, None, positions=positions)
+    # Doc 1 of sequence 0 and all of sequence 1 are unaffected by doc 0 of seq 0.
+    torch.testing.assert_close(out[half:], out_perturbed[half:], rtol=0, atol=0)
+    self.assertFalse(torch.allclose(out[:half], out_perturbed[:half]))
+
+  def test_short_sequence_packed_documents_fullgraph_compile(self):
+    # Confirm the unpatched-SDPA guard traces cleanly under fullgraph=True and
+    # takes the masked path (rather than silently falling through to plain SDPA).
+    seq_len = self.topk
+    half = seq_len // 2
+    x = torch.randn(seq_len, self.attention.dim)
+    positions = torch.cat(
+        [torch.arange(half, dtype=torch.int32), torch.arange(half, dtype=torch.int32)]
+    )
+    compiled = torch.compile(self.attention, backend="aot_eager", fullgraph=True)
+    with torch.no_grad():
+      eager_out = self.attention(x, None, positions=positions)
+      compiled_out = compiled(x, None, positions=positions)
+    torch.testing.assert_close(compiled_out, eager_out)
+
+  def test_short_sequence_annotate_module_fqns_isolates_packed_documents(self):
+    # GraphTrainer's annotate_module_fqns wraps submodule.forward with
+    # annotate_fn (preserving __wrapped__); unpatched SDPA must still isolate
+    # packed documents in both eager and fullgraph=True compile, while a
+    # patched kernel wrapped by annotate_module_fqns must still be called.
+    seq_len = self.topk
+    half = seq_len // 2
+    x = torch.randn(seq_len, self.attention.dim)
+    x_perturbed = x.clone()
+    x_perturbed[:half] += 5.0
+    positions = torch.cat(
+        [torch.arange(half, dtype=torch.int32), torch.arange(half, dtype=torch.int32)]
+    )
+    annotate_module_fqns(self.attention)
+    compiled = torch.compile(self.attention, backend="aot_eager", fullgraph=True)
+    with torch.no_grad():
+      out = self.attention(x, None, positions=positions)
+      out_perturbed = self.attention(x_perturbed, None, positions=positions)
+      compiled_out = compiled(x, None, positions=positions)
+    torch.testing.assert_close(out[half:], out_perturbed[half:], rtol=0, atol=0)
+    self.assertFalse(torch.allclose(out[:half], out_perturbed[:half]))
+    torch.testing.assert_close(compiled_out, out)
+
+    # Instance-patched forward wrapped by annotate_module_fqns is not bypassed.
+    patched = _build(self.attention_config)
+    called = []
+    orig_forward = patched.inner_attention.forward
+
+    def patched_forward(module, q, k, v, **kwargs):
+      called.append(kwargs.get("positions"))
+      return orig_forward(q, k, v, **kwargs)
+
+    patched.inner_attention.forward = types.MethodType(
+        patched_forward, patched.inner_attention
+    )
+    annotate_module_fqns(patched)
+    with torch.no_grad():
+      patched(x, None, positions=positions)
+    self.assertLen(called, 1)
+    self.assertIs(called[0], positions)
 
   def test_long_sequence_uses_the_mask(self):
     # Same weights, a sequence past topk: the output differs from full causal

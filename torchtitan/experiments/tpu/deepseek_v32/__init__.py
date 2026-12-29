@@ -25,6 +25,10 @@ from torchtitan.experiments.tpu.deepseek_v32.model import (
     SparseAttention,
     ThresholdSearch,
 )
+from torchtitan.experiments.tpu.muse_glimmer.attention import (
+    SlidingWindowScaledDotProductInnerAttention,
+)
+from torchtitan.models.common.attention import ScaledDotProductInnerAttention
 from torchtitan.models.common.linear import CastLinear, Linear
 from torchtitan.models.common.nn_modules import LayerNorm
 
@@ -93,9 +97,18 @@ def indexer_attention(
       topk=topk,
       threshold_search=threshold_search,
   )
+  inner_attention = attention.inner_attention
+  if type(inner_attention) is ScaledDotProductInnerAttention.Config:
+    # Plain ScaledDotProductInnerAttention ignores positions/segment_ids on the
+    # short-sequence (S <= topk) reference fallback; swap for the packed-document-
+    # aware subclass (window_size=None), which Splash/Tokamax patches still match.
+    inner_attention = derive(
+        inner_attention, SlidingWindowScaledDotProductInnerAttention.Config
+    )
   return derive(
-      attention, DeepSeekV32Attention.Config, indexer=indexer,
-      sparse_attention=sparse_attention, indexer_loss=indexer_loss,
+      attention, DeepSeekV32Attention.Config, inner_attention=inner_attention,
+      indexer=indexer, sparse_attention=sparse_attention,
+      indexer_loss=indexer_loss,
   )
 
 

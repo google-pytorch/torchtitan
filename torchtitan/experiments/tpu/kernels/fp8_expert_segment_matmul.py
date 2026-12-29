@@ -37,7 +37,9 @@ from tokamax._src.ops.ragged_dot import pallas_mosaic_tpu_kernel as tokamax_gmm
 import torch
 from torch_tpu._internal import pallas
 from torchtitan.experiments.tpu.kernels import fp8_scale
+from torchtitan.experiments.tpu.kernels.linear_combine_fwd import linear_combine_fwd
 from torchtitan.experiments.tpu.kernels.pallas_naming import call_named
+from torchtitan.experiments.tpu.kernels.ragged_gather_tc import _roe_gather_fwd
 
 FWD_DTYPE = jnp.float8_e4m3fn
 BWD_DTYPE = jnp.float8_e5m2
@@ -1463,6 +1465,91 @@ _fp8_swiglu_rs_pre_fwd.register_autograd(
 )
 
 
+@pallas.jax_op("tt_experts::fp8_swiglu_rs_combine")
+def _fp8_swiglu_rs_combine_fwd(
+    gate_up: jax.Array,
+    row_scale: jax.Array,
+    rhs: jax.Array,
+    rhs_q: jax.Array,
+    rhs_scale: jax.Array,
+    group_sizes: jax.Array,
+    token_indices: jax.Array,
+    start_count: jax.Array,
+    sorted_tokens: jax.Array,
+    num_out_tokens: int,
+    fused_quant: int,
+    gather_block: int,
+    dlhs_tm: int,
+    dlhs_tk: int,
+    dlhs_tn: int,
+    drhs_tm: int,
+    drhs_tk: int,
+    drhs_tn: int,
+    use_gmm_v2: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`_fp8_swiglu_rs_pre_fwd` + the RoE unsort-reduce, with W2 and the top-k
+    sum in one kernel (Lineage's `linear_combine_fwd`).
+
+    Returns ``(y [num_out_tokens, D // 128, 128], h_q, h_scale)``: each sorted
+    row's W2 output goes straight to its token's row of ``y``, so the
+    ``[M, D]`` expert output never round-trips HBM. Unlike
+    `ragged_gather_reduce_tc` (FP32 top-k sum, one rounding), each add into
+    ``y`` rounds to BF16 (read-modify-write per expert). ``token_indices``/``start_count``/
+    ``sorted_tokens`` are the RoE window's sorted tokens, row start and count,
+    and ascending tokens (`roe_unsort_reduce`'s metadata).
+    """
+    del rhs, gather_block, dlhs_tm, dlhs_tk, dlhs_tn, drhs_tm, drhs_tk, drhs_tn
+    del use_gmm_v2
+    h_q, h_scale = swiglu_rs_quantize(
+        gate_up, row_scale, bool(fused_quant), group_sizes=group_sizes
+    )
+    y = linear_combine_fwd(
+        _from_i8(h_q), h_scale, _from_i8(rhs_q), rhs_scale, group_sizes,
+        token_indices, start_count[0], sorted_tokens,
+        num_out_tokens=num_out_tokens,
+    )
+    return y, h_q, h_scale
+
+
+def _swiglu_rs_combine_setup_context(ctx, inputs, output):
+    (gate_up, row_scale, _, rhs_q, rhs_scale, group_sizes, token_indices,
+     start_count, _, _, fused_quant, gather_block, *tilings) = inputs
+    _, h_q, h_scale = output
+    ctx.mark_non_differentiable(h_q, h_scale)
+    ctx.save_for_backward(
+        gate_up, row_scale, h_q, h_scale, rhs_q, rhs_scale, group_sizes,
+        token_indices, start_count,
+    )
+    ctx.gather_block = gather_block
+    ctx.num_static = 3 + len(tilings)
+    ctx.bwd_static = (fused_quant, *tilings)
+
+
+def _swiglu_rs_combine_backward(ctx, grad_out, *unused_residual_grads):
+    del unused_residual_grads
+    (gate_up, row_scale, h_q, h_scale, rhs_q, rhs_scale, group_sizes,
+     token_indices, start_count) = ctx.saved_tensors
+    # The unsort-reduce's transpose (`_RoEUnsortReduce.backward`): each sorted
+    # row's output gradient is its token's.
+    d_out = _roe_gather_fwd(
+        grad_out.contiguous(), token_indices, start_count, gate_up.shape[0],
+        ctx.gather_block, False,
+    )
+    d_gate_up, d_row_scale, grad_rhs = _fp8_swiglu_rs_bwd(
+        d_out, gate_up, row_scale, h_q, h_scale, rhs_q, rhs_scale, group_sizes,
+        *ctx.bwd_static,
+    )
+    # gate_up, row_scale, rhs, rhs_q, rhs_scale, group_sizes, token_indices,
+    # start_count, sorted_tokens + num_out_tokens, fused_quant, gather_block,
+    # tiling ints, use_gmm_v2.
+    return (d_gate_up, d_row_scale, grad_rhs) + (None,) * (6 + ctx.num_static)
+
+
+_fp8_swiglu_rs_combine_fwd.register_autograd(
+    _swiglu_rs_combine_backward, setup_context=_swiglu_rs_combine_setup_context
+)
+
+
 def _static(
     fwd: Tiling, dlhs: Tiling, drhs: Tiling, use_gmm_v2: bool = False
 ) -> tuple[int, ...]:
@@ -1608,6 +1695,51 @@ def fp8_swiglu_segment_matmul_pallas_2d(
     return out
 
 
+def fp8_swiglu_combine_pallas_2d(
+    gate_up: torch.Tensor,
+    rhs: torch.Tensor,
+    group_sizes: torch.Tensor,
+    row_scale: torch.Tensor,
+    rhs_q: torch.Tensor,
+    rhs_scale: torch.Tensor,
+    token_indices: torch.Tensor,
+    start_count: torch.Tensor,
+    sorted_tokens: torch.Tensor,
+    *,
+    num_out_tokens: int,
+    gather_block_size: int,
+    fused_quant: bool = True,
+    dlhs_tiling: Tiling = (512, 0, 0),
+    drhs_tiling: Tiling = (512, 0, 0),
+    use_gmm_v2: bool = False,
+) -> torch.Tensor:
+    """`fp8_swiglu_segment_matmul_pallas_2d` (``row_scale`` and pre-quantized
+    W2 only) followed by `roe_unsort_reduce`, as one fused W2 + top-k combine.
+
+    Returns this rank's ``[num_out_tokens, D // 128, 128]`` partial sum. The
+    backward gathers the output gradient's rows (``gather_block_size``) and
+    runs the W2 / SwiGLU backward of `fp8_swiglu_segment_matmul_pallas_2d`.
+    """
+    y, *_ = _fp8_swiglu_rs_combine_fwd(
+        gate_up,
+        row_scale.float(),
+        rhs,
+        rhs_q,
+        rhs_scale,
+        _int32(group_sizes),
+        token_indices,
+        start_count,
+        sorted_tokens,
+        num_out_tokens,
+        int(fused_quant),
+        gather_block_size,
+        *dlhs_tiling,
+        *drhs_tiling,
+        int(use_gmm_v2),
+    )
+    return y
+
+
 __all__ = [
     "fp8_gmm_bwd",
     "fp8_gmm_bwd_quantized",
@@ -1615,6 +1747,7 @@ __all__ = [
     "fp8_gmm_fwd_quantized",
     "fp8_paired_segment_matmul_pallas_2d",
     "fp8_segment_matmul_pallas_2d",
+    "fp8_swiglu_combine_pallas_2d",
     "fp8_swiglu_segment_matmul_pallas_2d",
     "has_fp8_mxu",
     "prequantize_weight_shard",

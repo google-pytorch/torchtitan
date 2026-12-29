@@ -48,6 +48,9 @@ from torch.fx.traceback import annotate, annotate_fn
 
 from torchtitan.config import derive, override
 from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh
+from torchtitan.experiments.tpu.components.grouped_experts import (
+    RoeFusedCombine,
+)
 from torchtitan.experiments.tpu.components.ep_overflow import (
     EpOverflowMode,
     EpOverflowRouting,
@@ -81,6 +84,9 @@ logger = logging.getLogger(__name__)
 EpTransport = Literal[
     "all_to_all", "ragged_all_to_all", "ring_of_experts", "auto"
 ]
+# `roe_fp8_fused_combine`: "off"; "fwd" fuses W2 with the RoE unsort-reduce;
+# "fwd_bwd" also fuses the combine's backward row gather into W2's dgrad.
+RoeFusedCombineMode = Literal["off", "fwd", "fwd_bwd"]
 
 
 def _is_tracing(tensor: torch.Tensor) -> bool:
@@ -953,6 +959,13 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # Same values and gradients. `ep_overflow_mode="chunked"` keeps the
     # gather.
     roe_sorted_row_scales: bool = False
+    # Under the pure-SC/TC MoE pipeline (TT_SCAN_MOE_PIPELINE=3) with FP8
+    # experts, scale_before_down_proj and roe_3d_tokens=True: run W2 and the
+    # RoE unsort-reduce as one kernel (Lineage's linear_combine_fwd,
+    # `fp8_swiglu_combine_pallas_2d`), so the expert output rows never
+    # round-trip HBM. The top-k sum rounds to BF16 after each add (not one
+    # FP32 sum), so values change slightly; the backward is unchanged ("fwd").
+    roe_fp8_fused_combine: RoeFusedCombineMode = "off"
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
     # values up to FP32 summation order: combine's argsort orders each token's
@@ -1035,6 +1048,19 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_zero_pad_tail = config.roe_zero_pad_tail
     self.roe_3d_tokens = config.roe_3d_tokens
     self.roe_sorted_row_scales = config.roe_sorted_row_scales
+    self.roe_fp8_fused_combine = config.roe_fp8_fused_combine
+    if self.roe_fp8_fused_combine not in get_args(RoeFusedCombineMode):
+      raise ValueError(
+          "roe_fp8_fused_combine must be one of"
+          f" {get_args(RoeFusedCombineMode)}, got {self.roe_fp8_fused_combine!r}"
+      )
+    if self.roe_fp8_fused_combine == "fwd_bwd":
+      raise ValueError(
+          "roe_fp8_fused_combine='fwd_bwd' needs the fused backward row gather,"
+          " which this build does not have; use 'fwd'"
+      )
+    if self.roe_fp8_fused_combine != "off" and self.roe_3d_tokens is not True:
+      raise ValueError("roe_fp8_fused_combine requires roe_3d_tokens=True")
     self.reuse_inverse_perm = config.reuse_inverse_perm
     self.bf16_combine = config.bf16_combine
     self.ragged_uninitialized_buffers = config.ragged_uninitialized_buffers
@@ -1832,6 +1858,14 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           | TpuEpDispatchMetadata
       ),
   ]:
+    if self.roe_fp8_fused_combine != "off":
+      # Only the pure-SparseCore/TensorCore pipeline's TC stage
+      # (`ep_gather_experts_reduce_stage`) fuses the combine; every path that
+      # comes here would silently run the separate W2 and combine.
+      raise ValueError(
+          "roe_fp8_fused_combine runs only under the MoE pipeline's pure"
+          " SparseCore/TensorCore mode (TT_SCAN_MOE_PIPELINE=3)"
+      )
     if self.ep_mesh is None and self.reuse_inverse_perm:
       # `reuse_inverse_perm`: carry the inverse permutation to combine.
       (
@@ -2521,11 +2555,18 @@ class TpuRoutedExperts(RoutedExperts):
       *,
       pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
       experts_params: dict[str, torch.Tensor] | None = None,
+      fp8_combine: RoeFusedCombine | None = None,
   ) -> torch.Tensor:
-    """Runs only the EP grouped-experts stage on already-dispatched tokens."""
+    """Runs only the EP grouped-experts stage on already-dispatched tokens.
+
+    ``fp8_combine`` (``roe_fp8_fused_combine``): the experts return the RoE
+    unsort-reduce of their output, not rows.
+    """
     expert_kwargs = {}
     if pre_unsharded_weights is not None:
       expert_kwargs["pre_unsharded_weights"] = pre_unsharded_weights
+    if fp8_combine is not None:
+      expert_kwargs["fp8_combine"] = fp8_combine
     if self.scale_before_down_proj:
       if not isinstance(metadata, TpuEpDispatchMetadata):
         raise ValueError(
@@ -2592,12 +2633,29 @@ class TpuRoutedExperts(RoutedExperts):
             x_all_GD, scores_all_GK, ids_all_GK, x_TD
         )
     )
+    fp8_combine = None
+    if self.token_dispatcher.roe_fp8_fused_combine != "off":
+      if metadata.overflow is not None:
+        raise NotImplementedError(
+            "roe_fp8_fused_combine does not support ep_overflow_mode='chunked'"
+        )
+      fp8_combine = RoeFusedCombine(
+          metadata.token_indices_experts_sorted_N,
+          metadata.start_count_2,
+          metadata.tokens,
+          metadata.num_global_tokens,
+          metadata.gather_block_size,
+      )
     routed_output_RD = self.ep_experts_stage(
         routed_input_RD,
         num_tokens_per_expert_e,
         metadata,
         experts_params=experts_params,
+        fp8_combine=fp8_combine,
     )
+    if fp8_combine is not None:
+      # The experts already returned this rank's combined partial sum.
+      return routed_output_RD
     combine_metadata = (
         replace(metadata, row_scale_applied=True)
         if self.scale_before_down_proj

@@ -1,6 +1,7 @@
 import logging
 import math
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 import torch
 import spmd_types as spmd
@@ -101,6 +102,22 @@ def _native_weight_sharding(
             state_shardings.pop(canonical_name)
         )
     return replace(config, state_shardings=state_shardings)
+
+
+class RoeFusedCombine(NamedTuple):
+    """The RoE unsort-reduce that the FP8 experts fuse into W2.
+
+    ``token_indices``/``start_count``/``sorted_tokens`` are the RoE window's
+    sorted tokens, row start and count, and ascending tokens; the output has
+    ``num_out_tokens`` rows. ``gather_block_size`` is the backward's row
+    gather block (`roe_unsort_reduce`'s).
+    """
+
+    token_indices: torch.Tensor
+    start_count: torch.Tensor
+    sorted_tokens: torch.Tensor
+    num_out_tokens: int
+    gather_block_size: int
 
 
 class TpuGroupedExperts(GroupedExperts):
@@ -597,14 +614,23 @@ class TpuGroupedExperts(GroupedExperts):
         row_scale_R: torch.Tensor | None = None,
         *,
         pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
+        fp8_combine: RoeFusedCombine | None = None,
     ) -> torch.Tensor:
         """Run the experts on expert-sorted rows.
 
         ``row_scale_R``, if given, multiplies each row's hidden activation
         before the down projection (W2). ``pre_unsharded_weights``, if given,
         is the output of ``unshard_weights`` and is used instead of the
-        parameters.
+        parameters. ``fp8_combine`` (FP8 experts with ``row_scale_R`` only)
+        fuses the RoE unsort-reduce into W2: the result is then the combined
+        ``[num_out_tokens, D // 128, 128]`` partial sum, not rows.
         """
+        if fp8_combine is not None and not self.use_fp8_grouped_mm:
+            # Every other path returns rows, which the caller would then
+            # reduce-scatter as if they were the combined partial sum.
+            raise ValueError(
+                "ep_roe_fp8_fused_combine needs FP8 experts (use_fp8_grouped_mm)."
+            )
         # The Qwen TPU recipe uses Pallas because native torch._grouped_mm mode-2
         # dWeight is incorrect at M=4096. See
         # https://github.com/google-pytorch/torch_tpu/issues/2668.
@@ -709,14 +735,18 @@ class TpuGroupedExperts(GroupedExperts):
             # Rows past sum(num_tokens_per_expert_E) -- the pad rows and, under
             # EP, the receive buffer's stale tail -- are undefined in the
             # output and sliced off or ignored by combine.
-            return self._fp8_experts_forward(
+            out = self._fp8_experts_forward(
                 x_bf16,
                 w1_EKN,
                 w2_EKN,
                 w3_EKN,
                 num_tokens_per_expert_E,
                 row_scale_R=row_scale_R,
-            )[:num_rows].type_as(x_RD)
+                fp8_combine=fp8_combine,
+            )
+            if fp8_combine is not None:
+                return out.type_as(x_RD)
+            return out[:num_rows].type_as(x_RD)
         if self.use_pallas_paired_grouped_mm:
             # Every expert kernel gets BF16 weights and returns BF16 dWeights.
             # FP32 FSDP reductions widen those gradients after the kernel; BF16
@@ -776,17 +806,20 @@ class TpuGroupedExperts(GroupedExperts):
         w3_EKN: torch.Tensor,
         num_tokens_per_expert_E: torch.Tensor,
         row_scale_R: torch.Tensor | None = None,
+        fp8_combine: RoeFusedCombine | None = None,
     ) -> torch.Tensor:
         """SwiGLU experts with every GEMM on FP8 operands (BF16 in and out).
 
         ``row_scale_R`` multiplies each hidden row (in FP32, before its FP8
-        quantization) ahead of W2, as the BF16 path does.
+        quantization) ahead of W2, as the BF16 path does. ``fp8_combine``:
+        see ``forward``.
         """
         # Imported lazily: the FP8 kernels pull in tokamax and register custom
         # ops, which costs host memory in every process that imports this
         # module even when FP8 is off.
         from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
             fp8_paired_segment_matmul_pallas_2d,
+            fp8_swiglu_combine_pallas_2d,
             fp8_swiglu_segment_matmul_pallas_2d,
         )
 
@@ -808,6 +841,29 @@ class TpuGroupedExperts(GroupedExperts):
         )
         fwd_tiling, dlhs_tiling, drhs_tiling = self.fp8_w2_tilings
         w2_q, w2_scale = self._prequantized("fp8_w2")
+        if fp8_combine is not None:
+            if row_scale_R is None or w2_q is None:
+                raise ValueError(
+                    "the fused RoE combine needs row_scale_R"
+                    " (scale_before_down_proj) and pre-quantized FP8 weights"
+                )
+            # The combine kernel tiles W2 itself; fwd_tiling is unused.
+            return fp8_swiglu_combine_pallas_2d(
+                gate_up_RF2,
+                w2_EKN.bfloat16(),
+                num_tokens_per_expert_E,
+                row_scale_R,
+                w2_q,
+                w2_scale,
+                fp8_combine.token_indices,
+                fp8_combine.start_count,
+                fp8_combine.sorted_tokens,
+                num_out_tokens=fp8_combine.num_out_tokens,
+                gather_block_size=fp8_combine.gather_block_size,
+                dlhs_tiling=dlhs_tiling,
+                drhs_tiling=drhs_tiling,
+                use_gmm_v2=self.fp8_use_gmm_v2,
+            )
         return fp8_swiglu_segment_matmul_pallas_2d(
             gate_up_RF2,
             w2_EKN.bfloat16(),

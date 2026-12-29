@@ -1591,3 +1591,30 @@ def test_pack_routing_all_gather_chunked_ep_matches_unpacked():
     torch.testing.assert_close(out_packed, out_unpacked, rtol=0, atol=0)
     for g_packed, g_unpacked in zip(grads_packed, grads_unpacked, strict=True):
         torch.testing.assert_close(g_packed, g_unpacked, rtol=0, atol=0)
+
+
+def test_roe_fp8_fused_combine_mode_is_checked():
+    def build(**kwargs):
+        return TpuAllToAllTokenDispatcher.Config(
+            num_experts=2, top_k=1, **kwargs
+        ).build()
+
+    for bad in ("on", True):
+        with pytest.raises(ValueError, match="must be one of"):
+            build(roe_fp8_fused_combine=bad, roe_3d_tokens=True)
+    with pytest.raises(ValueError, match="fused backward row gather"):
+        build(roe_fp8_fused_combine="fwd_bwd", roe_3d_tokens=True)
+    with pytest.raises(ValueError, match="roe_3d_tokens=True"):
+        build(roe_fp8_fused_combine="fwd")
+    assert build().roe_fp8_fused_combine == "off"
+
+    # Every path but the pipeline's TC stage goes through `dispatch`, which
+    # would run W2 and the combine apart: refuse there.
+    dispatcher = build(roe_fp8_fused_combine="fwd", roe_3d_tokens=True)
+    with pytest.raises(ValueError, match="TT_SCAN_MOE_PIPELINE=3"):
+        dispatcher.dispatch(
+            torch.randn(2, 4),
+            torch.ones(2, 1),
+            torch.tensor([[0], [1]]),
+            torch.tensor([1, 1]),
+        )

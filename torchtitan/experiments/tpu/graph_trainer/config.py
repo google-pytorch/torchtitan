@@ -307,6 +307,14 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # so a run resumes only under the same lengths; other lengths fail at load.
   # Model checkpoints load either way.
   scan_segment_lengths: tuple[int, ...] = ()
+  # Gradients to reduce-scatter one layer late, so the reduce-scatter
+  # overlaps the next layer's backward instead of running after its own.
+  # Example: "moe.routed_experts.inner_experts.w2_EFD". Empty: off.
+  # Measured on DeepSeek-V3 671B, 256 chips, with these reduce-scatters
+  # pinned to a SparseCore (dual_sc_collectives.pin_ops "efsdp_rs"):
+  # -6.0% step time, +10.5 GiB peak HBM. Without the pin it was slower.
+  # Needs a period-1 scan, one shard axis, no replicate axis, no FP8 gathers.
+  scan_deferred_grad_reduce: tuple[str, ...] = ()
   # Make each layer's local parameter gradients a dependency of the next
   # layer's recomputation. This prevents XLA from starting the next layer and
   # retaining both layers' recompute workspaces at once. It can lower peak HBM
@@ -970,6 +978,11 @@ def apply_tpu_graph_trainer_model_transforms(
           "compile.scan_segment_lengths only applies with "
           "--compile.use-scan-layers"
       )
+    if compile_config.scan_deferred_grad_reduce:
+      raise ValueError(
+          "compile.scan_deferred_grad_reduce only applies with "
+          "--compile.use-scan-layers"
+      )
     return
 
   check_scan_parallelism(config.parallelism)
@@ -981,6 +994,7 @@ def apply_tpu_graph_trainer_model_transforms(
       if memory_policy in ("tpu_selective", "tpu_selective_and_offload")
       else (),
       segment_lengths=tuple(compile_config.scan_segment_lengths),
+      deferred_grad_reduce=tuple(compile_config.scan_deferred_grad_reduce),
       moe_pipeline=compile_config.scan_moe_pipeline,
       moe_pipeline_barriers=compile_config.scan_moe_pipeline_barriers,
   )  # type: ignore[arg-type]

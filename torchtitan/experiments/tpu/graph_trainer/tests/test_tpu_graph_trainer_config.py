@@ -918,14 +918,23 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     ):
       self._qwen3_graph_config(config)
 
-  @parameterized.parameters((False, True), (True, False))
+  @parameterized.parameters(
+      (False, True, 3, 1),
+      (True, False, 3, 1),
+      (True, True, 0, 1),
+      (True, True, 1, 1),
+      (True, True, 2, 1),
+      (True, True, 3, 0),
+  )
   def test_scan_backward_drop_pipeline_ties_rejects(
-      self, use_scan, enable_passes
+      self, use_scan, enable_passes, pipeline, barriers
   ):
     config = qwen3_8b()
     config.compile.use_scan_layers = use_scan
     config.compile.enable_passes = enable_passes
     config.compile.scan_backward_drop_pipeline_ties = True
+    config.compile.scan_moe_pipeline = pipeline
+    config.compile.scan_moe_pipeline_barriers = barriers
 
     with self.assertRaisesRegex(
         ValueError, "scan_backward_drop_pipeline_ties requires"

@@ -99,6 +99,10 @@ class TPUConfig:
   # 256-row tile; changes numerics slightly). None keeps the dispatcher's
   # setting (default: "off").
   ep_roe_fp8_fused_combine: str | None = None
+  # With ep_roe_fp8_fused_combine and fp8_direct, the
+  # W1/W3 dX GEMM writes straight into token order (fused top-k sum) in the
+  # backward. None keeps the dispatcher's setting.
+  ep_roe_fp8_fused_dx_combine: bool | None = None
 
 
 TpuTrainerCompileMode = Literal["layer", "fullgraph", "whole", "block"]

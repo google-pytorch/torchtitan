@@ -20,6 +20,13 @@
 # (resident in VMEM), applied to each f32 GMM tile before the bf16 rounding.
 # Imports: `relayout` is the unmodified copy `lineage_relayout`, and the fp8
 # check of `gmmv2_kernel.is_fp8` is inlined (`_is_fp8`).
+# Modified 2026-12-13: `Tiles.stream_w` keeps one
+# expert weight buffer in VMEM and streams the next expert's weight into it one
+# tile_n column block at a time, as the current expert's last visit frees each
+# block, instead of double-buffering whole [F, D] weights. For the W1/W3 dX GEMM
+# (F = 2 * 2048, D = 7168) two whole e4m3 weights need 58.7 MB of the 64 MB VMEM.
+# `transpose_w` takes w_q as [E, D, F] (the forward W1/W3 weight, for dX = dY @
+# W.T) and contracts its last dim, so no transposed weight copy is needed.
 """Fused FP8 linear GMM + top-k combine (E4) for the DSv3 routed-expert MLP.
 
 In the FP8 routed-expert forward pass (`dsv3_experts.py`), each chunk of sorted
@@ -102,6 +109,10 @@ class Tiles:
     zero_window: Zero runs (one per slot) zero-filled per visit.
     zero_rows: Rows of the zero VMEM buffer, the max rows per zero-fill DMA of
       the fast path.
+    stream_w: One weight buffer instead of two: the next expert's weight is
+      DMAed one tile_n column block at a time, each block once the current
+      expert's last visit has multiplied it, and the next visit waits per
+      block. Halves the weight VMEM for weights that do not fit twice.
   """
 
   tile_m: int = 256
@@ -109,6 +120,7 @@ class Tiles:
   bucket_m: int = 64
   zero_window: int = 256
   zero_rows: int = 32
+  stream_w: bool = False
 
 
 DEFAULT_TILES = Tiles()
@@ -280,6 +292,8 @@ class _Config:
   zero_rows: int
   accumulate: bool
   bucket_m: int
+  stream_w: bool
+  transpose_w: bool
 
 
 def _kernel(
@@ -307,7 +321,7 @@ def _kernel(
       (SMEM).
     act_hbm: fp8 act `[C, F]`.
     ascale_hbm: f32 row scales of act `[C, 1]`.
-    w_hbm: fp8 weights `[E * F, D]`.
+    w_hbm: fp8 weights `[E * F, D]` (`[E * D, F]` with `transpose_w`).
     wscale_ref: f32 column scales of the weights `[1, D]` (VMEM).
     tok_hbm: Output token of each sorted slot.
     *refs: Zero runs (or the aliased y input when accumulating), y, scratch.
@@ -397,9 +411,27 @@ def _kernel(
         tok_sem.at[slot],
     )
 
+  w_rows = size_d if cfg.transpose_w else size_f  # Rows of one expert in w_hbm.
+
   def w_dma(wl, slot):
-    row = pl.multiple_of(w2e_ref[wl] * size_f, size_f)
-    return pltpu.make_async_copy(w_hbm.at[pl.ds(row, size_f)], w_buf.at[slot], w_sem.at[slot])
+    row = pl.multiple_of(w2e_ref[wl] * w_rows, w_rows)
+    return pltpu.make_async_copy(w_hbm.at[pl.ds(row, w_rows)], w_buf.at[slot], w_sem.at[slot])
+
+  def w_block_dma(wl, g):
+    """`stream_w`: output column block g (static) of weight load wl into w_buf[0]."""
+    row = pl.multiple_of(w2e_ref[wl] * w_rows, w_rows)
+    cols = pl.ds(g * cfg.tile_n, cfg.tile_n)
+    if cfg.transpose_w:  # Output columns are rows of the [D, F] weight.
+      return pltpu.make_async_copy(
+          w_hbm.at[pl.ds(row + g * cfg.tile_n, cfg.tile_n)], w_buf.at[0, cols], w_sem.at[g]
+      )
+    return pltpu.make_async_copy(w_hbm.at[pl.ds(row, size_f), cols], w_buf.at[0, :, cols], w_sem.at[g])
+
+  def w_cols(wslot, c0):
+    """Weight buffer wslot's block of output columns c0 (_MXU_COLS wide) and its dot dims."""
+    if cfg.transpose_w:
+      return w_buf[wslot, pl.ds(c0, _MXU_COLS), :], (((1,), (1,)), ((), ()))
+    return w_buf[wslot, :, pl.ds(c0, _MXU_COLS)], (((1,), (0,)), ((), ()))
 
   def zt_dma(win):
     assert zinfo_hbm is not None
@@ -539,7 +571,11 @@ def _kernel(
 
     @pl.when(num_visits > 0)
     def _start_first():
-      w_dma(0, 0).start()
+      if cfg.stream_w:
+        for g in range(size_d // cfg.tile_n):
+          w_block_dma(0, g).start()
+      else:
+        w_dma(0, 0).start()
       act_dma(0, 0).start()
       ascale_dma(0, 0).start()
       tok_dma(0).start()
@@ -563,16 +599,23 @@ def _kernel(
     nrows = m_e - m_s
     lo = m_s - a_s  # Tile row of slot m_s.
     wl = v2w_ref[v]
-    wslot = jnp.bitwise_and(wl, 1)
+    wslot = 0 if cfg.stream_w else jnp.bitwise_and(wl, 1)
     is_new_expert = jnp.logical_or(v == 0, e != v2e_ref[jnp.maximum(v - 1, 0)])
     has_next = v + 1 < num_visits
+    # stream_w: this visit ends its expert and another weight load follows.
+    stream_next_w = jnp.logical_and(
+        jnp.logical_and(has_next, v2e_ref[jnp.minimum(v + 1, num_visits - 1)] != e),
+        wl + 1 < num_wloads,
+    )
 
     # obuf[slot] is free once the writes of visit v - 2 are done.
     wait_writes(slot)
 
-    @pl.when(is_new_expert)
-    def _wait_w():
-      w_dma(wl, wslot).wait()
+    if not cfg.stream_w:
+
+      @pl.when(is_new_expert)
+      def _wait_w():
+        w_dma(wl, wslot).wait()
 
     act_dma(v, slot).wait()
     ascale_dma(v, slot).wait()
@@ -588,9 +631,11 @@ def _kernel(
     def _prefetch_tokens():
       tok_dma(v + 2).start()
 
-    @pl.when(jnp.logical_and(is_new_expert, wl + 1 < num_wloads))
-    def _prefetch_w():
-      w_dma(wl + 1, 1 - wslot).start()
+    if not cfg.stream_w:
+
+      @pl.when(jnp.logical_and(is_new_expert, wl + 1 < num_wloads))
+      def _prefetch_w():
+        w_dma(wl + 1, 1 - wslot).start()
 
     if not cfg.accumulate:
 
@@ -657,16 +702,18 @@ def _kernel(
       cnt = jnp.int32(0)
       for g, piece in enumerate(_pieces(tile_m, num_groups)):
         c0 = g * cfg.tile_n
+        if cfg.stream_w:
+
+          @pl.when(is_new_expert)
+          def _wait_w_block():
+            w_block_dma(wl, g).wait()
+
         lhs = act_buf[slot, :bucket_m]
         row_scale = ascale_buf[slot, :bucket_m]
         parts = []
         for sub in range(0, cfg.tile_n, _MXU_COLS):
-          acc = lax.dot_general(
-              lhs,
-              w_buf[wslot, :, pl.ds(c0 + sub, _MXU_COLS)],
-              (((1,), (0,)), ((), ())),
-              preferred_element_type=jnp.float32,
-          )
+          rhs, dims = w_cols(wslot, c0 + sub)
+          acc = lax.dot_general(lhs, rhs, dims, preferred_element_type=jnp.float32)
           col_scale = wscale_ref[:, pl.ds(c0 + sub, _MXU_COLS)]
           parts.append((acc * row_scale * col_scale).astype(jnp.bfloat16))
         # The strided relayout stores need static offsets: g is static.
@@ -676,6 +723,11 @@ def _kernel(
             bucket_m,
             c0 // LANES,
         )
+        if cfg.stream_w:
+
+          @pl.when(stream_next_w)
+          def _stream_w_block():
+            w_block_dma(wl + 1, g).start()
         if not cfg.accumulate:
           for i in range(*piece):
             cnt = classify_next(i, cnt)
@@ -733,6 +785,7 @@ def linear_combine_fwd(
     out: jax.Array | None = None,
     tiles: Tiles | None = None,
     vmem_limit_bytes: int | None = None,
+    transpose_w: bool = False,
 ) -> jax.Array:
   """Returns `out` plus the top-k combine of the linear GMM of `act`.
 
@@ -760,6 +813,7 @@ def linear_combine_fwd(
       None, the result starts at zero.
     tiles: Optional tile sizes.
     vmem_limit_bytes: Optional Pallas VMEM limit.
+    transpose_w: w_q is `[E, D, F]` and the GMM is `act[m] @ w_q[expert(m)].T`.
 
   Returns:
     The bf16 `[N, D // 128, 128]` result.
@@ -767,7 +821,10 @@ def linear_combine_fwd(
   if tiles is None:
     tiles = DEFAULT_TILES
   size_c, size_f = act.shape
-  num_experts, w_f, size_d = w_q.shape
+  if transpose_w:
+    num_experts, size_d, w_f = w_q.shape
+  else:
+    num_experts, w_f, size_d = w_q.shape
   if not (_is_fp8(act.dtype) and _is_fp8(w_q.dtype)):
     raise ValueError(f"act and w_q must be fp8, got {act.dtype}, {w_q.dtype}.")
   if w_f != size_f or size_d % LANES or group_sizes.shape != (num_experts,):
@@ -813,7 +870,7 @@ def linear_combine_fwd(
   inputs = [
       act,
       act_scale.astype(jnp.float32),
-      w_q.reshape(num_experts * size_f, size_d),
+      w_q.reshape(num_experts * w_q.shape[1], w_q.shape[2]),
       w_scale.astype(jnp.float32),
       token_indices,
   ]
@@ -846,7 +903,10 @@ def linear_combine_fwd(
       zero_rows=zero_rows,
       accumulate=accumulate,
       bucket_m=bucket_m,
+      stream_w=tiles.stream_w,
+      transpose_w=transpose_w,
   )
+  num_w_buffers = 1 if tiles.stream_w else 2
   dma = pltpu.SemaphoreType.DMA
   scratch_shapes = [
       pltpu.SMEM((8,), jnp.int32),  # meta_ref
@@ -861,14 +921,14 @@ def linear_combine_fwd(
       pltpu.SMEM((zero_window,), jnp.int32),  # zlist_smem
       pltpu.VMEM((2, tile_m, size_f), act.dtype),  # act_buf
       pltpu.VMEM((2, tile_m, 1), jnp.float32),  # ascale_buf
-      pltpu.VMEM((2, size_f, size_d), w_q.dtype),  # w_buf
+      pltpu.VMEM((num_w_buffers,) + w_q.shape[1:], w_q.dtype),  # w_buf
       pltpu.VMEM((2, tile_m, d0, LANES), jnp.bfloat16),  # obuf
       pltpu.VMEM((tile_m, d0, LANES), jnp.bfloat16),  # rbuf
       pltpu.VMEM((zero_rows, d0, LANES), jnp.bfloat16),  # zbuf
       dma((2,)),  # act_sem
       dma((2,)),  # ascale_sem
       dma((_TOK_SLOTS,)),  # tok_sem
-      dma((2,)),  # w_sem
+      dma((size_d // tile_n if tiles.stream_w else 2,)),  # w_sem: per block or buffer
       dma((2,)),  # wr_sem
       dma((1,)),  # rd_sem
       dma((1,)),  # zero_sem
@@ -886,7 +946,11 @@ def linear_combine_fwd(
   flops = 2 * size_c * size_f * size_d
   bytes_accessed = num_experts * size_f * size_d + size_c * size_f + 2 * num_out_tokens * size_d * 2
   acc_tag = "-acc" if accumulate else ""
-  name = f"linear_combine_fwd-g_{num_experts}-m_{size_c}-k_{size_f}-n_{size_d}" f"-tm_{tile_m}-tn_{tile_n}{acc_tag}"
+  stream_tag = ("-sw" if tiles.stream_w else "") + ("-tw" if transpose_w else "")
+  name = (
+      f"linear_combine_fwd-g_{num_experts}-m_{size_c}-k_{size_f}-n_{size_d}"
+      f"-tm_{tile_m}-tn_{tile_n}{acc_tag}{stream_tag}"
+  )
   return pl.pallas_call(
       functools.partial(_kernel, cfg=cfg),
       out_shape=jax.ShapeDtypeStruct(out_shape, jnp.bfloat16, manual_axis_type=manual_axis_type),

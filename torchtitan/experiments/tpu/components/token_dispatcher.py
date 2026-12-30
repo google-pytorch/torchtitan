@@ -2920,6 +2920,7 @@ class TpuRoutedExperts(RoutedExperts):
     accumulate_chunk_weight_grads_fp32: bool = True
     pack_routing_all_gather: bool = False
     roe_bf16_fused_bwd_gather: bool = False
+    roe_bf16_fused_fwd_gather: bool = False
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -2964,6 +2965,7 @@ class TpuRoutedExperts(RoutedExperts):
     )
     self.pack_routing_all_gather = config.pack_routing_all_gather
     self.roe_bf16_fused_bwd_gather = config.roe_bf16_fused_bwd_gather
+    self.roe_bf16_fused_fwd_gather = config.roe_bf16_fused_fwd_gather
     self._warned_chunk_snap: set[tuple[int, int]] = set()
     self._warned_fused_bwd_gather_fallback: set[
         tuple[int, int, int, int | None]
@@ -2972,6 +2974,10 @@ class TpuRoutedExperts(RoutedExperts):
     if self.roe_bf16_fused_bwd_gather and not self.scale_before_down_proj:
       raise ValueError(
           "roe_bf16_fused_bwd_gather requires scale_before_down_proj=True"
+      )
+    if self.roe_bf16_fused_fwd_gather and not self.scale_before_down_proj:
+      raise ValueError(
+          "roe_bf16_fused_fwd_gather requires scale_before_down_proj=True"
       )
     if not self.scale_before_down_proj:
       return
@@ -3562,6 +3568,16 @@ class TpuRoutedExperts(RoutedExperts):
               metadata.overflow.cap, w2_EFD.shape[1], x_TD.shape[1]
           )
       )
+      use_fused_fwd_gather = (
+          self.roe_bf16_fused_fwd_gather
+          and metadata.tokens_3d
+          and metadata.overflow.cap >= 32
+          and metadata.overflow.cap % 32 == 0
+          and hidden_dim >= 1024
+          and hidden_dim % 1024 == 0
+          and w2_EFD.shape[1] >= 256
+          and w2_EFD.shape[1] % 128 == 0
+      )
       partial_GD = gmm_v2_swiglu_chunked_combine_mlp(
           x_all_GD,
           metadata.scores_flat_M,
@@ -3592,6 +3608,7 @@ class TpuRoutedExperts(RoutedExperts):
           ),
           fp32_dw_acc=self.accumulate_chunk_weight_grads_fp32,
           use_fused_bwd_gather=use_fused_bwd_gather,
+          use_fused_fwd_gather=use_fused_fwd_gather,
           tilings=getattr(self.inner_experts, "gmm_v2_tilings", None),
       )
     return partial_GD, metadata

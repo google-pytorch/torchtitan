@@ -991,6 +991,18 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     ):
       self._qwen3_graph_config(config)
 
+  @parameterized.parameters((False, True), (True, False))
+  def test_scan_backward_ep_prefetch_rejects(
+      self, use_scan: bool, enable_passes: bool
+  ) -> None:
+    config = qwen3_8b()
+    config.compile.use_scan_layers = use_scan
+    config.compile.enable_passes = enable_passes
+    config.compile.scan_backward_ep_prefetch = True
+
+    with self.assertRaisesRegex(ValueError, "scan_backward_ep_prefetch"):
+      self._qwen3_graph_config(config)
+
   def test_scan_backward_drop_pipeline_ties_fence_gather_inputs_needs_drop(
       self,
   ):

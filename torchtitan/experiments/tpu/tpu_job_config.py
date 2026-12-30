@@ -472,16 +472,13 @@ class BaseTPUTrainerFields:
       default_factory=LossKernelConfig
   )
 
-
-@dataclasses.dataclass(kw_only=True, slots=True)
-class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config, BaseTPUTrainerFields):
-
-  def __post_init__(self):
+  def _prepare_tpu_config(self) -> None:
+    """Runs TPU pre-validation before ``Trainer.Config.__post_init__``."""
     # Upstream d771abb0 validates CUDA-graph capturability in
     # `Trainer.Config.__post_init__`, and rejects any MoE token dispatcher it
     # does not recognize -- which is all of the TPU ones. There is no CUDA
     # graph to capture in this lane, so opt out before the check runs. Must
-    # come before `super()`, which is what calls `_validate_cuda_graphs`.
+    # come before `Trainer.Config.__post_init__`, which validates graphs.
     self.training.disable_accelerator_graphs = True
     if not isinstance(self.model, _FluxModelConfigTypes()):
       align_model_context_length(self, shrink_rope=False)
@@ -491,19 +488,18 @@ class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config, BaseTPUTrainerFiel
     ):
       # CP recipes apply core ContextParallelTransform with a TPU CP inner
       # attention; core validates the CP backend, this adds the TPU rules.
-      # Runs before ``super()`` so the strategy-specific sequence-length error
-      # surfaces instead of upstream's generic ring-CP (``2 * cp``) token check.
+      # Runs before ``Trainer.Config.__post_init__`` so the strategy-specific
+      # sequence-length error surfaces instead of upstream's generic ring-CP
+      # (``2 * cp``) token check.
       validate_tpu_context_parallel(
           self.model,
           self.parallelism,
           training=self.training,
           splash_attention_kernel=self.splash_attention_kernel,
       )
-    # NOTE: explicit ``super(...)`` (rather than zero-arg ``super()``) is
-    # required because ``@dataclass(slots=True)`` replaces the class object
-    # after decoration, leaving the ``__class__`` cell that zero-arg
-    # ``super()`` relies on pointing at a stale class. See bpo-46404.
-    super(BaseTPUTrainerConfig, self).__post_init__()
+
+  def _finalize_tpu_config(self) -> None:
+    """Runs TPU post-validation after ``Trainer.Config.__post_init__``."""
     # ``loss.global_vocab_size`` (spmd_types loss-parallel CE needs the full
     # vocab) is filled from the final model config by the trainers right before
     # ``Trainer.__init__`` (``components.loss.set_global_vocab_size``), not
@@ -534,6 +530,19 @@ class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config, BaseTPUTrainerFiel
     # torchtitan.distributed.utils.init_distributed
     # that is crashing when running on TAP.
     self.comm.trace_buf_size = 0
+
+
+@dataclasses.dataclass(kw_only=True, slots=True)
+class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config, BaseTPUTrainerFields):
+
+  def __post_init__(self):
+    self._prepare_tpu_config()
+    # NOTE: explicit ``super(...)`` (rather than zero-arg ``super()``) is
+    # required because ``@dataclass(slots=True)`` replaces the class object
+    # after decoration, leaving the ``__class__`` cell that zero-arg
+    # ``super()`` relies on pointing at a stale class. See bpo-46404.
+    super(BaseTPUTrainerConfig, self).__post_init__()
+    self._finalize_tpu_config()
 
   @classmethod
   def derive_from(cls, src, **overrides):
@@ -587,11 +596,16 @@ class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config, BaseTPUTrainerFiel
     )
 
 
-@dataclasses.dataclass(kw_only=True, slots=True)
-class TPUTrainerConfig(BaseTPUTrainerConfig):
-  compile: TpuTrainerCompileConfig = dataclasses.field(
-      default_factory=TpuTrainerCompileConfig
-  )
+@dataclasses.dataclass(kw_only=True)
+class TPUTrainerFields(BaseTPUTrainerFields):
+  """Non-slotted mixin holding TorchTPU-specific trainer config fields.
+
+  Shared by ``TPUTrainerConfig`` and ``TpuGraphTrainer.Config`` so each
+  inherits from a single slotted ``Trainer.Config`` subclass (avoiding Python's
+  ``multiple bases have instance lay-out conflict`` when both ``GraphTrainer``
+  and ``TPUTrainerConfig`` define ``__slots__``).
+  """
+
   tpu_config: TPUConfig = dataclasses.field(default_factory=TPUConfig)
   # Goodput recording/monitoring; only the graph trainer is instrumented.
   goodput: goodput_config.GoodputConfig = dataclasses.field(
@@ -601,17 +615,8 @@ class TPUTrainerConfig(BaseTPUTrainerConfig):
       default_factory=mtc_config.MTCConfig
   )
 
-  def __post_init__(self):
-    super(TPUTrainerConfig, self).__post_init__()
-    if self.compile is None:
-      # Upstream ``Trainer.Config.compile`` is optional; the TPU lane always
-      # carries its concrete policy (``enable`` defaults to False).
-      self.compile = TpuTrainerCompileConfig()
-    elif type(self.compile) is LocalCompileConfig:
-      # ``derive_from`` may receive an upstream Trainer.Config whose compile
-      # is a plain ``LocalCompileConfig``. Restore the TPU-specific type
-      # (keeping ``regions=[]``: upstream inductor regions have no TPU lowering).
-      self.compile = TpuTrainerCompileConfig()
+  def _validate_tpu_fields(self) -> None:
+    """Validates TorchTPU-specific fields after base config post-init."""
     if self.compile.compile_grad_norm:
       # PP needs an additional reduction across stages, which each own only a
       # subset of the parameters. EP mixes dense and expert gradients on
@@ -633,3 +638,23 @@ class TPUTrainerConfig(BaseTPUTrainerConfig):
     if not self.dump_folder:
       self.dump_folder = "/tmp/outputs"
     self.mtc.validate(self.checkpointer, parallelism_config=self.parallelism)
+
+
+@dataclasses.dataclass(kw_only=True, slots=True)
+class TPUTrainerConfig(BaseTPUTrainerConfig, TPUTrainerFields):
+  compile: TpuTrainerCompileConfig = dataclasses.field(
+      default_factory=TpuTrainerCompileConfig
+  )
+
+  def __post_init__(self):
+    super(TPUTrainerConfig, self).__post_init__()
+    if self.compile is None:
+      # Upstream ``Trainer.Config.compile`` is optional; the TPU lane always
+      # carries its concrete policy (``enable`` defaults to False).
+      self.compile = TpuTrainerCompileConfig()
+    elif type(self.compile) is LocalCompileConfig:
+      # ``derive_from`` may receive an upstream Trainer.Config whose compile
+      # is a plain ``LocalCompileConfig``. Restore the TPU-specific type
+      # (keeping ``regions=[]``: upstream inductor regions have no TPU lowering).
+      self.compile = TpuTrainerCompileConfig()
+    self._validate_tpu_fields()

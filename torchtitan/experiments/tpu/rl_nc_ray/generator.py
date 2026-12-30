@@ -19,7 +19,7 @@ import types
 import ray
 import torchtitan.experiments.tpu.rl_nc_ray  # Ensure mock runs first
 
-from torchtitan.rl.generator import VLLMGenerator
+from torchtitan.rl.generator import VLLMGenerator  # pyrefly: ignore[missing-module-attribute]
 from torchtitan.rl.model.vllm_registry import register_to_vllm
 
 # Modular Weight Transfer Helpers

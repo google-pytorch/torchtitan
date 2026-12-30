@@ -719,7 +719,7 @@ def _run_cpu_verification(
   # ``TpuTrainerCompileConfig.__post_init__``).
   cpu_config.compile.components = []
   if (
-      isinstance(cpu_config, tpu_job_config_module.BaseTPUTrainerConfig)
+      isinstance(cpu_config, tpu_job_config_module.BaseTPUTrainerFields)
       and cpu_config.model is not None
   ):
     # A CP recipe's attention is a CP inner attention; the single-device

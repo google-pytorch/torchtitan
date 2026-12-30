@@ -25,7 +25,7 @@ from torch.distributed.tensor import DTensor
 # overrides below (_build_model, _load_initial_hf_weights, optim_step) target
 # the old class and must be re-ported by the rl_nc_ray owners before use. This
 # module is not exercised in CI (needs a multi-host Ray TPU cluster).
-from torchtitan.rl.trainer import Trainer as PolicyTrainer
+from torchtitan.rl.trainer import Trainer as PolicyTrainer  # pyrefly: ignore[missing-module-attribute]
 from torchtitan.observability.profiler import Profiler
 from torchtitan.experiments.tpu import utils as tpu_utils
 from torchtitan.distributed import utils as dist_utils

@@ -80,6 +80,7 @@ from torchtitan.experiments.tpu.profiling.step_marker import training_step_marke
 from torchtitan.experiments.tpu.tpu_job_config import (
     align_model_context_length,
     TPUTrainerConfig,
+    TPUTrainerFields,
 )
 from torchtitan.experiments.tpu.parallelize import install_tpu_parallelize
 from torchtitan.experiments.tpu.utils import split_optimizers_by_mesh
@@ -441,6 +442,14 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 "compile.optimizer_compile='in_graph': the joint graph updates "
                 "the parameters, which SDC replay does not restore."
             )
+        if self._optimizer_in_graph and getattr(
+            self, "_collect_moe_routing_metrics", False
+        ):
+            logger.warning(
+                "[moe_routing] MoE routing metrics are not logged: "
+                "the in-graph optimizer step (TracedOptimizerStep) does not "
+                "return them from the traced step."
+            )
         # Trace cache for aot_fx_trace: _trace_cache_key(...) -> traced step, at
         # most compile.max_traced_shapes entries. XLA compiles static shapes, so
         # each input signature gets its own executable. _select_active_trace
@@ -459,7 +468,9 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 self.parallelism_context._single_axis_meshes,
             )
         self._compiled_grad_norm = (
-            CompiledGradNorm() if config.compile.compile_grad_norm else None
+            CompiledGradNorm()
+            if config.compile.compile_grad_norm and not self._optimizer_in_graph
+            else None
         )
         self._graph_splitter = GraphSplitter.from_trainer_config(
             config,
@@ -1608,7 +1619,7 @@ class TpuGraphTrainer(GraphTrainer):
     """
 
     @dataclass(kw_only=True, slots=True)
-    class Config(GraphTrainer.Config, TPUTrainerConfig):
+    class Config(GraphTrainer.Config, TPUTrainerFields):
         compile: TpuGraphTrainerCompileConfig = field(
             default_factory=TpuGraphTrainerCompileConfig
         )
@@ -1648,7 +1659,10 @@ class TpuGraphTrainer(GraphTrainer):
                 # A generic GraphTrainer pipeline cannot lower a TPU graph.
                 values["pass_pipeline"] = "tpu"
                 self.compile = TpuGraphTrainerCompileConfig(**values)
-            super(TpuGraphTrainer.Config, self).__post_init__()
+            self._prepare_tpu_config()
+            GraphTrainer.Config.__post_init__(self)
+            self._finalize_tpu_config()
+            self._validate_tpu_fields()
 
         @classmethod
         def from_tpu_trainer_config(

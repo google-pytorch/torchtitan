@@ -276,7 +276,7 @@ def build_cross_entropy_loss(
 
   # TODO: Remove this backward-compatibility fallback once all TPU recipes
   # select PallasCrossEntropyLoss.Config directly.
-  if isinstance(job_config, tpu_job_config_module.TPUTrainerConfig) and getattr(
+  if isinstance(job_config, tpu_job_config_module.TPUTrainerFields) and getattr(
       job_config.loss_kernel, "use_loss_kernel", False
   ):
     return _legacy_pallas_loss_config(job_config).build(

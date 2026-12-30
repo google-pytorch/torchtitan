@@ -791,6 +791,247 @@ class _EpAllGatherWithRouting(torch.autograd.Function):
     return grad_x, grad_scores, None, None, None, None
 
 
+_PRESORT_ALIGN = 256
+
+
+def roe_presort_routing_pad_rows(
+    num_tokens: int,
+    row_elems: int,
+    top_k: int,
+    ep_size: int,
+    scores_dtype: torch.dtype,
+) -> int:
+  """Token-shaped rows needed by ``pack_presorted_routing_rows``."""
+  scores_itemsize = torch.empty((), dtype=scores_dtype).element_size()
+  if scores_itemsize not in (2, 4):
+    raise ValueError(
+        f"presort routing holds 16-bit or 32-bit scores, got {scores_dtype}"
+    )
+  n_local = num_tokens * top_k
+  if n_local >= (1 << 24):
+    raise ValueError(
+        f"presort routing supports < 2**24 local slots per rank, got {n_local}"
+    )
+  extra_pos_slab = n_local > (1 << 16)
+  score_slabs = 3 if scores_itemsize == 4 else 2
+  num_slabs = score_slabs + (2 if extra_pos_slab else 1) + 1
+  slab_rows = max(1, -(-n_local // row_elems))
+  if (slab_rows * row_elems) % _PRESORT_ALIGN != 0:
+    row_mult = _PRESORT_ALIGN // math.gcd(row_elems, _PRESORT_ALIGN)
+    slab_rows = -(-slab_rows // row_mult) * row_mult
+  off_rows = -(-(2 * (ep_size + 1)) // row_elems)
+  used_rows = num_slabs * slab_rows + off_rows
+  return used_rows + (-(num_tokens + used_rows)) % _ROUTING_ROWS_ALIGN
+
+
+def pack_presorted_routing_rows(
+    scores_TK: torch.Tensor,
+    ids_TK: torch.Tensor,
+    num_rows: int,
+    row_shape: tuple[int, ...],
+    dtype: torch.dtype,
+    *,
+    num_experts: int,
+    ep_size: int,
+) -> torch.Tensor:
+  """Pure-PyTorch pre-AG local sort + 12-bit normal-BF16 pack (CPU reference).
+
+  Matches ``ragged_gather_tc.roe_presort_and_pack_routing`` bit for bit.
+  """
+  if torch.empty((), dtype=dtype).element_size() != 2:
+    raise ValueError(f"routing rows need a 16-bit token dtype, got {dtype}")
+  num_tokens, top_k = scores_TK.shape
+  n_local = num_tokens * top_k
+  row_elems = math.prod(row_shape)
+  e_local = num_experts // ep_size
+  scores_itemsize = scores_TK.element_size()
+  extra_pos_slab = n_local > (1 << 16)
+  score_slabs = 3 if scores_itemsize == 4 else 2
+  num_slabs = score_slabs + (2 if extra_pos_slab else 1) + 1
+  slab_rows = max(1, -(-n_local // row_elems))
+  if (slab_rows * row_elems) % _PRESORT_ALIGN != 0:
+    row_mult = _PRESORT_ALIGN // math.gcd(row_elems, _PRESORT_ALIGN)
+    slab_rows = -(-slab_rows // row_mult) * row_mult
+  slab_elems = slab_rows * row_elems
+  off_rows = -(-(2 * (ep_size + 1)) // row_elems)
+  used_rows = num_slabs * slab_rows + off_rows
+  if used_rows > num_rows:
+    raise ValueError(
+        f"presort routing needs {used_rows} rows, got {num_rows}"
+    )
+
+  ids_N = ids_TK.reshape(-1).to(torch.int32).clamp(max=num_experts)
+  scores_N = scores_TK.contiguous().reshape(-1)
+  sorted_pos_N = torch.argsort(ids_N, stable=True).to(torch.int32)
+  sorted_ids_N = ids_N[sorted_pos_N.long()]
+  sorted_scores_N = scores_N[sorted_pos_N.long()]
+
+  buckets = torch.div(sorted_ids_N, e_local, rounding_mode="floor")
+  queries = torch.arange(ep_size + 1, device=ids_N.device, dtype=torch.int32)
+  ep_offsets = torch.searchsorted(buckets, queries, side="left").to(torch.int32)
+
+  if scores_itemsize == 4:
+    bits = sorted_scores_N.view(torch.int32)
+    f0 = bits & 0xFFF
+    f1 = (bits >> 12) & 0xFFF
+    if extra_pos_slab:
+      fields = [
+          f0,
+          f1,
+          (bits >> 24) & 0xFF,
+          sorted_pos_N & 0xFFF,
+          (sorted_pos_N >> 12) & 0xFFF,
+          sorted_ids_N & 0xFFF,
+      ]
+    else:
+      fields = [
+          f0,
+          f1,
+          ((bits >> 24) & 0xFF) | (((sorted_pos_N >> 12) & 0xF) << 8),
+          sorted_pos_N & 0xFFF,
+          sorted_ids_N & 0xFFF,
+      ]
+  elif scores_itemsize == 2:
+    bits = sorted_scores_N.view(torch.int16).to(torch.int32) & 0xFFFF
+    f0 = bits & 0xFFF
+    if extra_pos_slab:
+      fields = [
+          f0,
+          (bits >> 12) & 0xF,
+          sorted_pos_N & 0xFFF,
+          (sorted_pos_N >> 12) & 0xFFF,
+          sorted_ids_N & 0xFFF,
+      ]
+    else:
+      fields = [
+          f0,
+          ((bits >> 12) & 0xF) | (((sorted_pos_N >> 12) & 0xF) << 4),
+          sorted_pos_N & 0xFFF,
+          sorted_ids_N & 0xFFF,
+      ]
+  else:
+    raise ValueError(
+        f"presort routing holds 16-bit or 32-bit scores, got {scores_N.dtype}"
+    )
+
+  words = _encode_routing_words(torch.stack(fields))
+  if slab_elems != n_local:
+    words = F.pad(words, (0, slab_elems - n_local))
+  words_flat = words.reshape(-1)
+  off_words = _encode_routing_words(
+      torch.stack(
+          [ep_offsets & 0xFFF, (ep_offsets >> 12) & 0xFFF], dim=1
+      ).reshape(-1)
+  )
+  off_padded = F.pad(off_words, (0, off_rows * row_elems - off_words.numel()))
+  tail_elems = (num_rows - used_rows) * row_elems
+  if tail_elems > 0:
+    all_words = torch.cat(
+        [words_flat, off_padded, words_flat.new_zeros(tail_elems)]
+    )
+  else:
+    all_words = torch.cat([words_flat, off_padded])
+  return all_words.view(dtype).reshape(num_rows, *row_shape)
+
+
+class _EpAllGatherWithPresortedRouting(torch.autograd.Function):
+  """One EP ``all_gather(dim=0)`` of tokens plus rank-locally pre-sorted routing.
+
+  Before the all-gather, each rank sorts its own ``T * K`` slots by expert id
+  and packs ``(sorted_scores, sorted_pos, sorted_ids, ep_offsets)`` into
+  ``num_pad_rows`` normal-BF16 rows appended to ``operand``. Returns:
+
+  - ``gathered``: ``[ep_size * (T + num_pad_rows), *row_shape]`` buffer.
+  - ``scores_all_carrier``: storage-free ``[ep_size * T, K]`` expanded zero
+    carrier carrying ``grad_scores_all`` back to ``scores_TK`` via EP
+    reduce-scatter (``roe_compute_routing_presorted`` decodes only this rank's
+    local scores directly into ``window_scores_cap``).
+  - ``routing_rows_all``: non-differentiable ``[ep_size, num_pad_rows, *row]``
+    slice of ``gathered`` passed straight to ``roe_compute_routing_presorted``.
+  """
+
+  @staticmethod
+  def forward(
+      ctx,
+      operand: torch.Tensor,
+      scores_TK: torch.Tensor,
+      ids_TK: torch.Tensor,
+      num_pad_rows: int,
+      num_experts: int,
+      ep_size: int,
+      ep_mesh,
+      pg,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ctx.set_materialize_grads(False)
+    ctx.ep_mesh = ep_mesh
+    ctx.pg = pg
+    num_tokens = operand.shape[0]
+    ctx.num_tokens = num_tokens
+    row_shape = tuple(operand.shape[1:])
+    if operand.device.type == "tpu":
+      # pylint: disable=g-import-not-at-top
+      from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+          roe_presort_and_pack_routing,
+      )
+      # pylint: enable=g-import-not-at-top
+
+      routing_rows = roe_presort_and_pack_routing(
+          ids_TK.detach(),
+          scores_TK.detach(),
+          num_experts=num_experts,
+          ep_size=ep_size,
+          num_pad_rows=num_pad_rows,
+          row_shape=row_shape,
+          dtype=operand.dtype,
+      )
+    else:
+      routing_rows = pack_presorted_routing_rows(
+          scores_TK.detach(),
+          ids_TK.detach(),
+          num_pad_rows,
+          row_shape,
+          operand.dtype,
+          num_experts=num_experts,
+          ep_size=ep_size,
+      )
+    payload = torch.cat([operand.detach(), routing_rows], dim=0)
+    gathered = _ep_all_gather_impl(payload, ep_mesh, pg)
+    rows_per_rank = num_tokens + num_pad_rows
+    gathered_ep = gathered.shape[0] // rows_per_rank
+    # Materialize a fresh contiguous copy (non-aliasing with `gathered`) so
+    # `mark_non_differentiable` holds on this floating-point slice and
+    # `roe_compute_routing_presorted` receives contiguous routing rows.
+    routing_rows_all = (
+        gathered.view(gathered_ep, rows_per_rank, *row_shape)[:, num_tokens:]
+        .detach()
+        .clone(memory_format=torch.contiguous_format)
+    )
+    scores_all_carrier = scores_TK.new_zeros(()).expand(
+        gathered_ep * num_tokens, scores_TK.shape[-1]
+    )
+    ctx.mark_non_differentiable(routing_rows_all)
+    return gathered, scores_all_carrier, routing_rows_all
+
+  @staticmethod
+  @once_differentiable
+  def backward(
+      ctx,
+      grad_gathered: torch.Tensor | None,
+      grad_scores_all: torch.Tensor | None,
+      _grad_routing_rows: torch.Tensor | None,
+  ):
+    grad_x = None
+    grad_scores = None
+    if grad_gathered is not None and ctx.needs_input_grad[0]:
+      grad_x = _ep_reduce_scatter_sum_impl(grad_gathered, ctx.ep_mesh, ctx.pg)
+      grad_x = grad_x[: ctx.num_tokens]
+    if grad_scores_all is not None and ctx.needs_input_grad[1]:
+      grad_scores = _ep_reduce_scatter_sum_impl(
+          grad_scores_all, ctx.ep_mesh, ctx.pg
+      )
+    return grad_x, grad_scores, None, None, None, None, None, None
+
+
 class _EpReduceScatter(torch.autograd.Function):
   """Differentiable EP ``reduce_scatter(sum, dim=0)`` with ``all_gather(dim=0)`` VJP."""
 
@@ -1584,6 +1825,16 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # pre-gathered routing (`TpuRoutedExperts.pack_routing_all_gather`) and
     # other token dtypes keep the separate all-gathers. Off by default.
     roe_fuse_routing_into_token_ag: bool = False
+    # "ring_of_experts" with `roe_fuse_routing_into_token_ag=True` and
+    # `scale_before_down_proj=True` only: sort each rank's local `T * K`
+    # routed slots by expert id before packing them into the fused token
+    # all-gather along with `ep_offsets[0..ep_size]`. Post-AG, each rank
+    # decodes only `ep_offsets` and uses a 1-D Pallas DMA kernel to read and
+    # decode only its own ~1/ep_size local slices into a `cap`-scale sort
+    # (with an exact `lax.cond` fallback to full-M sorting under extreme skew).
+    # 100% bit-identical to full-M routing and eliminates both the M-element
+    # dispatch sort and the full-M routing unpack. Off by default.
+    roe_presort_routing: bool = False
     # EP = 1 only: carry local dispatch's inverse route permutation to combine
     # (`TpuLocalDispatchMetadata`) instead of a second stable argsort. Same
     # values up to FP32 summation order: combine's argsort orders each token's
@@ -1684,6 +1935,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     self.roe_3d_tokens = config.roe_3d_tokens
     self.roe_sorted_row_scales = config.roe_sorted_row_scales
     self.roe_fuse_routing_into_token_ag = config.roe_fuse_routing_into_token_ag
+    self.roe_presort_routing = config.roe_presort_routing
+    if self.roe_presort_routing and not self.roe_fuse_routing_into_token_ag:
+      raise ValueError(
+          "roe_presort_routing requires roe_fuse_routing_into_token_ag=True"
+      )
     if self.roe_fuse_routing_into_token_ag:
       if config.ep_quantize_token_all_gather:
         raise ValueError(
@@ -2253,6 +2509,25 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
               x_ep, self.ep_mesh, pg
           )
           x_all_GD = (x_all_q, x_all_scale_G, x_grad_carrier)
+        elif fuse_routing and self.roe_presort_routing and self._scale_before_down_proj:
+          ep_size = self.ep_mesh.size()
+          num_pad_rows = roe_presort_routing_pad_rows(
+              num_tokens,
+              hidden_dim,
+              topk_scores_TK.shape[-1],
+              ep_size,
+              topk_scores_TK.dtype,
+          )
+          return _EpAllGatherWithPresortedRouting.apply(
+              x_ep,
+              topk_scores_TK,
+              topk_expert_ids_TK,
+              num_pad_rows,
+              self.num_experts,
+              ep_size,
+              self.ep_mesh,
+              pg,
+          )
         elif fuse_routing:
           num_pad_rows = roe_routing_pad_rows(
               num_tokens,
@@ -2296,6 +2571,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # pylint: disable=g-import-not-at-top
     from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
         roe_compute_routing,
+        roe_compute_routing_presorted,
         roe_compute_routing_with_overflow,
         roe_gather_out_2d,
         roe_gather_row_scales,
@@ -2393,6 +2669,13 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           routing_kwargs["rank_pad_rows"] = rank_pad_rows
         # Routing tables form the `moe.roe_routing` save region; inert unless
         # `compile.save_regions` lists it.
+        use_presort = (
+            self.roe_presort_routing
+            and self._scale_before_down_proj
+            and rank_pad_rows > 0
+            and ids_all_GK.element_size() == 2
+        )
+        presort_unclamped_count = None
         with annotate_region(MOE_ROE_ROUTING):
           if use_overflow:
             (
@@ -2417,6 +2700,31 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
                 overflow_start_count_2[1],
             )
             overflow_start = overflow_start_count_2[0]
+          elif use_presort:
+            (
+                num_global_tokens_per_local_expert_e,
+                token_ids_sorted_cap,
+                window_slot_order_cap,
+                start_count_2,
+                src_rows,
+                tokens,
+                blocks,
+                window_scores_cap,
+                presort_unclamped_count,
+            ) = roe_compute_routing_presorted(
+                ids_all_GK,
+                rank_idx_i32,
+                num_experts=self.num_experts,
+                ep_size=ep_size,
+                num_tokens_per_rank=num_tokens,
+                top_k=self.top_k,
+                num_out_tokens=num_out_rows,
+                cap=cap,
+                reduce_block_size=reduce_block,
+                rank_pad_rows=rank_pad_rows,
+                scores_dtype=scores_all_GK.dtype,
+            )
+            window_scores = (window_scores_cap,)
           else:
             if self.roe_sorted_row_scales and self._scale_before_down_proj:
               routing_kwargs["scores_flat_M"] = scores_all_GK.reshape(-1)
@@ -2439,10 +2747,13 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           # Chunk 0 keeps `min(count, cap)` routes; the tail runs the rest.
           overflow_count = overflow_start_count_2[1] - valid_count
         elif is_capped:
-          rel_ids_GK = ids_all_GK - rank_idx_i32 * e
-          unclamped_count = (
-              (rel_ids_GK >= 0) & (rel_ids_GK < e)
-          ).sum(dtype=torch.int32)
+          if presort_unclamped_count is not None:
+            unclamped_count = presort_unclamped_count
+          else:
+            rel_ids_GK = ids_all_GK - rank_idx_i32 * e
+            unclamped_count = (
+                (rel_ids_GK >= 0) & (rel_ids_GK < e)
+            ).sum(dtype=torch.int32)
           dropped_count = unclamped_count - valid_count
         else:
           dropped_count = valid_count.new_zeros(())

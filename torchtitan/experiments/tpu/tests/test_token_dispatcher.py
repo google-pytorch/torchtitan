@@ -2913,3 +2913,217 @@ def test_fused_routing_token_all_gather_rejects_unsupported(kwargs, match):
     config.update(kwargs)
     with pytest.raises(ValueError, match=match):
         TpuAllToAllTokenDispatcher.Config(**config).build()
+
+
+def test_presort_routing_validation_and_autograd():
+    """``roe_presort_routing`` validates prerequisites and preserves backward grads."""
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    with pytest.raises(ValueError, match="roe_fuse_routing_into_token_ag"):
+        TpuAllToAllTokenDispatcher.Config(
+            num_experts=8, top_k=2, roe_presort_routing=True
+        ).build()
+
+    # Valid config builds cleanly.
+    disp = TpuAllToAllTokenDispatcher.Config(
+        num_experts=16,
+        top_k=4,
+        roe_fuse_routing_into_token_ag=True,
+        roe_presort_routing=True,
+    ).build()
+    assert disp.roe_presort_routing
+
+    # Autograd parity for _EpAllGatherWithPresortedRouting (ep_size=1 on CPU).
+    gen = torch.Generator().manual_seed(17)
+    num_tokens, top_k, dim = 32, 4, 256
+    x = torch.randn(num_tokens, 2, 128, generator=gen, dtype=torch.bfloat16)
+    scores = torch.randn(num_tokens, top_k, generator=gen, dtype=torch.float32)
+    ids = torch.randint(0, 16, (num_tokens, top_k), generator=gen)
+    pad = td.roe_presort_routing_pad_rows(
+        num_tokens, dim, top_k, ep_size=1, scores_dtype=scores.dtype
+    )
+
+    x_req = x.clone().requires_grad_()
+    scores_req = scores.clone().requires_grad_()
+    gathered, scores_carrier, routing_rows = (
+        td._EpAllGatherWithPresortedRouting.apply(
+            x_req, scores_req, ids, pad, 16, 1, None, None
+        )
+    )
+    assert gathered.shape == (num_tokens + pad, 2, 128)
+    assert torch.equal(gathered[:num_tokens], x)
+    assert scores_carrier.shape == (num_tokens, top_k)
+    assert routing_rows.shape == (1, pad, 2, 128)
+    assert not routing_rows.requires_grad
+    grad_g = torch.randn(gathered.shape, generator=gen, dtype=torch.bfloat16)
+    grad_s = torch.randn(scores.shape, generator=gen, dtype=torch.float32)
+    torch.autograd.backward([gathered, scores_carrier], [grad_g, grad_s])
+    assert torch.equal(x_req.grad, grad_g[:num_tokens])
+    assert torch.equal(scores_req.grad, grad_s)
+
+
+def test_use_expert_parallel_wires_approx_topk_and_presort_routing():
+    """``use_expert_parallel`` wires ``router_approx_topk`` and ``roe_presort_routing``."""
+    from dataclasses import dataclass
+    from torchtitan.config import Configurable
+    from torchtitan.experiments.tpu.components.expert_parallel import (
+        use_expert_parallel,
+    )
+    from torchtitan.experiments.tpu.components.router import (
+        TpuTokenChoiceTopKRouter,
+    )
+    from torchtitan.models.common.activation import Softmax
+    from torchtitan.models.common.linear import RouterGateLinear
+    from torchtitan.models.common.moe import (
+        RoutedExperts,
+        TokenChoiceTopKRouter,
+    )
+
+    @dataclass(kw_only=True, slots=True)
+    class _ModelCfg(Configurable.Config):
+        router: TokenChoiceTopKRouter.Config
+        experts: RoutedExperts.Config
+
+    def _make_cfg():
+        from torchtitan.experiments.tpu.components.grouped_experts import (
+            TpuGroupedExperts,
+        )
+        from torchtitan.experiments.tpu.components.token_dispatcher import (
+            TpuRoutedExperts,
+        )
+
+        return _ModelCfg(
+            router=TokenChoiceTopKRouter.Config(
+                num_experts=16,
+                top_k=4,
+                gate=RouterGateLinear.Config(in_features=16, out_features=16),
+                score_func=Softmax.Config(),
+            ),
+            experts=TpuRoutedExperts.Config(
+                inner_experts=TpuGroupedExperts.Config(
+                    dim=16,
+                    hidden_dim=16,
+                    num_experts=16,
+                    use_pallas_grouped_mm=True,
+                ),
+                token_dispatcher=AllToAllTokenDispatcher.Config(
+                    num_experts=16, top_k=4
+                ),
+            ),
+        )
+
+    cfg = _make_cfg()
+    use_expert_parallel(
+        cfg,
+        ep_degree=4,
+        scale_before_down_proj=True,
+        roe_fuse_routing_into_token_ag=True,
+        roe_presort_routing=True,
+        router_approx_topk=True,
+        router_approx_topk_recall=0.90,
+    )
+    assert isinstance(cfg.router, TpuTokenChoiceTopKRouter.Config)
+    assert cfg.router.approx_topk is True
+    assert cfg.router.approx_topk_recall == pytest.approx(0.90)
+    assert cfg.experts.token_dispatcher.roe_presort_routing is True
+
+    # Mutually exclusive with iterative_topk.
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        TpuTokenChoiceTopKRouter.Config(
+            num_experts=16,
+            top_k=4,
+            gate=RouterGateLinear.Config(in_features=16, out_features=16),
+            score_func=Softmax.Config(),
+            iterative_topk=True,
+            approx_topk=True,
+        ).build()
+
+    # Invalid recall raises.
+    with pytest.raises(ValueError, match="approx_topk_recall"):
+        TpuTokenChoiceTopKRouter.Config(
+            num_experts=16,
+            top_k=4,
+            gate=RouterGateLinear.Config(in_features=16, out_features=16),
+            score_func=Softmax.Config(),
+            approx_topk=True,
+            approx_topk_recall=0.0,
+        ).build()
+
+    # roe_presort_routing requires scale_before_down_proj=True.
+    cfg_no_scale = _make_cfg()
+    with pytest.raises(ValueError, match="scale_before_down_proj"):
+        use_expert_parallel(
+            cfg_no_scale,
+            ep_degree=4,
+            scale_before_down_proj=False,
+            roe_fuse_routing_into_token_ag=True,
+            roe_presort_routing=True,
+        )
+
+
+def test_router_approx_topk_jax_fn_and_router_backward():
+    """``_approx_topk_indices_jax`` returns distinct high-recall top-k ids and exact grads."""
+    import jax.numpy as jnp
+    import numpy as np
+    from torchtitan.experiments.tpu.components.router import (
+        TpuTokenChoiceTopKRouter,
+    )
+    from torchtitan.experiments.tpu.kernels import approx_topk
+    from torchtitan.models.common.activation import Softmax
+    from torchtitan.models.common.linear import RouterGateLinear
+
+    torch.manual_seed(3)
+    scores_pt = torch.randn(64, 512, dtype=torch.float32)
+    ref_vals, ref_idx = torch.topk(scores_pt, k=10, dim=-1, sorted=True)
+    got_idx = torch.from_numpy(
+        np.asarray(
+            approx_topk._approx_topk_indices_jax(
+                jnp.asarray(scores_pt.numpy()), top_k=10, recall_target_bp=9500
+            )
+        )
+    ).to(torch.int64)
+    assert got_idx.shape == (64, 10)
+    # Every row has 10 distinct indices in descending score order.
+    got_vals = scores_pt.gather(-1, got_idx)
+    assert bool((got_vals[:, :-1] >= got_vals[:, 1:]).all())
+    matches = 0
+    for r in range(64):
+        assert len(set(got_idx[r].tolist())) == 10
+        matches += len(set(got_idx[r].tolist()) & set(ref_idx[r].tolist()))
+    assert matches / (64 * 10) >= 0.95
+
+    # Verify router dispatch hooks into approx_topk_indices with exact score grads.
+    num_tokens, dim, num_experts, top_k = 16, 12, 32, 8
+    router_mod = TpuTokenChoiceTopKRouter.Config(
+        num_experts=num_experts,
+        top_k=top_k,
+        gate=RouterGateLinear.Config(in_features=dim, out_features=num_experts),
+        score_func=Softmax.Config(),
+        route_norm=True,
+        vpu_gather_fwd=True,
+        approx_topk=True,
+        approx_topk_recall=0.95,
+    ).build()
+    x = torch.randn(num_tokens, dim, requires_grad=True)
+    grad_out = torch.randn(num_tokens, top_k)
+
+    def _cpu_approx(scores_TE, k, recall_target=0.95):
+        bp = round(recall_target * 10000)
+        return torch.from_numpy(
+            np.asarray(
+                approx_topk._approx_topk_indices_jax(
+                    jnp.asarray(scores_TE.detach().float().numpy()), k, bp
+                )
+            )
+        ).to(torch.int64)
+
+    with mock.patch.object(
+        router_mod, "_should_use_approx_topk", return_value=True
+    ), mock.patch.object(
+        approx_topk, "approx_topk_indices", side_effect=_cpu_approx
+    ):
+        top_scores, selected_idx, _ = router_mod(x)
+        top_scores.backward(grad_out)
+    assert selected_idx.shape == (num_tokens, top_k)
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+

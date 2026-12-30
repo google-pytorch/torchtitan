@@ -121,15 +121,43 @@ class TpuTokenChoiceTopKRouter(TokenChoiceTopKRouter):
     """Select the top-k expert indices via ``top_k`` VPU ``argmax`` + ``where``
     iterations (``_iterative_topk_indices``) instead of ``torch.topk``'s
     full-width ``sort`` HLO. Ignored off TPU."""
+    approx_topk: bool = False
+    """Select the top-k expert indices via TPU ``jax.lax.approx_max_k``
+    (``aggregate_to_topk=False``) followed by ``top_k`` VPU ``argmax`` +
+    ``where`` steps on the reduced candidate width (zero ``sort`` and zero
+    ``gather`` HLOs). Mutually exclusive with ``iterative_topk``. Ignored off
+    TPU."""
+    approx_topk_recall: float = 0.95
+    """Target recall in ``(0, 1]`` passed to ``jax.lax.approx_max_k`` when
+    ``approx_topk=True`` (e.g. ``0.95`` reduces width 512 -> 256 at k=10 with
+    ~99.1% empirical recall; ``0.90`` reduces 512 -> 128)."""
 
   def __init__(self, config: Config):
     super().__init__(config)
+    if config.iterative_topk and config.approx_topk:
+      raise ValueError(
+          "TpuTokenChoiceTopKRouter: iterative_topk and approx_topk are"
+          " mutually exclusive"
+      )
+    if (
+        isinstance(config.approx_topk_recall, bool)
+        or not (0.0 < config.approx_topk_recall <= 1.0)
+    ):
+      raise ValueError(
+          "TpuTokenChoiceTopKRouter: approx_topk_recall must be in (0, 1],"
+          f" got {config.approx_topk_recall!r}"
+      )
     self.vpu_gather_bwd = config.vpu_gather_bwd or config.vpu_gather_fwd
     self.vpu_gather_fwd = config.vpu_gather_fwd
     self.iterative_topk = config.iterative_topk
+    self.approx_topk = config.approx_topk
+    self.approx_topk_recall = float(config.approx_topk_recall)
 
   def _should_use_iterative_topk(self, scores_TE: torch.Tensor) -> bool:
     return self.iterative_topk and scores_TE.device.type == "tpu"
+
+  def _should_use_approx_topk(self, scores_TE: torch.Tensor) -> bool:
+    return self.approx_topk and scores_TE.device.type == "tpu"
 
   def _select_experts(
       self,
@@ -137,7 +165,9 @@ class TpuTokenChoiceTopKRouter(TokenChoiceTopKRouter):
       expert_bias_E: torch.Tensor | None = None,
       **router_kwargs,
   ) -> torch.Tensor:
-    if not self._should_use_iterative_topk(scores_TE):
+    use_iterative = self._should_use_iterative_topk(scores_TE)
+    use_approx = self._should_use_approx_topk(scores_TE)
+    if not (use_iterative or use_approx):
       return super()._select_experts(
           scores_TE, expert_bias_E, **router_kwargs
       )
@@ -151,9 +181,21 @@ class TpuTokenChoiceTopKRouter(TokenChoiceTopKRouter):
           spmd.get_partition_spec(scores_for_choice_TE),
       )
     with spmd.no_typecheck():
-      topk_expert_ids_TK = _iterative_topk_indices(
-          scores_for_choice_TE, self.top_k
-      )
+      if use_approx:
+        # Lazy import so CPU-only environments never import JAX / torch_tpu.
+        # pylint: disable=g-import-not-at-top
+        from torchtitan.experiments.tpu.kernels.approx_topk import (
+            approx_topk_indices,
+        )
+        # pylint: enable=g-import-not-at-top
+
+        topk_expert_ids_TK = approx_topk_indices(
+            scores_for_choice_TE, self.top_k, self.approx_topk_recall
+        )
+      else:
+        topk_expert_ids_TK = _iterative_topk_indices(
+            scores_for_choice_TE, self.top_k
+        )
     if type_checking and not spmd.has_local_type(topk_expert_ids_TK):
       spmd.assert_type(topk_expert_ids_TK, *scores_type)
     return topk_expert_ids_TK
@@ -193,6 +235,8 @@ class TpuDeepSeekV3Router(DeepSeekV3Router, TpuTokenChoiceTopKRouter):
     vpu_gather_bwd: bool = False
     vpu_gather_fwd: bool = False
     iterative_topk: bool = False
+    approx_topk: bool = False
+    approx_topk_recall: float = 0.95
 
 
 class TpuRoundRobinTokenChoiceTopKRouter(

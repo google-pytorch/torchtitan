@@ -1550,6 +1550,67 @@ class RaggedGatherTcTest(base_device_test.BaseAcceleratorDeviceTest):
                 dscores_p[:real_slots], dscores_r, rtol=0, atol=0
             )
 
+  def test_presorted_routing_tpu_pallas_matches_full_m(self):
+    """End-to-end TPU Pallas ``roe_presort_and_pack_routing`` + ``roe_compute_routing_presorted``."""
+    self._require_tpu()
+    dev = self.accelerator_device
+    torch.manual_seed(11)
+    num_experts, ep_size, num_tokens, top_k, d_dim = 512, 16, 128, 10, 512
+    cap = 1536
+    ids = torch.randint(0, num_experts, (ep_size, num_tokens, top_k), device=dev, dtype=torch.int32)
+    scores = torch.randn(ep_size, num_tokens, top_k, device=dev, dtype=torch.float32)
+    _, _, _, _, _, _, pad_rows = ragged_gather_tc.presort_routing_layout(
+        num_tokens, d_dim, top_k, ep_size, scores.element_size()
+    )
+    packed = torch.stack(
+        [
+            ragged_gather_tc.roe_presort_and_pack_routing(
+                ids[r],
+                scores[r],
+                num_experts=num_experts,
+                ep_size=ep_size,
+                num_pad_rows=pad_rows,
+                row_shape=(d_dim // 128, 128),
+                dtype=torch.bfloat16,
+            )
+            for r in range(ep_size)
+        ],
+        dim=0,
+    )
+    num_out_tokens = ep_size * (num_tokens + pad_rows)
+    ep_rank_1 = torch.tensor([5], device=dev, dtype=torch.int32)
+    ref = ragged_gather_tc.roe_compute_routing(
+        ids.reshape(-1),
+        ep_rank_1,
+        num_experts=num_experts,
+        ep_size=ep_size,
+        top_k=top_k,
+        num_out_tokens=num_out_tokens,
+        cap=cap,
+        reduce_block_size=256,
+        scores_flat_M=scores.reshape(-1),
+        rank_pad_rows=pad_rows,
+    )
+    got = ragged_gather_tc.roe_compute_routing_presorted(
+        packed,
+        ep_rank_1,
+        num_experts=num_experts,
+        ep_size=ep_size,
+        num_tokens_per_rank=num_tokens,
+        top_k=top_k,
+        num_out_tokens=num_out_tokens,
+        cap=cap,
+        reduce_block_size=256,
+        rank_pad_rows=pad_rows,
+        scores_dtype=scores.dtype,
+    )
+    count = int(ref[3][1].item())
+    self.assertEqual(int(got[3][1].item()), count)
+    torch.testing.assert_close(got[0], ref[0], rtol=0, atol=0)
+    torch.testing.assert_close(got[1][:count], ref[1][:count], rtol=0, atol=0)
+    torch.testing.assert_close(got[2][:count], ref[2][:count], rtol=0, atol=0)
+    torch.testing.assert_close(got[7], ref[7], rtol=0, atol=0)
+
 
 _BLOCK_FIELDS = ragged_gather_tc._RAGGED_GATHER_REDUCE_TC_BLOCK_FIELDS
 
@@ -1948,6 +2009,198 @@ class RoeWindowRoutingTest(parameterized.TestCase):
             d,
         )
         np.testing.assert_array_equal(out, np.zeros((g_tokens, d), np.float32))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="f32_balanced_drop",
+          num_experts=64,
+          ep_size=4,
+          num_tokens=32,
+          top_k=4,
+          d_dim=256,
+          cap=128,
+          scores_dtype=torch.float32,
+          skew_rank=None,
+          with_padding=False,
+      ),
+      dict(
+          testcase_name="bf16_balanced_uncapped",
+          num_experts=32,
+          ep_size=4,
+          num_tokens=16,
+          top_k=4,
+          d_dim=256,
+          cap=256,
+          scores_dtype=torch.bfloat16,
+          skew_rank=None,
+          with_padding=False,
+      ),
+      dict(
+          testcase_name="f32_padding_routes",
+          num_experts=32,
+          ep_size=4,
+          num_tokens=24,
+          top_k=4,
+          d_dim=256,
+          cap=128,
+          scores_dtype=torch.float32,
+          skew_rank=None,
+          with_padding=True,
+      ),
+      dict(
+          testcase_name="f32_odd_t_d128_drop",
+          num_experts=16,
+          ep_size=2,
+          num_tokens=13,
+          top_k=4,
+          d_dim=128,
+          cap=48,
+          scores_dtype=torch.float32,
+          skew_rank=None,
+          with_padding=False,
+      ),
+      dict(
+          testcase_name="f32_extreme_skew_fallback",
+          num_experts=32,
+          ep_size=4,
+          num_tokens=128,
+          top_k=4,
+          d_dim=256,
+          cap=256,
+          scores_dtype=torch.float32,
+          skew_rank=2,
+          with_padding=False,
+      ),
+  )
+  def test_presorted_routing_matches_full_m_bit_exactly(
+      self,
+      num_experts,
+      ep_size,
+      num_tokens,
+      top_k,
+      d_dim,
+      cap,
+      scores_dtype,
+      skew_rank,
+      with_padding,
+  ):
+    """Pre-sorted fused routing matches full-M ``_roe_window_routing_metadata`` bit for bit."""
+    rng = np.random.default_rng(42)
+    e_local = num_experts // ep_size
+    if skew_rank is not None:
+      # Send 100% of routes to skew_rank's experts to exercise overflow/drop
+      # and verify non-skew ranks see count == 0.
+      ids_np = rng.integers(
+          skew_rank * e_local,
+          (skew_rank + 1) * e_local,
+          size=(ep_size, num_tokens, top_k),
+          dtype=np.int32,
+      )
+    else:
+      ids_np = rng.integers(
+          0, num_experts, size=(ep_size, num_tokens, top_k), dtype=np.int32
+      )
+    if with_padding:
+      mask = rng.random(ids_np.shape) < 0.2
+      ids_np[mask] = num_experts + 1
+
+    scores_t = torch.from_numpy(
+        rng.standard_normal((ep_size, num_tokens, top_k)).astype(np.float32)
+    ).to(scores_dtype)
+    # Include exact negative zeros / negative values to exercise sign-bit pack.
+    scores_t[0, 0, 0] = -0.0
+    scores_itemsize = scores_t.element_size()
+    _, _, _, _, _, _, pad_rows = ragged_gather_tc.presort_routing_layout(
+        num_tokens, d_dim, top_k, ep_size, scores_itemsize
+    )
+    scores_dtype_code = ragged_gather_tc._scores_dtype_to_code(scores_dtype)
+    jax_scores_dtype = ragged_gather_tc._code_to_jax_scores_dtype(
+        scores_dtype_code
+    )
+    scores_jax = jnp.asarray(scores_t.float().numpy(), dtype=jax_scores_dtype)
+
+    # Also verify pure-PyTorch pack matches JAX pack bit-for-bit.
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+
+    packed_ranks = []
+    for r in range(ep_size):
+      rows_jax = ragged_gather_tc._presort_and_pack_routing_jax(
+          jnp.asarray(ids_np[r]),
+          scores_jax[r],
+          num_experts=num_experts,
+          ep_size=ep_size,
+          num_pad_rows=pad_rows,
+          row_elems=d_dim,
+          out_is_bf16=True,
+      )
+      rows_pt = td.pack_presorted_routing_rows(
+          scores_t[r],
+          torch.from_numpy(ids_np[r]),
+          pad_rows,
+          (d_dim,),
+          torch.bfloat16,
+          num_experts=num_experts,
+          ep_size=ep_size,
+      )
+      np.testing.assert_array_equal(
+          np.asarray(rows_jax.view(jnp.int16)),
+          rows_pt.view(torch.int16).numpy(),
+      )
+      packed_ranks.append(rows_jax)
+
+    routing_rows_all = jnp.stack(packed_ranks, axis=0)
+    num_out_tokens = ep_size * (num_tokens + pad_rows)
+    reduce_block_size = 64
+
+    ids_flat_M = jnp.asarray(ids_np.reshape(-1), dtype=jnp.int32)
+    scores_flat_M = scores_jax.reshape(-1)
+    for rank in range(ep_size):
+      ep_rank_1 = jnp.asarray([rank], dtype=jnp.int32)
+      ref = ragged_gather_tc._roe_window_routing_metadata(
+          ids_flat_M,
+          ep_rank_1,
+          num_experts=num_experts,
+          ep_size=ep_size,
+          top_k=top_k,
+          num_out_tokens=num_out_tokens,
+          cap=cap,
+          reduce_block_size=reduce_block_size,
+          scores_flat_M=scores_flat_M,
+          rank_pad_rows=pad_rows,
+      )
+      got = ragged_gather_tc._roe_presorted_routing_metadata(
+          routing_rows_all,
+          ep_rank_1,
+          num_experts=num_experts,
+          ep_size=ep_size,
+          num_tokens_per_rank=num_tokens,
+          top_k=top_k,
+          num_out_tokens=num_out_tokens,
+          cap=cap,
+          reduce_block_size=reduce_block_size,
+          rank_pad_rows=pad_rows,
+          scores_dtype_code=scores_dtype_code,
+      )
+      count = int(ref[3][1])
+      self.assertEqual(int(got[3][0]), 0)
+      self.assertEqual(int(got[3][1]), count)
+      # Unclamped local count matches exact filter count.
+      lo, hi = rank * e_local, (rank + 1) * e_local
+      expected_unclamped = int(((ids_np >= lo) & (ids_np < hi)).sum())
+      self.assertEqual(int(got[8]), expected_unclamped)
+      # Expert group sizes, valid token ids, valid slot order, reduce tables,
+      # and window scores are all bit-exact.
+      np.testing.assert_array_equal(np.asarray(got[0]), np.asarray(ref[0]))
+      np.testing.assert_array_equal(
+          np.asarray(got[1])[:count], np.asarray(ref[1])[:count]
+      )
+      np.testing.assert_array_equal(
+          np.asarray(got[2])[:count], np.asarray(ref[2])[:count]
+      )
+      np.testing.assert_array_equal(np.asarray(got[4]), np.asarray(ref[4]))
+      np.testing.assert_array_equal(np.asarray(got[5]), np.asarray(ref[5]))
+      np.testing.assert_array_equal(np.asarray(got[6]), np.asarray(ref[6]))
+      np.testing.assert_array_equal(np.asarray(got[7]), np.asarray(ref[7]))
 
 
 if __name__ == "__main__":

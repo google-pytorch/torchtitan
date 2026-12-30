@@ -203,6 +203,18 @@ class TpuDiscardedTokenCounterMoETest(parameterized.TestCase):
     self.assertTrue(router.vpu_gather_bwd)
     self.assertTrue(router.iterative_topk)
 
+    moe_approx = _moe_config(
+        load_balance_coeff=None, router_cls=TpuTokenChoiceTopKRouter
+    )
+    moe_approx.router.approx_topk = True
+    moe_approx.router.approx_topk_recall = 0.90
+    cfg_approx = tpu_discarded_token_counter(moe_approx)
+    self.assertTrue(cfg_approx.router.approx_topk)
+    self.assertAlmostEqual(cfg_approx.router.approx_topk_recall, 0.90)
+    r_approx = cfg_approx.build().router
+    self.assertTrue(r_approx.approx_topk)
+    self.assertAlmostEqual(r_approx.approx_topk_recall, 0.90)
+
   def test_bias_scheme_keeps_the_router(self):
     """With a coefficient the expert-bias hook reads the counter."""
     config = tpu_discarded_token_counter(

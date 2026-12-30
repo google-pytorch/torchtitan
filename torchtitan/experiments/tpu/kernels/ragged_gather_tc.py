@@ -2265,12 +2265,794 @@ def roe_repack_tokens_2d_to_3d(x_TD: torch.Tensor) -> torch.Tensor:
   return _roe_repack_tokens_2d_to_3d_fwd(x_TD.contiguous())
 
 
+# --- Rank-Local Pre-AG Sort + Fused Pallas Local Decode/Merge Routing ---
+#
+# Instead of unpacking and sorting all M = EP * T * K slots after the EP token
+# all-gather (~305 us on TPU7x for M = 655360), each rank sorts its own N = T * K
+# slots (~30 us) before packing them into the fused token AG's routing rows
+# along with `ep_offsets[0..EP]` (1 row). Post-AG, each rank decodes only the
+# tiny `ep_offsets[EP, EP+1]`, uses a 1D Pallas DMA kernel to read and decode
+# only its own ~1/EP local-expert slices from each source rank into a power-of-2
+# `cap_buf` buffer, and runs a `cap_buf`-sized sort (~42 us on TPU7x). When
+# extreme skew exceeds `cap_buf`, a `lax.cond` fallback decodes and sorts all M
+# slots so outputs are 100% bit-identical to full-M routing for every input.
+
+_PRESORT_ALIGN = 256
+_PRESORT_WORD_BASE = 0x3800
+_PRESORT_ROWS_ALIGN = 16
+_SCORES_DTYPE_F32 = 0
+_SCORES_DTYPE_BF16 = 1
+_SCORES_DTYPE_F16 = 2
+
+
+def _scores_dtype_to_code(dtype: torch.dtype) -> int:
+  if dtype == torch.float32:
+    return _SCORES_DTYPE_F32
+  if dtype == torch.bfloat16:
+    return _SCORES_DTYPE_BF16
+  if dtype == torch.float16:
+    return _SCORES_DTYPE_F16
+  raise ValueError(
+      f"presort routing supports float32/bfloat16/float16 scores, got {dtype}"
+  )
+
+
+def _code_to_jax_scores_dtype(code: int) -> jnp.dtype:
+  if code == _SCORES_DTYPE_F32:
+    return jnp.float32
+  if code == _SCORES_DTYPE_BF16:
+    return jnp.bfloat16
+  if code == _SCORES_DTYPE_F16:
+    return jnp.float16
+  raise ValueError(f"Unknown scores_dtype_code={code}")
+
+
+def presort_routing_layout(
+    num_tokens: int,
+    row_elems: int,
+    top_k: int,
+    ep_size: int,
+    scores_itemsize: int,
+) -> tuple[int, int, int, bool, int, int, int]:
+  """Layout of pre-sorted routing rows inside the fused token all-gather.
+
+  Returns:
+    ``(slab_rows, slab_elems, num_slabs, extra_pos_slab, off_rows, used_rows,
+    pad_rows)``.
+  """
+  if scores_itemsize not in (2, 4):
+    raise ValueError(
+        f"presort routing holds 16-bit or 32-bit scores, got {scores_itemsize}B"
+    )
+  n_local = num_tokens * top_k
+  if n_local >= (1 << 24):
+    raise ValueError(
+        f"presort routing supports < 2**24 local slots per rank, got {n_local}"
+    )
+  extra_pos_slab = n_local > (1 << 16)
+  score_slabs = 3 if scores_itemsize == 4 else 2
+  num_slabs = score_slabs + (2 if extra_pos_slab else 1) + 1
+  slab_rows = max(1, -(-n_local // row_elems))
+  if (slab_rows * row_elems) % _PRESORT_ALIGN != 0:
+    row_mult = _PRESORT_ALIGN // math.gcd(row_elems, _PRESORT_ALIGN)
+    slab_rows = -(-slab_rows // row_mult) * row_mult
+  slab_elems = slab_rows * row_elems
+  off_rows = -(-(2 * (ep_size + 1)) // row_elems)
+  used_rows = num_slabs * slab_rows + off_rows
+  pad_rows = used_rows + (-(num_tokens + used_rows)) % _PRESORT_ROWS_ALIGN
+  return (
+      slab_rows,
+      slab_elems,
+      num_slabs,
+      extra_pos_slab,
+      off_rows,
+      used_rows,
+      pad_rows,
+  )
+
+
+def _encode_presort_words_jax(v: jax.Array) -> jax.Array:
+  words = ((v & 0x7FF) | _PRESORT_WORD_BASE) - (v & 0x800) * 16
+  return words.astype(jnp.int16)
+
+
+def _decode_presort_words_jax(w: jax.Array) -> jax.Array:
+  u = w.astype(jnp.int32)
+  return (u & 0x7FF) | ((u >> 4) & 0x800)
+
+
+def _decode_presort_fields_jax(
+    fields: tuple[jax.Array, ...],
+    *,
+    scores_dtype_code: int,
+    extra_pos_slab: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Decodes ``num_slabs`` decoded 12-bit int32 arrays -> ``(scores_f32, pos, ids)``."""
+  if scores_dtype_code == _SCORES_DTYPE_F32:
+    f0, f1, f2 = fields[0], fields[1], fields[2]
+    top_s = f2 & 0xFF
+    top_s = top_s - ((top_s & 0x80) << 1)
+    sc_bits = f0 + f1 * 0x1000 + top_s * 0x1000000
+    scores_f32 = jax.lax.bitcast_convert_type(sc_bits, jnp.float32)
+    if extra_pos_slab:
+      pos = fields[3] + fields[4] * 0x1000
+      ids = fields[5]
+    else:
+      pos = fields[3] + ((f2 >> 8) & 0xF) * 0x1000
+      ids = fields[4]
+  else:
+    f0, f1 = fields[0], fields[1]
+    top_s = f1 & 0xF
+    top_s = top_s - ((top_s & 0x8) << 1)
+    sc_bits = (f0 + top_s * 0x1000).astype(jnp.int16)
+    sc_dtype = _code_to_jax_scores_dtype(scores_dtype_code)
+    scores_f32 = jax.lax.bitcast_convert_type(sc_bits, sc_dtype).astype(
+        jnp.float32
+    )
+    if extra_pos_slab:
+      pos = fields[2] + fields[3] * 0x1000
+      ids = fields[4]
+    else:
+      pos = fields[2] + ((f1 >> 4) & 0xF) * 0x1000
+      ids = fields[3]
+  return scores_f32, pos, ids
+
+
+def _presort_and_pack_routing_jax(
+    ids_TK: jax.Array,
+    scores_TK: jax.Array,
+    *,
+    num_experts: int,
+    ep_size: int,
+    num_pad_rows: int,
+    row_elems: int,
+    out_is_bf16: bool,
+) -> jax.Array:
+  """Sorts local ``[T, K]`` slots by expert and packs into normal-BF16 rows."""
+  num_tokens, top_k = ids_TK.shape
+  n_local = num_tokens * top_k
+  e_local = num_experts // ep_size
+  scores_itemsize = jnp.dtype(scores_TK.dtype).itemsize
+  (
+      slab_rows,
+      slab_elems,
+      num_slabs,
+      extra_pos_slab,
+      off_rows,
+      used_rows,
+      _,
+  ) = presort_routing_layout(
+      num_tokens, row_elems, top_k, ep_size, scores_itemsize
+  )
+  if used_rows > num_pad_rows:
+    raise ValueError(
+        f"presort routing needs {used_rows} rows, got num_pad_rows={num_pad_rows}"
+    )
+
+  ids_N = ids_TK.reshape(-1).astype(jnp.int32)
+  scores_N = scores_TK.reshape(-1)
+  sorted_ids_N, sorted_pos_N, sorted_scores_N = _sort_slots_by_expert(
+      ids_N, num_experts, scores_N
+  )
+  # Bucket by EP rank: real experts land in [0, ep_size), padding routes
+  # (clamped to `num_experts`) land in bucket `ep_size` and are excluded.
+  ep_offsets = _sorted_expert_offsets(sorted_ids_N // e_local, ep_size)
+
+  if scores_itemsize == 4:
+    bits = jax.lax.bitcast_convert_type(sorted_scores_N, jnp.int32)
+    f0 = bits & 0xFFF
+    f1 = (bits >> 12) & 0xFFF
+    if extra_pos_slab:
+      fields = [
+          f0,
+          f1,
+          (bits >> 24) & 0xFF,
+          sorted_pos_N & 0xFFF,
+          (sorted_pos_N >> 12) & 0xFFF,
+          sorted_ids_N & 0xFFF,
+      ]
+    else:
+      fields = [
+          f0,
+          f1,
+          ((bits >> 24) & 0xFF) | (((sorted_pos_N >> 12) & 0xF) << 8),
+          sorted_pos_N & 0xFFF,
+          sorted_ids_N & 0xFFF,
+      ]
+  else:
+    bits = (
+        jax.lax.bitcast_convert_type(sorted_scores_N, jnp.int16).astype(
+            jnp.int32
+        )
+        & 0xFFFF
+    )
+    f0 = bits & 0xFFF
+    if extra_pos_slab:
+      fields = [
+          f0,
+          (bits >> 12) & 0xF,
+          sorted_pos_N & 0xFFF,
+          (sorted_pos_N >> 12) & 0xFFF,
+          sorted_ids_N & 0xFFF,
+      ]
+    else:
+      fields = [
+          f0,
+          ((bits >> 12) & 0xF) | (((sorted_pos_N >> 12) & 0xF) << 4),
+          sorted_pos_N & 0xFFF,
+          sorted_ids_N & 0xFFF,
+      ]
+
+  assert len(fields) == num_slabs
+  words = _encode_presort_words_jax(jnp.stack(fields, axis=0))
+  if slab_elems != n_local:
+    words = jnp.pad(words, ((0, 0), (0, slab_elems - n_local)))
+  words_flat = words.reshape(-1)
+
+  off_words = _encode_presort_words_jax(
+      jnp.stack(
+          [ep_offsets & 0xFFF, (ep_offsets >> 12) & 0xFFF], axis=1
+      ).reshape(-1)
+  )
+  off_padded = jnp.pad(off_words, (0, off_rows * row_elems - off_words.shape[0]))
+  tail_elems = (num_pad_rows - used_rows) * row_elems
+  if tail_elems > 0:
+    all_words = jnp.concatenate(
+        [words_flat, off_padded, jnp.zeros((tail_elems,), dtype=jnp.int16)],
+        axis=0,
+    )
+  else:
+    all_words = jnp.concatenate([words_flat, off_padded], axis=0)
+  out_dtype = jnp.bfloat16 if out_is_bf16 else jnp.float16
+  return jax.lax.bitcast_convert_type(all_words, out_dtype).reshape(
+      num_pad_rows, row_elems
+  )
+
+
+@pallas.jax_op("tt_moe::roe_presort_and_pack_routing")
+def _roe_presort_and_pack_routing_tpu(
+    ids_TK: jax.Array,
+    scores_TK: jax.Array,
+    num_experts: int,
+    ep_size: int,
+    num_pad_rows: int,
+    row_elems: int,
+    out_is_bf16: bool,
+) -> jax.Array:
+  return _presort_and_pack_routing_jax(
+      ids_TK,
+      scores_TK,
+      num_experts=num_experts,
+      ep_size=ep_size,
+      num_pad_rows=num_pad_rows,
+      row_elems=row_elems,
+      out_is_bf16=out_is_bf16,
+  )
+
+
+def roe_presort_and_pack_routing(
+    ids_TK: torch.Tensor,
+    scores_TK: torch.Tensor,
+    *,
+    num_experts: int,
+    ep_size: int,
+    num_pad_rows: int,
+    row_shape: tuple[int, ...],
+    dtype: torch.dtype,
+) -> torch.Tensor:
+  """Pre-sorts local ``[T, K]`` routing on TPU and packs into ``[num_pad_rows, *row_shape]``."""
+  if dtype not in (torch.bfloat16, torch.float16):
+    raise ValueError(
+        f"presort routing needs bfloat16 or float16 token dtype, got {dtype}"
+    )
+  row_elems = math.prod(row_shape)
+  rows_2d = _roe_presort_and_pack_routing_tpu(
+      ids_TK.detach().to(torch.int32).contiguous(),
+      scores_TK.detach().contiguous(),
+      num_experts,
+      ep_size,
+      num_pad_rows,
+      row_elems,
+      dtype == torch.bfloat16,
+  )
+  return rows_2d.reshape(num_pad_rows, *row_shape)
+
+
+def _gather_decode_presorted_pallas(
+    flat_hbm: jax.Array,
+    meta_smem_in: jax.Array,
+    ep_rank_1: jax.Array,
+    *,
+    ep_size: int,
+    e_local: int,
+    n_local: int,
+    slab_elems: int,
+    rank_stride: int,
+    num_slabs: int,
+    scores_dtype_code: int,
+    extra_pos_slab: bool,
+    cap_buf: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """1-D Pallas DMA + in-VMEM decode of each rank's local-expert slice."""
+  align = _PRESORT_ALIGN
+  # Largest power-of-2 multiple of align <= min(2048, cap_buf).
+  blk = align
+  while blk * 2 <= min(2048, cap_buf):
+    blk *= 2
+  sizes = []
+  sz_cur = blk
+  while sz_cur >= align:
+    sizes.append(sz_cur)
+    sz_cur //= 2
+
+  def _kernel(meta_smem, rank_smem, flat_ref, ok_hbm, op_hbm, os_hbm, *scratch):
+    vfs = scratch[:num_slabs]
+    vk_vmem, vp_vmem, vs_vmem, sem_in, sem_out = scratch[num_slabs:]
+    c = pl.program_id(0)
+    a_s = meta_smem[c, 0]
+    a_l = meta_smem[c, 1]
+    out_s = meta_smem[c, 2]
+    real_s = meta_smem[c, 3]
+    real_e = meta_smem[c, 4]
+    base_slot = c * n_local
+    lo = rank_smem[0] * e_local
+    rank_base = c * rank_stride
+
+    @pl.when(a_l > 0)
+    def _():
+      num_b = pl.cdiv(a_l, blk)
+
+      @pl.loop(0, num_b)
+      def _(bi):
+        off = bi * blk
+        rem = jnp.minimum(blk, a_l - off)
+        s_idx = pl.multiple_of(a_s + off, align)
+        o_idx = pl.multiple_of(out_s + off, align)
+        cur = 0
+        for sz in sizes:
+          bit = rem & sz
+
+          def _do(cur=cur, sz=sz):
+            cs = pl.multiple_of(s_idx + cur, align)
+            co = pl.multiple_of(o_idx + cur, align)
+            copies = [
+                pltpu.make_async_copy(
+                    flat_ref.at[
+                        pl.ds(
+                            pl.multiple_of(rank_base + f * slab_elems + cs, align),
+                            sz,
+                        )
+                    ],
+                    vfs[f].at[pl.ds(0, sz)],
+                    sem_in,
+                )
+                for f in range(num_slabs)
+            ]
+            for cp in copies:
+              cp.start()
+            for cp in copies:
+              cp.wait()
+            dec = tuple(
+                _decode_presort_words_jax(vfs[f][pl.ds(0, sz)])
+                for f in range(num_slabs)
+            )
+            scores_f32, pos, ids = _decode_presort_fields_jax(
+                dec,
+                scores_dtype_code=scores_dtype_code,
+                extra_pos_slab=extra_pos_slab,
+            )
+            idx = cs + jax.lax.broadcasted_iota(jnp.int32, (sz,), 0)
+            valid = (idx >= real_s) & (idx < real_e)
+            vk_vmem[pl.ds(0, sz)] = jnp.where(valid, ids - lo, e_local)
+            vp_vmem[pl.ds(0, sz)] = pos + base_slot
+            vs_vmem[pl.ds(0, sz)] = scores_f32
+            w1 = pltpu.make_async_copy(
+                vk_vmem.at[pl.ds(0, sz)], ok_hbm.at[pl.ds(co, sz)], sem_out
+            )
+            w2 = pltpu.make_async_copy(
+                vp_vmem.at[pl.ds(0, sz)], op_hbm.at[pl.ds(co, sz)], sem_out
+            )
+            w3 = pltpu.make_async_copy(
+                vs_vmem.at[pl.ds(0, sz)], os_hbm.at[pl.ds(co, sz)], sem_out
+            )
+            w1.start()
+            w2.start()
+            w3.start()
+            w1.wait()
+            w2.wait()
+            w3.wait()
+
+          pl.when(bit != 0)(_do)
+          cur = cur + bit
+
+  scratch_shapes = (
+      [pltpu.VMEM((blk,), jnp.int16) for _ in range(num_slabs)]
+      + [
+          pltpu.VMEM((blk,), jnp.int32),
+          pltpu.VMEM((blk,), jnp.int32),
+          pltpu.VMEM((blk,), jnp.float32),
+          pltpu.SemaphoreType.DMA(()),
+          pltpu.SemaphoreType.DMA(()),
+      ]
+  )
+  return pl.pallas_call(
+      _kernel,
+      out_shape=(
+          jax.ShapeDtypeStruct((cap_buf,), jnp.int32),
+          jax.ShapeDtypeStruct((cap_buf,), jnp.int32),
+          jax.ShapeDtypeStruct((cap_buf,), jnp.float32),
+      ),
+      grid=(ep_size,),
+      in_specs=[
+          pl.BlockSpec(memory_space=pltpu.SMEM),
+          pl.BlockSpec(memory_space=pltpu.SMEM),
+          pl.BlockSpec(memory_space=pltpu.HBM),
+      ],
+      out_specs=(
+          pl.BlockSpec(memory_space=pltpu.HBM),
+          pl.BlockSpec(memory_space=pltpu.HBM),
+          pl.BlockSpec(memory_space=pltpu.HBM),
+      ),
+      scratch_shapes=scratch_shapes,
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=(pltpu.ARBITRARY,),
+      ),
+      name="roe_presorted_gather_decode_tc",
+  )(meta_smem_in, ep_rank_1, flat_hbm)
+
+
+def _gather_decode_presorted_jax_ref(
+    flat_hbm: jax.Array,
+    meta_smem_in: jax.Array,
+    ep_rank_1: jax.Array,
+    *,
+    ep_size: int,
+    e_local: int,
+    n_local: int,
+    slab_elems: int,
+    rank_stride: int,
+    num_slabs: int,
+    scores_dtype_code: int,
+    extra_pos_slab: bool,
+    cap_buf: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Pure-JAX exact equivalent of ``_gather_decode_presorted_pallas`` (for CPU)."""
+  lo = ep_rank_1[0] * e_local
+  a_starts = meta_smem_in[:, 0]
+  a_lens = meta_smem_in[:, 1]
+  a_out_starts = meta_smem_in[:, 2]
+  real_s = meta_smem_in[:, 3]
+  real_e = meta_smem_in[:, 4]
+
+  # Map each output position i in [0, cap_buf) to its source rank chunk c.
+  a_out_ends = a_out_starts + a_lens
+  pos_out = jnp.arange(cap_buf, dtype=jnp.int32)
+  # chunk c owns [a_out_starts[c], a_out_ends[c])
+  c_idx = jnp.sum(pos_out[:, None] >= a_out_ends[None, :], axis=1, dtype=jnp.int32)
+  c_safe = jnp.minimum(c_idx, ep_size - 1)
+  local_i = a_starts[c_safe] + (pos_out - a_out_starts[c_safe])
+  local_i_safe = jnp.clip(local_i, 0, slab_elems - 1)
+  in_range = c_idx < ep_size
+  valid = in_range & (local_i >= real_s[c_safe]) & (local_i < real_e[c_safe])
+
+  rank_base = c_safe * rank_stride
+  dec = tuple(
+      _decode_presort_words_jax(flat_hbm[rank_base + f * slab_elems + local_i_safe])
+      for f in range(num_slabs)
+  )
+  scores_f32, pos, ids = _decode_presort_fields_jax(
+      dec,
+      scores_dtype_code=scores_dtype_code,
+      extra_pos_slab=extra_pos_slab,
+  )
+  ok = jnp.where(valid, ids - lo, e_local)
+  op = jnp.where(valid, pos + c_safe * n_local, jnp.int32(0))
+  os_ = jnp.where(valid, scores_f32, jnp.float32(0.0))
+  return ok, op, os_
+
+
+def _roe_presorted_routing_metadata(
+    routing_rows_bf16: jax.Array,
+    ep_rank_1: jax.Array,
+    *,
+    num_experts: int,
+    ep_size: int,
+    num_tokens_per_rank: int,
+    top_k: int,
+    num_out_tokens: int,
+    cap: int,
+    reduce_block_size: int,
+    rank_pad_rows: int,
+    scores_dtype_code: int,
+    use_pallas: bool | None = None,
+) -> tuple[jax.Array, ...]:
+  """Computes exact RoE window routing metadata from pre-sorted fused rows.
+
+  Returns the 8 tensors of ``_roe_window_routing_metadata(..., scores_flat_M=...)``
+  plus a 9th scalar int32 ``unclamped_count`` (total routes to this rank's
+  local experts before the ``cap`` clamp). Bit-identical to full-M routing on
+  every input, including overflow/drop mode and padding tokens.
+  """
+  if use_pallas is None:
+    use_pallas = jax.default_backend() == "tpu"
+  e_local = num_experts // ep_size
+  n_local = num_tokens_per_rank * top_k
+  m_total = ep_size * n_local
+  row_elems = math.prod(routing_rows_bf16.shape[2:])
+  scores_itemsize = 4 if scores_dtype_code == _SCORES_DTYPE_F32 else 2
+  (
+      slab_rows,
+      slab_elems,
+      num_slabs,
+      extra_pos_slab,
+      off_rows,
+      _,
+      _,
+  ) = presort_routing_layout(
+      num_tokens_per_rank, row_elems, top_k, ep_size, scores_itemsize
+  )
+  words_3d = jax.lax.bitcast_convert_type(
+      routing_rows_bf16, jnp.int16
+  ).reshape(ep_size, rank_pad_rows, row_elems)
+
+  # 1. Decode only the tiny ep_offsets [ep_size, ep_size + 1].
+  off_words_2d = words_3d[
+      :, num_slabs * slab_rows : num_slabs * slab_rows + off_rows, :
+  ].reshape(ep_size, off_rows * row_elems)[:, : 2 * (ep_size + 1)]
+  off_dec = _decode_presort_words_jax(off_words_2d).reshape(
+      ep_size, ep_size + 1, 2
+  )
+  ep_off = off_dec[:, :, 0] + off_dec[:, :, 1] * 0x1000
+
+  r = ep_rank_1[0].astype(jnp.int32)
+  starts = ep_off[:, r]
+  ends = ep_off[:, r + 1]
+  unclamped_count = jnp.sum(ends - starts, dtype=jnp.int32)
+
+  align = _PRESORT_ALIGN
+  a_starts = (starts // align) * align
+  a_ends = ((ends + align - 1) // align) * align
+  a_lens = a_ends - a_starts
+  total_aligned = jnp.sum(a_lens, dtype=jnp.int32)
+  a_out_starts = jnp.cumsum(a_lens) - a_lens
+  meta_smem = jnp.stack(
+      [a_starts, a_lens, a_out_starts, starts, ends], axis=1
+  ).astype(jnp.int32)
+
+  # Pick a power-of-2 cap_buf >= max(cap, n_local) + ep_size * 2 * align
+  # (rounded to align), capped at aligned M. On Qwen3.5-397B 4K (cap=43008,
+  # n_local=40960, ep=16) this picks 65536 (same bitonic sort latency as 43008,
+  # absorbing up to ~1.5x rank skew before ever needing the full-M fallback).
+  min_buf = max(cap, n_local) + ep_size * (2 * align)
+  pow2_buf = align
+  while pow2_buf < min_buf:
+    pow2_buf *= 2
+  max_buf = max(align, -(-m_total // align) * align)
+  cap_buf = min(pow2_buf, max_buf)
+  # Ensure cap_buf >= cap (multiple of align) so slicing [:cap] is valid.
+  if cap_buf < cap:
+    cap_buf = -(-cap // align) * align
+
+  # Zero-copy 1D flat view when rank_pad_rows * row_elems is aligned to 256;
+  # otherwise slice just the slab rows (always aligned to 256).
+  if (rank_pad_rows * row_elems) % align == 0:
+    flat_hbm = words_3d.reshape(-1)
+    rank_stride = rank_pad_rows * row_elems
+  else:
+    flat_hbm = words_3d[:, : num_slabs * slab_rows, :].reshape(-1)
+    rank_stride = num_slabs * slab_elems
+
+  def _fast_path(_):
+    gather_fn = (
+        _gather_decode_presorted_pallas
+        if use_pallas
+        else _gather_decode_presorted_jax_ref
+    )
+    ok, op, os_ = gather_fn(
+        flat_hbm,
+        meta_smem,
+        ep_rank_1,
+        ep_size=ep_size,
+        e_local=e_local,
+        n_local=n_local,
+        slab_elems=slab_elems,
+        rank_stride=rank_stride,
+        num_slabs=num_slabs,
+        scores_dtype_code=scores_dtype_code,
+        extra_pos_slab=extra_pos_slab,
+        cap_buf=cap_buf,
+    )
+    valid_buf = jnp.arange(cap_buf, dtype=jnp.int32) < total_aligned
+    ok = jnp.where(valid_buf, ok, jnp.int32(e_local))
+    op = jnp.where(valid_buf, op, jnp.int32(0))
+    os_ = jnp.where(valid_buf, os_, jnp.float32(0.0))
+
+    pos_bits = max(1, (cap_buf - 1).bit_length())
+    key_bits = max(1, int(e_local).bit_length())
+    if pos_bits + key_bits <= 32:
+      pos_b = jnp.arange(cap_buf, dtype=jnp.uint32)
+      packed = (ok.astype(jnp.uint32) << jnp.uint32(pos_bits)) | pos_b
+      sp_out, s_slot, s_sc = jax.lax.sort(
+          (packed, op, os_), num_keys=1, is_stable=False
+      )
+      s_k = (sp_out >> jnp.uint32(pos_bits)).astype(jnp.int32)
+    else:
+      pos_b = jnp.arange(cap_buf, dtype=jnp.int32)
+      s_k, _, s_slot, s_sc = jax.lax.sort(
+          (ok, pos_b, op, os_), num_keys=1, is_stable=True
+      )
+    return s_k[:cap], s_slot[:cap], s_sc[:cap]
+
+  def _fallback_full_path(_):
+    slabs_3d = words_3d[:, : num_slabs * slab_rows, :].reshape(
+        ep_size, num_slabs, slab_elems
+    )[:, :, :n_local]
+    dec = tuple(_decode_presort_words_jax(slabs_3d[:, f, :]) for f in range(num_slabs))
+    scores_all, pos_all, ids_all = _decode_presort_fields_jax(
+        dec,
+        scores_dtype_code=scores_dtype_code,
+        extra_pos_slab=extra_pos_slab,
+    )
+    rank_bases = jnp.arange(ep_size, dtype=jnp.int32)[:, None] * n_local
+    slots_M = (pos_all + rank_bases).reshape(-1)
+    scores_M = scores_all.reshape(-1)
+    ids_M = ids_all.reshape(-1)
+    lo = r * e_local
+    hi = lo + e_local
+    is_local = (ids_M >= lo) & (ids_M < hi)
+    lk = jnp.where(is_local, ids_M - lo, jnp.int32(e_local))
+    # Each rank chunk is already sorted by (expert, local_pos), so ascending
+    # index 0..M-1 preserves exact global slot order within every expert.
+    pos_bits = max(1, (m_total - 1).bit_length())
+    key_bits = max(1, int(e_local).bit_length())
+    if pos_bits + key_bits <= 32:
+      pos_m = jnp.arange(m_total, dtype=jnp.uint32)
+      packed = (lk.astype(jnp.uint32) << jnp.uint32(pos_bits)) | pos_m
+      sp_out, s_slot, s_sc = jax.lax.sort(
+          (packed, slots_M, scores_M), num_keys=1, is_stable=False
+      )
+      s_k = (sp_out >> jnp.uint32(pos_bits)).astype(jnp.int32)
+    else:
+      pos_m = jnp.arange(m_total, dtype=jnp.int32)
+      s_k, _, s_slot, s_sc = jax.lax.sort(
+          (lk, pos_m, slots_M, scores_M), num_keys=1, is_stable=True
+      )
+    if m_total < cap:
+      pad_n = cap - m_total
+      s_k = jnp.pad(s_k, (0, pad_n), constant_values=e_local)
+      s_slot = jnp.pad(s_slot, (0, pad_n))
+      s_sc = jnp.pad(s_sc, (0, pad_n))
+    return s_k[:cap], s_slot[:cap], s_sc[:cap]
+
+  local_experts_cap, window_slot_order_cap, window_scores_cap = jax.lax.cond(
+      total_aligned <= cap_buf,
+      _fast_path,
+      _fallback_full_path,
+      operand=None,
+  )
+
+  local_offsets_ep1 = _sorted_expert_offsets(local_experts_cap, e_local)
+  local_group_sizes_e = jnp.diff(local_offsets_ep1).astype(jnp.int32)
+  count = local_offsets_ep1[e_local].astype(jnp.int32)
+
+  valid_cap = jnp.arange(cap, dtype=jnp.int32) < count
+  window_scores_cap = jnp.where(valid_cap, window_scores_cap, jnp.float32(0.0))
+
+  token_ids_sorted_cap = window_slot_order_cap // top_k
+  if rank_pad_rows:
+    token_ids_sorted_cap = _pad_rank_token_rows(
+        token_ids_sorted_cap,
+        num_slots=m_total,
+        ep_size=ep_size,
+        top_k=top_k,
+        num_out_tokens=num_out_tokens,
+        rank_pad_rows=rank_pad_rows,
+        with_overflow=False,
+    )
+  meta = ragged_gather_reduce_tc_metadata(
+      token_ids_sorted_cap,
+      0,
+      count,
+      top_k=top_k,
+      block_size=reduce_block_size,
+      num_out_tokens=num_out_tokens,
+      packed_sort=True,
+  )
+  start_count_2 = jnp.stack([jnp.int32(0), count]).astype(jnp.int32)
+  return (
+      local_group_sizes_e,
+      token_ids_sorted_cap,
+      window_slot_order_cap,
+      start_count_2,
+      meta.src_rows,
+      meta.tokens,
+      meta.blocks,
+      window_scores_cap,
+      unclamped_count,
+  )
+
+
+@pallas.jax_op("tt_moe::roe_routing_metadata_presorted")
+def _roe_routing_metadata_presorted_tpu(
+    routing_rows_bf16: jax.Array,
+    ep_rank_1: jax.Array,
+    num_experts: int,
+    ep_size: int,
+    num_tokens_per_rank: int,
+    top_k: int,
+    num_out_tokens: int,
+    cap: int,
+    reduce_block_size: int,
+    rank_pad_rows: int,
+    scores_dtype_code: int,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  return _roe_presorted_routing_metadata(
+      routing_rows_bf16,
+      ep_rank_1,
+      num_experts=num_experts,
+      ep_size=ep_size,
+      num_tokens_per_rank=num_tokens_per_rank,
+      top_k=top_k,
+      num_out_tokens=num_out_tokens,
+      cap=cap,
+      reduce_block_size=reduce_block_size,
+      rank_pad_rows=rank_pad_rows,
+      scores_dtype_code=scores_dtype_code,
+  )
+
+
+def roe_compute_routing_presorted(
+    routing_rows_bf16: torch.Tensor,
+    ep_rank_1: torch.Tensor,
+    *,
+    num_experts: int,
+    ep_size: int,
+    num_tokens_per_rank: int,
+    top_k: int,
+    num_out_tokens: int,
+    cap: int,
+    reduce_block_size: int,
+    rank_pad_rows: int,
+    scores_dtype: torch.dtype,
+) -> tuple[torch.Tensor, ...]:
+  """Computes exact RoE routing metadata from pre-sorted fused routing rows."""
+  if ep_rank_1.dtype != torch.int32:
+    ep_rank_1 = ep_rank_1.to(torch.int32)
+  scores_dtype_code = _scores_dtype_to_code(scores_dtype)
+  return _roe_routing_metadata_presorted_tpu(
+      routing_rows_bf16.contiguous(),
+      ep_rank_1.contiguous(),
+      num_experts,
+      ep_size,
+      num_tokens_per_rank,
+      top_k,
+      num_out_tokens,
+      cap,
+      reduce_block_size,
+      rank_pad_rows,
+      scores_dtype_code,
+  )
+
+
 __all__ = [
     "SCALE_DSCORE_BLOCK_ROWS",
+    "presort_routing_layout",
     "roe_3d_tokens_unpadded",
     "roe_compute_routing",
+    "roe_compute_routing_presorted",
     "roe_gather_out_2d",
     "roe_gather_row_scales",
+    "roe_presort_and_pack_routing",
     "roe_repack_tokens_2d_to_3d",
     "roe_row_scales_from_window",
     "roe_sort_gather",

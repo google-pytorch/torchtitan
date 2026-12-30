@@ -526,7 +526,7 @@ def data_parallel(
     device_mesh: DeviceMesh,
     mode: str = "replicate",
     mp_policy: MixedPrecisionPolicy | None = None,
-    shard_dim: int | dict[str, int] = 0,
+    shard_dim: int | dict[str, int | None] = 0,
     # Model-parallel (TP/EP) mesh used to construct DTensor parameters on the
     # full mesh.
     # TODO: Unify this with device_mesh as a global data- and model-parallel mesh.
@@ -623,9 +623,13 @@ def data_parallel(
                 )
                 param_non_dp_mesh_types[p_name] = non_dp_mesh_types
                 # Check if the parameter is smaller than the device mesh dimension.
-                # If so, replicate it instead of sharding it.
+                # If so, replicate it instead of sharding it. A `None` shard_dim
+                # explicitly requests replication across the FSDP axis.
                 actual_sharding = [
-                    Shard(dim) if isinstance(pl, Shard) else pl for pl in param_sharding
+                    (Replicate() if dim is None else Shard(dim))
+                    if isinstance(pl, Shard)
+                    else pl
+                    for pl in param_sharding
                 ]
                 for i, placement in enumerate(actual_sharding):
                     if isinstance(placement, Shard) and p.shape[placement.dim] < device_mesh.size(i):

@@ -1580,11 +1580,12 @@ class LayerStackHolder(Module):
     """
 
     # Dim 1 for every stack, until someone calls `plan_shard_dims` with the mesh
-    # width and replaces this with an axis per stack.
-    _fsdp_shard_dim: int | dict[str, int] = 1
+    # width and replaces this with an axis per stack (`None` = replicate).
+    _fsdp_shard_dim: int | dict[str, int | None] = 1
 
-    def __init__(self):
+    def __init__(self, *, replicate_1d_params: bool = False):
         super().__init__()
+        self.replicate_1d_params = replicate_1d_params
         # Original per-layer shape of each stack that `flatten_for` flattened,
         # keyed by parameter name. Stacks not listed here are stored unchanged.
         self.layer_shapes: dict[str, torch.Size] = {}
@@ -1672,18 +1673,43 @@ class LayerStackHolder(Module):
             )
         return dict(self.layer_shapes)
 
-    def plan_shard_dims(self, degree: int) -> dict[str, int]:
+    def plan_shard_dims(
+        self, degree: int, *, replicate_1d_params: bool | None = None
+    ) -> dict[str, int | None]:
         """Returns the axis ``apply_simple_fsdp`` shards each stack on.
 
         Read-only. The result reflects the stacks as currently stored, so call
         ``flatten_for`` first. Covers every stack, so a missing key downstream
-        is a bug, not a default.
+        is a bug, not a default. When ``replicate_1d_params`` is enabled,
+        unflattened 2-D stacks (i.e. stacked 1-D per-layer params like RMSNorm
+        weights) return ``None`` so SimpleFSDP keeps them ``Replicate()``;
+        flattened 2-D/3-D stacks (e.g. router gates) are in ``self.layer_shapes``
+        and stay sharded on dim 1.
         """
-        return {
-            name: 1 if name in self.layer_shapes else _shard_dim(param, degree)
-            for name, param in self._parameters.items()
-            if param is not None
-        }
+        use_replicate_1d = (
+            self.replicate_1d_params
+            if replicate_1d_params is None
+            else replicate_1d_params
+        )
+        plan: dict[str, int | None] = {}
+        replicated: list[str] = []
+        for name, param in self._parameters.items():
+            if param is None:
+                continue
+            if name in self.layer_shapes:
+                plan[name] = 1
+            elif use_replicate_1d and param.ndim == 2:
+                plan[name] = None
+                replicated.append(name)
+            else:
+                plan[name] = _shard_dim(param, degree)
+        if replicated:
+            logger.info(
+                "Replicating %d stacked 1D parameter(s) across FSDP ranks: %s",
+                len(replicated),
+                replicated,
+            )
+        return plan
 
     @staticmethod
     def _is_ep_sharded_dtensor(tensor: object) -> bool:
@@ -1849,6 +1875,7 @@ class StackedLayers(TpuLayerLoop):
         save_regions: tuple[str, ...] = (),
         deferred_grad_reduce: tuple[str, ...] = (),
         cross_layer_moe_carry: bool = False,
+        replicate_1d_params: bool = False,
     ):
         super().__init__(layers)
         self.stacks = stacks
@@ -1856,6 +1883,7 @@ class StackedLayers(TpuLayerLoop):
         self.save_regions = save_regions
         self.deferred_grad_reduce = deferred_grad_reduce
         self.cross_layer_moe_carry = cross_layer_moe_carry
+        self.replicate_1d_params = replicate_1d_params
 
     def forward(self, h: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         multi_stack = len(self.stacks) > 1
@@ -1870,6 +1898,7 @@ class StackedLayers(TpuLayerLoop):
                 require_all_save_regions=not multi_stack,
                 saved_regions_out=all_saved,
                 cross_layer_moe_carry=self.cross_layer_moe_carry,
+                replicate_1d_params=self.replicate_1d_params,
                 **kwargs,
             )
         if (
@@ -2278,6 +2307,7 @@ class LayerStack:
         save_regions: tuple[str, ...] = (),
         require_all_save_regions: bool = True,
         saved_regions_out: set[str] | None = None,
+        replicate_1d_params: bool = False,
         **kwargs,
     ):
         """``run`` for layers that repeat with a period > 1.
@@ -2475,9 +2505,15 @@ class LayerStack:
             param = self.holder_of(name)._parameters[key]
             xs[key] = param.to_local() if isinstance(param, DTensor) else param
 
+        body_plan = (
+            self._hoist_replicated_xs(xs)
+            if replicate_1d_params
+            else self.fsdp_plan
+        )
+
         def scan_body(carry, slices):
             gathered = {
-                key: gather_slice(slices[key], self.fsdp_plan.get(key))
+                key: gather_slice(slices[key], body_plan.get(key))
                 for key in slices
             }
             extra = self._periodic_prequantized(slices, prequant)
@@ -2698,6 +2734,39 @@ class LayerStack:
             )
         return plan
 
+    def _hoist_replicated_xs(
+        self, xs: dict[str, torch.Tensor]
+    ) -> dict[str, ScanFSDPSpec]:
+        """Hoists replicated stacks' backward all-reduce outside the scan loop.
+
+        Returns a local copy of ``self.fsdp_plan`` (never mutating
+        ``self.fsdp_plan``) where hoisted stacks drop their collective groups
+        inside the scan body while keeping ``param_dtype`` so per-layer compute
+        casting and ``scan_fuse_fp32_grad_accum`` stay bit-equivalent.
+        """
+        body_plan = dict(self.fsdp_plan)
+        for key, spec in self.fsdp_plan.items():
+            if (
+                key in xs
+                and not spec.sharded
+                and (spec.group is not None or spec.replicate_group is not None)
+            ):
+                mid_dtype = torch.promote_types(
+                    xs[key].dtype,
+                    spec.reduce_dtype or spec.param_dtype or xs[key].dtype,
+                )
+                xs[key] = gather_slice(
+                    xs[key], dataclasses.replace(spec, param_dtype=mid_dtype)
+                )
+                body_plan[key] = dataclasses.replace(
+                    spec,
+                    group_name="",
+                    group=None,
+                    replicate_group_name=None,
+                    replicate_group=None,
+                )
+        return body_plan
+
     def _prequantized_scan_body(
         self,
         body,
@@ -2705,6 +2774,7 @@ class LayerStack:
         *,
         has_load_stats: bool = False,
         has_drop_stats: bool = False,
+        fsdp_plan: dict[str, ScanFSDPSpec] | None = None,
     ):
         """``run``'s scan body, plus each layer's pre-quantized FP8 weights.
 
@@ -2716,11 +2786,12 @@ class LayerStack:
         dims when flattened, and passed in as ``<prefix>_q`` /
         ``<prefix>_scale``. The BF16 gathers stay for their gradient routing.
         """
+        plan = self.fsdp_plan if fsdp_plan is None else fsdp_plan
 
         def scan_body(carry, slices):
             params = {
                 name: gather_slice(
-                    slices[_mangle(name)], self.fsdp_plan.get(_mangle(name))
+                    slices[_mangle(name)], plan.get(_mangle(name))
                 )
                 for name in self.names
             }
@@ -2839,6 +2910,7 @@ class LayerStack:
         require_all_save_regions: bool = True,
         saved_regions_out: set[str] | None = None,
         cross_layer_moe_carry: bool = False,
+        replicate_1d_params: bool = False,
         **kwargs,
     ):
         """Run the layers out of the stacks, one at a time or as one ``scan``.
@@ -2887,11 +2959,6 @@ class LayerStack:
             raise ValueError(
                 "compile.scan_moe_cross_layer requires use_scan=True"
             )
-        if deferred and cross_layer_moe_carry:
-            raise ValueError(
-                "compile.scan_moe_cross_layer is not compatible with "
-                "compile.scan_deferred_grad_reduce"
-            )
         if self.period > 1:
             templates = list(self.layers.values())[: self.period]
             if cross_layer_moe_carry and any(
@@ -2908,6 +2975,7 @@ class LayerStack:
                 save_regions=save_regions,
                 require_all_save_regions=require_all_save_regions,
                 saved_regions_out=saved_regions_out,
+                replicate_1d_params=replicate_1d_params,
                 **kwargs,
             )
         template = self.template
@@ -3055,6 +3123,12 @@ class LayerStack:
                     [layer.get_buffer(name) for layer in self.layers.values()]
                 )
 
+            body_plan = (
+                self._hoist_replicated_xs(xs)
+                if replicate_1d_params
+                else self.fsdp_plan
+            )
+
             # Before `scan_body` reads `xs`: this swaps in the deferred stacks.
             pending, pending_shapes = self._defer_grad_reduce(xs, deferred)
 
@@ -3067,11 +3141,11 @@ class LayerStack:
                     name: gather_slice_deferred(
                         slices[_mangle(name)],
                         pending[name],
-                        self.fsdp_plan[_mangle(name)],
+                        body_plan[_mangle(name)],
                     )
                     if name in deferred
                     else gather_slice(
-                        slices[_mangle(name)], self.fsdp_plan.get(_mangle(name))
+                        slices[_mangle(name)], body_plan.get(_mangle(name))
                     )
                     for name in self.names
                 }
@@ -3094,7 +3168,7 @@ class LayerStack:
                         {
                             name: pending_grad(
                                 slices[_mangle(name)],
-                                self.fsdp_plan[_mangle(name)],
+                                body_plan[_mangle(name)],
                                 pending_shapes[name],
                             )
                             for name in deferred
@@ -3125,6 +3199,7 @@ class LayerStack:
                     prequant,
                     has_load_stats=has_load_stats,
                     has_drop_stats=has_drop_stats,
+                    fsdp_plan=body_plan,
                 )
 
             use_cross_layer = (
@@ -3195,13 +3270,22 @@ class LayerStack:
                         partial_shape, dtype=partial_dtype
                     )
 
-                # Note: `cross_layer_scan_body` uses plain in-step `gather_slice`
-                # and must not be combined with deferred grad-reduce wrappers on `xs`.
                 def cross_layer_scan_body(carry, slices):
+                    if deferred:
+                        cl_carry, cl_pending = carry
+                    else:
+                        cl_carry = carry
+                        cl_pending = None
                     params = {
-                        name: gather_slice(
+                        name: gather_slice_deferred(
                             slices[_mangle(name)],
-                            self.fsdp_plan.get(_mangle(name)),
+                            cl_pending[name],
+                            body_plan[_mangle(name)],
+                        )
+                        if name in deferred
+                        else gather_slice(
+                            slices[_mangle(name)],
+                            body_plan.get(_mangle(name)),
                         )
                         for name in self.names
                     }
@@ -3211,7 +3295,7 @@ class LayerStack:
                     }
                     biases, counts = self._row_balancer_state(slices)
                     step_out = _run_moe_cross_layer_step(
-                        carry,
+                        cl_carry,
                         args_a,
                         args_b,
                         kwargs_a,
@@ -3226,29 +3310,51 @@ class LayerStack:
                         row_drop_stats = row_drop_stats.to(stat_dtype)
                     else:
                         next_carry, row_drop_stats = step_out, None
-                    return next_carry, _scan_row_y(
+                    y = _scan_row_y(
                         next_carry[0], counts, None, row_drop_stats
                     )
+                    if deferred:
+                        next_carry = (
+                            next_carry,
+                            {
+                                name: pending_grad(
+                                    slices[_mangle(name)],
+                                    body_plan[_mangle(name)],
+                                    pending_shapes[name],
+                                )
+                                for name in deferred
+                            },
+                        )
+                    return next_carry, y
 
                 logger.info(
                     "LayerStack: cross-layer 2-MB MoE scan carry active "
-                    "(n_layers=%d, partial_shape=%s, dtype=%s, barriers=%d)",
+                    "(n_layers=%d, partial_shape=%s, dtype=%s, barriers=%d, "
+                    "deferred=%d, drop_stats=%s)",
                     len(self.layers),
                     partial_shape,
                     partial_dtype,
                     moe_pipeline_plan.barriers,
+                    len(deferred),
+                    has_drop_stats,
+                )
+                init_cl = (
+                    ((h_a0, zeros_partial, h_b0), pending)
+                    if deferred
+                    else (h_a0, zeros_partial, h_b0)
                 )
                 with _scan_spmd_mesh_window():
-                    (h_a_last, partial_b_last, base_b_last), ys = (
-                        scan_with_remat_policy(
-                            cross_layer_scan_body,
-                            (h_a0, zeros_partial, h_b0),
-                            xs,
-                            frozenset(save_regions),
-                            require_all=require_all_save_regions,
-                            saved_out=saved_regions_out,
-                        )
+                    cl_out, ys = scan_with_remat_policy(
+                        cross_layer_scan_body,
+                        init_cl,
+                        xs,
+                        frozenset(save_regions),
+                        require_all=require_all_save_regions,
+                        saved_out=saved_regions_out,
                     )
+                    if deferred:
+                        cl_out, _ = cl_out
+                    h_a_last, partial_b_last, base_b_last = cl_out
                     base_b_2d = base_b_last.reshape(-1, base_b_last.shape[-1])
                     comb_b_last = routed.ep_combine_rs_stage(
                         partial_b_last, base_b_2d
@@ -3486,6 +3592,7 @@ def _apply_stacked_layers(
     moe_pipeline: int = 0,
     moe_pipeline_barriers: int = 0,
     cross_layer_moe_carry: bool = False,
+    replicate_1d_params: bool = False,
 ) -> None:
     """Stack the decoder layers' weights, and with ``use_scan`` run them as one.
 
@@ -3571,11 +3678,6 @@ def _apply_stacked_layers(
         )
     if cross_layer_moe_carry and not use_scan:
         raise ValueError("compile.scan_moe_cross_layer requires use_scan=True")
-    if cross_layer_moe_carry and deferred_grad_reduce:
-        raise ValueError(
-            "compile.scan_moe_cross_layer is not compatible with "
-            "compile.scan_deferred_grad_reduce"
-        )
     segments = _segments(model.layers, segment_lengths)
     stacks = []
     any_routed_stack = False
@@ -3584,7 +3686,7 @@ def _apply_stacked_layers(
         # Each holder is its own module, and the sharding code finds every
         # holder by walking `model.modules()`.
         suffix = "" if len(segments) == 1 else f"_{i}"
-        holder = LayerStackHolder()
+        holder = LayerStackHolder(replicate_1d_params=replicate_1d_params)
         setattr(model, STACK_ATTR + suffix, holder)
         expert_holder = LayerStackHolder()
         stack = LayerStack(
@@ -3664,6 +3766,7 @@ def _apply_stacked_layers(
         save_regions=save_regions,
         deferred_grad_reduce=deferred_grad_reduce,
         cross_layer_moe_carry=cross_layer_moe_carry,
+        replicate_1d_params=replicate_1d_params,
     )
 
 
@@ -3677,6 +3780,7 @@ def _stacked_model_class(
     moe_pipeline: int = 0,
     moe_pipeline_barriers: int = 0,
     cross_layer_moe_carry: bool = False,
+    replicate_1d_params: bool = False,
 ) -> type:
     """Build the ``Stacked<Model>`` subclass that stacks itself on construction.
 
@@ -3686,7 +3790,8 @@ def _stacked_model_class(
 
     One class per (config class, ``use_scan``, ``save_regions``,
     ``segment_lengths``, ``deferred_grad_reduce``, ``moe_pipeline``,
-    ``moe_pipeline_barriers``, ``cross_layer_moe_carry``), cached.
+    ``moe_pipeline_barriers``, ``cross_layer_moe_carry``,
+    ``replicate_1d_params``), cached.
     """
     base = tpu_model_class(config_cls)
 
@@ -3701,6 +3806,7 @@ def _stacked_model_class(
             moe_pipeline=moe_pipeline,
             moe_pipeline_barriers=moe_pipeline_barriers,
             cross_layer_moe_carry=cross_layer_moe_carry,
+            replicate_1d_params=replicate_1d_params,
         )
 
     def parallelize(self, **kwargs):
@@ -3787,6 +3893,7 @@ def with_tpu_stacked_layers(
     moe_pipeline: int = 0,
     moe_pipeline_barriers: int = 0,
     cross_layer_moe_carry: bool = False,
+    replicate_1d_params: bool = False,
 ) -> Decoder.Config:
     """Put ``model_config`` on a model that arrives already stacked.
 
@@ -3823,5 +3930,6 @@ def with_tpu_stacked_layers(
             moe_pipeline,
             moe_pipeline_barriers,
             cross_layer_moe_carry,
+            replicate_1d_params,
         ).Config,
     )

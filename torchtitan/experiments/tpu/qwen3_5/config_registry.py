@@ -56,6 +56,7 @@ from torchtitan.experiments.tpu.tpu_job_config import (
     TPUConfig,
     TPUTrainerConfig,
     TpuTrainerCompileConfig,
+    align_model_context_length,
 )
 from torchtitan.components.optim import Optim
 from torchtitan.models.common.attention import Attention as BaseAttention
@@ -677,6 +678,7 @@ def qwen35_moe_397b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
   cfg.precision.reduce_dtype = "bfloat16"
   cfg.model.max_context_length = 8192
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 3 * 8192
+  align_model_context_length(cfg, shrink_rope=False)
   _enable_pallas_cross_entropy(cfg)
   for _, experts, _, _ in cfg.model.traverse(
       TpuGroupedExperts.Config
@@ -932,6 +934,7 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()
   cfg.model.max_context_length = 4096
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 8192
+  align_model_context_length(cfg, shrink_rope=False)
   _configure_397b_tokamax_splash(cfg)
   cfg.parallelism.expert_parallel_degree = 16
   cfg.parallelism.storage_sharding.reshard_after_forward = "never"

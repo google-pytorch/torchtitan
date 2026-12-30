@@ -770,5 +770,322 @@ class TestFlattenedStacks(unittest.TestCase):
             torch.testing.assert_close(stack.to_local()[0], src.reshape(2, 3))
 
 
+class TestReplicate1DParams(unittest.TestCase):
+    """Tests `replicate_1d_params` replication + outside-scan grad AR hoisting."""
+
+    def test_replicates_true_1d_norms_only_and_keeps_flattened_router_sharded(self):
+        # DeepSeek-V3-like stacks at 512 ranks: router gate [58, 256, 7168]
+        # gets flattened by `flatten_for(512)` into [58, 1835008] (ndim == 2!),
+        # so `plan_shard_dims` MUST check `name in self.layer_shapes` BEFORE
+        # `param.ndim == 2` and keep the router gate sharded on dim 1.
+        dsv3_shapes = {
+            "moe__router__gate__weight": (58, 256, 7168),
+            "attention__wq_b__weight": (58, 24576, 1536),
+            "attention_norm__weight": (58, 7168),
+            "ffn_norm__weight": (58, 7168),
+            "attention__q_norm__weight": (58, 1536),
+            "attention__kv_norm__weight": (58, 512),
+        }
+        with _fake_pg(512):
+            mesh = init_device_mesh("cpu", (512,), mesh_dim_names=("fsdp",))
+            holder = LayerStackHolder(replicate_1d_params=True)
+            for name, shape in dsv3_shapes.items():
+                holder.register_parameter(
+                    name, nn.Parameter(torch.zeros(shape, device="meta"))
+                )
+            holder.flatten_for(512)
+            # Router gate is flattened to 2D; verify the trap condition holds!
+            self.assertIn("moe__router__gate__weight", holder.layer_shapes)
+            self.assertEqual(
+                holder._parameters["moe__router__gate__weight"].ndim, 2
+            )
+
+            plan = holder.plan_shard_dims(512)
+            self.assertEqual(plan["moe__router__gate__weight"], 1)
+            self.assertEqual(plan["attention__wq_b__weight"], 1)
+            for norm_name in (
+                "attention_norm__weight",
+                "ffn_norm__weight",
+                "attention__q_norm__weight",
+                "attention__kv_norm__weight",
+            ):
+                self.assertIsNone(plan[norm_name], norm_name)
+
+            data_parallel(holder, mesh, "fully_shard", shard_dim=plan)
+            self.assertEqual(
+                tuple(holder._parameters["moe__router__gate__weight"].placements),
+                (Shard(1),),
+            )
+            self.assertEqual(
+                tuple(holder._parameters["attention__wq_b__weight"].placements),
+                (Shard(1),),
+            )
+            for norm_name in (
+                "attention_norm__weight",
+                "ffn_norm__weight",
+                "attention__q_norm__weight",
+                "attention__kv_norm__weight",
+            ):
+                p = holder._parameters[norm_name]
+                self.assertEqual(tuple(p.placements), (Replicate(),), norm_name)
+                self.assertEqual(
+                    tuple(p.to_local().shape), dsv3_shapes[norm_name], norm_name
+                )
+
+            fsdp_plan = plan_stacked_gathers(holder)
+            self.assertTrue(fsdp_plan["moe__router__gate__weight"].sharded)
+            self.assertTrue(fsdp_plan["attention__wq_b__weight"].sharded)
+            for norm_name in (
+                "attention_norm__weight",
+                "ffn_norm__weight",
+                "attention__q_norm__weight",
+                "attention__kv_norm__weight",
+            ):
+                self.assertFalse(fsdp_plan[norm_name].sharded, norm_name)
+                self.assertIsNotNone(fsdp_plan[norm_name].group, norm_name)
+
+    def test_hoist_replicated_xs_preserves_fsdp_plan_and_reduces_once(self):
+        # Verify `_hoist_replicated_xs`:
+        # 1. Never mutates `self.fsdp_plan` across repeated calls.
+        # 2. Strips collective groups from `body_plan` while preserving
+        #    `param_dtype` (so per-layer bf16 cast stays inside the body).
+        # 3. Triggers exactly one backward all-reduce on the full `[L, D]`
+        #    stack outside the scan body, with exact gradient parity.
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            LayerStack,
+        )
+
+        class _NormLinear(nn.Module):
+            def __init__(self, d):
+                super().__init__()
+                self.norm_w = nn.Parameter(torch.ones(d))
+                self.proj = nn.Linear(d, d, bias=False)
+
+            def forward(self, x):
+                return self.proj(x * self.norm_w)
+
+        ranks = 4
+        with _fake_pg(ranks):
+            mesh = init_device_mesh("cpu", (ranks,), mesh_dim_names=("fsdp",))
+            layers = nn.ModuleDict({str(i): _NormLinear(8) for i in range(3)})
+            holder = LayerStackHolder(replicate_1d_params=True)
+            stack = LayerStack(layers, holder)
+            stack.unregister_and_allocate()
+            holder.flatten_for(ranks)
+            data_parallel(
+                holder,
+                mesh,
+                "fully_shard",
+                shard_dim=holder.plan_shard_dims(ranks),
+            )
+            stack.fsdp_plan = plan_stacked_gathers(holder)
+            orig_plan = dict(stack.fsdp_plan)
+            self.assertFalse(orig_plan["norm_w"].sharded)
+            self.assertIsNotNone(orig_plan["norm_w"].group)
+
+            # Call `_hoist_replicated_xs` twice: `self.fsdp_plan` must stay intact.
+            for _ in range(2):
+                xs = {
+                    "norm_w": holder._parameters["norm_w"]
+                    .to_local()
+                    .detach()
+                    .requires_grad_(True),
+                    "proj__weight": holder._parameters["proj__weight"]
+                    .to_local()
+                    .detach()
+                    .requires_grad_(True),
+                }
+                body_plan = stack._hoist_replicated_xs(xs)
+                self.assertEqual(stack.fsdp_plan, orig_plan)
+                self.assertIsNone(body_plan["norm_w"].group)
+                self.assertEqual(body_plan["norm_w"].group_name, "")
+                self.assertEqual(
+                    body_plan["norm_w"].param_dtype, orig_plan["norm_w"].param_dtype
+                )
+                # Sharded stack stays untouched in body_plan.
+                self.assertEqual(
+                    body_plan["proj__weight"], orig_plan["proj__weight"]
+                )
+
+    @unittest.mock.patch(
+        "torchtitan.distributed.parallelism_context.device_type", "cpu"
+    )
+    def test_scan_replicate_1d_params_gradient_parity_and_single_hoisted_ar(
+        self,
+    ):
+        # End-to-end traced `use_scan=True` parity test (bf16 compute, fp32
+        # master weights & fp32 grad reduce) on a 4-rank fake mesh:
+        # - `replicate_1d_params=True` must emit ZERO 1D norm collectives inside
+        #   the scan body and EXACTLY ONE `[L, D]` float32 all-reduce outside.
+        # - Forward outputs and all parameter gradients (both 1D norm and 2D
+        #   linear) must match the `replicate_1d_params=False` baseline.
+        from torch._functorch import partitioners
+        from torchtitan.experiments.tpu.components import scan_backward_patch
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            LayerStack,
+        )
+
+        self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
+
+        class _NormLinear(nn.Module):
+            def __init__(self, d):
+                super().__init__()
+                self.norm_w = nn.Parameter(torch.ones(d))
+                self.proj = nn.Linear(d, d, bias=False)
+
+            def forward(self, x):
+                return x + self.proj(x * self.norm_w)
+
+        ranks = 4
+        n_layers = 3
+        dim = 8
+        torch.manual_seed(17)
+        # Repeat the per-rank chunk across `ranks` so `fake_ag` (`cat([t]*ranks)`)
+        # reconstructs the exact same full tensor as the replicated parameter.
+        init_norm = (
+            torch.randn(n_layers, dim // ranks, dtype=torch.float32) * 0.2 + 1.0
+        ).repeat(1, ranks)
+        init_proj = (
+            torch.randn(n_layers, dim // ranks, dim, dtype=torch.float32) * 0.1
+        ).repeat(1, ranks, 1)
+        x_base = torch.randn(2, 4, dim, dtype=torch.bfloat16)
+        grad_out = torch.randn(2, 4, dim, dtype=torch.bfloat16)
+
+        def _run(replicate_1d: bool):
+            torch._dynamo.reset()
+            ar_calls = []
+            captured = []
+            orig_partition = partitioners.min_cut_rematerialization_partition
+
+            def capture_partition(joint, inputs, **kwargs):
+                fw, bw = orig_partition(joint, inputs, **kwargs)
+                captured.append((fw, bw))
+                return fw, bw
+
+            def fake_ag(t, gather_dim, group, tag=""):
+                del gather_dim, group, tag
+                return torch.cat([t] * ranks, dim=0)
+
+            def fake_rs(t, reduceOp, scatter_dim, group, tag=""):
+                del reduceOp, scatter_dim, group, tag
+                # Multiply by `ranks` as if all `ranks` ranks held identical
+                # gradients, matching `fake_ar` below.
+                return t.chunk(ranks, dim=0)[0] * ranks
+
+            def fake_ar(t, reduceOp, group, tag="", **_):
+                del reduceOp, group, tag
+                ar_calls.append((tuple(t.shape), t.dtype))
+                return t * ranks
+
+            with _fake_pg(ranks):
+                mesh = init_device_mesh("cpu", (ranks,), mesh_dim_names=("fsdp",))
+                layers = nn.ModuleDict(
+                    {str(i): _NormLinear(dim) for i in range(n_layers)}
+                )
+                holder = LayerStackHolder(replicate_1d_params=replicate_1d)
+                stack = LayerStack(layers, holder)
+                stack.unregister_and_allocate()
+                with torch.no_grad():
+                    holder._parameters["norm_w"].copy_(init_norm)
+                    holder._parameters["proj__weight"].copy_(init_proj)
+                holder.flatten_for(ranks)
+                data_parallel(
+                    holder,
+                    mesh,
+                    "fully_shard",
+                    shard_dim=holder.plan_shard_dims(ranks),
+                    mp_policy=types.SimpleNamespace(
+                        param_dtype=torch.bfloat16,
+                        reduce_dtype=torch.float32,
+                        param_dtype_override_fn=None,
+                    ),
+                )
+                x = x_base.detach().clone().requires_grad_(True)
+                with (
+                    unittest.mock.patch.object(
+                        scan_fsdp, "_orig_all_gather_single", fake_ag
+                    ),
+                    unittest.mock.patch.object(
+                        scan_fsdp, "_orig_reduce_scatter_single", fake_rs
+                    ),
+                    unittest.mock.patch.object(
+                        scan_fsdp.funcol, "all_reduce", fake_ar
+                    ),
+                    unittest.mock.patch.object(
+                        partitioners,
+                        "min_cut_rematerialization_partition",
+                        capture_partition,
+                    ),
+                ):
+                    out = stack.run(
+                        x,
+                        use_scan=True,
+                        replicate_1d_params=replicate_1d,
+                    )
+                    (out * grad_out).sum().backward()
+                norm_grad = holder._parameters["norm_w"].grad.to_local().clone()
+                proj_grad = (
+                    holder._parameters["proj__weight"].grad.to_local().clone()
+                )
+                return out.detach(), x.grad.clone(), norm_grad, proj_grad, captured, ar_calls
+
+        out_ref, dx_ref, gnorm_ref, gproj_ref, cap_ref, ar_ref = _run(False)
+        out_opt, dx_opt, gnorm_opt, gproj_opt, cap_opt, ar_opt = _run(True)
+
+        # Forward and backward parity (note: `gnorm_ref` is rank 0's 1/ranks
+        # slice of the full `[n_layers, dim]` gradient `gnorm_opt`).
+        torch.testing.assert_close(out_opt, out_ref, rtol=0, atol=0)
+        torch.testing.assert_close(dx_opt, dx_ref, rtol=0, atol=0)
+        torch.testing.assert_close(gproj_opt, gproj_ref, rtol=0, atol=0)
+        self.assertEqual(tuple(gnorm_opt.shape), (n_layers, dim))
+        self.assertEqual(tuple(gnorm_ref.shape), (n_layers, dim // ranks))
+        torch.testing.assert_close(
+            gnorm_opt[:, : dim // ranks], gnorm_ref, rtol=0, atol=0
+        )
+
+        # Baseline runs 2 inside-scan gathers/scatters (norm + proj) and 0
+        # outside all-reduces; optimized path runs ONLY 1 inside-scan
+        # gather/scatter (proj only, zero 1D norm collectives inside scan) and
+        # EXACTLY ONE hoisted `[n_layers, dim]` FP32 all-reduce outside scan.
+        self.assertEqual(ar_ref, [])
+        self.assertEqual(ar_opt, [((n_layers, dim), torch.float32)])
+        self.assertTrue(cap_ref and cap_opt)
+
+        def _count_ops(gm, substr):
+            return sum(
+                1 for n in gm.graph.nodes if substr in str(n.target)
+            )
+
+        fw_ref, bw_ref = cap_ref[0]
+        fw_opt, bw_opt = cap_opt[0]
+        # `fake_ag` emits `aten.cat` (2 in ref: norm + proj; 1 in opt: proj only).
+        self.assertEqual(_count_ops(fw_ref, "aten.cat"), 2)
+        self.assertEqual(_count_ops(fw_opt, "aten.cat"), 1)
+        # `fake_rs` emits `aten.split` (2 in ref: norm + proj; 1 in opt: proj only).
+        self.assertEqual(_count_ops(bw_ref, "aten.split"), 2)
+        self.assertEqual(_count_ops(bw_opt, "aten.split"), 1)
+
+    def test_scan_replicate_1d_params_config_requires_use_scan_layers(self):
+        from torchtitan.experiments.tpu.graph_trainer.config import (
+            apply_tpu_graph_trainer_model_transforms,
+            TpuGraphTrainerCompileConfig,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
+            TpuGraphTrainer,
+        )
+
+        cfg = TpuGraphTrainer.Config(
+            model=None,
+            compile=TpuGraphTrainerCompileConfig(
+                use_scan_layers=False,
+                scan_replicate_1d_params=True,
+            ),
+        )
+        with self.assertRaisesRegex(
+            ValueError, "scan_replicate_1d_params only applies with"
+        ):
+            apply_tpu_graph_trainer_model_transforms(cfg)
+
+
 if __name__ == "__main__":
     absltest.main()

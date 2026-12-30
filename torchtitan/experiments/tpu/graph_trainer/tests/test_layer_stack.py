@@ -6254,8 +6254,14 @@ class TestCrossLayerMoeScan(unittest.TestCase):
                             cross_layer_moe_carry=True,
                         )
 
-    def test_cross_layer_scan_rejects_deferred_grad_reduce(self):
-        """Both LayerStack.run and _apply_stacked_layers reject cross-layer + deferred."""
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_cross_layer_scan_with_deferred_grad_reduce_matches_in_step(self):
+        """Cross-layer carry + deferred_grad_reduce matches non-deferred bit-for-bit."""
+        from torch.distributed.device_mesh import DeviceMesh
+        from torchtitan.experiments.graph_trainer.simple_fsdp import (
+            data_parallel,
+        )
+        from torchtitan.experiments.tpu.components import scan_backward_patch
         from torchtitan.experiments.tpu.components.remat_regions import (
             LAYER_OUTPUT,
         )
@@ -6263,28 +6269,85 @@ class TestCrossLayerMoeScan(unittest.TestCase):
             _apply_stacked_layers,
         )
 
+        self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
         dim = 8
         block_cls = TestPeriodicMoePipeline._make_generic_moe_block_cls()
-        _, _, _, pre, _, _, _, stack = self._build_pair(block_cls, 2, dim)
-        target_param = stack.names[0]
-        x = torch.randn(2, 2, dim, requires_grad=True)
-        with self.assertRaisesRegex(
-            ValueError, "not compatible with compile.scan_deferred_grad_reduce"
-        ):
-            stack.run(
-                pre(x),
-                use_scan=True,
-                save_regions=(LAYER_OUTPUT,),
-                deferred_grad_reduce=(target_param,),
-                cross_layer_moe_carry=True,
+        started_pg = False
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend="gloo",
+                init_method="tcp://localhost:12399",
+                world_size=1,
+                rank=0,
             )
+            started_pg = True
+        try:
+            mesh = DeviceMesh("cpu", [0])
+            (
+                _,
+                _,
+                pre_ref,
+                pre_def,
+                holder_ref,
+                holder_def,
+                stack_ref,
+                stack_def,
+            ) = self._build_pair(block_cls, 3, dim)
+            for holder in (holder_ref, holder_def):
+                data_parallel(
+                    holder,
+                    device_mesh=mesh,
+                    mode="fully_shard",
+                    shard_dim=holder.plan_shard_dims(mesh.size()),
+                )
+            target_param = stack_def.names[0]
+            x_ref = torch.randn(2, 2, dim, requires_grad=True)
+            x_def = x_ref.detach().clone().requires_grad_(True)
+            grad_out = torch.randn(2, 2, dim)
 
-        model = self._make_loop_model(
-            nn.ModuleDict({str(i): block_cls(dim) for i in range(2)})
-        )
-        with self.assertRaisesRegex(
-            ValueError, "not compatible with compile.scan_deferred_grad_reduce"
-        ):
+            with torch._dynamo.config.patch(
+                skip_fwd_side_effects_in_bwd_under_checkpoint=True
+            ):
+                torch._dynamo.reset()
+                out_ref = stack_ref.run(
+                    pre_ref(x_ref),
+                    use_scan=True,
+                    save_regions=(LAYER_OUTPUT,),
+                    cross_layer_moe_carry=True,
+                )
+                (out_ref * grad_out).sum().backward()
+
+            with torch._dynamo.config.patch(
+                skip_fwd_side_effects_in_bwd_under_checkpoint=True
+            ):
+                torch._dynamo.reset()
+                out_def = stack_def.run(
+                    pre_def(x_def),
+                    use_scan=True,
+                    save_regions=(LAYER_OUTPUT,),
+                    deferred_grad_reduce=(target_param,),
+                    cross_layer_moe_carry=True,
+                )
+                (out_def * grad_out).sum().backward()
+
+            torch.testing.assert_close(out_def, out_ref, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(
+                x_def.grad, x_ref.grad, rtol=1e-5, atol=1e-5
+            )
+            for name in stack_ref.names:
+                key = name.replace(".", "__")
+                want = holder_ref._parameters[key].grad.to_local()
+                got = holder_def._parameters[key].grad.to_local()
+                torch.testing.assert_close(
+                    got, want, rtol=1e-5, atol=1e-5, msg=name
+                )
+
+            # _apply_stacked_layers accepts the combination without raising.
+            model = self._make_loop_model(
+                nn.ModuleDict({str(i): block_cls(dim) for i in range(2)})
+            )
+            for blk in model.layers.values():
+                blk.moe.load_balance_coeff = None
             _apply_stacked_layers(
                 model,
                 use_scan=True,
@@ -6293,6 +6356,9 @@ class TestCrossLayerMoeScan(unittest.TestCase):
                 moe_pipeline=3,
                 cross_layer_moe_carry=True,
             )
+        finally:
+            if started_pg and dist.is_initialized():
+                dist.destroy_process_group()
 
 
 if __name__ == "__main__":

@@ -406,6 +406,17 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # scan_expert_all_gathers_under_attn, the expert gathers it moves leave
   # that pass's barrier and start a layer earlier instead.
   scan_forward_weight_prefetch: bool = False
+  # With scan_forward_weight_prefetch / scan_backward_weight_prefetch: allow
+  # functionalized `*_copy` view ops (`aten::view_copy`, `aten::permute_copy`,
+  # etc.) inside weight gather chains so row-folded (`_fold_rows`) and
+  # `gather_dim > 0` (`_movedim_all_gather_tensor`) weights (e.g. `wo`,
+  # `wq_a`, `wkv_a`, `shared_w2`, `dense_ffn.w2`) are prefetched too.
+  scan_weight_prefetch_include_copy_views: bool = False
+  # With scan_forward_weight_prefetch / scan_backward_weight_prefetch: when
+  # > 0, also prefetch 1-D weight gathers whose gathered output is at least
+  # this many bytes (e.g. 3.5 MiB flattened `router.gate`), while still
+  # skipping tiny synchronous 1-D norm all-reduces (< 1 MiB). 0 skips all 1-D.
+  scan_weight_prefetch_min_1d_bytes: int = 0
   # Drop the 2-microbatch MoE pipeline's forward tie barriers where the
   # backward scan body recomputes them (keeps the forward ties and the
   # backward mirror ties), so a recomputed token gather can finish at its
@@ -451,6 +462,13 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # folds `gmm_v2_swiglu` dW13 adds into `tgmm_v2(..., partial_sum=...)` first
   # and this pass rewrites the remaining gradient adds (`dW2`, dense, shared).
   scan_fuse_fp32_grad_accum: bool = False
+  # With use_scan_layers: replicate stacked 1D parameters (e.g. RMSNorm
+  # weights `[L, D]`) across FSDP ranks and hoist their backward gradient
+  # all-reduce outside the scan loop so norm grads become one `[L, D]`
+  # all-reduce after the scan instead of per-layer collectives inside the
+  # scan body. Flattened 2D/3D stacks (e.g. router gates) are excluded via
+  # ``holder.layer_shapes``.
+  scan_replicate_1d_params: bool = False
   # Explicit Dual-SparseCore collective pinning MLIR pass (TPU v7x).
   dual_sc_collectives: DualSparseCoreConfig = field(
       default_factory=DualSparseCoreConfig
@@ -541,6 +559,11 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
       raise ValueError(
           f"Unknown compile.components entries {unknown}; "
           "allowed values are ['loss', 'model']"
+      )
+    if self.scan_weight_prefetch_min_1d_bytes < 0:
+      raise ValueError(
+          "compile.scan_weight_prefetch_min_1d_bytes must be >= 0, got "
+          f"{self.scan_weight_prefetch_min_1d_bytes}"
       )
     # Upstream consumers read "compile is not None and <component> in
     # components"; keep the fork's explicit switch consistent with that.
@@ -861,11 +884,6 @@ def _validate_scan_moe_cross_layer(config: "TpuGraphTrainer.Config") -> None:
         "compile.scan_offload_min_bytes below the layer_output stack size) "
         "so saved layer_output tensors are offloaded to host"
     )
-  if compile_config.scan_deferred_grad_reduce:
-    raise ValueError(
-        "compile.scan_moe_cross_layer is not compatible with "
-        "compile.scan_deferred_grad_reduce"
-    )
   if getattr(
       getattr(config, "tpu_config", None),
       "log_required_ep_capacity_factor",
@@ -972,6 +990,16 @@ def apply_tpu_graph_trainer_model_transforms(
     raise ValueError(
         "compile.compile_grad_norm cannot be combined with "
         "compile.optimizer_compile='in_graph'"
+    )
+  if compile_config.compile_grad_norm and (
+      config.parallelism.expert_parallel_degree > 1
+      or config.parallelism.pipeline_parallel_degree > 1
+  ):
+    raise ValueError(
+        "compile.compile_grad_norm currently requires EP1 and PP1; pass"
+        " --compile.no-compile_grad_norm with"
+        " --parallelism.expert_parallel_degree > 1 or"
+        " --parallelism.pipeline_parallel_degree > 1"
     )
   if compile_config.fsdp_barrier_policy != "none" and (
       compile_config.memory_policy in (None, "none")
@@ -1091,6 +1119,29 @@ def apply_tpu_graph_trainer_model_transforms(
         "compile.scan_forward_weight_prefetch requires "
         "--compile.use-scan-layers and compile.enable_passes"
     )
+  if compile_config.scan_weight_prefetch_min_1d_bytes < 0:
+    raise ValueError(
+        "compile.scan_weight_prefetch_min_1d_bytes must be >= 0, got "
+        f"{compile_config.scan_weight_prefetch_min_1d_bytes}"
+    )
+  if compile_config.scan_weight_prefetch_include_copy_views and not (
+      compile_config.scan_forward_weight_prefetch
+      or compile_config.scan_backward_weight_prefetch
+  ):
+    raise ValueError(
+        "compile.scan_weight_prefetch_include_copy_views requires "
+        "compile.scan_forward_weight_prefetch or "
+        "compile.scan_backward_weight_prefetch"
+    )
+  if compile_config.scan_weight_prefetch_min_1d_bytes > 0 and not (
+      compile_config.scan_forward_weight_prefetch
+      or compile_config.scan_backward_weight_prefetch
+  ):
+    raise ValueError(
+        "compile.scan_weight_prefetch_min_1d_bytes requires "
+        "compile.scan_forward_weight_prefetch or "
+        "compile.scan_backward_weight_prefetch"
+    )
   if compile_config.scan_backward_drop_pipeline_ties and not (
       compile_config.use_scan_layers and compile_config.enable_passes
   ):
@@ -1178,6 +1229,11 @@ def apply_tpu_graph_trainer_model_transforms(
           "compile.scan_deferred_grad_reduce only applies with "
           "--compile.use-scan-layers"
       )
+    if compile_config.scan_replicate_1d_params:
+      raise ValueError(
+          "compile.scan_replicate_1d_params only applies with "
+          "--compile.use-scan-layers"
+      )
     return
 
   check_scan_parallelism(config.parallelism)
@@ -1193,6 +1249,7 @@ def apply_tpu_graph_trainer_model_transforms(
       moe_pipeline=compile_config.scan_moe_pipeline,
       moe_pipeline_barriers=compile_config.scan_moe_pipeline_barriers,
       cross_layer_moe_carry=compile_config.scan_moe_cross_layer,
+      replicate_1d_params=compile_config.scan_replicate_1d_params,
   )  # type: ignore[arg-type]
   if not builds_layer_loop(config.model):  # type: ignore[arg-type]
     raise AssertionError("--compile.use-scan-layers did not produce a scan")

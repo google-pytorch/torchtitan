@@ -846,6 +846,11 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
       templates[0].feed_forward.skip_padding_tokens = True
       self.assertIsNone(plan())
 
+  def test_champ_32k_8k_bal_aligns_model_context_length(self):
+    """Derived 8K champion recipe keeps model.max_context_length synced with training."""
+    cfg = config_registry.qwen38_2_4t_a95b_bf16_champ_32k_8k_bal()
+    self.assertEqual(cfg.model.max_context_length, 8192)
+
 
 if __name__ == "__main__":
   absltest.main()

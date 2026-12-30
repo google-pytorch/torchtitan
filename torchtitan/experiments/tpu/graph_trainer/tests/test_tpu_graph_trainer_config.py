@@ -944,6 +944,46 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "scan_forward_weight_prefetch"):
       self._qwen3_graph_config(config)
 
+  @parameterized.named_parameters(
+      ("include_copy_views", True, 0, "scan_weight_prefetch_include_copy_views"),
+      ("min_1d_bytes", False, 1048576, "scan_weight_prefetch_min_1d_bytes"),
+      ("both", True, 1048576, "scan_weight_prefetch_include_copy_views"),
+      ("negative_min_1d_bytes", False, -1, "scan_weight_prefetch_min_1d_bytes"),
+  )
+  def test_scan_weight_prefetch_options_rejects_without_prefetch(
+      self, include_copy_views, min_1d_bytes, expected_msg
+  ):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = True
+    config.compile.enable_passes = True
+    config.compile.scan_weight_prefetch_include_copy_views = include_copy_views
+    config.compile.scan_weight_prefetch_min_1d_bytes = min_1d_bytes
+
+    with self.assertRaisesRegex(ValueError, expected_msg):
+      self._qwen3_graph_config(config)
+
+  @parameterized.named_parameters(
+      ("forward_only", True, False),
+      ("backward_only", False, True),
+      ("both", True, True),
+  )
+  def test_scan_weight_prefetch_options_accept_with_prefetch(
+      self, fwd_prefetch, bwd_prefetch
+  ):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = True
+    config.compile.enable_passes = True
+    config.compile.scan_forward_weight_prefetch = fwd_prefetch
+    config.compile.scan_backward_weight_prefetch = bwd_prefetch
+    config.compile.scan_weight_prefetch_include_copy_views = True
+    config.compile.scan_weight_prefetch_min_1d_bytes = 1048576
+
+    graph_config = self._qwen3_graph_config(config)
+    self.assertTrue(graph_config.compile.scan_weight_prefetch_include_copy_views)
+    self.assertEqual(
+        graph_config.compile.scan_weight_prefetch_min_1d_bytes, 1048576
+    )
+
   @parameterized.parameters(
       (False, True, 3, 1),
       (True, False, 3, 1),
@@ -1211,7 +1251,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, error):
       self._qwen3_graph_config(config)
 
-  def test_scan_moe_cross_layer_rejects_deferred_grad_reduce(self) -> None:
+  def test_scan_moe_cross_layer_allows_deferred_grad_reduce(self) -> None:
     config = qwen3_moe_235b_scan_proxy()
     config.compile.use_scan_layers = True
     config.compile.scan_moe_pipeline = 3
@@ -1223,10 +1263,12 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         "moe.routed_experts.inner_experts.w2_EFD",
     )
 
-    with self.assertRaisesRegex(
-        ValueError, "not compatible with compile.scan_deferred_grad_reduce"
-    ):
-      self._qwen3_graph_config(config)
+    graph_config = self._qwen3_graph_config(config)
+    self.assertTrue(graph_config.compile.scan_moe_cross_layer)
+    self.assertEqual(
+        graph_config.compile.scan_deferred_grad_reduce,
+        ("moe.routed_experts.inner_experts.w2_EFD",),
+    )
 
   def test_scan_offload_warns_that_the_budget_is_ignored(self) -> None:
     config = qwen3_8b()
@@ -2116,6 +2158,80 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
             ),
         ),
     )
+
+  @parameterized.parameters("gbs1024", "gbs2048")
+  def test_deepseek_v3_671b_ep16_bf16_levers_recipe(self, gbs) -> None:
+    registry = deepseek_v3_config_registry
+    prefix = "deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_"
+    config = getattr(registry, f"{prefix}levers_{gbs}")()
+    parent = getattr(registry, f"{prefix}{gbs}")()
+
+    assert config.model is not None
+    experts = [
+        e for _, e, _, _ in config.model.traverse(TpuGroupedExperts.Config)
+    ]
+    self.assertLen(experts, 58)
+    for e in experts:
+      self.assertFalse(e.use_fp8_grouped_mm)
+      self.assertTrue(e.use_pallas_grouped_mm)
+      self.assertTrue(e.use_kernel_native_weight_layout)
+      self.assertTrue(e.use_gmm_v2)
+      self.assertTrue(e.use_fused_w13)
+      self.assertIsNotNone(e.gmm_v2_tilings)
+
+    dual_sc = config.compile.dual_sc_collectives
+    self.assertTrue(dual_sc.enabled)
+    self.assertEqual(dual_sc.pin_ops, ("ag", "ep_rs", "efsdp_rs"))
+    self.assertEqual(dual_sc.fsdp_group_sizes, (8, 32, 64, 128, 512))
+    self.assertEqual(dual_sc.min_bytes, 4 * 1024**2)
+    self.assertEqual(dual_sc.layout_pin, "outer")
+    deferred = (
+        "feed_forward.routed_experts.inner_experts.w13_ED2F",
+        "feed_forward.routed_experts.inner_experts.w2_EFD",
+        "attention.wo.weight",
+    )
+    # Everything else is the parent recipe, including MAO and the batch.
+    self.assertEqual(
+        dataclasses.replace(config, model=None),
+        dataclasses.replace(
+            parent,
+            model=None,
+            dataloader=dataclasses.replace(
+                parent.dataloader,
+                balance_attention_window=256,
+            ),
+            tpu_config=dataclasses.replace(
+                parent.tpu_config,
+                ep_capacity_factor=2.0,
+                ep_overflow_mode="chunked",
+                ep_chunk_dw_fp32=True,
+                ep_roe_bf16_fused_bwd_gather=True,
+                log_required_ep_capacity_factor=False,
+            ),
+            compile=dataclasses.replace(
+                parent.compile,
+                dual_sc_collectives=dual_sc,
+                scan_deferred_grad_reduce=deferred,
+                scan_backward_weight_prefetch=True,
+                scan_forward_weight_prefetch=True,
+                scan_weight_prefetch_include_copy_views=True,
+                scan_weight_prefetch_min_1d_bytes=1024**2,
+                scan_backward_drop_pipeline_ties=True,
+                scan_backward_drop_pipeline_ties_fence_gather_inputs=True,
+                scan_fuse_fp32_grad_accum=True,
+                scan_replicate_1d_params=True,
+                scan_moe_cross_layer=True,
+                save_regions=("attention.inner_attention", "layer_output"),
+                scan_offload=("layer_input", "layer_output"),
+                scan_offload_min_bytes=1,
+            ),
+            libtpu_init_flags=tpu_flags.merge_flags(
+                parent.libtpu_init_flags,
+                xla_sink_broadcast_of_constant_into_while_loop=False,
+            ),
+        ),
+    )
+    self.assertTrue(config.compile.max_async_overlap)
 
   @parameterized.parameters(
       ("deepseek_v3_671b_proxy_scan", "deepseek_v3_671b_proxy"),

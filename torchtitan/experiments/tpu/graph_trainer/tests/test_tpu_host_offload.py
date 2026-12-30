@@ -691,6 +691,66 @@ class RealScanTest(parameterized.TestCase):
         ][0]
         self.assertLen(_ao_nodes(gm, fwd, _OFFLOAD), 1)
 
+    def test_cross_layer_nested_deferred_carry_offloads_layer_input_and_output(
+        self,
+    ):
+        """Nested ((h_a, partial_b, base_b), pending) carry offloads cleanly."""
+        class _UseWDropCarry(torch.autograd.Function):
+
+            @staticmethod
+            def forward(ctx, wi, pending):
+                del ctx, pending
+                return wi.clone()
+
+            @staticmethod
+            def backward(ctx, grad):
+                del ctx
+                return None, grad
+
+        def step(h_a, h_b, w):
+            partial0 = h_b.new_zeros((_TOKENS, _DIM), requires_grad=True)
+            pending0 = w.new_zeros((_DIM, _DIM), requires_grad=True)
+
+            def body(carry, wi):
+                (ha, prev_p, prev_base), pending = carry
+                w_eff = _UseWDropCarry.apply(wi, pending)
+                ha_next = torch.tanh(ha @ w_eff)
+                with annotate_region(LAYER_OUTPUT):
+                    hb_prev = prev_base + prev_p
+                hb_next = torch.tanh(hb_prev @ w_eff)
+                next_pending = w.new_zeros((_DIM, _DIM)) + 0.0 * wi
+                return (
+                    (ha_next, hb_next, hb_prev),
+                    next_pending,
+                ), ha_next.new_zeros(())
+
+            ((ha_last, p_last, b_last), _), _ = scan_with_remat_policy(
+                body,
+                ((h_a, partial0, h_b), pending0),
+                w,
+                frozenset({LAYER_OUTPUT}),
+            )
+            out = ha_last + p_last + b_last
+            return torch.autograd.grad(out.square().sum(), (h_a, h_b, w))
+
+        self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
+        torch._dynamo.reset()
+        h_a = torch.randn(_TOKENS, _DIM, requires_grad=True)
+        h_b = torch.randn(_TOKENS, _DIM, requires_grad=True)
+        w = torch.randn(_LAYERS, _DIM, _DIM, requires_grad=True)
+        with mock.patch.object(
+            scan_backward_patch, "_REVERSE_SCAN_DEVICE_TYPE", "cpu"
+        ):
+            gm = minimal_fx_tracer(step)(h_a, h_b, w).gm
+        offload_scan_activations(gm, ("layer_input", LAYER_OUTPUT))
+        fwd = [
+            n
+            for n in gm.graph.find_nodes(op="call_function", target=_SCAN)
+            if not n.meta.get("autograd_backward")
+        ][0]
+        # Both carry 0 (layer_input) and LAYER_OUTPUT are offloaded to host.
+        self.assertLen(_ao_nodes(gm, fwd, _OFFLOAD), 2)
+
 
 if __name__ == "__main__":
     absltest.main()

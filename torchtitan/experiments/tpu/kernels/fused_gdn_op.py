@@ -87,7 +87,7 @@ def _run_fused_gdn_single(
       compute_dtype=jnp.float32,
       conv_input_in_qkv_dtype=True,
       pass1_states_and_bf16_qkv=True,
-      bwd_natural_layout="all",
+      bwd_natural_layout=os.environ.get("TT_FUSED_GDN_BWD_LAYOUT", "all"),
       conv_natural_layout=True,
       fwd_head_group_size=req_hg,
   )

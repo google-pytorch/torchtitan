@@ -93,6 +93,17 @@ def dist_sum(
     )
 
 
+def dist_max_tensor(
+    x: torch.Tensor,
+    mesh: DeviceMesh | None = None,
+    extra_pg: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+    """Max a tensor across process groups and keep the result on its device."""
+    return _dist_reduce_tensor(
+        x, reduceOp=c10d.ReduceOp.MAX.name, mesh=mesh, extra_pg=extra_pg
+    )
+
+
 def dist_sum_tensor(
     x: torch.Tensor,
     mesh: DeviceMesh | None = None,

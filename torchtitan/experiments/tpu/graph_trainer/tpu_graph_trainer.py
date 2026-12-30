@@ -1864,6 +1864,26 @@ class TpuGraphTrainer(GraphTrainer):
                 final_step=config.training.steps,
             )
         self._wrap_goodput_badput()
+        self._defer_metrics_log = config.tpu_config.defer_metrics_log
+        if self._defer_metrics_log and not self._can_defer_step_metrics():
+            logger.warning(
+                "tpu_config.defer_metrics_log is ignored: auxiliary-loss or MoE "
+                "routing metrics read per-step state when logged."
+            )
+            self._defer_metrics_log = False
+
+    def _should_defer_step_metrics(self, step: int) -> bool:
+        """Defer logging under ``tpu_config.defer_metrics_log``.
+
+        The final step and the MFU benchmark boundaries log immediately: the
+        benchmark reads the clock once logging has drained the device.
+        """
+        if not getattr(self, "_defer_metrics_log", False):
+            return False
+        if step >= self.config.training.steps:
+            return False
+        mfu = self._mfu_benchmark
+        return mfu is None or step not in (mfu.start_step, mfu.final_step)
 
     def microbatch_generator(self, data_iterable):
         """Records each blocking batch fetch as goodput data loading."""

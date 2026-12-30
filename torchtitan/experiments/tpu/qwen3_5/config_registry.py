@@ -7,7 +7,7 @@ from torchtitan.components.checkpointer.dcp import CheckpointManager
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
-from torchtitan.experiments.tpu.components.optim import default_adamw
+from torchtitan.components.optim.optimizer import default_adamw
 from torchtitan.config.configs import (
     PrecisionConfig,
     CommConfig,

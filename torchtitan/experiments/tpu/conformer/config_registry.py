@@ -1,4 +1,4 @@
-from torchtitan.experiments.tpu.components.optim import default_adamw
+from torchtitan.components.optim.optimizer import default_adamw
 import os
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer

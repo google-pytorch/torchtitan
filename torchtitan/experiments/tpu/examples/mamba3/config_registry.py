@@ -1,4 +1,4 @@
-from torchtitan.experiments.tpu.components.optim import default_adamw
+from torchtitan.components.optim.optimizer import default_adamw
 # Copyright 2026 Google LLC
 """TPU job configurations for Mamba-3 models."""
 

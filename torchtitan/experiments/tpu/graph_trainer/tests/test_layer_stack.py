@@ -1,4 +1,3 @@
-from torchtitan.experiments.tpu.components.optim import default_adamw
 """Stacking a decoder's layer weights must change storage and nothing else.
 
 Every check here is against an unstacked model built the same way, because the
@@ -28,8 +27,7 @@ from torchtitan.models.common.moe import register_moe_load_balancing_hook
 from torch.distributed.tensor import DTensor, Shard
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
-from torchtitan.components.optim.optimizer import OptimizersContainer
-from torchtitan.experiments.tpu.components.optim import default_adamw
+from torchtitan.components.optim.optimizer import OptimizersContainer, default_adamw
 from torchtitan.config import apply_overrides, derive, OverrideConfig, PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
@@ -704,9 +702,7 @@ class TestLayerStack(unittest.TestCase):
         check would not notice the optimizer stepping a view.
         """
         model = _build(stacked=True)
-        optimizers = OptimizersContainer.Config(
-            optimizers=[default_adamw()]
-        ).build(model_parts=[model])
+        optimizers = default_adamw().build(model_parts=[model])
 
         assigned = [
             p

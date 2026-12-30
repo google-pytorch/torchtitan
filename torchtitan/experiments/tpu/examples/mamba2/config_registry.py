@@ -1,4 +1,4 @@
-from torchtitan.experiments.tpu.components.optim import default_adamw
+from torchtitan.components.optim.optimizer import default_adamw
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #

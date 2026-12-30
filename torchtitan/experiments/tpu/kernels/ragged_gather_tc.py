@@ -2494,15 +2494,20 @@ def _presort_and_pack_routing_jax(
           [ep_offsets & 0xFFF, (ep_offsets >> 12) & 0xFFF], axis=1
       ).reshape(-1)
   )
-  off_padded = jnp.pad(off_words, (0, off_rows * row_elems - off_words.shape[0]))
-  tail_elems = (num_pad_rows - used_rows) * row_elems
-  if tail_elems > 0:
-    all_words = jnp.concatenate(
-        [words_flat, off_padded, jnp.zeros((tail_elems,), dtype=jnp.int16)],
-        axis=0,
+  # Pad the tail with scalar 0 via `jnp.pad` instead of concatenating a
+  # `jnp.zeros((tail_elems,))` broadcast array. A shared broadcast operand
+  # across microbatches causes XLA MultiOutputFusion to merge MB0's and MB1's
+  # routing packs into one multi-output fusion, creating a false dependency
+  # from MB1's router to MB0's token all-gather and serializing the 2-MB
+  # pipeline.
+  all_words = jnp.concatenate([words_flat, off_words], axis=0)
+  total_elems = num_pad_rows * row_elems
+  if all_words.shape[0] < total_elems:
+    all_words = jnp.pad(
+        all_words,
+        (0, total_elems - all_words.shape[0]),
+        constant_values=jnp.int16(0),
     )
-  else:
-    all_words = jnp.concatenate([words_flat, off_padded], axis=0)
   out_dtype = jnp.bfloat16 if out_is_bf16 else jnp.float16
   return jax.lax.bitcast_convert_type(all_words, out_dtype).reshape(
       num_pad_rows, row_elems
@@ -2791,13 +2796,14 @@ def _roe_presorted_routing_metadata(
   ) = presort_routing_layout(
       num_tokens_per_rank, row_elems, top_k, ep_size, scores_itemsize
   )
-  words_3d = jax.lax.bitcast_convert_type(
-      routing_rows_bf16, jnp.int16
-  ).reshape(ep_size, rank_pad_rows, row_elems)
+  # Keep the native `[ep_size, rank_pad_rows, *row_shape]` layout so slicing
+  # the 1-row `ep_offsets` and capturing `words_raw` in `_fallback_full_path`
+  # never trigger a full-buffer `{3,2,1,0} -> {0,3,2,1}` layout copy.
+  words_raw = jax.lax.bitcast_convert_type(routing_rows_bf16, jnp.int16)
 
   # 1. Decode only the tiny ep_offsets [ep_size, ep_size + 1].
-  off_words_2d = words_3d[
-      :, num_slabs * slab_rows : num_slabs * slab_rows + off_rows, :
+  off_words_2d = words_raw[
+      :, num_slabs * slab_rows : num_slabs * slab_rows + off_rows
   ].reshape(ep_size, off_rows * row_elems)[:, : 2 * (ep_size + 1)]
   off_dec = _decode_presort_words_jax(off_words_2d).reshape(
       ep_size, ep_size + 1, 2
@@ -2836,10 +2842,10 @@ def _roe_presorted_routing_metadata(
   # Zero-copy 1D flat view when rank_pad_rows * row_elems is aligned to 256;
   # otherwise slice just the slab rows (always aligned to 256).
   if (rank_pad_rows * row_elems) % align == 0:
-    flat_hbm = words_3d.reshape(-1)
+    flat_hbm = words_raw.reshape(-1)
     rank_stride = rank_pad_rows * row_elems
   else:
-    flat_hbm = words_3d[:, : num_slabs * slab_rows, :].reshape(-1)
+    flat_hbm = words_raw[:, : num_slabs * slab_rows].reshape(-1)
     rank_stride = num_slabs * slab_elems
 
   def _fast_path(_):
@@ -2884,7 +2890,7 @@ def _roe_presorted_routing_metadata(
     return s_k[:cap], s_slot[:cap], s_sc[:cap]
 
   def _fallback_full_path(_):
-    slabs_3d = words_3d[:, : num_slabs * slab_rows, :].reshape(
+    slabs_3d = words_raw[:, : num_slabs * slab_rows].reshape(
         ep_size, num_slabs, slab_elems
     )[:, :, :n_local]
     dec = tuple(_decode_presort_words_jax(slabs_3d[:, f, :]) for f in range(num_slabs))

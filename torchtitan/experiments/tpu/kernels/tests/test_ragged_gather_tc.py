@@ -2202,6 +2202,39 @@ class RoeWindowRoutingTest(parameterized.TestCase):
       np.testing.assert_array_equal(np.asarray(got[6]), np.asarray(ref[6]))
       np.testing.assert_array_equal(np.asarray(got[7]), np.asarray(ref[7]))
 
+  def test_presort_pack_uses_scalar_pad_not_zeros_broadcast(self):
+    """Two-microbatch presort packs must not share a large zeros broadcast
+    (which lets XLA MultiOutputFusion couple MB0 and MB1 token all-gathers)."""
+    import jax
+
+    num_experts, ep_size, num_tokens, top_k, d_dim = 64, 4, 32, 4, 256
+    _, _, _, _, _, _, pad_rows = ragged_gather_tc.presort_routing_layout(
+        num_tokens, d_dim, top_k, ep_size, 4
+    )
+    ids0 = jnp.zeros((num_tokens, top_k), dtype=jnp.int32)
+    sc0 = jnp.ones((num_tokens, top_k), dtype=jnp.float32)
+    ids1 = jnp.ones((num_tokens, top_k), dtype=jnp.int32)
+    sc1 = jnp.ones((num_tokens, top_k), dtype=jnp.float32)
+
+    def _two_mb(a, b, c, d):
+      kw = dict(
+          num_experts=num_experts,
+          ep_size=ep_size,
+          num_pad_rows=pad_rows,
+          row_elems=d_dim,
+          out_is_bf16=True,
+      )
+      return (
+          ragged_gather_tc._presort_and_pack_routing_jax(a, b, **kw),
+          ragged_gather_tc._presort_and_pack_routing_jax(c, d, **kw),
+      )
+
+    hlo = jax.jit(_two_mb).lower(ids0, sc0, ids1, sc1).as_text("hlo")
+    # Tail zeroing must be a scalar `pad`, not a broadcast of the tail rows.
+    self.assertNotIn("s16[", "\n".join(
+        line for line in hlo.splitlines() if "broadcast(" in line
+    ))
+
 
 if __name__ == "__main__":
   absltest.main()

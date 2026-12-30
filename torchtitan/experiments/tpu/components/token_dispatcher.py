@@ -923,14 +923,10 @@ def pack_presorted_routing_rows(
           [ep_offsets & 0xFFF, (ep_offsets >> 12) & 0xFFF], dim=1
       ).reshape(-1)
   )
-  off_padded = F.pad(off_words, (0, off_rows * row_elems - off_words.numel()))
-  tail_elems = (num_rows - used_rows) * row_elems
-  if tail_elems > 0:
-    all_words = torch.cat(
-        [words_flat, off_padded, words_flat.new_zeros(tail_elems)]
-    )
-  else:
-    all_words = torch.cat([words_flat, off_padded])
+  all_words = torch.cat([words_flat, off_words])
+  total_elems = num_rows * row_elems
+  if all_words.numel() < total_elems:
+    all_words = F.pad(all_words, (0, total_elems - all_words.numel()))
   return all_words.view(dtype).reshape(num_rows, *row_shape)
 
 

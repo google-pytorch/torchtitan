@@ -5,6 +5,7 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import jax.numpy as jnp
 
 from torchtitan.experiments.tpu.components import expert_parallel
 from torchtitan.experiments.tpu.components.grouped_experts import (
@@ -386,6 +387,109 @@ class ResolveTilesTest(parameterized.TestCase):
         roe_bf16_fused_bwd_gather=True,
     )
     self.assertTrue(valid_model.routed.roe_bf16_fused_bwd_gather)
+
+  def test_cap_partial_sum_tgmm_tiles_fp32_and_partial_sum_vmem_caps(self):
+    wide_w13 = gmm_v2_swiglu._make_tile_sizes(
+        tile_m=768, tile_k=1024, tile_n=4096, bucket_base=256
+    )
+    wide_w2 = gmm_v2_swiglu._make_tile_sizes(
+        tile_m=768, tile_k=1024, tile_n=3584, bucket_base=256
+    )
+
+    # Chunk 0 (no partial_sum) + BF16 preserves wide DeepSeek-V3 TGMM tiles.
+    w13, w2 = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
+        wide_w13,
+        wide_w2,
+        w13_out_dtype=jnp.bfloat16,
+        w2_out_dtype=jnp.bfloat16,
+        has_dw13_ps=False,
+        has_dw2_ps=False,
+        d_model=7168,
+    )
+    self.assertEqual(_tiles(w13), (768, 1024, 4096))
+    self.assertEqual(_tiles(w2), (768, 1024, 3584))
+
+    # Chunk 0 + FP32 caps wide tiles to stay within 57.6 MiB scoped VMEM.
+    w13, w2 = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
+        wide_w13,
+        wide_w2,
+        w13_out_dtype=jnp.float32,
+        w2_out_dtype=jnp.float32,
+        has_dw13_ps=False,
+        has_dw2_ps=False,
+        d_model=7168,
+    )
+    self.assertEqual(_tiles(w13), (768, 1024, 2048))
+    self.assertEqual(_tiles(w2), (768, 1024, 1792))
+
+    # Chunk 0 + FP32 preserves D=8192 exact-divisor tile_n=2048 for Qwen3.8.
+    qwen_w2 = gmm_v2_swiglu._make_tile_sizes(
+        tile_m=768, tile_k=1024, tile_n=2048, bucket_base=256
+    )
+    _, w2_qwen = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
+        None,
+        qwen_w2,
+        w13_out_dtype=jnp.float32,
+        w2_out_dtype=jnp.float32,
+        has_dw13_ps=False,
+        has_dw2_ps=False,
+        d_model=8192,
+    )
+    self.assertEqual(_tiles(w2_qwen), (768, 1024, 2048))
+
+    # Overflow tail (with partial_sum) + BF16 caps tile_n only.
+    w13, w2 = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
+        wide_w13,
+        wide_w2,
+        w13_out_dtype=jnp.bfloat16,
+        w2_out_dtype=jnp.bfloat16,
+        has_dw13_ps=True,
+        has_dw2_ps=True,
+        d_model=7168,
+    )
+    self.assertEqual(_tiles(w13), (768, 1024, 2048))
+    self.assertEqual(_tiles(w2), (768, 1024, 1792))
+
+    # Overflow tail + FP32 caps w13 tile_n<=1024 and w2 tile_n<=1792, tile_k<=512.
+    w13, w2 = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
+        wide_w13,
+        wide_w2,
+        w13_out_dtype=jnp.float32,
+        w2_out_dtype=jnp.float32,
+        has_dw13_ps=True,
+        has_dw2_ps=True,
+        d_model=7168,
+    )
+    self.assertEqual(_tiles(w13), (768, 1024, 1024))
+    self.assertEqual(_tiles(w2), (768, 512, 1792))
+
+    # Non-128-aligned d_model falls back to 1792 (still 128-aligned).
+    _, w2_odd_d = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
+        None,
+        wide_w2,
+        w13_out_dtype=jnp.float32,
+        w2_out_dtype=jnp.float32,
+        has_dw13_ps=False,
+        has_dw2_ps=False,
+        d_model=1000,
+    )
+    self.assertEqual(_tiles(w2_odd_d), (768, 1024, 1792))
+
+    # None and already-small tiles pass through unchanged.
+    small = gmm_v2_swiglu._make_tile_sizes(
+        tile_m=128, tile_k=256, tile_n=256, bucket_base=128
+    )
+    w13_none, w2_small = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
+        None,
+        small,
+        w13_out_dtype=jnp.float32,
+        w2_out_dtype=jnp.float32,
+        has_dw13_ps=True,
+        has_dw2_ps=True,
+        d_model=512,
+    )
+    self.assertIsNone(w13_none)
+    self.assertEqual(_tiles(w2_small), (128, 256, 256))
 
 
 if __name__ == "__main__":

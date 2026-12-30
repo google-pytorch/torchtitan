@@ -1195,7 +1195,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, error):
       self._qwen3_graph_config(config)
 
-  def test_scan_moe_cross_layer_rejects_deferred_grad_reduce(self) -> None:
+  def test_scan_moe_cross_layer_allows_deferred_grad_reduce(self) -> None:
     config = qwen3_moe_235b_scan_proxy()
     config.compile.use_scan_layers = True
     config.compile.scan_moe_pipeline = 3
@@ -1207,10 +1207,12 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         "moe.routed_experts.inner_experts.w2_EFD",
     )
 
-    with self.assertRaisesRegex(
-        ValueError, "not compatible with compile.scan_deferred_grad_reduce"
-    ):
-      self._qwen3_graph_config(config)
+    graph_config = self._qwen3_graph_config(config)
+    self.assertTrue(graph_config.compile.scan_moe_cross_layer)
+    self.assertEqual(
+        graph_config.compile.scan_deferred_grad_reduce,
+        ("moe.routed_experts.inner_experts.w2_EFD",),
+    )
 
   def test_scan_offload_warns_that_the_budget_is_ignored(self) -> None:
     config = qwen3_8b()

@@ -2825,11 +2825,6 @@ class LayerStack:
             raise ValueError(
                 "compile.scan_moe_cross_layer requires use_scan=True"
             )
-        if deferred and cross_layer_moe_carry:
-            raise ValueError(
-                "compile.scan_moe_cross_layer is not compatible with "
-                "compile.scan_deferred_grad_reduce"
-            )
         if self.period > 1:
             templates = list(self.layers.values())[: self.period]
             if cross_layer_moe_carry and any(
@@ -3133,11 +3128,20 @@ class LayerStack:
                         partial_shape, dtype=partial_dtype
                     )
 
-                # Note: `cross_layer_scan_body` uses plain in-step `gather_slice`
-                # and must not be combined with deferred grad-reduce wrappers on `xs`.
                 def cross_layer_scan_body(carry, slices):
+                    if deferred:
+                        cl_carry, cl_pending = carry
+                    else:
+                        cl_carry = carry
+                        cl_pending = None
                     params = {
-                        name: gather_slice(
+                        name: gather_slice_deferred(
+                            slices[_mangle(name)],
+                            cl_pending[name],
+                            self.fsdp_plan[_mangle(name)],
+                        )
+                        if name in deferred
+                        else gather_slice(
                             slices[_mangle(name)],
                             self.fsdp_plan.get(_mangle(name)),
                         )
@@ -3149,7 +3153,7 @@ class LayerStack:
                     }
                     biases, counts = self._row_balancer_state(slices)
                     step_out = _run_moe_cross_layer_step(
-                        carry,
+                        cl_carry,
                         args_a,
                         args_b,
                         kwargs_a,
@@ -3164,29 +3168,51 @@ class LayerStack:
                         row_drop_stats = row_drop_stats.to(stat_dtype)
                     else:
                         next_carry, row_drop_stats = step_out, None
-                    return next_carry, _scan_row_y(
+                    y = _scan_row_y(
                         next_carry[0], counts, None, row_drop_stats
                     )
+                    if deferred:
+                        next_carry = (
+                            next_carry,
+                            {
+                                name: pending_grad(
+                                    slices[_mangle(name)],
+                                    self.fsdp_plan[_mangle(name)],
+                                    pending_shapes[name],
+                                )
+                                for name in deferred
+                            },
+                        )
+                    return next_carry, y
 
                 logger.info(
                     "LayerStack: cross-layer 2-MB MoE scan carry active "
-                    "(n_layers=%d, partial_shape=%s, dtype=%s, barriers=%d)",
+                    "(n_layers=%d, partial_shape=%s, dtype=%s, barriers=%d, "
+                    "deferred=%d, drop_stats=%s)",
                     len(self.layers),
                     partial_shape,
                     partial_dtype,
                     moe_pipeline_plan.barriers,
+                    len(deferred),
+                    has_drop_stats,
+                )
+                init_cl = (
+                    ((h_a0, zeros_partial, h_b0), pending)
+                    if deferred
+                    else (h_a0, zeros_partial, h_b0)
                 )
                 with _scan_spmd_mesh_window():
-                    (h_a_last, partial_b_last, base_b_last), ys = (
-                        scan_with_remat_policy(
-                            cross_layer_scan_body,
-                            (h_a0, zeros_partial, h_b0),
-                            xs,
-                            frozenset(save_regions),
-                            require_all=require_all_save_regions,
-                            saved_out=saved_regions_out,
-                        )
+                    cl_out, ys = scan_with_remat_policy(
+                        cross_layer_scan_body,
+                        init_cl,
+                        xs,
+                        frozenset(save_regions),
+                        require_all=require_all_save_regions,
+                        saved_out=saved_regions_out,
                     )
+                    if deferred:
+                        cl_out, _ = cl_out
+                    h_a_last, partial_b_last, base_b_last = cl_out
                     base_b_2d = base_b_last.reshape(-1, base_b_last.shape[-1])
                     comb_b_last = routed.ep_combine_rs_stage(
                         partial_b_last, base_b_2d
@@ -3493,11 +3519,6 @@ def _apply_stacked_layers(
         )
     if cross_layer_moe_carry and not use_scan:
         raise ValueError("compile.scan_moe_cross_layer requires use_scan=True")
-    if cross_layer_moe_carry and deferred_grad_reduce:
-        raise ValueError(
-            "compile.scan_moe_cross_layer is not compatible with "
-            "compile.scan_deferred_grad_reduce"
-        )
     segments = _segments(model.layers, segment_lengths)
     stacks = []
     any_routed_stack = False

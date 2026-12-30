@@ -333,6 +333,94 @@ class ScanForwardWeightPrefetchTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "no forward scan"):
       apply_scan_forward_weight_prefetch(traced.gm)
 
+  def test_copy_view_and_large_1d_gathers_opt_in(self):
+    pg = dist.group.WORLD
+    spec0 = ScanFSDPSpec(
+        group_name=pg.group_name,
+        group=pg,
+        param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32,
+        sharded=True,
+        gather_dim=0,
+    )
+    spec1 = ScanFSDPSpec(
+        group_name=pg.group_name,
+        group=pg,
+        param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32,
+        sharded=True,
+        gather_dim=1,
+    )
+
+    def _trace_shapes():
+      def body(c, ws):
+        w_plain = gather_slice(ws["plain"], spec0)
+        w_fold = gather_slice(ws["fold"], spec0)
+        w_dim1 = gather_slice(ws["dim1"], spec1)
+        w_dim1_fold = gather_slice(ws["dim1_fold"], spec1)
+        w_gate_1d = gather_slice(ws["gate_1d"], spec0)
+        w_norm_1d = gather_slice(ws["norm_1d"], spec0)
+        x = c.to(torch.bfloat16)
+        h = (
+            (x @ w_plain[:, :16])
+            + (x @ w_fold.reshape(16, 192)[:, :16])
+            + (x @ w_dim1[:16, :])
+            + (x @ w_dim1_fold.reshape(16, 896)[:, :16])
+            + (x * w_gate_1d[:16])
+            + (x * w_norm_1d)
+        )
+        return h.float(), c.new_zeros(())
+
+      def step(h, ws):
+        out, _ = scan_with_remat_policy(body, h, ws, frozenset())
+        return torch.autograd.grad(out.square().sum(), (h, *ws.values()))
+
+      torch._dynamo.reset()
+      torch.manual_seed(7)
+      h = torch.randn(4, 16, requires_grad=True)
+      ws = {
+          "plain": torch.randn(_LAYERS, 16, 256, requires_grad=True),
+          "fold": torch.randn(_LAYERS, 3, 1024, requires_grad=True),
+          "dim1": torch.randn(_LAYERS, 128, 16, requires_grad=True),
+          "dim1_fold": torch.randn(_LAYERS, 1024, 14, requires_grad=True),
+          "gate_1d": torch.randn(_LAYERS, 1024, requires_grad=True),
+          "norm_1d": torch.randn(_LAYERS, 16, requires_grad=True),
+      }
+      traced = minimal_fx_tracer(step)(h, ws)
+      (fwd,) = [
+          n
+          for n in traced.gm.graph.find_nodes(op="call_function", target=_SCAN)
+          if not n.meta.get("autograd_backward")
+      ]
+      return traced, (h, ws), fwd
+
+    # Default off: only the plain dim=0 weight is carried (1/6).
+    traced_off, _, fwd_off = _trace_shapes()
+    apply_scan_forward_weight_prefetch(traced_off.gm)
+    _, phs_off = _body(fwd_off)
+    self.assertLen([p for p in phs_off if p.name.startswith("prefetched")], 1)
+
+    # include_copy_views=True, min_1d_bytes=0: all 4 matrix weights carried, both 1D skipped.
+    traced_views, _, fwd_views = _trace_shapes()
+    apply_scan_forward_weight_prefetch(
+        traced_views.gm, include_copy_views=True, min_1d_bytes=0
+    )
+    _, phs_views = _body(fwd_views)
+    self.assertLen([p for p in phs_views if p.name.startswith("prefetched")], 4)
+
+    # include_copy_views=True, min_1d_bytes=1024: 4 matrix + 2048 B gate_1d carried (5/6),
+    # tiny 32 B norm_1d still skipped; gradients bit-exact.
+    traced_both, (h, ws), fwd_both = _trace_shapes()
+    expected = run_traced(traced_both)(h, ws)
+    apply_scan_forward_weight_prefetch(
+        traced_both.gm, include_copy_views=True, min_1d_bytes=1024
+    )
+    _, phs_both = _body(fwd_both)
+    self.assertLen([p for p in phs_both if p.name.startswith("prefetched")], 5)
+    actual = run_traced(traced_both)(h, ws)
+    for a, e in zip(actual, expected, strict=True):
+      torch.testing.assert_close(a, e, rtol=0, atol=0)
+
 
 if __name__ == "__main__":
   absltest.main()

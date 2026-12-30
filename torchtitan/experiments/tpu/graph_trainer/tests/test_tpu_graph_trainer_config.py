@@ -928,6 +928,46 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "scan_forward_weight_prefetch"):
       self._qwen3_graph_config(config)
 
+  @parameterized.named_parameters(
+      ("include_copy_views", True, 0, "scan_weight_prefetch_include_copy_views"),
+      ("min_1d_bytes", False, 1048576, "scan_weight_prefetch_min_1d_bytes"),
+      ("both", True, 1048576, "scan_weight_prefetch_include_copy_views"),
+      ("negative_min_1d_bytes", False, -1, "scan_weight_prefetch_min_1d_bytes"),
+  )
+  def test_scan_weight_prefetch_options_rejects_without_prefetch(
+      self, include_copy_views, min_1d_bytes, expected_msg
+  ):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = True
+    config.compile.enable_passes = True
+    config.compile.scan_weight_prefetch_include_copy_views = include_copy_views
+    config.compile.scan_weight_prefetch_min_1d_bytes = min_1d_bytes
+
+    with self.assertRaisesRegex(ValueError, expected_msg):
+      self._qwen3_graph_config(config)
+
+  @parameterized.named_parameters(
+      ("forward_only", True, False),
+      ("backward_only", False, True),
+      ("both", True, True),
+  )
+  def test_scan_weight_prefetch_options_accept_with_prefetch(
+      self, fwd_prefetch, bwd_prefetch
+  ):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = True
+    config.compile.enable_passes = True
+    config.compile.scan_forward_weight_prefetch = fwd_prefetch
+    config.compile.scan_backward_weight_prefetch = bwd_prefetch
+    config.compile.scan_weight_prefetch_include_copy_views = True
+    config.compile.scan_weight_prefetch_min_1d_bytes = 1048576
+
+    graph_config = self._qwen3_graph_config(config)
+    self.assertTrue(graph_config.compile.scan_weight_prefetch_include_copy_views)
+    self.assertEqual(
+        graph_config.compile.scan_weight_prefetch_min_1d_bytes, 1048576
+    )
+
   @parameterized.parameters(
       (False, True, 3, 1),
       (True, False, 3, 1),
@@ -1195,7 +1235,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, error):
       self._qwen3_graph_config(config)
 
-  def test_scan_moe_cross_layer_rejects_deferred_grad_reduce(self) -> None:
+  def test_scan_moe_cross_layer_allows_deferred_grad_reduce(self) -> None:
     config = qwen3_moe_235b_scan_proxy()
     config.compile.use_scan_layers = True
     config.compile.scan_moe_pipeline = 3
@@ -1207,10 +1247,12 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         "moe.routed_experts.inner_experts.w2_EFD",
     )
 
-    with self.assertRaisesRegex(
-        ValueError, "not compatible with compile.scan_deferred_grad_reduce"
-    ):
-      self._qwen3_graph_config(config)
+    graph_config = self._qwen3_graph_config(config)
+    self.assertTrue(graph_config.compile.scan_moe_cross_layer)
+    self.assertEqual(
+        graph_config.compile.scan_deferred_grad_reduce,
+        ("moe.routed_experts.inner_experts.w2_EFD",),
+    )
 
   def test_scan_offload_warns_that_the_budget_is_ignored(self) -> None:
     config = qwen3_8b()

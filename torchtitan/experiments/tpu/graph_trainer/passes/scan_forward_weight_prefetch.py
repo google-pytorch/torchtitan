@@ -100,7 +100,13 @@ def _row_of(
     return squeezed
 
 
-def _prefetch_in_forward_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
+def _prefetch_in_forward_scan(
+    gm: fx.GraphModule,
+    scan: fx.Node,
+    *,
+    include_copy_views: bool = False,
+    min_1d_bytes: int = 0,
+) -> int:
     """Rewrites one forward scan; returns how many gathers became carries."""
     body_attr, init, xs, additional = scan.args[:4]
     body: fx.GraphModule = getattr(gm, body_attr.target)
@@ -141,12 +147,24 @@ def _prefetch_in_forward_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
             f"expected {n_init} carries + {n_xs} xs + {len(additional)} invariants"
         )
     stack_of = dict(zip(slices, xs))
-    parameter_rows = {s for s in slices if is_step_input(stack_of[s])}
+    parameter_rows = {
+        s
+        for s in slices
+        if is_step_input(stack_of[s], include_copy_views=include_copy_views)
+    }
     parameter_stacks = {
-        p for p, arg in zip(invariant, additional) if is_step_input(arg)
+        p
+        for p, arg in zip(invariant, additional)
+        if is_step_input(arg, include_copy_views=include_copy_views)
     }
 
-    weights, chains = find_weight_gathers(graph, parameter_rows, parameter_stacks)
+    weights, chains = find_weight_gathers(
+        graph,
+        parameter_rows,
+        parameter_stacks,
+        include_copy_views=include_copy_views,
+        min_1d_bytes=min_1d_bytes,
+    )
     if not weights:
         return 0
     read_rows = [
@@ -235,22 +253,32 @@ def _prefetch_in_forward_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
     )
     logger.info(
         "[scan_fwd_weight_prefetch] %s: %d weight gathers carried one step ahead"
-        " (%d stacks moved out of xs)",
+        " (%d stacks moved out of xs; include_copy_views=%s, min_1d_bytes=%d)",
         scan.name,
         len(weights),
         dropped,
+        include_copy_views,
+        min_1d_bytes,
     )
     return len(weights)
 
 
 def apply_scan_forward_weight_prefetch(
-    gm: fx.GraphModule, example_inputs=None
+    gm: fx.GraphModule,
+    example_inputs=None,
+    *,
+    include_copy_views: bool = False,
+    min_1d_bytes: int = 0,
 ) -> fx.GraphModule:
     """Carries each forward scan's weight gathers one step ahead.
 
     Args:
         gm: The traced step, modified in place.
         example_inputs: Unused; the pass-pipeline signature.
+        include_copy_views: Allow functionalized `*_copy` view ops in gather
+            chains (needed for `_fold_rows` and `gather_dim > 0` weights).
+        min_1d_bytes: When > 0, also prefetch 1-D weight gathers whose gathered
+            output is at least this many bytes (e.g. flattened router gate).
 
     Returns:
         ``gm``.
@@ -261,7 +289,15 @@ def apply_scan_forward_weight_prefetch(
     """
     del example_inputs
     scans = [n for n in gm.graph.nodes if _is_forward_scan(n)]
-    moved = sum(_prefetch_in_forward_scan(gm, scan) for scan in scans)
+    moved = sum(
+        _prefetch_in_forward_scan(
+            gm,
+            scan,
+            include_copy_views=include_copy_views,
+            min_1d_bytes=min_1d_bytes,
+        )
+        for scan in scans
+    )
     if not moved:
         raise ValueError(
             "compile.scan_forward_weight_prefetch found no forward scan with "

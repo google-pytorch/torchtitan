@@ -103,6 +103,16 @@ class CompiledGradNormUnitTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "optimizer_compile='in_graph'"):
       apply_tpu_graph_trainer_model_transforms(config)
 
+    for parallelism, message in cases:
+      with self.subTest(graph_trainer_parallelism=parallelism):
+        gt_config = qwen3_8b()
+        gt_config.compile.optimizer_compile = "eager"
+        gt_config.compile.compile_grad_norm = True
+        for field, value in parallelism.items():
+          setattr(gt_config.parallelism, field, value)
+        with self.assertRaisesRegex(ValueError, message):
+          apply_tpu_graph_trainer_model_transforms(gt_config)
+
 
 def _run_clip_parity(
     device: torch.device,

@@ -908,6 +908,16 @@ def apply_tpu_graph_trainer_model_transforms(
         "compile.compile_grad_norm cannot be combined with "
         "compile.optimizer_compile='in_graph'"
     )
+  if compile_config.compile_grad_norm and (
+      config.parallelism.expert_parallel_degree > 1
+      or config.parallelism.pipeline_parallel_degree > 1
+  ):
+    raise ValueError(
+        "compile.compile_grad_norm currently requires EP1 and PP1; pass"
+        " --compile.no-compile_grad_norm with"
+        " --parallelism.expert_parallel_degree > 1 or"
+        " --parallelism.pipeline_parallel_degree > 1"
+    )
   if compile_config.fsdp_barrier_policy != "none" and (
       compile_config.memory_policy in (None, "none")
       or not compile_config.enable_remat_barriers

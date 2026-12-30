@@ -689,6 +689,8 @@ class DualScMlirPassTest(unittest.TestCase):
       fsdp_group_sizes_auto = True
       layout_pin = "outer"
       layout_pin_min_bytes = 4096
+      fwd_ep_ag_mode = "alternate"
+      fwd_ep_rs_mode = "both"
 
     pin_cfg = _MOD.DualScPinConfig.from_config(_FakeConfig())
     self.assertEqual(pin_cfg.ep_group_size, 16)
@@ -703,8 +705,14 @@ class DualScMlirPassTest(unittest.TestCase):
     self.assertTrue(pin_cfg.fsdp_group_sizes_auto)
     self.assertEqual(pin_cfg.layout_pin, "outer")
     self.assertEqual(pin_cfg.layout_pin_min_bytes, 4096)
+    self.assertEqual(pin_cfg.fwd_ep_ag_mode, "alternate")
+    self.assertEqual(pin_cfg.fwd_ep_rs_mode, "both")
     with self.assertRaisesRegex(ValueError, "layout_pin"):
       _MOD.DualScPinConfig(layout_pin="inner")
+    with self.assertRaisesRegex(ValueError, "fwd_ep_ag_mode"):
+      _MOD.DualScPinConfig(fwd_ep_ag_mode="invalid")
+    with self.assertRaisesRegex(ValueError, "fwd_ep_rs_mode"):
+      _MOD.DualScPinConfig(fwd_ep_rs_mode="invalid")
 
   def test_resolve_da_rejects_partial_subgroup_without_full_partition(self):
     mlir = (
@@ -1265,6 +1273,385 @@ class DualScLayoutPinTest(unittest.TestCase):
             if "@LayoutConstraint" in ln
         )
       self.assertEqual(ours, jax_line)
+
+
+def _scan_fwd_bwd_mlir() -> str:
+  """Builds an MLIR module with top-level, forward-scan, and backward-scan ops.
+
+  - Top-level ``@main``: 1 EP all-gather.
+  - Forward ``stablehlo.while`` (``seq_idx = iter``): 4 bf16 EP AGs (with 1
+    skipped f32 EP AG between AG0 and AG1), 1 FSDP AG, and 4 bf16 EP RSs.
+  - Backward ``stablehlo.while`` (``seq_idx = (4 - 1) - iter``): 2 bf16 EP AGs
+    (simulating remat + grad AG), 1 FSDP AG, 2 bf16 EP RSs, plus a nested
+    forward-incrementing inner ``stablehlo.while`` containing 1 bf16 EP AG
+    (must inherit backward scan and stay on SC0).
+  """
+  ep_rg = _rg_attr([list(range(16))])
+  fsdp_rg = _rg_attr([list(range(8))])
+
+  def _rs(res, arg, handle, indent="        "):
+    return (
+        f'{indent}{res} = "stablehlo.reduce_scatter"({arg}) <{{'
+        f"channel_handle = #stablehlo.channel_handle<handle = {handle}, type = 1>, "
+        f"replica_groups = {ep_rg}, scatter_dimension = 0 : i64, "
+        f"use_global_device_ids}}> ({{\n"
+        f"{indent}^bb0(%a: tensor<bf16>, %b: tensor<bf16>):\n"
+        f"{indent}  %s = stablehlo.add %a, %b : tensor<bf16>\n"
+        f"{indent}  stablehlo.return %s : tensor<bf16>\n"
+        f"{indent}}}) : (tensor<1024x8x128xbf16>) -> tensor<64x8x128xbf16>\n"
+    )
+
+  return (
+      "module @test {\n"
+      "  func.func public @main("
+      "%x_ep: tensor<64x8x128xbf16>, "
+      "%x_fsdp: tensor<128x8x128xbf16>, "
+      "%x_f32: tensor<64x10xf32>"
+      ") -> tensor<64x8x128xbf16> {\n"
+      "    %c0 = stablehlo.constant dense<0> : tensor<i32>\n"
+      "    %c1 = stablehlo.constant dense<1> : tensor<i32>\n"
+      "    %c4 = stablehlo.constant dense<4> : tensor<i32>\n"
+      '    %top_ag = "stablehlo.all_gather"(%x_ep) <{'
+      "all_gather_dim = 0 : i64, "
+      "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, "
+      f"replica_groups = {ep_rg}, use_global_device_ids"
+      "}> : (tensor<64x8x128xbf16>) -> tensor<1024x8x128xbf16>\n"
+      "    %top_sl = stablehlo.slice %top_ag [0:64, 0:8, 0:128] : "
+      "(tensor<1024x8x128xbf16>) -> tensor<64x8x128xbf16>\n"
+      "    %fwd:2 = stablehlo.while(%i = %c0, %carry = %top_sl) : "
+      "tensor<i32>, tensor<64x8x128xbf16>\n"
+      "      cond {\n"
+      "        %cmp = stablehlo.compare LT, %i, %c4 : "
+      "(tensor<i32>, tensor<i32>) -> tensor<i1>\n"
+      "        stablehlo.return %cmp : tensor<i1>\n"
+      "      } do {\n"
+      "        %next = stablehlo.add %i, %c1 : tensor<i32>\n"
+      '        %f_ag0 = "stablehlo.all_gather"(%carry) <{'
+      "all_gather_dim = 0 : i64, "
+      "channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>, "
+      f"replica_groups = {ep_rg}, use_global_device_ids"
+      "}> : (tensor<64x8x128xbf16>) -> tensor<1024x8x128xbf16>\n"
+      '        %f_f32 = "stablehlo.all_gather"(%x_f32) <{'
+      "all_gather_dim = 0 : i64, "
+      "channel_handle = #stablehlo.channel_handle<handle = 3, type = 1>, "
+      f"replica_groups = {ep_rg}, use_global_device_ids"
+      "}> : (tensor<64x10xf32>) -> tensor<1024x10xf32>\n"
+      '        %f_ag1 = "stablehlo.all_gather"(%carry) <{'
+      "all_gather_dim = 0 : i64, "
+      "channel_handle = #stablehlo.channel_handle<handle = 4, type = 1>, "
+      f"replica_groups = {ep_rg}, use_global_device_ids"
+      "}> : (tensor<64x8x128xbf16>) -> tensor<1024x8x128xbf16>\n"
+      '        %f_ag2 = "stablehlo.all_gather"(%carry) <{'
+      "all_gather_dim = 0 : i64, "
+      "channel_handle = #stablehlo.channel_handle<handle = 5, type = 1>, "
+      f"replica_groups = {ep_rg}, use_global_device_ids"
+      "}> : (tensor<64x8x128xbf16>) -> tensor<1024x8x128xbf16>\n"
+      '        %f_ag3 = "stablehlo.all_gather"(%carry) <{'
+      "all_gather_dim = 0 : i64, "
+      "channel_handle = #stablehlo.channel_handle<handle = 6, type = 1>, "
+      f"replica_groups = {ep_rg}, use_global_device_ids"
+      "}> : (tensor<64x8x128xbf16>) -> tensor<1024x8x128xbf16>\n"
+      '        %f_fsdp = "stablehlo.all_gather"(%x_fsdp) <{'
+      "all_gather_dim = 0 : i64, "
+      "channel_handle = #stablehlo.channel_handle<handle = 7, type = 1>, "
+      f"replica_groups = {fsdp_rg}, use_global_device_ids"
+      "}> : (tensor<128x8x128xbf16>) -> tensor<1024x8x128xbf16>\n"
+      + _rs("%f_rs0", "%f_ag0", 8)
+      + _rs("%f_rs1", "%f_ag1", 9)
+      + _rs("%f_rs2", "%f_ag2", 10)
+      + _rs("%f_rs3", "%f_ag3", 11)
+      + "        %f_t0 = stablehlo.add %f_rs0, %f_rs1 : tensor<64x8x128xbf16>\n"
+      "        %f_t1 = stablehlo.add %f_rs2, %f_rs3 : tensor<64x8x128xbf16>\n"
+      "        %f_out = stablehlo.add %f_t0, %f_t1 : tensor<64x8x128xbf16>\n"
+      "        stablehlo.return %next, %f_out : tensor<i32>, tensor<64x8x128xbf16>\n"
+      "      }\n"
+      "    %bwd:2 = stablehlo.while(%i = %c0, %carry = %fwd#1) : "
+      "tensor<i32>, tensor<64x8x128xbf16>\n"
+      "      cond {\n"
+      "        %cmp = stablehlo.compare LT, %i, %c4 : "
+      "(tensor<i32>, tensor<i32>) -> tensor<i1>\n"
+      "        stablehlo.return %cmp : tensor<i1>\n"
+      "      } do {\n"
+      "        %c3 = stablehlo.subtract %c4, %c1 : tensor<i32>\n"
+      "        %rev_idx = stablehlo.subtract %c3, %i : tensor<i32>\n"
+      "        %next = stablehlo.add %i, %c1 : tensor<i32>\n"
+      '        %b_ag0 = "stablehlo.all_gather"(%carry) <{'
+      "all_gather_dim = 0 : i64, "
+      "channel_handle = #stablehlo.channel_handle<handle = 12, type = 1>, "
+      f"replica_groups = {ep_rg}, use_global_device_ids"
+      "}> : (tensor<64x8x128xbf16>) -> tensor<1024x8x128xbf16>\n"
+      '        %b_ag1 = "stablehlo.all_gather"(%carry) <{'
+      "all_gather_dim = 0 : i64, "
+      "channel_handle = #stablehlo.channel_handle<handle = 13, type = 1>, "
+      f"replica_groups = {ep_rg}, use_global_device_ids"
+      "}> : (tensor<64x8x128xbf16>) -> tensor<1024x8x128xbf16>\n"
+      '        %b_fsdp = "stablehlo.all_gather"(%x_fsdp) <{'
+      "all_gather_dim = 0 : i64, "
+      "channel_handle = #stablehlo.channel_handle<handle = 14, type = 1>, "
+      f"replica_groups = {fsdp_rg}, use_global_device_ids"
+      "}> : (tensor<128x8x128xbf16>) -> tensor<1024x8x128xbf16>\n"
+      + _rs("%b_rs0", "%b_ag0", 15)
+      + _rs("%b_rs1", "%b_ag1", 16)
+      + "        %inner:2 = stablehlo.while(%j = %c0, %ic = %b_rs0) : "
+      "tensor<i32>, tensor<64x8x128xbf16>\n"
+      "          cond {\n"
+      "            %icmp = stablehlo.compare LT, %j, %c4 : "
+      "(tensor<i32>, tensor<i32>) -> tensor<i1>\n"
+      "            stablehlo.return %icmp : tensor<i1>\n"
+      "          } do {\n"
+      "            %jn = stablehlo.add %j, %c1 : tensor<i32>\n"
+      '            %in_ag = "stablehlo.all_gather"(%ic) <{'
+      "all_gather_dim = 0 : i64, "
+      "channel_handle = #stablehlo.channel_handle<handle = 17, type = 1>, "
+      f"replica_groups = {ep_rg}, use_global_device_ids"
+      "}> : (tensor<64x8x128xbf16>) -> tensor<1024x8x128xbf16>\n"
+      "            %in_sl = stablehlo.slice %in_ag [0:64, 0:8, 0:128] : "
+      "(tensor<1024x8x128xbf16>) -> tensor<64x8x128xbf16>\n"
+      "            stablehlo.return %jn, %in_sl : tensor<i32>, tensor<64x8x128xbf16>\n"
+      "          }\n"
+      "        %b_out = stablehlo.add %inner#1, %b_rs1 : tensor<64x8x128xbf16>\n"
+      "        stablehlo.return %next, %b_out : tensor<i32>, tensor<64x8x128xbf16>\n"
+      "      }\n"
+      "    return %bwd#1 : tensor<64x8x128xbf16>\n"
+      "  }\n"
+      "}\n"
+  )
+
+
+def _call_core_configs_in_block(ir, block) -> list[tuple[str, list[int], bool]]:
+  """Returns ``[(callee, core_ids, core_id_mutability), ...]`` in ``block``."""
+  out = []
+  for op in block.operations:
+    op = op.operation
+    if op.name != "func.call":
+      continue
+    callee = ir.FlatSymbolRefAttr(op.attributes["callee"]).value
+    fe = ir.DictAttr(op.attributes["mhlo.frontend_attributes"])
+    bcfg = json.loads(ir.StringAttr(fe["backend_config"]).value)
+    sc = bcfg["sparse_core_config"]
+    out.append((callee, sc["core_ids"], sc["core_id_mutability"]))
+  return out
+
+
+class DualScFwdEpRebalanceTest(unittest.TestCase):
+
+  def _run(self, ag_mode: str = "sc0", rs_mode: str = "sc0", **extra):
+    cfg = _MOD.DualScPinConfig(
+        ep_group_size=16,
+        fsdp_group_sizes=frozenset({8}),
+        min_bytes=1024,
+        fwd_ep_ag_mode=ag_mode,
+        fwd_ep_rs_mode=rs_mode,
+        **extra,
+    )
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        _scan_fwd_bwd_mlir(), config=cfg
+    )
+    ir, func, ctx, module = _parse_and_verify(rewritten)
+    with ctx:
+      main = _funcs_by_name(ir, func, module)["main"]
+      whiles = [
+          op.operation
+          for op in main.entry_block.operations
+          if op.operation.name == "stablehlo.while"
+      ]
+      self.assertEqual(len(whiles), 2)
+      top_calls = _call_core_configs_in_block(ir, main.entry_block)
+      fwd_calls = _call_core_configs_in_block(ir, whiles[0].regions[1].blocks[0])
+      bwd_block = whiles[1].regions[1].blocks[0]
+      bwd_calls = _call_core_configs_in_block(ir, bwd_block)
+      nested_whiles = [
+          op.operation
+          for op in bwd_block.operations
+          if op.operation.name == "stablehlo.while"
+      ]
+      self.assertEqual(len(nested_whiles), 1)
+      bwd_nested_calls = _call_core_configs_in_block(
+          ir, nested_whiles[0].regions[1].blocks[0]
+      )
+    return rewritten, stats, top_calls, fwd_calls, bwd_calls, bwd_nested_calls
+
+  def _assert_non_fwd_untouched(self, top_calls, bwd_calls, bwd_nested_calls):
+    self.assertEqual([c[1] for c in top_calls], [[0]])
+    # bwd: 2 EP AG -> SC0, 1 FSDP AG -> SC1, 2 EP RS -> SC0.
+    self.assertEqual([c[1] for c in bwd_calls], [[0], [0], [1], [0], [0]])
+    # Nested forward-incrementing loop inside bwd must inherit bwd -> SC0.
+    self.assertEqual([c[1] for c in bwd_nested_calls], [[0]])
+
+  def test_sc0_default_keeps_everything_on_sc0(self):
+    rewritten, stats, top_calls, fwd_calls, bwd_calls, bwd_nested = self._run()
+    self.assertFalse(any(k.startswith("fwd_ep_") for k in stats))
+    self.assertNotIn("sc01_ag", stats)
+    self.assertNotIn("sc01_rs", stats)
+    # fwd: 4 EP AG -> SC0, 1 FSDP AG -> SC1, 4 EP RS -> SC0.
+    self.assertEqual(
+        [c[1] for c in fwd_calls],
+        [[0], [0], [0], [0], [1], [0], [0], [0], [0]],
+    )
+    self._assert_non_fwd_untouched(top_calls, bwd_calls, bwd_nested)
+    self.assertEqual(
+        rewritten,
+        _MOD.rewrite_mlir_dual_sc_collectives(
+            _scan_fwd_bwd_mlir(),
+            config=_MOD.DualScPinConfig(
+                ep_group_size=16, fsdp_group_sizes=frozenset({8}), min_bytes=1024
+            ),
+        )[0],
+    )
+
+  def test_fwd_ep_ag_modes(self):
+    cases = (
+        ("alternate", [[0], [1], [0], [1]], (2, 2, 0)),
+        ("alternate_even", [[1], [0], [1], [0]], (2, 2, 0)),
+        ("sc1", [[1], [1], [1], [1]], (0, 4, 0)),
+        ("both", [[0, 1], [0, 1], [0, 1], [0, 1]], (0, 0, 4)),
+    )
+    for mode, expected_ags, expected_counts in cases:
+      with self.subTest(mode=mode):
+        _, stats, top_calls, fwd_calls, bwd_calls, bwd_nested = self._run(
+            ag_mode=mode
+        )
+        # First 4 fwd calls are EP AGs (skipped f32 AG must not shift parity);
+        # 5th is FSDP AG ([1]); last 4 are EP RSs ([0]).
+        self.assertEqual([c[1] for c in fwd_calls[:4]], expected_ags)
+        self.assertEqual([c[1] for c in fwd_calls[4:]], [[1], [0], [0], [0], [0]])
+        self.assertTrue(all(not c[2] for c in fwd_calls))
+        self.assertEqual(
+            (
+                stats["fwd_ep_ag_sc0"],
+                stats["fwd_ep_ag_sc1"],
+                stats["fwd_ep_ag_sc01"],
+            ),
+            expected_counts,
+        )
+        self._assert_non_fwd_untouched(top_calls, bwd_calls, bwd_nested)
+
+  def test_fwd_ep_rs_modes_and_combined(self):
+    cases = (
+        ("alternate", [[0], [1], [0], [1]], (2, 2, 0)),
+        ("alternate_even", [[1], [0], [1], [0]], (2, 2, 0)),
+        ("sc1", [[1], [1], [1], [1]], (0, 4, 0)),
+        ("both", [[0, 1], [0, 1], [0, 1], [0, 1]], (0, 0, 4)),
+    )
+    for mode, expected_rss, expected_counts in cases:
+      with self.subTest(rs_mode=mode):
+        _, stats, top_calls, fwd_calls, bwd_calls, bwd_nested = self._run(
+            rs_mode=mode
+        )
+        self.assertEqual([c[1] for c in fwd_calls[:5]], [[0], [0], [0], [0], [1]])
+        self.assertEqual([c[1] for c in fwd_calls[5:]], expected_rss)
+        self.assertEqual(
+            (
+                stats["fwd_ep_rs_sc0"],
+                stats["fwd_ep_rs_sc1"],
+                stats["fwd_ep_rs_sc01"],
+            ),
+            expected_counts,
+        )
+        self._assert_non_fwd_untouched(top_calls, bwd_calls, bwd_nested)
+
+    # Combined AG alternate + RS both with outer layout pinning.
+    rewritten, stats, top_calls, fwd_calls, bwd_calls, bwd_nested = self._run(
+        ag_mode="alternate",
+        rs_mode="both",
+        layout_pin="outer",
+        layout_pin_min_bytes=1024,
+    )
+    self.assertEqual([c[1] for c in fwd_calls[:4]], [[0], [1], [0], [1]])
+    self.assertEqual([c[1] for c in fwd_calls[5:]], [[0, 1]] * 4)
+    self.assertTrue(all(c[0].startswith("tt_sc01_rs_") for c in fwd_calls[5:]))
+    self.assertEqual(stats["sc01_rs"], 4)
+    self.assertEqual(stats["layout_pinned"], 16)
+    self.assertEqual(rewritten.count("@LayoutConstraint("), 32)
+    self._assert_non_fwd_untouched(top_calls, bwd_calls, bwd_nested)
+
+  def test_env_var_fallback_and_precedence(self):
+    class _Cfg:
+      ep_group_size = 16
+      fsdp_group_sizes = (8,)
+      fsdp_group_sizes_auto = False
+      min_bytes = 1024
+      only_bf16 = True
+      pin_ops = ("ag", "rs")
+      offload_small_ep_rs = False
+      layout_pin = "off"
+      layout_pin_min_bytes = 2048
+      fwd_ep_ag_mode = "sc0"
+      fwd_ep_rs_mode = "sc0"
+
+    with mock.patch.dict(
+        "os.environ",
+        {
+            "TT_DUAL_SC_FWD_EP_AG_MODE": "alternate",
+            "TT_DUAL_SC_FWD_EP_RS_MODE": "both",
+        },
+        clear=False,
+    ):
+      resolved = _MOD.DualScPinConfig.from_config(_Cfg())
+      self.assertEqual(resolved.fwd_ep_ag_mode, "alternate")
+      self.assertEqual(resolved.fwd_ep_rs_mode, "both")
+
+      # Explicit non-default config wins over env var.
+      explicit = _Cfg()
+      explicit.fwd_ep_ag_mode = "alternate_even"
+      resolved_explicit = _MOD.DualScPinConfig.from_config(explicit)
+      self.assertEqual(resolved_explicit.fwd_ep_ag_mode, "alternate_even")
+      self.assertEqual(resolved_explicit.fwd_ep_rs_mode, "both")
+
+    with mock.patch.dict(
+        "os.environ", {"TT_DUAL_SC_FWD_EP_AG_MODE": "bogus"}, clear=False
+    ):
+      with self.assertRaisesRegex(ValueError, "fwd_ep_ag_mode"):
+        _MOD.DualScPinConfig.from_config(_Cfg())
+
+  def test_forward_only_both_mode_rewrites_module(self):
+    ep_rg = _rg_attr([list(range(16))])
+    fwd_only = (
+        "module @test {\n"
+        "  func.func public @main(%x: tensor<64x1024xbf16>) -> tensor<64x1024xbf16> {\n"
+        "    %c0 = stablehlo.constant dense<0> : tensor<i32>\n"
+        "    %c1 = stablehlo.constant dense<1> : tensor<i32>\n"
+        "    %c4 = stablehlo.constant dense<4> : tensor<i32>\n"
+        "    %fwd:2 = stablehlo.while(%i = %c0, %carry = %x) : "
+        "tensor<i32>, tensor<64x1024xbf16>\n"
+        "      cond {\n"
+        "        %cmp = stablehlo.compare LT, %i, %c4 : "
+        "(tensor<i32>, tensor<i32>) -> tensor<i1>\n"
+        "        stablehlo.return %cmp : tensor<i1>\n"
+        "      } do {\n"
+        "        %next = stablehlo.add %i, %c1 : tensor<i32>\n"
+        '        %ag = "stablehlo.all_gather"(%carry) <{'
+        "all_gather_dim = 0 : i64, "
+        "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, "
+        f"replica_groups = {ep_rg}, use_global_device_ids"
+        "}> : (tensor<64x1024xbf16>) -> tensor<1024x1024xbf16>\n"
+        '        %rs = "stablehlo.reduce_scatter"(%ag) <{'
+        "channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>, "
+        f"replica_groups = {ep_rg}, scatter_dimension = 0 : i64, "
+        "use_global_device_ids}> ({\n"
+        "        ^bb0(%a: tensor<bf16>, %b: tensor<bf16>):\n"
+        "          %s = stablehlo.add %a, %b : tensor<bf16>\n"
+        "          stablehlo.return %s : tensor<bf16>\n"
+        "        }) : (tensor<1024x1024xbf16>) -> tensor<64x1024xbf16>\n"
+        "        stablehlo.return %next, %rs : tensor<i32>, tensor<64x1024xbf16>\n"
+        "      }\n"
+        "    return %fwd#1 : tensor<64x1024xbf16>\n"
+        "  }\n"
+        "}\n"
+    )
+    cfg = _MOD.DualScPinConfig(
+        ep_group_size=16,
+        min_bytes=1024,
+        fwd_ep_ag_mode="both",
+        fwd_ep_rs_mode="both",
+    )
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        fwd_only, config=cfg
+    )
+    self.assertNotEqual(rewritten, fwd_only)
+    self.assertEqual((stats["sc01_ag"], stats["sc01_rs"]), (1, 1))
+    self.assertEqual(_MOD._total_pinned(stats), 2)
+    _parse_and_verify(rewritten)
 
 
 if __name__ == "__main__":

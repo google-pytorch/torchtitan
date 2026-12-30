@@ -54,6 +54,7 @@ BackwardPartitionMode = Literal["none", "by_layer", "fsdp_pipeline"]
 PipelinedCollective = Literal["ag", "rs"]
 DualScPinOp = Literal["ag", "rs", "ep_rs", "efsdp_rs"]
 DualScLayoutPin = Literal["off", "outer", "both"]
+DualScFwdEpMode = Literal["sc0", "sc1", "alternate", "alternate_even", "both"]
 # This extends TPUTrainer's optimizer_compile modes with joint-graph execution.
 TpuGraphTrainerOptimizerCompileMode = Literal[
     "eager", "separate_graph", "in_graph"
@@ -124,6 +125,24 @@ class DualSparseCoreConfig:
   layout_pin: DualScLayoutPin = "off"
   # Minimum tensor byte size (max of input/output) for ``layout_pin``.
   layout_pin_min_bytes: int = 2 * 1024 * 1024
+  # How to route Expert-Parallelism ``stablehlo.all_gather`` ops inside forward
+  # scan ``stablehlo.while`` bodies across TPU v7x's two SparseCores while
+  # leaving backward scan EP collectives pinned to ``SC0``:
+  # - ``"sc0"`` (default): pin all forward EP all-gathers to SC0 (existing
+  #   behavior). When left at ``"sc0"``, also honors the env var
+  #   ``TT_DUAL_SC_FWD_EP_AG_MODE``.
+  # - ``"alternate"``: even-indexed -> SC0, odd-indexed -> SC1 per forward scan
+  #   loop (moves MB1 token all-gathers to SC1 while MB0 stays on SC0).
+  # - ``"alternate_even"``: even-indexed -> SC1, odd-indexed -> SC0 per forward
+  #   scan loop.
+  # - ``"sc1"``: pin all forward EP all-gathers to SC1.
+  # - ``"both"``: run each forward EP all-gather across both SparseCores
+  #   (``core_ids: [0, 1]``, ``core_id_mutability: false``).
+  fwd_ep_ag_mode: DualScFwdEpMode = "sc0"
+  # Same as ``fwd_ep_ag_mode``, for forward scan EP ``stablehlo.reduce_scatter``
+  # (combine) ops. When left at ``"sc0"``, also honors
+  # ``TT_DUAL_SC_FWD_EP_RS_MODE``.
+  fwd_ep_rs_mode: DualScFwdEpMode = "sc0"
 
 
 @dataclass(kw_only=True, slots=True)
@@ -491,6 +510,19 @@ def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:
     raise ValueError(
         "compile.dual_sc_collectives.layout_pin_min_bytes must be >= 0, got "
         f"{dual_sc.layout_pin_min_bytes}"
+    )
+  valid_fwd_ep_modes = ("sc0", "sc1", "alternate", "alternate_even", "both")
+  if dual_sc.fwd_ep_ag_mode not in valid_fwd_ep_modes:
+    raise ValueError(
+        "Unknown compile.dual_sc_collectives.fwd_ep_ag_mode "
+        f"{dual_sc.fwd_ep_ag_mode!r}; expected one of "
+        f"{list(valid_fwd_ep_modes)}"
+    )
+  if dual_sc.fwd_ep_rs_mode not in valid_fwd_ep_modes:
+    raise ValueError(
+        "Unknown compile.dual_sc_collectives.fwd_ep_rs_mode "
+        f"{dual_sc.fwd_ep_rs_mode!r}; expected one of "
+        f"{list(valid_fwd_ep_modes)}"
     )
   if not dual_sc.enabled:
     return

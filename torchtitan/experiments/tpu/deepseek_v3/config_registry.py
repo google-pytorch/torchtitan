@@ -1807,8 +1807,10 @@ def _enable_v32_absorbed_cp(
     enable_kl: bool = True,
     index_share_block_size: int = 1,
     save_output_fp8: bool = False,
+    save_output_bf16: bool = False,
     sparse_mla_qb: int | None = None,
     cp_headtail_stripes: int = 1,
+    aligned_split_bwd: bool = False,
 ) -> TpuGraphTrainer.Config:
   """Configures DeepSeek-V3.2 Absorbed SparseMLA + head-tail CP."""
   from torchtitan.experiments.tpu.deepseek_v32 import IndexerLoss  # pylint: disable=g-import-not-at-top
@@ -1831,20 +1833,22 @@ def _enable_v32_absorbed_cp(
       indexer_loss=indexer_loss,
       index_share_block_size=index_share_block_size,
       save_output_fp8=save_output_fp8,
+      save_output_bf16=save_output_bf16,
       sparse_mla_qb=sparse_mla_qb,
+      aligned_split_bwd=aligned_split_bwd,
   )
   for _, rope, _, _ in model_config.traverse(CosSinRoPE.Config):
     rope.max_context_length = max(rope.max_context_length, seq_len)
-  if save_output_fp8:
+  if save_output_fp8 or save_output_bf16:
     config.compile.memory_policy = "tpu_selective_and_offload"
     config.compile.save_regions = (
         ATTENTION_INDEXER_MASK,
         ATTENTION_INNER_ATTENTION,
     )
     if config.compile.use_scan_layers:
-      # Threshold at 2 GiB so 58L MoE o_q (29 GiB) and Exact topk_indices
-      # (14.5 GiB) offload to host while 3L dense (1.5 GiB) + small o_scale/lse
-      # (0.93 GiB each) stay in HBM.
+      # Threshold at 2 GiB so 58L MoE saved attention output (14.5-29 GiB) and
+      # Exact topk_indices (14.5 GiB) offload to host while 3L dense + small
+      # lse/scale stay in HBM.
       config.compile.scan_offload_min_bytes = 2 * 1024**3
       config.compile.scan_offload = (
           ("layer_input", ATTENTION_INNER_ATTENTION, ATTENTION_INDEXER_MASK)
@@ -2194,8 +2198,22 @@ def _with_v32_absorbed_ep_scan_bf16_stack(
     index_share_block_size: int = 1,
     cp_headtail_stripes: int = 1,
     enable_kl: bool = True,
+    save_output_bf16: bool = True,
+    aligned_split_bwd: bool | None = None,
 ) -> TpuGraphTrainer.Config:
-  """Pure BF16+FP32 Scan+EP+CP Absorbed SparseMLA stack (zero FP8 anywhere)."""
+  """Pure BF16+FP32 Scan+EP+CP Absorbed SparseMLA stack (zero FP8 anywhere).
+
+  Defaults to zero-remat fused ``w_uv`` with BF16 saved output
+  (``save_output_bf16=True``), lossless ``aligned_split_bwd=True`` on Exact
+  (``index_share_block_size == 1``), 4x8x8 ``(32, 16)`` torus topology mesh
+  when ``num_ranks == 512``, Dual-SC ``ep_rs`` pinning, SparseCore AllReduce
+  offload, and pipelined host-memory transfers.
+  """
+  eff_aligned_split = (
+      (index_share_block_size == 1)
+      if aligned_split_bwd is None
+      else aligned_split_bwd
+  )
   cfg = _make_v32_bf16_ep_scan_base(
       num_ranks=num_ranks,
       seqs_per_dp_rank=seqs_per_dp_rank,
@@ -2213,20 +2231,35 @@ def _with_v32_absorbed_ep_scan_bf16_stack(
       enable_kl=enable_kl,
       index_share_block_size=index_share_block_size,
       save_output_fp8=False,
+      save_output_bf16=save_output_bf16,
       cp_headtail_stripes=cp_headtail_stripes,
+      aligned_split_bwd=eff_aligned_split,
   )
-  # Pure BF16 Absorbed: remat sparse_mla_fwd instead of saving 61L BF16 O_latent.
-  cfg.compile.memory_policy = "tpu_selective_and_offload"
-  cfg.compile.save_regions = (ATTENTION_INDEXER_MASK,)
-  cfg.compile.scan_offload = (
-      ("layer_input", ATTENTION_INDEXER_MASK)
-      if index_share_block_size == 1 and seq_len >= 32768
-      else ("layer_input",)
-  )
-  cfg.compile.scan_offload_min_bytes = 2 * 1024**3
+  if num_ranks == 512 and cp_degree == 8 and ep_degree == 16:
+    cfg.parallelism.tpu_topo_mesh_shape = (32, 16)
+  if cfg.compile.dual_sc_collectives.enabled:
+    cfg.compile.dual_sc_collectives.pin_ops = ("ag", "ep_rs", "efsdp_rs")
+  # Leave #483/#484/#486 (weight prefetch / drop pipeline ties) at their False
+  # defaults on 32K/128K long context: 61L 4x8x8 A/B showed enabling them
+  # together added +0.9-2.7 GiB HBM and regressed throughput by -0.3% to -4.0%
+  # across 32K/128K (worst on 128K BS8: 1,777 vs 1,852 tok/s/chip).
+  if not save_output_bf16:
+    # Fallback remat path: recompute sparse_mla_fwd instead of saving O_latent.
+    cfg.compile.memory_policy = "tpu_selective_and_offload"
+    cfg.compile.save_regions = (ATTENTION_INDEXER_MASK,)
+    cfg.compile.scan_offload = (
+        ("layer_input", ATTENTION_INDEXER_MASK)
+        if index_share_block_size == 1 and seq_len >= 32768
+        else ("layer_input",)
+    )
+    cfg.compile.scan_offload_min_bytes = 2 * 1024**3
   cfg.libtpu_init_flags = tpu_flags.merge_flags(
       cfg.libtpu_init_flags,
-      {"xla_tpu_pipeline_memory_host_transfers": False},
+      {
+          "xla_tpu_pipeline_memory_host_transfers": True,
+          "xla_tpu_enable_sparse_core_collective_offload_all_reduce": True,
+          "xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes": 256,
+      },
   )
   return cfg
 

@@ -203,6 +203,67 @@ def delta_from_fp8_output_bshd(
   )
 
 
+def delta_from_bf16_output_bshd(
+    o_bf16_flat: jax.Array,
+    do_bshd_flat: jax.Array,
+    *,
+    h: int,
+    d_v: int,
+    use_pallas: bool = False,
+    interpret: bool = False,
+) -> jax.Array:
+  """Computes ``sum_d(dO * O)`` in FP32 from saved BF16 ``O``.
+
+  When ``use_pallas=True`` and shapes align with TPU Mosaic tiles
+  (``h % 128 == 0``, ``d_v % 128 == 0``, ``bt % 32 == 0``), streams
+  ``(o_bf16_flat, do_bshd_flat)`` through VMEM in 32-token blocks with
+  0 MiB temp HBM; otherwise falls back to standard FP32 materialization.
+  """
+  bt = math.prod(o_bf16_flat.shape[:-1])
+  if (
+      use_pallas
+      and h % 128 == 0
+      and d_v % 128 == 0
+      and bt >= 32
+      and bt % 32 == 0
+  ):
+    max_block_bt = 32 if (h * d_v) >= 16384 else 64
+    block_bt = max_block_bt
+    while block_bt > 32 and (bt % block_bt != 0):
+      block_bt //= 2
+    if bt % block_bt == 0:
+      o2 = o_bf16_flat.reshape(bt, h * d_v).astype(jnp.bfloat16)
+      do2 = do_bshd_flat.reshape(bt, h * d_v).astype(jnp.bfloat16)
+
+      def _delta_bf16_kern(o_ref, do_ref, out_ref):
+        o_f32 = o_ref[...].reshape(block_bt, h, d_v).astype(jnp.float32)
+        d_f32 = do_ref[...].reshape(block_bt, h, d_v).astype(jnp.float32)
+        out_ref[...] = jnp.sum(d_f32 * o_f32, axis=-1)
+
+      out2 = pl.pallas_call(
+          _delta_bf16_kern,
+          out_shape=jax.ShapeDtypeStruct((bt, h), jnp.float32),
+          grid=(bt // block_bt,),
+          in_specs=[
+              pl.BlockSpec((block_bt, h * d_v), lambda i: (i, 0)),
+              pl.BlockSpec((block_bt, h * d_v), lambda i: (i, 0)),
+          ],
+          out_specs=pl.BlockSpec((block_bt, h), lambda i: (i, 0)),
+          compiler_params=pltpu.CompilerParams(
+              dimension_semantics=("parallel",)
+          ),
+          interpret=interpret,
+          name="delta_from_bf16_output_bshd",
+      )(o2, do2)
+      return out2.reshape(o_bf16_flat.shape[:-1] + (h,))
+
+  o_h = o_bf16_flat.reshape(*o_bf16_flat.shape[:-1], h, d_v).astype(jnp.float32)
+  do_h = do_bshd_flat.reshape(*do_bshd_flat.shape[:-1], h, d_v).astype(
+      jnp.float32
+  )
+  return jnp.sum(o_h * do_h, axis=-1)
+
+
 def select_sparse_mla_config(
     seq_len: int,
     n_heads: int,
@@ -256,9 +317,13 @@ def _resolve_num_chunks(
     for_bwd: bool = True,
     d_idx: int = 0,
     max_unique_keys: int | None = None,
+    aligned_split: bool = False,
 ) -> int:
   nb = t_len // qb
-  _, w_pad = fwd_k.packed_row_width(d_nope, d_rope + d_idx)
+  if aligned_split and d_rope > 0:
+    _, w_pad = fwd_k.aligned_split_row_width(d_nope, d_rope, d_idx)
+  else:
+    _, w_pad = fwd_k.packed_row_width(d_nope, d_rope + d_idx)
   if for_bwd:
     dlw = vjp_k.dl_row_width(d_nope, d_rope)
     row_bytes = max(dlw * 4, w_pad * 4)
@@ -439,6 +504,7 @@ def sparse_mla_absorbed_bwd_jax(
     seg: int,
     *,
     topk_is_sorted: bool = True,
+    aligned_split_bwd: bool = False,
     use_sparse_core: bool | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
@@ -462,6 +528,7 @@ def sparse_mla_absorbed_bwd_jax(
         d_rope,
         for_bwd=True,
         max_unique_keys=s,
+        aligned_split=aligned_split_bwd,
     )
     scatter_key_tile = min(2048, fwd_k.align_up(s_flat, 128))
     dqn, dqr, dckv, dkr, _ = vjp_k.sparse_mla_bwd_single(
@@ -484,6 +551,7 @@ def sparse_mla_absorbed_bwd_jax(
             t_flat, use_sparse_core=use_sparse_core, interpret=interpret
         ),
         use_sparse_core=use_sparse_core,
+        aligned_split_bwd=aligned_split_bwd,
         max_unique_keys=s,
         interpret=interpret,
     )
@@ -496,7 +564,15 @@ def sparse_mla_absorbed_bwd_jax(
     )
 
   num_chunks = _resolve_num_chunks(
-      t, s, qb, k_top, seg, d_nope, d_rope, for_bwd=True
+      t,
+      s,
+      qb,
+      k_top,
+      seg,
+      d_nope,
+      d_rope,
+      for_bwd=True,
+      aligned_split=aligned_split_bwd,
   )
   use_sc = (
       fwd_k.has_sparse_core() if use_sparse_core is None else use_sparse_core
@@ -528,6 +604,7 @@ def sparse_mla_absorbed_bwd_jax(
         use_bitonic_meta=use_bitonic,
         use_sc_compact=sc_compact_b1,
         use_sparse_core=use_sparse_core,
+        aligned_split_bwd=aligned_split_bwd,
         meta=meta_i,
         interpret=interpret,
     )
@@ -708,6 +785,7 @@ def _run_joint_kl_bwd_seq(
     use_sparse_core: bool | None,
     use_bitonic: bool,
     max_unique_keys: int | None,
+    aligned_split_bwd: bool = False,
     precomputed_metas: tuple[Any, ...] | None = None,
     interpret: bool,
 ) -> tuple[
@@ -799,6 +877,7 @@ def _run_joint_kl_bwd_seq(
         subt_bwd=subt_bwd,
         scatter_key_tile=scatter_key_tile,
         use_sparse_core=use_sparse_core,
+        aligned_split_bwd=aligned_split_bwd,
         meta=tm_wrap,
         interpret=interpret,
     )
@@ -837,7 +916,11 @@ def _run_joint_kl_bwd_seq(
 
   q_idx_qm = qi_i.reshape(nb, qb * h_idx, d_idx)
   w_idx_qm = wi_i.astype(jnp.float32).reshape(nb, qb * h_idx, 1)
-  packed_joint = fwd_k.pack_latent_with_indexer_padded(ckv_i, kr_i, ki_i)
+  use_aligned_split = bool(aligned_split_bwd and d_rope > 0)
+  if use_aligned_split:
+    packed_joint = fwd_k.pack_aligned_split_padded(ckv_i, kr_i, ki_i)
+  else:
+    packed_joint = fwd_k.pack_latent_with_indexer_padded(ckv_i, kr_i, ki_i)
   load_slots_mla = vjp_k.default_scatter_load_slots(
       dlw, key_tile=scatter_key_tile, rows_per_desc=16
   )
@@ -896,6 +979,7 @@ def _run_joint_kl_bwd_seq(
         prev=prev_all,
         dep=dq_tok,
         pass_staged=stage_slots,
+        aligned_split=use_aligned_split,
         interpret=interpret,
     )
     if stage_slots:
@@ -986,6 +1070,7 @@ def sparse_mla_absorbed_joint_kl_bwd_jax(
     seg: int,
     *,
     topk_is_sorted: bool = True,
+    aligned_split_bwd: bool = False,
     use_sparse_core: bool | None = None,
     interpret: bool = False,
 ) -> tuple[
@@ -1028,6 +1113,7 @@ def sparse_mla_absorbed_joint_kl_bwd_jax(
         for_bwd=True,
         d_idx=d_idx if use_fused_w else 0,
         max_unique_keys=s,
+        aligned_split=aligned_split_bwd,
     )
     dqn, dqr, dckv, dkr, dqi, dki, dwi = _run_joint_kl_bwd_seq(
         q_nope.reshape(t_flat, h, d_nope),
@@ -1052,6 +1138,7 @@ def sparse_mla_absorbed_joint_kl_bwd_jax(
         use_sparse_core=use_sparse_core,
         use_bitonic=use_bitonic,
         max_unique_keys=s,
+        aligned_split_bwd=aligned_split_bwd,
         interpret=interpret,
     )
     return (
@@ -1074,6 +1161,7 @@ def sparse_mla_absorbed_joint_kl_bwd_jax(
       d_rope,
       for_bwd=True,
       d_idx=d_idx if use_fused_w else 0,
+      aligned_split=aligned_split_bwd,
   )
 
   def _run_one(
@@ -1114,6 +1202,7 @@ def sparse_mla_absorbed_joint_kl_bwd_jax(
         use_sparse_core=use_sparse_core,
         use_bitonic=use_bitonic,
         max_unique_keys=None,
+        aligned_split_bwd=aligned_split_bwd,
         precomputed_metas=metas_i,
         interpret=interpret,
     )
@@ -2150,11 +2239,14 @@ def sparse_mla_absorbed_wuv_fwd_fp8_jax(
     q_rope_sin: jax.Array | None = None,
     topk_is_sorted: bool = True,
     use_sparse_core: bool | None = None,
+    save_bf16: bool = False,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-  """Chunked Exact SparseMLA + fused ``w_uv`` + e4m3 quant forward.
+) -> tuple[jax.Array, ...]:
+  """Chunked Exact SparseMLA + fused ``w_uv`` (+ e4m3 quant or pure BF16) forward.
 
-  Returns ``(o_q_i8 [B, T, H * D_v] int8, o_scale [B, T, H, 1] f32, lse [B, T, H] f32)``.
+  Returns ``(o_q_i8 [B, T, H * D_v] int8, o_scale [B, T, H, 1] f32, lse [B, T, H] f32)``
+  when ``save_bf16=False``, or ``(o_bf16 [B, T, H * D_v] bf16, lse [B, T, H] f32)``
+  when ``save_bf16=True``.
   """
   if (q_rope_cos is None) != (q_rope_sin is None):
     raise ValueError(
@@ -2167,10 +2259,11 @@ def sparse_mla_absorbed_wuv_fwd_fp8_jax(
   k_top = topk_indices.shape[2]
   if (qb * h) % 8 != 0:
     raise ValueError(
-        f"save_output_fp8=True requires (qb * H) % 8 == 0, got qb={qb}, H={h}."
+        f"save_output_fp8/bf16 requires (qb * H) % 8 == 0, got qb={qb}, H={h}."
     )
   row_split = 2 if qb >= 2 and (qb * h // 2) % 8 == 0 else 1
   use_bitonic = topk_is_sorted and (interpret or pltpu.is_tpu_device())
+  qfn = None if save_bf16 else quantize_output_bshd
 
   if _should_pack_batch(b, s, qb):
     t_flat, s_flat = b * t, b * s
@@ -2185,13 +2278,13 @@ def sparse_mla_absorbed_wuv_fwd_fp8_jax(
         for_bwd=False,
         max_unique_keys=s,
     )
-    o_q_f, o_sc_f, lse_f = fwd_k.sparse_mla_fwd_single_wuv_fp8(
+    res_f = fwd_k.sparse_mla_fwd_single_wuv_fp8(
         q_nope.reshape(t_flat, h, d_nope),
         c_kv.reshape(s_flat, d_nope),
         k_rope.reshape(s_flat, d_rope),
         _pack_batch_topk(topk_indices, s),
         w_uv,
-        quantize_output_bshd,
+        qfn,
         q_rope=q_rope.reshape(t_flat, h, d_rope),
         q_rope_cos=None
         if q_rope_cos is None
@@ -2212,6 +2305,10 @@ def sparse_mla_absorbed_wuv_fwd_fp8_jax(
         max_unique_keys=s,
         interpret=interpret,
     )
+    if save_bf16:
+      o_bf16_f, lse_f = res_f  # type: ignore[misc]
+      return (o_bf16_f.reshape(b, t, h * d_v), lse_f.reshape(b, t, h))
+    o_q_f, o_sc_f, lse_f = res_f
     return (
         o_q_f.reshape(b, t, h * d_v),
         o_sc_f.reshape(b, t, h, 1),
@@ -2232,7 +2329,7 @@ def sparse_mla_absorbed_wuv_fwd_fp8_jax(
         kr_i,
         idx_i,
         w_uv,
-        quantize_output_bshd,
+        qfn,
         q_rope=qr_i,
         q_rope_cos=qcos_i,
         q_rope_sin=qsin_i,
@@ -2248,7 +2345,7 @@ def sparse_mla_absorbed_wuv_fwd_fp8_jax(
     )
 
   if b == 1:
-    oq0, osc0, lse0 = _run_seq(
+    res0 = _run_seq(
         q_nope[0],
         q_rope[0],
         c_kv[0],
@@ -2257,22 +2354,57 @@ def sparse_mla_absorbed_wuv_fwd_fp8_jax(
         None if q_rope_cos is None else q_rope_cos[0],
         None if q_rope_sin is None else q_rope_sin[0],
     )
+    if save_bf16:
+      o0, lse0 = res0  # type: ignore[misc]
+      return o0[None], lse0[None]
+    oq0, osc0, lse0 = res0
     return oq0[None], osc0[None], lse0[None]
 
   if q_rope_cos is None:
-    _, (oqs, oscs, lses) = lax.scan(
+    _, scanned = lax.scan(
         lambda _, item: (None, _run_seq(*item)),
         None,
         (q_nope, q_rope, c_kv, k_rope, topk_indices),
     )
   else:
     assert q_rope_sin is not None
-    _, (oqs, oscs, lses) = lax.scan(
+    _, scanned = lax.scan(
         lambda _, item: (None, _run_seq(*item)),
         None,
         (q_nope, q_rope, c_kv, k_rope, topk_indices, q_rope_cos, q_rope_sin),
     )
-  return oqs, oscs, lses
+  return scanned
+
+
+def _delta_from_saved_output(
+    o_saved: jax.Array,
+    o_scale: jax.Array | None,
+    do_flat: jax.Array,
+    out_dtype: Any,
+    *,
+    h: int,
+    d_v: int,
+    use_pallas: bool,
+    interpret: bool = False,
+) -> jax.Array:
+  """Computes per-token/head ``delta = sum(O * dO)`` from BF16 or FP8 ``O``."""
+  if o_scale is None:
+    return delta_from_bf16_output_bshd(
+        o_saved,
+        do_flat,
+        h=h,
+        d_v=d_v,
+        use_pallas=use_pallas,
+        interpret=interpret,
+    )
+  return delta_from_fp8_output_bshd(
+      o_saved,
+      o_scale,
+      do_flat,
+      out_dtype,
+      use_pallas=use_pallas,
+      interpret=interpret,
+  )
 
 
 def _run_joint_kl_wuv_bwd_seq(
@@ -2286,8 +2418,8 @@ def _run_joint_kl_wuv_bwd_seq(
     wi_i: jax.Array | None,
     idx_i: jax.Array,
     lseq_i: jax.Array | None,
-    o_q_i: jax.Array,       # [T, H * D_v] int8
-    o_scale_i: jax.Array,   # [T, H, 1] f32
+    o_q_i: jax.Array,              # [T, H * D_v] int8 or bf16
+    o_scale_i: jax.Array | None,   # [T, H, 1] f32 (None for pure BF16)
     lse_i: jax.Array,       # [T, H] f32
     do_flat_i: jax.Array,   # [T, H * D_v]
     *,
@@ -2305,6 +2437,7 @@ def _run_joint_kl_wuv_bwd_seq(
     precomputed_metas: tuple[Any, ...] | None = None,
     q_rope_cos: jax.Array | None = None,
     q_rope_sin: jax.Array | None = None,
+    aligned_split_bwd: bool = False,
     interpret: bool,
 ) -> tuple[
     jax.Array,
@@ -2369,16 +2502,19 @@ def _run_joint_kl_wuv_bwd_seq(
   lse_blk = lse_i.reshape(nb, m_rows, 1).astype(jnp.float32)
   do_3d = do_flat_i.reshape(t, h, d_v).astype(jnp.bfloat16)
   # Exact per-(token, head) identity: <dO_latent, O_latent> == <dO_bshd, O_bshd>.
-  delta_blk = delta_from_fp8_output_bshd(
+  delta_blk = _delta_from_saved_output(
       o_q_i,
       o_scale_i,
       do_flat_i,
       qn_i.dtype,
+      h=h,
+      d_v=d_v,
       use_pallas=not interpret,
       interpret=interpret,
   ).reshape(nb, m_rows, 1)
   w_uv_bf16 = w_uv.astype(jnp.bfloat16)
 
+  use_aligned_split = bool(aligned_split_bwd and d_rope > 0)
   if with_kl:
     assert qi_i is not None and ki_i is not None
     assert wi_i is not None and lseq_i is not None
@@ -2389,10 +2525,18 @@ def _run_joint_kl_wuv_bwd_seq(
     lseq_blk: jax.Array | None = jnp.broadcast_to(
         lseq_i.astype(jnp.float32).reshape(nb, qb, 1), (nb, qb, 128)
     )
-    packed_kv = fwd_k.pack_latent_with_indexer_padded(ckv_i, kr_i, ki_i)
+    packed_kv = (
+        fwd_k.pack_aligned_split_padded(ckv_i, kr_i, ki_i)
+        if use_aligned_split
+        else fwd_k.pack_latent_with_indexer_padded(ckv_i, kr_i, ki_i)
+    )
   else:
     q_idx_qm = w_idx_qm = lseq_blk = None
-    packed_kv = fwd_k.pack_latent_padded(ckv_i, kr_i)
+    packed_kv = (
+        fwd_k.pack_aligned_split_padded(ckv_i, kr_i, None)
+        if use_aligned_split
+        else fwd_k.pack_latent_padded(ckv_i, kr_i)
+    )
 
   inflight = 2
   stage_slots = len(metas) > inflight
@@ -2489,6 +2633,7 @@ def _run_joint_kl_wuv_bwd_seq(
         return_o=True,
         local_do=True,
         q_rope_cs_blk=q_rope_cs_blk,
+        aligned_split=use_aligned_split,
         interpret=interpret,
     )
     if stage_slots:
@@ -2593,8 +2738,8 @@ def sparse_mla_absorbed_wuv_bwd_fp8_jax(
     w_idx: jax.Array | None,     # [B, T, H_idx]
     topk_indices: jax.Array,     # [B, T, K] int32
     lse_q: jax.Array | None,     # [B, T] f32
-    o_q_i8: jax.Array,           # [B, T, H * D_v] int8
-    o_scale: jax.Array,          # [B, T, H, 1] f32
+    o_q_i8: jax.Array,           # [B, T, H * D_v] int8 or bf16
+    o_scale: jax.Array | None,   # [B, T, H, 1] f32 (None for pure BF16)
     lse: jax.Array,              # [B, T, H] f32
     do_bshd_flat: jax.Array,     # [B, T, H * D_v]
     scale: float,
@@ -2605,6 +2750,7 @@ def sparse_mla_absorbed_wuv_bwd_fp8_jax(
     q_rope_cos: jax.Array | None = None,
     q_rope_sin: jax.Array | None = None,
     topk_is_sorted: bool = True,
+    aligned_split_bwd: bool = False,
     use_sparse_core: bool | None = None,
     interpret: bool = False,
     _force_unpacked_bwd: bool = False,
@@ -2665,6 +2811,7 @@ def sparse_mla_absorbed_wuv_bwd_fp8_jax(
         for_bwd=True,
         d_idx=d_idx if with_kl else 0,
         max_unique_keys=s,
+        aligned_split=aligned_split_bwd,
     )
     dqn, dqr, dckv, dkr, dw_uv_f32, dqi, dki, dwi = _run_joint_kl_wuv_bwd_seq(
         q_nope.reshape(t_flat, h, d_nope),
@@ -2678,7 +2825,7 @@ def sparse_mla_absorbed_wuv_bwd_fp8_jax(
         _pack_batch_topk(topk_indices, s),
         None if not with_kl else lse_q.reshape(t_flat),
         o_q_i8.reshape(t_flat, h * d_v),
-        o_scale.reshape(t_flat, h, 1),
+        None if o_scale is None else o_scale.reshape(t_flat, h, 1),
         lse.reshape(t_flat, h),
         do_bshd_flat.reshape(t_flat, h * d_v),
         scale=scale,
@@ -2698,6 +2845,7 @@ def sparse_mla_absorbed_wuv_bwd_fp8_jax(
         q_rope_sin=None
         if q_rope_sin is None
         else q_rope_sin.reshape(t_flat, d_rope),
+        aligned_split_bwd=aligned_split_bwd,
         interpret=interpret,
     )
     dw_uv_out = dw_uv_f32.astype(w_uv.dtype)
@@ -2731,6 +2879,7 @@ def sparse_mla_absorbed_wuv_bwd_fp8_jax(
       d_rope,
       for_bwd=True,
       d_idx=d_idx if with_kl else 0,
+      aligned_split=aligned_split_bwd,
   )
 
   if b == 1:
@@ -2746,7 +2895,7 @@ def sparse_mla_absorbed_wuv_bwd_fp8_jax(
         topk_indices[0],
         None if not with_kl else lse_q[0],
         o_q_i8[0],
-        o_scale[0],
+        None if o_scale is None else o_scale[0],
         lse[0],
         do_bshd_flat[0],
         scale=scale,
@@ -2762,6 +2911,7 @@ def sparse_mla_absorbed_wuv_bwd_fp8_jax(
         max_unique_keys=None,
         q_rope_cos=None if q_rope_cos is None else q_rope_cos[0],
         q_rope_sin=None if q_rope_sin is None else q_rope_sin[0],
+        aligned_split_bwd=aligned_split_bwd,
         interpret=interpret,
     )
     dw_uv_out = dw_uv_f32.astype(w_uv.dtype)
@@ -2789,17 +2939,14 @@ def sparse_mla_absorbed_wuv_bwd_fp8_jax(
     )
 
     def _scan_kl(dw_carry, item):
-      if q_rope_cos is None:
-        (
-            qn_i, qr_i, ckv_i, kr_i, qi_i, ki_i, wi_i,
-            idx_i, lseq_i, oq_i, osc_i, lse_i, do_i,
-        ) = item
-        qcos_i = qsin_i = None
-      else:
-        (
-            qn_i, qr_i, ckv_i, kr_i, qi_i, ki_i, wi_i,
-            idx_i, lseq_i, oq_i, osc_i, lse_i, do_i, qcos_i, qsin_i,
-        ) = item
+      it = iter(item)
+      qn_i, qr_i, ckv_i, kr_i, qi_i, ki_i, wi_i, idx_i, lseq_i, oq_i = (
+          next(it) for _ in range(10)
+      )
+      osc_i = None if o_scale is None else next(it)
+      lse_i, do_i = next(it), next(it)
+      qcos_i = None if q_rope_cos is None else next(it)
+      qsin_i = None if q_rope_cos is None else next(it)
       dqn_i, dqr_i, dckv_i, dkr_i, dw_i, dqi_i, dki_i, dwi_i = (
           _run_joint_kl_wuv_bwd_seq(
               qn_i, qr_i, ckv_i, kr_i, w_uv, qi_i, ki_i, wi_i,
@@ -2817,32 +2964,34 @@ def sparse_mla_absorbed_wuv_bwd_fp8_jax(
               max_unique_keys=None,
               q_rope_cos=qcos_i,
               q_rope_sin=qsin_i,
+              aligned_split_bwd=aligned_split_bwd,
               interpret=interpret,
           )
       )
       return dw_carry + dw_i, (dqn_i, dqr_i, dckv_i, dkr_i, dqi_i, dki_i, dwi_i)
 
-    xs_kl: tuple[jax.Array, ...] = (
+    xs_kl_list: list[jax.Array] = [
         q_nope, q_rope, c_kv, k_rope, q_idx, k_idx, w_idx,
-        topk_indices, lse_q, o_q_i8, o_scale, lse, do_bshd_flat,
-    )
+        topk_indices, lse_q, o_q_i8,
+    ]
+    if o_scale is not None:
+      xs_kl_list.append(o_scale)
+    xs_kl_list.extend([lse, do_bshd_flat])
     if q_rope_cos is not None:
       assert q_rope_sin is not None
-      xs_kl = (*xs_kl, q_rope_cos, q_rope_sin)
+      xs_kl_list.extend([q_rope_cos, q_rope_sin])
     dw_sum, (dqn, dqr, dckv, dkr, dqi, dki, dwi) = lax.scan(
-        _scan_kl, dw_init, xs_kl
+        _scan_kl, dw_init, tuple(xs_kl_list)
     )
     return dqn, dqr, dckv, dkr, dw_sum.astype(w_uv.dtype), dqi, dki, dwi
 
   def _scan_nokl(dw_carry, item):
-    if q_rope_cos is None:
-      qn_i, qr_i, ckv_i, kr_i, idx_i, oq_i, osc_i, lse_i, do_i = item
-      qcos_i = qsin_i = None
-    else:
-      (
-          qn_i, qr_i, ckv_i, kr_i, idx_i, oq_i, osc_i, lse_i, do_i,
-          qcos_i, qsin_i,
-      ) = item
+    it = iter(item)
+    qn_i, qr_i, ckv_i, kr_i, idx_i, oq_i = (next(it) for _ in range(6))
+    osc_i = None if o_scale is None else next(it)
+    lse_i, do_i = next(it), next(it)
+    qcos_i = None if q_rope_cos is None else next(it)
+    qsin_i = None if q_rope_cos is None else next(it)
     dqn_i, dqr_i, dckv_i, dkr_i, dw_i, _, _, _ = _run_joint_kl_wuv_bwd_seq(
         qn_i, qr_i, ckv_i, kr_i, w_uv, None, None, None,
         idx_i, None, oq_i, osc_i, lse_i, do_i,
@@ -2859,17 +3008,23 @@ def sparse_mla_absorbed_wuv_bwd_fp8_jax(
         max_unique_keys=None,
         q_rope_cos=qcos_i,
         q_rope_sin=qsin_i,
+        aligned_split_bwd=aligned_split_bwd,
         interpret=interpret,
     )
     return dw_carry + dw_i, (dqn_i, dqr_i, dckv_i, dkr_i)
 
-  xs_nokl: tuple[jax.Array, ...] = (
-      q_nope, q_rope, c_kv, k_rope, topk_indices, o_q_i8, o_scale, lse, do_bshd_flat
-  )
+  xs_nokl_list: list[jax.Array] = [
+      q_nope, q_rope, c_kv, k_rope, topk_indices, o_q_i8
+  ]
+  if o_scale is not None:
+    xs_nokl_list.append(o_scale)
+  xs_nokl_list.extend([lse, do_bshd_flat])
   if q_rope_cos is not None:
     assert q_rope_sin is not None
-    xs_nokl = (*xs_nokl, q_rope_cos, q_rope_sin)
-  dw_sum, (dqn, dqr, dckv, dkr) = lax.scan(_scan_nokl, dw_init, xs_nokl)
+    xs_nokl_list.extend([q_rope_cos, q_rope_sin])
+  dw_sum, (dqn, dqr, dckv, dkr) = lax.scan(
+      _scan_nokl, dw_init, tuple(xs_nokl_list)
+  )
   return dqn, dqr, dckv, dkr, dw_sum.astype(w_uv.dtype)
 
 
@@ -2892,11 +3047,14 @@ def sparse_mla_block_shared_wuv_fwd_fp8_jax(
     q_rope_sin: jax.Array | None = None,
     k_pos_is_iota: bool = True,
     use_sparse_core: bool | None = None,
+    save_bf16: bool = False,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-  """Chunked Block-Shared SparseMLA + fused ``w_uv`` + e4m3 quant forward.
+) -> tuple[jax.Array, ...]:
+  """Chunked Block-Shared SparseMLA + fused ``w_uv`` (+ e4m3 quant or pure BF16) fwd.
 
-  Returns ``(o_q_i8 [B, T, H * D_v] int8, o_scale [B, T, H, 1] f32, lse [B, T, H] f32)``.
+  Returns ``(o_q_i8 [B, T, H * D_v] int8, o_scale [B, T, H, 1] f32, lse [B, T, H] f32)``
+  when ``save_bf16=False``, or ``(o_bf16 [B, T, H * D_v] bf16, lse [B, T, H] f32)``
+  when ``save_bf16=True``.
   """
   if (q_rope_cos is None) != (q_rope_sin is None):
     raise ValueError(
@@ -3015,13 +3173,24 @@ def sparse_mla_block_shared_wuv_fwd_fp8_jax(
       o_bshd_c = jnp.einsum(
           "thc,hdc->thd", o_c_3d, w_uv_bf16, preferred_element_type=jnp.float32
       ).astype(jnp.bfloat16)
-      o_q_c, o_scale_c = quantize_output_bshd(o_bshd_c)
       lse_c_2d = lse_c[..., 0].reshape(t_c, h)
-      o_q_chunks.append(o_q_c)
-      o_scale_chunks.append(o_scale_c)
       lse_chunks.append(lse_c_2d)
-      oq_hist.append(o_scale_c[:1, :1, :1])
+      if save_bf16:
+        o_q_chunks.append(o_bshd_c.reshape(t_c, h * d_v))
+        oq_hist.append(o_bshd_c[:1, :1, :1])
+      else:
+        o_q_c, o_scale_c = quantize_output_bshd(o_bshd_c)
+        o_q_chunks.append(o_q_c)
+        o_scale_chunks.append(o_scale_c)
+        oq_hist.append(o_scale_c[:1, :1, :1])
 
+    if save_bf16:
+      if len(o_q_chunks) == 1:
+        return (o_q_chunks[0], jax.lax.stop_gradient(lse_chunks[0]))
+      return (
+          jnp.concatenate(o_q_chunks, axis=0),
+          jax.lax.stop_gradient(jnp.concatenate(lse_chunks, axis=0)),
+      )
     if len(o_q_chunks) == 1:
       return (
           o_q_chunks[0],
@@ -3043,7 +3212,7 @@ def sparse_mla_block_shared_wuv_fwd_fp8_jax(
     )
     qp_flat = (q_pos.astype(jnp.int32) + b_off[:, :, 0]).reshape(b * t)
     ds_flat = (ds_all + b_off[:, :, 0]).reshape(b * t)
-    oq_f, osc_f, l_f = _run_flat_wuv_fp8(
+    res_f = _run_flat_wuv_fp8(
         q_nope.reshape(b * t, h, d_nope),
         q_rope.reshape(b * t, h, d_rope),
         c_kv.reshape(b * s, d_nope),
@@ -3058,6 +3227,10 @@ def sparse_mla_block_shared_wuv_fwd_fp8_jax(
         None if q_rope_cos is None else q_rope_cos.reshape(b * t, d_rope),
         None if q_rope_sin is None else q_rope_sin.reshape(b * t, d_rope),
     )
+    if save_bf16:
+      ob_f, l_f = res_f  # type: ignore[misc]
+      return (ob_f.reshape(b, t, h * d_v), l_f.reshape(b, t, h))
+    oq_f, osc_f, l_f = res_f
     return (
         oq_f.reshape(b, t, h * d_v),
         osc_f.reshape(b, t, h, 1),
@@ -3066,7 +3239,7 @@ def sparse_mla_block_shared_wuv_fwd_fp8_jax(
 
   if b == 1:
     kp0 = None if k_pos is None else k_pos[0]
-    oq0, osc0, l0 = _run_flat_wuv_fp8(
+    res0 = _run_flat_wuv_fp8(
         q_nope[0],
         q_rope[0],
         c_kv[0],
@@ -3081,6 +3254,10 @@ def sparse_mla_block_shared_wuv_fwd_fp8_jax(
         None if q_rope_cos is None else q_rope_cos[0],
         None if q_rope_sin is None else q_rope_sin[0],
     )
+    if save_bf16:
+      ob0, l0 = res0  # type: ignore[misc]
+      return ob0[None], l0[None]
+    oq0, osc0, l0 = res0
     return oq0[None], osc0[None], l0[None]
 
   kp_scan = (
@@ -3089,14 +3266,14 @@ def sparse_mla_block_shared_wuv_fwd_fp8_jax(
       else k_pos
   )
   if q_rope_cos is None:
-    _, (oqs, oscs, ls_) = lax.scan(
+    _, scanned = lax.scan(
         lambda _, item: (None, _run_flat_wuv_fp8(*item, None, s)),
         None,
         (q_nope, q_rope, c_kv, k_rope, topk_block, q_pos, q_seg, kp_scan, k_seg),
     )
   else:
     assert q_rope_sin is not None
-    _, (oqs, oscs, ls_) = lax.scan(
+    _, scanned = lax.scan(
         lambda _, item: (
             None,
             _run_flat_wuv_fp8(*item[:9], None, s, item[9], item[10]),
@@ -3107,7 +3284,7 @@ def sparse_mla_block_shared_wuv_fwd_fp8_jax(
             q_pos, q_seg, kp_scan, k_seg, q_rope_cos, q_rope_sin,
         ),
     )
-  return oqs, oscs, ls_
+  return scanned
 
 
 def _run_block_shared_wuv_bwd_seq(
@@ -3119,8 +3296,8 @@ def _run_block_shared_wuv_bwd_seq(
     qi_i: jax.Array | None,
     ki_i: jax.Array | None,
     wi_i: jax.Array | None,
-    o_q_i: jax.Array,       # [T, H * D_v] int8
-    o_scale_i: jax.Array,   # [T, H, 1] f32
+    o_q_i: jax.Array,              # [T, H * D_v] int8 or bf16
+    o_scale_i: jax.Array | None,   # [T, H, 1] f32 (None for pure BF16)
     lse_i: jax.Array,       # [T, H] f32
     do_flat_i: jax.Array,   # [T, H * D_v]
     *,
@@ -3178,11 +3355,13 @@ def _run_block_shared_wuv_bwd_seq(
   )
   lse_blk = lse_i.reshape(nb, m_rows, 1).astype(jnp.float32)
   do_3d = do_flat_i.reshape(t, h, d_v).astype(jnp.bfloat16)
-  delta_blk = delta_from_fp8_output_bshd(
+  delta_blk = _delta_from_saved_output(
       o_q_i,
       o_scale_i,
       do_flat_i,
       qn_i.dtype,
+      h=h,
+      d_v=d_v,
       use_pallas=not interpret,
       interpret=interpret,
   ).reshape(nb, m_rows, 1)
@@ -3403,8 +3582,8 @@ def sparse_mla_block_shared_wuv_bwd_fp8_jax(
     q_seg: jax.Array,            # [B, T] int32
     k_pos: jax.Array | None,     # [B, S] int32
     k_seg: jax.Array,            # [B, S] int32
-    o_q_i8: jax.Array,           # [B, T, H * D_v] int8
-    o_scale: jax.Array,          # [B, T, H, 1] f32
+    o_q_i8: jax.Array,           # [B, T, H * D_v] int8 or bf16
+    o_scale: jax.Array | None,   # [B, T, H, 1] f32 (None for pure BF16)
     lse: jax.Array,              # [B, T, H] f32
     do_bshd_flat: jax.Array,     # [B, T, H * D_v]
     scale: float,
@@ -3502,7 +3681,7 @@ def sparse_mla_block_shared_wuv_bwd_fp8_jax(
             None if not with_kl else k_idx[0],
             None if not with_kl else w_idx[0],
             o_q_i8[0],
-            o_scale[0],
+            None if o_scale is None else o_scale[0],
             lse[0],
             do_bshd_flat[0],
             scale=scale,
@@ -3572,11 +3751,13 @@ def sparse_mla_block_shared_wuv_bwd_fp8_jax(
     )
     lse_all = lse.reshape(b * nb, m_rows, 1).astype(jnp.float32)
     do_all_4d = do_bshd_flat.reshape(b, t, h, d_v).astype(jnp.bfloat16)
-    delta_all = delta_from_fp8_output_bshd(
+    delta_all = _delta_from_saved_output(
         o_q_i8,
         o_scale,
         do_bshd_flat,
         q_nope.dtype,
+        h=h,
+        d_v=d_v,
         use_pallas=not interpret,
         interpret=interpret,
     ).reshape(b * nb, m_rows, 1)
@@ -3798,17 +3979,14 @@ def sparse_mla_block_shared_wuv_bwd_fp8_jax(
     assert q_idx is not None and k_idx is not None and w_idx is not None
 
     def _scan_bs_kl(dw_carry, item):
-      if q_rope_cos is None:
-        (
-            qn_i, qr_i, ckv_i, kr_i, qi_i, ki_i, wi_i,
-            oq_i, osc_i, lse_i, do_i, ms_i,
-        ) = item
-        qcos_i = qsin_i = None
-      else:
-        (
-            qn_i, qr_i, ckv_i, kr_i, qi_i, ki_i, wi_i,
-            oq_i, osc_i, lse_i, do_i, ms_i, qcos_i, qsin_i,
-        ) = item
+      it = iter(item)
+      qn_i, qr_i, ckv_i, kr_i, qi_i, ki_i, wi_i, oq_i = (
+          next(it) for _ in range(8)
+      )
+      osc_i = None if o_scale is None else next(it)
+      lse_i, do_i, ms_i = next(it), next(it), next(it)
+      qcos_i = None if q_rope_cos is None else next(it)
+      qsin_i = None if q_rope_cos is None else next(it)
       dqn_i, dqr_i, dckv_i, dkr_i, dw_i, dqi_i, dki_i, dwi_i = (
           _run_block_shared_wuv_bwd_seq(
               qn_i, qr_i, ckv_i, kr_i, w_uv, qi_i, ki_i, wi_i,
@@ -3830,27 +4008,27 @@ def sparse_mla_block_shared_wuv_bwd_fp8_jax(
       )
       return dw_carry + dw_i, (dqn_i, dqr_i, dckv_i, dkr_i, dqi_i, dki_i, dwi_i)
 
-    xs_bs_kl: tuple[Any, ...] = (
-        q_nope, q_rope, c_kv, k_rope, q_idx, k_idx, w_idx,
-        o_q_i8, o_scale, lse, do_bshd_flat, batched_ms,
-    )
+    xs_bs_kl_list: list[Any] = [
+        q_nope, q_rope, c_kv, k_rope, q_idx, k_idx, w_idx, o_q_i8
+    ]
+    if o_scale is not None:
+      xs_bs_kl_list.append(o_scale)
+    xs_bs_kl_list.extend([lse, do_bshd_flat, batched_ms])
     if q_rope_cos is not None:
       assert q_rope_sin is not None
-      xs_bs_kl = (*xs_bs_kl, q_rope_cos, q_rope_sin)
+      xs_bs_kl_list.extend([q_rope_cos, q_rope_sin])
     dw_sum, (dqn, dqr, dckv, dkr, dqi, dki, dwi) = lax.scan(
-        _scan_bs_kl, dw_init, xs_bs_kl
+        _scan_bs_kl, dw_init, tuple(xs_bs_kl_list)
     )
     return dqn, dqr, dckv, dkr, dw_sum.astype(w_uv.dtype), dqi, dki, dwi
 
   def _scan_bs_nokl(dw_carry, item):
-    if q_rope_cos is None:
-      qn_i, qr_i, ckv_i, kr_i, oq_i, osc_i, lse_i, do_i, ms_i = item
-      qcos_i = qsin_i = None
-    else:
-      (
-          qn_i, qr_i, ckv_i, kr_i, oq_i, osc_i, lse_i, do_i, ms_i,
-          qcos_i, qsin_i,
-      ) = item
+    it = iter(item)
+    qn_i, qr_i, ckv_i, kr_i, oq_i = (next(it) for _ in range(5))
+    osc_i = None if o_scale is None else next(it)
+    lse_i, do_i, ms_i = next(it), next(it), next(it)
+    qcos_i = None if q_rope_cos is None else next(it)
+    qsin_i = None if q_rope_cos is None else next(it)
     dqn_i, dqr_i, dckv_i, dkr_i, dw_i, _, _, _ = _run_block_shared_wuv_bwd_seq(
         qn_i, qr_i, ckv_i, kr_i, w_uv, None, None, None,
         oq_i, osc_i, lse_i, do_i,
@@ -3870,13 +4048,16 @@ def sparse_mla_block_shared_wuv_bwd_fp8_jax(
     )
     return dw_carry + dw_i, (dqn_i, dqr_i, dckv_i, dkr_i)
 
-  xs_bs_nokl: tuple[Any, ...] = (
-      q_nope, q_rope, c_kv, k_rope, o_q_i8, o_scale, lse, do_bshd_flat, batched_ms
-  )
+  xs_bs_nokl_list: list[Any] = [q_nope, q_rope, c_kv, k_rope, o_q_i8]
+  if o_scale is not None:
+    xs_bs_nokl_list.append(o_scale)
+  xs_bs_nokl_list.extend([lse, do_bshd_flat, batched_ms])
   if q_rope_cos is not None:
     assert q_rope_sin is not None
-    xs_bs_nokl = (*xs_bs_nokl, q_rope_cos, q_rope_sin)
-  dw_sum, (dqn, dqr, dckv, dkr) = lax.scan(_scan_bs_nokl, dw_init, xs_bs_nokl)
+    xs_bs_nokl_list.extend([q_rope_cos, q_rope_sin])
+  dw_sum, (dqn, dqr, dckv, dkr) = lax.scan(
+      _scan_bs_nokl, dw_init, tuple(xs_bs_nokl_list)
+  )
   return dqn, dqr, dckv, dkr, dw_sum.astype(w_uv.dtype)
 
 
@@ -3894,7 +4075,9 @@ def _jax_sparse_mla_absorbed_fwd(
     scale: float,
     qb: int,
     seg: int,
+    aligned_split_bwd: bool,
 ) -> tuple[jax.Array, jax.Array]:
+  del aligned_split_bwd
   return sparse_mla_absorbed_fwd_jax(
       q_nope, q_rope, c_kv, k_rope, topk_indices, scale, qb, seg
   )
@@ -3912,6 +4095,7 @@ def _jax_sparse_mla_bwd_only(
     scale: float,
     qb: int,
     seg: int,
+    aligned_split_bwd: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
   return sparse_mla_absorbed_bwd_jax(
       q_nope,
@@ -3925,6 +4109,7 @@ def _jax_sparse_mla_bwd_only(
       scale,
       qb,
       seg,
+      aligned_split_bwd=aligned_split_bwd,
   )
 
 
@@ -3942,8 +4127,9 @@ def _jax_sparse_mla_joint_fwd(
     kl_scale: float,
     qb: int,
     seg: int,
+    aligned_split_bwd: bool,
 ) -> tuple[jax.Array, jax.Array]:
-  del q_idx, k_idx, w_idx, lse_q, kl_scale
+  del q_idx, k_idx, w_idx, lse_q, kl_scale, aligned_split_bwd
   return sparse_mla_absorbed_fwd_jax(
       q_nope, q_rope, c_kv, k_rope, topk_indices, scale, qb, seg
   )
@@ -3966,6 +4152,7 @@ def _jax_sparse_mla_joint_kl_bwd(
     kl_scale: float,
     qb: int,
     seg: int,
+    aligned_split_bwd: bool,
 ) -> tuple[
     jax.Array,
     jax.Array,
@@ -3992,6 +4179,7 @@ def _jax_sparse_mla_joint_kl_bwd(
       kl_scale,
       qb,
       seg,
+      aligned_split_bwd=aligned_split_bwd,
   )
 
 
@@ -4206,6 +4394,7 @@ def _joint_setup_context(ctx, inputs, output, **kwargs):
       kl_scale,
       qb,
       seg,
+      aligned_split_bwd,
   ) = inputs
   o_latent, lse = output
   ctx.save_for_backward(
@@ -4221,7 +4410,7 @@ def _joint_setup_context(ctx, inputs, output, **kwargs):
       o_latent,
       lse,
   )
-  ctx.meta = (scale, kl_scale, qb, seg)
+  ctx.meta = (scale, kl_scale, qb, seg, aligned_split_bwd)
 
 
 def _joint_backward(ctx, grad_o, grad_lse):
@@ -4239,7 +4428,7 @@ def _joint_backward(ctx, grad_o, grad_lse):
       o_latent,
       lse,
   ) = ctx.saved_tensors
-  scale, kl_scale, qb, seg = ctx.meta
+  scale, kl_scale, qb, seg, aligned_split_bwd = ctx.meta
   grad_o_c = grad_o.contiguous()
   with spmd.no_typecheck():
     if kl_scale > 0.0:
@@ -4260,22 +4449,9 @@ def _joint_backward(ctx, grad_o, grad_lse):
           kl_scale,
           qb,
           seg,
+          aligned_split_bwd,
       )
-      return (
-          dq_n,
-          dq_r,
-          dc_kv,
-          dk_r,
-          dq_i,
-          dk_i,
-          dw_i,
-          None,
-          None,
-          None,
-          None,
-          None,
-          None,
-      )
+      return (dq_n, dq_r, dc_kv, dk_r, dq_i, dk_i, dw_i) + (None,) * 7
     dq_n, dq_r, dc_kv, dk_r = sparse_mla_bwd_only_op(
         q_nope,
         q_rope,
@@ -4288,22 +4464,9 @@ def _joint_backward(ctx, grad_o, grad_lse):
         scale,
         qb,
         seg,
+        aligned_split_bwd,
     )
-  return (
-      dq_n,
-      dq_r,
-      dc_kv,
-      dk_r,
-      None,
-      None,
-      None,
-      None,
-      None,
-      None,
-      None,
-      None,
-      None,
-  )
+  return (dq_n, dq_r, dc_kv, dk_r) + (None,) * 10
 
 
 sparse_mla_joint_fwd_op.register_autograd(
@@ -4313,18 +4476,28 @@ sparse_mla_joint_fwd_op.register_autograd(
 
 def _absorbed_fwd_setup_context(ctx, inputs, output, **kwargs):
   del kwargs
-  q_nope, q_rope, c_kv, k_rope, topk_indices, scale, qb, seg = inputs
+  (
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      topk_indices,
+      scale,
+      qb,
+      seg,
+      aligned_split_bwd,
+  ) = inputs
   o_latent, lse = output
   ctx.save_for_backward(
       q_nope, q_rope, c_kv, k_rope, topk_indices, o_latent, lse
   )
-  ctx.meta = (scale, qb, seg)
+  ctx.meta = (scale, qb, seg, aligned_split_bwd)
 
 
 def _absorbed_fwd_backward(ctx, grad_o, grad_lse):
   del grad_lse
   q_nope, q_rope, c_kv, k_rope, topk_indices, o_latent, lse = ctx.saved_tensors
-  scale, qb, seg = ctx.meta
+  scale, qb, seg, aligned_split_bwd = ctx.meta
   with spmd.no_typecheck():
     dq_n, dq_r, dc_kv, dk_r = sparse_mla_bwd_only_op(
         q_nope,
@@ -4338,8 +4511,9 @@ def _absorbed_fwd_backward(ctx, grad_o, grad_lse):
         scale,
         qb,
         seg,
+        aligned_split_bwd,
     )
-  return dq_n, dq_r, dc_kv, dk_r, None, None, None, None
+  return (dq_n, dq_r, dc_kv, dk_r) + (None,) * 5
 
 
 sparse_mla_absorbed_fwd_op.register_autograd(
@@ -4566,6 +4740,7 @@ def sparse_mla_absorbed_fwd(
     scale: float,
     qb: int | None = None,
     seg: int | None = None,
+    aligned_split_bwd: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
   """Absorbed SparseMLA forward returning ``(o_latent, lse)``."""
   t, h, d_nope = q_nope.shape[1], q_nope.shape[2], q_nope.shape[3]
@@ -4592,6 +4767,7 @@ def sparse_mla_absorbed_fwd(
         float(scale),
         int(eff_qb),
         int(eff_seg),
+        bool(aligned_split_bwd),
     )
 
 
@@ -4605,6 +4781,7 @@ def sparse_mla_absorbed(
     scale: float,
     qb: int | None = None,
     seg: int | None = None,
+    aligned_split_bwd: bool = False,
 ) -> torch.Tensor:
   """Differentiable Absorbed SparseMLA returning ``o_latent``."""
   o_latent, _ = sparse_mla_absorbed_fwd(
@@ -4616,6 +4793,7 @@ def sparse_mla_absorbed(
       scale=scale,
       qb=qb,
       seg=seg,
+      aligned_split_bwd=aligned_split_bwd,
   )
   return o_latent
 
@@ -4635,6 +4813,7 @@ def sparse_mla_absorbed_joint(
     kl_scale: float = 0.0,
     qb: int | None = None,
     seg: int | None = None,
+    aligned_split_bwd: bool = False,
 ) -> torch.Tensor:
   """Absorbed SparseMLA + optional single-pass fused KL backward returning ``o_latent``."""
   t, h, d_nope = q_nope.shape[1], q_nope.shape[2], q_nope.shape[3]
@@ -4668,6 +4847,7 @@ def sparse_mla_absorbed_joint(
           float(scale),
           int(eff_qb),
           int(eff_seg),
+          bool(aligned_split_bwd),
       )
       return o_latent
     o_latent, _ = sparse_mla_joint_fwd_op(
@@ -4684,6 +4864,7 @@ def sparse_mla_absorbed_joint(
         float(kl_scale),
         int(eff_qb),
         int(eff_seg),
+        bool(aligned_split_bwd),
     )
   return o_latent
 
@@ -4793,6 +4974,36 @@ def _jax_sparse_mla_absorbed_wuv_fwd_fp8(
   )
 
 
+def _jax_sparse_mla_absorbed_wuv_fwd_bf16(
+    q_nope: jax.Array,
+    q_rope: jax.Array,
+    c_kv: jax.Array,
+    k_rope: jax.Array,
+    w_uv: jax.Array,
+    topk_indices: jax.Array,
+    q_rope_cos: jax.Array | None,
+    q_rope_sin: jax.Array | None,
+    scale: float,
+    qb: int,
+    seg: int,
+) -> tuple[jax.Array, jax.Array]:
+  o_bf16, lse = sparse_mla_absorbed_wuv_fwd_fp8_jax(
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      w_uv,
+      topk_indices,
+      scale,
+      qb,
+      seg,
+      q_rope_cos=q_rope_cos,
+      q_rope_sin=q_rope_sin,
+      save_bf16=True,
+  )
+  return o_bf16, lse
+
+
 def _jax_sparse_mla_absorbed_wuv_output(
     q_nope: jax.Array,
     q_rope: jax.Array,
@@ -4803,16 +5014,19 @@ def _jax_sparse_mla_absorbed_wuv_output(
     q_rope_cos: jax.Array | None,
     q_rope_sin: jax.Array | None,
     o_q_i8: jax.Array,
-    o_scale: jax.Array,
+    o_scale: jax.Array | None,
     lse: jax.Array,
     scale: float,
     qb: int,
     seg: int,
+    aligned_split_bwd: bool,
 ) -> jax.Array:
   del (
       q_rope, c_kv, k_rope, w_uv, topk_indices, q_rope_cos, q_rope_sin,
-      lse, scale, qb, seg,
+      lse, scale, qb, seg, aligned_split_bwd,
   )
+  if o_scale is None:
+    return o_q_i8
   return dequantize_output_bshd(o_q_i8, o_scale, q_nope.dtype, use_pallas=True)
 
 
@@ -4830,17 +5044,21 @@ def _jax_sparse_mla_absorbed_wuv_joint_output(
     q_rope_cos: jax.Array | None,
     q_rope_sin: jax.Array | None,
     o_q_i8: jax.Array,
-    o_scale: jax.Array,
+    o_scale: jax.Array | None,
     lse: jax.Array,
     scale: float,
     kl_scale: float,
     qb: int,
     seg: int,
+    aligned_split_bwd: bool,
 ) -> jax.Array:
   del (
       q_rope, c_kv, k_rope, w_uv, q_idx, k_idx, w_idx,
-      topk_indices, lse_q, q_rope_cos, q_rope_sin, lse, scale, kl_scale, qb, seg,
+      topk_indices, lse_q, q_rope_cos, q_rope_sin, lse, scale, kl_scale, qb,
+      seg, aligned_split_bwd,
   )
+  if o_scale is None:
+    return o_q_i8
   return dequantize_output_bshd(o_q_i8, o_scale, q_nope.dtype, use_pallas=True)
 
 
@@ -4854,12 +5072,13 @@ def _jax_sparse_mla_absorbed_wuv_bwd_only_fp8(
     q_rope_cos: jax.Array | None,
     q_rope_sin: jax.Array | None,
     o_q_i8: jax.Array,
-    o_scale: jax.Array,
+    o_scale: jax.Array | None,
     lse: jax.Array,
     do_bshd_flat: jax.Array,
     scale: float,
     qb: int,
     seg: int,
+    aligned_split_bwd: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
   res = sparse_mla_absorbed_wuv_bwd_fp8_jax(
       q_nope,
@@ -4882,6 +5101,7 @@ def _jax_sparse_mla_absorbed_wuv_bwd_only_fp8(
       seg,
       q_rope_cos=q_rope_cos,
       q_rope_sin=q_rope_sin,
+      aligned_split_bwd=aligned_split_bwd,
   )
   return res[0], res[1], res[2], res[3], res[4]
 
@@ -4900,13 +5120,14 @@ def _jax_sparse_mla_absorbed_wuv_joint_kl_bwd_fp8(
     q_rope_cos: jax.Array | None,
     q_rope_sin: jax.Array | None,
     o_q_i8: jax.Array,
-    o_scale: jax.Array,
+    o_scale: jax.Array | None,
     lse: jax.Array,
     do_bshd_flat: jax.Array,
     scale: float,
     kl_scale: float,
     qb: int,
     seg: int,
+    aligned_split_bwd: bool,
 ) -> tuple[
     jax.Array,
     jax.Array,
@@ -4938,6 +5159,7 @@ def _jax_sparse_mla_absorbed_wuv_joint_kl_bwd_fp8(
       seg,
       q_rope_cos=q_rope_cos,
       q_rope_sin=q_rope_sin,
+      aligned_split_bwd=aligned_split_bwd,
   )
   return res[0], res[1], res[2], res[3], res[4], res[5], res[6], res[7]
 
@@ -4978,6 +5200,44 @@ def _jax_sparse_mla_block_shared_wuv_fwd_fp8(
   )
 
 
+def _jax_sparse_mla_block_shared_wuv_fwd_bf16(
+    q_nope: jax.Array,
+    q_rope: jax.Array,
+    c_kv: jax.Array,
+    k_rope: jax.Array,
+    w_uv: jax.Array,
+    topk_block: jax.Array,
+    q_pos: jax.Array,
+    q_seg: jax.Array,
+    k_seg: jax.Array,
+    q_rope_cos: jax.Array | None,
+    q_rope_sin: jax.Array | None,
+    scale: float,
+    qb: int,
+    seg: int,
+) -> tuple[jax.Array, jax.Array]:
+  o_bf16, lse = sparse_mla_block_shared_wuv_fwd_fp8_jax(
+      q_nope,
+      q_rope,
+      c_kv,
+      k_rope,
+      w_uv,
+      topk_block,
+      q_pos,
+      q_seg,
+      None,
+      k_seg,
+      scale,
+      qb,
+      seg,
+      q_rope_cos=q_rope_cos,
+      q_rope_sin=q_rope_sin,
+      k_pos_is_iota=True,
+      save_bf16=True,
+  )
+  return o_bf16, lse
+
+
 def _jax_sparse_mla_block_shared_wuv_output(
     q_nope: jax.Array,
     q_rope: jax.Array,
@@ -4991,7 +5251,7 @@ def _jax_sparse_mla_block_shared_wuv_output(
     q_rope_cos: jax.Array | None,
     q_rope_sin: jax.Array | None,
     o_q_i8: jax.Array,
-    o_scale: jax.Array,
+    o_scale: jax.Array | None,
     lse: jax.Array,
     scale: float,
     qb: int,
@@ -5001,6 +5261,8 @@ def _jax_sparse_mla_block_shared_wuv_output(
       q_rope, c_kv, k_rope, w_uv, topk_block, q_pos, q_seg, k_seg,
       q_rope_cos, q_rope_sin, lse, scale, qb, seg,
   )
+  if o_scale is None:
+    return o_q_i8
   return dequantize_output_bshd(o_q_i8, o_scale, q_nope.dtype, use_pallas=True)
 
 
@@ -5020,7 +5282,7 @@ def _jax_sparse_mla_block_shared_wuv_joint_output(
     q_rope_cos: jax.Array | None,
     q_rope_sin: jax.Array | None,
     o_q_i8: jax.Array,
-    o_scale: jax.Array,
+    o_scale: jax.Array | None,
     lse: jax.Array,
     scale: float,
     kl_scale: float,
@@ -5032,6 +5294,8 @@ def _jax_sparse_mla_block_shared_wuv_joint_output(
       topk_block, q_pos, q_seg, k_seg, q_rope_cos, q_rope_sin,
       lse, scale, kl_scale, qb, seg,
   )
+  if o_scale is None:
+    return o_q_i8
   return dequantize_output_bshd(o_q_i8, o_scale, q_nope.dtype, use_pallas=True)
 
 
@@ -5048,7 +5312,7 @@ def _jax_sparse_mla_block_shared_wuv_bwd_only_fp8(
     q_rope_cos: jax.Array | None,
     q_rope_sin: jax.Array | None,
     o_q_i8: jax.Array,
-    o_scale: jax.Array,
+    o_scale: jax.Array | None,
     lse: jax.Array,
     do_bshd_flat: jax.Array,
     scale: float,
@@ -5100,7 +5364,7 @@ def _jax_sparse_mla_block_shared_wuv_joint_kl_bwd_fp8(
     q_rope_cos: jax.Array | None,
     q_rope_sin: jax.Array | None,
     o_q_i8: jax.Array,
-    o_scale: jax.Array,
+    o_scale: jax.Array | None,
     lse: jax.Array,
     do_bshd_flat: jax.Array,
     scale: float,
@@ -5154,6 +5418,12 @@ sparse_mla_absorbed_wuv_fwd_fp8_op: torch._library.custom_ops.CustomOpDef = (
         _jax_sparse_mla_absorbed_wuv_fwd_fp8,
     )
 )
+sparse_mla_absorbed_wuv_fwd_bf16_op: torch._library.custom_ops.CustomOpDef = (
+    pallas.jax_op(
+        "pallas::sparse_mla_absorbed_wuv_fwd_bf16",
+        _jax_sparse_mla_absorbed_wuv_fwd_bf16,
+    )
+)
 sparse_mla_absorbed_wuv_output_op: torch._library.custom_ops.CustomOpDef = (
     pallas.jax_op(
         "pallas::sparse_mla_absorbed_wuv_output",
@@ -5185,6 +5455,12 @@ sparse_mla_block_shared_wuv_fwd_fp8_op: (
     "pallas::sparse_mla_block_shared_wuv_fwd_fp8",
     _jax_sparse_mla_block_shared_wuv_fwd_fp8,
 )
+sparse_mla_block_shared_wuv_fwd_bf16_op: (
+    torch._library.custom_ops.CustomOpDef
+) = pallas.jax_op(
+    "pallas::sparse_mla_block_shared_wuv_fwd_bf16",
+    _jax_sparse_mla_block_shared_wuv_fwd_bf16,
+)
 sparse_mla_block_shared_wuv_output_op: (
     torch._library.custom_ops.CustomOpDef
 ) = pallas.jax_op(
@@ -5214,7 +5490,7 @@ sparse_mla_block_shared_wuv_joint_kl_bwd_fp8_op: (
 def _abs_wuv_output_setup_context(ctx, inputs, output, **kwargs):
   del output, kwargs
   ctx.save_for_backward(*inputs[:11])
-  ctx.meta = (inputs[11], inputs[12], inputs[13])
+  ctx.meta = (inputs[11], inputs[12], inputs[13], inputs[14])
 
 
 def _abs_wuv_output_backward(ctx, grad_o):
@@ -5222,14 +5498,14 @@ def _abs_wuv_output_backward(ctx, grad_o):
       q_nope, q_rope, c_kv, k_rope, w_uv, topk_indices,
       q_rope_cos, q_rope_sin, o_q_i8, o_scale, lse,
   ) = ctx.saved_tensors
-  scale, qb, seg = ctx.meta
+  scale, qb, seg, aligned_split_bwd = ctx.meta
   with spmd.no_typecheck():
     dq_n, dq_r, dc_kv, dk_r, dw_uv = sparse_mla_absorbed_wuv_bwd_only_fp8_op(
         q_nope, q_rope, c_kv, k_rope, w_uv, topk_indices,
         q_rope_cos, q_rope_sin, o_q_i8, o_scale, lse, grad_o.contiguous(),
-        scale, qb, seg,
+        scale, qb, seg, aligned_split_bwd,
     )
-  return (dq_n, dq_r, dc_kv, dk_r, dw_uv) + (None,) * 9
+  return (dq_n, dq_r, dc_kv, dk_r, dw_uv) + (None,) * 10
 
 
 sparse_mla_absorbed_wuv_output_op.register_autograd(
@@ -5240,7 +5516,7 @@ sparse_mla_absorbed_wuv_output_op.register_autograd(
 def _abs_wuv_joint_output_setup_context(ctx, inputs, output, **kwargs):
   del output, kwargs
   ctx.save_for_backward(*inputs[:15])
-  ctx.meta = (inputs[15], inputs[16], inputs[17], inputs[18])
+  ctx.meta = (inputs[15], inputs[16], inputs[17], inputs[18], inputs[19])
 
 
 def _abs_wuv_joint_output_backward(ctx, grad_o):
@@ -5248,17 +5524,17 @@ def _abs_wuv_joint_output_backward(ctx, grad_o):
       q_nope, q_rope, c_kv, k_rope, w_uv, q_idx, k_idx, w_idx,
       topk_indices, lse_q, q_rope_cos, q_rope_sin, o_q_i8, o_scale, lse,
   ) = ctx.saved_tensors
-  scale, kl_scale, qb, seg = ctx.meta
+  scale, kl_scale, qb, seg, aligned_split_bwd = ctx.meta
   with spmd.no_typecheck():
     dq_n, dq_r, dc_kv, dk_r, dw_uv, dq_i, dk_i, dw_i = (
         sparse_mla_absorbed_wuv_joint_kl_bwd_fp8_op(
             q_nope, q_rope, c_kv, k_rope, w_uv, q_idx, k_idx, w_idx,
             topk_indices, lse_q, q_rope_cos, q_rope_sin,
             o_q_i8, o_scale, lse, grad_o.contiguous(),
-            scale, kl_scale, qb, seg,
+            scale, kl_scale, qb, seg, aligned_split_bwd,
         )
     )
-  return (dq_n, dq_r, dc_kv, dk_r, dw_uv, dq_i, dk_i, dw_i) + (None,) * 11
+  return (dq_n, dq_r, dc_kv, dk_r, dw_uv, dq_i, dk_i, dw_i) + (None,) * 12
 
 
 sparse_mla_absorbed_wuv_joint_output_op.register_autograd(
@@ -5345,11 +5621,14 @@ def sparse_mla_absorbed_wuv_fp8(
     seg: int | None = None,
     q_rope_cos: torch.Tensor | None = None,
     q_rope_sin: torch.Tensor | None = None,
+    aligned_split_bwd: bool = False,
+    save_bf16: bool = False,
 ) -> torch.Tensor:
   """Zero-remat Exact Absorbed SparseMLA + fused ``w_uv`` returning ``[B, T, H*D_v]``.
 
   All casts/contiguous/detaches are hoisted outside ``ATTENTION_INNER_ATTENTION``
-  so ``scan_body_policy`` saves strictly ``(o_q_i8, o_scale, lse)``.
+  so ``scan_body_policy`` saves strictly ``(o_q_i8, o_scale, lse)`` (or
+  ``(o_bf16, lse)`` when ``save_bf16=True``).
   """
   if (q_rope_cos is None) != (q_rope_sin is None):
     raise ValueError(
@@ -5384,14 +5663,22 @@ def sparse_mla_absorbed_wuv_fp8(
   )
   with spmd.no_typecheck():
     with annotate_region(ATTENTION_INNER_ATTENTION):
-      o_q_i8, o_scale, lse = sparse_mla_absorbed_wuv_fwd_fp8_op(
-          qn_d, qr_d, ckv_d, kr_d, wuv_d, topk_c, qcos_c, qsin_c,
-          float(scale), int(eff_qb), int(eff_seg),
-      )
+      if save_bf16:
+        o_saved, lse = sparse_mla_absorbed_wuv_fwd_bf16_op(
+            qn_d, qr_d, ckv_d, kr_d, wuv_d, topk_c, qcos_c, qsin_c,
+            float(scale), int(eff_qb), int(eff_seg),
+        )
+        o_scale = None
+      else:
+        o_saved, o_scale, lse = sparse_mla_absorbed_wuv_fwd_fp8_op(
+            qn_d, qr_d, ckv_d, kr_d, wuv_d, topk_c, qcos_c, qsin_c,
+            float(scale), int(eff_qb), int(eff_seg),
+        )
     if not with_kl:
       return sparse_mla_absorbed_wuv_output_op(
           qn_c, qr_c, ckv_c, kr_c, wuv_c, topk_c, qcos_c, qsin_c,
-          o_q_i8, o_scale, lse, float(scale), int(eff_qb), int(eff_seg),
+          o_saved, o_scale, lse, float(scale), int(eff_qb), int(eff_seg),
+          bool(aligned_split_bwd),
       )
     assert (
         q_idx is not None
@@ -5407,8 +5694,9 @@ def sparse_mla_absorbed_wuv_fp8(
         topk_c,
         lse_q.detach().contiguous(),
         qcos_c, qsin_c,
-        o_q_i8, o_scale, lse,
+        o_saved, o_scale, lse,
         float(scale), float(kl_scale), int(eff_qb), int(eff_seg),
+        bool(aligned_split_bwd),
     )
 
 
@@ -5432,11 +5720,13 @@ def sparse_mla_block_shared_wuv_fp8(
     seg: int | None = None,
     q_rope_cos: torch.Tensor | None = None,
     q_rope_sin: torch.Tensor | None = None,
+    save_bf16: bool = False,
 ) -> torch.Tensor:
   """Zero-remat Block-Shared SparseMLA + fused ``w_uv`` returning ``[B, T, H*D_v]``.
 
   All casts/contiguous/detaches are hoisted outside ``ATTENTION_INNER_ATTENTION``
-  so ``scan_body_policy`` saves strictly ``(o_q_i8, o_scale, lse)``.
+  so ``scan_body_policy`` saves strictly ``(o_q_i8, o_scale, lse)`` (or
+  ``(o_bf16, lse)`` when ``save_bf16=True``).
   """
   if (q_rope_cos is None) != (q_rope_sin is None):
     raise ValueError(
@@ -5473,16 +5763,24 @@ def sparse_mla_block_shared_wuv_fp8(
   )
   with spmd.no_typecheck():
     with annotate_region(ATTENTION_INNER_ATTENTION):
-      o_q_i8, o_scale, lse = sparse_mla_block_shared_wuv_fwd_fp8_op(
-          qn_d, qr_d, ckv_d, kr_d, wuv_d, topk_c,
-          q_pos_c, q_seg_c, k_seg_c, qcos_c, qsin_c,
-          float(scale), int(block_size), int(eff_seg),
-      )
+      if save_bf16:
+        o_saved, lse = sparse_mla_block_shared_wuv_fwd_bf16_op(
+            qn_d, qr_d, ckv_d, kr_d, wuv_d, topk_c,
+            q_pos_c, q_seg_c, k_seg_c, qcos_c, qsin_c,
+            float(scale), int(block_size), int(eff_seg),
+        )
+        o_scale = None
+      else:
+        o_saved, o_scale, lse = sparse_mla_block_shared_wuv_fwd_fp8_op(
+            qn_d, qr_d, ckv_d, kr_d, wuv_d, topk_c,
+            q_pos_c, q_seg_c, k_seg_c, qcos_c, qsin_c,
+            float(scale), int(block_size), int(eff_seg),
+        )
     if not with_kl:
       return sparse_mla_block_shared_wuv_output_op(
           qn_c, qr_c, ckv_c, kr_c, wuv_c, topk_c,
           q_pos_c, q_seg_c, k_seg_c, qcos_c, qsin_c,
-          o_q_i8, o_scale, lse, float(scale), int(block_size), int(eff_seg),
+          o_saved, o_scale, lse, float(scale), int(block_size), int(eff_seg),
       )
     assert q_idx is not None and k_idx is not None and w_idx is not None
     return sparse_mla_block_shared_wuv_joint_output_op(
@@ -5491,12 +5789,13 @@ def sparse_mla_block_shared_wuv_fp8(
         k_idx.contiguous(),
         w_idx.float().contiguous(),
         topk_c, q_pos_c, q_seg_c, k_seg_c, qcos_c, qsin_c,
-        o_q_i8, o_scale, lse,
+        o_saved, o_scale, lse,
         float(scale), float(kl_scale), int(block_size), int(eff_seg),
     )
 
 
 __all__ = [
+    "delta_from_bf16_output_bshd",
     "delta_from_fp8_output_bshd",
     "dequantize_output_bshd",
     "quantize_output_bshd",

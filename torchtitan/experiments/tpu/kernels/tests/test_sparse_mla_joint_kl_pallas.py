@@ -569,6 +569,174 @@ class SparseMlaJointKlPallasTest(unittest.TestCase):
           a, r = np.asarray(g_in[gi], np.float32), np.asarray(g_ext[gi], np.float32)
           self.assertLess(np.linalg.norm(a - r) / (np.linalg.norm(r) + 1e-8), 1e-2)
 
+  def test_pack_aligned_split_padded_roundtrip(self):
+    """Verifies lossless [lo_all | hi_all] aligned-split u32 packing."""
+    from torchtitan.experiments.tpu.kernels._tokamax_sparse_mla import (
+        training_pallas_mosaic_tpu_kernel as fwd_k,
+    )
+
+    self.assertEqual(fwd_k.aligned_split_row_width(512, 64, 128), (384, 384))
+    self.assertEqual(fwd_k.aligned_split_row_width(512, 64, 0), (320, 384))
+    self.assertEqual(fwd_k.aligned_split_row_width(128, 64, 128), (192, 256))
+
+    rng = np.random.default_rng(109)
+    for d_nope, d_rope, d_idx in ((512, 64, 128), (512, 64, 0), (128, 64, 128)):
+      with self.subTest(d_nope=d_nope, d_rope=d_rope, d_idx=d_idx):
+        s = 128
+        ckv = jnp.asarray(rng.standard_normal((s, d_nope)), dtype=jnp.bfloat16)
+        kr = jnp.asarray(rng.standard_normal((s, d_rope)), dtype=jnp.bfloat16)
+        ki = (
+            jnp.asarray(rng.standard_normal((s, d_idx)), dtype=jnp.bfloat16)
+            if d_idx > 0
+            else None
+        )
+        packed = fwd_k.pack_aligned_split_padded(ckv, kr, ki)
+        _, w_pad = fwd_k.aligned_split_row_width(d_nope, d_rope, d_idx)
+        self.assertEqual(packed.shape, (s, w_pad))
+        self.assertEqual(packed.dtype, jnp.uint32)
+        hn = d_nope // 2
+        lo_all, hi_all = fwd_k.unpack_u32_pair_vmem(
+            packed, use_unpack_elem=False
+        )
+        np.testing.assert_array_equal(
+            np.asarray(lo_all[:, :hn]), np.asarray(ckv[:, :hn])
+        )
+        np.testing.assert_array_equal(
+            np.asarray(hi_all[:, :hn]), np.asarray(ckv[:, hn:])
+        )
+        np.testing.assert_array_equal(
+            np.asarray(lo_all[:, hn : hn + d_rope]), np.asarray(kr)
+        )
+        if d_idx > 0:
+          np.testing.assert_array_equal(
+              np.asarray(hi_all[:, hn : hn + d_idx]), np.asarray(ki)
+          )
+
+  def test_joint_kl_aligned_split_and_save_bf16_wuv(self):
+    """Exact aligned_split_bwd (lossless) & pure-BF16 save_bf16 zero-remat wuv."""
+    rng = np.random.default_rng(701)
+    b, t, s, h, d_nope, d_rope, d_v, h_idx, d_idx, k_top = (
+        2, 16, 64, 16, 128, 64, 64, 16, 128, 16
+    )
+    scale = (d_nope + d_rope) ** -0.5
+    kl_scale = 0.25
+    qn = jnp.asarray(rng.standard_normal((b, t, h, d_nope)) * 0.25, dtype=jnp.bfloat16)
+    qr = jnp.asarray(rng.standard_normal((b, t, h, d_rope)) * 0.25, dtype=jnp.bfloat16)
+    ckv = jnp.asarray(rng.standard_normal((b, s, d_nope)) * 0.25, dtype=jnp.bfloat16)
+    kr = jnp.asarray(rng.standard_normal((b, s, d_rope)) * 0.25, dtype=jnp.bfloat16)
+    w_uv = jnp.asarray(rng.standard_normal((h, d_v, d_nope)) * 0.15, dtype=jnp.bfloat16)
+    qi = jnp.asarray(rng.standard_normal((b, t, h_idx, d_idx)) * 0.2, dtype=jnp.bfloat16)
+    ki = jnp.asarray(rng.standard_normal((b, s, d_idx)) * 0.2, dtype=jnp.bfloat16)
+    wi = jnp.asarray(rng.uniform(0.1, 0.5, size=(b, t, h_idx)), dtype=jnp.float32)
+    do_lat = jnp.asarray(rng.standard_normal((b, t, h, d_nope)) * 0.25, dtype=jnp.bfloat16)
+    do_bshd = jnp.asarray(rng.standard_normal((b, t, h * d_v)) * 0.25, dtype=jnp.bfloat16)
+    topk, lse_q = _make_causal_topk_and_lse(rng, qi, ki, wi, k_top)
+
+    # 1. Remat path: aligned_split lossless vs BF16 baseline.
+    o_p, lse_p = sparse_mla_pallas.sparse_mla_absorbed_fwd_jax(
+        qn, qr, ckv, kr, topk, scale=scale, qb=4, seg=128,
+        use_sparse_core=False, interpret=True,
+    )
+    base_7 = sparse_mla_pallas.sparse_mla_absorbed_joint_kl_bwd_jax(
+        qn, qr, ckv, kr, qi, ki, wi, topk, lse_q, o_p, lse_p, do_lat,
+        scale=scale, kl_scale=kl_scale, qb=4, seg=128,
+        use_sparse_core=False, interpret=True,
+    )
+    aligned_7 = sparse_mla_pallas.sparse_mla_absorbed_joint_kl_bwd_jax(
+        qn, qr, ckv, kr, qi, ki, wi, topk, lse_q, o_p, lse_p, do_lat,
+        scale=scale, kl_scale=kl_scale, qb=4, seg=128,
+        use_sparse_core=False, interpret=True,
+        aligned_split_bwd=True,
+    )
+    names_7 = ("dq_nope", "dq_rope", "dc_kv", "dk_rope", "dq_idx", "dk_idx", "dw_idx")
+    for name, got, ref in zip(names_7, aligned_7, base_7, strict=True):
+      g = np.asarray(got, dtype=np.float32)
+      r = np.asarray(ref, dtype=np.float32)
+      rel_l2 = float(np.linalg.norm(g - r) / max(float(np.linalg.norm(r)), 1e-6))
+      self.assertLessEqual(rel_l2, 7.5e-5, f"remat aligned {name} rel_l2={rel_l2:.4e}")
+
+    # 2. Pure-BF16 zero-remat wuv path (save_bf16=True, o_scale=None):
+    # exact BF16 match vs unfused reference with zero FP8 quantization error.
+    o_bf16, lse_bf16 = sparse_mla_pallas.sparse_mla_absorbed_wuv_fwd_fp8_jax(
+        qn, qr, ckv, kr, w_uv, topk, scale=scale, qb=4, seg=128,
+        use_sparse_core=False, save_bf16=True, interpret=True,
+    )
+    self.assertEqual(o_bf16.dtype, jnp.bfloat16)
+    self.assertEqual(o_bf16.shape, do_bshd.shape)
+    o_ref_bshd = jnp.einsum(
+        "bthc,hdc->bthd",
+        o_p.astype(jnp.float32),
+        w_uv.astype(jnp.float32),
+    ).astype(jnp.bfloat16).reshape(o_bf16.shape)
+    np.testing.assert_allclose(
+        np.asarray(o_bf16, dtype=np.float32),
+        np.asarray(o_ref_bshd, dtype=np.float32),
+        rtol=1e-2, atol=2e-2,
+    )
+    do_lat_ref = jnp.einsum(
+        "bthd,hdc->bthc",
+        do_bshd.reshape(b, t, h, d_v).astype(jnp.float32),
+        w_uv.astype(jnp.float32),
+    ).astype(jnp.bfloat16)
+    dw_uv_ref = jnp.einsum(
+        "bthd,bthc->hdc",
+        do_bshd.reshape(b, t, h, d_v).astype(jnp.float32),
+        o_p.astype(jnp.float32),
+    ).astype(w_uv.dtype)
+    for kl_sc, force_unp in ((0.25, False), (0.25, True), (0.0, False)):
+      with self.subTest(save_bf16=True, kl_sc=kl_sc, force_unp=force_unp):
+        bf16_wuv = sparse_mla_pallas.sparse_mla_absorbed_wuv_bwd_fp8_jax(
+            qn, qr, ckv, kr, w_uv,
+            qi if kl_sc > 0 else None,
+            ki if kl_sc > 0 else None,
+            wi if kl_sc > 0 else None,
+            topk, lse_q if kl_sc > 0 else None,
+            o_bf16, None, lse_bf16, do_bshd,
+            scale=scale, kl_scale=kl_sc, qb=4, seg=128,
+            use_sparse_core=False, interpret=True,
+            aligned_split_bwd=True, _force_unpacked_bwd=force_unp,
+        )
+        if kl_sc > 0:
+          ref_unfused = sparse_mla_pallas.sparse_mla_absorbed_joint_kl_bwd_jax(
+              qn, qr, ckv, kr, qi, ki, wi, topk, lse_q,
+              o_p, lse_bf16, do_lat_ref,
+              scale=scale, kl_scale=kl_sc, qb=4, seg=128,
+              use_sparse_core=False, interpret=True,
+          )
+          ref_tuple = (*ref_unfused[:4], dw_uv_ref, *ref_unfused[4:])
+        else:
+          ref_unfused = sparse_mla_pallas.sparse_mla_absorbed_bwd_jax(
+              qn, qr, ckv, kr, topk, o_p, lse_bf16, do_lat_ref,
+              scale=scale, qb=4, seg=128,
+              use_sparse_core=False, interpret=True,
+          )
+          ref_tuple = (*ref_unfused, dw_uv_ref)
+        for gi, (got, ref) in enumerate(zip(bf16_wuv, ref_tuple, strict=True)):
+          g = np.asarray(got, dtype=np.float32)
+          r = np.asarray(ref, dtype=np.float32)
+          self.assertTrue(np.all(np.isfinite(g)), f"wuv bf16 non-finite grad[{gi}]")
+          rel_l2 = float(np.linalg.norm(g - r) / max(float(np.linalg.norm(r)), 1e-6))
+          self.assertLess(rel_l2, 5.0e-3, f"wuv bf16 grad[{gi}] rel_l2={rel_l2:.4e}")
+
+  def test_delta_from_bf16_output_bshd_pallas_parity(self):
+    key = jax.random.PRNGKey(321)
+    k1, k2 = jax.random.split(key)
+    b, t, h, d_v = 2, 32, 128, 128
+    o_bf16 = jax.random.normal(k1, (b, t, h * d_v), dtype=jnp.bfloat16)
+    do_bf16 = jax.random.normal(k2, (b, t, h * d_v), dtype=jnp.bfloat16)
+    got = sparse_mla_pallas.delta_from_bf16_output_bshd(
+        o_bf16, do_bf16, h=h, d_v=d_v, use_pallas=True, interpret=True
+    )
+    ref = sparse_mla_pallas.delta_from_bf16_output_bshd(
+        o_bf16, do_bf16, h=h, d_v=d_v, use_pallas=False
+    )
+    np.testing.assert_allclose(
+        np.asarray(got, dtype=np.float32),
+        np.asarray(ref, dtype=np.float32),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

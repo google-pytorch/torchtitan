@@ -625,6 +625,11 @@ class DeepSeekV32Attention(Attention):
     """Keep attention output in e4m3 (with per-token/head FP32 scales) inside
     ``ATTENTION_INNER_ATTENTION`` so backward skips forward replay while
     halving saved-output HBM bytes."""
+    save_output_bf16: bool = False
+    """Zero-remat fused-``w_uv`` pure-BF16 output save inside
+    ``ATTENTION_INNER_ATTENTION`` for ``sparse_attention='absorbed'``. Saves
+    ``[B, T, H * D_v]`` BF16 (4x smaller than ``O_latent``) + FP32 ``lse`` with
+    zero FP8 quantization, eliminating ``sparse_mla_fwd`` replay in backward."""
     fused_output_quant: bool = False
     """Quantize MLA Splash output inside the forward kernel epilogue so no BF16
     output reaches HBM. Requires ``save_output_fp8=True`` and
@@ -639,6 +644,10 @@ class DeepSeekV32Attention(Attention):
     """Opt-in pooled-query Block-Shared Top-K group size (1, 2, 4, or 8) for
     ``sparse_attention="absorbed"``. 1 runs exact per-query DeepSeek-V3.2
     top-k."""
+    aligned_split_bwd: bool = False
+    """Opt-in aligned-split KV packing (``[384]`` u32 rows with elementwise
+    unpack) for Exact (``index_share_block_size == 1``)
+    ``sparse_attention="absorbed"`` backward."""
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -697,6 +706,16 @@ class DeepSeekV32Attention(Attention):
       raise ValueError(
           "index_share_block_size > 1 requires sparse_attention='absorbed'."
       )
+    if config.aligned_split_bwd:
+      if config.sparse_attention != "absorbed":
+        raise ValueError(
+            "aligned_split_bwd=True requires sparse_attention='absorbed'."
+        )
+      if config.index_share_block_size != 1:
+        raise ValueError(
+            "aligned_split_bwd=True requires index_share_block_size == 1 "
+            "(exact absorbed mode)."
+        )
     if config.save_output_fp8 and config.sparse_attention not in (
         "mla",
         "absorbed",
@@ -704,6 +723,16 @@ class DeepSeekV32Attention(Attention):
       raise ValueError(
           "save_output_fp8=True requires sparse_attention in ('mla', 'absorbed')."
       )
+    if config.save_output_bf16:
+      if config.sparse_attention != "absorbed":
+        raise ValueError(
+            "save_output_bf16=True requires sparse_attention='absorbed'."
+        )
+      if config.save_output_fp8:
+        raise ValueError(
+            "save_output_bf16=True and save_output_fp8=True are mutually"
+            " exclusive."
+        )
     if config.sparse_attention == "mla":
       check_mla_kernel_shapes(self, "sparse_attention='mla'")
     elif config.sparse_attention == "absorbed":
@@ -735,11 +764,13 @@ class DeepSeekV32Attention(Attention):
     self.use_pallas_kl_bwd = config.use_pallas_kl_bwd
     self.use_pallas_mask_bits_indexer = config.use_pallas_mask_bits_indexer
     self.save_output_fp8 = config.save_output_fp8
+    self.save_output_bf16 = config.save_output_bf16
     self.fused_output_quant = config.fused_output_quant
     self.sparse_mla_qb = config.sparse_mla_qb
     self.sparse_mla_seg = config.sparse_mla_seg
     self.cp_reduce_dtype = TORCH_DTYPE_MAP[config.cp_reduce_dtype]
     self.index_share_block_size = config.index_share_block_size
+    self.aligned_split_bwd = config.aligned_split_bwd
     self.indexer_loss = (
         config.indexer_loss.build() if config.indexer_loss is not None else None
     )
@@ -1009,7 +1040,7 @@ class DeepSeekV32Attention(Attention):
     use_in_vmem_q_rope = (
         sparse
         and _use_tpu_pallas_ops(q_nope_TH)
-        and self.save_output_fp8
+        and (self.save_output_fp8 or self.save_output_bf16)
         and positions is not None
         and _is_exact_complex_rope(self.rope)
         and self.qk_rope_head_dim > 0
@@ -1202,7 +1233,7 @@ class DeepSeekV32Attention(Attention):
                 int(eff_bkv),
                 False,
             )
-          if self.save_output_fp8:
+          if self.save_output_fp8 or self.save_output_bf16:
             w_uv_t = w_uv.type_as(q_abs)
             return sparse_mla_block_shared_wuv_fp8(
                 q_abs,
@@ -1223,6 +1254,7 @@ class DeepSeekV32Attention(Attention):
                 seg=self.sparse_mla_seg,
                 q_rope_cos=q_rope_cos,
                 q_rope_sin=q_rope_sin,
+                save_bf16=self.save_output_bf16,
             )
           return sparse_mla_block_shared_joint(
               q_abs,
@@ -1280,7 +1312,7 @@ class DeepSeekV32Attention(Attention):
                 8,
                 False,
             )
-        if self.save_output_fp8:
+        if self.save_output_fp8 or self.save_output_bf16:
           w_uv_t = w_uv.type_as(q_abs)
           return sparse_mla_absorbed_wuv_fp8(
               q_abs,
@@ -1299,6 +1331,8 @@ class DeepSeekV32Attention(Attention):
               seg=self.sparse_mla_seg,
               q_rope_cos=q_rope_cos,
               q_rope_sin=q_rope_sin,
+              aligned_split_bwd=self.aligned_split_bwd,
+              save_bf16=self.save_output_bf16,
           )
         return sparse_mla_absorbed_joint(
             q_abs,
@@ -1314,6 +1348,7 @@ class DeepSeekV32Attention(Attention):
             kl_scale=kl_scale,
             qb=self.sparse_mla_qb,
             seg=self.sparse_mla_seg,
+            aligned_split_bwd=self.aligned_split_bwd,
         )
 
       return self._absorbed_sparse_mla_reference(
@@ -1334,7 +1369,11 @@ class DeepSeekV32Attention(Attention):
       )
 
     with spmd.no_typecheck():
-      if self.save_output_fp8 and sparse and _use_tpu_pallas_ops(q_abs):
+      if (
+          (self.save_output_fp8 or self.save_output_bf16)
+          and sparse
+          and _use_tpu_pallas_ops(q_abs)
+      ):
         o_tv = _run_core().reshape(num_tokens, -1)
       else:
         o_latent = _run_core()

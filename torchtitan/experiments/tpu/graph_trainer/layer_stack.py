@@ -72,6 +72,7 @@ from torchtitan.experiments.tpu.components.unflatten_shim import (
 )
 from torchtitan.experiments.tpu.graph_trainer.scan_fsdp import (
     check_grad_reduce_deferrable,
+    fence_deferred_carry_grad_init,
     gather_like,
     gather_slice,
     gather_slice_deferred,
@@ -3291,8 +3292,13 @@ class LayerStack:
                         saved_out=saved_regions_out,
                     )
                     if deferred:
-                        cl_out, _ = cl_out
-                    h_a_last, partial_b_last, base_b_last = cl_out
+                        cl_out, cl_pending_out = cl_out
+                        h_a_last, partial_b_last, base_b_last = cl_out
+                        h_a_last = fence_deferred_carry_grad_init(
+                            h_a_last, cl_pending_out
+                        )
+                    else:
+                        h_a_last, partial_b_last, base_b_last = cl_out
                     base_b_2d = base_b_last.reshape(-1, base_b_last.shape[-1])
                     comb_b_last = routed.ep_combine_rs_stage(
                         partial_b_last, base_b_2d
@@ -3316,7 +3322,8 @@ class LayerStack:
                         saved_out=saved_regions_out,
                     )
                 if deferred:
-                    carry, _ = carry
+                    carry, pending_out = carry
+                    carry = fence_deferred_carry_grad_init(carry, pending_out)
             counts_ys, stats_ys, drop_ys = _split_scan_ys_full(
                 ys, has_load_stats, has_drop_stats
             )

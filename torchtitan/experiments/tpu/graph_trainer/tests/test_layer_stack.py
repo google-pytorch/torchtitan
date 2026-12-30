@@ -11,6 +11,7 @@ import copy
 import dataclasses
 import functools
 import itertools
+import types
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -1592,10 +1593,66 @@ class TestDeepSeekV3(unittest.TestCase):
                 got.to_local(), want.to_local(), rtol=0, atol=0
             )
             shard = got_stack.holder_of(name)._parameters[key].to_local()[0]
-            carry = scan_fsdp.pending_grad(
-                shard, got_stack.fsdp_plan[key], shard.shape
-            )
+            spec = got_stack.fsdp_plan[key]
+            full_shape = scan_fsdp.gathered_shape(shard.shape, spec)
+            carry = scan_fsdp.pending_grad(shard, spec, full_shape)
             self.assertEqual(carry.dtype, torch.float32)
+            if spec.sharded and spec.gather_dim != 0:
+                self.assertEqual(
+                    carry.shape[0], full_shape[spec.gather_dim]
+                )
+
+    def test_fence_deferred_carry_grad_init_fences_only_zero_carries(self):
+        """``fence_deferred_carry_grad_init`` fences zero carries on TPU and is exact."""
+        carry = torch.randn(4, 8, requires_grad=True)
+        pending = {
+            "w13": torch.zeros(16, 8, dtype=torch.float32, requires_grad=True),
+            "w2": torch.zeros(8, 16, dtype=torch.float32, requires_grad=True),
+        }
+        barrier_calls: list[list[torch.Tensor]] = []
+
+        def fake_barrier(tensors):
+            barrier_calls.append(list(tensors))
+            return [t.clone() for t in tensors]
+
+        fake_tpu = types.SimpleNamespace(
+            ops=types.SimpleNamespace(optimization_barrier=fake_barrier)
+        )
+        # CPU: no barrier invoked, exact zero gradients on pending and pass-through on carry.
+        with patch.object(torch, "tpu", fake_tpu, create=True):
+            out = scan_fsdp.fence_deferred_carry_grad_init(carry, pending)
+            loss = (out * 3.0).sum()
+            loss.backward()
+        self.assertEqual(len(barrier_calls), 0)
+        torch.testing.assert_close(
+            carry.grad, torch.full_like(carry, 3.0), rtol=0, atol=0
+        )
+        for p in pending.values():
+            torch.testing.assert_close(
+                p.grad, torch.zeros_like(p), rtol=0, atol=0
+            )
+
+        # Simulated TPU device.type == "tpu": barrier invoked strictly on the
+        # two zero carries (not on grad_carry).
+        class _FakeTpuDevice:
+            type = "tpu"
+
+        carry2 = torch.randn(4, 8, requires_grad=True)
+        pending2 = {
+            "w13": torch.zeros(16, 8, dtype=torch.float32, requires_grad=True),
+            "w2": torch.zeros(8, 16, dtype=torch.float32, requires_grad=True),
+        }
+        with (
+            patch.object(torch, "tpu", fake_tpu, create=True),
+            patch.object(torch.Tensor, "device", _FakeTpuDevice()),
+        ):
+            out2 = scan_fsdp.fence_deferred_carry_grad_init(carry2, pending2)
+            (out2 * 2.0).sum().backward()
+        self.assertEqual(len(barrier_calls), 1)
+        self.assertEqual(len(barrier_calls[0]), 2)
+        self.assertEqual(tuple(barrier_calls[0][0].shape), (16, 8))
+        self.assertEqual(tuple(barrier_calls[0][1].shape), (8, 16))
+        self.assertTrue(all((t == 0).all() for t in barrier_calls[0]))
 
     def test_deferred_grad_reduce_refuses_an_unknown_name(self):
         """A misspelt name would defer nothing and look like a no-op run."""

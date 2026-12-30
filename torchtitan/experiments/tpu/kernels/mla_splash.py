@@ -736,6 +736,62 @@ def _rope_packed(q, cos, sin, dr, *, scale, interpret):
   )(q, cos, sin)
 
 
+def _delta_kernel(o_ref, do_ref, d_ref, *, heads):
+  """``sum_d(do * o)`` in f32 per token and head on one ``[rows, heads * 128]``
+  block, written straight to ``d [heads, 1, rows]``."""
+  for h in range(heads):
+    cols = slice(h * NUM_LANES, (h + 1) * NUM_LANES)
+    d_h = jnp.sum(
+        do_ref[:, cols].astype(jnp.float32) * o_ref[:, cols].astype(jnp.float32),
+        axis=-1,
+        keepdims=True,
+    )
+    d_ref[h] = jnp.transpose(
+        jnp.broadcast_to(d_h, (d_h.shape[0], NUM_LANES))
+    )[:1, :]
+
+
+def _delta_blocks(s, heads, itemsize):
+  """``(rows, heads_per_step)`` for ``_delta_packed`` within VMEM limit."""
+  limit = _VMEM_LIMIT_FRACTION * (_vmem_capacity_bytes() or _DEFAULT_VMEM_BYTES)
+  for rows in (r for r in (1024, 512, 256, 128) if s % r == 0):
+    for hp in (16, 8, 4, 2, 1):
+      if heads % hp == 0 and rows * hp * NUM_LANES * (4 * itemsize + 8) <= limit:
+        return rows, hp
+  raise ValueError(
+      f"no delta block of 128 to 1024 rows fits {limit / 2**20:.0f} MiB of "
+      f"VMEM at S={s}, H={heads}, {itemsize}-byte o/do")
+
+
+def _delta_packed(o, do, *, interpret):
+  """``d = sum(do * o, axis=-1)`` as ``[B, H, 1, S]`` f32 from packed ``[B, S, H*128]``.
+
+  A Pallas kernel rather than ``jnp.sum``: XLA's reduction to ``[S, H]{1,0}``
+  demands ``{3,2,1,0:T(8,128)}`` on ``[S//8, 8, H, 128]``, inserting a 256 MiB
+  f32 materialization + ``{3,1,2,0}->{3,2,1,0}`` copy on ``do`` and a 128 MiB
+  ``{3,1,2,0}->{3,2,1,0}`` copy on saved ``o`` per microbatch per layer.
+  """
+  b, s, width = o.shape
+  h = width // NUM_LANES
+  rows, hp = _delta_blocks(s, h, o.dtype.itemsize)
+  cap = _vmem_capacity_bytes()
+  return pl.pallas_call(
+      functools.partial(_delta_kernel, heads=hp),
+      grid=(b, s // rows, h // hp),
+      in_specs=[
+          pl.BlockSpec((None, rows, hp * NUM_LANES), lambda b_, r, g: (b_, r, g)),
+          pl.BlockSpec((None, rows, hp * NUM_LANES), lambda b_, r, g: (b_, r, g)),
+      ],
+      out_specs=pl.BlockSpec((None, hp, 1, rows), lambda b_, r, g: (b_, g, 0, r)),
+      out_shape=jax.ShapeDtypeStruct((b, h, 1, s), jnp.float32),
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=("parallel", "parallel", "parallel"),
+          vmem_limit_bytes=(None if cap is None
+                            else int(_VMEM_LIMIT_FRACTION * cap))),
+      interpret=interpret, name="mla_delta_d",
+  )(o, do)
+
+
 def _round_up(x, m):
   return -(-x // m) * m
 
@@ -1032,15 +1088,7 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
   width = 2 * NUM_LANES
   qw = heads * (dn + dr)
   segment_ids = segment_ids.astype(jnp.int32)
-  # Reduce D=128 in native [B, S, H, D] layout first (256 MiB -> 2 MiB), fence
-  # backward [H, S] layout propagation across the reduction so XLA does not
-  # insert 4x 128 MiB {3,1,2,0}->{3,2,1,0} copies on saved o and do, then transpose.
-  d_bsh = jnp.sum(
-      do.reshape(b, s, h, NUM_LANES).astype(jnp.float32)
-      * o.reshape(b, s, h, NUM_LANES).astype(jnp.float32),
-      axis=-1,
-  )
-  d = jnp.swapaxes(jax.lax.optimization_barrier(d_bsh), 1, 2)[:, :, None, :]
+  d = _delta_packed(o, do, interpret=interpret)
   cap = _vmem_capacity_bytes()
   if split is None:
     split = cap is not None and _fused_bwd_vmem_bytes(

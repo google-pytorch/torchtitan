@@ -20,9 +20,17 @@ from typing import Any
 
 import spmd_types as spmd
 import torch
+import torch.nn.functional as F
 
 from torchtitan.config import derive
 from torchtitan.config.transform import ModelConfigConverter
+from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
+from torchtitan.experiments.tpu.components.remat_regions import (
+    ATTENTION_QKV_A,
+    ATTENTION_WO,
+    annotate_region,
+)
 from torchtitan.experiments.tpu.components.unflatten_shim import (
     get_unflatten_seq_len,
 )
@@ -30,8 +38,86 @@ from torchtitan.experiments.tpu.distributed.cp_attention import (
     register_tpu_cp_validator,
 )
 from torchtitan.models.common.attention import AttentionMasksType
+from torchtitan.models.common.linear import (
+    ColumnParallelLinear,
+    Linear,
+    RowParallelLinear,
+)
 from torchtitan.models.common.rope import ComplexRoPE
 from torchtitan.models.deepseek_v3.model import Attention
+
+
+def _is_plain_single_linear(proj: torch.nn.Module) -> bool:
+  """Whether ``proj`` is a single-projection Linear (including SimpleFSDP dynamic subclasses)."""
+  if not isinstance(proj, torch.nn.Linear):
+    return False
+  if getattr(proj, "num_linears", 1) != 1:
+    return False
+  forward = type(proj).forward
+  if forward is torch.nn.Linear.forward:
+    return True
+  return (
+      forward in (Linear.forward, ColumnParallelLinear.forward, RowParallelLinear.forward)
+      and type(proj)._linear is Linear._linear
+  )
+
+
+def apply_qkv_a_with_remat_region(
+    proj: torch.nn.Module, x_TD: torch.Tensor
+) -> torch.Tensor:
+  """Runs ``wq_a(x)`` / ``wkv_a(x)`` tagging only the GEMM as ``ATTENTION_QKV_A``."""
+  if _is_plain_single_linear(proj):
+    tp_group = (
+        spmd_mesh_group(MeshAxisName.TP)
+        if isinstance(proj, ColumnParallelLinear)
+        else None
+    )
+    if tp_group is not None:
+      x_TD = spmd.redistribute(
+          x_TD,
+          tp_group,
+          src=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
+          dst=spmd.R,
+          backward_options={"op_dtype": x_TD.dtype},
+      )
+    weight, bias = proj.weight, proj.bias
+    with annotate_region(ATTENTION_QKV_A):
+      return F.linear(x_TD, weight, bias)
+  return proj(x_TD)
+
+
+def apply_wo_with_remat_region(
+    wo: torch.nn.Module, o_TV: torch.Tensor
+) -> torch.Tensor:
+  """Runs ``wo(o_TV)`` tagging only the projection compute as ``ATTENTION_WO``.
+
+  Reads ``wo.weight`` / ``wo.bias`` outside ``annotate_region`` (as
+  ``GATED_DELTA_IN_PROJ`` does) so an FSDP all-gather on parameter access is
+  never tagged ``MUST_SAVE``. Uses ``type(wo).forward`` rather than ``type(wo)``
+  so SimpleFSDP's dynamic parameter-subclass wrapper is handled transparently.
+  """
+  if _is_plain_single_linear(wo):
+    tp_group = (
+        spmd_mesh_group(MeshAxisName.TP)
+        if isinstance(wo, RowParallelLinear)
+        else None
+    )
+    if tp_group is None:
+      weight, bias = wo.weight, wo.bias
+      with annotate_region(ATTENTION_WO):
+        return F.linear(o_TV, weight, bias)
+    if wo.bias is None:
+      weight = wo.weight
+      with annotate_region(ATTENTION_WO):
+        output = F.linear(o_TV, weight, None)
+        return spmd.redistribute(
+            output,
+            tp_group,
+            src=spmd.P,
+            dst=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
+            backward_options={"op_dtype": output.dtype},
+        )
+  return wo(o_TV)
 
 
 def mla_kernel_inputs(
@@ -68,7 +154,7 @@ def mla_kernel_inputs(
   batch = num_tokens // seq
 
   q_TQ = attention.wq_b(q_latent)                  # Q = H * (128 + Dr)
-  kv_a_TL = attention.wkv_a(x)                     # L = kv_lora_rank + Dr
+  kv_a_TL = apply_qkv_a_with_remat_region(attention.wkv_a, x)  # L = kv_lora_rank + Dr
   c_kv_TC, k_pe_TR = torch.split(
       kv_a_TL, [attention.kv_lora_rank, attention.qk_rope_head_dim], dim=-1)
 
@@ -137,7 +223,7 @@ class TpuMLAAttention(Attention):
     )
 
     x = self._gather_tp_input(x)
-    q_latent = self.q_norm(self.wq_a(x))
+    q_latent = self.q_norm(apply_qkv_a_with_remat_region(self.wq_a, x))
     inputs = mla_kernel_inputs(
         self, x, q_latent, attention_masks, positions, segment_ids)
     # The Pallas op has no spmd_types rule: run it unchecked, then give the
@@ -153,7 +239,7 @@ class TpuMLAAttention(Attention):
       o_TV = o_BSV.view(x.shape[0], -1)
     if spmd.is_type_checking():
       spmd.assert_type(o_TV, spmd.V, spmd.PartitionSpec(("dp", "cp"), "tp"))
-    return self.wo(o_TV)
+    return apply_wo_with_remat_region(self.wo, o_TV)
 
 
 @register_tpu_cp_validator

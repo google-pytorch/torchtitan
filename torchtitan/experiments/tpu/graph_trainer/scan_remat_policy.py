@@ -31,12 +31,16 @@ from torch.utils.checkpoint import (
 from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INDEXER_MASK,
     ATTENTION_INNER_ATTENTION,
+    ATTENTION_QKV_A,
+    ATTENTION_WO,
+    FEED_FORWARD_W13,
     GATED_DELTA_CORE,
     GATED_DELTA_IN_PROJ,
     LAYER_OUTPUT,
     MOE_EXPERT_COUNTS,
     MOE_ROE_ROUTING,
     MOE_ROUTING,
+    MOE_SHARED_EXPERTS_W13,
     REMAT_REGION,
 )
 
@@ -51,11 +55,15 @@ __all__ = [
 SCAN_SAVE_REGIONS = frozenset({
     ATTENTION_INDEXER_MASK,
     ATTENTION_INNER_ATTENTION,
+    ATTENTION_QKV_A,
+    ATTENTION_WO,
+    FEED_FORWARD_W13,
     GATED_DELTA_CORE,
     GATED_DELTA_IN_PROJ,
     LAYER_OUTPUT,
     MOE_ROUTING,
     MOE_ROE_ROUTING,
+    MOE_SHARED_EXPERTS_W13,
 })
 # The ones only the scan body marks, so the unrolled policy does not know them.
 SCAN_ONLY_SAVE_REGIONS = frozenset({

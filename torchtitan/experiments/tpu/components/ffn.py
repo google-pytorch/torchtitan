@@ -17,12 +17,21 @@ from torchtitan.config import derive
 from torchtitan.config.transform import ModelConfigConverter
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
+from torchtitan.experiments.tpu.components.remat_regions import (
+    FEED_FORWARD_W13,
+    MOE_SHARED_EXPERTS_W13,
+    annotate_region,
+)
 from torchtitan.models.common.decoder_sharding import (
     colwise_config,
     dense_activation_placement,
 )
 from torchtitan.models.common.feed_forward import FeedForward
-from torchtitan.models.common.linear import ColumnParallelLinear, Linear
+from torchtitan.models.common.linear import (
+    ColumnParallelLinear,
+    Linear,
+    SharedExpertRowParallelLinear,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +99,9 @@ class TpuTwoProjFeedForward(FeedForward):
       gate_bias = up_bias = None
     else:
       gate_bias, up_bias = bias.unbind(0)
-    return F.linear(x, gate_weight, gate_bias), F.linear(x, up_weight, up_bias)
+    region = getattr(self, "_w13_remat_region", FEED_FORWARD_W13)
+    with annotate_region(region):
+      return F.linear(x, gate_weight, gate_bias), F.linear(x, up_weight, up_bias)
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
     gate_TF, up_TF = remat.region(
@@ -241,6 +252,11 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
     ).build()
     self.w2 = config.w2.build()
     self.activation_fn = config.activation_fn.build()
+    self._w13_remat_region = (
+        MOE_SHARED_EXPERTS_W13
+        if isinstance(self.w2, SharedExpertRowParallelLinear)
+        else FEED_FORWARD_W13
+    )
     self.register_state_dict_post_hook(self._stack_w13_on_save)
     self.register_load_state_dict_pre_hook(self._flatten_w13_on_load)
 
@@ -295,7 +311,9 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
       gate_bias = up_bias = None
     else:
       gate_bias, up_bias = torch.chunk(bias, 2, dim=0)
-    return F.linear(x, gate_weight, gate_bias), F.linear(x, up_weight, up_bias)
+    region = getattr(self, "_w13_remat_region", FEED_FORWARD_W13)
+    with annotate_region(region):
+      return F.linear(x, gate_weight, gate_bias), F.linear(x, up_weight, up_bias)
 
 
 class TpuSingleProjPackedFeedForward(TpuPackedFeedForward):

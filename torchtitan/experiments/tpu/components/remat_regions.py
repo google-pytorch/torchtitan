@@ -27,6 +27,12 @@ REMAT_REGION = "remat_region"
 
 # The Splash output and LSE that the attention backward reads.
 ATTENTION_INNER_ATTENTION = "attention.inner_attention"
+# The attention output projection ``wo(o)`` before the post-attention residual
+# add. Saving it avoids recomputing ``wo(o)`` in backward to rebuild ``x + wo(o)``.
+ATTENTION_WO = "attention.wo"
+# The MLA low-rank query/KV input projections ``wq_a(x)`` and ``wkv_a(x)``
+# (leaving ``q_norm``, ``kv_norm``, and RoPE untagged so they recompute on VPU).
+ATTENTION_QKV_A = "attention.qkv_a"
 # DeepSeek-V3.2's packed top-k mask (``mask_bits``) that the MLA Splash
 # backward reads. Saving it lets backward skip re-running the indexer (score
 # einsum and top-k), at 1/8 of a bool mask's bytes.
@@ -42,6 +48,13 @@ MOE_ROE_ROUTING = "moe.roe_routing"
 # Expert-parallel activation dispatch outputs (Ring-of-Experts all-gather and
 # ragged_all_to_all dispatch).
 MOE_EP_DISPATCH = "moe.ep_dispatch"
+# Each layer's FFN gate+up pre-activation projection (``w13(x)`` before SwiGLU).
+# Saving pre-SwiGLU ``[T, 2F]`` while keeping SwiGLU ``MUST_RECOMPUTE`` avoids
+# recomputing the ``w13`` MXU matmul in backward.
+FEED_FORWARD_W13 = "feed_forward.w13"
+# Each MoE layer's shared-expert gate+up pre-activation projection (``w13(x)``
+# before SwiGLU), separated from ``feed_forward.w13`` for independent toggling.
+MOE_SHARED_EXPERTS_W13 = "moe.shared_experts.w13"
 # Each layer's FFN down-projection output (the w2 matmul), which the post-FFN
 # norm backward reads; saving it avoids recomputing that matmul.
 FEED_FORWARD_W2 = "feed_forward.w2"

@@ -159,11 +159,18 @@ class HuggingFaceTokenizer(BaseTokenizer):
         # (e.g. Llama3, Qwen3, DeepSeek V3).
         if self._hf_config is not None:
             jinja_path = os.path.join(tokenizer_path, self.CHAT_TEMPLATE_FILE)
-            if os.path.exists(jinja_path):
-                with open(jinja_path) as f:
-                    self.set_chat_template(f.read())
-            elif "chat_template" in self._hf_config:
-                self.set_chat_template(self._hf_config["chat_template"])
+            try:
+                if os.path.exists(jinja_path):
+                    with open(jinja_path) as f:
+                        self.set_chat_template(f.read())
+                elif "chat_template" in self._hf_config:
+                    self.set_chat_template(self._hf_config["chat_template"])
+            except Exception as e:
+                logger.warning(
+                    "Failed to compile chat template from %s (%s); continuing without chat template.",
+                    tokenizer_path,
+                    e,
+                )
 
     def _load_config(self, config_path: str) -> dict | None:
         """Load configuration from JSON file if it exists."""

@@ -589,12 +589,9 @@ def _routing_score_fields(scores_dtype: torch.dtype) -> int:
   return -(-itemsize * 8 // _ROUTING_WORD_BITS)
 
 
-def roe_routing_words_per_token(top_k: int, scores_dtype: torch.dtype) -> int:
-  """16-bit words per token in the routing rows of ``pack_routing_rows``.
-
-  Per route, the score's 12-bit fields and one word for the expert id.
-  """
-  return top_k * (_routing_score_fields(scores_dtype) + 1)
+def _routing_slab_rows(num_tokens: int, top_k: int, row_elems: int) -> int:
+  """Token-shaped rows of one field's slab: ``T * K`` words, rounded up."""
+  return -(-num_tokens * top_k // row_elems)
 
 
 def roe_routing_pad_rows(
@@ -602,12 +599,27 @@ def roe_routing_pad_rows(
 ) -> int:
   """Token-shaped rows that ``pack_routing_rows`` needs for ``num_tokens``.
 
-  Rounded up so the tokens plus these rows are a multiple of
-  ``_ROUTING_ROWS_ALIGN`` rows.
+  One slab of ``_routing_slab_rows`` rows per 12-bit field (the score's
+  fields and the id), rounded up so the tokens plus these rows are a
+  multiple of ``_ROUTING_ROWS_ALIGN`` rows.
   """
-  words = num_tokens * roe_routing_words_per_token(top_k, scores_dtype)
-  rows = -(-words // row_elems)
+  num_fields = _routing_score_fields(scores_dtype) + 1
+  rows = num_fields * _routing_slab_rows(num_tokens, top_k, row_elems)
   return rows + (-(num_tokens + rows)) % _ROUTING_ROWS_ALIGN
+
+
+def _encode_routing_words(v: torch.Tensor) -> torch.Tensor:
+  """12-bit values -> int16 bits of normal BF16 numbers (see above)."""
+  # Bit 11 becomes the sign: two's complement for the int16 conversion.
+  words = ((v & 0x7FF) | _ROUTING_WORD_BASE) - (v & 0x800) * 16
+  return words.to(torch.int16)
+
+
+def _decode_routing_words(w: torch.Tensor) -> torch.Tensor:
+  """Inverts ``_encode_routing_words`` (int16 words -> int32 12-bit values)."""
+  u = w.to(torch.int32)
+  # Bits 10..0 are the low bits; the BF16 sign (bit 15) is bit 11.
+  return (u & 0x7FF) | ((u >> 4) & 0x800)
 
 
 def pack_routing_rows(
@@ -619,37 +631,41 @@ def pack_routing_rows(
 ) -> torch.Tensor:
   """Packs ``[T, K]`` scores and expert ids exactly into token-shaped rows.
 
-  Returns ``[num_rows, *row_shape]`` rows of the 16-bit token ``dtype``. The
-  flattened rows hold, per token and route, the 12-bit fields of the score's
-  bits (low to high) and the expert id, each as one normal BF16 word (see
-  ``_ROUTING_WORD_BITS``), zero-padded at the end. Integer ops and
-  same-width bitcasts only; ``unpack_routing_rows`` recovers both bit for
-  bit. Expert ids must be below ``2**12``.
+  Returns ``[num_rows, *row_shape]`` rows of the 16-bit token ``dtype``,
+  field-major: one slab of ``_routing_slab_rows`` rows per 12-bit field (the
+  score bits low to high, then the expert id), each slab the ``[T * K]``
+  route-major words zero-padded to whole rows, then zero rows. Each word is
+  one normal BF16 number (see ``_ROUTING_WORD_BITS``). Every field is a
+  lane-dense slab, so neither side builds a small minor dimension of fields.
+  Integer ops and same-width bitcasts only; ``unpack_routing_rows`` recovers
+  both bit for bit. Expert ids must be below ``2**12``.
   """
   if torch.empty((), dtype=dtype).element_size() != 2:
     raise ValueError(f"routing rows need a 16-bit token dtype, got {dtype}")
-  scores_TK = scores_TK.contiguous()
-  if scores_TK.element_size() == 4:
-    bits = scores_TK.view(torch.int32)
+  num_tokens, top_k = scores_TK.shape
+  scores_M = scores_TK.contiguous().reshape(-1)
+  if scores_M.element_size() == 4:
+    bits = scores_M.view(torch.int32)
     fields = [bits & 0xFFF, (bits >> 12) & 0xFFF, (bits >> 24) & 0xFF]
-  elif scores_TK.element_size() == 2:
-    bits = scores_TK.view(torch.int16).to(torch.int32) & 0xFFFF
+  elif scores_M.element_size() == 2:
+    bits = scores_M.view(torch.int16).to(torch.int32) & 0xFFFF
     fields = [bits & 0xFFF, bits >> 12]
   else:
     raise ValueError(
-        f"routing rows hold 16-bit or 32-bit scores, got {scores_TK.dtype}"
+        f"routing rows hold 16-bit or 32-bit scores, got {scores_M.dtype}"
     )
-  v = torch.stack([*fields, ids_TK.to(torch.int32)], dim=-1)
-  # 12-bit value -> int16 bits of a normal BF16 (two's complement for bit 11).
-  words = ((v & 0x7FF) | _ROUTING_WORD_BASE) - (v & 0x800) * 16
-  words = words.to(torch.int16).reshape(-1)
-  num_pad = num_rows * math.prod(row_shape) - words.numel()
-  if num_pad < 0:
+  fields.append(ids_TK.reshape(-1).to(torch.int32))
+  row_elems = math.prod(row_shape)
+  slab_rows = _routing_slab_rows(num_tokens, top_k, row_elems)
+  used_rows = len(fields) * slab_rows
+  if used_rows > num_rows:
     raise ValueError(
-        f"{words.numel()} routing words do not fit {num_rows} rows of"
-        f" {math.prod(row_shape)} elements"
+        f"{len(fields)} routing slabs of {slab_rows} rows do not fit"
+        f" {num_rows} rows"
     )
-  words = F.pad(words, (0, num_pad))
+  words = _encode_routing_words(torch.stack(fields))  # [fields, T * K]
+  words = F.pad(words, (0, slab_rows * row_elems - num_tokens * top_k))
+  words = F.pad(words.reshape(-1), (0, (num_rows - used_rows) * row_elems))
   return words.view(dtype).reshape(num_rows, *row_shape)
 
 
@@ -665,28 +681,40 @@ def unpack_routing_rows(
   ``rows`` is ``[ep_size, num_rows, *row_shape]``: rank ``r``'s routing rows
   for its ``num_tokens`` tokens. Returns the ``[ep_size * num_tokens, top_k]``
   scores in ``scores_dtype`` and int32 expert ids, rank-major like an EP
-  all-gather. The ids are computed in the ``moe.routing`` region, as the ids
-  all-gather they replace.
+  all-gather. Each field's slab is sliced off ``rows`` and decoded in the
+  rows' own lane-dense shape; only the decoded scores and ids are reshaped
+  to ``[G, K]``. The ids are computed in the ``moe.routing`` region, as the
+  ids all-gather they replace.
   """
   ep_size = rows.shape[0]
+  row_elems = math.prod(rows.shape[2:])
   num_fields = _routing_score_fields(scores_dtype) + 1
-  words = rows.view(torch.int16).reshape(ep_size, -1)
-  words = words[:, : num_tokens * top_k * num_fields]
-  u = words.reshape(ep_size * num_tokens, top_k, num_fields).to(torch.int32)
-  # Bits 10..0 are the low bits; the BF16 sign (bit 15) is bit 11.
-  v = (u & 0x7FF) | ((u >> 4) & 0x800)
+  slab_rows = _routing_slab_rows(num_tokens, top_k, row_elems)
+  words = rows.view(torch.int16)
+
+  def field(f: int) -> torch.Tensor:
+    return _decode_routing_words(words[:, f * slab_rows : (f + 1) * slab_rows])
+
+  def to_GK(t: torch.Tensor) -> torch.Tensor:
+    t = t.reshape(ep_size, slab_rows * row_elems)
+    if slab_rows * row_elems != num_tokens * top_k:
+      t = t[:, : num_tokens * top_k]
+    return t.reshape(ep_size * num_tokens, top_k)
+
   if num_fields == 4:
     # The top field is the score's sign and exponent byte; as a signed byte,
     # the sum below stays inside int32.
-    top = v[..., 2] - ((v[..., 2] & 0x80) << 1)
-    bits = v[..., 0] + v[..., 1] * 0x1000 + top * 0x1000000
-    scores = bits.view(scores_dtype)
+    top = field(2)
+    top = top - ((top & 0x80) << 1)
+    bits = field(0) + field(1) * 0x1000 + top * 0x1000000
+    scores = to_GK(bits.view(scores_dtype))
   else:
-    top = v[..., 1] - ((v[..., 1] & 0x8) << 1)
-    bits = v[..., 0] + top * 0x1000
-    scores = bits.to(torch.int16).view(scores_dtype)
+    top = field(1)
+    top = top - ((top & 0x8) << 1)
+    bits = (field(0) + top * 0x1000).to(torch.int16)
+    scores = to_GK(bits.view(scores_dtype))
   with annotate_region(MOE_ROUTING):
-    ids = v[..., num_fields - 1].contiguous()
+    ids = to_GK(field(num_fields - 1))
   return scores, ids
 
 

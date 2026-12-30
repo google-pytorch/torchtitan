@@ -2612,8 +2612,12 @@ def test_pack_routing_rows_round_trips_bits(
     )
     assert rows.dtype == torch.bfloat16
     assert rows.shape == (num_ranks, num_rows, *row_shape)
-    words = num_tokens * td.roe_routing_words_per_token(top_k, scores_dtype)
-    used = rows.reshape(num_ranks, -1)[:, :words].float()
+    words = num_tokens * top_k
+    num_fields = 4 if scores_dtype == torch.float32 else 3
+    slab = -(-words // row_elems) * row_elems
+    # Field-major: one slab of whole rows per 12-bit field.
+    used = rows.reshape(num_ranks, -1)[:, : num_fields * slab]
+    used = used.reshape(num_ranks, num_fields, slab)[..., :words].float()
     assert torch.isfinite(used).all()
     assert ((used.abs() >= 2**-15) & (used.abs() < 2)).all()
     if float_round_trip:
@@ -2642,8 +2646,9 @@ def test_roe_routing_pad_rows(num_tokens, row_elems, top_k, scores_dtype, expect
 
     rows = td.roe_routing_pad_rows(num_tokens, row_elems, top_k, scores_dtype)
     assert rows == expected
-    words = num_tokens * td.roe_routing_words_per_token(top_k, scores_dtype)
-    assert rows * row_elems >= words
+    num_fields = 4 if scores_dtype == torch.float32 else 3
+    assert rows >= num_fields * -(-num_tokens * top_k // row_elems)
+    assert (num_tokens + rows) % 16 == 0
 
 
 def test_fused_routing_all_gather_traces_with_same_width_bitcasts():
@@ -2686,6 +2691,16 @@ def test_fused_routing_all_gather_traces_with_same_width_bitcasts():
             src = node.args[0].meta["val"]
             widths.append((src.element_size(), node.meta["val"].element_size()))
     assert widths and all(a == b for a, b in widths), widths
+    # Lane-dense layout: no tensor has the 12-bit fields (4) as its minor
+    # dimension, and the only [., top_k] tensors are the inputs and outputs.
+    fields_minor = [
+        tuple(node.meta["val"].shape)
+        for node in graph.graph.nodes
+        if isinstance(node.meta.get("val"), torch.Tensor)
+        and node.meta["val"].dim() >= 2
+        and node.meta["val"].shape[-1] == 4
+    ]
+    assert not fields_minor, fields_minor
     traced = graph(x, scores, ids)
     assert torch.equal(traced[0], gathered.detach())
     assert torch.equal(traced[1], scores)

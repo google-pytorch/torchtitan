@@ -127,12 +127,14 @@ _DATA_FORMATTING_OPCODES = frozenset(
         "kSubtract",
         "kTranspose",
         "kTuple",
-        # Offset arithmetic for a collective's send/recv descriptors: partition-id
-        # bit twiddling, capacity clamping, and prefix sums over the expert-count
-        # histogram. All operate on a handful of s32 elements.
+        # Offset arithmetic for a collective's send/recv descriptors and 64-bit
+        # scan row-index clamping (lowered on TPU to split-u32 compare/and/or/select),
+        # partition-id bit twiddling, capacity clamping, and prefix sums over the
+        # expert-count histogram.
         "kAnd",
         "kCompare",
         "kMultiply",
+        "kOr",
         "kPartitionId",
         "kReduceWindow",
         "kSelect",

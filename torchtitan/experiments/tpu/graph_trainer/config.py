@@ -399,6 +399,17 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # scan_expert_all_gathers_under_attn, the expert gathers it moves leave
   # that pass's barrier and start a layer earlier instead.
   scan_forward_weight_prefetch: bool = False
+  # Drop the 2-microbatch MoE pipeline's forward tie barriers where the
+  # backward scan body recomputes them (keeps the forward ties and the
+  # backward mirror ties), so a recomputed token gather can finish at its
+  # first use. Needs scan_moe_pipeline=3 and scan_moe_pipeline_barriers >= 1.
+  # Scheduling only; values are unchanged.
+  scan_backward_drop_pipeline_ties: bool = False
+  # With the above: a dropped tie's value that a token all-gather reads (the
+  # dispatch's local shard) keeps its own single-operand barrier, which keeps
+  # the shard's layout (no full-size layout copy after each gather at 4
+  # sequences/core). Scheduling and layout only; values are unchanged.
+  scan_backward_drop_pipeline_ties_fence_gather_inputs: bool = False
   # With scan and EP: split each layer's MoE into 2 microbatches so one's expert
   # dispatch overlaps the other's compute. 0 off; 1 on; 2 also splits each
   # microbatch in 2; 3 Ring-of-Experts only, pure-SparseCore dispatch stages in
@@ -933,6 +944,32 @@ def apply_tpu_graph_trainer_model_transforms(
     raise ValueError(
         "compile.scan_forward_weight_prefetch requires "
         "--compile.use-scan-layers and compile.enable_passes"
+    )
+  if compile_config.scan_backward_drop_pipeline_ties and not (
+      compile_config.use_scan_layers and compile_config.enable_passes
+  ):
+    raise ValueError(
+        "compile.scan_backward_drop_pipeline_ties requires "
+        "--compile.use-scan-layers and compile.enable_passes"
+    )
+  if compile_config.scan_backward_drop_pipeline_ties and (
+      compile_config.scan_moe_pipeline != 3
+      or compile_config.scan_moe_pipeline_barriers < 1
+  ):
+    raise ValueError(
+        "compile.scan_backward_drop_pipeline_ties requires "
+        "compile.scan_moe_pipeline=3 and "
+        "compile.scan_moe_pipeline_barriers >= 1, got "
+        f"{compile_config.scan_moe_pipeline} and "
+        f"{compile_config.scan_moe_pipeline_barriers}"
+    )
+  if (
+      compile_config.scan_backward_drop_pipeline_ties_fence_gather_inputs
+      and not compile_config.scan_backward_drop_pipeline_ties
+  ):
+    raise ValueError(
+        "compile.scan_backward_drop_pipeline_ties_fence_gather_inputs requires "
+        "compile.scan_backward_drop_pipeline_ties"
     )
   if (
       compile_config.scan_backward_weight_prefetch

@@ -19,6 +19,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 import inspect
+import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -39,6 +40,7 @@ def init_device_mesh(
     mesh_dim_names: tuple[str, ...] | None = None,
     enable_tpu_topo_mesh: bool = False,
     topo_mesh_shape: tuple[int, ...] | None = None,
+    allow_topo_fallback: bool = True,
 ) -> DeviceMesh:
     if (
         enable_tpu_topo_mesh
@@ -52,6 +54,18 @@ def init_device_mesh(
                 f"which torch {torch.__version__} lacks (torch>=2.15 has it). "
                 "Upgrade torch, or pass --parallelism.no-enable_tpu_topo_mesh."
             )
+        if topo_mesh_shape is not None:
+            if not topo_mesh_shape or any(d < 1 for d in topo_mesh_shape):
+                raise ValueError(
+                    "topo_mesh_shape must be a non-empty tuple of positive ints, "
+                    f"got {topo_mesh_shape}"
+                )
+            if math.prod(topo_mesh_shape) != math.prod(mesh_shape):
+                raise ValueError(
+                    f"topo_mesh_shape {topo_mesh_shape} product "
+                    f"({math.prod(topo_mesh_shape)}) != mesh_shape "
+                    f"{mesh_shape} product ({math.prod(mesh_shape)})"
+                )
         layout_shape = topo_mesh_shape or mesh_shape
         if layout_shape != mesh_shape:
             topo_params = inspect.signature(torch.tpu.topology_aware_mesh).parameters
@@ -64,7 +78,16 @@ def init_device_mesh(
                 rank_mesh = torch.tpu.topology_aware_mesh(
                     layout_shape, **kwargs
                 ).reshape(mesh_shape)
+                logger.info(
+                    "[topo_mesh] Built topology_aware_mesh with shape %s "
+                    "(kwargs=%s) -> reshaped to %s",
+                    layout_shape,
+                    kwargs,
+                    mesh_shape,
+                )
             except (NotImplementedError, ValueError) as exc:
+                if not allow_topo_fallback:
+                    raise
                 logger.warning(
                     "topology_aware_mesh(%s) failed (%s); falling back to "
                     "1-D topology_aware_mesh(%s).",
@@ -223,6 +246,7 @@ class ParallelismContext:
     enable_sequence_parallel: bool = True
     enable_tpu_topo_mesh: bool = False
     enable_tpu_ep_topo_mesh: bool = False
+    tpu_topo_mesh_shape: tuple[int, ...] | None = None
     _real_pp_group_for_fake_spmd: dist.ProcessGroup | None = None
     # Cache by axis name(s); DeviceMesh equality is by identity, so reuse the
     # same object instead of re-slicing a submesh on every lookup.
@@ -255,6 +279,7 @@ class ParallelismContext:
             enable_sequence_parallel=parallelism_config.enable_sequence_parallel,
             enable_tpu_topo_mesh=parallelism_config.enable_tpu_topo_mesh,
             enable_tpu_ep_topo_mesh=parallelism_config.enable_tpu_ep_topo_mesh,
+            tpu_topo_mesh_shape=parallelism_config.tpu_topo_mesh_shape,
             _real_pp_group_for_fake_spmd=topology.real_pp_group_for_fake_spmd,
         )
 
@@ -288,6 +313,26 @@ class ParallelismContext:
                 f"expert_parallel_degree ({ep}) must divide "
                 f"dp_shard * cp * tp ({sparse_region})"
             )
+
+        if self.tpu_topo_mesh_shape is not None:
+            if not self.enable_tpu_topo_mesh:
+                raise ValueError(
+                    "tpu_topo_mesh_shape requires enable_tpu_topo_mesh=True"
+                )
+            if (
+                not self.tpu_topo_mesh_shape
+                or any(d < 1 for d in self.tpu_topo_mesh_shape)
+            ):
+                raise ValueError(
+                    "tpu_topo_mesh_shape must be a non-empty tuple of positive ints, "
+                    f"got {self.tpu_topo_mesh_shape}"
+                )
+            if math.prod(self.tpu_topo_mesh_shape) != self.world_size:
+                raise ValueError(
+                    f"tpu_topo_mesh_shape {self.tpu_topo_mesh_shape} product "
+                    f"({math.prod(self.tpu_topo_mesh_shape)}) != "
+                    f"WORLD_SIZE({self.world_size})"
+                )
 
     def _axis_is_active(self, axis: str, degree: int) -> bool:
         if axis == "dp_shard":
@@ -373,9 +418,10 @@ class ParallelismContext:
         # axis (e.g. on TPU7x 4x8x8 with EP=8, ``(64, 8)`` maps ``edp_shard`` to
         # the contiguous 8x8 Y*Z torus and ``ep`` to the closed 4x2 X*Core
         # torus while preserving a full 3-D torus for dense ``dp_shard=512``).
-        topo_mesh_shape: tuple[int, ...] | None = None
+        topo_mesh_shape: tuple[int, ...] | None = self.tpu_topo_mesh_shape
         if (
-            self.enable_tpu_topo_mesh
+            topo_mesh_shape is None
+            and self.enable_tpu_topo_mesh
             and self.enable_tpu_ep_topo_mesh
             and self.ep > 1
             and self.cp == 1
@@ -387,12 +433,16 @@ class ParallelismContext:
             if len(sparse_axes) > 1:
                 topo_mesh_shape = sparse_axes
 
+        mesh_kwargs: dict[str, object] = {}
+        if self.tpu_topo_mesh_shape is not None:
+            mesh_kwargs["allow_topo_fallback"] = False
         self._world_mesh = init_device_mesh(
             device_type,
             (self.world_size,),
             mesh_dim_names=("world",),
             enable_tpu_topo_mesh=self.enable_tpu_topo_mesh,
             topo_mesh_shape=topo_mesh_shape,
+            **mesh_kwargs,
         )
         # Two mesh views over the same devices:
         #
